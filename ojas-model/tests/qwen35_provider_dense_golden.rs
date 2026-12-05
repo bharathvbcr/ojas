@@ -7,9 +7,20 @@
 //! `OJAS_WRITE_DENSE_GOLDEN=<path>`. A missing fixture fails; it is never skipped.
 //!
 //! Without a Metal device the Metal arm skips (one counted `OJAS-SKIP:` line) and only the CPU
-//! arms are compared. The golden's bits were recorded on Apple-silicon macOS, and ojas-cpu's GEMM
-//! has per-architecture code paths, so a CPU bit golden holds for one architecture only: the test
-//! is compiled for macOS on aarch64 and nowhere else.
+//! arms are compared. ojas-cpu's GEMM is one Accelerate call on macOS, and Accelerate picks its
+//! kernels by machine and OS build, so these bits repeat on the machine class and macOS build that
+//! wrote them and are not promised anywhere else. The golden was written on an Apple M5 Pro
+//! (Mac17,8) under macOS 27.2.1 (build 26B131). The test is therefore ignored and run by hand on
+//! such a Mac:
+//!
+//! ```text
+//! cargo test -p ojas-model --release --test qwen35_provider_dense_golden -- --ignored
+//! ```
+//!
+//! To regenerate it for another machine or OS build, check out the base commit (a9c807b), copy
+//! this file into `ojas-model/tests/`, and run the command above with
+//! `OJAS_WRITE_DENSE_GOLDEN=<path>`; copy `<path>` over `golden.txt` here, then run the command
+//! again without the variable on this commit. It is compiled for macOS on aarch64 and nowhere else.
 #![cfg(all(target_os = "macos", target_arch = "aarch64"))]
 
 mod common;
@@ -253,6 +264,7 @@ fn metal_arms(scratch: &Path) -> Vec<String> {
 }
 
 #[test]
+#[ignore = "bit golden of Accelerate GEMM, which repeats only on the machine class and macOS build that wrote it (Apple M5 Pro, macOS 27.2.1 26B131); run with --ignored on such a Mac"]
 fn the_dense_arms_are_byte_identical_to_the_base_commit() {
     let scratch = std::env::temp_dir().join(format!("ojas-dense-golden-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&scratch);

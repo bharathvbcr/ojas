@@ -642,6 +642,88 @@ pub fn check_b_prime_finals(fx: Fixture) {
     );
 }
 
+/// Per adapter tensor of the teacher-forced step 2: `(name, ojas vs fp64, torch fp32 vs
+/// fp64)`, each of the fp64 gradient's peak, and at the element where the fp64 gradient is
+/// smallest in magnitude, `(index, |fp64|, ojas error, torch error)`.
+pub struct TeacherForced {
+    pub name: String,
+    pub ojas: f32,
+    pub torch: f32,
+    pub smallest: (usize, f32, f32, f32),
+}
+
+/// Teacher-forced step 2: the adapters set to the fp64 trajectory's parameters after its first
+/// AdamW step (`tf.param.*`, rounded once to f32), one forward and backward, and every adapter
+/// gradient against the fp64 gradient at those same parameters (`tf.grad64.*`). torch fp32 runs
+/// the same step from the same parameters (`tf.grad.*`), so neither arm carries an error from
+/// step 1 and the two errors are comparable element for element.
+pub fn teacher_forced_step2(fx: Fixture) -> Vec<TeacherForced> {
+    let file = fx.file();
+    let (s, t) = (spec(), targets());
+    let param = |m: &str, w: &str| read(&file, &format!("tf.param.{m}.lora_{w}.weight"));
+    for x in &t {
+        assert!(
+            param(x.module(), "B").iter().any(|v| *v != 0.0),
+            "{}: B is zero after the first step, so dA checks nothing",
+            x.module()
+        );
+    }
+    let sites = sites_from(&s, &t, |m| param(m, "A"), |m| param(m, "B"));
+    let run = lora_step(cpu(), &fx.host_params(), &sites, &fx.data(), &fx.opts());
+    run.grads
+        .iter()
+        .flat_map(|(module, a, b)| [("A", a), ("B", b)].map(|(w, v)| (module, w, v)))
+        .map(|(module, w, got)| {
+            let name = format!("{module}.lora_{w}.weight");
+            let exact = read(&file, &format!("tf.grad64.{name}"));
+            let torch = read(&file, &format!("tf.grad.{name}"));
+            let i = (0..exact.len())
+                .min_by(|&i, &j| exact[i].abs().total_cmp(&exact[j].abs()))
+                .unwrap();
+            TeacherForced {
+                ojas: peak_ratio(got, &exact, &name),
+                torch: peak_ratio(&torch, &exact, &name),
+                smallest: (
+                    i,
+                    exact[i].abs(),
+                    (got[i] - exact[i]).abs(),
+                    (torch[i] - exact[i]).abs(),
+                ),
+                name,
+            }
+        })
+        .collect()
+}
+
+/// Every adapter gradient of the teacher-forced step 2 is within [`LORA_GRAD_BOUND`] of the
+/// fp64 gradient's peak; torch fp32's error on the same step is printed beside it.
+pub fn check_teacher_forced_step2(fx: Fixture) {
+    let rows = teacher_forced_step2(fx);
+    assert_eq!(rows.len(), 2 * targets().len());
+    let mut worst = 0.0f32;
+    for r in &rows {
+        let (i, g, eo, et) = r.smallest;
+        eprintln!(
+            "{}: ojas {:.2e} torch {:.2e} of peak; smallest |g64| {g:.3e} at {i}: ojas err {eo:.3e}, torch err {et:.3e}",
+            r.name, r.ojas, r.torch
+        );
+        worst = worst.max(r.ojas);
+    }
+    eprintln!(
+        "{}: worst teacher-forced step-2 gradient {worst:.3e} of peak",
+        fx.dir
+    );
+    for r in &rows {
+        assert!(
+            r.ojas <= LORA_GRAD_BOUND,
+            "{}: ojas {:.3e} of peak (torch fp32 {:.3e})",
+            r.name,
+            r.ojas,
+            r.torch
+        );
+    }
+}
+
 /// A plain LoRA linear: y, dX, dA, dB against torch, and the frozen weight
 /// has no gradient. The scale constant is built only at a scaling other than
 /// 1, as `LoraForward` does.
