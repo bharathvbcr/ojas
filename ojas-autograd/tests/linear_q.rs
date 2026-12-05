@@ -337,3 +337,50 @@ fn a_rank_one_input_is_a_shape_refusal_and_records_nothing() {
     }
     assert!(tape.value(Var(1)).is_err());
 }
+
+/// `Tape::dequants` counts the dequantisations a tape dispatched: one per `linear_q` forward,
+/// one per backward through it, one more per replayed forward under `checkpoint`, none for a
+/// dense linear, and `clear` zeroes it.
+#[test]
+fn the_tape_counts_its_dequantisations() {
+    let w = weights(AffineSpec::q8(), &Budget::new(1 << 28));
+    for checkpointed in [false, true] {
+        let be = cpu();
+        let (p1, p2) = (
+            w.q1.clone().place(&be).unwrap(),
+            w.q2.clone().place(&be).unwrap(),
+        );
+        let mut tape = Tape::new(be);
+        assert_eq!(tape.dequants(), 0);
+        let x = x_leaf(&mut tape);
+        let y2 = if checkpointed {
+            tape.checkpoint(|t| {
+                let a = t.linear_q(x, &p1)?;
+                Ok(vec![t.linear_q(a, &p2)?])
+            })
+            .unwrap()[0]
+        } else {
+            let a = tape.linear_q(x, &p1).unwrap();
+            tape.linear_q(a, &p2).unwrap()
+        };
+        assert_eq!(tape.dequants(), 2, "after the forward");
+        tape.backward(y2).unwrap();
+        assert_eq!(
+            tape.dequants(),
+            if checkpointed { 6 } else { 4 },
+            "after the backward"
+        );
+        tape.clear();
+        assert_eq!(tape.dequants(), 0, "after clear");
+    }
+    // A dense chain dispatches none.
+    let be = cpu();
+    let budget = be.budget().clone();
+    let d1 = dequantize_affine_bf16(&w.q1, &budget).unwrap();
+    let mut tape = Tape::new(be);
+    let x = x_leaf(&mut tape);
+    let f1 = tape.frozen_leaf(d1).unwrap();
+    let y = tape.linear(x, f1).unwrap();
+    tape.backward(y).unwrap();
+    assert_eq!(tape.dequants(), 0);
+}

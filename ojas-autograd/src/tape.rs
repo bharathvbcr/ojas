@@ -696,6 +696,8 @@ pub struct Tape<B: Backend = CpuBackend> {
     /// Set while [`Tape::checkpoint`] records a segment, where a nested
     /// checkpoint is refused.
     in_segment: bool,
+    /// Dequantisations this tape has issued ([`Tape::dequants`]).
+    dequants: u64,
 }
 
 impl<B: Backend> Tape<B> {
@@ -707,6 +709,7 @@ impl<B: Backend> Tape<B> {
             ops: Vec::new(),
             segments: Vec::new(),
             in_segment: false,
+            dequants: 0,
         }
     }
 
@@ -714,9 +717,19 @@ impl<B: Backend> Tape<B> {
         &self.backend
     }
 
+    /// How many times this tape has dequantised a packed weight
+    /// (`dequant_affine_bf16`) since it was made or last cleared: once per
+    /// [`Tape::linear_q`] forward, once more per backward through it, and
+    /// once per forward a checkpointed segment replays. Counted where the
+    /// dispatch succeeds, so it is what the backend was asked to do.
+    pub fn dequants(&self) -> u64 {
+        self.dequants
+    }
+
     /// Drop recorded values, gradients, ops and checkpointed segments so the
-    /// tape can be reused. The backend stays.
+    /// tape can be reused, and zero [`Tape::dequants`]. The backend stays.
     pub fn clear(&mut self) {
+        self.dequants = 0;
         self.values.clear();
         self.grads.clear();
         self.ops.clear();
@@ -1678,6 +1691,9 @@ impl<B: Backend> Tape<B> {
     /// completed record. Nothing is pushed on an error.
     fn record(&mut self, rec: Rec) -> Result<Var, OjasError> {
         let (value, rec) = self.run_op(rec)?;
+        if matches!(rec, Rec::LinearQ { .. }) {
+            self.dequants += 1;
+        }
         Ok(self.push(value, rec))
     }
 
@@ -2270,6 +2286,7 @@ impl<B: Backend> Tape<B> {
                     q.biases(),
                     q.spec(),
                 )?;
+                self.dequants += 1;
                 let gx = self.backend.linear_backward_input(&xv, &wv, grad)?;
                 self.acc(x, gx)
             }

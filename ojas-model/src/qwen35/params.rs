@@ -995,7 +995,7 @@ enum Part {
 
 /// Whether the Hugging Face tensor `name` is one of the ten adapted kinds' `.weight`: the weights
 /// a quantised base holds packed. `in_proj_a`, `in_proj_b` and the tied table are not.
-fn is_wrapped_tensor(name: &str) -> bool {
+pub(crate) fn is_wrapped_tensor(name: &str) -> bool {
     LORA_KINDS
         .iter()
         .any(|k| name.ends_with(&format!(".{}.weight", k.suffix())))
