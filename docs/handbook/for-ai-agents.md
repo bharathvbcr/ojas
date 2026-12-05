@@ -193,7 +193,7 @@ Whatever the target, a kernel ships with a reference oracle (an independent f64 
 
 ### 6.5 Update test counts
 
-Counts in `README.md` and `docs/status.md` come from `docs/data/test-runs.json` (`AGENTS.md:164-165`). Edit the data, not the prose, then run `go run scripts/sitegen/main.go` and `-check`. The JSON carries a `recorded` date, `commit`, `host`, `command` and a `source` provenance string per block. At the time of reading its two blocks were dated 2026-11-01 at 51825fd and their `source` fields say "UNVERIFIED PROVENANCE" (`docs/data/test-runs.json:2-18`). That means a number from this file is old and unproven; quote its date with it, and prefer a fresh run's own output when you have one. Do not hand-edit a count into prose.
+Counts in `README.md` and `docs/status.md` come from `docs/data/test-runs.json` (`AGENTS.md:164-165`). Edit the data, not the prose, then run `go run scripts/sitegen/main.go` and `-check`. The JSON carries a `recorded` date, `commit`, `host`, `command` and a `source` provenance string per block. At the time of writing both blocks were recorded 2026-12-05 at `a9c807b` by one run of `scripts/rerecord.sh`, whose logs are kept outside the repository (`docs/data/test-runs.json:2-18`). Quote a number with its date, and prefer a fresh run's own output when you have one. Do not hand-edit a count into prose.
 
 ## 7. Evidence and claims
 

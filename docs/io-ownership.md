@@ -267,8 +267,8 @@ cherry-pick of this work's fourteen commits, not a range.
 Every row below is a run with its real exit code captured, not a count read out
 of a pipe. These are a dated record of the IO-ownership tree (2026-11-01 to
 2026-11-02), not current counts. They differ from `docs/data/test-runs.json`,
-whose per-crate block is a different run (then `51825fd`; re-recorded at
-`87b3b2b` on 2026-11-30 and at `fe32eb8` on 2026-12-05). The ojas-io baseline at `9c5e784` was 161 passed over 12 binaries.
+whose per-crate block is a different run (then a 2026-11-01 record; re-recorded
+on 2026-11-30 before the public cut, and at `a9c807b` on 2026-12-05). The ojas-io baseline at `9c5e784` was 161 passed over 12 binaries.
 
 | Check | Result |
 | :--- | :--- |
@@ -331,9 +331,9 @@ machine.
 100 columns where that repo's `rustfmt.toml` says 120 — so tessl's `fmt` CI job
 is red on `main` independently of this work. `README.md`'s per-crate test
 counts come from `docs/data/test-runs.json`, a single recorded run, which
-was then at `51825fd` and so still read 76 passed for `ojas-io`; this change
-did not re-run the workspace. The record was re-run whole at `87b3b2b` on
-2026-11-30, and again at `fe32eb8` on 2026-12-05. An ojas worktree at a second path still cannot build, for
+was then the 2026-11-01 record and so still read 76 passed for `ojas-io`; this change
+did not re-run the workspace. The record was re-run whole on 2026-11-30
+(before the public cut), and again at `a9c807b` on 2026-12-05. An ojas worktree at a second path still cannot build, for
 the reason in the section above.
 
 ---

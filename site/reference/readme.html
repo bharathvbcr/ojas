@@ -148,7 +148,7 @@
       <p class="ref-crumb"><a href="./">Reference</a> / Crates</p>
       <article class="prose-ojas">
 <h1 id="ojas">ojas <a class="anchor" href="#ojas" aria-label="Link to this section">#</a></h1>
-<p><strong>ojas</strong> (vital energy, the essence training spends) is a deterministic, <strong>training-first universal framework in Rust</strong>: tensors, autograd, optimizers, training loops, data, checkpoints and IO, with a CPU reference backend and HIP, wgpu and Metal plugging in as extensions. It is designed as a safe, modern alternative to PyTorch and TensorFlow for systems research and LLM training, and does only light inference (sampling and eval).</p>
+<p><strong>ojas</strong> (vital energy, the essence training spends) is a deterministic, <strong>training-first universal framework in Rust</strong>: tensors, autograd, optimizers, training loops, data, checkpoints and IO, with a CPU reference backend and wgpu and Metal backends plugging in as extensions (HIP is a copy probe behind a feature flag, not a backend). It is designed as a safe, modern alternative to PyTorch and TensorFlow for systems research and LLM training, and does only light inference (sampling and eval).</p>
 <p>ojas serves as the central framework within a <strong>modular compute ecosystem</strong>:</p>
 <ul>
 <li><strong><a href="https://github.com/bharathvbcr/tessl" rel="noopener">tessl</a></strong>: Dedicated Apple Silicon / Metal 4 acceleration extension and Mac inference engine (MPP TensorOps <code>matmul2d</code>, unified memory allocator, ICB decode, MLX quantization, EmbeddingGemma 2 multimodal towers, and canonical Metal compute kernels for <code>ojas-metal</code>).
@@ -249,7 +249,7 @@
 Host Target:     Apple M5 Pro (Metal 4), macOS 27 (Darwin 27.0.0 arm64)
 Interactive App: https://ojas.vbcr.dev (Alternate: https://bharath.vbcr.dev/ojas)
 License:         MIT OR Apache-2.0</code></pre></div>
-<p><strong>Verification:</strong> the latest full workspace run: 4353 passed, 0 failed, 99 ignored, 447 suites (<code>cargo test --workspace --release --no-fail-fast -- --test-threads=1</code> at <code>fe32eb8</code>, 2026-12-05, Apple M5 Pro, macOS 27.2.1, Metal and wgpu on the real GPU, no OJAS-SKIP lines). Per-crate counts are from the run of 2026-12-05 (4330 passed across the crates below, Go 55 passed). Every number comes from <a href="https://github.com/bharathvbcr/ojas/blob/main/docs/data/test-runs.json" rel="noopener"><code>docs/data/test-runs.json</code></a>; the run&#39;s logs are kept outside the repository, and <code>scripts/rerecord.sh</code> reproduces them.</p>
+<p><strong>Verification:</strong> the latest full workspace run: 4353 passed, 0 failed, 99 ignored, 447 suites (<code>cargo test --workspace --release --no-fail-fast -- --test-threads=1</code> at <code>a9c807b</code>, 2026-12-05, Apple M5 Pro, macOS 27.2.1, Metal and wgpu on the real GPU, no OJAS-SKIP lines). Per-crate counts are from the run of 2026-12-05 (4330 passed across the crates below, Go 55 passed). Every number comes from <a href="https://github.com/bharathvbcr/ojas/blob/main/docs/data/test-runs.json" rel="noopener"><code>docs/data/test-runs.json</code></a>; the run&#39;s logs are kept outside the repository, and <code>scripts/rerecord.sh</code> reproduces them.</p>
 <blockquote><p><strong>Explore the Interactive Web Experience:</strong> The <a href="https://ojas.vbcr.dev" rel="noopener"><strong>ojas interactive documentation</strong></a> has live labs for each guarantee: bit-identical reductions across thread counts, memory budget refusal, no silent device fallback, the Go panic firewall, and checked shape arithmetic, plus the CPU versus PyTorch timings.</p>
 </blockquote>
 <hr>
@@ -282,7 +282,7 @@ License:         MIT OR Apache-2.0</code></pre></div>
     L5 -.-&gt;|Solved By| O5
     L6 -.-&gt;|Solved By| O6</pre></figure>
 <aside class="alert alert-important"><p class="alert-title">Important</p><p><strong>Deterministic Bit-Identicality:</strong> <code>CpuBackend</code> defaults to <code>Numerics::Fast</code>: FMA, and on macOS Accelerate for GEMMs of at least 2^13 multiply-adds (<code>ojas_cpu::FAST_WHOLE_CALL_MACS</code>), as PyTorch&#39;s CPU <code>linear</code> does. Opt into <code>Numerics::Exact</code> with <code>.with_numerics(Numerics::Exact)</code> for single-threaded-order, index-increasing accumulation. Under Exact, identical seeds give identical bits across thread counts and machines. The C/Go API selects it for CPU sessions only: <code>LoadOptions.Numerics</code> (<code>NumericsExact</code>, <code>go/api.go:180-190</code>, decoded at <code>ojas-capi/src/load.rs:313-321</code>); Metal and wgpu sessions refuse a numerics choice, and the default is Fast.</p>
-<p><strong>Zero Silent Fallback:</strong> Selecting a GPU backend (Metal, wgpu, HIP) that cannot be initialized returns an explicit error immediately. It will <strong>never silently downgrade to CPU execution</strong>.</p>
+<p><strong>Zero Silent Fallback:</strong> Selecting a GPU backend (Metal or wgpu) that cannot be initialized returns an explicit error immediately. It will <strong>never silently downgrade to CPU execution</strong>.</p>
 </aside>
 <hr>
 <h2 id="framework-architecture">Framework Architecture <a class="anchor" href="#framework-architecture" aria-label="Link to this section">#</a></h2>

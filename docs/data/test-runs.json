@@ -1,10 +1,10 @@
 {
   "workspace": {
     "recorded": "2026-12-05",
-    "commit": "fe32eb8",
+    "commit": "a9c807b",
     "host": "Apple M5 Pro, macOS 27.2.1, Metal and wgpu on the real GPU, no OJAS-SKIP lines",
     "command": "cargo test --workspace --release --no-fail-fast -- --test-threads=1",
-    "source": "Recorded 2026-12-05 in one run of scripts/rerecord.sh at ojas fe32eb8 with tessl b947d31 and gusset 4bf426a; the script checked all three trees unchanged before and after, and scripts/mkruns.sh made this file from the logs, which are kept outside the repository.",
+    "source": "Recorded 2026-12-05 in one run of scripts/rerecord.sh at ojas a9c807b with tessl b947d31 and gusset 4bf426a; the script checked all three trees unchanged before and after, and scripts/mkruns.sh made this file from the logs, which are kept outside the repository.",
     "passed": 4353,
     "failed": 0,
     "ignored": 99,
@@ -12,10 +12,10 @@
   },
   "per_crate": {
     "recorded": "2026-12-05",
-    "commit": "fe32eb8",
+    "commit": "a9c807b",
     "host": "Apple M5 Pro, macOS 27.2.1, Metal and wgpu on the real GPU, no OJAS-SKIP lines",
     "command": "cargo test -p <crate> --release --no-fail-fast -- --test-threads=1",
-    "source": "Recorded 2026-12-05 in one run of scripts/rerecord.sh at ojas fe32eb8 with tessl b947d31 and gusset 4bf426a; the script checked all three trees unchanged before and after, and scripts/mkruns.sh made this file from the logs, which are kept outside the repository.",
+    "source": "Recorded 2026-12-05 in one run of scripts/rerecord.sh at ojas a9c807b with tessl b947d31 and gusset 4bf426a; the script checked all three trees unchanged before and after, and scripts/mkruns.sh made this file from the logs, which are kept outside the repository.",
     "crates": [
       {
         "name": "ojas-core",

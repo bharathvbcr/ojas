@@ -14,7 +14,7 @@
   <img src="https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue?style=flat-square" alt="License: MIT or Apache-2.0">
 </p>
 
-**ojas** (vital energy, the essence training spends) is a deterministic, **training-first universal framework in Rust**: tensors, autograd, optimizers, training loops, data, checkpoints and IO, with a CPU reference backend and HIP, wgpu and Metal plugging in as extensions. It is designed as a safe, modern alternative to PyTorch and TensorFlow for systems research and LLM training, and does only light inference (sampling and eval).
+**ojas** (vital energy, the essence training spends) is a deterministic, **training-first universal framework in Rust**: tensors, autograd, optimizers, training loops, data, checkpoints and IO, with a CPU reference backend and wgpu and Metal backends plugging in as extensions (HIP is a copy probe behind a feature flag, not a backend). It is designed as a safe, modern alternative to PyTorch and TensorFlow for systems research and LLM training, and does only light inference (sampling and eval).
 
 ojas serves as the central framework within a **modular compute ecosystem**:
 - **[tessl](https://github.com/bharathvbcr/tessl)**: Dedicated Apple Silicon / Metal 4 acceleration extension and Mac inference engine (MPP TensorOps `matmul2d`, unified memory allocator, ICB decode, MLX quantization, EmbeddingGemma 2 multimodal towers, and canonical Metal compute kernels for `ojas-metal`).
@@ -84,7 +84,7 @@ Interactive App: https://ojas.vbcr.dev (Alternate: https://bharath.vbcr.dev/ojas
 License:         MIT OR Apache-2.0
 ```
 
-**Verification:** the latest full workspace run: <!--count:ws.summary-->4353 passed, 0 failed, 99 ignored, 447 suites (`cargo test --workspace --release --no-fail-fast -- --test-threads=1` at `fe32eb8`, 2026-12-05, Apple M5 Pro, macOS 27.2.1, Metal and wgpu on the real GPU, no OJAS-SKIP lines)<!--/count-->. Per-crate counts are from the run of <!--count:crates.date-->2026-12-05<!--/count--> (<!--count:crates.sum-->4330<!--/count--> passed across the crates below, Go <!--count:go.passed-->55<!--/count--> passed). Every number comes from [`docs/data/test-runs.json`](docs/data/test-runs.json); the run's logs are kept outside the repository, and `scripts/rerecord.sh` reproduces them.
+**Verification:** the latest full workspace run: <!--count:ws.summary-->4353 passed, 0 failed, 99 ignored, 447 suites (`cargo test --workspace --release --no-fail-fast -- --test-threads=1` at `a9c807b`, 2026-12-05, Apple M5 Pro, macOS 27.2.1, Metal and wgpu on the real GPU, no OJAS-SKIP lines)<!--/count-->. Per-crate counts are from the run of <!--count:crates.date-->2026-12-05<!--/count--> (<!--count:crates.sum-->4330<!--/count--> passed across the crates below, Go <!--count:go.passed-->55<!--/count--> passed). Every number comes from [`docs/data/test-runs.json`](docs/data/test-runs.json); the run's logs are kept outside the repository, and `scripts/rerecord.sh` reproduces them.
 
 > **Explore the Interactive Web Experience:** The [**ojas interactive documentation**](https://ojas.vbcr.dev) has live labs for each guarantee: bit-identical reductions across thread counts, memory budget refusal, no silent device fallback, the Go panic firewall, and checked shape arithmetic, plus the CPU versus PyTorch timings.
 
@@ -127,7 +127,7 @@ flowchart TD
 > [!IMPORTANT]
 > **Deterministic Bit-Identicality:** `CpuBackend` defaults to `Numerics::Fast`: FMA, and on macOS Accelerate for GEMMs of at least 2^13 multiply-adds (`ojas_cpu::FAST_WHOLE_CALL_MACS`), as PyTorch's CPU `linear` does. Opt into `Numerics::Exact` with `.with_numerics(Numerics::Exact)` for single-threaded-order, index-increasing accumulation. Under Exact, identical seeds give identical bits across thread counts and machines. The C/Go API selects it for CPU sessions only: `LoadOptions.Numerics` (`NumericsExact`, `go/api.go:180-190`, decoded at `ojas-capi/src/load.rs:313-321`); Metal and wgpu sessions refuse a numerics choice, and the default is Fast.
 > 
-> **Zero Silent Fallback:** Selecting a GPU backend (Metal, wgpu, HIP) that cannot be initialized returns an explicit error immediately. It will **never silently downgrade to CPU execution**.
+> **Zero Silent Fallback:** Selecting a GPU backend (Metal or wgpu) that cannot be initialized returns an explicit error immediately. It will **never silently downgrade to CPU execution**.
 
 ---
 
