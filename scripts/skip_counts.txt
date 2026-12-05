@@ -12,8 +12,10 @@
 #                  OJAS_ALLOW_NO_GPU=1, and wgpu opens. Predicted by the job's own command with
 #                  OJAS_FORCE_NO_GPU=metal on a Mac with a Metal 4 GPU (2026-11-30, at 567dff6:
 #                  83 lines, all [metal], 378 suites, no failure).
+#                  87 since the resident q4 Metal tests (qwen35_q4_tape_metal, 4 lines), measured
+#                  the same way on 2026-12-05.
 #   windows        reserved; no Windows job counts skips yet.
 linux 0
 darwin-gpu 0
-macos-hosted 83
+macos-hosted 87
 windows 0

@@ -14,7 +14,7 @@
 //!   backend ([`ojas_core::upload_from`]): no host tower, each tensor decoded
 //!   once into the backend's own memory where it can take that route.
 //! - [`FrozenWeight`] and [`load_hf_q8_pinned`]: a frozen base whose ten adapted linears stay
-//!   packed (MLX affine q8) and resident, each dequantised per use by [`forward_loss_lora_base`]
+//!   packed (MLX affine q8; q4 through the explicit [`load_hf_affine_pinned`]) and resident, each dequantised per use by [`forward_loss_lora_base`]
 //!   ([`bind_frozen_base`]); the dense entry points are the same code over
 //!   [`Qwen35Params::frozen_view`].
 //! - [`quant_base`]: the one writer of a quantised base (MLX affine q8 or q4): the packed file,
@@ -51,10 +51,10 @@ pub use forward::{
     LoraForward, Qwen35Tables, RightPadded,
 };
 pub use params::{
-    deinterleave_affine, fuse_grads, hf_tensors, load_hf, load_hf_pinned, load_hf_q8_pinned,
-    lora_targets, place_hf, place_hf_pinned, split_rows_affine, AttnParams, FrozenWeight,
-    GdnParams, HfKind, HfTensor, HfValues, LayerLora, LayerParams, LoraKind, LoraTarget, MixerLora,
-    MixerParams, Qwen35Lora, Qwen35Params, LORA_KINDS,
+    deinterleave_affine, fuse_grads, hf_tensors, load_hf, load_hf_affine_pinned, load_hf_pinned,
+    load_hf_q8_pinned, lora_targets, place_hf, place_hf_pinned, split_rows_affine, AttnParams,
+    FrozenWeight, GdnParams, HfKind, HfTensor, HfValues, LayerLora, LayerParams, LoraKind,
+    LoraTarget, MixerLora, MixerParams, Qwen35Lora, Qwen35Params, LORA_KINDS,
 };
 pub use spec::{Qwen35Mixer, Qwen35Spec};
 pub use step_provider::{DeviceHooks, LoraInit, OpenConfig, TapeStepProvider};

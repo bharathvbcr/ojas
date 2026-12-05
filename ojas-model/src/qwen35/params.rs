@@ -1251,7 +1251,8 @@ pub fn place_hf_pinned<B: BackendCore + ?Sized>(
 /// 2. `expected.quantizer` must say [`QuantStorage::ResidentPacked`]
 ///    ([`AdapterError::NotResidentRecord`]), `config` (the base's `config.json`) must name an
 ///    affine quantisation ([`AdapterError::ResidentQuantizerDisagrees`] when it names none), q4
-///    is [`AdapterError::UnsupportedResidentBits`] (it has goldens but no resident path), and
+///    is [`AdapterError::UnsupportedResidentBits`] (this default path stays q8;
+///    [`load_hf_affine_pinned`] is the explicit q4 opt-in), and
 ///    the record's `bits` and `group_size` must equal the config's
 ///    ([`AdapterError::ResidentQuantizerDisagrees`]);
 /// 3. a quantised tensor outside the ten adapted kinds is
@@ -1278,6 +1279,66 @@ pub fn load_hf_q8_pinned<B: Backend + ?Sized>(
     budget: &Budget,
     backend: &B,
 ) -> Result<Qwen35Params<Tensor, FrozenWeight<Tensor>>, AdapterError> {
+    load_resident(
+        spec,
+        path,
+        expected,
+        config,
+        prefix,
+        linears,
+        table,
+        budget,
+        backend,
+        &[AffineBits::Q8],
+    )
+}
+
+/// [`load_hf_q8_pinned`] that also accepts a 4-bit base: the explicit opt-in to a resident q4 base
+/// (the default loader accepts 8 bits only). Every step, refusal and memory bound is [`load_hf_q8_pinned`]'s except the
+/// width check of step 2, which accepts 4 and 8 bits (no other width is an [`AffineBits`]). Each
+/// placed part carries its spec, so the tape dequantises it at its own width. The default loader
+/// keeps refusing q4: a caller reaches a q4 base only by naming this function.
+#[allow(clippy::too_many_arguments)]
+pub fn load_hf_affine_pinned<B: Backend + ?Sized>(
+    spec: &Qwen35Spec,
+    path: &Path,
+    expected: &BaseIdentity,
+    config: &JsonValue,
+    prefix: &str,
+    linears: DType,
+    table: DType,
+    budget: &Budget,
+    backend: &B,
+) -> Result<Qwen35Params<Tensor, FrozenWeight<Tensor>>, AdapterError> {
+    load_resident(
+        spec,
+        path,
+        expected,
+        config,
+        prefix,
+        linears,
+        table,
+        budget,
+        backend,
+        &[AffineBits::Q4, AffineBits::Q8],
+    )
+}
+
+/// The one implementation of the resident loaders; `widths` are the code widths the caller
+/// accepts, any other is [`AdapterError::UnsupportedResidentBits`].
+#[allow(clippy::too_many_arguments)]
+fn load_resident<B: Backend + ?Sized>(
+    spec: &Qwen35Spec,
+    path: &Path,
+    expected: &BaseIdentity,
+    config: &JsonValue,
+    prefix: &str,
+    linears: DType,
+    table: DType,
+    budget: &Budget,
+    backend: &B,
+    widths: &[AffineBits],
+) -> Result<Qwen35Params<Tensor, FrozenWeight<Tensor>>, AdapterError> {
     let file = verify_base_file(path, expected)?;
     let st = SafeTensors::from_file(file).map_err(|e| AdapterError::Unreadable {
         file: expected.file_name.clone(),
@@ -1299,7 +1360,7 @@ pub fn load_hf_q8_pinned<B: Backend + ?Sized>(
             config: "no quantization block".to_string(),
         }
     })?;
-    if affine.bits() != AffineBits::Q8 {
+    if !widths.contains(&affine.bits()) {
         return Err(AdapterError::UnsupportedResidentBits {
             bits: affine.bits().bits(),
         });

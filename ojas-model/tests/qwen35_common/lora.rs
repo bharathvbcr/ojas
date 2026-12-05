@@ -68,6 +68,16 @@ pub const FQ8: Fixture = Fixture {
     base: "qwen35_tiny_fq8",
 };
 
+/// [`FQ8`] over the fake-quant q4 base (`qwen35_tiny_fq4`, mlx q4 g64): the same clauses and
+/// bounds, except that the (b') final-adapter clause is not met and not asserted (see
+/// `qwen35_lora_fq8.rs`). Its torch references were written by torch 2.14 (`FQ8`'s by 2.13; the file's
+/// metadata records the version).
+pub const FQ4: Fixture = Fixture {
+    dir: "qwen35_tiny_lora_fq4",
+    alpha: ALPHA,
+    base: "qwen35_tiny_fq4",
+};
+
 impl Fixture {
     pub fn base_dir(self) -> PathBuf {
         dir().parent().unwrap().join(self.base)

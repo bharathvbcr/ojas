@@ -94,3 +94,50 @@ fn b_prime_final_adapters_are_within_the_oracles_own_noise_floor() {
 fn a_prime_a_lora_linear_matches_torch_on_dx_da_db() {
     check_lora_linear(FQ8);
 }
+
+// ---- The same clauses over the fake-quant q4 base (`qwen35_tiny_fq4`, references `qwen35_tiny_lora_fq4`)
+
+/// The fq4 base changes exactly the wrapped linears, and differs from the fq8 base there.
+#[test]
+fn the_fq4_base_changes_exactly_the_wrapped_linears_and_is_not_fq8() {
+    let (f4, f8, bf) = (FQ4.base_file(), FQ8.base_file(), base_file());
+    let wrapped: Vec<String> = lora_targets(&spec(), &f4, PREFIX, &LORA_KINDS)
+        .unwrap()
+        .into_iter()
+        .map(|t| t.name)
+        .collect();
+    assert_eq!(wrapped.len(), 3 + 4 + 2 * 3);
+    for n in bf.names() {
+        let (x, y, z) = (read(&f4, n), read(&bf, n), read(&f8, n));
+        if wrapped.iter().any(|w| w == n) {
+            assert!(x != y, "{n} is unchanged by q4 quantisation");
+            assert!(x != z, "{n} is the q8 value");
+        } else {
+            assert_eq!(bits_of(&x), bits_of(&y), "{n} is not a byte copy");
+        }
+    }
+}
+
+fn bits_of(v: &[f32]) -> Vec<u32> {
+    v.iter().map(|x| x.to_bits()).collect()
+}
+
+#[test]
+fn fq4_a_prime_loss_and_adapter_gradients_match_torch() {
+    check_a_prime(FQ4);
+}
+
+#[test]
+fn fq4_c_prime_zero_b_is_the_identity_bit_for_bit() {
+    check_c_prime(FQ4);
+}
+
+#[test]
+fn fq4_b_prime_twenty_step_losses_match_torch_and_repeat_bit_for_bit() {
+    check_b_prime_losses(FQ4);
+}
+
+// The (b') final-adapter clause is NOT MET over this fixture and is not asserted: layer 1's
+// o_proj lora_A lands at 4.19e-4 of its peak from the fp64 trajectory, above the bound of
+// 3 x torch fp32's own floor on it (3.14e-4), and ojas is closer to fp64 than torch fp32 on none
+// of the 26 final tensors. q4 therefore carries every clause q8 carries except this one.
