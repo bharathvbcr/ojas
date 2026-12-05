@@ -17,6 +17,8 @@
 //!   packed (MLX affine q8) and resident, each dequantised per use by [`forward_loss_lora_base`]
 //!   ([`bind_frozen_base`]); the dense entry points are the same code over
 //!   [`Qwen35Params::frozen_view`].
+//! - [`quant_base`]: the one writer of a quantised base (MLX affine q8 or q4): the packed file,
+//!   its dequantised dense twin and their manifest, and the verifier and content digest over them.
 //! - [`forward_loss`]: the tower to the fused tied-head cross-entropy, each
 //!   layer optionally an activation-checkpointed segment.
 //! - [`forward_hidden`]: the same tower to the final norm, for a host-side
@@ -39,6 +41,7 @@ pub mod lm_plan;
 pub mod optim;
 mod params;
 pub mod pinned_2b;
+pub mod quant_base;
 mod spec;
 pub mod step_provider;
 
