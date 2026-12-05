@@ -1,0 +1,322 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Hardware Backends &amp; Device Architecture · ojas reference</title>
+  <meta name="description" content="This machine is an Apple M5 Pro (system_profiler: Metal 4, 20 GPU cores, vendor Apple 0x106b). Neither nvcc nor /opt/rocm is present.">
+  <meta name="keywords" content="ojas, hardware backends &amp; device architecture, rust deep learning, machine learning, pytorch alternative, neural network, autograd, tensors, metal, wgpu">
+  <meta name="author" content="Bharath Chandra Vaddaram">
+  <meta name="robots" content="index, follow">
+  <meta name="theme-color" content="#08080a">
+  <link rel="canonical" href="https://ojas.vbcr.dev/reference/backends.html">
+  <meta property="og:type" content="article">
+  <meta property="og:site_name" content="ojas">
+  <meta property="og:url" content="https://ojas.vbcr.dev/reference/backends.html">
+  <meta property="og:title" content="Hardware Backends &amp; Device Architecture · ojas reference">
+  <meta property="og:description" content="This machine is an Apple M5 Pro (system_profiler: Metal 4, 20 GPU cores, vendor Apple 0x106b). Neither nvcc nor /opt/rocm is present.">
+  <meta property="og:image" content="https://ojas.vbcr.dev/assets/ojas-og.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="Hardware Backends &amp; Device Architecture · ojas reference">
+  <meta property="og:locale" content="en_US">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Hardware Backends &amp; Device Architecture · ojas reference">
+  <meta name="twitter:description" content="This machine is an Apple M5 Pro (system_profiler: Metal 4, 20 GPU cores, vendor Apple 0x106b). Neither nvcc nor /opt/rocm is present.">
+  <meta name="twitter:image" content="https://ojas.vbcr.dev/assets/ojas-og.png">
+  <meta name="twitter:image:alt" content="Hardware Backends &amp; Device Architecture · ojas reference">
+  <link rel="icon" href="../assets/favicon-32.png" type="image/png" sizes="32x32">
+  <link rel="apple-touch-icon" href="../assets/apple-touch-icon.png" sizes="180x180">
+  <link rel="manifest" href="../site.webmanifest">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Fira+Code:wght@400;500;600&family=Plus+Jakarta+Sans:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>tailwind.config={darkMode:'class',theme:{extend:{colors:{brand:{50:'#fff1f2',100:'#ffe4e6',200:'#fecdd3',300:'#fda4af',400:'#fb7185',500:'#f43f5e',600:'#e11d48',700:'#be123c',800:'#9f1239',900:'#881337',950:'#4c0519',crimson:'#ff2d55',ruby:'#d90429',flame:'#ff4b2b',glow:'#ff3366'}},fontFamily:{sans:['"Plus Jakarta Sans"','system-ui','-apple-system','sans-serif'],mono:['"Fira Code"','ui-monospace','monospace']},boxShadow:{'glow-red':'0 0 35px -5px rgba(255,45,85,0.35)','glow-subtle':'0 0 20px -5px rgba(255,45,85,0.15)'}}}}</script>
+  <link rel="stylesheet" href="../assets/ojas.css">
+  <link rel="stylesheet" href="../assets/reference.css">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "TechArticle",
+    "headline": "Hardware Backends \u0026 Device Architecture · ojas reference",
+    "description": "This machine is an Apple M5 Pro (system_profiler: Metal 4, 20 GPU cores, vendor Apple 0x106b). Neither nvcc nor /opt/rocm is present.",
+    "url": "https://ojas.vbcr.dev/reference/backends.html",
+    "image": "https://ojas.vbcr.dev/assets/ojas-og.png",
+    "author": {
+      "@type": "Person",
+      "name": "Bharath Chandra Vaddaram",
+      "url": "https://bharath.vbcr.dev/"
+    },
+    "publisher": {
+      "@type": "Organization",
+      "name": "ojas",
+      "url": "https://ojas.vbcr.dev"
+    }
+  }
+  </script>
+</head>
+<body class="font-sans antialiased bg-[#08080a] text-slate-100 min-h-screen relative bg-grid">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="sticky top-0 z-50 glass-nav">
+    <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-3">
+      <a href="../" class="flex items-center gap-3 shrink-0">
+        <img src="../assets/ojas-tile-512.png" alt="ojas" class="w-9 h-9" width="36" height="36">
+        <span class="text-xl font-extrabold tracking-wider font-mono text-gradient-red">ojas</span>
+      </a>
+      <nav class="flex items-center gap-1 text-sm" aria-label="Site">
+        <a href="../#labs" class="hidden sm:inline px-2.5 py-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/5 transition">Labs</a>
+        <a href="../#benchmarks" class="hidden sm:inline px-2.5 py-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/5 transition">Benchmarks</a>
+        <a href="../#guide" class="px-2.5 py-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/5 transition">Guide</a>
+        <a href="./" class="px-2.5 py-1.5 rounded-lg text-white bg-white/10 transition" aria-current="page">Reference</a>
+        <a href="https://github.com/bharathvbcr/ojas" rel="noopener" class="px-2.5 py-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/5 transition">GitHub</a>
+      </nav>
+    </div>
+  </header>
+  <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 grid lg:grid-cols-[16rem_minmax(0,1fr)] xl:grid-cols-[16rem_minmax(0,1fr)_13rem] gap-8">
+    <aside class="ref-side"><details class="lg:open-always" open>
+<summary class="lg:hidden">Reference pages</summary>
+<nav class="ref-nav" aria-label="Reference">
+<a href="./" class="ref-nav-home">All reference pages</a>
+<p class="ref-nav-cat">Design and contracts</p>
+<ul>
+<li><a href="adapter-checkpoint.html">Adapter checkpoint, layout version 1</a></li>
+<li><a href="adaptive-resources.html">Adaptive resources audit</a></li>
+<li><a href="architecture.html">ojas Architecture &amp; System Design</a></li>
+<li><a href="backends.html" class="current" aria-current="page">Hardware Backends &amp; Device Architecture</a></li>
+<li><a href="checkpoint-v1.html">Checkpoint v1 Specification</a></li>
+<li><a href="data-formats.html">Image data formats</a></li>
+<li><a href="dtype-policy.html">Dtype Policy (v1)</a></li>
+<li><a href="framework-design.html">Framework layer design (approved; items 1–13 landed)</a></li>
+<li><a href="io-ownership.html">Decision: ojas owns safetensors IO and checkpoints</a></li>
+<li><a href="modular-extensions.html">Modular Compute Extensions Architecture</a></li>
+<li><a href="op-coverage.html">Op Coverage — nanolab Default GPT</a></li>
+<li><a href="shape-contract.html">Shape contract: ojas_core::shapes</a></li>
+</ul>
+<p class="ref-nav-cat">Status and plans</p>
+<ul>
+<li><a href="baseline.html">p0-env Baseline</a></li>
+<li><a href="lappi-lora-mac-runbook.html">Runbook: Lappi decision-model LoRA on the M5 Pro, bf16 then quantised (2026-10-17)</a></li>
+<li><a href="metal-deferred-faults.html">Metal deferred-fault contract</a></li>
+<li><a href="pytorch-parity-plan.html">PyTorch parity plan</a></li>
+<li><a href="status.html">ojas Status &amp; Verification Matrix</a></li>
+<li><a href="status-archive-2026-10-05.html">ojas Status Archive: test runs through 2026-10-05</a></li>
+<li><a href="typed-storage-plan.html">Typed Host Storage: Plan</a></li>
+<li><a href="unification-plan.html">Unification Plan: ojas as the Training Framework, tessl as the Metal Extension</a></li>
+</ul>
+<p class="ref-nav-cat">Benchmarks</p>
+<ul>
+<li><a href="bench-cpu-vs-torch.html">CPU Reference versus PyTorch CPU Benchmarks</a></li>
+<li><a href="bench-gpu-vs-torch.html">GPU Backends versus PyTorch MPS</a></li>
+<li><a href="bench-plots.html">Benchmark Plots, Every Result Folder</a></li>
+</ul>
+<p class="ref-nav-cat">Audits</p>
+<ul>
+<li><a href="audit.html">Audit Notes &amp; Structural Defect Countermeasures</a></li>
+<li><a href="audit-close.html">Audit Close &amp; Liveness Verification</a></li>
+<li><a href="audit-cpu-hot.html">CPU hot path for one step</a></li>
+<li><a href="audit-larger-step.html">Larger-step section times</a></li>
+<li><a href="audit-phase2.html">Phase 2 audit</a></li>
+<li><a href="audit-phase3.html">Phase 3 audit</a></li>
+<li><a href="audit-resources.html">Resource governor audit</a></li>
+</ul>
+<p class="ref-nav-cat">Crates</p>
+<ul>
+<li><a href="readme.html">Project README</a></li>
+<li><a href="crate-ojas-autograd.html">ojas-autograd</a></li>
+<li><a href="crate-ojas-capi.html">ojas-capi</a></li>
+<li><a href="crate-ojas-cluster.html">ojas-cluster</a></li>
+<li><a href="crate-ojas-core.html">ojas-core</a></li>
+<li><a href="crate-ojas-cpu.html">ojas-cpu</a></li>
+<li><a href="crate-ojas-data.html">ojas-data</a></li>
+<li><a href="crate-ojas-device.html">ojas-device</a></li>
+<li><a href="crate-ojas-gusset-engine.html">ojas-gusset-engine</a></li>
+<li><a href="crate-ojas-hip.html">ojas-hip</a></li>
+<li><a href="crate-ojas-infer.html">ojas-infer</a></li>
+<li><a href="crate-ojas-io.html">ojas-io</a></li>
+<li><a href="crate-ojas-kernels.html">ojas-kernels</a></li>
+<li><a href="crate-ojas-metal.html">ojas-metal</a></li>
+<li><a href="crate-ojas-model.html">ojas-model</a></li>
+<li><a href="crate-ojas-oracle.html">ojas-oracle</a></li>
+<li><a href="crate-ojas-qwen35.html">ojas-qwen35</a></li>
+<li><a href="crate-ojas-simd.html">ojas-simd</a></li>
+<li><a href="crate-ojas-wgpu.html">ojas-wgpu</a></li>
+</ul>
+</nav>
+</details></aside>
+    <main id="main" class="min-w-0">
+      <p class="ref-crumb"><a href="./">Reference</a> / Design and contracts</p>
+      <article class="prose-ojas">
+<h1 id="hardware-backends--device-architecture">Hardware Backends &amp; Device Architecture <a class="anchor" href="#hardware-backends--device-architecture" aria-label="Link to this section">#</a></h1>
+<p>Survey date: 2026-10-01.</p>
+<p>This machine is an <strong>Apple M5 Pro</strong> (<code>system_profiler</code>: Metal 4, 20 GPU cores, vendor Apple <code>0x106b</code>). Neither <code>nvcc</code> nor <code>/opt/rocm</code> is present.</p>
+<hr>
+<h2 id="who-selects-the-device">Who Selects the Device <a class="anchor" href="#who-selects-the-device" aria-label="Link to this section">#</a></h2>
+<p>There is no device router in Rust. <code>ojas-device</code> defines the <code>Device</code> kinds (<code>Cpu</code>, <code>Metal</code>, <code>Cuda</code>, <code>Hip</code>, <code>Vulkan</code>), <code>require_kind</code> (returns <code>DeviceMismatch</code> when two kinds differ), <code>probe()</code> (host CPU only; GPU probes live in the crates that link those runtimes), what those crates share (<code>poll_until</code>, the one bounded device wait, and <code>free_bytes_fit</code>, the free-memory check), and memory planning (<code>ResourcePlan</code>, <code>ResourcePolicy</code>). It does not open a GPU and does not choose a backend.</p>
+<p>A caller chooses a backend by constructing it in Rust (<code>CpuBackend</code>, <code>MetalBackend</code>, <code>WgpuBackend</code>), or through the Go <code>LoadModel(ctx, path, LoadOptions{Device: ...})</code> or <code>NewModel</code> call, which <code>ojas-capi</code> turns into a session on one backend at load time:</p>
+<figure class="diagram"><pre class="mermaid">flowchart TD
+    LoadOn[&#34;Go LoadModel(ctx, path, LoadOptions)&#34;] --&gt; Kind{&#34;opts.Device&#34;}
+
+    Kind --&gt;|DeviceCPU| CPU[&#34;CpuBackend (1 thread)&#34;]
+    Kind --&gt;|&#34;DeviceCPUParallel (threads 1..=256; 0 or &gt;256 refused)&#34;| CPUP[&#34;CpuBackend, threads&#34;]
+    Kind --&gt;|DeviceCPUAuto| CPUA[&#34;CpuBackend (threads from ResourcePlan thread_ceiling)&#34;]
+    Kind --&gt;|DeviceMetal| Metal{&#34;Metal device opens?&#34;}
+    Kind --&gt;|DeviceWgpu| Wgpu{&#34;wgpu adapter opens?&#34;}
+
+    Metal --&gt;|Yes| MetalB[&#34;MetalBackend session\nTrainStep / GenerateIDs on device&#34;]
+    Metal --&gt;|No| MetalErr[&#34;Load returns explicit device error\n(NO silent CPU session)&#34;]
+    Wgpu --&gt;|Yes| WgpuB[&#34;WgpuBackend session\nTrainStep / GenerateIDs on device&#34;]
+    Wgpu --&gt;|No| WgpuErr[&#34;Load returns explicit wgpu error\n(NO silent CPU session)&#34;]</pre></figure>
+<aside class="alert alert-important"><p class="alert-title">Important</p><p><strong>Zero Silent Fallback Policy:</strong> HIP has no Go device selector and does not implement <code>Backend</code>. The C API refuses device code 5 (CUDA) at load. If Metal or wgpu cannot open their respective hardware contexts, <code>LoadModel</code> or <code>NewModel</code> returns an immediate error—<strong>it will never silently substitute a CPU session</strong>.</p>
+<p><strong>CPU Auto Thread Selection:</strong> <code>DeviceCPUAuto</code> automatically queries <code>ResourcePlan::thread_ceiling</code> (usable host CPUs capped by cgroup CPU quota) to configure the CPU thread pool. If the host CPU count is unreadable, load is refused rather than guessed.</p>
+</aside>
+<p>On a GPU session, <code>TrainStep</code> reads back only the loss; the device tape keeps activations resident. <code>to_host</code> reads in 1 MiB pieces and checkpoint load in 64 KiB pieces, so the peak is the window plus one piece (<a href="typed-storage-plan.html"><code>typed-storage-plan.md</code></a>). Every backend validates shapes through one shared contract before reserving budget (<a href="shape-contract.html"><code>shape-contract.md</code></a>), and Metal reports device faults at the next <code>sync</code> like wgpu (<a href="metal-deferred-faults.html"><code>metal-deferred-faults.md</code></a>). Every backend implements <code>optimizer_scratch_bytes</code> so training preflights memory requirements before optimizer updates take place.</p>
+<p>Device tensors: <code>Tensor::from_device</code> wraps a backend buffer, <code>to_host</code> copies it back and is counted per budget tree by <code>Budget::device_readbacks</code>, and <code>device_buffer_mut</code> requires sole ownership. The default <code>Backend::upload</code> returns <code>Unsupported</code> for a host tensor on a non-CPU backend, so a backend that has not implemented upload does not silently compute on the host.</p>
+<hr>
+<h2 id="memory-residency--zero-copy-lifecycle">Memory Residency &amp; Zero-Copy Lifecycle <a class="anchor" href="#memory-residency--zero-copy-lifecycle" aria-label="Link to this section">#</a></h2>
+<figure class="diagram"><pre class="mermaid">flowchart LR
+    subgraph HostRAM[&#34;Host RAM&#34;]
+        HostTen[&#34;Host Tensor (typed Vec: f32, u32 or u16)&#34;]
+        Audit[&#34;Budget::device_readbacks Audit Counter&#34;]
+    end
+
+    subgraph GPUMem[&#34;GPU Unified / VRAM&#34;]
+        DeviceTen[&#34;Device Tensor (DeviceBuffer)&#34;]
+    end
+
+    HostTen --&gt;|&#34;Backend::upload() [Explicit]&#34;| DeviceTen
+    DeviceTen --&gt;|&#34;Tensor::to_host() [Counted Transfer]&#34;| HostTen
+    DeviceTen -.-&gt;|Triggered on download| Audit</pre></figure>
+<aside class="alert alert-caution"><p class="alert-title">Caution</p><p>Host tensor accessors (<code>to_f32_vec</code>, <code>f32_slice</code>) refuse device-resident tensors immediately rather than reading them back implicitly across the bus. This prevents unmetered PCIe/memory bus bottlenecks from corrupting latency profiles.</p>
+</aside>
+<hr>
+<h2 id="backend-status-2026-10-05-apple-m5-pro">Backend Status (2026-10-05, Apple M5 Pro) <a class="anchor" href="#backend-status-2026-10-05-apple-m5-pro" aria-label="Link to this section">#</a></h2>
+<div class="table-wrap"><table>
+<thead><tr><th>Backend</th><th>Implements <code>Backend</code></th><th>Numerics</th><th>Tests</th><th>Notes</th></tr></thead>
+<tbody>
+<tr><td><code>CpuBackend</code> (<code>ojas-cpu</code>)</td><td>Yes</td><td><code>Fast</code> default; <code>Exact</code> opt-in</td><td>634 passed, 19 ignored</td><td>Exact: packed GEMM, persistent thread pool, bit-identical to golden digests across thread counts. Fast on macOS: $\ge 2^{13}$ multiply-adds (<code>FAST_WHOLE_CALL_MACS</code>) dispatch to Accelerate <code>cblas_sgemm</code>; smaller stay on <code>tile_fast</code>. Off macOS cutoff $2^{21}$. Fast fused cross-entropy exponentials. Hardened layout, pointwise parallelization across scoped worker threads, in-place AdamW, embedding lookup, general attention (bidirectional/cross-attention with score bias and key-length masks), spatial ops forward/backward (conv2d, conv_transpose2d, max_pool2d, bilinear interpolate, interleaved RoPE; window padding/crop), encoder ops forward/backward (two-pass f64 LayerNorm, channel LayerNorm, exact f64 group_norm forward, erf GELU with <code>gelu_erf_backward_exact</code>, linear bias, broadcast add/mul, softmax), and target-excluded cross-entropy on collapsed rows</td></tr>
+<tr><td><code>ojas-simd</code></td><td>No (kernels for <code>ojas-cpu</code>)</td><td>—</td><td>61 passed</td><td>NEON single-thread throughput has no committed measurement. Accelerate alone does 512×768×768 in 0.41 ms, about 1.47 TFLOP/s (<code>bench-cpu-vs-torch.md:164</code>), and 2048³ in 9.7 ms, about 1.77 TFLOP/s (<code>bench-cpu-vs-torch.md:451</code>, recorded under load); <code>baseline.md:100-103</code> records 772–1112 GFLOP/s best f32 through NumPy on Accelerate. ARM64 NEON embedding gather, nanolab head pair splitting, token bands, Apple Accelerate vDSP/vForce vectorization, vector sign/abs/neg, and IEEE 754 edge float handling</td></tr>
+<tr><td><code>MetalBackend</code> (<code>ojas-metal</code>)</td><td>Yes, device-resident: 116 of the 118 <code>Backend</code> methods; <code>group_norm_backward</code> and <code>autocast_region</code> are trait defaults (<code>group_norm_backward</code> refuses) (<code>docs/op-coverage.md</code>, per-method table; the 116 count and the two defaults re-checked at the 2026-11-23 land, 401310c, by the override count that table states)</td><td><code>Fast</code> default (<code>f32</code>; opt-in <code>bf16</code> accumulation via <code>with_bf16_accumulation</code>). <code>Exact</code> opt-in (<code>with_numerics</code>) sends linear products and the grouped conv2d GEMM through tessl <code>gemm_fixed_order_*</code>; bf16 accumulation does not redirect that path. Metal&#39;s fixed-order GEMMs flush every subnormal value to zero (operands, products, partial sums and results), so bit-identity with CPU Exact holds only when no operand, product, partial sum or result is subnormal; this is a property of the Apple GPU path (hardware or driver), not a build setting (tessl card ft-02eec315)</td><td>855 passed, 24 ignored</td><td>Tiled causal attention and general attention (routed to <code>tessl encoder_attn</code> for plain self-attention $T_q = T_k$ at D=32/64 when <code>bf16_accumulation</code> is off, native decoupled $T_q \times T_k$ TensorOps flash cross-attention <code>ojas_attn_fwd_d32</code> and <code>ojas_attn_fwd_d64</code> without $O(m^2)$ pad-q zero-padding, tile-register additive logit bias <code>boxRPB</code> via buffers <code>13..18</code>, split-K tiled attention for short queries or D=16, scalar fallback; cross-attention floor <code>flash_min_groups()</code>), head dim above 256 refused (<code>METAL_MAX_GENERAL_HEAD_DIM</code>) except in the causal forward, which refuses above 512 (<code>METAL_MAX_HEAD_DIM</code>), and in a non-causal <code>attention_forward</code> routed to tessl <code>encoder_attn</code>, which runs 512 on that kernel&#39;s own limit. Opt-in step-by-step IEEE-754 RNE <code>bf16</code> accumulation (<code>with_bf16_accumulation(true)</code> / <code>set_bf16_accumulation(true)</code>) across GEMM (<code>ojas_gemm_bf16_accum</code>), spatial and hybrid convolutions, the attention forwards (attention backward refuses under this mode with <code>OjasError::Unsupported</code>), per-head gate, all norm forwards/backwards, softmax/CE/LCE, <code>seq_mean</code>, <code>l2_normalize</code>, <code>max_pool2d_backward</code>, <code>interpolate_bilinear</code>, <code>embedding_backward</code>, broadcast/bias/residual/GDN-decay reductions, <code>accumulate_grad</code>, and <code>muon_ns5_step</code>. Spatial ops: conv2d (im2col+GEMM at arbitrary stride/pad, 1x1 stride 1 pad 0 NN GEMM skipping im2col, bf16 lane selection on bf16-exact operands, direct depthwise kernel <code>ojas_dwconv</code>, and GPU backward), conv_transpose2d forward/backward, max_pool2d forward/backward, bilinear interpolate (<code>ojas_bilinear</code>), interleaved RoPE (<code>ojas_rope</code> mode 2). Planned permute (<code>ojas_permute_runs</code>, <code>ojas_permute_tile</code>). Encoder/vision forward and backward ops: group_norm (3-pass GPU kernel with large-mean residual correction), LayerNorm, channel LayerNorm, GELU, ReLU (<code>ojas_relu_fwd</code>), softmax, linear_bias, broadcast add/mul, concat, slice, and fill. Target-excluded cross-entropy on collapsed rows (<code>ojas_ce_fused</code>, <code>ojas_lce_*</code>). In-kernel <code>ST_IN</code>/<code>ST_OUT</code> finiteness folding across RMSNorm, LayerNorm, RoPE, Per-Head Gate, and FlashAttention forward/backward, plus the standalone scalar grid-stride scan <code>ojas_check_finite</code> (one thread per 4 elements; there is no <code>float4</code> variant). Zero-copy UMA adoption via <code>SharedBuf::to_gpu_buffer()</code> on <code>Backend::upload</code>. Public <code>set_mem_cap</code>/<code>mem_cap</code> API. Faults surface at the next <code>sync</code> (<a href="metal-deferred-faults.html"><code>metal-deferred-faults.md</code></a>). Attention forward/backward, device-resident training step. Readbacks counted per budget tree</td></tr>
+<tr><td><code>WgpuBackend</code> (<code>ojas-wgpu</code>)</td><td>Yes, device-resident</td><td><code>Fast</code>, 1e-4 relative tolerance</td><td>351 passed, 7 ignored</td><td>Muon NS5 in f32, checked against CPU. Register-promoted tiled GEMM (<code>acc0..acc15</code> <code>vec4&lt;f32&gt;</code> registers with unbranched full-tile fast paths) and tiled FlashAttention-2 (<code>acc0..</code>, <code>dk0..</code>, <code>dv0..</code>, <code>q_reg0..</code> registers with <code>(d4, c)</code> loop inversion), head dim above 256 refused. Gradient accumulation (<code>accumulate_grad</code>), KV cache writes, tiled linear cross-entropy (<code>linear_ce</code>), and deferred fault reporting at next <code>sync</code></td></tr>
+<tr><td><code>ojas-kernels</code></td><td>No (shared geometry and sources)</td><td>—</td><td>18 passed</td><td>Launch geometry (<code>gemm_grid</code>, <code>attention_tiles</code>, <code>ATTENTION_MAX_HEAD_DIM</code>), WGSL modules in <code>src/wgsl/</code> with template-expanded register accumulators for attention and GEMM, NaN-safe parity harness</td></tr>
+<tr><td><code>ojas-cuda</code></td><td>Not in this repository: the CUDA backend is a separate extension (<code>ojas-cuda</code>, its own repository) that implements <code>Backend</code> against these crates</td><td>—</td><td>—</td><td>Nothing in this workspace depends on it, and this repository&#39;s CI does not build it</td></tr>
+<tr><td><code>ojas-hip</code></td><td>No (full backend planned)</td><td>—</td><td>13 passed (feature off)</td><td>Copy probe behind <code>--features hip</code>; no kernel. Device ordinal is explicit (<code>open_ordinal</code>)</td></tr>
+</tbody></table></div>
+<aside class="alert alert-warning"><p class="alert-title">Warning</p><p><code>WgpuBackend</code> enforces $d_{\text{head}} \le 256$ for attention operations (<code>ATTENTION_MAX_HEAD_DIM</code>). <code>MetalBackend</code>&#39;s causal attention forward runs to 512 (<code>METAL_MAX_HEAD_DIM</code>) while the Metal backward, cached attention and general forward kernels stop at 256 (<code>METAL_MAX_GENERAL_HEAD_DIM</code>); a non-causal <code>attention_forward</code> routed to tessl&#39;s <code>encoder_attn</code> also runs 512. A larger head dimension raises <code>OjasError::UnsupportedHeadDim</code> loud and early. Causal SDPA accepts grouped-query head counts on CPU, Metal and wgpu.</p>
+</aside>
+<blockquote><p>Attention and a non-finite <code>V</code> row: it is a fault on every backend, because the query at that position always attends to its own key. On Metal the tiled attention kernel zeroes <code>P</code> (not <code>V</code>) outside the window and multiplies the whole 64-key tile, so a non-finite <code>V</code> row in a visited tile reaches <code>O</code> as <code>0 * NaN</code> for every row that visits the tile, and the output check reports the op&#39;s <code>NonFinite</code> at the next <code>sync</code>; the backward checks every operand up front. wgpu skips out-of-window keys, so only the rows that see the key are non-finite; the CPU refuses the call before it runs (<code>attention_masked_nonfinite.rs</code> in each backend&#39;s tests).</p>
+</blockquote>
+<hr>
+<h2 id="modular-extensions-architecture">Modular Extensions Architecture <a class="anchor" href="#modular-extensions-architecture" aria-label="Link to this section">#</a></h2>
+<p>In addition to in-tree backends, ojas coordinates execution with dedicated, out-of-tree modular extensions that provide specialized hardware runtimes and mathematical substrates:</p>
+<figure class="diagram"><pre class="mermaid">flowchart TD
+    Ojas[&#34;ojas (Universal Training Framework)&#34;]
+    
+    subgraph MetalExtension[&#34;Apple Silicon Extension&#34;]
+        OMetal[&#34;ojas-metal (Adapter)&#34;]
+        Tessl[&#34;tessl (Metal 4 Runtime &amp; Mac Inference)&#34;]
+    end
+    
+    subgraph SparseExtension[&#34;Sparse Computing Extension&#34;]
+        Sparsl[&#34;sparsl (Deterministic SpMV &amp; Affine Scan)&#34;]
+    end
+    
+    Ojas --&gt; OMetal
+    OMetal --&gt;|Zero-Copy UMA &amp; Kernels| Tessl
+    Ojas -.-&gt;|Sparse Tensors &amp; Masks| Sparsl</pre></figure>
+<h3 id="1-tessl-dedicated-apple-silicon--metal-4-extension">1. <code>tessl</code>: Dedicated Apple Silicon / Metal 4 Extension <a class="anchor" href="#1-tessl-dedicated-apple-silicon--metal-4-extension" aria-label="Link to this section">#</a></h3>
+<ul>
+<li><strong>Role:</strong> High-performance GPU tensor runtime for Apple Silicon and Mac inference engine.
+</li>
+<li><strong>Contract:</strong> Implements <code>ojas_core::MappedBuffer</code> (<code>SharedBuf</code>), providing zero-copy UMA sharing between host pointers and GPU device addresses, gated by timeline fences (<code>Timeline</code>, <code>HostLease</code>). Memory allocations are accounted under <code>ojas_core::Budget</code> with <code>BudgetTrimHandler</code> clearing freelist caches under pressure.
+</li>
+<li><strong>Why Separate:</strong> Isolates Xcode 26 toolchain and Metal AOT shader compilation (<code>-std=metal4.0</code>) from the universal cross-platform Rust training engine.
+</li>
+</ul>
+<h3 id="2-sparsl-dedicated-sparse-computing-extension">2. <code>sparsl</code>: Dedicated Sparse Computing Extension <a class="anchor" href="#2-sparsl-dedicated-sparse-computing-extension" aria-label="Link to this section">#</a></h3>
+<ul>
+<li><strong>Role:</strong> Deterministic sparse and scan compute kernels (CSR/CSC, SpMV, prefix scans over affine maps, event-driven simulation).
+</li>
+<li><strong>Contract:</strong> Provides fail-closed backend gates (<code>BackendUnavailable</code> rather than silent fallback) and validated sparse operators (<code>SparseOp</code>). Bridges to ojas for sparse gradient masking, sparse attention recompute maps, and event gating.
+</li>
+<li><strong>Why Separate:</strong> Isolates sparse crossover profiling and heavy property-based testing suites (<code>proptest</code>, mutation suites) from dense neural network training loops.
+</li>
+</ul>
+<p>See <a href="modular-extensions.html"><code>modular-extensions.md</code></a> for full contracts and design details.</p>
+<hr>
+<h2 id="package-adoption-decisions">Package Adoption Decisions <a class="anchor" href="#package-adoption-decisions" aria-label="Link to this section">#</a></h2>
+<figure class="diagram"><pre class="mermaid">flowchart LR
+    subgraph Adopted[&#34;Adopted Frameworks&#34;]
+        WGPU[&#34;wgpu (30.0.1)\nPortable compute launcher&#34;]
+        Pollster[&#34;pollster (1.0.1)\nBlocks async adapter acquisition&#34;]
+        HipSys[&#34;hip-runtime-sys (0.1.2)\nOptional feature &#39;hip&#39;&#34;]
+        Tessl[&#34;tessl (0.2.0)\nApple Metal 4 training kernels&#34;]
+    end
+
+    subgraph Rejected[&#34;Rejected Frameworks&#34;]
+        Burn[&#34;Burn (hand port, ~2,900 ms/step vs 56.6 ms/step; see table)&#34;]
+        Candle[&#34;Candle (Avoid heavy generic dependency)&#34;]
+        Cubecl[&#34;CubeCL (Indirect compiler dependency)&#34;]
+        Gorgonia[&#34;Go GPU modules (Keep Gusset C-ABI boundary)&#34;]
+    end</pre></figure>
+<h3 id="adopted">Adopted <a class="anchor" href="#adopted" aria-label="Link to this section">#</a></h3>
+<div class="table-wrap"><table>
+<thead><tr><th>Package</th><th>Version</th><th>License</th><th>Role</th><th style="text-align:center">Decision</th><th>Rationale</th></tr></thead>
+<tbody>
+<tr><td><code>wgpu</code></td><td><code>30.0.1</code></td><td>MIT OR Apache-2.0</td><td>Portable compute launcher</td><td style="text-align:center"><strong>Adopt</strong></td><td>Executes portable WGSL across Vulkan and Metal (DX12 is compiled in by wgpu but never requested, <code>ojas-wgpu/src/lib.rs:67-68</code>).</td></tr>
+<tr><td><code>pollster</code></td><td><code>1.0.1</code></td><td>MIT OR Apache-2.0</td><td>Future blocker</td><td style="text-align:center"><strong>Adopt</strong></td><td>Minimal future executor for <code>request_adapter()</code>.</td></tr>
+<tr><td><code>hip-runtime-sys</code></td><td><code>0.1.2</code></td><td>MIT OR Apache-2.0</td><td>AMD HIP runtime bindings</td><td style="text-align:center"><strong>Adopt (Feature)</strong></td><td>Direct C-ABI bindings for ROCm/HIP. Feature <code>hip</code> off by default.</td></tr>
+<tr><td><code>tessl</code></td><td><code>0.2.0</code></td><td>MIT OR Apache-2.0</td><td>Apple Metal 4 kernels</td><td style="text-align:center"><strong>Keep</strong></td><td>Native Apple Silicon GEMM and normalization.</td></tr>
+</tbody></table></div>
+<h3 id="rejected">Rejected <a class="anchor" href="#rejected" aria-label="Link to this section">#</a></h3>
+<div class="table-wrap"><table>
+<thead><tr><th>Package</th><th>Version</th><th>Reason for Rejection</th></tr></thead>
+<tbody>
+<tr><td><code>burn</code></td><td><code>0.21.0</code></td><td>Heavy runtime; ~2,900–3,400 ms/step vs 56.6 ms/step native, per the arch02 metal-native README, an imported research tree kept outside this repository (re-verified 2026-07-12, M5 Pro, B=16, f32). The Burn side is that README&#39;s hand-ported baseline (&#34;burn-port sota&#34;), not a tuned Burn run, and no artifact for it is kept here (unverified).</td></tr>
+<tr><td><code>candle-core</code></td><td><code>0.11.0</code></td><td>Avoid broad general runtime dependency on performance-critical paths.</td></tr>
+<tr><td><code>cubecl</code></td><td><code>0.10.0</code></td><td>JIT kernel compiler layer; ojas relies on static native Metal &amp; WGSL shaders.</td></tr>
+<tr><td>Go GPU modules</td><td>—</td><td>Go GPU engines (<code>gorgonia</code>, <code>gocu</code>) add GC interference. The in-process gusset C-ABI boundary keeps compute in Rust.</td></tr>
+</tbody></table></div>
+<hr>
+<h2 id="hip-decision">HIP Decision <a class="anchor" href="#hip-decision" aria-label="Link to this section">#</a></h2>
+<p>Recorded 2026-10-08 by the user: <code>ojas-hip</code> will become a full <code>ojas_core::Backend</code> on ROCm. The roadmap, the CI runner it needs, and its acceptance gates are in <a href="https://github.com/bharathvbcr/ojas/blob/main/tasks/gp-hip-backend.md" rel="noopener"><code>tasks/gp-hip-backend.md</code></a>. Until that lands, <code>ojas-hip</code> remains the copy probe described above, and no engine path can select HIP: the C API has no HIP device code and the Go API no HIP selector, so a HIP request is refused at load.</p>
+<p>The probe already reports failures in the classes the backend will keep: a missing runtime or device (HIP status 3, 4, 35, 100, 101, or an ordinal outside <code>hipGetDeviceCount</code>) is <code>NoDevice</code>; out of memory (2) is <code>Capacity</code>; every other status from a device that answered, including copy, stream and event failures, is <code>Launch</code>. Every <code>unsafe</code> site carries a <code>// SAFETY:</code> comment. The runtime calls are declared locally to return the raw <code>c_int</code> status rather than hip-runtime-sys&#39;s <code>hipError_t</code> enum, so a status the binding does not list is an error value, not undefined behaviour.</p>
+<h2 id="hip-verification-status">HIP Verification Status <a class="anchor" href="#hip-verification-status" aria-label="Link to this section">#</a></h2>
+<p><strong>Reported</strong> from an earlier session; not re-run on 2026-10-01.</p>
+<div class="table-wrap"><table>
+<thead><tr><th>Check</th><th>Command</th><th>Reported Result</th></tr></thead>
+<tbody>
+<tr><td><strong>HIP Default</strong></td><td><code>cargo test -p ojas-hip</code></td><td><strong>Passed:</strong> <code>tests::default_build_reports_not_compiled</code></td></tr>
+<tr><td><strong>HIP Bindings</strong></td><td><code>cargo check -p ojas-hip --features hip</code></td><td><strong>Skipped:</strong> Build stopped in <code>hip-runtime-sys</code> (no <code>/opt/rocm</code>). 2026-10-08: <code>cargo clippy -p ojas-hip --features hip --all-targets -- -D warnings</code> passed with <code>HIP_PATH</code> pointing at an empty stub <code>include/hip/hip_runtime_api.h</code> (type-check only; the build script only checks that file exists and nothing links)</td></tr>
+<tr><td><strong>HIP Execution</strong></td><td>Copy probe (there is no HIP kernel)</td><td><strong>Skipped:</strong> <code>--features hip</code> was not built; no <code>/opt/rocm</code> and no AMD GPU</td></tr>
+</tbody></table></div>
+      </article>
+      <p class="ref-source">Rendered from <a href="https://github.com/bharathvbcr/ojas/blob/main/docs/backends.md" rel="noopener"><code>docs/backends.md</code></a>. If this page and the repository disagree, the repository wins.</p>
+      <nav class="ref-pager" aria-label="Previous and next">
+        <a href="architecture.html" rel="prev"><span>Previous</span>ojas Architecture &amp; System Design</a>
+        <a href="checkpoint-v1.html" rel="next" class="next"><span>Next</span>Checkpoint v1 Specification</a>
+      </nav>
+    </main>
+    <nav class="ref-toc" aria-label="On this page"><p>On this page</p><ol>
+<li><a href="#who-selects-the-device">Who Selects the Device</a></li>
+<li><a href="#memory-residency--zero-copy-lifecycle">Memory Residency &amp; Zero-Copy Lifecycle</a></li>
+<li><a href="#backend-status-2026-10-05-apple-m5-pro">Backend Status (2026-10-05, Apple M5 Pro)</a></li>
+<li><a href="#modular-extensions-architecture">Modular Extensions Architecture</a></li>
+<li class="sub"><a href="#1-tessl-dedicated-apple-silicon--metal-4-extension">1. tessl: Dedicated Apple Silicon / Metal 4 Extension</a></li>
+<li class="sub"><a href="#2-sparsl-dedicated-sparse-computing-extension">2. sparsl: Dedicated Sparse Computing Extension</a></li>
+<li><a href="#package-adoption-decisions">Package Adoption Decisions</a></li>
+<li class="sub"><a href="#adopted">Adopted</a></li>
+<li class="sub"><a href="#rejected">Rejected</a></li>
+<li><a href="#hip-decision">HIP Decision</a></li>
+<li><a href="#hip-verification-status">HIP Verification Status</a></li>
+</ol></nav>
+  </div>
+  <footer class="border-t border-white/10 bg-black py-8 mt-16 text-slate-500 text-xs">
+    <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex flex-col sm:flex-row items-center justify-between gap-3">
+      <span class="font-mono">ojas · dual licensed MIT OR Apache-2.0</span>
+      <span>Pages are rendered from the repository's markdown; <a class="underline hover:text-white" href="https://github.com/bharathvbcr/ojas/tree/main/docs" rel="noopener">the markdown is the source</a>.</span>
+    </div>
+  </footer>
+  <script src="../assets/reference.js"></script>
+</body>
+</html>

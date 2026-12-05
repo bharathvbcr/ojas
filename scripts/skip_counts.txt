@@ -1,0 +1,19 @@
+# Expected number of `OJAS-SKIP:` lines per test run, one `profile count` row each.
+# Read by scripts/check_skips.sh, which test.yml and scripts/ci_local.sh both call.
+# The gate requires equality, so a commit that adds or removes a skip must change
+# this file in the same commit.
+#
+#   linux          the Linux CI job: no Metal is compiled, OJAS_ALLOW_NO_GPU is unset (a wgpu
+#                  open failure panics), and the lavapipe adapter opens.
+#   darwin-gpu     scripts/ci_local.sh on a Mac with a Metal 4 device and TensorOps. A Mac
+#                  without TensorOps fails it on purpose, listing the TensorOps lines.
+#   macos-hosted   the hosted macOS job: its GPU has no Metal 4 command queue, so every Metal
+#                  open outside ojas-metal (whose tests only build there) skips under
+#                  OJAS_ALLOW_NO_GPU=1, and wgpu opens. Predicted by the job's own command with
+#                  OJAS_FORCE_NO_GPU=metal on a Mac with a Metal 4 GPU (2026-11-30, at 567dff6:
+#                  83 lines, all [metal], 378 suites, no failure).
+#   windows        reserved; no Windows job counts skips yet.
+linux 0
+darwin-gpu 0
+macos-hosted 83
+windows 0

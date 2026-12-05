@@ -1,0 +1,52 @@
+# Interface contract: the in-process engine the Go package drives through gusset.
+# Opcode table from the header of ojas-capi/src/engine.rs; Go wrappers from go/api.go;
+# error kinds from the comment above the sentinels in go/api.go and ErrorKind in
+# ojas-capi/src/lib.rs. Not an HTTP service; spec init places the contract file at
+# contracts/service.yaml.
+contract: ojas-engine
+transport: "gusset in-process worker pool; cgo into the static library built from ojas-gusset-engine (go/ffi.go, go/gusset.pc)"
+encoding: "little-endian fixed fields plus option records ({...}, ojas-capi/src/wire.rs Fields)"
+cancellation: "each handler polls the job's cancel flag before it starts; a model op polls it before every device op that cannot commit (ojas-capi/src/gate.rs)"
+opcodes:
+  1:  { name: LOAD, payload: "{path, device?, threads?, budget?, numerics?}", result: "id u64, tensors u32, budget u64", go: [LoadModel, LoadModelInfo] }
+  2:  { name: STEP_RETIRED, registered: false, note: "the payload-only Step; retired" }
+  3:  { name: GENERATE, payload: "id u64, mode u32 = 1, n u32, logits [f32; n]", result: "token u32", go: [Generate], note: "argmax of caller logits on the host; reads no model" }
+  4:  { name: FREE, payload: "id u64", result: empty, go: [Free] }
+  5:  { name: PANIC, payload: anything, result: "(panics)", note: "test-only; still registered in the production engine (tasks/gp-capi-go-surface.md)" }
+  6:  { name: NEW, payload: "spec fields, seed, placement fields", result: "id u64, tensors u32, budget u64", go: [NewModel, NewModelInfo] }
+  7:  { name: TRAIN_OPEN, payload: "id u64, train fields", result: empty, go: [OpenTrainer] }
+  8:  { name: TRAIN_STEP, payload: "id u64, mode u32; caller tokens for mode 1", result: "StepOut, 40 bytes", go: [TrainStep, TrainStepTokens] }
+  9:  { name: SAVE, payload: "id u64, directory", result: empty, go: [SaveCheckpoint] }
+  10: { name: RESUME, payload: "{path}, placement fields, train fields", result: "id u64, tensors u32, budget u64", go: [Resume, ResumeInfo] }
+  11: { name: TOKENIZER, payload: "id u64, {vocab_json, merges_txt}", result: empty, go: [LoadTokenizer] }
+  12: { name: TOKENIZE, payload: "id u64, mode u32; text (1 encode, 4 piece id) or ids (2 decode, 3 lossy decode)", result: "ids, text, or one id", go: [Tokenize, Detokenize, DetokenizeLossy, TokenID] }
+  13: { name: SAMPLE, payload: "id u64, {temperature, top_k?, top_p?, seed, max_new_tokens, stop?, prompt}", result: "[u32]", go: [GenerateIDs, GenerateGreedy] }
+  14: { name: INSPECT, payload: "relative path", result: "tensors u32", go: [Inspect] }
+  15: { name: SET_MEMORY_CEILING, payload: "bytes u64", result: empty, go: [SetMemoryCeiling] }
+  16: { name: SYSTEM_PROFILE, payload: "empty, budget u64, or budget u64 + flags u32", result: "profile record (ojas-capi/src/profile.rs)", go: [SystemProfile, DeviceProfile] }
+step_result:
+  # StepResult in go/api.go, decoded from the 40-byte StepOut.
+  Loss: f32
+  GradNorm: f32
+  MatrixLR: f64
+  AdamLR: f64
+  Step: u64
+  Tokens: u64
+devices:
+  DeviceCPU: "CPU reference"
+  DeviceCPUParallel: "CPU with Threads up to MaxCPUThreads (256); larger is refused, not clamped"
+  DeviceCPUAuto: "CPU with a thread count derived from SystemProfile; an unreadable CPU count is refused"
+  DeviceMetal: "fails closed when no device opens"
+  DeviceWgpu: "fails closed when no adapter opens"
+  DeviceCUDA: "reserved and refused: LoadModel, NewModel and Resume return an error naming CUDA and create nothing"
+error_kinds:
+  # Prefix chosen from the typed Rust error at the point of production, never from message
+  # text; a prefix anywhere else in a message selects nothing.
+  "ojas:E_CAPACITY": { go: ErrCapacity, meaning: "a byte budget, the memory ceiling, the 64-session table or a context length does not fit" }
+  "ojas:E_DEVICE_LOST": { go: ErrDeviceLost, meaning: "the device was lost; may leave the model poisoned" }
+  "ojas:E_TIMEOUT": { go: ErrTimeout, meaning: "a device wait ran out of budget; work is queued, not faulted; retry is safe, re-issuing committed work is not" }
+  "ojas:E_BUSY": { go: ErrBusy, meaning: "another call holds this model id" }
+  "ojas:E_NONFINITE": { go: ErrNonFinite, meaning: "NaN or infinity in a loss, gradient or logit" }
+  "ojas:E_POISONED": { go: ErrPoisoned, meaning: "a failed optimizer step left the trainer partly updated, or a call panicked holding the model; resume from a checkpoint" }
+  "ojas:E_PRESSURE": { go: ErrPressure, meaning: "critical memory pressure; the call was refused before it started" }
+  "ojas:E_TARGET": { go: ErrTarget, meaning: "SaveCheckpoint named a directory that is neither empty nor an earlier checkpoint" }

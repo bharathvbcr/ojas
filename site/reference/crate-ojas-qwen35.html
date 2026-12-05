@@ -1,0 +1,191 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>ojas-qwen35 · ojas reference</title>
+  <meta name="description" content="The host-neutral half of ojas&#39;s Qwen3.5 training route: the config reader, the tower&#39;s tensor names, the optimizer groups and the state-directory format. It has no training step.">
+  <meta name="keywords" content="ojas, ojas-qwen35, rust deep learning, machine learning, pytorch alternative, neural network, autograd, tensors, metal, wgpu">
+  <meta name="author" content="Bharath Chandra Vaddaram">
+  <meta name="robots" content="index, follow">
+  <meta name="theme-color" content="#08080a">
+  <link rel="canonical" href="https://ojas.vbcr.dev/reference/crate-ojas-qwen35.html">
+  <meta property="og:type" content="article">
+  <meta property="og:site_name" content="ojas">
+  <meta property="og:url" content="https://ojas.vbcr.dev/reference/crate-ojas-qwen35.html">
+  <meta property="og:title" content="ojas-qwen35 · ojas reference">
+  <meta property="og:description" content="The host-neutral half of ojas&#39;s Qwen3.5 training route: the config reader, the tower&#39;s tensor names, the optimizer groups and the state-directory format. It has no training step.">
+  <meta property="og:image" content="https://ojas.vbcr.dev/assets/ojas-og.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="ojas-qwen35 · ojas reference">
+  <meta property="og:locale" content="en_US">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="ojas-qwen35 · ojas reference">
+  <meta name="twitter:description" content="The host-neutral half of ojas&#39;s Qwen3.5 training route: the config reader, the tower&#39;s tensor names, the optimizer groups and the state-directory format. It has no training step.">
+  <meta name="twitter:image" content="https://ojas.vbcr.dev/assets/ojas-og.png">
+  <meta name="twitter:image:alt" content="ojas-qwen35 · ojas reference">
+  <link rel="icon" href="../assets/favicon-32.png" type="image/png" sizes="32x32">
+  <link rel="apple-touch-icon" href="../assets/apple-touch-icon.png" sizes="180x180">
+  <link rel="manifest" href="../site.webmanifest">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Fira+Code:wght@400;500;600&family=Plus+Jakarta+Sans:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>tailwind.config={darkMode:'class',theme:{extend:{colors:{brand:{50:'#fff1f2',100:'#ffe4e6',200:'#fecdd3',300:'#fda4af',400:'#fb7185',500:'#f43f5e',600:'#e11d48',700:'#be123c',800:'#9f1239',900:'#881337',950:'#4c0519',crimson:'#ff2d55',ruby:'#d90429',flame:'#ff4b2b',glow:'#ff3366'}},fontFamily:{sans:['"Plus Jakarta Sans"','system-ui','-apple-system','sans-serif'],mono:['"Fira Code"','ui-monospace','monospace']},boxShadow:{'glow-red':'0 0 35px -5px rgba(255,45,85,0.35)','glow-subtle':'0 0 20px -5px rgba(255,45,85,0.15)'}}}}</script>
+  <link rel="stylesheet" href="../assets/ojas.css">
+  <link rel="stylesheet" href="../assets/reference.css">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "TechArticle",
+    "headline": "ojas-qwen35 · ojas reference",
+    "description": "The host-neutral half of ojas's Qwen3.5 training route: the config reader, the tower's tensor names, the optimizer groups and the state-directory format. It has no training step.",
+    "url": "https://ojas.vbcr.dev/reference/crate-ojas-qwen35.html",
+    "image": "https://ojas.vbcr.dev/assets/ojas-og.png",
+    "author": {
+      "@type": "Person",
+      "name": "Bharath Chandra Vaddaram",
+      "url": "https://bharath.vbcr.dev/"
+    },
+    "publisher": {
+      "@type": "Organization",
+      "name": "ojas",
+      "url": "https://ojas.vbcr.dev"
+    }
+  }
+  </script>
+</head>
+<body class="font-sans antialiased bg-[#08080a] text-slate-100 min-h-screen relative bg-grid">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="sticky top-0 z-50 glass-nav">
+    <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-3">
+      <a href="../" class="flex items-center gap-3 shrink-0">
+        <img src="../assets/ojas-tile-512.png" alt="ojas" class="w-9 h-9" width="36" height="36">
+        <span class="text-xl font-extrabold tracking-wider font-mono text-gradient-red">ojas</span>
+      </a>
+      <nav class="flex items-center gap-1 text-sm" aria-label="Site">
+        <a href="../#labs" class="hidden sm:inline px-2.5 py-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/5 transition">Labs</a>
+        <a href="../#benchmarks" class="hidden sm:inline px-2.5 py-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/5 transition">Benchmarks</a>
+        <a href="../#guide" class="px-2.5 py-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/5 transition">Guide</a>
+        <a href="./" class="px-2.5 py-1.5 rounded-lg text-white bg-white/10 transition" aria-current="page">Reference</a>
+        <a href="https://github.com/bharathvbcr/ojas" rel="noopener" class="px-2.5 py-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/5 transition">GitHub</a>
+      </nav>
+    </div>
+  </header>
+  <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 grid lg:grid-cols-[16rem_minmax(0,1fr)] xl:grid-cols-[16rem_minmax(0,1fr)_13rem] gap-8">
+    <aside class="ref-side"><details class="lg:open-always" open>
+<summary class="lg:hidden">Reference pages</summary>
+<nav class="ref-nav" aria-label="Reference">
+<a href="./" class="ref-nav-home">All reference pages</a>
+<p class="ref-nav-cat">Design and contracts</p>
+<ul>
+<li><a href="adapter-checkpoint.html">Adapter checkpoint, layout version 1</a></li>
+<li><a href="adaptive-resources.html">Adaptive resources audit</a></li>
+<li><a href="architecture.html">ojas Architecture &amp; System Design</a></li>
+<li><a href="backends.html">Hardware Backends &amp; Device Architecture</a></li>
+<li><a href="checkpoint-v1.html">Checkpoint v1 Specification</a></li>
+<li><a href="data-formats.html">Image data formats</a></li>
+<li><a href="dtype-policy.html">Dtype Policy (v1)</a></li>
+<li><a href="framework-design.html">Framework layer design (approved; items 1–13 landed)</a></li>
+<li><a href="io-ownership.html">Decision: ojas owns safetensors IO and checkpoints</a></li>
+<li><a href="modular-extensions.html">Modular Compute Extensions Architecture</a></li>
+<li><a href="op-coverage.html">Op Coverage — nanolab Default GPT</a></li>
+<li><a href="shape-contract.html">Shape contract: ojas_core::shapes</a></li>
+</ul>
+<p class="ref-nav-cat">Status and plans</p>
+<ul>
+<li><a href="baseline.html">p0-env Baseline</a></li>
+<li><a href="lappi-lora-mac-runbook.html">Runbook: Lappi decision-model LoRA on the M5 Pro, bf16 then quantised (2026-10-17)</a></li>
+<li><a href="metal-deferred-faults.html">Metal deferred-fault contract</a></li>
+<li><a href="pytorch-parity-plan.html">PyTorch parity plan</a></li>
+<li><a href="status.html">ojas Status &amp; Verification Matrix</a></li>
+<li><a href="status-archive-2026-10-05.html">ojas Status Archive: test runs through 2026-10-05</a></li>
+<li><a href="typed-storage-plan.html">Typed Host Storage: Plan</a></li>
+<li><a href="unification-plan.html">Unification Plan: ojas as the Training Framework, tessl as the Metal Extension</a></li>
+</ul>
+<p class="ref-nav-cat">Benchmarks</p>
+<ul>
+<li><a href="bench-cpu-vs-torch.html">CPU Reference versus PyTorch CPU Benchmarks</a></li>
+<li><a href="bench-gpu-vs-torch.html">GPU Backends versus PyTorch MPS</a></li>
+<li><a href="bench-plots.html">Benchmark Plots, Every Result Folder</a></li>
+</ul>
+<p class="ref-nav-cat">Audits</p>
+<ul>
+<li><a href="audit.html">Audit Notes &amp; Structural Defect Countermeasures</a></li>
+<li><a href="audit-close.html">Audit Close &amp; Liveness Verification</a></li>
+<li><a href="audit-cpu-hot.html">CPU hot path for one step</a></li>
+<li><a href="audit-larger-step.html">Larger-step section times</a></li>
+<li><a href="audit-phase2.html">Phase 2 audit</a></li>
+<li><a href="audit-phase3.html">Phase 3 audit</a></li>
+<li><a href="audit-resources.html">Resource governor audit</a></li>
+</ul>
+<p class="ref-nav-cat">Crates</p>
+<ul>
+<li><a href="readme.html">Project README</a></li>
+<li><a href="crate-ojas-autograd.html">ojas-autograd</a></li>
+<li><a href="crate-ojas-capi.html">ojas-capi</a></li>
+<li><a href="crate-ojas-cluster.html">ojas-cluster</a></li>
+<li><a href="crate-ojas-core.html">ojas-core</a></li>
+<li><a href="crate-ojas-cpu.html">ojas-cpu</a></li>
+<li><a href="crate-ojas-data.html">ojas-data</a></li>
+<li><a href="crate-ojas-device.html">ojas-device</a></li>
+<li><a href="crate-ojas-gusset-engine.html">ojas-gusset-engine</a></li>
+<li><a href="crate-ojas-hip.html">ojas-hip</a></li>
+<li><a href="crate-ojas-infer.html">ojas-infer</a></li>
+<li><a href="crate-ojas-io.html">ojas-io</a></li>
+<li><a href="crate-ojas-kernels.html">ojas-kernels</a></li>
+<li><a href="crate-ojas-metal.html">ojas-metal</a></li>
+<li><a href="crate-ojas-model.html">ojas-model</a></li>
+<li><a href="crate-ojas-oracle.html">ojas-oracle</a></li>
+<li><a href="crate-ojas-qwen35.html" class="current" aria-current="page">ojas-qwen35</a></li>
+<li><a href="crate-ojas-simd.html">ojas-simd</a></li>
+<li><a href="crate-ojas-wgpu.html">ojas-wgpu</a></li>
+</ul>
+</nav>
+</details></aside>
+    <main id="main" class="min-w-0">
+      <p class="ref-crumb"><a href="./">Reference</a> / Crates</p>
+      <article class="prose-ojas">
+<h1 id="ojas-qwen35">ojas-qwen35 <a class="anchor" href="#ojas-qwen35" aria-label="Link to this section">#</a></h1>
+<p>The host-neutral half of ojas&#39;s Qwen3.5 training route: the config reader, the tower&#39;s tensor names, the optimizer groups and the state-directory format. <strong>It has no training step.</strong></p>
+<blockquote><p><strong>Record of the retirement (owner decision D5).</strong> The tessl whole-step provider shell (<code>Qwen35Step</code>, its gradient bank and host AdamW) was deleted from this crate in f678ba7 (2026-10-31), and tessl retired its own step, host AdamW and 13 training C-ABI exports the same day (tessl 102b89d, ABI 13 to 14). The gate set in <code>docs/unification-plan.md</code> (section 3, row P6) was a paired Tape-vs-tessl-provider A/B at Qwen3.5-0.8B-Base, T=2,048. No such A/B is recorded under <code>bench/results/</code>. The nearest evidence measures the Tape alone: its 2B step against transformers&#39; f32 reference (<code>2026-10-15-qwen35-2b-tape-gate</code>), and its memory and LoRA step cost (<code>2026-10-21-tape-provider-memory</code>, <code>2026-10-21-lora-stepcost-ab</code>). Neither repository still carries the provider, so running that A/B now means restoring it from history.</p>
+</blockquote>
+<h2 id="where-the-step-went">Where the step went <a class="anchor" href="#where-the-step-went" aria-label="Link to this section">#</a></h2>
+<p>ojas owns Metal training, through the Tape. A caller that ran <code>Qwen35Step</code> now builds the tower with <code>Qwen35TextConfig::tape_spec()</code> and steps it with <code>ojas_model::qwen35::TapeStepProvider</code>, which implements the <code>StepProvider</code> contract (defined once in <code>ojas-core/src/step.rs</code>; <code>ojas-train</code> re-exports it as <code>ojas_train::lappi::step</code>). tessl stays underneath as the Metal extension: the training kernels and per-op launchers (<code>gdn_train</code>, <code>qwen35_bwd</code>, <code>attn_train</code>, <code>cross_entropy</code>, <code>sq_norm</code>) are what <code>ojas-metal</code> dispatches. The same tower on the Tape is measured in <code>bench/results/2026-10-15-qwen35-2b-tape-gate/</code> and <code>bench/results/2026-10-21-lora-stepcost-ab/</code>.</p>
+<h2 id="what-stays">What stays <a class="anchor" href="#what-stays" aria-label="Link to this section">#</a></h2>
+<ul>
+<li><strong><code>config</code></strong>: <code>Qwen35TextConfig</code> reads <code>config.json</code> and refuses, by name, every field the Tape tower does not implement. It cross-checks against tessl&#39;s own reader (<code>tessl::qwen35_model::Qwen35Config</code>) and tessl&#39;s kernel constants (<code>GDN_TRAIN_DK</code>, <code>GDN_TRAIN_BV</code>, <code>ATTN_TRAIN_HEAD_DIM</code>), which is why this crate still depends on tessl on macOS. <code>tape_spec()</code> feeds the Tape tower.
+</li>
+<li><strong><code>names</code></strong>: <code>tower_tensors</code>, <code>Snapshot</code> and <code>check_header</code> list the tower&#39;s tensors and pre-flight a snapshot&#39;s header through ojas-io before any weight is read.
+</li>
+<li><strong><code>groups</code></strong>: <code>OptimizerPlan</code> builds per-parameter learning-rate scales and weight decays from the caller&#39;s rules, with no built-in exclusions.
+</li>
+<li><strong><code>state</code></strong>: the masters / <code>exp_avg</code> / <code>exp_avg_sq</code> shard format on disk (<code>plan_shards</code>, <code>write_kind</code>, <code>StateIndex</code>, <code>check_new_state_dir</code>). The provider that wrote and loaded it is gone; the format and its checked reader remain.
+</li>
+</ul>
+<p>Off macOS the crate is empty: tessl builds only there.</p>
+<h2 id="tests">Tests <a class="anchor" href="#tests" aria-label="Link to this section">#</a></h2>
+<p>CPU tests (macOS, no GPU): <code>cpu_config</code>, <code>cpu_names</code>, <code>cpu_groups</code>, <code>cpu_state_read</code>, <code>cpu_state_prevalidation</code>, <code>cpu_tape_spec</code>, <code>config_file_cap</code> (the bounded <code>from_file</code> read) and <code>cpu_surface</code> (the retirement pin: no source file names tessl&#39;s retired training layer, and <code>src/step.rs</code> is absent). GPU tests: <code>gpu_tape_provider</code> and <code>gpu_tape_2b</code> exercise the Tape provider on Metal, <code>gpu_memory_rows</code> measures its peak bytes (<code>#[ignore]</code>); <code>sharded_checkpoint_adversarial</code> covers the header pre-flight.</p>
+      </article>
+      <p class="ref-source">Rendered from <a href="https://github.com/bharathvbcr/ojas/blob/main/ojas-qwen35/README.md" rel="noopener"><code>ojas-qwen35/README.md</code></a>. If this page and the repository disagree, the repository wins.</p>
+      <nav class="ref-pager" aria-label="Previous and next">
+        <a href="crate-ojas-oracle.html" rel="prev"><span>Previous</span>ojas-oracle</a>
+        <a href="crate-ojas-simd.html" rel="next" class="next"><span>Next</span>ojas-simd</a>
+      </nav>
+    </main>
+    <nav class="ref-toc" aria-label="On this page"><p>On this page</p><ol>
+<li><a href="#where-the-step-went">Where the step went</a></li>
+<li><a href="#what-stays">What stays</a></li>
+<li><a href="#tests">Tests</a></li>
+</ol></nav>
+  </div>
+  <footer class="border-t border-white/10 bg-black py-8 mt-16 text-slate-500 text-xs">
+    <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex flex-col sm:flex-row items-center justify-between gap-3">
+      <span class="font-mono">ojas · dual licensed MIT OR Apache-2.0</span>
+      <span>Pages are rendered from the repository's markdown; <a class="underline hover:text-white" href="https://github.com/bharathvbcr/ojas/tree/main/docs" rel="noopener">the markdown is the source</a>.</span>
+    </div>
+  </footer>
+  <script src="../assets/reference.js"></script>
+</body>
+</html>

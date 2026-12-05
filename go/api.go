@@ -1,0 +1,809 @@
+// Package ojas is the in-process training and inference API.
+//
+// A model id names a nanolab GPT held on one device by the Rust engine
+// (ojas-capi). LoadModel reads one from a safetensors file, NewModel
+// initialises one, and Resume restores one with its trainer from a
+// checkpoint directory. OpenTrainer attaches a trainer over a token bin;
+// TrainStep and TrainStepTokens run optimizer steps on the device;
+// SaveCheckpoint writes the checkpoint directory. LoadTokenizer, Tokenize,
+// Detokenize, DetokenizeLossy and TokenID use the GPT-2 byte-level BPE;
+// GenerateIDs samples continuations
+// on the device. Every path is relative to SetModelRoot's directory.
+//
+// One gusset handle runs every call. The worker count defaults to 1 and
+// changes with SetPoolSize before the first call. WithDerivedPoolSize uses
+// runtime.GOMAXPROCS(0), capped at gusset.MaxPoolSize; the default stays 1
+// because the tests in this package open that pool. Payloads up to 4 KiB go
+// inline; larger ones go through a gusset Buffer. Those buffers share a
+// 64 MiB live budget (SetBufferBudget) so queued callers cannot each hold a
+// 1 GiB buffer. Weights are not sent. WithMemoryGovernor is off until called.
+//
+// Concurrency: calls on different ids overlap (with a pool larger than 1).
+// Two calls on one id never overlap: the second is refused with ErrBusy
+// while the first runs. With a pool of 1, calls run one at a time and
+// ErrBusy cannot occur.
+//
+// Cancellation: a cancelled or expired ctx returns its error at once
+// (errors.Is(err, context.Canceled) or context.DeadlineExceeded); gusset
+// detaches from the job. The engine stops the job at its next op, and a
+// TrainStep stopped that way commits nothing: the next TrainStep is the same
+// step. A cancel that lands after the step's last cancellable op (its
+// optimizer has started) does not stop it, and that step commits even though
+// the caller saw context.Canceled; the next result's Step says which
+// happened. Until the detached job stops, a pool of 1 queues the next call
+// behind it, and a larger pool returns ErrBusy for the same id.
+//
+// SaveCheckpoint polls the cancel before each tensor is downloaded and once
+// more before its swap, so a cancel stops it within one tensor's write; the
+// earlier checkpoint is then intact and no staging directory is left. A
+// cancel that lands after that last poll does not stop the swap: the new
+// checkpoint is in place even though the caller saw context.Canceled. The
+// model ops stop at their next op as above. LoadTokenizer polls before it
+// opens its files and again once both are parsed, and installs nothing when
+// cancelled; the two parses themselves (each file is capped at 32 MiB) run
+// to the end, so a cancel during them takes effect when they return. Not
+// cancellable once started: SetModelRoot, Free, SetMemoryCeiling, the
+// profile call, and the commit phase of TrainStep above. Tokenize,
+// Detokenize, DetokenizeLossy and TokenID check once before they run.
+//
+// Link the umbrella archive before `go test`. The gusset module's default
+// linker path is its own checkout, which does not contain ojas_engine_init,
+// so the test uses pkg-config. -a is required because Go's build cache does
+// not track libgusset.a. On Linux use PKG_CONFIG_PATH="$PWD/linux".
+//
+//	cargo build -p ojas-gusset-engine
+//	cd go && PKG_CONFIG_PATH="$PWD" go test -a -tags gusset_pkgconfig -count=1 -timeout 10m
+package ojas
+
+import (
+	"context"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"math"
+)
+
+// SetModelRoot is the directory every relative path is resolved under.
+func SetModelRoot(ctx context.Context, dir string) error {
+	if ctx == nil {
+		return errors.New("ojas: nil context")
+	}
+	return setRoot(dir)
+}
+
+// Device selectors for LoadOptions.Device.
+//
+// DeviceCPU and DeviceCPUParallel compute on the CPU. DeviceCPUParallel
+// splits large linears across Threads (1..=MaxCPUThreads). DeviceMetal
+// opens the Metal device at load and keeps the model there; DeviceWgpu does
+// the same with a wgpu device. With no such device the load fails with the
+// device's error ("metal:" or "wgpu:"), never a CPU session. Generate with
+// caller logits takes the argmax on the host.
+//
+// DeviceCPUAuto is DeviceCPUParallel with Threads chosen by the engine from
+// this machine: the usable CPUs, cut to a cgroup CPU quota, at most
+// MaxCPUThreads (SystemProfile's ThreadCeiling, clamped). Threads is not
+// read. A machine whose CPU count cannot be read is refused, not guessed.
+// Budgets are unchanged: BudgetBytes and the memory ceiling stay the
+// caller's.
+//
+// On Metal and wgpu a non-finite value (ErrNonFinite) or a lost device
+// (ErrDeviceLost) is detected on the device and reported when the call
+// synchronizes, so it may come from an earlier op of the same call. Every
+// call synchronizes before it returns, so it never comes from an earlier
+// call.
+//
+// DeviceCUDA is reserved and refused: LoadModel, NewModel and Resume return
+// an error naming CUDA and create nothing. The CUDA backend is the separate
+// ojas-cuda extension, which this engine does not link.
+const (
+	DeviceCPU         uint32 = deviceCPU
+	DeviceCPUParallel uint32 = deviceCPUParallel
+	DeviceMetal       uint32 = deviceMetal
+	DeviceWgpu        uint32 = deviceWgpu
+	DeviceCPUAuto     uint32 = deviceCPUAuto
+	DeviceCUDA        uint32 = deviceCUDA
+)
+
+// MaxCPUThreads is the largest Threads DeviceCPUParallel accepts. Larger
+// values are refused, not clamped.
+const MaxCPUThreads uint32 = 256
+
+// In-band error kinds. When an engine message starts with one of these
+// prefixes, errors.Is matches the corresponding sentinel. ojas-capi chooses
+// the kind from the typed Rust error (ojas-capi/src/lib.rs kind_of) or from
+// the session lock, never from message text, and puts it first; a prefix
+// anywhere else in a message (a user path, say) selects nothing.
+//
+//	ojas:E_CAPACITY:    a byte budget, the process memory ceiling, the
+//	                    64-session table or a context length: the work does
+//	                    not fit, and retrying the same call will not help
+//	ojas:E_DEVICE_LOST: the device was lost
+//	ojas:E_TIMEOUT:     a wait for the device ran out of its budget; the
+//	                    work is queued, not faulted; retry, see ErrTimeout
+//	ojas:E_BUSY:        another call holds this model id
+//	ojas:E_NONFINITE:   a NaN or infinity in a loss, gradient or logit
+//	ojas:E_POISONED:    the trainer was left partly updated by a failed
+//	                    optimizer step, or a call panicked holding the model
+//	ojas:E_PRESSURE:    the machine reports critical memory pressure, so a
+//	                    call that would allocate was refused before it
+//	                    started; transient, see ErrPressure
+//	ojas:E_TARGET:      SaveCheckpoint named an existing directory that is
+//	                    neither empty nor an earlier checkpoint; see ErrTarget
+var (
+	ErrCapacity = errors.New("ojas: capacity")
+	// ErrDeviceLost is a lost device. It may leave the model poisoned (a loss
+	// during a trainer's optimizer does); then every later call is ErrPoisoned.
+	ErrDeviceLost = errors.New("ojas: device lost")
+	// ErrTimeout is a wait for the device to finish recorded work that ran
+	// out of its budget (Metal: tessl's event-wait budget, 30 s unless
+	// TESSL_EVENT_WAIT_MS says otherwise). The work is slow, not faulted.
+	//
+	// What a call that returns ErrTimeout guarantees: the model is usable,
+	// not poisoned, and retrying is safe. Work the device had already
+	// accepted (a step, a write, a provider run: the Rust with_runtime
+	// closure) is committed, not complete: its effect lands exactly once
+	// when the device finishes, so never re-issue that work, which would
+	// apply it twice. The next call waits for the device first and returns
+	// ErrTimeout again if it is still slow. What it does not guarantee: a
+	// later call may still surface a fault the device owed for that work,
+	// as ErrPoisoned (a fault in a trainer's updated parameters) or
+	// ErrDeviceLost. A call that leaves the model poisoned never returns
+	// ErrTimeout. A call that failed before it committed anything may be
+	// repeated. The count of three below includes the backend's own waits
+	// while it encodes an op, not only the waits a caller asked for. A
+	// device that times out three waits in a row is lost instead
+	// (ErrDeviceLost): the limit is tessl's CONSECUTIVE_EVENT_WAIT_TIMEOUTS
+	// (tessl/src/runtime.rs), which a completed wait resets.
+	ErrTimeout   = errors.New("ojas: device wait timed out")
+	ErrBusy      = errors.New("ojas: busy")
+	ErrNonFinite = errors.New("ojas: non-finite")
+	// ErrPoisoned is the model's state, not the gusset handle's
+	// (gusset.ErrPoisoned). Every later TrainStep, SaveCheckpoint and
+	// GenerateIDs on the id refuses with it; Resume from a checkpoint.
+	ErrPoisoned = errors.New("ojas: model poisoned")
+	// ErrPressure refuses LoadModel, NewModel, OpenTrainer, TrainStep,
+	// TrainStepTokens, Resume, GenerateIDs, GenerateGreedy and Generate
+	// while the kernel reports critical memory pressure (macOS's pressure
+	// level; on Linux, pressure stall information). Nothing changed: the
+	// model and trainer are as they were, and SaveCheckpoint and Free still
+	// run. Back off and retry the same call; it is not ErrCapacity.
+	ErrPressure = errors.New("ojas: memory pressure")
+	// ErrTarget is SaveCheckpoint's refusal of an existing directory that is
+	// neither empty nor an earlier checkpoint. Every file in it is as it
+	// was; save to an absent path or an empty directory instead.
+	ErrTarget = errors.New("ojas: save target is not a checkpoint directory")
+)
+
+// Numerics selects a CPU session's arithmetic contract.
+type Numerics uint32
+
+const (
+	// NumericsDefault keeps the backend's default.
+	NumericsDefault Numerics = 0
+	// NumericsExact is ascending-index f32 without fused multiply-add;
+	// results are bitwise reproducible. CPU only.
+	NumericsExact Numerics = 1
+	// NumericsFast lets the CPU reorder reductions. CPU only.
+	NumericsFast Numerics = 2
+)
+
+// LoadOptions says where a new model id computes and what it may hold.
+type LoadOptions struct {
+	// Device is one of the Device constants. The zero value is DeviceCPU.
+	Device uint32
+	// Threads is read only for DeviceCPUParallel.
+	Threads uint32
+	// BudgetBytes caps what the model, its trainer and every call on it may
+	// allocate. 0 means 1 GiB. Every model's budget draws from the
+	// process-wide memory ceiling (SetMemoryCeiling, 1 GiB by default), so a
+	// BudgetBytes above the ceiling is ErrCapacity at load, and all open
+	// models together never pass it. A 124M training session needs several
+	// GiB: raise the ceiling first. On DeviceMetal and DeviceWgpu the budget
+	// is then planned against what the device reports, as DeviceProfile
+	// shows: a budget past the device's room (its memory less what the
+	// process holds and the memory the runtime may hold outside the
+	// budget, DevicePoolCacheBytes), or on shared memory past
+	// what the host can spare, is cut to that, never raised; a device with
+	// no room at all is ErrCapacity. LoadModelInfo, NewModelInfo and
+	// ResumeInfo return the budget the model got.
+	BudgetBytes uint64
+	// Numerics is CPU only; Metal and wgpu refuse anything but the default.
+	Numerics Numerics
+}
+
+func (o LoadOptions) put(r *record) *record {
+	r.u32(tagDevice, o.Device)
+	if o.Device == DeviceCPUParallel {
+		r.u32(tagThreads, o.Threads)
+	}
+	if o.BudgetBytes != 0 {
+		r.u64(tagBudget, o.BudgetBytes)
+	}
+	if o.Numerics != NumericsDefault {
+		r.u32(tagNumerics, uint32(o.Numerics))
+	}
+	return r
+}
+
+// ModelInfo is what LoadModelInfo, NewModelInfo and ResumeInfo return for
+// the model they create.
+type ModelInfo struct {
+	// ID names the model in every later call.
+	ID uint64
+	// Tensors counts its parameter tensors.
+	Tensors uint32
+	// BudgetBytes is what the model's budget allows: LoadOptions.BudgetBytes
+	// (1 GiB when 0), or less on DeviceMetal and DeviceWgpu when the device
+	// plan cut it to the device's room (see LoadOptions.BudgetBytes).
+	BudgetBytes uint64
+}
+
+// LoadModel reads a nanolab safetensors file (nanolab state_dict names, the
+// spec in __metadata__["ojas.spec"]) and returns a model id on opts.Device.
+// The path is relative to the model root, at most 4 KiB, and opened once
+// without following a final symlink. Every tensor is checked against the
+// spec before any is kept, and the weights are uploaded to the device.
+func LoadModel(ctx context.Context, path string, opts LoadOptions) (uint64, error) {
+	info, err := LoadModelInfo(ctx, path, opts)
+	return info.ID, err
+}
+
+// LoadModelInfo is LoadModel, returning the budget the model was given too.
+func LoadModelInfo(ctx context.Context, path string, opts LoadOptions) (ModelInfo, error) {
+	if ctx == nil {
+		return ModelInfo{}, errors.New("ojas: nil context")
+	}
+	if len(path) > inlineLimit {
+		return ModelInfo{}, errors.New("path exceeds 4096 bytes")
+	}
+	return session(ctx, opLoad, opts.put(new(record)).str(tagPath, path).bytes(nil))
+}
+
+// Inspect counts the tensors in a safetensors file from its header alone.
+// No model id is created.
+func Inspect(ctx context.Context, path string) (uint32, error) {
+	if len(path) > inlineLimit {
+		return 0, errors.New("path exceeds 4096 bytes")
+	}
+	out, err := callEngine(ctx, opInspect, []byte(path))
+	if err != nil {
+		return 0, err
+	}
+	if len(out) != 4 {
+		return 0, errors.New("inspect: short result")
+	}
+	return binary.LittleEndian.Uint32(out), nil
+}
+
+// ModelSpec is a nanolab GPT shape. The embedding is tied, and QK-norm, the
+// per-head gate and the value residual are always on.
+type ModelSpec struct {
+	Vocab, NEmbd, NLayer, NHead, NKVHead, HeadDim, Hidden, MaxSeq uint32
+	RopeBase, RMSEps                                              float64
+}
+
+// NewModel returns a model id holding a fresh nanolab init of spec: each
+// parameter is drawn from its own counter RNG keyed by seed and its name.
+func NewModel(ctx context.Context, spec ModelSpec, seed uint64, opts LoadOptions) (uint64, error) {
+	info, err := NewModelInfo(ctx, spec, seed, opts)
+	return info.ID, err
+}
+
+// NewModelInfo is NewModel, returning the budget the model was given too.
+func NewModelInfo(ctx context.Context, spec ModelSpec, seed uint64, opts LoadOptions) (ModelInfo, error) {
+	r := opts.put(new(record))
+	for _, f := range []struct{ tag, v uint32 }{
+		{tagVocab, spec.Vocab}, {tagNEmbd, spec.NEmbd}, {tagNLayer, spec.NLayer},
+		{tagNHead, spec.NHead}, {tagNKVHead, spec.NKVHead}, {tagHeadDim, spec.HeadDim},
+		{tagHidden, spec.Hidden}, {tagMaxSeq, spec.MaxSeq},
+	} {
+		r.u32(f.tag, f.v)
+	}
+	r.f64(tagRopeBase, spec.RopeBase).f64(tagRMSEps, spec.RMSEps).u64(tagSeed, seed)
+	return session(ctx, opNew, r.bytes(nil))
+}
+
+// ScheduleKind is the learning-rate schedule's shape.
+type ScheduleKind uint32
+
+const (
+	// ScheduleCosine warms up linearly, then decays by cosine.
+	ScheduleCosine ScheduleKind = 0
+	// ScheduleWSD warms up, holds, then decays over the last DecayFrac.
+	ScheduleWSD ScheduleKind = 1
+)
+
+// Schedule scales every group's peak learning rate per step.
+type Schedule struct {
+	Kind          ScheduleKind
+	Warmup, Total uint64
+	// DecayFrac is read only for ScheduleWSD.
+	DecayFrac float64
+}
+
+// BinFormat is a token bin's layout.
+type BinFormat uint32
+
+const (
+	// BinHeaderless is little-endian uint16 tokens and nothing else.
+	BinHeaderless BinFormat = 0
+	// BinFineWeb is the FineWeb 256 x int32 header, then uint16 tokens (or uint32 if magic is 20240801).
+	BinFineWeb BinFormat = 1
+	// BinHeaderlessU32 is little-endian uint32 tokens and nothing else.
+	BinHeaderlessU32 BinFormat = 2
+	// BinFineWebU32 is the FineWeb 256 x int32 header with magic 20240801, then uint32 tokens.
+	BinFineWebU32 BinFormat = 3
+)
+
+// NonFinitePolicy is what a non-finite loss or gradient does to the data
+// cursor. Either way a step that hits it before its optimizer returns
+// ErrNonFinite and commits nothing else. A non-finite value that only
+// surfaces after earlier parameters were updated (a device defers it to its
+// next sync) leaves the model poisoned and returns ErrPoisoned.
+type NonFinitePolicy uint32
+
+const (
+	// OnNonFiniteAbort keeps the cursor: the next step retries the batches.
+	OnNonFiniteAbort NonFinitePolicy = 0
+	// OnNonFiniteSkipBatch moves the cursor past them.
+	OnNonFiniteSkipBatch NonFinitePolicy = 1
+)
+
+// TrainConfig is a trainer's data and optimizer setup. Every field is sent;
+// a zero learning rate trains with a zero learning rate. NanolabTrainConfig
+// fills nanolab's optimizer defaults.
+type TrainConfig struct {
+	// TokenBin is a path under the model root.
+	TokenBin  string
+	BinFormat BinFormat
+	// Batch rows of Seq tokens per micro-batch, Accum micro-batches a step.
+	Batch, Seq, Accum uint32
+	// Seed keys the sampler's per-epoch permutation of windows.
+	Seed     uint64
+	Schedule Schedule
+	// MatrixLR is the Muon peak for hidden matrices; AdamLR the AdamW peak
+	// for the embedding and every vector.
+	MatrixLR, AdamLR float64
+	// GradClip is the global-norm clip: finite and positive. 0 is refused,
+	// not "no clipping": torch's clip_grad_norm_ with max_norm 0 zeroes every
+	// gradient, and so would this.
+	GradClip    float32
+	OnNonFinite NonFinitePolicy
+	// TokenizerHash names the tokenizer that made the bin. It is saved with
+	// every checkpoint and Resume refuses a different one.
+	TokenizerHash [32]byte
+	// Autocast selects the matmul-class region. 0 is off and is not sent,
+	// so an off payload stays the bytes it had before the field existed.
+	// 1 is bf16. Any other value is refused.
+	Autocast uint32
+}
+
+// NanolabTrainConfig is cfg with nanolab's optimizer defaults: Muon 0.025,
+// AdamW 6e-4, clip 1.0, abort on a non-finite value.
+func NanolabTrainConfig(tokenBin string, batch, seq, accum uint32, seed uint64, schedule Schedule) TrainConfig {
+	return TrainConfig{
+		TokenBin: tokenBin, BinFormat: BinHeaderless,
+		Batch: batch, Seq: seq, Accum: accum, Seed: seed, Schedule: schedule,
+		MatrixLR: 0.025, AdamLR: 6e-4, GradClip: 1.0, OnNonFinite: OnNonFiniteAbort,
+	}
+}
+
+func (c TrainConfig) put(r *record) *record {
+	r.str(tagTokenBin, c.TokenBin).u32(tagBinFormat, uint32(c.BinFormat))
+	r.u32(tagBatch, c.Batch).u32(tagSeq, c.Seq).u32(tagAccum, c.Accum).u64(tagDataSeed, c.Seed)
+	r.u32(tagSchedule, uint32(c.Schedule.Kind)).u64(tagWarmup, c.Schedule.Warmup).u64(tagTotal, c.Schedule.Total)
+	if c.Schedule.Kind == ScheduleWSD {
+		r.f64(tagDecayFrac, c.Schedule.DecayFrac)
+	}
+	r.f64(tagMatrixLR, c.MatrixLR).f64(tagAdamLR, c.AdamLR).f32(tagGradClip, c.GradClip)
+	r.u32(tagOnNonFinite, uint32(c.OnNonFinite))
+	if c.TokenizerHash != ([32]byte{}) {
+		r.raw(tagTokenizerHash, c.TokenizerHash[:])
+	}
+	if c.Autocast != 0 {
+		r.u32(tagAutocast, c.Autocast)
+	}
+	return r
+}
+
+// OpenTrainer attaches a trainer to id at step 0 over cfg.TokenBin. The
+// model's weights become the trainer's; a model that already trains is
+// refused. A refusal changes nothing.
+func OpenTrainer(ctx context.Context, id uint64, cfg TrainConfig) error {
+	payload := cfg.put(new(record)).bytes(binary.LittleEndian.AppendUint64(nil, id))
+	_, err := callEngine(ctx, opTrainOpen, payload)
+	return err
+}
+
+// StepResult is what one optimizer step did.
+type StepResult struct {
+	// Loss is the mean of the step's micro-batch losses.
+	Loss float32
+	// GradNorm is the global gradient norm before clipping.
+	GradNorm float32
+	// MatrixLR and AdamLR are the learning rates this step applied.
+	MatrixLR, AdamLR float64
+	// Step is the count of completed steps after this one.
+	Step uint64
+	// Tokens is the number of input tokens in the step.
+	Tokens uint64
+}
+
+// TrainStep runs one step on the trainer's next Accum sampled micro-batches.
+// It reads back the loss and nothing else. A step that fails before its
+// optimizer (ErrNonFinite, ErrCapacity, ErrDeviceLost, a cancellation)
+// commits nothing. One that fails in or after its optimizer leaves the model
+// poisoned and returns ErrPoisoned carrying the cause, except a lost device,
+// which returns ErrDeviceLost and still poisons it.
+//
+// If every update applied but the device's wait for them ran out of its
+// budget, the step is committed and TrainStep returns ErrTimeout with no
+// result: the step counts and its loss is not reported. The model is not
+// poisoned and repeating the step would apply it twice, so do not. The next
+// call on the id waits for the device first: it returns ErrTimeout again if
+// the device is still slow, and ErrPoisoned or ErrDeviceLost if the device
+// then reports a fault for that step.
+func TrainStep(ctx context.Context, id uint64) (StepResult, error) {
+	payload := binary.LittleEndian.AppendUint64(nil, id)
+	payload = binary.LittleEndian.AppendUint32(payload, stepSampled)
+	return trainStep(ctx, payload)
+}
+
+// TrainStepTokens runs one step on caller micro-batches: x[i] and y[i] are
+// row-major [rows, seq] input and target ids, seq the trainer's Seq. The
+// sampler's cursor does not move.
+func TrainStepTokens(ctx context.Context, id uint64, seq uint32, x, y [][]uint32) (StepResult, error) {
+	payload, err := encodeTokens(id, seq, x, y)
+	if err != nil {
+		return StepResult{}, err
+	}
+	return trainStep(ctx, payload)
+}
+
+func encodeTokens(id uint64, seq uint32, x, y [][]uint32) ([]byte, error) {
+	if seq == 0 {
+		return nil, errors.New("ojas: seq is 0")
+	}
+	if len(x) == 0 || len(x) != len(y) {
+		return nil, fmt.Errorf("ojas: %d input and %d target micro-batches", len(x), len(y))
+	}
+	if err := fitUint32(len(x)); err != nil {
+		return nil, err
+	}
+	total := 0
+	for i := range x {
+		if len(x[i]) != len(y[i]) || len(x[i]) == 0 || len(x[i])%int(seq) != 0 {
+			return nil, fmt.Errorf("ojas: micro-batch %d has %d inputs and %d targets; each must be a non-zero multiple of seq %d", i, len(x[i]), len(y[i]), seq)
+		}
+		if err := fitUint32(len(x[i]) / int(seq)); err != nil {
+			return nil, err
+		}
+		total += 2 * len(x[i])
+	}
+	payload := make([]byte, 0, 20+8*len(x)+4*total)
+	payload = binary.LittleEndian.AppendUint64(payload, id)
+	payload = binary.LittleEndian.AppendUint32(payload, stepTokens)
+	payload = binary.LittleEndian.AppendUint32(payload, uint32(len(x)))
+	payload = binary.LittleEndian.AppendUint32(payload, seq)
+	for i := range x {
+		payload = binary.LittleEndian.AppendUint32(payload, uint32(len(x[i])/int(seq)))
+		for _, v := range x[i] {
+			payload = binary.LittleEndian.AppendUint32(payload, v)
+		}
+		for _, v := range y[i] {
+			payload = binary.LittleEndian.AppendUint32(payload, v)
+		}
+	}
+	return payload, nil
+}
+
+func trainStep(ctx context.Context, payload []byte) (StepResult, error) {
+	out, err := callEngine(ctx, opTrainStep, payload)
+	if err != nil {
+		return StepResult{}, err
+	}
+	if len(out) != 40 {
+		return StepResult{}, errors.New("train step: short result")
+	}
+	le := binary.LittleEndian
+	return StepResult{
+		Loss:     math.Float32frombits(le.Uint32(out[0:4])),
+		GradNorm: math.Float32frombits(le.Uint32(out[4:8])),
+		MatrixLR: math.Float64frombits(le.Uint64(out[8:16])),
+		AdamLR:   math.Float64frombits(le.Uint64(out[16:24])),
+		Step:     le.Uint64(out[24:32]),
+		Tokens:   le.Uint64(out[32:40]),
+	}, nil
+}
+
+// SaveCheckpoint writes id's trainer to the checkpoint directory dir under
+// the model root: model.safetensors (loadable by LoadModel and torch),
+// optim.safetensors and state.ojck. dir may not exist yet; its parent must.
+// The directory is written beside dir and swapped in whole. An existing dir
+// is replaced only when it is empty or an earlier checkpoint (it holds
+// state.ojck and nothing but the three files above, each a regular file;
+// names are compared exactly, so STATE.OJCK is not state.ojck; Finder's
+// .DS_Store, as a regular file, is tolerated beside them or alone, and goes
+// with the old directory). Any other
+// existing directory, such as a runs directory or one holding a symlink, is
+// refused with ErrTarget and every file in it is left as it was. Any other error leaves an
+// earlier checkpoint as it was too, and a cancel does (see the package
+// comment). A poisoned trainer is refused.
+func SaveCheckpoint(ctx context.Context, id uint64, dir string) error {
+	if len(dir) > inlineLimit {
+		return errors.New("path exceeds 4096 bytes")
+	}
+	payload := append(binary.LittleEndian.AppendUint64(nil, id), dir...)
+	_, err := callEngine(ctx, opSave, payload)
+	return err
+}
+
+// Resume returns a new model id with the trainer saved in dir, continuing
+// the same run on opts.Device. cfg must equal the saved TrainConfig field
+// for field, TokenizerHash included; this is how the run is identified, so
+// Resume takes it rather than trusting the directory. A refusal creates
+// nothing.
+func Resume(ctx context.Context, dir string, opts LoadOptions, cfg TrainConfig) (uint64, error) {
+	info, err := ResumeInfo(ctx, dir, opts, cfg)
+	return info.ID, err
+}
+
+// ResumeInfo is Resume, returning the budget the model was given too.
+func ResumeInfo(ctx context.Context, dir string, opts LoadOptions, cfg TrainConfig) (ModelInfo, error) {
+	if len(dir) > inlineLimit {
+		return ModelInfo{}, errors.New("path exceeds 4096 bytes")
+	}
+	r := cfg.put(opts.put(new(record))).str(tagPath, dir)
+	return session(ctx, opResume, r.bytes(nil))
+}
+
+// LoadTokenizer gives id a GPT-2 byte-level BPE from a Hugging Face
+// vocab.json and merges.txt under the model root (each at most 32 MiB).
+func LoadTokenizer(ctx context.Context, id uint64, vocabJSON, mergesTXT string) error {
+	r := new(record).str(tagVocabJSON, vocabJSON).str(tagMergesTXT, mergesTXT)
+	_, err := callEngine(ctx, opTokenizer, r.bytes(binary.LittleEndian.AppendUint64(nil, id)))
+	return err
+}
+
+// Tokenize encodes text with id's tokenizer (GPT-2 ordinary encoding:
+// special tokens are plain text).
+func Tokenize(ctx context.Context, id uint64, text string) ([]uint32, error) {
+	payload := binary.LittleEndian.AppendUint64(nil, id)
+	payload = binary.LittleEndian.AppendUint32(payload, tokenizeText)
+	out, err := callEngine(ctx, opTokenize, append(payload, text...))
+	if err != nil {
+		return nil, err
+	}
+	return decodeIDs(out)
+}
+
+// Detokenize decodes ids with id's tokenizer. Ids that do not form UTF-8
+// are an error. Text over 32 MiB is refused.
+func Detokenize(ctx context.Context, id uint64, ids []uint32) (string, error) {
+	return detokenize(ctx, id, tokenizeIDs, ids)
+}
+
+// DetokenizeLossy is Detokenize with each invalid UTF-8 sequence replaced by
+// U+FFFD, so ids that stop inside a character (a generation cut off at
+// MaxNewTokens) still decode.
+func DetokenizeLossy(ctx context.Context, id uint64, ids []uint32) (string, error) {
+	return detokenize(ctx, id, tokenizeLossy, ids)
+}
+
+func detokenize(ctx context.Context, id uint64, mode uint32, ids []uint32) (string, error) {
+	payload := binary.LittleEndian.AppendUint64(nil, id)
+	payload = binary.LittleEndian.AppendUint32(payload, mode)
+	for _, v := range ids {
+		payload = binary.LittleEndian.AppendUint32(payload, v)
+	}
+	out, err := callEngine(ctx, opTokenize, payload)
+	if err != nil {
+		return "", err
+	}
+	return string(out), nil
+}
+
+// EndOfText is GPT-2's end-of-text piece. TokenID(ctx, id, EndOfText) is its
+// id (50256 in GPT-2's vocab.json), for SampleOptions.Stop.
+const EndOfText = "<|endoftext|>"
+
+// TokenID returns the id of one vocabulary piece of id's tokenizer, spelled
+// as vocab.json spells it (a special token such as EndOfText as itself;
+// other pieces in GPT-2's byte alphabet, so " the" is "Ġthe"). A piece the
+// vocabulary does not hold is an error. Tokenize still encodes a special
+// token's text as ordinary text.
+func TokenID(ctx context.Context, id uint64, piece string) (uint32, error) {
+	payload := binary.LittleEndian.AppendUint64(nil, id)
+	payload = binary.LittleEndian.AppendUint32(payload, tokenizePieceID)
+	out, err := callEngine(ctx, opTokenize, append(payload, piece...))
+	if err != nil {
+		return 0, err
+	}
+	if len(out) != 4 {
+		return 0, errors.New("tokenize: short result")
+	}
+	return binary.LittleEndian.Uint32(out), nil
+}
+
+// SampleOptions controls GenerateIDs. Temperature 0 is greedy. TopK 0 and
+// TopP 0 are off; otherwise TopK >= 1 and TopP in (0, 1].
+type SampleOptions struct {
+	Temperature  float32
+	TopK         uint32
+	TopP         float32
+	Seed         uint64
+	MaxNewTokens uint32
+	// Stop ends generation right after one of these ids is emitted; that id
+	// is the last returned. TokenID(ctx, id, EndOfText) gives GPT-2's.
+	Stop []uint32
+}
+
+// GenerateIDs continues prompt with id's current weights (its trainer's,
+// once one is open) on its device and returns the new ids. The prompt and
+// every new id but the last must fit the model's context (MaxSeq);
+// otherwise it is ErrCapacity before anything runs. Each forward reads back
+// one logit row.
+func GenerateIDs(ctx context.Context, id uint64, prompt []uint32, opts SampleOptions) ([]uint32, error) {
+	r := new(record).f32(tagTemperature, opts.Temperature)
+	if opts.TopK != 0 {
+		r.u32(tagTopK, opts.TopK)
+	}
+	if opts.TopP != 0 {
+		r.f32(tagTopP, opts.TopP)
+	}
+	r.u64(tagSeed, opts.Seed).u32(tagMaxNew, opts.MaxNewTokens)
+	if len(opts.Stop) > 0 {
+		r.u32s(tagStop, opts.Stop)
+	}
+	r.u32s(tagPrompt, prompt)
+	out, err := callEngine(ctx, opSample, r.bytes(binary.LittleEndian.AppendUint64(nil, id)))
+	if err != nil {
+		return nil, err
+	}
+	return decodeIDs(out)
+}
+
+// GenerateGreedy is GenerateIDs with temperature 0 and one new token.
+func GenerateGreedy(ctx context.Context, id uint64, prompt []uint32) (uint32, error) {
+	ids, err := GenerateIDs(ctx, id, prompt, SampleOptions{MaxNewTokens: 1})
+	if err != nil {
+		return 0, err
+	}
+	if len(ids) != 1 {
+		return 0, errors.New("generate: short result")
+	}
+	return ids[0], nil
+}
+
+// Generate returns argmax of caller logits on the host. It needs a live id
+// but reads no model. A non-finite logit is ErrNonFinite.
+func Generate(ctx context.Context, id uint64, logits []float32) (uint32, error) {
+	if err := fitUint32(len(logits)); err != nil {
+		return 0, err
+	}
+	buf := make([]byte, 0, 16+len(logits)*4)
+	buf = binary.LittleEndian.AppendUint64(buf, id)
+	buf = binary.LittleEndian.AppendUint32(buf, genLogits)
+	buf = binary.LittleEndian.AppendUint32(buf, uint32(len(logits)))
+	for _, v := range logits {
+		buf = binary.LittleEndian.AppendUint32(buf, math.Float32bits(v))
+	}
+	out, err := callEngine(ctx, opGenerate, buf)
+	if err != nil {
+		return 0, err
+	}
+	if len(out) != 4 {
+		return 0, errors.New("generate: short result")
+	}
+	return binary.LittleEndian.Uint32(out), nil
+}
+
+// DefaultMemoryCeiling is the process-wide memory ceiling until
+// SetMemoryCeiling changes it: 1 GiB.
+const DefaultMemoryCeiling uint64 = 1 << 30
+
+// SetMemoryCeiling replaces the process-wide byte ceiling every model's
+// budget (LoadOptions.BudgetBytes) draws from. All open models together
+// never account more than the ceiling; a charge past it is ErrCapacity.
+//
+// It is refused for 0, and while any model is open or still being built or
+// released, because a ceiling cannot change under live models without
+// splitting their accounting: Free every id (or Close) first. A refusal
+// changes nothing. The ceiling outlives Close; it changes only through this
+// call.
+//
+// The ceiling counts tensors' logical bytes. On unified memory (Apple
+// silicon) a Metal model's resident memory can exceed its charge by tessl's
+// rounding (under 16 KiB per buffer past 1 MiB, under 512 KiB per smaller
+// one) plus its uncharged pool cache and the dropped buffers and temporaries
+// that wait for a commit, each up to a quarter of the model's budget and at
+// most 1 GiB (DeviceProfile's DevicePoolCacheBytes sums the three), and comes
+// out of the same RAM, so size the ceiling from SystemProfile with headroom,
+// not equal to free memory.
+func SetMemoryCeiling(ctx context.Context, bytes uint64) error {
+	_, err := callEngine(ctx, opSetCeiling, binary.LittleEndian.AppendUint64(nil, bytes))
+	return err
+}
+
+// NoHeapCeiling is SetHeapCeiling's "no ceiling", the default.
+const NoHeapCeiling uint64 = ^uint64(0)
+
+// SetHeapCeiling caps the engine's Rust heap and returns the previous cap;
+// NoHeapCeiling removes it. It is not SetMemoryCeiling, which caps what
+// models may charge.
+//
+// While it is set, one Rust allocation of 1 MiB or more that would take the
+// live Rust heap (gusset.Stats().LiveBytes) past bytes fails. Every such
+// allocation on an engine path is fallible, so the call that made it
+// returns ErrCapacity and the process, and every other model, carries on.
+// Smaller allocations are never refused. Use it to keep the engine inside
+// a hard heap limit, or to rehearse running out of memory. It takes effect
+// at once, process-wide.
+func SetHeapCeiling(bytes uint64) uint64 {
+	return setHeapCeiling(bytes)
+}
+
+// Free drops a model id. An unknown id, including a second free, is an
+// error. A call already running on the id finishes first.
+func Free(ctx context.Context, id uint64) error {
+	_, err := callEngine(ctx, opFree, binary.LittleEndian.AppendUint64(nil, id))
+	return err
+}
+
+// Close joins the worker pool. It returns when that join finishes or ctx
+// ends, whichever comes first. A cancelled or expired context does not
+// open a second pool: if the join is still running, later calls wait for
+// it or refuse. If gusset reports that workers are still running after
+// its join budget (30s), Close returns that error and this process will
+// not open another pool on top of those workers. Close drops every model.
+func Close(ctx context.Context) error {
+	if ctx == nil {
+		return errors.New("ojas: nil context")
+	}
+	return closeHandle(ctx)
+}
+
+// session runs an op that creates a model id and decodes its reply:
+// id u64, tensors u32, budget u64.
+func session(ctx context.Context, op uint32, payload []byte) (ModelInfo, error) {
+	out, err := callEngine(ctx, op, payload)
+	if err != nil {
+		return ModelInfo{}, err
+	}
+	return decodeModelInfo(out)
+}
+
+func decodeModelInfo(out []byte) (ModelInfo, error) {
+	if len(out) != 20 {
+		return ModelInfo{}, fmt.Errorf("ojas: model reply of %d bytes, want 20 (id, tensors, budget)", len(out))
+	}
+	return ModelInfo{
+		ID:          binary.LittleEndian.Uint64(out[:8]),
+		Tensors:     binary.LittleEndian.Uint32(out[8:12]),
+		BudgetBytes: binary.LittleEndian.Uint64(out[12:]),
+	}, nil
+}
+
+func decodeIDs(out []byte) ([]uint32, error) {
+	if len(out)%4 != 0 {
+		return nil, errors.New("ojas: result is not whole uint32 ids")
+	}
+	ids := make([]uint32, len(out)/4)
+	for i := range ids {
+		ids[i] = binary.LittleEndian.Uint32(out[4*i:])
+	}
+	return ids, nil
+}
+
+func poisonHandle(ctx context.Context) error {
+	_, err := callEngine(ctx, opPanic, nil)
+	return err
+}
+
+func fitUint32(n int) error {
+	if n < 0 || uint64(n) > math.MaxUint32 {
+		return errors.New("ojas: length exceeds uint32")
+	}
+	return nil
+}

@@ -1,0 +1,331 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Decision: ojas owns safetensors IO and checkpoints · ojas reference</title>
+  <meta name="description" content="Owner decision, 2026-11-01. The tessl side of this record is tessl/docs/io-ownership.md; the two say the same thing from each repository&#39;s side. This is the IO slice of the ownership split in unifica…">
+  <meta name="keywords" content="ojas, decision: ojas owns safetensors io and checkpoints, rust deep learning, machine learning, pytorch alternative, neural network, autograd, tensors, metal, wgpu">
+  <meta name="author" content="Bharath Chandra Vaddaram">
+  <meta name="robots" content="index, follow">
+  <meta name="theme-color" content="#08080a">
+  <link rel="canonical" href="https://ojas.vbcr.dev/reference/io-ownership.html">
+  <meta property="og:type" content="article">
+  <meta property="og:site_name" content="ojas">
+  <meta property="og:url" content="https://ojas.vbcr.dev/reference/io-ownership.html">
+  <meta property="og:title" content="Decision: ojas owns safetensors IO and checkpoints · ojas reference">
+  <meta property="og:description" content="Owner decision, 2026-11-01. The tessl side of this record is tessl/docs/io-ownership.md; the two say the same thing from each repository&#39;s side. This is the IO slice of the ownership split in unifica…">
+  <meta property="og:image" content="https://ojas.vbcr.dev/assets/ojas-og.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="Decision: ojas owns safetensors IO and checkpoints · ojas reference">
+  <meta property="og:locale" content="en_US">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Decision: ojas owns safetensors IO and checkpoints · ojas reference">
+  <meta name="twitter:description" content="Owner decision, 2026-11-01. The tessl side of this record is tessl/docs/io-ownership.md; the two say the same thing from each repository&#39;s side. This is the IO slice of the ownership split in unifica…">
+  <meta name="twitter:image" content="https://ojas.vbcr.dev/assets/ojas-og.png">
+  <meta name="twitter:image:alt" content="Decision: ojas owns safetensors IO and checkpoints · ojas reference">
+  <link rel="icon" href="../assets/favicon-32.png" type="image/png" sizes="32x32">
+  <link rel="apple-touch-icon" href="../assets/apple-touch-icon.png" sizes="180x180">
+  <link rel="manifest" href="../site.webmanifest">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Fira+Code:wght@400;500;600&family=Plus+Jakarta+Sans:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>tailwind.config={darkMode:'class',theme:{extend:{colors:{brand:{50:'#fff1f2',100:'#ffe4e6',200:'#fecdd3',300:'#fda4af',400:'#fb7185',500:'#f43f5e',600:'#e11d48',700:'#be123c',800:'#9f1239',900:'#881337',950:'#4c0519',crimson:'#ff2d55',ruby:'#d90429',flame:'#ff4b2b',glow:'#ff3366'}},fontFamily:{sans:['"Plus Jakarta Sans"','system-ui','-apple-system','sans-serif'],mono:['"Fira Code"','ui-monospace','monospace']},boxShadow:{'glow-red':'0 0 35px -5px rgba(255,45,85,0.35)','glow-subtle':'0 0 20px -5px rgba(255,45,85,0.15)'}}}}</script>
+  <link rel="stylesheet" href="../assets/ojas.css">
+  <link rel="stylesheet" href="../assets/reference.css">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "TechArticle",
+    "headline": "Decision: ojas owns safetensors IO and checkpoints · ojas reference",
+    "description": "Owner decision, 2026-11-01. The tessl side of this record is tessl/docs/io-ownership.md; the two say the same thing from each repository's side. This is the IO slice of the ownership split in unifica…",
+    "url": "https://ojas.vbcr.dev/reference/io-ownership.html",
+    "image": "https://ojas.vbcr.dev/assets/ojas-og.png",
+    "author": {
+      "@type": "Person",
+      "name": "Bharath Chandra Vaddaram",
+      "url": "https://bharath.vbcr.dev/"
+    },
+    "publisher": {
+      "@type": "Organization",
+      "name": "ojas",
+      "url": "https://ojas.vbcr.dev"
+    }
+  }
+  </script>
+</head>
+<body class="font-sans antialiased bg-[#08080a] text-slate-100 min-h-screen relative bg-grid">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="sticky top-0 z-50 glass-nav">
+    <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-3">
+      <a href="../" class="flex items-center gap-3 shrink-0">
+        <img src="../assets/ojas-tile-512.png" alt="ojas" class="w-9 h-9" width="36" height="36">
+        <span class="text-xl font-extrabold tracking-wider font-mono text-gradient-red">ojas</span>
+      </a>
+      <nav class="flex items-center gap-1 text-sm" aria-label="Site">
+        <a href="../#labs" class="hidden sm:inline px-2.5 py-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/5 transition">Labs</a>
+        <a href="../#benchmarks" class="hidden sm:inline px-2.5 py-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/5 transition">Benchmarks</a>
+        <a href="../#guide" class="px-2.5 py-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/5 transition">Guide</a>
+        <a href="./" class="px-2.5 py-1.5 rounded-lg text-white bg-white/10 transition" aria-current="page">Reference</a>
+        <a href="https://github.com/bharathvbcr/ojas" rel="noopener" class="px-2.5 py-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/5 transition">GitHub</a>
+      </nav>
+    </div>
+  </header>
+  <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 grid lg:grid-cols-[16rem_minmax(0,1fr)] xl:grid-cols-[16rem_minmax(0,1fr)_13rem] gap-8">
+    <aside class="ref-side"><details class="lg:open-always" open>
+<summary class="lg:hidden">Reference pages</summary>
+<nav class="ref-nav" aria-label="Reference">
+<a href="./" class="ref-nav-home">All reference pages</a>
+<p class="ref-nav-cat">Design and contracts</p>
+<ul>
+<li><a href="adapter-checkpoint.html">Adapter checkpoint, layout version 1</a></li>
+<li><a href="adaptive-resources.html">Adaptive resources audit</a></li>
+<li><a href="architecture.html">ojas Architecture &amp; System Design</a></li>
+<li><a href="backends.html">Hardware Backends &amp; Device Architecture</a></li>
+<li><a href="checkpoint-v1.html">Checkpoint v1 Specification</a></li>
+<li><a href="data-formats.html">Image data formats</a></li>
+<li><a href="dtype-policy.html">Dtype Policy (v1)</a></li>
+<li><a href="framework-design.html">Framework layer design (approved; items 1–13 landed)</a></li>
+<li><a href="io-ownership.html" class="current" aria-current="page">Decision: ojas owns safetensors IO and checkpoints</a></li>
+<li><a href="modular-extensions.html">Modular Compute Extensions Architecture</a></li>
+<li><a href="op-coverage.html">Op Coverage — nanolab Default GPT</a></li>
+<li><a href="shape-contract.html">Shape contract: ojas_core::shapes</a></li>
+</ul>
+<p class="ref-nav-cat">Status and plans</p>
+<ul>
+<li><a href="baseline.html">p0-env Baseline</a></li>
+<li><a href="lappi-lora-mac-runbook.html">Runbook: Lappi decision-model LoRA on the M5 Pro, bf16 then quantised (2026-10-17)</a></li>
+<li><a href="metal-deferred-faults.html">Metal deferred-fault contract</a></li>
+<li><a href="pytorch-parity-plan.html">PyTorch parity plan</a></li>
+<li><a href="status.html">ojas Status &amp; Verification Matrix</a></li>
+<li><a href="status-archive-2026-10-05.html">ojas Status Archive: test runs through 2026-10-05</a></li>
+<li><a href="typed-storage-plan.html">Typed Host Storage: Plan</a></li>
+<li><a href="unification-plan.html">Unification Plan: ojas as the Training Framework, tessl as the Metal Extension</a></li>
+</ul>
+<p class="ref-nav-cat">Benchmarks</p>
+<ul>
+<li><a href="bench-cpu-vs-torch.html">CPU Reference versus PyTorch CPU Benchmarks</a></li>
+<li><a href="bench-gpu-vs-torch.html">GPU Backends versus PyTorch MPS</a></li>
+<li><a href="bench-plots.html">Benchmark Plots, Every Result Folder</a></li>
+</ul>
+<p class="ref-nav-cat">Audits</p>
+<ul>
+<li><a href="audit.html">Audit Notes &amp; Structural Defect Countermeasures</a></li>
+<li><a href="audit-close.html">Audit Close &amp; Liveness Verification</a></li>
+<li><a href="audit-cpu-hot.html">CPU hot path for one step</a></li>
+<li><a href="audit-larger-step.html">Larger-step section times</a></li>
+<li><a href="audit-phase2.html">Phase 2 audit</a></li>
+<li><a href="audit-phase3.html">Phase 3 audit</a></li>
+<li><a href="audit-resources.html">Resource governor audit</a></li>
+</ul>
+<p class="ref-nav-cat">Crates</p>
+<ul>
+<li><a href="readme.html">Project README</a></li>
+<li><a href="crate-ojas-autograd.html">ojas-autograd</a></li>
+<li><a href="crate-ojas-capi.html">ojas-capi</a></li>
+<li><a href="crate-ojas-cluster.html">ojas-cluster</a></li>
+<li><a href="crate-ojas-core.html">ojas-core</a></li>
+<li><a href="crate-ojas-cpu.html">ojas-cpu</a></li>
+<li><a href="crate-ojas-data.html">ojas-data</a></li>
+<li><a href="crate-ojas-device.html">ojas-device</a></li>
+<li><a href="crate-ojas-gusset-engine.html">ojas-gusset-engine</a></li>
+<li><a href="crate-ojas-hip.html">ojas-hip</a></li>
+<li><a href="crate-ojas-infer.html">ojas-infer</a></li>
+<li><a href="crate-ojas-io.html">ojas-io</a></li>
+<li><a href="crate-ojas-kernels.html">ojas-kernels</a></li>
+<li><a href="crate-ojas-metal.html">ojas-metal</a></li>
+<li><a href="crate-ojas-model.html">ojas-model</a></li>
+<li><a href="crate-ojas-oracle.html">ojas-oracle</a></li>
+<li><a href="crate-ojas-qwen35.html">ojas-qwen35</a></li>
+<li><a href="crate-ojas-simd.html">ojas-simd</a></li>
+<li><a href="crate-ojas-wgpu.html">ojas-wgpu</a></li>
+</ul>
+</nav>
+</details></aside>
+    <main id="main" class="min-w-0">
+      <p class="ref-crumb"><a href="./">Reference</a> / Design and contracts</p>
+      <article class="prose-ojas">
+<h1 id="decision-ojas-owns-safetensors-io-and-checkpoints">Decision: ojas owns safetensors IO and checkpoints <a class="anchor" href="#decision-ojas-owns-safetensors-io-and-checkpoints" aria-label="Link to this section">#</a></h1>
+<p>Owner decision, 2026-11-01. The tessl side of this record is <a href="https://github.com/bharathvbcr/tessl/blob/main/docs/io-ownership.md" rel="noopener"><code>tessl/docs/io-ownership.md</code></a>; the two say the same thing from each repository&#39;s side. This is the IO slice of the ownership split in <a href="unification-plan.html"><code>unification-plan.md</code></a> (phase P8), and it is the first phase of that plan to land.</p>
+<h2 id="the-decision">The decision <a class="anchor" href="#the-decision" aria-label="Link to this section">#</a></h2>
+<p><strong>ojas owns safetensors, JSON, and NPY IO and checkpoints.</strong> <code>ojas_io::safetensors</code>, <code>ojas_io::json</code>, and <code>ojas_io::npy</code> are the canonical implementations. After phase P8&#39;s initial adapter step and the Milestone M2 completion (2026-11-02), tessl holds <strong>zero</strong> duplicate parsers (<code>src/safetensors.rs</code>, <code>src/json.rs</code>, <code>src/npy.rs</code>, and <code>src/plain.rs</code> were deleted in full, removing 1,645 LOC) and re-exports <code>pub use ojas_io::npy;</code> and <code>pub use ojas_io::safetensors;</code> directly from <code>tessl/src/lib.rs</code> (<code>:277</code>, <code>:290</code>), while <code>tessl/src/config_json.rs</code> consumes <code>ojas_io::json::{JsonValue, JsonLimits}</code>. This follows the binding direction of 2026-10-31 — ojas is the training framework and owns &#34;checkpoints, IO&#34; — and it reverses, in code, the direction an earlier card had taken.</p>
+<p>In the initial P8 step (recorded below for provenance): two safetensors parsers (2,200 lines in ojas-io and 950 in tessl) were converged into one parser plus a 517-line adapter in tessl. In Milestone M2 (2026-11-02), <code>ojas-io</code> absorbed the remaining adapter surface (<code>header_bytes</code>, <code>HeaderEntry</code>/<code>TensorEntry</code> accessors, <code>.npy</code> v1.0/v2.0 reader/writer, and physical-memory default helpers) so that tessl&#39;s 517-line adapter and its duplicate <code>json.rs</code>, <code>npy.rs</code>, and <code>plain.rs</code> modules were deleted outright.</p>
+<p><strong>The tree did not get smaller, and that is the honest number.</strong> tessl lost 368 lines of source net (295 insertions against 663 deletions over three files), and its reader went from 950 lines to a 517-line adapter. ojas-io gained 1,396 insertions against 82 deletions over eight files — <code>src/safetensors.rs</code> is 3,070 lines now and <code>src/open.rs</code> 300 — of which about 385 lines are new tests: <code>tests/tessl_rejection_corpus.rs</code> (246) holds tessl&#39;s whole rejection corpus against the reader underneath, <code>tests/header_amplification.rs</code> (101) measures where the budget refuses, and the <code>widen_in_place</code> test (38) moved here with the code it covers. The rest is the eight bounds in the next section. One duplicate parser is gone; what replaced it is the discipline the surviving reader did not have, with tests that fail without it. Trading 950 duplicated lines for a bound reader is the point, not the line count.</p>
+<h2 id="what-lives-where">What lives where <a class="anchor" href="#what-lives-where" aria-label="Link to this section">#</a></h2>
+<div class="table-wrap"><table>
+<thead><tr><th>Concern</th><th>Owner</th></tr></thead>
+<tbody>
+<tr><td>Header grammar, schema walk, tiling of the data buffer, dtype widths</td><td><code>ojas-io</code></td></tr>
+<tr><td>Positioned reads, file-identity re-check, index parsing and its byte cap</td><td><code>ojas-io</code></td></tr>
+<tr><td>Shard-name validation, containment, <code>weight_map</code> agreement</td><td><code>ojas-io</code></td></tr>
+<tr><td>The payload budget a caller passes, and the per-read allocation check</td><td><code>ojas-io</code></td></tr>
+<tr><td>tessl&#39;s <code>Dtype</code> (19 variants) and its refusal of the sub-byte floats</td><td><code>tessl</code></td></tr>
+<tr><td>tessl&#39;s <code>String</code> errors and <code>Vec&lt;usize&gt;</code> shapes</td><td><code>tessl</code></td></tr>
+<tr><td>tessl&#39;s physical-memory default when no limit is given</td><td><code>tessl</code></td></tr>
+<tr><td>Mac inference loaders built on the reader (Qwen3.5, MLX Q4, BERT, EmbeddingGemma 2)</td><td><code>tessl</code></td></tr>
+</tbody></table></div>
+<p>Three things are deliberately not shared, and each is a decision rather than an oversight:</p>
+<ul>
+<li><strong><code>None</code> means different things.</strong> In ojas-io a <code>None</code> payload limit is unbounded: it validates a header without loading the file and reads tensor bytes positioned from disk, so opening a checkpoint larger than memory is a legitimate thing to do, and the read path bounds its allocations fallibly. In tessl <code>None</code> means this machine&#39;s physical memory, because its loaders hand whole tensors to host code. That default is tessl policy and lives in tessl&#39;s adapter.
+</li>
+<li><strong>Sub-byte floats.</strong> ojas-io supports <code>F4</code>, <code>F6_E2M3</code> and <code>F6_E3M2</code> on a checked path: it sizes them from their bit width and refuses any span that is not bit-exact. tessl declines them, because every path below its reader is written in whole bytes. The refusal is <code>TryFrom&lt;StDtype&gt; for Dtype</code>, so it is enforced by the type at open rather than documented. <code>pub type Dtype = StDtype</code> was rejected, because the alias would put those three variants in tessl&#39;s namespace with no gate, so a checkpoint naming one would be opened there instead of refused. (The card also says the alias would break four exhaustive matches in <code>tessl/src/qwen35.rs</code>. Checked on 2026-11-02: it would not — those four match <code>DType</code>, ojas-core&#39;s compute dtype, with catch-all arms, and that file never names <code>safetensors::Dtype</code>. The reason to reject the alias is the dropped refusal, not a compile error.)
+</li>
+<li><strong>Header amplification.</strong> ojas-io budgets the JSON tree as it builds it (<code>8 * input + 64 KiB</code>) and refuses a header that would exceed it; tessl&#39;s reader had no such bound. ojas-io is the stricter of the two and stays that way, so tessl can no longer open a header made almost entirely of shape dimensions — above about 8 KiB of dimension text, measured at 4,099 dimensions in <code>ojas-io/tests/header_amplification.rs</code>. No model writes such a header; real tensors have rank 5 at most and the 2B&#39;s whole header is about 90 KB. <strong>Ratified by the owner on 2026-11-02: keep the bound.</strong> This is the one behaviour the change narrows rather than preserves, so it was put to the owner rather than recorded as a detail. Raising the ratio to 32x was tried first and reverted: it broke <code>tests/stream_writer.rs</code>, whose writer refuses layouts the reader would refuse, and amplification is scale-invariant, so the two repositories&#39; tests were asking for contradictory things.
+</li>
+</ul>
+<h2 id="what-ojas-io-absorbed-first-and-why-the-order-mattered">What ojas-io absorbed first, and why the order mattered <a class="anchor" href="#what-ojas-io-absorbed-first-and-why-the-order-mattered" aria-label="Link to this section">#</a></h2>
+<p>tessl&#39;s reader was <strong>stricter</strong> than ojas-io&#39;s in several places. Deduplicating in the other order would have dropped each of those bounds silently, so ojas-io absorbed them first, each with a test that fails against the pre-change code. Four of the eight were anticipated; four were found by reading tessl&#39;s suite and by running ojas-qwen35&#39;s adversarial cases against the migrated path.</p>
+<div class="table-wrap"><table>
+<thead><tr><th>#</th><th>What was missing in ojas-io</th><th>Found by</th></tr></thead>
+<tbody>
+<tr><td>1</td><td><code>SafeTensors::open_with_limit</code>: the only bounded way in was <code>CheckpointView</code></td><td>card</td></tr>
+<tr><td>2</td><td>A per-read budget check — widening BF16 to f32 asks for twice the declared bytes</td><td>card</td></tr>
+<tr><td>3</td><td>The limit reaching each shard&#39;s reader, so reads through a view are bounded</td><td>card</td></tr>
+<tr><td>4</td><td>The limit honoured on a single-file checkpoint (fixed earlier, in 9c5e784)</td><td>card</td></tr>
+<tr><td>5</td><td>File-identity re-check on every read, so a file rewritten in place is refused instead of read through stale offsets</td><td>reading tessl&#39;s suite</td></tr>
+<tr><td>6</td><td>A byte cap and a regular-file check on the checkpoint index</td><td>diffing the two <code>open_index</code> bodies</td></tr>
+<tr><td>7</td><td>Order-independent shape overflow: <code>[2^32, 2^32, 0]</code> was refused while <code>[0, 2^32, 2^32]</code> — the same empty tensor — opened</td><td>reading tessl&#39;s <code>checked_numel</code></td></tr>
+<tr><td>8</td><td>A FIFO named as a shard <strong>hung</strong> the reader instead of being refused</td><td>running the 26 adversarial cases</td></tr>
+</tbody></table></div>
+<p>Item 8 is the one that matters most: it is a hang, not a missing bound. <code>SafeTensors::open</code> called <code>File::open</code> and left the regular-file check until after it returned, and opening a FIFO for reading blocks until a writer appears. Migrating the loader onto this reader without fixing it would have turned a refusal into a denial of service on a hostile checkpoint. <code>open::open_regular_file</code> is the one owner of that refusal now.</p>
+<h2 id="what-became-of-ft-02256073">What became of ft-02256073 <a class="anchor" href="#what-became-of-ft-02256073" aria-label="Link to this section">#</a></h2>
+<p><strong>Re-pointed and kept, not superseded.</strong> That card routed ojas-qwen35&#39;s sharded loading through tessl&#39;s <code>CheckpointView</code> and verified it properly. Its work is merged (<code>4affd09</code> is an ancestor of <code>main</code>), and its 26-case <code>ojas-qwen35/tests/sharded_checkpoint_adversarial.rs</code> is the acceptance bar this change inherited and passes <strong>unchanged, 26/26</strong> — symlink-followed, escaping-shard-name, symlink-loop, dangling-link, oversize-header and FIFO cases included. Not one assertion was edited. What changed is only which reader sits underneath.</p>
+<p>Two runs before that did not pass, and both found real defects rather than test drift: the first hung on the FIFO case (item 8), the second failed two cases that assert a refused index names the index file, which ojas-io&#39;s <code>open_index</code> had stopped doing.</p>
+<h2 id="what-this-leaves-for-ft-b5fb19e6">What this leaves for ft-b5fb19e6 <a class="anchor" href="#what-this-leaves-for-ft-b5fb19e6" aria-label="Link to this section">#</a></h2>
+<p>That card wants more safetensors dtypes and a sharded index in ojas-io, and the decision above puts it downstream of this change rather than beside it. Of its two items:</p>
+<ul>
+<li><strong>The sharded index is there and is now bounded.</strong> <code>CheckpointView::open_index</code> already read <code>model.safetensors.index.json</code>; what this change added is the per-shard budget beside the cumulative one, the 16 MiB cap on the index text before it is read, the regular-file check on the index itself, and the index file named in its own refusals. A sharded checkpoint is read through ojas-io by ojas-qwen35 today, over the 26 adversarial cases.
+</li>
+<li><strong>The dtype list is untouched.</strong> <code>StDtype</code> still has the same 22 variants, so whatever ft-b5fb19e6 wants beyond them — and the question of whether tessl&#39;s <code>Dtype</code> should follow — is still its own work. This change deliberately did not widen either enum: it moved who owns the parser, not what the format admits.
+</li>
+</ul>
+<h2 id="ojas-oracle-keeps-its-wrapper-and-is-not-a-third-parser">ojas-oracle keeps its wrapper, and is not a third parser <a class="anchor" href="#ojas-oracle-keeps-its-wrapper-and-is-not-a-third-parser" aria-label="Link to this section">#</a></h2>
+<p>The card asked whether <code>ojas-oracle/src/safetensors.rs</code> should re-export this reader instead. It should not, and it was never the third parser the question assumed: at 115 lines it already reads the format through <code>ojas_io::SafeTensors</code> — the header grammar, schema, tiling, dtype widths and positioned reads are all this crate&#39;s — and adds only the oracle&#39;s fixture policy on top.</p>
+<p>That policy is deliberately narrower than the reader&#39;s, which is why it is not a re-export:</p>
+<ul>
+<li>a header cap of 1 MiB, where the reader&#39;s is 100 MB, because a fixture&#39;s header is a few KiB and the 124M export&#39;s is about 25 KiB;
+</li>
+<li>its own two-variant <code>StDtype</code> of <code>F32</code> and <code>I64</code> only, because that is what the generators write, so a fixture naming any other dtype is a generator bug and is refused by the type rather than read;
+</li>
+<li><code>OjasError::OutOfRange { op: &#34;oracle_fixture&#34;, .. }</code> rather than <code>IoError</code>, because the oracle&#39;s callers are ojas tests.
+</li>
+</ul>
+<p>A re-export would widen all three, and the fixture generators would lose the check that catches them writing something they did not mean to. So the disposition is <strong>keep</strong>, for the same reason tessl&#39;s adapter is kept: the policy on top is the crate&#39;s, the format underneath is not.</p>
+<h2 id="the-ojastessl-path-cycle-survives-this">The ojas/tessl path cycle survives this <a class="anchor" href="#the-ojastessl-path-cycle-survives-this" aria-label="Link to this section">#</a></h2>
+<p>Removing the safetensors strand does <strong>not</strong> break the cycle. <code>ojas-qwen35/src/config.rs</code> still uses <code>tessl::qwen35_model::Qwen35Config</code>, <code>tessl::gdn_train::{GDN_TRAIN_DK, GDN_TRAIN_BV}</code>, <code>tessl::qwen35::GDN_KEY_DIM</code> and <code>tessl::attn_train::ATTN_TRAIN_HEAD_DIM</code> to validate a config against the kernels that will run it, and <code>ojas-metal</code> depends on tessl by design. So <code>ojas-qwen35</code> still path-depends on tessl. Those eleven call sites in <code>config.rs</code> and <code>links = &#34;tessl&#34;</code> in <code>tessl/Cargo.toml</code> were read this pass; the consequence — that an ojas worktree at a second path cannot build, because every crate in one build must point at one tessl path and a worktree gets a lockfile collision and exits 101 — is carried over from the card and from an earlier session&#39;s finding, and was <strong>not</strong> re-run here. What this change removes is one strand of the cycle, not the cycle.</p>
+<p>A note for whoever takes the MSRV decision (D2 in the plan): tessl already declared <code>ojas-io</code> as a path dependency before this change and used it nowhere, so no Cargo change and no MSRV ask was needed here. tessl declared <code>rust-version = &#34;1.82&#34;</code> while ojas&#39;s workspace floor was <code>1.97</code>, an inconsistency this change neither created nor fixed. It is closed since: the ojas workspace floor and tessl&#39;s <code>rust-version</code> are both <code>1.100</code> (<code>Cargo.toml</code>, <code>../tessl/Cargo.toml:17</code>, owner override of 2026-11-12).</p>
+<h2 id="how-this-lands-the-ojas-half-is-public-the-tessl-half-is-not">How this lands: the ojas half is public; the tessl half is not <a class="anchor" href="#how-this-lands-the-ojas-half-is-public-the-tessl-half-is-not" aria-label="Link to this section">#</a></h2>
+<p>This change spans two repositories and is <strong>not landable one at a time.</strong> The constraint was found by the CI/MSRV session on 2026-11-02 and is now <strong>half satisfied</strong>, because ojas was pushed later that night.</p>
+<ul>
+<li><code>tessl 89cb5e7:src/safetensors.rs:238</code> calls <code>ojas_io::SafeTensors::from_bytes</code>, which this work added in <code>3e45c70</code>. (tessl <code>9790770</code> later deleted that adapter; tessl&#39;s <code>src/lib.rs:290</code> now re-exports <code>ojas_io::safetensors</code> itself.)
+</li>
+<li><strong>As of 2026-11-02, ojas&#39;s <code>origin/main</code> is <code>0300578</code> and <code>3e45c70</code> is an ancestor of it</strong> (<code>git merge-base --is-ancestor</code> exits 0), so <code>git grep -c &#39;fn from_bytes&#39; origin/main -- ojas-io/src</code> now matches three times in <code>ojas-io/src/safetensors.rs</code>. The API the adapter needs is public.
+</li>
+<li>tessl&#39;s <code>origin/main</code> is still <code>a00521f</code>, ten commits behind. So the half that remains unpushed is the adapter itself, which is the safe order.
+</li>
+</ul>
+<p>An earlier version of this section said <code>origin/main</code> was <code>dac0b5b</code>, 29 commits behind, and that <code>from_bytes</code> matched zero files there. That was true when written and is not now; the paragraph is corrected rather than deleted, because the three-step table below was measured against <code>dac0b5b</code> and only makes sense with its base stated. Local <code>main</code> is four commits ahead of <code>origin/main</code>: three of this work&#39;s records, and one <code>fix(metal)</code> commit (<code>28edc3d</code>) belonging to another session.</p>
+<p>Two details worth keeping straight, because they are easy to conflate:</p>
+<ul>
+<li>At tessl <code>main</code> (<code>07c2e23</code>) the CI workflow does not mention ojas <strong>at all</strong>, so no cargo job there can resolve tessl&#39;s manifest today, with or without this change — tessl&#39;s path dependencies need ojas on disk. That is the subject of a separate card, not of this one.
+</li>
+<li>The <code>OJAS_REF: ${{ inputs.ojas_ref || &#39;main&#39; }}</code> default lives on that card&#39;s branch (<code>fix/ci-ojas-checkout-msrv-floor</code>, <code>4f51e89</code>:42), mirroring ojas&#39;s own <code>TESSL_REF</code>.
+</li>
+</ul>
+<p>An earlier draft of this section said that branch landing is what turns tessl red, which is wrong, and the distinction matters because the wrong version reads as &#34;the CI fix must wait for an ojas push&#34;. The sequence is three steps, not two, and the middle one was measured by that card&#39;s session in paired worktrees (tessl at <code>4f51e89</code> beside ojas at <code>dac0b5b</code>, clean, own target dir) and then on the hosted runner:</p>
+<div class="table-wrap"><table>
+<thead><tr><th>at GitHub <code>main</code></th><th>ojas it resolves</th><th>result</th></tr></thead>
+<tbody>
+<tr><td>tessl <code>main</code> today</td><td>none — the workflow does not mention ojas</td><td>no cargo job resolves the manifest at all</td></tr>
+<tr><td>that branch alone</td><td><code>dac0b5b</code></td><td>resolves and checks clean: <code>cargo +1.97 check --locked --all-targets</code> exit 0; <code>fmt</code>, Go binding and MSRV green on run 41392007235</td></tr>
+<tr><td>that branch <strong>plus this adapter</strong></td><td><code>dac0b5b</code></td><td>red on <code>from_bytes</code></td></tr>
+</tbody></table></div>
+<p>The reason the middle row is green is that the branch&#39;s base is <code>a00521f</code>, where tessl still has its own reader: <code>git grep -c ojas_io &lt;rev&gt; -- src</code> matches zero files at <code>a00521f</code> and at <code>4f51e89</code>, and one — this adapter — at <code>07c2e23</code>.</p>
+<p><strong>Landing order: ojas before, or with, the adapter.</strong> Not before that CI branch, which does not need it. That order was met by circumstance rather than by plan — ojas was pushed by another session on the owner&#39;s say-so, carrying this work&#39;s IO commits with it. This work pushed neither repository itself, and tessl&#39;s ten commits are still local.</p>
+<p>One thing to weigh before pushing ojas, found while checking the backlog: of the 19 commits in <code>b2dd967..main</code>, five are another session&#39;s — <code>7087da0</code> (<code>to_host</code> on a mapped buffer actually waits for the device, which is <code>SharedBuf</code> and <code>Timeline</code> territory, not a docs-only ride-along), <code>32e4642</code>, <code>c681f92</code>, <code>8a3df56</code> and <code>0300578</code>, written 22:34–22:58 and interleaved with this work&#39;s. Pushing ojas <code>main</code> publishes them too. An IO-only split is possible but is a cherry-pick of this work&#39;s fourteen commits, not a range.</p>
+<h2 id="verification">Verification <a class="anchor" href="#verification" aria-label="Link to this section">#</a></h2>
+<p>Every row below is a run with its real exit code captured, not a count read out of a pipe. These are a dated record of the IO-ownership tree (2026-11-01 to 2026-11-02), not current counts. They differ from <code>docs/data/test-runs.json</code>, whose per-crate block is a different run (then <code>51825fd</code>; re-recorded at <code>87b3b2b</code> on 2026-11-30 and at <code>fe32eb8</code> on 2026-12-05). The ojas-io baseline at <code>9c5e784</code> was 161 passed over 12 binaries.</p>
+<div class="table-wrap"><table>
+<thead><tr><th>Check</th><th>Result</th></tr></thead>
+<tbody>
+<tr><td><code>cargo test -p ojas-io --release</code></td><td><strong>181 passed, 0 failed</strong>, 0 ignored, 14 binaries</td></tr>
+<tr><td><code>cargo test -p ojas-oracle --release</code></td><td><strong>255 passed, 0 failed</strong>, 14 ignored, 21 binaries</td></tr>
+<tr><td><code>cargo test -p ojas-qwen35 --release</code></td><td><strong>54 passed, 0 failed</strong>, 9 ignored, 13 binaries</td></tr>
+<tr><td>of which <code>sharded_checkpoint_adversarial.rs</code></td><td><strong>26 passed, 0 failed</strong>, no assertion edited</td></tr>
+<tr><td><code>cargo check --workspace --all-targets</code></td><td>clean</td></tr>
+<tr><td><code>cargo clippy -p ojas-io -p ojas-qwen35 -p ojas-oracle --all-targets -- -D warnings</code></td><td>clean, no error or warning line</td></tr>
+<tr><td><code>./scripts/fmt_check.sh</code></td><td>clean</td></tr>
+<tr><td><code>go run scripts/sitegen/main.go -check</code></td><td>generated files up to date, 57 files</td></tr>
+<tr><td>tessl, <code>cargo test --release --no-fail-fast</code> (full suite, on the real GPU)</td><td><strong>2,252 passed, 0 failed</strong>, 56 ignored, 206 binaries</td></tr>
+<tr><td>tessl, the three binaries that failure touched</td><td><strong>30 passed, 0 failed</strong>, 1 ignored (<code>host_access_ban</code> 6, <code>safetensors</code> 12, <code>reader_bounds</code> 12)</td></tr>
+<tr><td>tessl, <code>cargo test --release --lib parser_mutation::</code></td><td><strong>16 passed, 0 failed</strong></td></tr>
+<tr><td>tessl, <code>cargo clippy --all-targets -- -D warnings</code></td><td>clean</td></tr>
+<tr><td>tessl, <code>rustfmt --check</code> on the three files this change touched</td><td>clean</td></tr>
+</tbody></table></div>
+<p>Each of the eight absorbed bounds has a test that fails against the pre-change code. Three of them were found by a run rather than by reading: the FIFO hang, and the two adversarial cases that assert a refused index names the index file, which this reader&#39;s <code>open_index</code> had stopped doing.</p>
+<p><code>tessl/tests/safetensors.rs</code> kept its rejection semantics: of the 52 malformed inputs it covers, 42 keep their exact needle and 10 are the same refusal in different words, each annotated in place with the needle it had, and the sub-byte block gained two inputs rather than losing any. No test was deleted or weakened. One contract was changed deliberately — the header amplification bound — and <code>ojas-io/tests/tessl_rejection_corpus.rs</code> now holds tessl&#39;s whole rejection corpus against the reader underneath, so a future ojas-io change cannot quietly widen what a checkpoint may be.</p>
+<p>The ignored tessl test worth naming is <code>opens_the_qwen35_2b_checkpoint</code>, which needs the 4.5 GB file from the Hugging Face cache; it was ignored before this change too.</p>
+<p><strong>tessl&#39;s full suite ran clean, on the fourth attempt: 2,252 passed, 0 failed, 56 ignored over 206 binaries, exit 0.</strong> Not from tessl&#39;s live checkout, which another session holds mid-rename and which has <code>src/safetensors.rs</code> deleted from its working tree, but from a detached worktree at tessl <code>d42305f</code> placed beside the real <code>../ojas</code> so the path dependencies resolve, with its own <code>CARGO_TARGET_DIR</code>. It asserts <code>enum Dtype</code> and <code>impl TryFrom&lt;StDtype&gt;</code> are present before testing, so it cannot be a run of that writer&#39;s tree.</p>
+<p>Three earlier attempts produced no number, each for a different reason — a <code>SIGKILL</code> mid-compile at load 38, a six-second build failure on that rename, and a run that reached 74 of 206 binaries before <code>cargo test</code> abandoned the rest at the first failure. The last of those failures was in this work: tessl&#39;s <code>docs_name_real_tools</code> guard rejected its own decision record for naming <code>tests/tessl_rejection_corpus.rs</code> and <code>tests/header_amplification.rs</code>, which are this crate&#39;s files, as though they were tessl&#39;s. Fixed by qualifying them.</p>
+<p>One caveat the run cannot shed: it builds against the live <code>../ojas</code>, which carries that session&#39;s uncommitted additions to <code>ojas-io/src/safetensors.rs</code> (<code>pub type Dtype = StDtype</code>, <code>from_bytes_named</code>). The adapter uses neither, so this is a run of committed tessl against a tree that exists only on this machine.</p>
+<p><strong>What is not verified here, and is not claimed to be.</strong> <code>cargo fmt --all --check</code> in tessl fails on ten files this change never touched — all wrapped at 100 columns where that repo&#39;s <code>rustfmt.toml</code> says 120 — so tessl&#39;s <code>fmt</code> CI job is red on <code>main</code> independently of this work. <code>README.md</code>&#39;s per-crate test counts come from <code>docs/data/test-runs.json</code>, a single recorded run, which was then at <code>51825fd</code> and so still read 76 passed for <code>ojas-io</code>; this change did not re-run the workspace. The record was re-run whole at <code>87b3b2b</code> on 2026-11-30, and again at <code>fe32eb8</code> on 2026-12-05. An ojas worktree at a second path still cannot build, for the reason in the section above.</p>
+<hr>
+<h2 id="follow-up-2026-11-02-milestone-m2-complete-retirement-of-tessls-adapter-and-duplicate-parsers">Follow-up (2026-11-02, Milestone M2): Complete Retirement of tessl&#39;s Adapter and Duplicate Parsers <a class="anchor" href="#follow-up-2026-11-02-milestone-m2-complete-retirement-of-tessls-adapter-and-duplicate-parsers" aria-label="Link to this section">#</a></h2>
+<p>In Milestone M2, the remaining 517-line <code>tessl/src/safetensors.rs</code> adapter and tessl&#39;s standalone <code>src/json.rs</code> (482 lines), <code>src/npy.rs</code> (599 lines), and <code>src/plain.rs</code> (47 lines) modules were <strong>deleted in full</strong> (-1,645 lines in <code>tessl/src/</code>):</p>
+<ol>
+<li><strong><code>ojas-io</code> absorbed <code>.npy</code> v1.0/v2.0 and the remaining safetensors surface:</strong>
+<ul>
+<li><code>ojas-io/src/npy.rs</code> now owns <code>.npy</code> v1.0 and v2.0 reading and writing (<code>read_f32</code>, <code>read_i32</code>, <code>read_u32</code>, <code>write_f32</code>, <code>write_u32</code>, <code>from_bytes</code>, and <code>read_*_with_limit</code> budget enforcement).
+</li>
+<li><code>ojas-io/src/safetensors.rs</code> exposes <code>SafeTensors::header_bytes</code>, <code>HeaderEntry</code> / <code>TensorEntry</code> accessors, <code>Dtype</code> / <code>StDtype</code> aliases, and <code>open_with_limit</code> / <code>from_bytes_named</code>.
+</li>
+</ul>
+</li>
+<li><strong>Direct re-export in <code>tessl</code>:</strong>
+<ul>
+<li><code>tessl/src/lib.rs</code> re-exports <code>pub use ojas_io::npy;</code> and <code>pub use ojas_io::safetensors;</code> (<code>:277</code>, <code>:290</code>).
+</li>
+<li><code>tessl/src/config_json.rs</code> parses model configuration files via <code>ojas_io::json::{JsonValue, JsonLimits}</code> (enforcing max depth 16, and <code>JsonLimits::DEFAULT</code>&#39;s tree-byte budget <code>8 * len + 64 KiB</code>; <code>tessl/src/config_json.rs:26-29</code>).
+</li>
+<li><code>ojas-qwen35</code> imports <code>ojas_io::safetensors::CheckpointView</code> directly with zero <code>tessl::safetensors</code> references.
+</li>
+</ul>
+</li>
+<li><strong>AdamW scalar deduplication:</strong>
+<ul>
+<li><code>tessl/src/qwen35_adamw.rs</code> delegates step bias-correction and decoupled weight-decay scalar computation directly to <code>ojas_core::AdamWScalars::new</code>, eliminating the duplicate f64 scalar formula.
+</li>
+</ul>
+</li>
+</ol>
+      </article>
+      <p class="ref-source">Rendered from <a href="https://github.com/bharathvbcr/ojas/blob/main/docs/io-ownership.md" rel="noopener"><code>docs/io-ownership.md</code></a>. If this page and the repository disagree, the repository wins.</p>
+      <nav class="ref-pager" aria-label="Previous and next">
+        <a href="framework-design.html" rel="prev"><span>Previous</span>Framework layer design (approved; items 1–13 landed)</a>
+        <a href="modular-extensions.html" rel="next" class="next"><span>Next</span>Modular Compute Extensions Architecture</a>
+      </nav>
+    </main>
+    <nav class="ref-toc" aria-label="On this page"><p>On this page</p><ol>
+<li><a href="#the-decision">The decision</a></li>
+<li><a href="#what-lives-where">What lives where</a></li>
+<li><a href="#what-ojas-io-absorbed-first-and-why-the-order-mattered">What ojas-io absorbed first, and why the order mattered</a></li>
+<li><a href="#what-became-of-ft-02256073">What became of ft-02256073</a></li>
+<li><a href="#what-this-leaves-for-ft-b5fb19e6">What this leaves for ft-b5fb19e6</a></li>
+<li><a href="#ojas-oracle-keeps-its-wrapper-and-is-not-a-third-parser">ojas-oracle keeps its wrapper, and is not a third parser</a></li>
+<li><a href="#the-ojastessl-path-cycle-survives-this">The ojas/tessl path cycle survives this</a></li>
+<li><a href="#how-this-lands-the-ojas-half-is-public-the-tessl-half-is-not">How this lands: the ojas half is public; the tessl half is not</a></li>
+<li><a href="#verification">Verification</a></li>
+<li><a href="#follow-up-2026-11-02-milestone-m2-complete-retirement-of-tessls-adapter-and-duplicate-parsers">Follow-up (2026-11-02, Milestone M2): Complete Retirement of tessl&#39;s Adapter and Duplicate Parsers</a></li>
+</ol></nav>
+  </div>
+  <footer class="border-t border-white/10 bg-black py-8 mt-16 text-slate-500 text-xs">
+    <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex flex-col sm:flex-row items-center justify-between gap-3">
+      <span class="font-mono">ojas · dual licensed MIT OR Apache-2.0</span>
+      <span>Pages are rendered from the repository's markdown; <a class="underline hover:text-white" href="https://github.com/bharathvbcr/ojas/tree/main/docs" rel="noopener">the markdown is the source</a>.</span>
+    </div>
+  </footer>
+  <script src="../assets/reference.js"></script>
+</body>
+</html>

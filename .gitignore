@@ -1,0 +1,184 @@
+# Build targets (Cargo)
+target/
+/target
+/target-*/
+/target-*
+target-*/
+**/target/
+*.rlib
+*.rmeta
+
+# Generated benchmark reference tensors (multi-GB; regenerate with the bench harness)
+*.f32
+bench/results/**/ref/
+bench/results/**/ref/*.f32
+bench/out/
+
+# Go artifacts
+*.test
+*.out
+coverage.out
+go/coverage.out
+go.work
+go.work.sum
+bin/
+# Cargo binary sources, not build output (bin/ above would hide src/bin/).
+!**/src/bin/
+
+# Python artifacts & environments
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+.coverage.*
+htmlcov/
+.hypothesis/
+.ipynb_checkpoints/
+.venv/
+venv/
+env/
+dist/
+build/
+*.egg-info/
+
+# Native binaries & debug symbols
+*.dSYM/
+*.profraw
+*.profdata
+perf.data
+perf.data.old
+*.o
+*.a
+*.so
+*.dylib
+*.dll
+*.exe
+*.obj
+*.lib
+*.pdb
+
+# Secrets & Environment configurations
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+credentials.json
+
+# OS metadata
+.DS_Store
+**/.DS_Store
+._*
+.Spotlight-V100
+.Trashes
+Thumbs.db
+ehthumbs.db
+[Dd]esktop.ini
+
+# Editor & IDE configurations
+.idea/
+.vscode/
+.cursor/
+.zed/
+.fleet/
+*.swp
+*.swo
+*~
+*.bak
+*.orig
+*.rej
+
+# Local development, agents & tooling caches
+.agents/
+.claude/
+.claude-account
+.devcouncil/
+.gemini/
+.gitnexus/
+.aider*
+.windsurf/
+.site-patch/
+scan.txt
+*.tmp
+*.log
+.cache/
+node_modules/
+.history/
+
+# Python extras
+*.pyo
+.tox/
+.nox/
+.pytype/
+.pyre/
+
+# Profiler & trace output (Instruments, nsys/ncu, samply, flamegraph)
+*.nsys-rep
+*.ncu-rep
+*.qdrep
+*.sqlite-journal
+flamegraph.svg
+cargo-flamegraph.svg
+profile.json.gz
+
+# Core dumps & crash reports
+/core
+/core.[0-9]*
+*.crash
+*.ips
+hs_err_pid*.log
+
+# Fuzzing & mutation-testing working dirs
+fuzz/artifacts/
+fuzz/corpus/
+mutants.out/
+mutants.out.old/
+
+# Cargo vendoring/output outside target dirs
+/vendor/
+*.rs.bk
+
+# DevCouncil local state
+.devcouncil/*
+!/.devcouncil/
+!.devcouncil/config.yaml
+
+# Session scratch: logs, board dumps and other sessions' backups (kept out of git)
+backups/
+
+# GitPulse and DevMap state
+.gitpulse/
+/.gitpulse/
+.devmap/
+/.devmap/
+
+# Agent session, build and wave reports
+/BUILD_REPORT*
+/WAVE_REPORT*
+/*wave*report*
+/*WAVE_REPORT*
+/BRANCH_REPORT*
+/AUDIT_REPORT*
+/HANDOFF*
+
+# Documentation scratch & guides
+docs/guide/
+site/guide/
+
+# Rust compiler, incremental, & lane clutter
+*.rcgu.o
+ojas_cpu-*.rcgu.o
+scratch/
+tmp/
+
+# Claude Code cloud sessions with one repository read this file
+# and do not read ~/.claude/settings.json. Machine-local overrides
+# stay in .claude/settings.local.json.
+!.claude/
+.claude/*
+!.claude/settings.json

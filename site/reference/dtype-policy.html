@@ -1,0 +1,277 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Dtype Policy (v1) · ojas reference</title>
+  <meta name="description" content="This document formalizes numeric types, precision transitions, and epsilon constants across ojas.">
+  <meta name="keywords" content="ojas, dtype policy (v1), rust deep learning, machine learning, pytorch alternative, neural network, autograd, tensors, metal, wgpu">
+  <meta name="author" content="Bharath Chandra Vaddaram">
+  <meta name="robots" content="index, follow">
+  <meta name="theme-color" content="#08080a">
+  <link rel="canonical" href="https://ojas.vbcr.dev/reference/dtype-policy.html">
+  <meta property="og:type" content="article">
+  <meta property="og:site_name" content="ojas">
+  <meta property="og:url" content="https://ojas.vbcr.dev/reference/dtype-policy.html">
+  <meta property="og:title" content="Dtype Policy (v1) · ojas reference">
+  <meta property="og:description" content="This document formalizes numeric types, precision transitions, and epsilon constants across ojas.">
+  <meta property="og:image" content="https://ojas.vbcr.dev/assets/ojas-og.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="Dtype Policy (v1) · ojas reference">
+  <meta property="og:locale" content="en_US">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Dtype Policy (v1) · ojas reference">
+  <meta name="twitter:description" content="This document formalizes numeric types, precision transitions, and epsilon constants across ojas.">
+  <meta name="twitter:image" content="https://ojas.vbcr.dev/assets/ojas-og.png">
+  <meta name="twitter:image:alt" content="Dtype Policy (v1) · ojas reference">
+  <link rel="icon" href="../assets/favicon-32.png" type="image/png" sizes="32x32">
+  <link rel="apple-touch-icon" href="../assets/apple-touch-icon.png" sizes="180x180">
+  <link rel="manifest" href="../site.webmanifest">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Fira+Code:wght@400;500;600&family=Plus+Jakarta+Sans:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>tailwind.config={darkMode:'class',theme:{extend:{colors:{brand:{50:'#fff1f2',100:'#ffe4e6',200:'#fecdd3',300:'#fda4af',400:'#fb7185',500:'#f43f5e',600:'#e11d48',700:'#be123c',800:'#9f1239',900:'#881337',950:'#4c0519',crimson:'#ff2d55',ruby:'#d90429',flame:'#ff4b2b',glow:'#ff3366'}},fontFamily:{sans:['"Plus Jakarta Sans"','system-ui','-apple-system','sans-serif'],mono:['"Fira Code"','ui-monospace','monospace']},boxShadow:{'glow-red':'0 0 35px -5px rgba(255,45,85,0.35)','glow-subtle':'0 0 20px -5px rgba(255,45,85,0.15)'}}}}</script>
+  <link rel="stylesheet" href="../assets/ojas.css">
+  <link rel="stylesheet" href="../assets/reference.css">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "TechArticle",
+    "headline": "Dtype Policy (v1) · ojas reference",
+    "description": "This document formalizes numeric types, precision transitions, and epsilon constants across ojas.",
+    "url": "https://ojas.vbcr.dev/reference/dtype-policy.html",
+    "image": "https://ojas.vbcr.dev/assets/ojas-og.png",
+    "author": {
+      "@type": "Person",
+      "name": "Bharath Chandra Vaddaram",
+      "url": "https://bharath.vbcr.dev/"
+    },
+    "publisher": {
+      "@type": "Organization",
+      "name": "ojas",
+      "url": "https://ojas.vbcr.dev"
+    }
+  }
+  </script>
+</head>
+<body class="font-sans antialiased bg-[#08080a] text-slate-100 min-h-screen relative bg-grid">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="sticky top-0 z-50 glass-nav">
+    <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-3">
+      <a href="../" class="flex items-center gap-3 shrink-0">
+        <img src="../assets/ojas-tile-512.png" alt="ojas" class="w-9 h-9" width="36" height="36">
+        <span class="text-xl font-extrabold tracking-wider font-mono text-gradient-red">ojas</span>
+      </a>
+      <nav class="flex items-center gap-1 text-sm" aria-label="Site">
+        <a href="../#labs" class="hidden sm:inline px-2.5 py-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/5 transition">Labs</a>
+        <a href="../#benchmarks" class="hidden sm:inline px-2.5 py-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/5 transition">Benchmarks</a>
+        <a href="../#guide" class="px-2.5 py-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/5 transition">Guide</a>
+        <a href="./" class="px-2.5 py-1.5 rounded-lg text-white bg-white/10 transition" aria-current="page">Reference</a>
+        <a href="https://github.com/bharathvbcr/ojas" rel="noopener" class="px-2.5 py-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/5 transition">GitHub</a>
+      </nav>
+    </div>
+  </header>
+  <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 grid lg:grid-cols-[16rem_minmax(0,1fr)] xl:grid-cols-[16rem_minmax(0,1fr)_13rem] gap-8">
+    <aside class="ref-side"><details class="lg:open-always" open>
+<summary class="lg:hidden">Reference pages</summary>
+<nav class="ref-nav" aria-label="Reference">
+<a href="./" class="ref-nav-home">All reference pages</a>
+<p class="ref-nav-cat">Design and contracts</p>
+<ul>
+<li><a href="adapter-checkpoint.html">Adapter checkpoint, layout version 1</a></li>
+<li><a href="adaptive-resources.html">Adaptive resources audit</a></li>
+<li><a href="architecture.html">ojas Architecture &amp; System Design</a></li>
+<li><a href="backends.html">Hardware Backends &amp; Device Architecture</a></li>
+<li><a href="checkpoint-v1.html">Checkpoint v1 Specification</a></li>
+<li><a href="data-formats.html">Image data formats</a></li>
+<li><a href="dtype-policy.html" class="current" aria-current="page">Dtype Policy (v1)</a></li>
+<li><a href="framework-design.html">Framework layer design (approved; items 1–13 landed)</a></li>
+<li><a href="io-ownership.html">Decision: ojas owns safetensors IO and checkpoints</a></li>
+<li><a href="modular-extensions.html">Modular Compute Extensions Architecture</a></li>
+<li><a href="op-coverage.html">Op Coverage — nanolab Default GPT</a></li>
+<li><a href="shape-contract.html">Shape contract: ojas_core::shapes</a></li>
+</ul>
+<p class="ref-nav-cat">Status and plans</p>
+<ul>
+<li><a href="baseline.html">p0-env Baseline</a></li>
+<li><a href="lappi-lora-mac-runbook.html">Runbook: Lappi decision-model LoRA on the M5 Pro, bf16 then quantised (2026-10-17)</a></li>
+<li><a href="metal-deferred-faults.html">Metal deferred-fault contract</a></li>
+<li><a href="pytorch-parity-plan.html">PyTorch parity plan</a></li>
+<li><a href="status.html">ojas Status &amp; Verification Matrix</a></li>
+<li><a href="status-archive-2026-10-05.html">ojas Status Archive: test runs through 2026-10-05</a></li>
+<li><a href="typed-storage-plan.html">Typed Host Storage: Plan</a></li>
+<li><a href="unification-plan.html">Unification Plan: ojas as the Training Framework, tessl as the Metal Extension</a></li>
+</ul>
+<p class="ref-nav-cat">Benchmarks</p>
+<ul>
+<li><a href="bench-cpu-vs-torch.html">CPU Reference versus PyTorch CPU Benchmarks</a></li>
+<li><a href="bench-gpu-vs-torch.html">GPU Backends versus PyTorch MPS</a></li>
+<li><a href="bench-plots.html">Benchmark Plots, Every Result Folder</a></li>
+</ul>
+<p class="ref-nav-cat">Audits</p>
+<ul>
+<li><a href="audit.html">Audit Notes &amp; Structural Defect Countermeasures</a></li>
+<li><a href="audit-close.html">Audit Close &amp; Liveness Verification</a></li>
+<li><a href="audit-cpu-hot.html">CPU hot path for one step</a></li>
+<li><a href="audit-larger-step.html">Larger-step section times</a></li>
+<li><a href="audit-phase2.html">Phase 2 audit</a></li>
+<li><a href="audit-phase3.html">Phase 3 audit</a></li>
+<li><a href="audit-resources.html">Resource governor audit</a></li>
+</ul>
+<p class="ref-nav-cat">Crates</p>
+<ul>
+<li><a href="readme.html">Project README</a></li>
+<li><a href="crate-ojas-autograd.html">ojas-autograd</a></li>
+<li><a href="crate-ojas-capi.html">ojas-capi</a></li>
+<li><a href="crate-ojas-cluster.html">ojas-cluster</a></li>
+<li><a href="crate-ojas-core.html">ojas-core</a></li>
+<li><a href="crate-ojas-cpu.html">ojas-cpu</a></li>
+<li><a href="crate-ojas-data.html">ojas-data</a></li>
+<li><a href="crate-ojas-device.html">ojas-device</a></li>
+<li><a href="crate-ojas-gusset-engine.html">ojas-gusset-engine</a></li>
+<li><a href="crate-ojas-hip.html">ojas-hip</a></li>
+<li><a href="crate-ojas-infer.html">ojas-infer</a></li>
+<li><a href="crate-ojas-io.html">ojas-io</a></li>
+<li><a href="crate-ojas-kernels.html">ojas-kernels</a></li>
+<li><a href="crate-ojas-metal.html">ojas-metal</a></li>
+<li><a href="crate-ojas-model.html">ojas-model</a></li>
+<li><a href="crate-ojas-oracle.html">ojas-oracle</a></li>
+<li><a href="crate-ojas-qwen35.html">ojas-qwen35</a></li>
+<li><a href="crate-ojas-simd.html">ojas-simd</a></li>
+<li><a href="crate-ojas-wgpu.html">ojas-wgpu</a></li>
+</ul>
+</nav>
+</details></aside>
+    <main id="main" class="min-w-0">
+      <p class="ref-crumb"><a href="./">Reference</a> / Design and contracts</p>
+      <article class="prose-ojas">
+<h1 id="dtype-policy-v1">Dtype Policy (v1) <a class="anchor" href="#dtype-policy-v1" aria-label="Link to this section">#</a></h1>
+<p>This document formalizes numeric types, precision transitions, and epsilon constants across <strong>ojas</strong>.</p>
+<hr>
+<h2 id="numeric-precision-topology">Numeric Precision Topology <a class="anchor" href="#numeric-precision-topology" aria-label="Link to this section">#</a></h2>
+<figure class="diagram"><pre class="mermaid">flowchart TD
+    subgraph F32Domain[&#34;f32 Single Precision (Default Engine Storage &amp; Compute)&#34;]
+        Params[&#34;Model Parameters (Weights &amp; Biases)&#34;]
+        Acts[&#34;Layer Activations &amp; Hidden States&#34;]
+        Grads[&#34;Analytic Gradients (Backward Pass)&#34;]
+        AdamWStates[&#34;AdamW 1st &amp; 2nd Moments&#34;]
+        MuonMom[&#34;Muon Momentum Buffers&#34;]
+    end
+
+    subgraph BF16Domain[&#34;optional bf16: autocast region, Bf16 operands, Muon NS5, Metal bf16 accumulation&#34;]
+        NSIterate[&#34;Matmul-class copies\n- Off by default; storage stays f32\n- Rounded operands and activation outputs only&#34;]
+        NS5Bf16[&#34;Muon Newton-Schulz iterate\n- Ns5Precision::Bf16, off by default\n- Every intermediate rounded, f32 GEMM accumulation&#34;]
+        MetalBF16Accum[&#34;Metal GPU bf16 accumulation\n- MetalBackend::with_bf16_accumulation(true), off by default\n- Step-by-step RNE bf16 sums across Metal ops (attention backward refuses)&#34;]
+    end
+
+    subgraph U32Domain[&#34;u32 Integer Domain&#34;]
+        TokenIDs[&#34;Input Token IDs &amp; Vocabulary Targets\n- ignore_index is Option&lt;u32&gt;\n- Some(id) drops that class; None drops nothing&#34;]
+        Dimensions[&#34;Tensor Shape &amp; Stride Metadata&#34;]
+    end
+
+    subgraph F64Domain[&#34;f64 Double Precision&#34;]
+        Oracles[&#34;Offline Oracle Fixtures (ojas-oracle)\n- RMSNorm f64 reference\n- Central difference gradcheck (ojas-autograd)&#34;]
+        Scalars[&#34;AdamW Moment Scaling Factors (Internal Step Scalars)&#34;]
+    end
+
+    Params --&gt; Grads
+    Grads --&gt; AdamWStates
+    Grads --&gt; MuonMom
+    Params --&gt;|region on| NSIterate
+    Acts --&gt;|with_bf16_accumulation| MetalBF16Accum
+    NSIterate --&gt;|f32 master grads| MuonMom
+    MuonMom --&gt;|ns5 Bf16| NS5Bf16
+    TokenIDs --&gt; Acts
+    Oracles -.-&gt;|Verification Reference| Acts</pre></figure>
+<hr>
+<h2 id="tensor-data-type-matrix">Tensor Data Type Matrix <a class="anchor" href="#tensor-data-type-matrix" aria-label="Link to this section">#</a></h2>
+<div class="table-wrap"><table>
+<thead><tr><th>Category</th><th>Storage DType</th><th>Compute DType</th><th>Rationale &amp; Specification</th></tr></thead>
+<tbody>
+<tr><td><strong>Model Parameters</strong></td><td><code>f32</code></td><td><code>f32</code></td><td>Stored f32. An autocast region rounds a copy for a matmul-class op and does not rewrite the parameter.</td></tr>
+<tr><td><strong>Activations</strong></td><td><code>f32</code></td><td><code>f32</code>, or bf16-rounded inside a region</td><td>Outside a region every activation stays f32. Inside <code>AutocastMode::Bf16</code>, matmul-class outputs are rounded and tagged; RoPE, pointwise ops (GELU, ReLU, scale, broadcast add and mul, max pooling, bilinear resampling) and the residual stream stay f32 unless every counted input is already tagged; norms, softmax and embeddings stay f32 always. The SAM ops&#39; class is listed per op in <code>SAM_AUTOCAST_POLICY</code> (<code>ojas-core/src/autocast.rs</code>) and enforced by <code>ojas-cpu/tests/autocast_sam_policy.rs</code>.</td></tr>
+<tr><td><strong>Gradients</strong></td><td><code>f32</code></td><td><code>f32</code> for master weights</td><td>Weight and bias gradients stay untagged f32. Activation gradients of matmul-class ops are rounded inside a region.</td></tr>
+<tr><td><strong>Muon Momentum</strong></td><td><code>f32</code></td><td><code>f32</code></td><td>Standard first-moment buffer for matrix parameters.</td></tr>
+<tr><td><strong>Muon Newton-Schulz</strong></td><td>—</td><td><code>f32</code> by default; <code>bf16</code> with <code>Ns5Precision::Bf16</code></td><td><code>MuonNs5Config.ns5</code> (<code>TrainConfig.muon_ns5</code>) picks it. <code>F32</code> is nanolab with <code>X = G.float()</code>. <code>Bf16</code> is stock nanolab&#39;s <code>X = G.bfloat16()</code> as torch&#39;s eager bf16 ops run it: every intermediate rounded to bf16, GEMMs on bf16 operands accumulating in f32. CPU, Metal and wgpu implement it (wgpu since 2026-10-10, f32 GEMMs on the rounded values, held to stock nanolab&#39;s step at <code>TRACE_BF16_PARAM_NORMWISE_REL_TOL</code>). The momentum buffer and the parameter stay f32.</td></tr>
+<tr><td><strong>AdamW Moments</strong></td><td><code>f32</code></td><td><code>f64</code> (internal)</td><td>First and second moments stored as <code>f32</code>; step updates computed with <code>f64</code> scalars before casting.</td></tr>
+<tr><td><strong>Tokens &amp; Labels</strong></td><td><code>u32</code></td><td><code>u32</code></td><td>Ids are <code>u32</code>, so any vocabulary below 2^32 fits; nanolab&#39;s default is 50,304 (<code>docs/op-coverage.md:3</code>). <code>ignore_index: Option&lt;u32&gt;</code> drops rows whose target equals <code>Some(id)</code>. <code>None</code> drops nothing.</td></tr>
+<tr><td><strong>Oracle Fixtures</strong></td><td><code>f64</code></td><td><code>f64</code></td><td>Golden reference files stored on disk; verified against CPU kernels.</td></tr>
+</tbody></table></div>
+<p>The <code>DType</code> enumeration in <a href="https://github.com/bharathvbcr/ojas/blob/main/ojas-core/src/dtype.rs" rel="noopener"><code>ojas-core</code></a> defines <code>F32</code>, <code>Bf16</code>, <code>F16</code>, and <code>U32</code>. <code>F16</code> exists for checkpoint format compatibility; v1 training does not compute in <code>F16</code>. Training storage stays <code>F32</code>. <code>TrainConfig.autocast</code> defaults to off, and an off config omits the key from <code>to_json</code>, so existing run ids stay valid. <code>Bf16</code> enters an <code>Autocast</code> region around the forward, the backward and <code>take_grad</code> only. The optimizer, the loss sum and <code>accumulate_grad</code> stay outside that region. A device tensor is not downloaded to round it.</p>
+<p><strong>bf16 operands (decided 2026-10-10, gp-bf16-compute-tier, updated 2026-11-02).</strong> <code>Bf16</code> storage is a kernel input on the matmul-class ops: <code>linear_forward</code>, <code>linear_backward</code>, <code>causal_sdpa_forward</code>, <code>causal_sdpa_backward</code> (its <code>lse</code> stays <code>F32</code>), <code>attention_forward</code>, <code>attention_forward_saving</code>, <code>attention_backward</code> (its <code>lse</code> stays <code>F32</code>), and <code>conv2d_forward</code> (which selects the bf16 GEMM lane via <code>Link::lane</code> on bf16-exact operands without intermediate layout passes). Every other op refuses <code>Bf16</code> with <code>OjasError::Dtype</code>; norms, RoPE, embeddings, the loss, the residual stream and the optimizers stay <code>f32</code> (except the tied table below). A <code>Bf16</code> operand is widened (<code>bits &lt;&lt; 16</code>) and accumulates in <code>f32</code> by default (or step-by-step in <code>bf16</code> on Metal when <code>MetalBackend::with_bf16_accumulation(true)</code> is enabled), so for bf16-exact values it gives the bits of its <code>F32</code> twin under the same <code>Numerics</code>; <code>ojas_oracle::bf16_operands</code> checks that on every backend that reports <code>bf16_operands()</code>. The CPU and wgpu widen into charged scratch and run their <code>f32</code> kernels: bf16 storage over <code>f32</code> compute (Accelerate has no bf16 GEMM, WGSL has no bf16 type). Metal does the same on the device: each <code>Bf16</code> operand of those ops is widened into an <code>F32</code> copy charged to the budget for that call (<code>MetalBackend::widened</code>), or passed directly to the bf16 GEMM / <code>ojas_gemm_bf16_accum</code> lane. The tied table is the exception (<code>bf16_operands</code> doc): the gather and the fused head read it in place. The committed LoRA step rows (<code>bench/results/2026-10-17-lora-step/rows.jsonl</code>) report the exact device peak and host footprint but have no column for the widening transient, so it is not separately measured. An <code>Autocast</code> region rounds its operand copies in <code>f32</code> storage on every backend (since 2026-10-11): a <code>Bf16</code> copy would only be widened back, costing 2 + 4 bytes per element instead of 4. <code>Bf16</code> reaches a kernel only when the caller holds a <code>Bf16</code> tensor. The tape keeps <code>f32</code> activations, so the tier shrinks resident <code>Bf16</code> tensors (a frozen base), not a from-scratch run&#39;s activations.</p>
+<p><strong>Metal GPU bf16 accumulation (2026-11-02).</strong> Every backend accumulates in <code>f32</code> by default. On Apple Silicon Metal, <code>MetalBackend::with_bf16_accumulation(true)</code> and <code>MetalBackend::set_bf16_accumulation(true)</code> (inspected via <code>MetalBackend::bf16_accumulation()</code> and inherited across <code>MetalBackend::with_budget</code>) opt into step-by-step IEEE-754 round-to-nearest-even <code>bf16</code> accumulation (<code>ojas_bf16</code>) across the entire GPU backend:</p>
+<ul>
+<li><strong>GEMM &amp; Linear:</strong> <code>ojas_gemm_bf16_accum</code> (<code>linear_forward</code>, <code>linear_backward</code>, <code>linear_backward_input</code>, <code>linear_bias_forward</code>, <code>linear_bias_backward</code>, <code>muon_ns5_step</code>, <code>linear_cross_entropy_mean</code>, <code>per_head_sigmoid_gate_*</code>, and <code>conv2d</code> im2col/pointwise and <code>conv_transpose2d</code> GEMM stages).
+</li>
+<li><strong>Spatial &amp; Hybrid Convolutions:</strong> <code>ojas_dwconv</code>, <code>ojas_conv_nchw</code>, <code>ojas_convt_nchw</code>, <code>ojas_col2im</code>, <code>ojas_dwconv_bwd_x</code>, <code>ojas_dwconv_bwd_w</code>, <code>ojas_chan_sum</code>, and <code>ojas_conv1d_silu_{fwd,bwd_dx,bwd_dw}</code> (<code>CONV1D_BWD_ROWS = 256</code> partial chunks summed by <code>ojas_rms_bwd_w_sum</code>).
+</li>
+<li><strong>Attention &amp; Per-Head Gate:</strong> <code>ojas_attn_fwd_d{16,32,64,128,256}</code>, <code>ojas_attn_gen_fwd</code>, <code>ojas_xattn_part_d{16,32}</code>, <code>ojas_xattn_combine_d{16,32}</code>, <code>ojas_cached_attn</code>, <code>ojas_cached_attn_merge</code>, <code>ojas_per_head_gate_bwd</code>, <code>ojas_per_head_gate_bwd_saved</code>, and <code>ojas_per_head_gate_dbias</code> (<code>attention_forward</code> bypasses <code>tessl::embedgemma2::encoder_attn</code> when <code>bf16_accumulation()</code> is true). The attention backward kernels have bf16-accumulation arms, but they are not reachable: <code>causal_sdpa_backward</code>, <code>attention_backward</code> and the default <code>causal_sdpa_backward_recompute</code> refuse under this mode with <code>OjasError::Unsupported</code>. P, dS and the <code>rowsum(dO . O)</code> delta are bf16 there, so the score-gradient rows do not sum to zero. Run the backward with <code>set_bf16_accumulation(false)</code> on a forward that was also run in <code>f32</code>. Pinned by <code>attention_backward_is_refused_under_bf16_accumulation</code> (ft-4e2e0193; deleting the arms and a Bf16-output rule in the shared validator stay owner decisions).
+</li>
+<li><strong>Normalization (Forward &amp; Backward):</strong> <code>ojas_rms_fwd</code>, <code>ojas_rms_bwd_rows</code>, <code>ojas_rms_bwd_w_part</code>, <code>ojas_rms_bwd_w_sum</code>, <code>ojas_ln_fwd</code>, <code>ojas_ln_bwd_rows</code>, <code>ojas_ln_bwd_cols_part</code>, <code>ojas_cln_bwd_pos</code>, <code>ojas_cln_bwd_ch_part</code>, <code>ojas_cols_fin4</code>, <code>ojas_gn_sum</code>, <code>ojas_gn_sq</code>, <code>ojas_gn_apply</code>, <code>ojas_gated_rms_fwd</code>, <code>ojas_gated_rms_bwd_rows</code>, and <code>ojas_gated_rms_bwd_part</code> (<code>GATED_RMS_BWD_ROWS = 64</code>).
+</li>
+<li><strong>Reductions, Softmax, Cross-Entropy, Pooling, Interpolate &amp; Elementwise Sums:</strong> <code>ojas_reduce_partial</code> and <code>ojas_reduce_final</code> (<code>value_residual_blend_backward</code>, <code>cross_entropy_mean_forward</code>, <code>linear_cross_entropy_mean</code>, <code>muon_ns5_step</code>), <code>ojas_seq_mean_fwd</code>, <code>ojas_l2_normalize_fwd</code>, <code>ojas_l2_normalize_bwd</code>, <code>ojas_softmax_rows</code>, <code>ojas_softmax_bwd_rows</code>, <code>ojas_ce_fused</code>, <code>ojas_lce_stats</code>, <code>ojas_max_pool2d_bwd</code>, <code>ojas_bilinear</code>, <code>ojas_embed_gather</code>, <code>ojas_bcast_grad_part</code>, <code>ojas_bcast_grad_fin</code>, <code>ojas_bcast_binary</code>, <code>ojas_add_fwd</code>, <code>ojas_add_into</code>, <code>ojas_acc_check</code>, <code>ojas_acc_apply</code>, and <code>ojas_gdn_decay_bwd_sum</code>. <code>ojas-metal/tests/bf16_accumulation.rs</code> gates all paths against step-by-step <code>round_f32_to_bf16</code> reference models, <code>Bf16</code> storage operands, <code>AutocastMode::Bf16</code>, multi-chunk reductions (<code>rows &gt; 256</code>), and deferred <code>OjasError::NonFinite</code> fault checks.
+</li>
+</ul>
+<p><strong>bf16 tied table (decided 2026-10-14, ft-69744e54).</strong> The tied embedding takes the same operand rule: the <code>table</code> of <code>embedding_forward</code> and <code>embedding_backward</code> and the <code>weight</code> of <code>linear_cross_entropy_mean</code> may be <code>Bf16</code>; their other operands stay <code>F32</code> (<code>U32</code> for ids and targets) and every output is <code>F32</code>. The lane reads the table in place: the gather widens each picked row as it copies it, <code>embedding_backward</code> reads only the table&#39;s shape (and scans its bits), and the fused head widens one <code>[chunk.cols, d]</code> vocabulary block at a time into scratch charged with its tile, never a whole-table <code>f32</code> copy (a per-call widen would put a 2.03 GB transient at the LM head at 2B, where activations peak). The CPU and Metal take it; wgpu has no table lane and refuses a <code>Bf16</code> table with <code>OjasError::Dtype</code> (<code>ojas_core::refuse_bf16_table</code>), as the validators did before. <code>ojas_oracle::bf16_operands</code> checks the table&#39;s bits, packed and at an odd element offset, over one vocabulary chunk and several, and reports <code>table_lane</code>. <code>qwen35::load_hf</code> takes the table&#39;s storage beside the linears&#39;.</p>
+<p><strong>bf16 NaN rule.</strong> Every bf16 conversion keeps a NaN&#39;s sign and top payload bits and sets the quiet bit (<code>ojas_core::f32_to_bf16</code>, the same integer sequence in the Metal and wgpu kernels). torch 2.13 on arm64 writes <code>0x7FC0</code> for every NaN instead; ojas keeps the payload on purpose, since the matmul-class ops refuse a NaN operand and the bits reach only casts and checkpoint writes. f16 keeps sign and payload in both. <code>ojas-io/tests/half_float.rs</code> pins it.</p>
+<hr>
+<h2 id="epsilon-constants-never-interchangeable">Epsilon Constants: Never Interchangeable <a class="anchor" href="#epsilon-constants-never-interchangeable" aria-label="Link to this section">#</a></h2>
+<p>ojas defines three distinct epsilon constants for numerical stability. They represent different physical quantities and must <strong>never</strong> be substituted for one another:</p>
+<figure class="diagram"><pre class="mermaid">flowchart LR
+    E1[&#34;RMS_NORM_EPS = 1e-6\n(Denominator Variance Regularizer)&#34;]
+    E2[&#34;ADAMW_EPS = 1e-8\n(Second Moment Floor, Outside Sqrt)&#34;]
+    E3[&#34;CLIP_GRAD_NORM_EPS = 1e-6\n(Gradient Norm Denominator Offset)&#34;]
+
+    E1 -.-&gt;|Different Physical Meaning| E2
+    E2 -.-&gt;|Different Physical Meaning| E3</pre></figure>
+<aside class="alert alert-important"><p class="alert-title">Important</p><ol>
+<li><strong><code>RMS_NORM_EPS = 1e-6</code></strong>
+<ul>
+<li><strong>Formula:</strong> $y = \frac{x}{\sqrt{\frac{1}{D}\sum x_i^2 + \varepsilon_{\text{RMS}}}} \odot w$
+</li>
+<li><strong>Source:</strong> Matches <code>nanolab/mixers.py</code> default. Using machine epsilon (<code>f32::EPSILON</code> $\approx 1.19 \times 10^{-7}$) produces divergent activations on low-variance inputs.
+</li>
+</ul>
+</li>
+<li><strong><code>ADAMW_EPS = 1e-8</code></strong>
+<ul>
+<li><strong>Formula:</strong> $\Delta \theta = \frac{\hat{m}}{\sqrt{\hat{v}} + \varepsilon_{\text{AdamW}}}$
+</li>
+<li><strong>Source:</strong> Added <strong>outside</strong> the square root following PyTorch&#39;s single-tensor implementation (as seen in upstream tessl&#39;s <code>qwen35_adamw.metal</code>).
+</li>
+</ul>
+</li>
+<li><strong><code>CLIP_GRAD_NORM_EPS = 1e-6</code></strong>
+<ul>
+<li><strong>Formula:</strong> $\text{scale} = \min\left(1.0, \frac{\text{max\_norm}}{\|\mathbf{g}\|_2 + \varepsilon_{\text{clip}}}\right)$
+</li>
+<li><strong>Source:</strong> Prevents division by zero when gradients vanish without biasing positive norms.
+</li>
+</ul>
+</li>
+</ol>
+</aside>
+      </article>
+      <p class="ref-source">Rendered from <a href="https://github.com/bharathvbcr/ojas/blob/main/docs/dtype-policy.md" rel="noopener"><code>docs/dtype-policy.md</code></a>. If this page and the repository disagree, the repository wins.</p>
+      <nav class="ref-pager" aria-label="Previous and next">
+        <a href="data-formats.html" rel="prev"><span>Previous</span>Image data formats</a>
+        <a href="framework-design.html" rel="next" class="next"><span>Next</span>Framework layer design (approved; items 1–13 landed)</a>
+      </nav>
+    </main>
+    <nav class="ref-toc" aria-label="On this page"><p>On this page</p><ol>
+<li><a href="#numeric-precision-topology">Numeric Precision Topology</a></li>
+<li><a href="#tensor-data-type-matrix">Tensor Data Type Matrix</a></li>
+<li><a href="#epsilon-constants-never-interchangeable">Epsilon Constants: Never Interchangeable</a></li>
+</ol></nav>
+  </div>
+  <footer class="border-t border-white/10 bg-black py-8 mt-16 text-slate-500 text-xs">
+    <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex flex-col sm:flex-row items-center justify-between gap-3">
+      <span class="font-mono">ojas · dual licensed MIT OR Apache-2.0</span>
+      <span>Pages are rendered from the repository's markdown; <a class="underline hover:text-white" href="https://github.com/bharathvbcr/ojas/tree/main/docs" rel="noopener">the markdown is the source</a>.</span>
+    </div>
+  </footer>
+  <script src="../assets/reference.js"></script>
+</body>
+</html>

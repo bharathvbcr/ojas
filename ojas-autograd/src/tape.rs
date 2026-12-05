@@ -1,0 +1,2967 @@
+//! Reverse-mode tape. Each node stores the forward inputs and calls the
+//! matching backward on `B`. The default backend is [`CpuBackend`].
+//!
+//! On a backend whose id is not [`BackendId::Cpu`], every tensor handed to
+//! the tape is uploaded once and every value, seed and gradient stays where
+//! that backend computes. Backward reads nothing back to the host.
+//!
+//! [`Tape::checkpoint`] keeps a segment's records but not its values, and the
+//! backward walk recomputes them from those records (activation
+//! checkpointing).
+
+use ojas_core::{
+    checked_product, inverse_permutation, permute_output_shape, AffineGrad, AttentionOpts, Backend,
+    BackendId, CeChunk, CeGrads, Conv2dParams, ConvGrad, ConvTranspose2dParams, GdnInputs,
+    OjasError, PlacedAffine, RunningStats, Tensor,
+};
+use ojas_cpu::CpuBackend;
+
+/// Index of a value on a [`Tape`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Var(pub usize);
+
+/// A fused cross-entropy's seed-1 `(input, weight)` gradients, each `None`
+/// when it was not asked for.
+type CeGradPair = (Option<Tensor>, Option<Tensor>);
+
+/// One recorded op: its input indices and whatever its backward needs.
+///
+/// [`Tape::run_op`] computes a record's value from its inputs, so the same
+/// record is both how an op is first recorded and how a checkpointed
+/// segment is recomputed. Tensors a forward returns beside its value
+/// (`lse`, `scales`, `checkpoints`, `grads`) are `None` until it runs; a
+/// checkpointed segment keeps its records with them dropped.
+#[derive(Clone)]
+enum Rec {
+    Leaf,
+    /// A leaf that takes no gradient ([`Tape::frozen_leaf`]).
+    Frozen,
+    Embed {
+        table: usize,
+        ids: Tensor,
+    },
+    Linear {
+        x: usize,
+        w: usize,
+    },
+    /// `x @ dequant(q)^T` over a frozen, resident affine-quantised weight
+    /// ([`Tape::linear_q`]). The record holds `q` (three shared tensors, the
+    /// precedent being `Rope`'s tables); the dequantised `[out, in]` bf16
+    /// weight is a transient of the forward and of the backward, never a
+    /// value on the tape. There is no weight gradient: the weight is frozen.
+    LinearQ {
+        x: usize,
+        q: PlacedAffine,
+    },
+    Rms {
+        x: usize,
+        w: usize,
+        eps: f32,
+    },
+    Rope {
+        x: usize,
+        cos: Tensor,
+        sin: Tensor,
+    },
+    /// `out` is this node: its value is the forward output the backward
+    /// reads, next to the row log-sum-exp `lse` the forward returned.
+    Sdpa {
+        q: usize,
+        k: usize,
+        v: usize,
+        out: usize,
+        lse: Option<Tensor>,
+        window: Option<usize>,
+    },
+    /// General attention ([`ojas_core::BackendModule::attention_forward_saving`]): `bias` is
+    /// a differentiable input, `key_lens` a constant. `out` and `lse` are as
+    /// [`Rec::Sdpa`]'s.
+    Attn {
+        q: usize,
+        k: usize,
+        v: usize,
+        bias: Option<usize>,
+        key_lens: Option<Tensor>,
+        out: usize,
+        lse: Option<Tensor>,
+        causal: bool,
+        window: Option<usize>,
+        /// [`AttentionOpts::scale`]: `None` is `1 / sqrt(D)`.
+        scale: Option<f32>,
+        /// [`AttentionOpts::radius`]: a symmetric band, bidirectional only.
+        radius: Option<usize>,
+    },
+    Gate {
+        x: usize,
+        w: usize,
+        b: usize,
+        attn: usize,
+        /// Per-head sigmoid kept by a Fast forward. Exact stores nothing and
+        /// recomputes the logits.
+        scales: Option<Tensor>,
+    },
+    Vres {
+        v: usize,
+        v0: usize,
+        lambda: usize,
+    },
+    /// The gated delta rule from a zero initial state. `checkpoints` is the
+    /// state every 64 tokens that the forward returned, kept where the
+    /// backend computes; the backward recomputes each chunk from it.
+    Gdn {
+        q: usize,
+        k: usize,
+        v: usize,
+        g: usize,
+        beta: usize,
+        checkpoints: Option<Tensor>,
+    },
+    Silu {
+        x: usize,
+    },
+    Sigmoid {
+        x: usize,
+    },
+    /// The gated delta rule's log decay of `a` with per-head `a_log` and
+    /// `dt_bias`.
+    GdnDecay {
+        a: usize,
+        a_log: usize,
+        dt_bias: usize,
+    },
+    /// Depthwise causal conv + SiLU from a zero state.
+    Conv1d {
+        x: usize,
+        w: usize,
+    },
+    /// Gated RMSNorm of `x` with gate `z` and weight `w`.
+    GatedRms {
+        x: usize,
+        z: usize,
+        w: usize,
+        eps: f32,
+    },
+    /// Partial RoPE: the leading `cos.shape()[1]` values of each head turn.
+    RopePartial {
+        x: usize,
+        cos: Tensor,
+        sin: Tensor,
+    },
+    Mul {
+        a: usize,
+        b: usize,
+    },
+    Add {
+        x: usize,
+        y: usize,
+    },
+    /// 2D convolution of `x` by `w`, plus `b` when there is one.
+    Conv2d {
+        x: usize,
+        w: usize,
+        b: Option<usize>,
+        params: Conv2dParams,
+    },
+    /// Transposed 2D convolution of `x` by `w`, plus `b` when there is one.
+    ConvTranspose2d {
+        x: usize,
+        w: usize,
+        b: Option<usize>,
+        params: ConvTranspose2dParams,
+    },
+    MaxPool2d {
+        x: usize,
+        kernel: [usize; 2],
+        stride: [usize; 2],
+    },
+    /// Average pooling of `x` `[N, C, H, W]`.
+    AvgPool2d {
+        x: usize,
+        kernel: [usize; 2],
+        stride: [usize; 2],
+    },
+    /// BatchNorm2d of `x` `[N, C, H, W]` with weight `w` and bias `b` `[C]`.
+    /// The running statistics are buffers, not nodes: the record owns the
+    /// two input tensors (as `Rope` owns its tables) and no gradient flows to
+    /// them. `saved` is the `(mean, invstd)` the forward normalised with,
+    /// which the backward reads; `updated` is the training forward's new
+    /// running statistics, which [`Tape::batch_norm2d`] takes out of the record
+    /// and hands to the caller, so the tape never pins them. Both are `None`
+    /// until the forward runs, and a checkpointed segment drops them with the
+    /// rest of what a replay computes again.
+    BatchNorm2d {
+        x: usize,
+        w: usize,
+        b: usize,
+        running_mean: Tensor,
+        running_var: Tensor,
+        training: bool,
+        momentum: f32,
+        eps: f32,
+        saved: Option<(Tensor, Tensor)>,
+        updated: Option<RunningStats>,
+    },
+    /// LayerNorm of `x` over the last axis with weight `w` and bias `b`.
+    LayerNorm {
+        x: usize,
+        w: usize,
+        b: usize,
+        eps: f32,
+    },
+    /// LayerNorm of `x` across the channel axis of `[N, C, ...]`.
+    ChannelLayerNorm {
+        x: usize,
+        w: usize,
+        b: usize,
+        eps: f32,
+    },
+    /// The exact (erf) GELU.
+    Gelu {
+        x: usize,
+    },
+    /// `x @ w^T + b`.
+    LinearBias {
+        x: usize,
+        w: usize,
+        b: usize,
+    },
+    /// `a + b` with numpy broadcasting.
+    BroadcastAdd {
+        a: usize,
+        b: usize,
+    },
+    /// `a * b` with numpy broadcasting.
+    BroadcastMul {
+        a: usize,
+        b: usize,
+    },
+    /// `x * scale` for a constant `scale`.
+    Scale {
+        x: usize,
+        scale: f32,
+    },
+    /// Softmax of `x` over the last axis. `out` is this node: its value is
+    /// the forward output the backward reads.
+    Softmax {
+        x: usize,
+        out: usize,
+    },
+    Ce {
+        logits: usize,
+        targets: Tensor,
+        ignore: Option<u32>,
+    },
+    /// Fused `linear` → `cross_entropy` (`ojas_core::BackendModule::linear_cross_entropy_mean`).
+    /// `grads` holds the seed-1 `(input, weight)` gradients from the forward
+    /// call, each `None` when its operand is frozen ([`Tape::fused_ce`]).
+    /// Backward moves them out, so the leaf gradient it produces is not
+    /// shared with this record; a later backward over the same node
+    /// recomputes them through the backend from `targets`, `ignore` and
+    /// `chunk`.
+    LinearCe {
+        x: usize,
+        w: usize,
+        targets: Tensor,
+        ignore: Option<u32>,
+        chunk: CeChunk,
+        grads: Option<CeGradPair>,
+    },
+    /// `src` viewed as `shape`; the gradient is viewed as `src_shape` on the
+    /// way back.
+    Reshape {
+        src: usize,
+        src_shape: Vec<usize>,
+        shape: Vec<usize>,
+    },
+    /// `src` permuted by `inverse_permutation(inverse)`; the gradient is
+    /// permuted by `inverse` on the way back.
+    Permute {
+        src: usize,
+        inverse: Vec<usize>,
+    },
+    /// Output `part` of checkpointed segment `seg` ([`Tape::checkpoint`]).
+    /// Its value is the segment's output; nothing inside the segment is
+    /// kept. Part 0 has the lowest index of the segment's outputs, so when
+    /// the walk reaches it every output's gradient is final and the segment
+    /// is recomputed and backpropagated.
+    Checkpoint {
+        seg: usize,
+        part: usize,
+    },
+    /// GroupNorm of `x` `[N, C, H, W]` into `groups` channel groups, with
+    /// weight `w` and bias `b` `[C]`.
+    GroupNorm {
+        x: usize,
+        w: usize,
+        b: usize,
+        groups: usize,
+        eps: f32,
+    },
+    /// Bilinear resampling of `x` `[N, C, H, W]` to `out_size`.
+    Bilinear {
+        x: usize,
+        out_size: [usize; 2],
+        align_corners: bool,
+    },
+    RopeInterleaved {
+        x: usize,
+        cos: Tensor,
+        sin: Tensor,
+    },
+    Concat {
+        inputs: Vec<usize>,
+        axis: usize,
+        lens: Vec<usize>,
+    },
+    Slice {
+        x: usize,
+        axis: usize,
+        start: usize,
+        len: usize,
+        in_shape: Vec<usize>,
+    },
+    Relu {
+        x: usize,
+    },
+    /// Elementwise `tanh` ([`ojas_core::BackendFloat::tanh_forward`]). `out` is
+    /// this node: its value is the forward output the backward reads, as
+    /// `Softmax`'s is.
+    Tanh {
+        x: usize,
+        out: usize,
+    },
+    /// The sum of `x` over `axis` ([`ojas_core::BackendFloat::reduce_sum`]).
+    /// `in_shape` is `x`'s shape, which the backward spreads the gradient
+    /// back to.
+    ReduceSum {
+        x: usize,
+        axis: usize,
+        in_shape: Vec<usize>,
+    },
+    /// The mean of `x` over `axis` ([`ojas_core::BackendFloat::reduce_mean`]).
+    ReduceMean {
+        x: usize,
+        axis: usize,
+        in_shape: Vec<usize>,
+    },
+    /// The tanh-approximate GELU ([`ojas_core::BackendFloat::gelu_tanh_forward`]).
+    GeluTanh {
+        x: usize,
+    },
+    /// The masked mean over time of a batch of sequences
+    /// ([`ojas_core::BackendFloat::seq_mean_forward`]). `key_lens` is a `U32` constant, as
+    /// `Rec::Embed`'s ids are: it takes no gradient.
+    SeqMean {
+        x: usize,
+        key_lens: Tensor,
+    },
+    /// `x / max(||x||, eps)` over the last axis
+    /// ([`ojas_core::BackendFloat::l2_normalize_forward`]).
+    L2Norm {
+        x: usize,
+        eps: f32,
+    },
+    /// Weightless RMSNorm: [`Rec::Rms`] with a ones weight the record holds
+    /// rather than a variable, as `Rec::Rope` holds its tables. The weight
+    /// gradient `rms_norm_backward` returns for it is dropped, so no caller
+    /// has to place a vector it will not train.
+    RmsOnes {
+        x: usize,
+        ones: Tensor,
+        eps: f32,
+    },
+}
+
+impl Rec {
+    /// The same record with every node index `i >= from` moved to
+    /// `i - from + to`: a segment recorded from `from`, replayed from `to`.
+    fn moved(self, from: usize, to: usize) -> Self {
+        let m = |i: usize| if i >= from { i - from + to } else { i };
+        match self {
+            Rec::Leaf => Rec::Leaf,
+            Rec::Frozen => Rec::Frozen,
+            Rec::Embed { table, ids } => Rec::Embed {
+                table: m(table),
+                ids,
+            },
+            Rec::Linear { x, w } => Rec::Linear { x: m(x), w: m(w) },
+            Rec::LinearQ { x, q } => Rec::LinearQ { x: m(x), q },
+            Rec::Rms { x, w, eps } => Rec::Rms {
+                x: m(x),
+                w: m(w),
+                eps,
+            },
+            Rec::Rope { x, cos, sin } => Rec::Rope { x: m(x), cos, sin },
+            Rec::Sdpa {
+                q,
+                k,
+                v,
+                out,
+                lse,
+                window,
+            } => Rec::Sdpa {
+                q: m(q),
+                k: m(k),
+                v: m(v),
+                out: m(out),
+                lse,
+                window,
+            },
+            Rec::Attn {
+                q,
+                k,
+                v,
+                bias,
+                key_lens,
+                out,
+                lse,
+                causal,
+                window,
+                scale,
+                radius,
+            } => Rec::Attn {
+                q: m(q),
+                k: m(k),
+                v: m(v),
+                bias: bias.map(m),
+                key_lens,
+                out: m(out),
+                lse,
+                causal,
+                window,
+                scale,
+                radius,
+            },
+            Rec::Gate {
+                x,
+                w,
+                b,
+                attn,
+                scales,
+            } => Rec::Gate {
+                x: m(x),
+                w: m(w),
+                b: m(b),
+                attn: m(attn),
+                scales,
+            },
+            Rec::Vres { v, v0, lambda } => Rec::Vres {
+                v: m(v),
+                v0: m(v0),
+                lambda: m(lambda),
+            },
+            Rec::Gdn {
+                q,
+                k,
+                v,
+                g,
+                beta,
+                checkpoints,
+            } => Rec::Gdn {
+                q: m(q),
+                k: m(k),
+                v: m(v),
+                g: m(g),
+                beta: m(beta),
+                checkpoints,
+            },
+            Rec::Silu { x } => Rec::Silu { x: m(x) },
+            Rec::Sigmoid { x } => Rec::Sigmoid { x: m(x) },
+            Rec::GdnDecay { a, a_log, dt_bias } => Rec::GdnDecay {
+                a: m(a),
+                a_log: m(a_log),
+                dt_bias: m(dt_bias),
+            },
+            Rec::Conv1d { x, w } => Rec::Conv1d { x: m(x), w: m(w) },
+            Rec::GatedRms { x, z, w, eps } => Rec::GatedRms {
+                x: m(x),
+                z: m(z),
+                w: m(w),
+                eps,
+            },
+            Rec::RopePartial { x, cos, sin } => Rec::RopePartial { x: m(x), cos, sin },
+            Rec::Mul { a, b } => Rec::Mul { a: m(a), b: m(b) },
+            Rec::Add { x, y } => Rec::Add { x: m(x), y: m(y) },
+            Rec::Conv2d { x, w, b, params } => Rec::Conv2d {
+                x: m(x),
+                w: m(w),
+                b: b.map(m),
+                params,
+            },
+            Rec::ConvTranspose2d { x, w, b, params } => Rec::ConvTranspose2d {
+                x: m(x),
+                w: m(w),
+                b: b.map(m),
+                params,
+            },
+            Rec::MaxPool2d { x, kernel, stride } => Rec::MaxPool2d {
+                x: m(x),
+                kernel,
+                stride,
+            },
+            Rec::AvgPool2d { x, kernel, stride } => Rec::AvgPool2d {
+                x: m(x),
+                kernel,
+                stride,
+            },
+            Rec::BatchNorm2d {
+                x,
+                w,
+                b,
+                running_mean,
+                running_var,
+                training,
+                momentum,
+                eps,
+                saved,
+                updated,
+            } => Rec::BatchNorm2d {
+                x: m(x),
+                w: m(w),
+                b: m(b),
+                running_mean,
+                running_var,
+                training,
+                momentum,
+                eps,
+                saved,
+                updated,
+            },
+            Rec::LayerNorm { x, w, b, eps } => Rec::LayerNorm {
+                x: m(x),
+                w: m(w),
+                b: m(b),
+                eps,
+            },
+            Rec::ChannelLayerNorm { x, w, b, eps } => Rec::ChannelLayerNorm {
+                x: m(x),
+                w: m(w),
+                b: m(b),
+                eps,
+            },
+            Rec::Gelu { x } => Rec::Gelu { x: m(x) },
+            Rec::LinearBias { x, w, b } => Rec::LinearBias {
+                x: m(x),
+                w: m(w),
+                b: m(b),
+            },
+            Rec::BroadcastAdd { a, b } => Rec::BroadcastAdd { a: m(a), b: m(b) },
+            Rec::BroadcastMul { a, b } => Rec::BroadcastMul { a: m(a), b: m(b) },
+            Rec::Scale { x, scale } => Rec::Scale { x: m(x), scale },
+            Rec::Softmax { x, out } => Rec::Softmax {
+                x: m(x),
+                out: m(out),
+            },
+            Rec::Ce {
+                logits,
+                targets,
+                ignore,
+            } => Rec::Ce {
+                logits: m(logits),
+                targets,
+                ignore,
+            },
+            Rec::LinearCe {
+                x,
+                w,
+                targets,
+                ignore,
+                chunk,
+                grads,
+            } => Rec::LinearCe {
+                x: m(x),
+                w: m(w),
+                targets,
+                ignore,
+                chunk,
+                grads,
+            },
+            Rec::Reshape {
+                src,
+                src_shape,
+                shape,
+            } => Rec::Reshape {
+                src: m(src),
+                src_shape,
+                shape,
+            },
+            Rec::Permute { src, inverse } => Rec::Permute {
+                src: m(src),
+                inverse,
+            },
+            Rec::Checkpoint { seg, part } => Rec::Checkpoint { seg, part },
+            Rec::GroupNorm {
+                x,
+                w,
+                b,
+                groups,
+                eps,
+            } => Rec::GroupNorm {
+                x: m(x),
+                w: m(w),
+                b: m(b),
+                groups,
+                eps,
+            },
+            Rec::Bilinear {
+                x,
+                out_size,
+                align_corners,
+            } => Rec::Bilinear {
+                x: m(x),
+                out_size,
+                align_corners,
+            },
+            Rec::RopeInterleaved { x, cos, sin } => Rec::RopeInterleaved { x: m(x), cos, sin },
+            Rec::Concat { inputs, axis, lens } => Rec::Concat {
+                inputs: inputs.into_iter().map(m).collect(),
+                axis,
+                lens,
+            },
+            Rec::Slice {
+                x,
+                axis,
+                start,
+                len,
+                in_shape,
+            } => Rec::Slice {
+                x: m(x),
+                axis,
+                start,
+                len,
+                in_shape,
+            },
+            Rec::Relu { x } => Rec::Relu { x: m(x) },
+            Rec::Tanh { x, out } => Rec::Tanh {
+                x: m(x),
+                out: m(out),
+            },
+            Rec::ReduceSum { x, axis, in_shape } => Rec::ReduceSum {
+                x: m(x),
+                axis,
+                in_shape,
+            },
+            Rec::ReduceMean { x, axis, in_shape } => Rec::ReduceMean {
+                x: m(x),
+                axis,
+                in_shape,
+            },
+            Rec::GeluTanh { x } => Rec::GeluTanh { x: m(x) },
+            Rec::SeqMean { x, key_lens } => Rec::SeqMean { x: m(x), key_lens },
+            Rec::L2Norm { x, eps } => Rec::L2Norm { x: m(x), eps },
+            Rec::RmsOnes { x, ones, eps } => Rec::RmsOnes { x: m(x), ones, eps },
+        }
+    }
+
+    /// The record without the tensors its forward returned beside its value,
+    /// which a replay computes again.
+    fn stripped(mut self) -> Self {
+        match &mut self {
+            Rec::Sdpa { lse, .. } | Rec::Attn { lse, .. } => *lse = None,
+            Rec::Gate { scales, .. } => *scales = None,
+            Rec::Gdn { checkpoints, .. } => *checkpoints = None,
+            Rec::LinearCe { grads, .. } => *grads = None,
+            Rec::BatchNorm2d { saved, updated, .. } => {
+                *saved = None;
+                *updated = None;
+            }
+            _ => {}
+        }
+        self
+    }
+}
+
+/// A checkpointed segment: its records as they were made from node `start`
+/// on, which of those nodes are its outputs, and the output gradients the
+/// backward walk gathers until part 0 replays it.
+struct Segment {
+    start: usize,
+    ops: Vec<Rec>,
+    /// Offsets of the outputs from `start`.
+    outputs: Vec<usize>,
+    /// One slot per output.
+    pending: Vec<Option<Tensor>>,
+}
+
+/// Records ops and backpropagates into leaf gradients.
+///
+/// `B` defaults to [`CpuBackend`]. A parallel or GPU backend can be passed
+/// instead. Gradients are whatever that backend returns.
+pub struct Tape<B: Backend = CpuBackend> {
+    backend: B,
+    values: Vec<Tensor>,
+    grads: Vec<Option<Tensor>>,
+    ops: Vec<Rec>,
+    segments: Vec<Segment>,
+    /// Set while [`Tape::checkpoint`] records a segment, where a nested
+    /// checkpoint is refused.
+    in_segment: bool,
+}
+
+impl<B: Backend> Tape<B> {
+    pub fn new(backend: B) -> Self {
+        Self {
+            backend,
+            values: Vec::new(),
+            grads: Vec::new(),
+            ops: Vec::new(),
+            segments: Vec::new(),
+            in_segment: false,
+        }
+    }
+
+    pub fn backend(&self) -> &B {
+        &self.backend
+    }
+
+    /// Drop recorded values, gradients, ops and checkpointed segments so the
+    /// tape can be reused. The backend stays.
+    pub fn clear(&mut self) {
+        self.values.clear();
+        self.grads.clear();
+        self.ops.clear();
+        self.segments.clear();
+        self.values.shrink_to_fit();
+        self.grads.shrink_to_fit();
+        self.ops.shrink_to_fit();
+        self.segments.shrink_to_fit();
+    }
+
+    /// Record a leaf. A host tensor on a device backend is uploaded first.
+    pub fn leaf(&mut self, value: Tensor) -> Result<Var, OjasError> {
+        let value = self.place(value)?;
+        Ok(self.push(value, Rec::Leaf))
+    }
+
+    /// Record a leaf that takes no gradient: a frozen parameter.
+    ///
+    /// No gradient is ever stored for it, so [`Tape::grad`] and
+    /// [`Tape::take_grad`] return `None` (absent, not zero), and the
+    /// backward skips the work only it would have used: a [`Tape::linear`]
+    /// whose weight is frozen runs [`ojas_core::BackendModule::linear_backward_input`] (no
+    /// weight gradient), a [`Tape::linear`] whose input is frozen and whose weight
+    /// is not runs [`ojas_core::BackendModule::linear_backward_weight`] (no input
+    /// gradient), a [`Tape::linear_cross_entropy`] with a frozen head
+    /// asks the backend for no head gradient, and an embedding with a frozen
+    /// table runs no backward at all. A frozen leaf seen through [`Tape::reshape`] or
+    /// [`Tape::permute`] is frozen too. A graph with no trainable leaf
+    /// makes [`Tape::backward`] a no-op that allocates nothing.
+    ///
+    /// Frozen is per record, not per tensor: the same tensor recorded
+    /// again with [`Tape::leaf`] is a separate trainable leaf. Like any
+    /// leaf it is refused inside a [`Tape::checkpoint`] body.
+    pub fn frozen_leaf(&mut self, value: Tensor) -> Result<Var, OjasError> {
+        let value = self.place(value)?;
+        Ok(self.push(value, Rec::Frozen))
+    }
+
+    /// Whether node `index` is a frozen leaf or a reshape or permute view
+    /// of one: nothing recorded would ever read its gradient.
+    fn is_frozen(&self, mut index: usize) -> bool {
+        loop {
+            match &self.ops[index] {
+                Rec::Frozen => return true,
+                Rec::Reshape { src, .. } | Rec::Permute { src, .. } => index = *src,
+                _ => return false,
+            }
+        }
+    }
+
+    /// Make `tensor` resident on the backend. The CPU path keeps the tensor
+    /// exactly as given.
+    fn place(&self, tensor: Tensor) -> Result<Tensor, OjasError> {
+        if self.backend.id() == BackendId::Cpu {
+            Ok(tensor)
+        } else {
+            self.backend.upload(&tensor)
+        }
+    }
+
+    /// `value` repeated over `shape`, contiguous, on the backend. Built on
+    /// the host and placed, so nothing is read back.
+    fn fill(&self, shape: &[usize], value: f32) -> Result<Tensor, OjasError> {
+        let n = shape_product("Tape::fill", shape)?;
+        let host = Tensor::from_f32(&vec![value; n], shape, self.backend.budget())?;
+        self.place(host)
+    }
+
+    pub fn value(&self, var: Var) -> Result<&Tensor, OjasError> {
+        self.values.get(var.0).ok_or_else(|| OjasError::OutOfRange {
+            op: "Tape::value",
+            detail: "variable is not on this tape".to_string(),
+        })
+    }
+
+    pub fn grad(&self, var: Var) -> Option<&Tensor> {
+        self.grads.get(var.0).and_then(|slot| slot.as_ref())
+    }
+
+    /// Move `var`'s gradient out of the tape without copying it.
+    ///
+    /// The tape keeps no handle to the returned tensor, so a trainer can
+    /// pass it to [`ojas_core::BackendFloat::accumulate_grad`] or an in-place op and then
+    /// [`Tape::clear`] the tape. The tensor is uniquely owned as long as the
+    /// backend returned a separate allocation for each gradient output, as
+    /// `CpuBackend` does: the one gradient the tape itself shares between
+    /// two inputs (an add's) is copied for a leaf that would otherwise
+    /// share it when the walk ends. A second call, a call after a failed
+    /// backward, and a variable that is not on this tape all return `None`.
+    pub fn take_grad(&mut self, var: Var) -> Option<Tensor> {
+        self.grads.get_mut(var.0).and_then(Option::take)
+    }
+
+    fn index(&self, var: Var, op: &'static str) -> Result<usize, OjasError> {
+        if var.0 < self.values.len() {
+            Ok(var.0)
+        } else {
+            Err(OjasError::OutOfRange {
+                op,
+                detail: "variable is not on this tape".to_string(),
+            })
+        }
+    }
+
+    pub fn embedding(&mut self, table: Var, ids: Tensor) -> Result<Var, OjasError> {
+        let table = self.index(table, "Tape::embedding")?;
+        let ids = self.place(ids)?;
+        self.record(Rec::Embed { table, ids })
+    }
+
+    pub fn linear(&mut self, x: Var, w: Var) -> Result<Var, OjasError> {
+        let x = self.index(x, "Tape::linear")?;
+        let w = self.index(w, "Tape::linear")?;
+        self.record(Rec::Linear { x, w })
+    }
+
+    /// `x @ W^T` where `W` is the dequantisation of the frozen, resident affine-quantised
+    /// weight `q` (`[out, in]`, never held dequantised). Forward: `dequant_affine_bf16` of the
+    /// three parts to a bf16 `[out, in]` transient, then `linear_forward` over it, the product a
+    /// dense frozen [`Tape::linear`] makes; the transient is freed before this returns. Backward:
+    /// the transient is made again and `linear_backward_input` runs over it, the call a frozen
+    /// dense weight's backward makes, so with a base that is the dequantisation of the same `q`
+    /// the values and input gradients are bit-identical to the dense frozen path. There is no
+    /// weight gradient. A weight is therefore dequantised once per forward and once per backward
+    /// when nothing is checkpointed, and once more per replay of a [`Tape::checkpoint`] segment
+    /// that holds it.
+    ///
+    /// Refused before any dispatch: a `q` placed on another backend than this tape's
+    /// ([`OjasError::Placement`], so a weight is uploaded once at load, never per tape), an `x`
+    /// of rank below 2, and an `x` whose last extent is not `q.cols()` ([`OjasError::Shape`]). A weight
+    /// from another device of the same backend is refused by that backend's operand check at the
+    /// first dequantisation. A record of this kind may sit inside a [`Tape::checkpoint`] body: it
+    /// is not a leaf.
+    pub fn linear_q(&mut self, x: Var, q: &PlacedAffine) -> Result<Var, OjasError> {
+        const OP: &str = "Tape::linear_q";
+        let x = self.index(x, OP)?;
+        q.require_on(OP, self.backend.id())?;
+        q.check_input(OP, self.values[x].shape())?;
+        self.record(Rec::LinearQ { x, q: q.clone() })
+    }
+
+    pub fn rms_norm(&mut self, x: Var, w: Var, eps: f32) -> Result<Var, OjasError> {
+        let x = self.index(x, "Tape::rms_norm")?;
+        let w = self.index(w, "Tape::rms_norm")?;
+        self.record(Rec::Rms { x, w, eps })
+    }
+
+    pub fn rms_qk_norm(
+        &mut self,
+        q: Var,
+        k: Var,
+        q_weight: Var,
+        k_weight: Var,
+        eps: f32,
+    ) -> Result<(Var, Var), OjasError> {
+        let qn = self.rms_norm(q, q_weight, eps)?;
+        let kn = self.rms_norm(k, k_weight, eps)?;
+        Ok((qn, kn))
+    }
+
+    /// RMSNorm with no learned weight: [`Tape::rms_norm`] against a ones
+    /// vector the record holds, so the caller places nothing and no weight
+    /// gradient is formed. `x`'s last axis is the normalized one.
+    pub fn rms_norm_weightless(&mut self, x: Var, eps: f32) -> Result<Var, OjasError> {
+        const OP: &str = "Tape::rms_norm_weightless";
+        let xi = self.index(x, OP)?;
+        let ones = self.ones_for(OP, xi)?;
+        self.record(Rec::RmsOnes { x: xi, ones, eps })
+    }
+
+    /// A ones vector over the last axis of node `xi`, on the backend.
+    fn ones_for(&self, op: &'static str, xi: usize) -> Result<Tensor, OjasError> {
+        let Some(&dim) = self.values[xi].shape().last() else {
+            return Err(OjasError::OutOfRange {
+                op,
+                detail: "a scalar has no axis to normalize".to_string(),
+            });
+        };
+        self.fill(&[dim], 1.0)
+    }
+
+    /// EmbeddingGemma 2's per-head Q/K/V RMSNorm
+    /// ([`ojas_core::BackendModule::rms_qkv_norm_forward`]) as three [`Tape::rms_norm`]
+    /// records: Q and K against their weights when they have one and
+    /// weightless when they do not, and V always weightless. The gradients
+    /// are [`ojas_core::BackendModule::rms_norm_backward`]'s, so this needs no backward of
+    /// its own on any backend and no second RMSNorm gradient anywhere.
+    ///
+    /// Every variable is checked before any record is made, so a refusal
+    /// leaves nothing on the tape.
+    pub fn rms_qkv_norm(
+        &mut self,
+        q: Var,
+        k: Var,
+        v: Var,
+        q_weight: Option<Var>,
+        k_weight: Option<Var>,
+        eps: f32,
+    ) -> Result<(Var, Var, Var), OjasError> {
+        const OP: &str = "Tape::rms_qkv_norm";
+        for var in [Some(q), Some(k), Some(v), q_weight, k_weight]
+            .into_iter()
+            .flatten()
+        {
+            self.index(var, OP)?;
+        }
+        let qn = match q_weight {
+            Some(w) => self.rms_norm(q, w, eps)?,
+            None => self.rms_norm_weightless(q, eps)?,
+        };
+        let kn = match k_weight {
+            Some(w) => self.rms_norm(k, w, eps)?,
+            None => self.rms_norm_weightless(k, eps)?,
+        };
+        let vn = self.rms_norm_weightless(v, eps)?;
+        Ok((qn, kn, vn))
+    }
+
+    pub fn rope(&mut self, x: Var, cos: Tensor, sin: Tensor) -> Result<Var, OjasError> {
+        let x = self.index(x, "Tape::rope")?;
+        let cos = self.place(cos)?;
+        let sin = self.place(sin)?;
+        self.record(Rec::Rope { x, cos, sin })
+    }
+
+    /// Causal attention ([`ojas_core::BackendModule::causal_sdpa_forward`]): `q` `[B, H, T, D]`,
+    /// `k` and `v` `[B, Hkv, T, D]`, and an optional sliding `window`. The
+    /// row log-sum-exp is kept on the tape for the backward.
+    ///
+    /// On Metal a head dim of 257 to 512 runs the forward (the 512 kernel)
+    /// and records, but the Metal backward stops at 256
+    /// (`ojas_core::METAL_MAX_GENERAL_HEAD_DIM`): `backward` fails with
+    /// `OjasError::UnsupportedHeadDim`, so training at those widths fails at
+    /// the first backward. The tape itself does not check the device limit.
+    pub fn causal_sdpa(
+        &mut self,
+        q: Var,
+        k: Var,
+        v: Var,
+        window: Option<usize>,
+    ) -> Result<Var, OjasError> {
+        let q = self.index(q, "Tape::causal_sdpa")?;
+        let k = self.index(k, "Tape::causal_sdpa")?;
+        let v = self.index(v, "Tape::causal_sdpa")?;
+        self.record(Rec::Sdpa {
+            q,
+            k,
+            v,
+            out: self.values.len(),
+            lse: None,
+            window,
+        })
+    }
+
+    /// General attention ([`ojas_core::BackendModule::attention_forward_saving`]): bidirectional
+    /// unless `causal`, `q` `[B, H, Tq, D]`, `k` and `v` `[B, Hkv, Tk, D]`,
+    /// an optional additive score `bias` (a variable, so it takes a gradient
+    /// unless it is frozen), optional `U32` `key_lens` `[B]`, and an optional
+    /// sliding `window` with `causal`. The row log-sum-exp is kept on the
+    /// tape for the backward.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention(
+        &mut self,
+        q: Var,
+        k: Var,
+        v: Var,
+        bias: Option<Var>,
+        key_lens: Option<Tensor>,
+        causal: bool,
+        window: Option<usize>,
+    ) -> Result<Var, OjasError> {
+        self.attention_with(q, k, v, bias, key_lens, causal, window, None, None)
+    }
+
+    /// [`Tape::attention`] with [`AttentionOpts::scale`] and
+    /// [`AttentionOpts::radius`]: `scale` multiplies the scores (`None` is
+    /// `1 / sqrt(D)`; EmbeddingGemma 2 passes `Some(1.0)`), and `radius` is
+    /// a symmetric sliding band `|i - j| <= radius`, which the backend
+    /// accepts only for a bidirectional call with `Tq == Tk` and no window.
+    #[allow(clippy::too_many_arguments)]
+    pub fn attention_with(
+        &mut self,
+        q: Var,
+        k: Var,
+        v: Var,
+        bias: Option<Var>,
+        key_lens: Option<Tensor>,
+        causal: bool,
+        window: Option<usize>,
+        scale: Option<f32>,
+        radius: Option<usize>,
+    ) -> Result<Var, OjasError> {
+        const OP: &str = "Tape::attention";
+        let q = self.index(q, OP)?;
+        let k = self.index(k, OP)?;
+        let v = self.index(v, OP)?;
+        let bias = bias.map(|b| self.index(b, OP)).transpose()?;
+        let key_lens = key_lens.map(|t| self.place(t)).transpose()?;
+        self.record(Rec::Attn {
+            q,
+            k,
+            v,
+            bias,
+            key_lens,
+            out: self.values.len(),
+            lse: None,
+            causal,
+            window,
+            scale,
+            radius,
+        })
+    }
+
+    pub fn per_head_gate(&mut self, x: Var, w: Var, b: Var, attn: Var) -> Result<Var, OjasError> {
+        let x = self.index(x, "Tape::per_head_gate")?;
+        let w = self.index(w, "Tape::per_head_gate")?;
+        let b = self.index(b, "Tape::per_head_gate")?;
+        let attn = self.index(attn, "Tape::per_head_gate")?;
+        self.record(Rec::Gate {
+            x,
+            w,
+            b,
+            attn,
+            scales: None,
+        })
+    }
+
+    pub fn value_residual(&mut self, v: Var, v0: Var, lambda: Var) -> Result<Var, OjasError> {
+        let v = self.index(v, "Tape::value_residual")?;
+        let v0 = self.index(v0, "Tape::value_residual")?;
+        let lambda = self.index(lambda, "Tape::value_residual")?;
+        self.record(Rec::Vres { v, v0, lambda })
+    }
+
+    /// The gated delta rule (`ojas_core::BackendModule::chunked_gdn_forward`) from a zero
+    /// initial state: `q`, `k` `[B, T, H, Dk]`, `v` `[B, T, H, Dv]`, `g` (log
+    /// decay) and `beta` `[B, T, H]`. The result is the output `[B, T, H,
+    /// Dv]`; the final state is dropped. The record keeps the forward's
+    /// checkpoints, `B * H * ceil(T / 64) * Dk * Dv` values, for the
+    /// backward.
+    pub fn chunked_gdn(
+        &mut self,
+        q: Var,
+        k: Var,
+        v: Var,
+        g: Var,
+        beta: Var,
+    ) -> Result<Var, OjasError> {
+        const OP: &str = "Tape::chunked_gdn";
+        let (q, k, v, g, beta) = (
+            self.index(q, OP)?,
+            self.index(k, OP)?,
+            self.index(v, OP)?,
+            self.index(g, OP)?,
+            self.index(beta, OP)?,
+        );
+        self.record(Rec::Gdn {
+            q,
+            k,
+            v,
+            g,
+            beta,
+            checkpoints: None,
+        })
+    }
+
+    /// Depthwise causal conv over time then SiLU
+    /// ([`ojas_core::BackendModule::causal_conv1d_silu_forward`]): `x` `[B, T, C]`, `w`
+    /// `[C, K]`, from a zero state.
+    pub fn causal_conv1d_silu(&mut self, x: Var, w: Var) -> Result<Var, OjasError> {
+        let x = self.index(x, "Tape::causal_conv1d_silu")?;
+        let w = self.index(w, "Tape::causal_conv1d_silu")?;
+        self.record(Rec::Conv1d { x, w })
+    }
+
+    /// Gated RMSNorm ([`ojas_core::BackendModule::gated_rms_norm_forward`]): `x` normalized
+    /// over its last axis, times `w`, times `silu(z)`.
+    pub fn gated_rms_norm(&mut self, x: Var, z: Var, w: Var, eps: f32) -> Result<Var, OjasError> {
+        const OP: &str = "Tape::gated_rms_norm";
+        let (x, z, w) = (self.index(x, OP)?, self.index(z, OP)?, self.index(w, OP)?);
+        self.record(Rec::GatedRms { x, z, w, eps })
+    }
+
+    /// Partial RoPE ([`ojas_core::BackendModule::rope_partial_forward`]): `x` `[B, T, H, D]`,
+    /// `cos` and `sin` `[T, R]`; the leading `R` of each head turn. Text-only
+    /// MRoPE tables come from `ojas_core::mrope_text_tables`.
+    pub fn rope_partial(&mut self, x: Var, cos: Tensor, sin: Tensor) -> Result<Var, OjasError> {
+        let x = self.index(x, "Tape::rope_partial")?;
+        let cos = self.place(cos)?;
+        let sin = self.place(sin)?;
+        self.record(Rec::RopePartial { x, cos, sin })
+    }
+
+    /// Elementwise sigmoid ([`ojas_core::BackendFloat::sigmoid_forward`]).
+    pub fn sigmoid(&mut self, x: Var) -> Result<Var, OjasError> {
+        let x = self.index(x, "Tape::sigmoid")?;
+        self.record(Rec::Sigmoid { x })
+    }
+
+    /// The gated delta rule's log decay ([`ojas_core::BackendModule::gdn_log_decay_forward`]):
+    /// `-exp(a_log) * softplus(a + dt_bias)`, `a` `[..., H]`, `a_log` and
+    /// `dt_bias` `[H]`. Its output is the `g` of [`Tape::chunked_gdn`].
+    pub fn gdn_log_decay(&mut self, a: Var, a_log: Var, dt_bias: Var) -> Result<Var, OjasError> {
+        const OP: &str = "Tape::gdn_log_decay";
+        let (a, a_log, dt_bias) = (
+            self.index(a, OP)?,
+            self.index(a_log, OP)?,
+            self.index(dt_bias, OP)?,
+        );
+        self.record(Rec::GdnDecay { a, a_log, dt_bias })
+    }
+
+    pub fn silu(&mut self, x: Var) -> Result<Var, OjasError> {
+        let x = self.index(x, "Tape::silu")?;
+        self.record(Rec::Silu { x })
+    }
+
+    /// 2D convolution ([`ojas_core::BackendModule::conv2d_forward`]): `x` `[N, C, H, W]`, `w`
+    /// `[O, C / groups, kh, kw]` and an optional bias `b` `[O]`.
+    pub fn conv2d(
+        &mut self,
+        x: Var,
+        w: Var,
+        b: Option<Var>,
+        params: Conv2dParams,
+    ) -> Result<Var, OjasError> {
+        const OP: &str = "Tape::conv2d";
+        let (x, w) = (self.index(x, OP)?, self.index(w, OP)?);
+        let b = b.map(|b| self.index(b, OP)).transpose()?;
+        self.record(Rec::Conv2d { x, w, b, params })
+    }
+
+    /// Transposed 2D convolution ([`ojas_core::BackendModule::conv_transpose2d_forward`]):
+    /// `x` `[N, C, H, W]`, `w` `[C, O, kh, kw]` and an optional bias `b`
+    /// `[O]`.
+    pub fn conv_transpose2d(
+        &mut self,
+        x: Var,
+        w: Var,
+        b: Option<Var>,
+        params: ConvTranspose2dParams,
+    ) -> Result<Var, OjasError> {
+        const OP: &str = "Tape::conv_transpose2d";
+        let (x, w) = (self.index(x, OP)?, self.index(w, OP)?);
+        let b = b.map(|b| self.index(b, OP)).transpose()?;
+        self.record(Rec::ConvTranspose2d { x, w, b, params })
+    }
+
+    /// Max pooling ([`ojas_core::BackendModule::max_pool2d_forward`]) of `x` `[N, C, H, W]`.
+    pub fn max_pool2d(
+        &mut self,
+        x: Var,
+        kernel: [usize; 2],
+        stride: [usize; 2],
+    ) -> Result<Var, OjasError> {
+        let x = self.index(x, "Tape::max_pool2d")?;
+        self.record(Rec::MaxPool2d { x, kernel, stride })
+    }
+
+    /// Average pooling ([`ojas_core::BackendModule::avg_pool2d_forward`]) of
+    /// `x` `[N, C, H, W]`; global average pooling is `kernel = stride = [H, W]`.
+    pub fn avg_pool2d(
+        &mut self,
+        x: Var,
+        kernel: [usize; 2],
+        stride: [usize; 2],
+    ) -> Result<Var, OjasError> {
+        let x = self.index(x, "Tape::avg_pool2d")?;
+        self.record(Rec::AvgPool2d { x, kernel, stride })
+    }
+
+    /// BatchNorm2d ([`ojas_core::BackendModule::batch_norm_forward`]) of `x`
+    /// `[N, C, H, W]` with `w` and `b` `[C]`.
+    ///
+    /// The running statistics are not variables: the caller passes the
+    /// current ones in (a host tensor on a device backend is uploaded, as a
+    /// leaf is) and, in training mode, gets the updated ones back beside the
+    /// output to pass to the next step. Nothing on the tape holds or mutates
+    /// them, and no gradient flows to them. Eval mode (`training == false`)
+    /// normalises with the given statistics as constants, updates nothing and
+    /// returns `None`. The backward reads the statistics the forward saved.
+    #[allow(clippy::too_many_arguments)]
+    pub fn batch_norm2d(
+        &mut self,
+        x: Var,
+        w: Var,
+        b: Var,
+        running_mean: &Tensor,
+        running_var: &Tensor,
+        training: bool,
+        momentum: f32,
+        eps: f32,
+    ) -> Result<(Var, Option<RunningStats>), OjasError> {
+        const OP: &str = "Tape::batch_norm2d";
+        let (x, w, b) = (self.index(x, OP)?, self.index(w, OP)?, self.index(b, OP)?);
+        let rec = Rec::BatchNorm2d {
+            x,
+            w,
+            b,
+            running_mean: self.place(running_mean.clone())?,
+            running_var: self.place(running_var.clone())?,
+            training,
+            momentum,
+            eps,
+            saved: None,
+            updated: None,
+        };
+        let (value, mut rec) = self.run_op(rec)?;
+        let updated = match &mut rec {
+            Rec::BatchNorm2d { updated, .. } => updated.take(),
+            _ => None,
+        };
+        Ok((self.push(value, rec), updated))
+    }
+
+    /// LayerNorm ([`ojas_core::BackendModule::layer_norm_forward`]) of `x` `[..., dim]` over
+    /// its last axis, with `w` and `b` `[dim]`.
+    pub fn layer_norm(&mut self, x: Var, w: Var, b: Var, eps: f32) -> Result<Var, OjasError> {
+        const OP: &str = "Tape::layer_norm";
+        let (x, w, b) = (self.index(x, OP)?, self.index(w, OP)?, self.index(b, OP)?);
+        self.record(Rec::LayerNorm { x, w, b, eps })
+    }
+
+    /// LayerNorm across the channel axis ([`ojas_core::BackendModule::channel_layer_norm_forward`])
+    /// of `x` `[N, C, ...]`, with `w` and `b` `[C]`.
+    pub fn channel_layer_norm(
+        &mut self,
+        x: Var,
+        w: Var,
+        b: Var,
+        eps: f32,
+    ) -> Result<Var, OjasError> {
+        const OP: &str = "Tape::channel_layer_norm";
+        let (x, w, b) = (self.index(x, OP)?, self.index(w, OP)?, self.index(b, OP)?);
+        self.record(Rec::ChannelLayerNorm { x, w, b, eps })
+    }
+
+    /// GroupNorm ([`ojas_core::BackendModule::group_norm_forward`]) of `x` `[N, C, H, W]`
+    /// into `groups` channel groups, with `w` and `b` `[C]`.
+    pub fn group_norm(
+        &mut self,
+        x: Var,
+        w: Var,
+        b: Var,
+        groups: usize,
+        eps: f32,
+    ) -> Result<Var, OjasError> {
+        const OP: &str = "Tape::group_norm";
+        let (x, w, b) = (self.index(x, OP)?, self.index(w, OP)?, self.index(b, OP)?);
+        self.record(Rec::GroupNorm {
+            x,
+            w,
+            b,
+            groups,
+            eps,
+        })
+    }
+
+    /// Bilinear resampling ([`ojas_core::BackendModule::interpolate_bilinear_forward`]) of
+    /// `x` `[N, C, H, W]` to `out_size`.
+    pub fn interpolate_bilinear(
+        &mut self,
+        x: Var,
+        out_size: [usize; 2],
+        align_corners: bool,
+    ) -> Result<Var, OjasError> {
+        let x = self.index(x, "Tape::interpolate_bilinear")?;
+        self.record(Rec::Bilinear {
+            x,
+            out_size,
+            align_corners,
+        })
+    }
+
+    /// Interleaved RoPE ([`ojas_core::BackendModule::rope_interleaved_forward`]): `x` `[..., D]`
+    /// rotated pairwise with `cos` and `sin`.
+    pub fn rope_interleaved(&mut self, x: Var, cos: Tensor, sin: Tensor) -> Result<Var, OjasError> {
+        let x = self.index(x, "Tape::rope_interleaved")?;
+        let cos = self.place(cos)?;
+        let sin = self.place(sin)?;
+        self.record(Rec::RopeInterleaved { x, cos, sin })
+    }
+
+    /// Concatenate `inputs` along `axis` ([`ojas_core::BackendFloat::concat`]).
+    pub fn concat(&mut self, inputs: &[Var], axis: usize) -> Result<Var, OjasError> {
+        const OP: &str = "Tape::concat";
+        if inputs.is_empty() {
+            return Err(OjasError::Shape {
+                op: OP,
+                detail: "concat requires at least one input".to_string(),
+            });
+        }
+        let mut indices = Vec::with_capacity(inputs.len());
+        let mut lens = Vec::with_capacity(inputs.len());
+        for &v in inputs {
+            let i = self.index(v, OP)?;
+            let shape = self.values[i].shape();
+            if axis >= shape.len() {
+                return Err(OjasError::Shape {
+                    op: OP,
+                    detail: format!("axis {axis} is not below rank {}", shape.len()),
+                });
+            }
+            lens.push(shape[axis]);
+            indices.push(i);
+        }
+        self.record(Rec::Concat {
+            inputs: indices,
+            axis,
+            lens,
+        })
+    }
+
+    /// Narrow `x` to rows `start..start + len` along `axis` ([`ojas_core::BackendFloat::slice`]).
+    pub fn slice(
+        &mut self,
+        x: Var,
+        axis: usize,
+        start: usize,
+        len: usize,
+    ) -> Result<Var, OjasError> {
+        let xi = self.index(x, "Tape::slice")?;
+        let in_shape = self.values[xi].shape().to_vec();
+        self.record(Rec::Slice {
+            x: xi,
+            axis,
+            start,
+            len,
+            in_shape,
+        })
+    }
+
+    /// The masked mean over time ([`ojas_core::BackendFloat::seq_mean_forward`]): `x`
+    /// `[B, T, D]` and `U32` `key_lens` `[B]`, giving `[B, D]`. The lengths
+    /// are a constant, placed on the backend like [`Tape::rope`]'s tables,
+    /// and the gradient reaching `x` is
+    /// `grad[b, d] / min(key_lens[b], T)` on the rows the mean read and zero
+    /// past them ([`ojas_core::BackendFloat::seq_mean_backward`]).
+    pub fn seq_mean(&mut self, x: Var, key_lens: Tensor) -> Result<Var, OjasError> {
+        let x = self.index(x, "Tape::seq_mean")?;
+        let key_lens = self.place(key_lens)?;
+        self.record(Rec::SeqMean { x, key_lens })
+    }
+
+    /// `x / max(||x||, eps)` over the last axis of `x` `[rows, dim]`
+    /// ([`ojas_core::BackendFloat::l2_normalize_forward`]). A Matryoshka prefix is
+    /// [`Tape::slice`] first and then this, so both halves of the embedding
+    /// head take a gradient. Below the clamp the gradient is
+    /// `grad / eps`, the Jacobian of the linear `x / eps` the forward
+    /// computed there ([`ojas_core::BackendFloat::l2_normalize_backward`]).
+    pub fn l2_normalize(&mut self, x: Var, eps: f32) -> Result<Var, OjasError> {
+        let x = self.index(x, "Tape::l2_normalize")?;
+        self.record(Rec::L2Norm { x, eps })
+    }
+
+    /// The exact ReLU (`max(x, 0)`) ([`ojas_core::BackendFloat::relu_forward`]).
+    pub fn relu(&mut self, x: Var) -> Result<Var, OjasError> {
+        let x = self.index(x, "Tape::relu")?;
+        self.record(Rec::Relu { x })
+    }
+
+    /// Elementwise `tanh` ([`ojas_core::BackendFloat::tanh_forward`]). The
+    /// backward reads this node's own value: `grad * (1 - y^2)`.
+    pub fn tanh(&mut self, x: Var) -> Result<Var, OjasError> {
+        let x = self.index(x, "Tape::tanh")?;
+        self.record(Rec::Tanh { x, out: 0 })
+    }
+
+    /// The sum of `x` over `axis`, removing it
+    /// ([`ojas_core::BackendFloat::reduce_sum`]). The gradient is spread back
+    /// along the axis.
+    pub fn reduce_sum(&mut self, x: Var, axis: usize) -> Result<Var, OjasError> {
+        let x = self.index(x, "Tape::reduce_sum")?;
+        self.record(Rec::ReduceSum {
+            x,
+            axis,
+            in_shape: Vec::new(),
+        })
+    }
+
+    /// The mean of `x` over `axis`, removing it
+    /// ([`ojas_core::BackendFloat::reduce_mean`]). The gradient is spread back
+    /// along the axis and divided by its extent.
+    pub fn reduce_mean(&mut self, x: Var, axis: usize) -> Result<Var, OjasError> {
+        let x = self.index(x, "Tape::reduce_mean")?;
+        self.record(Rec::ReduceMean {
+            x,
+            axis,
+            in_shape: Vec::new(),
+        })
+    }
+
+    /// The exact GELU ([`ojas_core::BackendFloat::gelu_erf_forward`]).
+    pub fn gelu_erf(&mut self, x: Var) -> Result<Var, OjasError> {
+        let x = self.index(x, "Tape::gelu_erf")?;
+        self.record(Rec::Gelu { x })
+    }
+
+    /// The tanh-approximate GELU ([`ojas_core::BackendFloat::gelu_tanh_forward`]), torch's
+    /// `F.gelu(x, approximate="tanh")`.
+    pub fn gelu_tanh(&mut self, x: Var) -> Result<Var, OjasError> {
+        let x = self.index(x, "Tape::gelu_tanh")?;
+        self.record(Rec::GeluTanh { x })
+    }
+
+    /// `x @ w^T + b` ([`ojas_core::BackendModule::linear_bias_forward`]): `x` `[..., in]`, `w`
+    /// `[out, in]` and `b` `[out]`.
+    pub fn linear_bias(&mut self, x: Var, w: Var, b: Var) -> Result<Var, OjasError> {
+        const OP: &str = "Tape::linear_bias";
+        let (x, w, b) = (self.index(x, OP)?, self.index(w, OP)?, self.index(b, OP)?);
+        self.record(Rec::LinearBias { x, w, b })
+    }
+
+    /// `a + b` with numpy broadcasting ([`ojas_core::BackendFloat::broadcast_add_forward`]).
+    /// Each operand's gradient is summed back to its own shape.
+    pub fn broadcast_add(&mut self, a: Var, b: Var) -> Result<Var, OjasError> {
+        let a = self.index(a, "Tape::broadcast_add")?;
+        let b = self.index(b, "Tape::broadcast_add")?;
+        self.record(Rec::BroadcastAdd { a, b })
+    }
+
+    /// `a * b` with numpy broadcasting ([`ojas_core::BackendFloat::broadcast_mul_forward`]).
+    pub fn broadcast_mul(&mut self, a: Var, b: Var) -> Result<Var, OjasError> {
+        let a = self.index(a, "Tape::broadcast_mul")?;
+        let b = self.index(b, "Tape::broadcast_mul")?;
+        self.record(Rec::BroadcastMul { a, b })
+    }
+
+    /// `x * scale` ([`ojas_core::BackendFloat::scale_forward`]) for a finite constant
+    /// `scale`; its gradient is the incoming one times `scale`.
+    pub fn scale(&mut self, x: Var, scale: f32) -> Result<Var, OjasError> {
+        let x = self.index(x, "Tape::scale")?;
+        self.record(Rec::Scale { x, scale })
+    }
+
+    /// Softmax over the last axis ([`ojas_core::BackendFloat::softmax_forward`]).
+    pub fn softmax(&mut self, x: Var) -> Result<Var, OjasError> {
+        let x = self.index(x, "Tape::softmax")?;
+        self.record(Rec::Softmax { x, out: 0 })
+    }
+
+    pub fn mul(&mut self, a: Var, b: Var) -> Result<Var, OjasError> {
+        let a = self.index(a, "Tape::mul")?;
+        let b = self.index(b, "Tape::mul")?;
+        self.record(Rec::Mul { a, b })
+    }
+
+    pub fn add(&mut self, x: Var, y: Var) -> Result<Var, OjasError> {
+        let x = self.index(x, "Tape::add")?;
+        let y = self.index(y, "Tape::add")?;
+        self.record(Rec::Add { x, y })
+    }
+
+    /// View `x` as `shape`. The element count must match. Rank may change.
+    /// `x` must be contiguous; no bytes are copied or read.
+    pub fn reshape(&mut self, x: Var, shape: &[usize]) -> Result<Var, OjasError> {
+        let src = self.index(x, "Tape::reshape")?;
+        let src_shape = self.values[src].shape().to_vec();
+        self.record(Rec::Reshape {
+            src,
+            src_shape,
+            shape: shape.to_vec(),
+        })
+    }
+
+    /// Reorder the axes of `x`: output axis `i` is input axis `dims[i]`, as
+    /// in `torch.permute`. The result is a contiguous copy made by the
+    /// backend, which is how `[B, T, H, D]` reaches `[B, H, T, D]` and back.
+    /// Backward permutes the gradient by [`inverse_permutation`]`(dims)`.
+    /// Invalid `dims` are refused by the backend and nothing is recorded.
+    pub fn permute(&mut self, x: Var, dims: &[usize]) -> Result<Var, OjasError> {
+        let src = self.index(x, "Tape::permute")?;
+        // Checked here too, so `inverse_permutation` cannot index out of
+        // range whatever the backend validates.
+        permute_output_shape("Tape::permute", self.values[src].shape(), dims)?;
+        let inverse = inverse_permutation(dims);
+        self.record(Rec::Permute { src, inverse })
+    }
+
+    pub fn cross_entropy(
+        &mut self,
+        logits: Var,
+        targets: Tensor,
+        ignore: Option<u32>,
+    ) -> Result<Var, OjasError> {
+        let logits = self.index(logits, "Tape::cross_entropy")?;
+        let targets = self.place(targets)?;
+        self.record(Rec::Ce {
+            logits,
+            targets,
+            ignore,
+        })
+    }
+
+    /// Mean cross-entropy of `linear(x, w)` through the backend's fused
+    /// [`ojas_core::BackendModule::linear_cross_entropy_mean`], which never holds the full
+    /// `[N, V]` logits.
+    ///
+    /// `x` is `[N, d]`, `w` is `[V, d]` (the tied embedding), `targets` is
+    /// `[N]` `U32`. The forward call asks for the gradient of each operand
+    /// that is not frozen ([`Tape::frozen_leaf`]): a frozen tied head takes
+    /// no `[V, d]` gradient, computed or charged. Backward only scales them
+    /// by the upstream gradient (the seed of
+    /// [`Tape::backward_seeded`] when the loss is the root). A backend that
+    /// does not implement the op returns its error, normally
+    /// [`OjasError::Unsupported`]; this method does not fall back to the
+    /// unfused path, and records nothing on any error.
+    pub fn linear_cross_entropy(
+        &mut self,
+        x: Var,
+        w: Var,
+        targets: Tensor,
+        ignore: Option<u32>,
+        chunk: CeChunk,
+    ) -> Result<Var, OjasError> {
+        const OP: &str = "Tape::linear_cross_entropy";
+        let x = self.index(x, OP)?;
+        let w = self.index(w, OP)?;
+        let targets = self.place(targets)?;
+        self.record(Rec::LinearCe {
+            x,
+            w,
+            targets,
+            ignore,
+            chunk,
+            grads: None,
+        })
+    }
+
+    /// The value of [`Tape::linear_cross_entropy`] with nothing recorded:
+    /// the same fused forward, asked for no gradient at all, so no `[N, d]`
+    /// or `[V, d]` gradient is computed or charged, and no node is pushed
+    /// (the tape's length is unchanged, a later [`Tape::backward`] never
+    /// visits it). This is the report-only call, e.g. a full-vocabulary loss
+    /// logged beside the objective actually trained; it is the same value
+    /// bit for bit, since the forward does not depend on which gradients
+    /// are asked for. Returns the scalar loss, resident on the backend. The
+    /// operand and error contract is [`Tape::linear_cross_entropy`]'s.
+    pub fn linear_cross_entropy_value(
+        &self,
+        x: Var,
+        w: Var,
+        targets: &Tensor,
+        ignore: Option<u32>,
+        chunk: CeChunk,
+    ) -> Result<Tensor, OjasError> {
+        const OP: &str = "Tape::linear_cross_entropy_value";
+        let x = self.index(x, OP)?;
+        let w = self.index(w, OP)?;
+        let targets = self.place(targets.clone())?;
+        let (loss, _) = self.fused_ce_asking(CeGrads::NONE, x, w, &targets, ignore, chunk)?;
+        Ok(loss)
+    }
+
+    /// Record `body`'s ops as one checkpointed segment: the tape keeps the
+    /// outputs `body` returns and the records of every op it made, but none
+    /// of their other values. When the backward walk reaches the segment it
+    /// recomputes those values from the records, backpropagates through
+    /// them, and drops them (activation checkpointing).
+    ///
+    /// The forward then holds a segment's outputs instead of every value in
+    /// it, and the backward holds one segment's values at a time; each
+    /// segment's forward runs twice. The records keep their inputs' indices
+    /// and the small tensors they were given (token ids, RoPE tables,
+    /// targets); the tensors a forward returns beside its value
+    /// (attention's `lse`, the gate's `scales`, GDN state checkpoints, fused
+    /// cross-entropy gradients) are dropped and recomputed.
+    ///
+    /// The returned variables stand for `body`'s outputs, in order; the
+    /// variables `body` made are gone, so use only the returned ones. On a
+    /// backend whose ops give the same bits for the same inputs (every
+    /// backend under `Numerics::Exact`, and the CPU under either numerics)
+    /// the gradients are equal bit for bit to recording `body` directly:
+    /// the replay makes the same records in the same order, and each input
+    /// receives its contributions in the order the direct walk adds them.
+    ///
+    /// Refused, with the tape left as it was before the call: an error from
+    /// `body`, no outputs, an output `body` did not record or returns twice,
+    /// a leaf recorded inside `body` (it could not be recomputed), and a
+    /// checkpoint inside `body`.
+    pub fn checkpoint<F>(&mut self, body: F) -> Result<Vec<Var>, OjasError>
+    where
+        F: FnOnce(&mut Self) -> Result<Vec<Var>, OjasError>,
+    {
+        const OP: &str = "Tape::checkpoint";
+        if self.in_segment {
+            return Err(OjasError::Unsupported {
+                op: OP,
+                detail: "a checkpoint inside a checkpointed segment".to_string(),
+            });
+        }
+        let start = self.values.len();
+        self.in_segment = true;
+        let recorded = body(self);
+        self.in_segment = false;
+        let outputs = match recorded.and_then(|outs| self.segment_outputs(OP, start, &outs)) {
+            Ok(outputs) => outputs,
+            Err(err) => {
+                self.truncate(start);
+                return Err(err);
+            }
+        };
+        let kept: Vec<Tensor> = outputs.iter().map(|&o| self.values[o].clone()).collect();
+        let ops = self.ops.drain(start..).map(Rec::stripped).collect();
+        self.truncate(start);
+        let seg = self.segments.len();
+        self.segments.push(Segment {
+            start,
+            ops,
+            outputs: outputs.iter().map(|&o| o - start).collect(),
+            pending: vec![None; kept.len()],
+        });
+        Ok(kept
+            .into_iter()
+            .enumerate()
+            .map(|(part, value)| self.push(value, Rec::Checkpoint { seg, part }))
+            .collect())
+    }
+
+    /// `outs` as indices, checked: at least one, each recorded at or after
+    /// `start`, none twice, and no leaf among the records from `start`.
+    fn segment_outputs(
+        &self,
+        op: &'static str,
+        start: usize,
+        outs: &[Var],
+    ) -> Result<Vec<usize>, OjasError> {
+        let refuse = |detail: String| OjasError::Shape { op, detail };
+        if outs.is_empty() {
+            return Err(refuse(
+                "a segment must return at least one output".to_string(),
+            ));
+        }
+        if self.ops[start..]
+            .iter()
+            .any(|r| matches!(r, Rec::Leaf | Rec::Frozen))
+        {
+            return Err(refuse(
+                "a segment recorded a leaf; record it before the checkpoint".to_string(),
+            ));
+        }
+        let mut seen = Vec::with_capacity(outs.len());
+        for &out in outs {
+            let index = self.index(out, op)?;
+            if index < start {
+                return Err(refuse(format!(
+                    "output {index} was not recorded by the segment"
+                )));
+            }
+            if seen.contains(&index) {
+                return Err(refuse(format!("output {index} is returned twice")));
+            }
+            seen.push(index);
+        }
+        Ok(seen)
+    }
+
+    /// Run `rec`'s forward on the backend and push the value with the
+    /// completed record. Nothing is pushed on an error.
+    fn record(&mut self, rec: Rec) -> Result<Var, OjasError> {
+        let (value, rec) = self.run_op(rec)?;
+        Ok(self.push(value, rec))
+    }
+
+    /// The forward of one record, whose inputs are already on the tape:
+    /// its value, and the record with what that forward returned beside it.
+    /// It is the only place an op's forward runs, so a replayed segment
+    /// computes exactly what its first recording did.
+    fn run_op(&self, rec: Rec) -> Result<(Tensor, Rec), OjasError> {
+        let v = &self.values;
+        let be = &self.backend;
+        Ok(match rec {
+            Rec::Leaf | Rec::Frozen | Rec::Checkpoint { .. } => {
+                return Err(OjasError::Backend {
+                    id: be.id(),
+                    detail: "Tape: a leaf or checkpoint output has no forward to run".to_string(),
+                })
+            }
+            Rec::Embed { table, ids } => {
+                let y = be.embedding_forward(&v[table], &ids)?;
+                (y, Rec::Embed { table, ids })
+            }
+            Rec::Linear { x, w } => (be.linear_forward(&v[x], &v[w])?, rec),
+            Rec::LinearQ { x, ref q } => {
+                // The dequantised weight lives for this arm only: it is never pushed.
+                let w = be.dequant_affine_bf16(q.packed(), q.scales(), q.biases(), q.spec())?;
+                (be.linear_forward(&v[x], &w)?, rec)
+            }
+            Rec::Rms { x, w, eps } => (be.rms_norm_forward(&v[x], &v[w], eps)?, rec),
+            Rec::Rope { x, cos, sin } => {
+                let y = be.rope_half_split_forward(&v[x], &cos, &sin)?;
+                (y, Rec::Rope { x, cos, sin })
+            }
+            Rec::Sdpa {
+                q,
+                k,
+                v: vi,
+                window,
+                ..
+            } => {
+                let (y, lse) = be.causal_sdpa_forward(&v[q], &v[k], &v[vi], window)?;
+                let rec = Rec::Sdpa {
+                    q,
+                    k,
+                    v: vi,
+                    out: v.len(),
+                    lse: Some(lse),
+                    window,
+                };
+                (y, rec)
+            }
+            Rec::Attn {
+                q,
+                k,
+                v: vi,
+                bias,
+                key_lens,
+                causal,
+                window,
+                scale,
+                radius,
+                ..
+            } => {
+                let opts = AttentionOpts {
+                    causal,
+                    window,
+                    bias: bias.map(|b| &v[b]),
+                    key_lens: key_lens.as_ref(),
+                    scale,
+                    radius,
+                };
+                let (y, lse) = be.attention_forward_saving(&v[q], &v[k], &v[vi], opts)?;
+                let rec = Rec::Attn {
+                    q,
+                    k,
+                    v: vi,
+                    bias,
+                    key_lens,
+                    out: v.len(),
+                    lse: Some(lse),
+                    causal,
+                    window,
+                    scale,
+                    radius,
+                };
+                (y, rec)
+            }
+            Rec::Gate { x, w, b, attn, .. } => {
+                let (y, scales) =
+                    be.per_head_sigmoid_gate_forward_saving(&v[x], &v[w], &v[b], &v[attn])?;
+                let rec = Rec::Gate {
+                    x,
+                    w,
+                    b,
+                    attn,
+                    scales,
+                };
+                (y, rec)
+            }
+            Rec::Vres { v: vi, v0, lambda } => {
+                let y = be.value_residual_blend_forward(&v[vi], &v[v0], &v[lambda])?;
+                (y, rec)
+            }
+            Rec::Gdn {
+                q,
+                k,
+                v: vi,
+                g,
+                beta,
+                ..
+            } => {
+                let out = be.chunked_gdn_forward(GdnInputs {
+                    q: &v[q],
+                    k: &v[k],
+                    v: &v[vi],
+                    g: &v[g],
+                    beta: &v[beta],
+                    initial_state: None,
+                })?;
+                let rec = Rec::Gdn {
+                    q,
+                    k,
+                    v: vi,
+                    g,
+                    beta,
+                    checkpoints: Some(out.checkpoints),
+                };
+                (out.output, rec)
+            }
+            Rec::Silu { x } => (be.silu_forward(&v[x])?, rec),
+            Rec::Sigmoid { x } => (be.sigmoid_forward(&v[x])?, rec),
+            Rec::GdnDecay { a, a_log, dt_bias } => (
+                be.gdn_log_decay_forward(&v[a], &v[a_log], &v[dt_bias])?,
+                rec,
+            ),
+            Rec::Conv1d { x, w } => (be.causal_conv1d_silu_forward(&v[x], &v[w])?, rec),
+            Rec::GatedRms { x, z, w, eps } => {
+                (be.gated_rms_norm_forward(&v[x], &v[z], &v[w], eps)?, rec)
+            }
+            Rec::RopePartial {
+                x,
+                ref cos,
+                ref sin,
+            } => (be.rope_partial_forward(&v[x], cos, sin)?, rec),
+            Rec::Conv2d { x, w, b, params } => (
+                be.conv2d_forward(&v[x], &v[w], b.map(|b| &v[b]), params)?,
+                rec,
+            ),
+            Rec::ConvTranspose2d { x, w, b, params } => (
+                be.conv_transpose2d_forward(&v[x], &v[w], b.map(|b| &v[b]), params)?,
+                rec,
+            ),
+            Rec::MaxPool2d { x, kernel, stride } => {
+                (be.max_pool2d_forward(&v[x], kernel, stride)?, rec)
+            }
+            Rec::AvgPool2d { x, kernel, stride } => {
+                (be.avg_pool2d_forward(&v[x], kernel, stride)?, rec)
+            }
+            Rec::BatchNorm2d {
+                x,
+                w,
+                b,
+                running_mean,
+                running_var,
+                training,
+                momentum,
+                eps,
+                ..
+            } => {
+                let out = be.batch_norm_forward(
+                    &v[x],
+                    &v[w],
+                    &v[b],
+                    &running_mean,
+                    &running_var,
+                    training,
+                    momentum,
+                    eps,
+                )?;
+                let rec = Rec::BatchNorm2d {
+                    x,
+                    w,
+                    b,
+                    running_mean,
+                    running_var,
+                    training,
+                    momentum,
+                    eps,
+                    saved: Some((out.saved_mean, out.saved_invstd)),
+                    updated: out.running,
+                };
+                (out.output, rec)
+            }
+            Rec::LayerNorm { x, w, b, eps } => {
+                (be.layer_norm_forward(&v[x], &v[w], &v[b], eps)?, rec)
+            }
+            Rec::ChannelLayerNorm { x, w, b, eps } => (
+                be.channel_layer_norm_forward(&v[x], &v[w], &v[b], eps)?,
+                rec,
+            ),
+            Rec::GroupNorm {
+                x,
+                w,
+                b,
+                groups,
+                eps,
+            } => (
+                be.group_norm_forward(&v[x], &v[w], &v[b], groups, eps)?,
+                rec,
+            ),
+            Rec::Bilinear {
+                x,
+                out_size,
+                align_corners,
+            } => (
+                be.interpolate_bilinear_forward(&v[x], out_size, align_corners)?,
+                rec,
+            ),
+            Rec::RopeInterleaved { x, cos, sin } => {
+                let y = be.rope_interleaved_forward(&v[x], &cos, &sin)?;
+                (y, Rec::RopeInterleaved { x, cos, sin })
+            }
+            Rec::Concat { inputs, axis, .. } => {
+                let refs: Vec<&Tensor> = inputs.iter().map(|&i| &v[i]).collect();
+                let lens: Vec<usize> = inputs.iter().map(|&i| v[i].shape()[axis]).collect();
+                let y = be.concat(&refs, axis)?;
+                (y, Rec::Concat { inputs, axis, lens })
+            }
+            Rec::Slice {
+                x,
+                axis,
+                start,
+                len,
+                ..
+            } => {
+                let in_shape = v[x].shape().to_vec();
+                let y = be.slice(&v[x], axis, start, len)?;
+                (
+                    y,
+                    Rec::Slice {
+                        x,
+                        axis,
+                        start,
+                        len,
+                        in_shape,
+                    },
+                )
+            }
+            Rec::Relu { x } => (be.relu_forward(&v[x])?, rec),
+            Rec::Tanh { x, .. } => {
+                let y = be.tanh_forward(&v[x])?;
+                (y, Rec::Tanh { x, out: v.len() })
+            }
+            Rec::ReduceSum { x, axis, .. } => {
+                let y = be.reduce_sum(&v[x], axis)?;
+                let in_shape = v[x].shape().to_vec();
+                (y, Rec::ReduceSum { x, axis, in_shape })
+            }
+            Rec::ReduceMean { x, axis, .. } => {
+                let y = be.reduce_mean(&v[x], axis)?;
+                let in_shape = v[x].shape().to_vec();
+                (y, Rec::ReduceMean { x, axis, in_shape })
+            }
+            Rec::Gelu { x } => (be.gelu_erf_forward(&v[x])?, rec),
+            Rec::GeluTanh { x } => (be.gelu_tanh_forward(&v[x])?, rec),
+            Rec::SeqMean { x, key_lens } => {
+                let y = be.seq_mean_forward(&v[x], &key_lens)?;
+                (y, Rec::SeqMean { x, key_lens })
+            }
+            Rec::L2Norm { x, eps } => (be.l2_normalize_forward(&v[x], eps)?, rec),
+            Rec::RmsOnes { x, ones, eps } => {
+                let y = be.rms_norm_forward(&v[x], &ones, eps)?;
+                (y, Rec::RmsOnes { x, ones, eps })
+            }
+            Rec::LinearBias { x, w, b } => (be.linear_bias_forward(&v[x], &v[w], &v[b])?, rec),
+            Rec::BroadcastAdd { a, b } => (be.broadcast_add_forward(&v[a], &v[b])?, rec),
+            Rec::BroadcastMul { a, b } => (be.broadcast_mul_forward(&v[a], &v[b])?, rec),
+            Rec::Scale { x, scale } => (be.scale_forward(&v[x], scale)?, rec),
+            Rec::Softmax { x, .. } => {
+                let y = be.softmax_forward(&v[x])?;
+                (y, Rec::Softmax { x, out: v.len() })
+            }
+            Rec::Mul { a, b } => (be.mul_forward(&v[a], &v[b])?, rec),
+            Rec::Add { x, y } => (be.residual_add_forward(&v[x], &v[y])?, rec),
+            Rec::Ce {
+                logits,
+                targets,
+                ignore,
+            } => {
+                let y = be.cross_entropy_mean_forward(&v[logits], &targets, ignore)?;
+                let rec = Rec::Ce {
+                    logits,
+                    targets,
+                    ignore,
+                };
+                (y, rec)
+            }
+            Rec::LinearCe {
+                x,
+                w,
+                targets,
+                ignore,
+                chunk,
+                ..
+            } => {
+                let (loss, grads) = self.fused_ce(x, w, &targets, ignore, chunk)?;
+                let rec = Rec::LinearCe {
+                    x,
+                    w,
+                    targets,
+                    ignore,
+                    chunk,
+                    grads: Some(grads),
+                };
+                (loss, rec)
+            }
+            Rec::Reshape { src, ref shape, .. } => (v[src].reshape(shape)?, rec),
+            Rec::Permute { src, ref inverse } => {
+                (be.permute(&v[src], &inverse_permutation(inverse))?, rec)
+            }
+        })
+    }
+
+    /// One fused call asking for the gradient of each operand that is not
+    /// frozen, checked against the trait contract: a scalar loss, and each
+    /// gradient present exactly when it was asked for and shaped like its
+    /// operand.
+    fn fused_ce(
+        &self,
+        x: usize,
+        w: usize,
+        targets: &Tensor,
+        ignore: Option<u32>,
+        chunk: CeChunk,
+    ) -> Result<(Tensor, CeGradPair), OjasError> {
+        let want = CeGrads {
+            input: !self.is_frozen(x),
+            weight: !self.is_frozen(w),
+        };
+        self.fused_ce_asking(want, x, w, targets, ignore, chunk)
+    }
+
+    /// [`Tape::fused_ce`] with the gradients to compute named by the caller.
+    fn fused_ce_asking(
+        &self,
+        want: CeGrads,
+        x: usize,
+        w: usize,
+        targets: &Tensor,
+        ignore: Option<u32>,
+        chunk: CeChunk,
+    ) -> Result<(Tensor, CeGradPair), OjasError> {
+        let (xv, wv) = (&self.values[x], &self.values[w]);
+        let out = self
+            .backend
+            .linear_cross_entropy_mean(xv, wv, targets, ignore, chunk, want)?;
+        let contract = |detail: String| OjasError::Backend {
+            id: self.backend.id(),
+            detail: format!("linear_cross_entropy_mean: {detail}"),
+        };
+        for (name, asked, got, operand) in [
+            ("input", want.input, &out.grad_input, xv),
+            ("weight", want.weight, &out.grad_weight, wv),
+        ] {
+            match got {
+                Some(g) if !asked => {
+                    return Err(contract(format!(
+                        "returned a {name} gradient {:?} that was not asked for",
+                        g.shape()
+                    )))
+                }
+                None if asked => {
+                    return Err(contract(format!(
+                        "returned no {name} gradient although it was asked for"
+                    )))
+                }
+                Some(g) if g.shape() != operand.shape() => {
+                    return Err(contract(format!(
+                        "{name} gradient {:?} does not match its operand {:?}",
+                        g.shape(),
+                        operand.shape()
+                    )))
+                }
+                _ => {}
+            }
+        }
+        if out.loss.num_elements()? != 1 {
+            return Err(contract(format!(
+                "loss shape {:?} is not a scalar",
+                out.loss.shape()
+            )));
+        }
+        Ok((out.loss, (out.grad_input, out.grad_weight)))
+    }
+
+    /// [`Tape::backward_seeded`] with seed 1: the gradient of the sum of
+    /// `var`'s elements.
+    pub fn backward(&mut self, var: Var) -> Result<(), OjasError> {
+        self.backward_seeded(var, 1.0)
+    }
+
+    /// Seed `var` with `seed` in every element and walk backward, so each
+    /// leaf gradient is `seed` times the gradient of the sum of `var`'s
+    /// elements. A training loop that averages K micro-batches passes
+    /// `1 / K` (§3 of `docs/framework-design.md`).
+    ///
+    /// `seed` must be a positive normal `f32`. A NaN or infinite seed is
+    /// [`OjasError::NonFinite`]. Zero, a negative value and a subnormal are
+    /// [`OjasError::OutOfRange`]: `1 / K` is never any of them, a zero seed
+    /// is the usual sign of an integer `1 / K`, and a subnormal seed would
+    /// flush gradients toward zero rather than scale them.
+    ///
+    /// Every call starts from empty gradients, so a repeated call or a call
+    /// on an earlier node does not reuse gradients left by a previous walk.
+    /// Any error, including a refused seed or a variable that is not on
+    /// this tape, leaves no gradients rather than a partial or stale set.
+    /// A checkpointed segment ([`Tape::checkpoint`]) is recomputed when the
+    /// walk reaches it and dropped once its inputs have their gradients,
+    /// also on an error.
+    pub fn backward_seeded(&mut self, var: Var, seed: f32) -> Result<(), OjasError> {
+        self.grads.iter_mut().for_each(|slot| *slot = None);
+        check_seed(seed)?;
+        if var.0 >= self.ops.len() {
+            return Err(OjasError::OutOfRange {
+                op: "Tape::backward",
+                detail: "variable is not on this tape".to_string(),
+            });
+        }
+        // No trainable leaf and no checkpointed segment (whose inputs are
+        // opaque here): no gradient would be kept, so none is computed.
+        if !self.ops[..=var.0]
+            .iter()
+            .any(|r| matches!(r, Rec::Leaf | Rec::Checkpoint { .. }))
+        {
+            return Ok(());
+        }
+        let shape = self.values[var.0].shape().to_vec();
+        self.grads[var.0] = Some(self.fill(&shape, seed)?);
+        let len = self.values.len();
+        // Nothing recorded after the root feeds it, so its gradient is
+        // still the seed, known here on the host: a loss at the root scales
+        // by it without reading its gradient back, and a seed of exactly 1
+        // hands the loss's unscaled gradient straight through.
+        let walked = self
+            .walk(0, var.0, Some((var.0, seed)))
+            .and_then(|()| self.unshare_leaf_grads());
+        // A replay that failed part way leaves its nodes past `len`, and
+        // gradients pending in segments the walk did not reach.
+        self.truncate(len);
+        for s in &mut self.segments {
+            s.pending.iter_mut().for_each(|g| *g = None);
+        }
+        if walked.is_err() {
+            self.grads.iter_mut().for_each(|slot| *slot = None);
+        }
+        walked
+    }
+
+    /// Backpropagate every node from `top` down to `bottom`, inclusive.
+    /// `root` is the node whose gradient is still the walk's seed, with that
+    /// seed.
+    fn walk(
+        &mut self,
+        bottom: usize,
+        top: usize,
+        root: Option<(usize, f32)>,
+    ) -> Result<(), OjasError> {
+        for index in (bottom..=top).rev() {
+            let grad = self.grads[index].take();
+            if let Rec::Checkpoint { seg, part } = self.ops[index] {
+                // Every consumer of a segment output was recorded after all
+                // of the segment's outputs, so this gradient is final.
+                self.segments[seg].pending[part] = grad;
+                if part == 0 {
+                    self.replay(seg)?;
+                }
+                continue;
+            }
+            let Some(grad) = grad else {
+                continue;
+            };
+            let op = self.op_for_backward(index);
+            // Leaves keep the gradient a caller reads. Every other node's
+            // gradient has been pushed into its inputs, so it is dropped.
+            let retain = matches!(op, Rec::Leaf);
+            let seed = root.and_then(|(at, seed)| (at == index).then_some(seed));
+            self.backward_one(op, &grad, seed)?;
+            if retain {
+                self.grads[index] = Some(grad);
+            }
+        }
+        Ok(())
+    }
+
+    /// Give every leaf gradient an allocation of its own, as
+    /// [`Tape::take_grad`] promises. [`Rec::Add`] hands one gradient to both
+    /// of its inputs; once the walk is over, every handle a non-leaf held
+    /// has dropped, so a gradient still shared here is one that two leaves
+    /// reached (two leaves added, or one through a reshape view). Each such
+    /// leaf after the first that holds it gets a copy with the same bits
+    /// ([`ojas_core::BackendFloat::residual_add_backward`], the copy that op made before
+    /// 2026-10-07). No other graph pays anything here.
+    fn unshare_leaf_grads(&mut self) -> Result<(), OjasError> {
+        let Self { backend, grads, .. } = self;
+        for slot in grads.iter_mut() {
+            let Some(grad) = slot else {
+                continue;
+            };
+            if grad.shares_allocation() {
+                let (copy, _) = backend.residual_add_backward(grad, grad, grad)?;
+                *grad = copy;
+            }
+        }
+        Ok(())
+    }
+
+    /// Record segment `seg` again past the end of the tape, seed its outputs
+    /// with the gradients the walk gathered, backpropagate it into its
+    /// inputs, and drop it. A segment none of whose outputs has a gradient
+    /// is not recomputed.
+    fn replay(&mut self, seg: usize) -> Result<(), OjasError> {
+        let pending: Vec<Option<Tensor>> = self.segments[seg]
+            .pending
+            .iter_mut()
+            .map(Option::take)
+            .collect();
+        if pending.iter().all(Option::is_none) {
+            return Ok(());
+        }
+        let base = self.values.len();
+        let start = self.segments[seg].start;
+        for i in 0..self.segments[seg].ops.len() {
+            let rec = self.segments[seg].ops[i].clone().moved(start, base);
+            self.record(rec)?;
+        }
+        for (k, grad) in pending.into_iter().enumerate() {
+            let out = base + self.segments[seg].outputs[k];
+            self.grads[out] = grad;
+        }
+        let top = self.values.len() - 1;
+        self.walk(base, top, None)?;
+        self.truncate(base);
+        Ok(())
+    }
+
+    /// Drop every node from `len` on.
+    fn truncate(&mut self, len: usize) {
+        self.values.truncate(len);
+        self.grads.truncate(len);
+        self.ops.truncate(len);
+    }
+
+    /// The record at `index`, for one backward step. A fused cross-entropy's
+    /// stored gradients are moved out rather than shared, so the gradient
+    /// it hands to a leaf has no other owner.
+    fn op_for_backward(&mut self, index: usize) -> Rec {
+        let mut op = self.ops[index].clone();
+        if let (Rec::LinearCe { grads: stored, .. }, Rec::LinearCe { grads, .. }) =
+            (&mut self.ops[index], &mut op)
+        {
+            *grads = stored.take();
+        }
+        op
+    }
+
+    fn backward_one(&mut self, op: Rec, grad: &Tensor, seed: Option<f32>) -> Result<(), OjasError> {
+        match op {
+            Rec::Leaf | Rec::Frozen => Ok(()),
+            // `walk` replays segments itself and never passes one here.
+            Rec::Checkpoint { .. } => Err(self.missing("a checkpoint output")),
+            // The table is frozen: its gradient would be table-sized and
+            // nothing else reads it (the ids take none).
+            Rec::Embed { table, .. } if self.is_frozen(table) => Ok(()),
+            Rec::Embed { table, ids } => {
+                let gx = self
+                    .backend
+                    .embedding_backward(&self.values[table], &ids, grad)?;
+                self.acc(table, gx)
+            }
+            Rec::Linear { x, w } if self.is_frozen(w) => {
+                let xv = self.values[x].clone();
+                let wv = self.values[w].clone();
+                let gx = self.backend.linear_backward_input(&xv, &wv, grad)?;
+                self.acc(x, gx)
+            }
+            Rec::LinearQ { x, q } => {
+                let xv = self.values[x].clone();
+                let wv = self.backend.dequant_affine_bf16(
+                    q.packed(),
+                    q.scales(),
+                    q.biases(),
+                    q.spec(),
+                )?;
+                let gx = self.backend.linear_backward_input(&xv, &wv, grad)?;
+                self.acc(x, gx)
+            }
+            // A frozen input with a trainable weight: no input gradient is
+            // formed, as for a frozen weight above. The weight gradient is
+            // `linear_backward_weight`'s, the full path's `grad_weight` bit
+            // for bit. (Both frozen is the arm above, which keeps the dX-only
+            // call; a frozen `x` then drops its gradient in `acc`.)
+            Rec::Linear { x, w } if self.is_frozen(x) => {
+                let xv = self.values[x].clone();
+                let wv = self.values[w].clone();
+                let gw = self.backend.linear_backward_weight(&xv, &wv, grad)?;
+                self.acc(w, gw)
+            }
+            Rec::Linear { x, w } => {
+                let xv = self.values[x].clone();
+                let wv = self.values[w].clone();
+                let (gx, gw) = self.backend.linear_backward(&xv, &wv, grad)?;
+                self.acc(x, gx)?;
+                self.acc(w, gw)
+            }
+            Rec::Rms { x, w, eps } => {
+                let xv = self.values[x].clone();
+                let wv = self.values[w].clone();
+                let (gx, gw) = self.backend.rms_norm_backward(&xv, &wv, grad, eps)?;
+                self.acc(x, gx)?;
+                self.acc(w, gw)
+            }
+            Rec::Rope { x, cos, sin } => {
+                let gx = self.backend.rope_half_split_backward(grad, &cos, &sin)?;
+                self.acc(x, gx)
+            }
+            Rec::Sdpa {
+                q,
+                k,
+                v,
+                out,
+                lse,
+                window,
+            } => {
+                let lse = lse.ok_or_else(|| self.missing("attention's lse"))?;
+                let (gq, gk, gv) = self.backend.causal_sdpa_backward(
+                    &self.values[q],
+                    &self.values[k],
+                    &self.values[v],
+                    &self.values[out],
+                    &lse,
+                    grad,
+                    window,
+                )?;
+                self.acc(q, gq)?;
+                self.acc(k, gk)?;
+                self.acc(v, gv)
+            }
+            Rec::Attn {
+                q,
+                k,
+                v,
+                bias,
+                key_lens,
+                out,
+                lse,
+                causal,
+                window,
+                scale,
+                radius,
+            } => {
+                let lse = lse.ok_or_else(|| self.missing("attention's lse"))?;
+                let opts = AttentionOpts {
+                    causal,
+                    window,
+                    bias: bias.map(|b| &self.values[b]),
+                    key_lens: key_lens.as_ref(),
+                    scale,
+                    radius,
+                };
+                let bias_grad = bias.is_some_and(|b| !self.is_frozen(b));
+                let g = self.backend.attention_backward(
+                    &self.values[q],
+                    &self.values[k],
+                    &self.values[v],
+                    &self.values[out],
+                    &lse,
+                    grad,
+                    opts,
+                    bias_grad,
+                )?;
+                self.acc(q, g.q)?;
+                self.acc(k, g.k)?;
+                self.acc(v, g.v)?;
+                match (bias, g.bias) {
+                    (Some(b), Some(gb)) => self.acc(b, gb),
+                    _ => Ok(()),
+                }
+            }
+            Rec::Gate {
+                x,
+                w,
+                b,
+                attn,
+                scales,
+            } => {
+                let xv = self.values[x].clone();
+                let wv = self.values[w].clone();
+                let bv = self.values[b].clone();
+                let av = self.values[attn].clone();
+                let g = if let Some(scales) = scales {
+                    self.backend
+                        .per_head_sigmoid_gate_backward_saved(&xv, &wv, &bv, &av, grad, &scales)?
+                } else {
+                    self.backend
+                        .per_head_sigmoid_gate_backward(&xv, &wv, &bv, &av, grad)?
+                };
+                self.acc(x, g.input)?;
+                self.acc(w, g.weight)?;
+                self.acc(b, g.bias)?;
+                self.acc(attn, g.attn_out)
+            }
+            Rec::Vres { v, v0, lambda } => {
+                let vv = self.values[v].clone();
+                let v0v = self.values[v0].clone();
+                let lv = self.values[lambda].clone();
+                let g = self
+                    .backend
+                    .value_residual_blend_backward(&vv, &v0v, &lv, grad)?;
+                self.acc(v, g.value)?;
+                self.acc(v0, g.value0)?;
+                self.acc(lambda, g.lambda)
+            }
+            Rec::Gdn {
+                q,
+                k,
+                v,
+                g,
+                beta,
+                checkpoints,
+            } => {
+                let checkpoints = checkpoints.ok_or_else(|| self.missing("GDN checkpoints"))?;
+                let (qv, kv, vv, gv, bv) = (
+                    self.values[q].clone(),
+                    self.values[k].clone(),
+                    self.values[v].clone(),
+                    self.values[g].clone(),
+                    self.values[beta].clone(),
+                );
+                let inputs = GdnInputs {
+                    q: &qv,
+                    k: &kv,
+                    v: &vv,
+                    g: &gv,
+                    beta: &bv,
+                    initial_state: None,
+                };
+                let gr = self
+                    .backend
+                    .chunked_gdn_backward(inputs, &checkpoints, grad, None)?;
+                self.acc(q, gr.q)?;
+                self.acc(k, gr.k)?;
+                self.acc(v, gr.v)?;
+                self.acc(g, gr.g)?;
+                self.acc(beta, gr.beta)
+            }
+            Rec::Silu { x } => {
+                let xv = self.values[x].clone();
+                let gx = self.backend.silu_backward(&xv, grad)?;
+                self.acc(x, gx)
+            }
+            Rec::Sigmoid { x } => {
+                let xv = self.values[x].clone();
+                let gx = self.backend.sigmoid_backward(&xv, grad)?;
+                self.acc(x, gx)
+            }
+            Rec::GdnDecay { a, a_log, dt_bias } => {
+                let (av, lv, dv) = (
+                    self.values[a].clone(),
+                    self.values[a_log].clone(),
+                    self.values[dt_bias].clone(),
+                );
+                let g = self.backend.gdn_log_decay_backward(&av, &lv, &dv, grad)?;
+                self.acc(a, g.input)?;
+                self.acc(a_log, g.a_log)?;
+                self.acc(dt_bias, g.dt_bias)
+            }
+            Rec::Conv1d { x, w } => {
+                let (xv, wv) = (self.values[x].clone(), self.values[w].clone());
+                let (gx, gw) = self.backend.causal_conv1d_silu_backward(&xv, &wv, grad)?;
+                self.acc(x, gx)?;
+                self.acc(w, gw)
+            }
+            Rec::GatedRms { x, z, w, eps } => {
+                let (xv, zv, wv) = (
+                    self.values[x].clone(),
+                    self.values[z].clone(),
+                    self.values[w].clone(),
+                );
+                let g = self
+                    .backend
+                    .gated_rms_norm_backward(&xv, &zv, &wv, grad, eps)?;
+                self.acc(x, g.input)?;
+                self.acc(z, g.gate)?;
+                self.acc(w, g.weight)
+            }
+            Rec::RopePartial { x, cos, sin } => {
+                let gx = self.backend.rope_partial_backward(grad, &cos, &sin)?;
+                self.acc(x, gx)
+            }
+            Rec::Mul { a, b } => {
+                let av = self.values[a].clone();
+                let bv = self.values[b].clone();
+                let (ga, gb) = self.backend.mul_backward(&av, &bv, grad)?;
+                self.acc(a, ga)?;
+                self.acc(b, gb)
+            }
+            Rec::Conv2d { x, w, b, params } => {
+                let (xv, wv) = (self.values[x].clone(), self.values[w].clone());
+                let bv = b.map(|b| self.values[b].clone());
+                let g = self
+                    .backend
+                    .conv2d_backward(&xv, &wv, bv.as_ref(), grad, params)?;
+                self.conv_grads(x, w, b, g)
+            }
+            Rec::ConvTranspose2d { x, w, b, params } => {
+                let (xv, wv) = (self.values[x].clone(), self.values[w].clone());
+                let bv = b.map(|b| self.values[b].clone());
+                let g =
+                    self.backend
+                        .conv_transpose2d_backward(&xv, &wv, bv.as_ref(), grad, params)?;
+                self.conv_grads(x, w, b, g)
+            }
+            Rec::MaxPool2d { x, kernel, stride } => {
+                let xv = self.values[x].clone();
+                let gx = self
+                    .backend
+                    .max_pool2d_backward(&xv, grad, kernel, stride)?;
+                self.acc(x, gx)
+            }
+            Rec::AvgPool2d { x, kernel, stride } => {
+                // `x` is read for its shape: the gradient depends on the
+                // geometry alone.
+                let xv = self.values[x].clone();
+                let gx = self
+                    .backend
+                    .avg_pool2d_backward(&xv, grad, kernel, stride)?;
+                self.acc(x, gx)
+            }
+            Rec::BatchNorm2d {
+                x,
+                w,
+                b,
+                training,
+                ref saved,
+                ..
+            } => {
+                let Some((mean, invstd)) = saved else {
+                    return Err(OjasError::Backend {
+                        id: self.backend.id(),
+                        detail: "Tape: a BatchNorm2d record has no saved statistics".to_string(),
+                    });
+                };
+                let (xv, wv) = (self.values[x].clone(), self.values[w].clone());
+                let g = self
+                    .backend
+                    .batch_norm_backward(&xv, &wv, mean, invstd, grad, training)?;
+                self.affine_grads(x, w, b, g)
+            }
+            Rec::LayerNorm { x, w, b, eps } => {
+                let (xv, wv) = (self.values[x].clone(), self.values[w].clone());
+                let bv = self.values[b].clone();
+                let g = self.backend.layer_norm_backward(&xv, &wv, &bv, grad, eps)?;
+                self.affine_grads(x, w, b, g)
+            }
+            Rec::ChannelLayerNorm { x, w, b, eps } => {
+                let (xv, wv) = (self.values[x].clone(), self.values[w].clone());
+                let bv = self.values[b].clone();
+                let g = self
+                    .backend
+                    .channel_layer_norm_backward(&xv, &wv, &bv, grad, eps)?;
+                self.affine_grads(x, w, b, g)
+            }
+            Rec::GroupNorm {
+                x,
+                w,
+                b,
+                groups,
+                eps,
+            } => {
+                let (xv, wv) = (self.values[x].clone(), self.values[w].clone());
+                let bv = self.values[b].clone();
+                let g = self
+                    .backend
+                    .group_norm_backward(&xv, &wv, &bv, grad, groups, eps)?;
+                self.affine_grads(x, w, b, g)
+            }
+            Rec::Bilinear {
+                x, align_corners, ..
+            } => {
+                // `x` is read for its shape: the output size is `grad`'s.
+                let xv = self.values[x].clone();
+                let gx = self
+                    .backend
+                    .interpolate_bilinear_backward(&xv, grad, align_corners)?;
+                self.acc(x, gx)
+            }
+            Rec::RopeInterleaved { x, cos, sin } => {
+                let gx = self.backend.rope_interleaved_backward(grad, &cos, &sin)?;
+                self.acc(x, gx)
+            }
+            Rec::Concat {
+                ref inputs,
+                axis,
+                ref lens,
+            } => {
+                let mut offset = 0;
+                for (&inp, &len) in inputs.iter().zip(lens) {
+                    let gi = self.backend.slice(grad, axis, offset, len)?;
+                    self.acc(inp, gi)?;
+                    offset += len;
+                }
+                Ok(())
+            }
+            Rec::Slice {
+                x,
+                axis,
+                start,
+                ref in_shape,
+                ..
+            } => {
+                let gx = self.backend.slice_backward(grad, in_shape, axis, start)?;
+                self.acc(x, gx)
+            }
+            Rec::Relu { x } => {
+                let xv = self.values[x].clone();
+                let gx = self.backend.relu_backward(&xv, grad)?;
+                self.acc(x, gx)
+            }
+            Rec::Tanh { x, out } => {
+                let yv = self.values[out].clone();
+                let gx = self.backend.tanh_backward(&yv, grad)?;
+                self.acc(x, gx)
+            }
+            Rec::ReduceSum {
+                x,
+                axis,
+                ref in_shape,
+            } => {
+                let gx = self.backend.reduce_sum_backward(grad, in_shape, axis)?;
+                self.acc(x, gx)
+            }
+            Rec::ReduceMean {
+                x,
+                axis,
+                ref in_shape,
+            } => {
+                let gx = self.backend.reduce_mean_backward(grad, in_shape, axis)?;
+                self.acc(x, gx)
+            }
+            Rec::Gelu { x } => {
+                let xv = self.values[x].clone();
+                let gx = self.backend.gelu_erf_backward(&xv, grad)?;
+                self.acc(x, gx)
+            }
+            Rec::GeluTanh { x } => {
+                let xv = self.values[x].clone();
+                let gx = self.backend.gelu_tanh_backward(&xv, grad)?;
+                self.acc(x, gx)
+            }
+            Rec::SeqMean { x, key_lens } => {
+                let xv = self.values[x].clone();
+                let gx = self.backend.seq_mean_backward(&xv, &key_lens, grad)?;
+                self.acc(x, gx)
+            }
+            Rec::L2Norm { x, eps } => {
+                let xv = self.values[x].clone();
+                let gx = self.backend.l2_normalize_backward(&xv, grad, eps)?;
+                self.acc(x, gx)
+            }
+            // The ones weight is the record's own, so its gradient is
+            // dropped here: nothing on the tape reads it.
+            Rec::RmsOnes { x, ones, eps } => {
+                let xv = self.values[x].clone();
+                let (gx, _) = self.backend.rms_norm_backward(&xv, &ones, grad, eps)?;
+                self.acc(x, gx)
+            }
+            // A frozen weight: no weight gradient is formed, as for
+            // `Rec::Linear`. The input gradient is `linear_backward_input`'s
+            // and the bias gradient (unless the bias is frozen too) is the
+            // stretched operand's gradient of a broadcast add of the bias to
+            // an output-shaped `grad`, the same ascending row sums
+            // `linear_bias_backward` makes. Past the broadcast rank the full
+            // backward runs and its weight gradient is dropped.
+            Rec::LinearBias { x, w, b } if self.is_frozen(w) => {
+                let (xv, wv) = (self.values[x].clone(), self.values[w].clone());
+                let bias_wanted = !self.is_frozen(b);
+                if grad.shape().len() > ojas_core::MAX_BROADCAST_RANK && bias_wanted {
+                    let bv = self.values[b].clone();
+                    let g = self.backend.linear_bias_backward(&xv, &wv, &bv, grad)?;
+                    self.acc(x, g.input)?;
+                    return self.acc(b, g.bias);
+                }
+                let gx = self.backend.linear_backward_input(&xv, &wv, grad)?;
+                self.acc(x, gx)?;
+                if bias_wanted {
+                    let bv = self.values[b].clone();
+                    let (_, gb) = self.backend.broadcast_add_backward(grad, &bv, grad)?;
+                    self.acc(b, gb)?;
+                }
+                Ok(())
+            }
+            // A frozen input with a trainable weight: no input gradient is formed.
+            // The weight gradient is `linear_backward_weight`'s and the bias
+            // gradient is made as in the frozen-weight arm above (past the
+            // broadcast rank the full backward runs and its input gradient
+            // is dropped).
+            Rec::LinearBias { x, w, b } if self.is_frozen(x) => {
+                let (xv, wv) = (self.values[x].clone(), self.values[w].clone());
+                let bias_wanted = !self.is_frozen(b);
+                if grad.shape().len() > ojas_core::MAX_BROADCAST_RANK && bias_wanted {
+                    let bv = self.values[b].clone();
+                    let g = self.backend.linear_bias_backward(&xv, &wv, &bv, grad)?;
+                    self.acc(w, g.weight)?;
+                    return self.acc(b, g.bias);
+                }
+                let gw = self.backend.linear_backward_weight(&xv, &wv, grad)?;
+                self.acc(w, gw)?;
+                if bias_wanted {
+                    let bv = self.values[b].clone();
+                    let (_, gb) = self.backend.broadcast_add_backward(grad, &bv, grad)?;
+                    self.acc(b, gb)?;
+                }
+                Ok(())
+            }
+            Rec::LinearBias { x, w, b } => {
+                let (xv, wv) = (self.values[x].clone(), self.values[w].clone());
+                let bv = self.values[b].clone();
+                let g = self.backend.linear_bias_backward(&xv, &wv, &bv, grad)?;
+                self.affine_grads(x, w, b, g)
+            }
+            Rec::BroadcastAdd { a, b } => {
+                let (av, bv) = (self.values[a].clone(), self.values[b].clone());
+                let (ga, gb) = self.backend.broadcast_add_backward(&av, &bv, grad)?;
+                self.acc(a, ga)?;
+                self.acc(b, gb)
+            }
+            Rec::BroadcastMul { a, b } => {
+                let (av, bv) = (self.values[a].clone(), self.values[b].clone());
+                let (ga, gb) = self.backend.broadcast_mul_backward(&av, &bv, grad)?;
+                self.acc(a, ga)?;
+                self.acc(b, gb)
+            }
+            Rec::Scale { x, scale } => {
+                let gx = self.backend.scale_forward(grad, scale)?;
+                self.acc(x, gx)
+            }
+            Rec::Softmax { x, out } => {
+                let yv = self.values[out].clone();
+                let gx = self.backend.softmax_backward(&yv, grad)?;
+                self.acc(x, gx)
+            }
+            Rec::Add { x, y } => {
+                // Both gradients of `x + y` are `grad` itself, so both inputs
+                // share its allocation: no copy and no charge (before
+                // 2026-10-07 `residual_add_backward` wrote two copies). That
+                // op's checks would add nothing here: the forward's
+                // `residual_add_forward` refused a non-finite `x` or `y`, the
+                // tape's handles keep them unchanged, and `grad` came from
+                // an op that refused a non-finite output. A shared gradient
+                // is never written: `acc` adds into an unshared side or into
+                // a new tensor, and `unshare_leaf_grads` gives each leaf its
+                // own before `backward_seeded` returns.
+                self.acc(x, grad.clone())?;
+                self.acc(y, grad.clone())
+            }
+            Rec::Reshape { src, src_shape, .. } => {
+                let gx = grad.reshape(&src_shape)?;
+                self.acc(src, gx)
+            }
+            Rec::Permute { src, inverse } => {
+                let gx = self.backend.permute(grad, &inverse)?;
+                self.acc(src, gx)
+            }
+            Rec::Ce {
+                logits,
+                targets,
+                ignore,
+            } => {
+                require_scalar(grad)?;
+                let raw = self.backend.cross_entropy_mean_backward(
+                    &self.values[logits],
+                    &targets,
+                    ignore,
+                )?;
+                let scaled = self.scale_loss_grad(raw, grad, seed)?;
+                self.acc(logits, scaled)
+            }
+            Rec::LinearCe {
+                x,
+                w,
+                targets,
+                ignore,
+                chunk,
+                grads,
+            } => {
+                require_scalar(grad)?;
+                let (gx, gw) = match grads {
+                    Some(grads) => grads,
+                    None => self.fused_ce(x, w, &targets, ignore, chunk)?.1,
+                };
+                if let Some(gx) = gx {
+                    let gx = self.scale_loss_grad(gx, grad, seed)?;
+                    self.acc(x, gx)?;
+                }
+                if let Some(gw) = gw {
+                    let gw = self.scale_loss_grad(gw, grad, seed)?;
+                    self.acc(w, gw)?;
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// A record reached the backward without what its forward returned:
+    /// a tape bug, never a caller's.
+    fn missing(&self, what: &str) -> OjasError {
+        OjasError::Backend {
+            id: self.backend.id(),
+            detail: format!("Tape::backward: {what} is missing from its record"),
+        }
+    }
+
+    /// A loss's seed-1 gradient `raw` times the scalar upstream gradient
+    /// `grad`. `raw` must be owned by the caller alone.
+    ///
+    /// A loss at the root knows its seed on the host (`seed`): 1 returns
+    /// `raw` as is, and any other seed (a trainer's `1 / K`) is
+    /// [`ojas_core::BackendFloat::scale_grad`], which the CPU does in place with no copy
+    /// (before 2026-10-07 the CPU path copied `raw` out to a `Vec`, scaled
+    /// it and built a new tensor, for a fused loss including the
+    /// vocab-by-d_model weight gradient). A loss below the root scales by
+    /// `grad`: read on the CPU, and on a device broadcast there and
+    /// multiplied ([`ojas_core::broadcast_scalar`]), so nothing is read back.
+    fn scale_loss_grad(
+        &self,
+        mut raw: Tensor,
+        grad: &Tensor,
+        seed: Option<f32>,
+    ) -> Result<Tensor, OjasError> {
+        let seed = match seed {
+            Some(seed) => seed,
+            None if self.backend.id() == BackendId::Cpu => scalar_seed(grad)?,
+            None => {
+                let full = ojas_core::broadcast_scalar(&self.backend, grad, raw.shape())?;
+                return self.backend.mul_forward(&raw, &full);
+            }
+        };
+        if seed != 1.0 {
+            self.backend.scale_grad(&mut raw, seed)?;
+        }
+        Ok(raw)
+    }
+
+    fn push(&mut self, value: Tensor, op: Rec) -> Var {
+        let id = self.values.len();
+        self.values.push(value);
+        self.grads.push(None);
+        self.ops.push(op);
+        Var(id)
+    }
+
+    /// An input, weight and bias gradient into their nodes.
+    fn affine_grads(
+        &mut self,
+        x: usize,
+        w: usize,
+        b: usize,
+        g: AffineGrad,
+    ) -> Result<(), OjasError> {
+        self.acc(x, g.input)?;
+        self.acc(w, g.weight)?;
+        self.acc(b, g.bias)
+    }
+
+    /// A convolution's gradients into its input, weight and bias nodes. The
+    /// backend returns a bias gradient exactly when it was given the bias.
+    fn conv_grads(
+        &mut self,
+        x: usize,
+        w: usize,
+        b: Option<usize>,
+        g: ConvGrad,
+    ) -> Result<(), OjasError> {
+        self.acc(x, g.input)?;
+        self.acc(w, g.weight)?;
+        match (b, g.bias) {
+            (Some(b), Some(gb)) => self.acc(b, gb),
+            (None, None) => Ok(()),
+            _ => Err(OjasError::Backend {
+                id: self.backend.id(),
+                detail: "conv backward's bias gradient does not match its bias".to_string(),
+            }),
+        }
+    }
+
+    /// Add `grad` into node `id`'s gradient. The first gradient is kept as
+    /// it is. A later one is added with [`ojas_core::BackendFloat::accumulate_grad`] into
+    /// whichever of the two this tape holds alone, the existing gradient
+    /// unless only the incoming one is unshared, so a fan-in allocates
+    /// nothing while either is solely owned; with both shared (both came
+    /// from [`Rec::Add`]) the backend builds the sum in a new tensor. The
+    /// sum is one rounding of `old + grad`, and addition commutes, so the
+    /// bits do not depend on which side is written. Before 2026-10-07 every
+    /// fan-in built a new tensor with `residual_add_forward`.
+    ///
+    /// A gradient whose shape is not the forward value's is
+    /// [`OjasError::Backend`] and is not stored. [`ojas_core::BackendFloat::accumulate_grad`]
+    /// only compares two gradients with each other, so two wrong gradients
+    /// of one shape would otherwise add and stay. A frozen node still drops
+    /// its gradient without consulting the shape: nothing is kept either way.
+    fn acc(&mut self, id: usize, grad: Tensor) -> Result<(), OjasError> {
+        if self.is_frozen(id) {
+            return Ok(());
+        }
+        if grad.shape() != self.values[id].shape() {
+            let got = grad.shape().to_vec();
+            let want = self.values[id].shape().to_vec();
+            return Err(OjasError::Backend {
+                id: self.backend.id(),
+                detail: format!(
+                    "Tape::backward: gradient {got:?} does not match forward var {id} {want:?}"
+                ),
+            });
+        }
+        if let Some(old) = self.grads[id].take() {
+            let (mut into, from) = if old.shares_allocation() && !grad.shares_allocation() {
+                (grad, old)
+            } else {
+                (old, grad)
+            };
+            self.backend.accumulate_grad(&mut into, &from)?;
+            self.grads[id] = Some(into);
+        } else {
+            self.grads[id] = Some(grad);
+        }
+        Ok(())
+    }
+}
+
+/// `tensor` as `shape` over the same storage. Reads no bytes, so a device
+/// tensor stays on its device.
+fn shape_product(op: &'static str, shape: &[usize]) -> Result<usize, OjasError> {
+    if shape.contains(&0) {
+        return Err(OjasError::Shape {
+            op,
+            detail: "empty tensor".to_string(),
+        });
+    }
+    checked_product(op, shape)
+}
+
+/// The policy in [`Tape::backward_seeded`]: a positive normal `f32`.
+fn check_seed(seed: f32) -> Result<(), OjasError> {
+    const OP: &str = "Tape::backward_seeded";
+    if !seed.is_finite() {
+        return Err(OjasError::NonFinite { op: OP });
+    }
+    if !(seed.is_normal() && seed > 0.0) {
+        return Err(OjasError::OutOfRange {
+            op: OP,
+            detail: format!("seed {seed:e} must be a positive normal f32"),
+        });
+    }
+    Ok(())
+}
+
+/// A loss is a scalar, so the gradient flowing into it must be one too.
+fn require_scalar(grad: &Tensor) -> Result<(), OjasError> {
+    if grad.num_elements()? == 1 {
+        Ok(())
+    } else {
+        Err(OjasError::Shape {
+            op: "Tape::backward",
+            detail: "cross-entropy seed must be a scalar".to_string(),
+        })
+    }
+}
+
+fn scalar_seed(grad: &Tensor) -> Result<f32, OjasError> {
+    let data = grad.to_f32_vec()?;
+    if data.len() != 1 {
+        return Err(OjasError::Shape {
+            op: "Tape::backward",
+            detail: "cross-entropy seed must be a scalar".to_string(),
+        });
+    }
+    Ok(data[0])
+}

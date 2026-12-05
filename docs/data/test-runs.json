@@ -1,0 +1,119 @@
+{
+  "workspace": {
+    "recorded": "2026-12-05",
+    "commit": "fe32eb8",
+    "host": "Apple M5 Pro, macOS 27.2.1, Metal and wgpu on the real GPU, no OJAS-SKIP lines",
+    "command": "cargo test --workspace --release --no-fail-fast -- --test-threads=1",
+    "source": "Recorded 2026-12-05 in one run of scripts/rerecord.sh at ojas fe32eb8 with tessl b947d31 and gusset 4bf426a; the script checked all three trees unchanged before and after, and scripts/mkruns.sh made this file from the logs, which are kept outside the repository.",
+    "passed": 4353,
+    "failed": 0,
+    "ignored": 99,
+    "suites": 447
+  },
+  "per_crate": {
+    "recorded": "2026-12-05",
+    "commit": "fe32eb8",
+    "host": "Apple M5 Pro, macOS 27.2.1, Metal and wgpu on the real GPU, no OJAS-SKIP lines",
+    "command": "cargo test -p <crate> --release --no-fail-fast -- --test-threads=1",
+    "source": "Recorded 2026-12-05 in one run of scripts/rerecord.sh at ojas fe32eb8 with tessl b947d31 and gusset 4bf426a; the script checked all three trees unchanged before and after, and scripts/mkruns.sh made this file from the logs, which are kept outside the repository.",
+    "crates": [
+      {
+        "name": "ojas-core",
+        "passed": 356,
+        "ignored": 6
+      },
+      {
+        "name": "ojas-test-support",
+        "passed": 115
+      },
+      {
+        "name": "ojas-cpu",
+        "passed": 634,
+        "ignored": 19
+      },
+      {
+        "name": "ojas-simd",
+        "passed": 61
+      },
+      {
+        "name": "ojas-autograd",
+        "passed": 228,
+        "ignored": 1
+      },
+      {
+        "name": "ojas-kernels",
+        "passed": 18
+      },
+      {
+        "name": "ojas-wgpu",
+        "passed": 351,
+        "ignored": 7
+      },
+      {
+        "name": "ojas-device",
+        "passed": 86
+      },
+      {
+        "name": "ojas-oracle",
+        "passed": 258,
+        "ignored": 14
+      },
+      {
+        "name": "ojas-io",
+        "passed": 231
+      },
+      {
+        "name": "ojas-data",
+        "passed": 92,
+        "ignored": 4
+      },
+      {
+        "name": "ojas-metal",
+        "passed": 855,
+        "ignored": 24
+      },
+      {
+        "name": "ojas-model",
+        "passed": 595,
+        "ignored": 8
+      },
+      {
+        "name": "ojas-train",
+        "passed": 155,
+        "ignored": 4
+      },
+      {
+        "name": "ojas-infer",
+        "passed": 58
+      },
+      {
+        "name": "ojas-hip",
+        "passed": 13,
+        "note": "(feature off)"
+      },
+      {
+        "name": "ojas-capi",
+        "passed": 127,
+        "ignored": 1
+      },
+      {
+        "name": "ojas-gusset-engine",
+        "passed": 2
+      },
+      {
+        "name": "ojas-qwen35",
+        "passed": 61,
+        "ignored": 11
+      },
+      {
+        "name": "ojas-cluster",
+        "passed": 34
+      }
+    ],
+    "go": {
+      "passed": 55,
+      "failed": 0,
+      "command": "go test -a -tags gusset_pkgconfig -count=1 -timeout 20m -v ./..."
+    }
+  }
+}

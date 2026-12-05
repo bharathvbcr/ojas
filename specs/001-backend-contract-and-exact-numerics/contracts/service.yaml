@@ -1,0 +1,45 @@
+# Interface contract: the Backend trait every compute substrate implements
+# (ojas-core/src/backend.rs) and the errors it may return (ojas-core/src/error.rs).
+# Not an HTTP service; spec init places the contract file at contracts/service.yaml.
+contract: backend
+language: rust
+source:
+  trait: ojas-core/src/backend.rs
+  method_list: "with_backend_methods! in ojas-core/src/backend.rs (every forwarding wrapper is generated from it)"
+  errors: ojas-core/src/error.rs
+  budget: ojas-core/src/budget.rs
+  validators: [ojas-core/src/shapes.rs, ojas-core/src/spatial.rs]
+  coverage_table: docs/op-coverage.md
+rules:
+  default_method: "framework (compute) ops default to OjasError::Unsupported and the default sync succeeds (test default_framework_ops_refuse_and_sync_succeeds); the default upload returns the tensor on the CPU backend and refuses with Unsupported on any other backend that does not override it"
+  method_list_guard: "test the_method_list_names_every_trait_method fails if the list and the trait disagree"
+  validation: "a backend calls the shared *_dims validator before it reserves memory or dispatches, so every backend refuses a malformed call with the same variant and op name"
+  budget: "outputs and scratch are charged before allocation; over the cap is CapacityExceeded, never a clamp"
+  non_finite: "the CPU reference refuses NaN or infinity in an operand with NonFinite; Metal and wgpu report it at the next sync point"
+  device_selection: "a device that cannot open is an error; no backend substitutes the CPU (ojas-device/src/lib.rs)"
+numerics:
+  Exact:
+    default: true
+    rule: "fixed, documented reduction order; bits do not depend on thread count, tiling or machine; parallel passes split whole rows, never a sum; gathers, not scatters"
+    gemm_provider: "CpuReference or TesslFixedOrder only; MPS, MLX and Accelerate are never selected (GemmProvider docs)"
+  Fast:
+    rule: "separate tier compared with Exact by tolerance, not bit for bit (ojas-simd)"
+errors:
+  # Variant names of OjasError, read from ojas-core/src/error.rs at 4a0d65b.
+  - Shape
+  - Dtype
+  - OutOfRange
+  - NonFinite
+  - UnsupportedHeadDim
+  - CapacityExceeded
+  - Poisoned
+  - DeviceLost
+  - WaitTimeout
+  - Backend
+  - Unsupported
+  - Placement
+implementations:
+  ojas-cpu: "reference; Numerics::Exact contract"
+  ojas-metal: "adapter over the sibling tessl checkout; stub off macOS"
+  ojas-wgpu: "WGSL; refuses the encoder and spatial ops"
+  ojas-hip: "not a Backend; copy probe only"

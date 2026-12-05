@@ -1,0 +1,375 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>ojas Status &amp; Verification Matrix · ojas reference</title>
+  <meta name="description" content="Recorded: 2026-10-01, Apple M5 Pro, macOS 27. The dated change tables below were extended through 2026-11-16 from git log and the code; each table says whether its suites were re-run. The test counts…">
+  <meta name="keywords" content="ojas, ojas status &amp; verification matrix, rust deep learning, machine learning, pytorch alternative, neural network, autograd, tensors, metal, wgpu">
+  <meta name="author" content="Bharath Chandra Vaddaram">
+  <meta name="robots" content="index, follow">
+  <meta name="theme-color" content="#08080a">
+  <link rel="canonical" href="https://ojas.vbcr.dev/reference/status.html">
+  <meta property="og:type" content="article">
+  <meta property="og:site_name" content="ojas">
+  <meta property="og:url" content="https://ojas.vbcr.dev/reference/status.html">
+  <meta property="og:title" content="ojas Status &amp; Verification Matrix · ojas reference">
+  <meta property="og:description" content="Recorded: 2026-10-01, Apple M5 Pro, macOS 27. The dated change tables below were extended through 2026-11-16 from git log and the code; each table says whether its suites were re-run. The test counts…">
+  <meta property="og:image" content="https://ojas.vbcr.dev/assets/ojas-og.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="ojas Status &amp; Verification Matrix · ojas reference">
+  <meta property="og:locale" content="en_US">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="ojas Status &amp; Verification Matrix · ojas reference">
+  <meta name="twitter:description" content="Recorded: 2026-10-01, Apple M5 Pro, macOS 27. The dated change tables below were extended through 2026-11-16 from git log and the code; each table says whether its suites were re-run. The test counts…">
+  <meta name="twitter:image" content="https://ojas.vbcr.dev/assets/ojas-og.png">
+  <meta name="twitter:image:alt" content="ojas Status &amp; Verification Matrix · ojas reference">
+  <link rel="icon" href="../assets/favicon-32.png" type="image/png" sizes="32x32">
+  <link rel="apple-touch-icon" href="../assets/apple-touch-icon.png" sizes="180x180">
+  <link rel="manifest" href="../site.webmanifest">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Fira+Code:wght@400;500;600&family=Plus+Jakarta+Sans:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>tailwind.config={darkMode:'class',theme:{extend:{colors:{brand:{50:'#fff1f2',100:'#ffe4e6',200:'#fecdd3',300:'#fda4af',400:'#fb7185',500:'#f43f5e',600:'#e11d48',700:'#be123c',800:'#9f1239',900:'#881337',950:'#4c0519',crimson:'#ff2d55',ruby:'#d90429',flame:'#ff4b2b',glow:'#ff3366'}},fontFamily:{sans:['"Plus Jakarta Sans"','system-ui','-apple-system','sans-serif'],mono:['"Fira Code"','ui-monospace','monospace']},boxShadow:{'glow-red':'0 0 35px -5px rgba(255,45,85,0.35)','glow-subtle':'0 0 20px -5px rgba(255,45,85,0.15)'}}}}</script>
+  <link rel="stylesheet" href="../assets/ojas.css">
+  <link rel="stylesheet" href="../assets/reference.css">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "TechArticle",
+    "headline": "ojas Status \u0026 Verification Matrix · ojas reference",
+    "description": "Recorded: 2026-10-01, Apple M5 Pro, macOS 27. The dated change tables below were extended through 2026-11-16 from git log and the code; each table says whether its suites were re-run. The test counts…",
+    "url": "https://ojas.vbcr.dev/reference/status.html",
+    "image": "https://ojas.vbcr.dev/assets/ojas-og.png",
+    "author": {
+      "@type": "Person",
+      "name": "Bharath Chandra Vaddaram",
+      "url": "https://bharath.vbcr.dev/"
+    },
+    "publisher": {
+      "@type": "Organization",
+      "name": "ojas",
+      "url": "https://ojas.vbcr.dev"
+    }
+  }
+  </script>
+</head>
+<body class="font-sans antialiased bg-[#08080a] text-slate-100 min-h-screen relative bg-grid">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="sticky top-0 z-50 glass-nav">
+    <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-3">
+      <a href="../" class="flex items-center gap-3 shrink-0">
+        <img src="../assets/ojas-tile-512.png" alt="ojas" class="w-9 h-9" width="36" height="36">
+        <span class="text-xl font-extrabold tracking-wider font-mono text-gradient-red">ojas</span>
+      </a>
+      <nav class="flex items-center gap-1 text-sm" aria-label="Site">
+        <a href="../#labs" class="hidden sm:inline px-2.5 py-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/5 transition">Labs</a>
+        <a href="../#benchmarks" class="hidden sm:inline px-2.5 py-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/5 transition">Benchmarks</a>
+        <a href="../#guide" class="px-2.5 py-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/5 transition">Guide</a>
+        <a href="./" class="px-2.5 py-1.5 rounded-lg text-white bg-white/10 transition" aria-current="page">Reference</a>
+        <a href="https://github.com/bharathvbcr/ojas" rel="noopener" class="px-2.5 py-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/5 transition">GitHub</a>
+      </nav>
+    </div>
+  </header>
+  <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 grid lg:grid-cols-[16rem_minmax(0,1fr)] xl:grid-cols-[16rem_minmax(0,1fr)_13rem] gap-8">
+    <aside class="ref-side"><details class="lg:open-always" open>
+<summary class="lg:hidden">Reference pages</summary>
+<nav class="ref-nav" aria-label="Reference">
+<a href="./" class="ref-nav-home">All reference pages</a>
+<p class="ref-nav-cat">Design and contracts</p>
+<ul>
+<li><a href="adapter-checkpoint.html">Adapter checkpoint, layout version 1</a></li>
+<li><a href="adaptive-resources.html">Adaptive resources audit</a></li>
+<li><a href="architecture.html">ojas Architecture &amp; System Design</a></li>
+<li><a href="backends.html">Hardware Backends &amp; Device Architecture</a></li>
+<li><a href="checkpoint-v1.html">Checkpoint v1 Specification</a></li>
+<li><a href="data-formats.html">Image data formats</a></li>
+<li><a href="dtype-policy.html">Dtype Policy (v1)</a></li>
+<li><a href="framework-design.html">Framework layer design (approved; items 1–13 landed)</a></li>
+<li><a href="io-ownership.html">Decision: ojas owns safetensors IO and checkpoints</a></li>
+<li><a href="modular-extensions.html">Modular Compute Extensions Architecture</a></li>
+<li><a href="op-coverage.html">Op Coverage — nanolab Default GPT</a></li>
+<li><a href="shape-contract.html">Shape contract: ojas_core::shapes</a></li>
+</ul>
+<p class="ref-nav-cat">Status and plans</p>
+<ul>
+<li><a href="baseline.html">p0-env Baseline</a></li>
+<li><a href="lappi-lora-mac-runbook.html">Runbook: Lappi decision-model LoRA on the M5 Pro, bf16 then quantised (2026-10-17)</a></li>
+<li><a href="metal-deferred-faults.html">Metal deferred-fault contract</a></li>
+<li><a href="pytorch-parity-plan.html">PyTorch parity plan</a></li>
+<li><a href="status.html" class="current" aria-current="page">ojas Status &amp; Verification Matrix</a></li>
+<li><a href="status-archive-2026-10-05.html">ojas Status Archive: test runs through 2026-10-05</a></li>
+<li><a href="typed-storage-plan.html">Typed Host Storage: Plan</a></li>
+<li><a href="unification-plan.html">Unification Plan: ojas as the Training Framework, tessl as the Metal Extension</a></li>
+</ul>
+<p class="ref-nav-cat">Benchmarks</p>
+<ul>
+<li><a href="bench-cpu-vs-torch.html">CPU Reference versus PyTorch CPU Benchmarks</a></li>
+<li><a href="bench-gpu-vs-torch.html">GPU Backends versus PyTorch MPS</a></li>
+<li><a href="bench-plots.html">Benchmark Plots, Every Result Folder</a></li>
+</ul>
+<p class="ref-nav-cat">Audits</p>
+<ul>
+<li><a href="audit.html">Audit Notes &amp; Structural Defect Countermeasures</a></li>
+<li><a href="audit-close.html">Audit Close &amp; Liveness Verification</a></li>
+<li><a href="audit-cpu-hot.html">CPU hot path for one step</a></li>
+<li><a href="audit-larger-step.html">Larger-step section times</a></li>
+<li><a href="audit-phase2.html">Phase 2 audit</a></li>
+<li><a href="audit-phase3.html">Phase 3 audit</a></li>
+<li><a href="audit-resources.html">Resource governor audit</a></li>
+</ul>
+<p class="ref-nav-cat">Crates</p>
+<ul>
+<li><a href="readme.html">Project README</a></li>
+<li><a href="crate-ojas-autograd.html">ojas-autograd</a></li>
+<li><a href="crate-ojas-capi.html">ojas-capi</a></li>
+<li><a href="crate-ojas-cluster.html">ojas-cluster</a></li>
+<li><a href="crate-ojas-core.html">ojas-core</a></li>
+<li><a href="crate-ojas-cpu.html">ojas-cpu</a></li>
+<li><a href="crate-ojas-data.html">ojas-data</a></li>
+<li><a href="crate-ojas-device.html">ojas-device</a></li>
+<li><a href="crate-ojas-gusset-engine.html">ojas-gusset-engine</a></li>
+<li><a href="crate-ojas-hip.html">ojas-hip</a></li>
+<li><a href="crate-ojas-infer.html">ojas-infer</a></li>
+<li><a href="crate-ojas-io.html">ojas-io</a></li>
+<li><a href="crate-ojas-kernels.html">ojas-kernels</a></li>
+<li><a href="crate-ojas-metal.html">ojas-metal</a></li>
+<li><a href="crate-ojas-model.html">ojas-model</a></li>
+<li><a href="crate-ojas-oracle.html">ojas-oracle</a></li>
+<li><a href="crate-ojas-qwen35.html">ojas-qwen35</a></li>
+<li><a href="crate-ojas-simd.html">ojas-simd</a></li>
+<li><a href="crate-ojas-wgpu.html">ojas-wgpu</a></li>
+</ul>
+</nav>
+</details></aside>
+    <main id="main" class="min-w-0">
+      <p class="ref-crumb"><a href="./">Reference</a> / Status and plans</p>
+      <article class="prose-ojas">
+<h1 id="ojas-status--verification-matrix">ojas Status &amp; Verification Matrix <a class="anchor" href="#ojas-status--verification-matrix" aria-label="Link to this section">#</a></h1>
+<p>Recorded: 2026-10-01, Apple M5 Pro, macOS 27. The dated change tables below were extended through 2026-11-16 from <code>git log</code> and the code; each table says whether its suites were re-run. The test counts were re-recorded on 2026-12-05, with their logs (Current test counts).</p>
+<aside class="alert alert-important"><p class="alert-title">Important</p><p><strong>Verification Protocol Standards:</strong></p>
+<ul>
+<li><strong>Verified:</strong> A claim is verified when this session executed the command directly and recorded its exact output.
+</li>
+<li><strong>Reported:</strong> An earlier lane or audit session recorded the outcome and this session did not re-execute it.
+</li>
+<li><strong>Inferred:</strong> Logically deduced from code structure or invariant dependencies.
+</li>
+</ul>
+</aside>
+<hr>
+<h2 id="changes-2026-10-06-to-2026-10-08-reported-from-git-history-suites-not-re-run">Changes 2026-10-06 to 2026-10-08 (reported from git history; suites not re-run) <a class="anchor" href="#changes-2026-10-06-to-2026-10-08-reported-from-git-history-suites-not-re-run" aria-label="Link to this section">#</a></h2>
+<p>Source: the 37 non-merge commits from <code>9668bfa</code> to <code>0e3254f</code> (<code>git log --since=2026-10-05 --no-merges</code>). This entry was written from those commit subjects and from the result files under <code>bench/results/</code>; this session did not re-run any test suite, so the test totals for these commits are unverified here. The counts in this page are the recorded runs listed under Current test counts.</p>
+<div class="table-wrap"><table>
+<thead><tr><th>Area</th><th>Commits</th><th>What changed</th></tr></thead>
+<tbody>
+<tr><td>Qwen3.5 hybrid model</td><td><code>6a0a926</code>, <code>b363802</code>, <code>66c5e52</code></td><td>Gated DeltaNet and hybrid ops, sliding-window SDPA, bf16 Muon NS5; the hybrid-layer ops on tessl Metal kernels; the Qwen3.5 hybrid tower on <code>Tape</code> with sigmoid and GDN decay ops and per-group learning rates.</td></tr>
+<tr><td>CPU and autograd hot paths</td><td><code>7763814</code>, <code>a9af0a0</code>, <code>1dea12d</code></td><td>In-place gradient fan-in, seed scaling, pooled accumulate, <code>cblas_ssyrk</code> for Muon&#39;s X·Xᵀ, tap-major conv1d sums, a tiled mirror. Measured in <code>bench/results/2026-10-08-cpu-hot-paths</code>: conv1d backward 0.08 of base, fused-CE seed one-quarter 0.17, gated-RMSNorm backward 0.25, 50304×768 accumulate 0.29 (min over 5 rounds, load 17–82; ratios between 0.9 and 1.1 are noise; each ratio is after / the ojas base build <code>86a1096</code>, interleaved A/B, not against torch).</td></tr>
+<tr><td>GPU runtime</td><td><code>0e3254f</code>, <code>2f10f3a</code>, <code>00adde8</code>, <code>9cd13e5</code>, <code>3c9c252</code></td><td>Step-throughput work across wgpu, Metal and HIP; the saved-sigmoid gate pair (backward 7% faster on Metal, 15% on wgpu, forward within 2%); GPU session budgets planned from the device memory probe; the native grouped-query budget charge measured at the Qwen3.5 shape.</td></tr>
+<tr><td>Attention</td><td><code>6a0a926</code>, <code>143e469</code>, <code>19d834a</code>, <code>86a1096</code></td><td>Saved log-sum-exp backward, landed in <code>6a0a926</code> and measured against <code>c74f3ba</code> at <code>86a1096</code> (0.76–0.81 of the old backward time on Metal and wgpu, forward within noise except grouped-query Metal at 0.89, <code>bench/results/2026-10-08-attn-lse-ab</code>); Fast flash backward forms delta from its own P; Exact SDPA goldens re-pinned; a causal SDPA backward diagnostic for Fast against Exact.</td></tr>
+<tr><td>Inference</td><td><code>7f0a9f3</code>, <code>8967457</code>, <code>420c4a1</code></td><td>Device-side greedy argmax and upload-free decode steps; decode tokens/s rows on CPU, <code>CpuGpt</code>, Metal, wgpu and torch-mps. Before that change (<code>bench/results/2026-10-08-decode-before</code>), ojas-cpu decoded at 5.09 ms/token against torch-mps at 5.88, and the Metal and wgpu lanes were slower (12.42 and 29.52 ms/token). These are n=3 rounds on a tiny model, derived as (greedy median - prefill median) / (N - 1) with N = 32; the torch-mps prefill row is flagged noisy (<code>bench/results/2026-10-08-decode-before/summary.md:25,99-106</code>). Later runs are in <code>bench/results/2026-10-10-decode-after</code> (ojas-cpu 4.17 ms/token in <code>base/</code>, which also holds the CPU hot-path commits).</td></tr>
+<tr><td>Correctness fixes</td><td><code>a5ccdc5</code>, <code>0837e43</code>, <code>7c69ea3</code></td><td>bf16 storage only for matmul-class operands under autocast; gated forwards pass <code>scale_grad</code> to the inner backend; MRoPE frequencies compared on cos and sin together.</td></tr>
+<tr><td>bf16 GEMM and Muon</td><td><code>fb98768</code></td><td>Column-panel tile walk: the largest-B cases fall to 0.50–0.77 of the old time, controls stay near 1.0 (<code>bench/results/2026-10-06-gemm-bf16</code>); bf16 Muon throughput recorded in <code>2026-10-07-muon-bf16</code> (wgpu then refused bf16 Newton-Schulz; it has run it since 2026-10-10, <code>ojas-wgpu/tests/muon.rs</code>).</td></tr>
+<tr><td>Imports</td><td><code>1fc6a03</code>, <code>ca90094</code></td><td>Research trees imported from MLSystemsLab; reference pages regenerated. Both trees were later removed from the public tree (<code>tasks/gp-imported-research-trees.md</code>).</td></tr>
+<tr><td>Docs and tasks</td><td><code>7eb09eb</code>, <code>b066122</code>, <code>cbd56ab</code>, <code>9668bfa</code>, <code>32e74b3</code>, <code>268c640</code>, <code>4be1069</code>, <code>afed9ad</code></td><td>Op coverage, dtype, checkpoint and Metal fault docs synced; task briefs formatted to the GitPulse Task Brief v1 spec and consolidated into 9 roadmap and audit tasks, then 11 more briefs added.</td></tr>
+<tr><td>Benchmark plots</td><td>(this change)</td><td><a href="bench-plots.html">bench-plots.md</a>: a chart for every folder under <code>bench/results/</code> (83 charts), drawn by <code>scripts/benchreport</code> (Go). Run <code>go run scripts/benchreport/main.go plots</code> from the repository root to regenerate them.</td></tr>
+</tbody></table></div>
+<p>Also landed after the 37 commits above: merge <code>8060846</code> brings in the <code>inference-decode-path</code> branch (<code>84ab777</code>, <code>topk_rows</code> on every backend for top-k sampling; new <code>ojas-{cpu,metal,wgpu}/tests/topk_rows.rs</code> and <code>ojas-infer/src/cache.rs</code>; <code>ojas-infer/src/kernels.rs</code> removed). That merge was concluded as another session had resolved and staged it. It was <strong>not built or tested</strong> in this session, so treat it as unverified until the workspace suites are re-run.</p>
+<hr>
+<h2 id="changes-2026-10-25-to-2026-10-27-vision-spatial--sam-31-stack-prs-1-2-3-session-ojas-78">Changes 2026-10-25 to 2026-10-27: Vision, Spatial &amp; SAM 3.1 Stack (PRs #1, #2, #3, session ojas-78) <a class="anchor" href="#changes-2026-10-25-to-2026-10-27-vision-spatial--sam-31-stack-prs-1-2-3-session-ojas-78" aria-label="Link to this section">#</a></h2>
+<p>Source: 120 commits from <code>83d7a29</code> to <code>6abdb31</code> on <code>main</code>, merging PR #1 (<code>dc21254</code>, spatial ops), PR #2 (<code>85ffe0d</code>, encoder forward ops), PR #3 (<code>c4db546</code>/<code>d2922fb</code>, general attention), and the subsequent session ojas-78 waves (build report 78, kept outside this repository).</p>
+<div class="table-wrap"><table>
+<thead><tr><th>Area</th><th>Commits</th><th>What changed</th></tr></thead>
+<tbody>
+<tr><td><strong>General attention</strong></td><td><code>982b206</code>, <code>fa5771c</code>, <code>819c015</code>, <code>e4b57f9</code>, <code>f5de4c0</code>, <code>47d3691</code>, <code>8a6c546</code>, <code>44555bc</code></td><td><code>attention_forward</code>, <code>attention_forward_saving</code>, and <code>attention_backward</code> with <code>AttentionOpts { causal, window, bias, key_lens }</code>: non-causal/bidirectional and cross-attention ($T_q \ne T_k$), broadcastable additive score bias $[B, H, T_q, T_k]$ with dedicated gradient pass, and per-batch key-length mask. CPU reference reuses row kernels. Metal acceleration routes plain D=32 and D=64 to <code>tessl encoder_attn</code>, pads shorter $Q$ for $T_q &lt; T_k \le 2.25 T_q$, uses split-K tiled kernels (<code>ojas_xattn_part_dD</code>/<code>combine</code>) for D=16 and 32 with bias (the saving form is refused with <code>CapacityExceeded</code> when the budget cannot hold their partials, the inference form runs the scalar kernel), and runs scalar <code>ojas_attn_gen_fwd</code> for causal, windowed and other head dims. Deferred faults accurately name <code>attention_forward</code>.</td></tr>
+<tr><td><strong>Spatial operators</strong></td><td><code>9d22a4f</code>, <code>76a1f07</code>, <code>b3ce6f4</code>, <code>4665a81</code>, <code>592aa4c</code>, <code>3d41ca2</code>, <code>4897d82</code>, <code>a7fd1ba</code></td><td>SAM spatial ops on CPU and Metal: <code>conv2d_forward</code> (CPU im2col+GEMM with dilation/groups/bias; Metal arbitrary stride/padding im2col+GEMM, and direct depthwise kernel <code>ojas_dwconv</code>), <code>conv_transpose2d_forward</code> (GEMM + <code>ojas_convt_nchw</code>), <code>interpolate_bilinear_forward</code> (both <code>align_corners</code> modes on <code>ojas_bilinear</code>), <code>rope_interleaved_forward</code>/<code>_backward</code> on <code>ojas_rope</code> mode 2 with <code>axial_rope_2d_tables</code>, <code>max_pool2d_forward</code> on CPU. Window partition/merge and pixel shuffle/unshuffle via planned permute.</td></tr>
+<tr><td><strong>Vision &amp; encoder ops</strong></td><td><code>dd94824</code>, <code>75880b7</code>, <code>ceb1f84</code>, <code>2086e46</code>, <code>32448ac</code>, <code>0817cf9</code>, <code>4f5d0e5</code>, <code>6a870f9</code>, <code>317d238</code>, <code>71fd64d</code>, <code>eddba6f</code></td><td>Forward ops: <code>layer_norm_forward</code> (CPU two-pass f64 sums for mean &amp; variance, Metal via tessl BERT), <code>channel_layer_norm_forward</code>, <code>gelu_erf_forward</code> (exact erf series), <code>relu_forward</code> (<code>ojas_relu_fwd</code>), <code>linear_bias_forward</code>, <code>broadcast_add_forward</code>, <code>broadcast_mul_forward</code>, <code>scale_forward</code>, <code>softmax_forward</code>. <code>group_norm_forward</code> on CPU (two-pass f64) and Metal (3-pass GPU kernel with large-mean residual correction). <code>concat</code>, <code>slice</code> (whole-input finite check), and <code>fill</code> (torch.full equivalent with U32 <code>Ids::Below</code> bound).</td></tr>
+<tr><td><strong>Planned permute</strong></td><td><code>6daa9da</code>, <code>a58410f</code>, <code>2dc0601</code>, <code>1e3e1ad</code></td><td><code>ojas-metal/src/permute.rs</code> plans row copies (<code>ojas_permute_runs</code>) for contiguous 16-float spans and 2-D transpose tiles (<code>ojas_permute_tile</code>) with fused finite checks; falls back to generic <code>ojas_permute</code>. 1-D transpose grid, refusal for plans that do not tile output.</td></tr>
+<tr><td><strong>Oracle &amp; SAM 3.1 parity</strong></td><td><code>afdaf98</code>, <code>d694d2f</code>, <code>c10dd27</code>, <code>0675f00</code>, <code>1eef067</code></td><td><code>ojas-oracle::sam_fixtures</code> gates CPU and Metal against SpikeTrack&#39;s SAM 3.1 activation fixtures and real weights (<code>sam3.1_multiplex.safetensors</code>).</td></tr>
+<tr><td><strong>Frame profiling &amp; alloc bench</strong></td><td><code>c4f53df</code>, <code>0c5678d</code>, <code>b35304c</code>, <code>f5ec7e8</code>, <code>4a9fe41</code>, <code>2229f25</code>, <code>5c98157</code>, <code>081a20e</code>, <code>6abdb31</code></td><td>SpikeTrack frame ledger filled to 156 of 167 rows at F=1, 3, 7. cbd5565 frame profile reconciled against the ledger. <code>alloc_bench.rs</code> and decision rules examining buffer pool cache ceiling (1 GiB), memory cap (1 GiB), and memory churn under contention.</td></tr>
+<tr><td><strong>C-API call table</strong></td><td><code>f79ae5e</code>, <code>50d5141</code>, <code>16adc5f</code>, <code>907d2c7</code>, <code>d2922fb</code></td><td><code>ojas-capi</code> gate pinned at 75 ops total and 71 refused after cancel.</td></tr>
+</tbody></table></div>
+<hr>
+<h2 id="changes-2026-10-28-to-2026-10-30-waves-68-softmax-collapse-encoder-backwards--pointwise-conv-commits-6abdb31-to-571dc7d">Changes 2026-10-28 to 2026-10-30: Waves 6–8, Softmax Collapse, Encoder Backwards &amp; Pointwise Conv (commits <code>6abdb31</code> to <code>571dc7d</code>) <a class="anchor" href="#changes-2026-10-28-to-2026-10-30-waves-68-softmax-collapse-encoder-backwards--pointwise-conv-commits-6abdb31-to-571dc7d" aria-label="Link to this section">#</a></h2>
+<p>Source: 152 commits from <code>6abdb31</code> to <code>571dc7d</code> on <code>main</code>, covering waves 6 through 8 of session <code>ojas-78</code>.</p>
+<div class="table-wrap"><table>
+<thead><tr><th>Area</th><th>Commits</th><th>What changed</th></tr></thead>
+<tbody>
+<tr><td><strong>Encoder &amp; vision backwards</strong></td><td><code>8ad430d</code>, <code>667c89b</code>, <code>cded7b8</code>, <code>0631e56</code></td><td>Added seven <code>Backend</code> methods with default <code>Unsupported</code>: <code>layer_norm_backward</code>, <code>channel_layer_norm_backward</code>, <code>gelu_erf_backward</code>, <code>linear_bias_backward</code>, <code>broadcast_add_backward</code>, <code>broadcast_mul_backward</code>, <code>softmax_backward</code>, plus <code>AffineGrad</code> and <code>gelu_erf_backward_exact</code>. CPU implementations use ascending f64 sums rounded once. <code>Tape</code> ops wired: <code>Tape::layer_norm</code>, <code>channel_layer_norm</code>, <code>gelu_erf</code>, <code>linear_bias</code> (skips $dW$ when weight is frozen), <code>broadcast_add</code>, <code>broadcast_mul</code>, <code>scale</code>, <code>softmax</code>. Tested against 31 PyTorch 2.15 goldens (<code>ojas-oracle/fixtures/encoder_bwd/</code>). C-API gate pinned to 90 ops, 86 refused after cancel. <code>SAM_AUTOCAST_POLICY</code> expanded to 32 ops.</td></tr>
+<tr><td><strong>Pointwise Conv2d &amp; bf16 lane</strong></td><td><code>9ffe251</code>, <code>86efb70</code>, <code>571dc7d</code></td><td>Metal <code>conv2d_forward</code> on 1x1 stride 1 pad 0 convs with one group executes directly as an NN GEMM per image without <code>ojas_im2col</code> or layout passes, saving memory and runtime (3.739 ms vs 7.592 ms in f32, 2.912 ms vs 6.136 ms in bf16-exact, over 2x speedup at <code>[1, 256, 288, 288]</code> 256 to 256 with bias). Conv2d selects the bf16 lane on bf16-exact operands via <code>Link::lane</code>.</td></tr>
+<tr><td><strong>Softmax collapse defense</strong></td><td><code>f8ef7fd</code>, <code>1af6904</code>, <code>53aae0a</code>, <code>2526b03</code>, <code>ce5f9f9</code>, <code>94ff21f</code>, <code>e93fc5c</code></td><td>Softmax collapse (narrow rule, ft-f40eeed8): when target logit is the maximum and standard $p_t - 1$ rounds to 0, all backends (CPU, Metal <code>ojas_ce_fused</code>/<code>ojas_lce_*</code>, wgpu <code>ce_*</code>/<code>lce_*</code>) take the target-excluded form using $S = \sum_{j \ne t} \exp(z_j - z_t)$, with loss $\ln(1+S)$ via <code>log1p_exact</code> in <code>ojas-core</code>. Standard rows pay no second reduction tree.</td></tr>
+<tr><td><strong>Budget-scoped readback counting</strong></td><td><code>b9f6440</code>, <code>0b0df79</code>, <code>acadba8</code>, <code>6999e94</code></td><td>The global process-wide <code>device_readbacks()</code> counter was removed in favor of <code>Budget::device_readbacks()</code>, eliminating test race conditions across threads and scoping audit counters to session budget trees. C-API tracks readbacks on session budget.</td></tr>
+<tr><td><strong>Fast fused CE exponentials</strong></td><td><code>2e15abe</code>, <code>dade47a</code></td><td>Under <code>Numerics::Fast</code>, CPU fused CE switches to Fast SIMD exponentials. Fast GEMM chain pinned per target.</td></tr>
+<tr><td><strong>TensorOps flash cross-attention</strong></td><td><code>8b88328</code>, <code>821c874</code>, <code>2b14dca</code>, <code>ac5ec37</code></td><td>Cross-attention (no key lengths) at D=32, 64, 128 or 256 on TensorOps hardware runs the flash kernel <code>ojas_attn_fwd_dD</code> in one dispatch once it launches at least <code>flash_min_groups()</code> threadgroups (56 with a bias); fewer stay on split-K (D=16, 32) or the scalar kernel. The row&#39;s measurement is D=32. 28.7× to 40.5× faster than the forced scalar kernel (<code>bench/results/2026-10-27-attention-mpp</code>).</td></tr>
+<tr><td><strong>Window partition padding</strong></td><td><code>f8549e7</code>, <code>9e469b3</code></td><td><code>window_partition</code> pads bottom/right with zeros when image dimensions are not divisible by window size; <code>window_merge</code> crops back. Supported on CPU and Metal via <code>fill</code>, <code>concat</code>, and <code>slice</code>.</td></tr>
+<tr><td><strong>Metal memory cap API</strong></td><td><code>7b6152b</code>, <code>fa1b328</code></td><td><code>MetalBackend::set_mem_cap(bytes)</code> and <code>mem_cap()</code> promoted to public documented API. <code>ResourcePlan</code> sets aside uncharged <code>mem_cap</code> bytes.</td></tr>
+<tr><td><strong>Autograd Metal G6 test</strong></td><td><code>453fc9d</code>, <code>1607235</code>, <code>0b0df79</code></td><td><code>ojas-autograd</code> added macOS-only <code>ojas-metal</code> dev-dependency and runs the G6 seeded-backward test on a real Metal GPU. Helpers unified in <code>tests/common/mod.rs</code>.</td></tr>
+</tbody></table></div>
+<hr>
+<h2 id="changes-2026-10-31-to-2026-11-01-milestones-m1m5-unified-architecture-sam-31--gemma-kernels-gitpulse-workflows--e2e-parity">Changes 2026-10-31 to 2026-11-01: Milestones M1–M5 Unified Architecture, SAM 3.1 &amp; Gemma Kernels, GitPulse Workflows &amp; E2E Parity <a class="anchor" href="#changes-2026-10-31-to-2026-11-01-milestones-m1m5-unified-architecture-sam-31--gemma-kernels-gitpulse-workflows--e2e-parity" aria-label="Link to this section">#</a></h2>
+<p>Source: All 28 features delivered across <code>ojas</code>, <code>tessl</code>, and <code>SpikeTrack</code> with unanimous Reviewer/Challenger approval and clean Forensic Integrity Audits.</p>
+<div class="table-wrap"><table>
+<thead><tr><th>Milestone</th><th>Scope</th><th>What changed</th></tr></thead>
+<tbody>
+<tr><td><strong>M1: Workflows &amp; Tooling</strong></td><td>Features 1–6</td><td>Read the GitPulse boards of <code>ojas</code>, <code>tessl</code> and <code>SpikeTrack</code>; only SpikeTrack&#39;s board was written (18 tasks imported, 1 added, 10 → 29). No ojas or tessl board task was created or changed, so this is a read, not a reconciliation, and no committed artifact records a 262-task count (<strong>unverified</strong>; 15 tasks across the three boards carry a null severity, so &#34;categorized&#34; overstates it). Shipped <code>scripts/dev_fast_check.sh</code> (137 lines, <code>91bdd6f</code>; the script&#39;s own banner targets <code>&lt; 15s</code> — <strong>no measured runtime is recorded anywhere in this repo</strong>), <code>scripts/parity_check.sh</code>, which exits non-zero when a cargo suite fails or runs zero tests, wraps the Metal suite in the hardware lock (<code>mac_heavy.sh</code>) when one is found, and under <code>OJAS_ALLOW_NO_GPU=1</code> off macOS skips Metal with exit 0 but closes with <code>INCOMPLETE, NOT A FULL PASS</code> (or <code>NOTHING RAN</code>) naming the skipped backend instead of <code>SUCCESS</code> (<code>scripts/parity_check_test.sh</code>), and developer guide <code>docs/WORKFLOWS.md</code>.</td></tr>
+<tr><td><strong>M2: Unified Memory, HAL &amp; Deduplication</strong></td><td>Features 7–12</td><td>Shipped vendor-neutral HAL (<code>ojas_core::hal</code>) traits: <code>MappedBuffer</code>, <code>HostLease</code>, <code>Timeline</code>, and typed <code>AllocError</code>. Added the zero-copy Apple Silicon UMA <em>surface</em> — <code>Payload::Mapped</code> (<code>ojas-core/src/tensor.rs:204</code>) with <code>Tensor::from_mapped</code>/<code>from_mapped_reserved</code>, which <code>tessl::SharedBuf</code> implements and which charges <code>ojas_core::Budget</code> — and, since 2026-11-02, <code>Worker::upload</code> adopts a <code>SharedBuf</code>-backed tensor without a copy through <code>SharedBuf::to_gpu_buffer()</code> (<code>ojas-metal/src/device.rs:2458-2477</code>; <code>ojas-metal/tests/adversarial_m3_zero_copy.rs</code> asserts <code>mem_after == mem_before</code>, and <code>ojas-core/tests/zero_copy_uma.rs</code> covers the surface). <strong>Still not reached from any production path</strong> (checked 2026-11-01, re-checked at the 2026-11-02 merge): outside tests nothing constructs a mapped tensor, so a model run never takes it. &#34;Integrated&#34; overstated this; see the warning in <a href="op-coverage.html"><code>op-coverage.md</code></a>. Enforced fail-closed placement invariants (<code>OjasError::Placement</code> on unleased host accessors). Wired <code>BudgetTrimHandler</code> and <code>BudgetLedger</code> for automatic freelist cache trimming and <code>OjasError::CapacityExceeded</code> pool capacity refusals across <code>tessl</code> and <code>ojas-metal</code>. Retired 3,735 lines of legacy <code>gpu.rs</code> in <code>ojas-metal</code>, and 1,595 lines of duplicate <code>json</code>, <code>npy</code>, <code>plain</code> and <code>safetensors</code> parsers in <code>tessl</code> (tessl <code>9790770</code>, which re-exports <code>ojas_io::{npy, safetensors}</code>), with <code>AdamWScalars</code> unified in <code>ojas-core</code>.</td></tr>
+<tr><td><strong>M3: SAM 3.1 Vision Kernels &amp; Flash Cross-Attention</strong></td><td>Features 13–20</td><td>Delivered fused NT BF16 GEMM with register bias/round. Implemented Metal kernels for <code>max_pool2d_backward</code> (window inverse gather, zero atomics, row-major tie-breaks, signed zeroes <code>-0.0</code>), <code>conv_transpose2d</code> forward/backward, native decoupled $T_q \times T_k$ TensorOps flash cross-attention (<code>ojas_attn_fwd_d32</code> / <code>ojas_attn_fwd_d64</code>, on $5184 \times 5200$ memory cross-attention without $O(m^2)$ pad-q zero-padding), tile-register additive logit bias <code>boxRPB</code> via buffers <code>13..18</code> (on DETR cross-attention), and double-single 46-bit ViT encoder backward. Wired autograd <code>Tape</code> ops (<code>GroupNorm</code>, <code>Bilinear</code>, <code>RopeInterleaved</code>, <code>Concat</code>, <code>Slice</code>, <code>Relu</code>). The 3.4 GB <code>visem_22_f0</code> backbone fixture is described at <code>ojas-oracle/src/sam_fixtures.rs:6</code>. The CPU run in build report 78 (kept outside this repository; the six op rows in the table, with no weights) records max abs errors and tolerances per row: axial RoPE tables 6.0e-8 against 1e-6; interleaved RoPE 9.5e-7 against 1e-5; windowed attention 8.2e-6 against 1e-4; global attention 7.0e-5 against 1e-4 (cosine 0.999999999994); erf GELU 4.8e-7 against 1e-5; derived layer-norm rows 9.5e-6 against 1e-4. The weight-bearing run in the same report (<code>0675f00</code>) records 22 of 23 rows passing and one failing row, <code>blocks.0.norm1</code> (rel 2.0e-3 against <code>LAYER_NORM_TOL</code>&#39;s 1e-3), later diagnosed as a test eps bug; its other rows have cosine at least 0.999999999994. Those are per-op report tables, not <code>bench/results</code> rows, and they are tolerance results, not bit equality. Provenance of the figures this row no longer states (a 1.77x GEMM speedup, 34.5x and 14.1x attention speedups, a 70.1x Metal speedup, &#34;100% bit-exact&#34;): <code>rg -uu</code> over <code>bench/results</code> finds no row that records any of them (checked 2026-11-12 at bfc24e5). The SpikeTrack scalar-arm rows are the only records found for these two cases: the scalar arms of the two attention cases in <code>bench/results/2026-10-27-attention-spiketrack/summary.md</code> (<code>:47</code> the 5184 x 5200 memory cross-attention, <code>:64</code> the DETR bias case, 11.10 / 12.06 ms min / median), which record no flash-kernel arm to divide them by. Later flash benches at other shapes exist (<code>bench/results/2026-11-01-sam-xattn-route</code>, <code>2026-11-02-sam-xattn-q2</code>, <code>2026-11-03-flash-fwd-specialize</code>); they were not matched to these two cases. The figures were removed, not disproved.</td></tr>
+<tr><td><strong>M4: Gemma Embedding Kernels</strong></td><td>Features 21–26</td><td>Implemented exact tanh GELU forward/backward via analytical sigmoid in <code>f64</code>, avoiding float cancellation on negative tails — which describes the <strong>CPU</strong> reference this sentence names, <code>gelu_tanh.rs</code> (<code>gelu_tanh_backward_exact</code>, <code>ojas-core/src/gelu_tanh.rs:61-69</code>, identical on <code>origin/main</code> at <code>0300578</code>, again at <code>09e5ea9</code>, and on this branch), whose derivative is formed in <code>f64</code> and rounded once. It is <strong>not</strong> true of the Metal kernels listed next, and cannot be (corrected 2026-11-01): every declaration in <code>ojas_gelu_tanh_bwd</code> is <code>const float</code>, and so is every one in <code>ojas_gelu_tanh_fwd</code> (checked on <code>origin/main</code> at <code>0300578</code> and at <code>09e5ea9</code>, on <code>28edc3d</code>, and on this branch: no <code>double</code> and no <code>half</code> in either kernel on any of them), and Metal has no <code>f64</code> at all — this repo says so itself at <code>ojas-metal/kernels/encoder_bwd.metal:6-7</code> — so a Metal kernel never evaluates in <code>f64</code> and agrees with the <code>f64</code> reference only to <code>f32</code> rounding. The <em>form</em> the device derivative takes settled while this row was being written. <code>28edc3d</code> (&#34;fix(metal): form the gelu_tanh derivative from the sigmoid, not from 1 - t^2&#34;) replaced the cancelling <code>0.5(1 + t) + 0.5x(1 - t^2)u&#39;</code> with one built from <code>e^-|u|</code>, where neither tail cancels, and it <strong>is</strong> pushed: <code>git log -S&#39;precise::exp(-fabs(u))&#39; -- ojas-metal/kernels/gemma_ops.metal</code> names it and it is an ancestor of <code>origin/main</code> (checked at <code>09e5ea9</code>, 2026-11-01). An earlier draft of this row said no pushed ref carried it — true of <code>origin/main</code> at <code>0300578</code>, false less than an hour later, which is why this cites the change and not the push state. One trap for anyone citing a sha in this repository: <code>67edfd3</code> carries the same subject line, the same author timestamp to the second and the same parent (<code>01c466a</code>) as <code>28edc3d</code>, and <strong>no ref contains it</strong>. Its kernel code is identical; the two trees differ only in the comment above the kernel, where the orphan calls the <code>precise::tanh</code> error one ulp and the commit that landed calls it two — so citing it would be citing both a dead commit and the weaker of two accounts of one measurement. Metal compute kernels <code>ojas_gelu_tanh_fwd</code>/<code>_bwd</code> and <code>ojas_segments_from_lens</code> carry hardware status word fault trapping (<code>GEMMA_ST_IN</code>/<code>OUT</code>). Non-causal sliding window attention ($|i - j| \le W$) with dual routing across $D \in \{32, 64, 256, 512\}$. Weightless per-head RMSNorm (<code>rms_qkv_norm_forward</code>), ragged sequence mean pooling (<code>seq_mean_forward</code>), and L2 normalization (<code>l2_normalize_forward</code>) with Matryoshka dimension slicing. Evaluated <strong>26 ops across 22 test cases</strong> with cosine similarity <strong>1.0000000000</strong> and max error <strong>$1.132 \times 10^{-6}$ against a $1.8 \times 10^{-6}$ bound</strong> (worst: <code>swa wide_window</code>), measured on Metal hardware via <code>gemma_golden_metal</code>, not on the CPU alone. The measurement and the bound are kept apart on purpose. The wording this replaces — &#34;max error $\le 1.79 \times 10^{-6}$ (worst: <code>gelu_tanh_bwd tails</code>)&#34; — read as a tolerance but was a measurement, and it was taken <strong>before</strong> <code>28edc3d</code> fixed that kernel, so it recorded a defect rather than a limit: <code>gelu_tanh_bwd tails</code> is now $5.96 \times 10^{-8}$, thirty times smaller, and the worst record has moved to the sliding-window case. The gate&#39;s bar stayed at $1.8 \times 10^{-6}$ and was deliberately <strong>not</strong> raised to the old figure, which would have masked a regression in the other 25 records; it is asserted per record in <code>ojas-metal/tests/adversarial_challenger_m4.rs:610-616</code>, with the cosine bar $1.0 - 10^{-9}$ at <code>:617-618</code>. The counts are asserted exactly rather than hand-written: <code>gemma_golden::MIN_CASES</code> pins the 22 cases (<code>ojas-oracle/src/gemma_golden.rs:27</code>; <code>check()</code> asserts equality, not a floor, at <code>:257-265</code>) and <code>expected_records</code> the 26 records (<code>adversarial_challenger_m4.rs:581-587</code>, the case count at <code>:588-594</code>), so a fixture that grows or loses a case fails instead of quietly disagreeing with this line. <code>28edc3d</code> did not touch the fixture — <code>ojas-oracle/fixtures/gemma_ops/golden.txt</code> was last changed by <code>5bf8548</code>. Those citations and the two counts were checked on <code>origin/main</code> (<code>09e5ea9</code>) and hold on <code>main</code> after the 2026-11-02 merge: <code>5bf8548</code> added the 22nd case and turned <code>MIN_CASES</code> from a floor of 15 into an equality of 22, and the fixture carries 22 cases. <strong>Provenance of the three figures above: measured on device by the session that wrote <code>28edc3d</code>, run twice (post-fix and again at the committed tree), and relayed here — not re-measured by the docs session that wrote this row</strong>, which could not build ojas. Everything else in this sentence was verified from committed source on <code>origin/main</code>. The counts and the <code>gemma_golden_metal</code> clause come from <code>c681f92</code>, which edited this same row on <code>origin/main</code>.</td></tr>
+<tr><td><strong>M5: E2E Verification &amp; Hardening</strong></td><td>Features 27–28</td><td>142 opaque-box E2E tests exist across Tiers 1–4 — <code>e2e_tier1_features</code> (65), <code>e2e_tier2_boundaries</code> (65), <code>e2e_tier3_combinatorial</code> (8), <code>e2e_tier4_production</code> (4), counted as <code>#[test]</code> attributes with no <code>#[ignore]</code> among them. <strong>These four suites are CPU-only</strong>: they construct <code>CpuBackend</code> and nothing else, <code>rg -uu</code> for <code>ojas_metal</code>/<code>MetalBackend</code>/<code>ojas_wgpu</code>/<code>WgpuBackend</code> over them returns zero hits, and <code>ojas-oracle/Cargo.toml</code> declares no <code>ojas-metal</code> or <code>ojas-wgpu</code> dependency, so they cannot reach a GPU backend. They are not a multi-backend or full-workspace E2E pass. 38 Tier-5 white-box adversarial tests exist (19 CPU in <code>ojas-oracle</code>, 5 Autograd, 14 Metal GPU in <code>ojas-metal/tests/adversarial_tier5_metal.rs</code> — the Metal ones do drive the GPU). All seven suites (the four E2E tiers and the three tier-5 files) pass in the logged 2026-12-05 run (the run&#39;s <code>workspace.log</code>, kept outside the repository). The Reviewer/Challenger approval is still <strong>unverified</strong>: no record of it was located in this repo.</td></tr>
+<tr><td><strong>Metal GPU <code>bf16</code> Accumulation (2026-11-02)</strong></td><td><code>ojas-metal</code></td><td>Implemented opt-in step-by-step IEEE-754 RNE <code>bf16</code> accumulation (<code>MetalBackend::with_bf16_accumulation(true)</code> / <code>set_bf16_accumulation(true)</code>) across the entire Metal GPU backend while keeping <code>f32</code> accumulation as the default: GEMM/Linear (<code>ojas_gemm_bf16_accum</code>), <code>conv2d</code> (im2col/pointwise/depthwise forward &amp; backward), <code>conv_transpose2d</code> (forward &amp; backward), <code>causal_conv1d_silu</code> (<code>ojas_conv1d_silu_{fwd,bwd_dx,bwd_dw}</code> with <code>CONV1D_BWD_ROWS = 256</code> pinned in <code>layout.rs</code>), the attention forwards (<code>causal_sdpa</code>, flash/split-K/scalar general attention, <code>cached_attention</code>, bypassing <code>tessl encoder_attn</code> when <code>bf16_accumulation</code> is on; attention backward refuses with <code>OjasError::Unsupported</code> under this mode, ft-4e2e0193), per-head sigmoid gate, norm forwards &amp; backwards (<code>rms_norm</code>, <code>layer_norm</code>, <code>channel_layer_norm</code>, <code>gated_rms_norm</code>) and the <code>group_norm</code> forward (Metal has no <code>group_norm</code> backward; the trait default refuses it), <code>softmax_forward</code>/<code>_backward</code>, <code>cross_entropy_mean</code>, <code>linear_cross_entropy_mean</code>, <code>seq_mean_forward</code>, <code>l2_normalize_forward</code>/<code>_backward</code>, <code>max_pool2d_backward</code>, <code>interpolate_bilinear_forward</code>, <code>embedding_backward</code>, broadcast/bias/residual/value-residual/GDN-decay reductions &amp; sums, <code>accumulate_grad</code>, and <code>muon_ns5_step</code>. Tested by <code>ojas-metal/tests/bf16_accumulation.rs</code> and the <code>ojas-metal</code> unit tests.</td></tr>
+</tbody></table></div>
+<hr>
+<h2 id="changes-2026-11-02-to-2026-11-16-reported-from-git-history-and-a-read-of-the-code-suites-not-re-run">Changes 2026-11-02 to 2026-11-16 (reported from git history and a read of the code; suites not re-run) <a class="anchor" href="#changes-2026-11-02-to-2026-11-16-reported-from-git-history-and-a-read-of-the-code-suites-not-re-run" aria-label="Link to this section">#</a></h2>
+<p>Source: <code>git log --since=2026-11-02</code> on <code>main</code> (merge subjects up to <code>b7ecc97</code>, 2026-11-13) and the code at the 2026-11-16 working tree. No test suite was run for this entry, so it carries no test counts; the counts under Current test counts were re-recorded later, on 2026-12-05. Rows are taken from merge and commit subjects, except the <code>ojas-qwen35</code>, <code>ojas-cluster</code>, quantised-base (<code>Rec::LinearQ</code>), <code>OjasError</code> and <code>rust-version</code> facts, which were also read in the code at the 2026-11-16 working tree (not built or run).</p>
+<div class="table-wrap"><table>
+<thead><tr><th>Area</th><th>Commits</th><th>What changed</th></tr></thead>
+<tbody>
+<tr><td>Qwen3.5 training route</td><td><code>f678ba7</code> (2026-10-31, in effect on <code>main</code> since)</td><td><code>ojas-qwen35</code> has no training step: <code>Qwen35Step</code>, its gradient bank and its host AdamW were retired (decision D5, <code>ojas-qwen35/src/lib.rs:1-12</code>). The crate keeps the config reader, tensor names, optimizer groups and the state-directory format. Qwen3.5 trains through <code>ojas_model::qwen35::TapeStepProvider</code> on CPU and Metal. The <code>StepProvider</code> contract is defined in <code>ojas-core/src/step.rs</code> and re-exported as <code>ojas_train::lappi::step</code>.</td></tr>
+<tr><td>New crate</td><td><code>d35d9ee</code> (2026-11-10)</td><td><code>ojas-cluster</code> (e-means and Lloyd&#39;s k-means; optional tessl dependency) is a workspace member (<code>Cargo.toml</code>).</td></tr>
+<tr><td>Quantised base weights</td><td><code>c5db67d</code>, <code>149d1e6</code></td><td>MLX-exact affine q8/q4 host quantiser, <code>Backend::dequant_affine_bf16</code>, and a resident q8 base in the <code>Tape</code> (<code>Rec::LinearQ</code>).</td></tr>
+<tr><td>Training semantics</td><td><code>f82e65a</code></td><td>Token-weighted micro-batches, warmup 0, infinite clip, torch lerp coefficient, skip cap and resume scan (ft-9c13f472).</td></tr>
+<tr><td>Hardening</td><td><code>e0ba8aa</code>, <code>dbe66b7</code>, <code>171b1fb</code>, <code>04443ae</code></td><td>Typed Metal <code>WaitTimeout</code> (held and retryable) and <code>OjasError</code> <code>non_exhaustive</code>; per-read wgpu fault hold slots; mapped <code>to_host</code> is a fenced snapshot and Metal refuses a partial mapped upload; <code>ojas-io</code> <code>IoError</code> keeps the <code>std::io::Error</code> kind and source.</td></tr>
+<tr><td>Toolchain</td><td><code>f7e0810</code> (2026-11-13)</td><td>The workspace <code>rust-version</code> is 1.100 (<code>Cargo.toml</code>, owner override of 2026-11-12).</td></tr>
+</tbody></table></div>
+<h3 id="runs-on-2026-11-16-working-tree-not-a-commit">Runs on 2026-11-16 (working tree, not a commit) <a class="anchor" href="#runs-on-2026-11-16-working-tree-not-a-commit" aria-label="Link to this section">#</a></h3>
+<p>Run for the Go 1.27 bump (<code>go/go.mod</code>) and the documentation pass of 2026-11-16, on <code>b7ecc97</code> plus uncommitted changes. Those changes include owner work in progress in <code>ojas-core/src/step.rs</code>, <code>ojas-model</code>, <code>ojas-qwen35/tests</code> and <code>ojas-train</code>, so these runs describe that tree, not a commit. Every cargo and GPU step ran under <code>mac_heavy.sh</code> on the Apple M5 Pro with Go 1.27.4 and the stable Rust toolchain. The logs were not kept: <code>backups/docs-verify-tools/logs/</code> is empty, and the gitignored <code>backups/docs-verify-tools/results.txt</code> records only each step&#39;s exit status (0 for every row below), so the table gives no counts. These runs are not part of <code>docs/data/test-runs.json</code>, which is recorded whole from one run (see Current test counts).</p>
+<div class="table-wrap"><table>
+<thead><tr><th>Command</th><th>Result</th></tr></thead>
+<tbody>
+<tr><td><code>cargo build -p ojas-gusset-engine</code></td><td>built</td></tr>
+<tr><td><code>go test -a -tags gusset_pkgconfig -count=1 -timeout 20m ./...</code> (in <code>go/</code>, Go 1.27.4)</td><td><code>ok</code></td></tr>
+<tr><td><code>cargo clippy --workspace --all-targets -- -D warnings</code></td><td>clean</td></tr>
+<tr><td><code>cargo test -p ojas-train --release --no-fail-fast -- --test-threads=1</code></td><td>passed (counts not kept)</td></tr>
+<tr><td><code>cargo test -p ojas-cluster --release --no-fail-fast -- --test-threads=1</code></td><td>passed (counts not kept)</td></tr>
+</tbody></table></div>
+<hr>
+<h2 id="current-test-counts">Current test counts <a class="anchor" href="#current-test-counts" aria-label="Link to this section">#</a></h2>
+<p>Recorded 2026-12-05 at <code>fe32eb8</code> (tessl <code>b947d31</code>, gusset <code>4bf426a</code>), all in one run: the workspace suite, every workspace member on its own, and the Go suite. The logs are kept outside the repository; the script that ran them is <code>scripts/rerecord.sh</code> and the one that turned them into <code>docs/data/test-runs.json</code> is <code>scripts/mkruns.sh</code>. The script refused to start with a modified tracked file in ojas, tessl or gusset, and checked that no tree moved while it ran; no log has an <code>OJAS-SKIP:</code> line. The workspace run counts 23 more passes than the per-crate runs summed: <code>ojas-simd</code>&#39;s three Accelerate suites (<code>accelerate.rs</code>, <code>vdsp.rs</code>, <code>vforce.rs</code>) run in the workspace build, where another member turns on its <code>accelerate</code> feature, and run nothing when the crate is tested alone. This record replaces the 2026-11-30 one (<code>87b3b2b</code>), taken before the tree was cut for publication; that one replaced the 2026-11-01 record (<code>51825fd</code>), whose counts had no surviving run log or captured output.</p>
+<p>The latest full workspace run: 4353 passed, 0 failed, 99 ignored, 447 suites (<code>cargo test --workspace --release --no-fail-fast -- --test-threads=1</code> at <code>fe32eb8</code>, 2026-12-05, Apple M5 Pro, macOS 27.2.1, Metal and wgpu on the real GPU, no OJAS-SKIP lines).</p>
+<p>Per-crate counts are from the run of 2026-12-05 (4330 passed across the crates, <code>cargo test -p &lt;crate&gt; --release --no-fail-fast -- --test-threads=1</code>); Go: 55 passed (<code>go test -a -tags gusset_pkgconfig -count=1 -timeout 20m -v ./...</code>):</p>
+<ul>
+<li><code>ojas-core</code>: 356 passed, 6 ignored
+</li>
+<li><code>ojas-test-support</code>: 115 passed
+</li>
+<li><code>ojas-cpu</code>: 634 passed, 19 ignored
+</li>
+<li><code>ojas-simd</code>: 61 passed
+</li>
+<li><code>ojas-autograd</code>: 228 passed, 1 ignored
+</li>
+<li><code>ojas-kernels</code>: 18 passed
+</li>
+<li><code>ojas-wgpu</code>: 351 passed, 7 ignored
+</li>
+<li><code>ojas-device</code>: 86 passed
+</li>
+<li><code>ojas-oracle</code>: 258 passed, 14 ignored
+</li>
+<li><code>ojas-io</code>: 231 passed
+</li>
+<li><code>ojas-data</code>: 92 passed, 4 ignored
+</li>
+<li><code>ojas-metal</code>: 855 passed, 24 ignored
+</li>
+<li><code>ojas-model</code>: 595 passed, 8 ignored
+</li>
+<li><code>ojas-train</code>: 155 passed, 4 ignored
+</li>
+<li><code>ojas-infer</code>: 58 passed
+</li>
+<li><code>ojas-hip</code>: 13 passed (feature off)
+</li>
+<li><code>ojas-capi</code>: 127 passed, 1 ignored
+</li>
+<li><code>ojas-gusset-engine</code>: 2 passed
+</li>
+<li><code>ojas-qwen35</code>: 61 passed, 11 ignored
+</li>
+<li><code>ojas-cluster</code>: 34 passed
+</li>
+</ul>
+<p>These numbers are generated from <a href="https://github.com/bharathvbcr/ojas/blob/main/docs/data/test-runs.json" rel="noopener"><code>docs/data/test-runs.json</code></a> by <code>go run scripts/sitegen/main.go</code>; edit that file after a run, not this page. Earlier runs, with their per-crate tables and what changed in each, are in <a href="status-archive-2026-10-05.html">status-archive-2026-10-05.md</a>.</p>
+<hr>
+<h2 id="in-process-go-client-test-suite">In-Process Go Client Test Suite <a class="anchor" href="#in-process-go-client-test-suite" aria-label="Link to this section">#</a></h2>
+<p><strong>Verified.</strong> <code>cargo build -p ojas-gusset-engine</code> then:</p>
+<div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>cd go &amp;&amp; PKG_CONFIG_PATH=&#34;$PWD&#34; go test -a -tags gusset_pkgconfig -count=1 -timeout 15m ./...</code></pre></div>
+<p>Exited 0 with <strong>55 tests passed</strong> in the run of 2026-12-05.</p>
+<aside class="alert alert-caution"><p class="alert-title">Caution</p><p>The <code>-a</code> flag is required because Go&#39;s build cache does not track changes to external archives like <code>libgusset.a</code>. <code>go/gusset.pc</code> links Apple frameworks (<code>-framework Accelerate</code>, <code>-framework Metal</code>); on Linux machines point <code>PKG_CONFIG_PATH</code> to <code>go/linux</code>.</p>
+</aside>
+<hr>
+<h2 id="component-implementation-status">Component Implementation Status <a class="anchor" href="#component-implementation-status" aria-label="Link to this section">#</a></h2>
+<figure class="diagram"><pre class="mermaid">flowchart LR
+    subgraph Backends[&#34;Hardware Compute Backends&#34;]
+        direction TB
+        b1[&#34;ojas-cpu CpuBackend (Exact, or Fast with Accelerate)&#34;]
+        b2[&#34;ojas-metal MetalBackend (118 of 120 Backend methods on 2026-11-30, device-resident, Fast f32 + opt-in bf16 accumulation)&#34;]
+        b3[&#34;ojas-wgpu WgpuBackend (device-resident WGSL, Fast)&#34;]
+    end
+
+    subgraph Host[&#34;Host-Side Subsystems&#34;]
+        direction TB
+        h1[&#34;ojas-core (Tensor host &amp; device, Budget, Numerics)&#34;]
+        h2[&#34;ojas-autograd Tape (Reverse-mode AD, device tape)&#34;]
+        h3[&#34;ojas-infer (KV cache, greedy decode; CpuGpt on the CPU, DeviceDecoder on any Backend)&#34;]
+        h4[&#34;ojas-capi + go/ (In-process Go &amp; C-ABI bridge)&#34;]
+        h5[&#34;ojas-io, ojas-data, ojas-oracle&#34;]
+        h6[&#34;ojas-model, ojas-train (StepProvider contract lives in ojas-core), ojas-qwen35 (config, names, groups, state; no step), ojas-cluster&#34;]
+    end
+
+    subgraph Probes[&#34;HIP and Device Probes&#34;]
+        direction TB
+        p2[&#34;ojas-hip (copy probe, feature hip)&#34;]
+        p3[&#34;ojas-device (kinds, system profile, ResourcePlan, bandwidth)&#34;]
+    end
+
+    Host --&gt; Backends</pre></figure>
+<hr>
+<h2 id="defect-countermeasures--hardening-invariants">Defect Countermeasures &amp; Hardening Invariants <a class="anchor" href="#defect-countermeasures--hardening-invariants" aria-label="Link to this section">#</a></h2>
+<figure class="diagram"><pre class="mermaid">flowchart TD
+    subgraph InvariantChecks[&#34;Defensive Hardening Guarantees&#34;]
+        C2[&#34;AdamW step counter overflow: next_step checked_add refuses u64::MAX&#34;]
+        C3[&#34;All-ignored cross-entropy: Zero valid targets returns Err(NonFinite)&#34;]
+        C4[&#34;AdamW non-finite store: Aborts before touching moment buffers&#34;]
+        C5[&#34;Head dim limit: Metal causal forward &gt; 512; Metal backward, cached and general kernels and wgpu &gt; 256 produce UnsupportedHeadDim&#34;]
+        C6[&#34;Safetensors parser: Capped 100MB header, max depth 64, no overlaps&#34;]
+    end</pre></figure>
+<ul>
+<li><strong>AdamW step counter overflow (verified):</strong> <code>next_step</code> uses <code>checked_add</code> and refuses <code>u64::MAX</code>; verified by <code>step_counter_refuses_wrap</code> (<code>ojas-core/src/backend.rs</code>).
+</li>
+<li><strong>All-ignored cross entropy (verified):</strong> Mean loss over zero valid targets returns <code>OjasError::NonFinite</code>; verified by <code>all_ignored_cross_entropy_is_nonfinite_not_a_zero_loss</code> (<code>ojas-cpu/tests/redteam.rs</code>).
+</li>
+<li><strong>AdamW non-finite store protection (verified):</strong> Non-finite updates are rejected before moments change; verified by <code>adamw_refuses_a_nonfinite_f32_store_without_touching_moments</code> (<code>ojas-cpu/tests/redteam.rs</code>).
+</li>
+</ul>
+      </article>
+      <p class="ref-source">Rendered from <a href="https://github.com/bharathvbcr/ojas/blob/main/docs/status.md" rel="noopener"><code>docs/status.md</code></a>. If this page and the repository disagree, the repository wins.</p>
+      <nav class="ref-pager" aria-label="Previous and next">
+        <a href="pytorch-parity-plan.html" rel="prev"><span>Previous</span>PyTorch parity plan</a>
+        <a href="status-archive-2026-10-05.html" rel="next" class="next"><span>Next</span>ojas Status Archive: test runs through 2026-10-05</a>
+      </nav>
+    </main>
+    <nav class="ref-toc" aria-label="On this page"><p>On this page</p><ol>
+<li><a href="#changes-2026-10-06-to-2026-10-08-reported-from-git-history-suites-not-re-run">Changes 2026-10-06 to 2026-10-08 (reported from git history; suites not re-run)</a></li>
+<li><a href="#changes-2026-10-25-to-2026-10-27-vision-spatial--sam-31-stack-prs-1-2-3-session-ojas-78">Changes 2026-10-25 to 2026-10-27: Vision, Spatial &amp; SAM 3.1 Stack (PRs #1, #2, #3, session ojas-78)</a></li>
+<li><a href="#changes-2026-10-28-to-2026-10-30-waves-68-softmax-collapse-encoder-backwards--pointwise-conv-commits-6abdb31-to-571dc7d">Changes 2026-10-28 to 2026-10-30: Waves 6–8, Softmax Collapse, Encoder Backwards &amp; Pointwise Conv (commits 6abdb31 to 571dc7d)</a></li>
+<li><a href="#changes-2026-10-31-to-2026-11-01-milestones-m1m5-unified-architecture-sam-31--gemma-kernels-gitpulse-workflows--e2e-parity">Changes 2026-10-31 to 2026-11-01: Milestones M1–M5 Unified Architecture, SAM 3.1 &amp; Gemma Kernels, GitPulse Workflows &amp; E2E Parity</a></li>
+<li><a href="#changes-2026-11-02-to-2026-11-16-reported-from-git-history-and-a-read-of-the-code-suites-not-re-run">Changes 2026-11-02 to 2026-11-16 (reported from git history and a read of the code; suites not re-run)</a></li>
+<li class="sub"><a href="#runs-on-2026-11-16-working-tree-not-a-commit">Runs on 2026-11-16 (working tree, not a commit)</a></li>
+<li><a href="#current-test-counts">Current test counts</a></li>
+<li><a href="#in-process-go-client-test-suite">In-Process Go Client Test Suite</a></li>
+<li><a href="#component-implementation-status">Component Implementation Status</a></li>
+<li><a href="#defect-countermeasures--hardening-invariants">Defect Countermeasures &amp; Hardening Invariants</a></li>
+</ol></nav>
+  </div>
+  <footer class="border-t border-white/10 bg-black py-8 mt-16 text-slate-500 text-xs">
+    <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex flex-col sm:flex-row items-center justify-between gap-3">
+      <span class="font-mono">ojas · dual licensed MIT OR Apache-2.0</span>
+      <span>Pages are rendered from the repository's markdown; <a class="underline hover:text-white" href="https://github.com/bharathvbcr/ojas/tree/main/docs" rel="noopener">the markdown is the source</a>.</span>
+    </div>
+  </footer>
+  <script src="../assets/reference.js"></script>
+</body>
+</html>

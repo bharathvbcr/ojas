@@ -1,0 +1,627 @@
+//! One op vocabulary, two executors (`docs/framework-design.md` §2).
+//!
+//! [`Graph`] has one method per op the nanolab block and the Qwen3.5 hybrid
+//! layers ([`crate::qwen35`]) use. `Tape<B>`
+//! records each op for training (`V = Var`); [`Eval`] runs it eagerly with
+//! no record (`V = Tensor`). Both call the same [`Backend`] method for every
+//! op, so under `Numerics::Exact` their forward values are equal bit for bit.
+
+use ojas_autograd::{Tape, Var};
+use ojas_core::{Backend, BackendId, CeChunk, CeGrads, GdnInputs, OjasError, PlacedAffine, Tensor};
+
+use crate::spec::ModelSpec;
+
+/// The ops the nanolab block, the Qwen3.5 hybrid layers and their heads
+/// need.
+///
+/// Host tensors passed by reference (`ids`, `cos`, `sin`, `targets`, a KV
+/// cache) are made resident on the executor's backend; a tensor already
+/// there is shared, not copied.
+pub trait Graph {
+    /// A value in this graph: a tape variable or a tensor.
+    type V: Clone;
+
+    /// The backend every op runs on.
+    fn backend_id(&self) -> BackendId;
+
+    /// Refuse a spec this executor cannot run. A tape calls
+    /// [`ModelSpec::validate_for_training`] and [`Eval`] calls
+    /// [`ModelSpec::validate`]; both accept grouped-query attention.
+    fn check_spec(&self, spec: &ModelSpec) -> Result<(), OjasError>;
+
+    /// Bring a parameter into the graph. On a tape it is a leaf whose
+    /// gradient [`Tape::take_grad`] returns.
+    fn param(&mut self, value: &Tensor) -> Result<Self::V, OjasError>;
+
+    /// Bring a constant or frozen parameter into the graph. On a tape it is
+    /// a frozen leaf ([`Tape::frozen_leaf`]): no gradient is kept for it and
+    /// a linear over it skips the weight gradient. On [`Eval`] it is
+    /// [`Graph::param`].
+    fn frozen(&mut self, value: &Tensor) -> Result<Self::V, OjasError>;
+
+    /// The tensor behind `v`.
+    fn tensor<'a>(&'a self, v: &'a Self::V) -> Result<&'a Tensor, OjasError>;
+
+    fn embedding(&mut self, table: &Self::V, ids: &Tensor) -> Result<Self::V, OjasError>;
+    fn linear(&mut self, x: &Self::V, w: &Self::V) -> Result<Self::V, OjasError>;
+    /// `x @ W^T` over the frozen, resident affine-quantised weight `q` (never held dense): the
+    /// dequantisation to a bf16 `[out, in]` transient and the same `linear_forward` a frozen
+    /// dense [`Graph::linear`] runs. On a tape it is [`Tape::linear_q`], which dequantises again
+    /// in the backward. `q` must be placed on this executor's backend
+    /// ([`OjasError::Placement`] otherwise) and `x` must end in `q.cols()`
+    /// ([`OjasError::Shape`]).
+    fn linear_q(&mut self, x: &Self::V, q: &PlacedAffine) -> Result<Self::V, OjasError>;
+    fn rms_norm(&mut self, x: &Self::V, w: &Self::V, eps: f32) -> Result<Self::V, OjasError>;
+    fn rope(&mut self, x: &Self::V, cos: &Tensor, sin: &Tensor) -> Result<Self::V, OjasError>;
+    fn permute(&mut self, x: &Self::V, dims: &[usize]) -> Result<Self::V, OjasError>;
+    /// Causal SDPA. Query is head-major `[B, H, T, D]`; key and value are
+    /// `[B, Hkv, T, D]`, with `H` a positive multiple of `Hkv`. With a
+    /// `window`, query `t` attends to keys `t - window < j <= t`
+    /// ([`ojas_core::BackendModule::causal_sdpa_forward`]).
+    fn sdpa(
+        &mut self,
+        q: &Self::V,
+        k: &Self::V,
+        v: &Self::V,
+        window: Option<usize>,
+    ) -> Result<Self::V, OjasError>;
+    /// [`ojas_core::BackendModule::cached_attention_forward`]: `q` `[B, Tq, H, D]` against
+    /// the `kv_len` positions written to a `[B, Tcap, Hkv, D]` ring cache,
+    /// under the same `window` as [`Graph::sdpa`]. Decode uses this path.
+    /// Full-sequence training uses [`Graph::sdpa`].
+    fn cached_attn(
+        &mut self,
+        q: &Self::V,
+        k_cache: &Self::V,
+        v_cache: &Self::V,
+        kv_len: usize,
+        window: Option<usize>,
+    ) -> Result<Self::V, OjasError>;
+    /// Per-head sigmoid gate of `x` applied to `attn`.
+    fn gate(
+        &mut self,
+        x: &Self::V,
+        w: &Self::V,
+        b: &Self::V,
+        attn: &Self::V,
+    ) -> Result<Self::V, OjasError>;
+    /// Value residual `(1 - s) v + s v0`, `s = sigmoid(lambda)`.
+    fn vres(&mut self, v: &Self::V, v0: &Self::V, lambda: &Self::V) -> Result<Self::V, OjasError>;
+    fn silu(&mut self, x: &Self::V) -> Result<Self::V, OjasError>;
+    fn sigmoid(&mut self, x: &Self::V) -> Result<Self::V, OjasError>;
+    /// Elementwise `tanh` ([`ojas_core::BackendFloat::tanh_forward`]).
+    fn tanh(&mut self, x: &Self::V) -> Result<Self::V, OjasError>;
+    /// The sum of `x` over `axis`, removing it
+    /// ([`ojas_core::BackendFloat::reduce_sum`]).
+    fn reduce_sum(&mut self, x: &Self::V, axis: usize) -> Result<Self::V, OjasError>;
+    /// The mean of `x` over `axis`, removing it
+    /// ([`ojas_core::BackendFloat::reduce_mean`]).
+    fn reduce_mean(&mut self, x: &Self::V, axis: usize) -> Result<Self::V, OjasError>;
+    /// Average pooling of `x` `[N, C, H, W]`
+    /// ([`ojas_core::BackendModule::avg_pool2d_forward`]); global average
+    /// pooling is `kernel = stride = [H, W]`.
+    fn avg_pool2d(
+        &mut self,
+        x: &Self::V,
+        kernel: [usize; 2],
+        stride: [usize; 2],
+    ) -> Result<Self::V, OjasError>;
+    /// BatchNorm2d in inference mode
+    /// ([`ojas_core::BackendModule::batch_norm_forward`] with `training =
+    /// false`): `running_mean` and `running_var` `[C]` are constants, nothing
+    /// updates and no gradient flows to them. Training-mode BatchNorm2d
+    /// returns updated running statistics and is [`Tape::batch_norm2d`] only.
+    fn batch_norm2d_eval(
+        &mut self,
+        x: &Self::V,
+        w: &Self::V,
+        b: &Self::V,
+        running_mean: &Tensor,
+        running_var: &Tensor,
+        eps: f32,
+    ) -> Result<Self::V, OjasError>;
+    /// [`ojas_core::BackendModule::gdn_log_decay_forward`]: `a` `[..., H]`, `a_log` and
+    /// `dt_bias` `[H]`.
+    fn gdn_log_decay(
+        &mut self,
+        a: &Self::V,
+        a_log: &Self::V,
+        dt_bias: &Self::V,
+    ) -> Result<Self::V, OjasError>;
+    /// [`ojas_core::BackendModule::causal_conv1d_silu_forward`]: `x` `[B, T, C]`, `w` `[C, K]`.
+    fn conv1d_silu(&mut self, x: &Self::V, w: &Self::V) -> Result<Self::V, OjasError>;
+    /// The gated delta rule from a zero state
+    /// ([`ojas_core::BackendModule::chunked_gdn_forward`]): `q`, `k` `[B, T, H, Dk]`, `v`
+    /// `[B, T, H, Dv]`, `g` and `beta` `[B, T, H]`. Returns `[B, T, H, Dv]`.
+    fn gdn(
+        &mut self,
+        q: &Self::V,
+        k: &Self::V,
+        v: &Self::V,
+        g: &Self::V,
+        beta: &Self::V,
+    ) -> Result<Self::V, OjasError>;
+    /// [`ojas_core::BackendModule::gated_rms_norm_forward`].
+    fn gated_rms_norm(
+        &mut self,
+        x: &Self::V,
+        z: &Self::V,
+        w: &Self::V,
+        eps: f32,
+    ) -> Result<Self::V, OjasError>;
+    /// [`ojas_core::BackendModule::rope_partial_forward`]: `x` `[B, T, H, D]`, `cos` and `sin`
+    /// `[T, R]`.
+    fn rope_partial(
+        &mut self,
+        x: &Self::V,
+        cos: &Tensor,
+        sin: &Tensor,
+    ) -> Result<Self::V, OjasError>;
+    fn mul(&mut self, a: &Self::V, b: &Self::V) -> Result<Self::V, OjasError>;
+    fn add(&mut self, x: &Self::V, y: &Self::V) -> Result<Self::V, OjasError>;
+    /// The same contiguous values under another shape. No bytes move.
+    fn reshape(&mut self, x: &Self::V, shape: &[usize]) -> Result<Self::V, OjasError>;
+    /// Mean cross-entropy of `x @ w^T` through the backend's fused
+    /// [`ojas_core::BackendModule::linear_cross_entropy_mean`]. `x` is `[N, d]`, `w` is
+    /// `[V, d]`, `targets` is `[N]` `U32`. Returns a rank-0 loss.
+    fn lin_ce(
+        &mut self,
+        x: &Self::V,
+        w: &Self::V,
+        targets: &Tensor,
+        ignore: Option<u32>,
+        chunk: CeChunk,
+    ) -> Result<Self::V, OjasError>;
+    /// Run `body` as one activation-checkpointed segment and return its
+    /// outputs. A tape keeps only those outputs and recomputes the rest of
+    /// the segment in the backward ([`Tape::checkpoint`]); use the returned
+    /// values, not the ones `body` made. [`Eval`] keeps nothing anyway and
+    /// runs `body` as it is.
+    fn checkpoint<F>(&mut self, body: F) -> Result<Vec<Self::V>, OjasError>
+    where
+        Self: Sized,
+        F: FnOnce(&mut Self) -> Result<Vec<Self::V>, OjasError>;
+}
+
+impl<B: Backend> Graph for Tape<B> {
+    type V = Var;
+
+    fn backend_id(&self) -> BackendId {
+        self.backend().id()
+    }
+
+    fn check_spec(&self, spec: &ModelSpec) -> Result<(), OjasError> {
+        spec.validate_for_training()
+    }
+
+    fn param(&mut self, value: &Tensor) -> Result<Var, OjasError> {
+        self.leaf(value.clone())
+    }
+
+    fn frozen(&mut self, value: &Tensor) -> Result<Var, OjasError> {
+        self.frozen_leaf(value.clone())
+    }
+
+    fn tensor<'a>(&'a self, v: &'a Var) -> Result<&'a Tensor, OjasError> {
+        self.value(*v)
+    }
+
+    fn embedding(&mut self, table: &Var, ids: &Tensor) -> Result<Var, OjasError> {
+        Tape::embedding(self, *table, ids.clone())
+    }
+
+    fn linear(&mut self, x: &Var, w: &Var) -> Result<Var, OjasError> {
+        Tape::linear(self, *x, *w)
+    }
+
+    fn linear_q(&mut self, x: &Var, q: &PlacedAffine) -> Result<Var, OjasError> {
+        Tape::linear_q(self, *x, q)
+    }
+
+    fn rms_norm(&mut self, x: &Var, w: &Var, eps: f32) -> Result<Var, OjasError> {
+        Tape::rms_norm(self, *x, *w, eps)
+    }
+
+    fn rope(&mut self, x: &Var, cos: &Tensor, sin: &Tensor) -> Result<Var, OjasError> {
+        Tape::rope(self, *x, cos.clone(), sin.clone())
+    }
+
+    fn permute(&mut self, x: &Var, dims: &[usize]) -> Result<Var, OjasError> {
+        Tape::permute(self, *x, dims)
+    }
+
+    fn sdpa(&mut self, q: &Var, k: &Var, v: &Var, window: Option<usize>) -> Result<Var, OjasError> {
+        Tape::causal_sdpa(self, *q, *k, *v, window)
+    }
+
+    /// Refused: cached attention is an inference op with no backward, and
+    /// the tape records training graphs only. The decode path runs on
+    /// [`Eval`].
+    fn cached_attn(
+        &mut self,
+        _q: &Var,
+        _k_cache: &Var,
+        _v_cache: &Var,
+        _kv_len: usize,
+        _window: Option<usize>,
+    ) -> Result<Var, OjasError> {
+        Err(OjasError::Unsupported {
+            op: "Graph::cached_attn",
+            detail: "cached attention has no backward; record decode on Eval, not a Tape"
+                .to_string(),
+        })
+    }
+
+    fn gate(&mut self, x: &Var, w: &Var, b: &Var, attn: &Var) -> Result<Var, OjasError> {
+        Tape::per_head_gate(self, *x, *w, *b, *attn)
+    }
+
+    fn vres(&mut self, v: &Var, v0: &Var, lambda: &Var) -> Result<Var, OjasError> {
+        Tape::value_residual(self, *v, *v0, *lambda)
+    }
+
+    fn silu(&mut self, x: &Var) -> Result<Var, OjasError> {
+        Tape::silu(self, *x)
+    }
+
+    fn sigmoid(&mut self, x: &Var) -> Result<Var, OjasError> {
+        Tape::sigmoid(self, *x)
+    }
+
+    fn tanh(&mut self, x: &Var) -> Result<Var, OjasError> {
+        Tape::tanh(self, *x)
+    }
+
+    fn reduce_sum(&mut self, x: &Var, axis: usize) -> Result<Var, OjasError> {
+        Tape::reduce_sum(self, *x, axis)
+    }
+
+    fn reduce_mean(&mut self, x: &Var, axis: usize) -> Result<Var, OjasError> {
+        Tape::reduce_mean(self, *x, axis)
+    }
+
+    fn avg_pool2d(
+        &mut self,
+        x: &Var,
+        kernel: [usize; 2],
+        stride: [usize; 2],
+    ) -> Result<Var, OjasError> {
+        Tape::avg_pool2d(self, *x, kernel, stride)
+    }
+
+    fn batch_norm2d_eval(
+        &mut self,
+        x: &Var,
+        w: &Var,
+        b: &Var,
+        running_mean: &Tensor,
+        running_var: &Tensor,
+        eps: f32,
+    ) -> Result<Var, OjasError> {
+        Tape::batch_norm2d(self, *x, *w, *b, running_mean, running_var, false, 0.0, eps)
+            .map(|(y, _)| y)
+    }
+
+    fn gdn_log_decay(&mut self, a: &Var, a_log: &Var, dt_bias: &Var) -> Result<Var, OjasError> {
+        Tape::gdn_log_decay(self, *a, *a_log, *dt_bias)
+    }
+
+    fn conv1d_silu(&mut self, x: &Var, w: &Var) -> Result<Var, OjasError> {
+        Tape::causal_conv1d_silu(self, *x, *w)
+    }
+
+    fn gdn(&mut self, q: &Var, k: &Var, v: &Var, g: &Var, beta: &Var) -> Result<Var, OjasError> {
+        Tape::chunked_gdn(self, *q, *k, *v, *g, *beta)
+    }
+
+    fn gated_rms_norm(&mut self, x: &Var, z: &Var, w: &Var, eps: f32) -> Result<Var, OjasError> {
+        Tape::gated_rms_norm(self, *x, *z, *w, eps)
+    }
+
+    fn rope_partial(&mut self, x: &Var, cos: &Tensor, sin: &Tensor) -> Result<Var, OjasError> {
+        Tape::rope_partial(self, *x, cos.clone(), sin.clone())
+    }
+
+    fn mul(&mut self, a: &Var, b: &Var) -> Result<Var, OjasError> {
+        Tape::mul(self, *a, *b)
+    }
+
+    fn add(&mut self, x: &Var, y: &Var) -> Result<Var, OjasError> {
+        Tape::add(self, *x, *y)
+    }
+
+    fn reshape(&mut self, x: &Var, shape: &[usize]) -> Result<Var, OjasError> {
+        Tape::reshape(self, *x, shape)
+    }
+
+    fn lin_ce(
+        &mut self,
+        x: &Var,
+        w: &Var,
+        targets: &Tensor,
+        ignore: Option<u32>,
+        chunk: CeChunk,
+    ) -> Result<Var, OjasError> {
+        Tape::linear_cross_entropy(self, *x, *w, targets.clone(), ignore, chunk)
+    }
+
+    fn checkpoint<F>(&mut self, body: F) -> Result<Vec<Var>, OjasError>
+    where
+        F: FnOnce(&mut Self) -> Result<Vec<Var>, OjasError>,
+    {
+        Tape::checkpoint(self, body)
+    }
+}
+
+/// Eager executor: each op runs on `B` at once and nothing is recorded.
+pub struct Eval<B: Backend> {
+    backend: B,
+}
+
+impl<B: Backend> Eval<B> {
+    pub fn new(backend: B) -> Self {
+        Self { backend }
+    }
+
+    pub fn backend(&self) -> &B {
+        &self.backend
+    }
+
+    /// A host tensor uploaded to the backend, or a resident one shared.
+    /// The CPU path keeps the tensor exactly as given, as `Tape` does.
+    fn place(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
+        if self.backend.id() == BackendId::Cpu && tensor.device().is_none() {
+            Ok(tensor.clone())
+        } else {
+            self.backend.upload(tensor)
+        }
+    }
+
+    /// [`ojas_core::BackendModule::kv_cache_write`]: write `src` `[B, Tn, Hkv, D]` into the
+    /// uniquely owned `cache` at time positions `at..at + Tn`. On any error
+    /// the cache is unchanged.
+    pub fn kv_cache_write(
+        &self,
+        cache: &mut Tensor,
+        src: &Tensor,
+        at: usize,
+    ) -> Result<(), OjasError> {
+        self.backend.kv_cache_write(cache, src, at)
+    }
+}
+
+impl<B: Backend> Graph for Eval<B> {
+    type V = Tensor;
+
+    fn backend_id(&self) -> BackendId {
+        self.backend.id()
+    }
+
+    fn check_spec(&self, spec: &ModelSpec) -> Result<(), OjasError> {
+        spec.validate()
+    }
+
+    fn param(&mut self, value: &Tensor) -> Result<Tensor, OjasError> {
+        self.place(value)
+    }
+
+    fn frozen(&mut self, value: &Tensor) -> Result<Tensor, OjasError> {
+        self.place(value)
+    }
+
+    fn tensor<'a>(&'a self, v: &'a Tensor) -> Result<&'a Tensor, OjasError> {
+        Ok(v)
+    }
+
+    fn embedding(&mut self, table: &Tensor, ids: &Tensor) -> Result<Tensor, OjasError> {
+        let ids = self.place(ids)?;
+        self.backend.embedding_forward(table, &ids)
+    }
+
+    fn linear(&mut self, x: &Tensor, w: &Tensor) -> Result<Tensor, OjasError> {
+        self.backend.linear_forward(x, w)
+    }
+
+    fn linear_q(&mut self, x: &Tensor, q: &PlacedAffine) -> Result<Tensor, OjasError> {
+        const OP: &str = "Graph::linear_q";
+        q.require_on(OP, self.backend.id())?;
+        q.check_input(OP, x.shape())?;
+        // The transient dies at the end of this call, as on a tape.
+        let w = self
+            .backend
+            .dequant_affine_bf16(q.packed(), q.scales(), q.biases(), q.spec())?;
+        self.backend.linear_forward(x, &w)
+    }
+
+    fn rms_norm(&mut self, x: &Tensor, w: &Tensor, eps: f32) -> Result<Tensor, OjasError> {
+        self.backend.rms_norm_forward(x, w, eps)
+    }
+
+    fn rope(&mut self, x: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor, OjasError> {
+        let cos = self.place(cos)?;
+        let sin = self.place(sin)?;
+        self.backend.rope_half_split_forward(x, &cos, &sin)
+    }
+
+    fn permute(&mut self, x: &Tensor, dims: &[usize]) -> Result<Tensor, OjasError> {
+        self.backend.permute(x, dims)
+    }
+
+    fn sdpa(
+        &mut self,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        window: Option<usize>,
+    ) -> Result<Tensor, OjasError> {
+        Ok(self.backend.causal_sdpa_forward(q, k, v, window)?.0)
+    }
+
+    fn cached_attn(
+        &mut self,
+        q: &Tensor,
+        k_cache: &Tensor,
+        v_cache: &Tensor,
+        kv_len: usize,
+        window: Option<usize>,
+    ) -> Result<Tensor, OjasError> {
+        let k = self.place(k_cache)?;
+        let v = self.place(v_cache)?;
+        self.backend
+            .cached_attention_forward(q, &k, &v, kv_len, window)
+    }
+
+    fn gate(
+        &mut self,
+        x: &Tensor,
+        w: &Tensor,
+        b: &Tensor,
+        attn: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        self.backend.per_head_sigmoid_gate_forward(x, w, b, attn)
+    }
+
+    fn vres(&mut self, v: &Tensor, v0: &Tensor, lambda: &Tensor) -> Result<Tensor, OjasError> {
+        self.backend.value_residual_blend_forward(v, v0, lambda)
+    }
+
+    fn silu(&mut self, x: &Tensor) -> Result<Tensor, OjasError> {
+        self.backend.silu_forward(x)
+    }
+
+    fn sigmoid(&mut self, x: &Tensor) -> Result<Tensor, OjasError> {
+        self.backend.sigmoid_forward(x)
+    }
+
+    fn tanh(&mut self, x: &Tensor) -> Result<Tensor, OjasError> {
+        self.backend.tanh_forward(x)
+    }
+
+    fn reduce_sum(&mut self, x: &Tensor, axis: usize) -> Result<Tensor, OjasError> {
+        self.backend.reduce_sum(x, axis)
+    }
+
+    fn reduce_mean(&mut self, x: &Tensor, axis: usize) -> Result<Tensor, OjasError> {
+        self.backend.reduce_mean(x, axis)
+    }
+
+    fn avg_pool2d(
+        &mut self,
+        x: &Tensor,
+        kernel: [usize; 2],
+        stride: [usize; 2],
+    ) -> Result<Tensor, OjasError> {
+        self.backend.avg_pool2d_forward(x, kernel, stride)
+    }
+
+    fn batch_norm2d_eval(
+        &mut self,
+        x: &Tensor,
+        w: &Tensor,
+        b: &Tensor,
+        running_mean: &Tensor,
+        running_var: &Tensor,
+        eps: f32,
+    ) -> Result<Tensor, OjasError> {
+        let (rm, rv) = (self.place(running_mean)?, self.place(running_var)?);
+        self.backend
+            .batch_norm_forward(x, w, b, &rm, &rv, false, 0.0, eps)
+            .map(|out| out.output)
+    }
+
+    fn gdn_log_decay(
+        &mut self,
+        a: &Tensor,
+        a_log: &Tensor,
+        dt_bias: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        self.backend.gdn_log_decay_forward(a, a_log, dt_bias)
+    }
+
+    fn conv1d_silu(&mut self, x: &Tensor, w: &Tensor) -> Result<Tensor, OjasError> {
+        self.backend.causal_conv1d_silu_forward(x, w)
+    }
+
+    fn gdn(
+        &mut self,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        g: &Tensor,
+        beta: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        let out = self.backend.chunked_gdn_forward(GdnInputs {
+            q,
+            k,
+            v,
+            g,
+            beta,
+            initial_state: None,
+        })?;
+        Ok(out.output)
+    }
+
+    fn gated_rms_norm(
+        &mut self,
+        x: &Tensor,
+        z: &Tensor,
+        w: &Tensor,
+        eps: f32,
+    ) -> Result<Tensor, OjasError> {
+        self.backend.gated_rms_norm_forward(x, z, w, eps)
+    }
+
+    fn rope_partial(
+        &mut self,
+        x: &Tensor,
+        cos: &Tensor,
+        sin: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        let cos = self.place(cos)?;
+        let sin = self.place(sin)?;
+        self.backend.rope_partial_forward(x, &cos, &sin)
+    }
+
+    fn mul(&mut self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
+        self.backend.mul_forward(a, b)
+    }
+
+    fn add(&mut self, x: &Tensor, y: &Tensor) -> Result<Tensor, OjasError> {
+        self.backend.residual_add_forward(x, y)
+    }
+
+    fn reshape(&mut self, x: &Tensor, shape: &[usize]) -> Result<Tensor, OjasError> {
+        x.reshape(shape)
+    }
+
+    fn lin_ce(
+        &mut self,
+        x: &Tensor,
+        w: &Tensor,
+        targets: &Tensor,
+        ignore: Option<u32>,
+        chunk: CeChunk,
+    ) -> Result<Tensor, OjasError> {
+        let targets = self.place(targets)?;
+        let out =
+            self.backend
+                .linear_cross_entropy_mean(x, w, &targets, ignore, chunk, CeGrads::NONE)?;
+        if out.loss.num_elements()? != 1 {
+            return Err(OjasError::Backend {
+                id: self.backend.id(),
+                detail: format!(
+                    "linear_cross_entropy_mean: loss shape {:?} is not a scalar",
+                    out.loss.shape()
+                ),
+            });
+        }
+        Ok(out.loss)
+    }
+
+    fn checkpoint<F>(&mut self, body: F) -> Result<Vec<Tensor>, OjasError>
+    where
+        F: FnOnce(&mut Self) -> Result<Vec<Tensor>, OjasError>,
+    {
+        body(self)
+    }
+}
