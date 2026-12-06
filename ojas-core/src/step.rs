@@ -128,7 +128,8 @@ pub struct CheckpointContext {
     pub optimizer_step: u64,
     /// The run's seed (the batch order is a function of it).
     pub seed: u64,
-    /// The epoch the checkpoint is in.
+    /// The epoch the checkpoint is in: at a save, the epoch being trained; at a resume, the
+    /// epoch the checkpoint was written in (an epoch advance moves the loop, not this).
     pub epoch: u64,
     /// The consumed-batch digest at the checkpoint, lowercase hex.
     pub consumed_digest: String,
@@ -364,8 +365,9 @@ pub trait StepProvider {
         self.save_state(dir)
     }
 
-    /// [`StepProvider::load_state`] with the loop's checkpoint context (the resumed
-    /// checkpoint's). The loop calls this form.
+    /// [`StepProvider::load_state`] with the loop's checkpoint context: the one the resumed
+    /// checkpoint was written under, also when the loop resumes it at the start of the next
+    /// epoch. The loop calls this form.
     fn load_state_with(
         &mut self,
         dir: &Path,

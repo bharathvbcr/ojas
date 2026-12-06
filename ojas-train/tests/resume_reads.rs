@@ -30,7 +30,7 @@ use ojas_train::lappi::run_control::{ConsumedPrefix, MonotonicClock, WallClockCa
 use ojas_train::lappi::schedule::LrSchedule;
 use ojas_train::lappi::step::ParamSpec;
 use ojas_train::lappi::trainer::{
-    BatchCounts, CheckpointPolicy, ConsumedBatch, EpochSource, Hooks, HostParams,
+    BatchCounts, CheckpointPolicy, ConsumedBatch, EpochLink, EpochSource, Hooks, HostParams,
     MAX_TRAINER_JSON_BYTES, MicroBatchPlan, MicroLoss, Objective, ResumeState, SequenceWork,
     TrainConfig, TrainError, train, train_epochs,
 };
@@ -731,5 +731,61 @@ fn a_resume_cut_at_an_epoch_end_finishes_and_leaves_one_resume_point() {
         "superseded resume points remain"
     );
     ResumeState::read(&last).unwrap();
+    std::fs::remove_dir_all(root).ok();
+}
+
+/// A checkpoint of epoch 0 after `n` of its two batches, in a run of three epochs.
+fn epoch_zero_checkpoint(dir: PathBuf, n: u64) -> ResumeState {
+    let mut provider = ToyProvider::new(8, 4, 2, 42).unwrap();
+    let mut c = epochs_cfg(dir, 3);
+    c.checkpoint = Some(CheckpointPolicy {
+        dir: c.checkpoint.unwrap().dir,
+        every: 1,
+    });
+    let ckpt = train(
+        &mut provider,
+        &mut Obj::new(Vec::new()),
+        (0..n).map(|i| Ok::<_, TrainError>(Batch(i))),
+        &c,
+        &MonotonicClock::new(),
+        None,
+        &mut Hooks::default(),
+    )
+    .unwrap_or_else(|e| panic!("train: {e}"))
+    .final_checkpoint
+    .expect("a checkpoint");
+    ResumeState::read(&ckpt).unwrap()
+}
+
+/// The provider is handed only a context its checkpoint was written in, and only two resume
+/// positions stand on one: the checkpoint's own, and the start of the next epoch reached
+/// through `advance_to_epoch` from the end of the last. A position moved across an epoch by
+/// hand is refused: a mid-epoch checkpoint presented in the next epoch, and an epoch-end
+/// checkpoint moved to the next epoch without its digest chained on.
+#[test]
+fn a_checkpoint_moved_to_another_epoch_by_hand_is_refused() {
+    let root = scratch("handmoved");
+    let mut mid = epoch_zero_checkpoint(root.join("mid"), 1);
+    assert_eq!((mid.epoch, mid.next_index), (0, 1));
+    mid.epoch = 1;
+    let m = format!(
+        "{}",
+        run_epochs(root.join("mid"), 3, Some(mid)).unwrap_err()
+    );
+    assert!(m.contains("epoch"), "{m}");
+
+    let mut end = epoch_zero_checkpoint(root.join("end"), 2);
+    assert_eq!((end.epoch, end.next_index), (0, 2));
+    end.epoch_link = Some(EpochLink {
+        digest: end.consumed_digest.clone(),
+        n: 2,
+    });
+    end.epoch = 1;
+    end.next_index = 0;
+    let m = format!(
+        "{}",
+        run_epochs(root.join("end"), 3, Some(end)).unwrap_err()
+    );
+    assert!(m.contains("epoch") || m.contains("digest"), "{m}");
     std::fs::remove_dir_all(root).ok();
 }
