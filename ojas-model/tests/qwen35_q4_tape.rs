@@ -189,3 +189,38 @@ fn a_q4_step_dequantises_two_or_three_times_per_linear() {
         (0, WRAPPED_PARTS, 3 * WRAPPED_PARTS)
     );
 }
+
+/// Over the full (b') schedule (`STEPS` AdamW steps from the fq4 fixture's init, B starting
+/// at zero, the same batch every step) the resident q4 base gives the fq4 twin's losses and final
+/// adapters bit for bit. The resident run dequantised twice per wrapped part on every step and the
+/// twin never did, so the packed path ran; every B ended non-zero, so the later steps had a
+/// non-zero dA.
+#[test]
+fn the_full_adamw_schedule_over_the_q4_base_equals_the_fq4_twin_bitwise() {
+    let backend = cpu();
+    let packed = trajectory_over(
+        FQ4,
+        backend.clone(),
+        &load_q4(&backend),
+        &FQ4.config(),
+        adamw(),
+    );
+    let twin = trajectory_over(
+        FQ4,
+        cpu(),
+        &fq4_host().frozen_view(),
+        &FQ4.config(),
+        adamw(),
+    );
+    assert_eq!(packed.losses.len(), STEPS);
+    assert_eq!(bits(&packed.losses), bits(&twin.losses), "losses");
+    assert_eq!(packed.finals.len(), twin.finals.len());
+    for (p, t) in packed.finals.iter().zip(&twin.finals) {
+        assert_eq!(p.0, t.0);
+        assert_eq!(bits(&p.1), bits(&t.1), "{}: final A", p.0);
+        assert_eq!(bits(&p.2), bits(&t.2), "{}: final B", p.0);
+        assert!(p.2.iter().any(|x| *x != 0.0), "{}: B never moved", p.0);
+    }
+    assert_eq!(twin.dequants, 0, "a dense base dequantises nothing");
+    assert_eq!(packed.dequants, (STEPS * 2 * WRAPPED_PARTS) as u64);
+}

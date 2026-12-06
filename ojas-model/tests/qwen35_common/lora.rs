@@ -13,9 +13,9 @@ use ojas_data::CounterRng;
 use ojas_io::SafeTensors;
 use ojas_model::lora::{LoraConfig, LoraSite};
 use ojas_model::qwen35::{
-    bind, bind_frozen, bind_frozen_base, forward_loss, forward_loss_lora, forward_loss_lora_base,
-    load_hf, lora_targets, FrozenWeight, LoraForward, LoraTarget, MixerLora, Qwen35Lora,
-    Qwen35Params, Qwen35Spec, Qwen35Tables, LORA_KINDS,
+    bind, bind_frozen_base, forward_loss, forward_loss_lora_base, load_hf, lora_targets,
+    FrozenWeight, LoraForward, LoraTarget, MixerLora, Qwen35Lora, Qwen35Params, Qwen35Spec,
+    Qwen35Tables, LORA_KINDS,
 };
 use ojas_model::{ActivationCheckpoint, DEFAULT_CE_CHUNK};
 
@@ -365,14 +365,29 @@ pub struct Trajectory {
     pub losses: Vec<f32>,
     /// `(module, A, fused B)` after the last update.
     pub finals: Vec<(String, Vec<f32>, Vec<f32>)>,
+    /// Dequantisations the tapes issued over the whole run (0 over a dense base).
+    pub dequants: u64,
 }
 
 /// (b') `STEPS` AdamW steps from `fx`'s init (A random, B = 0) on the same
 /// batch every step, under `lora` and `cfg` (the fixture's own, or a
-/// deliberately wrong one for the sensitivity tests).
+/// deliberately wrong one for the sensitivity tests), over `fx`'s base on the CPU.
 pub fn trajectory(fx: Fixture, lora: &LoraConfig, cfg: AdamWConfig) -> Trajectory {
-    let (s, tg, d, host) = (spec(), targets(), fx.data(), fx.host_params());
-    let backend = cpu();
+    trajectory_over(fx, cpu(), &fx.host_params().frozen_view(), lora, cfg)
+}
+
+/// [`trajectory`] over `base` on `backend`: a base that may hold its wrapped weights packed
+/// (`FrozenWeight::Quant`, already placed on `backend`). The one implementation; the dense form
+/// calls it over `frozen_view`.
+pub fn trajectory_over<B: Backend + Clone>(
+    fx: Fixture,
+    backend: B,
+    base: &Qwen35Params<Tensor, FrozenWeight<Tensor>>,
+    lora: &LoraConfig,
+    cfg: AdamWConfig,
+) -> Trajectory {
+    let (s, tg, d) = (spec(), targets(), fx.data());
+    let mut dequants = 0;
     let mut sites = fixture_sites(&fx.file(), false);
     // Moments follow the leaves: A, then each B part, per site.
     let zero = |t: &Tensor| {
@@ -388,14 +403,14 @@ pub fn trajectory(fx: Fixture, lora: &LoraConfig, cfg: AdamWConfig) -> Trajector
     for step in 0..STEPS {
         let grads: Vec<Tensor> = {
             let mut tape = Tape::new(backend.clone());
-            let params = bind_frozen(&mut tape, &host).unwrap();
+            let params = bind_frozen_base(&mut tape, base).unwrap();
             let bound = sites
                 .try_map(&mut |site| site.try_map(&mut |t| tape.leaf(t.clone())))
                 .unwrap();
             let mut rng = CounterRng::new(0);
             let [b, t] = [d.ids.shape()[0], d.ids.shape()[1]];
             let fwd = LoraForward::new(&mut tape, bound, lora, b, t, &mut rng, &budget()).unwrap();
-            let loss = forward_loss_lora(
+            let loss = forward_loss_lora_base(
                 &mut tape,
                 &s,
                 &params,
@@ -410,6 +425,7 @@ pub fn trajectory(fx: Fixture, lora: &LoraConfig, cfg: AdamWConfig) -> Trajector
             .unwrap();
             tape.backward(loss).unwrap();
             losses.push(to_vec(tape.value(loss).unwrap())[0]);
+            dequants += tape.dequants();
             fwd.sites()
                 .sites()
                 .iter()
@@ -454,7 +470,11 @@ pub fn trajectory(fx: Fixture, lora: &LoraConfig, cfg: AdamWConfig) -> Trajector
             )
         })
         .collect();
-    Trajectory { losses, finals }
+    Trajectory {
+        losses,
+        finals,
+        dequants,
+    }
 }
 
 /// The card's bound on a final adapter: within 1e-5 of the tensor's peak.
