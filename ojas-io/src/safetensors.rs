@@ -98,7 +98,8 @@ impl StDtype {
         }
     }
 
-    fn tag(self) -> &'static str {
+    /// The dtype's safetensors spelling (`"BF16"`, `"U32"`, `"F8_E4M3"`), as the header writes it.
+    pub fn tag(self) -> &'static str {
         match self {
             StDtype::F32 => "F32",
             StDtype::BF16 => "BF16",

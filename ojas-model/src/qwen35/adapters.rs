@@ -197,8 +197,8 @@ pub enum AdapterError {
         record: String,
         config: String,
     },
-    /// A resident base of this width is not supported (only 8 bits: 4 bits has goldens but no
-    /// resident path).
+    /// A resident base of this width is not accepted by the loader asked: `load_hf_q8_pinned`
+    /// takes 8 bits only, and a 4-bit base is opted into with `load_hf_affine_pinned`.
     UnsupportedResidentBits { bits: u32 },
     /// A quantised tensor the tower does not wrap (`in_proj_a`, `in_proj_b`, the tied table or
     /// any other). Only the ten adapted kinds are packed; `name` is the tensor.
@@ -289,7 +289,8 @@ impl fmt::Display for AdapterError {
             ),
             Self::UnsupportedResidentBits { bits } => write!(
                 f,
-                "resident base: {bits}-bit weights are not supported (8 only)"
+                "resident base: {bits}-bit weights are not accepted here (8 only; a 4-bit base \
+                 needs load_hf_affine_pinned)"
             ),
             Self::UnexpectedQuantised { name } => write!(
                 f,
