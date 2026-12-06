@@ -56,10 +56,11 @@ import argparse
 import json
 import math
 import os
+import struct
 
 import torch
 from safetensors import safe_open
-from safetensors.torch import load_file, save_file
+from safetensors.torch import load_file, save
 from torch import nn
 from transformers.models.qwen3_5 import modeling_qwen3_5 as mq
 
@@ -153,6 +154,24 @@ def batch(base=BASE):
 
 def loss_of(model, ids, labels):
     return model(input_ids=ids, labels=labels).loss
+
+
+def save_file(tensors, path, metadata):
+    """safetensors' save_file with deterministic bytes: the library keeps the metadata in a hash
+    map, so its key order in the header changes from run to run. The header is rewritten with the
+    metadata keys sorted and the tensor entries as the library wrote them (offsets are relative to
+    the data, so the data bytes are untouched), padded with spaces to a multiple of 8 as the
+    library pads it."""
+    raw = save(tensors, metadata=metadata)
+    n = struct.unpack("<Q", raw[:8])[0]
+    header = json.loads(raw[8:8 + n])
+    meta = header.pop("__metadata__", None)
+    ordered = {"__metadata__": dict(sorted(meta.items()))} if meta else {}
+    ordered.update(header)
+    text = json.dumps(ordered, separators=(",", ":")).encode()
+    text += b" " * (-len(text) % 8)
+    with open(path, "wb") as f:
+        f.write(struct.pack("<Q", len(text)) + text + raw[8 + n:])
 
 
 def to_double(model):
