@@ -52,7 +52,7 @@
 
 use std::cell::RefCell;
 use std::fmt;
-use std::fs::{File, OpenOptions};
+use std::fs::OpenOptions;
 use std::io::BufWriter;
 use std::path::Path;
 
@@ -629,45 +629,48 @@ fn check_base(base: &BaseIdentity) -> Result<(), AdapterError> {
 /// shard or index name is [`AdapterError::ShardedBase`], so a pin never names
 /// more than one file, and one-of-one (`-00001-of-00001`) is fine. The name is
 /// compared before any byte is read. The file is then read once, start to
-/// end, in bounded chunks, through the returned handle, so the caller parses
-/// the bytes that were hashed. At the bench's SHA-256 throughput a 2B base
-/// (about 4.5 GB) is on the order of 10 to 20 s (inferred, not measured here).
+/// end, in bounded chunks into memory, hashing each chunk as it is kept, so
+/// the caller parses the bytes that were hashed. At the bench's SHA-256
+/// throughput a 2B base (about 4.5 GB) is on the order of 10 to 20 s
+/// (inferred, not measured here).
 ///
 /// The quantizer record is checked for shape only (non-empty, bounded
 /// strings). The base file carries no quantizer record to compare it with;
 /// the sha256 is what binds the record to the bytes.
-pub fn verify_base_file(path: &Path, expected: &BaseIdentity) -> Result<File, AdapterError> {
+///
+/// The file is read once, into memory, as it is hashed ([`HashedFile::open`]);
+/// the reader returned parses that buffer, so the bytes read from it are
+/// the bytes whose digest was compared with the pin, and nothing the file does
+/// after that read can change them. The cost is the file's size in memory
+/// until the reader is dropped.
+pub fn verify_base_file(
+    path: &Path,
+    expected: &BaseIdentity,
+) -> Result<SafeTensors<'static>, AdapterError> {
     let found_name = check_base_name(path, expected)?;
     let hashed = HashedFile::open(path).map_err(|e| AdapterError::Unreadable {
         file: found_name.to_string(),
         detail: e.detail().to_string(),
     })?;
-    check_base_digest(&hashed, expected)?;
-    Ok(hashed.into_file())
+    verify_hashed_base(&hashed, expected)
 }
 
-/// [`verify_base_file`] of a file the caller has already opened and hashed
+/// [`verify_base_file`] of a file the caller has already read and hashed
 /// ([`HashedFile::open`]): the same name and sha256 checks, against the path
-/// the handle was opened from and the digest taken then, with no second read
-/// and no second `open`. The handle returned is a duplicate of `base`'s
-/// (the same open file), so the caller parses the bytes that were hashed.
-///
-/// One check is added: the handle's length and modification time must still
-/// be the ones it had when it was hashed ([`HashedFile::unchanged`]), so a
-/// write through the same file in the time between is refused
-/// ([`AdapterError::Unreadable`]) when it moved either.
+/// the handle was opened from and the digest taken then, with no second read.
+/// The reader returned parses the handle's own buffer, so the bytes it reads
+/// are the bytes that were hashed ([`AdapterError::Unreadable`] when the handle
+/// was released or the buffer is not a valid safetensors file).
 pub fn verify_hashed_base(
     base: &HashedFile,
     expected: &BaseIdentity,
-) -> Result<File, AdapterError> {
+) -> Result<SafeTensors<'static>, AdapterError> {
     let found_name = check_base_name(base.path(), expected)?;
-    let unreadable = |e: IoError| AdapterError::Unreadable {
+    check_base_digest(base, expected)?;
+    base.safetensors().map_err(|e| AdapterError::Unreadable {
         file: found_name.to_string(),
         detail: e.detail().to_string(),
-    };
-    check_base_digest(base, expected)?;
-    base.unchanged().map_err(unreadable)?;
-    base.try_clone_file().map_err(unreadable)
+    })
 }
 
 /// `expected` held to the layout's rules (`check_base`), then the last

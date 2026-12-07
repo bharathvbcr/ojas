@@ -329,7 +329,10 @@ enum Source<'a> {
     /// The whole serialization, header included, owned by the reader. Used by
     /// [`SafeTensors::from_bytes`] for a checkpoint built on the host, which
     /// has no file to borrow from and no caller buffer to outlive.
-    Owned { data: Vec<u8>, data_start: u64 },
+    Owned {
+        data: std::sync::Arc<Vec<u8>>,
+        data_start: u64,
+    },
 }
 
 /// A validated safetensors header, plus a handle for positioned data reads.
@@ -390,10 +393,30 @@ impl<'a> SafeTensors<'a> {
         check_payload_budget("declared tensor bytes", data_len, limit)?;
         Ok(SafeTensors {
             source: Source::Owned {
-                data: bytes,
+                data: std::sync::Arc::new(bytes),
                 data_start,
             },
             limit,
+            tensors,
+            metadata,
+        })
+    }
+
+    /// [`Self::from_bytes`] over a buffer several readers share
+    /// ([`crate::sha256::HashedFile::safetensors`]): the same validation, and
+    /// no copy of the bytes.
+    pub(crate) fn from_shared(
+        bytes: std::sync::Arc<Vec<u8>>,
+    ) -> Result<SafeTensors<'static>, IoError> {
+        let total = bytes.len() as u64;
+        let (header, data_start, data_len) = split_header(&bytes, total)?;
+        let (tensors, metadata) = parse_header(&header, data_len)?;
+        Ok(SafeTensors {
+            source: Source::Owned {
+                data: bytes,
+                data_start,
+            },
+            limit: None,
             tensors,
             metadata,
         })

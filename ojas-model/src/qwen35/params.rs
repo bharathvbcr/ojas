@@ -22,7 +22,6 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
-use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -1185,8 +1184,9 @@ fn load_tower<W, E: From<OjasError>>(
 /// base: `expected` is the [`BaseIdentity`] the adapter checkpoint records.
 ///
 /// A mismatch is refused before any tensor is allocated and before the
-/// budget is charged or even checked. The cost is one extra read of the whole
-/// file, in bounded chunks, before the load's own reads: about 4.5 GB at 2B.
+/// budget is charged or even checked. The cost is one read of the whole
+/// file into memory, in bounded chunks, hashed as it is read, before the load's
+/// own reads (which then come from that buffer): about 4.5 GB at 2B.
 /// On a CPU with a SHA-256 unit that is about 2 s (2.5 GB/s on an M5 Pro);
 /// on the portable compression it is 12 s there and about 24 s on an x86_64
 /// host (`place_runs_open_path_seconds` measures it).
@@ -1207,11 +1207,7 @@ pub fn load_hf_pinned(
     table: DType,
     budget: &Budget,
 ) -> Result<Qwen35Params<Tensor>, AdapterError> {
-    let file = verify_base_file(path, expected)?;
-    let st = SafeTensors::from_file(file).map_err(|e| AdapterError::Unreadable {
-        file: expected.file_name.clone(),
-        detail: e.detail().to_string(),
-    })?;
+    let st = verify_base_file(path, expected)?;
     Ok(load_hf(spec, &st, prefix, linears, table, budget)?)
 }
 
@@ -1229,17 +1225,17 @@ pub fn place_hf_pinned<B: BackendCore + ?Sized>(
     linears: DType,
     table: DType,
 ) -> Result<Qwen35Params<Tensor>, AdapterError> {
-    let file = verify_base_file(path, expected)?;
-    place_verified(backend, spec, file, expected, prefix, linears, table)
+    let st = verify_base_file(path, expected)?;
+    place_verified(backend, spec, st, prefix, linears, table)
 }
 
 /// [`place_hf_pinned`] of a base the caller has already opened and hashed
 /// ([`ojas_io::sha256::HashedFile::open`]): the pin is checked against the
-/// handle's path and the digest taken when it was opened
+/// handle's path and the digest taken when it was read
 /// ([`verify_hashed_base`]), so the file is not read a second time to hash
-/// it, and the bytes placed are read from that same open file. Errors as for
-/// [`place_hf_pinned`], and [`AdapterError::Unreadable`] when the handle's
-/// length or modification time moved since it was hashed.
+/// it, and the bytes placed are the buffer that was hashed. Errors as for
+/// [`place_hf_pinned`], and [`AdapterError::Unreadable`] when the handle was
+/// released.
 pub fn place_hf_hashed<B: BackendCore + ?Sized>(
     backend: &B,
     spec: &Qwen35Spec,
@@ -1249,8 +1245,8 @@ pub fn place_hf_hashed<B: BackendCore + ?Sized>(
     linears: DType,
     table: DType,
 ) -> Result<Qwen35Params<Tensor>, AdapterError> {
-    let file = verify_hashed_base(base, expected)?;
-    place_verified(backend, spec, file, expected, prefix, linears, table)
+    let st = verify_hashed_base(base, expected)?;
+    place_verified(backend, spec, st, prefix, linears, table)
 }
 
 /// The tail both pinned placements share: the verified handle's header,
@@ -1258,16 +1254,11 @@ pub fn place_hf_hashed<B: BackendCore + ?Sized>(
 fn place_verified<B: BackendCore + ?Sized>(
     backend: &B,
     spec: &Qwen35Spec,
-    file: File,
-    expected: &BaseIdentity,
+    st: SafeTensors<'static>,
     prefix: &str,
     linears: DType,
     table: DType,
 ) -> Result<Qwen35Params<Tensor>, AdapterError> {
-    let st = SafeTensors::from_file(file).map_err(|e| AdapterError::Unreadable {
-        file: expected.file_name.clone(),
-        detail: e.detail().to_string(),
-    })?;
     Ok(place_hf(
         backend,
         spec,
@@ -1318,11 +1309,7 @@ pub fn load_hf_q8_pinned<B: Backend + ?Sized>(
     budget: &Budget,
     backend: &B,
 ) -> Result<Qwen35Params<Tensor, FrozenWeight<Tensor>>, AdapterError> {
-    let file = verify_base_file(path, expected)?;
-    let st = SafeTensors::from_file(file).map_err(|e| AdapterError::Unreadable {
-        file: expected.file_name.clone(),
-        detail: e.detail().to_string(),
-    })?;
+    let st = verify_base_file(path, expected)?;
     check_storages(linears, table)?;
     let record = match &expected.quantizer {
         Some(q) if q.storage == QuantStorage::ResidentPacked => q,

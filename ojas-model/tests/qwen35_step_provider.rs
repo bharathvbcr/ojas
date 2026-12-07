@@ -1914,11 +1914,10 @@ fn a_hashed_base_is_read_from_its_handle_not_from_its_path() {
     );
 }
 
-/// A handle opened from another path than `base_path`, a handle whose file
-/// was written in place after it was hashed, and a handle whose digest is not
-/// the pin are each refused before the provider opens.
+/// A handle opened from another path than `base_path` and a handle whose
+/// digest is not the pin are each refused before the provider opens.
 #[test]
-fn a_hashed_base_of_another_path_a_changed_file_or_another_pin_is_refused() {
+fn a_hashed_base_of_another_path_or_another_pin_is_refused() {
     let tmp = Tmp::new();
     let (path, hashed) = hashed_copy(&tmp);
 
@@ -1926,8 +1925,8 @@ fn a_hashed_base_of_another_path_a_changed_file_or_another_pin_is_refused() {
     assert!(elsewhere.to_string().contains("base_file"), "{elsewhere}");
 
     let mut wrong_pin = open_config(16);
-    wrong_pin.base_path = path.clone();
-    wrong_pin.base_file = Some(hashed.clone());
+    wrong_pin.base_path = path;
+    wrong_pin.base_file = Some(hashed);
     wrong_pin.base_id.sha256 = "0".repeat(64);
     let refused = expect_err(TapeStepProvider::open_lora(
         cpu(),
@@ -1936,18 +1935,39 @@ fn a_hashed_base_of_another_path_a_changed_file_or_another_pin_is_refused() {
         lora_init(true),
     ));
     assert!(refused.to_string().contains("sha256"), "{refused}");
+}
 
+/// The window between the hash and the parse: the base is rewritten in place,
+/// same length, its modification time put back, after it was hashed and before
+/// the provider opens. The bytes the provider places are the hashed ones, so it
+/// trains to the bits of an untouched base; a handle that was released is
+/// refused, not read.
+#[cfg(unix)]
+#[test]
+fn a_same_length_rewrite_between_hash_and_open_cannot_change_what_is_placed() {
+    let tmp = Tmp::new();
+    let (path, hashed) = hashed_copy(&tmp);
+    let before = std::fs::metadata(&path).unwrap().modified().unwrap();
     {
-        use std::io::Write;
-        let mut f = std::fs::OpenOptions::new()
-            .append(true)
-            .open(&path)
-            .unwrap();
-        f.write_all(&[0u8; 8]).unwrap();
+        let f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        let len = f.metadata().unwrap().len();
+        // Zero a span in the middle of the tensor data: same length, other bytes.
+        std::os::unix::fs::FileExt::write_all_at(&f, &[0u8; 4096], len / 2).unwrap();
+        f.set_modified(before).unwrap();
     }
-    let changed = expect_err(open_hashed(path, Some(hashed)));
-    assert!(
-        changed.to_string().contains("changed since it was hashed"),
-        "{changed}"
+    assert_ne!(
+        HashedFile::open(&path).unwrap().sha256(),
+        hashed.sha256(),
+        "the file on disk was changed"
     );
+    let mut by_handle = open_hashed(path.clone(), Some(hashed.clone())).unwrap();
+    let mut by_path = open(16, true);
+    assert_eq!(
+        run_steps(&mut by_handle, 0, 1),
+        run_steps(&mut by_path, 0, 1)
+    );
+
+    hashed.release();
+    let released = expect_err(open_hashed(path, Some(hashed)));
+    assert!(released.to_string().contains("released"), "{released}");
 }
