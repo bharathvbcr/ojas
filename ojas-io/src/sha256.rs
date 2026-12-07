@@ -4,12 +4,22 @@
 //! Hand-rolled because ojas carries no `sha2` dependency. It is for artifact
 //! and checkpoint digests (integrity pins), not for anything secret: it makes
 //! no constant-time claim.
+//!
+//! The block function runs on the CPU's SHA-256 instructions
+//! ([`ojas_simd::sha256_compress_blocks`]: x86_64 SHA extensions, Armv8
+//! `FEAT_SHA256`) when the CPU has them and they reproduce this module's
+//! portable compression on a fixed three-block message, checked once per
+//! process ([`hash_unit`] names the unit in use). Otherwise it runs the
+//! portable compression here. SHA-256 is exact integer arithmetic, so the
+//! digest is the same bits either way; only the speed differs (on a 4.5 GB
+//! file, seconds on the instructions against tens of seconds portable).
 
 use crate::error::IoError;
 use crate::posread::ReadAt;
 use std::fs::File;
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::SystemTime;
 
 const K: [u32; 64] = [
@@ -36,6 +46,8 @@ pub struct Sha256 {
     buf: [u8; BLOCK],
     buf_len: usize,
     total_bytes: u64,
+    /// Whole blocks go to the CPU's SHA-256 unit ([`hardware`]).
+    hardware: bool,
 }
 
 impl Default for Sha256 {
@@ -83,6 +95,51 @@ fn compress(state: &mut [u32; 8], block: &[u8; BLOCK]) {
     }
 }
 
+/// Whether whole blocks run on the CPU's SHA-256 unit: it exists
+/// ([`ojas_simd::sha256_unit`]) and, on a fixed three-block message, left the
+/// same state as [`compress`]. Decided once per process.
+fn hardware() -> bool {
+    static AGREES: OnceLock<bool> = OnceLock::new();
+    *AGREES.get_or_init(|| {
+        if ojas_simd::sha256_unit() == ojas_simd::Sha256Unit::None {
+            return false;
+        }
+        let mut blocks = [[0u8; BLOCK]; 3];
+        for (i, byte) in blocks.as_flattened_mut().iter_mut().enumerate() {
+            *byte = (i as u8).wrapping_mul(151).wrapping_add(17);
+        }
+        let mut portable = INITIAL;
+        for block in &blocks {
+            compress(&mut portable, block);
+        }
+        let mut unit = INITIAL;
+        ojas_simd::sha256_compress_blocks(&mut unit, &blocks) && unit == portable
+    })
+}
+
+/// The unit this module's digests run their block function on:
+/// [`ojas_simd::Sha256Unit::name`] of the CPU's SHA-256 unit when it is used,
+/// `"portable"` on a CPU without one, and a refusal-shaped name when the CPU
+/// has one that disagreed with the portable compression (the digests are then
+/// portable, and correct).
+pub fn hash_unit() -> &'static str {
+    match (ojas_simd::sha256_unit(), hardware()) {
+        (ojas_simd::Sha256Unit::None, _) => "portable",
+        (unit, true) => unit.name(),
+        (_, false) => "portable (the CPU's SHA-256 unit disagreed with the portable compression)",
+    }
+}
+
+/// `blocks` through the block function, on the CPU's unit when `hardware`.
+fn compress_blocks(state: &mut [u32; 8], blocks: &[[u8; BLOCK]], hardware: bool) {
+    if hardware && ojas_simd::sha256_compress_blocks(state, blocks) {
+        return;
+    }
+    for block in blocks {
+        compress(state, block);
+    }
+}
+
 impl Sha256 {
     pub fn new() -> Self {
         Self {
@@ -90,6 +147,17 @@ impl Sha256 {
             buf: [0; BLOCK],
             buf_len: 0,
             total_bytes: 0,
+            hardware: hardware(),
+        }
+    }
+
+    /// A state that never uses the CPU's unit: the portable oracle the
+    /// hardware digests are compared with.
+    #[cfg(test)]
+    fn portable() -> Self {
+        Self {
+            hardware: false,
+            ..Self::new()
         }
     }
 
@@ -106,13 +174,11 @@ impl Sha256 {
                 return;
             }
             let block = self.buf;
-            compress(&mut self.state, &block);
+            compress_blocks(&mut self.state, &[block], self.hardware);
             self.buf_len = 0;
         }
         let (blocks, rest) = data.as_chunks::<BLOCK>();
-        for block in blocks {
-            compress(&mut self.state, block);
-        }
+        compress_blocks(&mut self.state, blocks, self.hardware);
         self.buf[..rest.len()].copy_from_slice(rest);
         self.buf_len = rest.len();
     }
@@ -246,8 +312,9 @@ fn digest_exact(file: &File, len: u64, reader: &mut impl Read) -> Result<String,
 /// symbolic link is followed (a Hugging Face snapshot file is one); an error
 /// about a link names the path it resolves to. A missing path, a directory
 /// and any other non-regular file are errors; a zero-length file hashes to
-/// the empty message's digest. The whole file is read once: at this module's
-/// measured throughput that is seconds per GB (see `bench/sha256_throughput.rs`).
+/// the empty message's digest. The whole file is read once: about 0.4 s per GB
+/// on a CPU's SHA-256 unit, about 2.7 s per GB on the portable compression
+/// (M5 Pro; see `bench/sha256_throughput.rs` and [`hash_unit`]).
 pub fn file_sha256_hex(path: &Path) -> Result<String, IoError> {
     open_sha256_hex(path).map(|(_, hex)| hex)
 }
@@ -442,6 +509,43 @@ mod tests {
                 assert_eq!(h.finalize(), want, "len {len}, chunk {chunk}");
             }
         }
+    }
+
+    /// The CPU's unit and the portable compression give the same digest for
+    /// every length across the block and padding boundaries, under every
+    /// split, and on a message long enough to stream many blocks per update.
+    #[test]
+    fn the_hardware_digest_equals_the_portable_digest() {
+        for len in (0..=300).chain([4095, 4096, 4097, (1 << 20) + 13]) {
+            let data = pattern(len);
+            let mut portable = Sha256::portable();
+            portable.update(&data);
+            let want = portable.finalize();
+            for chunk in [1usize, 7, 55, 64, 65, 1000, 1 << 16] {
+                let mut h = Sha256::new();
+                for piece in data.chunks(chunk) {
+                    h.update(piece);
+                }
+                assert_eq!(h.finalize(), want, "len {len}, chunk {chunk}");
+            }
+        }
+        let mut portable = Sha256::portable();
+        portable.update(&vec![b'a'; 1_000_000]);
+        assert_eq!(to_hex(&portable.finalize()), MILLION_A);
+    }
+
+    /// On a CPU with a SHA-256 unit the digests run on it: a unit that
+    /// disagreed with the portable compression fails here, not silently.
+    #[test]
+    fn a_cpu_with_a_sha256_unit_hashes_on_it() {
+        let unit = ojas_simd::sha256_unit();
+        if unit == ojas_simd::Sha256Unit::None {
+            assert_eq!(hash_unit(), "portable");
+        } else {
+            assert_eq!(hash_unit(), unit.name());
+            assert!(Sha256::new().hardware);
+        }
+        assert!(!Sha256::portable().hardware);
     }
 
     #[test]

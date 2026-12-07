@@ -323,6 +323,51 @@ pub fn backend_name() -> &'static str {
     Backend::detect().name()
 }
 
+/// The SHA-256 instructions a CPU offers, as [`sha256_unit`] detects them at
+/// run time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Sha256Unit {
+    /// No SHA-256 instructions this crate drives: [`sha256_compress_blocks`]
+    /// declines and the caller compresses in portable code.
+    None,
+    /// x86_64 SHA extensions (`SHA256RNDS2`, `SHA256MSG1`, `SHA256MSG2`)
+    /// with SSSE3 and SSE4.1.
+    ShaNi,
+    /// The Armv8 SHA-256 instructions (`FEAT_SHA256`: `SHA256H`,
+    /// `SHA256H2`, `SHA256SU0`, `SHA256SU1`).
+    ArmSha2,
+}
+
+impl Sha256Unit {
+    /// `"none"`, `"x86_64 sha-ni"` or `"aarch64 sha2"`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Sha256Unit::None => "none",
+            Sha256Unit::ShaNi => "x86_64 sha-ni",
+            Sha256Unit::ArmSha2 => "aarch64 sha2",
+        }
+    }
+}
+
+/// The SHA-256 unit [`sha256_compress_blocks`] runs on in this process.
+pub fn sha256_unit() -> Sha256Unit {
+    arch::sha256_unit()
+}
+
+/// The SHA-256 compression function (FIPS 180-4, 6.2.2) applied to each of
+/// `blocks` in order, updating `state` (`H0..H7`), on the CPU's SHA-256
+/// instructions ([`sha256_unit`]). Returns `false` and leaves `state`
+/// untouched on a CPU without them, so the caller runs its own portable
+/// compression instead.
+///
+/// SHA-256 is exact integer arithmetic: the state after a block is a function
+/// of the state before and the block alone, so every unit gives the same bits
+/// as a portable implementation. Padding and length encoding are the caller's;
+/// this is only the block function.
+pub fn sha256_compress_blocks(state: &mut [u32; 8], blocks: &[[u8; 64]]) -> bool {
+    arch::sha256_compress(state, blocks)
+}
+
 /// `C[m×n] (+)= A[m×k] · B[k×n]` on the [`Backend::detect`] backend.
 ///
 /// Addressing, with every stride counted in elements:
@@ -1277,4 +1322,83 @@ pub fn scale_heads_append(
     }
     arch::scale_heads_append(attn, gates, head_dim, dst);
     Ok(())
+}
+
+#[cfg(test)]
+mod sha256_tests {
+    use super::{sha256_compress_blocks, sha256_unit, Sha256Unit};
+
+    const INITIAL: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+
+    /// `message` padded to whole blocks (FIPS 180-4, 5.1.1).
+    fn padded(message: &[u8]) -> Vec<[u8; 64]> {
+        let mut bytes = message.to_vec();
+        bytes.push(0x80);
+        while bytes.len() % 64 != 56 {
+            bytes.push(0);
+        }
+        bytes.extend_from_slice(&((message.len() as u64) * 8).to_be_bytes());
+        bytes.as_chunks::<64>().0.to_vec()
+    }
+
+    /// The FIPS 180-2 appendix B one- and two-block messages, through the
+    /// hardware unit when there is one, all blocks at once and one at a time.
+    #[test]
+    fn the_hardware_unit_gives_the_fips_digests() {
+        let cases: [(&[u8], [u32; 8]); 2] = [
+            (
+                b"abc",
+                [
+                    0xba7816bf, 0x8f01cfea, 0x414140de, 0x5dae2223, 0xb00361a3, 0x96177a9c,
+                    0xb410ff61, 0xf20015ad,
+                ],
+            ),
+            (
+                b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
+                [
+                    0x248d6a61, 0xd20638b8, 0xe5c02693, 0x0c3e6039, 0xa33ce459, 0x64ff2167,
+                    0xf6ecedd4, 0x19db06c1,
+                ],
+            ),
+        ];
+        for (message, digest) in cases {
+            let blocks = padded(message);
+            let mut whole = INITIAL;
+            let ran = sha256_compress_blocks(&mut whole, &blocks);
+            assert_eq!(ran, sha256_unit() != Sha256Unit::None);
+            if !ran {
+                assert_eq!(whole, INITIAL, "a declined call touched the state");
+                continue;
+            }
+            assert_eq!(whole, digest, "{:?}", std::str::from_utf8(message));
+            let mut stepped = INITIAL;
+            for block in &blocks {
+                assert!(sha256_compress_blocks(
+                    &mut stepped,
+                    std::slice::from_ref(block)
+                ));
+            }
+            assert_eq!(stepped, digest);
+        }
+    }
+
+    /// No blocks leave the state as it was on every unit.
+    #[test]
+    fn no_blocks_change_nothing() {
+        let mut state = INITIAL;
+        sha256_compress_blocks(&mut state, &[]);
+        assert_eq!(state, INITIAL);
+    }
+
+    /// Every Apple silicon Mac has `FEAT_SHA256`, so there the hardware path is
+    /// the one that runs, not a decline.
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    #[test]
+    fn apple_silicon_runs_the_arm_unit() {
+        assert_eq!(sha256_unit(), Sha256Unit::ArmSha2);
+        assert_eq!(sha256_unit().name(), "aarch64 sha2");
+    }
 }

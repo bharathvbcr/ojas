@@ -1877,3 +1877,201 @@ mod band_cell_tests {
         assert!(!cell.run(|| unreachable!("a cancelled band never runs")));
     }
 }
+
+// ------------------------------------------------------------- SHA-256 ----
+
+/// The SHA-256 round constants (FIPS 180-4, 4.2.2), the kernels' `K`.
+#[cfg_attr(
+    not(any(target_arch = "aarch64", target_arch = "x86_64")),
+    allow(dead_code)
+)]
+const SHA256_K: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+];
+
+/// Message word `i` of `block`, big-endian (FIPS 180-4, 5.2.1).
+#[cfg_attr(
+    not(any(target_arch = "aarch64", target_arch = "x86_64")),
+    allow(dead_code)
+)]
+fn sha256_word(block: &[u8; 64], i: usize) -> u32 {
+    u32::from_be_bytes([
+        block[4 * i],
+        block[4 * i + 1],
+        block[4 * i + 2],
+        block[4 * i + 3],
+    ])
+}
+
+/// The SHA-256 unit this CPU has, detected at run time.
+pub(crate) fn sha256_unit() -> crate::Sha256Unit {
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("sha2") {
+            return crate::Sha256Unit::ArmSha2;
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::is_x86_feature_detected!("sha")
+            && std::is_x86_feature_detected!("sse4.1")
+            && std::is_x86_feature_detected!("ssse3")
+        {
+            return crate::Sha256Unit::ShaNi;
+        }
+    }
+    crate::Sha256Unit::None
+}
+
+/// The SHA-256 compression function over `blocks` in order, on the unit
+/// [`sha256_unit`] detects now. False, with `state` untouched, when it
+/// detects none.
+pub(crate) fn sha256_compress(state: &mut [u32; 8], blocks: &[[u8; 64]]) -> bool {
+    match sha256_unit() {
+        #[cfg(target_arch = "aarch64")]
+        crate::Sha256Unit::ArmSha2 => {
+            // SAFETY: `sha256_unit` returned `ArmSha2` because it saw the
+            // `sha2` feature at run time just now, and `sha2` implies NEON.
+            // The kernel touches memory only through safe slices.
+            unsafe { sha2_arm::compress(state, blocks) };
+            true
+        }
+        #[cfg(target_arch = "x86_64")]
+        crate::Sha256Unit::ShaNi => {
+            // SAFETY: `sha256_unit` returned `ShaNi` because it saw `sha`,
+            // `sse4.1` and `ssse3` at run time just now (SSE2 is the x86_64
+            // baseline). The kernel touches memory only through safe slices.
+            unsafe { sha_ni::compress(state, blocks) };
+            true
+        }
+        _ => false,
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+mod sha2_arm {
+    use super::{sha256_word, SHA256_K};
+    use core::arch::aarch64::{
+        uint32x4_t, vaddq_u32, vcombine_u32, vcreate_u32, vgetq_lane_u32, vsha256h2q_u32,
+        vsha256hq_u32, vsha256su0q_u32, vsha256su1q_u32,
+    };
+
+    /// `[a, b, c, d]` as lanes 0..4, with value intrinsics only.
+    #[target_feature(enable = "neon")]
+    fn lanes(a: u32, b: u32, c: u32, d: u32) -> uint32x4_t {
+        let lo = u64::from(a) | (u64::from(b) << 32);
+        let hi = u64::from(c) | (u64::from(d) << 32);
+        vcombine_u32(vcreate_u32(lo), vcreate_u32(hi))
+    }
+
+    /// FIPS 180-4's compression of each block, four rounds per
+    /// `SHA256H`/`SHA256H2` pair, the schedule by `SHA256SU0`/`SHA256SU1`.
+    #[target_feature(enable = "neon,sha2")]
+    pub(super) fn compress(state: &mut [u32; 8], blocks: &[[u8; 64]]) {
+        let mut abcd = lanes(state[0], state[1], state[2], state[3]);
+        let mut efgh = lanes(state[4], state[5], state[6], state[7]);
+        for block in blocks {
+            let (abcd_in, efgh_in) = (abcd, efgh);
+            let word = |i: usize| sha256_word(block, i);
+            let mut w = [
+                lanes(word(0), word(1), word(2), word(3)),
+                lanes(word(4), word(5), word(6), word(7)),
+                lanes(word(8), word(9), word(10), word(11)),
+                lanes(word(12), word(13), word(14), word(15)),
+            ];
+            for g in 0..16 {
+                // Words 4g..4g+4: the block's own for the first four groups,
+                // then W[t-16..] .. W[t-4..] held in `w` by `g % 4`.
+                if g >= 4 {
+                    let t = vsha256su0q_u32(w[g % 4], w[(g + 1) % 4]);
+                    w[g % 4] = vsha256su1q_u32(t, w[(g + 2) % 4], w[(g + 3) % 4]);
+                }
+                let k = &SHA256_K[4 * g..4 * g + 4];
+                let wk = vaddq_u32(w[g % 4], lanes(k[0], k[1], k[2], k[3]));
+                let abcd_before = abcd;
+                abcd = vsha256hq_u32(abcd, efgh, wk);
+                efgh = vsha256h2q_u32(efgh, abcd_before, wk);
+            }
+            abcd = vaddq_u32(abcd, abcd_in);
+            efgh = vaddq_u32(efgh, efgh_in);
+        }
+        *state = [
+            vgetq_lane_u32::<0>(abcd),
+            vgetq_lane_u32::<1>(abcd),
+            vgetq_lane_u32::<2>(abcd),
+            vgetq_lane_u32::<3>(abcd),
+            vgetq_lane_u32::<0>(efgh),
+            vgetq_lane_u32::<1>(efgh),
+            vgetq_lane_u32::<2>(efgh),
+            vgetq_lane_u32::<3>(efgh),
+        ];
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+mod sha_ni {
+    use super::{sha256_word, SHA256_K};
+    use core::arch::x86_64::{
+        __m128i, _mm_add_epi32, _mm_alignr_epi8, _mm_extract_epi32, _mm_set_epi32,
+        _mm_sha256msg1_epu32, _mm_sha256msg2_epu32, _mm_sha256rnds2_epu32, _mm_shuffle_epi32,
+    };
+
+    /// `[e0, e1, e2, e3]` as lanes 0..4 (`_mm_set_epi32` takes them high
+    /// lane first).
+    #[target_feature(enable = "sse2")]
+    fn lanes(e0: u32, e1: u32, e2: u32, e3: u32) -> __m128i {
+        _mm_set_epi32(e3 as i32, e2 as i32, e1 as i32, e0 as i32)
+    }
+
+    /// FIPS 180-4's compression of each block on the SHA extensions, two
+    /// rounds per `SHA256RNDS2`, with the state held as `ABEF`/`CDGH` as
+    /// those instructions take it.
+    #[target_feature(enable = "sha,sse2,ssse3,sse4.1")]
+    pub(super) fn compress(state: &mut [u32; 8], blocks: &[[u8; 64]]) {
+        // ABEF = [F, E, B, A] and CDGH = [H, G, D, C], lane 0 first.
+        let mut abef = lanes(state[5], state[4], state[1], state[0]);
+        let mut cdgh = lanes(state[7], state[6], state[3], state[2]);
+        for block in blocks {
+            let (abef_in, cdgh_in) = (abef, cdgh);
+            let word = |i: usize| sha256_word(block, i);
+            let mut w = [
+                lanes(word(0), word(1), word(2), word(3)),
+                lanes(word(4), word(5), word(6), word(7)),
+                lanes(word(8), word(9), word(10), word(11)),
+                lanes(word(12), word(13), word(14), word(15)),
+            ];
+            for g in 0..16 {
+                if g >= 4 {
+                    // W[4g..4g+4] from W[t-16..], W[t-15..] (msg1), W[t-7..]
+                    // (the alignr) and W[t-2..] (msg2).
+                    let t = _mm_sha256msg1_epu32(w[g % 4], w[(g + 1) % 4]);
+                    let t = _mm_add_epi32(t, _mm_alignr_epi8::<4>(w[(g + 3) % 4], w[(g + 2) % 4]));
+                    w[g % 4] = _mm_sha256msg2_epu32(t, w[(g + 3) % 4]);
+                }
+                let k = &SHA256_K[4 * g..4 * g + 4];
+                let wk = _mm_add_epi32(w[g % 4], lanes(k[0], k[1], k[2], k[3]));
+                cdgh = _mm_sha256rnds2_epu32(cdgh, abef, wk);
+                abef = _mm_sha256rnds2_epu32(abef, cdgh, _mm_shuffle_epi32::<0x0e>(wk));
+            }
+            abef = _mm_add_epi32(abef, abef_in);
+            cdgh = _mm_add_epi32(cdgh, cdgh_in);
+        }
+        *state = [
+            _mm_extract_epi32::<3>(abef) as u32,
+            _mm_extract_epi32::<2>(abef) as u32,
+            _mm_extract_epi32::<3>(cdgh) as u32,
+            _mm_extract_epi32::<2>(cdgh) as u32,
+            _mm_extract_epi32::<1>(abef) as u32,
+            _mm_extract_epi32::<0>(abef) as u32,
+            _mm_extract_epi32::<1>(cdgh) as u32,
+            _mm_extract_epi32::<0>(cdgh) as u32,
+        ];
+    }
+}
