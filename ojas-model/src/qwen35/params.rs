@@ -1186,8 +1186,10 @@ fn load_tower<W, E: From<OjasError>>(
 ///
 /// A mismatch is refused before any tensor is allocated and before the
 /// budget is charged or even checked. The cost is one extra read of the whole
-/// file, in bounded chunks, before the load's own reads: about 4.5 GB at 2B,
-/// on the order of 10 to 20 s at the bench's SHA-256 throughput (inferred).
+/// file, in bounded chunks, before the load's own reads: about 4.5 GB at 2B.
+/// On a CPU with a SHA-256 unit that is about 2 s (2.5 GB/s on an M5 Pro);
+/// on the portable compression it is 12 s there and about 24 s on an x86_64
+/// host (`place_runs_open_path_seconds` measures it).
 /// The hashed handle is the one parsed, so the bytes loaded are the bytes
 /// hashed. The quantizer record is checked for shape only: the file holds no
 /// record to compare it with.
@@ -2323,5 +2325,157 @@ mod tests {
             drop(got);
         }
         assert_eq!(budget.live_bytes().unwrap(), 0);
+    }
+    /// The default `upload_from` route (`upload_by_staging`): every value is
+    /// written into a charged host scratch that `upload` then hands back as the
+    /// tensor. It is the host side of the staging route a device backend
+    /// without a direct route takes, with the device copy left out.
+    struct Staging(Budget);
+    impl BackendCore for Staging {
+        fn id(&self) -> ojas_core::BackendId {
+            ojas_core::BackendId::Cpu
+        }
+        fn budget(&self) -> &Budget {
+            &self.0
+        }
+        fn upload(&self, t: &Tensor) -> Result<Tensor, OjasError> {
+            Ok(t.clone())
+        }
+    }
+
+    /// A synthetic checkpoint of about `mb` MiB at `path`: rank-2 BF16
+    /// tensors of 2048 columns (the bulk of a frozen base) and, after each, a
+    /// rank-1 F32 tensor (a norm weight). The values are a fixed finite pattern.
+    fn write_bench_file(path: &Path, mb: usize) {
+        const COLS: usize = 2048;
+        const ROWS: usize = 2048;
+        let count = (mb << 20).div_ceil(ROWS * COLS * 2).max(1);
+        let wide: Vec<u8> = (0..ROWS * COLS)
+            .flat_map(|i| f32_to_bf16(((i % 977) as f32 - 488.0) / 4096.0).to_le_bytes())
+            .collect();
+        let narrow: Vec<u8> = (0..COLS)
+            .flat_map(|i| (1.0 + i as f32 / 8192.0).to_le_bytes())
+            .collect();
+        let names: Vec<(String, String)> = (0..count)
+            .map(|i| (format!("w.{i}.weight"), format!("n.{i}.weight")))
+            .collect();
+        let (wide_shape, narrow_shape) = ([ROWS as u64, COLS as u64], [COLS as u64]);
+        let items: Vec<ojas_io::TensorOut<'_>> = names
+            .iter()
+            .flat_map(|(w, n)| {
+                [
+                    ojas_io::TensorOut {
+                        name: w,
+                        dtype: StDtype::BF16,
+                        shape: &wide_shape,
+                        data: &wide,
+                    },
+                    ojas_io::TensorOut {
+                        name: n,
+                        dtype: StDtype::F32,
+                        shape: &narrow_shape,
+                        data: &narrow,
+                    },
+                ]
+            })
+            .collect();
+        ojas_io::write_safetensors(path, &items, &[]).unwrap();
+    }
+
+    /// Open-path timing of the base load's host work: the file's sha256
+    /// (`HashedFile::open`, the pin's one hash), then every floating-point
+    /// tensor of a checkpoint read whole as `place_hf` reads it
+    /// (`place_runs`, rank-2 tensors into `Bf16` storage and the rest into
+    /// `F32`), each dropped once made so only one tensor is resident, beside the
+    /// same tensors read by `load_runs` into host tensors. The file is a
+    /// synthetic one of `OJAS_LOAD_BENCH_MB` MiB (default 512), or the
+    /// checkpoint at `OJAS_LOAD_BENCH_FILE`; `OJAS_LOAD_BENCH_REPS` passes
+    /// (default 3) alternate them, and the minimum of each is printed.
+    ///
+    /// It fails when the hash runs under 1 GB/s on a CPU with a SHA-256 unit
+    /// (the unit runs at 2.5 GB/s on an M5 Pro, the portable compression at
+    /// 0.37 GB/s), and when `place_runs` takes over three times what
+    /// `load_runs` takes: they read the same bytes with the same decode, and a
+    /// value-at-a-time sink made it four times.
+    #[test]
+    #[ignore = "timing bench: cargo test -p ojas-model --release --lib place_runs_open_path_seconds -- --ignored --nocapture (OJAS_LOAD_BENCH_MB, OJAS_LOAD_BENCH_FILE, OJAS_LOAD_BENCH_REPS)"]
+    fn place_runs_open_path_seconds() {
+        use std::time::Instant;
+        let env_usize = |key: &str, default: usize| {
+            std::env::var(key).map_or(default, |v| v.parse().expect(key))
+        };
+        let reps = env_usize("OJAS_LOAD_BENCH_REPS", 3).max(1);
+        let scratch = std::env::temp_dir().join(format!("ojas-load-bench-{}", std::process::id()));
+        let path = match std::env::var("OJAS_LOAD_BENCH_FILE") {
+            Ok(p) => std::path::PathBuf::from(p),
+            Err(_) => {
+                std::fs::create_dir_all(&scratch).unwrap();
+                let p = scratch.join("bench.safetensors");
+                write_bench_file(&p, env_usize("OJAS_LOAD_BENCH_MB", 512));
+                p
+            }
+        };
+        let file = Arc::new(SafeTensors::open(&path).unwrap());
+        let tensors: Vec<(String, DType, Vec<usize>, usize)> = file
+            .names()
+            .filter_map(|name| {
+                let info = file.info(name).unwrap();
+                let shape: Vec<usize> = info.shape.iter().map(|&n| n as usize).collect();
+                let n: usize = shape.iter().product();
+                let storage = if shape.len() == 2 {
+                    DType::Bf16
+                } else {
+                    DType::F32
+                };
+                matches!(info.dtype, StDtype::F32 | StDtype::BF16 | StDtype::F16)
+                    .then(|| (name.to_string(), storage, shape, n))
+            })
+            .collect();
+        let bytes: u64 = tensors.iter().map(|t| t.3 as u64 * t.1.size() as u64).sum();
+        let budget = Budget::new(u64::MAX / 2);
+        let backend = Staging(budget.clone());
+        let file_len = std::fs::metadata(&path).unwrap().len();
+        let (mut hash, mut place, mut load) = (f64::INFINITY, f64::INFINITY, f64::INFINITY);
+        for _ in 0..reps {
+            let t = Instant::now();
+            let hashed = HashedFile::open(&path).unwrap();
+            hash = hash.min(t.elapsed().as_secs_f64());
+            assert_eq!(hashed.sha256().len(), 64);
+            drop(hashed);
+            let t = Instant::now();
+            for (name, storage, shape, n) in &tensors {
+                drop(place_runs(&backend, &file, name, *storage, shape, &[(0, *n)]).unwrap());
+            }
+            place = place.min(t.elapsed().as_secs_f64());
+            let t = Instant::now();
+            for (name, storage, shape, n) in &tensors {
+                drop(load_runs(&file, name, *storage, shape, &[(0, *n)], &budget).unwrap());
+            }
+            load = load.min(t.elapsed().as_secs_f64());
+        }
+        assert_eq!(budget.live_bytes().unwrap(), 0);
+        let gbs = |s: f64| bytes as f64 / s / 1e9;
+        println!(
+            "open path: {} tensors, {bytes} bytes stored from {} ({file_len} bytes): sha256 {hash:.3} s ({:.2} GB/s), place_runs {place:.3} s ({:.2} GB/s), load_runs {load:.3} s ({:.2} GB/s), min of {reps}",
+            tensors.len(),
+            path.display(),
+            file_len as f64 / hash / 1e9,
+            gbs(place),
+            gbs(load)
+        );
+        let _ = std::fs::remove_dir_all(&scratch);
+        let unit = ojas_io::sha256::hash_unit();
+        println!("sha256 unit: {unit}");
+        if !unit.starts_with("portable") {
+            assert!(
+                file_len as f64 / hash >= 1e9,
+                "sha256 on {unit} ran at {:.2} GB/s, under 1 GB/s",
+                file_len as f64 / hash / 1e9
+            );
+        }
+        assert!(
+            place <= 3.0 * load,
+            "place_runs took {place:.3} s, more than three times load_runs' {load:.3} s over the same bytes"
+        );
     }
 }
