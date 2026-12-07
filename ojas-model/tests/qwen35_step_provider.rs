@@ -30,14 +30,14 @@ mod qwen35_common;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use ojas_core::{
     forward_backend_methods, BackendCore, BackendFloat, BackendId, BackendInt, BackendModule,
     DType, Numerics, Tensor,
 };
 use ojas_cpu::CpuBackend;
-use ojas_io::sha256::open_sha256_hex;
+use ojas_io::sha256::{open_sha256_hex, HashedFile};
 use ojas_io::SafeTensors;
 use ojas_model::lora::LoraConfig;
 use ojas_model::preflight::{Calibration, Point};
@@ -99,6 +99,7 @@ fn open_config(widest: usize) -> OpenConfig {
         spec: spec(),
         prefix: PREFIX.to_string(),
         base_path: dir().join(BASE_FILE),
+        base_file: None,
         base_id: base_identity(),
         linears: DType::F32,
         table: DType::F32,
@@ -1847,4 +1848,106 @@ fn the_rng_state_is_the_seed_then_the_epoch_little_endian_and_round_trips() {
     ] {
         assert!(resumed.load_state_with(&tmp.0, &wrong).is_err(), "{what}");
     }
+}
+
+/// A copy of the fixture base in its own directory under its pinned name, and
+/// that copy opened and hashed once.
+fn hashed_copy(tmp: &Tmp) -> (PathBuf, Arc<HashedFile>) {
+    let path = tmp.0.join(BASE_FILE);
+    std::fs::copy(dir().join(BASE_FILE), &path).unwrap();
+    let hashed = Arc::new(HashedFile::open(&path).unwrap());
+    assert_eq!(hashed.sha256(), base_identity().sha256);
+    (path, hashed)
+}
+
+fn open_hashed(base_path: PathBuf, base_file: Option<Arc<HashedFile>>) -> Result<P, StepError> {
+    let mut cfg = open_config(16);
+    cfg.base_path = base_path;
+    cfg.base_file = base_file;
+    TapeStepProvider::open_lora(cpu(), DeviceHooks::default(), cfg, lora_init(true))
+}
+
+/// A base handed over already hashed trains to the same bits as one opened
+/// and hashed by the provider, and one handle serves two opens.
+#[test]
+fn a_hashed_base_trains_to_the_bits_of_a_base_opened_by_path() {
+    let tmp = Tmp::new();
+    let (path, hashed) = hashed_copy(&tmp);
+    let mut by_path = open(16, true);
+    let mut by_handle = open_hashed(path.clone(), Some(hashed.clone())).unwrap();
+    let mut again = open_hashed(path, Some(hashed)).unwrap();
+    let want = run_steps(&mut by_path, 0, 2);
+    assert_eq!(run_steps(&mut by_handle, 0, 2), want);
+    assert_eq!(run_steps(&mut again, 0, 2), want);
+    let j = job(10, 3, 1.0, true);
+    for p in [&mut by_path, &mut by_handle] {
+        let mut ext = outside;
+        p.accumulate(&j.view(), BankMode::Overwrite, Some(&mut ext))
+            .unwrap();
+    }
+    assert_eq!(
+        bits_all(&grads_of(&mut by_handle)),
+        bits_all(&grads_of(&mut by_path))
+    );
+}
+
+/// The provider parses the handle it was given, not whatever the path names
+/// later: with other bytes renamed over the path, the handle still opens (its
+/// digest is the pinned one and its bytes are the hashed ones), while an open
+/// by path hashes the new bytes and is refused.
+#[test]
+fn a_hashed_base_is_read_from_its_handle_not_from_its_path() {
+    let tmp = Tmp::new();
+    let (path, hashed) = hashed_copy(&tmp);
+    let other = tmp.0.join("other");
+    std::fs::write(&other, b"not the base").unwrap();
+    std::fs::rename(&other, &path).unwrap();
+
+    let refused = expect_err(open_hashed(path.clone(), None));
+    assert!(refused.to_string().contains("sha256"), "{refused}");
+
+    let mut by_handle = open_hashed(path, Some(hashed)).unwrap();
+    let mut by_path = open(16, true);
+    assert_eq!(
+        run_steps(&mut by_handle, 0, 1),
+        run_steps(&mut by_path, 0, 1)
+    );
+}
+
+/// A handle opened from another path than `base_path`, a handle whose file
+/// was written in place after it was hashed, and a handle whose digest is not
+/// the pin are each refused before the provider opens.
+#[test]
+fn a_hashed_base_of_another_path_a_changed_file_or_another_pin_is_refused() {
+    let tmp = Tmp::new();
+    let (path, hashed) = hashed_copy(&tmp);
+
+    let elsewhere = expect_err(open_hashed(dir().join(BASE_FILE), Some(hashed.clone())));
+    assert!(elsewhere.to_string().contains("base_file"), "{elsewhere}");
+
+    let mut wrong_pin = open_config(16);
+    wrong_pin.base_path = path.clone();
+    wrong_pin.base_file = Some(hashed.clone());
+    wrong_pin.base_id.sha256 = "0".repeat(64);
+    let refused = expect_err(TapeStepProvider::open_lora(
+        cpu(),
+        DeviceHooks::default(),
+        wrong_pin,
+        lora_init(true),
+    ));
+    assert!(refused.to_string().contains("sha256"), "{refused}");
+
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        f.write_all(&[0u8; 8]).unwrap();
+    }
+    let changed = expect_err(open_hashed(path, Some(hashed)));
+    assert!(
+        changed.to_string().contains("changed since it was hashed"),
+        "{changed}"
+    );
 }

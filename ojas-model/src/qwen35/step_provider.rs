@@ -120,10 +120,12 @@
 use std::collections::BTreeSet;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use ojas_autograd::{Tape, Var};
 use ojas_core::{AdamWConfig, Backend, BackendId, Budget, CeChunk, DType, OjasError, Tensor};
 use ojas_data::CounterRng;
+use ojas_io::sha256::HashedFile;
 use ojas_train::lappi::step::{
     check_per_entry, AdamWHyper, BankMode, CheckpointContext, HiddenGrad, ParamSpec, RowTargets,
     SequenceJob, StepError, StepProvider, StorageDtype,
@@ -140,8 +142,9 @@ use crate::qwen35::adapters::{
 use crate::qwen35::bank::{AdapterBank, BankEntry, BankError};
 use crate::qwen35::optim::{apply_all, check_all, AdamWEntry, GradKnown, OptimError};
 use crate::qwen35::{
-    bind_frozen, forward_hidden_lora, fuse_grads, hf_tensors, place_hf_pinned, HfKind, LoraForward,
-    LoraTarget, Qwen35Lora, Qwen35Mixer, Qwen35Params, Qwen35Spec, Qwen35Tables,
+    bind_frozen, forward_hidden_lora, fuse_grads, hf_tensors, place_hf_hashed, place_hf_pinned,
+    HfKind, LoraForward, LoraTarget, Qwen35Lora, Qwen35Mixer, Qwen35Params, Qwen35Spec,
+    Qwen35Tables,
 };
 
 /// Freeze a weight on the device.
@@ -180,6 +183,13 @@ pub struct OpenConfig {
     pub prefix: String,
     /// The single-file base checkpoint.
     pub base_path: PathBuf,
+    /// `base_path` already opened and hashed by the caller
+    /// ([`HashedFile::open`]), or `None` to open and hash it here. When set,
+    /// its path must be `base_path` as given and the base is placed through
+    /// [`place_hf_hashed`]: the pin is checked against the digest taken when
+    /// the caller opened it and the bytes are read from that same open file,
+    /// so the file is read once to hash it, not twice.
+    pub base_file: Option<Arc<HashedFile>>,
     /// The base the run is pinned to: [`place_hf_pinned`] refuses any other.
     pub base_id: BaseIdentity,
     /// Storage of the linear weights, [`DType::F32`] or [`DType::Bf16`].
@@ -1270,16 +1280,39 @@ fn adamw_batch<'a>(
 /// placing a tensor (a short read, a device allocation, a budget refusal on the backend) is the
 /// backend's or the base file's, not the adapter checkpoint's, so it is reported as
 /// [`core_err`] reports any backend error.
+///
+/// With [`OpenConfig::base_file`] set, the handle's path must be `cfg.base_path` (compared as
+/// given, never resolved) and the pin is checked against it ([`place_hf_hashed`]); a handle
+/// opened from any other path is the checkpoint's [`AdapterError::InvalidField`].
 fn load_base<B: Backend>(backend: &B, cfg: &OpenConfig) -> Result<Qwen35Params<Tensor>, StepError> {
-    place_hf_pinned(
-        backend,
-        &cfg.spec,
-        &cfg.base_path,
-        &cfg.base_id,
-        &cfg.prefix,
-        cfg.linears,
-        cfg.table,
-    )
+    match &cfg.base_file {
+        None => place_hf_pinned(
+            backend,
+            &cfg.spec,
+            &cfg.base_path,
+            &cfg.base_id,
+            &cfg.prefix,
+            cfg.linears,
+            cfg.table,
+        ),
+        Some(file) if file.path() != cfg.base_path.as_path() => Err(AdapterError::InvalidField {
+            field: "base_file",
+            detail: format!(
+                "the hashed handle was opened from {}, not the base path {}",
+                file.path().display(),
+                cfg.base_path.display()
+            ),
+        }),
+        Some(file) => place_hf_hashed(
+            backend,
+            &cfg.spec,
+            file,
+            &cfg.base_id,
+            &cfg.prefix,
+            cfg.linears,
+            cfg.table,
+        ),
+    }
     .map_err(|e| match e {
         AdapterError::Core(e) => core_err(e),
         other => adapter_err(other),

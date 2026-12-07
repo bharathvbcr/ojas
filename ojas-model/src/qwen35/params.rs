@@ -22,6 +22,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
+use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -31,6 +32,7 @@ use ojas_core::{
     LE_READ_CHUNK_BYTES,
 };
 use ojas_data::CounterRng;
+use ojas_io::sha256::HashedFile;
 use ojas_io::{
     affine_spec_from_config, bf16_to_f32, f16_to_f32, read_affine_quantized, JsonValue,
     SafeTensors, StDtype,
@@ -39,7 +41,9 @@ use ojas_io::{
 use crate::init::fnv1a;
 use crate::lora::{LoraConfig, LoraSite};
 
-use crate::qwen35::adapters::{verify_base_file, AdapterError, BaseIdentity, QuantStorage};
+use crate::qwen35::adapters::{
+    verify_base_file, verify_hashed_base, AdapterError, BaseIdentity, QuantStorage,
+};
 use crate::qwen35::spec::{Qwen35Mixer, Qwen35Spec};
 
 /// A frozen linear weight of the base: held dense (`Dense`, a tensor or a graph value) or, for a
@@ -1224,6 +1228,40 @@ pub fn place_hf_pinned<B: BackendCore + ?Sized>(
     table: DType,
 ) -> Result<Qwen35Params<Tensor>, AdapterError> {
     let file = verify_base_file(path, expected)?;
+    place_verified(backend, spec, file, expected, prefix, linears, table)
+}
+
+/// [`place_hf_pinned`] of a base the caller has already opened and hashed
+/// ([`ojas_io::sha256::HashedFile::open`]): the pin is checked against the
+/// handle's path and the digest taken when it was opened
+/// ([`verify_hashed_base`]), so the file is not read a second time to hash
+/// it, and the bytes placed are read from that same open file. Errors as for
+/// [`place_hf_pinned`], and [`AdapterError::Unreadable`] when the handle's
+/// length or modification time moved since it was hashed.
+pub fn place_hf_hashed<B: BackendCore + ?Sized>(
+    backend: &B,
+    spec: &Qwen35Spec,
+    base: &HashedFile,
+    expected: &BaseIdentity,
+    prefix: &str,
+    linears: DType,
+    table: DType,
+) -> Result<Qwen35Params<Tensor>, AdapterError> {
+    let file = verify_hashed_base(base, expected)?;
+    place_verified(backend, spec, file, expected, prefix, linears, table)
+}
+
+/// The tail both pinned placements share: the verified handle's header,
+/// then [`place_hf`].
+fn place_verified<B: BackendCore + ?Sized>(
+    backend: &B,
+    spec: &Qwen35Spec,
+    file: File,
+    expected: &BaseIdentity,
+    prefix: &str,
+    linears: DType,
+    table: DType,
+) -> Result<Qwen35Params<Tensor>, AdapterError> {
     let st = SafeTensors::from_file(file).map_err(|e| AdapterError::Unreadable {
         file: expected.file_name.clone(),
         detail: e.detail().to_string(),

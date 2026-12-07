@@ -9,7 +9,8 @@ use crate::error::IoError;
 use crate::posread::ReadAt;
 use std::fs::File;
 use std::io::{ErrorKind, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 const K: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -270,6 +271,101 @@ pub fn open_sha256_hex(path: &Path) -> Result<(File, String), IoError> {
     let hex = handle_sha256_hex(&file)
         .map_err(|e| IoError::wrap(format!("{}: {}", describe(path), e.detail()), e))?;
     Ok((file, hex))
+}
+
+/// A file opened once and hashed once: the handle, the path it was opened
+/// from, and the sha256 of the bytes it held, so a caller can hash a large
+/// file early and parse it later without a second read or a second `open`.
+///
+/// The fields are private and [`HashedFile::open`] is the only constructor,
+/// so a `HashedFile` never pairs a handle with a digest of some other
+/// file. It also records the handle's length and modification time as they
+/// were before hashing; [`HashedFile::unchanged`] compares them again, so a
+/// write through the same file (same inode) between the hash and a later
+/// parse is refused whenever it moved either. Replacing the path (a rename or
+/// a new link) does not reach the handle at all.
+#[derive(Debug)]
+pub struct HashedFile {
+    path: PathBuf,
+    file: File,
+    sha256: String,
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+impl HashedFile {
+    /// Opens and hashes `path` as [`open_sha256_hex`] does, keeping the handle,
+    /// the path, and the length and modification time the handle had before
+    /// it was read. Same errors as [`open_sha256_hex`].
+    pub fn open(path: &Path) -> Result<Self, IoError> {
+        let (file, sha256) = open_sha256_hex(path)?;
+        let meta = file
+            .metadata()
+            .map_err(|e| IoError::io(format!("{}: metadata: {e}", describe(path)), e))?;
+        // `handle_sha256_hex` refused any length change while it read, so this
+        // length is the one hashed. The time is the one after the read: a write
+        // during the read either moved the length (refused above) or moved this
+        // time past what an earlier stat would show, and `unchanged` compares
+        // against this one.
+        Ok(HashedFile {
+            path: path.to_path_buf(),
+            file,
+            sha256,
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        })
+    }
+
+    /// The path the file was opened from, as given.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The sha256 of the bytes the handle held when it was hashed, 64
+    /// lowercase hex characters.
+    pub fn sha256(&self) -> &str {
+        &self.sha256
+    }
+
+    /// `Ok` if the handle's length and modification time are still the ones
+    /// recorded when it was hashed. A change is refused, naming both.
+    /// The check reads the handle's metadata only, never the path or a byte.
+    pub fn unchanged(&self) -> Result<(), IoError> {
+        let meta = self
+            .file
+            .metadata()
+            .map_err(|e| IoError::io(format!("{}: metadata: {e}", describe(&self.path)), e))?;
+        let modified = meta.modified().ok();
+        if meta.len() != self.len || modified != self.modified {
+            return Err(IoError::new(format!(
+                "{}: changed since it was hashed: {} bytes, modified {:?}; now {} bytes, modified {:?}",
+                describe(&self.path),
+                self.len,
+                self.modified,
+                meta.len(),
+                modified
+            )));
+        }
+        Ok(())
+    }
+
+    /// The handle itself, the one that was hashed.
+    pub fn into_file(self) -> File {
+        self.file
+    }
+
+    /// A second handle on the same open file (`File::try_clone`, a duplicated
+    /// descriptor): the same file the digest was taken of, never a new
+    /// `open` of the path. Callers read it with positioned reads, so the
+    /// shared cursor is not used.
+    pub fn try_clone_file(&self) -> Result<File, IoError> {
+        self.file.try_clone().map_err(|e| {
+            IoError::io(
+                format!("{}: duplicate handle: {e}", describe(&self.path)),
+                e,
+            )
+        })
+    }
 }
 
 #[cfg(test)]
@@ -557,5 +653,77 @@ mod tests {
         std::os::unix::fs::symlink(dir.0.join("nowhere"), &dangling).unwrap();
         let err = file_sha256_hex(&dangling).unwrap_err();
         assert!(err.detail().contains("does not resolve"), "{err}");
+    }
+
+    #[test]
+    fn hashed_file_keeps_the_handle_it_hashed_when_the_path_is_replaced() {
+        use crate::posread::read_exact_at;
+        let dir = tmp_dir("sha-hashed-swap");
+        let path = dir.0.join("model.safetensors");
+        let first = pattern(5000);
+        std::fs::write(&path, &first).unwrap();
+        let hashed = HashedFile::open(&path).unwrap();
+        assert_eq!(hashed.sha256(), sha256_hex(&first));
+        assert_eq!(hashed.path(), path.as_path());
+
+        // Another file renamed over the path: the path now names other bytes.
+        let other = dir.0.join("other");
+        let second = pattern(6000).iter().map(|b| b ^ 0x5a).collect::<Vec<u8>>();
+        std::fs::write(&other, &second).unwrap();
+        std::fs::rename(&other, &path).unwrap();
+        assert_eq!(file_sha256_hex(&path).unwrap(), sha256_hex(&second));
+
+        // The kept handle, and a duplicate of it, still read the hashed bytes.
+        hashed.unchanged().unwrap();
+        let dup = hashed.try_clone_file().unwrap();
+        let mut back = vec![0u8; first.len()];
+        read_exact_at(&dup, &mut back, 0).unwrap();
+        assert_eq!(back, first);
+        assert_eq!(handle_sha256_hex(&dup).unwrap(), hashed.sha256());
+    }
+
+    #[test]
+    fn hashed_file_refuses_a_write_through_the_same_file() {
+        use std::io::Write;
+        let dir = tmp_dir("sha-hashed-write");
+        let path = dir.0.join("model.safetensors");
+        std::fs::write(&path, pattern(4096)).unwrap();
+        let hashed = HashedFile::open(&path).unwrap();
+        hashed.unchanged().unwrap();
+
+        // Grown in place (same inode): the length moved.
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        f.write_all(b"tail").unwrap();
+        drop(f);
+        let err = hashed.unchanged().unwrap_err();
+        assert!(
+            err.detail().contains("changed since it was hashed"),
+            "{err}"
+        );
+
+        // Same length, rewritten in place, with the time moved: refused too.
+        std::fs::write(&path, pattern(4096)).unwrap();
+        let hashed = HashedFile::open(&path).unwrap();
+        let f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        let later = hashed.modified.unwrap() + std::time::Duration::from_secs(3600);
+        f.set_modified(later).unwrap();
+        drop(f);
+        let err = hashed.unchanged().unwrap_err();
+        assert!(
+            err.detail().contains("changed since it was hashed"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn hashed_file_refuses_what_open_sha256_hex_refuses() {
+        let dir = tmp_dir("sha-hashed-refuse");
+        let err = HashedFile::open(&dir.0.join("missing")).unwrap_err();
+        assert!(!err.detail().is_empty());
+        let err = HashedFile::open(&dir.0).unwrap_err();
+        assert!(err.detail().contains("not a regular file"), "{err}");
     }
 }

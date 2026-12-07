@@ -57,7 +57,7 @@ use std::io::BufWriter;
 use std::path::Path;
 
 use ojas_core::{Budget, OjasError, Tensor};
-use ojas_io::sha256::open_sha256_hex;
+use ojas_io::sha256::HashedFile;
 use ojas_io::{
     recover_replaced_dir, replace_dir_with_if, AffineLoadError, IoError, SafeTensors,
     SafeTensorsWriter, StDtype, TensorSpec,
@@ -637,6 +637,42 @@ fn check_base(base: &BaseIdentity) -> Result<(), AdapterError> {
 /// strings). The base file carries no quantizer record to compare it with;
 /// the sha256 is what binds the record to the bytes.
 pub fn verify_base_file(path: &Path, expected: &BaseIdentity) -> Result<File, AdapterError> {
+    let found_name = check_base_name(path, expected)?;
+    let hashed = HashedFile::open(path).map_err(|e| AdapterError::Unreadable {
+        file: found_name.to_string(),
+        detail: e.detail().to_string(),
+    })?;
+    check_base_digest(&hashed, expected)?;
+    Ok(hashed.into_file())
+}
+
+/// [`verify_base_file`] of a file the caller has already opened and hashed
+/// ([`HashedFile::open`]): the same name and sha256 checks, against the path
+/// the handle was opened from and the digest taken then, with no second read
+/// and no second `open`. The handle returned is a duplicate of `base`'s
+/// (the same open file), so the caller parses the bytes that were hashed.
+///
+/// One check is added: the handle's length and modification time must still
+/// be the ones it had when it was hashed ([`HashedFile::unchanged`]), so a
+/// write through the same file in the time between is refused
+/// ([`AdapterError::Unreadable`]) when it moved either.
+pub fn verify_hashed_base(
+    base: &HashedFile,
+    expected: &BaseIdentity,
+) -> Result<File, AdapterError> {
+    let found_name = check_base_name(base.path(), expected)?;
+    let unreadable = |e: IoError| AdapterError::Unreadable {
+        file: found_name.to_string(),
+        detail: e.detail().to_string(),
+    };
+    check_base_digest(base, expected)?;
+    base.unchanged().map_err(unreadable)?;
+    base.try_clone_file().map_err(unreadable)
+}
+
+/// `expected` held to the layout's rules (`check_base`), then the last
+/// component of `path` compared with `expected.file_name`; the name found.
+fn check_base_name<'p>(path: &'p Path, expected: &BaseIdentity) -> Result<&'p str, AdapterError> {
     check_base(expected)?;
     let found_name = path
         .file_name()
@@ -648,17 +684,17 @@ pub fn verify_base_file(path: &Path, expected: &BaseIdentity) -> Result<File, Ad
             found: found_name.to_string(),
         });
     }
-    let (file, found) = open_sha256_hex(path).map_err(|e| AdapterError::Unreadable {
-        file: found_name.to_string(),
-        detail: e.detail().to_string(),
-    })?;
-    if found != expected.sha256 {
+    Ok(found_name)
+}
+
+fn check_base_digest(base: &HashedFile, expected: &BaseIdentity) -> Result<(), AdapterError> {
+    if base.sha256() != expected.sha256 {
         return Err(AdapterError::BaseMismatch {
             expected: expected.sha256.clone(),
-            found,
+            found: base.sha256().to_string(),
         });
     }
-    Ok(file)
+    Ok(())
 }
 
 fn numel(name: &str, shape: &[usize]) -> Result<usize, AdapterError> {

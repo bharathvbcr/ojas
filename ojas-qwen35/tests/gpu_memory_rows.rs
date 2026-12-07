@@ -1269,6 +1269,7 @@ fn tape_provider(snap: &Snapshot, ids: &[u32], mut r: Row, clip: bool) -> Row {
         prefix: cfg.tower_prefix.clone(),
         base_id: provider_base_identity(&weights),
         base_path: weights,
+        base_file: None,
         linears: DType::Bf16,
         table: DType::Bf16,
         widest: n,
