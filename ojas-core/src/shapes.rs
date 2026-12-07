@@ -35,6 +35,7 @@ use crate::{AttentionOpts, CeChunk, DType, GdnInputs, OjasError, Tensor, GDN_CHE
 const EMBEDDING_FORWARD: &str = "embedding_forward";
 const EMBEDDING_BACKWARD: &str = "embedding_backward";
 const LINEAR_FORWARD: &str = "linear_forward";
+const LINEAR_ACCUMULATE: &str = "linear_accumulate";
 const LINEAR_BACKWARD: &str = "linear_backward";
 const RMS_NORM_FORWARD: &str = "rms_norm_forward";
 const RMS_NORM_BACKWARD: &str = "rms_norm_backward";
@@ -639,6 +640,31 @@ pub fn linear_forward_dims(input: &Tensor, weight: &Tensor) -> Result<LinearDims
     const OP: &str = LINEAR_FORWARD;
     matmul_operands(OP, &[input, weight])?;
     linear_dims(OP, input, weight)
+}
+
+/// [`crate::BackendFloat::linear_accumulate`]: `input` and `weight` by the rules of
+/// [`linear_forward_dims`], and `acc` an `F32` tensor of the product's shape, all reported as
+/// `linear_accumulate`.
+pub fn linear_accumulate_dims(
+    acc: &Tensor,
+    input: &Tensor,
+    weight: &Tensor,
+) -> Result<LinearDims, OjasError> {
+    const OP: &str = LINEAR_ACCUMULATE;
+    matmul_operands(OP, &[input, weight])?;
+    f32_operands(OP, &[acc])?;
+    let dims = linear_dims(OP, input, weight)?;
+    if acc.shape() != dims.out_shape.as_slice() {
+        return Err(refuse(
+            OP,
+            format!(
+                "accumulator shape {:?} != product shape {:?}",
+                acc.shape(),
+                dims.out_shape
+            ),
+        ));
+    }
+    Ok(dims)
 }
 
 /// [`crate::BackendModule::linear_backward`]: as the forward, plus `grad_output`

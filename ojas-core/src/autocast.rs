@@ -1134,6 +1134,27 @@ impl<B: Backend> BackendFloat for Autocast<B> {
         Ok(())
     }
 
+    /// Outside a region the inner op, as every pass-through op. Inside one, this wrapper's own
+    /// [`BackendModule::linear_forward`] (rounded operands, rounded and tagged product) and then
+    /// its [`BackendFloat::residual_add_forward`], so the sum is the one those two calls make
+    /// and is promoted by the same rule.
+    fn linear_accumulate(
+        &self,
+        acc: &mut Tensor,
+        input: &Tensor,
+        weight: &Tensor,
+    ) -> Result<(), OjasError> {
+        if !self.region()? {
+            self.inner.linear_accumulate(acc, input, weight)?;
+            self.wrote(acc);
+            return Ok(());
+        }
+        crate::linear_accumulate_dims(acc, input, weight)?;
+        let product = self.linear_forward(input, weight)?;
+        *acc = self.residual_add_forward(acc, &product)?;
+        Ok(())
+    }
+
     fn scale_grad(&self, grad: &mut Tensor, scale: f32) -> Result<(), OjasError> {
         self.pass()?;
         self.inner.scale_grad(grad, scale)?;

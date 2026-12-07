@@ -156,6 +156,7 @@ pub fn call<B: Backend + ?Sized>(b: &B, name: &str) -> Option<Result<(), OjasErr
         "embedding_forward" => b.embedding_forward(&t, &t).map(|_| ()),
         "embedding_backward" => b.embedding_backward(&t, &t, &t).map(|_| ()),
         "linear_forward" => b.linear_forward(&t, &t).map(|_| ()),
+        "linear_accumulate" => b.linear_accumulate(&mut m, &t, &t).map(|_| ()),
         "linear_backward" => b.linear_backward(&t, &t, &t).map(|_| ()),
         "linear_backward_input" => b.linear_backward_input(&t, &t, &t).map(|_| ()),
         "linear_backward_weight" => b.linear_backward_weight(&t, &t, &t).map(|_| ()),

@@ -90,10 +90,12 @@ fn the_call_table_covers_every_op() {
     // trainer, which still ends with `sync` and `download`; so `refused`
     // rises by one. 115 since `upload_from` (`ojas_core::upload_from`):
     // polled, as `upload` is. It makes a tensor and never finishes the
-    // trainer, so `refused` rises by one.
+    // trainer, so `refused` rises by one. 116 since `linear_accumulate`: a
+    // compute op named nowhere in this file, so it is polled and `refused`
+    // rises by one.
     assert_eq!(
         ops.len(),
-        115,
+        116,
         "op count changed: pin the new op's admission"
     );
 }
@@ -197,8 +199,9 @@ fn a_tripped_gate_refuses_polling_ops_without_repolling_and_keeps_commit_ops_ope
     // 105 since the seven vision ops (109 ops less the same four); 109 since
     // the four CNN ops (113 ops less the same four); 110 since `lend_host`
     // (114 ops less the same four), polled and not in NEVER_POLL; 111 since
-    // `upload_from` (115 ops less the same four), polled as `upload` is.
-    assert_eq!(refused, 111);
+    // `upload_from` (115 ops less the same four), polled as `upload` is;
+    // 112 since `linear_accumulate` (116 ops less the same four).
+    assert_eq!(refused, 112);
     assert_eq!(
         polls.load(Ordering::SeqCst),
         1,

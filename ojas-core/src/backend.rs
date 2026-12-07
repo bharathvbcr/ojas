@@ -1643,6 +1643,29 @@ pub trait BackendFloat: BackendModule {
         Ok(())
     }
 
+    /// `acc += input @ weight^T`: the sum [`crate::BackendModule::linear_forward`] of `input` and `weight`
+    /// followed by [`Self::residual_add_forward`] of `acc` and that product
+    /// would give, bit for bit, with no product tensor in between. `acc` is `F32` and shaped
+    /// like the product. Validate with [`crate::linear_accumulate_dims`].
+    ///
+    /// The default validates (refusing under `linear_accumulate`), then composes those two ops
+    /// and replaces `acc` with the sum, so every backend answers it with the bits of the
+    /// unfused pair. A backend that overrides it may add the product into a uniquely owned
+    /// `acc` in place ([`Tensor::device_buffer_mut`]) when that gives the same bits, and
+    /// replaces a shared one with a new tensor (the other handles keep the old values). On an
+    /// error after validation `acc`'s values are unspecified: the caller discards it.
+    fn linear_accumulate(
+        &self,
+        acc: &mut Tensor,
+        input: &Tensor,
+        weight: &Tensor,
+    ) -> Result<(), OjasError> {
+        crate::linear_accumulate_dims(acc, input, weight)?;
+        let product = self.linear_forward(input, weight)?;
+        *acc = self.residual_add_forward(acc, &product)?;
+        Ok(())
+    }
+
     /// `grad *= scale`, for a gradient its caller owns: the loss seed a
     /// tape applies to a loss's unit gradient when the walk was not seeded
     /// with exactly 1 (a trainer averaging K micro-batches seeds `1 / K`).
@@ -3064,6 +3087,7 @@ macro_rules! with_backend_methods {
             pure fn optimizer_scratch_bytes(&self, kind: $crate::OptimizerKind, rows: usize, cols: usize) -> Result<Option<u64>, $crate::OjasError>;
             op fn sync(&self) -> Result<(), $crate::OjasError>;
             op fn accumulate_grad(&self, acc: &mut $crate::Tensor, grad: &$crate::Tensor) -> Result<(), $crate::OjasError>;
+            op fn linear_accumulate(&self, acc: &mut $crate::Tensor, input: &$crate::Tensor, weight: &$crate::Tensor) -> Result<(), $crate::OjasError>;
             op fn scale_grad(&self, grad: &mut $crate::Tensor, scale: f32) -> Result<(), $crate::OjasError>;
             op fn linear_cross_entropy_mean(&self, input: &$crate::Tensor, weight: &$crate::Tensor, targets: &$crate::Tensor, ignore_index: Option<u32>, chunk: $crate::CeChunk, grads: $crate::CeGrads) -> Result<$crate::LinearCe, $crate::OjasError>;
             op fn cached_attention_forward(&self, q: &$crate::Tensor, k_cache: &$crate::Tensor, v_cache: &$crate::Tensor, kv_len: usize, window: Option<usize>) -> Result<$crate::Tensor, $crate::OjasError>;
@@ -3171,6 +3195,7 @@ macro_rules! emit_in_group {
     (float, l2_normalize_backward, $($then:tt)*) => { $($then)* };
     (float, clip_grad_norm, $($then:tt)*) => { $($then)* };
     (float, accumulate_grad, $($then:tt)*) => { $($then)* };
+    (float, linear_accumulate, $($then:tt)*) => { $($then)* };
     (float, scale_grad, $($then:tt)*) => { $($then)* };
     (int, argmax_rows, $($then:tt)*) => { $($then)* };
     (int, topk_rows, $($then:tt)*) => { $($then)* };
@@ -3635,8 +3660,20 @@ pub(crate) mod tests {
         ) -> Result<Tensor, OjasError> {
             Err(none("embedding_backward"))
         }
-        fn linear_forward(&self, _: &Tensor, _: &Tensor) -> Result<Tensor, OjasError> {
-            Err(none("linear_forward"))
+        /// A host product, so the default `linear_accumulate` can be checked end to end.
+        fn linear_forward(&self, x: &Tensor, w: &Tensor) -> Result<Tensor, OjasError> {
+            let dims = crate::linear_forward_dims(x, w)?;
+            let (x_values, w_values) = (x.to_f32_vec()?, w.to_f32_vec()?);
+            let (k, n) = (dims.in_features, dims.out_features);
+            let mut out = vec![0.0f32; dims.rows * n];
+            for (r, row) in out.chunks_mut(n).enumerate() {
+                for (o, value) in row.iter_mut().enumerate() {
+                    *value = (0..k)
+                        .map(|i| x_values[r * k + i] * w_values[o * k + i])
+                        .sum();
+                }
+            }
+            Tensor::from_f32(&out, &dims.out_shape, &self.budget)
         }
         fn linear_backward(
             &self,
@@ -4153,6 +4190,7 @@ pub(crate) mod tests {
             op(backend.embedding_forward(&t, &t)),
             op(backend.embedding_backward(&t, &t, &t)),
             op(backend.linear_forward(&t, &t)),
+            op(backend.linear_accumulate(&mut m, &t, &t)),
             op(backend.linear_backward(&t, &t, &t)),
             op(backend.linear_backward_input(&t, &t, &t)),
             op(backend.linear_backward_weight(&t, &t, &t)),
@@ -4289,6 +4327,7 @@ pub(crate) mod tests {
             "embedding_forward",
             "embedding_backward",
             "linear_forward",
+            "linear_accumulate",
             "linear_backward",
             "linear_backward_input",
             "linear_backward_weight",
@@ -4496,6 +4535,7 @@ pub(crate) mod tests {
                     "l2_normalize_backward",
                     "clip_grad_norm",
                     "accumulate_grad",
+                    "linear_accumulate",
                     "scale_grad",
                 ],
             ),
@@ -4992,6 +5032,35 @@ pub(crate) mod tests {
             refuse_unsupported_metal_gdn(BackendId::Cpu, dk, dv).unwrap();
             refuse_unsupported_metal_gdn(BackendId::Wgpu, dk, dv).unwrap();
         }
+    }
+
+    /// The default `linear_accumulate` is `linear_forward` then `residual_add_forward` (here the
+    /// stub's host sum over the CPU product), and refuses a malformed call under its own name
+    /// before composing, leaving `acc` as it was.
+    #[test]
+    fn default_linear_accumulate_is_the_product_then_the_add() {
+        let budget = Budget::new(1 << 12);
+        let backend = NoUpload {
+            id: BackendId::Cpu,
+            budget: budget.clone(),
+        };
+        let x = Tensor::from_f32(&[1.0, 2.0, -1.0, 0.5], &[2, 2], &budget).unwrap();
+        let w = Tensor::from_f32(&[1.0, 0.0, 0.25, -2.0, 3.0, 1.0], &[3, 2], &budget).unwrap();
+        let base = [0.5f32, -1.0, 2.0, 4.0, 0.0, -3.0];
+        let mut acc = Tensor::from_f32(&base, &[2, 3], &budget).unwrap();
+        backend.linear_accumulate(&mut acc, &x, &w).unwrap();
+        // x @ w^T = [[1, -3.75, 5], [-1, -1.25, -2.5]], plus base.
+        assert_eq!(
+            acc.to_f32_vec().unwrap(),
+            [1.5, -4.75, 7.0, 3.0, -1.25, -5.5]
+        );
+
+        let mut wrong = Tensor::from_f32(&[0.0; 4], &[2, 2], &budget).unwrap();
+        match backend.linear_accumulate(&mut wrong, &x, &w) {
+            Err(OjasError::Shape { op, .. }) => assert_eq!(op, "linear_accumulate"),
+            other => panic!("expected a linear_accumulate refusal, got {other:?}"),
+        }
+        assert_eq!(wrong.to_f32_vec().unwrap(), [0.0; 4]);
     }
 
     #[test]

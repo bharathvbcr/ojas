@@ -61,6 +61,7 @@ const OUTSIDE_THE_SAM_SET: &[&str] = &[
     "id",
     "kv_cache_write",
     "lend_host",
+    "linear_accumulate",
     "linear_backward",
     "linear_backward_input",
     "linear_backward_weight",
