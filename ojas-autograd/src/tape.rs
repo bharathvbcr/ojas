@@ -44,6 +44,14 @@ enum Rec {
         x: usize,
         w: usize,
     },
+    /// `base + x @ w^T` ([`Tape::linear_acc`]): the value [`Rec::Linear`] of `x` and `w` followed
+    /// by [`Rec::Add`] of `base` and that product gives, and the backward those two records make,
+    /// with no product node between them.
+    LinearAcc {
+        base: usize,
+        x: usize,
+        w: usize,
+    },
     /// `x @ dequant(q)^T` over a frozen, resident affine-quantised weight
     /// ([`Tape::linear_q`]). The record holds `q` (three shared tensors, the
     /// precedent being `Rope`'s tables); the dequantised `[out, in]` bf16
@@ -376,7 +384,24 @@ impl Rec {
     /// The same record with every node index `i >= from` moved to
     /// `i - from + to`: a segment recorded from `from`, replayed from `to`.
     fn moved(self, from: usize, to: usize) -> Self {
-        let m = |i: usize| if i >= from { i - from + to } else { i };
+        self.map_nodes(&|i: usize| if i >= from { i - from + to } else { i })
+    }
+
+    /// Whether this record names node `node` (an input, or the record's own
+    /// output index where it keeps one).
+    fn names(&self, node: usize) -> bool {
+        let hit = std::cell::Cell::new(false);
+        drop(self.clone().map_nodes(&|i: usize| {
+            if i == node {
+                hit.set(true);
+            }
+            i
+        }));
+        hit.get()
+    }
+
+    /// The same record with every node index `i` replaced by `m(i)`.
+    fn map_nodes(self, m: &dyn Fn(usize) -> usize) -> Self {
         match self {
             Rec::Leaf => Rec::Leaf,
             Rec::Frozen => Rec::Frozen,
@@ -385,6 +410,11 @@ impl Rec {
                 ids,
             },
             Rec::Linear { x, w } => Rec::Linear { x: m(x), w: m(w) },
+            Rec::LinearAcc { base, x, w } => Rec::LinearAcc {
+                base: m(base),
+                x: m(x),
+                w: m(w),
+            },
             Rec::LinearQ { x, q } => Rec::LinearQ { x: m(x), q },
             Rec::Rms { x, w, eps } => Rec::Rms {
                 x: m(x),
@@ -696,6 +726,13 @@ pub struct Tape<B: Backend = CpuBackend> {
     /// Set while [`Tape::checkpoint`] records a segment, where a nested
     /// checkpoint is refused.
     in_segment: bool,
+    /// Per node: consumed by [`Tape::linear_acc`], so no later record or
+    /// [`Tape::value`] may read it.
+    consumed: Vec<bool>,
+    /// The lowest node whose value [`Tape::linear_acc`] may take: the start of
+    /// the segment being recorded or replayed, 0 outside one. A value below it
+    /// is an input that a replay reads again.
+    floor: usize,
 }
 
 impl<B: Backend> Tape<B> {
@@ -707,6 +744,8 @@ impl<B: Backend> Tape<B> {
             ops: Vec::new(),
             segments: Vec::new(),
             in_segment: false,
+            consumed: Vec::new(),
+            floor: 0,
         }
     }
 
@@ -721,10 +760,12 @@ impl<B: Backend> Tape<B> {
         self.grads.clear();
         self.ops.clear();
         self.segments.clear();
+        self.consumed.clear();
         self.values.shrink_to_fit();
         self.grads.shrink_to_fit();
         self.ops.shrink_to_fit();
         self.segments.shrink_to_fit();
+        self.consumed.shrink_to_fit();
     }
 
     /// Record a leaf. A host tensor on a device backend is uploaded first.
@@ -785,11 +826,10 @@ impl<B: Backend> Tape<B> {
         self.place(host)
     }
 
+    /// `var`'s value. A variable consumed by [`Tape::linear_acc`] is refused.
     pub fn value(&self, var: Var) -> Result<&Tensor, OjasError> {
-        self.values.get(var.0).ok_or_else(|| OjasError::OutOfRange {
-            op: "Tape::value",
-            detail: "variable is not on this tape".to_string(),
-        })
+        let index = self.index(var, "Tape::value")?;
+        Ok(&self.values[index])
     }
 
     pub fn grad(&self, var: Var) -> Option<&Tensor> {
@@ -812,6 +852,12 @@ impl<B: Backend> Tape<B> {
 
     fn index(&self, var: Var, op: &'static str) -> Result<usize, OjasError> {
         if var.0 < self.values.len() {
+            if self.consumed[var.0] {
+                return Err(OjasError::Shape {
+                    op,
+                    detail: format!("variable {} was consumed by Tape::linear_acc", var.0),
+                });
+            }
             Ok(var.0)
         } else {
             Err(OjasError::OutOfRange {
@@ -831,6 +877,27 @@ impl<B: Backend> Tape<B> {
         let x = self.index(x, "Tape::linear")?;
         let w = self.index(w, "Tape::linear")?;
         self.record(Rec::Linear { x, w })
+    }
+
+    /// `base + x @ w^T`, consuming `base`: the value and the gradients of [`Tape::linear`] of
+    /// `x` and `w` followed by [`Tape::add`] of `base` and that product, bit for bit on any
+    /// backend whose [`ojas_core::BackendFloat::linear_accumulate`] keeps its contract, with no
+    /// product node on the tape. The forward is that one backend call; the backward hands the
+    /// incoming gradient to `base` and then runs the linear's backward, the calls and order of
+    /// the unfused pair's.
+    ///
+    /// After this returns, `base` is consumed: a later record that reads it, or
+    /// [`Tape::value`] of it, is refused. When no record will read `base`'s value again (it is
+    /// not a leaf, not `x` or `w`, not an input of the checkpointed segment being recorded,
+    /// and no record since it names it) the backend is handed that value itself, so it can add into
+    /// it in place; otherwise it gets a copy of the handle. `base` must be `F32` and shaped like
+    /// the product ([`ojas_core::linear_accumulate_dims`]).
+    pub fn linear_acc(&mut self, base: Var, x: Var, w: Var) -> Result<Var, OjasError> {
+        const OP: &str = "Tape::linear_acc";
+        let base = self.index(base, OP)?;
+        let x = self.index(x, OP)?;
+        let w = self.index(w, OP)?;
+        self.record(Rec::LinearAcc { base, x, w })
     }
 
     /// `x @ W^T` where `W` is the dequantisation of the frozen, resident affine-quantised
@@ -1610,8 +1677,10 @@ impl<B: Backend> Tape<B> {
         }
         let start = self.values.len();
         self.in_segment = true;
+        self.floor = start;
         let recorded = body(self);
         self.in_segment = false;
+        self.floor = 0;
         let outputs = match recorded.and_then(|outs| self.segment_outputs(OP, start, &outs)) {
             Ok(outputs) => outputs,
             Err(err) => {
@@ -1677,8 +1746,56 @@ impl<B: Backend> Tape<B> {
     /// Run `rec`'s forward on the backend and push the value with the
     /// completed record. Nothing is pushed on an error.
     fn record(&mut self, rec: Rec) -> Result<Var, OjasError> {
+        if let Rec::LinearAcc { base, x, w } = rec {
+            return self.record_linear_acc(base, x, w);
+        }
         let (value, rec) = self.run_op(rec)?;
         Ok(self.push(value, rec))
+    }
+
+    /// [`Tape::record`] for a [`Rec::LinearAcc`]: the forward
+    /// ([`ojas_core::BackendFloat::linear_accumulate`]) is handed `base`'s own value when
+    /// nothing will read that value again, so a backend can add into it in place, and a copy of
+    /// the handle otherwise. Either way `base` is consumed once the record is pushed; it is also
+    /// consumed when the backend returns an error after taking the value, whose contents are
+    /// then unspecified. A call [`ojas_core::linear_accumulate_dims`] refuses consumes nothing.
+    ///
+    /// The value is taken only when `base` is at or above [`Tape::floor`] (a replay reads
+    /// what is below again), is not a leaf (a caller's tensor), is neither `x` nor `w` (this
+    /// record reads them in its backward), and no record after it names it (a record before
+    /// this one could read it in its backward). That last check walks the records from `base`
+    /// on, which in a LoRA site are the few between the base product and the add.
+    fn record_linear_acc(&mut self, base: usize, x: usize, w: usize) -> Result<Var, OjasError> {
+        // Refused before `base` is consumed, so a malformed call leaves the tape as it was.
+        ojas_core::linear_accumulate_dims(&self.values[base], &self.values[x], &self.values[w])?;
+        let rec = Rec::LinearAcc { base, x, w };
+        let takeable = base >= self.floor
+            && base != x
+            && base != w
+            && !matches!(self.ops[base], Rec::Leaf | Rec::Frozen)
+            && !self.ops[base + 1..].iter().any(|r| r.names(base));
+        if !takeable {
+            let (value, rec) = self.run_op(rec)?;
+            self.consumed[base] = true;
+            return Ok(self.push(value, rec));
+        }
+        // `x`'s handle holds the slot while `base`'s value is out, and the
+        // product's own handle replaces it before this returns: a consumed
+        // node keeps its shape (`acc` compares it) and nothing reads it.
+        let held = self.values[x].clone();
+        let value = std::mem::replace(&mut self.values[base], held);
+        let summed = linear_acc_forward(&self.backend, value, &self.values[x], &self.values[w]);
+        self.consumed[base] = true;
+        match summed {
+            Ok(sum) => {
+                self.values[base] = sum.clone();
+                Ok(self.push(sum, rec))
+            }
+            Err((left, err)) => {
+                self.values[base] = left;
+                Err(err)
+            }
+        }
     }
 
     /// The forward of one record, whose inputs are already on the tape:
@@ -1700,6 +1817,11 @@ impl<B: Backend> Tape<B> {
                 (y, Rec::Embed { table, ids })
             }
             Rec::Linear { x, w } => (be.linear_forward(&v[x], &v[w])?, rec),
+            Rec::LinearAcc { base, x, w } => {
+                let sum = linear_acc_forward(be, v[base].clone(), &v[x], &v[w])
+                    .map_err(|(_, err)| err)?;
+                (sum, rec)
+            }
             Rec::LinearQ { x, ref q } => {
                 // The dequantised weight lives for this arm only: it is never pushed.
                 let w = be.dequant_affine_bf16(q.packed(), q.scales(), q.biases(), q.spec())?;
@@ -2208,10 +2330,13 @@ impl<B: Backend> Tape<B> {
         }
         let base = self.values.len();
         let start = self.segments[seg].start;
-        for i in 0..self.segments[seg].ops.len() {
+        self.floor = base;
+        let recorded = (0..self.segments[seg].ops.len()).try_for_each(|i| {
             let rec = self.segments[seg].ops[i].clone().moved(start, base);
-            self.record(rec)?;
-        }
+            self.record(rec).map(drop)
+        });
+        self.floor = 0;
+        recorded?;
         for (k, grad) in pending.into_iter().enumerate() {
             let out = base + self.segments[seg].outputs[k];
             self.grads[out] = grad;
@@ -2227,6 +2352,7 @@ impl<B: Backend> Tape<B> {
         self.values.truncate(len);
         self.grads.truncate(len);
         self.ops.truncate(len);
+        self.consumed.truncate(len);
     }
 
     /// The record at `index`, for one backward step. A fused cross-entropy's
@@ -2256,11 +2382,12 @@ impl<B: Backend> Tape<B> {
                     .embedding_backward(&self.values[table], &ids, grad)?;
                 self.acc(table, gx)
             }
-            Rec::Linear { x, w } if self.is_frozen(w) => {
-                let xv = self.values[x].clone();
-                let wv = self.values[w].clone();
-                let gx = self.backend.linear_backward_input(&xv, &wv, grad)?;
-                self.acc(x, gx)
+            Rec::Linear { x, w } => self.linear_grads(x, w, grad),
+            // `Rec::Add`'s backward into `base`, then `Rec::Linear`'s with the
+            // same gradient: the unfused pair's calls in the walk's order.
+            Rec::LinearAcc { base, x, w } => {
+                self.acc(base, grad.clone())?;
+                self.linear_grads(x, w, grad)
             }
             Rec::LinearQ { x, q } => {
                 let xv = self.values[x].clone();
@@ -2272,24 +2399,6 @@ impl<B: Backend> Tape<B> {
                 )?;
                 let gx = self.backend.linear_backward_input(&xv, &wv, grad)?;
                 self.acc(x, gx)
-            }
-            // A frozen input with a trainable weight: no input gradient is
-            // formed, as for a frozen weight above. The weight gradient is
-            // `linear_backward_weight`'s, the full path's `grad_weight` bit
-            // for bit. (Both frozen is the arm above, which keeps the dX-only
-            // call; a frozen `x` then drops its gradient in `acc`.)
-            Rec::Linear { x, w } if self.is_frozen(x) => {
-                let xv = self.values[x].clone();
-                let wv = self.values[w].clone();
-                let gw = self.backend.linear_backward_weight(&xv, &wv, grad)?;
-                self.acc(w, gw)
-            }
-            Rec::Linear { x, w } => {
-                let xv = self.values[x].clone();
-                let wv = self.values[w].clone();
-                let (gx, gw) = self.backend.linear_backward(&xv, &wv, grad)?;
-                self.acc(x, gx)?;
-                self.acc(w, gw)
             }
             Rec::Rms { x, w, eps } => {
                 let xv = self.values[x].clone();
@@ -2835,7 +2944,31 @@ impl<B: Backend> Tape<B> {
         self.values.push(value);
         self.grads.push(None);
         self.ops.push(op);
+        self.consumed.push(false);
         Var(id)
+    }
+
+    /// The backward of `x @ w^T` into `x` and `w`, for [`Rec::Linear`] and
+    /// [`Rec::LinearAcc`].
+    fn linear_grads(&mut self, x: usize, w: usize, grad: &Tensor) -> Result<(), OjasError> {
+        let xv = self.values[x].clone();
+        let wv = self.values[w].clone();
+        if self.is_frozen(w) {
+            let gx = self.backend.linear_backward_input(&xv, &wv, grad)?;
+            return self.acc(x, gx);
+        }
+        // A frozen input with a trainable weight: no input gradient is
+        // formed, as for a frozen weight above. The weight gradient is
+        // `linear_backward_weight`'s, the full path's `grad_weight` bit
+        // for bit. (Both frozen is the branch above, which keeps the dX-only
+        // call; a frozen `x` then drops its gradient in `acc`.)
+        if self.is_frozen(x) {
+            let gw = self.backend.linear_backward_weight(&xv, &wv, grad)?;
+            return self.acc(w, gw);
+        }
+        let (gx, gw) = self.backend.linear_backward(&xv, &wv, grad)?;
+        self.acc(x, gx)?;
+        self.acc(w, gw)
     }
 
     /// An input, weight and bias gradient into their nodes.
@@ -2913,6 +3046,20 @@ impl<B: Backend> Tape<B> {
             self.grads[id] = Some(grad);
         }
         Ok(())
+    }
+}
+
+/// [`ojas_core::BackendFloat::linear_accumulate`] into `acc`: the sum, or the error with what
+/// is left of `acc` (its contents unspecified once the backend has taken it).
+fn linear_acc_forward<B: Backend>(
+    be: &B,
+    mut acc: Tensor,
+    x: &Tensor,
+    w: &Tensor,
+) -> Result<Tensor, (Tensor, OjasError)> {
+    match be.linear_accumulate(&mut acc, x, w) {
+        Ok(()) => Ok(acc),
+        Err(err) => Err((acc, err)),
     }
 }
 
