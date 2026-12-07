@@ -888,8 +888,9 @@ impl<B: Backend> Tape<B> {
     ///
     /// After this returns, `base` is consumed: a later record that reads it, or
     /// [`Tape::value`] of it, is refused. When no record will read `base`'s value again (it is
-    /// not a leaf, not `x` or `w`, not an input of the checkpointed segment being recorded,
-    /// and no record since it names it) the backend is handed that value itself, so it can add into
+    /// not a leaf or a checkpoint output, not `x` or `w`, not an input of the checkpointed
+    /// segment being recorded, and no record from its own on names it, so the record that
+    /// produced it does not read its own output in its backward) the backend is handed that value itself, so it can add into
     /// it in place; otherwise it gets a copy of the handle. `base` must be `F32` and shaped like
     /// the product ([`ojas_core::linear_accumulate_dims`]).
     pub fn linear_acc(&mut self, base: Var, x: Var, w: Var) -> Result<Var, OjasError> {
@@ -1761,10 +1762,14 @@ impl<B: Backend> Tape<B> {
     /// then unspecified. A call [`ojas_core::linear_accumulate_dims`] refuses consumes nothing.
     ///
     /// The value is taken only when `base` is at or above [`Tape::floor`] (a replay reads
-    /// what is below again), is not a leaf (a caller's tensor), is neither `x` nor `w` (this
-    /// record reads them in its backward), and no record after it names it (a record before
-    /// this one could read it in its backward). That last check walks the records from `base`
-    /// on, which in a LoRA site are the few between the base product and the add.
+    /// what is below again), is neither a leaf (a caller's tensor) nor a checkpoint output (its
+    /// handle is the segment's returned value, and a replay does not recompute it), is neither
+    /// `x` nor `w` (this record reads them in its backward), and no record from `base` on names
+    /// it. The walk starts AT `base`, not after it: a record that reads its own output in its
+    /// backward (tanh, softmax, both attentions) keeps that output's index in the record
+    /// ([`Rec::names`] sees every index a record holds through the one `map_nodes`), so the
+    /// producing record is found too; a handover would otherwise let it read the sum. On a LoRA
+    /// site the walk covers the few records between the base product and the add.
     fn record_linear_acc(&mut self, base: usize, x: usize, w: usize) -> Result<Var, OjasError> {
         // Refused before `base` is consumed, so a malformed call leaves the tape as it was.
         ojas_core::linear_accumulate_dims(&self.values[base], &self.values[x], &self.values[w])?;
@@ -1772,8 +1777,8 @@ impl<B: Backend> Tape<B> {
         let takeable = base >= self.floor
             && base != x
             && base != w
-            && !matches!(self.ops[base], Rec::Leaf | Rec::Frozen)
-            && !self.ops[base + 1..].iter().any(|r| r.names(base));
+            && !matches!(self.ops[base], Rec::Leaf | Rec::Frozen | Rec::Checkpoint { .. })
+            && !self.ops[base..].iter().any(|r| r.names(base));
         if !takeable {
             let (value, rec) = self.run_op(rec)?;
             self.consumed[base] = true;

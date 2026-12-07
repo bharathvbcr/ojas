@@ -338,3 +338,96 @@ fn t_eye<B: Backend>(t: &mut Tape<B>) -> Var {
     t.frozen_leaf(Tensor::from_f32(&eye, &[RANK, RANK], &Budget::new(1 << 20)).unwrap())
         .unwrap()
 }
+
+/// Which record produces the base: one that reads its own output in its backward.
+#[derive(Clone, Copy, Debug)]
+enum Producer {
+    Tanh,
+    Softmax,
+    CausalSdpa,
+    Attention,
+    /// A checkpointed segment's output.
+    Checkpoint,
+}
+
+/// `producer(..) + h b^T`, fused or as the linear and the add, and the leaves whose gradients
+/// are compared. The attention producers take the [1, 1, ROWS, OUT] shape of their output.
+fn own_output_graph<B: Backend>(
+    t: &mut Tape<B>,
+    producer: Producer,
+    fused: bool,
+) -> (Var, Vec<Var>) {
+    let b1 = t.leaf(host(6, &[OUT, RANK], -0.2, 0.2)).unwrap();
+    let a1 = t.leaf(host(4, &[RANK, DIM], -0.3, 0.3)).unwrap();
+    let w1 = t.frozen_leaf(host(2, &[OUT, DIM], -0.5, 0.5)).unwrap();
+    let attn = matches!(producer, Producer::CausalSdpa | Producer::Attention);
+    let lead: &[usize] = if attn { &[1, 1, ROWS] } else { &[ROWS] };
+    let x = t
+        .leaf(host(1, &[lead, &[DIM]].concat(), -1.0, 1.0))
+        .unwrap();
+    let mut leaves = vec![x, a1, b1];
+    let base = match producer {
+        Producer::Tanh => {
+            let l = t.linear(x, w1).unwrap();
+            t.tanh(l).unwrap()
+        }
+        Producer::Softmax => {
+            let l = t.linear(x, w1).unwrap();
+            t.softmax(l).unwrap()
+        }
+        Producer::CausalSdpa | Producer::Attention => {
+            let shape = [1, 1, ROWS, OUT];
+            let q = t.leaf(host(21, &shape, -1.0, 1.0)).unwrap();
+            let k = t.leaf(host(22, &shape, -1.0, 1.0)).unwrap();
+            let v = t.leaf(host(23, &shape, -1.0, 1.0)).unwrap();
+            leaves.extend([q, k, v]);
+            if matches!(producer, Producer::CausalSdpa) {
+                t.causal_sdpa(q, k, v, None).unwrap()
+            } else {
+                t.attention(q, k, v, None, None, true, None).unwrap()
+            }
+        }
+        Producer::Checkpoint => {
+            t.checkpoint(|t| {
+                let l = t.linear(x, w1)?;
+                Ok(vec![t.tanh(l)?])
+            })
+            .unwrap()[0]
+        }
+    };
+    let h = t.linear(x, a1).unwrap();
+    let y = up(t, fused, base, h, b1).unwrap();
+    (y, leaves)
+}
+
+/// A base produced by a record that reads its own output in its backward (tanh, softmax, causal
+/// and general attention) is not handed over: the unfused pair's gradients come out, bit for
+/// bit, and so for a checkpoint output (also refused the handover, and replayed). Before the
+/// walk started at the base's own record, each of these ran the producer's backward on the sum.
+#[test]
+fn a_base_whose_producer_reads_its_own_output_is_not_handed_over() {
+    for producer in [
+        Producer::Tanh,
+        Producer::Softmax,
+        Producer::CausalSdpa,
+        Producer::Attention,
+        Producer::Checkpoint,
+    ] {
+        let run = |fused: bool| {
+            let mut t = Tape::new(Probe::new(Numerics::Exact));
+            let (y, leaves) = own_output_graph(&mut t, producer, fused);
+            let value = bits(t.value(y).unwrap());
+            t.backward(y).unwrap();
+            let grads: Vec<Vec<u32>> = leaves
+                .iter()
+                .map(|v| bits(t.grad(*v).expect("a trainable leaf has a gradient")))
+                .collect();
+            (value, grads, t.backend().sole())
+        };
+        let (want_value, want_grads, _) = run(false);
+        let (value, grads, sole) = run(true);
+        assert_eq!(sole, [false], "{producer:?}: the base was handed over");
+        assert_eq!(value, want_value, "{producer:?}: value");
+        assert_eq!(grads, want_grads, "{producer:?}: gradients");
+    }
+}
