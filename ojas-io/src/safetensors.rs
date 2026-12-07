@@ -98,6 +98,11 @@ impl StDtype {
         }
     }
 
+    /// The dtype as a safetensors header spells it (`F32`, `BF16`, `F6_E2M3`).
+    pub fn as_str(self) -> &'static str {
+        self.tag()
+    }
+
     fn tag(self) -> &'static str {
         match self {
             StDtype::F32 => "F32",
