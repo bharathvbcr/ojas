@@ -159,6 +159,11 @@ pub trait Graph {
     ) -> Result<Self::V, OjasError>;
     fn mul(&mut self, a: &Self::V, b: &Self::V) -> Result<Self::V, OjasError>;
     fn add(&mut self, x: &Self::V, y: &Self::V) -> Result<Self::V, OjasError>;
+    /// `base + x @ w^T` through [`ojas_core::BackendFloat::linear_accumulate`]: the value (and,
+    /// on a tape, the gradients) of [`Graph::linear`] of `x` and `w` followed by [`Graph::add`]
+    /// of `base` and that product, with no product value between them. `base` is consumed.
+    fn linear_acc(&mut self, base: Self::V, x: &Self::V, w: &Self::V)
+        -> Result<Self::V, OjasError>;
     /// The same contiguous values under another shape. No bytes move.
     fn reshape(&mut self, x: &Self::V, shape: &[usize]) -> Result<Self::V, OjasError>;
     /// Mean cross-entropy of `x @ w^T` through the backend's fused
@@ -324,6 +329,10 @@ impl<B: Backend> Graph for Tape<B> {
 
     fn mul(&mut self, a: &Var, b: &Var) -> Result<Var, OjasError> {
         Tape::mul(self, *a, *b)
+    }
+
+    fn linear_acc(&mut self, base: Var, x: &Var, w: &Var) -> Result<Var, OjasError> {
+        Tape::linear_acc(self, base, *x, *w)
     }
 
     fn add(&mut self, x: &Var, y: &Var) -> Result<Var, OjasError> {
@@ -588,6 +597,12 @@ impl<B: Backend> Graph for Eval<B> {
 
     fn add(&mut self, x: &Tensor, y: &Tensor) -> Result<Tensor, OjasError> {
         self.backend.residual_add_forward(x, y)
+    }
+
+    fn linear_acc(&mut self, base: Tensor, x: &Tensor, w: &Tensor) -> Result<Tensor, OjasError> {
+        let mut acc = base;
+        self.backend.linear_accumulate(&mut acc, x, w)?;
+        Ok(acc)
     }
 
     fn reshape(&mut self, x: &Tensor, shape: &[usize]) -> Result<Tensor, OjasError> {
