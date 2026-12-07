@@ -132,7 +132,8 @@ fn check_unit(unit: impl FnOnce(&mut [u32; 8], &[[u8; BLOCK]]) -> bool) -> UnitC
 }
 
 /// What a process prints, once, when the CPU's unit disagrees.
-const DISAGREEMENT_NOTICE: &str = "ojas-io: the CPU's SHA-256 instructions disagreed with the portable \
+const DISAGREEMENT_NOTICE: &str =
+    "ojas-io: the CPU's SHA-256 instructions disagreed with the portable \
 compression on the probe message; every digest in this process runs on the portable compression \
 (correct, but several times slower). Treat this host's SHA-256 unit as faulty.";
 
@@ -937,7 +938,11 @@ mod tests {
         std::io::Write::write_all(&mut &f, &evil).unwrap();
         f.set_modified(before).unwrap();
         drop(f);
-        assert_eq!(std::fs::read(&path).unwrap(), evil, "the file was rewritten");
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            evil,
+            "the file was rewritten"
+        );
 
         let st = hashed.safetensors().unwrap();
         let got = st.read_bytes("w").unwrap();

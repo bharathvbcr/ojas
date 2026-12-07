@@ -1777,7 +1777,10 @@ impl<B: Backend> Tape<B> {
         let takeable = base >= self.floor
             && base != x
             && base != w
-            && !matches!(self.ops[base], Rec::Leaf | Rec::Frozen | Rec::Checkpoint { .. })
+            && !matches!(
+                self.ops[base],
+                Rec::Leaf | Rec::Frozen | Rec::Checkpoint { .. }
+            )
             && !self.ops[base..].iter().any(|r| r.names(base));
         if !takeable {
             let (value, rec) = self.run_op(rec)?;

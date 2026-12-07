@@ -387,13 +387,12 @@ fn own_output_graph<B: Backend>(
                 t.attention(q, k, v, None, None, true, None).unwrap()
             }
         }
-        Producer::Checkpoint => {
-            t.checkpoint(|t| {
+        Producer::Checkpoint => t
+            .checkpoint(|t| {
                 let l = t.linear(x, w1)?;
                 Ok(vec![t.tanh(l)?])
             })
-            .unwrap()[0]
-        }
+            .unwrap()[0],
     };
     let h = t.linear(x, a1).unwrap();
     let y = up(t, fused, base, h, b1).unwrap();
