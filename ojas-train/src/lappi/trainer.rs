@@ -9,7 +9,10 @@
 //!    the bank (the first sequence of the step overwrites, the rest add), with the batch-mean
 //!    scale its [`Objective`] chose; a loss outside the model (Lappi's span head) reads hidden
 //!    states and hands its gradient back through the callback, and accumulates its own
-//!    parameters' gradients on the host ([`HostParams`]).
+//!    parameters' gradients on the host ([`HostParams`]). A provider that runs several
+//!    sequences of one width in one pass ([`StepProvider::batch_rows`], under a `RowBatch` its
+//!    caller selected) gets them grouped by width instead (`row_passes`); by default every
+//!    sequence is its own pass, in plan order.
 //! 2. The micro-batch's loss is the objective's; a **non-finite loss stops the run here**,
 //!    before the clip, before AdamW, so no moment ever sees it (`AccumulationGroup.add`, rule 3).
 //! 3. When the group is full: the group's loss is the plain mean of its micro-batches' (rule 4;
@@ -688,6 +691,134 @@ fn is_lora_adapter_leaf(name: &str) -> bool {
     name.ends_with(".lora_A.weight") || name.ends_with(".lora_B.weight")
 }
 
+/// One planned sequence as the provider's job, at the micro-batch's row scale.
+fn sequence_job(seq: &SequenceWork, row_scale: f32) -> SequenceJob<'_> {
+    SequenceJob {
+        tokens: &seq.tokens,
+        rows: RowTargets {
+            positions: &seq.positions,
+            targets: &seq.targets,
+            scale: row_scale,
+        },
+        hidden_at: &seq.hidden_at,
+    }
+}
+
+/// Keep the objective's own error in `slot` and hand the provider a contract error naming it.
+fn keep_objective_error(slot: &mut Option<TrainError>, e: TrainError) -> StepError {
+    let msg = e.to_string();
+    *slot = Some(e);
+    StepError::Contract(format!("the objective's hidden-state loss failed: {msg}"))
+}
+
+/// The passes a micro-batch's sequences run in, as indices into `sequences`
+/// ([`StepProvider::batch_rows`], contract item 8 of [`super::step`]).
+///
+/// When the provider answers 1 for every width (its default, and what a provider answers under
+/// `RowBatch::Off`), each sequence is its own pass in plan order: the per-row loop, call for
+/// call. Otherwise the sequences are grouped by width, the widths in the order they first appear
+/// and each width's sequences in plan order, and cut into passes of the provider's count for that
+/// width (the last pass of a width may be shorter). The bank then sums the passes' gradients in
+/// that order. An empty sequence is not asked about: its own pass refuses it, as the per-row loop
+/// does.
+fn row_passes<P: StepProvider + ?Sized>(
+    provider: &mut P,
+    sequences: &[SequenceWork],
+) -> Result<Vec<Vec<usize>>, TrainError> {
+    let mut widths: Vec<(usize, Vec<usize>)> = Vec::new();
+    for (i, s) in sequences.iter().enumerate() {
+        let w = s.tokens.len();
+        match widths.iter_mut().find(|(x, _)| *x == w) {
+            Some((_, v)) => v.push(i),
+            None => widths.push((w, vec![i])),
+        }
+    }
+    let mut counts = Vec::with_capacity(widths.len());
+    for (w, idx) in &widths {
+        let r = if *w == 0 {
+            1
+        } else {
+            provider.batch_rows(*w, idx.len())?
+        };
+        if r == 0 || r > idx.len() {
+            return Err(TrainError::Refused(format!(
+                "the provider answered {r} sequences per pass for {} sequences of {w} tokens; a \
+                 pass holds 1 up to that count",
+                idx.len()
+            )));
+        }
+        counts.push(r);
+    }
+    if counts.iter().all(|&r| r == 1) {
+        return Ok((0..sequences.len()).map(|i| vec![i]).collect());
+    }
+    Ok(widths
+        .iter()
+        .zip(&counts)
+        .flat_map(|((_, idx), &r)| idx.chunks(r).map(<[usize]>::to_vec))
+        .collect())
+}
+
+/// One plan sequence's outside-loss gradient: `(sequence, positions, hidden) -> gradient`.
+type RowGrad<'a> = dyn FnMut(usize, &[u32], &[f32]) -> Result<Vec<f32>, StepError> + 'a;
+
+/// The outside loss of a pass of several sequences: `flat` holds positions `row * tokens +
+/// position` (rows ascending, [`StepProvider::accumulate_batch`]) and `hidden` their
+/// `[flat.len(), width]` states. Each row's run is handed to `grad` as the plan's sequence
+/// `pass[row]` with its own positions, in row order, and the gradients are joined in the same
+/// order. A position out of the pass, a row out of order or a block of the wrong size is refused.
+fn split_outside(
+    flat: &[u32],
+    hidden: &[f32],
+    tokens: usize,
+    width: usize,
+    pass: &[usize],
+    grad: &mut RowGrad<'_>,
+) -> Result<Vec<f32>, StepError> {
+    let contract = |m: String| StepError::Contract(m);
+    if tokens == 0 || flat.len().checked_mul(width) != Some(hidden.len()) {
+        return Err(contract(format!(
+            "{} hidden values for {} positions of width {width}",
+            hidden.len(),
+            flat.len()
+        )));
+    }
+    let mut out = Vec::with_capacity(hidden.len());
+    let mut last_row: Option<usize> = None;
+    let mut k = 0;
+    while k < flat.len() {
+        let row = flat[k] as usize / tokens;
+        if row >= pass.len() || last_row.is_some_and(|r| row <= r) {
+            return Err(contract(format!(
+                "flat position {} is row {row} of a pass of {} after row {last_row:?}; rows come \
+                 ascending, each once",
+                flat[k],
+                pass.len()
+            )));
+        }
+        last_row = Some(row);
+        let end = k + flat[k..]
+            .iter()
+            .take_while(|&&f| f as usize / tokens == row)
+            .count();
+        let local: Vec<u32> = flat[k..end]
+            .iter()
+            .map(|&f| f - (row * tokens) as u32)
+            .collect();
+        let g = grad(pass[row], &local, &hidden[k * width..end * width])?;
+        if g.len() != (end - k) * width {
+            return Err(contract(format!(
+                "the outside loss returned {} values for {} positions of width {width}",
+                g.len(),
+                end - k
+            )));
+        }
+        out.extend(g);
+        k = end;
+    }
+    Ok(out)
+}
+
 /// Run the loop. `batches` yields this epoch's batches in order; a resume skips (and hashes)
 /// those before the checkpoint's position. The optimizer table is [`TableRule::Full`]; a LoRA
 /// run with host entries is refused here and runs through [`train_with_table`].
@@ -1110,43 +1241,69 @@ where
             h.zero_grads();
         }
         let width = provider.hidden_size();
-        let mut row_sums = Vec::with_capacity(plan.sequences.len());
-        for (i, seq) in plan.sequences.iter().enumerate() {
+        let passes = row_passes(provider, &plan.sequences)?;
+        let mut row_sums = vec![0.0f64; plan.sequences.len()];
+        for pass in &passes {
             let mode = if first_in_group {
                 BankMode::Overwrite
             } else {
                 BankMode::Add
             };
             first_in_group = false;
-            let job = SequenceJob {
-                tokens: &seq.tokens,
-                rows: RowTargets {
-                    positions: &seq.positions,
-                    targets: &seq.targets,
-                    scale: plan.row_scale,
-                },
-                hidden_at: &seq.hidden_at,
-            };
             // The objective's own error is kept and preferred over the provider's report of it.
             let mut objective_error: Option<TrainError> = None;
-            let result = if seq.hidden_at.is_empty() {
-                provider.accumulate(&job, mode, None)
+            if let &[i] = pass.as_slice() {
+                let seq = &plan.sequences[i];
+                let job = sequence_job(seq, plan.row_scale);
+                let result = if seq.hidden_at.is_empty() {
+                    provider.accumulate(&job, mode, None)
+                } else {
+                    let obj = &mut *objective;
+                    let err = &mut objective_error;
+                    let mut ext = |pos: &[u32], hidden: &[f32]| -> Result<Vec<f32>, StepError> {
+                        obj.hidden_grad(i, pos, hidden, width)
+                            .map_err(|e| keep_objective_error(err, e))
+                    };
+                    provider.accumulate(&job, mode, Some(&mut ext))
+                };
+                match (result, objective_error) {
+                    (Ok(sum), None) => row_sums[i] = sum,
+                    (_, Some(e)) => return Err(e),
+                    (Err(e), None) => return Err(e.into()),
+                }
+                continue;
+            }
+            let jobs: Vec<SequenceJob<'_>> = pass
+                .iter()
+                .map(|&i| sequence_job(&plan.sequences[i], plan.row_scale))
+                .collect();
+            let tokens = plan.sequences[pass[0]].tokens.len();
+            let result = if pass.iter().all(|&i| plan.sequences[i].hidden_at.is_empty()) {
+                provider.accumulate_batch(&jobs, mode, None)
             } else {
                 let obj = &mut *objective;
                 let err = &mut objective_error;
-                let mut ext = |pos: &[u32], hidden: &[f32]| -> Result<Vec<f32>, StepError> {
-                    obj.hidden_grad(i, pos, hidden, width).map_err(|e| {
-                        let msg = e.to_string();
-                        *err = Some(e);
-                        StepError::Contract(format!(
-                            "the objective's hidden-state loss failed: {msg}"
-                        ))
+                let mut ext = |flat: &[u32], hidden: &[f32]| -> Result<Vec<f32>, StepError> {
+                    split_outside(flat, hidden, tokens, width, pass, &mut |i, pos, h| {
+                        obj.hidden_grad(i, pos, h, width)
+                            .map_err(|e| keep_objective_error(err, e))
                     })
                 };
-                provider.accumulate(&job, mode, Some(&mut ext))
+                provider.accumulate_batch(&jobs, mode, Some(&mut ext))
             };
             match (result, objective_error) {
-                (Ok(sum), None) => row_sums.push(sum),
+                (Ok(sums), None) if sums.len() == pass.len() => {
+                    for (&i, sum) in pass.iter().zip(sums) {
+                        row_sums[i] = sum;
+                    }
+                }
+                (Ok(sums), None) => {
+                    return Err(TrainError::Refused(format!(
+                        "the provider returned {} row sums for a pass of {} sequences",
+                        sums.len(),
+                        pass.len()
+                    )));
+                }
                 (_, Some(e)) => return Err(e),
                 (Err(e), None) => return Err(e.into()),
             }
