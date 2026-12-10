@@ -505,3 +505,23 @@ fn rms_qkv_norm_forward_matches_cpu() {
         1e-5,
     );
 }
+
+#[test]
+fn l2_normalize_overflow_returns_non_finite_forward_and_backward() {
+    let m = metal();
+    let (rows, dim) = (2usize, 64usize);
+    let x = up(&m, &host(&vec![1e20f32; rows * dim], &[rows, dim]));
+    let gy = up(&m, &host(&vec![1.0f32; rows * dim], &[rows, dim]));
+    deferred(
+        &m,
+        "l2_normalize_forward overflow",
+        m.l2_normalize_forward(&x, 1e-12),
+        "l2_normalize_forward",
+    );
+    deferred(
+        &m,
+        "l2_normalize_backward overflow",
+        m.l2_normalize_backward(&x, &gy, 1e-12),
+        "l2_normalize_backward",
+    );
+}

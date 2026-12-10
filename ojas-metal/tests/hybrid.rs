@@ -603,3 +603,26 @@ fn a_non_finite_gate_operand_is_a_deferred_fault_naming_the_op() {
         "gdn_log_decay_forward",
     );
 }
+
+#[test]
+fn gated_rms_norm_overflow_returns_non_finite_forward_and_backward() {
+    let m = metal();
+    let (rows, dim) = (2usize, 64usize);
+    let x = up(&m, &host(&vec![1e20f32; rows * dim], &[rows, dim]));
+    let z = up(&m, &host(&vec![1.0f32; rows * dim], &[rows, dim]));
+    let w = up(&m, &host(&vec![1.0f32; dim], &[dim]));
+    let gy = up(&m, &host(&vec![1.0f32; rows * dim], &[rows, dim]));
+    deferred(
+        &m,
+        "gated_rms_norm_forward overflow",
+        m.gated_rms_norm_forward(&x, &z, &w, EPS),
+        "gated_rms_norm_forward",
+    );
+    deferred(
+        &m,
+        "gated_rms_norm_backward overflow",
+        m.gated_rms_norm_backward(&x, &z, &w, &gy, EPS)
+            .map(|g| g.input),
+        "gated_rms_norm_backward",
+    );
+}

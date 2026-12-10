@@ -215,3 +215,24 @@ fn autocast_over_metal_reaches_the_metal_methods_not_the_refusing_default() {
     unsupported("softmax", a.softmax_forward(&x));
     ok("sync", m.sync());
 }
+
+#[test]
+fn layer_norm_overflow_returns_non_finite_instead_of_bias() {
+    let m = metal();
+    // Alternating +/-1e20 keeps mean == 0 while squared deviations overflow f32.
+    let mut vals = vec![1e20f32; 64];
+    for (i, v) in vals.iter_mut().enumerate() {
+        if i % 2 == 1 {
+            *v = -1e20f32;
+        }
+    }
+    let x = up(&m, &host(&vals, &[2, 32]));
+    let w = up(&m, &host(&vec![1.0f32; 32], &[32]));
+    let b = up(&m, &host(&vec![0.5f32; 32], &[32]));
+    deferred(
+        &m,
+        "layer_norm variance overflow",
+        m.layer_norm_forward(&x, &w, &b, 1e-5),
+        "layer_norm_forward",
+    );
+}

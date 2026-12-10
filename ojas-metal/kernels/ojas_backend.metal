@@ -3842,7 +3842,15 @@ kernel void ojas_ln_fwd(
         sq = ojas_bf16(sq + ojas_bf16(d * d));
     }
     const float var = precise::divide(sq, fd);
-    const float inv = precise::divide(1.0f, precise::sqrt(var + eps));
+    const float var_eps = var + eps;
+    if (!isfinite(mean) || !isfinite(var) || !isfinite(var_eps)) {
+        device uint *yb = (device uint *)y;
+        for (uint c = 0u; c < dim; ++c) {
+            yb[base + c] = 0x7fc00000u;
+        }
+        return;
+    }
+    const float inv = precise::divide(1.0f, precise::sqrt(var_eps));
     for (uint c = 0u; c < dim; ++c) {
         y[base + c] = (x[base + c] - mean) * inv * w[c] + b[c];
     }
@@ -3865,7 +3873,15 @@ kernel void ojas_gated_rms_fwd(
         const float v = ojas_bf16(x[base + c]);
         ss = ojas_bf16(ss + ojas_bf16(v * v));
     }
-    const float inv = precise::divide(1.0f, precise::sqrt(precise::divide(ss, (float)dim) + eps));
+    const float denom = precise::divide(ss, (float)dim) + eps;
+    if (!isfinite(denom)) {
+        device uint *yb = (device uint *)y;
+        for (uint c = 0u; c < dim; ++c) {
+            yb[base + c] = 0x7fc00000u;
+        }
+        return;
+    }
+    const float inv = precise::divide(1.0f, precise::sqrt(denom));
     for (uint c = 0u; c < dim; ++c) {
         const float zv = z[base + c];
         const float silu_z = precise::divide(zv, 1.0f + precise::exp(-zv));
@@ -3891,6 +3907,7 @@ kernel void ojas_gated_rms_bwd_part(
     uint tid [[thread_index_in_threadgroup]])
 {
     threadgroup float shared_stats[2];
+    threadgroup uint row_bad;
     const uint r0 = part * GATED_RMS_BWD_ROWS;
     const uint r1 = min(r0 + GATED_RMS_BWD_ROWS, rows);
     const ulong part_base = (ulong)part * dim;
@@ -3905,19 +3922,39 @@ kernel void ojas_gated_rms_bwd_part(
                 const float v = ojas_bf16(x[base + c]);
                 ss = ojas_bf16(ss + ojas_bf16(v * v));
             }
-            const float inv = precise::divide(1.0f, precise::sqrt(precise::divide(ss, (float)dim) + eps));
-            float dot = 0.0f;
-            for (uint c = 0u; c < dim; ++c) {
-                const float zv = z[base + c];
-                const float sig = precise::divide(1.0f, 1.0f + precise::exp(-zv));
-                const float silu_z = zv * sig;
-                const float a = ojas_bf16(ojas_bf16(gy[base + c]) * ojas_bf16(w[c]) * ojas_bf16(silu_z));
-                dot = ojas_bf16(dot + ojas_bf16(a * ojas_bf16(x[base + c])));
+            const float denom = precise::divide(ss, (float)dim) + eps;
+            if (!isfinite(denom)) {
+                row_bad = 1u;
+                shared_stats[0] = 0.0f;
+                shared_stats[1] = 0.0f;
+            } else {
+                row_bad = 0u;
+                const float inv = precise::divide(1.0f, precise::sqrt(denom));
+                float dot = 0.0f;
+                for (uint c = 0u; c < dim; ++c) {
+                    const float zv = z[base + c];
+                    const float sig = precise::divide(1.0f, 1.0f + precise::exp(-zv));
+                    const float silu_z = zv * sig;
+                    const float a = ojas_bf16(ojas_bf16(gy[base + c]) * ojas_bf16(w[c]) * ojas_bf16(silu_z));
+                    dot = ojas_bf16(dot + ojas_bf16(a * ojas_bf16(x[base + c])));
+                }
+                shared_stats[0] = inv;
+                shared_stats[1] = precise::divide(dot * inv * inv, (float)dim);
             }
-            shared_stats[0] = inv;
-            shared_stats[1] = precise::divide(dot * inv * inv, (float)dim);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (row_bad != 0u) {
+            device uint *dxb = (device uint *)dx;
+            device uint *dzb = (device uint *)dz;
+            device uint *dwb = (device uint *)dw_part;
+            for (uint c = tid; c < dim; c += 256u) {
+                dxb[base + c] = 0x7fc00000u;
+                dzb[base + c] = 0x7fc00000u;
+                dwb[part_base + c] = 0x7fc00000u;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            continue;
+        }
         const float inv = shared_stats[0];
         const float c_mean = shared_stats[1];
         for (uint c = tid; c < dim; c += 256u) {

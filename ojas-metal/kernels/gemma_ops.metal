@@ -220,6 +220,13 @@ kernel void ojas_l2_normalize_fwd(
         const float v = gemma_bf16(x[at + c]);
         sum_sq = gemma_bf16(sum_sq + gemma_bf16(v * v));
     }
+    if (!isfinite(sum_sq)) {
+        device uint *ob = (device uint *)out;
+        for (uint c = 0u; c < dim; ++c) {
+            ob[at + c] = 0x7fc00000u;
+        }
+        return;
+    }
     const float inv = precise::divide(1.0f, max(precise::sqrt(sum_sq), eps));
     for (uint c = 0u; c < dim; ++c) {
         out[at + c] = x[at + c] * inv;
@@ -250,6 +257,14 @@ kernel void ojas_l2_normalize_bwd(
             const float v = x[at + c];
             sum_sq += v * v;
         }
+    }
+    if (!isfinite(sum_sq)) {
+        gemma_flag(st, GEMMA_ST_OUT);
+        device uint *ob = (device uint *)out;
+        for (uint c = 0u; c < dim; ++c) {
+            ob[at + c] = 0x7fc00000u;
+        }
+        return;
     }
     const float norm = precise::sqrt(sum_sq);
     if (!(norm > eps)) {
