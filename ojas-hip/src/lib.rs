@@ -15,7 +15,30 @@
 
 #![cfg_attr(not(feature = "hip"), forbid(unsafe_code))]
 
+use ojas_core::{BackendId, CapabilityMetadata, Numerics, OpCapability, BACKEND_METHODS};
 use ojas_device::{require_kind, Device, DeviceError};
+
+/// Per-op capability query for `ojas-hip`.
+///
+/// `ojas-hip` is a copy probe and implements zero compute ops; every op
+/// returns [`OpCapability::Unsupported`] so callers see the exact gap before
+/// scheduling work.
+pub const fn op_capability(_op: &str) -> OpCapability {
+    OpCapability::Unsupported
+}
+
+/// Number of `Backend` compute ops supported by `ojas-hip` (always `0`).
+pub fn supported_compute_ops() -> usize {
+    BACKEND_METHODS
+        .iter()
+        .filter(|&&op| op_capability(op).is_supported())
+        .count()
+}
+
+/// Capability metadata for `ojas-hip`.
+pub const fn capability_metadata() -> CapabilityMetadata {
+    CapabilityMetadata::default_for(BackendId::Hip, Numerics::Fast)
+}
 
 /// Proof that HIP opened. The allocation from the startup copy is freed
 /// before this value is returned.
@@ -705,6 +728,22 @@ mod tests {
     fn hip_is_not_accepted_as_cpu() {
         let err = device().copy_roundtrip(Device::Cpu, &[1.0]).unwrap_err();
         assert!(matches!(err, DeviceError::DeviceMismatch { .. }));
+    }
+
+    #[test]
+    fn hip_reports_zero_supported_compute_ops() {
+        assert_eq!(supported_compute_ops(), 0);
+        for &op in BACKEND_METHODS {
+            assert_eq!(
+                op_capability(op),
+                OpCapability::Unsupported,
+                "ojas-hip must report Unsupported for {op}"
+            );
+        }
+        let meta = capability_metadata();
+        assert_eq!(meta.backend, BackendId::Hip);
+        assert_eq!(meta.numerics, Numerics::Fast);
+        assert!(!meta.requires_f64_for_exact);
     }
 
     #[cfg(feature = "hip")]

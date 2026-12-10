@@ -6,10 +6,16 @@
 
 #![forbid(unsafe_code)]
 
+mod conformance;
 mod geometry;
 mod harness;
 mod rng;
 mod source;
+
+pub use conformance::{
+    verify_capability_table_against_dispatch, verify_core_portable_training_profile,
+    verify_core_training_parity, ConformanceReport,
+};
 
 pub use geometry::{
     attention_tiles, cached_attention_splits, cover_1d, fold_grid, gemm_grid, gemm_tile, grid_1d,

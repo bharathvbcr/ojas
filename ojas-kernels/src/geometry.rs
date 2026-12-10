@@ -173,6 +173,7 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
         GridKind::Folded("lane i >= word 0 (elements)"),
     ),
     ("scale", GridKind::Folded("lane i >= word 0 (elements)")),
+    ("fill_f32", GridKind::Folded("lane i >= word 0 (elements)")),
     ("vr_fwd", GridKind::Folded("lane i >= word 0 (elements)")),
     ("vr_bwd", GridKind::Folded("lane i >= word 0 (elements)")),
     ("gate_fwd", GridKind::Folded("lane i >= word 0 (elements)")),
@@ -282,6 +283,18 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
     (
         "narrow_bf16",
         GridKind::Folded("lane 2 * j >= word 0 (elements)"),
+    ),
+    (
+        "slice_copy",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "slice_bwd_copy",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "concat_copy",
+        GridKind::Folded("lane i >= word 0 (elements)"),
     ),
     // norm.wgsl: `256 / width` rows per workgroup.
     (

@@ -149,7 +149,6 @@ fn every_sam_op_is_the_refusing_default_on_wgpu() {
         refusal("softmax_backward", g.softmax_backward(&x, &x).map(drop)),
         refusal("gelu_erf_forward", g.gelu_erf_forward(&x).map(drop)),
         refusal("relu_forward", g.relu_forward(&x).map(drop)),
-        refusal("scale_forward", g.scale_forward(&x, 2.0).map(drop)),
         refusal(
             "broadcast_add_forward",
             g.broadcast_add_forward(&x, &w8).map(drop),
@@ -242,12 +241,6 @@ fn every_sam_op_is_the_refusing_default_on_wgpu() {
             g.l2_normalize_backward(&x, &dev(36, &[2, 8]), 1e-12)
                 .map(drop),
         ),
-        refusal("concat", g.concat(&[&x, &x], 0).map(drop)),
-        refusal("slice", g.slice(&x, 0, 0, 1).map(drop)),
-        refusal(
-            "slice_backward",
-            g.slice_backward(&dev(34, &[1, 8]), &[2, 8], 0, 0).map(drop),
-        ),
         refusal("relu_backward", g.relu_backward(&x, &x).map(drop)),
         refusal("tanh_forward", g.tanh_forward(&x).map(drop)),
         refusal("tanh_backward", g.tanh_backward(&x, &x).map(drop)),
@@ -261,12 +254,25 @@ fn every_sam_op_is_the_refusing_default_on_wgpu() {
             "reduce_mean_backward",
             g.reduce_mean_backward(&w8, &[2, 8], 0).map(drop),
         ),
-        refusal("fill", g.fill(&[2, 2], DType::F32, 1.0).map(drop)),
     ];
 
-    // The list above is the policy's list: a SAM op added to the policy
-    // without a case here fails this assertion.
-    let mut want: Vec<&str> = SAM_AUTOCAST_POLICY.iter().map(|(name, _)| *name).collect();
+    // Core portable training ops that are in SAM_AUTOCAST_POLICY are now
+    // implemented on WgpuBackend for cross-GPU training parity.
+    const IMPLEMENTED_SAM_OPS: &[&str] =
+        &["concat", "fill", "scale_forward", "slice", "slice_backward"];
+    assert!(g.scale_forward(&x, 2.0).is_ok());
+    assert!(g.concat(&[&x, &x], 0).is_ok());
+    assert!(g.slice(&x, 0, 0, 1).is_ok());
+    assert!(g.slice_backward(&dev(34, &[1, 8]), &[2, 8], 0, 0).is_ok());
+    assert!(g.fill(&[2, 2], DType::F32, 1.0).is_ok());
+
+    // The list above is the policy's list minus the implemented core ops: a
+    // SAM op added to the policy without a case here fails this assertion.
+    let mut want: Vec<&str> = SAM_AUTOCAST_POLICY
+        .iter()
+        .map(|(name, _)| *name)
+        .filter(|name| !IMPLEMENTED_SAM_OPS.contains(name))
+        .collect();
     let mut got: Vec<&str> = seen.iter().map(|(op, _)| *op).collect();
     want.sort_unstable();
     got.sort_unstable();

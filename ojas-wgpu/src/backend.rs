@@ -96,23 +96,24 @@ use ojas_core::{
     accumulate_grad_dims, adamw_step_dims, argmax_rows_dims, cached_attention_dims,
     cached_attention_partial_elems, causal_conv1d_silu_backward_dims,
     causal_conv1d_silu_forward_dims, causal_sdpa_backward_dims, causal_sdpa_forward_dims,
-    checked_product, clip_grad_norm_dims, clip_scale, cross_entropy_mean_backward_dims,
-    cross_entropy_mean_forward_dims, embedding_backward_dims, embedding_forward_dims,
-    gated_rms_norm_backward_dims, gated_rms_norm_forward_dims, gdn_log_decay_backward_dims,
-    gdn_log_decay_forward_dims, kv_cache_write_dims, linear_backward_dims, linear_ce_dims,
-    linear_forward_dims, mul_backward_dims, mul_forward_dims, muon_ns5_step_dims,
-    per_head_sigmoid_gate_backward_dims, per_head_sigmoid_gate_forward_dims, permute_dims,
-    refuse_bf16_table, require_ns5, residual_add_backward_dims, residual_add_forward_dims,
-    rms_norm_backward_dims, rms_norm_forward_dims, rms_qk_norm_backward_dims,
-    rms_qk_norm_forward_dims, rope_half_split_backward_dims, rope_half_split_forward_dims,
-    rope_partial_backward_dims, rope_partial_forward_dims, scale_grad_dims, sdpa_scale,
-    sigmoid_backward_dims, sigmoid_forward_dims, silu_backward_dims, silu_forward_dims,
-    topk_rows_dims, value_residual_blend_backward_dims, value_residual_blend_forward_dims,
-    AdamWConfig, AdamWScalars, BackendCore, BackendFloat, BackendId, BackendInt, BackendModule,
-    Budget, CeChunk, CeGrads, DType, GatedRmsGrad, GdnDecayGrad, LinearCe, MuonNs5Config,
-    Ns5Precision, Numerics, OjasError, OptimizerKind, PartialRopeDims, PerHeadGateGrad, RmsDims,
-    RopeDims, RopeLayout, SdpaDims, Tensor, ValueResidualGrad, MUON_NS5_A, MUON_NS5_B, MUON_NS5_C,
-    MUON_NS_EPS,
+    checked_product, clip_grad_norm_dims, clip_scale, concat_dims,
+    cross_entropy_mean_backward_dims, cross_entropy_mean_forward_dims, embedding_backward_dims,
+    embedding_forward_dims, fill_dims, gated_rms_norm_backward_dims, gated_rms_norm_forward_dims,
+    gdn_log_decay_backward_dims, gdn_log_decay_forward_dims, kv_cache_write_dims,
+    linear_backward_dims, linear_ce_dims, linear_forward_dims, mul_backward_dims, mul_forward_dims,
+    muon_ns5_step_dims, per_head_sigmoid_gate_backward_dims, per_head_sigmoid_gate_forward_dims,
+    permute_dims, refuse_bf16_table, require_ns5, residual_add_backward_dims,
+    residual_add_forward_dims, rms_norm_backward_dims, rms_norm_forward_dims,
+    rms_qk_norm_backward_dims, rms_qk_norm_forward_dims, rope_half_split_backward_dims,
+    rope_half_split_forward_dims, rope_partial_backward_dims, rope_partial_forward_dims,
+    scale_forward_dims, scale_grad_dims, sdpa_scale, sigmoid_backward_dims, sigmoid_forward_dims,
+    silu_backward_dims, silu_forward_dims, slice_backward_dims, slice_dims, topk_rows_dims,
+    value_residual_blend_backward_dims, value_residual_blend_forward_dims, AdamWConfig,
+    AdamWScalars, BackendCore, BackendFloat, BackendId, BackendInt, BackendModule, Budget,
+    CapabilityMetadata, CeChunk, CeGrads, DType, GatedRmsGrad, GdnDecayGrad, LinearCe,
+    MuonNs5Config, Ns5Precision, Numerics, OjasError, OpCapability, OptimizerKind, PartialRopeDims,
+    PerHeadGateGrad, RmsDims, RopeDims, RopeLayout, SdpaDims, Tensor, ValueResidualGrad,
+    MUON_NS5_A, MUON_NS5_B, MUON_NS5_C, MUON_NS_EPS,
 };
 use ojas_core::{
     chunked_gdn_backward_dims, chunked_gdn_forward_dims, GdnDims, GdnForward, GdnGrad, GdnInputs,
@@ -135,7 +136,7 @@ pub const WGPU_TOPK_MAX_K: usize = 1024;
 /// One fault bit per op, by index. The fault words hold a 64-bit mask
 /// ([`FAULT_OPS`]); `OP_NAMES` may grow to that many, and the build refuses
 /// more.
-const OP_NAMES: [&str; 50] = [
+const OP_NAMES: [&str; 55] = [
     "embedding_forward",
     "embedding_backward",
     "linear_forward",
@@ -186,6 +187,11 @@ const OP_NAMES: [&str; 50] = [
     "rope_partial_backward",
     "chunked_gdn_forward",
     "chunked_gdn_backward",
+    "scale_forward",
+    "fill",
+    "slice",
+    "slice_backward",
+    "concat",
 ];
 
 const _: () = assert!(
@@ -256,6 +262,11 @@ const ROPEP_F: Op = Op(46);
 const ROPEP_B: Op = Op(47);
 const GDN_F: Op = Op(48);
 const GDN_B: Op = Op(49);
+const SCALE_F: Op = Op(50);
+const FILL_OP: Op = Op(51);
+const SLICE_OP: Op = Op(52);
+const SLICE_B: Op = Op(53);
+const CONCAT_OP: Op = Op(54);
 
 const fn k(module: WgslModule, entry: &'static str, slots: &'static [Slot]) -> Kernel {
     Kernel {
@@ -271,6 +282,9 @@ use WgslModule::{
 };
 
 const PERMUTE_K: Kernel = k(Layout, "permute", &[R(2), R(3), W(4)]);
+const SLICE_COPY: Kernel = k(Layout, "slice_copy", &[R(2), W(4)]);
+const SLICE_BWD_COPY: Kernel = k(Layout, "slice_bwd_copy", &[R(2), W(4)]);
+const CONCAT_COPY: Kernel = k(Layout, "concat_copy", &[R(2), W(4)]);
 const KV_WRITE: Kernel = k(Layout, "kv_write", &[R(2), W(4), R(5)]);
 const WIDEN_BF16: Kernel = k(Layout, "widen_bf16", &[R(2), W(4)]);
 const NARROW_BF16: Kernel = k(Layout, "narrow_bf16", &[R(2), W(4)]);
@@ -284,6 +298,7 @@ const GEMM_NT_BIG: Kernel = k(Gemm, "gemm_nt_big", &[R(2), R(3), W(4)]);
 const GEMM_NN_BIG: Kernel = k(Gemm, "gemm_nn_big", &[R(2), R(3), W(4)]);
 const GEMM_TN_BIG: Kernel = k(Gemm, "gemm_tn_big", &[R(2), R(3), W(4)]);
 const ROUND_BF16: Kernel = k(Pointwise, "round_bf16", &[R(2), W(6)]);
+const FILL_F32: Kernel = k(Pointwise, "fill_f32", &[W(6)]);
 const SILU_FWD: Kernel = k(Pointwise, "silu_fwd", &[R(2), W(6)]);
 const SILU_BWD: Kernel = k(Pointwise, "silu_bwd", &[R(2), R(3), W(6)]);
 const SIGMOID_FWD: Kernel = k(Pointwise, "sigmoid_fwd", &[R(2), W(6)]);
@@ -661,6 +676,91 @@ impl WgpuBackend {
 
     pub fn context(&self) -> &WgpuContext {
         &self.ctx
+    }
+
+    /// Per-op execution capability of [`WgpuBackend`].
+    ///
+    /// WebGPU / WGSL has no `f64` type and runs `Fast` kernels across all
+    /// supported compute ops (`OpCapability::FastOnly`).
+    pub fn static_op_capability(op: &str) -> OpCapability {
+        match op {
+            // BackendCore accessors & residency
+            "id"
+            | "budget"
+            | "numerics"
+            | "op_capability"
+            | "capability_metadata"
+            | "upload"
+            | "download"
+            | "lend_host"
+            | "upload_from"
+            | "optimizer_scratch_bytes"
+            | "sync"
+            | "bf16_operands"
+            | "to_bf16"
+            | "to_f32"
+            | "cast_bf16"
+            | "autocast_region" => OpCapability::ExactF32,
+            // Supported WGSL compute ops (and working trait defaults that compose them)
+            "permute"
+            | "sigmoid_forward"
+            | "sigmoid_backward"
+            | "silu_forward"
+            | "silu_backward"
+            | "mul_forward"
+            | "mul_backward"
+            | "residual_add_forward"
+            | "residual_add_backward"
+            | "concat"
+            | "slice"
+            | "slice_backward"
+            | "fill"
+            | "scale_forward"
+            | "clip_grad_norm"
+            | "accumulate_grad"
+            | "scale_grad"
+            | "argmax_rows"
+            | "topk_rows"
+            | "embedding_forward"
+            | "embedding_backward"
+            | "linear_forward"
+            | "linear_backward"
+            | "linear_backward_input"
+            | "linear_backward_weight"
+            | "rms_norm_forward"
+            | "rms_norm_backward"
+            | "rope_half_split_forward"
+            | "rope_half_split_backward"
+            | "rms_qk_norm_forward"
+            | "rms_qk_norm_backward"
+            | "causal_sdpa_forward"
+            | "causal_sdpa_backward"
+            | "causal_sdpa_backward_recompute"
+            | "per_head_sigmoid_gate_forward"
+            | "per_head_sigmoid_gate_backward"
+            | "per_head_sigmoid_gate_forward_saving"
+            | "per_head_sigmoid_gate_backward_saved"
+            | "value_residual_blend_forward"
+            | "value_residual_blend_backward"
+            | "chunked_gdn_forward"
+            | "chunked_gdn_backward"
+            | "causal_conv1d_silu_forward"
+            | "causal_conv1d_silu_backward"
+            | "gated_rms_norm_forward"
+            | "gated_rms_norm_backward"
+            | "rope_partial_forward"
+            | "rope_partial_backward"
+            | "gdn_log_decay_forward"
+            | "gdn_log_decay_backward"
+            | "cross_entropy_mean_forward"
+            | "cross_entropy_mean_backward"
+            | "adamw_step"
+            | "muon_ns5_step"
+            | "linear_cross_entropy_mean"
+            | "cached_attention_forward"
+            | "kv_cache_write" => OpCapability::FastOnly,
+            _ => OpCapability::Unsupported,
+        }
     }
 
     /// The shared pair, taken (once) and merged with `own`, the mask of a read
@@ -1873,6 +1973,19 @@ impl BackendCore for WgpuBackend {
         Numerics::Fast
     }
 
+    fn op_capability(&self, op: &str) -> OpCapability {
+        Self::static_op_capability(op)
+    }
+
+    fn capability_metadata(&self) -> CapabilityMetadata {
+        CapabilityMetadata {
+            backend: BackendId::Wgpu,
+            numerics: Numerics::Fast,
+            flushes_subnormals_to_zero: false,
+            requires_f64_for_exact: false,
+        }
+    }
+
     /// A `Bf16` operand is widened into charged job scratch for the op
     /// (`WgpuBackend::operand`); the kernels and their bits are the `F32`
     /// ones. The tied-table lane is not built here: a `Bf16` embedding
@@ -2259,6 +2372,128 @@ impl BackendFloat for WgpuBackend {
         let gyy = out.pop().ok_or_else(|| shape(op, "no output"))?;
         let gx = out.pop().ok_or_else(|| shape(op, "no output"))?;
         Ok((gx, gyy))
+    }
+
+    fn scale_forward(&self, input: &Tensor, scale: f32) -> Result<Tensor, OjasError> {
+        let op = SCALE_F;
+        scale_forward_dims(input, scale)?;
+        let xv = self.placed(op, input)?;
+        let mut out = self.pointwise(op, &SCALE_K, &[&xv], 1, &[scale.to_bits()])?;
+        out.pop().ok_or_else(|| shape(op, "no output"))
+    }
+
+    fn fill(&self, tensor_shape: &[usize], dtype: DType, value: f32) -> Result<Tensor, OjasError> {
+        let op = FILL_OP;
+        let n = fill_dims(tensor_shape, dtype, value)?;
+        if dtype != DType::F32 {
+            return Err(OjasError::Unsupported {
+                op: op.name(),
+                detail: format!("WgpuBackend fill supports F32 only, got {dtype:?}"),
+            });
+        }
+        let (out, buf) = self.out(op, tensor_shape)?;
+        let mut job = self.job(op);
+        job.dispatch(
+            &FILL_F32,
+            &[u(op, n)?, value.to_bits()],
+            &[&buf],
+            self.lanes(n)?,
+        )?;
+        job.commit()?;
+        Ok(out)
+    }
+
+    fn slice(
+        &self,
+        input: &Tensor,
+        axis: usize,
+        start: usize,
+        len: usize,
+    ) -> Result<Tensor, OjasError> {
+        let op = SLICE_OP;
+        let d = slice_dims(input, axis, start, len)?;
+        let xv = self.placed(op, input)?;
+        let mut out_shape = input.shape().to_vec();
+        out_shape[axis] = len;
+        let out_elems = checked_product(op.name(), &out_shape)?;
+        let (out, dst) = self.out(op, &out_shape)?;
+        let mut job = self.job(op);
+        let src = bind(op, &mut job, &xv)?;
+        job.dispatch(
+            &SLICE_COPY,
+            &[
+                u(op, out_elems)?,
+                u(op, d.axis_len)?,
+                u(op, len)?,
+                u(op, start)?,
+                u(op, d.inner)?,
+            ],
+            &[&src, &dst],
+            self.lanes(out_elems)?,
+        )?;
+        job.commit()?;
+        Ok(out)
+    }
+
+    fn slice_backward(
+        &self,
+        grad_output: &Tensor,
+        in_shape: &[usize],
+        axis: usize,
+        start: usize,
+    ) -> Result<Tensor, OjasError> {
+        let op = SLICE_B;
+        let d = slice_backward_dims(grad_output, in_shape, axis, start)?;
+        let gv = self.placed(op, grad_output)?;
+        let out_elems = checked_product(op.name(), in_shape)?;
+        let (out, dst) = self.out(op, in_shape)?;
+        let mut job = self.job(op);
+        let src = bind(op, &mut job, &gv)?;
+        job.dispatch(
+            &SLICE_BWD_COPY,
+            &[
+                u(op, out_elems)?,
+                u(op, d.axis_len)?,
+                u(op, d.len)?,
+                u(op, start)?,
+                u(op, d.inner)?,
+            ],
+            &[&src, &dst],
+            self.lanes(out_elems)?,
+        )?;
+        job.commit()?;
+        Ok(out)
+    }
+
+    fn concat(&self, inputs: &[&Tensor], axis: usize) -> Result<Tensor, OjasError> {
+        let op = CONCAT_OP;
+        let d = concat_dims(inputs, axis)?;
+        let mut views = Vec::with_capacity(inputs.len());
+        for t in inputs {
+            views.push(self.placed(op, t)?);
+        }
+        let (out, dst) = self.out(op, &d.out_shape)?;
+        let out_axis = d.out_shape[axis];
+        let mut job = self.job(op);
+        let mut dst_offset = 0usize;
+        for (v, &axis_len) in views.iter().zip(&d.axis_lens) {
+            let src = bind(op, &mut job, v)?;
+            job.dispatch(
+                &CONCAT_COPY,
+                &[
+                    u(op, v.elems)?,
+                    u(op, out_axis)?,
+                    u(op, axis_len)?,
+                    u(op, dst_offset)?,
+                    u(op, d.inner)?,
+                ],
+                &[&src, &dst],
+                self.lanes(v.elems)?,
+            )?;
+            dst_offset += axis_len;
+        }
+        job.commit()?;
+        Ok(out)
     }
 
     /// The global norm in one read of every gradient (`Self::global_norm`:

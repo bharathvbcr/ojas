@@ -26,23 +26,227 @@ pub enum BackendId {
 
 /// Arithmetic contract a backend promises.
 ///
-/// `Exact` is the reference: reductions run in ascending index order in
-/// `f32`, there is no fused multiply-add, and the bits do not depend on the
-/// thread count. On the CPU its `exp` is correctly rounded and the same on
-/// every platform, but `ln` (cross-entropy's loss) still comes from the
-/// platform libm, which does not round alike everywhere (glibc and Apple
-/// differ), so a loss's bits match across thread counts, not across
-/// platforms. `Fast` may
-/// fuse multiply-adds, use SIMD intrinsics or a
-/// vendor BLAS, and reorder within a reduction; the bits still must not
-/// depend on the thread count, and results are compared to `Exact` at a
-/// stated tolerance rather than bitwise.
+/// `Exact` is the portable reference: reductions run in ascending index order
+/// in `f32`, there is no fused multiply-add, and the bits do not depend on the
+/// thread count. Portable `ExactF32` ops never require `f64` arithmetic, so
+/// targets without 64-bit floats (such as WGSL / WebGPU) have an achievable
+/// parity contract.
+///
+/// A documented subset of CPU reference ops (see [`CPU_F64_REFERENCE_OPS`] and
+/// [`exact_accumulation`]) accumulate in `f64` on `CpuBackend` for high-precision
+/// oracle reference; GPU and WebGPU backends are not required to replicate
+/// `f64` accumulation and are checked against `CpuBackend` at stated `f32`
+/// parity tolerances.
+///
+/// On the CPU, `exp` is correctly rounded and identical on every platform, but
+/// `ln` (cross-entropy's loss) still comes from the platform libm, which does
+/// not round alike everywhere (glibc and Apple differ), so a loss's bits match
+/// across thread counts, not across platforms. `Fast` may fuse multiply-adds,
+/// use SIMD intrinsics or a vendor BLAS, and reorder within a reduction; the
+/// bits still must not depend on the thread count, and results are compared to
+/// `Exact` at a stated tolerance rather than bitwise.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Numerics {
     #[default]
     Exact,
     Fast,
 }
+
+/// Per-op execution capability reported by [`BackendCore::op_capability`].
+///
+/// Backends default fail-closed to [`OpCapability::Unsupported`], so an op
+/// that is not explicitly supported cannot advertise support or silently fall
+/// back to a `Fast` kernel when [`Numerics::Exact`] is requested.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum OpCapability {
+    /// The backend does not implement this op (dispatches return
+    /// [`OjasError::Unsupported`]; never a silent CPU fallback).
+    #[default]
+    Unsupported,
+    /// The backend implements this op only under [`Numerics::Fast`] (or with
+    /// non-exact reductions/FMA). Requesting strict [`Numerics::Exact`] on a
+    /// `FastOnly` op must not silently run `Fast` kernels.
+    FastOnly,
+    /// The backend implements this op under the portable ascending-index `f32`
+    /// exact contract (as well as [`Numerics::Fast`]).
+    ExactF32,
+}
+
+impl OpCapability {
+    /// `true` when the backend implements this op in at least `Fast` mode.
+    pub const fn is_supported(self) -> bool {
+        !matches!(self, Self::Unsupported)
+    }
+
+    /// `true` when the backend implements this op under [`Numerics::Exact`].
+    pub const fn supports_exact(self) -> bool {
+        matches!(self, Self::ExactF32)
+    }
+
+    /// `true` when this capability satisfies `numerics`.
+    pub const fn supports_numerics(self, numerics: Numerics) -> bool {
+        match numerics {
+            Numerics::Fast => self.is_supported(),
+            Numerics::Exact => self.supports_exact(),
+        }
+    }
+}
+
+/// Reference accumulation width for [`Numerics::Exact`] on `CpuBackend`.
+///
+/// Portable GPU targets (including WGSL, which has no `f64`) are only required
+/// to target [`ExactAccumulation::F32`]; ops marked
+/// [`ExactAccumulation::F64Reference`] accumulate in `f64` on CPU as a
+/// high-precision oracle and are verified on GPU targets with `f32` tolerances.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ExactAccumulation {
+    /// Ascending-index `f32` accumulation without FMA.
+    F32,
+    /// `f64` reference accumulation on `CpuBackend`; GPU/WGSL targets use `f32`
+    /// with stated parity tolerances.
+    F64Reference,
+}
+
+/// `Backend` ops whose `CpuBackend` reference path accumulates in `f64`.
+///
+/// Pinned by unit tests in `ojas-core` and `ojas-cpu` so the `f32` vs `f64`
+/// contract stays explicit and WGSL/GPU targets are never held to an
+/// unachievable `f64` bit-identity requirement.
+pub const CPU_F64_REFERENCE_OPS: &[&str] = &[
+    "adamw_step",
+    "avg_pool2d_backward",
+    "avg_pool2d_forward",
+    "batch_norm_backward",
+    "batch_norm_forward",
+    "broadcast_add_backward",
+    "broadcast_mul_backward",
+    "channel_layer_norm_backward",
+    "channel_layer_norm_forward",
+    "chunked_gdn_backward",
+    "chunked_gdn_forward",
+    "clip_grad_norm",
+    "gdn_log_decay_forward",
+    "group_norm_backward",
+    "group_norm_forward",
+    "interpolate_bilinear_backward",
+    "l2_normalize_backward",
+    "l2_normalize_forward",
+    "layer_norm_backward",
+    "layer_norm_forward",
+    "linear_bias_backward",
+    "muon_ns5_step",
+    "reduce_mean",
+    "reduce_mean_backward",
+    "reduce_sum",
+    "seq_mean_backward",
+    "seq_mean_forward",
+    "softmax_backward",
+    "value_residual_blend_backward",
+];
+
+/// Return whether `op`'s `CpuBackend` reference accumulates in `f32` or `f64`.
+pub fn exact_accumulation(op: &str) -> ExactAccumulation {
+    if CPU_F64_REFERENCE_OPS.contains(&op) {
+        ExactAccumulation::F64Reference
+    } else {
+        ExactAccumulation::F32
+    }
+}
+
+/// Backend-level capability and hardware-quirk metadata returned by
+/// [`BackendCore::capability_metadata`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct CapabilityMetadata {
+    /// Which backend reported this metadata.
+    pub backend: BackendId,
+    /// Active [`Numerics`] contract reported by the backend.
+    pub numerics: Numerics,
+    /// `true` when hardware/driver flushes `f32` subnormals to zero (Apple
+    /// Silicon Metal fixed-order GEMMs; tessl card ft-02eec315).
+    pub flushes_subnormals_to_zero: bool,
+    /// `true` only if the backend requires `f64` arithmetic for `Exact` mode.
+    /// Always `false` for portable `f32` / WGSL / GPU backends.
+    pub requires_f64_for_exact: bool,
+}
+
+impl CapabilityMetadata {
+    /// Conservative default metadata for `backend` and `numerics`.
+    pub const fn default_for(backend: BackendId, numerics: Numerics) -> Self {
+        Self {
+            backend,
+            numerics,
+            flushes_subnormals_to_zero: false,
+            requires_f64_for_exact: false,
+        }
+    }
+}
+
+/// Minimum portable GPU training operator profile shared by `CpuBackend`,
+/// `MetalBackend`, `WgpuBackend`, and `CudaBackend`.
+///
+/// Every backend claiming portable training support must report a non-`Unsupported`
+/// [`OpCapability`] for every op in this list.
+pub const CORE_PORTABLE_TRAINING_OPS: &[&str] = &[
+    // Core residency & synchronization
+    "upload",
+    "download",
+    "sync",
+    "to_bf16",
+    "to_f32",
+    // Elementwise, layout & gradient utilities
+    "permute",
+    "sigmoid_forward",
+    "sigmoid_backward",
+    "silu_forward",
+    "silu_backward",
+    "mul_forward",
+    "mul_backward",
+    "residual_add_forward",
+    "residual_add_backward",
+    "concat",
+    "slice",
+    "slice_backward",
+    "fill",
+    "scale_forward",
+    "clip_grad_norm",
+    "accumulate_grad",
+    "scale_grad",
+    // Core transformer & hybrid training ops
+    "embedding_forward",
+    "embedding_backward",
+    "linear_forward",
+    "linear_backward",
+    "linear_backward_input",
+    "linear_backward_weight",
+    "rms_norm_forward",
+    "rms_norm_backward",
+    "rope_half_split_forward",
+    "rope_half_split_backward",
+    "rms_qk_norm_forward",
+    "rms_qk_norm_backward",
+    "causal_sdpa_forward",
+    "causal_sdpa_backward",
+    "causal_sdpa_backward_recompute",
+    "per_head_sigmoid_gate_forward",
+    "per_head_sigmoid_gate_backward",
+    "value_residual_blend_forward",
+    "value_residual_blend_backward",
+    "chunked_gdn_forward",
+    "chunked_gdn_backward",
+    "causal_conv1d_silu_forward",
+    "causal_conv1d_silu_backward",
+    "gated_rms_norm_forward",
+    "gated_rms_norm_backward",
+    "rope_partial_forward",
+    "rope_partial_backward",
+    "gdn_log_decay_forward",
+    "gdn_log_decay_backward",
+    "cross_entropy_mean_forward",
+    "cross_entropy_mean_backward",
+    "linear_cross_entropy_mean",
+    "adamw_step",
+    "muon_ns5_step",
+];
 
 /// Which GEMM implementation a backend may run.
 ///
@@ -938,15 +1142,30 @@ pub trait BackendCore {
 
     /// Arithmetic contract this backend reports.
     ///
-    /// The default is [`Numerics::Exact`]. A GPU backend whose reductions
-    /// are not ascending-index `f32` without fused multiply-add must
-    /// override this to return [`Numerics::Fast`]. A backend may report
-    /// `Exact` for fewer ops than the whole trait: the Metal backend's
-    /// `Exact` covers its linear products and `conv2d_forward` GEMMs only
-    /// (see `MetalBackend::with_numerics`), and every other op still runs
-    /// its fast kernel. Read the backend's own documentation for the set.
+    /// Defaults fail-closed to [`Numerics::Fast`]: a backend without an
+    /// explicit override cannot advertise [`Numerics::Exact`]. A backend that
+    /// supports [`Numerics::Exact`] for some or all ops overrides this method
+    /// and reports per-op exactness through [`BackendCore::op_capability`].
     fn numerics(&self) -> Numerics {
-        Numerics::Exact
+        Numerics::Fast
+    }
+
+    /// Per-op execution capability for a `Backend` method name (from
+    /// [`BACKEND_METHODS`]).
+    ///
+    /// Defaults fail-closed to [`OpCapability::Unsupported`]. Each backend
+    /// overrides this to report [`OpCapability::Unsupported`],
+    /// [`OpCapability::FastOnly`], or [`OpCapability::ExactF32`] matching its
+    /// runtime dispatch behavior.
+    fn op_capability(&self, op: &str) -> OpCapability {
+        let _ = op;
+        OpCapability::Unsupported
+    }
+
+    /// Backend-level capability and hardware-quirk metadata (such as Apple
+    /// Silicon subnormal flush-to-zero behavior).
+    fn capability_metadata(&self) -> CapabilityMetadata {
+        CapabilityMetadata::default_for(self.id(), self.numerics())
     }
 
     /// Make `tensor` resident where this backend computes.
@@ -2959,6 +3178,8 @@ macro_rules! with_backend_methods {
             pure fn id(&self) -> $crate::BackendId;
             pure fn budget(&self) -> &$crate::Budget;
             pure fn numerics(&self) -> $crate::Numerics;
+            pure fn op_capability(&self, op: &str) -> $crate::OpCapability;
+            pure fn capability_metadata(&self) -> $crate::CapabilityMetadata;
             op fn upload(&self, tensor: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn download(&self, tensor: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn lend_host(&self, tensors: &[&$crate::Tensor], fold: Box<dyn $crate::HostFold>) -> Result<$crate::Lent, $crate::OjasError>;
@@ -3122,6 +3343,8 @@ macro_rules! emit_in_group {
     (core, id, $($then:tt)*) => { $($then)* };
     (core, budget, $($then:tt)*) => { $($then)* };
     (core, numerics, $($then:tt)*) => { $($then)* };
+    (core, op_capability, $($then:tt)*) => { $($then)* };
+    (core, capability_metadata, $($then:tt)*) => { $($then)* };
     (core, upload, $($then:tt)*) => { $($then)* };
     (core, download, $($then:tt)*) => { $($then)* };
     (core, lend_host, $($then:tt)*) => { $($then)* };
@@ -3830,7 +4053,7 @@ pub(crate) mod tests {
         assert_eq!(same.device(), None);
         assert_eq!(budget.live_bytes().unwrap(), live, "host on Cpu is a clone");
         assert_eq!(same.to_f32_vec().unwrap(), [1.0, 2.0]);
-        assert_eq!(cpu.numerics(), Numerics::Exact);
+        assert_eq!(cpu.numerics(), Numerics::Fast);
     }
 
     #[test]
@@ -4074,6 +4297,21 @@ pub(crate) mod tests {
         }
         fn numerics(&self) -> Numerics {
             Numerics::Fast
+        }
+        fn op_capability(&self, op: &str) -> OpCapability {
+            if op == "linear_forward" {
+                OpCapability::ExactF32
+            } else {
+                OpCapability::FastOnly
+            }
+        }
+        fn capability_metadata(&self) -> CapabilityMetadata {
+            CapabilityMetadata {
+                backend: BackendId::Wgpu,
+                numerics: Numerics::Fast,
+                flushes_subnormals_to_zero: true,
+                requires_f64_for_exact: false,
+            }
         }
         fn bf16_operands(&self) -> bool {
             true
@@ -4400,7 +4638,14 @@ pub(crate) mod tests {
         ];
         // The harness calls every method in the generated list: a method
         // added to the trait and the list but not called here fails.
-        let accessors = ["id", "budget", "numerics", "bf16_operands"];
+        let accessors = [
+            "id",
+            "budget",
+            "numerics",
+            "op_capability",
+            "capability_metadata",
+            "bf16_operands",
+        ];
         let mut called: Vec<&str> = expected.iter().chain(&accessors).copied().collect();
         let mut listed: Vec<&str> = crate::BACKEND_METHODS.to_vec();
         called.sort_unstable();
@@ -4422,9 +4667,21 @@ pub(crate) mod tests {
         assert_eq!(reached.len(), expected.len());
         assert_eq!(backend.id(), BackendId::Wgpu);
         assert_eq!(backend.numerics(), Numerics::Fast);
+        assert_eq!(
+            backend.op_capability("linear_forward"),
+            OpCapability::ExactF32
+        );
+        assert_eq!(
+            backend.op_capability("rms_norm_forward"),
+            OpCapability::FastOnly
+        );
+        assert!(
+            backend.capability_metadata().flushes_subnormals_to_zero,
+            "capability_metadata did not reach inner"
+        );
         assert!(backend.bf16_operands(), "bf16_operands did not reach inner");
         assert!(std::ptr::eq(backend.budget(), budget));
-        // The four accessors plus every op above.
+        // The six accessors plus every op above.
         accessors.len() + reached.len()
     }
 
@@ -4442,6 +4699,8 @@ pub(crate) mod tests {
                     "id",
                     "budget",
                     "numerics",
+                    "op_capability",
+                    "capability_metadata",
                     "upload",
                     "download",
                     "lend_host",
@@ -5124,5 +5383,86 @@ pub(crate) mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn backend_core_defaults_fail_closed_to_fast_and_unsupported() {
+        let budget = Budget::new(1 << 10);
+        let backend = NoUpload {
+            id: BackendId::Cuda,
+            budget,
+        };
+        assert_eq!(
+            backend.numerics(),
+            Numerics::Fast,
+            "BackendCore::numerics() must default fail-closed to Numerics::Fast"
+        );
+        for &op in BACKEND_METHODS {
+            assert_eq!(
+                backend.op_capability(op),
+                OpCapability::Unsupported,
+                "default op_capability({op}) must fail closed to Unsupported"
+            );
+        }
+        assert_eq!(
+            backend.capability_metadata(),
+            CapabilityMetadata {
+                backend: BackendId::Cuda,
+                numerics: Numerics::Fast,
+                flushes_subnormals_to_zero: false,
+                requires_f64_for_exact: false,
+            }
+        );
+    }
+
+    #[test]
+    fn op_capability_helpers_match_numerics_contract() {
+        assert!(!OpCapability::Unsupported.is_supported());
+        assert!(!OpCapability::Unsupported.supports_exact());
+        assert!(!OpCapability::Unsupported.supports_numerics(Numerics::Fast));
+        assert!(!OpCapability::Unsupported.supports_numerics(Numerics::Exact));
+
+        assert!(OpCapability::FastOnly.is_supported());
+        assert!(!OpCapability::FastOnly.supports_exact());
+        assert!(OpCapability::FastOnly.supports_numerics(Numerics::Fast));
+        assert!(!OpCapability::FastOnly.supports_numerics(Numerics::Exact));
+
+        assert!(OpCapability::ExactF32.is_supported());
+        assert!(OpCapability::ExactF32.supports_exact());
+        assert!(OpCapability::ExactF32.supports_numerics(Numerics::Fast));
+        assert!(OpCapability::ExactF32.supports_numerics(Numerics::Exact));
+    }
+
+    #[test]
+    fn cpu_f64_reference_ops_and_core_profile_are_valid_unique_backend_methods() {
+        let mut seen = std::collections::HashSet::new();
+        for &op in CPU_F64_REFERENCE_OPS {
+            assert!(
+                BACKEND_METHODS.contains(&op),
+                "CPU_F64_REFERENCE_OPS names unknown Backend method {op}"
+            );
+            assert!(
+                seen.insert(op),
+                "CPU_F64_REFERENCE_OPS has duplicate entry {op}"
+            );
+            assert_eq!(exact_accumulation(op), ExactAccumulation::F64Reference);
+        }
+        assert_eq!(exact_accumulation("linear_forward"), ExactAccumulation::F32);
+        assert!(
+            CPU_F64_REFERENCE_OPS.len() >= 13,
+            "expected all 13+ f64-accumulating ops to be registered"
+        );
+
+        let mut profile_seen = std::collections::HashSet::new();
+        for &op in CORE_PORTABLE_TRAINING_OPS {
+            assert!(
+                BACKEND_METHODS.contains(&op),
+                "CORE_PORTABLE_TRAINING_OPS names unknown Backend method {op}"
+            );
+            assert!(
+                profile_seen.insert(op),
+                "CORE_PORTABLE_TRAINING_OPS has duplicate entry {op}"
+            );
+        }
     }
 }

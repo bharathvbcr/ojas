@@ -41,17 +41,17 @@ pub use autocast::{
 #[doc(hidden)]
 pub use autocast::{AutocastClass, SAM_AUTOCAST_POLICY};
 pub use backend::{
-    attention_scale, broadcast_scalar, check_adamw, clip_scale, next_step, pow_u64, rank_logits,
-    refuse_bf16_operands, refuse_bf16_table, refuse_unsupported_metal_gdn,
+    attention_scale, broadcast_scalar, check_adamw, clip_scale, exact_accumulation, next_step,
+    pow_u64, rank_logits, refuse_bf16_operands, refuse_bf16_table, refuse_unsupported_metal_gdn,
     refuse_unsupported_metal_general_head_dim, refuse_unsupported_metal_head_dim, require_ns5,
     sdpa_scale, AdamWConfig, AdamWScalars, AffineGrad, AttentionGrad, AttentionOpts, Backend,
-    BackendCore, BackendFloat, BackendId, BackendInt, BackendModule, CeChunk, CeGrads,
-    GatedRmsGrad, GdnDecayGrad, GdnForward, GdnGrad, GdnInputs, GemmProvider, LinearCe,
-    MuonNs5Config, Ns5Precision, Numerics, OptimizerKind, PerHeadGateGrad, ValueResidualGrad,
-    ADAMW_BETA1, ADAMW_BETA2, ADAMW_EPS, BACKEND_METHODS, CLIP_GRAD_NORM_EPS,
-    GDN_CHECKPOINT_TOKENS, GDN_L2NORM_EPS, METAL_GDN_KEY_DIM, METAL_GDN_VALUE_BLOCK,
-    METAL_MAX_GENERAL_HEAD_DIM, METAL_MAX_HEAD_DIM, MUON_NS5_A, MUON_NS5_B, MUON_NS5_C,
-    MUON_NS_EPS, RMS_NORM_EPS,
+    BackendCore, BackendFloat, BackendId, BackendInt, BackendModule, CapabilityMetadata, CeChunk,
+    CeGrads, ExactAccumulation, GatedRmsGrad, GdnDecayGrad, GdnForward, GdnGrad, GdnInputs,
+    GemmProvider, LinearCe, MuonNs5Config, Ns5Precision, Numerics, OpCapability, OptimizerKind,
+    PerHeadGateGrad, ValueResidualGrad, ADAMW_BETA1, ADAMW_BETA2, ADAMW_EPS, BACKEND_METHODS,
+    CLIP_GRAD_NORM_EPS, CORE_PORTABLE_TRAINING_OPS, CPU_F64_REFERENCE_OPS, GDN_CHECKPOINT_TOKENS,
+    GDN_L2NORM_EPS, METAL_GDN_KEY_DIM, METAL_GDN_VALUE_BLOCK, METAL_MAX_GENERAL_HEAD_DIM,
+    METAL_MAX_HEAD_DIM, MUON_NS5_A, MUON_NS5_B, MUON_NS5_C, MUON_NS_EPS, RMS_NORM_EPS,
 };
 pub use batch_norm::{
     batch_norm_backward_dims, batch_norm_forward_dims, BatchNormDims, BatchNormOut, RunningStats,

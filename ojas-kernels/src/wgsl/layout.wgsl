@@ -84,3 +84,64 @@ fn narrow_bf16(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw
     if (e + 1u < n) { hi = bf16_bits(src[e + 1u]); }
     dst[j] = bf16_bits(src[e]) | (hi << 16u);
 }
+
+// slice_copy: copy [outer, len, inner] from [outer, in_axis, inner] starting at `start`.
+// Words: 0 out_elems, 1 in_axis, 2 len, 3 start, 4 inner.
+@compute @workgroup_size(256, 1, 1)
+fn slice_copy(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = flat_group(wg, nwg) * 256u + lid.x;
+    if (i >= pw(0u)) { return; }
+    let in_axis = pw(1u);
+    let len = pw(2u);
+    let start = pw(3u);
+    let inner = pw(4u);
+    let inner_idx = i % inner;
+    let rem = i / inner;
+    let a = rem % len;
+    let outer_idx = rem / len;
+    let w = src[(outer_idx * in_axis + start + a) * inner + inner_idx];
+    if ((w & 0x7f800000u) == 0x7f800000u) { raise(); }
+    dst[i] = w;
+}
+
+// slice_bwd_copy: scatter [outer, len, inner] into [outer, in_axis, inner] at `start`, zero elsewhere.
+// Words: 0 out_elems, 1 in_axis, 2 len, 3 start, 4 inner.
+@compute @workgroup_size(256, 1, 1)
+fn slice_bwd_copy(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = flat_group(wg, nwg) * 256u + lid.x;
+    if (i >= pw(0u)) { return; }
+    let in_axis = pw(1u);
+    let len = pw(2u);
+    let start = pw(3u);
+    let inner = pw(4u);
+    let inner_idx = i % inner;
+    let rem = i / inner;
+    let a = rem % in_axis;
+    let outer_idx = rem / in_axis;
+    if (a >= start && a < start + len) {
+        let w = src[(outer_idx * len + (a - start)) * inner + inner_idx];
+        if ((w & 0x7f800000u) == 0x7f800000u) { raise(); }
+        dst[i] = w;
+    } else {
+        dst[i] = 0u;
+    }
+}
+
+// concat_copy: copy one input [outer, axis_len, inner] into [outer, out_axis, inner] at `dst_offset`.
+// Words: 0 src_elems, 1 out_axis, 2 axis_len, 3 dst_offset, 4 inner.
+@compute @workgroup_size(256, 1, 1)
+fn concat_copy(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = flat_group(wg, nwg) * 256u + lid.x;
+    if (i >= pw(0u)) { return; }
+    let out_axis = pw(1u);
+    let axis_len = pw(2u);
+    let dst_offset = pw(3u);
+    let inner = pw(4u);
+    let inner_idx = i % inner;
+    let rem = i / inner;
+    let a = rem % axis_len;
+    let outer_idx = rem / axis_len;
+    let w = src[i];
+    if ((w & 0x7f800000u) == 0x7f800000u) { raise(); }
+    dst[(outer_idx * out_axis + dst_offset + a) * inner + inner_idx] = w;
+}

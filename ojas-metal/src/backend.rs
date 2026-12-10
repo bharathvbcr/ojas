@@ -398,6 +398,72 @@ impl MetalBackend {
         Ok(())
     }
 
+    /// Per-op capability of [`MetalBackend`] for `op` under `conv_tops`.
+    ///
+    /// Only the five `linear_*` GEMMs and non-TensorOps `conv2d_forward` run
+    /// fixed-order `f32` kernels (`OpCapability::ExactF32`). Every other
+    /// implemented compute op is `FastOnly`, and `group_norm_backward` is
+    /// `Unsupported`.
+    pub fn static_op_capability(op: &str, conv_tops: Conv2dTensorOps) -> ojas_core::OpCapability {
+        use ojas_core::OpCapability;
+        match op {
+            // BackendCore accessors & residency
+            "id"
+            | "budget"
+            | "numerics"
+            | "op_capability"
+            | "capability_metadata"
+            | "upload"
+            | "download"
+            | "lend_host"
+            | "upload_from"
+            | "optimizer_scratch_bytes"
+            | "sync"
+            | "bf16_operands"
+            | "to_bf16"
+            | "to_f32"
+            | "cast_bf16"
+            | "autocast_region" => OpCapability::ExactF32,
+            // Fixed-order f32 GEMM ops
+            "linear_forward"
+            | "linear_backward"
+            | "linear_backward_input"
+            | "linear_backward_weight"
+            | "linear_bias_forward" => OpCapability::ExactF32,
+            "conv2d_forward" => {
+                if conv_tops == Conv2dTensorOps::Off {
+                    OpCapability::ExactF32
+                } else {
+                    OpCapability::FastOnly
+                }
+            }
+            // Trait default refusal
+            "group_norm_backward" => OpCapability::Unsupported,
+            // All other implemented Metal compute ops are FastOnly
+            other if ojas_core::BACKEND_METHODS.contains(&other) => OpCapability::FastOnly,
+            _ => OpCapability::Unsupported,
+        }
+    }
+
+    /// Enforce strict [`Numerics::Exact`] mode: refuse any op whose capability
+    /// is not [`ojas_core::OpCapability::ExactF32`] instead of silently running
+    /// a `Fast` kernel.
+    fn require_exact_if_needed(&self, op: &'static str) -> Res<()> {
+        if self.numerics == Numerics::Exact {
+            let cap = Self::static_op_capability(op, self.conv2d_tensorops());
+            if !cap.supports_exact() {
+                return Err(OjasError::Unsupported {
+                    op,
+                    detail: format!(
+                        "MetalBackend does not support Numerics::Exact for {op} \
+                         (capability is {cap:?}); use Numerics::Fast or CpuBackend"
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
+
     fn call(&self, cmd: Cmd) -> Res<Reply> {
         self.link.call_with(cmd, self.bf16_accumulation())
     }
@@ -675,6 +741,12 @@ impl MetalBackend {
                 ConvGemm::Im2col
             };
             conv2d_fits(OP, &dims, route)?;
+        }
+        if self.numerics == Numerics::Exact && (dims.params.groups > 1 || tops_scratch.is_some()) {
+            return Err(OjasError::Unsupported {
+                op: OP,
+                detail: "MetalBackend Numerics::Exact supports only non-depthwise, non-TensorOps conv2d_forward; use Numerics::Fast or CpuBackend".to_string(),
+            });
         }
         let lane = self.lane_of(input, weight);
         let (input, weight) = (self.widened(input)?, self.widened(weight)?);
@@ -1241,6 +1313,7 @@ impl MetalBackend {
         cmd: Cmd,
         bf16_accum: bool,
     ) -> Res<Vec<Tensor>> {
+        self.require_exact_if_needed(op)?;
         let mut reservations = Vec::with_capacity(shapes.len());
         for s in shapes {
             reservations.push(self.reserve(op, product(op, s)?)?);
@@ -1270,6 +1343,7 @@ impl MetalBackend {
         cmd: Cmd,
         bf16_accum: bool,
     ) -> Res<Vec<Tensor>> {
+        self.require_exact_if_needed(op)?;
         let bufs = match self.link.call_with(cmd, bf16_accum)? {
             Reply::Bufs(bufs) => bufs,
             other => return Err(metal_err(format!("{op}: device returned {other:?}"))),
@@ -2639,6 +2713,21 @@ impl BackendCore for MetalBackend {
         self.numerics
     }
 
+    fn op_capability(&self, op: &str) -> ojas_core::OpCapability {
+        Self::static_op_capability(op, self.conv2d_tensorops())
+    }
+
+    fn capability_metadata(&self) -> ojas_core::CapabilityMetadata {
+        ojas_core::CapabilityMetadata {
+            backend: BackendId::Metal,
+            numerics: self.numerics,
+            // Apple Silicon Metal fixed-order GEMMs flush f32 subnormals to zero
+            // (tessl card ft-02eec315).
+            flushes_subnormals_to_zero: true,
+            requires_f64_for_exact: false,
+        }
+    }
+
     /// Wait for every op recorded on this backend (by any clone, on any
     /// thread), then report the first non-finite value found since the last
     /// report as [`OjasError::NonFinite`] naming its op, once.
@@ -3278,6 +3367,7 @@ impl BackendFloat for MetalBackend {
 
     fn clip_grad_norm(&self, grads: &mut [Tensor], max_norm: f32) -> Result<f32, OjasError> {
         const OP: &str = "clip_grad_norm";
+        self.require_exact_if_needed(OP)?;
         clip_grad_norm_dims(grads)?;
         let args = grads
             .iter()
@@ -3324,6 +3414,7 @@ impl BackendFloat for MetalBackend {
     /// the next sync point.
     fn accumulate_grad(&self, acc: &mut Tensor, grad: &Tensor) -> Result<(), OjasError> {
         const OP: &str = "accumulate_grad";
+        self.require_exact_if_needed(OP)?;
         accumulate_grad_dims(acc, grad)?;
         let a = self.f32(OP, acc)?;
         let g = self.f32(OP, grad)?;
@@ -3357,6 +3448,7 @@ impl BackendFloat for MetalBackend {
     /// it shared is not written.
     fn scale_grad(&self, grad: &mut Tensor, scale: f32) -> Result<(), OjasError> {
         const OP: &str = "scale_grad";
+        self.require_exact_if_needed(OP)?;
         if !scale.is_finite() {
             return Err(OjasError::NonFinite { op: OP });
         }
@@ -3386,6 +3478,7 @@ impl BackendInt for MetalBackend {
     /// `embedding_forward` with no readback and no host copy.
     fn argmax_rows(&self, x: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "argmax_rows";
+        self.require_exact_if_needed(OP)?;
         let (rows, cols) = argmax_rows_dims(x)?;
         let xa = self.f32(OP, x)?;
         let (r, c) = (u32_dim(OP, rows)?, u32_dim(OP, cols)?);
@@ -3425,6 +3518,7 @@ impl BackendInt for MetalBackend {
     /// `embedding_forward` with no readback and no host copy.
     fn topk_rows(&self, x: &Tensor, k: usize) -> Result<(Tensor, Tensor), OjasError> {
         const OP: &str = "topk_rows";
+        self.require_exact_if_needed(OP)?;
         let (rows, cols) = topk_rows_dims(x, k)?;
         if k > METAL_TOPK_MAX_K {
             return Err(OjasError::Unsupported {
@@ -4756,6 +4850,7 @@ impl BackendModule for MetalBackend {
         grads: CeGrads,
     ) -> Result<LinearCe, OjasError> {
         const OP: &str = "linear_cross_entropy_mean";
+        self.require_exact_if_needed(OP)?;
         let dims = linear_ce_dims(input, weight, targets, chunk)?;
         let (rt, ct) = LceGeom::tiles(OP, dims.rows, dims.model_dim, dims.vocab, chunk)?;
         let x = self.f32(OP, input)?;
@@ -4872,6 +4967,7 @@ impl BackendModule for MetalBackend {
     /// [`OjasError::NonFinite`] at the next sync point.
     fn kv_cache_write(&self, cache: &mut Tensor, src: &Tensor, at: usize) -> Result<(), OjasError> {
         const OP: &str = "kv_cache_write";
+        self.require_exact_if_needed(OP)?;
         let dims = kv_cache_write_dims(cache, src, at)?;
         let (c, s) = (self.f32(OP, cache)?, self.f32(OP, src)?);
         self.unique(OP, cache)?;
@@ -4909,6 +5005,7 @@ impl BackendModule for MetalBackend {
         spec: ojas_core::AffineSpec,
     ) -> Result<Tensor, OjasError> {
         const OP: &str = "dequant_affine_bf16";
+        self.require_exact_if_needed(OP)?;
         let dims = ojas_core::dequant_affine_bf16_dims(packed, scales, biases, spec)?;
         let operands = [
             ("packed", self.arg(OP, packed, DType::U32)?),
@@ -4968,6 +5065,7 @@ impl BackendModule for MetalBackend {
         config: AdamWConfig,
     ) -> Result<(), OjasError> {
         const OP: &str = "adamw_step";
+        self.require_exact_if_needed(OP)?;
         adamw_step_dims(param, grad, moment1, moment2)?;
         let (p, g, m, v) = (
             self.f32(OP, param)?,
@@ -5003,6 +5101,7 @@ impl BackendModule for MetalBackend {
         config: MuonNs5Config,
     ) -> Result<(), OjasError> {
         const OP: &str = "muon_ns5_step";
+        self.require_exact_if_needed(OP)?;
         let dims = muon_ns5_step_dims(param, grad, momentum)?;
         require_i32_elems(OP, "the parameter", dims.rows as u128 * dims.cols as u128)?;
         let (p, g, m) = (
@@ -5559,45 +5658,57 @@ mod tests {
             ..Conv2dParams::new()
         };
         let mut seen: Vec<(&str, bool)> = Vec::new();
-        let mut probe = |name: &'static str, run: &dyn Fn() -> Result<(), OjasError>| {
+        let mut probe_exact = |name: &'static str, run: &dyn Fn() -> Result<(), OjasError>| {
             let before = fixed();
             run().unwrap_or_else(|e| panic!("{name}: {e:?}"));
             m.sync().expect("sync");
             seen.push((name, fixed() > before));
         };
-        probe("linear_forward", &|| m.linear_forward(&x, &w).map(drop));
-        probe("linear_backward", &|| {
+        let mut probe_refused = |name: &'static str, run: &dyn Fn() -> Result<(), OjasError>| {
+            let before = fixed();
+            let err = run().expect_err(&format!(
+                "{name} must refuse under strict Numerics::Exact instead of running Fast kernels"
+            ));
+            assert!(
+                matches!(err, OjasError::Unsupported { .. }),
+                "{name}: expected Unsupported, got {err:?}"
+            );
+            m.sync().expect("sync");
+            seen.push((name, fixed() > before));
+        };
+        probe_exact("linear_forward", &|| m.linear_forward(&x, &w).map(drop));
+        probe_exact("linear_backward", &|| {
             m.linear_backward(&x, &w, &gy).map(drop)
         });
-        probe("linear_backward_input", &|| {
+        probe_exact("linear_backward_input", &|| {
             m.linear_backward_input(&x, &w, &gy).map(drop)
         });
-        probe("linear_backward_weight", &|| {
+        probe_exact("linear_backward_weight", &|| {
             m.linear_backward_weight(&x, &w, &gy).map(drop)
         });
-        probe("linear_bias_forward", &|| {
+        probe_exact("linear_bias_forward", &|| {
             m.linear_bias_forward(&x, &w, &bias).map(drop)
         });
-        probe("conv2d_forward_im2col", &|| {
+        probe_exact("conv2d_forward_im2col", &|| {
             m.conv2d_forward(&img, &kern, None, conv).map(drop)
         });
-        probe("conv2d_forward_pointwise", &|| {
+        probe_exact("conv2d_forward_pointwise", &|| {
             m.conv2d_forward(&pw_img, &pw_kern, None, conv).map(drop)
         });
-        probe("conv2d_via_im2col", &|| {
+        probe_exact("conv2d_via_im2col", &|| {
             m.conv2d_via_im2col(&pw_img, &pw_kern, None, conv).map(drop)
         });
-        probe("conv2d_forward_depthwise", &|| {
+        probe_refused("conv2d_forward_depthwise", &|| {
             m.conv2d_forward(&dw_img, &dw_kern, None, depthwise)
                 .map(drop)
         });
-        probe("softmax_forward", &|| m.softmax_forward(&x).map(drop));
-        probe("mul_forward", &|| m.mul_forward(&x, &x).map(drop));
-        probe("silu_forward", &|| m.silu_forward(&x).map(drop));
-        probe("rms_norm_forward", &|| {
+        probe_refused("softmax_forward", &|| m.softmax_forward(&x).map(drop));
+        probe_refused("mul_forward", &|| m.mul_forward(&x, &x).map(drop));
+        probe_refused("silu_forward", &|| m.silu_forward(&x).map(drop));
+        probe_refused("rms_norm_forward", &|| {
             m.rms_norm_forward(&x, &norm_w, 1e-6).map(drop)
         });
-        probe("layer_norm_forward", &|| {
+        probe_refused("layer_norm_forward", &|| {
             m.layer_norm_forward(&x, &norm_w, &norm_b, 1e-5).map(drop)
         });
         let mut dispatched: Vec<&str> = seen.iter().filter(|s| s.1).map(|s| s.0).collect();
@@ -7408,5 +7519,87 @@ mod tests {
             m.sync().expect("sync");
         }
         eprintln!("ADV ws summary {seen:?}");
+    }
+}
+
+#[cfg(test)]
+mod capability_tests {
+    use super::*;
+    use ojas_core::{OpCapability, BACKEND_METHODS, CORE_PORTABLE_TRAINING_OPS};
+
+    #[test]
+    fn metal_exact_capability_covers_only_linear_and_non_tensorops_conv2d() {
+        let exact_compute = [
+            "linear_forward",
+            "linear_backward",
+            "linear_backward_input",
+            "linear_backward_weight",
+            "linear_bias_forward",
+        ];
+        for op in exact_compute {
+            assert_eq!(
+                MetalBackend::static_op_capability(op, Conv2dTensorOps::Off),
+                OpCapability::ExactF32,
+                "{op} must be ExactF32"
+            );
+            assert_eq!(
+                MetalBackend::static_op_capability(op, Conv2dTensorOps::F32),
+                OpCapability::ExactF32,
+                "{op} must stay ExactF32 even with TensorOps conv2d"
+            );
+        }
+        assert_eq!(
+            MetalBackend::static_op_capability("conv2d_forward", Conv2dTensorOps::Off),
+            OpCapability::ExactF32
+        );
+        assert_eq!(
+            MetalBackend::static_op_capability("conv2d_forward", Conv2dTensorOps::F32),
+            OpCapability::FastOnly
+        );
+        for op in [
+            "rms_norm_forward",
+            "layer_norm_forward",
+            "causal_sdpa_forward",
+            "cross_entropy_mean_forward",
+            "adamw_step",
+            "muon_ns5_step",
+            "clip_grad_norm",
+            "conv2d_backward",
+        ] {
+            assert_eq!(
+                MetalBackend::static_op_capability(op, Conv2dTensorOps::Off),
+                OpCapability::FastOnly,
+                "{op} must be FastOnly on MetalBackend"
+            );
+        }
+        assert_eq!(
+            MetalBackend::static_op_capability("group_norm_backward", Conv2dTensorOps::Off),
+            OpCapability::Unsupported
+        );
+        assert_eq!(
+            MetalBackend::static_op_capability("unknown_op", Conv2dTensorOps::Off),
+            OpCapability::Unsupported
+        );
+    }
+
+    #[test]
+    fn metal_supports_core_portable_training_profile() {
+        for &op in CORE_PORTABLE_TRAINING_OPS {
+            assert!(
+                MetalBackend::static_op_capability(op, Conv2dTensorOps::Off).is_supported(),
+                "MetalBackend must support core portable training op {op}"
+            );
+        }
+        for &op in BACKEND_METHODS {
+            let cap = MetalBackend::static_op_capability(op, Conv2dTensorOps::Off);
+            if op == "group_norm_backward" {
+                assert_eq!(cap, OpCapability::Unsupported);
+            } else {
+                assert!(
+                    cap.is_supported(),
+                    "MetalBackend missing capability for {op}"
+                );
+            }
+        }
     }
 }

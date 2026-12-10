@@ -537,6 +537,23 @@ impl BackendCore for CpuBackend {
         self.numerics
     }
 
+    fn op_capability(&self, op: &str) -> ojas_core::OpCapability {
+        if ojas_core::BACKEND_METHODS.contains(&op) {
+            ojas_core::OpCapability::ExactF32
+        } else {
+            ojas_core::OpCapability::Unsupported
+        }
+    }
+
+    fn capability_metadata(&self) -> ojas_core::CapabilityMetadata {
+        ojas_core::CapabilityMetadata {
+            backend: BackendId::Cpu,
+            numerics: self.numerics,
+            flushes_subnormals_to_zero: false,
+            requires_f64_for_exact: false,
+        }
+    }
+
     /// A `Bf16` operand is widened into charged `f32` scratch for the
     /// duration of the op (`crate::validate::matmul_operands`); the kernels
     /// and their bits are the `F32` ones. The tied table is read in place:

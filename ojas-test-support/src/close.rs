@@ -334,6 +334,59 @@ pub fn assert_ce_gradient_close(
     assert_close(what, got, want, atol, 0.0);
 }
 
+/// Compare two `f32` slices for exact bit-identity, optionally allowing
+/// documented hardware subnormal flush-to-zero (Apple Silicon Metal).
+///
+/// Always rejects empty slices, length mismatches, and non-finite values.
+pub fn exact_or_subnormal_ftz(
+    got: &[f32],
+    want: &[f32],
+    flushes_subnormals_to_zero: bool,
+) -> Result<(), String> {
+    if got.len() != want.len() {
+        return Err(format!(
+            "length mismatch: got {} values, want {}",
+            got.len(),
+            want.len()
+        ));
+    }
+    if got.is_empty() {
+        return Err("empty comparison".to_string());
+    }
+    for (idx, (&g, &w)) in got.iter().zip(want).enumerate() {
+        if !g.is_finite() || !w.is_finite() {
+            return Err(format!("non-finite at index {idx}: got {g:?}, want {w:?}"));
+        }
+        if g.to_bits() == w.to_bits() {
+            continue;
+        }
+        if flushes_subnormals_to_zero && g == 0.0 && w.is_subnormal() {
+            continue;
+        }
+        return Err(format!(
+            "bit mismatch at index {idx}: got {g:?} ({:#010x}), want {w:?} ({:#010x})",
+            g.to_bits(),
+            w.to_bits()
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod ftz_tests {
+    use super::*;
+
+    #[test]
+    fn exact_or_subnormal_ftz_respects_hardware_flag() {
+        let sub = f32::from_bits(1);
+        assert!(sub.is_subnormal());
+        assert!(exact_or_subnormal_ftz(&[0.0], &[sub], true).is_ok());
+        assert!(exact_or_subnormal_ftz(&[0.0], &[sub], false).is_err());
+        assert!(exact_or_subnormal_ftz(&[1.0], &[1.0], false).is_ok());
+        assert!(exact_or_subnormal_ftz(&[f32::NAN], &[1.0], true).is_err());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
