@@ -23,7 +23,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use ojas_core::{
     f32_to_bf16, shape_product, AffineBits, AffineGeometry, AffineQuantized, AffineSpec, Backend,
@@ -33,13 +33,15 @@ use ojas_core::{
 use ojas_data::CounterRng;
 use ojas_io::{
     affine_spec_from_config, bf16_to_f32, f16_to_f32, read_affine_quantized, JsonValue,
-    SafeTensors, StDtype,
+    SafeTensors, SafeTensorsStream, StDtype, StreamDigest, STREAM_CHUNK_BYTES,
 };
 
 use crate::init::fnv1a;
 use crate::lora::{LoraConfig, LoraSite};
 
-use crate::qwen35::adapters::{verify_base_file, AdapterError, BaseIdentity, QuantStorage};
+use crate::qwen35::adapters::{
+    check_base_name, verify_base_file, AdapterError, BaseIdentity, QuantStorage,
+};
 use crate::qwen35::spec::{Qwen35Mixer, Qwen35Spec};
 
 /// A frozen linear weight of the base: held dense (`Dense`, a tensor or a graph value) or, for a
@@ -1236,6 +1238,880 @@ pub fn place_hf_pinned<B: BackendCore + ?Sized>(
         linears,
         table,
     )?)
+}
+
+/// Element batch size decoded per SIMD call before writing into a [`HostSink`].
+/// 4096 `f32`s = 16 KiB on the stack, well within any worker thread's stack.
+const SIMD_DECODE_BATCH: usize = 4096;
+
+/// Width in bytes of a floating-point [`StDtype`] this crate decodes.
+fn stored_float_width(stored: StDtype) -> usize {
+    match stored {
+        StDtype::F32 => 4,
+        StDtype::BF16 | StDtype::F16 => 2,
+        _ => unreachable!("stored_float validated F32/BF16/F16"),
+    }
+}
+
+/// Bulk-decodes `bytes` (whose length must be a multiple of
+/// `stored_float_width(stored)`) into `sink` using `ojas_simd`.
+fn decode_bulk_into_sink(
+    bytes: &[u8],
+    stored: StDtype,
+    sink: &mut HostSink<'_>,
+) -> Result<(), OjasError> {
+    let width = stored_float_width(stored);
+    debug_assert_eq!(bytes.len() % width, 0);
+    let total_elems = bytes.len() / width;
+    if total_elems == 0 {
+        return Ok(());
+    }
+    match sink {
+        HostSink::F32(s) => {
+            let mut scratch = [0.0f32; SIMD_DECODE_BATCH];
+            let mut done = 0usize;
+            while done < total_elems {
+                let n = (total_elems - done).min(SIMD_DECODE_BATCH);
+                let src = &bytes[done * width..(done + n) * width];
+                let dst = &mut scratch[..n];
+                match stored {
+                    StDtype::F32 => ojas_simd::decode_f32_le_to_f32(src, dst),
+                    StDtype::BF16 => ojas_simd::decode_bf16_le_to_f32(src, dst),
+                    StDtype::F16 => ojas_simd::decode_f16_le_to_f32(src, dst),
+                    _ => unreachable!("stored_float validated F32/BF16/F16"),
+                }
+                s.write_slice(dst);
+                done += n;
+            }
+            Ok(())
+        }
+        HostSink::Bf16(s) => {
+            let mut scratch = [0u16; SIMD_DECODE_BATCH];
+            let mut done = 0usize;
+            while done < total_elems {
+                let n = (total_elems - done).min(SIMD_DECODE_BATCH);
+                let src = &bytes[done * width..(done + n) * width];
+                let dst = &mut scratch[..n];
+                match stored {
+                    StDtype::F32 => ojas_simd::decode_f32_le_to_bf16(src, dst),
+                    StDtype::BF16 => ojas_simd::decode_bf16_le_to_u16(src, dst),
+                    StDtype::F16 => ojas_simd::decode_f16_le_to_bf16(src, dst),
+                    _ => unreachable!("stored_float validated F32/BF16/F16"),
+                }
+                s.write_slice(dst);
+                done += n;
+            }
+            Ok(())
+        }
+        HostSink::F16(_) => Err(OjasError::Dtype {
+            op: LOAD_OP,
+            expected: DType::Bf16,
+            got: DType::F16,
+        }),
+    }
+}
+
+/// Streams exactly `elems` elements of `stored` sequentially from `stream`,
+/// handling arbitrary chunk-boundary splits (including mid-element splits),
+/// and bulk-decodes them into `sink`.
+fn stream_decode_into_sink(
+    stream: &mut SafeTensorsStream,
+    name: &str,
+    stored: StDtype,
+    elems: usize,
+    sink: &mut HostSink<'_>,
+) -> Result<(), OjasError> {
+    let width = stored_float_width(stored);
+    let mut rem_bytes = elems
+        .checked_mul(width)
+        .ok_or_else(|| refuse(LOAD_OP, format!("{name}: element byte length overflows")))?;
+    let mut carry = [0u8; 4];
+    let mut carry_len = 0usize;
+
+    while rem_bytes > 0 {
+        let mut chunk = stream
+            .next_chunk(rem_bytes)
+            .map_err(|e| refuse(LOAD_OP, format!("{name}: {e}")))?;
+        if chunk.is_empty() {
+            return Err(refuse(
+                LOAD_OP,
+                format!("{name}: unexpected EOF with {rem_bytes} bytes remaining"),
+            ));
+        }
+        rem_bytes -= chunk.len();
+
+        if carry_len > 0 {
+            let need = width - carry_len;
+            let take = need.min(chunk.len());
+            carry[carry_len..carry_len + take].copy_from_slice(&chunk[..take]);
+            carry_len += take;
+            chunk = &chunk[take..];
+            if carry_len == width {
+                decode_bulk_into_sink(&carry[..width], stored, sink)?;
+                carry_len = 0;
+            }
+        }
+
+        let whole_bytes = (chunk.len() / width) * width;
+        if whole_bytes > 0 {
+            decode_bulk_into_sink(&chunk[..whole_bytes], stored, sink)?;
+        }
+        let tail = &chunk[whole_bytes..];
+        if !tail.is_empty() {
+            carry[..tail.len()].copy_from_slice(tail);
+            carry_len = tail.len();
+        }
+    }
+    debug_assert_eq!(carry_len, 0);
+    Ok(())
+}
+
+/// One output tensor slot in [`Qwen35Params`], keyed by layer and role so the
+/// offset-sorted streaming planner can populate slots in file order and
+/// assemble [`Qwen35Params`] deterministically after EOF verification.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum StreamSlot {
+    Embed,
+    Norm,
+    LayerInputNorm(usize),
+    LayerPostNorm(usize),
+    LayerGate(usize),
+    LayerUp(usize),
+    LayerDown(usize),
+    GdnWq(usize),
+    GdnWk(usize),
+    GdnWv(usize),
+    GdnConvQ(usize),
+    GdnConvK(usize),
+    GdnConvV(usize),
+    GdnWz(usize),
+    GdnWa(usize),
+    GdnWb(usize),
+    GdnALog(usize),
+    GdnDtBias(usize),
+    GdnNorm(usize),
+    GdnOut(usize),
+    AttnWq(usize),
+    AttnWgate(usize),
+    AttnWk(usize),
+    AttnWv(usize),
+    AttnQNorm(usize),
+    AttnKNorm(usize),
+    AttnWo(usize),
+}
+
+/// One file-offset-ordered work item for single-pass streaming placement.
+enum PlanItem {
+    /// A single contiguous byte range in the safetensors payload decoded into
+    /// one output tensor slot (covers all dense tensors, `in_proj_qkv` row
+    /// blocks, and `conv1d` channel blocks).
+    Contiguous {
+        file_begin: u64,
+        file_end: u64,
+        name: String,
+        stored: StDtype,
+        storage: DType,
+        shape: Vec<usize>,
+        elems: usize,
+        slot: StreamSlot,
+    },
+    /// `self_attn.q_proj.weight`: `heads` interleaved pairs of `(head_elems
+    /// query, head_elems gate)` rows spanning `[file_begin, file_end)`.
+    InterleavedQProj {
+        file_begin: u64,
+        file_end: u64,
+        name: String,
+        stored: StDtype,
+        storage: DType,
+        shape: [usize; 2],
+        heads: usize,
+        head_elems: usize,
+        query_slot: StreamSlot,
+        gate_slot: StreamSlot,
+    },
+}
+
+impl PlanItem {
+    fn file_begin(&self) -> u64 {
+        match self {
+            PlanItem::Contiguous { file_begin, .. }
+            | PlanItem::InterleavedQProj { file_begin, .. } => *file_begin,
+        }
+    }
+
+    fn file_end(&self) -> u64 {
+        match self {
+            PlanItem::Contiguous { file_end, .. } | PlanItem::InterleavedQProj { file_end, .. } => {
+                *file_end
+            }
+        }
+    }
+}
+
+struct ContiguousStreamSource {
+    stream: Arc<Mutex<SafeTensorsStream>>,
+    name: String,
+    stored: StDtype,
+    elems: usize,
+}
+
+impl HostSource for ContiguousStreamSource {
+    fn write(&mut self, sink: &mut HostSink<'_>) -> Result<(), OjasError> {
+        let mut guard = self.stream.lock().map_err(|_| {
+            refuse(
+                LOAD_OP,
+                format!("{}: stream mutex poisoned during upload", self.name),
+            )
+        })?;
+        stream_decode_into_sink(&mut guard, &self.name, self.stored, self.elems, sink)
+    }
+}
+
+/// Streams `q_proj.weight` sequentially once: decodes each head's query rows
+/// straight into `wq`'s [`HostSink`] while capturing only that tensor's raw
+/// encoded gate bytes into `gate_raw` for immediate upload to `wgate`.
+struct QProjQuerySource {
+    stream: Arc<Mutex<SafeTensorsStream>>,
+    name: String,
+    stored: StDtype,
+    heads: usize,
+    head_elems: usize,
+    gate_raw: Arc<Mutex<Vec<u8>>>,
+}
+
+impl HostSource for QProjQuerySource {
+    fn write(&mut self, sink: &mut HostSink<'_>) -> Result<(), OjasError> {
+        let width = stored_float_width(self.stored);
+        let head_bytes = self
+            .head_elems
+            .checked_mul(width)
+            .ok_or_else(|| refuse(LOAD_OP, format!("{}: head byte size overflows", self.name)))?;
+        let mut stream_guard = self.stream.lock().map_err(|_| {
+            refuse(
+                LOAD_OP,
+                format!("{}: stream mutex poisoned during q_proj upload", self.name),
+            )
+        })?;
+        let mut gate_guard = self.gate_raw.lock().map_err(|_| {
+            refuse(
+                LOAD_OP,
+                format!("{}: gate buffer mutex poisoned", self.name),
+            )
+        })?;
+        for h in 0..self.heads {
+            stream_decode_into_sink(
+                &mut stream_guard,
+                &self.name,
+                self.stored,
+                self.head_elems,
+                sink,
+            )?;
+            let dst_start = h * head_bytes;
+            stream_guard
+                .read_exact_bytes(&mut gate_guard[dst_start..dst_start + head_bytes])
+                .map_err(|e| refuse(LOAD_OP, format!("{}: {e}", self.name)))?;
+        }
+        Ok(())
+    }
+}
+
+/// Bulk-decodes raw little-endian bytes already read from `q_proj.weight`'s
+/// gate runs straight into `wgate`'s [`HostSink`].
+struct RawBytesSource {
+    bytes: Vec<u8>,
+    stored: StDtype,
+}
+
+impl HostSource for RawBytesSource {
+    fn write(&mut self, sink: &mut HostSink<'_>) -> Result<(), OjasError> {
+        decode_bulk_into_sink(&self.bytes, self.stored, sink)
+    }
+}
+
+/// Builds the offset-sorted assembly plan for every tensor of `spec`, after
+/// validating all required HF tensor headers and checking `budget` room.
+fn build_streaming_plan(
+    spec: &Qwen35Spec,
+    stream: &SafeTensorsStream,
+    prefix: &str,
+    linears: DType,
+    table: DType,
+    budget: &Budget,
+) -> Result<Vec<PlanItem>, OjasError> {
+    let names = hf_tensors(spec, prefix);
+    let storage_of = |kind: HfKind| match kind {
+        HfKind::Table => table,
+        HfKind::Linear => linears,
+        HfKind::Plain => DType::F32,
+    };
+    let mut total = 0u64;
+    for want in &names {
+        let info = stream
+            .info(&want.name)
+            .map_err(|e| refuse(LOAD_OP, format!("{}: {e}", want.name)))?;
+        let got: Vec<usize> = info.shape.iter().map(|&n| n as usize).collect();
+        if got != want.shape {
+            return Err(refuse(
+                LOAD_OP,
+                format!("{}: shape {got:?}, expected {:?}", want.name, want.shape),
+            ));
+        }
+        if !matches!(info.dtype, StDtype::F32 | StDtype::BF16 | StDtype::F16) {
+            return Err(refuse(
+                LOAD_OP,
+                format!(
+                    "{}: {:?} is not a floating-point tensor this crate decodes",
+                    want.name, info.dtype
+                ),
+            ));
+        }
+        let bytes = u64::try_from(shape_product(&want.shape)?)
+            .ok()
+            .and_then(|n| n.checked_mul(storage_of(want.kind).size() as u64))
+            .ok_or_else(|| refuse(LOAD_OP, format!("{}: byte size overflows", want.name)))?;
+        total = total
+            .checked_add(bytes)
+            .ok_or_else(|| refuse(LOAD_OP, "total parameter bytes overflow".to_string()))?;
+    }
+    budget.check_room(total)?;
+
+    let mut plan = Vec::with_capacity(names.len() + spec.layers.len() * 4);
+
+    let push_slice = |plan: &mut Vec<PlanItem>,
+                      name: String,
+                      storage: DType,
+                      shape: Vec<usize>,
+                      elem_offset: usize,
+                      elems: usize,
+                      slot: StreamSlot|
+     -> Result<(), OjasError> {
+        let info = stream
+            .info(&name)
+            .map_err(|e| refuse(LOAD_OP, format!("{name}: {e}")))?;
+        let width = stored_float_width(info.dtype) as u64;
+        let byte_off = u64::try_from(elem_offset)
+            .ok()
+            .and_then(|o| o.checked_mul(width))
+            .ok_or_else(|| refuse(LOAD_OP, format!("{name}: offset overflows u64")))?;
+        let byte_len = u64::try_from(elems)
+            .ok()
+            .and_then(|l| l.checked_mul(width))
+            .ok_or_else(|| refuse(LOAD_OP, format!("{name}: byte length overflows u64")))?;
+        let file_begin = info
+            .begin
+            .checked_add(byte_off)
+            .ok_or_else(|| refuse(LOAD_OP, format!("{name}: file_begin overflows u64")))?;
+        let file_end = file_begin
+            .checked_add(byte_len)
+            .ok_or_else(|| refuse(LOAD_OP, format!("{name}: file_end overflows u64")))?;
+        if file_end > info.end {
+            return Err(refuse(
+                LOAD_OP,
+                format!(
+                    "{name}: planned slice [{file_begin}, {file_end}) exceeds tensor end {}",
+                    info.end
+                ),
+            ));
+        }
+        plan.push(PlanItem::Contiguous {
+            file_begin,
+            file_end,
+            name,
+            stored: info.dtype,
+            storage,
+            shape,
+            elems,
+            slot,
+        });
+        Ok(())
+    };
+
+    let push_whole = |plan: &mut Vec<PlanItem>,
+                      name: String,
+                      storage: DType,
+                      shape: &[usize],
+                      slot: StreamSlot|
+     -> Result<(), OjasError> {
+        let elems = shape_product(shape)?;
+        push_slice(plan, name, storage, shape.to_vec(), 0, elems, slot)
+    };
+
+    let d = spec.hidden;
+    let f = spec.intermediate;
+    push_whole(
+        &mut plan,
+        names[0].name.clone(),
+        table,
+        &[spec.vocab, d],
+        StreamSlot::Embed,
+    )?;
+
+    for (i, kind) in spec.layers.iter().enumerate() {
+        let l = format!("{prefix}layers.{i}.");
+        push_whole(
+            &mut plan,
+            format!("{l}input_layernorm.weight"),
+            DType::F32,
+            &[d],
+            StreamSlot::LayerInputNorm(i),
+        )?;
+        match kind {
+            Qwen35Mixer::GatedDeltaNet => {
+                let m = format!("{l}linear_attn.");
+                let chans = spec.gdn_qkv_channels();
+                let (h, dv, k) = (spec.gdn_heads, spec.gdn_value_dim, spec.conv_width);
+                let w = format!("{m}in_proj_qkv.weight");
+                let c = format!("{m}conv1d.weight");
+                let qkv_slots = [
+                    StreamSlot::GdnWq(i),
+                    StreamSlot::GdnWk(i),
+                    StreamSlot::GdnWv(i),
+                ];
+                let conv_slots = [
+                    StreamSlot::GdnConvQ(i),
+                    StreamSlot::GdnConvK(i),
+                    StreamSlot::GdnConvV(i),
+                ];
+                let mut before = 0usize;
+                for b in 0..3 {
+                    push_slice(
+                        &mut plan,
+                        w.clone(),
+                        linears,
+                        vec![chans[b], d],
+                        before * d,
+                        chans[b] * d,
+                        qkv_slots[b],
+                    )?;
+                    push_slice(
+                        &mut plan,
+                        c.clone(),
+                        DType::F32,
+                        vec![chans[b], k],
+                        before * k,
+                        chans[b] * k,
+                        conv_slots[b],
+                    )?;
+                    before += chans[b];
+                }
+                push_whole(
+                    &mut plan,
+                    format!("{m}in_proj_z.weight"),
+                    linears,
+                    &[h * dv, d],
+                    StreamSlot::GdnWz(i),
+                )?;
+                push_whole(
+                    &mut plan,
+                    format!("{m}in_proj_a.weight"),
+                    linears,
+                    &[h, d],
+                    StreamSlot::GdnWa(i),
+                )?;
+                push_whole(
+                    &mut plan,
+                    format!("{m}in_proj_b.weight"),
+                    linears,
+                    &[h, d],
+                    StreamSlot::GdnWb(i),
+                )?;
+                push_whole(
+                    &mut plan,
+                    format!("{m}A_log"),
+                    DType::F32,
+                    &[h],
+                    StreamSlot::GdnALog(i),
+                )?;
+                push_whole(
+                    &mut plan,
+                    format!("{m}dt_bias"),
+                    DType::F32,
+                    &[h],
+                    StreamSlot::GdnDtBias(i),
+                )?;
+                push_whole(
+                    &mut plan,
+                    format!("{m}norm.weight"),
+                    DType::F32,
+                    &[dv],
+                    StreamSlot::GdnNorm(i),
+                )?;
+                push_whole(
+                    &mut plan,
+                    format!("{m}out_proj.weight"),
+                    linears,
+                    &[d, h * dv],
+                    StreamSlot::GdnOut(i),
+                )?;
+            }
+            Qwen35Mixer::Attention => {
+                let m = format!("{l}self_attn.");
+                let (hq, hkv, hd) = (spec.q_heads, spec.kv_heads, spec.head_dim);
+                let q_proj = format!("{m}q_proj.weight");
+                let info = stream
+                    .info(&q_proj)
+                    .map_err(|e| refuse(LOAD_OP, format!("{q_proj}: {e}")))?;
+                plan.push(PlanItem::InterleavedQProj {
+                    file_begin: info.begin,
+                    file_end: info.end,
+                    name: q_proj,
+                    stored: info.dtype,
+                    storage: linears,
+                    shape: [hq * hd, d],
+                    heads: hq,
+                    head_elems: hd * d,
+                    query_slot: StreamSlot::AttnWq(i),
+                    gate_slot: StreamSlot::AttnWgate(i),
+                });
+                push_whole(
+                    &mut plan,
+                    format!("{m}k_proj.weight"),
+                    linears,
+                    &[hkv * hd, d],
+                    StreamSlot::AttnWk(i),
+                )?;
+                push_whole(
+                    &mut plan,
+                    format!("{m}v_proj.weight"),
+                    linears,
+                    &[hkv * hd, d],
+                    StreamSlot::AttnWv(i),
+                )?;
+                push_whole(
+                    &mut plan,
+                    format!("{m}q_norm.weight"),
+                    DType::F32,
+                    &[hd],
+                    StreamSlot::AttnQNorm(i),
+                )?;
+                push_whole(
+                    &mut plan,
+                    format!("{m}k_norm.weight"),
+                    DType::F32,
+                    &[hd],
+                    StreamSlot::AttnKNorm(i),
+                )?;
+                push_whole(
+                    &mut plan,
+                    format!("{m}o_proj.weight"),
+                    linears,
+                    &[d, hq * hd],
+                    StreamSlot::AttnWo(i),
+                )?;
+            }
+        }
+        push_whole(
+            &mut plan,
+            format!("{l}post_attention_layernorm.weight"),
+            DType::F32,
+            &[d],
+            StreamSlot::LayerPostNorm(i),
+        )?;
+        push_whole(
+            &mut plan,
+            format!("{l}mlp.gate_proj.weight"),
+            linears,
+            &[f, d],
+            StreamSlot::LayerGate(i),
+        )?;
+        push_whole(
+            &mut plan,
+            format!("{l}mlp.up_proj.weight"),
+            linears,
+            &[f, d],
+            StreamSlot::LayerUp(i),
+        )?;
+        push_whole(
+            &mut plan,
+            format!("{l}mlp.down_proj.weight"),
+            linears,
+            &[d, f],
+            StreamSlot::LayerDown(i),
+        )?;
+    }
+    push_whole(
+        &mut plan,
+        format!("{prefix}norm.weight"),
+        DType::F32,
+        &[d],
+        StreamSlot::Norm,
+    )?;
+
+    plan.sort_by_key(PlanItem::file_begin);
+    for pair in plan.windows(2) {
+        if pair[0].file_end() > pair[1].file_begin() {
+            return Err(refuse(
+                LOAD_OP,
+                format!(
+                    "overlapping tensor plan ranges [{}, {}) and [{}, {})",
+                    pair[0].file_begin(),
+                    pair[0].file_end(),
+                    pair[1].file_begin(),
+                    pair[1].file_end()
+                ),
+            ));
+        }
+    }
+    Ok(plan)
+}
+
+/// Assembles [`Qwen35Params`] from populated streaming slots after EOF
+/// verification has succeeded.
+fn assemble_streamed_params(
+    spec: &Qwen35Spec,
+    mut slots: BTreeMap<StreamSlot, Tensor>,
+) -> Result<Qwen35Params<Tensor>, OjasError> {
+    let mut take = |slot: StreamSlot| -> Result<Tensor, OjasError> {
+        slots
+            .remove(&slot)
+            .ok_or_else(|| refuse(LOAD_OP, format!("missing streamed tensor slot {slot:?}")))
+    };
+    let embed = take(StreamSlot::Embed)?;
+    let mut layers = Vec::with_capacity(spec.layers.len());
+    for (i, kind) in spec.layers.iter().enumerate() {
+        let input_norm = take(StreamSlot::LayerInputNorm(i))?;
+        let mixer = match kind {
+            Qwen35Mixer::GatedDeltaNet => MixerParams::GatedDeltaNet(GdnParams {
+                wq: take(StreamSlot::GdnWq(i))?,
+                wk: take(StreamSlot::GdnWk(i))?,
+                wv: take(StreamSlot::GdnWv(i))?,
+                conv_q: take(StreamSlot::GdnConvQ(i))?,
+                conv_k: take(StreamSlot::GdnConvK(i))?,
+                conv_v: take(StreamSlot::GdnConvV(i))?,
+                wz: take(StreamSlot::GdnWz(i))?,
+                wa: take(StreamSlot::GdnWa(i))?,
+                wb: take(StreamSlot::GdnWb(i))?,
+                a_log: take(StreamSlot::GdnALog(i))?,
+                dt_bias: take(StreamSlot::GdnDtBias(i))?,
+                norm: take(StreamSlot::GdnNorm(i))?,
+                out: take(StreamSlot::GdnOut(i))?,
+            }),
+            Qwen35Mixer::Attention => MixerParams::Attention(AttnParams {
+                wq: take(StreamSlot::AttnWq(i))?,
+                wgate: take(StreamSlot::AttnWgate(i))?,
+                wk: take(StreamSlot::AttnWk(i))?,
+                wv: take(StreamSlot::AttnWv(i))?,
+                q_norm: take(StreamSlot::AttnQNorm(i))?,
+                k_norm: take(StreamSlot::AttnKNorm(i))?,
+                wo: take(StreamSlot::AttnWo(i))?,
+            }),
+        };
+        let post_norm = take(StreamSlot::LayerPostNorm(i))?;
+        let gate = take(StreamSlot::LayerGate(i))?;
+        let up = take(StreamSlot::LayerUp(i))?;
+        let down = take(StreamSlot::LayerDown(i))?;
+        layers.push(LayerParams {
+            input_norm,
+            mixer,
+            post_norm,
+            gate,
+            up,
+            down,
+        });
+    }
+    let norm = take(StreamSlot::Norm)?;
+    Ok(Qwen35Params {
+        embed,
+        layers,
+        norm,
+    })
+}
+
+/// Single-pass fused SHA-256 verification and streaming placement of a pinned
+/// Hugging Face checkpoint onto `backend`.
+///
+/// Unlike [`place_hf_pinned`], which reads the entire file once to verify
+/// SHA-256 before reserving any [`Budget`] and then reads it a second time to
+/// decode tensors, this opt-in loader opens the regular file once, streams
+/// every byte sequentially from byte 0 to EOF in multi-megabyte chunks through
+/// hardware-accelerated SHA-256 while decoding and uploading text-tower tensors
+/// in ascending file-offset order, skips decoding unused vision/MTP tensors
+/// (while still hashing them), and verifies `FileStamp` and the final SHA-256
+/// digest at EOF.
+///
+/// **Rollback contract:** Tensors are allocated and charged to
+/// `backend.budget()` during streaming. No tensor or [`Qwen35Params`] is
+/// exposed to the caller until both the full-file SHA-256 digest and the final
+/// `FileStamp` check succeed. On any mismatch, `FileStamp` drift, or read
+/// error, every allocated tensor is dropped (releasing all `Budget` charges)
+/// before returning [`AdapterError::BaseMismatch`] or
+/// [`AdapterError::Unreadable`]. Callers requiring zero-allocation refusal on
+/// mismatch should retain [`place_hf_pinned`] or [`load_hf_pinned`].
+pub fn place_hf_pinned_streaming<B: BackendCore + ?Sized>(
+    backend: &B,
+    spec: &Qwen35Spec,
+    path: &Path,
+    expected: &BaseIdentity,
+    prefix: &str,
+    linears: DType,
+    table: DType,
+) -> Result<Qwen35Params<Tensor>, AdapterError> {
+    place_hf_pinned_streaming_with_stats(
+        backend,
+        spec,
+        path,
+        expected,
+        prefix,
+        linears,
+        table,
+        STREAM_CHUNK_BYTES,
+    )
+    .map(|(params, _)| params)
+}
+
+/// [`place_hf_pinned_streaming`] with a configurable sequential read chunk size
+/// and returning the finalized [`StreamDigest`] (SHA-256 + sequential I/O
+/// counters).
+#[allow(clippy::too_many_arguments)]
+pub fn place_hf_pinned_streaming_with_stats<B: BackendCore + ?Sized>(
+    backend: &B,
+    spec: &Qwen35Spec,
+    path: &Path,
+    expected: &BaseIdentity,
+    prefix: &str,
+    linears: DType,
+    table: DType,
+    chunk_bytes: usize,
+) -> Result<(Qwen35Params<Tensor>, StreamDigest), AdapterError> {
+    let found_name = check_base_name(path, expected)?;
+    check_storages(linears, table)?;
+    spec.validate()?;
+
+    let stream = SafeTensorsStream::open_with_options(path, None, chunk_bytes).map_err(|e| {
+        AdapterError::Unreadable {
+            file: found_name.clone(),
+            detail: e.detail().to_string(),
+        }
+    })?;
+    let plan = build_streaming_plan(spec, &stream, prefix, linears, table, backend.budget())?;
+
+    let stream = Arc::new(Mutex::new(stream));
+    let mut slots: BTreeMap<StreamSlot, Tensor> = BTreeMap::new();
+
+    for item in plan {
+        // Advance sequentially over any unused tensor bytes (e.g. vision tower
+        // or MTP block) before this item, hashing them without decoding.
+        let file_begin = item.file_begin();
+        {
+            let mut guard = stream.lock().map_err(|_| AdapterError::Unreadable {
+                file: found_name.clone(),
+                detail: "stream mutex poisoned".to_string(),
+            })?;
+            let pos = guard.data_pos();
+            if pos < file_begin {
+                guard
+                    .skip(file_begin - pos)
+                    .map_err(|e| AdapterError::Unreadable {
+                        file: found_name.clone(),
+                        detail: e.detail().to_string(),
+                    })?;
+            }
+            debug_assert_eq!(guard.data_pos(), file_begin);
+        }
+
+        match item {
+            PlanItem::Contiguous {
+                name,
+                stored,
+                storage,
+                shape,
+                elems,
+                slot,
+                ..
+            } => {
+                let source = ContiguousStreamSource {
+                    stream: Arc::clone(&stream),
+                    name,
+                    stored,
+                    elems,
+                };
+                let (tensor, _) = ojas_core::upload_from(backend, &shape, storage, source)?;
+                slots.insert(slot, tensor);
+            }
+            PlanItem::InterleavedQProj {
+                name,
+                stored,
+                storage,
+                shape,
+                heads,
+                head_elems,
+                query_slot,
+                gate_slot,
+                ..
+            } => {
+                let width = stored_float_width(stored);
+                let gate_bytes = heads
+                    .checked_mul(head_elems)
+                    .and_then(|e| e.checked_mul(width))
+                    .ok_or_else(|| refuse(LOAD_OP, format!("{name}: gate byte size overflows")))?;
+                let mut gate_buf = Vec::new();
+                gate_buf.try_reserve_exact(gate_bytes).map_err(|_| {
+                    OjasError::CapacityExceeded {
+                        requested: gate_bytes as u64,
+                        cap: 0,
+                        live: 0,
+                    }
+                })?;
+                gate_buf.resize(gate_bytes, 0u8);
+                let gate_raw = Arc::new(Mutex::new(gate_buf));
+                let q_source = QProjQuerySource {
+                    stream: Arc::clone(&stream),
+                    name: name.clone(),
+                    stored,
+                    heads,
+                    head_elems,
+                    gate_raw: Arc::clone(&gate_raw),
+                };
+                let (wq, _) = ojas_core::upload_from(backend, &shape, storage, q_source)?;
+                slots.insert(query_slot, wq);
+
+                let raw = Arc::try_unwrap(gate_raw)
+                    .map_err(|_| refuse(LOAD_OP, format!("{name}: gate buffer still shared")))?
+                    .into_inner()
+                    .map_err(|_| refuse(LOAD_OP, format!("{name}: gate buffer poisoned")))?;
+                let g_source = RawBytesSource { bytes: raw, stored };
+                let (wgate, _) = ojas_core::upload_from(backend, &shape, storage, g_source)?;
+                slots.insert(gate_slot, wgate);
+            }
+        }
+    }
+
+    // Drain any trailing unused tensors to EOF, verify bytes_hashed == file_len,
+    // re-check FileStamp, and finalize SHA-256.
+    let stream = Arc::try_unwrap(stream)
+        .map_err(|_| AdapterError::Unreadable {
+            file: found_name.clone(),
+            detail: "stream handle still shared after upload".to_string(),
+        })?
+        .into_inner()
+        .map_err(|_| AdapterError::Unreadable {
+            file: found_name.clone(),
+            detail: "stream mutex poisoned".to_string(),
+        })?;
+
+    let digest = match stream.finish() {
+        Ok(d) => d,
+        Err(e) => {
+            drop(slots);
+            return Err(AdapterError::Unreadable {
+                file: found_name,
+                detail: e.detail().to_string(),
+            });
+        }
+    };
+
+    if digest.sha256_hex != expected.sha256 {
+        // Explicitly release every allocated tensor and its Budget charge
+        // before returning BaseMismatch.
+        drop(slots);
+        return Err(AdapterError::BaseMismatch {
+            expected: expected.sha256.clone(),
+            found: digest.sha256_hex,
+        });
+    }
+
+    let params = assemble_streamed_params(spec, slots)?;
+    Ok((params, digest))
 }
 
 /// A resident packed q8 base: the single-file MLX affine q8 checkpoint at `path`, only if it is

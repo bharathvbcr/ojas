@@ -79,12 +79,36 @@ pub struct Sink<'a, T> {
     over: bool,
 }
 
+/// A bounded chunk-staging target for [`fill_f32_chunked`] and
+/// [`fill_half_chunked`].
+///
+/// Backends with discrete device memory (such as CUDA) implement this over a
+/// bounded double-buffered pinned host pool: [`Self::buf_mut`] exposes the
+/// currently active staging slice and [`Self::flush`] launches an async H2D
+/// copy of the `len` elements just written and swaps to the next available
+/// buffer.
+pub trait ChunkFlusher<T> {
+    /// Returns the currently active writable staging slice. Must be non-empty.
+    fn buf_mut(&mut self) -> &mut [T];
+
+    /// Flushes the `len` elements written into the prefix of [`Self::buf_mut`]
+    /// and prepares the buffer for the next chunk (for example by swapping to
+    /// the second buffer in a double-buffered pinned pool).
+    fn flush(&mut self, len: usize) -> Result<(), OjasError>;
+}
+
 enum Backing<'a, T> {
     /// Storage that already exists (a device mapping): written in place.
     Slice(&'a mut [T]),
     /// A vector reserved for `cap` values and pushed onto: written once,
     /// never zero-filled first.
     Vec(&'a mut Vec<T>),
+    /// A bounded staging buffer flushed in chunks to a discrete device.
+    Chunked {
+        flusher: &'a mut dyn ChunkFlusher<T>,
+        pos: usize,
+        err: Option<OjasError>,
+    },
 }
 
 impl<'a, T> Sink<'a, T> {
@@ -110,6 +134,21 @@ impl<'a, T> Sink<'a, T> {
         }
     }
 
+    /// A sink that stages up to `cap` values through `flusher` in bounded
+    /// chunks.
+    pub(crate) fn chunked(flusher: &'a mut dyn ChunkFlusher<T>, cap: usize) -> Self {
+        Self {
+            to: Backing::Chunked {
+                flusher,
+                pos: 0,
+                err: None,
+            },
+            cap,
+            written: 0,
+            over: false,
+        }
+    }
+
     /// Values the sink holds: its tensor's element count.
     pub fn capacity(&self) -> usize {
         self.cap
@@ -126,6 +165,30 @@ impl<'a, T> Sink<'a, T> {
         self.written == self.cap && !self.over
     }
 
+    /// Returns any flush error recorded by a chunked sink and flushes any
+    /// remaining buffered elements if the sink is full and had no error.
+    pub(crate) fn finish_chunked(&mut self) -> Result<(), OjasError> {
+        if let Backing::Chunked { flusher, pos, err } = &mut self.to {
+            if let Some(e) = err.take() {
+                return Err(e);
+            }
+            if self.written == self.cap && !self.over && *pos > 0 {
+                let n = *pos;
+                *pos = 0;
+                flusher.flush(n)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Returns the first flush error recorded by a chunked sink, if any.
+    pub(crate) fn take_flush_err(&mut self) -> Option<OjasError> {
+        match &mut self.to {
+            Backing::Chunked { err, .. } => err.take(),
+            _ => None,
+        }
+    }
+
     fn put(&mut self, value: T) {
         if self.written == self.cap {
             self.over = true;
@@ -134,8 +197,85 @@ impl<'a, T> Sink<'a, T> {
         match &mut self.to {
             Backing::Slice(s) => s[self.written] = value,
             Backing::Vec(v) => v.push(value),
+            Backing::Chunked { flusher, pos, err } => {
+                if err.is_some() {
+                    return;
+                }
+                let buf = flusher.buf_mut();
+                debug_assert!(
+                    !buf.is_empty(),
+                    "ChunkFlusher::buf_mut returned empty slice"
+                );
+                buf[*pos] = value;
+                *pos += 1;
+                if *pos == buf.len() {
+                    let n = *pos;
+                    *pos = 0;
+                    if let Err(e) = flusher.flush(n) {
+                        *err = Some(e);
+                    }
+                }
+            }
         }
         self.written += 1;
+    }
+}
+
+impl<T: Copy> Sink<'_, T> {
+    /// Appends a slice of decoded values in bulk.
+    ///
+    /// Semantically identical to `self.extend(values.iter().copied())`, but
+    /// copies whole contiguous spans directly into the backing slice, vector,
+    /// or chunk-flushing staging buffer.
+    pub fn write_slice(&mut self, mut values: &[T]) {
+        if values.is_empty() || self.over {
+            return;
+        }
+        let rem = self.cap - self.written;
+        if values.len() > rem {
+            self.over = true;
+            values = &values[..rem];
+        }
+        if values.is_empty() {
+            return;
+        }
+        match &mut self.to {
+            Backing::Slice(s) => {
+                s[self.written..self.written + values.len()].copy_from_slice(values);
+                self.written += values.len();
+            }
+            Backing::Vec(v) => {
+                v.extend_from_slice(values);
+                self.written += values.len();
+            }
+            Backing::Chunked { flusher, pos, err } => {
+                if err.is_some() {
+                    return;
+                }
+                let mut src = values;
+                while !src.is_empty() {
+                    let buf = flusher.buf_mut();
+                    debug_assert!(
+                        !buf.is_empty(),
+                        "ChunkFlusher::buf_mut returned empty slice"
+                    );
+                    let space = buf.len() - *pos;
+                    let take = src.len().min(space);
+                    buf[*pos..*pos + take].copy_from_slice(&src[..take]);
+                    *pos += take;
+                    self.written += take;
+                    src = &src[take..];
+                    if *pos == buf.len() {
+                        let n = *pos;
+                        *pos = 0;
+                        if let Err(e) = flusher.flush(n) {
+                            *err = Some(e);
+                            return;
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -352,10 +492,78 @@ pub fn fill_half(
     fill(source, &mut sink)
 }
 
+/// [`fill_f32`] through a bounded [`ChunkFlusher`]: `source` writes `cap`
+/// `f32` values into the flusher's staging buffer, flushing whenever the
+/// staging buffer fills and once more at the end if any elements remain.
+pub fn fill_f32_chunked(
+    source: &mut dyn HostSource,
+    cap: usize,
+    flusher: &mut dyn ChunkFlusher<f32>,
+) -> Result<(), OjasError> {
+    if flusher.buf_mut().is_empty() {
+        return Err(OjasError::Shape {
+            op: OP,
+            detail: "chunk flusher staging buffer must be non-empty".to_string(),
+        });
+    }
+    let mut sink = HostSink::F32(Sink::chunked(flusher, cap));
+    fill(source, &mut sink)?;
+    match &mut sink {
+        HostSink::F32(s) => s.finish_chunked(),
+        _ => unreachable!(),
+    }
+}
+
+/// [`fill_half`] through a bounded [`ChunkFlusher`]: `source` writes `cap`
+/// `Bf16` or `F16` values into the flusher's staging buffer, flushing in
+/// chunks. Any other `dtype` is [`OjasError::Dtype`] and the source is not
+/// called.
+pub fn fill_half_chunked(
+    source: &mut dyn HostSource,
+    dtype: DType,
+    cap: usize,
+    flusher: &mut dyn ChunkFlusher<u16>,
+) -> Result<(), OjasError> {
+    if !matches!(dtype, DType::Bf16 | DType::F16) {
+        return Err(OjasError::Dtype {
+            op: OP,
+            expected: DType::Bf16,
+            got: dtype,
+        });
+    }
+    if flusher.buf_mut().is_empty() {
+        return Err(OjasError::Shape {
+            op: OP,
+            detail: "chunk flusher staging buffer must be non-empty".to_string(),
+        });
+    }
+    let sink = Sink::chunked(flusher, cap);
+    let mut sink = match dtype {
+        DType::Bf16 => HostSink::Bf16(sink),
+        DType::F16 => HostSink::F16(sink),
+        _ => unreachable!(),
+    };
+    fill(source, &mut sink)?;
+    match &mut sink {
+        HostSink::Bf16(s) | HostSink::F16(s) => s.finish_chunked(),
+        _ => unreachable!(),
+    }
+}
+
 /// `source` writes `sink`, which must then be full: a short or long write is
 /// [`OjasError::Shape`]. Every route fills through this.
 pub(crate) fn fill(source: &mut dyn HostSource, sink: &mut HostSink<'_>) -> Result<(), OjasError> {
-    source.write(sink)?;
+    let res = source.write(sink);
+    // Surface any flush error recorded by a chunked sink before checking
+    // short-write or source errors caused by the failed flush.
+    let flush_err = match sink {
+        HostSink::F32(s) => s.take_flush_err(),
+        HostSink::Bf16(s) | HostSink::F16(s) => s.take_flush_err(),
+    };
+    if let Some(err) = flush_err {
+        return Err(err);
+    }
+    res?;
     if !sink.is_full() {
         return Err(OjasError::Shape {
             op: OP,
@@ -774,5 +982,123 @@ mod tests {
             }
             assert_eq!(budget.live_bytes().unwrap(), 0, "{says}");
         }
+    }
+
+    struct DoubleBufFlusher<T> {
+        slots: [Vec<T>; 2],
+        active: usize,
+        out: Vec<T>,
+        flushes: Vec<usize>,
+        fail_on_flush: Option<usize>,
+    }
+
+    impl<T: Copy + Default> DoubleBufFlusher<T> {
+        fn new(slot_len: usize) -> Self {
+            Self {
+                slots: [vec![T::default(); slot_len], vec![T::default(); slot_len]],
+                active: 0,
+                out: Vec::new(),
+                flushes: Vec::new(),
+                fail_on_flush: None,
+            }
+        }
+    }
+
+    impl<T: Copy> ChunkFlusher<T> for DoubleBufFlusher<T> {
+        fn buf_mut(&mut self) -> &mut [T] {
+            &mut self.slots[self.active]
+        }
+
+        fn flush(&mut self, len: usize) -> Result<(), OjasError> {
+            let flush_idx = self.flushes.len();
+            if self.fail_on_flush == Some(flush_idx) {
+                return Err(OjasError::Backend {
+                    id: BackendId::Cpu,
+                    detail: format!("injected flush error on flush {flush_idx}"),
+                });
+            }
+            self.out.extend_from_slice(&self.slots[self.active][..len]);
+            self.flushes.push(len);
+            self.active ^= 1;
+            Ok(())
+        }
+    }
+
+    struct BulkF32(Vec<f32>, usize);
+    impl HostSource for BulkF32 {
+        fn write(&mut self, sink: &mut HostSink<'_>) -> Result<(), OjasError> {
+            if let HostSink::F32(s) = sink {
+                for chunk in self.0.chunks(self.1) {
+                    s.write_slice(chunk);
+                }
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn fill_f32_chunked_streams_through_double_buffer_across_boundaries() {
+        let data: Vec<f32> = (0..17).map(|i| i as f32 + 0.5).collect();
+        for write_chunk in [1usize, 3, 4, 5, 7, 17] {
+            let mut flusher = DoubleBufFlusher::<f32>::new(4);
+            fill_f32_chunked(
+                &mut BulkF32(data.clone(), write_chunk),
+                data.len(),
+                &mut flusher,
+            )
+            .unwrap();
+            assert_eq!(flusher.out, data, "write_chunk {write_chunk}");
+            assert_eq!(flusher.flushes, vec![4, 4, 4, 4, 1]);
+        }
+    }
+
+    #[test]
+    fn fill_half_chunked_handles_bf16_and_propagates_flush_errors() {
+        struct BulkU16(Vec<u16>);
+        impl HostSource for BulkU16 {
+            fn write(&mut self, sink: &mut HostSink<'_>) -> Result<(), OjasError> {
+                if let HostSink::Bf16(s) | HostSink::F16(s) = sink {
+                    s.write_slice(&self.0);
+                }
+                Ok(())
+            }
+        }
+
+        let data: Vec<u16> = (0..10u16).map(|i| 0x3f80 + i).collect();
+        let mut flusher = DoubleBufFlusher::<u16>::new(3);
+        fill_half_chunked(
+            &mut BulkU16(data.clone()),
+            DType::Bf16,
+            data.len(),
+            &mut flusher,
+        )
+        .unwrap();
+        assert_eq!(flusher.out, data);
+        assert_eq!(flusher.flushes, vec![3, 3, 3, 1]);
+
+        let mut failing = DoubleBufFlusher::<u16>::new(3);
+        failing.fail_on_flush = Some(1);
+        let err = fill_half_chunked(
+            &mut BulkU16(data.clone()),
+            DType::Bf16,
+            data.len(),
+            &mut failing,
+        )
+        .unwrap_err();
+        assert!(matches!(err, OjasError::Backend { detail, .. } if detail.contains("flush 1")));
+    }
+
+    #[test]
+    fn fill_chunked_refuses_short_and_long_writes() {
+        let mut flusher = DoubleBufFlusher::<f32>::new(4);
+        assert!(matches!(
+            fill_f32_chunked(&mut BulkF32(vec![1.0; 5], 5), 6, &mut flusher),
+            Err(OjasError::Shape { .. })
+        ));
+        let mut flusher = DoubleBufFlusher::<f32>::new(4);
+        assert!(matches!(
+            fill_f32_chunked(&mut BulkF32(vec![1.0; 7], 7), 6, &mut flusher),
+            Err(OjasError::Shape { .. })
+        ));
     }
 }

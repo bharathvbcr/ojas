@@ -1877,3 +1877,450 @@ mod band_cell_tests {
         assert!(!cell.run(|| unreachable!("a cancelled band never runs")));
     }
 }
+
+// ------------------------------------------------ SHA-256 hardware -------
+
+pub(crate) fn sha256_backend_name() -> &'static str {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("sha")
+            && std::arch::is_x86_feature_detected!("sse4.1")
+            && std::arch::is_x86_feature_detected!("ssse3")
+        {
+            return "x86_64-sha-ni";
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("sha2") {
+            return "aarch64-sha2";
+        }
+    }
+    "portable"
+}
+
+pub(crate) fn sha256_compress_hw(state: &mut [u32; 8], blocks: &[[u8; 64]]) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("sha")
+            && std::arch::is_x86_feature_detected!("sse4.1")
+            && std::arch::is_x86_feature_detected!("ssse3")
+        {
+            // SAFETY: runtime feature check confirmed `sha`, `sse4.1`, and `ssse3`.
+            unsafe { sha256_compress_x86_shani(state, blocks) };
+            return true;
+        }
+    }
+    #[cfg(target_arch = "aarch64")]
+    {
+        if std::arch::is_aarch64_feature_detected!("sha2") {
+            // SAFETY: runtime feature check confirmed `sha2`.
+            unsafe { sha256_compress_aarch64_sha2(state, blocks) };
+            return true;
+        }
+    }
+    let _ = (state, blocks);
+    false
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "sha,sse4.1,ssse3")]
+unsafe fn sha256_compress_x86_shani(state: &mut [u32; 8], blocks: &[[u8; 64]]) {
+    use crate::sha256::K;
+    use core::arch::x86_64::{
+        __m128i, _mm_add_epi32, _mm_alignr_epi8, _mm_blend_epi16, _mm_loadu_si128, _mm_set_epi32,
+        _mm_set_epi64x, _mm_sha256msg1_epu32, _mm_sha256msg2_epu32, _mm_sha256rnds2_epu32,
+        _mm_shuffle_epi32, _mm_shuffle_epi8, _mm_storeu_si128,
+    };
+
+    // Load [A, B, C, D] and [E, F, G, H] into SHA-NI lane layout:
+    // state0 = [F, E, B, A], state1 = [H, G, D, C].
+    // SAFETY: `state` has 8 u32s (32 bytes), so offsets 0 and 4 are valid 16-byte loads.
+    let (s0, s1) = unsafe {
+        (
+            _mm_loadu_si128(state.as_ptr() as *const __m128i),
+            _mm_loadu_si128(state.as_ptr().add(4) as *const __m128i),
+        )
+    };
+    let tmp = _mm_shuffle_epi32::<0xB1>(s0);
+    let mut state1 = _mm_shuffle_epi32::<0x1B>(s1);
+    let mut state0 = _mm_alignr_epi8::<8>(tmp, state1);
+    state1 = _mm_blend_epi16::<0xF0>(state1, tmp);
+
+    let shuf_mask = _mm_set_epi64x(
+        0x0c0d_0e0f_0809_0a0b_u64 as i64,
+        0x0405_0607_0001_0203_u64 as i64,
+    );
+
+    macro_rules! load_k4 {
+        ($i:expr) => {
+            _mm_set_epi32(
+                K[$i + 3] as i32,
+                K[$i + 2] as i32,
+                K[$i + 1] as i32,
+                K[$i] as i32,
+            )
+        };
+    }
+
+    for block in blocks {
+        let abef_save = state0;
+        let cdgh_save = state1;
+
+        let ptr = block.as_ptr();
+        // SAFETY: `block` is `[u8; 64]`, so 16-byte loads at offsets 0, 16, 32, 48 are in bounds.
+        let (mut msg0, mut msg1, mut msg2, mut msg3) = unsafe {
+            (
+                _mm_shuffle_epi8(_mm_loadu_si128(ptr as *const __m128i), shuf_mask),
+                _mm_shuffle_epi8(_mm_loadu_si128(ptr.add(16) as *const __m128i), shuf_mask),
+                _mm_shuffle_epi8(_mm_loadu_si128(ptr.add(32) as *const __m128i), shuf_mask),
+                _mm_shuffle_epi8(_mm_loadu_si128(ptr.add(48) as *const __m128i), shuf_mask),
+            )
+        };
+
+        macro_rules! rounds4 {
+            ($m:expr, $k_idx:expr) => {{
+                let msg = _mm_add_epi32($m, load_k4!($k_idx));
+                state1 = _mm_sha256rnds2_epu32(state1, state0, msg);
+                let msg = _mm_shuffle_epi32::<0x0E>(msg);
+                state0 = _mm_sha256rnds2_epu32(state0, state1, msg);
+            }};
+        }
+
+        macro_rules! schedule4 {
+            ($m0:ident, $m1:ident, $m2:ident, $m3:ident) => {{
+                $m0 = _mm_sha256msg1_epu32($m0, $m1);
+                let t = _mm_alignr_epi8::<4>($m3, $m2);
+                $m0 = _mm_add_epi32($m0, t);
+                $m0 = _mm_sha256msg2_epu32($m0, $m3);
+            }};
+        }
+
+        // Rounds 0..16
+        rounds4!(msg0, 0);
+        rounds4!(msg1, 4);
+        rounds4!(msg2, 8);
+        rounds4!(msg3, 12);
+
+        // Rounds 16..32
+        schedule4!(msg0, msg1, msg2, msg3);
+        rounds4!(msg0, 16);
+        schedule4!(msg1, msg2, msg3, msg0);
+        rounds4!(msg1, 20);
+        schedule4!(msg2, msg3, msg0, msg1);
+        rounds4!(msg2, 24);
+        schedule4!(msg3, msg0, msg1, msg2);
+        rounds4!(msg3, 28);
+
+        // Rounds 32..48
+        schedule4!(msg0, msg1, msg2, msg3);
+        rounds4!(msg0, 32);
+        schedule4!(msg1, msg2, msg3, msg0);
+        rounds4!(msg1, 36);
+        schedule4!(msg2, msg3, msg0, msg1);
+        rounds4!(msg2, 40);
+        schedule4!(msg3, msg0, msg1, msg2);
+        rounds4!(msg3, 44);
+
+        // Rounds 48..64
+        schedule4!(msg0, msg1, msg2, msg3);
+        rounds4!(msg0, 48);
+        schedule4!(msg1, msg2, msg3, msg0);
+        rounds4!(msg1, 52);
+        schedule4!(msg2, msg3, msg0, msg1);
+        rounds4!(msg2, 56);
+        schedule4!(msg3, msg0, msg1, msg2);
+        rounds4!(msg3, 60);
+
+        state0 = _mm_add_epi32(state0, abef_save);
+        state1 = _mm_add_epi32(state1, cdgh_save);
+    }
+
+    // Unpack [F, E, B, A] and [H, G, D, C] back to [A, B, C, D] and [E, F, G, H].
+    let tmp = _mm_shuffle_epi32::<0x1B>(state0);
+    let state1 = _mm_shuffle_epi32::<0xB1>(state1);
+    let out0 = _mm_blend_epi16::<0xF0>(tmp, state1);
+    let out1 = _mm_alignr_epi8::<8>(state1, tmp);
+    // SAFETY: `state` has 8 u32s (32 bytes), so offsets 0 and 4 are valid 16-byte stores.
+    unsafe {
+        _mm_storeu_si128(state.as_mut_ptr() as *mut __m128i, out0);
+        _mm_storeu_si128(state.as_mut_ptr().add(4) as *mut __m128i, out1);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "sha2")]
+unsafe fn sha256_compress_aarch64_sha2(state: &mut [u32; 8], blocks: &[[u8; 64]]) {
+    use crate::sha256::K;
+    use core::arch::aarch64::{
+        vaddq_u32, vld1q_u32, vld1q_u8, vreinterpretq_u32_u8, vrev32q_u8, vsha256h2q_u32,
+        vsha256hq_u32, vsha256su0q_u32, vsha256su1q_u32, vst1q_u32,
+    };
+
+    // SAFETY: `state` has 8 u32s, so 4-u32 loads at offsets 0 and 4 are in bounds.
+    let (mut abcd, mut efgh) =
+        unsafe { (vld1q_u32(state.as_ptr()), vld1q_u32(state.as_ptr().add(4))) };
+
+    for block in blocks {
+        let abcd_save = abcd;
+        let efgh_save = efgh;
+
+        let ptr = block.as_ptr();
+        // SAFETY: `block` is `[u8; 64]`, so 16-byte loads at 0, 16, 32, 48 are in bounds.
+        let (mut m0, mut m1, mut m2, mut m3) = unsafe {
+            (
+                vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(ptr))),
+                vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(ptr.add(16)))),
+                vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(ptr.add(32)))),
+                vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(ptr.add(48)))),
+            )
+        };
+
+        macro_rules! rounds4 {
+            ($m:expr, $k_idx:expr) => {{
+                // SAFETY: `$k_idx + 4 <= 64`, so `K[$k_idx..$k_idx+4]` is in bounds.
+                let k = unsafe { vld1q_u32(K.as_ptr().add($k_idx)) };
+                let wk = vaddq_u32($m, k);
+                let prev = abcd;
+                abcd = vsha256hq_u32(abcd, efgh, wk);
+                efgh = vsha256h2q_u32(efgh, prev, wk);
+            }};
+        }
+
+        macro_rules! schedule4 {
+            ($a:ident, $b:ident, $c:ident, $d:ident) => {{
+                $a = vsha256su1q_u32(vsha256su0q_u32($a, $b), $c, $d);
+            }};
+        }
+
+        rounds4!(m0, 0);
+        rounds4!(m1, 4);
+        rounds4!(m2, 8);
+        rounds4!(m3, 12);
+
+        schedule4!(m0, m1, m2, m3);
+        rounds4!(m0, 16);
+        schedule4!(m1, m2, m3, m0);
+        rounds4!(m1, 20);
+        schedule4!(m2, m3, m0, m1);
+        rounds4!(m2, 24);
+        schedule4!(m3, m0, m1, m2);
+        rounds4!(m3, 28);
+
+        schedule4!(m0, m1, m2, m3);
+        rounds4!(m0, 32);
+        schedule4!(m1, m2, m3, m0);
+        rounds4!(m1, 36);
+        schedule4!(m2, m3, m0, m1);
+        rounds4!(m2, 40);
+        schedule4!(m3, m0, m1, m2);
+        rounds4!(m3, 44);
+
+        schedule4!(m0, m1, m2, m3);
+        rounds4!(m0, 48);
+        schedule4!(m1, m2, m3, m0);
+        rounds4!(m1, 52);
+        schedule4!(m2, m3, m0, m1);
+        rounds4!(m2, 56);
+        schedule4!(m3, m0, m1, m2);
+        rounds4!(m3, 60);
+
+        abcd = vaddq_u32(abcd, abcd_save);
+        efgh = vaddq_u32(efgh, efgh_save);
+    }
+
+    // SAFETY: `state` has 8 u32s, so 4-u32 stores at offsets 0 and 4 are in bounds.
+    unsafe {
+        vst1q_u32(state.as_mut_ptr(), abcd);
+        vst1q_u32(state.as_mut_ptr().add(4), efgh);
+    }
+}
+
+// ------------------------------------------------ Bulk SIMD decode -------
+
+pub(crate) fn decode_bf16_le_to_f32_simd(src: &[u8], dst: &mut [f32]) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: `decode_bf16_le_to_f32` asserted `src.len() == dst.len() * 2`
+            // and runtime check confirmed `avx2`.
+            unsafe { decode_bf16_le_to_f32_avx2(src, dst) };
+            return true;
+        }
+    }
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        // SAFETY: `decode_bf16_le_to_f32` asserted `src.len() == dst.len() * 2`
+        // and NEON is enabled at compile time.
+        unsafe { decode_bf16_le_to_f32_neon(src, dst) };
+        return true;
+    }
+    let _ = (src, dst);
+    false
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn decode_bf16_le_to_f32_avx2(src: &[u8], dst: &mut [f32]) {
+    use core::arch::x86_64::{
+        __m128i, _mm256_castsi256_ps, _mm256_cvtepu16_epi32, _mm256_slli_epi32, _mm256_storeu_ps,
+        _mm_loadu_si128,
+    };
+
+    let n = dst.len();
+    let chunks = n / 8;
+    let src_ptr = src.as_ptr();
+    let dst_ptr = dst.as_mut_ptr();
+    for i in 0..chunks {
+        // SAFETY: `i * 8 + 8 <= n`, so `src_ptr.add(i * 16)` has 16 bytes
+        // and `dst_ptr.add(i * 8)` has 8 f32s in bounds.
+        unsafe {
+            let v16 = _mm_loadu_si128(src_ptr.add(i * 16) as *const __m128i);
+            let v32 = _mm256_slli_epi32::<16>(_mm256_cvtepu16_epi32(v16));
+            _mm256_storeu_ps(dst_ptr.add(i * 8), _mm256_castsi256_ps(v32));
+        }
+    }
+    let done = chunks * 8;
+    if done < n {
+        crate::decode::decode_bf16_le_to_f32_scalar(&src[done * 2..], &mut dst[done..]);
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+#[target_feature(enable = "neon")]
+unsafe fn decode_bf16_le_to_f32_neon(src: &[u8], dst: &mut [f32]) {
+    use core::arch::aarch64::{vld1_u8, vreinterpret_u16_u8, vshll_n_u16, vst1q_u32};
+
+    let n = dst.len();
+    let chunks = n / 4;
+    let src_ptr = src.as_ptr();
+    let dst_ptr = dst.as_mut_ptr() as *mut u32;
+    for i in 0..chunks {
+        // SAFETY: `i * 4 + 4 <= n`, so 8 bytes from `src_ptr` and 4 u32s at `dst_ptr` are in bounds.
+        unsafe {
+            let b = vld1_u8(src_ptr.add(i * 8));
+            let v32 = vshll_n_u16::<16>(vreinterpret_u16_u8(b));
+            vst1q_u32(dst_ptr.add(i * 4), v32);
+        }
+    }
+    let done = chunks * 4;
+    if done < n {
+        crate::decode::decode_bf16_le_to_f32_scalar(&src[done * 2..], &mut dst[done..]);
+    }
+}
+
+pub(crate) fn decode_f32_le_to_bf16_simd(src: &[u8], dst: &mut [u16]) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: `decode_f32_le_to_bf16` asserted `src.len() == dst.len() * 4`
+            // and runtime check confirmed `avx2`.
+            unsafe { decode_f32_le_to_bf16_avx2(src, dst) };
+            return true;
+        }
+    }
+    let _ = (src, dst);
+    false
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn decode_f32_le_to_bf16_avx2(src: &[u8], dst: &mut [u16]) {
+    use core::arch::x86_64::{
+        __m128i, __m256i, _mm256_add_epi32, _mm256_and_si256, _mm256_blendv_epi8,
+        _mm256_castsi256_si128, _mm256_cmpgt_epi32, _mm256_extracti128_si256, _mm256_loadu_si256,
+        _mm256_or_si256, _mm256_set1_epi32, _mm256_srli_epi32, _mm_packus_epi32, _mm_storeu_si128,
+    };
+
+    let n = dst.len();
+    let chunks = n / 8;
+    let src_ptr = src.as_ptr();
+    let dst_ptr = dst.as_mut_ptr();
+
+    let abs_mask = _mm256_set1_epi32(0x7FFF_FFFF_u32 as i32);
+    let inf_bits = _mm256_set1_epi32(0x7F80_0000_u32 as i32);
+    let round_base = _mm256_set1_epi32(0x0000_7FFF);
+    let one = _mm256_set1_epi32(1);
+    let qnan_bit = _mm256_set1_epi32(0x0040);
+
+    for i in 0..chunks {
+        // SAFETY: `i * 8 + 8 <= n`, so 32 bytes from `src_ptr` and 16 bytes at `dst_ptr` are in bounds.
+        unsafe {
+            let bits = _mm256_loadu_si256(src_ptr.add(i * 32) as *const __m256i);
+            let abs = _mm256_and_si256(bits, abs_mask);
+            let is_nan = _mm256_cmpgt_epi32(abs, inf_bits);
+
+            let top16 = _mm256_srli_epi32::<16>(bits);
+            let lsb = _mm256_and_si256(top16, one);
+            let rounded =
+                _mm256_srli_epi32::<16>(_mm256_add_epi32(bits, _mm256_add_epi32(round_base, lsb)));
+            let nan_res = _mm256_or_si256(top16, qnan_bit);
+            let res32 = _mm256_blendv_epi8(rounded, nan_res, is_nan);
+
+            let lo = _mm256_castsi256_si128(res32);
+            let hi = _mm256_extracti128_si256::<1>(res32);
+            let packed = _mm_packus_epi32(lo, hi);
+            _mm_storeu_si128(dst_ptr.add(i * 8) as *mut __m128i, packed);
+        }
+    }
+    let done = chunks * 8;
+    if done < n {
+        crate::decode::decode_f32_le_to_bf16_scalar(&src[done * 4..], &mut dst[done..]);
+    }
+}
+
+pub(crate) fn decode_f16_le_to_f32_simd(src: &[u8], dst: &mut [f32]) -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("avx2")
+            && std::arch::is_x86_feature_detected!("f16c")
+        {
+            // SAFETY: `decode_f16_le_to_f32` asserted `src.len() == dst.len() * 2`
+            // and runtime check confirmed `avx2` + `f16c`.
+            unsafe { decode_f16_le_to_f32_avx2_f16c(src, dst) };
+            return true;
+        }
+    }
+    let _ = (src, dst);
+    false
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,f16c")]
+unsafe fn decode_f16_le_to_f32_avx2_f16c(src: &[u8], dst: &mut [f32]) {
+    use core::arch::x86_64::{
+        __m128i, _mm256_cvtph_ps, _mm256_storeu_ps, _mm_and_si128, _mm_cmpgt_epi16,
+        _mm_loadu_si128, _mm_movemask_epi8, _mm_set1_epi16,
+    };
+
+    let n = dst.len();
+    let chunks = n / 8;
+    let src_ptr = src.as_ptr();
+    let dst_ptr = dst.as_mut_ptr();
+    let abs_mask = _mm_set1_epi16(0x7FFF);
+    let inf_bits = _mm_set1_epi16(0x7C00);
+
+    for i in 0..chunks {
+        // SAFETY: `i * 8 + 8 <= n`, so 16 bytes from `src_ptr` and 8 f32s at `dst_ptr` are in bounds.
+        unsafe {
+            let v16 = _mm_loadu_si128(src_ptr.add(i * 16) as *const __m128i);
+            let f32s = _mm256_cvtph_ps(v16);
+            _mm256_storeu_ps(dst_ptr.add(i * 8), f32s);
+            // F16C quiets signaling NaNs; ojas_io::f16_to_f32 preserves raw payload
+            // bits without setting the quiet bit. Fix up any NaN lanes.
+            let has_nan =
+                _mm_movemask_epi8(_mm_cmpgt_epi16(_mm_and_si128(v16, abs_mask), inf_bits));
+            if has_nan != 0 {
+                let base = i * 8;
+                crate::decode::decode_f16_le_to_f32_scalar(
+                    &src[base * 2..(base + 8) * 2],
+                    &mut dst[base..base + 8],
+                );
+            }
+        }
+    }
+    let done = chunks * 8;
+    if done < n {
+        crate::decode::decode_f16_le_to_f32_scalar(&src[done * 2..], &mut dst[done..]);
+    }
+}

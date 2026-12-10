@@ -12,10 +12,14 @@ use crate::half::{bf16_to_f32, f16_to_f32, f32_to_bf16, f32_to_f16};
 use crate::json::{parse_json_with, JsonLimits, JsonNumber, JsonValue};
 use crate::posread::read_exact_at;
 use crate::replace::replace_with;
+use crate::sha256::{to_hex, Sha256};
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::io::{BufWriter, ErrorKind, Read, Write};
 use std::path::Path;
+
+/// Default sequential read buffer for [`SafeTensorsStream`] (8 MiB).
+pub const STREAM_CHUNK_BYTES: usize = 8 << 20;
 
 /// Bytes a typed read decodes per `read_into`: the only buffer besides the
 /// output.
@@ -1110,6 +1114,343 @@ impl TensorSource for CheckpointView {
     }
     fn read_u32_into(&self, name: &str, shape: &[usize], dst: &mut [u32]) -> Result<(), IoError> {
         self.shard(name)?.read_u32_into(name, shape, dst)
+    }
+}
+
+/// I/O counters collected by [`SafeTensorsStream`] during a single-pass read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StreamStats {
+    /// Total bytes read sequentially from the file (header length + header + payload).
+    pub bytes_read: u64,
+    /// Number of underlying `File::read` syscalls issued.
+    pub read_calls: u64,
+    /// Configured sequential chunk buffer size in bytes.
+    pub chunk_bytes: usize,
+}
+
+/// Finalized single-pass digest and I/O counters returned by
+/// [`SafeTensorsStream::finish`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StreamDigest {
+    /// Lowercase 64-character hex SHA-256 of the entire file (`[0..file_len)`).
+    pub sha256_hex: String,
+    /// Total bytes hashed (guaranteed equal to the file length).
+    pub bytes_hashed: u64,
+    /// Sequential file I/O counters.
+    pub stats: StreamStats,
+}
+
+/// Sequential, single-pass safetensors reader with fused SHA-256 hashing.
+///
+/// Opens a regular file once, captures [`FileStamp`], parses the header from
+/// the leading bytes while feeding them into [`Sha256`], and then streams the
+/// payload sequentially from byte 0 to EOF in large chunks (default
+/// [`STREAM_CHUNK_BYTES`] = 8 MiB) while updating the hasher.
+///
+/// At EOF, [`Self::finish`] drains any remaining trailing bytes into the
+/// hasher, verifies that total bytes hashed equal the file length, re-checks
+/// [`FileStamp`], and returns the finalized SHA-256 digest.
+#[derive(Debug)]
+pub struct SafeTensorsStream {
+    file: File,
+    stamp: FileStamp,
+    file_len: u64,
+    data_start: u64,
+    data_len: u64,
+    tensors: BTreeMap<String, TensorInfo>,
+    metadata: BTreeMap<String, String>,
+    hasher: Sha256,
+    bytes_hashed: u64,
+    buf: Vec<u8>,
+    buf_pos: usize,
+    buf_len: usize,
+    data_pos: u64,
+    read_calls: u64,
+    chunk_bytes: usize,
+}
+
+/// Reads exactly `dst.len()` bytes sequentially from `file`, retrying on
+/// `EINTR` and counting each successful or partial `read` call.
+fn read_exact_seq(
+    file: &mut File,
+    mut dst: &mut [u8],
+    read_calls: &mut u64,
+    what: &str,
+) -> Result<(), IoError> {
+    while !dst.is_empty() {
+        match file.read(dst) {
+            Ok(0) => {
+                return Err(IoError::new(format!(
+                    "{what}: unexpected EOF (file shrank while streaming)"
+                )));
+            }
+            Ok(n) => {
+                *read_calls += 1;
+                dst = &mut dst[n..];
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => {}
+            Err(e) => return Err(IoError::io(format!("{what}: {e}"), e)),
+        }
+    }
+    Ok(())
+}
+
+impl SafeTensorsStream {
+    /// Opens `path` once as a regular file, validates its safetensors header
+    /// while feeding the leading bytes into SHA-256, and prepares sequential
+    /// payload streaming with [`STREAM_CHUNK_BYTES`].
+    pub fn open(path: &Path) -> Result<Self, IoError> {
+        Self::open_with_options(path, None, STREAM_CHUNK_BYTES)
+    }
+
+    /// [`Self::open`] with a payload byte limit and custom sequential read
+    /// chunk size (clamped to at least 1 byte).
+    pub fn open_with_options(
+        path: &Path,
+        limit: Option<u64>,
+        chunk_bytes: usize,
+    ) -> Result<Self, IoError> {
+        let what = path.display();
+        let (file, _) = crate::open::open_regular_file(path)
+            .map_err(|e| IoError::wrap(e.detail().to_string(), e))?;
+        Self::from_file_with_options(file, limit, chunk_bytes)
+            .map_err(|e| IoError::wrap(format!("{what}: {}", e.detail()), e))
+    }
+
+    /// Creates a sequential stream over an already-opened regular `file`
+    /// (cursor must be at byte 0).
+    pub fn from_file(file: File) -> Result<Self, IoError> {
+        Self::from_file_with_options(file, None, STREAM_CHUNK_BYTES)
+    }
+
+    /// [`Self::from_file`] with an optional payload limit and custom chunk size.
+    pub fn from_file_with_options(
+        mut file: File,
+        limit: Option<u64>,
+        chunk_bytes: usize,
+    ) -> Result<Self, IoError> {
+        let chunk_bytes = chunk_bytes.max(1);
+        let meta = file.metadata().map_err(|e| IoError::io(e.to_string(), e))?;
+        if !meta.is_file() {
+            return Err(IoError::new("not a regular file"));
+        }
+        let stamp = FileStamp::of(&file).map_err(|e| IoError::io(e.to_string(), e))?;
+        let file_len = stamp.len;
+        if file_len < 8 {
+            return Err(IoError::new(format!(
+                "truncated file: header length needs 8 bytes, the file has {file_len}"
+            )));
+        }
+
+        let mut hasher = Sha256::new();
+        let mut read_calls = 0u64;
+
+        let mut prefix = [0u8; 8];
+        read_exact_seq(&mut file, &mut prefix, &mut read_calls, "header length")?;
+        hasher.update(&prefix);
+        let mut bytes_hashed = 8u64;
+
+        let n = u64::from_le_bytes(prefix);
+        check_header_len(n, file_len)?;
+        let n_us = usize::try_from(n).map_err(|_| IoError::new("header length exceeds usize"))?;
+        let mut header = Vec::new();
+        header
+            .try_reserve_exact(n_us)
+            .map_err(|_| IoError::new(format!("header allocation of {n_us} bytes refused")))?;
+        header.resize(n_us, 0);
+        read_exact_seq(&mut file, &mut header, &mut read_calls, "header")?;
+        hasher.update(&header);
+        bytes_hashed = bytes_hashed
+            .checked_add(n)
+            .ok_or_else(|| IoError::new("hashed byte count overflows"))?;
+
+        let data_start = 8 + n;
+        let data_len = file_len - data_start;
+        let (tensors, metadata) = parse_header(&header, data_len)?;
+        check_payload_budget("declared tensor bytes", data_len, limit)?;
+
+        let cap = usize::try_from(data_len).map_or(chunk_bytes, |d| d.min(chunk_bytes));
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(cap)
+            .map_err(|_| IoError::new(format!("stream buffer of {cap} bytes refused")))?;
+        buf.resize(cap, 0u8);
+
+        Ok(Self {
+            file,
+            stamp,
+            file_len,
+            data_start,
+            data_len,
+            tensors,
+            metadata,
+            hasher,
+            bytes_hashed,
+            buf,
+            buf_pos: 0,
+            buf_len: 0,
+            data_pos: 0,
+            read_calls,
+            chunk_bytes,
+        })
+    }
+
+    pub fn names(&self) -> impl Iterator<Item = &str> {
+        self.tensors.keys().map(String::as_str)
+    }
+
+    pub fn metadata(&self) -> &BTreeMap<String, String> {
+        &self.metadata
+    }
+
+    pub fn info(&self, name: &str) -> Result<&TensorInfo, IoError> {
+        self.tensors
+            .get(name)
+            .ok_or_else(|| IoError::new(format!("no tensor {name:?}")))
+    }
+
+    pub fn declared_payload_bytes(&self) -> u64 {
+        self.data_len
+    }
+
+    pub fn file_len(&self) -> u64 {
+        self.file_len
+    }
+
+    pub fn data_start(&self) -> u64 {
+        self.data_start
+    }
+
+    /// Current byte position within the tensor payload (`0..=declared_payload_bytes()`).
+    pub fn data_pos(&self) -> u64 {
+        self.data_pos
+    }
+
+    /// Current sequential I/O counters.
+    pub fn stats(&self) -> StreamStats {
+        StreamStats {
+            bytes_read: self.bytes_hashed,
+            read_calls: self.read_calls,
+            chunk_bytes: self.chunk_bytes,
+        }
+    }
+
+    /// Refills the internal sequential buffer when empty, feeding every newly
+    /// read byte into SHA-256 exactly once.
+    fn refill(&mut self) -> Result<usize, IoError> {
+        debug_assert_eq!(self.buf_pos, self.buf_len);
+        let remaining_file = self.file_len - self.bytes_hashed;
+        if remaining_file == 0 {
+            self.buf_pos = 0;
+            self.buf_len = 0;
+            return Ok(0);
+        }
+        let want =
+            usize::try_from(remaining_file).map_or(self.buf.len(), |r| r.min(self.buf.len()));
+        let mut filled = 0usize;
+        while filled < want {
+            match self.file.read(&mut self.buf[filled..want]) {
+                Ok(0) => {
+                    return Err(IoError::new(format!(
+                        "file ended at byte {} of {} while streaming (it shrank)",
+                        self.bytes_hashed + filled as u64,
+                        self.file_len
+                    )));
+                }
+                Ok(n) => {
+                    self.read_calls += 1;
+                    filled += n;
+                }
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) => {
+                    return Err(IoError::io(
+                        format!("read at byte {}: {e}", self.bytes_hashed + filled as u64),
+                        e,
+                    ))
+                }
+            }
+        }
+        self.hasher.update(&self.buf[..filled]);
+        self.bytes_hashed += filled as u64;
+        self.buf_pos = 0;
+        self.buf_len = filled;
+        Ok(filled)
+    }
+
+    /// Returns the next non-empty slice of up to `max_bytes` payload bytes and
+    /// advances [`Self::data_pos`] by the returned slice's length. Returns an
+    /// empty slice only when `max_bytes == 0` or the payload is exhausted.
+    pub fn next_chunk(&mut self, max_bytes: usize) -> Result<&[u8], IoError> {
+        if max_bytes == 0 || self.data_pos >= self.data_len {
+            return Ok(&[]);
+        }
+        if self.buf_pos == self.buf_len && self.refill()? == 0 {
+            return Ok(&[]);
+        }
+        let avail = self.buf_len - self.buf_pos;
+        let rem = usize::try_from(self.data_len - self.data_pos).unwrap_or(usize::MAX);
+        let take = avail.min(max_bytes).min(rem);
+        let start = self.buf_pos;
+        self.buf_pos += take;
+        self.data_pos += take as u64;
+        Ok(&self.buf[start..start + take])
+    }
+
+    /// Advances `n` payload bytes without copying or decoding them, while still
+    /// reading them sequentially and feeding every byte into SHA-256.
+    pub fn skip(&mut self, mut n: u64) -> Result<(), IoError> {
+        let rem = self.data_len - self.data_pos;
+        if n > rem {
+            return Err(IoError::new(format!(
+                "skip of {n} bytes past end of payload ({rem} remaining)"
+            )));
+        }
+        while n > 0 {
+            let take = usize::try_from(n).unwrap_or(usize::MAX);
+            let chunk = self.next_chunk(take)?;
+            if chunk.is_empty() {
+                return Err(IoError::new("unexpected EOF while skipping payload"));
+            }
+            n -= chunk.len() as u64;
+        }
+        Ok(())
+    }
+
+    /// Reads exactly `dst.len()` sequential payload bytes into `dst`.
+    pub fn read_exact_bytes(&mut self, mut dst: &mut [u8]) -> Result<(), IoError> {
+        while !dst.is_empty() {
+            let chunk = self.next_chunk(dst.len())?;
+            if chunk.is_empty() {
+                return Err(IoError::new("unexpected EOF while reading tensor bytes"));
+            }
+            let n = chunk.len();
+            dst[..n].copy_from_slice(chunk);
+            dst = &mut dst[n..];
+        }
+        Ok(())
+    }
+
+    /// Drains any unread trailing payload bytes into SHA-256, verifies that
+    /// `bytes_hashed == file_len`, re-checks [`FileStamp`], and returns the
+    /// finalized digest and I/O counters.
+    pub fn finish(mut self) -> Result<StreamDigest, IoError> {
+        let remaining = self.data_len - self.data_pos;
+        if remaining > 0 {
+            self.skip(remaining)?;
+        }
+        if self.bytes_hashed != self.file_len {
+            return Err(IoError::new(format!(
+                "hashed {} bytes, expected file length {}",
+                self.bytes_hashed, self.file_len
+            )));
+        }
+        self.stamp.recheck(&self.file)?;
+        let stats = self.stats();
+        let sha256_hex = to_hex(&self.hasher.finalize());
+        Ok(StreamDigest {
+            sha256_hex,
+            bytes_hashed: self.bytes_hashed,
+            stats,
+        })
     }
 }
 
@@ -3075,5 +3416,108 @@ mod tests {
             let err = SafeTensors::parse(&frame(root.as_bytes(), &[])).unwrap_err();
             assert!(err.detail().contains("not a JSON object"), "{root}: {err}");
         }
+    }
+
+    #[test]
+    fn stream_hashes_entire_file_once_and_matches_file_sha256() {
+        let a_bytes: Vec<u8> = (0..1024u16).flat_map(|v| v.to_le_bytes()).collect();
+        let unused_bytes: Vec<u8> = (0..4096usize).map(|i| (i as u8).wrapping_mul(37)).collect();
+        let b_bytes: Vec<u8> = (0..512u32).flat_map(|v| (v as f32).to_le_bytes()).collect();
+        let raw = encode_safetensors(
+            &[
+                TensorOut {
+                    name: "a",
+                    dtype: StDtype::BF16,
+                    shape: &[1024],
+                    data: &a_bytes,
+                },
+                TensorOut {
+                    name: "vision.unused",
+                    dtype: StDtype::U8,
+                    shape: &[4096],
+                    data: &unused_bytes,
+                },
+                TensorOut {
+                    name: "b",
+                    dtype: StDtype::F32,
+                    shape: &[512],
+                    data: &b_bytes,
+                },
+            ],
+            &[("note", "stream-test")],
+        )
+        .unwrap();
+        let f = tmp("st-stream");
+        std::fs::write(&f.0, &raw).unwrap();
+        let want_hex = crate::sha256::file_sha256_hex(&f.0).unwrap();
+
+        // Stream with a small chunk size to exercise multiple refills and boundary splits.
+        let mut s = SafeTensorsStream::open_with_options(&f.0, None, 777).unwrap();
+        let a_info = s.info("a").unwrap().clone();
+        let b_info = s.info("b").unwrap().clone();
+        assert_eq!(a_info.begin, 0);
+
+        let mut got_a = vec![0u8; a_bytes.len()];
+        s.read_exact_bytes(&mut got_a).unwrap();
+        assert_eq!(got_a, a_bytes);
+
+        // Skip the unused vision tensor (still hashed, never copied out).
+        s.skip(b_info.begin - s.data_pos()).unwrap();
+
+        let mut got_b = vec![0u8; b_bytes.len()];
+        s.read_exact_bytes(&mut got_b).unwrap();
+        assert_eq!(got_b, b_bytes);
+
+        let digest = s.finish().unwrap();
+        assert_eq!(digest.sha256_hex, want_hex);
+        assert_eq!(digest.bytes_hashed, raw.len() as u64);
+        assert_eq!(digest.stats.bytes_read, raw.len() as u64);
+    }
+
+    #[test]
+    fn stream_finish_drains_trailing_unused_bytes_and_catches_file_change() {
+        let a_bytes = vec![1u8; 64];
+        let tail_bytes = vec![2u8; 512];
+        let raw = encode_safetensors(
+            &[
+                TensorOut {
+                    name: "a",
+                    dtype: StDtype::U8,
+                    shape: &[64],
+                    data: &a_bytes,
+                },
+                TensorOut {
+                    name: "mtp.tail",
+                    dtype: StDtype::U8,
+                    shape: &[512],
+                    data: &tail_bytes,
+                },
+            ],
+            &[],
+        )
+        .unwrap();
+        let f = tmp("st-stream-tail");
+        std::fs::write(&f.0, &raw).unwrap();
+        let want_hex = crate::sha256::file_sha256_hex(&f.0).unwrap();
+
+        // Read only "a"; finish() must drain "mtp.tail" into the hash.
+        let mut s = SafeTensorsStream::open(&f.0).unwrap();
+        let mut got_a = vec![0u8; 64];
+        s.read_exact_bytes(&mut got_a).unwrap();
+        let digest = s.finish().unwrap();
+        assert_eq!(digest.sha256_hex, want_hex);
+        assert_eq!(digest.bytes_hashed, raw.len() as u64);
+
+        // Mutate the file after opening: finish() must detect FileStamp drift.
+        let s2 = SafeTensorsStream::open(&f.0).unwrap();
+        let mut grown = raw.clone();
+        grown.push(0x99);
+        std::fs::write(&f.0, &grown).unwrap();
+        // Writing to the path replaces/truncates in place on Unix; `recheck` catches length/mtime.
+        let err = s2.finish().unwrap_err();
+        assert!(
+            err.detail().contains("changed since it was opened"),
+            "{err}"
+        );
     }
 }

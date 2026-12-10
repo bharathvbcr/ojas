@@ -636,7 +636,12 @@ fn check_base(base: &BaseIdentity) -> Result<(), AdapterError> {
 /// The quantizer record is checked for shape only (non-empty, bounded
 /// strings). The base file carries no quantizer record to compare it with;
 /// the sha256 is what binds the record to the bytes.
-pub fn verify_base_file(path: &Path, expected: &BaseIdentity) -> Result<File, AdapterError> {
+/// Validates `expected` (`check_base`) and checks that `path`'s file name
+/// equals `expected.file_name`, before opening or reading any byte.
+pub(crate) fn check_base_name(
+    path: &Path,
+    expected: &BaseIdentity,
+) -> Result<String, AdapterError> {
     check_base(expected)?;
     let found_name = path
         .file_name()
@@ -648,8 +653,13 @@ pub fn verify_base_file(path: &Path, expected: &BaseIdentity) -> Result<File, Ad
             found: found_name.to_string(),
         });
     }
+    Ok(found_name.to_string())
+}
+
+pub fn verify_base_file(path: &Path, expected: &BaseIdentity) -> Result<File, AdapterError> {
+    let found_name = check_base_name(path, expected)?;
     let (file, found) = open_sha256_hex(path).map_err(|e| AdapterError::Unreadable {
-        file: found_name.to_string(),
+        file: found_name,
         detail: e.detail().to_string(),
     })?;
     if found != expected.sha256 {

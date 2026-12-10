@@ -49,8 +49,9 @@ pub use forward::{
 };
 pub use params::{
     deinterleave_affine, fuse_grads, hf_tensors, load_hf, load_hf_pinned, load_hf_q8_pinned,
-    lora_targets, place_hf, place_hf_pinned, split_rows_affine, AttnParams, FrozenWeight,
-    GdnParams, HfKind, HfTensor, HfValues, LayerLora, LayerParams, LoraKind, LoraTarget, MixerLora,
+    lora_targets, place_hf, place_hf_pinned, place_hf_pinned_streaming,
+    place_hf_pinned_streaming_with_stats, split_rows_affine, AttnParams, FrozenWeight, GdnParams,
+    HfKind, HfTensor, HfValues, LayerLora, LayerParams, LoraKind, LoraTarget, MixerLora,
     MixerParams, Qwen35Lora, Qwen35Params, LORA_KINDS,
 };
 pub use spec::{Qwen35Mixer, Qwen35Spec};

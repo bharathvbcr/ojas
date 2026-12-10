@@ -77,8 +77,16 @@ compile_error!(
 
 #[allow(unsafe_code)]
 mod arch;
+mod decode;
 mod gemm;
 mod layout;
+mod sha256;
+
+pub use decode::{
+    decode_bf16_le_to_f32, decode_bf16_le_to_u16, decode_f16_le_to_bf16, decode_f16_le_to_f32,
+    decode_f32_le_to_bf16, decode_f32_le_to_f32,
+};
+pub use sha256::{sha256_backend, sha256_compress};
 
 use core::fmt;
 

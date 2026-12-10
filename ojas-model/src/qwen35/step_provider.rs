@@ -140,8 +140,9 @@ use crate::qwen35::adapters::{
 use crate::qwen35::bank::{AdapterBank, BankEntry, BankError};
 use crate::qwen35::optim::{apply_all, check_all, AdamWEntry, GradKnown, OptimError};
 use crate::qwen35::{
-    bind_frozen, forward_hidden_lora, fuse_grads, hf_tensors, place_hf_pinned, HfKind, LoraForward,
-    LoraTarget, Qwen35Lora, Qwen35Mixer, Qwen35Params, Qwen35Spec, Qwen35Tables,
+    bind_frozen, forward_hidden_lora, fuse_grads, hf_tensors, place_hf_pinned,
+    place_hf_pinned_streaming, HfKind, LoraForward, LoraTarget, Qwen35Lora, Qwen35Mixer,
+    Qwen35Params, Qwen35Spec, Qwen35Tables,
 };
 
 /// Freeze a weight on the device.
@@ -697,6 +698,31 @@ impl<B: Backend> TapeStepProvider<B> {
         cfg: OpenConfig,
         lora: LoraInit,
     ) -> Result<Self, StepError> {
+        Self::open_lora_with(backend, hooks, cfg, lora, false)
+    }
+
+    /// [`Self::open_lora`] using single-pass fused SHA-256 verification and
+    /// streaming placement ([`place_hf_pinned_streaming`]).
+    ///
+    /// Reads the base checkpoint file once sequentially from byte 0 to EOF and
+    /// drops all allocated base tensors (restoring `Budget`) if the EOF digest
+    /// or `FileStamp` check fails.
+    pub fn open_lora_streaming(
+        backend: B,
+        hooks: DeviceHooks<B>,
+        cfg: OpenConfig,
+        lora: LoraInit,
+    ) -> Result<Self, StepError> {
+        Self::open_lora_with(backend, hooks, cfg, lora, true)
+    }
+
+    fn open_lora_with(
+        backend: B,
+        hooks: DeviceHooks<B>,
+        cfg: OpenConfig,
+        lora: LoraInit,
+        streaming: bool,
+    ) -> Result<Self, StepError> {
         let LoraInit {
             config,
             targets,
@@ -796,7 +822,7 @@ impl<B: Backend> TapeStepProvider<B> {
         // writes the leaves in place.
         drop(adapters);
 
-        let base = load_base(&backend, &cfg)?;
+        let base = load_base(&backend, &cfg, streaming)?;
         if let Some(freeze) = &hooks.freeze {
             for t in base.values() {
                 freeze(&backend, t).map_err(core_err)?;
@@ -839,12 +865,31 @@ impl<B: Backend> TapeStepProvider<B> {
         hooks: DeviceHooks<B>,
         cfg: OpenConfig,
     ) -> Result<Self, StepError> {
+        Self::open_full_with(backend, hooks, cfg, false)
+    }
+
+    /// [`Self::open_full`] using single-pass fused SHA-256 verification and
+    /// streaming placement ([`place_hf_pinned_streaming`]).
+    pub fn open_full_streaming(
+        backend: B,
+        hooks: DeviceHooks<B>,
+        cfg: OpenConfig,
+    ) -> Result<Self, StepError> {
+        Self::open_full_with(backend, hooks, cfg, true)
+    }
+
+    fn open_full_with(
+        backend: B,
+        hooks: DeviceHooks<B>,
+        cfg: OpenConfig,
+        streaming: bool,
+    ) -> Result<Self, StepError> {
         if cfg.linears != DType::F32 || cfg.table != DType::F32 {
             return Err(contract(
                 "a full fine-tune updates the base in place and needs an F32 base",
             ));
         }
-        let base = load_base(&backend, &cfg)?;
+        let base = load_base(&backend, &cfg, streaming)?;
         let template = base
             .try_map(&mut |_| Ok::<(), OjasError>(()))
             .map_err(core_err)?;
@@ -1270,17 +1315,33 @@ fn adamw_batch<'a>(
 /// placing a tensor (a short read, a device allocation, a budget refusal on the backend) is the
 /// backend's or the base file's, not the adapter checkpoint's, so it is reported as
 /// [`core_err`] reports any backend error.
-fn load_base<B: Backend>(backend: &B, cfg: &OpenConfig) -> Result<Qwen35Params<Tensor>, StepError> {
-    place_hf_pinned(
-        backend,
-        &cfg.spec,
-        &cfg.base_path,
-        &cfg.base_id,
-        &cfg.prefix,
-        cfg.linears,
-        cfg.table,
-    )
-    .map_err(|e| match e {
+fn load_base<B: Backend>(
+    backend: &B,
+    cfg: &OpenConfig,
+    streaming: bool,
+) -> Result<Qwen35Params<Tensor>, StepError> {
+    let res = if streaming {
+        place_hf_pinned_streaming(
+            backend,
+            &cfg.spec,
+            &cfg.base_path,
+            &cfg.base_id,
+            &cfg.prefix,
+            cfg.linears,
+            cfg.table,
+        )
+    } else {
+        place_hf_pinned(
+            backend,
+            &cfg.spec,
+            &cfg.base_path,
+            &cfg.base_id,
+            &cfg.prefix,
+            cfg.linears,
+            cfg.table,
+        )
+    };
+    res.map_err(|e| match e {
         AdapterError::Core(e) => core_err(e),
         other => adapter_err(other),
     })
