@@ -637,3 +637,95 @@ func TestUnmarkedCountsSkipsSpansAndNonCounts(t *testing.T) {
 		t.Fatalf("got %q, want %q", got, want)
 	}
 }
+
+func TestMermaidA11yDirectivesPassAndRenderFigcaption(t *testing.T) {
+	cases := []struct {
+		name      string
+		md        string
+		wantTitle string
+	}{
+		{
+			name: "single-line accTitle and accDescr",
+			md: "```mermaid\nflowchart LR\n    accTitle: Architecture & flow\n    accDescr: Shows data flowing from input to output.\n    A --> B\n```",
+			wantTitle: "Architecture &amp; flow",
+		},
+		{
+			name: "multi-line accDescr block",
+			md: "```mermaid\nsequenceDiagram\n    accTitle: Request lifecycle\n    accDescr {\n        Client sends a request\n        and server responds.\n    }\n    A->>B: ping\n```",
+			wantTitle: "Request lifecycle",
+		},
+		{
+			name: "inline brace accDescr block",
+			md: "```mermaid\nstateDiagram-v2\n    accTitle: Job states\n    accDescr { Transitions from idle to done. }\n    [*] --> Done\n```",
+			wantTitle: "Job states",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRenderer("docs/architecture.md")
+			out := r.blocks(splitLines(tc.md))
+			if r.unlabeledDiagrams != 0 {
+				t.Fatalf("unlabeledDiagrams = %d, want 0", r.unlabeledDiagrams)
+			}
+			if !strings.Contains(out, `aria-labelledby="diagram-1-title"`) {
+				t.Errorf("missing aria-labelledby on figure: %s", out)
+			}
+			wantCap := `<figcaption id="diagram-1-title">` + tc.wantTitle + `</figcaption>`
+			if !strings.Contains(out, wantCap) {
+				t.Errorf("missing figcaption %q in:\n%s", wantCap, out)
+			}
+		})
+	}
+}
+
+func TestMermaidMissingA11yDirectivesFail(t *testing.T) {
+	cases := map[string]string{
+		"missing both":          "```mermaid\nflowchart LR\n    A --> B\n```",
+		"missing accDescr":      "```mermaid\nflowchart LR\n    accTitle: Only title\n    A --> B\n```",
+		"missing accTitle":      "```mermaid\nflowchart LR\n    accDescr: Only description.\n    A --> B\n```",
+		"empty accTitle":        "```mermaid\nflowchart LR\n    accTitle:\n    accDescr: Has description.\n    A --> B\n```",
+		"empty accDescr":        "```mermaid\nflowchart LR\n    accTitle: Has title\n    accDescr:   \n    A --> B\n```",
+		"empty multiline descr": "```mermaid\nflowchart LR\n    accTitle: Has title\n    accDescr {\n    }\n    A --> B\n```",
+	}
+	for name, md := range cases {
+		t.Run(name, func(t *testing.T) {
+			r := newRenderer("docs/architecture.md")
+			r.blocks(splitLines(md))
+			if r.unlabeledDiagrams != 1 {
+				t.Fatalf("unlabeledDiagrams = %d, want 1", r.unlabeledDiagrams)
+			}
+		})
+	}
+}
+
+func TestRunRejectsUnlabeledMermaidBlocks(t *testing.T) {
+	for name, block := range map[string]string{
+		"missing both":     "```mermaid\nflowchart LR\n    A --> B\n```\n",
+		"missing accDescr": "```mermaid\nflowchart LR\n    accTitle: Flow\n    A --> B\n```\n",
+		"missing accTitle": "```mermaid\nflowchart LR\n    accDescr: A leads to B.\n    A --> B\n```\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			files := baseFiles()
+			files["README.md"] += "\n" + block
+			scratchRepo(t, files)
+			for _, check := range []bool{true, false} {
+				err := run(check)
+				if err == nil || !strings.Contains(err.Error(), "accTitle") || !strings.Contains(err.Error(), "accDescr") {
+					t.Errorf("check=%v: got %v, want error mentioning accTitle and accDescr", check, err)
+				}
+			}
+		})
+	}
+
+	// Confirm that a labeled mermaid block passes both generate and -check.
+	files := baseFiles()
+	files["README.md"] += "\n```mermaid\nflowchart LR\n    accTitle: Simple flow\n    accDescr: Node A connects to node B.\n    A --> B\n```\n"
+	scratchRepo(t, files)
+	if err := run(false); err != nil {
+		t.Fatalf("labeled mermaid block failed run(false): %v", err)
+	}
+	if err := run(true); err != nil {
+		t.Fatalf("labeled mermaid block failed run(true): %v", err)
+	}
+}
+

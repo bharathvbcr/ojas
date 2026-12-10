@@ -152,7 +152,9 @@
 <p>It supports reverse-mode differentiation across CPU and GPU backends (<code>MetalBackend</code>, <code>WgpuBackend</code>) with device-resident gradient evaluation.</p>
 <hr>
 <h2 id="tape-graph--reverse-mode-adjoint-execution">Tape Graph &amp; Reverse-Mode Adjoint Execution <a class="anchor" href="#tape-graph--reverse-mode-adjoint-execution" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" aria-labelledby="diagram-1-title"><pre class="mermaid">flowchart TD
+    accTitle: Autograd tape forward recording and reverse adjoint sweep
+    accDescr: Shows forward graph recording from leaf variables through linear and RMSNorm operations to a root loss, followed by a reverse sweep from a unit loss seed accumulating weight and input gradients.
     subgraph TapeForward[&#34;Forward Tape Construction (Graph Recording)&#34;]
         X[&#34;Var x (Leaf)&#34;] --&gt; Op1[&#34;Tape::linear(x, W)&#34;]
         W[&#34;Var W (Leaf)&#34;] --&gt; Op1
@@ -168,15 +170,17 @@
         AdjLin --&gt; GradX[&#34;Accumulate dx in Tape Store&#34;]
     end
 
-    TapeForward ==&gt; TapeBackward</pre></figure>
+    TapeForward ==&gt; TapeBackward</pre><figcaption id="diagram-1-title">Autograd tape forward recording and reverse adjoint sweep</figcaption></figure>
 <hr>
 <h2 id="multi-backend-tape-execution--device-residency">Multi-Backend Tape Execution &amp; Device Residency <a class="anchor" href="#multi-backend-tape-execution--device-residency" aria-label="Link to this section">#</a></h2>
 <p>The autograd tape automatically adjusts its execution strategy depending on the underlying backend:</p>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" aria-labelledby="diagram-2-title"><pre class="mermaid">flowchart TD
+    accTitle: Multi-backend tape execution and device residency paths
+    accDescr: Branches between host-resident execution on CpuBackend and device-resident execution on MetalBackend or WgpuBackend where inputs upload once, reshapes are zero-copy views, and only the final loss is read back.
     BackendCheck{&#34;Session Backend&#34;}
 
     BackendCheck --&gt;|CpuBackend| CPUFlow[&#34;Host Execution\n- Tensors remain in host memory\n- Cross-entropy seed scaled on host&#34;]
-    BackendCheck --&gt;|MetalBackend / WgpuBackend| GPUFlow[&#34;Device-Resident Execution\n- Leaf inputs uploaded once\n- Reshape is a zero-copy Tensor::view\n- Backward seed uploaded\n- Non-root CE scaled on device via rank-1 linears\n- Zero intermediate readbacks (Loss download is only transfer)&#34;]</pre></figure>
+    BackendCheck --&gt;|MetalBackend / WgpuBackend| GPUFlow[&#34;Device-Resident Execution\n- Leaf inputs uploaded once\n- Reshape is a zero-copy Tensor::view\n- Backward seed uploaded\n- Non-root CE scaled on device via rank-1 linears\n- Zero intermediate readbacks (Loss download is only transfer)&#34;]</pre><figcaption id="diagram-2-title">Multi-backend tape execution and device residency paths</figcaption></figure>
 <aside class="alert alert-note"><p class="alert-title">Note</p><p>In <code>wgpu_tape</code>, <code>device_tape</code>, and <code>metal_tape</code> test suites, intermediate backward activations stay entirely in GPU memory. The loss download is the single audited readback from the device. On macOS, <code>metal_tape.rs</code> executes the seeded-backward G6 test suite on real Apple Silicon hardware.</p>
 </aside>
 <hr>
@@ -211,7 +215,9 @@
 <h2 id="numerical-gradcheck-oracle-central-diff">Numerical Gradcheck Oracle (<code>central_diff</code>) <a class="anchor" href="#numerical-gradcheck-oracle-central-diff" aria-label="Link to this section">#</a></h2>
 <p>Every analytical gradient kernel is mathematically validated against an offline double-precision (<code>f64</code>) numerical oracle using central finite differences:</p>
 <p>$$\frac{\partial f}{\partial x_i} \approx \frac{f(\mathbf{x} + h \mathbf{e}_i) - f(\mathbf{x} - h \mathbf{e}_i)}{2h}$$</p>
-<figure class="diagram"><pre class="mermaid">flowchart LR
+<figure class="diagram" aria-labelledby="diagram-3-title"><pre class="mermaid">flowchart LR
+    accTitle: Numerical central-difference gradcheck verification pipeline
+    accDescr: Compares analytic f32 backward gradients against f64 central finite differences inside gradients_match using caller-supplied tolerances, either verifying the gradient or failing fast with a coordinate diagnostic.
     subgraph Analytical[&#34;Analytic Kernel Gradient&#34;]
         Grad[&#34;f32 Backward Pass Result&#34;]
     end
@@ -233,7 +239,7 @@
     Grad --&gt; Check
     Slope --&gt; Check
     Check --&gt;|Pass| Pass
-    Check --&gt;|Fail or NaN| Fail</pre></figure>
+    Check --&gt;|Fail or NaN| Fail</pre><figcaption id="diagram-3-title">Numerical central-difference gradcheck verification pipeline</figcaption></figure>
 <hr>
 <h2 id="safety-invariants--defect-defenses">Safety Invariants &amp; Defect Defenses <a class="anchor" href="#safety-invariants--defect-defenses" aria-label="Link to this section">#</a></h2>
 <aside class="alert alert-important"><p class="alert-title">Important</p><ol>

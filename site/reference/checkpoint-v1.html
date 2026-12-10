@@ -152,7 +152,9 @@
 <p>The in-memory types are <a href="https://github.com/bharathvbcr/ojas/blob/main/ojas-core/src/checkpoint.rs" rel="noopener"><code>CheckpointV1</code></a> and its member fields in <code>ojas-core</code>. Serialization and deserialization are implemented in <a href="https://github.com/bharathvbcr/ojas/blob/main/ojas-io/src/checkpoint.rs" rel="noopener"><code>ojas-io</code></a> (<code>write_checkpoint</code> and <code>read_checkpoint</code>).</p>
 <hr>
 <h2 id="binary-layout-overview">Binary Layout Overview <a class="anchor" href="#binary-layout-overview" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" aria-labelledby="diagram-1-title"><pre class="mermaid">flowchart TD
+    accTitle: Checkpoint v1 little-endian binary file layout
+    accDescr: Orders the sequential binary file format from the 12-byte OJAS0001 magic and version prefix through config, tokenizer hash, git SHA, step, data cursor, and RNG state headers into weights, Muon momentum, and AdamW moment tensor sections.
     subgraph FileFrame[&#34;Checkpoint v1 Binary File Layout (Little-Endian)&#34;]
         direction TB
         Prefix[&#34;1. Prefix (12 Bytes)\n- Magic: &#39;OJAS0001&#39; (8 bytes ASCII)\n- Version: 1 (u32, 4 bytes)&#34;]
@@ -183,13 +185,15 @@
         Weights --&gt; Muon
         Muon --&gt; AdamW1
         AdamW1 --&gt; AdamW2
-    end</pre></figure>
+    end</pre><figcaption id="diagram-1-title">Checkpoint v1 little-endian binary file layout</figcaption></figure>
 <aside class="alert alert-important"><p class="alert-title">Important</p><p><strong>Magic String &amp; Version Verification:</strong> Checkpoint v1 files begin strictly with the 8-byte ASCII string <code>OJAS0001</code> followed by little-endian <code>u32</code> value <code>1</code>. A mismatched magic, a short prefix or another version is <code>OjasError::OutOfRange { op: &#34;read_prefix&#34;, .. }</code> (<code>ojas-core/src/checkpoint.rs:31-50</code>), which <code>ojas-io</code> wraps into an <code>ojas_io::IoError</code> (<code>ojas-io/src/checkpoint.rs:194</code>); no <code>InvalidCheckpoint</code> variant exists. The refusal is immediate—<strong>never attempting guessing or silent migration</strong>.</p>
 </aside>
 <hr>
 <h2 id="namedblob-record-structure">NamedBlob Record Structure <a class="anchor" href="#namedblob-record-structure" aria-label="Link to this section">#</a></h2>
 <p>Each parameter or optimizer tensor is serialized as a self-contained, offset-aware record:</p>
-<figure class="diagram"><pre class="mermaid">flowchart LR
+<figure class="diagram" aria-labelledby="diagram-2-title"><pre class="mermaid">flowchart LR
+    accTitle: NamedBlob binary record field layout
+    accDescr: Shows the sequential fields of a NamedBlob record, consisting of name length, UTF-8 name bytes, dtype tag, rank, shape dimensions, byte offset, payload length, and raw payload bytes.
     subgraph Record[&#34;NamedBlob Record Layout&#34;]
         direction TB
         NL[&#34;name_length: u64&#34;] --&gt; Name[&#34;name: UTF-8 bytes&#34;]
@@ -199,7 +203,7 @@
         Shape --&gt; BO[&#34;byte_offset: u64&#34;]
         BO --&gt; PL[&#34;payload_length: u64&#34;]
         PL --&gt; Payload[&#34;payload: [payload_length]u8&#34;]
-    end</pre></figure>
+    end</pre><figcaption id="diagram-2-title">NamedBlob binary record field layout</figcaption></figure>
 <h3 id="record-fields">Record Fields <a class="anchor" href="#record-fields" aria-label="Link to this section">#</a></h3>
 <div class="table-wrap"><table>
 <thead><tr><th>Field</th><th>Type</th><th>Description</th></tr></thead>

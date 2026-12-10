@@ -256,7 +256,9 @@ License:         MIT OR Apache-2.0</code></pre></div>
 <h2 id="why-ojas-a-pytorch--tensorflow-alternative">Why ojas? (A PyTorch &amp; TensorFlow Alternative) <a class="anchor" href="#why-ojas-a-pytorch--tensorflow-alternative" aria-label="Link to this section">#</a></h2>
 <p>Mainstream frameworks like PyTorch and TensorFlow carry decades of legacy baggage: hidden global state, silent CPU fallbacks that mask hardware misconfigurations, nondeterministic multithreaded reductions, memory fragmentation, and cumbersome multi-language bindings that rely on heavyweight Python runtimes.</p>
 <p>ojas is engineered from first principles with radical architectural guarantees:</p>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" aria-labelledby="diagram-1-title"><pre class="mermaid">flowchart TD
+    accTitle: Legacy deep learning framework issues mapped to ojas architectural guarantees
+    accDescr: Contrasts six pain points of legacy frameworks—seed drift, silent CPU fallback, memory clamping, Python runtime overhead, integer overflow, and opaque C++ internals—against six explicit guarantees in ojas.
     subgraph PyTorchTF[&#34;Legacy Frameworks (PyTorch / TensorFlow)&#34;]
         L1[&#34;Implicit Global State &amp; Seed Drift&#34;]
         L2[&#34;Silent CPU Fallback on Missing GPU\n(Hides deployment bottlenecks)&#34;]
@@ -280,14 +282,16 @@ License:         MIT OR Apache-2.0</code></pre></div>
     L3 -.-&gt;|Solved By| O3
     L4 -.-&gt;|Solved By| O4
     L5 -.-&gt;|Solved By| O5
-    L6 -.-&gt;|Solved By| O6</pre></figure>
+    L6 -.-&gt;|Solved By| O6</pre><figcaption id="diagram-1-title">Legacy deep learning framework issues mapped to ojas architectural guarantees</figcaption></figure>
 <aside class="alert alert-important"><p class="alert-title">Important</p><p><strong>Deterministic Bit-Identicality:</strong> <code>CpuBackend</code> defaults to <code>Numerics::Fast</code>: FMA, and on macOS Accelerate for GEMMs of at least 2^13 multiply-adds (<code>ojas_cpu::FAST_WHOLE_CALL_MACS</code>), as PyTorch&#39;s CPU <code>linear</code> does. Opt into <code>Numerics::Exact</code> with <code>.with_numerics(Numerics::Exact)</code> for single-threaded-order, index-increasing accumulation. Under Exact, identical seeds give identical bits across thread counts and machines. The C/Go API selects it for CPU sessions only: <code>LoadOptions.Numerics</code> (<code>NumericsExact</code>, <code>go/api.go:180-190</code>, decoded at <code>ojas-capi/src/load.rs:313-321</code>); Metal and wgpu sessions refuse a numerics choice, and the default is Fast.</p>
 <p><strong>Zero Silent Fallback:</strong> Selecting a GPU backend (Metal or wgpu) that cannot be initialized returns an explicit error immediately. It will <strong>never silently downgrade to CPU execution</strong>.</p>
 </aside>
 <hr>
 <h2 id="framework-architecture">Framework Architecture <a class="anchor" href="#framework-architecture" aria-label="Link to this section">#</a></h2>
 <p>ojas is structured as a modular stack of focused, single-responsibility crates:</p>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" aria-labelledby="diagram-2-title"><pre class="mermaid">flowchart TD
+    accTitle: Full ojas workspace architecture and modular compute extensions
+    accDescr: Maps Go, Rust, and C applications through gusset and ojas-capi into high-level model, autograd, training, inference, and clustering crates, core substrates, hardware compute backends, and external tessl and sparsl extensions.
     subgraph Applications[&#34;User Applications &amp; Service APIs&#34;]
         GoApp[&#34;Go Services &amp; Applications\n(github.com/bharathvbcr/ojas/go)&#34;]
         RustApp[&#34;Rust Binaries, Services &amp; CLIs&#34;]
@@ -345,7 +349,7 @@ License:         MIT OR Apache-2.0</code></pre></div>
 
     Metal --&gt;|Zero-Copy UMA &amp; Metal 4 Kernels| TesslExt
     Cluster -.-&gt;|feature metal, macOS| TesslExt
-    CoreEngine -.-&gt;|Sparse Tensor &amp; Linear Algebra| SparslExt</pre></figure>
+    CoreEngine -.-&gt;|Sparse Tensor &amp; Linear Algebra| SparslExt</pre><figcaption id="diagram-2-title">Full ojas workspace architecture and modular compute extensions</figcaption></figure>
 <hr>
 <h2 id="core-capabilities--subsystems">Core Capabilities &amp; Subsystems <a class="anchor" href="#core-capabilities--subsystems" aria-label="Link to this section">#</a></h2>
 <h3 id="1-general-purpose-tensor-engine-ojas-core">1. General-Purpose Tensor Engine (<code>ojas-core</code>) <a class="anchor" href="#1-general-purpose-tensor-engine-ojas-core" aria-label="Link to this section">#</a></h3>
@@ -359,7 +363,9 @@ License:         MIT OR Apache-2.0</code></pre></div>
 <li><strong>Device Tensors:</strong> <code>Tensor::from_device</code> wraps a backend&#39;s buffer. <code>to_host</code> copies it back and is counted per budget tree by <code>Budget::device_readbacks</code>. <code>device_buffer_mut</code> requires sole ownership of the storage. The default <code>Backend::upload</code> returns <code>Unsupported</code> for a host tensor on a non-CPU backend; there is no CPU fallback.
 </li>
 </ul>
-<figure class="diagram"><pre class="mermaid">flowchart LR
+<figure class="diagram" aria-labelledby="diagram-3-title"><pre class="mermaid">flowchart LR
+    accTitle: Zero-copy tensor slicing over shared Arc storage
+    accDescr: Shows a parent tensor view at byte offset 0 and a narrowed child view at byte offset 1024 sharing the same underlying active storage region without copying data.
     subgraph Storage[&#34;Shared Storage (Arc&lt;Storage&gt;: typed host Vec, device or mapped buffer)&#34;]
         Pad[&#34;Leading Offset [0 .. byte_offset)&#34;]
         Active[&#34;Active Tensor Slices [byte_offset .. byte_offset + active_bytes)&#34;]
@@ -375,7 +381,7 @@ License:         MIT OR Apache-2.0</code></pre></div>
     end
 
     View1 --&gt; Active
-    View2 --&gt; Active</pre></figure>
+    View2 --&gt; Active</pre><figcaption id="diagram-3-title">Zero-copy tensor slicing over shared Arc storage</figcaption></figure>
 <aside class="alert alert-note"><p class="alert-title">Note</p><p>All tensor allocations must request permits from a <code>Budget</code>. If an allocation exceeds available capacity, <code>try_reserve()</code> returns <code>Err(OjasError::CapacityExceeded)</code>. Infallible runtime calls (<code>vec!</code>, <code>format!</code>, <code>thread::spawn</code>) operate outside this budget and can still abort if physical host RAM is exhausted.</p>
 </aside>
 <hr>
@@ -388,7 +394,9 @@ License:         MIT OR Apache-2.0</code></pre></div>
 <li><strong>Device Tape Residency:</strong> On non-CPU backends (<code>MetalBackend</code>, <code>WgpuBackend</code>), <code>leaf</code> and input tensors are uploaded once. Reshape is a zero-copy view. The backward seed is uploaded, and non-root cross-entropy gradients are scaled on the device using rank-1 linears. Intermediate activations stay resident on GPU; the loss download is the only audited readback.
 </li>
 </ul>
-<figure class="diagram"><pre class="mermaid">flowchart LR
+<figure class="diagram" aria-labelledby="diagram-4-title"><pre class="mermaid">flowchart LR
+    accTitle: Reverse-mode autograd forward tape and backward adjoint pass
+    accDescr: Illustrates forward execution from leaf variables through linear and activation ops to loss, followed by reverse-mode adjoint propagation from a unit loss seed to accumulate weight and input gradients.
     subgraph ForwardTape[&#34;Forward Execution&#34;]
         x[&#34;Var x&#34;] --&gt; op1[&#34;Op: Linear(x, W)&#34;]
         W[&#34;Var W&#34;] --&gt; op1
@@ -404,7 +412,7 @@ License:         MIT OR Apache-2.0</code></pre></div>
         adj1 --&gt; dx[&#34;Accumulate dx&#34;]
     end
 
-    ForwardTape ==&gt; BackwardTape</pre></figure>
+    ForwardTape ==&gt; BackwardTape</pre><figcaption id="diagram-4-title">Reverse-mode autograd forward tape and backward adjoint pass</figcaption></figure>
 <hr>
 <h3 id="3-native--portable-hardware-backends">3. Native &amp; Portable Hardware Backends <a class="anchor" href="#3-native--portable-hardware-backends" aria-label="Link to this section">#</a></h3>
 <ul>
@@ -421,7 +429,9 @@ License:         MIT OR Apache-2.0</code></pre></div>
 <li><strong>HIP (<code>ojas-hip</code>):</strong> Optional compile flag (<code>--features hip</code>). <code>ojas-hip</code> is a copy probe and does not implement <code>Backend</code>; it is not reachable from Go.
 </li>
 </ul>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" aria-labelledby="diagram-5-title"><pre class="mermaid">flowchart TD
+    accTitle: Explicit device selection and refusal paths in Go LoadModel
+    accDescr: Branches on opts.Device to configure single-thread, parallel, or auto CPU sessions or probe Metal and wgpu hardware, returning an explicit error instead of silently falling back to CPU when a GPU is unavailable.
     LoadOn[&#34;Go LoadModel(ctx, path, LoadOptions)&#34;] --&gt; Kind{&#34;opts.Device&#34;}
 
     Kind --&gt;|DeviceCPU| CPU[&#34;CpuBackend (1 thread)&#34;]
@@ -433,7 +443,7 @@ License:         MIT OR Apache-2.0</code></pre></div>
     Metal --&gt;|Yes| MetalB[&#34;MetalBackend session (Device-Resident)&#34;]
     Metal --&gt;|No| MetalErr[&#34;Load returns explicit device error\n(NO silent CPU session)&#34;]
     Wgpu --&gt;|Yes| WgpuB[&#34;WgpuBackend session (Device-Resident)&#34;]
-    Wgpu --&gt;|No| WgpuErr[&#34;Load returns explicit wgpu error\n(NO silent CPU session)&#34;]</pre></figure>
+    Wgpu --&gt;|No| WgpuErr[&#34;Load returns explicit wgpu error\n(NO silent CPU session)&#34;]</pre><figcaption id="diagram-5-title">Explicit device selection and refusal paths in Go LoadModel</figcaption></figure>
 <aside class="alert alert-warning"><p class="alert-title">Warning</p><p>Metal and wgpu attention enforce strict head dimension limits. wgpu stops at $d_{\text{head}} \le 256$ (<code>ATTENTION_MAX_HEAD_DIM</code>). Metal&#39;s causal attention forward runs to 512 (<code>METAL_MAX_HEAD_DIM</code>, the <code>ojas_attn_fwd_d512</code> kernel; a head of 257 to 511 pads onto it), while the other attention kernels ojas builds (the backward, cached attention, the general forward kernels) stop at 256 (<code>METAL_MAX_GENERAL_HEAD_DIM</code>; a non-causal <code>attention_forward</code> routed to tessl&#39;s <code>encoder_attn</code> runs 512 on that kernel&#39;s own limit). A larger head dimension returns <code>Err(OjasError::UnsupportedHeadDim)</code>; nothing is clamped or truncated. Causal SDPA accepts fewer KV heads than query heads.</p>
 </aside>
 <hr>
@@ -484,7 +494,9 @@ License:         MIT OR Apache-2.0</code></pre></div>
 <hr>
 <h3 id="5-dual-optimizer-architecture-ojas-cpu">5. Dual Optimizer Architecture (<code>ojas-cpu</code>) <a class="anchor" href="#5-dual-optimizer-architecture-ojas-cpu" aria-label="Link to this section">#</a></h3>
 <p>Model parameters are automatically partitioned across two distinct optimizers based on tensor rank:</p>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" aria-labelledby="diagram-6-title"><pre class="mermaid">flowchart TD
+    accTitle: Dual optimizer architecture routing parameters to Muon and AdamW
+    accDescr: Partitions model parameters so 2D weight matrices are optimized by Muon NS5 with Newton-Schulz orthogonalization and 1D vectors, embeddings, norms, and biases are optimized by AdamW.
     subgraph ModelParams[&#34;Model Parameter Topology&#34;]
         Matrices[&#34;2D Weight Matrices (Rank &gt;= 2)\n- Attention Q, K, V, Out Projections\n- SwiGLU Gate, Up, Down Projections\n- Attention Gate Matrix&#34;]
         Vectors[&#34;1D Vectors &amp; Embeddings (Rank &lt; 2)\n- Token / LM Head Embeddings\n- RMSNorm Scale Weights\n- Attention Gate Biases\n- Value Residual Lambdas&#34;]
@@ -496,7 +508,7 @@ License:         MIT OR Apache-2.0</code></pre></div>
     end
 
     Matrices --&gt; Muon
-    Vectors --&gt; AdamW</pre></figure>
+    Vectors --&gt; AdamW</pre><figcaption id="diagram-6-title">Dual optimizer architecture routing parameters to Muon and AdamW</figcaption></figure>
 <ul>
 <li><strong>Step Counter Safety:</strong> <code>next_step</code> performs checked integer addition, returning <code>OjasError::OutOfRange</code> at <code>u64::MAX</code>.
 </li>
@@ -519,7 +531,9 @@ License:         MIT OR Apache-2.0</code></pre></div>
 <li><strong>Panic Boundary Isolation:</strong> Rust panics on worker threads are caught by <code>catch_unwind</code>, preventing host Go process crashes. The handle is then poisoned (<code>gusset.ErrPoisoned</code>) until closed.
 </li>
 </ul>
-<figure class="diagram"><pre class="mermaid">sequenceDiagram
+<figure class="diagram" aria-labelledby="diagram-7-title"><pre class="mermaid">sequenceDiagram
+    accTitle: In-process Go to Rust training step sequence through gusset and ojas-capi
+    accDescr: Traces a Go TrainStep call through libgusset.a, ojas-capi with panic isolation, and ojas-model Trainer onto the session backend, returning only the scalar loss and serialized StepResult stats.
     autonumber
     participant Go as Go Application (go/api.go)
     participant Gusset as Worker Pool (libgusset.a)
@@ -535,13 +549,15 @@ License:         MIT OR Apache-2.0</code></pre></div>
     Backend--&gt;&gt;Model: loss (the only readback)
     Model--&gt;&gt;CAPI: StepResult{Loss, GradNorm, MatrixLR, AdamLR, Step, Tokens}
     CAPI--&gt;&gt;Gusset: Serialized stats
-    Gusset--&gt;&gt;Go: ojas.StepResult, nil</pre></figure>
+    Gusset--&gt;&gt;Go: ojas.StepResult, nil</pre><figcaption id="diagram-7-title">In-process Go to Rust training step sequence through gusset and ojas-capi</figcaption></figure>
 <aside class="alert alert-caution"><p class="alert-title">Caution</p><p>If a worker thread panics while holding the <code>ojas-capi</code> session table lock, the next lock acquisition <strong>clears every session in the table</strong> to prevent stale state corruption. <code>catch_unwind</code> cannot catch OS process aborts, stack overflows, or infallible memory allocation panics.</p>
 </aside>
 <hr>
 <h3 id="7-target-model-nanolab-default-gpt">7. Target Model: nanolab Default GPT <a class="anchor" href="#7-target-model-nanolab-default-gpt" aria-label="Link to this section">#</a></h3>
 <p>The v1 target is the <strong>124M parameter nanolab default GPT</strong> (12 layers, width 768, 12 heads of 64, SwiGLU 2048, vocabulary 50304, tied embedding). <a href="crate-ojas-model.html"><code>ojas-model</code></a> implements it once: <code>ModelSpec::nanolab_124m</code> and a small CI <code>ModelSpec::tiny</code>, nanolab <code>state_dict</code> names (so torch exports load unchanged), the block over a <code>Graph</code> trait, and a <code>Trainer</code>. CI runs the tiny spec and a checked-in 40 KB fixture (2 layers, d 16, vocabulary 64); docs/status.md records no full 124M training run. <a href="framework-design.html"><code>docs/framework-design.md</code></a> has the design and <a href="shape-contract.html"><code>docs/shape-contract.md</code></a> the shape rules every backend shares. <code>CpuGpt</code> in <code>ojas-infer</code> is the fast CPU decoder. Metal trains through <code>MetalBackend</code> and the same <code>Tape</code>; there is no separate Metal training step. The block below is the nanolab layer:</p>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" aria-labelledby="diagram-8-title"><pre class="mermaid">flowchart TD
+    accTitle: nanolab default GPT transformer layer architecture
+    accDescr: Follows input activations through pre-RMSNorm, QKV projections, per-head QK-norm, half-split RoPE, value residual blending, causal SDPA, per-head sigmoid gating, output projection, residual addition, post-RMSNorm, SwiGLU MLP, and final residual addition.
     subgraph TransformerBlock[&#34;nanolab GPT Transformer Layer&#34;]
         In[&#34;Input x [B, T, D]&#34;] --&gt; Norm1[&#34;RMSNorm (eps = 1e-6)&#34;]
         
@@ -571,7 +587,7 @@ License:         MIT OR Apache-2.0</code></pre></div>
         SwiGLU --&gt; ResAdd2[&#34;Residual Add (+)&#34;]
         ResAdd1 --&gt; ResAdd2
         ResAdd2 --&gt; Next[&#34;Next Layer Activations&#34;]
-    end</pre></figure>
+    end</pre><figcaption id="diagram-8-title">nanolab default GPT transformer layer architecture</figcaption></figure>
 <hr>
 <h2 id="workspace-crate-catalog">Workspace Crate Catalog <a class="anchor" href="#workspace-crate-catalog" aria-label="Link to this section">#</a></h2>
 <p>Per-crate counts are from the run of 2026-12-05: <code>cargo test -p &lt;crate&gt; --release --no-fail-fast -- --test-threads=1</code>, 4330 passed across the crates below. The Go count is <code>go test -a -tags gusset_pkgconfig -count=1 -timeout 20m -v ./...</code>. The latest recorded full workspace run is at the top of this file; the numbers live in <a href="https://github.com/bharathvbcr/ojas/blob/main/docs/data/test-runs.json" rel="noopener"><code>docs/data/test-runs.json</code></a> and details are in <a href="status.html"><code>docs/status.md</code></a>.</p>

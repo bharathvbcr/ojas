@@ -154,7 +154,9 @@
 <h2 id="who-selects-the-device">Who Selects the Device <a class="anchor" href="#who-selects-the-device" aria-label="Link to this section">#</a></h2>
 <p>There is no device router in Rust. <code>ojas-device</code> defines the <code>Device</code> kinds (<code>Cpu</code>, <code>Metal</code>, <code>Cuda</code>, <code>Hip</code>, <code>Vulkan</code>), <code>require_kind</code> (returns <code>DeviceMismatch</code> when two kinds differ), <code>probe()</code> (host CPU only; GPU probes live in the crates that link those runtimes), what those crates share (<code>poll_until</code>, the one bounded device wait, and <code>free_bytes_fit</code>, the free-memory check), and memory planning (<code>ResourcePlan</code>, <code>ResourcePolicy</code>). It does not open a GPU and does not choose a backend.</p>
 <p>A caller chooses a backend by constructing it in Rust (<code>CpuBackend</code>, <code>MetalBackend</code>, <code>WgpuBackend</code>), or through the Go <code>LoadModel(ctx, path, LoadOptions{Device: ...})</code> or <code>NewModel</code> call, which <code>ojas-capi</code> turns into a session on one backend at load time:</p>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" aria-labelledby="diagram-1-title"><pre class="mermaid">flowchart TD
+    accTitle: Explicit device selection and failure paths in LoadModel
+    accDescr: Branches on opts.Device in Go LoadModel to open single-thread, parallel, or auto CPU sessions, or to probe Metal or wgpu hardware and either start a device-resident session or return an explicit error with no silent CPU fallback.
     LoadOn[&#34;Go LoadModel(ctx, path, LoadOptions)&#34;] --&gt; Kind{&#34;opts.Device&#34;}
 
     Kind --&gt;|DeviceCPU| CPU[&#34;CpuBackend (1 thread)&#34;]
@@ -166,7 +168,7 @@
     Metal --&gt;|Yes| MetalB[&#34;MetalBackend session\nTrainStep / GenerateIDs on device&#34;]
     Metal --&gt;|No| MetalErr[&#34;Load returns explicit device error\n(NO silent CPU session)&#34;]
     Wgpu --&gt;|Yes| WgpuB[&#34;WgpuBackend session\nTrainStep / GenerateIDs on device&#34;]
-    Wgpu --&gt;|No| WgpuErr[&#34;Load returns explicit wgpu error\n(NO silent CPU session)&#34;]</pre></figure>
+    Wgpu --&gt;|No| WgpuErr[&#34;Load returns explicit wgpu error\n(NO silent CPU session)&#34;]</pre><figcaption id="diagram-1-title">Explicit device selection and failure paths in LoadModel</figcaption></figure>
 <aside class="alert alert-important"><p class="alert-title">Important</p><p><strong>Zero Silent Fallback Policy:</strong> HIP has no Go device selector and does not implement <code>Backend</code>. The C API refuses device code 5 (CUDA) at load. If Metal or wgpu cannot open their respective hardware contexts, <code>LoadModel</code> or <code>NewModel</code> returns an immediate error—<strong>it will never silently substitute a CPU session</strong>.</p>
 <p><strong>CPU Auto Thread Selection:</strong> <code>DeviceCPUAuto</code> automatically queries <code>ResourcePlan::thread_ceiling</code> (usable host CPUs capped by cgroup CPU quota) to configure the CPU thread pool. If the host CPU count is unreadable, load is refused rather than guessed.</p>
 </aside>
@@ -174,7 +176,9 @@
 <p>Device tensors: <code>Tensor::from_device</code> wraps a backend buffer, <code>to_host</code> copies it back and is counted per budget tree by <code>Budget::device_readbacks</code>, and <code>device_buffer_mut</code> requires sole ownership. The default <code>Backend::upload</code> returns <code>Unsupported</code> for a host tensor on a non-CPU backend, so a backend that has not implemented upload does not silently compute on the host.</p>
 <hr>
 <h2 id="memory-residency--zero-copy-lifecycle">Memory Residency &amp; Zero-Copy Lifecycle <a class="anchor" href="#memory-residency--zero-copy-lifecycle" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">flowchart LR
+<figure class="diagram" aria-labelledby="diagram-2-title"><pre class="mermaid">flowchart LR
+    accTitle: Host and GPU memory residency and readback audit lifecycle
+    accDescr: Shows explicit tensor movement from Host RAM to GPU memory via Backend upload and counted transfers back to Host RAM via Tensor to_host, which triggers the Budget device_readbacks audit counter.
     subgraph HostRAM[&#34;Host RAM&#34;]
         HostTen[&#34;Host Tensor (typed Vec: f32, u32 or u16)&#34;]
         Audit[&#34;Budget::device_readbacks Audit Counter&#34;]
@@ -186,7 +190,7 @@
 
     HostTen --&gt;|&#34;Backend::upload() [Explicit]&#34;| DeviceTen
     DeviceTen --&gt;|&#34;Tensor::to_host() [Counted Transfer]&#34;| HostTen
-    DeviceTen -.-&gt;|Triggered on download| Audit</pre></figure>
+    DeviceTen -.-&gt;|Triggered on download| Audit</pre><figcaption id="diagram-2-title">Host and GPU memory residency and readback audit lifecycle</figcaption></figure>
 <aside class="alert alert-caution"><p class="alert-title">Caution</p><p>Host tensor accessors (<code>to_f32_vec</code>, <code>f32_slice</code>) refuse device-resident tensors immediately rather than reading them back implicitly across the bus. This prevents unmetered PCIe/memory bus bottlenecks from corrupting latency profiles.</p>
 </aside>
 <hr>
@@ -209,7 +213,9 @@
 <hr>
 <h2 id="modular-extensions-architecture">Modular Extensions Architecture <a class="anchor" href="#modular-extensions-architecture" aria-label="Link to this section">#</a></h2>
 <p>In addition to in-tree backends, ojas coordinates execution with dedicated, out-of-tree modular extensions that provide specialized hardware runtimes and mathematical substrates:</p>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" aria-labelledby="diagram-3-title"><pre class="mermaid">flowchart TD
+    accTitle: ojas modular extensions architecture for Metal and sparse computing
+    accDescr: Connects the universal ojas training framework to the tessl Metal 4 runtime through the ojas-metal adapter for zero-copy UMA and kernels, and optionally to the sparsl extension for deterministic sparse computing.
     Ojas[&#34;ojas (Universal Training Framework)&#34;]
     
     subgraph MetalExtension[&#34;Apple Silicon Extension&#34;]
@@ -223,7 +229,7 @@
     
     Ojas --&gt; OMetal
     OMetal --&gt;|Zero-Copy UMA &amp; Kernels| Tessl
-    Ojas -.-&gt;|Sparse Tensors &amp; Masks| Sparsl</pre></figure>
+    Ojas -.-&gt;|Sparse Tensors &amp; Masks| Sparsl</pre><figcaption id="diagram-3-title">ojas modular extensions architecture for Metal and sparse computing</figcaption></figure>
 <h3 id="1-tessl-dedicated-apple-silicon--metal-4-extension">1. <code>tessl</code>: Dedicated Apple Silicon / Metal 4 Extension <a class="anchor" href="#1-tessl-dedicated-apple-silicon--metal-4-extension" aria-label="Link to this section">#</a></h3>
 <ul>
 <li><strong>Role:</strong> High-performance GPU tensor runtime for Apple Silicon and Mac inference engine.
@@ -245,7 +251,9 @@
 <p>See <a href="modular-extensions.html"><code>modular-extensions.md</code></a> for full contracts and design details.</p>
 <hr>
 <h2 id="package-adoption-decisions">Package Adoption Decisions <a class="anchor" href="#package-adoption-decisions" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">flowchart LR
+<figure class="diagram" aria-labelledby="diagram-4-title"><pre class="mermaid">flowchart LR
+    accTitle: Adopted and rejected external framework decisions
+    accDescr: Contrasts adopted dependencies wgpu, pollster, hip-runtime-sys, and tessl against rejected alternatives Burn, Candle, CubeCL, and Go GPU modules.
     subgraph Adopted[&#34;Adopted Frameworks&#34;]
         WGPU[&#34;wgpu (30.0.1)\nPortable compute launcher&#34;]
         Pollster[&#34;pollster (1.0.1)\nBlocks async adapter acquisition&#34;]
@@ -258,7 +266,7 @@
         Candle[&#34;Candle (Avoid heavy generic dependency)&#34;]
         Cubecl[&#34;CubeCL (Indirect compiler dependency)&#34;]
         Gorgonia[&#34;Go GPU modules (Keep Gusset C-ABI boundary)&#34;]
-    end</pre></figure>
+    end</pre><figcaption id="diagram-4-title">Adopted and rejected external framework decisions</figcaption></figure>
 <h3 id="adopted">Adopted <a class="anchor" href="#adopted" aria-label="Link to this section">#</a></h3>
 <div class="table-wrap"><table>
 <thead><tr><th>Package</th><th>Version</th><th>License</th><th>Role</th><th style="text-align:center">Decision</th><th>Rationale</th></tr></thead>

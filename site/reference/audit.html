@@ -151,7 +151,9 @@
 <p>This document catalogs structural defects, undefined behaviors, and numerical hazards identified across peer codebases during Phase 0 analysis, along with the precise architectural defenses codified in <strong>ojas</strong>.</p>
 <hr>
 <h2 id="defect-taxonomy--ojas-defense-mapping">Defect Taxonomy &amp; ojas Defense Mapping <a class="anchor" href="#defect-taxonomy--ojas-defense-mapping" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" aria-labelledby="diagram-1-title"><pre class="mermaid">flowchart TD
+    accTitle: Upstream defect taxonomy mapped to ojas structural defenses
+    accDescr: Maps six defects observed in peer engines—offset corruption, silent head-dim clamping, step counter overflow, missing FFI catch_unwind, NaN logit collapse, and all-ignored cross-entropy returning zero—to six explicit structural defenses in ojas.
     subgraph Defects[&#34;Upstream &amp; Peer Defects&#34;]
         D1[&#34;tessl: CE writes dh via Cols::dense (Forces offset 0)\nCorrupts leading memory when dh is offset&#34;]
         D2[&#34;metal-native: flash_attn_bwd clamps d_lim = min(D, 64u)\nSilently truncates dimensions above 64&#34;]
@@ -175,7 +177,7 @@
     D3 ==&gt; R3
     D4 ==&gt; R4
     D5 ==&gt; R5
-    D6 ==&gt; R6</pre></figure>
+    D6 ==&gt; R6</pre><figcaption id="diagram-1-title">Upstream defect taxonomy mapped to ojas structural defenses</figcaption></figure>
 <hr>
 <h2 id="detailed-findings-by-codebase">Detailed Findings by Codebase <a class="anchor" href="#detailed-findings-by-codebase" aria-label="Link to this section">#</a></h2>
 <h3 id="1-tessl">1. <code>tessl</code> <a class="anchor" href="#1-tessl" aria-label="Link to this section">#</a></h3>
@@ -264,13 +266,15 @@
 </ul>
 <hr>
 <h2 id="the-6-immutable-api-freezes-in-ojas">The 6 Immutable API Freezes in ojas <a class="anchor" href="#the-6-immutable-api-freezes-in-ojas" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">flowchart LR
+<figure class="diagram" aria-labelledby="diagram-2-title"><pre class="mermaid">flowchart LR
+    accTitle: Six immutable API invariants in ojas
+    accDescr: Lists six frozen API guarantees covering preserved tensor byte offsets, head dimension refusal, non-clamping budget reservations, checked step increments, non-finite value rejection, and explicit device selection without silent CPU fallback.
     F1[&#34;1. Tensor byte_offset is explicit and preserved by narrow()&#34;]
     F2[&#34;2. Head dim &gt; 256 returns UnsupportedHeadDim (Never Clamped; cap was 64 when written, METAL_MAX_HEAD_DIM)&#34;]
     F3[&#34;3. Budget::try_reserve returns CapacityExceeded (Never Shrinks)&#34;]
     F4[&#34;4. next_step refuses u64::MAX (Never Wraps)&#34;]
     F5[&#34;5. Non-finite values return NonFinite (Never Applied to Weights)&#34;]
-    F6[&#34;6. Device is explicit (Never Silent CPU Fallback)&#34;]</pre></figure>
+    F6[&#34;6. Device is explicit (Never Silent CPU Fallback)&#34;]</pre><figcaption id="diagram-2-title">Six immutable API invariants in ojas</figcaption></figure>
 <aside class="alert alert-important"><p class="alert-title">Important</p><p>These six behavioral guarantees are <strong>permanently frozen</strong> across the <code>ojas</code> codebase. Any proposed modification that weakens error reporting, introduces silent clamping, allows integer wrap, or permits silent CPU fallbacks is rejected as an invariant violation.</p>
 </aside>
       </article>

@@ -152,7 +152,9 @@
 <p><strong>Verified</strong> at <code>nanolab/config.py</code> (<code>n_layer=12</code>, <code>d_model=768</code>, <code>n_head=12</code>, <code>head_dim=64</code>, <code>vocab_size=50304</code>, <code>optimizer=&#34;muon_ns5_adamw&#34;</code>, <code>gated_attention=True</code>, <code>value_residual=True</code>).</p>
 <hr>
 <h2 id="transformer-block-execution-flow">Transformer Block Execution Flow <a class="anchor" href="#transformer-block-execution-flow" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" aria-labelledby="diagram-1-title"><pre class="mermaid">flowchart TD
+    accTitle: nanolab GPT transformer layer operator execution flow
+    accDescr: Traces activations through pre-RMSNorm, QKV projections, QK-norm, half-split RoPE, value residual blending, causal SDPA, per-head sigmoid gating, output projection, residual addition, post-RMSNorm, SwiGLU MLP, and final residual addition.
     subgraph TransformerBlock[&#34;nanolab GPT Layer Execution&#34;]
         X[&#34;Input Activations x [B, T, D]&#34;] --&gt; Norm1[&#34;Pre-RMSNorm (eps = 1e-6)&#34;]
         
@@ -195,10 +197,12 @@
         Res1 --&gt; Res2
         
         Res2 --&gt; NextX[&#34;Next Layer Activations [B, T, D]&#34;]
-    end</pre></figure>
+    end</pre><figcaption id="diagram-1-title">nanolab GPT transformer layer operator execution flow</figcaption></figure>
 <hr>
 <h2 id="dual-optimizer-partitioning">Dual Optimizer Partitioning <a class="anchor" href="#dual-optimizer-partitioning" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" aria-labelledby="diagram-2-title"><pre class="mermaid">flowchart TD
+    accTitle: Dual optimizer parameter partitioning between Muon and AdamW
+    accDescr: Routes rank-2 and higher hidden weight matrices to the Muon NS5 optimizer with Newton-Schulz orthogonalization and routes rank-1 parameters, embeddings, norms, biases, and value residual lambdas to AdamW.
     subgraph ModelWeights[&#34;Model Parameters&#34;]
         HiddenMat[&#34;Hidden 2D Weight Matrices (Rank &gt;= 2)\n- Q, K, V Projections\n- Attention Out Projection\n- SwiGLU Gate, Up, Down Projections\n- Attention Gate Weight&#34;]
         OneD[&#34;1D Parameters &amp; Embeddings (Rank &lt; 2)\n- Token / LM Head Embedding\n- RMSNorm Scale Weights\n- Attention Gate Biases\n- Value Residual Lambdas (vr_lambda)&#34;]
@@ -210,7 +214,7 @@
     end
 
     HiddenMat --&gt; Muon
-    OneD --&gt; AdamW</pre></figure>
+    OneD --&gt; AdamW</pre><figcaption id="diagram-2-title">Dual optimizer parameter partitioning between Muon and AdamW</figcaption></figure>
 <aside class="alert alert-note"><p class="alert-title">Note</p><ul>
 <li><strong>Muon NS5:</strong> nanolab runs the quintic Newton-Schulz iteration in <code>bf16</code> (<code>X = G.bfloat16()</code>). ojas runs it in <code>f32</code> by default on CPU, Metal and wgpu. With <code>MuonNs5Config.ns5 = Ns5Precision::Bf16</code> (<code>TrainConfig.muon_ns5</code>), CPU, Metal and wgpu run stock nanolab&#39;s bf16 iteration, rounding every intermediate as torch&#39;s eager bf16 ops do (wgpu since 2026-10-10, held to the same fixture at <code>TRACE_BF16_PARAM_NORMWISE_REL_TOL</code>). The CPU path is checked against one stock nanolab <code>Muon.step</code> per case (<code>ojas-oracle</code> <code>muon_step_bf16</code>) and against the stock bf16 training trace.
 </li>
@@ -433,10 +437,12 @@
 </tbody></table></div>
 <hr>
 <h2 id="memory-footprint-at-default-micro-batch">Memory Footprint at Default Micro-batch <a class="anchor" href="#memory-footprint-at-default-micro-batch" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">flowchart LR
+<figure class="diagram" aria-labelledby="diagram-3-title"><pre class="mermaid">flowchart LR
+    accTitle: Chunked cross-entropy memory footprint reduction
+    accDescr: Illustrates how 16,384 tokens would require roughly 9.89 GB for three f32 logit tensors, and how chunked cross-entropy with 16-row tiles keeps memory bounded within budget without clamping.
     Tokens[&#34;16,384 Tokens\nBatch=16, Seq=1024&#34;] --&gt; Logits[&#34;3x Logit Tensors [16384, 50304]\n~9.89 GB (f32)&#34;]
     Logits --&gt; Chunking[&#34;Chunked Cross-Entropy\nTile Size = 16 Rows&#34;]
-    Chunking --&gt; BoundedMem[&#34;Memory Fits Within Budget\nZero Clamping&#34;]</pre></figure>
+    Chunking --&gt; BoundedMem[&#34;Memory Fits Within Budget\nZero Clamping&#34;]</pre><figcaption id="diagram-3-title">Chunked cross-entropy memory footprint reduction</figcaption></figure>
 <ul>
 <li><strong>Micro-batch Shape:</strong> Batch size 16, sequence length 1024 = 16,384 tokens.
 </li>

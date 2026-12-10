@@ -153,12 +153,14 @@
 <p>Recorded 2026-10-01. Read-only apart from this file. No <code>devmap build</code>, no <code>cargo test</code>, no commit. <code>devmap dead</code> leaves whole-tree freshness unchecked; freshness below is from <code>devmap status --json</code>. Rust call resolution is about a quarter of sites on every tree, and every dead-code walk sets <code>walk_incomplete</code>, so a list with no high-confidence row is a lower bound.</p>
 <hr>
 <h2 id="1-index-freshness">1. Index Freshness <a class="anchor" href="#1-index-freshness" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">flowchart LR
+<figure class="diagram" aria-labelledby="diagram-1-title"><pre class="mermaid">flowchart LR
+    accTitle: Code intelligence store freshness across ojas, tessl, and gusset
+    accDescr: Summarizes fresh code intelligence generation numbers alongside gross and net scores for the ojas, tessl, and gusset repositories.
     subgraph CodeIntel[&#34;Code Intelligence Stores&#34;]
         Ojas[&#34;ojas: Gen 885 (Fresh)\nGross: 235/1000 | Net: 286/1000&#34;]
         Tessl[&#34;tessl: Gen 846 (Fresh)\nGross: 236/1000 | Net: 318/1000&#34;]
         Gusset[&#34;gusset: Gen 804 (Fresh)\nGross: 219/1000 | Net: 330/1000&#34;]
-    end</pre></figure>
+    end</pre><figcaption id="diagram-1-title">Code intelligence store freshness across ojas, tessl, and gusset</figcaption></figure>
 <div class="table-wrap"><table>
 <thead><tr><th>Root</th><th>Store</th><th>CLI status</th><th>Generation</th><th>Rust resolution (resolved / unresolved / explained, gross per 1000)</th><th><code>devmap dead</code></th></tr></thead>
 <tbody>
@@ -181,14 +183,16 @@
 </ul>
 <hr>
 <h2 id="3-open-architectural--implementation-items">3. Open Architectural &amp; Implementation Items <a class="anchor" href="#3-open-architectural--implementation-items" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" aria-labelledby="diagram-2-title"><pre class="mermaid">flowchart TD
+    accTitle: Open architectural and implementation audit items
+    accDescr: Lists five remaining audit items covering CPU larger-step latency parity with PyTorch, exact Metal attention backward bounds, the 12-layer nanolab GPT architectural spec, disabled-by-default HIP compilation, and tokenizer verification against tiktoken.
     subgraph Items[&#34;Open Audit Items&#34;]
         I1[&#34;CPU Larger Step: ~0.46 ms vs Torch ~0.46 ms\n(Loss is finite, within noise)&#34;]
         I2[&#34;Metal Attention Backward: Exact GEMM (Seq &lt;= 16, H &lt;= 2, d = 64)&#34;]
         I3[&#34;Full 12-Layer nanolab GPT is an architectural spec\n(Vertical slice models run in tests)&#34;]
         I4[&#34;HIP: Disabled by default; returns DeviceError::NotCompiled&#34;]
         I5[&#34;Tokenizer check: 20 reference strings verified against tiktoken&#34;]
-    end</pre></figure>
+    end</pre><figcaption id="diagram-2-title">Open architectural and implementation audit items</figcaption></figure>
 <h3 id="cpu-larger-step-about-046-ms">CPU larger step, about 0.46 ms <a class="anchor" href="#cpu-larger-step-about-046-ms" aria-label="Link to this section">#</a></h3>
 <p>Not a defect. <code>docs/bench-cpu-vs-torch.md</code> records two later release runs of the larger shape (<code>B=2</code>, <code>T=32</code>, <code>d=64</code>, vocab 128): Rust medians <code>4.620420000e-4</code> s and <code>4.546040000e-4</code> s, torch CPU medians <code>4.559369918e-4</code> s and <code>4.629169998e-4</code> s (<code>docs/bench-cpu-vs-torch.md:177-184</code>). Run 1 is about 6 µs slower than torch. Run 2 is about 8 µs faster. That spread is inside one run’s noise. This session did not retime it. This is a wall-time comparison on a toy shape (2 recorded runs); the loss was not compared with torch at this shape.</p>
 <p>The same file still says the larger loss is finite and is not a torch match (<code>docs/bench-cpu-vs-torch.md:42</code>). The wall-time test only asserts <code>larger.loss.is_finite()</code> (<code>ojas-cpu/tests/torch_ref.rs:358-364</code>). The frozen torch comparison remains the tiny step.</p>

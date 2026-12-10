@@ -301,7 +301,9 @@
 </aside>
 <hr>
 <h2 id="component-implementation-status">Component Implementation Status <a class="anchor" href="#component-implementation-status" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">flowchart LR
+<figure class="diagram" aria-labelledby="diagram-1-title"><pre class="mermaid">flowchart LR
+    accTitle: Component implementation status across host, backends, and probes
+    accDescr: Organizes implemented crates into host-side subsystems, hardware compute backends covering CPU, Metal, and wgpu, and standalone HIP and device probes.
     subgraph Backends[&#34;Hardware Compute Backends&#34;]
         direction TB
         b1[&#34;ojas-cpu CpuBackend (Exact, or Fast with Accelerate)&#34;]
@@ -325,17 +327,19 @@
         p3[&#34;ojas-device (kinds, system profile, ResourcePlan, bandwidth)&#34;]
     end
 
-    Host --&gt; Backends</pre></figure>
+    Host --&gt; Backends</pre><figcaption id="diagram-1-title">Component implementation status across host, backends, and probes</figcaption></figure>
 <hr>
 <h2 id="defect-countermeasures--hardening-invariants">Defect Countermeasures &amp; Hardening Invariants <a class="anchor" href="#defect-countermeasures--hardening-invariants" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" aria-labelledby="diagram-2-title"><pre class="mermaid">flowchart TD
+    accTitle: Defensive hardening invariants and defect countermeasures
+    accDescr: Summarizes five runtime safety guarantees covering checked AdamW step counters, all-ignored cross-entropy rejection, non-finite AdamW aborting, explicit GPU head-dimension caps, and bounded Safetensors header parsing.
     subgraph InvariantChecks[&#34;Defensive Hardening Guarantees&#34;]
         C2[&#34;AdamW step counter overflow: next_step checked_add refuses u64::MAX&#34;]
         C3[&#34;All-ignored cross-entropy: Zero valid targets returns Err(NonFinite)&#34;]
         C4[&#34;AdamW non-finite store: Aborts before touching moment buffers&#34;]
         C5[&#34;Head dim limit: Metal causal forward &gt; 512; Metal backward, cached and general kernels and wgpu &gt; 256 produce UnsupportedHeadDim&#34;]
         C6[&#34;Safetensors parser: Capped 100MB header, max depth 64, no overlaps&#34;]
-    end</pre></figure>
+    end</pre><figcaption id="diagram-2-title">Defensive hardening invariants and defect countermeasures</figcaption></figure>
 <ul>
 <li><strong>AdamW step counter overflow (verified):</strong> <code>next_step</code> uses <code>checked_add</code> and refuses <code>u64::MAX</code>; verified by <code>step_counter_refuses_wrap</code> (<code>ojas-core/src/backend.rs</code>).
 </li>

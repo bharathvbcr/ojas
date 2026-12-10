@@ -151,7 +151,9 @@
 <p>Recorded 2026-09-30 evening, CDT. All metrics originate from commands executed directly on the host machine. Suites ran sequentially wrapped in process-group timeouts.</p>
 <hr>
 <h2 id="machine--toolchain-profile">Machine &amp; Toolchain Profile <a class="anchor" href="#machine--toolchain-profile" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" aria-labelledby="diagram-1-title"><pre class="mermaid">flowchart TD
+    accTitle: Baseline host machine and compiler toolchain profile
+    accDescr: Details the Apple M5 Pro baseline host hardware with 18 CPU cores, 64 GB unified RAM, and 20 Metal 4 GPU cores paired with the Rust, Metal, Go, and Python toolchains used for baseline measurements.
     subgraph Host[&#34;Host Machine: Apple M5 Pro&#34;]
         OS[&#34;macOS 27.0.1 (Darwin 27.0.0 arm64)&#34;]
         CPU[&#34;18 Cores, 64 GB Unified RAM&#34;]
@@ -165,7 +167,7 @@
         Python[&#34;Python 3.14.7 (numpy 2.4.6, torch 2.13.0)&#34;]
     end
 
-    Host --&gt; Toolchain</pre></figure>
+    Host --&gt; Toolchain</pre><figcaption id="diagram-1-title">Baseline host machine and compiler toolchain profile</figcaption></figure>
 <div class="table-wrap"><table>
 <thead><tr><th>Metric</th><th>Command</th><th>Verified Value</th></tr></thead>
 <tbody>
@@ -182,7 +184,9 @@
 </tbody></table></div>
 <hr>
 <h2 id="suite-execution-summary">Suite Execution Summary <a class="anchor" href="#suite-execution-summary" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">flowchart LR
+<figure class="diagram" aria-labelledby="diagram-2-title"><pre class="mermaid">flowchart LR
+    accTitle: Peer repository test suite execution summary
+    accDescr: Displays baseline test outcomes and wall-clock durations across tessl, gemma-metal, BINN, sparsl, Lappi, and gusset, alongside a compile failure recorded for metal-native.
     tessl[&#34;tessl: 503 Passed\nWall: 171.6s&#34;]
     gemma[&#34;gemma-metal: 196 Passed\nWall: 99.9s&#34;]
     binn[&#34;BINN: 795 Passed\nWall: 185.8s&#34;]
@@ -197,7 +201,7 @@
     style sparsl fill:#d4edda,stroke:#28a745
     style lappi fill:#d4edda,stroke:#28a745
     style gusset fill:#d4edda,stroke:#28a745
-    style metalnative fill:#f8d7da,stroke:#dc3545</pre></figure>
+    style metalnative fill:#f8d7da,stroke:#dc3545</pre><figcaption id="diagram-2-title">Peer repository test suite execution summary</figcaption></figure>
 <div class="table-wrap"><table>
 <thead><tr><th>Suite</th><th>Command</th><th style="text-align:right">Wall Time</th><th>Results</th></tr></thead>
 <tbody>
@@ -215,7 +219,9 @@
 <h2 id="cpu-matmul-performance-apple-accelerate-blas">CPU Matmul Performance (Apple Accelerate BLAS) <a class="anchor" href="#cpu-matmul-performance-apple-accelerate-blas" aria-label="Link to this section">#</a></h2>
 <p>Measured using Python 3.14.7, NumPy 2.4.6 (<code>Accelerate</code> BLAS/LAPACK):</p>
 <p>$$\text{GFLOP/s} = \frac{2 \cdot n^3}{\text{best\_seconds} \cdot 10^9}$$</p>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" aria-labelledby="diagram-3-title"><pre class="mermaid">flowchart TD
+    accTitle: Apple Accelerate BLAS CPU matrix multiplication throughput
+    accDescr: Lists measured GFLOP/s and millisecond timings for f32 and f64 square matrix multiplications from N=512 through N=4096 on Apple Accelerate BLAS.
     subgraph AccelerateBLAS[&#34;Apple Accelerate BLAS GFLOP/s&#34;]
         F32_512[&#34;f32 N=512: 1112.5 GFLOP/s (0.24 ms)&#34;]
         F32_1024[&#34;f32 N=1024: 772.0 GFLOP/s (2.78 ms)&#34;]
@@ -225,7 +231,7 @@
         F64_1024[&#34;f64 N=1024: 347.2 GFLOP/s (6.19 ms)&#34;]
         F64_2048[&#34;f64 N=2048: 256.7 GFLOP/s (66.9 ms)&#34;]
         F64_4096[&#34;f64 N=4096: 267.8 GFLOP/s (513.2 ms)&#34;]
-    end</pre></figure>
+    end</pre><figcaption id="diagram-3-title">Apple Accelerate BLAS CPU matrix multiplication throughput</figcaption></figure>
 <div class="table-wrap"><table>
 <thead><tr><th>DType</th><th style="text-align:right">Matrix Size $N$</th><th style="text-align:right">Best Time (s)</th><th style="text-align:right">GFLOP/s (Best)</th><th style="text-align:right">GFLOP/s (Median)</th></tr></thead>
 <tbody>

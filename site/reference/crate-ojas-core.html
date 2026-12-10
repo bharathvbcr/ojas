@@ -152,7 +152,9 @@
 <p>It depends exclusively on the Rust standard library (<code>#![forbid(unsafe_code)]</code>).</p>
 <hr>
 <h2 id="core-abstractions">Core Abstractions <a class="anchor" href="#core-abstractions" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">classDiagram
+<figure class="diagram" aria-labelledby="diagram-1-title"><pre class="mermaid">classDiagram
+    accTitle: ojas-core class diagram for Tensor, Budget, Reservation, DType, and OjasError
+    accDescr: Shows fields and methods of Tensor, Budget, Reservation, DType, and OjasError, with Tensor referencing DType and returning OjasError on invalid views and Budget creating Reservation guards.
     class Tensor {
         +Arc~Storage~ storage (host Vec, DeviceBuffer or MappedBuffer)
         +usize byte_offset
@@ -216,11 +218,13 @@
 
     Tensor --&gt; DType
     Budget ..&gt; Reservation : creates
-    Tensor ..&gt; OjasError : returns on invalid view</pre></figure>
+    Tensor ..&gt; OjasError : returns on invalid view</pre><figcaption id="diagram-1-title">ojas-core class diagram for Tensor, Budget, Reservation, DType, and OjasError</figcaption></figure>
 <hr>
 <h2 id="zero-copy-tensor-view-model">Zero-Copy Tensor View Model <a class="anchor" href="#zero-copy-tensor-view-model" aria-label="Link to this section">#</a></h2>
 <p>Tensors track memory via an explicit <code>byte_offset</code> into an underlying shared <code>Storage</code> (a typed host <code>Vec</code>, a backend&#39;s device buffer handle, or a mapped buffer). Slicing with <code>view()</code> or <code>narrow()</code> creates a new view without copying bytes:</p>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" aria-labelledby="diagram-2-title"><pre class="mermaid">flowchart TD
+    accTitle: Zero-copy tensor slicing over shared Arc storage
+    accDescr: Illustrates two tensor views sharing one underlying physical allocation by indexing into the active region with different byte offsets and shapes.
     subgraph Storage[&#34;Physical Allocation (Arc&lt;Storage&gt;)&#34;]
         Padding[&#34;Leading Offset [0 .. byte_offset)&#34;]
         Active[&#34;Active Tensor Elements [byte_offset .. byte_offset + active_bytes)&#34;]
@@ -238,13 +242,15 @@
     end
 
     ViewA --&gt; Active
-    ViewB --&gt; Active</pre></figure>
+    ViewB --&gt; Active</pre><figcaption id="diagram-2-title">Zero-copy tensor slicing over shared Arc storage</figcaption></figure>
 <aside class="alert alert-note"><p class="alert-title">Note</p><p>Every offset calculation accounts strictly for <code>dtype.size()</code>. View bounds are checked before pointer arithmetic to guarantee safe memory access.</p>
 </aside>
 <hr>
 <h2 id="memory-budgeting--capacity-control">Memory Budgeting &amp; Capacity Control <a class="anchor" href="#memory-budgeting--capacity-control" aria-label="Link to this section">#</a></h2>
 <p>All tensor allocations in <code>ojas</code> must secure permits from an explicit <code>Budget</code>. Memory is never silently overcommitted or clamped:</p>
-<figure class="diagram"><pre class="mermaid">stateDiagram-v2
+<figure class="diagram" aria-labelledby="diagram-3-title"><pre class="mermaid">stateDiagram-v2
+    accTitle: Budget reservation and capacity refusal state machine
+    accDescr: Shows transitions from Initialized to Active upon successful try_reserve calls, back to Initialized when a Reservation drops, and to Rejected returning CapacityExceeded when a request exceeds remaining capacity.
     [*] --&gt; Initialized: Budget#58;#58;new(max_bytes)
     
     Initialized --&gt; Active: try_reserve(req) [req &lt;= remaining]
@@ -254,7 +260,7 @@
     Initialized --&gt; Rejected: try_reserve(req) [req &gt; remaining]
     Active --&gt; Rejected: try_reserve(req) [req &gt; remaining]
     
-    Rejected --&gt; [*]: Returns Err(OjasError#58;#58;CapacityExceeded)</pre></figure>
+    Rejected --&gt; [*]: Returns Err(OjasError#58;#58;CapacityExceeded)</pre><figcaption id="diagram-3-title">Budget reservation and capacity refusal state machine</figcaption></figure>
 <aside class="alert alert-important"><p class="alert-title">Important</p><p>When an allocation request exceeds remaining budget capacity, <code>try_reserve()</code> returns <code>Err(OjasError::CapacityExceeded)</code> immediately. The engine <strong>refuses to silently swap, clamp shapes, or resize limits</strong>.</p>
 <ul>
 <li><strong>Preflight Room Check:</strong> <code>check_room(bytes)</code> verifies whether <code>bytes</code> more would fit without reserving or charging anything. High-level callers use this to fail fast before initiating multi-step operations.
@@ -298,7 +304,9 @@
 <hr>
 <h2 id="unified-hardware-abstraction-layer-hal--zero-copy-uma">Unified Hardware Abstraction Layer (HAL) &amp; Zero-Copy UMA <a class="anchor" href="#unified-hardware-abstraction-layer-hal--zero-copy-uma" aria-label="Link to this section">#</a></h2>
 <p><code>ojas-core</code> provides a vendor-neutral Hardware Abstraction Layer (<code>ojas_core::hal</code>) defining traits for unified memory architectures (Apple Silicon UMA):</p>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" aria-labelledby="diagram-4-title"><pre class="mermaid">flowchart TD
+    accTitle: Unified HAL and zero-copy UMA tensor access invariants
+    accDescr: Connects the root Budget ledger and trim handler to Payload Mapped tensors backed by MappedBuffer and Timeline synchronization, allowing safe host read and write leases while failing closed on direct host_data access.
     subgraph RootBudget[&#34;Authoritative Root Ledger (ojas_core::Budget)&#34;]
         Ledger[&#34;live_bytes / peak_bytes / cap_bytes&#34;]
         Trim[&#34;BudgetTrimHandler (freelist cache trimming)&#34;]
@@ -320,7 +328,7 @@
     Mapped --&gt; TimelineSync
     TimelineSync --&gt; ReadLease
     TimelineSync --&gt; WriteLease
-    Mapped --&gt; CPUReject</pre></figure>
+    Mapped --&gt; CPUReject</pre><figcaption id="diagram-4-title">Unified HAL and zero-copy UMA tensor access invariants</figcaption></figure>
 <h3 id="core-hal-traits-ojas-corehal">Core HAL Traits (<code>ojas_core::hal</code>) <a class="anchor" href="#core-hal-traits-ojas-corehal" aria-label="Link to this section">#</a></h3>
 <ol>
 <li><strong><code>MappedBuffer</code>:</strong> Extends <code>DeviceBuffer</code> for host-visible GPU memory (e.g. <code>StorageModeShared</code> on Apple Silicon). Exposes <code>host_ptr()</code>, <code>gpu_address()</code>, and safe fence-guarded lease accessors (<code>host_read()</code>, <code>host_write()</code>).
@@ -344,11 +352,13 @@
 <hr>
 <h2 id="device-tensors--readback-tracking">Device Tensors &amp; Readback Tracking <a class="anchor" href="#device-tensors--readback-tracking" aria-label="Link to this section">#</a></h2>
 <p><code>Tensor::from_device</code> encapsulates device-resident memory handles managed by GPU backends (<code>MetalBackend</code>, <code>WgpuBackend</code>).</p>
-<figure class="diagram"><pre class="mermaid">flowchart LR
+<figure class="diagram" aria-labelledby="diagram-5-title"><pre class="mermaid">flowchart LR
+    accTitle: Device tensor upload, download, and readback audit flow
+    accDescr: Traces explicit tensor upload from host memory to a device buffer and explicit to_host download back to host memory, which increments the Budget device_readbacks audit counter.
     HostMem[&#34;Host Tensor (HostData)&#34;] --&gt;|&#34;Backend::upload()&#34;| DeviceMem[&#34;Device Tensor (DeviceBuffer)&#34;]
     DeviceMem --&gt;|&#34;Tensor::to_host()&#34;| HostCopy[&#34;Host Tensor Copy (HostData)&#34;]
     DeviceMem -.-&gt;|&#34;Budget::device_readbacks counter increments&#34;| Counter[&#34;Readback Audit Counter&#34;]
-    HostCopy --&gt; Counter</pre></figure>
+    HostCopy --&gt; Counter</pre><figcaption id="diagram-5-title">Device tensor upload, download, and readback audit flow</figcaption></figure>
 <aside class="alert alert-caution"><p class="alert-title">Caution</p><p>Host accessors such as <code>.f32_slice()</code>, <code>.f32_slice_mut()</code>, or <code>.to_f32_vec()</code> <strong>refuse device tensors</strong> rather than triggering an implicit, unmetered readback across PCIe / unified memory buses. Callers must explicitly call <code>.to_host(budget)</code>, which increments the counted readback metric.</p>
 </aside>
 <hr>

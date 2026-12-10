@@ -8,6 +8,8 @@
 
 ```mermaid
 flowchart TD
+    accTitle: ojas-data ingestion, sampling, and batching pipeline
+    accDescr: Connects on-disk FineWeb token binaries, headerless windows, and MNIST or CIFAR-10 image sets through token validation, deterministic CounterRng, BPE mapping, and batch samplers to produce u32 token and f32 image training batches.
     subgraph Storage["On-Disk Dataset Sources"]
         FineWeb["FineWeb Binary Files (.bin)\n- 256-byte header with magic\n- Stream of u16 or u32 token IDs"]
         RawWindows["Headerless Token Windows (u16 or u32)"]
@@ -59,6 +61,8 @@ as `u32`. Pre-computed 256-entry `Normalization` tables apply channel-wise
 
 ```mermaid
 flowchart LR
+    accTitle: Deterministic counter-based SplitMix64 RNG data flow
+    accDescr: Feeds an explicit u64 seed and u64 counter state into SplitMix64 bit mixing to produce a deterministic stream of uniform floats and token indices.
     subgraph RNGState["RNG State Invariants"]
         Seed["seed: u64"]
         Counter["counter state: u64 (SplitMix64 state)"]

@@ -6,6 +6,8 @@ Wall time of one forward, backward, and AdamW step. The graph is the regression 
 
 ```mermaid
 flowchart TD
+    accTitle: CPU versus PyTorch regression benchmark graph
+    accDescr: Follows the benchmarked training step from input activations through RMSNorm, linear projection, half-split RoPE, causal SDPA, mean cross-entropy loss, backward adjoint pass, and an AdamW optimizer update.
     subgraph BenchmarkGraph["Regression Benchmark Graph (torch_ref.rs)"]
         In["Input x [B, T, D]"] --> Norm["RMSNorm (eps = 1e-6)"]
         Norm --> Lin["Linear Projection (y = x @ W.T)"]
@@ -69,6 +71,8 @@ The larger shape has no frozen tensor file. The Rust run checked that its loss w
 
 ```mermaid
 flowchart LR
+    accTitle: Larger-step CPU latency optimization progression
+    accDescr: Tracks step latency dropping across six optimization stages from an initial 8.67 ms through linear kernel, attention backward, blocked linear, attention forward, and RMSNorm and RoPE tiling down to 0.455 ms.
     subgraph StepEvolution["Larger Step Latency Evolution (B=2, T=32, d=64)"]
         V0["Initial: 8.67 ms"] --> V1["Linear Kernel: 2.93 ms"]
         V1 --> V2["Attention Bwd: 1.70 ms"]
@@ -107,6 +111,8 @@ After applying contiguous register tiling, slice-based RMSNorm/RoPE, and zero-co
 
 ```mermaid
 flowchart TD
+    accTitle: Final optimized CPU larger-step latency breakdown
+    accDescr: Breaks down final optimized step time by operator, showing linear backward at 129.2 microseconds, linear forward at 79.1, RMSNorm, RoPE, and view at 55.6, cross-entropy at 48.8, attention backward at 47.6, AdamW at 45.4, and attention forward at 27.6.
     subgraph Breakdown["Larger Step Latency Breakdown (Final Optimizations)"]
         LinBwd["Linear Backward: 129.2 µs"]
         LinFwd["Linear Forward: 79.1 µs"]

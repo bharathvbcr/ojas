@@ -14,6 +14,8 @@ A caller chooses a backend by constructing it in Rust (`CpuBackend`, `MetalBacke
 
 ```mermaid
 flowchart TD
+    accTitle: Explicit device selection and failure paths in LoadModel
+    accDescr: Branches on opts.Device in Go LoadModel to open single-thread, parallel, or auto CPU sessions, or to probe Metal or wgpu hardware and either start a device-resident session or return an explicit error with no silent CPU fallback.
     LoadOn["Go LoadModel(ctx, path, LoadOptions)"] --> Kind{"opts.Device"}
 
     Kind -->|DeviceCPU| CPU["CpuBackend (1 thread)"]
@@ -43,6 +45,8 @@ Device tensors: `Tensor::from_device` wraps a backend buffer, `to_host` copies i
 
 ```mermaid
 flowchart LR
+    accTitle: Host and GPU memory residency and readback audit lifecycle
+    accDescr: Shows explicit tensor movement from Host RAM to GPU memory via Backend upload and counted transfers back to Host RAM via Tensor to_host, which triggers the Budget device_readbacks audit counter.
     subgraph HostRAM["Host RAM"]
         HostTen["Host Tensor (typed Vec: f32, u32 or u16)"]
         Audit["Budget::device_readbacks Audit Counter"]
@@ -87,6 +91,8 @@ In addition to in-tree backends, ojas coordinates execution with dedicated, out-
 
 ```mermaid
 flowchart TD
+    accTitle: ojas modular extensions architecture for Metal and sparse computing
+    accDescr: Connects the universal ojas training framework to the tessl Metal 4 runtime through the ojas-metal adapter for zero-copy UMA and kernels, and optionally to the sparsl extension for deterministic sparse computing.
     Ojas["ojas (Universal Training Framework)"]
     
     subgraph MetalExtension["Apple Silicon Extension"]
@@ -121,6 +127,8 @@ See [`modular-extensions.md`](modular-extensions.md) for full contracts and desi
 
 ```mermaid
 flowchart LR
+    accTitle: Adopted and rejected external framework decisions
+    accDescr: Contrasts adopted dependencies wgpu, pollster, hip-runtime-sys, and tessl against rejected alternatives Burn, Candle, CubeCL, and Go GPU modules.
     subgraph Adopted["Adopted Frameworks"]
         WGPU["wgpu (30.0.1)\nPortable compute launcher"]
         Pollster["pollster (1.0.1)\nBlocks async adapter acquisition"]

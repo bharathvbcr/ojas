@@ -142,7 +142,7 @@ func run(check bool) error {
 		sources[p] = gen
 		files[p] = []byte(gen)
 	}
-	unresolved, ragged := 0, 0
+	unresolved, ragged, unlabeledDiagrams := 0, 0, 0
 	for _, d := range docs {
 		text, ok := sources[d.Src]
 		if !ok {
@@ -164,12 +164,16 @@ func run(check bool) error {
 		d.Desc = r.desc
 		unresolved += r.unresolved
 		ragged += r.ragged
+		unlabeledDiagrams += r.unlabeledDiagrams
 	}
 	if ragged > 0 {
 		return fmt.Errorf("%d table rows have a different number of cells than their header; escape a | inside a cell as \\| or write it another way", ragged)
 	}
 	if unresolved > 0 {
 		return fmt.Errorf("%d links in the markdown point at nothing; fix the source", unresolved)
+	}
+	if unlabeledDiagrams > 0 {
+		return fmt.Errorf("%d mermaid diagrams are missing accTitle or accDescr directives; add both to every mermaid block", unlabeledDiagrams)
 	}
 	for i, d := range docs {
 		var prev, next *doc
@@ -505,6 +509,11 @@ type renderer struct {
 	// an unescaped | in a cell splits it, and the renderer would otherwise
 	// drop the cells past the header's width without a word.
 	ragged int
+	// diagrams counts mermaid blocks in the current document (1-based for IDs
+	// and error messages); unlabeledDiagrams counts those missing accTitle or
+	// accDescr directives.
+	diagrams          int
+	unlabeledDiagrams int
 }
 
 var (
@@ -611,7 +620,7 @@ func (r *renderer) blocks(lines []string) string {
 				i++
 			}
 			i++
-			out.WriteString(codeBlock(lang, strings.Join(code, "\n")))
+			out.WriteString(r.codeBlock(lang, strings.Join(code, "\n")))
 			continue
 		}
 		if m := reHeading.FindStringSubmatch(l); m != nil {
@@ -836,11 +845,86 @@ func (r *renderer) table(rows []string) string {
 	return b.String()
 }
 
-func codeBlock(lang, code string) string {
+// parseMermaidA11y extracts Mermaid's accTitle and accDescr directives from a
+// diagram source block. It supports both single-line `accDescr: ...` and
+// multi-line `accDescr { ... }` forms.
+func parseMermaidA11y(code string) (title, descr string) {
+	lines := strings.Split(code, "\n")
+	for i := 0; i < len(lines); i++ {
+		trimmed := strings.TrimSpace(lines[i])
+		if rest, ok := strings.CutPrefix(trimmed, "accTitle:"); ok {
+			if t := strings.TrimSpace(rest); t != "" {
+				title = t
+			}
+			continue
+		}
+		if rest, ok := strings.CutPrefix(trimmed, "accDescr:"); ok {
+			if d := strings.TrimSpace(rest); d != "" {
+				descr = d
+			}
+			continue
+		}
+		if rest, ok := strings.CutPrefix(trimmed, "accDescr"); ok {
+			rest = strings.TrimSpace(rest)
+			if body, ok := strings.CutPrefix(rest, "{"); ok {
+				if before, _, closed := strings.Cut(body, "}"); closed {
+					if d := strings.TrimSpace(before); d != "" {
+						descr = d
+					}
+					continue
+				}
+				var parts []string
+				if t := strings.TrimSpace(body); t != "" {
+					parts = append(parts, t)
+				}
+				for j := i + 1; j < len(lines); j++ {
+					if before, _, closed := strings.Cut(lines[j], "}"); closed {
+						if t := strings.TrimSpace(before); t != "" {
+							parts = append(parts, t)
+						}
+						if d := strings.TrimSpace(strings.Join(parts, " ")); d != "" {
+							descr = d
+						}
+						i = j
+						break
+					}
+					if t := strings.TrimSpace(lines[j]); t != "" {
+						parts = append(parts, t)
+					}
+				}
+			}
+		}
+	}
+	return title, descr
+}
+
+func (r *renderer) codeBlock(lang, code string) string {
 	esc := html.EscapeString(code)
 	if lang == "mermaid" {
+		r.diagrams++
+		title, descr := parseMermaidA11y(code)
+		if title == "" || descr == "" {
+			var missing []string
+			if title == "" {
+				missing = append(missing, "accTitle")
+			}
+			if descr == "" {
+				missing = append(missing, "accDescr")
+			}
+			src := ""
+			if r.doc != nil {
+				src = r.doc.Src
+			}
+			fmt.Fprintf(os.Stderr, "sitegen: %s mermaid diagram #%d is missing %s\n", src, r.diagrams, strings.Join(missing, " and "))
+			r.unlabeledDiagrams++
+		}
 		// reference.js loads Mermaid from cdnjs and replaces this element with the
 		// drawn SVG; if the script cannot load, the source stays readable.
+		if title != "" {
+			capID := fmt.Sprintf("diagram-%d-title", r.diagrams)
+			return fmt.Sprintf("<figure class=\"diagram\" aria-labelledby=\"%s\"><pre class=\"mermaid\">%s</pre><figcaption id=\"%s\">%s</figcaption></figure>\n",
+				capID, esc, capID, html.EscapeString(title))
+		}
 		return "<figure class=\"diagram\"><pre class=\"mermaid\">" + esc + "</pre></figure>\n"
 	}
 	label := ""

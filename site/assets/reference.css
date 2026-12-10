@@ -65,6 +65,7 @@
 .prose-ojas figure.diagram pre { margin: 0; padding: 1rem; font: 400 .75rem/1.6 "Fira Code", monospace; color: #94a3b8; white-space: pre; }
 .prose-ojas figure.diagram pre.mermaid[data-processed] { text-align: center; color: inherit; }
 .prose-ojas figure.diagram svg { max-width: none; height: auto; margin: 0 auto; }
+.prose-ojas figure.diagram figcaption { padding: .5rem 1rem; border-top: 1px solid rgba(255,255,255,.06); font-size: .75rem; color: #94a3b8; text-align: center; }
 .prose-ojas .table-wrap { overflow-x: auto; margin: 1rem 0; border: 1px solid rgba(255,255,255,.1); border-radius: .75rem; }
 .prose-ojas table { width: 100%; border-collapse: collapse; font-size: .82rem; }
 .prose-ojas th { text-align: left; font-weight: 600; color: #fff; background: rgba(255,255,255,.04); white-space: nowrap; }

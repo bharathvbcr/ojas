@@ -10,6 +10,8 @@ The computing ecosystem is structured into three specialized, cleanly separated 
 
 ```mermaid
 flowchart TD
+    accTitle: System topology of ojas with tessl and sparsl extensions
+    accDescr: Shows the central ojas workspace crates feeding into the dedicated tessl Metal 4 extension via ojas-metal mapped buffers and kernel dispatch, and connecting optionally to the sparsl sparse computing extension.
     subgraph UniversalCore["Central Universal Framework: ojas"]
         Core["ojas-core (Tensor, DType, Budget, OjasError, HAL Traits)"]
         Tape["ojas-autograd (Dynamic Tape, Var, f64 Gradcheck)"]
