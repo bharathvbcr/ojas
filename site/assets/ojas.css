@@ -9,7 +9,6 @@
     body {
       background-color: #08080a;
       color: #e2e2ec;
-      overflow-x: clip;
     }
 
     .skip-link {
@@ -148,4 +147,16 @@
       color: #fda4af;
       border-left: 2px solid #f43f5e;
       margin-left: -1px;
+    }
+
+    /* Shared 320px reflow rules (WCAG 2.2 SC 1.4.10, C31/C33). */
+    .font-mono {
+      overflow-wrap: anywhere;
+    }
+    pre .font-mono,
+    pre.font-mono {
+      overflow-wrap: normal;
+    }
+    li.flex > span:not(.shrink-0) {
+      min-width: 0;
     }
