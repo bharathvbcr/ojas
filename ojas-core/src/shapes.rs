@@ -105,6 +105,24 @@ const SOFTMAX_FORWARD: &str = "softmax_forward";
 const SOFTMAX_BACKWARD: &str = "softmax_backward";
 const CE_FORWARD: &str = "cross_entropy_mean_forward";
 const CE_BACKWARD: &str = "cross_entropy_mean_backward";
+const SUB_FORWARD: &str = "sub_forward";
+const SUB_BACKWARD: &str = "sub_backward";
+const DIV_FORWARD: &str = "div_forward";
+const DIV_BACKWARD: &str = "div_backward";
+const POW_FORWARD: &str = "pow_forward";
+const POW_BACKWARD: &str = "pow_backward";
+const SQRT_FORWARD: &str = "sqrt_forward";
+const SQRT_BACKWARD: &str = "sqrt_backward";
+const EXP_FORWARD: &str = "exp_forward";
+const EXP_BACKWARD: &str = "exp_backward";
+const LOG_FORWARD: &str = "log_forward";
+const LOG_BACKWARD: &str = "log_backward";
+const DROPOUT_FORWARD: &str = "dropout_forward";
+const DROPOUT_BACKWARD: &str = "dropout_backward";
+const MSE_LOSS_FORWARD: &str = "mse_loss_forward";
+const MSE_LOSS_BACKWARD: &str = "mse_loss_backward";
+const HUBER_LOSS_FORWARD: &str = "huber_loss_forward";
+const HUBER_LOSS_BACKWARD: &str = "huber_loss_backward";
 const CLIP: &str = "clip_grad_norm";
 const ADAMW: &str = "adamw_step";
 const MUON: &str = "muon_ns5_step";
@@ -2340,6 +2358,167 @@ pub fn scale_forward_dims(input: &Tensor, scale: f32) -> Result<usize, OjasError
     let n = f32_operand(SCALE_FORWARD, input)?;
     if !scale.is_finite() {
         return Err(OjasError::NonFinite { op: SCALE_FORWARD });
+    }
+    Ok(n)
+}
+
+/// [`crate::BackendFloat::sub_forward`]: `a` and `b` of one shape, `F32`.
+pub fn sub_forward_dims(a: &Tensor, b: &Tensor) -> Result<usize, OjasError> {
+    same_shape(SUB_FORWARD, &[a, b])
+}
+
+/// [`crate::BackendFloat::sub_backward`]: `grad_output` `F32` of any non-empty shape.
+pub fn sub_backward_dims(grad_output: &Tensor) -> Result<usize, OjasError> {
+    f32_operand(SUB_BACKWARD, grad_output)
+}
+
+/// [`crate::BackendFloat::div_forward`]: `a` and `b` of one shape, `F32`.
+pub fn div_forward_dims(a: &Tensor, b: &Tensor) -> Result<usize, OjasError> {
+    same_shape(DIV_FORWARD, &[a, b])
+}
+
+/// [`crate::BackendFloat::div_backward`]: `b`, then `grad_output`, shaped like `a`, all `F32`.
+pub fn div_backward_dims(a: &Tensor, b: &Tensor, grad_output: &Tensor) -> Result<usize, OjasError> {
+    same_shape(DIV_BACKWARD, &[a, b, grad_output])
+}
+
+/// [`crate::BackendFloat::pow_forward`]: `input` `F32` and a finite `exponent`.
+pub fn pow_forward_dims(input: &Tensor, exponent: f32) -> Result<usize, OjasError> {
+    let n = f32_operand(POW_FORWARD, input)?;
+    if !exponent.is_finite() {
+        return Err(OjasError::NonFinite { op: POW_FORWARD });
+    }
+    Ok(n)
+}
+
+/// [`crate::BackendFloat::pow_backward`]: `input` and `grad_output` of one shape, `F32`,
+/// and a finite `exponent`.
+pub fn pow_backward_dims(
+    input: &Tensor,
+    grad_output: &Tensor,
+    exponent: f32,
+) -> Result<usize, OjasError> {
+    let n = same_shape(POW_BACKWARD, &[input, grad_output])?;
+    if !exponent.is_finite() {
+        return Err(OjasError::NonFinite { op: POW_BACKWARD });
+    }
+    Ok(n)
+}
+
+/// [`crate::BackendFloat::sqrt_forward`]: `input` `F32`.
+pub fn sqrt_forward_dims(input: &Tensor) -> Result<usize, OjasError> {
+    f32_operand(SQRT_FORWARD, input)
+}
+
+/// [`crate::BackendFloat::sqrt_backward`]: `input` and `grad_output` of one shape, `F32`.
+pub fn sqrt_backward_dims(input: &Tensor, grad_output: &Tensor) -> Result<usize, OjasError> {
+    same_shape(SQRT_BACKWARD, &[input, grad_output])
+}
+
+/// [`crate::BackendFloat::exp_forward`]: `input` `F32`.
+pub fn exp_forward_dims(input: &Tensor) -> Result<usize, OjasError> {
+    f32_operand(EXP_FORWARD, input)
+}
+
+/// [`crate::BackendFloat::exp_backward`]: `input` and `grad_output` of one shape, `F32`.
+pub fn exp_backward_dims(input: &Tensor, grad_output: &Tensor) -> Result<usize, OjasError> {
+    same_shape(EXP_BACKWARD, &[input, grad_output])
+}
+
+/// [`crate::BackendFloat::log_forward`]: `input` `F32`.
+pub fn log_forward_dims(input: &Tensor) -> Result<usize, OjasError> {
+    f32_operand(LOG_FORWARD, input)
+}
+
+/// [`crate::BackendFloat::log_backward`]: `input` and `grad_output` of one shape, `F32`.
+pub fn log_backward_dims(input: &Tensor, grad_output: &Tensor) -> Result<usize, OjasError> {
+    same_shape(LOG_BACKWARD, &[input, grad_output])
+}
+
+/// [`crate::BackendFloat::dropout_forward`]: `input` `F32` and drop probability `p` in `[0, 1)`.
+pub fn dropout_forward_dims(input: &Tensor, p: f32) -> Result<usize, OjasError> {
+    let n = f32_operand(DROPOUT_FORWARD, input)?;
+    if !p.is_finite() {
+        return Err(OjasError::NonFinite {
+            op: DROPOUT_FORWARD,
+        });
+    }
+    if !(0.0..1.0).contains(&p) {
+        return Err(OjasError::OutOfRange {
+            op: DROPOUT_FORWARD,
+            detail: format!("dropout probability {p} must be in [0, 1)"),
+        });
+    }
+    Ok(n)
+}
+
+/// [`crate::BackendFloat::dropout_backward`]: `grad_output` `F32` and drop probability `p` in `[0, 1)`.
+pub fn dropout_backward_dims(grad_output: &Tensor, p: f32) -> Result<usize, OjasError> {
+    let n = f32_operand(DROPOUT_BACKWARD, grad_output)?;
+    if !p.is_finite() {
+        return Err(OjasError::NonFinite {
+            op: DROPOUT_BACKWARD,
+        });
+    }
+    if !(0.0..1.0).contains(&p) {
+        return Err(OjasError::OutOfRange {
+            op: DROPOUT_BACKWARD,
+            detail: format!("dropout probability {p} must be in [0, 1)"),
+        });
+    }
+    Ok(n)
+}
+
+/// [`crate::BackendModule::mse_loss_forward`]: `pred` and `target` of one non-empty shape, `F32`.
+pub fn mse_loss_forward_dims(pred: &Tensor, target: &Tensor) -> Result<usize, OjasError> {
+    same_shape(MSE_LOSS_FORWARD, &[pred, target])
+}
+
+/// [`crate::BackendModule::mse_loss_backward`]: `pred` and `target` of one non-empty shape, `F32`.
+pub fn mse_loss_backward_dims(pred: &Tensor, target: &Tensor) -> Result<usize, OjasError> {
+    same_shape(MSE_LOSS_BACKWARD, &[pred, target])
+}
+
+/// [`crate::BackendModule::huber_loss_forward`]: `pred` and `target` of one non-empty shape, `F32`,
+/// and `delta > 0`.
+pub fn huber_loss_forward_dims(
+    pred: &Tensor,
+    target: &Tensor,
+    delta: f32,
+) -> Result<usize, OjasError> {
+    let n = same_shape(HUBER_LOSS_FORWARD, &[pred, target])?;
+    if !delta.is_finite() {
+        return Err(OjasError::NonFinite {
+            op: HUBER_LOSS_FORWARD,
+        });
+    }
+    if delta <= 0.0 {
+        return Err(OjasError::OutOfRange {
+            op: HUBER_LOSS_FORWARD,
+            detail: format!("huber delta {delta} must be > 0"),
+        });
+    }
+    Ok(n)
+}
+
+/// [`crate::BackendModule::huber_loss_backward`]: `pred` and `target` of one non-empty shape, `F32`,
+/// and `delta > 0`.
+pub fn huber_loss_backward_dims(
+    pred: &Tensor,
+    target: &Tensor,
+    delta: f32,
+) -> Result<usize, OjasError> {
+    let n = same_shape(HUBER_LOSS_BACKWARD, &[pred, target])?;
+    if !delta.is_finite() {
+        return Err(OjasError::NonFinite {
+            op: HUBER_LOSS_BACKWARD,
+        });
+    }
+    if delta <= 0.0 {
+        return Err(OjasError::OutOfRange {
+            op: HUBER_LOSS_BACKWARD,
+            detail: format!("huber delta {delta} must be > 0"),
+        });
     }
     Ok(n)
 }

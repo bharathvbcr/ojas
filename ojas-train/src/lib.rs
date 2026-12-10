@@ -1,21 +1,28 @@
-//! Training loop, schedules and recipes over ojas.
+//! Training loop, schedules, optimizer, and Tape model adapter over ojas.
 //!
-//! **Here now:** [`sha256`], re-exported from `ojas_io::sha256` (its home, so
-//! the checkpoint loader can hash a base file): a hand-rolled FIPS 180-4
-//! SHA-256, streaming and one-shot, for artifact and checkpoint digests. ojas
-//! has no `sha2` dependency, so this is the one implementation in the
-//! workspace.
+//! - [`adapter`]: [`ParamRegistry`], [`ModelStep`], and [`TapeModelAdapter`]
+//!   for training arbitrary custom models over generic tensor batches with
+//!   automatic gradient accumulation, [`ojas_autograd::Tape::clear`], device
+//!   AdamW, and safetensors checkpointing.
+//! - [`optim`]: reusable device-resident all-or-nothing [`optim::DeviceAdamW`].
+//! - [`lappi`]: Lappi's `qd-train` modules (`step`, `trainer`, `schedule`,
+//!   `recipe`, `adamw`, `mock`, `run_control`, `pyjson`), with generalized
+//!   [`train`] / [`train_epochs`] entry points alongside the legacy
+//!   [`lappi::trainer::train`] sequence loop.
+//! - [`sha256`]: re-exported from `ojas_io::sha256`.
 //!
-//! **Moved in (phase A):** Lappi's `qd-train` modules `step`, `trainer`,
-//! `schedule`, `recipe`, `adamw`, `mock`, `run_control` and `pyjson`, imported
-//! with their history under [`lappi`]. JSON goes through `ojas_io::json` and
-//! digests through `ojas_io::sha256`.
-//!
-//! This crate depends on `ojas-core` and `ojas-io` only. It does not depend on
-//! `ojas-qwen35` or tessl, and it builds on every platform.
+//! This crate does not depend on `ojas-qwen35` or `tessl`, and builds on every
+//! platform.
 
 #![forbid(unsafe_code)]
 
+pub mod adapter;
 pub mod lappi;
+pub mod optim;
 
+pub use adapter::{ModelStep, ParamRegistry, TapeModelAdapter};
+pub use lappi::trainer::{
+    parameters_digest_batch as parameters_digest, train_batches as train,
+    train_batches_epochs as train_epochs,
+};
 pub use ojas_io::sha256;

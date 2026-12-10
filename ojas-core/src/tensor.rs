@@ -558,6 +558,95 @@ impl Tensor {
         Ok(tensor)
     }
 
+    /// One-filled contiguous allocation. `byte_offset` is 0.
+    ///
+    /// Charges `budget` before allocating and refuses with
+    /// [`OjasError::CapacityExceeded`] on overflow.
+    pub fn ones(shape: &[usize], dtype: DType, budget: &Budget) -> Result<Self, OjasError> {
+        const OP: &str = "Tensor::ones";
+        let mut tensor = Self::zeros(shape, dtype, budget)?;
+        match tensor.host_data_mut(OP)? {
+            HostData::F32(v) => v.fill(1.0),
+            HostData::Half(v) => {
+                let one_bits = match dtype {
+                    DType::Bf16 => 0x3f80u16,
+                    DType::F16 => 0x3c00u16,
+                    _ => return Err(storage_mismatch(OP, dtype)),
+                };
+                v.fill(one_bits);
+            }
+            HostData::U32(v) => v.fill(1),
+        }
+        Ok(tensor)
+    }
+
+    /// Deterministic uniform `[0.0, 1.0)` contiguous `F32` allocation driven by
+    /// SplitMix64 from `seed`.
+    ///
+    /// Charges `budget` before allocating and refuses with
+    /// [`OjasError::CapacityExceeded`] on overflow.
+    pub fn rand_seeded(shape: &[usize], seed: u64, budget: &Budget) -> Result<Self, OjasError> {
+        const OP: &str = "Tensor::rand_seeded";
+        let mut tensor = Self::zeros(shape, DType::F32, budget)?;
+        let mut state = seed;
+        let next_u64 = |s: &mut u64| -> u64 {
+            *s = s.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = *s;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+        const INV_2_24: f32 = 1.0 / ((1u32 << 24) as f32);
+        match tensor.host_data_mut(OP)? {
+            HostData::F32(v) => {
+                for x in v.iter_mut() {
+                    let bits24 = (next_u64(&mut state) >> 40) as u32;
+                    *x = (bits24 as f32) * INV_2_24;
+                }
+            }
+            _ => return Err(storage_mismatch(OP, DType::F32)),
+        }
+        Ok(tensor)
+    }
+
+    /// Deterministic standard normal `N(0, 1)` contiguous `F32` allocation
+    /// driven by SplitMix64 and Box-Muller in `f64` from `seed`.
+    ///
+    /// Charges `budget` before allocating and refuses with
+    /// [`OjasError::CapacityExceeded`] on overflow.
+    pub fn randn_seeded(shape: &[usize], seed: u64, budget: &Budget) -> Result<Self, OjasError> {
+        const OP: &str = "Tensor::randn_seeded";
+        let mut tensor = Self::zeros(shape, DType::F32, budget)?;
+        let mut state = seed;
+        let next_u64 = |s: &mut u64| -> u64 {
+            *s = s.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = *s;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^ (z >> 31)
+        };
+        const INV_2_53: f64 = 1.0 / ((1u64 << 53) as f64);
+        match tensor.host_data_mut(OP)? {
+            HostData::F32(v) => {
+                let mut i = 0usize;
+                while i < v.len() {
+                    // Open interval (0, 1) so ln(u1) is always finite.
+                    let u1 = (((next_u64(&mut state) >> 11) as f64) + 0.5) * INV_2_53;
+                    let u2 = ((next_u64(&mut state) >> 11) as f64) * INV_2_53;
+                    let r = (-2.0 * u1.ln()).sqrt();
+                    let theta = std::f64::consts::TAU * u2;
+                    v[i] = (r * theta.cos()) as f32;
+                    if i + 1 < v.len() {
+                        v[i + 1] = (r * theta.sin()) as f32;
+                    }
+                    i += 2;
+                }
+            }
+            _ => return Err(storage_mismatch(OP, DType::F32)),
+        }
+        Ok(tensor)
+    }
+
     /// The contiguous `F32` window, borrowed. Refusals, in order: dtype,
     /// placement, layout, window bounds.
     pub fn f32_slice(&self) -> Result<&[f32], OjasError> {

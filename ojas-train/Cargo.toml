@@ -11,8 +11,12 @@ publish.workspace = true
 description = "Training loop, schedules and recipes over ojas. Shell: SHA-256 for artifact digests."
 
 [dependencies]
+ojas-autograd = { path = "../ojas-autograd" }
 ojas-core = { path = "../ojas-core" }
 ojas-io = { path = "../ojas-io" }
+
+[dev-dependencies]
+ojas-cpu = { path = "../ojas-cpu" }
 
 # The moved Lappi oracle tests live in tests/lappi/ (subdirectories are not
 # auto-discovered); each declares `mod common;`, which resolves beside it.
