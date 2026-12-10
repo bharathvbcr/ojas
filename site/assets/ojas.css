@@ -9,7 +9,20 @@
     body {
       background-color: #08080a;
       color: #e2e2ec;
-      overflow-x: clip;
+    }
+
+    /* WCAG 2.2 SC 1.4.10 Reflow (C33): wrap long inline monospace tokens outside <pre>
+       and allow flex list text children to shrink below min-content width. */
+    code,
+    .font-mono:not(pre) {
+      overflow-wrap: anywhere;
+    }
+    pre code,
+    pre .font-mono {
+      overflow-wrap: normal;
+    }
+    li.flex > :not(.shrink-0) {
+      min-width: 0;
     }
 
     .skip-link {
@@ -83,6 +96,14 @@
       backdrop-filter: blur(20px);
       -webkit-backdrop-filter: blur(20px);
       border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    }
+
+    /* WCAG 2.2 SC 1.4.10 Reflow (C34): un-fix sticky header on narrow/short viewports
+       so a wrapped header does not obscure reading space at 400% zoom. */
+    @media (max-width: 639px) and (max-height: 600px), (max-height: 480px) {
+      header.glass-nav {
+        position: static;
+      }
     }
 
     .text-gradient-red {

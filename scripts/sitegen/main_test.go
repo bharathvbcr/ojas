@@ -637,3 +637,20 @@ func TestUnmarkedCountsSkipsSpansAndNonCounts(t *testing.T) {
 		t.Fatalf("got %q, want %q", got, want)
 	}
 }
+
+func TestTopBarWrapsForReflow(t *testing.T) {
+	got := topBar()
+	for _, want := range []string{
+		"min-h-16",
+		"flex-wrap",
+		`aria-label="Site"`,
+		`aria-current="page"`,
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("topBar() missing %q:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, " h-16 ") {
+		t.Errorf("topBar() still uses fixed h-16:\n%s", got)
+	}
+}
