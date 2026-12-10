@@ -31,6 +31,26 @@
       outline-offset: 2px;
     }
 
+    input:focus-visible,
+    textarea:focus-visible,
+    select:focus-visible,
+    button:focus-visible,
+    a:focus-visible,
+    summary:focus-visible,
+    [tabindex]:focus-visible {
+      outline: 2px solid #ffe4e6;
+      outline-offset: 2px;
+    }
+
+    .cmd-item {
+      border-left: 3px solid transparent;
+    }
+    .cmd-item[aria-selected="true"] {
+      background-color: rgba(76, 22, 34, 0.75);
+      border-left-color: #f43f5e;
+      color: #ffffff;
+    }
+
     [data-doc-spy][aria-current="true"] {
       color: #fda4af;
       border-left: 2px solid #f43f5e;

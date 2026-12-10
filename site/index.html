@@ -506,7 +506,7 @@
               A shape from a checkpoint header or an API request is untrusted input. An unchecked multiply can wrap a huge shape to a tiny buffer, and the first write lands outside it. ojas computes element and byte counts with <span class="font-mono">checked_mul</span>, and release builds keep <span class="font-mono text-brand-300">overflow-checks = true</span>.
             </p>
             <label for="cShape" class="block text-xs font-mono text-slate-400 mb-2">f32 tensor shape (comma separated)</label>
-            <input id="cShape" type="text" value="65536, 65536, 65536, 65536" spellcheck="false" class="w-full px-3 py-2.5 rounded-xl bg-black/60 border border-white/10 font-mono text-sm text-white focus:outline-none focus:border-brand-500/60">
+            <input id="cShape" type="text" value="65536, 65536, 65536, 65536" spellcheck="false" class="w-full px-3 py-2.5 rounded-xl bg-black/60 border border-white/10 font-mono text-sm text-white focus:border-brand-500/60">
             <div class="flex flex-wrap gap-2 mt-3" id="cPresets">
               <button type="button" data-shape="2, 32, 64" class="px-2.5 py-1 rounded-lg text-[11px] font-mono bg-white/5 hover:bg-white/10 border border-white/10 text-slate-300">2, 32, 64</button>
               <button type="button" data-shape="65536, 65536, 65536, 65536" class="px-2.5 py-1 rounded-lg text-[11px] font-mono bg-white/5 hover:bg-white/10 border border-white/10 text-slate-300">2¹⁶ × 4</button>
@@ -1486,10 +1486,15 @@ cd go &amp;&amp; PKG_CONFIG_PATH="$PWD" go test -a -tags gusset_pkgconfig -count
       <div class="relative max-w-xl w-full glass-card rounded-2xl border border-white/20 shadow-2xl p-4">
         <div class="flex items-center gap-3 pb-3 border-b border-white/10">
           <label for="cmdInput" id="cmdLabel" class="sr-only">Search ojas</label>
-          <input type="text" id="cmdInput" placeholder="Search labs, the guide, or the roadmap" class="w-full bg-transparent text-white placeholder-slate-500 text-sm focus:outline-none">
-          <button type="button" onclick="closeCmdModal()" class="text-[10px] font-mono px-2 py-1 rounded bg-white/10 text-slate-400 hover:text-white" aria-label="Close search">ESC</button>
+          <input type="text" id="cmdInput" role="combobox" aria-autocomplete="list" aria-controls="cmdResults" aria-expanded="false" placeholder="Search labs, the guide, or the roadmap" class="w-full bg-transparent text-white placeholder-slate-500 text-sm rounded-lg px-2.5 py-1.5">
+          <button type="button" onclick="closeCmdModal()" class="text-[10px] font-mono px-2 py-1 rounded bg-white/10 text-slate-300 hover:text-white shrink-0" aria-label="Close search">ESC</button>
         </div>
-        <div class="mt-3 max-h-64 overflow-y-auto space-y-1 font-mono text-xs" id="cmdResults"></div>
+        <div class="mt-3 max-h-64 overflow-y-auto space-y-1 font-mono text-xs" id="cmdResults" role="listbox" aria-label="Search results"></div>
+        <div id="cmdEmpty" class="hidden p-6 text-center text-slate-400 text-xs"></div>
+        <div class="mt-3 pt-2.5 border-t border-white/10 flex items-center justify-between gap-3 font-mono text-[11px] text-slate-400">
+          <span id="cmdStatus" role="status" aria-live="polite" aria-atomic="true"></span>
+          <span class="hidden sm:inline">↑↓ Navigate · Enter Open · Esc Close</span>
+        </div>
       </div>
     </div>
   </div>
