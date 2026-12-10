@@ -3480,6 +3480,8 @@ impl BackendModule for WgpuBackend {
 
         let pb = exclusive(op, param)?;
         let mb = exclusive(op, momentum)?;
+        // Nothing is recorded while an error or a fault is already pending.
+        self.refuse_if_pending()?;
         let bytes = (n as u64) * 4;
         let mut job = self.job(op);
         let gb = bind(op, &mut job, &gv)?;

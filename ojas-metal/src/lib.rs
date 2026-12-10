@@ -94,3 +94,40 @@ mod device {
 mod pool_ledger;
 #[cfg(all(target_os = "macos", feature = "metal"))]
 pub use pool_ledger::BudgetLedger;
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn adamw_metal_kernel_uses_local_elem_with_cpu_rounding_neg_zero_and_denom_delta_checks() {
+        let src = include_str!("../kernels/ojas_backend.metal");
+        let start = src
+            .find("static inline float ojas_adamw_elem(")
+            .expect("ojas_backend.metal must define local ojas_adamw_elem");
+        let end = src[start..]
+            .find("// ---------------------------------------------------- accumulate_grad ---")
+            .expect("accumulate_grad section follows AdamW")
+            + start;
+        let section = &src[start..end];
+        assert!(
+            !section.contains("qwen35_adamw_update("),
+            "ojas_adamw_check and ojas_adamw_apply must not call qwen35_adamw_update"
+        );
+        assert!(
+            section.contains("metal::precise::divide((-a.step_size) * m, denom)"),
+            "delta must multiply (-a.step_size) * m before dividing by denom"
+        );
+        assert!(
+            section.contains("if (a.decay_mul == 1.0f && delta == 0.0f)"),
+            "zero-delta step without decay must preserve -0.0"
+        );
+        assert!(
+            section.contains("isfinite(denom) && isfinite(delta)"),
+            "ojas_adamw_check must validate isfinite(denom) and isfinite(delta)"
+        );
+        assert_eq!(
+            section.matches("ojas_adamw_elem(").count(),
+            3,
+            "expected definition plus calls in ojas_adamw_check and ojas_adamw_apply"
+        );
+    }
+}
