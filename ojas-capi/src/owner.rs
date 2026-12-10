@@ -52,6 +52,20 @@ pub fn open_wgpu(
     )
 }
 
+/// Open a CUDA backend via the registered plugin provider charging `budget`,
+/// polling `check` as [`open_metal`] does. When no plugin is loaded, returns
+/// [`crate::load::CUDA_REFUSED`].
+pub fn open_cuda(
+    budget: Budget,
+    mut check: impl FnMut() -> Result<(), String>,
+) -> Result<crate::plugin::PluginBackend, String> {
+    check()?;
+    let Some(provider) = crate::plugin::cuda_provider() else {
+        return Err(crate::load::CUDA_REFUSED.to_string());
+    };
+    open_on_thread("cuda", move || provider.open(budget), check)
+}
+
 fn open_on_thread<T: Send + 'static>(
     device: &'static str,
     open: impl FnOnce() -> Result<T, String> + Send + 'static,

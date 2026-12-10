@@ -114,6 +114,7 @@ pub enum Engine {
     #[cfg(target_os = "macos")]
     Metal(Model<Gated<ojas_metal::MetalBackend>>),
     Wgpu(Model<Gated<Arc<ojas_wgpu::WgpuBackend>>>),
+    Cuda(Model<Gated<crate::plugin::PluginBackend>>),
 }
 
 /// Run `$body` with `$m` bound to the engine's `Model<_>`, whatever its
@@ -125,6 +126,7 @@ macro_rules! on_model {
             #[cfg(target_os = "macos")]
             $crate::model::Engine::Metal($m) => $body,
             $crate::model::Engine::Wgpu($m) => $body,
+            $crate::model::Engine::Cuda($m) => $body,
         }
     };
 }
@@ -165,6 +167,7 @@ pub enum Opened {
     #[cfg(target_os = "macos")]
     Metal(ojas_metal::MetalBackend),
     Wgpu(Arc<ojas_wgpu::WgpuBackend>),
+    Cuda(crate::plugin::PluginBackend),
 }
 
 /// The memory probe of a GPU session's device, for [`ResourcePlan::derive`].
@@ -175,6 +178,7 @@ pub enum DeviceProbe {
     #[cfg(target_os = "macos")]
     Metal(ojas_metal::MetalMemory),
     Wgpu(ojas_wgpu::WgpuMemory),
+    Cuda(crate::plugin::PluginMemory),
 }
 
 /// Forwards every reading to the backend's own probe.
@@ -184,6 +188,7 @@ macro_rules! on_probe {
             #[cfg(target_os = "macos")]
             DeviceProbe::Metal($p) => $body,
             DeviceProbe::Wgpu($p) => $body,
+            DeviceProbe::Cuda($p) => $body,
         }
     };
 }
@@ -216,6 +221,7 @@ pub fn device_probe(opened: &Opened) -> Result<Option<DeviceProbe>, String> {
             .map(|m| Some(DeviceProbe::Metal(m)))
             .map_err(|e| crate::ojas_error("metal", &e)),
         Opened::Wgpu(b) => Ok(Some(DeviceProbe::Wgpu(b.context().memory()))),
+        Opened::Cuda(b) => b.memory_probe().map(|m| Some(DeviceProbe::Cuda(m))),
     }
 }
 
@@ -270,7 +276,7 @@ pub fn open(
     // instead, and the unused one and its lease go.
     let (budget, planned_lease) = session::session_budget(planned)?;
     drop(lease);
-    Ok((rebudget(opened, budget), planned_lease, planned))
+    Ok((rebudget(opened, budget)?, planned_lease, planned))
 }
 
 /// How messages name a device: wgpu is `Device::Vulkan` in the plan.
@@ -285,15 +291,15 @@ pub fn device_label(device: Device) -> &'static str {
 }
 
 /// `opened` charging `budget` instead, on the same device.
-fn rebudget(opened: Opened, budget: Budget) -> Opened {
+fn rebudget(opened: Opened, budget: Budget) -> Result<Opened, String> {
     match opened {
-        Opened::Cpu(b) => Opened::Cpu(b),
+        Opened::Cpu(b) => Ok(Opened::Cpu(b)),
         #[cfg(target_os = "macos")]
-        Opened::Metal(b) => Opened::Metal(b.with_budget(budget)),
-        Opened::Wgpu(b) => Opened::Wgpu(Arc::new(ojas_wgpu::WgpuBackend::with_context(
-            b.context().clone(),
-            budget,
+        Opened::Metal(b) => Ok(Opened::Metal(b.with_budget(budget))),
+        Opened::Wgpu(b) => Ok(Opened::Wgpu(Arc::new(
+            ojas_wgpu::WgpuBackend::with_context(b.context().clone(), budget),
         ))),
+        Opened::Cuda(b) => b.rebudget(budget).map(Opened::Cuda),
     }
 }
 
@@ -329,6 +335,7 @@ fn open_on(
         DeviceKind::Wgpu => {
             crate::owner::open_wgpu(budget, check).map(|w| Opened::Wgpu(Arc::new(w)))
         }
+        DeviceKind::Cuda => crate::owner::open_cuda(budget, check).map(Opened::Cuda),
     }
 }
 
@@ -370,6 +377,12 @@ pub fn state_on(
             let backend = Gated::new(b, Arc::clone(&slot));
             let sync = backend.clone();
             let built = build.build(backend).map(Engine::Wgpu);
+            settle_build(&sync, built)
+        }
+        Opened::Cuda(b) => {
+            let backend = Gated::new(b, Arc::clone(&slot));
+            let sync = backend.clone();
+            let built = build.build(backend).map(Engine::Cuda);
             settle_build(&sync, built)
         }
     };

@@ -620,6 +620,7 @@ dependencies = [
  "gusset",
  "ojas-capi",
  "ojas-core",
+ "ojas-device",
 ]
 
 [[package]]

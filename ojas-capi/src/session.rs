@@ -172,6 +172,8 @@ pub enum DeviceKind {
     /// The session's own `WgpuBackend`, opened at load. Its non-finite fault
     /// word is per backend, so one session never reports another's fault.
     Wgpu,
+    /// A dynamically loaded CUDA backend plugin, opened at load.
+    Cuda,
 }
 
 #[derive(Clone)]

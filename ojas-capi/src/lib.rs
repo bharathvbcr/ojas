@@ -22,6 +22,7 @@ mod generate;
 mod load;
 mod model;
 mod owner;
+pub mod plugin;
 mod profile;
 mod session;
 mod tokenize;

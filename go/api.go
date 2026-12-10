@@ -71,6 +71,21 @@ func SetModelRoot(ctx context.Context, dir string) error {
 	return setRoot(dir)
 }
 
+// LoadBackendPlugin dynamically loads an external backend plugin library
+// (such as ojas-cuda) from an explicit filesystem path containing a path
+// separator and registers its vtable with the engine after validating its
+// ABI version. Bare library names are refused so the dynamic loader never
+// falls back to implicit search paths.
+func LoadBackendPlugin(ctx context.Context, path string) error {
+	if ctx == nil {
+		return errors.New("ojas: nil context")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return loadBackendPlugin(path)
+}
+
 // Device selectors for LoadOptions.Device.
 //
 // DeviceCPU and DeviceCPUParallel compute on the CPU. DeviceCPUParallel
@@ -93,9 +108,10 @@ func SetModelRoot(ctx context.Context, dir string) error {
 // call synchronizes before it returns, so it never comes from an earlier
 // call.
 //
-// DeviceCUDA is reserved and refused: LoadModel, NewModel and Resume return
-// an error naming CUDA and create nothing. The CUDA backend is the separate
-// ojas-cuda extension, which this engine does not link.
+// DeviceCUDA routes loads and probes to the CUDA backend plugin loaded via
+// LoadBackendPlugin. When no CUDA plugin has been loaded, LoadModel, NewModel,
+// Resume and DeviceProfile refuse the request with an error naming CUDA and
+// create nothing.
 const (
 	DeviceCPU         uint32 = deviceCPU
 	DeviceCPUParallel uint32 = deviceCPUParallel

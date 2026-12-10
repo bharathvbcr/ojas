@@ -6,6 +6,8 @@
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+pub mod plugin_abi;
+
 // Counting is installed so `gusset.Stats` and `AdviseMemoryLimit` can see Rust
 // heap bytes. It forwards each allocation to `System` and returns a null
 // pointer when that allocation fails. Infallible Rust allocations (`vec!`,
@@ -177,6 +179,69 @@ pub extern "C" fn ojas_engine_init() -> i32 {
             ojas_capi::set_last_error("Rust panic in ojas_engine_init");
             -2
         }
+    }
+}
+
+/// Explicitly loads a backend plugin shared library from a caller-supplied
+/// path, validates its ABI version and vtable, and registers it with the
+/// engine. Implicit library search paths are refused. On any failure, engine
+/// state is left unchanged and the error text is stored for
+/// [`ojas_take_last_error`].
+///
+/// # Safety
+/// `ptr` is readable for `len` bytes for the duration of this call, or
+/// `ptr` is null when `len` is 0. The bytes are copied before return.
+#[no_mangle]
+pub unsafe extern "C" fn ojas_load_backend_plugin(ptr: *const u8, len: usize) -> i32 {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let bytes = if ptr.is_null() {
+            if len == 0 {
+                &[][..]
+            } else {
+                ojas_capi::set_last_error("plugin path pointer is null");
+                return -1;
+            }
+        } else {
+            // SAFETY: the caller keeps `ptr` valid for `len` bytes until return.
+            unsafe { std::slice::from_raw_parts(ptr, len) }
+        };
+        let text = match std::str::from_utf8(bytes) {
+            Ok(text) => text,
+            Err(_) => {
+                ojas_capi::set_last_error("plugin path is not utf-8");
+                return -1;
+            }
+        };
+        match plugin_abi::load_backend_plugin(text) {
+            Ok(()) => {
+                ojas_capi::clear_last_error();
+                0
+            }
+            Err(err) => {
+                ojas_capi::set_last_error(err);
+                -1
+            }
+        }
+    }));
+    match result {
+        Ok(code) => code,
+        Err(_) => {
+            ojas_capi::set_last_error("Rust panic in ojas_load_backend_plugin");
+            -2
+        }
+    }
+}
+
+/// Unregisters any loaded backend plugin provider.
+#[no_mangle]
+pub extern "C" fn ojas_clear_backend_plugin() {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        ojas_capi::plugin::clear_cuda_provider();
+    }));
+    if result.is_err() {
+        ojas_capi::set_last_error("Rust panic in ojas_clear_backend_plugin");
+    } else {
+        ojas_capi::clear_last_error();
     }
 }
 
@@ -417,5 +482,292 @@ mod tests {
         for op in OPCODES {
             assert!(is_registered(op), "opcode {op} was lost by a second init");
         }
+    }
+
+    #[cfg(unix)]
+    fn build_mock_plugin_so(dir: &std::path::Path, name: &str, c_src: &str) -> std::path::PathBuf {
+        let src_path = dir.join(format!("{name}.c"));
+        let so_path = dir.join(format!("lib{name}.so"));
+        std::fs::write(&src_path, c_src).expect("write mock C source");
+        let status = std::process::Command::new("cc")
+            .args(["-shared", "-fPIC", "-O2", "-o"])
+            .arg(&so_path)
+            .arg(&src_path)
+            .status()
+            .expect("invoke cc to build mock plugin");
+        assert!(status.success(), "cc failed for {name}");
+        so_path
+    }
+
+    #[cfg(unix)]
+    fn mock_plugin_c(abi_version: u32, memory_bytes: u64) -> String {
+        format!(
+            r#"
+#include <stdint.h>
+#include <stddef.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct {{
+    uint8_t *ptr;
+    size_t cap;
+    size_t len;
+}} ErrBuf;
+
+typedef struct {{
+    void *ctx;
+    int32_t (*try_reserve)(void *ctx, uint64_t bytes, uint64_t *out_token);
+    void (*release)(void *ctx, uint64_t token);
+    uint64_t (*cap_bytes)(void *ctx);
+}} BudgetCb;
+
+typedef struct {{
+    uint8_t memory_known;
+    uint8_t resident_known;
+    uint8_t pool_cache_known;
+    uint8_t architecture;
+    uint32_t _pad;
+    uint64_t memory_bytes;
+    uint64_t resident_bytes;
+    uint64_t pool_cache_bytes;
+}} MemProbe;
+
+typedef struct {{
+    uint32_t dtype;
+    uint32_t rank;
+    size_t shape[8];
+    size_t byte_len;
+}} TensorDesc;
+
+typedef struct {{
+    uint32_t abi_version;
+    uint32_t struct_size;
+    uint32_t backend_kind;
+    uint32_t _reserved;
+    int32_t (*open)(uint64_t, const BudgetCb *, void **, ErrBuf *);
+    int32_t (*rebudget)(void *, uint64_t, const BudgetCb *, void **, ErrBuf *);
+    void (*close)(void *);
+    int32_t (*probe_memory)(void *, MemProbe *, ErrBuf *);
+    int32_t (*sync)(void *, ErrBuf *);
+    uint8_t (*bf16_operands)(void *);
+    int32_t (*tensor_upload)(void *, const TensorDesc *, const uint8_t *, size_t, void **, ErrBuf *);
+    int32_t (*tensor_read_bytes)(void *, void *, size_t, size_t, uint8_t *, ErrBuf *);
+    void (*tensor_free)(void *, void *);
+}} VtablePrefix;
+
+typedef struct {{
+    BudgetCb cb;
+    uint64_t ws_token;
+}} MockSession;
+
+typedef struct {{
+    size_t len;
+    uint8_t data[];
+}} MockTensor;
+
+static int32_t mock_open(uint64_t cap, const BudgetCb *cb, void **out, ErrBuf *err) {{
+    (void)cap;
+    (void)err;
+    MockSession *s = (MockSession *)calloc(1, sizeof(MockSession));
+    if (!s) return -1;
+    if (cb) {{
+        s->cb = *cb;
+        if (cb->try_reserve) {{
+            int32_t rc = cb->try_reserve(cb->ctx, 256, &s->ws_token);
+            if (rc != 0) {{
+                free(s);
+                return rc;
+            }}
+        }}
+    }}
+    *out = s;
+    return 0;
+}}
+
+static int32_t mock_rebudget(void *h, uint64_t cap, const BudgetCb *cb, void **out, ErrBuf *err) {{
+    (void)h;
+    return mock_open(cap, cb, out, err);
+}}
+
+static void mock_close(void *h) {{
+    MockSession *s = (MockSession *)h;
+    if (!s) return;
+    if (s->ws_token != 0 && s->cb.release) {{
+        s->cb.release(s->cb.ctx, s->ws_token);
+    }}
+    free(s);
+}}
+
+static int32_t mock_probe(void *h, MemProbe *out, ErrBuf *err) {{
+    (void)h;
+    (void)err;
+    out->memory_known = 1;
+    out->resident_known = 1;
+    out->pool_cache_known = 1;
+    out->architecture = 2; /* Discrete */
+    out->_pad = 0;
+    out->memory_bytes = {memory_bytes}ULL;
+    out->resident_bytes = 4096ULL;
+    out->pool_cache_bytes = 1024ULL;
+    return 0;
+}}
+
+static int32_t mock_sync(void *h, ErrBuf *err) {{
+    (void)h;
+    (void)err;
+    return 0;
+}}
+
+static uint8_t mock_bf16(void *h) {{
+    (void)h;
+    return 1;
+}}
+
+static int32_t mock_upload(void *h, const TensorDesc *desc, const uint8_t *ptr, size_t len, void **out, ErrBuf *err) {{
+    (void)h;
+    (void)desc;
+    (void)err;
+    MockTensor *t = (MockTensor *)malloc(sizeof(MockTensor) + len);
+    if (!t) return -1;
+    t->len = len;
+    if (len > 0 && ptr) memcpy(t->data, ptr, len);
+    *out = t;
+    return 0;
+}}
+
+static int32_t mock_read(void *h, void *tensor, size_t off, size_t len, uint8_t *dst, ErrBuf *err) {{
+    (void)h;
+    (void)err;
+    MockTensor *t = (MockTensor *)tensor;
+    if (!t || off + len > t->len) return -8;
+    if (len > 0) memcpy(dst, t->data + off, len);
+    return 0;
+}}
+
+static void mock_free(void *h, void *tensor) {{
+    (void)h;
+    free(tensor);
+}}
+
+int32_t ojas_backend_plugin_v1(VtablePrefix *out) {{
+    if (!out) return -13;
+    out->abi_version = {abi_version}U;
+    out->backend_kind = 5U;
+    out->open = mock_open;
+    out->rebudget = mock_rebudget;
+    out->close = mock_close;
+    out->probe_memory = mock_probe;
+    out->sync = mock_sync;
+    out->bf16_operands = mock_bf16;
+    out->tensor_upload = mock_upload;
+    out->tensor_read_bytes = mock_read;
+    out->tensor_free = mock_free;
+    return 0;
+}}
+"#
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn plugin_loader_validates_path_abi_and_bridges_budget_and_tensors() {
+        let _serial = serial();
+        ojas_clear_backend_plugin();
+
+        // 1. Bare library names (implicit search path) are refused.
+        let bare = b"libojas_cuda.so";
+        let rc = unsafe { ojas_load_backend_plugin(bare.as_ptr(), bare.len()) };
+        assert_eq!(rc, -1);
+        assert!(
+            ojas_capi::last_error().contains("directory separator"),
+            "unexpected error: {}",
+            ojas_capi::last_error()
+        );
+        assert!(!ojas_capi::plugin::has_cuda_provider());
+
+        // 2. Non-existent explicit path is refused.
+        let missing = b"/tmp/ojas_does_not_exist_plugin.so";
+        let rc = unsafe { ojas_load_backend_plugin(missing.as_ptr(), missing.len()) };
+        assert_eq!(rc, -1);
+        assert!(!ojas_capi::plugin::has_cuda_provider());
+
+        let tmp = std::env::temp_dir().join(format!("ojas_plugin_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // 3. Valid plugin loads and registers CUDA provider.
+        let good_so = build_mock_plugin_so(&tmp, "mock_good", &mock_plugin_c(1, 8 << 30));
+        let good_str = good_so.to_str().unwrap();
+        let rc = unsafe { ojas_load_backend_plugin(good_str.as_ptr(), good_str.len()) };
+        assert_eq!(
+            rc,
+            0,
+            "load good plugin failed: {}",
+            ojas_capi::last_error()
+        );
+        assert!(ojas_capi::plugin::has_cuda_provider());
+
+        // 4. ABI version mismatch fails cleanly and leaves existing provider intact.
+        let bad_so = build_mock_plugin_so(&tmp, "mock_bad_abi", &mock_plugin_c(99, 1 << 30));
+        let bad_str = bad_so.to_str().unwrap();
+        let rc = unsafe { ojas_load_backend_plugin(bad_str.as_ptr(), bad_str.len()) };
+        assert_eq!(rc, -1);
+        assert!(
+            ojas_capi::last_error().contains("ABI version mismatch"),
+            "unexpected error: {}",
+            ojas_capi::last_error()
+        );
+        assert!(ojas_capi::plugin::has_cuda_provider());
+
+        // 5. Open backend, check probe, upload/download, and host Budget charging.
+        let provider = ojas_capi::plugin::cuda_provider().expect("provider registered");
+        // Budget too small for the 256-byte workspace reservation in mock_open -> capacity error.
+        let tiny = ojas_core::Budget::new(128);
+        let err = provider.open(tiny).err().expect("tiny budget must fail");
+        assert!(
+            err.contains("E_CAPACITY"),
+            "expected E_CAPACITY, got: {err}"
+        );
+
+        // Sufficient budget succeeds, charges 256 bytes for workspace, and releases on drop.
+        let budget = ojas_core::Budget::new(4096);
+        {
+            let backend = provider.open(budget.clone()).expect("open mock cuda");
+            assert_eq!(budget.live_bytes().unwrap(), 256);
+
+            let probe = backend.memory_probe().expect("probe");
+            assert_eq!(
+                ojas_device::MemoryProbe::memory_bytes(&probe),
+                ojas_device::MemoryReport::Known(8 << 30)
+            );
+            assert_eq!(
+                ojas_device::MemoryProbe::resident_bytes(&probe),
+                ojas_device::MemoryReport::Known(4096)
+            );
+            assert_eq!(
+                ojas_device::MemoryProbe::pool_cache_bytes(&probe),
+                ojas_device::MemoryReport::Known(1024)
+            );
+            assert_eq!(
+                ojas_device::MemoryProbe::architecture(&probe),
+                ojas_device::MemoryArchitecture::Discrete
+            );
+
+            let host = ojas_core::Tensor::from_f32(&[1.0, 2.5, -3.0, 4.25], &[4], &budget)
+                .expect("host tensor");
+            let dev = ojas_core::BackendCore::upload(&backend, &host).expect("upload");
+            // 256 workspace + 16 host + 16 device
+            assert_eq!(budget.live_bytes().unwrap(), 256 + 16 + 16);
+            let back = ojas_core::BackendCore::download(&backend, &dev).expect("download");
+            assert_eq!(back.f32_slice().unwrap(), &[1.0, 2.5, -3.0, 4.25]);
+        }
+        assert_eq!(
+            budget.live_bytes().unwrap(),
+            0,
+            "all reservations released on drop"
+        );
+
+        ojas_clear_backend_plugin();
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

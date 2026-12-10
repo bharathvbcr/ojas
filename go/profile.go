@@ -87,8 +87,8 @@ type Profile struct {
 	// device and plans against what it reports, as a load on that device
 	// does. From SystemProfile they are all unknown.
 	//
-	// ProbeDevice is the device whose probe the plan used: DeviceMetal or
-	// DeviceWgpu.
+	// ProbeDevice is the device whose probe the plan used: DeviceMetal,
+	// DeviceWgpu or DeviceCUDA.
 	ProbeDevice Reading
 	// DeviceMemoryBytes is the memory the device says it may use: Metal's
 	// recommended working set. wgpu reports no device memory size, so on
@@ -140,10 +140,11 @@ const (
 	allProfileFields = 30
 	// flagBandwidth asks the engine to measure (or reuse) copy bandwidth.
 	flagBandwidth uint32 = 1
-	// flagDeviceMetal and flagDeviceWgpu ask the engine to open that device
-	// and plan against its probe.
+	// flagDeviceMetal, flagDeviceWgpu and flagDeviceCUDA ask the engine to
+	// open that device and plan against its probe.
 	flagDeviceMetal uint32 = 2
 	flagDeviceWgpu  uint32 = 4
+	flagDeviceCUDA  uint32 = 8
 	profileEntry           = 9
 )
 
@@ -175,11 +176,12 @@ func SystemProfile(ctx context.Context, budget uint64, measureBandwidth bool) (P
 
 // DeviceProfile is SystemProfile planned against a device's own memory
 // probe, as a load on that device plans its session budget: device is
-// DeviceMetal or DeviceWgpu. The engine opens the device on a short-lived
+// DeviceMetal, DeviceWgpu or DeviceCUDA (when a CUDA backend plugin has been
+// loaded via LoadBackendPlugin). The engine opens the device on a short-lived
 // thread (ctx cancels the wait), reads what it reports, and closes it; the
 // device fields say which probe was used and the room it reported. budget 0
 // asks for the host and device limits alone. A device that does not open
-// is its error ("metal:" or "wgpu:"), never a CPU profile.
+// is its error ("metal:", "wgpu:" or "cuda:"), never a CPU profile.
 func DeviceProfile(ctx context.Context, budget uint64, device uint32) (Profile, error) {
 	var flag uint32
 	switch device {
@@ -187,8 +189,10 @@ func DeviceProfile(ctx context.Context, budget uint64, device uint32) (Profile, 
 		flag = flagDeviceMetal
 	case DeviceWgpu:
 		flag = flagDeviceWgpu
+	case DeviceCUDA:
+		flag = flagDeviceCUDA
 	default:
-		return Profile{}, fmt.Errorf("device profile: device %d has no memory probe; use DeviceMetal or DeviceWgpu", device)
+		return Profile{}, fmt.Errorf("device profile: device %d has no memory probe; use DeviceMetal, DeviceWgpu or DeviceCUDA", device)
 	}
 	if budget == 0 {
 		budget = ^uint64(0)
@@ -261,7 +265,7 @@ func decodeProfile(out []byte) (Profile, error) {
 			return Profile{}, fmt.Errorf("system profile: field %d is a flag, got %d", i, r[i].Value)
 		}
 	}
-	if p := r[20]; p.Known && p.Value != uint64(DeviceMetal) && p.Value != uint64(DeviceWgpu) {
+	if p := r[20]; p.Known && p.Value != uint64(DeviceMetal) && p.Value != uint64(DeviceWgpu) && p.Value != uint64(DeviceCUDA) {
 		return Profile{}, fmt.Errorf("system profile: probe device %d", p.Value)
 	}
 	return Profile{

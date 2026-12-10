@@ -11,6 +11,10 @@ package ojas
 #cgo nocallback ojas_take_last_error
 #cgo noescape ojas_set_heap_ceiling
 #cgo nocallback ojas_set_heap_ceiling
+#cgo noescape ojas_load_backend_plugin
+#cgo nocallback ojas_load_backend_plugin
+#cgo noescape ojas_clear_backend_plugin
+#cgo nocallback ojas_clear_backend_plugin
 #include <stddef.h>
 #include <stdint.h>
 int ojas_engine_init(void);
@@ -18,6 +22,8 @@ void ojas_engine_reset(void);
 int ojas_set_model_root(const unsigned char *ptr, size_t len);
 size_t ojas_take_last_error(unsigned char *dst, size_t cap);
 uint64_t ojas_set_heap_ceiling(uint64_t bytes);
+int ojas_load_backend_plugin(const unsigned char *ptr, size_t len);
+void ojas_clear_backend_plugin(void);
 */
 import "C"
 
@@ -457,6 +463,25 @@ func setRoot(dir string) error {
 		return nil
 	}
 	return annotateEngineError(errors.New(lastCError()))
+}
+
+func loadBackendPlugin(path string) error {
+	b := []byte(path)
+	var rc C.int
+	if len(b) > 0 {
+		rc = C.ojas_load_backend_plugin((*C.uchar)(unsafe.Pointer(&b[0])), C.size_t(len(b)))
+	} else {
+		rc = C.ojas_load_backend_plugin(nil, 0)
+	}
+	runtime.KeepAlive(b)
+	if rc == 0 {
+		return nil
+	}
+	return annotateEngineError(errors.New(lastCError()))
+}
+
+func clearBackendPlugin() {
+	C.ojas_clear_backend_plugin()
 }
 
 func callEngine(ctx context.Context, opcode uint32, payload []byte) ([]byte, error) {
