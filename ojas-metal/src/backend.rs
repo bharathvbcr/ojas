@@ -130,13 +130,13 @@ use ojas_core::{
 };
 
 use crate::layout::{CONV1D_BWD_ROWS, CONV1D_WIDTHS, GATED_RMS_BWD_MAX_DIM, GATED_RMS_BWD_ROWS};
-use crate::link::Conv2dTensorOps;
 use crate::link::{
     cached_attn_origin, cached_attn_part, check_mem_cap, check_overlap_dispatches, copied_at,
     metal_err, norm_chunks, rms_w_chunks, Arg, AttnExtra, AttnGeom, BilinearGeom, Cmd, Conv1dGeom,
     ConvGeom, EmbedRows, EncAttnGeom, GdnArgs, GroupNormGeom, Lane, LceGeom, Link, ReadAs, Reply,
     Res, RmsSide, RopeMode, SdpaGeom, UploadCounts, WaitCounts, Waits, SQ_OUT_WORDS,
 };
+use crate::link::{Conv2dTensorOps, F32GemmMode};
 use crate::permute;
 
 mod attn_bwd;
@@ -284,7 +284,15 @@ impl MetalBackend {
         let waits = Arc::new(Waits::default());
         let (tx, device) = crate::device::spawn(Arc::clone(&waits), budget.clone())?;
         let conv_tops = Conv2dTensorOps::from_env()?;
-        let link = Arc::new(Link::new(tx, device, waits, budget.cap_bytes(), conv_tops));
+        let f32_gemm = F32GemmMode::from_env()?;
+        let link = Arc::new(Link::new(
+            tx,
+            device,
+            waits,
+            budget.cap_bytes(),
+            conv_tops,
+            f32_gemm,
+        ));
 
         // Wire automatic cache trim hook: when host or backend reservations hit
         // capacity, evict idle pool freelist buffers to reclaim headroom.
@@ -374,6 +382,27 @@ impl MetalBackend {
         self.link.conv2d_tensorops()
     }
 
+    /// Configure whether untagged `f32` GEMMs run on exact-f32 kernels
+    /// ([`F32GemmMode::Exact`], the default) or opt into tessl's 4-simdgroup
+    /// cooperative relaxed-f32 TensorOps kernels ([`F32GemmMode::Relaxed`]).
+    /// Applies to every handle on this device link. Requesting `Relaxed` under
+    /// `Numerics::Exact` or on a device without TensorOps refuses with
+    /// `OjasError::Unsupported`.
+    pub fn set_f32_gemm_mode(&self, mode: F32GemmMode) {
+        self.link.set_f32_gemm_mode(mode);
+    }
+
+    /// Builder form of [`Self::set_f32_gemm_mode`], returning a cloned handle.
+    pub fn with_f32_gemm_mode(&self, mode: F32GemmMode) -> Self {
+        self.link.set_f32_gemm_mode(mode);
+        self.clone()
+    }
+
+    /// Current untagged `f32` GEMM precision mode ([`Self::set_f32_gemm_mode`]).
+    pub fn f32_gemm_mode(&self) -> F32GemmMode {
+        self.link.f32_gemm_mode()
+    }
+
     /// Attention backward has no bf16-accumulation form that is correct: the
     /// kernels' P, dS and `rowsum(dO . O)` delta are bf16 there, so the
     /// score-gradient rows do not sum to zero. It refuses under the mode, under
@@ -402,15 +431,27 @@ impl MetalBackend {
         self.link.call_with(cmd, self.bf16_accumulation())
     }
 
-    fn lane_of(&self, a: &Tensor, b: &Tensor) -> Lane {
+    fn lane_of(&self, op: &'static str, a: &Tensor, b: &Tensor) -> Res<Lane> {
+        let f32_gemm = self.f32_gemm_mode();
         if self.numerics == Numerics::Exact {
-            return Lane::FixedOrder;
+            if f32_gemm == F32GemmMode::Relaxed {
+                return Err(OjasError::Unsupported {
+                    op,
+                    detail: "relaxed f32 GEMM is refused under Numerics::Exact; \
+                             use Numerics::Fast or set_f32_gemm_mode(F32GemmMode::Exact)"
+                        .to_string(),
+                });
+            }
+            return Ok(Lane::FixedOrder);
         }
-        if self.bf16_accumulation() {
-            Lane::Bf16Accum
-        } else {
-            self.link.lane(a.bf16_exact(), b.bf16_exact())
-        }
+        Lane::resolve_fast(
+            op,
+            self.bf16_accumulation(),
+            f32_gemm,
+            self.link.has_tensorops(),
+            a.bf16_exact(),
+            b.bf16_exact(),
+        )
     }
 
     pub fn device_name(&self) -> &str {
@@ -676,7 +717,7 @@ impl MetalBackend {
             };
             conv2d_fits(OP, &dims, route)?;
         }
-        let lane = self.lane_of(input, weight);
+        let lane = self.lane_of(OP, input, weight)?;
         let (input, weight) = (self.widened(input)?, self.widened(weight)?);
         let bias = bias.map(|b| self.widened(b)).transpose()?;
         let (x, w) = (self.f32(OP, &input)?, self.f32(OP, &weight)?);
@@ -3536,7 +3577,7 @@ impl BackendModule for MetalBackend {
         const OP: &str = "linear_forward";
         let dims = linear_forward_dims(input, weight)?;
         gemm_operands_fit(OP, dims.rows, dims.in_features, dims.out_features)?;
-        let lane = self.lane_of(input, weight);
+        let lane = self.lane_of(OP, input, weight)?;
         let (input, weight) = (self.widened(input)?, self.widened(weight)?);
         let x = self.f32(OP, &input)?;
         let w = self.f32(OP, &weight)?;
@@ -3570,8 +3611,8 @@ impl BackendModule for MetalBackend {
         const OP: &str = "linear_backward";
         let dims = linear_backward_dims(input, weight, grad_output)?;
         gemm_operands_fit(OP, dims.rows, dims.in_features, dims.out_features)?;
-        let gx_lane = self.lane_of(grad_output, weight);
-        let gw_lane = self.lane_of(grad_output, input);
+        let gx_lane = self.lane_of(OP, grad_output, weight)?;
+        let gw_lane = self.lane_of(OP, grad_output, input)?;
         let input = self.widened(input)?;
         let weight = self.widened(weight)?;
         let grad_output = self.widened(grad_output)?;
@@ -3617,7 +3658,7 @@ impl BackendModule for MetalBackend {
         const OP: &str = "linear_backward_input";
         let dims = linear_backward_dims(input, weight, grad_output)?;
         gemm_operands_fit(OP, dims.rows, dims.in_features, dims.out_features)?;
-        let lane = self.lane_of(grad_output, weight);
+        let lane = self.lane_of(OP, grad_output, weight)?;
         let input = self.widened(input)?;
         let weight = self.widened(weight)?;
         let grad_output = self.widened(grad_output)?;
@@ -3654,7 +3695,7 @@ impl BackendModule for MetalBackend {
         const OP: &str = "linear_backward_weight";
         let dims = linear_backward_weight_dims(input, weight, grad_output)?;
         gemm_operands_fit(OP, dims.rows, dims.in_features, dims.out_features)?;
-        let lane = self.lane_of(grad_output, input);
+        let lane = self.lane_of(OP, grad_output, input)?;
         // `weight` is not bound: only its shape and dtype were checked above.
         let input = self.widened(input)?;
         let grad_output = self.widened(grad_output)?;
@@ -4655,12 +4696,13 @@ impl BackendModule for MetalBackend {
     }
 
     /// Fused `x @ W^T + bias` for a `[out]` bias: on
-    /// `matmul2d_tensorops_nt_bf16_f32_bias` when running on TensorOps under
-    /// Bf16 lane, on `ojas_gemm_bf16_accum` when running with bf16
-    /// accumulation, and on the exact-f32 GEMM plus an in-place bias pass
-    /// (`ojas_bias_rows`, bit for bit the composed ops) under the f32 lane.
-    /// Any other bias shape runs `linear_forward` then
-    /// `broadcast_add_forward`.
+    /// `matmul2d_tensorops_nt_bf16_f32_bias` under the Bf16 lane,
+    /// `matmul2d_tensorops_nt_f32_relaxed_bias` under the RelaxedF32 lane,
+    /// `matmul2d_tensorops_nt_f32_exact_bias` (`gemm_nt_f32_bias`) under the
+    /// ExactF32 lane on TensorOps devices, `ojas_gemm_bf16_accum` under bf16
+    /// accumulation, and the GEMM plus `ojas_bias_rows` under `FixedOrder` or
+    /// non-TensorOps `ExactF32`. Any other bias shape runs `linear_forward`
+    /// then `broadcast_add_forward`.
     fn linear_bias_forward(
         &self,
         input: &Tensor,
@@ -4670,7 +4712,7 @@ impl BackendModule for MetalBackend {
         const OP: &str = "linear_bias_forward";
         let dims = linear_bias_forward_dims(input, weight, bias)?;
         gemm_operands_fit(OP, dims.rows, dims.in_features, dims.out_features)?;
-        let lane = self.lane_of(input, weight);
+        let lane = self.lane_of(OP, input, weight)?;
         if (lane != Lane::Bf16 || self.link.has_tensorops()) && bias.shape() == [dims.out_features]
         {
             let (input, weight) = (self.widened(input)?, self.widened(weight)?);

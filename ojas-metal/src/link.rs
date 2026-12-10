@@ -339,9 +339,14 @@ pub(crate) enum ReadAs {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Lane {
     /// tessl `GemmOperands::ExactF32`: f32 operands, exact products, the
-    /// 1-simdgroup tile. Fast untagged f32 uses this. It is not the
+    /// 1-simdgroup tile. Fast untagged f32 uses this by default. It is not the
     /// ascending-k contract.
     ExactF32,
+    /// tessl `GemmOperands::RelaxedF32`: f32 operands, relaxed-precision
+    /// (`RELAXED=true`) 4-simdgroup cooperative TensorOps kernels. Selected
+    /// only when the caller explicitly opts in via [`F32GemmMode::Relaxed`]
+    /// under `Numerics::Fast` on a TensorOps device.
+    RelaxedF32,
     /// [`Numerics::Exact`](ojas_core::Numerics::Exact) linear products:
     /// tessl `gemm_fixed_order_*`, one output per thread, ascending k.
     /// Not TensorOps, and not stolen by the bf16-accumulation flag.
@@ -371,13 +376,44 @@ impl Lane {
     }
 
     /// f32 values' worth of the bf16 copies tessl makes, for the call, of
-    /// f32 operands of `a` and `b` elements: none on [`Lane::ExactF32`] or
-    /// [`Lane::Bf16Accum`]. `None` on overflow.
+    /// f32 operands of `a` and `b` elements: none on [`Lane::ExactF32`],
+    /// [`Lane::RelaxedF32`], or [`Lane::Bf16Accum`]. `None` on overflow.
     pub(crate) fn copies(self, a: usize, b: usize) -> Option<usize> {
         match self {
-            Self::ExactF32 | Self::Bf16Accum | Self::FixedOrder => Some(0),
+            Self::ExactF32 | Self::RelaxedF32 | Self::Bf16Accum | Self::FixedOrder => Some(0),
             Self::Bf16 => a.div_ceil(2).checked_add(b.div_ceil(2)),
         }
+    }
+
+    /// Resolve a `Numerics::Fast` GEMM lane. Refuses `F32GemmMode::Relaxed`
+    /// with [`OjasError::Unsupported`] on a device without TensorOps (never
+    /// falls back silently).
+    pub(crate) fn resolve_fast(
+        op: &'static str,
+        bf16_accum: bool,
+        f32_gemm: F32GemmMode,
+        tensorops: bool,
+        a_bf16_exact: bool,
+        b_bf16_exact: bool,
+    ) -> Res<Self> {
+        if bf16_accum {
+            return Ok(Self::Bf16Accum);
+        }
+        if a_bf16_exact && b_bf16_exact {
+            return Ok(Self::of(tensorops, true, true));
+        }
+        if f32_gemm == F32GemmMode::Relaxed {
+            if !tensorops {
+                return Err(OjasError::Unsupported {
+                    op,
+                    detail: "relaxed f32 GEMM requires TensorOps, which this device lacks; \
+                             use set_f32_gemm_mode(F32GemmMode::Exact)"
+                        .to_string(),
+                });
+            }
+            return Ok(Self::RelaxedF32);
+        }
+        Ok(Self::ExactF32)
     }
 }
 
@@ -727,6 +763,53 @@ impl Conv2dTensorOps {
             Ok(other) => Err(OjasError::OutOfRange {
                 op: "OJAS_METAL_CONV2D_TENSOROPS",
                 detail: format!("{other:?} is not off, f32 or f16"),
+            }),
+        }
+    }
+}
+
+/// Precision mode for untagged `f32` GEMMs on [`MetalBackend`](crate::MetalBackend).
+///
+/// `Exact` (the default) routes untagged `f32` linears through tessl's exact-f32
+/// kernels (`GemmOperands::ExactF32`). `Relaxed` explicitly opts into tessl's
+/// 4-simdgroup cooperative relaxed-f32 TensorOps kernels
+/// (`GemmOperands::RelaxedF32`, reduced-precision f32 products with f32
+/// accumulation) without toggling global `GpuRuntime::set_relaxed_precision`.
+/// Requesting `Relaxed` under `Numerics::Exact` or on a device without
+/// TensorOps returns `OjasError::Unsupported` with zero silent fallback.
+///
+/// `Exact` when a backend opens, unless `OJAS_METAL_F32_GEMM` is `relaxed`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum F32GemmMode {
+    Exact,
+    Relaxed,
+}
+
+impl F32GemmMode {
+    const fn bits(self) -> u8 {
+        match self {
+            Self::Exact => 0,
+            Self::Relaxed => 1,
+        }
+    }
+
+    const fn from_bits(b: u8) -> Self {
+        match b {
+            1 => Self::Relaxed,
+            _ => Self::Exact,
+        }
+    }
+
+    /// `OJAS_METAL_F32_GEMM`: unset or `exact` is `Exact`; `relaxed` is
+    /// `Relaxed`; any other value is refused so a typo cannot silently run the
+    /// wrong precision.
+    pub(crate) fn from_env() -> Res<Self> {
+        match std::env::var("OJAS_METAL_F32_GEMM").as_deref() {
+            Err(_) | Ok("") | Ok("exact") => Ok(Self::Exact),
+            Ok("relaxed") => Ok(Self::Relaxed),
+            Ok(other) => Err(OjasError::OutOfRange {
+                op: "OJAS_METAL_F32_GEMM",
+                detail: format!("{other:?} is not exact or relaxed"),
             }),
         }
     }
@@ -1818,6 +1901,7 @@ pub(crate) struct Link {
     budget_cap: u64,
     bf16_accum: AtomicBool,
     conv_tops: AtomicU8,
+    f32_gemm: AtomicU8,
 }
 
 /// Whether `bytes` may be the memory cap of a device opened with a budget of
@@ -1893,6 +1977,7 @@ impl Link {
         waits: Arc<Waits>,
         budget_cap: u64,
         conv_tops: Conv2dTensorOps,
+        f32_gemm: F32GemmMode,
     ) -> Self {
         Self {
             tx,
@@ -1901,6 +1986,7 @@ impl Link {
             budget_cap,
             bf16_accum: AtomicBool::new(false),
             conv_tops: AtomicU8::new(conv_tops.bits()),
+            f32_gemm: AtomicU8::new(f32_gemm.bits()),
         }
     }
 
@@ -1910,6 +1996,14 @@ impl Link {
 
     pub(crate) fn conv2d_tensorops(&self) -> Conv2dTensorOps {
         Conv2dTensorOps::from_bits(self.conv_tops.load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn set_f32_gemm_mode(&self, mode: F32GemmMode) {
+        self.f32_gemm.store(mode.bits(), Ordering::Relaxed);
+    }
+
+    pub(crate) fn f32_gemm_mode(&self) -> F32GemmMode {
+        F32GemmMode::from_bits(self.f32_gemm.load(Ordering::Relaxed))
     }
 
     pub(crate) fn set_bf16_accumulation(&self, on: bool) {
@@ -2184,5 +2278,98 @@ pub(crate) fn device_lost(detail: impl Into<String>) -> OjasError {
     OjasError::DeviceLost {
         backend: BackendId::Metal,
         detail: detail.into(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_fast_defaults_to_exact_f32_and_opts_into_relaxed() {
+        assert_eq!(
+            Lane::resolve_fast(
+                "linear_forward",
+                false,
+                F32GemmMode::Exact,
+                true,
+                false,
+                false
+            )
+            .unwrap(),
+            Lane::ExactF32
+        );
+        assert_eq!(
+            Lane::resolve_fast(
+                "linear_forward",
+                false,
+                F32GemmMode::Relaxed,
+                true,
+                false,
+                false
+            )
+            .unwrap(),
+            Lane::RelaxedF32
+        );
+        // Autocast bf16-exact operands stay on Lane::Bf16 on TensorOps devices.
+        assert_eq!(
+            Lane::resolve_fast(
+                "linear_forward",
+                false,
+                F32GemmMode::Relaxed,
+                true,
+                true,
+                true
+            )
+            .unwrap(),
+            Lane::Bf16
+        );
+        // True bf16 accumulation takes precedence over f32 GEMM mode.
+        assert_eq!(
+            Lane::resolve_fast(
+                "linear_forward",
+                true,
+                F32GemmMode::Relaxed,
+                true,
+                false,
+                false
+            )
+            .unwrap(),
+            Lane::Bf16Accum
+        );
+        // Lane::RelaxedF32 needs zero bf16 operand copies.
+        assert_eq!(Lane::RelaxedF32.copies(1024, 2048), Some(0));
+    }
+
+    #[test]
+    fn resolve_fast_refuses_relaxed_f32_without_tensorops() {
+        let err = Lane::resolve_fast(
+            "linear_forward",
+            false,
+            F32GemmMode::Relaxed,
+            false,
+            false,
+            false,
+        )
+        .unwrap_err();
+        match err {
+            OjasError::Unsupported { op, detail } => {
+                assert_eq!(op, "linear_forward");
+                assert!(detail.contains("TensorOps"), "{detail}");
+            }
+            other => panic!("expected Unsupported, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn f32_gemm_mode_round_trips_bits() {
+        assert_eq!(
+            F32GemmMode::from_bits(F32GemmMode::Exact.bits()),
+            F32GemmMode::Exact
+        );
+        assert_eq!(
+            F32GemmMode::from_bits(F32GemmMode::Relaxed.bits()),
+            F32GemmMode::Relaxed
+        );
     }
 }

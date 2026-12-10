@@ -137,7 +137,15 @@ fn linear_forward_and_backward_accumulate_in_bf16() {
 
     // Multi-row, multi-col bit-exactness against host bf16 GEMM on random data,
     // with F32 operands, Bf16 operands, Autocast(Bf16), and unaligned views.
-    for &(rows, kin, nout) in &[(3usize, 17usize, 5usize), (19, 64, 37)] {
+    for &(rows, kin, nout) in &[
+        (1usize, 1usize, 1usize),
+        (3, 17, 5),
+        (15, 17, 33),
+        (16, 16, 16),
+        (17, 15, 31),
+        (19, 64, 37),
+        (33, 65, 19),
+    ] {
         let xd = values(rows * kin, 101, 1.0);
         let wd = values(nout * kin, 102, 1.0);
         let bd = values(nout, 103, 0.5);

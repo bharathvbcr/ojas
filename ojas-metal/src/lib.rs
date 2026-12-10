@@ -39,7 +39,7 @@ mod memory;
 mod permute;
 
 pub use backend::{MetalBackend, MetalBuffer, METAL_TOPK_MAX_K};
-pub use link::{Conv2dTensorOps, UploadCounts, WaitCounts};
+pub use link::{Conv2dTensorOps, F32GemmMode, UploadCounts, WaitCounts};
 pub use memory::MetalMemory;
 
 #[cfg(all(target_os = "macos", feature = "metal"))]

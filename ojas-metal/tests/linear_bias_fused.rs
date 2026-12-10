@@ -40,12 +40,13 @@ fn case(m: &MetalBackend, x_shape: &[usize], out: usize, seed: u64) {
     let (fused0, bcast0) = (m.kernel_dispatches(FUSED), m.kernel_dispatches(BCAST));
     let got = ok("fused", m.linear_bias_forward(&x, &w, &b));
     ok("sync", m.sync());
+    let want_bias_rows = u64::from(!m.has_tensorops());
     assert_eq!(
         (
             m.kernel_dispatches(FUSED) - fused0,
             m.kernel_dispatches(BCAST) - bcast0
         ),
-        (1, 0),
+        (want_bias_rows, 0),
         "{x_shape:?} x [{out},{kin}]: ({FUSED}, {BCAST}) dispatches"
     );
     let product = ok("linear", m.linear_forward(&x, &w));
@@ -71,7 +72,7 @@ fn fused_f32_linear_bias_reads_an_unaligned_input_view() {
     let m = metal();
     let x = offset_view(&m, &rand(&[33, 24], 11, 1.0), 3, 12);
     let w = up(&m, &rand(&[40, 24], 13, 0.1));
-    let b = up(&m, &rand(&[40], 14, 1.0));
+    let b = offset_view(&m, &rand(&[40], 14, 1.0), 1, 5);
     let got = ok("fused", m.linear_bias_forward(&x, &w, &b));
     let want = ok(
         "bcast",
