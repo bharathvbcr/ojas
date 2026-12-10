@@ -92,6 +92,7 @@ const OUTSIDE_THE_SAM_SET: &[&str] = &[
     "sigmoid_forward",
     "silu_backward",
     "silu_forward",
+    "snapshot_async",
     "sync",
     "to_bf16",
     "to_f32",

@@ -24,6 +24,7 @@ mod limits;
 mod quant;
 mod rope;
 mod shapes;
+mod snapshot;
 mod source;
 mod spatial;
 mod tanh_exact;
@@ -112,6 +113,9 @@ pub use shapes::{
     GdnDims, GroupNormDims, KvDims, LinearCeDims, LinearDims, MuonDims, PartialRopeDims,
     ReduceDims, RmsDims, RopeDims, RopeLayout, SdpaDims, SeqMeanDims, SliceDims,
     MAX_BROADCAST_RANK, MAX_PERMUTE_RANK,
+};
+pub use snapshot::{
+    snapshot_by_download, validate_snapshot_tensors, HostSnapshot, ReadySnapshot, SnapshotHandle,
 };
 pub use source::{
     fill_f32, fill_half, source_dims, upload_by_staging, upload_from, upload_from_in_place,

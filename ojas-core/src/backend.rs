@@ -9,6 +9,7 @@ use crate::batch_norm::BatchNormOut;
 use crate::budget::Budget;
 use crate::dtype::DType;
 use crate::lend::{HostFold, Lent};
+use crate::snapshot::SnapshotHandle;
 use crate::source::{HostSource, Sourced};
 use crate::spatial::{Conv2dParams, ConvGrad, ConvTranspose2dParams};
 use crate::tensor::Tensor;
@@ -999,6 +1000,20 @@ pub trait BackendCore {
     /// strided view is refused on every route.
     fn lend_host(&self, tensors: &[&Tensor], fold: Box<dyn HostFold>) -> Result<Lent, OjasError> {
         crate::lend::lend_by_download(self, tensors, fold)
+    }
+
+    /// Begin an asynchronous host snapshot of contiguous `F32` tensors.
+    ///
+    /// A backend with a dedicated device-to-host copy stream (such as CUDA)
+    /// overrides this to enqueue non-blocking DMA transfers into RAII-managed
+    /// pinned staging memory and return immediately so the compute stream can
+    /// proceed with the next forward/backward pass.
+    ///
+    /// The default is [`crate::snapshot_by_download`]: a synchronous fallback
+    /// that validates contiguity and `F32` dtype and downloads each tensor via
+    /// [`BackendCore::download`].
+    fn snapshot_async(&self, tensors: &[&Tensor]) -> Result<SnapshotHandle, OjasError> {
+        crate::snapshot::snapshot_by_download(self, tensors)
     }
 
     /// A new tensor of `shape` and `dtype` on this backend, its values
@@ -2962,6 +2977,7 @@ macro_rules! with_backend_methods {
             op fn upload(&self, tensor: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn download(&self, tensor: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn lend_host(&self, tensors: &[&$crate::Tensor], fold: Box<dyn $crate::HostFold>) -> Result<$crate::Lent, $crate::OjasError>;
+            op fn snapshot_async(&self, tensors: &[&$crate::Tensor]) -> Result<$crate::SnapshotHandle, $crate::OjasError>;
             op fn upload_from(&self, shape: &[usize], dtype: $crate::DType, source: Box<dyn $crate::HostSource>) -> Result<$crate::Sourced, $crate::OjasError>;
             op fn permute(&self, input: &$crate::Tensor, dims: &[usize]) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn embedding_forward(&self, table: &$crate::Tensor, token_ids: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
@@ -3125,6 +3141,7 @@ macro_rules! emit_in_group {
     (core, upload, $($then:tt)*) => { $($then)* };
     (core, download, $($then:tt)*) => { $($then)* };
     (core, lend_host, $($then:tt)*) => { $($then)* };
+    (core, snapshot_async, $($then:tt)*) => { $($then)* };
     (core, upload_from, $($then:tt)*) => { $($then)* };
     (core, sync, $($then:tt)*) => { $($then)* };
     (core, bf16_operands, $($then:tt)*) => { $($then)* };
@@ -4146,6 +4163,7 @@ pub(crate) mod tests {
             op(backend.upload(&t)),
             op(backend.download(&t)),
             op(backend.lend_host(&[&t], Box::new(NoFold)).map(drop)),
+            op(backend.snapshot_async(&[&t]).map(drop)),
             op(backend
                 .upload_from(&[1], DType::F32, Box::new(NoSource))
                 .map(drop)),
@@ -4284,6 +4302,7 @@ pub(crate) mod tests {
             "upload",
             "download",
             "lend_host",
+            "snapshot_async",
             "upload_from",
             "permute",
             "embedding_forward",
@@ -4445,6 +4464,7 @@ pub(crate) mod tests {
                     "upload",
                     "download",
                     "lend_host",
+                    "snapshot_async",
                     "upload_from",
                     "sync",
                     "bf16_operands",

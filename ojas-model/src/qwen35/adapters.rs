@@ -53,11 +53,11 @@
 use std::cell::RefCell;
 use std::fmt;
 use std::fs::{File, OpenOptions};
-use std::io::BufWriter;
+use std::io::{BufWriter, Write};
 use std::path::Path;
 
 use ojas_core::{Budget, OjasError, Tensor};
-use ojas_io::sha256::open_sha256_hex;
+use ojas_io::sha256::{open_sha256_hex, to_hex as sha256_to_hex, Sha256};
 use ojas_io::{
     recover_replaced_dir, replace_dir_with_if, AffineLoadError, IoError, SafeTensors,
     SafeTensorsWriter, StDtype, TensorSpec,
@@ -750,11 +750,64 @@ struct Staged<'a> {
     values: &'a [f32],
 }
 
+/// Buffer capacity for streaming safetensors writes in adapter checkpoints.
+const ADAPTER_WRITE_BUF_BYTES: usize = 256 * 1024;
+
+/// Streaming `Write` adapter that computes a SHA-256 digest of every byte
+/// written to the underlying writer in a single pass with no disk re-read.
+struct Sha256Writer<W> {
+    inner: W,
+    hasher: Sha256,
+}
+
+impl<W> Sha256Writer<W> {
+    fn new(inner: W) -> Self {
+        Self {
+            inner,
+            hasher: Sha256::new(),
+        }
+    }
+
+    fn finish_hex(mut self) -> Result<String, std::io::Error>
+    where
+        W: Write,
+    {
+        self.inner.flush()?;
+        Ok(sha256_to_hex(&self.hasher.finalize()))
+    }
+}
+
+impl<W: Write> Write for Sha256Writer<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.hasher.update(&buf[..n]);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// SHA-256 hex digests of the two files written by
+/// [`write_adapter_checkpoint_with_digests`], computed in a single streaming
+/// pass while writing without re-reading from disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AdapterCheckpointDigests {
+    pub adapters_sha256: String,
+    pub moments_sha256: String,
+}
+
+struct WrittenFile {
+    fnv1a_hex: String,
+    sha256_hex: String,
+}
+
 fn write_file(
     path: &Path,
     mut tensors: Vec<Staged<'_>>,
     metadata: &mut Vec<(String, String)>,
-) -> Result<String, IoError> {
+) -> Result<WrittenFile, IoError> {
     tensors.sort_by(|a, b| a.name.cmp(&b.name));
     let hash = format!(
         "{:016x}",
@@ -782,7 +835,8 @@ fn write_file(
         .create_new(true)
         .open(path)
         .map_err(|e| IoError::new(format!("{what}: {e}")))?;
-    let mut writer = SafeTensorsWriter::new(BufWriter::new(file), &specs, &meta)
+    let buffered = BufWriter::with_capacity(ADAPTER_WRITE_BUF_BYTES, file);
+    let mut writer = SafeTensorsWriter::new(Sha256Writer::new(buffered), &specs, &meta)
         .map_err(|e| IoError::new(format!("{what}: {}", e.detail())))?;
     let mut le = Vec::with_capacity(WRITE_PIECE * 4);
     for t in &tensors {
@@ -796,10 +850,16 @@ fn write_file(
                 .map_err(|e| IoError::new(format!("{what}: {}", e.detail())))?;
         }
     }
-    writer
+    let sha_writer = writer
         .finish()
         .map_err(|e| IoError::new(format!("{what}: {}", e.detail())))?;
-    Ok(hash)
+    let sha256_hex = sha_writer
+        .finish_hex()
+        .map_err(|e| IoError::new(format!("{what}: {e}")))?;
+    Ok(WrittenFile {
+        fnv1a_hex: hash,
+        sha256_hex,
+    })
 }
 
 /// Write `ckpt` to the directory `dir`, replacing an earlier adapter
@@ -807,6 +867,16 @@ fn write_file(
 /// the module docs happens before the directory is touched except a
 /// filesystem failure, which leaves the old directory in place.
 pub fn write_adapter_checkpoint(dir: &Path, ckpt: &AdapterCheckpoint) -> Result<(), AdapterError> {
+    write_adapter_checkpoint_with_digests(dir, ckpt).map(|_| ())
+}
+
+/// Like [`write_adapter_checkpoint`], and also returns the SHA-256 hex digests
+/// of `adapters.safetensors` and `moments.safetensors` computed in a single
+/// streaming pass while writing (no disk re-read).
+pub fn write_adapter_checkpoint_with_digests(
+    dir: &Path,
+    ckpt: &AdapterCheckpoint,
+) -> Result<AdapterCheckpointDigests, AdapterError> {
     if ckpt.lora.dropout() != 0.0 {
         return Err(AdapterError::Dropout(ckpt.lora.dropout()));
     }
@@ -900,6 +970,7 @@ pub fn write_adapter_checkpoint(dir: &Path, ckpt: &AdapterCheckpoint) -> Result<
     }
 
     let refused: RefCell<Option<String>> = RefCell::new(None);
+    let digests: RefCell<Option<AdapterCheckpointDigests>> = RefCell::new(None);
     let swapped = replace_dir_with_if(
         dir,
         |existing| {
@@ -909,13 +980,20 @@ pub fn write_adapter_checkpoint(dir: &Path, ckpt: &AdapterCheckpoint) -> Result<
             })
         },
         |stage| {
-            let pair = write_file(&stage.join(ADAPTERS_FILE), adapters, &mut adapter_meta)?;
-            moment_meta.push((KEY_PAIR.to_string(), pair));
-            write_file(&stage.join(MOMENTS_FILE), moments, &mut moment_meta).map(drop)
+            let adapters_out = write_file(&stage.join(ADAPTERS_FILE), adapters, &mut adapter_meta)?;
+            moment_meta.push((KEY_PAIR.to_string(), adapters_out.fnv1a_hex));
+            let moments_out = write_file(&stage.join(MOMENTS_FILE), moments, &mut moment_meta)?;
+            *digests.borrow_mut() = Some(AdapterCheckpointDigests {
+                adapters_sha256: adapters_out.sha256_hex,
+                moments_sha256: moments_out.sha256_hex,
+            });
+            Ok(())
         },
     );
     match (swapped, refused.into_inner()) {
-        (Ok(()), _) => Ok(()),
+        (Ok(()), _) => Ok(digests
+            .into_inner()
+            .expect("replace_dir_with_if ran stage closure")),
         (Err(_), Some(detail)) => Err(AdapterError::TargetRefused(detail)),
         (Err(e), None) => Err(AdapterError::Unreadable {
             file: dir.display().to_string(),
@@ -1288,5 +1366,43 @@ mod tests {
             "model.layers.0.self_attn.q_proj.lora_A.weight"
         );
         assert_eq!(lora_b_name("m"), "m.lora_B.weight");
+    }
+
+    #[test]
+    fn streaming_sha256_matches_disk_file_digest() {
+        let dir = std::env::temp_dir().join(format!(
+            "ojas_adapter_stream_sha_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let ckpt = AdapterCheckpoint {
+            lora: LoraConfig::new(2, 4.0, 0.0).unwrap(),
+            step: 7,
+            data: DataState {
+                rng_state: vec![1, 2, 3, 4],
+                consumed_digest: "0123456789abcdef".to_string(),
+            },
+            base: BaseIdentity {
+                file_name: "model.safetensors".to_string(),
+                sha256: "a".repeat(64),
+                quantizer: None,
+            },
+            entries: vec![AdapterEntry {
+                name: "model.language_model.layers.0.self_attn.q_proj.lora_A.weight".to_string(),
+                shape: vec![2, 4],
+                values: vec![0.1, -0.2, 0.3, -0.4, 0.5, -0.6, 0.7, -0.8],
+                moment1: vec![0.01; 8],
+                moment2: vec![0.02; 8],
+            }],
+        };
+        let digests = write_adapter_checkpoint_with_digests(&dir, &ckpt).unwrap();
+        let disk_adapters = ojas_io::sha256::file_sha256_hex(&dir.join(ADAPTERS_FILE)).unwrap();
+        let disk_moments = ojas_io::sha256::file_sha256_hex(&dir.join(MOMENTS_FILE)).unwrap();
+        assert_eq!(digests.adapters_sha256, disk_adapters);
+        assert_eq!(digests.moments_sha256, disk_moments);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

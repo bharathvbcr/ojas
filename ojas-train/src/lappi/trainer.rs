@@ -34,6 +34,7 @@ use std::fmt;
 use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
+use std::thread;
 
 use ojas_io::json::{DEFAULT_MAX_INPUT_BYTES, JsonValue as Value, parse_json};
 use ojas_io::sha256::{Sha256, handle_sha256_hex, sha256};
@@ -47,8 +48,8 @@ use super::run_control::{
 };
 use super::schedule::{Decay, LrSchedule, ScheduleError};
 use super::step::{
-    AdamWHyper, BankMode, CheckpointContext, ParamSpec, RowTargets, SequenceJob, StepError,
-    StepProvider,
+    AdamWHyper, BankMode, CheckpointContext, ParamSpec, PendingProviderSave, RowTargets,
+    SavedProviderFile, SequenceJob, StepError, StepProvider,
 };
 
 /// `run_control.MAX_GRAD_ACCUM`.
@@ -1053,10 +1054,14 @@ where
     let mut last_index: Option<u64> = start_index.checked_sub(1);
     let mut first_in_group = true;
     let mut last_checkpoint: Option<PathBuf> = None;
+    let mut async_ckpt = AsyncCheckpointer::default();
     let mut eta_projected_s: Option<f64> = None;
     let termination;
 
     loop {
+        if let Some(finished) = async_ckpt.poll_finished()? {
+            last_checkpoint = Some(finished);
+        }
         if optimizer_step >= total_steps {
             termination = Termination::StepsExhausted;
             break;
@@ -1277,6 +1282,9 @@ where
         if let Some(policy) = &cfg.checkpoint {
             let done = optimizer_step - first_step;
             if policy.every > 0 && done.is_multiple_of(policy.every) {
+                if let Some(finished) = async_ckpt.join()? {
+                    last_checkpoint = Some(finished);
+                }
                 let state = CheckpointBody {
                     epoch: cfg.epoch,
                     epochs: cfg.epochs,
@@ -1291,18 +1299,37 @@ where
                     consumed: &consumed,
                     epoch_link: epoch_link.as_ref(),
                 };
-                last_checkpoint = Some(write_checkpoint(
+                let prev = previous_resume_point(
+                    last_checkpoint.as_deref(),
+                    resumed_from.as_deref(),
                     &policy.dir,
-                    &state,
-                    provider,
-                    objective,
-                    &host_state,
-                    previous_resume_point(
-                        last_checkpoint.as_deref(),
-                        resumed_from.as_deref(),
+                );
+                let ctx = CheckpointContext {
+                    optimizer_step: state.optimizer_step,
+                    seed: state.seed,
+                    epoch: state.epoch,
+                    consumed_digest: state.consumed.hexdigest(),
+                };
+                if let Some(pending_save) = provider.begin_save_state_with(&ctx)? {
+                    let host_snap = snapshot_host_state(objective, &host_state)?;
+                    let owned_body = state.to_owned();
+                    async_ckpt.spawn(
+                        policy.dir.clone(),
+                        owned_body,
+                        pending_save,
+                        host_snap,
+                        prev.map(Path::to_path_buf),
+                    )?;
+                } else {
+                    last_checkpoint = Some(write_checkpoint(
                         &policy.dir,
-                    ),
-                )?);
+                        &state,
+                        provider,
+                        objective,
+                        &host_state,
+                        prev,
+                    )?);
+                }
             }
         }
         if let Some(eta) = &cfg.eta
@@ -1317,6 +1344,9 @@ where
         }
     }
 
+    if let Some(finished) = async_ckpt.join()? {
+        last_checkpoint = Some(finished);
+    }
     let next_index = last_index.map_or(start_index, |i| i + 1);
     let wall = clock.elapsed_s()?;
     if let Some(policy) = &cfg.checkpoint {
@@ -1351,18 +1381,36 @@ where
                 consumed: &consumed,
                 epoch_link: epoch_link.as_ref(),
             };
-            last_checkpoint = Some(write_checkpoint(
+            let prev = previous_resume_point(
+                last_checkpoint.as_deref(),
+                resumed_from.as_deref(),
                 &policy.dir,
-                &state,
-                provider,
-                objective,
-                &host_state,
-                previous_resume_point(
-                    last_checkpoint.as_deref(),
-                    resumed_from.as_deref(),
+            );
+            let ctx = CheckpointContext {
+                optimizer_step: state.optimizer_step,
+                seed: state.seed,
+                epoch: state.epoch,
+                consumed_digest: state.consumed.hexdigest(),
+            };
+            if let Some(pending_save) = provider.begin_save_state_with(&ctx)? {
+                let host_snap = snapshot_host_state(objective, &host_state)?;
+                last_checkpoint = Some(write_checkpoint_from_pending(
                     &policy.dir,
-                ),
-            )?);
+                    &state.to_owned(),
+                    pending_save,
+                    host_snap,
+                    prev,
+                )?);
+            } else {
+                last_checkpoint = Some(write_checkpoint(
+                    &policy.dir,
+                    &state,
+                    provider,
+                    objective,
+                    &host_state,
+                    prev,
+                )?);
+            }
         }
     }
     Ok(TrainResult {
@@ -1613,6 +1661,170 @@ struct CheckpointBody<'a> {
     epoch_link: Option<&'a EpochLink>,
 }
 
+impl CheckpointBody<'_> {
+    fn to_owned(&self) -> OwnedCheckpointBody {
+        OwnedCheckpointBody {
+            epoch: self.epoch,
+            epochs: self.epochs,
+            next_index: self.next_index,
+            optimizer_step: self.optimizer_step,
+            seed: self.seed,
+            schedule: *self.schedule,
+            grad_accum: self.grad_accum,
+            loss_log: self.loss_log.clone(),
+            steps: self.steps.to_vec(),
+            channel_log: self.channel_log.to_vec(),
+            consumed: self.consumed.clone(),
+            epoch_link: self.epoch_link.cloned(),
+        }
+    }
+}
+
+struct OwnedCheckpointBody {
+    epoch: u64,
+    epochs: u64,
+    next_index: u64,
+    optimizer_step: u64,
+    seed: u64,
+    schedule: LrSchedule,
+    grad_accum: u32,
+    loss_log: LossLog,
+    steps: Vec<StepRecord>,
+    channel_log: Vec<(String, Vec<f64>)>,
+    consumed: ConsumedPrefix,
+    epoch_link: Option<EpochLink>,
+}
+
+impl OwnedCheckpointBody {
+    fn as_ref(&self) -> CheckpointBody<'_> {
+        CheckpointBody {
+            epoch: self.epoch,
+            epochs: self.epochs,
+            next_index: self.next_index,
+            optimizer_step: self.optimizer_step,
+            seed: self.seed,
+            schedule: &self.schedule,
+            grad_accum: self.grad_accum,
+            loss_log: &self.loss_log,
+            steps: &self.steps,
+            channel_log: &self.channel_log,
+            consumed: &self.consumed,
+            epoch_link: self.epoch_link.as_ref(),
+        }
+    }
+}
+
+struct HostEntryMeta {
+    name: String,
+    shape: Vec<usize>,
+    adamw_steps: u64,
+}
+
+struct HostSnapshotData {
+    bytes: Vec<u8>,
+    entries: Vec<HostEntryMeta>,
+}
+
+fn snapshot_host_state<O: Objective>(
+    objective: &O,
+    host_state: &[EntryState],
+) -> Result<HostSnapshotData, TrainError> {
+    let mut host_bytes = Vec::new();
+    let host_entries = objective
+        .host_ref()
+        .map(|h| h.entries())
+        .unwrap_or_default();
+    if host_entries.len() != host_state.len() {
+        return Err(TrainError::Refused(format!(
+            "{} host entries and {} optimizer states",
+            host_entries.len(),
+            host_state.len()
+        )));
+    }
+    if let Some(h) = objective.host_ref() {
+        for (v, s) in h.values().iter().zip(host_state) {
+            for x in v.iter().chain(&s.moments.m).chain(&s.moments.v) {
+                host_bytes.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+    }
+    let entries = host_entries
+        .into_iter()
+        .zip(host_state)
+        .map(|(e, s)| HostEntryMeta {
+            name: e.name,
+            shape: e.shape,
+            adamw_steps: s.steps,
+        })
+        .collect();
+    Ok(HostSnapshotData {
+        bytes: host_bytes,
+        entries,
+    })
+}
+
+/// Manages a single in-flight background checkpoint thread so training steps
+/// overlap with host serialization and disk `fsync`.
+///
+/// Dropping the checkpointer joins any running thread so a background write
+/// never outlives `train_core` on an early error return.
+#[derive(Default)]
+struct AsyncCheckpointer {
+    in_flight: Option<thread::JoinHandle<Result<PathBuf, TrainError>>>,
+}
+
+impl AsyncCheckpointer {
+    fn spawn(
+        &mut self,
+        dir: PathBuf,
+        body: OwnedCheckpointBody,
+        pending: Box<dyn PendingProviderSave>,
+        host: HostSnapshotData,
+        previous: Option<PathBuf>,
+    ) -> Result<(), TrainError> {
+        debug_assert!(self.in_flight.is_none());
+        let handle = thread::Builder::new()
+            .name("ojas-checkpoint".into())
+            .spawn(move || {
+                write_checkpoint_from_pending(&dir, &body, pending, host, previous.as_deref())
+            })
+            .map_err(|e| TrainError::Io(format!("spawn checkpoint thread: {e}")))?;
+        self.in_flight = Some(handle);
+        Ok(())
+    }
+
+    /// Non-blocking poll: if the background checkpoint finished, join it and
+    /// return its result (surfacing any error before the next step starts).
+    fn poll_finished(&mut self) -> Result<Option<PathBuf>, TrainError> {
+        if self.in_flight.as_ref().is_some_and(|h| h.is_finished()) {
+            self.join()
+        } else {
+            Ok(None)
+        }
+    }
+
+    /// Block until any in-flight background checkpoint completes.
+    fn join(&mut self) -> Result<Option<PathBuf>, TrainError> {
+        let Some(handle) = self.in_flight.take() else {
+            return Ok(None);
+        };
+        match handle.join() {
+            Ok(res) => res.map(Some),
+            Err(_) => Err(TrainError::Refused(
+                "background checkpoint thread panicked".into(),
+            )),
+        }
+    }
+}
+
+impl Drop for AsyncCheckpointer {
+    fn drop(&mut self) {
+        if let Some(handle) = self.in_flight.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 fn checkpoint_name(step: u64) -> String {
     format!("ckpt-{step:08}")
 }
@@ -1661,6 +1873,73 @@ fn sync_dir(dir: &Path) -> Result<(), TrainError> {
         .map_err(|e| io(dir, e))
 }
 
+fn is_sha256_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn check_provider_file_cap(path: &Path, cap: u64, what: &str) -> Result<(), TrainError> {
+    let meta = fs::symlink_metadata(path).map_err(|e| io(path, e))?;
+    if !meta.file_type().is_file() {
+        return Err(TrainError::Refused(format!(
+            "{}: provider file is not a regular file",
+            path.display()
+        )));
+    }
+    let len = meta.len();
+    if len > cap {
+        return Err(TrainError::Refused(format!(
+            "{}: {len} bytes, above the {cap}-byte {what}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Write `<dir>/ckpt-<step>/` through a staging directory and a rename from a
+/// [`PendingProviderSave`] handle, computing `provider_files` SHA-256 digests
+/// from the provider's streaming pass when available (zero disk re-read).
+///
+/// On any failure before the atomic rename, the `.partial` staging directory
+/// is cleaned up and `previous` is left untouched.
+fn write_checkpoint_from_pending(
+    dir: &Path,
+    owned_body: &OwnedCheckpointBody,
+    pending: Box<dyn PendingProviderSave>,
+    host: HostSnapshotData,
+    previous: Option<&Path>,
+) -> Result<PathBuf, TrainError> {
+    fs::create_dir_all(dir).map_err(|e| io(dir, e))?;
+    let body = owned_body.as_ref();
+    let name = checkpoint_name(body.optimizer_step);
+    let final_dir = dir.join(&name);
+    let staging = dir.join(format!(".{name}.partial"));
+    if final_dir.exists() || staging.exists() {
+        return Err(TrainError::Refused(format!(
+            "{} or its staging directory already exists",
+            final_dir.display()
+        )));
+    }
+    fs::create_dir(&staging).map_err(|e| io(&staging, e))?;
+    let res = (|| -> Result<(), TrainError> {
+        let provider_dir = staging.join("provider");
+        fs::create_dir(&provider_dir).map_err(|e| io(&provider_dir, e))?;
+        let written = pending.finish(&provider_dir)?;
+        finish_checkpoint_staging(&staging, &provider_dir, &body, &written, &host)
+    })();
+    if let Err(err) = res {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(err);
+    }
+    fs::rename(&staging, &final_dir).map_err(|e| io(&final_dir, e))?;
+    sync_dir(dir)?;
+    if let Some(prev) = previous
+        && prev != final_dir
+    {
+        fs::remove_dir_all(prev).map_err(|e| io(prev, e))?;
+    }
+    Ok(final_dir)
+}
+
 /// Write `<dir>/ckpt-<step>/` through a staging directory and a rename, then remove the
 /// previous checkpoint: one resume point, replaced atomically (`CheckpointSink`'s policy).
 fn write_checkpoint<P: StepProvider, O: Objective>(
@@ -1684,22 +1963,45 @@ fn write_checkpoint<P: StepProvider, O: Objective>(
     fs::create_dir(&staging).map_err(|e| io(&staging, e))?;
     let provider_dir = staging.join("provider");
     fs::create_dir(&provider_dir).map_err(|e| io(&provider_dir, e))?;
-    let written = provider.save_state_with(
-        &provider_dir,
-        &CheckpointContext {
-            optimizer_step: body.optimizer_step,
-            seed: body.seed,
-            epoch: body.epoch,
-            consumed_digest: body.consumed.hexdigest(),
-        },
-    )?;
+    let written: Vec<SavedProviderFile> = provider
+        .save_state_with(
+            &provider_dir,
+            &CheckpointContext {
+                optimizer_step: body.optimizer_step,
+                seed: body.seed,
+                epoch: body.epoch,
+                consumed_digest: body.consumed.hexdigest(),
+            },
+        )?
+        .into_iter()
+        .map(|path| SavedProviderFile { path, sha256: None })
+        .collect();
+    let host = snapshot_host_state(objective, host_state)?;
+    finish_checkpoint_staging(&staging, &provider_dir, body, &written, &host)?;
+    fs::rename(&staging, &final_dir).map_err(|e| io(&final_dir, e))?;
+    sync_dir(dir)?;
+    if let Some(prev) = previous
+        && prev != final_dir
+    {
+        fs::remove_dir_all(prev).map_err(|e| io(prev, e))?;
+    }
+    Ok(final_dir)
+}
+
+fn finish_checkpoint_staging(
+    staging: &Path,
+    provider_dir: &Path,
+    body: &CheckpointBody<'_>,
+    written: &[SavedProviderFile],
+    host: &HostSnapshotData,
+) -> Result<(), TrainError> {
     let mut provider_files = Vec::new();
     let mut provider_keys = BTreeSet::new();
-    for path in &written {
-        let rel = path.strip_prefix(&provider_dir).map_err(|_| {
+    for file in written {
+        let rel = file.path.strip_prefix(provider_dir).map_err(|_| {
             TrainError::Refused(format!(
                 "{} was written outside the provider directory",
-                path.display()
+                file.path.display()
             ))
         })?;
         let key = provider_key(rel)?;
@@ -1708,36 +2010,29 @@ fn write_checkpoint<P: StepProvider, O: Objective>(
                 "the provider listed {key:?} twice"
             )));
         }
-        let digest = file_digest(path, MAX_PROVIDER_FILE_BYTES, "provider file cap")?;
+        let digest = match &file.sha256 {
+            Some(precomputed) => {
+                if !is_sha256_hex(precomputed) {
+                    return Err(TrainError::Refused(format!(
+                        "{}: provider returned an invalid sha256 digest",
+                        file.path.display()
+                    )));
+                }
+                check_provider_file_cap(&file.path, MAX_PROVIDER_FILE_BYTES, "provider file cap")?;
+                precomputed.clone()
+            }
+            None => file_digest(&file.path, MAX_PROVIDER_FILE_BYTES, "provider file cap")?,
+        };
         provider_files.push((key, Value::from(digest)));
     }
     // A checkpoint whose provider directory holds more or less than it lists could not be
     // resumed (the reader refuses it), so it is not written.
-    check_provider_set(&provider_dir, &provider_keys)?;
+    check_provider_set(provider_dir, &provider_keys)?;
 
     // Host values and moments: raw little-endian f32, value then m then v per entry. Each
     // entry's own AdamW step count goes in trainer.json beside its name.
-    let mut host_bytes = Vec::new();
-    let host_entries = objective
-        .host_ref()
-        .map(|h| h.entries())
-        .unwrap_or_default();
-    if host_entries.len() != host_state.len() {
-        return Err(TrainError::Refused(format!(
-            "{} host entries and {} optimizer states",
-            host_entries.len(),
-            host_state.len()
-        )));
-    }
-    if let Some(h) = objective.host_ref() {
-        for (v, s) in h.values().iter().zip(host_state) {
-            for x in v.iter().chain(&s.moments.m).chain(&s.moments.v) {
-                host_bytes.extend_from_slice(&x.to_le_bytes());
-            }
-        }
-    }
     let host_path = staging.join("host.f32");
-    write_synced(&host_path, &host_bytes)?;
+    write_synced(&host_path, &host.bytes)?;
 
     // Only a checkpoint past epoch 0 has a link; epoch 0's body is byte-for-byte what it was.
     let epoch_link_json = body
@@ -1795,20 +2090,19 @@ fn write_checkpoint<P: StepProvider, O: Objective>(
         (
             "host_entries",
             Value::Array(
-                host_entries
+                host.entries
                     .iter()
-                    .zip(host_state)
-                    .map(|(e, s)| {
+                    .map(|e| {
                         obj([
                             ("name", Value::from(e.name.clone())),
                             ("shape", Value::from(e.shape.clone())),
-                            ("adamw_steps", Value::from(s.steps)),
+                            ("adamw_steps", Value::from(e.adamw_steps)),
                         ])
                     })
                     .collect::<Result<_, PyJsonError>>()?,
             ),
         ),
-        ("host_sha256", Value::from(hex(&sha256(&host_bytes)))),
+        ("host_sha256", Value::from(hex(&sha256(&host.bytes)))),
     ]
     .into_iter()
     .chain(epoch_link_json)
@@ -1817,15 +2111,8 @@ fn write_checkpoint<P: StepProvider, O: Objective>(
         &staging.join("trainer.json"),
         dumps(&body_json, CANONICAL)?.as_bytes(),
     )?;
-    sync_dir(&staging)?;
-    fs::rename(&staging, &final_dir).map_err(|e| io(&final_dir, e))?;
-    sync_dir(dir)?;
-    if let Some(prev) = previous
-        && prev != final_dir
-    {
-        fs::remove_dir_all(prev).map_err(|e| io(prev, e))?;
-    }
-    Ok(final_dir)
+    sync_dir(staging)?;
+    Ok(())
 }
 
 fn field<'a>(v: &'a Value, key: &str, path: &Path) -> Result<&'a Value, TrainError> {

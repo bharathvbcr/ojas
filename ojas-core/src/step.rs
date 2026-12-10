@@ -373,6 +373,39 @@ pub trait StepProvider {
     ) -> Result<(), StepError> {
         self.load_state(dir)
     }
+
+    /// Begin an asynchronous checkpoint snapshot for `context`.
+    ///
+    /// A provider backed by an asynchronous device copy stream overrides this
+    /// to enqueue non-blocking device-to-host copies and return a `Send` handle
+    /// that completes serialization, hashing, and disk persistence on a
+    /// background thread.
+    ///
+    /// The default returns `Ok(None)`, instructing the trainer to fall back to
+    /// the synchronous [`StepProvider::save_state_with`] path.
+    fn begin_save_state_with(
+        &mut self,
+        _context: &CheckpointContext,
+    ) -> Result<Option<Box<dyn PendingProviderSave>>, StepError> {
+        Ok(None)
+    }
+}
+
+/// One file written by a provider into its checkpoint directory, optionally
+/// carrying its precomputed 64-character lowercase hex SHA-256 digest so the
+/// trainer does not need to re-read the file from disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedProviderFile {
+    pub path: PathBuf,
+    pub sha256: Option<String>,
+}
+
+/// An in-flight provider state snapshot that can be finalized and persisted to
+/// disk on a background thread without borrowing the provider.
+pub trait PendingProviderSave: Send {
+    /// Wait for any in-flight device-to-host snapshot transfer, write the
+    /// provider's checkpoint files into `dir`, and return the written files.
+    fn finish(self: Box<Self>, dir: &Path) -> Result<Vec<SavedProviderFile>, StepError>;
 }
 
 /// `lr_scale` and `weight_decay` fit `n` entries and hold finite values in range. A shared

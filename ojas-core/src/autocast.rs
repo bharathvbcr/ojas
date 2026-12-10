@@ -721,6 +721,14 @@ impl<B: Backend> BackendCore for Autocast<B> {
     }
 
     /// Passed through after the region check, so a poisoned wrapper does not
+    /// snapshot. A snapshot reads existing `f32` tensors without creating new
+    /// device tensors, so no compute tag is copied or cleared.
+    fn snapshot_async(&self, tensors: &[&Tensor]) -> Result<crate::SnapshotHandle, OjasError> {
+        self.pass()?;
+        self.inner.snapshot_async(tensors)
+    }
+
+    /// Passed through after the region check, so a poisoned wrapper does not
     /// upload. The source writes the dtype the caller asked for, as an
     /// `upload` keeps its tensor's dtype, so nothing is rounded and the new
     /// tensor carries no compute tag.

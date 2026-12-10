@@ -122,20 +122,23 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use ojas_autograd::{Tape, Var};
-use ojas_core::{AdamWConfig, Backend, BackendId, Budget, CeChunk, DType, OjasError, Tensor};
+use ojas_core::{
+    AdamWConfig, Backend, BackendId, Budget, CeChunk, DType, OjasError, SnapshotHandle, Tensor,
+};
 use ojas_data::CounterRng;
 use ojas_train::lappi::step::{
-    check_per_entry, AdamWHyper, BankMode, CheckpointContext, HiddenGrad, ParamSpec, RowTargets,
-    SequenceJob, StepError, StepProvider, StorageDtype,
+    check_per_entry, AdamWHyper, BankMode, CheckpointContext, HiddenGrad, ParamSpec,
+    PendingProviderSave, RowTargets, SavedProviderFile, SequenceJob, StepError, StepProvider,
+    StorageDtype,
 };
 
 use crate::block::ActivationCheckpoint;
 use crate::lora::{LoraConfig, LoraSite};
 use crate::preflight::{self, Calibration, PreflightError};
 use crate::qwen35::adapters::{
-    lora_a_name, lora_b_name, read_adapter_checkpoint, write_adapter_checkpoint, AdapterCheckpoint,
-    AdapterEntry, AdapterError, BaseIdentity, DataState, Expected, ExpectedEntry, ADAPTERS_FILE,
-    MOMENTS_FILE,
+    lora_a_name, lora_b_name, read_adapter_checkpoint, write_adapter_checkpoint_with_digests,
+    AdapterCheckpoint, AdapterEntry, AdapterError, BaseIdentity, DataState, Expected,
+    ExpectedEntry, ADAPTERS_FILE, MOMENTS_FILE,
 };
 use crate::qwen35::bank::{AdapterBank, BankEntry, BankError};
 use crate::qwen35::optim::{apply_all, check_all, AdamWEntry, GradKnown, OptimError};
@@ -223,6 +226,7 @@ enum Role {
 }
 
 /// A trainable table entry and the consecutive leaves that make it up.
+#[derive(Clone)]
 struct EntryMap {
     leaves: Range<usize>,
     role: Role,
@@ -1096,6 +1100,59 @@ impl<B: Backend> TapeStepProvider<B> {
             .collect()
     }
 
+    /// Enqueue one batched asynchronous snapshot of all LoRA leaves and
+    /// moments via [`BackendCore::snapshot_async`] and return a `Send` handle
+    /// that finishes fusion, FNV-1a/SHA-256 hashing, and disk persistence on a
+    /// background thread.
+    fn begin_lora_save(
+        &self,
+        context: &CheckpointContext,
+    ) -> Result<Box<dyn PendingProviderSave>, StepError> {
+        let Trainable::Lora {
+            config, targets, ..
+        } = &self.trainable
+        else {
+            return Err(StepError::Unsupported(
+                "the adapter checkpoint holds LoRA entries; the full provider has none".into(),
+            ));
+        };
+        if self.step != context.optimizer_step {
+            return Err(contract(format!(
+                "the provider is at step {} but the checkpoint context says {}",
+                self.step, context.optimizer_step
+            )));
+        }
+        let mut tensors: Vec<&Tensor> = Vec::with_capacity(self.leaves.len() * 3);
+        let mut plan: Vec<PendingEntryPlan> = Vec::with_capacity(self.entries.len());
+        for (e, spec) in self.entries.iter().zip(self.trainable_specs()) {
+            let start = tensors.len();
+            for i in e.leaves.clone() {
+                tensors.push(&self.leaves[i]);
+                tensors.push(&self.moments[i].0);
+                tensors.push(&self.moments[i].1);
+            }
+            plan.push(PendingEntryPlan {
+                name: spec.name.clone(),
+                shape: spec.shape.clone(),
+                role: e.role,
+                leaf_count: e.leaves.len(),
+                snapshot_start: start,
+            });
+        }
+        let snapshot = self.backend.snapshot_async(&tensors).map_err(core_err)?;
+        Ok(Box::new(PendingLoraSave {
+            snapshot,
+            config: *config,
+            targets: targets.clone(),
+            spec: self.spec.clone(),
+            base_id: self.base_id.clone(),
+            step: self.step,
+            rng_state: encode_rng(context.seed, context.epoch),
+            consumed_digest: context.consumed_digest.clone(),
+            plan,
+        }))
+    }
+
     /// Both AdamW moments of every trainable entry, in table order, `B`
     /// fused (LoRA provider).
     pub fn read_moments(&mut self) -> Result<HostMoments, StepError> {
@@ -1470,29 +1527,16 @@ impl<B: Backend> StepProvider for TapeStepProvider<B> {
         dir: &Path,
         context: &CheckpointContext,
     ) -> Result<Vec<PathBuf>, StepError> {
-        let Trainable::Lora { config, .. } = &self.trainable else {
-            return Err(StepError::Unsupported(
-                "the adapter checkpoint holds LoRA entries; the full provider has none".into(),
-            ));
-        };
-        if self.step != context.optimizer_step {
-            return Err(contract(format!(
-                "the provider is at step {} but the checkpoint context says {}",
-                self.step, context.optimizer_step
-            )));
-        }
-        let ckpt = AdapterCheckpoint {
-            lora: *config,
-            step: self.step,
-            data: DataState {
-                rng_state: encode_rng(context.seed, context.epoch),
-                consumed_digest: context.consumed_digest.clone(),
-            },
-            base: self.base_id.clone(),
-            entries: self.host_entries()?,
-        };
-        write_adapter_checkpoint(dir, &ckpt).map_err(adapter_err)?;
-        Ok(vec![dir.join(ADAPTERS_FILE), dir.join(MOMENTS_FILE)])
+        let pending = self.begin_lora_save(context)?;
+        let written = pending.finish(dir)?;
+        Ok(written.into_iter().map(|f| f.path).collect())
+    }
+
+    fn begin_save_state_with(
+        &mut self,
+        context: &CheckpointContext,
+    ) -> Result<Option<Box<dyn PendingProviderSave>>, StepError> {
+        Ok(Some(self.begin_lora_save(context)?))
     }
 
     fn load_state_with(
@@ -1574,5 +1618,90 @@ impl<B: Backend> StepProvider for TapeStepProvider<B> {
         self.step = ckpt.step;
         self.bank.clear();
         Ok(())
+    }
+}
+
+struct PendingEntryPlan {
+    name: String,
+    shape: Vec<usize>,
+    role: Role,
+    leaf_count: usize,
+    snapshot_start: usize,
+}
+
+struct PendingLoraSave {
+    snapshot: SnapshotHandle,
+    config: LoraConfig,
+    targets: Vec<LoraTarget>,
+    spec: Qwen35Spec,
+    base_id: BaseIdentity,
+    step: u64,
+    rng_state: Vec<u8>,
+    consumed_digest: String,
+    plan: Vec<PendingEntryPlan>,
+}
+
+impl PendingProviderSave for PendingLoraSave {
+    fn finish(self: Box<Self>, dir: &Path) -> Result<Vec<SavedProviderFile>, StepError> {
+        let Self {
+            snapshot,
+            config,
+            targets,
+            spec,
+            base_id,
+            step,
+            rng_state,
+            consumed_digest,
+            plan,
+        } = *self;
+        let ready = snapshot.wait().map_err(core_err)?;
+        let fuse = |role: Role, parts: Vec<Vec<f32>>| -> Vec<f32> {
+            match role {
+                Role::LoraB { target } => targets[target].fuse_b(&spec, &parts, config.rank()),
+                _ => parts.concat(),
+            }
+        };
+        let mut entries = Vec::with_capacity(plan.len());
+        for item in &plan {
+            let mut values = Vec::with_capacity(item.leaf_count);
+            let mut m1 = Vec::with_capacity(item.leaf_count);
+            let mut m2 = Vec::with_capacity(item.leaf_count);
+            for k in 0..item.leaf_count {
+                let base = item.snapshot_start + k * 3;
+                values.push(ready.as_f32_slice(base).map_err(core_err)?.to_vec());
+                m1.push(ready.as_f32_slice(base + 1).map_err(core_err)?.to_vec());
+                m2.push(ready.as_f32_slice(base + 2).map_err(core_err)?.to_vec());
+            }
+            entries.push(AdapterEntry {
+                name: item.name.clone(),
+                shape: item.shape.clone(),
+                values: fuse(item.role, values),
+                moment1: fuse(item.role, m1),
+                moment2: fuse(item.role, m2),
+            });
+        }
+        // Release pinned staging buffers and Budget reservations before disk I/O.
+        drop(ready);
+        let ckpt = AdapterCheckpoint {
+            lora: config,
+            step,
+            data: DataState {
+                rng_state,
+                consumed_digest,
+            },
+            base: base_id,
+            entries,
+        };
+        let digests = write_adapter_checkpoint_with_digests(dir, &ckpt).map_err(adapter_err)?;
+        Ok(vec![
+            SavedProviderFile {
+                path: dir.join(ADAPTERS_FILE),
+                sha256: Some(digests.adapters_sha256),
+            },
+            SavedProviderFile {
+                path: dir.join(MOMENTS_FILE),
+                sha256: Some(digests.moments_sha256),
+            },
+        ])
     }
 }

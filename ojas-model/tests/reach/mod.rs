@@ -149,6 +149,7 @@ pub fn call<B: Backend + ?Sized>(b: &B, name: &str) -> Option<Result<(), OjasErr
         "upload" => b.upload(&t).map(|_| ()),
         "download" => b.download(&t).map(|_| ()),
         "lend_host" => b.lend_host(&[&t], Box::new(NoFold)).map(|_| ()),
+        "snapshot_async" => b.snapshot_async(&[&t]).map(|_| ()),
         "upload_from" => b
             .upload_from(&[1], DType::F32, Box::new(NoSource))
             .map(|_| ()),
