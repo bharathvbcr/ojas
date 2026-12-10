@@ -53,6 +53,13 @@ pub trait DeviceBuffer: Any + Send + Sync + fmt::Debug {
 
     /// Downcast hook so a backend can recover its concrete buffer type.
     fn as_any(&self) -> &dyn Any;
+
+    /// Mutable downcast hook so a backend can recover its concrete buffer type
+    /// for an in-place update when [`Tensor::device_buffer_mut`] grants
+    /// exclusive ownership.
+    fn as_any_mut(&mut self) -> Option<&mut dyn Any> {
+        None
+    }
 }
 
 /// An element type a host tensor can be built from with

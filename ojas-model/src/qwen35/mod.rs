@@ -54,4 +54,7 @@ pub use params::{
     MixerParams, Qwen35Lora, Qwen35Params, LORA_KINDS,
 };
 pub use spec::{Qwen35Mixer, Qwen35Spec};
-pub use step_provider::{DeviceHooks, LoraInit, OpenConfig, TapeStepProvider};
+pub use step_provider::{
+    DeviceHooks, DeviceOptimHook, GraphCaptureConfig, GraphStepHook, GraphStepShape, LoraInit,
+    OpenConfig, StepBoundaryCheckHook, StepExecutionPolicy, TapeStepProvider,
+};
