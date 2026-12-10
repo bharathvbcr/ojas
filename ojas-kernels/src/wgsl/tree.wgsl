@@ -52,3 +52,20 @@ fn tree_max(lane: u32, value: f32) -> f32 {
     workgroupBarrier();
     return peak;
 }
+
+// The maximum over each aligned segment of `width` lanes (a power of two, at
+// most 256), returned to every lane of the segment. `width` must be uniform.
+fn seg_max(lane: u32, width: u32, value: f32) -> f32 {
+    red[lane] = value;
+    workgroupBarrier();
+    let at = lane & (width - 1u);
+    for (var s = width >> 1u; s > 0u; s = s >> 1u) {
+        if (at < s) {
+            red[lane] = max(red[lane], red[lane + s]);
+        }
+        workgroupBarrier();
+    }
+    let peak = red[lane - at];
+    workgroupBarrier();
+    return peak;
+}

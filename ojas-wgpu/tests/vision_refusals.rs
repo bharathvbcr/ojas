@@ -1,15 +1,14 @@
-//! `WgpuBackend` implements none of the vision-op remainder (card
-//! ft-4f11ce5a): `tanh_forward`, `tanh_backward`, `reduce_sum`,
-//! `reduce_mean` and their backwards are the trait's refusing default, each
-//! naming its own op, with no CPU fallback. Every operand is well formed, so a
-//! backend that answered one would return `Ok` and fail the assertion.
+//! `WgpuBackend` implements `tanh`, `reduce_sum`, `reduce_mean` and their
+//! backwards in Phase 1; the spatial CNN ops (`avg_pool2d_*` and
+//! `batch_norm_*`) remain the trait's refusing defaults, each naming its own
+//! op, with no CPU fallback.
 //!
 //! `linear_backward_weight` is the exception the trait makes on purpose: its
 //! default is `linear_backward` with the input gradient dropped, as
 //! `linear_backward_input`'s is, so wgpu composes it and does not
 //! refuse: a frozen leaf can feed a linear on any backend
 //! (`ojas-model/src/image_mlp.rs`). The answer is the full path's weight
-//! gradient bit for bit, which the second test pins.
+//! gradient bit for bit, which the test below pins.
 //!
 //! Like the rest of this crate's tests it opens a real adapter and fails,
 //! never skips, when there is none.
@@ -17,7 +16,7 @@
 mod common;
 
 use common::*;
-use ojas_core::{BackendFloat, BackendId, BackendModule, OjasError, Tensor};
+use ojas_core::{BackendId, BackendModule, OjasError, Tensor};
 
 fn dev(seed: u64, shape: &[usize]) -> Tensor {
     up(&host(seed, shape))
@@ -31,33 +30,6 @@ fn refusal<T>(label: &str, got: Result<T, OjasError>) -> (&'static str, String) 
         }
         Err(other) => panic!("{label}: expected Unsupported, got {other:?}"),
         Ok(_) => panic!("{label}: WgpuBackend answered a vision op the docs list as Unsupported"),
-    }
-}
-
-#[test]
-fn every_new_vision_op_is_the_refusing_default_on_wgpu() {
-    let g = gpu();
-    let x = dev(1, &[2, 8]);
-    let col = dev(2, &[8]);
-    let seen = [
-        refusal("tanh_forward", g.tanh_forward(&x).map(drop)),
-        refusal("tanh_backward", g.tanh_backward(&x, &x).map(drop)),
-        refusal("reduce_sum", g.reduce_sum(&x, 1).map(drop)),
-        refusal(
-            "reduce_sum_backward",
-            g.reduce_sum_backward(&dev(3, &[2]), &[2, 8], 1).map(drop),
-        ),
-        refusal("reduce_mean", g.reduce_mean(&x, 0).map(drop)),
-        refusal(
-            "reduce_mean_backward",
-            g.reduce_mean_backward(&col, &[2, 8], 0).map(drop),
-        ),
-    ];
-    for (op, detail) in seen {
-        assert!(
-            detail.contains(&format!("{:?}", BackendId::Wgpu)) && detail.contains(op),
-            "{op}: detail {detail:?} is not the default's refusal"
-        );
     }
 }
 

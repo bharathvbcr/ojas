@@ -39,6 +39,7 @@ const NORM: &str = include_str!("wgsl/norm.wgsl");
 const LOSS: &str = include_str!("wgsl/loss.wgsl");
 const OPTIM: &str = include_str!("wgsl/optim.wgsl");
 const ATTENTION: &str = include_str!("wgsl/attention.wgsl");
+const GENERAL_ATTENTION: &str = include_str!("wgsl/general_attention.wgsl");
 const CACHED_ATTENTION: &str = include_str!("wgsl/cached_attention.wgsl");
 const LAYOUT: &str = include_str!("wgsl/layout.wgsl");
 const FAULT: &str = include_str!("wgsl/fault.wgsl");
@@ -95,6 +96,10 @@ pub enum WgslModule {
     Fault,
     /// Tiled flash attention for one padded head width and block plan.
     Attention(AttentionTiles),
+    /// General tiled flash attention (bidirectional/causal, window/radius,
+    /// cross-attention, score bias, key_lens) for one padded head width and
+    /// block plan.
+    GeneralAttention(AttentionTiles),
     /// Split-key causal attention of new queries against a time-major KV
     /// cache (decode, and prefill onto a non-empty cache).
     CachedAttention,
@@ -354,6 +359,227 @@ fn attention_source(tiles: AttentionTiles) -> Result<String, OjasError> {
     Ok(body)
 }
 
+/// The general tiled attention template for `tiles`.
+fn general_attention_source(tiles: AttentionTiles) -> Result<String, OjasError> {
+    let AttentionTiles {
+        padded_dim: dp,
+        fwd_rows: fq,
+        fwd_keys: fk,
+        bwd_block: bb,
+        ..
+    } = tiles;
+    let parts = ATTENTION_PARTS;
+    let ok_dim = matches!(dp, 16 | 32 | 64 | 128 | 256) && dp <= ATTENTION_MAX_HEAD_DIM;
+    let ok_block = |b: u32| (parts..=32).contains(&b) && b.is_multiple_of(parts);
+    if !(ok_dim && ok_block(fq) && ok_block(fk) && ok_block(bb)) {
+        return Err(OjasError::OutOfRange {
+            op: "wgsl_module",
+            detail: format!("general attention plan {tiles:?} is not a valid template"),
+        });
+    }
+    let dp4 = dp / 4;
+    let sp = dp4 + 1;
+    let cv = dp4 / parts;
+    let fkpt = fk / parts;
+    let bkpt = bb / parts;
+    let words: [(&str, u32); 21] = [
+        ("{{DP4}}", dp4),
+        ("{{SP}}", sp),
+        ("{{CV}}", cv),
+        ("{{FQ}}", fq),
+        ("{{FKP}}", fk + 1),
+        ("{{FKPT}}", fkpt),
+        ("{{FK}}", fk),
+        ("{{FWG}}", fq * parts),
+        ("{{BBP}}", bb + 1),
+        ("{{BKPT}}", bkpt),
+        ("{{BWG}}", bb * parts),
+        ("{{FQ_SP}}", fq * sp),
+        ("{{FK_SP}}", fk * sp),
+        ("{{FQ_FKP}}", fq * (fk + 1)),
+        ("{{FQ_PARTS}}", fq * parts),
+        ("{{BB_SP}}", bb * sp),
+        ("{{BB_BBP}}", bb * (bb + 1)),
+        ("{{BB2}}", 2 * bb),
+        ("{{BB}}", bb),
+        ("{{PARTS}}", parts),
+        ("{{DP}}", dp),
+    ];
+    let mut fwd_acc_fields = String::new();
+    let mut fwd_acc_init = String::new();
+    let mut fwd_acc_scale = String::new();
+    let mut fwd_acc_madd = String::new();
+    let mut fwd_acc_store = String::new();
+    let mut dq_acc_init = String::new();
+    let mut dq_acc_madd = String::new();
+    let mut dq_acc_store = String::new();
+    let mut gen_dk_acc_init = String::new();
+    let mut gen_dv_acc_init = String::new();
+    let mut dkv_q_load = String::new();
+    let mut dkv_q_reload = String::new();
+    let mut dv_acc_madd = String::new();
+    let mut dk_acc_madd = String::new();
+    let mut gen_dk_acc_store = String::new();
+    let mut gen_dv_acc_store = String::new();
+    for c in 0..cv {
+        fwd_acc_fields.push_str(&format!("    acc{c}: vec4<f32>,\n"));
+        fwd_acc_init.push_str(&format!("    st.acc{c} = vec4<f32>(0.0);\n"));
+        fwd_acc_scale.push_str(&format!("        st.acc{c} = st.acc{c} * alpha;\n"));
+        fwd_acc_madd.push_str(&format!(
+            "                st.acc{c} = st.acc{c} + p * f_kv[kv_col + {c}u];\n"
+        ));
+        fwd_acc_store.push_str(&format!(
+            "        st4_0(base, qi, (part * CV + {c}u) * 4u, st.acc{c} * inv);\n"
+        ));
+        dq_acc_init.push_str(&format!("    var acc{c} = vec4<f32>(0.0);\n"));
+        dq_acc_madd.push_str(&format!(
+            "                acc{c} = acc{c} + ds * b_c[kv_col + {c}u];\n"
+        ));
+        dq_acc_store.push_str(&format!(
+            "        st4_0(base, qi, (part * CV + {c}u) * 4u, acc{c});\n"
+        ));
+        gen_dk_acc_init.push_str(&format!("    var dk{c} = vec4<f32>(0.0);\n"));
+        gen_dv_acc_init.push_str(&format!("    var dv{c} = vec4<f32>(0.0);\n"));
+        dkv_q_load.push_str(&format!(
+            "                let e_q{c} = lane + {c}u * BWG;\n                let q_reg{c} = ld4_q(base, qb + e_q{c} / DP4, (e_q{c} % DP4) * 4u);\n                b_a[(e_q{c} / DP4) * SP + e_q{c} % DP4] = q_reg{c};\n"
+        ));
+        dkv_q_reload.push_str(&format!(
+            "                b_a[(e_q{c} / DP4) * SP + e_q{c} % DP4] = q_reg{c};\n"
+        ));
+        dv_acc_madd.push_str(&format!(
+            "                            dv{c} = dv{c} + pv * b_a[q_col + {c}u];\n"
+        ));
+        dk_acc_madd.push_str(&format!(
+            "                            dk{c} = dk{c} + ds * b_a[q_col + {c}u];\n"
+        ));
+        gen_dk_acc_store.push_str(&format!(
+            "        st4_0(kvb, kj, (part * CV + {c}u) * 4u, dk{c});\n"
+        ));
+        gen_dv_acc_store.push_str(&format!(
+            "        st4_0(kvb, kj, (part * CV + {c}u) * 4u, dv{c});\n"
+        ));
+    }
+
+    let mut gen_fwd_dots = String::new();
+    for c in 0..fkpt {
+        gen_fwd_dots.push_str(&format!("        var fdot{c} = vec4<f32>(0.0);\n"));
+    }
+    gen_fwd_dots.push_str("        if (live_row && rng.x < rng.y && rng.x < kb + FK && rng.y > kb) {\n            for (var d4 = 0u; d4 < DP4; d4 = d4 + 1u) {\n                let qv = f_q[q_row + d4];\n");
+    for c in 0..fkpt {
+        gen_fwd_dots.push_str(&format!(
+            "                fdot{c} = fdot{c} + qv * f_kv[(part * FKPT + {c}u) * SP + d4];\n"
+        ));
+    }
+    gen_fwd_dots.push_str("            }\n        }\n");
+    for c in 0..fkpt {
+        gen_fwd_dots.push_str(&format!(
+            "        {{\n            let jj = part * FKPT + {c}u;\n            let j = kb + jj;\n            var sv = NEG;\n            if (live_row && j >= rng.x && j < rng.y) {{\n                sv = hsum(fdot{c}) * scale + bias_val(b, h, qi, j);\n                if (nonfinite(sv)) {{\n                    raise();\n                    sv = NEG;\n                }}\n            }}\n            f_p[r * FKP + jj] = sv;\n            bmax = max(bmax, sv);\n        }}\n"
+        ));
+    }
+
+    let mut gen_dq_dp_dots = String::new();
+    for c in 0..bkpt {
+        gen_dq_dp_dots.push_str(&format!("        var dpdot{c} = vec4<f32>(0.0);\n"));
+    }
+    gen_dq_dp_dots.push_str("        if (live_row && rng.x < rng.y && rng.x < kb + BB && rng.y > kb) {\n            for (var d4 = 0u; d4 < DP4; d4 = d4 + 1u) {\n                let dov = b_b[q_row + d4];\n");
+    for c in 0..bkpt {
+        gen_dq_dp_dots.push_str(&format!(
+            "                dpdot{c} = dpdot{c} + dov * b_c[(part * BKPT + {c}u) * SP + d4];\n"
+        ));
+    }
+    gen_dq_dp_dots.push_str("            }\n        }\n");
+    for c in 0..bkpt {
+        gen_dq_dp_dots.push_str(&format!(
+            "        b_s[r * BBP + part * BKPT + {c}u] = hsum(dpdot{c});\n"
+        ));
+    }
+
+    let mut gen_dq_s_dots = String::new();
+    for c in 0..bkpt {
+        gen_dq_s_dots.push_str(&format!("        var sdot{c} = vec4<f32>(0.0);\n"));
+    }
+    gen_dq_s_dots.push_str("        if (live_row && rng.x < rng.y && rng.x < kb + BB && rng.y > kb) {\n            for (var d4 = 0u; d4 < DP4; d4 = d4 + 1u) {\n                let qv = b_a[q_row + d4];\n");
+    for c in 0..bkpt {
+        gen_dq_s_dots.push_str(&format!(
+            "                sdot{c} = sdot{c} + qv * b_c[(part * BKPT + {c}u) * SP + d4];\n"
+        ));
+    }
+    gen_dq_s_dots.push_str("            }\n        }\n");
+    for c in 0..bkpt {
+        gen_dq_s_dots.push_str(&format!(
+            "        {{\n            let jj = part * BKPT + {c}u;\n            let j = kb + jj;\n            let dpv = b_s[r * BBP + jj];\n            var ds = 0.0;\n            if (live_row && j >= rng.x && j < rng.y) {{\n                let s = hsum(sdot{c}) * scale + bias_val(b, h, qi, j);\n                report(s);\n                let p = exp(s - lse);\n                report(p);\n                ds = scale * (p * (dpv - delta));\n            }}\n            b_s[r * BBP + jj] = ds;\n        }}\n"
+        ));
+    }
+
+    let mut gen_dk_s_dots = String::new();
+    for c in 0..bkpt {
+        gen_dk_s_dots.push_str(&format!("                var ksdot{c} = vec4<f32>(0.0);\n"));
+    }
+    gen_dk_s_dots.push_str("                if (live_key_row && kj < len) {\n                    for (var d4 = 0u; d4 < DP4; d4 = d4 + 1u) {\n                        let kv = b_b[kv_row + d4];\n");
+    for c in 0..bkpt {
+        gen_dk_s_dots.push_str(&format!(
+            "                        ksdot{c} = ksdot{c} + b_a[(part * BKPT + {c}u) * SP + d4] * kv;\n"
+        ));
+    }
+    gen_dk_s_dots.push_str("                    }\n                }\n");
+    for c in 0..bkpt {
+        gen_dk_s_dots.push_str(&format!(
+            "                {{\n                    let ii = part * BKPT + {c}u;\n                    let i = qb + ii;\n                    var pv = 0.0;\n                    if (live_key_row && kj < len && i < tq) {{\n                        let rng = gen_key_range(len, i);\n                        if (kj >= rng.x && kj < rng.y) {{\n                            let s = hsum(ksdot{c}) * scale + bias_val(b, h, i, kj);\n                            report(s);\n                            pv = exp(s - b_st[ii]);\n                            report(pv);\n                        }}\n                    }}\n                    b_p[r * BBP + ii] = pv;\n                }}\n"
+        ));
+    }
+
+    let mut gen_dk_dp_dots = String::new();
+    for c in 0..bkpt {
+        gen_dk_dp_dots.push_str(&format!(
+            "                var kdpdot{c} = vec4<f32>(0.0);\n"
+        ));
+    }
+    gen_dk_dp_dots.push_str("                if (live_key_row && kj < len) {\n                    for (var d4 = 0u; d4 < DP4; d4 = d4 + 1u) {\n                        let vv = b_c[kv_row + d4];\n");
+    for c in 0..bkpt {
+        gen_dk_dp_dots.push_str(&format!(
+            "                        kdpdot{c} = kdpdot{c} + b_a[(part * BKPT + {c}u) * SP + d4] * vv;\n"
+        ));
+    }
+    gen_dk_dp_dots.push_str("                    }\n                }\n");
+    for c in 0..bkpt {
+        gen_dk_dp_dots.push_str(&format!(
+            "                {{\n                    let ii = part * BKPT + {c}u;\n                    let i = qb + ii;\n                    let pv = b_p[r * BBP + ii];\n                    var ds = 0.0;\n                    if (live_key_row && kj < len && i < tq) {{\n                        let rng = gen_key_range(len, i);\n                        if (kj >= rng.x && kj < rng.y) {{\n                            ds = scale * (pv * (hsum(kdpdot{c}) - b_st[BB + ii]));\n                        }}\n                    }}\n                    b_s[r * BBP + ii] = ds;\n                }}\n"
+        ));
+    }
+
+    let blocks: [(&str, &str); 21] = [
+        ("{{FWD_ACC_FIELDS}}", &fwd_acc_fields),
+        ("{{FWD_ACC_INIT}}", &fwd_acc_init),
+        ("{{FWD_ACC_SCALE}}", &fwd_acc_scale),
+        ("{{FWD_ACC_MADD}}", &fwd_acc_madd),
+        ("{{FWD_ACC_STORE}}", &fwd_acc_store),
+        ("{{DQ_ACC_INIT}}", &dq_acc_init),
+        ("{{DQ_ACC_MADD}}", &dq_acc_madd),
+        ("{{DQ_ACC_STORE}}", &dq_acc_store),
+        ("{{GEN_DK_ACC_INIT}}", &gen_dk_acc_init),
+        ("{{GEN_DV_ACC_INIT}}", &gen_dv_acc_init),
+        ("{{DKV_Q_LOAD}}", &dkv_q_load),
+        ("{{DKV_Q_RELOAD}}", &dkv_q_reload),
+        ("{{DV_ACC_MADD}}", &dv_acc_madd),
+        ("{{DK_ACC_MADD}}", &dk_acc_madd),
+        ("{{GEN_DK_ACC_STORE}}", &gen_dk_acc_store),
+        ("{{GEN_DV_ACC_STORE}}", &gen_dv_acc_store),
+        ("{{GEN_FWD_DOTS}}", &gen_fwd_dots),
+        ("{{GEN_DQ_DP_DOTS}}", &gen_dq_dp_dots),
+        ("{{GEN_DQ_S_DOTS}}", &gen_dq_s_dots),
+        ("{{GEN_DK_S_DOTS}}", &gen_dk_s_dots),
+        ("{{GEN_DK_DP_DOTS}}", &gen_dk_dp_dots),
+    ];
+    let mut body = GENERAL_ATTENTION.to_string();
+    for (name, value) in blocks {
+        body = body.replace(name, value);
+    }
+    for (name, value) in words {
+        body = body.replace(name, &value.to_string());
+    }
+    Ok(body)
+}
+
 /// Full source for `module`. The attention template is checked against the
 /// head-dimension cap and its own tile rule; it is never truncated to fit.
 pub fn wgsl_module(module: WgslModule) -> Result<String, OjasError> {
@@ -380,6 +606,7 @@ pub fn wgsl_module(module: WgslModule) -> Result<String, OjasError> {
         WgslModule::Layout => src.push_str(LAYOUT),
         WgslModule::Fault => src.push_str(FAULT),
         WgslModule::Attention(tiles) => src.push_str(&attention_source(tiles)?),
+        WgslModule::GeneralAttention(tiles) => src.push_str(&general_attention_source(tiles)?),
         WgslModule::CachedAttention => src.push_str(CACHED_ATTENTION),
         WgslModule::Clip(k) => {
             src.push_str(TREE);
@@ -415,6 +642,7 @@ mod tests {
             WgslModule::Layout,
             WgslModule::Fault,
             WgslModule::Attention(tiles),
+            WgslModule::GeneralAttention(tiles),
             WgslModule::CachedAttention,
             WgslModule::Clip(1),
             WgslModule::Clip(CLIP_MAX_SLOTS),

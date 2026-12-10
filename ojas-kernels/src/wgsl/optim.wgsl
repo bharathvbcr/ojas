@@ -195,8 +195,8 @@ fn muon_apply(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg
 fn muon_commit(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let i = flat_group(wg, nwg) * 256u + lid.x;
     if (i >= pw(0u)) { return; }
-    // Both mask words: the op's bit is in word 1 when its index is 32 or more.
-    if ((status_in[0] | status_in[1]) != 0u) {
+    // All four mask words of the 128-bit op mask.
+    if ((status_in[0] | status_in[1] | status_in[2] | status_in[3]) != 0u) {
         if (i == 0u) { raise(); }
         return;
     }

@@ -7,6 +7,7 @@
 @group(0) @binding(4) var<storage, read> x2: array<f32>;
 @group(0) @binding(5) var<storage, read_write> y0: array<f32>;
 @group(0) @binding(6) var<storage, read_write> yu: array<u32>;
+@group(0) @binding(7) var<storage, read> xu: array<u32>;
 
 const CHUNK: u32 = 4096u;
 
@@ -81,6 +82,8 @@ fn col_partial(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_i
         let i = r * cols + c;
         if (pw(3u) == 1u) {
             acc = acc + x0[i] * (x1[i] * x2[r]);
+        } else if (pw(3u) == 2u) {
+            acc = acc + x0[i] * ((x1[i] - x2[2u * r]) * x2[2u * r + 1u]);
         } else {
             acc = acc + x0[i];
         }
@@ -251,4 +254,161 @@ fn topk_rows(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg:
         // Every lane has read the pick before the next round overwrites it.
         workgroupBarrier();
     }
+}
+
+// Broadcast gradient reduction: one 256-lane workgroup per output element.
+// Words: 0 out_elems, 1 red_elems, 2 keep_rank, 3 red_rank, 4 mode (0 add, 1 mul).
+// xu layout: keep_rank triples (extent, out_stride, other_stride),
+//            followed by red_rank triples (extent, out_stride, other_stride).
+// x0 = grad_output, x1 = other operand (used only when mode == 1), y0 = grad_target.
+@compute @workgroup_size(256, 1, 1)
+fn bcast_reduce(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let o = flat_group(wg, nwg);
+    if (o >= pw(0u)) { return; }
+    let red_elems = pw(1u);
+    let keep_rank = pw(2u);
+    let red_rank = pw(3u);
+    let mode = pw(4u);
+    var rem = o;
+    var base_out = 0u;
+    var base_other = 0u;
+    for (var a = keep_rank; a > 0u; a = a - 1u) {
+        let at = (a - 1u) * 3u;
+        let ext = xu[at];
+        let coord = rem % ext;
+        rem = rem / ext;
+        base_out = base_out + coord * xu[at + 1u];
+        base_other = base_other + coord * xu[at + 2u];
+    }
+    let red_off = keep_rank * 3u;
+    var acc = 0.0;
+    for (var r = lid.x; r < red_elems; r = r + 256u) {
+        var rrem = r;
+        var off_out = 0u;
+        var off_other = 0u;
+        for (var a = red_rank; a > 0u; a = a - 1u) {
+            let at = red_off + (a - 1u) * 3u;
+            let ext = xu[at];
+            let coord = rrem % ext;
+            rrem = rrem / ext;
+            off_out = off_out + coord * xu[at + 1u];
+            off_other = off_other + coord * xu[at + 2u];
+        }
+        let g = x0[base_out + off_out];
+        report(g);
+        if (mode == 1u) {
+            let oth = x1[base_other + off_other];
+            report(oth);
+            acc = acc + g * oth;
+        } else {
+            acc = acc + g;
+        }
+    }
+    let total = tree_sum(lid.x, acc);
+    if (lid.x == 0u) {
+        report(total);
+        y0[o] = total;
+    }
+}
+
+// Masked sequence mean forward. One lane per (b, d) output element.
+// Words: 0 batch*dim, 1 seq, 2 dim.
+// x0 = x [B, T, D], xu = key_lens [B], y0 = out [B, D].
+@compute @workgroup_size(256, 1, 1)
+fn seq_mean_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = flat_group(wg, nwg) * 256u + lid.x;
+    if (i >= pw(0u)) { return; }
+    let seq = pw(1u);
+    let dim = pw(2u);
+    let b = i / dim;
+    let d = i % dim;
+    let count = min(xu[b], seq);
+    let base = b * seq * dim + d;
+    var acc = 0.0;
+    for (var t = 0u; t < seq; t = t + 1u) {
+        let v = x0[base + t * dim];
+        report(v);
+        if (t < count) {
+            acc = acc + v;
+        }
+    }
+    var out = 0.0;
+    if (count > 0u) {
+        out = acc / f32(count);
+    }
+    report(out);
+    y0[i] = out;
+}
+
+// Masked sequence mean backward. One lane per (b, t, d) input element.
+// Words: 0 batch*seq*dim, 1 seq, 2 dim.
+// x0 = x [B, T, D] (checked finite), x1 = grad_output [B, D], xu = key_lens [B], y0 = grad_x [B, T, D].
+@compute @workgroup_size(256, 1, 1)
+fn seq_mean_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = flat_group(wg, nwg) * 256u + lid.x;
+    if (i >= pw(0u)) { return; }
+    let seq = pw(1u);
+    let dim = pw(2u);
+    report(x0[i]);
+    let row = i / dim;
+    let d = i % dim;
+    let b = row / seq;
+    let t = row % seq;
+    let g = x1[b * dim + d];
+    report(g);
+    let count = min(xu[b], seq);
+    var out = 0.0;
+    if (t < count) {
+        out = g / f32(count);
+    }
+    report(out);
+    y0[i] = out;
+}
+
+// Axis reduction forward (sum or mean): one 256-lane workgroup per output element.
+// Words: 0 outer*inner, 1 axis_len, 2 inner, 3 mode (0 sum, 1 mean).
+@compute @workgroup_size(256, 1, 1)
+fn reduce_axis(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let o = flat_group(wg, nwg);
+    if (o >= pw(0u)) { return; }
+    let axis_len = pw(1u);
+    let inner = pw(2u);
+    let outer_idx = o / inner;
+    let inner_idx = o % inner;
+    let base = outer_idx * axis_len * inner + inner_idx;
+    var acc = 0.0;
+    for (var k = lid.x; k < axis_len; k = k + 256u) {
+        let v = x0[base + k * inner];
+        report(v);
+        acc = acc + v;
+    }
+    let total = tree_sum(lid.x, acc);
+    if (lid.x == 0u) {
+        var out = total;
+        if (pw(3u) == 1u) {
+            out = total / f32(axis_len);
+        }
+        report(out);
+        y0[o] = out;
+    }
+}
+
+// Axis reduction backward (sum or mean): one lane per input element.
+// Words: 0 outer*axis_len*inner, 1 axis_len, 2 inner, 3 mode (0 sum, 1 mean).
+@compute @workgroup_size(256, 1, 1)
+fn reduce_axis_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = flat_group(wg, nwg) * 256u + lid.x;
+    if (i >= pw(0u)) { return; }
+    let axis_len = pw(1u);
+    let inner = pw(2u);
+    let outer_idx = i / (axis_len * inner);
+    let inner_idx = i % inner;
+    let g = x0[outer_idx * inner + inner_idx];
+    report(g);
+    var out = g;
+    if (pw(3u) == 1u) {
+        out = g / f32(axis_len);
+    }
+    report(out);
+    y0[i] = out;
 }

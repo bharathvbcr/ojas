@@ -12,7 +12,7 @@
 mod common;
 
 use common::*;
-use ojas_core::{BackendFloat, BackendModule, OjasError, Tensor};
+use ojas_core::{BackendModule, OjasError, Tensor};
 
 fn dev(seed: u64, shape: &[usize]) -> Tensor {
     up(&host(seed, shape))
@@ -32,20 +32,6 @@ fn malformed_calls_to_the_refused_ops_are_still_refused_by_name() {
     let x = dev(1, &[2, 8]);
     let img = dev(2, &[2, 4, 4, 4]);
     let c = dev(3, &[4]);
-    let ids = up(&host_u32(&[1; 16], &[2, 8]));
-    // An axis past the rank, a gradient of the wrong shape, a wrong dtype.
-    unsupported(g.tanh_forward(&ids), "tanh_forward");
-    unsupported(g.tanh_backward(&x, &dev(4, &[3, 8])), "tanh_backward");
-    unsupported(g.reduce_sum(&x, usize::MAX), "reduce_sum");
-    unsupported(g.reduce_mean(&x, 7), "reduce_mean");
-    unsupported(
-        g.reduce_sum_backward(&dev(5, &[5]), &[2, 8], 1),
-        "reduce_sum_backward",
-    );
-    unsupported(
-        g.reduce_mean_backward(&dev(5, &[2]), &[2, 0], 9),
-        "reduce_mean_backward",
-    );
     // A zero kernel, a kernel past the input, a wrong gradient shape.
     unsupported(
         g.avg_pool2d_forward(&img, [0, 0], [0, 0]),
@@ -82,11 +68,8 @@ fn malformed_calls_to_the_refused_ops_are_still_refused_by_name() {
 #[test]
 fn host_operands_to_the_refused_ops_are_refused_by_name_not_by_placement() {
     let g = gpu();
-    let x = host(1, &[2, 8]);
     let img = host(2, &[2, 4, 4, 4]);
     let c = host(3, &[4]);
-    unsupported(g.tanh_forward(&x), "tanh_forward");
-    unsupported(g.reduce_mean(&x, 0), "reduce_mean");
     unsupported(
         g.avg_pool2d_forward(&img, [2, 2], [2, 2]),
         "avg_pool2d_forward",

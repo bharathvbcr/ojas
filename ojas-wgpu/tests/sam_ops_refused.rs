@@ -1,11 +1,11 @@
-//! `WgpuBackend` implements none of the SAM and encoder ops in
-//! `SAM_AUTOCAST_POLICY`: each is the trait's refusing default, and
-//! `docs/op-coverage.md` says "Unsupported" in the wgpu column for every one.
-//! This pins that, so a device that starts answering one of them (or a wrong
-//! answer taking the place of the refusal) is a test failure and not a doc
-//! drift. Every operand is well formed, so a backend that implemented the op
-//! would return `Ok` and fail the assertion; a refusal for a malformed
-//! argument cannot pass for the default.
+//! `WgpuBackend` implements the 34 Phase 1 MLP/transformer/encoder ops from
+//! `SAM_AUTOCAST_POLICY`; the remaining 18 spatial vision ops are still the
+//! trait's refusing default, and `docs/op-coverage.md` says "Unsupported" in
+//! the wgpu column for every one. This pins that, so a device that starts
+//! answering one of them (or a wrong answer taking the place of the refusal)
+//! is a test failure and not a doc drift. Every operand is well formed, so a
+//! backend that implemented the op would return `Ok` and fail the assertion;
+//! a refusal for a malformed argument cannot pass for the default.
 //!
 //! Like the rest of this crate's tests it opens a real adapter and fails,
 //! never skips, when there is none.
@@ -14,9 +14,47 @@ mod common;
 
 use common::*;
 use ojas_core::{
-    AttentionOpts, BackendFloat, BackendId, BackendModule, Conv2dParams, ConvTranspose2dParams,
-    DType, OjasError, Tensor, SAM_AUTOCAST_POLICY,
+    BackendId, BackendModule, Conv2dParams, ConvTranspose2dParams, OjasError, Tensor,
+    SAM_AUTOCAST_POLICY,
 };
+
+/// The 34 `SAM_AUTOCAST_POLICY` ops implemented on `WgpuBackend` in Phase 1.
+const PHASE1_IMPLEMENTED: &[&str] = &[
+    "attention_forward",
+    "attention_forward_saving",
+    "attention_backward",
+    "linear_bias_forward",
+    "linear_bias_backward",
+    "layer_norm_forward",
+    "layer_norm_backward",
+    "relu_forward",
+    "relu_backward",
+    "gelu_erf_forward",
+    "gelu_erf_backward",
+    "gelu_tanh_forward",
+    "gelu_tanh_backward",
+    "tanh_forward",
+    "tanh_backward",
+    "scale_forward",
+    "broadcast_add_forward",
+    "broadcast_add_backward",
+    "broadcast_mul_forward",
+    "broadcast_mul_backward",
+    "softmax_forward",
+    "softmax_backward",
+    "l2_normalize_forward",
+    "l2_normalize_backward",
+    "seq_mean_forward",
+    "seq_mean_backward",
+    "reduce_sum",
+    "reduce_sum_backward",
+    "reduce_mean",
+    "reduce_mean_backward",
+    "concat",
+    "slice",
+    "slice_backward",
+    "fill",
+];
 
 /// A device tensor of `shape` filled from `seed`.
 fn dev(seed: u64, shape: &[usize]) -> Tensor {
@@ -37,40 +75,15 @@ fn refusal<T>(label: &str, got: Result<T, OjasError>) -> (&'static str, String) 
 }
 
 #[test]
-fn every_sam_op_is_the_refusing_default_on_wgpu() {
+fn every_unimplemented_sam_op_is_the_refusing_default_on_wgpu() {
     let g = gpu();
-    let x = dev(1, &[2, 8]);
     let img = dev(2, &[1, 4, 4, 4]);
     let w4 = dev(3, &[4]);
     let b4 = dev(4, &[4]);
-    let w8 = dev(5, &[8]);
-    let b8 = dev(6, &[8]);
-    let q = dev(7, &[1, 2, 4, 8]);
-    let o = dev(8, &[1, 2, 4, 8]);
-    let lse = dev(9, &[1, 2, 4]);
     let tab = dev(10, &[4, 4]);
     let rope_x = dev(11, &[1, 4, 2, 8]);
-    let opts = AttentionOpts::default();
 
     let mut seen: Vec<(&'static str, String)> = vec![
-        refusal(
-            "attention_forward",
-            g.attention_forward(&q, &q, &q, opts).map(drop),
-        ),
-        refusal(
-            "attention_forward_saving",
-            g.attention_forward_saving(&q, &q, &q, opts).map(drop),
-        ),
-        refusal(
-            "attention_backward",
-            g.attention_backward(&q, &q, &q, &o, &lse, &o, opts, false)
-                .map(drop),
-        ),
-        refusal(
-            "linear_bias_forward",
-            g.linear_bias_forward(&dev(12, &[3, 4]), &dev(13, &[5, 4]), &dev(14, &[5]))
-                .map(drop),
-        ),
         refusal(
             "conv2d_forward",
             g.conv2d_forward(
@@ -114,53 +127,13 @@ fn every_sam_op_is_the_refusing_default_on_wgpu() {
             .map(drop),
         ),
         refusal(
+            "max_pool2d_forward",
+            g.max_pool2d_forward(&img, [2, 2], [2, 2]).map(drop),
+        ),
+        refusal(
             "max_pool2d_backward",
             g.max_pool2d_backward(&img, &dev(27, &[1, 4, 2, 2]), [2, 2], [2, 2])
                 .map(drop),
-        ),
-        refusal(
-            "linear_bias_backward",
-            g.linear_bias_backward(
-                &dev(28, &[3, 4]),
-                &dev(29, &[5, 4]),
-                &dev(30, &[5]),
-                &dev(31, &[3, 5]),
-            )
-            .map(drop),
-        ),
-        refusal(
-            "layer_norm_backward",
-            g.layer_norm_backward(&x, &w8, &b8, &x, 1e-5).map(drop),
-        ),
-        refusal(
-            "channel_layer_norm_backward",
-            g.channel_layer_norm_backward(&img, &w4, &b4, &img, 1e-5)
-                .map(drop),
-        ),
-        refusal("gelu_erf_backward", g.gelu_erf_backward(&x, &x).map(drop)),
-        refusal(
-            "broadcast_add_backward",
-            g.broadcast_add_backward(&x, &w8, &x).map(drop),
-        ),
-        refusal(
-            "broadcast_mul_backward",
-            g.broadcast_mul_backward(&x, &w8, &x).map(drop),
-        ),
-        refusal("softmax_backward", g.softmax_backward(&x, &x).map(drop)),
-        refusal("gelu_erf_forward", g.gelu_erf_forward(&x).map(drop)),
-        refusal("relu_forward", g.relu_forward(&x).map(drop)),
-        refusal("scale_forward", g.scale_forward(&x, 2.0).map(drop)),
-        refusal(
-            "broadcast_add_forward",
-            g.broadcast_add_forward(&x, &w8).map(drop),
-        ),
-        refusal(
-            "broadcast_mul_forward",
-            g.broadcast_mul_forward(&x, &w8).map(drop),
-        ),
-        refusal(
-            "max_pool2d_forward",
-            g.max_pool2d_forward(&img, [2, 2], [2, 2]).map(drop),
         ),
         refusal(
             "avg_pool2d_forward",
@@ -182,8 +155,31 @@ fn every_sam_op_is_the_refusing_default_on_wgpu() {
                 .map(drop),
         ),
         refusal(
+            "channel_layer_norm_forward",
+            g.channel_layer_norm_forward(&img, &w4, &b4, 1e-5).map(drop),
+        ),
+        refusal(
+            "channel_layer_norm_backward",
+            g.channel_layer_norm_backward(&img, &w4, &b4, &img, 1e-5)
+                .map(drop),
+        ),
+        refusal(
+            "group_norm_forward",
+            g.group_norm_forward(&img, &w4, &b4, 2, 1e-5).map(drop),
+        ),
+        refusal(
+            "group_norm_backward",
+            g.group_norm_backward(&img, &w4, &b4, &img, 2, 1e-5)
+                .map(drop),
+        ),
+        refusal(
             "interpolate_bilinear_forward",
             g.interpolate_bilinear_forward(&img, [8, 8], false)
+                .map(drop),
+        ),
+        refusal(
+            "interpolate_bilinear_backward",
+            g.interpolate_bilinear_backward(&img, &dev(32, &[1, 4, 8, 8]), false)
                 .map(drop),
         ),
         refusal(
@@ -194,83 +190,22 @@ fn every_sam_op_is_the_refusing_default_on_wgpu() {
             "rope_interleaved_backward",
             g.rope_interleaved_backward(&rope_x, &tab, &tab).map(drop),
         ),
-        refusal(
-            "layer_norm_forward",
-            g.layer_norm_forward(&x, &w8, &b8, 1e-5).map(drop),
-        ),
-        refusal(
-            "channel_layer_norm_forward",
-            g.channel_layer_norm_forward(&img, &w4, &b4, 1e-5).map(drop),
-        ),
-        refusal(
-            "group_norm_forward",
-            g.group_norm_forward(&img, &w4, &b4, 2, 1e-5).map(drop),
-        ),
-        refusal("softmax_forward", g.softmax_forward(&x).map(drop)),
-        refusal(
-            "group_norm_backward",
-            g.group_norm_backward(&img, &w4, &b4, &img, 2, 1e-5)
-                .map(drop),
-        ),
-        refusal("gelu_tanh_forward", g.gelu_tanh_forward(&x).map(drop)),
-        refusal("gelu_tanh_backward", g.gelu_tanh_backward(&x, &x).map(drop)),
-        refusal(
-            "interpolate_bilinear_backward",
-            g.interpolate_bilinear_backward(&img, &dev(32, &[1, 4, 8, 8]), false)
-                .map(drop),
-        ),
-        refusal(
-            "seq_mean_forward",
-            g.seq_mean_forward(&dev(33, &[2, 3, 8]), &up(&host_u32(&[3, 2], &[2])))
-                .map(drop),
-        ),
-        refusal(
-            "seq_mean_backward",
-            g.seq_mean_backward(
-                &dev(34, &[2, 3, 8]),
-                &up(&host_u32(&[3, 2], &[2])),
-                &dev(35, &[2, 8]),
-            )
-            .map(drop),
-        ),
-        refusal(
-            "l2_normalize_forward",
-            g.l2_normalize_forward(&x, 1e-12).map(drop),
-        ),
-        refusal(
-            "l2_normalize_backward",
-            g.l2_normalize_backward(&x, &dev(36, &[2, 8]), 1e-12)
-                .map(drop),
-        ),
-        refusal("concat", g.concat(&[&x, &x], 0).map(drop)),
-        refusal("slice", g.slice(&x, 0, 0, 1).map(drop)),
-        refusal(
-            "slice_backward",
-            g.slice_backward(&dev(34, &[1, 8]), &[2, 8], 0, 0).map(drop),
-        ),
-        refusal("relu_backward", g.relu_backward(&x, &x).map(drop)),
-        refusal("tanh_forward", g.tanh_forward(&x).map(drop)),
-        refusal("tanh_backward", g.tanh_backward(&x, &x).map(drop)),
-        refusal("reduce_sum", g.reduce_sum(&x, 1).map(drop)),
-        refusal(
-            "reduce_sum_backward",
-            g.reduce_sum_backward(&dev(37, &[2]), &[2, 8], 1).map(drop),
-        ),
-        refusal("reduce_mean", g.reduce_mean(&x, 0).map(drop)),
-        refusal(
-            "reduce_mean_backward",
-            g.reduce_mean_backward(&w8, &[2, 8], 0).map(drop),
-        ),
-        refusal("fill", g.fill(&[2, 2], DType::F32, 1.0).map(drop)),
     ];
 
-    // The list above is the policy's list: a SAM op added to the policy
-    // without a case here fails this assertion.
-    let mut want: Vec<&str> = SAM_AUTOCAST_POLICY.iter().map(|(name, _)| *name).collect();
+    // The list above plus PHASE1_IMPLEMENTED is the policy's list: a SAM op
+    // added to the policy without a case here fails this assertion.
+    let mut want: Vec<&str> = SAM_AUTOCAST_POLICY
+        .iter()
+        .map(|(name, _)| *name)
+        .filter(|name| !PHASE1_IMPLEMENTED.contains(name))
+        .collect();
     let mut got: Vec<&str> = seen.iter().map(|(op, _)| *op).collect();
     want.sort_unstable();
     got.sort_unstable();
-    assert_eq!(got, want, "the refusals cover exactly SAM_AUTOCAST_POLICY");
+    assert_eq!(
+        got, want,
+        "the refusals cover exactly the unimplemented spatial ops in SAM_AUTOCAST_POLICY"
+    );
 
     // Each refusal is the default's, under the op's own name, from this
     // backend.

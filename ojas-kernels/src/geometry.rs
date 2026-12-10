@@ -199,6 +199,34 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
     ),
     ("decay_fwd", GridKind::Folded("lane i >= word 0 (elements)")),
     ("decay_bwd", GridKind::Folded("lane i >= word 0 (elements)")),
+    ("relu_fwd", GridKind::Folded("lane i >= word 0 (elements)")),
+    ("relu_bwd", GridKind::Folded("lane i >= word 0 (elements)")),
+    (
+        "gelu_erf_fwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "gelu_erf_bwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "gelu_tanh_fwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "gelu_tanh_bwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    ("tanh_fwd", GridKind::Folded("lane i >= word 0 (elements)")),
+    ("tanh_bwd", GridKind::Folded("lane i >= word 0 (elements)")),
+    (
+        "bcast_binary",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "bias_add_rows",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
     // hybrid.wgsl: one lane per element, or one workgroup per row.
     ("conv1d_fwd", GridKind::Folded("lane i >= word 0 (elements)")),
     ("conv1d_dpre", GridKind::Folded("lane i >= word 0 (elements)")),
@@ -283,6 +311,22 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
         "narrow_bf16",
         GridKind::Folded("lane 2 * j >= word 0 (elements)"),
     ),
+    (
+        "concat_part",
+        GridKind::Folded("lane i >= word 0 (part elements)"),
+    ),
+    (
+        "slice_fwd",
+        GridKind::Folded("lane i >= word 0 (slice elements)"),
+    ),
+    (
+        "slice_bwd",
+        GridKind::Folded("lane i >= word 0 (input elements)"),
+    ),
+    (
+        "fill_words",
+        GridKind::Folded("lane i >= word 0 (words)"),
+    ),
     // norm.wgsl: `256 / width` rows per workgroup.
     (
         "rms_fwd",
@@ -290,6 +334,30 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
     ),
     (
         "rms_bwd",
+        GridKind::Folded("first row of the workgroup >= word 0 (rows)"),
+    ),
+    (
+        "ln_fwd",
+        GridKind::Folded("first row of the workgroup >= word 0 (rows)"),
+    ),
+    (
+        "ln_bwd",
+        GridKind::Folded("first row of the workgroup >= word 0 (rows)"),
+    ),
+    (
+        "softmax_fwd",
+        GridKind::Folded("first row of the workgroup >= word 0 (rows)"),
+    ),
+    (
+        "softmax_bwd",
+        GridKind::Folded("first row of the workgroup >= word 0 (rows)"),
+    ),
+    (
+        "l2_norm_fwd",
+        GridKind::Folded("first row of the workgroup >= word 0 (rows)"),
+    ),
+    (
+        "l2_norm_bwd",
         GridKind::Folded("first row of the workgroup >= word 0 (rows)"),
     ),
     // optim.wgsl: one lane per element.
@@ -354,6 +422,26 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
             "grid (cols / 256, row chunks) are the real axes, the chunks sized to fit the y limit; lane c >= cols returns",
         ),
     ),
+    (
+        "bcast_reduce",
+        GridKind::Folded("workgroup out_idx >= word 0 (output elements)"),
+    ),
+    (
+        "seq_mean_fwd",
+        GridKind::Folded("lane i >= word 0 (batch * dim)"),
+    ),
+    (
+        "seq_mean_bwd",
+        GridKind::Folded("lane i >= word 0 (batch * time * dim)"),
+    ),
+    (
+        "reduce_axis",
+        GridKind::Folded("workgroup out_idx >= word 0 (output elements)"),
+    ),
+    (
+        "reduce_axis_bwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
     // clip.wgsl.
     (
         "norm_partial",
@@ -386,6 +474,38 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
         GridKind::Exact(
             "grid (ceil(time / rows), bh / rep), each axis checked; key rows past time are masked",
         ),
+    ),
+    (
+        "gen_attn_fwd",
+        GridKind::Exact(
+            "grid (ceil(tq / rows), bh), each axis checked; query qi >= tq writes nothing",
+        ),
+    ),
+    (
+        "gen_attn_bwd_dr",
+        GridKind::Folded("lane row >= word 2 (query rows)"),
+    ),
+    (
+        "gen_attn_bwd_dq",
+        GridKind::Exact(
+            "grid (ceil(tq / rows), bh), each axis checked; query rows past tq are masked",
+        ),
+    ),
+    (
+        "gen_attn_bwd_dk",
+        GridKind::Exact(
+            "grid (ceil(tk / rows), bh / rep), each axis checked; key rows past tk are masked",
+        ),
+    ),
+    (
+        "gen_attn_bwd_dv",
+        GridKind::Exact(
+            "grid (ceil(tk / rows), bh / rep), each axis checked; key rows past tk are masked",
+        ),
+    ),
+    (
+        "gen_attn_bwd_dbias",
+        GridKind::Folded("lane idx >= bias elements"),
     ),
     (
         "cattn_split",
@@ -776,6 +896,7 @@ mod tests {
             WgslModule::Layout,
             WgslModule::Fault,
             WgslModule::Attention(tiles),
+            WgslModule::GeneralAttention(tiles),
             WgslModule::CachedAttention,
             WgslModule::Clip(1),
             WgslModule::Hybrid,
