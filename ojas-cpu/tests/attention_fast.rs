@@ -44,31 +44,53 @@ fn tensor(values: &[f32], shape: &[usize]) -> Tensor {
     Tensor::from_f32(values, shape, &Budget::new(u64::MAX)).unwrap()
 }
 
-/// `[q, k, v, grad_y]` values and their `[B, H, T, D]` shape.
+/// `[q, k, v, grad_y]` values and their `[B, H, T, D]` shape (with `kv_heads`
+/// for K and V).
 struct Fixture {
     shape: [usize; 4],
+    kv_heads: usize,
     values: [Vec<f32>; 4],
 }
 
 impl Fixture {
     fn new(shape: [usize; 4], seed: u64, amplitude: f32) -> Self {
-        let n: usize = shape.iter().product();
+        Self::with_kv_heads(shape, shape[1], seed, amplitude)
+    }
+
+    fn with_kv_heads(shape: [usize; 4], kv_heads: usize, seed: u64, amplitude: f32) -> Self {
+        let q_n: usize = shape.iter().product();
+        let kv_shape = [shape[0], kv_heads, shape[2], shape[3]];
+        let kv_n: usize = kv_shape.iter().product();
         let mut rng = SplitMix64(seed);
         let values = [
-            rng.vec(n, amplitude),
-            rng.vec(n, amplitude),
-            rng.vec(n, 1.0),
-            rng.vec(n, 1.0),
+            rng.vec(q_n, amplitude),
+            rng.vec(kv_n, amplitude),
+            rng.vec(kv_n, 1.0),
+            rng.vec(q_n, 1.0),
         ];
-        Self { shape, values }
+        Self {
+            shape,
+            kv_heads,
+            values,
+        }
     }
 
     fn tensors(&self) -> [Tensor; 4] {
-        [0, 1, 2, 3].map(|i| tensor(&self.values[i], &self.shape))
+        let kv_shape = [self.shape[0], self.kv_heads, self.shape[2], self.shape[3]];
+        [
+            tensor(&self.values[0], &self.shape),
+            tensor(&self.values[1], &kv_shape),
+            tensor(&self.values[2], &kv_shape),
+            tensor(&self.values[3], &self.shape),
+        ]
     }
 
     fn tag(&self) -> String {
-        format!("{:?}", self.shape)
+        if self.kv_heads == self.shape[1] {
+            format!("{:?}", self.shape)
+        } else {
+            format!("{:?} (kv_heads={})", self.shape, self.kv_heads)
+        }
     }
 }
 
@@ -312,14 +334,22 @@ fn fast_matches_exact_and_f64_across_the_kernel_cutoff() {
     );
 }
 
-/// At or below 256 positions Fast keeps the per-row kernel; above it the
-/// blocked kernel must actually run (its bits differ from Exact's).
+/// Below the calibrated work threshold Fast keeps the per-row kernel; at or
+/// above it (including short sequences `T <= 256`) the blocked GEMM kernel
+/// runs (its bits differ from Exact's).
 #[test]
-fn fast_takes_the_blocked_kernel_only_above_256_positions() {
+fn fast_takes_the_blocked_kernel_at_calibrated_work_threshold() {
     let _serial = serial();
     let fast = backend(7, Numerics::Fast);
     let exact = backend(7, Numerics::Exact);
-    for (time, blocked) in [(256usize, false), (257, true), (1024, true)] {
+    for (time, blocked) in [
+        (8usize, false),
+        (64, true),
+        (128, true),
+        (256, true),
+        (257, true),
+        (1024, true),
+    ] {
         let f = Fixture::new([1, 2, time, 64], 0x5eed + time as u64, 1.0);
         let t = f.tensors();
         let (a, b) = (run(&fast, &t), run(&exact, &t));
@@ -336,11 +366,16 @@ fn fast_bits_do_not_depend_on_the_thread_count() {
         Fixture::new([1, 1, 257, 128], 0x7002, 1.0),
         Fixture::new([2, 3, 300, 64], 0x7003, 4.0),
         Fixture::new([1, 2, 640, 128], 0x7004, 1.0),
+        Fixture::with_kv_heads([1, 8, 128, 64], 2, 0x7005, 1.0),
+        Fixture::with_kv_heads([1, 8, 256, 64], 2, 0x7006, 1.0),
+        // Below FLASH_MIN_LEN with work >= 2 * TASK_WORK and B * Hkv < threads:
+        // exercises chunked_sdpa_backward.
+        Fixture::with_kv_heads([1, 24, 15, 1024], 2, 0x7007, 1.0),
     ];
     for f in &fixtures {
         let t = f.tensors();
         let want = run(&backend(1, Numerics::Fast), &t);
-        for threads in [2usize, 7, 18] {
+        for threads in [2usize, 4, 7, 18] {
             let got = run(&backend(threads, Numerics::Fast), &t);
             for i in 0..4 {
                 assert!(

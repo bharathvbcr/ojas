@@ -27,11 +27,16 @@
 
 use std::ops::Range;
 
-use ojas_core::{attention_scale, exp_exact, AttentionBias, AttentionDims, Budget, OjasError};
+use ojas_core::{
+    attention_scale, exp_exact, AttentionBias, AttentionDims, Budget, Numerics, OjasError,
+};
 
 use super::{
-    dot_up, fill_parts, mix_values, pack_keys, row, saxpy_up, score_range, softmax_range, TASK_WORK,
+    dot_up, fill_parts, flash, mix_values, pack_keys, row, saxpy_up, score_range, softmax_range,
+    CHUNKED_MAX_GROUPS, FLASH_MIN_HEAD_WORK, FLASH_MIN_LEN, TASK_WORK,
 };
+use crate::exp::exp2_affine;
+use crate::gemm::{gemm, scratch, Mat};
 use crate::pool::{scoped, Exec};
 use crate::validate::{nonfinite, product, room_for, shape};
 
@@ -185,6 +190,17 @@ impl Geom {
         Some(&data[at..at + self.kv_len])
     }
 
+    /// Keys per query row at most: `Tk`, the causal window, or `2 * radius + 1`.
+    fn span(&self) -> usize {
+        if let Some(w) = self.window {
+            w.min(self.kv_len)
+        } else if let Some(r) = self.radius {
+            r.saturating_mul(2).saturating_add(1).min(self.kv_len)
+        } else {
+            self.kv_len
+        }
+    }
+
     /// Multiply-adds of one pass over every key: `B*H*Tq*Tk*D`.
     fn work(&self) -> usize {
         self.batch
@@ -193,6 +209,17 @@ impl Geom {
             .saturating_mul(self.kv_len)
             .saturating_mul(self.dim)
     }
+}
+
+/// Whether `general::attention_{forward,backward}` under `Numerics::Fast`
+/// should run the blocked GEMM path.
+fn use_flash_general(g: &Geom) -> bool {
+    g.batch > 0
+        && g.heads > 0
+        && g.dim > 0
+        && g.q_len >= FLASH_MIN_LEN
+        && g.kv_len >= FLASH_MIN_LEN
+        && g.q_len.saturating_mul(g.span()).saturating_mul(g.dim) >= FLASH_MIN_HEAD_WORK
 }
 
 /// `scores[j] += bias[j]` for `j` in `keys`; a non-finite sum is refused.
@@ -313,6 +340,9 @@ pub(crate) fn attention_forward(
         ));
     }
     check_extras(op, &g, &extras, true)?;
+    if exec.numerics == Numerics::Fast && use_flash_general(&g) {
+        return fast_forward(op, budget, exec, [q, k, v], extras, g, [out, lse]);
+    }
     let planes = g.batch * g.heads;
     let work = g.work();
     let tasks = (work / TASK_WORK).min(exec.pool.threads().saturating_mul(2));
@@ -471,10 +501,32 @@ pub(crate) fn attention_backward(
         ));
     }
     check_extras(op, &g, &extras, true)?;
+    if exec.numerics == Numerics::Fast && use_flash_general(&g) {
+        return fast_backward(
+            op,
+            budget,
+            exec,
+            [q, k, v, lse, grad_y],
+            extras,
+            g,
+            [gq, gk, gv],
+        );
+    }
+    let groups = g.batch * g.kv_heads;
+    if exec.numerics == Numerics::Fast && groups < CHUNKED_MAX_GROUPS && g.work() >= 2 * TASK_WORK {
+        return chunked_backward(
+            op,
+            budget,
+            exec,
+            [q, k, v, out, lse, grad_y],
+            extras,
+            g,
+            [gq, gk, gv],
+        );
+    }
     // One KV group is an independent reduction: its `rep` query heads are
     // contiguous and accumulate into the same grad_k / grad_v in increasing
     // query-head order, so a group is never split.
-    let groups = g.batch * g.kv_heads;
     let inflight = in_flight(exec, g.work(), groups);
     let _hold = room_for(op, budget, backward_scratch(op, &g, inflight)?)?;
     let cancel = exec.pool.cancel_hook();
@@ -580,6 +632,586 @@ fn backward_head(
             saxpy_up(&mut grad_q[i * dim..(i + 1) * dim], row(k, j, dim), coef);
             saxpy_up(&mut grad_k[j * dim..(j + 1) * dim], q_row, coef);
             saxpy_up(&mut grad_v[j * dim..(j + 1) * dim], gy_row, p);
+        }
+    }
+    Ok(())
+}
+
+/// Union of visible key indices across query rows `qb..qb + nq` for a batch
+/// row with key length `len`, or `None` when no row in the block sees a key.
+fn block_key_range(g: &Geom, len: usize, qb: usize, nq: usize) -> Option<(usize, usize)> {
+    let mut lo = usize::MAX;
+    let mut hi = 0usize;
+    for i in qb..qb + nq {
+        let keys = g.keys(len, i);
+        if !keys.is_empty() {
+            lo = lo.min(keys.start);
+            hi = hi.max(keys.end);
+        }
+    }
+    (lo < hi).then_some((lo, hi))
+}
+
+/// Upper bound on keys any query block of `bq` rows spans.
+fn block_max_keys(g: &Geom, bq: usize) -> usize {
+    if g.causal {
+        match g.window {
+            Some(w) => bq.saturating_add(w).saturating_sub(1).min(g.kv_len),
+            None => g.kv_len,
+        }
+    } else if let Some(r) = g.radius {
+        bq.saturating_add(r.saturating_mul(2)).min(g.kv_len)
+    } else {
+        g.kv_len
+    }
+}
+
+/// Even block cuts of `0..blocks` into at most `flash::CHUNKS` non-empty
+/// chunks, depending only on `blocks`.
+fn even_block_cuts(blocks: usize) -> Vec<usize> {
+    let chunks = flash::CHUNKS.min(blocks).max(1);
+    let mut cuts = Vec::with_capacity(chunks + 1);
+    cuts.push(0);
+    for c in 1..chunks {
+        let cut = c * blocks / chunks;
+        if cut > *cuts.last().unwrap_or(&0) && cut < blocks {
+            cuts.push(cut);
+        }
+    }
+    cuts.push(blocks);
+    cuts
+}
+
+/// Blocked GEMM forward for `Numerics::Fast` general attention supporting
+/// additive bias, key lengths, dead rows, causal windows, and radius bands.
+#[allow(clippy::too_many_arguments)]
+fn fast_forward(
+    op: &'static str,
+    budget: &Budget,
+    exec: Exec<'_>,
+    [q, k, v]: [&[f32]; 3],
+    extras: Extras<'_>,
+    g: Geom,
+    [out, lse]: Out<'_>,
+) -> Result<(), OjasError> {
+    let planes = g.batch * g.heads;
+    let dim = g.dim;
+    let bq = flash::block_rows(g.q_len);
+    let blocks = g.q_len.div_ceil(bq);
+    let tasks = planes * blocks;
+    let inner = flash::inner_pool(exec);
+    let (nq, width, sx) = (bq.min(g.q_len), block_max_keys(&g, bq), flash::fast(&inner));
+    let per_task = flash::sum(
+        op,
+        &[
+            flash::mul(op, nq, dim)?,
+            2 * nq,
+            flash::mul(op, nq, width)?,
+            scratch(op, sx, nq, dim, width)?,
+            scratch(op, sx, nq, width, dim)?,
+        ],
+    )?;
+    let inflight = in_flight(exec, g.work(), tasks);
+    let _hold = room_for(op, budget, flash::mul(op, inflight, per_task)?)?;
+    let cancel = exec.pool.cancel_hook();
+    let rows: Vec<usize> = (0..tasks)
+        .map(|i| {
+            let b = i % blocks;
+            bq.min(g.q_len - b * bq)
+        })
+        .collect();
+    let lens: Vec<usize> = rows.iter().map(|r| r * dim).collect();
+    let parts: Vec<(&mut [f32], &mut [f32])> = scoped::cut(out, &lens)?
+        .into_iter()
+        .zip(scoped::cut(lse, &rows)?)
+        .collect();
+    let rep = g.rep();
+    let (q_stride, kv_stride) = (g.q_plane_len(), g.kv_plane_len());
+    fill_parts(exec, g.work(), parts, |task, (out_part, lse_part)| {
+        cancel()?;
+        let (plane, block_idx) = (task / blocks, task % blocks);
+        let (b_idx, h_idx) = (plane / g.heads, plane % g.heads);
+        let qb = block_idx * bq;
+        let nq = bq.min(g.q_len - qb);
+        let len = g.len_of(extras.key_lens, b_idx);
+        let Some((lo, hi)) = block_key_range(&g, len, qb, nq) else {
+            return Ok(());
+        };
+        let w = hi - lo;
+        let sx = flash::fast(&inner);
+        let kv_plane = b_idx * g.kv_heads + h_idx / rep;
+        let kv_base = kv_plane * kv_stride;
+        let span = kv_base + lo * dim..kv_base + hi * dim;
+        let qm = flash::rows_of(q, plane * q_stride, qb, nq, dim);
+        let km = Mat::row_major(&k[span.clone()], w, dim);
+        let mut s = gemm(op, sx, &qm, &km.t())?;
+        let (inv, row_lse) =
+            fast_softmax_rows(op, &mut s, &g, extras, (b_idx, h_idx), len, qb, nq, lo)?;
+        let pm = Mat::row_major(&s, nq, w);
+        let vm = Mat::row_major(&v[span], w, dim);
+        let mut o = gemm(op, sx, &pm, &vm)?;
+        flash::scale_rows(&mut o, &inv, dim);
+        if o.len() != out_part.len() || row_lse.len() != lse_part.len() {
+            return Err(shape(op, "attention output block does not match its rows"));
+        }
+        out_part.copy_from_slice(&o);
+        lse_part.copy_from_slice(&row_lse);
+        Ok(())
+    })?;
+    Ok(())
+}
+
+/// Applies scale, optional bias, mask, and `exp2_affine` softmax over one
+/// query block `[nq, hi - lo]`, returning `(inv_sum, lse)` per row.
+#[allow(clippy::too_many_arguments)]
+fn fast_softmax_rows(
+    op: &'static str,
+    s: &mut [f32],
+    g: &Geom,
+    extras: Extras<'_>,
+    (b_idx, h_idx): (usize, usize),
+    len: usize,
+    qb: usize,
+    nq: usize,
+    lo: usize,
+) -> Result<(Vec<f32>, Vec<f32>), OjasError> {
+    let c = std::f32::consts::LOG2_E;
+    let width = s.len() / nq.max(1);
+    let mut inv = Vec::with_capacity(nq);
+    let mut lse = Vec::with_capacity(nq);
+    for (i, row) in s.chunks_exact_mut(width).take(nq).enumerate() {
+        let qi = qb + i;
+        let keys = g.keys(len, qi);
+        if keys.is_empty() {
+            row.fill(0.0);
+            inv.push(0.0);
+            lse.push(0.0);
+            continue;
+        }
+        let span = keys.start - lo..keys.end - lo;
+        if let Some(bias_row) = g.bias_row(extras.bias, b_idx, h_idx, qi) {
+            for (slot, &bval) in row[span.clone()].iter_mut().zip(&bias_row[keys.clone()]) {
+                *slot = *slot * g.scale + bval;
+            }
+        } else {
+            for slot in &mut row[span.clone()] {
+                *slot *= g.scale;
+            }
+        }
+        let max = flash::max_finite(&row[span.clone()]).ok_or_else(|| nonfinite(op))?;
+        let off = -(max * c);
+        let total = exp2_affine(&mut row[span.clone()], c, off);
+        inv.push(1.0 / total);
+        let row_lse = -f64::from(off) * std::f64::consts::LN_2 + f64::from(total).ln();
+        lse.push(row_lse as f32);
+        row[..span.start].fill(0.0);
+        row[span.end..].fill(0.0);
+    }
+    Ok((inv, lse))
+}
+
+/// Union key range `(klo, khi)` over all blocks in chunk `c` for a batch row
+/// with key length `len`, or `None` if no row in the chunk sees a key.
+fn chunk_key_range(
+    g: &Geom,
+    len: usize,
+    cuts: &[usize],
+    c: usize,
+    bq: usize,
+) -> Option<(usize, usize)> {
+    let row0 = cuts[c] * bq;
+    let row1 = (cuts[c + 1] * bq).min(g.q_len);
+    block_key_range(g, len, row0, row1 - row0)
+}
+
+/// Blocked GEMM backward for `Numerics::Fast` general attention. Splits across
+/// `(query_head, query_chunk)` with fixed-order ascending chunk and increasing
+/// query-head reduction of `dK` and `dV` partials.
+#[allow(clippy::too_many_arguments)]
+fn fast_backward(
+    op: &'static str,
+    budget: &Budget,
+    exec: Exec<'_>,
+    [q, k, v, lse, grad_y]: [&[f32]; 5],
+    extras: Extras<'_>,
+    g: Geom,
+    [grad_q, grad_k, grad_v]: Grads<'_>,
+) -> Result<(), OjasError> {
+    let planes = g.batch * g.heads;
+    let dim = g.dim;
+    let bq = flash::block_rows(g.q_len);
+    let blocks = g.q_len.div_ceil(bq);
+    let cuts = if g.causal {
+        flash::chunk_cuts(blocks)
+    } else {
+        even_block_cuts(blocks)
+    };
+    let chunks = cuts.len() - 1;
+    let tasks = planes * chunks;
+    let inner = flash::inner_pool(exec);
+    let (nq, width, sx) = (bq.min(g.q_len), block_max_keys(&g, bq), flash::fast(&inner));
+    let per_task = flash::sum(
+        op,
+        &[
+            flash::mul(op, nq, dim)?,
+            nq,
+            flash::mul(op, 2 * nq, width)?,
+            flash::mul(op, 2 * width, dim)?,
+            flash::mul(op, scratch(op, sx, nq, dim, width)?, 2)?,
+            scratch(op, sx, nq, width, dim)?,
+            flash::mul(op, scratch(op, sx, width, nq, dim)?, 2)?,
+        ],
+    )?;
+    let mut partial_rows = 0usize;
+    for b_idx in 0..g.batch {
+        let len = g.len_of(extras.key_lens, b_idx);
+        let mut batch_rows = 0usize;
+        for c in 0..chunks {
+            if let Some((klo, khi)) = chunk_key_range(&g, len, &cuts, c, bq) {
+                batch_rows = batch_rows
+                    .checked_add(khi - klo)
+                    .ok_or_else(|| scratch_overflow(op))?;
+            }
+        }
+        partial_rows = partial_rows
+            .checked_add(flash::mul(op, g.heads, batch_rows)?)
+            .ok_or_else(|| scratch_overflow(op))?;
+    }
+    let partials_words = flash::mul(op, partial_rows, 2 * dim)?;
+    let inflight = in_flight(exec, g.work(), tasks);
+    let hold = flash::sum(op, &[partials_words, flash::mul(op, inflight, per_task)?])?;
+    let _hold = room_for(op, budget, hold)?;
+    let cancel = exec.pool.cancel_hook();
+    let dq_lens: Vec<usize> = (0..tasks)
+        .map(|task| {
+            let c = task % chunks;
+            ((cuts[c + 1] * bq).min(g.q_len) - cuts[c] * bq) * dim
+        })
+        .collect();
+    let rep = g.rep();
+    let (q_stride, kv_stride) = (g.q_plane_len(), g.kv_plane_len());
+    let partials = fill_parts(
+        exec,
+        g.work(),
+        scoped::cut(grad_q, &dq_lens)?,
+        |task, dq| {
+            let (plane, c) = (task / chunks, task % chunks);
+            let (b_idx, h_idx) = (plane / g.heads, plane % g.heads);
+            let len = g.len_of(extras.key_lens, b_idx);
+            let Some((klo, khi)) = chunk_key_range(&g, len, &cuts, c, bq) else {
+                return Ok::<(usize, Vec<f32>, Vec<f32>), OjasError>((0, Vec::new(), Vec::new()));
+            };
+            let (first, last) = (cuts[c], cuts[c + 1]);
+            let row0 = first * bq;
+            let base = plane * q_stride;
+            let kv_plane = b_idx * g.kv_heads + h_idx / rep;
+            let kv_base = kv_plane * kv_stride;
+            let sx = flash::fast(&inner);
+            let mut dk = vec![0.0f32; (khi - klo) * dim];
+            let mut dv = vec![0.0f32; (khi - klo) * dim];
+            for b_blk in first..last {
+                cancel()?;
+                let qb = b_blk * bq;
+                let nq = bq.min(g.q_len - qb);
+                let Some((lo, hi)) = block_key_range(&g, len, qb, nq) else {
+                    continue;
+                };
+                let w = hi - lo;
+                let span = kv_base + lo * dim..kv_base + hi * dim;
+                let qm = flash::rows_of(q, base, qb, nq, dim);
+                let gm = flash::rows_of(grad_y, base, qb, nq, dim);
+                let km = Mat::row_major(&k[span.clone()], w, dim);
+                let vm = Mat::row_major(&v[span], w, dim);
+                let lse_rows = plane * g.q_len + qb..plane * g.q_len + qb + nq;
+                let mut p = gemm(op, sx, &qm, &km.t())?;
+                fast_probs_from_lse(
+                    op,
+                    &mut p,
+                    &g,
+                    extras,
+                    (b_idx, h_idx),
+                    len,
+                    qb,
+                    lo,
+                    &lse[lse_rows],
+                )?;
+                let mut ds = gemm(op, sx, &gm, &vm.t())?;
+                fast_score_grads(op, &p, &mut ds, nq, &g, len, qb, lo)?;
+                let pm = Mat::row_major(&p, nq, w);
+                let dsm = Mat::row_major(&ds, nq, w);
+                let dq_rows = (qb - row0) * dim..(qb + nq - row0) * dim;
+                let block_dq = gemm(op, sx, &dsm, &km)?;
+                dq.get_mut(dq_rows)
+                    .filter(|r| r.len() == block_dq.len())
+                    .ok_or_else(|| shape(op, "attention dQ block does not match its rows"))?
+                    .copy_from_slice(&block_dq);
+                let at = (lo - klo) * dim..(hi - klo) * dim;
+                flash::add_into(&mut dk[at.clone()], &gemm(op, sx, &dsm.t(), &qm)?);
+                flash::add_into(&mut dv[at], &gemm(op, sx, &pm.t(), &gm)?);
+            }
+            Ok((klo, dk, dv))
+        },
+    )?;
+    // Fixed-order reduction: task = plane * chunks + c visits query heads in
+    // increasing order and chunks in ascending order.
+    for (task, (klo, dk, dv)) in partials.into_iter().enumerate() {
+        if dk.is_empty() {
+            continue;
+        }
+        let plane = task / chunks;
+        let (b_idx, h_idx) = (plane / g.heads, plane % g.heads);
+        let kv_plane = b_idx * g.kv_heads + h_idx / rep;
+        let base = kv_plane * kv_stride + klo * dim;
+        flash::add_into(&mut grad_k[base..base + dk.len()], &dk);
+        flash::add_into(&mut grad_v[base..base + dv.len()], &dv);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fast_probs_from_lse(
+    op: &'static str,
+    s: &mut [f32],
+    g: &Geom,
+    extras: Extras<'_>,
+    (b_idx, h_idx): (usize, usize),
+    len: usize,
+    qb: usize,
+    lo: usize,
+    lse: &[f32],
+) -> Result<(), OjasError> {
+    let c = std::f32::consts::LOG2_E;
+    let width = s.len() / lse.len().max(1);
+    for (i, (row, &l)) in s.chunks_exact_mut(width).zip(lse).enumerate() {
+        let qi = qb + i;
+        let keys = g.keys(len, qi);
+        if keys.is_empty() {
+            row.fill(0.0);
+            continue;
+        }
+        if !l.is_finite() {
+            return Err(nonfinite(op));
+        }
+        let span = keys.start - lo..keys.end - lo;
+        if let Some(bias_row) = g.bias_row(extras.bias, b_idx, h_idx, qi) {
+            for (slot, &bval) in row[span.clone()].iter_mut().zip(&bias_row[keys.clone()]) {
+                *slot = *slot * g.scale + bval;
+            }
+        } else {
+            for slot in &mut row[span.clone()] {
+                *slot *= g.scale;
+            }
+        }
+        let max = flash::max_finite(&row[span.clone()]).ok_or_else(|| nonfinite(op))?;
+        let off = -(max * c);
+        exp2_affine(&mut row[span.clone()], c, off);
+        let corr = (-f64::from(l) * std::f64::consts::LOG2_E - f64::from(off)).exp2() as f32;
+        for p in &mut row[span.clone()] {
+            *p *= corr;
+        }
+        row[..span.start].fill(0.0);
+        row[span.end..].fill(0.0);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fast_score_grads(
+    op: &'static str,
+    p: &[f32],
+    dp: &mut [f32],
+    nq: usize,
+    g: &Geom,
+    len: usize,
+    qb: usize,
+    lo: usize,
+) -> Result<(), OjasError> {
+    let width = (p.len() / nq.max(1)).max(1);
+    for (i, (p_row, d_row)) in p
+        .chunks_exact(width)
+        .zip(dp.chunks_exact_mut(width))
+        .enumerate()
+    {
+        let qi = qb + i;
+        let keys = g.keys(len, qi);
+        if keys.is_empty() {
+            d_row.fill(0.0);
+            continue;
+        }
+        let span = keys.start - lo..keys.end - lo;
+        let delta = flash::dot8(&p_row[span.clone()], &d_row[span.clone()]);
+        if !delta.is_finite() {
+            return Err(nonfinite(op));
+        }
+        for (slot, &prob) in d_row[span.clone()].iter_mut().zip(&p_row[span.clone()]) {
+            *slot = g.scale * (prob * (*slot - delta));
+        }
+        d_row[..span.start].fill(0.0);
+        d_row[span.end..].fill(0.0);
+    }
+    Ok(())
+}
+
+/// Deterministic chunked fallback backward for `Numerics::Fast` general
+/// attention when `batch * kv_heads < threads`: splits across query heads and
+/// query chunks, charging partial scratch to `Budget` and reducing in fixed
+/// ascending chunk and increasing query-head order.
+#[allow(clippy::too_many_arguments)]
+fn chunked_backward(
+    op: &'static str,
+    budget: &Budget,
+    exec: Exec<'_>,
+    [q, k, v, out, lse, grad_y]: [&[f32]; 6],
+    extras: Extras<'_>,
+    g: Geom,
+    [grad_q, grad_k, grad_v]: Grads<'_>,
+) -> Result<(), OjasError> {
+    let planes = g.batch * g.heads;
+    let dim = g.dim;
+    let chunks = flash::CHUNKS.min(g.q_len).max(1);
+    let cuts = even_cuts(g.q_len, chunks);
+    let active_cuts: Vec<Range<usize>> = cuts
+        .windows(2)
+        .filter(|w| w[0] < w[1])
+        .map(|w| w[0]..w[1])
+        .collect();
+    let chunks = active_cuts.len();
+    let tasks = planes * chunks;
+    let inflight = in_flight(exec, g.work(), tasks);
+    let per_task = flash::mul(op, g.kv_len, 2)?;
+    let mut partial_rows = 0usize;
+    for b_idx in 0..g.batch {
+        let len = g.len_of(extras.key_lens, b_idx);
+        let mut batch_rows = 0usize;
+        for rows in &active_cuts {
+            if let Some((klo, khi)) = block_key_range(&g, len, rows.start, rows.len()) {
+                batch_rows = batch_rows
+                    .checked_add(khi - klo)
+                    .ok_or_else(|| scratch_overflow(op))?;
+            }
+        }
+        partial_rows = partial_rows
+            .checked_add(flash::mul(op, g.heads, batch_rows)?)
+            .ok_or_else(|| scratch_overflow(op))?;
+    }
+    let partials_words = flash::mul(op, partial_rows, 2 * dim)?;
+    let hold = flash::sum(op, &[partials_words, flash::mul(op, inflight, per_task)?])?;
+    let _hold = room_for(op, budget, hold)?;
+    let cancel = exec.pool.cancel_hook();
+    let dq_lens: Vec<usize> = (0..tasks)
+        .map(|task| active_cuts[task % chunks].len() * dim)
+        .collect();
+    let rep = g.rep();
+    let (q_stride, kv_stride) = (g.q_plane_len(), g.kv_plane_len());
+    let partials = fill_parts(
+        exec,
+        g.work(),
+        scoped::cut(grad_q, &dq_lens)?,
+        |task, dq| {
+            let (plane, c) = (task / chunks, task % chunks);
+            let (b_idx, h_idx) = (plane / g.heads, plane % g.heads);
+            let rows = active_cuts[c].clone();
+            let len = g.len_of(extras.key_lens, b_idx);
+            let Some((klo, khi)) = block_key_range(&g, len, rows.start, rows.len()) else {
+                return Ok::<(usize, Vec<f32>, Vec<f32>), OjasError>((0, Vec::new(), Vec::new()));
+            };
+            let span = plane * q_stride..(plane + 1) * q_stride;
+            let kv_plane = b_idx * g.kv_heads + h_idx / rep;
+            let kv_span = kv_plane * kv_stride..(kv_plane + 1) * kv_stride;
+            let mut dk = vec![0.0f32; (khi - klo) * dim];
+            let mut dv = vec![0.0f32; (khi - klo) * dim];
+            backward_head_rows_general(
+                op,
+                [
+                    &q[span.clone()],
+                    &k[kv_span.clone()],
+                    &v[kv_span],
+                    &out[span.clone()],
+                    &lse[plane * g.q_len..(plane + 1) * g.q_len],
+                    &grad_y[span],
+                ],
+                extras,
+                (b_idx, h_idx),
+                rows,
+                klo,
+                &g,
+                cancel.as_ref(),
+                [dq, &mut dk, &mut dv],
+            )?;
+            Ok((klo, dk, dv))
+        },
+    )?;
+    for (task, (klo, dk, dv)) in partials.into_iter().enumerate() {
+        if dk.is_empty() {
+            continue;
+        }
+        let plane = task / chunks;
+        let (b_idx, h_idx) = (plane / g.heads, plane % g.heads);
+        let kv_plane = b_idx * g.kv_heads + h_idx / rep;
+        let base = kv_plane * kv_stride + klo * dim;
+        flash::add_into(&mut grad_k[base..base + dk.len()], &dk);
+        flash::add_into(&mut grad_v[base..base + dv.len()], &dv);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn backward_head_rows_general(
+    op: &'static str,
+    [q, k, v, out, lse, grad_y]: [&[f32]; 6],
+    extras: Extras<'_>,
+    (b, h): (usize, usize),
+    rows: Range<usize>,
+    klo: usize,
+    g: &Geom,
+    cancel: &dyn Fn() -> Result<(), OjasError>,
+    [grad_q, grad_k, grad_v]: Grads<'_>,
+) -> Result<(), OjasError> {
+    let (dim, scale) = (g.dim, g.scale);
+    let len = g.len_of(extras.key_lens, b);
+    let mut probs = vec![0.0f32; g.kv_len];
+    let mut dprobs = vec![0.0f32; g.kv_len];
+    for i in rows.clone() {
+        cancel()?;
+        let keys = g.keys(len, i);
+        if keys.is_empty() {
+            continue;
+        }
+        let q_row = row(q, i, dim);
+        let gy_row = row(grad_y, i, dim);
+        let row_lse = lse[i];
+        let expected = dot_up(gy_row, row(out, i, dim));
+        if !(row_lse.is_finite() && expected.is_finite()) {
+            return Err(nonfinite(op));
+        }
+        let bias = g.bias_row(extras.bias, b, h, i);
+        for j in keys.clone() {
+            let mut score = dot_up(q_row, row(k, j, dim)) * scale;
+            if let Some(bias) = bias {
+                score += bias[j];
+            }
+            if !score.is_finite() {
+                return Err(nonfinite(op));
+            }
+            let p = exp_exact(score - row_lse);
+            if !p.is_finite() {
+                return Err(nonfinite(op));
+            }
+            probs[j] = p;
+            dprobs[j] = dot_up(gy_row, row(v, j, dim));
+        }
+        let local = i - rows.start;
+        for j in keys {
+            let p = probs[j];
+            let coef = scale * (p * (dprobs[j] - expected));
+            saxpy_up(
+                &mut grad_q[local * dim..(local + 1) * dim],
+                row(k, j, dim),
+                coef,
+            );
+            let kj = j - klo;
+            saxpy_up(&mut grad_k[kj * dim..(kj + 1) * dim], q_row, coef);
+            saxpy_up(&mut grad_v[kj * dim..(kj + 1) * dim], gy_row, p);
         }
     }
     Ok(())

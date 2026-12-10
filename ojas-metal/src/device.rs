@@ -318,6 +318,10 @@ const KERNELS: &[&str] = &[
     "ojas_xattn_combine_d16",
     "ojas_xattn_part_d32",
     "ojas_xattn_combine_d32",
+    "ojas_xattn_part_bf16_d16",
+    "ojas_xattn_combine_bf16_d16",
+    "ojas_xattn_part_bf16_d32",
+    "ojas_xattn_combine_bf16_d32",
     "ojas_conv_nchw",
     "ojas_bilinear",
     "ojas_max_pool2d_fwd",
@@ -3597,7 +3601,7 @@ impl Worker {
         // non-finite.
         if qv.n > 0 {
             let groups = (g.t as usize).div_ceil(ATTN_ROWS);
-            let bias_flags = if self.bf16_accum() { 32u32 } else { 0u32 };
+            let bias_flags = 1u32 | if self.bf16_accum() { 32u32 } else { 0u32 };
             self.ktg(&name, groups, g.bh as usize, threads, |b| {
                 bind(b, &qv, 0);
                 bind(b, &kv, 1);
@@ -3618,6 +3622,7 @@ impl Worker {
                 set_u32(b, 1, 16);
                 set_u32(b, 1, 17);
                 set_u32(b, 1, 18);
+                bind(b, &qv, 19);
             })?;
         }
         Ok(self.keep(vec![o, lse]))
@@ -3707,26 +3712,14 @@ impl Worker {
                 g.causal, g.window, g.d, g.splits, g.per_split, g.kv_len
             )));
         }
-        // The flash kernel runs the same call split-K or scalar would, but only
-        // where the TensorOps body covers it: head dim 32, non-causal, no
-        // window, bias or key lengths, and planes the matrix-unit views address.
+        // The flash kernel runs the same call split-K or scalar would, across
+        // all TensorOps-compiled head dims (16..=256), including causal,
+        // windowed, radius-banded, bias, key lengths, and dead rows.
         if g.flash {
-            if tiled
-                || g.causal
-                || g.window != 0
-                || extra.scalar_only()
-                || !matches!(g.d, 32 | 64 | 128 | 256)
-                || g.has_lens
-                || g.kv_len == 0
-            {
+            if tiled || !matches!(g.d, 16 | 32 | 64 | 128 | 256) || g.kv_len == 0 {
                 return Err(metal_err(format!(
-                    "{op}: the flash kernel runs non-causal head dims 32, 64, 128, 256 with no window or key lengths, not causal {} window {} d {} bias {} lens {} splits {}",
-                    g.causal,
-                    g.window,
-                    g.d,
-                    g.bias.is_some(),
-                    g.has_lens,
-                    g.splits
+                    "{op}: the flash kernel runs head dims 16, 32, 64, 128, 256 with non-empty keys, not d {} kv_len {} splits {}",
+                    g.d, g.kv_len, g.splits
                 )));
             }
             attn_plane_fits(op, g.q_len, g.d)?;
@@ -3757,11 +3750,17 @@ impl Worker {
             if qv.n > 0 {
                 // One threadgroup per 32 query rows of a plane, four
                 // simdgroups, no partials: `ojas_attn_fwd_d{width}` (or the
-                // bf16 entry) with `cross`.
+                // bf16 entry) with unified mask flags.
                 let (name, threads) = self.attn_fwd_kernel(g.d)?;
                 let [bias_b, bias_h, bias_q] = g.bias.unwrap_or([1, 1, 1]);
-                let bias_flags = (u32::from(g.bias.is_some()) << 1) | bf16_flag;
-                let bias_buf = bv.as_ref().unwrap_or(&qv);
+                let flags = u32::from(g.causal)
+                    | (u32::from(g.bias.is_some()) << 1)
+                    | (u32::from(g.has_lens) << 2)
+                    | (u32::from(banded) << 3)
+                    | (u32::from(extra.dead_rows) << 4)
+                    | bf16_flag;
+                let window = if banded { extra.radius } else { g.window };
+                let (bias_buf, lens_buf) = (bv.as_ref().unwrap_or(&qv), lv.as_ref().unwrap_or(&qv));
                 self.ktg(&name, q_len.div_ceil(ATTN_ROWS), planes, threads, |b| {
                     bind(b, &qv, 0);
                     bind(b, &kv, 1);
@@ -3772,26 +3771,37 @@ impl Worker {
                     set_u32(b, g.q_len, 6);
                     set_u32(b, g.d, 7);
                     set_u32(b, g.rep, 8);
-                    set_u32(b, 0, 9);
+                    set_u32(b, window, 9);
                     set_f32(b, scale, 10);
                     set_u32(b, g.kv_len, 11);
                     set_u32(b, 1, 12);
                     bind(b, bias_buf, 13);
-                    set_u32(b, bias_flags, 14);
+                    set_u32(b, flags, 14);
                     set_u32(b, bias_b, 15);
                     set_u32(b, bias_h, 16);
                     set_u32(b, bias_q, 17);
                     set_u32(b, g.heads, 18);
+                    bind(b, lens_buf, 19);
                 })?;
             }
         } else if let (true, Some(part)) = (qv.n > 0, part.as_ref()) {
-            let flags =
-                (u32::from(g.bias.is_some()) << 1) | (u32::from(g.has_lens) << 2) | bf16_flag;
+            let flags = (u32::from(g.bias.is_some()) << 1) | (u32::from(g.has_lens) << 2);
             let [bias_b, bias_h, bias_q] = g.bias.unwrap_or([1, 1, 1]);
             let (bias_buf, lens_buf) = (bv.as_ref().unwrap_or(&qv), lv.as_ref().unwrap_or(&qv));
             let rows = u32_of(planes * q_len)?;
+            let (part_kernel, combine_kernel) = if self.bf16_accum() {
+                (
+                    format!("ojas_xattn_part_bf16_d{}", g.d),
+                    format!("ojas_xattn_combine_bf16_d{}", g.d),
+                )
+            } else {
+                (
+                    format!("ojas_xattn_part_d{}", g.d),
+                    format!("ojas_xattn_combine_d{}", g.d),
+                )
+            };
             self.ktg(
-                &format!("ojas_xattn_part_d{}", g.d),
+                &part_kernel,
                 q_len.div_ceil(XA_ROWS),
                 planes * g.splits as usize,
                 XA_ROWS,
@@ -3817,18 +3827,13 @@ impl Worker {
                     set_f32(b, scale, 18);
                 },
             )?;
-            let splits_flag = g.splits | if self.bf16_accum() { 0x8000_0000 } else { 0 };
-            self.k1(
-                &format!("ojas_xattn_combine_d{}", g.d),
-                rows as usize,
-                |b| {
-                    bind(b, part, 0);
-                    bind(b, &o, 1);
-                    bind(b, &lse, 2);
-                    set_u32(b, rows, 3);
-                    set_u32(b, splits_flag, 4);
-                },
-            )?;
+            self.k1(&combine_kernel, rows as usize, |b| {
+                bind(b, part, 0);
+                bind(b, &o, 1);
+                bind(b, &lse, 2);
+                set_u32(b, rows, 3);
+                set_u32(b, g.splits, 4);
+            })?;
         } else if qv.n > 0 {
             let flags = u32::from(g.causal)
                 | (u32::from(g.bias.is_some()) << 1)

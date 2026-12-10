@@ -406,16 +406,18 @@ fn causal_sdpa_scale_mask_and_adversarial() {
     assert_eq!(gv.to_f32_vec().unwrap(), ev);
 
     // T=9 uses an 8-wide key tile plus a remainder, and T=4, D=16 is the tiny step.
+    let exact_cpu = CpuBackend::new(Budget::new(1 << 24)).with_numerics(ojas_core::Numerics::Exact);
     for (time, dim) in [(9usize, 8usize), (4, 16), (32, 64)] {
         let n = time * dim;
         let qv: Vec<f32> = (0..n).map(|i| ((i % 11) as f32 - 5.0) * 0.05).collect();
         let kv: Vec<f32> = (0..n).map(|i| ((i % 5) as f32 - 2.0) * 0.07).collect();
         let vv: Vec<f32> = (0..n).map(|i| ((i % 3) as f32 - 1.0) * 0.11).collect();
-        let q = f32t(&cpu, &qv, &[1, 1, time, dim]);
-        let k = f32t(&cpu, &kv, &[1, 1, time, dim]);
-        let v = f32t(&cpu, &vv, &[1, 1, time, dim]);
+        let q = f32t(&exact_cpu, &qv, &[1, 1, time, dim]);
+        let k = f32t(&exact_cpu, &kv, &[1, 1, time, dim]);
+        let v = f32t(&exact_cpu, &vv, &[1, 1, time, dim]);
         assert_bits(
-            &cpu.causal_sdpa_forward(&q, &k, &v, None)
+            &exact_cpu
+                .causal_sdpa_forward(&q, &k, &v, None)
                 .map(|(y, _)| y)
                 .unwrap()
                 .to_f32_vec()

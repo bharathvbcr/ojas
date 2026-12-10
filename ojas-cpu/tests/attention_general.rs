@@ -451,13 +451,20 @@ fn results_do_not_depend_on_the_thread_count() {
     big.extend(cases().into_iter().take(6));
     for (n, c) in big.iter().enumerate() {
         let one = check(&backend(1, Numerics::Exact), c, 300 + n as u64, 5e-5);
-        for threads in [2, 5] {
+        for threads in [2, 4, 18] {
             let many = check(&backend(threads, Numerics::Exact), c, 300 + n as u64, 5e-5);
-            assert_eq!(one, many, "{c:?}: {threads} threads changed the bits");
+            assert_eq!(one, many, "{c:?}: {threads} threads changed Exact bits");
         }
-        // Fast shares the row kernels: same bits as Exact.
-        let fast = check(&backend(3, Numerics::Fast), c, 300 + n as u64, 5e-5);
-        assert_eq!(one, fast, "{c:?}: Fast changed the bits");
+        // Fast routes qualifying shapes through blocked GEMM: matches f64
+        // oracle within 2e-6 and is deterministic across thread counts.
+        let fast_one = check(&backend(1, Numerics::Fast), c, 300 + n as u64, 2e-6);
+        for threads in [2, 4, 18] {
+            let fast_many = check(&backend(threads, Numerics::Fast), c, 300 + n as u64, 2e-6);
+            assert_eq!(
+                fast_one, fast_many,
+                "{c:?}: {threads} threads changed Fast bits"
+            );
+        }
     }
 }
 
@@ -1037,4 +1044,54 @@ fn a_serial_pass_reserves_one_tasks_scratch_not_one_per_worker() {
         false,
     );
     assert!(grad.is_ok(), "{grad:?}");
+}
+
+/// Under `Numerics::Fast`, general attention blocked GEMM charges all scratch
+/// (including backward chunk partials) to `Budget` and refuses with
+/// `CapacityExceeded` when scratch does not fit.
+#[test]
+fn fast_general_attention_charges_scratch_and_refuses_when_tight() {
+    let c = Case::new(1, 8, 2, 128, 128, 64)
+        .causal(Some(32))
+        .bias([1, 1, 128]);
+    let x = inputs(&c, 88);
+    let built = Built::new(&c, &x);
+    let q_bytes = (c.b * c.h * c.tq * c.d * 4) as u64;
+    let lse_bytes = (c.b * c.h * c.tq * 4) as u64;
+    // Room for outputs + 1 byte, far below blocked GEMM scratch.
+    let tight_fwd = CpuBackend::with_threads(Budget::new(q_bytes + lse_bytes + 4), 4)
+        .unwrap()
+        .with_numerics(Numerics::Fast);
+    let err = tight_fwd
+        .attention_forward_saving(&built.q, &built.k, &built.v, built.opts(&c))
+        .unwrap_err();
+    assert!(
+        matches!(err, OjasError::CapacityExceeded { .. }),
+        "expected CapacityExceeded for fast general forward, got {err:?}"
+    );
+    // Run forward on a roomy backend, then refuse backward on a tight budget.
+    let roomy = backend(4, Numerics::Fast);
+    let (y, lse) = roomy
+        .attention_forward_saving(&built.q, &built.k, &built.v, built.opts(&c))
+        .unwrap();
+    let kv_bytes = (c.b * c.hkv * c.tk * c.d * 4) as u64;
+    let tight_bwd = CpuBackend::with_threads(Budget::new(q_bytes + 2 * kv_bytes + 4), 4)
+        .unwrap()
+        .with_numerics(Numerics::Fast);
+    let err = tight_bwd
+        .attention_backward(
+            &built.q,
+            &built.k,
+            &built.v,
+            &y,
+            &lse,
+            &built.gy,
+            built.opts(&c),
+            false,
+        )
+        .unwrap_err();
+    assert!(
+        matches!(err, OjasError::CapacityExceeded { .. }),
+        "expected CapacityExceeded for fast general backward, got {err:?}"
+    );
 }

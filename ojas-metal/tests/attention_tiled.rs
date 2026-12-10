@@ -139,14 +139,16 @@ impl Operands {
 /// threadgroups of 32 query rows (or at least 56 threadgroups for bias).
 fn flash_dispatched(m: &MetalBackend, c: &Case) -> bool {
     let groups = (c.tq.div_ceil(32) * c.b * c.h) as u64;
+    let dead_rows = c.lens.is_some() && c.tq == c.tk;
     m.has_tensorops()
-        && c.d == 32
-        && c.lens.is_none()
-        && (if c.bias.is_some() {
-            groups >= 56
-        } else {
-            groups >= MetalBackend::flash_min_groups()
-        })
+        && matches!(c.d, 16 | 32 | 64 | 128 | 256)
+        && (dead_rows
+            || !matches!(c.d, 16 | 32)
+            || if c.bias.is_some() {
+                groups >= 56
+            } else {
+                groups >= MetalBackend::flash_min_groups()
+            })
 }
 
 /// Dispatches one `attention_forward_saving` call encodes, and how many of
@@ -154,11 +156,12 @@ fn flash_dispatched(m: &MetalBackend, c: &Case) -> bool {
 /// scalar)`. The flash and scalar kernels are both one dispatch, so the count
 /// alone cannot tell a scalar misroute from the flash route at a lowered
 /// floor; the kernel names can.
-fn observed_of(m: &MetalBackend, o: &Operands, causal: bool) -> (u64, u64, u64) {
+fn observed_of(m: &MetalBackend, o: &Operands, d: usize, causal: bool) -> (u64, u64, u64) {
+    let flash_name = format!("ojas_attn_fwd_d{d}");
     ok("sync", m.sync());
     let before = m.dispatches();
     let kernels = (
-        m.kernel_dispatches("ojas_attn_fwd_d32"),
+        m.kernel_dispatches(&flash_name),
         m.kernel_dispatches("ojas_attn_gen_fwd"),
     );
     let out = ok(
@@ -169,14 +172,9 @@ fn observed_of(m: &MetalBackend, o: &Operands, causal: bool) -> (u64, u64, u64) 
     drop(out);
     (
         m.dispatches() - before,
-        m.kernel_dispatches("ojas_attn_fwd_d32") - kernels.0,
+        m.kernel_dispatches(&flash_name) - kernels.0,
         m.kernel_dispatches("ojas_attn_gen_fwd") - kernels.1,
     )
-}
-
-/// Dispatches one `attention_forward_saving` call encodes.
-fn dispatches_of(m: &MetalBackend, o: &Operands, causal: bool) -> u64 {
-    observed_of(m, o, causal).0
 }
 
 /// The tiled kernel agrees with the CPU on the output and the log-sum-exp,
@@ -226,24 +224,25 @@ fn check(m: &MetalBackend, c: &Case, seed: u64) {
         "{tag}: lse not repeatable"
     );
     // Fresh uploads for each call, so no operand scan is skipped in one.
-    let (tiled, tiled_flash, tiled_scalar) = observed_of(m, &host.up(m), false);
-    let (scalar, causal_flash, causal_scalar) = observed_of(m, &host.up(m), true);
+    let (tiled, tiled_flash, tiled_scalar) = observed_of(m, &host.up(m), c.d, false);
+    let (causal_dispatches, causal_flash, causal_scalar) = observed_of(m, &host.up(m), c.d, true);
     assert_eq!(
         (tiled_flash, tiled_scalar),
         (u64::from(flash_dispatched(m, c)), 0),
         "{tag}: kernels of the non-causal call (flash, scalar)"
     );
+    let expect_causal_flash = u64::from(m.has_tensorops());
     assert_eq!(
         (causal_flash, causal_scalar),
-        (0, 1),
+        (expect_causal_flash, 1 - expect_causal_flash),
         "{tag}: kernels of the causal call (flash, scalar)"
     );
     assert_eq!(
         tiled,
         if flash_dispatched(m, c) {
-            scalar
+            causal_dispatches
         } else {
-            scalar + 1
+            causal_dispatches + 1
         },
         "{tag}: the tiled kernel is two dispatches, the scalar and the flash kernel one"
     );
@@ -652,18 +651,29 @@ fn a_budget_without_room_for_the_partials_refuses_the_saving_form() {
     assert_eq!(ok("live", tight.budget().live_bytes()), baseline);
 }
 
-/// Causal and head dims other than 16 and 32 stay on the scalar kernel: the
-/// same call costs the scalar kernel's one dispatch.
+/// Causal and head dim 64 route to the TensorOps flash kernel on TensorOps
+/// devices (one dispatch, zero scalar dispatches), and stay on the scalar
+/// kernel on devices without TensorOps.
 #[test]
-fn causal_and_other_head_dims_stay_on_the_scalar_kernel() {
+fn causal_and_other_head_dims_route_to_flash_on_tensorops() {
     let m = metal();
+    let expect_flash = u64::from(m.has_tensorops());
     let base_case = Case::new(1, 2, 2, 40, 40, 32);
     let base = Operands::host(&base_case, 60).up(&m);
-    let (causal, causal_flash, causal_scalar) = observed_of(&m, &base, true);
-    assert_eq!((causal_flash, causal_scalar), (0, 1), "causal is scalar");
+    let (causal, causal_flash, causal_scalar) = observed_of(&m, &base, 32, true);
+    assert_eq!(
+        (causal_flash, causal_scalar),
+        (expect_flash, 1 - expect_flash),
+        "causal routes to flash on TensorOps"
+    );
     let other = Operands::host(&Case::new(1, 2, 2, 40, 90, 64), 61).up(&m);
-    let d64 = dispatches_of(&m, &other, false);
-    let (tiled, tiled_flash, tiled_scalar) = observed_of(&m, &base, false);
+    let (d64, d64_flash, d64_scalar) = observed_of(&m, &other, 64, false);
+    assert_eq!(
+        (d64_flash, d64_scalar),
+        (expect_flash, 1 - expect_flash),
+        "head dim 64 routes to flash on TensorOps"
+    );
+    let (tiled, tiled_flash, tiled_scalar) = observed_of(&m, &base, 32, false);
     assert_eq!(
         (tiled_flash, tiled_scalar),
         (u64::from(flash_dispatched(&m, &base_case)), 0),
@@ -678,10 +688,123 @@ fn causal_and_other_head_dims_stay_on_the_scalar_kernel() {
         },
         "head dim 32 non-causal is tiled (one dispatch where the floor gives it to flash)"
     );
-    assert_eq!(
-        d64, causal,
-        "head dim 64 with Tq != Tk is the scalar kernel"
-    );
+    assert_eq!(d64, causal, "head dim 64 flash and causal are one dispatch");
+}
+
+/// TensorOps flash forward matches scalar `ojas_attn_gen_fwd` across D=16,
+/// causal offsets, causal windows, symmetric radius bands, key lengths, and
+/// dead query rows.
+#[test]
+fn flash_general_masks_and_d16_match_scalar() {
+    let m = metal();
+    if !m.has_tensorops() {
+        return;
+    }
+    struct MaskCase {
+        case: Case,
+        causal: bool,
+        window: Option<usize>,
+        radius: Option<usize>,
+    }
+    let cases = [
+        MaskCase {
+            case: Case::new(2, 4, 2, 35, 70, 16),
+            causal: false,
+            window: None,
+            radius: None,
+        },
+        MaskCase {
+            case: Case::new(2, 4, 2, 35, 70, 16).bias([2, 1, 35]),
+            causal: true,
+            window: None,
+            radius: None,
+        },
+        MaskCase {
+            case: Case::new(1, 2, 2, 50, 20, 32),
+            causal: true,
+            window: None,
+            radius: None,
+        },
+        MaskCase {
+            case: Case::new(2, 4, 2, 65, 65, 32),
+            causal: true,
+            window: Some(17),
+            radius: None,
+        },
+        MaskCase {
+            case: Case::new(2, 4, 2, 65, 65, 64),
+            causal: false,
+            window: None,
+            radius: Some(12),
+        },
+        MaskCase {
+            case: Case::new(3, 2, 2, 40, 40, 32).lens(&[40, 15, 0]),
+            causal: false,
+            window: None,
+            radius: None,
+        },
+        MaskCase {
+            case: Case::new(3, 2, 2, 40, 40, 16).lens(&[33, 5, 0]),
+            causal: true,
+            window: Some(9),
+            radius: None,
+        },
+        MaskCase {
+            case: Case::new(2, 2, 2, 20, 80, 16).lens(&[50, 0]),
+            causal: false,
+            window: None,
+            radius: None,
+        },
+    ];
+    for (idx, mc) in cases.iter().enumerate() {
+        let host = Operands::host(&mc.case, 900 + 7 * idx as u64);
+        let dev = host.up(&m);
+        let opts = AttentionOpts {
+            causal: mc.causal,
+            window: mc.window,
+            bias: dev.bias.as_ref(),
+            key_lens: dev.lens.as_ref(),
+            radius: mc.radius,
+            scale: None,
+        };
+        let flash_name = format!("ojas_attn_fwd_d{}", mc.case.d);
+        let flash_before = m.kernel_dispatches(&flash_name);
+        let scalar_before = m.kernel_dispatches("ojas_attn_gen_fwd");
+        let (got, got_lse) = ok(
+            "flash",
+            m.attention_forward_saving_flash(&dev.q, &dev.k, &dev.v, opts),
+        );
+        ok("sync", m.sync());
+        assert_eq!(
+            m.kernel_dispatches(&flash_name) - flash_before,
+            1,
+            "case {idx}: expected {flash_name}"
+        );
+        assert_eq!(
+            m.kernel_dispatches("ojas_attn_gen_fwd") - scalar_before,
+            0,
+            "case {idx}: unexpected scalar dispatch"
+        );
+        let (want, want_lse) = ok(
+            "scalar",
+            m.attention_forward_saving_scalar(&dev.q, &dev.k, &dev.v, opts),
+        );
+        ok("sync", m.sync());
+        same_tensor(
+            &format!("case {idx} output"),
+            &got,
+            &want,
+            tol(mc.case.tk),
+            1e-4,
+        );
+        same_tensor(
+            &format!("case {idx} lse"),
+            &got_lse,
+            &want_lse,
+            tol(mc.case.tk),
+            1e-4,
+        );
+    }
 }
 
 /// The detector's bias case and the memory encoder's cross-attention, the

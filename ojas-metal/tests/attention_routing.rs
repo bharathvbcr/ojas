@@ -653,18 +653,19 @@ fn the_pad_ratio_bound_and_the_tiled_kernel_split_the_shape_classes() {
         let dlens = lens.as_ref().map(|t| up(&m, t));
         // Dispatches of a call and the flash and scalar kernels it encoded
         // (both are one dispatch, so only the kernel names tell them apart).
+        let flash_name = format!("ojas_attn_fwd_d{d}");
         let count = |f: &dyn Fn()| {
             ok("sync", m.sync());
             let before = m.dispatches();
             let kernels = (
-                m.kernel_dispatches("ojas_attn_fwd_d32"),
+                m.kernel_dispatches(&flash_name),
                 m.kernel_dispatches("ojas_attn_gen_fwd"),
             );
             f();
             ok("sync", m.sync());
             (
                 m.dispatches() - before,
-                m.kernel_dispatches("ojas_attn_fwd_d32") - kernels.0,
+                m.kernel_dispatches(&flash_name) - kernels.0,
                 m.kernel_dispatches("ojas_attn_gen_fwd") - kernels.1,
             )
         };
@@ -678,9 +679,9 @@ fn the_pad_ratio_bound_and_the_tiled_kernel_split_the_shape_classes() {
             "inference",
             m.attention_forward(&dq, &dk, &dv, opts(false, dbias.as_ref(), dlens.as_ref())),
         );
-        let (scalar, _, _) = count(&|| {
+        let (one_disp, _, _) = count(&|| {
             drop(ok(
-                "scalar",
+                "causal",
                 m.attention_forward_saving(
                     &dq,
                     &dk,
@@ -700,48 +701,46 @@ fn the_pad_ratio_bound_and_the_tiled_kernel_split_the_shape_classes() {
                 ),
             ));
         });
-        // Head dim 32 with no bias or lengths takes the flash kernel (one
-        // dispatch, as the scalar kernel) from `flash_min_groups` threadgroups
-        // of 32 query rows; these are B = 2, H = 2.
-        let flash = d == 32
-            && !with_bias
-            && !with_lens
-            && (tq.div_ceil(32) * 4) as u64 >= MetalBackend::flash_min_groups();
+        let groups = (tq.div_ceil(32) * 4) as u64;
+        let dead_rows = with_lens && tq == tk;
+        let splitk_covers = !dead_rows && matches!(d, 16 | 32);
+        let min_groups = if with_bias {
+            56
+        } else {
+            MetalBackend::flash_min_groups()
+        };
+        let flash = !splitk_covers || groups >= min_groups;
         if m.has_tensorops() {
-            let ran = if plain == scalar {
+            let ran = if plain == one_disp {
                 if flash {
                     Ran::Tiled
                 } else {
                     Ran::Scalar
                 }
-            } else if plain == scalar + 1 {
+            } else if plain == one_disp + 1 {
                 Ran::Tiled
             } else {
                 Ran::Pad
             };
+            let expected_ran = if expected == Ran::Scalar && flash {
+                Ran::Tiled
+            } else {
+                expected
+            };
             assert_eq!(
-                ran, expected,
-                "{tag}: {plain} dispatches; scalar {scalar}, saving form {saving}"
+                ran, expected_ran,
+                "{tag}: {plain} dispatches; one_disp {one_disp}, saving form {saving}"
             );
-            // The saving form never routes: tiled at head dim 16 and 32,
-            // scalar at 64.
-            assert_eq!(
-                saving,
-                if d == 64 || flash { scalar } else { scalar + 1 },
-                "{tag}"
-            );
-            // The kernel names settle what the dispatch counts cannot: flash
-            // and scalar are both one dispatch, so a scalar misroute at a
-            // lowered floor would pass the counts alone.
+            assert_eq!(saving, if flash { one_disp } else { one_disp + 1 }, "{tag}");
             assert_eq!(
                 (saving_flash, saving_scalar),
-                (u64::from(flash), u64::from(d == 64)),
+                (u64::from(flash), 0),
                 "{tag}: the saving form's kernels (flash, scalar)"
             );
-            if expected != Ran::Pad {
+            if expected_ran != Ran::Pad {
                 assert_eq!(
                     (plain_flash, plain_scalar),
-                    (u64::from(flash), u64::from(expected == Ran::Scalar)),
+                    (u64::from(flash), 0),
                     "{tag}: the inference form's kernels (flash, scalar)"
                 );
             }

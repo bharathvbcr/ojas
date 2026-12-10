@@ -868,15 +868,15 @@ impl MetalBackend {
         let dims = attention_forward_saving_dims(q, k, v, &opts)?;
         let geom = attn_launch("attention_forward_saving", &dims)?;
         let extra = attn_extra("attention_forward_saving", &dims, opts.scale)?;
-        Ok(if extra.scalar_only() {
-            "scalar"
-        } else if self.link.has_tensorops() && flash_cross_route(&geom) {
-            "flash"
-        } else if xattn_splits(&geom).is_some() {
-            "splitk"
-        } else {
-            "scalar"
-        })
+        Ok(
+            if self.link.has_tensorops() && flash_cross_route(&geom, &extra) {
+                "flash"
+            } else if !extra.scalar_only() && xattn_splits(&geom).is_some() {
+                "splitk"
+            } else {
+                "scalar"
+            },
+        )
     }
 
     /// The kernel [`ojas_core::BackendFloat::permute`] of `input` by `dims` runs on:
@@ -1552,12 +1552,11 @@ impl MetalBackend {
         };
         // The TensorOps flash kernel where it covers the call: no scratch,
         // so no budget fallback.
-        let flash = !scalar_only
-            && match kernel {
-                AttnKernel::Auto => flash_cross_route(&geom),
-                AttnKernel::Flash => flash_cross_covers(&geom),
-                AttnKernel::SplitK | AttnKernel::Scalar => false,
-            };
+        let flash = match kernel {
+            AttnKernel::Auto => flash_cross_route(&geom, &extra),
+            AttnKernel::Flash => flash_cross_covers(&geom),
+            AttnKernel::SplitK | AttnKernel::Scalar => false,
+        };
         if flash && self.link.has_tensorops() {
             return self
                 .outputs(
@@ -2198,8 +2197,11 @@ fn routes_to_encoder_attn(dims: &AttentionDims, tensorops: bool) -> bool {
     // When flash cross-attention covers decoupled sequence lengths (Tq != Tk),
     // yield to native flash cross-attention to avoid O(m^2) pad-q overhead.
     if dims.q_len != dims.kv_len && tensorops {
-        if let Ok(geom) = attn_launch("routes_to_encoder_attn", dims) {
-            if flash_cross_route(&geom) {
+        if let (Ok(geom), Ok(extra)) = (
+            attn_launch("routes_to_encoder_attn", dims),
+            attn_extra("routes_to_encoder_attn", dims, None),
+        ) {
+            if flash_cross_route(&geom, &extra) {
                 return false;
             }
         }
@@ -2383,7 +2385,7 @@ enum AttnKernel {
 /// these head dims, with or without an additive bias (a biased call is routed
 /// from [`FLASH_MIN_GROUPS_WITH_BIAS`] threadgroups), and split-K keeps
 /// everything else it ran (key lengths, head dim 16, a short Q).
-const FLASH_CROSS_HEAD_DIMS: [u32; 4] = [32, 64, 128, 256];
+const FLASH_CROSS_HEAD_DIMS: [u32; 5] = [16, 32, 64, 128, 256];
 
 /// Query rows of one flash threadgroup (`ATT_BQ` in the Metal source).
 const FLASH_ROWS_PER_GROUP: u32 = 32;
@@ -2410,30 +2412,32 @@ fn flash_groups(g: &AttnGeom) -> u64 {
 }
 
 /// Whether the flash kernel can run `g` at all: its head dim is in
-/// [`FLASH_CROSS_HEAD_DIMS`], it is non-causal and unwindowed, has no
-/// key lengths, has queries and keys, and a head's query and key
-/// planes are addressable in `i32` as the matrix-unit views require.
-/// Grouped-query heads and additive bias are covered.
+/// [`FLASH_CROSS_HEAD_DIMS`], it has queries and keys, and a head's query and
+/// key planes are addressable in `i32` as the matrix-unit views require.
+/// Covers causal, windowed, radius-banded, key lengths, dead rows,
+/// grouped-query heads, and additive bias.
 fn flash_cross_covers(g: &AttnGeom) -> bool {
     let plane = |t: u32| u64::from(t) * u64::from(g.d) <= i32::MAX as u64;
     FLASH_CROSS_HEAD_DIMS.contains(&g.d)
-        && !g.causal
-        && g.window == 0
-        && !g.has_lens
         && g.q_len > 0
         && g.kv_len > 0
         && plane(g.q_len)
         && plane(g.kv_len)
 }
 
-/// Whether the dispatcher takes the flash route for `g`: the kernel covers it
-/// ([`flash_cross_covers`]) and it launches at least [`FLASH_MIN_GROUPS`]
-/// threadgroups (or has additive bias and at least
-/// [`FLASH_MIN_GROUPS_WITH_BIAS`], which keeps the call off split-K's partial
-/// scratch: the saving form is refused without room for it); a shorter Q without bias stays on split-K.
-fn flash_cross_route(g: &AttnGeom) -> bool {
+/// Whether the dispatcher takes the flash route for `g` and `extra`: the kernel
+/// covers it ([`flash_cross_covers`]), and either split-K cannot run the call
+/// (causal, windowed, radius, dead rows, or head dim > 32, where the only
+/// fallback would be scalar `ojas_attn_gen_fwd`) or it launches at least
+/// [`FLASH_MIN_GROUPS`] threadgroups ([`FLASH_MIN_GROUPS_WITH_BIAS`] with a
+/// bias); a shorter Q that split-K covers stays on split-K.
+fn flash_cross_route(g: &AttnGeom, extra: &AttnExtra) -> bool {
     if !flash_cross_covers(g) {
         return false;
+    }
+    let splitk_covers = !extra.scalar_only() && xattn_splits(g).is_some();
+    if !splitk_covers {
+        return true;
     }
     if g.bias.is_some() {
         flash_groups(g) >= FLASH_MIN_GROUPS_WITH_BIAS

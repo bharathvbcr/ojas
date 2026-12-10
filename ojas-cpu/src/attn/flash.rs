@@ -47,36 +47,49 @@ use crate::gemm::{fma, gemm, scratch, Mat};
 use crate::pool::{scoped, Exec, Pool};
 use crate::validate::{nonfinite, room_for, shape};
 
-/// Query rows per block. At `[1, 12, 1024, 64]` on an M5 Pro, 256 beat 128
-/// by about 5% at 6 threads and tied at 18 (min of 5 interleaved runs);
-/// 64 and 512 were slower.
-const BQ: usize = 256;
+/// Query rows per block for long sequences (`T > 256`). At `[1, 12, 1024, 64]`
+/// on an M5 Pro, 256 beat 128 by about 5% at 6 threads and tied at 18 (min of
+/// 5 interleaved runs); 64 and 512 were slower.
+pub(super) const BQ: usize = 256;
+/// Query rows per block for short sequences (`T <= 256`), so short sequences
+/// still split into up to [`CHUNKS`] chunks for multi-core backward parallelism
+/// without depending on thread count.
+const BQ_SHORT: usize = 64;
 /// Most chunks one head's backward is cut into. Each chunk holds its own
 /// `dK` and `dV` partial over the keys its last block sees.
-const CHUNKS: usize = 4;
+pub(super) const CHUNKS: usize = 4;
 
-/// First row and row count of query block `b`.
-fn block(b: usize, time: usize) -> (usize, usize) {
-    let qb = b * BQ;
-    (qb, BQ.min(time - qb))
+/// Shape-only query block size: 64 for `q_len <= 256`, 256 above.
+pub(super) fn block_rows(q_len: usize) -> usize {
+    if q_len <= BQ {
+        BQ_SHORT
+    } else {
+        BQ
+    }
+}
+
+/// First row and row count of query block `b` with block size `bq`.
+fn block(b: usize, time: usize, bq: usize) -> (usize, usize) {
+    let qb = b * bq;
+    (qb, bq.min(time - qb))
 }
 
 /// A one-thread pool for the products inside a task, polling the backend's
 /// cancel hook. The backend's pool must not be re-entered from a worker.
-fn inner_pool(exec: Exec<'_>) -> Arc<Pool> {
+pub(super) fn inner_pool(exec: Exec<'_>) -> Arc<Pool> {
     let pool = Arc::new(Pool::serial());
     pool.set_cancel(exec.pool.cancel_hook());
     pool
 }
 
-fn fast(pool: &Arc<Pool>) -> Exec<'_> {
+pub(super) fn fast(pool: &Arc<Pool>) -> Exec<'_> {
     Exec {
         pool,
         numerics: Numerics::Fast,
     }
 }
 
-fn inflight(exec: Exec<'_>, tasks: usize) -> usize {
+pub(super) fn inflight(exec: Exec<'_>, tasks: usize) -> usize {
     if exec.pool.threads() <= 1 {
         1
     } else {
@@ -85,27 +98,27 @@ fn inflight(exec: Exec<'_>, tasks: usize) -> usize {
 }
 
 /// Rows `start..start + rows` of the head at `base`, as a `[rows, dim]` view.
-fn rows_of(data: &[f32], base: usize, start: usize, rows: usize, dim: usize) -> Mat<'_> {
+pub(super) fn rows_of(data: &[f32], base: usize, start: usize, rows: usize, dim: usize) -> Mat<'_> {
     let at = base + start * dim;
     Mat::row_major(&data[at..at + rows * dim], rows, dim)
 }
 
-fn sum(op: &'static str, terms: &[usize]) -> Result<usize, OjasError> {
+pub(super) fn sum(op: &'static str, terms: &[usize]) -> Result<usize, OjasError> {
     terms
         .iter()
         .try_fold(0usize, |acc, &t| acc.checked_add(t))
         .ok_or_else(|| scratch_overflow(op))
 }
 
-fn mul(op: &'static str, a: usize, b: usize) -> Result<usize, OjasError> {
+pub(super) fn mul(op: &'static str, a: usize, b: usize) -> Result<usize, OjasError> {
     a.checked_mul(b).ok_or_else(|| scratch_overflow(op))
 }
 
 /// Most keys one query block's scores span: the whole prefix, or the
 /// block's rows plus the window behind its first row.
-fn block_keys(d: &Dims) -> usize {
+fn block_keys(d: &Dims, bq: usize) -> usize {
     match d.window {
-        Some(w) => (BQ + w - 1).min(d.time),
+        Some(w) => (bq + w - 1).min(d.time),
         None => d.time,
     }
 }
@@ -120,14 +133,15 @@ pub(super) fn forward(
 ) -> Result<(), OjasError> {
     let heads = d.batch * d.heads;
     let (time, dim, stride) = (d.time, d.dim, d.stride_h());
-    let blocks = time.div_ceil(BQ);
+    let bq = block_rows(time);
+    let blocks = time.div_ceil(bq);
     let tasks = heads * blocks;
     let inner = inner_pool(exec);
     // One task: its scores (reused as probabilities) and output block, plus
     // each product's packing; its query block is a view. The output block
     // and its log-sum-exp are copied into `out` and `lse` before the task
     // returns.
-    let (nq, width, sx) = (BQ.min(time), block_keys(&d), fast(&inner));
+    let (nq, width, sx) = (bq.min(time), block_keys(&d, bq), fast(&inner));
     let per_task = sum(
         op,
         &[
@@ -144,7 +158,7 @@ pub(super) fn forward(
     // most keys, so they are handed out first: task `t` writes block
     // `blocks - 1 - t / heads` of head `t % heads`.
     let order = |task: usize| (task % heads, blocks - 1 - task / heads);
-    let rows: Vec<usize> = (0..tasks).map(|i| block(i % blocks, time).1).collect();
+    let rows: Vec<usize> = (0..tasks).map(|i| block(i % blocks, time, bq).1).collect();
     let lens: Vec<usize> = rows.iter().map(|r| r * dim).collect();
     let mut by_place: Vec<Option<(&mut [f32], &mut [f32])>> = scoped::cut(out, &lens)?
         .into_iter()
@@ -163,7 +177,7 @@ pub(super) fn forward(
     fill_parts(exec, d.work(), parts, |task, (part, lse_part)| {
         cancel()?;
         let (head, b) = order(task);
-        let (qb, nq) = block(b, time);
+        let (qb, nq) = block(b, time, bq);
         let (lo, e) = (d.first_key(qb), qb + nq);
         let sx = fast(&inner);
         let kv = d.kv_plane(head) * stride;
@@ -187,7 +201,7 @@ pub(super) fn forward(
 
 /// Block boundaries of at most [`CHUNKS`] chunks of about equal causal work
 /// (block `b` costs about `b + 1`), from the block count alone.
-fn chunk_cuts(blocks: usize) -> Vec<usize> {
+pub(super) fn chunk_cuts(blocks: usize) -> Vec<usize> {
     let chunks = CHUNKS.min(blocks).max(1);
     let mut cuts = vec![0usize];
     for c in 1..chunks {
@@ -206,9 +220,9 @@ type ChunkPartials = (Vec<f32>, Vec<f32>);
 
 /// `(first key, end key)` of the rows of chunk `c`: the keys its partials
 /// cover.
-fn chunk_keys(d: &Dims, cuts: &[usize], c: usize) -> (usize, usize) {
-    let row0 = cuts[c] * BQ;
-    (d.first_key(row0), (cuts[c + 1] * BQ).min(d.time))
+fn chunk_keys(d: &Dims, cuts: &[usize], c: usize, bq: usize) -> (usize, usize) {
+    let row0 = cuts[c] * bq;
+    (d.first_key(row0), (cuts[c + 1] * bq).min(d.time))
 }
 
 pub(super) fn backward(
@@ -221,7 +235,8 @@ pub(super) fn backward(
 ) -> Result<(), OjasError> {
     let heads = d.batch * d.heads;
     let (time, dim, stride) = (d.time, d.dim, d.stride_h());
-    let blocks = time.div_ceil(BQ);
+    let bq = block_rows(time);
+    let blocks = time.div_ceil(bq);
     let cuts = chunk_cuts(blocks);
     let chunks = cuts.len() - 1;
     let tasks = heads * chunks;
@@ -229,7 +244,7 @@ pub(super) fn backward(
     // One block: P and dP/dS, the dQ block, and the dK and dV products
     // before they are added, plus each product's packing; its query,
     // output and output-gradient rows are views.
-    let (nq, width, sx) = (BQ.min(time), block_keys(&d), fast(&inner));
+    let (nq, width, sx) = (bq.min(time), block_keys(&d, bq), fast(&inner));
     let per_task = sum(
         op,
         &[
@@ -245,7 +260,7 @@ pub(super) fn backward(
     // Held until every task returns: each chunk's dK and dV partials. The
     // dQ rows go straight into `grad_q`.
     let partial_rows = (0..chunks)
-        .map(|c| chunk_keys(&d, &cuts, c))
+        .map(|c| chunk_keys(&d, &cuts, c, bq))
         .try_fold(0usize, |acc, (lo, end)| acc.checked_add(end - lo))
         .ok_or_else(|| scratch_overflow(op))?;
     let partials = mul(op, mul(op, heads, partial_rows)?, 2 * dim)?;
@@ -257,7 +272,7 @@ pub(super) fn backward(
     let dq_lens: Vec<usize> = (0..tasks)
         .map(|task| {
             let c = task % chunks;
-            ((cuts[c + 1] * BQ).min(time) - cuts[c] * BQ) * dim
+            ((cuts[c + 1] * bq).min(time) - cuts[c] * bq) * dim
         })
         .collect();
     let partials = fill_parts(
@@ -267,8 +282,8 @@ pub(super) fn backward(
         |task, dq| {
             let (head, c) = (task / chunks, task % chunks);
             let (first, last) = (cuts[c], cuts[c + 1]);
-            let row0 = first * BQ;
-            let (klo, keys) = chunk_keys(&d, &cuts, c);
+            let row0 = first * bq;
+            let (klo, keys) = chunk_keys(&d, &cuts, c, bq);
             let base = head * stride;
             let kv = d.kv_plane(head) * stride;
             let sx = fast(&inner);
@@ -276,7 +291,7 @@ pub(super) fn backward(
             let mut dv = vec![0.0f32; (keys - klo) * dim];
             for b in first..last {
                 cancel()?;
-                let (qb, nq) = block(b, time);
+                let (qb, nq) = block(b, time, bq);
                 let (lo, e) = (d.first_key(qb), qb + nq);
                 let span = kv + lo * dim..kv + e * dim;
                 let qm = rows_of(q, base, qb, nq, dim);
@@ -307,7 +322,7 @@ pub(super) fn backward(
     // ascending chunk order for every head, and the query heads of one KV
     // head in increasing order.
     for (task, (dk, dv)) in partials.into_iter().enumerate() {
-        let (klo, _) = chunk_keys(&d, &cuts, task % chunks);
+        let (klo, _) = chunk_keys(&d, &cuts, task % chunks, bq);
         let base = d.kv_plane(task / chunks) * stride + klo * dim;
         add_into(&mut grad_k[base..base + dk.len()], &dk);
         add_into(&mut grad_v[base..base + dv.len()], &dv);
@@ -438,14 +453,14 @@ fn score_grads(
     Ok(())
 }
 
-fn add_into(dst: &mut [f32], src: &[f32]) {
+pub(super) fn add_into(dst: &mut [f32], src: &[f32]) {
     for (slot, &value) in dst.iter_mut().zip(src) {
         *slot += value;
     }
 }
 
 /// Multiply row `i` of a `[rows, dim]` matrix by `inv[i]`.
-fn scale_rows(m: &mut [f32], inv: &[f32], dim: usize) {
+pub(super) fn scale_rows(m: &mut [f32], inv: &[f32], dim: usize) {
     for (row, &inv) in m.chunks_exact_mut(dim).zip(inv) {
         for value in row.iter_mut() {
             *value *= inv;
@@ -461,7 +476,7 @@ const MAGNITUDE: u32 = 0x7fff_ffff;
 const NON_FINITE: u32 = 0x7f80_0000;
 
 /// The largest value, or `None` if any value is NaN or infinite.
-fn max_finite(x: &[f32]) -> Option<f32> {
+pub(super) fn max_finite(x: &[f32]) -> Option<f32> {
     let (chunks, rest) = x.as_chunks::<LANES>();
     let mut top = [f32::NEG_INFINITY; LANES];
     let mut mag = [0u32; LANES];
@@ -484,7 +499,7 @@ fn max_finite(x: &[f32]) -> Option<f32> {
     (bits < NON_FINITE).then_some(max)
 }
 
-fn dot8(a: &[f32], b: &[f32]) -> f32 {
+pub(super) fn dot8(a: &[f32], b: &[f32]) -> f32 {
     let (ca, ra) = a.as_chunks::<LANES>();
     let (cb, rb) = b.as_chunks::<LANES>();
     let mut acc = [0.0f32; LANES];
