@@ -324,3 +324,162 @@ function showToast(msg) {
         toast.classList.add('translate-y-20', 'opacity-0', 'pointer-events-none');
       }, 3000);
     }
+
+    // --- 6. Keyboard focusability for horizontally overflowing regions ---
+    (function initOverflowRegions() {
+      const candidates = Array.from(document.querySelectorAll('.overflow-x-auto'));
+      if (!candidates.length) return;
+
+      const managed = new WeakMap();
+
+      function cleanText(s) {
+        return String(s || '').replace(/\s+/g, ' ').trim();
+      }
+
+      function headingText(h) {
+        if (!h) return '';
+        const clone = h.cloneNode(true);
+        clone.querySelectorAll('.anchor').forEach((a) => a.remove());
+        return cleanText(clone.textContent);
+      }
+
+      function deriveLabel(el) {
+        const caption = el.querySelector('caption');
+        if (caption) {
+          const text = cleanText(caption.textContent);
+          if (text) return text;
+        }
+        const parent = el.parentElement;
+        if (parent) {
+          const codeLang = parent.querySelector('.code-lang');
+          if (codeLang && codeLang.parentElement === parent) {
+            const lang = cleanText(codeLang.textContent);
+            if (lang) return lang + ' code';
+          }
+        }
+        const ownHeading = el.querySelector('h1, h2, h3, h4, h5, h6');
+        if (ownHeading) {
+          const text = headingText(ownHeading);
+          if (text) return text;
+        }
+        let cur = el;
+        while (cur && cur !== document.body) {
+          let prev = cur.previousElementSibling;
+          while (prev) {
+            if (/^H[1-6]$/.test(prev.tagName)) {
+              const text = headingText(prev);
+              if (text) return text;
+            }
+            const nested = prev.querySelectorAll('h1, h2, h3, h4, h5, h6');
+            if (nested.length) {
+              const text = headingText(nested[nested.length - 1]);
+              if (text) return text;
+            }
+            prev = prev.previousElementSibling;
+          }
+          if (/^(MAIN|ARTICLE|SECTION)$/.test(cur.tagName)) break;
+          cur = cur.parentElement;
+        }
+        if (el.matches('figure.diagram')) return 'Scrollable diagram';
+        if (el.matches('pre') || el.querySelector('pre')) return 'Scrollable code';
+        if (el.matches('.table-wrap') || el.querySelector('table')) return 'Scrollable table';
+        return 'Scrollable content';
+      }
+
+      function getState(el) {
+        let st = managed.get(el);
+        if (!st) {
+          st = {
+            addedTabindex: false,
+            addedRole: false,
+            addedLabel: false,
+            blurBound: false,
+          };
+          managed.set(el, st);
+        }
+        return st;
+      }
+
+      function syncElement(el, fromBlur) {
+        const st = getState(el);
+        const hiddenInDetails = typeof el.closest === 'function' && Boolean(el.closest('details:not([open])'));
+        const overflowing = !hiddenInDetails && el.clientWidth > 0 && el.scrollWidth > el.clientWidth + 1;
+        if (overflowing) {
+          if (!el.hasAttribute('tabindex')) {
+            el.setAttribute('tabindex', '0');
+            st.addedTabindex = true;
+          }
+          if (!el.hasAttribute('role')) {
+            el.setAttribute('role', 'region');
+            st.addedRole = true;
+          }
+          if (!el.hasAttribute('aria-label') && !el.hasAttribute('aria-labelledby')) {
+            el.setAttribute('aria-label', deriveLabel(el));
+            st.addedLabel = true;
+          }
+          if (!st.blurBound) {
+            st.blurBound = true;
+            el.addEventListener('blur', () => syncElement(el, true));
+          }
+          return;
+        }
+        if (!fromBlur && document.activeElement === el) {
+          return;
+        }
+        if (st.addedTabindex) {
+          el.removeAttribute('tabindex');
+          st.addedTabindex = false;
+        }
+        if (st.addedRole) {
+          el.removeAttribute('role');
+          st.addedRole = false;
+        }
+        if (st.addedLabel) {
+          el.removeAttribute('aria-label');
+          st.addedLabel = false;
+        }
+      }
+
+      let rafId = 0;
+      function syncAll() {
+        rafId = 0;
+        candidates.forEach((el) => syncElement(el, false));
+      }
+      function scheduleSync() {
+        if (typeof window.requestAnimationFrame === 'function') {
+          if (!rafId) rafId = window.requestAnimationFrame(syncAll);
+        } else {
+          syncAll();
+        }
+      }
+
+      syncAll();
+
+      if ('ResizeObserver' in window) {
+        const ro = new ResizeObserver((entries) => {
+          entries.forEach((entry) => syncElement(entry.target, false));
+        });
+        candidates.forEach((el) => ro.observe(el));
+      }
+      window.addEventListener('resize', scheduleSync, { passive: true });
+      window.addEventListener('load', syncAll);
+      if (document.fonts && document.fonts.ready) {
+        document.fonts.ready.then(syncAll).catch(() => {});
+      }
+
+      document.querySelectorAll('details').forEach((det) => {
+        det.addEventListener('toggle', scheduleSync);
+      });
+
+      const codeDisplay = $('codeDisplay');
+      if (codeDisplay && 'MutationObserver' in window) {
+        const codeWrap = codeDisplay.closest('.overflow-x-auto');
+        if (codeWrap) {
+          const mo = new MutationObserver(() => {
+            syncElement(codeWrap, false);
+            scheduleSync();
+          });
+          mo.observe(codeDisplay, { childList: true, characterData: true, subtree: true });
+        }
+      }
+    })();
