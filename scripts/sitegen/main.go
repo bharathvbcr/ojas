@@ -1623,7 +1623,7 @@ func indexHTML(docs []*doc) string {
 	b.WriteString("  <main id=\"main\" class=\"max-w-5xl mx-auto px-4 sm:px-6 lg:px-8 py-12\">\n")
 	b.WriteString("    <p class=\"ref-crumb\">Reference</p>\n    <h1 class=\"text-3xl sm:text-4xl font-extrabold text-white mb-3\">ojas reference</h1>\n")
 	fmt.Fprintf(&b, "    <p class=\"text-slate-400 leading-relaxed max-w-3xl mb-6\">%d pages rendered from the repository's own markdown: the contracts every backend follows, what passes today, the raw benchmark tables, the audits, and a guide for each crate. Each page links to its source; where a page and the repository disagree, the repository wins.</p>\n", len(docs))
-	b.WriteString("    <label for=\"refFilter\" class=\"sr-only\">Filter reference pages</label>\n    <input id=\"refFilter\" type=\"search\" placeholder=\"Filter by title or section, e.g. budget, Metal, shape\" class=\"w-full mb-2 px-4 py-3 rounded-xl bg-white/5 border border-white/10 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-brand-500/60\" autocomplete=\"off\">\n")
+	b.WriteString("    <label for=\"refFilter\" class=\"sr-only\">Filter reference pages</label>\n    <input id=\"refFilter\" type=\"search\" placeholder=\"Filter by title or section, e.g. budget, Metal, shape\" class=\"w-full mb-2 px-4 py-3 rounded-xl bg-white/5 border border-white/10 text-sm text-white placeholder-slate-500 focus:border-brand-500/60\" autocomplete=\"off\">\n")
 	b.WriteString("    <p id=\"refCount\" class=\"text-xs font-mono text-slate-500 mb-8\" aria-live=\"polite\"></p>\n")
 	for _, c := range categories {
 		var items []*doc

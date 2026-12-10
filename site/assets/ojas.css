@@ -31,6 +31,16 @@
       outline-offset: 2px;
     }
 
+    :is(#cmdInput, #cShape, #refFilter, #cmdModal button, .cmd-item):focus-visible {
+      outline: 2px solid #fecdd3;
+      outline-offset: 2px;
+    }
+
+    .cmd-item:focus-visible {
+      background-color: rgba(244, 63, 94, 0.22);
+      color: #ffffff;
+    }
+
     [data-doc-spy][aria-current="true"] {
       color: #fda4af;
       border-left: 2px solid #f43f5e;

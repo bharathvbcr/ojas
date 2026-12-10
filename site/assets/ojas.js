@@ -79,7 +79,7 @@ function showToast(msg) {
       const found = [];
       if (root.matches && root.matches(FOCUSABLE)) found.push(root);
       root.querySelectorAll(FOCUSABLE).forEach((el) => found.push(el));
-      return found.filter((el) => el.getClientRects().length > 0);
+      return found.filter((el) => el.getClientRects().length > 0 && el.getAttribute('tabindex') !== '-1' && el.tabIndex !== -1);
     }
     function onTrapKey(e) {
       if (!trapRoots || e.key !== 'Tab') return;
@@ -117,6 +117,7 @@ function showToast(msg) {
     const cmdModal = $('cmdModal');
     const cmdInput = $('cmdInput');
     const cmdResults = $('cmdResults');
+    const cmdStatus = $('cmdStatus');
     let activeCmdIndex = -1;
     const searchCatalog = [
       { title: 'Bit-identical reduction lab', category: 'Home', href: '#determinism', tab: null, tags: 'determinism bit-identical ieee-754 reproducibility threads exact numerics float sum home' },
@@ -173,34 +174,101 @@ function showToast(msg) {
       if (el) el.scrollIntoView();
       history.replaceState(null, '', url.pathname + url.search + url.hash);
     }
+    function setActiveCmdItem(items, idx, moveFocus) {
+      if (!items.length) {
+        activeCmdIndex = -1;
+        return;
+      }
+      const clamped = Math.max(0, Math.min(idx, items.length - 1));
+      activeCmdIndex = clamped;
+      items.forEach((it, i) => {
+        it.tabIndex = i === clamped ? 0 : -1;
+      });
+      items[clamped].scrollIntoView({ block: 'nearest' });
+      if (moveFocus) items[clamped].focus();
+    }
+    function focusCmdInputEnd() {
+      cmdInput.focus();
+      const len = cmdInput.value.length;
+      if (typeof cmdInput.setSelectionRange === 'function') {
+        cmdInput.setSelectionRange(len, len);
+      }
+    }
     function filterCmdResults(query) {
       activeCmdIndex = -1;
       const q = (query || '').trim().toLowerCase();
       const filtered = q === '' ? searchCatalog : searchCatalog.filter((item) =>
         item.title.toLowerCase().includes(q) || item.category.toLowerCase().includes(q) || item.tags.includes(q));
       if (!filtered.length) {
-        cmdResults.innerHTML = `<div class="p-6 text-center text-slate-500 text-xs">No match for <span class="text-brand-400 font-mono">"${esc(query)}"</span></div>`;
+        cmdResults.innerHTML = `<li class="p-6 text-center text-slate-400 text-xs">No match for <span class="text-brand-400 font-mono">"${esc(query)}"</span></li>`;
+        if (cmdStatus) cmdStatus.textContent = `No match for "${query}"`;
         return;
       }
-      cmdResults.innerHTML = filtered.map((item) => `
-        <button type="button" data-i="${searchCatalog.indexOf(item)}" class="cmd-item w-full text-left flex items-center justify-between p-2.5 rounded-lg hover:bg-brand-500/20 text-slate-300 hover:text-white transition">
-          <span>${esc(item.title)}</span>
-          <span class="text-[10px] text-brand-400 px-1.5 py-0.5 rounded bg-brand-500/10 border border-brand-500/20">${esc(item.category)}</span>
-        </button>`).join('');
+      cmdResults.innerHTML = filtered.map((item, idx) => `
+        <li>
+          <button type="button" data-i="${searchCatalog.indexOf(item)}" tabindex="${idx === 0 ? '0' : '-1'}" class="cmd-item w-full text-left flex items-center justify-between p-2.5 rounded-lg hover:bg-brand-500/20 text-slate-300 hover:text-white transition">
+            <span>${esc(item.title)}</span>
+            <span class="text-[10px] text-brand-300 px-1.5 py-0.5 rounded bg-brand-500/10 border border-brand-500/20">${esc(item.category)}</span>
+          </button>
+        </li>`).join('');
+      activeCmdIndex = 0;
+      if (cmdStatus) cmdStatus.textContent = filtered.length === 1 ? '1 result' : `${filtered.length} results`;
       cmdResults.querySelectorAll('.cmd-item').forEach((b) => b.addEventListener('click', () => goToResult(searchCatalog[Number(b.dataset.i)])));
     }
     cmdInput.addEventListener('input', (e) => filterCmdResults(e.target.value));
     cmdInput.addEventListener('keydown', (e) => {
-      const items = cmdResults.querySelectorAll('.cmd-item');
+      if (e.isComposing || e.keyCode === 229) return;
+      const items = Array.from(cmdResults.querySelectorAll('.cmd-item'));
       if (!items.length) return;
-      if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      if (e.key === 'ArrowDown') {
         e.preventDefault();
-        activeCmdIndex = e.key === 'ArrowDown' ? (activeCmdIndex + 1) % items.length : (activeCmdIndex - 1 + items.length) % items.length;
-        items.forEach((it, idx) => it.classList.toggle('bg-brand-500/30', idx === activeCmdIndex));
-        items[activeCmdIndex].scrollIntoView({ block: 'nearest' });
+        setActiveCmdItem(items, 0, true);
       } else if (e.key === 'Enter') {
         e.preventDefault();
         items[Math.max(0, activeCmdIndex)].click();
+      }
+    });
+    cmdResults.addEventListener('focusin', (e) => {
+      const btn = e.target.closest('.cmd-item');
+      if (!btn) return;
+      const items = Array.from(cmdResults.querySelectorAll('.cmd-item'));
+      const idx = items.indexOf(btn);
+      if (idx !== -1) setActiveCmdItem(items, idx, false);
+    });
+    cmdResults.addEventListener('keydown', (e) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      const btn = e.target.closest('.cmd-item');
+      if (!btn) return;
+      const items = Array.from(cmdResults.querySelectorAll('.cmd-item'));
+      const idx = items.indexOf(btn);
+      if (idx === -1) return;
+      if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        if (idx < items.length - 1) setActiveCmdItem(items, idx + 1, true);
+      } else if (e.key === 'ArrowUp') {
+        e.preventDefault();
+        if (idx <= 0) focusCmdInputEnd();
+        else setActiveCmdItem(items, idx - 1, true);
+      } else if (e.key === 'Home') {
+        e.preventDefault();
+        setActiveCmdItem(items, 0, true);
+      } else if (e.key === 'End') {
+        e.preventDefault();
+        setActiveCmdItem(items, items.length - 1, true);
+      } else if (e.key === 'Backspace') {
+        e.preventDefault();
+        e.stopPropagation();
+        if (cmdInput.value.length > 0) {
+          cmdInput.value = cmdInput.value.slice(0, -1);
+          filterCmdResults(cmdInput.value);
+        }
+        focusCmdInputEnd();
+      } else if (e.key.length === 1 && e.key !== ' ' && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        e.preventDefault();
+        e.stopPropagation();
+        cmdInput.value += e.key;
+        filterCmdResults(cmdInput.value);
+        focusCmdInputEnd();
       }
     });
     function openCmdModal() {
@@ -242,7 +310,7 @@ function showToast(msg) {
       if ((e.metaKey || e.ctrlKey) && e.key === 'k') {
         e.preventDefault();
         openCmdModal();
-      } else if (e.key === '/' && !typing) {
+      } else if (e.key === '/' && !typing && cmdModal.classList.contains('hidden')) {
         e.preventDefault();
         openCmdModal();
       } else if (e.key === 'Escape') {
