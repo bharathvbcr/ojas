@@ -1350,11 +1350,14 @@ inline float3 ce_merge3(float3 a, float3 b)
         a.z * precise::exp(a.x - m) + b.z * precise::exp(b.x - m));
 }
 
-/// ln(1 + x) for the small x >= 0 of a collapsed row's target-excluded sum,
-/// as 2 atanh(x / (2 + x)): the odd series to z^15, exact to f32 rounding for
-/// z <= 1/3. Metal has no log1p, and log(1 + x) for x below 2^-23 is 0.
+/// ln(1 + x) for x >= 0 of a collapsed row's target-excluded sum. For x <= 1
+/// (z = x / (2 + x) <= 1/3), evaluates 2 atanh(z) via the odd series to z^15,
+/// exact to f32 rounding (Metal has no log1p, and log(1 + x) for x below 2^-23
+/// is 0). For x > 1 (possible under bf16 collapse on large vocabularies), falls
+/// back to precise::log(1.0f + x) where 1 + x has no cancellation.
 inline float ce_log1p(float x)
 {
+    if (x > 1.0f) return precise::log(1.0f + x);
     const float z = precise::divide(x, 2.0f + x);
     const float z2 = z * z;
     float p = 1.0f / 15.0f;
@@ -1469,7 +1472,7 @@ kernel void ojas_ce_fused(
     // row's one target, one address a row): only a row whose target is the
     // maximum with a sum of exactly 1.0 can collapse.
     float other = 0.0f;
-    if (bf16_acc == 0u && logits[base + t] == mx && sum == 1.0f) {
+    if (logits[base + t] == mx && sum == 1.0f) {
         // Every lane has read sh[0]; the second pass reuses sh[].y.
         threadgroup_barrier(mem_flags::mem_threadgroup);
         float acc = 0.0f;
@@ -1582,21 +1585,26 @@ kernel void ojas_lce_stats(
         if (lane != 0u) return;
         float m_run = (first != 0u) ? -INFINITY : stats[4u * r];
         float s_run = (first != 0u) ? 0.0f : stats[4u * r + 1u];
+        float so_run = (first != 0u) ? 0.0f : stats[4u * r + 3u];
         for (uint c = 0u; c < cc; ++c) {
             const float x = tile[base + c];
             if (!isfinite(x)) continue;
+            const bool is_target = col0 + c == t;
             if (x > m_run) {
-                const float k = (m_run == -INFINITY) ? 0.0f : ojas_bf16(precise::exp(m_run - x));
-                s_run = ojas_bf16(ojas_bf16(s_run * k) + 1.0f);
+                const float k_f32 = (m_run == -INFINITY) ? 0.0f : precise::exp(m_run - x);
+                const float k_bf16 = ojas_bf16(k_f32);
+                s_run = ojas_bf16(ojas_bf16(s_run * k_bf16) + 1.0f);
+                so_run = so_run * k_f32 + (is_target ? 0.0f : 1.0f);
                 m_run = x;
             } else {
-                const float e = ojas_bf16(precise::exp(x - m_run));
-                s_run = ojas_bf16(s_run + e);
+                const float e_f32 = precise::exp(x - m_run);
+                s_run = ojas_bf16(s_run + ojas_bf16(e_f32));
+                if (!is_target) so_run += e_f32;
             }
         }
         stats[4u * r] = m_run;
         stats[4u * r + 1u] = s_run;
-        stats[4u * r + 3u] = 0.0f;
+        stats[4u * r + 3u] = so_run;
         if (t >= col0 && t - col0 < cc) stats[4u * r + 2u] = tile[base + (t - col0)];
         return;
     }
