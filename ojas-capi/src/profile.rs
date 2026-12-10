@@ -143,7 +143,9 @@ pub const FLAG_BANDWIDTH: u32 = 1;
 pub const FLAG_DEVICE_METAL: u32 = 2;
 /// Payload flag: open a wgpu device and plan against its probe.
 pub const FLAG_DEVICE_WGPU: u32 = 4;
-const KNOWN_FLAGS: u32 = FLAG_BANDWIDTH | FLAG_DEVICE_METAL | FLAG_DEVICE_WGPU;
+/// Payload flag: query the registered CUDA provider's memory probe.
+pub const FLAG_DEVICE_CUDA: u32 = 8;
+const KNOWN_FLAGS: u32 = FLAG_BANDWIDTH | FLAG_DEVICE_METAL | FLAG_DEVICE_WGPU | FLAG_DEVICE_CUDA;
 
 /// The planned budget as sent. `u64::MAX` survives the plan only when no
 /// limit was known and the caller set none: that is no bound, and is sent
@@ -165,7 +167,7 @@ fn probe_device(
     check: Check,
 ) -> Result<Option<(DeviceProbe, u32)>, String> {
     let budget = || ojas_core::Budget::new(caller);
-    match flags & (FLAG_DEVICE_METAL | FLAG_DEVICE_WGPU) {
+    match flags & (FLAG_DEVICE_METAL | FLAG_DEVICE_WGPU | FLAG_DEVICE_CUDA) {
         0 => Ok(None),
         FLAG_DEVICE_METAL => {
             #[cfg(target_os = "macos")]
@@ -185,6 +187,16 @@ fn probe_device(
                 check,
             )?));
             Ok(model::device_probe(&opened)?.map(|p| (p, crate::load::DEVICE_WGPU)))
+        }
+        FLAG_DEVICE_CUDA => {
+            let Some(provider) = crate::provider::cuda_provider() else {
+                return Err(crate::load::CUDA_REFUSED.to_string());
+            };
+            let probe = crate::owner::probe_external("cuda", provider, budget(), check)?;
+            Ok(Some((
+                DeviceProbe::External(probe),
+                crate::load::DEVICE_CUDA,
+            )))
         }
         _ => Err("system profile: at most one device flag".to_string()),
     }
@@ -500,11 +512,24 @@ mod tests {
     #[test]
     fn bad_payloads_are_refused() {
         let mut flagged = 1u64.to_le_bytes().to_vec();
-        flagged.extend_from_slice(&8u32.to_le_bytes());
+        flagged.extend_from_slice(&16u32.to_le_bytes());
         assert!(profile_request(&flagged, never())
             .unwrap_err()
             .contains("unknown flags"));
+        flagged[8..].copy_from_slice(&FLAG_DEVICE_CUDA.to_le_bytes());
+        assert_eq!(
+            profile_request(&flagged, never()).unwrap_err(),
+            crate::load::CUDA_REFUSED
+        );
         flagged[8..].copy_from_slice(&(FLAG_DEVICE_METAL | FLAG_DEVICE_WGPU).to_le_bytes());
+        assert!(profile_request(&flagged, never())
+            .unwrap_err()
+            .contains("at most one device flag"));
+        flagged[8..].copy_from_slice(&(FLAG_DEVICE_METAL | FLAG_DEVICE_CUDA).to_le_bytes());
+        assert!(profile_request(&flagged, never())
+            .unwrap_err()
+            .contains("at most one device flag"));
+        flagged[8..].copy_from_slice(&(FLAG_DEVICE_WGPU | FLAG_DEVICE_CUDA).to_le_bytes());
         assert!(profile_request(&flagged, never())
             .unwrap_err()
             .contains("at most one device flag"));

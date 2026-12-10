@@ -16,6 +16,7 @@ use ojas_device::{
 use ojas_model::{ModelSpec, TrainState, Trainer};
 
 use crate::gate::{CancelSlot, Check, Gated};
+use crate::provider::{ExternalBackend, ExternalMemoryProbe};
 use crate::session::{self, DeviceKind, Lease};
 
 /// The model's parameters: resident on the device, or owned by the trainer
@@ -114,6 +115,7 @@ pub enum Engine {
     #[cfg(target_os = "macos")]
     Metal(Model<Gated<ojas_metal::MetalBackend>>),
     Wgpu(Model<Gated<Arc<ojas_wgpu::WgpuBackend>>>),
+    External(Model<Gated<Arc<dyn Backend + Send + Sync>>>),
 }
 
 /// Run `$body` with `$m` bound to the engine's `Model<_>`, whatever its
@@ -125,6 +127,7 @@ macro_rules! on_model {
             #[cfg(target_os = "macos")]
             $crate::model::Engine::Metal($m) => $body,
             $crate::model::Engine::Wgpu($m) => $body,
+            $crate::model::Engine::External($m) => $body,
         }
     };
 }
@@ -165,6 +168,7 @@ pub enum Opened {
     #[cfg(target_os = "macos")]
     Metal(ojas_metal::MetalBackend),
     Wgpu(Arc<ojas_wgpu::WgpuBackend>),
+    External(Box<dyn ExternalBackend>),
 }
 
 /// The memory probe of a GPU session's device, for [`ResourcePlan::derive`].
@@ -175,6 +179,7 @@ pub enum DeviceProbe {
     #[cfg(target_os = "macos")]
     Metal(ojas_metal::MetalMemory),
     Wgpu(ojas_wgpu::WgpuMemory),
+    External(ExternalMemoryProbe),
 }
 
 /// Forwards every reading to the backend's own probe.
@@ -184,6 +189,7 @@ macro_rules! on_probe {
             #[cfg(target_os = "macos")]
             DeviceProbe::Metal($p) => $body,
             DeviceProbe::Wgpu($p) => $body,
+            DeviceProbe::External($p) => $body,
         }
     };
 }
@@ -216,6 +222,7 @@ pub fn device_probe(opened: &Opened) -> Result<Option<DeviceProbe>, String> {
             .map(|m| Some(DeviceProbe::Metal(m)))
             .map_err(|e| crate::ojas_error("metal", &e)),
         Opened::Wgpu(b) => Ok(Some(DeviceProbe::Wgpu(b.context().memory()))),
+        Opened::External(b) => b.memory_probe().map(|m| Some(DeviceProbe::External(m))),
     }
 }
 
@@ -294,6 +301,7 @@ fn rebudget(opened: Opened, budget: Budget) -> Opened {
             b.context().clone(),
             budget,
         ))),
+        Opened::External(b) => Opened::External(b.rebudget(budget)),
     }
 }
 
@@ -328,6 +336,12 @@ fn open_on(
         }
         DeviceKind::Wgpu => {
             crate::owner::open_wgpu(budget, check).map(|w| Opened::Wgpu(Arc::new(w)))
+        }
+        DeviceKind::Cuda => {
+            let Some(provider) = crate::provider::cuda_provider() else {
+                return Err(crate::load::CUDA_REFUSED.to_string());
+            };
+            crate::owner::open_external("cuda", provider, budget, check).map(Opened::External)
         }
     }
 }
@@ -370,6 +384,12 @@ pub fn state_on(
             let backend = Gated::new(b, Arc::clone(&slot));
             let sync = backend.clone();
             let built = build.build(backend).map(Engine::Wgpu);
+            settle_build(&sync, built)
+        }
+        Opened::External(b) => {
+            let backend = Gated::new(b.backend(), Arc::clone(&slot));
+            let sync = backend.clone();
+            let built = build.build(backend).map(Engine::External);
             settle_build(&sync, built)
         }
     };

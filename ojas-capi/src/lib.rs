@@ -23,6 +23,7 @@ mod load;
 mod model;
 mod owner;
 mod profile;
+mod provider;
 mod session;
 mod tokenize;
 mod train;
@@ -34,7 +35,14 @@ pub use engine::{
     OP_TOKENIZE, OP_TOKENIZER, OP_TRAIN_OPEN, OP_TRAIN_STEP,
 };
 pub use generate::{argmax, generate_argmax, GEN_LOGITS};
-pub use load::{inspect, resolve_dir_under_root, resolve_under_root, INLINE_PATH_MAX};
+pub use load::{
+    inspect, resolve_dir_under_root, resolve_under_root, CUDA_REFUSED, DEVICE_CUDA, INLINE_PATH_MAX,
+};
+pub use profile::FLAG_DEVICE_CUDA;
+pub use provider::{
+    has_cuda_provider, register_cuda_provider, ExternalBackend, ExternalBackendProvider,
+    ExternalMemoryProbe,
+};
 pub use session::{
     clear_last_error, clear_sessions, last_error, memory_ceiling, reset_sessions, session_count,
     set_last_error, set_memory_ceiling, set_model_root, take_last_error, try_free, DeviceKind,

@@ -8,7 +8,11 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::Duration;
 
+use std::sync::Arc;
+
 use ojas_core::Budget;
+
+use crate::provider::{ExternalBackend, ExternalBackendProvider, ExternalMemoryProbe};
 
 /// Open a [`ojas_metal::MetalBackend`] charging `budget`.
 ///
@@ -50,6 +54,28 @@ pub fn open_wgpu(
         },
         check,
     )
+}
+
+/// Open an externally registered backend charging `budget`, polling `check`
+/// while it opens on a short-lived thread.
+pub fn open_external(
+    device: &'static str,
+    provider: Arc<dyn ExternalBackendProvider>,
+    budget: Budget,
+    check: impl FnMut() -> Result<(), String>,
+) -> Result<Box<dyn ExternalBackend>, String> {
+    open_on_thread(device, move || provider.open(budget), check)
+}
+
+/// Probe an externally registered backend's memory on a short-lived thread,
+/// polling `check` while it opens.
+pub fn probe_external(
+    device: &'static str,
+    provider: Arc<dyn ExternalBackendProvider>,
+    budget: Budget,
+    check: impl FnMut() -> Result<(), String>,
+) -> Result<ExternalMemoryProbe, String> {
+    open_on_thread(device, move || provider.probe(budget), check)
 }
 
 fn open_on_thread<T: Send + 'static>(

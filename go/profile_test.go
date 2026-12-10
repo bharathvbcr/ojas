@@ -287,3 +287,31 @@ func TestDeviceProfileShowsTheWgpuProbe(t *testing.T) {
 		t.Fatalf("wgpu plan: %+v", w)
 	}
 }
+
+func TestDecodeProfileAcceptsDeviceCUDA(t *testing.T) {
+	cudaRec := profileRecord(1, allProfileFields, func(i int) (byte, uint64) {
+		if i == 20 {
+			return 1, uint64(DeviceCUDA)
+		}
+		return deviceKnown(i)
+	})
+	p, err := decodeProfile(cudaRec)
+	if err != nil {
+		t.Fatalf("decode DeviceCUDA profile: %v", err)
+	}
+	if p.ProbeDevice != (Reading{uint64(DeviceCUDA), true}) {
+		t.Fatalf("probe device: %+v", p.ProbeDevice)
+	}
+}
+
+func TestDeviceProfileRefusesCUDAWithoutProvider(t *testing.T) {
+	harness(t)
+	_, err := DeviceProfile(context.Background(), 1<<30, DeviceCUDA)
+	if err == nil {
+		t.Fatal("DeviceProfile(DeviceCUDA) succeeded without a registered provider")
+	}
+	msg := engineMessage(err)
+	if !strings.HasPrefix(msg, "load: device 5 (CUDA) is refused") || !strings.Contains(msg, "does not link the separate CUDA extension") {
+		t.Fatalf("DeviceProfile(DeviceCUDA): %v", err)
+	}
+}
