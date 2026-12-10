@@ -94,3 +94,34 @@ mod device {
 mod pool_ledger;
 #[cfg(all(target_os = "macos", feature = "metal"))]
 pub use pool_ledger::BudgetLedger;
+
+#[cfg(test)]
+mod adamw_kernel_contract_tests {
+    #[test]
+    fn ojas_adamw_check_verifies_denom_and_delta_finiteness_via_shared_header() {
+        let src = include_str!("../kernels/ojas_backend.metal");
+        assert!(
+            src.contains("#include \"qwen35_adamw_math.h\""),
+            "ojas_backend.metal must include tessl's qwen35_adamw_math.h"
+        );
+        let check_start = src
+            .find("kernel void ojas_adamw_check(")
+            .expect("ojas_adamw_check missing");
+        let apply_start = src
+            .find("kernel void ojas_adamw_apply(")
+            .expect("ojas_adamw_apply missing");
+        let check_body = &src[check_start..apply_start];
+        assert!(
+            check_body.contains("qwen35_adamw_step("),
+            "ojas_adamw_check must call qwen35_adamw_step"
+        );
+        assert!(
+            check_body.contains("isfinite(s.denom)"),
+            "ojas_adamw_check must verify isfinite(s.denom)"
+        );
+        assert!(
+            check_body.contains("isfinite(s.delta)"),
+            "ojas_adamw_check must verify isfinite(s.delta)"
+        );
+    }
+}

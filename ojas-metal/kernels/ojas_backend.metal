@@ -1749,13 +1749,13 @@ kernel void ojas_adamw_check(
 {
     if (i >= n) return;
     const float pi = p[i], gi = g[i];
-    float mo = m[i], vo = v[i];
-    if (!(isfinite(pi) && isfinite(gi) && isfinite(mo) && isfinite(vo))) {
+    const float mi = m[i], vi = v[i];
+    if (!(isfinite(pi) && isfinite(gi) && isfinite(mi) && isfinite(vi))) {
         atomic_store_explicit(&st[ST_IN], 1u, memory_order_relaxed);
         return;
     }
-    const float po = qwen35_adamw_update(a, pi, gi, mo, vo);
-    if (!(isfinite(po) && isfinite(mo) && isfinite(vo))) {
+    const Qwen35AdamWStep s = qwen35_adamw_step(a, pi, gi, mi, vi);
+    if (!(isfinite(s.p) && isfinite(s.m) && isfinite(s.v) && isfinite(s.denom) && isfinite(s.delta))) {
         atomic_store_explicit(&st[ST_OUT], 1u, memory_order_relaxed);
     }
 }

@@ -53,17 +53,21 @@ struct OjasAdamW {
 
 inline void ojas_adamw_elem(
     float p, float g, float m, float v, constant OjasAdamW &a,
-    thread float &p_out, thread float &m_out, thread float &v_out)
+    thread float &p_out, thread float &m_out, thread float &v_out,
+    thread float &denom_out, thread float &delta_out)
 {
-    float w = p * a.decay_mul;
     const float diff = g - m;
     const float mi = a.lerp_w < 0.5f ? m + a.lerp_w * diff : g - diff * (1.0f - a.lerp_w);
     const float vi = v * a.beta2 + (a.one_minus_beta2 * g) * g;
     const float denom = precise::divide(precise::sqrt(vi), a.bc2_sqrt) + a.eps;
-    w = w + (-a.step_size) * precise::divide(mi, denom);
-    p_out = w;
+    const float delta = precise::divide((-a.step_size) * mi, denom);
+    const bool decays = a.decay_mul != 1.0f;
+    const float decayed = decays ? p * a.decay_mul : p;
+    p_out = (!decays && delta == 0.0f) ? p : decayed + delta;
     m_out = mi;
     v_out = vi;
+    denom_out = denom;
+    delta_out = delta;
 }
 
 kernel void ref_adamw_check(
@@ -82,9 +86,9 @@ kernel void ref_adamw_check(
         atomic_store_explicit(&st[ST_IN], 1u, memory_order_relaxed);
         return;
     }
-    float po, mo, vo;
-    ojas_adamw_elem(pi, gi, mi, vi, a, po, mo, vo);
-    if (!(isfinite(po) && isfinite(mo) && isfinite(vo))) {
+    float po, mo, vo, denom, delta;
+    ojas_adamw_elem(pi, gi, mi, vi, a, po, mo, vo, denom, delta);
+    if (!(isfinite(po) && isfinite(mo) && isfinite(vo) && isfinite(denom) && isfinite(delta))) {
         atomic_store_explicit(&st[ST_OUT], 1u, memory_order_relaxed);
     }
 }
@@ -103,8 +107,8 @@ kernel void ref_adamw_apply(
     if (st[ST_IN] != 0u || st[ST_OUT] != 0u) {
         return;
     }
-    float po, mo, vo;
-    ojas_adamw_elem(p[i], g[i], m[i], v[i], a, po, mo, vo);
+    float po, mo, vo, denom, delta;
+    ojas_adamw_elem(p[i], g[i], m[i], v[i], a, po, mo, vo, denom, delta);
     p[i] = po;
     m[i] = mo;
     v[i] = vo;
@@ -127,9 +131,9 @@ kernel void ref_adamw_classify(
         flag[i] = 1u;
         return;
     }
-    float po, mo, vo;
-    ojas_adamw_elem(pi, gi, mi, vi, a, po, mo, vo);
-    flag[i] = (isfinite(po) && isfinite(mo) && isfinite(vo)) ? 0u : 2u;
+    float po, mo, vo, denom, delta;
+    ojas_adamw_elem(pi, gi, mi, vi, a, po, mo, vo, denom, delta);
+    flag[i] = (isfinite(po) && isfinite(mo) && isfinite(vo) && isfinite(denom) && isfinite(delta)) ? 0u : 2u;
 }
 "#;
 

@@ -99,3 +99,113 @@ fn adamw_fault_is_named_at_every_kind_of_sync_point() {
     );
     g.sync().unwrap();
 }
+
+#[test]
+fn adamw_nonfinite_param_on_zero_delta_step_without_decay_faults_and_leaves_tensors_unchanged() {
+    let g = &fresh();
+    let cfg = AdamWConfig {
+        lr: 1e-3,
+        beta1: 0.9,
+        beta2: 0.999,
+        eps: 1e-8,
+        weight_decay: 0.0,
+    };
+    let up = |v: &[f32]| {
+        g.upload(&Tensor::from_f32(v, &[v.len()], host_budget()).unwrap())
+            .unwrap()
+    };
+    let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+    for bad_p in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let p_init = [1.0f32, bad_p, -0.0f32, 2.5f32];
+        let g_init = [0.25f32, 0.0f32, 0.0f32, -0.5f32];
+        let m_init = [0.0f32; 4];
+        let v_init = [0.0f32; 4];
+        let mut p = up(&p_init);
+        let grad = up(&g_init);
+        let mut m = up(&m_init);
+        let mut v = up(&v_init);
+
+        g.adamw_step(&mut p, &grad, &mut m, &mut v, 0, cfg).unwrap();
+        assert_eq!(nonfinite_op(g.sync()), "adamw_step");
+        assert_eq!(
+            bits(&g.download(&p).unwrap().to_f32_vec().unwrap()),
+            bits(&p_init),
+            "p must be untouched when p0 is non-finite ({bad_p})"
+        );
+        assert_eq!(
+            bits(&g.download(&m).unwrap().to_f32_vec().unwrap()),
+            bits(&m_init),
+            "m must be untouched when p0 is non-finite ({bad_p})"
+        );
+        assert_eq!(
+            bits(&g.download(&v).unwrap().to_f32_vec().unwrap()),
+            bits(&v_init),
+            "v must be untouched when p0 is non-finite ({bad_p})"
+        );
+        g.sync().unwrap();
+    }
+}
+
+#[test]
+fn adamw_matches_cpu_fast_on_rounding_boundary_and_negative_zero() {
+    use ojas_core::Numerics;
+    use ojas_cpu::CpuBackend;
+
+    let g = &fresh();
+    let cpu = CpuBackend::new(host_budget().clone()).with_numerics(Numerics::Fast);
+    let cfg = AdamWConfig {
+        lr: 0.03,
+        beta1: 0.9,
+        beta2: 0.999,
+        eps: 1e-8,
+        weight_decay: 0.0,
+    };
+    let s = ojas_core::AdamWScalars::new(cfg, 0).unwrap();
+    let [_, lerp_w, _, one_minus_b2, step_size, bc2_sqrt, eps] = s.f32_words("adamw_step").unwrap();
+
+    // Find a gradient where ((-step_size) * m) / denom != (-step_size) * (m / denom).
+    let bg = (1u32..5000)
+        .map(|k| (k as f32) * 0.00137 + 0.123_456_7)
+        .find(|&grad| {
+            let mi = lerp_w * grad;
+            let vi = (one_minus_b2 * grad) * grad;
+            let denom = vi.sqrt() / bc2_sqrt + eps;
+            ((-step_size) * mi / denom).to_bits() != ((-step_size) * (mi / denom)).to_bits()
+        })
+        .expect("must find a rounding-boundary gradient");
+
+    let p_init = [-0.0f32, 1.0f32, -0.0f32, 0.25f32];
+    let g_init = [0.0f32, bg, 0.0f32, -bg];
+    let m_init = [0.0f32; 4];
+    let v_init = [0.0f32; 4];
+
+    let mut hp = Tensor::from_f32(&p_init, &[4], host_budget()).unwrap();
+    let hg = Tensor::from_f32(&g_init, &[4], host_budget()).unwrap();
+    let mut hm = Tensor::from_f32(&m_init, &[4], host_budget()).unwrap();
+    let mut hv = Tensor::from_f32(&v_init, &[4], host_budget()).unwrap();
+
+    let mut dp = g.upload(&hp).unwrap();
+    let dg = g.upload(&hg).unwrap();
+    let mut dm = g.upload(&hm).unwrap();
+    let mut dv = g.upload(&hv).unwrap();
+
+    cpu.adamw_step(&mut hp, &hg, &mut hm, &mut hv, 0, cfg)
+        .unwrap();
+    g.adamw_step(&mut dp, &dg, &mut dm, &mut dv, 0, cfg)
+        .unwrap();
+    g.sync().unwrap();
+
+    let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+    let got_p = g.download(&dp).unwrap().to_f32_vec().unwrap();
+    let got_m = g.download(&dm).unwrap().to_f32_vec().unwrap();
+    let got_v = g.download(&dv).unwrap().to_f32_vec().unwrap();
+
+    assert_eq!(
+        got_p[0].to_bits(),
+        (-0.0f32).to_bits(),
+        "-0.0 must be preserved on zero-delta step without weight decay"
+    );
+    assert_eq!(bits(&got_p), bits(&hp.to_f32_vec().unwrap()));
+    assert_eq!(bits(&got_m), bits(&hm.to_f32_vec().unwrap()));
+    assert_eq!(bits(&got_v), bits(&hv.to_f32_vec().unwrap()));
+}
