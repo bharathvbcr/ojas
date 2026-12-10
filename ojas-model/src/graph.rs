@@ -44,6 +44,13 @@ pub trait Graph {
 
     fn embedding(&mut self, table: &Self::V, ids: &Tensor) -> Result<Self::V, OjasError>;
     fn linear(&mut self, x: &Self::V, w: &Self::V) -> Result<Self::V, OjasError>;
+    /// `acc + x @ w^T`: accumulates the linear product into `acc`, using
+    /// [`ojas_core::BackendModule::linear_forward_add`] when `acc` is uniquely
+    /// owned.
+    fn linear_add(&mut self, acc: Self::V, x: &Self::V, w: &Self::V) -> Result<Self::V, OjasError> {
+        let delta = self.linear(x, w)?;
+        self.add(&acc, &delta)
+    }
     /// `x @ W^T` over the frozen, resident affine-quantised weight `q` (never held dense): the
     /// dequantisation to a bf16 `[out, in]` transient and the same `linear_forward` a frozen
     /// dense [`Graph::linear`] runs. On a tape it is [`Tape::linear_q`], which dequantises again
@@ -212,6 +219,10 @@ impl<B: Backend> Graph for Tape<B> {
 
     fn linear(&mut self, x: &Var, w: &Var) -> Result<Var, OjasError> {
         Tape::linear(self, *x, *w)
+    }
+
+    fn linear_add(&mut self, acc: Var, x: &Var, w: &Var) -> Result<Var, OjasError> {
+        Tape::linear_add(self, acc, *x, *w)
     }
 
     fn linear_q(&mut self, x: &Var, q: &PlacedAffine) -> Result<Var, OjasError> {
@@ -420,6 +431,11 @@ impl<B: Backend> Graph for Eval<B> {
 
     fn linear(&mut self, x: &Tensor, w: &Tensor) -> Result<Tensor, OjasError> {
         self.backend.linear_forward(x, w)
+    }
+
+    fn linear_add(&mut self, mut acc: Tensor, x: &Tensor, w: &Tensor) -> Result<Tensor, OjasError> {
+        self.backend.linear_forward_add(&mut acc, x, w)?;
+        Ok(acc)
     }
 
     fn linear_q(&mut self, x: &Tensor, q: &PlacedAffine) -> Result<Tensor, OjasError> {

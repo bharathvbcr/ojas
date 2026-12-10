@@ -89,6 +89,8 @@ const REDUCE_SUM: &str = "reduce_sum";
 const REDUCE_SUM_BACKWARD: &str = "reduce_sum_backward";
 const REDUCE_MEAN: &str = "reduce_mean";
 const REDUCE_MEAN_BACKWARD: &str = "reduce_mean_backward";
+const LINEAR_FORWARD_ADD: &str = "linear_forward_add";
+const LINEAR_BACKWARD_INPUT_ADD: &str = "linear_backward_input_add";
 const LINEAR_BACKWARD_WEIGHT: &str = "linear_backward_weight";
 const CONCAT: &str = "concat";
 const SLICE: &str = "slice";
@@ -1911,6 +1913,68 @@ pub fn reduce_mean_backward_dims(
     axis: usize,
 ) -> Result<ReduceDims, OjasError> {
     reduce_backward_geometry(REDUCE_MEAN_BACKWARD, grad_output, in_shape, axis)
+}
+
+/// [`crate::BackendModule::linear_forward_add`]: `acc` (`F32`, shaped like the
+/// forward output), `input` `[..., in]` and `weight` `[out, in]` (each `F32` or
+/// `Bf16`). Refusals report under `linear_forward_add`.
+pub fn linear_forward_add_dims(
+    acc: &Tensor,
+    input: &Tensor,
+    weight: &Tensor,
+) -> Result<LinearDims, OjasError> {
+    const OP: &str = LINEAR_FORWARD_ADD;
+    f32_operand(OP, acc)?;
+    matmul_operands(OP, &[input, weight])?;
+    let dims = linear_dims(OP, input, weight)?;
+    if acc.shape() != dims.out_shape.as_slice() {
+        return Err(refuse(
+            OP,
+            format!(
+                "accumulator shape {:?} != forward shape {:?}",
+                acc.shape(),
+                dims.out_shape
+            ),
+        ));
+    }
+    Ok(dims)
+}
+
+/// [`crate::BackendModule::linear_backward_input_add`]: `acc` (`F32`, shaped
+/// like `input`), `input` `[..., in]`, `weight` `[out, in]` and `grad_output`
+/// shaped like the forward output (each `F32` or `Bf16`). Refusals report under
+/// `linear_backward_input_add`.
+pub fn linear_backward_input_add_dims(
+    acc: &Tensor,
+    input: &Tensor,
+    weight: &Tensor,
+    grad_output: &Tensor,
+) -> Result<LinearDims, OjasError> {
+    const OP: &str = LINEAR_BACKWARD_INPUT_ADD;
+    f32_operand(OP, acc)?;
+    matmul_operands(OP, &[input, weight, grad_output])?;
+    let dims = linear_dims(OP, input, weight)?;
+    if grad_output.shape() != dims.out_shape.as_slice() {
+        return Err(refuse(
+            OP,
+            format!(
+                "grad shape {:?} != forward shape {:?}",
+                grad_output.shape(),
+                dims.out_shape
+            ),
+        ));
+    }
+    if acc.shape() != input.shape() {
+        return Err(refuse(
+            OP,
+            format!(
+                "accumulator shape {:?} != input shape {:?}",
+                acc.shape(),
+                input.shape()
+            ),
+        ));
+    }
+    Ok(dims)
 }
 
 /// [`crate::BackendModule::linear_backward_weight`]: the operands of

@@ -26,7 +26,7 @@ use ojas_core::{mrope_text_tables, Backend, Budget, CeChunk, MropeSection, OjasE
 use crate::block::ActivationCheckpoint;
 use crate::graph::Graph;
 use crate::lora::{
-    dropout_mask, lora_down, lora_up, scale_constant, scaled_b, Entropy, LoraConfig, LoraSite,
+    dropout_mask, lora_down, scale_constant, scaled_b, Entropy, LoraConfig, LoraSite,
 };
 use crate::qwen35::params::{
     AttnParams, FrozenWeight, GdnParams, LayerLora, LayerParams, MixerLora, MixerParams,
@@ -236,8 +236,7 @@ fn add_lora<G: Graph>(
         ctx.consts.iter().find(|(s, _)| *s == want).map(|(_, c)| c)
     };
     let b_eff = scaled_b(g, b, ctx.scale, like)?;
-    let delta = lora_up(g, down, &b_eff)?;
-    g.add(&base, &delta)
+    g.linear_add(base, down, &b_eff)
 }
 
 /// `x @ w^T` for a frozen base weight: [`Graph::linear`] over a dense one, [`Graph::linear_q`]

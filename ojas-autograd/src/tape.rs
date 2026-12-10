@@ -44,6 +44,13 @@ enum Rec {
         x: usize,
         w: usize,
     },
+    /// `acc + x @ w^T` ([`Tape::linear_add`]): accumulates the linear product
+    /// into `acc` via [`ojas_core::BackendModule::linear_forward_add`].
+    LinearAdd {
+        acc: usize,
+        x: usize,
+        w: usize,
+    },
     /// `x @ dequant(q)^T` over a frozen, resident affine-quantised weight
     /// ([`Tape::linear_q`]). The record holds `q` (three shared tensors, the
     /// precedent being `Rope`'s tables); the dequantised `[out, in]` bf16
@@ -385,6 +392,11 @@ impl Rec {
                 ids,
             },
             Rec::Linear { x, w } => Rec::Linear { x: m(x), w: m(w) },
+            Rec::LinearAdd { acc, x, w } => Rec::LinearAdd {
+                acc: m(acc),
+                x: m(x),
+                w: m(w),
+            },
             Rec::LinearQ { x, q } => Rec::LinearQ { x: m(x), q },
             Rec::Rms { x, w, eps } => Rec::Rms {
                 x: m(x),
@@ -696,6 +708,11 @@ pub struct Tape<B: Backend = CpuBackend> {
     /// Set while [`Tape::checkpoint`] records a segment, where a nested
     /// checkpoint is refused.
     in_segment: bool,
+    /// First node index belonging to the current checkpoint segment (recording
+    /// or replay), or `0` outside a segment. In-place forward ops such as
+    /// [`Rec::LinearAdd`] never mutate a node below this index so replay sees
+    /// unchanged pre-segment values.
+    segment_start: usize,
 }
 
 impl<B: Backend> Tape<B> {
@@ -707,6 +724,7 @@ impl<B: Backend> Tape<B> {
             ops: Vec::new(),
             segments: Vec::new(),
             in_segment: false,
+            segment_start: 0,
         }
     }
 
@@ -831,6 +849,20 @@ impl<B: Backend> Tape<B> {
         let x = self.index(x, "Tape::linear")?;
         let w = self.index(w, "Tape::linear")?;
         self.record(Rec::Linear { x, w })
+    }
+
+    /// `acc + x @ w^T`, delegating to
+    /// [`ojas_core::BackendModule::linear_forward_add`].
+    ///
+    /// When `acc` is uniquely owned, was produced by a linear op in the
+    /// current segment, and does not alias `x` or `w`, its buffer may be
+    /// updated in place; callers should not inspect `Tape::value(acc)` after
+    /// passing `acc` here.
+    pub fn linear_add(&mut self, acc: Var, x: Var, w: Var) -> Result<Var, OjasError> {
+        let acc = self.index(acc, "Tape::linear_add")?;
+        let x = self.index(x, "Tape::linear_add")?;
+        let w = self.index(w, "Tape::linear_add")?;
+        self.record(Rec::LinearAdd { acc, x, w })
     }
 
     /// `x @ W^T` where `W` is the dequantisation of the frozen, resident affine-quantised
@@ -1610,8 +1642,10 @@ impl<B: Backend> Tape<B> {
         }
         let start = self.values.len();
         self.in_segment = true;
+        self.segment_start = start;
         let recorded = body(self);
         self.in_segment = false;
+        self.segment_start = 0;
         let outputs = match recorded.and_then(|outs| self.segment_outputs(OP, start, &outs)) {
             Ok(outputs) => outputs,
             Err(err) => {
@@ -1685,10 +1719,33 @@ impl<B: Backend> Tape<B> {
     /// its value, and the record with what that forward returned beside it.
     /// It is the only place an op's forward runs, so a replayed segment
     /// computes exactly what its first recording did.
-    fn run_op(&self, rec: Rec) -> Result<(Tensor, Rec), OjasError> {
+    fn run_op(&mut self, rec: Rec) -> Result<(Tensor, Rec), OjasError> {
+        if let Rec::LinearAdd { acc, x, w } = rec {
+            let can_mutate = acc >= self.segment_start
+                && acc != x
+                && acc != w
+                && !self.values[acc].shares_allocation()
+                && matches!(
+                    self.ops[acc],
+                    Rec::Linear { .. } | Rec::LinearQ { .. } | Rec::LinearAdd { .. }
+                );
+            return if can_mutate {
+                let xv = self.values[x].clone();
+                let wv = self.values[w].clone();
+                self.backend
+                    .linear_forward_add(&mut self.values[acc], &xv, &wv)?;
+                Ok((self.values[acc].clone(), rec))
+            } else {
+                let mut out = self.values[acc].clone();
+                self.backend
+                    .linear_forward_add(&mut out, &self.values[x], &self.values[w])?;
+                Ok((out, rec))
+            };
+        }
         let v = &self.values;
         let be = &self.backend;
         Ok(match rec {
+            Rec::LinearAdd { .. } => unreachable!(),
             Rec::Leaf | Rec::Frozen | Rec::Checkpoint { .. } => {
                 return Err(OjasError::Backend {
                     id: be.id(),
@@ -2208,10 +2265,17 @@ impl<B: Backend> Tape<B> {
         }
         let base = self.values.len();
         let start = self.segments[seg].start;
-        for i in 0..self.segments[seg].ops.len() {
-            let rec = self.segments[seg].ops[i].clone().moved(start, base);
-            self.record(rec)?;
-        }
+        let prev_segment_start = self.segment_start;
+        self.segment_start = base;
+        let replay_res: Result<(), OjasError> = (|| {
+            for i in 0..self.segments[seg].ops.len() {
+                let rec = self.segments[seg].ops[i].clone().moved(start, base);
+                self.record(rec)?;
+            }
+            Ok(())
+        })();
+        self.segment_start = prev_segment_start;
+        replay_res?;
         for (k, grad) in pending.into_iter().enumerate() {
             let out = base + self.segments[seg].outputs[k];
             self.grads[out] = grad;
@@ -2256,11 +2320,10 @@ impl<B: Backend> Tape<B> {
                     .embedding_backward(&self.values[table], &ids, grad)?;
                 self.acc(table, gx)
             }
-            Rec::Linear { x, w } if self.is_frozen(w) => {
-                let xv = self.values[x].clone();
-                let wv = self.values[w].clone();
-                let gx = self.backend.linear_backward_input(&xv, &wv, grad)?;
-                self.acc(x, gx)
+            Rec::Linear { x, w } => self.backward_linear(x, w, grad),
+            Rec::LinearAdd { acc, x, w } => {
+                self.acc(acc, grad.clone())?;
+                self.backward_linear(x, w, grad)
             }
             Rec::LinearQ { x, q } => {
                 let xv = self.values[x].clone();
@@ -2270,26 +2333,7 @@ impl<B: Backend> Tape<B> {
                     q.biases(),
                     q.spec(),
                 )?;
-                let gx = self.backend.linear_backward_input(&xv, &wv, grad)?;
-                self.acc(x, gx)
-            }
-            // A frozen input with a trainable weight: no input gradient is
-            // formed, as for a frozen weight above. The weight gradient is
-            // `linear_backward_weight`'s, the full path's `grad_weight` bit
-            // for bit. (Both frozen is the arm above, which keeps the dX-only
-            // call; a frozen `x` then drops its gradient in `acc`.)
-            Rec::Linear { x, w } if self.is_frozen(x) => {
-                let xv = self.values[x].clone();
-                let wv = self.values[w].clone();
-                let gw = self.backend.linear_backward_weight(&xv, &wv, grad)?;
-                self.acc(w, gw)
-            }
-            Rec::Linear { x, w } => {
-                let xv = self.values[x].clone();
-                let wv = self.values[w].clone();
-                let (gx, gw) = self.backend.linear_backward(&xv, &wv, grad)?;
-                self.acc(x, gx)?;
-                self.acc(w, gw)
+                self.acc_linear_input(x, &xv, &wv, grad)
             }
             Rec::Rms { x, w, eps } => {
                 let xv = self.values[x].clone();
@@ -2887,6 +2931,53 @@ impl<B: Backend> Tape<B> {
     /// only compares two gradients with each other, so two wrong gradients
     /// of one shape would otherwise add and stay. A frozen node still drops
     /// its gradient without consulting the shape: nothing is kept either way.
+    fn backward_linear(&mut self, x: usize, w: usize, grad: &Tensor) -> Result<(), OjasError> {
+        let xv = self.values[x].clone();
+        let wv = self.values[w].clone();
+        if self.is_frozen(w) {
+            return self.acc_linear_input(x, &xv, &wv, grad);
+        }
+        // A frozen input with a trainable weight: no input gradient is
+        // formed, as for a frozen weight above. The weight gradient is
+        // `linear_backward_weight`'s, the full path's `grad_weight` bit
+        // for bit. (Both frozen is the arm above, which keeps the dX-only
+        // call; a frozen `x` then drops its gradient in `acc`.)
+        if self.is_frozen(x) {
+            let gw = self.backend.linear_backward_weight(&xv, &wv, grad)?;
+            return self.acc(w, gw);
+        }
+        let (gx, gw) = self.backend.linear_backward(&xv, &wv, grad)?;
+        self.acc(x, gx)?;
+        self.acc(w, gw)
+    }
+
+    /// Accumulate `grad_input` for a frozen-weight linear (`Rec::Linear` with
+    /// frozen `w`, `Rec::LinearQ`, or `Rec::LinearAdd` with frozen `w`). Uses
+    /// [`ojas_core::BackendModule::linear_backward_input_add`] when `grads[x]`
+    /// already holds a uniquely owned tensor of matching shape.
+    fn acc_linear_input(
+        &mut self,
+        x: usize,
+        xv: &Tensor,
+        wv: &Tensor,
+        grad: &Tensor,
+    ) -> Result<(), OjasError> {
+        if !self.is_frozen(x)
+            && self.grads[x]
+                .as_ref()
+                .is_some_and(|g| !g.shares_allocation() && g.shape() == xv.shape())
+        {
+            if let Some(mut existing) = self.grads[x].take() {
+                self.backend
+                    .linear_backward_input_add(&mut existing, xv, wv, grad)?;
+                self.grads[x] = Some(existing);
+                return Ok(());
+            }
+        }
+        let gx = self.backend.linear_backward_input(xv, wv, grad)?;
+        self.acc(x, gx)
+    }
+
     fn acc(&mut self, id: usize, grad: Tensor) -> Result<(), OjasError> {
         if self.is_frozen(id) {
             return Ok(());

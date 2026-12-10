@@ -53,6 +53,16 @@ pub trait DeviceBuffer: Any + Send + Sync + fmt::Debug {
 
     /// Downcast hook so a backend can recover its concrete buffer type.
     fn as_any(&self) -> &dyn Any;
+
+    /// Mutable downcast hook so a backend can recover its concrete buffer type
+    /// for an in-place update after [`Tensor::device_buffer_mut`] proves sole
+    /// ownership.
+    ///
+    /// Returns `None` by default for buffers that do not expose mutable
+    /// downcasting.
+    fn as_any_mut(&mut self) -> Option<&mut dyn Any> {
+        None
+    }
 }
 
 /// An element type a host tensor can be built from with
@@ -1267,7 +1277,7 @@ impl Tensor {
     /// view or outside handle can observe the write. A host tensor is
     /// [`OjasError::Placement`]; a shared device tensor is
     /// [`OjasError::Shape`] naming the sharing. Downcast with
-    /// [`DeviceBuffer::as_any`].
+    /// [`DeviceBuffer::as_any_mut`].
     pub fn device_buffer_mut(&mut self) -> Result<&mut dyn DeviceBuffer, OjasError> {
         const OP: &str = "Tensor::device_buffer_mut";
         if self.device().is_none() {
@@ -2202,6 +2212,33 @@ mod tests {
         fn as_any(&self) -> &dyn Any {
             self
         }
+        fn as_any_mut(&mut self) -> Option<&mut dyn Any> {
+            Some(self)
+        }
+    }
+
+    #[test]
+    fn device_buffer_mut_downcasts_with_as_any_mut_when_uniquely_owned() {
+        let budget = Budget::new(1 << 10);
+        let mut t =
+            Tensor::from_device(fake(&[1.0, 2.0], false), &[2], DType::F32, &budget).unwrap();
+        {
+            let buf = t.device_buffer_mut().expect("sole owner");
+            let concrete = buf
+                .as_any_mut()
+                .and_then(|a| a.downcast_mut::<FakeDevice>())
+                .expect("mutable downcast");
+            concrete.bytes[0..4].copy_from_slice(&42.0_f32.to_ne_bytes());
+        }
+        let host = t.to_host(&budget).unwrap();
+        assert_eq!(host.f32_slice().unwrap(), &[42.0, 2.0]);
+
+        // Shared tensor is refused by device_buffer_mut.
+        let _clone = t.clone();
+        assert!(matches!(
+            t.device_buffer_mut(),
+            Err(OjasError::Shape { .. })
+        ));
     }
 
     fn fake(values: &[f32], short_read: bool) -> Arc<FakeDevice> {

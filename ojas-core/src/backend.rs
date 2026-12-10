@@ -1190,10 +1190,7 @@ pub trait BackendCore {
     }
 }
 /// Activations, elementwise ops, reductions, and gradient utilities.
-///
-/// Extends [`BackendModule`] so the [`Self::scale_grad`] default can
-/// broadcast its scale with `linear_forward`. An override does not have to.
-pub trait BackendFloat: BackendModule {
+pub trait BackendFloat: BackendCore {
     /// A contiguous copy of an f32 `input` with its axes reordered:
     /// output axis `i` is input axis `dims[i]`, as in
     /// `torch.permute(input, dims).contiguous()`.
@@ -1654,14 +1651,16 @@ pub trait BackendFloat: BackendModule {
     /// writes a uniquely owned `grad` in place and replaces a shared one
     /// with a new tensor (the other handles keep the old values). The
     /// default replaces `grad` with [`crate::BackendFloat::mul_forward`] of `grad` and
-    /// `scale` repeated over its shape ([`broadcast_scalar`]), built on the
-    /// backend from one uploaded value, so nothing is read back.
+    /// `scale` repeated over its shape, built on the host and uploaded once.
     fn scale_grad(&self, grad: &mut Tensor, scale: f32) -> Result<(), OjasError> {
         if !scale.is_finite() {
             return Err(OjasError::NonFinite { op: "scale_grad" });
         }
-        let scalar = place_host(self, Tensor::from_f32(&[scale], &[1], self.budget())?)?;
-        let full = broadcast_scalar(self, &scalar, grad.shape())?;
+        let n = crate::shape_product(grad.shape())?;
+        let full = place_host(
+            self,
+            Tensor::from_f32(&vec![scale; n], grad.shape(), self.budget())?,
+        )?;
         *grad = self.mul_forward(grad, &full)?;
         Ok(())
     }
@@ -1763,7 +1762,10 @@ pub trait BackendInt: BackendCore {
     }
 }
 /// Layers: embeddings, matmul, norms, attention, convolution, and optimizers.
-pub trait BackendModule: BackendCore {
+///
+/// Extends [`BackendFloat`] so accumulating linear defaults can compose
+/// [`BackendFloat::residual_add_forward`] and [`BackendFloat::accumulate_grad`].
+pub trait BackendModule: BackendFloat {
     /// The rows of `table` (`[vocab, dim]`) that `token_ids` pick, as an
     /// `F32` tensor shaped `ids.shape ++ [dim]`. A `Bf16` table is a
     /// bf16-operand slot ([`BackendCore::bf16_operands`]): each picked row is
@@ -1783,6 +1785,26 @@ pub trait BackendModule: BackendCore {
     ) -> Result<Tensor, OjasError>;
 
     fn linear_forward(&self, input: &Tensor, weight: &Tensor) -> Result<Tensor, OjasError>;
+
+    /// `acc += input @ weight^T`: accumulates the linear forward product into
+    /// `acc` (`F32`, shaped like [`crate::linear_forward_dims`]'s `out_shape`).
+    ///
+    /// A backend that supports accumulating GEMM updates a uniquely owned `acc`
+    /// in place and falls back to an out-of-place allocation when `acc` is
+    /// shared. Validate with [`crate::linear_forward_add_dims`]. The default
+    /// composes [`Self::linear_forward`] and
+    /// [`BackendFloat::residual_add_forward`].
+    fn linear_forward_add(
+        &self,
+        acc: &mut Tensor,
+        input: &Tensor,
+        weight: &Tensor,
+    ) -> Result<(), OjasError> {
+        crate::linear_forward_add_dims(acc, input, weight)?;
+        let delta = self.linear_forward(input, weight)?;
+        *acc = self.residual_add_forward(acc, &delta)?;
+        Ok(())
+    }
 
     /// `(grad_input, grad_weight)`.
     fn linear_backward(
@@ -1810,6 +1832,26 @@ pub trait BackendModule: BackendCore {
     ) -> Result<Tensor, OjasError> {
         self.linear_backward(input, weight, grad_output)
             .map(|(grad_input, _)| grad_input)
+    }
+
+    /// `acc += grad_output @ weight`: accumulates the input gradient of
+    /// [`Self::linear_backward_input`] into `acc` (`F32`, shaped like `input`).
+    ///
+    /// A backend that supports accumulating GEMM updates a uniquely owned `acc`
+    /// in place and falls back to an out-of-place allocation when `acc` is
+    /// shared. Validate with [`crate::linear_backward_input_add_dims`]. The
+    /// default composes [`Self::linear_backward_input`] and
+    /// [`BackendFloat::accumulate_grad`].
+    fn linear_backward_input_add(
+        &self,
+        acc: &mut Tensor,
+        input: &Tensor,
+        weight: &Tensor,
+        grad_output: &Tensor,
+    ) -> Result<(), OjasError> {
+        crate::linear_backward_input_add_dims(acc, input, weight, grad_output)?;
+        let dx = self.linear_backward_input(input, weight, grad_output)?;
+        self.accumulate_grad(acc, &dx)
     }
 
     /// `grad_weight` of [`crate::BackendModule::linear_backward`] alone, for a frozen
@@ -2967,8 +3009,10 @@ macro_rules! with_backend_methods {
             op fn embedding_forward(&self, table: &$crate::Tensor, token_ids: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn embedding_backward(&self, table: &$crate::Tensor, token_ids: &$crate::Tensor, grad_output: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn linear_forward(&self, input: &$crate::Tensor, weight: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn linear_forward_add(&self, acc: &mut $crate::Tensor, input: &$crate::Tensor, weight: &$crate::Tensor) -> Result<(), $crate::OjasError>;
             op fn linear_backward(&self, input: &$crate::Tensor, weight: &$crate::Tensor, grad_output: &$crate::Tensor) -> Result<($crate::Tensor, $crate::Tensor), $crate::OjasError>;
             op fn linear_backward_input(&self, input: &$crate::Tensor, weight: &$crate::Tensor, grad_output: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn linear_backward_input_add(&self, acc: &mut $crate::Tensor, input: &$crate::Tensor, weight: &$crate::Tensor, grad_output: &$crate::Tensor) -> Result<(), $crate::OjasError>;
             op fn linear_backward_weight(&self, input: &$crate::Tensor, weight: &$crate::Tensor, grad_output: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn rms_norm_forward(&self, input: &$crate::Tensor, weight: &$crate::Tensor, eps: f32) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn rms_norm_backward(&self, input: &$crate::Tensor, weight: &$crate::Tensor, grad_output: &$crate::Tensor, eps: f32) -> Result<($crate::Tensor, $crate::Tensor), $crate::OjasError>;
@@ -3177,8 +3221,10 @@ macro_rules! emit_in_group {
     (module, embedding_forward, $($then:tt)*) => { $($then)* };
     (module, embedding_backward, $($then:tt)*) => { $($then)* };
     (module, linear_forward, $($then:tt)*) => { $($then)* };
+    (module, linear_forward_add, $($then:tt)*) => { $($then)* };
     (module, linear_backward, $($then:tt)*) => { $($then)* };
     (module, linear_backward_input, $($then:tt)*) => { $($then)* };
+    (module, linear_backward_input_add, $($then:tt)*) => { $($then)* };
     (module, linear_backward_weight, $($then:tt)*) => { $($then)* };
     (module, rms_norm_forward, $($then:tt)*) => { $($then)* };
     (module, rms_norm_backward, $($then:tt)*) => { $($then)* };
@@ -4153,8 +4199,10 @@ pub(crate) mod tests {
             op(backend.embedding_forward(&t, &t)),
             op(backend.embedding_backward(&t, &t, &t)),
             op(backend.linear_forward(&t, &t)),
+            op(backend.linear_forward_add(&mut m, &t, &t)),
             op(backend.linear_backward(&t, &t, &t)),
             op(backend.linear_backward_input(&t, &t, &t)),
+            op(backend.linear_backward_input_add(&mut m, &t, &t, &t)),
             op(backend.linear_backward_weight(&t, &t, &t)),
             op(backend.rms_norm_forward(&t, &t, 1e-6)),
             op(backend.rms_norm_backward(&t, &t, &t, 1e-6)),
@@ -4289,8 +4337,10 @@ pub(crate) mod tests {
             "embedding_forward",
             "embedding_backward",
             "linear_forward",
+            "linear_forward_add",
             "linear_backward",
             "linear_backward_input",
+            "linear_backward_input_add",
             "linear_backward_weight",
             "rms_norm_forward",
             "rms_norm_backward",
@@ -4506,8 +4556,10 @@ pub(crate) mod tests {
                     "embedding_forward",
                     "embedding_backward",
                     "linear_forward",
+                    "linear_forward_add",
                     "linear_backward",
                     "linear_backward_input",
+                    "linear_backward_input_add",
                     "linear_backward_weight",
                     "rms_norm_forward",
                     "rms_norm_backward",

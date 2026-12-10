@@ -1179,6 +1179,24 @@ impl<B: Backend> BackendModule for Autocast<B> {
         self.emit(out)
     }
 
+    fn linear_forward_add(
+        &self,
+        acc: &mut Tensor,
+        input: &Tensor,
+        weight: &Tensor,
+    ) -> Result<(), OjasError> {
+        let on = self.region()?;
+        if on {
+            crate::linear_forward_add_dims(acc, input, weight)?;
+            let delta = self.linear_forward(input, weight)?;
+            *acc = self.residual_add_forward(acc, &delta)?;
+            return Ok(());
+        }
+        self.inner.linear_forward_add(acc, input, weight)?;
+        self.wrote(acc);
+        Ok(())
+    }
+
     fn linear_backward(
         &self,
         input: &Tensor,
@@ -1206,6 +1224,26 @@ impl<B: Backend> BackendModule for Autocast<B> {
             .inner
             .linear_backward_input(&input, &weight, &grad_output)?;
         self.emit(grad_input)
+    }
+
+    fn linear_backward_input_add(
+        &self,
+        acc: &mut Tensor,
+        input: &Tensor,
+        weight: &Tensor,
+        grad_output: &Tensor,
+    ) -> Result<(), OjasError> {
+        let on = self.region()?;
+        if on {
+            crate::linear_backward_input_add_dims(acc, input, weight, grad_output)?;
+            let dx = self.linear_backward_input(input, weight, grad_output)?;
+            self.accumulate_grad(acc, &dx)?;
+            return Ok(());
+        }
+        self.inner
+            .linear_backward_input_add(acc, input, weight, grad_output)?;
+        self.wrote(acc);
+        Ok(())
     }
 
     /// The weight gradient of [`Self::linear_backward`] alone: the operands
