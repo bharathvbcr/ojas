@@ -648,6 +648,7 @@ name = "ojas-io"
 version = "0.1.0"
 dependencies = [
  "ojas-core",
+ "ojas-simd",
  "ojas-test-support",
 ]
 
@@ -685,6 +686,7 @@ dependencies = [
  "ojas-kernels",
  "ojas-metal",
  "ojas-oracle",
+ "ojas-simd",
  "ojas-test-support",
  "ojas-train",
  "ojas-wgpu",

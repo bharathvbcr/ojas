@@ -597,6 +597,128 @@ impl<'a> SafeTensors<'a> {
         }
     }
 
+    /// Copy multiple `(offset, len)` byte ranges of tensor `name` consecutively
+    /// into `dst`. The sum of all `len`s must equal `dst.len()`, and every
+    /// range must lie inside the tensor.
+    ///
+    /// For file-backed readers, [`FileStamp::recheck`] brackets the entire
+    /// batch once before and once after all positioned reads, amortizing `fstat`
+    /// syscalls across multi-run or multi-megabyte batches while keeping
+    /// TOCTOU verification on every read.
+    pub fn read_ranges_into(
+        &self,
+        name: &str,
+        ranges: &[(u64, usize)],
+        dst: &mut [u8],
+    ) -> Result<(), IoError> {
+        let info = self.info(name)?;
+        let span = info.end - info.begin;
+        let mut total = 0usize;
+        for &(offset, len) in ranges {
+            let need = u64::try_from(len)
+                .map_err(|_| IoError::new(format!("{name}: read length exceeds u64")))?;
+            let end = offset
+                .checked_add(need)
+                .ok_or_else(|| IoError::new(format!("{name}: read offset overflows")))?;
+            if end > span {
+                return Err(IoError::new(format!(
+                    "{name}: read [{offset}, {end}) outside tensor length {span}"
+                )));
+            }
+            total = total
+                .checked_add(len)
+                .ok_or_else(|| IoError::new(format!("{name}: batched read length overflows")))?;
+        }
+        if total != dst.len() {
+            return Err(IoError::new(format!(
+                "{name}: batched read ranges sum to {total} bytes, destination has {}",
+                dst.len()
+            )));
+        }
+        if dst.is_empty() {
+            return Ok(());
+        }
+        match &self.source {
+            Source::Memory { data } => {
+                let mut pos = 0usize;
+                for &(offset, len) in ranges {
+                    if len == 0 {
+                        continue;
+                    }
+                    let at = info
+                        .begin
+                        .checked_add(offset)
+                        .ok_or_else(|| IoError::new(format!("{name}: data offset overflows")))?;
+                    let start = usize::try_from(at)
+                        .map_err(|_| IoError::new(format!("{name}: offset exceeds usize")))?;
+                    let stop = start
+                        .checked_add(len)
+                        .ok_or_else(|| IoError::new(format!("{name}: read end overflows")))?;
+                    let src = data
+                        .get(start..stop)
+                        .ok_or_else(|| IoError::new(format!("{name}: truncated tensor data")))?;
+                    dst[pos..pos + len].copy_from_slice(src);
+                    pos += len;
+                }
+                Ok(())
+            }
+            Source::Owned { data, data_start } => {
+                let mut pos = 0usize;
+                for &(offset, len) in ranges {
+                    if len == 0 {
+                        continue;
+                    }
+                    let at = info
+                        .begin
+                        .checked_add(offset)
+                        .ok_or_else(|| IoError::new(format!("{name}: data offset overflows")))?;
+                    let abs = data_start
+                        .checked_add(at)
+                        .ok_or_else(|| IoError::new(format!("{name}: data offset overflows")))?;
+                    let start = usize::try_from(abs)
+                        .map_err(|_| IoError::new(format!("{name}: offset exceeds usize")))?;
+                    let stop = start
+                        .checked_add(len)
+                        .ok_or_else(|| IoError::new(format!("{name}: read end overflows")))?;
+                    let src = data
+                        .get(start..stop)
+                        .ok_or_else(|| IoError::new(format!("{name}: truncated tensor data")))?;
+                    dst[pos..pos + len].copy_from_slice(src);
+                    pos += len;
+                }
+                Ok(())
+            }
+            Source::File {
+                file,
+                data_start,
+                stamp,
+            } => {
+                stamp
+                    .recheck(file)
+                    .map_err(|e| IoError::wrap(format!("{name}: {}", e.detail()), e))?;
+                let mut pos = 0usize;
+                for &(offset, len) in ranges {
+                    if len == 0 {
+                        continue;
+                    }
+                    let at = info
+                        .begin
+                        .checked_add(offset)
+                        .ok_or_else(|| IoError::new(format!("{name}: data offset overflows")))?;
+                    let abs = data_start
+                        .checked_add(at)
+                        .ok_or_else(|| IoError::new(format!("{name}: file offset overflows")))?;
+                    read_exact_at(file, &mut dst[pos..pos + len], abs)
+                        .map_err(|e| IoError::io(format!("{name}: data: {e}"), e))?;
+                    pos += len;
+                }
+                stamp
+                    .recheck(file)
+                    .map_err(|e| IoError::wrap(format!("{name}: {}", e.detail()), e))
+            }
+        }
+    }
+
     pub fn read_bytes(&self, name: &str) -> Result<Vec<u8>, IoError> {
         let info = self.info(name)?;
         let len = usize::try_from(info.end - info.begin)
@@ -3074,6 +3196,62 @@ mod tests {
         for root in ["[]", "null", "true", "1.5", "-1", "\"s\""] {
             let err = SafeTensors::parse(&frame(root.as_bytes(), &[])).unwrap_err();
             assert!(err.detail().contains("not a JSON object"), "{root}: {err}");
+        }
+    }
+
+    #[test]
+    fn read_ranges_into_batches_ranges_and_enforces_bounds_and_toctou() {
+        let payload: Vec<u8> = (0u8..64).collect();
+        let header = br#"{"w":{"dtype":"U16","shape":[32],"data_offsets":[0,64]}}"#;
+        let bytes = frame(header, &payload);
+
+        let ranges = [(4u64, 8usize), (20, 12), (48, 16)];
+        let mut expected = Vec::new();
+        for &(off, len) in &ranges {
+            expected.extend_from_slice(&payload[off as usize..off as usize + len]);
+        }
+
+        // Memory
+        let mem = SafeTensors::parse(&bytes).unwrap();
+        let mut dst = vec![0u8; expected.len()];
+        mem.read_ranges_into("w", &ranges, &mut dst).unwrap();
+        assert_eq!(dst, expected);
+
+        // Owned
+        let owned = SafeTensors::from_bytes(bytes.clone()).unwrap();
+        let mut dst = vec![0u8; expected.len()];
+        owned.read_ranges_into("w", &ranges, &mut dst).unwrap();
+        assert_eq!(dst, expected);
+
+        // File
+        let file = tmp("ranges-into");
+        std::fs::write(&file.0, &bytes).unwrap();
+        let opened = SafeTensors::open(&file.0).unwrap();
+        let mut dst = vec![0u8; expected.len()];
+        opened.read_ranges_into("w", &ranges, &mut dst).unwrap();
+        assert_eq!(dst, expected);
+
+        // Mismatched destination length is refused
+        let mut short = vec![0u8; expected.len() - 1];
+        assert!(opened.read_ranges_into("w", &ranges, &mut short).is_err());
+
+        // Out-of-bounds range is refused
+        let mut oob = vec![0u8; 8];
+        assert!(opened.read_ranges_into("w", &[(60, 8)], &mut oob).is_err());
+
+        // TOCTOU: mutating the underlying file causes FileStamp::recheck to refuse
+        #[cfg(unix)]
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&file.0)
+                .unwrap();
+            std::io::Write::write_all(&mut f, b"x").unwrap();
+            let err = opened.read_ranges_into("w", &ranges, &mut dst).unwrap_err();
+            assert!(
+                err.detail().contains("changed since it was opened"),
+                "{err}"
+            );
         }
     }
 }

@@ -27,14 +27,11 @@ use std::sync::Arc;
 
 use ojas_core::{
     f32_to_bf16, shape_product, AffineBits, AffineGeometry, AffineQuantized, AffineSpec, Backend,
-    BackendCore, Budget, DType, HostSink, HostSource, OjasError, PlacedAffine, Scratch, Tensor,
-    LE_READ_CHUNK_BYTES,
+    BackendCore, Budget, DType, HostSink, HostSource, OjasError, PlacedAffine, Scratch, Sink,
+    Tensor,
 };
 use ojas_data::CounterRng;
-use ojas_io::{
-    affine_spec_from_config, bf16_to_f32, f16_to_f32, read_affine_quantized, JsonValue,
-    SafeTensors, StDtype,
-};
+use ojas_io::{affine_spec_from_config, read_affine_quantized, JsonValue, SafeTensors, StDtype};
 
 use crate::init::fnv1a;
 use crate::lora::{LoraConfig, LoraSite};
@@ -618,9 +615,32 @@ pub fn deinterleave_affine(
     }
 }
 
-/// Largest decode buffer [`load_hf`] reuses within one tensor's read. It is
-/// uncharged: the budget check covers the tensors, and the chunk is transient.
-const READ_CHUNK_BYTES: usize = LE_READ_CHUNK_BYTES;
+/// Largest raw byte buffer [`load_hf`] reuses within one tensor's read (8 MiB).
+/// It is uncharged: the budget check covers the tensors, and the chunk is transient.
+pub const READ_CHUNK_BYTES: usize = 8 << 20;
+
+/// Maximum elements decoded per SIMD sub-chunk (4096 elements: 16 KiB of f32
+/// or 8 KiB of u16 on the stack, L1-cache resident and zero extra heap).
+const DECODE_SUBCHUNK_ELEMS: usize = 4096;
+
+/// Bulk destination for [`decode_runs_f32`] and [`decode_runs_bf16`]: either a
+/// host `Vec<T>` (via `extend_from_slice`) or an `ojas_core::Sink<T>` (via
+/// `Sink::write_slice`), avoiding per-element `Extend` overhead.
+trait BulkSink<T: Copy> {
+    fn write_bulk(&mut self, values: &[T]);
+}
+
+impl<T: Copy> BulkSink<T> for Vec<T> {
+    fn write_bulk(&mut self, values: &[T]) {
+        self.extend_from_slice(values);
+    }
+}
+
+impl<T: Copy> BulkSink<T> for Sink<'_, T> {
+    fn write_bulk(&mut self, values: &[T]) {
+        self.write_slice(values);
+    }
+}
 
 /// Where a tensor's values land in the output tensor, as one run of `len`
 /// elements starting `first` elements into the stored tensor.
@@ -773,65 +793,115 @@ fn stored_float(file: &SafeTensors<'_>, name: &str) -> Result<StDtype, OjasError
     }
 }
 
-/// `runs` of `name` decoded to f32 and appended to `out`: f32 as stored,
-/// bf16 and f16 widened exactly.
+/// `runs` of `name` decoded to f32 and written in bulk to `out`: f32 copied in
+/// bulk, bf16 and f16 widened via `ojas_simd` (bit-identical to scalar).
 fn decode_runs_f32(
     file: &SafeTensors<'_>,
     name: &str,
     stored: StDtype,
     runs: &[Run],
-    out: &mut impl Extend<f32>,
+    out: &mut impl BulkSink<f32>,
 ) -> Result<(), OjasError> {
-    match stored {
-        StDtype::F32 => decode_runs(file, name, 4, runs, out, |b| {
-            f32::from_le_bytes([b[0], b[1], b[2], b[3]])
-        }),
-        StDtype::BF16 => decode_runs(file, name, 2, runs, out, |b| {
-            bf16_to_f32(u16::from_le_bytes([b[0], b[1]]))
-        }),
-        _ => decode_runs(file, name, 2, runs, out, |b| {
-            f16_to_f32(u16::from_le_bytes([b[0], b[1]]))
-        }),
-    }
+    let width = match stored {
+        StDtype::F32 => 4,
+        StDtype::BF16 | StDtype::F16 => 2,
+        other => {
+            return Err(refuse(
+                LOAD_OP,
+                format!("{name}: {other:?} is not a floating-point tensor this crate decodes"),
+            ));
+        }
+    };
+    let mut f32_buf = [0.0f32; DECODE_SUBCHUNK_ELEMS];
+    read_runs_batched(file, name, width, runs, |bytes| {
+        let total_elems = bytes.len() / width;
+        let mut elem_off = 0usize;
+        while elem_off < total_elems {
+            let n = (total_elems - elem_off).min(DECODE_SUBCHUNK_ELEMS);
+            let sub_bytes = &bytes[elem_off * width..(elem_off + n) * width];
+            let dst = &mut f32_buf[..n];
+            match stored {
+                StDtype::F32 => ojas_simd::copy_le_f32(sub_bytes, dst),
+                StDtype::BF16 => ojas_simd::widen_bf16_le_to_f32(sub_bytes, dst),
+                _ => ojas_simd::widen_f16_le_to_f32(sub_bytes, dst),
+            }
+            .map_err(|e| refuse(LOAD_OP, format!("{name}: simd decode: {e}")))?;
+            out.write_bulk(dst);
+            elem_off += n;
+        }
+        Ok(())
+    })
 }
 
-/// `runs` of `name` as bf16 bits appended to `out`: bf16 as stored, f32
-/// rounded once to nearest even, f16 widened exactly and then rounded once.
+/// `runs` of `name` as bf16 bits written in bulk to `out`: bf16 copied directly
+/// on little-endian hosts via `ojas_simd::copy_le_u16`, f32 rounded once to
+/// nearest even, f16 widened via `ojas_simd` and rounded once.
 fn decode_runs_bf16(
     file: &SafeTensors<'_>,
     name: &str,
     stored: StDtype,
     runs: &[Run],
-    out: &mut impl Extend<u16>,
+    out: &mut impl BulkSink<u16>,
 ) -> Result<(), OjasError> {
-    match stored {
-        StDtype::F32 => decode_runs(file, name, 4, runs, out, |b| {
-            f32_to_bf16(f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
-        }),
-        StDtype::BF16 => decode_runs(file, name, 2, runs, out, |b| {
-            u16::from_le_bytes([b[0], b[1]])
-        }),
-        _ => decode_runs(file, name, 2, runs, out, |b| {
-            f32_to_bf16(f16_to_f32(u16::from_le_bytes([b[0], b[1]])))
-        }),
-    }
+    let width = match stored {
+        StDtype::F32 => 4,
+        StDtype::BF16 | StDtype::F16 => 2,
+        other => {
+            return Err(refuse(
+                LOAD_OP,
+                format!("{name}: {other:?} is not a floating-point tensor this crate decodes"),
+            ));
+        }
+    };
+    let mut u16_buf = [0u16; DECODE_SUBCHUNK_ELEMS];
+    let mut f32_buf = [0.0f32; DECODE_SUBCHUNK_ELEMS];
+    read_runs_batched(file, name, width, runs, |bytes| {
+        let total_elems = bytes.len() / width;
+        let mut elem_off = 0usize;
+        while elem_off < total_elems {
+            let n = (total_elems - elem_off).min(DECODE_SUBCHUNK_ELEMS);
+            let sub_bytes = &bytes[elem_off * width..(elem_off + n) * width];
+            let dst = &mut u16_buf[..n];
+            match stored {
+                StDtype::BF16 => {
+                    ojas_simd::copy_le_u16(sub_bytes, dst)
+                        .map_err(|e| refuse(LOAD_OP, format!("{name}: simd copy: {e}")))?;
+                }
+                StDtype::F32 => {
+                    let f = &mut f32_buf[..n];
+                    ojas_simd::copy_le_f32(sub_bytes, f)
+                        .map_err(|e| refuse(LOAD_OP, format!("{name}: simd copy: {e}")))?;
+                    for (d, &v) in dst.iter_mut().zip(f.iter()) {
+                        *d = f32_to_bf16(v);
+                    }
+                }
+                _ => {
+                    let f = &mut f32_buf[..n];
+                    ojas_simd::widen_f16_le_to_f32(sub_bytes, f)
+                        .map_err(|e| refuse(LOAD_OP, format!("{name}: simd decode: {e}")))?;
+                    for (d, &v) in dst.iter_mut().zip(f.iter()) {
+                        *d = f32_to_bf16(v);
+                    }
+                }
+            }
+            out.write_bulk(dst);
+            elem_off += n;
+        }
+        Ok(())
+    })
 }
 
-/// The decode loop behind [`load_runs`]: `runs` of `name`, stored `width`
-/// bytes per element, read `READ_CHUNK_BYTES` at a time and appended to
-/// `out` in order, one `decode` per element. The destination is any
-/// [`Extend`], so the same loop can fill other storage than a host vector.
-fn decode_runs<T>(
+/// Reads `runs` of `name` (stored `width` bytes per element) in batches up to
+/// [`READ_CHUNK_BYTES`] via [`SafeTensors::read_ranges_into`], passing each
+/// filled byte slice to `on_chunk`. Multiple runs that fit in one chunk share a
+/// single bracketed `FileStamp::recheck` pair.
+fn read_runs_batched(
     file: &SafeTensors<'_>,
     name: &str,
     width: usize,
     runs: &[Run],
-    out: &mut impl Extend<T>,
-    decode: impl Fn(&[u8]) -> T,
+    mut on_chunk: impl FnMut(&[u8]) -> Result<(), OjasError>,
 ) -> Result<(), OjasError> {
-    // The decode buffer is on the heap, sized to the tensor when it is
-    // smaller than a chunk: a worker thread's stack may be 512 KiB. It is
-    // uncharged and transient, as [`READ_CHUNK_BYTES`] says.
     let want = runs
         .iter()
         .try_fold(0usize, |sum, &(_, len)| sum.checked_add(len))
@@ -848,22 +918,49 @@ fn decode_runs<T>(
         })?;
     chunk.resize(chunk_len, 0u8);
     let per_chunk = chunk_len / width;
+    if per_chunk == 0 {
+        return Ok(());
+    }
+
+    let mut ranges: Vec<(u64, usize)> = Vec::new();
+    let mut batch_elems = 0usize;
+
+    let flush_batch = |ranges: &mut Vec<(u64, usize)>,
+                       batch_elems: &mut usize,
+                       chunk: &mut [u8],
+                       on_chunk: &mut dyn FnMut(&[u8]) -> Result<(), OjasError>|
+     -> Result<(), OjasError> {
+        if *batch_elems == 0 {
+            return Ok(());
+        }
+        let batch_bytes = *batch_elems * width;
+        file.read_ranges_into(name, ranges, &mut chunk[..batch_bytes])
+            .map_err(|e| refuse(LOAD_OP, format!("{name}: {e}")))?;
+        on_chunk(&chunk[..batch_bytes])?;
+        ranges.clear();
+        *batch_elems = 0;
+        Ok(())
+    };
+
     for &(first, len) in runs {
         let mut done = 0usize;
         while done < len {
-            let n = (len - done).min(per_chunk);
-            let bytes = &mut chunk[..n * width];
+            let space = per_chunk - batch_elems;
+            let n = (len - done).min(space);
             let offset = first
                 .checked_add(done)
                 .and_then(|e| e.checked_mul(width))
                 .and_then(|o| u64::try_from(o).ok())
                 .ok_or_else(|| refuse(LOAD_OP, format!("{name}: offset exceeds u64")))?;
-            file.read_into(name, offset, bytes)
-                .map_err(|e| refuse(LOAD_OP, format!("{name}: {e}")))?;
-            out.extend(bytes.chunks_exact(width).map(&decode));
+            ranges.push((offset, n * width));
+            batch_elems += n;
             done += n;
+            if batch_elems == per_chunk {
+                flush_batch(&mut ranges, &mut batch_elems, &mut chunk, &mut on_chunk)?;
+            }
         }
     }
+    flush_batch(&mut ranges, &mut batch_elems, &mut chunk, &mut on_chunk)?;
     Ok(())
 }
 
@@ -2255,8 +2352,16 @@ mod tests {
         drop(got);
 
         for (dtype, table, widen) in [
-            (StDtype::BF16, &bf16_bits, bf16_to_f32 as fn(u16) -> f32),
-            (StDtype::F16, &f16_bits, f16_to_f32 as fn(u16) -> f32),
+            (
+                StDtype::BF16,
+                &bf16_bits,
+                ojas_io::bf16_to_f32 as fn(u16) -> f32,
+            ),
+            (
+                StDtype::F16,
+                &f16_bits,
+                ojas_io::f16_to_f32 as fn(u16) -> f32,
+            ),
         ] {
             let stored: Vec<u16> = (0..n).map(|i| table[i % table.len()]).collect();
             let data: Vec<u8> = stored.iter().flat_map(|v| v.to_le_bytes()).collect();

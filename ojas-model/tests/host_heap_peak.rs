@@ -8,11 +8,11 @@ mod qwen35_common;
 
 use std::sync::Mutex;
 
-use ojas_core::{Budget, DType, Numerics, Tensor, LE_READ_CHUNK_BYTES};
+use ojas_core::{Budget, DType, Numerics, Tensor};
 use ojas_cpu::CpuBackend;
 use ojas_io::SafeTensors;
 use ojas_model::lora::{LoraConfig, LoraLinear};
-use ojas_model::qwen35::load_hf;
+use ojas_model::qwen35::{load_hf, READ_CHUNK_BYTES};
 use ojas_test_support::PeakAlloc;
 use qwen35_common::{dir, spec, PREFIX};
 
@@ -38,7 +38,14 @@ fn load_hf_peak() {
             .map(|t| t.num_elements().unwrap() * t.dtype().size())
             .max()
             .unwrap();
-        let bound = charged + LE_READ_CHUNK_BYTES + largest_part;
+        let largest_tensor = params
+            .values()
+            .into_iter()
+            .map(|t| t.num_elements().unwrap() * t.dtype().size())
+            .max()
+            .unwrap();
+        let read_chunk = largest_tensor.min(READ_CHUNK_BYTES);
+        let bound = charged + read_chunk + largest_part;
         eprintln!(
             "load_hf {linears:?}/{table:?}: heap peak {heap}, charged {charged}, bound {bound}"
         );

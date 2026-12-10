@@ -79,12 +79,49 @@ pub struct Sink<'a, T> {
     over: bool,
 }
 
+trait ChunkTarget<T> {
+    fn slot_mut(&mut self, idx: usize) -> &mut [T];
+    fn num_slots(&self) -> usize;
+    fn flush(&mut self, slot_idx: usize, offset: usize, count: usize) -> Result<(), OjasError>;
+}
+
+struct SlotsFlush<'s, 'b, T, F> {
+    slots: &'s mut [&'b mut [T]],
+    flush: F,
+}
+
+impl<T, F> ChunkTarget<T> for SlotsFlush<'_, '_, T, F>
+where
+    F: FnMut(usize, &[T], usize) -> Result<(), OjasError>,
+{
+    fn slot_mut(&mut self, idx: usize) -> &mut [T] {
+        self.slots[idx]
+    }
+
+    fn num_slots(&self) -> usize {
+        self.slots.len()
+    }
+
+    fn flush(&mut self, slot_idx: usize, offset: usize, count: usize) -> Result<(), OjasError> {
+        (self.flush)(slot_idx, &self.slots[slot_idx][..count], offset)
+    }
+}
+
 enum Backing<'a, T> {
     /// Storage that already exists (a device mapping): written in place.
     Slice(&'a mut [T]),
     /// A vector reserved for `cap` values and pushed onto: written once,
     /// never zero-filled first.
     Vec(&'a mut Vec<T>),
+    /// Bounded staging slots filled sequentially and flushed to a backend
+    /// callback as each slot fills (and once at the end for any partial tail).
+    Chunked {
+        target: &'a mut dyn ChunkTarget<T>,
+        active: usize,
+        pos: usize,
+        flushed: usize,
+        err: Option<OjasError>,
+    },
 }
 
 impl<'a, T> Sink<'a, T> {
@@ -110,6 +147,23 @@ impl<'a, T> Sink<'a, T> {
         }
     }
 
+    /// A sink that writes up to `cap` values into bounded staging slots and
+    /// flushes each slot via `target`.
+    fn over_chunks(cap: usize, target: &'a mut dyn ChunkTarget<T>) -> Self {
+        Self {
+            to: Backing::Chunked {
+                target,
+                active: 0,
+                pos: 0,
+                flushed: 0,
+                err: None,
+            },
+            cap,
+            written: 0,
+            over: false,
+        }
+    }
+
     /// Values the sink holds: its tensor's element count.
     pub fn capacity(&self) -> usize {
         self.cap
@@ -126,7 +180,44 @@ impl<'a, T> Sink<'a, T> {
         self.written == self.cap && !self.over
     }
 
+    fn take_error(&mut self) -> Option<OjasError> {
+        match &mut self.to {
+            Backing::Chunked { err, .. } => err.take(),
+            _ => None,
+        }
+    }
+
+    fn finish_chunks(&mut self) -> Result<(), OjasError> {
+        if let Backing::Chunked {
+            target,
+            active,
+            pos,
+            flushed,
+            err,
+        } = &mut self.to
+        {
+            if let Some(e) = err.take() {
+                return Err(e);
+            }
+            if *pos > 0 {
+                let count = *pos;
+                let offset = *flushed;
+                target.flush(*active, offset, count)?;
+                *flushed += count;
+                *pos = 0;
+                *active = (*active + 1) % target.num_slots();
+            }
+        }
+        Ok(())
+    }
+
     fn put(&mut self, value: T) {
+        if self.over {
+            return;
+        }
+        if matches!(&self.to, Backing::Chunked { err: Some(_), .. }) {
+            return;
+        }
         if self.written == self.cap {
             self.over = true;
             return;
@@ -134,8 +225,109 @@ impl<'a, T> Sink<'a, T> {
         match &mut self.to {
             Backing::Slice(s) => s[self.written] = value,
             Backing::Vec(v) => v.push(value),
+            Backing::Chunked {
+                target,
+                active,
+                pos,
+                flushed,
+                err,
+            } => {
+                let slot_len = {
+                    let slot = target.slot_mut(*active);
+                    slot[*pos] = value;
+                    *pos += 1;
+                    slot.len()
+                };
+                if *pos == slot_len {
+                    let count = *pos;
+                    let offset = *flushed;
+                    match target.flush(*active, offset, count) {
+                        Ok(()) => {
+                            *flushed += count;
+                            *pos = 0;
+                            *active = (*active + 1) % target.num_slots();
+                        }
+                        Err(e) => {
+                            *err = Some(e);
+                        }
+                    }
+                }
+            }
         }
         self.written += 1;
+    }
+}
+
+impl<T: Copy> Sink<'_, T> {
+    /// Writes a contiguous slice of values in bulk.
+    ///
+    /// Equivalent to `self.extend(values.iter().copied())` without per-element
+    /// capacity checks or iterator overhead: values past [`Self::capacity`] are
+    /// not written and mark the sink as overflowed.
+    pub fn write_slice(&mut self, values: &[T]) {
+        if self.over || values.is_empty() {
+            return;
+        }
+        if matches!(&self.to, Backing::Chunked { err: Some(_), .. }) {
+            return;
+        }
+        let avail = self.cap - self.written;
+        let (take, overflowed) = if values.len() > avail {
+            (&values[..avail], true)
+        } else {
+            (values, false)
+        };
+        if !take.is_empty() {
+            match &mut self.to {
+                Backing::Slice(s) => {
+                    s[self.written..self.written + take.len()].copy_from_slice(take);
+                    self.written += take.len();
+                }
+                Backing::Vec(v) => {
+                    v.extend_from_slice(take);
+                    self.written += take.len();
+                }
+                Backing::Chunked {
+                    target,
+                    active,
+                    pos,
+                    flushed,
+                    err,
+                } => {
+                    let mut rem = take;
+                    while !rem.is_empty() {
+                        let (n, slot_len) = {
+                            let slot = target.slot_mut(*active);
+                            let space = slot.len() - *pos;
+                            let n = rem.len().min(space);
+                            slot[*pos..*pos + n].copy_from_slice(&rem[..n]);
+                            *pos += n;
+                            (n, slot.len())
+                        };
+                        self.written += n;
+                        rem = &rem[n..];
+                        if *pos == slot_len {
+                            let count = *pos;
+                            let offset = *flushed;
+                            match target.flush(*active, offset, count) {
+                                Ok(()) => {
+                                    *flushed += count;
+                                    *pos = 0;
+                                    *active = (*active + 1) % target.num_slots();
+                                }
+                                Err(e) => {
+                                    *err = Some(e);
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if overflowed {
+            self.over = true;
+        }
     }
 }
 
@@ -204,10 +396,54 @@ impl HostSink<'_> {
         }
     }
 
+    /// Writes a contiguous slice of `f32` values into an `F32` sink.
+    pub fn write_f32(&mut self, values: &[f32]) -> Result<(), OjasError> {
+        match self {
+            HostSink::F32(s) => {
+                s.write_slice(values);
+                Ok(())
+            }
+            other => Err(OjasError::Dtype {
+                op: OP,
+                expected: DType::F32,
+                got: other.dtype(),
+            }),
+        }
+    }
+
+    /// Writes a contiguous slice of 16-bit half values into a `Bf16` or `F16` sink.
+    pub fn write_u16(&mut self, values: &[u16]) -> Result<(), OjasError> {
+        match self {
+            HostSink::Bf16(s) | HostSink::F16(s) => {
+                s.write_slice(values);
+                Ok(())
+            }
+            other => Err(OjasError::Dtype {
+                op: OP,
+                expected: DType::Bf16,
+                got: other.dtype(),
+            }),
+        }
+    }
+
     fn written(&self) -> usize {
         match self {
             HostSink::F32(s) => s.written(),
             HostSink::Bf16(s) | HostSink::F16(s) => s.written(),
+        }
+    }
+
+    fn take_error(&mut self) -> Option<OjasError> {
+        match self {
+            HostSink::F32(s) => s.take_error(),
+            HostSink::Bf16(s) | HostSink::F16(s) => s.take_error(),
+        }
+    }
+
+    fn finish_chunks(&mut self) -> Result<(), OjasError> {
+        match self {
+            HostSink::F32(s) => s.finish_chunks(),
+            HostSink::Bf16(s) | HostSink::F16(s) => s.finish_chunks(),
         }
     }
 }
@@ -352,10 +588,76 @@ pub fn fill_half(
     fill(source, &mut sink)
 }
 
+/// `source` writes `total` `f32` values into bounded staging `slots`, invoking
+/// `flush(slot_idx, chunk, elem_offset)` whenever `slots[slot_idx]` fills and
+/// once for any trailing partial chunk after `source` finishes.
+///
+/// The [`HostSource`] contract is unchanged: `source.write` sees a single
+/// [`HostSink::F32`] of capacity `total`. A short or long write is
+/// [`OjasError::Shape`]; any error from `flush` aborts further writes and is
+/// returned. `slots` must be non-empty and every slot must have non-zero length.
+pub fn fill_chunked_f32<F>(
+    source: &mut dyn HostSource,
+    total: usize,
+    slots: &mut [&mut [f32]],
+    flush: F,
+) -> Result<(), OjasError>
+where
+    F: FnMut(usize, &[f32], usize) -> Result<(), OjasError>,
+{
+    if total == 0 || slots.is_empty() || slots.iter().any(|s| s.is_empty()) {
+        return Err(OjasError::Shape {
+            op: OP,
+            detail: "chunked fill requires non-zero total and non-empty staging slots".to_string(),
+        });
+    }
+    let mut target = SlotsFlush { slots, flush };
+    let mut sink = HostSink::F32(Sink::over_chunks(total, &mut target));
+    fill(source, &mut sink)
+}
+
+/// [`fill_chunked_f32`] for a 16-bit tensor (`DType::Bf16` or `DType::F16`).
+/// Any other `dtype` is [`OjasError::Dtype`] and the source is not called.
+pub fn fill_chunked_half<F>(
+    source: &mut dyn HostSource,
+    dtype: DType,
+    total: usize,
+    slots: &mut [&mut [u16]],
+    flush: F,
+) -> Result<(), OjasError>
+where
+    F: FnMut(usize, &[u16], usize) -> Result<(), OjasError>,
+{
+    if !matches!(dtype, DType::Bf16 | DType::F16) {
+        return Err(OjasError::Dtype {
+            op: OP,
+            expected: DType::Bf16,
+            got: dtype,
+        });
+    }
+    if total == 0 || slots.is_empty() || slots.iter().any(|s| s.is_empty()) {
+        return Err(OjasError::Shape {
+            op: OP,
+            detail: "chunked fill requires non-zero total and non-empty staging slots".to_string(),
+        });
+    }
+    let mut target = SlotsFlush { slots, flush };
+    let sink = Sink::over_chunks(total, &mut target);
+    let mut sink = match dtype {
+        DType::Bf16 => HostSink::Bf16(sink),
+        _ => HostSink::F16(sink),
+    };
+    fill(source, &mut sink)
+}
+
 /// `source` writes `sink`, which must then be full: a short or long write is
 /// [`OjasError::Shape`]. Every route fills through this.
 pub(crate) fn fill(source: &mut dyn HostSource, sink: &mut HostSink<'_>) -> Result<(), OjasError> {
-    source.write(sink)?;
+    let write_res = source.write(sink);
+    if let Some(flush_err) = sink.take_error() {
+        return Err(flush_err);
+    }
+    write_res?;
     if !sink.is_full() {
         return Err(OjasError::Shape {
             op: OP,
@@ -371,7 +673,7 @@ pub(crate) fn fill(source: &mut dyn HostSource, sink: &mut HostSink<'_>) -> Resu
             ),
         });
     }
-    Ok(())
+    sink.finish_chunks()
 }
 
 /// The staging route, and [`BackendCore::upload_from`]'s default: `source`
@@ -774,5 +1076,192 @@ mod tests {
             }
             assert_eq!(budget.live_bytes().unwrap(), 0, "{says}");
         }
+    }
+
+    struct BulkCount {
+        chunk: usize,
+        short: usize,
+        extra: usize,
+    }
+
+    impl HostSource for BulkCount {
+        fn write(&mut self, sink: &mut HostSink<'_>) -> Result<(), OjasError> {
+            let total = sink.capacity() + self.extra - self.short;
+            match sink {
+                HostSink::F32(s) => {
+                    let vals: Vec<f32> = (0..total).map(|i| i as f32).collect();
+                    for piece in vals.chunks(self.chunk) {
+                        s.write_slice(piece);
+                    }
+                }
+                HostSink::Bf16(s) | HostSink::F16(s) => {
+                    let vals: Vec<u16> = (0..total).map(|i| i as u16).collect();
+                    for piece in vals.chunks(self.chunk) {
+                        s.write_slice(piece);
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn write_slice_matches_extend_for_exact_short_and_overflow() {
+        let mut out = [0.0f32; 7];
+        fill_f32(
+            &mut BulkCount {
+                chunk: 3,
+                short: 0,
+                extra: 0,
+            },
+            &mut out,
+        )
+        .unwrap();
+        assert_eq!(out, [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+
+        assert!(matches!(
+            fill_f32(
+                &mut BulkCount {
+                    chunk: 3,
+                    short: 1,
+                    extra: 0,
+                },
+                &mut out,
+            ),
+            Err(OjasError::Shape { .. })
+        ));
+        assert!(matches!(
+            fill_f32(
+                &mut BulkCount {
+                    chunk: 3,
+                    short: 0,
+                    extra: 2,
+                },
+                &mut out,
+            ),
+            Err(OjasError::Shape { .. })
+        ));
+    }
+
+    #[test]
+    fn fill_chunked_f32_and_half_rotate_slots_and_handle_errors() {
+        let mut s0 = [0.0f32; 4];
+        let mut s1 = [0.0f32; 4];
+        let mut collected = vec![0.0f32; 10];
+        let mut flush_log = Vec::new();
+        {
+            let mut slots: [&mut [f32]; 2] = [&mut s0, &mut s1];
+            // Verify slot rotation, exact offsets/counts, and payload bytes.
+            fill_chunked_f32(
+                &mut BulkCount {
+                    chunk: 3,
+                    short: 0,
+                    extra: 0,
+                },
+                10,
+                &mut slots,
+                |slot_idx, data, offset| {
+                    flush_log.push((slot_idx, offset, data.len()));
+                    collected[offset..offset + data.len()].copy_from_slice(data);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(flush_log, vec![(0, 0, 4), (1, 4, 4), (0, 8, 2)]);
+        assert_eq!(collected, (0..10).map(|i| i as f32).collect::<Vec<_>>());
+
+        // Half dtype rotation & exactness
+        let mut h0 = [0u16; 3];
+        let mut h1 = [0u16; 3];
+        let mut hcollected = vec![0u16; 7];
+        let mut hlog = Vec::new();
+        {
+            let mut slots: [&mut [u16]; 2] = [&mut h0, &mut h1];
+            fill_chunked_half(
+                &mut BulkCount {
+                    chunk: 2,
+                    short: 0,
+                    extra: 0,
+                },
+                DType::Bf16,
+                7,
+                &mut slots,
+                |slot_idx, data, offset| {
+                    hlog.push((slot_idx, offset, data.len()));
+                    hcollected[offset..offset + data.len()].copy_from_slice(data);
+                    Ok(())
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(hlog, vec![(0, 0, 3), (1, 3, 3), (0, 6, 1)]);
+        assert_eq!(hcollected, vec![0, 1, 2, 3, 4, 5, 6]);
+
+        // Flush error stops further writes and propagates
+        let mut b0 = [0.0f32; 2];
+        let mut calls = 0usize;
+        let err = {
+            let mut slots: [&mut [f32]; 1] = [&mut b0];
+            fill_chunked_f32(
+                &mut BulkCount {
+                    chunk: 2,
+                    short: 0,
+                    extra: 0,
+                },
+                10,
+                &mut slots,
+                |_, _, _| {
+                    calls += 1;
+                    Err(OjasError::Unsupported {
+                        op: "flush",
+                        detail: "boom".to_string(),
+                    })
+                },
+            )
+            .unwrap_err()
+        };
+        assert_eq!(calls, 1);
+        assert!(matches!(err, OjasError::Unsupported { op: "flush", .. }));
+
+        // Short and overflow writes refused
+        let mut b0 = [0.0f32; 4];
+        {
+            let mut slots: [&mut [f32]; 1] = [&mut b0];
+            assert!(matches!(
+                fill_chunked_f32(
+                    &mut BulkCount {
+                        chunk: 2,
+                        short: 1,
+                        extra: 0,
+                    },
+                    6,
+                    &mut slots,
+                    |_, _, _| Ok(()),
+                ),
+                Err(OjasError::Shape { .. })
+            ));
+            assert!(matches!(
+                fill_chunked_f32(
+                    &mut BulkCount {
+                        chunk: 2,
+                        short: 0,
+                        extra: 1,
+                    },
+                    6,
+                    &mut slots,
+                    |_, _, _| Ok(()),
+                ),
+                Err(OjasError::Shape { .. })
+            ));
+        }
+
+        // Invalid dtype refused before calling source
+        let mut h0 = [0u16; 2];
+        let mut slots: [&mut [u16]; 1] = [&mut h0];
+        assert!(matches!(
+            fill_chunked_half(&mut Fails, DType::F32, 2, &mut slots, |_, _, _| Ok(())),
+            Err(OjasError::Dtype { .. })
+        ));
     }
 }

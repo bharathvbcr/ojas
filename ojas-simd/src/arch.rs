@@ -14,6 +14,9 @@
 //! those blocks is not done here. The test `arch_msrv_comment_matches_rust_version`
 //! pins the version named above to `rust-version`.
 
+pub(crate) mod half;
+pub(crate) mod sha256;
+
 use crate::gemm::MicroKernel;
 use crate::layout::Problem;
 use crate::{Backend, SimdError};

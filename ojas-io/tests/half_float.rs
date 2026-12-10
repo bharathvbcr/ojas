@@ -52,6 +52,31 @@ fn every_bf16_pattern_decodes_exactly_and_round_trips() {
 }
 
 #[test]
+fn simd_bulk_widening_matches_ojas_io_across_all_65536_inputs() {
+    let mut raw = Vec::with_capacity(65536 * 2);
+    for b in 0..=u16::MAX {
+        raw.extend_from_slice(&b.to_le_bytes());
+    }
+    let mut bf_out = vec![0.0f32; 65536];
+    let mut f16_out = vec![0.0f32; 65536];
+    ojas_simd::widen_bf16_le_to_f32(&raw, &mut bf_out).unwrap();
+    ojas_simd::widen_f16_le_to_f32(&raw, &mut f16_out).unwrap();
+    for b in 0..=u16::MAX {
+        let i = b as usize;
+        assert_eq!(
+            bf_out[i].to_bits(),
+            bf16_to_f32(b).to_bits(),
+            "bf16 simd mismatch at {b:#06x}"
+        );
+        assert_eq!(
+            f16_out[i].to_bits(),
+            f16_to_f32(b).to_bits(),
+            "f16 simd mismatch at {b:#06x}"
+        );
+    }
+}
+
+#[test]
 fn every_f16_pattern_decodes_exactly_and_round_trips() {
     for b in 0..=u16::MAX {
         let v = f16_to_f32(b);

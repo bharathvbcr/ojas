@@ -196,6 +196,12 @@ pub enum SimdError {
         /// The row width that was asked for.
         row: usize,
     },
+    /// [`sha256_compress_blocks_with`]: the requested SHA-256 backend is not
+    /// compiled in or not supported by this CPU.
+    Sha256BackendUnavailable {
+        /// The SHA-256 backend that was requested.
+        backend: Sha256Backend,
+    },
 }
 
 impl fmt::Display for SimdError {
@@ -247,6 +253,13 @@ impl fmt::Display for SimdError {
             SimdError::NonFinite => write!(f, "a value is not finite"),
             SimdError::RowWidth { row } => {
                 write!(f, "row width {row} is not a positive multiple of 64")
+            }
+            SimdError::Sha256BackendUnavailable { backend } => {
+                write!(
+                    f,
+                    "SHA-256 backend {} is not available on this CPU",
+                    backend.name()
+                )
             }
         }
     }
@@ -1276,5 +1289,230 @@ pub fn scale_heads_append(
         return Err(SimdError::OverlappingOutput);
     }
     arch::scale_heads_append(attn, gates, head_dim, dst);
+    Ok(())
+}
+
+// ---------------------------------------------------------------- SHA-256 ----
+
+/// A SHA-256 multi-block compression backend for [`sha256_compress_blocks_with`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Sha256Backend {
+    /// x86_64 Intel SHA Extensions (`sha`, `sse4.1`, `ssse3`).
+    ShaNi,
+    /// x86_64 AVX2 2-block parallel message schedule with unrolled rounds.
+    Avx2,
+    /// aarch64 ARMv8 Crypto SHA-256 extensions (`sha2`).
+    ArmSha2,
+    /// Portable safe Rust fallback, available on every target.
+    Portable,
+}
+
+impl Sha256Backend {
+    /// Every SHA-256 backend, available or not.
+    pub const ALL: [Sha256Backend; 4] = [
+        Sha256Backend::ShaNi,
+        Sha256Backend::Avx2,
+        Sha256Backend::ArmSha2,
+        Sha256Backend::Portable,
+    ];
+
+    /// Stable name: `"sha-ni"`, `"avx2"`, `"arm-sha2"`, or `"portable"`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Sha256Backend::ShaNi => "sha-ni",
+            Sha256Backend::Avx2 => "avx2",
+            Sha256Backend::ArmSha2 => "arm-sha2",
+            Sha256Backend::Portable => "portable",
+        }
+    }
+
+    /// Whether this SHA-256 backend can run in this process.
+    pub fn is_available(self) -> bool {
+        match self {
+            Sha256Backend::ShaNi => arch::sha256::sha_ni_available(),
+            Sha256Backend::Avx2 => arch::sha256::avx2_available(),
+            Sha256Backend::ArmSha2 => arch::sha256::arm_sha2_available(),
+            Sha256Backend::Portable => true,
+        }
+    }
+
+    /// The fastest SHA-256 backend supported by this CPU.
+    pub fn detect() -> Sha256Backend {
+        if arch::sha256::sha_ni_available() {
+            Sha256Backend::ShaNi
+        } else if arch::sha256::arm_sha2_available() {
+            Sha256Backend::ArmSha2
+        } else if arch::sha256::avx2_available() {
+            Sha256Backend::Avx2
+        } else {
+            Sha256Backend::Portable
+        }
+    }
+}
+
+/// Name of the SHA-256 backend [`sha256_compress_blocks`] dispatches to in this process.
+pub fn sha256_backend_name() -> &'static str {
+    Sha256Backend::detect().name()
+}
+
+/// Compress zero or more 64-byte SHA-256 message blocks into `state` using
+/// [`Sha256Backend::detect`].
+///
+/// Output bits are identical across all backends (`ShaNi`, `Avx2`, `ArmSha2`,
+/// and `Portable`) and follow FIPS 180-4.
+pub fn sha256_compress_blocks(state: &mut [u32; 8], blocks: &[[u8; 64]]) {
+    let _ = sha256_compress_blocks_with(Sha256Backend::detect(), state, blocks);
+}
+
+/// Compress zero or more 64-byte SHA-256 message blocks into `state` on an
+/// explicit [`Sha256Backend`].
+///
+/// # Errors
+///
+/// [`SimdError::Sha256BackendUnavailable`] when `!backend.is_available()`.
+pub fn sha256_compress_blocks_with(
+    backend: Sha256Backend,
+    state: &mut [u32; 8],
+    blocks: &[[u8; 64]],
+) -> Result<(), SimdError> {
+    match backend {
+        Sha256Backend::ShaNi => arch::sha256::run_sha_ni(state, blocks),
+        Sha256Backend::Avx2 => arch::sha256::run_avx2(state, blocks),
+        Sha256Backend::ArmSha2 => arch::sha256::run_arm_sha2(state, blocks),
+        Sha256Backend::Portable => {
+            arch::sha256::compress_portable(state, blocks);
+            Ok(())
+        }
+    }
+}
+
+// --------------------------------------------------- Half bulk widening ----
+
+/// Widen little-endian BF16 bytes (`src.len() == dst.len() * 2`) to `f32`
+/// using the fastest SIMD path available on this CPU.
+///
+/// Bit-identical to `f32::from_bits(u32::from(bits) << 16)` across all 65,536
+/// 16-bit inputs.
+///
+/// # Errors
+///
+/// [`SimdError::OutputLength`] when `src.len() != dst.len() * 2`.
+pub fn widen_bf16_le_to_f32(src: &[u8], dst: &mut [f32]) -> Result<(), SimdError> {
+    let Some(expected) = dst.len().checked_mul(2) else {
+        return Err(SimdError::LengthTooLarge { len: dst.len() });
+    };
+    if src.len() != expected {
+        return Err(SimdError::OutputLength {
+            output: src.len(),
+            expected,
+        });
+    }
+    arch::half::widen_bf16_le_to_f32(src, dst);
+    Ok(())
+}
+
+/// Portable scalar reference for [`widen_bf16_le_to_f32`].
+///
+/// # Errors
+///
+/// [`SimdError::OutputLength`] when `src.len() != dst.len() * 2`.
+pub fn widen_bf16_le_to_f32_portable(src: &[u8], dst: &mut [f32]) -> Result<(), SimdError> {
+    let Some(expected) = dst.len().checked_mul(2) else {
+        return Err(SimdError::LengthTooLarge { len: dst.len() });
+    };
+    if src.len() != expected {
+        return Err(SimdError::OutputLength {
+            output: src.len(),
+            expected,
+        });
+    }
+    arch::half::widen_bf16_le_to_f32_portable(src, dst);
+    Ok(())
+}
+
+/// Widen little-endian IEEE F16 bytes (`src.len() == dst.len() * 2`) to `f32`
+/// using the fastest SIMD path available on this CPU.
+///
+/// Bit-identical to `ojas_io::f16_to_f32` across all 65,536 16-bit inputs,
+/// including subnormals, signed zeros, infinities, and NaN payloads.
+///
+/// # Errors
+///
+/// [`SimdError::OutputLength`] when `src.len() != dst.len() * 2`.
+pub fn widen_f16_le_to_f32(src: &[u8], dst: &mut [f32]) -> Result<(), SimdError> {
+    let Some(expected) = dst.len().checked_mul(2) else {
+        return Err(SimdError::LengthTooLarge { len: dst.len() });
+    };
+    if src.len() != expected {
+        return Err(SimdError::OutputLength {
+            output: src.len(),
+            expected,
+        });
+    }
+    arch::half::widen_f16_le_to_f32(src, dst);
+    Ok(())
+}
+
+/// Portable scalar reference for [`widen_f16_le_to_f32`].
+///
+/// # Errors
+///
+/// [`SimdError::OutputLength`] when `src.len() != dst.len() * 2`.
+pub fn widen_f16_le_to_f32_portable(src: &[u8], dst: &mut [f32]) -> Result<(), SimdError> {
+    let Some(expected) = dst.len().checked_mul(2) else {
+        return Err(SimdError::LengthTooLarge { len: dst.len() });
+    };
+    if src.len() != expected {
+        return Err(SimdError::OutputLength {
+            output: src.len(),
+            expected,
+        });
+    }
+    arch::half::widen_f16_le_to_f32_portable(src, dst);
+    Ok(())
+}
+
+/// Copy little-endian `u16` bytes (`src.len() == dst.len() * 2`) into `dst`.
+///
+/// On little-endian hosts this is a single bulk copy; on big-endian hosts each
+/// element is byte-swapped.
+///
+/// # Errors
+///
+/// [`SimdError::OutputLength`] when `src.len() != dst.len() * 2`.
+pub fn copy_le_u16(src: &[u8], dst: &mut [u16]) -> Result<(), SimdError> {
+    let Some(expected) = dst.len().checked_mul(2) else {
+        return Err(SimdError::LengthTooLarge { len: dst.len() });
+    };
+    if src.len() != expected {
+        return Err(SimdError::OutputLength {
+            output: src.len(),
+            expected,
+        });
+    }
+    arch::half::copy_le_u16(src, dst);
+    Ok(())
+}
+
+/// Copy little-endian `f32` bytes (`src.len() == dst.len() * 4`) into `dst`.
+///
+/// On little-endian hosts this is a single bulk copy; on big-endian hosts each
+/// element is byte-swapped.
+///
+/// # Errors
+///
+/// [`SimdError::OutputLength`] when `src.len() != dst.len() * 4`.
+pub fn copy_le_f32(src: &[u8], dst: &mut [f32]) -> Result<(), SimdError> {
+    let Some(expected) = dst.len().checked_mul(4) else {
+        return Err(SimdError::LengthTooLarge { len: dst.len() });
+    };
+    if src.len() != expected {
+        return Err(SimdError::OutputLength {
+            output: src.len(),
+            expected,
+        });
+    }
+    arch::half::copy_le_f32(src, dst);
     Ok(())
 }

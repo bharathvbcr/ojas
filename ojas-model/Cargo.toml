@@ -19,6 +19,8 @@ ojas-device = { path = "../ojas-device" }
 ojas-train = { path = "../ojas-train" }
 # SplitMix64, the seeded one-pass order of the fine-tune data plan (`qwen35::lm_plan`); depends on ojas-core only.
 ojas-kernels = { path = "../ojas-kernels" }
+# SIMD BF16/F16 bulk widening and little-endian bulk copies for checkpoint loading.
+ojas-simd = { path = "../ojas-simd" }
 
 [dev-dependencies]
 ojas-oracle = { path = "../ojas-oracle" }

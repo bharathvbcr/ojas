@@ -51,7 +51,7 @@ pub use params::{
     deinterleave_affine, fuse_grads, hf_tensors, load_hf, load_hf_pinned, load_hf_q8_pinned,
     lora_targets, place_hf, place_hf_pinned, split_rows_affine, AttnParams, FrozenWeight,
     GdnParams, HfKind, HfTensor, HfValues, LayerLora, LayerParams, LoraKind, LoraTarget, MixerLora,
-    MixerParams, Qwen35Lora, Qwen35Params, LORA_KINDS,
+    MixerParams, Qwen35Lora, Qwen35Params, LORA_KINDS, READ_CHUNK_BYTES,
 };
 pub use spec::{Qwen35Mixer, Qwen35Spec};
 pub use step_provider::{DeviceHooks, LoraInit, OpenConfig, TapeStepProvider};
