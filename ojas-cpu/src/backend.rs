@@ -22,6 +22,13 @@ use ojas_core::{
     GdnInputs, MuonNs5Config, Numerics, OjasError, OptimizerKind, PerHeadGateGrad, Tensor,
     ValueResidualGrad,
 };
+use ojas_core::{
+    div_backward_dims, div_forward_dims, dropout_backward_dims, dropout_forward_dims,
+    exp_backward_dims, exp_forward_dims, huber_loss_backward_dims, huber_loss_forward_dims,
+    l1_loss_backward_dims, l1_loss_forward_dims, log_backward_dims, log_forward_dims,
+    mse_loss_backward_dims, mse_loss_forward_dims, pow_backward_dims, pow_forward_dims,
+    sqrt_backward_dims, sqrt_forward_dims, sub_backward_dims, sub_forward_dims,
+};
 // Every op below runs its `ojas_core::shapes` validator before it checks
 // values, copies an input or charges the budget (docs/shape-contract.md).
 use ojas_core::{
@@ -714,6 +721,132 @@ impl BackendFloat for CpuBackend {
         tanh_backward_dims(output, grad_output)?;
         let [y, gy] = f32_operands(OP, self.exec(), [output, grad_output])?;
         vision_ops::tanh_backward(OP, &self.budget, self.exec(), y, gy, output.shape())
+    }
+
+    fn sub_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "sub_forward";
+        sub_forward_dims(a, b)?;
+        let [av, bv] = f32_operands(OP, self.exec(), [a, b])?;
+        crate::math_ops::sub_forward(OP, &self.budget, self.exec(), av, bv, a.shape())
+    }
+
+    fn sub_backward(
+        &self,
+        a: &Tensor,
+        b: &Tensor,
+        grad_output: &Tensor,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        const OP: &str = "sub_backward";
+        sub_backward_dims(a, b, grad_output)?;
+        let [_av, _bv, gv] = f32_operands(OP, self.exec(), [a, b, grad_output])?;
+        crate::math_ops::sub_backward(OP, &self.budget, self.exec(), gv, a.shape())
+    }
+
+    fn div_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "div_forward";
+        div_forward_dims(a, b)?;
+        let [av, bv] = f32_operands(OP, self.exec(), [a, b])?;
+        crate::math_ops::div_forward(OP, &self.budget, self.exec(), av, bv, a.shape())
+    }
+
+    fn div_backward(
+        &self,
+        a: &Tensor,
+        b: &Tensor,
+        grad_output: &Tensor,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        const OP: &str = "div_backward";
+        div_backward_dims(a, b, grad_output)?;
+        let [av, bv, gv] = f32_operands(OP, self.exec(), [a, b, grad_output])?;
+        crate::math_ops::div_backward(OP, &self.budget, self.exec(), av, bv, gv, a.shape())
+    }
+
+    fn pow_forward(&self, input: &Tensor, exponent: f32) -> Result<Tensor, OjasError> {
+        const OP: &str = "pow_forward";
+        pow_forward_dims(input, exponent)?;
+        let [x] = f32_operands(OP, self.exec(), [input])?;
+        crate::math_ops::pow_forward(OP, &self.budget, self.exec(), x, exponent, input.shape())
+    }
+
+    fn pow_backward(
+        &self,
+        input: &Tensor,
+        grad_output: &Tensor,
+        exponent: f32,
+    ) -> Result<Tensor, OjasError> {
+        const OP: &str = "pow_backward";
+        pow_backward_dims(input, grad_output, exponent)?;
+        let [x, g] = f32_operands(OP, self.exec(), [input, grad_output])?;
+        crate::math_ops::pow_backward(OP, &self.budget, self.exec(), x, g, exponent, input.shape())
+    }
+
+    fn sqrt_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "sqrt_forward";
+        sqrt_forward_dims(input)?;
+        let [x] = f32_operands(OP, self.exec(), [input])?;
+        crate::math_ops::sqrt_forward(OP, &self.budget, self.exec(), x, input.shape())
+    }
+
+    fn sqrt_backward(&self, output: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "sqrt_backward";
+        sqrt_backward_dims(output, grad_output)?;
+        let [y, g] = f32_operands(OP, self.exec(), [output, grad_output])?;
+        crate::math_ops::sqrt_backward(OP, &self.budget, self.exec(), y, g, output.shape())
+    }
+
+    fn exp_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "exp_forward";
+        exp_forward_dims(input)?;
+        let [x] = f32_operands(OP, self.exec(), [input])?;
+        crate::math_ops::exp_forward(OP, &self.budget, self.exec(), x, input.shape())
+    }
+
+    fn exp_backward(&self, output: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "exp_backward";
+        exp_backward_dims(output, grad_output)?;
+        let [y, g] = f32_operands(OP, self.exec(), [output, grad_output])?;
+        crate::math_ops::exp_backward(OP, &self.budget, self.exec(), y, g, output.shape())
+    }
+
+    fn log_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "log_forward";
+        log_forward_dims(input)?;
+        let [x] = f32_operands(OP, self.exec(), [input])?;
+        crate::math_ops::log_forward(OP, &self.budget, self.exec(), x, input.shape())
+    }
+
+    fn log_backward(&self, input: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "log_backward";
+        log_backward_dims(input, grad_output)?;
+        let [x, g] = f32_operands(OP, self.exec(), [input, grad_output])?;
+        crate::math_ops::log_backward(OP, &self.budget, self.exec(), x, g, input.shape())
+    }
+
+    fn dropout_forward(&self, input: &Tensor, p: f32, seed: u64) -> Result<Tensor, OjasError> {
+        const OP: &str = "dropout_forward";
+        dropout_forward_dims(input, p)?;
+        let [x] = f32_operands(OP, self.exec(), [input])?;
+        crate::math_ops::dropout(OP, &self.budget, self.exec(), x, p, seed, input.shape())
+    }
+
+    fn dropout_backward(
+        &self,
+        grad_output: &Tensor,
+        p: f32,
+        seed: u64,
+    ) -> Result<Tensor, OjasError> {
+        const OP: &str = "dropout_backward";
+        dropout_backward_dims(grad_output, p)?;
+        let [g] = f32_operands(OP, self.exec(), [grad_output])?;
+        crate::math_ops::dropout(
+            OP,
+            &self.budget,
+            self.exec(),
+            g,
+            p,
+            seed,
+            grad_output.shape(),
+        )
     }
 
     fn reduce_sum(&self, input: &Tensor, axis: usize) -> Result<Tensor, OjasError> {
@@ -2055,6 +2188,66 @@ impl BackendModule for CpuBackend {
         let input = ce_input(OP, exec, logits, targets, dims, ignore_index)?;
         let loss = input.mean(OP, exec, None)?;
         alloc_f32(OP, &self.budget, &[loss], &[])
+    }
+
+    fn mse_loss_forward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "mse_loss_forward";
+        mse_loss_forward_dims(pred, target)?;
+        let [p, t] = f32_operands(OP, self.exec(), [pred, target])?;
+        crate::math_ops::mse_loss_forward(OP, &self.budget, p, t)
+    }
+
+    fn mse_loss_backward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "mse_loss_backward";
+        mse_loss_backward_dims(pred, target)?;
+        let [p, t] = f32_operands(OP, self.exec(), [pred, target])?;
+        crate::math_ops::mse_loss_backward(OP, &self.budget, self.exec(), p, t, pred.shape())
+    }
+
+    fn l1_loss_forward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "l1_loss_forward";
+        l1_loss_forward_dims(pred, target)?;
+        let [p, t] = f32_operands(OP, self.exec(), [pred, target])?;
+        crate::math_ops::l1_loss_forward(OP, &self.budget, p, t)
+    }
+
+    fn l1_loss_backward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "l1_loss_backward";
+        l1_loss_backward_dims(pred, target)?;
+        let [p, t] = f32_operands(OP, self.exec(), [pred, target])?;
+        crate::math_ops::l1_loss_backward(OP, &self.budget, self.exec(), p, t, pred.shape())
+    }
+
+    fn huber_loss_forward(
+        &self,
+        pred: &Tensor,
+        target: &Tensor,
+        delta: f32,
+    ) -> Result<Tensor, OjasError> {
+        const OP: &str = "huber_loss_forward";
+        huber_loss_forward_dims(pred, target, delta)?;
+        let [p, t] = f32_operands(OP, self.exec(), [pred, target])?;
+        crate::math_ops::huber_loss_forward(OP, &self.budget, p, t, delta)
+    }
+
+    fn huber_loss_backward(
+        &self,
+        pred: &Tensor,
+        target: &Tensor,
+        delta: f32,
+    ) -> Result<Tensor, OjasError> {
+        const OP: &str = "huber_loss_backward";
+        huber_loss_backward_dims(pred, target, delta)?;
+        let [p, t] = f32_operands(OP, self.exec(), [pred, target])?;
+        crate::math_ops::huber_loss_backward(
+            OP,
+            &self.budget,
+            self.exec(),
+            p,
+            t,
+            delta,
+            pred.shape(),
+        )
     }
 
     fn cross_entropy_mean_backward(

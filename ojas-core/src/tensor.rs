@@ -445,6 +445,86 @@ impl Tensor {
         Ok(tensor)
     }
 
+    /// One-filled contiguous host allocation. `byte_offset` is 0.
+    ///
+    /// Supports every [`DType`]: `1.0` for `F32`, `Bf16` (`0x3f80`), and `F16`
+    /// (`0x3c00`), and `1` for `U32`.
+    pub fn ones(shape: &[usize], dtype: DType, budget: &Budget) -> Result<Self, OjasError> {
+        const OP: &str = "Tensor::ones";
+        let mut tensor = Self::zeros(shape, dtype, budget)?;
+        match tensor.host_data_mut(OP)? {
+            HostData::F32(v) => v.fill(1.0),
+            HostData::Half(v) => {
+                let bits: u16 = match dtype {
+                    DType::Bf16 => 0x3f80,
+                    DType::F16 => 0x3c00,
+                    _ => return Err(storage_mismatch(OP, dtype)),
+                };
+                v.fill(bits);
+            }
+            HostData::U32(v) => v.fill(1),
+        }
+        Ok(tensor)
+    }
+
+    /// Deterministic uniform `[0.0, 1.0)` `F32` host tensor seeded by `seed`.
+    ///
+    /// Uses SplitMix64 with 24-bit mantissa precision, so values are
+    /// bit-identical across platforms and thread counts. Every allocation is
+    /// charged to `budget` before writing.
+    pub fn rand_seeded(shape: &[usize], seed: u64, budget: &Budget) -> Result<Self, OjasError> {
+        const OP: &str = "Tensor::rand_seeded";
+        let mut tensor = Self::zeros(shape, DType::F32, budget)?;
+        let mut state = seed;
+        let scale = 1.0f32 / (1u32 << 24) as f32;
+        match tensor.host_data_mut(OP)? {
+            HostData::F32(v) => {
+                for slot in v.iter_mut() {
+                    let bits = splitmix64_next(&mut state);
+                    *slot = ((bits >> 40) as u32) as f32 * scale;
+                }
+            }
+            _ => return Err(storage_mismatch(OP, DType::F32)),
+        }
+        Ok(tensor)
+    }
+
+    /// Deterministic standard normal `N(0, 1)` `F32` host tensor seeded by
+    /// `seed`.
+    ///
+    /// Uses SplitMix64 with Box-Muller transform in `f64` (using exact
+    /// logarithm so `ln(u1)` is platform-independent), rounded once to `f32`.
+    /// Every element is guaranteed finite and every allocation is charged to
+    /// `budget`.
+    pub fn randn_seeded(shape: &[usize], seed: u64, budget: &Budget) -> Result<Self, OjasError> {
+        const OP: &str = "Tensor::randn_seeded";
+        let mut tensor = Self::zeros(shape, DType::F32, budget)?;
+        let mut state = seed;
+        let inv_2p53 = 1.0f64 / (1u64 << 53) as f64;
+        let two_pi = 2.0 * std::f64::consts::PI;
+        match tensor.host_data_mut(OP)? {
+            HostData::F32(v) => {
+                let mut i = 0;
+                while i < v.len() {
+                    let b1 = splitmix64_next(&mut state) >> 11;
+                    let b2 = splitmix64_next(&mut state) >> 11;
+                    // Strictly in (0, 1) so ln(u1) is finite and negative.
+                    let u1 = (b1 as f64 + 0.5) * inv_2p53;
+                    let u2 = (b2 as f64) * inv_2p53;
+                    let r = (-2.0 * crate::exp_exact::ln_wide(u1)).sqrt();
+                    let theta = two_pi * u2;
+                    v[i] = (r * theta.cos()) as f32;
+                    if i + 1 < v.len() {
+                        v[i + 1] = (r * theta.sin()) as f32;
+                    }
+                    i += 2;
+                }
+            }
+            _ => return Err(storage_mismatch(OP, DType::F32)),
+        }
+        Ok(tensor)
+    }
+
     /// A new contiguous host tensor whose elements `read` supplies as
     /// little-endian bytes.
     ///
@@ -1838,6 +1918,15 @@ fn u64_len(nbytes: usize, op: &'static str) -> Result<u64, OjasError> {
         op,
         detail: "byte length does not fit in u64".to_string(),
     })
+}
+
+#[inline]
+fn splitmix64_next(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^ (z >> 31)
 }
 
 #[cfg(test)]
@@ -3604,5 +3693,82 @@ mod tests {
         assert_eq!(budget.live_bytes().unwrap(), 48);
         drop((t, t_mut, host, t2));
         assert_eq!(budget.live_bytes().unwrap(), 0);
+    }
+
+    #[test]
+    fn ones_fills_every_dtype_and_charges_budget() {
+        let budget = Budget::new(1 << 16);
+        let f = Tensor::ones(&[2, 3], DType::F32, &budget).unwrap();
+        assert_eq!(f.to_f32_vec().unwrap(), vec![1.0; 6]);
+        let bf = Tensor::ones(&[4], DType::Bf16, &budget).unwrap();
+        assert_eq!(bf.bf16_slice().unwrap(), &[0x3f80; 4]);
+        let f16 = Tensor::ones(&[3], DType::F16, &budget).unwrap();
+        assert_eq!(f16.to_ne_bytes().unwrap().len(), 6);
+        let u = Tensor::ones(&[5], DType::U32, &budget).unwrap();
+        assert_eq!(u.to_u32_vec().unwrap(), vec![1u32; 5]);
+
+        let tiny = Budget::new(4);
+        assert!(matches!(
+            Tensor::ones(&[4], DType::F32, &tiny),
+            Err(OjasError::CapacityExceeded { .. })
+        ));
+    }
+
+    #[test]
+    fn rand_and_randn_seeded_are_deterministic_finite_and_budgeted() {
+        let budget = Budget::new(1 << 20);
+        let u1 = Tensor::rand_seeded(&[17, 13], 12345, &budget).unwrap();
+        let u2 = Tensor::rand_seeded(&[17, 13], 12345, &budget).unwrap();
+        let u3 = Tensor::rand_seeded(&[17, 13], 54321, &budget).unwrap();
+        assert_eq!(
+            u1.to_f32_vec()
+                .unwrap()
+                .iter()
+                .map(|x| x.to_bits())
+                .collect::<Vec<_>>(),
+            u2.to_f32_vec()
+                .unwrap()
+                .iter()
+                .map(|x| x.to_bits())
+                .collect::<Vec<_>>()
+        );
+        assert_ne!(u1.to_f32_vec().unwrap(), u3.to_f32_vec().unwrap());
+        for v in u1.to_f32_vec().unwrap() {
+            assert!((0.0..1.0).contains(&v), "rand value {v} out of [0, 1)");
+        }
+
+        // Odd length tests the trailing Box-Muller lane.
+        let n1 = Tensor::randn_seeded(&[1001], 999, &budget).unwrap();
+        let n2 = Tensor::randn_seeded(&[1001], 999, &budget).unwrap();
+        let n3 = Tensor::randn_seeded(&[1001], 1000, &budget).unwrap();
+        let v1 = n1.to_f32_vec().unwrap();
+        let v2 = n2.to_f32_vec().unwrap();
+        assert_eq!(
+            v1.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            v2.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+        );
+        assert_ne!(v1, n3.to_f32_vec().unwrap());
+        assert!(v1.iter().all(|x| x.is_finite()));
+        let mean: f64 = v1.iter().map(|&x| f64::from(x)).sum::<f64>() / v1.len() as f64;
+        let var: f64 = v1
+            .iter()
+            .map(|&x| {
+                let d = f64::from(x) - mean;
+                d * d
+            })
+            .sum::<f64>()
+            / v1.len() as f64;
+        assert!(mean.abs() < 0.15, "mean {mean} far from 0");
+        assert!((var - 1.0).abs() < 0.2, "var {var} far from 1");
+
+        let tiny = Budget::new(8);
+        assert!(matches!(
+            Tensor::rand_seeded(&[16], 1, &tiny),
+            Err(OjasError::CapacityExceeded { .. })
+        ));
+        assert!(matches!(
+            Tensor::randn_seeded(&[16], 1, &tiny),
+            Err(OjasError::CapacityExceeded { .. })
+        ));
     }
 }

@@ -10,9 +10,11 @@
 
 #![forbid(unsafe_code)]
 
+mod optim;
 mod tape;
 mod tiny;
 
+pub use optim::{AdamW, GradInput};
 pub use tape::{Tape, Var};
 pub use tiny::{reduce_micrograds, TinyTrain, TokenBatch};
 
