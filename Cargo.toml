@@ -21,6 +21,19 @@ members = [
     "ojas-train",
     "ojas-cluster",
     "ojas-test-support",
+    "extensions/tessl",
+    "extensions/tessl/numcheck",
+    "ffi/gusset/crates/gusset",
+    "ffi/gusset/crates/gusset-example",
+]
+exclude = [
+    "extensions/tessl/go/engine",
+    "extensions/tessl/bench/tok_hf_native",
+    "ffi/gusset/fuzz",
+    "ffi/gusset/bench/seed/rs",
+    "ffi/gusset/bench/r14/engine_a",
+    "ffi/gusset/bench/r14/engine_b",
+    "ffi/gusset/examples/uniffi_bindgen_go/rust",
 ]
 
 [workspace.package]
@@ -32,7 +45,7 @@ license = "MIT OR Apache-2.0"
 # declares rust-version = "1.87.0", which this floor also covers. Do not lower this
 # field below gusset's rust-version.
 rust-version = "1.100"
-publish = false
+publish = true
 
 # panic = "unwind" is Cargo's default. It is set here so a profile cannot
 # switch the libraries to abort.

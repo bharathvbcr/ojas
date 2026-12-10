@@ -446,25 +446,19 @@ The dropped scaffold crates `ojas-nn`, `ojas-optim` and `ojas-engine` are gone; 
 
 ### Checkout layout
 
-ojas path-depends on two sibling repositories, and one of them path-depends back on ojas, so the directories must sit at these relative positions and keep these names. `$BASE` is any directory you choose; CI uses the same shape under `$GITHUB_WORKSPACE/code` (`.github/workflows/test.yml:3-14`).
+`ojas`, `extensions/tessl` (Apple Silicon Metal 4 extension), and `ffi/gusset` (in-process Rust/Go FFI runtime) live in this single repository and Cargo workspace. A single `git clone` builds and tests the entire public stack on Linux and macOS, and linked `git worktree` checkouts work natively with one `Cargo.lock`.
 
-| Path | Repository | Needed for |
+| Path | Component | Needed for |
 | :--- | :--- | :--- |
-| `$BASE/research/ojas` | [bharathvbcr/ojas](https://github.com/bharathvbcr/ojas) | this workspace |
-| `$BASE/research/tessl` | [bharathvbcr/tessl](https://github.com/bharathvbcr/tessl) | every build, on every OS. `ojas-metal`, `ojas-qwen35` and `ojas-cluster` declare `path = "../../tessl"`, and cargo reads that manifest to resolve the workspace even where tessl itself does not compile (it builds only on macOS). tessl in turn depends on `../ojas/ojas-core` and `../ojas/ojas-io`. |
-| `$BASE/devtools/gusset` | [bharathvbcr/gusset](https://github.com/bharathvbcr/gusset) | every build, on every OS. `ojas-capi` and `ojas-gusset-engine` depend on `../../../devtools/gusset/crates/gusset`; `go/go.mod` (`replace`) and `go/gusset.pc` point at the same checkout. |
-| `$BASE/research/sparsl` | [bharathvbcr/sparsl](https://github.com/bharathvbcr/sparsl) | optional. No ojas manifest depends on it; clone it only to work on the sparse extension. |
-
-All three required repositories are public. The checkout directory must be named `ojas`, with `tessl` beside it and `gusset` at `../../devtools/gusset` from it, because tessl depends back on `../ojas`:
+| `.` | `ojas-*` crates | Core framework, CPU/SIMD/wgpu/Metal backends, autograd, models, trainer, Go C ABI |
+| `extensions/tessl` | `tessl`, `numcheck` | Apple Silicon Metal 4 runtime and kernels (`cfg(target_os = "macos")`; builds as a stub off macOS without Xcode) |
+| `ffi/gusset` | `gusset`, `gusset-example` | In-process Rust-to-Go FFI runtime contract used by `ojas-capi`, `ojas-gusset-engine`, and `go/` |
+| `sparsl` (external, optional) | [bharathvbcr/sparsl](https://github.com/bharathvbcr/sparsl) | Optional sparse extension; no ojas manifest depends on it |
 
 ```bash
-mkdir -p "$BASE/research" "$BASE/devtools"
-git clone https://github.com/bharathvbcr/ojas.git   "$BASE/research/ojas"
-git clone https://github.com/bharathvbcr/tessl.git  "$BASE/research/tessl"
-git clone https://github.com/bharathvbcr/gusset.git "$BASE/devtools/gusset"
+git clone https://github.com/bharathvbcr/ojas.git
+cd ojas
 ```
-
-`./scripts/check_siblings.sh` checks this layout, resolves every path dependency, reports each sibling's branch and dirty state, and runs `cargo metadata --locked --offline`. Run it from the primary checkout: ojas cannot be built from a git worktree, because the ojas and tessl paths form a cycle (the script prints the details). tessl carries the mirror check at `tessl/scripts/check_siblings.sh`.
 
 ### Toolchains
 
@@ -477,19 +471,12 @@ git clone https://github.com/bharathvbcr/gusset.git "$BASE/devtools/gusset"
 ### Set up by hand
 
 ```bash
-BASE=~/Code   # any directory
-mkdir -p "$BASE/research" "$BASE/devtools"
-git clone https://github.com/bharathvbcr/ojas.git   "$BASE/research/ojas"
-git clone https://github.com/bharathvbcr/tessl.git  "$BASE/research/tessl"
-git clone https://github.com/bharathvbcr/gusset.git "$BASE/devtools/gusset"
-git clone https://github.com/bharathvbcr/sparsl.git "$BASE/research/sparsl"   # optional
-
-cd "$BASE/research/ojas"
-./scripts/check_siblings.sh        # must end with "==> siblings ok"
+git clone https://github.com/bharathvbcr/ojas.git
+cd ojas
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-Then run the tests in [Verification & Test Commands](#verification--test-commands). On a Mac without a Metal 4 GPU, do what the macOS CI job does: `OJAS_ALLOW_NO_GPU=1 cargo test --workspace --release --exclude ojas-metal --no-fail-fast -- --test-threads=1`. That variable turns a GPU backend that fails to open into a printed `SKIP` instead of a failure, so do not set it on a machine whose GPU results you are reporting.
+Then run the tests in [Verification & Test Commands](#verification--test-commands). On a Mac without a Metal 4 GPU, do what the macOS CI job does: `OJAS_ALLOW_NO_GPU=1 cargo test --workspace --release --exclude ojas-metal --exclude tessl --no-fail-fast -- --test-threads=1`. That variable turns a GPU backend that fails to open into a printed `SKIP` instead of a failure, so do not set it on a machine whose GPU results you are reporting.
 
 ### Agent set-up prompt
 
@@ -567,7 +554,7 @@ Do not guess a path, version or command: read it from the files named below.
 
 ## Verification & Test Commands
 
-The per-crate command below is how the counts above were produced (see `docs/data/test-runs.json`). CI gates on `cargo clippy --workspace --all-targets -- -D warnings` and `./scripts/fmt_check.sh` (use it, not `cargo fmt --all`, which also formats the tessl and gusset path dependencies). Every command needs the sibling checkouts from [Quick start](#quick-start) on every OS. The real Metal tests need macOS with a Metal 4 GPU; `ojas-qwen35` is empty off macOS.
+The per-crate command below is how the counts above were produced (see `docs/data/test-runs.json`). CI gates on `cargo clippy --workspace --all-targets -- -D warnings` and `./scripts/fmt_check.sh`. Everything builds from a single checkout of this repository. The real Metal tests need macOS with a Metal 4 GPU; `ojas-qwen35` and `tessl` compile as empty stubs off macOS.
 
 ```bash
 # Run one crate's suite in release mode (how docs/status.md counts are taken)

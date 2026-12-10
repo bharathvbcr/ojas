@@ -18,8 +18,7 @@ ojas-core = { path = "../ojas-core" }
 ojas-device = { path = "../ojas-device" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-# Sibling checkout: ojas and tessl sit side by side.
-tessl = { path = "../../tessl", optional = true }
+tessl = { version = "0.2.0", path = "../extensions/tessl", optional = true }
 
 [dev-dependencies]
 ojas-cpu = { path = "../ojas-cpu" }

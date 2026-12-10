@@ -12,9 +12,10 @@ description = "Umbrella staticlib. cgo links this archive as libgusset."
 # so this crate is not cargo's `gusset` package.
 name = "gusset"
 crate-type = ["staticlib"]
+doc = false
 
 [dependencies]
-gusset = { package = "gusset", path = "../../../devtools/gusset/crates/gusset" }
+gusset = { package = "gusset", version = "0.0.3", path = "../ffi/gusset/crates/gusset" }
 ojas-capi = { path = "../ojas-capi" }
 
 [dev-dependencies]

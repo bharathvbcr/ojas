@@ -1,0 +1,178 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1400" height="647.8" viewBox="0 0 1400 647.8" role="img">
+<title>tessl from Go over gusset: the cost of the boundary against the same call made from Rust (Apple M5 Pro)</title>
+<style>
+text{font-family:-apple-system,Helvetica,Arial,sans-serif}
+.ink{fill:#0b0b0b}.mut{fill:#52514e}.dim{fill:#898781}.bold{font-weight:600}
+.bg{fill:#fff}.grid{stroke:#e6e5e1;stroke-width:1}.axis{stroke:#b3b2ac;stroke-width:1}
+.sk{stroke:#0b0b0b}.mk{stroke:#52514e}.edge{stroke:#fff}
+@media (prefers-color-scheme:dark){.bg{fill:#1a1a19}.ink{fill:#f0efec}.mut{fill:#c3c2b7}.dim{fill:#8c8b84}
+.grid{stroke:#2c2c2a}.axis{stroke:#55544f}.sk{stroke:#f0efec}.mk{stroke:#c3c2b7}.edge{stroke:#1a1a19}}
+</style>
+<rect class="bg" width="100%" height="100%"/>
+<text class="ink" x="14" y="26" font-size="15" font-weight="600">tessl from Go over gusset: the cost of the boundary against the same call made from Rust (Apple M5 Pro)</text>
+<text class="mut" x="14" y="40.8" font-size="11.5">Tiny multimodal checkpoint, one call per point; minimum of 1350 calls (9 rounds of 150) per arm, the arms alternating in separate processes, and all arms&apos; outputs are bit-identical. 1-minute load average 3.9 before, 5.6 after.</text>
+<g class="panel">
+<line class="grid" x1="71.04" y1="582.46" x2="765.04" y2="582.46"/>
+<line class="axis" x1="67.04" y1="582.46" x2="71.04" y2="582.46"/>
+<text class="mut" x="64.04" y="586.31" font-size="11" text-anchor="end">200</text>
+<line class="grid" x1="71.04" y1="474.47" x2="765.04" y2="474.47"/>
+<line class="axis" x1="67.04" y1="474.47" x2="71.04" y2="474.47"/>
+<text class="mut" x="64.04" y="478.32" font-size="11" text-anchor="end">500</text>
+<line class="grid" x1="71.04" y1="392.78" x2="765.04" y2="392.78"/>
+<line class="axis" x1="67.04" y1="392.78" x2="71.04" y2="392.78"/>
+<text class="mut" x="64.04" y="396.63" font-size="11" text-anchor="end">1000</text>
+<line class="grid" x1="71.04" y1="311.09" x2="765.04" y2="311.09"/>
+<line class="axis" x1="67.04" y1="311.09" x2="71.04" y2="311.09"/>
+<text class="mut" x="64.04" y="314.94" font-size="11" text-anchor="end">2000</text>
+<line class="grid" x1="71.04" y1="203.09" x2="765.04" y2="203.09"/>
+<line class="axis" x1="67.04" y1="203.09" x2="71.04" y2="203.09"/>
+<text class="mut" x="64.04" y="206.94" font-size="11" text-anchor="end">5000</text>
+<line class="grid" x1="71.04" y1="121.4" x2="765.04" y2="121.4"/>
+<line class="axis" x1="67.04" y1="121.4" x2="71.04" y2="121.4"/>
+<text class="mut" x="64.04" y="125.25" font-size="11" text-anchor="end">10k</text>
+<line class="axis" x1="120.61" y1="582.46" x2="120.61" y2="586.46"/>
+<text class="mut" x="123.61" y="596.46" font-size="11" text-anchor="end" transform="rotate(-30 123.61 596.46)">texts x1</text>
+<line class="axis" x1="219.76" y1="582.46" x2="219.76" y2="586.46"/>
+<text class="mut" x="222.76" y="596.46" font-size="11" text-anchor="end" transform="rotate(-30 222.76 596.46)">texts x4</text>
+<line class="axis" x1="318.9" y1="582.46" x2="318.9" y2="586.46"/>
+<text class="mut" x="321.9" y="596.46" font-size="11" text-anchor="end" transform="rotate(-30 321.9 596.46)">texts x16</text>
+<line class="axis" x1="418.04" y1="582.46" x2="418.04" y2="586.46"/>
+<text class="mut" x="421.04" y="596.46" font-size="11" text-anchor="end" transform="rotate(-30 421.04 596.46)">texts x64</text>
+<line class="axis" x1="517.19" y1="582.46" x2="517.19" y2="586.46"/>
+<text class="mut" x="520.19" y="596.46" font-size="11" text-anchor="end" transform="rotate(-30 520.19 596.46)">texts x256</text>
+<line class="axis" x1="616.33" y1="582.46" x2="616.33" y2="586.46"/>
+<text class="mut" x="619.33" y="596.46" font-size="11" text-anchor="end" transform="rotate(-30 619.33 596.46)">images x1</text>
+<line class="axis" x1="715.47" y1="582.46" x2="715.47" y2="586.46"/>
+<text class="mut" x="718.47" y="596.46" font-size="11" text-anchor="end" transform="rotate(-30 718.47 596.46)">images x8</text>
+<line class="axis" x1="71.04" y1="582.46" x2="765.04" y2="582.46"/>
+<line class="axis" x1="71.04" y1="121.4" x2="71.04" y2="582.46"/>
+<text class="mut" x="31.52" y="351.93" font-size="12" text-anchor="middle" transform="rotate(-90 31.52 351.93)">wall time per call, us</text>
+<text class="ink" x="71.04" y="73.06" font-size="13" font-weight="600">Time per call (log scale; bar: minimum; black tick: median; label: Go / worker-thread direct)</text>
+<rect class="key" x="71.04" y="81.9" width="14" height="10" fill="#b3b2ac"/>
+<text class="mut" x="91.04" y="90.9" font-size="11">tessl&apos;s C ABI from Rust, model on the main thread</text>
+<rect class="key" x="357.42" y="81.9" width="14" height="10" fill="#8a8985"/>
+<text class="mut" x="377.42" y="90.9" font-size="11">the same, on a thread of its own (the engine&apos;s worker)</text>
+<rect class="key" x="71.04" y="98.9" width="14" height="10" fill="#2a78d6"/>
+<text class="mut" x="91.04" y="107.9" font-size="11">the Go package through gusset</text>
+<line class="key sk" x1="261.72" y1="103.9" x2="275.72" y2="103.9" stroke-width="1.6"/>
+<text class="mut" x="281.72" y="107.9" font-size="11">median</text>
+<rect x="79.96" y="505.74" width="25.78" height="76.73" class="bar" fill="#b3b2ac" fill-opacity="0.9"/>
+<line x1="79.96" y1="494.01" x2="105.74" y2="494.01" class="median sk" stroke-width="2"/>
+<rect x="107.72" y="505.39" width="25.78" height="77.07" class="bar" fill="#8a8985" fill-opacity="0.9"/>
+<line x1="107.72" y1="493.9" x2="133.5" y2="493.9" class="median sk" stroke-width="2"/>
+<rect x="135.48" y="500.53" width="25.78" height="81.94" class="bar" fill="#2a78d6" fill-opacity="0.9"/>
+<line x1="135.48" y1="490.82" x2="161.26" y2="490.82" class="median sk" stroke-width="2"/>
+<text class="mut" x="148.37" y="494.53" font-size="10" text-anchor="middle">1.04x</text>
+<rect x="179.11" y="491.37" width="25.78" height="91.09" class="bar" fill="#b3b2ac" fill-opacity="0.9"/>
+<line x1="179.11" y1="482.75" x2="204.88" y2="482.75" class="median sk" stroke-width="2"/>
+<rect x="206.87" y="493.43" width="25.78" height="89.03" class="bar" fill="#8a8985" fill-opacity="0.9"/>
+<line x1="206.87" y1="482.37" x2="232.64" y2="482.37" class="median sk" stroke-width="2"/>
+<rect x="234.63" y="490.37" width="25.78" height="92.1" class="bar" fill="#2a78d6" fill-opacity="0.9"/>
+<line x1="234.63" y1="479.78" x2="260.4" y2="479.78" class="median sk" stroke-width="2"/>
+<text class="mut" x="247.52" y="484.37" font-size="10" text-anchor="middle">1.03x</text>
+<rect x="278.25" y="430.4" width="25.78" height="152.06" class="bar" fill="#b3b2ac" fill-opacity="0.9"/>
+<line x1="278.25" y1="423.06" x2="304.03" y2="423.06" class="median sk" stroke-width="2"/>
+<rect x="306.01" y="432.06" width="25.78" height="150.4" class="bar" fill="#8a8985" fill-opacity="0.9"/>
+<line x1="306.01" y1="423.13" x2="331.79" y2="423.13" class="median sk" stroke-width="2"/>
+<rect x="333.77" y="427.73" width="25.78" height="154.73" class="bar" fill="#2a78d6" fill-opacity="0.9"/>
+<line x1="333.77" y1="420.2" x2="359.55" y2="420.2" class="median sk" stroke-width="2"/>
+<text class="mut" x="346.66" y="421.73" font-size="10" text-anchor="middle">1.04x</text>
+<rect x="377.39" y="305.37" width="25.78" height="277.1" class="bar" fill="#b3b2ac" fill-opacity="0.9"/>
+<line x1="377.39" y1="301.95" x2="403.17" y2="301.95" class="median sk" stroke-width="2"/>
+<rect x="405.15" y="305.64" width="25.78" height="276.82" class="bar" fill="#8a8985" fill-opacity="0.9"/>
+<line x1="405.15" y1="300.67" x2="430.93" y2="300.67" class="median sk" stroke-width="2"/>
+<rect x="432.91" y="303.67" width="25.78" height="278.79" class="bar" fill="#2a78d6" fill-opacity="0.9"/>
+<line x1="432.91" y1="299.79" x2="458.69" y2="299.79" class="median sk" stroke-width="2"/>
+<text class="mut" x="445.8" y="297.67" font-size="10" text-anchor="middle">1.02x</text>
+<rect x="476.54" y="149.4" width="25.78" height="433.07" class="bar" fill="#b3b2ac" fill-opacity="0.9"/>
+<line x1="476.54" y1="146.78" x2="502.31" y2="146.78" class="median sk" stroke-width="2"/>
+<rect x="504.3" y="149.28" width="25.78" height="433.18" class="bar" fill="#8a8985" fill-opacity="0.9"/>
+<line x1="504.3" y1="146.72" x2="530.07" y2="146.72" class="median sk" stroke-width="2"/>
+<rect x="532.06" y="148.35" width="25.78" height="434.11" class="bar" fill="#2a78d6" fill-opacity="0.9"/>
+<line x1="532.06" y1="145.65" x2="557.83" y2="145.65" class="median sk" stroke-width="2"/>
+<text class="mut" x="544.95" y="142.35" font-size="10" text-anchor="middle">1.01x</text>
+<rect x="575.68" y="431.75" width="25.78" height="150.72" class="bar" fill="#b3b2ac" fill-opacity="0.9"/>
+<line x1="575.68" y1="427.19" x2="601.46" y2="427.19" class="median sk" stroke-width="2"/>
+<rect x="603.44" y="431.22" width="25.78" height="151.24" class="bar" fill="#8a8985" fill-opacity="0.9"/>
+<line x1="603.44" y1="426.91" x2="629.22" y2="426.91" class="median sk" stroke-width="2"/>
+<rect x="631.2" y="428.64" width="25.78" height="153.83" class="bar" fill="#2a78d6" fill-opacity="0.9"/>
+<line x1="631.2" y1="422.31" x2="656.98" y2="422.31" class="median sk" stroke-width="2"/>
+<text class="mut" x="644.09" y="422.64" font-size="10" text-anchor="middle">1.02x</text>
+<rect x="674.82" y="306.6" width="25.78" height="275.87" class="bar" fill="#b3b2ac" fill-opacity="0.9"/>
+<line x1="674.82" y1="301.07" x2="700.6" y2="301.07" class="median sk" stroke-width="2"/>
+<rect x="702.58" y="307.08" width="25.78" height="275.39" class="bar" fill="#8a8985" fill-opacity="0.9"/>
+<line x1="702.58" y1="302.12" x2="728.36" y2="302.12" class="median sk" stroke-width="2"/>
+<rect x="730.34" y="303.58" width="25.78" height="278.88" class="bar" fill="#2a78d6" fill-opacity="0.9"/>
+<line x1="730.34" y1="295.32" x2="756.12" y2="295.32" class="median sk" stroke-width="2"/>
+<text class="mut" x="743.23" y="297.58" font-size="10" text-anchor="middle">1.03x</text>
+</g>
+<g class="panel">
+<line class="grid" x1="855.05" y1="582.46" x2="1374" y2="582.46"/>
+<line class="axis" x1="851.05" y1="582.46" x2="855.05" y2="582.46"/>
+<text class="mut" x="848.05" y="586.31" font-size="11" text-anchor="end">0</text>
+<line class="grid" x1="855.05" y1="505.62" x2="1374" y2="505.62"/>
+<line class="axis" x1="851.05" y1="505.62" x2="855.05" y2="505.62"/>
+<text class="mut" x="848.05" y="509.47" font-size="11" text-anchor="end">20</text>
+<line class="grid" x1="855.05" y1="428.78" x2="1374" y2="428.78"/>
+<line class="axis" x1="851.05" y1="428.78" x2="855.05" y2="428.78"/>
+<text class="mut" x="848.05" y="432.63" font-size="11" text-anchor="end">40</text>
+<line class="grid" x1="855.05" y1="351.93" x2="1374" y2="351.93"/>
+<line class="axis" x1="851.05" y1="351.93" x2="855.05" y2="351.93"/>
+<text class="mut" x="848.05" y="355.78" font-size="11" text-anchor="end">60</text>
+<line class="grid" x1="855.05" y1="275.09" x2="1374" y2="275.09"/>
+<line class="axis" x1="851.05" y1="275.09" x2="855.05" y2="275.09"/>
+<text class="mut" x="848.05" y="278.94" font-size="11" text-anchor="end">80</text>
+<line class="grid" x1="855.05" y1="198.24" x2="1374" y2="198.24"/>
+<line class="axis" x1="851.05" y1="198.24" x2="855.05" y2="198.24"/>
+<text class="mut" x="848.05" y="202.09" font-size="11" text-anchor="end">100</text>
+<line class="grid" x1="855.05" y1="121.4" x2="1374" y2="121.4"/>
+<line class="axis" x1="851.05" y1="121.4" x2="855.05" y2="121.4"/>
+<text class="mut" x="848.05" y="125.25" font-size="11" text-anchor="end">120</text>
+<line class="axis" x1="892.12" y1="582.46" x2="892.12" y2="586.46"/>
+<text class="mut" x="895.12" y="596.46" font-size="11" text-anchor="end" transform="rotate(-30 895.12 596.46)">texts x1</text>
+<line class="axis" x1="966.26" y1="582.46" x2="966.26" y2="586.46"/>
+<text class="mut" x="969.26" y="596.46" font-size="11" text-anchor="end" transform="rotate(-30 969.26 596.46)">texts x4</text>
+<line class="axis" x1="1040.39" y1="582.46" x2="1040.39" y2="586.46"/>
+<text class="mut" x="1043.39" y="596.46" font-size="11" text-anchor="end" transform="rotate(-30 1043.39 596.46)">texts x16</text>
+<line class="axis" x1="1114.53" y1="582.46" x2="1114.53" y2="586.46"/>
+<text class="mut" x="1117.53" y="596.46" font-size="11" text-anchor="end" transform="rotate(-30 1117.53 596.46)">texts x64</text>
+<line class="axis" x1="1188.66" y1="582.46" x2="1188.66" y2="586.46"/>
+<text class="mut" x="1191.66" y="596.46" font-size="11" text-anchor="end" transform="rotate(-30 1191.66 596.46)">texts x256</text>
+<line class="axis" x1="1262.8" y1="582.46" x2="1262.8" y2="586.46"/>
+<text class="mut" x="1265.8" y="596.46" font-size="11" text-anchor="end" transform="rotate(-30 1265.8 596.46)">images x1</text>
+<line class="axis" x1="1336.93" y1="582.46" x2="1336.93" y2="586.46"/>
+<text class="mut" x="1339.93" y="596.46" font-size="11" text-anchor="end" transform="rotate(-30 1339.93 596.46)">images x8</text>
+<line class="axis" x1="855.05" y1="582.46" x2="1374" y2="582.46"/>
+<line class="axis" x1="855.05" y1="121.4" x2="855.05" y2="582.46"/>
+<text class="mut" x="816.56" y="351.93" font-size="12" text-anchor="middle" transform="rotate(-90 816.56 351.93)">added wall time per call, us</text>
+<text class="ink" x="855.05" y="73.06" font-size="13" font-weight="600">What the Go call adds (same call, same GPU time)</text>
+<rect class="key" x="855.05" y="81.9" width="14" height="10" fill="#eb6834"/>
+<text class="mut" x="875.05" y="90.9" font-size="11">Go wall minus the engine&apos;s timing of the same call</text>
+<line class="key sk" x1="1144.29" y1="86.9" x2="1158.29" y2="86.9" stroke-width="1.6"/>
+<text class="mut" x="1164.29" y="90.9" font-size="11">median</text>
+<line class="key" stroke="#8a8985" x1="855.05" y1="103.9" x2="869.05" y2="103.9" stroke-width="1.6" stroke-dasharray="4 3"/>
+<text class="mut" x="875.05" y="107.9" font-size="11">a round trip with no work (Ping, minimum)</text>
+<line x1="855.05" y1="577.34" x2="1374" y2="577.34" class="ref mk" stroke-width="1.2" stroke-dasharray="5 4"/>
+<rect x="873.59" y="547.56" width="37.07" height="34.9" class="bar" fill="#eb6834" fill-opacity="0.9"/>
+<line x1="873.59" y1="525.95" x2="910.65" y2="525.95" class="median sk" stroke-width="2"/>
+<text class="mut" x="892.12" y="519.95" font-size="10" text-anchor="middle">9</text>
+<rect x="947.72" y="548.2" width="37.07" height="34.26" class="bar" fill="#eb6834" fill-opacity="0.9"/>
+<line x1="947.72" y1="523.23" x2="984.79" y2="523.23" class="median sk" stroke-width="2"/>
+<text class="mut" x="966.26" y="517.23" font-size="10" text-anchor="middle">9</text>
+<rect x="1021.86" y="536.68" width="37.07" height="45.79" class="bar" fill="#eb6834" fill-opacity="0.9"/>
+<line x1="1021.86" y1="500.01" x2="1058.93" y2="500.01" class="median sk" stroke-width="2"/>
+<text class="mut" x="1040.39" y="494.01" font-size="10" text-anchor="middle">12</text>
+<rect x="1095.99" y="494.73" width="37.07" height="87.73" class="bar" fill="#eb6834" fill-opacity="0.9"/>
+<line x1="1095.99" y1="426.53" x2="1133.06" y2="426.53" class="median sk" stroke-width="2"/>
+<text class="mut" x="1114.53" y="420.53" font-size="10" text-anchor="middle">23</text>
+<rect x="1170.13" y="350.17" width="37.07" height="232.29" class="bar" fill="#eb6834" fill-opacity="0.9"/>
+<line x1="1170.13" y1="250.59" x2="1207.2" y2="250.59" class="median sk" stroke-width="2"/>
+<text class="mut" x="1188.66" y="244.59" font-size="10" text-anchor="middle">60</text>
+<rect x="1244.26" y="530.91" width="37.07" height="51.55" class="bar" fill="#eb6834" fill-opacity="0.9"/>
+<line x1="1244.26" y1="491.85" x2="1281.33" y2="491.85" class="median sk" stroke-width="2"/>
+<text class="mut" x="1262.8" y="485.85" font-size="10" text-anchor="middle">13</text>
+<rect x="1318.4" y="417.41" width="37.07" height="165.06" class="bar" fill="#eb6834" fill-opacity="0.9"/>
+<line x1="1318.4" y1="322" x2="1355.47" y2="322" class="median sk" stroke-width="2"/>
+<text class="mut" x="1336.93" y="316" font-size="10" text-anchor="middle">43</text>
+</g>
+</svg>

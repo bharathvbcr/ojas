@@ -30,24 +30,14 @@
 # names from `gotip nightly msrv`. A waived gate still runs when it can; the
 # waiver only lets the verdict be 0 when it cannot.
 #
-# Lock: on macOS the whole run takes mac_heavy (OJAS_MAC_HEAVY, else
-# ../Lappi-decision/tools/mac_heavy.sh, else
-# ~/Code/research/Lappi-decision/tools/mac_heavy.sh) and fails closed (exit 1)
-# when none exists. The sibling-path lookup is macOS-only. mac_heavy's own
-# environment applies (MAC_HEAVY_MAX_LOAD default 12, a 4 h wait that exits 76),
-# so on a busy host set MAC_HEAVY_MAX_LOAD; its exit codes (75, 76, ...) pass
-# through with no `ci:local` line. When MAC_HEAVY_LABEL is already set the run
-# is already under mac_heavy (99-tools/ci.sh, heavy.sh) and goes in place, so
-# the lock is never taken twice. Known trade-off: a stale MAC_HEAVY_LABEL
-# inherited from an unrelated shell also skips the lock (parity_check.sh and
-# tessl do the same).
+# Lock: on macOS, if OJAS_MAC_HEAVY is set to an executable wrapper path, the
+# whole run takes that machine lock. When OJAS_MAC_HEAVY is unset, the gates
+# run directly without failing closed on an external Lappi-decision checkout.
+# When MAC_HEAVY_LABEL is already set the run is already under mac_heavy and
+# goes in place, so the lock is never taken twice.
 #
-# OJAS_HEAVY_LOCK=off is the one documented bypass, for machines that have no
-# mac_heavy (anything that is not the maintainer's Mac). The run then takes no
-# lock and goes straight to the gates; its first line and its last line (after
-# the verdict, also on a failure or a signal) say the lock was bypassed. Any
-# other non-empty value is a usage error (64). Unset keeps the fail-closed
-# behaviour above.
+# OJAS_HEAVY_LOCK=off explicitly bypasses any lock wrapper (even when
+# OJAS_MAC_HEAVY is set). Any other non-empty value is a usage error (64).
 #
 # Deliberate differences from test.yml: the Linux-only lavapipe opt-in
 # (test.yml:127), the macos job's `--exclude ojas-metal` (here the real Metal
@@ -140,7 +130,6 @@ elif [ "$(uname -s)" = Darwin ]; then
       printf 'started\n' >"$OJAS_CI_LOCAL_SENTINEL"
     fi
   else
-    wrapper=""
     if [ -n "${OJAS_MAC_HEAVY:-}" ]; then
       case "$OJAS_MAC_HEAVY" in
         /*) ;;
@@ -154,37 +143,26 @@ elif [ "$(uname -s)" = Darwin ]; then
         exit 64
       fi
       wrapper="$OJAS_MAC_HEAVY"
+      echo "==> lock: taking mac_heavy via $wrapper"
+      SENTINEL="$(mktemp "${TMPDIR:-/tmp}/ojas-ci-local-ran.XXXXXX")"
+      export OJAS_CI_LOCAL_SENTINEL="$SENTINEL"
+      bash "$wrapper" ojas-ci-local "$ROOT/scripts/ci_local.sh" "$@" &
+      child=$!
+      wrapper_rc=0
+      wait "$child" || wrapper_rc=$?
+      child=""
+      if [ "$wrapper_rc" -eq 0 ] && [ ! -s "$SENTINEL" ]; then
+        VERDICT_3=1
+        echo "ci:local INCOMPLETE (not run: the lock wrapper $wrapper exited 0 without running the gates)" >&2
+        exit 3
+      fi
+      # The wrapped run already printed its own verdict (and mapped a stray 3 to 1);
+      # a 3 here is that verdict, so it passes through.
+      if [ "$wrapper_rc" -eq 3 ]; then VERDICT_3=1; fi
+      exit "$wrapper_rc"
     else
-      for candidate in \
-        "$ROOT/../Lappi-decision/tools/mac_heavy.sh" \
-        "${HOME:-/nonexistent}/Code/research/Lappi-decision/tools/mac_heavy.sh"; do
-        if [ -f "$candidate" ] && [ -x "$candidate" ]; then
-          wrapper="$candidate"
-          break
-        fi
-      done
+      echo "==> lock: OJAS_MAC_HEAVY unset; running without mac_heavy lock"
     fi
-    if [ -z "$wrapper" ]; then
-      echo "ERROR: mac_heavy.sh not found; ci_local takes the machine lock on macOS and will not run without it. Set OJAS_MAC_HEAVY to its path." >&2
-      exit 1
-    fi
-    echo "==> lock: taking mac_heavy via $wrapper"
-    SENTINEL="$(mktemp "${TMPDIR:-/tmp}/ojas-ci-local-ran.XXXXXX")"
-    export OJAS_CI_LOCAL_SENTINEL="$SENTINEL"
-    bash "$wrapper" ojas-ci-local "$ROOT/scripts/ci_local.sh" "$@" &
-    child=$!
-    wrapper_rc=0
-    wait "$child" || wrapper_rc=$?
-    child=""
-    if [ "$wrapper_rc" -eq 0 ] && [ ! -s "$SENTINEL" ]; then
-      VERDICT_3=1
-      echo "ci:local INCOMPLETE (not run: the lock wrapper $wrapper exited 0 without running the gates)" >&2
-      exit 3
-    fi
-    # The wrapped run already printed its own verdict (and mapped a stray 3 to 1);
-    # a 3 here is that verdict, so it passes through.
-    if [ "$wrapper_rc" -eq 3 ]; then VERDICT_3=1; fi
-    exit "$wrapper_rc"
   fi
 else
   echo "==> lock: not macOS; mac_heavy not used"
@@ -255,19 +233,11 @@ msrv_gate() {
   return "$rc"
 }
 
-# First, because every gate below it needs cargo to resolve this workspace, and
-# this workspace path-depends on sibling checkouts (tessl, gusset). When one is
-# missing or this is a worktree, cargo fails with a manifest error that names
-# the wrong cause; this says what is actually wrong instead.
-echo "==> sibling checkouts and path dependencies"
-./scripts/check_siblings.sh
-
 echo "==> script self-tests"
 ./scripts/check_tracked_targets_test.sh
 ./scripts/check_tracked_targets_adversarial_test.sh
 ./scripts/check_ignore_reasons_test.sh
 ./scripts/check_skips_test.sh
-./scripts/check_siblings_test.sh
 ./scripts/parity_check_test.sh
 ./scripts/gotip_simd_test.sh
 ./scripts/ci_local_test.sh

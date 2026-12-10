@@ -1,0 +1,23 @@
+{
+  "schema_version": 1,
+  "attempt_id": "f930-18ece8a1a38c7070",
+  "status": "not_published",
+  "started_at_utc": "2026-11-30T19:15:32Z",
+  "invocation_shell": "'$HOME/Code/bindbench/bins/bench_paired' --format metrics --evidence --rounds 8 --out '$HOME/Code/bindbench/bind_fence_m5pro.json' 'before=$HOME/Code/bindbench/bins/before' 'after=$HOME/Code/bindbench/bins/after' 'control=$HOME/Code/bindbench/bins/after'",
+  "invocation_argv": [
+    "$HOME/Code/bindbench/bins/bench_paired",
+    "--format",
+    "metrics",
+    "--evidence",
+    "--rounds",
+    "8",
+    "--out",
+    "$HOME/Code/bindbench/bind_fence_m5pro.json",
+    "before=$HOME/Code/bindbench/bins/before",
+    "after=$HOME/Code/bindbench/bins/after",
+    "control=$HOME/Code/bindbench/bins/after"
+  ],
+  "output_path": "$HOME/Code/bindbench/bind_fence_m5pro.json",
+  "prior_output": null,
+  "interpretation": "Unless status is published, output_path does not represent this attempt."
+}

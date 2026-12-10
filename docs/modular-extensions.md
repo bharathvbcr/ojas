@@ -6,7 +6,7 @@ This document specifies the architecture, integration contracts, and design rati
 
 ## 1. System Topology & Ecosystem Roles
 
-The computing ecosystem is structured into three specialized, cleanly separated checkouts:
+The public runtime (`ojas`), Apple Silicon Metal 4 extension (`extensions/tessl`), and Rust/Go FFI bridge (`ffi/gusset`) live in one unified Cargo workspace and Git repository (`github.com/bharathvbcr/ojas`), while `sparsl` (optional sparse computing extension) and `ojas-cuda` (private NVIDIA CUDA backend) remain separate repositories:
 
 ```mermaid
 flowchart TD
@@ -45,39 +45,33 @@ flowchart TD
 
 ### Role Separation Matrix
 
-| Component | Repository | Primary Role | Target Hardware | Code Duplication Rule |
+| Component | Location / Repository | Primary Role | Target Hardware | Code Duplication Rule |
 | :--- | :--- | :--- | :--- | :--- |
-| **`ojas`** | `github.com/bharathvbcr/ojas` | Central universal training framework, autograd tape, budget ledger, CPU reference | Universal (x86_64, aarch64; CPU, wgpu, Metal) | Authoritative owner of tensors, budgets, training loops, and validation contracts |
-| **`tessl`** | `github.com/bharathvbcr/tessl` | Dedicated Apple Silicon / Metal 4 acceleration and high-throughput Mac inference | Apple Silicon M-series (macOS 26+, Metal 4) | Canonical source for Metal kernels (`DEP_TESSL_KERNELS`) and Mac inference engines; no generic training loops |
-| **`sparsl`** | `github.com/bharathvbcr/sparsl` | Dedicated sparse computing, SpMV, and affine prefix scan substrate | Generic CPU (SIMD), optional Apple Silicon Metal | Canonical source for sparse matrix representations and scan algorithms; no dense tensor runtime duplication |
-| **`ojas-cuda`** | private repository | NVIDIA CUDA backend | — | Implements `ojas_core::Backend` from outside the workspace; nothing in ojas depends on it |
+| **`ojas`** | `github.com/bharathvbcr/ojas` (workspace root) | Central universal training framework, autograd tape, budget ledger, CPU reference | Universal (x86_64, aarch64; CPU, wgpu, Metal) | Authoritative owner of tensors, budgets, training loops, and validation contracts |
+| **`tessl`** | `github.com/bharathvbcr/ojas` (`extensions/tessl`) | Dedicated Apple Silicon / Metal 4 acceleration and high-throughput Mac inference | Apple Silicon M-series (macOS 26+, Metal 4; target-gated stub off macOS) | Canonical source for Metal kernels (`DEP_TESSL_KERNELS`) and Mac inference engines; no generic training loops |
+| **`gusset`** | `github.com/bharathvbcr/ojas` (`ffi/gusset`) | In-process Rust-to-Go FFI runtime contract (panic firewall, bounded concurrency, allocator accounting) | Unix (Linux, macOS) | Single umbrella staticlib (`ojas-gusset-engine` -> `libgusset.a`) per Go binary |
+| **`sparsl`** | `github.com/bharathvbcr/sparsl` (external, optional) | Dedicated sparse computing, SpMV, and affine prefix scan substrate | Generic CPU (SIMD), optional Apple Silicon Metal | Canonical source for sparse matrix representations and scan algorithms; no dense tensor runtime duplication |
+| **`ojas-cuda`** | private repository (external, optional) | NVIDIA CUDA backend | — | Implements `ojas_core::Backend` from outside the workspace; nothing in ojas depends on it |
 
 ---
 
-## 2. The Modularity Rationale
+## 2. Monorepo Consolidation & Modular Boundaries
 
-Why are `ojas`, `tessl`, and `sparsl` maintained as distinct repositories and crates rather than a single monolithic codebase?
+Previously, `ojas`, `tessl`, and `gusset` were maintained in three separate public repositories linked by out-of-tree relative path dependencies (`../../tessl`, `../ojas/ojas-core`, `../../../devtools/gusset`). That layout broke `git worktree` (due to the `ojas` ↔ `tessl` circular path cycle), required a fragile sibling directory tree on every OS, and prevented atomic cross-crate commits.
 
-### 1. Decoupled Compile Cycles & Toolchain Isolation
-- **Toolchain Independence:** `ojas` builds with standard Rust compilers (`cargo build`) on Linux and macOS; no CI job builds Windows, and the only Windows check on record is a `cargo check` and clippy of `ojas-device` alone (`docs/adaptive-resources.md`). In contrast, `tessl` unconditionally requires the Apple Xcode Metal toolchain (`xcrun metal`, `metallib`), Metal 4 language headers (`-std=metal4.0`), and macOS Objective-C runtime bindings (`objc2`, `objc2-metal`).
-- **Build Speed & CI Agility:** Forcing `ojas` to absorb `tessl` would force every Linux and Windows developer or CI agent to manage Xcode dependencies or navigate complex build-tag exclusions.
-- **Verification Decoupling:** `sparsl` contains rigorous mathematical mutation campaigns and heavy property-based testing suites (`proptest`). Running these intensive fuzzing and mutation passes on every minor DL training tweak would degrade developer iteration speed.
+Consolidating `ojas`, `extensions/tessl`, and `ffi/gusset` into a single public Cargo workspace resolves those operational failures while preserving clean crate-level modularity:
 
-### 2. Isolated Hardware Requirements
-- **Hardware Targeting:** `tessl` targets the neural accelerators on Apple M-series chips through Metal Performance Primitives (MPP) `matmul2d` and cooperative destination registers.
-- **Sparse vs. Dense Execution:** `sparsl` addresses event-driven sparse computation where matrices have 90–99% zero entries, requiring completely different memory layouts (CSR, CSC) and non-contiguous memory access patterns.
-- **Portability:** `ojas` provides portable universal execution (CPU reference, wgpu WGSL for Vulkan and Metal, and a HIP copy probe). Keeping platform-specific and domain-specific code in modular extensions prevents runtime bloat.
+### 1. Target-Gated Compilation Instead of Repo-Level Split
+- **No Xcode required on Linux:** `extensions/tessl` and `ojas-metal` use `cfg(target_os = "macos")` gating in both their Cargo manifests (`[target.'cfg(target_os = "macos")'.dependencies]`), build scripts, and Rust targets. Linux builds compile clean stubs without linking Apple frameworks or invoking `xcrun`, while macOS builds compile the full Metal 4 runtime and kernels.
+- **Single `git clone` and Native `git worktree` Support:** Every path dependency stays inside the repository root, sharing one `Cargo.lock`. Parallel worktrees build every crate—including `ojas-metal`, `ojas-qwen35`, and `tessl`—with zero lockfile collisions.
 
-### 3. Independent Profiling & Micro-Benchmarking
-- **Metal Tuning:** `tessl` demands register-occupancy sweeps, cooperative tile geometry tuning (`bench_gemm_sweep`, `bench_gemm_tile_tune`), and ICB command-stream replay optimization.
-- **Sparsity Crossover:** `sparsl` demands crossover benchmark suites (`scan_crossover`, `spike_crossover`, `narrow_crossover`) that empirically measure the exact matrix dimension and sparsity percentage where sparse CSR formats outperform dense GEMM.
-- **Training Convergence:** `ojas` focuses on end-to-end training step throughput, autograd tape overhead, optimizer step convergence, and PyTorch parity tolerances.
+### 2. Atomic Cross-Crate Changes & Optional Independent Publishing
+- **Atomic HAL & FFI Evolution:** Changes across `ojas-core` (`MappedBuffer`, `Timeline`), `extensions/tessl`, and `ffi/gusset` land in a single commit and single CI pipeline with no multi-repo ref coordination.
+- **Independent Crate Publishing:** Root `Cargo.toml` enables optional crates.io publishing (`publish = true` on public crates, `publish = false` on internal test/fixture crates) so downstream consumers can still depend on individual crates (`ojas-core`, `tessl`, `gusset`) once release versions are tagged.
 
-### 4. Independent Release Cadence & Separate Checkouts
-- Downstream systems take only the components they need:
-  - An event-driven simulation or spiking neural network imports `sparsl`.
-  - A local Mac LLM/embedding deployment tool imports `tessl`.
-  - A multi-platform training harness imports `ojas`, pulling in `ojas-metal -> tessl` or `sparsl` only when required.
+### 3. External Extensions Remain Decoupled
+- **`sparsl` stays external:** No `ojas` manifest depends on `sparsl`; keeping it separate avoids pulling its heavy mutation and property-test suites into every dense-training build.
+- **`ojas-cuda` stays private and external:** `ojas-cuda` continues to build beside this repository (`../ojas-cuda`) against `ojas-core` and sibling crates via its `OJAS_PIN` contract, with zero reverse dependencies from public `ojas`.
 
 ---
 

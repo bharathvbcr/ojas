@@ -1,0 +1,555 @@
+name: Gusset Nightly Sanity
+
+on:
+  schedule:
+    - cron: '0 4 * * *'
+  workflow_dispatch:
+    inputs:
+      hammer_seed:
+        description: 'Replay one chaos-hammer seed (decimal uint64, as a failing run printed it); empty draws a fresh seed'
+        required: false
+        default: ''
+        type: string
+
+# Read-only token by default; the report job below is the only one that writes.
+permissions:
+  contents: read
+
+# AGENTS.md: nightly is "pinned by date, bumped monthly". It floated, so a gate
+# could go red on a compiler change with no commit to blame — the allocator
+# jobs did exactly that between nightly-2026-10-01 and -10-05. Bump this and
+# RUST_NIGHTLY in matrix.yml together, in a commit of their own.
+env:
+  RUST_NIGHTLY: nightly-2026-10-05
+  # Every job: a host-load skip (internal/hostprobe.Skip) fails instead of
+  # skipping, so a probe that did not run cannot read as a pass. Set here and
+  # nowhere else; tests/ci/workflow_supplychain_test.go enforces both.
+  GUSSET_REQUIRE_PROBES: '1'
+
+jobs:
+  miri:
+    name: Miri Undefined Behavior Check
+    runs-on: ubuntu-latest
+    # Without a bound the job ran into GitHub's 6 h default and was cancelled
+    # (2026-10-15, 2026-10-23) before the seed sweep below ever ran. Passing runs
+    # took 3.5 to 5 h, 3 h 30 m of it in one_cut_evicts_what_line_by_line_eviction_does,
+    # which now runs 20 rounds under Miri. A run that still needs 4 h has
+    # regressed, and the report job names it as cancelled.
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust Nightly
+        uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
+        with:
+          toolchain: ${{ env.RUST_NIGHTLY }}
+          components: miri
+
+      # This previously ran `cargo miri test -p gusset --lib alloc header` against a
+      # library that contained no unit tests whatsoever, so Miri reported success
+      # having executed nothing. The pure modules now carry real tests
+      # (crates/gusset/src/header.rs and src/ffi/alloc.rs).
+      #
+      # Only --lib is checked: Miri cannot run the FFI exports or the worker threads,
+      # and pretending otherwise is how a green job comes to mean nothing.
+      - name: Confirm the lib actually has tests for Miri to run
+        run: |
+          count=$(cargo test --locked -p gusset --lib -- --list 2>/dev/null | grep -c ': test$' || true)
+          echo "lib unit tests: $count"
+          if [ "$count" -eq 0 ]; then
+            echo "::error::no lib unit tests; a Miri run over nothing is not a check"
+            exit 1
+          fi
+
+      - name: Run Miri on pure modules
+        env:
+          # Instant::now() is a host clock read, which Miri refuses under isolation.
+          MIRIFLAGS: -Zmiri-disable-isolation
+        run: |
+          set -o pipefail
+          cargo miri test -p gusset --lib 2>&1 | tee miri.txt
+          # The pool tests carry #[cfg_attr(miri, ignore)] — Miri cannot run pipe(2)
+          # or the worker threads — so "0 passed" is a reachable state if the pure
+          # modules ever lose their tests. Assert on what actually executed, not
+          # just on the exit code.
+          passed=$(grep -oE '[0-9]+ passed' miri.txt | head -1 | grep -oE '[0-9]+')
+          echo "miri executed: ${passed:-0} test(s)"
+          if [ "${passed:-0}" -eq 0 ]; then
+            echo "::error::Miri executed zero tests; the job proves nothing"
+            exit 1
+          fi
+
+      # The ring's reader/publisher handshake is a Dekker pair; one seed can
+      # schedule past a missing fence. park_handshake_never_loses_a_wake failed
+      # on several of 32 seeds with the fence weakened to Acquire, and passed
+      # all 32 on the real code — so the seed sweep is the check, not one run.
+      - name: Miri seed sweep over the ring handshake
+        env:
+          MIRIFLAGS: -Zmiri-disable-isolation -Zmiri-many-seeds=0..32
+        run: cargo miri test -p gusset --lib pool::ring
+
+  sanitizer:
+    name: AddressSanitizer
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust Nightly
+        uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
+        with:
+          toolchain: ${{ env.RUST_NIGHTLY }}
+          components: rust-src, llvm-tools
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: '1.27.x'
+          cache: false
+
+      # The previous job built with ASan and stopped there, so nothing was ever
+      # executed under the sanitizer. A build is not a check.
+      #
+      # The Rust suite is what ASan can meaningfully cover here: RawBuffer's manual
+      # alloc/dealloc, the completion-pipe writes, and worker thread lifecycle.
+      - name: Run the Rust suite under ASan
+        env:
+          RUSTFLAGS: -Zsanitizer=address
+          RUSTDOCFLAGS: -Zsanitizer=address
+          ASAN_OPTIONS: detect_leaks=1:detect_stack_use_after_return=1
+        run: |
+          cargo test -p gusset -Zbuild-std \
+            --target x86_64-unknown-linux-gnu \
+            --test rust_runtime --test rust_shutdown \
+            --test ffi_null_status --test engine_error_bounded \
+            --test drain_logs_boundaries --test counting_global_buffers
+
+      # BufferAlloc, Counting as an Allocator, and the adopted buffer's manual
+      # dealloc(capacity, 64). Not under -Zbuild-std: the allocator probe cannot
+      # see a build-std sysroot and would compile this path out, so the step
+      # uses the prebuilt std and GUSSET_ALLOCATOR_API=1 fails the build rather
+      # than silently testing the fallback.
+      - name: Run the allocator suite under ASan
+        env:
+          RUSTFLAGS: -Zsanitizer=address
+          ASAN_OPTIONS: detect_leaks=1:detect_stack_use_after_return=1
+          GUSSET_ALLOCATOR_API: '1'
+          GUSSET_EXPECT_ALLOCATOR_API: '1'
+        run: |
+          cargo test --locked -p gusset --target x86_64-unknown-linux-gnu \
+            --test rust_allocator_api --test rust_allocator_counting --test rust_sigpipe \
+            --test rust_unwind_reclaim
+
+      # R4's deliberate cross-free, which this job named and did not have. Without
+      # a violation ASan is supposed to catch, a green ASan run only shows the code
+      # did not happen to trip the sanitizer — not that it was watching.
+      #
+      # The mechanism was verified directly: std::alloc with 64-byte alignment,
+      # then libc free, then the owner's dealloc. ASan accepts the libc free (on
+      # glibc a 64-byte-aligned block comes from posix_memalign, and freeing that
+      # with free() is legal C) and reports the owner's subsequent release as
+      # "attempting double-free". That second free is where R4's damage actually
+      # lands, which is why the test drives both.
+      #
+      # go test -asan is linux-only; it is unsupported on darwin/arm64, so this
+      # assertion cannot run on a developer Mac and the test reports SKIP there
+      # rather than passing.
+      #
+      # The step needs the archive internal/ffi links (target/release/libgusset.a)
+      # and go generate's record of it; without them the build fails at
+      # `cannot find -lgusset` and, with no pipefail, tee's status hid that for
+      # months (runs 40179055849 to 42213999483). The archive is built the way
+      # the hammer job's ASan step builds it (below): instrumented, prebuilt std,
+      # no -Zbuild-std, because the Go -asan binary supplies the ASan runtime and
+      # links the archive as an ordinary staticlib. The pass condition is the
+      # literal PASS line, not the absence of SKIP: a build failure, a filtered-out
+      # test and a skip all lack it.
+      - name: Build the ASan release archive for the Go -asan link
+        env:
+          RUSTFLAGS: -Zsanitizer=address
+        run: |
+          cargo build --locked --release -p gusset --target x86_64-unknown-linux-gnu
+          mkdir -p target/release
+          cp target/x86_64-unknown-linux-gnu/release/libgusset.a target/release/libgusset.a
+          go generate ./internal/ffi
+
+      - name: R4 cross-free must be detected
+        env:
+          ASAN_OPTIONS: detect_leaks=0
+        run: |
+          set -o pipefail
+          go test -asan -v -count=1 -timeout 10m \
+            -run 'TestR4_CrossFreeIsDetectedUnderASan' ./tests/pitfalls/ | tee asan_go.txt
+          if ! grep -qE '^--- PASS: TestR4_CrossFreeIsDetectedUnderASan( |$)' asan_go.txt; then
+            echo "::error::--- PASS: TestR4_CrossFreeIsDetectedUnderASan is not in the output; the R4 cross-free test did not run and pass under -asan"
+            exit 1
+          fi
+
+      # The rest of the Rust test binaries, in steps of their own so each failure
+      # names its cause and none hides R4 above or another below. Prebuilt std
+      # and --locked, like the allocator suite: -Zbuild-std buys nothing for tests
+      # that do not read the sysroot, and it is the one place --locked is unproven.
+      - name: Run the remaining Rust suite under ASan
+        if: ${{ !cancelled() }}
+        env:
+          RUSTFLAGS: -Zsanitizer=address
+          ASAN_OPTIONS: detect_leaks=1:detect_stack_use_after_return=1
+        run: |
+          cargo test --locked -p gusset --target x86_64-unknown-linux-gnu \
+            --test rust_deadline --test rust_counting_flip \
+            --test engine_registry_recovery --test boundary_props \
+            --test log_ring_props --test log_ring_contention \
+            --test take_ownership
+
+      # These two compare /proc/self/{fd,task} with a baseline and hold under
+      # ASan. resource_hygiene is not here: it counts glibc malloc arenas and
+      # /proc/self/maps, and ASan replaces malloc (mallopt returns 0) and maps
+      # and quarantines memory of its own. It runs un-sanitized on the Linux
+      # matrix rows; tests/ci asanExcluded records that reason.
+      - name: Run the fd and thread hygiene tests under ASan
+        if: ${{ !cancelled() }}
+        env:
+          RUSTFLAGS: -Zsanitizer=address
+          ASAN_OPTIONS: detect_leaks=1:detect_stack_use_after_return=1
+        run: |
+          cargo test --locked -p gusset --target x86_64-unknown-linux-gnu \
+            --test hygiene_baseline --test handle_fd_reuse
+
+      # Leak detection is off for these two because they leak on purpose, and
+      # LeakSanitizer would fail them for it: rust_status_overwrite's control arm
+      # reproduces the pre-fix overwrite (10,000 unreleased 256-byte messages),
+      # and rust_worker_containment drives the guard that std::mem::forgets a
+      # double-panic payload. Every other ASan check stays on.
+      - name: Run the deliberately leaking tests under ASan
+        if: ${{ !cancelled() }}
+        env:
+          RUSTFLAGS: -Zsanitizer=address
+          ASAN_OPTIONS: detect_leaks=0:detect_stack_use_after_return=1
+        run: |
+          cargo test --locked -p gusset --target x86_64-unknown-linux-gnu \
+            --test rust_status_overwrite --test rust_worker_containment
+
+  # The chaos hammer runs 2 s in every `go test`; that is a smoke test. Its
+  # value is duration: the use-after-free and double-Wait park it found
+  # (183b007) showed up a few times per minute, never in 2 s.
+  hammer:
+    name: Chaos hammer (long)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      # Empty on a schedule (a fresh seed); a dispatch can replay a recorded one.
+      GUSSET_HAMMER_SEED: ${{ inputs.hammer_seed }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
+        with:
+          toolchain: stable
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: '1.27.x'
+          cache: false
+
+      - name: Build Rust release
+        run: |
+          cargo build --locked --release
+          go generate ./internal/ffi
+
+      - name: Hammer under the race detector with GOGC=1
+        run: GUSSET_STRESS=5m GOGC=1 go test -race -run Hammer -count=1 -timeout 30m -v .
+
+      - name: Hammer without the race detector (more operations)
+        run: GUSSET_STRESS=5m GOGC=1 go test -run Hammer -count=1 -timeout 30m -v .
+
+  # The 2026-09-30 SIGSEGV (seed 1790763872967289580) was glibc faulting inside
+  # gusset_take's 973-byte posix_memalign: the 992-byte tcache bin on that
+  # thread held a chunk whose next pointer had been overwritten (rdi=0x3c,
+  # rbx=0x40, rax non-canonical). drainPipe was where the damage was found, not
+  # where it was done, and the plain hammer cannot say who wrote it. These two
+  # legs run the same hammer where a stray write faults at the write.
+  hammer-heap:
+    name: Chaos hammer (heap checks)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      GUSSET_HAMMER_SEED: ${{ inputs.hammer_seed }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust Nightly
+        uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
+        with:
+          toolchain: ${{ env.RUST_NIGHTLY }}
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
+        with:
+          toolchain: stable
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: '1.27.x'
+          cache: false
+
+      # tcache off sends every free through the bins glibc checks on each
+      # malloc and free, so a corrupted chunk aborts close to the write instead
+      # of minutes later on whichever thread next allocates that size. perturb
+      # fills freed memory with 0xa5, so a stale read comes back as a corrupted
+      # result the hammer reports. GOTRACEBACK=crash dumps every thread with
+      # registers, not only the faulting goroutine. The test binary is built
+      # first so the tunables apply to the hammer, not the compiler.
+      - name: Hammer with glibc heap checks and a full crash dump
+        run: |
+          cargo +stable build --locked --release -p gusset
+          go generate ./internal/ffi
+          go test -c -o hammer.test .
+          GLIBC_TUNABLES=glibc.malloc.tcache_count=0:glibc.malloc.perturb=165 \
+            GOTRACEBACK=crash GUSSET_STRESS=5m GOGC=1 \
+            ./hammer.test -test.run Hammer -test.count=1 -test.timeout 30m -test.v
+
+      # Rust instrumented with ASan, linked into a Go -asan binary, which brings
+      # the ASan runtime and checks Go's own loads and stores, the unsafe.Slice
+      # views of Rust buffers and the completion ring included. -asan and -race
+      # do not combine, so this is a separate run. The instrumented archive
+      # replaces target/release/libgusset.a, and go generate records its hash so
+      # the build cache cannot link the plain one.
+      # Runs even when the glibc leg failed: the two catch different writers.
+      - name: Hammer under ASan (Rust and Go)
+        if: ${{ !cancelled() }}
+        env:
+          ASAN_OPTIONS: detect_leaks=0:halt_on_error=1
+        run: |
+          RUSTFLAGS=-Zsanitizer=address cargo +${{ env.RUST_NIGHTLY }} build --locked --release -p gusset \
+            --target x86_64-unknown-linux-gnu
+          mkdir -p target/release
+          cp target/x86_64-unknown-linux-gnu/release/libgusset.a target/release/libgusset.a
+          go generate ./internal/ffi
+          go test -asan -c -o hammer-asan.test .
+          # The libasan that -asan links proves nothing about the Rust side.
+          # Only an instrumented gusset_take calls into it, and a binary linked
+          # against the plain archive (or a cached link of it) has no such call.
+          if ! objdump -d --disassemble=gusset_take hammer-asan.test | grep -q '__asan'; then
+            echo "::error::gusset_take in the hammer binary is not ASan-instrumented"
+            exit 1
+          fi
+          GUSSET_STRESS=5m GOGC=1 \
+            ./hammer-asan.test -test.run Hammer -test.count=1 -test.timeout 30m -test.v
+
+  # Stable does not have std::alloc::Allocator, so the adopter walkthrough
+  # warns and does not compile the step-5 snippet. This nightly does: the same
+  # walkthrough, with the probe forced on, must compile that snippet. The fuzz
+  # jobs below are unchanged.
+  step5-snippet:
+    name: Step 5 snippet (nightly)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      GUSSET_ALLOCATOR_API: '1'
+      GUSSET_REQUIRE_STEP5: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Set up Rust Nightly
+        uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
+        with:
+          toolchain: ${{ env.RUST_NIGHTLY }}
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: '1.27.x'
+          cache: false
+
+      - name: Install pkg-config
+        run: |
+          if command -v pkg-config >/dev/null 2>&1; then
+            exit 0
+          fi
+          sudo apt-get update && sudo apt-get install -y pkg-config
+
+      - name: Compile the step 5 snippet
+        env:
+          WORKDIR: ${{ runner.temp }}/adopter
+        run: |
+          mkdir -p "$WORKDIR"
+          tests/adopter/walkthrough.sh
+
+  # libFuzzer targets over the Rust side of the boundary (fuzz/, its own
+  # workspace): the log ring and drain, panic-payload truncation, ring slot
+  # records, arbitrary 40-byte call headers through a real job, and the raw C
+  # exports driven by hostile call sequences (ffi_exports).
+  cargo-fuzz:
+    name: cargo-fuzz (Rust boundary)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust Nightly
+        uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
+        with:
+          toolchain: ${{ env.RUST_NIGHTLY }}
+
+      - name: Install cargo-fuzz
+        run: |
+          . tools/ci/versions.env
+          cargo install cargo-fuzz --locked --version "$CARGO_FUZZ_VERSION"
+
+      # cargo-fuzz has no --locked of its own, so the lockfile is checked here:
+      # this fails when fuzz/Cargo.lock is missing or out of date, instead of
+      # the fuzz build quietly resolving newer dependencies than were reviewed.
+      - name: Fuzz lockfile is current
+        run: cargo metadata --locked --format-version 1 --manifest-path fuzz/Cargo.toml > /dev/null
+
+      - name: Fuzz each target
+        working-directory: fuzz
+        run: |
+          set -euo pipefail
+          for t in log_ring truncate_payload ring_records call_header; do
+            echo "== $t"
+            cargo "+$RUST_NIGHTLY" fuzz run -O "$t" -- -max_total_time=300 -max_len=4096 -rss_limit_mb=2048
+          done
+          # ffi_exports opens and closes a handle per input, and under ASan
+          # each open/close keeps ~78 KB of RSS that is never returned (flat
+          # 26 MB without a sanitizer, so not a Gusset leak): one 300 s run
+          # crossed 2048 MB with a 26 MB live heap. Five 60 s processes keep
+          # the same time and the same corpus, each well under the limit, and
+          # the limit still catches a real out-of-memory.
+          for i in 1 2 3 4 5; do
+            echo "== ffi_exports ($i/5)"
+            cargo "+$RUST_NIGHTLY" fuzz run -O ffi_exports -- -max_total_time=60 -max_len=4096 -rss_limit_mb=2048
+          done
+
+      # libFuzzer writes crash-, oom- and timeout- inputs to fuzz/artifacts/<target>/,
+      # which went with the runner: the ffi_exports OOM input was lost every night.
+      - name: Keep crashers
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cargo-fuzz-artifacts
+          path: fuzz/artifacts/
+
+  # The per-push matrix fuzzes each Go target for 45 s; this gives each one
+  # four minutes, where the timing-dependent reader targets find more.
+  go-fuzz:
+    name: Go fuzz (long)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
+        with:
+          toolchain: stable
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: '1.27.x'
+          cache: false
+
+      - name: Build Rust release
+        run: |
+          cargo build --locked --release
+          go generate ./internal/ffi
+
+      - name: Fuzz every target
+        run: make fuzz FUZZTIME=240s
+
+      - name: Keep crashers
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: go-fuzz-crashers
+          path: |
+            testdata/fuzz/
+            tests/pitfalls/testdata/fuzz/
+
+  # AGENTS.md: "nightly and tip failures open an issue automatically". tip did;
+  # nightly did not, and on 2026-09-30 the chaos hammer took the test process
+  # down with a SIGSEGV inside gusset_take that nobody was told about. Only on
+  # main: a dispatch on a branch is someone already watching the run.
+  #
+  # Any result other than success is reported. A job that hits its timeout
+  # concludes `cancelled`, and `failure()` is false for that, so the Miri job's
+  # 6 h cancels on 2026-10-15..17 opened no issue (run 38710039955: miri
+  # cancelled, this job skipped).
+  report:
+    name: Open an issue on failure
+    needs: [miri, sanitizer, hammer, hammer-heap, step5-snippet, cargo-fuzz, go-fuzz]
+    if: >-
+      always() && github.ref == 'refs/heads/main' &&
+      (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') || contains(needs.*.result, 'skipped'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      issues: write
+    steps:
+      - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          script: |
+            const prefix = 'Nightly sanity failed';
+            const byResult = {};
+            for (const [name, job] of Object.entries(${{ toJSON(needs) }})) {
+              if (job.result !== 'success') {
+                (byResult[job.result] ??= []).push(name);
+              }
+            }
+            if (Object.keys(byResult).length === 0) {
+              return;
+            }
+            const label = { failure: 'Failed', cancelled: 'Cancelled or timed out', skipped: 'Skipped' };
+            const lines = Object.entries(byResult)
+              .map(([result, names]) => `${label[result] ?? `Result ${result}`} jobs: ${names.join(', ')}`);
+            const body = [
+              ...lines,
+              '',
+              `Run: ${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`,
+              `Commit: ${context.sha}`,
+            ].join('\n');
+
+            // One open issue collects every failing night instead of one per run.
+            const open = await github.paginate(github.rest.issues.listForRepo, {
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              state: 'open',
+              labels: 'bug',
+            });
+            const existing = open.find((i) => i.title.startsWith(prefix));
+            if (existing) {
+              await github.rest.issues.createComment({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                issue_number: existing.number,
+                body,
+              });
+              return;
+            }
+            await github.rest.issues.create({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              title: `${prefix} (run ${context.runId})`,
+              body,
+              labels: ['bug'],
+            });
+

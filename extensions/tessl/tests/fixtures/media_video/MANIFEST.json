@@ -1,0 +1,1290 @@
+{
+ "schema": 1,
+ "generator": "scripts/gen_media_video_exact_fixtures.py",
+ "generator_commit": "7ea7be98920eec28b9b7cefb696ac5ecab892196",
+ "versions": {
+  "torch": "2.14.1",
+  "transformers": "5.19.0",
+  "numpy": "2.5.3",
+  "python": "3.14.8"
+ },
+ "versions_role": "produced",
+ "inputs_source": "generated: numpy default_rng draws and closed-form shapes, encoded by ffmpeg (libx264, libx265) with the tags the file name says; rotation and flips are a display matrix added by a stream copy. Encoder output is stable for a given tool version; the goldens are the ffmpeg CLI's output for those exact files.",
+ "files": {
+  "e2e_video.mp4": {
+   "role": "input",
+   "published": true,
+   "note": "an encoded video the decoders under test are given"
+  },
+  "facts.txt": {
+   "role": "config",
+   "published": true,
+   "note": "per fixture: size, rotation, tags and torchcodec's exact-mode frame count, duration and fps"
+  },
+  "h264_601_pc_50x34.mp4": {
+   "role": "input",
+   "published": true,
+   "note": "an encoded video the decoders under test are given"
+  },
+  "h264_601_pc_50x34.nv12": {
+   "role": "golden",
+   "published": true,
+   "note": "the ffmpeg CLI's bi-planar decode (nv12/nv16/nv24, p010le/p210le/p410le) for the input of the same name (as stored, not rotated)"
+  },
+  "h264_601_pc_50x34.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the rgb24 frames torchcodec returns for the input of the same name (converted at the stored size by the ffmpeg CLI, then rotated or flipped as RGB), concatenated"
+  },
+  "h264_601_tv_66x38.mp4": {
+   "role": "input",
+   "published": true,
+   "note": "an encoded video the decoders under test are given"
+  },
+  "h264_601_tv_66x38.nv12": {
+   "role": "golden",
+   "published": true,
+   "note": "the ffmpeg CLI's bi-planar decode (nv12/nv16/nv24, p010le/p210le/p410le) for the input of the same name (as stored, not rotated)"
+  },
+  "h264_601_tv_66x38.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the rgb24 frames torchcodec returns for the input of the same name (converted at the stored size by the ffmpeg CLI, then rotated or flipped as RGB), concatenated"
+  },
+  "h264_601_tv_66x38_rot270.cli_autorotate.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the ffmpeg CLI's autorotated rgb24 frames of a rotated or flipped 4:2:0 input (it turns the planes before converting; torchcodec converts first, so this is NOT the reference, kept to show the orders differ)"
+  },
+  "h264_601_tv_66x38_rot270.mp4": {
+   "role": "input",
+   "published": true,
+   "note": "an encoded video the decoders under test are given"
+  },
+  "h264_601_tv_66x38_rot270.nv12": {
+   "role": "golden",
+   "published": true,
+   "note": "the ffmpeg CLI's bi-planar decode (nv12/nv16/nv24, p010le/p210le/p410le) for the input of the same name (as stored, not rotated)"
+  },
+  "h264_601_tv_66x38_rot270.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the rgb24 frames torchcodec returns for the input of the same name (converted at the stored size by the ffmpeg CLI, then rotated or flipped as RGB), concatenated"
+  },
+  "h264_709_pc_80x48.mp4": {
+   "role": "input",
+   "published": true,
+   "note": "an encoded video the decoders under test are given"
+  },
+  "h264_709_pc_80x48.nv12": {
+   "role": "golden",
+   "published": true,
+   "note": "the ffmpeg CLI's bi-planar decode (nv12/nv16/nv24, p010le/p210le/p410le) for the input of the same name (as stored, not rotated)"
+  },
+  "h264_709_pc_80x48.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the rgb24 frames torchcodec returns for the input of the same name (converted at the stored size by the ffmpeg CLI, then rotated or flipped as RGB), concatenated"
+  },
+  "h264_709_tv_64x48.mp4": {
+   "role": "input",
+   "published": true,
+   "note": "an encoded video the decoders under test are given"
+  },
+  "h264_709_tv_64x48.nv12": {
+   "role": "golden",
+   "published": true,
+   "note": "the ffmpeg CLI's bi-planar decode (nv12/nv16/nv24, p010le/p210le/p410le) for the input of the same name (as stored, not rotated)"
+  },
+  "h264_709_tv_64x48.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the rgb24 frames torchcodec returns for the input of the same name (converted at the stored size by the ffmpeg CLI, then rotated or flipped as RGB), concatenated"
+  },
+  "h264_709_tv_64x48_rot90.cli_autorotate.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the ffmpeg CLI's autorotated rgb24 frames of a rotated or flipped 4:2:0 input (it turns the planes before converting; torchcodec converts first, so this is NOT the reference, kept to show the orders differ)"
+  },
+  "h264_709_tv_64x48_rot90.mp4": {
+   "role": "input",
+   "published": true,
+   "note": "an encoded video the decoders under test are given"
+  },
+  "h264_709_tv_64x48_rot90.nv12": {
+   "role": "golden",
+   "published": true,
+   "note": "the ffmpeg CLI's bi-planar decode (nv12/nv16/nv24, p010le/p210le/p410le) for the input of the same name (as stored, not rotated)"
+  },
+  "h264_709_tv_64x48_rot90.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the rgb24 frames torchcodec returns for the input of the same name (converted at the stored size by the ffmpeg CLI, then rotated or flipped as RGB), concatenated"
+  },
+  "h264_untagged_64x48.mp4": {
+   "role": "input",
+   "published": true,
+   "note": "an encoded video the decoders under test are given"
+  },
+  "h264_untagged_64x48.nv12": {
+   "role": "golden",
+   "published": true,
+   "note": "the ffmpeg CLI's bi-planar decode (nv12/nv16/nv24, p010le/p210le/p410le) for the input of the same name (as stored, not rotated)"
+  },
+  "h264_untagged_64x48.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the rgb24 frames torchcodec returns for the input of the same name (converted at the stored size by the ffmpeg CLI, then rotated or flipped as RGB), concatenated"
+  },
+  "hevc_240m_pc_66x38.mp4": {
+   "role": "input",
+   "published": true,
+   "note": "an encoded video the decoders under test are given"
+  },
+  "hevc_240m_pc_66x38.nv12": {
+   "role": "golden",
+   "published": true,
+   "note": "the ffmpeg CLI's bi-planar decode (nv12/nv16/nv24, p010le/p210le/p410le) for the input of the same name (as stored, not rotated)"
+  },
+  "hevc_240m_pc_66x38.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the rgb24 frames torchcodec returns for the input of the same name (converted at the stored size by the ffmpeg CLI, then rotated or flipped as RGB), concatenated"
+  },
+  "hevc_240m_tv_64x48.mp4": {
+   "role": "input",
+   "published": true,
+   "note": "an encoded video the decoders under test are given"
+  },
+  "hevc_240m_tv_64x48.nv12": {
+   "role": "golden",
+   "published": true,
+   "note": "the ffmpeg CLI's bi-planar decode (nv12/nv16/nv24, p010le/p210le/p410le) for the input of the same name (as stored, not rotated)"
+  },
+  "hevc_240m_tv_64x48.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the rgb24 frames torchcodec returns for the input of the same name (converted at the stored size by the ffmpeg CLI, then rotated or flipped as RGB), concatenated"
+  },
+  "hevc_420_709_tv_48x40_hflip.cli_autorotate.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the ffmpeg CLI's autorotated rgb24 frames of a rotated or flipped 4:2:0 input (it turns the planes before converting; torchcodec converts first, so this is NOT the reference, kept to show the orders differ)"
+  },
+  "hevc_420_709_tv_48x40_hflip.mp4": {
+   "role": "input",
+   "published": true,
+   "note": "an encoded video the decoders under test are given"
+  },
+  "hevc_420_709_tv_48x40_hflip.nv12": {
+   "role": "golden",
+   "published": true,
+   "note": "the ffmpeg CLI's bi-planar decode (nv12/nv16/nv24, p010le/p210le/p410le) for the input of the same name (as stored, not rotated)"
+  },
+  "hevc_420_709_tv_48x40_hflip.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the rgb24 frames torchcodec returns for the input of the same name (converted at the stored size by the ffmpeg CLI, then rotated or flipped as RGB), concatenated"
+  },
+  "hevc_420_709_tv_48x40_rot90.cli_autorotate.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the ffmpeg CLI's autorotated rgb24 frames of a rotated or flipped 4:2:0 input (it turns the planes before converting; torchcodec converts first, so this is NOT the reference, kept to show the orders differ)"
+  },
+  "hevc_420_709_tv_48x40_rot90.mp4": {
+   "role": "input",
+   "published": true,
+   "note": "an encoded video the decoders under test are given"
+  },
+  "hevc_420_709_tv_48x40_rot90.nv12": {
+   "role": "golden",
+   "published": true,
+   "note": "the ffmpeg CLI's bi-planar decode (nv12/nv16/nv24, p010le/p210le/p410le) for the input of the same name (as stored, not rotated)"
+  },
+  "hevc_420_709_tv_48x40_rot90.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the rgb24 frames torchcodec returns for the input of the same name (converted at the stored size by the ffmpeg CLI, then rotated or flipped as RGB), concatenated"
+  },
+  "hevc_422_240m_pc_50x17.mp4": {
+   "role": "input",
+   "published": true,
+   "note": "an encoded video the decoders under test are given"
+  },
+  "hevc_422_240m_pc_50x17.nv16": {
+   "role": "golden",
+   "published": true,
+   "note": "the ffmpeg CLI's bi-planar decode (nv12/nv16/nv24, p010le/p210le/p410le) for the input of the same name (as stored, not rotated)"
+  },
+  "hevc_422_240m_pc_50x17.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the rgb24 frames torchcodec returns for the input of the same name (converted at the stored size by the ffmpeg CLI, then rotated or flipped as RGB), concatenated"
+  },
+  "hevc_422_601_pc_66x38.mp4": {
+   "role": "input",
+   "published": true,
+   "note": "an encoded video the decoders under test are given"
+  },
+  "hevc_422_601_pc_66x38.nv16": {
+   "role": "golden",
+   "published": true,
+   "note": "the ffmpeg CLI's bi-planar decode (nv12/nv16/nv24, p010le/p210le/p410le) for the input of the same name (as stored, not rotated)"
+  },
+  "hevc_422_601_pc_66x38.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the rgb24 frames torchcodec returns for the input of the same name (converted at the stored size by the ffmpeg CLI, then rotated or flipped as RGB), concatenated"
+  },
+  "hevc_422_709_tv_48x40_rot90.mp4": {
+   "role": "input",
+   "published": true,
+   "note": "an encoded video the decoders under test are given"
+  },
+  "hevc_422_709_tv_48x40_rot90.nv16": {
+   "role": "golden",
+   "published": true,
+   "note": "the ffmpeg CLI's bi-planar decode (nv12/nv16/nv24, p010le/p210le/p410le) for the input of the same name (as stored, not rotated)"
+  },
+  "hevc_422_709_tv_48x40_rot90.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the rgb24 frames torchcodec returns for the input of the same name (converted at the stored size by the ffmpeg CLI, then rotated or flipped as RGB), concatenated"
+  },
+  "hevc_422_709_tv_64x33.mp4": {
+   "role": "input",
+   "published": true,
+   "note": "an encoded video the decoders under test are given"
+  },
+  "hevc_422_709_tv_64x33.nv16": {
+   "role": "golden",
+   "published": true,
+   "note": "the ffmpeg CLI's bi-planar decode (nv12/nv16/nv24, p010le/p210le/p410le) for the input of the same name (as stored, not rotated)"
+  },
+  "hevc_422_709_tv_64x33.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the rgb24 frames torchcodec returns for the input of the same name (converted at the stored size by the ffmpeg CLI, then rotated or flipped as RGB), concatenated"
+  },
+  "hevc_422_709_tv_64x48.mp4": {
+   "role": "input",
+   "published": true,
+   "note": "an encoded video the decoders under test are given"
+  },
+  "hevc_422_709_tv_64x48.nv16": {
+   "role": "golden",
+   "published": true,
+   "note": "the ffmpeg CLI's bi-planar decode (nv12/nv16/nv24, p010le/p210le/p410le) for the input of the same name (as stored, not rotated)"
+  },
+  "hevc_422_709_tv_64x48.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the rgb24 frames torchcodec returns for the input of the same name (converted at the stored size by the ffmpeg CLI, then rotated or flipped as RGB), concatenated"
+  },
+  "hevc_444_601_pc_50x34.mp4": {
+   "role": "input",
+   "published": true,
+   "note": "an encoded video the decoders under test are given"
+  },
+  "hevc_444_601_pc_50x34.nv24": {
+   "role": "golden",
+   "published": true,
+   "note": "the ffmpeg CLI's bi-planar decode (nv12/nv16/nv24, p010le/p210le/p410le) for the input of the same name (as stored, not rotated)"
+  },
+  "hevc_444_601_pc_50x34.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the rgb24 frames torchcodec returns for the input of the same name (converted at the stored size by the ffmpeg CLI, then rotated or flipped as RGB), concatenated"
+  },
+  "hevc_444_709_tv_48x40_rot90.mp4": {
+   "role": "input",
+   "published": true,
+   "note": "an encoded video the decoders under test are given"
+  },
+  "hevc_444_709_tv_48x40_rot90.nv24": {
+   "role": "golden",
+   "published": true,
+   "note": "the ffmpeg CLI's bi-planar decode (nv12/nv16/nv24, p010le/p210le/p410le) for the input of the same name (as stored, not rotated)"
+  },
+  "hevc_444_709_tv_48x40_rot90.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the rgb24 frames torchcodec returns for the input of the same name (converted at the stored size by the ffmpeg CLI, then rotated or flipped as RGB), concatenated"
+  },
+  "hevc_444_709_tv_64x48.mp4": {
+   "role": "input",
+   "published": true,
+   "note": "an encoded video the decoders under test are given"
+  },
+  "hevc_444_709_tv_64x48.nv24": {
+   "role": "golden",
+   "published": true,
+   "note": "the ffmpeg CLI's bi-planar decode (nv12/nv16/nv24, p010le/p210le/p410le) for the input of the same name (as stored, not rotated)"
+  },
+  "hevc_444_709_tv_64x48.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the rgb24 frames torchcodec returns for the input of the same name (converted at the stored size by the ffmpeg CLI, then rotated or flipped as RGB), concatenated"
+  },
+  "hevc_444_fcc_pc_33x17.mp4": {
+   "role": "input",
+   "published": true,
+   "note": "an encoded video the decoders under test are given"
+  },
+  "hevc_444_fcc_pc_33x17.nv24": {
+   "role": "golden",
+   "published": true,
+   "note": "the ffmpeg CLI's bi-planar decode (nv12/nv16/nv24, p010le/p210le/p410le) for the input of the same name (as stored, not rotated)"
+  },
+  "hevc_444_fcc_pc_33x17.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the rgb24 frames torchcodec returns for the input of the same name (converted at the stored size by the ffmpeg CLI, then rotated or flipped as RGB), concatenated"
+  },
+  "hevc_601_pc_34x26.mp4": {
+   "role": "input",
+   "published": true,
+   "note": "an encoded video the decoders under test are given"
+  },
+  "hevc_601_pc_34x26.nv12": {
+   "role": "golden",
+   "published": true,
+   "note": "the ffmpeg CLI's bi-planar decode (nv12/nv16/nv24, p010le/p210le/p410le) for the input of the same name (as stored, not rotated)"
+  },
+  "hevc_601_pc_34x26.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the rgb24 frames torchcodec returns for the input of the same name (converted at the stored size by the ffmpeg CLI, then rotated or flipped as RGB), concatenated"
+  },
+  "hevc_709_pc_96x64.mp4": {
+   "role": "input",
+   "published": true,
+   "note": "an encoded video the decoders under test are given"
+  },
+  "hevc_709_pc_96x64.nv12": {
+   "role": "golden",
+   "published": true,
+   "note": "the ffmpeg CLI's bi-planar decode (nv12/nv16/nv24, p010le/p210le/p410le) for the input of the same name (as stored, not rotated)"
+  },
+  "hevc_709_pc_96x64.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the rgb24 frames torchcodec returns for the input of the same name (converted at the stored size by the ffmpeg CLI, then rotated or flipped as RGB), concatenated"
+  },
+  "hevc_709_tv_64x48.mp4": {
+   "role": "input",
+   "published": true,
+   "note": "an encoded video the decoders under test are given"
+  },
+  "hevc_709_tv_64x48.nv12": {
+   "role": "golden",
+   "published": true,
+   "note": "the ffmpeg CLI's bi-planar decode (nv12/nv16/nv24, p010le/p210le/p410le) for the input of the same name (as stored, not rotated)"
+  },
+  "hevc_709_tv_64x48.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the rgb24 frames torchcodec returns for the input of the same name (converted at the stored size by the ffmpeg CLI, then rotated or flipped as RGB), concatenated"
+  },
+  "hevc_fcc_pc_64x48.mp4": {
+   "role": "input",
+   "published": true,
+   "note": "an encoded video the decoders under test are given"
+  },
+  "hevc_fcc_pc_64x48.nv12": {
+   "role": "golden",
+   "published": true,
+   "note": "the ffmpeg CLI's bi-planar decode (nv12/nv16/nv24, p010le/p210le/p410le) for the input of the same name (as stored, not rotated)"
+  },
+  "hevc_fcc_pc_64x48.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the rgb24 frames torchcodec returns for the input of the same name (converted at the stored size by the ffmpeg CLI, then rotated or flipped as RGB), concatenated"
+  },
+  "hevc_fcc_tv_66x38.mp4": {
+   "role": "input",
+   "published": true,
+   "note": "an encoded video the decoders under test are given"
+  },
+  "hevc_fcc_tv_66x38.nv12": {
+   "role": "golden",
+   "published": true,
+   "note": "the ffmpeg CLI's bi-planar decode (nv12/nv16/nv24, p010le/p210le/p410le) for the input of the same name (as stored, not rotated)"
+  },
+  "hevc_fcc_tv_66x38.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the rgb24 frames torchcodec returns for the input of the same name (converted at the stored size by the ffmpeg CLI, then rotated or flipped as RGB), concatenated"
+  },
+  "hevc_main10_64x48.bilinear.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the ffmpeg CLI's rgb24 conversion with `-sws_flags bilinear` (10-bit 4:2:0 depends on the flag)"
+  },
+  "hevc_main10_64x48.mp4": {
+   "role": "input",
+   "published": true,
+   "note": "an encoded video the decoders under test are given"
+  },
+  "hevc_main10_64x48.p010": {
+   "role": "golden",
+   "published": true,
+   "note": "the ffmpeg CLI's bi-planar decode (nv12/nv16/nv24, p010le/p210le/p410le) for the input of the same name (as stored, not rotated)"
+  },
+  "hevc_main10_64x48.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the rgb24 frames torchcodec returns for the input of the same name (converted at the stored size by the ffmpeg CLI, then rotated or flipped as RGB), concatenated"
+  },
+  "hevc_p10_2020_tv_64x32.bilinear.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the ffmpeg CLI's rgb24 conversion with `-sws_flags bilinear` (10-bit 4:2:0 depends on the flag)"
+  },
+  "hevc_p10_2020_tv_64x32.mp4": {
+   "role": "input",
+   "published": true,
+   "note": "an encoded video the decoders under test are given"
+  },
+  "hevc_p10_2020_tv_64x32.p010": {
+   "role": "golden",
+   "published": true,
+   "note": "the ffmpeg CLI's bi-planar decode (nv12/nv16/nv24, p010le/p210le/p410le) for the input of the same name (as stored, not rotated)"
+  },
+  "hevc_p10_2020_tv_64x32.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the rgb24 frames torchcodec returns for the input of the same name (converted at the stored size by the ffmpeg CLI, then rotated or flipped as RGB), concatenated"
+  },
+  "hevc_p10_601_pc_40x48_rot270.bilinear.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the ffmpeg CLI's rgb24 conversion with `-sws_flags bilinear` (10-bit 4:2:0 depends on the flag)"
+  },
+  "hevc_p10_601_pc_40x48_rot270.cli_autorotate.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the ffmpeg CLI's autorotated rgb24 frames of a rotated or flipped 4:2:0 input (it turns the planes before converting; torchcodec converts first, so this is NOT the reference, kept to show the orders differ)"
+  },
+  "hevc_p10_601_pc_40x48_rot270.mp4": {
+   "role": "input",
+   "published": true,
+   "note": "an encoded video the decoders under test are given"
+  },
+  "hevc_p10_601_pc_40x48_rot270.p010": {
+   "role": "golden",
+   "published": true,
+   "note": "the ffmpeg CLI's bi-planar decode (nv12/nv16/nv24, p010le/p210le/p410le) for the input of the same name (as stored, not rotated)"
+  },
+  "hevc_p10_601_pc_40x48_rot270.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the rgb24 frames torchcodec returns for the input of the same name (converted at the stored size by the ffmpeg CLI, then rotated or flipped as RGB), concatenated"
+  },
+  "hevc_p10_601_pc_66x38.bilinear.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the ffmpeg CLI's rgb24 conversion with `-sws_flags bilinear` (10-bit 4:2:0 depends on the flag)"
+  },
+  "hevc_p10_601_pc_66x38.mp4": {
+   "role": "input",
+   "published": true,
+   "note": "an encoded video the decoders under test are given"
+  },
+  "hevc_p10_601_pc_66x38.p010": {
+   "role": "golden",
+   "published": true,
+   "note": "the ffmpeg CLI's bi-planar decode (nv12/nv16/nv24, p010le/p210le/p410le) for the input of the same name (as stored, not rotated)"
+  },
+  "hevc_p10_601_pc_66x38.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the rgb24 frames torchcodec returns for the input of the same name (converted at the stored size by the ffmpeg CLI, then rotated or flipped as RGB), concatenated"
+  },
+  "hevc_p10_709_tv_48x40_rot180.bilinear.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the ffmpeg CLI's rgb24 conversion with `-sws_flags bilinear` (10-bit 4:2:0 depends on the flag)"
+  },
+  "hevc_p10_709_tv_48x40_rot180.cli_autorotate.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the ffmpeg CLI's autorotated rgb24 frames of a rotated or flipped 4:2:0 input (it turns the planes before converting; torchcodec converts first, so this is NOT the reference, kept to show the orders differ)"
+  },
+  "hevc_p10_709_tv_48x40_rot180.mp4": {
+   "role": "input",
+   "published": true,
+   "note": "an encoded video the decoders under test are given"
+  },
+  "hevc_p10_709_tv_48x40_rot180.p010": {
+   "role": "golden",
+   "published": true,
+   "note": "the ffmpeg CLI's bi-planar decode (nv12/nv16/nv24, p010le/p210le/p410le) for the input of the same name (as stored, not rotated)"
+  },
+  "hevc_p10_709_tv_48x40_rot180.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the rgb24 frames torchcodec returns for the input of the same name (converted at the stored size by the ffmpeg CLI, then rotated or flipped as RGB), concatenated"
+  },
+  "hevc_p10_709_tv_48x40_rot90.bilinear.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the ffmpeg CLI's rgb24 conversion with `-sws_flags bilinear` (10-bit 4:2:0 depends on the flag)"
+  },
+  "hevc_p10_709_tv_48x40_rot90.cli_autorotate.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the ffmpeg CLI's autorotated rgb24 frames of a rotated or flipped 4:2:0 input (it turns the planes before converting; torchcodec converts first, so this is NOT the reference, kept to show the orders differ)"
+  },
+  "hevc_p10_709_tv_48x40_rot90.mp4": {
+   "role": "input",
+   "published": true,
+   "note": "an encoded video the decoders under test are given"
+  },
+  "hevc_p10_709_tv_48x40_rot90.p010": {
+   "role": "golden",
+   "published": true,
+   "note": "the ffmpeg CLI's bi-planar decode (nv12/nv16/nv24, p010le/p210le/p410le) for the input of the same name (as stored, not rotated)"
+  },
+  "hevc_p10_709_tv_48x40_rot90.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the rgb24 frames torchcodec returns for the input of the same name (converted at the stored size by the ffmpeg CLI, then rotated or flipped as RGB), concatenated"
+  },
+  "hevc_p10_709_tv_48x40_vflip.bilinear.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the ffmpeg CLI's rgb24 conversion with `-sws_flags bilinear` (10-bit 4:2:0 depends on the flag)"
+  },
+  "hevc_p10_709_tv_48x40_vflip.cli_autorotate.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the ffmpeg CLI's autorotated rgb24 frames of a rotated or flipped 4:2:0 input (it turns the planes before converting; torchcodec converts first, so this is NOT the reference, kept to show the orders differ)"
+  },
+  "hevc_p10_709_tv_48x40_vflip.mp4": {
+   "role": "input",
+   "published": true,
+   "note": "an encoded video the decoders under test are given"
+  },
+  "hevc_p10_709_tv_48x40_vflip.p010": {
+   "role": "golden",
+   "published": true,
+   "note": "the ffmpeg CLI's bi-planar decode (nv12/nv16/nv24, p010le/p210le/p410le) for the input of the same name (as stored, not rotated)"
+  },
+  "hevc_p10_709_tv_48x40_vflip.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the rgb24 frames torchcodec returns for the input of the same name (converted at the stored size by the ffmpeg CLI, then rotated or flipped as RGB), concatenated"
+  },
+  "hevc_p10_fcc_pc_50x34.bilinear.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the ffmpeg CLI's rgb24 conversion with `-sws_flags bilinear` (10-bit 4:2:0 depends on the flag)"
+  },
+  "hevc_p10_fcc_pc_50x34.mp4": {
+   "role": "input",
+   "published": true,
+   "note": "an encoded video the decoders under test are given"
+  },
+  "hevc_p10_fcc_pc_50x34.p010": {
+   "role": "golden",
+   "published": true,
+   "note": "the ffmpeg CLI's bi-planar decode (nv12/nv16/nv24, p010le/p210le/p410le) for the input of the same name (as stored, not rotated)"
+  },
+  "hevc_p10_fcc_pc_50x34.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the rgb24 frames torchcodec returns for the input of the same name (converted at the stored size by the ffmpeg CLI, then rotated or flipped as RGB), concatenated"
+  },
+  "hevc_p210_2020_tv_48x33.mp4": {
+   "role": "input",
+   "published": true,
+   "note": "an encoded video the decoders under test are given"
+  },
+  "hevc_p210_2020_tv_48x33.p210": {
+   "role": "golden",
+   "published": true,
+   "note": "the ffmpeg CLI's bi-planar decode (nv12/nv16/nv24, p010le/p210le/p410le) for the input of the same name (as stored, not rotated)"
+  },
+  "hevc_p210_2020_tv_48x33.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the rgb24 frames torchcodec returns for the input of the same name (converted at the stored size by the ffmpeg CLI, then rotated or flipped as RGB), concatenated"
+  },
+  "hevc_p210_601_pc_66x38.mp4": {
+   "role": "input",
+   "published": true,
+   "note": "an encoded video the decoders under test are given"
+  },
+  "hevc_p210_601_pc_66x38.p210": {
+   "role": "golden",
+   "published": true,
+   "note": "the ffmpeg CLI's bi-planar decode (nv12/nv16/nv24, p010le/p210le/p410le) for the input of the same name (as stored, not rotated)"
+  },
+  "hevc_p210_601_pc_66x38.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the rgb24 frames torchcodec returns for the input of the same name (converted at the stored size by the ffmpeg CLI, then rotated or flipped as RGB), concatenated"
+  },
+  "hevc_p210_709_tv_48x40_rot270.mp4": {
+   "role": "input",
+   "published": true,
+   "note": "an encoded video the decoders under test are given"
+  },
+  "hevc_p210_709_tv_48x40_rot270.p210": {
+   "role": "golden",
+   "published": true,
+   "note": "the ffmpeg CLI's bi-planar decode (nv12/nv16/nv24, p010le/p210le/p410le) for the input of the same name (as stored, not rotated)"
+  },
+  "hevc_p210_709_tv_48x40_rot270.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the rgb24 frames torchcodec returns for the input of the same name (converted at the stored size by the ffmpeg CLI, then rotated or flipped as RGB), concatenated"
+  },
+  "hevc_p210_709_tv_64x48.mp4": {
+   "role": "input",
+   "published": true,
+   "note": "an encoded video the decoders under test are given"
+  },
+  "hevc_p210_709_tv_64x48.p210": {
+   "role": "golden",
+   "published": true,
+   "note": "the ffmpeg CLI's bi-planar decode (nv12/nv16/nv24, p010le/p210le/p410le) for the input of the same name (as stored, not rotated)"
+  },
+  "hevc_p210_709_tv_64x48.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the rgb24 frames torchcodec returns for the input of the same name (converted at the stored size by the ffmpeg CLI, then rotated or flipped as RGB), concatenated"
+  },
+  "hevc_p410_2020_pc_50x34.mp4": {
+   "role": "input",
+   "published": true,
+   "note": "an encoded video the decoders under test are given"
+  },
+  "hevc_p410_2020_pc_50x34.p410": {
+   "role": "golden",
+   "published": true,
+   "note": "the ffmpeg CLI's bi-planar decode (nv12/nv16/nv24, p010le/p210le/p410le) for the input of the same name (as stored, not rotated)"
+  },
+  "hevc_p410_2020_pc_50x34.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the rgb24 frames torchcodec returns for the input of the same name (converted at the stored size by the ffmpeg CLI, then rotated or flipped as RGB), concatenated"
+  },
+  "hevc_p410_240m_tv_33x17.mp4": {
+   "role": "input",
+   "published": true,
+   "note": "an encoded video the decoders under test are given"
+  },
+  "hevc_p410_240m_tv_33x17.p410": {
+   "role": "golden",
+   "published": true,
+   "note": "the ffmpeg CLI's bi-planar decode (nv12/nv16/nv24, p010le/p210le/p410le) for the input of the same name (as stored, not rotated)"
+  },
+  "hevc_p410_240m_tv_33x17.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the rgb24 frames torchcodec returns for the input of the same name (converted at the stored size by the ffmpeg CLI, then rotated or flipped as RGB), concatenated"
+  },
+  "hevc_p410_709_tv_48x40_rot270.mp4": {
+   "role": "input",
+   "published": true,
+   "note": "an encoded video the decoders under test are given"
+  },
+  "hevc_p410_709_tv_48x40_rot270.p410": {
+   "role": "golden",
+   "published": true,
+   "note": "the ffmpeg CLI's bi-planar decode (nv12/nv16/nv24, p010le/p210le/p410le) for the input of the same name (as stored, not rotated)"
+  },
+  "hevc_p410_709_tv_48x40_rot270.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the rgb24 frames torchcodec returns for the input of the same name (converted at the stored size by the ffmpeg CLI, then rotated or flipped as RGB), concatenated"
+  },
+  "hevc_p410_709_tv_64x48.mp4": {
+   "role": "input",
+   "published": true,
+   "note": "an encoded video the decoders under test are given"
+  },
+  "hevc_p410_709_tv_64x48.p410": {
+   "role": "golden",
+   "published": true,
+   "note": "the ffmpeg CLI's bi-planar decode (nv12/nv16/nv24, p010le/p210le/p410le) for the input of the same name (as stored, not rotated)"
+  },
+  "hevc_p410_709_tv_64x48.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the rgb24 frames torchcodec returns for the input of the same name (converted at the stored size by the ffmpeg CLI, then rotated or flipped as RGB), concatenated"
+  },
+  "rand_2020_pc_18x12.nv12": {
+   "role": "input",
+   "published": true,
+   "note": "random NV12 planes the converter is given (its rgb24 golden is the ffmpeg CLI conversion of the same samples as planar yuv420p)"
+  },
+  "rand_2020_pc_18x12.portable.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the ffmpeg CLI's conversion of the input of the same name with the CPU's assembly off (`-cpuflags 0`)"
+  },
+  "rand_2020_pc_18x12.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the rgb24 frames torchcodec returns for the input of the same name (converted at the stored size by the ffmpeg CLI, then rotated or flipped as RGB), concatenated"
+  },
+  "rand_2020_tv_16x16.nv12": {
+   "role": "input",
+   "published": true,
+   "note": "random NV12 planes the converter is given (its rgb24 golden is the ffmpeg CLI conversion of the same samples as planar yuv420p)"
+  },
+  "rand_2020_tv_16x16.portable.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the ffmpeg CLI's conversion of the input of the same name with the CPU's assembly off (`-cpuflags 0`)"
+  },
+  "rand_2020_tv_16x16.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the rgb24 frames torchcodec returns for the input of the same name (converted at the stored size by the ffmpeg CLI, then rotated or flipped as RGB), concatenated"
+  },
+  "rand_601_pc_48x8.nv12": {
+   "role": "input",
+   "published": true,
+   "note": "random NV12 planes the converter is given (its rgb24 golden is the ffmpeg CLI conversion of the same samples as planar yuv420p)"
+  },
+  "rand_601_pc_48x8.portable.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the ffmpeg CLI's conversion of the input of the same name with the CPU's assembly off (`-cpuflags 0`)"
+  },
+  "rand_601_pc_48x8.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the rgb24 frames torchcodec returns for the input of the same name (converted at the stored size by the ffmpeg CLI, then rotated or flipped as RGB), concatenated"
+  },
+  "rand_601_pc_50x8.nv12": {
+   "role": "input",
+   "published": true,
+   "note": "random NV12 planes the converter is given (its rgb24 golden is the ffmpeg CLI conversion of the same samples as planar yuv420p)"
+  },
+  "rand_601_pc_50x8.portable.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the ffmpeg CLI's conversion of the input of the same name with the CPU's assembly off (`-cpuflags 0`)"
+  },
+  "rand_601_pc_50x8.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the rgb24 frames torchcodec returns for the input of the same name (converted at the stored size by the ffmpeg CLI, then rotated or flipped as RGB), concatenated"
+  },
+  "rand_709_tv_32x16.nv12": {
+   "role": "input",
+   "published": true,
+   "note": "random NV12 planes the converter is given (its rgb24 golden is the ffmpeg CLI conversion of the same samples as planar yuv420p)"
+  },
+  "rand_709_tv_32x16.portable.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the ffmpeg CLI's conversion of the input of the same name with the CPU's assembly off (`-cpuflags 0`)"
+  },
+  "rand_709_tv_32x16.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the rgb24 frames torchcodec returns for the input of the same name (converted at the stored size by the ffmpeg CLI, then rotated or flipped as RGB), concatenated"
+  },
+  "rand_709_tv_34x16.nv12": {
+   "role": "input",
+   "published": true,
+   "note": "random NV12 planes the converter is given (its rgb24 golden is the ffmpeg CLI conversion of the same samples as planar yuv420p)"
+  },
+  "rand_709_tv_34x16.portable.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the ffmpeg CLI's conversion of the input of the same name with the CPU's assembly off (`-cpuflags 0`)"
+  },
+  "rand_709_tv_34x16.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the rgb24 frames torchcodec returns for the input of the same name (converted at the stored size by the ffmpeg CLI, then rotated or flipped as RGB), concatenated"
+  },
+  "rand_untagged_16x8.nv12": {
+   "role": "input",
+   "published": true,
+   "note": "random NV12 planes the converter is given (its rgb24 golden is the ffmpeg CLI conversion of the same samples as planar yuv420p)"
+  },
+  "rand_untagged_16x8.portable.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the ffmpeg CLI's conversion of the input of the same name with the CPU's assembly off (`-cpuflags 0`)"
+  },
+  "rand_untagged_16x8.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the rgb24 frames torchcodec returns for the input of the same name (converted at the stored size by the ffmpeg CLI, then rotated or flipped as RGB), concatenated"
+  },
+  "rand_untagged_30x6.nv12": {
+   "role": "input",
+   "published": true,
+   "note": "random NV12 planes the converter is given (its rgb24 golden is the ffmpeg CLI conversion of the same samples as planar yuv420p)"
+  },
+  "rand_untagged_30x6.portable.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the ffmpeg CLI's conversion of the input of the same name with the CPU's assembly off (`-cpuflags 0`)"
+  },
+  "rand_untagged_30x6.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the rgb24 frames torchcodec returns for the input of the same name (converted at the stored size by the ffmpeg CLI, then rotated or flipped as RGB), concatenated"
+  },
+  "refuse_hevc_12bit_709_tv_64x48.mp4": {
+   "role": "input",
+   "published": true,
+   "note": "an encoded video the decoders under test are given"
+  },
+  "refuse_hevc_gray_64x48.mp4": {
+   "role": "input",
+   "published": true,
+   "note": "an encoded video the decoders under test are given"
+  },
+  "refuse_hevc_p10_709_tv_64x12.mp4": {
+   "role": "input",
+   "published": true,
+   "note": "an encoded video the decoders under test are given"
+  },
+  "refuse_mjpeg_pc_64x48.mp4": {
+   "role": "input",
+   "published": true,
+   "note": "an encoded video the decoders under test are given"
+  },
+  "refuse_mpeg4_709_tv_64x48.mp4": {
+   "role": "input",
+   "published": true,
+   "note": "an encoded video the decoders under test are given"
+  },
+  "syn_yuv420p10le_bt2020nc_tv_16x24.bilinear.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the ffmpeg CLI's rgb24 conversion with `-sws_flags bilinear` (10-bit 4:2:0 depends on the flag)"
+  },
+  "syn_yuv420p10le_bt2020nc_tv_16x24.planar": {
+   "role": "input",
+   "published": true,
+   "note": "random planar planes of one format (16-bit little-endian at 10 bits) the converter is given"
+  },
+  "syn_yuv420p10le_bt2020nc_tv_16x24.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the rgb24 frames torchcodec returns for the input of the same name (converted at the stored size by the ffmpeg CLI, then rotated or flipped as RGB), concatenated"
+  },
+  "syn_yuv420p10le_bt709_pc_16x100.bilinear.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the ffmpeg CLI's rgb24 conversion with `-sws_flags bilinear` (10-bit 4:2:0 depends on the flag)"
+  },
+  "syn_yuv420p10le_bt709_pc_16x100.planar": {
+   "role": "input",
+   "published": true,
+   "note": "random planar planes of one format (16-bit little-endian at 10 bits) the converter is given"
+  },
+  "syn_yuv420p10le_bt709_pc_16x100.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the rgb24 frames torchcodec returns for the input of the same name (converted at the stored size by the ffmpeg CLI, then rotated or flipped as RGB), concatenated"
+  },
+  "syn_yuv420p10le_bt709_tv_32x16.bilinear.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the ffmpeg CLI's rgb24 conversion with `-sws_flags bilinear` (10-bit 4:2:0 depends on the flag)"
+  },
+  "syn_yuv420p10le_bt709_tv_32x16.planar": {
+   "role": "input",
+   "published": true,
+   "note": "random planar planes of one format (16-bit little-endian at 10 bits) the converter is given"
+  },
+  "syn_yuv420p10le_bt709_tv_32x16.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the rgb24 frames torchcodec returns for the input of the same name (converted at the stored size by the ffmpeg CLI, then rotated or flipped as RGB), concatenated"
+  },
+  "syn_yuv420p10le_fcc_pc_48x34.bilinear.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the ffmpeg CLI's rgb24 conversion with `-sws_flags bilinear` (10-bit 4:2:0 depends on the flag)"
+  },
+  "syn_yuv420p10le_fcc_pc_48x34.planar": {
+   "role": "input",
+   "published": true,
+   "note": "random planar planes of one format (16-bit little-endian at 10 bits) the converter is given"
+  },
+  "syn_yuv420p10le_fcc_pc_48x34.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the rgb24 frames torchcodec returns for the input of the same name (converted at the stored size by the ffmpeg CLI, then rotated or flipped as RGB), concatenated"
+  },
+  "syn_yuv420p10le_smpte170m_pc_34x14.bilinear.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the ffmpeg CLI's rgb24 conversion with `-sws_flags bilinear` (10-bit 4:2:0 depends on the flag)"
+  },
+  "syn_yuv420p10le_smpte170m_pc_34x14.planar": {
+   "role": "input",
+   "published": true,
+   "note": "random planar planes of one format (16-bit little-endian at 10 bits) the converter is given"
+  },
+  "syn_yuv420p10le_smpte170m_pc_34x14.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the rgb24 frames torchcodec returns for the input of the same name (converted at the stored size by the ffmpeg CLI, then rotated or flipped as RGB), concatenated"
+  },
+  "syn_yuv420p10le_smpte170m_tv_8x2.bilinear.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the ffmpeg CLI's rgb24 conversion with `-sws_flags bilinear` (10-bit 4:2:0 depends on the flag)"
+  },
+  "syn_yuv420p10le_smpte170m_tv_8x2.planar": {
+   "role": "input",
+   "published": true,
+   "note": "random planar planes of one format (16-bit little-endian at 10 bits) the converter is given"
+  },
+  "syn_yuv420p10le_smpte170m_tv_8x2.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the rgb24 frames torchcodec returns for the input of the same name (converted at the stored size by the ffmpeg CLI, then rotated or flipped as RGB), concatenated"
+  },
+  "syn_yuv420p10le_smpte240m_tv_50x18.bilinear.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the ffmpeg CLI's rgb24 conversion with `-sws_flags bilinear` (10-bit 4:2:0 depends on the flag)"
+  },
+  "syn_yuv420p10le_smpte240m_tv_50x18.planar": {
+   "role": "input",
+   "published": true,
+   "note": "random planar planes of one format (16-bit little-endian at 10 bits) the converter is given"
+  },
+  "syn_yuv420p10le_smpte240m_tv_50x18.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the rgb24 frames torchcodec returns for the input of the same name (converted at the stored size by the ffmpeg CLI, then rotated or flipped as RGB), concatenated"
+  },
+  "syn_yuv420p_fcc_pc_48x8.planar": {
+   "role": "input",
+   "published": true,
+   "note": "random planar planes of one format (16-bit little-endian at 10 bits) the converter is given"
+  },
+  "syn_yuv420p_fcc_pc_48x8.portable.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the ffmpeg CLI's conversion of the input of the same name with the CPU's assembly off (`-cpuflags 0`)"
+  },
+  "syn_yuv420p_fcc_pc_48x8.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the rgb24 frames torchcodec returns for the input of the same name (converted at the stored size by the ffmpeg CLI, then rotated or flipped as RGB), concatenated"
+  },
+  "syn_yuv420p_fcc_tv_32x16.planar": {
+   "role": "input",
+   "published": true,
+   "note": "random planar planes of one format (16-bit little-endian at 10 bits) the converter is given"
+  },
+  "syn_yuv420p_fcc_tv_32x16.portable.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the ffmpeg CLI's conversion of the input of the same name with the CPU's assembly off (`-cpuflags 0`)"
+  },
+  "syn_yuv420p_fcc_tv_32x16.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the rgb24 frames torchcodec returns for the input of the same name (converted at the stored size by the ffmpeg CLI, then rotated or flipped as RGB), concatenated"
+  },
+  "syn_yuv420p_smpte240m_pc_50x8.planar": {
+   "role": "input",
+   "published": true,
+   "note": "random planar planes of one format (16-bit little-endian at 10 bits) the converter is given"
+  },
+  "syn_yuv420p_smpte240m_pc_50x8.portable.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the ffmpeg CLI's conversion of the input of the same name with the CPU's assembly off (`-cpuflags 0`)"
+  },
+  "syn_yuv420p_smpte240m_pc_50x8.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the rgb24 frames torchcodec returns for the input of the same name (converted at the stored size by the ffmpeg CLI, then rotated or flipped as RGB), concatenated"
+  },
+  "syn_yuv420p_smpte240m_tv_34x16.planar": {
+   "role": "input",
+   "published": true,
+   "note": "random planar planes of one format (16-bit little-endian at 10 bits) the converter is given"
+  },
+  "syn_yuv420p_smpte240m_tv_34x16.portable.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the ffmpeg CLI's conversion of the input of the same name with the CPU's assembly off (`-cpuflags 0`)"
+  },
+  "syn_yuv420p_smpte240m_tv_34x16.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the rgb24 frames torchcodec returns for the input of the same name (converted at the stored size by the ffmpeg CLI, then rotated or flipped as RGB), concatenated"
+  },
+  "syn_yuv422p10le_bt2020nc_pc_16x16.planar": {
+   "role": "input",
+   "published": true,
+   "note": "random planar planes of one format (16-bit little-endian at 10 bits) the converter is given"
+  },
+  "syn_yuv422p10le_bt2020nc_pc_16x16.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the rgb24 frames torchcodec returns for the input of the same name (converted at the stored size by the ffmpeg CLI, then rotated or flipped as RGB), concatenated"
+  },
+  "syn_yuv422p10le_bt709_tv_32x16.planar": {
+   "role": "input",
+   "published": true,
+   "note": "random planar planes of one format (16-bit little-endian at 10 bits) the converter is given"
+  },
+  "syn_yuv422p10le_bt709_tv_32x16.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the rgb24 frames torchcodec returns for the input of the same name (converted at the stored size by the ffmpeg CLI, then rotated or flipped as RGB), concatenated"
+  },
+  "syn_yuv422p10le_fcc_tv_50x7.planar": {
+   "role": "input",
+   "published": true,
+   "note": "random planar planes of one format (16-bit little-endian at 10 bits) the converter is given"
+  },
+  "syn_yuv422p10le_fcc_tv_50x7.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the rgb24 frames torchcodec returns for the input of the same name (converted at the stored size by the ffmpeg CLI, then rotated or flipped as RGB), concatenated"
+  },
+  "syn_yuv422p10le_smpte170m_pc_34x9.planar": {
+   "role": "input",
+   "published": true,
+   "note": "random planar planes of one format (16-bit little-endian at 10 bits) the converter is given"
+  },
+  "syn_yuv422p10le_smpte170m_pc_34x9.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the rgb24 frames torchcodec returns for the input of the same name (converted at the stored size by the ffmpeg CLI, then rotated or flipped as RGB), concatenated"
+  },
+  "syn_yuv422p10le_smpte240m_pc_6x5.planar": {
+   "role": "input",
+   "published": true,
+   "note": "random planar planes of one format (16-bit little-endian at 10 bits) the converter is given"
+  },
+  "syn_yuv422p10le_smpte240m_pc_6x5.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the rgb24 frames torchcodec returns for the input of the same name (converted at the stored size by the ffmpeg CLI, then rotated or flipped as RGB), concatenated"
+  },
+  "syn_yuv422p_bt2020nc_tv_16x8.planar": {
+   "role": "input",
+   "published": true,
+   "note": "random planar planes of one format (16-bit little-endian at 10 bits) the converter is given"
+  },
+  "syn_yuv422p_bt2020nc_tv_16x8.portable.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the ffmpeg CLI's conversion of the input of the same name with the CPU's assembly off (`-cpuflags 0`)"
+  },
+  "syn_yuv422p_bt2020nc_tv_16x8.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the rgb24 frames torchcodec returns for the input of the same name (converted at the stored size by the ffmpeg CLI, then rotated or flipped as RGB), concatenated"
+  },
+  "syn_yuv422p_bt709_pc_2x1.planar": {
+   "role": "input",
+   "published": true,
+   "note": "random planar planes of one format (16-bit little-endian at 10 bits) the converter is given"
+  },
+  "syn_yuv422p_bt709_pc_2x1.portable.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the ffmpeg CLI's conversion of the input of the same name with the CPU's assembly off (`-cpuflags 0`)"
+  },
+  "syn_yuv422p_bt709_pc_2x1.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the rgb24 frames torchcodec returns for the input of the same name (converted at the stored size by the ffmpeg CLI, then rotated or flipped as RGB), concatenated"
+  },
+  "syn_yuv422p_bt709_tv_32x16.planar": {
+   "role": "input",
+   "published": true,
+   "note": "random planar planes of one format (16-bit little-endian at 10 bits) the converter is given"
+  },
+  "syn_yuv422p_bt709_tv_32x16.portable.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the ffmpeg CLI's conversion of the input of the same name with the CPU's assembly off (`-cpuflags 0`)"
+  },
+  "syn_yuv422p_bt709_tv_32x16.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the rgb24 frames torchcodec returns for the input of the same name (converted at the stored size by the ffmpeg CLI, then rotated or flipped as RGB), concatenated"
+  },
+  "syn_yuv422p_fcc_pc_48x9.planar": {
+   "role": "input",
+   "published": true,
+   "note": "random planar planes of one format (16-bit little-endian at 10 bits) the converter is given"
+  },
+  "syn_yuv422p_fcc_pc_48x9.portable.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the ffmpeg CLI's conversion of the input of the same name with the CPU's assembly off (`-cpuflags 0`)"
+  },
+  "syn_yuv422p_fcc_pc_48x9.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the rgb24 frames torchcodec returns for the input of the same name (converted at the stored size by the ffmpeg CLI, then rotated or flipped as RGB), concatenated"
+  },
+  "syn_yuv422p_smpte170m_pc_34x16.planar": {
+   "role": "input",
+   "published": true,
+   "note": "random planar planes of one format (16-bit little-endian at 10 bits) the converter is given"
+  },
+  "syn_yuv422p_smpte170m_pc_34x16.portable.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the ffmpeg CLI's conversion of the input of the same name with the CPU's assembly off (`-cpuflags 0`)"
+  },
+  "syn_yuv422p_smpte170m_pc_34x16.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the rgb24 frames torchcodec returns for the input of the same name (converted at the stored size by the ffmpeg CLI, then rotated or flipped as RGB), concatenated"
+  },
+  "syn_yuv422p_smpte240m_tv_50x7.planar": {
+   "role": "input",
+   "published": true,
+   "note": "random planar planes of one format (16-bit little-endian at 10 bits) the converter is given"
+  },
+  "syn_yuv422p_smpte240m_tv_50x7.portable.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the ffmpeg CLI's conversion of the input of the same name with the CPU's assembly off (`-cpuflags 0`)"
+  },
+  "syn_yuv422p_smpte240m_tv_50x7.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the rgb24 frames torchcodec returns for the input of the same name (converted at the stored size by the ffmpeg CLI, then rotated or flipped as RGB), concatenated"
+  },
+  "syn_yuv444p10le_bt2020nc_tv_33x17.planar": {
+   "role": "input",
+   "published": true,
+   "note": "random planar planes of one format (16-bit little-endian at 10 bits) the converter is given"
+  },
+  "syn_yuv444p10le_bt2020nc_tv_33x17.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the rgb24 frames torchcodec returns for the input of the same name (converted at the stored size by the ffmpeg CLI, then rotated or flipped as RGB), concatenated"
+  },
+  "syn_yuv444p10le_bt709_pc_1x1.planar": {
+   "role": "input",
+   "published": true,
+   "note": "random planar planes of one format (16-bit little-endian at 10 bits) the converter is given"
+  },
+  "syn_yuv444p10le_bt709_pc_1x1.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the rgb24 frames torchcodec returns for the input of the same name (converted at the stored size by the ffmpeg CLI, then rotated or flipped as RGB), concatenated"
+  },
+  "syn_yuv444p10le_bt709_tv_16x8.planar": {
+   "role": "input",
+   "published": true,
+   "note": "random planar planes of one format (16-bit little-endian at 10 bits) the converter is given"
+  },
+  "syn_yuv444p10le_bt709_tv_16x8.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the rgb24 frames torchcodec returns for the input of the same name (converted at the stored size by the ffmpeg CLI, then rotated or flipped as RGB), concatenated"
+  },
+  "syn_yuv444p10le_fcc_pc_32x3.planar": {
+   "role": "input",
+   "published": true,
+   "note": "random planar planes of one format (16-bit little-endian at 10 bits) the converter is given"
+  },
+  "syn_yuv444p10le_fcc_pc_32x3.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the rgb24 frames torchcodec returns for the input of the same name (converted at the stored size by the ffmpeg CLI, then rotated or flipped as RGB), concatenated"
+  },
+  "syn_yuv444p10le_smpte170m_pc_17x9.planar": {
+   "role": "input",
+   "published": true,
+   "note": "random planar planes of one format (16-bit little-endian at 10 bits) the converter is given"
+  },
+  "syn_yuv444p10le_smpte170m_pc_17x9.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the rgb24 frames torchcodec returns for the input of the same name (converted at the stored size by the ffmpeg CLI, then rotated or flipped as RGB), concatenated"
+  },
+  "syn_yuv444p10le_smpte240m_pc_5x5.planar": {
+   "role": "input",
+   "published": true,
+   "note": "random planar planes of one format (16-bit little-endian at 10 bits) the converter is given"
+  },
+  "syn_yuv444p10le_smpte240m_pc_5x5.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the rgb24 frames torchcodec returns for the input of the same name (converted at the stored size by the ffmpeg CLI, then rotated or flipped as RGB), concatenated"
+  },
+  "syn_yuv444p_bt2020nc_pc_16x16.planar": {
+   "role": "input",
+   "published": true,
+   "note": "random planar planes of one format (16-bit little-endian at 10 bits) the converter is given"
+  },
+  "syn_yuv444p_bt2020nc_pc_16x16.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the rgb24 frames torchcodec returns for the input of the same name (converted at the stored size by the ffmpeg CLI, then rotated or flipped as RGB), concatenated"
+  },
+  "syn_yuv444p_bt709_pc_1x1.planar": {
+   "role": "input",
+   "published": true,
+   "note": "random planar planes of one format (16-bit little-endian at 10 bits) the converter is given"
+  },
+  "syn_yuv444p_bt709_pc_1x1.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the rgb24 frames torchcodec returns for the input of the same name (converted at the stored size by the ffmpeg CLI, then rotated or flipped as RGB), concatenated"
+  },
+  "syn_yuv444p_bt709_tv_32x16.planar": {
+   "role": "input",
+   "published": true,
+   "note": "random planar planes of one format (16-bit little-endian at 10 bits) the converter is given"
+  },
+  "syn_yuv444p_bt709_tv_32x16.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the rgb24 frames torchcodec returns for the input of the same name (converted at the stored size by the ffmpeg CLI, then rotated or flipped as RGB), concatenated"
+  },
+  "syn_yuv444p_fcc_pc_5x3.planar": {
+   "role": "input",
+   "published": true,
+   "note": "random planar planes of one format (16-bit little-endian at 10 bits) the converter is given"
+  },
+  "syn_yuv444p_fcc_pc_5x3.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the rgb24 frames torchcodec returns for the input of the same name (converted at the stored size by the ffmpeg CLI, then rotated or flipped as RGB), concatenated"
+  },
+  "syn_yuv444p_smpte170m_pc_17x9.planar": {
+   "role": "input",
+   "published": true,
+   "note": "random planar planes of one format (16-bit little-endian at 10 bits) the converter is given"
+  },
+  "syn_yuv444p_smpte170m_pc_17x9.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the rgb24 frames torchcodec returns for the input of the same name (converted at the stored size by the ffmpeg CLI, then rotated or flipped as RGB), concatenated"
+  },
+  "syn_yuv444p_smpte240m_tv_33x17.planar": {
+   "role": "input",
+   "published": true,
+   "note": "random planar planes of one format (16-bit little-endian at 10 bits) the converter is given"
+  },
+  "syn_yuv444p_smpte240m_tv_33x17.rgb24": {
+   "role": "golden",
+   "published": true,
+   "note": "the rgb24 frames torchcodec returns for the input of the same name (converted at the stored size by the ffmpeg CLI, then rotated or flipped as RGB), concatenated"
+  }
+ }
+}

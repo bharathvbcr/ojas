@@ -1,0 +1,109 @@
+{
+ "files": {
+  "effective_patch_mask.npy": [
+   1,
+   1,
+   5
+  ],
+  "fwd_cpm.npy": [
+   1,
+   5
+  ],
+  "fwd_masks.npy": [
+   1,
+   1,
+   5,
+   32
+  ],
+  "fwd_patch_is_target.npy": [
+   1,
+   1,
+   5
+  ],
+  "fwd_values.npy": [
+   1,
+   1,
+   5,
+   32
+  ],
+  "in_target.npy": [
+   1,
+   1,
+   96
+  ],
+  "in_target_mask.npy": [
+   1,
+   1,
+   96
+  ],
+  "layer_0.npy": [
+   1,
+   1,
+   5,
+   160
+  ],
+  "layer_1.npy": [
+   1,
+   1,
+   5,
+   160
+  ],
+  "logits.npy": [
+   1,
+   1,
+   5,
+   64,
+   9
+  ],
+  "out.npy": [
+   1,
+   1,
+   64,
+   9
+  ],
+  "raw_logits.npy": [
+   1,
+   1,
+   5,
+   576
+  ],
+  "resblock_input.npy": [
+   1,
+   1,
+   5,
+   192
+  ],
+  "revin_mean.npy": [
+   1,
+   1,
+   5
+  ],
+  "revin_std.npy": [
+   1,
+   1,
+   5
+  ],
+  "transformer_input.npy": [
+   1,
+   1,
+   5,
+   160
+  ]
+ },
+ "freeze_after": null,
+ "horizon": 64,
+ "nan": {
+  "fwd_values.npy": 0,
+  "layer_0.npy": 0,
+  "layer_1.npy": 0,
+  "logits.npy": 0,
+  "out.npy": 0,
+  "raw_logits.npy": 0,
+  "resblock_input.npy": 0,
+  "revin_mean.npy": 0,
+  "revin_std.npy": 0,
+  "transformer_input.npy": 0
+ },
+ "torch": "2.14.0",
+ "upstream": "918df02c9d366b2145bc5876135fa2131d3ed2a6"
+}

@@ -1,0 +1,8 @@
+libdir=@LIBDIR@
+includedir=@INCLUDEDIR@
+
+Name: gusset
+Description: Go-Rust runtime contract static library
+Version: @VERSION@
+Libs: -L${libdir} -lgusset -lpthread -lm -ldl
+Cflags: -I${includedir}
