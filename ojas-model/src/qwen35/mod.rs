@@ -48,10 +48,11 @@ pub use forward::{
     LoraForward, Qwen35Tables, RightPadded,
 };
 pub use params::{
-    deinterleave_affine, fuse_grads, hf_tensors, load_hf, load_hf_pinned, load_hf_q8_pinned,
-    lora_targets, place_hf, place_hf_pinned, split_rows_affine, AttnParams, FrozenWeight,
-    GdnParams, HfKind, HfTensor, HfValues, LayerLora, LayerParams, LoraKind, LoraTarget, MixerLora,
-    MixerParams, Qwen35Lora, Qwen35Params, LORA_KINDS,
+    deinterleave_affine, fuse_grads, hf_tensors, load_hf, load_hf_pinned, load_hf_pinned_with_mode,
+    load_hf_q8_pinned, lora_targets, place_hf, place_hf_pinned, place_hf_pinned_with_mode,
+    split_rows_affine, AttnParams, BaseReadMode, FrozenWeight, GdnParams, HfKind, HfTensor,
+    HfValues, LayerLora, LayerParams, LoraKind, LoraTarget, MixerLora, MixerParams, Qwen35Lora,
+    Qwen35Params, LORA_KINDS,
 };
 pub use spec::{Qwen35Mixer, Qwen35Spec};
 pub use step_provider::{DeviceHooks, LoraInit, OpenConfig, TapeStepProvider};

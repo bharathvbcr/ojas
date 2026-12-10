@@ -114,8 +114,8 @@ pub use shapes::{
     MAX_BROADCAST_RANK, MAX_PERMUTE_RANK,
 };
 pub use source::{
-    fill_f32, fill_half, source_dims, upload_by_staging, upload_from, upload_from_in_place,
-    HostSink, HostSource, Sink, SourceRoute, Sourced,
+    fill_f32, fill_f32_chunked, fill_half, fill_half_chunked, source_dims, upload_by_staging,
+    upload_from, upload_from_in_place, HostSink, HostSource, Sink, SourceRoute, Sourced,
 };
 pub use tanh_exact::{tanh_backward_exact, tanh_exact};
 // Launch-geometry rules the GPU backends share: the cached-attention window

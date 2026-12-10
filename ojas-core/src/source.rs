@@ -79,12 +79,47 @@ pub struct Sink<'a, T> {
     over: bool,
 }
 
+trait ChunkFlusher<T> {
+    fn buf_mut(&mut self) -> &mut [T];
+    fn flush(&mut self, len: usize) -> Result<(), OjasError>;
+}
+
+struct SwappingFlusher<B, F> {
+    buf: Option<B>,
+    flush: F,
+}
+
+impl<T, B, F> ChunkFlusher<T> for SwappingFlusher<B, F>
+where
+    B: AsMut<[T]>,
+    F: FnMut(B, usize) -> Result<B, OjasError>,
+{
+    fn buf_mut(&mut self) -> &mut [T] {
+        self.buf.as_mut().map_or(&mut [], AsMut::as_mut)
+    }
+
+    fn flush(&mut self, len: usize) -> Result<(), OjasError> {
+        if let Some(buf) = self.buf.take() {
+            let next = (self.flush)(buf, len)?;
+            self.buf = Some(next);
+        }
+        Ok(())
+    }
+}
+
 enum Backing<'a, T> {
     /// Storage that already exists (a device mapping): written in place.
     Slice(&'a mut [T]),
     /// A vector reserved for `cap` values and pushed onto: written once,
     /// never zero-filled first.
     Vec(&'a mut Vec<T>),
+    /// A bounded chunk buffer flushed to a backend callback whenever it fills
+    /// (for example, double-buffered pinned DMA staging).
+    Chunked {
+        flusher: &'a mut dyn ChunkFlusher<T>,
+        pos: usize,
+        err: Option<OjasError>,
+    },
 }
 
 impl<'a, T> Sink<'a, T> {
@@ -110,6 +145,21 @@ impl<'a, T> Sink<'a, T> {
         }
     }
 
+    /// A sink that writes up to `cap` values through `flusher`, flushing each
+    /// full chunk and any trailing partial chunk once the sink is full.
+    fn chunked(flusher: &'a mut dyn ChunkFlusher<T>, cap: usize) -> Self {
+        Self {
+            to: Backing::Chunked {
+                flusher,
+                pos: 0,
+                err: None,
+            },
+            cap,
+            written: 0,
+            over: false,
+        }
+    }
+
     /// Values the sink holds: its tensor's element count.
     pub fn capacity(&self) -> usize {
         self.cap
@@ -126,7 +176,38 @@ impl<'a, T> Sink<'a, T> {
         self.written == self.cap && !self.over
     }
 
+    fn flush_failed(&self) -> bool {
+        matches!(&self.to, Backing::Chunked { err: Some(_), .. })
+    }
+
+    /// Flush any remaining buffered elements in a chunked sink, or return any
+    /// error recorded by an earlier flush.
+    fn finish_chunks(&mut self) -> Result<(), OjasError> {
+        if let Backing::Chunked { flusher, pos, err } = &mut self.to {
+            if let Some(e) = err.take() {
+                return Err(e);
+            }
+            if *pos > 0 {
+                let len = *pos;
+                *pos = 0;
+                flusher.flush(len)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn take_flush_error(&mut self) -> Option<OjasError> {
+        if let Backing::Chunked { err, .. } = &mut self.to {
+            err.take()
+        } else {
+            None
+        }
+    }
+
     fn put(&mut self, value: T) {
+        if self.over || self.flush_failed() {
+            return;
+        }
         if self.written == self.cap {
             self.over = true;
             return;
@@ -134,15 +215,94 @@ impl<'a, T> Sink<'a, T> {
         match &mut self.to {
             Backing::Slice(s) => s[self.written] = value,
             Backing::Vec(v) => v.push(value),
+            Backing::Chunked { flusher, pos, err } => {
+                let buf = flusher.buf_mut();
+                if buf.is_empty() {
+                    *err = Some(OjasError::Shape {
+                        op: OP,
+                        detail: "chunked sink buffer has length 0".to_string(),
+                    });
+                    return;
+                }
+                buf[*pos] = value;
+                *pos += 1;
+                if *pos == buf.len() {
+                    let flush_len = *pos;
+                    *pos = 0;
+                    if let Err(e) = flusher.flush(flush_len) {
+                        *err = Some(e);
+                        return;
+                    }
+                }
+            }
         }
         self.written += 1;
+    }
+
+    /// Append a slice of values in bulk, preserving [`Sink`]'s exact capacity
+    /// and overflow semantics.
+    pub fn extend_from_slice(&mut self, values: &[T])
+    where
+        T: Copy,
+    {
+        if values.is_empty() || self.over || self.flush_failed() {
+            return;
+        }
+        let avail = self.cap - self.written;
+        if avail == 0 {
+            self.over = true;
+            return;
+        }
+        let take = values.len().min(avail);
+        let overflowed = values.len() > avail;
+        let src = &values[..take];
+        match &mut self.to {
+            Backing::Slice(s) => {
+                s[self.written..self.written + take].copy_from_slice(src);
+                self.written += take;
+            }
+            Backing::Vec(v) => {
+                v.extend_from_slice(src);
+                self.written += take;
+            }
+            Backing::Chunked { flusher, pos, err } => {
+                let mut rest = src;
+                while !rest.is_empty() {
+                    let buf = flusher.buf_mut();
+                    if buf.is_empty() {
+                        *err = Some(OjasError::Shape {
+                            op: OP,
+                            detail: "chunked sink buffer has length 0".to_string(),
+                        });
+                        return;
+                    }
+                    let space = buf.len() - *pos;
+                    let n = rest.len().min(space);
+                    buf[*pos..*pos + n].copy_from_slice(&rest[..n]);
+                    *pos += n;
+                    self.written += n;
+                    rest = &rest[n..];
+                    if *pos == buf.len() {
+                        let flush_len = *pos;
+                        *pos = 0;
+                        if let Err(e) = flusher.flush(flush_len) {
+                            *err = Some(e);
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        if overflowed {
+            self.over = true;
+        }
     }
 }
 
 impl<T> Extend<T> for Sink<'_, T> {
     fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) {
         for value in iter {
-            if self.over {
+            if self.over || self.flush_failed() {
                 break;
             }
             self.put(value);
@@ -153,7 +313,7 @@ impl<T> Extend<T> for Sink<'_, T> {
 impl<'a, 'b, T: Copy + 'b> Extend<&'b T> for Sink<'a, T> {
     fn extend<I: IntoIterator<Item = &'b T>>(&mut self, iter: I) {
         for value in iter {
-            if self.over {
+            if self.over || self.flush_failed() {
                 break;
             }
             self.put(*value);
@@ -208,6 +368,52 @@ impl HostSink<'_> {
         match self {
             HostSink::F32(s) => s.written(),
             HostSink::Bf16(s) | HostSink::F16(s) => s.written(),
+        }
+    }
+
+    /// Append a slice of `f32` values into an `F32` sink, refusing any other
+    /// dtype with [`OjasError::Dtype`].
+    pub fn extend_f32(&mut self, values: &[f32]) -> Result<(), OjasError> {
+        match self {
+            HostSink::F32(s) => {
+                s.extend_from_slice(values);
+                Ok(())
+            }
+            other => Err(OjasError::Dtype {
+                op: OP,
+                expected: DType::F32,
+                got: other.dtype(),
+            }),
+        }
+    }
+
+    /// Append a slice of raw 16-bit values into a `Bf16` or `F16` sink,
+    /// refusing `F32` with [`OjasError::Dtype`].
+    pub fn extend_u16(&mut self, values: &[u16]) -> Result<(), OjasError> {
+        match self {
+            HostSink::Bf16(s) | HostSink::F16(s) => {
+                s.extend_from_slice(values);
+                Ok(())
+            }
+            HostSink::F32(_) => Err(OjasError::Dtype {
+                op: OP,
+                expected: DType::Bf16,
+                got: DType::F32,
+            }),
+        }
+    }
+
+    fn take_flush_error(&mut self) -> Option<OjasError> {
+        match self {
+            HostSink::F32(s) => s.take_flush_error(),
+            HostSink::Bf16(s) | HostSink::F16(s) => s.take_flush_error(),
+        }
+    }
+
+    fn finish_chunks(&mut self) -> Result<(), OjasError> {
+        match self {
+            HostSink::F32(s) => s.finish_chunks(),
+            HostSink::Bf16(s) | HostSink::F16(s) => s.finish_chunks(),
         }
     }
 }
@@ -352,10 +558,94 @@ pub fn fill_half(
     fill(source, &mut sink)
 }
 
+/// `source` writes `cap` values of `f32` into a bounded staging buffer
+/// (`initial`), calling `flush(buf, len)` whenever the buffer fills and once
+/// more for any trailing partial chunk after the sink is full.
+///
+/// `flush` returns the next buffer to write into (the same buffer for
+/// single-buffered staging, or an alternate buffer for double-buffered async
+/// DMA). On success, returns the final buffer back to the caller.
+pub fn fill_f32_chunked<B, F>(
+    source: &mut dyn HostSource,
+    cap: usize,
+    mut initial: B,
+    flush: F,
+) -> Result<B, OjasError>
+where
+    B: AsMut<[f32]>,
+    F: FnMut(B, usize) -> Result<B, OjasError>,
+{
+    if initial.as_mut().is_empty() {
+        return Err(OjasError::Shape {
+            op: OP,
+            detail: "chunked staging buffer must have at least one element".to_string(),
+        });
+    }
+    let mut flusher = SwappingFlusher {
+        buf: Some(initial),
+        flush,
+    };
+    {
+        let mut sink = HostSink::F32(Sink::chunked(&mut flusher, cap));
+        fill(source, &mut sink)?;
+    }
+    flusher.buf.ok_or_else(|| OjasError::Backend {
+        id: BackendId::Cpu,
+        detail: "chunked flusher did not return its buffer".to_string(),
+    })
+}
+
+/// [`fill_f32_chunked`] for a 16-bit tensor (`Bf16` or `F16`). Any other
+/// `dtype` is [`OjasError::Dtype`] and the source is not called.
+pub fn fill_half_chunked<B, F>(
+    source: &mut dyn HostSource,
+    dtype: DType,
+    cap: usize,
+    mut initial: B,
+    flush: F,
+) -> Result<B, OjasError>
+where
+    B: AsMut<[u16]>,
+    F: FnMut(B, usize) -> Result<B, OjasError>,
+{
+    if !matches!(dtype, DType::Bf16 | DType::F16) {
+        return Err(OjasError::Dtype {
+            op: OP,
+            expected: DType::Bf16,
+            got: dtype,
+        });
+    }
+    if initial.as_mut().is_empty() {
+        return Err(OjasError::Shape {
+            op: OP,
+            detail: "chunked staging buffer must have at least one element".to_string(),
+        });
+    }
+    let mut flusher = SwappingFlusher {
+        buf: Some(initial),
+        flush,
+    };
+    {
+        let sink = Sink::chunked(&mut flusher, cap);
+        let mut sink = match dtype {
+            DType::Bf16 => HostSink::Bf16(sink),
+            _ => HostSink::F16(sink),
+        };
+        fill(source, &mut sink)?;
+    }
+    flusher.buf.ok_or_else(|| OjasError::Backend {
+        id: BackendId::Cpu,
+        detail: "chunked flusher did not return its buffer".to_string(),
+    })
+}
+
 /// `source` writes `sink`, which must then be full: a short or long write is
 /// [`OjasError::Shape`]. Every route fills through this.
 pub(crate) fn fill(source: &mut dyn HostSource, sink: &mut HostSink<'_>) -> Result<(), OjasError> {
     source.write(sink)?;
+    if let Some(err) = sink.take_flush_error() {
+        return Err(err);
+    }
     if !sink.is_full() {
         return Err(OjasError::Shape {
             op: OP,
@@ -371,6 +661,7 @@ pub(crate) fn fill(source: &mut dyn HostSource, sink: &mut HostSink<'_>) -> Resu
             ),
         });
     }
+    sink.finish_chunks()?;
     Ok(())
 }
 
@@ -774,5 +1065,143 @@ mod tests {
             }
             assert_eq!(budget.live_bytes().unwrap(), 0, "{says}");
         }
+    }
+
+    #[test]
+    fn sink_extend_from_slice_matches_extend_and_detects_overflow() {
+        struct SliceSource {
+            vals: Vec<f32>,
+        }
+        impl HostSource for SliceSource {
+            fn write(&mut self, sink: &mut HostSink<'_>) -> Result<(), OjasError> {
+                sink.extend_f32(&self.vals)
+            }
+        }
+
+        let mut out = [0.0f32; 5];
+        let mut src = SliceSource {
+            vals: vec![1.0, 2.0, 3.0, 4.0, 5.0],
+        };
+        fill_f32(&mut src, &mut out).unwrap();
+        assert_eq!(out, [1.0, 2.0, 3.0, 4.0, 5.0]);
+
+        let mut short = SliceSource {
+            vals: vec![1.0, 2.0, 3.0],
+        };
+        assert!(matches!(
+            fill_f32(&mut short, &mut out),
+            Err(OjasError::Shape { .. })
+        ));
+
+        let mut over = SliceSource {
+            vals: vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0],
+        };
+        match fill_f32(&mut over, &mut out) {
+            Err(OjasError::Shape { detail, .. }) => {
+                assert!(detail.contains("offered more"), "{detail}")
+            }
+            other => panic!("expected Shape overflow, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn fill_chunked_double_buffers_f32_and_half_across_boundaries() {
+        struct BulkCount;
+        impl HostSource for BulkCount {
+            fn write(&mut self, sink: &mut HostSink<'_>) -> Result<(), OjasError> {
+                let n = sink.capacity();
+                match sink {
+                    HostSink::F32(s) => {
+                        let data: Vec<f32> = (0..n).map(|i| i as f32).collect();
+                        for piece in data.chunks(5) {
+                            s.extend_from_slice(piece);
+                        }
+                    }
+                    HostSink::Bf16(s) | HostSink::F16(s) => {
+                        let data: Vec<u16> = (0..n).map(|i| i as u16).collect();
+                        for piece in data.chunks(3) {
+                            s.extend_from_slice(piece);
+                        }
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        // Test both exact multiple (12 % 4 == 0) and non-multiple (11 % 4 == 3).
+        for cap in [1usize, 4, 11, 12] {
+            let mut got = Vec::new();
+            let mut other = vec![0.0f32; 4];
+            let initial = vec![0.0f32; 4];
+            let mut flushes = 0usize;
+            let returned = fill_f32_chunked(&mut BulkCount, cap, initial, |buf, len| {
+                flushes += 1;
+                got.extend_from_slice(&buf[..len]);
+                Ok(std::mem::replace(&mut other, buf))
+            })
+            .unwrap();
+            assert_eq!(returned.len(), 4);
+            let want: Vec<f32> = (0..cap).map(|i| i as f32).collect();
+            assert_eq!(got, want, "f32 cap={cap}");
+            assert_eq!(flushes, cap.div_ceil(4), "f32 flushes cap={cap}");
+        }
+
+        for dtype in [DType::Bf16, DType::F16] {
+            let mut got = Vec::new();
+            let mut other = vec![0u16; 4];
+            let initial = vec![0u16; 4];
+            let returned = fill_half_chunked(&mut BulkCount, dtype, 10, initial, |buf, len| {
+                got.extend_from_slice(&buf[..len]);
+                Ok(std::mem::replace(&mut other, buf))
+            })
+            .unwrap();
+            assert_eq!(returned.len(), 4);
+            let want: Vec<u16> = (0..10).map(|i| i as u16).collect();
+            assert_eq!(got, want, "{dtype:?}");
+        }
+    }
+
+    #[test]
+    fn fill_chunked_propagates_flush_error_and_refuses_bad_inputs() {
+        // Empty initial buffer is refused before calling the source.
+        struct Never;
+        impl HostSource for Never {
+            fn write(&mut self, _: &mut HostSink<'_>) -> Result<(), OjasError> {
+                panic!("source must not be called")
+            }
+        }
+        assert!(matches!(
+            fill_f32_chunked(&mut Never, 4, Vec::<f32>::new(), |b, _| Ok(b)),
+            Err(OjasError::Shape { .. })
+        ));
+        assert!(matches!(
+            fill_half_chunked(&mut Never, DType::F32, 4, vec![0u16; 2], |b, _| Ok(b)),
+            Err(OjasError::Dtype { .. })
+        ));
+
+        // Flush error stops and propagates.
+        let mut src = Count::default();
+        let err = fill_f32_chunked(&mut src, 10, vec![0.0f32; 3], |_buf, _len| {
+            Err(OjasError::Backend {
+                id: BackendId::Cpu,
+                detail: "dma failed".to_string(),
+            })
+        })
+        .unwrap_err();
+        assert!(
+            matches!(err, OjasError::Backend { ref detail, .. } if detail.contains("dma failed")),
+            "{err:?}"
+        );
+
+        // Short write does not flush trailing partial chunk and returns Shape.
+        let mut flushed = 0usize;
+        let mut short = Count { short: 1, extra: 0 };
+        let err = fill_f32_chunked(&mut short, 4, vec![0.0f32; 4], |buf, len| {
+            flushed += len;
+            Ok(buf)
+        })
+        .unwrap_err();
+        assert!(matches!(err, OjasError::Shape { .. }), "{err:?}");
+        assert_eq!(flushed, 0);
     }
 }

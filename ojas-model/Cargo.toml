@@ -12,6 +12,7 @@ ojas-core = { path = "../ojas-core" }
 ojas-cpu = { path = "../ojas-cpu" }
 ojas-autograd = { path = "../ojas-autograd" }
 ojas-io = { path = "../ojas-io" }
+ojas-mmap = { path = "../ojas-mmap" }
 ojas-data = { path = "../ojas-data" }
 # Free disk space before a checkpoint save (`statfs`/`statvfs`).
 ojas-device = { path = "../ojas-device" }

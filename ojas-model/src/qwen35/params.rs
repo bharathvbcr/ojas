@@ -773,6 +773,27 @@ fn stored_float(file: &SafeTensors<'_>, name: &str) -> Result<StDtype, OjasError
     }
 }
 
+/// Destination that accepts bulk slices of decoded elements (`Vec<T>` for
+/// `load_runs`, `ojas_core::Sink<T>` for `place_runs`).
+trait BulkSink<T: Copy> {
+    fn push_slice(&mut self, values: &[T]);
+}
+
+impl<T: Copy> BulkSink<T> for Vec<T> {
+    fn push_slice(&mut self, values: &[T]) {
+        self.extend_from_slice(values);
+    }
+}
+
+impl<T: Copy> BulkSink<T> for ojas_core::Sink<'_, T> {
+    fn push_slice(&mut self, values: &[T]) {
+        self.extend_from_slice(values);
+    }
+}
+
+/// Elements decoded per stack buffer pass in the bulk memory-backed decoder.
+const DECODE_STACK_ELEMS: usize = 1024;
+
 /// `runs` of `name` decoded to f32 and appended to `out`: f32 as stored,
 /// bf16 and f16 widened exactly.
 fn decode_runs_f32(
@@ -780,16 +801,22 @@ fn decode_runs_f32(
     name: &str,
     stored: StDtype,
     runs: &[Run],
-    out: &mut impl Extend<f32>,
+    out: &mut impl BulkSink<f32>,
 ) -> Result<(), OjasError> {
+    if let Some(raw) = file
+        .tensor_bytes(name)
+        .map_err(|e| refuse(LOAD_OP, format!("{name}: {e}")))?
+    {
+        return decode_runs_f32_slice(name, raw, stored, runs, out);
+    }
     match stored {
-        StDtype::F32 => decode_runs(file, name, 4, runs, out, |b| {
+        StDtype::F32 => decode_runs_file(file, name, 4, runs, out, |b| {
             f32::from_le_bytes([b[0], b[1], b[2], b[3]])
         }),
-        StDtype::BF16 => decode_runs(file, name, 2, runs, out, |b| {
+        StDtype::BF16 => decode_runs_file(file, name, 2, runs, out, |b| {
             bf16_to_f32(u16::from_le_bytes([b[0], b[1]]))
         }),
-        _ => decode_runs(file, name, 2, runs, out, |b| {
+        _ => decode_runs_file(file, name, 2, runs, out, |b| {
             f16_to_f32(u16::from_le_bytes([b[0], b[1]]))
         }),
     }
@@ -802,31 +829,162 @@ fn decode_runs_bf16(
     name: &str,
     stored: StDtype,
     runs: &[Run],
-    out: &mut impl Extend<u16>,
+    out: &mut impl BulkSink<u16>,
 ) -> Result<(), OjasError> {
+    if let Some(raw) = file
+        .tensor_bytes(name)
+        .map_err(|e| refuse(LOAD_OP, format!("{name}: {e}")))?
+    {
+        return decode_runs_bf16_slice(name, raw, stored, runs, out);
+    }
     match stored {
-        StDtype::F32 => decode_runs(file, name, 4, runs, out, |b| {
+        StDtype::F32 => decode_runs_file(file, name, 4, runs, out, |b| {
             f32_to_bf16(f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
         }),
-        StDtype::BF16 => decode_runs(file, name, 2, runs, out, |b| {
+        StDtype::BF16 => decode_runs_file(file, name, 2, runs, out, |b| {
             u16::from_le_bytes([b[0], b[1]])
         }),
-        _ => decode_runs(file, name, 2, runs, out, |b| {
+        _ => decode_runs_file(file, name, 2, runs, out, |b| {
             f32_to_bf16(f16_to_f32(u16::from_le_bytes([b[0], b[1]])))
         }),
     }
 }
 
-/// The decode loop behind [`load_runs`]: `runs` of `name`, stored `width`
-/// bytes per element, read `READ_CHUNK_BYTES` at a time and appended to
-/// `out` in order, one `decode` per element. The destination is any
-/// [`Extend`], so the same loop can fill other storage than a host vector.
-fn decode_runs<T>(
+fn run_byte_slice<'a>(
+    name: &str,
+    raw: &'a [u8],
+    first: usize,
+    len: usize,
+    width: usize,
+) -> Result<&'a [u8], OjasError> {
+    let start = first
+        .checked_mul(width)
+        .ok_or_else(|| refuse(LOAD_OP, format!("{name}: run start overflows")))?;
+    let bytes = len
+        .checked_mul(width)
+        .ok_or_else(|| refuse(LOAD_OP, format!("{name}: run length overflows")))?;
+    let stop = start
+        .checked_add(bytes)
+        .ok_or_else(|| refuse(LOAD_OP, format!("{name}: run end overflows")))?;
+    raw.get(start..stop).ok_or_else(|| {
+        refuse(
+            LOAD_OP,
+            format!("{name}: run [{start}, {stop}) out of range"),
+        )
+    })
+}
+
+/// Bulk memory-backed decode to `f32` directly from a contiguous tensor slice
+/// (mapped or in-memory), with zero syscalls and auto-vectorizable chunked
+/// loops.
+fn decode_runs_f32_slice(
+    name: &str,
+    raw: &[u8],
+    stored: StDtype,
+    runs: &[Run],
+    out: &mut impl BulkSink<f32>,
+) -> Result<(), OjasError> {
+    let mut buf = [0.0f32; DECODE_STACK_ELEMS];
+    match stored {
+        StDtype::F32 => {
+            for &(first, len) in runs {
+                let slice = run_byte_slice(name, raw, first, len, 4)?;
+                for chunk in slice.chunks(DECODE_STACK_ELEMS * 4) {
+                    let words = chunk.as_chunks::<4>().0;
+                    for (dst, &src) in buf[..words.len()].iter_mut().zip(words) {
+                        *dst = f32::from_le_bytes(src);
+                    }
+                    out.push_slice(&buf[..words.len()]);
+                }
+            }
+        }
+        StDtype::BF16 => {
+            for &(first, len) in runs {
+                let slice = run_byte_slice(name, raw, first, len, 2)?;
+                for chunk in slice.chunks(DECODE_STACK_ELEMS * 2) {
+                    let words = chunk.as_chunks::<2>().0;
+                    for (dst, &src) in buf[..words.len()].iter_mut().zip(words) {
+                        *dst = bf16_to_f32(u16::from_le_bytes(src));
+                    }
+                    out.push_slice(&buf[..words.len()]);
+                }
+            }
+        }
+        _ => {
+            for &(first, len) in runs {
+                let slice = run_byte_slice(name, raw, first, len, 2)?;
+                for chunk in slice.chunks(DECODE_STACK_ELEMS * 2) {
+                    let words = chunk.as_chunks::<2>().0;
+                    for (dst, &src) in buf[..words.len()].iter_mut().zip(words) {
+                        *dst = f16_to_f32(u16::from_le_bytes(src));
+                    }
+                    out.push_slice(&buf[..words.len()]);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Bulk memory-backed decode to `bf16` bits (`u16`) directly from a contiguous
+/// tensor slice (mapped or in-memory), with zero syscalls.
+fn decode_runs_bf16_slice(
+    name: &str,
+    raw: &[u8],
+    stored: StDtype,
+    runs: &[Run],
+    out: &mut impl BulkSink<u16>,
+) -> Result<(), OjasError> {
+    let mut buf = [0u16; DECODE_STACK_ELEMS];
+    match stored {
+        StDtype::BF16 => {
+            for &(first, len) in runs {
+                let slice = run_byte_slice(name, raw, first, len, 2)?;
+                for chunk in slice.chunks(DECODE_STACK_ELEMS * 2) {
+                    let words = chunk.as_chunks::<2>().0;
+                    for (dst, &src) in buf[..words.len()].iter_mut().zip(words) {
+                        *dst = u16::from_le_bytes(src);
+                    }
+                    out.push_slice(&buf[..words.len()]);
+                }
+            }
+        }
+        StDtype::F32 => {
+            for &(first, len) in runs {
+                let slice = run_byte_slice(name, raw, first, len, 4)?;
+                for chunk in slice.chunks(DECODE_STACK_ELEMS * 4) {
+                    let words = chunk.as_chunks::<4>().0;
+                    for (dst, &src) in buf[..words.len()].iter_mut().zip(words) {
+                        *dst = f32_to_bf16(f32::from_le_bytes(src));
+                    }
+                    out.push_slice(&buf[..words.len()]);
+                }
+            }
+        }
+        _ => {
+            for &(first, len) in runs {
+                let slice = run_byte_slice(name, raw, first, len, 2)?;
+                for chunk in slice.chunks(DECODE_STACK_ELEMS * 2) {
+                    let words = chunk.as_chunks::<2>().0;
+                    for (dst, &src) in buf[..words.len()].iter_mut().zip(words) {
+                        *dst = f32_to_bf16(f16_to_f32(u16::from_le_bytes(src)));
+                    }
+                    out.push_slice(&buf[..words.len()]);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Positioned-file decode loop behind [`load_runs`] when the `SafeTensors`
+/// reader is backed by `Source::File` (non-mapped).
+fn decode_runs_file<T: Copy + Default>(
     file: &SafeTensors<'_>,
     name: &str,
     width: usize,
     runs: &[Run],
-    out: &mut impl Extend<T>,
+    out: &mut impl BulkSink<T>,
     decode: impl Fn(&[u8]) -> T,
 ) -> Result<(), OjasError> {
     // The decode buffer is on the heap, sized to the tensor when it is
@@ -848,6 +1006,7 @@ fn decode_runs<T>(
         })?;
     chunk.resize(chunk_len, 0u8);
     let per_chunk = chunk_len / width;
+    let mut decoded = [T::default(); DECODE_STACK_ELEMS];
     for &(first, len) in runs {
         let mut done = 0usize;
         while done < len {
@@ -860,7 +1019,14 @@ fn decode_runs<T>(
                 .ok_or_else(|| refuse(LOAD_OP, format!("{name}: offset exceeds u64")))?;
             file.read_into(name, offset, bytes)
                 .map_err(|e| refuse(LOAD_OP, format!("{name}: {e}")))?;
-            out.extend(bytes.chunks_exact(width).map(&decode));
+            for piece in bytes.chunks(DECODE_STACK_ELEMS * width) {
+                let mut count = 0usize;
+                for elem in piece.chunks_exact(width) {
+                    decoded[count] = decode(elem);
+                    count += 1;
+                }
+                out.push_slice(&decoded[..count]);
+            }
             done += n;
         }
     }
@@ -1175,18 +1341,76 @@ fn load_tower<W, E: From<OjasError>>(
     })
 }
 
+/// How a pinned single-file base checkpoint is read after its SHA-256 is
+/// verified by [`verify_base_file`].
+///
+/// There is no silent runtime fallback: requesting [`BaseReadMode::Mmap`] on a
+/// non-mappable file returns [`AdapterError::Unreadable`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum BaseReadMode {
+    /// Map the verified file descriptor read-only ([`ojas_mmap::MappedFile`])
+    /// with `MADV_SEQUENTIAL` and verify `FileStamp` before and after loading.
+    /// Eliminates per-chunk `pread` and `fstat` syscalls during tensor decode.
+    /// Limited to immutable read-only base checkpoints (see `ojas-mmap` for the
+    /// residual `SIGBUS` hazard if an external process truncates the file).
+    #[default]
+    Mmap,
+    /// Read through positioned `pread` calls (`SafeTensors::from_file`) with
+    /// per-chunk `FileStamp` checks. Use on restricted environments or
+    /// non-mappable filesystems.
+    File,
+}
+
+fn open_pinned_safetensors(
+    file: std::fs::File,
+    file_name: &str,
+    mode: BaseReadMode,
+) -> Result<(SafeTensors<'static>, Option<ojas_mmap::MappedFile>), AdapterError> {
+    match mode {
+        BaseReadMode::Mmap => {
+            let mapped =
+                ojas_mmap::MappedFile::from_file(file).map_err(|e| AdapterError::Unreadable {
+                    file: file_name.to_string(),
+                    detail: e.detail().to_string(),
+                })?;
+            let st = SafeTensors::from_bytes_backed(mapped.clone()).map_err(|e| {
+                AdapterError::Unreadable {
+                    file: file_name.to_string(),
+                    detail: e.detail().to_string(),
+                }
+            })?;
+            Ok((st, Some(mapped)))
+        }
+        BaseReadMode::File => {
+            let st = SafeTensors::from_file(file).map_err(|e| AdapterError::Unreadable {
+                file: file_name.to_string(),
+                detail: e.detail().to_string(),
+            })?;
+            Ok((st, None))
+        }
+    }
+}
+
+fn verify_mapped_unchanged(
+    mapped: Option<&ojas_mmap::MappedFile>,
+    file_name: &str,
+) -> Result<(), AdapterError> {
+    if let Some(m) = mapped {
+        m.verify_unchanged().map_err(|e| AdapterError::Unreadable {
+            file: file_name.to_string(),
+            detail: e.detail().to_string(),
+        })?;
+    }
+    Ok(())
+}
+
 /// [`load_hf`] of the single-file base at `path`, only if that file is
 /// `expected` ([`verify_base_file`]: the file's name and sha256, a sharded
 /// name refused, one-of-one allowed). The opt-in pin of a LoRA run's frozen
 /// base: `expected` is the [`BaseIdentity`] the adapter checkpoint records.
 ///
-/// A mismatch is refused before any tensor is allocated and before the
-/// budget is charged or even checked. The cost is one extra read of the whole
-/// file, in bounded chunks, before the load's own reads: about 4.5 GB at 2B,
-/// on the order of 10 to 20 s at the bench's SHA-256 throughput (inferred).
-/// The hashed handle is the one parsed, so the bytes loaded are the bytes
-/// hashed. The quantizer record is checked for shape only: the file holds no
-/// record to compare it with.
+/// Uses [`BaseReadMode::Mmap`] by default; call [`load_hf_pinned_with_mode`]
+/// to select [`BaseReadMode::File`] explicitly.
 ///
 /// Errors are [`AdapterError`]: [`AdapterError::BaseFileMismatch`],
 /// [`AdapterError::BaseMismatch`], [`AdapterError::ShardedBase`],
@@ -1201,19 +1425,43 @@ pub fn load_hf_pinned(
     table: DType,
     budget: &Budget,
 ) -> Result<Qwen35Params<Tensor>, AdapterError> {
+    load_hf_pinned_with_mode(
+        spec,
+        path,
+        expected,
+        prefix,
+        linears,
+        table,
+        budget,
+        BaseReadMode::Mmap,
+    )
+}
+
+/// [`load_hf_pinned`] with an explicit [`BaseReadMode`] toggle (`Mmap` or
+/// `File`). Never silently falls back if `Mmap` fails.
+#[allow(clippy::too_many_arguments)]
+pub fn load_hf_pinned_with_mode(
+    spec: &Qwen35Spec,
+    path: &Path,
+    expected: &BaseIdentity,
+    prefix: &str,
+    linears: DType,
+    table: DType,
+    budget: &Budget,
+    mode: BaseReadMode,
+) -> Result<Qwen35Params<Tensor>, AdapterError> {
     let file = verify_base_file(path, expected)?;
-    let st = SafeTensors::from_file(file).map_err(|e| AdapterError::Unreadable {
-        file: expected.file_name.clone(),
-        detail: e.detail().to_string(),
-    })?;
-    Ok(load_hf(spec, &st, prefix, linears, table, budget)?)
+    let (st, mapped) = open_pinned_safetensors(file, &expected.file_name, mode)?;
+    let params = load_hf(spec, &st, prefix, linears, table, budget)?;
+    verify_mapped_unchanged(mapped.as_ref(), &expected.file_name)?;
+    Ok(params)
 }
 
 /// [`load_hf_pinned`] straight onto `backend` ([`place_hf`]): the same pin,
 /// checked the same way before anything is allocated or charged, then every
 /// tensor decoded into the backend's own memory, charged to its budget, with
-/// no host tower. Errors as for [`load_hf_pinned`], [`AdapterError::Core`]
-/// from [`place_hf`].
+/// no host tower. Uses [`BaseReadMode::Mmap`] by default; call
+/// [`place_hf_pinned_with_mode`] to select [`BaseReadMode::File`] explicitly.
 pub fn place_hf_pinned<B: BackendCore + ?Sized>(
     backend: &B,
     spec: &Qwen35Spec,
@@ -1223,19 +1471,36 @@ pub fn place_hf_pinned<B: BackendCore + ?Sized>(
     linears: DType,
     table: DType,
 ) -> Result<Qwen35Params<Tensor>, AdapterError> {
-    let file = verify_base_file(path, expected)?;
-    let st = SafeTensors::from_file(file).map_err(|e| AdapterError::Unreadable {
-        file: expected.file_name.clone(),
-        detail: e.detail().to_string(),
-    })?;
-    Ok(place_hf(
+    place_hf_pinned_with_mode(
         backend,
         spec,
-        &Arc::new(st),
+        path,
+        expected,
         prefix,
         linears,
         table,
-    )?)
+        BaseReadMode::Mmap,
+    )
+}
+
+/// [`place_hf_pinned`] with an explicit [`BaseReadMode`] toggle (`Mmap` or
+/// `File`). Never silently falls back if `Mmap` fails.
+#[allow(clippy::too_many_arguments)]
+pub fn place_hf_pinned_with_mode<B: BackendCore + ?Sized>(
+    backend: &B,
+    spec: &Qwen35Spec,
+    path: &Path,
+    expected: &BaseIdentity,
+    prefix: &str,
+    linears: DType,
+    table: DType,
+    mode: BaseReadMode,
+) -> Result<Qwen35Params<Tensor>, AdapterError> {
+    let file = verify_base_file(path, expected)?;
+    let (st, mapped) = open_pinned_safetensors(file, &expected.file_name, mode)?;
+    let params = place_hf(backend, spec, &Arc::new(st), prefix, linears, table)?;
+    verify_mapped_unchanged(mapped.as_ref(), &expected.file_name)?;
+    Ok(params)
 }
 
 /// A resident packed q8 base: the single-file MLX affine q8 checkpoint at `path`, only if it is
@@ -1279,10 +1544,7 @@ pub fn load_hf_q8_pinned<B: Backend + ?Sized>(
     backend: &B,
 ) -> Result<Qwen35Params<Tensor, FrozenWeight<Tensor>>, AdapterError> {
     let file = verify_base_file(path, expected)?;
-    let st = SafeTensors::from_file(file).map_err(|e| AdapterError::Unreadable {
-        file: expected.file_name.clone(),
-        detail: e.detail().to_string(),
-    })?;
+    let (st, mapped) = open_pinned_safetensors(file, &expected.file_name, BaseReadMode::Mmap)?;
     check_storages(linears, table)?;
     let record = match &expected.quantizer {
         Some(q) if q.storage == QuantStorage::ResidentPacked => q,
@@ -1335,7 +1597,7 @@ pub fn load_hf_q8_pinned<B: Backend + ?Sized>(
     let read = |name: &str, storage: DType, shape: &[usize], runs: &[Run]| {
         load_runs(&st, name, storage, shape, runs, budget)
     };
-    load_tower(
+    let params = load_tower(
         spec,
         &st,
         prefix,
@@ -1345,7 +1607,9 @@ pub fn load_hf_q8_pinned<B: Backend + ?Sized>(
         true,
         &read,
         &mut |r| packed.read(r).map(|q| FrozenWeight::Quant(Box::new(q))),
-    )
+    )?;
+    verify_mapped_unchanged(mapped.as_ref(), &expected.file_name)?;
+    Ok(params)
 }
 
 /// D8: a tensor the tower holds dense that the file stores quantised. A `<stem>.scales` or

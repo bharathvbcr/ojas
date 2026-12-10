@@ -140,3 +140,73 @@ fn on_metal_each_tensor_is_sourced_into_its_buffer_bit_for_bit() {
         assert_same(&what, &got, &want, |t| m.download(t).unwrap());
     }
 }
+
+#[test]
+fn place_hf_pinned_mmap_and_file_modes_are_bit_identical() {
+    use ojas_model::qwen35::adapters::BaseIdentity;
+    use ojas_model::qwen35::{place_hf_pinned, place_hf_pinned_with_mode, BaseReadMode};
+
+    let path = dir().join("model.safetensors");
+    let sha = ojas_io::sha256::file_sha256_hex(&path).unwrap();
+    let id = BaseIdentity {
+        file_name: "model.safetensors".to_string(),
+        sha256: sha,
+        quantizer: None,
+    };
+
+    for (linears, table) in STORAGES {
+        let what = format!("pinned linears {linears:?}, table {table:?}");
+        let (want, tower) = reference(linears, table);
+
+        let budget_mmap = Budget::new(1 << 30);
+        let cpu_mmap = CpuBackend::new(budget_mmap.clone());
+        let got_mmap =
+            place_hf_pinned(&cpu_mmap, &spec(), &path, &id, PREFIX, linears, table).unwrap();
+        assert_same(&format!("{what} (mmap)"), &got_mmap, &want, |t| t.clone());
+        assert_eq!(budget_mmap.peak_bytes(), tower, "{what} (mmap peak)");
+
+        let budget_file = Budget::new(1 << 30);
+        let cpu_file = CpuBackend::new(budget_file.clone());
+        let got_file = place_hf_pinned_with_mode(
+            &cpu_file,
+            &spec(),
+            &path,
+            &id,
+            PREFIX,
+            linears,
+            table,
+            BaseReadMode::File,
+        )
+        .unwrap();
+        assert_same(&format!("{what} (file)"), &got_file, &want, |t| t.clone());
+        assert_eq!(budget_file.peak_bytes(), tower, "{what} (file peak)");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn place_hf_pinned_mmap_refuses_non_mappable_file_without_fallback() {
+    use ojas_model::qwen35::adapters::{AdapterError, BaseIdentity};
+    use ojas_model::qwen35::{place_hf_pinned_with_mode, BaseReadMode};
+
+    // `/dev/null` is a character device (non-regular, non-mappable).
+    let dev_null = std::path::Path::new("/dev/null");
+    let id = BaseIdentity {
+        file_name: "null".to_string(),
+        sha256: ojas_io::sha256::sha256_hex(b""),
+        quantizer: None,
+    };
+    let cpu = CpuBackend::new(Budget::new(1 << 20));
+    let err = place_hf_pinned_with_mode(
+        &cpu,
+        &spec(),
+        dev_null,
+        &id,
+        PREFIX,
+        DType::F32,
+        DType::F32,
+        BaseReadMode::Mmap,
+    )
+    .unwrap_err();
+    assert!(matches!(err, AdapterError::Unreadable { .. }), "{err:?}");
+}

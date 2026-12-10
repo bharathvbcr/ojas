@@ -314,7 +314,6 @@ impl FileStamp {
     }
 }
 
-#[derive(Debug)]
 enum Source<'a> {
     File {
         file: File,
@@ -330,6 +329,42 @@ enum Source<'a> {
     /// [`SafeTensors::from_bytes`] for a checkpoint built on the host, which
     /// has no file to borrow from and no caller buffer to outlive.
     Owned { data: Vec<u8>, data_start: u64 },
+    /// The whole serialization, header included, backed by an owned byte-slice
+    /// container (such as a read-only `ojas_mmap::MappedFile`). Used by
+    /// [`SafeTensors::from_bytes_backed`] so `SafeTensors` stays
+    /// `#![forbid(unsafe_code)]` while serving reads directly from memory.
+    Backed {
+        data: Box<dyn AsRef<[u8]> + Send + Sync>,
+        data_start: u64,
+    },
+}
+
+impl std::fmt::Debug for Source<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Source::File {
+                file,
+                data_start,
+                stamp,
+            } => f
+                .debug_struct("File")
+                .field("file", file)
+                .field("data_start", data_start)
+                .field("stamp", stamp)
+                .finish(),
+            Source::Memory { data } => f.debug_struct("Memory").field("len", &data.len()).finish(),
+            Source::Owned { data, data_start } => f
+                .debug_struct("Owned")
+                .field("len", &data.len())
+                .field("data_start", data_start)
+                .finish(),
+            Source::Backed { data, data_start } => f
+                .debug_struct("Backed")
+                .field("len", &(**data).as_ref().len())
+                .field("data_start", data_start)
+                .finish(),
+        }
+    }
 }
 
 /// A validated safetensors header, plus a handle for positioned data reads.
@@ -402,6 +437,44 @@ impl<'a> SafeTensors<'a> {
     /// Parse `bytes`, naming the caller's label in errors or logging if applicable.
     pub fn from_bytes_named(what: &str, bytes: Vec<u8>) -> Result<SafeTensors<'static>, IoError> {
         Self::from_bytes(bytes).map_err(|e| IoError::wrap(format!("{what}: {}", e.detail()), e))
+    }
+
+    /// Validate a whole serialization backed by an owned `AsRef<[u8]>` container
+    /// (for example, a read-only `ojas_mmap::MappedFile`).
+    ///
+    /// Tensor reads are served directly from memory slices without per-chunk
+    /// `pread` or `fstat` syscalls, while keeping `ojas-io`
+    /// `#![forbid(unsafe_code)]`.
+    pub fn from_bytes_backed<B>(backing: B) -> Result<SafeTensors<'static>, IoError>
+    where
+        B: AsRef<[u8]> + Send + Sync + 'static,
+    {
+        Self::from_bytes_backed_with_limit(backing, None)
+    }
+
+    /// [`Self::from_bytes_backed`] under the payload budget
+    /// [`Self::open_with_limit`] describes.
+    pub fn from_bytes_backed_with_limit<B>(
+        backing: B,
+        limit: Option<u64>,
+    ) -> Result<SafeTensors<'static>, IoError>
+    where
+        B: AsRef<[u8]> + Send + Sync + 'static,
+    {
+        let bytes = backing.as_ref();
+        let total = bytes.len() as u64;
+        let (header, data_start, data_len) = split_header(bytes, total)?;
+        let (tensors, metadata) = parse_header(&header, data_len)?;
+        check_payload_budget("declared tensor bytes", data_len, limit)?;
+        Ok(SafeTensors {
+            source: Source::Backed {
+                data: Box::new(backing),
+                data_start,
+            },
+            limit,
+            tensors,
+            metadata,
+        })
     }
 
     /// Open `path` and validate its header. Tensor bytes stay on disk.
@@ -522,6 +595,61 @@ impl<'a> SafeTensors<'a> {
         declared_bytes_of(&self.tensors)
     }
 
+    /// Direct contiguous byte slice for tensor `name` when this reader is
+    /// memory-backed (`parse`, `from_bytes`, or `from_bytes_backed`).
+    ///
+    /// Returns `Ok(None)` when backed by a `File` (which requires positioned
+    /// `pread` calls through [`Self::read_into`]).
+    pub fn tensor_bytes(&self, name: &str) -> Result<Option<&[u8]>, IoError> {
+        let info = self.info(name)?;
+        let span = info.end - info.begin;
+        let len = usize::try_from(span)
+            .map_err(|_| IoError::new(format!("{name}: tensor too large for this host")))?;
+        match &self.source {
+            Source::Memory { data } => {
+                let start = usize::try_from(info.begin)
+                    .map_err(|_| IoError::new(format!("{name}: offset exceeds usize")))?;
+                let stop = start
+                    .checked_add(len)
+                    .ok_or_else(|| IoError::new(format!("{name}: read end overflows")))?;
+                let slice = data
+                    .get(start..stop)
+                    .ok_or_else(|| IoError::new(format!("{name}: truncated tensor data")))?;
+                Ok(Some(slice))
+            }
+            Source::Owned { data, data_start } => {
+                let abs = data_start
+                    .checked_add(info.begin)
+                    .ok_or_else(|| IoError::new(format!("{name}: data offset overflows")))?;
+                let start = usize::try_from(abs)
+                    .map_err(|_| IoError::new(format!("{name}: offset exceeds usize")))?;
+                let stop = start
+                    .checked_add(len)
+                    .ok_or_else(|| IoError::new(format!("{name}: read end overflows")))?;
+                let slice = data
+                    .get(start..stop)
+                    .ok_or_else(|| IoError::new(format!("{name}: truncated tensor data")))?;
+                Ok(Some(slice))
+            }
+            Source::Backed { data, data_start } => {
+                let abs = data_start
+                    .checked_add(info.begin)
+                    .ok_or_else(|| IoError::new(format!("{name}: data offset overflows")))?;
+                let start = usize::try_from(abs)
+                    .map_err(|_| IoError::new(format!("{name}: offset exceeds usize")))?;
+                let stop = start
+                    .checked_add(len)
+                    .ok_or_else(|| IoError::new(format!("{name}: read end overflows")))?;
+                let slice = (**data)
+                    .as_ref()
+                    .get(start..stop)
+                    .ok_or_else(|| IoError::new(format!("{name}: truncated tensor data")))?;
+                Ok(Some(slice))
+            }
+            Source::File { .. } => Ok(None),
+        }
+    }
+
     /// Copy `dst.len()` bytes of tensor `name`, starting `offset` bytes into
     /// that tensor. The read is positioned: the rest of the file is not loaded.
     /// `offset` past the tensor, or a range that would run past it, is an error.
@@ -568,6 +696,22 @@ impl<'a> SafeTensors<'a> {
                     .checked_add(dst.len())
                     .ok_or_else(|| IoError::new(format!("{name}: read end overflows")))?;
                 let src = data
+                    .get(start..stop)
+                    .ok_or_else(|| IoError::new(format!("{name}: truncated tensor data")))?;
+                dst.copy_from_slice(src);
+                Ok(())
+            }
+            Source::Backed { data, data_start } => {
+                let abs = data_start
+                    .checked_add(at)
+                    .ok_or_else(|| IoError::new(format!("{name}: data offset overflows")))?;
+                let start = usize::try_from(abs)
+                    .map_err(|_| IoError::new(format!("{name}: offset exceeds usize")))?;
+                let stop = start
+                    .checked_add(dst.len())
+                    .ok_or_else(|| IoError::new(format!("{name}: read end overflows")))?;
+                let src = (**data)
+                    .as_ref()
                     .get(start..stop)
                     .ok_or_else(|| IoError::new(format!("{name}: truncated tensor data")))?;
                 dst.copy_from_slice(src);
@@ -715,6 +859,10 @@ impl<'a> SafeTensors<'a> {
         values
             .try_reserve_exact(count)
             .map_err(|_| IoError::new(format!("{name}: allocation of {count} elements refused")))?;
+        if let Some(raw) = self.tensor_bytes(name)? {
+            values.extend(raw.chunks_exact(width).map(&decode));
+            return Ok((info.shape.clone(), values));
+        }
         // One bounded chunk at a time into the reserved output: the peak is
         // the output plus `READ_CHUNK_BYTES`, never a second tensor-sized copy.
         // On the heap and sized to the tensor: a worker thread's stack may be
@@ -3075,5 +3223,60 @@ mod tests {
             let err = SafeTensors::parse(&frame(root.as_bytes(), &[])).unwrap_err();
             assert!(err.detail().contains("not a JSON object"), "{root}: {err}");
         }
+    }
+
+    #[test]
+    fn from_bytes_backed_serves_memory_slices_and_respects_limit() {
+        struct OwnedBacking(Vec<u8>);
+        impl AsRef<[u8]> for OwnedBacking {
+            fn as_ref(&self) -> &[u8] {
+                &self.0
+            }
+        }
+
+        let f32_vals = [1.5f32, -2.25, 0.0, 42.0];
+        let bf16_vals = [0x3f80u16, 0x4000, 0xbf80];
+        let f32_bytes: Vec<u8> = f32_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let bf16_bytes: Vec<u8> = bf16_vals.iter().flat_map(|v| v.to_le_bytes()).collect();
+        let raw = encode_safetensors(
+            &[
+                TensorOut {
+                    name: "w",
+                    dtype: StDtype::F32,
+                    shape: &[2, 2],
+                    data: &f32_bytes,
+                },
+                TensorOut {
+                    name: "b",
+                    dtype: StDtype::BF16,
+                    shape: &[3],
+                    data: &bf16_bytes,
+                },
+            ],
+            &[("k", "v")],
+        )
+        .unwrap();
+
+        let st = SafeTensors::from_bytes_backed(OwnedBacking(raw.clone())).unwrap();
+        assert_eq!(st.metadata().get("k").map(String::as_str), Some("v"));
+        assert_eq!(st.tensor_bytes("w").unwrap(), Some(f32_bytes.as_slice()));
+        assert_eq!(st.tensor_bytes("b").unwrap(), Some(bf16_bytes.as_slice()));
+        assert_eq!(st.read_f32("w").unwrap().1, f32_vals);
+        assert_eq!(st.read_bf16_bits("b").unwrap().1, bf16_vals);
+
+        let mut slice = [0u8; 8];
+        st.read_into("w", 4, &mut slice).unwrap();
+        assert_eq!(slice, f32_bytes[4..12]);
+
+        // Payload limit is enforced on open.
+        let err = SafeTensors::from_bytes_backed_with_limit(OwnedBacking(raw.clone()), Some(10))
+            .unwrap_err();
+        assert!(err.detail().contains("budget exceeded"), "{err}");
+
+        // File-backed reader returns None for tensor_bytes.
+        let file = tmp("backed-vs-file");
+        std::fs::write(&file.0, &raw).unwrap();
+        let opened = SafeTensors::open(&file.0).unwrap();
+        assert_eq!(opened.tensor_bytes("w").unwrap(), None);
     }
 }
