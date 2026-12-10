@@ -319,6 +319,16 @@ impl Default for ConsumedPrefix {
     }
 }
 
+/// One part streamed into [`ConsumedPrefix::fold_stream`] without temporary
+/// heap allocations.
+#[derive(Debug, Clone, Copy)]
+pub enum FoldPart<'a> {
+    /// Raw byte slice.
+    Bytes(&'a [u8]),
+    /// `u32` slice hashed as little-endian bytes (`len * 4` bytes).
+    U32Le(&'a [u32]),
+}
+
 impl ConsumedPrefix {
     /// An empty prefix, seeded with the domain string.
     pub fn new() -> Self {
@@ -344,12 +354,41 @@ impl ConsumedPrefix {
 
     /// `ConsumedPrefix.fold(*parts)`: every part length-prefixed, the count first.
     pub fn fold(&mut self, parts: &[&[u8]]) {
-        let mut head = vec![0u8];
-        head.extend_from_slice(&(parts.len() as u32).to_be_bytes());
+        let mut head = [0u8; 5];
+        head[1..5].copy_from_slice(&(parts.len() as u32).to_be_bytes());
         self.hasher.update(&head);
         for p in parts {
             self.hasher.update(&(p.len() as u64).to_be_bytes());
             self.hasher.update(p);
+        }
+        self.n += 1;
+    }
+
+    /// Streaming equivalent of [`Self::fold`] that hashes `u32` slices as
+    /// little-endian bytes directly into `Sha256` using a fixed stack buffer
+    /// without allocating temporary byte vectors.
+    pub fn fold_stream(&mut self, parts: &[FoldPart<'_>]) {
+        let mut head = [0u8; 5];
+        head[1..5].copy_from_slice(&(parts.len() as u32).to_be_bytes());
+        self.hasher.update(&head);
+        let mut buf = [0u8; 256];
+        for part in parts {
+            match *part {
+                FoldPart::Bytes(p) => {
+                    self.hasher.update(&(p.len() as u64).to_be_bytes());
+                    self.hasher.update(p);
+                }
+                FoldPart::U32Le(words) => {
+                    let byte_len = (words.len() as u64) * 4;
+                    self.hasher.update(&byte_len.to_be_bytes());
+                    for chunk in words.chunks(buf.len() / 4) {
+                        for (i, &w) in chunk.iter().enumerate() {
+                            buf[i * 4..(i + 1) * 4].copy_from_slice(&w.to_le_bytes());
+                        }
+                        self.hasher.update(&buf[..chunk.len() * 4]);
+                    }
+                }
+            }
         }
         self.n += 1;
     }

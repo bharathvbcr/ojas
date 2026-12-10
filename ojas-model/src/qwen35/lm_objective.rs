@@ -5,4 +5,4 @@
 //! own frozen-entry tests drive them); this module is where the model crate names them, so a caller
 //! of the tower reads one path.
 
-pub use ojas_train::lappi::lm::{NextToken, WindowBatch};
+pub use ojas_train::lappi::lm::{BatchedNextToken, BatchedWindowBatch, NextToken, WindowBatch};

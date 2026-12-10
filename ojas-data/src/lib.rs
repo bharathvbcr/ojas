@@ -37,8 +37,8 @@ pub use image::{
 };
 pub use rng::CounterRng;
 pub use sampler::{
-    Batch, BatchSampler, SamplerConfig, SamplerRngState, RNG_GENERATOR_FEISTEL4_SPLITMIX64,
-    RNG_STATE_BYTES, RNG_STATE_VERSION,
+    Batch, BatchSampler, PrefetchSampler, PrefetchedBatch, SamplerConfig, SamplerRngState,
+    RNG_GENERATOR_FEISTEL4_SPLITMIX64, RNG_STATE_BYTES, RNG_STATE_VERSION,
 };
 pub use tokens::{
     BinLayout, TokenBin, TokenWidth, FINEWEB_HEADER_BYTES, FINEWEB_MAGIC, FINEWEB_U32_MAGIC,

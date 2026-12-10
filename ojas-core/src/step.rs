@@ -312,6 +312,29 @@ pub trait StepProvider {
         external: Option<&mut HiddenGrad<'_>>,
     ) -> Result<f64, StepError>;
 
+    /// Forward and backward a batch of equal-length sequences on one tape into the bank.
+    ///
+    /// Returns the total unscaled sum of row cross-entropies across all sequences in `jobs`.
+    /// Refuses an empty slice, heterogeneous sequence lengths, heterogeneous row scales among
+    /// sequences with scored rows, or any job with non-empty `hidden_at` (callers needing
+    /// `hidden_at` hooks must invoke [`StepProvider::accumulate`] explicitly).
+    ///
+    /// The default implementation validates these preconditions and delegates sequentially to
+    /// [`StepProvider::accumulate`].
+    fn accumulate_batch(
+        &mut self,
+        jobs: &[SequenceJob<'_>],
+        mode: BankMode,
+    ) -> Result<f64, StepError> {
+        validate_batch_jobs(jobs, self.vocab_size())?;
+        let mut total = 0.0f64;
+        for (i, job) in jobs.iter().enumerate() {
+            let m = if i == 0 { mode } else { BankMode::Add };
+            total += self.accumulate(job, m, None)?;
+        }
+        Ok(total)
+    }
+
     /// Sum of squares of every gradient in the bank.
     fn grad_sq_norm(&mut self) -> Result<f64, StepError>;
 
@@ -402,6 +425,51 @@ pub fn check_per_entry(n: usize, lr_scale: &[f64], weight_decay: &[f64]) -> Resu
         return Err(StepError::Contract(format!(
             "entry {i}: weight decay {w} must be finite and >= 0"
         )));
+    }
+    Ok(())
+}
+
+/// Validate a slice of [`SequenceJob`]s for [`StepProvider::accumulate_batch`].
+///
+/// Refuses an empty slice, any invalid job, heterogeneous sequence lengths, any job requesting
+/// `hidden_at` callbacks, or heterogeneous `rows.scale` across jobs that score rows.
+pub fn validate_batch_jobs(jobs: &[SequenceJob<'_>], vocab: usize) -> Result<(), StepError> {
+    let Some(first) = jobs.first() else {
+        return Err(StepError::Contract(
+            "accumulate_batch requires at least one sequence".into(),
+        ));
+    };
+    let seq_len = first.tokens.len();
+    let mut expected_scale: Option<f32> = None;
+    for (i, job) in jobs.iter().enumerate() {
+        job.validate(vocab)?;
+        if job.tokens.len() != seq_len {
+            return Err(StepError::Contract(format!(
+                "accumulate_batch requires equal sequence lengths: sequence 0 has {seq_len} \
+                 tokens, sequence {i} has {}",
+                job.tokens.len()
+            )));
+        }
+        if !job.hidden_at.is_empty() {
+            return Err(StepError::Contract(format!(
+                "accumulate_batch does not support hidden_at callbacks (sequence {i} requested {} \
+                 hidden position(s)); invoke accumulate() explicitly",
+                job.hidden_at.len()
+            )));
+        }
+        if !job.rows.positions.is_empty() {
+            match expected_scale {
+                None => expected_scale = Some(job.rows.scale),
+                Some(prev) if prev.to_bits() != job.rows.scale.to_bits() => {
+                    return Err(StepError::Contract(format!(
+                        "accumulate_batch requires uniform row scale across scored sequences: \
+                         expected {prev}, sequence {i} has {}",
+                        job.rows.scale
+                    )));
+                }
+                Some(_) => {}
+            }
+        }
     }
     Ok(())
 }
@@ -499,5 +567,46 @@ mod tests {
             refuse_lr_scale(&[1.0, 0.1], "x"),
             Err(StepError::Unsupported(_))
         ));
+    }
+
+    #[test]
+    fn batch_jobs_validation_refuses_empty_heterogeneous_lengths_hidden_at_and_mixed_scales() {
+        let t3 = [1u32, 2, 3];
+        let t2 = [1u32, 2];
+        assert!(matches!(
+            validate_batch_jobs(&[], 8),
+            Err(StepError::Contract(_))
+        ));
+        let j1 = job(&t3, &[0, 1], &[2, 3], &[]);
+        let j2 = job(&t3, &[1, 2], &[3, 4], &[]);
+        assert!(validate_batch_jobs(&[j1, j2], 8).is_ok());
+
+        let short = job(&t2, &[0], &[1], &[]);
+        assert!(
+            matches!(
+                validate_batch_jobs(&[j1, short], 8),
+                Err(StepError::Contract(_))
+            ),
+            "heterogeneous lengths refused"
+        );
+
+        let with_hidden = job(&t3, &[0], &[2], &[1]);
+        assert!(
+            matches!(
+                validate_batch_jobs(&[j1, with_hidden], 8),
+                Err(StepError::Contract(_))
+            ),
+            "non-empty hidden_at refused"
+        );
+
+        let mut other_scale = j2;
+        other_scale.rows.scale = 0.25;
+        assert!(
+            matches!(
+                validate_batch_jobs(&[j1, other_scale], 8),
+                Err(StepError::Contract(_))
+            ),
+            "heterogeneous row scales refused"
+        );
     }
 }

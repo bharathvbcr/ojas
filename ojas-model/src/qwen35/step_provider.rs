@@ -125,8 +125,8 @@ use ojas_autograd::{Tape, Var};
 use ojas_core::{AdamWConfig, Backend, BackendId, Budget, CeChunk, DType, OjasError, Tensor};
 use ojas_data::CounterRng;
 use ojas_train::lappi::step::{
-    check_per_entry, AdamWHyper, BankMode, CheckpointContext, HiddenGrad, ParamSpec, RowTargets,
-    SequenceJob, StepError, StepProvider, StorageDtype,
+    check_per_entry, validate_batch_jobs, AdamWHyper, BankMode, CheckpointContext, HiddenGrad,
+    ParamSpec, RowTargets, SequenceJob, StepError, StepProvider, StorageDtype,
 };
 
 use crate::block::ActivationCheckpoint;
@@ -640,6 +640,143 @@ fn run_sequence<K: Backend>(
     Ok(SeqOut { value, grads })
 }
 
+/// Multi-sequence (`B > 1`) forward and backward on one batched tape over
+/// `backend`. Every job has the same token length `T`, empty `hidden_at`, and
+/// the same `rows.scale` across scored jobs (enforced by
+/// [`validate_batch_jobs`]). Runs one batched tower forward (`[B, T]`), one
+/// fused cross-entropy over all gathered rows, one backward, and one
+/// `backend.sync()`.
+fn run_batch<K: Backend>(
+    backend: &K,
+    seq: &Seq<'_>,
+    jobs: &[SequenceJob<'_>],
+) -> Result<SeqOut, Fail> {
+    let spec = seq.spec;
+    let b = jobs.len();
+    let t = jobs[0].tokens.len();
+    let d = spec.hidden;
+    let budget = backend.budget().clone();
+
+    let mut flat_tokens = Vec::with_capacity(b * t);
+    for job in jobs {
+        flat_tokens.extend_from_slice(job.tokens);
+    }
+    let ids = Tensor::from_u32(&flat_tokens, &[b, t], &budget)?;
+    let mut tape = Tape::new(backend);
+
+    let (params, lora_fwd, leaf_vars) = match seq.trainable {
+        Trainable::Lora {
+            base,
+            config,
+            targets,
+        } => {
+            let params = bind_frozen(&mut tape, base)?;
+            let mut sites = Qwen35Lora::<LoraSite<Var>>::empty(spec);
+            let mut vars = Vec::with_capacity(seq.leaves.len());
+            let mut at = 0usize;
+            for target in targets {
+                let a = tape.leaf(leaf_at(seq.leaves, at)?.clone())?;
+                at += 1;
+                vars.push(a);
+                let mut b_parts = Vec::with_capacity(target.out_parts.len());
+                for _ in &target.out_parts {
+                    let part = tape.leaf(leaf_at(seq.leaves, at)?.clone())?;
+                    at += 1;
+                    vars.push(part);
+                    b_parts.push(part);
+                }
+                let slot = sites
+                    .slot_mut(target.layer, target.kind)
+                    .ok_or_else(|| contract(format!("{}: no such LoRA slot", target.name)))?;
+                *slot = Some(LoraSite { a, b: b_parts });
+            }
+            let mut rng = CounterRng::new(0);
+            let fwd = LoraForward::new(&mut tape, sites, config, b, t, &mut rng, &budget)?;
+            (params, Some(fwd), vars)
+        }
+        Trainable::Full { template } => {
+            let mut leaves = seq.leaves.iter();
+            let bound = template.try_map(&mut |_| {
+                let value = leaves.next().ok_or_else(|| OjasError::OutOfRange {
+                    op: "TapeStepProvider",
+                    detail: "fewer leaves than parameters".into(),
+                })?;
+                tape.leaf(value.clone())
+            })?;
+            let vars: Vec<Var> = bound.values().into_iter().copied().collect();
+            (bound, None, vars)
+        }
+    };
+
+    let h = forward_hidden_lora(
+        &mut tape,
+        spec,
+        &params,
+        lora_fwd.as_ref(),
+        &ids,
+        seq.tables,
+        seq.activations,
+    )?;
+    let table = tape.reshape(h, &[b * t, d])?;
+
+    let total_n: usize = jobs.iter().map(|j| j.rows.positions.len()).sum();
+    let mut flat_positions = Vec::with_capacity(total_n);
+    let mut flat_targets = Vec::with_capacity(total_n);
+    let mut scale = 0.0f32;
+    for (batch_idx, job) in jobs.iter().enumerate() {
+        if !job.rows.positions.is_empty() {
+            scale = job.rows.scale;
+        }
+        let base = u32::try_from(batch_idx * t).map_err(|_| {
+            contract(format!(
+                "batched token offset {} * {} overflows u32",
+                batch_idx, t
+            ))
+        })?;
+        for (&pos, &tgt) in job.rows.positions.iter().zip(job.rows.targets.iter()) {
+            flat_positions.push(base + pos);
+            flat_targets.push(tgt);
+        }
+    }
+
+    let mut value = 0.0f64;
+    let mut backward = false;
+    if total_n > 0 {
+        let x = gather(&mut tape, table, &flat_positions, &budget)?;
+        let targets = Tensor::from_u32(&flat_targets, &[total_n], &budget)?;
+        if scale > 0.0 {
+            let loss = tape.linear_cross_entropy(x, params.embed, targets, None, seq.chunk)?;
+            value = f64::from(scalar(backend, tape.value(loss)?)?) * total_n as f64;
+            let seed = scale * total_n as f32;
+            tape.backward_seeded(loss, seed)?;
+            backward = true;
+        } else {
+            let loss =
+                tape.linear_cross_entropy_value(x, params.embed, &targets, None, seq.chunk)?;
+            value = f64::from(scalar(backend, &loss)?) * total_n as f64;
+        }
+    }
+
+    let grads = if backward {
+        leaf_vars
+            .iter()
+            .map(|v| {
+                tape.take_grad(*v)
+                    .map(LeafGrad::Dense)
+                    .ok_or_else(|| OjasError::OutOfRange {
+                        op: "TapeStepProvider",
+                        detail: format!("leaf {} has no gradient after the backward", v.0),
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()?
+    } else {
+        seq.leaves.iter().map(|_| LeafGrad::Zero).collect()
+    };
+    backend.sync()?;
+    drop(tape);
+    Ok(SeqOut { value, grads })
+}
+
 /// The Qwen3.5 Tape tower, driven one sequence at a time. See the module docs.
 pub struct TapeStepProvider<B: Backend> {
     backend: B,
@@ -1016,6 +1153,37 @@ impl<B: Backend> TapeStepProvider<B> {
         Ok(out.value)
     }
 
+    fn accumulate_batch_into_bank(
+        &mut self,
+        jobs: &[SequenceJob<'_>],
+        mode: BankMode,
+    ) -> Result<f64, StepError> {
+        self.require_ready()?;
+        validate_batch_jobs(jobs, self.spec.vocab)?;
+        for job in jobs {
+            check_config_limits(&self.spec, job)?;
+        }
+        let t = jobs[0].tokens.len();
+        if t > self.widest {
+            return Err(contract(format!(
+                "a sequence of {t} tokens is wider than the {} the tables were built for",
+                self.widest
+            )));
+        }
+        let out = if jobs.len() == 1 {
+            run_sequence(&self.backend, &self.seq(), &jobs[0], None).map_err(Fail::into_step)?
+        } else {
+            run_batch(&self.backend, &self.seq(), jobs).map_err(Fail::into_step)?
+        };
+        for (i, grad) in out.grads.into_iter().enumerate() {
+            if let Err(e) = fold_grad(&mut self.bank, &self.backend, i, mode, grad) {
+                self.bank.clear();
+                return Err(bank_err(e));
+            }
+        }
+        Ok(out.value)
+    }
+
     fn seq(&self) -> Seq<'_> {
         Seq {
             spec: &self.spec,
@@ -1310,6 +1478,18 @@ impl<B: Backend> StepProvider for TapeStepProvider<B> {
             // A refused first sequence of a step must not leave the previous
             // sum for the following `Add`s to extend (the bank's own rule for
             // a refused `Overwrite`, held here for every refusal).
+            self.bank.clear();
+        }
+        result
+    }
+
+    fn accumulate_batch(
+        &mut self,
+        jobs: &[SequenceJob<'_>],
+        mode: BankMode,
+    ) -> Result<f64, StepError> {
+        let result = self.accumulate_batch_into_bank(jobs, mode);
+        if result.is_err() && mode == BankMode::Overwrite {
             self.bank.clear();
         }
         result

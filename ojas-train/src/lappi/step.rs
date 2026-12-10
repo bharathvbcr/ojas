@@ -8,5 +8,5 @@
 
 pub use ojas_core::step::{
     AdamWHyper, BankMode, CheckpointContext, HiddenGrad, ParamSpec, RowTargets, SequenceJob,
-    StepError, StepProvider, StorageDtype, check_per_entry, refuse_lr_scale,
+    StepError, StepProvider, StorageDtype, check_per_entry, refuse_lr_scale, validate_batch_jobs,
 };
