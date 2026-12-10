@@ -19,8 +19,11 @@
 //! `new`. The only per-call upload is the token ids, and none when the call
 //! forwards the one id the previous call picked on the device.
 
+use std::path::Path;
+
 use ojas_core::{Backend, DType, OjasError, Tensor};
-use ojas_model::{bind, Eval, ModelParams, ModelSpec, Rope};
+use ojas_io::SafeTensors;
+use ojas_model::{bind, load_params, Eval, ModelParams, ModelSpec, Rope};
 
 use crate::cache::{append, run_pieces, Kv, Ring};
 use crate::decode::{self, check_token, Forward};
@@ -181,6 +184,35 @@ impl<B: Backend> DeviceDecoder<B> {
             traffic: HostTraffic::default(),
             pending: None,
         })
+    }
+
+    /// Load a nanolab GPT safetensors checkpoint at `path` under `spec`,
+    /// upload every parameter to `backend`, and allocate a KV cache of
+    /// `capacity` positions (`1..=spec.max_seq`). `BF16` and `F16` weights
+    /// are widened to `F32` as needed. Every temporary host tensor and
+    /// device-resident allocation is charged to `backend`'s budget.
+    pub fn from_checkpoint(
+        backend: B,
+        path: impl AsRef<Path>,
+        spec: &ModelSpec,
+        capacity: usize,
+    ) -> Result<Self, OjasError> {
+        const OP: &str = "DeviceDecoder::from_checkpoint";
+        spec.validate()?;
+        if capacity == 0 || capacity > spec.max_seq {
+            return Err(OjasError::Shape {
+                op: OP,
+                detail: format!("capacity {capacity} outside 1..={}", spec.max_seq),
+            });
+        }
+        let path = path.as_ref();
+        let file = SafeTensors::open(path).map_err(|e| OjasError::Shape {
+            op: OP,
+            detail: format!("{}: {}", path.display(), e.detail()),
+        })?;
+        let flat = load_params(spec, &file, backend.budget())?;
+        let params = ModelParams::from_flat(spec, flat)?;
+        Self::new(backend, spec, &params, capacity)
     }
 
     /// Transfers made by forwards so far, failed calls included.

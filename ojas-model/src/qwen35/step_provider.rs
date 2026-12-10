@@ -1106,6 +1106,44 @@ impl<B: Backend> TapeStepProvider<B> {
             .collect())
     }
 
+    /// Snapshot the current LoRA adapters as host `F32` tensors charged to
+    /// `budget`, along with their [`LoraConfig`] and [`LoraTarget`] list, ready
+    /// for [`Qwen35Lora::merge_bf16`].
+    #[allow(clippy::type_complexity)]
+    pub fn export_lora(
+        &self,
+        budget: &Budget,
+    ) -> Result<(LoraConfig, Vec<LoraTarget>, Qwen35Lora<LoraSite<Tensor>>), StepError> {
+        let Trainable::Lora {
+            config, targets, ..
+        } = &self.trainable
+        else {
+            return Err(StepError::Unsupported(
+                "only the LoRA provider has adapters to export".into(),
+            ));
+        };
+        let mut lora = Qwen35Lora::empty(&self.spec);
+        let mut cursor = 0usize;
+        for target in targets {
+            let a_vals = self.host(&self.leaves[cursor])?;
+            let a_shape = self.leaves[cursor].shape().to_vec();
+            let a = Tensor::from_f32(&a_vals, &a_shape, budget).map_err(core_err)?;
+            cursor += 1;
+            let mut b = Vec::with_capacity(target.out_parts.len());
+            for _ in &target.out_parts {
+                let b_vals = self.host(&self.leaves[cursor])?;
+                let b_shape = self.leaves[cursor].shape().to_vec();
+                b.push(Tensor::from_f32(&b_vals, &b_shape, budget).map_err(core_err)?);
+                cursor += 1;
+            }
+            let slot = lora
+                .slot_mut(target.layer, target.kind)
+                .ok_or_else(|| contract(format!("{}: no such adapter slot", target.name)))?;
+            *slot = Some(LoraSite { a, b });
+        }
+        Ok((*config, targets.clone(), lora))
+    }
+
     /// The bank's gradient of every trainable entry, in table order, `B`
     /// fused (LoRA provider): what the next `adamw_step` would apply before
     /// the clip scale.

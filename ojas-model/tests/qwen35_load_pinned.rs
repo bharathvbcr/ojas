@@ -25,6 +25,7 @@ fn identity(file_name: &str, sha256: String) -> BaseIdentity {
     BaseIdentity {
         file_name: file_name.to_string(),
         sha256,
+        shards: Vec::new(),
         quantizer: None,
     }
 }
@@ -273,4 +274,175 @@ fn unpinned_load_hf_is_unchanged() {
     let again = load_hf(&spec(), &st, PREFIX, DType::F32, DType::F32, &budget()).unwrap();
     assert_eq!(bits(&a), bits(&again));
     assert!(b.live_bytes().unwrap() > 0);
+}
+
+/// Split the tiny fixture's `model.safetensors` into a 2-shard HuggingFace
+/// checkpoint (`model-00001-of-00002.safetensors`, `model-00002-of-00002.safetensors`,
+/// and `model.safetensors.index.json`) inside `dir`.
+fn write_sharded_fixture(dir: &Path) -> PathBuf {
+    use ojas_io::{write_safetensors, JsonObj, JsonValue, TensorOut, INDEX_FILE_NAME};
+
+    let st = SafeTensors::open(&model_path()).unwrap();
+    let mut names: Vec<String> = st.names().map(str::to_string).collect();
+    names.sort();
+    let mid = names.len() / 2;
+    let shard_names = [
+        "model-00001-of-00002.safetensors",
+        "model-00002-of-00002.safetensors",
+    ];
+    let mut weight_map = JsonObj::new();
+    for (shard_idx, slice) in [&names[..mid], &names[mid..]].iter().enumerate() {
+        let mut raw_bufs: Vec<(String, ojas_io::StDtype, Vec<u64>, Vec<u8>)> =
+            Vec::with_capacity(slice.len());
+        for name in *slice {
+            let info = st.info(name).unwrap();
+            let bytes = st.read_bytes(name).unwrap();
+            raw_bufs.push((name.clone(), info.dtype, info.shape.clone(), bytes));
+            weight_map.push(name, shard_names[shard_idx]);
+        }
+        let outs: Vec<TensorOut<'_>> = raw_bufs
+            .iter()
+            .map(|(name, dtype, shape, data)| TensorOut {
+                name,
+                dtype: *dtype,
+                shape,
+                data,
+            })
+            .collect();
+        write_safetensors(&dir.join(shard_names[shard_idx]), &outs, &[]).unwrap();
+    }
+    let mut root = JsonObj::new();
+    root.push("metadata", JsonObj::new());
+    root.push("weight_map", weight_map);
+    let index_path = dir.join(INDEX_FILE_NAME);
+    std::fs::write(&index_path, JsonValue::from(root).render()).unwrap();
+    index_path
+}
+
+#[test]
+fn sharded_checkpoint_view_loads_places_pins_and_merges_bf16() {
+    use ojas_cpu::CpuBackend;
+    use ojas_io::CheckpointView;
+    use ojas_model::lora::LoraConfig;
+    use ojas_model::qwen35::{lora_targets, place_hf, place_hf_pinned, Qwen35Lora, LORA_KINDS};
+    use std::sync::Arc;
+
+    let scratch = Scratch::new("sharded-ok");
+    let index_path = write_sharded_fixture(&scratch.0);
+
+    let single = SafeTensors::open(&model_path()).unwrap();
+    let view = CheckpointView::open(&index_path).unwrap();
+
+    // Unpinned load_hf over CheckpointView matches single-file SafeTensors bit-for-bit.
+    let want = load_hf(&spec(), &single, PREFIX, DType::F32, DType::F32, &budget()).unwrap();
+    let got = load_hf(&spec(), &view, PREFIX, DType::F32, DType::F32, &budget()).unwrap();
+    assert_eq!(bits(&got), bits(&want));
+
+    // Pinned load_hf_pinned and place_hf_pinned over sharded BaseIdentity::from_path.
+    let pin = BaseIdentity::from_path(&index_path, None).unwrap();
+    assert_eq!(pin.shards.len(), 2);
+    let got_pinned = load_hf_pinned(
+        &spec(),
+        &index_path,
+        &pin,
+        PREFIX,
+        DType::F32,
+        DType::F32,
+        &budget(),
+    )
+    .unwrap();
+    assert_eq!(bits(&got_pinned), bits(&want));
+
+    let cpu = CpuBackend::new(budget());
+    let single_arc = Arc::new(SafeTensors::open(&model_path()).unwrap());
+    let placed_single =
+        place_hf(&cpu, &spec(), &single_arc, PREFIX, DType::F32, DType::F32).unwrap();
+    let placed_sharded = place_hf_pinned(
+        &cpu,
+        &spec(),
+        &index_path,
+        &pin,
+        PREFIX,
+        DType::F32,
+        DType::F32,
+    )
+    .unwrap();
+    assert_eq!(bits(&placed_sharded), bits(&placed_single));
+
+    // lora_targets and Qwen35Lora::merge_bf16 over CheckpointView match single-file.
+    let targets_single = lora_targets(&spec(), &single, PREFIX, &LORA_KINDS).unwrap();
+    let targets_sharded = lora_targets(&spec(), &view, PREFIX, &LORA_KINDS).unwrap();
+    assert_eq!(targets_single, targets_sharded);
+
+    let lora_cfg = LoraConfig::new(4, 8.0, 0.0).unwrap();
+    let adapters = Qwen35Lora::init(&spec(), &targets_sharded, &lora_cfg, 7, &budget()).unwrap();
+    let mut merged_single: Vec<(String, Vec<u16>)> = Vec::new();
+    adapters
+        .merge_bf16(
+            &spec(),
+            &targets_single,
+            &lora_cfg,
+            &single,
+            &cpu,
+            &mut |name, t| {
+                merged_single.push((name.to_string(), t.bf16_slice()?.to_vec()));
+                Ok(())
+            },
+        )
+        .unwrap();
+    let mut merged_sharded: Vec<(String, Vec<u16>)> = Vec::new();
+    adapters
+        .merge_bf16(
+            &spec(),
+            &targets_sharded,
+            &lora_cfg,
+            &view,
+            &cpu,
+            &mut |name, t| {
+                merged_sharded.push((name.to_string(), t.bf16_slice()?.to_vec()));
+                Ok(())
+            },
+        )
+        .unwrap();
+    assert_eq!(merged_sharded, merged_single);
+}
+
+#[test]
+fn sharded_pin_refuses_tampered_shard_or_index_with_nothing_charged() {
+    let scratch = Scratch::new("sharded-tamper");
+    let index_path = write_sharded_fixture(&scratch.0);
+    let pin = BaseIdentity::from_path(&index_path, None).unwrap();
+
+    // Missing shard from expected pin is refused before any tensor allocation.
+    let mut fewer = pin.clone();
+    fewer.shards.pop();
+    let b = budget();
+    let err = pinned(&index_path, &fewer, &b).map(|_| ()).unwrap_err();
+    assert!(
+        matches!(err, AdapterError::BaseFileMismatch { .. }),
+        "{err:?}"
+    );
+    nothing_was_charged(&b);
+
+    // Tampered shard bytes are refused before any tensor allocation.
+    let shard2_path = scratch.0.join("model-00002-of-00002.safetensors");
+    let orig_shard2 = std::fs::read(&shard2_path).unwrap();
+    let mut tampered = orig_shard2.clone();
+    let last = tampered.len() - 1;
+    tampered[last] ^= 0xff;
+    std::fs::write(&shard2_path, &tampered).unwrap();
+    let b = budget();
+    let err = pinned(&index_path, &pin, &b).map(|_| ()).unwrap_err();
+    assert!(matches!(err, AdapterError::BaseMismatch { .. }), "{err:?}");
+    nothing_was_charged(&b);
+    std::fs::write(&shard2_path, &orig_shard2).unwrap();
+
+    // Tampered index bytes are refused before any tensor allocation.
+    let mut idx_bytes = std::fs::read(&index_path).unwrap();
+    idx_bytes.push(b'\n');
+    std::fs::write(&index_path, &idx_bytes).unwrap();
+    let b = budget();
+    let err = pinned(&index_path, &pin, &b).map(|_| ()).unwrap_err();
+    assert!(matches!(err, AdapterError::BaseMismatch { .. }), "{err:?}");
+    nothing_was_charged(&b);
 }

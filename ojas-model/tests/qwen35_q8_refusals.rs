@@ -578,6 +578,7 @@ fn a_fake_quant_checkpoint_does_not_resume_on_a_resident_base() {
     let (tmp, ckpt) = saved(
         "dense-on-q8",
         BaseIdentity {
+            shards: Vec::new(),
             quantizer: None,
             ..fake_identity()
         },
@@ -599,6 +600,7 @@ fn a_resident_checkpoint_does_not_resume_on_a_fake_quant_base_and_round_trips() 
         other => panic!("{:?}", other.map(|_| ())),
     }
     let dense = BaseIdentity {
+        shards: Vec::new(),
         quantizer: None,
         ..q8_identity()
     };

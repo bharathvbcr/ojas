@@ -1032,3 +1032,144 @@ fn block_with_hands_attention_the_cache_layout() {
         "attention got the raw v"
     );
 }
+
+#[test]
+fn loader_widens_bf16_and_f16_and_accepts_caller_spec_without_metadata() {
+    let spec = ModelSpec::tiny();
+    let budget = Budget::new(1 << 28);
+    let params = random_params(&spec, 21, &budget);
+    let table = param_table(&spec).unwrap();
+
+    for dtype in [StDtype::BF16, StDtype::F16] {
+        let mut owned: Vec<(String, Vec<u64>, Vec<u8>)> = Vec::with_capacity(table.len() + 1);
+        let mut expected_bits: Vec<Vec<u32>> = Vec::with_capacity(table.len());
+        for (info, t) in table.iter().zip(&params) {
+            let vals = t.to_f32_vec().unwrap();
+            let mut bytes = Vec::with_capacity(vals.len() * 2);
+            let mut widened = Vec::with_capacity(vals.len());
+            for &v in &vals {
+                let (u, w) = match dtype {
+                    StDtype::BF16 => {
+                        let u = ojas_io::f32_to_bf16(v);
+                        (u, ojas_io::bf16_to_f32(u))
+                    }
+                    StDtype::F16 => {
+                        let u = ojas_io::f32_to_f16(v);
+                        (u, ojas_io::f16_to_f32(u))
+                    }
+                    _ => unreachable!(),
+                };
+                bytes.extend_from_slice(&u.to_le_bytes());
+                widened.push(w.to_bits());
+            }
+            let shape = info.shape.iter().map(|&d| d as u64).collect();
+            owned.push((info.name.clone(), shape, bytes));
+            expected_bits.push(widened);
+        }
+        // Include a tied lm_head.weight in the same half dtype.
+        let head = owned[0].clone();
+        owned.push((LM_HEAD.to_string(), head.1, head.2));
+
+        let outs: Vec<TensorOut<'_>> = owned
+            .iter()
+            .map(|(name, shape, data)| TensorOut {
+                name,
+                dtype,
+                shape,
+                data,
+            })
+            .collect();
+        // No `ojas.spec` metadata present.
+        let encoded = encode_safetensors(&outs, &[]).unwrap();
+        let file = SafeTensors::parse(&encoded).unwrap();
+
+        assert!(load_spec(&file).is_err());
+        assert_eq!(ojas_model::load_spec_or(&file, &spec).unwrap(), spec);
+
+        let (got_spec, loaded) = ojas_model::load_model_with_spec(
+            &file,
+            &spec,
+            ojas_model::LoadOptions::default(),
+            &budget,
+        )
+        .unwrap();
+        assert_eq!(got_spec, spec);
+        assert!(loaded.lm_head.is_none());
+        assert_eq!(loaded.params.len(), expected_bits.len());
+        for (t, want) in loaded.params.iter().zip(&expected_bits) {
+            assert_eq!(tensor_bits(t), *want, "dtype={dtype:?}");
+        }
+    }
+}
+
+#[test]
+fn loader_allows_untied_head_when_configured_and_enforces_budget() {
+    let spec = ModelSpec::tiny();
+    let budget = Budget::new(1 << 28);
+    let params = random_params(&spec, 29, &budget);
+    let table = param_table(&spec).unwrap();
+    let emb_vals = params[0].to_f32_vec().unwrap();
+    let head_vals: Vec<f32> = emb_vals.iter().map(|&v| -v + 0.125).collect();
+
+    let mut owned: Vec<(String, Vec<u64>, Vec<u8>)> = table
+        .iter()
+        .zip(&params)
+        .map(|(info, t)| {
+            let shape = info.shape.iter().map(|&d| d as u64).collect();
+            let bytes = t
+                .to_f32_vec()
+                .unwrap()
+                .iter()
+                .flat_map(|&v| ojas_io::f32_to_bf16(v).to_le_bytes())
+                .collect();
+            (info.name.clone(), shape, bytes)
+        })
+        .collect();
+    let head_bytes: Vec<u8> = head_vals
+        .iter()
+        .flat_map(|&v| ojas_io::f32_to_bf16(v).to_le_bytes())
+        .collect();
+    owned.push((
+        LM_HEAD.to_string(),
+        vec![spec.vocab as u64, spec.n_embd as u64],
+        head_bytes,
+    ));
+    let outs: Vec<TensorOut<'_>> = owned
+        .iter()
+        .map(|(name, shape, data)| TensorOut {
+            name,
+            dtype: StDtype::BF16,
+            shape,
+            data,
+        })
+        .collect();
+    let encoded = encode_safetensors(&outs, &[]).unwrap();
+    let file = SafeTensors::parse(&encoded).unwrap();
+
+    // Refused by default when untied head is not configured.
+    assert!(load_params(&spec, &file, &budget).is_err());
+
+    // Accepted when `allow_untied_head` is true, with exact widened head bits.
+    let opts = ojas_model::LoadOptions {
+        allow_untied_head: true,
+    };
+    let loaded = ojas_model::load_params_with_options(&spec, &file, opts, &budget).unwrap();
+    let head = loaded.lm_head.expect("untied lm_head returned");
+    assert_eq!(head.shape(), &[spec.vocab, spec.n_embd]);
+    let want_head: Vec<u32> = head_vals
+        .iter()
+        .map(|&v| ojas_io::bf16_to_f32(ojas_io::f32_to_bf16(v)).to_bits())
+        .collect();
+    assert_eq!(tensor_bits(&head), want_head);
+
+    // Budget must account for params + untied head up front before reading.
+    let total_bytes: u64 = params
+        .iter()
+        .map(|p| p.num_elements().unwrap() as u64 * 4)
+        .sum::<u64>()
+        + (spec.vocab * spec.n_embd) as u64 * 4;
+    let short = Budget::new(total_bytes - 1);
+    let err = ojas_model::load_params_with_options(&spec, &file, opts, &short).unwrap_err();
+    assert!(matches!(err, OjasError::CapacityExceeded { .. }), "{err:?}");
+    assert_eq!(short.peak_bytes(), 0);
+}

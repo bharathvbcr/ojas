@@ -68,6 +68,7 @@ fn open() -> P {
             base_id: BaseIdentity {
                 file_name: BASE_FILE.to_string(),
                 sha256: sha,
+                shards: Vec::new(),
                 quantizer: None,
             },
             linears: DType::F32,

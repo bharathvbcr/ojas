@@ -1,9 +1,12 @@
+use std::path::Path;
+
 use crate::cache::{append, run_pieces, Kv, Ring};
 use crate::decode::{self, check_token, Forward};
 use crate::sample::GenerateConfig;
 use ojas_core::{BackendCore, Budget, DType, Numerics, OjasError, Tensor};
 use ojas_cpu::CpuBackend;
-use ojas_model::{param_table, BlockParams, Eval, ModelParams, ModelSpec, Rope};
+use ojas_io::SafeTensors;
+use ojas_model::{load_params, param_table, BlockParams, Eval, ModelParams, ModelSpec, Rope};
 
 /// The decoder's shape: `ojas_model`'s [`ModelSpec`], the one definition
 /// the trainer, the checkpoint and both decoders share.
@@ -249,6 +252,29 @@ impl CpuGpt {
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(64));
         let cpu = CpuBackend::with_threads(Budget::new(scratch), threads)?;
         Self::with_backend(cfg, weights, cpu)
+    }
+
+    /// Load a nanolab GPT safetensors checkpoint at `path` under `cfg` into a
+    /// [`CpuGpt`], widening `BF16` and `F16` tensors to `F32` as needed.
+    ///
+    /// All loaded weights are charged to `budget`, which is checked upfront
+    /// before any tensor data is read. `__metadata__["ojas.spec"]` is not
+    /// required; `cfg` governs the expected parameter table.
+    pub fn from_checkpoint(
+        path: impl AsRef<Path>,
+        cfg: &GptConfig,
+        budget: &Budget,
+    ) -> Result<Self, OjasError> {
+        const OP: &str = "CpuGpt::from_checkpoint";
+        cfg.validate()?;
+        let path = path.as_ref();
+        let file = SafeTensors::open(path).map_err(|e| OjasError::Shape {
+            op: OP,
+            detail: format!("{}: {}", path.display(), e.detail()),
+        })?;
+        let flat = load_params(cfg, &file, budget)?;
+        let weights = ModelParams::from_flat(cfg, flat)?;
+        Self::new(cfg, &weights)
     }
 
     /// [`Self::new`] on `cpu`: its threads, numerics and budget (which

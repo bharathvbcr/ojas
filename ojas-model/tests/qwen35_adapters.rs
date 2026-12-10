@@ -107,6 +107,7 @@ fn base(quantizer: Option<QuantizerRecord>) -> BaseIdentity {
     BaseIdentity {
         file_name: "Qwen3.5-2B-Base-fakequant-bf16.safetensors".to_string(),
         sha256: BASE.to_string(),
+        shards: Vec::new(),
         quantizer,
     }
 }
@@ -953,6 +954,74 @@ fn entries_move_to_and_from_tensors_exactly() {
     assert!(matches!(
         AdapterEntry::from_tensors("x.weight", &p, &other, &m2, &b),
         Err(AdapterError::InvalidEntry { .. })
+    ));
+}
+
+#[test]
+fn sharded_base_identity_round_trips_and_refuses_tampering() {
+    use ojas_model::qwen35::adapters::{ShardDigest, KEY_BASE_SHARDS};
+
+    let t = Tmp::new();
+    let shard1 = ShardDigest {
+        file_name: "model-00001-of-00002.safetensors".to_string(),
+        sha256: "11".repeat(32),
+    };
+    let shard2 = ShardDigest {
+        file_name: "model-00002-of-00002.safetensors".to_string(),
+        sha256: "22".repeat(32),
+    };
+    let mut c = checkpoint(42);
+    c.base = BaseIdentity::sharded(BASE, vec![shard1.clone(), shard2.clone()], Some(quant()));
+
+    let dir = t.ckpt();
+    write_adapter_checkpoint(&dir, &c).unwrap();
+
+    // Metadata records the ordered shard digests.
+    let (_, meta) = load_raw(&dir.join(ADAPTERS_FILE));
+    assert!(meta.contains_key(KEY_BASE_SHARDS));
+
+    // Exact match resumes bit-for-bit.
+    let back = read_adapter_checkpoint(&dir, &expected(&c)).unwrap();
+    assert_same_bits(&c, &back);
+
+    // Mismatched shard digest is refused.
+    let mut wrong_digest = expected(&c);
+    wrong_digest.base.shards[1].sha256 = "33".repeat(32);
+    assert!(matches!(
+        read_adapter_checkpoint(&dir, &wrong_digest),
+        Err(AdapterError::BaseMismatch { .. })
+    ));
+
+    // Mismatched shard file name is refused.
+    let mut wrong_name = expected(&c);
+    wrong_name.base.shards[0].file_name = "model-00001-of-00003.safetensors".to_string();
+    assert!(matches!(
+        read_adapter_checkpoint(&dir, &wrong_name),
+        Err(AdapterError::BaseFileMismatch { .. })
+    ));
+
+    // Missing shard in expected list is refused.
+    let mut fewer = expected(&c);
+    fewer.base.shards.pop();
+    assert!(matches!(
+        read_adapter_checkpoint(&dir, &fewer),
+        Err(AdapterError::BaseFileMismatch { .. })
+    ));
+
+    // Unsorted shards are refused at validation time.
+    let mut unsorted = c.clone();
+    unsorted.base.shards = vec![shard2.clone(), shard1.clone()];
+    assert!(matches!(
+        write_adapter_checkpoint(&t.0.join("unsorted"), &unsorted),
+        Err(AdapterError::InvalidField { .. })
+    ));
+
+    // Non-index file name with shards is refused at validation time.
+    let mut wrong_file = c.clone();
+    wrong_file.base.file_name = "model.safetensors".to_string();
+    assert!(matches!(
+        write_adapter_checkpoint(&t.0.join("wrong_file"), &wrong_file),
+        Err(AdapterError::InvalidField { .. })
     ));
 }
 

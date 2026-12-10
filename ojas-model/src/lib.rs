@@ -43,7 +43,10 @@ pub use checkpoint::{
 };
 pub use graph::{Eval, Graph};
 pub use init::{fnv1a, init_params, init_values};
-pub use load::{load_model, load_params, load_spec, COMPILED_PREFIX, LM_HEAD};
+pub use load::{
+    load_model, load_model_with_spec, load_params, load_params_with_options, load_spec,
+    load_spec_or, LoadOptions, LoadedParams, COMPILED_PREFIX, LM_HEAD,
+};
 pub use names::{
     param_bytes, param_count, param_table, BlockParams, Init, ModelParams, ParamInfo, BLOCK_PARAMS,
     INIT_STD,

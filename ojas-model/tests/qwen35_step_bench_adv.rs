@@ -24,6 +24,7 @@ fn identity(base: &std::path::Path) -> BaseIdentity {
     BaseIdentity {
         file_name: "model.safetensors".to_string(),
         sha256: open_sha256_hex(base).unwrap().1,
+        shards: Vec::new(),
         quantizer: None,
     }
 }
