@@ -67,6 +67,9 @@ pub enum GemmProvider {
     TesslTensorOps,
     /// Apple Accelerate `cblas_sgemm` / `cblas_ssyrk`. Non-exact. macOS fast path.
     Accelerate,
+    /// Vendor CBLAS `cblas_sgemm` / `cblas_ssyrk` (OpenBLAS, BLIS, MKL). Non-exact.
+    /// Non-macOS fast path when the `cblas` feature is enabled.
+    Cblas,
     /// Portable fast GEMM (`sgemm_tile`, wgpu, HIP, out-of-tree GPU backends). Non-exact.
     PortableFast,
     /// Metal Performance Shaders. Not wired. Non-exact.
@@ -79,7 +82,9 @@ impl GemmProvider {
     /// Provider for an exact or fast GEMM on `backend`.
     ///
     /// MPS and MLX are never returned. Accelerate is returned only for a fast
-    /// CPU GEMM on macOS; other fast CPU builds use [`GemmProvider::PortableFast`].
+    /// CPU GEMM on macOS; non-macOS fast CPU builds return
+    /// [`GemmProvider::Cblas`] when the `cblas` feature is enabled and
+    /// [`GemmProvider::PortableFast`] otherwise.
     pub const fn select(numerics: Numerics, backend: BackendId) -> Self {
         match (numerics, backend) {
             (Numerics::Exact, BackendId::Metal) => Self::TesslFixedOrder,
@@ -100,7 +105,11 @@ impl GemmProvider {
         {
             Self::Accelerate
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(all(not(target_os = "macos"), feature = "cblas"))]
+        {
+            Self::Cblas
+        }
+        #[cfg(all(not(target_os = "macos"), not(feature = "cblas")))]
         {
             Self::PortableFast
         }
@@ -4653,6 +4662,7 @@ pub(crate) mod tests {
             GemmProvider::Mps,
             GemmProvider::Mlx,
             GemmProvider::Accelerate,
+            GemmProvider::Cblas,
             GemmProvider::TesslTensorOps,
             GemmProvider::PortableFast,
         ] {
@@ -4673,7 +4683,10 @@ pub(crate) mod tests {
             assert!(exact.allows_exact(), "{id:?} selected {exact:?}");
             assert!(!matches!(
                 exact,
-                GemmProvider::Mps | GemmProvider::Mlx | GemmProvider::Accelerate
+                GemmProvider::Mps
+                    | GemmProvider::Mlx
+                    | GemmProvider::Accelerate
+                    | GemmProvider::Cblas
             ));
             for numerics in [Numerics::Exact, Numerics::Fast] {
                 let picked = GemmProvider::select(numerics, id);
@@ -4690,6 +4703,21 @@ pub(crate) mod tests {
         assert_eq!(
             GemmProvider::select(Numerics::Exact, BackendId::Cpu),
             GemmProvider::CpuReference
+        );
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            GemmProvider::select(Numerics::Fast, BackendId::Cpu),
+            GemmProvider::Accelerate
+        );
+        #[cfg(all(not(target_os = "macos"), feature = "cblas"))]
+        assert_eq!(
+            GemmProvider::select(Numerics::Fast, BackendId::Cpu),
+            GemmProvider::Cblas
+        );
+        #[cfg(all(not(target_os = "macos"), not(feature = "cblas")))]
+        assert_eq!(
+            GemmProvider::select(Numerics::Fast, BackendId::Cpu),
+            GemmProvider::PortableFast
         );
     }
 

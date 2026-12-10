@@ -232,20 +232,22 @@ pub(crate) fn run_avx2_fma(
     })
 }
 
-// ----------------------------------------------------------- Accelerate ----
+// ---------------------------------------------------------------- CBLAS ----
 
-#[cfg(all(feature = "accelerate", target_os = "macos"))]
-mod accelerate {
-    use core::ffi::{c_int, c_long, c_ulong};
+#[cfg(any(all(feature = "accelerate", target_os = "macos"), feature = "cblas"))]
+mod cblas {
+    use core::ffi::c_int;
 
     pub(super) const CBLAS_ROW_MAJOR: c_int = 101;
     pub(super) const CBLAS_NO_TRANS: c_int = 111;
     pub(super) const CBLAS_TRANS: c_int = 112;
     pub(super) const CBLAS_UPPER: c_int = 121;
 
-    // Signature from the macOS SDK's vecLib `cblas.h`. CBLAS enums are C
-    // `int`.
-    #[link(name = "Accelerate", kind = "framework")]
+    // Standard CBLAS signatures (`cblas.h`). CBLAS enums are C `int`.
+    // On macOS these come from Apple's Accelerate framework; elsewhere
+    // `build.rs` emits the link directive for `OJAS_CBLAS_LIB` (default
+    // `openblas`).
+    #[cfg_attr(target_os = "macos", link(name = "Accelerate", kind = "framework"))]
     extern "C" {
         pub(super) fn cblas_sgemm(
             order: c_int,
@@ -280,7 +282,19 @@ mod accelerate {
             c: *mut f32,
             ldc: c_int,
         );
+    }
 
+    const _: () = assert!(core::mem::size_of::<c_int>() == 4, "CBLAS int is 32-bit");
+}
+
+// ----------------------------------------------------------- Accelerate ----
+
+#[cfg(all(feature = "accelerate", target_os = "macos"))]
+mod accelerate {
+    use core::ffi::{c_int, c_long, c_ulong};
+
+    #[link(name = "Accelerate", kind = "framework")]
+    extern "C" {
         // vecLib `vDSP.h`: `C[n] = A[n] * B[n]`, stride in elements.
         // `vDSP_Stride` is `long` and `vDSP_Length` is `unsigned long` on
         // LP64 macOS (the arm64-ilp32 stride is not a macOS ABI).
@@ -336,7 +350,7 @@ mod accelerate {
 
 /// Elements a row-major BLAS operand of `rows × cols` with leading dimension
 /// `ld` spans: `(rows-1)*ld + cols`.
-#[cfg(all(feature = "accelerate", target_os = "macos"))]
+#[cfg(any(all(feature = "accelerate", target_os = "macos"), feature = "cblas"))]
 fn blas_span(rows: i32, cols: i32, ld: i32) -> usize {
     let (rows, cols, ld) = (rows as usize, cols as usize, ld as usize);
     assert!(ld >= cols.max(1), "leading dimension below column count");
@@ -346,14 +360,9 @@ fn blas_span(rows: i32, cols: i32, ld: i32) -> usize {
         .expect("BLAS span overflows")
 }
 
-#[cfg(all(feature = "accelerate", target_os = "macos"))]
-pub(crate) fn accelerate_sgemm(
-    call: &crate::layout::BlasCall,
-    a: &[f32],
-    b: &[f32],
-    c: &mut [f32],
-) {
-    use accelerate::*;
+#[cfg(any(all(feature = "accelerate", target_os = "macos"), feature = "cblas"))]
+pub(crate) fn cblas_sgemm(call: &crate::layout::BlasCall, a: &[f32], b: &[f32], c: &mut [f32]) {
+    use cblas::*;
     assert!(call.m > 0 && call.n > 0 && call.k > 0, "empty BLAS call");
     let (a_rows, a_cols) = if call.a.trans {
         (call.k, call.m)
@@ -382,9 +391,9 @@ pub(crate) fn accelerate_sgemm(
     // address for these dimensions and leading dimensions lies inside `a`, `b`
     // and `c`. All dimensions are positive and each `ld` is at least its row
     // length. `c` is an exclusive borrow, so it cannot alias `a` or `b`.
-    // Accelerate keeps no pointer after the call returns.
+    // CBLAS keeps no pointer after the call returns.
     unsafe {
-        cblas_sgemm(
+        cblas::cblas_sgemm(
             CBLAS_ROW_MAJOR,
             trans(call.a.trans),
             trans(call.b.trans),
@@ -405,11 +414,11 @@ pub(crate) fn accelerate_sgemm(
 
 /// The upper triangle (`j >= i`) of `C[n×n] = A · Aᵀ` through one
 /// `cblas_ssyrk`, `beta = 0`. `call` is the validated `A · Aᵀ` GEMM of
-/// [`crate::ssyrk_accelerate`]: `call.a` addresses `A` (`n × k`), and a
+/// `ssyrk_accelerate` / `ssyrk_cblas`: `call.a` addresses `A` (`n × k`), and a
 /// transposed `A` is passed as its `k × n` storage with `Trans`.
-#[cfg(all(feature = "accelerate", target_os = "macos"))]
-pub(crate) fn accelerate_ssyrk_upper(call: &crate::layout::BlasCall, a: &[f32], c: &mut [f32]) {
-    use accelerate::*;
+#[cfg(any(all(feature = "accelerate", target_os = "macos"), feature = "cblas"))]
+pub(crate) fn cblas_ssyrk_upper(call: &crate::layout::BlasCall, a: &[f32], c: &mut [f32]) {
+    use cblas::*;
     assert!(call.m == call.n, "ssyrk output is square");
     assert!(call.n > 0 && call.k > 0, "empty BLAS call");
     assert!(call.beta == 0.0, "ssyrk here never accumulates");
@@ -435,10 +444,10 @@ pub(crate) fn accelerate_ssyrk_upper(call: &crate::layout::BlasCall, a: &[f32], 
     // address for these dimensions and leading dimensions lies inside `a`
     // and `c` (it touches a subset of the full `n × n` span of `c`). All
     // dimensions are positive and each `ld` is at least its row length. `c`
-    // is an exclusive borrow, so it cannot alias `a`. Accelerate keeps no
+    // is an exclusive borrow, so it cannot alias `a`. CBLAS keeps no
     // pointer after the call returns.
     unsafe {
-        cblas_ssyrk(
+        cblas::cblas_ssyrk(
             CBLAS_ROW_MAJOR,
             CBLAS_UPPER,
             trans,
