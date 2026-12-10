@@ -21,8 +21,8 @@ use ojas_train::lappi::run_control::{MonotonicClock, WallClockCap};
 use ojas_train::lappi::schedule::LrSchedule;
 use ojas_train::lappi::step::StepProvider;
 use ojas_train::lappi::trainer::{
-    train, train_with_after_step, CheckpointPolicy, Hooks, ResumeState, TableRule, TrainConfig,
-    TrainError, TrainResult,
+    train, train_with_after_step, train_with_after_step_and_shard, CheckpointPolicy, Hooks,
+    ResumeState, ShardResume, TableRule, TrainConfig, TrainError, TrainResult,
 };
 use qwen35_common::lora::*;
 use qwen35_common::*;
@@ -286,5 +286,129 @@ fn the_moments_survive_a_checkpoint_round_trip_through_the_provider() {
     assert_eq!(
         bits(&q.read_parameters().unwrap()),
         bits(&u.read_parameters().unwrap())
+    );
+}
+
+#[test]
+fn shard_resume_seeks_in_o1_time_matches_weights_and_refuses_mismatch() {
+    let (a, b) = (Tmp::new(), Tmp::new());
+    let total = STEPS * u64::from(ACCUM);
+    let shard = ShardResume {
+        shard_sha256: "a".repeat(64),
+    };
+
+    // Uninterrupted baseline.
+    let mut straight = open();
+    let ru = train_with_after_step_and_shard(
+        &mut straight,
+        &mut NextToken::new(ACCUM).unwrap(),
+        batches(total),
+        &config_for(&a.0),
+        TableRule::Full,
+        &MonotonicClock::new(),
+        None,
+        &mut Hooks::default(),
+        None,
+        &shard,
+    )
+    .expect("baseline shard train");
+
+    // Stop after CKPT_EVERY steps.
+    let mut first = open();
+    let r1 = train_with_after_step_and_shard(
+        &mut first,
+        &mut NextToken::new(ACCUM).unwrap(),
+        batches(CKPT_EVERY * u64::from(ACCUM)),
+        &config_for(&b.0),
+        TableRule::Full,
+        &MonotonicClock::new(),
+        None,
+        &mut Hooks::default(),
+        None,
+        &shard,
+    )
+    .expect("first shard segment");
+    let ckpt = r1.final_checkpoint.clone().expect("checkpoint");
+    let state = ResumeState::read(&ckpt).expect("read shard checkpoint");
+    assert_eq!(
+        state.shard_sha256.as_deref(),
+        Some(shard.shard_sha256.as_str())
+    );
+    let start_idx = state.next_index;
+    assert_eq!(start_idx, CKPT_EVERY * u64::from(ACCUM));
+
+    // Mismatched shard digest is refused immediately without pulling batches.
+    let wrong_shard = ShardResume {
+        shard_sha256: "b".repeat(64),
+    };
+    let mut bad_p = open();
+    let err = train_with_after_step_and_shard(
+        &mut bad_p,
+        &mut NextToken::new(ACCUM).unwrap(),
+        std::iter::empty::<Result<WindowBatch, TrainError>>(),
+        &config_for(&b.0),
+        TableRule::Full,
+        &MonotonicClock::new(),
+        Some(state.clone()),
+        &mut Hooks::default(),
+        None,
+        &wrong_shard,
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("shard"),
+        "expected shard mismatch error, got: {err}"
+    );
+
+    // Wrong starting batch index is refused.
+    let mut wrong_idx_p = open();
+    let wrong_start = batches(total).into_iter().skip(start_idx as usize + 1);
+    let err = train_with_after_step_and_shard(
+        &mut wrong_idx_p,
+        &mut NextToken::new(ACCUM).unwrap(),
+        wrong_start,
+        &config_for(&b.0),
+        TableRule::Full,
+        &MonotonicClock::new(),
+        Some(state.clone()),
+        &mut Hooks::default(),
+        None,
+        &shard,
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("expected batch index"),
+        "expected cursor mismatch error, got: {err}"
+    );
+
+    // O(1) seeked resume: only batches `start_idx..total` are yielded (0..start_idx never touched).
+    let mut resumed = open();
+    let seeked = batches(total).into_iter().skip(start_idx as usize);
+    let r2 = train_with_after_step_and_shard(
+        &mut resumed,
+        &mut NextToken::new(ACCUM).unwrap(),
+        seeked,
+        &config_for(&b.0),
+        TableRule::Full,
+        &MonotonicClock::new(),
+        Some(state),
+        &mut Hooks::default(),
+        None,
+        &shard,
+    )
+    .expect("seeked shard resume");
+
+    assert_eq!(r2.optimizer_steps, STEPS);
+    assert_eq!(ru.steps.len(), r2.steps.len());
+    for (x, y) in ru.steps.iter().zip(&r2.steps) {
+        assert_eq!(x.optimizer_step, y.optimizer_step);
+        assert_eq!(x.lr.to_bits(), y.lr.to_bits());
+        assert_eq!(x.loss.to_bits(), y.loss.to_bits());
+        assert_eq!(x.grad_norm.to_bits(), y.grad_norm.to_bits());
+        assert_eq!(x.clip_coefficient.to_bits(), y.clip_coefficient.to_bits());
+    }
+    assert_eq!(
+        bits(&straight.read_parameters().unwrap()),
+        bits(&resumed.read_parameters().unwrap())
     );
 }

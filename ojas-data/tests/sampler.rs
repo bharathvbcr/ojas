@@ -1,9 +1,9 @@
 //! Seeded, epoch-based `(x, y)` batches over a token bin.
 
-use ojas_core::DataCursor;
+use ojas_core::{Budget, DataCursor};
 use ojas_data::{
-    BatchSampler, SamplerConfig, SamplerRngState, TokenBin, RNG_GENERATOR_FEISTEL4_SPLITMIX64,
-    RNG_STATE_BYTES, RNG_STATE_VERSION,
+    BatchSampler, PrefetchSampler, SamplerConfig, SamplerRngState, TokenBin,
+    RNG_GENERATOR_FEISTEL4_SPLITMIX64, RNG_STATE_BYTES, RNG_STATE_VERSION,
 };
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -289,4 +289,95 @@ fn rng_state_layout_is_exact_and_refuses_anything_else() {
         let err = SamplerRngState::decode(&v).unwrap_err();
         assert!(err.detail().contains("generator"), "{generator}: {err}");
     }
+}
+
+#[test]
+fn prefetch_matches_batch_sampler_across_epoch_wrap_rollback_and_resume() {
+    // 103 tokens, T = 8 -> 12 windows per epoch; B = 5 wraps epochs repeatedly.
+    let (_tmp, tokens) = bin(103);
+    let c = cfg(8, 5, 7);
+    let mut reference = BatchSampler::new(&tokens, c.clone()).unwrap();
+    let expected: Vec<_> = (0..18)
+        .map(|_| {
+            let b = reference.next_batch().unwrap();
+            (b, reference.cursor())
+        })
+        .collect();
+
+    let budget = Budget::new(1 << 20);
+    let mut prefetch = PrefetchSampler::new(tokens.clone(), c.clone(), 3, budget.clone()).unwrap();
+    assert_eq!(prefetch.windows_per_epoch(), 12);
+
+    // Pull first 7 batches (crosses 2 epoch boundaries), verify exact batch + cursor match.
+    for (want_batch, want_cursor) in &expected[..7] {
+        let (got_batch, got_cursor) = prefetch.next_batch().unwrap();
+        assert_eq!(&got_batch, want_batch);
+        assert_eq!(&got_cursor, want_cursor);
+        assert_eq!(prefetch.cursor(), *want_cursor);
+    }
+
+    // Simulate an error rollback to batch 3's cursor (reposition discards queued batches).
+    let rollback_cursor = expected[2].1;
+    prefetch.reposition(rollback_cursor).unwrap();
+    assert_eq!(prefetch.cursor(), rollback_cursor);
+    for (want_batch, want_cursor) in &expected[3..12] {
+        let (got_batch, got_cursor) = prefetch.next_batch().unwrap();
+        assert_eq!(&got_batch, want_batch);
+        assert_eq!(&got_cursor, want_cursor);
+    }
+
+    // Drop and verify budget returns to zero deterministically.
+    drop(prefetch);
+    assert_eq!(budget.live_bytes().unwrap(), 0);
+    assert!(
+        budget.peak_bytes() >= 5 * 8 * 2 * 4,
+        "peak_bytes {} should reflect queued prefetch buffers",
+        budget.peak_bytes()
+    );
+
+    // Checkpoint resume from batch 11's cursor.
+    let resume_cursor = expected[11].1;
+    let budget2 = Budget::new(1 << 20);
+    let mut resumed =
+        PrefetchSampler::resume(tokens, c, resume_cursor, 2, budget2.clone()).unwrap();
+    for (want_batch, want_cursor) in &expected[12..] {
+        let (got_batch, got_cursor) = resumed.next_batch().unwrap();
+        assert_eq!(&got_batch, want_batch);
+        assert_eq!(&got_cursor, want_cursor);
+    }
+    drop(resumed);
+    assert_eq!(budget2.live_bytes().unwrap(), 0);
+}
+
+#[test]
+fn prefetch_budget_is_bounded_refuses_too_small_and_releases_on_drop() {
+    let (_tmp, tokens) = bin(400);
+    let c = cfg(16, 4, 99);
+    let batch_bytes = (4 * 16 * 2 * std::mem::size_of::<u32>()) as u64;
+
+    // Depth 0 is refused.
+    assert!(PrefetchSampler::new(tokens.clone(), c.clone(), 0, Budget::new(1 << 20)).is_err());
+
+    // Cap smaller than one batch is refused immediately with zero peak.
+    let tiny = Budget::new(batch_bytes - 1);
+    assert!(PrefetchSampler::new(tokens.clone(), c.clone(), 2, tiny.clone()).is_err());
+    assert_eq!(tiny.live_bytes().unwrap(), 0);
+    assert_eq!(tiny.peak_bytes(), 0);
+
+    // Depth 3 with room for 3 batches: peak never exceeds 3 * batch_bytes and live returns to 0.
+    let exact = Budget::new(batch_bytes * 3);
+    let mut prefetch = PrefetchSampler::new(tokens, c, 3, exact.clone()).unwrap();
+    assert_eq!(prefetch.batch_bytes_per_item(), batch_bytes);
+    for _ in 0..10 {
+        let _ = prefetch.next_batch().unwrap();
+    }
+    assert!(
+        exact.peak_bytes() <= batch_bytes * 3,
+        "peak {} exceeded cap {}",
+        exact.peak_bytes(),
+        batch_bytes * 3
+    );
+    assert!(exact.peak_bytes() >= batch_bytes);
+    drop(prefetch);
+    assert_eq!(exact.live_bytes().unwrap(), 0);
 }

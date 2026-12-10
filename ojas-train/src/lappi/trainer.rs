@@ -433,6 +433,12 @@ pub trait Objective {
     /// Plan one micro-batch. Called once per batch, before any of its sequences runs.
     fn plan(&mut self, batch: &Self::Batch) -> Result<MicroBatchPlan, TrainError>;
 
+    /// Plan one micro-batch by value so objectives that forward its buffers can move them into
+    /// [`SequenceWork`] without cloning. Defaults to [`Self::plan`].
+    fn plan_owned(&mut self, batch: Self::Batch) -> Result<MicroBatchPlan, TrainError> {
+        self.plan(&batch)
+    }
+
     /// The outside loss's gradient at sequence `seq` of the batch last planned: `hidden` is
     /// `[positions.len(), width]`, row-major; returns the same shape. Accumulates the host
     /// parameters' own gradients as a side effect.
@@ -630,6 +636,35 @@ impl EpochLink {
     }
 }
 
+/// Identity of a `TokenBin`-backed data shard for `O(1)` cursor-based resume.
+///
+/// When supplied to [`train_with_after_step_and_shard`], checkpoints record `shard_sha256`
+/// alongside `next_index`. On resume at `start_index > 0`, the trainer checks that the shard
+/// digest matches the checkpoint and that the first yielded batch has `index() == start_index`,
+/// avoiding an `O(start_index)` prefix replay and SHA-256 scan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShardResume {
+    /// 64-character lowercase hex SHA-256 digest of the token shard.
+    pub shard_sha256: String,
+}
+
+impl ShardResume {
+    fn validate(&self) -> Result<(), TrainError> {
+        if self.shard_sha256.len() != 64
+            || !self
+                .shard_sha256
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err(TrainError::Refused(format!(
+                "shard_sha256 {:?} is not a 64-character lowercase hex digest",
+                self.shard_sha256
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// A checkpoint read back: where the run was and what it had done.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResumeState {
@@ -648,6 +683,9 @@ pub struct ResumeState {
     pub steps: Vec<StepRecord>,
     pub channel_log: Vec<(String, Vec<f64>)>,
     pub consumed_digest: String,
+    pub consumed_n: u64,
+    /// Optional SHA-256 of the `TokenBin` shard recorded for `O(1)` cursor-based resume.
+    pub shard_sha256: Option<String>,
     pub host_entries: Vec<ParamSpec>,
     pub host_values: Vec<Vec<f32>>,
     /// Each host entry's moments and its own AdamW step count.
@@ -740,7 +778,7 @@ where
     I: IntoIterator<Item = Result<O::Batch, TrainError>>,
 {
     train_core(
-        provider, objective, batches, cfg, rule, clock, resume, hooks, None,
+        provider, objective, batches, cfg, rule, clock, resume, hooks, None, None,
     )
 }
 
@@ -783,6 +821,45 @@ where
         resume,
         hooks,
         Some(after_step),
+        None,
+    )
+}
+
+/// [`train_with_after_step`] with `TokenBin` shard identity for `O(1)` cursor-based resume.
+///
+/// Checkpoints written during this run record `shard.shard_sha256`. When resuming from a
+/// checkpoint that recorded the same `shard_sha256`, the caller may seek `batches` directly to
+/// `resume.next_index` and the loop verifies the shard digest and starting batch index in `O(1)`
+/// time instead of re-reading and hashing `0..next_index`.
+#[allow(clippy::too_many_arguments)]
+pub fn train_with_after_step_and_shard<P, O, I>(
+    provider: &mut P,
+    objective: &mut O,
+    batches: I,
+    cfg: &TrainConfig,
+    rule: TableRule<'_>,
+    clock: &dyn Clock,
+    resume: Option<ResumeState>,
+    hooks: &mut Hooks<'_>,
+    after_step: Option<&mut AfterStep<'_, P>>,
+    shard: &ShardResume,
+) -> Result<TrainResult, TrainError>
+where
+    P: StepProvider,
+    O: Objective,
+    I: IntoIterator<Item = Result<O::Batch, TrainError>>,
+{
+    train_core(
+        provider,
+        objective,
+        batches,
+        cfg,
+        rule,
+        clock,
+        resume,
+        hooks,
+        after_step,
+        Some(shard),
     )
 }
 
@@ -797,6 +874,7 @@ fn train_core<P, O, I>(
     resume: Option<ResumeState>,
     hooks: &mut Hooks<'_>,
     mut after_step: Option<&mut AfterStep<'_, P>>,
+    shard: Option<&ShardResume>,
 ) -> Result<TrainResult, TrainError>
 where
     P: StepProvider,
@@ -832,6 +910,9 @@ where
             cfg.schedule.peak_lr(),
             cfg.optimizer.lr
         )));
+    }
+    if let Some(s) = shard {
+        s.validate()?;
     }
     // Frozen entries have no gradient, moments or step: the optimizer table, the per-entry
     // vectors and the provider's bank are all the trainable subsequence.
@@ -906,6 +987,8 @@ where
     let mut channel_log: Vec<(String, Vec<f64>)> = Vec::new();
     let mut start_index = 0u64;
     let mut resume_digest: Option<String> = None;
+    let mut resume_consumed_n = 0u64;
+    let mut resume_shard_sha256: Option<String> = None;
     let mut epoch_link: Option<EpochLink> = None;
     let mut resumed_from: Option<PathBuf> = None;
     if let Some(r) = resume {
@@ -983,6 +1066,8 @@ where
         channel_log = r.channel_log;
         start_index = r.next_index;
         resume_digest = Some(r.consumed_digest);
+        resume_consumed_n = r.consumed_n;
+        resume_shard_sha256 = r.shard_sha256;
         epoch_link = r.epoch_link;
     } else if provider.step_count() != 0 {
         return Err(TrainError::Refused(format!(
@@ -1004,44 +1089,74 @@ where
     let mut pending: Option<O::Batch> = None;
 
     // ---- a resume rebuilds the data side and proves it is the same data ------------------
-    if start_index > 0 {
-        let mut skipped = 0u64;
-        loop {
-            let Some(b) = source.next() else {
+    let shard_fast_resume = match (shard, resume_shard_sha256.as_deref()) {
+        (Some(s), Some(saved)) => {
+            if saved != s.shard_sha256 {
                 return Err(TrainError::Refused(format!(
-                    "resume wanted batch index {start_index} but the source ended first; this is not \
-                     the source the checkpoint was taken from"
+                    "checkpoint was taken on shard {saved} but this run opened shard {}",
+                    s.shard_sha256
                 )));
-            };
+            }
+            true
+        }
+        _ => false,
+    };
+    if shard_fast_resume && start_index > 0 {
+        // O(1) cursor-based resume for TokenBin-backed runs: shard identity matched above, so
+        // chain the consumed prefix onto the checkpoint's digest and verify the seeked cursor.
+        if let Some(saved_digest) = &resume_digest {
+            consumed = ConsumedPrefix::continuing(saved_digest, resume_consumed_n);
+        }
+        if let Some(b) = source.next() {
             let b = b?;
-            if skipped >= max_micro {
-                return Err(TrainError::Refused(format!(
-                    "skipped {skipped} batches without reaching index {start_index}"
-                )));
-            }
-            if b.index() < start_index {
-                b.fold_into(&mut consumed)?;
-                skipped += 1;
-                continue;
-            }
             if b.index() != start_index {
                 return Err(TrainError::Refused(format!(
-                    "resume wanted batch index {start_index} but the source jumped to {}",
+                    "shard resume expected batch index {start_index} but the source yielded {}",
                     b.index()
                 )));
             }
             pending = Some(b);
-            break;
         }
-    }
-    if let Some(want) = &resume_digest
-        && &consumed.hexdigest() != want
-    {
-        return Err(TrainError::Refused(format!(
-            "the {start_index} batch(es) before the resume point hash to {} but the checkpoint \
-             recorded {want}: same seed and epoch, different batches",
-            consumed.hexdigest()
-        )));
+    } else {
+        if start_index > 0 {
+            let mut skipped = 0u64;
+            loop {
+                let Some(b) = source.next() else {
+                    return Err(TrainError::Refused(format!(
+                        "resume wanted batch index {start_index} but the source ended first; this is not \
+                         the source the checkpoint was taken from"
+                    )));
+                };
+                let b = b?;
+                if skipped >= max_micro {
+                    return Err(TrainError::Refused(format!(
+                        "skipped {skipped} batches without reaching index {start_index}"
+                    )));
+                }
+                if b.index() < start_index {
+                    b.fold_into(&mut consumed)?;
+                    skipped += 1;
+                    continue;
+                }
+                if b.index() != start_index {
+                    return Err(TrainError::Refused(format!(
+                        "resume wanted batch index {start_index} but the source jumped to {}",
+                        b.index()
+                    )));
+                }
+                pending = Some(b);
+                break;
+            }
+        }
+        if let Some(want) = &resume_digest
+            && &consumed.hexdigest() != want
+        {
+            return Err(TrainError::Refused(format!(
+                "the {start_index} batch(es) before the resume point hash to {} but the checkpoint \
+                 recorded {want}: same seed and epoch, different batches",
+                consumed.hexdigest()
+            )));
+        }
     }
 
     let mut group = Group {
@@ -1100,7 +1215,7 @@ where
         last_index = Some(index);
         batch.fold_into(&mut consumed)?;
 
-        let plan = objective.plan(&batch)?;
+        let plan = objective.plan_owned(batch)?;
         if plan.sequences.is_empty() {
             return Err(TrainError::Refused(format!(
                 "batch {index} planned no sequence"
@@ -1290,6 +1405,7 @@ where
                     channel_log: &channel_log,
                     consumed: &consumed,
                     epoch_link: epoch_link.as_ref(),
+                    shard_sha256: shard.map(|s| s.shard_sha256.as_str()),
                 };
                 last_checkpoint = Some(write_checkpoint(
                     &policy.dir,
@@ -1350,6 +1466,7 @@ where
                 channel_log: &channel_log,
                 consumed: &consumed,
                 epoch_link: epoch_link.as_ref(),
+                shard_sha256: shard.map(|s| s.shard_sha256.as_str()),
             };
             last_checkpoint = Some(write_checkpoint(
                 &policy.dir,
@@ -1611,6 +1728,7 @@ struct CheckpointBody<'a> {
     channel_log: &'a [(String, Vec<f64>)],
     consumed: &'a ConsumedPrefix,
     epoch_link: Option<&'a EpochLink>,
+    shard_sha256: Option<&'a str>,
 }
 
 fn checkpoint_name(step: u64) -> String {
@@ -1755,6 +1873,8 @@ fn write_checkpoint<P: StepProvider, O: Objective>(
     // Only a run of several epochs records its count: a one-epoch body is byte-for-byte what it
     // was before epochs existed.
     let epochs_json = (body.epochs > 1).then(|| ("epochs", Value::from(body.epochs)));
+    // Only a TokenBin-backed shard run records shard_sha256: other runs' checkpoints are unchanged.
+    let shard_json = body.shard_sha256.map(|s| ("shard_sha256", Value::from(s)));
     let body_json = obj([
         ("format", Value::from(CHECKPOINT_FORMAT)),
         ("epoch", Value::from(body.epoch)),
@@ -1812,7 +1932,8 @@ fn write_checkpoint<P: StepProvider, O: Objective>(
     ]
     .into_iter()
     .chain(epoch_link_json)
-    .chain(epochs_json))?;
+    .chain(epochs_json)
+    .chain(shard_json))?;
     write_synced(
         &staging.join("trainer.json"),
         dumps(&body_json, CANONICAL)?.as_bytes(),
@@ -2134,6 +2255,25 @@ impl ResumeState {
                 p.display()
             )));
         }
+        let shard_sha256 = match v.field_opt("shard_sha256").map_err(|e| io(p, e))? {
+            None => None,
+            Some(s) => {
+                let digest = s
+                    .as_str()
+                    .ok()
+                    .filter(|d| {
+                        d.len() == 64 && d.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                    })
+                    .ok_or_else(|| {
+                        TrainError::Refused(format!(
+                            "{}: shard_sha256 is not a sha256 hex digest",
+                            p.display()
+                        ))
+                    })?
+                    .to_string();
+                Some(digest)
+            }
+        };
         let state = Self {
             dir: ckpt_dir.to_path_buf(),
             epoch,
@@ -2151,6 +2291,8 @@ impl ResumeState {
                 .as_str()
                 .map_err(|_| TrainError::Refused("consumed_digest".into()))?
                 .to_string(),
+            consumed_n: as_u64(&v, "consumed_n", p)?,
+            shard_sha256,
             host_entries,
             host_values,
             host_state,
