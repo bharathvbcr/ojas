@@ -60,6 +60,7 @@ use ojas_cpu::{
 use ojas_data::{Batch, BatchSampler, DataError, SamplerConfig, TokenBin};
 use ojas_io::quote;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 
 use crate::block::{bind, forward_loss, ActivationCheckpoint, Rope};
 use crate::init::{fnv1a, fnv1a_extend};
@@ -349,6 +350,9 @@ pub struct Trainer<B: Backend> {
     /// partly updated; read through [`Trainer::state`]. Atomic so a `&self`
     /// path ([`Trainer::save`]) can poison.
     pub(crate) poisoned: AtomicBool,
+    /// The first error that poisoned this trainer; read through
+    /// [`Trainer::poison_cause`].
+    pub(crate) poison_cause: OnceLock<String>,
     /// A step whose optimizer updates all applied, but whose closing
     /// `sync` timed out ([`OjasError::WaitTimeout`]): the device may still
     /// be finishing it. The next step, save or parameter read settles it
@@ -605,6 +609,7 @@ impl<B: Backend> Trainer<B> {
             sampler,
             cursor,
             poisoned: AtomicBool::new(false),
+            poison_cause: OnceLock::new(),
             pending_settle: AtomicBool::new(false),
             run,
             optimizer_scratch,
@@ -650,6 +655,17 @@ impl<B: Backend> Trainer<B> {
         }
     }
 
+    /// The first error that poisoned this trainer, if [`Self::state`] is
+    /// [`TrainState::Poisoned`].
+    pub fn poison_cause(&self) -> Option<&str> {
+        self.poison_cause.get().map(String::as_str)
+    }
+
+    fn poison(&self, err: &OjasError) {
+        let _ = self.poison_cause.set(err.to_string());
+        self.poisoned.store(true, Ordering::Release);
+    }
+
     /// Whether a step's closing `sync` timed out and has not been settled
     /// yet (see [`Self::step`]). The trainer is still [`TrainState::Ready`].
     pub fn pending_settle(&self) -> bool {
@@ -673,7 +689,7 @@ impl<B: Backend> Trainer<B> {
             }
             Err(err @ OjasError::WaitTimeout { .. }) => Err(err),
             Err(err) => {
-                self.poisoned.store(true, Ordering::Release);
+                self.poison(&err);
                 self.pending_settle.store(false, Ordering::Release);
                 Err(err)
             }
@@ -908,7 +924,7 @@ impl<B: Backend> Trainer<B> {
         budget.check_room(self.optimizer_scratch)?;
         // Steps 5-6: an error here leaves parameters partly updated.
         if let Err(err) = self.apply(&grads, &configs) {
-            self.poisoned.store(true, Ordering::Release);
+            self.poison(&err);
             return Err(err);
         }
         // Step 6: the one wait for the device.
@@ -928,14 +944,14 @@ impl<B: Backend> Trainer<B> {
                 return Err(err);
             }
             Err(err) => {
-                self.poisoned.store(true, Ordering::Release);
+                self.poison(&err);
                 return Err(err);
             }
         }
         let loss = match self.read_loss(&loss_sum) {
             Ok(loss) => loss,
             Err(err) => {
-                self.poisoned.store(true, Ordering::Release);
+                self.poison(&err);
                 return Err(err);
             }
         };
