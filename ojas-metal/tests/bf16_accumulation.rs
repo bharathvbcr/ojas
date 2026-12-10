@@ -136,8 +136,16 @@ fn linear_forward_and_backward_accumulate_in_bf16() {
     assert_eq!(yb_bf16.to_bits(), 1.0f32.to_bits());
 
     // Multi-row, multi-col bit-exactness against host bf16 GEMM on random data,
-    // with F32 operands, Bf16 operands, Autocast(Bf16), and unaligned views.
-    for &(rows, kin, nout) in &[(3usize, 17usize, 5usize), (19, 64, 37)] {
+    // with F32 operands, Bf16 operands, Autocast(Bf16), and unaligned views,
+    // covering 1x1x1, tile-aligned (16x16), and non-tile-aligned multi-tile shapes.
+    for &(rows, kin, nout) in &[
+        (1usize, 1usize, 1usize),
+        (3, 17, 5),
+        (16, 16, 16),
+        (17, 33, 19),
+        (19, 64, 37),
+        (33, 50, 35),
+    ] {
         let xd = values(rows * kin, 101, 1.0);
         let wd = values(nout * kin, 102, 1.0);
         let bd = values(nout, 103, 0.5);

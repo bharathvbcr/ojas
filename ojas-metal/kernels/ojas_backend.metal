@@ -141,9 +141,17 @@ inline float ojas_bf16(float v)
     return as_type<float>(outb);
 }
 
+#define BF16_GEMM_TILE 16u
+
 /// Step-by-step bf16-accumulating GEMM: each operand element, product,
 /// running sum and optional bias addition is rounded to nearest-even bf16.
 /// `flags`: bit 0 trans_a, bit 1 trans_b, bit 2 has_bias.
+///
+/// 2D threadgroup-tiled (`BF16_GEMM_TILE x BF16_GEMM_TILE` output tile,
+/// `256` threads per threadgroup): stages rounded `A` and `B` slices into
+/// padded threadgroup memory with coalesced loads across NN, TN, and NT, and
+/// accumulates in strictly ascending `k` order (`0 .. min(tile, k - k0)`) so
+/// every output bit matches the scalar ascending-`k` reference.
 kernel void ojas_gemm_bf16_accum(
     device const float *a [[buffer(0)]],
     device const float *b [[buffer(1)]],
@@ -153,24 +161,69 @@ kernel void ojas_gemm_bf16_accum(
     constant uint &n [[buffer(5)]],
     constant uint &k [[buffer(6)]],
     constant uint &flags [[buffer(7)]],
-    uint2 gid [[thread_position_in_grid]])
+    uint2 tgpig [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
 {
-    const uint col = gid.x;
-    const uint row = gid.y;
-    if (col >= n || row >= m) return;
+    threadgroup float ta[BF16_GEMM_TILE][BF16_GEMM_TILE + 1u];
+    threadgroup float tb[BF16_GEMM_TILE][BF16_GEMM_TILE + 1u];
+
+    const uint local_col = tid % BF16_GEMM_TILE;
+    const uint local_row = tid / BF16_GEMM_TILE;
+    const uint tile_row0 = tgpig.y * BF16_GEMM_TILE;
+    const uint tile_col0 = tgpig.x * BF16_GEMM_TILE;
+    const uint row = tile_row0 + local_row;
+    const uint col = tile_col0 + local_col;
+
     const bool trans_a = (flags & 1u) != 0u;
     const bool trans_b = (flags & 2u) != 0u;
     const bool has_bias = (flags & 4u) != 0u;
+
     float acc = 0.0f;
-    for (uint p = 0u; p < k; ++p) {
-        const float av = ojas_bf16(trans_a ? a[(ulong)p * m + row] : a[(ulong)row * k + p]);
-        const float bv = ojas_bf16(trans_b ? b[(ulong)col * k + p] : b[(ulong)p * n + col]);
-        acc = ojas_bf16(acc + ojas_bf16(av * bv));
+    for (uint k0 = 0u; k0 < k; k0 += BF16_GEMM_TILE) {
+        if (trans_a) {
+            // A is [K, M] row-major: consecutive local_col reads consecutive rows.
+            const uint a_row = tile_row0 + local_col;
+            const uint a_k = k0 + local_row;
+            ta[local_col][local_row] =
+                (a_row < m && a_k < k) ? ojas_bf16(a[(ulong)a_k * m + a_row]) : 0.0f;
+        } else {
+            // A is [M, K] row-major: consecutive local_col reads consecutive k.
+            const uint a_k = k0 + local_col;
+            ta[local_row][local_col] =
+                (row < m && a_k < k) ? ojas_bf16(a[(ulong)row * k + a_k]) : 0.0f;
+        }
+
+        if (trans_b) {
+            // B is [N, K] row-major: consecutive local_col reads consecutive k.
+            const uint b_col = tile_col0 + local_row;
+            const uint b_k = k0 + local_col;
+            tb[local_col][local_row] =
+                (b_col < n && b_k < k) ? ojas_bf16(b[(ulong)b_col * k + b_k]) : 0.0f;
+        } else {
+            // B is [K, N] row-major: consecutive local_col reads consecutive cols.
+            const uint b_k = k0 + local_row;
+            tb[local_row][local_col] =
+                (b_k < k && col < n) ? ojas_bf16(b[(ulong)b_k * n + col]) : 0.0f;
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint k_end = min(BF16_GEMM_TILE, k - k0);
+        if (row < m && col < n) {
+            for (uint s = 0u; s < k_end; ++s) {
+                acc = ojas_bf16(acc + ojas_bf16(ta[local_row][s] * tb[s][local_col]));
+            }
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    if (has_bias) {
-        acc = ojas_bf16(acc + ojas_bf16(bias[col]));
+
+    if (row < m && col < n) {
+        if (has_bias) {
+            acc = ojas_bf16(acc + ojas_bf16(bias[col]));
+        }
+        c[(ulong)row * n + col] = acc;
     }
-    c[(ulong)row * n + col] = acc;
 }
 
 // Round each f32 to bf16 and widen it back. This kernel takes no status word:
