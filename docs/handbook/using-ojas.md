@@ -64,7 +64,11 @@ Depth: [ojas-core README](../../ojas-core/README.md), [dtype-policy.md](../dtype
 
 `GemmProvider::select(numerics, backend)` (`ojas-core/src/backend.rs:56`, `:83`) maps the pair to an implementation: Exact picks the CPU reference or tessl's fixed-order Metal GEMM; Fast picks Accelerate on macOS CPU, tessl TensorOps on Metal, a portable tile elsewhere. Accelerate, MPS and MLX never serve Exact. `BackendCore::numerics` (`ojas-core/src/backend.rs:948`) reports a backend's tier: the trait default is Exact (and so is `Numerics::default()`, `ojas-core/src/backend.rs:40-45`), but the concrete backends start at Fast: `CpuBackend::new` and `with_threads` (`ojas-cpu/src/backend.rs:116-131`) and `MetalBackend` (`ojas-metal/src/backend.rs:301`). Opt in to the reference tier with `.with_numerics(Numerics::Exact)` (`ojas-cpu/src/backend.rs:135`).
 
-**bf16 autocast.** `Autocast<B>` (`ojas-core/src/autocast.rs:464`, `new` at `:470`) wraps any `Backend`. `autocast_region(AutocastMode::Bf16)` (`ojas-core/src/backend.rs:1179`) returns an `AutocastGuard` (`ojas-core/src/autocast.rs:436`); while it is alive, matmul-class ops on that thread round untagged f32 operands and activation outputs to bf16 values held in f32 storage. Real bf16 storage comes from `DType::Bf16` tensors you hold yourself (`to_bf16` `ojas-core/src/backend.rs:1124`, `cast_bf16` `:1064`, `bf16_operands` `:1111`). The helpers `bf16_to_f32` / `f32_to_bf16` / `round_f32_to_bf16` are at `ojas-core/src/autocast.rs:66`, `:89`, `:99`.
+**bf16 autocast.** `Autocast<B>` (`ojas-core/src/autocast.rs`) wraps any `Backend` (including the private, optional `ojas-cuda` sibling's `CudaBackend`, which implements on-device `cast_bf16` and reports `native_bf16_compute()` when `GemmEngine::CublasBf16` is active; `ojas` itself never depends on `ojas-cuda`). `Autocast<B>` implements `Clone` whenever `B: Clone`, sharing the same per-thread region stack via `Arc`. `autocast_region(AutocastMode::Bf16)` (`ojas-core/src/backend.rs`) returns an `AutocastGuard` (`ojas-core/src/autocast.rs`); while it is alive, matmul-class ops on that thread round untagged f32 operands and activation outputs:
+- On backends where `BackendCore::native_bf16_compute()` is `true`, ops that accept `Bf16` operands allocate 2-byte `DType::Bf16` copies via `to_bf16` (cutting saved activation memory in half).
+- On backends where `native_bf16_compute()` is `false` (CPU and wgpu), copies stay 4-byte rounded `F32` tensors via `cast_bf16` so those backends avoid double 2-byte plus 4-byte widening scratch.
+
+Real bf16 storage can also be held explicitly with `DType::Bf16` tensors (`to_bf16`, `cast_bf16`, `bf16_operands`, `native_bf16_compute` in `ojas-core/src/backend.rs`). The helpers `bf16_to_f32` / `f32_to_bf16` / `round_f32_to_bf16` are in `ojas-core/src/autocast.rs`.
 
 From the test that pins the rounded-product contract (`ojas-cpu/tests/autocast_linear.rs:46-56`, trimmed):
 
@@ -81,8 +85,8 @@ The trainer applies the same switch from config: `TrainConfig::autocast` (`ojas-
 **Gotchas.**
 
 - `autocast_region(Bf16)` on a bare backend is `OjasError::Unsupported`: only `Autocast` owns the region stack (`ojas-core/src/backend.rs:1174-1190`). Wrap first.
-- The guard is not `Send`, and a region is a per-thread stack on one `Autocast` value, not a process global (`ojas-core/src/autocast.rs:3-4`, `:434`). Bind the guard (`#[must_use]`).
-- Norms, embeddings, the loss, the optimizer and the gated delta rule stay f32 inside a region (`ojas-core/src/autocast.rs:11-13`). A bf16 region does not make a model "a bf16 model".
+- The guard is not `Send`, and a region is a per-thread stack shared across clones of one `Autocast` value, not a process global (`ojas-core/src/autocast.rs`). Bind the guard (`#[must_use]`). Dropping nested `AutocastGuard` values out of order removes only the matching frame ID without poisoning the wrapper; `OjasError::Poisoned` is reserved strictly for mutex panics.
+- Norms, embeddings, the loss, the optimizer and the gated delta rule stay f32 inside a region (`ojas-core/src/autocast.rs`). A bf16 region does not make a model "a bf16 model".
 - Exact is not exact everywhere: on Metal only the linear products and `conv2d_forward` GEMMs honour it (`ojas-core/src/backend.rs:944-947`), and the Apple GPU flushes subnormals to zero, so CPU-Exact bit identity holds only when no value is subnormal (`ojas-core/src/backend.rs:59-65`).
 
 Depth: [dtype-policy.md](../dtype-policy.md), [bench-gpu-vs-torch.md](../bench-gpu-vs-torch.md), [ojas-simd README](../../ojas-simd/README.md) (the Fast tier).

@@ -1,14 +1,19 @@
 //! Dynamic bf16 autocast for any [`Backend`].
 //!
-//! A region is a per-thread stack on one [`Autocast`] value, not a process
-//! global. Inside a [`AutocastMode::Bf16`] region, matmul-class ops round
-//! untagged f32 operands and their activation outputs, into rounded `F32`
-//! copies. A `Bf16` tensor the caller holds passes through to the
-//! matmul-class ops that take it ([`crate::BackendCore::bf16_operands`]); the region
-//! itself never makes `Bf16` storage, since every backend would widen it
-//! back to `f32`. Outputs stay `F32`, rounded. The storage
-//! compute tag records that the bits are already rounded, so a second cast
-//! clones.
+//! A region is a per-thread stack on one [`Autocast`] value (shared across
+//! clones of that wrapper), not a process global. Inside a
+//! [`AutocastMode::Bf16`] region, matmul-class ops round untagged f32 operands
+//! and their activation outputs:
+//! - On backends where [`crate::BackendCore::native_bf16_compute`] is `true`,
+//!   ops that accept `Bf16` operands allocate 2-byte `DType::Bf16` copies via
+//!   `to_bf16`.
+//! - Otherwise (`native_bf16_compute() == false`, e.g. CPU and wgpu), copies
+//!   are rounded 4-byte `F32` tensors via `cast_bf16`, avoiding double 2-byte
+//!   plus 4-byte widening scratch.
+//!
+//! A `Bf16` tensor the caller holds passes through to the matmul-class ops that
+//! take it ([`crate::BackendCore::bf16_operands`]). The storage compute tag
+//! records that the bits are already rounded, so a second cast clones.
 //! Norms, embeddings, the loss, the optimizer and the gated delta rule (its
 //! state is a running sum over the whole sequence) stay f32. A device tensor
 //! is never downloaded to round it.
@@ -436,27 +441,22 @@ fn pop(shared: &Shared, thread: ThreadId, id: u64) {
             shared.depth.fetch_or(POISON_BIT, Ordering::Release);
             return Ok(());
         }
-        let Some(stack) = state.threads.get_mut(&thread) else {
-            state.poisoned = true;
-            shared.depth.fetch_or(POISON_BIT, Ordering::Release);
-            return Ok(());
-        };
-        if stack.last().is_some_and(|frame| frame.id == id) {
-            stack.pop();
-            if stack.is_empty() {
-                state.threads.remove(&thread);
+        if let Some(stack) = state.threads.get_mut(&thread) {
+            if let Some(pos) = stack.iter().rposition(|frame| frame.id == id) {
+                stack.remove(pos);
+                if stack.is_empty() {
+                    state.threads.remove(&thread);
+                }
+                shared.depth.fetch_sub(1, Ordering::Release);
             }
-            shared.depth.fetch_sub(1, Ordering::Release);
-        } else {
-            state.poisoned = true;
-            shared.depth.fetch_or(POISON_BIT, Ordering::Release);
         }
         Ok(())
     });
 }
 
 /// Ends one autocast region when dropped. Not `Send`: the frame belongs to
-/// the thread that entered it. Dropping out of order poisons the wrapper.
+/// the thread that entered it. Dropping out of order removes only this
+/// guard's frame by ID without poisoning the wrapper.
 #[must_use = "the guard ends the autocast region when dropped; bind it"]
 pub struct AutocastGuard {
     pop: Option<Box<dyn FnOnce()>>,
@@ -484,11 +484,20 @@ impl Drop for AutocastGuard {
     }
 }
 
-/// Policy wrapper. Delegates every op to `inner`. Not `Clone`: two wrappers
-/// do not share a region stack.
+/// Policy wrapper. Delegates every op to `inner`. Cloning an `Autocast<B>`
+/// clones `inner` and shares the same per-thread region stack via `Arc`.
 pub struct Autocast<B: Backend> {
     inner: B,
     shared: Arc<Shared>,
+}
+
+impl<B: Backend + Clone> Clone for Autocast<B> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            shared: Arc::clone(&self.shared),
+        }
+    }
 }
 
 impl<B: Backend> Autocast<B> {
@@ -534,19 +543,28 @@ impl<B: Backend> Autocast<B> {
         })
     }
 
-    /// An operand of an op that rounds in a region: a `Bf16` tensor or an
-    /// already-rounded `F32` one as it is, otherwise a rounded `F32` copy
-    /// (`cast_bf16`). `Bf16` storage reaches a kernel only when the caller
-    /// holds it (a resident bf16 tensor, which only the matmul-class ops of
-    /// [`crate::BackendCore::bf16_operands`] take). The copy is never `Bf16`, even when
-    /// the inner backend takes it: every backend widens a `Bf16` operand
-    /// back to `f32`, so a `Bf16` copy would cost 2 bytes plus the op's
-    /// 4-byte widened scratch per element, where this one costs 4, for the
-    /// same bits (gp-bf16-compute-tier, 2026-10-11).
+    /// An operand of a matmul-class op that requires `F32` storage: an
+    /// already-rounded `F32` tensor (or `Bf16` tensor) as it is, otherwise a
+    /// rounded 4-byte `F32` copy (`cast_bf16`).
     fn prep<'a>(&self, tensor: &'a Tensor) -> Result<Operand<'a>, OjasError> {
         if !self.region()? || tensor.dtype() == DType::Bf16 || tensor.compute_tag() == COMPUTE_BF16
         {
             return Ok(Operand::Same(tensor));
+        }
+        Ok(Operand::Rounded(self.round_new(tensor)?))
+    }
+
+    /// An operand of a matmul-class op that accepts `DType::Bf16` storage:
+    /// when `inner.native_bf16_compute()` is `true`, allocates a 2-byte
+    /// `DType::Bf16` copy via `to_bf16`; otherwise keeps the 4-byte `cast_bf16`
+    /// path so CPU and wgpu avoid double 2-byte plus 4-byte widening scratch.
+    fn prep_bf16<'a>(&self, tensor: &'a Tensor) -> Result<Operand<'a>, OjasError> {
+        if !self.region()? || tensor.dtype() == DType::Bf16 || tensor.compute_tag() == COMPUTE_BF16
+        {
+            return Ok(Operand::Same(tensor));
+        }
+        if self.inner.native_bf16_compute() {
+            return Ok(Operand::Rounded(self.round_new_bf16(tensor)?));
         }
         Ok(Operand::Rounded(self.round_new(tensor)?))
     }
@@ -557,9 +575,27 @@ impl<B: Backend> Autocast<B> {
         Ok(rounded)
     }
 
+    fn round_new_bf16(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
+        let rounded = self.inner.to_bf16(tensor)?;
+        rounded.set_compute_tag(COMPUTE_BF16);
+        Ok(rounded)
+    }
+
     fn emit(&self, tensor: Tensor) -> Result<Tensor, OjasError> {
-        if !self.region()? || tensor.compute_tag() == COMPUTE_BF16 {
+        if !self.region()? || tensor.dtype() == DType::Bf16 || tensor.compute_tag() == COMPUTE_BF16
+        {
             return Ok(tensor);
+        }
+        self.round_new(&tensor)
+    }
+
+    fn emit_bf16(&self, tensor: Tensor) -> Result<Tensor, OjasError> {
+        if !self.region()? || tensor.dtype() == DType::Bf16 || tensor.compute_tag() == COMPUTE_BF16
+        {
+            return Ok(tensor);
+        }
+        if self.inner.native_bf16_compute() {
+            return self.round_new_bf16(&tensor);
         }
         self.round_new(&tensor)
     }
@@ -638,6 +674,10 @@ impl<B: Backend> BackendCore for Autocast<B> {
 
     fn bf16_operands(&self) -> bool {
         self.inner.bf16_operands()
+    }
+
+    fn native_bf16_compute(&self) -> bool {
+        self.inner.native_bf16_compute()
     }
 
     fn to_bf16(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
@@ -1173,10 +1213,10 @@ impl<B: Backend> BackendModule for Autocast<B> {
     }
 
     fn linear_forward(&self, input: &Tensor, weight: &Tensor) -> Result<Tensor, OjasError> {
-        let input = self.prep(input)?;
-        let weight = self.prep(weight)?;
+        let input = self.prep_bf16(input)?;
+        let weight = self.prep_bf16(weight)?;
         let out = self.inner.linear_forward(&input, &weight)?;
-        self.emit(out)
+        self.emit_bf16(out)
     }
 
     fn linear_backward(
@@ -1185,12 +1225,12 @@ impl<B: Backend> BackendModule for Autocast<B> {
         weight: &Tensor,
         grad_output: &Tensor,
     ) -> Result<(Tensor, Tensor), OjasError> {
-        let input = self.prep(input)?;
-        let weight = self.prep(weight)?;
-        let grad_output = self.prep(grad_output)?;
+        let input = self.prep_bf16(input)?;
+        let weight = self.prep_bf16(weight)?;
+        let grad_output = self.prep_bf16(grad_output)?;
         let (grad_input, grad_weight) =
             self.inner.linear_backward(&input, &weight, &grad_output)?;
-        Ok((self.emit(grad_input)?, self.keep_f32(grad_weight)))
+        Ok((self.emit_bf16(grad_input)?, self.keep_f32(grad_weight)))
     }
 
     fn linear_backward_input(
@@ -1199,13 +1239,13 @@ impl<B: Backend> BackendModule for Autocast<B> {
         weight: &Tensor,
         grad_output: &Tensor,
     ) -> Result<Tensor, OjasError> {
-        let input = self.prep(input)?;
-        let weight = self.prep(weight)?;
-        let grad_output = self.prep(grad_output)?;
+        let input = self.prep_bf16(input)?;
+        let weight = self.prep_bf16(weight)?;
+        let grad_output = self.prep_bf16(grad_output)?;
         let grad_input = self
             .inner
             .linear_backward_input(&input, &weight, &grad_output)?;
-        self.emit(grad_input)
+        self.emit_bf16(grad_input)
     }
 
     /// The weight gradient of [`Self::linear_backward`] alone: the operands
@@ -1216,9 +1256,9 @@ impl<B: Backend> BackendModule for Autocast<B> {
         weight: &Tensor,
         grad_output: &Tensor,
     ) -> Result<Tensor, OjasError> {
-        let input = self.prep(input)?;
-        let weight = self.prep(weight)?;
-        let grad_output = self.prep(grad_output)?;
+        let input = self.prep_bf16(input)?;
+        let weight = self.prep_bf16(weight)?;
+        let grad_output = self.prep_bf16(grad_output)?;
         let grad_weight = self
             .inner
             .linear_backward_weight(&input, &weight, &grad_output)?;
@@ -1323,11 +1363,11 @@ impl<B: Backend> BackendModule for Autocast<B> {
         v: &Tensor,
         window: Option<usize>,
     ) -> Result<(Tensor, Tensor), OjasError> {
-        let q = self.prep(q)?;
-        let k = self.prep(k)?;
-        let v = self.prep(v)?;
+        let q = self.prep_bf16(q)?;
+        let k = self.prep_bf16(k)?;
+        let v = self.prep_bf16(v)?;
         let (out, lse) = self.inner.causal_sdpa_forward(&q, &k, &v, window)?;
-        Ok((self.emit(out)?, lse))
+        Ok((self.emit_bf16(out)?, lse))
     }
 
     /// `lse` is passed through unrounded (see the forward).
@@ -1355,14 +1395,18 @@ impl<B: Backend> BackendModule for Autocast<B> {
         if output.compute_tag() == COMPUTE_BF16 {
             return self.causal_sdpa_backward_recompute(q, k, v, grad_output, window);
         }
-        let q = self.prep(q)?;
-        let k = self.prep(k)?;
-        let v = self.prep(v)?;
-        let grad_output = self.prep(grad_output)?;
+        let q = self.prep_bf16(q)?;
+        let k = self.prep_bf16(k)?;
+        let v = self.prep_bf16(v)?;
+        let grad_output = self.prep_bf16(grad_output)?;
         let (gq, gk, gv) =
             self.inner
                 .causal_sdpa_backward(&q, &k, &v, output, lse, &grad_output, window)?;
-        Ok((self.emit(gq)?, self.emit(gk)?, self.emit(gv)?))
+        Ok((
+            self.emit_bf16(gq)?,
+            self.emit_bf16(gk)?,
+            self.emit_bf16(gv)?,
+        ))
     }
 
     /// The inner backend's own recompute (a device may fuse it) sees the
@@ -1376,14 +1420,18 @@ impl<B: Backend> BackendModule for Autocast<B> {
         grad_output: &Tensor,
         window: Option<usize>,
     ) -> Result<(Tensor, Tensor, Tensor), OjasError> {
-        let q = self.prep(q)?;
-        let k = self.prep(k)?;
-        let v = self.prep(v)?;
-        let grad_output = self.prep(grad_output)?;
+        let q = self.prep_bf16(q)?;
+        let k = self.prep_bf16(k)?;
+        let v = self.prep_bf16(v)?;
+        let grad_output = self.prep_bf16(grad_output)?;
         let (gq, gk, gv) =
             self.inner
                 .causal_sdpa_backward_recompute(&q, &k, &v, &grad_output, window)?;
-        Ok((self.emit(gq)?, self.emit(gk)?, self.emit(gv)?))
+        Ok((
+            self.emit_bf16(gq)?,
+            self.emit_bf16(gk)?,
+            self.emit_bf16(gv)?,
+        ))
     }
 
     /// The output is emitted like any activation. The bias is an operand
@@ -1396,16 +1444,16 @@ impl<B: Backend> BackendModule for Autocast<B> {
         v: &Tensor,
         opts: AttentionOpts<'_>,
     ) -> Result<Tensor, OjasError> {
-        let q = self.prep(q)?;
-        let k = self.prep(k)?;
-        let v = self.prep(v)?;
-        let bias = opts.bias.map(|b| self.prep(b)).transpose()?;
+        let q = self.prep_bf16(q)?;
+        let k = self.prep_bf16(k)?;
+        let v = self.prep_bf16(v)?;
+        let bias = opts.bias.map(|b| self.prep_bf16(b)).transpose()?;
         let opts = AttentionOpts {
             bias: bias.as_deref(),
             ..opts
         };
         let out = self.inner.attention_forward(&q, &k, &v, opts)?;
-        self.emit(out)
+        self.emit_bf16(out)
     }
 
     /// The log-sum-exp stays `F32` unrounded, as the causal forward's does.
@@ -1416,16 +1464,16 @@ impl<B: Backend> BackendModule for Autocast<B> {
         v: &Tensor,
         opts: AttentionOpts<'_>,
     ) -> Result<(Tensor, Tensor), OjasError> {
-        let q = self.prep(q)?;
-        let k = self.prep(k)?;
-        let v = self.prep(v)?;
-        let bias = opts.bias.map(|b| self.prep(b)).transpose()?;
+        let q = self.prep_bf16(q)?;
+        let k = self.prep_bf16(k)?;
+        let v = self.prep_bf16(v)?;
+        let bias = opts.bias.map(|b| self.prep_bf16(b)).transpose()?;
         let opts = AttentionOpts {
             bias: bias.as_deref(),
             ..opts
         };
         let (out, lse) = self.inner.attention_forward_saving(&q, &k, &v, opts)?;
-        Ok((self.emit(out)?, lse))
+        Ok((self.emit_bf16(out)?, lse))
     }
 
     /// `lse` is passed through unrounded (see the forward). The output is
@@ -1443,11 +1491,11 @@ impl<B: Backend> BackendModule for Autocast<B> {
         opts: AttentionOpts<'_>,
         bias_grad: bool,
     ) -> Result<AttentionGrad, OjasError> {
-        let q = self.prep(q)?;
-        let k = self.prep(k)?;
-        let v = self.prep(v)?;
-        let grad_output = self.prep(grad_output)?;
-        let bias = opts.bias.map(|b| self.prep(b)).transpose()?;
+        let q = self.prep_bf16(q)?;
+        let k = self.prep_bf16(k)?;
+        let v = self.prep_bf16(v)?;
+        let grad_output = self.prep_bf16(grad_output)?;
+        let bias = opts.bias.map(|b| self.prep_bf16(b)).transpose()?;
         let opts = AttentionOpts {
             bias: bias.as_deref(),
             ..opts
@@ -1471,10 +1519,10 @@ impl<B: Backend> BackendModule for Autocast<B> {
                 .attention_backward(&q, &k, &v, output, lse, &grad_output, opts, bias_grad)?
         };
         Ok(AttentionGrad {
-            q: self.emit(grads.q)?,
-            k: self.emit(grads.k)?,
-            v: self.emit(grads.v)?,
-            bias: grads.bias.map(|g| self.emit(g)).transpose()?,
+            q: self.emit_bf16(grads.q)?,
+            k: self.emit_bf16(grads.k)?,
+            v: self.emit_bf16(grads.v)?,
+            bias: grads.bias.map(|g| self.emit_bf16(g)).transpose()?,
         })
     }
 
@@ -2063,10 +2111,10 @@ impl<B: Backend> BackendModule for Autocast<B> {
         weight: &Tensor,
         bias: &Tensor,
     ) -> Result<Tensor, OjasError> {
-        let input = self.prep(input)?;
-        let weight = self.prep(weight)?;
+        let input = self.prep_bf16(input)?;
+        let weight = self.prep_bf16(weight)?;
         let out = self.inner.linear_bias_forward(&input, &weight, bias)?;
-        self.emit(out)
+        self.emit_bf16(out)
     }
 
     /// Reductions like [`crate::BackendModule::layer_norm_forward`]: the statistics and
@@ -2111,14 +2159,14 @@ impl<B: Backend> BackendModule for Autocast<B> {
         bias: &Tensor,
         grad_output: &Tensor,
     ) -> Result<AffineGrad, OjasError> {
-        let input = self.prep(input)?;
-        let weight = self.prep(weight)?;
-        let grad_output = self.prep(grad_output)?;
+        let input = self.prep_bf16(input)?;
+        let weight = self.prep_bf16(weight)?;
+        let grad_output = self.prep_bf16(grad_output)?;
         let grad = self
             .inner
             .linear_bias_backward(&input, &weight, bias, &grad_output)?;
         Ok(AffineGrad {
-            input: self.emit(grad.input)?,
+            input: self.emit_bf16(grad.input)?,
             weight: self.keep_f32(grad.weight),
             bias: self.keep_f32(grad.bias),
         })
@@ -2188,7 +2236,7 @@ impl<B: Backend> BackendModule for Autocast<B> {
         grads: CeGrads,
     ) -> Result<LinearCe, OjasError> {
         let input = self.prep(input)?;
-        let weight = self.prep(weight)?;
+        let weight = self.prep_bf16(weight)?;
         let out = self.inner.linear_cross_entropy_mean(
             &input,
             &weight,
@@ -2275,6 +2323,7 @@ mod tests {
         seen_lse: AtomicU32,
         scale_bits: AtomicU32,
         bf16_ops: bool,
+        native_bf16: bool,
         to_bf16_calls: AtomicU64,
     }
 
@@ -2296,6 +2345,7 @@ mod tests {
                 seen_lse: AtomicU32::new(0),
                 scale_bits: AtomicU32::new(0),
                 bf16_ops: false,
+                native_bf16: false,
                 to_bf16_calls: AtomicU64::new(0),
             }
         }
@@ -2307,6 +2357,13 @@ mod tests {
             self
         }
 
+        /// Report [`crate::BackendCore::native_bf16_compute`] (and `bf16_operands`).
+        fn with_native_bf16_compute(mut self) -> Self {
+            self.bf16_ops = true;
+            self.native_bf16 = true;
+            self
+        }
+
         fn with_numerics(mut self, numerics: Numerics) -> Self {
             self.numerics = numerics;
             self
@@ -2314,6 +2371,14 @@ mod tests {
     }
 
     fn first_bits(tensor: &Tensor) -> u32 {
+        if tensor.dtype() == DType::Bf16 {
+            return tensor
+                .bf16_slice()
+                .ok()
+                .and_then(|values| values.first().copied())
+                .map(|b| bf16_to_f32(b).to_bits())
+                .unwrap_or(0);
+        }
         tensor
             .f32_slice()
             .ok()
@@ -2327,6 +2392,13 @@ mod tests {
     }
 
     fn finite(op: &'static str, tensor: &Tensor) -> Result<(), OjasError> {
+        if tensor.dtype() == DType::Bf16 {
+            let values = tensor.bf16_slice()?;
+            if values.iter().any(|&b| !bf16_to_f32(b).is_finite()) {
+                return Err(OjasError::NonFinite { op });
+            }
+            return Ok(());
+        }
         let values = tensor.f32_slice()?;
         if values.iter().any(|value| !value.is_finite()) {
             Err(OjasError::NonFinite { op })
@@ -2385,6 +2457,10 @@ mod tests {
 
         fn bf16_operands(&self) -> bool {
             self.bf16_ops
+        }
+
+        fn native_bf16_compute(&self) -> bool {
+            self.native_bf16
         }
 
         fn to_bf16(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
@@ -3336,19 +3412,44 @@ mod tests {
     }
 
     #[test]
-    fn non_lifo_drop_poisons_every_thread_and_leaves_accessors() {
+    fn out_of_order_guard_drop_removes_only_matching_frame_without_poisoning() {
         let (autocast, _) = wrap(1 << 16);
         let first = autocast.autocast_region(AutocastMode::Bf16).unwrap();
         let second = autocast.autocast_region(AutocastMode::Off).unwrap();
+        assert!(!autocast.autocast_enabled().unwrap());
         drop(first);
         let depth = autocast.shared.depth.load(Ordering::Acquire);
-        assert_ne!(depth & POISON_BIT, 0);
-        assert_eq!(depth & !POISON_BIT, 2);
+        assert_eq!(depth & POISON_BIT, 0);
+        assert_eq!(depth & !POISON_BIT, 1);
+        assert!(!autocast.autocast_enabled().unwrap());
+
+        let third = autocast.autocast_region(AutocastMode::Bf16).unwrap();
+        assert!(autocast.autocast_enabled().unwrap());
+        assert_eq!(autocast.shared.depth.load(Ordering::Acquire), 2);
         drop(second);
-        assert_eq!(
-            autocast.shared.depth.load(Ordering::Acquire) & !POISON_BIT,
-            2
-        );
+        assert_eq!(autocast.shared.depth.load(Ordering::Acquire), 1);
+        assert!(autocast.autocast_enabled().unwrap());
+        let x = host(autocast.budget(), DIRTY);
+        let y = autocast.linear_forward(&x, &x).unwrap();
+        assert_eq!(bits_of(&y), ONE);
+        assert_eq!(autocast.inner.linear_calls.load(Ordering::Relaxed), 1);
+
+        drop(third);
+        assert_eq!(autocast.shared.depth.load(Ordering::Acquire), 0);
+        assert!(!autocast.autocast_enabled().unwrap());
+        autocast.sync().unwrap();
+    }
+
+    #[test]
+    fn mutex_panic_poisons_every_thread_and_leaves_accessors() {
+        let (autocast, _) = wrap(1 << 16);
+        let shared = Arc::clone(&autocast.shared);
+        let _ = thread::spawn(move || {
+            let _ = with_state(&shared, |_| -> Result<(), OjasError> {
+                panic!("mutex panic");
+            });
+        })
+        .join();
         assert!(matches!(
             autocast.autocast_enabled(),
             Err(OjasError::Poisoned)
@@ -3368,6 +3469,89 @@ mod tests {
         .join()
         .unwrap();
         assert!(matches!(err, OjasError::Poisoned));
+    }
+
+    #[test]
+    fn cloned_autocast_shares_per_thread_region_stack() {
+        let inner = Arc::new(Rec::new(Budget::new(1 << 16)));
+        let a = Autocast::new(Arc::clone(&inner));
+        let b = a.clone();
+        assert!(!a.autocast_enabled().unwrap());
+        assert!(!b.autocast_enabled().unwrap());
+
+        let guard = a.autocast_region(AutocastMode::Bf16).unwrap();
+        assert!(a.autocast_enabled().unwrap());
+        assert!(b.autocast_enabled().unwrap());
+
+        // Another thread using a clone still sees its own empty stack.
+        let b_other = b.clone();
+        let other_enabled = thread::spawn(move || b_other.autocast_enabled().unwrap())
+            .join()
+            .unwrap();
+        assert!(!other_enabled);
+
+        let x = host(b.budget(), DIRTY);
+        let y = b.linear_forward(&x, &x).unwrap();
+        assert_eq!(bits_of(&y), ONE);
+        assert_eq!(y.compute_tag(), COMPUTE_BF16);
+
+        drop(guard);
+        assert!(!a.autocast_enabled().unwrap());
+        assert!(!b.autocast_enabled().unwrap());
+    }
+
+    #[test]
+    fn native_bf16_compute_emits_two_byte_bf16_and_halves_budget() {
+        let n = 256usize;
+        let f32_budget = Budget::new(1 << 20);
+        let f32_ac = Autocast::new(Rec::new(f32_budget.clone()).taking_bf16());
+        assert!(!f32_ac.native_bf16_compute());
+
+        let bf16_budget = Budget::new(1 << 20);
+        let bf16_ac = Autocast::new(Rec::new(bf16_budget.clone()).with_native_bf16_compute());
+        assert!(bf16_ac.native_bf16_compute());
+
+        let x_f32 =
+            Tensor::from_f32(&vec![f32::from_bits(DIRTY); n], &[16, 16], &f32_budget).unwrap();
+        let w_f32 =
+            Tensor::from_f32(&vec![f32::from_bits(DIRTY); n], &[16, 16], &f32_budget).unwrap();
+        let x_bf =
+            Tensor::from_f32(&vec![f32::from_bits(DIRTY); n], &[16, 16], &bf16_budget).unwrap();
+        let w_bf =
+            Tensor::from_f32(&vec![f32::from_bits(DIRTY); n], &[16, 16], &bf16_budget).unwrap();
+
+        let _g1 = f32_ac.autocast_region(AutocastMode::Bf16).unwrap();
+        let base_f32 = f32_budget.live_bytes().unwrap();
+        let y_f32 = f32_ac.linear_forward(&x_f32, &w_f32).unwrap();
+        let held_f32 = f32_budget.live_bytes().unwrap() - base_f32;
+
+        let _g2 = bf16_ac.autocast_region(AutocastMode::Bf16).unwrap();
+        let base_bf = bf16_budget.live_bytes().unwrap();
+        let y_bf = bf16_ac.linear_forward(&x_bf, &w_bf).unwrap();
+        let held_bf = bf16_budget.live_bytes().unwrap() - base_bf;
+
+        assert_eq!(y_f32.dtype(), DType::F32);
+        assert_eq!(y_bf.dtype(), DType::Bf16);
+        assert_eq!(y_bf.compute_tag(), COMPUTE_BF16);
+        assert_eq!(bf16_ac.inner.casts.load(Ordering::Relaxed), 0);
+        assert_eq!(bf16_ac.inner.to_bf16_calls.load(Ordering::Relaxed), 3);
+        assert_eq!(held_f32, (n * 4) as u64);
+        assert_eq!(held_bf, (n * 2) as u64);
+        assert_eq!(held_bf * 2, held_f32);
+        assert_eq!(bf16_ac.inner.seen_input.load(Ordering::Relaxed), ONE);
+        assert_eq!(bf16_ac.inner.seen_weight.load(Ordering::Relaxed), ONE);
+
+        // Passing the emitted Bf16 tensor into linear_backward reuses it without recasting.
+        let before = bf16_ac.inner.to_bf16_calls.load(Ordering::Relaxed);
+        let (gx, gw) = bf16_ac.linear_backward(&x_bf, &w_bf, &y_bf).unwrap();
+        assert_eq!(gx.dtype(), DType::Bf16);
+        assert_eq!(gw.dtype(), DType::F32);
+        assert_eq!(bf16_ac.inner.casts.load(Ordering::Relaxed), 0);
+        // Only x_bf, w_bf, and gx were cast; y_bf was already DType::Bf16.
+        assert_eq!(
+            bf16_ac.inner.to_bf16_calls.load(Ordering::Relaxed) - before,
+            3
+        );
     }
 
     #[test]

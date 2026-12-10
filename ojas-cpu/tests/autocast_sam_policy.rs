@@ -69,6 +69,7 @@ const OUTSIDE_THE_SAM_SET: &[&str] = &[
     "mul_backward",
     "mul_forward",
     "muon_ns5_step",
+    "native_bf16_compute",
     "numerics",
     "optimizer_scratch_bytes",
     "per_head_sigmoid_gate_backward",

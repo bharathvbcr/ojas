@@ -1112,6 +1112,21 @@ pub trait BackendCore {
         false
     }
 
+    /// Whether this backend computes matmul-class ops natively on 2-byte
+    /// `DType::Bf16` storage (for example cuBLAS bf16 tensor-core GEMM) without
+    /// widening operands into an extra 4-byte `F32` scratch buffer.
+    ///
+    /// When `true`, [`crate::Autocast`] allocates 2-byte `DType::Bf16` copies
+    /// via [`Self::to_bf16`] for ops that accept `Bf16` operands instead of
+    /// 4-byte rounded `F32` copies via [`Self::cast_bf16`]. A backend that
+    /// returns `true` must also accept `Bf16` operands ([`Self::bf16_operands`]).
+    ///
+    /// The default is `false`, so CPU and wgpu keep the 4-byte `cast_bf16`
+    /// rounding path and avoid double 2-byte plus 4-byte widening scratch.
+    fn native_bf16_compute(&self) -> bool {
+        false
+    }
+
     /// A new `Bf16` tensor holding `tensor`'s `F32` values rounded to nearest
     /// even ([`f32_to_bf16`]), on the same backend.
     ///
@@ -3073,6 +3088,7 @@ macro_rules! with_backend_methods {
             op fn topk_rows(&self, x: &$crate::Tensor, k: usize) -> Result<($crate::Tensor, $crate::Tensor), $crate::OjasError>;
             op fn cast_bf16(&self, tensor: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             pure fn bf16_operands(&self) -> bool;
+            pure fn native_bf16_compute(&self) -> bool;
             op fn to_bf16(&self, tensor: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn to_f32(&self, tensor: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn autocast_region(&self, mode: $crate::AutocastMode) -> Result<$crate::AutocastGuard, $crate::OjasError>;
@@ -3128,6 +3144,7 @@ macro_rules! emit_in_group {
     (core, upload_from, $($then:tt)*) => { $($then)* };
     (core, sync, $($then:tt)*) => { $($then)* };
     (core, bf16_operands, $($then:tt)*) => { $($then)* };
+    (core, native_bf16_compute, $($then:tt)*) => { $($then)* };
     (core, autocast_region, $($then:tt)*) => { $($then)* };
     (core, to_bf16, $($then:tt)*) => { $($then)* };
     (core, to_f32, $($then:tt)*) => { $($then)* };
@@ -4078,6 +4095,9 @@ pub(crate) mod tests {
         fn bf16_operands(&self) -> bool {
             true
         }
+        fn native_bf16_compute(&self) -> bool {
+            true
+        }
         fn optimizer_scratch_bytes(
             &self,
             _: OptimizerKind,
@@ -4400,7 +4420,13 @@ pub(crate) mod tests {
         ];
         // The harness calls every method in the generated list: a method
         // added to the trait and the list but not called here fails.
-        let accessors = ["id", "budget", "numerics", "bf16_operands"];
+        let accessors = [
+            "id",
+            "budget",
+            "numerics",
+            "bf16_operands",
+            "native_bf16_compute",
+        ];
         let mut called: Vec<&str> = expected.iter().chain(&accessors).copied().collect();
         let mut listed: Vec<&str> = crate::BACKEND_METHODS.to_vec();
         called.sort_unstable();
@@ -4423,6 +4449,10 @@ pub(crate) mod tests {
         assert_eq!(backend.id(), BackendId::Wgpu);
         assert_eq!(backend.numerics(), Numerics::Fast);
         assert!(backend.bf16_operands(), "bf16_operands did not reach inner");
+        assert!(
+            backend.native_bf16_compute(),
+            "native_bf16_compute did not reach inner"
+        );
         assert!(std::ptr::eq(backend.budget(), budget));
         // The four accessors plus every op above.
         accessors.len() + reached.len()
@@ -4448,6 +4478,7 @@ pub(crate) mod tests {
                     "upload_from",
                     "sync",
                     "bf16_operands",
+                    "native_bf16_compute",
                     "autocast_region",
                     "to_bf16",
                     "to_f32",
