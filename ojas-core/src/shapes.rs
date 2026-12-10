@@ -433,11 +433,22 @@ pub(crate) fn f32_operand(op: &'static str, tensor: &Tensor) -> Result<usize, Oj
     operand(op, tensor, DType::F32)
 }
 
-/// A bf16-operand slot ([`crate::BackendCore::bf16_operands`]: a matmul-class
-/// operand or the tied table): `F32`, or `Bf16` storage that the kernel
-/// widens exactly into its `f32` accumulation. Any other dtype is refused
-/// naming `F32`, the default.
+/// A matmul-class operand ([`crate::BackendCore::bf16_operands`],
+/// [`crate::BackendCore::f16_operands`]): `F32`, `Bf16`, or `F16` storage that
+/// the kernel widens or computes on in `f32` accumulation. Any other dtype is
+/// refused naming `F32`, the default.
 fn matmul_operand(op: &'static str, tensor: &Tensor) -> Result<usize, OjasError> {
+    let dtype = match tensor.dtype() {
+        DType::Bf16 => DType::Bf16,
+        DType::F16 => DType::F16,
+        _ => DType::F32,
+    };
+    operand(op, tensor, dtype)
+}
+
+/// A tied-table operand (`embedding_*`, `linear_cross_entropy_mean` weight):
+/// `F32` or `Bf16`.
+fn table_operand(op: &'static str, tensor: &Tensor) -> Result<usize, OjasError> {
     let dtype = match tensor.dtype() {
         DType::Bf16 => DType::Bf16,
         _ => DType::F32,
@@ -558,7 +569,7 @@ pub fn embedding_forward_dims(
     token_ids: &Tensor,
 ) -> Result<EmbeddingDims, OjasError> {
     const OP: &str = EMBEDDING_FORWARD;
-    matmul_operand(OP, table)?;
+    table_operand(OP, table)?;
     let tokens = operand(OP, token_ids, DType::U32)?;
     let (vocab, dim) = table_dims(OP, table)?;
     let mut out_shape = token_ids.shape().to_vec();
@@ -581,7 +592,7 @@ pub fn embedding_backward_dims(
     grad_output: &Tensor,
 ) -> Result<EmbeddingDims, OjasError> {
     const OP: &str = EMBEDDING_BACKWARD;
-    matmul_operand(OP, table)?;
+    table_operand(OP, table)?;
     let tokens = operand(OP, token_ids, DType::U32)?;
     f32_operand(OP, grad_output)?;
     let (vocab, dim) = table_dims(OP, table)?;
@@ -2547,7 +2558,7 @@ pub fn linear_ce_dims(
 ) -> Result<LinearCeDims, OjasError> {
     const OP: &str = "linear_cross_entropy_mean";
     operand(OP, input, DType::F32)?;
-    matmul_operand(OP, weight)?;
+    table_operand(OP, weight)?;
     operand(OP, targets, DType::U32)?;
     let (x, w, t) = (input.shape(), weight.shape(), targets.shape());
     let ([rows, model_dim], [vocab, w_dim], [t_rows]) = (x, w, t) else {
@@ -3421,11 +3432,14 @@ mod tests {
         );
         // The weight rank is checked before the input rank.
         shape_err(linear_forward_dims(&f(&[]), &f(&[4])), op, "weight rank");
+        // Both 2-byte Bf16 and F16 matmul operands are accepted; U32 is refused.
+        linear_forward_dims(&f(&[2, 4]), &of(DType::F16, &[5, 4])).unwrap();
+        linear_forward_dims(&of(DType::F16, &[2, 4]), &of(DType::F16, &[5, 4])).unwrap();
         dtype_err(
-            linear_forward_dims(&f(&[2, 4]), &of(DType::F16, &[5, 4])),
+            linear_forward_dims(&f(&[2, 4]), &of(DType::U32, &[5, 4])),
             op,
             DType::F32,
-            DType::F16,
+            DType::U32,
         );
         shape_err(
             linear_forward_dims(&f(&[2, 4]), &f(&[0, 4])),

@@ -255,6 +255,9 @@ const KERNELS: &[&str] = &[
     "ojas_bf16_to_f32",
     "ojas_check_finite_bf16",
     "ojas_f32_to_bf16",
+    "ojas_round_f16",
+    "ojas_f16_to_f32",
+    "ojas_f32_to_f16",
     "ojas_silu_fwd",
     "ojas_silu_bwd",
     "ojas_sigmoid_fwd",
@@ -2260,9 +2263,12 @@ impl Worker {
                 part,
             } => self.gated_rms_bwd([x, z, w, gy], [rows, dim], eps, part),
             Cmd::RoundBf16 { x } => self.round_bf16(x),
+            Cmd::RoundF16 { x } => self.round_f16(x),
             Cmd::ToF32 { x } => self.widen_bf16(x),
+            Cmd::ToF32F16 { x } => self.widen_f16(x),
             Cmd::Freeze { x, half } => self.freeze(x, half),
             Cmd::ToBf16 { x } => self.narrow_bf16(x),
+            Cmd::ToF16 { x } => self.narrow_f16(x),
             Cmd::DequantAffine {
                 packed,
                 scales,
@@ -5383,6 +5389,54 @@ impl Worker {
             n: xv.n,
         };
         self.k1("ojas_f32_to_bf16", xv.n, |b| {
+            bind(b, &xv, 0);
+            bind(b, &y, 1);
+            set_u32(b, n, 2);
+        })?;
+        let id = self.next_id;
+        self.next_id += 1;
+        self.bufs.insert(id, y.buf);
+        Ok(Reply::Bufs(vec![NewBuf { id, bytes }]))
+    }
+
+    fn round_f16(&mut self, x: Arg) -> Res<Reply> {
+        let xv = self.view(x)?;
+        let y = self.fresh(xv.n)?;
+        let n = u32_of(y.n)?;
+        self.k1("ojas_round_f16", y.n, |b| {
+            bind(b, &xv, 0);
+            bind(b, &y, 1);
+            set_u32(b, n, 2);
+        })?;
+        Ok(self.keep(vec![y]))
+    }
+
+    fn widen_f16(&mut self, x: Arg) -> Res<Reply> {
+        let h = self.half_view(x)?;
+        let y = self.fresh(h.n)?;
+        let n = u32_of(y.n)?;
+        self.k1("ojas_f16_to_f32", y.n, |b| {
+            b.set_buffer(0, Some(&h.buf), h.off);
+            bind(b, &y, 1);
+            set_u32(b, n, 2);
+            set_u32(b, h.first, 3);
+        })?;
+        Ok(self.keep(vec![y]))
+    }
+
+    fn narrow_f16(&mut self, x: Arg) -> Res<Reply> {
+        let xv = self.view(x)?;
+        let n = u32_of(xv.n)?;
+        let bytes =
+            xv.n.checked_mul(2)
+                .ok_or_else(|| metal_err("allocation size overflows"))?;
+        let buf = self.alloc(bytes.next_multiple_of(4))?;
+        let y = V {
+            buf,
+            off: 0,
+            n: xv.n,
+        };
+        self.k1("ojas_f32_to_f16", xv.n, |b| {
             bind(b, &xv, 0);
             bind(b, &y, 1);
             set_u32(b, n, 2);

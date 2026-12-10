@@ -14,9 +14,9 @@
 //! without the table following.
 
 use ojas_core::{
-    round_f32_to_bf16, AffineGrad, AttentionOpts, Autocast, AutocastClass, AutocastMode, Backend,
-    BackendCore, BackendModule, Budget, Conv2dParams, ConvTranspose2dParams, DType, Numerics,
-    OjasError, Tensor, BACKEND_METHODS, SAM_AUTOCAST_POLICY,
+    round_f32_to_bf16, round_f32_to_f16, AffineGrad, AttentionOpts, Autocast, AutocastClass,
+    AutocastMode, Backend, BackendCore, BackendModule, Budget, Conv2dParams, ConvTranspose2dParams,
+    DType, Numerics, OjasError, Tensor, BACKEND_METHODS, SAM_AUTOCAST_POLICY,
 };
 use ojas_cpu::CpuBackend;
 
@@ -40,6 +40,7 @@ const OUTSIDE_THE_SAM_SET: &[&str] = &[
     "budget",
     "cached_attention_forward",
     "cast_bf16",
+    "cast_f16",
     "causal_conv1d_silu_backward",
     "causal_conv1d_silu_forward",
     "causal_sdpa_backward",
@@ -54,6 +55,7 @@ const OUTSIDE_THE_SAM_SET: &[&str] = &[
     "download",
     "embedding_backward",
     "embedding_forward",
+    "f16_operands",
     "gated_rms_norm_backward",
     "gated_rms_norm_forward",
     "gdn_log_decay_backward",
@@ -94,6 +96,7 @@ const OUTSIDE_THE_SAM_SET: &[&str] = &[
     "silu_forward",
     "sync",
     "to_bf16",
+    "to_f16",
     "to_f32",
     "topk_rows",
     "upload",
@@ -145,21 +148,29 @@ fn bits(t: &Tensor) -> Vec<u32> {
         .collect()
 }
 
-fn round_all(t: &Tensor) -> Tensor {
+fn round_for(mode: AutocastMode, v: f32) -> f32 {
+    match mode {
+        AutocastMode::Bf16 => round_f32_to_bf16(v),
+        AutocastMode::F16 => round_f32_to_f16(v),
+        AutocastMode::Off => v,
+    }
+}
+
+fn round_all(mode: AutocastMode, t: &Tensor) -> Tensor {
     let v: Vec<f32> = t
         .to_f32_vec()
         .unwrap()
         .into_iter()
-        .map(round_f32_to_bf16)
+        .map(|x| round_for(mode, x))
         .collect();
     Tensor::from_f32(&v, t.shape(), &budget()).unwrap()
 }
 
-fn all_bf16_values(t: &Tensor) -> bool {
+fn all_mode_values(mode: AutocastMode, t: &Tensor) -> bool {
     t.to_f32_vec()
         .unwrap()
         .iter()
-        .all(|v| round_f32_to_bf16(*v).to_bits() == v.to_bits())
+        .all(|v| round_for(mode, *v).to_bits() == v.to_bits())
 }
 
 /// The tensor arguments of `op`, in the order of its `Backend` method
@@ -470,17 +481,18 @@ fn try_call<B: Backend>(op: &str, backend: &B, a: &[Tensor]) -> Result<Vec<Tenso
     }
 }
 
-/// `args` with the operands at `at` replaced by their bf16 rounding.
-fn rounded_at(args: &[Tensor], at: impl Fn(usize) -> bool) -> Vec<Tensor> {
+/// `args` with the operands at `at` replaced by their mode rounding.
+fn rounded_at(mode: AutocastMode, args: &[Tensor], at: impl Fn(usize) -> bool) -> Vec<Tensor> {
     args.iter()
         .enumerate()
-        .map(|(i, t)| if at(i) { round_all(t) } else { t.clone() })
+        .map(|(i, t)| if at(i) { round_all(mode, t) } else { t.clone() })
         .collect()
 }
 
-/// `args` as a bf16 region tags them: rounded, with `bf16_exact` set, at the
+/// `args` as a region tags them: rounded, with the mode tag set, at the
 /// operands for which `at` holds; the rest untouched.
 fn tagged_at<B: Backend>(
+    mode: AutocastMode,
     auto: &Autocast<B>,
     args: &[Tensor],
     at: impl Fn(usize) -> bool,
@@ -489,7 +501,11 @@ fn tagged_at<B: Backend>(
         .enumerate()
         .map(|(i, t)| {
             if at(i) {
-                auto.cast_bf16(t).unwrap()
+                match mode {
+                    AutocastMode::Bf16 => auto.cast_bf16(t).unwrap(),
+                    AutocastMode::F16 => auto.cast_f16(t).unwrap(),
+                    AutocastMode::Off => t.clone(),
+                }
             } else {
                 t.clone()
             }
@@ -505,17 +521,24 @@ fn assert_same(op: &str, what: &str, got: &[Tensor], want: &[Tensor]) {
     }
 }
 
-fn assert_tags(op: &str, what: &str, out: &[Tensor], tagged: impl Fn(usize) -> bool) {
+fn assert_tags(
+    mode: AutocastMode,
+    op: &str,
+    what: &str,
+    out: &[Tensor],
+    tagged: impl Fn(usize) -> bool,
+) {
     for (i, t) in out.iter().enumerate() {
-        assert_eq!(
-            t.bf16_exact(),
-            tagged(i),
-            "{op}: {what}: output {i} bf16_exact"
-        );
+        let got = match mode {
+            AutocastMode::Bf16 => t.bf16_exact(),
+            AutocastMode::F16 => t.f16_exact(),
+            AutocastMode::Off => false,
+        };
+        assert_eq!(got, tagged(i), "{op} ({mode:?}): {what}: output {i} tag");
     }
 }
 
-fn check(op: &str, class: AutocastClass) {
+fn check(op: &str, class: AutocastClass, mode: AutocastMode) {
     let plain = raw();
     let auto = Autocast::new(&plain);
     let args = arguments(op);
@@ -523,22 +546,25 @@ fn check(op: &str, class: AutocastClass) {
     // The fixtures must hold values rounding would change, or a class that
     // rounds could not be told from one that does not.
     for t in args.iter().chain(&reference) {
-        assert!(!all_bf16_values(t), "{op}: a fixture tensor is bf16-exact");
+        assert!(
+            !all_mode_values(mode, t),
+            "{op} ({mode:?}): a fixture tensor is already exact"
+        );
     }
 
     // Outside a region every class leaves the call alone, whatever the tags.
     let region_off = call(op, &auto, &args);
     assert_same(op, "off, untagged", &region_off, &reference);
-    assert_tags(op, "off, untagged", &region_off, |_| false);
+    assert_tags(mode, op, "off, untagged", &region_off, |_| false);
 
-    let _region = auto.autocast_region(AutocastMode::Bf16).unwrap();
+    let _region = auto.autocast_region(mode).unwrap();
     let n = args.len();
     match class {
         AutocastClass::Matmul {
             f32_operands,
             f32_outputs,
         } => {
-            let want_in = rounded_at(&args, |i| !f32_operands.contains(&i));
+            let want_in = rounded_at(mode, &args, |i| !f32_operands.contains(&i));
             let want = call(op, &plain, &want_in);
             let want: Vec<Tensor> = want
                 .iter()
@@ -547,96 +573,102 @@ fn check(op: &str, class: AutocastClass) {
                     if f32_outputs.contains(&i) {
                         t.clone()
                     } else {
-                        round_all(t)
+                        round_all(mode, t)
                     }
                 })
                 .collect();
             let emitted = |i: usize| !f32_outputs.contains(&i);
             let untagged = call(op, &auto, &args);
             assert_same(op, "untagged operands", &untagged, &want);
-            assert_tags(op, "untagged operands", &untagged, emitted);
+            assert_tags(mode, op, "untagged operands", &untagged, emitted);
             // Operands the region already rounded are not rounded again.
-            let tagged_args = tagged_at(&auto, &args, |i| !f32_operands.contains(&i));
+            let tagged_args = tagged_at(mode, &auto, &args, |i| !f32_operands.contains(&i));
             let tagged = call(op, &auto, &tagged_args);
             assert_same(op, "tagged operands", &tagged, &want);
-            assert_tags(op, "tagged operands", &tagged, emitted);
+            assert_tags(mode, op, "tagged operands", &tagged, emitted);
             // Rounding must be visible, or the check proves nothing.
             assert_ne!(
                 bits(&untagged[0]),
                 bits(&reference[0]),
-                "{op}: no rounding seen"
+                "{op} ({mode:?}): no rounding seen"
             );
         }
         AutocastClass::Pointwise { tag_from } => {
             let gate = |i: usize| tag_from.contains(&i);
             let untagged = call(op, &auto, &args);
             assert_same(op, "untagged operands", &untagged, &reference);
-            assert_tags(op, "untagged operands", &untagged, |_| false);
+            assert_tags(mode, op, "untagged operands", &untagged, |_| false);
             // Tagged exactly where the policy says the tag gates rounding:
             // the output is that call's result rounded, and tagged.
-            let gated_args = tagged_at(&auto, &args, gate);
+            let gated_args = tagged_at(mode, &auto, &args, gate);
             let want: Vec<Tensor> = call(op, &plain, &gated_args)
                 .iter()
-                .map(round_all)
+                .map(|t| round_all(mode, t))
                 .collect();
             let gated = call(op, &auto, &gated_args);
             assert_same(op, "gating operands tagged", &gated, &want);
-            assert_tags(op, "gating operands tagged", &gated, |_| true);
+            assert_tags(mode, op, "gating operands tagged", &gated, |_| true);
             // Tagged everywhere gives the same.
-            let all_args = tagged_at(&auto, &args, |_| true);
-            let want_all: Vec<Tensor> = call(op, &plain, &all_args).iter().map(round_all).collect();
+            let all_args = tagged_at(mode, &auto, &args, |_| true);
+            let want_all: Vec<Tensor> = call(op, &plain, &all_args)
+                .iter()
+                .map(|t| round_all(mode, t))
+                .collect();
             let all = call(op, &auto, &all_args);
             assert_same(op, "every operand tagged", &all, &want_all);
-            assert_tags(op, "every operand tagged", &all, |_| true);
+            assert_tags(mode, op, "every operand tagged", &all, |_| true);
             // Every gating operand must be tagged: leave one out.
             for &left_out in tag_from {
-                let part = tagged_at(&auto, &args, |i| gate(i) && i != left_out);
+                let part = tagged_at(mode, &auto, &args, |i| gate(i) && i != left_out);
                 let out = call(op, &auto, &part);
                 let want = call(op, &plain, &part);
                 assert_same(op, "a gating operand untagged", &out, &want);
-                assert_tags(op, "a gating operand untagged", &out, |_| false);
+                assert_tags(mode, op, "a gating operand untagged", &out, |_| false);
             }
             assert_ne!(
                 bits(&gated[0]),
                 bits(&reference[0]),
-                "{op}: no rounding seen"
+                "{op} ({mode:?}): no rounding seen"
             );
         }
         AutocastClass::Reduction => {
             let untagged = call(op, &auto, &args);
             assert_same(op, "untagged operands", &untagged, &reference);
-            assert_tags(op, "untagged operands", &untagged, |_| false);
+            assert_tags(mode, op, "untagged operands", &untagged, |_| false);
             // Tagged operands do not make the output rounded or tagged.
-            let all_args = tagged_at(&auto, &args, |_| true);
+            let all_args = tagged_at(mode, &auto, &args, |_| true);
             let want = call(op, &plain, &all_args);
             let tagged = call(op, &auto, &all_args);
             assert_same(op, "tagged operands", &tagged, &want);
-            assert_tags(op, "tagged operands", &tagged, |_| false);
-            assert!(!all_bf16_values(&tagged[0]), "{op}: output was rounded");
+            assert_tags(mode, op, "tagged operands", &tagged, |_| false);
+            assert!(
+                !all_mode_values(mode, &tagged[0]),
+                "{op} ({mode:?}): output was rounded"
+            );
         }
         AutocastClass::Move => {
             let untagged = call(op, &auto, &args);
             assert_same(op, "untagged operands", &untagged, &reference);
-            assert_tags(op, "untagged operands", &untagged, |_| false);
+            assert_tags(mode, op, "untagged operands", &untagged, |_| false);
             // Values move unchanged; the tag follows only when every input
             // carries it.
-            let all_args = tagged_at(&auto, &args, |_| true);
+            let all_args = tagged_at(mode, &auto, &args, |_| true);
             let want = call(op, &plain, &all_args);
             let tagged = call(op, &auto, &all_args);
             assert_same(op, "tagged operands", &tagged, &want);
-            assert_tags(op, "tagged operands", &tagged, |_| true);
+            assert_tags(mode, op, "tagged operands", &tagged, |_| true);
             for left_out in 0..n {
-                let part = tagged_at(&auto, &args, |i| i != left_out);
+                let part = tagged_at(mode, &auto, &args, |i| i != left_out);
                 let out = call(op, &auto, &part);
                 assert_same(op, "an operand untagged", &out, &call(op, &plain, &part));
-                assert_tags(op, "an operand untagged", &out, |_| false);
+                assert_tags(mode, op, "an operand untagged", &out, |_| false);
             }
         }
         AutocastClass::Source => {
             assert_eq!(n, 0, "{op}: a source takes no tensor");
             let out = call(op, &auto, &args);
             assert_same(op, "in a region", &out, &reference);
-            assert_tags(op, "in a region", &out, |_| false);
+            assert_tags(mode, op, "in a region", &out, |_| false);
         }
     }
 }
@@ -672,12 +704,14 @@ fn every_backend_method_has_one_autocast_policy_and_every_sam_op_follows_it() {
             "{op} is named in the policy but is not a Backend method"
         );
     }
-    // Behaviour: every op follows its class.
-    for &(op, class) in SAM_AUTOCAST_POLICY {
-        if REFUSED_ON_CPU_UNTIL_IMPLEMENTED.contains(&op) {
-            continue;
+    // Behaviour: every op follows its class under both Bf16 and F16.
+    for mode in [AutocastMode::Bf16, AutocastMode::F16] {
+        for &(op, class) in SAM_AUTOCAST_POLICY {
+            if REFUSED_ON_CPU_UNTIL_IMPLEMENTED.contains(&op) {
+                continue;
+            }
+            check(op, class, mode);
         }
-        check(op, class);
     }
 }
 

@@ -84,3 +84,31 @@ fn narrow_bf16(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw
     if (e + 1u < n) { hi = bf16_bits(src[e + 1u]); }
     dst[j] = bf16_bits(src[e]) | (hi << 16u);
 }
+
+// widen_f16: one lane per output element, exact binary16 -> f32 widening.
+// Words: 0 element count, 1 first element's half within src word 0 (0 or 1),
+// 2 raise on a NaN or an infinity (matmul-class operand) or not (to_f32).
+@compute @workgroup_size(256, 1, 1)
+fn widen_f16(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = flat_group(wg, nwg) * 256u + lid.x;
+    if (i >= pw(0u)) { return; }
+    let e = pw(1u) + i;
+    let h = (src[e >> 1u] >> ((e & 1u) * 16u)) & 0xffffu;
+    let w = f16_to_f32_bits(h);
+    if (pw(2u) != 0u && (w & 0x7f800000u) == 0x7f800000u) { raise(); }
+    dst[i] = w;
+}
+
+// narrow_f16: src's f32 words rounded to IEEE-754 binary16 (f16_bits) and
+// packed two per u32 word. Word 0: element count. A NaN is a value here, so
+// this never raises.
+@compute @workgroup_size(256, 1, 1)
+fn narrow_f16(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let j = flat_group(wg, nwg) * 256u + lid.x;
+    let n = pw(0u);
+    let e = 2u * j;
+    if (e >= n) { return; }
+    var hi = 0u;
+    if (e + 1u < n) { hi = f16_bits(src[e + 1u]); }
+    dst[j] = f16_bits(src[e]) | (hi << 16u);
+}

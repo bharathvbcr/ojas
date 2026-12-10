@@ -116,11 +116,12 @@ fn setup(f: &Fields<'_>) -> Result<Setup, String> {
     Ok(Setup { bin, cfg })
 }
 
-/// Absent or 0 is off. 1 is bf16. Anything else fails closed.
+/// Absent or 0 is off. 1 is bf16. 2 is f16. Anything else fails closed.
 fn autocast_mode(value: Option<u32>) -> Result<AutocastMode, String> {
     match value {
         None | Some(0) => Ok(AutocastMode::Off),
         Some(1) => Ok(AutocastMode::Bf16),
+        Some(2) => Ok(AutocastMode::F16),
         Some(other) => Err(format!("train: unknown autocast {other}")),
     }
 }
@@ -397,8 +398,9 @@ mod tests {
         assert_eq!(autocast_mode(None).unwrap(), AutocastMode::Off);
         assert_eq!(autocast_mode(Some(0)).unwrap(), AutocastMode::Off);
         assert_eq!(autocast_mode(Some(1)).unwrap(), AutocastMode::Bf16);
-        let err = autocast_mode(Some(2)).unwrap_err();
-        assert!(err.contains("unknown autocast 2"), "{err}");
+        assert_eq!(autocast_mode(Some(2)).unwrap(), AutocastMode::F16);
+        let err = autocast_mode(Some(3)).unwrap_err();
+        assert!(err.contains("unknown autocast 3"), "{err}");
         assert!(autocast_mode(Some(u32::MAX)).is_err());
     }
 }

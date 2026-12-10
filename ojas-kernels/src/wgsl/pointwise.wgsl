@@ -35,6 +35,15 @@ fn round_bf16(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg
     y0[i] = bf16_round(x0[i]);
 }
 
+// Round to f16 and widen back. Writes y0 directly: a NaN is a defined
+// result, so this entry never calls report or raise.
+@compute @workgroup_size(256, 1, 1)
+fn round_f16(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = lane_index(wg, nwg, lid);
+    if (i >= pw(0u)) { return; }
+    y0[i] = f16_round(x0[i]);
+}
+
 @compute @workgroup_size(256, 1, 1)
 fn silu_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let i = lane_index(wg, nwg, lid);

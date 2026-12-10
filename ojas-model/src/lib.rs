@@ -21,6 +21,7 @@
 
 mod block;
 mod checkpoint;
+mod grad_scaler;
 mod graph;
 pub mod image_mlp;
 mod init;
@@ -40,6 +41,10 @@ pub use block::{
 pub use checkpoint::{
     check_save_target, SaveError, SavePoll, MODEL_FILE, OPTIM_FILE, RUN_METADATA_KEY, STATE_FILE,
     STATE_FORMAT, STEP_METADATA_KEY,
+};
+pub use grad_scaler::{
+    GradScaler, DEFAULT_BACKOFF_FACTOR, DEFAULT_GROWTH_FACTOR, DEFAULT_GROWTH_INTERVAL,
+    DEFAULT_INIT_SCALE, DEFAULT_MAX_SCALE, DEFAULT_MIN_SCALE,
 };
 pub use graph::{Eval, Graph};
 pub use init::{fnv1a, init_params, init_values};

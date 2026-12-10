@@ -108,11 +108,11 @@ use ojas_core::{
     rope_partial_backward_dims, rope_partial_forward_dims, scale_grad_dims, sdpa_scale,
     sigmoid_backward_dims, sigmoid_forward_dims, silu_backward_dims, silu_forward_dims,
     topk_rows_dims, value_residual_blend_backward_dims, value_residual_blend_forward_dims,
-    AdamWConfig, AdamWScalars, BackendCore, BackendFloat, BackendId, BackendInt, BackendModule,
-    Budget, CeChunk, CeGrads, DType, GatedRmsGrad, GdnDecayGrad, LinearCe, MuonNs5Config,
-    Ns5Precision, Numerics, OjasError, OptimizerKind, PartialRopeDims, PerHeadGateGrad, RmsDims,
-    RopeDims, RopeLayout, SdpaDims, Tensor, ValueResidualGrad, MUON_NS5_A, MUON_NS5_B, MUON_NS5_C,
-    MUON_NS_EPS,
+    AdamWConfig, AdamWScalars, AutocastGuard, AutocastMode, AutocastState, BackendCore,
+    BackendFloat, BackendId, BackendInt, BackendModule, Budget, CeChunk, CeGrads, DType,
+    GatedRmsGrad, GdnDecayGrad, LinearCe, MuonNs5Config, Ns5Precision, Numerics, OjasError,
+    OptimizerKind, PartialRopeDims, PerHeadGateGrad, RmsDims, RopeDims, RopeLayout, SdpaDims,
+    Tensor, ValueResidualGrad, MUON_NS5_A, MUON_NS5_B, MUON_NS5_C, MUON_NS_EPS,
 };
 use ojas_core::{
     chunked_gdn_backward_dims, chunked_gdn_forward_dims, GdnDims, GdnForward, GdnGrad, GdnInputs,
@@ -135,7 +135,7 @@ pub const WGPU_TOPK_MAX_K: usize = 1024;
 /// One fault bit per op, by index. The fault words hold a 64-bit mask
 /// ([`FAULT_OPS`]); `OP_NAMES` may grow to that many, and the build refuses
 /// more.
-const OP_NAMES: [&str; 50] = [
+const OP_NAMES: [&str; 52] = [
     "embedding_forward",
     "embedding_backward",
     "linear_forward",
@@ -186,6 +186,8 @@ const OP_NAMES: [&str; 50] = [
     "rope_partial_backward",
     "chunked_gdn_forward",
     "chunked_gdn_backward",
+    "to_f16",
+    "cast_f16",
 ];
 
 const _: () = assert!(
@@ -256,6 +258,8 @@ const ROPEP_F: Op = Op(46);
 const ROPEP_B: Op = Op(47);
 const GDN_F: Op = Op(48);
 const GDN_B: Op = Op(49);
+const TO_F16: Op = Op(50);
+const CAST_F16: Op = Op(51);
 
 const fn k(module: WgslModule, entry: &'static str, slots: &'static [Slot]) -> Kernel {
     Kernel {
@@ -274,6 +278,8 @@ const PERMUTE_K: Kernel = k(Layout, "permute", &[R(2), R(3), W(4)]);
 const KV_WRITE: Kernel = k(Layout, "kv_write", &[R(2), W(4), R(5)]);
 const WIDEN_BF16: Kernel = k(Layout, "widen_bf16", &[R(2), W(4)]);
 const NARROW_BF16: Kernel = k(Layout, "narrow_bf16", &[R(2), W(4)]);
+const WIDEN_F16: Kernel = k(Layout, "widen_f16", &[R(2), W(4)]);
+const NARROW_F16: Kernel = k(Layout, "narrow_f16", &[R(2), W(4)]);
 const CATTN_SPLIT: Kernel = k(CachedAttention, "cattn_split", &[R(2), R(3), R(4), W(5)]);
 const CATTN_MERGE: Kernel = k(CachedAttention, "cattn_merge", &[W(6), R(7)]);
 
@@ -284,6 +290,7 @@ const GEMM_NT_BIG: Kernel = k(Gemm, "gemm_nt_big", &[R(2), R(3), W(4)]);
 const GEMM_NN_BIG: Kernel = k(Gemm, "gemm_nn_big", &[R(2), R(3), W(4)]);
 const GEMM_TN_BIG: Kernel = k(Gemm, "gemm_tn_big", &[R(2), R(3), W(4)]);
 const ROUND_BF16: Kernel = k(Pointwise, "round_bf16", &[R(2), W(6)]);
+const ROUND_F16: Kernel = k(Pointwise, "round_f16", &[R(2), W(6)]);
 const SILU_FWD: Kernel = k(Pointwise, "silu_fwd", &[R(2), W(6)]);
 const SILU_BWD: Kernel = k(Pointwise, "silu_bwd", &[R(2), R(3), W(6)]);
 const SIGMOID_FWD: Kernel = k(Pointwise, "sigmoid_fwd", &[R(2), W(6)]);
@@ -633,6 +640,7 @@ struct RmsBwd<'t> {
 pub struct WgpuBackend {
     ctx: WgpuContext,
     budget: Budget,
+    autocast: AutocastState,
 }
 
 /// Where a GEMM's operands sit in their buffers, and whether C accumulates.
@@ -656,7 +664,11 @@ impl WgpuBackend {
 
     /// Run on an existing context (for example one opened with capped limits).
     pub fn with_context(ctx: WgpuContext, budget: Budget) -> Self {
-        Self { ctx, budget }
+        Self {
+            ctx,
+            budget,
+            autocast: AutocastState::new(),
+        }
     }
 
     pub fn context(&self) -> &WgpuContext {
@@ -834,23 +846,160 @@ impl WgpuBackend {
         self.ctx.job(&self.budget, op.fault_id())
     }
 
-    /// A matmul-class operand ([`ojas_core::BackendCore::bf16_operands`]) as f32 words: an
-    /// `F32` operand's own ([`bind`]); a `Bf16` one's widened exactly by
-    /// `widen_bf16` into job scratch charged to the budget, raising `op`'s
-    /// fault bit on a NaN or an infinity.
+    /// A matmul-class operand (`bf16_operands` / `f16_operands`) as f32 words:
+    /// an `F32` operand's own ([`bind`]); a `Bf16` or `F16` one's widened
+    /// exactly into job scratch charged to the budget, raising `op`'s fault
+    /// bit on a NaN or an infinity.
     fn operand(&self, op: Op, job: &mut Job<'_>, a: &In<'_>) -> Result<View, OjasError> {
-        if a.t.dtype() != DType::Bf16 {
-            return bind(op, job, a);
-        }
+        let kernel = match a.t.dtype() {
+            DType::Bf16 => &WIDEN_BF16,
+            DType::F16 => &WIDEN_F16,
+            _ => return bind(op, job, a),
+        };
         let (src, first) = bf16_words(op, job, a)?;
         let dst = job.scratch((a.elems as u64) * 4)?;
         job.dispatch(
-            &WIDEN_BF16,
+            kernel,
             &[u(op, a.elems)?, first, 1],
             &[&src, &dst],
             self.lanes(a.elems)?,
         )?;
         Ok(View::whole(&dst))
+    }
+
+    fn narrow_two_byte(
+        &self,
+        op: Op,
+        target: DType,
+        kernel: &Kernel,
+        tensor: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        match tensor.dtype() {
+            d if d == target => return Ok(tensor.clone()),
+            DType::F32 => {}
+            got => {
+                return Err(OjasError::Dtype {
+                    op: op.name(),
+                    expected: DType::F32,
+                    got,
+                })
+            }
+        }
+        let a = self.placed(op, tensor)?;
+        if a.elems == 0 || tensor.shape().contains(&0) {
+            return Err(shape(op, "empty tensor"));
+        }
+        let words = a.elems.div_ceil(2);
+        let bytes = (words as u64) * 4;
+        self.ctx.check_bytes(bytes, &self.budget)?;
+        let charge = self.budget.try_reserve(bytes)?;
+        let wb = self
+            .ctx
+            .tensor_buffer(bytes)
+            .map_err(|e| self.refused(e, bytes))?;
+        let raw = wb.raw()?.clone();
+        let out = Tensor::from_device_reserved(Arc::new(wb), tensor.shape(), target, charge)?;
+        let mut job = self.job(op);
+        let src = bind(op, &mut job, &a)?;
+        job.dispatch(
+            kernel,
+            &[u(op, a.elems)?],
+            &[&src, &raw],
+            self.lanes(words)?,
+        )?;
+        job.commit()?;
+        Ok(out)
+    }
+
+    fn cast_round(
+        &self,
+        op: Op,
+        op_name: &'static str,
+        kernel: &Kernel,
+        tensor: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        let placement = |found| OjasError::Placement {
+            op: op_name,
+            expected: Some(BackendId::Wgpu),
+            found,
+        };
+        let dev = tensor.device_buffer().ok_or_else(|| placement(None))?;
+        let buf = dev
+            .as_any()
+            .downcast_ref::<WgpuBuffer>()
+            .ok_or_else(|| placement(Some(dev.backend())))?;
+        if !self.ctx.same(buf.context()) {
+            return Err(placement(Some(BackendId::Wgpu)));
+        }
+        if tensor.dtype() != DType::F32 {
+            return Err(OjasError::Dtype {
+                op: op_name,
+                expected: DType::F32,
+                got: tensor.dtype(),
+            });
+        }
+        if !tensor.is_contiguous()? {
+            return Err(OjasError::Shape {
+                op: op_name,
+                detail: "non-contiguous view is not supported".to_string(),
+            });
+        }
+        let elems = tensor.num_elements()?;
+        if elems == 0 || tensor.shape().contains(&0) {
+            return Err(OjasError::Shape {
+                op: op_name,
+                detail: "empty tensor".to_string(),
+            });
+        }
+        let n = u32::try_from(elems).map_err(|_| OjasError::OutOfRange {
+            op: op_name,
+            detail: format!("{elems} does not fit in u32"),
+        })?;
+        let bytes = (elems as u64)
+            .checked_mul(4)
+            .ok_or_else(|| OjasError::OutOfRange {
+                op: op_name,
+                detail: "byte length overflows".to_string(),
+            })?;
+        self.ctx.check_bytes(bytes, &self.budget)?;
+        let charge = self.budget.try_reserve(bytes)?;
+        let wb = self
+            .ctx
+            .tensor_buffer(bytes)
+            .map_err(|e| self.refused(e, bytes))?;
+        let raw_out = wb.raw()?.clone();
+        let out = Tensor::from_device_reserved(Arc::new(wb), tensor.shape(), DType::F32, charge)?;
+        let mut job = self.job(op);
+        let off = tensor.byte_offset();
+        if !off.is_multiple_of(4) {
+            return Err(OjasError::Shape {
+                op: op_name,
+                detail: format!("byte_offset {off} is not 4-byte aligned"),
+            });
+        }
+        let src = view_at(&mut job, buf.raw()?, off as u64, elems)?;
+        let groups = elems.div_ceil(256);
+        let (gx, gy) = fold_grid(
+            groups as u64,
+            self.ctx.limits().max_compute_workgroups_per_dimension,
+        )
+        .map_err(|err| match err {
+            OjasError::OutOfRange { detail, .. } => OjasError::OutOfRange {
+                op: op_name,
+                detail,
+            },
+            other => other,
+        })?;
+        job.dispatch(kernel, &[n], &[&src, &raw_out], (gx, gy, 1))
+            .map_err(|err| match err {
+                OjasError::OutOfRange { detail, .. } => OjasError::OutOfRange {
+                    op: op_name,
+                    detail,
+                },
+                other => other,
+            })?;
+        job.commit()?;
+        Ok(out)
     }
 
     /// The gate forward: `z = x @ W^T` on the GEMM, then the gated product,
@@ -1882,56 +2031,37 @@ impl BackendCore for WgpuBackend {
         true
     }
 
+    fn f16_operands(&self) -> bool {
+        true
+    }
+
+    fn autocast_region(&self, mode: AutocastMode) -> Result<AutocastGuard, OjasError> {
+        self.autocast.enter(mode)
+    }
+
     /// On the device, under its own op: `narrow_bf16` rounds and packs two
     /// values a word. A NaN is a value here (the rule of
     /// [`ojas_core::f32_to_bf16`]), so this never raises. A host tensor is
     /// [`OjasError::Placement`].
     fn to_bf16(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
-        let op = TO_BF16;
-        match tensor.dtype() {
-            DType::Bf16 => return Ok(tensor.clone()),
-            DType::F32 => {}
-            got => {
-                return Err(OjasError::Dtype {
-                    op: op.name(),
-                    expected: DType::F32,
-                    got,
-                })
-            }
-        }
-        let a = self.placed(op, tensor)?;
-        if a.elems == 0 || tensor.shape().contains(&0) {
-            return Err(shape(op, "empty tensor"));
-        }
-        let words = a.elems.div_ceil(2);
-        let bytes = (words as u64) * 4;
-        self.ctx.check_bytes(bytes, &self.budget)?;
-        let charge = self.budget.try_reserve(bytes)?;
-        let wb = self
-            .ctx
-            .tensor_buffer(bytes)
-            .map_err(|e| self.refused(e, bytes))?;
-        let raw = wb.raw()?.clone();
-        let out = Tensor::from_device_reserved(Arc::new(wb), tensor.shape(), DType::Bf16, charge)?;
-        let mut job = self.job(op);
-        let src = bind(op, &mut job, &a)?;
-        job.dispatch(
-            &NARROW_BF16,
-            &[u(op, a.elems)?],
-            &[&src, &raw],
-            self.lanes(words)?,
-        )?;
-        job.commit()?;
-        Ok(out)
+        self.narrow_two_byte(TO_BF16, DType::Bf16, &NARROW_BF16, tensor)
     }
 
-    /// On the device, under its own op: `widen_bf16`, exact, with no fault
-    /// on a NaN or an infinity. A host tensor is [`OjasError::Placement`].
+    /// On the device, under its own op: `narrow_f16` rounds and packs two
+    /// binary16 values per word.
+    fn to_f16(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
+        self.narrow_two_byte(TO_F16, DType::F16, &NARROW_F16, tensor)
+    }
+
+    /// On the device, under its own op: `widen_bf16` / `widen_f16`, exact,
+    /// with no fault on a NaN or an infinity. A host tensor is
+    /// [`OjasError::Placement`].
     fn to_f32(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
         let op = TO_F32;
-        match tensor.dtype() {
+        let kernel = match tensor.dtype() {
             DType::F32 => return Ok(tensor.clone()),
-            DType::Bf16 => {}
+            DType::Bf16 => &WIDEN_BF16,
+            DType::F16 => &WIDEN_F16,
             got => {
                 return Err(OjasError::Dtype {
                     op: op.name(),
@@ -1939,7 +2069,7 @@ impl BackendCore for WgpuBackend {
                     got,
                 })
             }
-        }
+        };
         let a = self.placed(op, tensor)?;
         if a.elems == 0 || tensor.shape().contains(&0) {
             return Err(shape(op, "empty tensor"));
@@ -1948,7 +2078,7 @@ impl BackendCore for WgpuBackend {
         let mut job = self.job(op);
         let (src, first) = bf16_words(op, &mut job, &a)?;
         job.dispatch(
-            &WIDEN_BF16,
+            kernel,
             &[u(op, a.elems)?, first, 0],
             &[&src, &yb],
             self.lanes(a.elems)?,
@@ -2065,83 +2195,12 @@ impl BackendCore for WgpuBackend {
     /// word). `round_bf16` never raises: a NaN stays a value, as the CPU's
     /// cast keeps it. A host tensor is [`OjasError::Placement`].
     fn cast_bf16(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
-        const OP: &str = "cast_bf16";
-        let placement = |found| OjasError::Placement {
-            op: OP,
-            expected: Some(BackendId::Wgpu),
-            found,
-        };
-        let dev = tensor.device_buffer().ok_or_else(|| placement(None))?;
-        let buf = dev
-            .as_any()
-            .downcast_ref::<WgpuBuffer>()
-            .ok_or_else(|| placement(Some(dev.backend())))?;
-        if !self.ctx.same(buf.context()) {
-            return Err(placement(Some(BackendId::Wgpu)));
-        }
-        if tensor.dtype() != DType::F32 {
-            return Err(OjasError::Dtype {
-                op: OP,
-                expected: DType::F32,
-                got: tensor.dtype(),
-            });
-        }
-        if !tensor.is_contiguous()? {
-            return Err(OjasError::Shape {
-                op: OP,
-                detail: "non-contiguous view is not supported".to_string(),
-            });
-        }
-        let elems = tensor.num_elements()?;
-        if elems == 0 || tensor.shape().contains(&0) {
-            return Err(OjasError::Shape {
-                op: OP,
-                detail: "empty tensor".to_string(),
-            });
-        }
-        let n = u32::try_from(elems).map_err(|_| OjasError::OutOfRange {
-            op: OP,
-            detail: format!("{elems} does not fit in u32"),
-        })?;
-        let bytes = (elems as u64)
-            .checked_mul(4)
-            .ok_or_else(|| OjasError::OutOfRange {
-                op: OP,
-                detail: "byte length overflows".to_string(),
-            })?;
-        self.ctx.check_bytes(bytes, &self.budget)?;
-        let charge = self.budget.try_reserve(bytes)?;
-        let wb = self
-            .ctx
-            .tensor_buffer(bytes)
-            .map_err(|e| self.refused(e, bytes))?;
-        let raw_out = wb.raw()?.clone();
-        let out = Tensor::from_device_reserved(Arc::new(wb), tensor.shape(), DType::F32, charge)?;
-        let mut job = self.job(CAST);
-        let off = tensor.byte_offset();
-        if !off.is_multiple_of(4) {
-            return Err(OjasError::Shape {
-                op: OP,
-                detail: format!("byte_offset {off} is not 4-byte aligned"),
-            });
-        }
-        let src = view_at(&mut job, buf.raw()?, off as u64, elems)?;
-        let groups = elems.div_ceil(256);
-        let (gx, gy) = fold_grid(
-            groups as u64,
-            self.ctx.limits().max_compute_workgroups_per_dimension,
-        )
-        .map_err(|err| match err {
-            OjasError::OutOfRange { detail, .. } => OjasError::OutOfRange { op: OP, detail },
-            other => other,
-        })?;
-        job.dispatch(&ROUND_BF16, &[n], &[&src, &raw_out], (gx, gy, 1))
-            .map_err(|err| match err {
-                OjasError::OutOfRange { detail, .. } => OjasError::OutOfRange { op: OP, detail },
-                other => other,
-            })?;
-        job.commit()?;
-        Ok(out)
+        self.cast_round(CAST, "cast_bf16", &ROUND_BF16, tensor)
+    }
+
+    /// Device round to IEEE-754 binary16 and widen back to F32.
+    fn cast_f16(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
+        self.cast_round(CAST_F16, "cast_f16", &ROUND_F16, tensor)
     }
 
     fn optimizer_scratch_bytes(
@@ -2161,9 +2220,10 @@ impl BackendFloat for WgpuBackend {
     /// `permute` at the next sync point (the module docs' contract).
     fn permute(&self, input: &Tensor, dims: &[usize]) -> Result<Tensor, OjasError> {
         let op = PERMUTE;
+        let input = self.autocast.widen_if_active(self, input)?;
         // dtype, zero axis and axes, before placement or contiguity (D17).
-        let out_shape = permute_dims(input, dims)?;
-        let x = self.placed(op, input)?;
+        let out_shape = permute_dims(&input, dims)?;
+        let x = self.placed(op, &input)?;
         let (y, yb) = self.out(op, &out_shape)?;
         let mut job = self.job(op);
         let xb = bind(op, &mut job, &x)?;
@@ -2174,43 +2234,51 @@ impl BackendFloat for WgpuBackend {
 
     fn silu_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
         let op = SILU_F;
-        silu_forward_dims(input)?;
-        let x = self.placed(op, input)?;
+        let input = self.autocast.widen_if_active(self, input)?;
+        silu_forward_dims(&input)?;
+        let x = self.placed(op, &input)?;
         let mut out = self.pointwise(op, &SILU_FWD, &[&x], 1, &[])?;
         out.pop().ok_or_else(|| shape(op, "no output"))
     }
 
     fn silu_backward(&self, input: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
         let op = SILU_B;
-        silu_backward_dims(input, grad_output)?;
-        let x = self.placed(op, input)?;
-        let gy = self.placed(op, grad_output)?;
+        let input = self.autocast.widen_if_active(self, input)?;
+        let grad_output = self.autocast.widen_if_active(self, grad_output)?;
+        silu_backward_dims(&input, &grad_output)?;
+        let x = self.placed(op, &input)?;
+        let gy = self.placed(op, &grad_output)?;
         let mut out = self.pointwise(op, &SILU_BWD, &[&x, &gy], 1, &[])?;
         out.pop().ok_or_else(|| shape(op, "no output"))
     }
 
     fn sigmoid_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
         let op = SIGMOID_F;
-        sigmoid_forward_dims(input)?;
-        let x = self.placed(op, input)?;
+        let input = self.autocast.widen_if_active(self, input)?;
+        sigmoid_forward_dims(&input)?;
+        let x = self.placed(op, &input)?;
         let mut out = self.pointwise(op, &SIGMOID_FWD, &[&x], 1, &[])?;
         out.pop().ok_or_else(|| shape(op, "no output"))
     }
 
     fn sigmoid_backward(&self, input: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
         let op = SIGMOID_B;
-        sigmoid_backward_dims(input, grad_output)?;
-        let x = self.placed(op, input)?;
-        let gy = self.placed(op, grad_output)?;
+        let input = self.autocast.widen_if_active(self, input)?;
+        let grad_output = self.autocast.widen_if_active(self, grad_output)?;
+        sigmoid_backward_dims(&input, &grad_output)?;
+        let x = self.placed(op, &input)?;
+        let gy = self.placed(op, &grad_output)?;
         let mut out = self.pointwise(op, &SIGMOID_BWD, &[&x, &gy], 1, &[])?;
         out.pop().ok_or_else(|| shape(op, "no output"))
     }
 
     fn mul_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
         let op = MUL_F;
-        mul_forward_dims(a, b)?;
-        let av = self.placed(op, a)?;
-        let bv = self.placed(op, b)?;
+        let a = self.autocast.widen_if_active(self, a)?;
+        let b = self.autocast.widen_if_active(self, b)?;
+        mul_forward_dims(&a, &b)?;
+        let av = self.placed(op, &a)?;
+        let bv = self.placed(op, &b)?;
         let mut out = self.pointwise(op, &MUL_FWD, &[&av, &bv], 1, &[])?;
         out.pop().ok_or_else(|| shape(op, "no output"))
     }
@@ -2222,10 +2290,13 @@ impl BackendFloat for WgpuBackend {
         grad_output: &Tensor,
     ) -> Result<(Tensor, Tensor), OjasError> {
         let op = MUL_B;
-        mul_backward_dims(a, b, grad_output)?;
-        let av = self.placed(op, a)?;
-        let bv = self.placed(op, b)?;
-        let gy = self.placed(op, grad_output)?;
+        let a = self.autocast.widen_if_active(self, a)?;
+        let b = self.autocast.widen_if_active(self, b)?;
+        let grad_output = self.autocast.widen_if_active(self, grad_output)?;
+        mul_backward_dims(&a, &b, &grad_output)?;
+        let av = self.placed(op, &a)?;
+        let bv = self.placed(op, &b)?;
+        let gy = self.placed(op, &grad_output)?;
         let mut out = self.pointwise(op, &MUL_BWD, &[&av, &bv, &gy], 2, &[])?;
         let gb = out.pop().ok_or_else(|| shape(op, "no output"))?;
         let ga = out.pop().ok_or_else(|| shape(op, "no output"))?;
@@ -2234,9 +2305,11 @@ impl BackendFloat for WgpuBackend {
 
     fn residual_add_forward(&self, x: &Tensor, y: &Tensor) -> Result<Tensor, OjasError> {
         let op = ADD_F;
-        residual_add_forward_dims(x, y)?;
-        let xv = self.placed(op, x)?;
-        let yv = self.placed(op, y)?;
+        let x = self.autocast.widen_if_active(self, x)?;
+        let y = self.autocast.widen_if_active(self, y)?;
+        residual_add_forward_dims(&x, &y)?;
+        let xv = self.placed(op, &x)?;
+        let yv = self.placed(op, &y)?;
         let mut out = self.pointwise(op, &ADD_FWD, &[&xv, &yv], 1, &[])?;
         out.pop().ok_or_else(|| shape(op, "no output"))
     }
@@ -2251,10 +2324,13 @@ impl BackendFloat for WgpuBackend {
         grad_output: &Tensor,
     ) -> Result<(Tensor, Tensor), OjasError> {
         let op = ADD_B;
-        residual_add_backward_dims(x, y, grad_output)?;
-        let xv = self.placed(op, x)?;
-        let yv = self.placed(op, y)?;
-        let gy = self.placed(op, grad_output)?;
+        let x = self.autocast.widen_if_active(self, x)?;
+        let y = self.autocast.widen_if_active(self, y)?;
+        let grad_output = self.autocast.widen_if_active(self, grad_output)?;
+        residual_add_backward_dims(&x, &y, &grad_output)?;
+        let xv = self.placed(op, &x)?;
+        let yv = self.placed(op, &y)?;
+        let gy = self.placed(op, &grad_output)?;
         let mut out = self.pointwise(op, &ADD_BWD, &[&xv, &yv, &gy], 2, &[])?;
         let gyy = out.pop().ok_or_else(|| shape(op, "no output"))?;
         let gx = out.pop().ok_or_else(|| shape(op, "no output"))?;
@@ -2334,6 +2410,11 @@ impl BackendFloat for WgpuBackend {
         if !scale.is_finite() {
             return Err(OjasError::NonFinite { op: op.name() });
         }
+        if self.autocast.mode()? != AutocastMode::Off
+            && matches!(grad.dtype(), DType::Bf16 | DType::F16)
+        {
+            *grad = self.to_f32(grad)?;
+        }
         let n = scale_grad_dims(grad)?;
         self.placed(op, grad)?;
         if grad.byte_offset() == 0 && grad.device_buffer_mut().is_ok() {
@@ -2356,9 +2437,15 @@ impl BackendFloat for WgpuBackend {
     /// deferring backend). Shape, dtype and placement are refused first.
     fn accumulate_grad(&self, acc: &mut Tensor, grad: &Tensor) -> Result<(), OjasError> {
         let op = ACC;
-        let n = accumulate_grad_dims(acc, grad)?;
+        if self.autocast.mode()? != AutocastMode::Off
+            && matches!(acc.dtype(), DType::Bf16 | DType::F16)
+        {
+            *acc = self.to_f32(acc)?;
+        }
+        let grad = self.autocast.widen_if_active(self, grad)?;
+        let n = accumulate_grad_dims(acc, &grad)?;
         self.placed(op, acc)?;
-        let gv = self.placed(op, grad)?;
+        let gv = self.placed(op, &grad)?;
         let grid = self.lanes(n)?;
         match exclusive(op, acc) {
             Ok(ab) => {
@@ -2548,8 +2635,10 @@ impl BackendModule for WgpuBackend {
         let op = LINEAR_F;
         let d = linear_forward_dims(input, weight)?;
         let (rows, kin, nout) = (d.rows, d.in_features, d.out_features);
-        let xv = self.placed(op, input)?;
-        let wv = self.placed(op, weight)?;
+        let input = self.autocast.prep_matmul(self, input)?;
+        let weight = self.autocast.prep_matmul(self, weight)?;
+        let xv = self.placed(op, &input)?;
+        let wv = self.placed(op, &weight)?;
         let (y, yb) = self.out(op, &d.out_shape)?;
         let mut job = self.job(op);
         let xb = self.operand(op, &mut job, &xv)?;
@@ -2565,7 +2654,7 @@ impl BackendModule for WgpuBackend {
             [kin, 1, 1, kin],
         )?;
         job.commit()?;
-        Ok(y)
+        self.autocast.emit_matmul(self, y)
     }
 
     fn linear_backward(
@@ -2577,9 +2666,12 @@ impl BackendModule for WgpuBackend {
         let op = LINEAR_B;
         let d = linear_backward_dims(input, weight, grad_output)?;
         let (rows, kin, nout) = (d.rows, d.in_features, d.out_features);
-        let xv = self.placed(op, input)?;
-        let wv = self.placed(op, weight)?;
-        let gv = self.placed(op, grad_output)?;
+        let input = self.autocast.prep_matmul(self, input)?;
+        let weight = self.autocast.prep_matmul(self, weight)?;
+        let grad_output = self.autocast.prep_matmul(self, grad_output)?;
+        let xv = self.placed(op, &input)?;
+        let wv = self.placed(op, &weight)?;
+        let gv = self.placed(op, &grad_output)?;
         let (gx, gxb) = self.out(op, xv.shape())?;
         let (gw, gwb) = self.out(op, wv.shape())?;
         let mut job = self.job(op);
@@ -2607,7 +2699,7 @@ impl BackendModule for WgpuBackend {
             [1, nout, kin, 1],
         )?;
         job.commit()?;
-        Ok((gx, gw))
+        Ok((self.autocast.emit_matmul(self, gx)?, gw))
     }
 
     fn rms_norm_forward(
@@ -2616,8 +2708,10 @@ impl BackendModule for WgpuBackend {
         weight: &Tensor,
         eps: f32,
     ) -> Result<Tensor, OjasError> {
-        let d = rms_norm_forward_dims(input, weight, eps)?;
-        let p = self.rms_fwd_plan(d, input, weight)?;
+        let input = self.autocast.widen_if_active(self, input)?;
+        let weight = self.autocast.widen_if_active(self, weight)?;
+        let d = rms_norm_forward_dims(&input, &weight, eps)?;
+        let p = self.rms_fwd_plan(d, &input, &weight)?;
         let mut job = self.job(RMS_F);
         self.rms_fwd_record(&mut job, &p, eps)?;
         job.commit()?;
@@ -2631,8 +2725,11 @@ impl BackendModule for WgpuBackend {
         grad_output: &Tensor,
         eps: f32,
     ) -> Result<(Tensor, Tensor), OjasError> {
-        let d = rms_norm_backward_dims(input, weight, grad_output, eps)?;
-        let p = self.rms_bwd_plan(d, input, weight, grad_output)?;
+        let input = self.autocast.widen_if_active(self, input)?;
+        let weight = self.autocast.widen_if_active(self, weight)?;
+        let grad_output = self.autocast.widen_if_active(self, grad_output)?;
+        let d = rms_norm_backward_dims(&input, &weight, &grad_output, eps)?;
+        let p = self.rms_bwd_plan(d, &input, &weight, &grad_output)?;
         let mut job = self.job(RMS_B);
         self.rms_bwd_record(&mut job, &p, eps)?;
         job.commit()?;
@@ -2645,8 +2742,9 @@ impl BackendModule for WgpuBackend {
         cos: &Tensor,
         sin: &Tensor,
     ) -> Result<Tensor, OjasError> {
-        let d = rope_half_split_forward_dims(x, cos, sin)?;
-        self.rope(ROPE_F, d, x, cos, sin, 0)
+        let x = self.autocast.widen_if_active(self, x)?;
+        let d = rope_half_split_forward_dims(&x, cos, sin)?;
+        self.rope(ROPE_F, d, &x, cos, sin, 0)
     }
 
     fn rope_half_split_backward(
@@ -2655,8 +2753,9 @@ impl BackendModule for WgpuBackend {
         cos: &Tensor,
         sin: &Tensor,
     ) -> Result<Tensor, OjasError> {
-        let d = rope_half_split_backward_dims(grad_output, cos, sin)?;
-        self.rope(ROPE_B, d, grad_output, cos, sin, 1)
+        let grad_output = self.autocast.widen_if_active(self, grad_output)?;
+        let d = rope_half_split_backward_dims(&grad_output, cos, sin)?;
+        self.rope(ROPE_B, d, &grad_output, cos, sin, 1)
     }
 
     /// One job for both. [`rms_qk_norm_forward_dims`] checks both pairs, then
@@ -2670,9 +2769,13 @@ impl BackendModule for WgpuBackend {
         k_weight: &Tensor,
         eps: f32,
     ) -> Result<(Tensor, Tensor), OjasError> {
-        let (qd, kd) = rms_qk_norm_forward_dims(q, k, q_weight, k_weight, eps)?;
-        let pq = self.rms_fwd_plan(qd, q, q_weight)?;
-        let pk = self.rms_fwd_plan(kd, k, k_weight)?;
+        let q = self.autocast.widen_if_active(self, q)?;
+        let k = self.autocast.widen_if_active(self, k)?;
+        let q_weight = self.autocast.widen_if_active(self, q_weight)?;
+        let k_weight = self.autocast.widen_if_active(self, k_weight)?;
+        let (qd, kd) = rms_qk_norm_forward_dims(&q, &k, &q_weight, &k_weight, eps)?;
+        let pq = self.rms_fwd_plan(qd, &q, &q_weight)?;
+        let pk = self.rms_fwd_plan(kd, &k, &k_weight)?;
         let mut job = self.job(RMS_F);
         self.rms_fwd_record(&mut job, &pq, eps)?;
         self.rms_fwd_record(&mut job, &pk, eps)?;
@@ -2691,9 +2794,16 @@ impl BackendModule for WgpuBackend {
         grad_k: &Tensor,
         eps: f32,
     ) -> Result<(Tensor, Tensor, Tensor, Tensor), OjasError> {
-        let (qd, kd) = rms_qk_norm_backward_dims(q, k, q_weight, k_weight, grad_q, grad_k, eps)?;
-        let pq = self.rms_bwd_plan(qd, q, q_weight, grad_q)?;
-        let pk = self.rms_bwd_plan(kd, k, k_weight, grad_k)?;
+        let q = self.autocast.widen_if_active(self, q)?;
+        let k = self.autocast.widen_if_active(self, k)?;
+        let q_weight = self.autocast.widen_if_active(self, q_weight)?;
+        let k_weight = self.autocast.widen_if_active(self, k_weight)?;
+        let grad_q = self.autocast.widen_if_active(self, grad_q)?;
+        let grad_k = self.autocast.widen_if_active(self, grad_k)?;
+        let (qd, kd) =
+            rms_qk_norm_backward_dims(&q, &k, &q_weight, &k_weight, &grad_q, &grad_k, eps)?;
+        let pq = self.rms_bwd_plan(qd, &q, &q_weight, &grad_q)?;
+        let pk = self.rms_bwd_plan(kd, &k, &k_weight, &grad_k)?;
         let mut job = self.job(RMS_B);
         self.rms_bwd_record(&mut job, &pq, eps)?;
         self.rms_bwd_record(&mut job, &pk, eps)?;
@@ -2709,7 +2819,11 @@ impl BackendModule for WgpuBackend {
         window: Option<usize>,
     ) -> Result<(Tensor, Tensor), OjasError> {
         let d = causal_sdpa_forward_dims(q, k, v, window)?;
-        self.sdpa_forward(SDPA_F, d, window, [q, k, v])
+        let q = self.autocast.prep_matmul(self, q)?;
+        let k = self.autocast.prep_matmul(self, k)?;
+        let v = self.autocast.prep_matmul(self, v)?;
+        let (y, lse) = self.sdpa_forward(SDPA_F, d, window, [&q, &k, &v])?;
+        Ok((self.autocast.emit_matmul(self, y)?, lse))
     }
 
     fn causal_sdpa_backward(
@@ -2723,7 +2837,31 @@ impl BackendModule for WgpuBackend {
         window: Option<usize>,
     ) -> Result<(Tensor, Tensor, Tensor), OjasError> {
         let d = causal_sdpa_backward_dims(q, k, v, output, lse, grad_output, window)?;
-        self.sdpa_backward(SDPA_B, d, window, [q, k, v, output, lse, grad_output])
+        let mode = self.autocast.mode()?;
+        let q = self.autocast.prep_matmul(self, q)?;
+        let k = self.autocast.prep_matmul(self, k)?;
+        let v = self.autocast.prep_matmul(self, v)?;
+        let grad_output = self.autocast.prep_matmul(self, grad_output)?;
+        let (gq, gk, gv) = if mode != AutocastMode::Off
+            && (matches!(output.dtype(), DType::Bf16 | DType::F16)
+                || output.bf16_exact()
+                || output.f16_exact())
+        {
+            let (out_f32, lse_f32) = self.sdpa_forward(SDPA_B, d, window, [&q, &k, &v])?;
+            self.sdpa_backward(
+                SDPA_B,
+                d,
+                window,
+                [&q, &k, &v, &out_f32, &lse_f32, &grad_output],
+            )?
+        } else {
+            self.sdpa_backward(SDPA_B, d, window, [&q, &k, &v, output, lse, &grad_output])?
+        };
+        Ok((
+            self.autocast.emit_matmul(self, gq)?,
+            self.autocast.emit_matmul(self, gk)?,
+            self.autocast.emit_matmul(self, gv)?,
+        ))
     }
 
     fn chunked_gdn_forward(&self, inputs: GdnInputs<'_>) -> Result<GdnForward, OjasError> {
@@ -3181,8 +3319,11 @@ impl BackendModule for WgpuBackend {
         bias: &Tensor,
         attn_out: &Tensor,
     ) -> Result<Tensor, OjasError> {
-        self.gate_forward([input, weight, bias, attn_out], false)
-            .map(|(y, _)| y)
+        let input = self.autocast.prep_f32_rounded(self, input)?;
+        let weight = self.autocast.prep_f32_rounded(self, weight)?;
+        let attn_out = self.autocast.prep_f32_rounded(self, attn_out)?;
+        let (y, _) = self.gate_forward([&input, &weight, bias, &attn_out], false)?;
+        self.autocast.emit_matmul(self, y)
     }
 
     /// The forward and the per-head sigmoid `[rows, heads]` it multiplied
@@ -3194,7 +3335,11 @@ impl BackendModule for WgpuBackend {
         bias: &Tensor,
         attn_out: &Tensor,
     ) -> Result<(Tensor, Option<Tensor>), OjasError> {
-        self.gate_forward([input, weight, bias, attn_out], true)
+        let input = self.autocast.prep_f32_rounded(self, input)?;
+        let weight = self.autocast.prep_f32_rounded(self, weight)?;
+        let attn_out = self.autocast.prep_f32_rounded(self, attn_out)?;
+        let (y, scales) = self.gate_forward([&input, &weight, bias, &attn_out], true)?;
+        Ok((self.autocast.emit_matmul(self, y)?, scales))
     }
 
     fn per_head_sigmoid_gate_backward(
@@ -3205,7 +3350,15 @@ impl BackendModule for WgpuBackend {
         attn_out: &Tensor,
         grad_output: &Tensor,
     ) -> Result<PerHeadGateGrad, OjasError> {
-        self.gate_backward([input, weight, bias, attn_out, grad_output], None)
+        let input = self.autocast.prep_f32_rounded(self, input)?;
+        let weight = self.autocast.prep_f32_rounded(self, weight)?;
+        let attn_out = self.autocast.prep_f32_rounded(self, attn_out)?;
+        let grad_output = self.autocast.prep_f32_rounded(self, grad_output)?;
+        let mut grad =
+            self.gate_backward([&input, &weight, bias, &attn_out, &grad_output], None)?;
+        grad.input = self.autocast.emit_matmul(self, grad.input)?;
+        grad.attn_out = self.autocast.emit_matmul(self, grad.attn_out)?;
+        Ok(grad)
     }
 
     /// The backward with the saving forward's sigmoid: no logits GEMM and
@@ -3220,7 +3373,17 @@ impl BackendModule for WgpuBackend {
         grad_output: &Tensor,
         scales: &Tensor,
     ) -> Result<PerHeadGateGrad, OjasError> {
-        self.gate_backward([input, weight, bias, attn_out, grad_output], Some(scales))
+        let input = self.autocast.prep_f32_rounded(self, input)?;
+        let weight = self.autocast.prep_f32_rounded(self, weight)?;
+        let attn_out = self.autocast.prep_f32_rounded(self, attn_out)?;
+        let grad_output = self.autocast.prep_f32_rounded(self, grad_output)?;
+        let mut grad = self.gate_backward(
+            [&input, &weight, bias, &attn_out, &grad_output],
+            Some(scales),
+        )?;
+        grad.input = self.autocast.emit_matmul(self, grad.input)?;
+        grad.attn_out = self.autocast.emit_matmul(self, grad.attn_out)?;
+        Ok(grad)
     }
 
     fn value_residual_blend_forward(
@@ -3230,9 +3393,11 @@ impl BackendModule for WgpuBackend {
         lambda: &Tensor,
     ) -> Result<Tensor, OjasError> {
         let op = VR_F;
-        value_residual_blend_forward_dims(value, value0, lambda)?;
-        let v = self.placed(op, value)?;
-        let v0 = self.placed(op, value0)?;
+        let value = self.autocast.widen_if_active(self, value)?;
+        let value0 = self.autocast.widen_if_active(self, value0)?;
+        value_residual_blend_forward_dims(&value, &value0, lambda)?;
+        let v = self.placed(op, &value)?;
+        let v0 = self.placed(op, &value0)?;
         let lam = self.placed(op, lambda)?;
         let mut out = self.pointwise(op, &VR_FWD, &[&v, &v0, &lam], 1, &[])?;
         out.pop().ok_or_else(|| shape(op, "no output"))
@@ -3246,11 +3411,14 @@ impl BackendModule for WgpuBackend {
         grad_output: &Tensor,
     ) -> Result<ValueResidualGrad, OjasError> {
         let op = VR_B;
-        let n = value_residual_blend_backward_dims(value, value0, lambda, grad_output)?;
-        let v = self.placed(op, value)?;
-        let v0 = self.placed(op, value0)?;
+        let value = self.autocast.widen_if_active(self, value)?;
+        let value0 = self.autocast.widen_if_active(self, value0)?;
+        let grad_output = self.autocast.widen_if_active(self, grad_output)?;
+        let n = value_residual_blend_backward_dims(&value, &value0, lambda, &grad_output)?;
+        let v = self.placed(op, &value)?;
+        let v0 = self.placed(op, &value0)?;
         let lam = self.placed(op, lambda)?;
-        let gy = self.placed(op, grad_output)?;
+        let gy = self.placed(op, &grad_output)?;
         let grid = self.lanes(n)?;
         self.fits(op, n.div_ceil(CHUNK))?;
         let (gv, gvb) = self.out(op, v.shape())?;
@@ -3278,9 +3446,10 @@ impl BackendModule for WgpuBackend {
         ignore_index: Option<u32>,
     ) -> Result<Tensor, OjasError> {
         let op = CE_F;
-        let d = cross_entropy_mean_forward_dims(logits, targets)?;
+        let logits = self.autocast.widen_if_active(self, logits)?;
+        let d = cross_entropy_mean_forward_dims(&logits, targets)?;
         let (rows, vocab) = (d.rows, d.vocab);
-        let lv = self.placed(op, logits)?;
+        let lv = self.placed(op, &logits)?;
         let tv = self.placed(op, targets)?;
         let (ignore, valid, any_ignored) = self.ce_targets(op, &tv, vocab, ignore_index, rows)?;
         let grid = self.groups(rows)?;
@@ -3327,9 +3496,10 @@ impl BackendModule for WgpuBackend {
         ignore_index: Option<u32>,
     ) -> Result<Tensor, OjasError> {
         let op = CE_B;
-        let d = cross_entropy_mean_backward_dims(logits, targets)?;
+        let logits = self.autocast.widen_if_active(self, logits)?;
+        let d = cross_entropy_mean_backward_dims(&logits, targets)?;
         let (rows, vocab) = (d.rows, d.vocab);
-        let lv = self.placed(op, logits)?;
+        let lv = self.placed(op, &logits)?;
         let tv = self.placed(op, targets)?;
         let (ignore, valid, any_ignored) = self.ce_targets(op, &tv, vocab, ignore_index, rows)?;
         let grid = self.groups(rows)?;
@@ -3638,11 +3808,13 @@ impl BackendModule for WgpuBackend {
         grads: CeGrads,
     ) -> Result<LinearCe, OjasError> {
         let op = LCE;
-        let dims = linear_ce_dims(input, weight, targets, chunk)?;
+        let input = self.autocast.prep_f32_rounded(self, input)?;
+        let dims = linear_ce_dims(&input, weight, targets, chunk)?;
         refuse_bf16_table(op.name(), weight)?;
+        let weight = self.autocast.prep_f32_rounded(self, weight)?;
         let (n, d, vocab) = (dims.rows, dims.model_dim, dims.vocab);
-        let xv = self.placed(op, input)?;
-        let wv = self.placed(op, weight)?;
+        let xv = self.placed(op, &input)?;
+        let wv = self.placed(op, &weight)?;
         let tv = self.placed(op, targets)?;
         let valid = valid_targets(op, self.ids(op, &tv)?, vocab, ignore_index)?;
         let (rc, cc) = (chunk.rows.min(n), chunk.cols.min(vocab));

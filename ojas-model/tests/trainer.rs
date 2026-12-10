@@ -664,75 +664,99 @@ fn autocast_bf16_is_finite_and_moves_a_parameter() {
     drop((tmp_off, tmp_bf));
 }
 
-/// A raw backend has no region. The step refuses and the trainer stays Ready.
+/// Bare backends natively support `AutocastMode::Bf16` and `AutocastMode::F16`
+/// without wrapping in `Autocast<B>`.
 #[test]
-fn autocast_bf16_on_a_raw_backend_refuses_and_stays_ready() {
-    let cfg = TrainConfig {
-        autocast: AutocastMode::Bf16,
-        ..config(1)
-    };
-    let (_tmp, mut t) = trainer(exact(1 << 30), cfg);
-    let before = snapshot(&t);
-    let err = t.step_tokens(&one_batch()).unwrap_err();
-    assert!(
-        matches!(
-            err,
-            OjasError::Unsupported {
-                op: "autocast_region",
-                ..
-            }
-        ),
-        "{err:?}"
-    );
-    assert_untouched(&t, &before, &err);
-}
-
-/// Parameter bits read from the host payload. A poisoned autocast refuses
-/// `download`, so the shared `snapshot` helper cannot observe this case.
-fn host_words(tensor: &Tensor) -> Vec<u32> {
-    tensor
-        .to_f32_vec()
-        .expect("cpu parameters stay on the host")
-        .iter()
-        .map(|v| v.to_bits())
-        .collect()
-}
-
-#[allow(clippy::type_complexity)]
-fn host_state<B: Backend>(t: &Trainer<B>) -> (Vec<Vec<u32>>, Vec<Vec<Vec<u32>>>, u64, DataCursor) {
-    let mut params = Vec::new();
-    let mut moments = Vec::new();
-    for (info, value) in t.params() {
-        params.push(host_words(value));
-        moments.push(match t.moments(&info.name).unwrap() {
-            MomentsRef::Muon { momentum } => vec![host_words(momentum)],
-            MomentsRef::AdamW { m, v } => vec![host_words(m), host_words(v)],
-            MomentsRef::Frozen => vec![],
-        });
+fn autocast_bf16_and_f16_run_natively_on_bare_backend() {
+    for mode in [AutocastMode::Bf16, AutocastMode::F16] {
+        let cfg = TrainConfig {
+            autocast: mode,
+            ..config(1)
+        };
+        let (_tmp, mut t) = trainer(exact(1 << 30), cfg);
+        let report = t.step_tokens(&one_batch()).unwrap();
+        assert!(report.loss.is_finite(), "{mode:?}: loss={}", report.loss);
+        assert!(
+            report.grad_norm.is_finite(),
+            "{mode:?}: grad_norm={}",
+            report.grad_norm
+        );
+        assert_eq!(t.step_count(), 1);
+        assert_eq!(t.state(), TrainState::Ready);
     }
-    (params, moments, t.step_count(), t.cursor())
 }
 
-/// A poisoned wrapper fails the step and the next one. The trainer stays Ready.
+/// Out-of-order `AutocastGuard` drops remove frames by ID and never poison.
 #[test]
-fn a_poisoned_autocast_leaves_the_trainer_ready() {
+fn out_of_order_autocast_drop_does_not_poison_trainer() {
     let (_tmp, mut t) = trainer(Autocast::new(exact(1 << 30)), config(1));
-    let before = host_state(&t);
     {
         let backend = t.backend();
         let outer = backend.autocast_region(AutocastMode::Bf16).unwrap();
-        let inner = backend.autocast_region(AutocastMode::Bf16).unwrap();
+        let inner = backend.autocast_region(AutocastMode::F16).unwrap();
         drop(outer);
         drop(inner);
     }
-    let err = t.step_tokens(&one_batch()).unwrap_err();
-    assert!(matches!(err, OjasError::Poisoned), "{err:?}");
-    assert_eq!(host_state(&t), before, "state changed after {err:?}");
-    assert_eq!(t.state(), TrainState::Ready, "poisoned by {err:?}");
-    let again = t.step_tokens(&one_batch()).unwrap_err();
-    assert!(matches!(again, OjasError::Poisoned), "{again:?}");
+    let report = t.step_tokens(&one_batch()).unwrap();
+    assert!(report.loss.is_finite());
+    assert_eq!(t.step_count(), 1);
     assert_eq!(t.state(), TrainState::Ready);
-    assert_eq!(host_state(&t), before);
+}
+
+/// `Trainer` with `AutocastMode::F16` and `GradScaler` recovers from an
+/// injected gradient overflow without NaN weights and produces identical,
+/// reproducible step counts and scales across runs.
+#[test]
+fn f16_grad_scaler_recovers_from_injected_overflow_and_is_reproducible() {
+    let run_once = || {
+        let cfg = TrainConfig {
+            autocast: AutocastMode::F16,
+            ..config(1)
+        };
+        let (_tmp, mut t) = trainer(exact(1 << 30), cfg);
+        assert!(t.grad_scaler().enabled());
+        // Inject an extreme scale factor so backward gradients overflow F16
+        // (`> 65504.0`) and trigger `OjasError::NonFinite` before `apply`.
+        t.grad_scaler_mut().set_scale(1.0e20).unwrap();
+        let before = snapshot(&t);
+        let err = t.step_tokens(&one_batch()).unwrap_err();
+        assert!(
+            matches!(err, OjasError::NonFinite { .. }),
+            "expected NonFinite on injected overflow, got {err:?}"
+        );
+        // Optimizer step was skipped: weights, moments, and step_count untouched.
+        assert_untouched(&t, &before, &err);
+        assert_eq!(t.grad_scaler().skipped_steps(), 1);
+        assert_eq!(t.grad_scaler().scale(), 5.0e19);
+
+        // Now lower scale into a recoverable range (simulating deterministic
+        // backoff) and run two successful steps.
+        t.grad_scaler_mut().set_scale(512.0).unwrap();
+        let r1 = t.step_tokens(&one_batch()).unwrap();
+        let r2 = t.step_tokens(&one_batch()).unwrap();
+        assert!(r1.loss.is_finite() && r2.loss.is_finite());
+        // Verify every parameter tensor remains 100% finite (no NaNs/Infs).
+        for (info, param) in t.params() {
+            let vals = param.to_f32_vec().unwrap();
+            assert!(
+                vals.iter().all(|v| v.is_finite()),
+                "non-finite weight in {} after overflow recovery",
+                info.name
+            );
+        }
+        (
+            t.step_count(),
+            t.grad_scaler().skipped_steps(),
+            t.grad_scaler().scale(),
+            r1.loss.to_bits(),
+            r2.loss.to_bits(),
+        )
+    };
+    let a = run_once();
+    let b = run_once();
+    assert_eq!(a, b, "F16 GradScaler recovery must be deterministic");
+    assert_eq!(a.0, 2);
+    assert_eq!(a.1, 1);
 }
 
 // ------------------------------- ft-9c13f472: token-weighted accumulation

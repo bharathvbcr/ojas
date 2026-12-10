@@ -17,10 +17,10 @@ use ojas_core::{
     causal_conv1d_silu_backward_dims, causal_conv1d_silu_forward_dims, clip_scale,
     gated_rms_norm_backward_dims, gated_rms_norm_forward_dims, gdn_log_decay_backward_dims,
     gdn_log_decay_forward_dims, rope_partial_backward_dims, rope_partial_forward_dims,
-    sigmoid_backward_dims, sigmoid_forward_dims, AdamWConfig, BackendCore, BackendFloat, BackendId,
-    BackendInt, BackendModule, Budget, DType, GatedRmsGrad, GdnDecayGrad, GdnForward, GdnGrad,
-    GdnInputs, MuonNs5Config, Numerics, OjasError, OptimizerKind, PerHeadGateGrad, Tensor,
-    ValueResidualGrad,
+    sigmoid_backward_dims, sigmoid_forward_dims, AdamWConfig, AutocastGuard, AutocastMode,
+    AutocastState, BackendCore, BackendFloat, BackendId, BackendInt, BackendModule, Budget, DType,
+    GatedRmsGrad, GdnDecayGrad, GdnForward, GdnGrad, GdnInputs, MuonNs5Config, Numerics, OjasError,
+    OptimizerKind, PerHeadGateGrad, Tensor, ValueResidualGrad,
 };
 // Every op below runs its `ojas_core::shapes` validator before it checks
 // values, copies an input or charges the budget (docs/shape-contract.md).
@@ -120,6 +120,7 @@ pub struct CpuBackend {
     budget: Budget,
     pool: Arc<Pool>,
     numerics: Numerics,
+    autocast: AutocastState,
 }
 
 impl CpuBackend {
@@ -128,6 +129,7 @@ impl CpuBackend {
             budget,
             pool: Arc::new(Pool::serial()),
             numerics: Numerics::Fast,
+            autocast: AutocastState::new(),
         }
     }
 
@@ -138,6 +140,7 @@ impl CpuBackend {
             budget,
             pool: Arc::new(Pool::new(threads)?),
             numerics: Numerics::Fast,
+            autocast: AutocastState::new(),
         })
     }
 
@@ -546,6 +549,14 @@ impl BackendCore for CpuBackend {
         true
     }
 
+    fn f16_operands(&self) -> bool {
+        true
+    }
+
+    fn autocast_region(&self, mode: AutocastMode) -> Result<AutocastGuard, OjasError> {
+        self.autocast.enter(mode)
+    }
+
     /// Host tensors are this backend's memory: a call whose tensors are all
     /// on the host lends each window in place, with no copy and no
     /// readback ([`ojas_core::lend_host_in_place`]). A call with any device
@@ -592,45 +603,54 @@ impl BackendCore for CpuBackend {
 
 impl BackendFloat for CpuBackend {
     fn permute(&self, input: &Tensor, dims: &[usize]) -> Result<Tensor, OjasError> {
-        permute("permute", &self.budget, self.exec(), input, dims)
+        let input = self.autocast.widen_if_active(self, input)?;
+        permute("permute", &self.budget, self.exec(), &input, dims)
     }
 
     fn sigmoid_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "sigmoid_forward";
-        sigmoid_forward_dims(input)?;
+        let input = self.autocast.widen_if_active(self, input)?;
+        sigmoid_forward_dims(&input)?;
         let exec = self.exec();
-        let [x] = f32_operands(OP, exec, [input])?;
+        let [x] = f32_operands(OP, exec, [&*input])?;
         sigmoid_forward(OP, &self.budget, exec, x, input.shape())
     }
 
     fn sigmoid_backward(&self, input: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "sigmoid_backward";
-        sigmoid_backward_dims(input, grad_output)?;
+        let input = self.autocast.widen_if_active(self, input)?;
+        let grad_output = self.autocast.widen_if_active(self, grad_output)?;
+        sigmoid_backward_dims(&input, &grad_output)?;
         let exec = self.exec();
-        let [x, gy] = f32_operands(OP, exec, [input, grad_output])?;
+        let [x, gy] = f32_operands(OP, exec, [&*input, &*grad_output])?;
         sigmoid_backward(OP, &self.budget, exec, x, gy, input.shape())
     }
 
     fn silu_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "silu_forward";
-        silu_forward_dims(input)?;
+        let input = self.autocast.widen_if_active(self, input)?;
+        silu_forward_dims(&input)?;
         let exec = self.exec();
-        let [x] = f32_operands(OP, exec, [input])?;
+        let [x] = f32_operands(OP, exec, [&*input])?;
         silu_forward(OP, &self.budget, exec, x, input.shape())
     }
 
     fn silu_backward(&self, input: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "silu_backward";
-        silu_backward_dims(input, grad_output)?;
+        let input = self.autocast.widen_if_active(self, input)?;
+        let grad_output = self.autocast.widen_if_active(self, grad_output)?;
+        silu_backward_dims(&input, &grad_output)?;
         let exec = self.exec();
-        let [x, gy] = f32_operands(OP, exec, [input, grad_output])?;
+        let [x, gy] = f32_operands(OP, exec, [&*input, &*grad_output])?;
         silu_backward(OP, &self.budget, exec, x, gy, input.shape())
     }
 
     fn mul_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "mul_forward";
-        mul_forward_dims(a, b)?;
-        let [av, bv] = f32_operands(OP, self.exec(), [a, b])?;
+        let a = self.autocast.widen_if_active(self, a)?;
+        let b = self.autocast.widen_if_active(self, b)?;
+        mul_forward_dims(&a, &b)?;
+        let [av, bv] = f32_operands(OP, self.exec(), [&*a, &*b])?;
         mul_forward(OP, &self.budget, self.exec(), av, bv, a.shape())
     }
 
@@ -641,8 +661,11 @@ impl BackendFloat for CpuBackend {
         grad_output: &Tensor,
     ) -> Result<(Tensor, Tensor), OjasError> {
         const OP: &str = "mul_backward";
-        mul_backward_dims(a, b, grad_output)?;
-        let [av, bv, gy] = f32_operands(OP, self.exec(), [a, b, grad_output])?;
+        let a = self.autocast.widen_if_active(self, a)?;
+        let b = self.autocast.widen_if_active(self, b)?;
+        let grad_output = self.autocast.widen_if_active(self, grad_output)?;
+        mul_backward_dims(&a, &b, &grad_output)?;
+        let [av, bv, gy] = f32_operands(OP, self.exec(), [&*a, &*b, &*grad_output])?;
         mul_backward(
             OP,
             &self.budget,
@@ -657,8 +680,10 @@ impl BackendFloat for CpuBackend {
 
     fn residual_add_forward(&self, x: &Tensor, y: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "residual_add_forward";
-        residual_add_forward_dims(x, y)?;
-        let [xv, yv] = f32_operands(OP, self.exec(), [x, y])?;
+        let x = self.autocast.widen_if_active(self, x)?;
+        let y = self.autocast.widen_if_active(self, y)?;
+        residual_add_forward_dims(&x, &y)?;
+        let [xv, yv] = f32_operands(OP, self.exec(), [&*x, &*y])?;
         add_forward(OP, &self.budget, self.exec(), xv, yv, x.shape())
     }
 
@@ -670,8 +695,11 @@ impl BackendFloat for CpuBackend {
     ) -> Result<(Tensor, Tensor), OjasError> {
         // Checked in place and copied byte for byte into two charged
         // tensors (pointwise.rs `add_backward`); nothing is decoded.
-        residual_add_backward_dims(x, y, grad_output)?;
-        add_backward("residual_add_backward", &self.budget, x, y, grad_output)
+        let x = self.autocast.widen_if_active(self, x)?;
+        let y = self.autocast.widen_if_active(self, y)?;
+        let grad_output = self.autocast.widen_if_active(self, grad_output)?;
+        residual_add_backward_dims(&x, &y, &grad_output)?;
+        add_backward("residual_add_backward", &self.budget, &x, &y, &grad_output)
     }
 
     fn gelu_erf_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
@@ -884,10 +912,28 @@ impl BackendFloat for CpuBackend {
     }
 
     fn accumulate_grad(&self, acc: &mut Tensor, grad: &Tensor) -> Result<(), OjasError> {
+        if self.autocast.mode()? != AutocastMode::Off {
+            if matches!(acc.dtype(), DType::Bf16 | DType::F16) {
+                *acc = self.to_f32(acc)?;
+            }
+            let grad = self.autocast.widen_if_active(self, grad)?;
+            return crate::accum::accumulate_grad(
+                "accumulate_grad",
+                &self.budget,
+                self.exec(),
+                acc,
+                &grad,
+            );
+        }
         crate::accum::accumulate_grad("accumulate_grad", &self.budget, self.exec(), acc, grad)
     }
 
     fn scale_grad(&self, grad: &mut Tensor, scale: f32) -> Result<(), OjasError> {
+        if self.autocast.mode()? != AutocastMode::Off
+            && matches!(grad.dtype(), DType::Bf16 | DType::F16)
+        {
+            *grad = self.to_f32(grad)?;
+        }
         crate::accum::scale_grad("scale_grad", &self.budget, self.exec(), grad, scale)
     }
 
@@ -1002,12 +1048,15 @@ impl BackendModule for CpuBackend {
     fn linear_forward(&self, input: &Tensor, weight: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "linear_forward";
         let dims = linear_forward_dims(input, weight)?;
+        let input = self.autocast.prep_matmul(self, input)?;
+        let weight = self.autocast.prep_matmul(self, weight)?;
         let exec = self.exec();
-        let wide = matmul_operands(OP, exec, &self.budget, [input, weight])?;
+        let wide = matmul_operands(OP, exec, &self.budget, [&*input, &*weight])?;
         let [x, w] = wide.each_ref().map(Wide::values);
-        fill_out(OP, &self.budget, self.exec(), &dims.out_shape, |y| {
+        let out = fill_out(OP, &self.budget, self.exec(), &dims.out_shape, |y| {
             linear_forward(OP, &self.budget, exec, x, w, &dims, y)
-        })
+        })?;
+        self.autocast.emit_matmul(self, out)
     }
 
     fn linear_backward(
@@ -1018,8 +1067,12 @@ impl BackendModule for CpuBackend {
     ) -> Result<(Tensor, Tensor), OjasError> {
         const OP: &str = "linear_backward";
         let dims = linear_backward_dims(input, weight, grad_output)?;
-        let (grad_x, grad_w, _) = self.linear_bwd(OP, &dims, input, weight, None, grad_output)?;
-        Ok((grad_x, grad_w))
+        let input = self.autocast.prep_matmul(self, input)?;
+        let weight = self.autocast.prep_matmul(self, weight)?;
+        let grad_output = self.autocast.prep_matmul(self, grad_output)?;
+        let (grad_x, grad_w, _) =
+            self.linear_bwd(OP, &dims, &input, &weight, None, &grad_output)?;
+        Ok((self.autocast.emit_matmul(self, grad_x)?, grad_w))
     }
 
     fn linear_backward_input(
@@ -1030,15 +1083,19 @@ impl BackendModule for CpuBackend {
     ) -> Result<Tensor, OjasError> {
         const OP: &str = "linear_backward_input";
         let dims = linear_backward_dims(input, weight, grad_output)?;
+        let input = self.autocast.prep_matmul(self, input)?;
+        let weight = self.autocast.prep_matmul(self, weight)?;
+        let grad_output = self.autocast.prep_matmul(self, grad_output)?;
         let exec = self.exec();
         // `input` is not read by the product, but it is scanned as the full
         // path scans it, so a poisoned activation is refused here too.
-        scan_matmul_operand(OP, exec, input)?;
-        let wide = matmul_operands(OP, exec, &self.budget, [weight, grad_output])?;
+        scan_matmul_operand(OP, exec, &input)?;
+        let wide = matmul_operands(OP, exec, &self.budget, [&*weight, &*grad_output])?;
         let ins = wide.each_ref().map(Wide::values);
-        fill_out(OP, &self.budget, exec, input.shape(), |grad_x| {
+        let out = fill_out(OP, &self.budget, exec, input.shape(), |grad_x| {
             linear_backward_input(OP, &self.budget, exec, ins, &dims, grad_x)
-        })
+        })?;
+        self.autocast.emit_matmul(self, out)
     }
 
     fn linear_backward_weight(
@@ -1049,11 +1106,14 @@ impl BackendModule for CpuBackend {
     ) -> Result<Tensor, OjasError> {
         const OP: &str = "linear_backward_weight";
         let dims = linear_backward_weight_dims(input, weight, grad_output)?;
+        let input = self.autocast.prep_matmul(self, input)?;
+        let weight = self.autocast.prep_matmul(self, weight)?;
+        let grad_output = self.autocast.prep_matmul(self, grad_output)?;
         let exec = self.exec();
         // `weight` is not read by the product, but it is scanned as the full
         // path scans it, so a poisoned weight is refused here too.
-        scan_matmul_operand(OP, exec, weight)?;
-        let wide = matmul_operands(OP, exec, &self.budget, [input, grad_output])?;
+        scan_matmul_operand(OP, exec, &weight)?;
+        let wide = matmul_operands(OP, exec, &self.budget, [&*input, &*grad_output])?;
         let ins = wide.each_ref().map(Wide::values);
         fill_out(OP, &self.budget, exec, weight.shape(), |grad_w| {
             linear_backward_weight(OP, &self.budget, exec, ins, &dims, grad_w).map(drop)
@@ -1066,8 +1126,9 @@ impl BackendModule for CpuBackend {
         weight: &Tensor,
         eps: f32,
     ) -> Result<Tensor, OjasError> {
-        let dims = rms_norm_forward_dims(input, weight, eps)?;
-        self.rms_norm_fwd(dims, input, weight, eps)
+        let input = self.autocast.widen_if_active(self, input)?;
+        let dims = rms_norm_forward_dims(&input, weight, eps)?;
+        self.rms_norm_fwd(dims, &input, weight, eps)
     }
 
     fn rms_norm_backward(
@@ -1077,8 +1138,10 @@ impl BackendModule for CpuBackend {
         grad_output: &Tensor,
         eps: f32,
     ) -> Result<(Tensor, Tensor), OjasError> {
-        let dims = rms_norm_backward_dims(input, weight, grad_output, eps)?;
-        self.rms_norm_bwd(dims, input, weight, grad_output, eps)
+        let input = self.autocast.widen_if_active(self, input)?;
+        let grad_output = self.autocast.widen_if_active(self, grad_output)?;
+        let dims = rms_norm_backward_dims(&input, weight, &grad_output, eps)?;
+        self.rms_norm_bwd(dims, &input, weight, &grad_output, eps)
     }
 
     fn rope_half_split_forward(
@@ -1186,7 +1249,11 @@ impl BackendModule for CpuBackend {
         const OP: &str = "causal_sdpa_forward";
         let dims = causal_sdpa_forward_dims(q, k, v, window)?;
         let dims = SdpaKernelDims::new(OP, dims, window)?;
-        self.sdpa_forward(OP, dims, q, k, v)
+        let q = self.autocast.prep_matmul(self, q)?;
+        let k = self.autocast.prep_matmul(self, k)?;
+        let v = self.autocast.prep_matmul(self, v)?;
+        let (out, lse) = self.sdpa_forward(OP, dims, &q, &k, &v)?;
+        Ok((self.autocast.emit_matmul(self, out)?, lse))
     }
 
     fn causal_sdpa_backward(
@@ -1202,7 +1269,26 @@ impl BackendModule for CpuBackend {
         const OP: &str = "causal_sdpa_backward";
         let dims = causal_sdpa_backward_dims(q, k, v, output, lse, grad_output, window)?;
         let dims = SdpaKernelDims::new(OP, dims, window)?;
-        self.sdpa_backward(OP, dims, [q, k, v, output, lse, grad_output])
+        let mode = self.autocast.mode()?;
+        let q = self.autocast.prep_matmul(self, q)?;
+        let k = self.autocast.prep_matmul(self, k)?;
+        let v = self.autocast.prep_matmul(self, v)?;
+        let grad_output = self.autocast.prep_matmul(self, grad_output)?;
+        let (gq, gk, gv) = if mode != AutocastMode::Off
+            && (matches!(output.dtype(), DType::Bf16 | DType::F16)
+                || output.bf16_exact()
+                || output.f16_exact())
+        {
+            let (out_f32, lse_f32) = self.sdpa_forward(OP, dims, &q, &k, &v)?;
+            self.sdpa_backward(OP, dims, [&q, &k, &v, &out_f32, &lse_f32, &grad_output])?
+        } else {
+            self.sdpa_backward(OP, dims, [&q, &k, &v, output, lse, &grad_output])?
+        };
+        Ok((
+            self.autocast.emit_matmul(self, gq)?,
+            self.autocast.emit_matmul(self, gk)?,
+            self.autocast.emit_matmul(self, gv)?,
+        ))
     }
 
     fn attention_forward(
@@ -1214,8 +1300,19 @@ impl BackendModule for CpuBackend {
     ) -> Result<Tensor, OjasError> {
         const OP: &str = "attention_forward";
         let dims = attention_forward_dims(q, k, v, &opts)?;
-        self.attention_fwd(OP, dims, [q, k, v], &opts)
-            .map(|(output, _)| output)
+        let q = self.autocast.prep_matmul(self, q)?;
+        let k = self.autocast.prep_matmul(self, k)?;
+        let v = self.autocast.prep_matmul(self, v)?;
+        let bias = opts
+            .bias
+            .map(|b| self.autocast.prep_matmul(self, b))
+            .transpose()?;
+        let opts = AttentionOpts {
+            bias: bias.as_deref(),
+            ..opts
+        };
+        let (output, _) = self.attention_fwd(OP, dims, [&q, &k, &v], &opts)?;
+        self.autocast.emit_matmul(self, output)
     }
 
     fn attention_forward_saving(
@@ -1227,7 +1324,19 @@ impl BackendModule for CpuBackend {
     ) -> Result<(Tensor, Tensor), OjasError> {
         const OP: &str = "attention_forward_saving";
         let dims = attention_forward_saving_dims(q, k, v, &opts)?;
-        self.attention_fwd(OP, dims, [q, k, v], &opts)
+        let q = self.autocast.prep_matmul(self, q)?;
+        let k = self.autocast.prep_matmul(self, k)?;
+        let v = self.autocast.prep_matmul(self, v)?;
+        let bias = opts
+            .bias
+            .map(|b| self.autocast.prep_matmul(self, b))
+            .transpose()?;
+        let opts = AttentionOpts {
+            bias: bias.as_deref(),
+            ..opts
+        };
+        let (output, lse) = self.attention_fwd(OP, dims, [&q, &k, &v], &opts)?;
+        Ok((self.autocast.emit_matmul(self, output)?, lse))
     }
 
     fn attention_backward(
@@ -1243,9 +1352,35 @@ impl BackendModule for CpuBackend {
     ) -> Result<AttentionGrad, OjasError> {
         const OP: &str = "attention_backward";
         let dims = attention_backward_dims(q, k, v, output, lse, grad_output, &opts, bias_grad)?;
+        let mode = self.autocast.mode()?;
+        let q = self.autocast.prep_matmul(self, q)?;
+        let k = self.autocast.prep_matmul(self, k)?;
+        let v = self.autocast.prep_matmul(self, v)?;
+        let grad_output = self.autocast.prep_matmul(self, grad_output)?;
+        let bias_opt = opts
+            .bias
+            .map(|b| self.autocast.prep_matmul(self, b))
+            .transpose()?;
+        let opts = AttentionOpts {
+            bias: bias_opt.as_deref(),
+            ..opts
+        };
+        let recomputed = if mode != AutocastMode::Off
+            && (matches!(output.dtype(), DType::Bf16 | DType::F16)
+                || output.bf16_exact()
+                || output.f16_exact())
+        {
+            Some(self.attention_fwd(OP, dims, [&q, &k, &v], &opts)?)
+        } else {
+            None
+        };
+        let (out_ref, lse_ref) = match &recomputed {
+            Some((o, l)) => (o, l),
+            None => (output, lse),
+        };
         let geom = Geom::new(OP, dims, opts.scale)?;
         let exec = self.exec();
-        let operands = [q, k, v, output, lse, grad_output];
+        let operands = [&*q, &*k, &*v, out_ref, lse_ref, &*grad_output];
         let wide = matmul_operands(OP, exec, &self.budget, operands)?;
         let ins = wide.each_ref().map(Wide::values);
         let bias = opts
@@ -1265,14 +1400,14 @@ impl BackendModule for CpuBackend {
                 let [grad] = fill_outs(OP, &self.budget, exec, [b.shape()], |[grad]| {
                     general::bias_backward(OP, &self.budget, exec, ins, extras, geom, grad)
                 })?;
-                Some(grad)
+                Some(self.autocast.emit_matmul(self, grad)?)
             }
             _ => None,
         };
         Ok(AttentionGrad {
-            q: grad_q,
-            k: grad_k,
-            v: grad_v,
+            q: self.autocast.emit_matmul(self, grad_q)?,
+            k: self.autocast.emit_matmul(self, grad_k)?,
+            v: self.autocast.emit_matmul(self, grad_v)?,
             bias: grad_bias,
         })
     }
@@ -1285,11 +1420,24 @@ impl BackendModule for CpuBackend {
         attn_out: &Tensor,
     ) -> Result<Tensor, OjasError> {
         const OP: &str = "per_head_sigmoid_gate_forward";
-        let dims = per_head_sigmoid_gate_forward_dims(input, weight, bias, attn_out)?;
+        let input = self.autocast.prep_f32_rounded(self, input)?;
+        let weight = self.autocast.prep_f32_rounded(self, weight)?;
+        let attn_out = self.autocast.prep_f32_rounded(self, attn_out)?;
+        let dims = per_head_sigmoid_gate_forward_dims(&input, &weight, bias, &attn_out)?;
         let exec = self.exec();
-        let [x, w, b, attn] = f32_operands(OP, exec, [input, weight, bias, attn_out])?;
-        self.gate_forward_parts(exec, x, w, b, attn, attn_out, dims, attn_out.shape(), false)
-            .map(|(y, _)| y)
+        let [x, w, b, attn] = f32_operands(OP, exec, [&*input, &*weight, bias, &*attn_out])?;
+        let (y, _) = self.gate_forward_parts(
+            exec,
+            x,
+            w,
+            b,
+            attn,
+            &attn_out,
+            dims,
+            attn_out.shape(),
+            false,
+        )?;
+        self.autocast.emit_matmul(self, y)
     }
 
     fn per_head_sigmoid_gate_forward_saving(
@@ -1300,21 +1448,25 @@ impl BackendModule for CpuBackend {
         attn_out: &Tensor,
     ) -> Result<(Tensor, Option<Tensor>), OjasError> {
         const OP: &str = "per_head_sigmoid_gate_forward";
-        let dims = per_head_sigmoid_gate_forward_dims(input, weight, bias, attn_out)?;
+        let input = self.autocast.prep_f32_rounded(self, input)?;
+        let weight = self.autocast.prep_f32_rounded(self, weight)?;
+        let attn_out = self.autocast.prep_f32_rounded(self, attn_out)?;
+        let dims = per_head_sigmoid_gate_forward_dims(&input, &weight, bias, &attn_out)?;
         let exec = self.exec();
-        let [x, w, b, attn] = f32_operands(OP, exec, [input, weight, bias, attn_out])?;
+        let [x, w, b, attn] = f32_operands(OP, exec, [&*input, &*weight, bias, &*attn_out])?;
         // Exact does not keep the scale. Its backward recomputes the logits.
-        self.gate_forward_parts(
+        let (y, scales) = self.gate_forward_parts(
             exec,
             x,
             w,
             b,
             attn,
-            attn_out,
+            &attn_out,
             dims,
             attn_out.shape(),
             exec.numerics == Numerics::Fast,
-        )
+        )?;
+        Ok((self.autocast.emit_matmul(self, y)?, scales))
     }
 
     fn per_head_sigmoid_gate_backward(
@@ -1325,7 +1477,17 @@ impl BackendModule for CpuBackend {
         attn_out: &Tensor,
         grad_output: &Tensor,
     ) -> Result<PerHeadGateGrad, OjasError> {
-        self.finish_gate_backward(input, weight, bias, attn_out, grad_output, None)
+        let input = self.autocast.prep_f32_rounded(self, input)?;
+        let attn_out = self.autocast.prep_f32_rounded(self, attn_out)?;
+        let grad_output = self.autocast.prep_f32_rounded(self, grad_output)?;
+        let grad =
+            self.finish_gate_backward(&input, weight, bias, &attn_out, &grad_output, None)?;
+        Ok(PerHeadGateGrad {
+            input: self.autocast.emit_matmul(self, grad.input)?,
+            weight: grad.weight,
+            bias: grad.bias,
+            attn_out: self.autocast.emit_matmul(self, grad.attn_out)?,
+        })
     }
 
     fn per_head_sigmoid_gate_backward_saved(
@@ -1342,8 +1504,18 @@ impl BackendModule for CpuBackend {
             return self.per_head_sigmoid_gate_backward(input, weight, bias, attn_out, grad_output);
         }
         const OP: &str = "per_head_sigmoid_gate_backward";
+        let input = self.autocast.prep_f32_rounded(self, input)?;
+        let attn_out = self.autocast.prep_f32_rounded(self, attn_out)?;
+        let grad_output = self.autocast.prep_f32_rounded(self, grad_output)?;
         let saved = f32_checked(OP, self.exec(), scales)?;
-        self.finish_gate_backward(input, weight, bias, attn_out, grad_output, Some(saved))
+        let grad =
+            self.finish_gate_backward(&input, weight, bias, &attn_out, &grad_output, Some(saved))?;
+        Ok(PerHeadGateGrad {
+            input: self.autocast.emit_matmul(self, grad.input)?,
+            weight: grad.weight,
+            bias: grad.bias,
+            attn_out: self.autocast.emit_matmul(self, grad.attn_out)?,
+        })
     }
 
     fn value_residual_blend_forward(
@@ -1353,8 +1525,10 @@ impl BackendModule for CpuBackend {
         lambda: &Tensor,
     ) -> Result<Tensor, OjasError> {
         const OP: &str = "value_residual_blend_forward";
-        value_residual_blend_forward_dims(value, value0, lambda)?;
-        let [v, v0, lam] = f32_operands(OP, self.exec(), [value, value0, lambda])?;
+        let value = self.autocast.widen_if_active(self, value)?;
+        let value0 = self.autocast.widen_if_active(self, value0)?;
+        value_residual_blend_forward_dims(&value, &value0, lambda)?;
+        let [v, v0, lam] = f32_operands(OP, self.exec(), [&*value, &*value0, lambda])?;
         value_residual_forward(OP, &self.budget, self.exec(), v, v0, lam[0], value.shape())
     }
 
@@ -1366,9 +1540,12 @@ impl BackendModule for CpuBackend {
         grad_output: &Tensor,
     ) -> Result<ValueResidualGrad, OjasError> {
         const OP: &str = "value_residual_blend_backward";
-        value_residual_blend_backward_dims(value, value0, lambda, grad_output)?;
+        let value = self.autocast.widen_if_active(self, value)?;
+        let value0 = self.autocast.widen_if_active(self, value0)?;
+        let grad_output = self.autocast.widen_if_active(self, grad_output)?;
+        value_residual_blend_backward_dims(&value, &value0, lambda, &grad_output)?;
         let exec = self.exec();
-        let [v, v0, lam, gy] = f32_operands(OP, exec, [value, value0, lambda, grad_output])?;
+        let [v, v0, lam, gy] = f32_operands(OP, exec, [&*value, &*value0, lambda, &*grad_output])?;
         let shapes = [value.shape(), value0.shape(), lambda.shape()];
         let [gv, gv0, gl] = fill_outs(OP, &self.budget, self.exec(), shapes, |[gv, gv0, gl]| {
             gl.fill(value_residual_backward(
@@ -1614,10 +1791,16 @@ impl BackendModule for CpuBackend {
         params: Conv2dParams,
     ) -> Result<Tensor, OjasError> {
         const OP: &str = "conv2d_forward";
-        let dims = conv2d_forward_dims(input, weight, bias, params)?;
+        let input = self.autocast.prep_f32_rounded(self, input)?;
+        let weight = self.autocast.prep_f32_rounded(self, weight)?;
+        let bias = bias
+            .map(|b| self.autocast.prep_f32_rounded(self, b))
+            .transpose()?;
+        let dims = conv2d_forward_dims(&input, &weight, bias.as_deref(), params)?;
         let exec = self.exec();
-        let (x, w, bias) = operands_with_bias(OP, exec, input, weight, bias)?;
-        conv2d_forward(OP, &self.budget, exec, dims, x, w, bias)
+        let (x, w, bias) = operands_with_bias(OP, exec, &input, &weight, bias.as_deref())?;
+        let out = conv2d_forward(OP, &self.budget, exec, dims, x, w, bias)?;
+        self.autocast.emit_matmul(self, out)
     }
 
     fn conv_transpose2d_forward(
@@ -1628,10 +1811,16 @@ impl BackendModule for CpuBackend {
         params: ConvTranspose2dParams,
     ) -> Result<Tensor, OjasError> {
         const OP: &str = "conv_transpose2d_forward";
-        let dims = conv_transpose2d_forward_dims(input, weight, bias, params)?;
+        let input = self.autocast.prep_f32_rounded(self, input)?;
+        let weight = self.autocast.prep_f32_rounded(self, weight)?;
+        let bias = bias
+            .map(|b| self.autocast.prep_f32_rounded(self, b))
+            .transpose()?;
+        let dims = conv_transpose2d_forward_dims(&input, &weight, bias.as_deref(), params)?;
         let exec = self.exec();
-        let (x, w, bias) = operands_with_bias(OP, exec, input, weight, bias)?;
-        conv_transpose2d_forward(OP, &self.budget, exec, dims, x, w, bias)
+        let (x, w, bias) = operands_with_bias(OP, exec, &input, &weight, bias.as_deref())?;
+        let out = conv_transpose2d_forward(OP, &self.budget, exec, dims, x, w, bias)?;
+        self.autocast.emit_matmul(self, out)
     }
 
     fn max_pool2d_forward(
@@ -1641,9 +1830,10 @@ impl BackendModule for CpuBackend {
         stride: [usize; 2],
     ) -> Result<Tensor, OjasError> {
         const OP: &str = "max_pool2d_forward";
-        let dims = max_pool2d_forward_dims(input, kernel, stride)?;
+        let input = self.autocast.widen_if_active(self, input)?;
+        let dims = max_pool2d_forward_dims(&input, kernel, stride)?;
         let exec = self.exec();
-        let [x] = f32_operands(OP, exec, [input])?;
+        let [x] = f32_operands(OP, exec, [&*input])?;
         max_pool2d_forward(OP, &self.budget, exec, dims, x)
     }
 
@@ -1656,11 +1846,19 @@ impl BackendModule for CpuBackend {
         params: Conv2dParams,
     ) -> Result<ConvGrad, OjasError> {
         const OP: &str = "conv2d_backward";
-        let dims = conv2d_backward_dims(input, weight, bias, grad_output, params)?;
+        let input = self.autocast.prep_f32_rounded(self, input)?;
+        let weight = self.autocast.prep_f32_rounded(self, weight)?;
+        let grad_output = self.autocast.prep_f32_rounded(self, grad_output)?;
+        let dims = conv2d_backward_dims(&input, &weight, bias, &grad_output, params)?;
         let exec = self.exec();
-        let (x, w, _) = operands_with_bias(OP, exec, input, weight, bias)?;
-        let [dy] = f32_operands(OP, exec, [grad_output])?;
-        conv2d_backward(OP, &self.budget, exec, dims, x, w, dy, bias.is_some())
+        let (x, w, _) = operands_with_bias(OP, exec, &input, &weight, bias)?;
+        let [dy] = f32_operands(OP, exec, [&*grad_output])?;
+        let grad = conv2d_backward(OP, &self.budget, exec, dims, x, w, dy, bias.is_some())?;
+        Ok(ConvGrad {
+            input: self.autocast.emit_matmul(self, grad.input)?,
+            weight: grad.weight,
+            bias: grad.bias,
+        })
     }
 
     fn conv_transpose2d_backward(
@@ -1672,11 +1870,20 @@ impl BackendModule for CpuBackend {
         params: ConvTranspose2dParams,
     ) -> Result<ConvGrad, OjasError> {
         const OP: &str = "conv_transpose2d_backward";
-        let dims = conv_transpose2d_backward_dims(input, weight, bias, grad_output, params)?;
+        let input = self.autocast.prep_f32_rounded(self, input)?;
+        let weight = self.autocast.prep_f32_rounded(self, weight)?;
+        let grad_output = self.autocast.prep_f32_rounded(self, grad_output)?;
+        let dims = conv_transpose2d_backward_dims(&input, &weight, bias, &grad_output, params)?;
         let exec = self.exec();
-        let (x, w, _) = operands_with_bias(OP, exec, input, weight, bias)?;
-        let [dy] = f32_operands(OP, exec, [grad_output])?;
-        conv_transpose2d_backward(OP, &self.budget, exec, dims, x, w, dy, bias.is_some())
+        let (x, w, _) = operands_with_bias(OP, exec, &input, &weight, bias)?;
+        let [dy] = f32_operands(OP, exec, [&*grad_output])?;
+        let grad =
+            conv_transpose2d_backward(OP, &self.budget, exec, dims, x, w, dy, bias.is_some())?;
+        Ok(ConvGrad {
+            input: self.autocast.emit_matmul(self, grad.input)?,
+            weight: grad.weight,
+            bias: grad.bias,
+        })
     }
 
     fn max_pool2d_backward(
@@ -2007,14 +2214,17 @@ impl BackendModule for CpuBackend {
     ) -> Result<Tensor, OjasError> {
         const OP: &str = "linear_bias_forward";
         let dims = linear_bias_forward_dims(input, weight, bias)?;
+        let input = self.autocast.prep_matmul(self, input)?;
+        let weight = self.autocast.prep_matmul(self, weight)?;
         let exec = self.exec();
-        let wide = matmul_operands(OP, exec, &self.budget, [input, weight])?;
+        let wide = matmul_operands(OP, exec, &self.budget, [&*input, &*weight])?;
         let [x, w] = wide.each_ref().map(Wide::values);
         let [b] = f32_operands(OP, exec, [bias])?;
-        fill_out(OP, &self.budget, exec, &dims.out_shape, |y| {
+        let out = fill_out(OP, &self.budget, exec, &dims.out_shape, |y| {
             linear_forward(OP, &self.budget, exec, x, w, &dims, y)?;
             add_row_bias(OP, y, b)
-        })
+        })?;
+        self.autocast.emit_matmul(self, out)
     }
 
     fn linear_bias_backward(
@@ -2026,14 +2236,17 @@ impl BackendModule for CpuBackend {
     ) -> Result<AffineGrad, OjasError> {
         const OP: &str = "linear_bias_backward";
         let dims = linear_bias_backward_dims(input, weight, bias, grad_output)?;
+        let input = self.autocast.prep_matmul(self, input)?;
+        let weight = self.autocast.prep_matmul(self, weight)?;
+        let grad_output = self.autocast.prep_matmul(self, grad_output)?;
         let (input, weight, bias) =
-            self.linear_bwd(OP, &dims, input, weight, Some(bias), grad_output)?;
+            self.linear_bwd(OP, &dims, &input, &weight, Some(bias), &grad_output)?;
         let bias = bias.ok_or_else(|| OjasError::Backend {
             id: BackendId::Cpu,
             detail: "linear_bias_backward made no bias gradient".to_string(),
         })?;
         Ok(AffineGrad {
-            input,
+            input: self.autocast.emit_matmul(self, input)?,
             weight,
             bias,
         })
@@ -2145,16 +2358,26 @@ impl BackendModule for CpuBackend {
         chunk: ojas_core::CeChunk,
         grads: ojas_core::CeGrads,
     ) -> Result<ojas_core::LinearCe, OjasError> {
-        crate::fused_ce::linear_cross_entropy_mean(
+        let input = self.autocast.prep_f32_rounded(self, input)?;
+        let weight = if weight.dtype() == DType::Bf16 {
+            ojas_core::AutocastOperand::Same(weight)
+        } else {
+            self.autocast.prep_f32_rounded(self, weight)?
+        };
+        let mut out = crate::fused_ce::linear_cross_entropy_mean(
             &self.budget,
             self.exec(),
-            input,
-            weight,
+            &input,
+            &weight,
             targets,
             ignore_index,
             chunk,
             grads,
-        )
+        )?;
+        if let Some(gx) = out.grad_input.take() {
+            out.grad_input = Some(self.autocast.emit_matmul(self, gx)?);
+        }
+        Ok(out)
     }
 
     fn cached_attention_forward(

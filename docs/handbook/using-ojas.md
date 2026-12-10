@@ -64,25 +64,22 @@ Depth: [ojas-core README](../../ojas-core/README.md), [dtype-policy.md](../dtype
 
 `GemmProvider::select(numerics, backend)` (`ojas-core/src/backend.rs:56`, `:83`) maps the pair to an implementation: Exact picks the CPU reference or tessl's fixed-order Metal GEMM; Fast picks Accelerate on macOS CPU, tessl TensorOps on Metal, a portable tile elsewhere. Accelerate, MPS and MLX never serve Exact. `BackendCore::numerics` (`ojas-core/src/backend.rs:948`) reports a backend's tier: the trait default is Exact (and so is `Numerics::default()`, `ojas-core/src/backend.rs:40-45`), but the concrete backends start at Fast: `CpuBackend::new` and `with_threads` (`ojas-cpu/src/backend.rs:116-131`) and `MetalBackend` (`ojas-metal/src/backend.rs:301`). Opt in to the reference tier with `.with_numerics(Numerics::Exact)` (`ojas-cpu/src/backend.rs:135`).
 
-**bf16 autocast.** `Autocast<B>` (`ojas-core/src/autocast.rs:464`, `new` at `:470`) wraps any `Backend`. `autocast_region(AutocastMode::Bf16)` (`ojas-core/src/backend.rs:1179`) returns an `AutocastGuard` (`ojas-core/src/autocast.rs:436`); while it is alive, matmul-class ops on that thread round untagged f32 operands and activation outputs to bf16 values held in f32 storage. Real bf16 storage comes from `DType::Bf16` tensors you hold yourself (`to_bf16` `ojas-core/src/backend.rs:1124`, `cast_bf16` `:1064`, `bf16_operands` `:1111`). The helpers `bf16_to_f32` / `f32_to_bf16` / `round_f32_to_bf16` are at `ojas-core/src/autocast.rs:66`, `:89`, `:99`.
-
-From the test that pins the rounded-product contract (`ojas-cpu/tests/autocast_linear.rs:46-56`, trimmed):
+**Native bf16 and f16 autocast.** Every concrete backend (`CpuBackend`, `MetalBackend`, `WgpuBackend`, and `CudaBackend`) embeds a cloneable, non-poisoning `AutocastState` (`ojas-core/src/autocast.rs`) and supports `autocast_region(AutocastMode::Bf16)` and `autocast_region(AutocastMode::F16)` directly—no `Autocast<B>` wrapper is required. While the returned `AutocastGuard` is alive on the calling thread, matmul-class ops lower operands to 2-byte `DType::Bf16` or `DType::F16` and emit 2-byte activation outputs (halving activation storage), while norms, softmax, reductions, and optimizer states stay `F32`. Conversion methods (`to_bf16`, `cast_bf16`, `to_f16`, `cast_f16`, `to_f32`) run on-device on every GPU backend. `Autocast<B>` remains as a cloneable, non-poisoning compatibility shim for callers migrating off explicit wrapping.
 
 ```rust
-let wrapped =
-    Autocast::new(CpuBackend::new(Budget::new(1 << 20)).with_numerics(Numerics::Exact));
-let region = wrapped.autocast_region(AutocastMode::Bf16).unwrap();
-let y = wrapped.linear_forward(&x, &w).unwrap();
+let backend = CpuBackend::new(Budget::new(1 << 20)).with_numerics(Numerics::Exact);
+let region = backend.autocast_region(AutocastMode::Bf16).unwrap();
+let y = backend.linear_forward(&x, &w).unwrap(); // 2-byte DType::Bf16 activation
 drop(region);
 ```
 
-The trainer applies the same switch from config: `TrainConfig::autocast` (`ojas-model/src/trainer.rs:142`) enters a region only for `AutocastMode::Bf16` (`ojas-model/src/trainer.rs:981-985`), and `muon_ns5: Ns5Precision` chooses the precision of Muon's Newton-Schulz iterate (`ojas-model/src/trainer.rs:146`, enum at `ojas-core/src/backend.rs:569`).
+The trainer applies the same switch from config: `TrainConfig::autocast` (`ojas-model/src/trainer.rs:142`) enters a native region for both `AutocastMode::Bf16` and `AutocastMode::F16`. Under `AutocastMode::F16`, `Trainer` automatically enables deterministic dynamic loss scaling via `GradScaler` (`ojas-model/src/grad_scaler.rs`), which scales backward seeds, unscales gradients and synchronizes deferred GPU non-finite faults before `clip_grad_norm`, and skips the optimizer step with deterministic backoff on `OjasError::NonFinite`. `muon_ns5: Ns5Precision` independently selects the precision of Muon's Newton-Schulz iterate (`ojas-model/src/trainer.rs:146`).
 
 **Gotchas.**
 
-- `autocast_region(Bf16)` on a bare backend is `OjasError::Unsupported`: only `Autocast` owns the region stack (`ojas-core/src/backend.rs:1174-1190`). Wrap first.
-- The guard is not `Send`, and a region is a per-thread stack on one `Autocast` value, not a process global (`ojas-core/src/autocast.rs:3-4`, `:434`). Bind the guard (`#[must_use]`).
-- Norms, embeddings, the loss, the optimizer and the gated delta rule stay f32 inside a region (`ojas-core/src/autocast.rs:11-13`). A bf16 region does not make a model "a bf16 model".
+- The guard is not `Send`, and a region is a per-thread stack on the backend's `AutocastState`, not a process global. Bind the guard (`#[must_use]`). Dropping guards out of order removes the dropped frame by ID without poisoning.
+- Norms, embeddings, softmax, reductions, the loss, the optimizer and the gated delta rule stay f32 inside a region. An autocast region does not rewrite master weights.
+- `AutocastMode::F16` relies on `GradScaler` inside `Trainer` to avoid FP16 underflow/overflow; if you run a manual tape loop in `F16`, use `ojas_model::GradScaler` directly and call `unscale_grads` before `clip_grad_norm`.
 - Exact is not exact everywhere: on Metal only the linear products and `conv2d_forward` GEMMs honour it (`ojas-core/src/backend.rs:944-947`), and the Apple GPU flushes subnormals to zero, so CPU-Exact bit identity holds only when no value is subnormal (`ojas-core/src/backend.rs:59-65`).
 
 Depth: [dtype-policy.md](../dtype-policy.md), [bench-gpu-vs-torch.md](../bench-gpu-vs-torch.md), [ojas-simd README](../../ojas-simd/README.md) (the Fast tier).

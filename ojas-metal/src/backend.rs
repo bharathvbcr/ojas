@@ -120,12 +120,13 @@ use ojas_core::{
     scale_forward_dims, sigmoid_backward_dims, sigmoid_forward_dims, silu_backward_dims,
     silu_forward_dims, slice_dims, softmax_forward_dims, topk_rows_dims,
     value_residual_blend_backward_dims, value_residual_blend_forward_dims, AdamWConfig,
-    AdamWScalars, AttentionDims, AttentionOpts, BackendCore, BackendFloat, BackendId, BackendInt,
-    BackendModule, BroadcastDims, Budget, BudgetTrimHandler, CeChunk, CeGrads, Conv1dDims,
-    Conv2dDims, Conv2dParams, ConvGrad, ConvTranspose2dDims, ConvTranspose2dParams, DType,
-    DeviceBuffer, GateDims, GatedRmsGrad, GdnDecayGrad, GdnDims, GdnForward, GdnGrad, GdnInputs,
-    InterleavedRopeDims, LinearCe, MuonNs5Config, Ns5Precision, Numerics, OjasError, OptimizerKind,
-    PartialRopeDims, PerHeadGateGrad, Reservation, RmsDims, RopeDims, RopeLayout, SdpaDims, Tensor,
+    AdamWScalars, AttentionDims, AttentionOpts, AutocastGuard, AutocastMode, AutocastState,
+    BackendCore, BackendFloat, BackendId, BackendInt, BackendModule, BroadcastDims, Budget,
+    BudgetTrimHandler, CeChunk, CeGrads, Conv1dDims, Conv2dDims, Conv2dParams, ConvGrad,
+    ConvTranspose2dDims, ConvTranspose2dParams, DType, DeviceBuffer, GateDims, GatedRmsGrad,
+    GdnDecayGrad, GdnDims, GdnForward, GdnGrad, GdnInputs, InterleavedRopeDims, LinearCe,
+    MuonNs5Config, Ns5Precision, Numerics, OjasError, OptimizerKind, PartialRopeDims,
+    PerHeadGateGrad, Reservation, RmsDims, RopeDims, RopeLayout, SdpaDims, Tensor,
     ValueResidualGrad, MAX_PERMUTE_RANK, METAL_MAX_GENERAL_HEAD_DIM,
 };
 
@@ -221,6 +222,7 @@ pub struct MetalBackend {
     link: Arc<Link>,
     budget: Budget,
     numerics: Numerics,
+    autocast: AutocastState,
 }
 
 impl fmt::Debug for MetalBackend {
@@ -299,6 +301,7 @@ impl MetalBackend {
             link,
             budget,
             numerics: Numerics::Fast,
+            autocast: AutocastState::new(),
         })
     }
 
@@ -1039,6 +1042,7 @@ impl MetalBackend {
             link: Arc::clone(&self.link),
             budget,
             numerics: self.numerics,
+            autocast: self.autocast.clone(),
         }
     }
 
@@ -1149,7 +1153,7 @@ impl MetalBackend {
     /// operand gives the bits its widened `F32` copy gives.
     fn widened(&self, t: &Tensor) -> Res<Tensor> {
         match t.dtype() {
-            DType::Bf16 => self.to_f32(t),
+            DType::Bf16 | DType::F16 => self.to_f32(t),
             _ => Ok(t.clone()),
         }
     }
@@ -2845,6 +2849,12 @@ impl BackendCore for MetalBackend {
         self.one(OP, tensor.shape(), 0, Cmd::RoundBf16 { x })
     }
 
+    fn cast_f16(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "cast_f16";
+        let x = self.f32(OP, tensor)?;
+        self.one(OP, tensor.shape(), 0, Cmd::RoundF16 { x })
+    }
+
     /// The matmul-class ops widen each `Bf16` operand on the device into
     /// an `F32` copy charged for the call, then run their `f32` kernels: a
     /// resident `Bf16` weight costs 2 bytes per element, and its widened
@@ -2853,6 +2863,14 @@ impl BackendCore for MetalBackend {
     /// tile at a time into its staged tile.
     fn bf16_operands(&self) -> bool {
         true
+    }
+
+    fn f16_operands(&self) -> bool {
+        true
+    }
+
+    fn autocast_region(&self, mode: AutocastMode) -> Result<AutocastGuard, OjasError> {
+        self.autocast.enter(mode)
     }
 
     /// Rounded on the device. A host tensor is [`OjasError::Placement`], as
@@ -2886,23 +2904,55 @@ impl BackendCore for MetalBackend {
         Tensor::from_device_reserved(buf, tensor.shape(), DType::Bf16, reservation)
     }
 
+    fn to_f16(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "to_f16";
+        match tensor.dtype() {
+            DType::F16 => return Ok(tensor.clone()),
+            DType::F32 => {}
+            got => {
+                return Err(OjasError::Dtype {
+                    op: OP,
+                    expected: DType::F32,
+                    got,
+                })
+            }
+        }
+        let x = self.f32(OP, tensor)?;
+        let bytes = x.n.checked_mul(2).ok_or_else(|| overflow(OP))?;
+        let reservation = self.budget.try_reserve(bytes as u64)?;
+        let nb = match self.link.call(Cmd::ToF16 { x })? {
+            Reply::Bufs(mut v) if v.len() == 1 => v.remove(0),
+            other => return Err(metal_err(format!("{OP}: device returned {other:?}"))),
+        };
+        let buf: Arc<dyn DeviceBuffer> = Arc::new(MetalBuffer {
+            id: nb.id,
+            len: nb.bytes,
+            link: Arc::clone(&self.link),
+            ids: None,
+        });
+        Tensor::from_device_reserved(buf, tensor.shape(), DType::F16, reservation)
+    }
+
     /// Widened exactly on the device. A host tensor is
     /// [`OjasError::Placement`], as for every Metal op.
     fn to_f32(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "to_f32";
         match tensor.dtype() {
-            DType::F32 => return Ok(tensor.clone()),
-            DType::Bf16 => {}
-            got => {
-                return Err(OjasError::Dtype {
-                    op: OP,
-                    expected: DType::Bf16,
-                    got,
-                })
+            DType::F32 => Ok(tensor.clone()),
+            DType::Bf16 => {
+                let x = self.arg(OP, tensor, DType::Bf16)?;
+                self.one(OP, tensor.shape(), 0, Cmd::ToF32 { x })
             }
+            DType::F16 => {
+                let x = self.arg(OP, tensor, DType::F16)?;
+                self.one(OP, tensor.shape(), 0, Cmd::ToF32F16 { x })
+            }
+            got => Err(OjasError::Dtype {
+                op: OP,
+                expected: DType::Bf16,
+                got,
+            }),
         }
-        let x = self.arg(OP, tensor, DType::Bf16)?;
-        self.one(OP, tensor.shape(), 0, Cmd::ToF32 { x })
     }
 
     /// AdamW runs in place with no scratch; Muon reserves
@@ -3536,8 +3586,10 @@ impl BackendModule for MetalBackend {
         const OP: &str = "linear_forward";
         let dims = linear_forward_dims(input, weight)?;
         gemm_operands_fit(OP, dims.rows, dims.in_features, dims.out_features)?;
-        let lane = self.lane_of(input, weight);
-        let (input, weight) = (self.widened(input)?, self.widened(weight)?);
+        let input = self.autocast.prep_matmul(self, input)?;
+        let weight = self.autocast.prep_matmul(self, weight)?;
+        let lane = self.lane_of(&input, &weight);
+        let (input, weight) = (self.widened(&input)?, self.widened(&weight)?);
         let x = self.f32(OP, &input)?;
         let w = self.f32(OP, &weight)?;
         u32_dim(OP, product(OP, &dims.out_shape)?)?;
@@ -3546,7 +3598,7 @@ impl BackendModule for MetalBackend {
             copied_elems(OP, ReadAs::Matrix, &[x, w])?,
             lane_copies(OP, lane, x.n, w.n)?,
         )?;
-        self.one(
+        let y = self.one(
             OP,
             &dims.out_shape,
             scratch,
@@ -3558,7 +3610,8 @@ impl BackendModule for MetalBackend {
                 nout: dims.out_features,
                 lane,
             },
-        )
+        )?;
+        self.autocast.emit_matmul(self, y)
     }
 
     fn linear_backward(
@@ -3570,11 +3623,14 @@ impl BackendModule for MetalBackend {
         const OP: &str = "linear_backward";
         let dims = linear_backward_dims(input, weight, grad_output)?;
         gemm_operands_fit(OP, dims.rows, dims.in_features, dims.out_features)?;
-        let gx_lane = self.lane_of(grad_output, weight);
-        let gw_lane = self.lane_of(grad_output, input);
-        let input = self.widened(input)?;
-        let weight = self.widened(weight)?;
-        let grad_output = self.widened(grad_output)?;
+        let input = self.autocast.prep_matmul(self, input)?;
+        let weight = self.autocast.prep_matmul(self, weight)?;
+        let grad_output = self.autocast.prep_matmul(self, grad_output)?;
+        let gx_lane = self.lane_of(&grad_output, &weight);
+        let gw_lane = self.lane_of(&grad_output, &input);
+        let input = self.widened(&input)?;
+        let weight = self.widened(&weight)?;
+        let grad_output = self.widened(&grad_output)?;
         let x = self.f32(OP, &input)?;
         let w = self.f32(OP, &weight)?;
         let gy = self.f32(OP, &grad_output)?;
@@ -3603,7 +3659,7 @@ impl BackendModule for MetalBackend {
             .outputs(OP, &[input.shape(), weight.shape()], copies, cmd)?
             .into_iter();
         match (out.next(), out.next()) {
-            (Some(gx), Some(gw)) => Ok((gx, gw)),
+            (Some(gx), Some(gw)) => Ok((self.autocast.emit_matmul(self, gx)?, gw)),
             _ => Err(metal_err(format!("{OP}: missing outputs"))),
         }
     }
@@ -3837,8 +3893,13 @@ impl BackendModule for MetalBackend {
     ) -> Result<(Tensor, Tensor), OjasError> {
         const OP: &str = "causal_sdpa_forward";
         let dims = causal_sdpa_forward_dims(q, k, v, window)?;
-        let (q, k, v) = (self.widened(q)?, self.widened(k)?, self.widened(v)?);
-        self.sdpa_forward(OP, &dims, window, [&q, &k, &v], self.bf16_accumulation())
+        let q = self.autocast.prep_matmul(self, q)?;
+        let k = self.autocast.prep_matmul(self, k)?;
+        let v = self.autocast.prep_matmul(self, v)?;
+        let (q, k, v) = (self.widened(&q)?, self.widened(&k)?, self.widened(&v)?);
+        let (y, lse) =
+            self.sdpa_forward(OP, &dims, window, [&q, &k, &v], self.bf16_accumulation())?;
+        Ok((self.autocast.emit_matmul(self, y)?, lse))
     }
 
     /// The trait default (forward, then backward) with the backward's limits

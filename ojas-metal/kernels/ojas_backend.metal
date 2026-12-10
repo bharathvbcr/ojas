@@ -213,6 +213,83 @@ kernel void ojas_f32_to_bf16(
     y[i] = ushort(as_type<uint>(ojas_bf16(x[i])) >> 16u);
 }
 
+static inline ushort ojas_f32_to_f16_bits(float v) {
+    uint bits = as_type<uint>(v);
+    ushort sign = ushort((bits >> 16u) & 0x8000u);
+    uint abs_w = bits & 0x7fffffffu;
+    if (abs_w > 0x7f800000u) {
+        return ushort(sign | 0x7e00u | ((abs_w >> 13u) & 0x03ffu));
+    }
+    int e = int(abs_w >> 23u) - 112;
+    if (e >= 31) {
+        return ushort(sign | 0x7c00u);
+    }
+    if (e <= 0) {
+        if (e < -10) return sign;
+        uint m = (abs_w & 0x007fffffu) | 0x00800000u;
+        uint shift = uint(14 - e);
+        uint r = m >> shift;
+        uint half_bit = 1u << (shift - 1u);
+        uint rem = m & ((half_bit << 1u) - 1u);
+        if (rem > half_bit || (rem == half_bit && (r & 1u) == 1u)) {
+            r += 1u;
+        }
+        return ushort(sign | r);
+    }
+    uint h = (uint(e) << 10u) | ((abs_w >> 13u) & 0x03ffu);
+    uint rem = abs_w & 0x1fffu;
+    if (rem > 0x1000u || (rem == 0x1000u && (h & 1u) == 1u)) {
+        h += 1u;
+    }
+    return ushort(sign | h);
+}
+
+static inline float ojas_f16_bits_to_f32(ushort bits) {
+    uint sign = uint(bits & 0x8000u) << 16u;
+    uint exp = uint((bits >> 10u) & 0x1fu);
+    uint man = uint(bits & 0x03ffu);
+    if (exp == 0u) {
+        if (man == 0u) return as_type<float>(sign);
+        return as_type<float>(sign | as_type<uint>(float(man) * as_type<float>(0x33800000u)));
+    }
+    if (exp == 31u) {
+        if (man == 0u) return as_type<float>(sign | 0x7f800000u);
+        return as_type<float>(sign | 0x7f800000u | (man << 13u));
+    }
+    return as_type<float>(sign | ((exp + 112u) << 23u) | (man << 13u));
+}
+
+kernel void ojas_round_f16(
+    device const float *x [[buffer(0)]],
+    device float *y [[buffer(1)]],
+    constant uint &n [[buffer(2)]],
+    uint i [[thread_position_in_grid]])
+{
+    if (i >= n) return;
+    y[i] = ojas_f16_bits_to_f32(ojas_f32_to_f16_bits(x[i]));
+}
+
+kernel void ojas_f16_to_f32(
+    device const ushort *x [[buffer(0)]],
+    device float *y [[buffer(1)]],
+    constant uint &n [[buffer(2)]],
+    constant uint &first [[buffer(3)]],
+    uint i [[thread_position_in_grid]])
+{
+    if (i >= n) return;
+    y[i] = ojas_f16_bits_to_f32(x[first + i]);
+}
+
+kernel void ojas_f32_to_f16(
+    device const float *x [[buffer(0)]],
+    device ushort *y [[buffer(1)]],
+    constant uint &n [[buffer(2)]],
+    uint i [[thread_position_in_grid]])
+{
+    if (i >= n) return;
+    y[i] = ojas_f32_to_f16_bits(x[i]);
+}
+
 kernel void ojas_silu_fwd(
     device const float *x [[buffer(0)]],
     device float *y [[buffer(1)]],

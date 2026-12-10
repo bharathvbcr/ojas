@@ -1460,9 +1460,17 @@ pub(crate) enum Cmd {
     RoundBf16 {
         x: Arg,
     },
+    RoundF16 {
+        x: Arg,
+    },
     /// A `Bf16` window (`n` 2-byte elements) widened exactly into a new
     /// `F32` buffer.
     ToF32 {
+        x: Arg,
+    },
+    /// An `F16` window (`n` 2-byte elements) widened exactly into a new
+    /// `F32` buffer.
+    ToF32F16 {
         x: Arg,
     },
     /// An `F32` (or, with `half`, `Bf16`) window checked once for NaN and
@@ -1475,6 +1483,11 @@ pub(crate) enum Cmd {
     /// An `F32` window rounded into a new `Bf16` buffer of `n` 2-byte
     /// elements.
     ToBf16 {
+        x: Arg,
+    },
+    /// An `F32` window rounded into a new `F16` buffer of `n` 2-byte
+    /// elements.
+    ToF16 {
         x: Arg,
     },
     Silu {

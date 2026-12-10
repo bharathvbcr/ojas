@@ -169,8 +169,10 @@ const FINITE_NO: u8 = 2;
 
 /// Untagged f32. New storage starts here.
 pub(crate) const COMPUTE_F32: u8 = 0;
-/// Bits are bf16-rounded. Set only by the autocast wrapper after a cast.
+/// Bits are bf16-rounded. Set only by autocast after a cast.
 pub(crate) const COMPUTE_BF16: u8 = 1;
+/// Bits are f16-rounded. Set only by autocast after a cast.
+pub(crate) const COMPUTE_F16: u8 = 2;
 
 /// Magnitude bits of an f32 (the sign cleared).
 const MAGNITUDE: u32 = 0x7fff_ffff;
@@ -558,6 +560,21 @@ impl Tensor {
         Ok(tensor)
     }
 
+    /// Host `F16` tensor from raw IEEE-754 binary16 bit patterns.
+    pub fn from_f16(bits: &[u16], shape: &[usize], budget: &Budget) -> Result<Self, OjasError> {
+        const OP: &str = "Tensor::from_f16";
+        let n = shape_product(shape)?;
+        if bits.len() != n {
+            return Err(OjasError::Shape {
+                op: OP,
+                detail: format!("data len {} != shape product {n}", bits.len()),
+            });
+        }
+        let mut tensor = Self::zeros(shape, DType::F16, budget)?;
+        tensor.f16_slice_mut()?.copy_from_slice(bits);
+        Ok(tensor)
+    }
+
     /// The contiguous `F32` window, borrowed. Refusals, in order: dtype,
     /// placement, layout, window bounds.
     pub fn f32_slice(&self) -> Result<&[f32], OjasError> {
@@ -582,6 +599,31 @@ impl Tensor {
     pub fn bf16_slice_mut(&mut self) -> Result<&mut [u16], OjasError> {
         const OP: &str = "Tensor::bf16_slice_mut";
         self.expect_dtype(OP, DType::Bf16)?;
+        let w = self.host_window(OP)?;
+        let dtype = self.dtype;
+        match self.host_data_mut(OP)? {
+            HostData::Half(v) => Ok(&mut v[w.start..w.start + w.len]),
+            _ => Err(storage_mismatch(OP, dtype)),
+        }
+    }
+
+    /// The contiguous `F16` window as raw bits, borrowed. Refusals as for
+    /// [`Tensor::f32_slice`]. A `Bf16` tensor is a dtype refusal.
+    pub fn f16_slice(&self) -> Result<&[u16], OjasError> {
+        const OP: &str = "Tensor::f16_slice";
+        self.expect_dtype(OP, DType::F16)?;
+        let w = self.host_window(OP)?;
+        match self.host_data(OP)? {
+            HostData::Half(v) => Ok(&v[w.start..w.start + w.len]),
+            _ => Err(storage_mismatch(OP, self.dtype)),
+        }
+    }
+
+    /// The contiguous `F16` window as raw bits, mutable. Refusals as for
+    /// [`Tensor::f32_slice_mut`]; the allocation must be uniquely owned.
+    pub fn f16_slice_mut(&mut self) -> Result<&mut [u16], OjasError> {
+        const OP: &str = "Tensor::f16_slice_mut";
+        self.expect_dtype(OP, DType::F16)?;
         let w = self.host_window(OP)?;
         let dtype = self.dtype;
         match self.host_data_mut(OP)? {
@@ -994,6 +1036,12 @@ impl Tensor {
     /// of the f32 sums differs from the same product on f32 operands.
     pub fn bf16_exact(&self) -> bool {
         self.dtype == DType::F32 && self.compute_tag() == COMPUTE_BF16
+    }
+
+    /// An `F32` tensor rounded to IEEE-754 binary16 (`COMPUTE_F16`). An
+    /// in-place write clears it.
+    pub fn f16_exact(&self) -> bool {
+        self.dtype == DType::F32 && self.compute_tag() == COMPUTE_F16
     }
 
     pub fn shape(&self) -> &[usize] {

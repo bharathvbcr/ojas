@@ -58,6 +58,64 @@ fn bf16_bits(w: u32) -> u32 {
 // Round an f32 to bf16 and widen it back.
 fn bf16_round(v: f32) -> f32 { return bitcast<f32>(bf16_bits(bitcast<u32>(v)) << 16u); }
 
+// f32 bits to IEEE-754 binary16 bits, round to nearest even (ojas_core::f32_to_f16).
+fn f16_bits(w: u32) -> u32 {
+    let sign = (w >> 16u) & 0x8000u;
+    let abs_w = w & 0x7fffffffu;
+    if (abs_w > 0x7f800000u) {
+        return sign | 0x7e00u | ((abs_w >> 13u) & 0x03ffu);
+    }
+    let e = i32(abs_w >> 23u) - 112;
+    if (e >= 31) {
+        return sign | 0x7c00u;
+    }
+    if (e <= 0) {
+        if (e < -10) {
+            return sign;
+        }
+        let m = (abs_w & 0x007fffffu) | 0x00800000u;
+        let shift = u32(14 - e);
+        let r = m >> shift;
+        let half = 1u << (shift - 1u);
+        let mask = (half << 1u) - 1u;
+        let rem = m & mask;
+        var rounded = r;
+        if (rem > half || (rem == half && (r & 1u) == 1u)) {
+            rounded = r + 1u;
+        }
+        return sign | rounded;
+    }
+    var h = (u32(e) << 10u) | ((abs_w >> 13u) & 0x03ffu);
+    let rem = abs_w & 0x1fffu;
+    if (rem > 0x1000u || (rem == 0x1000u && (h & 1u) == 1u)) {
+        h = h + 1u;
+    }
+    return sign | h;
+}
+
+// Exact IEEE-754 binary16 bits to f32 bits (ojas_core::f16_to_f32).
+fn f16_to_f32_bits(h: u32) -> u32 {
+    let sign = (h & 0x8000u) << 16u;
+    let exp = (h >> 10u) & 0x1fu;
+    let man = h & 0x03ffu;
+    if (exp == 0u) {
+        if (man == 0u) {
+            return sign;
+        }
+        return sign | bitcast<u32>(f32(man) * bitcast<f32>(0x33800000u));
+    }
+    if (exp == 31u) {
+        if (man == 0u) {
+            return sign | 0x7f800000u;
+        }
+        return sign | 0x7f800000u | (man << 13u);
+    }
+    return sign | ((exp + 112u) << 23u) | (man << 13u);
+}
+
+// Round an f32 to f16 and widen it back.
+fn f16_round(v: f32) -> f32 { return bitcast<f32>(f16_to_f32_bits(f16_bits(bitcast<u32>(v)))); }
+
 // Same branch split as the CPU reference, so neither side overflows exp().
 fn sigmoid(x: f32) -> f32 {
     if (x >= 0.0) {

@@ -196,7 +196,7 @@ fn train_open_refuses_each_bad_setup_and_commits_nothing() {
         (tag::SCHEDULE, 9, "unknown schedule"),
         (tag::ON_NONFINITE, 4, "unknown on_nonfinite"),
         (tag::BIN_FORMAT, 7, "unknown bin_format"),
-        (tag::AUTOCAST, 2, "unknown autocast"),
+        (tag::AUTOCAST, 3, "unknown autocast"),
     ] {
         let mut w = Writer::default();
         let fields = [

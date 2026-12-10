@@ -93,7 +93,7 @@ fn the_call_table_covers_every_op() {
     // trainer, so `refused` rises by one.
     assert_eq!(
         ops.len(),
-        115,
+        117,
         "op count changed: pin the new op's admission"
     );
 }
@@ -198,7 +198,7 @@ fn a_tripped_gate_refuses_polling_ops_without_repolling_and_keeps_commit_ops_ope
     // the four CNN ops (113 ops less the same four); 110 since `lend_host`
     // (114 ops less the same four), polled and not in NEVER_POLL; 111 since
     // `upload_from` (115 ops less the same four), polled as `upload` is.
-    assert_eq!(refused, 111);
+    assert_eq!(refused, 113);
     assert_eq!(
         polls.load(Ordering::SeqCst),
         1,

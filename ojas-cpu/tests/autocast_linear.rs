@@ -251,3 +251,108 @@ fn bf16_region_sdpa_recompute_matches_forward_then_backward() {
         }
     }
 }
+
+#[test]
+fn native_cpu_autocast_emits_two_byte_activations_and_reduces_peak_budget() {
+    use ojas_core::{round_f32_to_f16, DType};
+
+    let layers = 16usize;
+    let x = dirty(64 * 128, 11, &Budget::new(1 << 24), &[64, 128]);
+    let w_vals: Vec<f32> = dirty(128 * 128, 12, &Budget::new(1 << 24), &[128, 128])
+        .to_f32_vec()
+        .unwrap()
+        .into_iter()
+        .map(|v| f32::from_bits((v * 0.08).to_bits() | 0x0123))
+        .collect();
+    let w = Tensor::from_f32(&w_vals, &[128, 128], &Budget::new(1 << 24)).unwrap();
+
+    // Baseline F32 peak memory across a chain of retained activations (as saved for backward).
+    let f32_budget = Budget::new(1 << 24);
+    let f32_cpu = CpuBackend::new(f32_budget.clone()).with_numerics(Numerics::Exact);
+    let mut f32_acts = Vec::with_capacity(layers);
+    let mut cur = x.clone();
+    for _ in 0..layers {
+        cur = f32_cpu.linear_forward(&cur, &w).unwrap();
+        assert_eq!(cur.dtype(), DType::F32);
+        f32_acts.push(cur.clone());
+    }
+    let f32_live = f32_budget.live_bytes().unwrap();
+    let f32_peak = f32_budget.peak_bytes();
+    assert_eq!(f32_live, (layers as u64) * 64 * 128 * 4);
+
+    for (mode, expected_dtype, round_fn) in [
+        (
+            AutocastMode::Bf16,
+            DType::Bf16,
+            round_f32_to_bf16 as fn(f32) -> f32,
+        ),
+        (
+            AutocastMode::F16,
+            DType::F16,
+            round_f32_to_f16 as fn(f32) -> f32,
+        ),
+    ] {
+        let low_budget = Budget::new(1 << 24);
+        let cpu = CpuBackend::new(low_budget.clone()).with_numerics(Numerics::Exact);
+        let _region = cpu.autocast_region(mode).unwrap();
+        let mut acts = Vec::with_capacity(layers);
+        let mut cur = x.clone();
+        for _ in 0..layers {
+            cur = cpu.linear_forward(&cur, &w).unwrap();
+            assert_eq!(cur.dtype(), expected_dtype, "dtype for {mode:?}");
+            acts.push(cur.clone());
+        }
+        assert_eq!(
+            acts[0].num_elements().unwrap() * acts[0].dtype().size(),
+            64 * 128 * 2,
+            "2-byte activation storage for {mode:?}"
+        );
+        // Live activation footprint is strictly half of F32, and peak budget decreases.
+        assert_eq!(low_budget.live_bytes().unwrap(), f32_live / 2);
+        assert!(
+            low_budget.peak_bytes() < f32_peak,
+            "peak {} should be strictly below f32 peak {} for {mode:?}",
+            low_budget.peak_bytes(),
+            f32_peak
+        );
+
+        // Downstream F32 op (rms_norm) widens 2-byte activation and stays F32.
+        let gamma = Tensor::from_f32(&vec![1.0; 128], &[128], &Budget::new(1 << 20)).unwrap();
+        let normed = cpu
+            .rms_norm_forward(acts.last().unwrap(), &gamma, 1e-5)
+            .unwrap();
+        assert_eq!(normed.dtype(), DType::F32);
+
+        // Numerical parity with rounded F32 inputs + rounded output.
+        let round_t = |t: &Tensor| -> Tensor {
+            let v: Vec<f32> = t.to_f32_vec().unwrap().into_iter().map(round_fn).collect();
+            Tensor::from_f32(&v, t.shape(), &Budget::new(1 << 24)).unwrap()
+        };
+        let want_y1 = round_t(&f32_cpu.linear_forward(&round_t(&x), &round_t(&w)).unwrap());
+        let got_y1 = cpu.to_f32(&acts[0]).unwrap();
+        assert_eq!(
+            bits(&got_y1),
+            bits(&want_y1),
+            "exact rounding parity for {mode:?}"
+        );
+    }
+}
+
+#[test]
+fn native_cpu_autocast_out_of_order_drop_does_not_poison() {
+    use ojas_core::DType;
+
+    let budget = Budget::new(1 << 20);
+    let cpu = CpuBackend::new(budget.clone()).with_numerics(Numerics::Exact);
+    let x = dirty(16, 21, &budget, &[2, 8]);
+    let w = dirty(32, 22, &budget, &[4, 8]);
+
+    let outer = cpu.autocast_region(AutocastMode::Bf16).unwrap();
+    let inner = cpu.autocast_region(AutocastMode::F16).unwrap();
+    assert_eq!(cpu.linear_forward(&x, &w).unwrap().dtype(), DType::F16);
+    // Drop outer before inner: inner F16 remains active, no poisoning.
+    drop(outer);
+    assert_eq!(cpu.linear_forward(&x, &w).unwrap().dtype(), DType::F16);
+    drop(inner);
+    assert_eq!(cpu.linear_forward(&x, &w).unwrap().dtype(), DType::F32);
+}

@@ -36,13 +36,14 @@ pub mod step;
 mod tensor;
 
 pub use autocast::{
-    bf16_to_f32, f32_to_bf16, round_f32_to_bf16, Autocast, AutocastGuard, AutocastMode,
+    bf16_to_f32, f16_to_f32, f32_to_bf16, f32_to_f16, round_f32_to_bf16, round_f32_to_f16,
+    Autocast, AutocastGuard, AutocastMode, AutocastOperand, AutocastState,
 };
 #[doc(hidden)]
 pub use autocast::{AutocastClass, SAM_AUTOCAST_POLICY};
 pub use backend::{
     attention_scale, broadcast_scalar, check_adamw, clip_scale, next_step, pow_u64, rank_logits,
-    refuse_bf16_operands, refuse_bf16_table, refuse_unsupported_metal_gdn,
+    refuse_bf16_operands, refuse_bf16_table, refuse_f16_operands, refuse_unsupported_metal_gdn,
     refuse_unsupported_metal_general_head_dim, refuse_unsupported_metal_head_dim, require_ns5,
     sdpa_scale, AdamWConfig, AdamWScalars, AffineGrad, AttentionGrad, AttentionOpts, Backend,
     BackendCore, BackendFloat, BackendId, BackendInt, BackendModule, CeChunk, CeGrads,

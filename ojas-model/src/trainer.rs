@@ -62,6 +62,7 @@ use ojas_io::quote;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::block::{bind, forward_loss, ActivationCheckpoint, Rope};
+use crate::grad_scaler::GradScaler;
 use crate::init::{fnv1a, fnv1a_extend};
 use crate::names::{param_table, ParamInfo};
 use crate::spec::ModelSpec;
@@ -200,6 +201,7 @@ impl TrainConfig {
         let autocast = match self.autocast {
             AutocastMode::Off => "",
             AutocastMode::Bf16 => "\"autocast\":\"bf16\",",
+            AutocastMode::F16 => "\"autocast\":\"f16\",",
         };
         // Absent when F32, for the same reason.
         let muon_ns5 = match self.muon_ns5 {
@@ -366,6 +368,8 @@ pub struct Trainer<B: Backend> {
     /// Steps in a row that [`Trainer::step`] skipped for a non-finite value;
     /// see [`MAX_CONSECUTIVE_SKIPS`]. Cleared by a committed step.
     pub(crate) consecutive_skips: u32,
+    /// Dynamic loss scaler active when `cfg.autocast == AutocastMode::F16`.
+    pub(crate) grad_scaler: GradScaler,
 }
 
 /// What one completed step charged at its peak, above the live bytes it
@@ -594,6 +598,7 @@ impl<B: Backend> Trainer<B> {
     ) -> Result<Self, OjasError> {
         let rope = Rope::new(&spec, cfg.seq_len, backend.budget())?.upload(&backend)?;
         let optimizer_scratch = optimizer_scratch(&backend, slots.iter().map(|s| &s.info))?;
+        let grad_scaler = GradScaler::for_mode(cfg.autocast);
         Ok(Self {
             spec,
             cfg,
@@ -610,6 +615,7 @@ impl<B: Backend> Trainer<B> {
             optimizer_scratch,
             step_peak: None,
             consecutive_skips: 0,
+            grad_scaler,
         })
     }
 
@@ -623,6 +629,17 @@ impl<B: Backend> Trainer<B> {
 
     pub fn config(&self) -> &TrainConfig {
         &self.cfg
+    }
+
+    /// Dynamic loss scaler (active under [`AutocastMode::F16`]).
+    pub fn grad_scaler(&self) -> &GradScaler {
+        &self.grad_scaler
+    }
+
+    /// Mutable access to the trainer's [`GradScaler`] (for custom scale
+    /// schedules or overflow-recovery tests).
+    pub fn grad_scaler_mut(&mut self) -> &mut GradScaler {
+        &mut self.grad_scaler
     }
 
     /// Completed optimizer steps.
@@ -897,11 +914,39 @@ impl<B: Backend> Trainer<B> {
         let result = self.gradients(batches, &weights);
         // Step 3: the tape holds a clone of every parameter until cleared.
         self.tape.clear();
-        let (mut grads, loss_sum) = result?;
-        let grad_norm = self
+        let (mut grads, loss_sum) = match result {
+            Ok(pair) => pair,
+            Err(err @ OjasError::NonFinite { .. }) if self.grad_scaler.enabled() => {
+                // Consume any deferred device fault before the next step.
+                let _ = self.tape.backend().sync();
+                self.grad_scaler.update(true);
+                return Err(err);
+            }
+            Err(err) => return Err(err),
+        };
+        if self.grad_scaler.enabled() {
+            if let Err(err) = self
+                .grad_scaler
+                .unscale_grads(self.tape.backend(), &mut grads)
+            {
+                if matches!(err, OjasError::NonFinite { .. }) {
+                    self.grad_scaler.update(true);
+                }
+                return Err(err);
+            }
+        }
+        let grad_norm = match self
             .tape
             .backend()
-            .clip_grad_norm(&mut grads, self.cfg.grad_clip)?;
+            .clip_grad_norm(&mut grads, self.cfg.grad_clip)
+        {
+            Ok(norm) => norm,
+            Err(err @ OjasError::NonFinite { .. }) if self.grad_scaler.enabled() => {
+                self.grad_scaler.update(true);
+                return Err(err);
+            }
+            Err(err) => return Err(err),
+        };
         // The last refusal that leaves the parameters whole: the optimizer
         // charges its scratch inside the update, after which a refusal
         // poisons. Checked with the gradients alive, as they are then.
@@ -919,6 +964,7 @@ impl<B: Backend> Trainer<B> {
             Err(err @ OjasError::WaitTimeout { .. }) => {
                 self.pending_settle.store(true, Ordering::Release);
                 drop(grads);
+                self.grad_scaler.update(false);
                 self.commit(
                     next,
                     rows,
@@ -939,6 +985,7 @@ impl<B: Backend> Trainer<B> {
                 return Err(err);
             }
         };
+        self.grad_scaler.update(false);
         // Step 7.
         drop(grads);
         self.commit(
@@ -978,11 +1025,11 @@ impl<B: Backend> Trainer<B> {
             .collect()
     }
 
-    /// Bf16 enters a region. Off does not call [`ojas_core::BackendCore::autocast_region`].
+    /// Bf16 and F16 enter a region. Off does not call [`ojas_core::BackendCore::autocast_region`].
     fn enter_autocast(backend: &B, mode: AutocastMode) -> Result<Option<AutocastGuard>, OjasError> {
         match mode {
             AutocastMode::Off => Ok(None),
-            AutocastMode::Bf16 => Ok(Some(backend.autocast_region(mode)?)),
+            AutocastMode::Bf16 | AutocastMode::F16 => Ok(Some(backend.autocast_region(mode)?)),
         }
     }
 
@@ -1014,8 +1061,10 @@ impl<B: Backend> Trainer<B> {
             tape,
             slots,
             rope,
+            grad_scaler,
             ..
         } = self;
+        let loss_scale = grad_scaler.scale();
         let mut accs: Vec<Option<Tensor>> = slots
             .iter()
             .filter(|s| !matches!(s.moments, Moments::Frozen))
@@ -1053,7 +1102,11 @@ impl<B: Backend> Trainer<B> {
                     cfg.activations,
                 )?;
                 let loss_value = tape.value(loss)?.clone();
-                tape.backward_seeded(loss, weight)?;
+                let seed = weight * loss_scale;
+                if !seed.is_finite() {
+                    return Err(OjasError::NonFinite { op: OP });
+                }
+                tape.backward_seeded(loss, seed)?;
                 let mut taken = Vec::with_capacity(accs.len());
                 for (slot, var) in slots.iter().zip(params.into_flat()) {
                     if matches!(slot.moments, Moments::Frozen) {
