@@ -9,6 +9,8 @@
 //! backward walk recomputes them from those records (activation
 //! checkpointing).
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use ojas_core::{
     checked_product, inverse_permutation, permute_output_shape, AffineGrad, AttentionOpts, Backend,
     BackendId, CeChunk, CeGrads, Conv2dParams, ConvGrad, ConvTranspose2dParams, GdnInputs,
@@ -16,9 +18,46 @@ use ojas_core::{
 };
 use ojas_cpu::CpuBackend;
 
-/// Index of a value on a [`Tape`].
+static NEXT_TAPE_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Generational handle to a value on a [`Tape`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Var(pub usize);
+pub struct Var {
+    index: usize,
+    tape_id: u64,
+    generation: u64,
+}
+
+impl Var {
+    /// Raw slot index of this variable on its tape.
+    pub fn index(self) -> usize {
+        self.index
+    }
+}
+
+/// Outcome of querying a variable's gradient on a [`Tape`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Grad<T> {
+    /// A gradient was computed and is present.
+    Present(T),
+    /// The variable is a frozen leaf (or view of one) and never receives a gradient.
+    Frozen,
+    /// The gradient was already moved out via [`Tape::take_grad`].
+    Taken,
+    /// No gradient has been computed for this variable (backward has not run, failed,
+    /// gradients were cleared, or the variable is not a leaf reached by the backward pass).
+    NotComputed,
+}
+
+impl<T> Grad<T> {
+    /// Returns `Some(grad)` if `self` is [`Grad::Present`], or `None` otherwise.
+    pub fn present(self) -> Option<T> {
+        match self {
+            Self::Present(grad) => Some(grad),
+            Self::Frozen | Self::Taken | Self::NotComputed => None,
+        }
+    }
+}
 
 /// A fused cross-entropy's seed-1 `(input, weight)` gradients, each `None`
 /// when it was not asked for.
@@ -689,24 +728,34 @@ struct Segment {
 /// instead. Gradients are whatever that backend returns.
 pub struct Tape<B: Backend = CpuBackend> {
     backend: B,
+    tape_id: u64,
+    generation: u64,
     values: Vec<Tensor>,
     grads: Vec<Option<Tensor>>,
+    taken: Vec<bool>,
     ops: Vec<Rec>,
     segments: Vec<Segment>,
     /// Set while [`Tape::checkpoint`] records a segment, where a nested
     /// checkpoint is refused.
     in_segment: bool,
+    /// Set after a successful backward pass until [`Tape::clear_grads`] or
+    /// [`Tape::clear`] is called.
+    backward_ran: bool,
 }
 
 impl<B: Backend> Tape<B> {
     pub fn new(backend: B) -> Self {
         Self {
             backend,
+            tape_id: NEXT_TAPE_ID.fetch_add(1, Ordering::Relaxed),
+            generation: 0,
             values: Vec::new(),
             grads: Vec::new(),
+            taken: Vec::new(),
             ops: Vec::new(),
             segments: Vec::new(),
             in_segment: false,
+            backward_ran: false,
         }
     }
 
@@ -714,17 +763,45 @@ impl<B: Backend> Tape<B> {
         &self.backend
     }
 
+    /// Number of recorded nodes on this tape.
+    pub fn len(&self) -> usize {
+        self.values.len()
+    }
+
+    /// Whether no nodes are currently recorded on this tape.
+    pub fn is_empty(&self) -> bool {
+        self.values.is_empty()
+    }
+
+    /// Recorded forward values on this tape, in recording order.
+    pub fn values(&self) -> &[Tensor] {
+        &self.values
+    }
+
     /// Drop recorded values, gradients, ops and checkpointed segments so the
-    /// tape can be reused. The backend stays.
+    /// tape can be reused. The backend stays. Any [`Var`] handles recorded
+    /// before this call are invalidated.
     pub fn clear(&mut self) {
         self.values.clear();
         self.grads.clear();
+        self.taken.clear();
         self.ops.clear();
         self.segments.clear();
         self.values.shrink_to_fit();
         self.grads.shrink_to_fit();
+        self.taken.shrink_to_fit();
         self.ops.shrink_to_fit();
         self.segments.shrink_to_fit();
+        self.backward_ran = false;
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    /// Drop stored gradients and reset the backward state so another backward
+    /// pass can run on the same recorded graph.
+    pub fn clear_grads(&mut self) {
+        self.grads.iter_mut().for_each(|slot| *slot = None);
+        self.taken.iter_mut().for_each(|t| *t = false);
+        self.backward_ran = false;
     }
 
     /// Record a leaf. A host tensor on a device backend is uploaded first.
@@ -786,14 +863,22 @@ impl<B: Backend> Tape<B> {
     }
 
     pub fn value(&self, var: Var) -> Result<&Tensor, OjasError> {
-        self.values.get(var.0).ok_or_else(|| OjasError::OutOfRange {
-            op: "Tape::value",
-            detail: "variable is not on this tape".to_string(),
-        })
+        let idx = self.index(var, "Tape::value")?;
+        Ok(&self.values[idx])
     }
 
-    pub fn grad(&self, var: Var) -> Option<&Tensor> {
-        self.grads.get(var.0).and_then(|slot| slot.as_ref())
+    pub fn grad(&self, var: Var) -> Result<Grad<&Tensor>, OjasError> {
+        let idx = self.index(var, "Tape::grad")?;
+        if self.is_frozen(idx) {
+            return Ok(Grad::Frozen);
+        }
+        if let Some(grad) = self.grads[idx].as_ref() {
+            return Ok(Grad::Present(grad));
+        }
+        if self.taken[idx] {
+            return Ok(Grad::Taken);
+        }
+        Ok(Grad::NotComputed)
     }
 
     /// Move `var`'s gradient out of the tape without copying it.
@@ -804,15 +889,37 @@ impl<B: Backend> Tape<B> {
     /// backend returned a separate allocation for each gradient output, as
     /// `CpuBackend` does: the one gradient the tape itself shares between
     /// two inputs (an add's) is copied for a leaf that would otherwise
-    /// share it when the walk ends. A second call, a call after a failed
-    /// backward, and a variable that is not on this tape all return `None`.
-    pub fn take_grad(&mut self, var: Var) -> Option<Tensor> {
-        self.grads.get_mut(var.0).and_then(Option::take)
+    /// share it when the walk ends.
+    pub fn take_grad(&mut self, var: Var) -> Result<Grad<Tensor>, OjasError> {
+        let idx = self.index(var, "Tape::take_grad")?;
+        if self.is_frozen(idx) {
+            return Ok(Grad::Frozen);
+        }
+        if let Some(grad) = self.grads[idx].take() {
+            self.taken[idx] = true;
+            return Ok(Grad::Present(grad));
+        }
+        if self.taken[idx] {
+            return Ok(Grad::Taken);
+        }
+        Ok(Grad::NotComputed)
     }
 
     fn index(&self, var: Var, op: &'static str) -> Result<usize, OjasError> {
-        if var.0 < self.values.len() {
-            Ok(var.0)
+        if var.tape_id != self.tape_id {
+            return Err(OjasError::OutOfRange {
+                op,
+                detail: "variable belongs to a different tape".to_string(),
+            });
+        }
+        if var.generation != self.generation {
+            return Err(OjasError::OutOfRange {
+                op,
+                detail: "variable was invalidated by Tape::clear".to_string(),
+            });
+        }
+        if var.index < self.values.len() {
+            Ok(var.index)
         } else {
             Err(OjasError::OutOfRange {
                 op,
@@ -2072,16 +2179,17 @@ impl<B: Backend> Tape<B> {
         Ok((out.loss, (out.grad_input, out.grad_weight)))
     }
 
-    /// [`Tape::backward_seeded`] with seed 1: the gradient of the sum of
-    /// `var`'s elements.
+    /// [`Tape::backward_seeded`] with seed 1 on a scalar `var`.
     pub fn backward(&mut self, var: Var) -> Result<(), OjasError> {
         self.backward_seeded(var, 1.0)
     }
 
-    /// Seed `var` with `seed` in every element and walk backward, so each
-    /// leaf gradient is `seed` times the gradient of the sum of `var`'s
-    /// elements. A training loop that averages K micro-batches passes
-    /// `1 / K` (§3 of `docs/framework-design.md`).
+    /// Seed scalar `var` with `seed` and walk backward, so each leaf gradient
+    /// is `seed` times the gradient of `var`. A training loop that averages K
+    /// micro-batches passes `1 / K` (§3 of `docs/framework-design.md`).
+    ///
+    /// `var` must be a scalar (`num_elements() == 1`); for non-scalar roots,
+    /// use [`Tape::backward_with_grad`].
     ///
     /// `seed` must be a positive normal `f32`. A NaN or infinite seed is
     /// [`OjasError::NonFinite`]. Zero, a negative value and a subnormal are
@@ -2089,39 +2197,98 @@ impl<B: Backend> Tape<B> {
     /// is the usual sign of an integer `1 / K`, and a subnormal seed would
     /// flush gradients toward zero rather than scale them.
     ///
-    /// Every call starts from empty gradients, so a repeated call or a call
-    /// on an earlier node does not reuse gradients left by a previous walk.
-    /// Any error, including a refused seed or a variable that is not on
-    /// this tape, leaves no gradients rather than a partial or stale set.
-    /// A checkpointed segment ([`Tape::checkpoint`]) is recomputed when the
-    /// walk reaches it and dropped once its inputs have their gradients,
-    /// also on an error.
+    /// Calling backward a second time on the same tape without first calling
+    /// [`Tape::clear_grads`] or [`Tape::clear`] is refused with
+    /// [`OjasError::Unsupported`]. If a backward walk fails mid-pass, partial
+    /// gradients are cleared and `backward_ran` is reset to `false`.
     pub fn backward_seeded(&mut self, var: Var, seed: f32) -> Result<(), OjasError> {
-        self.grads.iter_mut().for_each(|slot| *slot = None);
-        check_seed(seed)?;
-        if var.0 >= self.ops.len() {
-            return Err(OjasError::OutOfRange {
-                op: "Tape::backward",
-                detail: "variable is not on this tape".to_string(),
+        if self.backward_ran {
+            return Err(OjasError::Unsupported {
+                op: "Tape::backward_seeded",
+                detail: "backward already ran; call Tape::clear_grads or Tape::clear first"
+                    .to_string(),
             });
         }
+        check_seed(seed)?;
+        let root = self.index(var, "Tape::backward")?;
+        if self.values[root].num_elements()? != 1 {
+            return Err(OjasError::Shape {
+                op: "Tape::backward",
+                detail: format!(
+                    "backward root shape {:?} is not a scalar; use Tape::backward_with_grad",
+                    self.values[root].shape()
+                ),
+            });
+        }
+        self.grads.iter_mut().for_each(|slot| *slot = None);
+        self.taken.iter_mut().for_each(|t| *t = false);
         // No trainable leaf and no checkpointed segment (whose inputs are
         // opaque here): no gradient would be kept, so none is computed.
-        if !self.ops[..=var.0]
+        if !self.ops[..=root]
             .iter()
             .any(|r| matches!(r, Rec::Leaf | Rec::Checkpoint { .. }))
         {
+            self.backward_ran = true;
             return Ok(());
         }
-        let shape = self.values[var.0].shape().to_vec();
-        self.grads[var.0] = Some(self.fill(&shape, seed)?);
+        let shape = self.values[root].shape().to_vec();
+        let grad = self.fill(&shape, seed)?;
+        self.run_backward(root, grad, Some(seed))
+    }
+
+    /// Walk backward from `var` seeded with an explicit upstream gradient
+    /// `grad` whose shape matches `var`'s value (vector-Jacobian product).
+    ///
+    /// Calling backward a second time on the same tape without first calling
+    /// [`Tape::clear_grads`] or [`Tape::clear`] is refused with
+    /// [`OjasError::Unsupported`].
+    pub fn backward_with_grad(&mut self, var: Var, grad: Tensor) -> Result<(), OjasError> {
+        const OP: &str = "Tape::backward_with_grad";
+        if self.backward_ran {
+            return Err(OjasError::Unsupported {
+                op: OP,
+                detail: "backward already ran; call Tape::clear_grads or Tape::clear first"
+                    .to_string(),
+            });
+        }
+        let root = self.index(var, OP)?;
+        if grad.shape() != self.values[root].shape() {
+            return Err(OjasError::Shape {
+                op: OP,
+                detail: format!(
+                    "seed gradient shape {:?} does not match root shape {:?}",
+                    grad.shape(),
+                    self.values[root].shape()
+                ),
+            });
+        }
+        self.grads.iter_mut().for_each(|slot| *slot = None);
+        self.taken.iter_mut().for_each(|t| *t = false);
+        if !self.ops[..=root]
+            .iter()
+            .any(|r| matches!(r, Rec::Leaf | Rec::Checkpoint { .. }))
+        {
+            self.backward_ran = true;
+            return Ok(());
+        }
+        let grad = self.place(grad)?;
+        self.run_backward(root, grad, None)
+    }
+
+    fn run_backward(
+        &mut self,
+        root: usize,
+        grad: Tensor,
+        seed: Option<f32>,
+    ) -> Result<(), OjasError> {
+        self.grads[root] = Some(grad);
         let len = self.values.len();
         // Nothing recorded after the root feeds it, so its gradient is
         // still the seed, known here on the host: a loss at the root scales
         // by it without reading its gradient back, and a seed of exactly 1
         // hands the loss's unscaled gradient straight through.
         let walked = self
-            .walk(0, var.0, Some((var.0, seed)))
+            .walk(0, root, seed.map(|s| (root, s)))
             .and_then(|()| self.unshare_leaf_grads());
         // A replay that failed part way leaves its nodes past `len`, and
         // gradients pending in segments the walk did not reach.
@@ -2130,7 +2297,9 @@ impl<B: Backend> Tape<B> {
             s.pending.iter_mut().for_each(|g| *g = None);
         }
         if walked.is_err() {
-            self.grads.iter_mut().for_each(|slot| *slot = None);
+            self.clear_grads();
+        } else {
+            self.backward_ran = true;
         }
         walked
     }
@@ -2226,6 +2395,7 @@ impl<B: Backend> Tape<B> {
     fn truncate(&mut self, len: usize) {
         self.values.truncate(len);
         self.grads.truncate(len);
+        self.taken.truncate(len);
         self.ops.truncate(len);
     }
 
@@ -2834,8 +3004,13 @@ impl<B: Backend> Tape<B> {
         let id = self.values.len();
         self.values.push(value);
         self.grads.push(None);
+        self.taken.push(false);
         self.ops.push(op);
-        Var(id)
+        Var {
+            index: id,
+            tape_id: self.tape_id,
+            generation: self.generation,
+        }
     }
 
     /// An input, weight and bias gradient into their nodes.

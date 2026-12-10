@@ -7,7 +7,7 @@
 //! consumers that return the same wrong shape used to pass `accumulate_grad`,
 //! which only compares the two gradients with each other.
 
-use ojas_autograd::Tape;
+use ojas_autograd::{Grad, Tape};
 use ojas_core::{
     forward_backend_methods, BackendCore, BackendFloat, BackendId, BackendInt, BackendModule,
     Budget, OjasError, Tensor,
@@ -114,17 +114,20 @@ fn a_flat_silu_gradient_is_refused_and_the_leaf_keeps_nothing() {
     let mut tape = Tape::new(backend);
     let leaf = tape.leaf(x).unwrap();
     let y = tape.silu(leaf).unwrap();
+    let ones = tensor(tape.backend(), &[1.0; 4], &[2, 2]);
     let err = tape
-        .backward(y)
+        .backward_with_grad(y, ones.clone())
         .expect_err("a rank-1 gradient of a rank-2 value");
     assert!(refused(&err), "{err}");
     assert!(err.to_string().contains("[4]"), "{err}");
     assert!(err.to_string().contains("[2, 2]"), "{err}");
-    assert!(tape.grad(leaf).is_none());
+    assert!(matches!(tape.grad(leaf).unwrap(), Grad::NotComputed));
     assert_eq!(tape.value(leaf).unwrap().shape(), &[2, 2]);
-    let again = tape.backward(y).expect_err("a repeat still refuses");
+    let again = tape
+        .backward_with_grad(y, ones)
+        .expect_err("a repeat still refuses");
     assert!(refused(&again), "{again}");
-    assert!(tape.grad(leaf).is_none());
+    assert!(matches!(tape.grad(leaf).unwrap(), Grad::NotComputed));
 }
 
 #[test]
@@ -136,11 +139,12 @@ fn two_silu_paths_returning_the_same_wrong_shape_are_refused() {
     let a = tape.silu(leaf).unwrap();
     let b = tape.silu(leaf).unwrap();
     let y = tape.add(a, b).unwrap();
+    let ones = tensor(tape.backend(), &[1.0; 4], &[2, 2]);
     let err = tape
-        .backward(y)
+        .backward_with_grad(y, ones)
         .expect_err("accumulate_grad accepts two gradients of the same wrong shape");
     assert!(refused(&err), "{err}");
-    assert!(tape.grad(leaf).is_none());
+    assert!(matches!(tape.grad(leaf).unwrap(), Grad::NotComputed));
 }
 
 #[test]
@@ -152,18 +156,19 @@ fn a_wrong_weight_gradient_wipes_the_input_gradient_too() {
     let xv = tape.leaf(x).unwrap();
     let wv = tape.leaf(w).unwrap();
     let y = tape.linear(xv, wv).unwrap();
+    let ones = tensor(tape.backend(), &[1.0; 6], &[2, 3]);
     let err = tape
-        .backward(y)
+        .backward_with_grad(y, ones)
         .expect_err("the weight gradient is shape [1], the weight is [3, 2]");
     assert!(refused(&err), "{err}");
     assert!(err.to_string().contains("[1]"), "{err}");
     assert!(err.to_string().contains("[3, 2]"), "{err}");
     assert!(
-        tape.grad(xv).is_none(),
+        matches!(tape.grad(xv).unwrap(), Grad::NotComputed),
         "the input gradient stored first is wiped"
     );
     assert!(
-        tape.grad(wv).is_none(),
+        matches!(tape.grad(wv).unwrap(), Grad::NotComputed),
         "the wrong weight gradient is not kept"
     );
     assert_eq!(tape.value(xv).unwrap().shape(), &[2, 2]);
@@ -177,8 +182,9 @@ fn a_real_silu_gradient_is_kept_with_the_forward_shape() {
     let mut tape = Tape::new(backend);
     let leaf = tape.leaf(x).unwrap();
     let y = tape.silu(leaf).unwrap();
-    tape.backward(y).unwrap();
-    let grad = tape.grad(leaf).expect("leaf gradient");
+    let ones = tensor(tape.backend(), &[1.0; 4], &[2, 2]);
+    tape.backward_with_grad(y, ones).unwrap();
+    let grad = tape.grad(leaf).unwrap().present().expect("leaf gradient");
     assert_eq!(grad.shape(), &[2, 2]);
     let values = grad.f32_slice().unwrap();
     assert!(values.iter().all(|v| v.is_finite()));

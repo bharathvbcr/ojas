@@ -13,7 +13,7 @@
 mod tape;
 mod tiny;
 
-pub use tape::{Tape, Var};
+pub use tape::{Grad, Tape, Var};
 pub use tiny::{reduce_micrograds, TinyTrain, TokenBatch};
 
 use ojas_core::OjasError;

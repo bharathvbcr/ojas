@@ -1059,10 +1059,15 @@ impl<B: Backend> Trainer<B> {
                     if matches!(slot.moments, Moments::Frozen) {
                         continue;
                     }
-                    let grad = tape.take_grad(var).ok_or_else(|| OjasError::Shape {
-                        op: OP,
-                        detail: format!("{} received no gradient", slot.info.name),
-                    })?;
+                    let grad = match tape.take_grad(var)? {
+                        ojas_autograd::Grad::Present(grad) => grad,
+                        _ => {
+                            return Err(OjasError::Shape {
+                                op: OP,
+                                detail: format!("{} received no gradient", slot.info.name),
+                            });
+                        }
+                    };
                     taken.push(grad);
                 }
                 (loss_value, taken)

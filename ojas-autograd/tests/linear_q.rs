@@ -85,10 +85,12 @@ fn packed_chain(w: &Weights, checkpointed: bool) -> (Vec<u32>, Vec<u32>) {
         let a = tape.linear_q(x, &p1).unwrap();
         tape.linear_q(a, &p2).unwrap()
     };
-    tape.backward(y2).unwrap();
+    let ones =
+        Tensor::from_f32(&[1.0f32; ROWS * D0], &[ROWS, D0], tape.backend().budget()).unwrap();
+    tape.backward_with_grad(y2, ones).unwrap();
     (
         bits(tape.value(y2).unwrap()),
-        bits(tape.grad(x).expect("x takes a gradient")),
+        bits(tape.grad(x).unwrap().present().expect("x takes a gradient")),
     )
 }
 
@@ -111,10 +113,11 @@ fn dense_chain(w: &Weights, checkpointed: bool) -> (Vec<u32>, Vec<u32>) {
         let a = tape.linear(x, f1).unwrap();
         tape.linear(a, f2).unwrap()
     };
-    tape.backward(y2).unwrap();
+    let ones = Tensor::from_f32(&[1.0f32; ROWS * D0], &[ROWS, D0], &budget).unwrap();
+    tape.backward_with_grad(y2, ones).unwrap();
     (
         bits(tape.value(y2).unwrap()),
-        bits(tape.grad(x).expect("x takes a gradient")),
+        bits(tape.grad(x).unwrap().present().expect("x takes a gradient")),
     )
 }
 
@@ -153,22 +156,22 @@ fn linear_q_gradient_is_the_hand_chained_backward() {
     let x = x_leaf(&mut tape);
     let a = tape.linear_q(x, &p1).unwrap();
     let y2 = tape.linear_q(a, &p2).unwrap();
-    tape.backward(y2).unwrap();
+    let budget = be.budget().clone();
+    let seed = Tensor::from_f32(&[1.0f32; ROWS * D0], &[ROWS, D0], &budget).unwrap();
+    tape.backward_with_grad(y2, seed.clone()).unwrap();
 
     let deq = |p: &PlacedAffine| {
         be.dequant_affine_bf16(p.packed(), p.scales(), p.biases(), p.spec())
             .unwrap()
     };
     let (w1, w2) = (deq(&p1), deq(&p2));
-    let budget = be.budget().clone();
-    let seed = Tensor::from_f32(&[1.0f32; ROWS * D0], &[ROWS, D0], &budget).unwrap();
     let g1 = be
         .linear_backward_input(tape.value(a).unwrap(), &w2, &seed)
         .unwrap();
     let gx = be
         .linear_backward_input(tape.value(x).unwrap(), &w1, &g1)
         .unwrap();
-    assert_eq!(bits(tape.grad(x).unwrap()), bits(&gx));
+    assert_eq!(bits(tape.grad(x).unwrap().present().unwrap()), bits(&gx));
 }
 
 /// The forward value is `linear_forward` over the dequantised weight: no extra rounding.
@@ -196,13 +199,12 @@ fn linear_q_records_one_value_and_no_dense_weight() {
     let p1 = w.q1.clone().place(&be).unwrap();
     let mut tape = Tape::new(be);
     let x = x_leaf(&mut tape);
-    let before = (0..).take_while(|&i| tape.value(Var(i)).is_ok()).count();
+    let before = tape.len();
     let y = tape.linear_q(x, &p1).unwrap();
-    let after = (0..).take_while(|&i| tape.value(Var(i)).is_ok()).count();
+    let after = tape.len();
     assert_eq!((before, after), (1, 2), "one record, one value");
-    assert_eq!(y, Var(1));
-    for i in 0..after {
-        let v = tape.value(Var(i)).unwrap();
+    assert_eq!(y.index(), 1);
+    for v in tape.values() {
         assert_ne!(
             v.shape(),
             [D1, D0],
@@ -230,7 +232,7 @@ fn an_input_of_the_wrong_width_is_a_shape_refusal_and_records_nothing() {
         }
         other => panic!("{other:?}"),
     }
-    assert!(tape.value(Var(1)).is_err(), "a refusal records nothing");
+    assert_eq!(tape.len(), 1, "a refusal records nothing");
 }
 
 #[test]
@@ -238,8 +240,10 @@ fn a_variable_that_is_not_on_the_tape_is_out_of_range() {
     let w = weights(&Budget::new(1 << 28));
     let be = cpu();
     let p1 = w.q1.clone().place(&be).unwrap();
-    let mut tape = Tape::new(be);
-    match tape.linear_q(Var(9), &p1) {
+    let mut tape = Tape::new(be.clone());
+    let mut other = Tape::new(be);
+    let ghost = x_leaf(&mut other);
+    match tape.linear_q(ghost, &p1) {
         Err(OjasError::OutOfRange { op, .. }) => assert_eq!(op, "Tape::linear_q"),
         other => panic!("{other:?}"),
     }
@@ -266,7 +270,7 @@ fn a_weight_placed_elsewhere_is_a_placement_refusal_both_ways() {
         }
         other => panic!("{other:?}"),
     }
-    assert!(device_tape.value(Var(1)).is_err());
+    assert_eq!(device_tape.len(), 1);
 
     // Device parts on a host tape.
     let on_device = w.q1.clone().place(&Resident::new()).unwrap();
@@ -288,7 +292,7 @@ fn a_weight_placed_elsewhere_is_a_placement_refusal_both_ways() {
         }
         other => panic!("{other:?}"),
     }
-    assert!(host_tape.value(Var(1)).is_err());
+    assert_eq!(host_tape.len(), 1);
 }
 
 /// A rank-1 input whose only extent equals the weight's width is refused before any dispatch, as
@@ -307,5 +311,5 @@ fn a_rank_one_input_is_a_shape_refusal_and_records_nothing() {
         Err(OjasError::Shape { op, .. }) => assert_eq!(op, "Tape::linear_q"),
         other => panic!("{other:?}"),
     }
-    assert!(tape.value(Var(1)).is_err());
+    assert_eq!(tape.len(), 1);
 }
