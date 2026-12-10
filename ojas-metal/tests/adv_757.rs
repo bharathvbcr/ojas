@@ -199,8 +199,8 @@ fn ordering_bf16_and_numerics_lanes_refuse_before_any_side_effect() {
     ] {
         let m = MetalBackend::new(Budget::new(1 << 30))
             .expect("Metal")
-            .with_numerics(numerics);
-        m.set_bf16_accumulation(accum);
+            .with_numerics(numerics)
+            .with_bf16_accumulation(accum);
         for (kind, x, w) in [
             (
                 "bf16/bf16",

@@ -126,7 +126,7 @@ use ojas_core::{
     DeviceBuffer, GateDims, GatedRmsGrad, GdnDecayGrad, GdnDims, GdnForward, GdnGrad, GdnInputs,
     InterleavedRopeDims, LinearCe, MuonNs5Config, Ns5Precision, Numerics, OjasError, OptimizerKind,
     PartialRopeDims, PerHeadGateGrad, Reservation, RmsDims, RopeDims, RopeLayout, SdpaDims, Tensor,
-    ValueResidualGrad, MAX_PERMUTE_RANK, METAL_MAX_GENERAL_HEAD_DIM,
+    ValueResidualGrad, MAX_PERMUTE_RANK,
 };
 
 use crate::layout::{CONV1D_BWD_ROWS, CONV1D_WIDTHS, GATED_RMS_BWD_MAX_DIM, GATED_RMS_BWD_ROWS};
@@ -213,6 +213,52 @@ impl DeviceBuffer for MetalBuffer {
     }
 }
 
+/// Immutable per-handle numerical execution policy for [`MetalBackend`].
+///
+/// Each handle carries its own `ExecutionPolicy`; clones and sibling handles
+/// sharing a device link cannot mutate one another's rounding or kernel route.
+/// Under [`Numerics::Exact`], `bf16_accum` is always `false` and
+/// `conv2d_tensorops` is always [`Conv2dTensorOps::Off`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExecutionPolicy {
+    numerics: Numerics,
+    bf16_accum: bool,
+    conv2d_tensorops: Conv2dTensorOps,
+}
+
+impl ExecutionPolicy {
+    fn new(numerics: Numerics, bf16_accum: bool, conv2d_tensorops: Conv2dTensorOps) -> Self {
+        if numerics == Numerics::Exact {
+            Self {
+                numerics,
+                bf16_accum: false,
+                conv2d_tensorops: Conv2dTensorOps::Off,
+            }
+        } else {
+            Self {
+                numerics,
+                bf16_accum,
+                conv2d_tensorops,
+            }
+        }
+    }
+
+    /// Arithmetic contract for this handle.
+    pub fn numerics(&self) -> Numerics {
+        self.numerics
+    }
+
+    /// Whether this handle runs with step-by-step bf16 accumulation.
+    pub fn bf16_accumulation(&self) -> bool {
+        self.bf16_accum
+    }
+
+    /// Which convolutions take tessl's matrix-unit op on this handle.
+    pub fn conv2d_tensorops(&self) -> Conv2dTensorOps {
+        self.conv2d_tensorops
+    }
+}
+
 /// Device-resident Metal backend. Clones share one device thread; any
 /// number of threads may issue ops on one backend, and the device runs them
 /// one at a time.
@@ -220,15 +266,14 @@ impl DeviceBuffer for MetalBuffer {
 pub struct MetalBackend {
     link: Arc<Link>,
     budget: Budget,
-    numerics: Numerics,
+    policy: ExecutionPolicy,
 }
 
 impl fmt::Debug for MetalBackend {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("MetalBackend")
             .field("device", &self.link.device_name())
-            .field("numerics", &self.numerics)
-            .field("bf16_accum", &self.bf16_accumulation())
+            .field("policy", &self.policy)
             .finish()
     }
 }
@@ -284,7 +329,7 @@ impl MetalBackend {
         let waits = Arc::new(Waits::default());
         let (tx, device) = crate::device::spawn(Arc::clone(&waits), budget.clone())?;
         let conv_tops = Conv2dTensorOps::from_env()?;
-        let link = Arc::new(Link::new(tx, device, waits, budget.cap_bytes(), conv_tops));
+        let link = Arc::new(Link::new(tx, device, waits, budget.cap_bytes()));
 
         // Wire automatic cache trim hook: when host or backend reservations hit
         // capacity, evict idle pool freelist buffers to reclaim headroom.
@@ -298,7 +343,7 @@ impl MetalBackend {
         Ok(Self {
             link,
             budget,
-            numerics: Numerics::Fast,
+            policy: ExecutionPolicy::new(Numerics::Fast, false, conv_tops),
         })
     }
 
@@ -338,59 +383,70 @@ impl MetalBackend {
     /// The choice stays on this handle: clones share the device thread, and a
     /// Fast handle is not changed by an Exact one.
     pub fn with_numerics(mut self, numerics: Numerics) -> Self {
-        self.numerics = numerics;
+        self.policy = ExecutionPolicy::new(
+            numerics,
+            self.policy.bf16_accum,
+            self.policy.conv2d_tensorops,
+        );
         self
     }
 
-    /// Configure this backend's device to run matmul, linear, convolution,
-    /// attention forward, per-head gate and gradient/bias reductions with true
-    /// bf16 accumulation (`enabled == true`) or f32 accumulation
-    /// (`enabled == false`), and return a cloned handle. Attention backward is
-    /// not among them: it refuses under this mode with `OjasError::Unsupported`.
+    /// Return this handle's immutable execution policy.
+    pub fn execution_policy(&self) -> ExecutionPolicy {
+        self.policy
+    }
+
+    /// Return a handle sharing this device thread configured to run matmul,
+    /// linear, convolution, attention forward, per-head gate and gradient/bias
+    /// reductions with true bf16 accumulation (`enabled == true`) or f32
+    /// accumulation (`enabled == false`). Attention backward is not among them:
+    /// it refuses under this mode with `OjasError::Unsupported`.
+    ///
+    /// Under [`Numerics::Exact`], `bf16_accum` is enforced to `false`.
+    /// Sibling handles sharing the same device link are never affected.
     pub fn with_bf16_accumulation(&self, enabled: bool) -> Self {
-        self.link.set_bf16_accumulation(enabled);
-        self.clone()
+        let mut next = self.clone();
+        next.policy =
+            ExecutionPolicy::new(self.policy.numerics, enabled, self.policy.conv2d_tensorops);
+        next
     }
 
-    /// Enable or disable true bf16 accumulation on this backend's device link.
-    pub fn set_bf16_accumulation(&self, enabled: bool) {
-        self.link.set_bf16_accumulation(enabled);
-    }
-
-    /// Whether this backend runs with true bf16 accumulation.
+    /// Whether this handle runs with true bf16 accumulation.
     pub fn bf16_accumulation(&self) -> bool {
-        self.link.bf16_accumulation()
+        self.policy.bf16_accum
     }
 
-    /// Send the convolutions tessl's matrix-unit op covers to it, in the
-    /// precision given ([`Conv2dTensorOps`]), or keep every convolution on
-    /// the im2col route (`Off`). It applies to every handle on the device.
-    pub fn set_conv2d_tensorops(&self, mode: Conv2dTensorOps) {
-        self.link.set_conv2d_tensorops(mode);
+    /// Return a handle sharing this device thread that sends the convolutions
+    /// tessl's matrix-unit op covers to it, in the precision given
+    /// ([`Conv2dTensorOps`]), or keeps every convolution on the im2col route
+    /// (`Off`).
+    ///
+    /// Under [`Numerics::Exact`], `conv2d_tensorops` is enforced to
+    /// [`Conv2dTensorOps::Off`]. Sibling handles sharing the same device link
+    /// are never affected.
+    pub fn with_conv2d_tensorops(&self, mode: Conv2dTensorOps) -> Self {
+        let mut next = self.clone();
+        next.policy = ExecutionPolicy::new(self.policy.numerics, self.policy.bf16_accum, mode);
+        next
     }
 
-    /// Which convolutions take tessl's matrix-unit op ([`Self::set_conv2d_tensorops`]).
+    /// Which convolutions take tessl's matrix-unit op on this handle
+    /// ([`Self::with_conv2d_tensorops`]).
     pub fn conv2d_tensorops(&self) -> Conv2dTensorOps {
-        self.link.conv2d_tensorops()
+        self.policy.conv2d_tensorops
     }
 
     /// Attention backward has no bf16-accumulation form that is correct: the
     /// kernels' P, dS and `rowsum(dO . O)` delta are bf16 there, so the
     /// score-gradient rows do not sum to zero. It refuses under the mode, under
     /// the caller's op name, before any widening or budget charge.
-    ///
-    /// The flag is shared and another thread may flip it at any time, so this
-    /// reads it once. `Ok` means that read was off: the caller then runs every
-    /// command of its backward with an explicit `bf16_accum = false`
-    /// ([`Self::outputs_with`]) and never re-reads the shared flag, so a
-    /// toggle after the guard cannot turn a checked call into bf16 kernels.
     fn refuse_bf16_attention_backward(&self, op: &'static str) -> Res<()> {
         if self.bf16_accumulation() {
             return Err(OjasError::Unsupported {
                 op,
                 detail: "attention backward under bf16 accumulation is refused: P, dS and the \
                          rowsum(dO . O) delta are bf16 there, so the score-gradient rows do \
-                         not sum to zero; run the backward with set_bf16_accumulation(false) \
+                         not sum to zero; run the backward with with_bf16_accumulation(false) \
                          on a forward that was also run in f32"
                     .to_string(),
             });
@@ -403,7 +459,7 @@ impl MetalBackend {
     }
 
     fn lane_of(&self, a: &Tensor, b: &Tensor) -> Lane {
-        if self.numerics == Numerics::Exact {
+        if self.policy.numerics == Numerics::Exact {
             return Lane::FixedOrder;
         }
         if self.bf16_accumulation() {
@@ -832,11 +888,7 @@ impl MetalBackend {
         if !self.bf16_accumulation()
             && routes_to_encoder_attn_within(&dims, self.link.has_tensorops(), f64::INFINITY)
         {
-            if let Some(output) =
-                self.encoder_attn_forward(OP, &dims, [&q, &k, &v], (opts.key_lens, opts.scale))?
-            {
-                return Ok(output);
-            }
+            return self.encoder_attn_forward(OP, &dims, [&q, &k, &v], (opts.key_lens, opts.scale));
         }
         let bias = opts.bias.map(|b| self.widened(b)).transpose()?;
         self.attn_forward(
@@ -845,7 +897,7 @@ impl MetalBackend {
             [&q, &k, &v],
             bias.as_ref(),
             (opts.key_lens, opts.scale),
-            NoRoom::Scalar,
+            NoRoom::Refuse,
         )
         .map(|(output, _)| output)
     }
@@ -1038,7 +1090,7 @@ impl MetalBackend {
         Self {
             link: Arc::clone(&self.link),
             budget,
-            numerics: self.numerics,
+            policy: self.policy,
         }
     }
 
@@ -1420,23 +1472,18 @@ impl MetalBackend {
     /// in `dims` is tessl's inclusive `window`; `scale` is
     /// [`attention_scale`]'s.
     ///
-    /// `None` when the budget has room for the output but not for that
-    /// scratch: the caller runs the general kernel, which needs only the
-    /// output and the log-sum-exp. Only the inference form reaches here (the
-    /// saving form never routes), so this fallback changes inference bits only.
-    /// Nothing stays charged then (a bf16 operand's widening cast may already
-    /// have been enqueued, its copy freed on return): a refused reservation takes
-    /// no room, the output's reservation is released as it drops, and the
-    /// routed command has not been enqueued. A head dim past
-    /// [`METAL_MAX_GENERAL_HEAD_DIM`] has no general kernel to fall to, so the
-    /// refusal for room is returned as it is.
+    /// When the budget cannot hold the routed scratch, this returns
+    /// [`OjasError::CapacityExceeded`] directly rather than falling back to
+    /// another kernel, so output bits never depend on transient budget
+    /// headroom. Nothing stays charged on refusal: the output reservation is
+    /// released as it drops and the command is never enqueued.
     fn encoder_attn_forward(
         &self,
         op: &'static str,
         dims: &AttentionDims,
         [q, k, v]: [&Tensor; 3],
         (key_lens, scale): (Option<&Tensor>, Option<f32>),
-    ) -> Res<Option<Tensor>> {
+    ) -> Res<Tensor> {
         let (qa, ka, va) = (self.f32(op, q)?, self.f32(op, k)?, self.f32(op, v)?);
         let lens = key_lens.map(|l| self.arg(op, l, DType::U32)).transpose()?;
         let extra = attn_extra(op, dims, scale)?;
@@ -1475,18 +1522,9 @@ impl MetalBackend {
             geom,
         };
         let output = self.reserve(op, n)?;
-        let _scratch = match self.reserve(op, scratch) {
-            Ok(held) => held,
-            Err(OjasError::CapacityExceeded { .. })
-                if dims.head_dim <= METAL_MAX_GENERAL_HEAD_DIM as usize =>
-            {
-                return Ok(None)
-            }
-            Err(e) => return Err(e),
-        };
+        let _scratch = self.reserve(op, scratch)?;
         let mut out = self.call_wrap(op, &[q.shape()], vec![output], cmd)?;
         out.pop()
-            .map(Some)
             .ok_or_else(|| metal_err(format!("{op}: no output")))
     }
 
@@ -1609,11 +1647,8 @@ impl MetalBackend {
             });
         let run = |g: AttnGeom, scratch: usize| self.outputs(op, &shapes, scratch, command(g));
         let outputs = match tiled {
-            Some((tiled_geom, words)) => match run(tiled_geom, words) {
-                Err(OjasError::CapacityExceeded { .. }) if no_room == NoRoom::Scalar => {
-                    run(geom, 0)
-                }
-                other => other,
+            Some((tiled_geom, words)) => match no_room {
+                NoRoom::Refuse => run(tiled_geom, words),
             },
             None => run(geom, 0),
         };
@@ -2349,13 +2384,9 @@ const XATTN_MAX_SPLITS: u32 = 64;
 /// outputs but not for the partials.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum NoRoom {
-    /// Run the scalar `ojas_attn_gen_fwd`, which needs nothing beyond the
-    /// outputs. Its sums add in another order, so the result's bits depend on
-    /// the budget: only the inference form, which nothing replays, takes it.
-    Scalar,
-    /// Return the reservation's own `CapacityExceeded`. The saving form (the
-    /// output and `lse` a checkpointed backward recomputes and assumes) takes
-    /// it, so its bits never depend on the budget.
+    /// Return the reservation's own `CapacityExceeded`. Both `attention_forward`
+    /// and `attention_forward_saving` refuse rather than switching kernels, so
+    /// output bits never depend on transient `Budget` headroom.
     Refuse,
 }
 
@@ -2636,7 +2667,7 @@ impl BackendCore for MetalBackend {
     }
 
     fn numerics(&self) -> Numerics {
-        self.numerics
+        self.policy.numerics
     }
 
     /// Wait for every op recorded on this backend (by any clone, on any
@@ -3941,11 +3972,7 @@ impl BackendModule for MetalBackend {
         let dims = attention_forward_dims(q, k, v, &opts)?;
         let (q, k, v) = (self.widened(q)?, self.widened(k)?, self.widened(v)?);
         if !self.bf16_accumulation() && routes_to_encoder_attn(&dims, self.link.has_tensorops()) {
-            if let Some(output) =
-                self.encoder_attn_forward(OP, &dims, [&q, &k, &v], (opts.key_lens, opts.scale))?
-            {
-                return Ok(output);
-            }
+            return self.encoder_attn_forward(OP, &dims, [&q, &k, &v], (opts.key_lens, opts.scale));
         }
         let bias = opts.bias.map(|b| self.widened(b)).transpose()?;
         self.attn_forward(
@@ -3954,7 +3981,7 @@ impl BackendModule for MetalBackend {
             [&q, &k, &v],
             bias.as_ref(),
             (opts.key_lens, opts.scale),
-            NoRoom::Scalar,
+            NoRoom::Refuse,
         )
         .map(|(output, _)| output)
     }
@@ -5465,11 +5492,29 @@ mod tests {
             named,
             [
                 ("backend.rs".to_string(), 1),
-                ("device.rs".to_string(), 8),
+                ("device.rs".to_string(), 9),
                 ("link.rs".to_string(), 2),
             ],
             "FixedOrder is named in new places: is it a new route? update the docs"
         );
+    }
+
+    #[test]
+    fn execution_policy_enforces_exact_invariants_and_isolates_handles() {
+        let fast = ExecutionPolicy::new(Numerics::Fast, true, Conv2dTensorOps::F16);
+        assert_eq!(fast.numerics(), Numerics::Fast);
+        assert!(fast.bf16_accumulation());
+        assert_eq!(fast.conv2d_tensorops(), Conv2dTensorOps::F16);
+
+        let exact = ExecutionPolicy::new(Numerics::Exact, true, Conv2dTensorOps::F32);
+        assert_eq!(exact.numerics(), Numerics::Exact);
+        assert!(!exact.bf16_accumulation());
+        assert_eq!(exact.conv2d_tensorops(), Conv2dTensorOps::Off);
+
+        let exact_f16 = ExecutionPolicy::new(Numerics::Exact, false, Conv2dTensorOps::F16);
+        assert_eq!(exact_f16.numerics(), Numerics::Exact);
+        assert!(!exact_f16.bf16_accumulation());
+        assert_eq!(exact_f16.conv2d_tensorops(), Conv2dTensorOps::Off);
     }
 
     /// Under `Numerics::Exact`, a fixed-order GEMM kernel is dispatched by
@@ -5499,11 +5544,13 @@ mod tests {
             t(&[1, 1, 4, 32], 3.0),
         );
         let gy = t(&[1, 2, 4, 32], 4.0);
-        m.set_bf16_accumulation(false);
-        let (y, lse) = m.causal_sdpa_forward(&q, &k, &v, None).expect("forward");
+        let m_f32 = m.with_bf16_accumulation(false);
+        let (y, lse) = m_f32
+            .causal_sdpa_forward(&q, &k, &v, None)
+            .expect("forward");
         let dims = causal_sdpa_backward_dims(&q, &k, &v, &y, &lse, &gy, None).expect("dims");
-        let run = |flag: bool| -> Vec<u32> {
-            let (a, b, c) = m
+        let run = |handle: &MetalBackend, flag: bool| -> Vec<u32> {
+            let (a, b, c) = handle
                 .sdpa_backward(
                     "causal_sdpa_backward",
                     &dims,
@@ -5520,15 +5567,16 @@ mod tests {
                 })
                 .collect()
         };
-        let f32_bits = run(false);
-        m.set_bf16_accumulation(true);
+        let f32_bits = run(&m_f32, false);
+        let m_bf16 = m.with_bf16_accumulation(true);
+        assert!(!m_f32.bf16_accumulation(), "sibling handle stayed f32");
+        assert!(m_bf16.bf16_accumulation(), "new handle enabled bf16");
         assert_eq!(
-            run(false),
+            run(&m_bf16, false),
             f32_bits,
-            "the shared flag leaked into the command"
+            "the handle flag leaked into the explicit command"
         );
-        assert_ne!(run(true), f32_bits, "the given flag was ignored");
-        m.set_bf16_accumulation(false);
+        assert_ne!(run(&m_bf16, true), f32_bits, "the given flag was ignored");
     }
 
     #[test]
@@ -7408,5 +7456,28 @@ mod tests {
             m.sync().expect("sync");
         }
         eprintln!("ADV ws summary {seen:?}");
+    }
+}
+
+#[cfg(test)]
+mod policy_tests {
+    use super::*;
+
+    #[test]
+    fn execution_policy_enforces_exact_invariants() {
+        let fast = ExecutionPolicy::new(Numerics::Fast, true, Conv2dTensorOps::F16);
+        assert_eq!(fast.numerics(), Numerics::Fast);
+        assert!(fast.bf16_accumulation());
+        assert_eq!(fast.conv2d_tensorops(), Conv2dTensorOps::F16);
+
+        let exact = ExecutionPolicy::new(Numerics::Exact, true, Conv2dTensorOps::F32);
+        assert_eq!(exact.numerics(), Numerics::Exact);
+        assert!(!exact.bf16_accumulation());
+        assert_eq!(exact.conv2d_tensorops(), Conv2dTensorOps::Off);
+
+        let exact_f16 = ExecutionPolicy::new(Numerics::Exact, false, Conv2dTensorOps::F16);
+        assert_eq!(exact_f16.numerics(), Numerics::Exact);
+        assert!(!exact_f16.bf16_accumulation());
+        assert_eq!(exact_f16.conv2d_tensorops(), Conv2dTensorOps::Off);
     }
 }

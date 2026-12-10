@@ -466,46 +466,35 @@ fn budget_fallback(d: usize) {
         .unwrap_or_else(|e| panic!("Metal device unavailable: {e:?}"));
     let (dq, dk, dv) = (up(&tight, &q), up(&tight, &k), up(&tight, &v));
     let baseline = ok("live", tight.budget().live_bytes());
+    let dispatched = tight.dispatches();
 
-    let general = dispatches_of(&tight, &dq, &dk, &dv, AttentionOpts::default());
-    let saving_before = tight.dispatches();
-    // The scalar arm: at D32 the dispatcher plans split-K, whose partials do
-    // not fit this budget, and the saving form refuses rather than run the
-    // scalar kernel (its bits must not depend on the budget).
-    let (saved, lse) = ok(
-        "saving",
-        tight.attention_forward_saving_scalar(&dq, &dk, &dv, AttentionOpts::default()),
+    let r = tight.attention_forward(&dq, &dk, &dv, AttentionOpts::default());
+    assert!(
+        matches!(r, Err(OjasError::CapacityExceeded { .. })),
+        "attention_forward under a tight budget must fail closed: {r:?}"
     );
     ok("sync", tight.sync());
-    let saving = tight.dispatches() - saving_before;
-    drop((saved, lse));
     assert_eq!(
-        general, saving,
-        "a call that did not fit the routed scratch costs the scalar saving arm's dispatches"
+        tight.dispatches(),
+        dispatched,
+        "refused attention_forward enqueued nothing"
     );
-
-    let got = ok(
-        "attention_forward under a tight budget",
-        tight.attention_forward(&dq, &dk, &dv, AttentionOpts::default()),
-    );
-    ok("sync", tight.sync());
-    same_tensor("tight budget", &got, &want, tol(t), 1e-4);
-    drop(got);
     assert_eq!(
         ok("live", tight.budget().live_bytes()),
         baseline,
         "the refused reservation left nothing charged"
     );
 
-    // With room the same call routes: more dispatches than the general kernel.
+    // With room the same call succeeds and matches CPU.
     if tight.has_tensorops() {
         let roomy = metal();
         let (rq, rk, rv) = (up(&roomy, &q), up(&roomy, &k), up(&roomy, &v));
-        let routed = dispatches_of(&roomy, &rq, &rk, &rv, AttentionOpts::default());
-        assert!(
-            routed > general,
-            "routed {routed} dispatches vs general {general}"
+        let got = ok(
+            "routed with room",
+            roomy.attention_forward(&rq, &rk, &rv, AttentionOpts::default()),
         );
+        ok("sync", roomy.sync());
+        same_tensor("routed with room", &got, &want, tol(t), 1e-4);
     }
 }
 
@@ -814,24 +803,16 @@ fn a_cross_attention_budget_without_room_for_the_padded_scratch_runs_the_general
         .unwrap_or_else(|e| panic!("Metal device unavailable: {e:?}"));
     let (dq, dk, dv) = (up(&tight, &q), up(&tight, &k), up(&tight, &v));
     let baseline = ok("live", tight.budget().live_bytes());
-    let general = dispatches_of(&tight, &dq, &dk, &dv, AttentionOpts::default());
-    let saving_before = tight.dispatches();
-    // The scalar arm: the dispatcher plans split-K here, which the saving
-    // form refuses without room for its partials.
-    drop(ok(
-        "saving",
-        tight.attention_forward_saving_scalar(&dq, &dk, &dv, AttentionOpts::default()),
-    ));
-    ok("sync", tight.sync());
-    assert_eq!(general, tight.dispatches() - saving_before);
-    let got = ok(
-        "tight cross",
-        tight.attention_forward(&dq, &dk, &dv, AttentionOpts::default()),
+    let dispatched = tight.dispatches();
+    let r = tight.attention_forward(&dq, &dk, &dv, AttentionOpts::default());
+    assert!(
+        matches!(r, Err(OjasError::CapacityExceeded { .. })),
+        "tight cross-attention must fail closed: {r:?}"
     );
     ok("sync", tight.sync());
-    same_tensor("tight cross", &got, &want, tol(tk), 1e-4);
-    drop(got);
+    assert_eq!(tight.dispatches(), dispatched);
     assert_eq!(ok("live", tight.budget().live_bytes()), baseline);
+    let _ = want;
 }
 
 /// Wall clock of the padded route against the general kernel for the memory

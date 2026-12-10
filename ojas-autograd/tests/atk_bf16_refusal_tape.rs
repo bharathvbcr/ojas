@@ -82,7 +82,7 @@ fn refused(what: &str, r: Result<(), OjasError>, op: &str) {
             assert_eq!(got, op, "{what}: refused under another op name");
             assert!(
                 detail.contains("bf16 accumulation")
-                    && detail.contains("set_bf16_accumulation(false)"),
+                    && detail.contains("with_bf16_accumulation(false)"),
                 "{what}: detail does not name the cause and the fix: {detail}"
             );
         }
@@ -96,23 +96,22 @@ fn check_refused_then_reusable(record: fn(&mut Tape<MetalBackend>) -> Graph, op:
         return;
     };
     let live0 = m.budget().live_bytes().expect("live bytes");
-    let mut tape = Tape::new(m.clone());
+    let mut tape_bf16 = Tape::new(m.with_bf16_accumulation(true));
 
     // Forward under the flag, backward under the flag: refused, no gradient kept.
-    m.set_bf16_accumulation(true);
-    let g = record(&mut tape);
-    refused("tape backward under bf16", tape.backward(g.out), op);
+    let g = record(&mut tape_bf16);
+    refused("tape backward under bf16", tape_bf16.backward(g.out), op);
     for (i, leaf) in g.leaves.iter().enumerate() {
         assert!(
-            tape.grad(*leaf).is_none(),
+            tape_bf16.grad(*leaf).is_none(),
             "leaf {i} kept a gradient across a refused backward"
         );
     }
     // A second backward on the same recorded tape refuses the same way.
-    refused("tape backward again", tape.backward(g.out), op);
+    refused("tape backward again", tape_bf16.backward(g.out), op);
 
     // clear() releases everything the refused backward touched.
-    tape.clear();
+    tape_bf16.clear();
     m.sync().expect("sync after the refusal");
     assert_eq!(
         m.budget().live_bytes().expect("live bytes"),
@@ -120,14 +119,15 @@ fn check_refused_then_reusable(record: fn(&mut Tape<MetalBackend>) -> Graph, op:
         "a refused backward leaked budget past clear()"
     );
 
-    // The same tape, flag off: forward and backward run.
-    m.set_bf16_accumulation(false);
+    // Sibling handle with flag off: forward and backward run.
+    let mut tape_f32 = Tape::new(m.with_bf16_accumulation(false));
     if m.has_tensorops() {
-        let g = record(&mut tape);
-        tape.backward(g.out)
-            .expect("f32 backward on the reused tape");
+        let g = record(&mut tape_f32);
+        tape_f32
+            .backward(g.out)
+            .expect("f32 backward on sibling f32 tape");
         for (i, leaf) in g.leaves.iter().enumerate() {
-            let grad = tape
+            let grad = tape_f32
                 .grad(*leaf)
                 .unwrap_or_else(|| panic!("leaf {i}: no gradient"));
             let v = values(grad);
@@ -136,17 +136,15 @@ fn check_refused_then_reusable(record: fn(&mut Tape<MetalBackend>) -> Graph, op:
                 "leaf {i}: non-finite gradient"
             );
         }
-        tape.clear();
+        tape_f32.clear();
     } else {
         eprintln!("skipped the f32 half: this device has no TensorOps");
     }
 
-    // And back on again: the refusal returns on the same tape.
-    m.set_bf16_accumulation(true);
-    let g = record(&mut tape);
-    refused("tape backward on again", tape.backward(g.out), op);
-    tape.clear();
-    m.set_bf16_accumulation(false);
+    // And the bf16 tape still refuses on reuse: sibling f32 handle never mutated it.
+    let g = record(&mut tape_bf16);
+    refused("tape backward on again", tape_bf16.backward(g.out), op);
+    tape_bf16.clear();
 }
 
 #[test]
@@ -159,38 +157,29 @@ fn tape_attention_backward_refuses_under_bf16_and_the_tape_is_reusable_after_cle
     check_refused_then_reusable(record_attn, "attention_backward");
 }
 
-/// DOCUMENTED GAP, owner decision (card ft-4e2e0193): the forward recorded with the
-/// flag on and the backward walked with the flag off is not refused. Pinned as
-/// today's behaviour; if the owner closes the gap, change this test.
+/// With immutable per-handle execution policies, a tape opened on a bf16 handle
+/// cannot be silently flipped to f32 between forward and backward by a sibling
+/// handle.
 #[test]
-fn tape_bf16_forward_then_f32_backward_runs_the_documented_gap() {
+fn sibling_f32_handle_cannot_flip_bf16_tape_to_run_backward() {
     let Some(m) = backend() else {
         return;
     };
-    if !m.has_tensorops() {
-        eprintln!("skipped: this device has no TensorOps, so the f32 backward cannot run");
-        return;
-    }
-    for record in [
-        record_sdpa as fn(&mut Tape<MetalBackend>) -> Graph,
-        record_attn,
+    for (record, op) in [
+        (
+            record_sdpa as fn(&mut Tape<MetalBackend>) -> Graph,
+            "causal_sdpa_backward",
+        ),
+        (record_attn, "attention_backward"),
     ] {
-        let mut tape = Tape::new(m.clone());
-        m.set_bf16_accumulation(true);
+        let mut tape = Tape::new(m.with_bf16_accumulation(true));
         let g = record(&mut tape);
-        m.set_bf16_accumulation(false);
-        tape.backward(g.out)
-            .expect("documented gap: the backward runs");
-        for (i, leaf) in g.leaves.iter().enumerate() {
-            let grad = tape
-                .grad(*leaf)
-                .unwrap_or_else(|| panic!("leaf {i}: no gradient"));
-            let v = values(grad);
-            assert!(
-                v.iter().all(|x| x.is_finite()),
-                "leaf {i}: non-finite gradient"
-            );
-        }
+        let _sibling_f32 = m.with_bf16_accumulation(false);
+        refused(
+            "sibling f32 handle must not mutate bf16 tape policy",
+            tape.backward(g.out),
+            op,
+        );
         tape.clear();
     }
 }

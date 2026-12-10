@@ -3054,7 +3054,7 @@ kernel void ojas_attn_bwd_dr(
 /// causal one above.
 ///
 /// This body is the sequential bf16 accumulation mode
-/// (`MetalBackend::set_bf16_accumulation`): scalar loops that round to bf16
+/// (`MetalBackend::with_bf16_accumulation`): scalar loops that round to bf16
 /// after every multiply and add, in the same blocks and rows as the f32 body
 /// below. It has its own entry point (`ojas_attn_fwd_bf16`), so the f32
 /// entries carry no runtime branch to it.

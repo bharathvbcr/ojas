@@ -166,11 +166,19 @@ mod probe {
         cross(c, "x_d32_q100_k333_bias", [1, 2, 100, 32], 333, true);
         causal(c, "causal_d32_t200", [1, 2, 200, 32], None);
         causal(c, "causal_d64_t150_w37", [1, 2, 150, 64], Some(37));
-        c.metal.set_bf16_accumulation(true);
-        cross(c, "bf16_x_d32_q100_k333", [1, 2, 100, 32], 333, false);
-        cross(c, "bf16_x_d32_q100_k333_bias", [1, 2, 100, 32], 333, true);
-        causal(c, "bf16_causal_d32_t200", [1, 2, 200, 32], None);
-        c.metal.set_bf16_accumulation(false);
+        let c_bf16 = Ctx {
+            budget: c.budget.clone(),
+            metal: c.metal.with_bf16_accumulation(true),
+        };
+        cross(&c_bf16, "bf16_x_d32_q100_k333", [1, 2, 100, 32], 333, false);
+        cross(
+            &c_bf16,
+            "bf16_x_d32_q100_k333_bias",
+            [1, 2, 100, 32],
+            333,
+            true,
+        );
+        causal(&c_bf16, "bf16_causal_d32_t200", [1, 2, 200, 32], None);
     }
 
     type Arm<'a> = (&'static str, Box<dyn Fn() + 'a>);
