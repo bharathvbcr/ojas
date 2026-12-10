@@ -3415,6 +3415,15 @@ impl BackendModule for WgpuBackend {
         job.commit()
     }
 
+    fn adamw_step_batch(
+        &self,
+        entries: &mut [ojas_core::AdamWBatchEntry<'_>],
+        step: u64,
+        grad_scale: f32,
+    ) -> Result<(), OjasError> {
+        ojas_core::adamw_step_batch_via_scale_grad(self, entries, step, grad_scale)
+    }
+
     /// Newton-Schulz with the CPU reference's semantics: Nesterov
     /// momentum, Frobenius normalization with [`MUON_NS_EPS`] added to the
     /// norm, five steps with [`MUON_NS5_A`]/[`MUON_NS5_B`]/[`MUON_NS5_C`] on

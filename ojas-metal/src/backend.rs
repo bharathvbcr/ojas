@@ -4995,6 +4995,15 @@ impl BackendModule for MetalBackend {
         }
     }
 
+    fn adamw_step_batch(
+        &self,
+        entries: &mut [ojas_core::AdamWBatchEntry<'_>],
+        step: u64,
+        grad_scale: f32,
+    ) -> Result<(), OjasError> {
+        ojas_core::adamw_step_batch_via_scale_grad(self, entries, step, grad_scale)
+    }
+
     fn muon_ns5_step(
         &self,
         param: &mut Tensor,

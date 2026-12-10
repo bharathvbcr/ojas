@@ -298,6 +298,7 @@ pub fn call<B: Backend + ?Sized>(b: &B, name: &str) -> Option<Result<(), OjasErr
                 AdamWConfig::nanolab(1e-3, 0.0),
             )
             .map(|_| ()),
+        "adamw_step_batch" => b.adamw_step_batch(&mut [], 1, 1.0).map(|_| ()),
         "muon_ns5_step" => b
             .muon_ns5_step(&mut m, &t, &mut m2, MuonNs5Config::nanolab_default())
             .map(|_| ()),

@@ -1359,7 +1359,7 @@ impl<B: Backend> StepProvider for TapeStepProvider<B> {
                 non_finite: s.non_finite,
             })
             .collect();
-        let mut grads = self.bank.grads_on(&self.backend).map_err(bank_err)?;
+        let grads = self.bank.grads_on(&self.backend).map_err(bank_err)?;
         {
             let mut batch = adamw_batch(
                 &mut self.leaves,
@@ -1381,14 +1381,8 @@ impl<B: Backend> StepProvider for TapeStepProvider<B> {
             )
             .map_err(|e: OptimError| StepError::Backend(e.to_string()))?;
         }
-        // `scale_grad` replaces the local handle with a new tensor and writes
-        // nothing the bank holds, so a refusal here leaves the sums in place.
-        if scale != 1.0 {
-            for g in &mut grads {
-                self.backend.scale_grad(g, scale).map_err(core_err)?;
-            }
-        }
-        // Accepted and scaled: the update begins, and the bank gives its sums up.
+        // Accepted: the update begins, and the bank gives its sums up.
+        // `adamw_step_batch` applies `scale` as each gradient is read.
         self.bank.clear();
         let mut batch = adamw_batch(
             &mut self.leaves,
@@ -1400,7 +1394,7 @@ impl<B: Backend> StepProvider for TapeStepProvider<B> {
             lr_scale,
             weight_decay,
         );
-        apply_all(&self.backend, &mut batch, self.step)
+        apply_all(&self.backend, &mut batch, self.step, scale)
             .map_err(|e: OptimError| StepError::Backend(e.to_string()))?;
         self.step += 1;
         Ok(())

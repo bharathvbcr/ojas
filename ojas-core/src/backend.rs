@@ -2776,6 +2776,47 @@ pub trait BackendModule: BackendCore {
         config: AdamWConfig,
     ) -> Result<(), OjasError>;
 
+    /// Batched multi-tensor AdamW step across `entries`, applying `grad_scale`
+    /// to each gradient as it is read (without mutating `entry.grad`).
+    ///
+    /// `step` is the count before this update; each entry carries its own
+    /// [`AdamWConfig`] (per-entry learning rate and weight decay). Validate at
+    /// the boundary with [`crate::adamw_step_batch_dims`].
+    ///
+    /// The default implementation validates the batch and steps each entry in
+    /// order via [`Self::adamw_step`], scaling gradients on-device when
+    /// `grad_scale != 1.0`. Backends with a fused multi-tensor kernel override
+    /// this to launch all updates in one pass.
+    fn adamw_step_batch(
+        &self,
+        entries: &mut [AdamWBatchEntry<'_>],
+        step: u64,
+        grad_scale: f32,
+    ) -> Result<(), OjasError> {
+        let lens = crate::adamw_step_batch_dims(entries, grad_scale)?;
+        if entries.is_empty() {
+            return Ok(());
+        }
+        if grad_scale == 1.0 {
+            for e in entries.iter_mut() {
+                self.adamw_step(e.param, e.grad, e.moment1, e.moment2, step, e.config)?;
+            }
+            return Ok(());
+        }
+        let weight = place_host(
+            self,
+            Tensor::from_f32(&[grad_scale], &[1, 1], self.budget())?,
+        )?;
+        for (e, n) in entries.iter_mut().zip(lens) {
+            let flat = e.grad.reshape(&[n, 1])?;
+            let scaled = self
+                .linear_forward(&flat, &weight)?
+                .reshape(e.grad.shape())?;
+            self.adamw_step(e.param, &scaled, e.moment1, e.moment2, step, e.config)?;
+        }
+        Ok(())
+    }
+
     /// One matrix. Newton-Schulz runs at `config.ns5` ([`Ns5Precision`]). A
     /// backend without a [`Ns5Precision::Bf16`] path refuses it with
     /// [`OjasError::Unsupported`] before it charges or writes anything. `step`
@@ -3060,6 +3101,7 @@ macro_rules! with_backend_methods {
             op fn cross_entropy_mean_backward(&self, logits: &$crate::Tensor, targets: &$crate::Tensor, ignore_index: Option<u32>) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn clip_grad_norm(&self, grads: &mut [$crate::Tensor], max_norm: f32) -> Result<f32, $crate::OjasError>;
             op fn adamw_step(&self, param: &mut $crate::Tensor, grad: &$crate::Tensor, moment1: &mut $crate::Tensor, moment2: &mut $crate::Tensor, step: u64, config: $crate::AdamWConfig) -> Result<(), $crate::OjasError>;
+            op fn adamw_step_batch(&self, entries: &mut [$crate::AdamWBatchEntry<'_>], step: u64, grad_scale: f32) -> Result<(), $crate::OjasError>;
             op fn muon_ns5_step(&self, param: &mut $crate::Tensor, grad: &$crate::Tensor, momentum: &mut $crate::Tensor, config: $crate::MuonNs5Config) -> Result<(), $crate::OjasError>;
             pure fn optimizer_scratch_bytes(&self, kind: $crate::OptimizerKind, rows: usize, cols: usize) -> Result<Option<u64>, $crate::OjasError>;
             op fn sync(&self) -> Result<(), $crate::OjasError>;
@@ -3234,6 +3276,7 @@ macro_rules! emit_in_group {
     (module, cross_entropy_mean_forward, $($then:tt)*) => { $($then)* };
     (module, cross_entropy_mean_backward, $($then:tt)*) => { $($then)* };
     (module, adamw_step, $($then:tt)*) => { $($then)* };
+    (module, adamw_step_batch, $($then:tt)*) => { $($then)* };
     (module, muon_ns5_step, $($then:tt)*) => { $($then)* };
     (module, linear_cross_entropy_mean, $($then:tt)*) => { $($then)* };
     (module, cached_attention_forward, $($then:tt)*) => { $($then)* };
@@ -3396,6 +3439,46 @@ impl<B: Backend + ?Sized> BackendModule for std::sync::Arc<B> {
         forward_backend_methods,
         { self, (**self), none, forward_backend_keep, module}
     );
+}
+
+/// One entry in a batched [`BackendModule::adamw_step_batch`] call: its
+/// parameter, gradient, moments, and per-entry hyperparameters.
+pub struct AdamWBatchEntry<'a> {
+    pub param: &'a mut Tensor,
+    pub grad: &'a Tensor,
+    pub moment1: &'a mut Tensor,
+    pub moment2: &'a mut Tensor,
+    pub config: AdamWConfig,
+}
+
+/// Per-entry [`BackendModule::adamw_step_batch`] helper for backends that
+/// implement [`BackendFloat::scale_grad`] and [`BackendModule::adamw_step`].
+///
+/// Validates the batch with [`crate::adamw_step_batch_dims`] first, then steps
+/// each entry in order, cloning and scaling each gradient handle with
+/// `scale_grad` when `grad_scale != 1.0` so `entry.grad` is never mutated.
+pub fn adamw_step_batch_via_scale_grad<B: Backend + ?Sized>(
+    backend: &B,
+    entries: &mut [AdamWBatchEntry<'_>],
+    step: u64,
+    grad_scale: f32,
+) -> Result<(), OjasError> {
+    crate::adamw_step_batch_dims(entries, grad_scale)?;
+    for e in entries.iter_mut() {
+        check_adamw(e.config, step)?;
+    }
+    if grad_scale == 1.0 {
+        for e in entries.iter_mut() {
+            backend.adamw_step(e.param, e.grad, e.moment1, e.moment2, step, e.config)?;
+        }
+    } else {
+        for e in entries.iter_mut() {
+            let mut scaled = e.grad.clone();
+            backend.scale_grad(&mut scaled, grad_scale)?;
+            backend.adamw_step(e.param, &scaled, e.moment1, e.moment2, step, e.config)?;
+        }
+    }
+    Ok(())
 }
 
 /// Tiling of [`crate::BackendModule::linear_cross_entropy_mean`]: at most `rows` rows and
@@ -4264,6 +4347,7 @@ pub(crate) mod tests {
             op(backend.cross_entropy_mean_backward(&t, &t, None)),
             op(backend.clip_grad_norm(std::slice::from_mut(&mut m), 1.0)),
             op(backend.adamw_step(&mut m, &t, &mut m2, &mut m3, 0, adamw)),
+            op(backend.adamw_step_batch(&mut [], 0, 1.0)),
             op(backend.muon_ns5_step(&mut m, &t, &mut m2, muon)),
             op(backend.optimizer_scratch_bytes(OptimizerKind::MuonNs5, 1, 1)),
             op(backend.sync()),
@@ -4382,6 +4466,7 @@ pub(crate) mod tests {
             "cross_entropy_mean_backward",
             "clip_grad_norm",
             "adamw_step",
+            "adamw_step_batch",
             "muon_ns5_step",
             "optimizer_scratch_bytes",
             "sync",
@@ -4563,6 +4648,7 @@ pub(crate) mod tests {
                     "cross_entropy_mean_forward",
                     "cross_entropy_mean_backward",
                     "adamw_step",
+                    "adamw_step_batch",
                     "muon_ns5_step",
                     "linear_cross_entropy_mean",
                     "cached_attention_forward",

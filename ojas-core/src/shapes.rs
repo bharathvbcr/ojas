@@ -107,6 +107,7 @@ const CE_FORWARD: &str = "cross_entropy_mean_forward";
 const CE_BACKWARD: &str = "cross_entropy_mean_backward";
 const CLIP: &str = "clip_grad_norm";
 const ADAMW: &str = "adamw_step";
+const ADAMW_BATCH: &str = "adamw_step_batch";
 const MUON: &str = "muon_ns5_step";
 
 /// Dimensions of an embedding lookup or its gradient.
@@ -2509,6 +2510,33 @@ pub fn adamw_step_dims(
     same_shape(ADAMW, &[param, grad, moment1, moment2])
 }
 
+/// [`crate::BackendModule::adamw_step_batch`]: `grad_scale` finite and `>= 0`,
+/// and for every entry `param`, `grad`, `moment1` and `moment2` `F32` with
+/// identical non-empty shape. Returns each entry's element count in order.
+/// Each entry's config and step are checked by [`crate::check_adamw`].
+pub fn adamw_step_batch_dims(
+    entries: &[crate::AdamWBatchEntry<'_>],
+    grad_scale: f32,
+) -> Result<Vec<usize>, OjasError> {
+    if !grad_scale.is_finite() {
+        return Err(OjasError::NonFinite { op: ADAMW_BATCH });
+    }
+    if grad_scale < 0.0 {
+        return Err(OjasError::OutOfRange {
+            op: ADAMW_BATCH,
+            detail: format!("grad_scale {grad_scale} is negative"),
+        });
+    }
+    let mut lens = Vec::with_capacity(entries.len());
+    for e in entries {
+        lens.push(same_shape(
+            ADAMW_BATCH,
+            &[e.param, e.grad, e.moment1, e.moment2],
+        )?);
+    }
+    Ok(lens)
+}
+
 /// [`crate::BackendModule::muon_ns5_step`]: `param` a rank-2 `F32` matrix, `grad`
 /// and then `momentum` shaped like it. The config is the backend's.
 pub fn muon_ns5_step_dims(
@@ -4018,6 +4046,90 @@ mod tests {
             adamw_step_dims(&f(&[]), &f(&[]), &f(&[]), &f(&[])).unwrap(),
             1
         );
+        let bad = f(&[4, 3]);
+        shape_err(adamw_step_dims(&p, &bad, &p, &p), op, "does not match");
+    }
+
+    #[test]
+    fn adamw_batch_rules() {
+        let op = "adamw_step_batch";
+        assert_eq!(
+            adamw_step_batch_dims(&[], 1.0).unwrap(),
+            Vec::<usize>::new()
+        );
+        assert_eq!(
+            adamw_step_batch_dims(&[], 0.0).unwrap(),
+            Vec::<usize>::new()
+        );
+        assert!(matches!(
+            adamw_step_batch_dims(&[], f32::NAN),
+            Err(OjasError::NonFinite {
+                op: "adamw_step_batch"
+            })
+        ));
+        assert!(matches!(
+            adamw_step_batch_dims(&[], f32::INFINITY),
+            Err(OjasError::NonFinite {
+                op: "adamw_step_batch"
+            })
+        ));
+        range_err(adamw_step_batch_dims(&[], -0.5), op, "negative");
+
+        let cfg = crate::AdamWConfig::nanolab(1e-3, 0.01);
+        let (mut p1, g1, mut m1, mut v1) = (f(&[3, 4]), f(&[3, 4]), f(&[3, 4]), f(&[3, 4]));
+        let (mut p2, g2, mut m2, mut v2) = (f(&[5]), f(&[5]), f(&[5]), f(&[5]));
+        let entries = [
+            crate::AdamWBatchEntry {
+                param: &mut p1,
+                grad: &g1,
+                moment1: &mut m1,
+                moment2: &mut v1,
+                config: cfg,
+            },
+            crate::AdamWBatchEntry {
+                param: &mut p2,
+                grad: &g2,
+                moment1: &mut m2,
+                moment2: &mut v2,
+                config: cfg,
+            },
+        ];
+        assert_eq!(adamw_step_batch_dims(&entries, 0.5).unwrap(), vec![12, 5]);
+
+        let bad_shape = f(&[4, 3]);
+        let bad_entries = [crate::AdamWBatchEntry {
+            param: &mut p1,
+            grad: &bad_shape,
+            moment1: &mut m1,
+            moment2: &mut v1,
+            config: cfg,
+        }];
+        shape_err(
+            adamw_step_batch_dims(&bad_entries, 1.0),
+            op,
+            "does not match",
+        );
+
+        let bad_dtype = u(&[3, 4]);
+        let bad_dtype_entries = [crate::AdamWBatchEntry {
+            param: &mut p1,
+            grad: &bad_dtype,
+            moment1: &mut m1,
+            moment2: &mut v1,
+            config: cfg,
+        }];
+        dtype_err(
+            adamw_step_batch_dims(&bad_dtype_entries, 1.0),
+            op,
+            DType::F32,
+            DType::U32,
+        );
+    }
+
+    #[test]
+    fn adamw_rules_extra() {
+        let op = "adamw_step";
+        let p = f(&[3, 4]);
         let bad = f(&[4, 3]);
         shape_err(adamw_step_dims(&p, &bad, &p, &p), op, "does not match");
         shape_err(adamw_step_dims(&p, &p, &bad, &p), op, "does not match");

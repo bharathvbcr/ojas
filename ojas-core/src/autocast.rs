@@ -2164,6 +2164,22 @@ impl<B: Backend> BackendModule for Autocast<B> {
         Ok(())
     }
 
+    fn adamw_step_batch(
+        &self,
+        entries: &mut [crate::AdamWBatchEntry<'_>],
+        step: u64,
+        grad_scale: f32,
+    ) -> Result<(), OjasError> {
+        self.pass()?;
+        self.inner.adamw_step_batch(entries, step, grad_scale)?;
+        for e in entries.iter() {
+            self.wrote(e.param);
+            self.wrote(e.moment1);
+            self.wrote(e.moment2);
+        }
+        Ok(())
+    }
+
     fn muon_ns5_step(
         &self,
         param: &mut Tensor,
@@ -2970,6 +2986,24 @@ mod tests {
         ) -> Result<(), OjasError> {
             finite("adamw_step", grad)?;
             note(&self.grad_bits, grad);
+            Ok(())
+        }
+
+        fn adamw_step_batch(
+            &self,
+            entries: &mut [crate::AdamWBatchEntry<'_>],
+            _step: u64,
+            grad_scale: f32,
+        ) -> Result<(), OjasError> {
+            if !grad_scale.is_finite() {
+                return Err(OjasError::NonFinite {
+                    op: "adamw_step_batch",
+                });
+            }
+            for e in entries.iter() {
+                finite("adamw_step_batch", e.grad)?;
+                note(&self.grad_bits, e.grad);
+            }
             Ok(())
         }
 
@@ -3822,6 +3856,24 @@ mod tests {
             )
             .unwrap();
         assert_eq!(autocast.inner.grad_bits.load(Ordering::Relaxed), DIRTY);
+        assert_eq!(param.compute_tag(), COMPUTE_F32);
+        assert_eq!(moment1.compute_tag(), COMPUTE_F32);
+        assert_eq!(moment2.compute_tag(), COMPUTE_F32);
+        assert_eq!(autocast.inner.casts.load(Ordering::Relaxed), before);
+
+        tag(&param);
+        tag(&moment1);
+        tag(&moment2);
+        {
+            let mut batch = [crate::AdamWBatchEntry {
+                param: &mut param,
+                grad: &step_grad,
+                moment1: &mut moment1,
+                moment2: &mut moment2,
+                config: AdamWConfig::nanolab(1e-3, 0.0),
+            }];
+            autocast.adamw_step_batch(&mut batch, 0, 0.5).unwrap();
+        }
         assert_eq!(param.compute_tag(), COMPUTE_F32);
         assert_eq!(moment1.compute_tag(), COMPUTE_F32);
         assert_eq!(moment2.compute_tag(), COMPUTE_F32);
