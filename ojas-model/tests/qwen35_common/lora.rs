@@ -8,7 +8,7 @@
 use std::path::PathBuf;
 
 use ojas_autograd::Tape;
-use ojas_core::{AdamWConfig, Backend, BackendModule, Tensor};
+use ojas_core::{AdamWConfig, Backend, BackendOptim, Tensor};
 use ojas_data::CounterRng;
 use ojas_io::SafeTensors;
 use ojas_model::lora::{LoraConfig, LoraSite};
@@ -348,6 +348,7 @@ pub fn adamw() -> AdamWConfig {
         beta2: 0.999,
         eps: 1e-8,
         weight_decay: WD,
+        grad_scale: 1.0,
     }
 }
 

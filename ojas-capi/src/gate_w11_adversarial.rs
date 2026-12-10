@@ -576,6 +576,13 @@ impl<B: Backend> BackendModule for Tripper<B> {
     );
 }
 
+impl<B: Backend> ojas_core::BackendOptim for Tripper<B> {
+    ojas_core::with_backend_methods!(
+        forward_backend_methods,
+        { self, self.inner, admit, forward_backend_keep, optim}
+    );
+}
+
 struct TempBin(std::path::PathBuf);
 impl Drop for TempBin {
     fn drop(&mut self) {
@@ -604,7 +611,7 @@ fn token_bin() -> (TempBin, TokenBin) {
 }
 
 fn config(autocast: AutocastMode) -> TrainConfig {
-    let schedule = LrSchedule::Cosine(CosineSchedule::new(2, 40).unwrap());
+    let schedule = LrSchedule::from(CosineSchedule::new(2, 40).unwrap());
     TrainConfig {
         autocast,
         ..TrainConfig::nanolab(2, 32, 2, 1337, schedule)

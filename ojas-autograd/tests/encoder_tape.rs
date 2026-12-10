@@ -230,6 +230,13 @@ impl BackendInt for Counting {
     );
 }
 
+impl ojas_core::BackendOptim for Counting {
+    ojas_core::with_backend_methods!(
+        forward_backend_methods,
+        { self, self.inner, none, all_but_linear_backwards, optim}
+    );
+}
+
 impl BackendModule for Counting {
     ojas_core::with_backend_methods!(
         forward_backend_methods,

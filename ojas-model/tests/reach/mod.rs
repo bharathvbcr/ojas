@@ -127,6 +127,10 @@ impl BackendModule for Reach {
     with_backend_methods!(reach_methods, { self, module});
 }
 
+impl ojas_core::BackendOptim for Reach {
+    with_backend_methods!(reach_methods, { self, optim});
+}
+
 /// Call op `name` on `b` with minimal operands. `None` when the table has no
 /// such op (the caller asserts the table covers `ojas_core::BACKEND_METHODS`).
 pub fn call<B: Backend + ?Sized>(b: &B, name: &str) -> Option<Result<(), OjasError>> {

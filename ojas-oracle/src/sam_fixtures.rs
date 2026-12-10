@@ -892,7 +892,7 @@ pub fn linear_bias<B: Backend + ?Sized>(
 /// A block's qkv projection. The fixture records qkv's output but not its
 /// input, which is the block's `norm1` output: used as it is for a global
 /// block (`window` is `None`), and cut into `window x window` windows by
-/// [`ojas_core::window_partition`] for a windowed one. The windowed row says
+/// [`ojas_core::spatial::window_partition`] for a windowed one. The windowed row says
 /// so in its detail, because a mismatch there could be the window order and
 /// not the linear.
 pub fn qkv_linear<B: Backend + ?Sized>(

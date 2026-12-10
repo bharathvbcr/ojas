@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 
 use super::adamw::{Moments, adamw_check};
 use super::step::{
-    AdamWHyper, BankMode, HiddenGrad, ParamSpec, SequenceJob, StepError, StepProvider,
+    AdamWConfig, BankMode, HiddenGrad, ParamSpec, SequenceJob, StepError, StepProvider,
     StorageDtype, check_per_entry, refuse_lr_scale,
 };
 
@@ -422,7 +422,7 @@ impl StepProvider for ToyProvider {
     /// unscaled sums after the step.
     fn adamw_step(
         &mut self,
-        hyper: &AdamWHyper,
+        hyper: &AdamWConfig,
         step: u64,
         lr_scale: &[f64],
         weight_decay: &[f64],

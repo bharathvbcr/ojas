@@ -216,7 +216,7 @@ fn secs(v: &[f64]) -> String {
 
 fn step_row<B: Backend>(backend: B, a: &StepArgs) -> R<String> {
     let spec = ModelSpec::nanolab_124m();
-    let schedule = LrSchedule::Cosine(CosineSchedule::new(1, 1000)?);
+    let schedule = LrSchedule::from(CosineSchedule::new(1, 1000)?);
     let mut cfg = TrainConfig::nanolab(a.batch, a.seq, 1, 1337, schedule);
     cfg.autocast = AutocastMode::Off;
     cfg.muon_ns5 = a.ns5;
@@ -308,7 +308,7 @@ fn clip_row<B: Backend + Clone>(backend: B, a: &ClipArgs) -> R<String> {
     .into_iter()
     .zip(bins)
     {
-        let schedule = LrSchedule::Cosine(CosineSchedule::new(1, 1000)?);
+        let schedule = LrSchedule::from(CosineSchedule::new(1, 1000)?);
         let mut cfg = TrainConfig::nanolab(a.batch, a.seq, 1, 1337, schedule);
         cfg.autocast = AutocastMode::Off;
         cfg.grad_clip = grad_clip;

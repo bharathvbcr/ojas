@@ -31,9 +31,9 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::time::Instant;
 
+use ojas_core::backend_contract::clip_scale;
 use ojas_core::{
-    clip_scale, AdamWConfig, Backend, Budget, CeChunk, CeGrads, MuonNs5Config, Ns5Precision,
-    OjasError, Tensor,
+    AdamWConfig, Backend, Budget, CeChunk, CeGrads, MuonNs5Config, Ns5Precision, OjasError, Tensor,
 };
 
 pub type R<T> = Result<T, OjasError>;

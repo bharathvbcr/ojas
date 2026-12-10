@@ -34,8 +34,8 @@ mod common;
 
 use common::*;
 use ojas_core::{
-    AdamWConfig, Backend, BackendCore, BackendFloat, BackendInt, BackendModule, CeChunk, CeGrads,
-    DType, MuonNs5Config, Tensor,
+    AdamWConfig, Backend, BackendCore, BackendFloat, BackendInt, BackendModule, BackendOptim,
+    CeChunk, CeGrads, DType, MuonNs5Config, Tensor,
 };
 
 /// Element counts around each group boundary of a cap-2 grid (at most 1,024).

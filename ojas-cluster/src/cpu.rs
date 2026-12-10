@@ -7,10 +7,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use ojas_core::{
-    BackendId, Budget, DType, HostLease, OjasError, Reservation, Scratch, Tensor,
-    CPU_THREAD_CEILING,
-};
+use ojas_core::backend_contract::CPU_THREAD_CEILING;
+use ojas_core::{BackendId, Budget, DType, HostLease, OjasError, Reservation, Scratch, Tensor};
 
 use crate::{
     choose_splits, epoch_permutation, prescaled_unit_normalize_f32, prescaled_unit_normalize_f64,
@@ -18,7 +16,7 @@ use crate::{
     EmeansConfig, EmeansFit, EpochStat, SplitMix64, UNASSIGNED_LABEL,
 };
 
-/// Maximum worker count permitted by [`ojas_core::CPU_THREAD_CEILING`].
+/// Maximum worker count permitted by [`ojas_core::backend_contract::CPU_THREAD_CEILING`].
 const MAX_THREADS: usize = CPU_THREAD_CEILING as usize;
 /// Explicit stack size (`8 MiB`) for persistent CPU worker threads.
 const WORKER_STACK_BYTES: usize = 8 << 20;
@@ -665,7 +663,7 @@ impl CpuPool {
     /// - `None` selects `available_parallelism().clamp(1, CPU_THREAD_CEILING)` with
     ///   `is_explicit_threads() == false`.
     /// - `Some(n)` selects `n` threads with `is_explicit_threads() == true`, refusing `0` and
-    ///   values above [`ojas_core::CPU_THREAD_CEILING`] with [`OjasError::OutOfRange`].
+    ///   values above [`ojas_core::backend_contract::CPU_THREAD_CEILING`] with [`OjasError::OutOfRange`].
     pub fn new(threads: Option<usize>) -> Result<Self, OjasError> {
         let (resolved, explicit_threads) = match threads {
             Some(0) => {

@@ -130,14 +130,22 @@ fn train_config(setup: &TrainSetup) -> Result<TrainConfig, OjasError> {
     }
     same("muon_momentum", setup.muon_momentum, MUON_MOMENTUM)?;
     same("weight_decay", setup.weight_decay, MUON_WEIGHT_DECAY)?;
-    same("beta1", setup.beta1, ojas_core::ADAMW_BETA1)?;
-    same("beta2", setup.beta2, ojas_core::ADAMW_BETA2)?;
-    same("eps", setup.eps, ojas_core::ADAMW_EPS)?;
+    same(
+        "beta1",
+        setup.beta1,
+        ojas_core::backend_contract::ADAMW_BETA1,
+    )?;
+    same(
+        "beta2",
+        setup.beta2,
+        ojas_core::backend_contract::ADAMW_BETA2,
+    )?;
+    same("eps", setup.eps, ojas_core::backend_contract::ADAMW_EPS)?;
     same("lr_floor_frac", setup.lr_floor_frac, COSINE_FLOOR_FRAC)?;
     let (warmup, total) = (setup.warmup_steps as u64, setup.total_steps as u64);
     let schedule = match setup.schedule.as_str() {
-        "cosine" => LrSchedule::Cosine(CosineSchedule::new(warmup, total)?),
-        "wsd" => LrSchedule::Wsd(WsdSchedule::new(warmup, total, setup.wsd_decay_frac)?),
+        "cosine" => LrSchedule::from(CosineSchedule::new(warmup, total)?),
+        "wsd" => LrSchedule::from(WsdSchedule::new(warmup, total, setup.wsd_decay_frac)?),
         other => return Err(refuse(format!("schedule {other}"))),
     };
     let mut cfg = TrainConfig::nanolab(

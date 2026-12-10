@@ -716,7 +716,9 @@ fn an_explicit_scale_equal_to_the_default_is_the_default_bit_for_bit() {
     let be = backend(1, Numerics::Exact);
     for d in [8usize, 16, 5] {
         let base = Case::new(1, 2, 2, 6, 7, d).lens(&[7]);
-        let same = base.clone().scale(ojas_core::sdpa_scale(d as u32).unwrap());
+        let same = base
+            .clone()
+            .scale(ojas_core::backend_contract::sdpa_scale(d as u32).unwrap());
         assert_eq!(run_bits(&be, &same, 31), run_bits(&be, &base, 31), "d {d}");
     }
 }

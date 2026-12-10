@@ -21,9 +21,9 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-use ojas_core::{
-    cached_attention_dims, kv_cache_write_dims, sdpa_scale, Budget, KvDims, OjasError, Tensor,
-};
+use ojas_core::backend_contract::sdpa_scale;
+use ojas_core::shapes::{cached_attention_dims, kv_cache_write_dims, KvDims};
+use ojas_core::{Budget, OjasError, Tensor};
 
 use crate::attn::{mix_values, score_rows, softmax_range, TASK_WORK};
 use crate::pool::Exec;

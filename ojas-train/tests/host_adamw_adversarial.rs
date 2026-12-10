@@ -17,12 +17,12 @@ use ojas_train::lappi::recipe::{BETA1, EPS, EntryHyper, OptimizerRecipe, WEIGHT_
 use ojas_train::lappi::run_control::{ConsumedPrefix, MonotonicClock, WallClockCap};
 use ojas_train::lappi::schedule::LrSchedule;
 use ojas_train::lappi::step::{
-    AdamWHyper, BankMode, CheckpointContext, HiddenGrad, ParamSpec, SequenceJob, StepError,
+    AdamWConfig, BankMode, CheckpointContext, HiddenGrad, ParamSpec, SequenceJob, StepError,
     StepProvider,
 };
 use ojas_train::lappi::trainer::{
-    BatchCounts, ConsumedBatch, Hooks, HostParams, MicroBatchPlan, MicroLoss, Objective,
-    SequenceWork, TrainConfig, TrainError, train,
+    BatchCounts, ConsumedBatch, Hooks, HostParams, LappiTrainConfig, MicroBatchPlan, MicroLoss,
+    Objective, SequenceWork, TrainError, train,
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -106,7 +106,7 @@ struct Case {
     param: Vec<f32>,
     grad: Vec<f32>,
     moments: Moments,
-    hyper: AdamWHyper,
+    hyper: AdamWConfig,
     lr: f64,
     wd: f64,
     step: u64,
@@ -138,7 +138,7 @@ fn case(r: &mut Rng) -> Case {
         m.push(0.0);
     }
     let p_bad = if quiet { 0.03 } else { 0.25 };
-    let hyper = AdamWHyper {
+    let hyper = AdamWConfig {
         lr: 1.0, // not read by the update; validate() reads it, so keep it legal mostly
         beta1: f64_edge(
             r,
@@ -164,8 +164,9 @@ fn case(r: &mut Rng) -> Case {
             &[0.0, -1.0, f64::NAN, f64::INFINITY],
             p_bad,
         ),
+        weight_decay: 0.0,
     };
-    let hyper = AdamWHyper {
+    let hyper = AdamWConfig {
         lr: hyper_lr(r, p_bad),
         ..hyper
     };
@@ -402,13 +403,14 @@ fn toy() -> ToyProvider {
     ToyProvider::new(VOCAB, HIDDEN, LAYERS, 42).expect("toy provider")
 }
 
-fn hyper() -> AdamWHyper {
-    AdamWHyper {
+fn hyper() -> AdamWConfig {
+    AdamWConfig {
         lr: LR,
         beta1: BETA1,
         beta2: BETA2,
         eps: EPS,
         grad_scale: 1.0,
+        weight_decay: 0.0,
     }
 }
 
@@ -804,8 +806,8 @@ impl Objective for HostObjective {
     }
 }
 
-fn config(steps: u64) -> TrainConfig {
-    TrainConfig {
+fn config(steps: u64) -> LappiTrainConfig {
+    LappiTrainConfig {
         schedule: LrSchedule::new(LR, steps, 1, LR / 10.0).expect("schedule"),
         cap: WallClockCap::new(3600.0).expect("cap"),
         grad_accum: 1,
@@ -858,7 +860,7 @@ impl StepProvider for RefusingAt {
     }
     fn adamw_step(
         &mut self,
-        hyper: &AdamWHyper,
+        hyper: &AdamWConfig,
         step: u64,
         lr_scale: &[f64],
         weight_decay: &[f64],

@@ -211,10 +211,17 @@ impl<B: Backend> BackendModule for Gated<B> {
     );
 }
 
+impl<B: Backend> ojas_core::BackendOptim for Gated<B> {
+    ojas_core::with_backend_methods!(
+        forward_backend_methods,
+        { self, self.inner, admit, forward_backend_keep, optim}
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ojas_core::{AdamWConfig, BackendId, Budget, GdnInputs, Tensor};
+    use ojas_core::{AdamWConfig, BackendId, BackendOptim, Budget, GdnInputs, Tensor};
     use ojas_cpu::CpuBackend;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -386,6 +393,13 @@ mod tests {
                 detail: "spy:recompute".into(),
             })
         }
+    }
+
+    impl ojas_core::BackendOptim for Spy {
+        ojas_core::with_backend_methods!(
+            forward_backend_methods,
+            { self, self.inner, none, all_but_recompute, optim}
+        );
     }
 
     /// A backend's own `causal_sdpa_backward_recompute` is what a gated

@@ -4,7 +4,7 @@
 //!
 //! Layout is `[batch, heads, time, head_dim]`; K and V have `kv_heads`
 //! heads and `Tk` positions. Scale is `1/sqrt(head_dim)` unless the options
-//! carry one ([`ojas_core::attention_scale`]). Every mask these
+//! carry one ([`ojas_core::backend_contract::attention_scale`]). Every mask these
 //! options can express leaves each query a contiguous run of keys
 //! ([`Geom::keys`]), so the row kernels of [`super`] (`score_range`,
 //! `softmax_range`, `mix_values`) apply unchanged and give the same bits as
@@ -27,7 +27,9 @@
 
 use std::ops::Range;
 
-use ojas_core::{attention_scale, exp_exact, AttentionBias, AttentionDims, Budget, OjasError};
+use ojas_core::backend_contract::attention_scale;
+use ojas_core::shapes::AttentionDims;
+use ojas_core::{exp_exact, AttentionBias, Budget, OjasError};
 
 use super::{
     dot_up, fill_parts, mix_values, pack_keys, row, saxpy_up, score_range, softmax_range, TASK_WORK,

@@ -84,6 +84,13 @@ impl BackendModule for Spy {
     }
 }
 
+impl ojas_core::BackendOptim for Spy {
+    ojas_core::with_backend_methods!(
+        forward_backend_methods,
+        { self, self.inner, none, all_but_linear_backward, optim}
+    );
+}
+
 fn operands(b: &Budget) -> (Tensor, Tensor, Tensor) {
     let f = |n: usize, s: f32| Tensor::from_f32(&Vec::from_fn(n, |i| s + i as f32 * 0.01), &[n], b);
     let x = f(6, 0.1).unwrap().reshape(&[2, 3]).unwrap();
@@ -168,6 +175,13 @@ impl BackendModule for Recompute {
             detail: "spy:recompute".into(),
         })
     }
+}
+
+impl ojas_core::BackendOptim for Recompute {
+    ojas_core::with_backend_methods!(
+        forward_backend_methods,
+        { self, self.inner, none, all_but_recompute, optim}
+    );
 }
 
 /// Card ft-fe7dcee6 criterion 1: the override is reached through `&B`,

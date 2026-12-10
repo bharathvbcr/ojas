@@ -16,6 +16,13 @@ mod tiny;
 pub use tape::{Tape, Var};
 pub use tiny::{reduce_micrograds, TinyTrain, TokenBatch};
 
+/// Commonly used autograd tape and gradcheck types.
+pub mod prelude {
+    pub use crate::{
+        central_diff, gradients_match, reduce_micrograds, Tape, TinyTrain, TokenBatch, Var,
+    };
+}
+
 use ojas_core::OjasError;
 
 /// Central difference of a scalar f64 function. `h` is the step on each coordinate.

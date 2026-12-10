@@ -32,8 +32,9 @@
 
 use crate::backend::{
     AdamWConfig, AffineGrad, AttentionGrad, AttentionOpts, Backend, BackendCore, BackendFloat,
-    BackendId, BackendInt, BackendModule, CeChunk, CeGrads, GatedRmsGrad, GdnDecayGrad, GdnForward,
-    GdnGrad, GdnInputs, LinearCe, MuonNs5Config, PerHeadGateGrad, ValueResidualGrad,
+    BackendId, BackendInt, BackendModule, BackendOptim, CeChunk, CeGrads, GatedRmsGrad,
+    GdnDecayGrad, GdnForward, GdnGrad, GdnInputs, LinearCe, MuonNs5Config, PerHeadGateGrad,
+    ValueResidualGrad,
 };
 use crate::batch_norm::{BatchNormOut, RunningStats};
 use crate::budget::Budget;
@@ -840,7 +841,7 @@ impl<B: Backend> BackendFloat for Autocast<B> {
         Ok(out)
     }
 
-    /// A constant is exact in its dtype ([`crate::fill_dims`] refuses a value
+    /// A constant is exact in its dtype ([`crate::shapes::fill_dims`] refuses a value
     /// that is not), so nothing is rounded and the output keeps the backend's
     /// tag.
     fn fill(&self, shape: &[usize], dtype: DType, value: f32) -> Result<Tensor, OjasError> {
@@ -1105,40 +1106,6 @@ impl<B: Backend> BackendFloat for Autocast<B> {
             && grad_output.compute_tag() == COMPUTE_BF16;
         let (gx, gy) = self.inner.residual_add_backward(x, y, grad_output)?;
         Ok((self.promote(on, tagged, gx)?, self.promote(on, tagged, gy)?))
-    }
-
-    fn clip_grad_norm(&self, grads: &mut [Tensor], max_norm: f32) -> Result<f32, OjasError> {
-        self.pass()?;
-        let norm = self.inner.clip_grad_norm(grads, max_norm)?;
-        for grad in grads.iter() {
-            self.wrote(grad);
-        }
-        Ok(norm)
-    }
-
-    /// Outside a region, or for an operand not tagged bf16, the inner sum,
-    /// recorded f32 (a trainer's micro-batch accumulators, which it adds
-    /// with the region closed). Inside a region two bf16-tagged gradients
-    /// add as [`crate::BackendFloat::residual_add_forward`] does here, the sum rounded:
-    /// that is a tape's gradient fan-in, which composed that op until
-    /// 2026-10-07 and keeps its bits.
-    fn accumulate_grad(&self, acc: &mut Tensor, grad: &Tensor) -> Result<(), OjasError> {
-        let on = self.region()?;
-        if on && acc.compute_tag() == COMPUTE_BF16 && grad.compute_tag() == COMPUTE_BF16 {
-            crate::accumulate_grad_dims(acc, grad)?;
-            *acc = self.residual_add_forward(acc, grad)?;
-            return Ok(());
-        }
-        self.inner.accumulate_grad(acc, grad)?;
-        self.wrote(acc);
-        Ok(())
-    }
-
-    fn scale_grad(&self, grad: &mut Tensor, scale: f32) -> Result<(), OjasError> {
-        self.pass()?;
-        self.inner.scale_grad(grad, scale)?;
-        self.wrote(grad);
-        Ok(())
     }
 }
 
@@ -2146,38 +2113,6 @@ impl<B: Backend> BackendModule for Autocast<B> {
             .cross_entropy_mean_backward(logits, targets, ignore_index)
     }
 
-    fn adamw_step(
-        &self,
-        param: &mut Tensor,
-        grad: &Tensor,
-        moment1: &mut Tensor,
-        moment2: &mut Tensor,
-        step: u64,
-        config: AdamWConfig,
-    ) -> Result<(), OjasError> {
-        self.pass()?;
-        self.inner
-            .adamw_step(param, grad, moment1, moment2, step, config)?;
-        self.wrote(param);
-        self.wrote(moment1);
-        self.wrote(moment2);
-        Ok(())
-    }
-
-    fn muon_ns5_step(
-        &self,
-        param: &mut Tensor,
-        grad: &Tensor,
-        momentum: &mut Tensor,
-        config: MuonNs5Config,
-    ) -> Result<(), OjasError> {
-        self.pass()?;
-        self.inner.muon_ns5_step(param, grad, momentum, config)?;
-        self.wrote(param);
-        self.wrote(momentum);
-        Ok(())
-    }
-
     fn linear_cross_entropy_mean(
         &self,
         input: &Tensor,
@@ -2242,6 +2177,74 @@ impl<B: Backend> BackendModule for Autocast<B> {
     ) -> Result<Tensor, OjasError> {
         self.pass()?;
         self.inner.dequant_affine_bf16(packed, scales, biases, spec)
+    }
+}
+
+impl<B: Backend> BackendOptim for Autocast<B> {
+    fn clip_grad_norm(&self, grads: &mut [Tensor], max_norm: f32) -> Result<f32, OjasError> {
+        self.pass()?;
+        let norm = self.inner.clip_grad_norm(grads, max_norm)?;
+        for grad in grads.iter() {
+            self.wrote(grad);
+        }
+        Ok(norm)
+    }
+
+    /// Outside a region, or for an operand not tagged bf16, the inner sum,
+    /// recorded f32 (a trainer's micro-batch accumulators, which it adds
+    /// with the region closed). Inside a region two bf16-tagged gradients
+    /// add as [`crate::BackendFloat::residual_add_forward`] does here, the sum rounded:
+    /// that is a tape's gradient fan-in, which composed that op until
+    /// 2026-10-07 and keeps its bits.
+    fn accumulate_grad(&self, acc: &mut Tensor, grad: &Tensor) -> Result<(), OjasError> {
+        let on = self.region()?;
+        if on && acc.compute_tag() == COMPUTE_BF16 && grad.compute_tag() == COMPUTE_BF16 {
+            crate::shapes::accumulate_grad_dims(acc, grad)?;
+            *acc = self.residual_add_forward(acc, grad)?;
+            return Ok(());
+        }
+        self.inner.accumulate_grad(acc, grad)?;
+        self.wrote(acc);
+        Ok(())
+    }
+
+    fn scale_grad(&self, grad: &mut Tensor, scale: f32) -> Result<(), OjasError> {
+        self.pass()?;
+        self.inner.scale_grad(grad, scale)?;
+        self.wrote(grad);
+        Ok(())
+    }
+
+    fn adamw_step(
+        &self,
+        param: &mut Tensor,
+        grad: &Tensor,
+        moment1: &mut Tensor,
+        moment2: &mut Tensor,
+        step: u64,
+        config: AdamWConfig,
+    ) -> Result<(), OjasError> {
+        self.pass()?;
+        self.inner
+            .adamw_step(param, grad, moment1, moment2, step, config)?;
+        self.wrote(param);
+        self.wrote(moment1);
+        self.wrote(moment2);
+        Ok(())
+    }
+
+    fn muon_ns5_step(
+        &self,
+        param: &mut Tensor,
+        grad: &Tensor,
+        momentum: &mut Tensor,
+        config: MuonNs5Config,
+    ) -> Result<(), OjasError> {
+        self.pass()?;
+        self.inner.muon_ns5_step(param, grad, momentum, config)?;
+        self.wrote(param);
+        self.wrote(momentum);
+        Ok(())
     }
 }
 
@@ -2550,13 +2553,6 @@ mod tests {
                 Tensor::from_f32(g, x.shape(), self.budget())?,
                 Tensor::from_f32(g, y.shape(), self.budget())?,
             ))
-        }
-
-        fn clip_grad_norm(&self, grads: &mut [Tensor], _max_norm: f32) -> Result<f32, OjasError> {
-            for grad in grads.iter() {
-                finite("clip_grad_norm", grad)?;
-            }
-            Ok(1.0)
         }
     }
 
@@ -2959,32 +2955,6 @@ mod tests {
             ) -> Tensor
         );
 
-        fn adamw_step(
-            &self,
-            _param: &mut Tensor,
-            grad: &Tensor,
-            _moment1: &mut Tensor,
-            _moment2: &mut Tensor,
-            _step: u64,
-            _config: AdamWConfig,
-        ) -> Result<(), OjasError> {
-            finite("adamw_step", grad)?;
-            note(&self.grad_bits, grad);
-            Ok(())
-        }
-
-        fn muon_ns5_step(
-            &self,
-            _param: &mut Tensor,
-            grad: &Tensor,
-            _momentum: &mut Tensor,
-            _config: MuonNs5Config,
-        ) -> Result<(), OjasError> {
-            finite("muon_ns5_step", grad)?;
-            note(&self.grad_bits, grad);
-            Ok(())
-        }
-
         fn linear_cross_entropy_mean(
             &self,
             input: &Tensor,
@@ -3047,6 +3017,41 @@ mod tests {
                 });
             }
             cache[..src.len()].copy_from_slice(src);
+            Ok(())
+        }
+    }
+
+    impl BackendOptim for Rec {
+        fn clip_grad_norm(&self, grads: &mut [Tensor], _max_norm: f32) -> Result<f32, OjasError> {
+            for grad in grads.iter() {
+                finite("clip_grad_norm", grad)?;
+            }
+            Ok(1.0)
+        }
+
+        fn adamw_step(
+            &self,
+            _param: &mut Tensor,
+            grad: &Tensor,
+            _moment1: &mut Tensor,
+            _moment2: &mut Tensor,
+            _step: u64,
+            _config: AdamWConfig,
+        ) -> Result<(), OjasError> {
+            finite("adamw_step", grad)?;
+            note(&self.grad_bits, grad);
+            Ok(())
+        }
+
+        fn muon_ns5_step(
+            &self,
+            _param: &mut Tensor,
+            grad: &Tensor,
+            _momentum: &mut Tensor,
+            _config: MuonNs5Config,
+        ) -> Result<(), OjasError> {
+            finite("muon_ns5_step", grad)?;
+            note(&self.grad_bits, grad);
             Ok(())
         }
     }

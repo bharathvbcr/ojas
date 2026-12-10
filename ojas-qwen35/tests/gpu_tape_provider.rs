@@ -108,7 +108,7 @@ use ojas_model::qwen35::{
 use ojas_model::{ActivationCheckpoint, DEFAULT_CE_CHUNK};
 use ojas_qwen35::Snapshot;
 use ojas_train::lappi::step::{
-    AdamWHyper, BankMode, CheckpointContext, RowTargets, SequenceJob, StepError, StepProvider,
+    AdamWConfig, BankMode, CheckpointContext, RowTargets, SequenceJob, StepError, StepProvider,
 };
 
 use common::{single_weights_file, snapshot_dir};
@@ -371,13 +371,14 @@ fn outside(_: &[u32], hidden: &[f32]) -> Result<Vec<f32>, StepError> {
     Ok(hidden.iter().map(|x| 0.01 * x).collect())
 }
 
-fn hyper(grad_scale: f64) -> AdamWHyper {
-    AdamWHyper {
+fn hyper(grad_scale: f64) -> AdamWConfig {
+    AdamWConfig {
         lr: 5e-3,
         beta1: 0.9,
         beta2: 0.999,
         eps: 1e-8,
         grad_scale,
+        weight_decay: 0.0,
     }
 }
 
@@ -838,12 +839,13 @@ fn kr_step(p: &mut P<MetalBackend>, step: u64, tokens: usize) -> f64 {
     };
     let loss = p.accumulate(&job, BankMode::Overwrite, None).unwrap();
     let entries = n_trainable(p);
-    let hyper = AdamWHyper {
+    let hyper = AdamWConfig {
         lr: 1e-4,
         beta1: 0.9,
         beta2: 0.999,
         eps: 1e-8,
         grad_scale: 1.0,
+        weight_decay: 0.0,
     };
     let next = p.step_count() + 1;
     p.adamw_step(&hyper, next, &vec![1.0; entries], &vec![0.01; entries])

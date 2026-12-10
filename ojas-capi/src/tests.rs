@@ -1616,7 +1616,7 @@ fn preflight_refuses_before_the_device_opens() {
         numerics: None,
     };
     load::preflight("load", &metal(1 << 30), &spec).unwrap();
-    let limit = ojas_core::METAL_MAX_GENERAL_HEAD_DIM as usize;
+    let limit = ojas_core::backend_contract::METAL_MAX_GENERAL_HEAD_DIM as usize;
     let wide = ojas_model::ModelSpec {
         head_dim: limit,
         ..spec

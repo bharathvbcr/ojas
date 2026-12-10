@@ -1,9 +1,12 @@
 //! Adversarial checks against the CPU reference. Each assertion is the
 //! behavior the op must have; a failure here is a logic bug.
 
+use ojas_core::backend_contract::{
+    next_step, CLIP_GRAD_NORM_EPS, MUON_NS5_A, MUON_NS5_B, MUON_NS5_C, MUON_NS_EPS,
+};
 use ojas_core::{
-    next_step, AdamWConfig, BackendFloat, BackendModule, Budget, DType, GdnInputs, MuonNs5Config,
-    OjasError, Tensor, CLIP_GRAD_NORM_EPS, MUON_NS5_A, MUON_NS5_B, MUON_NS5_C, MUON_NS_EPS,
+    AdamWConfig, BackendFloat, BackendModule, BackendOptim, Budget, DType, GdnInputs,
+    MuonNs5Config, OjasError, Tensor,
 };
 use ojas_cpu::CpuBackend;
 
@@ -91,6 +94,7 @@ fn adamw_refuses_a_nonfinite_f32_store_without_touching_moments() {
         beta2: 0.95,
         eps: 1e-8,
         weight_decay: 0.0,
+        grad_scale: 1.0,
     };
     let mut param = f32t(&cpu, &[1.0], &[1]);
     let pbits = param.to_f32_vec().unwrap()[0].to_bits();

@@ -18,11 +18,11 @@ use ojas_train::lappi::recipe::{HEAD_LR_SCALE, LORA_WEIGHT_DECAY, LoraHostNames,
 use ojas_train::lappi::run_control::{ConsumedPrefix, MonotonicClock, WallClockCap};
 use ojas_train::lappi::schedule::LrSchedule;
 use ojas_train::lappi::step::{
-    AdamWHyper, BankMode, HiddenGrad, ParamSpec, SequenceJob, StepError, StepProvider,
+    AdamWConfig, BankMode, HiddenGrad, ParamSpec, SequenceJob, StepError, StepProvider,
 };
 use ojas_train::lappi::trainer::{
-    BatchCounts, ConsumedBatch, Hooks, HostParams, MicroBatchPlan, MicroLoss, Objective, Progress,
-    SequenceWork, TableRule, TrainConfig, TrainError, train, train_with_table,
+    BatchCounts, ConsumedBatch, Hooks, HostParams, LappiTrainConfig, MicroBatchPlan, MicroLoss,
+    Objective, Progress, SequenceWork, TableRule, TrainError, train, train_with_table,
 };
 
 const VOCAB: usize = 8;
@@ -86,7 +86,7 @@ impl StepProvider for AdapterStub {
 
     fn adamw_step(
         &mut self,
-        _hyper: &AdamWHyper,
+        _hyper: &AdamWConfig,
         step: u64,
         lr_scale: &[f64],
         weight_decay: &[f64],
@@ -229,8 +229,8 @@ impl Objective for Heads {
     }
 }
 
-fn config() -> TrainConfig {
-    TrainConfig {
+fn config() -> LappiTrainConfig {
+    LappiTrainConfig {
         // The schedule refuses a warmup that is not shorter than the run, so the run has two
         // steps; step 0's rate is the peak either way, and one batch ends it (DataExhausted).
         schedule: LrSchedule::new(LR, 2, 1, 0.0).expect("schedule"),
@@ -350,7 +350,7 @@ fn the_full_rule_is_train_for_a_provider_with_no_adapter() {
         let batches = (0..2).map(|i| Ok::<_, TrainError>(Batch(i)));
         let clock = MonotonicClock::new();
         let mut hooks = Hooks::default();
-        let cfg = TrainConfig {
+        let cfg = LappiTrainConfig {
             schedule: LrSchedule::new(LR, 2, 1, 0.0).expect("schedule"),
             ..config()
         };

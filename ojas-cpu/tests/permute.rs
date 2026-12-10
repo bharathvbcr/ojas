@@ -1,5 +1,5 @@
 //! `CpuBackend::permute`: a contiguous copy with axes reordered, moved bit
-//! for bit, validated by `ojas_core::permute_dims` and charged to the budget.
+//! for bit, validated by `ojas_core::shapes::permute_dims` and charged to the budget.
 
 use ojas_core::{
     inverse_permutation, BackendFloat, Budget, DType, OjasError, Tensor, MAX_PERMUTE_RANK,
@@ -135,7 +135,7 @@ fn rank_zero_and_rank_one_are_copies() {
 /// D17 (`docs/shape-contract.md`): a zero axis is `"empty tensor"` on every
 /// backend, as for every other op. Metal cannot hold an empty tensor at
 /// all, so accepting one here made the CPU the only backend that did. The
-/// refusal comes from `ojas_core::permute_dims` and charges nothing.
+/// refusal comes from `ojas_core::shapes::permute_dims` and charges nothing.
 #[test]
 fn zero_size_axes_are_refused_as_an_empty_tensor() {
     let cpu = CpuBackend::new(Budget::new(0));

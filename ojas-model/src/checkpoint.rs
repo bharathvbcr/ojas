@@ -821,7 +821,7 @@ mod tests {
             16,
             2,
             7,
-            LrSchedule::Wsd(WsdSchedule::new(2, 40, 0.2).unwrap()),
+            LrSchedule::from(WsdSchedule::new(2, 40, 0.2).unwrap()),
         )
     }
 
@@ -852,7 +852,7 @@ mod tests {
                 "warmup_steps"
             ]
         );
-        let cosine = LrSchedule::Cosine(CosineSchedule::new(2, 40).unwrap());
+        let cosine = LrSchedule::from(CosineSchedule::new(2, 40).unwrap());
         let variants = [
             TrainConfig { accum: 3, ..base },
             TrainConfig {
@@ -879,7 +879,7 @@ mod tests {
                 ..base
             },
             TrainConfig {
-                schedule: LrSchedule::Wsd(WsdSchedule::new(2, 40, 0.25).unwrap()),
+                schedule: LrSchedule::from(WsdSchedule::new(2, 40, 0.25).unwrap()),
                 ..base
             },
             TrainConfig {
@@ -908,11 +908,11 @@ mod tests {
             },
             TrainConfig { seq_len: 8, ..base },
             TrainConfig {
-                schedule: LrSchedule::Wsd(WsdSchedule::new(2, 41, 0.2).unwrap()),
+                schedule: LrSchedule::from(WsdSchedule::new(2, 41, 0.2).unwrap()),
                 ..base
             },
             TrainConfig {
-                schedule: LrSchedule::Wsd(WsdSchedule::new(3, 40, 0.2).unwrap()),
+                schedule: LrSchedule::from(WsdSchedule::new(3, 40, 0.2).unwrap()),
                 ..base
             },
             TrainConfig {

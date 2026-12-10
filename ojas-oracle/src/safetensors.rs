@@ -41,13 +41,13 @@ pub struct StEntry {
 
 /// A parsed fixture file borrowing its bytes.
 #[derive(Debug)]
-pub struct SafeTensors<'a> {
+pub struct FixtureSafeTensors<'a> {
     inner: ojas_io::SafeTensors<'a>,
     /// In data order: by `data_offsets`, ties (zero-byte tensors) by name.
     entries: Vec<StEntry>,
 }
 
-impl<'a> SafeTensors<'a> {
+impl<'a> FixtureSafeTensors<'a> {
     pub fn parse(bytes: &'a [u8]) -> Result<Self, OjasError> {
         let prefix: [u8; 8] = bytes
             .get(..8)

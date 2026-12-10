@@ -66,3 +66,12 @@ pub use slab::{OwnedSlab, SlabEntry, SlabSink, TensorSink, MAX_SLAB_ALIGN};
 
 #[doc(hidden)]
 pub use ojas_core::CheckpointV1;
+
+/// Commonly used safetensors, checkpoint, and JSON IO types.
+pub mod prelude {
+    pub use crate::{
+        encode_safetensors, parse_json, read_checkpoint, write_checkpoint, write_safetensors,
+        CheckpointView, IoError, JsonLimits, JsonValue, OwnedSlab, SafeTensors, SafeTensorsWriter,
+        StDtype, TensorInfo, TensorOut, TensorSource, TensorSpec,
+    };
+}

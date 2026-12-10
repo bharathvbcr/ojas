@@ -6,9 +6,9 @@
 use std::fs;
 use std::time::Instant;
 
+use ojas_core::backend_contract::{GDN_CHECKPOINT_TOKENS, RMS_NORM_EPS};
 use ojas_core::{
     BackendFloat, BackendModule, Budget, DType, GdnInputs, Numerics, OjasError, Tensor,
-    GDN_CHECKPOINT_TOKENS, RMS_NORM_EPS,
 };
 use ojas_cpu::CpuBackend;
 

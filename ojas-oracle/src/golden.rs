@@ -11,7 +11,7 @@ use std::path::PathBuf;
 
 use ojas_core::OjasError;
 
-use crate::safetensors::{SafeTensors, StDtype};
+use crate::safetensors::{FixtureSafeTensors, StDtype};
 use crate::spec::{expected_params, parse_spec, ModelSpec};
 use crate::{bad, field, parse_json_with, Json, JsonExt, GOLDEN_JSON};
 
@@ -92,7 +92,7 @@ impl TensorSet {
     }
 }
 
-fn f32_set(st: &SafeTensors<'_>) -> Result<TensorSet, OjasError> {
+fn f32_set(st: &FixtureSafeTensors<'_>) -> Result<TensorSet, OjasError> {
     let mut out = Vec::new();
     for e in st.entries() {
         if e.dtype != StDtype::F32 {
@@ -255,7 +255,7 @@ impl Provenance {
         })
     }
 
-    pub(crate) fn of(st: &SafeTensors<'_>) -> Result<Self, OjasError> {
+    pub(crate) fn of(st: &FixtureSafeTensors<'_>) -> Result<Self, OjasError> {
         let text = st
             .metadata("ojas.oracle")
             .ok_or_else(|| bad("missing __metadata__[\"ojas.oracle\"]"))?;
@@ -311,7 +311,7 @@ pub struct InitFixture {
 /// `lm_head.weight` is accepted only when it is bit-equal to
 /// `tok_emb.weight`, and is then dropped (§2 init notes).
 pub fn load_init(bytes: &[u8]) -> Result<InitFixture, OjasError> {
-    let st = SafeTensors::parse(bytes)?;
+    let st = FixtureSafeTensors::parse(bytes)?;
     let spec = parse_spec(
         st.metadata("ojas.spec")
             .ok_or_else(|| bad("missing __metadata__[\"ojas.spec\"]"))?,
@@ -441,7 +441,7 @@ pub(crate) fn f32_exact(meta: &Meta, key: &str) -> Result<f32, OjasError> {
 }
 
 pub fn tiny_forward() -> Result<ForwardFixture, OjasError> {
-    let st = SafeTensors::parse(FORWARD)?;
+    let st = FixtureSafeTensors::parse(FORWARD)?;
     let provenance = Provenance::of(&st)?;
     let meta = &provenance.meta;
     if provenance.kind()? != "forward" {
@@ -514,7 +514,7 @@ pub fn tiny_grads(at: GradsAt) -> Result<GradsFixture, OjasError> {
         GradsAt::Init => GRADS_INIT,
         GradsAt::Step5 => GRADS_STEP5,
     };
-    let st = SafeTensors::parse(bytes)?;
+    let st = FixtureSafeTensors::parse(bytes)?;
     let provenance = Provenance::of(&st)?;
     let meta = &provenance.meta;
     if provenance.kind()? != "grads" {
@@ -667,7 +667,7 @@ pub fn tiny_trace(ns5: Ns5) -> Result<TraceFixture, OjasError> {
         Ns5::F32 => (TRACE_F32, "f32"),
         Ns5::Bf16 => (TRACE_BF16, "bf16"),
     };
-    let st = SafeTensors::parse(bytes)?;
+    let st = FixtureSafeTensors::parse(bytes)?;
     let provenance = Provenance::of(&st)?;
     let meta = &provenance.meta;
     if provenance.kind()? != "trace" || meta.str("ns5")? != tag {
@@ -732,7 +732,7 @@ pub struct MuonStepCase {
 /// The cases of `fixtures/tiny/muon_step_bf16.safetensors`, in file order.
 /// Refuses a file whose kind, NS5 tag, names or shapes disagree.
 pub fn muon_step_bf16() -> Result<Vec<MuonStepCase>, OjasError> {
-    let st = SafeTensors::parse(MUON_STEP_BF16)?;
+    let st = FixtureSafeTensors::parse(MUON_STEP_BF16)?;
     let provenance = Provenance::of(&st)?;
     let meta = &provenance.meta;
     if provenance.kind()? != "muon_step" || meta.str("ns5")? != "bf16" {

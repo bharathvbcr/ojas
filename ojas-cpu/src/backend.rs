@@ -1,30 +1,33 @@
 use std::sync::Arc;
 
-use ojas_core::{
+use ojas_core::backend_contract::clip_scale;
+use ojas_core::shapes::{
     broadcast_add_backward_dims, broadcast_add_forward_dims, broadcast_mul_backward_dims,
-    broadcast_mul_forward_dims, broadcast_shapes, channel_layer_norm_backward_dims,
-    channel_layer_norm_forward_dims, concat_dims, fill_dims, gelu_erf_backward_dims,
-    gelu_erf_forward_dims, gelu_tanh_backward_dims, gelu_tanh_forward_dims,
-    group_norm_forward_dims, l2_normalize_backward_dims, l2_normalize_forward_dims,
-    layer_norm_backward_dims, layer_norm_forward_dims, linear_backward_weight_dims,
-    linear_bias_backward_dims, linear_bias_forward_dims, reduce_mean_backward_dims,
-    reduce_mean_dims, reduce_sum_backward_dims, reduce_sum_dims, relu_backward_dims,
-    relu_forward_dims, scale_forward_dims, seq_mean_backward_dims, seq_mean_forward_dims,
-    slice_backward_dims, slice_dims, softmax_backward_dims, softmax_forward_dims,
-    tanh_backward_dims, tanh_forward_dims, AffineGrad, LinearDims,
+    broadcast_mul_forward_dims, channel_layer_norm_backward_dims, channel_layer_norm_forward_dims,
+    concat_dims, fill_dims, gelu_erf_backward_dims, gelu_erf_forward_dims, gelu_tanh_backward_dims,
+    gelu_tanh_forward_dims, group_norm_forward_dims, l2_normalize_backward_dims,
+    l2_normalize_forward_dims, layer_norm_backward_dims, layer_norm_forward_dims,
+    linear_backward_weight_dims, linear_bias_backward_dims, linear_bias_forward_dims,
+    reduce_mean_backward_dims, reduce_mean_dims, reduce_sum_backward_dims, reduce_sum_dims,
+    relu_backward_dims, relu_forward_dims, scale_forward_dims, seq_mean_backward_dims,
+    seq_mean_forward_dims, slice_backward_dims, slice_dims, softmax_backward_dims,
+    softmax_forward_dims, tanh_backward_dims, tanh_forward_dims, LinearDims,
 };
-use ojas_core::{
-    causal_conv1d_silu_backward_dims, causal_conv1d_silu_forward_dims, clip_scale,
+use ojas_core::shapes::{
+    causal_conv1d_silu_backward_dims, causal_conv1d_silu_forward_dims,
     gated_rms_norm_backward_dims, gated_rms_norm_forward_dims, gdn_log_decay_backward_dims,
     gdn_log_decay_forward_dims, rope_partial_backward_dims, rope_partial_forward_dims,
-    sigmoid_backward_dims, sigmoid_forward_dims, AdamWConfig, BackendCore, BackendFloat, BackendId,
-    BackendInt, BackendModule, Budget, DType, GatedRmsGrad, GdnDecayGrad, GdnForward, GdnGrad,
-    GdnInputs, MuonNs5Config, Numerics, OjasError, OptimizerKind, PerHeadGateGrad, Tensor,
-    ValueResidualGrad,
+    sigmoid_backward_dims, sigmoid_forward_dims,
+};
+use ojas_core::{broadcast_shapes, AffineGrad};
+use ojas_core::{
+    AdamWConfig, BackendCore, BackendFloat, BackendId, BackendInt, BackendModule, BackendOptim,
+    Budget, DType, GatedRmsGrad, GdnDecayGrad, GdnForward, GdnGrad, GdnInputs, MuonNs5Config,
+    Numerics, OjasError, OptimizerKind, PerHeadGateGrad, Tensor, ValueResidualGrad,
 };
 // Every op below runs its `ojas_core::shapes` validator before it checks
 // values, copies an input or charges the budget (docs/shape-contract.md).
-use ojas_core::{
+use ojas_core::shapes::{
     attention_backward_dims, attention_forward_dims, attention_forward_saving_dims,
     causal_sdpa_backward_dims, causal_sdpa_forward_dims, chunked_gdn_backward_dims,
     chunked_gdn_forward_dims, linear_backward_dims, linear_forward_dims, mul_backward_dims,
@@ -33,23 +36,24 @@ use ojas_core::{
     rms_norm_forward_dims, rms_qk_norm_backward_dims, rms_qk_norm_forward_dims,
     rms_qkv_norm_forward_dims, rope_half_split_backward_dims, rope_half_split_forward_dims,
     silu_backward_dims, silu_forward_dims, value_residual_blend_backward_dims,
-    value_residual_blend_forward_dims, AttentionDims, AttentionGrad, AttentionOpts, RmsDims,
+    value_residual_blend_forward_dims, AttentionDims, RmsDims,
 };
-use ojas_core::{
-    avg_pool2d_backward_dims, avg_pool2d_forward_dims, batch_norm_backward_dims,
-    batch_norm_forward_dims, BatchNormOut,
-};
-use ojas_core::{
+use ojas_core::shapes::{batch_norm_backward_dims, batch_norm_forward_dims};
+use ojas_core::spatial::{avg_pool2d_backward_dims, avg_pool2d_forward_dims};
+use ojas_core::spatial::{
     conv2d_backward_dims, conv2d_forward_dims, conv_transpose2d_backward_dims,
     conv_transpose2d_forward_dims, interpolate_bilinear_forward_dims, max_pool2d_backward_dims,
     max_pool2d_forward_dims, rope_interleaved_backward_dims, rope_interleaved_forward_dims,
-    Conv2dParams, ConvGrad, ConvTranspose2dParams,
 };
+use ojas_core::BatchNormOut;
+use ojas_core::{AttentionGrad, AttentionOpts};
+use ojas_core::{Conv2dParams, ConvGrad, ConvTranspose2dParams};
 
 // The cpu-sam lane's ops: GroupNorm and bilinear backward.
 use crate::encoder_ops::group_norm_backward;
 use crate::spatial::interpolate_bilinear_backward;
-use ojas_core::{group_norm_backward_dims, interpolate_bilinear_backward_dims};
+use ojas_core::shapes::group_norm_backward_dims;
+use ojas_core::spatial::interpolate_bilinear_backward_dims;
 
 use crate::attn::general::{self, Extras, Geom};
 use crate::attn::{causal_sdpa_backward, causal_sdpa_forward, Dims as SdpaKernelDims};
@@ -93,11 +97,12 @@ use crate::validate::{
     scanned_f32, trusted_finite_f32, u32_values, Wide,
 };
 use crate::vision_ops;
-use ojas_core::{
+use ojas_core::shapes::{
     adamw_step_dims, clip_grad_norm_dims, cross_entropy_mean_backward_dims,
     cross_entropy_mean_forward_dims, embedding_backward_dims, embedding_forward_dims,
-    muon_ns5_step_dims, MuonDims, Scratch,
+    muon_ns5_step_dims, MuonDims,
 };
+use ojas_core::Scratch;
 
 /// CPU backend. [`CpuBackend::new`] uses one thread.
 /// [`CpuBackend::with_threads`] gives the backend a persistent worker pool
@@ -385,7 +390,7 @@ impl CpuBackend {
         bias: &[f32],
         attn: &[f32],
         attn_tensor: &Tensor,
-        dims: ojas_core::GateDims,
+        dims: ojas_core::shapes::GateDims,
         out_shape: &[usize],
         keep_scales: bool,
     ) -> Result<(Tensor, Option<Tensor>), OjasError> {
@@ -458,7 +463,7 @@ impl CpuBackend {
         exec: Exec<'_>,
         ins: [&[f32]; 5],
         scales: Option<&[f32]>,
-        dims: ojas_core::GateDims,
+        dims: ojas_core::shapes::GateDims,
         input: &Tensor,
         weight: &Tensor,
         bias: &Tensor,
@@ -854,41 +859,6 @@ impl BackendFloat for CpuBackend {
         let dims = softmax_backward_dims(output, grad_output)?;
         let [y, gy] = f32_operands(OP, self.exec(), [output, grad_output])?;
         softmax_backward(OP, &self.budget, self.exec(), y, gy, dims, output.shape())
-    }
-
-    fn clip_grad_norm(&self, grads: &mut [Tensor], max_norm: f32) -> Result<f32, OjasError> {
-        const OP: &str = "clip_grad_norm";
-        clip_grad_norm_dims(grads)?;
-        // Layouts in argument order, then the norm, read in place. The norm
-        // pass is also the NaN scan (optim.rs `grad_norm`); a layout refusal
-        // of gradient `i` first scans gradients `0..i`, so an earlier NaN
-        // still outranks it, as checking each gradient in turn would.
-        let mut parts = Vec::with_capacity(grads.len());
-        for (i, grad) in grads.iter().enumerate() {
-            match f32_values(OP, grad) {
-                Ok(words) => parts.push(words),
-                Err(err) => {
-                    let refs: Vec<&Tensor> = grads[..i].iter().collect();
-                    check_f32s(OP, self.exec(), &refs)?;
-                    return Err(err);
-                }
-            }
-        }
-        let norm = grad_norm(OP, self.exec(), &parts)?;
-        drop(parts);
-        let scale = clip_scale(max_norm, norm)?;
-        if scale < 1.0 {
-            scale_in_place(self.exec(), grads, scale)?;
-        }
-        Ok(norm)
-    }
-
-    fn accumulate_grad(&self, acc: &mut Tensor, grad: &Tensor) -> Result<(), OjasError> {
-        crate::accum::accumulate_grad("accumulate_grad", &self.budget, self.exec(), acc, grad)
-    }
-
-    fn scale_grad(&self, grad: &mut Tensor, scale: f32) -> Result<(), OjasError> {
-        crate::accum::scale_grad("scale_grad", &self.budget, self.exec(), grad, scale)
     }
 
     fn gelu_tanh_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
@@ -2076,6 +2046,100 @@ impl BackendModule for CpuBackend {
         cross_entropy_grad(OP, exec, input, out, logits.shape())
     }
 
+    fn linear_cross_entropy_mean(
+        &self,
+        input: &Tensor,
+        weight: &Tensor,
+        targets: &Tensor,
+        ignore_index: Option<u32>,
+        chunk: ojas_core::CeChunk,
+        grads: ojas_core::CeGrads,
+    ) -> Result<ojas_core::LinearCe, OjasError> {
+        crate::fused_ce::linear_cross_entropy_mean(
+            &self.budget,
+            self.exec(),
+            input,
+            weight,
+            targets,
+            ignore_index,
+            chunk,
+            grads,
+        )
+    }
+
+    fn cached_attention_forward(
+        &self,
+        q: &Tensor,
+        k_cache: &Tensor,
+        v_cache: &Tensor,
+        kv_len: usize,
+        window: Option<usize>,
+    ) -> Result<Tensor, OjasError> {
+        const OP: &str = "cached_attention_forward";
+        crate::kv::cached_attention_forward(
+            OP,
+            &self.budget,
+            self.exec(),
+            [q, k_cache, v_cache],
+            kv_len,
+            window,
+        )
+    }
+
+    fn kv_cache_write(&self, cache: &mut Tensor, src: &Tensor, at: usize) -> Result<(), OjasError> {
+        crate::kv::kv_cache_write("kv_cache_write", cache, src, at)
+    }
+
+    /// The arithmetic lives in `ojas_core::quant` (one owner, shared with the host oracle). The
+    /// loop is elementwise with no reduction, so `Exact` and `Fast` and every thread count give
+    /// the same bits.
+    fn dequant_affine_bf16(
+        &self,
+        packed: &Tensor,
+        scales: &Tensor,
+        biases: &Tensor,
+        spec: ojas_core::AffineSpec,
+    ) -> Result<Tensor, OjasError> {
+        ojas_core::dequantize_affine_bf16_tensors(packed, scales, biases, spec, &self.budget)
+    }
+}
+
+impl BackendOptim for CpuBackend {
+    fn clip_grad_norm(&self, grads: &mut [Tensor], max_norm: f32) -> Result<f32, OjasError> {
+        const OP: &str = "clip_grad_norm";
+        clip_grad_norm_dims(grads)?;
+        // Layouts in argument order, then the norm, read in place. The norm
+        // pass is also the NaN scan (optim.rs `grad_norm`); a layout refusal
+        // of gradient `i` first scans gradients `0..i`, so an earlier NaN
+        // still outranks it, as checking each gradient in turn would.
+        let mut parts = Vec::with_capacity(grads.len());
+        for (i, grad) in grads.iter().enumerate() {
+            match f32_values(OP, grad) {
+                Ok(words) => parts.push(words),
+                Err(err) => {
+                    let refs: Vec<&Tensor> = grads[..i].iter().collect();
+                    check_f32s(OP, self.exec(), &refs)?;
+                    return Err(err);
+                }
+            }
+        }
+        let norm = grad_norm(OP, self.exec(), &parts)?;
+        drop(parts);
+        let scale = clip_scale(max_norm, norm)?;
+        if scale < 1.0 {
+            scale_in_place(self.exec(), grads, scale)?;
+        }
+        Ok(norm)
+    }
+
+    fn accumulate_grad(&self, acc: &mut Tensor, grad: &Tensor) -> Result<(), OjasError> {
+        crate::accum::accumulate_grad("accumulate_grad", &self.budget, self.exec(), acc, grad)
+    }
+
+    fn scale_grad(&self, grad: &mut Tensor, scale: f32) -> Result<(), OjasError> {
+        crate::accum::scale_grad("scale_grad", &self.budget, self.exec(), grad, scale)
+    }
+
     fn adamw_step(
         &self,
         param: &mut Tensor,
@@ -2134,62 +2198,5 @@ impl BackendModule for CpuBackend {
         }
         momentum.write_f32(&new_m)?;
         Ok(())
-    }
-
-    fn linear_cross_entropy_mean(
-        &self,
-        input: &Tensor,
-        weight: &Tensor,
-        targets: &Tensor,
-        ignore_index: Option<u32>,
-        chunk: ojas_core::CeChunk,
-        grads: ojas_core::CeGrads,
-    ) -> Result<ojas_core::LinearCe, OjasError> {
-        crate::fused_ce::linear_cross_entropy_mean(
-            &self.budget,
-            self.exec(),
-            input,
-            weight,
-            targets,
-            ignore_index,
-            chunk,
-            grads,
-        )
-    }
-
-    fn cached_attention_forward(
-        &self,
-        q: &Tensor,
-        k_cache: &Tensor,
-        v_cache: &Tensor,
-        kv_len: usize,
-        window: Option<usize>,
-    ) -> Result<Tensor, OjasError> {
-        const OP: &str = "cached_attention_forward";
-        crate::kv::cached_attention_forward(
-            OP,
-            &self.budget,
-            self.exec(),
-            [q, k_cache, v_cache],
-            kv_len,
-            window,
-        )
-    }
-
-    fn kv_cache_write(&self, cache: &mut Tensor, src: &Tensor, at: usize) -> Result<(), OjasError> {
-        crate::kv::kv_cache_write("kv_cache_write", cache, src, at)
-    }
-
-    /// The arithmetic lives in `ojas_core::quant` (one owner, shared with the host oracle). The
-    /// loop is elementwise with no reduction, so `Exact` and `Fast` and every thread count give
-    /// the same bits.
-    fn dequant_affine_bf16(
-        &self,
-        packed: &Tensor,
-        scales: &Tensor,
-        biases: &Tensor,
-        spec: ojas_core::AffineSpec,
-    ) -> Result<Tensor, OjasError> {
-        ojas_core::dequantize_affine_bf16_tensors(packed, scales, biases, spec, &self.budget)
     }
 }

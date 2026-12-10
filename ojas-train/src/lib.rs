@@ -19,3 +19,10 @@
 pub mod lappi;
 
 pub use ojas_io::sha256;
+
+/// Commonly used training loop and schedule types.
+pub mod prelude {
+    pub use crate::lappi::schedule::{Decay, DecayJson, LrSchedule, LrScheduleJson, ScheduleError};
+    pub use crate::lappi::step::{ParamSpec, SequenceJob, StepError, StepProvider};
+    pub use crate::lappi::trainer::{LappiTrainConfig, Progress, StepRecord, TrainResult};
+}

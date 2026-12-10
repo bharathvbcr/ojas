@@ -13,7 +13,7 @@ use ojas_train::lappi::mock::ToyProvider;
 use ojas_train::lappi::recipe::{
     self, BETA1, EPS, EntryHyper, LowerLayers, OptimizerRecipe, WEIGHT_DECAY,
 };
-use ojas_train::lappi::step::{AdamWHyper, ParamSpec, StepProvider, check_per_entry};
+use ojas_train::lappi::step::{AdamWConfig, ParamSpec, StepProvider, check_per_entry};
 
 const LR: f64 = 1e-2;
 const BETA2: f64 = 0.999;
@@ -66,12 +66,13 @@ fn a_four_dimensional_weight_runs_through_adamw_with_the_plain_row() {
     let decays: Vec<f64> = rows.iter().map(|r| r.weight_decay).collect();
     check_per_entry(entries.len(), &scales, &decays).expect("the row is a valid per-entry row");
 
-    let hyper = AdamWHyper {
+    let hyper = AdamWConfig {
         lr: LR,
         beta1: BETA1,
         beta2: BETA2,
         eps: EPS,
         grad_scale: 1.0,
+        weight_decay: 0.0,
     };
     provider
         .adamw_step(&hyper, 1, &scales, &decays)

@@ -40,9 +40,9 @@
 //! l2norm scale as a scalar and does not store it; the backward does. The
 //! states and checkpoints are head-major already.
 
-use ojas_core::{
-    exp_exact, sdpa_scale, Budget, GdnDims, OjasError, GDN_CHECKPOINT_TOKENS, GDN_L2NORM_EPS,
-};
+use ojas_core::backend_contract::{sdpa_scale, GDN_CHECKPOINT_TOKENS, GDN_L2NORM_EPS};
+use ojas_core::shapes::GdnDims;
+use ojas_core::{exp_exact, Budget, OjasError};
 
 use crate::attn::fill_parts;
 use crate::pool::Exec;

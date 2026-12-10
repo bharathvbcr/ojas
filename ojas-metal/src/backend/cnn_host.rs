@@ -37,11 +37,9 @@
 //! - Both backward passes of BatchNorm2d are deterministic: no atomics, every
 //!   sum on the fixed tree, every element written by one thread.
 
-use ojas_core::{
-    avg_pool2d_backward_dims, avg_pool2d_forward_dims, batch_norm_backward_dims,
-    batch_norm_forward_dims, AffineGrad, AvgPool2dDims, BatchNormDims, BatchNormOut, OjasError,
-    RunningStats, Tensor,
-};
+use ojas_core::shapes::{batch_norm_backward_dims, batch_norm_forward_dims, BatchNormDims};
+use ojas_core::spatial::{avg_pool2d_backward_dims, avg_pool2d_forward_dims, AvgPool2dDims};
+use ojas_core::{AffineGrad, BatchNormOut, OjasError, RunningStats, Tensor};
 
 use super::pool::geometry;
 use super::{product, u32_dim, MetalBackend, Res};

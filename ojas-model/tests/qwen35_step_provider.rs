@@ -45,7 +45,7 @@ use ojas_model::qwen35::adapters::{lora_a_name, lora_b_name, BaseIdentity};
 use ojas_model::qwen35::{hf_tensors, DeviceHooks, LoraInit, OpenConfig, TapeStepProvider};
 use ojas_model::{ActivationCheckpoint, DEFAULT_CE_CHUNK};
 use ojas_train::lappi::step::{
-    AdamWHyper, BankMode, CheckpointContext, RowTargets, SequenceJob, StepError, StepProvider,
+    AdamWConfig, BankMode, CheckpointContext, RowTargets, SequenceJob, StepError, StepProvider,
 };
 use qwen35_common::lora::*;
 use qwen35_common::*;
@@ -188,13 +188,14 @@ fn outside(_: &[u32], hidden: &[f32]) -> Result<Vec<f32>, StepError> {
     Ok(hidden.iter().map(|x| 0.01 * x).collect())
 }
 
-fn hyper(grad_scale: f64) -> AdamWHyper {
-    AdamWHyper {
+fn hyper(grad_scale: f64) -> AdamWConfig {
+    AdamWConfig {
         lr: 5e-3,
         beta1: 0.9,
         beta2: 0.999,
         eps: 1e-8,
         grad_scale,
+        weight_decay: 0.0,
     }
 }
 
@@ -790,6 +791,10 @@ impl BackendInt for DeviceLike {
 
 impl BackendModule for DeviceLike {
     ojas_core::with_backend_methods!(forward_backend_methods, { self, self.0, none, all_but_id, module});
+}
+
+impl ojas_core::BackendOptim for DeviceLike {
+    ojas_core::with_backend_methods!(forward_backend_methods, { self, self.0, none, all_but_id, optim});
 }
 
 fn device_like() -> DeviceLike {

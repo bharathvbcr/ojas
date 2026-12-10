@@ -85,6 +85,13 @@ impl BackendModule for Warp {
     }
 }
 
+impl ojas_core::BackendOptim for Warp {
+    ojas_core::with_backend_methods!(
+        forward_backend_methods,
+        { self, self.inner, none, keep_except_sabotage, optim}
+    );
+}
+
 fn warp(silu: SiluGrad, warp_weight: bool) -> Warp {
     Warp {
         inner: CpuBackend::new(Budget::new(1 << 20)),

@@ -13,7 +13,7 @@
 //! Row: `(beta1, g bits, m bits, Fast bits, Exact bits)`. beta1 below 0.5 is
 //! where the high-branch coefficient `1 - w` differs from `beta1`.
 
-use ojas_core::{AdamWConfig, BackendModule, Budget, Numerics, Tensor};
+use ojas_core::{AdamWConfig, BackendOptim, Budget, Numerics, Tensor};
 use ojas_cpu::CpuBackend;
 
 const ROWS: [(f64, u32, u32, u32, u32); 36] = [

@@ -161,7 +161,7 @@ Tensors are made against a `Budget`: an allocation over the cap returns an error
 Lifted from the CPU op tests, `ojas-cpu/tests/ops.rs:100-106`. The helper `wide()` there is `CpuBackend::new(Budget::new(1 << 20))` (`ojas-cpu/tests/ops.rs:14-16`); the helper `f32t` is `Tensor::from_f32(data, shape, cpu.budget())` (`ojas-cpu/tests/common/mod.rs:13-15`), inlined here. Imports follow `ojas-cpu/tests/ops.rs:4-9` and `ojas-cpu/tests/fill.rs:15-19`.
 
 ```rust
-use ojas_core::{BackendCore, BackendFloat, BackendModule, Budget, Tensor};
+use ojas_core::prelude::*;
 use ojas_cpu::CpuBackend;
 
 let cpu = CpuBackend::new(Budget::new(1 << 20));
@@ -184,11 +184,11 @@ The entry point is `ojas_model::Trainer`. `Trainer::new(backend, spec, &params, 
 Lifted from `ojas-model/tests/checkpoint.rs:9-39` and `:81-97`, trimmed to the part that needs no checkpoint. `token_bin` is a test helper (`ojas-model/tests/common/mod.rs:1216`) that writes a deterministic headerless token file and opens it:
 
 ```rust
-use ojas_core::{Budget, Numerics};
-use ojas_cpu::{CosineSchedule, CpuBackend, LrSchedule};
-use ojas_model::{init_params, ModelSpec, TrainConfig, Trainer};
+use ojas_core::prelude::*;
+use ojas_cpu::CpuBackend;
+use ojas_model::prelude::*;
 
-let schedule = LrSchedule::Cosine(CosineSchedule::new(2, 40).unwrap());
+let schedule = LrSchedule::cosine(2, 40).unwrap();
 let cfg = TrainConfig::nanolab(2, 32, 2, 1337, schedule);   // batch, seq, accum, data seed, schedule
 let params = init_params(&ModelSpec::tiny(), 7, &Budget::new(1 << 30)).unwrap();
 let backend = CpuBackend::new(Budget::new(1 << 30)).with_numerics(Numerics::Exact);

@@ -17,7 +17,7 @@ use crate::golden::{
     check_config_matches_spec, check_names_and_shapes, f32_exact, token_ids, HostTensor,
     Provenance, TensorSet, TokenBatch,
 };
-use crate::safetensors::{SafeTensors, StDtype};
+use crate::safetensors::{FixtureSafeTensors, StDtype};
 use crate::spec::{parse_spec, ModelSpec};
 
 const GQA: &[u8] = include_bytes!("../fixtures/variants/gqa.safetensors");
@@ -81,7 +81,7 @@ pub fn variant(variant: Variant) -> Result<VariantFixture, OjasError> {
 /// `logits`, names and shapes must be §2's for the spec, and a parameter has
 /// a gradient unless the file lists it in `no_grad`.
 pub fn load_variant(bytes: &[u8], want: Variant) -> Result<VariantFixture, OjasError> {
-    let st = SafeTensors::parse(bytes)?;
+    let st = FixtureSafeTensors::parse(bytes)?;
     let spec = parse_spec(
         st.metadata("ojas.spec")
             .ok_or_else(|| bad("missing __metadata__[\"ojas.spec\"]"))?,

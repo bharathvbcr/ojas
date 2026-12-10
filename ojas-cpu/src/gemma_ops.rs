@@ -12,9 +12,8 @@
 //! ([`fill_rows`]), so a value that overflows `f32` is
 //! [`ojas_core::OjasError::NonFinite`], not `inf`.
 
-use ojas_core::{
-    gelu_tanh_backward_exact, gelu_tanh_exact, Budget, OjasError, RmsDims, SeqMeanDims, Tensor,
-};
+use ojas_core::shapes::{RmsDims, SeqMeanDims};
+use ojas_core::{gelu_tanh_backward_exact, gelu_tanh_exact, Budget, OjasError, Tensor};
 
 use crate::pool::Exec;
 use crate::validate::{fill_rows, product, shape};
@@ -65,7 +64,7 @@ const MEAN_COLUMNS: usize = 16;
 
 /// The mean of the first `min(lens[b], T)` rows of every sequence `b` of
 /// `x` (`[B, T, D]`), `[B, D]`. A sequence with no rows is a row of zeros.
-/// `dims` comes from [`ojas_core::seq_mean_forward_dims`].
+/// `dims` comes from [`ojas_core::shapes::seq_mean_forward_dims`].
 pub(crate) fn seq_mean_forward(
     op: &'static str,
     budget: &Budget,
@@ -109,7 +108,7 @@ pub(crate) fn seq_mean_forward(
 /// charged output already holds at or past `n`. One output row per `(b, t)`,
 /// each reading one row of `grad`, so no task splits a sum and no two tasks
 /// write one element. `dims` comes from
-/// [`ojas_core::seq_mean_backward_dims`].
+/// [`ojas_core::shapes::seq_mean_backward_dims`].
 pub(crate) fn seq_mean_backward(
     op: &'static str,
     budget: &Budget,
@@ -149,7 +148,7 @@ pub(crate) fn seq_mean_backward(
 /// `x / max(||x||_2, eps)` of every row of `x` (`[rows, dim]`): the squared
 /// norm an ascending `f64` sum, its square root (correctly rounded) clamped
 /// from below by `eps`, and each quotient rounded once. `dims` comes from
-/// [`ojas_core::l2_normalize_forward_dims`].
+/// [`ojas_core::shapes::l2_normalize_forward_dims`].
 pub(crate) fn l2_normalize_forward(
     op: &'static str,
     budget: &Budget,
@@ -195,7 +194,7 @@ pub(crate) fn l2_normalize_forward(
 ///
 /// The dot product belongs to one row and ascends from index 0, so no task
 /// splits it and the bits do not depend on the thread count. `dims` comes
-/// from [`ojas_core::l2_normalize_backward_dims`].
+/// from [`ojas_core::shapes::l2_normalize_backward_dims`].
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn l2_normalize_backward(
     op: &'static str,

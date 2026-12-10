@@ -10,7 +10,7 @@ use crate::host::MemoryReport;
 use crate::system::{MemoryArchitecture, MemoryPressure, SystemProfile};
 use crate::tuning::CacheBudget;
 use crate::Device;
-use ojas_core::CPU_THREAD_CEILING;
+use ojas_core::backend_contract::CPU_THREAD_CEILING;
 
 /// What the caller will allow. The probe does not widen this.
 #[derive(Clone, Debug, PartialEq, Eq)]

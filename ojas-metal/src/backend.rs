@@ -76,7 +76,7 @@
 //! Faults are deferred (`docs/metal-deferred-faults.md`). Ops are recorded
 //! into tessl's command buffer and return without waiting. A NaN or infinity
 //! a kernel finds does not fail its op: the next [`ojas_core::BackendCore::sync`],
-//! [`ojas_core::BackendCore::download`] or [`ojas_core::BackendFloat::clip_grad_norm`] on this backend
+//! [`ojas_core::BackendCore::download`] or [`ojas_core::BackendOptim::clip_grad_norm`] on this backend
 //! returns [`OjasError::NonFinite`] naming the first faulting op in
 //! recording order, once. Everything the host can decide stays immediate:
 //! shape, dtype, placement, capacity, limits, token ids (checked against the
@@ -96,37 +96,45 @@ use std::any::Any;
 use std::fmt;
 use std::sync::{Arc, Weak};
 
-use ojas_core::{
+use ojas_core::backend_contract::{
+    attention_scale, clip_scale, refuse_unsupported_metal_gdn,
+    refuse_unsupported_metal_general_head_dim, refuse_unsupported_metal_head_dim,
+    METAL_MAX_GENERAL_HEAD_DIM,
+};
+use ojas_core::shapes::{
     accumulate_grad_dims, adamw_step_dims, argmax_rows_dims, attention_forward_dims,
-    attention_forward_saving_dims, attention_scale, broadcast_add_forward_dims,
-    broadcast_mul_forward_dims, cached_attention_dims, causal_conv1d_silu_backward_dims,
-    causal_conv1d_silu_forward_dims, causal_sdpa_backward_dims, causal_sdpa_forward_dims,
-    causal_sdpa_grad_shape, channel_layer_norm_forward_dims, chunked_gdn_backward_dims,
-    chunked_gdn_forward_dims, clip_grad_norm_dims, clip_scale, concat_dims, conv2d_forward_dims,
-    conv_transpose2d_forward_dims, cross_entropy_mean_backward_dims,
-    cross_entropy_mean_forward_dims, embedding_backward_dims, embedding_forward_dims, fill_dims,
-    gated_rms_norm_backward_dims, gated_rms_norm_forward_dims, gdn_log_decay_backward_dims,
-    gdn_log_decay_forward_dims, gelu_erf_forward_dims, group_norm_forward_dims,
-    interpolate_bilinear_forward_dims, kv_cache_write_dims, layer_norm_forward_dims,
-    linear_backward_dims, linear_backward_weight_dims, linear_bias_forward_dims, linear_ce_dims,
-    linear_forward_dims, mul_backward_dims, mul_forward_dims, muon_ns5_step_dims,
-    per_head_sigmoid_gate_backward_dims, per_head_sigmoid_gate_forward_dims, permute_dims,
-    refuse_unsupported_metal_gdn, refuse_unsupported_metal_general_head_dim,
-    refuse_unsupported_metal_head_dim, relu_forward_dims, residual_add_backward_dims,
-    residual_add_forward_dims, rms_norm_backward_dims, rms_norm_forward_dims,
-    rms_qk_norm_backward_dims, rms_qk_norm_forward_dims, rms_qkv_norm_forward_dims,
-    rope_half_split_backward_dims, rope_half_split_forward_dims, rope_interleaved_backward_dims,
-    rope_interleaved_forward_dims, rope_partial_backward_dims, rope_partial_forward_dims,
-    scale_forward_dims, sigmoid_backward_dims, sigmoid_forward_dims, silu_backward_dims,
-    silu_forward_dims, slice_dims, softmax_forward_dims, topk_rows_dims,
-    value_residual_blend_backward_dims, value_residual_blend_forward_dims, AdamWConfig,
-    AdamWScalars, AttentionDims, AttentionOpts, BackendCore, BackendFloat, BackendId, BackendInt,
-    BackendModule, BroadcastDims, Budget, BudgetTrimHandler, CeChunk, CeGrads, Conv1dDims,
-    Conv2dDims, Conv2dParams, ConvGrad, ConvTranspose2dDims, ConvTranspose2dParams, DType,
-    DeviceBuffer, GateDims, GatedRmsGrad, GdnDecayGrad, GdnDims, GdnForward, GdnGrad, GdnInputs,
-    InterleavedRopeDims, LinearCe, MuonNs5Config, Ns5Precision, Numerics, OjasError, OptimizerKind,
-    PartialRopeDims, PerHeadGateGrad, Reservation, RmsDims, RopeDims, RopeLayout, SdpaDims, Tensor,
-    ValueResidualGrad, MAX_PERMUTE_RANK, METAL_MAX_GENERAL_HEAD_DIM,
+    attention_forward_saving_dims, broadcast_add_forward_dims, broadcast_mul_forward_dims,
+    cached_attention_dims, causal_conv1d_silu_backward_dims, causal_conv1d_silu_forward_dims,
+    causal_sdpa_backward_dims, causal_sdpa_forward_dims, channel_layer_norm_forward_dims,
+    chunked_gdn_backward_dims, chunked_gdn_forward_dims, clip_grad_norm_dims, concat_dims,
+    cross_entropy_mean_backward_dims, cross_entropy_mean_forward_dims, embedding_backward_dims,
+    embedding_forward_dims, fill_dims, gated_rms_norm_backward_dims, gated_rms_norm_forward_dims,
+    gdn_log_decay_backward_dims, gdn_log_decay_forward_dims, gelu_erf_forward_dims,
+    group_norm_forward_dims, kv_cache_write_dims, layer_norm_forward_dims, linear_backward_dims,
+    linear_backward_weight_dims, linear_bias_forward_dims, linear_ce_dims, linear_forward_dims,
+    mul_backward_dims, mul_forward_dims, muon_ns5_step_dims, per_head_sigmoid_gate_backward_dims,
+    per_head_sigmoid_gate_forward_dims, permute_dims, relu_forward_dims,
+    residual_add_backward_dims, residual_add_forward_dims, rms_norm_backward_dims,
+    rms_norm_forward_dims, rms_qk_norm_backward_dims, rms_qk_norm_forward_dims,
+    rms_qkv_norm_forward_dims, rope_half_split_backward_dims, rope_half_split_forward_dims,
+    rope_partial_backward_dims, rope_partial_forward_dims, scale_forward_dims,
+    sigmoid_backward_dims, sigmoid_forward_dims, silu_backward_dims, silu_forward_dims, slice_dims,
+    softmax_forward_dims, topk_rows_dims, value_residual_blend_backward_dims,
+    value_residual_blend_forward_dims, AttentionDims, BroadcastDims, Conv1dDims, GateDims, GdnDims,
+    PartialRopeDims, RmsDims, RopeDims, SdpaDims,
+};
+use ojas_core::spatial::{
+    conv2d_forward_dims, conv_transpose2d_forward_dims, interpolate_bilinear_forward_dims,
+    rope_interleaved_backward_dims, rope_interleaved_forward_dims, Conv2dDims, ConvTranspose2dDims,
+    InterleavedRopeDims,
+};
+use ojas_core::{
+    causal_sdpa_grad_shape, AdamWConfig, AdamWScalars, AttentionOpts, BackendCore, BackendFloat,
+    BackendId, BackendInt, BackendModule, BackendOptim, Budget, BudgetTrimHandler, CeChunk,
+    CeGrads, Conv2dParams, ConvGrad, ConvTranspose2dParams, DType, DeviceBuffer, GatedRmsGrad,
+    GdnDecayGrad, GdnForward, GdnGrad, GdnInputs, LinearCe, MuonNs5Config, Ns5Precision, Numerics,
+    OjasError, OptimizerKind, PerHeadGateGrad, Reservation, RopeLayout, Tensor, ValueResidualGrad,
+    MAX_PERMUTE_RANK,
 };
 
 use crate::layout::{CONV1D_BWD_ROWS, CONV1D_WIDTHS, GATED_RMS_BWD_MAX_DIM, GATED_RMS_BWD_ROWS};
@@ -2151,7 +2159,7 @@ fn conv_geom(op: &'static str, d: &Conv2dDims) -> Res<ConvGeom> {
 /// sliding (D 256, 2 KV heads) and full (D 512, 1 KV head) layers; tessl
 /// compiles all four tiled (`embedgemma2.rs` `encoder_attn_tiled_entry`). They
 /// have no measurement here yet. 512 is above
-/// [`ojas_core::METAL_MAX_GENERAL_HEAD_DIM`], which every general attention
+/// [`ojas_core::backend_contract::METAL_MAX_GENERAL_HEAD_DIM`], which every general attention
 /// kernel here keeps (only the causal forward, `causal_sdpa_forward`, is
 /// built at 512): this route is the only one that runs a general 512 call, and
 /// a call that cannot take it is refused, never run on a narrower kernel:
@@ -2191,7 +2199,7 @@ const ENCODER_ATTN_MAX_PAD_RATIO: f64 = 2.25;
 /// the general kernel, which refuses what it cannot run. A budget that holds
 /// the output but not the routed path's scratch also runs the general kernel
 /// ([`MetalBackend::encoder_attn_forward`]) up to
-/// [`ojas_core::METAL_MAX_GENERAL_HEAD_DIM`].
+/// [`ojas_core::backend_contract::METAL_MAX_GENERAL_HEAD_DIM`].
 /// `attention_forward_saving` never routes: `encoder_attn` returns no
 /// log-sum-exp.
 fn routes_to_encoder_attn(dims: &AttentionDims, tensorops: bool) -> bool {
@@ -2723,7 +2731,7 @@ impl BackendCore for MetalBackend {
         source: Box<dyn ojas_core::HostSource>,
     ) -> Result<ojas_core::Sourced, OjasError> {
         const OP: &str = "MetalBackend::upload_from";
-        let n = ojas_core::source_dims(shape, dtype)?;
+        let n = ojas_core::shapes::source_dims(shape, dtype)?;
         let len = n.checked_mul(dtype.size()).ok_or_else(|| overflow(OP))?;
         let reservation = self.budget.try_reserve(len as u64)?;
         let nb = match self.link.call(Cmd::UploadFrom {
@@ -3274,108 +3282,6 @@ impl BackendFloat for MetalBackend {
         eps: f32,
     ) -> Result<Tensor, OjasError> {
         self.gemma_l2_normalize_backward(x, grad_output, eps)
-    }
-
-    fn clip_grad_norm(&self, grads: &mut [Tensor], max_norm: f32) -> Result<f32, OjasError> {
-        const OP: &str = "clip_grad_norm";
-        clip_grad_norm_dims(grads)?;
-        let args = grads
-            .iter()
-            .map(|g| self.f32(OP, g))
-            .collect::<Res<Vec<_>>>()?;
-        // tessl's sq_norm scratch, reserved before the worker builds the plan:
-        // a 10-word slot per gradient, the parts buffer (two words, sum and
-        // shift, per piece: `SqNormPlan::parts_words`, which the worker
-        // allocates by), and the six result words.
-        let pieces = args.iter().map(|a| norm_chunks(a.n)).sum::<usize>();
-        let _stats = self.reserve(OP, 10 * args.len() + 2 * pieces + SQ_OUT_WORDS)?;
-        let norm = match self.link.call(Cmd::ClipNorm {
-            grads: args.clone(),
-        })? {
-            Reply::Norm(n) => n,
-            other => return Err(metal_err(format!("{OP}: device returned {other:?}"))),
-        };
-        if !norm.is_finite() {
-            return Err(OjasError::NonFinite { op: OP });
-        }
-        let scale = clip_scale(max_norm, norm)?;
-        if scale < 1.0 {
-            for g in grads.iter_mut() {
-                self.unique(OP, g)?;
-            }
-            match self.link.call(Cmd::Scale {
-                op: OP,
-                grads: args,
-                scale,
-            })? {
-                Reply::Done => {}
-                other => return Err(metal_err(format!("{OP}: device returned {other:?}"))),
-            }
-        }
-        Ok(norm)
-    }
-
-    /// In place, with no new memory, when `acc` solely owns its buffer;
-    /// otherwise the sum goes to a new buffer that replaces `acc`, and the
-    /// other handles keep the old values. Either way the device decides
-    /// whether every input and sum is finite before it writes anything: a
-    /// non-finite one leaves `acc`'s values unchanged (a shared `acc` still
-    /// gets its new buffer, holding them) and is [`OjasError::NonFinite`] at
-    /// the next sync point.
-    fn accumulate_grad(&self, acc: &mut Tensor, grad: &Tensor) -> Result<(), OjasError> {
-        const OP: &str = "accumulate_grad";
-        accumulate_grad_dims(acc, grad)?;
-        let a = self.f32(OP, acc)?;
-        let g = self.f32(OP, grad)?;
-        if self.unique(OP, acc).is_ok() {
-            return match self.call(Cmd::Accumulate {
-                acc: a,
-                g,
-                in_place: true,
-            })? {
-                Reply::Done => Ok(()),
-                other => Err(metal_err(format!("{OP}: device returned {other:?}"))),
-            };
-        }
-        let sum = self.one(
-            OP,
-            acc.shape(),
-            0,
-            Cmd::Accumulate {
-                acc: a,
-                g,
-                in_place: false,
-            },
-        )?;
-        *acc = sum;
-        Ok(())
-    }
-
-    /// In place on the device when `grad` solely owns its buffer, so a
-    /// frozen buffer is refused ([`Self::freeze_checked`]); a shared `grad`
-    /// is replaced by the product, as the trait default does, and the buffer
-    /// it shared is not written.
-    fn scale_grad(&self, grad: &mut Tensor, scale: f32) -> Result<(), OjasError> {
-        const OP: &str = "scale_grad";
-        if !scale.is_finite() {
-            return Err(OjasError::NonFinite { op: OP });
-        }
-        let g = self.f32(OP, grad)?;
-        if self.unique(OP, grad).is_ok() {
-            return match self.link.call(Cmd::Scale {
-                op: OP,
-                grads: vec![g],
-                scale,
-            })? {
-                Reply::Done => Ok(()),
-                other => Err(metal_err(format!("{OP}: device returned {other:?}"))),
-            };
-        }
-        let host = Tensor::from_f32(&[scale], &[1], self.budget())?;
-        let scalar = self.upload(&host)?;
-        let full = ojas_core::broadcast_scalar(self, &scalar, grad.shape())?;
-        *grad = self.mul_forward(grad, &full)?;
-        Ok(())
     }
 }
 
@@ -4890,7 +4796,7 @@ impl BackendModule for MetalBackend {
     }
 
     /// Dequantised on the device by tessl's `dequant_affine_{q4,q8}_bf16`, into a new `Bf16`
-    /// `[rows, cols]` tensor. Order: [`ojas_core::dequant_affine_bf16_dims`] (shape first), then each
+    /// `[rows, cols]` tensor. Order: [`ojas_core::shapes::dequant_affine_bf16_dims`] (shape first), then each
     /// operand's placement, device, dtype and contiguity, then the offset refusal below, then the
     /// output is charged, then one device command. A non-finite result is not seen here: the
     /// kernel raises a fault word that the next sync point reports as
@@ -4909,7 +4815,7 @@ impl BackendModule for MetalBackend {
         spec: ojas_core::AffineSpec,
     ) -> Result<Tensor, OjasError> {
         const OP: &str = "dequant_affine_bf16";
-        let dims = ojas_core::dequant_affine_bf16_dims(packed, scales, biases, spec)?;
+        let dims = ojas_core::shapes::dequant_affine_bf16_dims(packed, scales, biases, spec)?;
         let operands = [
             ("packed", self.arg(OP, packed, DType::U32)?),
             ("scales", self.arg(OP, scales, DType::Bf16)?),
@@ -4956,99 +4862,6 @@ impl BackendModule for MetalBackend {
             ids: None,
         });
         Tensor::from_device_reserved(buf, &[dims.rows, dims.cols], DType::Bf16, reservation)
-    }
-
-    fn adamw_step(
-        &self,
-        param: &mut Tensor,
-        grad: &Tensor,
-        moment1: &mut Tensor,
-        moment2: &mut Tensor,
-        step: u64,
-        config: AdamWConfig,
-    ) -> Result<(), OjasError> {
-        const OP: &str = "adamw_step";
-        adamw_step_dims(param, grad, moment1, moment2)?;
-        let (p, g, m, v) = (
-            self.f32(OP, param)?,
-            self.f32(OP, grad)?,
-            self.f32(OP, moment1)?,
-            self.f32(OP, moment2)?,
-        );
-        // `ojas_adamw_*` reads the eight f32 words in `Qwen35AdamW` field order.
-        let w = AdamWScalars::new(config, step)?.f32_words(OP)?;
-        let scalars = [w[0], w[1], w[2], w[3], w[4], w[5], w[6], 1.0];
-        self.unique(OP, param)?;
-        self.unique(OP, moment1)?;
-        self.unique(OP, moment2)?;
-        // In place with no scratch: the device checks the whole step, then
-        // writes only if it is finite (see `ojas_adamw_check`).
-        match self.link.call(Cmd::AdamW {
-            p,
-            g,
-            m,
-            v,
-            scalars,
-        })? {
-            Reply::Done => Ok(()),
-            other => Err(metal_err(format!("{OP}: device returned {other:?}"))),
-        }
-    }
-
-    fn muon_ns5_step(
-        &self,
-        param: &mut Tensor,
-        grad: &Tensor,
-        momentum: &mut Tensor,
-        config: MuonNs5Config,
-    ) -> Result<(), OjasError> {
-        const OP: &str = "muon_ns5_step";
-        let dims = muon_ns5_step_dims(param, grad, momentum)?;
-        require_i32_elems(OP, "the parameter", dims.rows as u128 * dims.cols as u128)?;
-        let (p, g, m) = (
-            self.f32(OP, param)?,
-            self.f32(OP, grad)?,
-            self.f32(OP, momentum)?,
-        );
-        ojas_core::require_ns5(5)?;
-        if !config.lr.is_finite()
-            || !config.momentum.is_finite()
-            || !config.weight_decay.is_finite()
-        {
-            return Err(OjasError::NonFinite { op: OP });
-        }
-        if config.lr < 0.0 || config.momentum < 0.0 || config.weight_decay < 0.0 {
-            return Err(OjasError::OutOfRange {
-                op: OP,
-                detail: "muon lr, momentum and weight_decay must be >= 0".to_string(),
-            });
-        }
-        let (rows, cols) = (dims.rows, dims.cols);
-        let scale = (rows as f64 / cols as f64).max(1.0).sqrt();
-        let alpha = (-config.lr * scale) as f32;
-        let decay = if config.weight_decay == 0.0 {
-            1.0
-        } else {
-            (1.0 - config.lr * config.weight_decay) as f32
-        };
-        self.unique(OP, param)?;
-        self.unique(OP, momentum)?;
-        let _scratch = self.reserve(OP, muon_scratch_elems(OP, rows, cols)?)?;
-        match self.call(Cmd::Muon {
-            p,
-            g,
-            m,
-            rows,
-            cols,
-            momentum: config.momentum as f32,
-            nesterov: config.nesterov,
-            decay,
-            alpha,
-            bf16: config.ns5 == Ns5Precision::Bf16,
-        })? {
-            Reply::Done => Ok(()),
-            other => Err(metal_err(format!("{OP}: device returned {other:?}"))),
-        }
     }
 
     /// Max pooling on `ojas_max_pool2d_fwd` (`backend/pool.rs`): values
@@ -5183,6 +4996,203 @@ impl BackendModule for MetalBackend {
         params: ConvTranspose2dParams,
     ) -> Result<ConvGrad, OjasError> {
         self.conv_transpose2d_backward_routed(input, weight, bias, grad_output, params)
+    }
+}
+
+impl BackendOptim for MetalBackend {
+    fn clip_grad_norm(&self, grads: &mut [Tensor], max_norm: f32) -> Result<f32, OjasError> {
+        const OP: &str = "clip_grad_norm";
+        clip_grad_norm_dims(grads)?;
+        let args = grads
+            .iter()
+            .map(|g| self.f32(OP, g))
+            .collect::<Res<Vec<_>>>()?;
+        // tessl's sq_norm scratch, reserved before the worker builds the plan:
+        // a 10-word slot per gradient, the parts buffer (two words, sum and
+        // shift, per piece: `SqNormPlan::parts_words`, which the worker
+        // allocates by), and the six result words.
+        let pieces = args.iter().map(|a| norm_chunks(a.n)).sum::<usize>();
+        let _stats = self.reserve(OP, 10 * args.len() + 2 * pieces + SQ_OUT_WORDS)?;
+        let norm = match self.link.call(Cmd::ClipNorm {
+            grads: args.clone(),
+        })? {
+            Reply::Norm(n) => n,
+            other => return Err(metal_err(format!("{OP}: device returned {other:?}"))),
+        };
+        if !norm.is_finite() {
+            return Err(OjasError::NonFinite { op: OP });
+        }
+        let scale = clip_scale(max_norm, norm)?;
+        if scale < 1.0 {
+            for g in grads.iter_mut() {
+                self.unique(OP, g)?;
+            }
+            match self.link.call(Cmd::Scale {
+                op: OP,
+                grads: args,
+                scale,
+            })? {
+                Reply::Done => {}
+                other => return Err(metal_err(format!("{OP}: device returned {other:?}"))),
+            }
+        }
+        Ok(norm)
+    }
+
+    /// In place, with no new memory, when `acc` solely owns its buffer;
+    /// otherwise the sum goes to a new buffer that replaces `acc`, and the
+    /// other handles keep the old values. Either way the device decides
+    /// whether every input and sum is finite before it writes anything: a
+    /// non-finite one leaves `acc`'s values unchanged (a shared `acc` still
+    /// gets its new buffer, holding them) and is [`OjasError::NonFinite`] at
+    /// the next sync point.
+    fn accumulate_grad(&self, acc: &mut Tensor, grad: &Tensor) -> Result<(), OjasError> {
+        const OP: &str = "accumulate_grad";
+        accumulate_grad_dims(acc, grad)?;
+        let a = self.f32(OP, acc)?;
+        let g = self.f32(OP, grad)?;
+        if self.unique(OP, acc).is_ok() {
+            return match self.call(Cmd::Accumulate {
+                acc: a,
+                g,
+                in_place: true,
+            })? {
+                Reply::Done => Ok(()),
+                other => Err(metal_err(format!("{OP}: device returned {other:?}"))),
+            };
+        }
+        let sum = self.one(
+            OP,
+            acc.shape(),
+            0,
+            Cmd::Accumulate {
+                acc: a,
+                g,
+                in_place: false,
+            },
+        )?;
+        *acc = sum;
+        Ok(())
+    }
+
+    /// In place on the device when `grad` solely owns its buffer, so a
+    /// frozen buffer is refused ([`Self::freeze_checked`]); a shared `grad`
+    /// is replaced by the product, as the trait default does, and the buffer
+    /// it shared is not written.
+    fn scale_grad(&self, grad: &mut Tensor, scale: f32) -> Result<(), OjasError> {
+        const OP: &str = "scale_grad";
+        if !scale.is_finite() {
+            return Err(OjasError::NonFinite { op: OP });
+        }
+        let g = self.f32(OP, grad)?;
+        if self.unique(OP, grad).is_ok() {
+            return match self.link.call(Cmd::Scale {
+                op: OP,
+                grads: vec![g],
+                scale,
+            })? {
+                Reply::Done => Ok(()),
+                other => Err(metal_err(format!("{OP}: device returned {other:?}"))),
+            };
+        }
+        let host = Tensor::from_f32(&[scale], &[1], self.budget())?;
+        let scalar = self.upload(&host)?;
+        let full = ojas_core::backend_contract::broadcast_scalar(self, &scalar, grad.shape())?;
+        *grad = self.mul_forward(grad, &full)?;
+        Ok(())
+    }
+
+    fn adamw_step(
+        &self,
+        param: &mut Tensor,
+        grad: &Tensor,
+        moment1: &mut Tensor,
+        moment2: &mut Tensor,
+        step: u64,
+        config: AdamWConfig,
+    ) -> Result<(), OjasError> {
+        const OP: &str = "adamw_step";
+        adamw_step_dims(param, grad, moment1, moment2)?;
+        let (p, g, m, v) = (
+            self.f32(OP, param)?,
+            self.f32(OP, grad)?,
+            self.f32(OP, moment1)?,
+            self.f32(OP, moment2)?,
+        );
+        // `ojas_adamw_*` reads the eight f32 words in `Qwen35AdamW` field order.
+        let w = AdamWScalars::new(config, step)?.f32_words(OP)?;
+        let scalars = [w[0], w[1], w[2], w[3], w[4], w[5], w[6], 1.0];
+        self.unique(OP, param)?;
+        self.unique(OP, moment1)?;
+        self.unique(OP, moment2)?;
+        // In place with no scratch: the device checks the whole step, then
+        // writes only if it is finite (see `ojas_adamw_check`).
+        match self.link.call(Cmd::AdamW {
+            p,
+            g,
+            m,
+            v,
+            scalars,
+        })? {
+            Reply::Done => Ok(()),
+            other => Err(metal_err(format!("{OP}: device returned {other:?}"))),
+        }
+    }
+
+    fn muon_ns5_step(
+        &self,
+        param: &mut Tensor,
+        grad: &Tensor,
+        momentum: &mut Tensor,
+        config: MuonNs5Config,
+    ) -> Result<(), OjasError> {
+        const OP: &str = "muon_ns5_step";
+        let dims = muon_ns5_step_dims(param, grad, momentum)?;
+        require_i32_elems(OP, "the parameter", dims.rows as u128 * dims.cols as u128)?;
+        let (p, g, m) = (
+            self.f32(OP, param)?,
+            self.f32(OP, grad)?,
+            self.f32(OP, momentum)?,
+        );
+        ojas_core::backend_contract::require_ns5(5)?;
+        if !config.lr.is_finite()
+            || !config.momentum.is_finite()
+            || !config.weight_decay.is_finite()
+        {
+            return Err(OjasError::NonFinite { op: OP });
+        }
+        if config.lr < 0.0 || config.momentum < 0.0 || config.weight_decay < 0.0 {
+            return Err(OjasError::OutOfRange {
+                op: OP,
+                detail: "muon lr, momentum and weight_decay must be >= 0".to_string(),
+            });
+        }
+        let (rows, cols) = (dims.rows, dims.cols);
+        let scale = (rows as f64 / cols as f64).max(1.0).sqrt();
+        let alpha = (-config.lr * scale) as f32;
+        let decay = if config.weight_decay == 0.0 {
+            1.0
+        } else {
+            (1.0 - config.lr * config.weight_decay) as f32
+        };
+        self.unique(OP, param)?;
+        self.unique(OP, momentum)?;
+        let _scratch = self.reserve(OP, muon_scratch_elems(OP, rows, cols)?)?;
+        match self.call(Cmd::Muon {
+            p,
+            g,
+            m,
+            rows,
+            cols,
+            momentum: config.momentum as f32,
+            nesterov: config.nesterov,
+            decay,
+            alpha,
+            bf16: config.ns5 == Ns5Precision::Bf16,
+        })? {
+            Reply::Done => Ok(()),
+            other => Err(metal_err(format!("{OP}: device returned {other:?}"))),
+        }
     }
 }
 
@@ -5323,7 +5333,7 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
-    use ojas_core::METAL_GDN_KEY_DIM;
+    use ojas_core::backend_contract::METAL_GDN_KEY_DIM;
 
     use super::*;
 

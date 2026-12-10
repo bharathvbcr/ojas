@@ -23,7 +23,8 @@ mod common;
 
 use std::sync::OnceLock;
 
-use ojas_core::{
+use ojas_core::backend_contract::METAL_MAX_HEAD_DIM;
+use ojas_core::shapes::{
     accumulate_grad_dims, adamw_step_dims, cached_attention_dims, causal_sdpa_backward_dims,
     causal_sdpa_forward_dims, clip_grad_norm_dims, cross_entropy_mean_backward_dims,
     cross_entropy_mean_forward_dims, dequant_affine_bf16_dims, embedding_backward_dims,
@@ -34,8 +35,10 @@ use ojas_core::{
     rms_norm_forward_dims, rms_qk_norm_backward_dims, rms_qk_norm_forward_dims,
     rope_half_split_backward_dims, rope_half_split_forward_dims, silu_backward_dims,
     silu_forward_dims, value_residual_blend_backward_dims, value_residual_blend_forward_dims,
+};
+use ojas_core::{
     AdamWConfig, AffineSpec, BackendCore, BackendFloat, BackendModule, Budget, CeChunk, CeGrads,
-    DType, MuonNs5Config, OjasError, Tensor, METAL_MAX_HEAD_DIM,
+    DType, MuonNs5Config, OjasError, Tensor,
 };
 use ojas_metal::MetalBackend;
 
@@ -1036,7 +1039,7 @@ fn a_non_contiguous_view_in_a_malformed_call_reports_the_validator_error() {
     g.sync().unwrap();
 }
 
-/// D17: `ojas_core::permute_dims` refuses a zero axis, so an empty device
+/// D17: `ojas_core::shapes::permute_dims` refuses a zero axis, so an empty device
 /// view gets the validator's error before placement or dispatch.
 #[test]
 fn permute_refuses_an_empty_device_view() {

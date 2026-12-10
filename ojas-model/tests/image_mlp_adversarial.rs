@@ -19,7 +19,7 @@ use ojas_model::image_mlp::{
 };
 use ojas_train::lappi::run_control::ConsumedPrefix;
 use ojas_train::lappi::step::{
-    AdamWHyper, BankMode, CheckpointContext, RowTargets, SequenceJob, StepError, StepProvider,
+    AdamWConfig, BankMode, CheckpointContext, RowTargets, SequenceJob, StepError, StepProvider,
 };
 use ojas_train::lappi::trainer::{ConsumedBatch, Objective, TrainError};
 
@@ -136,13 +136,14 @@ fn state(p: &mut P) -> State {
     )
 }
 
-fn hyper() -> AdamWHyper {
-    AdamWHyper {
+fn hyper() -> AdamWConfig {
+    AdamWConfig {
         lr: LR,
         beta1: 0.9,
         beta2: 0.999,
         eps: 1e-8,
         grad_scale: 1.0,
+        weight_decay: 0.0,
     }
 }
 
@@ -204,7 +205,7 @@ fn advance(p: &mut P, n: usize) {
     }
 }
 
-type AdamCase = (&'static str, AdamWHyper, u64, Vec<f64>, Vec<f64>);
+type AdamCase = (&'static str, AdamWConfig, u64, Vec<f64>, Vec<f64>);
 
 fn rel_close(a: f64, b: f64, rel: f64) -> bool {
     (a - b).abs() <= rel * a.abs().max(b.abs())
@@ -593,7 +594,7 @@ fn enormous_scales_never_reach_the_parameters() {
     match p.grad_sq_norm() {
         Ok(n) => {
             assert!(n.is_finite() && n > 1e50, "{n}");
-            let clipped = AdamWHyper {
+            let clipped = AdamWConfig {
                 grad_scale: 1.0 / n.sqrt(),
                 ..hyper()
             };
@@ -688,7 +689,7 @@ fn bank_mode_sequences() {
 #[test]
 fn a_clipped_step_consumes_the_bank_and_leaves_no_scaled_gradient() {
     let (s, d) = per_entry();
-    let clipped = AdamWHyper {
+    let clipped = AdamWConfig {
         grad_scale: 0.5,
         ..hyper()
     };
@@ -757,64 +758,70 @@ fn adamw_refusals_move_nothing_and_keep_the_bank() {
         ("weight_decay inf", h, 2, s.clone(), vec![inf, 0.0]),
         (
             "lr NaN",
-            AdamWHyper { lr: nan, ..h },
+            AdamWConfig { lr: nan, ..h },
             2,
             s.clone(),
             d.clone(),
         ),
         (
             "lr inf",
-            AdamWHyper { lr: inf, ..h },
+            AdamWConfig { lr: inf, ..h },
             2,
             s.clone(),
             d.clone(),
         ),
-        ("lr 0", AdamWHyper { lr: 0.0, ..h }, 2, s.clone(), d.clone()),
+        (
+            "lr 0",
+            AdamWConfig { lr: 0.0, ..h },
+            2,
+            s.clone(),
+            d.clone(),
+        ),
         (
             "lr negative",
-            AdamWHyper { lr: -1e-3, ..h },
+            AdamWConfig { lr: -1e-3, ..h },
             2,
             s.clone(),
             d.clone(),
         ),
         (
             "beta1 1",
-            AdamWHyper { beta1: 1.0, ..h },
+            AdamWConfig { beta1: 1.0, ..h },
             2,
             s.clone(),
             d.clone(),
         ),
         (
             "beta1 NaN",
-            AdamWHyper { beta1: nan, ..h },
+            AdamWConfig { beta1: nan, ..h },
             2,
             s.clone(),
             d.clone(),
         ),
         (
             "beta2 negative",
-            AdamWHyper { beta2: -0.1, ..h },
+            AdamWConfig { beta2: -0.1, ..h },
             2,
             s.clone(),
             d.clone(),
         ),
         (
             "eps 0",
-            AdamWHyper { eps: 0.0, ..h },
+            AdamWConfig { eps: 0.0, ..h },
             2,
             s.clone(),
             d.clone(),
         ),
         (
             "eps NaN",
-            AdamWHyper { eps: nan, ..h },
+            AdamWConfig { eps: nan, ..h },
             2,
             s.clone(),
             d.clone(),
         ),
         (
             "grad_scale 0",
-            AdamWHyper {
+            AdamWConfig {
                 grad_scale: 0.0,
                 ..h
             },
@@ -824,7 +831,7 @@ fn adamw_refusals_move_nothing_and_keep_the_bank() {
         ),
         (
             "grad_scale NaN",
-            AdamWHyper {
+            AdamWConfig {
                 grad_scale: nan,
                 ..h
             },
@@ -834,7 +841,7 @@ fn adamw_refusals_move_nothing_and_keep_the_bank() {
         ),
         (
             "grad_scale inf",
-            AdamWHyper {
+            AdamWConfig {
                 grad_scale: inf,
                 ..h
             },
@@ -844,7 +851,7 @@ fn adamw_refusals_move_nothing_and_keep_the_bank() {
         ),
         (
             "grad_scale negative",
-            AdamWHyper {
+            AdamWConfig {
                 grad_scale: -1.0,
                 ..h
             },
@@ -879,7 +886,7 @@ fn an_overflowing_effective_lr_is_refused_before_any_update() {
     let p = &mut fresh();
     acc(p, &Job::ok(), BankMode::Overwrite).unwrap();
     let before = state(p);
-    let big = AdamWHyper {
+    let big = AdamWConfig {
         lr: 1e308,
         ..hyper()
     };
@@ -892,7 +899,7 @@ fn an_overflowing_effective_lr_is_refused_before_any_update() {
 /// A finite lr whose update overflows f32 must not write infinities into the parameters
 /// ("fail closed"): the validity checks look at the PRE-update state only
 /// (`check_entry`, `optim.rs:190-227`). Expected to fail: lr 1e300 is accepted by
-/// `AdamWHyper::validate` (finite, > 0) and `check_adamw`.
+/// `AdamWConfig::validate` (finite, > 0) and `check_adamw`.
 #[test]
 fn finding_a_huge_finite_lr_must_not_write_non_finite_parameters() {
     let p = &mut fresh();
@@ -900,7 +907,7 @@ fn finding_a_huge_finite_lr_must_not_write_non_finite_parameters() {
     let before = state(p);
     let (s, d) = per_entry();
     let r = p.adamw_step(
-        &AdamWHyper {
+        &AdamWConfig {
             lr: 1e300,
             ..hyper()
         },
@@ -1822,7 +1829,7 @@ fn a_non_finite_state_is_not_saved_as_a_checkpoint() {
     acc(&mut p, &Job::ok(), BankMode::Overwrite).unwrap();
     let (s, d) = per_entry();
     if p.adamw_step(
-        &AdamWHyper {
+        &AdamWConfig {
             lr: 1e300,
             ..hyper()
         },

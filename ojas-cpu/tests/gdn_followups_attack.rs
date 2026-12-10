@@ -5,9 +5,11 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
+use ojas_core::backend_contract::{
+    sdpa_scale, GDN_CHECKPOINT_TOKENS, GDN_L2NORM_EPS, RMS_NORM_EPS,
+};
 use ojas_core::{
-    exp_exact, sdpa_scale, BackendFloat, BackendModule, Budget, GdnInputs, Numerics, OjasError,
-    Tensor, GDN_CHECKPOINT_TOKENS, GDN_L2NORM_EPS, RMS_NORM_EPS,
+    exp_exact, BackendFloat, BackendModule, Budget, GdnInputs, Numerics, OjasError, Tensor,
 };
 use ojas_cpu::CpuBackend;
 

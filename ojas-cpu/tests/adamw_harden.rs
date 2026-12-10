@@ -10,7 +10,8 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::Duration;
 
-use ojas_core::{check_adamw, AdamWConfig, BackendModule, Budget, Numerics, OjasError, Tensor};
+use ojas_core::backend_contract::check_adamw;
+use ojas_core::{AdamWConfig, BackendOptim, Budget, Numerics, OjasError, Tensor};
 use ojas_cpu::CpuBackend;
 use ojas_test_support::refusal::refuses_and_leaves_live_unchanged;
 

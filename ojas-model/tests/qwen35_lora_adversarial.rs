@@ -62,6 +62,13 @@ impl BackendInt for Spy {
     );
 }
 
+impl ojas_core::BackendOptim for Spy {
+    ojas_core::with_backend_methods!(
+        forward_backend_methods,
+        { self, self.inner, none, all_but_linear_backward, optim}
+    );
+}
+
 impl BackendModule for Spy {
     ojas_core::with_backend_methods!(
         forward_backend_methods,

@@ -1,8 +1,11 @@
 //! Frozen ojas API.
 //!
-//! `Tensor`, [`OjasError`], [`Backend`], the dtype policy constants, and
+//! `Tensor`, [`OjasError`], [`Backend`], the capability traits, schedules, and
 //! the checkpoint v1 types live here. Numeric kernels do not. This crate
 //! depends only on the standard library.
+//!
+//! Shape validators live under [`shapes`] and [`spatial`]; backend-contract
+//! constants and helpers live under [`backend_contract`].
 //!
 //! [`Backend`]: backend::Backend
 
@@ -23,17 +26,41 @@ mod lend;
 mod limits;
 mod quant;
 mod rope;
-mod shapes;
+pub mod schedule;
+pub mod shapes;
 mod source;
-mod spatial;
-mod tanh_exact;
+pub mod spatial;
 // The step-provider contract a training loop drives (one definition, below every backend).
-// A public module rather than root re-exports: its names (`AdamWHyper`, `ParamSpec`,
-// `StepError`, ...) are generic enough to be read as `ojas_core::step::...`.
+// A public module rather than root re-exports: its names (`ParamSpec`, `StepError`, ...)
+// are generic enough to be read as `ojas_core::step::...`.
 // A plain comment, not `///`: an outer doc on the declaration is merged with step.rs's `//!`
 // docs and rustdoc then resolves their intra-doc links from this scope, not the module's.
 pub mod step;
+mod tanh_exact;
 mod tensor;
+
+/// Backend-contract constants and helper functions used by backend implementations.
+pub mod backend_contract {
+    pub use crate::backend::{
+        attention_scale, broadcast_scalar, check_adamw, clip_scale, next_step, pow_u64,
+        rank_logits, refuse_bf16_operands, refuse_bf16_table, refuse_unsupported_metal_gdn,
+        refuse_unsupported_metal_general_head_dim, refuse_unsupported_metal_head_dim, require_ns5,
+        sdpa_scale, ADAMW_BETA1, ADAMW_BETA2, ADAMW_EPS, CLIP_GRAD_NORM_EPS, GDN_CHECKPOINT_TOKENS,
+        GDN_L2NORM_EPS, METAL_GDN_KEY_DIM, METAL_GDN_VALUE_BLOCK, METAL_MAX_GENERAL_HEAD_DIM,
+        METAL_MAX_HEAD_DIM, MUON_NS5_A, MUON_NS5_B, MUON_NS5_C, MUON_NS_EPS, RMS_NORM_EPS,
+    };
+    pub use crate::limits::CPU_THREAD_CEILING;
+    pub use crate::shapes::{cached_attention_partial_elems, window_start};
+}
+
+/// Core types and capability traits commonly imported together.
+pub mod prelude {
+    pub use crate::{
+        AdamWConfig, Autocast, AutocastGuard, AutocastMode, Backend, BackendCore, BackendFloat,
+        BackendId, BackendInt, BackendModule, BackendOptim, Budget, DType, Decay, LrSchedule,
+        MuonNs5Config, Ns5Precision, Numerics, OjasError, ScheduleError, Tensor,
+    };
+}
 
 pub use autocast::{
     bf16_to_f32, f32_to_bf16, round_f32_to_bf16, Autocast, AutocastGuard, AutocastMode,
@@ -41,21 +68,13 @@ pub use autocast::{
 #[doc(hidden)]
 pub use autocast::{AutocastClass, SAM_AUTOCAST_POLICY};
 pub use backend::{
-    attention_scale, broadcast_scalar, check_adamw, clip_scale, next_step, pow_u64, rank_logits,
-    refuse_bf16_operands, refuse_bf16_table, refuse_unsupported_metal_gdn,
-    refuse_unsupported_metal_general_head_dim, refuse_unsupported_metal_head_dim, require_ns5,
-    sdpa_scale, AdamWConfig, AdamWScalars, AffineGrad, AttentionGrad, AttentionOpts, Backend,
-    BackendCore, BackendFloat, BackendId, BackendInt, BackendModule, CeChunk, CeGrads,
+    AdamWConfig, AdamWScalars, AffineGrad, AttentionGrad, AttentionOpts, Backend, BackendCore,
+    BackendFloat, BackendId, BackendInt, BackendModule, BackendOptim, CeChunk, CeGrads,
     GatedRmsGrad, GdnDecayGrad, GdnForward, GdnGrad, GdnInputs, GemmProvider, LinearCe,
     MuonNs5Config, Ns5Precision, Numerics, OptimizerKind, PerHeadGateGrad, ValueResidualGrad,
-    ADAMW_BETA1, ADAMW_BETA2, ADAMW_EPS, BACKEND_METHODS, CLIP_GRAD_NORM_EPS,
-    GDN_CHECKPOINT_TOKENS, GDN_L2NORM_EPS, METAL_GDN_KEY_DIM, METAL_GDN_VALUE_BLOCK,
-    METAL_MAX_GENERAL_HEAD_DIM, METAL_MAX_HEAD_DIM, MUON_NS5_A, MUON_NS5_B, MUON_NS5_C,
-    MUON_NS_EPS, RMS_NORM_EPS,
+    BACKEND_METHODS,
 };
-pub use batch_norm::{
-    batch_norm_backward_dims, batch_norm_forward_dims, BatchNormDims, BatchNormOut, RunningStats,
-};
+pub use batch_norm::{BatchNormOut, RunningStats};
 pub use budget::{Budget, BudgetTrimHandler, Reservation, Scratch};
 pub use checkpoint::{
     prefix_bytes, read_prefix, CheckpointPrefix, CheckpointV1, DataCursor, NamedBlob,
@@ -72,64 +91,29 @@ pub use hal::{
 pub use lend::{
     lend, lend_at, lend_by_download, lend_host_in_place, HostFold, HostSlice, LendRoute, Lent,
 };
-pub use limits::{
-    checked_product, shape_product, CPU_THREAD_CEILING, GIBIBYTE, KIBIBYTE, MEBIBYTE,
-};
+pub use limits::{checked_product, shape_product, GIBIBYTE, KIBIBYTE, MEBIBYTE};
 pub use quant::{
     dequantize_affine_bf16, dequantize_affine_bf16_tensors, quantize_affine, AffineBits,
     AffineGeometry, AffineQuantized, AffineSpec, PlacedAffine, AFFINE_GROUP_SIZE,
 };
 pub use rope::{mrope_tables, mrope_text_tables, MropeSection};
+pub use schedule::{
+    scaled_lr, CosineSchedule, Decay, LrSchedule, ScheduleError, WsdSchedule, COSINE_FLOOR_FRAC,
+    MAX_LOSS_POINTS, WSD_DECAY_FRAC,
+};
 pub use shapes::{
-    accumulate_grad_dims, adamw_step_dims, argmax_rows_dims, attention_backward_dims,
-    attention_forward_dims, attention_forward_saving_dims, broadcast_add_backward_dims,
-    broadcast_add_forward_dims, broadcast_mul_backward_dims, broadcast_mul_forward_dims,
-    broadcast_shapes, cached_attention_dims, causal_conv1d_silu_backward_dims,
-    causal_conv1d_silu_forward_dims, causal_sdpa_backward_dims, causal_sdpa_forward_dims,
-    causal_sdpa_grad_shape, channel_layer_norm_backward_dims, channel_layer_norm_forward_dims,
-    chunked_gdn_backward_dims, chunked_gdn_forward_dims, clip_grad_norm_dims, concat_dims,
-    cross_entropy_mean_backward_dims, cross_entropy_mean_forward_dims, dequant_affine_bf16_dims,
-    embedding_backward_dims, embedding_forward_dims, fill_dims, gated_rms_norm_backward_dims,
-    gated_rms_norm_forward_dims, gdn_log_decay_backward_dims, gdn_log_decay_forward_dims,
-    gelu_erf_backward_dims, gelu_erf_forward_dims, gelu_tanh_backward_dims, gelu_tanh_forward_dims,
-    group_norm_backward_dims, group_norm_forward_dims, inverse_permutation, kv_cache_write_dims,
-    l2_normalize_backward_dims, l2_normalize_forward_dims, layer_norm_backward_dims,
-    layer_norm_forward_dims, linear_backward_dims, linear_backward_weight_dims,
-    linear_bias_backward_dims, linear_bias_forward_dims, linear_ce_dims, linear_forward_dims,
-    mul_backward_dims, mul_forward_dims, muon_ns5_step_dims, per_head_sigmoid_gate_backward_dims,
-    per_head_sigmoid_gate_forward_dims, permute_dims, permute_output_shape,
-    reduce_mean_backward_dims, reduce_mean_dims, reduce_sum_backward_dims, reduce_sum_dims,
-    relu_backward_dims, relu_forward_dims, residual_add_backward_dims, residual_add_forward_dims,
-    rms_norm_backward_dims, rms_norm_forward_dims, rms_qk_norm_backward_dims,
-    rms_qk_norm_forward_dims, rms_qkv_norm_forward_dims, rope_half_split_backward_dims,
-    rope_half_split_forward_dims, rope_partial_backward_dims, rope_partial_forward_dims,
-    scale_forward_dims, scale_grad_dims, seq_mean_backward_dims, seq_mean_forward_dims,
-    sigmoid_backward_dims, sigmoid_forward_dims, silu_backward_dims, silu_forward_dims,
-    slice_backward_dims, slice_dims, softmax_backward_dims, softmax_forward_dims,
-    tanh_backward_dims, tanh_forward_dims, topk_rows_dims, value_residual_blend_backward_dims,
-    value_residual_blend_forward_dims, AffineDims, AttentionBias, AttentionDims, BroadcastDims,
-    CeDims, ChannelNormDims, ConcatDims, Conv1dDims, EmbeddingDims, GateDims, GdnDecayDims,
-    GdnDims, GroupNormDims, KvDims, LinearCeDims, LinearDims, MuonDims, PartialRopeDims,
-    ReduceDims, RmsDims, RopeDims, RopeLayout, SdpaDims, SeqMeanDims, SliceDims,
-    MAX_BROADCAST_RANK, MAX_PERMUTE_RANK,
+    broadcast_shapes, causal_sdpa_grad_shape, inverse_permutation, permute_output_shape,
+    AttentionBias, RopeLayout, MAX_BROADCAST_RANK, MAX_PERMUTE_RANK,
 };
 pub use source::{
-    fill_f32, fill_half, source_dims, upload_by_staging, upload_from, upload_from_in_place,
-    HostSink, HostSource, Sink, SourceRoute, Sourced,
+    fill_f32, fill_half, upload_by_staging, upload_from, upload_from_in_place, HostSink,
+    HostSource, Sink, SourceRoute, Sourced,
+};
+pub use spatial::{
+    axial_rope_2d_tables, pixel_shuffle, pixel_unshuffle, window_merge, window_partition,
+    Conv2dParams, ConvGrad, ConvTranspose2dParams,
 };
 pub use tanh_exact::{tanh_backward_exact, tanh_exact};
-// Launch-geometry rules the GPU backends share: the cached-attention window
-// origin and the split-decode scratch.
-pub use shapes::{cached_attention_partial_elems, window_start};
-pub use spatial::{
-    avg_pool2d_backward_dims, avg_pool2d_forward_dims, axial_rope_2d_tables, conv2d_backward_dims,
-    conv2d_forward_dims, conv_transpose2d_backward_dims, conv_transpose2d_forward_dims,
-    interpolate_bilinear_backward_dims, interpolate_bilinear_forward_dims,
-    max_pool2d_backward_dims, max_pool2d_forward_dims, pixel_shuffle, pixel_unshuffle,
-    rope_interleaved_backward_dims, rope_interleaved_forward_dims, window_merge, window_partition,
-    AvgPool2dDims, BilinearDims, Conv2dDims, Conv2dParams, ConvGrad, ConvTranspose2dDims,
-    ConvTranspose2dParams, InterleavedRopeDims, MaxPool2dDims,
-};
 pub use tensor::{
     f32_all_finite, DeviceBuffer, HostElement, Tensor, LE_READ_CHUNK_BYTES, READBACK_CHUNK_BYTES,
 };

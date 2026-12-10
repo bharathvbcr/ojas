@@ -11,7 +11,8 @@
 //! assignment (decay 0.1) would move it, and AdamW with a zero gradient leaves
 //! the bits.
 
-use ojas_core::{Budget, OjasError, Tensor, RMS_NORM_EPS};
+use ojas_core::backend_contract::RMS_NORM_EPS;
+use ojas_core::{Budget, OjasError, Tensor};
 use ojas_cpu::{
     clip_grads, mean_micrograds, optim_group, CosineSchedule, CpuBackend, GradAccumulator,
     HybridOptimizer, HybridParam, OptimGroup,

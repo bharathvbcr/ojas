@@ -1,6 +1,6 @@
 //! AdamW over a list of trainable tensors, all or nothing.
 //!
-//! [`ojas_core::BackendModule::adamw_step`] is one parameter: it checks its own step and
+//! [`ojas_core::BackendOptim::adamw_step`] is one parameter: it checks its own step and
 //! writes only if that step is finite. Called once per tensor, a
 //! non-finite step in tensor `k` leaves tensors `0..k` stepped and the rest
 //! not, and the moments of those first `k` have moved with them. That
@@ -14,7 +14,7 @@
 //! a host tensor also contiguous and finite), and that every gradient value
 //! is safe.
 //!
-//! **Pass 2** calls [`ojas_core::BackendModule::adamw_step`] on each entry in order, then
+//! **Pass 2** calls [`ojas_core::BackendOptim::adamw_step`] on each entry in order, then
 //! [`ojas_core::BackendCore::sync`] so a deferring backend's fault surfaces here.
 //!
 //! The passes are public separately: [`check_all`] is pass 1 and [`apply_all`]
@@ -58,9 +58,9 @@
 
 use std::fmt;
 
-use ojas_core::{
-    adamw_step_dims, check_adamw, AdamWConfig, Backend, Budget, DType, OjasError, Tensor,
-};
+use ojas_core::backend_contract::check_adamw;
+use ojas_core::shapes::adamw_step_dims;
+use ojas_core::{AdamWConfig, Backend, Budget, DType, OjasError, Tensor};
 
 /// The largest f32 whose square is a finite f32 (`2^64 - 2^40`, just under
 /// `sqrt(f32::MAX)`): the largest gradient magnitude pass 1 accepts.
@@ -163,7 +163,7 @@ impl fmt::Display for OptimError {
 impl std::error::Error for OptimError {}
 
 /// Step every entry once at `step` (the count before this update, as
-/// [`ojas_core::BackendModule::adamw_step`] takes it), or none. See the module docs for the
+/// [`ojas_core::BackendOptim::adamw_step`] takes it), or none. See the module docs for the
 /// two passes, the finiteness condition and its cost. `budget` is charged
 /// for one downloaded gradient at a time.
 pub fn adamw_all_or_nothing<B: Backend + ?Sized>(

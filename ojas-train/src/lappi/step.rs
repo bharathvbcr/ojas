@@ -7,6 +7,6 @@
 //! seven rules, in `ojas-core/src/step.rs`.
 
 pub use ojas_core::step::{
-    AdamWHyper, BankMode, CheckpointContext, HiddenGrad, ParamSpec, RowTargets, SequenceJob,
+    AdamWConfig, BankMode, CheckpointContext, HiddenGrad, ParamSpec, RowTargets, SequenceJob,
     StepError, StepProvider, StorageDtype, check_per_entry, refuse_lr_scale,
 };

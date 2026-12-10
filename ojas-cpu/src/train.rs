@@ -18,9 +18,8 @@
 
 use std::sync::Arc;
 
-use ojas_core::{
-    checked_product, clip_scale, next_step, AdamWConfig, MuonNs5Config, Numerics, OjasError,
-};
+use ojas_core::backend_contract::{clip_scale, next_step};
+use ojas_core::{checked_product, AdamWConfig, MuonNs5Config, Numerics, OjasError};
 
 use crate::optim::{adamw, muon_ns5, total_norm};
 use crate::pool::{Exec, Pool};

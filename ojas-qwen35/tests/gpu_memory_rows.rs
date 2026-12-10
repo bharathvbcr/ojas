@@ -23,7 +23,7 @@
 //!   and a bf16 table), rank 16 / alpha 16 adapters (f32, `A` random and `B`
 //!   zero) on the ten `LoraKind` linears of every layer, `forward_loss_lora`
 //!   (the fused tied head over every position), `backward`, and one
-//!   `ojas_core::BackendModule::adamw_step` per adapter tensor with both moments resident.
+//!   `ojas_core::BackendOptim::adamw_step` per adapter tensor with both moments resident.
 //!   `QWEN35_MEM_CKPT` is `on` (every layer a checkpointed segment, the
 //!   default) or `off`. One warmup step, then three timed steps: the row
 //!   carries the first step's wall, every step's wall, tokens/s as the mean
@@ -641,6 +641,7 @@ impl LoraTrainer {
                 beta2: 0.999,
                 eps: 1e-8,
                 weight_decay: 0.0,
+                grad_scale: 1.0,
             },
             checkpoint,
             steps: 0,
@@ -1187,12 +1188,13 @@ fn provider_step(
     m.sync()
         .map_err(|e| ("sync accumulate", format!("{e:?}")))?;
     let accumulate_ms = ms(started.elapsed());
-    let hyper = lstep::AdamWHyper {
+    let hyper = lstep::AdamWConfig {
         lr: LORA_LR,
         beta1: 0.9,
         beta2: 0.999,
         eps: 1e-8,
         grad_scale,
+        weight_decay: 0.0,
     };
     let next = p.step_count() + 1;
     let optimizer = Instant::now();
