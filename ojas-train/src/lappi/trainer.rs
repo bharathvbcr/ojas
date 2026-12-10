@@ -1684,7 +1684,7 @@ fn write_checkpoint<P: StepProvider, O: Objective>(
     fs::create_dir(&staging).map_err(|e| io(&staging, e))?;
     let provider_dir = staging.join("provider");
     fs::create_dir(&provider_dir).map_err(|e| io(&provider_dir, e))?;
-    let written = provider.save_state_with(
+    let written = provider.save_state_with_digests(
         &provider_dir,
         &CheckpointContext {
             optimizer_step: body.optimizer_step,
@@ -1695,7 +1695,7 @@ fn write_checkpoint<P: StepProvider, O: Objective>(
     )?;
     let mut provider_files = Vec::new();
     let mut provider_keys = BTreeSet::new();
-    for path in &written {
+    for (path, precomputed) in &written {
         let rel = path.strip_prefix(&provider_dir).map_err(|_| {
             TrainError::Refused(format!(
                 "{} was written outside the provider directory",
@@ -1708,7 +1708,20 @@ fn write_checkpoint<P: StepProvider, O: Objective>(
                 "the provider listed {key:?} twice"
             )));
         }
-        let digest = file_digest(path, MAX_PROVIDER_FILE_BYTES, "provider file cap")?;
+        let digest = match precomputed {
+            Some(d) => {
+                if d.len() != 64 || !d.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+                    return Err(TrainError::Refused(format!(
+                        "the provider returned a malformed sha256 digest for {key:?}"
+                    )));
+                }
+                // Still check that the path is a regular file (nofollow) within the cap,
+                // without re-reading its payload from disk.
+                let _ = open_capped(path, MAX_PROVIDER_FILE_BYTES, "provider file cap")?;
+                d.clone()
+            }
+            None => file_digest(path, MAX_PROVIDER_FILE_BYTES, "provider file cap")?,
+        };
         provider_files.push((key, Value::from(digest)));
     }
     // A checkpoint whose provider directory holds more or less than it lists could not be

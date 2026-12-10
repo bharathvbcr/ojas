@@ -364,6 +364,22 @@ pub trait StepProvider {
         self.save_state(dir)
     }
 
+    /// [`StepProvider::save_state_with`], returning each written file paired with an optional
+    /// precomputed lowercase-hex SHA-256 digest of its on-disk bytes. The loop calls this form
+    /// and skips re-reading any file whose digest is supplied; providers that do not compute
+    /// digests while writing keep the default.
+    fn save_state_with_digests(
+        &mut self,
+        dir: &Path,
+        context: &CheckpointContext,
+    ) -> Result<Vec<(PathBuf, Option<String>)>, StepError> {
+        Ok(self
+            .save_state_with(dir, context)?
+            .into_iter()
+            .map(|p| (p, None))
+            .collect())
+    }
+
     /// [`StepProvider::load_state`] with the loop's checkpoint context (the resumed
     /// checkpoint's). The loop calls this form.
     fn load_state_with(
