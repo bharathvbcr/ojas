@@ -32,7 +32,7 @@
 //! `mul_add` per value, the same on every platform.
 //! Off macOS those GEMMs use `ojas_simd::sgemm_tile`, which keeps the
 //! thread-count guarantee. Any positive head dimension is computed here; the
-//! Metal limits are `ojas_core::refuse_unsupported_metal_head_dim` (the causal forward) and `ojas_core::refuse_unsupported_metal_general_head_dim` (the backward, general and cached attention).
+//! Metal limits are `ojas_core::backend_contract::refuse_unsupported_metal_head_dim` (the causal forward) and `ojas_core::backend_contract::refuse_unsupported_metal_general_head_dim` (the backward, general and cached attention).
 //!
 //! Where Fast and Exact agree, as the tests assert it. "Bit-equal" means the
 //! test compares bits; a tolerance is `max |fast - ref| / max |ref|` per
@@ -105,3 +105,20 @@ pub use train::{
     clip_grads, mean_micrograds, optim_group, GradAccumulator, HybridOptimizer, HybridParam,
     OptimGroup, ADAM_HYBRID_WEIGHT_DECAY, MUON_MOMENTUM, MUON_WEIGHT_DECAY,
 };
+
+/// Commonly used CPU backend, schedule, and hybrid optimizer items.
+///
+/// ```
+/// use ojas_core::prelude::*;
+/// use ojas_cpu::prelude::*;
+///
+/// let cpu = CpuBackend::new(Budget::new(1 << 20));
+/// let schedule = LrSchedule::Cosine(CosineSchedule::new(2, 40).unwrap());
+/// assert!(schedule.multiplier(0).unwrap() > 0.0);
+/// assert!(cpu.budget().cap_bytes() > 0);
+/// ```
+pub mod prelude {
+    pub use crate::backend::CpuBackend;
+    pub use crate::schedule::{CosineSchedule, LrSchedule, WsdSchedule};
+    pub use crate::train::{GradAccumulator, HybridOptimizer, OptimGroup};
+}

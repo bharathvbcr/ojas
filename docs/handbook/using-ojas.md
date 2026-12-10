@@ -150,7 +150,7 @@ let mut resumed = Trainer::resume_from(exact(1 << 30), &dir.ckpt(), reopen(&tmp)
 
 **Gotchas.**
 
-- **Name collisions.** `ojas_model::TrainConfig` (`ojas-model/src/trainer.rs:111`) is the nanolab trainer's config. `ojas_train::lappi::trainer::TrainConfig` (`ojas-train/src/lappi/trainer.rs:553`) is a different struct used by the Qwen3.5 loop (section 5). Likewise `ojas_cpu::LrSchedule` (an enum, `ojas-cpu/src/schedule.rs:205`) is not `ojas_train::lappi::schedule::LrSchedule` (a struct, `ojas-train/src/lappi/schedule.rs:154`). `Trainer<B>` is a struct; `train(...)` is the free function of the other trainer.
+- **Distinct training and schedule types.** `ojas_model::TrainConfig` (`ojas-model/src/trainer.rs:111`) is the nanolab trainer's config, whereas `ojas_train::lappi::trainer::LappiTrainConfig` (`ojas-train/src/lappi/trainer.rs:553`, deprecated alias `TrainConfig`) is the Qwen3.5 loop's config (section 5). Likewise `ojas_cpu::LrSchedule` (an enum, `ojas-cpu/src/schedule.rs:205`) is distinct from `ojas_train::lappi::schedule::LappiLrSchedule` (a struct, `ojas-train/src/lappi/schedule.rs:154`, deprecated alias `LrSchedule`). `Trainer<B>` is a struct; `train(...)` is the free function of the other trainer.
 - `save` and `resume_from` are in `checkpoint.rs`, not `trainer.rs`. A checkpoint is three files: weights, optimizer moments and a v1 state file (`ojas-model/src/checkpoint.rs:1-8`).
 - Resume is strict: the saved config text (`TrainConfig::to_json`) must equal the caller's, `data_seed` must agree, and a different `tokenizer_hash` is refused; `git_sha` may differ (`ojas-model/src/checkpoint.rs:690-725`). Every check runs before the first tensor is read.
 - `Poisoned`: an optimizer or sync error leaves parameters partly updated; further steps and saves are refused until a resume (`ojas-model/src/trainer.rs:103-105` and the refusal at `:830`; module docs `:26-27`).
@@ -306,7 +306,7 @@ let st = SafeTensors::parse(&file).unwrap();
 - Headers are capped (`MAX_HEADER_BYTES` is 100,000,000, `ojas-io/src/safetensors.rs:26`), duplicate keys and overlapping spans are refused, and JSON has a depth limit (README "Safety Invariants").
 - Writers replace by rename, so a failed write leaves the previous file intact (`ojas-io/src/safetensors.rs:1218-1222`).
 - bf16 and f16 decode exactly and encode with round-to-nearest-even; a quiet NaN round-trips bit for bit (`ojas-io/tests/half_float.rs:1-7`).
-- `ojas-oracle` has its own, different `SafeTensors` type (`ojas-oracle/src/safetensors.rs:44`). Import from `ojas_io` unless you are writing a fixture loader.
+- `ojas-oracle` exports its fixture wrapper as `FixtureSafeTensors` (`ojas-oracle/src/safetensors.rs:47`, deprecated alias `SafeTensors`). Import `SafeTensors` from `ojas_io` unless you are writing a fixture loader.
 - Checkpoint v1 is the on-disk schema for weights, moments, cursor and RNG; its field layout is in [checkpoint-v1.md](../checkpoint-v1.md). The schema is shared with other repos; for what that means for a change, see [specifications.md](specifications.md) and [for-ai-agents.md](for-ai-agents.md) (I did not verify their wording).
 
 ## 9. The C ABI and the Go API

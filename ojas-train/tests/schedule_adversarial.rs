@@ -1,4 +1,4 @@
-//! Adversarial tests for `Decay` / `LrSchedule::with_decay` / `Decay::from_json` / the
+//! Adversarial tests for `Decay` / `LappiLrSchedule::with_decay` / `Decay::from_json` / the
 //! checkpoint's `"decay"` member (A1, ojas-7a lane L1). Public API only.
 //!
 //! Tests marked `#[ignore = "finding Fn: ..."]` assert the DESIRED behaviour and are expected to
@@ -14,10 +14,10 @@ use ojas_train::lappi::mock::ToyProvider;
 use ojas_train::lappi::pyjson::{CANONICAL, dumps};
 use ojas_train::lappi::recipe::OptimizerRecipe;
 use ojas_train::lappi::run_control::{ConsumedPrefix, MonotonicClock, WallClockCap};
-use ojas_train::lappi::schedule::{Decay, LrSchedule, MAX_LOSS_POINTS, ScheduleError};
+use ojas_train::lappi::schedule::{Decay, LappiLrSchedule, MAX_LOSS_POINTS, ScheduleError};
 use ojas_train::lappi::trainer::{
-    BatchCounts, CheckpointPolicy, ConsumedBatch, Hooks, HostParams, MicroBatchPlan, MicroLoss,
-    Objective, ResumeState, SequenceWork, TrainConfig, TrainError, train,
+    BatchCounts, CheckpointPolicy, ConsumedBatch, Hooks, HostParams, LappiTrainConfig,
+    MicroBatchPlan, MicroLoss, Objective, ResumeState, SequenceWork, TrainError, train,
 };
 
 // ---------------------------------------------------------------- helpers
@@ -331,7 +331,7 @@ fn constructor_never_panics_on_hostile_numbers() {
             for &t in &steps {
                 for &w in &steps {
                     for d in decays {
-                        let _ = LrSchedule::with_decay(p, t, w, m, d);
+                        let _ = LappiLrSchedule::with_decay(p, t, w, m, d);
                     }
                 }
             }
@@ -344,7 +344,7 @@ fn constructor_never_panics_on_hostile_numbers() {
 /// gamma <= 1.0`). every 0 refused, every u64::MAX accepted.
 #[test]
 fn step_validation_boundaries() {
-    let ok = |e, g| LrSchedule::with_decay(1.0, 10, 2, 0.0, step(e, g)).is_ok();
+    let ok = |e, g| LappiLrSchedule::with_decay(1.0, 10, 2, 0.0, step(e, g)).is_ok();
     assert!(ok(1, 5e-324));
     assert!(ok(1, f64::MIN_POSITIVE));
     assert!(ok(1, next_below_one()));
@@ -366,7 +366,7 @@ fn step_validation_boundaries() {
 fn boundary_schedules() {
     // total 1: the single step is step 0, at peak, for every kind (S:lr_at, warmup 0, progress 0).
     for d in all_kinds() {
-        let s = LrSchedule::with_decay(1.0, 1, 0, 0.0, d).unwrap();
+        let s = LappiLrSchedule::with_decay(1.0, 1, 0, 0.0, d).unwrap();
         assert_eq!(s.lr_at(0).unwrap(), 1.0, "{d:?}");
         assert_eq!(
             s.lr_at(1),
@@ -383,26 +383,26 @@ fn boundary_schedules() {
     // warmup = total - 1 (span 1): last warmup step is the peak ramp end, the one decay step is
     // x = 0 -> peak, for every kind.
     for d in all_kinds() {
-        let s = LrSchedule::with_decay(1.0, 8, 7, 0.0, d).unwrap();
+        let s = LappiLrSchedule::with_decay(1.0, 8, 7, 0.0, d).unwrap();
         assert_eq!(s.lr_at(6).unwrap(), 1.0, "{d:?} warmup end");
         assert_eq!(s.lr_at(7).unwrap(), 1.0, "{d:?} span 1");
         assert!(s.lr_at(8).is_err());
     }
     // every 1: gamma^k exactly, k = step - warmup.
-    let s = LrSchedule::with_decay(1.0, 10, 2, 0.0, step(1, 0.5)).unwrap();
+    let s = LappiLrSchedule::with_decay(1.0, 10, 2, 0.0, step(1, 0.5)).unwrap();
     for i in 0..8u64 {
         assert_eq!(s.lr_at(2 + i).unwrap(), 0.5f64.powi(i as i32), "k {i}");
     }
     // every > span and every = u64::MAX: never fires (S: integer division gives 0).
     for every in [9u64, 100, u64::MAX] {
-        let s = LrSchedule::with_decay(1.0, 10, 2, 0.0, step(every, 0.5)).unwrap();
+        let s = LappiLrSchedule::with_decay(1.0, 10, 2, 0.0, step(every, 0.5)).unwrap();
         for st in 2..10 {
             assert_eq!(s.lr_at(st).unwrap(), 1.0, "every {every} step {st}");
         }
     }
     // gamma tiny: the multiplier underflows to 0 and the rate lands exactly on min_lr, never below.
     for gamma in [5e-324, 1e-300] {
-        let s = LrSchedule::with_decay(1.0, 10, 2, 0.25, step(1, gamma)).unwrap();
+        let s = LappiLrSchedule::with_decay(1.0, 10, 2, 0.25, step(1, gamma)).unwrap();
         assert_eq!(s.lr_at(2).unwrap(), 1.0);
         for st in 4..10 {
             assert_eq!(s.lr_at(st).unwrap(), 0.25, "gamma {gamma} step {st}");
@@ -416,24 +416,24 @@ fn boundary_schedules() {
         step(1, 5e-324),
         step(3, 0.5),
     ] {
-        let s = LrSchedule::with_decay(1.0, 10, 0, 1.0, d).unwrap();
+        let s = LappiLrSchedule::with_decay(1.0, 10, 0, 1.0, d).unwrap();
         for st in 0..10 {
             assert_eq!(s.lr_at(st).unwrap(), 1.0, "{d:?} {st}");
         }
     }
     // Linear, min 0: the last step is peak/span, strictly above 0 (S:Linear = 1 - progress).
-    let s = LrSchedule::with_decay(1.0, 8, 0, 0.0, Decay::Linear).unwrap();
+    let s = LappiLrSchedule::with_decay(1.0, 8, 0, 0.0, Decay::Linear).unwrap();
     assert_eq!(s.lr_at(7).unwrap(), 0.125);
     assert!(s.lr_at(7).unwrap() > 0.0);
     // The longest admitted step schedule with the smallest interval and a denormal gamma.
-    let s = LrSchedule::with_decay(1.0, MAX_LOSS_POINTS, 0, 0.0, step(1, 5e-324)).unwrap();
+    let s = LappiLrSchedule::with_decay(1.0, MAX_LOSS_POINTS, 0, 0.0, step(1, 5e-324)).unwrap();
     assert_eq!(s.lr_at(MAX_LOSS_POINTS - 1).unwrap(), 0.0);
     assert_eq!(s.lr_at(0).unwrap(), 1.0);
 }
 
 // ------------------------------------------------------ cosine parity
 
-/// Expected: `LrSchedule::new` and `with_decay(.., Cosine)` are bit-identical, and the four-key
+/// Expected: `LappiLrSchedule::new` and `with_decay(.., Cosine)` are bit-identical, and the four-key
 /// JSON text is byte-identical to Python's (sorted keys, canonical separators) for awkward
 /// values (S:Decay::Cosine.to_json -> None; `to_json` pushes "decay" only on Some).
 #[test]
@@ -444,8 +444,8 @@ fn cosine_bits_and_four_key_json_are_unchanged() {
         (3e-4, 1000, 999, 3e-5),
         (1.0, 1, 0, 1.0),
     ] {
-        let a = LrSchedule::new(peak, total, warm, min).unwrap();
-        let b = LrSchedule::with_decay(peak, total, warm, min, Decay::Cosine).unwrap();
+        let a = LappiLrSchedule::new(peak, total, warm, min).unwrap();
+        let b = LappiLrSchedule::with_decay(peak, total, warm, min, Decay::Cosine).unwrap();
         assert_eq!(a, b);
         for st in 0..total {
             let want = if st < warm {
@@ -466,7 +466,7 @@ fn cosine_bits_and_four_key_json_are_unchanged() {
 
 // ------------------------------------------------------ monotonicity properties
 
-fn check_profile(s: &LrSchedule, label: &str) {
+fn check_profile(s: &LappiLrSchedule, label: &str) {
     let (peak, min) = (s.peak_lr(), s.min_lr());
     let (total, warm) = (s.total_steps(), s.warmup_steps());
     let mut prev: Option<f64> = None;
@@ -519,7 +519,7 @@ fn every_kind_is_monotone_and_bounded_over_a_grid() {
                     }
                 }
                 for d in decays {
-                    let s = LrSchedule::with_decay(1.0, total, warm, min, d).unwrap();
+                    let s = LappiLrSchedule::with_decay(1.0, total, warm, min, d).unwrap();
                     check_profile(&s, &format!("total {total} warm {warm} min {min} {d:?}"));
                     cases += 1;
                 }
@@ -549,7 +549,7 @@ fn step_decay_with_random_gammas_is_monotone() {
         let every = 1 + next() % 7;
         let total = 2 + next() % 120;
         let warm = next() % total.min(5);
-        let s = LrSchedule::with_decay(1.0, total, warm, 0.0, step(every, gamma)).unwrap();
+        let s = LappiLrSchedule::with_decay(1.0, total, warm, 0.0, step(every, gamma)).unwrap();
         check_profile(
             &s,
             &format!("gamma {gamma:e} every {every} total {total} warm {warm}"),
@@ -566,12 +566,12 @@ fn step_decay_with_random_gammas_is_monotone() {
 #[test]
 fn rate_at_the_peak_can_round_one_ulp_above_peak() {
     for d in [Decay::Cosine, Decay::Constant, Decay::Linear, step(1, 0.5)] {
-        let s = LrSchedule::with_decay(0.01, 4, 0, 0.001, d).unwrap();
+        let s = LappiLrSchedule::with_decay(0.01, 4, 0, 0.001, d).unwrap();
         assert_eq!(s.lr_at(0).unwrap(), 0.010000000000000002, "{d:?}");
         assert!(s.lr_at(0).unwrap() > s.peak_lr(), "{d:?}");
     }
     // The warmup's last step: peak * w / w is two roundings, so peak 0.9, warmup 13 exceeds it.
-    let s = LrSchedule::with_decay(0.9, 20, 13, 0.0, Decay::Constant).unwrap();
+    let s = LappiLrSchedule::with_decay(0.9, 20, 13, 0.0, Decay::Constant).unwrap();
     assert_eq!(s.lr_at(12).unwrap(), 0.9000000000000001);
 }
 
@@ -586,7 +586,7 @@ fn desired_rate_never_exceeds_peak_for_decimal_peaks() {
             }
             for warm in [0u64, 1, 13] {
                 for d in all_kinds() {
-                    let s = LrSchedule::with_decay(peak, 30, warm, min, d).unwrap();
+                    let s = LappiLrSchedule::with_decay(peak, 30, warm, min, d).unwrap();
                     for st in 0..30 {
                         let lr = s.lr_at(st).unwrap();
                         if lr > peak || lr < min {
@@ -608,7 +608,7 @@ fn desired_rate_never_exceeds_peak_for_decimal_peaks() {
 #[test]
 #[ignore = "out of scope: inherited from Lappi LRSchedule parity, filed on ft-b5e64557"]
 fn desired_rate_is_finite_for_a_huge_finite_peak() {
-    let s = LrSchedule::with_decay(f64::MAX, 4, 2, 0.0, Decay::Constant).unwrap();
+    let s = LappiLrSchedule::with_decay(f64::MAX, 4, 2, 0.0, Decay::Constant).unwrap();
     for st in 0..4 {
         assert!(s.lr_at(st).unwrap().is_finite(), "step {st}");
     }
@@ -643,7 +643,7 @@ fn every_decay_round_trips_through_text_bit_for_bit() {
         }
     }
     for d in decays {
-        let s = LrSchedule::with_decay(0.01, 20, 3, 0.001, d).unwrap();
+        let s = LappiLrSchedule::with_decay(0.01, 20, 3, 0.001, d).unwrap();
         let text = dumps(&s.to_json().unwrap(), CANONICAL).unwrap();
         let back = Decay::from_json(&parse(&text)).unwrap();
         match (d, back) {
@@ -673,7 +673,7 @@ fn every_decay_round_trips_through_text_bit_for_bit() {
 fn json_shape_of_each_kind() {
     let text = |d| {
         dumps(
-            &LrSchedule::with_decay(1.0, 10, 2, 0.0, d)
+            &LappiLrSchedule::with_decay(1.0, 10, 2, 0.0, d)
                 .unwrap()
                 .to_json()
                 .unwrap(),
@@ -767,8 +767,8 @@ fn scratch(tag: &str) -> PathBuf {
     root
 }
 
-fn cfg(schedule: LrSchedule, dir: PathBuf) -> TrainConfig {
-    TrainConfig {
+fn cfg(schedule: LappiLrSchedule, dir: PathBuf) -> LappiTrainConfig {
+    LappiTrainConfig {
         schedule,
         cap: WallClockCap::new(3600.0).unwrap(),
         grad_accum: 1,
@@ -787,7 +787,7 @@ fn cfg(schedule: LrSchedule, dir: PathBuf) -> TrainConfig {
 }
 
 /// Run 2 of the schedule's 4 steps and return the checkpoint directory.
-fn checkpoint_of(schedule: LrSchedule, dir: PathBuf) -> PathBuf {
+fn checkpoint_of(schedule: LappiLrSchedule, dir: PathBuf) -> PathBuf {
     let mut provider = ToyProvider::new(8, 4, 2, 42).unwrap();
     let result = train(
         &mut provider,
@@ -802,8 +802,8 @@ fn checkpoint_of(schedule: LrSchedule, dir: PathBuf) -> PathBuf {
     result.final_checkpoint.expect("a checkpoint")
 }
 
-fn base(decay: Decay) -> LrSchedule {
-    LrSchedule::with_decay(1e-2, 4, 1, 1e-3, decay).unwrap()
+fn base(decay: Decay) -> LappiLrSchedule {
+    LappiLrSchedule::with_decay(1e-2, 4, 1, 1e-3, decay).unwrap()
 }
 
 /// Expected: ResumeState::read returns a schedule == the written one for kinds and inexact
@@ -954,7 +954,7 @@ fn resume_accepts_the_extremes() {
 }
 
 /// Resume `ckpt` under `configured`; the batches after the checkpoint's position.
-fn resume_under(ckpt: &Path, configured: LrSchedule, out: PathBuf) -> Result<(), TrainError> {
+fn resume_under(ckpt: &Path, configured: LappiLrSchedule, out: PathBuf) -> Result<(), TrainError> {
     let state = ResumeState::read(ckpt)?;
     let mut provider = ToyProvider::new(8, 4, 2, 42).unwrap();
     train(

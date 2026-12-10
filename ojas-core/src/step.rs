@@ -229,6 +229,15 @@ impl SequenceJob<'_> {
 /// AdamW's scalars other than the per-entry vectors, as torch names them, plus the step's
 /// gradient scale (`clip_grad_norm_`'s coefficient, or 1). The scale is applied to the
 /// gradients [`StepProvider::adamw_step`] consumes, never to the bank (the module docs' item 5).
+///
+/// # `AdamWHyper` vs [`crate::AdamWConfig`]
+///
+/// `AdamWHyper` configures a whole-model [`StepProvider::adamw_step`] call: it carries
+/// `grad_scale` for global gradient clipping while per-parameter `weight_decays` are passed
+/// separately as a slice. By contrast, [`crate::AdamWConfig`] configures a single-tensor
+/// [`crate::BackendModule::adamw_step`] call: it carries `weight_decay` directly and expects
+/// gradients to already be scaled. Use [`AdamWHyper::to_adamw_config`] and
+/// [`AdamWHyper::from_adamw_config`] to convert between the two.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AdamWHyper {
     pub lr: f64,
@@ -255,6 +264,22 @@ impl AdamWHyper {
                 "AdamW hyperparameters out of range: {self:?}"
             )))
         }
+    }
+
+    /// Convert to a single-tensor [`crate::AdamWConfig`] with the given `weight_decay`.
+    ///
+    /// `self.grad_scale` is not carried on [`crate::AdamWConfig`] because
+    /// [`crate::BackendModule::adamw_step`] expects gradients to already be scaled.
+    pub const fn to_adamw_config(self, weight_decay: f64) -> crate::AdamWConfig {
+        crate::AdamWConfig::from_step_hyper(self, weight_decay)
+    }
+
+    /// Build from a single-tensor [`crate::AdamWConfig`] and a global `grad_scale`.
+    ///
+    /// `cfg.weight_decay` is not carried on `AdamWHyper` because
+    /// [`StepProvider::adamw_step`] takes per-parameter `weight_decays` separately.
+    pub const fn from_adamw_config(cfg: crate::AdamWConfig, grad_scale: f64) -> Self {
+        cfg.to_step_hyper(grad_scale)
     }
 }
 
@@ -499,5 +524,21 @@ mod tests {
             refuse_lr_scale(&[1.0, 0.1], "x"),
             Err(StepError::Unsupported(_))
         ));
+    }
+
+    #[test]
+    fn adamw_config_and_hyper_convert_bidirectionally() {
+        let cfg = crate::AdamWConfig::nanolab(3e-4, 0.01);
+        let hyper = cfg.to_step_hyper(0.5);
+        assert_eq!(hyper, AdamWHyper::from_adamw_config(cfg, 0.5));
+        assert_eq!(hyper.lr, cfg.lr);
+        assert_eq!(hyper.beta1, cfg.beta1);
+        assert_eq!(hyper.beta2, cfg.beta2);
+        assert_eq!(hyper.eps, cfg.eps);
+        assert_eq!(hyper.grad_scale, 0.5);
+
+        let back = hyper.to_adamw_config(0.01);
+        assert_eq!(back, crate::AdamWConfig::from_step_hyper(hyper, 0.01));
+        assert_eq!(back, cfg);
     }
 }

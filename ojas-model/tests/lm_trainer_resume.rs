@@ -18,11 +18,11 @@ use ojas_model::qwen35::{DeviceHooks, LoraInit, OpenConfig, TapeStepProvider};
 use ojas_model::{ActivationCheckpoint, DEFAULT_CE_CHUNK};
 use ojas_train::lappi::recipe::OptimizerRecipe;
 use ojas_train::lappi::run_control::{MonotonicClock, WallClockCap};
-use ojas_train::lappi::schedule::LrSchedule;
+use ojas_train::lappi::schedule::LappiLrSchedule;
 use ojas_train::lappi::step::StepProvider;
 use ojas_train::lappi::trainer::{
-    train, train_with_after_step, CheckpointPolicy, Hooks, ResumeState, TableRule, TrainConfig,
-    TrainError, TrainResult,
+    train, train_with_after_step, CheckpointPolicy, Hooks, LappiTrainConfig, ResumeState,
+    TableRule, TrainError, TrainResult,
 };
 use qwen35_common::lora::*;
 use qwen35_common::*;
@@ -85,9 +85,9 @@ fn open() -> P {
     .unwrap()
 }
 
-fn config_for(dir: &Path) -> TrainConfig {
-    TrainConfig {
-        schedule: LrSchedule::new(5e-3, STEPS, 2, 5e-4).unwrap(),
+fn config_for(dir: &Path) -> LappiTrainConfig {
+    LappiTrainConfig {
+        schedule: LappiLrSchedule::new(5e-3, STEPS, 2, 5e-4).unwrap(),
         cap: WallClockCap::new(3600.0).unwrap(),
         grad_accum: ACCUM,
         optimizer: OptimizerRecipe {
@@ -245,7 +245,7 @@ fn the_moments_survive_a_checkpoint_round_trip_through_the_provider() {
         &mut q,
         &mut NextToken::new(ACCUM).unwrap(),
         batches(STEPS * u64::from(ACCUM)),
-        &TrainConfig {
+        &LappiTrainConfig {
             checkpoint: None,
             ..cfg
         },
@@ -273,7 +273,7 @@ fn the_moments_survive_a_checkpoint_round_trip_through_the_provider() {
         batches(STEPS * u64::from(ACCUM))
             .into_iter()
             .take((CKPT_EVERY as usize + 1) * ACCUM as usize),
-        &TrainConfig {
+        &LappiTrainConfig {
             checkpoint: None,
             ..config_for(&t.0)
         },

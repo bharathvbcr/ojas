@@ -27,12 +27,12 @@ use ojas_train::lappi::mock::ToyProvider;
 use ojas_train::lappi::pyjson::{CANONICAL, dumps};
 use ojas_train::lappi::recipe::OptimizerRecipe;
 use ojas_train::lappi::run_control::{ConsumedPrefix, MonotonicClock, WallClockCap};
-use ojas_train::lappi::schedule::LrSchedule;
+use ojas_train::lappi::schedule::LappiLrSchedule;
 use ojas_train::lappi::step::ParamSpec;
 use ojas_train::lappi::trainer::{
-    BatchCounts, CheckpointPolicy, ConsumedBatch, EpochSource, Hooks, HostParams,
+    BatchCounts, CheckpointPolicy, ConsumedBatch, EpochSource, Hooks, HostParams, LappiTrainConfig,
     MAX_TRAINER_JSON_BYTES, MicroBatchPlan, MicroLoss, Objective, ResumeState, SequenceWork,
-    TrainConfig, TrainError, train, train_epochs,
+    TrainError, train, train_epochs,
 };
 
 // ---------------------------------------------------------------- the run that writes a checkpoint
@@ -151,9 +151,9 @@ fn scratch(tag: &str) -> PathBuf {
     root
 }
 
-fn cfg(dir: PathBuf) -> TrainConfig {
-    let schedule = LrSchedule::new(1e-2, 4, 1, 1e-3).unwrap();
-    TrainConfig {
+fn cfg(dir: PathBuf) -> LappiTrainConfig {
+    let schedule = LappiLrSchedule::new(1e-2, 4, 1, 1e-3).unwrap();
+    LappiTrainConfig {
         schedule,
         cap: WallClockCap::new(3600.0).unwrap(),
         grad_accum: 1,
@@ -649,9 +649,9 @@ fn a_checkpoint_resumed_from_elsewhere_is_never_removed() {
 
 /// `epochs` epochs of two batches each, one optimizer step per batch, a checkpoint every two
 /// steps: every epoch ends on a checkpoint.
-fn epochs_cfg(dir: PathBuf, epochs: u64) -> TrainConfig {
+fn epochs_cfg(dir: PathBuf, epochs: u64) -> LappiTrainConfig {
     let mut c = cfg(dir);
-    c.schedule = LrSchedule::new(1e-2, 2 * epochs, 1, 1e-3).unwrap();
+    c.schedule = LappiLrSchedule::new(1e-2, 2 * epochs, 1, 1e-3).unwrap();
     c.optimizer.lr = c.schedule.peak_lr();
     c.epochs = epochs;
     c

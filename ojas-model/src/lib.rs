@@ -55,3 +55,21 @@ pub use trainer::{
     MomentsRef, NonFinitePolicy, StepReport, TrainConfig, TrainState, Trainer, DEFAULT_CE_CHUNK,
     NANOLAB_ADAM_LR, NANOLAB_GRAD_CLIP, NANOLAB_MATRIX_LR,
 };
+
+/// Commonly used model, graph, and nanolab training items.
+///
+/// ```
+/// use ojas_model::prelude::*;
+///
+/// let spec = ModelSpec::tiny();
+/// assert!(spec.n_layer > 0);
+/// ```
+pub mod prelude {
+    pub use crate::block::ActivationCheckpoint;
+    pub use crate::graph::{Eval, Graph};
+    pub use crate::init::init_params;
+    pub use crate::load::load_model;
+    pub use crate::names::ModelParams;
+    pub use crate::spec::ModelSpec;
+    pub use crate::trainer::{NonFinitePolicy, StepReport, TrainConfig, Trainer};
+}

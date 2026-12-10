@@ -16,6 +16,20 @@ mod tiny;
 pub use tape::{Tape, Var};
 pub use tiny::{reduce_micrograds, TinyTrain, TokenBatch};
 
+/// Commonly used autograd and gradcheck items.
+///
+/// ```
+/// use ojas_autograd::prelude::*;
+///
+/// let grad = central_diff(&[2.0], 1e-4, |x| Ok(x[0] * x[0])).unwrap();
+/// gradients_match(&[4.0], &grad, 1e-4, 1e-4).unwrap();
+/// ```
+pub mod prelude {
+    pub use crate::tape::{Tape, Var};
+    pub use crate::tiny::{reduce_micrograds, TinyTrain, TokenBatch};
+    pub use crate::{central_diff, gradients_match};
+}
+
 use ojas_core::OjasError;
 
 /// Central difference of a scalar f64 function. `h` is the step on each coordinate.

@@ -531,10 +531,22 @@ impl AdamWScalars {
 /// 4. `w += -step_size * m / denom` with `step_size = lr / (1 - beta1^step)`.
 ///
 /// The step count is the post-increment value (`step + 1` before the update).
-/// Use [`next_step`]. Do not wrap. `eps` is [`ADAMW_EPS`] unless the caller
-/// passes another finite value. Weight decay on the nanolab Muon hybrid is 0
-/// for both AdamW groups; Muon carries decay 0.1.
-#[derive(Clone, Copy, Debug)]
+/// Use [`crate::backend_contract::next_step`]. Do not wrap. `eps` is
+/// [`crate::backend_contract::ADAMW_EPS`] unless the caller passes another
+/// finite value. Weight decay on the nanolab Muon hybrid is 0 for both AdamW
+/// groups; Muon carries decay 0.1.
+///
+/// # `AdamWConfig` vs [`crate::step::AdamWHyper`]
+///
+/// `AdamWConfig` configures a single-tensor [`BackendModule::adamw_step`] call:
+/// it carries `weight_decay` directly and expects the gradient tensor to
+/// already be clipped or scaled. By contrast, [`crate::step::AdamWHyper`]
+/// configures a whole-model [`crate::step::StepProvider::adamw_step`] call: it
+/// carries `grad_scale` (the global gradient-clipping coefficient) while
+/// per-parameter weight decays are passed separately as a slice. Use
+/// [`AdamWConfig::to_step_hyper`] and [`AdamWConfig::from_step_hyper`] to
+/// convert between the two.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct AdamWConfig {
     pub lr: f64,
     pub beta1: f64,
@@ -550,6 +562,36 @@ impl AdamWConfig {
             beta1: ADAMW_BETA1,
             beta2: ADAMW_BETA2,
             eps: ADAMW_EPS,
+            weight_decay,
+        }
+    }
+
+    /// Convert to [`crate::step::AdamWHyper`] for [`crate::step::StepProvider::adamw_step`],
+    /// supplying the global `grad_scale` (for example `1.0` or a clip coefficient).
+    ///
+    /// `self.weight_decay` is not carried on [`crate::step::AdamWHyper`] because
+    /// `StepProvider::adamw_step` takes a per-parameter `weight_decays` slice instead.
+    pub const fn to_step_hyper(self, grad_scale: f64) -> crate::step::AdamWHyper {
+        crate::step::AdamWHyper {
+            lr: self.lr,
+            beta1: self.beta1,
+            beta2: self.beta2,
+            eps: self.eps,
+            grad_scale,
+        }
+    }
+
+    /// Build a single-tensor `AdamWConfig` from a whole-model [`crate::step::AdamWHyper`],
+    /// supplying this parameter's `weight_decay`.
+    ///
+    /// `hyper.grad_scale` is not carried on `AdamWConfig` because
+    /// [`BackendModule::adamw_step`] expects gradients to already be scaled.
+    pub const fn from_step_hyper(hyper: crate::step::AdamWHyper, weight_decay: f64) -> Self {
+        Self {
+            lr: hyper.lr,
+            beta1: hyper.beta1,
+            beta2: hyper.beta2,
+            eps: hyper.eps,
             weight_decay,
         }
     }

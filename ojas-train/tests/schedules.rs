@@ -11,10 +11,10 @@ use ojas_train::lappi::mock::ToyProvider;
 use ojas_train::lappi::pyjson::{CANONICAL, dumps};
 use ojas_train::lappi::recipe::OptimizerRecipe;
 use ojas_train::lappi::run_control::{ConsumedPrefix, MonotonicClock, WallClockCap};
-use ojas_train::lappi::schedule::{Decay, LrSchedule, MAX_LOSS_POINTS, ScheduleError};
+use ojas_train::lappi::schedule::{Decay, LappiLrSchedule, MAX_LOSS_POINTS, ScheduleError};
 use ojas_train::lappi::trainer::{
-    BatchCounts, CheckpointPolicy, ConsumedBatch, Hooks, HostParams, MicroBatchPlan, MicroLoss,
-    Objective, ResumeState, SequenceWork, TrainConfig, TrainError, train,
+    BatchCounts, CheckpointPolicy, ConsumedBatch, Hooks, HostParams, LappiTrainConfig,
+    MicroBatchPlan, MicroLoss, Objective, ResumeState, SequenceWork, TrainError, train,
 };
 
 const STEP_4_HALF: Decay = Decay::Step {
@@ -26,8 +26,8 @@ fn kinds() -> [Decay; 4] {
     [Decay::Cosine, Decay::Constant, Decay::Linear, STEP_4_HALF]
 }
 
-fn sched(decay: Decay) -> LrSchedule {
-    LrSchedule::with_decay(1.0, 10, 2, 0.0, decay).unwrap()
+fn sched(decay: Decay) -> LappiLrSchedule {
+    LappiLrSchedule::with_decay(1.0, 10, 2, 0.0, decay).unwrap()
 }
 
 #[test]
@@ -37,7 +37,7 @@ fn step_zero_is_one_over_warmup_and_the_last_warmup_step_is_the_peak() {
         assert_eq!(s.lr_at(0).unwrap(), 0.5, "{d:?}: step 0 is 1/warmup");
         assert_eq!(s.lr_at(1).unwrap(), 1.0, "{d:?}: step warmup-1 is the peak");
     }
-    let s = LrSchedule::with_decay(1.0, 12, 4, 0.0, Decay::Linear).unwrap();
+    let s = LappiLrSchedule::with_decay(1.0, 12, 4, 0.0, Decay::Linear).unwrap();
     assert_eq!(s.lr_at(0).unwrap(), 0.25);
     assert_eq!(s.lr_at(3).unwrap(), 1.0);
 }
@@ -45,7 +45,7 @@ fn step_zero_is_one_over_warmup_and_the_last_warmup_step_is_the_peak() {
 #[test]
 fn step_zero_without_warmup_is_the_decay_at_zero_which_is_one() {
     for d in kinds() {
-        let s = LrSchedule::with_decay(1.0, 10, 0, 0.0, d).unwrap();
+        let s = LappiLrSchedule::with_decay(1.0, 10, 0, 0.0, d).unwrap();
         assert_eq!(s.lr_at(0).unwrap(), 1.0, "{d:?}");
     }
 }
@@ -77,9 +77,9 @@ fn step_decay_halves_every_interval_from_the_warmup_end() {
 
 #[test]
 fn the_floor_lifts_every_decay_the_same_way() {
-    let s = LrSchedule::with_decay(1.0, 10, 2, 0.25, STEP_4_HALF).unwrap();
+    let s = LappiLrSchedule::with_decay(1.0, 10, 2, 0.25, STEP_4_HALF).unwrap();
     assert_eq!(s.lr_at(9).unwrap(), 0.25 + 0.75 * 0.5);
-    let s = LrSchedule::with_decay(1.0, 10, 2, 0.25, Decay::Linear).unwrap();
+    let s = LappiLrSchedule::with_decay(1.0, 10, 2, 0.25, Decay::Linear).unwrap();
     assert_eq!(s.lr_at(9).unwrap(), 0.25 + 0.75 * 0.125);
 }
 
@@ -103,22 +103,23 @@ fn every_kind_refuses_the_step_at_total_and_beyond() {
 #[test]
 fn every_kind_keeps_the_validation_of_new() {
     for d in kinds() {
-        assert!(LrSchedule::with_decay(0.0, 10, 1, 0.0, d).is_err());
-        assert!(LrSchedule::with_decay(f64::NAN, 10, 1, 0.0, d).is_err());
-        assert!(LrSchedule::with_decay(1.0, 10, 1, -1.0, d).is_err());
+        assert!(LappiLrSchedule::with_decay(0.0, 10, 1, 0.0, d).is_err());
+        assert!(LappiLrSchedule::with_decay(f64::NAN, 10, 1, 0.0, d).is_err());
+        assert!(LappiLrSchedule::with_decay(1.0, 10, 1, -1.0, d).is_err());
         assert!(
-            LrSchedule::with_decay(1.0, 10, 1, 2.0, d).is_err(),
+            LappiLrSchedule::with_decay(1.0, 10, 1, 2.0, d).is_err(),
             "decays upwards"
         );
-        assert!(LrSchedule::with_decay(1.0, 0, 0, 0.0, d).is_err());
-        assert!(LrSchedule::with_decay(1.0, 10, 10, 0.0, d).is_err());
-        assert!(LrSchedule::with_decay(1.0, MAX_LOSS_POINTS + 1, 1, 0.0, d).is_err());
+        assert!(LappiLrSchedule::with_decay(1.0, 0, 0, 0.0, d).is_err());
+        assert!(LappiLrSchedule::with_decay(1.0, 10, 10, 0.0, d).is_err());
+        assert!(LappiLrSchedule::with_decay(1.0, MAX_LOSS_POINTS + 1, 1, 0.0, d).is_err());
     }
 }
 
 #[test]
 fn a_step_decay_refuses_a_zero_interval_and_a_gamma_outside_zero_to_one() {
-    let step = |every, gamma| LrSchedule::with_decay(1.0, 10, 2, 0.0, Decay::Step { every, gamma });
+    let step =
+        |every, gamma| LappiLrSchedule::with_decay(1.0, 10, 2, 0.0, Decay::Step { every, gamma });
     assert!(step(0, 0.5).is_err(), "every 0");
     assert!(step(4, 0.0).is_err(), "gamma 0");
     assert!(step(4, -0.5).is_err(), "negative gamma");
@@ -130,8 +131,8 @@ fn a_step_decay_refuses_a_zero_interval_and_a_gamma_outside_zero_to_one() {
 
 #[test]
 fn new_is_cosine_and_the_cosine_json_is_the_four_key_form() {
-    let a = LrSchedule::new(1.0, 10, 2, 0.0).unwrap();
-    let b = LrSchedule::with_decay(1.0, 10, 2, 0.0, Decay::Cosine).unwrap();
+    let a = LappiLrSchedule::new(1.0, 10, 2, 0.0).unwrap();
+    let b = LappiLrSchedule::with_decay(1.0, 10, 2, 0.0, Decay::Cosine).unwrap();
     assert_eq!(a, b);
     assert_eq!(a.decay(), Decay::Cosine);
     for step in 0..10 {
@@ -206,17 +207,17 @@ fn a_decay_that_is_unknown_or_ill_typed_is_refused() {
 fn edge_schedules() {
     // total 1, warmup 0: one step, at the peak.
     for d in kinds() {
-        let s = LrSchedule::with_decay(1.0, 1, 0, 0.0, d).unwrap();
+        let s = LappiLrSchedule::with_decay(1.0, 1, 0, 0.0, d).unwrap();
         assert_eq!(s.lr_at(0).unwrap(), 1.0, "{d:?}");
         assert!(s.lr_at(1).is_err());
     }
     // span 1: the single decay step is at x = 0.
     for d in kinds() {
-        let s = LrSchedule::with_decay(1.0, 10, 9, 0.0, d).unwrap();
+        let s = LappiLrSchedule::with_decay(1.0, 10, 9, 0.0, d).unwrap();
         assert_eq!(s.lr_at(9).unwrap(), 1.0, "{d:?}");
     }
     // An interval longer than the span never fires.
-    let s = LrSchedule::with_decay(
+    let s = LappiLrSchedule::with_decay(
         1.0,
         10,
         2,
@@ -241,7 +242,7 @@ fn edge_schedules() {
     }
     // min_lr == peak: flat after the warmup, whatever the decay.
     for d in kinds() {
-        let s = LrSchedule::with_decay(1.0, 10, 0, 1.0, d).unwrap();
+        let s = LappiLrSchedule::with_decay(1.0, 10, 0, 1.0, d).unwrap();
         for step in 0..10 {
             assert_eq!(s.lr_at(step).unwrap(), 1.0, "{d:?} step {step}");
         }
@@ -253,7 +254,7 @@ fn the_longest_admitted_step_schedule_evaluates() {
     // MAX_LOSS_POINTS keeps k far below i32::MAX for every schedule the constructor admits, so
     // the checked i32 conversion in lr_at is unreachable through the public API; the largest k
     // it does admit evaluates without panicking.
-    let s = LrSchedule::with_decay(
+    let s = LappiLrSchedule::with_decay(
         1.0,
         MAX_LOSS_POINTS,
         0,
@@ -338,8 +339,8 @@ fn a_checkpoint_records_and_reads_back_each_decay() {
         std::fs::remove_dir_all(&root).expect("clear scratch");
     }
     for (i, d) in kinds().into_iter().enumerate() {
-        let schedule = LrSchedule::with_decay(1e-2, 4, 1, 1e-3, d).unwrap();
-        let cfg = TrainConfig {
+        let schedule = LappiLrSchedule::with_decay(1e-2, 4, 1, 1e-3, d).unwrap();
+        let cfg = LappiTrainConfig {
             schedule,
             cap: WallClockCap::new(3600.0).unwrap(),
             grad_accum: 1,

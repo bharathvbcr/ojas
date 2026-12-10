@@ -11,14 +11,14 @@ use ojas_train::lappi::lm::{NextToken, WindowBatch};
 use ojas_train::lappi::mock::ToyProvider;
 use ojas_train::lappi::recipe::{self, BETA1, EPS, OptimizerRecipe, WEIGHT_DECAY};
 use ojas_train::lappi::run_control::{MonotonicClock, WallClockCap};
-use ojas_train::lappi::schedule::LrSchedule;
+use ojas_train::lappi::schedule::LappiLrSchedule;
 use ojas_train::lappi::step::{
     AdamWHyper, BankMode, CheckpointContext, ParamSpec, RowTargets, SequenceJob, StepError,
     StepProvider, StorageDtype,
 };
 use ojas_train::lappi::trainer::{
-    CheckpointPolicy, Hooks, ResumeState, TrainConfig, TrainError, TrainResult, parameters_digest,
-    train,
+    CheckpointPolicy, Hooks, LappiTrainConfig, ResumeState, TrainError, TrainResult,
+    parameters_digest, train,
 };
 
 const VOCAB: usize = 8;
@@ -49,9 +49,9 @@ fn with_frozen() -> ToyProvider {
         .expect("frozen entry")
 }
 
-fn config(steps: u64, checkpoint: Option<CheckpointPolicy>) -> TrainConfig {
-    TrainConfig {
-        schedule: LrSchedule::new(LR, steps, 1, LR / 10.0).expect("schedule"),
+fn config(steps: u64, checkpoint: Option<CheckpointPolicy>) -> LappiTrainConfig {
+    LappiTrainConfig {
+        schedule: LappiLrSchedule::new(LR, steps, 1, LR / 10.0).expect("schedule"),
         cap: WallClockCap::new(3600.0).expect("cap"),
         grad_accum: 1,
         optimizer: OptimizerRecipe {

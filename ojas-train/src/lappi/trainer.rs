@@ -45,7 +45,7 @@ use super::recipe::{self, OptimizerRecipe};
 use super::run_control::{
     Clock, ConsumedPrefix, LossLog, LossPoint, RunClock, RunControlError, WallClockCap, hex,
 };
-use super::schedule::{Decay, LrSchedule, ScheduleError};
+use super::schedule::{Decay, LappiLrSchedule, ScheduleError};
 use super::step::{
     AdamWHyper, BankMode, CheckpointContext, ParamSpec, RowTargets, SequenceJob, StepError,
     StepProvider,
@@ -550,8 +550,8 @@ pub struct CheckpointPolicy {
 
 /// Everything about a run that is recipe rather than data.
 #[derive(Debug, Clone, PartialEq)]
-pub struct TrainConfig {
-    pub schedule: LrSchedule,
+pub struct LappiTrainConfig {
+    pub schedule: LappiLrSchedule,
     pub cap: WallClockCap,
     pub grad_accum: u32,
     pub optimizer: OptimizerRecipe,
@@ -566,6 +566,12 @@ pub struct TrainConfig {
     pub checkpoint: Option<CheckpointPolicy>,
     pub eta: Option<EtaRule>,
 }
+
+/// Deprecated alias for [`LappiTrainConfig`].
+#[deprecated(
+    note = "renamed to `LappiTrainConfig` to avoid colliding with `ojas_model::TrainConfig`"
+)]
+pub type TrainConfig = LappiTrainConfig;
 
 /// One optimizer step, as it was taken.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -642,7 +648,7 @@ pub struct ResumeState {
     pub next_index: u64,
     pub optimizer_step: u64,
     pub seed: u64,
-    pub schedule: LrSchedule,
+    pub schedule: LappiLrSchedule,
     pub grad_accum: u32,
     pub loss_log: LossLog,
     pub steps: Vec<StepRecord>,
@@ -695,7 +701,7 @@ pub fn train<P, O, I>(
     provider: &mut P,
     objective: &mut O,
     batches: I,
-    cfg: &TrainConfig,
+    cfg: &LappiTrainConfig,
     clock: &dyn Clock,
     resume: Option<ResumeState>,
     hooks: &mut Hooks<'_>,
@@ -728,7 +734,7 @@ pub fn train_with_table<P, O, I>(
     provider: &mut P,
     objective: &mut O,
     batches: I,
-    cfg: &TrainConfig,
+    cfg: &LappiTrainConfig,
     rule: TableRule<'_>,
     clock: &dyn Clock,
     resume: Option<ResumeState>,
@@ -761,7 +767,7 @@ pub fn train_with_after_step<P, O, I>(
     provider: &mut P,
     objective: &mut O,
     batches: I,
-    cfg: &TrainConfig,
+    cfg: &LappiTrainConfig,
     rule: TableRule<'_>,
     clock: &dyn Clock,
     resume: Option<ResumeState>,
@@ -791,7 +797,7 @@ fn train_core<P, O, I>(
     provider: &mut P,
     objective: &mut O,
     batches: I,
-    cfg: &TrainConfig,
+    cfg: &LappiTrainConfig,
     rule: TableRule<'_>,
     clock: &dyn Clock,
     resume: Option<ResumeState>,
@@ -1409,7 +1415,7 @@ pub fn train_epochs<P, O, I, F>(
     provider: &mut P,
     objective: &mut O,
     source: F,
-    cfg: &TrainConfig,
+    cfg: &LappiTrainConfig,
     clock: &dyn Clock,
     resume: Option<ResumeState>,
     hooks: &mut Hooks<'_>,
@@ -1439,7 +1445,7 @@ pub fn train_epochs_with_table<P, O, I, F>(
     provider: &mut P,
     objective: &mut O,
     mut source: F,
-    cfg: &TrainConfig,
+    cfg: &LappiTrainConfig,
     rule: TableRule<'_>,
     clock: &dyn Clock,
     resume: Option<ResumeState>,
@@ -1604,7 +1610,7 @@ struct CheckpointBody<'a> {
     next_index: u64,
     optimizer_step: u64,
     seed: u64,
-    schedule: &'a LrSchedule,
+    schedule: &'a LappiLrSchedule,
     grad_accum: u32,
     loss_log: &'a LossLog,
     steps: &'a [StepRecord],
@@ -1940,7 +1946,7 @@ impl ResumeState {
             )));
         }
         let sched = field(&v, "schedule", p)?;
-        let schedule = LrSchedule::with_decay(
+        let schedule = LappiLrSchedule::with_decay(
             field(sched, "peak_lr", p)?
                 .as_f64()
                 .map_err(|_| TrainError::Refused("peak_lr".into()))?,

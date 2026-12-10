@@ -1,10 +1,10 @@
-//! `LrSchedule::lr_at` against `LRSchedule.lr_at`, bit for bit, on values
+//! `LappiLrSchedule::lr_at` against `LRSchedule.lr_at`, bit for bit, on values
 //! `tools/qd_train_oracle_trainer.py` dumped from Python on this host.
 
 mod common;
 
 use ojas_io::json::JsonValue;
-use ojas_train::lappi::schedule::LrSchedule;
+use ojas_train::lappi::schedule::LappiLrSchedule;
 
 #[test]
 fn every_dumped_rate_is_pythons_to_the_bit() {
@@ -21,7 +21,7 @@ fn every_dumped_rate_is_pythons_to_the_bit() {
         let floor = common::fhex(&case["min_lr"]);
         let total = case["total_steps"].as_u64().unwrap();
         let warmup = case["warmup_steps"].as_u64().unwrap();
-        let s = LrSchedule::new(peak, total, warmup, floor).unwrap();
+        let s = LappiLrSchedule::new(peak, total, warmup, floor).unwrap();
         let steps = case["steps"].as_array().unwrap();
         let want = common::fhex_list(&case["lr"]);
         assert_eq!(steps.len(), want.len());
@@ -41,14 +41,14 @@ fn every_dumped_rate_is_pythons_to_the_bit() {
 
 #[test]
 fn real_ft_matches_the_schedules_python_built_for_real_ft_run() {
-    // The oracle built these through real_ft_run._control's rule; LrSchedule::real_ft must
+    // The oracle built these through real_ft_run._control's rule; LappiLrSchedule::real_ft must
     // reproduce the same four fields from (lr, steps) alone.
     let o = common::trainer_oracle();
     let mut matched = 0;
     for case in o["schedule"].as_array().unwrap() {
         let peak = common::fhex(&case["peak_lr"]);
         let total = case["total_steps"].as_u64().unwrap();
-        let built = LrSchedule::real_ft(peak, total).unwrap();
+        let built = LappiLrSchedule::real_ft(peak, total).unwrap();
         if built.warmup_steps() == case["warmup_steps"].as_u64().unwrap()
             && built.min_lr().to_bits() == common::fhex(&case["min_lr"]).to_bits()
         {
@@ -58,7 +58,7 @@ fn real_ft_matches_the_schedules_python_built_for_real_ft_run() {
     assert_eq!(matched, 8, "the eight real_ft_run schedules in the fixture");
 }
 
-/// `--min-lr 0` (v5 `recipe.added[1]`): `LrSchedule::real_ft_with_floor(lr, steps, 0.0)` is
+/// `--min-lr 0` (v5 `recipe.added[1]`): `LappiLrSchedule::real_ft_with_floor(lr, steps, 0.0)` is
 /// `LRSchedule(lr, steps, max(1, steps // 20), 0.0)` bit for bit at every dumped step. Four
 /// fixture schedules follow that rule: the three the oracle dumps for it, (1e-5, 20),
 /// (1e-5, 200) and F's epoch length (1e-5, 9683), and the older direct (3e-4, 7, 1, 0.0),
@@ -80,7 +80,7 @@ fn real_ft_with_floor_reproduces_every_floor_zero_schedule_bit_for_bit() {
         }
         let peak = common::fhex(&case["peak_lr"]);
         let total = case["total_steps"].as_u64().unwrap();
-        let built = LrSchedule::real_ft_with_floor(peak, total, 0.0).unwrap();
+        let built = LappiLrSchedule::real_ft_with_floor(peak, total, 0.0).unwrap();
         if built.warmup_steps() != case["warmup_steps"].as_u64().unwrap() {
             continue;
         }
@@ -146,7 +146,7 @@ fn rung_d_schedule_is_the_recipes_formula_at_200_steps_bit_equal_at_every_step()
         return;
     }
     let o = common::trainer_oracle();
-    let s = LrSchedule::real_ft(1e-5, 200).unwrap();
+    let s = LappiLrSchedule::real_ft(1e-5, 200).unwrap();
     assert_eq!(s.warmup_steps(), 10);
     assert_eq!(s.min_lr().to_bits(), (1e-5f64 / 10.0).to_bits());
     assert_ne!(
@@ -169,7 +169,7 @@ fn rung_d_schedule_is_the_recipes_formula_at_200_steps_bit_equal_at_every_step()
     }
     assert!(s.lr_at(200).is_err(), "step 200 is past the schedule");
 
-    let literal = LrSchedule::new(1e-5, 200, 10, 1e-6).unwrap();
+    let literal = LappiLrSchedule::new(1e-5, 200, 10, 1e-6).unwrap();
     let (lsteps, lwant) = case(&o, 1e-5, 200, 1e-6);
     let mut differ = 0;
     for (step, w) in lsteps.iter().zip(&lwant) {

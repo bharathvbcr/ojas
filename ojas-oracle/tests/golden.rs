@@ -9,7 +9,7 @@ use ojas_oracle::golden::{
     Ns5, GOLDEN_SEED, LR_CASES, TORCH_VERSION,
 };
 use ojas_oracle::parity::{check_curve, TRACE_LOSS_ABS_TOL};
-use ojas_oracle::safetensors::SafeTensors;
+use ojas_oracle::safetensors::FixtureSafeTensors;
 use ojas_oracle::spec::{expected_params, parse_spec, tiny_spec, Init};
 use support::{build, f32_raw, Raw};
 
@@ -112,7 +112,7 @@ fn init_values_follow_the_section_2_table() {
 
 #[test]
 fn load_init_refuses_renamed_reshaped_and_untied_tensors() {
-    let st = SafeTensors::parse(INIT_BYTES).unwrap();
+    let st = FixtureSafeTensors::parse(INIT_BYTES).unwrap();
     let spec = st.metadata("ojas.spec").unwrap().to_string();
     let oracle = st.metadata("ojas.oracle").unwrap().to_string();
     let meta = [
@@ -156,7 +156,7 @@ fn load_init_refuses_renamed_reshaped_and_untied_tensors() {
     assert!(load_init(&no_spec).is_err());
 }
 
-fn init_tensor(st: &SafeTensors<'_>, name: &str) -> Vec<f32> {
+fn init_tensor(st: &FixtureSafeTensors<'_>, name: &str) -> Vec<f32> {
     st.f32s(name).unwrap()
 }
 

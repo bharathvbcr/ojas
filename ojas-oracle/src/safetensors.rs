@@ -40,14 +40,23 @@ pub struct StEntry {
 }
 
 /// A parsed fixture file borrowing its bytes.
+///
+/// This is the oracle fixture wrapper over [`ojas_io::SafeTensors`], enforcing
+/// [`MAX_HEADER_BYTES`] and `F32`/`I64`-only dtypes.
 #[derive(Debug)]
-pub struct SafeTensors<'a> {
+pub struct FixtureSafeTensors<'a> {
     inner: ojas_io::SafeTensors<'a>,
     /// In data order: by `data_offsets`, ties (zero-byte tensors) by name.
     entries: Vec<StEntry>,
 }
 
-impl<'a> SafeTensors<'a> {
+/// Deprecated alias for [`FixtureSafeTensors`].
+#[deprecated(
+    note = "renamed to `FixtureSafeTensors` to avoid colliding with `ojas_io::SafeTensors`"
+)]
+pub type SafeTensors<'a> = FixtureSafeTensors<'a>;
+
+impl<'a> FixtureSafeTensors<'a> {
     pub fn parse(bytes: &'a [u8]) -> Result<Self, OjasError> {
         let prefix: [u8; 8] = bytes
             .get(..8)

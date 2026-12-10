@@ -64,5 +64,27 @@ pub use safetensors::{
 
 pub use slab::{OwnedSlab, SlabEntry, SlabSink, TensorSink, MAX_SLAB_ALIGN};
 
+/// Commonly used safetensors and checkpoint IO items.
+///
+/// ```
+/// use ojas_io::prelude::*;
+///
+/// let bytes = encode_safetensors(
+///     &[TensorOut { name: "w", dtype: StDtype::F32, shape: &[1], data: &1.0f32.to_le_bytes() }],
+///     &[],
+/// )
+/// .unwrap();
+/// let st = SafeTensors::parse(&bytes).unwrap();
+/// assert_eq!(st.names().count(), 1);
+/// ```
+pub mod prelude {
+    pub use crate::checkpoint::{read_checkpoint, write_checkpoint};
+    pub use crate::error::IoError;
+    pub use crate::safetensors::{
+        encode_safetensors, write_safetensors, CheckpointView, SafeTensors, SafeTensorsWriter,
+        StDtype, TensorOut, TensorSource, TensorSpec,
+    };
+}
+
 #[doc(hidden)]
 pub use ojas_core::CheckpointV1;

@@ -26,11 +26,15 @@
 //! Not checked here, and still each backend's: placement, contiguity
 //! (non-contiguous metadata is legal; see [`Tensor`]), NaN and infinity,
 //! token-id and target ranges, optimizer and clip scalars
-//! ([`crate::check_adamw`], [`crate::clip_scale`]), and device limits such as
-//! [`crate::METAL_MAX_HEAD_DIM`], 32-bit index caps and workgroup limits.
+//! ([`crate::backend_contract::check_adamw`], [`crate::backend_contract::clip_scale`]),
+//! and device limits such as [`crate::backend_contract::METAL_MAX_HEAD_DIM`],
+//! 32-bit index caps and workgroup limits.
 
 use crate::autocast::round_f32_to_bf16;
-use crate::{AttentionOpts, CeChunk, DType, GdnInputs, OjasError, Tensor, GDN_CHECKPOINT_TOKENS};
+use crate::backend_contract::GDN_CHECKPOINT_TOKENS;
+use crate::{AttentionOpts, CeChunk, DType, GdnInputs, OjasError, Tensor};
+
+pub use crate::source::source_dims;
 
 const EMBEDDING_FORWARD: &str = "embedding_forward";
 const EMBEDDING_BACKWARD: &str = "embedding_backward";

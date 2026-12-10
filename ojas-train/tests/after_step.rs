@@ -5,10 +5,10 @@ use ojas_train::lappi::lm::{NextToken, WindowBatch};
 use ojas_train::lappi::mock::ToyProvider;
 use ojas_train::lappi::recipe::OptimizerRecipe;
 use ojas_train::lappi::run_control::{MonotonicClock, WallClockCap};
-use ojas_train::lappi::schedule::LrSchedule;
+use ojas_train::lappi::schedule::LappiLrSchedule;
 use ojas_train::lappi::step::StepProvider;
 use ojas_train::lappi::trainer::{
-    Hooks, TableRule, TrainConfig, TrainError, TrainResult, train, train_with_after_step,
+    Hooks, LappiTrainConfig, TableRule, TrainError, TrainResult, train, train_with_after_step,
 };
 
 const STEPS: u64 = 6;
@@ -17,9 +17,9 @@ fn provider() -> ToyProvider {
     ToyProvider::new(8, 4, 2, 42).expect("toy provider")
 }
 
-fn config() -> TrainConfig {
-    TrainConfig {
-        schedule: LrSchedule::new(1e-2, STEPS, 1, 1e-3).expect("schedule"),
+fn config() -> LappiTrainConfig {
+    LappiTrainConfig {
+        schedule: LappiLrSchedule::new(1e-2, STEPS, 1, 1e-3).expect("schedule"),
         cap: WallClockCap::new(3600.0).expect("cap"),
         grad_accum: 2,
         optimizer: OptimizerRecipe {

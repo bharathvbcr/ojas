@@ -45,5 +45,22 @@ pub use tokens::{
     FINEWEB_U32_VERSION, FINEWEB_VERSION,
 };
 
+/// Commonly used dataset, token-loader, sampler, and tokenizer items.
+///
+/// ```
+/// use ojas_data::prelude::*;
+///
+/// let mut rng = CounterRng::new(42);
+/// let _ = rng.next_u64();
+/// ```
+pub mod prelude {
+    pub use crate::bpe::Bpe;
+    pub use crate::error::DataError;
+    pub use crate::image::{ImageBatchSampler, ImageSet};
+    pub use crate::rng::CounterRng;
+    pub use crate::sampler::{Batch, BatchSampler, SamplerConfig};
+    pub use crate::tokens::TokenBin;
+}
+
 #[doc(hidden)]
 pub use ojas_core::DType;

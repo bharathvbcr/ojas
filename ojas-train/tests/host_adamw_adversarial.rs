@@ -15,14 +15,14 @@ use ojas_train::lappi::adamw::{
 use ojas_train::lappi::mock::ToyProvider;
 use ojas_train::lappi::recipe::{BETA1, EPS, EntryHyper, OptimizerRecipe, WEIGHT_DECAY};
 use ojas_train::lappi::run_control::{ConsumedPrefix, MonotonicClock, WallClockCap};
-use ojas_train::lappi::schedule::LrSchedule;
+use ojas_train::lappi::schedule::LappiLrSchedule;
 use ojas_train::lappi::step::{
     AdamWHyper, BankMode, CheckpointContext, HiddenGrad, ParamSpec, SequenceJob, StepError,
     StepProvider,
 };
 use ojas_train::lappi::trainer::{
-    BatchCounts, ConsumedBatch, Hooks, HostParams, MicroBatchPlan, MicroLoss, Objective,
-    SequenceWork, TrainConfig, TrainError, train,
+    BatchCounts, ConsumedBatch, Hooks, HostParams, LappiTrainConfig, MicroBatchPlan, MicroLoss,
+    Objective, SequenceWork, TrainError, train,
 };
 
 // ---------------------------------------------------------------------------------------------
@@ -804,9 +804,9 @@ impl Objective for HostObjective {
     }
 }
 
-fn config(steps: u64) -> TrainConfig {
-    TrainConfig {
-        schedule: LrSchedule::new(LR, steps, 1, LR / 10.0).expect("schedule"),
+fn config(steps: u64) -> LappiTrainConfig {
+    LappiTrainConfig {
+        schedule: LappiLrSchedule::new(LR, steps, 1, LR / 10.0).expect("schedule"),
         cap: WallClockCap::new(3600.0).expect("cap"),
         grad_accum: 1,
         optimizer: OptimizerRecipe {

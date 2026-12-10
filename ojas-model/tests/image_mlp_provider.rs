@@ -25,13 +25,13 @@ use ojas_model::image_mlp::{
 };
 use ojas_train::lappi::recipe::OptimizerRecipe;
 use ojas_train::lappi::run_control::{ConsumedPrefix, MonotonicClock, WallClockCap};
-use ojas_train::lappi::schedule::LrSchedule;
+use ojas_train::lappi::schedule::LappiLrSchedule;
 use ojas_train::lappi::step::{
     AdamWHyper, BankMode, CheckpointContext, RowTargets, SequenceJob, StepError, StepProvider,
 };
 use ojas_train::lappi::trainer::{
-    train, CheckpointPolicy, ConsumedBatch, Hooks, Objective, ResumeState, TrainConfig, TrainError,
-    TrainResult,
+    train, CheckpointPolicy, ConsumedBatch, Hooks, LappiTrainConfig, Objective, ResumeState,
+    TrainError, TrainResult,
 };
 
 const N: usize = 96;
@@ -131,9 +131,9 @@ fn cpu() -> CpuBackend {
     CpuBackend::new(Budget::new(8 << 30)).with_numerics(Numerics::Exact)
 }
 
-fn config(total_steps: u64, checkpoint: Option<CheckpointPolicy>) -> TrainConfig {
-    TrainConfig {
-        schedule: LrSchedule::new(LR, total_steps, 1, LR / 10.0).unwrap(),
+fn config(total_steps: u64, checkpoint: Option<CheckpointPolicy>) -> LappiTrainConfig {
+    LappiTrainConfig {
+        schedule: LappiLrSchedule::new(LR, total_steps, 1, LR / 10.0).unwrap(),
         cap: WallClockCap::new(3600.0).unwrap(),
         grad_accum: 1,
         optimizer: OptimizerRecipe {

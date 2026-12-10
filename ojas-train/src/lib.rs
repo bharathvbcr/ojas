@@ -19,3 +19,20 @@
 pub mod lappi;
 
 pub use ojas_io::sha256;
+
+/// Commonly used training loop, schedule, and recipe items.
+///
+/// ```
+/// use ojas_train::prelude::*;
+///
+/// let schedule = LappiLrSchedule::with_decay(1e-3, 100, 10, 1e-4, Decay::Cosine).unwrap();
+/// assert!(schedule.lr_at(10).unwrap() > 0.0);
+/// ```
+pub mod prelude {
+    pub use crate::lappi::recipe::OptimizerRecipe;
+    pub use crate::lappi::run_control::WallClockCap;
+    pub use crate::lappi::schedule::{Decay, LappiLrSchedule};
+    pub use crate::lappi::trainer::{
+        LappiTrainConfig, Termination, TrainResult, train, train_epochs,
+    };
+}

@@ -50,7 +50,7 @@ impl std::error::Error for ScheduleError {}
 /// linear ramp for every kind.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Decay {
-    /// Lappi's schedule: `0.5 * (1 + cos(pi * x))`. What [`LrSchedule::new`] builds.
+    /// Lappi's schedule: `0.5 * (1 + cos(pi * x))`. What [`LappiLrSchedule::new`] builds.
     Cosine,
     /// The peak, held to the last step.
     Constant,
@@ -63,7 +63,7 @@ pub enum Decay {
 }
 
 impl Decay {
-    /// The decay a schedule object records: the inverse of [`LrSchedule::to_json`]'s `"decay"`
+    /// The decay a schedule object records: the inverse of [`LappiLrSchedule::to_json`]'s `"decay"`
     /// member. Absent is cosine (what Python's four-key form means); an unknown kind, a
     /// missing or ill-typed field, a member the kind does not have, or a step decay that
     /// [`Decay::validate`] refuses is an error. A `"decay"` that is not an object (a string, a
@@ -115,7 +115,7 @@ impl Decay {
         Ok(decay)
     }
 
-    /// The one owner of the decay's own rule, called by [`LrSchedule::with_decay`] and by
+    /// The one owner of the decay's own rule, called by [`LappiLrSchedule::with_decay`] and by
     /// [`Decay::from_json`]: a step decay needs `every > 0` and a `gamma` that is finite and
     /// in `(0, 1]` (so `-0.0`, and a literal that underflows to `0.0`, are refused).
     pub fn validate(&self) -> Result<(), ScheduleError> {
@@ -134,7 +134,7 @@ impl Decay {
         Ok(())
     }
 
-    /// The `"decay"` member [`LrSchedule::to_json`] writes for a kind other than cosine.
+    /// The `"decay"` member [`LappiLrSchedule::to_json`] writes for a kind other than cosine.
     fn to_json(self) -> Result<Option<Value>, PyJsonError> {
         Ok(match self {
             Self::Cosine => None,
@@ -151,7 +151,7 @@ impl Decay {
 
 /// Linear warmup, then a [`Decay`] (cosine by default) to `min_lr`.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct LrSchedule {
+pub struct LappiLrSchedule {
     peak_lr: f64,
     total_steps: u64,
     warmup_steps: u64,
@@ -159,7 +159,11 @@ pub struct LrSchedule {
     decay: Decay,
 }
 
-impl LrSchedule {
+/// Deprecated alias for [`LappiLrSchedule`].
+#[deprecated(note = "renamed to `LappiLrSchedule` to avoid colliding with `ojas_cpu::LrSchedule`")]
+pub type LrSchedule = LappiLrSchedule;
+
+impl LappiLrSchedule {
     /// The checks of `LRSchedule.__post_init__`, in its order; cosine decay.
     pub fn new(
         peak_lr: f64,
@@ -170,7 +174,7 @@ impl LrSchedule {
         Self::with_decay(peak_lr, total_steps, warmup_steps, min_lr, Decay::Cosine)
     }
 
-    /// [`LrSchedule::new`] with the decay given. Every check of `new` applies to every kind;
+    /// [`LappiLrSchedule::new`] with the decay given. Every check of `new` applies to every kind;
     /// a step decay is also refused for `every == 0` and for a `gamma` that is not finite or
     /// is outside `(0, 1]`.
     pub fn with_decay(
@@ -228,14 +232,14 @@ impl LrSchedule {
     /// `lr / 10`. The `max(1, ...)` matters below 20 steps: rung (b)'s 20-step run warms up for
     /// one step, not zero.
     ///
-    /// Exactly [`LrSchedule::real_ft_with_floor`] at `min_lr = lr / 10`, the floor every run
+    /// Exactly [`LappiLrSchedule::real_ft_with_floor`] at `min_lr = lr / 10`, the floor every run
     /// without `--min-lr` trains on (`crates/qd-train-metal/src/run.rs` calls this).
     pub fn real_ft(lr: f64, steps: u64) -> Result<Self, ScheduleError> {
         Self::real_ft_with_floor(lr, steps, lr / 10.0)
     }
 
     /// `tools/real_ft_run._control` under `--min-lr min_lr` (v5's `recipe.added`, `--min-lr 0`):
-    /// the same peak and warmup as [`LrSchedule::real_ft`], the cosine floor given rather than
+    /// the same peak and warmup as [`LappiLrSchedule::real_ft`], the cosine floor given rather than
     /// `lr / 10`. With a layer-wise split the lower layers run at their scale times this rate,
     /// so a zero floor is a zero floor for them too.
     pub fn real_ft_with_floor(lr: f64, steps: u64, min_lr: f64) -> Result<Self, ScheduleError> {
@@ -311,28 +315,28 @@ mod tests {
 
     #[test]
     fn refuses_what_lrschedule_refuses() {
-        assert!(LrSchedule::new(0.0, 10, 1, 0.0).is_err());
-        assert!(LrSchedule::new(f64::NAN, 10, 1, 0.0).is_err());
-        assert!(LrSchedule::new(1e-5, 10, 1, -1.0).is_err());
+        assert!(LappiLrSchedule::new(0.0, 10, 1, 0.0).is_err());
+        assert!(LappiLrSchedule::new(f64::NAN, 10, 1, 0.0).is_err());
+        assert!(LappiLrSchedule::new(1e-5, 10, 1, -1.0).is_err());
         assert!(
-            LrSchedule::new(1e-5, 10, 1, 1e-4).is_err(),
+            LappiLrSchedule::new(1e-5, 10, 1, 1e-4).is_err(),
             "decays upwards"
         );
-        assert!(LrSchedule::new(1e-5, 0, 0, 0.0).is_err());
+        assert!(LappiLrSchedule::new(1e-5, 0, 0, 0.0).is_err());
         assert!(
-            LrSchedule::new(1e-5, 10, 10, 0.0).is_err(),
+            LappiLrSchedule::new(1e-5, 10, 10, 0.0).is_err(),
             "warmup never ends"
         );
-        assert!(LrSchedule::new(1e-5, MAX_LOSS_POINTS + 1, 1, 0.0).is_err());
+        assert!(LappiLrSchedule::new(1e-5, MAX_LOSS_POINTS + 1, 1, 0.0).is_err());
         assert!(
-            LrSchedule::new(1e-5, 10, 0, 0.0).is_ok(),
+            LappiLrSchedule::new(1e-5, 10, 0, 0.0).is_ok(),
             "no warmup is a schedule"
         );
     }
 
     #[test]
     fn refuses_a_step_past_the_end_rather_than_clamping() {
-        let s = LrSchedule::real_ft(1e-5, 20).unwrap();
+        let s = LappiLrSchedule::real_ft(1e-5, 20).unwrap();
         assert!(s.lr_at(19).is_ok());
         assert_eq!(
             s.lr_at(20),
@@ -348,7 +352,7 @@ mod tests {
         // real_ft_run.py:1824 is `max(1, steps // 20)`: below 20 steps, `steps // 20` is 0 and
         // the max makes it 1. A port that dropped the max would start at the peak.
         for steps in [1u64, 2, 19] {
-            let s = LrSchedule::real_ft(1e-5, steps);
+            let s = LappiLrSchedule::real_ft(1e-5, steps);
             if steps == 1 {
                 assert!(
                     s.is_err(),
@@ -358,9 +362,15 @@ mod tests {
                 assert_eq!(s.unwrap().warmup_steps(), 1);
             }
         }
-        assert_eq!(LrSchedule::real_ft(1e-5, 20).unwrap().warmup_steps(), 1);
-        assert_eq!(LrSchedule::real_ft(1e-5, 1505).unwrap().warmup_steps(), 75);
-        let s = LrSchedule::real_ft(1e-5, 100).unwrap();
+        assert_eq!(
+            LappiLrSchedule::real_ft(1e-5, 20).unwrap().warmup_steps(),
+            1
+        );
+        assert_eq!(
+            LappiLrSchedule::real_ft(1e-5, 1505).unwrap().warmup_steps(),
+            75
+        );
+        let s = LappiLrSchedule::real_ft(1e-5, 100).unwrap();
         assert_eq!(s.min_lr(), 1e-5 / 10.0);
         assert_eq!(
             s.lr_at(4).unwrap(),
@@ -372,10 +382,10 @@ mod tests {
     #[test]
     fn real_ft_with_floor_is_real_ft_but_for_the_floor() {
         for steps in [2u64, 20, 200, 9683] {
-            let default = LrSchedule::real_ft(1e-5, steps).unwrap();
-            let same = LrSchedule::real_ft_with_floor(1e-5, steps, 1e-5 / 10.0).unwrap();
+            let default = LappiLrSchedule::real_ft(1e-5, steps).unwrap();
+            let same = LappiLrSchedule::real_ft_with_floor(1e-5, steps, 1e-5 / 10.0).unwrap();
             assert_eq!(default, same, "real_ft is real_ft_with_floor at lr / 10");
-            let zero = LrSchedule::real_ft_with_floor(1e-5, steps, 0.0).unwrap();
+            let zero = LappiLrSchedule::real_ft_with_floor(1e-5, steps, 0.0).unwrap();
             assert_eq!(zero.warmup_steps(), default.warmup_steps());
             assert_eq!(zero.min_lr(), 0.0);
             let last = zero.lr_at(steps - 1).unwrap();
@@ -385,10 +395,10 @@ mod tests {
             );
             assert!(last <= default.lr_at(steps - 1).unwrap());
         }
-        assert!(LrSchedule::real_ft_with_floor(1e-5, 200, -1e-9).is_err());
-        assert!(LrSchedule::real_ft_with_floor(1e-5, 200, f64::NAN).is_err());
+        assert!(LappiLrSchedule::real_ft_with_floor(1e-5, 200, -1e-9).is_err());
+        assert!(LappiLrSchedule::real_ft_with_floor(1e-5, 200, f64::NAN).is_err());
         assert!(
-            LrSchedule::real_ft_with_floor(1e-5, 200, 2e-5).is_err(),
+            LappiLrSchedule::real_ft_with_floor(1e-5, 200, 2e-5).is_err(),
             "above the peak"
         );
     }

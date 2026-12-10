@@ -17,6 +17,8 @@
 use crate::shapes::{f32_operand, f32_operands, f32_product, rank4, refuse, same, too_large};
 use crate::{Backend, Budget, DType, OjasError, Tensor};
 
+pub use crate::batch_norm::{batch_norm_backward_dims, batch_norm_forward_dims, BatchNormDims};
+
 const CONV2D: &str = "conv2d_forward";
 const CONV_TRANSPOSE2D: &str = "conv_transpose2d_forward";
 const MAX_POOL2D: &str = "max_pool2d_forward";
