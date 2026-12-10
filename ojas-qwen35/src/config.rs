@@ -87,8 +87,14 @@ pub struct Qwen35TextConfig {
     /// They switch transformers to multimodal positions, so a sequence
     /// holding one is refused.
     pub reserved_token_ids: Vec<(String, u32)>,
-    pub(crate) tessl: tessl::qwen35_model::Qwen35Config,
 }
+
+/// GDN training key head dimension supported by the Tape / Metal GDN kernels.
+const GDN_TRAIN_DK: u32 = 128;
+/// GDN training value tile width supported by the Tape / Metal GDN kernels.
+const GDN_TRAIN_BV: u32 = 16;
+/// Attention training head dimension supported by the Tape / Metal attention kernels.
+const ATTN_TRAIN_HEAD_DIM: u32 = 256;
 
 /// `text_config` keys this module reads (each is checked below).
 const TEXT_READ: &[&str] = &[
@@ -530,12 +536,9 @@ impl Qwen35TextConfig {
 
         // GDN.
         let gdn_key_dim = dim(tc, "linear_key_head_dim")?;
-        if gdn_key_dim != tessl::gdn_train::GDN_TRAIN_DK
-            || gdn_key_dim != tessl::qwen35::GDN_KEY_DIM
-        {
+        if gdn_key_dim != GDN_TRAIN_DK {
             return Err(cfg_err(format!(
-                "text_config.linear_key_head_dim {gdn_key_dim} is not supported: the GDN kernels are compiled for {}",
-                tessl::gdn_train::GDN_TRAIN_DK
+                "text_config.linear_key_head_dim {gdn_key_dim} is not supported: the GDN kernels are compiled for {GDN_TRAIN_DK}"
             )));
         }
         let gdn_key_heads = dim(tc, "linear_num_key_heads")?;
@@ -549,10 +552,9 @@ impl Qwen35TextConfig {
             )));
         }
         let gdn_value_dim = dim(tc, "linear_value_head_dim")?;
-        if !gdn_value_dim.is_multiple_of(tessl::gdn_train::GDN_TRAIN_BV) {
+        if !gdn_value_dim.is_multiple_of(GDN_TRAIN_BV) {
             return Err(cfg_err(format!(
-                "text_config.linear_value_head_dim {gdn_value_dim} is not a multiple of {}, the GDN training tile",
-                tessl::gdn_train::GDN_TRAIN_BV
+                "text_config.linear_value_head_dim {gdn_value_dim} is not a multiple of {GDN_TRAIN_BV}, the GDN training tile"
             )));
         }
         let conv_kernel = dim(tc, "linear_conv_kernel_dim")?;
@@ -572,10 +574,9 @@ impl Qwen35TextConfig {
             )));
         }
         let head_dim = dim(tc, "head_dim")?;
-        if head_dim != tessl::attn_train::ATTN_TRAIN_HEAD_DIM {
+        if head_dim != ATTN_TRAIN_HEAD_DIM {
             return Err(cfg_err(format!(
-                "text_config.head_dim {head_dim} is not supported: the attention training kernels are compiled for {}",
-                tessl::attn_train::ATTN_TRAIN_HEAD_DIM
+                "text_config.head_dim {head_dim} is not supported: the attention training kernels are compiled for {ATTN_TRAIN_HEAD_DIM}"
             )));
         }
 
@@ -711,11 +712,6 @@ impl Qwen35TextConfig {
             Some(v) => Some(uint_of(v, "text_config.max_position_embeddings")?),
         };
 
-        // tessl's own reading of the same text: its refusals stay canonical,
-        // and its shape is the one the model is built from.
-        let tessl_cfg = tessl::qwen35_model::Qwen35Config::from_config_json(text)
-            .map_err(|e| cfg_err(format!("tessl: {e}")))?;
-
         let cfg = Self {
             hidden,
             intermediate,
@@ -736,95 +732,8 @@ impl Qwen35TextConfig {
             max_position_embeddings,
             tower_prefix,
             reserved_token_ids,
-            tessl: tessl_cfg,
         };
-        cfg.cross_check()?;
         Ok(cfg)
-    }
-
-    /// Every field tessl's parser also reads must be the same value.
-    fn cross_check(&self) -> Result<()> {
-        let t = &self.tessl;
-        let kinds: Vec<LayerKind> = t
-            .layers
-            .iter()
-            .map(|k| match k {
-                tessl::qwen35_model::LayerKind::LinearAttention => LayerKind::LinearAttention,
-                tessl::qwen35_model::LayerKind::FullAttention => LayerKind::FullAttention,
-            })
-            .collect();
-        let pairs: [(&str, String, String); 14] = [
-            ("hidden_size", t.hidden.to_string(), self.hidden.to_string()),
-            (
-                "intermediate_size",
-                t.intermediate.to_string(),
-                self.intermediate.to_string(),
-            ),
-            ("vocab_size", t.vocab.to_string(), self.vocab.to_string()),
-            (
-                "layer_types",
-                format!("{kinds:?}"),
-                format!("{:?}", self.layers),
-            ),
-            (
-                "linear_num_key_heads",
-                t.gdn.k_heads().to_string(),
-                self.gdn_key_heads.to_string(),
-            ),
-            (
-                "linear_num_value_heads",
-                t.gdn.v_heads().to_string(),
-                self.gdn_value_heads.to_string(),
-            ),
-            (
-                "linear_value_head_dim",
-                t.gdn.v_dim().to_string(),
-                self.gdn_value_dim.to_string(),
-            ),
-            (
-                "linear_conv_kernel_dim",
-                t.conv_kernel.to_string(),
-                self.conv_kernel.to_string(),
-            ),
-            (
-                "num_attention_heads",
-                t.attn.q_heads().to_string(),
-                self.q_heads.to_string(),
-            ),
-            (
-                "num_key_value_heads",
-                t.attn.kv_heads().to_string(),
-                self.kv_heads.to_string(),
-            ),
-            (
-                "head_dim",
-                t.attn.head_dim().to_string(),
-                self.head_dim.to_string(),
-            ),
-            (
-                "rotary_dim",
-                t.rotary_dim.to_string(),
-                self.rotary_dim.to_string(),
-            ),
-            (
-                "rope_theta (f32)",
-                t.rope_theta.to_string(),
-                (self.rope_theta as f32).to_string(),
-            ),
-            (
-                "rms_norm_eps (f32)",
-                t.rms_norm_eps.to_string(),
-                (self.rms_norm_eps as f32).to_string(),
-            ),
-        ];
-        for (name, theirs, ours) in pairs {
-            if theirs != ours {
-                return Err(cfg_err(format!(
-                    "{name}: tessl reads {theirs}, ojas-qwen35 reads {ours}; refusing a config the two parsers disagree on"
-                )));
-            }
-        }
-        Ok(())
     }
 
     /// Parameters (elements) of the text tower: what f32 masters, a gradient

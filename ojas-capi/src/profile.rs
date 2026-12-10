@@ -168,16 +168,11 @@ fn probe_device(
     match flags & (FLAG_DEVICE_METAL | FLAG_DEVICE_WGPU) {
         0 => Ok(None),
         FLAG_DEVICE_METAL => {
-            #[cfg(target_os = "macos")]
-            {
-                let opened = model::Opened::Metal(crate::owner::open_metal(budget(), check)?);
-                Ok(model::device_probe(&opened)?.map(|p| (p, crate::load::DEVICE_METAL)))
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                let _ = budget;
-                crate::owner::open_metal(check).and(Err("metal: Metal requires macOS".to_string()))
-            }
+            let _ = budget;
+            crate::owner::open_metal(check).and(Err(
+                "metal: Metal backend is provided by the tessl/ojas-metal extension crate"
+                    .to_string(),
+            ))
         }
         FLAG_DEVICE_WGPU => {
             let opened = model::Opened::Wgpu(std::sync::Arc::new(crate::owner::open_wgpu(

@@ -1,0 +1,16 @@
+# Local co-development Cargo override template for maintainers working across
+# ojas, tessl, and gusset simultaneously.
+#
+# Usage (option A — per-command, keeps tracked .cargo/config.toml clean):
+#   cp .cargo/config.local.toml.example .cargo/config.local.toml
+#   cargo test --workspace --config .cargo/config.local.toml
+#
+# Usage (option B — shared parent config across sibling checkouts):
+#   Copy the [patch.crates-io] section below into <parent>/.cargo/config.toml
+#   (for example ~/Code/research/.cargo/config.toml). Cargo walks parent
+#   directories and merges .cargo/config.toml automatically.
+#
+# .cargo/config.local.toml is gitignored; never commit local filesystem paths.
+
+[patch.crates-io]
+gusset = { path = "../devtools/gusset/crates/gusset" }

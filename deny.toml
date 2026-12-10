@@ -29,8 +29,8 @@ allow = [
 confidence-threshold = 0.8
 
 [licenses.private]
-# The ojas crates are publish = false; their own license is checked by
-# review, not here.
+# Internal unpublished workspace crates (such as ojas-test-support) are checked
+# by review; publishable workspace crates carry `MIT OR Apache-2.0`.
 ignore = true
 
 [bans]
@@ -38,13 +38,12 @@ ignore = true
 # are reported, not refused.
 multiple-versions = "warn"
 # A crates.io dependency must name a version. Path dependencies between
-# workspace crates and to the sibling tessl and gusset checkouts are allowed,
-# since none of these crates is published.
+# workspace crates are allowed alongside their declared versions.
 wildcards = "deny"
 allow-wildcard-paths = true
 
 [sources]
-# crates.io only. tessl and gusset are path dependencies, not git sources.
+# crates.io only. No arbitrary git dependencies.
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]

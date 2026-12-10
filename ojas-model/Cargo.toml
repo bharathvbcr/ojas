@@ -4,26 +4,23 @@ version = "0.1.0"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-publish.workspace = true
+repository.workspace = true
 description = "The nanolab GPT written once: spec, names, init, the block over Tape and Eval, and the device trainer."
 
 [dependencies]
-ojas-core = { path = "../ojas-core" }
-ojas-cpu = { path = "../ojas-cpu" }
-ojas-autograd = { path = "../ojas-autograd" }
-ojas-io = { path = "../ojas-io" }
-ojas-data = { path = "../ojas-data" }
+ojas-core = { version = "0.1.0", path = "../ojas-core" }
+ojas-cpu = { version = "0.1.0", path = "../ojas-cpu" }
+ojas-autograd = { version = "0.1.0", path = "../ojas-autograd" }
+ojas-io = { version = "0.1.0", path = "../ojas-io" }
+ojas-data = { version = "0.1.0", path = "../ojas-data" }
 # Free disk space before a checkpoint save (`statfs`/`statvfs`).
-ojas-device = { path = "../ojas-device" }
+ojas-device = { version = "0.1.0", path = "../ojas-device" }
 # The `StepProvider` the Qwen3.5 Tape tower implements (`qwen35::step_provider`).
-ojas-train = { path = "../ojas-train" }
+ojas-train = { version = "0.1.0", path = "../ojas-train" }
 # SplitMix64, the seeded one-pass order of the fine-tune data plan (`qwen35::lm_plan`); depends on ojas-core only.
-ojas-kernels = { path = "../ojas-kernels" }
+ojas-kernels = { version = "0.1.0", path = "../ojas-kernels" }
 
 [dev-dependencies]
-ojas-oracle = { path = "../ojas-oracle" }
+ojas-oracle = { version = "0.1.0", path = "../ojas-oracle" }
 ojas-test-support = { path = "../ojas-test-support" }
-ojas-wgpu = { path = "../ojas-wgpu" }
-
-[target.'cfg(target_os = "macos")'.dev-dependencies]
-ojas-metal = { path = "../ojas-metal" }
+ojas-wgpu = { version = "0.1.0", path = "../ojas-wgpu" }

@@ -30,10 +30,12 @@
 # names from `gotip nightly msrv`. A waived gate still runs when it can; the
 # waiver only lets the verdict be 0 when it cannot.
 #
-# Lock: on macOS the whole run takes mac_heavy (OJAS_MAC_HEAVY, else
-# ../Lappi-decision/tools/mac_heavy.sh, else
-# ~/Code/research/Lappi-decision/tools/mac_heavy.sh) and fails closed (exit 1)
-# when none exists. The sibling-path lookup is macOS-only. mac_heavy's own
+# Lock: on macOS, if OJAS_MAC_HEAVY is set it is enforced (must be an absolute
+# path to an executable file, else exit 64). Otherwise ci_local looks for
+# ../Lappi-decision/tools/mac_heavy.sh and
+# ~/Code/research/Lappi-decision/tools/mac_heavy.sh; if neither exists, it
+# prints a clear unlocked-run notice and continues so external contributors can
+# run local CI without the private Lappi-decision repository. mac_heavy's own
 # environment applies (MAC_HEAVY_MAX_LOAD default 12, a 4 h wait that exits 76),
 # so on a busy host set MAC_HEAVY_MAX_LOAD; its exit codes (75, 76, ...) pass
 # through with no `ci:local` line. When MAC_HEAVY_LABEL is already set the run
@@ -165,26 +167,26 @@ elif [ "$(uname -s)" = Darwin ]; then
       done
     fi
     if [ -z "$wrapper" ]; then
-      echo "ERROR: mac_heavy.sh not found; ci_local takes the machine lock on macOS and will not run without it. Set OJAS_MAC_HEAVY to its path." >&2
-      exit 1
+      echo "==> lock: unlocked run (mac_heavy.sh not found; set OJAS_MAC_HEAVY to enforce the machine lock)"
+    else
+      echo "==> lock: taking mac_heavy via $wrapper"
+      SENTINEL="$(mktemp "${TMPDIR:-/tmp}/ojas-ci-local-ran.XXXXXX")"
+      export OJAS_CI_LOCAL_SENTINEL="$SENTINEL"
+      bash "$wrapper" ojas-ci-local "$ROOT/scripts/ci_local.sh" "$@" &
+      child=$!
+      wrapper_rc=0
+      wait "$child" || wrapper_rc=$?
+      child=""
+      if [ "$wrapper_rc" -eq 0 ] && [ ! -s "$SENTINEL" ]; then
+        VERDICT_3=1
+        echo "ci:local INCOMPLETE (not run: the lock wrapper $wrapper exited 0 without running the gates)" >&2
+        exit 3
+      fi
+      # The wrapped run already printed its own verdict (and mapped a stray 3 to 1);
+      # a 3 here is that verdict, so it passes through.
+      if [ "$wrapper_rc" -eq 3 ]; then VERDICT_3=1; fi
+      exit "$wrapper_rc"
     fi
-    echo "==> lock: taking mac_heavy via $wrapper"
-    SENTINEL="$(mktemp "${TMPDIR:-/tmp}/ojas-ci-local-ran.XXXXXX")"
-    export OJAS_CI_LOCAL_SENTINEL="$SENTINEL"
-    bash "$wrapper" ojas-ci-local "$ROOT/scripts/ci_local.sh" "$@" &
-    child=$!
-    wrapper_rc=0
-    wait "$child" || wrapper_rc=$?
-    child=""
-    if [ "$wrapper_rc" -eq 0 ] && [ ! -s "$SENTINEL" ]; then
-      VERDICT_3=1
-      echo "ci:local INCOMPLETE (not run: the lock wrapper $wrapper exited 0 without running the gates)" >&2
-      exit 3
-    fi
-    # The wrapped run already printed its own verdict (and mapped a stray 3 to 1);
-    # a 3 here is that verdict, so it passes through.
-    if [ "$wrapper_rc" -eq 3 ]; then VERDICT_3=1; fi
-    exit "$wrapper_rc"
   fi
 else
   echo "==> lock: not macOS; mac_heavy not used"
@@ -371,9 +373,6 @@ RUSTDOCFLAGS="-D warnings" cargo doc -p ojas-simd --no-deps
 if [ "$(uname -s)" = Darwin ]; then
   RUSTDOCFLAGS="-D warnings" cargo doc -p ojas-simd --no-deps --features accelerate
 fi
-
-echo "==> ojas-metal without the metal feature (stub build, every target)"
-cargo clippy -p ojas-metal --no-default-features --all-targets -- -D warnings
 
 # HIP: hip-runtime-sys 0.1.2 panics in its build script when
 # hip/hip_runtime_api.h is absent, which it is on macOS. That is not a skip.

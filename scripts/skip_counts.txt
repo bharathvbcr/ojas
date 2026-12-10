@@ -15,5 +15,5 @@
 #   windows        reserved; no Windows job counts skips yet.
 linux 0
 darwin-gpu 0
-macos-hosted 83
+macos-hosted 0
 windows 0

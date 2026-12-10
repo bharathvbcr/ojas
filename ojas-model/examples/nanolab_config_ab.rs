@@ -500,40 +500,10 @@ fn phase_row<B: Backend>(b: B, a: &PhaseArgs) -> R<String> {
     ))
 }
 
-#[cfg(target_os = "macos")]
-fn run(mode: &Mode) -> R<String> {
-    let budget = Budget::new(48 << 30);
-    match mode {
-        Mode::Step(a) => {
-            if a.batch == 0 || a.steps == 0 || a.ce_cols == 0 {
-                return Err(fail("batch, steps and ce_cols must be at least 1"));
-            }
-            step_row(ojas_metal::MetalBackend::new(budget)?, a)
-        }
-        Mode::Phase(a) => {
-            if a.batch == 0 || a.reps == 0 {
-                return Err(fail("batch and reps must be at least 1"));
-            }
-            phase_row(ojas_metal::MetalBackend::new(budget)?, a)
-        }
-        Mode::Clip(a) => {
-            if a.batch == 0 || a.rounds == 0 {
-                return Err(fail("batch and rounds must be at least 1"));
-            }
-            if !(a.forced_clip.is_finite() && a.forced_clip > 0.0) {
-                return Err(fail(format!(
-                    "forced_clip {} is not finite and positive",
-                    a.forced_clip
-                )));
-            }
-            clip_row(ojas_metal::MetalBackend::new(budget)?, a)
-        }
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
 fn run(_mode: &Mode) -> R<String> {
-    Err(fail("the config A/B runs on Metal, which is macOS-only"))
+    Err(fail(
+        "the config A/B runs on Metal, which is provided by tessl's ojas-metal crate",
+    ))
 }
 
 fn main() {

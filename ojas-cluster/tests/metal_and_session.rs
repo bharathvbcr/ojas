@@ -1,6 +1,4 @@
 use std::any::Any;
-#[cfg(all(target_os = "macos", feature = "metal"))]
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use ojas_cluster::{
@@ -8,8 +6,6 @@ use ojas_cluster::{
     CpuMath, EmeansConfig, EmeansEngine, EmeansFit, EmeansSession, MetalPrecision, SplitMix64,
     UNASSIGNED_LABEL,
 };
-#[cfg(all(target_os = "macos", feature = "metal"))]
-use ojas_core::BudgetTrimHandler;
 use ojas_core::{
     BackendId, Budget, DType, DeviceBuffer, FenceError, HostLease, HostLeaseMut, MappedBuffer,
     OjasError, Scratch, Tensor, Timeline,
@@ -21,24 +17,13 @@ fn serial() -> MutexGuard<'static, ()> {
     SERIAL.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-/// Open a `ClusterDevice::Metal` engine, asserting `OjasError::Unsupported` when compiled
-/// without Metal support, skipping cleanly only when `OJAS_ALLOW_NO_GPU=1`, and failing otherwise.
+/// Open a `ClusterDevice::Metal` engine, asserting `OjasError::Unsupported`
+/// since the Metal adapter now lives in `tessl`'s `ojas-cluster-metal` crate.
 fn open_metal_engine(precision: MetalPrecision, budget: &Budget) -> Option<EmeansEngine> {
     let res = EmeansEngine::new(ClusterDevice::Metal { precision }, budget);
-    #[cfg(not(all(target_os = "macos", feature = "metal")))]
-    {
-        match res {
-            Err(OjasError::Unsupported { op: "emeans", .. }) => None,
-            other => panic!("expected Unsupported without macOS+metal, got {other:?}"),
-        }
-    }
-    #[cfg(all(target_os = "macos", feature = "metal"))]
-    {
-        ojas_test_support::skip::open_or_skip(
-            ojas_test_support::skip::Gpu::Metal,
-            "Metal engine",
-            res,
-        )
+    match res {
+        Err(OjasError::Unsupported { op: "emeans", .. }) => None,
+        other => panic!("expected Unsupported without ojas-cluster-metal, got {other:?}"),
     }
 }
 
@@ -145,24 +130,6 @@ impl DeviceBuffer for MockDiscreteDevice {
     }
     fn as_any(&self) -> &dyn Any {
         self
-    }
-}
-
-#[cfg(all(target_os = "macos", feature = "metal"))]
-#[derive(Debug)]
-struct CountingTrimHandler {
-    calls: AtomicUsize,
-}
-
-#[cfg(all(target_os = "macos", feature = "metal"))]
-impl BudgetTrimHandler for CountingTrimHandler {
-    fn trim_memory(&self, _needed_bytes: u64) -> u64 {
-        self.calls.fetch_add(1, Ordering::Relaxed);
-        0
-    }
-
-    fn pool_key(&self) -> Option<usize> {
-        Some(0xC0DE_CAFE)
     }
 }
 
@@ -834,197 +801,6 @@ fn test_mapped_shared_buf_cross_runtime_safety_and_budget_trim_handler() {
         drop(mapped_f32);
         drop(mapped_bf16);
         assert_eq!(budget.live_bytes().unwrap(), 0);
-    }
-
-    // 2. Real cross-runtime `tessl::SharedAlloc` (`F32` and `Bf16`) -> `ClusterDevice::Metal`
-    //    AND shared tight `Budget` trim-handler eviction + `ON_EMEANS_WORKER` deadlock-freedom!
-    #[cfg(all(target_os = "macos", feature = "metal"))]
-    {
-        let metal_probe_budget = Budget::new(128 << 20);
-        let Some(metal_eng) =
-            open_metal_engine(MetalPrecision::Bf16AssignF32Stats, &metal_probe_budget)
-        else {
-            return;
-        };
-
-        let producer_rt = tessl::GpuRuntime::new_inference().expect("producer GpuRuntime");
-        let producer_budget = Budget::new(64 << 20);
-
-        // Allocate `F32` SharedAlloc on foreign `producer_rt`.
-        let alloc_f32 = tessl::shared_buf::SharedAlloc::new(&producer_rt, x_vec.len() * 4)
-            .expect("SharedAlloc f32");
-        let sbuf_f32 = alloc_f32.shared_buf();
-        {
-            let mut w = sbuf_f32.host_write().expect("host_write f32");
-            w.as_f32_mut().expect("as_f32_mut").copy_from_slice(&x_vec);
-        }
-        let mapped_f32 = Tensor::from_mapped(
-            Arc::new(sbuf_f32.clone()),
-            &[n, d],
-            DType::F32,
-            &producer_budget,
-        )
-        .expect("Tensor::from_mapped f32");
-
-        // Allocate `Bf16` SharedAlloc on foreign `producer_rt`.
-        let alloc_bf16 = tessl::shared_buf::SharedAlloc::new(&producer_rt, x_vec.len() * 2)
-            .expect("SharedAlloc bf16");
-        let sbuf_bf16 = alloc_bf16.shared_buf();
-        {
-            let mut w = sbuf_bf16.host_write().expect("host_write bf16");
-            let dst = w.as_bytes_mut();
-            for (i, &v) in x_vec.iter().enumerate() {
-                let b = f32_to_bf16_rte_bits(v).to_ne_bytes();
-                dst[2 * i] = b[0];
-                dst[2 * i + 1] = b[1];
-            }
-        }
-        let mapped_bf16 = Tensor::from_mapped(
-            Arc::new(sbuf_bf16.clone()),
-            &[n, d],
-            DType::Bf16,
-            &producer_budget,
-        )
-        .expect("Tensor::from_mapped bf16");
-
-        let mut cfg = EmeansConfig::new(k);
-        cfg.nepochs = 2.0;
-        cfg.batch_size = Some(64);
-        cfg.assignment_chunk_size = 32;
-
-        // Exercise `fit` (including subsampled `max_points_per_centroid`), `assign`, and `EmeansSession`
-        // across foreign `SharedBuf` tensors without poisoning either runtime!
-        let fit_a = metal_eng
-            .fit(&mapped_f32, &cfg)
-            .expect("metal fit mapped f32");
-        let fit_b = metal_eng
-            .fit(&mapped_bf16, &cfg)
-            .expect("metal fit mapped bf16");
-        let mut sub_cfg = cfg.clone();
-        sub_cfg.max_points_per_centroid = Some(16);
-        let fit_sub = metal_eng
-            .fit(&mapped_bf16, &sub_cfg)
-            .expect("metal subsampled fit mapped bf16");
-        assert_eq!(
-            fit_sub
-                .labels
-                .iter()
-                .filter(|&&l| l == UNASSIGNED_LABEL)
-                .count(),
-            n - 16 * k
-        );
-
-        let (assign_lbls, assign_obj) = metal_eng
-            .assign(&mapped_bf16, &fit_a.centroids, false, 64)
-            .expect("metal assign mapped bf16");
-        assert_eq!(assign_lbls.len(), n);
-        assert!(assign_obj.is_finite() && assign_obj > 0.0);
-
-        // Stream foreign `Mapped` chunks through `EmeansSession` on Metal.
-        let init_bf16 = Tensor::from_bf16_bits(
-            &x_vec[..k * d]
-                .iter()
-                .map(|&v| f32_to_bf16_rte_bits(v))
-                .collect::<Vec<_>>(),
-            &[k, d],
-            &producer_budget,
-        )
-        .expect("init_bf16");
-        let mut one_ep_cfg = cfg.clone();
-        one_ep_cfg.nepochs = 1.0;
-        one_ep_cfg.batch_size = Some(n);
-        let mut sess =
-            EmeansSession::begin(&metal_eng, n, &init_bf16, &one_ep_cfg).expect("metal sess");
-        sess.accumulate(&mapped_bf16)
-            .expect("metal sess accum mapped bf16");
-        sess.update().expect("metal sess update");
-        sess.end_epoch().expect("metal sess end_epoch");
-        let _ = sess.finalize().expect("metal sess finalize");
-
-        // Verify zero leaked `HostLease`s (`host_write` requires `lease == 0`) and healthy `producer_rt`.
-        assert!(
-            sbuf_f32.host_write().is_ok(),
-            "f32 SharedBuf read lease must be released before fit/assign returns"
-        );
-        assert!(
-            sbuf_bf16.host_write().is_ok(),
-            "bf16 SharedBuf read lease must be released before fit/assign returns"
-        );
-        producer_rt
-            .synchronize()
-            .expect("producer_rt must remain unpoisoned");
-
-        drop(fit_a);
-        drop(fit_b);
-        drop(fit_sub);
-        drop(metal_eng);
-        assert_eq!(metal_probe_budget.live_bytes().unwrap(), 0);
-
-        // Shared tight `Budget` test:
-        // 1) Pre-register a sibling `CountingTrimHandler` BEFORE `EmeansEngine::new` to prove
-        //    `EmeansEngine` uses `add_trim_handler` (preserving prior handlers, never `set_trim_handler`).
-        // 2) Warm GPU pool free-list cache (`cache_cap = Cap / 4 = 2 MiB` on an `8 MiB` budget).
-        // 3) Allocate a `7 MiB` host `Tensor::zeros` on `shared_budget`, which only fits after
-        //    `MetalWorkerTrimHandler` synchronously trims the cached GPU buffers!
-        // 4) Trigger GPU allocation pressure on `"ojas-cluster-metal"` itself while host holds `7 MiB`
-        //    so `ON_EMEANS_WORKER` guard proves zero worker self-deadlock!
-        let shared_cap: u64 = 8 << 20;
-        let shared_budget = Budget::new(shared_cap);
-        let sibling_handler = Arc::new(CountingTrimHandler {
-            calls: AtomicUsize::new(0),
-        });
-        shared_budget.add_trim_handler(sibling_handler.clone());
-
-        let tight_eng = EmeansEngine::new(
-            ClusterDevice::Metal {
-                precision: MetalPrecision::F32,
-            },
-            &shared_budget,
-        )
-        .expect("tight Metal engine");
-
-        // Fit a dataset (~512 KiB) so GPU buffers populate the `2 MiB` pool cache after `drop(fit)`.
-        let big_n = 4_096;
-        let big_d = 32;
-        let big_vec = make_golden_mixture(big_n, big_d, 16, 0x9999_1111, 2.0, 0.3, false);
-        let big_x = Tensor::from_f32(&big_vec, &[big_n, big_d], &producer_budget).expect("big_x");
-        let warm_fit = tight_eng
-            .fit(&big_x, &EmeansConfig::new(16))
-            .expect("warm_fit");
-        drop(warm_fit);
-
-        let cached_before = shared_budget.live_bytes().unwrap();
-        assert!(
-            cached_before > 0,
-            "GPU pool free-list cache should hold > 0 bytes before host pressure"
-        );
-
-        // Request `shared_cap - cached_before / 2` bytes on host so it CANNOT fit without trimming `tight_eng`!
-        let host_need_elems = ((shared_cap - (cached_before / 2)) as usize) / 4;
-        let host_big = Tensor::zeros(&[host_need_elems], DType::F32, &shared_budget)
-            .expect("host Tensor::zeros must succeed via MetalWorkerTrimHandler eviction");
-        assert!(
-            sibling_handler.calls.load(Ordering::Relaxed) >= 1,
-            "sibling trim handler registered before EmeansEngine::new must be preserved (add_trim_handler)"
-        );
-
-        // While `host_big` holds almost the entire `8 MiB` budget, run a GPU `fit` that exceeds remaining
-        // headroom on `"ojas-cluster-metal"` — proving `ON_EMEANS_WORKER` returns `0` without deadlocking
-        // and surfaces a clean `OjasError::CapacityExceeded`!
-        let gpu_over = tight_eng.fit(&big_x, &EmeansConfig::new(16));
-        assert!(
-            matches!(gpu_over, Err(OjasError::CapacityExceeded { .. })),
-            "expected clean CapacityExceeded without worker self-deadlock, got {gpu_over:?}"
-        );
-
-        drop(host_big);
-        // After releasing `host_big`, `tight_eng` remains completely healthy for subsequent fits!
-        let recovered_fit = tight_eng
-            .fit(&big_x, &EmeansConfig::new(16))
-            .expect("engine must recover cleanly after CapacityExceeded");
-        drop(recovered_fit);
-        drop(tight_eng);
-        assert_eq!(shared_budget.live_bytes().unwrap(), 0);
     }
 }
 
@@ -1781,52 +1557,5 @@ fn test_metal_near_flt_max_euclidean_parity_and_nonfinite_recovery() {
         ok_sess.update().expect("ok_sess update");
         ok_sess.end_epoch().expect("ok_sess end_epoch");
         let _ = ok_sess.finalize().expect("ok_sess finalize");
-    }
-}
-
-#[test]
-fn test_metal_fresh_engine_tight_budget_reclaims_upload_staging() {
-    let _guard = serial();
-
-    #[cfg(all(target_os = "macos", feature = "metal"))]
-    {
-        // Size a dataset (`n = 65_536, d = 8`, `F32` = `2 MiB`) on a FRESH `EmeansEngine`
-        // (`cached_bytes == 0`) with a tight `Budget` (`6_750_000` bytes ≈ `6.44 MiB`):
-        // - `x` (`2.00 MiB`) + `init_c` (`256 B`) + `runner` (~`0.29 MiB`) + `ResidentDataset` (`2.25 MiB`)
-        //   + transient upload `staged` (`2.00 MiB`) peaks at `6_595_072` bytes during `upload_dataset_f32`.
-        // - Immediately after upload, `epoch_permutation` (`262_144` bytes) + `run_resident_epoch`
-        //   (`order_buf`, `epoch_labels_buf`, `labels_vec`) fit comfortably once `staged` (`2 MiB`) is
-        //   reclaimed (~`5.29 MiB` peak), whereas leaving `staged` in `pending_cold_recycle` (`live = 6_595_072`,
-        //   `cached_bytes == 0`) overflows `6_750_000` at `epoch_permutation` (`6_857_216 > 6_750_000`)!
-        let n = 65_536_usize;
-        let d = 8_usize;
-        let k = 8_usize;
-        let x_vec = make_golden_mixture(n, d, k, 0x2026_1111, 2.0, 0.3, false);
-
-        let tight_budget = Budget::new(6_750_000);
-        let Some(fresh_eng) = open_metal_engine(MetalPrecision::F32, &tight_budget) else {
-            return;
-        };
-
-        let x = Tensor::from_f32(&x_vec, &[n, d], &tight_budget).expect("x on tight_budget");
-        let init_c = Tensor::from_f32(&x_vec[..k * d], &[k, d], &tight_budget)
-            .expect("init_c on tight_budget");
-
-        let mut cfg = EmeansConfig::new(k);
-        cfg.nepochs = 1.0;
-        cfg.batch_size = Some(256);
-        cfg.assignment_chunk_size = 256;
-
-        let fit = fresh_eng
-            .fit_with_init(&x, &init_c, &cfg)
-            .expect("fresh Metal engine must reclaim upload staging buffer under tight Budget");
-        assert_eq!(fit.labels.len(), n);
-        assert!(fit.epoch_stats[0].mean_objective.is_finite());
-
-        drop(fit);
-        drop(init_c);
-        drop(x);
-        drop(fresh_eng);
-        assert_eq!(tight_budget.live_bytes().unwrap(), 0);
     }
 }

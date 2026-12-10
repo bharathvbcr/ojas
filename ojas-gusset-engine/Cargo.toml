@@ -4,7 +4,7 @@ version = "0.1.0"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-publish.workspace = true
+repository.workspace = true
 description = "Umbrella staticlib. cgo links this archive as libgusset."
 
 [lib]
@@ -14,9 +14,9 @@ name = "gusset"
 crate-type = ["staticlib"]
 
 [dependencies]
-gusset = { package = "gusset", path = "../../../devtools/gusset/crates/gusset" }
-ojas-capi = { path = "../ojas-capi" }
+gusset = "0.0.3"
+ojas-capi = { version = "0.1.0", path = "../ojas-capi" }
 
 [dev-dependencies]
 # The heap-ceiling test drives `Tensor::to_ne_bytes` under this allocator.
-ojas-core = { path = "../ojas-core" }
+ojas-core = { version = "0.1.0", path = "../ojas-core" }

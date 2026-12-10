@@ -135,7 +135,6 @@
 <li><a href="crate-ojas-infer.html">ojas-infer</a></li>
 <li><a href="crate-ojas-io.html">ojas-io</a></li>
 <li><a href="crate-ojas-kernels.html">ojas-kernels</a></li>
-<li><a href="crate-ojas-metal.html">ojas-metal</a></li>
 <li><a href="crate-ojas-model.html">ojas-model</a></li>
 <li><a href="crate-ojas-oracle.html">ojas-oracle</a></li>
 <li><a href="crate-ojas-qwen35.html">ojas-qwen35</a></li>
@@ -581,7 +580,7 @@ License:         MIT OR Apache-2.0</code></pre></div>
 <tr><td><a href="crate-ojas-core.html"><code>ojas-core</code></a></td><td>Core tensor engine &amp; invariants</td><td><code>Tensor</code> (host &amp; device, typed host storage), <code>Backend</code> (<code>optimizer_scratch_bytes</code>), <code>Numerics</code>, <code>Budget</code> (<code>peak_bytes</code>, <code>reset_peak</code>, <code>check_room</code>), <code>DType</code>, <code>OjasError</code>, <code>shapes</code> validators</td><td>356 passed, 6 ignored</td></tr>
 <tr><td><a href="crate-ojas-cpu.html"><code>ojas-cpu</code></a></td><td>High-performance CPU backend</td><td><code>CpuBackend</code>, <code>with_threads</code>, <code>with_numerics</code>, packed GEMM, Accelerate BLAS, cosine and WSD schedules, pointwise parallel, budget scratch &amp; pool stress</td><td>634 passed, 19 ignored</td></tr>
 <tr><td><a href="crate-ojas-simd.html"><code>ojas-simd</code></a></td><td>SIMD GEMM &amp; NEON vector kernels</td><td>NEON GEMM, AVX2, <code>sgemm_accelerate</code>, <code>gather_embedding_rows</code>, <code>split_nanolab_head_pairs_append</code>, token bands, vDSP, vForce</td><td>61 passed</td></tr>
-<tr><td><a href="crate-ojas-metal.html"><code>ojas-metal</code></a></td><td>Apple Silicon Metal backend</td><td><code>MetalBackend</code> (116 of 118 <code>Backend</code> methods; tiled attention, D ≤ 512 causal forward and D ≤ 256 otherwise, grouped-query; opt-in <code>with_bf16_accumulation</code>; deferred faults; training step)</td><td>855 passed, 24 ignored</td></tr>
+<tr><td><a href="https://github.com/bharathvbcr/ojas/tree/main/ojas-metal" rel="noopener"><code>ojas-metal</code></a></td><td>Apple Silicon Metal backend</td><td><code>MetalBackend</code> (116 of 118 <code>Backend</code> methods; tiled attention, D ≤ 512 causal forward and D ≤ 256 otherwise, grouped-query; opt-in <code>with_bf16_accumulation</code>; deferred faults; training step)</td><td>855 passed, 24 ignored</td></tr>
 <tr><td><a href="crate-ojas-wgpu.html"><code>ojas-wgpu</code></a></td><td>Portable WGSL backend</td><td><code>WgpuBackend</code> (device-resident WGSL compute; Muon NS5; named first fault; linear CE)</td><td>351 passed, 7 ignored</td></tr>
 <tr><td><a href="crate-ojas-kernels.html"><code>ojas-kernels</code></a></td><td>Shared kernel geometry &amp; sources</td><td>Launch geometry, kernel source, NaN-safe parity harness</td><td>18 passed</td></tr>
 <tr><td><a href="crate-ojas-autograd.html"><code>ojas-autograd</code></a></td><td>Reverse-mode tape &amp; gradcheck</td><td><code>Tape</code>, <code>Var</code>, <code>backward_seeded</code>, <code>take_grad</code>, fused head, <code>central_diff</code> (f64 oracle)</td><td>228 passed, 1 ignored</td></tr>

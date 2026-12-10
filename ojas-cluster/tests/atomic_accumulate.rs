@@ -17,24 +17,13 @@ use ojas_core::{
 
 const BIG: f32 = 9.223_372e18; // 2^63, exact in f32 and bf16
 
-/// Open a `ClusterDevice::Metal` engine, asserting `OjasError::Unsupported` when compiled
-/// without Metal support, skipping cleanly only when `OJAS_ALLOW_NO_GPU=1`, and failing otherwise.
+/// Open a `ClusterDevice::Metal` engine, asserting `OjasError::Unsupported`
+/// since the Metal adapter now lives in `tessl`'s `ojas-cluster-metal` crate.
 fn open_metal_engine(precision: MetalPrecision, budget: &Budget) -> Option<EmeansEngine> {
     let res = EmeansEngine::new(ClusterDevice::Metal { precision }, budget);
-    #[cfg(not(all(target_os = "macos", feature = "metal")))]
-    {
-        match res {
-            Err(OjasError::Unsupported { op: "emeans", .. }) => None,
-            other => panic!("expected Unsupported without macOS+metal, got {other:?}"),
-        }
-    }
-    #[cfg(all(target_os = "macos", feature = "metal"))]
-    {
-        ojas_test_support::skip::open_or_skip(
-            ojas_test_support::skip::Gpu::Metal,
-            "Metal engine",
-            res,
-        )
+    match res {
+        Err(OjasError::Unsupported { op: "emeans", .. }) => None,
+        other => panic!("expected Unsupported without ojas-cluster-metal, got {other:?}"),
     }
 }
 

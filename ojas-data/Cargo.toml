@@ -4,14 +4,14 @@ version = "0.1.0"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-publish.workspace = true
+repository.workspace = true
 description = "Token loader and tokenizer. Lanes B and C."
 
 [dependencies]
-ojas-core = { path = "../ojas-core" }
-ojas-kernels = { path = "../ojas-kernels" }
+ojas-core = { version = "0.1.0", path = "../ojas-core" }
+ojas-kernels = { version = "0.1.0", path = "../ojas-kernels" }
 # `tokenizer.json` is read for its pre-tokenizer (`check_gpt2_pre_tokenizer`).
-ojas-io = { path = "../ojas-io" }
+ojas-io = { version = "0.1.0", path = "../ojas-io" }
 
 [dev-dependencies]
 ojas-test-support = { path = "../ojas-test-support" }

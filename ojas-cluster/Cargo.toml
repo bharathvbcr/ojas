@@ -4,24 +4,17 @@ version = "0.1.0"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-publish.workspace = true
-description = "Deterministic scaling-law e-means clustering engine on CPU SIMD and Metal 4."
-
-[features]
-default = ["metal"]
-# GPU execution via tessl on macOS. Without this feature, or off macOS,
-# requesting `ClusterDevice::Metal` refuses cleanly with `OjasError::Unsupported`.
-metal = ["dep:tessl"]
+repository.workspace = true
+description = "Deterministic scaling-law e-means clustering engine on CPU SIMD (Metal 4 adapter lives in tessl's ojas-cluster-metal)."
 
 [dependencies]
-ojas-core = { path = "../ojas-core" }
+ojas-core = { version = "0.1.0", path = "../ojas-core" }
 
 [dev-dependencies]
 ojas-test-support = { path = "../ojas-test-support" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-ojas-simd = { path = "../ojas-simd", features = ["accelerate"] }
-tessl = { path = "../../tessl", optional = true }
+ojas-simd = { version = "0.1.0", path = "../ojas-simd", features = ["accelerate"] }
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
-ojas-simd = { path = "../ojas-simd" }
+ojas-simd = { version = "0.1.0", path = "../ojas-simd" }

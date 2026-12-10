@@ -7,12 +7,12 @@ version = "0.1.0"
 edition = "2024"
 license.workspace = true
 rust-version.workspace = true
-publish.workspace = true
+repository.workspace = true
 description = "Training loop, schedules and recipes over ojas. Shell: SHA-256 for artifact digests."
 
 [dependencies]
-ojas-core = { path = "../ojas-core" }
-ojas-io = { path = "../ojas-io" }
+ojas-core = { version = "0.1.0", path = "../ojas-core" }
+ojas-io = { version = "0.1.0", path = "../ojas-io" }
 
 # The moved Lappi oracle tests live in tests/lappi/ (subdirectories are not
 # auto-discovered); each declares `mod common;`, which resolves beside it.

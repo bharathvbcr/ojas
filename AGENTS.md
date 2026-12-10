@@ -27,19 +27,17 @@ in `go/`.
 | `ojas-cluster` | Scaling-law e-means and Lloyd's k-means on CPU SIMD/Accelerate, and on Metal through tessl behind the default `metal` feature (macOS only) |
 
 Direction & Modular Extensions: ojas is the universal, training-first framework,
-and tessl and sparsl are its canonical modular extensions:
-- `tessl`: dedicated Apple Silicon Metal 4 extension and Mac inference engine (unified memory allocator, MPP TensorOps, and Metal compute kernels for `ojas-metal`).
+and tessl and sparsl are its canonical modular extensions (strict one-way DAG:
+`gusset` <- `ojas` <- `tessl`, and `ojas` <- `ojas-cuda`):
+- `tessl`: dedicated Apple Silicon Metal 4 extension and Mac inference engine (unified memory allocator, MPP TensorOps, Metal compute kernels, and the `ojas-metal`, `ojas-cluster-metal`, and `ojas-qwen35-metal` adapter crates).
 - `sparsl`: dedicated Sparse Computing extension (deterministic SpMV, CSR/CSC matrix representations, affine prefix scans, event-driven simulation, and sparse recompute masks).
 See `docs/modular-extensions.md` and `docs/architecture.md` for full rationale and contracts.
 
-Sibling checkouts (paths relative to this repository's root):
-- `../tessl` (github.com/bharathvbcr/tessl): Apple Silicon Metal 4 extension. Required on every OS: `ojas-metal`, `ojas-qwen35` and `ojas-cluster` declare `path = "../../tessl"`, and cargo reads its manifest to resolve the workspace even off macOS. tessl depends back on `../ojas/ojas-core` and `../ojas/ojas-io`.
-- `../../devtools/gusset` (github.com/bharathvbcr/gusset): in-process FFI bridge. Required on every OS: `ojas-capi` and `ojas-gusset-engine` depend on its `crates/gusset`, and `go/go.mod` and `go/gusset.pc` point at it.
-- `../sparsl` (github.com/bharathvbcr/sparsl): Sparse computing extension. Optional: no ojas manifest depends on it.
-- `../ojas-cuda` (private repository): an optional CUDA extension that builds on this workspace from outside. ojas never depends on it: no manifest, test, script or doc here may require it, and CUDA code, kernels and reports stay there.
-`.github/workflows/test.yml` reproduces that layout, and `./scripts/check_siblings.sh`
-checks it (run it from the primary checkout; ojas cannot build from a git worktree).
-The README's "Quick start" has the toolchains and a copy-paste agent set-up prompt.
+Standalone builds & optional co-development:
+- `ojas` builds and tests standalone from a single clone or linked git worktree with zero out-of-repo path dependencies: `ojas-capi` and `ojas-gusset-engine` depend on versioned `gusset` from crates.io, and `go/go.mod` requires `github.com/bharathvbcr/gusset v0.0.3` without a `replace` directive.
+- For local co-development across `ojas`, `tessl`, and `gusset`, use the gitignored `.cargo/config.local.toml.example` (`[patch.crates-io]`) and `go.work.example` templates.
+- `../ojas-cuda` (private repository): an optional CUDA extension that builds on versioned `ojas-*` crates from outside. ojas never depends on it: no manifest, test, script or doc here may require it, and CUDA code, kernels and reports stay there.
+`./scripts/check_siblings.sh` is an optional co-development diagnostic (and works in linked worktrees).
 
 ## Invariants a change must keep
 

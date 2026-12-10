@@ -4,8 +4,6 @@
 //! `tower_tensors` lists, for the real 2B's config and for tessl's tiny
 //! fixture. CPU only.
 
-#![cfg(target_os = "macos")]
-
 use ojas_model::qwen35::{hf_tensors, Qwen35Mixer};
 use ojas_qwen35::{tower_tensors, Qwen35TextConfig};
 
@@ -13,7 +11,7 @@ const REAL: &str = include_str!("fixtures/qwen35_2b_base_config.json");
 
 fn tiny() -> Qwen35TextConfig {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tessl/tests/fixtures/qwen35_train/config.json");
+        .join("tests/fixtures/qwen35_train/config.json");
     Qwen35TextConfig::from_file(&path).unwrap()
 }
 
