@@ -53,6 +53,14 @@ pub trait DeviceBuffer: Any + Send + Sync + fmt::Debug {
 
     /// Downcast hook so a backend can recover its concrete buffer type.
     fn as_any(&self) -> &dyn Any;
+
+    /// Mutable downcast hook so a backend can recover its concrete buffer type
+    /// for an in-place update through [`Tensor::device_buffer_mut`].
+    ///
+    /// Defaults to `None` so read-only or mock buffers do not need to opt in.
+    fn as_any_mut(&mut self) -> Option<&mut dyn Any> {
+        None
+    }
 }
 
 /// An element type a host tensor can be built from with
@@ -1267,7 +1275,7 @@ impl Tensor {
     /// view or outside handle can observe the write. A host tensor is
     /// [`OjasError::Placement`]; a shared device tensor is
     /// [`OjasError::Shape`] naming the sharing. Downcast with
-    /// [`DeviceBuffer::as_any`].
+    /// [`DeviceBuffer::as_any`] or [`DeviceBuffer::as_any_mut`].
     pub fn device_buffer_mut(&mut self) -> Result<&mut dyn DeviceBuffer, OjasError> {
         const OP: &str = "Tensor::device_buffer_mut";
         if self.device().is_none() {
@@ -2375,6 +2383,66 @@ mod tests {
             host.device_buffer_mut().unwrap_err(),
             OjasError::Placement { found: None, .. }
         ));
+    }
+
+    #[test]
+    fn device_buffer_as_any_mut_defaults_to_none_and_supports_opt_in() {
+        #[derive(Debug)]
+        struct MutDevice {
+            values: Vec<f32>,
+        }
+
+        impl DeviceBuffer for MutDevice {
+            fn backend(&self) -> BackendId {
+                BackendId::Cuda
+            }
+
+            fn byte_len(&self) -> usize {
+                self.values.len() * std::mem::size_of::<f32>()
+            }
+
+            fn read_bytes(&self, offset: usize, len: usize) -> Result<Vec<u8>, OjasError> {
+                let bytes: Vec<u8> = self.values.iter().flat_map(|v| v.to_ne_bytes()).collect();
+                Ok(bytes[offset..offset + len].to_vec())
+            }
+
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+
+            fn as_any_mut(&mut self) -> Option<&mut dyn Any> {
+                Some(self)
+            }
+        }
+
+        let budget = Budget::new(1 << 10);
+        // Default implementation returns None.
+        let mut plain =
+            Tensor::from_device(fake(&[1.0, 2.0], false), &[2], DType::F32, &budget).unwrap();
+        assert!(plain.device_buffer_mut().unwrap().as_any_mut().is_none());
+
+        // Opt-in implementation allows mutable downcast and in-place update when uniquely owned.
+        let dev: Arc<dyn DeviceBuffer> = Arc::new(MutDevice {
+            values: vec![1.0, 2.0],
+        });
+        let mut t = Tensor::from_device(dev, &[2], DType::F32, &budget).unwrap();
+        let mutable = t
+            .device_buffer_mut()
+            .unwrap()
+            .as_any_mut()
+            .expect("MutDevice opts into as_any_mut")
+            .downcast_mut::<MutDevice>()
+            .expect("downcast_mut::<MutDevice>");
+        mutable.values[0] += 3.0;
+        mutable.values[1] += 4.0;
+
+        let host = t.to_host(&budget).unwrap();
+        assert_eq!(host.to_f32_vec().unwrap(), vec![4.0, 6.0]);
+
+        // Sharing the tensor still refuses device_buffer_mut.
+        let alias = t.clone();
+        assert!(shared_error(t.device_buffer_mut().unwrap_err()));
+        drop(alias);
     }
 
     #[test]
