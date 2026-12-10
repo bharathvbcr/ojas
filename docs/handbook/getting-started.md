@@ -6,8 +6,6 @@ This page takes a developer from an empty directory to a built workspace, a firs
 
 Sibling repositories were read at tessl fba6fc0 (4 dirty files) and sparsl 27f0500 (clean). gusset is the local checkout at ../../devtools/gusset; its HEAD was not recorded.
 
-Nothing on this page was executed: no cargo, go or script was run, and no snippet was compiled (the task forbade it). Every snippet is lifted from a test or the README with a citation, and claims are labelled where they are inferred or unverified.
-
 ## 1. Prerequisites
 
 | Need | Version or condition | Evidence |
@@ -161,7 +159,7 @@ Tensors are made against a `Budget`: an allocation over the cap returns an error
 Lifted from the CPU op tests, `ojas-cpu/tests/ops.rs:100-106`. The helper `wide()` there is `CpuBackend::new(Budget::new(1 << 20))` (`ojas-cpu/tests/ops.rs:14-16`); the helper `f32t` is `Tensor::from_f32(data, shape, cpu.budget())` (`ojas-cpu/tests/common/mod.rs:13-15`), inlined here. Imports follow `ojas-cpu/tests/ops.rs:4-9` and `ojas-cpu/tests/fill.rs:15-19`.
 
 ```rust
-use ojas_core::{BackendCore, BackendFloat, BackendModule, Budget, Tensor};
+use ojas_core::{BackendModule, Budget, Tensor};
 use ojas_cpu::CpuBackend;
 
 let cpu = CpuBackend::new(Budget::new(1 << 20));
@@ -173,7 +171,7 @@ assert_eq!(y.shape(), &[2, 2]);
 assert_eq!(y.to_f32_vec().unwrap(), vec![1.0, 2.0, 4.0, 5.0]);
 ```
 
-The import list is my merge of the two test files and was not compiled. The authoritative run is the test itself: `cargo test -p ojas-cpu --test ops --release` (command shape from `README.md:567`).
+The authoritative run is the test itself: `cargo test -p ojas-cpu --test ops --release` (command shape from `README.md:567`).
 
 To run the same op elsewhere, construct another backend (section 4) with a `Budget` and call the same trait method. `ojas-model/tests/device.rs:75-87` shows the open-or-skip pattern for wgpu and Metal. What each backend implements is tabulated, with a read-at provenance, in [../op-coverage.md](../op-coverage.md).
 
@@ -181,26 +179,38 @@ To run the same op elsewhere, construct another backend (section 4) with a `Budg
 
 The entry point is `ojas_model::Trainer`. `Trainer::new(backend, spec, &params, bin, cfg)` builds it and `step()` returns a `StepReport` with a `loss` (`ojas-model/src/trainer.rs:496` for `new`, `:744` for `step`; `ojas-model/tests/oracle_parity.rs:470` reads `.loss`). The tiny spec is `ModelSpec::tiny()` and its parameters come from `init_params(&spec, seed, &budget)`.
 
-Lifted from `ojas-model/tests/checkpoint.rs:9-39` and `:81-97`, trimmed to the part that needs no checkpoint. `token_bin` is a test helper (`ojas-model/tests/common/mod.rs:1216`) that writes a deterministic headerless token file and opens it:
+A standalone runnable version of this snippet lives at `ojas-model/examples/first_training_step.rs` (`cargo run --release -p ojas-model --example first_training_step`):
 
 ```rust
 use ojas_core::{Budget, Numerics};
 use ojas_cpu::{CosineSchedule, CpuBackend, LrSchedule};
+use ojas_data::TokenBin;
 use ojas_model::{init_params, ModelSpec, TrainConfig, Trainer};
 
+let spec = ModelSpec::tiny();
 let schedule = LrSchedule::Cosine(CosineSchedule::new(2, 40).unwrap());
 let cfg = TrainConfig::nanolab(2, 32, 2, 1337, schedule);   // batch, seq, accum, data seed, schedule
-let params = init_params(&ModelSpec::tiny(), 7, &Budget::new(1 << 30)).unwrap();
+let params = init_params(&spec, 7, &Budget::new(1 << 30)).unwrap();
 let backend = CpuBackend::new(Budget::new(1 << 30)).with_numerics(Numerics::Exact);
-let (_tmp, bin) = token_bin(20_000, 256);                   // test helper
-let mut t = Trainer::new(backend, ModelSpec::tiny(), &params, bin, cfg).unwrap();
+
+// Write a deterministic headerless little-endian u16 token file and open it.
+let token_path = std::env::temp_dir().join("ojas-getting-started-tokens.bin");
+let bytes: Vec<u8> = (0u32..4_096)
+    .flat_map(|i| ((i % spec.vocab as u32) as u16).to_le_bytes())
+    .collect();
+std::fs::write(&token_path, &bytes).unwrap();
+let bin = TokenBin::open_headerless(&token_path).unwrap();
+
+let mut t = Trainer::new(backend, spec, &params, bin, cfg).unwrap();
 let report = t.step().unwrap();                             // one step; report.loss
+assert!(report.loss.is_finite());
+let _ = std::fs::remove_file(&token_path);
 ```
 
 - In `checkpoint.rs` the config also sets `tokenizer_hash` and `git_sha` by struct update (`checkpoint.rs:33-39`) because that test writes checkpoints. `ojas-model/src/trainer.rs:1341-1357` builds the same trainer from `TrainConfig::nanolab(2, 32, 1, 1337, schedule)` without them. `nanolab` is at `ojas-model/src/trainer.rs:157`.
 - For your own data, `ojas_data::TokenBin::open_headerless(path)` reads a headerless `u16` file (`ojas-model/src/trainer.rs:1352`).
 - `Numerics::Exact` is the reproducible contract: bits do not depend on thread count, tiling or machine; `Numerics::Fast` is the CPU default (`ojas-cpu/src/backend.rs:97-107`, doc block of `CpuBackend`).
-- Not compiled for this page. Run `cargo test -p ojas-model --release --test checkpoint -- --test-threads=1`.
+- Run `cargo run --release -p ojas-model --example first_training_step` or `cargo test -p ojas-model --release --test checkpoint -- --test-threads=1`.
 - Save, drop and resume bit for bit is the subject of `ojas-model/tests/checkpoint.rs:1-4` and [../checkpoint-v1.md](../checkpoint-v1.md).
 
 What trains on which backend is in the README's "Model coverage by backend" table (`README.md:59-66`, read at bfc24e5 per the README, tests not re-run there). CNN and ViT are listed there as not yet running.
@@ -232,12 +242,13 @@ Trimmed from the README usage example (`go/README.md:38-110`), with the CPU devi
 ```go
 ctx := context.Background()
 if err := ojas.SetModelRoot(ctx, "./models"); err != nil { log.Fatal(err) }
+defer ojas.Close(ctx)
 
 // A nanolab safetensors file. DeviceMetal and DeviceWgpu fail closed: no device
 // means an error, never a CPU model. The zero value of Device is DeviceCPU.
 id, err := ojas.LoadModel(ctx, "init.safetensors", ojas.LoadOptions{Device: ojas.DeviceCPU})
 if err != nil { log.Fatal(err) }
-defer ojas.Free(ctx, id)
+defer ojas.Free(ctx, id) // LIFO: runs before defer ojas.Close(ctx)
 
 cfg := ojas.NanolabTrainConfig("tokens.bin", 2, 8, 2, 7,
 	ojas.Schedule{Kind: ojas.ScheduleCosine, Warmup: 2, Total: 40})
@@ -245,10 +256,9 @@ if err := ojas.OpenTrainer(ctx, id, cfg); err != nil { log.Fatal(err) }
 res, err := ojas.TrainStep(ctx, id)
 if err != nil { log.Fatal(err) } // errors.Is(err, ojas.ErrNonFinite), ErrCapacity, ...
 fmt.Printf("step %d loss %.4f\n", res.Step, res.Loss)
-_ = ojas.Close(ctx)
 ```
 
-This merges two sources and was not compiled. The Go tests use a checked-in fixture model of 2 layers, d 16, vocab 64 (`go/api_test.go:22-27`); `tokens.bin` and the model file must sit under the model root.
+The Go tests use a checked-in fixture model of 2 layers, d 16, vocab 64 (`go/api_test.go:22-27`); `tokens.bin` and the model file must sit under the model root.
 
 Before a real run:
 
@@ -299,7 +309,6 @@ Each row names where the message or behavior comes from. Rows marked (inferred) 
 
 ## Claims not verified
 
-- No command was executed and no snippet compiled. The Rust and Go snippets are merges of cited test fragments plus imports I assembled; treat the imports as unverified.
 - `TESSL_EVENT_WAIT_MS` semantics and the gusset checkout's HEAD were not read.
 - "< 15s" for `dev_fast_check.sh` and "60 to 90 minutes" for CI are the script's and README's own statements.
 - `Lappi-decision` being absent on a plain clone is inferred from the lookup list.

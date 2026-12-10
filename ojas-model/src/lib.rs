@@ -16,6 +16,42 @@
 //!   checkpoint.
 //! - [`Trainer`]: the §3 step on any `Backend`; [`Trainer::save`] and
 //!   [`Trainer::resume_from`] for the §4 checkpoint directory.
+//!
+//! # Example
+//!
+//! Initialize a tiny model on the CPU and run a single training step:
+//!
+//! ```
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! use ojas_core::{Budget, Numerics};
+//! use ojas_cpu::{CosineSchedule, CpuBackend, LrSchedule};
+//! use ojas_data::TokenBin;
+//! use ojas_model::{init_params, ModelSpec, TrainConfig, Trainer};
+//!
+//! let spec = ModelSpec::tiny();
+//! let budget = Budget::new(1 << 30);
+//! let params = init_params(&spec, 7, &budget)?;
+//! let schedule = LrSchedule::Cosine(CosineSchedule::new(2, 40)?);
+//! let cfg = TrainConfig::nanolab(1, 8, 1, 1337, schedule);
+//!
+//! let token_path = std::env::temp_dir().join(format!(
+//!     "ojas-model-doc-tokens-{}.bin",
+//!     std::process::id(),
+//! ));
+//! let bytes: Vec<u8> = (0u32..256)
+//!     .flat_map(|i| ((i % spec.vocab as u32) as u16).to_le_bytes())
+//!     .collect();
+//! std::fs::write(&token_path, &bytes)?;
+//! let bin = TokenBin::open_headerless(&token_path)?;
+//!
+//! let backend = CpuBackend::new(budget).with_numerics(Numerics::Exact);
+//! let mut trainer = Trainer::new(backend, spec, &params, bin, cfg)?;
+//! let report = trainer.step()?;
+//! assert!(report.loss.is_finite());
+//! let _ = std::fs::remove_file(&token_path);
+//! # Ok(())
+//! # }
+//! ```
 
 #![forbid(unsafe_code)]
 

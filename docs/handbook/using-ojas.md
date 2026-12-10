@@ -37,11 +37,16 @@ Running things (commands that exist in the repo): the per-crate form is `cargo t
 | `CpuBackend`, `CpuBackend::with_threads`, `with_numerics` | `ojas-cpu/src/backend.rs:109`, `:126`, `:135` |
 | `MetalBackend::new` (macOS with the `metal` feature only) | `ojas-metal/src/backend.rs:283`, gate at `ojas-metal/src/lib.rs:45-46` |
 
-Minimal use, from the autocast test (`ojas-cpu/tests/autocast_linear.rs:44-45`; `f32s` is that test file's helper over `Tensor::from_f32`, defined at line 12):
+Minimal use, adapted from the autocast test (`ojas-cpu/tests/autocast_linear.rs:44-45`):
 
 ```rust
+use ojas_core::{BackendModule, Budget, Numerics, Tensor};
+use ojas_cpu::CpuBackend;
+
 let exact = CpuBackend::new(Budget::new(1 << 20)).with_numerics(Numerics::Exact);
-let raw = exact.linear_forward(&x, &w).unwrap();
+let x = Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], &[2, 3], exact.budget()).unwrap();
+let w = Tensor::from_f32(&[1.0, 0.0, 0.0, 0.0, 1.0, 0.0], &[2, 3], exact.budget()).unwrap();
+let _raw = exact.linear_forward(&x, &w).unwrap();
 ```
 
 **Gotchas.**
@@ -66,13 +71,18 @@ Depth: [ojas-core README](../../ojas-core/README.md), [dtype-policy.md](../dtype
 
 **bf16 autocast.** `Autocast<B>` (`ojas-core/src/autocast.rs:464`, `new` at `:470`) wraps any `Backend`. `autocast_region(AutocastMode::Bf16)` (`ojas-core/src/backend.rs:1179`) returns an `AutocastGuard` (`ojas-core/src/autocast.rs:436`); while it is alive, matmul-class ops on that thread round untagged f32 operands and activation outputs to bf16 values held in f32 storage. Real bf16 storage comes from `DType::Bf16` tensors you hold yourself (`to_bf16` `ojas-core/src/backend.rs:1124`, `cast_bf16` `:1064`, `bf16_operands` `:1111`). The helpers `bf16_to_f32` / `f32_to_bf16` / `round_f32_to_bf16` are at `ojas-core/src/autocast.rs:66`, `:89`, `:99`.
 
-From the test that pins the rounded-product contract (`ojas-cpu/tests/autocast_linear.rs:46-56`, trimmed):
+From the test that pins the rounded-product contract (`ojas-cpu/tests/autocast_linear.rs:46-56`):
 
 ```rust
+use ojas_core::{Autocast, AutocastMode, BackendCore, BackendModule, Budget, Numerics, Tensor};
+use ojas_cpu::CpuBackend;
+
 let wrapped =
     Autocast::new(CpuBackend::new(Budget::new(1 << 20)).with_numerics(Numerics::Exact));
+let x = Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], &[2, 3], wrapped.budget()).unwrap();
+let w = Tensor::from_f32(&[1.0, 0.0, 0.0, 0.0, 1.0, 0.0], &[2, 3], wrapped.budget()).unwrap();
 let region = wrapped.autocast_region(AutocastMode::Bf16).unwrap();
-let y = wrapped.linear_forward(&x, &w).unwrap();
+let _y = wrapped.linear_forward(&x, &w).unwrap();
 drop(region);
 ```
 
@@ -99,16 +109,29 @@ Depth: [dtype-policy.md](../dtype-policy.md), [bench-gpu-vs-torch.md](../bench-g
 | `backward`, `backward_seeded` | `ojas-autograd/src/tape.rs:1836`, `:1858` |
 | `TinyTrain` (a one-layer train loop used by tests) | `ojas-autograd/src/tiny.rs` (exported from `lib.rs`) |
 
-From the frozen-leaf test (`ojas-autograd/tests/frozen.rs:146-162`, trimmed):
+Adapted from the frozen-leaf test (`ojas-autograd/tests/frozen.rs:146-162`):
 
 ```rust
+use ojas_autograd::Tape;
+use ojas_core::{Budget, Tensor};
+use ojas_cpu::CpuBackend;
+
+let budget = Budget::new(1 << 20);
 let mut tape = Tape::new(CpuBackend::new(budget.clone()));
-let x = tape.leaf(t(&budget, 1, &[6, 16])).unwrap();
-// w1 and w2 come from tape.leaf(value), or tape.frozen_leaf(value) when frozen (:150-155)
+let x = tape.leaf(Tensor::from_f32(&vec![0.1; 6 * 16], &[6, 16], &budget).unwrap()).unwrap();
+let w1 = tape.frozen_leaf(Tensor::from_f32(&vec![0.2; 8 * 16], &[8, 16], &budget).unwrap()).unwrap();
+let w2 = tape.leaf(Tensor::from_f32(&vec![0.3; 4 * 8], &[4, 8], &budget).unwrap()).unwrap();
 let h = tape.linear(x, w1).unwrap();
 let y = tape.linear(h, w2).unwrap();
-tape.backward(y).unwrap();                    // the test passes `rows`, which is `y`
-let grads = [x, w1, w2].iter().map(|&v| tape.grad(v).map(bits)).collect();   // Option per leaf
+tape.backward(y).unwrap();
+let grads: Vec<Option<Vec<u32>>> = [x, w1, w2]
+    .iter()
+    .map(|&v| {
+        tape.grad(v)
+            .map(|g| g.to_f32_vec().unwrap().into_iter().map(f32::to_bits).collect())
+    })
+    .collect();
+assert!(grads[0].is_some() && grads[1].is_none() && grads[2].is_some());
 ```
 
 **Gotchas.**
@@ -136,17 +159,38 @@ let grads = [x, w1, w2].iter().map(|&v| tape.grad(v).map(bits)).collect();   // 
 | Muon NS5 constants, AdamW constants | `ojas-core/src/backend.rs:161-173` |
 | `CosineSchedule`, `LrSchedule` (enum), `HybridOptimizer`, `OptimGroup` | `ojas-cpu/src/schedule.rs:34`, `:205`; the last two are imported in `ojas-model/tests/trainer.rs:15-17` |
 
-From the G9 test, which trains 20 steps, saves, drops the trainer, resumes on a fresh backend and compares bit for bit (`ojas-model/tests/checkpoint.rs:178-222`, trimmed; config helper at `ojas-model/tests/checkpoint.rs:33-40`, described below):
+Adapted from the G9 test, which trains, saves, drops the trainer, and resumes on a fresh backend (`ojas-model/tests/checkpoint.rs:178-222`):
 
 ```rust
-let mut first = Trainer::new(exact(1 << 30), ModelSpec::tiny(), &host_params(5), reopen(&tmp), config()).unwrap();
-let mut got: Vec<_> = (0..20).map(|_| report(first.step().unwrap())).collect();
-first.save(&dir.ckpt()).unwrap();
-drop(first);
-let mut resumed = Trainer::resume_from(exact(1 << 30), &dir.ckpt(), reopen(&tmp), config()).unwrap();
-```
+use ojas_core::{Budget, Numerics};
+use ojas_cpu::{CosineSchedule, CpuBackend, LrSchedule};
+use ojas_data::TokenBin;
+use ojas_model::{init_params, ModelSpec, TrainConfig, Trainer};
 
-`config()` there is `TrainConfig::nanolab(BATCH, SEQ, ACCUM, 1337, schedule)` with a cosine `LrSchedule`, plus `tokenizer_hash` and `git_sha` set (`ojas-model/tests/checkpoint.rs:33-40`). `bin` is an ojas-data `TokenBin` (section 7); the tests build one with their own helper `token_bin`.
+let spec = ModelSpec::tiny();
+let schedule = LrSchedule::Cosine(CosineSchedule::new(2, 40).unwrap());
+let cfg = TrainConfig::nanolab(2, 32, 2, 1337, schedule);
+let params = init_params(&spec, 5, &Budget::new(1 << 30)).unwrap();
+
+let token_path = std::env::temp_dir().join("ojas-using-resume-tokens.bin");
+let bytes: Vec<u8> = (0u32..4_096)
+    .flat_map(|i| ((i % spec.vocab as u32) as u16).to_le_bytes())
+    .collect();
+std::fs::write(&token_path, &bytes).unwrap();
+let ckpt_dir = std::env::temp_dir().join("ojas-using-resume-ckpt");
+
+let backend = CpuBackend::new(Budget::new(1 << 30)).with_numerics(Numerics::Exact);
+let bin = TokenBin::open_headerless(&token_path).unwrap();
+let mut first = Trainer::new(backend, spec, &params, bin, cfg).unwrap();
+let _step1 = first.step().unwrap();
+first.save(&ckpt_dir).unwrap();
+drop(first);
+
+let backend2 = CpuBackend::new(Budget::new(1 << 30)).with_numerics(Numerics::Exact);
+let bin2 = TokenBin::open_headerless(&token_path).unwrap();
+let mut resumed = Trainer::resume_from(backend2, &ckpt_dir, bin2, cfg).unwrap();
+let _step2 = resumed.step().unwrap();
+```
 
 **Gotchas.**
 
@@ -179,19 +223,113 @@ let mut resumed = Trainer::resume_from(exact(1 << 30), &dir.ckpt(), reopen(&tmp)
 | Adapter checkpoint: `write_adapter_checkpoint`, `read_adapter_checkpoint` | `ojas-model/src/qwen35/adapters.rs:809`, `:1059` |
 | `ADAPTERS_FILE`, `MOMENTS_FILE`, `ADAPTER_LAYOUT_VERSION` | `ojas-model/src/qwen35/adapters.rs:73`, `:75`, `:71` |
 
-**CPU path.** Open a LoRA provider and hand it to `train`. From `ojas-model/tests/lm_trainer_resume.rs` (a CPU run on the widened tiny fixture, bitwise-resumable; the file header at `:1-6` states the gate), trimmed:
+**CPU path.** Open a LoRA provider and hand it to `train`. Adapted from `ojas-model/tests/lm_trainer_resume.rs` (a CPU run on the widened tiny fixture, bitwise-resumable; the file header at `:1-6` states the gate):
 
 ```rust
-TapeStepProvider::open_lora(          // :61
-    cpu(), DeviceHooks::default(),
-    OpenConfig { spec: spec(), prefix, base_path, base_id: BaseIdentity { file_name, sha256, quantizer: None },
-                 linears: DType::F32, table: DType::F32, widest: T, chunk: DEFAULT_CE_CHUNK,
-                 activations: ActivationCheckpoint::Off },
-    LoraInit { config: config(), targets: targets(), adapters: fixture_sites(&lora_file(), true) },
-).unwrap()
-// :122-134
-train(p, &mut NextToken::new(ACCUM).unwrap(), batches(n_batches), &config_for(dir),
-      &MonotonicClock::new(), resume, &mut Hooks::default())
+use std::path::PathBuf;
+
+use ojas_core::{Budget, DType, Numerics};
+use ojas_cpu::CpuBackend;
+use ojas_io::sha256::open_sha256_hex;
+use ojas_io::SafeTensors;
+use ojas_model::lora::LoraConfig;
+use ojas_model::qwen35::adapters::BaseIdentity;
+use ojas_model::qwen35::lm_objective::{NextToken, WindowBatch};
+use ojas_model::qwen35::{
+    lora_targets, DeviceHooks, LoraInit, OpenConfig, Qwen35Lora, Qwen35Mixer, Qwen35Spec,
+    TapeStepProvider, LORA_KINDS,
+};
+use ojas_model::{ActivationCheckpoint, DEFAULT_CE_CHUNK};
+use ojas_train::lappi::recipe::OptimizerRecipe;
+use ojas_train::lappi::run_control::{MonotonicClock, WallClockCap};
+use ojas_train::lappi::schedule::LrSchedule;
+use ojas_train::lappi::trainer::{
+    train, CheckpointPolicy, Hooks, TrainConfig, TrainError,
+};
+
+let spec = Qwen35Spec {
+    vocab: 8320,
+    hidden: 64,
+    intermediate: 128,
+    layers: vec![Qwen35Mixer::GatedDeltaNet, Qwen35Mixer::Attention],
+    q_heads: 2,
+    kv_heads: 1,
+    head_dim: 256,
+    rotary_dim: 64,
+    rope_theta: 1e4,
+    gdn_heads: 2,
+    gdn_key_dim: 128,
+    gdn_value_dim: 128,
+    conv_width: 4,
+    eps: 1e-6,
+    max_positions: None,
+    reserved_token_ids: Vec::new(),
+};
+let base_path = PathBuf::from("ojas-model/tests/fixtures/qwen35_tiny/model.safetensors");
+let sha256 = open_sha256_hex(&base_path).unwrap().1;
+let base_st = SafeTensors::open(&base_path).unwrap();
+let lora_cfg = LoraConfig::new(4, 8.0, 0.0).unwrap();
+let targets = lora_targets(&spec, &base_st, "model.", &LORA_KINDS).unwrap();
+let adapters = Qwen35Lora::empty(&spec);
+let backend = CpuBackend::new(Budget::new(1 << 30)).with_numerics(Numerics::Exact);
+
+let mut provider = TapeStepProvider::open_lora(
+    backend,
+    DeviceHooks::default(),
+    OpenConfig {
+        spec,
+        prefix: "model.".to_string(),
+        base_path,
+        base_id: BaseIdentity {
+            file_name: "model.safetensors".to_string(),
+            sha256,
+            quantizer: None,
+        },
+        linears: DType::F32,
+        table: DType::F32,
+        widest: 8,
+        chunk: DEFAULT_CE_CHUNK,
+        activations: ActivationCheckpoint::Off,
+    },
+    LoraInit {
+        config: lora_cfg,
+        targets,
+        adapters,
+    },
+)
+.unwrap();
+
+let batches: Vec<Result<WindowBatch, TrainError>> = (0..4u64)
+    .map(|i| {
+        let ids: Vec<u32> = (0..=8u64).map(|k| ((i * 997 + k * 37 + 11) % 8320) as u32).collect();
+        WindowBatch::full(i, &ids)
+    })
+    .collect();
+let train_cfg = TrainConfig {
+    schedule: LrSchedule::new(5e-3, 2, 1, 5e-4).unwrap(),
+    cap: WallClockCap::new(3600.0).unwrap(),
+    grad_accum: 2,
+    optimizer: OptimizerRecipe { lr: 5e-3, beta2: 0.999, lower_layers: None },
+    max_grad_norm: 1.0,
+    epoch: 0,
+    epochs: 1,
+    seed: 11,
+    checkpoint: Some(CheckpointPolicy {
+        dir: std::env::temp_dir().join("ojas-qwen35-ckpt"),
+        every: 2,
+    }),
+    eta: None,
+};
+let _res = train(
+    &mut provider,
+    &mut NextToken::new(2).unwrap(),
+    batches,
+    &train_cfg,
+    &MonotonicClock::new(),
+    None,
+    &mut Hooks::default(),
+)
+.unwrap();
 ```
 
 **Metal path.** Same provider, with two hooks that make the backend honour a frozen base and a child budget. The Metal hooks, from `ojas-qwen35/tests/gpu_tape_provider.rs:287-292`:
@@ -230,13 +368,44 @@ Depth: [ojas-model README](../../ojas-model/README.md) (its test index), [ojas-q
 | `DeviceDecoder::greedy_decode`, `generate` | `ojas-infer/src/device.rs:343`, `:370` |
 | `SamplingConfig`, `GenerateConfig`, `sample_token` | `ojas-infer/src/sample.rs:37`, `:79`, `:89` |
 
-From the sampling test (`ojas-infer/tests/sampling.rs:307-323`, trimmed):
+Adapted from the sampling test (`ojas-infer/tests/sampling.rs:307-323`):
 
 ```rust
-let mut cache = KvCache::for_model(&m, c.max_seq, &budget).unwrap();
-let out = m.generate(&prompt, &mut cache, &gen_cfg(hot.clone(), 77, 20, &[])).unwrap();
-// same seed -> same ids; temperature 0 equals greedy_decode:
-assert_eq!(greedy, m.greedy_decode(&prompt, &mut cache, 12).unwrap());
+use ojas_core::Budget;
+use ojas_infer::{CpuGpt, GenerateConfig, KvCache, SamplingConfig};
+use ojas_model::{init_params, ModelParams, ModelSpec};
+
+let budget = Budget::new(1 << 24);
+let spec = ModelSpec::tiny();
+let weights = ModelParams::from_flat(&spec, init_params(&spec, 7, &budget).unwrap()).unwrap();
+let m = CpuGpt::new(&spec, &weights).unwrap();
+let prompt = [3u32, 9, 14];
+
+let mut cache = KvCache::for_model(&m, spec.max_seq, &budget).unwrap();
+let hot_cfg = GenerateConfig {
+    sampling: SamplingConfig { temperature: 1.5, top_k: None, top_p: None },
+    seed: 77,
+    max_new_tokens: 20,
+    stop_tokens: Vec::new(),
+};
+let _out = m.generate(&prompt, &mut cache, &hot_cfg).unwrap();
+
+// temperature 0 equals greedy_decode:
+let mut cache_g = KvCache::for_model(&m, spec.max_seq, &budget).unwrap();
+let greedy = m
+    .generate(
+        &prompt,
+        &mut cache_g,
+        &GenerateConfig {
+            sampling: SamplingConfig { temperature: 0.0, top_k: None, top_p: None },
+            seed: 1,
+            max_new_tokens: 12,
+            stop_tokens: Vec::new(),
+        },
+    )
+    .unwrap();
+let mut cache_d = KvCache::for_model(&m, spec.max_seq, &budget).unwrap();
+assert_eq!(greedy, m.greedy_decode(&prompt, &mut cache_d, 12).unwrap());
 ```
 
 **Gotchas.**
@@ -260,13 +429,21 @@ assert_eq!(greedy, m.greedy_decode(&prompt, &mut cache, 12).unwrap());
 | `encode` (one scalar per piece), `encode_ordinary` (GPT-2 regex split), `decode`, `decode_ordinary` | `ojas-data/src/bpe.rs:236`, `:367`, `:331`, `:436` |
 | `check_gpt2_pre_tokenizer` | `ojas-data/src/bpe.rs:655` |
 
-From the sampler test (`ojas-data/tests/sampler.rs:66-76`, trimmed): 103 tokens with T = 8 give 12 windows, each visited once per epoch.
+Adapted from the sampler test (`ojas-data/tests/sampler.rs:66-76`): 103 tokens with T = 8 give 12 windows, each visited once per epoch.
 
 ```rust
-let mut s = BatchSampler::new(&tokens, cfg(t, 5, 7)).unwrap();   // seq_len t, batch 5, seed 7
+use ojas_data::{BatchSampler, SamplerConfig, TokenBin};
+
+let path = std::env::temp_dir().join("ojas-using-sampler-tokens.bin");
+let bytes: Vec<u8> = (0u16..103).flat_map(|i| i.to_le_bytes()).collect();
+std::fs::write(&path, &bytes).unwrap();
+let tokens = TokenBin::open_headerless(&path).unwrap();
+
+let cfg = SamplerConfig { seq_len: 8, batch: 5, seed: 7 };
+let mut s = BatchSampler::new(&tokens, cfg).unwrap();
 assert_eq!(s.windows_per_epoch(), 12);
-let before = s.cursor();                                          // DataCursor { shard: epoch, token_index: ordinal }
-let b = s.next_batch().unwrap();                                  // b.x, b.y: [batch, seq_len] u32
+let _before = s.cursor();                                         // DataCursor { shard: epoch, token_index: ordinal }
+let _b = s.next_batch().unwrap();                                 // b.x, b.y: [batch, seq_len] u32
 ```
 
 **Gotchas.**
@@ -291,14 +468,19 @@ let b = s.next_batch().unwrap();                                  // b.x, b.y: [
 | `CHECKPOINT_MAGIC` (`OJAS0001`), `CHECKPOINT_VERSION` | `ojas-core/src/checkpoint.rs:11`, `:13` |
 | `open_nofollow` | `ojas-io/src/open.rs:245` |
 
-From the bf16/f16 test (`ojas-io/tests/half_float.rs:179-207`, `:208`, trimmed):
+Adapted from the bf16/f16 test (`ojas-io/tests/half_float.rs:179-208`):
 
 ```rust
+use ojas_io::{encode_f32_as, encode_safetensors, SafeTensors, StDtype, TensorOut};
+
+let values = [1.0f32, -2.5, 0.1, 65504.0];
+let bf = encode_f32_as(StDtype::BF16, &values).unwrap();
 let file = encode_safetensors(
-    &[TensorOut { name: "b", dtype: StDtype::BF16, shape: &[2, 2], data: &bf }, /* "h" F16, "f" F32 */],
+    &[TensorOut { name: "b", dtype: StDtype::BF16, shape: &[2, 2], data: &bf }],
     &[],   // no metadata
 ).unwrap();
 let st = SafeTensors::parse(&file).unwrap();
+assert_eq!(st.info("b").unwrap().dtype, StDtype::BF16);
 ```
 
 **Gotchas.**
@@ -355,11 +537,18 @@ got, err := TrainStep(ctx, id)   // StepResult{Loss, GradNorm, MatrixLR, AdamLR,
 | `lloyd_fit`, `LloydConfig` | `ojas-cluster/src/lloyd.rs:75`, `:15` |
 | `fit_cpu`, `CpuPool` | `ojas-cluster/src/cpu.rs:2638`, `:616` |
 
-From `ojas-cluster/tests/cpu_and_lloyd.rs:400-403`:
+Adapted from `ojas-cluster/tests/cpu_and_lloyd.rs:400-403`:
 
 ```rust
+use ojas_cluster::{fit_cpu, CpuMath, CpuPool, EmeansConfig};
+use ojas_core::{Budget, Tensor};
+
+let budget = Budget::new(1 << 24);
+let rows: Vec<f32> = (0..64 * 4).map(|i| (i % 13) as f32 * 0.25).collect();
+let x_f32 = Tensor::from_f32(&rows, &[64, 4], &budget).unwrap();
+let cfg = EmeansConfig::new(4);
 let pool_pinned = CpuPool::new(Some(2)).expect("pool_pinned");
-let fit = fit_cpu(&pool_pinned, &x_f32, None, &cfg, CpuMath::Fast, &budget).expect("fast pinned");
+let _fit = fit_cpu(&pool_pinned, &x_f32, None, &cfg, CpuMath::Fast, &budget).expect("fast pinned");
 ```
 
 **Gotchas.**
@@ -402,6 +591,8 @@ To run a model against the gates you implement `ParityModel` and pass it to the 
 From `ojas-simd/tests/gemm.rs:57-65` (C = 10 + 3 x 4 accumulates; without accumulate it overwrites):
 
 ```rust
+use ojas_simd::sgemm_tile;
+
 let mut c = [10.0f32];
 sgemm_tile(1, 1, 1, &[3.0], 1, 1, &[4.0], 1, 1, &mut c, 1, true).unwrap();   // c == [22.0]
 sgemm_tile(1, 1, 1, &[3.0], 1, 1, &[4.0], 1, 1, &mut c, 1, false).unwrap();  // c == [12.0]
@@ -419,7 +610,18 @@ The bits of an output element depend only on that element's inputs and `k`, so s
 | `available_disk_bytes`, `measure_bandwidth` | re-exported at `ojas-device/src/lib.rs:27-32` |
 
 ```rust
-let plan = ResourcePlan::derive(&ResourcePolicy::new(10), &profile, &[] as &[Gpu]);   // plan.rs:435
+use ojas_device::{
+    Device, HostMemory, MemoryProbe, MemoryReport, ResourcePlan, ResourcePolicy, SystemProfile,
+};
+
+struct NoProbe;
+impl MemoryProbe for NoProbe {
+    fn kind(&self) -> Device { Device::Cpu }
+    fn memory_bytes(&self) -> MemoryReport { MemoryReport::Unknown }
+}
+
+let profile = SystemProfile::from_memory(HostMemory::all_unknown());
+let _plan = ResourcePlan::derive(&ResourcePolicy::new(10), &profile, &[] as &[NoProbe]);
 ```
 
 **Gotchas.**
