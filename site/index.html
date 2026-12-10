@@ -113,15 +113,15 @@
 </head>
 <body class="font-sans antialiased bg-[#08080a] text-slate-100 min-h-screen relative bg-grid" data-root="">
   <a class="skip-link" href="#main">Skip to content</a>
-  <div id="portfolioBar" class="relative z-[60] border-b border-white/10 bg-black text-slate-400 text-xs">
+  <nav id="portfolioBar" class="relative z-[60] border-b border-white/10 bg-black text-slate-400 text-xs" aria-label="Portfolio">
     <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-9 flex items-center justify-between gap-3">
       <a href="https://bharath.vbcr.dev/" class="inline-flex items-center gap-2 hover:text-white transition"><span aria-hidden="true">&larr;</span><img src="https://bharath.vbcr.dev/myAvatar-192x192.png" alt="" class="w-5 h-5 rounded-full border border-white/10" width="20" height="20"><span class="hidden sm:inline">Bharath Chandra Vaddaram</span></a>
-      <nav class="flex items-center gap-4" aria-label="Portfolio">
+      <div class="flex items-center gap-4">
         <a href="https://bharath.vbcr.dev/apps" class="hover:text-white transition">Projects</a>
         <a href="https://bharath.vbcr.dev/research" class="hover:text-white transition">Research</a>
-      </nav>
+      </div>
     </div>
-  </div>
+  </nav>
   <header class="sticky top-0 z-50 glass-nav" id="navbar">
     <div id="announcement" class="w-full bg-gradient-to-r from-brand-950 via-brand-900 to-black border-b border-brand-800/40 text-xs py-2 px-4 font-medium tracking-wide">
       <div class="max-w-7xl mx-auto flex flex-wrap items-center justify-center gap-x-3 gap-y-1">
@@ -155,7 +155,7 @@
         </button>
       </div>
     </div>
-    <nav id="mobileNav" class="xl:hidden hidden border-t border-white/10" aria-label="Site">
+    <nav id="mobileNav" class="xl:hidden hidden border-t border-white/10" aria-label="Mobile site">
       <div class="max-w-7xl mx-auto px-4 py-3 grid grid-cols-2 gap-1">
         <a href="#determinism" class="px-3 py-2.5 rounded-lg text-sm text-slate-300 hover:text-white hover:bg-white/5">Home</a><a href="#why" class="px-3 py-2.5 rounded-lg text-sm text-slate-300 hover:text-white hover:bg-white/5">Why ojas</a><a href="#benchmarks" class="px-3 py-2.5 rounded-lg text-sm text-slate-300 hover:text-white hover:bg-white/5">Benchmarks</a><a href="#roadmap" class="px-3 py-2.5 rounded-lg text-sm text-slate-300 hover:text-white hover:bg-white/5">Roadmap</a><a href="#guide" class="px-3 py-2.5 rounded-lg text-sm text-slate-300 hover:text-white hover:bg-white/5">Guide</a><a href="reference/" class="px-3 py-2.5 rounded-lg text-sm text-slate-300 hover:text-white hover:bg-white/5">Reference</a>
       </div>
@@ -1167,17 +1167,17 @@ cd go &amp;&amp; PKG_CONFIG_PATH="$PWD" go test -a -tags gusset_pkgconfig -count
             <h2 class="text-3xl sm:text-4xl font-extrabold tracking-tight text-white mb-6">Core concepts</h2>
             <div class="space-y-5">
               <div class="glass-card rounded-2xl p-5">
-                <h4 class="text-white font-semibold mb-2">Tensors are views</h4>
+                <h3 class="text-white font-semibold mb-2">Tensors are views</h3>
                 <p class="text-sm text-slate-300 leading-relaxed mb-3">A <span class="font-mono text-brand-300">Tensor</span> is a shape, strides, a dtype, and an explicit <span class="font-mono text-brand-300">byte_offset</span> into shared storage: an <span class="font-mono">Arc&lt;Vec&lt;u8&gt;&gt;</span> on the host or a backend's buffer on a device. <span class="font-mono">narrow</span> and <span class="font-mono">view</span> change the offset and shape without copying. Writing in place needs sole ownership of the storage, so a tensor shared with a view cannot be modified behind its back.</p>
                 <pre class="term rounded-xl bg-black/70 border border-white/10 p-3 text-slate-200">byte address of index i = byte_offset + Σₖ iₖ · strides[k] · dtype.size_bytes()</pre>
                 <p class="text-xs text-slate-400 mt-3">Host accessors such as <span class="font-mono">to_f32_vec</span> refuse a device tensor. <span class="font-mono">to_host</span> copies back explicitly and is counted by <span class="font-mono">device_readbacks()</span>.</p>
               </div>
               <div class="glass-card rounded-2xl p-5">
-                <h4 class="text-white font-semibold mb-2">Budgets refuse, they never clamp</h4>
+                <h3 class="text-white font-semibold mb-2">Budgets refuse, they never clamp</h3>
                 <p class="text-sm text-slate-300 leading-relaxed"><span class="font-mono text-brand-300">Budget::new(cap)</span> is an atomic byte counter. <span class="font-mono">try_reserve</span> returns a reservation or <span class="font-mono text-brand-300">CapacityExceeded { requested, cap, live }</span>. <span class="font-mono">Budget::child(cap)</span> charges its parent first and releases that charge if the child refuses. Backends charge outputs and scratch to the budget they were built with. Allocations outside it, such as <span class="font-mono">vec!</span>, <span class="font-mono">format!</span> and <span class="font-mono">thread::spawn</span>, can still abort on real memory exhaustion.</p>
               </div>
               <div class="glass-card rounded-2xl p-5">
-                <h4 class="text-white font-semibold mb-2">Two numerics tiers</h4>
+                <h3 class="text-white font-semibold mb-2">Two numerics tiers</h3>
                 <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 text-sm">
                   <div class="rounded-xl bg-black/50 border border-brand-500/30 p-4">
                     <p class="font-mono text-brand-300 mb-1">Numerics::Exact <span class="text-slate-500">(opt-in)</span></p>
@@ -1190,7 +1190,7 @@ cd go &amp;&amp; PKG_CONFIG_PATH="$PWD" go test -a -tags gusset_pkgconfig -count
                 </div>
               </div>
               <div class="glass-card rounded-2xl p-5">
-                <h4 class="text-white font-semibold mb-2">One Backend trait</h4>
+                <h3 class="text-white font-semibold mb-2">One Backend trait</h3>
                 <p class="text-sm text-slate-300 leading-relaxed mb-3"><span class="font-mono text-brand-300">ojas_core::Backend</span> is implemented by <span class="font-mono">CpuBackend</span>, <span class="font-mono">MetalBackend</span> and <span class="font-mono">WgpuBackend</span>. Each op has a forward and, where it trains, a backward:</p>
                 <div class="flex flex-wrap gap-1.5 text-[11px] font-mono">
                   <span class="px-2 py-1 rounded bg-white/5 border border-white/10 text-slate-300">embedding</span>
@@ -1214,7 +1214,7 @@ cd go &amp;&amp; PKG_CONFIG_PATH="$PWD" go test -a -tags gusset_pkgconfig -count
                 <p class="text-xs text-slate-400 mt-3">The trait's default <span class="font-mono">upload</span> and <span class="font-mono">permute</span> return <span class="font-mono">Unsupported</span>, so a backend that has not implemented them refuses the call instead of computing on the host.</p>
               </div>
               <div class="glass-card rounded-2xl p-5 overflow-x-auto">
-                <h4 class="text-white font-semibold mb-3">Errors: <span class="font-mono text-brand-300">OjasError</span></h4>
+                <h3 class="text-white font-semibold mb-3">Errors: <span class="font-mono text-brand-300">OjasError</span></h3>
                 <table class="w-full text-left text-xs min-w-[520px]">
                   <thead class="text-slate-500 font-mono uppercase text-[10px]">
                     <tr><th class="py-2 pr-4">Variant</th><th class="py-2">Returned when</th></tr>
@@ -1240,7 +1240,7 @@ cd go &amp;&amp; PKG_CONFIG_PATH="$PWD" go test -a -tags gusset_pkgconfig -count
             <p class="text-sm text-slate-400 mb-6">What each part does today, with its limits. A limit is a refusal, never a clamp.</p>
             <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
               <div class="glass-card rounded-2xl p-5">
-                <h4 class="text-white font-semibold mb-2">Tensors &amp; dtypes</h4>
+                <h3 class="text-white font-semibold mb-2">Tensors &amp; dtypes</h3>
                 <ul class="text-xs text-slate-300 space-y-1.5 leading-relaxed">
                   <li>DTypes <span class="font-mono">F32</span>, <span class="font-mono">Bf16</span>, <span class="font-mono">F16</span>, <span class="font-mono">U32</span>. CPU and wgpu accumulate in f32, and Metal does by default (opt-in bf16 accumulation: <span class="font-mono">with_bf16_accumulation</span>); linear and attention also take <span class="font-mono">Bf16</span> operands.</li>
                   <li>Zero-copy <span class="font-mono">narrow</span> and <span class="font-mono">view</span>; <span class="font-mono">permute</span> up to rank 8.</li>
@@ -1248,7 +1248,7 @@ cd go &amp;&amp; PKG_CONFIG_PATH="$PWD" go test -a -tags gusset_pkgconfig -count
                 </ul>
               </div>
               <div class="glass-card rounded-2xl p-5">
-                <h4 class="text-white font-semibold mb-2">Autograd</h4>
+                <h3 class="text-white font-semibold mb-2">Autograd</h3>
                 <ul class="text-xs text-slate-300 space-y-1.5 leading-relaxed">
                   <li><span class="font-mono">Tape</span> records embedding, linear, RMSNorm, QK-norm, RoPE, causal attention, the per-head gate, value residual, SiLU, mul, add, reshape, permute and cross-entropy, and walks backward from any node or from a seed you supply. A fused linear plus cross-entropy keeps the full logits off the tape.</li>
                   <li>Gradients are checked against f64 central differences (<span class="font-mono">central_diff</span>, <span class="font-mono">gradients_match</span>).</li>
@@ -1256,7 +1256,7 @@ cd go &amp;&amp; PKG_CONFIG_PATH="$PWD" go test -a -tags gusset_pkgconfig -count
                 </ul>
               </div>
               <div class="glass-card rounded-2xl p-5">
-                <h4 class="text-white font-semibold mb-2">Model &amp; trainer</h4>
+                <h3 class="text-white font-semibold mb-2">Model &amp; trainer</h3>
                 <ul class="text-xs text-slate-300 space-y-1.5 leading-relaxed">
                   <li><span class="font-mono text-brand-300">ojas-model</span> holds the nanolab GPT once: <span class="font-mono">ModelSpec</span> (the 124M default and a tiny CI spec), nanolab <span class="font-mono">state_dict</span> names, and an init where each parameter has its own counter RNG, so order never matters.</li>
                   <li>One block over a <span class="font-mono">Graph</span> trait, run by the tape to train and by <span class="font-mono">Eval</span> to decode.</li>
@@ -1265,7 +1265,7 @@ cd go &amp;&amp; PKG_CONFIG_PATH="$PWD" go test -a -tags gusset_pkgconfig -count
                 </ul>
               </div>
               <div class="glass-card rounded-2xl p-5">
-                <h4 class="text-white font-semibold mb-2">Go API</h4>
+                <h3 class="text-white font-semibold mb-2">Go API</h3>
                 <ul class="text-xs text-slate-300 space-y-1.5 leading-relaxed">
                   <li>Load or create a model, open a trainer over a token bin, step it, save, resume, tokenize and sample, all in process. See the <a href="#doc-go" class="text-brand-300 hover:text-white underline underline-offset-2">Go API reference</a>.</li>
                   <li>Weights never cross the boundary, and a step reads back only its loss.</li>
@@ -1274,7 +1274,7 @@ cd go &amp;&amp; PKG_CONFIG_PATH="$PWD" go test -a -tags gusset_pkgconfig -count
                 </ul>
               </div>
               <div class="glass-card rounded-2xl p-5">
-                <h4 class="text-white font-semibold mb-2">Qwen3.5 provider</h4>
+                <h3 class="text-white font-semibold mb-2">Qwen3.5 provider</h3>
                 <ul class="text-xs text-slate-300 space-y-1.5 leading-relaxed">
                   <li>Qwen3.5 trains on the Tape through <span class="font-mono">TapeStepProvider</span> (CPU or Metal). <span class="font-mono text-brand-300">ojas-qwen35</span> holds the host-neutral half of that route (config reader, tensor names, optimizer groups, state format), has no training step, and is empty off macOS.</li>
                   <li>Its config reader refuses every field the step does not implement, by name, before tessl reads a byte.</li>
@@ -1282,7 +1282,7 @@ cd go &amp;&amp; PKG_CONFIG_PATH="$PWD" go test -a -tags gusset_pkgconfig -count
                 </ul>
               </div>
               <div class="glass-card rounded-2xl p-5">
-                <h4 class="text-white font-semibold mb-2">Backends</h4>
+                <h3 class="text-white font-semibold mb-2">Backends</h3>
                 <ul class="text-xs text-slate-300 space-y-1.5 leading-relaxed">
                   <li><span class="font-mono text-brand-300">CPU</span>: 1 to 1024 threads (<span class="font-mono">CPU_THREAD_CEILING</span>; the Go and C API caps a CPU session at 256), Exact or Fast. NEON and AVX2+FMA kernels in <span class="font-mono">ojas-simd</span>.</li>
                   <li><span class="font-mono text-brand-300">Metal</span>: 101 of the 107 Backend methods, device-resident, through tessl, with tiled causal attention (relu, slice, bilinear and group-norm backward are refused trait defaults). Head dim at most 256.</li>
@@ -1291,7 +1291,7 @@ cd go &amp;&amp; PKG_CONFIG_PATH="$PWD" go test -a -tags gusset_pkgconfig -count
                 </ul>
               </div>
               <div class="glass-card rounded-2xl p-5">
-                <h4 class="text-white font-semibold mb-2">Optimizers</h4>
+                <h3 class="text-white font-semibold mb-2">Optimizers</h3>
                 <ul class="text-xs text-slate-300 space-y-1.5 leading-relaxed">
                   <li><span class="font-mono">adamw_step</span>: PyTorch single-tensor order, decay first, eps 1e-8 outside the square root.</li>
                   <li><span class="font-mono">muon_ns5_step</span>: five Newton–Schulz iterations in f32 on CPU, Metal and wgpu.</li>
@@ -1300,7 +1300,7 @@ cd go &amp;&amp; PKG_CONFIG_PATH="$PWD" go test -a -tags gusset_pkgconfig -count
                 </ul>
               </div>
               <div class="glass-card rounded-2xl p-5">
-                <h4 class="text-white font-semibold mb-2">Inference</h4>
+                <h3 class="text-white font-semibold mb-2">Inference</h3>
                 <ul class="text-xs text-slate-300 space-y-1.5 leading-relaxed">
                   <li><span class="font-mono">argmax_token</span> refuses a non-finite row instead of returning token 0.</li>
                   <li><span class="font-mono">sample_token</span>: temperature, top-k, top-p, seeded; temperature 0 is greedy.</li>
@@ -1308,7 +1308,7 @@ cd go &amp;&amp; PKG_CONFIG_PATH="$PWD" go test -a -tags gusset_pkgconfig -count
                 </ul>
               </div>
               <div class="glass-card rounded-2xl p-5">
-                <h4 class="text-white font-semibold mb-2">Data &amp; IO</h4>
+                <h3 class="text-white font-semibold mb-2">Data &amp; IO</h3>
                 <ul class="text-xs text-slate-300 space-y-1.5 leading-relaxed">
                   <li><span class="font-mono">TokenBin</span> reader and a seeded epoch batch sampler that visits every window once.</li>
                   <li>GPT-2 BPE, checked against tiktoken on 20 reference strings.</li>
@@ -1348,7 +1348,7 @@ cd go &amp;&amp; PKG_CONFIG_PATH="$PWD" go test -a -tags gusset_pkgconfig -count
               </table>
             </div>
             <div class="glass-card rounded-2xl p-5">
-              <h4 class="text-white font-semibold mb-3">Matching errors with <span class="font-mono">errors.Is</span></h4>
+              <h3 class="text-white font-semibold mb-3">Matching errors with <span class="font-mono">errors.Is</span></h3>
               <div class="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-2 text-xs">
                 <p><span class="font-mono text-brand-300">ojas.ErrCapacity</span> <span class="text-slate-400">a byte budget, the process memory ceiling, the 64-model table, or the model's context length</span></p>
                 <p><span class="font-mono text-brand-300">ojas.ErrNonFinite</span> <span class="text-slate-400">a NaN or infinity; the step committed nothing</span></p>
@@ -1404,7 +1404,7 @@ cd go &amp;&amp; PKG_CONFIG_PATH="$PWD" go test -a -tags gusset_pkgconfig -count
             <p class="text-xs text-slate-500 mb-6 leading-relaxed">The latest full workspace run, <!--count:ws.date-->2026-12-05<!--/count--> at <span class="font-mono"><!--count:ws.commit-->a9c807b<!--/count--></span>: <!--count:ws.passed-->4353<!--/count--> passed, <!--count:ws.failed-->0<!--/count--> failed, <!--count:ws.ignored-->99<!--/count--> ignored across <!--count:ws.suites-->447<!--/count--> suites, with Metal and wgpu on the real GPU. The per-crate counts above come from the older run of <!--count:crates.date-->2026-12-05<!--/count-->, and the Go suite passed <!--count:go.passed-->55<!--/count--> of <!--count:go.passed-->55<!--/count-->. docs/status.md has the records.</p>
             <div class="grid grid-cols-1 md:grid-cols-2 gap-4 mb-5">
               <div class="rounded-2xl border border-emerald-500/20 bg-emerald-500/5 p-5">
-                <h4 class="text-white font-semibold mb-3">Works and is tested</h4>
+                <h3 class="text-white font-semibold mb-3">Works and is tested</h3>
                 <ul class="space-y-2 text-xs text-slate-300 leading-relaxed">
                   <li class="flex gap-2"><span class="ok shrink-0" aria-hidden="true">✓</span>The Backend ops per backend are tabulated in docs/op-coverage.md (CPU overrides 97 of 107 methods, Metal 101, wgpu the nanolab GPT op set), with parity tests against the CPU and one shared shape contract.</li>
                   <li class="flex gap-2"><span class="ok shrink-0" aria-hidden="true">✓</span>Multi-head attention on <span class="font-mono">Tape</span> through <span class="font-mono">permute</span>, gradchecked against an f64 forward.</li>
@@ -1417,7 +1417,7 @@ cd go &amp;&amp; PKG_CONFIG_PATH="$PWD" go test -a -tags gusset_pkgconfig -count
                 </ul>
               </div>
               <div class="rounded-2xl border border-amber-500/20 bg-amber-500/5 p-5">
-                <h4 class="text-white font-semibold mb-3">Not built, or not yet measured</h4>
+                <h3 class="text-white font-semibold mb-3">Not built, or not yet measured</h3>
                 <ul class="space-y-2 text-xs text-slate-300 leading-relaxed">
                   <li class="flex gap-2"><span class="text-amber-400 shrink-0" aria-hidden="true">–</span>A recorded full 124M nanolab training run. CI trains the tiny spec; <span class="font-mono">docs/status.md</span> records no larger run.</li>
                   <li class="flex gap-2"><span class="text-amber-400 shrink-0" aria-hidden="true">–</span>bf16 accumulation on CPU and wgpu, ReLU backward on Metal, GELU and ReLU on wgpu, and ReLU². CPU and wgpu accumulate in f32 (bf16 is an optional autocast region and <span class="font-mono">Bf16</span> operands; Metal has opt-in true bf16 accumulation). SiLU and sigmoid run forward and backward on CPU and Metal; erf-GELU and tanh-GELU run forward and backward on CPU and Metal; ReLU runs forward on both and backward on CPU only.</li>
@@ -1427,7 +1427,7 @@ cd go &amp;&amp; PKG_CONFIG_PATH="$PWD" go test -a -tags gusset_pkgconfig -count
               </div>
             </div>
             <div class="glass-card rounded-2xl p-5">
-              <h4 class="text-white font-semibold mb-2">Where ojas trails PyTorch</h4>
+              <h3 class="text-white font-semibold mb-2">Where ojas trails PyTorch</h3>
               <p class="text-xs text-slate-300 leading-relaxed">On the GPU, ojas is slower than torch MPS on most rows of the paired benchmark. The last round ran on a GPU that read 100% busy throughout, so every row failed its spread gate and only the direction is verified; ojas leads on a few rows, among them attention backward at head dim 64, and <span class="font-mono">clip_grad_norm</span> against torch 2.13&ndash;2.14 only (against the 2.15 nightly the comparison is unpaired: 8.45 ms for torch, 7.45 ms for ojas on another day). On the CPU, the reproducible Exact tier&rsquo;s 512&times;768&times;768 linear forward takes 2.50 ms against torch&rsquo;s 1.17&ndash;1.20 ms, the default Fast tier is level on the large linears, and small elementwise ops still trail: add backward 7.94&ndash;8.52&times; and mul forward 1.15&ndash;1.23&times; torch&rsquo;s time in the 2026-10-04 pairs. The ranked rows are in <span class="font-mono">docs/bench-gpu-vs-torch.md</span> and <span class="font-mono">docs/pytorch-parity-plan.md</span>.</p>
             </div>
           </article>
@@ -1443,7 +1443,7 @@ cd go &amp;&amp; PKG_CONFIG_PATH="$PWD" go test -a -tags gusset_pkgconfig -count
               <li class="glass-card rounded-xl p-4 text-slate-300"><span class="font-mono text-brand-400 mr-1">6</span>The device is explicit; there is never a silent CPU fallback.</li>
             </ol>
             <div class="glass-card rounded-2xl p-5">
-              <h4 class="text-white font-semibold mb-2">Before you send a change</h4>
+              <h3 class="text-white font-semibold mb-2">Before you send a change</h3>
               <ul class="text-xs text-slate-300 space-y-1.5 leading-relaxed mb-4">
                 <li>A fix ships with a test that fails on the code before the fix.</li>
                 <li>A new failure mode is a typed error with a test, not a log line or a skip. A GPU test fails when its device is missing.</li>
