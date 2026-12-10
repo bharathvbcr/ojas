@@ -58,7 +58,7 @@ impl MetalBackend {
         self.refuse_bf16_attention_backward(OP)?;
         // The head-dim cap is the same on every device, so it is checked
         // before the device-dependent TensorOps refusal.
-        let geom = attn_launch(OP, &dims)?;
+        let mut geom = attn_launch(OP, &dims, false)?;
         if !self.link.has_tensorops() {
             return Err(OjasError::Unsupported {
                 op: OP,
@@ -67,27 +67,24 @@ impl MetalBackend {
                     .to_string(),
             });
         }
+        let bf16_native = self.attn_bf16_native();
+        geom.bf16_native = bf16_native;
         // The log-sum-exp stays F32 (the validator refuses a Bf16 one).
-        let [q, k, v, output, grad_output] =
-            [q, k, v, output, grad_output].map(|t| self.widened(t));
-        let (q, k, v, output, grad_output) = (q?, k?, v?, output?, grad_output?);
+        let (qt, qa) = self.attn_operand(OP, q, bf16_native)?;
+        let (kt, ka) = self.attn_operand(OP, k, bf16_native)?;
+        let (vt, va) = self.attn_operand(OP, v, bf16_native)?;
+        let output = self.widened(output)?;
+        let (_gt, ga) = self.attn_operand(OP, grad_output, bf16_native)?;
         let bias = opts.bias.map(|b| self.widened(b)).transpose()?;
-        let args = [
-            self.f32(OP, &q)?,
-            self.f32(OP, &k)?,
-            self.f32(OP, &v)?,
-            self.f32(OP, &output)?,
-            self.f32(OP, lse)?,
-            self.f32(OP, &grad_output)?,
-        ];
+        let args = [qa, ka, va, self.f32(OP, &output)?, self.f32(OP, lse)?, ga];
         let bias_arg = bias.as_ref().map(|b| self.f32(OP, b)).transpose()?;
         let lens = opts
             .key_lens
             .map(|l| self.arg(OP, l, DType::U32))
             .transpose()?;
         let geom = bwd_geom(OP, geom, &dims, &opts, bias_grad)?;
-        let scratch = product(OP, lse_shape(q.shape()))?;
-        let mut shapes: Vec<&[usize]> = vec![q.shape(), k.shape(), v.shape()];
+        let scratch = product(OP, lse_shape(qt.shape()))?;
+        let mut shapes: Vec<&[usize]> = vec![qt.shape(), kt.shape(), vt.shape()];
         if let (true, Some(b)) = (bias_grad, bias.as_ref()) {
             shapes.push(b.shape());
         }

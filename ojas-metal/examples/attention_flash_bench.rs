@@ -259,10 +259,8 @@ mod bench {
         Ran {
             flash: m.kernel_dispatches("ojas_attn_fwd_d32"),
             scalar: m.kernel_dispatches("ojas_attn_gen_fwd"),
-            part: m.kernel_dispatches("ojas_xattn_part_d32")
-                + m.kernel_dispatches("ojas_xattn_part_d16"),
-            combine: m.kernel_dispatches("ojas_xattn_combine_d32")
-                + m.kernel_dispatches("ojas_xattn_combine_d16"),
+            part: 0,
+            combine: m.kernel_dispatches("ojas_attn_splitk_combine"),
         }
     }
 
@@ -631,8 +629,8 @@ mod bench {
             }
             if r.padq {
                 let pq = metal
-                    .attention_forward_padq(&q, &k, &v, opts())
-                    .expect("pad-q");
+                    .attention_forward(&q, &k, &v, opts())
+                    .expect("attention_forward");
                 metal.sync().expect("sync");
                 let pqv = pq
                     .to_host(&budget)
@@ -640,7 +638,7 @@ mod bench {
                     .to_f32_vec()
                     .expect("f32");
                 let dp = max_abs(&s2v, &pqv);
-                note.push_str(&format!(" vs pad-q {dp:.2e}"));
+                note.push_str(&format!(" vs fwd {dp:.2e}"));
                 if dp > 1e-5 {
                     println!("# CORRECTNESS FAIL {}: {note}", r.name);
                     failed = true;
@@ -862,14 +860,8 @@ mod bench {
             }
             if r.padq {
                 arms.push((
-                    "pad-q",
-                    Box::new(|| {
-                        drop(
-                            metal
-                                .attention_forward_padq(&q, &k, &v, opts())
-                                .expect("pq"),
-                        )
-                    }),
+                    "attention_forward",
+                    Box::new(|| drop(metal.attention_forward(&q, &k, &v, opts()).expect("fwd"))),
                 ));
             }
             // The bias rows' baseline, timed in the same interleaved rounds.

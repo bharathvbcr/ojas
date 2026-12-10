@@ -455,9 +455,16 @@ fn results_do_not_depend_on_the_thread_count() {
             let many = check(&backend(threads, Numerics::Exact), c, 300 + n as u64, 5e-5);
             assert_eq!(one, many, "{c:?}: {threads} threads changed the bits");
         }
-        // Fast shares the row kernels: same bits as Exact.
-        let fast = check(&backend(3, Numerics::Fast), c, 300 + n as u64, 5e-5);
-        assert_eq!(one, fast, "{c:?}: Fast changed the bits");
+        // Fast uses the unified blocked GEMM engine: accurate against f64 and
+        // bit-identical across thread counts.
+        let fast_one = check(&backend(1, Numerics::Fast), c, 300 + n as u64, 5e-5);
+        for threads in [2, 3, 5] {
+            let fast_many = check(&backend(threads, Numerics::Fast), c, 300 + n as u64, 5e-5);
+            assert_eq!(
+                fast_one, fast_many,
+                "{c:?}: Fast {threads} threads changed the bits"
+            );
+        }
     }
 }
 

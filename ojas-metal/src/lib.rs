@@ -2,9 +2,9 @@
 //!
 //! [`MetalBackend`] runs every `ojas_core::Backend` method but the defaults named
 //! below on device-resident tensors at any shape the kernels index, with head dimension
-//! at most `METAL_MAX_GENERAL_HEAD_DIM` (256); the causal attention forward
-//! runs to `METAL_MAX_HEAD_DIM` (512), as does a non-causal `attention_forward`
-//! that routes to tessl's `encoder_attn`. The trait defaults apply to
+//! at most `METAL_MAX_GENERAL_HEAD_DIM` (256) for backward and non-TensorOps fallback,
+//! and up to `METAL_MAX_HEAD_DIM` (512) for TensorOps forward (`causal_sdpa_forward` and
+//! `attention_forward`). The trait defaults apply to
 //! `group_norm_backward` (refuses) and `autocast_region` (a default on every backend);
 //! `causal_sdpa_backward_recompute` is an override that checks the gradient shape, the
 //! forward's validation, the bf16 refusal and the backward's head-dim limit before its forward
@@ -39,7 +39,7 @@ mod memory;
 mod permute;
 
 pub use backend::{MetalBackend, MetalBuffer, METAL_TOPK_MAX_K};
-pub use link::{Conv2dTensorOps, UploadCounts, WaitCounts};
+pub use link::{AttentionPrecision, Conv2dTensorOps, UploadCounts, WaitCounts};
 pub use memory::MetalMemory;
 
 #[cfg(all(target_os = "macos", feature = "metal"))]

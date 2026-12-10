@@ -27,10 +27,13 @@
 
 use std::ops::Range;
 
-use ojas_core::{attention_scale, exp_exact, AttentionBias, AttentionDims, Budget, OjasError};
+use ojas_core::{
+    attention_scale, exp_exact, AttentionBias, AttentionDims, Budget, Numerics, OjasError,
+};
 
 use super::{
-    dot_up, fill_parts, mix_values, pack_keys, row, saxpy_up, score_range, softmax_range, TASK_WORK,
+    dot_up, fill_parts, flash, mix_values, pack_keys, row, saxpy_up, score_range, softmax_range,
+    Dims, TASK_WORK,
 };
 use crate::pool::{scoped, Exec};
 use crate::validate::{nonfinite, product, room_for, shape};
@@ -53,17 +56,17 @@ pub(crate) struct Extras<'a> {
 /// Kernel geometry from [`AttentionDims`].
 #[derive(Clone, Copy)]
 pub(crate) struct Geom {
-    batch: usize,
-    heads: usize,
-    kv_heads: usize,
-    q_len: usize,
-    kv_len: usize,
-    dim: usize,
-    scale: f32,
-    causal: bool,
-    window: Option<usize>,
-    radius: Option<usize>,
-    bias: Option<AttentionBias>,
+    pub(super) batch: usize,
+    pub(super) heads: usize,
+    pub(super) kv_heads: usize,
+    pub(super) q_len: usize,
+    pub(super) kv_len: usize,
+    pub(super) dim: usize,
+    pub(super) scale: f32,
+    pub(super) causal: bool,
+    pub(super) window: Option<usize>,
+    pub(super) radius: Option<usize>,
+    pub(super) bias: Option<AttentionBias>,
 }
 
 impl Geom {
@@ -95,17 +98,76 @@ impl Geom {
         })
     }
 
-    /// Query heads that share one KV head.
-    fn rep(&self) -> usize {
-        self.heads / self.kv_heads
+    /// Convert causal SDPA [`Dims`] into a unified [`Geom`] for the blocked
+    /// `Numerics::Fast` engine.
+    pub(super) fn from_sdpa(d: Dims) -> Self {
+        Geom {
+            batch: d.batch,
+            heads: d.heads,
+            kv_heads: d.kv_heads,
+            q_len: d.time,
+            kv_len: d.time,
+            dim: d.dim,
+            scale: d.scale,
+            causal: true,
+            window: d.window,
+            radius: None,
+            bias: None,
+        }
     }
 
-    fn q_plane_len(&self) -> usize {
+    /// Query heads that share one KV head.
+    pub(super) fn rep(&self) -> usize {
+        if self.kv_heads == 0 || self.kv_heads == self.heads {
+            1
+        } else {
+            self.heads / self.kv_heads
+        }
+    }
+
+    pub(super) fn q_plane_len(&self) -> usize {
         self.q_len * self.dim
     }
 
-    fn kv_plane_len(&self) -> usize {
+    pub(super) fn kv_plane_len(&self) -> usize {
         self.kv_len * self.dim
+    }
+
+    pub(super) fn kv_plane(&self, q_plane: usize) -> usize {
+        let rep = self.rep();
+        (q_plane / self.heads) * self.kv_heads + (q_plane % self.heads) / rep
+    }
+
+    /// Tight union `[lo, hi)` of keys visible to any query row in `qb..qb + nq`
+    /// for a batch row whose key length is `len`.
+    pub(super) fn block_keys(&self, len: usize, qb: usize, nq: usize) -> Range<usize> {
+        let mut lo = usize::MAX;
+        let mut hi = 0usize;
+        for i in qb..qb + nq {
+            let r = self.keys(len, i);
+            if !r.is_empty() {
+                lo = lo.min(r.start);
+                hi = hi.max(r.end);
+            }
+        }
+        if lo < hi {
+            lo..hi
+        } else {
+            0..0
+        }
+    }
+
+    /// Upper bound on keys spanned by any block of at most `bq` query rows,
+    /// used for upfront `Budget` scratch reservation.
+    pub(super) fn max_block_keys(&self, bq: usize) -> usize {
+        if self.causal {
+            self.window
+                .map_or(self.kv_len, |w| (bq + w.saturating_sub(1)).min(self.kv_len))
+        } else if let Some(r) = self.radius {
+            bq.saturating_add(r.saturating_mul(2)).min(self.kv_len)
+        } else {
+            self.kv_len
+        }
     }
 
     fn checked_q_len(&self, op: &'static str) -> Result<usize, OjasError> {
@@ -134,7 +196,7 @@ impl Geom {
     /// tessl's encoder writes it); without key lengths `len` is `Tk` and no
     /// row is padding. Cross-attention (`Tq != Tk`) has no such
     /// correspondence: its queries see every key below `len`.
-    fn keys(&self, len: usize, i: usize) -> Range<usize> {
+    pub(super) fn keys(&self, len: usize, i: usize) -> Range<usize> {
         let len = len.min(self.kv_len);
         if self.q_len == self.kv_len && i >= len {
             return 0..0;
@@ -166,12 +228,12 @@ impl Geom {
     }
 
     /// The key length of batch row `b`.
-    fn len_of(&self, lens: Option<&[u32]>, b: usize) -> usize {
+    pub(super) fn len_of(&self, lens: Option<&[u32]>, b: usize) -> usize {
         lens.map_or(self.kv_len, |l| (l[b] as usize).min(self.kv_len))
     }
 
     /// The `Tk` bias values added to query `i` of head `h` of batch `b`.
-    fn bias_row<'a>(
+    pub(super) fn bias_row<'a>(
         &self,
         bias: Option<&'a [f32]>,
         b: usize,
@@ -186,7 +248,7 @@ impl Geom {
     }
 
     /// Multiply-adds of one pass over every key: `B*H*Tq*Tk*D`.
-    fn work(&self) -> usize {
+    pub(super) fn work(&self) -> usize {
         self.batch
             .saturating_mul(self.heads)
             .saturating_mul(self.q_len)
@@ -313,6 +375,12 @@ pub(crate) fn attention_forward(
         ));
     }
     check_extras(op, &g, &extras, true)?;
+    if g.q_len == 0 || g.dim == 0 || q_len == 0 {
+        return Ok(());
+    }
+    if exec.numerics == Numerics::Fast {
+        return flash::forward(op, budget, exec, [q, k, v], extras, g, [out, lse]);
+    }
     let planes = g.batch * g.heads;
     let work = g.work();
     let tasks = (work / TASK_WORK).min(exec.pool.threads().saturating_mul(2));
@@ -471,6 +539,20 @@ pub(crate) fn attention_backward(
         ));
     }
     check_extras(op, &g, &extras, true)?;
+    if g.q_len == 0 || g.dim == 0 || q_len == 0 {
+        return Ok(());
+    }
+    if exec.numerics == Numerics::Fast {
+        return flash::backward(
+            op,
+            budget,
+            exec,
+            [q, k, v, lse, grad_y],
+            extras,
+            g,
+            [gq, gk, gv],
+        );
+    }
     // One KV group is an independent reduction: its `rep` query heads are
     // contiguous and accumulate into the same grad_k / grad_v in increasing
     // query-head order, so a group is never split.
@@ -616,6 +698,20 @@ pub(crate) fn bias_backward(
         return Err(shape(op, "attention bias gradient lengths do not match"));
     }
     check_extras(op, &g, &extras, true)?;
+    if g.q_len == 0 || g.dim == 0 || q_len == 0 {
+        return Ok(());
+    }
+    if exec.numerics == Numerics::Fast {
+        return flash::bias_backward(
+            op,
+            budget,
+            exec,
+            [q, k, v, lse, grad_y],
+            extras,
+            g,
+            grad_bias,
+        );
+    }
     let planes = bias.batch * bias.heads;
     let inflight = in_flight(exec, g.work(), planes);
     let _hold = room_for(op, budget, backward_scratch(op, &g, inflight)?)?;

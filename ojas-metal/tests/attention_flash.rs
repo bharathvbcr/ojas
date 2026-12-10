@@ -32,16 +32,14 @@ use ojas_metal::MetalBackend;
 
 const FLASH: &str = "ojas_attn_fwd_d32";
 const SCALAR: &str = "ojas_attn_gen_fwd";
-/// Split-K's pipelines, one per head dim it covers.
-const PART: [&str; 2] = ["ojas_xattn_part_d32", "ojas_xattn_part_d16"];
-const COMBINE: [&str; 2] = ["ojas_xattn_combine_d32", "ojas_xattn_combine_d16"];
+/// Generic split-K combine pipeline used by unified TensorOps split-K.
+const COMBINE: &str = "ojas_attn_splitk_combine";
 
 /// The attention kernels one call encoded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Ran {
     flash: u64,
     scalar: u64,
-    part: u64,
     combine: u64,
 }
 
@@ -49,19 +47,16 @@ impl Ran {
     const FLASH: Ran = Ran {
         flash: 1,
         scalar: 0,
-        part: 0,
         combine: 0,
     };
     const SCALAR: Ran = Ran {
         flash: 0,
         scalar: 1,
-        part: 0,
         combine: 0,
     };
     const SPLITK: Ran = Ran {
-        flash: 0,
+        flash: 1,
         scalar: 0,
-        part: 1,
         combine: 1,
     };
 }
@@ -70,8 +65,7 @@ fn snapshot(m: &MetalBackend) -> Ran {
     Ran {
         flash: m.kernel_dispatches(FLASH),
         scalar: m.kernel_dispatches(SCALAR),
-        part: PART.iter().map(|n| m.kernel_dispatches(n)).sum(),
-        combine: COMBINE.iter().map(|n| m.kernel_dispatches(n)).sum(),
+        combine: m.kernel_dispatches(COMBINE),
     }
 }
 
@@ -80,7 +74,6 @@ fn since(m: &MetalBackend, before: Ran) -> Ran {
     Ran {
         flash: now.flash - before.flash,
         scalar: now.scalar - before.scalar,
-        part: now.part - before.part,
         combine: now.combine - before.combine,
     }
 }

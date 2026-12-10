@@ -484,10 +484,6 @@ fn causal_sdpa_and_general_attention_accumulate_in_bf16() {
         "scalar32 f32",
         m.attention_forward_saving_scalar(&q32, &k32, &v32, opts32),
     );
-    let yp_f32 = ok(
-        "padq f32",
-        m.attention_forward_padq(&q32, &k32, &v32, opts32),
-    );
 
     m.set_bf16_accumulation(true);
     let (yf_bf16, _) = ok(
@@ -502,15 +498,10 @@ fn causal_sdpa_and_general_attention_accumulate_in_bf16() {
         "scalar32 bf16",
         m.attention_forward_saving_scalar(&q32, &k32, &v32, opts32),
     );
-    let yp_bf16 = ok(
-        "padq bf16",
-        m.attention_forward_padq(&q32, &k32, &v32, opts32),
-    );
     ok("sync 32 routes", m.sync());
     assert_ne!(bits(&yf_bf16), bits(&yf_f32));
     assert_ne!(bits(&ys_bf16), bits(&ys_f32));
     assert_ne!(bits(&ysc_bf16), bits(&ysc_f32));
-    assert_ne!(bits(&yp_bf16), bits(&yp_f32));
 
     m.set_bf16_accumulation(false);
 }

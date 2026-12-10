@@ -312,19 +312,31 @@ fn fast_matches_exact_and_f64_across_the_kernel_cutoff() {
     );
 }
 
-/// At or below 256 positions Fast keeps the per-row kernel; above it the
-/// blocked kernel must actually run (its bits differ from Exact's).
+/// Under Numerics::Fast the unified blocked GEMM engine runs at every
+/// sequence length (including short sequences <= 256), while remaining
+/// thread-count deterministic.
 #[test]
-fn fast_takes_the_blocked_kernel_only_above_256_positions() {
+fn fast_takes_the_blocked_kernel_across_all_sequence_lengths() {
     let _serial = serial();
-    let fast = backend(7, Numerics::Fast);
+    let fast1 = backend(1, Numerics::Fast);
+    let fast7 = backend(7, Numerics::Fast);
     let exact = backend(7, Numerics::Exact);
-    for (time, blocked) in [(256usize, false), (257, true), (1024, true)] {
+    for time in [32usize, 128, 256, 257, 1024] {
         let f = Fixture::new([1, 2, time, 64], 0x5eed + time as u64, 1.0);
         let t = f.tensors();
-        let (a, b) = (run(&fast, &t), run(&exact, &t));
-        let same = (0..4).all(|i| bits(&a[i]) == bits(&b[i]));
-        assert_eq!(same, !blocked, "T = {time}: Fast == Exact bits is {same}");
+        let (a1, a7, b) = (run(&fast1, &t), run(&fast7, &t), run(&exact, &t));
+        // Thread-count bit-identical under Fast:
+        for i in 0..4 {
+            assert_eq!(
+                bits(&a1[i]),
+                bits(&a7[i]),
+                "T = {time} {}: 1 vs 7 threads differed",
+                NAMES[i]
+            );
+        }
+        // Blocked GEMM uses exp2_affine + SIMD GEMM, so its bits differ from Exact:
+        let same = (0..4).all(|i| bits(&a7[i]) == bits(&b[i]));
+        assert!(!same, "T = {time}: expected blocked GEMM to run under Fast");
     }
 }
 
@@ -557,4 +569,104 @@ fn sdpa_budget_is_sharp_balanced_and_covers_the_heap() {
         "uncharged heap growth:\n{}",
         failures.join("\n")
     );
+}
+
+#[test]
+fn general_attention_fast_gqa_is_deterministic_across_threads_and_adaptive_on_short_seq() {
+    let _serial = serial();
+    let fast1 = backend(1, Numerics::Fast);
+    let fast4 = backend(4, Numerics::Fast);
+    let exact = backend(4, Numerics::Exact);
+
+    for (b, h, hkv, tq, tk, d, causal) in [
+        (2usize, 6usize, 2usize, 1usize, 1usize, 32usize, false),
+        (2, 6, 2, 7, 13, 32, false),
+        (2, 6, 2, 16, 16, 64, true),
+        (1, 8, 2, 48, 80, 64, false),
+    ] {
+        let mut s = 0x5150_u64 + (tq * 31 + tk * 17 + d) as u64;
+        let mut mk = |shape: &[usize]| -> Tensor {
+            let n: usize = shape.iter().product();
+            let mut v = Vec::with_capacity(n);
+            for _ in 0..n {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1);
+                let x = ((s >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0;
+                v.push(x * 0.5);
+            }
+            Tensor::from_f32(&v, shape, &Budget::new(HUGE)).unwrap()
+        };
+        let q = mk(&[b, h, tq, d]);
+        let k = mk(&[b, hkv, tk, d]);
+        let v = mk(&[b, hkv, tk, d]);
+        let gy = mk(&[b, h, tq, d]);
+        let opts = ojas_core::AttentionOpts {
+            causal,
+            ..ojas_core::AttentionOpts::default()
+        };
+
+        let (y1, lse1) = fast1.attention_forward_saving(&q, &k, &v, opts).unwrap();
+        let g1 = fast1
+            .attention_backward(&q, &k, &v, &y1, &lse1, &gy, opts, false)
+            .unwrap();
+        let (y4, lse4) = fast4.attention_forward_saving(&q, &k, &v, opts).unwrap();
+        let g4 = fast4
+            .attention_backward(&q, &k, &v, &y4, &lse4, &gy, opts, false)
+            .unwrap();
+
+        // Bit-identical across thread counts under Numerics::Fast.
+        assert_eq!(y1.f32_slice().unwrap(), y4.f32_slice().unwrap());
+        assert_eq!(lse1.f32_slice().unwrap(), lse4.f32_slice().unwrap());
+        assert_eq!(g1.q.f32_slice().unwrap(), g4.q.f32_slice().unwrap());
+        assert_eq!(g1.k.f32_slice().unwrap(), g4.k.f32_slice().unwrap());
+        assert_eq!(g1.v.f32_slice().unwrap(), g4.v.f32_slice().unwrap());
+
+        // Close to Numerics::Exact.
+        let (ye, lsee) = exact.attention_forward_saving(&q, &k, &v, opts).unwrap();
+        let ge = exact
+            .attention_backward(&q, &k, &v, &ye, &lsee, &gy, opts, false)
+            .unwrap();
+        for (name, got, want) in [
+            ("y", y4.f32_slice().unwrap(), ye.f32_slice().unwrap()),
+            ("dq", g4.q.f32_slice().unwrap(), ge.q.f32_slice().unwrap()),
+            ("dk", g4.k.f32_slice().unwrap(), ge.k.f32_slice().unwrap()),
+            ("dv", g4.v.f32_slice().unwrap(), ge.v.f32_slice().unwrap()),
+        ] {
+            let max_diff = got
+                .iter()
+                .zip(want.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                max_diff < 1e-4,
+                "[{b},{h}/{hkv},{tq},{tk},{d}] causal={causal} {name}: max_diff={max_diff}"
+            );
+        }
+    }
+}
+
+#[test]
+fn general_attention_fast_budget_enforces_capacity_exceeded() {
+    let _serial = serial();
+    let setup = backend(4, Numerics::Fast);
+    let be = backend(4, Numerics::Fast);
+    let f = Fixture::new([1, 4, 64, 64], 0x9911, 1.0);
+    let t = f.tensors();
+    let opts = ojas_core::AttentionOpts::default();
+    let (y, lse) = setup
+        .attention_forward_saving(&t[0], &t[1], &t[2], opts)
+        .unwrap();
+
+    // Forward with tiny budget must fail cleanly with CapacityExceeded.
+    let fwd_op = |b: &CpuBackend| {
+        b.attention_forward(&t[0], &t[1], &t[2], opts)
+            .map(|o| vec![o])
+    };
+    assert!(with_room(&be, 128, &fwd_op).is_none());
+
+    // Backward with tiny budget must fail cleanly with CapacityExceeded.
+    let bwd_op = |b: &CpuBackend| {
+        b.attention_backward(&t[0], &t[1], &t[2], &y, &lse, &t[3], opts, false)
+            .map(|g| vec![g.q, g.k, g.v])
+    };
+    assert!(with_room(&be, 128, &bwd_op).is_none());
 }
