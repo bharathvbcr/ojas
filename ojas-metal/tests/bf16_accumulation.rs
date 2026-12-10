@@ -107,16 +107,22 @@ fn bf16_accumulation_toggle_and_budget_inheritance() {
     assert!(!m.bf16_accumulation(), "default is f32 accumulation");
     let mb = m.with_bf16_accumulation(true);
     assert!(mb.bf16_accumulation());
-    assert!(m.bf16_accumulation());
+    assert!(
+        !m.bf16_accumulation(),
+        "with_bf16_accumulation must not mutate sibling handles"
+    );
     let sub = mb.with_budget(Budget::new(64 * 1024 * 1024));
     assert!(sub.bf16_accumulation());
+    m.set_bf16_accumulation(true);
+    assert!(m.bf16_accumulation());
     m.set_bf16_accumulation(false);
     assert!(!m.bf16_accumulation());
 }
 
 #[test]
 fn linear_forward_and_backward_accumulate_in_bf16() {
-    let m = metal().with_bf16_accumulation(false);
+    let m = metal();
+    m.set_bf16_accumulation(false);
     let k = 32usize;
     let row = absorbing_row(k);
     let ones = vec![1.0f32; k];
@@ -231,7 +237,8 @@ fn linear_forward_and_backward_accumulate_in_bf16() {
 
 #[test]
 fn conv2d_im2col_pointwise_depthwise_and_transpose_accumulate_in_bf16() {
-    let m = metal().with_bf16_accumulation(false);
+    let m = metal();
+    m.set_bf16_accumulation(false);
     let c = 32usize;
     let row = absorbing_row(c);
     let ones = vec![1.0f32; c];
@@ -352,7 +359,8 @@ fn conv2d_im2col_pointwise_depthwise_and_transpose_accumulate_in_bf16() {
 
 #[test]
 fn causal_sdpa_and_general_attention_accumulate_in_bf16() {
-    let m = metal().with_bf16_accumulation(false);
+    let m = metal();
+    m.set_bf16_accumulation(false);
     for &d in &[16usize, 32, 64, 128, 256] {
         // Construct q = absorbing_row(d), k = [1, 1, ...], so q . k differs between
         // bf16 accumulation (1.0) and f32 accumulation (> 1.03).
@@ -517,7 +525,8 @@ fn causal_sdpa_and_general_attention_accumulate_in_bf16() {
 
 #[test]
 fn cached_attention_and_per_head_gate_accumulate_in_bf16() {
-    let m = metal().with_bf16_accumulation(false);
+    let m = metal();
+    m.set_bf16_accumulation(false);
 
     // Cached attention: single split (kv_len=8) and multi-split (kv_len=128).
     for &kv_len in &[8usize, 128usize] {
@@ -952,7 +961,8 @@ fn seq_mean_and_l2_normalize_accumulate_in_bf16() {
 /// The backward refuses (ft-4e2e0193) instead of returning those gradients.
 #[test]
 fn attention_backward_is_refused_under_bf16_accumulation() {
-    let m = metal().with_bf16_accumulation(false);
+    let m = metal();
+    m.set_bf16_accumulation(false);
     let (b, h, kvh, t, d) = (1usize, 2usize, 1usize, 4usize, 32usize);
     let q = up(&m, &rand(&[b, h, t, d], 601, 1.0));
     let k = up(&m, &rand(&[b, kvh, t, d], 602, 1.0));
@@ -1048,7 +1058,8 @@ fn attention_backward_is_refused_under_bf16_accumulation() {
 /// (the trait default ran a full forward on the device first).
 #[test]
 fn attention_backward_recompute_refuses_before_any_dispatch() {
-    let m = metal().with_bf16_accumulation(false);
+    let m = metal();
+    m.set_bf16_accumulation(false);
     let (b, h, kvh, t, d) = (1usize, 2usize, 1usize, 4usize, 32usize);
     let q = up(&m, &rand(&[b, h, t, d], 701, 1.0));
     let k = up(&m, &rand(&[b, kvh, t, d], 702, 1.0));
