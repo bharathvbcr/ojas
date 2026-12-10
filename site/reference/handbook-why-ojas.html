@@ -1,0 +1,347 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Why ojas · ojas reference</title>
+  <meta name="description" content="_Read at ojas d405669 plus the uncommitted working tree, 2026-11-22. Claims carry file:line evidence; where code and this page disagree, the code wins._">
+  <meta name="keywords" content="ojas, why ojas, rust deep learning, machine learning, pytorch alternative, neural network, autograd, tensors, metal, wgpu">
+  <meta name="author" content="Bharath Chandra Vaddaram">
+  <meta name="robots" content="index, follow">
+  <meta name="theme-color" content="#08080a">
+  <link rel="canonical" href="https://ojas.vbcr.dev/reference/handbook-why-ojas.html">
+  <meta property="og:type" content="article">
+  <meta property="og:site_name" content="ojas">
+  <meta property="og:url" content="https://ojas.vbcr.dev/reference/handbook-why-ojas.html">
+  <meta property="og:title" content="Why ojas · ojas reference">
+  <meta property="og:description" content="_Read at ojas d405669 plus the uncommitted working tree, 2026-11-22. Claims carry file:line evidence; where code and this page disagree, the code wins._">
+  <meta property="og:image" content="https://ojas.vbcr.dev/assets/ojas-og.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="Why ojas · ojas reference">
+  <meta property="og:locale" content="en_US">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Why ojas · ojas reference">
+  <meta name="twitter:description" content="_Read at ojas d405669 plus the uncommitted working tree, 2026-11-22. Claims carry file:line evidence; where code and this page disagree, the code wins._">
+  <meta name="twitter:image" content="https://ojas.vbcr.dev/assets/ojas-og.png">
+  <meta name="twitter:image:alt" content="Why ojas · ojas reference">
+  <link rel="icon" href="../assets/favicon-32.png" type="image/png" sizes="32x32">
+  <link rel="apple-touch-icon" href="../assets/apple-touch-icon.png" sizes="180x180">
+  <link rel="manifest" href="../site.webmanifest">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Fira+Code:wght@400;500;600&family=Plus+Jakarta+Sans:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>tailwind.config={darkMode:'class',theme:{extend:{colors:{brand:{50:'#fff1f2',100:'#ffe4e6',200:'#fecdd3',300:'#fda4af',400:'#fb7185',500:'#f43f5e',600:'#e11d48',700:'#be123c',800:'#9f1239',900:'#881337',950:'#4c0519',crimson:'#ff2d55',ruby:'#d90429',flame:'#ff4b2b',glow:'#ff3366'}},fontFamily:{sans:['"Plus Jakarta Sans"','system-ui','-apple-system','sans-serif'],mono:['"Fira Code"','ui-monospace','monospace']},boxShadow:{'glow-red':'0 0 35px -5px rgba(255,45,85,0.35)','glow-subtle':'0 0 20px -5px rgba(255,45,85,0.15)'}}}}</script>
+  <link rel="stylesheet" href="../assets/ojas.css">
+  <link rel="stylesheet" href="../assets/reference.css">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "TechArticle",
+    "headline": "Why ojas · ojas reference",
+    "description": "_Read at ojas d405669 plus the uncommitted working tree, 2026-11-22. Claims carry file:line evidence; where code and this page disagree, the code wins._",
+    "url": "https://ojas.vbcr.dev/reference/handbook-why-ojas.html",
+    "image": "https://ojas.vbcr.dev/assets/ojas-og.png",
+    "author": {
+      "@type": "Person",
+      "name": "Bharath Chandra Vaddaram",
+      "url": "https://bharath.vbcr.dev/"
+    },
+    "publisher": {
+      "@type": "Organization",
+      "name": "ojas",
+      "url": "https://ojas.vbcr.dev"
+    }
+  }
+  </script>
+</head>
+<body class="font-sans antialiased bg-[#08080a] text-slate-100 min-h-screen relative bg-grid">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="sticky top-0 z-50 glass-nav">
+    <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-3">
+      <a href="../" class="flex items-center gap-3 shrink-0">
+        <img src="../assets/ojas-tile-512.png" alt="ojas" class="w-9 h-9" width="36" height="36">
+        <span class="text-xl font-extrabold tracking-wider font-mono text-gradient-red">ojas</span>
+      </a>
+      <nav class="flex items-center gap-1 text-sm" aria-label="Site">
+        <a href="../#labs" class="hidden sm:inline px-2.5 py-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/5 transition">Labs</a>
+        <a href="../#benchmarks" class="hidden sm:inline px-2.5 py-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/5 transition">Benchmarks</a>
+        <a href="../#guide" class="px-2.5 py-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/5 transition">Guide</a>
+        <a href="./" class="px-2.5 py-1.5 rounded-lg text-white bg-white/10 transition" aria-current="page">Reference</a>
+        <a href="https://github.com/bharathvbcr/ojas" rel="noopener" class="px-2.5 py-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/5 transition">GitHub</a>
+      </nav>
+    </div>
+  </header>
+  <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 grid lg:grid-cols-[16rem_minmax(0,1fr)] xl:grid-cols-[16rem_minmax(0,1fr)_13rem] gap-8">
+    <aside class="ref-side"><details class="lg:open-always" open>
+<summary class="lg:hidden">Reference pages</summary>
+<nav class="ref-nav" aria-label="Reference">
+<a href="./" class="ref-nav-home">All reference pages</a>
+<p class="ref-nav-cat">Handbook</p>
+<ul>
+<li><a href="handbook.html">ojas guide</a></li>
+<li><a href="handbook-for-ai-agents.html">Field guide for AI coding agents</a></li>
+<li><a href="handbook-getting-started.html">Getting started with ojas</a></li>
+<li><a href="handbook-limitations-and-known-issues.html">Limitations and known issues</a></li>
+<li><a href="handbook-specifications.html">ojas specifications: the contracts in one place</a></li>
+<li><a href="handbook-using-ojas.html">Using ojas: a feature guide</a></li>
+<li><a href="handbook-why-ojas.html" class="current" aria-current="page">Why ojas</a></li>
+</ul>
+<p class="ref-nav-cat">Design and contracts</p>
+<ul>
+<li><a href="adapter-checkpoint.html">Adapter checkpoint, layout version 1</a></li>
+<li><a href="adaptive-resources.html">Adaptive resources audit</a></li>
+<li><a href="architecture.html">ojas Architecture &amp; System Design</a></li>
+<li><a href="backends.html">Hardware Backends &amp; Device Architecture</a></li>
+<li><a href="checkpoint-v1.html">Checkpoint v1 Specification</a></li>
+<li><a href="data-formats.html">Image data formats</a></li>
+<li><a href="dtype-policy.html">Dtype Policy (v1)</a></li>
+<li><a href="framework-design.html">Framework layer design (approved; items 1–13 landed)</a></li>
+<li><a href="io-ownership.html">Decision: ojas owns safetensors IO and checkpoints</a></li>
+<li><a href="modular-extensions.html">Modular Compute Extensions Architecture</a></li>
+<li><a href="op-coverage.html">Op Coverage — nanolab Default GPT</a></li>
+<li><a href="shape-contract.html">Shape contract: ojas_core::shapes</a></li>
+</ul>
+<p class="ref-nav-cat">Status and plans</p>
+<ul>
+<li><a href="baseline.html">p0-env Baseline</a></li>
+<li><a href="lappi-lora-mac-runbook.html">Runbook: Lappi decision-model LoRA on the M5 Pro, bf16 then quantised (2026-10-17)</a></li>
+<li><a href="metal-deferred-faults.html">Metal deferred-fault contract</a></li>
+<li><a href="pytorch-parity-plan.html">PyTorch parity plan</a></li>
+<li><a href="status.html">ojas Status &amp; Verification Matrix</a></li>
+<li><a href="status-archive-2026-10-05.html">ojas Status Archive: test runs through 2026-10-05</a></li>
+<li><a href="typed-storage-plan.html">Typed Host Storage: Plan</a></li>
+<li><a href="unification-plan.html">Unification Plan: ojas as the Training Framework, tessl as the Metal Extension</a></li>
+</ul>
+<p class="ref-nav-cat">Benchmarks</p>
+<ul>
+<li><a href="bench-cpu-vs-torch.html">CPU Reference versus PyTorch CPU Benchmarks</a></li>
+<li><a href="bench-gpu-vs-torch.html">GPU Backends versus PyTorch MPS</a></li>
+<li><a href="bench-plots.html">Benchmark Plots, Every Result Folder</a></li>
+</ul>
+<p class="ref-nav-cat">Audits</p>
+<ul>
+<li><a href="audit.html">Audit Notes &amp; Structural Defect Countermeasures</a></li>
+<li><a href="audit-close.html">Audit Close &amp; Liveness Verification</a></li>
+<li><a href="audit-cpu-hot.html">CPU hot path for one step</a></li>
+<li><a href="audit-larger-step.html">Larger-step section times</a></li>
+<li><a href="audit-phase2.html">Phase 2 audit</a></li>
+<li><a href="audit-phase3.html">Phase 3 audit</a></li>
+<li><a href="audit-resources.html">Resource governor audit</a></li>
+</ul>
+<p class="ref-nav-cat">Crates</p>
+<ul>
+<li><a href="readme.html">Project README</a></li>
+<li><a href="crate-ojas-autograd.html">ojas-autograd</a></li>
+<li><a href="crate-ojas-capi.html">ojas-capi</a></li>
+<li><a href="crate-ojas-cluster.html">ojas-cluster</a></li>
+<li><a href="crate-ojas-core.html">ojas-core</a></li>
+<li><a href="crate-ojas-cpu.html">ojas-cpu</a></li>
+<li><a href="crate-ojas-data.html">ojas-data</a></li>
+<li><a href="crate-ojas-device.html">ojas-device</a></li>
+<li><a href="crate-ojas-gusset-engine.html">ojas-gusset-engine</a></li>
+<li><a href="crate-ojas-hip.html">ojas-hip</a></li>
+<li><a href="crate-ojas-infer.html">ojas-infer</a></li>
+<li><a href="crate-ojas-io.html">ojas-io</a></li>
+<li><a href="crate-ojas-kernels.html">ojas-kernels</a></li>
+<li><a href="crate-ojas-metal.html">ojas-metal</a></li>
+<li><a href="crate-ojas-model.html">ojas-model</a></li>
+<li><a href="crate-ojas-oracle.html">ojas-oracle</a></li>
+<li><a href="crate-ojas-qwen35.html">ojas-qwen35</a></li>
+<li><a href="crate-ojas-simd.html">ojas-simd</a></li>
+<li><a href="crate-ojas-wgpu.html">ojas-wgpu</a></li>
+</ul>
+</nav>
+</details></aside>
+    <main id="main" class="min-w-0">
+      <p class="ref-crumb"><a href="./">Reference</a> / Handbook</p>
+      <article class="prose-ojas">
+<h1 id="why-ojas">Why ojas <a class="anchor" href="#why-ojas" aria-label="Link to this section">#</a></h1>
+<p>_Read at ojas d405669 plus the uncommitted working tree, 2026-11-22. Claims carry file:line evidence; where code and this page disagree, the code wins._</p>
+<p>This page says what problem ojas targets, the rules it holds itself to and where the code enforces each one, what it deliberately does not do, how it splits work with tessl, sparsl and gusset, and what is true today. Where a statement comes from a doc rather than code it is marked. The other guide pages are listed in <a href="handbook.html">README.md</a>.</p>
+<h2 id="the-problems-it-targets">The problems it targets <a class="anchor" href="#the-problems-it-targets" aria-label="Link to this section">#</a></h2>
+<p>ojas states its goal in one sentence: a Go or Rust caller can train and serve the nanolab GPT without Python (<code>docs/framework-design.md:9</code>). The rest follows from what that needs.</p>
+<div class="table-wrap"><table>
+<thead><tr><th>Problem</th><th>What ojas does about it</th><th>Evidence</th></tr></thead>
+<tbody>
+<tr><td>A training run that gives different bits on a different machine or thread count cannot be debugged or compared</td><td><code>Numerics::Exact</code> fixes the order of every reduction; the CPU backend&#39;s result does not depend on thread count</td><td><code>AGENTS.md:50-54</code>; test <code>the_thread_count_does_not_change_a_bit</code>, <code>ojas-cpu/tests/spatial.rs:733</code></td></tr>
+<tr><td>A GPU backend that quietly runs on the CPU invalidates every benchmark and every claim about the GPU</td><td>A backend that cannot run an op returns an error; device probing never turns &#34;no GPU&#34; into a CPU device</td><td><code>AGENTS.md:47-49</code>; <code>ojas-device/src/lib.rs:133-140</code></td></tr>
+<tr><td>Out-of-memory kills the process, often mid-step</td><td>Allocations are charged to a <code>Budget</code> first and refused, not clamped</td><td><code>ojas-core/src/budget.rs:289</code>; <code>AGENTS.md:55-57</code></td></tr>
+<tr><td>Each backend validates shapes differently, so a malformed call fails differently per device</td><td>Pure <code>*_dims</code> validators run before a backend reserves memory or dispatches</td><td><code>ojas-core/src/shapes.rs:1-7</code></td></tr>
+<tr><td>A Go service wants to train and serve a model without a Python runtime or IPC</td><td>The Rust engine runs in the Go process through gusset; Go sends paths, token ids and options</td><td><code>go/README.md:3</code></td></tr>
+<tr><td>&#34;It matches PyTorch&#34; is usually asserted, not tested</td><td>Golden fixtures exported from torch gate the model and the backward passes, with no Python at test time</td><td><code>ojas-oracle/README.md:1-3</code></td></tr>
+</tbody></table></div>
+<h2 id="design-principles-and-where-each-is-enforced">Design principles, and where each is enforced <a class="anchor" href="#design-principles-and-where-each-is-enforced" aria-label="Link to this section">#</a></h2>
+<p>Each principle below is a rule a change must keep (<code>AGENTS.md:45</code>). The &#34;Enforced by&#34; column names code; the &#34;Caveat&#34; column names where the claim is narrower than the slogan.</p>
+<div class="table-wrap"><table>
+<thead><tr><th>Principle</th><th>Enforced by</th><th>Caveat</th></tr></thead>
+<tbody>
+<tr><td>No silent fallback</td><td><code>OjasError::Unsupported { op, detail }</code> (<code>ojas-core/src/error.rs:98</code>); the Go <code>DeviceCUDA</code> selector is reserved and <code>LoadModel</code>, <code>NewModel</code> and <code>Resume</code> refuse it (<code>go/api.go:96-107</code>); <code>require_kind</code> returns <code>DeviceMismatch</code> when kinds differ (<code>ojas-device/src/lib.rs:127</code>)</td><td>The rule is stated for GPU backends. It is a convention each backend follows, not a type-level guarantee (inferred)</td></tr>
+<tr><td>Exact numerics are bit-identical</td><td><code>Numerics</code> has <code>Exact</code> as its enum default (<code>ojas-core/src/backend.rs:40-45</code>); parallel passes split whole rows, never a sum (<code>AGENTS.md:50-54</code>)</td><td><code>Exact</code> is the enum default, not every backend&#39;s default: <code>MetalBackend</code> is constructed with <code>Numerics::Fast</code> (<code>ojas-metal/src/backend.rs:301</code>, documented at <code>:51</code>). On Metal, Exact bit-identity with the CPU holds only when no value is subnormal, because the Apple GPU path flushes subnormals to zero (<code>ojas-core/src/backend.rs:59-65</code>, citing tessl card ft-02eec315), and Metal <code>Exact</code> covers only a listed set of GEMMs while still reporting <code>Exact</code> (<code>ojas-metal/src/backend.rs:305-339</code>). On the CPU, cross-entropy&#39;s <code>ln</code> comes from the platform libm, so loss bits match across thread counts, not across platforms (<code>ojas-core/src/backend.rs:31-35</code>). See <a href="handbook-specifications.html#3-numerics">specifications.md</a> for the full scope</td></tr>
+<tr><td>Budgets refuse, they never clamp</td><td><code>Budget::try_reserve</code> charges the whole ancestor chain and returns <code>OjasError::CapacityExceeded { requested, cap, live }</code> (<code>ojas-core/src/budget.rs:289</code>, <code>ojas-core/src/error.rs:43</code>)</td><td>Before refusing, and only when the request could ever fit, <code>try_reserve</code> asks each registered trim handler to free cache and retries the charge after each handler that freed something (<code>ojas-core/src/budget.rs:296-310</code>). Allocations outside the budget are not covered: <code>docs/architecture.md:103</code> notes <code>vec!</code>, <code>format!</code> and <code>thread::spawn</code> can still abort</td></tr>
+<tr><td>Validate at the boundary</td><td><code>ojas_core::shapes</code> validators read only dtype and shape and are called before budget or dispatch (<code>ojas-core/src/shapes.rs:1-7</code>); <code>ojas-wgpu</code> calls them (<code>ojas-wgpu/src/backend.rs:798</code>); the CPU refuses non-finite operands with <code>OjasError::NonFinite</code> (<code>ojas-cpu/src/validate.rs:25</code>)</td><td>Validators do not check placement, NaN, token-id ranges or device limits; those stay with each backend (<code>ojas-core/src/shapes.rs:27-30</code>)</td></tr>
+<tr><td>Safe Rust</td><td><code>#![forbid(unsafe_code)]</code> in <code>ojas-core</code> (<code>lib.rs:9</code>), <code>ojas-cpu</code> (<code>:67</code>), <code>ojas-autograd</code> (<code>:11</code>), <code>ojas-metal</code> (<code>:18</code>), <code>ojas-wgpu</code> (<code>:14</code>), <code>ojas-capi</code> (<code>:13</code>), <code>ojas-model</code> (<code>:20</code>) and others</td><td><code>ojas-simd</code> and <code>ojas-device</code> use <code>deny</code> and allow <code>unsafe</code> blocks (<code>ojas-simd/src/lib.rs:69</code>, <code>ojas-device/src/lib.rs:10</code>); <code>ojas-hip</code> lifts <code>forbid</code> when its device feature is on (<code>ojas-hip/src/lib.rs:16</code>); <code>ojas-gusset-engine</code> is the C ABI and holds <code>unsafe</code> (<code>AGENTS.md:74-82</code>; the crate sets no lint, <code>rg</code> of its <code>lib.rs</code> finds neither). Release builds keep <code>overflow-checks = true</code> (<code>Cargo.toml</code>, <code>[profile.release]</code>)</td></tr>
+<tr><td>Evidence-backed claims</td><td>Docs label claims verified, reported, inferred or unverified (<code>docs/status.md:5-9</code>); <code>AGENTS.md:175</code> has a &#34;Claims and evidence&#34; section; <code>docs/data/test-runs.json</code> labels its own counts &#34;UNVERIFIED PROVENANCE&#34; (<code>docs/data/test-runs.json:7</code>)</td><td>A convention for authors; nothing mechanical stops an unlabelled claim. Several docs are stale, see <a href="handbook.html#doc-drift-noticed">README.md</a></td></tr>
+</tbody></table></div>
+<p><code>OjasError</code> is <code>#[non_exhaustive]</code> and says why: a <code>match</code> outside <code>ojas-core</code> needs a wildcard arm that fails closed, so an unknown error is never success (<code>ojas-core/src/error.rs:12-17</code>). The variants (<code>ojas-core/src/error.rs:18-110</code>) are <code>Shape</code>, <code>Dtype</code>, <code>OutOfRange</code>, <code>NonFinite</code>, <code>UnsupportedHeadDim</code>, <code>CapacityExceeded</code>, <code>Poisoned</code>, <code>DeviceLost</code>, <code>WaitTimeout</code>, <code>Backend</code>, <code>Unsupported</code> and <code>Placement</code>; their contracts are on <a href="handbook-specifications.html">specifications.md</a>.</p>
+<h2 id="what-a-violation-looks-like-to-a-caller">What a violation looks like to a caller <a class="anchor" href="#what-a-violation-looks-like-to-a-caller" aria-label="Link to this section">#</a></h2>
+<div class="table-wrap"><table>
+<thead><tr><th>You see</th><th>It means</th><th>Where it is defined</th></tr></thead>
+<tbody>
+<tr><td><code>OjasError::CapacityExceeded { requested, cap, live }</code></td><td>The request would pass a configured cap, or the allocator refused it; the cap is not lowered to fit</td><td><code>ojas-core/src/error.rs:41-47</code></td></tr>
+<tr><td><code>OjasError::Unsupported { op, detail }</code></td><td>This backend does not run the op; nothing ran on the host instead</td><td><code>ojas-core/src/error.rs:98</code></td></tr>
+<tr><td><code>OjasError::DeviceLost { backend, detail }</code></td><td>The device can no longer run work; loss is permanent, open a new backend</td><td><code>ojas-core/src/error.rs:49-60</code></td></tr>
+<tr><td><code>OjasError::WaitTimeout { .. }</code></td><td>A bounded wait ran out; the work is slow, not faulted, and the call is retryable only at the next sync point</td><td><code>ojas-core/src/error.rs:61-88</code></td></tr>
+<tr><td><code>OjasError::Shape</code> or <code>Dtype</code> with the op name</td><td>A validator refused the call before any budget was taken, with the same variant on every backend</td><td><code>ojas-core/src/shapes.rs:1-7</code></td></tr>
+</tbody></table></div>
+<p>The <code>WaitTimeout</code> rule matters in practice: if the work was already committed, do not run the closure again, call <code>sync</code> until it returns <code>Ok</code> (<code>ojas-core/src/error.rs:61-73</code>).</p>
+<h2 id="scope-training-first">Scope: training first <a class="anchor" href="#scope-training-first" aria-label="Link to this section">#</a></h2>
+<p>ojas is &#34;the universal, training-first framework&#34; (<code>AGENTS.md:29-34</code>). What that means in the code:</p>
+<ul>
+<li><strong>One model definition, two executors.</strong> <code>ojas-model</code> defines the nanolab GPT once; it is recorded on the autograd tape for training and run eagerly for decoding (<code>ojas-infer/README.md</code>, <code>docs/framework-design.md:35</code>).
+</li>
+<li><strong>Training loop pieces live in ojas, not in extensions.</strong> Shape validation, autocast, budget accounting, optimizer scalar formation, the <code>Tape</code> and the loop live once in <code>ojas-core</code> and the crates above it (<code>AGENTS.md:63-73</code>). tessl says the same from its side (<code>../tessl/AGENTS.md:28</code>).
+</li>
+<li><strong>One provider seam for fine-tuning.</strong> <code>StepProvider</code> in <code>ojas-core/src/step.rs:292</code> is what a training loop drives; the Qwen3.5 route trains through <code>TapeStepProvider</code> on CPU and Metal (<code>AGENTS.md:26</code>, <code>docs/status.md:90</code>).
+</li>
+<li><strong>Inference is supported but is not the product.</strong> ojas does sampling and eval; Mac inference engines (prefill, decode, ICB, quantization, KV caches) are tessl&#39;s product (<code>AGENTS.md:63-73</code>).
+</li>
+</ul>
+<h3 id="non-goals-and-not-yet">Non-goals and not-yet <a class="anchor" href="#non-goals-and-not-yet" aria-label="Link to this section">#</a></h3>
+<p>The repository has no section titled &#34;non-goals&#34;. The list below is built from explicit statements, and each line says whether the source calls it a decision or only says it is absent.</p>
+<div class="table-wrap"><table>
+<thead><tr><th>Item</th><th>Status</th><th>Evidence</th></tr></thead>
+<tbody>
+<tr><td>Mac inference engines inside ojas</td><td>Decision: they belong in tessl</td><td><code>AGENTS.md:63-73</code></td></tr>
+<tr><td>A second kernel source for ops tessl already has</td><td>Decision: call tessl&#39;s kernel, do not add an ojas <code>.metal</code> file</td><td><code>AGENTS.md:63-73</code></td></tr>
+<tr><td>Dense tensors or autograd inside sparsl</td><td>Decision</td><td><code>../sparsl/AGENTS.md</code>, &#34;No Dense Framework Duplication&#34;</td></tr>
+<tr><td>PNG and JPEG decoding</td><td>Decision E4: std-only readers, no decoder crate</td><td><code>docs/data-formats.md:3-4</code></td></tr>
+<tr><td>Python at test time</td><td>Stated property of <code>ojas-oracle</code> (inferred as a goal)</td><td><code>ojas-oracle/README.md:1-3</code></td></tr>
+<tr><td>A Windows build</td><td>Absent: no CI job builds Windows (inferred non-goal)</td><td><code>README.md:25</code></td></tr>
+<tr><td>A HIP <code>Backend</code></td><td>Planned, not done (owner record of 2026-10-08)</td><td><code>docs/backends.md:165</code></td></tr>
+<tr><td>CUDA from the Go API</td><td>Reserved and refused</td><td><code>go/api.go:96-100</code></td></tr>
+<tr><td>Training CNNs and ViTs</td><td>Not yet; vision cards are open</td><td><code>README.md:66</code> (the &#34;CNN, ViT&#34; row of the model table)</td></tr>
+</tbody></table></div>
+<h2 id="the-ecosystem-and-who-owns-what">The ecosystem and who owns what <a class="anchor" href="#the-ecosystem-and-who-owns-what" aria-label="Link to this section">#</a></h2>
+<div class="code"><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>ojas  (this repo)   tensors, Budget, OjasError, Backend trait, shape validators, autocast,
+                    Tape, optimizers, training loops, IO, CPU reference, wgpu, HIP, Go API
+  |-- tessl         Metal 4 runtime, SharedBuf allocator, Metal kernels, Mac inference engines
+  |-- sparsl        sparse formats, SpMV, affine scans, event-driven simulation (no ojas link in code)
+  `-- gusset        in-process Go/Rust FFI bridge (separate repo, used by ojas-capi and the Go client)</code></pre></div>
+<div class="table-wrap"><table>
+<thead><tr><th>Project</th><th>Owns</th><th>Does not own</th><th>Evidence</th></tr></thead>
+<tbody>
+<tr><td>ojas</td><td>Tensors, <code>Budget</code>, <code>OjasError</code>, the <code>Backend</code> trait, validators, the tape, training loops, safetensors/JSON/NPY IO and checkpoints</td><td>Metal kernels, Mac inference engines, sparse formats</td><td><code>docs/architecture.md:13</code>, <code>docs/modular-extensions.md</code> (role matrix, §1), <code>docs/io-ownership.md:11</code></td></tr>
+<tr><td>tessl</td><td>Metal 4 runtime, <code>SharedBuf</code> unified-memory allocator, canonical Metal kernels (<code>DEP_TESSL_KERNELS</code>), hand-tuned Qwen3.5 and other Mac inference</td><td>Optimizer scalars, gradient clipping policy, LR schedules, tape, checkpoint and IO schemas</td><td><code>../tessl/AGENTS.md:1-30</code>, <code>ojas-metal/build.rs:46</code></td></tr>
+<tr><td>sparsl</td><td>Deterministic CSR/CSC, SpMV, affine prefix scans, LIF updates, fail-closed device selection</td><td>Dense tensors, autograd, optimizer state, model parameters</td><td><code>../sparsl/AGENTS.md:13-30</code></td></tr>
+<tr><td>gusset</td><td>The runtime contract for running a Rust engine inside a Go service</td><td>Anything model-specific</td><td><code>../../devtools/gusset/README.md</code>, <code>../../devtools/gusset/docs/choosing.md:1</code></td></tr>
+</tbody></table></div>
+<h3 id="how-the-pieces-link-as-the-manifests-say">How the pieces link, as the manifests say <a class="anchor" href="#how-the-pieces-link-as-the-manifests-say" aria-label="Link to this section">#</a></h3>
+<ul>
+<li><strong>tessl to ojas, both directions.</strong> <code>ojas-metal</code>, <code>ojas-qwen35</code> and <code>ojas-cluster</code> take tessl as a path dependency (<code>ojas-metal/Cargo.toml:22</code>, <code>ojas-cluster/Cargo.toml:21</code>), optional behind a <code>metal</code> feature in <code>ojas-metal</code> (<code>ojas-metal/Cargo.toml:14</code>). tessl depends back on <code>ojas-core</code> and <code>ojas-io</code> (<code>../tessl/Cargo.toml:126-127</code>). <code>AGENTS.md:36-43</code> adds that cargo reads tessl&#39;s manifest even off macOS, so the checkout is needed on every OS.
+</li>
+<li><strong>IO is ojas&#39;s.</strong> tessl re-exports <code>ojas_io::npy</code> and <code>ojas_io::safetensors</code> (<code>../tessl/src/lib.rs:272,285</code>) and deleted its own parsers (<code>docs/io-ownership.md:13-17</code>, the line counts there are a doc claim, unverified here).
+</li>
+<li><strong>sparsl is not linked.</strong> No ojas manifest depends on sparsl (<code>rg -uu</code> over <code>Cargo.toml</code> files, build and backup directories excluded, found no match), and sparsl&#39;s <code>Cargo.toml</code> has no ojas dependency (it names ojas only in its description and keywords, <code>../sparsl/Cargo.toml:6,11</code>). <code>docs/modular-extensions.md:98-101</code> describes sparse recompute masks and gradient pruning against ojas; no code in either repository implements that (inferred from the same search). Treat it as a plan.
+</li>
+<li><strong>gusset.</strong> <code>ojas-capi</code> depends on gusset by path (<code>ojas-capi/Cargo.toml:11</code>); <code>go/go.mod</code> and <code>go/gusset.pc</code> point at it (<code>AGENTS.md:38</code>).
+</li>
+<li><strong>Memory.</strong> On Apple silicon the two share memory through <code>ojas_core::MappedBuffer</code> (<code>ojas-core/src/hal.rs:419</code>), which tessl&#39;s <code>SharedBuf</code> implements (<code>../tessl/AGENTS.md:1-30</code>); the zero-copy upload path is described in <code>docs/modular-extensions.md</code> §3 (not re-verified here).
+</li>
+</ul>
+<h3 id="why-separate-checkouts">Why separate checkouts <a class="anchor" href="#why-separate-checkouts" aria-label="Link to this section">#</a></h3>
+<p><code>docs/modular-extensions.md</code> §2 gives four reasons: independent compile cycles (tessl needs the Xcode Metal toolchain, ojas builds on Linux and macOS), different hardware targets, separate benchmarking, and separate release cadence. Those are the repo&#39;s stated rationale, not something measured here. The cost is real: ojas cannot build from a git worktree because its path dependencies break (<code>AGENTS.md:41-42</code>), and <code>scripts/check_siblings.sh</code> exists to check the layout.</p>
+<h2 id="the-rust-and-go-split">The Rust and Go split <a class="anchor" href="#the-rust-and-go-split" aria-label="Link to this section">#</a></h2>
+<ul>
+<li><strong>Rust owns the engine</strong>: numerics, memory, autograd, kernels. The engine crates are mostly <code>forbid(unsafe_code)</code> (table above).
+</li>
+<li><strong>Go owns the host application</strong>: the <code>github.com/bharathvbcr/ojas/go</code> package sends model paths, token ids and options and gets losses and ids back; the Rust side holds weights, trainer and tokenizer per model id (<code>go/README.md:3</code>, <code>ojas-capi/README.md:3</code>).
+</li>
+<li><strong>The seam is a C ABI over gusset.</strong> <code>ojas-gusset-engine</code> builds <code>libgusset.a</code> that cgo links (<code>ojas-gusset-engine/README.md:3</code>); the Go module targets Go 1.27 (<code>go/go.mod:3</code>) and the workspace Rust 1.100 (<code>Cargo.toml</code>, <code>rust-version</code>).
+</li>
+<li><strong>Gusset caps overhead; it does not remove it.</strong> Its own adoption guide says so, and says that for calls doing very little work plain Go or cgo is the better choice (<code>../../devtools/gusset/docs/choosing.md:20-25</code> and the work-per-call crossover at <code>:55-59</code>; read the guide before putting a tiny op behind it). For ojas the calls are whole training steps, so the crossing cost is amortised (inferred).
+</li>
+<li><strong>Panics do not cross.</strong> The README claims panic-isolation boundaries (<code>README.md</code>, &#34;Zero-IPC Multi-Language Bindings&#34;); the profile pins <code>panic = &#34;unwind&#34;</code> so the libraries cannot abort (<code>Cargo.toml</code>, <code>[profile.dev]</code>). <code>ojas-gusset-engine/src/lib.rs</code> wraps its entry points in <code>catch_unwind</code> (for example <code>:114</code>, <code>:162</code>), but whether every opcode is covered was not verified here.
+</li>
+</ul>
+<h2 id="relationship-to-pytorch">Relationship to PyTorch <a class="anchor" href="#relationship-to-pytorch" aria-label="Link to this section">#</a></h2>
+<p>ojas does not wrap or replace PyTorch&#39;s whole surface. It targets the subset training and inference of its model needs (<code>docs/pytorch-parity-plan.md:40</code>, &#34;The PyTorch features that training and inference actually need&#34;) and treats PyTorch as an oracle, not a dependency.</p>
+<ul>
+<li><strong>Oracle fixtures.</strong> <code>ojas-oracle</code> holds the tiny nanolab GPT exported from torch on CPU in fp32, GQA and sliding-window variants, sampler goldens and 31 encoder-backward golden cases (<code>ojas-oracle/README.md:4-30</code>). Tests read them without Python (<code>ojas-oracle/README.md:1-3</code>); the generating scripts are in <code>ojas-oracle/python/</code>.
+</li>
+<li><strong>Gates by trait.</strong> A model under test implements <code>ParityModel</code>; the runners fix the fixture, batch and tolerance so a caller cannot loosen a gate (<code>ojas-oracle/src/parity.rs:3-6</code>). The CPU gates assume sequential sums like torch&#39;s CPU kernels; a device backend sums in another order and is held to a looser stated tolerance (<code>ojas-oracle/src/parity.rs:11-13</code>).
+</li>
+<li><strong>Where it is exercised.</strong> Forward, loss and logits on CPU (<code>ojas-model/tests/oracle_parity.rs:364</code>), and trainer parity on Metal (<code>:705</code>) and wgpu (<code>:720</code>). I did not run these.
+</li>
+<li><strong>Throughput comparisons.</strong> The CPU and GPU benchmarks against torch are <a href="bench-cpu-vs-torch.html">bench-cpu-vs-torch.md</a> and <a href="bench-gpu-vs-torch.html">bench-gpu-vs-torch.md</a>; the latter says it is a series of dated rounds and that the code and <code>bench/results/</code> supersede it (<code>docs/bench-gpu-vs-torch.md:3</code>). This page quotes no timing.
+</li>
+<li><strong>Honest limit.</strong> The parity plan&#39;s rows are mostly as recorded 2026-10-01 and only rows 20-24 were re-derived on 2026-11-01 (<code>docs/pytorch-parity-plan.md:3-4</code>).
+</li>
+</ul>
+<h2 id="questions-this-page-does-not-settle">Questions this page does not settle <a class="anchor" href="#questions-this-page-does-not-settle" aria-label="Link to this section">#</a></h2>
+<ul>
+<li>Whether every backend honours each principle for every op. That is per-op and lives in <a href="op-coverage.html">op-coverage.md</a>, which dates its own cells; this page checked only the enforcement points cited above.
+</li>
+<li>Whether Exact is bit-identical across machines in practice. The only thread-count test cited here is one CPU test (<code>ojas-cpu/tests/spatial.rs:733</code>); I did not run it, and I did not look for a cross-machine test.
+</li>
+<li>Whether the Go API&#39;s panic isolation covers every opcode (see the Rust and Go section).
+</li>
+<li>How fast any of it is. This page quotes no timing; use <a href="bench-plots.html">bench-plots.md</a> and read each result folder&#39;s own README.
+</li>
+</ul>
+<h2 id="where-it-stands-today">Where it stands today <a class="anchor" href="#where-it-stands-today" aria-label="Link to this section">#</a></h2>
+<p>Everything here is a pointer with its provenance; the pages named are the canonical sources.</p>
+<ul>
+<li><strong>What runs.</strong> <a href="readme.html">README.md</a> lists what runs and what does not (<code>README.md:68</code> onward) and has a model-by-backend table that says &#34;yes&#34; only where a test constructs that backend and runs that model, read at bfc24e5 and not re-run (<code>README.md:59</code>). Per-op coverage is <a href="op-coverage.html">op-coverage.md</a>, read at c172510 with later re-checks (<code>docs/op-coverage.md:181</code>).
+</li>
+<li><strong>CUDA.</strong> A private CUDA extension exists outside this repository and is not part of it; ojas never depends on it.
+</li>
+<li><strong>Test counts.</strong> <a href="https://github.com/bharathvbcr/ojas/blob/main/docs/data/test-runs.json" rel="noopener">docs/data/test-runs.json</a> is the single source for counts; its counts come from one recorded run at one commit, whose logs are kept outside the repository. <a href="status.html">status.md</a> was recorded 2026-10-01, its change tables were extended to 2026-11-16, and its test counts were re-recorded 2026-12-05 (<code>docs/status.md:3</code>).
+</li>
+<li><strong>Benchmarks.</strong> <a href="bench-plots.html">bench-plots.md</a> charts every result folder; it warns several runs were taken under heavy load and show direction, not a verdict (<code>docs/bench-plots.md:7</code>).
+</li>
+<li><strong>Gates at HEAD (reported, not re-run by me).</strong> The root report <code>BUILD_REPORT-g22-2026-11-22.md</code> (a local session report at the repo root; gitignored, <code>.gitignore:166</code> (<code>/BUILD_REPORT*</code>), so not in a clone) says main d405669 fails its own <code>ci_local</code> bench-charts check (and a site gate) because a merge added a <code>bench/results/</code> folder without regenerating <code>docs/bench-plots.md</code>, and that a fix is on branch <code>gp/g22-postland</code> (c9393da), unmerged, with a green run on it that waived skipped toolchains. See <a href="handbook-limitations-and-known-issues.html">limitations-and-known-issues.md</a>.
+</li>
+<li><strong>Working tree.</strong> This page was read against HEAD plus the uncommitted edits present on 2026-11-22; anything those edits change may differ in a clean clone.
+</li>
+</ul>
+<h2 id="doc-drift-noticed">Doc drift noticed <a class="anchor" href="#doc-drift-noticed" aria-label="Link to this section">#</a></h2>
+<div class="table-wrap"><table>
+<thead><tr><th>Doc</th><th>Says</th><th>Code says</th></tr></thead>
+<tbody>
+<tr><td><code>docs/modular-extensions.md:98-101</code></td><td>sparsl masks gate ojas recompute and prune gradients</td><td>no code links the two repos (above)</td></tr>
+<tr><td><code>AGENTS.md:37</code></td><td>ojas needs tessl on every OS</td><td>consistent (no drift): <code>ojas-metal/Cargo.toml:22</code> makes it optional only behind the <code>metal</code> feature, but cargo still reads the manifest to resolve the workspace, as <code>AGENTS.md</code> says (the off-macOS resolution claim was not tested here)</td></tr>
+</tbody></table></div>
+      </article>
+      <p class="ref-source">Rendered from <a href="https://github.com/bharathvbcr/ojas/blob/main/docs/handbook/why-ojas.md" rel="noopener"><code>docs/handbook/why-ojas.md</code></a>. If this page and the repository disagree, the repository wins.</p>
+      <nav class="ref-pager" aria-label="Previous and next">
+        <a href="handbook-using-ojas.html" rel="prev"><span>Previous</span>Using ojas: a feature guide</a>
+        <a href="adapter-checkpoint.html" rel="next" class="next"><span>Next</span>Adapter checkpoint, layout version 1</a>
+      </nav>
+    </main>
+    <nav class="ref-toc" aria-label="On this page"><p>On this page</p><ol>
+<li><a href="#the-problems-it-targets">The problems it targets</a></li>
+<li><a href="#design-principles-and-where-each-is-enforced">Design principles, and where each is enforced</a></li>
+<li><a href="#what-a-violation-looks-like-to-a-caller">What a violation looks like to a caller</a></li>
+<li><a href="#scope-training-first">Scope: training first</a></li>
+<li class="sub"><a href="#non-goals-and-not-yet">Non-goals and not-yet</a></li>
+<li><a href="#the-ecosystem-and-who-owns-what">The ecosystem and who owns what</a></li>
+<li class="sub"><a href="#how-the-pieces-link-as-the-manifests-say">How the pieces link, as the manifests say</a></li>
+<li class="sub"><a href="#why-separate-checkouts">Why separate checkouts</a></li>
+<li><a href="#the-rust-and-go-split">The Rust and Go split</a></li>
+<li><a href="#relationship-to-pytorch">Relationship to PyTorch</a></li>
+<li><a href="#questions-this-page-does-not-settle">Questions this page does not settle</a></li>
+<li><a href="#where-it-stands-today">Where it stands today</a></li>
+<li><a href="#doc-drift-noticed">Doc drift noticed</a></li>
+</ol></nav>
+  </div>
+  <footer class="border-t border-white/10 bg-black py-8 mt-16 text-slate-500 text-xs">
+    <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex flex-col sm:flex-row items-center justify-between gap-3">
+      <span class="font-mono">ojas · dual licensed MIT OR Apache-2.0</span>
+      <span>Pages are rendered from the repository's markdown; <a class="underline hover:text-white" href="https://github.com/bharathvbcr/ojas/tree/main/docs" rel="noopener">the markdown is the source</a>.</span>
+    </div>
+  </footer>
+  <script src="../assets/reference.js"></script>
+</body>
+</html>

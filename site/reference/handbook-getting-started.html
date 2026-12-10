@@ -1,0 +1,482 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Getting started with ojas · ojas reference</title>
+  <meta name="description" content="_Read at ojas d405669 plus the uncommitted working tree, 2026-11-22. Claims carry file:line evidence; where code and this page disagree, the code wins._">
+  <meta name="keywords" content="ojas, getting started with ojas, rust deep learning, machine learning, pytorch alternative, neural network, autograd, tensors, metal, wgpu">
+  <meta name="author" content="Bharath Chandra Vaddaram">
+  <meta name="robots" content="index, follow">
+  <meta name="theme-color" content="#08080a">
+  <link rel="canonical" href="https://ojas.vbcr.dev/reference/handbook-getting-started.html">
+  <meta property="og:type" content="article">
+  <meta property="og:site_name" content="ojas">
+  <meta property="og:url" content="https://ojas.vbcr.dev/reference/handbook-getting-started.html">
+  <meta property="og:title" content="Getting started with ojas · ojas reference">
+  <meta property="og:description" content="_Read at ojas d405669 plus the uncommitted working tree, 2026-11-22. Claims carry file:line evidence; where code and this page disagree, the code wins._">
+  <meta property="og:image" content="https://ojas.vbcr.dev/assets/ojas-og.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="Getting started with ojas · ojas reference">
+  <meta property="og:locale" content="en_US">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Getting started with ojas · ojas reference">
+  <meta name="twitter:description" content="_Read at ojas d405669 plus the uncommitted working tree, 2026-11-22. Claims carry file:line evidence; where code and this page disagree, the code wins._">
+  <meta name="twitter:image" content="https://ojas.vbcr.dev/assets/ojas-og.png">
+  <meta name="twitter:image:alt" content="Getting started with ojas · ojas reference">
+  <link rel="icon" href="../assets/favicon-32.png" type="image/png" sizes="32x32">
+  <link rel="apple-touch-icon" href="../assets/apple-touch-icon.png" sizes="180x180">
+  <link rel="manifest" href="../site.webmanifest">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Fira+Code:wght@400;500;600&family=Plus+Jakarta+Sans:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>tailwind.config={darkMode:'class',theme:{extend:{colors:{brand:{50:'#fff1f2',100:'#ffe4e6',200:'#fecdd3',300:'#fda4af',400:'#fb7185',500:'#f43f5e',600:'#e11d48',700:'#be123c',800:'#9f1239',900:'#881337',950:'#4c0519',crimson:'#ff2d55',ruby:'#d90429',flame:'#ff4b2b',glow:'#ff3366'}},fontFamily:{sans:['"Plus Jakarta Sans"','system-ui','-apple-system','sans-serif'],mono:['"Fira Code"','ui-monospace','monospace']},boxShadow:{'glow-red':'0 0 35px -5px rgba(255,45,85,0.35)','glow-subtle':'0 0 20px -5px rgba(255,45,85,0.15)'}}}}</script>
+  <link rel="stylesheet" href="../assets/ojas.css">
+  <link rel="stylesheet" href="../assets/reference.css">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "TechArticle",
+    "headline": "Getting started with ojas · ojas reference",
+    "description": "_Read at ojas d405669 plus the uncommitted working tree, 2026-11-22. Claims carry file:line evidence; where code and this page disagree, the code wins._",
+    "url": "https://ojas.vbcr.dev/reference/handbook-getting-started.html",
+    "image": "https://ojas.vbcr.dev/assets/ojas-og.png",
+    "author": {
+      "@type": "Person",
+      "name": "Bharath Chandra Vaddaram",
+      "url": "https://bharath.vbcr.dev/"
+    },
+    "publisher": {
+      "@type": "Organization",
+      "name": "ojas",
+      "url": "https://ojas.vbcr.dev"
+    }
+  }
+  </script>
+</head>
+<body class="font-sans antialiased bg-[#08080a] text-slate-100 min-h-screen relative bg-grid">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="sticky top-0 z-50 glass-nav">
+    <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-3">
+      <a href="../" class="flex items-center gap-3 shrink-0">
+        <img src="../assets/ojas-tile-512.png" alt="ojas" class="w-9 h-9" width="36" height="36">
+        <span class="text-xl font-extrabold tracking-wider font-mono text-gradient-red">ojas</span>
+      </a>
+      <nav class="flex items-center gap-1 text-sm" aria-label="Site">
+        <a href="../#labs" class="hidden sm:inline px-2.5 py-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/5 transition">Labs</a>
+        <a href="../#benchmarks" class="hidden sm:inline px-2.5 py-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/5 transition">Benchmarks</a>
+        <a href="../#guide" class="px-2.5 py-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/5 transition">Guide</a>
+        <a href="./" class="px-2.5 py-1.5 rounded-lg text-white bg-white/10 transition" aria-current="page">Reference</a>
+        <a href="https://github.com/bharathvbcr/ojas" rel="noopener" class="px-2.5 py-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/5 transition">GitHub</a>
+      </nav>
+    </div>
+  </header>
+  <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 grid lg:grid-cols-[16rem_minmax(0,1fr)] xl:grid-cols-[16rem_minmax(0,1fr)_13rem] gap-8">
+    <aside class="ref-side"><details class="lg:open-always" open>
+<summary class="lg:hidden">Reference pages</summary>
+<nav class="ref-nav" aria-label="Reference">
+<a href="./" class="ref-nav-home">All reference pages</a>
+<p class="ref-nav-cat">Handbook</p>
+<ul>
+<li><a href="handbook.html">ojas guide</a></li>
+<li><a href="handbook-for-ai-agents.html">Field guide for AI coding agents</a></li>
+<li><a href="handbook-getting-started.html" class="current" aria-current="page">Getting started with ojas</a></li>
+<li><a href="handbook-limitations-and-known-issues.html">Limitations and known issues</a></li>
+<li><a href="handbook-specifications.html">ojas specifications: the contracts in one place</a></li>
+<li><a href="handbook-using-ojas.html">Using ojas: a feature guide</a></li>
+<li><a href="handbook-why-ojas.html">Why ojas</a></li>
+</ul>
+<p class="ref-nav-cat">Design and contracts</p>
+<ul>
+<li><a href="adapter-checkpoint.html">Adapter checkpoint, layout version 1</a></li>
+<li><a href="adaptive-resources.html">Adaptive resources audit</a></li>
+<li><a href="architecture.html">ojas Architecture &amp; System Design</a></li>
+<li><a href="backends.html">Hardware Backends &amp; Device Architecture</a></li>
+<li><a href="checkpoint-v1.html">Checkpoint v1 Specification</a></li>
+<li><a href="data-formats.html">Image data formats</a></li>
+<li><a href="dtype-policy.html">Dtype Policy (v1)</a></li>
+<li><a href="framework-design.html">Framework layer design (approved; items 1–13 landed)</a></li>
+<li><a href="io-ownership.html">Decision: ojas owns safetensors IO and checkpoints</a></li>
+<li><a href="modular-extensions.html">Modular Compute Extensions Architecture</a></li>
+<li><a href="op-coverage.html">Op Coverage — nanolab Default GPT</a></li>
+<li><a href="shape-contract.html">Shape contract: ojas_core::shapes</a></li>
+</ul>
+<p class="ref-nav-cat">Status and plans</p>
+<ul>
+<li><a href="baseline.html">p0-env Baseline</a></li>
+<li><a href="lappi-lora-mac-runbook.html">Runbook: Lappi decision-model LoRA on the M5 Pro, bf16 then quantised (2026-10-17)</a></li>
+<li><a href="metal-deferred-faults.html">Metal deferred-fault contract</a></li>
+<li><a href="pytorch-parity-plan.html">PyTorch parity plan</a></li>
+<li><a href="status.html">ojas Status &amp; Verification Matrix</a></li>
+<li><a href="status-archive-2026-10-05.html">ojas Status Archive: test runs through 2026-10-05</a></li>
+<li><a href="typed-storage-plan.html">Typed Host Storage: Plan</a></li>
+<li><a href="unification-plan.html">Unification Plan: ojas as the Training Framework, tessl as the Metal Extension</a></li>
+</ul>
+<p class="ref-nav-cat">Benchmarks</p>
+<ul>
+<li><a href="bench-cpu-vs-torch.html">CPU Reference versus PyTorch CPU Benchmarks</a></li>
+<li><a href="bench-gpu-vs-torch.html">GPU Backends versus PyTorch MPS</a></li>
+<li><a href="bench-plots.html">Benchmark Plots, Every Result Folder</a></li>
+</ul>
+<p class="ref-nav-cat">Audits</p>
+<ul>
+<li><a href="audit.html">Audit Notes &amp; Structural Defect Countermeasures</a></li>
+<li><a href="audit-close.html">Audit Close &amp; Liveness Verification</a></li>
+<li><a href="audit-cpu-hot.html">CPU hot path for one step</a></li>
+<li><a href="audit-larger-step.html">Larger-step section times</a></li>
+<li><a href="audit-phase2.html">Phase 2 audit</a></li>
+<li><a href="audit-phase3.html">Phase 3 audit</a></li>
+<li><a href="audit-resources.html">Resource governor audit</a></li>
+</ul>
+<p class="ref-nav-cat">Crates</p>
+<ul>
+<li><a href="readme.html">Project README</a></li>
+<li><a href="crate-ojas-autograd.html">ojas-autograd</a></li>
+<li><a href="crate-ojas-capi.html">ojas-capi</a></li>
+<li><a href="crate-ojas-cluster.html">ojas-cluster</a></li>
+<li><a href="crate-ojas-core.html">ojas-core</a></li>
+<li><a href="crate-ojas-cpu.html">ojas-cpu</a></li>
+<li><a href="crate-ojas-data.html">ojas-data</a></li>
+<li><a href="crate-ojas-device.html">ojas-device</a></li>
+<li><a href="crate-ojas-gusset-engine.html">ojas-gusset-engine</a></li>
+<li><a href="crate-ojas-hip.html">ojas-hip</a></li>
+<li><a href="crate-ojas-infer.html">ojas-infer</a></li>
+<li><a href="crate-ojas-io.html">ojas-io</a></li>
+<li><a href="crate-ojas-kernels.html">ojas-kernels</a></li>
+<li><a href="crate-ojas-metal.html">ojas-metal</a></li>
+<li><a href="crate-ojas-model.html">ojas-model</a></li>
+<li><a href="crate-ojas-oracle.html">ojas-oracle</a></li>
+<li><a href="crate-ojas-qwen35.html">ojas-qwen35</a></li>
+<li><a href="crate-ojas-simd.html">ojas-simd</a></li>
+<li><a href="crate-ojas-wgpu.html">ojas-wgpu</a></li>
+</ul>
+</nav>
+</details></aside>
+    <main id="main" class="min-w-0">
+      <p class="ref-crumb"><a href="./">Reference</a> / Handbook</p>
+      <article class="prose-ojas">
+<h1 id="getting-started-with-ojas">Getting started with ojas <a class="anchor" href="#getting-started-with-ojas" aria-label="Link to this section">#</a></h1>
+<p>_Read at ojas d405669 plus the uncommitted working tree, 2026-11-22. Claims carry file:line evidence; where code and this page disagree, the code wins._</p>
+<p>This page takes a developer from an empty directory to a built workspace, a first test, a selected backend, a first tensor op, a first training step in Rust and in Go, and a troubleshooting table. It links to the other guides instead of repeating them: <a href="handbook.html">guide index</a>, <a href="handbook-why-ojas.html">why ojas</a>, <a href="handbook-using-ojas.html">using ojas</a>, <a href="handbook-specifications.html">specifications</a>, <a href="handbook-limitations-and-known-issues.html">limitations and known issues</a>, <a href="handbook-for-ai-agents.html">for AI agents</a>.</p>
+<p>Sibling repositories were read at tessl fba6fc0 (4 dirty files) and sparsl 27f0500 (clean). gusset is the local checkout at ../../devtools/gusset; its HEAD was not recorded.</p>
+<p>Nothing on this page was executed: no cargo, go or script was run, and no snippet was compiled (the task forbade it). Every snippet is lifted from a test or the README with a citation, and claims are labelled where they are inferred or unverified.</p>
+<h2 id="1-prerequisites">1. Prerequisites <a class="anchor" href="#1-prerequisites" aria-label="Link to this section">#</a></h2>
+<div class="table-wrap"><table>
+<thead><tr><th>Need</th><th>Version or condition</th><th>Evidence</th></tr></thead>
+<tbody>
+<tr><td>Rust</td><td>stable, at least 1.100, with <code>clippy</code> and <code>rustfmt</code></td><td><code>Cargo.toml:35</code> (<code>rust-version = &#34;1.100&#34;</code>); CI installs stable with those components (<code>.github/workflows/test.yml:63-65</code>)</td></tr>
+<tr><td>Go</td><td>at least 1.27; CI uses the latest 1.27.x</td><td><code>go/go.mod:3</code>; <code>.github/workflows/test.yml:42</code> (<code>GO_VERSION: &#34;1.27.x&#34;</code>)</td></tr>
+<tr><td>macOS, for Metal</td><td>Apple silicon, macOS 26 or later, Xcode 26 with the Metal Toolchain component so that <code>xcrun -f metal</code> resolves; kernels compile with <code>-std=metal4.0</code></td><td><code>README.md:466</code>; <code>ojas-metal/build.rs:55</code>, <code>:60</code>; <code>../tessl/build.rs:8</code> names <code>xcodebuild -downloadComponent MetalToolchain</code></td></tr>
+<tr><td>Linux, wgpu without a GPU</td><td><code>mesa-vulkan-drivers</code> and <code>libvulkan1</code> (lavapipe), plus <code>OJAS_WGPU_ALLOW_CPU_ADAPTER=1</code></td><td><code>README.md:467</code>; <code>ojas-wgpu/src/context.rs:227-229</code></td></tr>
+<tr><td>HIP (optional)</td><td><code>hip</code> feature, off by default because the <code>hip-runtime-sys</code> build script panics without the HIP headers</td><td><code>ojas-hip/src/lib.rs:11-12</code></td></tr>
+<tr><td>cargo-deny (optional)</td><td>only for <code>cargo deny check</code></td><td><code>README.md:468</code></td></tr>
+</tbody></table></div>
+<ul>
+<li>The Rust floor was 1.97 and the owner raised it to 1.100 on 2026-11-12, for ojas and tessl together (<code>AGENTS.md:166-169</code>, <code>Cargo.toml:30-35</code>).
+</li>
+<li>The Metal backend is macOS-only. Off macOS, or with the <code>metal</code> feature off, <code>ojas-metal</code> builds a stub whose <code>MetalBackend::new</code> returns <code>OjasError::Unsupported</code> (<code>ojas-metal/Cargo.toml:11-14</code>). <code>ojas-qwen35</code> is empty off macOS (<code>ojas-qwen35/Cargo.toml:18</code>).
+</li>
+<li>The versions above are read from manifests and CI, not from an installed compiler.
+</li>
+</ul>
+<h2 id="2-checkout-layout">2. Checkout layout <a class="anchor" href="#2-checkout-layout" aria-label="Link to this section">#</a></h2>
+<p>ojas path-depends on sibling repositories, and tessl path-depends back on ojas. The directories must keep these relative positions and names (<code>README.md:449-458</code>; CI reproduces the shape, <code>.github/workflows/test.yml:3-14</code>):</p>
+<div class="code"><span class="code-lang">text</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>$BASE/research/ojas        required   github.com/bharathvbcr/ojas
+$BASE/research/tessl       required   github.com/bharathvbcr/tessl    (every build, on every OS)
+$BASE/devtools/gusset      required   github.com/bharathvbcr/gusset   (every build, on every OS)
+$BASE/research/sparsl      optional   github.com/bharathvbcr/sparsl   (no ojas manifest depends on it)</code></pre></div>
+<p>Why each one is needed:</p>
+<ul>
+<li><strong>tessl.</strong> <code>ojas-metal</code>, <code>ojas-qwen35</code> and <code>ojas-cluster</code> declare <code>path = &#34;../../tessl&#34;</code> (<code>ojas-metal/Cargo.toml:22</code>, <code>ojas-qwen35/Cargo.toml:21</code>, <code>ojas-cluster/Cargo.toml:21</code>). Cargo reads that manifest on every OS to resolve the workspace, even where tessl does not compile. tessl depends back on <code>../ojas/ojas-core</code> and <code>../ojas/ojas-io</code> (<code>scripts/check_siblings.sh:60-61</code>).
+</li>
+<li><strong>gusset.</strong> <code>ojas-capi</code> and <code>ojas-gusset-engine</code> depend on <code>../../../devtools/gusset/crates/gusset</code> (<code>ojas-gusset-engine/Cargo.toml:17</code>). The Go module uses a <code>replace</code> to <code>../../../devtools/gusset</code> (<code>go/go.mod:7</code>), and <code>go/gusset.pc</code> points its <code>includedir</code> at the same checkout.
+</li>
+<li><strong>sparsl.</strong> Optional. The preflight script&#39;s list of path dependencies that leave the tree names tessl and gusset only (<code>scripts/check_siblings.sh:4-8</code>), and the README says no manifest depends on sparsl (<code>README.md:458</code>). Spell it &#34;sparsl&#34;.
+</li>
+</ul>
+<h3 id="clone-and-check">Clone and check <a class="anchor" href="#clone-and-check" aria-label="Link to this section">#</a></h3>
+<div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>BASE=$HOME/Code   # any directory
+mkdir -p &#34;$BASE/research&#34; &#34;$BASE/devtools&#34;
+git clone https://github.com/bharathvbcr/ojas.git   &#34;$BASE/research/ojas&#34;
+git clone https://github.com/bharathvbcr/tessl.git  &#34;$BASE/research/tessl&#34;
+git clone https://github.com/bharathvbcr/gusset.git &#34;$BASE/devtools/gusset&#34;
+git clone https://github.com/bharathvbcr/sparsl.git &#34;$BASE/research/sparsl&#34;   # optional
+
+cd &#34;$BASE/research/ojas&#34;
+./scripts/check_siblings.sh        # must end with &#34;==&gt; siblings ok&#34;</code></pre></div>
+<p>Source: <code>README.md:473-481</code> (the script exists, <code>scripts/check_siblings.sh:31</code>). What the script does, in order:</p>
+<ol>
+<li>Refuses a linked git worktree, detected as a <code>.git</code> that is a file (<code>scripts/check_siblings.sh:53-80</code>).
+</li>
+<li>Resolves every <code>path = &#34;...&#34;</code> dependency in every tracked <code>Cargo.toml</code> that leaves its member directory, and lists all that are missing instead of stopping at the first (<code>:89-134</code>). It fails if it parsed none that leave the repository, because then its parser has gone blind (<code>:173-180</code>).
+</li>
+<li>Reports each sibling&#39;s branch, HEAD, uncommitted-path count and commits not on <code>origin/main</code>. This is a report, not a failure (<code>:192-200</code>).
+</li>
+<li>Checks that cargo resolves the workspace with <code>--locked --offline</code> and says so when layout passed but resolution failed (<code>:219-225</code>).
+</li>
+</ol>
+<h3 id="why-ojas-cannot-build-from-a-git-worktree">Why ojas cannot build from a git worktree <a class="anchor" href="#why-ojas-cannot-build-from-a-git-worktree" aria-label="Link to this section">#</a></h3>
+<p>The script&#39;s own refusal text gives the reason (<code>scripts/check_siblings.sh:56-74</code>):</p>
+<ul>
+<li><code>ojas-metal/Cargo.toml</code> reaches tessl at <code>../../tessl</code>. From <code>.claude/worktrees/&lt;lane&gt;/</code> that path resolves to nothing, and cargo reports a missing tessl manifest on every toolchain.
+</li>
+<li>Moved to a depth where it does resolve, tessl pulls the primary checkout&#39;s <code>ojas-core</code> while the worktree&#39;s own <code>ojas-core</code> is a workspace member, and cargo refuses two packages of one name: <code>package collision in the lockfile: packages ojas-core v0.1.0 (&lt;worktree&gt;/ojas-core) and ojas-core v0.1.0 (&lt;primary&gt;/ojas-core)</code>.
+</li>
+<li>Symlinking does not help; &#34;cargo canonicalises paths first&#34; (<code>:74</code>).
+</li>
+</ul>
+<p>Build and test from the primary checkout, one writer at a time. A docs-only lane may live in a worktree if it never runs cargo or this gate (<code>:76-78</code>). tessl has a mirror script at <code>../tessl/scripts/check_siblings.sh</code> (the file exists).</p>
+<h2 id="3-first-build-and-first-test">3. First build and first test <a class="anchor" href="#3-first-build-and-first-test" aria-label="Link to this section">#</a></h2>
+<p><code>AGENTS.md</code> &#34;Commands&#34; (<code>AGENTS.md:113-174</code>) is the source for this section. <code>npm test</code>-style guesses are not used.</p>
+<h3 id="set-up-gate">Set-up gate <a class="anchor" href="#set-up-gate" aria-label="Link to this section">#</a></h3>
+<div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>./scripts/check_siblings.sh
+cargo clippy --workspace --all-targets -- -D warnings</code></pre></div>
+<p>This is where the README&#39;s agent set-up prompt stops (<code>README.md:482</code>, <code>:489</code>). Clippy is the first real build of the workspace.</p>
+<h3 id="inner-loop-scriptsdev-fast-checksh">Inner loop: <code>scripts/dev_fast_check.sh</code> <a class="anchor" href="#inner-loop-scriptsdev-fast-checksh" aria-label="Link to this section">#</a></h3>
+<div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>./scripts/dev_fast_check.sh                  # defaults to ojas-core
+./scripts/dev_fast_check.sh ojas-cpu         # one or more crates
+./scripts/dev_fast_check.sh --all            # whole workspace
+./scripts/dev_fast_check.sh --skip-clippy ojas-core</code></pre></div>
+<p>The examples are the script&#39;s own header (<code>scripts/dev_fast_check.sh:6-15</code>). It runs <code>cargo check</code>, then <code>cargo clippy -D warnings</code>, then <code>cargo test --lib -- --nocapture</code> (<code>:99-125</code>). The flags are <code>--all</code>, <code>--check-only</code>, <code>--skip-clippy</code>, <code>--skip-tests</code> (<code>:40-65</code>, <code>:20-32</code>). The &#34;&lt; 15s&#34; in its banner is the script&#39;s own claim for a small crate; it was not timed here (unverified).</p>
+<h3 id="full-test-commands">Full test commands <a class="anchor" href="#full-test-commands" aria-label="Link to this section">#</a></h3>
+<div class="table-wrap"><table>
+<thead><tr><th>Goal</th><th>Command</th><th>Source</th></tr></thead>
+<tbody>
+<tr><td>One crate, as the status counts are taken</td><td><code>cargo test -p ojas-model --release --no-fail-fast -- --test-threads=1</code></td><td><code>README.md:567</code></td></tr>
+<tr><td>Whole workspace</td><td><code>cargo test --workspace --release --no-fail-fast -- --test-threads=1</code></td><td><code>AGENTS.md:120</code></td></tr>
+<tr><td>macOS without a Metal 4 GPU (what the macOS CI job runs)</td><td><code>OJAS_ALLOW_NO_GPU=1 cargo test --workspace --release --exclude ojas-metal --no-fail-fast -- --test-threads=1</code></td><td><code>README.md:534</code></td></tr>
+<tr><td>Linux without a GPU (what the Linux CI job runs)</td><td><code>OJAS_WGPU_ALLOW_CPU_ADAPTER=1 cargo test --workspace --release --no-fail-fast -- --test-threads=1</code></td><td><code>README.md:536</code></td></tr>
+<tr><td>Format</td><td><code>./scripts/fmt_check.sh</code> (<code>--fix</code> to apply); never <code>cargo fmt --all</code>, which also formats tessl and gusset</td><td><code>scripts/fmt_check.sh:6</code>, <code>:21</code>; <code>AGENTS.md:149</code>, <code>:157-158</code></td></tr>
+<tr><td>Other guards</td><td><code>./scripts/check_tracked_targets.sh</code>, <code>./scripts/check_ignore_reasons.sh</code></td><td><code>AGENTS.md:150-151</code></td></tr>
+</tbody></table></div>
+<p>The full suites take tens of minutes; the README says CI gives them 60 to 90 minutes (<code>README.md:489</code>). Do not copy pass counts from this page: <a href="status.html">../status.md</a> and <a href="https://github.com/bharathvbcr/ojas/blob/main/docs/data/test-runs.json" rel="noopener">../data/test-runs.json</a> carry counts measured at stated commits.</p>
+<h3 id="scriptsci-localsh-the-local-approximation-of-ci"><code>scripts/ci_local.sh</code>: the local approximation of CI <a class="anchor" href="#scriptsci-localsh-the-local-approximation-of-ci" aria-label="Link to this section">#</a></h3>
+<p><code>./scripts/ci_local.sh</code> is &#34;a local approximation of [CI], not a copy&#34; (<code>AGENTS.md:115-116</code>). Before you start it:</p>
+<ul>
+<li>On macOS it takes the <code>mac_heavy</code> lock and <strong>fails closed (exit 1)</strong> when no wrapper exists. It looks at <code>OJAS_MAC_HEAVY</code>, then <code>../Lappi-decision/tools/mac_heavy.sh</code>, then <code>$HOME/Code/research/Lappi-decision/tools/mac_heavy.sh</code> (<code>scripts/ci_local.sh:32-35</code>, <code>:113-128</code>). <code>OJAS_MAC_HEAVY</code> must be an absolute path to an executable file, or the script exits 64 (<code>:117-123</code>). <code>Lappi-decision</code> is not in the sibling set of section 2, so a plain clone on a Mac will stop here (inferred; not run).
+</li>
+<li><code>MAC_HEAVY_MAX_LOAD</code> defaults to 12 and the lock&#39;s wait is 4 h, after which it exits 76 (<code>:36-37</code>).
+</li>
+<li>Exit 0 means every gate ran and passed. <strong>Exit 3 means a gate could not run</strong> (gotip, the dated nightly or the MSRV toolchain is absent) and is not a pass. 64 is bad usage; otherwise a failed gate&#39;s own code (<code>:6-19</code>). The waiver variable is <code>OJAS_CI_LOCAL_ALLOW_NOT_RUN</code>, with exact names <code>gotip</code>, <code>nightly</code>, <code>msrv</code> (<code>:26-28</code>, <code>:55</code>).
+</li>
+<li>On a Mac with a Metal 4 GPU it also runs the real <code>ojas-metal</code> tests, which no CI job runs (<code>AGENTS.md:144-146</code>).
+</li>
+<li>Its MSRV step adds a second artifact set to the target directory (<code>scripts/ci_local.sh:45-46</code>); check free disk first.
+</li>
+</ul>
+<p>For a quick check use <code>dev_fast_check.sh</code> instead.</p>
+<h2 id="4-selecting-a-backend">4. Selecting a backend <a class="anchor" href="#4-selecting-a-backend" aria-label="Link to this section">#</a></h2>
+<p>A backend is a value implementing <code>ojas_core::Backend</code>. You choose by constructing it; there is no global switch. The rule everywhere: a GPU backend that cannot open returns an error and never falls back to the CPU (<code>README.md:37</code>; for Go, <code>go/api.go:79-81</code>).</p>
+<div class="table-wrap"><table>
+<thead><tr><th>Backend</th><th>Crate</th><th>Constructor</th><th>Needs</th><th>Stands as</th></tr></thead>
+<tbody>
+<tr><td>CPU, serial</td><td><code>ojas-cpu</code></td><td><code>CpuBackend::new(budget)</code> (<code>ojas-cpu/src/backend.rs:116</code>)</td><td>nothing</td><td>reference backend</td></tr>
+<tr><td>CPU, parallel</td><td><code>ojas-cpu</code></td><td><code>CpuBackend::with_threads(budget, n)</code> (<code>:126</code>); 0 and over 1024 are refused</td><td>nothing</td><td>workers spawn on the first op large enough to split</td></tr>
+<tr><td>Metal</td><td><code>ojas-metal</code></td><td><code>MetalBackend::new(budget)</code> (<code>ojas-metal/src/backend.rs:283</code>)</td><td>macOS, a Metal 4 GPU, the Metal Toolchain at build</td><td>stub off macOS</td></tr>
+<tr><td>wgpu</td><td><code>ojas-wgpu</code></td><td><code>WgpuBackend::open(budget)</code> (<code>ojas-wgpu/src/backend.rs:587</code>)</td><td>a Vulkan, Metal or DX12 adapter</td><td>refuses a CPU adapter unless opted in</td></tr>
+<tr><td>HIP</td><td><code>ojas-hip</code></td><td><code>HipDevice::open</code></td><td>the <code>hip</code> feature and ROCm</td><td>a copy probe, not a <code>Backend</code> (<code>ojas-hip/src/lib.rs:14-15</code>)</td></tr>
+</tbody></table></div>
+<p>The &#34;needs&#34; and &#34;stands as&#34; columns come from the cited doc comments; no backend was run for this page.</p>
+<p><strong>CUDA.</strong> A private CUDA extension exists outside this repository and is not part of it; ojas never depends on it. CUDA is <strong>not</strong> reachable from Go: <code>DeviceCUDA</code> exists but every load refuses it by name (<code>go/ffi.go:73</code>, <code>go/api.go:96-100</code>, test <code>go/model_test.go:121</code>).</p>
+<h3 id="go-device-selectors">Go device selectors <a class="anchor" href="#go-device-selectors" aria-label="Link to this section">#</a></h3>
+<p><code>LoadOptions.Device</code> takes <code>DeviceCPU</code> (the zero value), <code>DeviceCPUParallel</code> (reads <code>Threads</code>), <code>DeviceMetal</code>, <code>DeviceWgpu</code> and <code>DeviceCPUAuto</code> (the engine picks <code>Threads</code> from usable CPUs and any cgroup quota) (<code>go/api.go:76-91</code>, <code>:102-106</code>, <code>:194-198</code>).</p>
+<h3 id="environment-variables-that-matter">Environment variables that matter <a class="anchor" href="#environment-variables-that-matter" aria-label="Link to this section">#</a></h3>
+<p>Found with <code>RIPGREP_CONFIG_PATH= rg -uu</code> over <code>*.rs</code>, <code>*.go</code>, <code>*.sh</code>, excluding build output and <code>site/</code>.</p>
+<div class="table-wrap"><table>
+<thead><tr><th>Variable</th><th>Read by</th><th>Effect</th><th>Evidence</th></tr></thead>
+<tbody>
+<tr><td><code>OJAS_ALLOW_NO_GPU</code></td><td><strong>tests only</strong>, not the library</td><td>If set (to anything, even empty), a test whose GPU backend fails to open prints one <code>SKIP:</code> line and passes; unset, it panics with &#34;did not open (set OJAS_ALLOW_NO_GPU=1 to skip)&#34;. Do not set it on a machine whose GPU results you are reporting</td><td><code>ojas-model/tests/common/mod.rs:38-58</code>; <code>README.md:485</code></td></tr>
+<tr><td><code>OJAS_WGPU_ALLOW_CPU_ADAPTER</code></td><td><code>WgpuContext::open</code> (library)</td><td>Exactly <code>1</code> lets wgpu take a CPU adapter (lavapipe, SwiftShader). Unset or any other value refuses one. For GPU-less CI only</td><td><code>ojas-wgpu/src/context.rs:228-230</code>, <code>:701-703</code>, <code>:1088-1095</code></td></tr>
+<tr><td><code>OJAS_MAC_HEAVY</code>, <code>MAC_HEAVY_MAX_LOAD</code>, <code>OJAS_CI_LOCAL_ALLOW_NOT_RUN</code></td><td><code>scripts/ci_local.sh</code></td><td>see section 3</td><td><code>scripts/ci_local.sh:26-37</code></td></tr>
+<tr><td><code>TESSL_EVENT_WAIT_MS</code></td><td>tessl&#39;s Metal wait budget (30 s by default)</td><td>surfaces in Go as <code>ErrTimeout</code></td><td><code>go/api.go:140-143</code> (quoted from that comment; tessl&#39;s code was not read, unverified)</td></tr>
+<tr><td><code>TESSL_SKIP_AOT</code>, <code>TESSL_PREBUILT_METALLIB</code>, <code>TESSL_METAL_WERROR</code></td><td>tessl&#39;s build script</td><td>offline escape hatch for the Metal ahead-of-time compile, and a strict-warnings mode</td><td><code>../tessl/build.rs:16-24</code></td></tr>
+</tbody></table></div>
+<p>The other <code>OJAS_*</code> variables found (<code>OJAS_BENCH_*</code>, <code>OJAS_SAM_*</code>, <code>OJAS_GPT2_DIR</code>, <code>OJAS_BLESS_FIXTURE</code>, ...) are benchmark and fixture inputs for individual tests; they are not needed for set-up. See <a href="handbook-using-ojas.html">using-ojas.md</a> and the bench docs.</p>
+<h2 id="5-hello-tensor-rust">5. Hello tensor (Rust) <a class="anchor" href="#5-hello-tensor-rust" aria-label="Link to this section">#</a></h2>
+<p>Tensors are made against a <code>Budget</code>: an allocation over the cap returns an error instead of growing. <code>Budget::new(cap_bytes)</code> is at <code>ojas-core/src/budget.rs:81</code> and <code>Tensor::from_f32(data, shape, &amp;budget)</code> at <code>ojas-core/src/tensor.rs:506</code>.</p>
+<p>Lifted from the CPU op tests, <code>ojas-cpu/tests/ops.rs:100-106</code>. The helper <code>wide()</code> there is <code>CpuBackend::new(Budget::new(1 &lt;&lt; 20))</code> (<code>ojas-cpu/tests/ops.rs:14-16</code>); the helper <code>f32t</code> is <code>Tensor::from_f32(data, shape, cpu.budget())</code> (<code>ojas-cpu/tests/common/mod.rs:13-15</code>), inlined here. Imports follow <code>ojas-cpu/tests/ops.rs:4-9</code> and <code>ojas-cpu/tests/fill.rs:15-19</code>.</p>
+<div class="code"><span class="code-lang">rust</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>use ojas_core::{BackendCore, BackendFloat, BackendModule, Budget, Tensor};
+use ojas_cpu::CpuBackend;
+
+let cpu = CpuBackend::new(Budget::new(1 &lt;&lt; 20));
+// y = x @ W^T, W is [out, in].
+let x = Tensor::from_f32(&amp;[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], &amp;[2, 3], cpu.budget()).unwrap();
+let w = Tensor::from_f32(&amp;[1.0, 0.0, 0.0, 0.0, 1.0, 0.0], &amp;[2, 3], cpu.budget()).unwrap();
+let y = cpu.linear_forward(&amp;x, &amp;w).unwrap();
+assert_eq!(y.shape(), &amp;[2, 2]);
+assert_eq!(y.to_f32_vec().unwrap(), vec![1.0, 2.0, 4.0, 5.0]);</code></pre></div>
+<p>The import list is my merge of the two test files and was not compiled. The authoritative run is the test itself: <code>cargo test -p ojas-cpu --test ops --release</code> (command shape from <code>README.md:567</code>).</p>
+<p>To run the same op elsewhere, construct another backend (section 4) with a <code>Budget</code> and call the same trait method. <code>ojas-model/tests/device.rs:75-87</code> shows the open-or-skip pattern for wgpu and Metal. What each backend implements is tabulated, with a read-at provenance, in <a href="op-coverage.html">../op-coverage.md</a>.</p>
+<h2 id="6-first-training-step-rust">6. First training step (Rust) <a class="anchor" href="#6-first-training-step-rust" aria-label="Link to this section">#</a></h2>
+<p>The entry point is <code>ojas_model::Trainer</code>. <code>Trainer::new(backend, spec, &amp;params, bin, cfg)</code> builds it and <code>step()</code> returns a <code>StepReport</code> with a <code>loss</code> (<code>ojas-model/src/trainer.rs:496</code> for <code>new</code>, <code>:744</code> for <code>step</code>; <code>ojas-model/tests/oracle_parity.rs:470</code> reads <code>.loss</code>). The tiny spec is <code>ModelSpec::tiny()</code> and its parameters come from <code>init_params(&amp;spec, seed, &amp;budget)</code>.</p>
+<p>Lifted from <code>ojas-model/tests/checkpoint.rs:9-39</code> and <code>:81-97</code>, trimmed to the part that needs no checkpoint. <code>token_bin</code> is a test helper (<code>ojas-model/tests/common/mod.rs:1216</code>) that writes a deterministic headerless token file and opens it:</p>
+<div class="code"><span class="code-lang">rust</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>use ojas_core::{Budget, Numerics};
+use ojas_cpu::{CosineSchedule, CpuBackend, LrSchedule};
+use ojas_model::{init_params, ModelSpec, TrainConfig, Trainer};
+
+let schedule = LrSchedule::Cosine(CosineSchedule::new(2, 40).unwrap());
+let cfg = TrainConfig::nanolab(2, 32, 2, 1337, schedule);   // batch, seq, accum, data seed, schedule
+let params = init_params(&amp;ModelSpec::tiny(), 7, &amp;Budget::new(1 &lt;&lt; 30)).unwrap();
+let backend = CpuBackend::new(Budget::new(1 &lt;&lt; 30)).with_numerics(Numerics::Exact);
+let (_tmp, bin) = token_bin(20_000, 256);                   // test helper
+let mut t = Trainer::new(backend, ModelSpec::tiny(), &amp;params, bin, cfg).unwrap();
+let report = t.step().unwrap();                             // one step; report.loss</code></pre></div>
+<ul>
+<li>In <code>checkpoint.rs</code> the config also sets <code>tokenizer_hash</code> and <code>git_sha</code> by struct update (<code>checkpoint.rs:33-39</code>) because that test writes checkpoints. <code>ojas-model/src/trainer.rs:1341-1357</code> builds the same trainer from <code>TrainConfig::nanolab(2, 32, 1, 1337, schedule)</code> without them. <code>nanolab</code> is at <code>ojas-model/src/trainer.rs:157</code>.
+</li>
+<li>For your own data, <code>ojas_data::TokenBin::open_headerless(path)</code> reads a headerless <code>u16</code> file (<code>ojas-model/src/trainer.rs:1352</code>).
+</li>
+<li><code>Numerics::Exact</code> is the reproducible contract: bits do not depend on thread count, tiling or machine; <code>Numerics::Fast</code> is the CPU default (<code>ojas-cpu/src/backend.rs:97-107</code>, doc block of <code>CpuBackend</code>).
+</li>
+<li>Not compiled for this page. Run <code>cargo test -p ojas-model --release --test checkpoint -- --test-threads=1</code>.
+</li>
+<li>Save, drop and resume bit for bit is the subject of <code>ojas-model/tests/checkpoint.rs:1-4</code> and <a href="checkpoint-v1.html">../checkpoint-v1.md</a>.
+</li>
+</ul>
+<p>What trains on which backend is in the README&#39;s &#34;Model coverage by backend&#34; table (<code>README.md:59-66</code>, read at bfc24e5 per the README, tests not re-run there). CNN and ViT are listed there as not yet running.</p>
+<h2 id="7-go-build-libgusseta-then-train">7. Go: build libgusset.a, then train <a class="anchor" href="#7-go-build-libgusseta-then-train" aria-label="Link to this section">#</a></h2>
+<p>The Go package <code>github.com/bharathvbcr/ojas/go</code> links the Rust engine in process. <code>ojas-gusset-engine</code> builds a static library named <code>gusset</code> (<code>ojas-gusset-engine/Cargo.toml:10-14</code>), and cgo links <code>-lgusset</code> through pkg-config (<code>go/gusset.pc</code>).</p>
+<h3 id="build-and-test">Build and test <a class="anchor" href="#build-and-test" aria-label="Link to this section">#</a></h3>
+<div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code># 1. Build the umbrella Rust static library archive (debug profile)
+cargo build -p ojas-gusset-engine
+
+# 2. Run the Go tests with pkg-config linking against target/debug/libgusset.a
+cd go &amp;&amp; PKG_CONFIG_PATH=&#34;$PWD&#34; go test -a -tags gusset_pkgconfig -count=1 -timeout 15m ./...</code></pre></div>
+<p>Source: <code>README.md:577-580</code> and <code>go/README.md:174-177</code>. What the code confirms:</p>
+<ul>
+<li><code>-a</code> is mandatory because Go&#39;s build cache does not track <code>libgusset.a</code> (<code>README.md:584</code>). Not reproduced here (unverified as an experiment).
+</li>
+<li><code>go/gusset.pc</code> sets its <code>libdir</code> to <code>&lt;prefix&gt;/target/debug</code> and links Apple frameworks, so it assumes the debug profile and macOS. On Linux use <code>PKG_CONFIG_PATH=&#34;$PWD/linux&#34;</code>: <code>go/linux/gusset.pc</code> links glibc libraries and also reads <code>target/debug</code>.
+</li>
+<li>The build tag is <code>gusset_pkgconfig</code> (<code>go/api.go:55</code>).
+</li>
+</ul>
+<h3 id="hello-go">Hello Go <a class="anchor" href="#hello-go" aria-label="Link to this section">#</a></h3>
+<p>Trimmed from the README usage example (<code>go/README.md:38-110</code>), with the CPU device and the small config the Go tests use (<code>go/api_test.go:114-116</code>, <code>:139-141</code>, <code>:315-340</code>). Every identifier is in <code>go/api.go</code>: <code>SetModelRoot</code> (:67), <code>LoadModel</code> (:249), <code>OpenTrainer</code> (:415), <code>Close</code> (:762); <code>NanolabTrainConfig</code>, <code>TrainStep</code> and <code>Free</code> are used by those tests.</p>
+<div class="code"><span class="code-lang">go</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>ctx := context.Background()
+if err := ojas.SetModelRoot(ctx, &#34;./models&#34;); err != nil { log.Fatal(err) }
+
+// A nanolab safetensors file. DeviceMetal and DeviceWgpu fail closed: no device
+// means an error, never a CPU model. The zero value of Device is DeviceCPU.
+id, err := ojas.LoadModel(ctx, &#34;init.safetensors&#34;, ojas.LoadOptions{Device: ojas.DeviceCPU})
+if err != nil { log.Fatal(err) }
+defer ojas.Free(ctx, id)
+
+cfg := ojas.NanolabTrainConfig(&#34;tokens.bin&#34;, 2, 8, 2, 7,
+	ojas.Schedule{Kind: ojas.ScheduleCosine, Warmup: 2, Total: 40})
+if err := ojas.OpenTrainer(ctx, id, cfg); err != nil { log.Fatal(err) }
+res, err := ojas.TrainStep(ctx, id)
+if err != nil { log.Fatal(err) } // errors.Is(err, ojas.ErrNonFinite), ErrCapacity, ...
+fmt.Printf(&#34;step %d loss %.4f\n&#34;, res.Step, res.Loss)
+_ = ojas.Close(ctx)</code></pre></div>
+<p>This merges two sources and was not compiled. The Go tests use a checked-in fixture model of 2 layers, d 16, vocab 64 (<code>go/api_test.go:22-27</code>); <code>tokens.bin</code> and the model file must sit under the model root.</p>
+<p>Before a real run:</p>
+<ul>
+<li><strong>Paths are relative to the model root</strong> and may not escape it; <code>../x</code> and absolute paths are refused (<code>go/api_test.go:143-151</code>).
+</li>
+<li><strong>Memory.</strong> <code>BudgetBytes</code> defaults to 1 GiB, and every model&#39;s budget draws from a process-wide ceiling (1 GiB by default, <code>SetMemoryCeiling</code>). A budget above the ceiling is <code>ErrCapacity</code> at load; raise the ceiling first, which is refused while a model is open (<code>go/api.go:198-203</code>, <code>:711-714</code>; <code>go/README.md:45-70</code>).
+</li>
+<li><strong>Devices.</strong> The README example uses <code>DeviceMetal</code>. Choose from section 4.
+</li>
+<li>The C ABI is <code>ojas-capi</code> (<a href="crate-ojas-capi.html">../../ojas-capi/README.md</a>). The wire format and error mapping belong in <a href="handbook-specifications.html">specifications.md</a>.
+</li>
+</ul>
+<h2 id="8-troubleshooting">8. Troubleshooting <a class="anchor" href="#8-troubleshooting" aria-label="Link to this section">#</a></h2>
+<p>Each row names where the message or behavior comes from. Rows marked (inferred) are a reading of the code and were not reproduced.</p>
+<div class="table-wrap"><table>
+<thead><tr><th>Symptom</th><th>Cause</th><th>Fix</th><th>Evidence</th></tr></thead>
+<tbody>
+<tr><td><code>MISSING  &lt;manifest&gt; -&gt; &lt;path&gt;</code> from <code>check_siblings.sh</code>, or cargo reports a missing manifest</td><td>A sibling is absent or misplaced</td><td>Clone it at the layout in section 2; do not edit <code>Cargo.toml</code> paths</td><td><code>scripts/check_siblings.sh:129-131</code>, <code>:181</code></td></tr>
+<tr><td>&#34;parsed N path dependencies but NONE of them leaves this repository&#34;</td><td>The script&#39;s parser stopped matching the sibling paths</td><td>Fix the parser; do not ignore it</td><td><code>scripts/check_siblings.sh:173-179</code></td></tr>
+<tr><td>&#34;This is a linked git worktree&#34;</td><td>You ran from a worktree</td><td>Use the primary checkout</td><td><code>scripts/check_siblings.sh:54-79</code></td></tr>
+<tr><td><code>package collision in the lockfile: packages ojas-core ...</code></td><td>tessl pulls the primary&#39;s <code>ojas-core</code> beside the worktree&#39;s own</td><td>same</td><td><code>scripts/check_siblings.sh:70-72</code></td></tr>
+<tr><td>&#34;cargo cannot resolve this workspace. The layout checks above passed&#34;</td><td>A dependency version mismatch, not layout</td><td>Read the cargo error printed above that line</td><td><code>scripts/check_siblings.sh:219-225</code></td></tr>
+<tr><td>Build errors on an older compiler</td><td>The workspace needs Rust 1.100 or newer</td><td>Update stable (inferred); compare <code>rustc --version</code> with <code>Cargo.toml:35</code></td><td><code>Cargo.toml:30-35</code>; CI&#39;s msrv job reads that field (<code>.github/workflows/test.yml:293-298</code>)</td></tr>
+<tr><td>A script or tool finds no test binary under <code>target/&lt;profile&gt;/deps/</code></td><td>Rust 1.100 moved cargo&#39;s build-dir layout: test and bench binaries are <code>target/&lt;profile&gt;/build/&lt;pkg&gt;/&lt;hash&gt;/out/&lt;name&gt;-&lt;hash&gt;</code> with no <code>deps/</code>; build-script output is <code>build/&lt;pkg&gt;/&lt;hash&gt;/run/{stdout,stderr}</code></td><td>Find binaries with <code>--message-format=json</code> or the <code>Executable ... (path)</code> lines, never a <code>deps/</code> glob</td><td><code>AGENTS.md:170-173</code></td></tr>
+<tr><td>The tessl or ojas-metal build fails at the Metal compile</td><td>The Metal Toolchain component is missing, or <code>xcrun -sdk macosx metal</code> was used</td><td><code>xcodebuild -downloadComponent MetalToolchain</code>; use <code>xcrun metal</code> with an explicit <code>-isysroot</code></td><td><code>../tessl/build.rs:8-12</code>; <code>ojas-metal/build.rs:6-7</code>, <code>:54-56</code></td></tr>
+<tr><td>A test panics &#34;Metal device did not open (set OJAS_ALLOW_NO_GPU=1 to skip)&#34;</td><td>No Metal device (a VM or hosted runner)</td><td>Run on a GPU Mac, or set the variable only if you are not claiming GPU results</td><td><code>ojas-model/tests/common/mod.rs:57</code>, <code>:66-68</code></td></tr>
+<tr><td>wgpu: &#34;refusing CPU adapter &lt;name&gt;; set OJAS_WGPU_ALLOW_CPU_ADAPTER=1 to allow one (GPU-less CI only)&#34;</td><td>The only adapter is software (lavapipe, SwiftShader)</td><td>Install a real driver, or set the variable to exactly <code>1</code> in CI</td><td><code>ojas-wgpu/src/context.rs:1088-1095</code>; rule at <code>:701-703</code></td></tr>
+<tr><td>wgpu: <code>request_adapter: ...</code></td><td>No adapter at all</td><td><code>WgpuBackend::open</code> returns <code>DeviceError::NoDevice</code> (<code>kind: Vulkan</code>); on Linux install <code>mesa-vulkan-drivers</code> and <code>libvulkan1</code></td><td><code>ojas-wgpu/src/lib.rs:91-96</code>; <code>ojas-wgpu/src/context.rs:1086</code>; <code>README.md:467</code></td></tr>
+<tr><td><code>DeviceError::NotCompiled</code> from <code>HipDevice::open</code>, or a build panic with <code>--features hip</code></td><td>The <code>hip</code> feature is off; with it on, <code>hip-runtime-sys</code>&#39;s build script panics without HIP headers</td><td>Leave it off unless ROCm and its headers are installed</td><td><code>ojas-hip/src/lib.rs:3-12</code></td></tr>
+<tr><td>Go: stale behavior after a Rust change</td><td>cgo links <code>target/debug/libgusset.a</code> and the build cache does not see it change</td><td><code>cargo build -p ojas-gusset-engine</code> then <code>go test -a</code></td><td><code>README.md:584</code>; <code>go/gusset.pc</code></td></tr>
+<tr><td>Go: pkg-config cannot find <code>gusset</code></td><td><code>PKG_CONFIG_PATH</code> does not name the directory with the <code>.pc</code> file</td><td><code>PKG_CONFIG_PATH=&#34;$PWD&#34;</code> from <code>go/</code> (macOS), <code>&#34;$PWD/linux&#34;</code> (Linux)</td><td><code>README.md:580</code>, <code>:584</code></td></tr>
+<tr><td>Go: <code>LoadModel</code> error naming CUDA</td><td><code>DeviceCUDA</code> is refused by name</td><td>Use CPU, CPUParallel, Metal or wgpu</td><td><code>go/api.go:96-100</code>; <code>go/model_test.go:121</code></td></tr>
+<tr><td>Go: <code>ErrCapacity</code> at load</td><td><code>BudgetBytes</code> is above the process memory ceiling (1 GiB default)</td><td><code>SetMemoryCeiling</code> before any model is open</td><td><code>go/api.go:198-203</code></td></tr>
+<tr><td>Go: <code>ErrTimeout</code></td><td>A device wait ran out of its budget; the model is usable</td><td>Retry the call, but do not re-issue work the device already accepted</td><td><code>go/api.go:140-151</code></td></tr>
+<tr><td><code>ci:local INCOMPLETE</code>, exit 3</td><td>gotip, the dated nightly or the MSRV toolchain is missing</td><td>Install it, or name it in <code>OJAS_CI_LOCAL_ALLOW_NOT_RUN</code> if you accept the gap</td><td><code>scripts/ci_local.sh:10-13</code>, <code>:26-28</code></td></tr>
+<tr><td><code>ci_local.sh</code> on a Mac exits 1 with no wrapper</td><td>No <code>mac_heavy.sh</code> found</td><td>Set <code>OJAS_MAC_HEAVY</code> to an absolute path to an executable</td><td><code>scripts/ci_local.sh:32-35</code>, <code>:113-128</code></td></tr>
+</tbody></table></div>
+<h2 id="9-where-to-go-next">9. Where to go next <a class="anchor" href="#9-where-to-go-next" aria-label="Link to this section">#</a></h2>
+<ul>
+<li>Feature tour and API usage: <a href="handbook-using-ojas.html">using-ojas.md</a>.
+</li>
+<li>Contracts (numerics, budgets, errors, checkpoint): <a href="handbook-specifications.html">specifications.md</a>, <a href="checkpoint-v1.html">../checkpoint-v1.md</a>, <a href="dtype-policy.html">../dtype-policy.md</a>.
+</li>
+<li>What does not work yet: <a href="handbook-limitations-and-known-issues.html">limitations-and-known-issues.md</a>.
+</li>
+<li>Per-backend op coverage: <a href="op-coverage.html">../op-coverage.md</a>; test status: <a href="status.html">../status.md</a>.
+</li>
+<li>Rules for agents working in the repo: <a href="handbook-for-ai-agents.html">for-ai-agents.md</a>, <a href="https://github.com/bharathvbcr/ojas/blob/main/AGENTS.md" rel="noopener">../../AGENTS.md</a>.
+</li>
+</ul>
+<h2 id="doc-drift-noticed">Doc drift noticed <a class="anchor" href="#doc-drift-noticed" aria-label="Link to this section">#</a></h2>
+<div class="table-wrap"><table>
+<thead><tr><th>Doc</th><th>Says</th><th>Code says</th></tr></thead>
+<tbody>
+<tr><td><code>go/README.md:177</code>, <code>README.md:580</code>, <code>go/api.go:55</code></td><td><code>go test</code> with <code>-v</code> and no timeout; <code>-timeout 15m</code>; <code>-timeout 10m</code></td><td>Three spellings of one command, not a bug; <code>ci_local.sh</code> uses 20 minutes (<code>AGENTS.md:135</code>)</td></tr>
+</tbody></table></div>
+<h2 id="claims-not-verified">Claims not verified <a class="anchor" href="#claims-not-verified" aria-label="Link to this section">#</a></h2>
+<ul>
+<li>No command was executed and no snippet compiled. The Rust and Go snippets are merges of cited test fragments plus imports I assembled; treat the imports as unverified.
+</li>
+<li><code>TESSL_EVENT_WAIT_MS</code> semantics and the gusset checkout&#39;s HEAD were not read.
+</li>
+<li>&#34;&lt; 15s&#34; for <code>dev_fast_check.sh</code> and &#34;60 to 90 minutes&#34; for CI are the script&#39;s and README&#39;s own statements.
+</li>
+<li><code>Lappi-decision</code> being absent on a plain clone is inferred from the lookup list.
+</li>
+<li>DevMap was not used: the symbols were checked with <code>rg</code> (with <code>-uu</code> for the env-var search), and an absence of any variable is not claimed.
+</li>
+</ul>
+      </article>
+      <p class="ref-source">Rendered from <a href="https://github.com/bharathvbcr/ojas/blob/main/docs/handbook/getting-started.md" rel="noopener"><code>docs/handbook/getting-started.md</code></a>. If this page and the repository disagree, the repository wins.</p>
+      <nav class="ref-pager" aria-label="Previous and next">
+        <a href="handbook-for-ai-agents.html" rel="prev"><span>Previous</span>Field guide for AI coding agents</a>
+        <a href="handbook-limitations-and-known-issues.html" rel="next" class="next"><span>Next</span>Limitations and known issues</a>
+      </nav>
+    </main>
+    <nav class="ref-toc" aria-label="On this page"><p>On this page</p><ol>
+<li><a href="#1-prerequisites">1. Prerequisites</a></li>
+<li><a href="#2-checkout-layout">2. Checkout layout</a></li>
+<li class="sub"><a href="#clone-and-check">Clone and check</a></li>
+<li class="sub"><a href="#why-ojas-cannot-build-from-a-git-worktree">Why ojas cannot build from a git worktree</a></li>
+<li><a href="#3-first-build-and-first-test">3. First build and first test</a></li>
+<li class="sub"><a href="#set-up-gate">Set-up gate</a></li>
+<li class="sub"><a href="#inner-loop-scriptsdev-fast-checksh">Inner loop: scripts/dev_fast_check.sh</a></li>
+<li class="sub"><a href="#full-test-commands">Full test commands</a></li>
+<li class="sub"><a href="#scriptsci-localsh-the-local-approximation-of-ci">scripts/ci_local.sh: the local approximation of CI</a></li>
+<li><a href="#4-selecting-a-backend">4. Selecting a backend</a></li>
+<li class="sub"><a href="#go-device-selectors">Go device selectors</a></li>
+<li class="sub"><a href="#environment-variables-that-matter">Environment variables that matter</a></li>
+<li><a href="#5-hello-tensor-rust">5. Hello tensor (Rust)</a></li>
+<li><a href="#6-first-training-step-rust">6. First training step (Rust)</a></li>
+<li><a href="#7-go-build-libgusseta-then-train">7. Go: build libgusset.a, then train</a></li>
+<li class="sub"><a href="#build-and-test">Build and test</a></li>
+<li class="sub"><a href="#hello-go">Hello Go</a></li>
+<li><a href="#8-troubleshooting">8. Troubleshooting</a></li>
+<li><a href="#9-where-to-go-next">9. Where to go next</a></li>
+<li><a href="#doc-drift-noticed">Doc drift noticed</a></li>
+<li><a href="#claims-not-verified">Claims not verified</a></li>
+</ol></nav>
+  </div>
+  <footer class="border-t border-white/10 bg-black py-8 mt-16 text-slate-500 text-xs">
+    <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex flex-col sm:flex-row items-center justify-between gap-3">
+      <span class="font-mono">ojas · dual licensed MIT OR Apache-2.0</span>
+      <span>Pages are rendered from the repository's markdown; <a class="underline hover:text-white" href="https://github.com/bharathvbcr/ojas/tree/main/docs" rel="noopener">the markdown is the source</a>.</span>
+    </div>
+  </footer>
+  <script src="../assets/reference.js"></script>
+</body>
+</html>

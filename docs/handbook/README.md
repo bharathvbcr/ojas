@@ -15,7 +15,7 @@ ojas is a training-first Rust framework with an in-process Go API: tensors, a re
 | [limitations-and-known-issues.md](limitations-and-known-issues.md) | What does not work, what is unverified, known red gates |
 | [for-ai-agents.md](for-ai-agents.md) | How a coding agent should navigate, change and verify this repo |
 
-`docs/handbook/` is not collected by `scripts/sitegen`, which globs only `docs/*.md` (`scripts/sitegen/main.go:269-298`), so these pages exist in the repository only, not on the published site. (`docs/guide/` is gitignored, `.gitignore:175`; the Apple silicon survey `docs/guide/apple-ml-stack.md` lives there as a local, untracked page.)
+`docs/handbook/` is collected by `scripts/sitegen` under the `handbook` category and published under `site/reference/`. (`docs/guide/` is gitignored, `.gitignore:175`; the Apple silicon survey `docs/guide/apple-ml-stack.md` lives there as a local, untracked page.)
 
 ## Reading paths
 

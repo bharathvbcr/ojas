@@ -47,6 +47,7 @@ type category struct {
 }
 
 var categories = []category{
+	{"handbook", "Handbook", "Guides to getting started, using ojas, specifications, known issues, and working as a coding agent."},
 	{"design", "Design and contracts", "How the engine is put together and the rules every backend follows."},
 	{"status", "Status and plans", "What passes today, what is planned, and the limits that remain."},
 	{"bench", "Benchmarks", "Raw tables and commands behind the numbers on the home page."},
@@ -108,6 +109,10 @@ func run(check bool) error {
 	if err != nil {
 		return err
 	}
+	caps, err := loadCapabilities(capabilitiesPath)
+	if err != nil {
+		return err
+	}
 	docs, err := collect(tracked, members)
 	if err != nil {
 		return err
@@ -117,8 +122,9 @@ func run(check bool) error {
 		bySrc[d.Src] = d
 	}
 	files := map[string][]byte{}
-	// Count-bearing sources are regenerated first; the pages render the
-	// regenerated text, so a page can never show a number its source does not.
+	// Count-bearing and capability-bearing sources are regenerated first; the
+	// pages render the regenerated text, so a page can never show a number or
+	// capability summary its source does not.
 	sources := map[string]string{}
 	for _, p := range countFiles {
 		raw, err := os.ReadFile(p)
@@ -138,6 +144,29 @@ func run(check bool) error {
 		}
 		if hits := unmarkedCounts(gen); len(hits) > 0 {
 			return fmt.Errorf("%s: unmarked count outside a <!--count:KEY--> span (%s); take the number from %s through a span, or drop it", p, strings.Join(hits, "; "), testRunsPath)
+		}
+		sources[p] = gen
+		files[p] = []byte(gen)
+	}
+	for _, p := range capFiles {
+		text, ok := sources[p]
+		if !ok {
+			raw, err := os.ReadFile(p)
+			if err != nil {
+				return err
+			}
+			text = string(raw)
+		}
+		esc := func(v string) string { return v }
+		if strings.HasSuffix(p, ".html") {
+			esc = html.EscapeString
+		}
+		gen, n, err := applyCapsWith(text, caps, esc)
+		if err != nil {
+			return fmt.Errorf("%s: %w", p, err)
+		}
+		if n == 0 {
+			return fmt.Errorf("%s has no capability markers; wrap capability values in <!--cap:KEY-->...<!--/cap-->", p)
 		}
 		sources[p] = gen
 		files[p] = []byte(gen)
@@ -291,6 +320,22 @@ func collect(tracked trackedSet, members []string) ([]*doc, error) {
 		}
 		out = append(out, &doc{Slug: slug, Src: filepath.ToSlash(p), Cat: cat})
 	}
+	handbookMds, err := filepath.Glob("docs/handbook/*.md")
+	if err != nil {
+		return nil, err
+	}
+	for _, p := range handbookMds {
+		slash := filepath.ToSlash(p)
+		if _, ok := tracked[slash]; !ok {
+			continue
+		}
+		stem := strings.TrimSuffix(filepath.Base(p), ".md")
+		slug := "handbook-" + stem
+		if stem == "README" {
+			slug = "handbook"
+		}
+		out = append(out, &doc{Slug: slug, Src: slash, Cat: "handbook"})
+	}
 	for _, dir := range members {
 		p := dir + "/README.md"
 		if _, ok := tracked[p]; !ok {
@@ -307,6 +352,9 @@ func collect(tracked trackedSet, members []string) ([]*doc, error) {
 		a, b := out[i], out[j]
 		if a.Cat != b.Cat {
 			return order[a.Cat] < order[b.Cat]
+		}
+		if (a.Slug == "handbook") != (b.Slug == "handbook") {
+			return a.Slug == "handbook"
 		}
 		if (a.Slug == "readme") != (b.Slug == "readme") {
 			return a.Slug == "readme"
@@ -1403,6 +1451,390 @@ func applyCountsWith(text string, t *testRuns, esc func(string) string) (string,
 		}
 		n++
 		return "<!--count:" + key + "-->" + esc(v) + "<!--/count-->"
+	})
+	return out, n, firstErr
+}
+
+// ---------------------------------------------------------------- capabilities
+
+// capabilitiesPath is the generated JSON file produced by `cargo run -p xtask -- doc-parity`.
+const capabilitiesPath = "docs/data/capabilities.json"
+
+// capFiles are the sources that carry capability markers (<!--cap:KEY-->...<!--/cap-->).
+var capFiles = []string{
+	"site/index.html",
+	"README.md",
+	"docs/backends.md",
+	"docs/op-coverage.md",
+	"docs/modular-extensions.md",
+	"docs/handbook/limitations-and-known-issues.md",
+}
+
+type attentionCaps struct {
+	GqaTrainingSupported    bool `json:"gqa_training_supported"`
+	MetalCausalMaxHeadDim   int  `json:"metal_causal_max_head_dim"`
+	MetalGeneralMaxHeadDim  int  `json:"metal_general_max_head_dim"`
+	WgpuMaxHeadDim          int  `json:"wgpu_max_head_dim"`
+}
+
+type backendImplCaps struct {
+	Crate            string   `json:"crate"`
+	Implemented      int      `json:"implemented"`
+	RefusingDefaults []string `json:"refusing_defaults"`
+	TraitDefaults    []string `json:"trait_defaults"`
+}
+
+type backendsCaps struct {
+	Implementations       map[string]backendImplCaps `json:"implementations"`
+	RefusingTraitDefaults []string                   `json:"refusing_trait_defaults"`
+	TotalMethods          int                        `json:"total_methods"`
+}
+
+type extensionCaps struct {
+	CheckoutPath     string   `json:"checkout_path"`
+	DeclaredBy       []string `json:"declared_by"`
+	Name             string   `json:"name"`
+	Repo             string   `json:"repo"`
+	WiredInWorkspace bool     `json:"wired_in_workspace"`
+}
+
+type siblingCaps struct {
+	CheckoutPath string   `json:"checkout_path"`
+	DeclaredBy   []string `json:"declared_by"`
+	Name         string   `json:"name"`
+	Repo         string   `json:"repo"`
+	Required     bool     `json:"required"`
+}
+
+type capabilitiesData struct {
+	Attention     attentionCaps   `json:"attention"`
+	Backends      backendsCaps    `json:"backends"`
+	Extensions    []extensionCaps `json:"extensions"`
+	SchemaVersion int             `json:"schema_version"`
+	Siblings      []siblingCaps   `json:"siblings"`
+}
+
+var requiredCapKeys = map[string][]string{
+	"":                        {"attention", "backends", "extensions", "schema_version", "siblings"},
+	"attention":               {"gqa_training_supported", "metal_causal_max_head_dim", "metal_general_max_head_dim", "wgpu_max_head_dim"},
+	"backends":                {"implementations", "refusing_trait_defaults", "total_methods"},
+	"backends.implementations": {"cpu", "metal", "wgpu"},
+	"backends.implementations.cpu":   {"crate", "implemented", "refusing_defaults", "trait_defaults"},
+	"backends.implementations.metal": {"crate", "implemented", "refusing_defaults", "trait_defaults"},
+	"backends.implementations.wgpu":  {"crate", "implemented", "refusing_defaults", "trait_defaults"},
+	"extensions[]":            {"checkout_path", "declared_by", "name", "repo", "wired_in_workspace"},
+	"siblings[]":              {"checkout_path", "declared_by", "name", "repo", "required"},
+}
+
+func loadCapabilities(p string) (*capabilitiesData, error) {
+	b, err := os.ReadFile(p)
+	if err != nil {
+		return nil, err
+	}
+	return parseCapabilities(b, p)
+}
+
+func checkCapShape(b []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(b))
+	return walkCapObject(dec, "")
+}
+
+func walkCapValue(dec *json.Decoder, path string) error {
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	switch d := tok.(type) {
+	case json.Delim:
+		if d == '{' {
+			return walkCapMembers(dec, path)
+		}
+		for dec.More() {
+			if err := walkCapValue(dec, path+"[]"); err != nil {
+				return err
+			}
+		}
+		_, err := dec.Token()
+		return err
+	}
+	return nil
+}
+
+func walkCapObject(dec *json.Decoder, path string) error {
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	if d, ok := tok.(json.Delim); !ok || d != '{' {
+		return fmt.Errorf("the capabilities file must be a JSON object")
+	}
+	return walkCapMembers(dec, path)
+}
+
+func walkCapMembers(dec *json.Decoder, path string) error {
+	seen := map[string]bool{}
+	for dec.More() {
+		tok, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		key, _ := tok.(string)
+		if seen[key] {
+			return fmt.Errorf("duplicate key %q in %q", key, path)
+		}
+		seen[key] = true
+		child := key
+		if path != "" {
+			child = path + "." + key
+		}
+		if err := walkCapValue(dec, child); err != nil {
+			return err
+		}
+	}
+	if _, err := dec.Token(); err != nil {
+		return err
+	}
+	for _, k := range requiredCapKeys[path] {
+		if !seen[k] {
+			return fmt.Errorf("missing required key %q in %q", k, path)
+		}
+	}
+	return nil
+}
+
+func parseCapabilities(b []byte, name string) (*capabilitiesData, error) {
+	if err := checkCapShape(b); err != nil {
+		return nil, fmt.Errorf("%s: %w", name, err)
+	}
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.DisallowUnknownFields()
+	var c capabilitiesData
+	if err := dec.Decode(&c); err != nil {
+		return nil, fmt.Errorf("%s: %w", name, err)
+	}
+	if dec.More() {
+		return nil, fmt.Errorf("%s: trailing data after the capabilities object", name)
+	}
+	if c.SchemaVersion != 1 {
+		return nil, fmt.Errorf("%s: unsupported schema_version %d (want 1)", name, c.SchemaVersion)
+	}
+	if c.Backends.TotalMethods <= 0 {
+		return nil, fmt.Errorf("%s: backends.total_methods must be positive", name)
+	}
+	for _, bname := range []string{"cpu", "metal", "wgpu"} {
+		impl, ok := c.Backends.Implementations[bname]
+		if !ok {
+			return nil, fmt.Errorf("%s: missing backend implementation %q", name, bname)
+		}
+		if impl.Crate == "" || impl.Implemented < 0 {
+			return nil, fmt.Errorf("%s: backend %q has invalid crate or implemented count", name, bname)
+		}
+		if impl.Implemented+len(impl.TraitDefaults) != c.Backends.TotalMethods {
+			return nil, fmt.Errorf("%s: backend %q implemented (%d) + trait_defaults (%d) != total_methods (%d)",
+				name, bname, impl.Implemented, len(impl.TraitDefaults), c.Backends.TotalMethods)
+		}
+	}
+	if c.Attention.MetalCausalMaxHeadDim <= 0 || c.Attention.MetalGeneralMaxHeadDim <= 0 || c.Attention.WgpuMaxHeadDim <= 0 {
+		return nil, fmt.Errorf("%s: attention max head dims must be positive", name)
+	}
+	if len(c.Siblings) == 0 {
+		return nil, fmt.Errorf("%s: siblings must list required workspace path dependencies", name)
+	}
+	for _, s := range c.Siblings {
+		if s.Name == "" || s.CheckoutPath == "" || s.Repo == "" {
+			return nil, fmt.Errorf("%s: sibling entry has empty name, checkout_path, or repo", name)
+		}
+	}
+	for _, e := range c.Extensions {
+		if e.Name == "" || e.CheckoutPath == "" || e.Repo == "" {
+			return nil, fmt.Errorf("%s: extension entry has empty name, checkout_path, or repo", name)
+		}
+	}
+	return &c, nil
+}
+
+func formatCodeList(items []string) string {
+	if len(items) == 0 {
+		return "none"
+	}
+	quoted := make([]string, len(items))
+	for i, s := range items {
+		quoted[i] = "`" + s + "`"
+	}
+	if len(quoted) == 1 {
+		return quoted[0]
+	}
+	if len(quoted) == 2 {
+		return quoted[0] + " and " + quoted[1]
+	}
+	return strings.Join(quoted[:len(quoted)-1], ", ") + ", and " + quoted[len(quoted)-1]
+}
+
+func (c *capabilitiesData) findExtension(name string) (*extensionCaps, bool) {
+	for i := range c.Extensions {
+		if c.Extensions[i].Name == name {
+			return &c.Extensions[i], true
+		}
+	}
+	return nil, false
+}
+
+func (c *capabilitiesData) orderedRequiredSiblings() []siblingCaps {
+	var req []siblingCaps
+	for _, s := range c.Siblings {
+		if s.Required {
+			req = append(req, s)
+		}
+	}
+	sort.SliceStable(req, func(i, j int) bool {
+		ri := strings.HasPrefix(req[i].CheckoutPath, "code/research/")
+		rj := strings.HasPrefix(req[j].CheckoutPath, "code/research/")
+		if ri != rj {
+			return ri
+		}
+		return req[i].Name < req[j].Name
+	})
+	return req
+}
+
+func (c *capabilitiesData) value(key string) (string, error) {
+	cpu := c.Backends.Implementations["cpu"]
+	metal := c.Backends.Implementations["metal"]
+	wgpu := c.Backends.Implementations["wgpu"]
+	switch key {
+	case "backend.total":
+		return fmt.Sprint(c.Backends.TotalMethods), nil
+	case "backend.cpu.implemented":
+		return fmt.Sprint(cpu.Implemented), nil
+	case "backend.cpu.defaults":
+		return fmt.Sprint(len(cpu.TraitDefaults)), nil
+	case "backend.metal.implemented":
+		return fmt.Sprint(metal.Implemented), nil
+	case "backend.metal.defaults":
+		return fmt.Sprint(len(metal.TraitDefaults)), nil
+	case "backend.metal.refusing_count":
+		return fmt.Sprint(len(metal.RefusingDefaults)), nil
+	case "backend.metal.refusing_list":
+		if len(metal.RefusingDefaults) == 0 {
+			return "none", nil
+		}
+		return strings.Join(metal.RefusingDefaults, ", "), nil
+	case "backend.metal.refusing_code_list":
+		return formatCodeList(metal.RefusingDefaults), nil
+	case "backend.metal.defaults_list":
+		if len(metal.TraitDefaults) == 0 {
+			return "none", nil
+		}
+		return strings.Join(metal.TraitDefaults, ", "), nil
+	case "backend.metal.defaults_code_list":
+		return formatCodeList(metal.TraitDefaults), nil
+	case "backend.wgpu.implemented":
+		return fmt.Sprint(wgpu.Implemented), nil
+	case "backend.wgpu.defaults":
+		return fmt.Sprint(len(wgpu.TraitDefaults)), nil
+	case "attention.metal_causal_max_head_dim":
+		return fmt.Sprint(c.Attention.MetalCausalMaxHeadDim), nil
+	case "attention.metal_general_max_head_dim":
+		return fmt.Sprint(c.Attention.MetalGeneralMaxHeadDim), nil
+	case "attention.wgpu_max_head_dim":
+		return fmt.Sprint(c.Attention.WgpuMaxHeadDim), nil
+	case "attention.gqa_training":
+		if c.Attention.GqaTrainingSupported {
+			return "Training and eval both support grouped-query attention (n_head a multiple of n_kv_head); nanolab's default is multi-head.", nil
+		}
+		return "Training v1 refuses grouped-query attention; nanolab's default is multi-head.", nil
+	case "siblings.required_names":
+		req := c.orderedRequiredSiblings()
+		names := make([]string, 0, len(req)+1)
+		names = append(names, "ojas")
+		for _, s := range req {
+			names = append(names, s.Name)
+		}
+		if len(names) == 1 {
+			return names[0], nil
+		}
+		if len(names) == 2 {
+			return names[0] + " and " + names[1], nil
+		}
+		return strings.Join(names[:len(names)-1], ", ") + ", and " + names[len(names)-1], nil
+	case "siblings.quickstart_layout":
+		req := c.orderedRequiredSiblings()
+		var lines []string
+		lines = append(lines, fmt.Sprintf("%-24s# this repository", "code/research/ojas"))
+		for _, s := range req {
+			lines = append(lines, fmt.Sprintf("%-24s# %s (required on every OS)", s.CheckoutPath, s.Repo))
+		}
+		return strings.Join(lines, "\n"), nil
+	case "extensions.sparsl.status":
+		ext, ok := c.findExtension("sparsl")
+		if !ok {
+			return "", fmt.Errorf("cap key %q: sparsl not present in %s", key, capabilitiesPath)
+		}
+		if !ext.WiredInWorkspace {
+			return "optional; not wired into any ojas workspace manifest", nil
+		}
+		return "wired in workspace manifests (" + strings.Join(ext.DeclaredBy, ", ") + ")", nil
+	case "extensions.sparsl.interop_note":
+		ext, ok := c.findExtension("sparsl")
+		if !ok {
+			return "", fmt.Errorf("cap key %q: sparsl not present in %s", key, capabilitiesPath)
+		}
+		if !ext.WiredInWorkspace {
+			return "Status: `sparsl` is currently optional and not wired into any `ojas` workspace manifest; the interop points below describe the planned extension boundary rather than an in-tree dependency.", nil
+		}
+		return "Status: `sparsl` is wired into workspace manifests (" + strings.Join(ext.DeclaredBy, ", ") + ").", nil
+	}
+	return "", fmt.Errorf("unknown capability key %q", key)
+}
+
+var (
+	capRe      = regexp.MustCompile(`(?s)<!--cap:([A-Za-z0-9._-]+)-->(.*?)<!--/cap-->`)
+	capTokenRe = regexp.MustCompile(`(?s)<!--\s*/?\s*cap\b.*?-->`)
+	capOpenRe  = regexp.MustCompile(`^<!--cap:([A-Za-z0-9._-]+)-->$`)
+	capCloseTk = "<!--/cap-->"
+)
+
+func validateCapSpans(text string) error {
+	open := ""
+	for _, tok := range capTokenRe.FindAllString(text, -1) {
+		switch {
+		case capOpenRe.MatchString(tok):
+			if open != "" {
+				return fmt.Errorf("capability span %q is opened inside the unclosed span %q", tok, open)
+			}
+			open = tok
+		case tok == capCloseTk:
+			if open == "" {
+				return fmt.Errorf("stray %s with no open marker", capCloseTk)
+			}
+			open = ""
+		default:
+			return fmt.Errorf("malformed capability marker %q: write <!--cap:KEY--> ... %s", tok, capCloseTk)
+		}
+	}
+	if open != "" {
+		return fmt.Errorf("capability span %q is never closed", open)
+	}
+	return nil
+}
+
+func applyCapsWith(text string, c *capabilitiesData, esc func(string) string) (string, int, error) {
+	if err := validateCapSpans(text); err != nil {
+		return "", 0, err
+	}
+	n := 0
+	var firstErr error
+	out := capRe.ReplaceAllStringFunc(text, func(m string) string {
+		key := capRe.FindStringSubmatch(m)[1]
+		v, err := c.value(key)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			return m
+		}
+		n++
+		return "<!--cap:" + key + "-->" + esc(v) + "<!--/cap-->"
 	})
 	return out, n, firstErr
 }
