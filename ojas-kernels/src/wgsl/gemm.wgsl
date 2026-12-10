@@ -331,3 +331,136 @@ fn gemm_nn_big(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_i
 fn gemm_tn_big(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     gemm_big(false, false, wg, lid);
 }
+
+// Batched C[b, M, N] = op(A[b]) @ op(B[b]).
+// Words: 0 M, 1 N, 2 K, 3 a_rs, 4 a_cs, 5 b_rs, 6 b_cs,
+// 7 a_batch_stride, 8 b_batch_stride, 9 c_batch_stride, 10 batch_offset.
+// Grid: (ceil(N / 64), ceil(M / 64), batch_count_in_dispatch).
+fn store_row_at(c_off: u32, row: u32, col: u32, m_len: u32, n_len: u32, v: vec4<f32>) {
+    if (row >= m_len) {
+        return;
+    }
+    let base = c_off + row * n_len + col;
+    if (col + 3u < n_len) {
+        report(v.x);
+        gc[base] = v.x;
+        report(v.y);
+        gc[base + 1u] = v.y;
+        report(v.z);
+        gc[base + 2u] = v.z;
+        report(v.w);
+        gc[base + 3u] = v.w;
+        return;
+    }
+    if (col < n_len) {
+        report(v.x);
+        gc[base] = v.x;
+    }
+    if (col + 1u < n_len) {
+        report(v.y);
+        gc[base + 1u] = v.y;
+    }
+    if (col + 2u < n_len) {
+        report(v.z);
+        gc[base + 2u] = v.z;
+    }
+}
+
+fn batched_gemm_tile(a_k_fast: bool, b_k_fast: bool, wg: vec3<u32>, lid: vec3<u32>) {
+    let m_len = pw(0u);
+    let n_len = pw(1u);
+    let k_len = pw(2u);
+    let a_rs = pw(3u);
+    let a_cs = pw(4u);
+    let b_rs = pw(5u);
+    let b_cs = pw(6u);
+    let batch_idx = pw(10u) + wg.z;
+    let a_off = batch_idx * pw(7u);
+    let b_off = batch_idx * pw(8u);
+    let c_off = batch_idx * pw(9u);
+    let row0 = wg.y * 64u;
+    let col0 = wg.x * 64u;
+    let lane = lid.y * 16u + lid.x;
+    let col = col0 + lid.x * 4u;
+    let row = row0 + lid.y * 4u;
+    var acc0 = vec4<f32>(0.0);
+    var acc1 = vec4<f32>(0.0);
+    var acc2 = vec4<f32>(0.0);
+    var acc3 = vec4<f32>(0.0);
+    var qa = lane >> 4u;
+    var ka = lane & 15u;
+    if (!a_k_fast) {
+        qa = lane & 15u;
+        ka = lane >> 4u;
+    }
+    var qb = lane >> 4u;
+    var kb = lane & 15u;
+    if (!b_k_fast) {
+        qb = lane & 15u;
+        kb = lane >> 4u;
+    }
+    for (var k0 = 0u; k0 < k_len; k0 = k0 + 16u) {
+        let gka = k0 + ka;
+        var av = vec4<f32>(0.0);
+        if (gka < k_len) {
+            let gr = row0 + qa * 4u;
+            let base = a_off + gr * a_rs + gka * a_cs;
+            if (gr + 3u < m_len) {
+                av = vec4<f32>(ga[base], ga[base + a_rs], ga[base + a_rs * 2u], ga[base + a_rs * 3u]);
+            } else {
+                if (gr < m_len) { av.x = ga[base]; }
+                if (gr + 1u < m_len) { av.y = ga[base + a_rs]; }
+                if (gr + 2u < m_len) { av.z = ga[base + a_rs * 2u]; }
+            }
+        }
+        tile_a[ka * 16u + qa] = av;
+        let gkb = k0 + kb;
+        var bv = vec4<f32>(0.0);
+        if (gkb < k_len) {
+            let gcol = col0 + qb * 4u;
+            let base = b_off + gkb * b_rs + gcol * b_cs;
+            if (gcol + 3u < n_len) {
+                bv = vec4<f32>(gb[base], gb[base + b_cs], gb[base + b_cs * 2u], gb[base + b_cs * 3u]);
+            } else {
+                if (gcol < n_len) { bv.x = gb[base]; }
+                if (gcol + 1u < n_len) { bv.y = gb[base + b_cs]; }
+                if (gcol + 2u < n_len) { bv.z = gb[base + b_cs * 2u]; }
+            }
+        }
+        tile_b[kb * 16u + qb] = bv;
+        workgroupBarrier();
+        for (var kk = 0u; kk < 16u; kk = kk + 1u) {
+            let a = tile_a[kk * 16u + lid.y];
+            let b = tile_b[kk * 16u + lid.x];
+            acc0 = acc0 + a.x * b;
+            acc1 = acc1 + a.y * b;
+            acc2 = acc2 + a.z * b;
+            acc3 = acc3 + a.w * b;
+        }
+        workgroupBarrier();
+    }
+    store_row_at(c_off, row, col, m_len, n_len, acc0);
+    store_row_at(c_off, row + 1u, col, m_len, n_len, acc1);
+    store_row_at(c_off, row + 2u, col, m_len, n_len, acc2);
+    store_row_at(c_off, row + 3u, col, m_len, n_len, acc3);
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn batched_gemm_nn(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    batched_gemm_tile(true, false, wg, lid);
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn batched_gemm_nt(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    batched_gemm_tile(true, true, wg, lid);
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn batched_gemm_tn(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    batched_gemm_tile(false, false, wg, lid);
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn batched_gemm_tt(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    batched_gemm_tile(false, true, wg, lid);
+}

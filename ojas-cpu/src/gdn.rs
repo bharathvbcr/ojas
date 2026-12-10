@@ -1,496 +1,404 @@
-//! The gated delta rule (Gated DeltaNet's mixer), forward and backward, at
-//! transformers' training seam `torch_chunk_gated_delta_rule(q, k, v, g,
-//! beta, initial_state, use_qk_l2norm_in_kernel=True)`. Per `(b, h)`, with
-//! the state `S` `[Dk, Dv]`:
+//! CPU implementations of the batched GEMM and minimal GDN WY primitives
+//! (`gdn_wy_tril_solve`, `gdn_state_recurrence_forward`,
+//! `gdn_state_recurrence_backward`) that back `ojas_core::chunked_gdn_forward_wy`
+//! and `ojas_core::chunked_gdn_backward_wy`.
 //!
-//! ```text
-//! q^ = l2norm(q) / sqrt(Dk),  k^ = l2norm(k)       l2norm(x) = x / sqrt(|x|^2 + 1e-6)
-//! S^ = exp(g_t) S
-//! u  = v_t - S^^T k^
-//! S  = S^ + k^ (beta_t u)^T
-//! o_t = S^T q^
-//! ```
-//!
-//! This is the arithmetic of tessl's `gdn_train` kernels and of the f64
-//! reference in `ojas-oracle` (`gdn`), in the same operation order, with
-//! one exception: `l2norm` sums squares and applies its scale in `f64`.
-//! An `f32` sum of squares overflows for any element above about 1.8e19,
-//! and `x * rsqrt(inf)` then normalizes the row to zeros, a finite and
-//! wrong result (transformers' f32 path and tessl's Metal kernel both do
-//! this). In `f64` no finite `f32` row overflows, so every finite input
-//! normalizes correctly; within range the result differs from the `f32`
-//! form only in rounding. The
-//! forward saves the state every [`GDN_CHECKPOINT_TOKENS`] tokens; the
-//! backward walks the chunks in reverse, recomputes each chunk's states from
-//! its checkpoint, then runs the reverse-mode recurrence over it.
-//!
-//! One arithmetic serves both numerics contracts: every sum ascends its
-//! index from `0.0` with a separate multiply and add, the decay is
-//! [`exp_exact`], and tasks split whole `(b, h)` heads, so the bits do not
-//! depend on [`ojas_core::Numerics`], the thread count or the platform.
-//!
-//! The operands' per-token layout is `[B, T, H, ...]`. When `H == 1` a
-//! head's tokens are already contiguous (`row = b * T + t`), so the forward
-//! writes `out` directly and does not allocate a head-major buffer. When
-//! `H > 1` consecutive tokens of one head are strided by `H`. Safe Rust
-//! cannot hand the parallel head tasks non-overlapping strided
-//! `&mut [f32]` subslices, and this crate forbids `unsafe`, so those heads
-//! still land in a head-major scratch (`[B, H, T, Dv]`, charged to the
-//! budget) and are copied into the output. The forward keeps each row's
-//! l2norm scale as a scalar and does not store it; the backward does. The
-//! states and checkpoints are head-major already.
+//! Every reduction runs in a fixed ascending order per output slice, and
+//! parallel tasks split whole batch/chunk/head slices, so thread count never
+//! changes a bit. All scratch buffers are charged to [`Budget`] before
+//! allocation and every output is scanned for finiteness by [`fill_outs`].
+
+use std::sync::Arc;
 
 use ojas_core::{
-    exp_exact, sdpa_scale, Budget, GdnDims, OjasError, GDN_CHECKPOINT_TOKENS, GDN_L2NORM_EPS,
+    exp_exact, BatchedGemmDims, Budget, GdnStateBwdDims, GdnStateFwdDims, GdnWySolveDims,
+    OjasError, GDN_CHECKPOINT_TOKENS,
 };
 
 use crate::attn::fill_parts;
-use crate::pool::Exec;
-use crate::validate::{product, room_for, shape};
+use crate::gemm::{self, Mat};
+use crate::pool::{Exec, Pool};
+use crate::validate::{product, room_for};
 
 const CKPT: usize = GDN_CHECKPOINT_TOKENS;
 
-/// The forward's operand values, in place: `q`, `k` `[B, T, H, Dk]`, `v`
-/// `[B, T, H, Dv]`, `g`, `beta` `[B, T, H]`, `s0` `[B, H, Dk, Dv]`.
-#[derive(Clone, Copy)]
-pub(crate) struct Operands<'a> {
-    pub q: &'a [f32],
-    pub k: &'a [f32],
-    pub v: &'a [f32],
-    pub g: &'a [f32],
-    pub beta: &'a [f32],
-    pub s0: Option<&'a [f32]>,
-}
-
-/// The backward's outputs: `dq`, `dk`, `dv`, `dg`, `dbeta` in the inputs'
-/// layouts, and `ds0` when the forward had an initial state.
-pub(crate) struct GradsOut<'a> {
-    pub dq: &'a mut [f32],
-    pub dk: &'a mut [f32],
-    pub dv: &'a mut [f32],
-    pub dg: &'a mut [f32],
-    pub dbeta: &'a mut [f32],
-    pub ds0: Option<&'a mut [f32]>,
-}
-
-/// Head geometry shared by both passes.
-#[derive(Clone, Copy)]
-struct Geom {
-    t: usize,
-    h: usize,
-    dk: usize,
-    dv: usize,
-    nc: usize,
-    per: usize,
-    heads: usize,
-    scale: f32,
-}
-
-impl Geom {
-    fn new(op: &'static str, d: &GdnDims) -> Result<Self, OjasError> {
-        let dk32 = u32::try_from(d.key_dim)
-            .map_err(|_| shape(op, format!("gdn key dim {} does not fit u32", d.key_dim)))?;
-        Ok(Self {
-            t: d.seq,
-            h: d.heads,
-            dk: d.key_dim,
-            dv: d.value_dim,
-            nc: d.checkpoints,
-            per: product(op, &[d.key_dim, d.value_dim])?,
-            heads: product(op, &[d.batch, d.heads])?,
-            scale: sdpa_scale(dk32)?,
-        })
-    }
-
-    /// The operand row of token `ti` of head `head` (`b * H + h`).
-    fn row(&self, head: usize, ti: usize) -> usize {
-        let (bi, hi) = (head / self.h, head % self.h);
-        (bi * self.t + ti) * self.h + hi
-    }
-
-    /// Multiply-adds of one token's step, for the pool's split.
-    fn work(&self, passes: usize) -> usize {
-        self.heads
-            .saturating_mul(self.t)
-            .saturating_mul(self.per)
-            .saturating_mul(passes)
-    }
-
-    /// Tasks that run at once: every head when the pass is split, else one.
-    fn inflight(&self, exec: Exec<'_>, work: usize) -> usize {
-        if work >= 2 * crate::attn::TASK_WORK {
-            self.heads.min(exec.pool.threads()).max(1)
-        } else {
-            1
-        }
-    }
-}
-
-/// `1 / sqrt(|row|^2 + eps)` in `f64`. The sum of squares ascends from
-/// `0.0` with a separate multiply and add (no fused multiply-add), so the
-/// scale the forward uses and the scale the backward stores cannot drift.
-fn row_l2_scale(row: &[f32]) -> f64 {
-    let mut ss = 0.0f64;
-    for &v in row {
-        let v = f64::from(v);
-        ss += v * v;
-    }
-    1.0 / (ss + f64::from(GDN_L2NORM_EPS)).sqrt()
-}
-
-/// Normalized rows, and, when `scales` is `Some`, each row's scale. The
-/// forward passes `None` and does not allocate the scale vector.
-fn l2norm_apply(x: &[f32], d: usize, mut scales: Option<&mut Vec<f64>>) -> Vec<f32> {
-    let mut out = Vec::with_capacity(x.len());
-    for row in x.chunks_exact(d) {
-        let r = row_l2_scale(row);
-        out.extend(row.iter().map(|&v| (f64::from(v) * r) as f32));
-        if let Some(rs) = scales.as_mut() {
-            rs.push(r);
-        }
-    }
-    out
-}
-
-/// Each `d`-wide row through `l2norm`: the normalized rows, and each
-/// row's scale. The backward keeps both. The sum of squares, the scale
-/// and the product are `f64`, so no finite row overflows or loses its
-/// scale to an `f32` subnormal.
-fn l2norm_rows(x: &[f32], d: usize) -> (Vec<f32>, Vec<f64>) {
-    let mut rs = Vec::with_capacity(x.len() / d.max(1));
-    let out = l2norm_apply(x, d, Some(&mut rs));
-    (out, rs)
-}
-
-/// One token on one head's state `st` `[dk, dv]`, in place: decay by `a`,
-/// read the decayed state against `k`, and add `k (beta u)^T`. Leaves
-/// `u = v - S^^T k` and `delta = beta u`.
-fn step(st: &mut [f32], k: &[f32], v: &[f32], a: f32, beta: f32, u: &mut [f32], delta: &mut [f32]) {
-    let dv = v.len();
-    for s in st.iter_mut() {
-        *s *= a;
-    }
-    read_columns(st, k, u);
-    for ((uj, dj), &vj) in u.iter_mut().zip(delta.iter_mut()).zip(v) {
-        *uj = vj - *uj;
-        *dj = beta * *uj;
-    }
-    for (row, &ki) in st.chunks_exact_mut(dv).zip(k) {
-        for (s, &dj) in row.iter_mut().zip(delta.iter()) {
-            *s += ki * dj;
-        }
-    }
-}
-
-/// `out[j] = sum_i st[i, j] * x[i]`, each column summed in increasing `i`
-/// from `0.0`.
-fn read_columns(st: &[f32], x: &[f32], out: &mut [f32]) {
-    let dv = out.len();
-    out.fill(0.0);
-    for (row, &xi) in st.chunks_exact(dv).zip(x) {
-        for (o, &s) in out.iter_mut().zip(row) {
-            *o += s * xi;
-        }
-    }
-}
-
-/// `dst[row(head, t)]` from head-major `src[head, t]`, `width` values each.
-fn to_token_major(g: &Geom, src: &[f32], dst: &mut [f32], width: usize) {
-    for head in 0..g.heads {
-        for ti in 0..g.t {
-            let row = g.row(head, ti);
-            let from = (head * g.t + ti) * width;
-            dst[row * width..(row + 1) * width].copy_from_slice(&src[from..from + width]);
-        }
-    }
-}
-
-/// Forward into `[output, final_state, checkpoints]`, which the caller
-/// charged and zeroed.
-pub(crate) fn forward(
+/// Batched matrix multiplication into `out` (`[batch, m, n]`):
+/// `out[b] = op(a[b]) @ op(b[b])`.
+pub(crate) fn batched_gemm(
     op: &'static str,
     budget: &Budget,
     exec: Exec<'_>,
-    d: GdnDims,
-    x: Operands<'_>,
-    [out, fin, ckpt]: [&mut [f32]; 3],
+    d: &BatchedGemmDims,
+    a: &[f32],
+    b: &[f32],
+    out: &mut [f32],
 ) -> Result<(), OjasError> {
-    let g = Geom::new(op, &d)?;
-    let rows = d.rows();
-    let work = g.work(3);
-    // Normalized q and k only. Scales are scalars inside `l2norm_apply`.
-    // The head-major output is charged only when H > 1.
-    let qk = product(op, &[rows, 2, g.dk])?;
-    let head_major = if g.h == 1 {
-        0
-    } else {
-        product(op, &[rows, g.dv])?
-    };
-    let scratch = qk
-        .checked_add(head_major)
-        .ok_or_else(|| OjasError::OutOfRange {
-            op,
-            detail: "gdn forward scratch length overflows".to_string(),
-        })?;
-    let per_task = product(op, &[g.inflight(exec, work), g.per + 2 * g.dv])?;
-    let charged = scratch
-        .checked_add(per_task)
-        .ok_or_else(|| OjasError::OutOfRange {
-            op,
-            detail: "gdn forward scratch length overflows".to_string(),
-        })?;
-    let _hold = room_for(op, budget, charged)?;
-    let mut qh = l2norm_apply(x.q, g.dk, None);
-    for qv in qh.iter_mut() {
-        *qv *= g.scale;
+    let a_stride = product(op, &[d.m, d.k])?;
+    let b_stride = product(op, &[d.k, d.n])?;
+    let c_stride = product(op, &[d.m, d.n])?;
+    if d.batch == 1 {
+        let scratch = gemm::scratch(op, exec, d.m, d.k, d.n)?;
+        let _hold = room_for(op, budget, scratch)?;
+        let ma = make_mat(a, d.m, d.k, d.transpose_a);
+        let mb = make_mat(b, d.k, d.n, d.transpose_b);
+        return gemm::gemm_out(op, exec, &ma, &mb, out);
     }
-    let kh = l2norm_apply(x.k, g.dk, None);
+    let serial_pool = Arc::new(Pool::serial());
+    let serial_exec = Exec {
+        pool: &serial_pool,
+        numerics: exec.numerics,
+    };
+    let work = d
+        .batch
+        .saturating_mul(d.m)
+        .saturating_mul(d.k)
+        .saturating_mul(d.n);
+    let inflight = if work >= 2 * (1 << 20) {
+        d.batch.min(exec.pool.threads()).max(1)
+    } else {
+        1
+    };
+    let per_task = gemm::scratch(op, serial_exec, d.m, d.k, d.n)?;
+    let _hold = room_for(op, budget, product(op, &[inflight, per_task])?)?;
     let cancel = exec.pool.cancel_hook();
-    let head = |head: usize, oh: &mut [f32], fh: &mut [f32], ch: &mut [f32]| {
+    let parts: Vec<&mut [f32]> = out.chunks_mut(c_stride).collect();
+    fill_parts(exec, work, parts, |bi, dst| {
         cancel()?;
-        let mut st = match x.s0 {
-            Some(s0) => s0[head * g.per..(head + 1) * g.per].to_vec(),
-            None => vec![0.0f32; g.per],
-        };
-        let (mut u, mut delta) = (vec![0.0f32; g.dv], vec![0.0f32; g.dv]);
-        for ti in 0..g.t {
-            if ti % CKPT == 0 {
-                let c = (ti / CKPT) * g.per;
-                ch[c..c + g.per].copy_from_slice(&st);
-            }
-            let row = g.row(head, ti);
-            step(
-                &mut st,
-                &kh[row * g.dk..(row + 1) * g.dk],
-                &x.v[row * g.dv..(row + 1) * g.dv],
-                exp_exact(x.g[row]),
-                x.beta[row],
-                &mut u,
-                &mut delta,
-            );
-            read_columns(
-                &st,
-                &qh[row * g.dk..(row + 1) * g.dk],
-                &mut oh[ti * g.dv..(ti + 1) * g.dv],
-            );
-        }
-        fh.copy_from_slice(&st);
-        Ok(())
-    };
-    if g.h == 1 {
-        // `chunks_mut(0)` panics. T and Dv are non-zero: an empty operand
-        // is refused before this function runs.
-        let parts: Vec<_> = out
-            .chunks_mut(g.t * g.dv)
-            .zip(fin.chunks_mut(g.per))
-            .zip(ckpt.chunks_mut(g.nc * g.per))
-            .map(|((o, f), c)| (o, f, c))
-            .collect();
-        fill_parts(exec, work, parts, |i, (oh, fh, ch)| head(i, oh, fh, ch))?;
-    } else {
-        let mut heads_out = vec![0.0f32; rows * g.dv];
-        let parts: Vec<_> = heads_out
-            .chunks_mut(g.t * g.dv)
-            .zip(fin.chunks_mut(g.per))
-            .zip(ckpt.chunks_mut(g.nc * g.per))
-            .map(|((o, f), c)| (o, f, c))
-            .collect();
-        fill_parts(exec, work, parts, |i, (oh, fh, ch)| head(i, oh, fh, ch))?;
-        to_token_major(&g, &heads_out, out, g.dv);
-    }
+        let sa = &a[bi * a_stride..(bi + 1) * a_stride];
+        let sb = &b[bi * b_stride..(bi + 1) * b_stride];
+        let ma = make_mat(sa, d.m, d.k, d.transpose_a);
+        let mb = make_mat(sb, d.k, d.n, d.transpose_b);
+        gemm::gemm_out(op, serial_exec, &ma, &mb, dst)
+    })?;
     Ok(())
 }
 
-/// One head's slices of the head-major gradient scratch.
-struct HeadGrads<'a> {
-    dq: &'a mut [f32],
-    dk: &'a mut [f32],
-    dv: &'a mut [f32],
-    dg: &'a mut [f32],
-    dbeta: &'a mut [f32],
-    ds0: Option<&'a mut [f32]>,
+fn make_mat(data: &[f32], rows: usize, cols: usize, transpose: bool) -> Mat<'_> {
+    if transpose {
+        Mat::row_major(data, cols, rows).t()
+    } else {
+        Mat::row_major(data, rows, cols)
+    }
 }
 
-/// Backward into `grads` (charged and zeroed by the caller) from the
-/// forward's inputs, its checkpoints, `d_o` `[B, T, H, Dv]` and `dfin`
-/// `[B, H, Dk, Dv]` (zeros when `None`).
-// The reverse-mode step indexes its vectors as the out-of-tree f64
-// reference that generated the published goldens does, term for term.
-#[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
-pub(crate) fn backward(
+/// Chunk-local lower-triangular `(I + A)^{-1}` solve and decay masking.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn wy_tril_solve(
     op: &'static str,
     budget: &Budget,
     exec: Exec<'_>,
-    d: GdnDims,
-    x: Operands<'_>,
-    ckpt: &[f32],
-    d_o: &[f32],
-    dfin: Option<&[f32]>,
-    grads: GradsOut<'_>,
+    d: GdnWySolveDims,
+    kk: &[f32],
+    qk: &[f32],
+    g: &[f32],
+    beta: &[f32],
+    w: &mut [f32],
+    m: &mut [f32],
+    g_cum: &mut [f32],
+    gamma: &mut [f32],
+    e_last: &mut [f32],
+    e_tril: Option<&mut [f32]>,
+    e_strict_kk: Option<&mut [f32]>,
 ) -> Result<(), OjasError> {
-    let g = Geom::new(op, &d)?;
-    let rows = d.rows();
-    let work = g.work(8);
-    // Normalized q and k with their norms, and the head-major gradients.
-    let scratch = product(op, &[rows, 4 * g.dk + g.dv + 4])?;
-    // A chunk of states, the running state, its gradient, the decayed state
-    // and its gradient, and the per-token vectors.
-    let task = product(op, &[CKPT + 4, g.per])?
-        .saturating_add(4 * g.dv)
-        .saturating_add(3 * g.dk);
-    let per_task = product(op, &[g.inflight(exec, work), task])?;
-    let _hold = room_for(op, budget, scratch.saturating_add(per_task))?;
-    let (qn, rq) = l2norm_rows(x.q, g.dk);
-    let (kh, rk) = l2norm_rows(x.k, g.dk);
-    let mut h_dq = vec![0.0f32; rows * g.dk];
-    let mut h_dk = vec![0.0f32; rows * g.dk];
-    let mut h_dv = vec![0.0f32; rows * g.dv];
-    let mut h_dg = vec![0.0f32; rows];
-    let mut h_dbeta = vec![0.0f32; rows];
-    let ds0_parts: Vec<Option<&mut [f32]>> = match grads.ds0 {
-        Some(ds0) => ds0.chunks_mut(g.per).map(Some).collect(),
-        None => (0..g.heads).map(|_| None).collect(),
+    let total = d.total_chunks();
+    let cc = CKPT * CKPT;
+    let work = total.saturating_mul(cc).saturating_mul(CKPT / 2);
+    let inflight = if work >= 2 * (1 << 20) {
+        total.min(exec.pool.threads()).max(1)
+    } else {
+        1
     };
-    let parts: Vec<HeadGrads<'_>> = h_dq
-        .chunks_mut(g.t * g.dk)
-        .zip(h_dk.chunks_mut(g.t * g.dk))
-        .zip(h_dv.chunks_mut(g.t * g.dv))
-        .zip(h_dg.chunks_mut(g.t))
-        .zip(h_dbeta.chunks_mut(g.t))
-        .zip(ds0_parts)
-        .map(|(((((dq, dk), dv), dg), dbeta), ds0)| HeadGrads {
-            dq,
-            dk,
-            dv,
-            dg,
-            dbeta,
-            ds0,
-        })
-        .collect();
+    // Per-chunk local A matrix scratch `[CKPT, CKPT]`.
+    let _hold = room_for(op, budget, product(op, &[inflight, cc])?)?;
     let cancel = exec.pool.cancel_hook();
-    let (dk, dv, per) = (g.dk, g.dv, g.per);
-    fill_parts(exec, work, parts, |head, out| {
+
+    let e_tril_parts: Vec<Option<&mut [f32]>> = match e_tril {
+        Some(buf) => buf.chunks_mut(cc).map(Some).collect(),
+        None => (0..total).map(|_| None).collect(),
+    };
+    let e_skk_parts: Vec<Option<&mut [f32]>> = match e_strict_kk {
+        Some(buf) => buf.chunks_mut(cc).map(Some).collect(),
+        None => (0..total).map(|_| None).collect(),
+    };
+    let parts: Vec<_> = w
+        .chunks_mut(cc)
+        .zip(m.chunks_mut(cc))
+        .zip(g_cum.chunks_mut(CKPT))
+        .zip(gamma.chunks_mut(CKPT))
+        .zip(e_last.chunks_mut(CKPT))
+        .zip(e_tril_parts)
+        .zip(e_skk_parts)
+        .map(|((((((w, m), gc), gm), el), et), es)| (w, m, gc, gm, el, et, es))
+        .collect();
+
+    fill_parts(
+        exec,
+        work,
+        parts,
+        |ch, (wc, mc, gc, gm, el, mut et, mut es)| {
+            cancel()?;
+            let kkc = &kk[ch * cc..(ch + 1) * cc];
+            let qkc = &qk[ch * cc..(ch + 1) * cc];
+            let g_in = &g[ch * CKPT..(ch + 1) * CKPT];
+            let b_in = &beta[ch * CKPT..(ch + 1) * CKPT];
+
+            // 1. Cumulative log-decay G_t = sum_{s <= t} g_s (in f64 to avoid
+            //    cancellation in G_i - G_j across 64 tokens).
+            let mut gc64 = [0.0f64; CKPT];
+            let mut acc = 0.0f64;
+            for i in 0..CKPT {
+                acc += f64::from(g_in[i]);
+                gc64[i] = acc;
+                gc[i] = acc as f32;
+                gm[i] = exp_exact(acc as f32);
+            }
+            let g_last = gc64[CKPT - 1];
+            for i in 0..CKPT {
+                el[i] = exp_exact((g_last - gc64[i]) as f32);
+            }
+
+            // 2. Form M (lower triangular) and strictly lower-triangular A = beta * E * KK^T.
+            let mut a_mat = vec![0.0f64; cc];
+            for i in 0..CKPT {
+                let gi = gc64[i];
+                let bi = f64::from(b_in[i]);
+                let row = i * CKPT;
+                for j in 0..=i {
+                    let e64 = (gi - gc64[j]).exp();
+                    let e = exp_exact((gi - gc64[j]) as f32);
+                    mc[row + j] = (e64 * f64::from(qkc[row + j])) as f32;
+                    if let Some(et_buf) = et.as_deref_mut() {
+                        et_buf[row + j] = e;
+                    }
+                    if j < i {
+                        let ekk = e64 * f64::from(kkc[row + j]);
+                        a_mat[row + j] = bi * ekk;
+                        if let Some(es_buf) = es.as_deref_mut() {
+                            es_buf[row + j] = ekk as f32;
+                        }
+                    }
+                }
+            }
+
+            // 3. Unit lower-triangular forward substitution: W = (I + A)^{-1} in f64.
+            let mut w64 = [0.0f64; CKPT * CKPT];
+            for i in 0..CKPT {
+                w64[i * CKPT + i] = 1.0;
+                wc[i * CKPT + i] = 1.0;
+            }
+            for i in 1..CKPT {
+                let a_row = &a_mat[i * CKPT..(i + 1) * CKPT];
+                for j in 0..i {
+                    let mut sum = a_row[j];
+                    for p in (j + 1)..i {
+                        sum += a_row[p] * w64[p * CKPT + j];
+                    }
+                    let val = -sum;
+                    w64[i * CKPT + j] = val;
+                    wc[i * CKPT + j] = val as f32;
+                }
+            }
+            Ok(())
+        },
+    )?;
+    Ok(())
+}
+
+/// Inter-chunk state recurrence forward (`S_0 -> S_C`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn state_recurrence_forward(
+    op: &'static str,
+    budget: &Budget,
+    exec: Exec<'_>,
+    d: GdnStateFwdDims,
+    k_e_last: &[f32],
+    u: &[f32],
+    w_k: &[f32],
+    gamma_last: &[f32],
+    s0: Option<&[f32]>,
+    checkpoints: &mut [f32],
+    final_state: &mut [f32],
+    d_buf: &mut [f32],
+) -> Result<(), OjasError> {
+    let heads = product(op, &[d.batch, d.heads])?;
+    let per = product(op, &[d.key_dim, d.value_dim])?;
+    let c_dk = product(op, &[d.chunk_size, d.key_dim])?;
+    let c_dv = product(op, &[d.chunk_size, d.value_dim])?;
+    let serial_pool = Arc::new(Pool::serial());
+    let serial_exec = Exec {
+        pool: &serial_pool,
+        numerics: exec.numerics,
+    };
+    let work = heads
+        .saturating_mul(d.chunks)
+        .saturating_mul(d.chunk_size)
+        .saturating_mul(per)
+        .saturating_mul(2);
+    let inflight = if work >= 2 * (1 << 20) {
+        heads.min(exec.pool.threads()).max(1)
+    } else {
+        1
+    };
+    let g1 = gemm::scratch(op, serial_exec, d.chunk_size, d.key_dim, d.value_dim)?;
+    let g2 = gemm::scratch(op, serial_exec, d.key_dim, d.chunk_size, d.value_dim)?;
+    let per_task = per
+        .saturating_mul(2)
+        .saturating_add(c_dv)
+        .saturating_add(g1.max(g2));
+    let _hold = room_for(op, budget, product(op, &[inflight, per_task])?)?;
+    let cancel = exec.pool.cancel_hook();
+
+    let parts: Vec<_> = checkpoints
+        .chunks_mut(d.chunks * per)
+        .zip(final_state.chunks_mut(per))
+        .zip(d_buf.chunks_mut(d.chunks * c_dv))
+        .map(|((ck, fin), db)| (ck, fin, db))
+        .collect();
+
+    fill_parts(exec, work, parts, |bh, (ck_h, fin_h, db_h)| {
         cancel()?;
-        let mut ds = match dfin {
-            Some(df) => df[head * per..(head + 1) * per].to_vec(),
+        let mut st = match s0 {
+            Some(init) => init[bh * per..(bh + 1) * per].to_vec(),
             None => vec![0.0f32; per],
         };
-        let mut states = vec![0.0f32; CKPT * per];
-        let mut st = vec![0.0f32; per];
-        let mut sh = vec![0.0f32; per];
-        let mut dsh = vec![0.0f32; per];
-        let (mut u, mut delta, mut ddelta) = (vec![0.0f32; dv], vec![0.0f32; dv], vec![0.0f32; dv]);
-        let (mut dqh, mut dkh) = (vec![0.0f32; dk], vec![0.0f32; dk]);
-        for cc in (0..g.nc).rev() {
-            let (t0, t1) = (cc * CKPT, g.t.min(cc * CKPT + CKPT));
-            // The state entering every token of the chunk, from its checkpoint.
-            let c = (head * g.nc + cc) * per;
-            st.copy_from_slice(&ckpt[c..c + per]);
-            for ti in t0..t1 {
-                states[(ti - t0) * per..(ti - t0 + 1) * per].copy_from_slice(&st);
-                let row = g.row(head, ti);
-                step(
-                    &mut st,
-                    &kh[row * dk..(row + 1) * dk],
-                    &x.v[row * dv..(row + 1) * dv],
-                    exp_exact(x.g[row]),
-                    x.beta[row],
-                    &mut u,
-                    &mut delta,
-                );
+        let mut wks = vec![0.0f32; c_dv];
+        let mut kd = vec![0.0f32; per];
+        let gl_h = &gamma_last[bh * d.chunks..(bh + 1) * d.chunks];
+
+        for c in 0..d.chunks {
+            cancel()?;
+            ck_h[c * per..(c + 1) * per].copy_from_slice(&st);
+            let chunk_idx = bh * d.chunks + c;
+            let wk_c = &w_k[chunk_idx * c_dk..(chunk_idx + 1) * c_dk];
+            let u_c = &u[chunk_idx * c_dv..(chunk_idx + 1) * c_dv];
+            let ke_c = &k_e_last[chunk_idx * c_dk..(chunk_idx + 1) * c_dk];
+            let d_c = &mut db_h[c * c_dv..(c + 1) * c_dv];
+
+            // wks = W_k @ S  ([C, Dk] @ [Dk, Dv])
+            let ma = Mat::row_major(wk_c, d.chunk_size, d.key_dim);
+            let mb = Mat::row_major(&st, d.key_dim, d.value_dim);
+            gemm::gemm_out(op, serial_exec, &ma, &mb, &mut wks)?;
+            for i in 0..c_dv {
+                d_c[i] = u_c[i] - wks[i];
             }
-            for ti in (t0..t1).rev() {
-                cancel()?;
-                let row = g.row(head, ti);
-                let qr = &qn[row * dk..(row + 1) * dk];
-                let kr = &kh[row * dk..(row + 1) * dk];
-                let vr = &x.v[row * dv..(row + 1) * dv];
-                let dor = &d_o[row * dv..(row + 1) * dv];
-                let a = exp_exact(x.g[row]);
-                let beta = x.beta[row];
-                let prev = &states[(ti - t0) * per..(ti - t0 + 1) * per];
-                for (s, &p) in sh.iter_mut().zip(prev) {
-                    *s = p * a;
-                }
-                // u = v - S^^T k^, delta = beta u, as the forward formed them.
-                read_columns(&sh, kr, &mut u);
-                for j in 0..dv {
-                    u[j] = vr[j] - u[j];
-                    delta[j] = beta * u[j];
-                }
-                // o = S^T q^ with S = S^ + k^ delta^T.
-                for i in 0..dk {
-                    let srow = &sh[i * dv..(i + 1) * dv];
-                    let mut acc = 0.0f32;
-                    for j in 0..dv {
-                        let s = srow[j] + kr[i] * delta[j];
-                        acc += s * dor[j];
-                    }
-                    dqh[i] = acc;
-                    let qi = qr[i] * g.scale;
-                    for (dsv, &dj) in ds[i * dv..(i + 1) * dv].iter_mut().zip(dor) {
-                        *dsv += qi * dj;
-                    }
-                }
-                // S = S^ + k^ delta^T.
-                read_columns(&ds, kr, &mut ddelta);
-                for i in 0..dk {
-                    let mut acc = 0.0f32;
-                    for (&dsv, &dj) in ds[i * dv..(i + 1) * dv].iter().zip(delta.iter()) {
-                        acc += dsv * dj;
-                    }
-                    dkh[i] = acc;
-                }
-                // delta = beta (v - S^^T k^).
-                let mut dbeta = 0.0f32;
-                for j in 0..dv {
-                    out.dv[ti * dv + j] = beta * ddelta[j];
-                    dbeta += ddelta[j] * u[j];
-                }
-                out.dbeta[ti] = dbeta;
-                // dS^ = dS - beta k^ ddelta^T;  dk^ -= beta S^ ddelta.
-                for i in 0..dk {
-                    let bk = beta * kr[i];
-                    let mut acc = dkh[i];
-                    for j in 0..dv {
-                        let ix = i * dv + j;
-                        dsh[ix] = ds[ix] - bk * ddelta[j];
-                        acc -= beta * sh[ix] * ddelta[j];
-                    }
-                    dkh[i] = acc;
-                }
-                // S^ = exp(g) S_prev: dg = <dS^, S^>, dS_prev = exp(g) dS^.
-                let mut dg = 0.0f32;
-                for (&dsv, &shv) in dsh.iter().zip(sh.iter()) {
-                    dg += dsv * shv;
-                }
-                out.dg[ti] = dg;
-                for (dsv, &dshv) in ds.iter_mut().zip(dsh.iter()) {
-                    *dsv = a * dshv;
-                }
-                // l2norm: y = x r  =>  dx = r (dy - y (y . dy)); q^ = scale y.
-                let (rqv, rkv) = (rq[row], rk[row]);
-                let mut yq = 0.0f32;
-                let mut yk = 0.0f32;
-                for i in 0..dk {
-                    yq += qr[i] * (dqh[i] * g.scale);
-                    yk += kr[i] * dkh[i];
-                }
-                for i in 0..dk {
-                    out.dq[ti * dk + i] = (rqv * f64::from(dqh[i] * g.scale - qr[i] * yq)) as f32;
-                    out.dk[ti * dk + i] = (rkv * f64::from(dkh[i] - kr[i] * yk)) as f32;
+
+            // kd = k_e_last^T @ D  ([Dk, C] @ [C, Dv])
+            let mk = Mat::row_major(ke_c, d.chunk_size, d.key_dim).t();
+            let md = Mat::row_major(d_c, d.chunk_size, d.value_dim);
+            gemm::gemm_out(op, serial_exec, &mk, &md, &mut kd)?;
+
+            let gl = gl_h[c];
+            for i in 0..per {
+                st[i] = gl * st[i] + kd[i];
+            }
+        }
+        fin_h.copy_from_slice(&st);
+        Ok(())
+    })?;
+    Ok(())
+}
+
+/// Reverse inter-chunk state recurrence backward (`dS_C -> dS_0`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn state_recurrence_backward(
+    op: &'static str,
+    budget: &Budget,
+    exec: Exec<'_>,
+    d: GdnStateBwdDims,
+    bgk: &[f32],
+    q_do: &[f32],
+    dr_intra: &[f32],
+    w_ke: &[f32],
+    gamma_last: &[f32],
+    dfin: Option<&[f32]>,
+    ds_chunks: &mut [f32],
+    ds0: Option<&mut [f32]>,
+    dr: &mut [f32],
+) -> Result<(), OjasError> {
+    let heads = product(op, &[d.batch, d.heads])?;
+    let per = product(op, &[d.key_dim, d.value_dim])?;
+    let c_dk = product(op, &[d.chunk_size, d.key_dim])?;
+    let c_dv = product(op, &[d.chunk_size, d.value_dim])?;
+    let serial_pool = Arc::new(Pool::serial());
+    let serial_exec = Exec {
+        pool: &serial_pool,
+        numerics: exec.numerics,
+    };
+    let work = heads
+        .saturating_mul(d.chunks)
+        .saturating_mul(d.chunk_size)
+        .saturating_mul(per)
+        .saturating_mul(2);
+    let inflight = if work >= 2 * (1 << 20) {
+        heads.min(exec.pool.threads()).max(1)
+    } else {
+        1
+    };
+    let g1 = gemm::scratch(op, serial_exec, d.chunk_size, d.key_dim, d.value_dim)?;
+    let g2 = gemm::scratch(op, serial_exec, d.key_dim, d.chunk_size, d.value_dim)?;
+    let per_task = per
+        .saturating_mul(2)
+        .saturating_add(c_dv)
+        .saturating_add(g1.max(g2));
+    let _hold = room_for(op, budget, product(op, &[inflight, per_task])?)?;
+    let cancel = exec.pool.cancel_hook();
+    let need_ds0 = ds0.is_some();
+
+    let ds0_parts: Vec<Option<&mut [f32]>> = match ds0 {
+        Some(buf) => buf.chunks_mut(per).map(Some).collect(),
+        None => (0..heads).map(|_| None).collect(),
+    };
+    let parts: Vec<_> = ds_chunks
+        .chunks_mut(d.chunks * per)
+        .zip(dr.chunks_mut(d.chunks * c_dv))
+        .zip(ds0_parts)
+        .map(|((dsc, dr_h), ds0_h)| (dsc, dr_h, ds0_h))
+        .collect();
+
+    fill_parts(exec, work, parts, |bh, (dsc_h, dr_h, ds0_h)| {
+        cancel()?;
+        let mut ds = match dfin {
+            Some(df) => df[bh * per..(bh + 1) * per].to_vec(),
+            None => vec![0.0f32; per],
+        };
+        let mut wke_ds = vec![0.0f32; c_dv];
+        let mut bgk_dr = vec![0.0f32; per];
+        let gl_h = &gamma_last[bh * d.chunks..(bh + 1) * d.chunks];
+
+        for c in (0..d.chunks).rev() {
+            cancel()?;
+            dsc_h[c * per..(c + 1) * per].copy_from_slice(&ds);
+            let chunk_idx = bh * d.chunks + c;
+            let wke_c = &w_ke[chunk_idx * c_dk..(chunk_idx + 1) * c_dk];
+            let dri_c = &dr_intra[chunk_idx * c_dv..(chunk_idx + 1) * c_dv];
+            let dr_c = &mut dr_h[c * c_dv..(c + 1) * c_dv];
+
+            // wke_ds = W_ke @ dS  ([C, Dk] @ [Dk, Dv])
+            let ma = Mat::row_major(wke_c, d.chunk_size, d.key_dim);
+            let mb = Mat::row_major(&ds, d.key_dim, d.value_dim);
+            gemm::gemm_out(op, serial_exec, &ma, &mb, &mut wke_ds)?;
+            for i in 0..c_dv {
+                dr_c[i] = dri_c[i] + wke_ds[i];
+            }
+
+            if c > 0 || need_ds0 {
+                let bgk_c = &bgk[chunk_idx * c_dk..(chunk_idx + 1) * c_dk];
+                let qdo_c = &q_do[chunk_idx * per..(chunk_idx + 1) * per];
+                // bgk_dr = bgk^T @ dR  ([Dk, C] @ [C, Dv])
+                let mk = Mat::row_major(bgk_c, d.chunk_size, d.key_dim).t();
+                let md = Mat::row_major(dr_c, d.chunk_size, d.value_dim);
+                gemm::gemm_out(op, serial_exec, &mk, &md, &mut bgk_dr)?;
+
+                let gl = gl_h[c];
+                for i in 0..per {
+                    ds[i] = gl * ds[i] + qdo_c[i] - bgk_dr[i];
                 }
             }
         }
-        if let Some(p) = out.ds0 {
-            p.copy_from_slice(&ds);
+        if let Some(out) = ds0_h {
+            out.copy_from_slice(&ds);
         }
         Ok(())
     })?;
-    to_token_major(&g, &h_dq, grads.dq, g.dk);
-    to_token_major(&g, &h_dk, grads.dk, g.dk);
-    to_token_major(&g, &h_dv, grads.dv, g.dv);
-    to_token_major(&g, &h_dg, grads.dg, 1);
-    to_token_major(&g, &h_dbeta, grads.dbeta, 1);
     Ok(())
 }

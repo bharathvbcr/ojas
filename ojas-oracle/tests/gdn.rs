@@ -17,6 +17,9 @@ use support::rel;
 /// (`manifest.json`); this kernel sums in a different order.
 const GOLDEN_BOUND: f64 = 1e-5;
 
+/// Synthetic f32 chunked WY vs sequential f64 bound (`<= 1e-4` relative to peak).
+const WY_BOUND: f64 = 1e-4;
+
 fn exact() -> CpuBackend {
     CpuBackend::new(Budget::new(1 << 30)).with_numerics(Numerics::Exact)
 }
@@ -302,8 +305,8 @@ fn checkpoints_are_the_states_entering_each_chunk() {
         let p = Problem::new(&b, &x.inputs(with_s0));
         let fwd = b.chunked_gdn_forward(p.inputs()).unwrap();
         let f64_fwd = forward_f64(&x.inputs(with_s0)).unwrap();
-        assert!(rel("o", &fwd.output, &f64_fwd.o) <= GOLDEN_BOUND);
-        assert!(rel("fin", &fwd.final_state, &f64_fwd.fin) <= GOLDEN_BOUND);
+        assert!(rel("o", &fwd.output, &f64_fwd.o) <= WY_BOUND);
+        assert!(rel("fin", &fwd.final_state, &f64_fwd.fin) <= WY_BOUND);
         let ck = fwd.checkpoints.to_f32_vec().unwrap();
         let per = s.dk * s.dv;
         let nc = s.t.div_ceil(64);

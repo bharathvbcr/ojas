@@ -199,6 +199,15 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
     ),
     ("decay_fwd", GridKind::Folded("lane i >= word 0 (elements)")),
     ("decay_bwd", GridKind::Folded("lane i >= word 0 (elements)")),
+    ("fill_val", GridKind::Folded("lane i >= word 0 (elements)")),
+    (
+        "broadcast_mul",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "broadcast_add",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
     // hybrid.wgsl: one lane per element, or one workgroup per row.
     ("conv1d_fwd", GridKind::Folded("lane i >= word 0 (elements)")),
     ("conv1d_dpre", GridKind::Folded("lane i >= word 0 (elements)")),
@@ -223,34 +232,30 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
         "rope_partial",
         GridKind::Folded("lane i >= word 0 (elements)"),
     ),
-    // gdn.wgsl: one workgroup a row or a head, or one lane a state column.
-    (
-        "gdn_prep",
-        GridKind::Folded("workgroup row >= word 0 (rows)"),
-    ),
+    // gdn.wgsl: minimal WY solve and inter-chunk state recurrence.
     (
         "gdn_init_state",
         GridKind::Folded("lane i >= word 0 (state elements)"),
     ),
     (
-        "gdn_fwd_step",
-        GridKind::Folded("lane i >= word 0 (B * H * Dv)"),
+        "gdn_wy_prep",
+        GridKind::Folded("workgroup ch >= word 0 (total chunks)"),
     ),
     (
-        "gdn_bwd_states",
-        GridKind::Folded("lane i >= word 0 (B * H * Dv)"),
+        "gdn_wy_solve_w",
+        GridKind::Folded("workgroup ch >= word 0 (total chunks)"),
     ),
     (
-        "gdn_bwd_chunk",
-        GridKind::Folded("workgroup bh >= word 0 (B * H)"),
+        "gdn_wy_mask_m",
+        GridKind::Folded("lane idx >= word 0 (total chunks * 4096)"),
     ),
     (
-        "gdn_l2_bwd",
-        GridKind::Folded("workgroup row >= word 0 (rows)"),
+        "gdn_state_fwd",
+        GridKind::Folded("lane >= word 0 (B * H * Dv)"),
     ),
     (
-        "gdn_unpack",
-        GridKind::Folded("lane i >= word 0 (rows * Dv)"),
+        "gdn_state_bwd",
+        GridKind::Folded("lane >= word 0 (B * H * Dv)"),
     ),
     // loss.wgsl: one lane per element or one workgroup per row.
     (
@@ -283,7 +288,15 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
         "narrow_bf16",
         GridKind::Folded("lane 2 * j >= word 0 (elements)"),
     ),
-    // norm.wgsl: `256 / width` rows per workgroup.
+    (
+        "slice_copy",
+        GridKind::Folded("lane i >= word 0 (total_out)"),
+    ),
+    (
+        "concat_copy",
+        GridKind::Folded("lane i >= word 0 (total_src)"),
+    ),
+    // norm.wgsl: `256 / width` rows per workgroup, or one workgroup per row for l2_norm.
     (
         "rms_fwd",
         GridKind::Folded("first row of the workgroup >= word 0 (rows)"),
@@ -291,6 +304,14 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
     (
         "rms_bwd",
         GridKind::Folded("first row of the workgroup >= word 0 (rows)"),
+    ),
+    (
+        "l2_norm_fwd",
+        GridKind::Folded("workgroup row >= word 0 (rows)"),
+    ),
+    (
+        "l2_norm_bwd",
+        GridKind::Folded("workgroup row >= word 0 (rows)"),
     ),
     // optim.wgsl: one lane per element.
     (
@@ -346,6 +367,10 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
     (
         "topk_rows",
         GridKind::Folded("workgroup row >= word 0 (rows)"),
+    ),
+    (
+        "reduce_sum_axis",
+        GridKind::Folded("lane i >= word 0 (total_out)"),
     ),
     ("sum_finish", GridKind::Single("one workgroup, (1, 1, 1)")),
     (
@@ -418,6 +443,22 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
     (
         "gemm_nn_big",
         GridKind::Exact("gemm_grid axes are the real tile counts"),
+    ),
+    (
+        "batched_gemm_nn",
+        GridKind::Exact("grid (ceil(N/64), ceil(M/64), batch_slice) are the real tile and batch counts"),
+    ),
+    (
+        "batched_gemm_nt",
+        GridKind::Exact("grid (ceil(N/64), ceil(M/64), batch_slice) are the real tile and batch counts"),
+    ),
+    (
+        "batched_gemm_tn",
+        GridKind::Exact("grid (ceil(N/64), ceil(M/64), batch_slice) are the real tile and batch counts"),
+    ),
+    (
+        "batched_gemm_tt",
+        GridKind::Exact("grid (ceil(N/64), ceil(M/64), batch_slice) are the real tile and batch counts"),
     ),
     (
         "gemm_tn_big",

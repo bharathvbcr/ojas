@@ -758,6 +758,49 @@ pub struct GdnGrad {
     pub initial_state: Option<Tensor>,
 }
 
+/// What [`crate::BackendModule::gdn_wy_tril_solve`] produces for each 64-token chunk.
+#[derive(Clone, Debug)]
+pub struct GdnWySolve {
+    /// `W = (I + A)^{-1}`, `[B, H, NC, C, C]`.
+    pub w: Tensor,
+    /// `M_{ti} = E_{ti} (q_t . k_i)` for `i <= t` else `0`, `[B, H, NC, C, C]`.
+    pub m: Tensor,
+    /// Chunk-local cumulative log-decay `G_t = sum_{s <= t} g_s`, `[B, H, NC, C]`.
+    pub g_cum: Tensor,
+    /// `gamma_t = exp(G_t)`, `[B, H, NC, C]`.
+    pub gamma: Tensor,
+    /// `E_{C-1, t} = exp(G_{C-1} - G_t)`, `[B, H, NC, C]`.
+    pub e_last: Tensor,
+    /// Lower-triangular decay `E_{ti} = exp(G_t - G_i)` for `i <= t` else `0`,
+    /// `[B, H, NC, C, C]`. `Some` when `need_backward_mats` is true.
+    pub e_tril: Option<Tensor>,
+    /// Strictly lower-triangular `E_{ij} (k_i . k_j)` for `j < i` else `0`,
+    /// `[B, H, NC, C, C]`. `Some` when `need_backward_mats` is true.
+    pub e_strict_kk: Option<Tensor>,
+}
+
+/// What [`crate::BackendModule::gdn_state_recurrence_forward`] produces.
+#[derive(Clone, Debug)]
+pub struct GdnStateForward {
+    /// State entering each chunk, `[B, H, NC, Dk, Dv]`.
+    pub checkpoints: Tensor,
+    /// State after the last chunk, `[B, H, Dk, Dv]`.
+    pub final_state: Tensor,
+    /// `D = W R = U - W_k @ S_0`, `[B, H, NC, C, Dv]`.
+    pub d_buf: Tensor,
+}
+
+/// What [`crate::BackendModule::gdn_state_recurrence_backward`] produces.
+#[derive(Clone, Debug)]
+pub struct GdnStateBackward {
+    /// `dS_C` entering each chunk from the right, `[B, H, NC, Dk, Dv]`.
+    pub ds_chunks: Tensor,
+    /// `dS_0`, `[B, H, Dk, Dv]`. `Some` when `need_grad_initial_state` is true.
+    pub grad_initial_state: Option<Tensor>,
+    /// `dR = W^T dD`, `[B, H, NC, C, Dv]`.
+    pub dr: Tensor,
+}
+
 /// Gradients of [`crate::BackendModule::gated_rms_norm_forward`], each shaped like its
 /// input.
 #[derive(Clone, Debug)]
@@ -2155,6 +2198,80 @@ pub trait BackendModule: BackendCore {
         })
     }
 
+    /// Batched matrix multiplication over the last two axes of `a` and `b`:
+    /// `C[batch, m, n] = op(A)[batch, m, k] @ op(B)[batch, k, n]`.
+    /// [`crate::batched_gemm_dims`] validates the shapes. The default refuses
+    /// with [`OjasError::Unsupported`].
+    fn batched_gemm(
+        &self,
+        a: &Tensor,
+        b: &Tensor,
+        transpose_a: bool,
+        transpose_b: bool,
+    ) -> Result<Tensor, OjasError> {
+        let _ = (a, b, transpose_a, transpose_b);
+        Err(unsupported_op(self.id(), "batched_gemm"))
+    }
+
+    /// Chunk-local lower-triangular `(I + A)^{-1}` solve and decay masking
+    /// for the 64-token WY decomposition of the gated delta rule.
+    /// [`crate::gdn_wy_tril_solve_dims`] validates the shapes. The default
+    /// refuses with [`OjasError::Unsupported`].
+    fn gdn_wy_tril_solve(
+        &self,
+        kk: &Tensor,
+        qk: &Tensor,
+        g: &Tensor,
+        beta: &Tensor,
+        need_backward_mats: bool,
+    ) -> Result<GdnWySolve, OjasError> {
+        let _ = (kk, qk, g, beta, need_backward_mats);
+        Err(unsupported_op(self.id(), "gdn_wy_tril_solve"))
+    }
+
+    /// Inter-chunk state recurrence (`S_0 -> S_C`) for the 64-token WY
+    /// decomposition of the gated delta rule.
+    /// [`crate::gdn_state_recurrence_forward_dims`] validates the shapes. The
+    /// default refuses with [`OjasError::Unsupported`].
+    fn gdn_state_recurrence_forward(
+        &self,
+        k_e_last: &Tensor,
+        u: &Tensor,
+        w_k: &Tensor,
+        gamma_last: &Tensor,
+        initial_state: Option<&Tensor>,
+    ) -> Result<GdnStateForward, OjasError> {
+        let _ = (k_e_last, u, w_k, gamma_last, initial_state);
+        Err(unsupported_op(self.id(), "gdn_state_recurrence_forward"))
+    }
+
+    /// Reverse inter-chunk state recurrence (`dS_C -> dS_0`) for the 64-token
+    /// WY decomposition of the gated delta rule.
+    /// [`crate::gdn_state_recurrence_backward_dims`] validates the shapes. The
+    /// default refuses with [`OjasError::Unsupported`].
+    #[allow(clippy::too_many_arguments)]
+    fn gdn_state_recurrence_backward(
+        &self,
+        bgk: &Tensor,
+        q_do: &Tensor,
+        dr_intra: &Tensor,
+        w_ke: &Tensor,
+        gamma_last: &Tensor,
+        grad_final_state: Option<&Tensor>,
+        need_grad_initial_state: bool,
+    ) -> Result<GdnStateBackward, OjasError> {
+        let _ = (
+            bgk,
+            q_do,
+            dr_intra,
+            w_ke,
+            gamma_last,
+            grad_final_state,
+            need_grad_initial_state,
+        );
+        Err(unsupported_op(self.id(), "gdn_state_recurrence_backward"))
+    }
+
     /// Depthwise causal convolution over time, then SiLU: Qwen3.5's
     /// `conv1d` in front of the gated delta rule, from a zero state.
     ///
@@ -2991,6 +3108,10 @@ macro_rules! with_backend_methods {
             op fn value_residual_blend_backward(&self, value: &$crate::Tensor, value0: &$crate::Tensor, lambda: &$crate::Tensor, grad_output: &$crate::Tensor) -> Result<$crate::ValueResidualGrad, $crate::OjasError>;
             op fn chunked_gdn_forward(&self, inputs: $crate::GdnInputs<'_>) -> Result<$crate::GdnForward, $crate::OjasError>;
             op fn chunked_gdn_backward(&self, inputs: $crate::GdnInputs<'_>, checkpoints: &$crate::Tensor, grad_output: &$crate::Tensor, grad_final_state: Option<&$crate::Tensor>) -> Result<$crate::GdnGrad, $crate::OjasError>;
+            op fn batched_gemm(&self, a: &$crate::Tensor, b: &$crate::Tensor, transpose_a: bool, transpose_b: bool) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn gdn_wy_tril_solve(&self, kk: &$crate::Tensor, qk: &$crate::Tensor, g: &$crate::Tensor, beta: &$crate::Tensor, need_backward_mats: bool) -> Result<$crate::GdnWySolve, $crate::OjasError>;
+            op fn gdn_state_recurrence_forward(&self, k_e_last: &$crate::Tensor, u: &$crate::Tensor, w_k: &$crate::Tensor, gamma_last: &$crate::Tensor, initial_state: Option<&$crate::Tensor>) -> Result<$crate::GdnStateForward, $crate::OjasError>;
+            op fn gdn_state_recurrence_backward(&self, bgk: &$crate::Tensor, q_do: &$crate::Tensor, dr_intra: &$crate::Tensor, w_ke: &$crate::Tensor, gamma_last: &$crate::Tensor, grad_final_state: Option<&$crate::Tensor>, need_grad_initial_state: bool) -> Result<$crate::GdnStateBackward, $crate::OjasError>;
             op fn causal_conv1d_silu_forward(&self, input: &$crate::Tensor, weight: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn causal_conv1d_silu_backward(&self, input: &$crate::Tensor, weight: &$crate::Tensor, grad_output: &$crate::Tensor) -> Result<($crate::Tensor, $crate::Tensor), $crate::OjasError>;
             op fn gated_rms_norm_forward(&self, input: &$crate::Tensor, gate: &$crate::Tensor, weight: &$crate::Tensor, eps: f32) -> Result<$crate::Tensor, $crate::OjasError>;
@@ -3201,6 +3322,10 @@ macro_rules! emit_in_group {
     (module, value_residual_blend_backward, $($then:tt)*) => { $($then)* };
     (module, chunked_gdn_forward, $($then:tt)*) => { $($then)* };
     (module, chunked_gdn_backward, $($then:tt)*) => { $($then)* };
+    (module, batched_gemm, $($then:tt)*) => { $($then)* };
+    (module, gdn_wy_tril_solve, $($then:tt)*) => { $($then)* };
+    (module, gdn_state_recurrence_forward, $($then:tt)*) => { $($then)* };
+    (module, gdn_state_recurrence_backward, $($then:tt)*) => { $($then)* };
     (module, causal_conv1d_silu_forward, $($then:tt)*) => { $($then)* };
     (module, causal_conv1d_silu_backward, $($then:tt)*) => { $($then)* };
     (module, gated_rms_norm_forward, $($then:tt)*) => { $($then)* };
@@ -4183,6 +4308,14 @@ pub(crate) mod tests {
             op(backend.value_residual_blend_backward(&t, &t, &t, &t)),
             op(backend.chunked_gdn_forward(gdn).map(drop)),
             op(backend.chunked_gdn_backward(gdn, &t, &t, None).map(drop)),
+            op(backend.batched_gemm(&t, &t, false, false)),
+            op(backend.gdn_wy_tril_solve(&t, &t, &t, &t, false).map(drop)),
+            op(backend
+                .gdn_state_recurrence_forward(&t, &t, &t, &t, None)
+                .map(drop)),
+            op(backend
+                .gdn_state_recurrence_backward(&t, &t, &t, &t, &t, None, false)
+                .map(drop)),
             op(backend.causal_conv1d_silu_forward(&t, &t)),
             op(backend.causal_conv1d_silu_backward(&t, &t, &t)),
             op(backend.gated_rms_norm_forward(&t, &t, &t, 1e-6)),
@@ -4313,6 +4446,10 @@ pub(crate) mod tests {
             "value_residual_blend_backward",
             "chunked_gdn_forward",
             "chunked_gdn_backward",
+            "batched_gemm",
+            "gdn_wy_tril_solve",
+            "gdn_state_recurrence_forward",
+            "gdn_state_recurrence_backward",
             "causal_conv1d_silu_forward",
             "causal_conv1d_silu_backward",
             "gated_rms_norm_forward",
@@ -4530,6 +4667,10 @@ pub(crate) mod tests {
                     "value_residual_blend_backward",
                     "chunked_gdn_forward",
                     "chunked_gdn_backward",
+                    "batched_gemm",
+                    "gdn_wy_tril_solve",
+                    "gdn_state_recurrence_forward",
+                    "gdn_state_recurrence_backward",
                     "causal_conv1d_silu_forward",
                     "causal_conv1d_silu_backward",
                     "gated_rms_norm_forward",
@@ -4771,6 +4912,28 @@ pub(crate) mod tests {
         refused(
             backend.chunked_gdn_backward(gdn, &q, &q, None).map(drop),
             "chunked_gdn_backward",
+        );
+        refused(
+            backend.batched_gemm(&x, &x, false, false).map(drop),
+            "batched_gemm",
+        );
+        refused(
+            backend
+                .gdn_wy_tril_solve(&q, &q, &gates, &gates, false)
+                .map(drop),
+            "gdn_wy_tril_solve",
+        );
+        refused(
+            backend
+                .gdn_state_recurrence_forward(&q, &q, &q, &gates, None)
+                .map(drop),
+            "gdn_state_recurrence_forward",
+        );
+        refused(
+            backend
+                .gdn_state_recurrence_backward(&q, &q, &q, &q, &gates, None, false)
+                .map(drop),
+            "gdn_state_recurrence_backward",
         );
         refused(
             backend.causal_conv1d_silu_forward(&x, &x).map(drop),

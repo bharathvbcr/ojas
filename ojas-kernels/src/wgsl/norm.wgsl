@@ -96,3 +96,99 @@ fn rms_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: v
         y1[s.row] = rstd;
     }
 }
+
+fn l2_pow2(h: i32) -> f32 { return bitcast<f32>(u32(127 + h) << 23u); }
+fn l2_peak_exp(m: f32) -> i32 { return i32((bitcast<u32>(m) >> 23u) & 0xffu) - 127; }
+
+// L2 normalize forward: y = x / max(||x||_2, eps), one workgroup per row.
+// Words: 0 rows, 1 dim, 2 eps bits. x0 = x, y0 = y.
+@compute @workgroup_size(256, 1, 1)
+fn l2_norm_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let row = flat_group(wg, nwg);
+    if (row >= pw(0u)) { return; }
+    let dim = pw(1u);
+    let eps = pf(2u);
+    let base = row * dim;
+    var peak = 0.0;
+    for (var c = lid.x; c < dim; c = c + 256u) {
+        let v = x0[base + c];
+        report(v);
+        peak = max(peak, abs(v));
+    }
+    let m = tree_max(lid.x, peak);
+    let has_norm = m > 0.0;
+    var e = 0;
+    if (has_norm) { e = clamp(l2_peak_exp(m), -126, 126); }
+    let f = l2_pow2(-e);
+    var acc = 0.0;
+    if (has_norm) {
+        for (var c = lid.x; c < dim; c = c + 256u) {
+            let xs = x0[base + c] * f;
+            acc = acc + xs * xs;
+        }
+    }
+    let total = tree_sum(lid.x, acc);
+    let sq = sqrt(total);
+    // norm = sq / f > eps  <=>  sq > eps * f (when has_norm).
+    let use_norm = has_norm && (sq > eps * f);
+    for (var c = lid.x; c < dim; c = c + 256u) {
+        var v = x0[base + c] / eps;
+        if (use_norm) {
+            v = (x0[base + c] * f) / sq;
+        }
+        report(v);
+        y0[base + c] = v;
+    }
+}
+
+// L2 normalize backward: if ||x||_2 <= eps then gy / eps, else ((gy - y * dot(gy, y)) * f) / sq.
+// Words: 0 rows, 1 dim, 2 eps bits. x0 = x, x1 = grad_output, y0 = grad_input.
+@compute @workgroup_size(256, 1, 1)
+fn l2_norm_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let row = flat_group(wg, nwg);
+    if (row >= pw(0u)) { return; }
+    let dim = pw(1u);
+    let eps = pf(2u);
+    let base = row * dim;
+    var peak = 0.0;
+    for (var c = lid.x; c < dim; c = c + 256u) {
+        let v = x0[base + c];
+        report(v);
+        peak = max(peak, abs(v));
+    }
+    let m = tree_max(lid.x, peak);
+    let has_norm = m > 0.0;
+    var e = 0;
+    if (has_norm) { e = clamp(l2_peak_exp(m), -126, 126); }
+    let f = l2_pow2(-e);
+    var acc = 0.0;
+    if (has_norm) {
+        for (var c = lid.x; c < dim; c = c + 256u) {
+            let xs = x0[base + c] * f;
+            acc = acc + xs * xs;
+        }
+    }
+    let total = tree_sum(lid.x, acc);
+    let sq = sqrt(total);
+    let use_norm = has_norm && (sq > eps * f);
+    var dacc = 0.0;
+    for (var c = lid.x; c < dim; c = c + 256u) {
+        let gy = x1[base + c];
+        report(gy);
+        if (use_norm) {
+            let y = (x0[base + c] * f) / sq;
+            dacc = dacc + gy * y;
+        }
+    }
+    let dot = tree_sum(lid.x, dacc);
+    for (var c = lid.x; c < dim; c = c + 256u) {
+        let gy = x1[base + c];
+        var dx = gy / eps;
+        if (use_norm) {
+            let y = (x0[base + c] * f) / sq;
+            dx = ((gy - y * dot) * f) / sq;
+        }
+        report(dx);
+        y0[base + c] = dx;
+    }
+}

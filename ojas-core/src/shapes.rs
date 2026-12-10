@@ -1149,6 +1149,434 @@ pub fn chunked_gdn_backward_dims(
     Ok(dims)
 }
 
+/// Dimensions of [`crate::BackendModule::batched_gemm`]: `a` and `b` share
+/// leading batch axes `[B0, ...]` (product `batch`) and contract over `k`,
+/// giving `[B0, ..., m, n]`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BatchedGemmDims {
+    pub batch_shape: Vec<usize>,
+    pub batch: usize,
+    pub m: usize,
+    pub k: usize,
+    pub n: usize,
+    pub transpose_a: bool,
+    pub transpose_b: bool,
+    pub out_shape: Vec<usize>,
+}
+
+/// [`crate::BackendModule::batched_gemm`]: both operands `F32`, equal rank
+/// `>= 2`, identical leading batch dimensions, matching inner `k`, non-zero
+/// extents, and output byte count fits `usize`.
+pub fn batched_gemm_dims(
+    a: &Tensor,
+    b: &Tensor,
+    transpose_a: bool,
+    transpose_b: bool,
+) -> Result<BatchedGemmDims, OjasError> {
+    const OP: &str = "batched_gemm";
+    f32_operands(OP, &[a, b])?;
+    let sa = a.shape();
+    let sb = b.shape();
+    if sa.len() < 2 || sb.len() < 2 {
+        return Err(refuse(
+            OP,
+            format!("batched_gemm needs rank >= 2, got {:?} and {:?}", sa, sb),
+        ));
+    }
+    if sa.len() != sb.len() {
+        return Err(refuse(
+            OP,
+            format!("batched_gemm rank mismatch: {:?} vs {:?}", sa, sb),
+        ));
+    }
+    let lead = sa.len() - 2;
+    if sa[..lead] != sb[..lead] {
+        return Err(refuse(
+            OP,
+            format!(
+                "batched_gemm batch dims {:?} != {:?}",
+                &sa[..lead],
+                &sb[..lead]
+            ),
+        ));
+    }
+    if sa.contains(&0) || sb.contains(&0) {
+        return Err(refuse(
+            OP,
+            format!("batched_gemm zero extent in {:?} or {:?}", sa, sb),
+        ));
+    }
+    let (m, ka) = if transpose_a {
+        (sa[lead + 1], sa[lead])
+    } else {
+        (sa[lead], sa[lead + 1])
+    };
+    let (kb, n) = if transpose_b {
+        (sb[lead + 1], sb[lead])
+    } else {
+        (sb[lead], sb[lead + 1])
+    };
+    if ka != kb {
+        return Err(refuse(
+            OP,
+            format!("batched_gemm inner dim mismatch: {ka} != {kb}"),
+        ));
+    }
+    let batch_shape = sa[..lead].to_vec();
+    let batch = if lead == 0 {
+        1
+    } else {
+        f32_product(OP, &batch_shape)?
+    };
+    let mut out_shape = Vec::with_capacity(sa.len());
+    out_shape.extend_from_slice(&batch_shape);
+    out_shape.push(m);
+    out_shape.push(n);
+    f32_product(OP, &out_shape)?;
+    Ok(BatchedGemmDims {
+        batch_shape,
+        batch,
+        m,
+        k: ka,
+        n,
+        transpose_a,
+        transpose_b,
+        out_shape,
+    })
+}
+
+/// Dimensions of [`crate::BackendModule::gdn_wy_tril_solve`]: `kk`, `qk`
+/// `[B, H, NC, C, C]` and `g`, `beta` `[B, H, NC, C]` with `C == GDN_CHECKPOINT_TOKENS`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GdnWySolveDims {
+    pub batch: usize,
+    pub heads: usize,
+    pub chunks: usize,
+    pub chunk_size: usize,
+}
+
+impl GdnWySolveDims {
+    pub fn total_chunks(&self) -> usize {
+        self.batch * self.heads * self.chunks
+    }
+
+    pub fn mat_shape(&self) -> [usize; 5] {
+        [
+            self.batch,
+            self.heads,
+            self.chunks,
+            self.chunk_size,
+            self.chunk_size,
+        ]
+    }
+
+    pub fn vec_shape(&self) -> [usize; 4] {
+        [self.batch, self.heads, self.chunks, self.chunk_size]
+    }
+}
+
+/// [`crate::BackendModule::gdn_wy_tril_solve`]: all operands `F32`, `kk` and
+/// `qk` `[B, H, NC, C, C]` with `C == GDN_CHECKPOINT_TOKENS`, `g` and `beta`
+/// `[B, H, NC, C]`.
+pub fn gdn_wy_tril_solve_dims(
+    kk: &Tensor,
+    qk: &Tensor,
+    g: &Tensor,
+    beta: &Tensor,
+) -> Result<GdnWySolveDims, OjasError> {
+    const OP: &str = "gdn_wy_tril_solve";
+    f32_operands(OP, &[kk, qk, g, beta])?;
+    let s = kk.shape();
+    if s.len() != 5 || s.contains(&0) {
+        return Err(refuse(
+            OP,
+            format!(
+                "gdn_wy_tril_solve kk {:?} must be non-empty [B, H, NC, C, C]",
+                s
+            ),
+        ));
+    }
+    let (batch, heads, chunks, c0, c1) = (s[0], s[1], s[2], s[3], s[4]);
+    if c0 != GDN_CHECKPOINT_TOKENS || c1 != GDN_CHECKPOINT_TOKENS {
+        return Err(refuse(
+            OP,
+            format!(
+                "gdn_wy_tril_solve chunk dims [{c0}, {c1}] != [{GDN_CHECKPOINT_TOKENS}, {GDN_CHECKPOINT_TOKENS}]"
+            ),
+        ));
+    }
+    let dims = GdnWySolveDims {
+        batch,
+        heads,
+        chunks,
+        chunk_size: c0,
+    };
+    if qk.shape() != dims.mat_shape() {
+        return Err(refuse(
+            OP,
+            format!(
+                "gdn_wy_tril_solve qk {:?} != {:?}",
+                qk.shape(),
+                dims.mat_shape()
+            ),
+        ));
+    }
+    for (name, t) in [("g", g), ("beta", beta)] {
+        if t.shape() != dims.vec_shape() {
+            return Err(refuse(
+                OP,
+                format!(
+                    "gdn_wy_tril_solve {name} {:?} != {:?}",
+                    t.shape(),
+                    dims.vec_shape()
+                ),
+            ));
+        }
+    }
+    f32_product(OP, &dims.mat_shape())?;
+    Ok(dims)
+}
+
+/// Dimensions of [`crate::BackendModule::gdn_state_recurrence_forward`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GdnStateFwdDims {
+    pub batch: usize,
+    pub heads: usize,
+    pub chunks: usize,
+    pub chunk_size: usize,
+    pub key_dim: usize,
+    pub value_dim: usize,
+}
+
+impl GdnStateFwdDims {
+    pub fn state_shape(&self) -> [usize; 4] {
+        [self.batch, self.heads, self.key_dim, self.value_dim]
+    }
+
+    pub fn checkpoint_shape(&self) -> [usize; 5] {
+        [
+            self.batch,
+            self.heads,
+            self.chunks,
+            self.key_dim,
+            self.value_dim,
+        ]
+    }
+
+    pub fn d_shape(&self) -> [usize; 5] {
+        [
+            self.batch,
+            self.heads,
+            self.chunks,
+            self.chunk_size,
+            self.value_dim,
+        ]
+    }
+}
+
+/// [`crate::BackendModule::gdn_state_recurrence_forward`]: `k_e_last` and
+/// `w_k` `[B, H, NC, C, Dk]`, `u` `[B, H, NC, C, Dv]`, `gamma_last`
+/// `[B, H, NC]`, `initial_state` `Option<[B, H, Dk, Dv]>`, all `F32`.
+pub fn gdn_state_recurrence_forward_dims(
+    k_e_last: &Tensor,
+    u: &Tensor,
+    w_k: &Tensor,
+    gamma_last: &Tensor,
+    initial_state: Option<&Tensor>,
+) -> Result<GdnStateFwdDims, OjasError> {
+    const OP: &str = "gdn_state_recurrence_forward";
+    let mut ops = vec![k_e_last, u, w_k, gamma_last];
+    ops.extend(initial_state);
+    f32_operands(OP, &ops)?;
+    let sk = k_e_last.shape();
+    let su = u.shape();
+    if sk.len() != 5 || sk.contains(&0) {
+        return Err(refuse(
+            OP,
+            format!("k_e_last {:?} must be non-empty [B, H, NC, C, Dk]", sk),
+        ));
+    }
+    if su.len() != 5 || su.contains(&0) {
+        return Err(refuse(
+            OP,
+            format!("u {:?} must be non-empty [B, H, NC, C, Dv]", su),
+        ));
+    }
+    let dims = GdnStateFwdDims {
+        batch: sk[0],
+        heads: sk[1],
+        chunks: sk[2],
+        chunk_size: sk[3],
+        key_dim: sk[4],
+        value_dim: su[4],
+    };
+    if su[..4] != sk[..4] {
+        return Err(refuse(
+            OP,
+            format!("u {:?} does not share [B, H, NC, C] {:?}", su, &sk[..4]),
+        ));
+    }
+    if w_k.shape() != sk {
+        return Err(refuse(
+            OP,
+            format!("w_k {:?} != k_e_last {:?}", w_k.shape(), sk),
+        ));
+    }
+    if gamma_last.shape() != [dims.batch, dims.heads, dims.chunks] {
+        return Err(refuse(
+            OP,
+            format!(
+                "gamma_last {:?} != [B, H, NC] {:?}",
+                gamma_last.shape(),
+                [dims.batch, dims.heads, dims.chunks]
+            ),
+        ));
+    }
+    if let Some(s0) = initial_state {
+        if s0.shape() != dims.state_shape() {
+            return Err(refuse(
+                OP,
+                format!(
+                    "initial_state {:?} != [B, H, Dk, Dv] {:?}",
+                    s0.shape(),
+                    dims.state_shape()
+                ),
+            ));
+        }
+    }
+    f32_product(OP, &dims.checkpoint_shape())?;
+    f32_product(OP, &dims.d_shape())?;
+    Ok(dims)
+}
+
+/// Dimensions of [`crate::BackendModule::gdn_state_recurrence_backward`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GdnStateBwdDims {
+    pub batch: usize,
+    pub heads: usize,
+    pub chunks: usize,
+    pub chunk_size: usize,
+    pub key_dim: usize,
+    pub value_dim: usize,
+}
+
+impl GdnStateBwdDims {
+    pub fn state_shape(&self) -> [usize; 4] {
+        [self.batch, self.heads, self.key_dim, self.value_dim]
+    }
+
+    pub fn ds_chunks_shape(&self) -> [usize; 5] {
+        [
+            self.batch,
+            self.heads,
+            self.chunks,
+            self.key_dim,
+            self.value_dim,
+        ]
+    }
+
+    pub fn dr_shape(&self) -> [usize; 5] {
+        [
+            self.batch,
+            self.heads,
+            self.chunks,
+            self.chunk_size,
+            self.value_dim,
+        ]
+    }
+}
+
+/// [`crate::BackendModule::gdn_state_recurrence_backward`]: `bgk` and `w_ke`
+/// `[B, H, NC, C, Dk]`, `q_do` `[B, H, NC, Dk, Dv]`, `dr_intra`
+/// `[B, H, NC, C, Dv]`, `gamma_last` `[B, H, NC]`, `grad_final_state`
+/// `Option<[B, H, Dk, Dv]>`, all `F32`.
+pub fn gdn_state_recurrence_backward_dims(
+    bgk: &Tensor,
+    q_do: &Tensor,
+    dr_intra: &Tensor,
+    w_ke: &Tensor,
+    gamma_last: &Tensor,
+    grad_final_state: Option<&Tensor>,
+) -> Result<GdnStateBwdDims, OjasError> {
+    const OP: &str = "gdn_state_recurrence_backward";
+    let mut ops = vec![bgk, q_do, dr_intra, w_ke, gamma_last];
+    ops.extend(grad_final_state);
+    f32_operands(OP, &ops)?;
+    let sb = bgk.shape();
+    let sd = dr_intra.shape();
+    if sb.len() != 5 || sb.contains(&0) {
+        return Err(refuse(
+            OP,
+            format!("bgk {:?} must be non-empty [B, H, NC, C, Dk]", sb),
+        ));
+    }
+    if sd.len() != 5 || sd.contains(&0) {
+        return Err(refuse(
+            OP,
+            format!("dr_intra {:?} must be non-empty [B, H, NC, C, Dv]", sd),
+        ));
+    }
+    let dims = GdnStateBwdDims {
+        batch: sb[0],
+        heads: sb[1],
+        chunks: sb[2],
+        chunk_size: sb[3],
+        key_dim: sb[4],
+        value_dim: sd[4],
+    };
+    if sd[..4] != sb[..4] {
+        return Err(refuse(
+            OP,
+            format!(
+                "dr_intra {:?} does not share [B, H, NC, C] {:?}",
+                sd,
+                &sb[..4]
+            ),
+        ));
+    }
+    if w_ke.shape() != sb {
+        return Err(refuse(
+            OP,
+            format!("w_ke {:?} != bgk {:?}", w_ke.shape(), sb),
+        ));
+    }
+    if q_do.shape() != dims.ds_chunks_shape() {
+        return Err(refuse(
+            OP,
+            format!(
+                "q_do {:?} != [B, H, NC, Dk, Dv] {:?}",
+                q_do.shape(),
+                dims.ds_chunks_shape()
+            ),
+        ));
+    }
+    if gamma_last.shape() != [dims.batch, dims.heads, dims.chunks] {
+        return Err(refuse(
+            OP,
+            format!(
+                "gamma_last {:?} != [B, H, NC] {:?}",
+                gamma_last.shape(),
+                [dims.batch, dims.heads, dims.chunks]
+            ),
+        ));
+    }
+    if let Some(gf) = grad_final_state {
+        if gf.shape() != dims.state_shape() {
+            return Err(refuse(
+                OP,
+                format!(
+                    "grad_final_state {:?} != [B, H, Dk, Dv] {:?}",
+                    gf.shape(),
+                    dims.state_shape()
+                ),
+            ));
+        }
+    }
+    f32_product(OP, &dims.ds_chunks_shape())?;
+    f32_product(OP, &dims.dr_shape())?;
+    Ok(dims)
+}
+
 /// One element of any rank: every axis is 1 (zero axes were refused).
 fn is_scalar(t: &Tensor) -> bool {
     t.shape().iter().all(|&d| d == 1)

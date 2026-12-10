@@ -11,6 +11,7 @@
 @group(0) @binding(5) var<storage, read> x3: array<f32>;
 @group(0) @binding(6) var<storage, read_write> y0: array<f32>;
 @group(0) @binding(7) var<storage, read_write> y1: array<f32>;
+@group(0) @binding(8) var<storage, read> geom: array<u32>;
 
 fn lane_index(wg: vec3<u32>, nwg: vec3<u32>, lid: vec3<u32>) -> u32 {
     return flat_group(wg, nwg) * 256u + lid.x;
@@ -329,4 +330,50 @@ fn decay_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg:
     if (!(x > 20.0)) { slope = sigmoid(x); }
     put0(i, gy * rate * slope);
     put1(i, gy * (rate * softplus(x)));
+}
+
+// Fill y0[0..word 0] with constant pf(1u).
+@compute @workgroup_size(256, 1, 1)
+fn fill_val(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = lane_index(wg, nwg, lid);
+    if (i >= pw(0u)) { return; }
+    put0(i, pf(1u));
+}
+
+// General N-D broadcast multiply / add.
+// Words: 0 elements, 1 rank. geom holds: [out_extents(rank), a_strides(rank), b_strides(rank)].
+@compute @workgroup_size(256, 1, 1)
+fn broadcast_mul(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = lane_index(wg, nwg, lid);
+    if (i >= pw(0u)) { return; }
+    let rank = pw(1u);
+    var rem = i;
+    var ia = 0u;
+    var ib = 0u;
+    for (var a = rank; a > 0u; a = a - 1u) {
+        let ext = geom[a - 1u];
+        let c = rem % ext;
+        rem = rem / ext;
+        ia = ia + c * geom[rank + a - 1u];
+        ib = ib + c * geom[2u * rank + a - 1u];
+    }
+    put0(i, x0[ia] * x1[ib]);
+}
+
+@compute @workgroup_size(256, 1, 1)
+fn broadcast_add(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = lane_index(wg, nwg, lid);
+    if (i >= pw(0u)) { return; }
+    let rank = pw(1u);
+    var rem = i;
+    var ia = 0u;
+    var ib = 0u;
+    for (var a = rank; a > 0u; a = a - 1u) {
+        let ext = geom[a - 1u];
+        let c = rem % ext;
+        rem = rem / ext;
+        ia = ia + c * geom[rank + a - 1u];
+        ib = ib + c * geom[2u * rank + a - 1u];
+    }
+    put0(i, x0[ia] + x1[ib]);
 }

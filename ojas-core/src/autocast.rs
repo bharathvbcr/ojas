@@ -33,7 +33,8 @@
 use crate::backend::{
     AdamWConfig, AffineGrad, AttentionGrad, AttentionOpts, Backend, BackendCore, BackendFloat,
     BackendId, BackendInt, BackendModule, CeChunk, CeGrads, GatedRmsGrad, GdnDecayGrad, GdnForward,
-    GdnGrad, GdnInputs, LinearCe, MuonNs5Config, PerHeadGateGrad, ValueResidualGrad,
+    GdnGrad, GdnInputs, GdnStateBackward, GdnStateForward, GdnWySolve, LinearCe, MuonNs5Config,
+    PerHeadGateGrad, ValueResidualGrad,
 };
 use crate::batch_norm::{BatchNormOut, RunningStats};
 use crate::budget::Budget;
@@ -1632,6 +1633,90 @@ impl<B: Backend> BackendModule for Autocast<B> {
             g: self.keep_f32(grad.g),
             beta: self.keep_f32(grad.beta),
             initial_state: grad.initial_state.map(|t| self.keep_f32(t)),
+        })
+    }
+
+    fn batched_gemm(
+        &self,
+        a: &Tensor,
+        b: &Tensor,
+        transpose_a: bool,
+        transpose_b: bool,
+    ) -> Result<Tensor, OjasError> {
+        let a_r = self.prep(a)?;
+        let b_r = self.prep(b)?;
+        let out = self
+            .inner
+            .batched_gemm(&a_r, &b_r, transpose_a, transpose_b)?;
+        self.emit(out)
+    }
+
+    fn gdn_wy_tril_solve(
+        &self,
+        kk: &Tensor,
+        qk: &Tensor,
+        g: &Tensor,
+        beta: &Tensor,
+        need_backward_mats: bool,
+    ) -> Result<GdnWySolve, OjasError> {
+        self.pass()?;
+        let out = self
+            .inner
+            .gdn_wy_tril_solve(kk, qk, g, beta, need_backward_mats)?;
+        Ok(GdnWySolve {
+            w: self.keep_f32(out.w),
+            m: self.keep_f32(out.m),
+            g_cum: self.keep_f32(out.g_cum),
+            gamma: self.keep_f32(out.gamma),
+            e_last: self.keep_f32(out.e_last),
+            e_tril: out.e_tril.map(|t| self.keep_f32(t)),
+            e_strict_kk: out.e_strict_kk.map(|t| self.keep_f32(t)),
+        })
+    }
+
+    fn gdn_state_recurrence_forward(
+        &self,
+        k_e_last: &Tensor,
+        u: &Tensor,
+        w_k: &Tensor,
+        gamma_last: &Tensor,
+        initial_state: Option<&Tensor>,
+    ) -> Result<GdnStateForward, OjasError> {
+        self.pass()?;
+        let out =
+            self.inner
+                .gdn_state_recurrence_forward(k_e_last, u, w_k, gamma_last, initial_state)?;
+        Ok(GdnStateForward {
+            checkpoints: self.keep_f32(out.checkpoints),
+            final_state: self.keep_f32(out.final_state),
+            d_buf: self.keep_f32(out.d_buf),
+        })
+    }
+
+    fn gdn_state_recurrence_backward(
+        &self,
+        bgk: &Tensor,
+        q_do: &Tensor,
+        dr_intra: &Tensor,
+        w_ke: &Tensor,
+        gamma_last: &Tensor,
+        grad_final_state: Option<&Tensor>,
+        need_grad_initial_state: bool,
+    ) -> Result<GdnStateBackward, OjasError> {
+        self.pass()?;
+        let out = self.inner.gdn_state_recurrence_backward(
+            bgk,
+            q_do,
+            dr_intra,
+            w_ke,
+            gamma_last,
+            grad_final_state,
+            need_grad_initial_state,
+        )?;
+        Ok(GdnStateBackward {
+            ds_chunks: self.keep_f32(out.ds_chunks),
+            grad_initial_state: out.grad_initial_state.map(|t| self.keep_f32(t)),
+            dr: self.keep_f32(out.dr),
         })
     }
 

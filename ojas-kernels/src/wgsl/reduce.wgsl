@@ -252,3 +252,24 @@ fn topk_rows(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg:
         workgroupBarrier();
     }
 }
+
+// Sum along one axis of [outer, axis_len, inner] -> [outer, inner].
+// Words: 0 total_out (outer * inner), 1 axis_len, 2 inner.
+@compute @workgroup_size(256, 1, 1)
+fn reduce_sum_axis(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = flat_group(wg, nwg) * 256u + lid.x;
+    if (i >= pw(0u)) { return; }
+    let axis_len = pw(1u);
+    let inner = pw(2u);
+    let o = i / inner;
+    let inn = i % inner;
+    var acc = 0.0;
+    let base = o * axis_len * inner + inn;
+    for (var a = 0u; a < axis_len; a = a + 1u) {
+        let v = x0[base + a * inner];
+        report(v);
+        acc = acc + v;
+    }
+    report(acc);
+    y0[i] = acc;
+}

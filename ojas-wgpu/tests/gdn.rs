@@ -440,7 +440,9 @@ fn operands_at_nonzero_byte_offsets_give_the_same_bits() {
 /// NaN, so a lane that skips its guard faults where it reads them.
 #[test]
 fn spare_workgroups_stay_inert_under_a_capped_grid() {
-    let g = capped(2);
+    // 64-token WY chunks pad T to 64, so [1, 1, 3, 2, 150] needs up to 111
+    // workgroups, which folds into (12, 10) with 9 spare workgroups under cap 12.
+    let g = capped(12);
     let c = cpu();
     for (i, &(b, t, h, dk, dv)) in [
         (1, 1, 2, 2, 129),
@@ -491,57 +493,97 @@ fn spare_workgroups_stay_inert_under_a_capped_grid() {
     }
 }
 
+/// With the shared WY decomposition, key and value dimensions past 256 are no
+/// longer capped by workgroup-memory arrays and match the CPU backend.
 #[test]
-fn key_or_value_dims_past_the_kernels_are_refused_and_record_nothing() {
+fn key_or_value_dims_past_256_match_the_cpu() {
     let g = fresh();
+    let c = cpu();
     g.sync().unwrap();
     for (dk, dv) in [(257, 4), (4, 257)] {
-        let x = problem(1, 2, 1, dk, dv, 1100).map(|t| put(&g, t));
-        let ck = put(&g, &rnd(&[1, 1, 1, dk, dv], 1101, 1.0));
-        let d_o = put(&g, &rnd(&[1, 2, 1, dv], 1102, 1.0));
-        let live = g.budget().live_bytes().unwrap();
-        let r = g.chunked_gdn_forward(x.inputs(false));
-        assert!(
-            matches!(&r, Err(OjasError::Unsupported { op: "chunked_gdn_forward", detail }) if detail.contains("up to 256")),
-            "dk {dk} dv {dv}: {r:?}"
-        );
-        let r = g.chunked_gdn_backward(x.inputs(false), &ck, &d_o, None);
-        assert!(
-            matches!(&r, Err(OjasError::Unsupported { op: "chunked_gdn_backward", detail }) if detail.contains("up to 256")),
-            "dk {dk} dv {dv}: {r:?}"
-        );
-        assert!(g.sync().is_ok(), "a refusal records nothing");
-        assert_eq!(
-            g.budget().live_bytes().unwrap(),
-            live,
-            "nothing was allocated"
+        let x = problem(1, 2, 1, dk, dv, 1100);
+        let d_o = rnd(&[1, 2, 1, dv], 1102, 1.0);
+        let dx = x.map(|t| put(&g, t));
+        let dd_o = put(&g, &d_o);
+        let want = run(&c, &x, false, &d_o, None);
+        let got = run(&g, &dx, false, &dd_o, None);
+        compare(
+            &format!("dk {dk} dv {dv}"),
+            &g,
+            (&got.0, &got.1),
+            (&want.0, &want.1),
         );
     }
 }
 
-/// The backward's state replay holds B * H * 64 * Dk * Dv f32: 33 heads of
-/// 128 x 128 is 138 MB, past the 128 MiB binding of a default-limit device.
-/// The refusal is CapacityExceeded, before anything is allocated or recorded.
+/// Adversarial OOM: a budget below the WY peak refuses with CapacityExceeded,
+/// leaks zero bytes, and leaves the context clean.
 #[test]
-fn a_replay_buffer_past_the_binding_size_is_refused_up_front() {
-    let g = capped(65535);
-    g.sync().unwrap();
-    let (b, t, h, dk, dv) = (1, 64, 33, 128, 128);
-    let x = problem(b, t, h, dk, dv, 1200).map(|t| put(&g, t));
-    let ck = put(&g, &rnd(&[b, h, 1, dk, dv], 1201, 1.0));
-    let d_o = put(&g, &rnd(&[b, t, h, dv], 1202, 1.0));
-    let live = g.budget().live_bytes().unwrap();
-    let r = g.chunked_gdn_backward(x.inputs(false), &ck, &d_o, None);
+fn a_budget_below_wy_peak_refuses_cleanly_without_leaking() {
+    let (b, t, h, dk, dv) = (1, 70, 2, 32, 32);
+    let x = problem(b, t, h, dk, dv, 1200);
+    let d_o = rnd(&[b, t, h, dv], 1202, 1.0);
+
+    // Measure exact per-call peak bytes on a fresh backend.
+    let probe = fresh();
+    let rx = x.map(|t| put(&probe, t));
+    let inputs_bytes = probe.budget().live_bytes().unwrap();
+    let rf = probe.chunked_gdn_forward(rx.inputs(false)).unwrap();
+    let fwd_peak = probe.budget().peak_bytes();
+    let rd_o = put(&probe, &d_o);
+    let _rg = probe
+        .chunked_gdn_backward(rx.inputs(false), &rf.checkpoints, &rd_o, None)
+        .unwrap();
+    let bwd_peak = probe.budget().peak_bytes();
+    drop((_rg, rf, rx, rd_o));
+    assert!(fwd_peak > inputs_bytes);
+    assert!(bwd_peak >= fwd_peak);
+
+    // One chunk's W matrix alone is [1, 2, 2, 64, 64] = 64 KiB, so
+    // inputs_bytes + 32 KiB must refuse forward even after encoder flush,
+    // leak zero bytes, and record nothing.
+    let tight = WgpuBackend::open(ojas_core::Budget::new(inputs_bytes + 32_768)).unwrap();
+    let tx = x.map(|t| put(&tight, t));
+    let live = tight.budget().live_bytes().unwrap();
+    let r = tight.chunked_gdn_forward(tx.inputs(false));
     assert!(
         matches!(r, Err(OjasError::CapacityExceeded { .. })),
-        "{r:?}"
+        "expected CapacityExceeded below live-set peak, got {r:?}"
     );
     assert_eq!(
-        g.budget().live_bytes().unwrap(),
+        tight.budget().live_bytes().unwrap(),
         live,
-        "nothing was allocated"
+        "forward OOM leaked budget bytes"
     );
-    assert!(g.sync().is_ok(), "a refusal records nothing");
+    assert!(tight.sync().is_ok(), "a refusal records nothing");
+
+    // Budget sufficient for forward (and d_o) but below backward's live-set
+    // peak must refuse backward cleanly without leaking bytes.
+    let tight_bwd = WgpuBackend::open(ojas_core::Budget::new(fwd_peak + 32_768)).unwrap();
+    let bx = x.map(|t| put(&tight_bwd, t));
+    let bf = tight_bwd.chunked_gdn_forward(bx.inputs(false)).unwrap();
+    tight_bwd.sync().unwrap();
+    let bd_o = put(&tight_bwd, &d_o);
+    let live_before_bwd = tight_bwd.budget().live_bytes().unwrap();
+    // Re-wrap with a tighter budget (live_before_bwd + 32 KiB) so backward OOMs.
+    let cap_bwd =
+        WgpuBackend::with_context(tight_bwd.context().clone(), ojas_core::Budget::new(32_768));
+    let r = cap_bwd.chunked_gdn_backward(bx.inputs(false), &bf.checkpoints, &bd_o, None);
+    assert!(
+        matches!(r, Err(OjasError::CapacityExceeded { .. })),
+        "expected CapacityExceeded in backward, got {r:?}"
+    );
+    assert_eq!(
+        cap_bwd.budget().live_bytes().unwrap(),
+        0,
+        "backward OOM leaked budget bytes"
+    );
+    assert_eq!(
+        tight_bwd.budget().live_bytes().unwrap(),
+        live_before_bwd,
+        "backward OOM disturbed caller budget"
+    );
+    assert!(cap_bwd.sync().is_ok(), "a refusal records nothing");
 }
 
 /// One token, Dk = Dv = 1: s0 = 0, g = 88 (exp = 1.65e38), beta = 0, v = 0,

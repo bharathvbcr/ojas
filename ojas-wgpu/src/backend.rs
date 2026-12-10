@@ -90,34 +90,36 @@
 //! and the Metal HAL may contract multiply-adds (AdamW's first moment: every element equals CPU Fast or the contracted form exactly; max gap to CPU Fast 948 ulp, measured once on one adapter (this Mac's), `tests/parity.rs`). Results match the CPU at a
 //! tolerance and are bit-identical across runs on one device.
 
+use std::cell::Cell;
 use std::sync::Arc;
 
 use ojas_core::{
-    accumulate_grad_dims, adamw_step_dims, argmax_rows_dims, cached_attention_dims,
+    accumulate_grad_dims, adamw_step_dims, argmax_rows_dims, batched_gemm_dims,
+    broadcast_add_forward_dims, broadcast_mul_forward_dims, cached_attention_dims,
     cached_attention_partial_elems, causal_conv1d_silu_backward_dims,
     causal_conv1d_silu_forward_dims, causal_sdpa_backward_dims, causal_sdpa_forward_dims,
-    checked_product, clip_grad_norm_dims, clip_scale, cross_entropy_mean_backward_dims,
-    cross_entropy_mean_forward_dims, embedding_backward_dims, embedding_forward_dims,
-    gated_rms_norm_backward_dims, gated_rms_norm_forward_dims, gdn_log_decay_backward_dims,
-    gdn_log_decay_forward_dims, kv_cache_write_dims, linear_backward_dims, linear_ce_dims,
-    linear_forward_dims, mul_backward_dims, mul_forward_dims, muon_ns5_step_dims,
-    per_head_sigmoid_gate_backward_dims, per_head_sigmoid_gate_forward_dims, permute_dims,
-    refuse_bf16_table, require_ns5, residual_add_backward_dims, residual_add_forward_dims,
-    rms_norm_backward_dims, rms_norm_forward_dims, rms_qk_norm_backward_dims,
-    rms_qk_norm_forward_dims, rope_half_split_backward_dims, rope_half_split_forward_dims,
-    rope_partial_backward_dims, rope_partial_forward_dims, scale_grad_dims, sdpa_scale,
-    sigmoid_backward_dims, sigmoid_forward_dims, silu_backward_dims, silu_forward_dims,
-    topk_rows_dims, value_residual_blend_backward_dims, value_residual_blend_forward_dims,
-    AdamWConfig, AdamWScalars, BackendCore, BackendFloat, BackendId, BackendInt, BackendModule,
-    Budget, CeChunk, CeGrads, DType, GatedRmsGrad, GdnDecayGrad, LinearCe, MuonNs5Config,
-    Ns5Precision, Numerics, OjasError, OptimizerKind, PartialRopeDims, PerHeadGateGrad, RmsDims,
-    RopeDims, RopeLayout, SdpaDims, Tensor, ValueResidualGrad, MUON_NS5_A, MUON_NS5_B, MUON_NS5_C,
-    MUON_NS_EPS,
+    checked_product, chunked_gdn_backward_wy, chunked_gdn_forward_wy, clip_grad_norm_dims,
+    clip_scale, concat_dims, cross_entropy_mean_backward_dims, cross_entropy_mean_forward_dims,
+    embedding_backward_dims, embedding_forward_dims, fill_dims, gated_rms_norm_backward_dims,
+    gated_rms_norm_forward_dims, gdn_log_decay_backward_dims, gdn_log_decay_forward_dims,
+    gdn_state_recurrence_backward_dims, gdn_state_recurrence_forward_dims, gdn_wy_tril_solve_dims,
+    kv_cache_write_dims, l2_normalize_backward_dims, l2_normalize_forward_dims,
+    linear_backward_dims, linear_ce_dims, linear_forward_dims, mul_backward_dims, mul_forward_dims,
+    muon_ns5_step_dims, per_head_sigmoid_gate_backward_dims, per_head_sigmoid_gate_forward_dims,
+    permute_dims, reduce_sum_dims, refuse_bf16_table, require_ns5, residual_add_backward_dims,
+    residual_add_forward_dims, rms_norm_backward_dims, rms_norm_forward_dims,
+    rms_qk_norm_backward_dims, rms_qk_norm_forward_dims, rope_half_split_backward_dims,
+    rope_half_split_forward_dims, rope_partial_backward_dims, rope_partial_forward_dims,
+    scale_forward_dims, scale_grad_dims, sdpa_scale, sigmoid_backward_dims, sigmoid_forward_dims,
+    silu_backward_dims, silu_forward_dims, slice_dims, topk_rows_dims,
+    value_residual_blend_backward_dims, value_residual_blend_forward_dims, AdamWConfig,
+    AdamWScalars, BackendCore, BackendFloat, BackendId, BackendInt, BackendModule, Budget, CeChunk,
+    CeGrads, DType, GatedRmsGrad, GdnDecayGrad, GdnStateBackward, GdnStateForward, GdnWySolve,
+    LinearCe, MuonNs5Config, Ns5Precision, Numerics, OjasError, OptimizerKind, PartialRopeDims,
+    PerHeadGateGrad, RmsDims, RopeDims, RopeLayout, SdpaDims, Tensor, ValueResidualGrad,
+    MUON_NS5_A, MUON_NS5_B, MUON_NS5_C, MUON_NS_EPS,
 };
-use ojas_core::{
-    chunked_gdn_backward_dims, chunked_gdn_forward_dims, GdnDims, GdnForward, GdnGrad, GdnInputs,
-    GDN_CHECKPOINT_TOKENS,
-};
+use ojas_core::{chunked_gdn_backward_dims, GdnForward, GdnGrad, GdnInputs, GDN_CHECKPOINT_TOKENS};
 use ojas_device::DeviceError;
 use ojas_kernels::{
     attention_tiles, cached_attention_splits, clip_slots, fold_grid, gemm_grid, gemm_tile,
@@ -135,7 +137,7 @@ pub const WGPU_TOPK_MAX_K: usize = 1024;
 /// One fault bit per op, by index. The fault words hold a 64-bit mask
 /// ([`FAULT_OPS`]); `OP_NAMES` may grow to that many, and the build refuses
 /// more.
-const OP_NAMES: [&str; 50] = [
+const OP_NAMES: [&str; 63] = [
     "embedding_forward",
     "embedding_backward",
     "linear_forward",
@@ -186,6 +188,19 @@ const OP_NAMES: [&str; 50] = [
     "rope_partial_backward",
     "chunked_gdn_forward",
     "chunked_gdn_backward",
+    "fill",
+    "scale_forward",
+    "slice",
+    "concat",
+    "l2_normalize_forward",
+    "l2_normalize_backward",
+    "broadcast_mul_forward",
+    "broadcast_add_forward",
+    "reduce_sum",
+    "batched_gemm",
+    "gdn_wy_tril_solve",
+    "gdn_state_recurrence_forward",
+    "gdn_state_recurrence_backward",
 ];
 
 const _: () = assert!(
@@ -256,6 +271,38 @@ const ROPEP_F: Op = Op(46);
 const ROPEP_B: Op = Op(47);
 const GDN_F: Op = Op(48);
 const GDN_B: Op = Op(49);
+const FILL_OP: Op = Op(50);
+const SCALE_F: Op = Op(51);
+const SLICE_OP: Op = Op(52);
+const CONCAT_OP: Op = Op(53);
+const L2_NORM_F: Op = Op(54);
+const L2_NORM_B: Op = Op(55);
+const BMUL_F: Op = Op(56);
+const BADD_F: Op = Op(57);
+const REDUCE_SUM_OP: Op = Op(58);
+const BATCHED_GEMM_OP: Op = Op(59);
+const GDN_WY_SOLVE: Op = Op(60);
+const GDN_STATE_F: Op = Op(61);
+const GDN_STATE_B: Op = Op(62);
+
+thread_local! {
+    static FAULT_OP_OVERRIDE: Cell<Option<Op>> = const { Cell::new(None) };
+}
+
+struct FaultOpGuard(Option<Op>);
+
+impl FaultOpGuard {
+    fn enter(op: Op) -> Self {
+        let prev = FAULT_OP_OVERRIDE.with(|c| c.replace(Some(op)));
+        Self(prev)
+    }
+}
+
+impl Drop for FaultOpGuard {
+    fn drop(&mut self) {
+        FAULT_OP_OVERRIDE.with(|c| c.set(self.0));
+    }
+}
 
 const fn k(module: WgslModule, entry: &'static str, slots: &'static [Slot]) -> Kernel {
     Kernel {
@@ -271,6 +318,8 @@ use WgslModule::{
 };
 
 const PERMUTE_K: Kernel = k(Layout, "permute", &[R(2), R(3), W(4)]);
+const SLICE_COPY: Kernel = k(Layout, "slice_copy", &[R(2), W(4)]);
+const CONCAT_COPY: Kernel = k(Layout, "concat_copy", &[R(2), W(4)]);
 const KV_WRITE: Kernel = k(Layout, "kv_write", &[R(2), W(4), R(5)]);
 const WIDEN_BF16: Kernel = k(Layout, "widen_bf16", &[R(2), W(4)]);
 const NARROW_BF16: Kernel = k(Layout, "narrow_bf16", &[R(2), W(4)]);
@@ -283,6 +332,10 @@ const GEMM_TN: Kernel = k(Gemm, "gemm_tn", &[R(2), R(3), W(4)]);
 const GEMM_NT_BIG: Kernel = k(Gemm, "gemm_nt_big", &[R(2), R(3), W(4)]);
 const GEMM_NN_BIG: Kernel = k(Gemm, "gemm_nn_big", &[R(2), R(3), W(4)]);
 const GEMM_TN_BIG: Kernel = k(Gemm, "gemm_tn_big", &[R(2), R(3), W(4)]);
+const BATCHED_GEMM_NN: Kernel = k(Gemm, "batched_gemm_nn", &[R(2), R(3), W(4)]);
+const BATCHED_GEMM_NT: Kernel = k(Gemm, "batched_gemm_nt", &[R(2), R(3), W(4)]);
+const BATCHED_GEMM_TN: Kernel = k(Gemm, "batched_gemm_tn", &[R(2), R(3), W(4)]);
+const BATCHED_GEMM_TT: Kernel = k(Gemm, "batched_gemm_tt", &[R(2), R(3), W(4)]);
 const ROUND_BF16: Kernel = k(Pointwise, "round_bf16", &[R(2), W(6)]);
 const SILU_FWD: Kernel = k(Pointwise, "silu_fwd", &[R(2), W(6)]);
 const SILU_BWD: Kernel = k(Pointwise, "silu_bwd", &[R(2), R(3), W(6)]);
@@ -307,13 +360,26 @@ const GATED_RMS_BWD: Kernel = k(
 );
 const GATED_DW_TERM: Kernel = k(Hybrid, "gated_dw_term", &[R(2), R(3), R(4), R(5), W(6)]);
 const ROPE_PARTIAL: Kernel = k(Hybrid, "rope_partial", &[R(2), R(3), R(4), W(6)]);
-const GDN_PREP: Kernel = k(Gdn, "gdn_prep", &[R(2), R(3), R(4), R(5), R(6), W(7), W(8)]);
 const GDN_INIT: Kernel = k(Gdn, "gdn_init_state", &[R(2), W(7)]);
-const GDN_FWD_STEP: Kernel = k(Gdn, "gdn_fwd_step", &[R(2), W(7), W(8), W(9)]);
-const GDN_BWD_STATES: Kernel = k(Gdn, "gdn_bwd_states", &[R(2), R(3), W(7)]);
-const GDN_BWD_CHUNK: Kernel = k(Gdn, "gdn_bwd_chunk", &[R(2), R(3), R(4), W(7), W(8)]);
-const GDN_L2_BWD: Kernel = k(Gdn, "gdn_l2_bwd", &[R(2), R(3), R(4), W(7), W(8)]);
-const GDN_UNPACK: Kernel = k(Gdn, "gdn_unpack", &[R(2), W(7), W(8), W(9)]);
+const GDN_WY_PREP: Kernel = k(Gdn, "gdn_wy_prep", &[R(2), W(7), W(8), W(9)]);
+const GDN_WY_SOLVE_W: Kernel = k(Gdn, "gdn_wy_solve_w", &[R(2), R(3), R(4), W(7), W(8)]);
+const GDN_WY_MASK_M: Kernel = k(Gdn, "gdn_wy_mask_m", &[R(2), R(3), W(7), W(8)]);
+const GDN_STATE_FWD: Kernel = k(
+    Gdn,
+    "gdn_state_fwd",
+    &[R(2), R(3), R(4), R(5), W(7), W(8), W(9)],
+);
+const GDN_STATE_BWD: Kernel = k(
+    Gdn,
+    "gdn_state_bwd",
+    &[R(2), R(3), R(4), R(5), W(7), W(8), W(9)],
+);
+const FILL_VAL: Kernel = k(Pointwise, "fill_val", &[W(6)]);
+const BROADCAST_MUL: Kernel = k(Pointwise, "broadcast_mul", &[R(2), R(3), W(6), R(8)]);
+const BROADCAST_ADD: Kernel = k(Pointwise, "broadcast_add", &[R(2), R(3), W(6), R(8)]);
+const REDUCE_SUM_AXIS: Kernel = k(Reduce, "reduce_sum_axis", &[R(2), W(5)]);
+const L2_NORM_FWD: Kernel = k(Norm, "l2_norm_fwd", &[R(2), W(5)]);
+const L2_NORM_BWD: Kernel = k(Norm, "l2_norm_bwd", &[R(2), R(3), W(5)]);
 const MUL_FWD: Kernel = k(Pointwise, "mul_fwd", &[R(2), R(3), W(6)]);
 const MUL_BWD: Kernel = k(Pointwise, "mul_bwd", &[R(2), R(3), R(4), W(6), W(7)]);
 const ADD_FWD: Kernel = k(Pointwise, "add_fwd", &[R(2), R(3), W(6)]);
@@ -444,10 +510,6 @@ impl SdpaPlan {
         ])
     }
 }
-
-/// Largest key or value dim of the gated delta rule (the size of `gdn.wgsl`'s
-/// workgroup arrays).
-const GDN_MAX_DIM: usize = 256;
 
 /// Elements one stage-one reduction group covers (`CHUNK` in the WGSL).
 const CHUNK: usize = 4096;
@@ -831,7 +893,8 @@ impl WgpuBackend {
     }
 
     fn job(&self, op: Op) -> Job<'_> {
-        self.ctx.job(&self.budget, op.fault_id())
+        let effective = FAULT_OP_OVERRIDE.with(|c| c.get()).unwrap_or(op);
+        self.ctx.job(&self.budget, effective.fault_id())
     }
 
     /// A matmul-class operand ([`ojas_core::BackendCore::bf16_operands`]) as f32 words: an
@@ -1520,20 +1583,46 @@ impl WgpuBackend {
         self.col_sum(op, job, &gb, Some((&xb, &rstd)), p.rows, p.dim, &p.gwb)
     }
 
-    /// The gated delta rule's operand limits: Dk and Dv at most 256 (the
-    /// backward's workgroup arrays), refused in both directions before
-    /// anything is recorded so a forward never runs that its backward cannot.
-    fn gdn_caps(&self, op: Op, d: &GdnDims) -> Result<(), OjasError> {
-        if d.key_dim > GDN_MAX_DIM || d.value_dim > GDN_MAX_DIM {
-            return Err(OjasError::Unsupported {
-                op: op.name(),
-                detail: format!(
-                    "wgpu takes key and value dims up to {GDN_MAX_DIM}; got Dk {} Dv {}",
-                    d.key_dim, d.value_dim
-                ),
-            });
+    /// Encode a broadcast binary op (`BROADCAST_MUL` or `BROADCAST_ADD`).
+    fn broadcast_bin(
+        &self,
+        op: Op,
+        kernel: &'static Kernel,
+        a: &Tensor,
+        b: &Tensor,
+        d: ojas_core::BroadcastDims,
+    ) -> Result<Tensor, OjasError> {
+        let av = self.placed(op, a)?;
+        let bv = self.placed(op, b)?;
+        let n = product(op, &d.out_shape)?;
+        let rank = d.out_shape.len();
+        let grid = self.lanes(n)?;
+        let (y, yb) = self.out(op, &d.out_shape)?;
+        let mut geom = Vec::with_capacity(3 * rank + 1);
+        for &e in &d.out_shape {
+            geom.push(u(op, e)?);
         }
-        Ok(())
+        for &s in &d.a_strides {
+            geom.push(u(op, s)?);
+        }
+        for &s in &d.b_strides {
+            geom.push(u(op, s)?);
+        }
+        if geom.is_empty() {
+            geom.push(0);
+        }
+        let mut job = self.job(op);
+        let ab = bind(op, &mut job, &av)?;
+        let bb = bind(op, &mut job, &bv)?;
+        let gb = job.upload_u32(&geom)?;
+        job.dispatch(
+            kernel,
+            &[u(op, n)?, u(op, rank)?],
+            &[&ab, &bb, &yb, &gb],
+            grid,
+        )?;
+        job.commit()?;
+        Ok(y)
     }
 
     /// Partial RoPE in `direction` 0 (forward) or 1 (backward) for a call whose
@@ -2377,6 +2466,169 @@ impl BackendFloat for WgpuBackend {
             Err(other) => Err(other),
         }
     }
+
+    fn fill(&self, shape: &[usize], dtype: DType, value: f32) -> Result<Tensor, OjasError> {
+        let op = FILL_OP;
+        let n = fill_dims(shape, dtype, value)?;
+        if dtype != DType::F32 {
+            return Err(OjasError::Unsupported {
+                op: op.name(),
+                detail: format!("wgpu fill supports F32 only, got {dtype:?}"),
+            });
+        }
+        let grid = self.lanes(n)?;
+        let (y, yb) = self.out(op, shape)?;
+        let mut job = self.job(op);
+        job.dispatch(&FILL_VAL, &[u(op, n)?, value.to_bits()], &[&yb], grid)?;
+        job.commit()?;
+        Ok(y)
+    }
+
+    fn scale_forward(&self, input: &Tensor, scale: f32) -> Result<Tensor, OjasError> {
+        let op = SCALE_F;
+        scale_forward_dims(input, scale)?;
+        let x = self.placed(op, input)?;
+        let mut out = self.pointwise(op, &SCALE_K, &[&x], 1, &[scale.to_bits()])?;
+        out.pop().ok_or_else(|| shape(op, "no output"))
+    }
+
+    fn slice(
+        &self,
+        input: &Tensor,
+        axis: usize,
+        start: usize,
+        len: usize,
+    ) -> Result<Tensor, OjasError> {
+        let op = SLICE_OP;
+        let d = slice_dims(input, axis, start, len)?;
+        let x = self.placed(op, input)?;
+        let total_out = product(op, &d.out_shape)?;
+        let grid = self.lanes(total_out)?;
+        let (y, yb) = self.out(op, &d.out_shape)?;
+        let mut job = self.job(op);
+        let xb = bind(op, &mut job, &x)?;
+        job.dispatch(
+            &SLICE_COPY,
+            &[
+                u(op, total_out)?,
+                u(op, len)?,
+                u(op, d.inner)?,
+                u(op, d.axis_len)?,
+                u(op, start)?,
+            ],
+            &[&xb, &yb],
+            grid,
+        )?;
+        job.commit()?;
+        Ok(y)
+    }
+
+    fn concat(&self, inputs: &[&Tensor], axis: usize) -> Result<Tensor, OjasError> {
+        let op = CONCAT_OP;
+        let d = concat_dims(inputs, axis)?;
+        let placed: Vec<In<'_>> = inputs
+            .iter()
+            .map(|t| self.placed(op, t))
+            .collect::<Result<_, _>>()?;
+        let dst_axis = d.out_shape[axis];
+        let (y, yb) = self.out(op, &d.out_shape)?;
+        let mut job = self.job(op);
+        let mut dst_offset = 0usize;
+        for (inp, &src_axis) in placed.iter().zip(&d.axis_lens) {
+            let total_src = product(op, &[d.outer, src_axis, d.inner])?;
+            let grid = self.lanes(total_src)?;
+            let xb = bind(op, &mut job, inp)?;
+            job.dispatch(
+                &CONCAT_COPY,
+                &[
+                    u(op, total_src)?,
+                    u(op, src_axis)?,
+                    u(op, d.inner)?,
+                    u(op, dst_axis)?,
+                    u(op, dst_offset)?,
+                ],
+                &[&xb, &yb],
+                grid,
+            )?;
+            dst_offset += src_axis;
+        }
+        job.commit()?;
+        Ok(y)
+    }
+
+    fn l2_normalize_forward(&self, x: &Tensor, eps: f32) -> Result<Tensor, OjasError> {
+        let op = L2_NORM_F;
+        let d = l2_normalize_forward_dims(x, eps)?;
+        let xv = self.placed(op, x)?;
+        let grid = self.groups(d.rows)?;
+        let (y, yb) = self.out(op, x.shape())?;
+        let mut job = self.job(op);
+        let xb = bind(op, &mut job, &xv)?;
+        job.dispatch(
+            &L2_NORM_FWD,
+            &[u(op, d.rows)?, u(op, d.dim)?, eps.to_bits()],
+            &[&xb, &yb],
+            grid,
+        )?;
+        job.commit()?;
+        Ok(y)
+    }
+
+    fn l2_normalize_backward(
+        &self,
+        x: &Tensor,
+        grad_output: &Tensor,
+        eps: f32,
+    ) -> Result<Tensor, OjasError> {
+        let op = L2_NORM_B;
+        let d = l2_normalize_backward_dims(x, grad_output, eps)?;
+        let xv = self.placed(op, x)?;
+        let gv = self.placed(op, grad_output)?;
+        let grid = self.groups(d.rows)?;
+        let (dx, dxb) = self.out(op, x.shape())?;
+        let mut job = self.job(op);
+        let xb = bind(op, &mut job, &xv)?;
+        let gb = bind(op, &mut job, &gv)?;
+        job.dispatch(
+            &L2_NORM_BWD,
+            &[u(op, d.rows)?, u(op, d.dim)?, eps.to_bits()],
+            &[&xb, &gb, &dxb],
+            grid,
+        )?;
+        job.commit()?;
+        Ok(dx)
+    }
+
+    fn broadcast_mul_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
+        let op = BMUL_F;
+        let d = broadcast_mul_forward_dims(a, b)?;
+        self.broadcast_bin(op, &BROADCAST_MUL, a, b, d)
+    }
+
+    fn broadcast_add_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
+        let op = BADD_F;
+        let d = broadcast_add_forward_dims(a, b)?;
+        self.broadcast_bin(op, &BROADCAST_ADD, a, b, d)
+    }
+
+    fn reduce_sum(&self, input: &Tensor, axis: usize) -> Result<Tensor, OjasError> {
+        let op = REDUCE_SUM_OP;
+        let d = reduce_sum_dims(input, axis)?;
+        let xv = self.placed(op, input)?;
+        let total_out = product(op, &[d.outer, d.inner])?;
+        let grid = self.lanes(total_out)?;
+        let (y, yb) = self.out(op, &d.out_shape)?;
+        let mut job = self.job(op);
+        let xb = bind(op, &mut job, &xv)?;
+        job.dispatch(
+            &REDUCE_SUM_AXIS,
+            &[u(op, total_out)?, u(op, d.axis_len)?, u(op, d.inner)?],
+            &[&xb, &yb],
+            grid,
+        )?;
+        job.commit()?;
+        Ok(y)
+    }
 }
 
 impl BackendInt for WgpuBackend {
@@ -2726,81 +2978,309 @@ impl BackendModule for WgpuBackend {
         self.sdpa_backward(SDPA_B, d, window, [q, k, v, output, lse, grad_output])
     }
 
-    fn chunked_gdn_forward(&self, inputs: GdnInputs<'_>) -> Result<GdnForward, OjasError> {
-        let op = GDN_F;
-        let d = chunked_gdn_forward_dims(inputs)?;
-        let qv = self.placed(op, inputs.q)?;
-        let kv = self.placed(op, inputs.k)?;
-        let vv = self.placed(op, inputs.v)?;
-        let gv = self.placed(op, inputs.g)?;
-        let bv = self.placed(op, inputs.beta)?;
-        let sv = inputs
-            .initial_state
-            .map(|s| self.placed(op, s))
-            .transpose()?;
-        self.gdn_caps(op, &d)?;
-        let bh = product(op, &[d.batch, d.heads])?;
-        let rows = d.rows();
-        let tok_elems = product(op, &[rows, 2 * d.key_dim + d.value_dim + 2])?;
-        let state = product(op, &[bh, d.key_dim, d.value_dim])?;
-        self.fits(op, tok_elems)?;
-        self.fits(op, product(op, &[rows, 4])?)?;
-        let (rows_grid, state_grid, lane_grid) = (
-            self.groups(rows)?,
-            self.lanes(state)?,
-            self.lanes(product(op, &[bh, d.value_dim])?)?,
-        );
-        let scale = sdpa_scale(u(op, d.key_dim)?)?;
-        let (out, outb) = self.out(op, inputs.v.shape())?;
-        let (fin, finb) = self.out(op, &d.state_shape())?;
-        let (ckpt, ckptb) = self.out(op, &d.checkpoint_shape())?;
+    fn batched_gemm(
+        &self,
+        a: &Tensor,
+        b: &Tensor,
+        transpose_a: bool,
+        transpose_b: bool,
+    ) -> Result<Tensor, OjasError> {
+        let op = BATCHED_GEMM_OP;
+        let d = batched_gemm_dims(a, b, transpose_a, transpose_b)?;
+        let av = self.placed(op, a)?;
+        let bv = self.placed(op, b)?;
+        let (y, yb) = self.out(op, &d.out_shape)?;
+        let (a_rs, a_cs) = if transpose_a { (1, d.m) } else { (d.k, 1) };
+        let (b_rs, b_cs) = if transpose_b { (1, d.k) } else { (d.n, 1) };
+        let a_stride = product(op, &[d.m, d.k])?;
+        let b_stride = product(op, &[d.k, d.n])?;
+        let c_stride = product(op, &[d.m, d.n])?;
+        let kernel = match (transpose_a, transpose_b) {
+            (false, false) => &BATCHED_GEMM_NN,
+            (false, true) => &BATCHED_GEMM_NT,
+            (true, false) => &BATCHED_GEMM_TN,
+            (true, true) => &BATCHED_GEMM_TT,
+        };
+        let gx = d.n.div_ceil(64);
+        let gy = d.m.div_ceil(64);
+        let max_dim = self.ctx.limits().max_compute_workgroups_per_dimension as usize;
+        if gx > max_dim || gy > max_dim {
+            return Err(OjasError::OutOfRange {
+                op: op.name(),
+                detail: format!("batched_gemm grid ({gx}, {gy}) exceeds device limit {max_dim}"),
+            });
+        }
         let mut job = self.job(op);
-        let qb = bind(op, &mut job, &qv)?;
-        let kb = bind(op, &mut job, &kv)?;
-        let vb = bind(op, &mut job, &vv)?;
+        let ab = bind(op, &mut job, &av)?;
+        let bb = bind(op, &mut job, &bv)?;
+        let mut offset = 0usize;
+        while offset < d.batch {
+            let chunk = (d.batch - offset).min(max_dim);
+            job.dispatch(
+                kernel,
+                &[
+                    u(op, d.m)?,
+                    u(op, d.n)?,
+                    u(op, d.k)?,
+                    u(op, a_rs)?,
+                    u(op, a_cs)?,
+                    u(op, b_rs)?,
+                    u(op, b_cs)?,
+                    u(op, a_stride)?,
+                    u(op, b_stride)?,
+                    u(op, c_stride)?,
+                    u(op, offset)?,
+                ],
+                &[&ab, &bb, &yb],
+                (gx as u32, gy as u32, chunk as u32),
+            )?;
+            offset += chunk;
+        }
+        job.commit()?;
+        Ok(y)
+    }
+
+    fn gdn_wy_tril_solve(
+        &self,
+        kk: &Tensor,
+        qk: &Tensor,
+        g: &Tensor,
+        beta: &Tensor,
+        save_e: bool,
+    ) -> Result<GdnWySolve, OjasError> {
+        let op = GDN_WY_SOLVE;
+        let d = gdn_wy_tril_solve_dims(kk, qk, g, beta)?;
+        let kkv = self.placed(op, kk)?;
+        let qkv = self.placed(op, qk)?;
+        let gv = self.placed(op, g)?;
+        let bv = self.placed(op, beta)?;
+        let total = d.total_chunks();
+        let cc = GDN_CHECKPOINT_TOKENS * GDN_CHECKPOINT_TOKENS;
+        let mat_shape = [
+            d.batch,
+            d.heads,
+            d.chunks,
+            GDN_CHECKPOINT_TOKENS,
+            GDN_CHECKPOINT_TOKENS,
+        ];
+        let vec_shape = [d.batch, d.heads, d.chunks, GDN_CHECKPOINT_TOKENS];
+        let (w, wb) = self.out(op, &mat_shape)?;
+        let (m, mb) = self.out(op, &mat_shape)?;
+        let (g_cum, gcb) = self.out(op, &vec_shape)?;
+        let (gamma, gmb) = self.out(op, &vec_shape)?;
+        let (e_last, elb) = self.out(op, &vec_shape)?;
+        let e_tril_out = if save_e {
+            Some(self.out(op, &mat_shape)?)
+        } else {
+            None
+        };
+        let e_skk_out = if save_e {
+            Some(self.out(op, &mat_shape)?)
+        } else {
+            None
+        };
+        let chunk_grid = self.groups(total)?;
+        let mask_elems = product(op, &[total, cc])?;
+        let mask_grid = self.lanes(mask_elems)?;
+        let mut job = self.job(op);
+        let kkb = bind(op, &mut job, &kkv)?;
+        let qkb = bind(op, &mut job, &qkv)?;
         let gb = bind(op, &mut job, &gv)?;
         let betab = bind(op, &mut job, &bv)?;
-        let tok = job.scratch((tok_elems as u64) * 4)?;
-        let rs = job.scratch((rows as u64) * 16)?;
+
+        // Stage 1: per-chunk cumulative g_cum, gamma, e_last.
         job.dispatch(
-            &GDN_PREP,
-            &[u(op, rows)?, u(op, d.key_dim)?, u(op, d.value_dim)?],
-            &[&qb, &kb, &vb, &gb, &betab, &tok, &rs],
-            rows_grid,
+            &GDN_WY_PREP,
+            &[u(op, total)?],
+            &[&gb, &gcb, &gmb, &elb],
+            chunk_grid,
         )?;
-        match &sv {
+
+        // Stage 2: lower-triangular forward substitution W = (I + A)^{-1}.
+        // When save_e is false, pass a 4-byte dummy scratch for unused y1 binding.
+        let dummy = if save_e { None } else { Some(job.scratch(4)?) };
+        let y1_solve: &dyn Binding = match (&e_skk_out, &dummy) {
+            (Some((_, b)), _) => b,
+            (None, Some(s)) => s,
+            (None, None) => return Err(shape(op, "missing y1 binding")),
+        };
+        job.dispatch(
+            &GDN_WY_SOLVE_W,
+            &[u(op, total)?, u32::from(save_e)],
+            &[&kkb, &gcb, &betab, &wb, y1_solve],
+            chunk_grid,
+        )?;
+
+        // Stage 3: causal decay mask M = tril(E * QK^T) and optional e_tril.
+        let y1_mask: &dyn Binding = match (&e_tril_out, &dummy) {
+            (Some((_, b)), _) => b,
+            (None, Some(s)) => s,
+            (None, None) => return Err(shape(op, "missing y1 binding")),
+        };
+        job.dispatch(
+            &GDN_WY_MASK_M,
+            &[u(op, mask_elems)?, u32::from(save_e)],
+            &[&qkb, &gcb, &mb, y1_mask],
+            mask_grid,
+        )?;
+
+        job.commit()?;
+        Ok(GdnWySolve {
+            w,
+            m,
+            g_cum,
+            gamma,
+            e_last,
+            e_tril: e_tril_out.map(|(t, _)| t),
+            e_strict_kk: e_skk_out.map(|(t, _)| t),
+        })
+    }
+
+    fn gdn_state_recurrence_forward(
+        &self,
+        k_e_last: &Tensor,
+        u_mat: &Tensor,
+        w_k: &Tensor,
+        gamma_last: &Tensor,
+        initial_state: Option<&Tensor>,
+    ) -> Result<GdnStateForward, OjasError> {
+        let op = GDN_STATE_F;
+        let d = gdn_state_recurrence_forward_dims(k_e_last, u_mat, w_k, gamma_last, initial_state)?;
+        let kev = self.placed(op, k_e_last)?;
+        let uv = self.placed(op, u_mat)?;
+        let wkv = self.placed(op, w_k)?;
+        let glv = self.placed(op, gamma_last)?;
+        let s0v = initial_state.map(|s| self.placed(op, s)).transpose()?;
+        let bh = product(op, &[d.batch, d.heads])?;
+        let state = product(op, &[bh, d.key_dim, d.value_dim])?;
+        let state_grid = self.lanes(state)?;
+        let lane_grid = self.lanes(product(op, &[bh, d.value_dim])?)?;
+        let (ckpt, ckptb) = self.out(op, &[d.batch, d.heads, d.chunks, d.key_dim, d.value_dim])?;
+        let (fin, finb) = self.out(op, &[d.batch, d.heads, d.key_dim, d.value_dim])?;
+        let (d_buf, db) = self.out(op, &[d.batch, d.heads, d.chunks, d.chunk_size, d.value_dim])?;
+        let mut job = self.job(op);
+        let keb = bind(op, &mut job, &kev)?;
+        let ub = bind(op, &mut job, &uv)?;
+        let wkb = bind(op, &mut job, &wkv)?;
+        let glb = bind(op, &mut job, &glv)?;
+        match &s0v {
             Some(s) => {
                 let sb = bind(op, &mut job, s)?;
                 job.dispatch(&GDN_INIT, &[u(op, state)?, 1], &[&sb, &finb], state_grid)?;
             }
-            None => job.dispatch(&GDN_INIT, &[u(op, state)?, 0], &[&tok, &finb], state_grid)?,
+            None => job.dispatch(&GDN_INIT, &[u(op, state)?, 0], &[&keb, &finb], state_grid)?,
         }
-        for c in 0..d.checkpoints {
-            let t0 = c * GDN_CHECKPOINT_TOKENS;
-            let t1 = d.seq.min(t0 + GDN_CHECKPOINT_TOKENS);
-            job.dispatch(
-                &GDN_FWD_STEP,
-                &[
-                    u(op, bh * d.value_dim)?,
-                    u(op, d.key_dim)?,
-                    u(op, d.value_dim)?,
-                    u(op, d.heads)?,
-                    u(op, d.seq)?,
-                    u(op, t0)?,
-                    u(op, t1)?,
-                    u(op, d.checkpoints)?,
-                    scale.to_bits(),
-                ],
-                &[&tok, &finb, &outb, &ckptb],
-                lane_grid,
-            )?;
-        }
+        job.dispatch(
+            &GDN_STATE_FWD,
+            &[
+                u(op, bh * d.value_dim)?,
+                u(op, d.chunks)?,
+                u(op, d.key_dim)?,
+                u(op, d.value_dim)?,
+            ],
+            &[&keb, &ub, &wkb, &glb, &ckptb, &finb, &db],
+            lane_grid,
+        )?;
         job.commit()?;
-        Ok(GdnForward {
-            output: out,
-            final_state: fin,
+        Ok(GdnStateForward {
             checkpoints: ckpt,
+            final_state: fin,
+            d_buf,
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn gdn_state_recurrence_backward(
+        &self,
+        bgk: &Tensor,
+        q_do: &Tensor,
+        dr_intra: &Tensor,
+        w_ke: &Tensor,
+        gamma_last: &Tensor,
+        grad_final_state: Option<&Tensor>,
+        need_grad_initial_state: bool,
+    ) -> Result<GdnStateBackward, OjasError> {
+        let op = GDN_STATE_B;
+        let d = gdn_state_recurrence_backward_dims(
+            bgk,
+            q_do,
+            dr_intra,
+            w_ke,
+            gamma_last,
+            grad_final_state,
+        )?;
+        let bgkv = self.placed(op, bgk)?;
+        let qdov = self.placed(op, q_do)?;
+        let driv = self.placed(op, dr_intra)?;
+        let wkev = self.placed(op, w_ke)?;
+        let glv = self.placed(op, gamma_last)?;
+        let dfv = grad_final_state.map(|s| self.placed(op, s)).transpose()?;
+        let bh = product(op, &[d.batch, d.heads])?;
+        let state = product(op, &[bh, d.key_dim, d.value_dim])?;
+        let dr_elems = product(op, &[bh, d.chunks, d.chunk_size, d.value_dim])?;
+        let state_grid = self.lanes(state)?;
+        let dr_grid = self.lanes(dr_elems)?;
+        let lane_grid = self.lanes(product(op, &[bh, d.value_dim])?)?;
+        let (ds_chunks, dscb) =
+            self.out(op, &[d.batch, d.heads, d.chunks, d.key_dim, d.value_dim])?;
+        let (dr, drb) = self.out(op, &[d.batch, d.heads, d.chunks, d.chunk_size, d.value_dim])?;
+        let ds0_out = if need_grad_initial_state {
+            Some(self.out(op, &[d.batch, d.heads, d.key_dim, d.value_dim])?)
+        } else {
+            None
+        };
+        let mut job = self.job(op);
+        let bgkb = bind(op, &mut job, &bgkv)?;
+        let qdob = bind(op, &mut job, &qdov)?;
+        let drib = bind(op, &mut job, &driv)?;
+        let wkeb = bind(op, &mut job, &wkev)?;
+        let glb = bind(op, &mut job, &glv)?;
+        let ds_tmp = if need_grad_initial_state {
+            None
+        } else {
+            Some(job.scratch((state as u64) * 4)?)
+        };
+        let ds_work: &dyn Binding = match (&ds0_out, &ds_tmp) {
+            (Some((_, b)), _) => b,
+            (None, Some(t)) => t,
+            (None, None) => return Err(shape(op, "no state gradient buffer")),
+        };
+        match &dfv {
+            Some(f) => {
+                let fb = bind(op, &mut job, f)?;
+                job.dispatch(&GDN_INIT, &[u(op, state)?, 1], &[&fb, ds_work], state_grid)?;
+            }
+            None => job.dispatch(
+                &GDN_INIT,
+                &[u(op, state)?, 0],
+                &[&bgkb, ds_work],
+                state_grid,
+            )?,
+        }
+        job.dispatch(&GDN_INIT, &[u(op, dr_elems)?, 1], &[&drib, &drb], dr_grid)?;
+        job.dispatch(
+            &GDN_STATE_BWD,
+            &[
+                u(op, bh * d.value_dim)?,
+                u(op, d.chunks)?,
+                u(op, d.key_dim)?,
+                u(op, d.value_dim)?,
+                u32::from(need_grad_initial_state),
+            ],
+            &[&bgkb, &qdob, &wkeb, &glb, &dscb, ds_work, &drb],
+            lane_grid,
+        )?;
+        job.commit()?;
+        Ok(GdnStateBackward {
+            ds_chunks,
+            grad_initial_state: ds0_out.map(|(t, _)| t),
+            dr,
+        })
+    }
+
+    fn chunked_gdn_forward(&self, inputs: GdnInputs<'_>) -> Result<GdnForward, OjasError> {
+        let _guard = FaultOpGuard::enter(GDN_F);
+        chunked_gdn_forward_wy(self, inputs)
     }
 
     fn chunked_gdn_backward(
@@ -2812,147 +3292,18 @@ impl BackendModule for WgpuBackend {
     ) -> Result<GdnGrad, OjasError> {
         let op = GDN_B;
         let d = chunked_gdn_backward_dims(inputs, checkpoints, grad_output, grad_final_state)?;
-        let qv = self.placed(op, inputs.q)?;
-        let kv = self.placed(op, inputs.k)?;
-        let vv = self.placed(op, inputs.v)?;
-        let gv = self.placed(op, inputs.g)?;
-        let bv = self.placed(op, inputs.beta)?;
-        let sv = inputs
-            .initial_state
-            .map(|s| self.placed(op, s))
-            .transpose()?;
-        let cv = self.placed(op, checkpoints)?;
-        let dov = self.placed(op, grad_output)?;
-        let dfv = grad_final_state.map(|s| self.placed(op, s)).transpose()?;
-        self.gdn_caps(op, &d)?;
-        let bh = product(op, &[d.batch, d.heads])?;
-        let rows = d.rows();
-        let tok_elems = product(op, &[rows, 2 * d.key_dim + d.value_dim + 2])?;
-        let state = product(op, &[bh, d.key_dim, d.value_dim])?;
-        // The states entering one chunk's tokens, at most one chunk at a time.
-        let ws_tokens = d.seq.min(GDN_CHECKPOINT_TOKENS);
-        let ws_elems = product(op, &[bh, ws_tokens, d.key_dim, d.value_dim])?;
-        for elems in [tok_elems, ws_elems, product(op, &[rows, 4])?] {
-            self.fits(op, elems)?;
-        }
-        let (rows_grid, state_grid, bh_grid, lane_grid, unpack_grid) = (
-            self.groups(rows)?,
-            self.lanes(state)?,
-            self.groups(bh)?,
-            self.lanes(product(op, &[bh, d.value_dim])?)?,
-            self.lanes(product(op, &[rows, d.value_dim])?)?,
-        );
-        let scale = sdpa_scale(u(op, d.key_dim)?)?;
-        let (dq, dqb) = self.out(op, inputs.q.shape())?;
-        let (dk, dkb) = self.out(op, inputs.k.shape())?;
-        let (dv, dvb) = self.out(op, inputs.v.shape())?;
-        let (dg, dgb) = self.out(op, inputs.g.shape())?;
-        let (dbeta, dbetab) = self.out(op, inputs.beta.shape())?;
-        let ds0 = match &sv {
-            Some(_) => Some(self.out(op, &d.state_shape())?),
-            None => None,
-        };
-        let mut job = self.job(op);
-        let qb = bind(op, &mut job, &qv)?;
-        let kb = bind(op, &mut job, &kv)?;
-        let vb = bind(op, &mut job, &vv)?;
-        let gb = bind(op, &mut job, &gv)?;
-        let betab = bind(op, &mut job, &bv)?;
-        let cb = bind(op, &mut job, &cv)?;
-        let dob = bind(op, &mut job, &dov)?;
-        // The initial state is not read, but a non-finite one is refused as
-        // the CPU's operand scan refuses it.
-        if let Some(s) = &sv {
-            let sb = bind(op, &mut job, s)?;
+        let _guard = FaultOpGuard::enter(op);
+        // The initial state is not read by the WY backward equations, but a
+        // non-finite one is refused just like every other operand.
+        if let Some(s0) = inputs.initial_state {
+            let sv = self.placed(op, s0)?;
+            let state = product(op, &[d.batch, d.heads, d.key_dim, d.value_dim])?;
+            let mut job = self.job(op);
+            let sb = bind(op, &mut job, &sv)?;
             self.check_finite(op, &mut job, &sb, state)?;
+            job.commit()?;
         }
-        let tok = job.scratch((tok_elems as u64) * 4)?;
-        let dtok = job.scratch((tok_elems as u64) * 4)?;
-        let rs = job.scratch((rows as u64) * 16)?;
-        let ws = job.scratch((ws_elems as u64) * 4)?;
-        let ds_tmp = match &ds0 {
-            Some(_) => None,
-            None => Some(job.scratch((state as u64) * 4)?),
-        };
-        let ds: &dyn Binding = match (&ds0, &ds_tmp) {
-            (Some((_, b)), _) => b,
-            (None, Some(t)) => t,
-            (None, None) => return Err(shape(op, "no state gradient buffer")),
-        };
-        job.dispatch(
-            &GDN_PREP,
-            &[u(op, rows)?, u(op, d.key_dim)?, u(op, d.value_dim)?],
-            &[&qb, &kb, &vb, &gb, &betab, &tok, &rs],
-            rows_grid,
-        )?;
-        match &dfv {
-            Some(f) => {
-                let fb = bind(op, &mut job, f)?;
-                job.dispatch(&GDN_INIT, &[u(op, state)?, 1], &[&fb, ds], state_grid)?;
-            }
-            None => job.dispatch(&GDN_INIT, &[u(op, state)?, 0], &[&tok, ds], state_grid)?,
-        }
-        for c in (0..d.checkpoints).rev() {
-            let t0 = c * GDN_CHECKPOINT_TOKENS;
-            let t1 = d.seq.min(t0 + GDN_CHECKPOINT_TOKENS);
-            let words = [
-                u(op, bh * d.value_dim)?,
-                u(op, d.key_dim)?,
-                u(op, d.value_dim)?,
-                u(op, d.heads)?,
-                u(op, d.seq)?,
-                u(op, t0)?,
-                u(op, t1)?,
-                u(op, d.checkpoints)?,
-                u(op, c)?,
-                u(op, ws_tokens)?,
-            ];
-            job.dispatch(&GDN_BWD_STATES, &words, &[&tok, &cb, &ws], lane_grid)?;
-            job.dispatch(
-                &GDN_BWD_CHUNK,
-                &[
-                    u(op, bh)?,
-                    u(op, d.key_dim)?,
-                    u(op, d.value_dim)?,
-                    u(op, d.heads)?,
-                    u(op, d.seq)?,
-                    u(op, t0)?,
-                    u(op, t1)?,
-                    scale.to_bits(),
-                    u(op, ws_tokens)?,
-                ],
-                &[&tok, &dob, &ws, ds, &dtok],
-                bh_grid,
-            )?;
-        }
-        // The CPU scans the initial-state gradient like its other outputs; with no
-        // initial state the gradient is scratch and is not an output.
-        if let Some((_, b)) = &ds0 {
-            self.check_finite(op, &mut job, b, state)?;
-        }
-        let dims = [u(op, rows)?, u(op, d.key_dim)?, u(op, d.value_dim)?];
-        job.dispatch(
-            &GDN_L2_BWD,
-            &dims,
-            &[&tok, &dtok, &rs, &dqb, &dkb],
-            rows_grid,
-        )?;
-        let unpack = [u(op, rows * d.value_dim)?, dims[1], dims[2]];
-        job.dispatch(
-            &GDN_UNPACK,
-            &unpack,
-            &[&dtok, &dvb, &dgb, &dbetab],
-            unpack_grid,
-        )?;
-        job.commit()?;
-        Ok(GdnGrad {
-            q: dq,
-            k: dk,
-            v: dv,
-            g: dg,
-            beta: dbeta,
-            initial_state: ds0.map(|(t, _)| t),
-        })
+        chunked_gdn_backward_wy(self, inputs, checkpoints, grad_output, grad_final_state)
     }
 
     fn causal_conv1d_silu_forward(

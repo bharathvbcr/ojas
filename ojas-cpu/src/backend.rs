@@ -1,6 +1,17 @@
 use std::sync::Arc;
 
 use ojas_core::{
+    batched_gemm_dims, causal_conv1d_silu_backward_dims, causal_conv1d_silu_forward_dims,
+    chunked_gdn_backward_wy, chunked_gdn_forward_wy, clip_scale, gated_rms_norm_backward_dims,
+    gated_rms_norm_forward_dims, gdn_log_decay_backward_dims, gdn_log_decay_forward_dims,
+    gdn_state_recurrence_backward_dims, gdn_state_recurrence_forward_dims, gdn_wy_tril_solve_dims,
+    rope_partial_backward_dims, rope_partial_forward_dims, sigmoid_backward_dims,
+    sigmoid_forward_dims, AdamWConfig, BackendCore, BackendFloat, BackendId, BackendInt,
+    BackendModule, Budget, DType, GatedRmsGrad, GdnDecayGrad, GdnForward, GdnGrad, GdnInputs,
+    GdnStateBackward, GdnStateForward, GdnWySolve, MuonNs5Config, Numerics, OjasError,
+    OptimizerKind, PerHeadGateGrad, Tensor, ValueResidualGrad,
+};
+use ojas_core::{
     broadcast_add_backward_dims, broadcast_add_forward_dims, broadcast_mul_backward_dims,
     broadcast_mul_forward_dims, broadcast_shapes, channel_layer_norm_backward_dims,
     channel_layer_norm_forward_dims, concat_dims, fill_dims, gelu_erf_backward_dims,
@@ -13,27 +24,18 @@ use ojas_core::{
     slice_backward_dims, slice_dims, softmax_backward_dims, softmax_forward_dims,
     tanh_backward_dims, tanh_forward_dims, AffineGrad, LinearDims,
 };
-use ojas_core::{
-    causal_conv1d_silu_backward_dims, causal_conv1d_silu_forward_dims, clip_scale,
-    gated_rms_norm_backward_dims, gated_rms_norm_forward_dims, gdn_log_decay_backward_dims,
-    gdn_log_decay_forward_dims, rope_partial_backward_dims, rope_partial_forward_dims,
-    sigmoid_backward_dims, sigmoid_forward_dims, AdamWConfig, BackendCore, BackendFloat, BackendId,
-    BackendInt, BackendModule, Budget, DType, GatedRmsGrad, GdnDecayGrad, GdnForward, GdnGrad,
-    GdnInputs, MuonNs5Config, Numerics, OjasError, OptimizerKind, PerHeadGateGrad, Tensor,
-    ValueResidualGrad,
-};
 // Every op below runs its `ojas_core::shapes` validator before it checks
 // values, copies an input or charges the budget (docs/shape-contract.md).
 use ojas_core::{
     attention_backward_dims, attention_forward_dims, attention_forward_saving_dims,
-    causal_sdpa_backward_dims, causal_sdpa_forward_dims, chunked_gdn_backward_dims,
-    chunked_gdn_forward_dims, linear_backward_dims, linear_forward_dims, mul_backward_dims,
-    mul_forward_dims, per_head_sigmoid_gate_backward_dims, per_head_sigmoid_gate_forward_dims,
-    residual_add_backward_dims, residual_add_forward_dims, rms_norm_backward_dims,
-    rms_norm_forward_dims, rms_qk_norm_backward_dims, rms_qk_norm_forward_dims,
-    rms_qkv_norm_forward_dims, rope_half_split_backward_dims, rope_half_split_forward_dims,
-    silu_backward_dims, silu_forward_dims, value_residual_blend_backward_dims,
-    value_residual_blend_forward_dims, AttentionDims, AttentionGrad, AttentionOpts, RmsDims,
+    causal_sdpa_backward_dims, causal_sdpa_forward_dims, linear_backward_dims, linear_forward_dims,
+    mul_backward_dims, mul_forward_dims, per_head_sigmoid_gate_backward_dims,
+    per_head_sigmoid_gate_forward_dims, residual_add_backward_dims, residual_add_forward_dims,
+    rms_norm_backward_dims, rms_norm_forward_dims, rms_qk_norm_backward_dims,
+    rms_qk_norm_forward_dims, rms_qkv_norm_forward_dims, rope_half_split_backward_dims,
+    rope_half_split_forward_dims, silu_backward_dims, silu_forward_dims,
+    value_residual_blend_backward_dims, value_residual_blend_forward_dims, AttentionDims,
+    AttentionGrad, AttentionOpts, RmsDims,
 };
 use ojas_core::{
     avg_pool2d_backward_dims, avg_pool2d_forward_dims, batch_norm_backward_dims,
@@ -60,7 +62,7 @@ use crate::encoder_ops::{
     layer_norm_backward, layer_norm_forward, relu_backward, relu_forward, scale_forward,
     softmax_backward, softmax_forward, Operand,
 };
-use crate::gdn::{self, GradsOut, Operands as GdnOperands};
+use crate::gdn;
 use crate::gemm::whole_call;
 use crate::gemma_ops;
 use crate::hybrid::{
@@ -506,24 +508,6 @@ impl CpuBackend {
 
 /// The gated delta rule's operands checked and scanned in argument order
 /// (`q, k, v, g, beta, initial_state`), read in place.
-fn gdn_operands<'t>(
-    op: &'static str,
-    exec: Exec<'_>,
-    inputs: GdnInputs<'t>,
-) -> Result<GdnOperands<'t>, OjasError> {
-    let mut ts = vec![inputs.q, inputs.k, inputs.v, inputs.g, inputs.beta];
-    ts.extend(inputs.initial_state);
-    let vals = check_f32s(op, exec, &ts)?;
-    Ok(GdnOperands {
-        q: vals[0],
-        k: vals[1],
-        v: vals[2],
-        g: vals[3],
-        beta: vals[4],
-        s0: vals.get(5).copied(),
-    })
-}
-
 impl BackendCore for CpuBackend {
     fn id(&self) -> BackendId {
         BackendId::Cpu
@@ -1389,23 +1373,7 @@ impl BackendModule for CpuBackend {
     }
 
     fn chunked_gdn_forward(&self, inputs: GdnInputs<'_>) -> Result<GdnForward, OjasError> {
-        const OP: &str = "chunked_gdn_forward";
-        let dims = chunked_gdn_forward_dims(inputs)?;
-        let exec = self.exec();
-        let x = gdn_operands(OP, exec, inputs)?;
-        let out_shape = inputs.v.shape();
-        let [output, final_state, checkpoints] = fill_outs(
-            OP,
-            &self.budget,
-            exec,
-            [out_shape, &dims.state_shape(), &dims.checkpoint_shape()],
-            |outs| gdn::forward(OP, &self.budget, exec, dims, x, outs),
-        )?;
-        Ok(GdnForward {
-            output,
-            final_state,
-            checkpoints,
-        })
+        chunked_gdn_forward_wy(self, inputs)
     }
 
     fn chunked_gdn_backward(
@@ -1415,71 +1383,266 @@ impl BackendModule for CpuBackend {
         grad_output: &Tensor,
         grad_final_state: Option<&Tensor>,
     ) -> Result<GdnGrad, OjasError> {
-        const OP: &str = "chunked_gdn_backward";
-        let dims = chunked_gdn_backward_dims(inputs, checkpoints, grad_output, grad_final_state)?;
+        chunked_gdn_backward_wy(self, inputs, checkpoints, grad_output, grad_final_state)
+    }
+
+    fn batched_gemm(
+        &self,
+        a: &Tensor,
+        b: &Tensor,
+        transpose_a: bool,
+        transpose_b: bool,
+    ) -> Result<Tensor, OjasError> {
+        const OP: &str = "batched_gemm";
+        let dims = batched_gemm_dims(a, b, transpose_a, transpose_b)?;
         let exec = self.exec();
-        let x = gdn_operands(OP, exec, inputs)?;
-        let mut rest = vec![checkpoints, grad_output];
-        rest.extend(grad_final_state);
-        let rest = check_f32s(OP, exec, &rest)?;
-        let (ckpt, d_o, dfin) = (rest[0], rest[1], rest.get(2).copied());
-        let (qs, vs, gs) = (inputs.q.shape(), inputs.v.shape(), inputs.g.shape());
-        let run = |grads: GradsOut<'_>| {
-            gdn::backward(OP, &self.budget, exec, dims, x, ckpt, d_o, dfin, grads)
-        };
-        match inputs.initial_state {
-            Some(s0) => {
-                let [q, k, v, g, beta, ds0] = fill_outs(
+        let [av, bv] = f32_operands(OP, exec, [a, b])?;
+        let [out] = fill_outs(OP, &self.budget, exec, [&dims.out_shape], |[dst]| {
+            gdn::batched_gemm(OP, &self.budget, exec, &dims, av, bv, dst)
+        })?;
+        Ok(out)
+    }
+
+    fn gdn_wy_tril_solve(
+        &self,
+        kk: &Tensor,
+        qk: &Tensor,
+        g: &Tensor,
+        beta: &Tensor,
+        need_backward_mats: bool,
+    ) -> Result<GdnWySolve, OjasError> {
+        const OP: &str = "gdn_wy_tril_solve";
+        let dims = gdn_wy_tril_solve_dims(kk, qk, g, beta)?;
+        let exec = self.exec();
+        let [kkv, qkv, gv, bv] = f32_operands(OP, exec, [kk, qk, g, beta])?;
+        let ms = dims.mat_shape();
+        let vs = dims.vec_shape();
+        if need_backward_mats {
+            let [w, m, g_cum, gamma, e_last, e_tril, e_strict_kk] = fill_outs(
+                OP,
+                &self.budget,
+                exec,
+                [
+                    ms.as_slice(),
+                    ms.as_slice(),
+                    vs.as_slice(),
+                    vs.as_slice(),
+                    vs.as_slice(),
+                    ms.as_slice(),
+                    ms.as_slice(),
+                ],
+                |[w, m, gc, gm, el, et, es]| {
+                    gdn::wy_tril_solve(
+                        OP,
+                        &self.budget,
+                        exec,
+                        dims,
+                        kkv,
+                        qkv,
+                        gv,
+                        bv,
+                        w,
+                        m,
+                        gc,
+                        gm,
+                        el,
+                        Some(et),
+                        Some(es),
+                    )
+                },
+            )?;
+            Ok(GdnWySolve {
+                w,
+                m,
+                g_cum,
+                gamma,
+                e_last,
+                e_tril: Some(e_tril),
+                e_strict_kk: Some(e_strict_kk),
+            })
+        } else {
+            let [w, m, g_cum, gamma, e_last] = fill_outs(
+                OP,
+                &self.budget,
+                exec,
+                [
+                    ms.as_slice(),
+                    ms.as_slice(),
+                    vs.as_slice(),
+                    vs.as_slice(),
+                    vs.as_slice(),
+                ],
+                |[w, m, gc, gm, el]| {
+                    gdn::wy_tril_solve(
+                        OP,
+                        &self.budget,
+                        exec,
+                        dims,
+                        kkv,
+                        qkv,
+                        gv,
+                        bv,
+                        w,
+                        m,
+                        gc,
+                        gm,
+                        el,
+                        None,
+                        None,
+                    )
+                },
+            )?;
+            Ok(GdnWySolve {
+                w,
+                m,
+                g_cum,
+                gamma,
+                e_last,
+                e_tril: None,
+                e_strict_kk: None,
+            })
+        }
+    }
+
+    fn gdn_state_recurrence_forward(
+        &self,
+        k_e_last: &Tensor,
+        u: &Tensor,
+        w_k: &Tensor,
+        gamma_last: &Tensor,
+        initial_state: Option<&Tensor>,
+    ) -> Result<GdnStateForward, OjasError> {
+        const OP: &str = "gdn_state_recurrence_forward";
+        let dims = gdn_state_recurrence_forward_dims(k_e_last, u, w_k, gamma_last, initial_state)?;
+        let exec = self.exec();
+        let mut ops = vec![k_e_last, u, w_k, gamma_last];
+        ops.extend(initial_state);
+        let vals = check_f32s(OP, exec, &ops)?;
+        let (kev, uv, wkv, glv, s0v) = (vals[0], vals[1], vals[2], vals[3], vals.get(4).copied());
+        let ck_s = dims.checkpoint_shape();
+        let st_s = dims.state_shape();
+        let d_s = dims.d_shape();
+        let [checkpoints, final_state, d_buf] = fill_outs(
+            OP,
+            &self.budget,
+            exec,
+            [ck_s.as_slice(), st_s.as_slice(), d_s.as_slice()],
+            |[ck, fin, db]| {
+                gdn::state_recurrence_forward(
                     OP,
                     &self.budget,
                     exec,
-                    [qs, qs, vs, gs, gs, s0.shape()],
-                    |[dq, dk, dv, dg, dbeta, ds0]| {
-                        run(GradsOut {
-                            dq,
-                            dk,
-                            dv,
-                            dg,
-                            dbeta,
-                            ds0: Some(ds0),
-                        })
-                    },
-                )?;
-                Ok(GdnGrad {
-                    q,
-                    k,
-                    v,
-                    g,
-                    beta,
-                    initial_state: Some(ds0),
-                })
-            }
-            None => {
-                let [q, k, v, g, beta] = fill_outs(
-                    OP,
-                    &self.budget,
-                    exec,
-                    [qs, qs, vs, gs, gs],
-                    |[dq, dk, dv, dg, dbeta]| {
-                        run(GradsOut {
-                            dq,
-                            dk,
-                            dv,
-                            dg,
-                            dbeta,
-                            ds0: None,
-                        })
-                    },
-                )?;
-                Ok(GdnGrad {
-                    q,
-                    k,
-                    v,
-                    g,
-                    beta,
-                    initial_state: None,
-                })
-            }
+                    dims,
+                    kev,
+                    uv,
+                    wkv,
+                    glv,
+                    s0v,
+                    ck,
+                    fin,
+                    db,
+                )
+            },
+        )?;
+        Ok(GdnStateForward {
+            checkpoints,
+            final_state,
+            d_buf,
+        })
+    }
+
+    fn gdn_state_recurrence_backward(
+        &self,
+        bgk: &Tensor,
+        q_do: &Tensor,
+        dr_intra: &Tensor,
+        w_ke: &Tensor,
+        gamma_last: &Tensor,
+        grad_final_state: Option<&Tensor>,
+        need_grad_initial_state: bool,
+    ) -> Result<GdnStateBackward, OjasError> {
+        const OP: &str = "gdn_state_recurrence_backward";
+        let dims = gdn_state_recurrence_backward_dims(
+            bgk,
+            q_do,
+            dr_intra,
+            w_ke,
+            gamma_last,
+            grad_final_state,
+        )?;
+        let exec = self.exec();
+        let mut ops = vec![bgk, q_do, dr_intra, w_ke, gamma_last];
+        ops.extend(grad_final_state);
+        let vals = check_f32s(OP, exec, &ops)?;
+        let (bgkv, qdov, driv, wkev, glv, dfinv) = (
+            vals[0],
+            vals[1],
+            vals[2],
+            vals[3],
+            vals[4],
+            vals.get(5).copied(),
+        );
+        let dsc_s = dims.ds_chunks_shape();
+        let st_s = dims.state_shape();
+        let dr_s = dims.dr_shape();
+        if need_grad_initial_state {
+            let [ds_chunks, grad_initial_state, dr] = fill_outs(
+                OP,
+                &self.budget,
+                exec,
+                [dsc_s.as_slice(), st_s.as_slice(), dr_s.as_slice()],
+                |[dsc, ds0, dr_out]| {
+                    gdn::state_recurrence_backward(
+                        OP,
+                        &self.budget,
+                        exec,
+                        dims,
+                        bgkv,
+                        qdov,
+                        driv,
+                        wkev,
+                        glv,
+                        dfinv,
+                        dsc,
+                        Some(ds0),
+                        dr_out,
+                    )
+                },
+            )?;
+            Ok(GdnStateBackward {
+                ds_chunks,
+                grad_initial_state: Some(grad_initial_state),
+                dr,
+            })
+        } else {
+            let [ds_chunks, dr] = fill_outs(
+                OP,
+                &self.budget,
+                exec,
+                [dsc_s.as_slice(), dr_s.as_slice()],
+                |[dsc, dr_out]| {
+                    gdn::state_recurrence_backward(
+                        OP,
+                        &self.budget,
+                        exec,
+                        dims,
+                        bgkv,
+                        qdov,
+                        driv,
+                        wkev,
+                        glv,
+                        dfinv,
+                        dsc,
+                        None,
+                        dr_out,
+                    )
+                },
+            )?;
+            Ok(GdnStateBackward {
+                ds_chunks,
+                grad_initial_state: None,
+                dr,
+            })
         }
     }
 
