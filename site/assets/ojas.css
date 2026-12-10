@@ -1,5 +1,11 @@
     :root {
       color-scheme: dark;
+      --ojas-text-muted: #94a3b8;
+      --ojas-accent-fill: #e11d48;
+      --ojas-accent-fill-hover: #be123c;
+      --ojas-accent-ink: #ffffff;
+      --ojas-diagram-edge-bg: #1e1e26;
+      --ojas-diagram-edge-text: #f1f5f9;
     }
 
     html {
@@ -91,6 +97,14 @@
       -webkit-text-fill-color: transparent;
     }
 
+    .btn-primary {
+      background-color: var(--ojas-accent-fill);
+      color: var(--ojas-accent-ink);
+    }
+    .btn-primary:hover {
+      background-color: var(--ojas-accent-fill-hover);
+    }
+
     /* Lab tabs */
     .lab-tab[aria-selected="true"] {
       background: rgba(244, 63, 94, 0.18);
@@ -112,7 +126,7 @@
     }
     .ok { color: #34d399; }
     .err { color: #fb7185; }
-    .dim { color: #64748b; }
+    .dim { color: var(--ojas-text-muted); }
 
     .view-cell {
       transition: background-color 0.12s ease-out, border-color 0.12s ease-out;

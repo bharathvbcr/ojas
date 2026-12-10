@@ -1418,7 +1418,7 @@ func catTitle(key string) string {
 	return key
 }
 
-const tailwindConfig = `tailwind.config={darkMode:'class',theme:{extend:{colors:{brand:{50:'#fff1f2',100:'#ffe4e6',200:'#fecdd3',300:'#fda4af',400:'#fb7185',500:'#f43f5e',600:'#e11d48',700:'#be123c',800:'#9f1239',900:'#881337',950:'#4c0519',crimson:'#ff2d55',ruby:'#d90429',flame:'#ff4b2b',glow:'#ff3366'}},fontFamily:{sans:['"Plus Jakarta Sans"','system-ui','-apple-system','sans-serif'],mono:['"Fira Code"','ui-monospace','monospace']},boxShadow:{'glow-red':'0 0 35px -5px rgba(255,45,85,0.35)','glow-subtle':'0 0 20px -5px rgba(255,45,85,0.15)'}}}}`
+const tailwindConfig = `tailwind.config={darkMode:'class',theme:{extend:{colors:{brand:{50:'#fff1f2',100:'#ffe4e6',200:'#fecdd3',300:'#fda4af',400:'#fb7185',500:'#f43f5e',600:'#e11d48',700:'#be123c',800:'#9f1239',900:'#881337',950:'#4c0519',crimson:'#ff2d55',ruby:'#d90429',flame:'#ff4b2b',glow:'#ff3366'},muted:'var(--ojas-text-muted)',accent:{fill:'var(--ojas-accent-fill)',hover:'var(--ojas-accent-fill-hover)',ink:'var(--ojas-accent-ink)'}},fontFamily:{sans:['"Plus Jakarta Sans"','system-ui','-apple-system','sans-serif'],mono:['"Fira Code"','ui-monospace','monospace']},boxShadow:{'glow-red':'0 0 35px -5px rgba(255,45,85,0.35)','glow-subtle':'0 0 20px -5px rgba(255,45,85,0.15)'}}}}`
 
 func jsonQuote(s string) string {
 	b, _ := json.Marshal(s)
@@ -1517,7 +1517,7 @@ func topBar() string {
 `
 }
 
-const footer = `  <footer class="border-t border-white/10 bg-black py-8 mt-16 text-slate-500 text-xs">
+const footer = `  <footer class="border-t border-white/10 bg-black py-8 mt-16 text-muted text-xs">
     <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex flex-col sm:flex-row items-center justify-between gap-3">
       <span class="font-mono">ojas · dual licensed MIT OR Apache-2.0</span>
       <span>Pages are rendered from the repository's markdown; <a class="underline hover:text-white" href="https://github.com/bharathvbcr/ojas/tree/main/docs" rel="noopener">the markdown is the source</a>.</span>
@@ -1623,8 +1623,8 @@ func indexHTML(docs []*doc) string {
 	b.WriteString("  <main id=\"main\" class=\"max-w-5xl mx-auto px-4 sm:px-6 lg:px-8 py-12\">\n")
 	b.WriteString("    <p class=\"ref-crumb\">Reference</p>\n    <h1 class=\"text-3xl sm:text-4xl font-extrabold text-white mb-3\">ojas reference</h1>\n")
 	fmt.Fprintf(&b, "    <p class=\"text-slate-400 leading-relaxed max-w-3xl mb-6\">%d pages rendered from the repository's own markdown: the contracts every backend follows, what passes today, the raw benchmark tables, the audits, and a guide for each crate. Each page links to its source; where a page and the repository disagree, the repository wins.</p>\n", len(docs))
-	b.WriteString("    <label for=\"refFilter\" class=\"sr-only\">Filter reference pages</label>\n    <input id=\"refFilter\" type=\"search\" placeholder=\"Filter by title or section, e.g. budget, Metal, shape\" class=\"w-full mb-2 px-4 py-3 rounded-xl bg-white/5 border border-white/10 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-brand-500/60\" autocomplete=\"off\">\n")
-	b.WriteString("    <p id=\"refCount\" class=\"text-xs font-mono text-slate-500 mb-8\" aria-live=\"polite\"></p>\n")
+	b.WriteString("    <label for=\"refFilter\" class=\"sr-only\">Filter reference pages</label>\n    <input id=\"refFilter\" type=\"search\" placeholder=\"Filter by title or section, e.g. budget, Metal, shape\" class=\"w-full mb-2 px-4 py-3 rounded-xl bg-white/5 border border-white/10 text-sm text-white placeholder-muted focus:outline-none focus:border-brand-500/60\" autocomplete=\"off\">\n")
+	b.WriteString("    <p id=\"refCount\" class=\"text-xs font-mono text-muted mb-8\" aria-live=\"polite\"></p>\n")
 	for _, c := range categories {
 		var items []*doc
 		for _, d := range docs {
@@ -1635,7 +1635,7 @@ func indexHTML(docs []*doc) string {
 		if len(items) == 0 {
 			continue
 		}
-		fmt.Fprintf(&b, "    <section class=\"ref-cat\" data-cat=\"%s\">\n      <h2 class=\"text-xl font-bold text-white mb-1\">%s</h2>\n      <p class=\"text-sm text-slate-500 mb-4\">%s</p>\n      <ul class=\"grid sm:grid-cols-2 gap-3\">\n",
+		fmt.Fprintf(&b, "    <section class=\"ref-cat\" data-cat=\"%s\">\n      <h2 class=\"text-xl font-bold text-white mb-1\">%s</h2>\n      <p class=\"text-sm text-muted mb-4\">%s</p>\n      <ul class=\"grid sm:grid-cols-2 gap-3\">\n",
 			c.Key, html.EscapeString(c.Title), html.EscapeString(c.Blurb))
 		for _, d := range items {
 			fmt.Fprintf(&b, "        <li data-slug=\"%s\"><a href=\"%s.html\" class=\"ref-card\"><span class=\"ref-card-title\">%s</span><span class=\"ref-card-desc\">%s</span><span class=\"ref-card-meta\">%d sections</span></a></li>\n",
