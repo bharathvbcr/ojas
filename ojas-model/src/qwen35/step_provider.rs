@@ -138,7 +138,7 @@ use crate::qwen35::adapters::{
     MOMENTS_FILE,
 };
 use crate::qwen35::bank::{AdapterBank, BankEntry, BankError};
-use crate::qwen35::optim::{apply_all, check_all, AdamWEntry, GradKnown, OptimError};
+use crate::qwen35::optim::{apply_all_scaled, check_all, AdamWEntry, GradKnown, OptimError};
 use crate::qwen35::{
     bind_frozen, forward_hidden_lora, fuse_grads, hf_tensors, place_hf_pinned, HfKind, LoraForward,
     LoraTarget, Qwen35Lora, Qwen35Mixer, Qwen35Params, Qwen35Spec, Qwen35Tables,
@@ -983,6 +983,25 @@ impl<B: Backend> TapeStepProvider<B> {
         &mut self.bank
     }
 
+    /// Enable or disable opt-in device-side gradient scanning
+    /// ([`ojas_core::BackendFloat::scan_grads_device`]). Default is `false`
+    /// (ExactF32 host-order f64 fold via `lend_host`).
+    pub fn with_device_scan(mut self, enabled: bool) -> Self {
+        self.bank.set_device_scan(enabled);
+        self
+    }
+
+    /// Toggle opt-in device-side gradient scanning on this provider's gradient
+    /// bank.
+    pub fn set_device_scan(&mut self, enabled: bool) {
+        self.bank.set_device_scan(enabled);
+    }
+
+    /// Whether opt-in device-side gradient scanning is enabled.
+    pub fn device_scan(&self) -> bool {
+        self.bank.device_scan()
+    }
+
     /// Number of trainable tensors (a fused `B` counts once per part).
     pub fn leaf_count(&self) -> usize {
         self.leaves.len()
@@ -1359,7 +1378,7 @@ impl<B: Backend> StepProvider for TapeStepProvider<B> {
                 non_finite: s.non_finite,
             })
             .collect();
-        let mut grads = self.bank.grads_on(&self.backend).map_err(bank_err)?;
+        let grads = self.bank.grads_on(&self.backend).map_err(bank_err)?;
         {
             let mut batch = adamw_batch(
                 &mut self.leaves,
@@ -1381,14 +1400,9 @@ impl<B: Backend> StepProvider for TapeStepProvider<B> {
             )
             .map_err(|e: OptimError| StepError::Backend(e.to_string()))?;
         }
-        // `scale_grad` replaces the local handle with a new tensor and writes
-        // nothing the bank holds, so a refusal here leaves the sums in place.
-        if scale != 1.0 {
-            for g in &mut grads {
-                self.backend.scale_grad(g, scale).map_err(core_err)?;
-            }
-        }
-        // Accepted and scaled: the update begins, and the bank gives its sums up.
+        // Accepted: the update begins, and the bank gives its sums up.
+        // `grad_scale` is fused on read inside `adamw_step_batch`, so any
+        // external handle taken from the bank keeps its unscaled values.
         self.bank.clear();
         let mut batch = adamw_batch(
             &mut self.leaves,
@@ -1400,7 +1414,7 @@ impl<B: Backend> StepProvider for TapeStepProvider<B> {
             lr_scale,
             weight_decay,
         );
-        apply_all(&self.backend, &mut batch, self.step)
+        apply_all_scaled(&self.backend, &mut batch, self.step, scale)
             .map_err(|e: OptimError| StepError::Backend(e.to_string()))?;
         self.step += 1;
         Ok(())

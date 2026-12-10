@@ -259,6 +259,10 @@ pub struct AdapterBank {
     /// [`AdapterBank::scan`]'s result for the slots as they are now, and
     /// whether it carries the norm; every change to a slot drops it.
     scans: Option<(bool, Vec<GradScan>)>,
+    /// Opt-in device-side gradient scan (`BackendFloat::scan_grads_device`).
+    /// Defaults to `false` so ExactF32 host-order f64 folding remains the
+    /// default.
+    device_scan: bool,
 }
 
 fn elements(name: &str, shape: &[usize]) -> Result<usize, BankError> {
@@ -283,7 +287,30 @@ impl AdapterBank {
             entries,
             slots,
             scans: None,
+            device_scan: false,
         })
+    }
+
+    /// Enable or disable opt-in device-side gradient scanning
+    /// ([`ojas_core::BackendFloat::scan_grads_device`]). Default is `false`
+    /// (ExactF32 host-order f64 fold via `lend_host`).
+    pub fn with_device_scan(mut self, enabled: bool) -> Self {
+        self.set_device_scan(enabled);
+        self
+    }
+
+    /// Toggle opt-in device-side gradient scanning. Clears any cached scan
+    /// when the mode changes.
+    pub fn set_device_scan(&mut self, enabled: bool) {
+        if self.device_scan != enabled {
+            self.device_scan = enabled;
+            self.scans = None;
+        }
+    }
+
+    /// Whether opt-in device-side gradient scanning is enabled.
+    pub fn device_scan(&self) -> bool {
+        self.device_scan
     }
 
     pub fn entries(&self) -> &[BankEntry] {
@@ -494,22 +521,60 @@ impl AdapterBank {
                     stored.push(t);
                 }
             }
-            let (fold, _) = ojas_core::lend_at(
-                backend,
-                &stored,
-                ScanFold {
-                    running: norm.then_some(0.0f64),
-                    scans: Vec::new(),
-                },
-            )
-            .map_err(|(index, source)| {
-                let entry = stored_entries.get(index).copied().unwrap_or(0);
-                BankError::Core {
-                    entry,
-                    name: self.entries[entry].name.clone(),
-                    source,
+            let scanned: Vec<GradScan> = if self.device_scan {
+                let summaries = backend.scan_grads_device(&stored, norm).map_err(|source| {
+                    let entry = stored_entries.first().copied().unwrap_or(0);
+                    BankError::Core {
+                        entry,
+                        name: self.entries[entry].name.clone(),
+                        source,
+                    }
+                })?;
+                if summaries.len() != stored.len() {
+                    let entry = stored_entries.get(summaries.len()).copied().unwrap_or(0);
+                    return Err(BankError::Core {
+                        entry,
+                        name: self.entries[entry].name.clone(),
+                        source: OjasError::Backend {
+                            id: backend.id(),
+                            detail: format!(
+                                "scan_grads_device returned {} summaries for {} gradients",
+                                summaries.len(),
+                                stored.len()
+                            ),
+                        },
+                    });
                 }
-            })?;
+                let mut running = norm.then_some(0.0f64);
+                let mut acc_scans = Vec::with_capacity(summaries.len());
+                for s in summaries {
+                    running = running.map(|acc| acc + s.sq_norm);
+                    acc_scans.push(GradScan {
+                        running_sq: running,
+                        max_abs: s.max_abs,
+                        non_finite: s.non_finite,
+                    });
+                }
+                acc_scans
+            } else {
+                let (fold, _) = ojas_core::lend_at(
+                    backend,
+                    &stored,
+                    ScanFold {
+                        running: norm.then_some(0.0f64),
+                        scans: Vec::new(),
+                    },
+                )
+                .map_err(|(index, source)| {
+                    let entry = stored_entries.get(index).copied().unwrap_or(0);
+                    BankError::Core {
+                        entry,
+                        name: self.entries[entry].name.clone(),
+                        source,
+                    }
+                })?;
+                fold.scans
+            };
             if let Some(entry) = empty {
                 return Err(BankError::Unfilled {
                     entry,
@@ -518,7 +583,7 @@ impl AdapterBank {
             }
             // Markers between the stored gradients carry the running sum
             // through unchanged, as reading zeros would.
-            let mut lent = fold.scans.into_iter();
+            let mut lent = scanned.into_iter();
             let mut out = Vec::with_capacity(self.slots.len());
             let mut running = norm.then_some(0.0f64);
             for slot in &self.slots {

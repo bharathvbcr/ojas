@@ -1189,6 +1189,28 @@ pub trait BackendCore {
         }
     }
 }
+/// Per-tensor summary produced by [`BackendFloat::scan_grads_device`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DeviceGradSummary {
+    /// Squared L2 norm of this tensor (f64), or `0.0` when `compute_norm` is
+    /// false. Meaningless when `non_finite` is true.
+    pub sq_norm: f64,
+    /// Largest `|x|` among the tensor's elements. Meaningless when `non_finite`
+    /// is true.
+    pub max_abs: f32,
+    /// `true` if any element is NaN or infinite.
+    pub non_finite: bool,
+}
+
+/// One parameter entry for [`BackendFloat::adamw_step_batch`].
+pub struct AdamWBatchEntry<'a> {
+    pub param: &'a mut Tensor,
+    pub grad: &'a Tensor,
+    pub moment1: &'a mut Tensor,
+    pub moment2: &'a mut Tensor,
+    pub config: AdamWConfig,
+}
+
 /// Activations, elementwise ops, reductions, and gradient utilities.
 ///
 /// Extends [`BackendModule`] so the [`Self::scale_grad`] default can
@@ -1663,6 +1685,115 @@ pub trait BackendFloat: BackendModule {
         let scalar = place_host(self, Tensor::from_f32(&[scale], &[1], self.budget())?)?;
         let full = broadcast_scalar(self, &scalar, grad.shape())?;
         *grad = self.mul_forward(grad, &full)?;
+        Ok(())
+    }
+
+    /// Scan `tensors` (each a contiguous `F32` tensor) and return per-tensor
+    /// squared norm (when `compute_norm` is true), largest magnitude, and
+    /// non-finite flag.
+    ///
+    /// The default implementation folds each tensor on the host through
+    /// [`crate::lend`] (`lend_host`) in row-major f64 order, so CPU and Metal
+    /// backends work unchanged. A GPU backend may override this to reduce on
+    /// device and download only the compact summary buffer.
+    fn scan_grads_device(
+        &self,
+        tensors: &[&Tensor],
+        compute_norm: bool,
+    ) -> Result<Vec<DeviceGradSummary>, OjasError> {
+        const OP: &str = "scan_grads_device";
+        const NON_FINITE_BITS: u32 = 0x7f80_0000;
+        for t in tensors {
+            if t.dtype() != DType::F32 {
+                return Err(OjasError::Dtype {
+                    op: OP,
+                    expected: DType::F32,
+                    got: t.dtype(),
+                });
+            }
+            if !t.is_contiguous()? {
+                return Err(OjasError::Shape {
+                    op: OP,
+                    detail: "view is not contiguous".to_string(),
+                });
+            }
+        }
+        struct DefaultGradScanFold {
+            compute_norm: bool,
+            summaries: Vec<DeviceGradSummary>,
+        }
+        impl HostFold for DefaultGradScanFold {
+            fn fold(&mut self, _: usize, window: crate::HostSlice<'_>) -> Result<(), OjasError> {
+                let crate::HostSlice::F32(values) = window else {
+                    return Err(OjasError::Dtype {
+                        op: OP,
+                        expected: DType::F32,
+                        got: window.dtype(),
+                    });
+                };
+                let mut max_bits = 0u32;
+                let sq_norm = if self.compute_norm {
+                    let mut acc = 0.0f64;
+                    for &x in values {
+                        let w = f64::from(x);
+                        acc += w * w;
+                        max_bits = max_bits.max(x.to_bits() & 0x7fff_ffff);
+                    }
+                    acc
+                } else {
+                    for &x in values {
+                        max_bits = max_bits.max(x.to_bits() & 0x7fff_ffff);
+                    }
+                    0.0
+                };
+                self.summaries.push(DeviceGradSummary {
+                    sq_norm,
+                    max_abs: f32::from_bits(max_bits),
+                    non_finite: max_bits >= NON_FINITE_BITS,
+                });
+                Ok(())
+            }
+        }
+        let (fold, _) = crate::lend(
+            self,
+            tensors,
+            DefaultGradScanFold {
+                compute_norm,
+                summaries: Vec::with_capacity(tensors.len()),
+            },
+        )?;
+        Ok(fold.summaries)
+    }
+
+    /// Batched AdamW over `entries` at `step` (the count before this update),
+    /// multiplying each gradient by `grad_scale` on read without mutating the
+    /// gradient tensors.
+    ///
+    /// The default implementation validates `grad_scale` and loops
+    /// [`crate::BackendModule::adamw_step`] over `entries` (scaling each
+    /// gradient via [`Self::scale_forward`] when `grad_scale != 1.0`). A GPU
+    /// backend may override this with a single multi-tensor in-place kernel,
+    /// preserving all-or-nothing refusal of frozen or shared tensors before
+    /// writing any entry.
+    fn adamw_step_batch(
+        &self,
+        entries: &mut [AdamWBatchEntry<'_>],
+        step: u64,
+        grad_scale: f32,
+    ) -> Result<(), OjasError> {
+        if !grad_scale.is_finite() {
+            return Err(OjasError::NonFinite {
+                op: "adamw_step_batch",
+            });
+        }
+        for e in entries.iter_mut() {
+            if grad_scale == 1.0 {
+                self.adamw_step(e.param, e.grad, e.moment1, e.moment2, step, e.config)?;
+            } else {
+                let scaled = self.scale_forward(e.grad, grad_scale)?;
+                self.adamw_step(e.param, &scaled, e.moment1, e.moment2, step, e.config)?;
+            }
+        }
         Ok(())
     }
 }
@@ -3065,6 +3196,8 @@ macro_rules! with_backend_methods {
             op fn sync(&self) -> Result<(), $crate::OjasError>;
             op fn accumulate_grad(&self, acc: &mut $crate::Tensor, grad: &$crate::Tensor) -> Result<(), $crate::OjasError>;
             op fn scale_grad(&self, grad: &mut $crate::Tensor, scale: f32) -> Result<(), $crate::OjasError>;
+            op fn scan_grads_device(&self, tensors: &[&$crate::Tensor], compute_norm: bool) -> Result<Vec<$crate::DeviceGradSummary>, $crate::OjasError>;
+            op fn adamw_step_batch(&self, entries: &mut [$crate::AdamWBatchEntry<'_>], step: u64, grad_scale: f32) -> Result<(), $crate::OjasError>;
             op fn linear_cross_entropy_mean(&self, input: &$crate::Tensor, weight: &$crate::Tensor, targets: &$crate::Tensor, ignore_index: Option<u32>, chunk: $crate::CeChunk, grads: $crate::CeGrads) -> Result<$crate::LinearCe, $crate::OjasError>;
             op fn cached_attention_forward(&self, q: &$crate::Tensor, k_cache: &$crate::Tensor, v_cache: &$crate::Tensor, kv_len: usize, window: Option<usize>) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn kv_cache_write(&self, cache: &mut $crate::Tensor, src: &$crate::Tensor, at: usize) -> Result<(), $crate::OjasError>;
@@ -3172,6 +3305,8 @@ macro_rules! emit_in_group {
     (float, clip_grad_norm, $($then:tt)*) => { $($then)* };
     (float, accumulate_grad, $($then:tt)*) => { $($then)* };
     (float, scale_grad, $($then:tt)*) => { $($then)* };
+    (float, scan_grads_device, $($then:tt)*) => { $($then)* };
+    (float, adamw_step_batch, $($then:tt)*) => { $($then)* };
     (int, argmax_rows, $($then:tt)*) => { $($then)* };
     (int, topk_rows, $($then:tt)*) => { $($then)* };
     (module, embedding_forward, $($then:tt)*) => { $($then)* };
@@ -4269,6 +4404,18 @@ pub(crate) mod tests {
             op(backend.sync()),
             op(backend.accumulate_grad(&mut m, &t)),
             op(backend.scale_grad(&mut m, 0.5)),
+            op(backend.scan_grads_device(&[&t], true)),
+            op(backend.adamw_step_batch(
+                &mut [AdamWBatchEntry {
+                    param: &mut m,
+                    grad: &t,
+                    moment1: &mut m2,
+                    moment2: &mut m3,
+                    config: adamw,
+                }],
+                0,
+                1.0,
+            )),
             op(backend.linear_cross_entropy_mean(&t, &t, &t, None, chunk, CeGrads::BOTH)),
             op(backend.cached_attention_forward(&t, &t, &t, 1, None)),
             op(backend.kv_cache_write(&mut m, &t, 0)),
@@ -4387,6 +4534,8 @@ pub(crate) mod tests {
             "sync",
             "accumulate_grad",
             "scale_grad",
+            "scan_grads_device",
+            "adamw_step_batch",
             "linear_cross_entropy_mean",
             "cached_attention_forward",
             "kv_cache_write",
@@ -4497,6 +4646,8 @@ pub(crate) mod tests {
                     "clip_grad_norm",
                     "accumulate_grad",
                     "scale_grad",
+                    "scan_grads_device",
+                    "adamw_step_batch",
                 ],
             ),
             ("BackendInt", &["argmax_rows", "topk_rows"]),

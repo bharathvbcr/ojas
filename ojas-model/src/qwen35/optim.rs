@@ -59,7 +59,8 @@
 use std::fmt;
 
 use ojas_core::{
-    adamw_step_dims, check_adamw, AdamWConfig, Backend, Budget, DType, OjasError, Tensor,
+    adamw_step_dims, check_adamw, AdamWBatchEntry, AdamWConfig, Backend, Budget, DType, OjasError,
+    Tensor,
 };
 
 /// The largest f32 whose square is a finite f32 (`2^64 - 2^40`, just under
@@ -217,23 +218,48 @@ pub fn check_all<B: Backend + ?Sized>(
     Ok(())
 }
 
-/// Pass 2 alone: step every entry in order, then synchronise. Call it only on
-/// a batch [`check_all`] accepted.
+/// Pass 2 alone: step every entry through [`ojas_core::BackendFloat::adamw_step_batch`],
+/// then synchronise. Call it only on a batch [`check_all`] accepted.
 pub fn apply_all<B: Backend + ?Sized>(
     backend: &B,
     entries: &mut [AdamWEntry<'_>],
     step: u64,
 ) -> Result<(), OptimError> {
-    for (i, e) in entries.iter_mut().enumerate() {
-        backend
-            .adamw_step(e.param, e.grad, e.moment1, e.moment2, step, e.config)
-            .map_err(|source| OptimError::Applied {
-                entry: i,
-                name: e.name.to_string(),
-                applied: i,
-                source,
-            })?;
+    apply_all_scaled(backend, entries, step, 1.0)
+}
+
+/// Pass 2 alone with a fused `grad_scale`: step every entry through
+/// [`ojas_core::BackendFloat::adamw_step_batch`] (multiplying each gradient by
+/// `grad_scale` on read without mutating it), then synchronise. Call it only on
+/// a batch [`check_all`] accepted at the same `grad_scale`.
+pub fn apply_all_scaled<B: Backend + ?Sized>(
+    backend: &B,
+    entries: &mut [AdamWEntry<'_>],
+    step: u64,
+    grad_scale: f32,
+) -> Result<(), OptimError> {
+    if entries.is_empty() {
+        return backend.sync().map_err(OptimError::SyncAfterApply);
     }
+    let first_name = entries[0].name.to_string();
+    let mut batch: Vec<AdamWBatchEntry<'_>> = entries
+        .iter_mut()
+        .map(|e| AdamWBatchEntry {
+            param: e.param,
+            grad: e.grad,
+            moment1: e.moment1,
+            moment2: e.moment2,
+            config: e.config,
+        })
+        .collect();
+    backend
+        .adamw_step_batch(&mut batch, step, grad_scale)
+        .map_err(|source| OptimError::Applied {
+            entry: 0,
+            name: first_name,
+            applied: 0,
+            source,
+        })?;
     backend.sync().map_err(OptimError::SyncAfterApply)
 }
 

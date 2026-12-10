@@ -247,6 +247,49 @@ fn no_entries_is_a_no_op() {
 }
 
 #[test]
+fn apply_all_scaled_matches_scale_grad_then_adamw_bit_for_bit_without_mutating_grads() {
+    use ojas_core::BackendFloat;
+    use ojas_model::qwen35::optim::apply_all_scaled;
+    let (backend, b) = (cpu(), budget());
+    let mut s_batch = states(&b);
+    let mut s_ref = states(&b);
+    let g_batch = grads(&b, 17);
+    let g_before: Vec<Vec<u32>> = g_batch
+        .iter()
+        .map(|t| {
+            t.to_f32_vec()
+                .unwrap()
+                .into_iter()
+                .map(f32::to_bits)
+                .collect()
+        })
+        .collect();
+    let mut g_ref = grads(&b, 17);
+    let scale = 0.375f32;
+    for g in &mut g_ref {
+        backend.scale_grad(g, scale).unwrap();
+    }
+    apply_all_scaled(&backend, &mut entries(&mut s_batch, &g_batch), 3, scale).unwrap();
+    for e in entries(&mut s_ref, &g_ref) {
+        backend
+            .adamw_step(e.param, e.grad, e.moment1, e.moment2, 3, e.config)
+            .unwrap();
+    }
+    assert_eq!(snapshot(&s_batch), snapshot(&s_ref));
+    let g_after: Vec<Vec<u32>> = g_batch
+        .iter()
+        .map(|t| {
+            t.to_f32_vec()
+                .unwrap()
+                .into_iter()
+                .map(f32::to_bits)
+                .collect()
+        })
+        .collect();
+    assert_eq!(g_before, g_after, "grad_scale must not mutate gradients");
+}
+
+#[test]
 fn per_tensor_stepping_alone_is_not_all_or_nothing() {
     // The behaviour the wrapper exists to prevent: Backend::adamw_step on
     // each tensor in turn moves tensors 0 and 1 before tensor 2 refuses.

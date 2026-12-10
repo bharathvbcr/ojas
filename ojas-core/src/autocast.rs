@@ -1140,6 +1140,31 @@ impl<B: Backend> BackendFloat for Autocast<B> {
         self.wrote(grad);
         Ok(())
     }
+
+    fn scan_grads_device(
+        &self,
+        tensors: &[&Tensor],
+        compute_norm: bool,
+    ) -> Result<Vec<crate::DeviceGradSummary>, OjasError> {
+        self.pass()?;
+        self.inner.scan_grads_device(tensors, compute_norm)
+    }
+
+    fn adamw_step_batch(
+        &self,
+        entries: &mut [crate::AdamWBatchEntry<'_>],
+        step: u64,
+        grad_scale: f32,
+    ) -> Result<(), OjasError> {
+        self.pass()?;
+        self.inner.adamw_step_batch(entries, step, grad_scale)?;
+        for e in entries.iter() {
+            self.wrote(e.param);
+            self.wrote(e.moment1);
+            self.wrote(e.moment2);
+        }
+        Ok(())
+    }
 }
 
 impl<B: Backend> BackendInt for Autocast<B> {

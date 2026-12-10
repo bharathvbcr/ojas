@@ -9,10 +9,10 @@
 use std::sync::Mutex;
 
 use ojas_core::{
-    with_backend_methods, AdamWConfig, AffineSpec, AttentionOpts, AutocastMode, Backend,
-    BackendCore, BackendFloat, BackendId, BackendInt, BackendModule, Budget, CeChunk, CeGrads,
-    Conv2dParams, ConvTranspose2dParams, DType, GdnInputs, MuonNs5Config, Numerics, OjasError,
-    OptimizerKind, Tensor,
+    with_backend_methods, AdamWBatchEntry, AdamWConfig, AffineSpec, AttentionOpts, AutocastMode,
+    Backend, BackendCore, BackendFloat, BackendId, BackendInt, BackendModule, Budget, CeChunk,
+    CeGrads, Conv2dParams, ConvTranspose2dParams, DType, GdnInputs, MuonNs5Config, Numerics,
+    OjasError, OptimizerKind, Tensor,
 };
 
 /// A fold that keeps nothing: the call table only asks where `lend_host` went.
@@ -304,6 +304,20 @@ pub fn call<B: Backend + ?Sized>(b: &B, name: &str) -> Option<Result<(), OjasErr
         "sync" => b.sync().map(|_| ()),
         "accumulate_grad" => b.accumulate_grad(&mut m, &t).map(|_| ()),
         "scale_grad" => b.scale_grad(&mut m, 1.0).map(|_| ()),
+        "scan_grads_device" => b.scan_grads_device(&[&t], true).map(|_| ()),
+        "adamw_step_batch" => b
+            .adamw_step_batch(
+                &mut [AdamWBatchEntry {
+                    param: &mut m,
+                    grad: &t,
+                    moment1: &mut m2,
+                    moment2: &mut m3,
+                    config: AdamWConfig::nanolab(1e-3, 0.0),
+                }],
+                1,
+                1.0,
+            )
+            .map(|_| ()),
         "linear_cross_entropy_mean" => b
             .linear_cross_entropy_mean(
                 &t,

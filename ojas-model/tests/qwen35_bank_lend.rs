@@ -158,6 +158,48 @@ fn on_cpu_the_scan_is_the_per_entry_reference_bit_for_bit() {
 }
 
 #[test]
+fn device_scan_defaults_off_and_opt_in_matches_host_fold_on_cpu() {
+    let backend = cpu();
+    for (case, grads) in cases().iter().enumerate() {
+        for norm in [false, true] {
+            let mut bank = bank_of(&backend, grads);
+            assert!(!bank.device_scan());
+            let host_got = summary(bank.scan(&backend, norm).unwrap());
+            bank.set_device_scan(true);
+            assert!(bank.device_scan());
+            let dev_got = summary(bank.scan(&backend, norm).unwrap());
+            assert_eq!(dev_got.len(), host_got.len(), "case {case}, norm {norm}");
+            for (i, (d, h)) in dev_got.iter().zip(&host_got).enumerate() {
+                assert_eq!(d.1, h.1, "case {case}, norm {norm}, entry {i} max_abs");
+                assert_eq!(d.2, h.2, "case {case}, norm {norm}, entry {i} non_finite");
+                if !h.2 {
+                    match (d.0, h.0) {
+                        (Some(ds), Some(hs)) => {
+                            let (dv, hv) = (f64::from_bits(ds), f64::from_bits(hs));
+                            if hv.is_finite() {
+                                let tol = hv.abs() * 1e-12 + 1e-12;
+                                assert!(
+                                    (dv - hv).abs() <= tol,
+                                    "case {case}, norm {norm}, entry {i} sq_norm {dv} vs {hv}"
+                                );
+                            } else {
+                                assert_eq!(
+                                    (dv.is_nan(), dv.is_infinite()),
+                                    (hv.is_nan(), hv.is_infinite()),
+                                    "case {case}, norm {norm}, entry {i} sq_norm {dv} vs {hv}"
+                                );
+                            }
+                        }
+                        (None, None) => {}
+                        other => panic!("case {case}, norm {norm}, entry {i} mismatch {other:?}"),
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn on_cpu_the_scan_lends_in_place_and_reads_back_nothing() {
     let backend = cpu();
     let grads = &cases()[0];
