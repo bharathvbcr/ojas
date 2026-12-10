@@ -63,6 +63,21 @@
 //! at least [`FAST_WHOLE_CALL_MACS`]. On macOS each of those is one Accelerate call
 //! whatever the pool size, so there the same bits rest on Accelerate
 //! repeating itself, which Apple does not document.
+//!
+//! # Example
+//!
+//! ```
+//! use ojas_core::{BackendModule, Budget, Numerics, Tensor};
+//! use ojas_cpu::CpuBackend;
+//!
+//! let cpu = CpuBackend::new(Budget::new(1 << 20)).with_numerics(Numerics::Exact);
+//! let x = Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], &[2, 3], cpu.budget())?;
+//! let w = Tensor::from_f32(&[1.0, 0.0, 0.0, 0.0, 1.0, 0.0], &[2, 3], cpu.budget())?;
+//! let y = cpu.linear_forward(&x, &w)?;
+//! assert_eq!(y.shape(), &[2, 2]);
+//! assert_eq!(y.to_f32_vec()?, vec![1.0, 2.0, 4.0, 5.0]);
+//! # Ok::<(), ojas_core::OjasError>(())
+//! ```
 
 #![forbid(unsafe_code)]
 

@@ -5,6 +5,19 @@
 //! depends only on the standard library.
 //!
 //! [`Backend`]: backend::Backend
+//!
+//! # Example
+//!
+//! ```
+//! use ojas_core::{Budget, Tensor};
+//!
+//! let budget = Budget::new(1 << 20);
+//! let t = Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0], &[2, 2], &budget)?;
+//! assert_eq!(t.shape(), &[2, 2]);
+//! assert_eq!(t.to_f32_vec()?, vec![1.0, 2.0, 3.0, 4.0]);
+//! assert!(budget.live_bytes()? >= 16);
+//! # Ok::<(), ojas_core::OjasError>(())
+//! ```
 
 #![forbid(unsafe_code)]
 
