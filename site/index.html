@@ -819,7 +819,7 @@
         <h2 class="text-3xl sm:text-4xl font-extrabold tracking-tight mt-2 text-white">ojas next to the mainstream frameworks</h2>
         <p class="text-slate-400 text-sm sm:text-base mt-3 leading-relaxed">The mainstream frameworks can be configured toward most of these. In ojas they are the default and cannot be turned off. Nothing here is a benchmark of model quality.</p>
       </div>
-      <div class="overflow-x-auto glass-card rounded-2xl">
+      <div class="overflow-x-auto glass-card rounded-2xl" tabindex="0" role="region" aria-label="Comparison of ojas with PyTorch and TensorFlow">
         <table class="w-full text-left text-sm min-w-[640px]">
           <caption class="sr-only">How ojas differs from PyTorch and TensorFlow on determinism, device fallback, memory, language boundary, and overflow checks</caption>
           <thead class="text-xs font-mono uppercase tracking-wider text-slate-400">
@@ -929,7 +929,7 @@
         <figcaption class="mt-2 text-xs text-slate-500">Each bar is ojas time divided by PyTorch time on 2026-10-02. Above 1 means ojas is slower. The table under the chart is that day's set. The 2026-10-04 re-pair is the next table. Decode linear backward and gate forward are at most 1 on both rounds there; the other gaps stay open.</figcaption>
       </figure>
 
-      <div class="overflow-x-auto glass-card rounded-2xl">
+      <div class="overflow-x-auto glass-card rounded-2xl" tabindex="0" role="region" aria-label="Ops where ojas is slower than PyTorch CPU on 2026-10-02">
         <table class="w-full text-left text-sm min-w-[640px]">
           <caption class="sr-only">Ops where ojas is slower than PyTorch CPU on 2026-10-02</caption>
           <thead class="text-xs font-mono uppercase tracking-wider text-slate-400"><tr class="border-b border-white/10"><th scope="col" class="px-4 py-3 font-medium">Case</th><th scope="col" class="px-4 py-3 font-medium">ojas ms</th><th scope="col" class="px-4 py-3 font-medium">torch ms</th><th scope="col" class="px-4 py-3 font-medium">ojas / torch</th></tr></thead>
@@ -950,7 +950,7 @@
       <p class="mt-3 mb-8 text-xs text-slate-500 leading-relaxed max-w-4xl">A later partial re-run after splitting mul and add across threads and scanning outputs on the thread that wrote them (load 6.5&ndash;7.0, 3 rounds) read mul forward / backward 2.5 / 1.7&times;, add forward 2.5&times; and add backward 12.1&times;. Add backward copies the gradient into two new tensors, where torch passes it through. Torch&rsquo;s own timings moved as much as ojas&rsquo;s between runs, so ratios within about 15% of each other are not changes. The 2026-10-02 cells above are that recording. The current pairs are the next table.</p>
       <h3 class="text-white font-semibold mb-3">Re-paired 2026-10-04. The scorecard is not complete</h3>
       <p class="text-xs text-slate-500 mb-4 leading-relaxed max-w-4xl">Apple Silicon, 6 threads, release. Each pair is one interleaved <span class="font-mono">cpu_vs_torch.sh</span> round (ojas / torch). A gap closes only when that ratio is at most 1. One round at or under 1 leaves the gap open when torch time swings. In-process timers are not in this table. Embedding ran at load 17&ndash;20. Permute, on the caller-640 / worker-384 kernel that runs, is 0.0503 / 0.0612 (0.82) at 1-minute load 5.50&ndash;5.85 and 0.0503 / 0.0448 (1.12) at 1-minute load 5.78&ndash;6.36. Ojas medians were 0.0526 and 0.0534 ms, neither above 1.5&times; its minimum. Parity on <span class="font-mono">y</span> was ok on both. The second round is above 1, so the line stays open.</p>
-      <div class="overflow-x-auto glass-card rounded-2xl mb-8">
+      <div class="overflow-x-auto glass-card rounded-2xl mb-8" tabindex="0" role="region" aria-label="2026-10-04 interleaved CPU pairs scorecard">
         <table class="w-full text-left text-sm min-w-[720px]">
           <caption class="sr-only">2026-10-04 interleaved CPU pairs. Decode linear backward, mul backward, and gate forward are at most 1 on both rounds. The other gaps stay open, so the scorecard is not complete.</caption>
           <thead class="text-xs font-mono uppercase tracking-wider text-slate-400"><tr class="border-b border-white/10"><th scope="col" class="px-4 py-3 font-medium">Case</th><th scope="col" class="px-4 py-3 font-medium">ojas ms</th><th scope="col" class="px-4 py-3 font-medium">torch ms</th><th scope="col" class="px-4 py-3 font-medium">ojas / torch</th><th scope="col" class="px-4 py-3 font-medium">Reading</th></tr></thead>
@@ -979,7 +979,7 @@
       </div>
       <p class="mt-3 mb-8 text-xs text-slate-500 leading-relaxed max-w-4xl">SiLU forward, two invocations of <span class="font-mono">cpu_vs_torch.sh 1 silu</span>, is 0.3650 / 0.3251 (1.12) at 1-minute load 5.40&ndash;5.74 and 0.3675 / 0.4059 (0.91) at 1-minute load 6.76&ndash;6.94. Ojas medians were 0.3905 and 0.4010 ms, neither above 1.5&times; its minimum. Parity on <span class="font-mono">y</span> was ok on both. The first round is above 1, so the gap stays open. The earlier pairs stay above: 0.365 / 0.293 (1.25) and, after the s11 re-run, 0.310 / 0.250 (1.24). Decode linear backward (<span class="font-mono">linear_dec_qkvo</span>, <span class="font-mono">linear_dec_up</span>, <span class="font-mono">linear_dec_down</span>), two invocations at load average 7.29&ndash;7.79, is 0.0500 / 0.1342 / 0.1388 against 0.0610 / 0.1694 / 0.1803 (0.82 / 0.79 / 0.77) and 0.0512 / 0.1380 / 0.1467 against 0.0594 / 0.1682 / 0.1806 (0.86 / 0.82 / 0.81). Every ratio on both rounds is at most 1. Parity on <span class="font-mono">gx</span> and <span class="font-mono">gw</span> was ok for all three shapes on both invocations. The 2026-10-02 row above stays the record of that day (1.4 / 1.5 / 1.5). This line does not complete the scorecard. AdamW <span class="font-mono">adamw_50304x768</span>, two invocations of <span class="font-mono">cpu_vs_torch.sh 1 adamw_50304x768</span>, is 15.2515 / 13.4804 (1.13) at 1-minute load 5.86&ndash;6.03 and 11.0512 / 11.9570 (0.92) at 1-minute load 5.56&ndash;6.24 against torch fused. Ojas medians were 19.8658 and 16.5200 ms, neither above 1.5&times; its minimum. Parity on <span class="font-mono">delta</span>, <span class="font-mono">m1</span>, and <span class="font-mono">m2</span> was ok on both. The first fused round is above 1, so the gap stays open. The same rounds against torch default are 15.2515 / 24.6588 (0.62) and 11.0512 / 17.1310 (0.65). The 2026-10-02 fused row above stays that day's record (2.8 / 2.2 / 2.4). The check still finishes before any store. The fast gate sign/&minus;abs path is one NEON pass with the logit finite test in that pass. Muon <span class="font-mono">A@A</span> and <span class="font-mono">B@X</span> use six row bands except on tall 2048&times;768, where each of those products is one cblas call; <span class="font-mono">X@Xᵀ</span> uses two bands when <span class="font-mono">k &lt; 2m</span>. The nanolab permute path is a width-2 copy, tile 32. Each 64-float head is one 8×8 block: <span class="font-mono">ldnp</span>, two <span class="font-mono">trn1</span>/<span class="font-mono">trn2</span> passes, <span class="font-mono">stnp</span>. Embedding forward reserves a 768-wide output without zero-fill and stores each row with <span class="font-mono">stnp</span>.</p>
       <h3 class="text-white font-semibold mb-3">Where ojas is ahead or level</h3>
-      <div class="overflow-x-auto glass-card rounded-2xl">
+      <div class="overflow-x-auto glass-card rounded-2xl" tabindex="0" role="region" aria-label="Ops where ojas is faster than or level with PyTorch CPU on 2026-10-02">
         <table class="w-full text-left text-sm min-w-[560px]">
           <caption class="sr-only">Ops where ojas is faster than or level with PyTorch CPU on 2026-10-02</caption>
           <thead class="text-xs font-mono uppercase tracking-wider text-slate-400"><tr class="border-b border-white/10"><th scope="col" class="px-4 py-3 font-medium">Case</th><th scope="col" class="px-4 py-3 font-medium">ojas / torch</th><th scope="col" class="px-4 py-3 font-medium">Note</th></tr></thead>
@@ -996,7 +996,7 @@
       </div>
       <p class="mt-3 mb-8 text-xs text-slate-500 leading-relaxed max-w-4xl">The block result is a tie with one SDPA setting and a win against the other, on one machine. It is not a general claim about PyTorch, and no headline speedup is made.</p>
       <h3 class="text-white font-semibold mb-3">What the fixes were worth</h3>
-      <div class="overflow-x-auto glass-card rounded-2xl">
+      <div class="overflow-x-auto glass-card rounded-2xl" tabindex="0" role="region" aria-label="What moved on 2026-10-01 and 2026-10-02">
         <table class="w-full text-left text-sm min-w-[640px]">
           <caption class="sr-only">What moved on 2026-10-01 and 2026-10-02</caption>
           <thead class="text-xs font-mono uppercase tracking-wider text-slate-400"><tr class="border-b border-white/10"><th scope="col" class="px-4 py-3 font-medium">Change</th><th scope="col" class="px-4 py-3 font-medium">Before</th><th scope="col" class="px-4 py-3 font-medium">After</th><th scope="col" class="px-4 py-3 font-medium">Evidence</th></tr></thead>
@@ -1154,7 +1154,7 @@ cd go &amp;&amp; PKG_CONFIG_PATH="$PWD" go test -a -tags gusset_pkgconfig -count
                 </div>
                 <button type="button" id="copyCode" class="px-3 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-mono text-slate-300 hover:text-white transition">Copy code</button>
               </div>
-              <div class="rounded-2xl bg-black/80 border border-white/10 p-5 overflow-x-auto">
+              <div class="rounded-2xl bg-black/80 border border-white/10 p-5 overflow-x-auto" tabindex="0" role="region" aria-label="Language code example">
                 <pre id="codeDisplay" class="font-mono text-xs text-slate-200 leading-relaxed whitespace-pre"></pre>
               </div>
               <div id="codeOutputWrap" class="mt-3 rounded-xl bg-black/60 border border-white/10 p-3">
@@ -1213,7 +1213,7 @@ cd go &amp;&amp; PKG_CONFIG_PATH="$PWD" go test -a -tags gusset_pkgconfig -count
                 </div>
                 <p class="text-xs text-slate-400 mt-3">The trait's default <span class="font-mono">upload</span> and <span class="font-mono">permute</span> return <span class="font-mono">Unsupported</span>, so a backend that has not implemented them refuses the call instead of computing on the host.</p>
               </div>
-              <div class="glass-card rounded-2xl p-5 overflow-x-auto">
+              <div class="glass-card rounded-2xl p-5 overflow-x-auto" tabindex="0" role="region" aria-label="OjasError variants">
                 <h4 class="text-white font-semibold mb-3">Errors: <span class="font-mono text-brand-300">OjasError</span></h4>
                 <table class="w-full text-left text-xs min-w-[520px]">
                   <thead class="text-slate-500 font-mono uppercase text-[10px]">
@@ -1321,7 +1321,7 @@ cd go &amp;&amp; PKG_CONFIG_PATH="$PWD" go test -a -tags gusset_pkgconfig -count
             <h2 class="text-3xl sm:text-4xl font-extrabold tracking-tight text-white mb-2">Go API reference</h2>
             <p class="text-sm text-slate-400 mb-4">Package <span class="font-mono text-brand-300">github.com/bharathvbcr/ojas/go</span>. Every call takes a <span class="font-mono">context.Context</span>, and a nil context is an error. Calls run in-process on gusset's worker pool.</p>
             <p class="text-sm text-slate-300 leading-relaxed mb-6">A model id names a nanolab GPT held on one device by the Rust engine. Go sends paths, token ids and options; weights never cross the boundary. The usual order is <span class="font-mono text-brand-300">SetModelRoot</span>, <span class="font-mono text-brand-300">LoadModel</span> (or <span class="font-mono text-brand-300">NewModel</span>), <span class="font-mono text-brand-300">OpenTrainer</span>, a loop of <span class="font-mono text-brand-300">TrainStep</span>, <span class="font-mono text-brand-300">SaveCheckpoint</span>, and <span class="font-mono text-brand-300">GenerateIDs</span>. Every path is relative to the model root. The worker pool defaults to 1; <span class="font-mono">SetPoolSize</span> changes it before the first call.</p>
-            <div class="glass-card rounded-2xl p-5 overflow-x-auto mb-5">
+            <div class="glass-card rounded-2xl p-5 overflow-x-auto mb-5" tabindex="0" role="region" aria-label="Go API reference functions">
               <table class="w-full text-left text-xs min-w-[640px]">
                 <thead class="text-slate-500 font-mono uppercase text-[10px]">
                   <tr><th class="py-2 pr-4">Function</th><th class="py-2">Behavior</th></tr>

@@ -153,7 +153,7 @@
 </aside>
 <hr>
 <h2 id="architecture--simd-dispatch">Architecture &amp; SIMD Dispatch <a class="anchor" href="#architecture--simd-dispatch" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" tabindex="0" role="region" aria-label="Diagram"><pre class="mermaid">flowchart TD
     subgraph Caller[&#34;ojas-cpu / High-Level Kernels&#34;]
         Req[&#34;Matrix Multiplication Request\nC[m, n] = A[m, k] @ B[k, n]&#34;]
     end
@@ -192,7 +192,7 @@
 <h2 id="determinism-contract-sgemm-tile-sgemm-tile-with">Determinism Contract (<code>sgemm_tile</code>, <code>sgemm_tile_with</code>) <a class="anchor" href="#determinism-contract-sgemm-tile-sgemm-tile-with" aria-label="Link to this section">#</a></h2>
 <p>Each output element in <code>sgemm_tile</code> evaluates an uninterrupted fused multiply-add (FMA) chain in strictly ascending inner-product index $p$:</p>
 <p>$$\text{acc} = \begin{cases} C[i, j] &amp; \text{if accumulate} \\ +0.0 &amp; \text{otherwise} \end{cases}$$ $$\text{for } p = 0 \dots k-1: \quad \text{acc} = \text{fma}(A[i, p], B[p, j], \text{acc})$$ $$C[i, j] = \text{acc}$$</p>
-<figure class="diagram"><pre class="mermaid">sequenceDiagram
+<figure class="diagram" tabindex="0" role="region" aria-label="Diagram"><pre class="mermaid">sequenceDiagram
     autonumber
     participant A as Row A[i, :]
     participant B as Col B[:, j]

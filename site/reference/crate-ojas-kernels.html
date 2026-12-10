@@ -154,7 +154,7 @@
 </aside>
 <hr>
 <h2 id="architectural-role">Architectural Role <a class="anchor" href="#architectural-role" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" tabindex="0" role="region" aria-label="Diagram"><pre class="mermaid">flowchart TD
     subgraph Consumers[&#34;Crates that depend on it (Cargo.toml)&#34;]
         WGPU[&#34;ojas-wgpu (WgpuBackend)&#34;]
         Rng2[&#34;ojas-autograd, ojas-infer, ojas-data, ojas-model (SplitMix64)&#34;]
@@ -177,7 +177,7 @@
 <hr>
 <h2 id="geometry--workgroup-tiling">Geometry &amp; Workgroup Tiling <a class="anchor" href="#geometry--workgroup-tiling" aria-label="Link to this section">#</a></h2>
 <p>Execution grid dimensions are computed dynamically based on hardware limits and operator topologies:</p>
-<figure class="diagram"><pre class="mermaid">flowchart LR
+<figure class="diagram" tabindex="0" role="region" aria-label="Diagram"><pre class="mermaid">flowchart LR
     subgraph MatrixInput[&#34;Matrix C[M, N]&#34;]
         Dims[&#34;M rows, N cols&#34;]
     end
@@ -205,7 +205,7 @@
 </ul>
 <hr>
 <h2 id="shader-catalog--dispatch-modules">Shader Catalog &amp; Dispatch Modules <a class="anchor" href="#shader-catalog--dispatch-modules" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" tabindex="0" role="region" aria-label="Diagram"><pre class="mermaid">flowchart TD
     subgraph Shaders[&#34;Shader Distribution Pipeline&#34;]
         direction TB
         Common[&#34;common.wgsl\nParameter words, fault word, first-fault record&#34;]

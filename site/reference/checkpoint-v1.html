@@ -152,7 +152,7 @@
 <p>The in-memory types are <a href="https://github.com/bharathvbcr/ojas/blob/main/ojas-core/src/checkpoint.rs" rel="noopener"><code>CheckpointV1</code></a> and its member fields in <code>ojas-core</code>. Serialization and deserialization are implemented in <a href="https://github.com/bharathvbcr/ojas/blob/main/ojas-io/src/checkpoint.rs" rel="noopener"><code>ojas-io</code></a> (<code>write_checkpoint</code> and <code>read_checkpoint</code>).</p>
 <hr>
 <h2 id="binary-layout-overview">Binary Layout Overview <a class="anchor" href="#binary-layout-overview" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" tabindex="0" role="region" aria-label="Diagram"><pre class="mermaid">flowchart TD
     subgraph FileFrame[&#34;Checkpoint v1 Binary File Layout (Little-Endian)&#34;]
         direction TB
         Prefix[&#34;1. Prefix (12 Bytes)\n- Magic: &#39;OJAS0001&#39; (8 bytes ASCII)\n- Version: 1 (u32, 4 bytes)&#34;]
@@ -189,7 +189,7 @@
 <hr>
 <h2 id="namedblob-record-structure">NamedBlob Record Structure <a class="anchor" href="#namedblob-record-structure" aria-label="Link to this section">#</a></h2>
 <p>Each parameter or optimizer tensor is serialized as a self-contained, offset-aware record:</p>
-<figure class="diagram"><pre class="mermaid">flowchart LR
+<figure class="diagram" tabindex="0" role="region" aria-label="Diagram"><pre class="mermaid">flowchart LR
     subgraph Record[&#34;NamedBlob Record Layout&#34;]
         direction TB
         NL[&#34;name_length: u64&#34;] --&gt; Name[&#34;name: UTF-8 bytes&#34;]
@@ -201,7 +201,7 @@
         PL --&gt; Payload[&#34;payload: [payload_length]u8&#34;]
     end</pre></figure>
 <h3 id="record-fields">Record Fields <a class="anchor" href="#record-fields" aria-label="Link to this section">#</a></h3>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Field</th><th>Type</th><th>Description</th></tr></thead>
 <tbody>
 <tr><td><code>name_length</code></td><td><code>u64</code></td><td>Byte length of the UTF-8 encoded parameter name.</td></tr>
@@ -217,7 +217,7 @@
 </aside>
 <hr>
 <h2 id="prefix-specification">Prefix Specification <a class="anchor" href="#prefix-specification" aria-label="Link to this section">#</a></h2>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Byte Offset</th><th>Width</th><th>Type</th><th>Canonical Value</th></tr></thead>
 <tbody>
 <tr><td><code>0..8</code></td><td>8 bytes</td><td>ASCII</td><td><code>OJAS0001</code> (<code>CHECKPOINT_MAGIC</code>)</td></tr>
@@ -252,7 +252,7 @@
 <hr>
 <h2 id="rng-state-layout-v1"><code>rng_state</code> Layout v1 <a class="anchor" href="#rng-state-layout-v1" aria-label="Link to this section">#</a></h2>
 <p><code>ojas_model::Trainer</code> stores <a href="https://github.com/bharathvbcr/ojas/blob/main/ojas-data/src/sampler.rs" rel="noopener"><code>ojas_data::SamplerRngState</code></a> here. The batch sampler draws nothing as it runs. Its order is a keyed permutation of <code>(seed, epoch, ordinal)</code>, and <code>data_cursor</code> already holds the epoch and ordinal. The rest of its random state is which permutation runs and which key it uses:</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Byte Offset</th><th>Width</th><th>Type</th><th>Field</th></tr></thead>
 <tbody>
 <tr><td><code>0..4</code></td><td>4 bytes</td><td><code>u32</code></td><td>version, <code>1</code> (<code>RNG_STATE_VERSION</code>)</td></tr>

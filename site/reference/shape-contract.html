@@ -232,7 +232,7 @@
 </li>
 </ul>
 <h2 id="decisions">Decisions <a class="anchor" href="#decisions" aria-label="Link to this section">#</a></h2>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>#</th><th>Question</th><th>Decision</th><th>Why</th></tr></thead>
 <tbody>
 <tr><td>1</td><td>Variant for count overflow</td><td><strong><code>OutOfRange</code></strong></td><td>All three backends and <code>shape_product</code> already return it. The lane first wrote <code>Shape</code>, as briefed; that was changed before adoption so no observable variant moves.</td></tr>
@@ -243,7 +243,7 @@
 <tr><td>6</td><td>wgpu <code>clip_grad_norm</code> <code>max_norm</code> timing</td><td><strong>After the norm</strong> (D13; wgpu moves it)</td><td>CPU and Metal agree.</td></tr>
 </tbody></table></div>
 <h2 id="where-the-backends-disagree-today-resolved-by-adopting-the-validators">Where the backends disagree today (resolved by adopting the validators) <a class="anchor" href="#where-the-backends-disagree-today-resolved-by-adopting-the-validators" aria-label="Link to this section">#</a></h2>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>#</th><th>Rule</th><th>CPU</th><th>Metal</th><th>wgpu</th><th>Canonical</th></tr></thead>
 <tbody>
 <tr><td>D2</td><td>Budget charged before cross-operand shape checks</td><td>yes (input copies)</td><td>no</td><td>no</td><td>No charge before validation</td></tr>

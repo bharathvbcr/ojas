@@ -152,14 +152,14 @@
 <p>This file does not add behavior. It records what the current tree locks, and what it does not.</p>
 <h2 id="what-this-session-ran">What this session ran <a class="anchor" href="#what-this-session-ran" aria-label="Link to this section">#</a></h2>
 <p><strong>Verified.</strong> From <code>&lt;BASE&gt;/research/ojas</code>:</p>
-<div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>cargo test --workspace --release -- --test-threads=1</code></pre></div>
+<div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre tabindex="0" role="region" aria-label="bash code example"><code>cargo test --workspace --release -- --test-threads=1</code></pre></div>
 <p>Exit 0 in 57s. 449 passed, 0 failed, 4 ignored. Doc-tests ran and contained no tests. The ignored tests are two <code>ojas-cpu</code> benches, one exact-golden case, and the wgpu bench. Feature <code>hip</code> was not enabled. Per-crate counts are in <code>docs/status.md</code>.</p>
 <p><strong>Verified.</strong> <code>cargo build -p ojas-gusset-engine</code>, then:</p>
-<div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>cd go &amp;&amp; PKG_CONFIG_PATH=&#34;$PWD&#34; go test -tags gusset_pkgconfig -count=1 -timeout 15m ./...</code></pre></div>
+<div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre tabindex="0" role="region" aria-label="bash code example"><code>cd go &amp;&amp; PKG_CONFIG_PATH=&#34;$PWD&#34; go test -tags gusset_pkgconfig -count=1 -timeout 15m ./...</code></pre></div>
 <p>Exit 0, test time 1.443s. The output did not show a Go compile after the archive rebuild, so that run may have reused a cached test binary. A second run with <code>-a</code> (required by the comment in <code>go/api.go</code>, because the cache does not track <code>libgusset.a</code>) also exited 0, test time 3.417s. <code>go test -tags gusset_pkgconfig -list &#39;^Test&#39; ./...</code> lists 27 tests, including <code>TestCloseRacingAnInFlightStepLeavesOnePool</code>, <code>TestConcurrentSessionStress</code>, and <code>TestPoisonDropsSession</code>.</p>
 <p><strong>Reported.</strong> A prior lane on 2026-10-01 ran tessl <code>shared_event_timeout_poison_rejects_further_encode</code> in release: 1 passed, 110 filtered. This session did not run tessl&#39;s suite.</p>
 <h2 id="crash">Crash <a class="anchor" href="#crash" aria-label="Link to this section">#</a></h2>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>ID</th><th>Status</th><th>Lock</th><th>What changed</th></tr></thead>
 <tbody>
 <tr><td>C1</td><td>Verified that the refusal path passes. The abort path is <strong>not fixed</strong>.</td><td><code>ojas-core</code> <code>scratch_holds_one_charge_until_drop</code>, <code>scratch_reservation_failure_does_not_leave_a_charge</code>. <code>ojas-capi</code> <code>step_returns_capacity_when_the_cross_entropy_scratch_does_not_fit</code> (its comment says the test does not catch <code>abort</code>).</td><td>Fallible allocation is <code>Budget::try_reserve</code> and <code>Scratch</code>, which drop the <code>Vec</code> before releasing the charge. <code>ojas-gusset-engine</code> installs gusset&#39;s <code>Counting</code> allocator and its own comment says <code>vec!</code>, <code>format!</code>, and channels still abort. There is no allocation-error hook.</td></tr>
@@ -170,7 +170,7 @@
 <tr><td>C6</td><td>Host poll helpers verified. Device features unverified.</td><td><code>copy_wait_returns_when_the_deadline_has_passed</code> (<code>ojas-hip</code>). It is one of the 8 default tests the crate passed.</td><td>A deadline that has already passed returns. That test calls <code>poll_until</code> with a stub predicate. <code>--features hip</code> was not built, and this Mac has no <code>/opt/rocm</code>.</td></tr>
 </tbody></table></div>
 <h2 id="memory">Memory <a class="anchor" href="#memory" aria-label="Link to this section">#</a></h2>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>ID</th><th>Status</th><th>Lock</th><th>What changed</th></tr></thead>
 <tbody>
 <tr><td>M1</td><td>Verified</td><td><code>STEP_PROCESS_BUDGET_BYTES</code> is <code>1 &lt;&lt; 30</code> (<code>ojas-capi/src/step.rs</code>). <code>token_output_is_charged_once</code>.</td><td>Steps share one process child of 1 GiB, capped by the caller budget. The token-mode test binary-searches the smallest budget that succeeds and requires it to be below the old double charge (<code>formula + 88</code>).</td></tr>
@@ -181,7 +181,7 @@
 <tr><td>M6</td><td>Verified</td><td><code>param_bytes_rounds_each_buffer_up_to_a_power_of_two_bucket</code>. <code>session_bounds_the_pool_cache_below_the_tessl_default</code> (<code>SESSION_POOL_CACHE_BYTES</code> is 64 MiB). <code>free_list_refuses_a_new_size_once_the_key_cap_is_full</code> (<code>POOL_MAX_KEYS</code> is 64).</td><td>Metal charges tessl&#39;s power-of-two bucket, not the logical byte length, and the session pool-cache cap is 64 MiB. The wgpu free-list test refuses a new size once 64 keys are stored. Its byte cap (<code>POOL_CAP_BYTES</code>) is 512 MiB, separate from the 64 MiB Metal pool cache.</td></tr>
 </tbody></table></div>
 <h2 id="silent-behavior">Silent behavior <a class="anchor" href="#silent-behavior" aria-label="Link to this section">#</a></h2>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>ID</th><th>Status</th><th>Lock</th><th>What changed</th></tr></thead>
 <tbody>
 <tr><td>S1</td><td>Partially verified. Command-buffer status is absent on Metal 4. Argmax nonfinite refusal was not run in this session.</td><td>Tessl <code>GpuRuntime</code> counts <code>MTL4CommitFeedback</code>. The comment states the command-buffer protocol has no status. Reported: <code>shared_event_timeout_poison_rejects_further_encode</code>. Source: tessl <code>argmax_f32_pass_refuses_a_nonfinite_row</code> in <code>tests/nn_wiring.rs</code>.</td><td>Commit feedback is the poison signal. This session did not run the argmax test. A real GPU fault was not induced.</td></tr>
@@ -194,7 +194,7 @@
 <tr><td>S8</td><td>Unverified on a machine without Xcode. The paths are still absolute or sibling.</td><td><code>ojas-metal</code> depends on <code>tessl</code> at path <code>../../tessl</code>. <code>ojas-capi</code> and <code>ojas-gusset-engine</code> depend on gusset at <code>../../../devtools/gusset/crates/gusset</code>. <code>ojas-metal/build.rs</code> runs <code>xcrun</code> and contains <code>unsafe { env::set_var(...) }</code>.</td><td>This Mac built Metal, so the toolchain is present. A checkout that cannot resolve those paths, or a Mac without the Metal toolchain, was not tried.</td></tr>
 </tbody></table></div>
 <h2 id="tests">Tests <a class="anchor" href="#tests" aria-label="Link to this section">#</a></h2>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>ID</th><th>Status</th><th>Lock</th><th>What changed</th></tr></thead>
 <tbody>
 <tr><td>T1</td><td>Verified</td><td><code>linear_above_two_task_macs_matches_one_thread_and_several</code> (32×256×256). <code>linear_one_row_above_two_task_macs_matches_one_thread_and_several</code> (1×2048×1024). <code>row_split_above_the_row_grain_matches_one_thread_and_several</code> (1024 rows, dim 64). All three are in <code>governor.rs</code> (11 passed).</td><td>Those shapes are at or above the parallel threshold, including a one-row linear and a row split. The comment says <code>map_rows</code> is gone.</td></tr>
@@ -204,7 +204,7 @@
 </tbody></table></div>
 <p>T4 and T5 from the original plan are not restated here. This pass did not re-audit every <code>is_err()</code> site.</p>
 <h2 id="docs">Docs <a class="anchor" href="#docs" aria-label="Link to this section">#</a></h2>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>ID</th><th>Status</th><th>Where</th><th>What changed</th></tr></thead>
 <tbody>
 <tr><td>D1</td><td>Corrected in <code>README.md</code></td><td><code>#![forbid(unsafe_code)]</code> is on the library crates, including <code>ojas-metal/src/lib.rs</code>. It is not true for <code>ojas-hip</code> when its feature is on (<code>cfg_attr(not(feature = ...), forbid(unsafe_code))</code>), for <code>ojas-gusset-engine</code> (<code>unsafe extern &#34;C&#34;</code>), or for <code>ojas-metal/build.rs</code> (<code>unsafe { env::set_var }</code>).</td><td>The mermaid node no longer says the attribute holds by default for every crate.</td></tr>
@@ -245,7 +245,7 @@
 <p>The first, before these doc edits, finished in 129ms and said generation <code>#1616</code> was still current (179 files). The second, after the doc edits, finished in 103ms and said “No source changes; generation <code>#1646</code> still current (340 files).” That is the index’s own report. It does not list <code>docs/audit-resources.md</code> as a new source. This session does not claim the new doc was indexed.</p>
 <h2 id="line-delta">Line delta <a class="anchor" href="#line-delta" aria-label="Link to this section">#</a></h2>
 <p>Taken after the doc edits in this pass. <code>git diff --stat</code> is the unstaged tracked diff. It includes other sessions’ uncommitted work. It does not include untracked files.</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Repo</th><th>Tracked diff</th></tr></thead>
 <tbody>
 <tr><td>ojas</td><td>80 files changed, 11021 insertions, 2623 deletions</td></tr>

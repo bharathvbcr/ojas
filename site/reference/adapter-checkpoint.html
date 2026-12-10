@@ -162,7 +162,7 @@
 <p>This is not Checkpoint v1 (<code>docs/checkpoint-v1.md</code>, the nanolab trainer&#39;s format). It shares the file conventions of the nanolab checkpoint directory (safetensors, <code>adam_m.&lt;name&gt;</code> / <code>adam_v.&lt;name&gt;</code>) and its atomic replace.</p>
 <h2 id="directory">Directory <a class="anchor" href="#directory" aria-label="Link to this section">#</a></h2>
 <p>A checkpoint is a directory with exactly two files. It is written to a staging sibling and swapped in whole (<code>ojas_io::replace_dir_with_if</code>), so a reader sees the old directory or the new one. An existing target is replaced only if it is absent, empty, or an earlier adapter checkpoint (<code>.DS_Store</code> excepted); anything else is refused with nothing touched.</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>File</th><th>Content</th></tr></thead>
 <tbody>
 <tr><td><code>adapters.safetensors</code></td><td>One <code>F32</code> tensor per entry under its own name. All scalars of the checkpoint are its safetensors metadata (below).</td></tr>
@@ -171,7 +171,7 @@
 <p>Tensors are row-major, little-endian, written in ascending byte-wise name order. Every value and every moment is finite, and every second moment is <code>&gt;= 0</code>.</p>
 <h2 id="entry-names">Entry names <a class="anchor" href="#entry-names" aria-label="Link to this section">#</a></h2>
 <p>A LoRA adapter is two entries, the PEFT convention:</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Name</th><th>Shape</th><th></th></tr></thead>
 <tbody>
 <tr><td><code>&lt;module path&gt;.lora_A.weight</code></td><td><code>[r, in]</code></td><td><code>A</code></td></tr>
@@ -179,7 +179,7 @@
 </tbody></table></div>
 <p><code>&lt;module path&gt;</code> is the Hugging Face tensor name without <code>.weight</code>, for example <code>model.language_model.layers.3.self_attn.q_proj</code>. A fused Hugging Face tensor (<code>in_proj_qkv</code>, <code>q_proj</code>) has one fused <code>B</code> in its own row order, as PEFT shapes it, not the model&#39;s parts. The scaling is <code>alpha / r</code> and is not folded into either tensor.</p>
 <p>The host entries have fixed names, the ones Lappi&#39;s own checkpoint uses (<code>qd-export/src/layout.rs</code>: <code>d17.</code> + <code>delta</code>, <code>AnswerRowDelta.delta</code>; and <code>span_head.</code> + the torch state-dict keys of <code>qd-train/src/span_head.rs</code> <code>PARAMETER_NAMES</code>). Layout 1 holds no others:</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Name</th><th>Shape (Lappi&#39;s)</th></tr></thead>
 <tbody>
 <tr><td><code>d17.delta</code></td><td><code>[17, H]</code></td></tr>
@@ -191,7 +191,7 @@
 <p>Every entry name must be one of these or a <code>&lt;module&gt;.lora_A.weight</code> / <code>&lt;module&gt;.lora_B.weight</code> with a non-empty module; any other name is refused on save and on read (<code>UnknownEntryName</code>). The shapes are the caller&#39;s expectation, checked on resume, not fixed by layout 1. Host entries carry the same moment names (<code>adam_m.&lt;name&gt;</code>).</p>
 <h2 id="metadata">Metadata <a class="anchor" href="#metadata" aria-label="Link to this section">#</a></h2>
 <p>All values are strings. Keys of <code>adapters.safetensors</code>:</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Key</th><th>Value</th></tr></thead>
 <tbody>
 <tr><td><code>ojas.adapter.layout</code></td><td><code>1</code>. Also in <code>moments.safetensors</code>.</td></tr>

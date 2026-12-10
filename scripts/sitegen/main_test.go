@@ -637,3 +637,46 @@ func TestUnmarkedCountsSkipsSpansAndNonCounts(t *testing.T) {
 		t.Fatalf("got %q, want %q", got, want)
 	}
 }
+
+func TestScrollableRegionsAreFocusable(t *testing.T) {
+	t.Run("table wrapper", func(t *testing.T) {
+		r := newRenderer("docs/page.md")
+		out := r.table([]string{"| a | b |", "|---|---|", "| 1 | 2 |"})
+		want := `<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>`
+		if !strings.HasPrefix(out, want) {
+			t.Errorf("table output:\n got  %s\n want prefix %s", out, want)
+		}
+	})
+
+	t.Run("mermaid diagram", func(t *testing.T) {
+		out := codeBlock("mermaid", "graph LR\n  A --> B")
+		want := `<figure class="diagram" tabindex="0" role="region" aria-label="Diagram"><pre class="mermaid">`
+		if !strings.HasPrefix(out, want) {
+			t.Errorf("diagram output:\n got  %s\n want prefix %s", out, want)
+		}
+	})
+
+	t.Run("code block with language", func(t *testing.T) {
+		out := codeBlock("rust", "fn main() {}")
+		want := `<pre tabindex="0" role="region" aria-label="rust code example"><code>fn main() {}</code></pre>`
+		if !strings.Contains(out, want) {
+			t.Errorf("code block output:\n got  %s\n want substring %s", out, want)
+		}
+	})
+
+	t.Run("code block without language", func(t *testing.T) {
+		out := codeBlock("", "plain text")
+		want := `<pre tabindex="0" role="region" aria-label="Code example"><code>plain text</code></pre>`
+		if !strings.Contains(out, want) {
+			t.Errorf("code block output:\n got  %s\n want substring %s", out, want)
+		}
+	})
+
+	t.Run("code block language is escaped in aria-label", func(t *testing.T) {
+		out := codeBlock(`c"++`, "int x = 0;")
+		want := `<pre tabindex="0" role="region" aria-label="c&#34;++ code example"><code>int x = 0;</code></pre>`
+		if !strings.Contains(out, want) {
+			t.Errorf("code block output:\n got  %s\n want substring %s", out, want)
+		}
+	})
+}

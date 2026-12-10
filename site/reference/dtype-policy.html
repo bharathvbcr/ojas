@@ -151,7 +151,7 @@
 <p>This document formalizes numeric types, precision transitions, and epsilon constants across <strong>ojas</strong>.</p>
 <hr>
 <h2 id="numeric-precision-topology">Numeric Precision Topology <a class="anchor" href="#numeric-precision-topology" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" tabindex="0" role="region" aria-label="Diagram"><pre class="mermaid">flowchart TD
     subgraph F32Domain[&#34;f32 Single Precision (Default Engine Storage &amp; Compute)&#34;]
         Params[&#34;Model Parameters (Weights &amp; Biases)&#34;]
         Acts[&#34;Layer Activations &amp; Hidden States&#34;]
@@ -187,7 +187,7 @@
     Oracles -.-&gt;|Verification Reference| Acts</pre></figure>
 <hr>
 <h2 id="tensor-data-type-matrix">Tensor Data Type Matrix <a class="anchor" href="#tensor-data-type-matrix" aria-label="Link to this section">#</a></h2>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Category</th><th>Storage DType</th><th>Compute DType</th><th>Rationale &amp; Specification</th></tr></thead>
 <tbody>
 <tr><td><strong>Model Parameters</strong></td><td><code>f32</code></td><td><code>f32</code></td><td>Stored f32. An autocast region rounds a copy for a matmul-class op and does not rewrite the parameter.</td></tr>
@@ -219,7 +219,7 @@
 <hr>
 <h2 id="epsilon-constants-never-interchangeable">Epsilon Constants: Never Interchangeable <a class="anchor" href="#epsilon-constants-never-interchangeable" aria-label="Link to this section">#</a></h2>
 <p>ojas defines three distinct epsilon constants for numerical stability. They represent different physical quantities and must <strong>never</strong> be substituted for one another:</p>
-<figure class="diagram"><pre class="mermaid">flowchart LR
+<figure class="diagram" tabindex="0" role="region" aria-label="Diagram"><pre class="mermaid">flowchart LR
     E1[&#34;RMS_NORM_EPS = 1e-6\n(Denominator Variance Regularizer)&#34;]
     E2[&#34;ADAMW_EPS = 1e-8\n(Second Moment Floor, Outside Sqrt)&#34;]
     E3[&#34;CLIP_GRAD_NORM_EPS = 1e-6\n(Gradient Norm Denominator Offset)&#34;]

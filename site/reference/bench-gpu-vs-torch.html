@@ -173,7 +173,7 @@
 </ul>
 <h2 id="muon-with-bf16-newton-schulz-2026-10-07">Muon with bf16 Newton-Schulz: 2026-10-07 <a class="anchor" href="#muon-with-bf16-newton-schulz-2026-10-07" aria-label="Link to this section">#</a></h2>
 <p>Raw data: <a href="https://github.com/bharathvbcr/ojas/blob/main/bench/results/2026-10-07-muon-bf16/summary.md" rel="noopener"><code>bench/results/2026-10-07-muon-bf16/summary.md</code></a> (<code>BENCH_ROWS=muon</code>, 5 alternating rounds, 5 warm-ups and 20 timed iterations per row, 1-minute load 5.2–8.2, Apple M5 Pro, tessl 045f58a with 33 dirty files). One matrix of nanolab&#39;s <code>Muon.step</code>. ojas&#39;s <code>_bf16</code> rows run <code>MuonNs5Config.ns5 = Ns5Precision::Bf16</code>: every Newton-Schulz intermediate rounded to bf16, and the GEMMs on tessl&#39;s bf16 TensorOps lane with f32 accumulation. torch&#39;s <code>_bf16</code> rows are nanolab&#39;s unchanged <code>zeropower_via_newtonschulz5</code> on MPS, and are the parity reference.</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>shape</th><th style="text-align:right">ojas f32 NS5, median ms</th><th style="text-align:right">ojas bf16 NS5, median ms</th><th style="text-align:right">bf16 over f32</th><th style="text-align:right">torch bf16 NS5, median ms</th><th>ojas bf16 against torch bf16 (median ratio, range)</th><th>parity, max abs (rel)</th></tr></thead>
 <tbody>
 <tr><td>768x768</td><td style="text-align:right">2.829</td><td style="text-align:right">2.101</td><td style="text-align:right">1.35x faster</td><td style="text-align:right">1.965</td><td>0.94x [0.81-0.99], noisy (torch spread 16%)</td><td>9.8e-05 (2.9e-03)</td></tr>
@@ -194,7 +194,7 @@
 <p>Full details and raw traces: <a href="https://github.com/bharathvbcr/ojas/blob/main/bench/results/2026-10-05-torch215-clip/README.md" rel="noopener"><code>bench/results/2026-10-05-torch215-clip/README.md</code></a>.</p>
 <p>Up to PyTorch 2.14, MPS ran <code>clip_grad_norm_</code> (<code>linalg.vector_norm</code>) on a single threadgroup per full reduction, producing an artificially slow baseline (137 ms at 123.7M parameters). In PR pytorch/pytorch#198611, PyTorch ported the norm to shared reduction kernels.</p>
 <h3 id="measured-results-torchjsonl-apple-m5-pro-macos-2701">Measured results (<code>torch.jsonl</code>, Apple M5 Pro, macOS 27.0.1) <a class="anchor" href="#measured-results-torchjsonl-apple-m5-pro-macos-2701" aria-label="Link to this section">#</a></h3>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>torch version</th><th style="text-align:right">run 1 median</th><th style="text-align:right">run 2 median</th><th style="text-align:right">run 3 median</th><th style="text-align:right">min of mins</th></tr></thead>
 <tbody>
 <tr><td><strong>2.14.1</strong></td><td style="text-align:right">137.46 ms</td><td style="text-align:right">137.57 ms</td><td style="text-align:right">137.51 ms</td><td style="text-align:right">136.78 ms</td></tr>
@@ -272,7 +272,7 @@
 <li><strong>At or near parity:</strong> Metal&#39;s nanolab block forward + backward is 1.07× torch. The elementwise rows are 1.00–1.14×.
 </li>
 <li><strong>Slowest Metal rows (torch median / ojas median):</strong>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Row</th><th style="text-align:right">Ratio</th></tr></thead>
 <tbody>
 <tr><td><code>linear_lmhead_fwd</code></td><td style="text-align:right">0.48×</td></tr>
@@ -309,7 +309,7 @@
 <p>With the user&#39;s approval, the change was made in tessl, the owner of the kernels, rather than by chunking inside ojas. tessl&#39;s bf16 coop NN kernel already had an 8-row column-panel swizzle. Its index math became a shared helper, <code>tile_from_linear_panel</code>, and the exact-f32 kernels use it in 16-row bands. Each tile&#39;s arithmetic is unchanged, so outputs are bit-identical; only the order threadgroups run in changes.</p>
 <p>The first gate copied the coop kernel&#39;s grid size (≥ 2048 tiles). It measured ~8% slower on the LM head&#39;s weight gradient, where B is only 12.6 MB. The gate was moved to B&#39;s size: panels when N·K ≥ 2²³ elements (32 MiB).</p>
 <p>Interleaved A/B of the GEMM probe, min of 4 runs per side (<code>ab-grid-gate/</code>, <code>ab-footprint-gate/</code>), time relative to row-major:</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Shape</th><th style="text-align:right">B</th><th style="text-align:right">Row-major ms</th><th style="text-align:right">Panels ms</th><th style="text-align:right">Time ratio</th></tr></thead>
 <tbody>
 <tr><td>NT LM head 4096 × 50304 × 768</td><td style="text-align:right">154 MB</td><td style="text-align:right">137.9</td><td style="text-align:right">63.6</td><td style="text-align:right">0.46×</td></tr>
@@ -321,7 +321,7 @@
 </tbody></table></div>
 <p>Some rows swing up to ±20% between runs under the outside GPU load. For example, NT 4096 × 8192, whose code path did not change, read 1.21× in one round. Only effects that held in every run are claimed above.</p>
 <p><strong>End to end</strong> (<code>bench/ab_metal_rows.sh</code> with <code>OLD_BIN</code>; 6 interleaved rounds of 20 iterations; results in <code>ab-rows/</code> and <code>ab-rows-ce/</code>):</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Row</th><th style="text-align:right">Before, min ms</th><th style="text-align:right">After, min ms</th><th style="text-align:right">Time ratio</th></tr></thead>
 <tbody>
 <tr><td><code>linear_lmhead_fwd</code></td><td style="text-align:right">134.3</td><td style="text-align:right">68.2</td><td style="text-align:right">0.51×</td></tr>
@@ -359,7 +359,7 @@
 <li><strong>Production A/B.</strong> Both binaries were built from one tessl tree that differed only in the shader. Each case ran old and new back to back, over 6 rounds. The four controls over 2 ms read 0.99–1.00×; the three under 2 ms read 1.04–1.06×, with rounds from 0.74× to 1.68×.
 </li>
 </ul>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>GEMM</th><th>Shape</th><th style="text-align:right">B</th><th style="text-align:right">Time ratio, median (range)</th></tr></thead>
 <tbody>
 <tr><td>bf16 NT accumulate</td><td>4096 × 32768 × 768</td><td style="text-align:right">48 MiB</td><td style="text-align:right">0.50× (0.42–0.55)</td></tr>
@@ -402,7 +402,7 @@
 </li>
 </ul>
 <p><strong>GEMM probe</strong>, interleaved, alternating order, min of 4 runs per side (<code>bench/results/2026-10-02-gemm/ab-nn-splitk/</code>):</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Shape</th><th>Before ms (per-run range)</th><th>After ms (per-run range)</th><th style="text-align:right">Time ratio</th></tr></thead>
 <tbody>
 <tr><td>NN 4096 × 768 × 50304</td><td>99.8 (100–113)</td><td>45.4 (45–50)</td><td style="text-align:right">0.46×</td></tr>
@@ -411,7 +411,7 @@
 </tbody></table></div>
 <p>At 45 ms the input gradient runs at ~7 TFLOP/s, the rate of the best transformer-width shapes, so the partition width was not swept further.</p>
 <p><strong>End to end</strong>, unpaired (<code>splitk-rows/</code>): the panel-only <code>metal_vs_torch</code> was overwritten before a paired run, and the machine&#39;s load average was ~350 during this one. So these compare minimums against the panel-walk A/B&#39;s new side:</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Row</th><th style="text-align:right">Panel walk only, min ms</th><th style="text-align:right">+ NN split-K, min ms</th><th style="text-align:right">Time ratio</th></tr></thead>
 <tbody>
 <tr><td><code>linear_lmhead_bwd</code></td><td style="text-align:right">156.8</td><td style="text-align:right">109.1</td><td style="text-align:right">~0.70×</td></tr>
@@ -437,7 +437,7 @@
 <p><strong>Still open:</strong> the other round 5 rows listed above.</p>
 <h3 id="gate-bwd-where-its-time-went-and-the-bias-sum-2026-10-02">gate_bwd: where its time went, and the bias sum (2026-10-02) <a class="anchor" href="#gate-bwd-where-its-time-went-and-the-bias-sum-2026-10-02" aria-label="Link to this section">#</a></h3>
 <p><code>metal_bench &lt;iters&gt; gate</code> times each dispatch <code>MetalBackend</code> records for <code>per_head_sigmoid_gate_backward</code> (<code>fn gate</code> in <code>ojas-metal/src/device.rs</code>) at the row&#39;s shape: 4096 rows, 12 heads of 64, d_model 768. Each row is the GPU span of a command buffer holding that dispatch alone; the last holds all of them. Two runs before the fix, min µs, M5 Pro (<code>bench/results/2026-10-02-gate/gate-probe-{1,2}.md</code>):</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Dispatch</th><th style="text-align:right">min µs</th><th style="text-align:right">Share of the whole</th></tr></thead>
 <tbody>
 <tr><td><code>ojas_per_head_gate_dbias</code> (bias gradient)</td><td style="text-align:right">803–807</td><td style="text-align:right">50%</td></tr>
@@ -451,7 +451,7 @@
 <p>So the earlier note that <code>gate_bwd</code> &#34;is dominated by its two GEMMs&#34; was wrong (it was never measured); the GEMMs are ~330 µs of ~1620.</p>
 <p><strong>Fix: the bias sum runs one SIMD-group per head.</strong> The kernel gave each of the 12 heads one thread, which made 4096 dependent strided loads. Now each head&#39;s 32 lanes load a chunk of rows each (four chunks in flight), and the chunk is added lane by lane through <code>simd_shuffle</code>. The additions are the CPU reference&#39;s ascending-row order, so the result is bit-identical. Both dispatch site (<code>device.rs</code>; the tiny step in <code>gpu.rs</code>, a second one then, is retired) takes the grid from <code>gate_dbias_threads</code>.</p>
 <p><strong>A/B</strong>, old and new <code>metal_bench</code> binaries interleaved with alternating order, 4 rounds per side, min µs per round (<code>bench/results/2026-10-02-gate/ab-dbias/</code>):</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th></th><th>Old</th><th>New</th><th style="text-align:right">Time ratio</th></tr></thead>
 <tbody>
 <tr><td><code>ojas_per_head_gate_dbias</code></td><td>804.5–807.4</td><td>120.0–120.4</td><td style="text-align:right">0.15×</td></tr>
@@ -471,7 +471,7 @@
 </ul>
 <p><strong>Fix: the gate backward kernels check their own operands.</strong> <code>ojas_per_head_gate_bwd</code> sets ST_IN for a non-finite <code>bias</code>, <code>attn</code> or <code>grad_output</code> and ST_OUT for a non-finite <code>pre</code> or <code>d_attn</code>. <code>ojas_per_head_gate_dbias</code> sets ST_OUT for a non-finite <code>d_bias</code>. Four standalone passes remain: <code>x</code> and <code>w</code> in, <code>gx</code> and <code>gw</code> out, which only tessl GEMMs touch. The forward is unchanged. The tiny step in <code>gpu.rs</code> (since retired), which dispatches the same kernels, now binds a status buffer and refuses a non-finite <code>pre</code>, <code>d_attn</code>, <code>d_bias</code>, <code>d_input</code> or <code>d_weight</code>. Before, it returned them.</p>
 <p>A/B, the bias-sum binary against this one, interleaved with alternating order, 4 rounds per side, min µs per round (<code>bench/results/2026-10-02-gate/ab-fold/</code>; one old round started with the GPU 49% busy, the rest at 0%):</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th></th><th>Old</th><th>New</th><th style="text-align:right">Time ratio</th></tr></thead>
 <tbody>
 <tr><td>standalone finite checks</td><td>230.5–241.6 (ten)</td><td>67.5–77.3 (four)</td><td style="text-align:right">0.31×</td></tr>
@@ -517,7 +517,7 @@
 </ul>
 <p><strong>Fix (in tessl): a small-C TN runs all its K partitions in one dispatch.</strong> TN <code>gw</code> ran at 59 GB/s: 24 output tiles, each walking K = 4096. It missed the TN split-K lane (N = 768 &gt; 384), and that lane runs its partitions in sequence, so it would not have added workgroups anyway. tessl&#39;s exact-f32 TN now routes any C under 128 tiles, over a K at least two partitions long, to <code>matmul2d_tensorops_tn_splitk_par_f32</code>. That kernel computes every partition at once into a scratch, and <code>reduce_partitions_f32</code> then adds the partitions in order. The width (<code>tn_par_k_tile</code>) aims at ~768 threadgroups in multiples of 256. The result is deterministic and within the f32 bound, but not bit-identical to one dispatch.</p>
 <p><code>metal_bench 20 tn</code>, one quiet run (load 6.4, nothing else compiling; the GPU read 52% busy at start, from UI processes), min µs of 20 GPU spans (<code>bench/results/2026-10-02-gate/tn-sweep/tn-sweep-2.md</code>):</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>TN shape (M, N, K)</th><th style="text-align:right">Tiles</th><th style="text-align:right">One dispatch</th><th style="text-align:right">Before (route)</th><th style="text-align:right">Now (parallel, routed width)</th></tr></thead>
 <tbody>
 <tr><td>12, 768, 4096 (gate <code>gw</code>)</td><td style="text-align:right">24</td><td style="text-align:right">223.0</td><td style="text-align:right">223.0 (one dispatch)</td><td style="text-align:right">44.6 (256)</td></tr>
@@ -551,7 +551,7 @@
 </li>
 </ul>
 <p>A/B of the whole gate backward, the fold binary against this one, interleaved with alternating order, 4 rounds per side, min µs per round (<code>bench/results/2026-10-02-gate/ab-tn/</code>). A non-Claude agent outside the lock raised the 1-min load from ~7 to ~19 during these runs, and one old round started with the GPU 55% busy:</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th></th><th>Old</th><th>New</th><th style="text-align:right">Time ratio</th></tr></thead>
 <tbody>
 <tr><td>TN <code>gw</code></td><td>227.4–234.1</td><td>43.1–46.0</td><td style="text-align:right">0.19×</td></tr>
@@ -562,7 +562,7 @@
 <p>Re-run with the outside agents idle and the 1-min load at 8.3–9.1 (<code>bench/results/2026-10-02-gate/paired-gate-quiet/</code>). <code>gate_bwd</code> medians were ojas 0.829 ms and torch 0.833 ms (1.02×, per-round 0.96–1.11×). Spread was 8% for ojas and 15% for torch. The row is still flagged noisy, from torch&#39;s side, and so still not quoted. The GPU read 43–53% busy even at the quietest sample of every lane, from something outside the benchmark; XProtect (~89% CPU) and the GitPulse app (~80%) were active. Both runs put <code>gate_bwd</code> at about parity with torch, against 0.5× in round 5. A quotable number needs a run with the GPU idle between rows.</p>
 <p><strong>Fix: the bias sum stages rows in threadgroup memory.</strong> The SIMD-group version made each link of its 4096-add chain a <code>simd_shuffle</code> and an add, about 29 ns per row. Now the SIMD-group&#39;s lanes load a 2048-row block of a head into threadgroup memory together, and lane 0 adds it in row order, reading eight values ahead. The additions are in the same order, so the sum is still bit-identical to the CPU reference. ojas compiles its kernels with <code>-fmetal-math-mode=safe -ffp-contract=off</code>, so the compiler may not reassociate them.</p>
 <p>A/B, the parallel-TN binary against this one, interleaved with alternating order, 4 rounds per side, min µs per round (<code>bench/results/2026-10-02-gate/ab-stage/</code>). The 1-min load was 4.2–6.3. The GPU read 33–55% busy at the start of every run, from the GitPulse app spawning git processes outside the lock:</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th></th><th>Old</th><th>New</th><th style="text-align:right">Time ratio</th></tr></thead>
 <tbody>
 <tr><td><code>ojas_per_head_gate_dbias</code></td><td>120.4–123.4</td><td>53.4–56.4</td><td style="text-align:right">0.45×</td></tr>
@@ -645,7 +645,7 @@
 <li><strong>What is durable:</strong> the old tree was a <code>git archive</code> of ed17286 in the git-ignored <code>ab/ojas</code> (a gitignored lane file, not kept), so it is not kept. The raw per-round results in <code>bench/results/2026-10-01-ab/</code> are the record.
 </li>
 </ul>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>row</th><th>old min / median of mins / median of medians ms</th><th>new, same</th><th style="text-align:right">new min slower in</th></tr></thead>
 <tbody>
 <tr><td>floor_silu_1</td><td>0.106 / 0.118 / 0.369</td><td>0.102 / 0.135 / 1.389</td><td style="text-align:right">6/10</td></tr>
@@ -725,7 +725,7 @@
 <h3 id="what-sets-the-metal-floor-a-1-ms-sleep-poll-in-tessls-synchronize-verified">What sets the Metal floor: a 1 ms sleep poll in tessl&#39;s synchronize (verified) <a class="anchor" href="#what-sets-the-metal-floor-a-1-ms-sleep-poll-in-tessls-synchronize-verified" aria-label="Link to this section">#</a></h3>
 <p><strong>Profile:</strong> <code>cargo run -p ojas-metal --release --example metal_bench 20 floor</code>, 500 runs per scenario. Output is in <code>bench/results/2026-10-01-floor/floor.md</code>. The GPU read 100% busy and load was 42–45, as in round 3.</p>
 <p><strong>One-element op plus sync, means over the fast and the slow (&gt; 1 ms) runs:</strong></p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>scenario</th><th style="text-align:right">slow runs</th><th>fast: op / sync / event wait / GPU span ms</th><th>slow: op / sync / event wait / GPU span ms</th></tr></thead>
 <tbody>
 <tr><td>tessl directly: <code>scale_f32_inplace</code> + <code>synchronize</code></td><td style="text-align:right">265/500</td><td>0.029 / 0.198 / 0.170 / 0.022</td><td>0.026 / 1.449 / 0.150 / 0.017</td></tr>
@@ -742,7 +742,7 @@
 </li>
 </ul>
 <p><strong>Stack sample</strong> (<code>/usr/bin/sample</code>, 4 s at 1 ms, during the tessl-direct scenario; <code>bench/results/2026-10-01-floor/sample-tessl-sync.txt</code>):</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>where</th><th style="text-align:right">samples</th><th style="text-align:right">share of the main thread (2339)</th></tr></thead>
 <tbody>
 <tr><td><code>GpuRuntime::commit_m4</code></td><td style="text-align:right">about 2320</td><td style="text-align:right">99%</td></tr>
@@ -796,7 +796,7 @@
 <li>Old is the same ojas tree built against tessl with the pre-change <code>runtime.rs</code>, saved as <code>bench/results/2026-10-01-floor/tessl-runtime-before-condvar.rs.txt</code>. The driver is <code>floor_ab.sh</code> (a gitignored lane file, not kept), which is git-ignored; the raw per-round tables beside the summary are the record.
 </li>
 </ul>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>scenario</th><th>slow runs, old → new (of 600)</th><th>p50 ms, median of rounds [range] old → new</th><th>p90 ms old → new</th></tr></thead>
 <tbody>
 <tr><td>tessl <code>scale</code> + <code>synchronize</code></td><td>388 → 0</td><td>1.413 [1.361–1.429] → 0.144 [0.135–0.153]</td><td>1.523 → 0.211</td></tr>
@@ -822,7 +822,7 @@
 <li>Only <code>rms_norm_bwd</code> (2.77x) and <code>accumulate_grad</code> (0.62x) pass the 10% spread gate. The rest give direction only, but the spreads tightened from 100–600% in round 3 to mostly 4–30%.
 </li>
 </ul>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Metal row</th><th>round 3 min / median ms</th><th>now min / median ms</th><th>now vs torch (median ratio [range])</th></tr></thead>
 <tbody>
 <tr><td>floor_silu_1</td><td>0.114 / 0.384</td><td>0.095 / 0.189</td><td>0.76x [0.65–1.00]</td></tr>
@@ -856,7 +856,7 @@
 <li>Op-level minimums (Metal op, torch op) are from <code>bench/results/2026-10-01-r4-smallops/</code>.
 </li>
 </ul>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>op</th><th>kernel alone, min µs (GB/s)</th><th style="text-align:right">sequence as <code>MetalBackend</code> runs it, min µs</th><th style="text-align:right">checks&#39; share of the sequence</th><th style="text-align:right"><code>MetalBackend</code> op min ms</th><th style="text-align:right">torch op min ms</th></tr></thead>
 <tbody>
 <tr><td>silu_fwd</td><td>262 (256)</td><td style="text-align:right">686 (check x, kernel, check y)</td><td style="text-align:right">62%</td><td style="text-align:right">0.790</td><td style="text-align:right">0.354</td></tr>
@@ -919,7 +919,7 @@
 </li>
 </ul>
 <p><strong>Interleaved A/B</strong> (<code>bench/ab_metal_rows.sh 8</code>; old is the same tree with the one-float kernel and dispatch; <code>bench/results/2026-10-02-kernels/ab-check/</code>). 8 rounds, load 25–34, median of round minimums:</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>row</th><th style="text-align:right">old ms</th><th style="text-align:right">new ms</th><th style="text-align:right">change</th></tr></thead>
 <tbody>
 <tr><td>silu_fwd</td><td style="text-align:right">0.849</td><td style="text-align:right">0.662</td><td style="text-align:right">−22%</td></tr>
@@ -988,7 +988,7 @@
 </li>
 </ul>
 <p><strong>Kernel GPU time</strong> (<code>kernels-after-fold.md</code>, min µs, <code>[4096, 2048]</code>):</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>kernel</th><th style="text-align:right">before (no checks inside)</th><th style="text-align:right">after (checks inside)</th></tr></thead>
 <tbody>
 <tr><td>silu_fwd</td><td style="text-align:right">262</td><td style="text-align:right">251</td></tr>
@@ -1000,7 +1000,7 @@
 </tbody></table></div>
 <p>The two columns come from separate runs (load 58, then 19), not paired. Within that, the checks inside change kernel time by −4% to +8%.</p>
 <p><strong>Interleaved A/B</strong> (<code>bench/ab_metal_rows.sh 8</code>; old is the step-1 tree; <code>bench/results/2026-10-02-kernels/ab-fold/</code>). The old side is the live tree mirrored, with the two step-1 snapshot files copied back over <code>ojas-metal/src/device.rs</code> and <code>ojas-metal/kernels/ojas_backend.metal</code>, passed as <code>OLD_SRC</code>. Fix 1&#39;s old side was the same, with <code>ojas_check_finite</code> put back to one float per thread and <code>fn check</code> dispatching <code>n</code> threads. The driver scripts are in the git-ignored `` (a gitignored lane file, not kept); the raw rounds beside each summary are the record. 8 rounds, load 19–20, median of round minimums. The torch column is round 4&#39;s torch minimum, unpaired:</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>row</th><th style="text-align:right">step 1 ms</th><th style="text-align:right">folded ms</th><th style="text-align:right">change</th><th>vs torch now</th></tr></thead>
 <tbody>
 <tr><td>silu_fwd</td><td style="text-align:right">0.680</td><td style="text-align:right">0.399</td><td style="text-align:right">−41%</td><td>0.89x (torch 0.354)</td></tr>
@@ -1047,7 +1047,7 @@
 <li><strong>Four new rows on all three runtimes.</strong> All pass parity on both backends:
 </li>
 </ul>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>row</th><th>ojas</th><th>torch twin</th></tr></thead>
 <tbody>
 <tr><td><code>linear_ce_c1024x8192</code>, <code>linear_ce_c4096x50304</code></td><td><code>linear_cross_entropy_mean</code>: N 4096, d 768, V 50304, loss plus both gradients, logit chunks of 1024x8192 and 4096x50304</td><td>nanolab&#39;s own <code>FusedLinearCrossEntropy</code>, imported via <code>fused_linear_cross_entropy</code>, forward + <code>backward()</code>. It chunks rows only (n_chunks = 4096 / rows) and always spans the whole vocabulary. So <strong>the torch twin of the 1024x8192 row uses 1024x50304 chunks</strong>, and of the 4096x50304 row one 4096x50304 chunk</td></tr>
@@ -1072,7 +1072,7 @@
 </ul>
 <p>A gate-failed ratio below is <strong>not</strong> a measured speedup. It is the run&#39;s median of 5 paired ratios, with the min-max beside it. Where the min-max range lies wholly on one side of 1 in all 5 rounds, the direction is verified. A change of 2x or more between rounds is informative even when gated out, but the before/after comparison pairs runs taken hours apart. So the &#34;ojas change&#34; column compares unpaired medians: verified as a direction when it is 2x or more, unverified in magnitude.</p>
 <p><strong>Rows that got slower on Metal:</strong></p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>row</th><th style="text-align:right">round 1 median (ms)</th><th style="text-align:right">round 2 median (ms)</th><th style="text-align:right">round 2 speed vs round 1</th></tr></thead>
 <tbody>
 <tr><td><code>rope_bwd</code></td><td style="text-align:right">1.18</td><td style="text-align:right">2.09</td><td style="text-align:right">0.56×</td></tr>
@@ -1084,7 +1084,7 @@
 <p><strong>Parity:</strong> all 45 rows passed on both backends in all 5 rounds, with the same gates as round 1. Metal <code>rms_qk_norm_bwd</code> went from 4.0e-6 to 1.0e-6 normalized error under its new kernel.</p>
 <h3 id="beforeafter-ojas-metalbackend">Before/after: ojas MetalBackend <a class="anchor" href="#beforeafter-ojas-metalbackend" aria-label="Link to this section">#</a></h3>
 <p>&#34;before&#34; is round 1 run A (<code>bench/results/2026-10-01/runA</code>) and &#34;after&#34; is round 2. Ratio = torch / ojas per round; below 1 means ojas is slower.</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>row</th><th>ojas median ms, before -&gt; after</th><th>ojas change</th><th>ratio before (gate)</th><th>ratio after [min-max] (gate)</th><th>direction after (5 rounds)</th><th>parity after (rel)</th></tr></thead>
 <tbody>
 <tr><td>floor_silu_1</td><td>1.756 -&gt; 1.136</td><td>1.55x faster</td><td>0.06x (fail)</td><td>0.18x [0.11-0.23] (fail)</td><td>slower 5/5</td><td>0.0e+00</td></tr>
@@ -1137,7 +1137,7 @@
 <tr><td>accumulate_grad_50304x768</td><td>new -&gt; 9.624</td><td>new row</td><td>-</td><td>0.25x [0.21-0.53] (fail)</td><td>slower 5/5</td><td>0.0e+00</td></tr>
 </tbody></table></div>
 <h3 id="beforeafter-ojas-wgpubackend-metal-hal">Before/after: ojas WgpuBackend (Metal HAL) <a class="anchor" href="#beforeafter-ojas-wgpubackend-metal-hal" aria-label="Link to this section">#</a></h3>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>row</th><th>ojas median ms, before -&gt; after</th><th>ojas change</th><th>ratio before (gate)</th><th>ratio after [min-max] (gate)</th><th>direction after (5 rounds)</th><th>parity after (rel)</th></tr></thead>
 <tbody>
 <tr><td>floor_silu_1</td><td>0.244 -&gt; 0.359</td><td>0.68x (slower)</td><td>0.48x (fail)</td><td>0.52x [0.06-0.77] (fail)</td><td>slower 5/5</td><td>0.0e+00</td></tr>
@@ -1218,7 +1218,7 @@
 </li>
 </ul>
 <h3 id="worst-remaining-ojas-vs-torch-rows-slower-in-55-rounds-ranked">Worst remaining ojas-vs-torch rows (slower in 5/5 rounds), ranked <a class="anchor" href="#worst-remaining-ojas-vs-torch-rows-slower-in-55-rounds-ranked" aria-label="Link to this section">#</a></h3>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th style="text-align:right">rank</th><th>backend</th><th>row</th><th>ratio, r2 median [min-max]</th><th>gate</th><th>ojas / torch median ms</th><th>bottleneck read</th></tr></thead>
 <tbody>
 <tr><td style="text-align:right">1</td><td>Metal, wgpu</td><td>residual_add_bwd</td><td>0.01x</td><td>fail</td><td>2.29 / 0.016; 1.06 / 0.016</td><td>API artifact, not a kernel: two fresh copies of <code>gy</code>, while torch returns <code>gy</code> with no kernel. A composed backward does not call it (<code>bench/ojas_rows.rs::block_backward</code>). <strong>Verified</strong> from the row semantics</td></tr>
@@ -1289,7 +1289,7 @@
 <p>Treat Metal&#39;s contended ratios as pessimistic (inferred).</p>
 </aside>
 <h2 id="toolchain-and-source-state-verified-benchresults2026-10-01runenvtxt">Toolchain and source state (verified, <code>bench/results/2026-10-01/run*/env.txt</code>) <a class="anchor" href="#toolchain-and-source-state-verified-benchresults2026-10-01runenvtxt" aria-label="Link to this section">#</a></h2>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>item</th><th>value</th></tr></thead>
 <tbody>
 <tr><td>machine</td><td>Apple M5 Pro, 64 GiB, macOS 27.0.1 (26A434)</td></tr>
@@ -1302,7 +1302,7 @@
 <tr><td>nanolab</td><td><code>&lt;BASE&gt;/research/MLSystemsLab/nanolab</code>, real <code>Block</code>, <code>GPT(Config())</code> 123,699,612 parameters in 170 tensors. torch_rows.py asserts the optimizer rows&#39; shape list against it</td></tr>
 </tbody></table></div>
 <h2 id="runs">Runs <a class="anchor" href="#runs" aria-label="Link to this section">#</a></h2>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>run</th><th>rounds x iters (warmup 5)</th><th>GPU before blocks</th><th style="text-align:right">flagged rows (of 88)</th></tr></thead>
 <tbody>
 <tr><td>A, <code>run5</code> (primary: fewest flagged)</td><td>5 x 20</td><td>93–100%, except 70% before round-1 wgpu</td><td style="text-align:right">83</td></tr>
@@ -1316,7 +1316,7 @@
 <p>The block rows compare the output and seven gradients (x, q_proj, ffn.down, gate.weight, vr_lambda, norm1, v0) against nanolab&#39;s real <code>Block</code> plus torch autograd. They pass at 2.5e-6 (Metal) and 2.3e-6 (wgpu) normalized. That is the check on the hand-composed backward.</p>
 <h2 id="results-ojas-metalbackend-vs-torch-mps">Results: ojas MetalBackend vs torch MPS <a class="anchor" href="#results-ojas-metalbackend-vs-torch-mps" aria-label="Link to this section">#</a></h2>
 <p>ratio = torch median / ojas median, paired per round; &gt; 1 means ojas is faster. Times are run A, min over rounds / median of per-round medians, in ms.</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>row</th><th style="text-align:right">ojas min / median ms</th><th style="text-align:right">torch min / median ms</th><th>ratio, run A median [min-max]</th><th>spread ojas / torch</th><th>run A flag</th><th>parity max abs (rel)</th><th>direction over 3 runs</th></tr></thead>
 <tbody>
 <tr><td>floor_silu_1</td><td style="text-align:right">0.191 / 1.756</td><td style="text-align:right">0.082 / 0.107</td><td>0.06x [0.05-0.07]</td><td>4% / 26%</td><td>noisy</td><td>0.00e+00 (0.0e+00)</td><td>slower, 15/15</td></tr>
@@ -1365,7 +1365,7 @@
 <tr><td>block_fwd_bwd</td><td style="text-align:right">179.1 / 230.5</td><td style="text-align:right">77.08 / 83.64</td><td>0.37x [0.34-0.38]</td><td>11% / 7%</td><td>noisy</td><td>9.06e-06 (2.5e-06)</td><td>slower, 15/15</td></tr>
 </tbody></table></div>
 <h2 id="results-ojas-wgpubackend-metal-hal-vs-torch-mps">Results: ojas WgpuBackend (Metal HAL) vs torch MPS <a class="anchor" href="#results-ojas-wgpubackend-metal-hal-vs-torch-mps" aria-label="Link to this section">#</a></h2>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>row</th><th style="text-align:right">ojas min / median ms</th><th style="text-align:right">torch min / median ms</th><th>ratio, run A median [min-max]</th><th>spread ojas / torch</th><th>run A flag</th><th>parity max abs (rel)</th><th>direction over 3 runs</th></tr></thead>
 <tbody>
 <tr><td>floor_silu_1</td><td style="text-align:right">0.170 / 0.244</td><td style="text-align:right">0.082 / 0.107</td><td>0.48x [0.21-0.50]</td><td>147% / 26%</td><td>noisy</td><td>0.00e+00 (0.0e+00)</td><td>slower, 15/15</td></tr>
@@ -1428,7 +1428,7 @@
 </ul>
 <h2 id="where-ojas-is-slower-than-torch-plainly">Where ojas is slower than torch (plainly) <a class="anchor" href="#where-ojas-is-slower-than-torch-plainly" aria-label="Link to this section">#</a></h2>
 <p>Rows where ojas was slower in <strong>all 15 rounds</strong> (verified direction), ranked by run A&#39;s median ratio. The <code>floor</code> row is excluded, since it measures the per-op fixed cost and is not work. Ranking by each row&#39;s best round out of 15 instead (the round most favorable to ojas) gives the same top 10, so the order is not an artifact of contention.</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th style="text-align:right">rank</th><th>backend</th><th>row</th><th>run A median ratio [min-max]</th><th style="text-align:right">best of 15 rounds</th><th>ojas / torch median ms</th></tr></thead>
 <tbody>
 <tr><td style="text-align:right">1</td><td>Metal</td><td>residual_add_bwd</td><td>0.01x [0.01-0.01]</td><td style="text-align:right">0.04x</td><td>1.878 / 0.016</td></tr>
@@ -1521,7 +1521,7 @@
 <h2 id="where-ojas-is-faster-verified-direction-1515-rounds">Where ojas is faster (verified direction, 15/15 rounds) <a class="anchor" href="#where-ojas-is-faster-verified-direction-1515-rounds" aria-label="Link to this section">#</a></h2>
 <blockquote><p><strong>Audit 2026-10-20:</strong> this table is round 1 (<code>bench/results/2026-10-01/</code>, torch 2.13, saturated GPU, 83 of 88 rows flagged noisy in run A), kept for history. The two <code>clip_grad_norm_full</code> rows are against torch 2.13-2.14, whose MPS norm used a single threadgroup; against the 2.15 nightly ojas&#39;s round-5 path (18.96 ms) was about 0.45x, and the Metal path measured after <code>0e3254f</code> is about 1.13x, unpaired (section &#34;torch <code>clip_grad_norm_</code> on MPS: 2.14.1 against 2.15 nightly&#34;). Metal SDPA backward leads at head dim 64 only; it is mixed at 128 (below).</p>
 </blockquote>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>backend</th><th>row</th><th>run A median ratio [15-round range]</th><th>why (inferred)</th></tr></thead>
 <tbody>
 <tr><td>Metal</td><td>clip_grad_norm_full</td><td>4.58x [4.29-9.36]</td><td>one device reduction plus one scale. torch&#39;s <code>clip_grad_norm_</code> on MPS goes through <code>linalg.vector_norm</code> per tensor (pytorch-parity-plan.md section 3)</td></tr>
@@ -1558,7 +1558,7 @@
 </li>
 </ol>
 <h2 id="reproduce">Reproduce <a class="anchor" href="#reproduce" aria-label="Link to this section">#</a></h2>
-<div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>bash bench/run_paired.sh 5                    # run A protocol
+<div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre tabindex="0" role="region" aria-label="bash code example"><code>bash bench/run_paired.sh 5                    # run A protocol
 BENCH_ITERS=30 bash bench/run_paired.sh 5     # runs B and C
 go run scripts/benchreport/main.go aggregate \
     bench/results/2026-10-01/runA bench/results/2026-10-01/runB bench/results/2026-10-01/runC   # direction table</code></pre></div>

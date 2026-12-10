@@ -152,7 +152,7 @@
 </blockquote>
 <p>Recorded 2026-10-01. Read-only. No <code>devmap build</code>, no <code>cargo test</code>, no commit. Labels are from this session. <code>devmap dead</code> reports whole-tree freshness as unchecked; freshness below is from <code>devmap status</code>. Rust call resolution is about a quarter of sites on every tree, and every dead-code walk sets <code>walk_incomplete</code>, so a list with no high-confidence row is a lower bound.</p>
 <h2 id="1-index-freshness">1. Index freshness <a class="anchor" href="#1-index-freshness" aria-label="Link to this section">#</a></h2>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Root</th><th>Store</th><th>This session</th><th>Generation</th><th>Rust gross resolution</th><th><code>devmap dead</code></th></tr></thead>
 <tbody>
 <tr><td>ojas</td><td><code>.devcouncil/codeintel/devmap.sqlite</code></td><td>stale on <code>gpu.rs</code> at the first sample and at generation 492; generation 496 then reported fresh</td><td>479, then 492, then 496</td><td>237/1000 at gen 479 (3805 resolved, 12244 unresolved, 2750 explained); 236/1000 at gen 490</td><td>10 rows, all confidence 0.40; <code>truncated</code> false. First walk: 9664 of 13022. Later walk, same ten names: 9769 of 13140</td></tr>

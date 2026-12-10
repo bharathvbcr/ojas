@@ -152,7 +152,7 @@
 <p>It supports both the bit-identical <strong>Exact tier</strong> and the hardware-accelerated <strong>Fast tier</strong> (via <code>ojas-simd</code> and Apple Accelerate).</p>
 <hr>
 <h2 id="architectural-topology--execution-modes">Architectural Topology &amp; Execution Modes <a class="anchor" href="#architectural-topology--execution-modes" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" tabindex="0" role="region" aria-label="Diagram"><pre class="mermaid">flowchart TD
     subgraph Client[&#34;Execution Request&#34;]
         Op[&#34;Matrix Multiplication / Transformer Step&#34;]
     end
@@ -186,7 +186,7 @@
     Pool --&gt; Kernels</pre></figure>
 <hr>
 <h2 id="transformer-layer--optimizer-flow">Transformer Layer &amp; Optimizer Flow <a class="anchor" href="#transformer-layer--optimizer-flow" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" tabindex="0" role="region" aria-label="Diagram"><pre class="mermaid">flowchart TD
     subgraph LayerFlow[&#34;Transformer Forward Pass&#34;]
         X[&#34;Input Tensors [B, T, D]&#34;] --&gt; Norm1[&#34;RMSNorm (eps = 1e-6)&#34;]
         Norm1 --&gt; Proj[&#34;Q, K, V Projections (Packed GEMM)&#34;]

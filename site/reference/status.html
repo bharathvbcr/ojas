@@ -162,7 +162,7 @@
 <hr>
 <h2 id="changes-2026-10-06-to-2026-10-08-reported-from-git-history-suites-not-re-run">Changes 2026-10-06 to 2026-10-08 (reported from git history; suites not re-run) <a class="anchor" href="#changes-2026-10-06-to-2026-10-08-reported-from-git-history-suites-not-re-run" aria-label="Link to this section">#</a></h2>
 <p>Source: the 37 non-merge commits from <code>9668bfa</code> to <code>0e3254f</code> (<code>git log --since=2026-10-05 --no-merges</code>). This entry was written from those commit subjects and from the result files under <code>bench/results/</code>; this session did not re-run any test suite, so the test totals for these commits are unverified here. The counts in this page are the recorded runs listed under Current test counts.</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Area</th><th>Commits</th><th>What changed</th></tr></thead>
 <tbody>
 <tr><td>Qwen3.5 hybrid model</td><td><code>6a0a926</code>, <code>b363802</code>, <code>66c5e52</code></td><td>Gated DeltaNet and hybrid ops, sliding-window SDPA, bf16 Muon NS5; the hybrid-layer ops on tessl Metal kernels; the Qwen3.5 hybrid tower on <code>Tape</code> with sigmoid and GDN decay ops and per-group learning rates.</td></tr>
@@ -180,7 +180,7 @@
 <hr>
 <h2 id="changes-2026-10-25-to-2026-10-27-vision-spatial--sam-31-stack-prs-1-2-3-session-ojas-78">Changes 2026-10-25 to 2026-10-27: Vision, Spatial &amp; SAM 3.1 Stack (PRs #1, #2, #3, session ojas-78) <a class="anchor" href="#changes-2026-10-25-to-2026-10-27-vision-spatial--sam-31-stack-prs-1-2-3-session-ojas-78" aria-label="Link to this section">#</a></h2>
 <p>Source: 120 commits from <code>83d7a29</code> to <code>6abdb31</code> on <code>main</code>, merging PR #1 (<code>dc21254</code>, spatial ops), PR #2 (<code>85ffe0d</code>, encoder forward ops), PR #3 (<code>c4db546</code>/<code>d2922fb</code>, general attention), and the subsequent session ojas-78 waves (build report 78, kept outside this repository).</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Area</th><th>Commits</th><th>What changed</th></tr></thead>
 <tbody>
 <tr><td><strong>General attention</strong></td><td><code>982b206</code>, <code>fa5771c</code>, <code>819c015</code>, <code>e4b57f9</code>, <code>f5de4c0</code>, <code>47d3691</code>, <code>8a6c546</code>, <code>44555bc</code></td><td><code>attention_forward</code>, <code>attention_forward_saving</code>, and <code>attention_backward</code> with <code>AttentionOpts { causal, window, bias, key_lens }</code>: non-causal/bidirectional and cross-attention ($T_q \ne T_k$), broadcastable additive score bias $[B, H, T_q, T_k]$ with dedicated gradient pass, and per-batch key-length mask. CPU reference reuses row kernels. Metal acceleration routes plain D=32 and D=64 to <code>tessl encoder_attn</code>, pads shorter $Q$ for $T_q &lt; T_k \le 2.25 T_q$, uses split-K tiled kernels (<code>ojas_xattn_part_dD</code>/<code>combine</code>) for D=16 and 32 with bias (the saving form is refused with <code>CapacityExceeded</code> when the budget cannot hold their partials, the inference form runs the scalar kernel), and runs scalar <code>ojas_attn_gen_fwd</code> for causal, windowed and other head dims. Deferred faults accurately name <code>attention_forward</code>.</td></tr>
@@ -194,7 +194,7 @@
 <hr>
 <h2 id="changes-2026-10-28-to-2026-10-30-waves-68-softmax-collapse-encoder-backwards--pointwise-conv-commits-6abdb31-to-571dc7d">Changes 2026-10-28 to 2026-10-30: Waves 6–8, Softmax Collapse, Encoder Backwards &amp; Pointwise Conv (commits <code>6abdb31</code> to <code>571dc7d</code>) <a class="anchor" href="#changes-2026-10-28-to-2026-10-30-waves-68-softmax-collapse-encoder-backwards--pointwise-conv-commits-6abdb31-to-571dc7d" aria-label="Link to this section">#</a></h2>
 <p>Source: 152 commits from <code>6abdb31</code> to <code>571dc7d</code> on <code>main</code>, covering waves 6 through 8 of session <code>ojas-78</code>.</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Area</th><th>Commits</th><th>What changed</th></tr></thead>
 <tbody>
 <tr><td><strong>Encoder &amp; vision backwards</strong></td><td><code>8ad430d</code>, <code>667c89b</code>, <code>cded7b8</code>, <code>0631e56</code></td><td>Added seven <code>Backend</code> methods with default <code>Unsupported</code>: <code>layer_norm_backward</code>, <code>channel_layer_norm_backward</code>, <code>gelu_erf_backward</code>, <code>linear_bias_backward</code>, <code>broadcast_add_backward</code>, <code>broadcast_mul_backward</code>, <code>softmax_backward</code>, plus <code>AffineGrad</code> and <code>gelu_erf_backward_exact</code>. CPU implementations use ascending f64 sums rounded once. <code>Tape</code> ops wired: <code>Tape::layer_norm</code>, <code>channel_layer_norm</code>, <code>gelu_erf</code>, <code>linear_bias</code> (skips $dW$ when weight is frozen), <code>broadcast_add</code>, <code>broadcast_mul</code>, <code>scale</code>, <code>softmax</code>. Tested against 31 PyTorch 2.15 goldens (<code>ojas-oracle/fixtures/encoder_bwd/</code>). C-API gate pinned to 90 ops, 86 refused after cancel. <code>SAM_AUTOCAST_POLICY</code> expanded to 32 ops.</td></tr>
@@ -210,7 +210,7 @@
 <hr>
 <h2 id="changes-2026-10-31-to-2026-11-01-milestones-m1m5-unified-architecture-sam-31--gemma-kernels-gitpulse-workflows--e2e-parity">Changes 2026-10-31 to 2026-11-01: Milestones M1–M5 Unified Architecture, SAM 3.1 &amp; Gemma Kernels, GitPulse Workflows &amp; E2E Parity <a class="anchor" href="#changes-2026-10-31-to-2026-11-01-milestones-m1m5-unified-architecture-sam-31--gemma-kernels-gitpulse-workflows--e2e-parity" aria-label="Link to this section">#</a></h2>
 <p>Source: All 28 features delivered across <code>ojas</code>, <code>tessl</code>, and <code>SpikeTrack</code> with unanimous Reviewer/Challenger approval and clean Forensic Integrity Audits.</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Milestone</th><th>Scope</th><th>What changed</th></tr></thead>
 <tbody>
 <tr><td><strong>M1: Workflows &amp; Tooling</strong></td><td>Features 1–6</td><td>Read the GitPulse boards of <code>ojas</code>, <code>tessl</code> and <code>SpikeTrack</code>; only SpikeTrack&#39;s board was written (18 tasks imported, 1 added, 10 → 29). No ojas or tessl board task was created or changed, so this is a read, not a reconciliation, and no committed artifact records a 262-task count (<strong>unverified</strong>; 15 tasks across the three boards carry a null severity, so &#34;categorized&#34; overstates it). Shipped <code>scripts/dev_fast_check.sh</code> (137 lines, <code>91bdd6f</code>; the script&#39;s own banner targets <code>&lt; 15s</code> — <strong>no measured runtime is recorded anywhere in this repo</strong>), <code>scripts/parity_check.sh</code>, which exits non-zero when a cargo suite fails or runs zero tests, wraps the Metal suite in the hardware lock (<code>mac_heavy.sh</code>) when one is found, and under <code>OJAS_ALLOW_NO_GPU=1</code> off macOS skips Metal with exit 0 but closes with <code>INCOMPLETE, NOT A FULL PASS</code> (or <code>NOTHING RAN</code>) naming the skipped backend instead of <code>SUCCESS</code> (<code>scripts/parity_check_test.sh</code>), and developer guide <code>docs/WORKFLOWS.md</code>.</td></tr>
@@ -223,7 +223,7 @@
 <hr>
 <h2 id="changes-2026-11-02-to-2026-11-16-reported-from-git-history-and-a-read-of-the-code-suites-not-re-run">Changes 2026-11-02 to 2026-11-16 (reported from git history and a read of the code; suites not re-run) <a class="anchor" href="#changes-2026-11-02-to-2026-11-16-reported-from-git-history-and-a-read-of-the-code-suites-not-re-run" aria-label="Link to this section">#</a></h2>
 <p>Source: <code>git log --since=2026-11-02</code> on <code>main</code> (merge subjects up to <code>b7ecc97</code>, 2026-11-13) and the code at the 2026-11-16 working tree. No test suite was run for this entry, so it carries no test counts; the counts under Current test counts were re-recorded later, on 2026-12-05. Rows are taken from merge and commit subjects, except the <code>ojas-qwen35</code>, <code>ojas-cluster</code>, quantised-base (<code>Rec::LinearQ</code>), <code>OjasError</code> and <code>rust-version</code> facts, which were also read in the code at the 2026-11-16 working tree (not built or run).</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Area</th><th>Commits</th><th>What changed</th></tr></thead>
 <tbody>
 <tr><td>Qwen3.5 training route</td><td><code>f678ba7</code> (2026-10-31, in effect on <code>main</code> since)</td><td><code>ojas-qwen35</code> has no training step: <code>Qwen35Step</code>, its gradient bank and its host AdamW were retired (decision D5, <code>ojas-qwen35/src/lib.rs:1-12</code>). The crate keeps the config reader, tensor names, optimizer groups and the state-directory format. Qwen3.5 trains through <code>ojas_model::qwen35::TapeStepProvider</code> on CPU and Metal. The <code>StepProvider</code> contract is defined in <code>ojas-core/src/step.rs</code> and re-exported as <code>ojas_train::lappi::step</code>.</td></tr>
@@ -235,7 +235,7 @@
 </tbody></table></div>
 <h3 id="runs-on-2026-11-16-working-tree-not-a-commit">Runs on 2026-11-16 (working tree, not a commit) <a class="anchor" href="#runs-on-2026-11-16-working-tree-not-a-commit" aria-label="Link to this section">#</a></h3>
 <p>Run for the Go 1.27 bump (<code>go/go.mod</code>) and the documentation pass of 2026-11-16, on <code>b7ecc97</code> plus uncommitted changes. Those changes include owner work in progress in <code>ojas-core/src/step.rs</code>, <code>ojas-model</code>, <code>ojas-qwen35/tests</code> and <code>ojas-train</code>, so these runs describe that tree, not a commit. Every cargo and GPU step ran under <code>mac_heavy.sh</code> on the Apple M5 Pro with Go 1.27.4 and the stable Rust toolchain. The logs were not kept: <code>backups/docs-verify-tools/logs/</code> is empty, and the gitignored <code>backups/docs-verify-tools/results.txt</code> records only each step&#39;s exit status (0 for every row below), so the table gives no counts. These runs are not part of <code>docs/data/test-runs.json</code>, which is recorded whole from one run (see Current test counts).</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Command</th><th>Result</th></tr></thead>
 <tbody>
 <tr><td><code>cargo build -p ojas-gusset-engine</code></td><td>built</td></tr>
@@ -295,13 +295,13 @@
 <hr>
 <h2 id="in-process-go-client-test-suite">In-Process Go Client Test Suite <a class="anchor" href="#in-process-go-client-test-suite" aria-label="Link to this section">#</a></h2>
 <p><strong>Verified.</strong> <code>cargo build -p ojas-gusset-engine</code> then:</p>
-<div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>cd go &amp;&amp; PKG_CONFIG_PATH=&#34;$PWD&#34; go test -a -tags gusset_pkgconfig -count=1 -timeout 15m ./...</code></pre></div>
+<div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre tabindex="0" role="region" aria-label="bash code example"><code>cd go &amp;&amp; PKG_CONFIG_PATH=&#34;$PWD&#34; go test -a -tags gusset_pkgconfig -count=1 -timeout 15m ./...</code></pre></div>
 <p>Exited 0 with <strong>55 tests passed</strong> in the run of 2026-12-05.</p>
 <aside class="alert alert-caution"><p class="alert-title">Caution</p><p>The <code>-a</code> flag is required because Go&#39;s build cache does not track changes to external archives like <code>libgusset.a</code>. <code>go/gusset.pc</code> links Apple frameworks (<code>-framework Accelerate</code>, <code>-framework Metal</code>); on Linux machines point <code>PKG_CONFIG_PATH</code> to <code>go/linux</code>.</p>
 </aside>
 <hr>
 <h2 id="component-implementation-status">Component Implementation Status <a class="anchor" href="#component-implementation-status" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">flowchart LR
+<figure class="diagram" tabindex="0" role="region" aria-label="Diagram"><pre class="mermaid">flowchart LR
     subgraph Backends[&#34;Hardware Compute Backends&#34;]
         direction TB
         b1[&#34;ojas-cpu CpuBackend (Exact, or Fast with Accelerate)&#34;]
@@ -328,7 +328,7 @@
     Host --&gt; Backends</pre></figure>
 <hr>
 <h2 id="defect-countermeasures--hardening-invariants">Defect Countermeasures &amp; Hardening Invariants <a class="anchor" href="#defect-countermeasures--hardening-invariants" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" tabindex="0" role="region" aria-label="Diagram"><pre class="mermaid">flowchart TD
     subgraph InvariantChecks[&#34;Defensive Hardening Guarantees&#34;]
         C2[&#34;AdamW step counter overflow: next_step checked_add refuses u64::MAX&#34;]
         C3[&#34;All-ignored cross-entropy: Zero valid targets returns Err(NonFinite)&#34;]

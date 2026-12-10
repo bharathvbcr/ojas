@@ -151,7 +151,7 @@
 <p>Recorded 2026-10-02 by the &#34;Ojas system adaptive resources and hardening&#34; session. Labels: <strong>verified</strong> (a run on this machine covers it, or a test asserts it and its suite exited 0), <strong>inferred</strong> (read from source, not run), <strong>unverified</strong> (no run covers it).</p>
 <p>Machine: M5 Pro, 64 GiB, 18 CPUs in two performance levels (6 &#34;Super&#34; + 12 &#34;Performance&#34;), macOS (Darwin 27.0). Load average 10–25 during every run below, from peer sessions, so any timing here is a lower bound.</p>
 <h2 id="audit-findings">Audit findings <a class="anchor" href="#audit-findings" aria-label="Link to this section">#</a></h2>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>ID</th><th>Finding</th><th>Evidence</th><th>Status</th></tr></thead>
 <tbody>
 <tr><td>A1</td><td>The host probe and the plan were unwired. <code>probe_host</code> and <code>ResourcePlan::derive</code> had only test callers; no backend, capi op or Go call read them. Nothing in ojas adapted to the machine.</td><td>DevMap <code>devmap_neighbors</code> (callers: tests only), confirmed with <code>rg -uu</code> over the tree including <code>go/</code></td><td>verified, fixed (see C1–C4)</td></tr>
@@ -165,7 +165,7 @@
 <tr><td>A9</td><td>DevMap dead-symbol pass: nothing in <code>ojas-device</code> flagged (test callers count, which is why A1 never appeared as dead code). High-confidence rows are in other lanes: <code>wireSegmented</code>/<code>wireTabs</code> in <code>site/assets/ojas.js</code> and <code>docs/assets/ojas.js</code>, <code>GENERATED_DIR</code> in <code>ojas-oracle/python/common.py</code>.</td><td><code>devmap_dead_symbols</code>; the answer carried <code>walk_incomplete</code> (50,682 unresolved sites repo-wide)</td><td>recorded, not acted on</td></tr>
 </tbody></table></div>
 <h2 id="changes">Changes <a class="anchor" href="#changes" aria-label="Link to this section">#</a></h2>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>ID</th><th>Change</th><th>Where</th></tr></thead>
 <tbody>
 <tr><td>C1</td><td><code>probe_system()</code> → <code>SystemProfile { memory, cpu, architecture, pressure }</code>. <code>CpuTopology</code>: logical, physical, usable CPUs; core clusters fastest first with L1d, L2 and CPUs per L2; L3, cache line, page size; cgroup CPU quota. macOS reads <code>hw.perflevelN.*</code>; Linux reads <code>/sys/devices/system/cpu</code> (Intel <code>cpu_core</code>/<code>cpu_atom</code>, arm64 <code>cpu_capacity</code>). Every field fails on its own to <code>Unknown</code>.</td><td><code>ojas-device/src/{system,topology,sysctl}.rs</code></td></tr>
@@ -232,7 +232,7 @@
 </li>
 </ul>
 <h3 id="what-ojas-sees-on-this-machine">What ojas sees on this machine <a class="anchor" href="#what-ojas-sees-on-this-machine" aria-label="Link to this section">#</a></h3>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th></th><th></th></tr></thead>
 <tbody>
 <tr><td>RAM</td><td>64 GiB total, 43.3 GB available (free + inactive) at 10:55</td></tr>
@@ -247,7 +247,7 @@
 </tbody></table></div>
 <h2 id="review-round-fable">Review round (Fable) <a class="anchor" href="#review-round-fable" aria-label="Link to this section">#</a></h2>
 <p>An independent review (claude-fable-5-1, read-only) found these; each was checked against the code before acting.</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>ID</th><th>Finding</th><th>Action</th></tr></thead>
 <tbody>
 <tr><td>R1</td><td>cgroup <code>memory.current</code> counts page cache, so a container that has just read a large model sits near its limit and the plan&#39;s budget collapses toward 0.</td><td>Fixed: the room now uses the working set, <code>current − inactive_file</code> (v1 <code>total_inactive_file</code>) from <code>memory.stat</code>, as the kubelet does; an unreadable <code>memory.stat</code> keeps the raw figure. Tests: <code>page_cache_does_not_count_against_the_cgroup_room</code> (by the old formula, limit − current, the room was 0.1 GiB; it is now 3.1 GiB. Not run against the old code), <code>an_unreadable_memory_stat_keeps_the_raw_usage</code>. This raises the room relative to the previous code, but only by pages the kernel reclaims before an OOM kill.</td></tr>
@@ -262,7 +262,7 @@
 </tbody></table></div>
 <h3 id="review-round-2-fable">Review round 2 (Fable) <a class="anchor" href="#review-round-2-fable" aria-label="Link to this section">#</a></h3>
 <p>The same reviewer re-read the fixes. Verdict: B1–B5 and R6 closed. It found that the R1, R2, R4 and R6 tests fail against the pre-fix code (read, not run). Three follow-ups:</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>ID</th><th>Finding</th><th>Action</th></tr></thead>
 <tbody>
 <tr><td>N1</td><td>A <code>memory.stat</code> claiming more <code>inactive_file</code> than the usage file held gave a working set of 0, so the whole limit was room: fail-open on contradictory input.</td><td>Fixed: the raw usage is kept when <code>inactive_file &gt; current</code>. The test row now expects 900 (it expected 0 before). An exact-usage row was added.</td></tr>
@@ -276,7 +276,7 @@
 <p>All verified on this machine: <code>ojas-device</code> <strong>61 passed</strong>; clippy <code>-D warnings</code> clean for macOS, Linux x86_64 and Windows; <code>ojas-capi</code> <strong>71 passed</strong> (including the bandwidth-flag and unknown-flag tests); clippy clean on capi, device and metal; <code>ojas-metal --lib</code> <strong>53 passed</strong>; <code>ojas-gusset-engine</code> built; <code>go vet</code> clean; <code>go test -a</code> <strong>ok in 18.6 s</strong> (including <code>SystemProfile(ctx, 0, true)</code> returning a memory-bound thread count within the ceiling); <code>FuzzDecodeProfile</code> 3,367,234 executions in 15 s, no failure.</p>
 <h3 id="review-round-3-fable-the-open-decisions">Review round 3 (Fable): the open decisions <a class="anchor" href="#review-round-3-fable-the-open-decisions" aria-label="Link to this section">#</a></h3>
 <p>The same reviewer (read-only; no Bash or DevMap in that run) was asked for a recommendation on each open decision. A6 and the Go helper are under Decisions. One finding was a bug:</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>ID</th><th>Finding</th><th>Action</th></tr></thead>
 <tbody>
 <tr><td>G1</td><td>With no L3 reported, <code>CacheBudget</code> put the L2 in as the last-level cache, so <code>mc</code> (half of a core&#39;s L2 share) and <code>nc</code> (half of the &#34;last level&#34;) were sized from the same cache. On this machine that is six 0.67 MiB A blocks plus a 4 MiB B panel in one 8 MiB L2, and 28 MiB if each thread packs its own panel, as <code>ojas-cpu</code> does. The published <code>nc 2848</code> was that figure. Neither test caught it: one asserted 2848, and the sweep checked <code>mc</code> and <code>nc</code> independently.</td><td>Fixed: <code>CacheBudget</code> carries <code>l3</code> (only when the OS reports one) in place of <code>l2</code> and <code>last_level</code>, and <code>GemmBlocks::nc</code> is <code>Option&lt;usize&gt;</code>, <code>None</code> without an L3; <code>kc</code> and <code>mc</code> are unchanged. The wire field <code>LastLevelBytes</code> became <code>L3Bytes</code> (Go <code>Profile.L3Bytes</code>), so Go and Rust report the same fact. Tests: <code>m5_pro_numbers_give_blocks_that_fit</code> now expects <code>nc: None</code>, and <code>a_reported_l3_sizes_the_b_panel_and_nothing_else_does</code> checks that a machine without its L3 keeps <code>kc</code> and loses <code>nc</code> however large its L2 is. Against the pre-fix code these fail by not compiling (<code>nc</code> was a <code>usize</code>); the old code returned 2848 for the same input, so there was also a behavioral failure.</td></tr>
@@ -343,7 +343,7 @@
 <p>Recorded 2026-10-02 (evening) by the &#34;Ojas system adaptive hardening&#34; session, which took over this lane. The goal: a run that cannot fit is refused before compute is spent, never killed or poisoned part-way, and the plan acts on what it measures. Same labels as above.</p>
 <h2 id="audit-findings-1">Audit findings <a class="anchor" href="#audit-findings-1" aria-label="Link to this section">#</a></h2>
 <p>Four read-only audits ran: training/inference preflight, budget coverage across backends, the probe and plan, and thread adaptivity. The audit subagents had no DevMap tools, so their caller lists come from Grep over tracked source. DevMap itself then failed mid-session (see Gaps). Each finding below was checked against the code before acting.</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>ID</th><th>Finding</th><th>Evidence</th><th>Status</th></tr></thead>
 <tbody>
 <tr><td>P1</td><td>An optimizer refusal poisoned the trainer. Muon reserves its scratch inside <code>apply</code>, after AdamW has already updated earlier slots, so a <code>CapacityExceeded</code> there left parameters partly updated, and a poisoned trainer cannot Save. Forward, backward and clip were already transactional (they change nothing the trainer owns).</td><td><code>trainer.rs</code> <code>run</code>: only <code>apply</code>/<code>finish</code> set <code>Poisoned</code>; CPU <code>backend.rs</code> <code>headroom(muon_scratch)</code>, Metal <code>6n+3r²+2048</code>, wgpu <code>job.scratch</code></td><td>verified; fixed (C8)</td></tr>
@@ -365,7 +365,7 @@
 <tr><td>D9</td><td>Found by the ojas-78 gauge card (ft-bd5d290e). <code>partial_allocations_are_released_after_the_final_refusal</code> and <code>scratch_cap_is_not_clamped</code> compare tessl&#39;s <code>current_allocated_bytes</code> before and after. That is <code>MTLDevice.currentAllocatedSize</code> on the one system default device, so any sibling lib test&#39;s runtime moved the figure between the two reads: the first failed 2 of 10 <code>--test-threads=8</code> runs of the <code>ojas-metal</code> lib, and CI hid the rest with <code>--test-threads=1</code>. The same race sat in <code>dropped_partial_buffers_count_toward_a_wait_trigger</code> (a window delta against <code>retrying</code>&#39;s own) and <code>memory_probe_tracks_residency_and_plans_one_shared_budget</code> (a per-runtime peak against the process-wide figure). The code under test was never wrong.</td><td><code>ojas-metal/src/adversarial_oom.rs</code>, <code>gpu.rs</code> and <code>backend.rs</code> tests; with a sibling runtime opened inside the window, both comparison tests fail deterministically on the unmodified code</td><td>verified; fixed (C20)</td></tr>
 </tbody></table></div>
 <h2 id="changes-1">Changes <a class="anchor" href="#changes-1" aria-label="Link to this section">#</a></h2>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>ID</th><th>Change</th><th>Where</th></tr></thead>
 <tbody>
 <tr><td>C7b</td><td><code>Budget::peak_bytes</code> / <code>reset_peak</code>: a high-water mark that records each charge&#39;s exact value, so concurrent releases cannot hide a peak. A refused charge raises no peak on any level, and a peak is never below the live bytes it saw. <code>Budget::check_room(bytes)</code>: a read-only, point-in-time &#34;would this fit the whole chain&#34; query; it moves no counter and no peak. A child charges itself first and then each ancestor, after a read-only check of the whole chain, so a refused request or a preflight never takes room on a shared ancestor and a sibling&#39;s charge is not refused by it (E6).</td><td><code>ojas-core/src/budget.rs</code></td></tr>
@@ -451,7 +451,7 @@
 <h1 id="gpu-memory-accounting-2026-10-07">GPU memory accounting (2026-10-07) <a class="anchor" href="#gpu-memory-accounting-2026-10-07" aria-label="Link to this section">#</a></h1>
 <p>Task <code>ft-748ed8b545133b8290a2c4714916a5cf</code>, worktree <code>wire-gpu-memory-probes-into-resourceplan-ce0a01d4</code>. A budget that never consulted the device could admit a plan the device cannot hold; this round wires the probes into the plan and makes the uncharged GPU memory bounded, reported or trimmable.</p>
 <h2 id="findings-re-read-before-the-change">Findings (re-read before the change) <a class="anchor" href="#findings-re-read-before-the-change" aria-label="Link to this section">#</a></h2>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>ID</th><th>Finding</th><th>Evidence</th></tr></thead>
 <tbody>
 <tr><td>G1</td><td>Every <code>ResourcePlan::derive</code> in capi passed <code>&amp;[] as &amp;[NoProbe]</code>; GPU sessions ran on the caller&#39;s budget (or <code>DEFAULT_BUDGET_BYTES</code>) whatever the device held.</td><td><code>load.rs:282</code>, <code>profile.rs:129</code>; failing-first run below</td></tr>
@@ -463,7 +463,7 @@
 <tr><td>G7</td><td>A wgpu context drop that timed out held its queue, device and a thread with nothing counting or bounding them.</td><td><code>context.rs</code> <code>Inner::drop</code></td></tr>
 </tbody></table></div>
 <h2 id="changes-2">Changes <a class="anchor" href="#changes-2" aria-label="Link to this section">#</a></h2>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>ID</th><th>Change</th><th>Where</th></tr></thead>
 <tbody>
 <tr><td>H1</td><td><code>MemoryProbe::pool_cache_bytes</code> (default <code>Unknown</code>). <code>ResourcePlan</code> gains <code>caller_budget_bytes</code>, <code>device_pool_cache</code>, and <code>device_budget(device)</code>: the caller&#39;s number cut by the device&#39;s room (memory less residency less pool cap), starting from <code>budget_bytes</code> for a device that shares host memory and from the caller&#39;s number for a discrete one. Never widened.</td><td><code>ojas-device/src/plan.rs</code></td></tr>
@@ -524,7 +524,7 @@
 <h1 id="honest-device-memory-2026-10-10">Honest device memory (2026-10-10) <a class="anchor" href="#honest-device-memory-2026-10-10" aria-label="Link to this section">#</a></h1>
 <p>Task <code>ft-748ed8b545133b8290a2c4714916a5cf</code> (<code>tasks/gp-device-memory-probes.md</code>), worktree <code>honest-device-memory-uncharged-metal-hyb-44d9debd</code>: the criteria the 2026-10-07 round left open. Memory the device allocates for a call is charged to the call, or bounded and documented; a budget the plan cut is visible to the caller; and the Linux pressure path runs from a committed script instead of a one-off manual run.</p>
 <h2 id="findings-re-read-before-the-change-1">Findings (re-read before the change) <a class="anchor" href="#findings-re-read-before-the-change-1" aria-label="Link to this section">#</a></h2>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>ID</th><th>Finding</th><th>Evidence</th></tr></thead>
 <tbody>
 <tr><td>J1</td><td>Metal&#39;s row-local hybrid ops (causal conv1d, gated RMS norm, forward and backward) read whole buffers, so <code>Worker::whole</code> copied every operand not at offset 0 into a fresh, uncharged buffer. The forwards charged no scratch and the backwards only their partials.</td><td><code>device.rs</code> <code>whole</code>; failing-first run below</td></tr>
@@ -535,7 +535,7 @@
 <tr><td>J6</td><td>Linux PSI and architecture were proven by a manual run that read <code>Normal</code> only; no committed runner, and no live <code>E_PRESSURE</code>.</td><td>2026-10-07 Gaps above</td></tr>
 </tbody></table></div>
 <h2 id="changes-3">Changes <a class="anchor" href="#changes-3" aria-label="Link to this section">#</a></h2>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>ID</th><th>Change</th><th>Where</th></tr></thead>
 <tbody>
 <tr><td>K1</td><td>One rule for when the device copies an operand: <code>ReadAs::Whole</code> (tessl&#39;s row-local kernels; any offset but 0) or <code>ReadAs::Matrix</code> (tessl&#39;s GEMMs; any offset off 16 bytes), <code>copied_at</code>/<code>Arg::copied</code>. The device thread&#39;s <code>wholes</code> and <code>mat</code> copy by it, and the backend charges by it (<code>copied_elems</code>), so the copy and its charge cannot drift apart. Conv1d and gated RMS norm (forward and backward) charge their copies as scratch; <code>linear</code> charges its matrix copies, <code>linear_backward</code> charges <code>x</code>, <code>w</code> and <code>gy</code> copies (it now goes through <code>outputs</code> with that scratch instead of <code>two</code>), and the gate forward and backward add their GEMM copies to their partials.</td><td><code>ojas-metal/src/{link,device,backend}.rs</code></td></tr>
@@ -659,7 +659,7 @@
 </ul>
 </li>
 <li><p><strong>What the freed trigger costs a real step</strong> (nanolab 124M, batch 4, seq 1024, 4 micro-batches, 16 GiB budget, release, <code>metal_waits</code> <code>nanolab_124m_step_waits_by_trigger</code>, one run of 3 steps per tree, not an interleaved A/B):</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Tree</th><th style="text-align:right"><code>mem_cap</code></th><th style="text-align:right"><code>freed</code></th><th style="text-align:right">Total waits per step</th><th style="text-align:right">Step time</th><th style="text-align:right">Peak</th></tr></thead>
 <tbody>
 <tr><td>This change</td><td style="text-align:right">38</td><td style="text-align:right">7</td><td style="text-align:right">51</td><td style="text-align:right">3.66 s</td><td style="text-align:right">6627 MiB</td></tr>

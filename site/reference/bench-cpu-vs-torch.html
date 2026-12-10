@@ -151,7 +151,7 @@
 <blockquote><p>Charts of every run in <code>bench/results</code>, one per result folder, are in <a href="bench-plots.html">bench-plots.md</a>.</p>
 </blockquote>
 <p>Wall time of one forward, backward, and AdamW step. The graph is the regression test in <code>ojas-cpu/tests/torch_ref.rs</code>: RMSNorm (eps <code>1e-6</code>), bias-free linear <code>y = x @ W.T</code>, half-split RoPE, causal SDPA with scale <code>1/sqrt(d)</code> and one head, mean cross-entropy, backward, then AdamW on <code>wq</code> (weight decay 0.1) and the norm weight (weight decay 0). The learning rate is <code>6e-4</code> times the cosine multiplier at step 8 (warmup 4, total 20). <code>wk</code>, <code>wv</code>, and <code>wo</code> receive weight gradients and are not written by AdamW. Moments start at zero.</p>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" tabindex="0" role="region" aria-label="Diagram"><pre class="mermaid">flowchart TD
     subgraph BenchmarkGraph[&#34;Regression Benchmark Graph (torch_ref.rs)&#34;]
         In[&#34;Input x [B, T, D]&#34;] --&gt; Norm[&#34;RMSNorm (eps = 1e-6)&#34;]
         Norm --&gt; Lin[&#34;Linear Projection (y = x @ W.T)&#34;]
@@ -166,7 +166,7 @@
 </aside>
 <hr>
 <h2 id="toolchain--system-profile">Toolchain &amp; System Profile <a class="anchor" href="#toolchain--system-profile" aria-label="Link to this section">#</a></h2>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Component</th><th>Verified Value</th></tr></thead>
 <tbody>
 <tr><td><strong>rustc</strong></td><td><code>rustc 1.98.0 (88d9e12ae 2026-08-18)</code></td></tr>
@@ -179,7 +179,7 @@
 <p>Release profile from the workspace <code>Cargo.toml</code>: <code>panic = &#34;unwind&#34;</code>, <code>overflow-checks = true</code>.</p>
 <hr>
 <h2 id="commands">Commands <a class="anchor" href="#commands" aria-label="Link to this section">#</a></h2>
-<div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>cd &lt;BASE&gt;/research/ojas
+<div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre tabindex="0" role="region" aria-label="bash code example"><code>cd &lt;BASE&gt;/research/ojas
 cargo test -p ojas-cpu --release --test torch_ref -- --nocapture --test-threads=1
 python3 /tmp/ojas_cpu_bench.py</code></pre></div>
 <p>The second invocation repeated <code>one_step_wall_time</code> only, then the same python script. <code>ojas-cpu</code> already built; criterion was not added.</p>
@@ -192,7 +192,7 @@ python3 /tmp/ojas_cpu_bench.py</code></pre></div>
 <p>The larger shape has no frozen tensor file. The Rust run checked that its loss was finite (<code>4.852497</code> with the test&#39;s own generator). That value is not a torch match.</p>
 <hr>
 <h2 id="progression-of-latency-optimizations">Progression of Latency Optimizations <a class="anchor" href="#progression-of-latency-optimizations" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">flowchart LR
+<figure class="diagram" tabindex="0" role="region" aria-label="Diagram"><pre class="mermaid">flowchart LR
     subgraph StepEvolution[&#34;Larger Step Latency Evolution (B=2, T=32, d=64)&#34;]
         V0[&#34;Initial: 8.67 ms&#34;] --&gt; V1[&#34;Linear Kernel: 2.93 ms&#34;]
         V1 --&gt; V2[&#34;Attention Bwd: 1.70 ms&#34;]
@@ -207,7 +207,7 @@ python3 /tmp/ojas_cpu_bench.py</code></pre></div>
 <li>Larger: <code>B=2</code>, <code>T=32</code>, <code>d=64</code>, 1 head, <code>vocab=128</code>. 20 calls, drop the first 4, median of 16.
 </li>
 </ul>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Run</th><th>Shape</th><th style="text-align:right">Rust median</th><th style="text-align:right">Torch CPU median</th></tr></thead>
 <tbody>
 <tr><td>1</td><td>tiny</td><td style="text-align:right"><code>4.572900000e-5</code> s</td><td style="text-align:right"><code>1.755520498e-3</code> s</td></tr>
@@ -219,7 +219,7 @@ python3 /tmp/ojas_cpu_bench.py</code></pre></div>
 <hr>
 <h3 id="final-optimized-step-latency-linear-tiles-rmsnorm-rope-view-reshape">Final Optimized Step Latency (Linear Tiles, RMSNorm, RoPE, View Reshape) <a class="anchor" href="#final-optimized-step-latency-linear-tiles-rmsnorm-rope-view-reshape" aria-label="Link to this section">#</a></h3>
 <p>After applying contiguous register tiling, slice-based RMSNorm/RoPE, and zero-copy <code>Tensor::view</code> reshapes:</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Run</th><th>Shape</th><th style="text-align:right">Rust median</th><th style="text-align:right">Torch CPU median</th></tr></thead>
 <tbody>
 <tr><td>1</td><td>tiny</td><td style="text-align:right"><code>2.245800000e-5</code> s (~22.5 µs)</td><td style="text-align:right"><code>3.540420003e-4</code> s (~354 µs)</td></tr>
@@ -227,7 +227,7 @@ python3 /tmp/ojas_cpu_bench.py</code></pre></div>
 <tr><td>2</td><td>tiny</td><td style="text-align:right"><code>2.245900000e-5</code> s (~22.5 µs)</td><td style="text-align:right"><code>4.868955002e-4</code> s (~487 µs)</td></tr>
 <tr><td>2</td><td>larger</td><td style="text-align:right"><code>4.546040000e-4</code> s (~455 µs)</td><td style="text-align:right"><code>4.629169998e-4</code> s (~463 µs)</td></tr>
 </tbody></table></div>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" tabindex="0" role="region" aria-label="Diagram"><pre class="mermaid">flowchart TD
     subgraph Breakdown[&#34;Larger Step Latency Breakdown (Final Optimizations)&#34;]
         LinBwd[&#34;Linear Backward: 129.2 µs&#34;]
         LinFwd[&#34;Linear Forward: 79.1 µs&#34;]
@@ -241,7 +241,7 @@ python3 /tmp/ojas_cpu_bench.py</code></pre></div>
 <h2 id="single-linear-projection-benchmark">Single Linear Projection Benchmark <a class="anchor" href="#single-linear-projection-benchmark" aria-label="Link to this section">#</a></h2>
 <p>Evaluating single <code>linear</code> operations at training dimensions. Both timers measure forward (<code>y = x @ W.T</code>) or backward (<code>grad_x</code> and <code>grad_w</code>). Rust uses <code>CpuBackend::with_threads(..., 6)</code>. Torch uses <code>torch.nn.functional.linear</code> with 6 threads.</p>
 <h3 id="earlier-medians-exact-only-before-the-2026-10-01-overhead-work">Earlier medians (Exact only, before the 2026-10-01 overhead work) <a class="anchor" href="#earlier-medians-exact-only-before-the-2026-10-01-overhead-work" aria-label="Link to this section">#</a></h3>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Shape</th><th style="text-align:right">Rust fwd</th><th style="text-align:right">Torch fwd</th><th style="text-align:right">Rust bwd</th><th style="text-align:right">Torch bwd</th></tr></thead>
 <tbody>
 <tr><td><strong>64×64×128</strong></td><td style="text-align:right">35.2 µs</td><td style="text-align:right">5.2 µs</td><td style="text-align:right">51.4 µs</td><td style="text-align:right">16.2 µs</td></tr>
@@ -250,7 +250,7 @@ python3 /tmp/ojas_cpu_bench.py</code></pre></div>
 </tbody></table></div>
 <h3 id="2026-10-01-both-tiers-symmetric-min-of-n">2026-10-01: both tiers, symmetric min-of-N <a class="anchor" href="#2026-10-01-both-tiers-symmetric-min-of-n" aria-label="Link to this section">#</a></h3>
 <p>Apple M5 Pro (6 P-cores, 12 E-cores), load average 21–33 from other applications, so read the columns against each other, not as absolute speeds. Every cell is the minimum over 4 interleaved process pairs (baseline, current, baseline, ...), each itself a min of 30 forward and 15 backward calls. Torch is the same statistic (min of 30), run in the same window. &#34;Before&#34; is a frozen copy of the tree taken before this work; it is not a commit, so it cannot be rebuilt from git.</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>6 threads</th><th style="text-align:right">Exact before</th><th style="text-align:right">Exact now</th><th style="text-align:right">Fast before</th><th style="text-align:right">Fast now</th><th style="text-align:right">Torch</th></tr></thead>
 <tbody>
 <tr><td>64×64×128 fwd</td><td style="text-align:right">27 µs</td><td style="text-align:right">28 µs</td><td style="text-align:right">25 µs</td><td style="text-align:right">19 µs</td><td style="text-align:right">5 µs</td></tr>
@@ -263,14 +263,14 @@ python3 /tmp/ojas_cpu_bench.py</code></pre></div>
 <p>¹ Three independent runs, each 4 interleaved pairs with torch run in the same window. Fast forward at 512×768×768: before 1.52 / 1.23 / 1.14 ms, now 0.77 / 0.62 / 0.66 ms, torch 1.17–1.20 / 1.26–1.31 / 0.81–0.87 ms. Fast forward was faster than torch in all three runs. Fast backward was 2.55 / 2.47 / 1.32 ms against torch 2.25–2.29 / 2.50–2.76 / 1.72–2.29 ms: parity within the noise, not a win. An earlier A/B by the CPU lane read &#34;no change&#34; at this shape (1.386 → 1.390 ms). That compared the minima of the two sides, and the baseline&#39;s minimum was one outlier pair. In 4 of its 5 six-thread pairs the live tree was faster (1.39–1.50 ms against 1.74–1.92 ms), and its harness was built at 16:32, before the lane&#39;s last allocation changes landed (<code>prof-out/live1.txt</code> (a gitignored lane file, not kept)). Exact gains were 1.13–1.29× in every run.</p>
 <p>At 18 threads, Exact 512×768×768 went from 1.85 to 1.44 ms forward and from 3.58 to 2.94 ms backward.</p>
 <p>Committed reproduction of the &#34;now&#34; and &#34;Torch&#34; columns (medians rather than minimums):</p>
-<div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>OJAS_BENCH_THREADS=6 cargo test -p ojas-cpu --release --test bench_cpu -- --ignored --nocapture --test-threads=1 linear_wall_time_matrix</code></pre></div>
-<div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>python3 ojas-cpu/benches/torch_linear.py --threads 6</code></pre></div>
+<div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre tabindex="0" role="region" aria-label="bash code example"><code>OJAS_BENCH_THREADS=6 cargo test -p ojas-cpu --release --test bench_cpu -- --ignored --nocapture --test-threads=1 linear_wall_time_matrix</code></pre></div>
+<div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre tabindex="0" role="region" aria-label="bash code example"><code>python3 ojas-cpu/benches/torch_linear.py --threads 6</code></pre></div>
 <p>What changed: <code>Tensor::to_f32_vec</code> and <code>to_u32_vec</code> decode with a vector copy, about 8× faster (<code>ojas-core/tests/bench_decode.rs</code>). Finite scans got cheaper. Transposed operands pack 4×4 at a time. The first reduction block starts from zero instead of loading C. <code>plan</code> makes up to 6 tiles per thread instead of 2. Linear outputs are charged to the budget for as long as they are held.</p>
 <p><strong>Why Exact cannot reach torch here.</strong> Torch&#39;s CPU <code>linear</code> on this build calls Accelerate (<code>BLAS_INFO=accelerate</code>), which runs on the matrix unit. Accelerate alone does 512×768×768 in 0.41 ms (<code>cargo run --release -p ojas-simd --example bench --features accelerate</code>, about 1.47 TFLOP/s). The Exact contract (separate multiply and add, ascending <code>k</code>) takes two vector instructions per multiply-add. Its micro-kernel measured 33.2 GMAC/s per P-core on L1-resident panels, against 63.5 for the FMA kernel; that is the FP-pipe bound for each. Six P-cores at 33 GMAC/s put a floor of about 1.5 ms on 512×768×768. Exact is the reproducible reference tier; Fast is the tier to compare with torch. Since 2026-10-01 Fast is the <code>CpuBackend</code> default and Exact is opt-in (<code>.with_numerics(Numerics::Exact)</code>).</p>
 <p><strong>Where Fast still loses.</strong> At 512×768×768, Fast backward is about 80% inside Accelerate (<code>sample</code> profile). The rest is the input finite scans, the output copy into a <code>Tensor</code>, and the input decode. All three come from the byte-backed <code>Tensor</code> storage, which needs a decoded copy per operand. Since 2026-10-01 the macOS cutoff is 2¹³ multiply-adds, not 2²¹ (<code>ojas_cpu::FAST_WHOLE_CALL_MACS</code>); see the next section.</p>
 <p><strong>Small and decode GEMMs (2026-10-01).</strong> <code>gemm.rs::bench_packed_against_accelerate</code> times the packed FMA kernel against one Accelerate call on the same operands, interleaved, at 6 threads and at 1. The two tie at 4K–8K multiply-adds (16×16×32: 0.41–0.53 against 0.47 µs over two runs). Above that Accelerate wins: 1.6× at 24³, 5× at 64×64×128, and 27–41× at 1×768×768, where the packed path re-packs the whole weight for one row. Fast now sends every product of at least 2¹³ multiply-adds to Accelerate on macOS. Below that, and for every product off macOS below 2²¹, the bits are the packed FMA chain and do not depend on the thread count.</p>
 <p>One-row linears (decode, nanolab widths, 6 threads, minimum over 3 interleaved rounds, load 12–13):</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Op</th><th style="text-align:right">Cutoff 2²¹</th><th style="text-align:right">Cutoff 2¹³</th><th style="text-align:right">Torch</th></tr></thead>
 <tbody>
 <tr><td>1×768→768 fwd / bwd</td><td style="text-align:right">174 / 299 µs</td><td style="text-align:right"><strong>58 / 167 µs</strong></td><td style="text-align:right">8.1 / 58 µs</td></tr>
@@ -279,12 +279,12 @@ python3 /tmp/ojas_cpu_bench.py</code></pre></div>
 </tbody></table></div>
 <p>The outputs are bit-identical to torch&#39;s, since both call Accelerate&#39;s <code>sgemm</code> (<code>--parity</code> max_abs 0). Accelerate itself takes about 4.5 µs of the 58 µs forward. Most of the rest was copying and NaN-scanning the 2.4 MB weight on every call. <a href="typed-storage-plan.html">Typed storage</a> step 2 removed the copy (2026-10-02): 1×768→768 forward 56→35 µs against the step-1 build, 5 interleaved rounds at load 21–34. The NaN scan of the weight went with the cached finite flag (2026-10-02, <code>Tensor::all_finite_cached</code>): a weight is scanned once and then not again until it is written. These decode rows have not been re-timed since. Training-shape rows did not move: attention and the block were already above 2²¹ (SDPA fwd 2.70 against 2.93 ms, block step 123.7 against 122.8 ms, within noise).</p>
 <p>Reproduce:</p>
-<div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>cargo test -p ojas-cpu --release --lib bench_packed_against_accelerate -- --ignored --nocapture --test-threads=1</code></pre></div>
-<div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>OJAS_BENCH_OPS=linear_dec_qkvo,linear_dec_up,linear_dec_down OJAS_BENCH_THREADS=6 cargo test -p ojas-cpu --release --test bench_ops -- --ignored --nocapture --test-threads=1</code></pre></div>
+<div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre tabindex="0" role="region" aria-label="bash code example"><code>cargo test -p ojas-cpu --release --lib bench_packed_against_accelerate -- --ignored --nocapture --test-threads=1</code></pre></div>
+<div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre tabindex="0" role="region" aria-label="bash code example"><code>OJAS_BENCH_OPS=linear_dec_qkvo,linear_dec_up,linear_dec_down OJAS_BENCH_THREADS=6 cargo test -p ojas-cpu --release --test bench_ops -- --ignored --nocapture --test-threads=1</code></pre></div>
 <hr>
 <h2 id="muon-bf16-newton-schulz-rounding-folded-into-the-combination-passes-2026-10-25">Muon bf16 Newton-Schulz: rounding folded into the combination passes (2026-10-25) <a class="anchor" href="#muon-bf16-newton-schulz-rounding-folded-into-the-combination-passes-2026-10-25" aria-label="Link to this section">#</a></h2>
 <p><code>0a8f76a</code> rounds <code>A²</code> and <code>B·X</code> where the combination passes read them, instead of in two separate passes. The result is bit identical (ojas-oracle <code>ojas_cpu_bf16_muon_step_matches_stock_nanolab</code>). In a 5-round interleaved A/B against <code>42d5a9f</code> (6 threads, Fast; <a href="https://github.com/bharathvbcr/ojas/blob/main/bench/results/2026-10-25-cpu-muon-bf16-fold/README.md" rel="noopener"><code>bench/results/2026-10-25-cpu-muon-bf16-fold</code></a>), the unchanged f32 rows give a noise floor of 0.96–1.09 per round:</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>shape</th><th style="text-align:right">bf16 base / new, min-of-mins ms</th><th style="text-align:right">median new/base</th><th>new faster in</th><th>bf16 over f32, base → new</th></tr></thead>
 <tbody>
 <tr><td>768x768</td><td style="text-align:right">11.537 / 11.060</td><td style="text-align:right">0.940</td><td>5/5</td><td>1.38x → 1.32x</td></tr>
@@ -297,7 +297,7 @@ python3 /tmp/ojas_cpu_bench.py</code></pre></div>
 <p><strong>Parity:</strong> 124 of 127 outputs are within tolerance of torch. The other three are the clip norm and two outputs scaled by it, where torch is the one that is off: against an f64 evaluation of the same 123.7M gradients, ojas&#39;s norm is within 5.5e-9 and torch&#39;s f32 norm is 1.6e-3 low (<code>PARITY_F64</code>).</p>
 <p><strong>Training block:</strong> step (forward and backward) 41.5 ms against torch&#39;s 43.1 ms with its default SDPA (0.96) and 55.1 ms with MATH SDPA (0.75); forward 14.4 against 14.4 (0.99).</p>
 <p>Where ojas is behind, ms (ratio):</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Case</th><th style="text-align:right">ojas</th><th style="text-align:right">torch</th><th style="text-align:right">ojas / torch</th></tr></thead>
 <tbody>
 <tr><td>add backward</td><td style="text-align:right">0.099</td><td style="text-align:right">0.0075</td><td style="text-align:right">13.2</td></tr>
@@ -319,7 +319,7 @@ python3 /tmp/ojas_cpu_bench.py</code></pre></div>
 <p>Since then, <code>fill_outs</code> scans each new output with the operand scan, <code>validate.rs</code> <code>window_finite</code>: blocks of 4 MiB on scoped threads, one block on the calling thread. That gained less than the single-thread rate above predicted. Interleaved A/B against the same tree with only the serial scan restored (<code>s9-stage</code> (a gitignored lane file, not kept), <code>bash s9_gate.sh</code> (a gitignored lane file, not kept), 7 rounds, load 5–7.7, after/before by min / median): LM-head linear forward 0.97 / 0.97 (−1.4 ms of 47.8), backward 0.99 / 0.95, mul backward 0.94 / 0.95, value-residual backward 0.92 / 0.95, mul forward 0.99 / 0.91, add forward 0.97 / 1.00, cross-entropy forward 1.01 / 1.05 and backward 1.03 / 0.98, block forward 0.98 / 1.01, and block step 1.01 / 1.06. Block step was the one median to rise, in a run whose load climbed from 5 to 7.7; its outputs under 4 MiB scan exactly as before. Bits match (66 files). A second pass over an output the other cores have just written is not sped up much by more threads; scanning on the writer, while the values are still in its cache, is what the measurement above favours.</p>
 <p>That is what followed: mul forward and backward, add forward and the value-residual forward now go through <code>validate.rs</code> <code>fill_outs_chunked</code>, which splits the pass itself and scans each piece on the thread that wrote it, with no second pass. Interleaved A/B against the s9 tree (<code>s9-stage</code> (a gitignored lane file, not kept), restored to s9 exactly; <code>bash s10_gate.sh</code> (a gitignored lane file, not kept); 9 rounds, <code>-j 2</code>, load 5.1–5.5, after/before by min / median): mul forward 0.80 / 0.79 (0.227 to 0.181 ms, the 0.04 ms the parts above predicted), mul backward 0.81 / 0.80, add forward 0.80 / 0.79, value-residual forward 0.75 / 0.74, block step 0.99 / 1.00, block forward 1.00 / 1.00, add backward 0.98 / 0.98, value-residual backward 1.03 / 1.01 (unchanged code). Bits match (61 files). The same owner then took the row-split ops (<code>validate.rs</code> <code>fill_rows</code>): SiLU forward and backward, RMSNorm forward (so QK-norm forward, two of them), RoPE forward and backward and the gate forward. Their outputs of <code>[1024, 768]</code>, 3 MB, had been scanned whole on the calling thread after the write. Against the s9 tree (<code>bash s11_gate.sh</code> (a gitignored lane file, not kept), 9 rounds, <code>-j 2</code>, load 5.5–5.8, after/before by min / median): SiLU forward 0.75 / 0.88 and backward 0.84 / 0.90, RMSNorm forward 0.82 / 0.81, QK-norm forward 0.81 / 0.81, RoPE forward 0.80 / 0.78 and backward 0.82 / 0.83, gate forward 0.77 / 0.82, mul forward 0.78 / 0.77 (s10 and s11 together), block forward 0.97 / 0.95, block step 1.02 / 1.00. The unchanged backward kernels read 0.86–0.97 by min but 0.96–1.03 by median (RMSNorm, QK-norm, gate), which is this run&#39;s noise. Bits match (88 files). The block step, dominated by GEMMs and SDPA, does not move.</p>
 <p>Against torch after s11 (<code>bash cpu_vs_torch.sh 3 silu,rms_norm,rope,gate,qk_norm,mul,add,vres,block</code> (a gitignored lane file, not kept), 3 interleaved rounds, min, <code>-j 2</code> build, load 6.5–7.0; parity 65 of 65), ms (ojas / torch):</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Case</th><th style="text-align:right">ojas</th><th style="text-align:right">torch</th><th style="text-align:right">ratio</th><th style="text-align:right">at step 3</th></tr></thead>
 <tbody>
 <tr><td>mul forward / backward</td><td style="text-align:right">0.191 / 0.353</td><td style="text-align:right">0.076 / 0.206</td><td style="text-align:right">2.51 / 1.72</td><td style="text-align:right">4.90 / 4.29</td></tr>
@@ -339,7 +339,7 @@ python3 /tmp/ojas_cpu_bench.py</code></pre></div>
 <h2 id="scorecard-pairs-2026-10-04">Scorecard pairs (2026-10-04) <a class="anchor" href="#scorecard-pairs-2026-10-04" aria-label="Link to this section">#</a></h2>
 <p>Each line this section leaves open is ruled in &#34;Open lines ruled (2026-10-08)&#34; below. Apple Silicon, 6 threads, release. A gap closes only when an interleaved <code>cpu_vs_torch.sh</code> ratio (ojas / torch) is at most 1. In-process timers are not scorecard evidence. One round at or under 1 leaves the gap open when torch time swings. Decode linear backward, mul backward, and gate forward are at most 1 on both rounds below. The other gaps in this section stay open, so the scorecard is not complete. The tables above stay the record of the day they were taken.</p>
 <p>Each cell is that round&#39;s minimum, in milliseconds. Two rounds are two invocations, written in order.</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Case</th><th style="text-align:right">ojas</th><th style="text-align:right">torch</th><th style="text-align:right">ratio</th><th></th></tr></thead>
 <tbody>
 <tr><td>gate forward</td><td style="text-align:right">0.1401</td><td style="text-align:right">0.1542</td><td style="text-align:right">0.91</td><td>1-minute load 9.02–8.73; parity ok; not noisy; both rounds at most 1; closed</td></tr>
@@ -391,7 +391,7 @@ python3 /tmp/ojas_cpu_bench.py</code></pre></div>
 <p><em>after / base per row (min over 5 rounds, circle = median of per-round ratios, grey band = ±10% noise). Source: <code>bench/results/2026-10-08-cpu-hot-paths/summary.md</code>, drawn by <code>scripts/benchreport</code>.</em></p>
 <p><img src="../assets/plots/bench/2026-10-08-cpu-hot-paths--ab-vs-torch.svg" alt="Horizontal bars of ojas divided by PyTorch 2.13 CPU time on the rows torch covers, log axis. Add backward is about 6.3 times, add forward 2.9, embedding forward 1.9, AdamW 1.5, and Muon 2048 by 768 is 0.64." loading="lazy"></p>
 <p><em>ojas / torch 2.13 CPU on the same run (min over rounds; the table below gives the per-round range).</em></p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Line</th><th style="text-align:right">ojas / torch, 5 rounds</th><th>Ruling</th></tr></thead>
 <tbody>
 <tr><td>mul forward</td><td style="text-align:right">0.86–1.54</td><td>Won&#39;t fix without approval: the gap is the 34–37 µs scoped spawn (<code>pool/scoped.rs</code>), and removing it needs <code>unsafe</code> or a dependency.</td></tr>
@@ -414,7 +414,7 @@ python3 /tmp/ojas_cpu_bench.py</code></pre></div>
 <hr>
 <h2 id="nanolab-block-and-per-op-benchmark-2026-10-01">Nanolab Block and Per-Op Benchmark (2026-10-01) <a class="anchor" href="#nanolab-block-and-per-op-benchmark-2026-10-01" aria-label="Link to this section">#</a></h2>
 <p>One nanolab block: d=768, 12 heads × 64, T=1024, B=1, SwiGLU hidden 2048, QK-norm, RoPE, per-head gate, value residual. <code>CpuBackend</code> is Fast with 6 threads; torch 2.13 CPU also uses 6 threads. Every cell is the minimum over 3 interleaved rounds (frozen ojas, current ojas, torch), each itself a min of 10 calls. Load average was 18–24 from other applications.</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th></th><th style="text-align:right">ojas before</th><th style="text-align:right">ojas now</th><th style="text-align:right">torch, MATH SDPA</th><th style="text-align:right">torch, default (flash) SDPA</th></tr></thead>
 <tbody>
 <tr><td>Block forward</td><td style="text-align:right">71.4–73.0 ms</td><td style="text-align:right">41.0–42.1 ms</td><td style="text-align:right">32.4–45.9 ms</td><td style="text-align:right">34.8–35.9 ms</td></tr>
@@ -422,7 +422,7 @@ python3 /tmp/ojas_cpu_bench.py</code></pre></div>
 </tbody></table></div>
 <p>&#34;Before&#34; is the binary the measurement lane froze before the kernel work (<code>frozen/bench_ops</code> (a gitignored lane file, not kept), not rebuildable from git; it was deleted in a disk-full cleanup on 2026-10-01, so the &#34;before&#34; cells can no longer be re-measured). Parity of every op and of the block&#39;s output and 16 gradients against torch autograd is checked by the same harness (<code>--parity</code>).</p>
 <p>What moved the block, by op, 6 threads, ms. Each row is from the lane that did the work, measured interleaved against the frozen binary:</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Op</th><th style="text-align:right">Before</th><th style="text-align:right">Now</th><th style="text-align:right">Torch</th></tr></thead>
 <tbody>
 <tr><td>Causal SDPA fwd / bwd <code>[1,12,1024,64]</code></td><td style="text-align:right">12.7 / 41.8</td><td style="text-align:right">3.2 / 6.3</td><td style="text-align:right">12.9 / 16.2 MATH, 3.0 / 7.1 flash</td></tr>
@@ -437,7 +437,7 @@ python3 /tmp/ojas_cpu_bench.py</code></pre></div>
 </tbody></table></div>
 <p>The in-place rows (AdamW, Muon, clip) run every call on a fresh copy of their inputs, made outside the timer, on both sides. Before that fix, <code>bench_ops.rs</code> reused one set of gradients, so after the first call the clip input was already clipped and the scale pass never ran. The clip &#34;Before&#34; cell comes from the frozen binary, which predates this fix and cannot be inspected, so whether its scale pass ran on every call is unknown.</p>
 <p>The AdamW and clip &#34;Now&#34; cells are the in-place versions (2026-10-01): AdamW checks every element finite in one pass and stores the parameter and both moments in place in a second, and the clip scales each gradient where it is, so neither uses a buffer, copies a result back, or charges the budget. Fast AdamW does its element arithmetic in f32. Measured by <code>inplace_ab.sh</code> (a gitignored lane file, not kept): the previous buffered build (the same tree with only <code>ojas-cpu/src/optim.rs</code> and <code>backend.rs</code> reverted) against the in-place build against torch, 5 interleaved rounds, 6 threads, minimum over rounds, load 30–48:</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Op</th><th style="text-align:right">Buffered</th><th style="text-align:right">In place</th><th style="text-align:right">Torch default</th><th style="text-align:right">Torch fused</th></tr></thead>
 <tbody>
 <tr><td>AdamW <code>[50304,768]</code></td><td style="text-align:right">20.8</td><td style="text-align:right">11.2</td><td style="text-align:right">15.5</td><td style="text-align:right">5.4</td></tr>
@@ -462,10 +462,10 @@ python3 /tmp/ojas_cpu_bench.py</code></pre></div>
 </li>
 </ul>
 <p>Reproduce:</p>
-<div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>OJAS_BENCH_OPS=block OJAS_BENCH_THREADS=6 cargo test -p ojas-cpu --release --test bench_ops -- --ignored --nocapture --test-threads=1</code></pre></div>
+<div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre tabindex="0" role="region" aria-label="bash code example"><code>OJAS_BENCH_OPS=block OJAS_BENCH_THREADS=6 cargo test -p ojas-cpu --release --test bench_ops -- --ignored --nocapture --test-threads=1</code></pre></div>
 <p>The torch script reads its inputs from files that <code>bench_ops.rs</code> writes in dump mode. Its default <code>--dir</code> was a gitignored lane directory, deleted in the 2026-10-01 cleanup, so write them first:</p>
-<div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>OJAS_BENCH_MODE=dump OJAS_BENCH_DIR=/tmp/ojas-bench-fixtures OJAS_BENCH_OPS=block cargo test -p ojas-cpu --release --test bench_ops -- --ignored --nocapture --test-threads=1</code></pre></div>
-<div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>python3 ojas-cpu/benches/torch_ops.py --dir /tmp/ojas-bench-fixtures --threads 6 --time --ops block</code></pre></div>
+<div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre tabindex="0" role="region" aria-label="bash code example"><code>OJAS_BENCH_MODE=dump OJAS_BENCH_DIR=/tmp/ojas-bench-fixtures OJAS_BENCH_OPS=block cargo test -p ojas-cpu --release --test bench_ops -- --ignored --nocapture --test-threads=1</code></pre></div>
+<div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre tabindex="0" role="region" aria-label="bash code example"><code>python3 ojas-cpu/benches/torch_ops.py --dir /tmp/ojas-bench-fixtures --threads 6 --time --ops block</code></pre></div>
 <hr>
 <h2 id="fast-numerics-with-accelerate--gpu-backends">Fast Numerics with Accelerate &amp; GPU Backends <a class="anchor" href="#fast-numerics-with-accelerate--gpu-backends" aria-label="Link to this section">#</a></h2>
 <aside class="alert alert-warning"><p class="alert-title">Warning</p><p>GPU benchmarks below were recorded under high system load average (load 30–48) on macOS 27. Read these timings as preliminary reference figures.</p>
@@ -474,7 +474,7 @@ python3 /tmp/ojas_cpu_bench.py</code></pre></div>
 <p>On macOS, products $\ge 2^{21}$ multiply-adds route to Accelerate <code>cblas_sgemm</code> (18 threads):</p>
 <blockquote><p>The cutoff has since moved. <code>FAST_WHOLE_CALL_MACS</code> is now $2^{13}$ on macOS (<code>ojas-cpu/src/gemm.rs</code>); the table below was measured under the $2^{21}$ cutoff.</p>
 </blockquote>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Shape</th><th style="text-align:right">ojas Fast fwd</th><th style="text-align:right">ojas Fast bwd</th><th style="text-align:right">Accelerate alone</th><th style="text-align:right">Torch CPU fwd</th><th style="text-align:right">Torch CPU bwd</th></tr></thead>
 <tbody>
 <tr><td><strong>512×768×768</strong></td><td style="text-align:right">~0.89 ms</td><td style="text-align:right">~1.5 ms</td><td style="text-align:right">0.31 ms</td><td style="text-align:right">0.41 ms</td><td style="text-align:right">0.84 ms</td></tr>
@@ -482,7 +482,7 @@ python3 /tmp/ojas_cpu_bench.py</code></pre></div>
 </tbody></table></div>
 <h3 id="2-metal-metalbackend-under-load">2. Metal (<code>MetalBackend</code>), Under Load <a class="anchor" href="#2-metal-metalbackend-under-load" aria-label="Link to this section">#</a></h3>
 <p>Compared against PyTorch MPS:</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Measurement</th><th style="text-align:right">ojas Metal</th><th style="text-align:right">Torch MPS</th></tr></thead>
 <tbody>
 <tr><td><strong>Full step, d=768, B=4, T=128, V=50304, resident</strong> (unverified: no artifact kept, n unknown, load 30–48; superseded by the paired runs in <a href="bench-gpu-vs-torch.html"><code>bench-gpu-vs-torch.md</code></a>)</td><td style="text-align:right">~141 ms</td><td style="text-align:right">146 ms</td></tr>

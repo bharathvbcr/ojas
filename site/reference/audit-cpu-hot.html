@@ -161,7 +161,7 @@
 </blockquote>
 <h2 id="index">Index <a class="anchor" href="#index" aria-label="Link to this section">#</a></h2>
 <p><code>devmap status --json</code> reported <code>is_fresh: true</code>, <code>source_freshness: true</code>, <code>rebuild_required: false</code>. After the reads below, generation was 528 and no file under <code>ojas-cpu/src</code> was newer than <code>.devcouncil/codeintel/devmap.sqlite</code>. Search and explore envelopes do not re-check freshness; they say to use <code>status</code>.</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>query</th><th>truncated</th><th>shown / total</th><th>walk_incomplete</th></tr></thead>
 <tbody>
 <tr><td><code>devmap search matmul</code></td><td>false</td><td>2 / 2</td><td>not set (search)</td></tr>
@@ -199,7 +199,7 @@
 </li>
 </ul>
 <p>For a rank-3 input the row count is the product of every axis except the last (<code>linalg.rs:170</code>). Here that is B·T = 64, <code>kin</code> = 64.</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>call</th><th>site</th><th>f32 multiply-adds</th></tr></thead>
 <tbody>
 <tr><td><code>linear_backward</code> logits <code>wo</code> <code>[128, 64]</code></td><td><code>torch_ref.rs:126</code></td><td>2 · 64 · 128 · 64 = 1,048,576</td></tr>

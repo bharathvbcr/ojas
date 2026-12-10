@@ -152,7 +152,7 @@
 <p>It implements full device-resident tensor operations (<code>WgpuBackend</code>), running through the Metal HAL on macOS and iOS and the Vulkan HAL on every other host (<code>hal_backends</code>, <code>ojas-wgpu/src/lib.rs:64-75</code>; the open path at <code>context.rs:1075</code>). DirectX 12 is never requested, and Windows is untested (CI has no Windows job).</p>
 <hr>
 <h2 id="compute-pipeline--device-residency">Compute Pipeline &amp; Device Residency <a class="anchor" href="#compute-pipeline--device-residency" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" tabindex="0" role="region" aria-label="Diagram"><pre class="mermaid">flowchart TD
     subgraph Host[&#34;Host Application&#34;]
         Upload[&#34;Tensor Upload&#34;]
         Readback[&#34;Loss / Greedy Logit Readback&#34;]
@@ -178,7 +178,7 @@
     CE -.-&gt;|4 Bytes| Readback</pre></figure>
 <hr>
 <h2 id="wgsl-kernel-distribution--hardware-portability">WGSL Kernel Distribution &amp; Hardware Portability <a class="anchor" href="#wgsl-kernel-distribution--hardware-portability" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">flowchart LR
+<figure class="diagram" tabindex="0" role="region" aria-label="Diagram"><pre class="mermaid">flowchart LR
     subgraph WgpuInstance[&#34;wgpu Runtime Instance&#34;]
         Adapter[&#34;request_adapter()&#34;]
     end

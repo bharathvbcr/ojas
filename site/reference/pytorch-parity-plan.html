@@ -161,7 +161,7 @@
 <p>The research behind this plan came from six read-only agents plus a per-crate test baseline. Their findings are summarized here, and the load-bearing ones were spot-checked against source.</p>
 <h2 id="0-baseline-of-the-working-tree-before-any-edit-verified">0. Baseline of the working tree before any edit (verified) <a class="anchor" href="#0-baseline-of-the-working-tree-before-any-edit-verified" aria-label="Link to this section">#</a></h2>
 <p><code>run_baseline.sh</code> (a gitignored lane file, not kept) ran <code>cargo test -p &lt;crate&gt; --release -- --test-threads=1</code> on the uncommitted tree as it stood.</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>crate</th><th style="text-align:right">passed</th><th style="text-align:right">failed</th><th style="text-align:right">ignored</th></tr></thead>
 <tbody>
 <tr><td>ojas-core</td><td style="text-align:right">37</td><td style="text-align:right">0</td><td style="text-align:right">0</td></tr>
@@ -187,7 +187,7 @@
 <p><strong>Two limits on what this re-derivation proves.</strong> First, an override whose body contains no <code>Unsupported</code> return is evidence that the method is <em>implemented</em>, not that it <em>computes correctly</em>; the gate tests named per row were <strong>not run in this session</strong>. Second, <code>ojas-hip</code> were not re-read at <code>dac0b5b</code>. <em>Dated note (2026-11-16):</em> the rows below now say what the 2026-11-16 name match shows (<code>ojas-hip</code> has no <code>Backend</code> impl); no device kernel of that crate was run.</p>
 <p><strong>The headline correction:</strong> the 2026-10-01 rows said Metal backward was unsupported for the encoder, spatial and general-attention ops. That is <strong>no longer true</strong> — Metal now overrides every one of those backwards. wgpu, by contrast, overrides <strong>none</strong> of rows 20–24&#39;s ops, forward or backward, so it refuses all of them through the default.</p>
 </blockquote>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>#</th><th>PyTorch feature</th><th>Used by</th><th>ojas today</th></tr></thead>
 <tbody>
 <tr><td>1</td><td>Linear / GEMM</td><td>all</td><td>Has: no-bias <code>x @ W^T</code> on CPU, Metal and wgpu</td></tr>
@@ -225,7 +225,7 @@
 </li>
 </ul>
 <h2 id="2-which-packages-are-pure-rustgo-and-cross-platform">2. Which packages are pure Rust/Go and cross-platform <a class="anchor" href="#2-which-packages-are-pure-rustgo-and-cross-platform" aria-label="Link to this section">#</a></h2>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Package</th><th>Language</th><th>Cross-platform today</th><th>Notes</th></tr></thead>
 <tbody>
 <tr><td>ojas-core, -cpu, -simd, -autograd, -io, -data, -infer, -device, -kernels, -oracle</td><td>Rust (<code>forbid(unsafe)</code> except simd/device)</td><td>macOS and Linux have CI run history; Windows has never been run, and no CI job builds it (the only local check on record is an x86_64 Windows <code>cargo check --all-targets</code> and clippy of <code>ojas-device</code> alone, compile only: <code>docs/adaptive-resources.md:50</code>, <code>:124</code>). Linux: the CI <code>linux</code> job&#39;s <code>test (release, serialized)</code> step passed on main at <code>dc21254</code> (run 40353740226, 2026-10-26), <code>032e015</code> (40383651696, 2026-10-26) and <code>170b22d</code> (40549291500, 2026-10-27), and failed at <code>dac0b5b</code> (41316251502, 2026-11-01) and <code>09e5ea9</code> (41395371279, 2026-11-02). At <code>9aafcdc</code> (41929585000, 2026-11-04, the latest run) <code>clippy</code> failed and the test step was skipped. The <code>go (ubuntu-24.04)</code> job&#39;s <code>go test</code> passed at <code>dc21254</code> (40353740226) and at <code>59adac6</code> (41730398045, 2026-11-03) and was skipped at <code>032e015</code> and <code>170b22d</code> (an earlier step failed); at <code>9aafcdc</code> it was skipped because the &#34;site is generated from the markdown&#34; step failed. No CI run exists for <code>bfc24e5</code>. Windows is planned, not checked: <code>.github/workflows/test.yml</code> has no Windows job, and a compile-only check is planned (ft-3902a4b3). Off unix, <code>ojas-io</code> refuses <code>open_nofollow</code> (&#34;no O_NOFOLLOW off unix&#34;, <code>ojas-io/src/open.rs:271-278</code>), and off macOS and Linux there is no disk probe (<code>ojas-device/src/disk.rs:76-87</code> returns <code>ErrorKind::Unsupported</code>; <code>docs/checkpoint-v1.md:128</code> says saves are refused there)</td><td>Accelerate is a macOS-only feature</td></tr>
@@ -237,7 +237,7 @@
 <tr><td>Rust_MLKit <code>crates/tessl</code></td><td>—</td><td>—</td><td>Dead vendored copy. Nothing depends on it, and it has drifted</td></tr>
 </tbody></table></div>
 <p><strong>Duplication to converge.</strong> The canonical owner is listed first in each row.</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Capability</th><th>Owner, then duplicates</th></tr></thead>
 <tbody>
 <tr><td>safetensors</td><td>ojas-io, then qd-export (Lappi qd-metal&#39;s <code>src/safetensors.rs</code> is an adapter over it, <code>crates/qd-metal/Cargo.toml:44-46</code>). tessl&#39;s copy is gone: since tessl <code>9790770</code> it re-exports <code>ojas_io::safetensors</code> (<code>src/lib.rs:290</code>)</td></tr>
@@ -245,7 +245,7 @@
 <tr><td>Sampling / KV designs</td><td>ojas-infer, then gemma-metal</td></tr>
 </tbody></table></div>
 <h2 id="3-where-pytorch-is-the-bottleneck-evidence-from-the-users-own-records">3. Where PyTorch is the bottleneck: evidence from the user&#39;s own records <a class="anchor" href="#3-where-pytorch-is-the-bottleneck-evidence-from-the-users-own-records" aria-label="Link to this section">#</a></h2>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Rank</th><th>Where</th><th>Evidence</th><th>Applies to ojas target</th></tr></thead>
 <tbody>
 <tr><td>1</td><td>GDN chunked delta rule, pure-torch fallback on MPS</td><td>About 64% of the Qwen3.5-2B forward at T=1k (<code>Lappi-decision/HANDOFF/mac-gpu-lane-2026-09-29.md:114-120</code>)</td><td>Lappi only</td></tr>
@@ -268,7 +268,7 @@
 <p><strong>After the lanes:</strong> see §8 and <a href="bench-gpu-vs-torch.html"><code>bench-gpu-vs-torch.md</code></a>. The new tiled attention backward measures 16.5–19.4 ms against torch&#39;s 25–26 ms at that shape. ojas was faster in 15 of 15 paired rounds.</p>
 <p><strong>Torch MPS profile of one nanolab-default step on this machine (verified, under heavy load).</strong></p>
 <p>The run imported the real <code>nanolab.model.GPT</code> and <code>build_optimizers</code> (123.7M parameters, 12 layers, d768, 12×64, V50304). nanolab itself never selects MPS (<code>nanolab/utils.py:29</code>). Other processes held 50–68% of the GPU throughout, at load average 25–88, so the shares below are the result and the absolute times are pessimistic. Every step was fp32 eager with B=4 and T=1024: B=8 fp32 thrashes memory, while bf16 fits at B=8. The step median was 1531 ms, about 2675 tok/s.</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th style="text-align:right">Share of fp32 step</th><th>Component</th><th>Why torch is slow there</th></tr></thead>
 <tbody>
 <tr><td style="text-align:right">24.6%</td><td>Causal SDPA forward and backward (12×)</td><td>With grad, MPS runs <code>_scaled_dot_product_attention_math</code> and stores the full T×T scores (480 MiB at B8). Under bf16 autocast, q and k arrive as fp32, so the share rises to 37.9%</td></tr>
@@ -298,7 +298,7 @@
 </ol>
 <p>GEMM itself is not a target.</p>
 <h2 id="4-audit-findings-devmap-plus-source-reads-new-beyond-docsauditmd">4. Audit findings: DevMap plus source reads, new beyond docs/audit*.md <a class="anchor" href="#4-audit-findings-devmap-plus-source-reads-new-beyond-docsauditmd" aria-label="Link to this section">#</a></h2>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>id</th><th>sev</th><th>where</th><th>defect</th><th>status</th></tr></thead>
 <tbody>
 <tr><td>F1</td><td>high</td><td><code>ojas-core/src/backend.rs</code>, <code>ojas-autograd/src/tape.rs</code></td><td>No transpose/permute op. RoPE <code>[B,T,H,D]</code> cannot reach SDPA <code>[B,H,T,D]</code>, so multi-head training is impossible through <code>Tape</code></td><td>verified</td></tr>
@@ -326,7 +326,7 @@
 <li>Go 27 is lane-reported, against a debug <code>libgusset</code>.
 </li>
 </ul>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>id</th><th>resolution</th><th>gating test(s)</th></tr></thead>
 <tbody>
 <tr><td>F1</td><td><strong>Closed.</strong> <code>Backend::permute</code> on CPU/Metal/wgpu; <code>Tape::permute</code> with backward</td><td><code>ojas-autograd/tests/multihead.rs</code> (H=3 block gradcheck; it fails when permute is replaced by reshape), <code>*/tests/permute.rs</code> on each backend</td></tr>
@@ -508,7 +508,7 @@
 <h2 id="5-work-queue">5. Work queue <a class="anchor" href="#5-work-queue" aria-label="Link to this section">#</a></h2>
 <p>The order follows the user&#39;s sequence: correctness and framework gaps that block training a real model first, then the measured ojas-vs-torch gaps, then breadth.</p>
 <p><strong>Lanes share the checkout.</strong> Each owns its crates and uses its own <code>CARGO_TARGET_DIR=target-&lt;lane&gt;</code>. Edits to <code>ojas-core/src/backend.rs</code>, <code>Cargo.toml</code> and <code>Cargo.lock</code> are serialized through the coordinator.</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Lane</th><th>Owns</th><th>Work</th></tr></thead>
 <tbody>
 <tr><td>L1 layout</td><td>ojas-core trait, ojas-autograd, plus the matching op in cpu/metal/wgpu</td><td>F1: <code>permute</code>/<code>transpose</code> + <code>contiguous</code> with backward on all three backends and on <code>Tape</code>; a multi-head gradcheck. Hoist the F14 helpers into ojas-core</td></tr>
@@ -546,7 +546,7 @@
 <blockquote><p><strong>Audit 2026-10-20:</strong> the table below is round 1 (<code>bench/results/2026-10-01/</code>), run under a saturated GPU, so it is kept for history and is superseded by rounds 2-5 in <a href="bench-gpu-vs-torch.html"><code>bench-gpu-vs-torch.md</code></a>. Metal <code>block_fwd_bwd</code> (torch median / ojas median, torch 2.13.0 per each folder&#39;s <code>env_torch.json</code>): 0.59x in round 2 (<code>bench/results/2026-10-01-r2/summary.md:69</code>, no noisy flag), 0.92x in round 3 (<code>bench/results/2026-10-01-r3b/summary.md:69</code>, flagged &#34;noisy - not quoted&#34;), 1.07x [0.96-1.16] in round 5 (<code>bench/results/2026-10-02-r5/summary.md:69</code>, flagged noisy, GPU 100% busy). Metal <code>adamw_full</code> was 1.55x in round 3 (<code>bench-gpu-vs-torch.md:683</code>, noisy, unpaired). The <code>clip_grad_norm</code> rows are against torch 2.13, whose MPS norm ran on one threadgroup, and do not hold against torch 2.15: round 5&#39;s 18.96 ms path was about 0.45x of the 2.15 nightly, while the Metal path measured after <code>0e3254f</code> (7.07-7.45 ms) is about 1.13x, unpaired (<code>bench-gpu-vs-torch.md:83</code>).</p>
 </blockquote>
 <p>In this table, a ratio is torch time / ojas time, so below 1 means ojas is slower.</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th></th><th>Metal</th><th>wgpu</th></tr></thead>
 <tbody>
 <tr><td><strong>One nanolab block, forward + backward</strong></td><td><strong>0.37×</strong> [0.34–0.60], slower 15/15</td><td><strong>0.18×</strong> [0.15–0.21], slower 15/15</td></tr>
@@ -591,7 +591,7 @@
 </ul>
 <h2 id="9-training-semantics-decisions-ft-9c13f472">9. Training-semantics decisions (ft-9c13f472) <a class="anchor" href="#9-training-semantics-decisions-ft-9c13f472" aria-label="Link to this section">#</a></h2>
 <p>Where the nanolab <code>Trainer</code> and its ops differ from PyTorch or from nanolab itself, each difference has one recorded ruling. Rulings D2 to D10 are Fable&#39;s (2026-11-12); the rows say which tests pin them. Scope: the nanolab <code>Trainer</code>. The LoRA-2B <code>StepProvider</code> path (<code>ojas-train</code>, <code>ojas-core/src/step.rs</code>) is untouched and out of scope (criterion 12). Criteria 5, 7 and the rest apply to the nanolab <code>Trainer</code> only.</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Item</th><th>ojas now</th><th>PyTorch / nanolab</th><th>Ruling</th><th>Tests</th></tr></thead>
 <tbody>
 <tr><td>Uneven micro-batches (D2)</td><td>Each micro-batch is weighted by its share of the step&#39;s valid targets, <code>n_i / N</code>. Equal counts keep the <code>1/K</code> seed and the loss sum divided by <code>K</code> bit for bit (<code>MicroWeights</code> in <code>ojas-model/src/trainer.rs</code>).</td><td>nanolab divides every micro-batch loss by <code>grad_accum</code> (<code>train.py:342</code>) and so weights by batch, with each loss a mean over <code>clamp(n_valid, 1)</code> (<code>model.py:142</code>). HF&#39;s <code>num_items_in_batch</code> fix weights by token.</td><td>Weight by valid-token share. <strong>Departs from nanolab</strong> when <code>ignore_index</code> leaves unequal counts; no oracle fixture uses <code>ignore_index</code>, and equal counts agree with nanolab.</td><td><code>uneven_micro_batches_weight_tokens_equally</code>, <code>ignored_targets_weight_by_valid_share</code>, <code>equal_counts_keep_the_one_over_k_seed</code></td></tr>

@@ -66,6 +66,10 @@
 .prose-ojas figure.diagram pre.mermaid[data-processed] { text-align: center; color: inherit; }
 .prose-ojas figure.diagram svg { max-width: none; height: auto; margin: 0 auto; }
 .prose-ojas .table-wrap { overflow-x: auto; margin: 1rem 0; border: 1px solid rgba(255,255,255,.1); border-radius: .75rem; }
+.prose-ojas .table-wrap:focus-visible,
+.prose-ojas .code pre:focus-visible,
+.prose-ojas details pre:focus-visible,
+.prose-ojas figure.diagram:focus-visible { outline: 2px solid #fda4af; outline-offset: 2px; }
 .prose-ojas table { width: 100%; border-collapse: collapse; font-size: .82rem; }
 .prose-ojas th { text-align: left; font-weight: 600; color: #fff; background: rgba(255,255,255,.04); white-space: nowrap; }
 .prose-ojas th, .prose-ojas td { padding: .55rem .8rem; border-bottom: 1px solid rgba(255,255,255,.06); vertical-align: top; }

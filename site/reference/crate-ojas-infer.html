@@ -153,7 +153,7 @@
 <hr>
 <h2 id="the-block">The block <a class="anchor" href="#the-block" aria-label="Link to this section">#</a></h2>
 <p>Both decoders run nanolab&#39;s default attention block (<code>nanolab/mixers.py</code> <code>Attention.forward</code>, <code>nanolab/model.py</code> <code>Block</code> and <code>SwiGLU</code>):</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>step</th><th>what</th><th>weights</th></tr></thead>
 <tbody>
 <tr><td>1</td><td><code>h = RMSNorm(x)</code>, eps <code>rms_eps</code> (<code>1e-6</code>)</td><td><code>norm1 [d]</code></td></tr>
@@ -188,7 +188,7 @@
 <p><code>greedy_decode</code> and <code>generate</code> share one loop (<code>src/decode.rs</code>) on both decoders. Both forward the prompt as one prefill. The prompt is forwarded from the cache&#39;s current length; every emitted token except the last is forwarded, so <code>N</code> new tokens need <code>prompt + N - 1</code> free positions. That is checked before any forward: a request that does not fit is <code>CapacityExceeded</code> and the cache is untouched. To continue, pass the last returned token as the first token of the next prompt.</p>
 <p><code>generate</code> samples with a <code>SplitMix64</code> seeded from <code>GenerateConfig::seed</code> (the same stream as <code>ojas_data::CounterRng</code>), stops after <code>max_new_tokens</code> or right after a stop token (included in the output).</p>
 <p>What a decode step reads back on <code>DeviceDecoder</code>:</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>pick</th><th>path</th><th>readback per step</th></tr></thead>
 <tbody>
 <tr><td><code>greedy_decode</code></td><td><code>forward_greedy</code>: <code>Backend::argmax_rows</code> on the device</td><td>the 4-byte id</td></tr>

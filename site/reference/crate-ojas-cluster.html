@@ -153,7 +153,7 @@
 </aside>
 <hr>
 <h2 id="architecture--dispatch">Architecture &amp; Dispatch <a class="anchor" href="#architecture--dispatch" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" tabindex="0" role="region" aria-label="Diagram"><pre class="mermaid">flowchart TD
     subgraph API[&#34;Public Surface (src/lib.rs, src/session.rs, src/lloyd.rs)&#34;]
         Fit[&#34;emeans_fit / EmeansEngine::fit&#34;]
         Assign[&#34;emeans_assign / EmeansEngine::assign&#34;]
@@ -222,7 +222,7 @@
 <hr>
 <h2 id="execution-substrates--precision-lanes">Execution Substrates &amp; Precision Lanes <a class="anchor" href="#execution-substrates--precision-lanes" aria-label="Link to this section">#</a></h2>
 <p><a href="https://github.com/bharathvbcr/ojas/blob/main/ojas-cluster/src/lib.rs" rel="noopener"><code>ClusterDevice</code></a> never falls back silently across devices or features (<code>OjasError::Unsupported</code> when <code>ClusterDevice::Metal</code> is requested without macOS + <code>metal</code> or without a Metal 4 GPU):</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Substrate</th><th>Variant</th><th>Assignment Math</th><th>Accumulation &amp; Closing Stats</th><th>Determinism Profile</th></tr></thead>
 <tbody>
 <tr><td>CPU</td><td><code>CpuMath::Fast</code></td><td>Apple Accelerate AMX (<code>2048x4096</code> panels when unpinned on macOS) or <code>64x256</code> L2-tiled <code>ojas-simd::sgemm_tile</code></td><td>Direct ascending-row CSR fold (<code>16</code>-cluster blocks; <code>f32</code> <code>batch_sums</code>, <code>f64</code> closing <code>pass_sums</code> + <code>f64</code> divide)</td><td>Deterministic per host/OS (<code>unique_centroid_hashes = 1</code> across repeated M5 Pro runs); Accelerate AMX may vary across OS/thread heuristics</td></tr>
@@ -237,7 +237,7 @@
 <hr>
 <h2 id="usage">Usage <a class="anchor" href="#usage" aria-label="Link to this section">#</a></h2>
 <h3 id="one-shot-fit--assignment">One-Shot Fit &amp; Assignment <a class="anchor" href="#one-shot-fit--assignment" aria-label="Link to this section">#</a></h3>
-<div class="code"><span class="code-lang">rust</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>use ojas_cluster::{emeans_assign, ClusterDevice, CpuMath, EmeansConfig, EmeansEngine};
+<div class="code"><span class="code-lang">rust</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre tabindex="0" role="region" aria-label="rust code example"><code>use ojas_cluster::{emeans_assign, ClusterDevice, CpuMath, EmeansConfig, EmeansEngine};
 use ojas_core::{Budget, Tensor};
 
 let budget = Budget::new(256 * 1024 * 1024);
@@ -265,7 +265,7 @@ let (_one_shot_labels, _one_shot_obj) =
     emeans_assign(&amp;x, &amp;fit.centroids, cfg.spherical, engine.device(), &amp;budget)?;</code></pre></div>
 <h3 id="out-of-core-streaming-emeanssession">Out-of-Core Streaming (<code>EmeansSession</code>) <a class="anchor" href="#out-of-core-streaming-emeanssession" aria-label="Link to this section">#</a></h3>
 <p><a href="https://github.com/bharathvbcr/ojas/blob/main/ojas-cluster/src/session.rs" rel="noopener"><code>EmeansSession</code></a> accepts arbitrary <code>[m, d]</code> <code>F32</code> or <code>Bf16</code> (<code>Host</code> or <code>Mapped</code>) row chunks bounded by <code>1 &lt;= m &lt;= session.remaining_in_batch()</code>, returning <code>(AccumulateStep, Option&lt;Vec&lt;u32&gt;&gt;)</code> and producing a <code>0</code>-ULP bit-identical <a href="https://github.com/bharathvbcr/ojas/blob/main/ojas-cluster/src/lib.rs" rel="noopener"><code>EmeansFit</code></a> relative to <code>EmeansEngine::fit_with_init</code>:</p>
-<div class="code"><span class="code-lang">rust</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>use ojas_cluster::EmeansSession;
+<div class="code"><span class="code-lang">rust</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre tabindex="0" role="region" aria-label="rust code example"><code>use ojas_cluster::EmeansSession;
 
 let mut session = EmeansSession::begin(&amp;engine, global_n, &amp;init_centroids, &amp;cfg)?;
 let num_epochs = session.recipe().epoch_rows.len();
@@ -285,7 +285,7 @@ let fit = session.finalize()?;</code></pre></div>
 <hr>
 <h2 id="apple-m5-pro-benchmark-e-means-vs-25-iter-lloyd">Apple M5 Pro Benchmark (<code>e-means</code> vs 25-Iter Lloyd) <a class="anchor" href="#apple-m5-pro-benchmark-e-means-vs-25-iter-lloyd" aria-label="Link to this section">#</a></h2>
 <p>Measured by <a href="https://github.com/bharathvbcr/ojas/blob/main/ojas-cluster/examples/emeans_bench.rs" rel="noopener"><code>examples/emeans_bench.rs</code></a> against <code>tessl @ 17471e7</code> (1 untimed warmup + 5 cyclic-interleaved paired rounds per shape on Apple M5 Pro, macOS 27.2, <code>rustc 1.99.1</code>, 18 CPU pool threads; full raw output and load disclosure in <a href="https://github.com/bharathvbcr/ojas/blob/main/bench/results/2026-11-10-emeans/README.md" rel="noopener"><code>bench/results/2026-11-10-emeans</code></a>). All 9 contenders start from identical Forgy <code>init_centroids</code>, produce <code>0</code>-ULP identical centroid bits across all 6 runs (<code>unique_centroid_hashes = 1</code>), and are scored by exact <code>f64</code> Euclidean MSE $\frac{1}{n}\sum_i \min_j \|x_i - c_j\|_2^2$:</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Shape</th><th>Contender</th><th style="text-align:right"><code>min_ms</code></th><th style="text-align:right"><code>median_ms</code></th><th style="text-align:right"><code>MSE (f64)</code></th><th style="text-align:right"><code>MSE vs Lloyd</code></th><th style="text-align:right"><code>speedup_min</code></th><th style="text-align:right"><code>speedup_med</code></th></tr></thead>
 <tbody>
 <tr><td><code>100k x 128, k=1024</code></td><td><code>Lloyd 25-iter (CpuMath::Fast)</code></td><td style="text-align:right">4005.60</td><td style="text-align:right">4327.02</td><td style="text-align:right">0.228053</td><td style="text-align:right">+0.00%</td><td style="text-align:right">1.00x</td><td style="text-align:right">1.00x</td></tr>

@@ -151,7 +151,7 @@
 <p>This document catalogs structural defects, undefined behaviors, and numerical hazards identified across peer codebases during Phase 0 analysis, along with the precise architectural defenses codified in <strong>ojas</strong>.</p>
 <hr>
 <h2 id="defect-taxonomy--ojas-defense-mapping">Defect Taxonomy &amp; ojas Defense Mapping <a class="anchor" href="#defect-taxonomy--ojas-defense-mapping" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" tabindex="0" role="region" aria-label="Diagram"><pre class="mermaid">flowchart TD
     subgraph Defects[&#34;Upstream &amp; Peer Defects&#34;]
         D1[&#34;tessl: CE writes dh via Cols::dense (Forces offset 0)\nCorrupts leading memory when dh is offset&#34;]
         D2[&#34;metal-native: flash_attn_bwd clamps d_lim = min(D, 64u)\nSilently truncates dimensions above 64&#34;]
@@ -264,7 +264,7 @@
 </ul>
 <hr>
 <h2 id="the-6-immutable-api-freezes-in-ojas">The 6 Immutable API Freezes in ojas <a class="anchor" href="#the-6-immutable-api-freezes-in-ojas" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">flowchart LR
+<figure class="diagram" tabindex="0" role="region" aria-label="Diagram"><pre class="mermaid">flowchart LR
     F1[&#34;1. Tensor byte_offset is explicit and preserved by narrow()&#34;]
     F2[&#34;2. Head dim &gt; 256 returns UnsupportedHeadDim (Never Clamped; cap was 64 when written, METAL_MAX_HEAD_DIM)&#34;]
     F3[&#34;3. Budget::try_reserve returns CapacityExceeded (Never Shrinks)&#34;]

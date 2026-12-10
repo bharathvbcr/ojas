@@ -155,7 +155,7 @@
 <p>This page is the repository&#39;s copy of the synthesized judgement written for the ojas and tessl unification. It keeps the source plan&#39;s labels: <strong>V</strong> verified by a read, grep or DevMap query (with <code>file:line</code>), <strong>I</strong> inferred, <strong>U</strong> unverified. The tessl claims are grep and read only, because tessl&#39;s DevMap index is stale (generation 1470). ojas&#39;s DevMap is fresh (generation 7156) but <code>degraded: partial</code>: every walk hit its depth cap, so DevMap counts below are lower bounds. Line counts are <code>wc -l</code> unless marked &#34;non-blank&#34;. Nothing was built or run on the GPU to write the plan.</p>
 <h2 id="1-owner-direction">1. Owner direction <a class="anchor" href="#1-owner-direction" aria-label="Link to this section">#</a></h2>
 <p>Two statements bind the plan. The source plan does not record when each was made, so the date column is the date the pair was recorded in this repository, and the original dates are unverified.</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Statement</th><th>Content</th><th>Recorded</th></tr></thead>
 <tbody>
 <tr><td>Decision</td><td>The Cargo arrow points from the extension to ojas&#39;s core, and the Metal backend is tessl&#39;s. ojas is the universal framework.</td><td>2026-10-31</td></tr>
@@ -165,7 +165,7 @@
 <p>The refinement came after the three proposals the plan judged, so the plan resolves a fork none of them decided: who owns Metal training (section 4).</p>
 <h2 id="2-verdict-of-the-judgement">2. Verdict of the judgement <a class="anchor" href="#2-verdict-of-the-judgement" aria-label="Link to this section">#</a></h2>
 <p>Three proposals were scored on seven dimensions (1 to 10).</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Dimension</th><th style="text-align:right">A: tessl absorbs the backend</th><th style="text-align:right">B: device HAL in ojas-core</th><th style="text-align:right">C: staged extension</th></tr></thead>
 <tbody>
 <tr><td>Correctness against the code</td><td style="text-align:right">7</td><td style="text-align:right">8</td><td style="text-align:right">7</td></tr>
@@ -180,7 +180,7 @@
 <p>B wins on points. It is the only proposal whose every phase is consistent with the code as it is evolving (kernel lanes are adding <code>Cmd</code> variants to ojas-metal now, section 9), it needs no tessl MSRV change, and its claims checked clean. It loses on the two things the owner asked for: the Cargo arrow stays <code>ojas-metal -&gt; tessl</code>, and tessl&#39;s generic copies (readers, <code>String</code> errors, the hand-written training step) stay. The synthesis takes B&#39;s HAL in ojas-core and additive phase order, A&#39;s dedup targets (readers, scalar formation, the ojas-metal accounting layer) behind one MSRV probe, and C&#39;s stop points and sibling-crate mechanism.</p>
 <h3 id="spot-check-ledger">Spot-check ledger <a class="anchor" href="#spot-check-ledger" aria-label="Link to this section">#</a></h3>
 <p>The verifications behind the scores, condensed.</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Claim</th><th>Result</th></tr></thead>
 <tbody>
 <tr><td><code>ojas-core</code> has an empty <code>[dependencies]</code> table and <code>forbid(unsafe_code)</code></td><td>V: <code>ojas-core/Cargo.toml:10</code>, <code>ojas-core/src/lib.rs:9</code></td></tr>
@@ -247,7 +247,7 @@
 </li>
 </ul>
 <h2 id="4-target-architecture-and-ownership">4. Target architecture and ownership <a class="anchor" href="#4-target-architecture-and-ownership" aria-label="Link to this section">#</a></h2>
-<div class="code"><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>                         ojas workspace (universal; Linux + macOS CI)
+<div class="code"><button type="button" class="copy" aria-label="Copy code">Copy</button><pre tabindex="0" role="region" aria-label="Code example"><code>                         ojas workspace (universal; Linux + macOS CI)
  ojas-core      Tensor, DType, OjasError, Budget (THE ledger), Backend, *_dims, autocast,
                 DeviceBuffer + HAL: AllocError, MappedBuffer/HostLease, Timeline, Provenance tag,
                 StepProvider contract (moved here or to ojas-model; see ledger)
@@ -267,7 +267,7 @@
                             Qwen3.5/EmbeddingGemma 2/BERT inference engines (ICB, q4/q8, KV, decode
                             graphs), C ABI (python, go), gemma-metal/Lappi qd-metal/BINN consumers</code></pre></div>
 <p>The arrow is <code>ojas-metal -&gt; tessl -&gt; ojas-core</code>. There is no cycle because <code>ojas-core</code> has no dependencies and no other ojas crate is reached from tessl. <code>tessl -&gt; ojas-io</code> is a second, separately gated step (P8).</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Concern</th><th>Owner</th><th>Notes</th></tr></thead>
 <tbody>
 <tr><td>Types, errors, dtype, bf16 and f16 bit rules</td><td>ojas-core</td><td>tessl&#39;s <code>_gpu</code> conversion (hardware-flush model, <code>tensor.rs:815</code>) stays in tessl as a named, tested variant; the host copy is deleted only after an all-2^16-input bit-diff</td></tr>
@@ -324,7 +324,7 @@
 </ol>
 <p><strong>What to promise.</strong> Copies are at most 45.5 of 2,566.5 ms per SAM frame (1.8%; 5.7% with mixed rows; n=1 at load 9-21) and well under 1% of a Qwen LoRA step (cost probe). The win is one ledger, one pool, fewer host copies (E20: -330 and -569 MiB) and less code, not throughput.</p>
 <h2 id="6-dedup-ledger">6. Dedup ledger <a class="anchor" href="#6-dedup-ledger" aria-label="Link to this section">#</a></h2>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Family</th><th>Canonical owner</th><th>Deleted</th><th>Lines (<code>wc -l</code> unless noted)</th></tr></thead>
 <tbody>
 <tr><td>Qwen3.5 training step orchestration</td><td>ojas (Tape, <code>TapeStepProvider</code>)</td><td><code>ojas-qwen35</code> step shell; Lappi <code>qd-train-metal</code> provider repointed; and only under D5(a), tessl <code>qwen35_train.rs</code> step layer, <code>qwen35_adamw.rs</code> host optimizer and <code>adamw_scalars</code>, step sequencing in <code>qwen35_bwd.rs</code>, the 13 training C-ABI symbols and their Python binding (ABI 14)</td><td>most of 3,062 in ojas-qwen35; up to 7,231 in tessl under D5(a) (split inside files is I)</td></tr>
@@ -346,7 +346,7 @@
 <p>Net, as the plan states it: kernel merges are about 200 MSL lines out of 3,610. The real deletions are the training-step duplicates (about 10-11k lines across tessl, ojas-qwen35 and <code>gpu.rs</code>), tessl&#39;s readers (2,028) and the ojas-metal accounting layer (about 300). Every row that removes a duplicate deletes the old path in the same change that moves its callers, and needs two independent signals (DevMap <code>devmap_impact</code> and <code>rg -uu</code>) before the delete.</p>
 <h2 id="7-phases">7. Phases <a class="anchor" href="#7-phases" aria-label="Link to this section">#</a></h2>
 <p>Every phase lands alone and reverts by reverting its commit. No consumer pin exists (all path dependencies), so a tessl phase lands in Lappi, gemma-metal and arch02 at once: each is a coordinated landing announced before it merges. tessl edits come from a tessl-rooted session. GPU runs go through the heavy-step queue (the owner). Phases marked (lanes) wait for the in-flight kernel lanes of section 8.</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Phase</th><th>Content</th><th>Fails before</th><th>Parity gate</th><th>Benchmark</th><th>Repos</th><th>Size</th></tr></thead>
 <tbody>
 <tr><td><strong>P0 measure and clean</strong></td><td>Run and record the <code>ojas-ug-spike-uma</code> T1-T4 rows. Add the <code>upload</code> and <code>to_host</code> micro-bench at 1, 16, 66 and 170 MB against a memcpy arm and a GPU-streaming arm (interleaved, min-of-N, load recorded). Drop the <code>to_host</code> zero-fill and the <code>to_vec</code> plus decode double pass (<code>tensor.rs:1005-1081</code>, <code>device.rs:1848-1854</code>). Add the f32 <code>fresh_from</code> twin. Fix stale text: <code>typed-storage-plan.md:3-8</code>, <code>ojas-metal/build.rs:3</code>, <code>ojas_backend.metal:1</code>, the two UMA-card lines, tessl <code>370107c:docs/architecture.md:498</code></td><td>Bench shows 7-16x above the floor; a readback byte-equality test</td><td>Readback bytes identical (tolerance 0.0 already at <code>backend_parity.rs:337-368</code>)</td><td>The bench itself</td><td>ojas (plus spike rows)</td><td>S</td></tr>
@@ -371,7 +371,7 @@
 </li>
 </ul>
 <p>Other sprint lanes (<code>gp/ug-docs-ojas</code>, <code>-bucket-dedup</code>, <code>-alloc-error</code>, <code>-const-dedup</code>, <code>-adamw-scalars</code>, <code>-geometry-dedup</code>, <code>-tiny-step</code>, <code>-one-runtime</code>, and <code>ug/docs</code> in tessl) were opened after the plan&#39;s snapshot, so the plan does not classify them; they are shown in this repository&#39;s worktree list. The mapping below is inferred from the lane names alone (their diffs were not read for this document), so treat each row as I:</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Lane (by name)</th><th>Nearest plan item</th><th>Basis</th></tr></thead>
 <tbody>
 <tr><td><code>gp/ug-alloc-error</code></td><td>P1 and P3a: typed <code>AllocError</code>, retiring the <code>classify_alloc</code> string match</td><td>name</td></tr>
@@ -417,7 +417,7 @@
 <li>A decision marked as moved-by-code is a record of what landed, not permission to take the remaining branches. Section 9&#39;s freeze is amended only for the lines struck through there, which are exactly these three: the D5 C-ABI line, the D5 training-code line and the D11 line. Its D2 line is <strong>not</strong> struck — it still holds as published. (Named rather than counted on purpose: two earlier drafts of this paragraph gave a count that disagreed with section 9, once saying &#34;three&#34; against four struck and once &#34;two&#34; against three. A count here is a second place to go stale.)
 </li>
 </ul>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>ID</th><th>Decision</th><th>Plan&#39;s lean</th><th>Status</th></tr></thead>
 <tbody>
 <tr><td>D1</td><td>Where <code>impl Backend for MetalBackend</code> lives. Stay in the ojas workspace as <code>ojas-metal</code> (training-side op router, Linux stub, no generic logic), with tessl implementing ojas-core&#39;s HAL directly; or, matching the decision&#39;s literal wording, a <code>tessl-ojas</code> package in the tessl repo (needs a <code>[workspace]</code> table there) after the lanes land. The second is a pure move with zero deletion and puts the training backend in the inference repo</td><td>Stay in ojas</td><td><strong>OPEN</strong></td></tr>

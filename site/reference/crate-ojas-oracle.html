@@ -201,7 +201,7 @@
 <h2 id="the-tiny-fixtures">The tiny fixtures <a class="anchor" href="#the-tiny-fixtures" aria-label="Link to this section">#</a></h2>
 <p>Model: 2 layers, d=64, 4 heads × 16, SwiGLU hidden <strong>192</strong>, V=256, T=32, tied embedding, QK-norm, RoPE base 10000, per-head gate, value residual. Batches: B=2, K=2, seed 1337, from <code>tokens.bin</code>.</p>
 <p>The hidden width is 192, not 128: nanolab derives it as <code>_swiglu_hidden(d_model)</code> (config.py:364-368), which is 192 at d=64, and it is not a <code>Config</code> field. 192 also matches framework-design.md §10.</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>File</th><th style="text-align:right">Bytes</th><th>Content</th></tr></thead>
 <tbody>
 <tr><td><code>tokens.bin</code></td><td style="text-align:right">16,384</td><td>8,192 synthetic ids, headerless LE u16 (<code>golden.py token-bin</code>)</td></tr>
@@ -233,7 +233,7 @@
 <p>The example uses ojas-data through ojas-oracle&#39;s dev-dependency. Its unit tests run under <code>cargo test -p ojas-oracle</code> (<code>[[example]] test = true</code>).</p>
 <h2 id="the-ojasspec-json-ojas-spec-v1">The <code>ojas.spec</code> JSON (<code>ojas-spec-v1</code>) <a class="anchor" href="#the-ojasspec-json-ojas-spec-v1" aria-label="Link to this section">#</a></h2>
 <p>Stored in <code>__metadata__[&#34;ojas.spec&#34;]</code> of every exported <code>model.safetensors</code>. Field names follow ojas-infer&#39;s <code>GptConfig</code>. One flat object; unknown keys are an error.</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Key</th><th>Type</th><th>Meaning (nanolab source)</th></tr></thead>
 <tbody>
 <tr><td><code>format</code></td><td>string</td><td><code>&#34;ojas-spec-v1&#34;</code></td></tr>
@@ -258,7 +258,7 @@
 <p>Tensor names are nanolab <code>state_dict</code> keys (§2): <code>_orig_mod.</code> stripped, <code>lm_head.weight</code> not stored (the exporter first checks it is bit-equal to <code>tok_emb.weight</code>), all F32.</p>
 <h2 id="regenerating">Regenerating <a class="anchor" href="#regenerating" aria-label="Link to this section">#</a></h2>
 <p>Interpreter: <code>/opt/homebrew/opt/python@3.14/bin/python3.14</code> (Python 3.14.7, torch 2.13.0, numpy 2.4.6, safetensors 0.8.0), the one <code>bench/</code> uses. nanolab is read from the checkout named by <code>OJAS_NANOLAB_ROOT</code> (required; unset is an error naming it) with bytecode writing off. CPU only.</p>
-<div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code># every tiny fixture, in order (about 7 s)
+<div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre tabindex="0" role="region" aria-label="bash code example"><code># every tiny fixture, in order (about 7 s)
 bash ojas-oracle/python/regen_tiny.sh
 # the same twice, failing unless every file is byte-identical
 bash ojas-oracle/python/check_determinism.sh 2
@@ -286,7 +286,7 @@ cargo test -p ojas-oracle --release --test golden -- --ignored   # checks it aga
 <p><code>export_init.py</code> checks every row of §2&#39;s init table before writing: exact zeros and ones, N(0, 0.02) to 6 standard errors, and each parameter&#39;s optimizer group against nanolab&#39;s own <code>_split_params</code>.</p>
 <h2 id="parity-gates">Parity gates <a class="anchor" href="#parity-gates" aria-label="Link to this section">#</a></h2>
 <p>Pinned in <code>src/parity.rs</code> and by <code>tests/parity_gates.rs</code>:</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Gate</th><th>Tolerance</th><th>Runner</th></tr></thead>
 <tbody>
 <tr><td>Forward loss</td><td>1e-5 relative</td><td><code>forward_parity</code></td></tr>
@@ -299,7 +299,7 @@ cargo test -p ojas-oracle --release --test golden -- --ignored   # checks it aga
 </tbody></table></div>
 <h2 id="enabling-the-model-parity-tests">Enabling the model parity tests <a class="anchor" href="#enabling-the-model-parity-tests" aria-label="Link to this section">#</a></h2>
 <p>ojas-oracle depends on no model crate. ojas-model (items 8–9) takes <code>ojas-oracle</code> as a dev-dependency (no cycle: ojas-oracle depends on ojas-core and ojas-io only) and implements <code>ojas_oracle::parity::ParityModel</code> in its tests. The real adapter is <code>Device&lt;B&gt;</code> (<code>ojas-model/tests/oracle_parity.rs:243</code>); the sketch below shows its shape:</p>
-<div class="code"><span class="code-lang">rust</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>// ojas-model/tests/oracle_parity.rs
+<div class="code"><span class="code-lang">rust</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre tabindex="0" role="region" aria-label="rust code example"><code>// ojas-model/tests/oracle_parity.rs
 use ojas_oracle::golden::{GradsAt, TensorSet, TokenBatch, TrainSetup};
 use ojas_oracle::parity::{self, ParityModel};
 

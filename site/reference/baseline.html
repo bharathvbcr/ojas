@@ -151,7 +151,7 @@
 <p>Recorded 2026-09-30 evening, CDT. All metrics originate from commands executed directly on the host machine. Suites ran sequentially wrapped in process-group timeouts.</p>
 <hr>
 <h2 id="machine--toolchain-profile">Machine &amp; Toolchain Profile <a class="anchor" href="#machine--toolchain-profile" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" tabindex="0" role="region" aria-label="Diagram"><pre class="mermaid">flowchart TD
     subgraph Host[&#34;Host Machine: Apple M5 Pro&#34;]
         OS[&#34;macOS 27.0.1 (Darwin 27.0.0 arm64)&#34;]
         CPU[&#34;18 Cores, 64 GB Unified RAM&#34;]
@@ -166,7 +166,7 @@
     end
 
     Host --&gt; Toolchain</pre></figure>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Metric</th><th>Command</th><th>Verified Value</th></tr></thead>
 <tbody>
 <tr><td><strong>Date</strong></td><td><code>date</code></td><td>Wed Sep 30 23:22:45 CDT 2026</td></tr>
@@ -182,7 +182,7 @@
 </tbody></table></div>
 <hr>
 <h2 id="suite-execution-summary">Suite Execution Summary <a class="anchor" href="#suite-execution-summary" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">flowchart LR
+<figure class="diagram" tabindex="0" role="region" aria-label="Diagram"><pre class="mermaid">flowchart LR
     tessl[&#34;tessl: 503 Passed\nWall: 171.6s&#34;]
     gemma[&#34;gemma-metal: 196 Passed\nWall: 99.9s&#34;]
     binn[&#34;BINN: 795 Passed\nWall: 185.8s&#34;]
@@ -198,7 +198,7 @@
     style lappi fill:#d4edda,stroke:#28a745
     style gusset fill:#d4edda,stroke:#28a745
     style metalnative fill:#f8d7da,stroke:#dc3545</pre></figure>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Suite</th><th>Command</th><th style="text-align:right">Wall Time</th><th>Results</th></tr></thead>
 <tbody>
 <tr><td><strong>tessl</strong></td><td><code>cargo test --release -- --test-threads=1</code></td><td style="text-align:right">171.6 s</td><td><strong>503 passed</strong>, 0 failed, 8 ignored</td></tr>
@@ -215,7 +215,7 @@
 <h2 id="cpu-matmul-performance-apple-accelerate-blas">CPU Matmul Performance (Apple Accelerate BLAS) <a class="anchor" href="#cpu-matmul-performance-apple-accelerate-blas" aria-label="Link to this section">#</a></h2>
 <p>Measured using Python 3.14.7, NumPy 2.4.6 (<code>Accelerate</code> BLAS/LAPACK):</p>
 <p>$$\text{GFLOP/s} = \frac{2 \cdot n^3}{\text{best\_seconds} \cdot 10^9}$$</p>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" tabindex="0" role="region" aria-label="Diagram"><pre class="mermaid">flowchart TD
     subgraph AccelerateBLAS[&#34;Apple Accelerate BLAS GFLOP/s&#34;]
         F32_512[&#34;f32 N=512: 1112.5 GFLOP/s (0.24 ms)&#34;]
         F32_1024[&#34;f32 N=1024: 772.0 GFLOP/s (2.78 ms)&#34;]
@@ -226,7 +226,7 @@
         F64_2048[&#34;f64 N=2048: 256.7 GFLOP/s (66.9 ms)&#34;]
         F64_4096[&#34;f64 N=4096: 267.8 GFLOP/s (513.2 ms)&#34;]
     end</pre></figure>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>DType</th><th style="text-align:right">Matrix Size $N$</th><th style="text-align:right">Best Time (s)</th><th style="text-align:right">GFLOP/s (Best)</th><th style="text-align:right">GFLOP/s (Median)</th></tr></thead>
 <tbody>
 <tr><td><strong>float32</strong></td><td style="text-align:right">512</td><td style="text-align:right">0.000241 s</td><td style="text-align:right"><strong>1112.5</strong></td><td style="text-align:right">568.2</td></tr>
@@ -243,7 +243,7 @@
 <h2 id="pytorch-reference-baseline-nanolab">PyTorch Reference Baseline (<code>nanolab</code>) <a class="anchor" href="#pytorch-reference-baseline-nanolab" aria-label="Link to this section">#</a></h2>
 <ul>
 <li>Command:
-<div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>WANDB=0 python3 -m nanolab.train --preset cpu_smoke --out_dir /tmp/nanolab-baseline-out --device cpu</code></pre></div>
+<div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre tabindex="0" role="region" aria-label="bash code example"><code>WANDB=0 python3 -m nanolab.train --preset cpu_smoke --out_dir /tmp/nanolab-baseline-out --device cpu</code></pre></div>
 </li>
 <li>Wall clock: <strong>4.8 s</strong>, Exit 0.
 </li>

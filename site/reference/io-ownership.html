@@ -154,7 +154,7 @@
 <p>In the initial P8 step (recorded below for provenance): two safetensors parsers (2,200 lines in ojas-io and 950 in tessl) were converged into one parser plus a 517-line adapter in tessl. In Milestone M2 (2026-11-02), <code>ojas-io</code> absorbed the remaining adapter surface (<code>header_bytes</code>, <code>HeaderEntry</code>/<code>TensorEntry</code> accessors, <code>.npy</code> v1.0/v2.0 reader/writer, and physical-memory default helpers) so that tessl&#39;s 517-line adapter and its duplicate <code>json.rs</code>, <code>npy.rs</code>, and <code>plain.rs</code> modules were deleted outright.</p>
 <p><strong>The tree did not get smaller, and that is the honest number.</strong> tessl lost 368 lines of source net (295 insertions against 663 deletions over three files), and its reader went from 950 lines to a 517-line adapter. ojas-io gained 1,396 insertions against 82 deletions over eight files — <code>src/safetensors.rs</code> is 3,070 lines now and <code>src/open.rs</code> 300 — of which about 385 lines are new tests: <code>tests/tessl_rejection_corpus.rs</code> (246) holds tessl&#39;s whole rejection corpus against the reader underneath, <code>tests/header_amplification.rs</code> (101) measures where the budget refuses, and the <code>widen_in_place</code> test (38) moved here with the code it covers. The rest is the eight bounds in the next section. One duplicate parser is gone; what replaced it is the discipline the surviving reader did not have, with tests that fail without it. Trading 950 duplicated lines for a bound reader is the point, not the line count.</p>
 <h2 id="what-lives-where">What lives where <a class="anchor" href="#what-lives-where" aria-label="Link to this section">#</a></h2>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Concern</th><th>Owner</th></tr></thead>
 <tbody>
 <tr><td>Header grammar, schema walk, tiling of the data buffer, dtype widths</td><td><code>ojas-io</code></td></tr>
@@ -177,7 +177,7 @@
 </ul>
 <h2 id="what-ojas-io-absorbed-first-and-why-the-order-mattered">What ojas-io absorbed first, and why the order mattered <a class="anchor" href="#what-ojas-io-absorbed-first-and-why-the-order-mattered" aria-label="Link to this section">#</a></h2>
 <p>tessl&#39;s reader was <strong>stricter</strong> than ojas-io&#39;s in several places. Deduplicating in the other order would have dropped each of those bounds silently, so ojas-io absorbed them first, each with a test that fails against the pre-change code. Four of the eight were anticipated; four were found by reading tessl&#39;s suite and by running ojas-qwen35&#39;s adversarial cases against the migrated path.</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>#</th><th>What was missing in ojas-io</th><th>Found by</th></tr></thead>
 <tbody>
 <tr><td>1</td><td><code>SafeTensors::open_with_limit</code>: the only bounded way in was <code>CheckpointView</code></td><td>card</td></tr>
@@ -235,7 +235,7 @@
 </li>
 </ul>
 <p>An earlier draft of this section said that branch landing is what turns tessl red, which is wrong, and the distinction matters because the wrong version reads as &#34;the CI fix must wait for an ojas push&#34;. The sequence is three steps, not two, and the middle one was measured by that card&#39;s session in paired worktrees (tessl at <code>4f51e89</code> beside ojas at <code>dac0b5b</code>, clean, own target dir) and then on the hosted runner:</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>at GitHub <code>main</code></th><th>ojas it resolves</th><th>result</th></tr></thead>
 <tbody>
 <tr><td>tessl <code>main</code> today</td><td>none — the workflow does not mention ojas</td><td>no cargo job resolves the manifest at all</td></tr>
@@ -247,7 +247,7 @@
 <p>One thing to weigh before pushing ojas, found while checking the backlog: of the 19 commits in <code>b2dd967..main</code>, five are another session&#39;s — <code>7087da0</code> (<code>to_host</code> on a mapped buffer actually waits for the device, which is <code>SharedBuf</code> and <code>Timeline</code> territory, not a docs-only ride-along), <code>32e4642</code>, <code>c681f92</code>, <code>8a3df56</code> and <code>0300578</code>, written 22:34–22:58 and interleaved with this work&#39;s. Pushing ojas <code>main</code> publishes them too. An IO-only split is possible but is a cherry-pick of this work&#39;s fourteen commits, not a range.</p>
 <h2 id="verification">Verification <a class="anchor" href="#verification" aria-label="Link to this section">#</a></h2>
 <p>Every row below is a run with its real exit code captured, not a count read out of a pipe. These are a dated record of the IO-ownership tree (2026-11-01 to 2026-11-02), not current counts. They differ from <code>docs/data/test-runs.json</code>, whose per-crate block is a different run (then a 2026-11-01 record; re-recorded on 2026-11-30 before the public cut, and at <code>a9c807b</code> on 2026-12-05). The ojas-io baseline at <code>9c5e784</code> was 161 passed over 12 binaries.</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Check</th><th>Result</th></tr></thead>
 <tbody>
 <tr><td><code>cargo test -p ojas-io --release</code></td><td><strong>181 passed, 0 failed</strong>, 0 ignored, 14 binaries</td></tr>

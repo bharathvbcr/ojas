@@ -151,7 +151,7 @@
 <p><code>ojas-device</code> provides hardware device enumeration, host resource probing, memory planning (<code>ResourcePolicy</code>), and strict error propagation for hardware accelerators across <strong>ojas</strong>.</p>
 <hr>
 <h2 id="device-enumeration--fallback-policy">Device Enumeration &amp; Fallback Policy <a class="anchor" href="#device-enumeration--fallback-policy" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" tabindex="0" role="region" aria-label="Diagram"><pre class="mermaid">flowchart TD
     subgraph Enumeration[&#34;Hardware Device Kinds&#34;]
         CPU[&#34;Device::Cpu&#34;]
         Metal[&#34;Device::Metal&#34;]
@@ -172,7 +172,7 @@
 <hr>
 <h2 id="host-probing--resource-planning">Host Probing &amp; Resource Planning <a class="anchor" href="#host-probing--resource-planning" aria-label="Link to this section">#</a></h2>
 <p><code>probe_system()</code> reads the machine once: memory, CPU topology, caches, memory architecture and pressure. Every field is a <code>MemoryReport</code>: <code>Known(n)</code> when a probe read it, <code>Unknown</code> when it could not. Nothing is filled in from a table.</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Field</th><th>macOS</th><th>Linux</th></tr></thead>
 <tbody>
 <tr><td>RAM total / available</td><td><code>hw.memsize</code>; free + inactive pages</td><td><code>/proc/meminfo</code> <code>MemTotal</code>, <code>MemAvailable</code></td></tr>
@@ -186,7 +186,7 @@
 </tbody></table></div>
 <p>Windows and other targets build and report <code>Unknown</code> for everything except the usable CPU count.</p>
 <p>Copy bandwidth is <strong>not</strong> measured at startup. <code>measure_bandwidth(&amp;BandwidthConfig)</code> copies one buffer into another on 1 and on N threads and keeps the fastest of several repetitions. Allocation is fallible and capped at 64 MiB per buffer for every caller (two buffers, shared by the threads; <code>for_profile</code> may use less, down to 1/16 of available memory), wall time is capped, and the 1-minute load average is recorded so a figure taken on a busy machine reads as a lower bound. <code>cached_bandwidth</code> keeps the first successful measurement for the process; a refusal is not kept.</p>
-<figure class="diagram"><pre class="mermaid">flowchart LR
+<figure class="diagram" tabindex="0" role="region" aria-label="Diagram"><pre class="mermaid">flowchart LR
     subgraph Probe[&#34;probe_system()&#34;]
         Mem[&#34;HostMemory\n(RAM, cgroup limit and room)&#34;]
         Cpu[&#34;CpuTopology\n(clusters, caches, quota)&#34;]

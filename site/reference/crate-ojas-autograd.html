@@ -152,7 +152,7 @@
 <p>It supports reverse-mode differentiation across CPU and GPU backends (<code>MetalBackend</code>, <code>WgpuBackend</code>) with device-resident gradient evaluation.</p>
 <hr>
 <h2 id="tape-graph--reverse-mode-adjoint-execution">Tape Graph &amp; Reverse-Mode Adjoint Execution <a class="anchor" href="#tape-graph--reverse-mode-adjoint-execution" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" tabindex="0" role="region" aria-label="Diagram"><pre class="mermaid">flowchart TD
     subgraph TapeForward[&#34;Forward Tape Construction (Graph Recording)&#34;]
         X[&#34;Var x (Leaf)&#34;] --&gt; Op1[&#34;Tape::linear(x, W)&#34;]
         W[&#34;Var W (Leaf)&#34;] --&gt; Op1
@@ -172,7 +172,7 @@
 <hr>
 <h2 id="multi-backend-tape-execution--device-residency">Multi-Backend Tape Execution &amp; Device Residency <a class="anchor" href="#multi-backend-tape-execution--device-residency" aria-label="Link to this section">#</a></h2>
 <p>The autograd tape automatically adjusts its execution strategy depending on the underlying backend:</p>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" tabindex="0" role="region" aria-label="Diagram"><pre class="mermaid">flowchart TD
     BackendCheck{&#34;Session Backend&#34;}
 
     BackendCheck --&gt;|CpuBackend| CPUFlow[&#34;Host Execution\n- Tensors remain in host memory\n- Cross-entropy seed scaled on host&#34;]
@@ -182,7 +182,7 @@
 <hr>
 <h2 id="supported-tape-operations">Supported Tape Operations <a class="anchor" href="#supported-tape-operations" aria-label="Link to this section">#</a></h2>
 <p>The dynamic reverse-mode tape records forward operations and evaluates analytical backward adjoints across backends:</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Operation</th><th>Tape Method</th><th>Adjoint Description</th></tr></thead>
 <tbody>
 <tr><td><strong>Linear</strong></td><td><code>Tape::linear</code></td><td>$dX = dY \cdot W^T$, $dW = X^T \cdot dY$</td></tr>
@@ -211,7 +211,7 @@
 <h2 id="numerical-gradcheck-oracle-central-diff">Numerical Gradcheck Oracle (<code>central_diff</code>) <a class="anchor" href="#numerical-gradcheck-oracle-central-diff" aria-label="Link to this section">#</a></h2>
 <p>Every analytical gradient kernel is mathematically validated against an offline double-precision (<code>f64</code>) numerical oracle using central finite differences:</p>
 <p>$$\frac{\partial f}{\partial x_i} \approx \frac{f(\mathbf{x} + h \mathbf{e}_i) - f(\mathbf{x} - h \mathbf{e}_i)}{2h}$$</p>
-<figure class="diagram"><pre class="mermaid">flowchart LR
+<figure class="diagram" tabindex="0" role="region" aria-label="Diagram"><pre class="mermaid">flowchart LR
     subgraph Analytical[&#34;Analytic Kernel Gradient&#34;]
         Grad[&#34;f32 Backward Pass Result&#34;]
     end

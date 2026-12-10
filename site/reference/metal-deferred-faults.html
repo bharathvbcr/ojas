@@ -189,7 +189,7 @@
 </li>
 </ol>
 <h3 id="21-sync-points">2.1 Sync points <a class="anchor" href="#21-sync-points" aria-label="Link to this section">#</a></h3>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Call</th><th style="text-align:center">Waits</th><th style="text-align:center">Reports a pending fault</th><th>Notes</th></tr></thead>
 <tbody>
 <tr><td><code>Backend::sync</code> (new override)</td><td style="text-align:center">yes</td><td style="text-align:center">yes</td><td>The only call whose sole job is to report. The override is required: <code>&amp;dyn Backend</code>, <code>Arc&lt;MetalBackend&gt;</code> and generic callers reach it through T6 forwarding (<code>ojas-core/src/backend.rs:938-940</code>) (V)</td></tr>
@@ -263,7 +263,7 @@
 </li>
 </ul>
 <p><strong>In-place ops keep all-or-nothing under batching.</strong> Each decides on the device, in the same command buffer, from its own call&#39;s status words only. It never consults the backend-wide pending fault, so an earlier op&#39;s fault cannot block it, and its own fault cannot leak into a later call&#39;s decision.</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Op</th><th>Today (sync)</th><th>Under the contract</th><th>How</th></tr></thead>
 <tbody>
 <tr><td><code>adamw_step</code></td><td><code>NonFinite</code>; p, m, v bit-identical</td><td><code>Ok</code>; p, m, v bit-identical; <code>NonFinite { &#34;adamw_step&#34; }</code> at the next sync point</td><td><code>ojas_adamw_check</code> sets this call&#39;s words; <code>ojas_adamw_apply</code> returns early if they are set (<code>kernels/ojas_backend.metal</code>, AdamW section). No wait. The kernels are as of round 5 phase A (V by inspection): the gated-apply kernels now read their status as plain <code>device const uint*</code> (§4.2), a prerequisite this contract builds on</td></tr>
@@ -491,7 +491,7 @@
 </li>
 </ul>
 <p>Host-decided refusals stay as they are.</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Test (file:line)</th><th>Pins today</th><th>Under the contract</th></tr></thead>
 <tbody>
 <tr><td><code>tests/backend_contract.rs:81-101</code> <code>non_finite_inputs_are_refused_by_every_op_family</code> (<code>nf</code> at <code>:87</code>)</td><td>every op family refuses a NaN input synchronously</td><td>re-point: <code>Ok</code>, then <code>sync</code> names the op; one backend per family, or a sync between families</td></tr>
@@ -580,7 +580,7 @@
 </li>
 </ol>
 <p><strong>Wait-count bench target.</strong> At K=4, B=4, T=1024 on the 124M model:</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th></th><th>Waits per step, today</th><th>Target</th></tr></thead>
 <tbody>
 <tr><td>Forward and backward ops</td><td>about 4 × 1,000 (one per op) (I: <code>docs/framework-design.md</code> §9)</td><td>0 except cap commits</td></tr>
@@ -767,7 +767,7 @@
 </li>
 </ul>
 <p><strong>Interleaved A/B, one process.</strong> A waits after every op, emulating the old per-op wait with <code>sync</code>; B is deferred and syncs once. Times are min / median ms. Run 1 was at load 19–20 and run 2 at load 15–16.</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Row</th><th style="text-align:right">A, run 1</th><th style="text-align:right">B, run 1</th><th style="text-align:right">A, run 2</th><th style="text-align:right">B, run 2</th><th style="text-align:center">Waits A / B</th></tr></thead>
 <tbody>
 <tr><td>silu, 1 element (per op, 200 ops)</td><td style="text-align:right">0.367 / 1.053</td><td style="text-align:right">0.007 / 0.014</td><td style="text-align:right">1.106 / 1.294</td><td style="text-align:right">0.007 / 0.011</td><td style="text-align:center">200 / 1</td></tr>
@@ -782,7 +782,7 @@
 </li>
 </ul>
 <p><strong>Overlap on vs off</strong> (run 2, both deferred):</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Row</th><th style="text-align:right">On, min / median ms</th><th style="text-align:right">Off, min / median ms</th><th style="text-align:center">Speedup</th></tr></thead>
 <tbody>
 <tr><td>silu, 64 elements, chain of 2,000</td><td style="text-align:right">14.78 / 16.03</td><td style="text-align:right">18.95 / 19.92</td><td style="text-align:center">1.28×</td></tr>
@@ -799,7 +799,7 @@
 </li>
 </ul>
 <p><strong>Waits per ojas-model training step</strong> (<code>Trainer::step</code> on Metal, K = 4):</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Spec</th><th style="text-align:right">Backend ops per step</th><th style="text-align:right">Host uploads</th><th style="text-align:right">Waits before (I: one per op, + clip scale + loss read)</th><th style="text-align:right">Waits after (V)</th><th style="text-align:right">Step time</th></tr></thead>
 <tbody>
 <tr><td>tiny (B 2, T 32)</td><td style="text-align:right">596</td><td style="text-align:right">28</td><td style="text-align:right">about 598</td><td style="text-align:right">25</td><td style="text-align:right">40–49 ms</td></tr>
@@ -812,7 +812,7 @@
 </li>
 </ul>
 <p><strong>Waits per trainer step by trigger, inline uploads off vs on</strong> (<code>ojas-model/tests/metal_waits.rs</code>, 2026-10-07; tiny spec, batch 2, sequence 32, K = 2; three steps after a warm-up step; every step identical) (V):</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Trigger</th><th style="text-align:right">Inline off (before)</th><th style="text-align:right">Inline on (after)</th></tr></thead>
 <tbody>
 <tr><td>upload</td><td style="text-align:right">11</td><td style="text-align:right">0</td></tr>

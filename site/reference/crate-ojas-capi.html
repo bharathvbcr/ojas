@@ -152,7 +152,7 @@
 <hr>
 <h2 id="opcodes">Opcodes <a class="anchor" href="#opcodes" aria-label="Link to this section">#</a></h2>
 <p><code>{...}</code> is an option record (<code>src/wire.rs</code>): <code>count: u32</code>, then <code>tag: u32, len: u32, value</code> per field. An unknown tag, a repeated tag or a malformed value is refused, and every length is checked against the payload before anything is allocated.</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Op</th><th>Payload</th><th>Result</th></tr></thead>
 <tbody>
 <tr><td>1 LOAD</td><td><code>{path, device?, threads?, budget?, numerics?}</code></td><td><code>id: u64, tensors: u32, budget: u64</code></td></tr>
@@ -177,7 +177,7 @@
 <p>Preflight validation: <code>preflight</code> verifies that the model spec&#39;s <code>head_dim</code> is supported by Metal (if Metal is requested) and that total parameter bytes fit the session budget before any device opens or weights are read from disk.</p>
 <hr>
 <h2 id="calls-and-the-model-lock">Calls and the model lock <a class="anchor" href="#calls-and-the-model-lock" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">sequenceDiagram
+<figure class="diagram" tabindex="0" role="region" aria-label="Diagram"><pre class="mermaid">sequenceDiagram
     autonumber
     participant Go as go/api.go
     participant Dispatch as engine.rs dispatch

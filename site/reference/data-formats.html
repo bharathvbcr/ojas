@@ -150,7 +150,7 @@
 <h1 id="image-data-formats">Image data formats <a class="anchor" href="#image-data-formats" aria-label="Link to this section">#</a></h1>
 <p><code>ojas-data</code> reads two image datasets with std-only code. No decoder crate was added (decision E4); PNG and JPEG are not supported. Code: <code>ojas-data/src/image.rs</code>. Tests: <code>ojas-data/tests/image.rs</code> and <code>ojas-metal/tests/mnist_step.rs</code>.</p>
 <h2 id="supported-formats">Supported formats <a class="anchor" href="#supported-formats" aria-label="Link to this section">#</a></h2>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Format</th><th>Files</th><th>Layout</th></tr></thead>
 <tbody>
 <tr><td>MNIST idx</td><td>image file, label file</td><td>Big-endian. Images: magic <code>0x00000803</code> (two zero bytes, dtype <code>0x08</code> = <code>u8</code>, 3 dimensions), then <code>count</code>, <code>rows</code>, <code>cols</code> as <code>u32</code>, then <code>count*rows*cols</code> bytes. Labels: magic <code>0x00000801</code>, <code>count</code>, then <code>count</code> bytes.</td></tr>

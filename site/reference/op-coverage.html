@@ -152,7 +152,7 @@
 <p><strong>Verified</strong> at <code>nanolab/config.py</code> (<code>n_layer=12</code>, <code>d_model=768</code>, <code>n_head=12</code>, <code>head_dim=64</code>, <code>vocab_size=50304</code>, <code>optimizer=&#34;muon_ns5_adamw&#34;</code>, <code>gated_attention=True</code>, <code>value_residual=True</code>).</p>
 <hr>
 <h2 id="transformer-block-execution-flow">Transformer Block Execution Flow <a class="anchor" href="#transformer-block-execution-flow" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" tabindex="0" role="region" aria-label="Diagram"><pre class="mermaid">flowchart TD
     subgraph TransformerBlock[&#34;nanolab GPT Layer Execution&#34;]
         X[&#34;Input Activations x [B, T, D]&#34;] --&gt; Norm1[&#34;Pre-RMSNorm (eps = 1e-6)&#34;]
         
@@ -198,7 +198,7 @@
     end</pre></figure>
 <hr>
 <h2 id="dual-optimizer-partitioning">Dual Optimizer Partitioning <a class="anchor" href="#dual-optimizer-partitioning" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" tabindex="0" role="region" aria-label="Diagram"><pre class="mermaid">flowchart TD
     subgraph ModelWeights[&#34;Model Parameters&#34;]
         HiddenMat[&#34;Hidden 2D Weight Matrices (Rank &gt;= 2)\n- Q, K, V Projections\n- Attention Out Projection\n- SwiGLU Gate, Up, Down Projections\n- Attention Gate Weight&#34;]
         OneD[&#34;1D Parameters &amp; Embeddings (Rank &lt; 2)\n- Token / LM Head Embedding\n- RMSNorm Scale Weights\n- Attention Gate Biases\n- Value Residual Lambdas (vr_lambda)&#34;]
@@ -224,7 +224,7 @@
 <h2 id="op-implementation-matrix">Op Implementation Matrix <a class="anchor" href="#op-implementation-matrix" aria-label="Link to this section">#</a></h2>
 <p>Dtypes follow <a href="dtype-policy.html"><code>docs/dtype-policy.md</code></a>. Every backend sums in <code>f32</code> by default; on Metal, <code>MetalBackend::with_bf16_accumulation(true)</code> / <code>set_bf16_accumulation(true)</code> opts into step-by-step IEEE-754 RNE <code>bf16</code> accumulation (<code>ojas_bf16</code>) across all GEMMs, convolutions, attention forward paths (attention backward refuses with <code>OjasError::Unsupported</code>), norms, reductions, pooling/interpolation sums, and gradient accumulations (<code>ojas-metal/tests/bf16_accumulation.rs</code>).</p>
 <p>Each row below is an op family, not one trait method. <code>Backend</code> is the blanket aggregate (<code>ojas-core/src/backend.rs:2935-2939</code>) of four sub-traits: <code>BackendCore</code> (<code>:933</code>), <code>BackendFloat</code> (<code>:1196</code>), <code>BackendInt</code> (<code>:1670</code>) and <code>BackendModule</code> (<code>:1766</code>). The per-method table after this one has one row for each of their methods. The Metal column names what <code>MetalBackend</code> (<code>ojas-metal/src/device.rs</code>) runs, and <code>ojas_*</code> kernels live in <code>ojas-metal/kernels/{ojas_backend,encoder_bwd,gemma_ops,max_pool,per_head_gate}.metal</code>. wgpu kernels live in <code>ojas-kernels/src/wgsl/</code>. Read from source 2026-10-01 (updated 2026-11-02); each backend&#39;s parity suite against the CPU passed in the run recorded in <code>docs/status.md</code>.</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Operation</th><th>CPU (<code>ojas-cpu</code>)</th><th>Metal (<code>ojas-metal</code>)</th><th>wgpu (<code>ojas-wgpu</code>)</th><th>DType</th><th>Specification</th></tr></thead>
 <tbody>
 <tr><td><strong>Embedding</strong></td><td>Table lookup / scatter-add; ARM64 NEON <code>gather_embedding_rows_768</code> in <code>ojas-simd</code></td><td><code>ojas_embed_*</code></td><td>WGSL</td><td><code>f32</code> (<code>bf16</code> table on CPU/Metal), ids <code>u32</code></td><td>$y_t = W[x_t]$</td></tr>
@@ -297,7 +297,7 @@
 </li>
 </ul>
 <p>Three limits are not repeated per row, so a row that hits only these is still Implemented. Attention refuses a head dimension past its kernels&#39; limit with <code>UnsupportedHeadDim</code>. On wgpu the limit is 256 (<code>ATTENTION_MAX_HEAD_DIM</code>): <code>causal_sdpa_forward</code>/<code>_backward</code> through <code>sdpa_plan</code> (<code>ojas-wgpu/src/backend.rs:1628</code>) and <code>cached_attention_forward</code> at <code>:3798</code>. On Metal the causal forward&#39;s limit is 512 (<code>METAL_MAX_HEAD_DIM</code>: <code>causal_sdpa_forward</code> through <code>sdpa_launch</code>, <code>ojas-metal/src/backend.rs:2263</code>) and every other attention kernel&#39;s is 256 (<code>METAL_MAX_GENERAL_HEAD_DIM</code>): <code>causal_sdpa_backward</code> and <code>causal_sdpa_backward_recompute</code> through <code>sdpa_launch</code> (<code>:2263</code>), <code>attention_forward_saving</code> and <code>attention_backward</code> through <code>attn_launch</code> (<code>:2299</code>), and <code>cached_attention_forward</code> at <code>:4820</code>. The one exception is Metal <code>attention_forward</code>: a call that routes to tessl&#39;s <code>encoder_attn</code> (the conditions are <code>routes_to_encoder_attn_within</code>, <code>ojas-metal/src/backend.rs:2212-2244</code>, taken at <code>:3943</code> when bf16 accumulation is off; head dims <code>ENCODER_ATTN_HEAD_DIMS</code> = 32, 64, 256, 512, <code>:2161</code>) passes no ojas head-dim cap on that path (<code>encoder_attn_forward</code>, <code>:1433</code>), so head dim 512 runs there; a 512 call that does not route is <code>UnsupportedHeadDim</code>, and one whose route scratch the budget refuses is <code>CapacityExceeded</code> rather than a fallback (<code>:1480-1485</code>). Whether tessl&#39;s kernel accepts 512 was not read here. Metal also refuses a tensor past its kernels&#39; 32-bit (or tessl&#39;s <code>i32</code>) indexing as <code>Unsupported</code> (for example <code>ojas-metal/src/backend.rs:1107</code>, <code>:1906</code>, <code>:2014</code>, <code>:4931</code>, <code>ojas-metal/src/link.rs:2101</code> for <code>linear_cross_entropy_mean</code>, and <code>seq_mean_forward</code>/<code>_backward</code> at <code>ojas-metal/src/backend/gemma_host.rs:79</code>, <code>:115</code>). wgpu refuses a kernel that needs more storage bindings than the device allows (<code>ojas-wgpu/src/context.rs:1613</code>), and its multi-tensor norm refuses a device with no binding to spare for one gradient (<code>clip_slots</code>, <code>ojas-kernels/src/source.rs:60</code>, reached by <code>clip_grad_norm</code>, <code>scale_grad</code> and <code>muon_ns5_step</code>, <code>ojas-wgpu/src/backend.rs:2279</code>, <code>:2341</code>, <code>:3515</code>). Not listed either, because they are not <code>Unsupported</code>: wgpu refuses a <code>Bf16</code> embedding table or fused cross-entropy weight with <code>Dtype</code> (<code>refuse_bf16_table</code>, <code>ojas-wgpu/src/backend.rs:2476</code>, <code>:2506</code>, <code>:3642</code>), and Metal refuses a mapped buffer that is not a tessl <code>SharedBuf</code> with <code>OjasError::Backend</code> (<code>ojas-metal/src/device.rs:2474-2476</code>).</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Trait method</th><th>Sub-trait</th><th>CPU</th><th>Metal</th><th>wgpu</th></tr></thead>
 <tbody>
 <tr><td><code>id</code></td><td><code>BackendCore</code></td><td>Implemented</td><td>Implemented</td><td>Implemented</td></tr>
@@ -423,7 +423,7 @@
 </tbody></table></div>
 <h2 id="model-coverage-by-backend">Model coverage by backend <a class="anchor" href="#model-coverage-by-backend" aria-label="Link to this section">#</a></h2>
 <p>A cell says &#34;yes&#34; only where a test in the repository constructs that backend and runs that model (read at bfc24e5; none of those tests was re-run for this table).</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Model</th><th>CPU</th><th>Metal</th><th>wgpu</th></tr></thead>
 <tbody>
 <tr><td>nanolab GPT</td><td>yes: <code>oracle_forward_loss_and_logits</code> (<code>ojas-model/tests/oracle_parity.rs:364</code>, on <code>cpu_model</code>)</td><td>yes: <code>metal_trainer_matches_torch_on_the_tiny_fixtures</code> (<code>oracle_parity.rs:705</code>)</td><td>yes: <code>wgpu_trainer_matches_torch_on_the_tiny_fixtures</code> (<code>oracle_parity.rs:720</code>)</td></tr>
@@ -433,7 +433,7 @@
 </tbody></table></div>
 <hr>
 <h2 id="memory-footprint-at-default-micro-batch">Memory Footprint at Default Micro-batch <a class="anchor" href="#memory-footprint-at-default-micro-batch" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">flowchart LR
+<figure class="diagram" tabindex="0" role="region" aria-label="Diagram"><pre class="mermaid">flowchart LR
     Tokens[&#34;16,384 Tokens\nBatch=16, Seq=1024&#34;] --&gt; Logits[&#34;3x Logit Tensors [16384, 50304]\n~9.89 GB (f32)&#34;]
     Logits --&gt; Chunking[&#34;Chunked Cross-Entropy\nTile Size = 16 Rows&#34;]
     Chunking --&gt; BoundedMem[&#34;Memory Fits Within Budget\nZero Clamping&#34;]</pre></figure>
@@ -448,7 +448,7 @@
 <hr>
 <h2 id="cpu-numerical-invariants--quantized--sparse-slow-weight-extensions-ojas-cpuquant-sparse">CPU Numerical Invariants &amp; Quantized / Sparse Slow-Weight Extensions (<code>ojas-cpu::quant_sparse</code>) <a class="anchor" href="#cpu-numerical-invariants--quantized--sparse-slow-weight-extensions-ojas-cpuquant-sparse" aria-label="Link to this section">#</a></h2>
 <p>In addition to the frozen <code>Backend</code> trait methods above, <code>ojas-cpu</code> exports (<code>ojas-cpu/src/quant_sparse.rs</code>, verified in <code>ojas-cpu/tests/numerical_invariants.rs</code>):</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Extension</th><th>Symbol</th><th>Specification &amp; Invariant</th></tr></thead>
 <tbody>
 <tr><td><strong>Full-Range Target-Excluded Cross-Entropy</strong></td><td><code>cross_entropy_mean_backward_exact_margin</code></td><td>Evaluates $S = \sum_{j \ne y} e^{z_j - z_y}$ from <code>0.0f32</code> whenever <code>picked == max</code>, eliminating the <code>1.0f32</code> mantissa absorption window ($m \in [6.0, 20.78]$) and keeping relative error $&lt; 10^{-5}$ against <code>f64</code> across $m \in [0.5, 80.0]$.</td></tr>

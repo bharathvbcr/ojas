@@ -812,7 +812,7 @@ func (r *renderer) table(rows []string) string {
 		return fmt.Sprintf("<%s%s>%s</%s>", tag, a, r.inline(s), tag)
 	}
 	var b strings.Builder
-	b.WriteString("<div class=\"table-wrap\"><table>\n<thead><tr>")
+	b.WriteString("<div class=\"table-wrap\" tabindex=\"0\" role=\"region\" aria-label=\"Scrollable table\"><table>\n<thead><tr>")
 	for i, h := range head {
 		b.WriteString(cell("th", i, h))
 	}
@@ -841,13 +841,16 @@ func codeBlock(lang, code string) string {
 	if lang == "mermaid" {
 		// reference.js loads Mermaid from cdnjs and replaces this element with the
 		// drawn SVG; if the script cannot load, the source stays readable.
-		return "<figure class=\"diagram\"><pre class=\"mermaid\">" + esc + "</pre></figure>\n"
+		return "<figure class=\"diagram\" tabindex=\"0\" role=\"region\" aria-label=\"Diagram\"><pre class=\"mermaid\">" + esc + "</pre></figure>\n"
 	}
 	label := ""
+	ariaLabel := "Code example"
 	if lang != "" {
-		label = fmt.Sprintf("<span class=\"code-lang\">%s</span>", html.EscapeString(lang))
+		escLang := html.EscapeString(lang)
+		label = fmt.Sprintf("<span class=\"code-lang\">%s</span>", escLang)
+		ariaLabel = escLang + " code example"
 	}
-	return fmt.Sprintf("<div class=\"code\">%s<button type=\"button\" class=\"copy\" aria-label=\"Copy code\">Copy</button><pre><code>%s</code></pre></div>\n", label, esc)
+	return fmt.Sprintf("<div class=\"code\">%s<button type=\"button\" class=\"copy\" aria-label=\"Copy code\">Copy</button><pre tabindex=\"0\" role=\"region\" aria-label=\"%s\"><code>%s</code></pre></div>\n", label, ariaLabel, esc)
 }
 
 var (

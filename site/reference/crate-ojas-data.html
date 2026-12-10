@@ -151,7 +151,7 @@
 <p><code>ojas-data</code> provides token streaming from pre-tokenized binary datasets, image dataset ingestion (MNIST, CIFAR-10), counter-based deterministic pseudo-random number generators, and GPT-2 byte-pair encoding (BPE) tokenization routines.</p>
 <hr>
 <h2 id="data-pipeline-architecture">Data Pipeline Architecture <a class="anchor" href="#data-pipeline-architecture" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" tabindex="0" role="region" aria-label="Diagram"><pre class="mermaid">flowchart TD
     subgraph Storage[&#34;On-Disk Dataset Sources&#34;]
         FineWeb[&#34;FineWeb Binary Files (.bin)\n- 256-byte header with magic\n- Stream of u16 or u32 token IDs&#34;]
         RawWindows[&#34;Headerless Token Windows (u16 or u32)&#34;]
@@ -184,7 +184,7 @@
 <p>Image datasets (<code>ImageSet::from_mnist</code>, <code>ImageSet::from_cifar10</code>) decode streamed binary pixel arrays directly under <code>Budget</code> limits, widening <code>u8</code> pixels to <code>f32</code> during <code>ImageBatchSampler::next_batch</code> in NCHW order with labels as <code>u32</code>. Pre-computed 256-entry <code>Normalization</code> tables apply channel-wise <code>(p / 255 - mean) / std</code> with zero runtime transcendental operations.</p>
 <hr>
 <h2 id="deterministic-counter-based-rng">Deterministic Counter-Based RNG <a class="anchor" href="#deterministic-counter-based-rng" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">flowchart LR
+<figure class="diagram" tabindex="0" role="region" aria-label="Diagram"><pre class="mermaid">flowchart LR
     subgraph RNGState[&#34;RNG State Invariants&#34;]
         Seed[&#34;seed: u64&#34;]
         Counter[&#34;counter state: u64 (SplitMix64 state)&#34;]

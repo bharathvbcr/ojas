@@ -154,7 +154,7 @@
 <p>A temporary test summed <code>std::time::Instant</code> around each public backend call, then took the median of 32 samples (40 calls, drop the first 8). That test is not in the tree. The clocks include the backend&#39;s <code>f32</code> copy in and the output allocation, plus the kernel. &#34;Rest&#34; is the step wall minus those clocks: tensor builds, RMSNorm, RoPE, and the host reshapes between kernels.</p>
 <p>Each linear figure is the four calls in one step (Q, K, V, and the output projection, or their backwards). Cross-entropy is the mean forward plus the mean backward. AdamW is the <code>wq</code> step and the norm-weight step.</p>
 <h2 id="before-the-backward-rewrite">Before the backward rewrite <a class="anchor" href="#before-the-backward-rewrite" aria-label="Link to this section">#</a></h2>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Section</th><th style="text-align:right">Median µs</th><th>Kernel</th><th>Backend call</th></tr></thead>
 <tbody>
 <tr><td>linear forward</td><td style="text-align:right">393.0</td><td><code>linear_forward</code> <code>ojas-cpu/src/linalg.rs:65</code></td><td><code>ojas-cpu/src/backend.rs:97</code></td></tr>
@@ -172,7 +172,7 @@
 <p>The reduction order matches the previous per-element loop: head dimension upward, then causal key index <code>0..=t</code>, and query <code>t</code> upward so <code>grad_k</code> and <code>grad_v</code> accumulate in increasing <code>t</code>. <code>causal_sdpa_scale_mask_and_adversarial</code> checks a 1×1 head and <code>B=2</code>, <code>H=2</code>, <code>T=3</code>, <code>D=5</code> bit-for-bit against that order. Empty tensors are still refused at the <code>f32</code> input check before the kernel. The tiny frozen loss error stayed <code>2.384e-7</code>. The larger loss stayed finite (<code>4.852497</code>).</p>
 <h2 id="after-the-rewrite-same-section-clock">After the rewrite, same section clock <a class="anchor" href="#after-the-rewrite-same-section-clock" aria-label="Link to this section">#</a></h2>
 <p>Two medians, same harness, before it was removed.</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Section</th><th style="text-align:right">Median µs, pass 1</th><th style="text-align:right">Median µs, pass 2</th></tr></thead>
 <tbody>
 <tr><td>linear forward</td><td style="text-align:right">395.4</td><td style="text-align:right">428.2</td></tr>
@@ -186,7 +186,7 @@
 <p>Linear backward is the largest section on both passes. Causal attention backward is about 53 µs.</p>
 <h2 id="before-the-linear-rework-same-section-clock">Before the linear rework, same section clock <a class="anchor" href="#before-the-linear-rework-same-section-clock" aria-label="Link to this section">#</a></h2>
 <p>Release, 6 threads, 40 calls, drop the first 8, median of 32. Measured with <code>backward_head</code> in place, before <code>linear_backward</code> was edited. Loss <code>4.852497</code>.</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Section</th><th style="text-align:right">Median µs</th></tr></thead>
 <tbody>
 <tr><td>linear forward</td><td style="text-align:right">350.0</td></tr>
@@ -201,7 +201,7 @@
 <h2 id="what-changed-in-the-linear-kernels">What changed in the linear kernels <a class="anchor" href="#what-changed-in-the-linear-kernels" aria-label="Link to this section">#</a></h2>
 <p>Products of at least 4096 multiply-adds no longer split across <code>std::thread::scope</code>. On this shape that split was slower than the product. <code>linear_backward</code> (<code>ojas-cpu/src/linalg.rs:104</code>) calls <code>grad_x_blocked</code> (<code>:259</code>) and <code>grad_w_blocked</code> (<code>:361</code>). <code>grad_x</code> sums output features from index 0, two rows at a time, eight contiguous weight lanes in registers. <code>grad_w</code> sums rows from index 0, four output columns at a time. <code>linear_forward</code> (<code>:68</code>) still packs <code>W</code> to <code>[in, out]</code>, then <code>gemm_blocked</code> (<code>:226</code>) sums the inner index from 0 across eight output columns. Below 4096 multiply-adds, including the tiny step, the saxpy and eight-column loop are unchanged. <code>backward_head</code> (<code>ojas-cpu/src/attn.rs:126</code>) was not rewritten. A 1×1 product and the odd shape <code>73×11×13</code> stay bit-identical to the scalar reference, including at thread counts 1, 2, 3, 7, and 16. Empty axes still error. The tiny frozen loss error stayed <code>2.384e-7</code>. The larger loss stayed <code>4.852497</code>.</p>
 <h2 id="after-the-linear-rework-same-section-clock">After the linear rework, same section clock <a class="anchor" href="#after-the-linear-rework-same-section-clock" aria-label="Link to this section">#</a></h2>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Section</th><th style="text-align:right">Median µs</th></tr></thead>
 <tbody>
 <tr><td>linear forward</td><td style="text-align:right">150.3</td></tr>
@@ -215,7 +215,7 @@
 <p>Linear backward is no longer the largest section. Causal attention forward is, at 445.1 µs. Wall-clock medians are in <code>docs/bench-cpu-vs-torch.md</code>.</p>
 <h2 id="before-the-attention-forward-rewrite-same-section-clock">Before the attention-forward rewrite, same section clock <a class="anchor" href="#before-the-attention-forward-rewrite-same-section-clock" aria-label="Link to this section">#</a></h2>
 <p>Release, 6 threads, 40 calls, drop the first 8, median of 32. Measured with <code>backward_head</code> in place, before <code>causal_sdpa_forward</code> was edited. Loss <code>4.852497</code>.</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Section</th><th style="text-align:right">Median µs</th></tr></thead>
 <tbody>
 <tr><td>linear forward</td><td style="text-align:right">164.1</td></tr>
@@ -231,7 +231,7 @@
 <p><code>causal_sdpa_forward</code> (<code>ojas-cpu/src/attn.rs:12</code>) calls <code>forward_head</code> (<code>:91</code>) once per head. Each head is a contiguous <code>[time, dim]</code> slice. <code>pack_keys</code> (<code>:129</code>) lays keys out as <code>[dim, time]</code> once per head. <code>score_prefix</code> (<code>:138</code>) sums the head dimension from index 0 across eight key columns when the causal prefix is at least eight long, then the same product for the tail. <code>softmax_prefix</code> (<code>:185</code>) keeps keys <code>0..=t</code>. <code>mix_values</code> (<code>:216</code>) adds those keys from index 0, four at a time, into each output lane. Scratch is two length-<code>time</code> vectors and the packed head. There is no <code>B×H×T×T</code> matrix. <code>rayon</code> was not added. <code>backward_head</code> (<code>:329</code>) was not rewritten.</p>
 <p>The score and the value mix match the scalar order: head dimension upward, then causal key index <code>0..=t</code>. <code>causal_sdpa_scale_mask_and_adversarial</code> checks a 1×1 head and <code>B=2</code>, <code>H=2</code>, <code>T=3</code>, <code>D=5</code> bit-for-bit against that order, and the same bits for <code>T=9</code>, <code>D=8</code> (one 8-wide tile plus a remainder) and <code>T=32</code>, <code>D=64</code>. On that larger shape, writing <code>40</code> into key index 8 leaves position 0 unchanged and changes the row that can see that key. Empty tensors are still refused at the <code>f32</code> input check before the kernel. The tiny frozen loss error stayed <code>2.384e-7</code>. The larger loss stayed <code>4.852497</code>.</p>
 <h2 id="after-the-forward-rewrite-same-section-clock">After the forward rewrite, same section clock <a class="anchor" href="#after-the-forward-rewrite-same-section-clock" aria-label="Link to this section">#</a></h2>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Section</th><th style="text-align:right">Median µs</th></tr></thead>
 <tbody>
 <tr><td>linear forward</td><td style="text-align:right">134.0</td></tr>

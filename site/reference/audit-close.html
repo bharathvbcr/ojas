@@ -153,13 +153,13 @@
 <p>Recorded 2026-10-01. Read-only apart from this file. No <code>devmap build</code>, no <code>cargo test</code>, no commit. <code>devmap dead</code> leaves whole-tree freshness unchecked; freshness below is from <code>devmap status --json</code>. Rust call resolution is about a quarter of sites on every tree, and every dead-code walk sets <code>walk_incomplete</code>, so a list with no high-confidence row is a lower bound.</p>
 <hr>
 <h2 id="1-index-freshness">1. Index Freshness <a class="anchor" href="#1-index-freshness" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">flowchart LR
+<figure class="diagram" tabindex="0" role="region" aria-label="Diagram"><pre class="mermaid">flowchart LR
     subgraph CodeIntel[&#34;Code Intelligence Stores&#34;]
         Ojas[&#34;ojas: Gen 885 (Fresh)\nGross: 235/1000 | Net: 286/1000&#34;]
         Tessl[&#34;tessl: Gen 846 (Fresh)\nGross: 236/1000 | Net: 318/1000&#34;]
         Gusset[&#34;gusset: Gen 804 (Fresh)\nGross: 219/1000 | Net: 330/1000&#34;]
     end</pre></figure>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Root</th><th>Store</th><th>CLI status</th><th>Generation</th><th>Rust resolution (resolved / unresolved / explained, gross per 1000)</th><th><code>devmap dead</code></th></tr></thead>
 <tbody>
 <tr><td><strong>ojas</strong></td><td><code>.devcouncil/codeintel/devmap.sqlite</code></td><td>fresh (<code>is_fresh</code>, <code>source_freshness</code>, <code>rebuild_required</code> false, <code>degraded_reason</code> null)</td><td>885</td><td>4426 / 14385 / 3379, gross 235, net 286</td><td>10 rows, all confidence 0.40; <code>truncated</code> false; walk 11217 of 15484</td></tr>
@@ -181,7 +181,7 @@
 </ul>
 <hr>
 <h2 id="3-open-architectural--implementation-items">3. Open Architectural &amp; Implementation Items <a class="anchor" href="#3-open-architectural--implementation-items" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" tabindex="0" role="region" aria-label="Diagram"><pre class="mermaid">flowchart TD
     subgraph Items[&#34;Open Audit Items&#34;]
         I1[&#34;CPU Larger Step: ~0.46 ms vs Torch ~0.46 ms\n(Loss is finite, within noise)&#34;]
         I2[&#34;Metal Attention Backward: Exact GEMM (Seq &lt;= 16, H &lt;= 2, d = 64)&#34;]

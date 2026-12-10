@@ -154,7 +154,7 @@
 <hr>
 <h2 id="metal-execution--memory-residency">Metal Execution &amp; Memory Residency <a class="anchor" href="#metal-execution--memory-residency" aria-label="Link to this section">#</a></h2>
 <p>Tensors stay device-resident between ops. <code>MetalBackend</code> is driven through the <code>Backend</code> trait and the autograd <code>Tape</code>; there is no separate Metal training step (<code>ojas-metal/src/lib.rs:18-20</code>). Ops are recorded into one command buffer, and nothing returns to the host until a <code>sync</code>, <code>download</code> or <code>clip_grad_norm</code> (see Key Invariants):</p>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" tabindex="0" role="region" aria-label="Diagram"><pre class="mermaid">flowchart TD
     subgraph Host[&#34;Host CPU Runtime&#34;]
         Tape[&#34;autograd Tape (Backend calls)&#34;]
         Read[&#34;sync / download (explicit reads)&#34;]
@@ -394,7 +394,7 @@
 <hr>
 <h2 id="unified-hal--tessl-runtime-integration">Unified HAL &amp; Tessl Runtime Integration <a class="anchor" href="#unified-hal--tessl-runtime-integration" aria-label="Link to this section">#</a></h2>
 <p><code>ojas-metal</code> acts as the Metal extension adapter bridging <code>ojas-core</code>&#39;s unified memory abstractions to <code>tessl</code>:</p>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" tabindex="0" role="region" aria-label="Diagram"><pre class="mermaid">flowchart TD
     subgraph OjasStack[&#34;ojas Framework&#34;]
         Budget[&#34;ojas_core::Budget (Authoritative Root Ledger)&#34;]
         MappedPayload[&#34;Payload::Mapped (Zero-Copy UMA View)&#34;]

@@ -204,7 +204,7 @@
 </ol>
 <h3 id="crate-layers-today-and-target">Crate layers: today and target <a class="anchor" href="#crate-layers-today-and-target" aria-label="Link to this section">#</a></h3>
 <p>Today, ojas connects to its modular extensions via clean path dependencies:</p>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" tabindex="0" role="region" aria-label="Diagram"><pre class="mermaid">flowchart TD
     subgraph OjasUniversal[&#34;ojas: Universal Framework&#34;]
         GCore[&#34;ojas-core: Tensor, DType, OjasError, Budget, Backend, validators, autocast&#34;]
         GTrain[&#34;ojas-autograd, ojas-model, ojas-train, ojas-io, ojas-data, ojas-infer, ojas-qwen35, ojas-cluster&#34;]
@@ -264,7 +264,7 @@
 <hr>
 <h2 id="1-system-philosophy-a-modern-dl-engine">1. System Philosophy: A Modern DL Engine <a class="anchor" href="#1-system-philosophy-a-modern-dl-engine" aria-label="Link to this section">#</a></h2>
 <p>ojas is architected from first principles to overcome fundamental design flaws common in legacy machine learning frameworks:</p>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" tabindex="0" role="region" aria-label="Diagram"><pre class="mermaid">flowchart TD
     subgraph CorePillars[&#34;The Five Pillars of ojas&#34;]
         P1[&#34;1. Deterministic Bit-Identicality\n(Reproducible scientific results without hidden seed drift)&#34;]
         P2[&#34;2. Zero Silent Fallbacks\n(Hardware unavailability fails loud and early; no secret CPU throttling)&#34;]
@@ -278,7 +278,7 @@
 <hr>
 <h2 id="2-framework-decomposition">2. Framework Decomposition <a class="anchor" href="#2-framework-decomposition" aria-label="Link to this section">#</a></h2>
 <p>ojas separates concerns into decoupled layers with unidirectional dependencies:</p>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" tabindex="0" role="region" aria-label="Diagram"><pre class="mermaid">flowchart TD
     subgraph Layer5[&#34;5. Language Bindings &amp; Client Applications&#34;]
         GoPkg[&#34;Go API (github.com/bharathvbcr/ojas/go)&#34;]
         RustApps[&#34;Rust Client Applications&#34;]
@@ -328,7 +328,7 @@
 <h3 id="31-tensor-view-model">3.1 Tensor View Model <a class="anchor" href="#31-tensor-view-model" aria-label="Link to this section">#</a></h3>
 <p>A <code>Tensor</code> in <code>ojas-core</code> is an immutable or mutably borrowable view into typed host storage (<code>HostData</code>: <code>Vec&lt;f32&gt;</code> for <code>F32</code>, <code>Vec&lt;u32&gt;</code> for <code>U32</code>, <code>Vec&lt;u16&gt;</code> for <code>Bf16</code>/<code>F16</code>) or an accelerator backend&#39;s device buffer (<code>Arc&lt;dyn DeviceBuffer&gt;</code>). <code>Tensor::from_device</code> wraps a device buffer; <code>to_host</code> copies it back and is counted per budget tree by <code>Budget::device_readbacks</code>; <code>device_buffer_mut</code> requires sole ownership. Host accessors such as <code>to_f32_vec</code>, <code>f32_slice</code>, and <code>f32_slice_mut</code> refuse a device tensor rather than reading it back implicitly across the PCIe/memory bus.</p>
 <p>$$\text{Element Index}(\mathbf{i}) = \text{byte\_offset} + \sum_{k=0}^{\text{rank}-1} i_k \cdot \text{strides}[k] \cdot \text{dtype.size\_bytes}()$$</p>
-<figure class="diagram"><pre class="mermaid">flowchart LR
+<figure class="diagram" tabindex="0" role="region" aria-label="Diagram"><pre class="mermaid">flowchart LR
     subgraph PhysicalBuffer[&#34;Underlying Physical Memory (typed host Vec, or a device buffer)&#34;]
         Prefix[&#34;Leading Offset Padding\n[0 .. byte_offset)&#34;]
         Active[&#34;Active Tensor Slice\n[byte_offset .. byte_offset + active_bytes)&#34;]
@@ -352,7 +352,7 @@
 <hr>
 <h3 id="32-memory-budgeting-state-machine">3.2 Memory Budgeting State Machine <a class="anchor" href="#32-memory-budgeting-state-machine" aria-label="Link to this section">#</a></h3>
 <p>All tensor allocations in <code>ojas</code> must request permits from a <code>Budget</code>. Memory cannot be silently resized, overcommitted, or swapped:</p>
-<figure class="diagram"><pre class="mermaid">stateDiagram-v2
+<figure class="diagram" tabindex="0" role="region" aria-label="Diagram"><pre class="mermaid">stateDiagram-v2
     [*] --&gt; Initialized: Budget#58;#58;new(max_bytes)
     
     Initialized --&gt; Active: try_reserve(req) [req &lt;= remaining]
@@ -396,7 +396,7 @@
 <li><strong>Hardware Device Testing:</strong> On macOS Metal, <code>tests/metal_tape.rs</code> runs real GPU device-resident seeded backward adjoint sweeps with zero unbudgeted readbacks.
 </li>
 </ul>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" tabindex="0" role="region" aria-label="Diagram"><pre class="mermaid">flowchart TD
     subgraph GraphBuilding[&#34;Dynamic Graph Construction (Forward Pass)&#34;]
         X[&#34;Input Var x&#34;] --&gt; L1[&#34;Linear Node&#34;]
         W1[&#34;Weight Var W1&#34;] --&gt; L1
@@ -424,7 +424,7 @@
 <hr>
 <h2 id="5-in-process-multi-language-bridge-gusset--ojas-capi">5. In-Process Multi-Language Bridge (<code>gusset</code> + <code>ojas-capi</code>) <a class="anchor" href="#5-in-process-multi-language-bridge-gusset--ojas-capi" aria-label="Link to this section">#</a></h2>
 <p>Rather than relying on Python runtimes with global interpreter locks (GIL), <code>ojas</code> supports seamless in-process foreign language integration (e.g. Go, C):</p>
-<figure class="diagram"><pre class="mermaid">sequenceDiagram
+<figure class="diagram" tabindex="0" role="region" aria-label="Diagram"><pre class="mermaid">sequenceDiagram
     autonumber
     participant App as Host Application (Go / C)
     participant CGO as CGO Wrapper (go/ffi.go)
@@ -454,7 +454,7 @@
 <hr>
 <h2 id="6-flagship-reference-architecture-nanolab-default-gpt">6. Flagship Reference Architecture: nanolab Default GPT <a class="anchor" href="#6-flagship-reference-architecture-nanolab-default-gpt" aria-label="Link to this section">#</a></h2>
 <p>To validate full-stack training, <code>ojas</code> targets the 124M nanolab default GPT (12 layers, width 768, 12 heads of 64, SwiGLU 2048, vocabulary 50304, tied embedding) as its v1 vertical slice. <code>ojas-model</code> writes the model once. The <code>Graph</code> trait has one method per op, and two executors implement it: <code>ojas_autograd::Tape</code> records for training and <code>Eval</code> runs eagerly for decoding, so training and decoding share one block. Parameter names are nanolab <code>state_dict</code> keys, init is order-independent (one counter RNG per name), and <code>Trainer</code> saves and resumes a checkpoint directory. CI exercises <code>ModelSpec::tiny</code> and a 40 KB fixture; no full 124M run is recorded in <a href="status.html"><code>status.md</code></a>. The block:</p>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" tabindex="0" role="region" aria-label="Diagram"><pre class="mermaid">flowchart TD
     subgraph TransformerBlock[&#34;Transformer Block with Gated Attention &amp; Value Residual&#34;]
         In[&#34;Input x [B, T, D]&#34;] --&gt; PreNorm[&#34;RMSNorm (eps=1e-6)&#34;]
         
@@ -479,7 +479,7 @@
         ResAdd1 --&gt; ResAdd2
     end</pre></figure>
 <h3 id="dual-optimizer-topology">Dual Optimizer Topology <a class="anchor" href="#dual-optimizer-topology" aria-label="Link to this section">#</a></h3>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" tabindex="0" role="region" aria-label="Diagram"><pre class="mermaid">flowchart TD
     subgraph ModelWeights[&#34;Model Parameters&#34;]
         HiddenMat[&#34;Hidden 2D Weight Matrices (Rank &gt;= 2)\n- Q, K, V Projections\n- Attention Out Projection\n- SwiGLU Gate, Up, Down Projections\n- Attention Gate Weight&#34;]
         OneD[&#34;1D Parameters &amp; Embeddings\n- Token / LM Head Embedding\n- RMSNorm Scale Weights\n- Attention Gate Biases\n- Value Residual Lambdas (vr_lambda)&#34;]

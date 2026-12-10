@@ -152,7 +152,7 @@
 <p>It depends on <code>ojas-core</code>, <code>ojas-cpu</code>, <code>ojas-autograd</code>, <code>ojas-io</code>, <code>ojas-data</code>, <code>ojas-kernels</code> (<code>SplitMix64</code>), <code>ojas-device</code> (free disk space before a checkpoint save) and <code>ojas-train</code> (the <code>StepProvider</code> contract the Qwen3.5 tape tower implements) (<code>#![forbid(unsafe_code)]</code>; <code>ojas-model/Cargo.toml</code>, <code>src/lib.rs:20</code>).</p>
 <hr>
 <h2 id="architecture--subsystems">Architecture &amp; Subsystems <a class="anchor" href="#architecture--subsystems" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" tabindex="0" role="region" aria-label="Diagram"><pre class="mermaid">flowchart TD
     subgraph ModelDefinition[&#34;Model Specification &amp; Names&#34;]
         Spec[&#34;ModelSpec\n(nanolab_124m: 12 layers, d=768, 12x64 heads, V=50304)\n(tiny: 2 layers, d=64, 4x16 heads, V=256)&#34;]
         Names[&#34;param_table / ModelParams\n(Nanolab state_dict keys, shapes, init rules, optim groups)&#34;]
@@ -197,7 +197,7 @@
 </ul>
 <h3 id="parameter-initialization--groups">Parameter Initialization &amp; Groups <a class="anchor" href="#parameter-initialization--groups" aria-label="Link to this section">#</a></h3>
 <p>Parameters are drawn deterministically from a <code>CounterRng</code> seeded with <code>seed ^ fnv1a(name)</code> using Box-Muller, ensuring initialization is independent of iteration or parameter collection order.</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Parameter Name</th><th>Shape</th><th>Init Distribution</th><th>Optimizer Group</th></tr></thead>
 <tbody>
 <tr><td><code>tok_emb.weight</code> (tied <code>lm_head</code>)</td><td><code>[50304, 768]</code></td><td>$\mathcal{N}(0, 0.02)$</td><td>AdamW ($\text{wd}=0.0$, $\text{lr}=6\times 10^{-4}$)</td></tr>

@@ -190,7 +190,7 @@
 <li>Total: 1,510 per-crate tests (1,530 workspace tests), 0 failed.
 </li>
 </ul>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>crate</th><th>2026-10-02 (adaptive &amp; profiling)</th><th>2026-10-04 (hardening &amp; SIMD)</th><th>2026-10-05 (SIMD gather &amp; parity)</th></tr></thead>
 <tbody>
 <tr><td>ojas-core</td><td>113, 2 ignored</td><td>119, 2 ignored</td><td>154, 2 ignored</td></tr>
@@ -235,7 +235,7 @@
 <li>The Go suite (<code>go test -a -tags gusset_pkgconfig</code>) passes 38/38.
 </li>
 </ul>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>crate</th><th>after the framework round</th><th>run 3 (snapshot c686bb0)</th><th>run 4 (typed storage, memory ceiling)</th></tr></thead>
 <tbody>
 <tr><td>ojas-core</td><td>93, 2 ignored</td><td>95, 2 ignored</td><td>102, 2 ignored</td></tr>
@@ -281,7 +281,7 @@
 </ul>
 <h2 id="earlier-run-after-the-framework-round-verified-2026-10-01-18521855">Earlier run: after the framework round (verified, 2026-10-01 18:52–18:55) <a class="anchor" href="#earlier-run-after-the-framework-round-verified-2026-10-01-18521855" aria-label="Link to this section">#</a></h2>
 <p>Each crate ran <code>cargo test -p &lt;crate&gt; --release -- --test-threads=1</code> on the uncommitted tree (<code>run_integration2.sh</code> (a gitignored lane file, not kept), logs in <code>logs-integration-2/</code> (a gitignored lane file, not kept)). The script first ran <code>cargo build --workspace --release --all-targets</code>, which exited 0. Load average was 12–17. Afterwards, the Metal cached-attention CPU-parity test (G4) was un-ignored and passes (<code>ojas-metal --test kv_cache</code>: 8 passed).</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>crate</th><th>previous run (below)</th><th>this run</th></tr></thead>
 <tbody>
 <tr><td>ojas-core</td><td>55, 1 ignored</td><td>93, 2 ignored</td></tr>
@@ -335,7 +335,7 @@
 </ul>
 <h2 id="earlier-run-after-the-parity-and-hardening-lanes-verified-2026-10-01">Earlier run: after the parity and hardening lanes (verified, 2026-10-01) <a class="anchor" href="#earlier-run-after-the-parity-and-hardening-lanes-verified-2026-10-01" aria-label="Link to this section">#</a></h2>
 <p>Each crate ran <code>cargo test -p &lt;crate&gt; --release -- --test-threads=1</code> on the uncommitted tree (<code>run_integration.sh</code> (a gitignored lane file, not kept), logs in <code>logs-integration/</code> (a gitignored lane file, not kept)). ojas-metal was re-run with <code>--no-fail-fast</code> after the tiny-step head-dim fix. Load average was 16–36. The plan and findings are in <a href="pytorch-parity-plan.html"><code>pytorch-parity-plan.md</code></a>.</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>crate</th><th>before (per crate, same method)</th><th>after</th></tr></thead>
 <tbody>
 <tr><td>ojas-core</td><td>37</td><td>55 passed, 1 ignored</td></tr>
@@ -356,7 +356,7 @@
 <tr><td><strong>total</strong></td><td><strong>445</strong></td><td><strong>566 passed, 0 failed, 7 ignored</strong></td></tr>
 </tbody></table></div>
 <p><strong>Re-run after the <code>CpuBackend</code> default became <code>Numerics::Fast</code></strong> (verified, 17:30; another session made the change with the user&#39;s approval). The non-GPU crates passed: 401, 0 failed, 10 ignored. The changed counts include that session&#39;s new tests:</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>crate</th><th>count</th></tr></thead>
 <tbody>
 <tr><td>ojas-core</td><td>63, 2 ignored</td></tr>
@@ -396,7 +396,7 @@
 <p>The sections below are the earlier record from the same day. Where they disagree with this table (counts, Metal head dim 64, wgpu Muon unsupported, no sampling), this table is current.</p>
 <h2 id="workspace-test-suite-results-earlier-the-same-day">Workspace Test Suite Results (earlier the same day) <a class="anchor" href="#workspace-test-suite-results-earlier-the-same-day" aria-label="Link to this section">#</a></h2>
 <p>On 2026-10-01, <code>cargo test --workspace --release -- --test-threads=1</code> finished in 57s: <strong>449 passed, 0 failed, 4 ignored</strong>. Doc-tests ran and contained no tests. The 4 ignored are <code>ojas-cpu</code> benches (2), one exact-golden case (1), and the wgpu bench (1). The HIP suite is the default build: feature <code>hip</code> was not enabled, and no device kernel ran.</p>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" tabindex="0" role="region" aria-label="Diagram"><pre class="mermaid">flowchart TD
     subgraph SuiteSummary[&#34;Workspace Test Execution (2026-10-01)&#34;]
         Total[&#34;449 Passed | 0 Failed | 4 Ignored&#34;]
     end
@@ -427,7 +427,7 @@
     SuiteSummary --&gt; Backends
     SuiteSummary --&gt; CoreAndIO
     SuiteSummary --&gt; FFIAndProbes</pre></figure>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Crate</th><th style="text-align:right">Passed</th><th style="text-align:right">Failed</th><th style="text-align:right">Ignored</th><th>Notes</th></tr></thead>
 <tbody>
 <tr><td><a href="crate-ojas-core.html"><code>ojas-core</code></a></td><td style="text-align:right">37</td><td style="text-align:right">0</td><td style="text-align:right">0</td><td>Invariants, byte-offsets, memory budget</td></tr>

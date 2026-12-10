@@ -165,7 +165,7 @@
 </ul>
 <h2 id="why">Why <a class="anchor" href="#why" aria-label="Link to this section">#</a></h2>
 <p>A host <code>Tensor</code> keeps its elements in a <code>Vec&lt;u8&gt;</code> (<code>ojas-core/src/tensor.rs</code>, <code>Payload::Host</code>). A CPU kernel that needs <code>&amp;[f32]</code> (Accelerate, the packed GEMM, attention) first decodes a copy with <code>to_f32_vec</code>. Every result is built in a <code>Scratch&lt;u8&gt;</code> and encoded. The macOS <code>sample</code> profile of one nanolab block, forward and backward at 6 threads, shows:</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Bucket</th><th style="text-align:right">Samples</th><th>Source</th></tr></thead>
 <tbody>
 <tr><td>BLAS (Accelerate)</td><td style="text-align:right">about 3100</td><td>the GEMMs themselves</td></tr>
@@ -190,7 +190,7 @@
 </li>
 </ul>
 <h2 id="api-shape-ojas-core">API shape (ojas-core) <a class="anchor" href="#api-shape-ojas-core" aria-label="Link to this section">#</a></h2>
-<div class="code"><span class="code-lang">rust</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>enum Payload {
+<div class="code"><span class="code-lang">rust</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre tabindex="0" role="region" aria-label="rust code example"><code>enum Payload {
     Host(HostData),
     Device(Arc&lt;dyn DeviceBuffer&gt;),
 }
@@ -202,7 +202,7 @@ enum HostData {
     Half(Vec&lt;u16&gt;),
 }</code></pre></div>
 <p>New on <code>Tensor</code>:</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Method</th><th>Meaning</th></tr></thead>
 <tbody>
 <tr><td><code>f32_slice(&amp;self) -&gt; Result&lt;&amp;[f32]&gt;</code></td><td>The contiguous window, borrowed. Error order matches <code>to_f32_vec</code> today: dtype, then placement, then layout, then window.</td></tr>
@@ -213,7 +213,7 @@ enum HostData {
 </tbody></table></div>
 <p><code>HostElement</code> is a sealed trait implemented for <code>f32</code> and <code>u32</code>, so <code>Scratch&lt;T&gt;</code> (already generic, <code>ojas-core/src/budget.rs</code>) stays the only path that allocates and charges.</p>
 <p><strong><code>contiguous_bytes</code> is retired.</strong> Without <code>unsafe</code> or a new dependency, a <code>Vec&lt;f32&gt;</code> cannot be lent as <code>&amp;[u8]</code>. Its production callers move as follows:</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Caller</th><th>Move to</th></tr></thead>
 <tbody>
 <tr><td><code>ojas-cpu/src/validate.rs:277</code>, <code>pointwise.rs:302</code>, <code>accum.rs:40-41</code>, <code>layout.rs:38</code>, <code>kv.rs:38,192</code></td><td><code>f32_slice</code> / <code>u32_slice</code>; drops the <code>as_chunks::&lt;4&gt;</code> decode</td></tr>
@@ -222,7 +222,7 @@ enum HostData {
 <tr><td>Test helpers in <code>ojas-model</code>, <code>ojas-autograd</code>, <code>ojas-core/tests/bench_decode.rs</code></td><td><code>to_ne_bytes</code> or the typed slices</td></tr>
 </tbody></table></div>
 <p><strong><code>from_le_fill</code> is retired for the same reason.</strong> It lends <code>FnOnce(&amp;mut [u8])</code> over the new tensor&#39;s storage (<code>ojas-core/src/tensor.rs:134</code>). Its one production caller is checkpoint load, <code>ojas-model/src/checkpoint.rs:476</code>, which fills it with <code>SafeTensors::read_into(name, offset, dst)</code>. Three replacements:</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Option</th><th>Extra memory</th><th>Extra pass</th><th>Where little-endian is handled</th></tr></thead>
 <tbody>
 <tr><td>Whole-tensor staging <code>Vec&lt;u8&gt;</code>, then decode</td><td>the tensor&#39;s size, charged</td><td>one</td><td><code>ojas-core</code></td></tr>
@@ -231,7 +231,7 @@ enum HostData {
 </tbody></table></div>
 <p>The recommendation is the chunked reader. <code>read_into</code> already takes an offset (<code>ojas-io/src/safetensors.rs:235</code>). The transient stays bounded however large the tensor is. Endianness stays in one place, as it is now (<code>from_le_fill</code> swaps on big-endian targets). The cost is one decode pass at checkpoint load, which is not in the profiled hot path.</p>
 <p><strong>The private encode and decode helpers</strong> all live in <code>ojas-core/src/tensor.rs</code>, and their callers move with them:</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Helper</th><th>Callers</th><th>After</th></tr></thead>
 <tbody>
 <tr><td><code>write_ne_f32</code> (:809)</td><td><code>from_f32</code> (:162), <code>write_f32</code> (:208)</td><td><code>copy_from_slice</code> into <code>HostData::F32</code></td></tr>
@@ -260,7 +260,7 @@ enum HostData {
 <h2 id="tests-this-plan-retires-or-rewrites">Tests this plan retires or rewrites <a class="anchor" href="#tests-this-plan-retires-or-rewrites" aria-label="Link to this section">#</a></h2>
 <p>Deleting a test needs the user&#39;s approval, so every affected test is listed here.</p>
 <p><strong>Retired (the user decides):</strong></p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Test</th><th>Why it goes</th><th>What still guarantees the property</th></tr></thead>
 <tbody>
 <tr><td><code>decoders_refuse_a_ragged_window_with_their_exact_message</code> (<code>ojas-core/src/tensor.rs:1060</code>)</td><td>It calls the private <code>decode_f32</code> and <code>decode_u32</code> with byte slices of length 1–13 that are not whole elements. Step 1 deletes both decoders, and typed storage cannot hold a ragged window: a <code>Vec&lt;f32&gt;</code> has whole elements only.</td><td>The type system. <code>from_le_reader</code> replaces the byte entry point and sizes every chunk from the shape. A source that runs short fails inside <code>read</code>, which drops the tensor; the test gate covers that.</td></tr>
@@ -285,7 +285,7 @@ enum HostData {
 </ul>
 <h2 id="step-1-api-exact-patch-call-sites-against-this">Step 1 API (exact; patch call sites against this) <a class="anchor" href="#step-1-api-exact-patch-call-sites-against-this" aria-label="Link to this section">#</a></h2>
 <p>Every length is a count of <strong>elements</strong>. Byte offsets (<code>byte_offset</code>, <code>view</code>, <code>narrow</code>, <code>storage_len</code>) stay in bytes. <code>storage_len</code> is the element count times <code>dtype.size()</code>.</p>
-<div class="code"><span class="code-lang">rust</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>/// Sealed. Implemented for f32 (DType::F32) and u32 (DType::U32).
+<div class="code"><span class="code-lang">rust</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre tabindex="0" role="region" aria-label="rust code example"><code>/// Sealed. Implemented for f32 (DType::F32) and u32 (DType::U32).
 pub trait HostElement: Copy + Default + private::Sealed { const DTYPE: DType; }
 
 impl Tensor {

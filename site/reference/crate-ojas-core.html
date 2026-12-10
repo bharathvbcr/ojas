@@ -152,7 +152,7 @@
 <p>It depends exclusively on the Rust standard library (<code>#![forbid(unsafe_code)]</code>).</p>
 <hr>
 <h2 id="core-abstractions">Core Abstractions <a class="anchor" href="#core-abstractions" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">classDiagram
+<figure class="diagram" tabindex="0" role="region" aria-label="Diagram"><pre class="mermaid">classDiagram
     class Tensor {
         +Arc~Storage~ storage (host Vec, DeviceBuffer or MappedBuffer)
         +usize byte_offset
@@ -220,7 +220,7 @@
 <hr>
 <h2 id="zero-copy-tensor-view-model">Zero-Copy Tensor View Model <a class="anchor" href="#zero-copy-tensor-view-model" aria-label="Link to this section">#</a></h2>
 <p>Tensors track memory via an explicit <code>byte_offset</code> into an underlying shared <code>Storage</code> (a typed host <code>Vec</code>, a backend&#39;s device buffer handle, or a mapped buffer). Slicing with <code>view()</code> or <code>narrow()</code> creates a new view without copying bytes:</p>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" tabindex="0" role="region" aria-label="Diagram"><pre class="mermaid">flowchart TD
     subgraph Storage[&#34;Physical Allocation (Arc&lt;Storage&gt;)&#34;]
         Padding[&#34;Leading Offset [0 .. byte_offset)&#34;]
         Active[&#34;Active Tensor Elements [byte_offset .. byte_offset + active_bytes)&#34;]
@@ -244,7 +244,7 @@
 <hr>
 <h2 id="memory-budgeting--capacity-control">Memory Budgeting &amp; Capacity Control <a class="anchor" href="#memory-budgeting--capacity-control" aria-label="Link to this section">#</a></h2>
 <p>All tensor allocations in <code>ojas</code> must secure permits from an explicit <code>Budget</code>. Memory is never silently overcommitted or clamped:</p>
-<figure class="diagram"><pre class="mermaid">stateDiagram-v2
+<figure class="diagram" tabindex="0" role="region" aria-label="Diagram"><pre class="mermaid">stateDiagram-v2
     [*] --&gt; Initialized: Budget#58;#58;new(max_bytes)
     
     Initialized --&gt; Active: try_reserve(req) [req &lt;= remaining]
@@ -298,7 +298,7 @@
 <hr>
 <h2 id="unified-hardware-abstraction-layer-hal--zero-copy-uma">Unified Hardware Abstraction Layer (HAL) &amp; Zero-Copy UMA <a class="anchor" href="#unified-hardware-abstraction-layer-hal--zero-copy-uma" aria-label="Link to this section">#</a></h2>
 <p><code>ojas-core</code> provides a vendor-neutral Hardware Abstraction Layer (<code>ojas_core::hal</code>) defining traits for unified memory architectures (Apple Silicon UMA):</p>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" tabindex="0" role="region" aria-label="Diagram"><pre class="mermaid">flowchart TD
     subgraph RootBudget[&#34;Authoritative Root Ledger (ojas_core::Budget)&#34;]
         Ledger[&#34;live_bytes / peak_bytes / cap_bytes&#34;]
         Trim[&#34;BudgetTrimHandler (freelist cache trimming)&#34;]
@@ -344,7 +344,7 @@
 <hr>
 <h2 id="device-tensors--readback-tracking">Device Tensors &amp; Readback Tracking <a class="anchor" href="#device-tensors--readback-tracking" aria-label="Link to this section">#</a></h2>
 <p><code>Tensor::from_device</code> encapsulates device-resident memory handles managed by GPU backends (<code>MetalBackend</code>, <code>WgpuBackend</code>).</p>
-<figure class="diagram"><pre class="mermaid">flowchart LR
+<figure class="diagram" tabindex="0" role="region" aria-label="Diagram"><pre class="mermaid">flowchart LR
     HostMem[&#34;Host Tensor (HostData)&#34;] --&gt;|&#34;Backend::upload()&#34;| DeviceMem[&#34;Device Tensor (DeviceBuffer)&#34;]
     DeviceMem --&gt;|&#34;Tensor::to_host()&#34;| HostCopy[&#34;Host Tensor Copy (HostData)&#34;]
     DeviceMem -.-&gt;|&#34;Budget::device_readbacks counter increments&#34;| Counter[&#34;Readback Audit Counter&#34;]

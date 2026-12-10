@@ -218,7 +218,7 @@
 </li>
 </ul>
 <p>Model coverage by backend. A cell says &#34;yes&#34; only where a test in the repository constructs that backend and runs that model (read at bfc24e5; none of those tests was re-run for this table):</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Model</th><th>CPU</th><th>Metal</th><th>wgpu</th></tr></thead>
 <tbody>
 <tr><td>nanolab GPT</td><td>yes: <code>oracle_forward_loss_and_logits</code> (<code>ojas-model/tests/oracle_parity.rs:364</code>, on <code>cpu_model</code>)</td><td>yes: <code>metal_trainer_matches_torch_on_the_tiny_fixtures</code> (<code>oracle_parity.rs:705</code>)</td><td>yes: <code>wgpu_trainer_matches_torch_on_the_tiny_fixtures</code> (<code>oracle_parity.rs:720</code>)</td></tr>
@@ -245,7 +245,7 @@
 <li>HIP is a copy probe that does not implement <code>Backend</code>.
 </li>
 </ul>
-<div class="code"><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>Status:          Kernel set, backends, nanolab model, trainer, adaptive resource planning and Go API built; remaining gaps in docs/pytorch-parity-plan.md
+<div class="code"><button type="button" class="copy" aria-label="Copy code">Copy</button><pre tabindex="0" role="region" aria-label="Code example"><code>Status:          Kernel set, backends, nanolab model, trainer, adaptive resource planning and Go API built; remaining gaps in docs/pytorch-parity-plan.md
 Host Target:     Apple M5 Pro (Metal 4), macOS 27 (Darwin 27.0.0 arm64)
 Interactive App: https://ojas.vbcr.dev (Alternate: https://bharath.vbcr.dev/ojas)
 License:         MIT OR Apache-2.0</code></pre></div>
@@ -256,7 +256,7 @@ License:         MIT OR Apache-2.0</code></pre></div>
 <h2 id="why-ojas-a-pytorch--tensorflow-alternative">Why ojas? (A PyTorch &amp; TensorFlow Alternative) <a class="anchor" href="#why-ojas-a-pytorch--tensorflow-alternative" aria-label="Link to this section">#</a></h2>
 <p>Mainstream frameworks like PyTorch and TensorFlow carry decades of legacy baggage: hidden global state, silent CPU fallbacks that mask hardware misconfigurations, nondeterministic multithreaded reductions, memory fragmentation, and cumbersome multi-language bindings that rely on heavyweight Python runtimes.</p>
 <p>ojas is engineered from first principles with radical architectural guarantees:</p>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" tabindex="0" role="region" aria-label="Diagram"><pre class="mermaid">flowchart TD
     subgraph PyTorchTF[&#34;Legacy Frameworks (PyTorch / TensorFlow)&#34;]
         L1[&#34;Implicit Global State &amp; Seed Drift&#34;]
         L2[&#34;Silent CPU Fallback on Missing GPU\n(Hides deployment bottlenecks)&#34;]
@@ -287,7 +287,7 @@ License:         MIT OR Apache-2.0</code></pre></div>
 <hr>
 <h2 id="framework-architecture">Framework Architecture <a class="anchor" href="#framework-architecture" aria-label="Link to this section">#</a></h2>
 <p>ojas is structured as a modular stack of focused, single-responsibility crates:</p>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" tabindex="0" role="region" aria-label="Diagram"><pre class="mermaid">flowchart TD
     subgraph Applications[&#34;User Applications &amp; Service APIs&#34;]
         GoApp[&#34;Go Services &amp; Applications\n(github.com/bharathvbcr/ojas/go)&#34;]
         RustApp[&#34;Rust Binaries, Services &amp; CLIs&#34;]
@@ -359,7 +359,7 @@ License:         MIT OR Apache-2.0</code></pre></div>
 <li><strong>Device Tensors:</strong> <code>Tensor::from_device</code> wraps a backend&#39;s buffer. <code>to_host</code> copies it back and is counted per budget tree by <code>Budget::device_readbacks</code>. <code>device_buffer_mut</code> requires sole ownership of the storage. The default <code>Backend::upload</code> returns <code>Unsupported</code> for a host tensor on a non-CPU backend; there is no CPU fallback.
 </li>
 </ul>
-<figure class="diagram"><pre class="mermaid">flowchart LR
+<figure class="diagram" tabindex="0" role="region" aria-label="Diagram"><pre class="mermaid">flowchart LR
     subgraph Storage[&#34;Shared Storage (Arc&lt;Storage&gt;: typed host Vec, device or mapped buffer)&#34;]
         Pad[&#34;Leading Offset [0 .. byte_offset)&#34;]
         Active[&#34;Active Tensor Slices [byte_offset .. byte_offset + active_bytes)&#34;]
@@ -388,7 +388,7 @@ License:         MIT OR Apache-2.0</code></pre></div>
 <li><strong>Device Tape Residency:</strong> On non-CPU backends (<code>MetalBackend</code>, <code>WgpuBackend</code>), <code>leaf</code> and input tensors are uploaded once. Reshape is a zero-copy view. The backward seed is uploaded, and non-root cross-entropy gradients are scaled on the device using rank-1 linears. Intermediate activations stay resident on GPU; the loss download is the only audited readback.
 </li>
 </ul>
-<figure class="diagram"><pre class="mermaid">flowchart LR
+<figure class="diagram" tabindex="0" role="region" aria-label="Diagram"><pre class="mermaid">flowchart LR
     subgraph ForwardTape[&#34;Forward Execution&#34;]
         x[&#34;Var x&#34;] --&gt; op1[&#34;Op: Linear(x, W)&#34;]
         W[&#34;Var W&#34;] --&gt; op1
@@ -421,7 +421,7 @@ License:         MIT OR Apache-2.0</code></pre></div>
 <li><strong>HIP (<code>ojas-hip</code>):</strong> Optional compile flag (<code>--features hip</code>). <code>ojas-hip</code> is a copy probe and does not implement <code>Backend</code>; it is not reachable from Go.
 </li>
 </ul>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" tabindex="0" role="region" aria-label="Diagram"><pre class="mermaid">flowchart TD
     LoadOn[&#34;Go LoadModel(ctx, path, LoadOptions)&#34;] --&gt; Kind{&#34;opts.Device&#34;}
 
     Kind --&gt;|DeviceCPU| CPU[&#34;CpuBackend (1 thread)&#34;]
@@ -484,7 +484,7 @@ License:         MIT OR Apache-2.0</code></pre></div>
 <hr>
 <h3 id="5-dual-optimizer-architecture-ojas-cpu">5. Dual Optimizer Architecture (<code>ojas-cpu</code>) <a class="anchor" href="#5-dual-optimizer-architecture-ojas-cpu" aria-label="Link to this section">#</a></h3>
 <p>Model parameters are automatically partitioned across two distinct optimizers based on tensor rank:</p>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" tabindex="0" role="region" aria-label="Diagram"><pre class="mermaid">flowchart TD
     subgraph ModelParams[&#34;Model Parameter Topology&#34;]
         Matrices[&#34;2D Weight Matrices (Rank &gt;= 2)\n- Attention Q, K, V, Out Projections\n- SwiGLU Gate, Up, Down Projections\n- Attention Gate Matrix&#34;]
         Vectors[&#34;1D Vectors &amp; Embeddings (Rank &lt; 2)\n- Token / LM Head Embeddings\n- RMSNorm Scale Weights\n- Attention Gate Biases\n- Value Residual Lambdas&#34;]
@@ -519,7 +519,7 @@ License:         MIT OR Apache-2.0</code></pre></div>
 <li><strong>Panic Boundary Isolation:</strong> Rust panics on worker threads are caught by <code>catch_unwind</code>, preventing host Go process crashes. The handle is then poisoned (<code>gusset.ErrPoisoned</code>) until closed.
 </li>
 </ul>
-<figure class="diagram"><pre class="mermaid">sequenceDiagram
+<figure class="diagram" tabindex="0" role="region" aria-label="Diagram"><pre class="mermaid">sequenceDiagram
     autonumber
     participant Go as Go Application (go/api.go)
     participant Gusset as Worker Pool (libgusset.a)
@@ -541,7 +541,7 @@ License:         MIT OR Apache-2.0</code></pre></div>
 <hr>
 <h3 id="7-target-model-nanolab-default-gpt">7. Target Model: nanolab Default GPT <a class="anchor" href="#7-target-model-nanolab-default-gpt" aria-label="Link to this section">#</a></h3>
 <p>The v1 target is the <strong>124M parameter nanolab default GPT</strong> (12 layers, width 768, 12 heads of 64, SwiGLU 2048, vocabulary 50304, tied embedding). <a href="crate-ojas-model.html"><code>ojas-model</code></a> implements it once: <code>ModelSpec::nanolab_124m</code> and a small CI <code>ModelSpec::tiny</code>, nanolab <code>state_dict</code> names (so torch exports load unchanged), the block over a <code>Graph</code> trait, and a <code>Trainer</code>. CI runs the tiny spec and a checked-in 40 KB fixture (2 layers, d 16, vocabulary 64); docs/status.md records no full 124M training run. <a href="framework-design.html"><code>docs/framework-design.md</code></a> has the design and <a href="shape-contract.html"><code>docs/shape-contract.md</code></a> the shape rules every backend shares. <code>CpuGpt</code> in <code>ojas-infer</code> is the fast CPU decoder. Metal trains through <code>MetalBackend</code> and the same <code>Tape</code>; there is no separate Metal training step. The block below is the nanolab layer:</p>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" tabindex="0" role="region" aria-label="Diagram"><pre class="mermaid">flowchart TD
     subgraph TransformerBlock[&#34;nanolab GPT Transformer Layer&#34;]
         In[&#34;Input x [B, T, D]&#34;] --&gt; Norm1[&#34;RMSNorm (eps = 1e-6)&#34;]
         
@@ -575,7 +575,7 @@ License:         MIT OR Apache-2.0</code></pre></div>
 <hr>
 <h2 id="workspace-crate-catalog">Workspace Crate Catalog <a class="anchor" href="#workspace-crate-catalog" aria-label="Link to this section">#</a></h2>
 <p>Per-crate counts are from the run of 2026-12-05: <code>cargo test -p &lt;crate&gt; --release --no-fail-fast -- --test-threads=1</code>, 4330 passed across the crates below. The Go count is <code>go test -a -tags gusset_pkgconfig -count=1 -timeout 20m -v ./...</code>. The latest recorded full workspace run is at the top of this file; the numbers live in <a href="https://github.com/bharathvbcr/ojas/blob/main/docs/data/test-runs.json" rel="noopener"><code>docs/data/test-runs.json</code></a> and details are in <a href="status.html"><code>docs/status.md</code></a>.</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Crate</th><th>Purpose</th><th>Key Symbols</th><th>Tests Run</th></tr></thead>
 <tbody>
 <tr><td><a href="crate-ojas-core.html"><code>ojas-core</code></a></td><td>Core tensor engine &amp; invariants</td><td><code>Tensor</code> (host &amp; device, typed host storage), <code>Backend</code> (<code>optimizer_scratch_bytes</code>), <code>Numerics</code>, <code>Budget</code> (<code>peak_bytes</code>, <code>reset_peak</code>, <code>check_room</code>), <code>DType</code>, <code>OjasError</code>, <code>shapes</code> validators</td><td>356 passed, 6 ignored</td></tr>
@@ -604,7 +604,7 @@ License:         MIT OR Apache-2.0</code></pre></div>
 <h2 id="quick-start">Quick start <a class="anchor" href="#quick-start" aria-label="Link to this section">#</a></h2>
 <h3 id="checkout-layout">Checkout layout <a class="anchor" href="#checkout-layout" aria-label="Link to this section">#</a></h3>
 <p>ojas path-depends on two sibling repositories, and one of them path-depends back on ojas, so the directories must sit at these relative positions and keep these names. <code>$BASE</code> is any directory you choose; CI uses the same shape under <code>$GITHUB_WORKSPACE/code</code> (<code>.github/workflows/test.yml:3-14</code>).</p>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Path</th><th>Repository</th><th>Needed for</th></tr></thead>
 <tbody>
 <tr><td><code>$BASE/research/ojas</code></td><td><a href="https://github.com/bharathvbcr/ojas" rel="noopener">bharathvbcr/ojas</a></td><td>this workspace</td></tr>
@@ -613,7 +613,7 @@ License:         MIT OR Apache-2.0</code></pre></div>
 <tr><td><code>$BASE/research/sparsl</code></td><td><a href="https://github.com/bharathvbcr/sparsl" rel="noopener">bharathvbcr/sparsl</a></td><td>optional. No ojas manifest depends on it; clone it only to work on the sparse extension.</td></tr>
 </tbody></table></div>
 <p>All three required repositories are public. The checkout directory must be named <code>ojas</code>, with <code>tessl</code> beside it and <code>gusset</code> at <code>../../devtools/gusset</code> from it, because tessl depends back on <code>../ojas</code>:</p>
-<div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>mkdir -p &#34;$BASE/research&#34; &#34;$BASE/devtools&#34;
+<div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre tabindex="0" role="region" aria-label="bash code example"><code>mkdir -p &#34;$BASE/research&#34; &#34;$BASE/devtools&#34;
 git clone https://github.com/bharathvbcr/ojas.git   &#34;$BASE/research/ojas&#34;
 git clone https://github.com/bharathvbcr/tessl.git  &#34;$BASE/research/tessl&#34;
 git clone https://github.com/bharathvbcr/gusset.git &#34;$BASE/devtools/gusset&#34;</code></pre></div>
@@ -632,7 +632,7 @@ git clone https://github.com/bharathvbcr/gusset.git &#34;$BASE/devtools/gusset&#
 </li>
 </ul>
 <h3 id="set-up-by-hand">Set up by hand <a class="anchor" href="#set-up-by-hand" aria-label="Link to this section">#</a></h3>
-<div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>BASE=~/Code   # any directory
+<div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre tabindex="0" role="region" aria-label="bash code example"><code>BASE=~/Code   # any directory
 mkdir -p &#34;$BASE/research&#34; &#34;$BASE/devtools&#34;
 git clone https://github.com/bharathvbcr/ojas.git   &#34;$BASE/research/ojas&#34;
 git clone https://github.com/bharathvbcr/tessl.git  &#34;$BASE/research/tessl&#34;
@@ -645,7 +645,7 @@ cargo clippy --workspace --all-targets -- -D warnings</code></pre></div>
 <p>Then run the tests in <a href="#verification--test-commands">Verification &amp; Test Commands</a>. On a Mac without a Metal 4 GPU, do what the macOS CI job does: <code>OJAS_ALLOW_NO_GPU=1 cargo test --workspace --release --exclude ojas-metal --no-fail-fast -- --test-threads=1</code>. That variable turns a GPU backend that fails to open into a printed <code>SKIP</code> instead of a failure, so do not set it on a machine whose GPU results you are reporting.</p>
 <h3 id="agent-set-up-prompt">Agent set-up prompt <a class="anchor" href="#agent-set-up-prompt" aria-label="Link to this section">#</a></h3>
 <p>Paste this into a coding agent (Claude Code, Codex, Cursor and the like), started either inside an existing ojas checkout or in an empty directory that should become <code>$BASE</code>. It stops after the layout check and clippy; the full test suites (CI gives them 60 to 90 minutes) run only when you ask.</p>
-<div class="code"><span class="code-lang">text</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>Set up the ojas workspace and the sibling repositories it builds against. Run every
+<div class="code"><span class="code-lang">text</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre tabindex="0" role="region" aria-label="text code example"><code>Set up the ojas workspace and the sibling repositories it builds against. Run every
 command yourself, and report what passed and what failed with the actual output.
 Do not guess a path, version or command: read it from the files named below.
 
@@ -713,13 +713,13 @@ Do not guess a path, version or command: read it from the files named below.
 <hr>
 <h2 id="verification--test-commands">Verification &amp; Test Commands <a class="anchor" href="#verification--test-commands" aria-label="Link to this section">#</a></h2>
 <p>The per-crate command below is how the counts above were produced (see <code>docs/data/test-runs.json</code>). CI gates on <code>cargo clippy --workspace --all-targets -- -D warnings</code> and <code>./scripts/fmt_check.sh</code> (use it, not <code>cargo fmt --all</code>, which also formats the tessl and gusset path dependencies). Every command needs the sibling checkouts from <a href="#quick-start">Quick start</a> on every OS. The real Metal tests need macOS with a Metal 4 GPU; <code>ojas-qwen35</code> is empty off macOS.</p>
-<div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code># Run one crate&#39;s suite in release mode (how docs/status.md counts are taken)
+<div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre tabindex="0" role="region" aria-label="bash code example"><code># Run one crate&#39;s suite in release mode (how docs/status.md counts are taken)
 cargo test -p ojas-model --release --no-fail-fast -- --test-threads=1
 
 # Run the complete workspace test suite in release mode
 cargo test --workspace --release -- --test-threads=1</code></pre></div>
 <h3 id="in-process-go-client-tests">In-Process Go Client Tests <a class="anchor" href="#in-process-go-client-tests" aria-label="Link to this section">#</a></h3>
-<div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code># 1. Build the umbrella Rust static library archive
+<div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre tabindex="0" role="region" aria-label="bash code example"><code># 1. Build the umbrella Rust static library archive
 cargo build -p ojas-gusset-engine
 
 # 2. Run the Go tests with pkg-config linking against target/debug/libgusset.a

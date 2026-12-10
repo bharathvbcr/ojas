@@ -152,7 +152,7 @@
 <hr>
 <h2 id="1-system-topology--ecosystem-roles">1. System Topology &amp; Ecosystem Roles <a class="anchor" href="#1-system-topology--ecosystem-roles" aria-label="Link to this section">#</a></h2>
 <p>The computing ecosystem is structured into three specialized, cleanly separated checkouts:</p>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" tabindex="0" role="region" aria-label="Diagram"><pre class="mermaid">flowchart TD
     subgraph UniversalCore[&#34;Central Universal Framework: ojas&#34;]
         Core[&#34;ojas-core (Tensor, DType, Budget, OjasError, HAL Traits)&#34;]
         Tape[&#34;ojas-autograd (Dynamic Tape, Var, f64 Gradcheck)&#34;]
@@ -185,7 +185,7 @@
     MetalAd --&gt;|Kernel Dispatch| MetalKern
     Core -.-&gt;|Sparse Matrices &amp; Masking| SparseRep</pre></figure>
 <h3 id="role-separation-matrix">Role Separation Matrix <a class="anchor" href="#role-separation-matrix" aria-label="Link to this section">#</a></h3>
-<div class="table-wrap"><table>
+<div class="table-wrap" tabindex="0" role="region" aria-label="Scrollable table"><table>
 <thead><tr><th>Component</th><th>Repository</th><th>Primary Role</th><th>Target Hardware</th><th>Code Duplication Rule</th></tr></thead>
 <tbody>
 <tr><td><strong><code>ojas</code></strong></td><td><code>github.com/bharathvbcr/ojas</code></td><td>Central universal training framework, autograd tape, budget ledger, CPU reference</td><td>Universal (x86_64, aarch64; CPU, wgpu, Metal)</td><td>Authoritative owner of tensors, budgets, training loops, and validation contracts</td></tr>

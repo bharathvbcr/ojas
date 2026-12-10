@@ -152,7 +152,7 @@
 <p>It is feature-gated under <code>--features hip</code> and is disabled in the default workspace build.</p>
 <hr>
 <h2 id="execution-model--compilation-gate">Execution Model &amp; Compilation Gate <a class="anchor" href="#execution-model--compilation-gate" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" tabindex="0" role="region" aria-label="Diagram"><pre class="mermaid">flowchart TD
     Init[&#34;HipDevice::open()&#34;] --&gt; CheckFeature{&#34;Is &#39;hip&#39; feature flag enabled?&#34;}
     
     CheckFeature --&gt;|&#34;No (Default Build)&#34;| NotCompiled[&#34;Return Err(DeviceError::NotCompiled)\n(Strict refusal; never CPU fallback)&#34;]
