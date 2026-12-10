@@ -152,7 +152,7 @@
 <hr>
 <h2 id="1-system-topology--ecosystem-roles">1. System Topology &amp; Ecosystem Roles <a class="anchor" href="#1-system-topology--ecosystem-roles" aria-label="Link to this section">#</a></h2>
 <p>The computing ecosystem is structured into three specialized, cleanly separated checkouts:</p>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" aria-labelledby="diagram-1-caption"><figcaption id="diagram-1-caption">1. System Topology &amp; Ecosystem Roles (diagram)</figcaption><pre class="mermaid" data-diagram-label="1. System Topology &amp; Ecosystem Roles (diagram)">flowchart TD
     subgraph UniversalCore[&#34;Central Universal Framework: ojas&#34;]
         Core[&#34;ojas-core (Tensor, DType, Budget, OjasError, HAL Traits)&#34;]
         Tape[&#34;ojas-autograd (Dynamic Tape, Var, f64 Gradcheck)&#34;]
@@ -183,7 +183,38 @@
 
     MetalAd --&gt;|MappedBuffer &amp; Timeline| SharedBuf
     MetalAd --&gt;|Kernel Dispatch| MetalKern
-    Core -.-&gt;|Sparse Matrices &amp; Masking| SparseRep</pre></figure>
+    Core -.-&gt;|Sparse Matrices &amp; Masking| SparseRep</pre><details class="diagram-source"><summary>View diagram source</summary><pre><code>flowchart TD
+    subgraph UniversalCore[&#34;Central Universal Framework: ojas&#34;]
+        Core[&#34;ojas-core (Tensor, DType, Budget, OjasError, HAL Traits)&#34;]
+        Tape[&#34;ojas-autograd (Dynamic Tape, Var, f64 Gradcheck)&#34;]
+        Cpu[&#34;ojas-cpu (CpuBackend, Numerics::Exact, Packed GEMM)&#34;]
+        Models[&#34;ojas-model / ojas-train (nanolab GPT, Trainers, TapeStepProvider)&#34;]
+        PortBe[&#34;ojas-wgpu (Portable WGSL) / ojas-hip (copy probe)&#34;]
+        MetalAd[&#34;ojas-metal (MetalBackend Adapter)&#34;]
+        Core --&gt; Tape --&gt; Models
+        Core --&gt; Cpu
+        Core --&gt; PortBe
+        Core --&gt; MetalAd
+    end
+
+    subgraph AppleExtension[&#34;Dedicated Metal 4 Extension: tessl&#34;]
+        SharedBuf[&#34;SharedBuf (StorageModeShared UMA)&#34;]
+        Pool[&#34;BufferPool with BudgetTrimHandler&#34;]
+        MetalKern[&#34;Metal 4 Kernels (MPP TensorOps, GEMM, Norms, Attention)&#34;]
+        MacInf[&#34;Mac Inference (Qwen3.5, EmbeddingGemma 2, ICB Decode, Quant)&#34;]
+        SharedBuf --&gt; Pool --&gt; MetalKern --&gt; MacInf
+    end
+
+    subgraph SparseExtension[&#34;Dedicated Sparse Extension: sparsl&#34;]
+        SparseRep[&#34;Sparse Formats (CSR, CSC, Structure-of-Arrays)&#34;]
+        SparseKern[&#34;Deterministic Kernels (SpMV, Affine Scan, LIF Update)&#34;]
+        SparseGates[&#34;Fail-Closed Gates (Device Availability, SparseOp Bounds)&#34;]
+        SparseRep --&gt; SparseKern --&gt; SparseGates
+    end
+
+    MetalAd --&gt;|MappedBuffer &amp; Timeline| SharedBuf
+    MetalAd --&gt;|Kernel Dispatch| MetalKern
+    Core -.-&gt;|Sparse Matrices &amp; Masking| SparseRep</code></pre></details></figure>
 <h3 id="role-separation-matrix">Role Separation Matrix <a class="anchor" href="#role-separation-matrix" aria-label="Link to this section">#</a></h3>
 <div class="table-wrap"><table>
 <thead><tr><th>Component</th><th>Repository</th><th>Primary Role</th><th>Target Hardware</th><th>Code Duplication Rule</th></tr></thead>

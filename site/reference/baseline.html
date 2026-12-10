@@ -151,7 +151,7 @@
 <p>Recorded 2026-09-30 evening, CDT. All metrics originate from commands executed directly on the host machine. Suites ran sequentially wrapped in process-group timeouts.</p>
 <hr>
 <h2 id="machine--toolchain-profile">Machine &amp; Toolchain Profile <a class="anchor" href="#machine--toolchain-profile" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" aria-labelledby="diagram-1-caption"><figcaption id="diagram-1-caption">Machine &amp; Toolchain Profile (diagram)</figcaption><pre class="mermaid" data-diagram-label="Machine &amp; Toolchain Profile (diagram)">flowchart TD
     subgraph Host[&#34;Host Machine: Apple M5 Pro&#34;]
         OS[&#34;macOS 27.0.1 (Darwin 27.0.0 arm64)&#34;]
         CPU[&#34;18 Cores, 64 GB Unified RAM&#34;]
@@ -165,7 +165,21 @@
         Python[&#34;Python 3.14.7 (numpy 2.4.6, torch 2.13.0)&#34;]
     end
 
-    Host --&gt; Toolchain</pre></figure>
+    Host --&gt; Toolchain</pre><details class="diagram-source"><summary>View diagram source</summary><pre><code>flowchart TD
+    subgraph Host[&#34;Host Machine: Apple M5 Pro&#34;]
+        OS[&#34;macOS 27.0.1 (Darwin 27.0.0 arm64)&#34;]
+        CPU[&#34;18 Cores, 64 GB Unified RAM&#34;]
+        GPU[&#34;20 GPU Cores, Metal 4 Support&#34;]
+    end
+
+    subgraph Toolchain[&#34;Compiler &amp; Runtimes&#34;]
+        Rust[&#34;rustc 1.98.0 / cargo 1.98.0&#34;]
+        MetalCompiler[&#34;xcrun metal 32023.921 (air64)&#34;]
+        GoLang[&#34;go 1.27.1 darwin/arm64&#34;]
+        Python[&#34;Python 3.14.7 (numpy 2.4.6, torch 2.13.0)&#34;]
+    end
+
+    Host --&gt; Toolchain</code></pre></details></figure>
 <div class="table-wrap"><table>
 <thead><tr><th>Metric</th><th>Command</th><th>Verified Value</th></tr></thead>
 <tbody>
@@ -182,7 +196,7 @@
 </tbody></table></div>
 <hr>
 <h2 id="suite-execution-summary">Suite Execution Summary <a class="anchor" href="#suite-execution-summary" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">flowchart LR
+<figure class="diagram" aria-labelledby="diagram-2-caption"><figcaption id="diagram-2-caption">Suite Execution Summary (diagram)</figcaption><pre class="mermaid" data-diagram-label="Suite Execution Summary (diagram)">flowchart LR
     tessl[&#34;tessl: 503 Passed\nWall: 171.6s&#34;]
     gemma[&#34;gemma-metal: 196 Passed\nWall: 99.9s&#34;]
     binn[&#34;BINN: 795 Passed\nWall: 185.8s&#34;]
@@ -197,7 +211,22 @@
     style sparsl fill:#d4edda,stroke:#28a745
     style lappi fill:#d4edda,stroke:#28a745
     style gusset fill:#d4edda,stroke:#28a745
-    style metalnative fill:#f8d7da,stroke:#dc3545</pre></figure>
+    style metalnative fill:#f8d7da,stroke:#dc3545</pre><details class="diagram-source"><summary>View diagram source</summary><pre><code>flowchart LR
+    tessl[&#34;tessl: 503 Passed\nWall: 171.6s&#34;]
+    gemma[&#34;gemma-metal: 196 Passed\nWall: 99.9s&#34;]
+    binn[&#34;BINN: 795 Passed\nWall: 185.8s&#34;]
+    sparsl[&#34;sparsl: 151 Passed\nWall: 9.7s&#34;]
+    lappi[&#34;Lappi: 400 Passed, 6 Ignored\nWall: 46.5s&#34;]
+    gusset[&#34;gusset: 45 Rust + 35 Go Passed\nWall: ~16.0s&#34;]
+    metalnative[&#34;metal-native: Compile Failure\n(private field access E0616)&#34;]
+
+    style tessl fill:#d4edda,stroke:#28a745
+    style gemma fill:#d4edda,stroke:#28a745
+    style binn fill:#d4edda,stroke:#28a745
+    style sparsl fill:#d4edda,stroke:#28a745
+    style lappi fill:#d4edda,stroke:#28a745
+    style gusset fill:#d4edda,stroke:#28a745
+    style metalnative fill:#f8d7da,stroke:#dc3545</code></pre></details></figure>
 <div class="table-wrap"><table>
 <thead><tr><th>Suite</th><th>Command</th><th style="text-align:right">Wall Time</th><th>Results</th></tr></thead>
 <tbody>
@@ -215,7 +244,7 @@
 <h2 id="cpu-matmul-performance-apple-accelerate-blas">CPU Matmul Performance (Apple Accelerate BLAS) <a class="anchor" href="#cpu-matmul-performance-apple-accelerate-blas" aria-label="Link to this section">#</a></h2>
 <p>Measured using Python 3.14.7, NumPy 2.4.6 (<code>Accelerate</code> BLAS/LAPACK):</p>
 <p>$$\text{GFLOP/s} = \frac{2 \cdot n^3}{\text{best\_seconds} \cdot 10^9}$$</p>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" aria-labelledby="diagram-3-caption"><figcaption id="diagram-3-caption">CPU Matmul Performance (Apple Accelerate BLAS) (diagram)</figcaption><pre class="mermaid" data-diagram-label="CPU Matmul Performance (Apple Accelerate BLAS) (diagram)">flowchart TD
     subgraph AccelerateBLAS[&#34;Apple Accelerate BLAS GFLOP/s&#34;]
         F32_512[&#34;f32 N=512: 1112.5 GFLOP/s (0.24 ms)&#34;]
         F32_1024[&#34;f32 N=1024: 772.0 GFLOP/s (2.78 ms)&#34;]
@@ -225,7 +254,17 @@
         F64_1024[&#34;f64 N=1024: 347.2 GFLOP/s (6.19 ms)&#34;]
         F64_2048[&#34;f64 N=2048: 256.7 GFLOP/s (66.9 ms)&#34;]
         F64_4096[&#34;f64 N=4096: 267.8 GFLOP/s (513.2 ms)&#34;]
-    end</pre></figure>
+    end</pre><details class="diagram-source"><summary>View diagram source</summary><pre><code>flowchart TD
+    subgraph AccelerateBLAS[&#34;Apple Accelerate BLAS GFLOP/s&#34;]
+        F32_512[&#34;f32 N=512: 1112.5 GFLOP/s (0.24 ms)&#34;]
+        F32_1024[&#34;f32 N=1024: 772.0 GFLOP/s (2.78 ms)&#34;]
+        F32_2048[&#34;f32 N=2048: 1010.7 GFLOP/s (17.0 ms)&#34;]
+        F32_4096[&#34;f32 N=4096: 860.0 GFLOP/s (159.8 ms)&#34;]
+        
+        F64_1024[&#34;f64 N=1024: 347.2 GFLOP/s (6.19 ms)&#34;]
+        F64_2048[&#34;f64 N=2048: 256.7 GFLOP/s (66.9 ms)&#34;]
+        F64_4096[&#34;f64 N=4096: 267.8 GFLOP/s (513.2 ms)&#34;]
+    end</code></pre></details></figure>
 <div class="table-wrap"><table>
 <thead><tr><th>DType</th><th style="text-align:right">Matrix Size $N$</th><th style="text-align:right">Best Time (s)</th><th style="text-align:right">GFLOP/s (Best)</th><th style="text-align:right">GFLOP/s (Median)</th></tr></thead>
 <tbody>

@@ -493,14 +493,17 @@ func (t trackedSet) lookup(p string) (isDir, ok bool) {
 }
 
 type renderer struct {
-	tracked    trackedSet
-	doc        *doc
-	bySrc      map[string]*doc
-	ids        map[string]int
-	heads      []head
-	title      string
-	desc       string
-	unresolved int
+	tracked         trackedSet
+	doc             *doc
+	bySrc           map[string]*doc
+	ids             map[string]int
+	heads           []head
+	title           string
+	desc            string
+	lastHeading     string
+	diagramCount    int
+	sectionDiagrams int
+	unresolved      int
 	// ragged counts table rows whose cell count differs from the header's:
 	// an unescaped | in a cell splits it, and the renderer would otherwise
 	// drop the cells past the header's width without a word.
@@ -611,16 +614,19 @@ func (r *renderer) blocks(lines []string) string {
 				i++
 			}
 			i++
-			out.WriteString(codeBlock(lang, strings.Join(code, "\n")))
+			out.WriteString(r.codeBlock(lang, strings.Join(code, "\n")))
 			continue
 		}
 		if m := reHeading.FindStringSubmatch(l); m != nil {
 			lvl := len(m[1])
 			id := r.slug(m[2])
+			plain := stripInline(m[2])
+			r.lastHeading = plain
+			r.sectionDiagrams = 0
 			if lvl == 1 && r.title == "" {
-				r.title = stripInline(m[2])
+				r.title = plain
 			} else if lvl == 2 || lvl == 3 {
-				r.heads = append(r.heads, head{lvl, id, stripInline(m[2])})
+				r.heads = append(r.heads, head{lvl, id, plain})
 			}
 			fmt.Fprintf(&out, "<h%d id=\"%s\">%s <a class=\"anchor\" href=\"#%s\" aria-label=\"Link to this section\">#</a></h%d>\n",
 				lvl, id, r.inline(m[2]), id, lvl)
@@ -836,12 +842,90 @@ func (r *renderer) table(rows []string) string {
 	return b.String()
 }
 
-func codeBlock(lang, code string) string {
+// parseMermaidAcc extracts optional Mermaid accessibility directives
+// (accTitle: ..., accDescr: ..., or multi-line accDescr { ... }) from a diagram block.
+func parseMermaidAcc(code string) (title, desc string) {
+	lines := strings.Split(code, "\n")
+	for i := 0; i < len(lines); i++ {
+		trimmed := strings.TrimSpace(lines[i])
+		if title == "" && strings.HasPrefix(trimmed, "accTitle:") {
+			if v := strings.TrimSpace(trimmed[len("accTitle:"):]); v != "" {
+				title = v
+			}
+			continue
+		}
+		if desc == "" && strings.HasPrefix(trimmed, "accDescr:") {
+			if v := strings.TrimSpace(trimmed[len("accDescr:"):]); v != "" {
+				desc = v
+			}
+			continue
+		}
+		if desc == "" && strings.HasPrefix(trimmed, "accDescr") {
+			rest := strings.TrimSpace(trimmed[len("accDescr"):])
+			if strings.HasPrefix(rest, "{") {
+				after := strings.TrimSpace(rest[1:])
+				if end := strings.IndexByte(after, '}'); end >= 0 {
+					desc = strings.TrimSpace(after[:end])
+					continue
+				}
+				var parts []string
+				if after != "" {
+					parts = append(parts, after)
+				}
+				for i++; i < len(lines); i++ {
+					l := strings.TrimSpace(lines[i])
+					if end := strings.IndexByte(l, '}'); end >= 0 {
+						if head := strings.TrimSpace(l[:end]); head != "" {
+							parts = append(parts, head)
+						}
+						break
+					}
+					if l != "" {
+						parts = append(parts, l)
+					}
+				}
+				desc = strings.Join(parts, " ")
+			}
+		}
+	}
+	return title, desc
+}
+
+func (r *renderer) codeBlock(lang, code string) string {
 	esc := html.EscapeString(code)
 	if lang == "mermaid" {
 		// reference.js loads Mermaid from cdnjs and replaces this element with the
 		// drawn SVG; if the script cannot load, the source stays readable.
-		return "<figure class=\"diagram\"><pre class=\"mermaid\">" + esc + "</pre></figure>\n"
+		r.diagramCount++
+		captionID := fmt.Sprintf("diagram-%d-caption", r.diagramCount)
+		caption, desc := parseMermaidAcc(code)
+		if caption == "" {
+			base := r.lastHeading
+			if base == "" {
+				base = r.title
+			}
+			if base == "" && r.doc != nil && r.doc.Slug != "" {
+				base = r.doc.Slug
+			}
+			if base == "" {
+				base = "Diagram"
+			}
+			r.sectionDiagrams++
+			if r.sectionDiagrams == 1 {
+				caption = base + " (diagram)"
+			} else {
+				caption = fmt.Sprintf("%s (diagram %d)", base, r.sectionDiagrams)
+			}
+		}
+		escCaption := html.EscapeString(caption)
+		descAttr := ""
+		if desc != "" {
+			descAttr = fmt.Sprintf(` data-diagram-desc="%s"`, html.EscapeString(desc))
+		}
+		return fmt.Sprintf(
+			"<figure class=\"diagram\" aria-labelledby=\"%s\"><figcaption id=\"%s\">%s</figcaption><pre class=\"mermaid\" data-diagram-label=\"%s\"%s>%s</pre><details class=\"diagram-source\"><summary>View diagram source</summary><pre><code>%s</code></pre></details></figure>\n",
+			captionID, captionID, escCaption, escCaption, descAttr, esc, esc,
+		)
 	}
 	label := ""
 	if lang != "" {

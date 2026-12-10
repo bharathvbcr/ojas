@@ -151,7 +151,7 @@
 <p><code>ojas-gusset-engine</code> compiles the umbrella <code>staticlib</code> archive (<code>libgusset.a</code>) consumed by the Go client package (<code>github.com/bharathvbcr/ojas/go</code>) via CGO and <code>pkg-config</code>.</p>
 <hr>
 <h2 id="build--linking-pipeline">Build &amp; Linking Pipeline <a class="anchor" href="#build--linking-pipeline" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" aria-labelledby="diagram-1-caption"><figcaption id="diagram-1-caption">Build &amp; Linking Pipeline (diagram)</figcaption><pre class="mermaid" data-diagram-label="Build &amp; Linking Pipeline (diagram)">flowchart TD
     subgraph CargoStack[&#34;Rust Compilation Stack&#34;]
         Crates[&#34;ojas-capi and the crates it links: ojas-core, ojas-cpu, ojas-data, ojas-device, ojas-infer, ojas-io, ojas-model, ojas-wgpu, ojas-metal (macOS)&#34;]
         Engine[&#34;ojas-gusset-engine (crate-type = [&#39;staticlib&#39;])&#34;]
@@ -174,7 +174,30 @@
     Archive --&gt; PCMac
     Archive --&gt; PCLinux
     PCMac --&gt; GoTest
-    PCLinux --&gt; GoTest</pre></figure>
+    PCLinux --&gt; GoTest</pre><details class="diagram-source"><summary>View diagram source</summary><pre><code>flowchart TD
+    subgraph CargoStack[&#34;Rust Compilation Stack&#34;]
+        Crates[&#34;ojas-capi and the crates it links: ojas-core, ojas-cpu, ojas-data, ojas-device, ojas-infer, ojas-io, ojas-model, ojas-wgpu, ojas-metal (macOS)&#34;]
+        Engine[&#34;ojas-gusset-engine (crate-type = [&#39;staticlib&#39;])&#34;]
+        Build[&#34;cargo build -p ojas-gusset-engine [--release]&#34;]
+        Archive[&#34;target/[debug|release]/libgusset.a&#34;]
+    end
+
+    subgraph LinkConfig[&#34;pkg-config Wiring&#34;]
+        PCMac[&#34;go/gusset.pc (macOS: -lobjc and frameworks incl. Metal, Accelerate, Foundation)&#34;]
+        PCLinux[&#34;go/linux/gusset.pc (Linux system libs: -lgcc_s -lutil -lrt -lpthread -lm -ldl -lc)&#34;]
+    end
+
+    subgraph GoBuild[&#34;Go CGO Integration&#34;]
+        GoTest[&#34;go test -a -tags gusset_pkgconfig ./...&#34;]
+    end
+
+    Crates --&gt; Engine
+    Engine --&gt; Build
+    Build --&gt; Archive
+    Archive --&gt; PCMac
+    Archive --&gt; PCLinux
+    PCMac --&gt; GoTest
+    PCLinux --&gt; GoTest</code></pre></details></figure>
 <hr>
 <h2 id="pkg-config-specification-gogussetpc">Pkg-Config Specification (<code>go/gusset.pc</code>) <a class="anchor" href="#pkg-config-specification-gogussetpc" aria-label="Link to this section">#</a></h2>
 <div class="code"><span class="code-lang">ini</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>prefix=${pcfiledir}/..

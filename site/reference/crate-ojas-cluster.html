@@ -153,7 +153,7 @@
 </aside>
 <hr>
 <h2 id="architecture--dispatch">Architecture &amp; Dispatch <a class="anchor" href="#architecture--dispatch" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" aria-labelledby="diagram-1-caption"><figcaption id="diagram-1-caption">Architecture &amp; Dispatch (diagram)</figcaption><pre class="mermaid" data-diagram-label="Architecture &amp; Dispatch (diagram)">flowchart TD
     subgraph API[&#34;Public Surface (src/lib.rs, src/session.rs, src/lloyd.rs)&#34;]
         Fit[&#34;emeans_fit / EmeansEngine::fit&#34;]
         Assign[&#34;emeans_assign / EmeansEngine::assign&#34;]
@@ -196,7 +196,50 @@
     BudgetGuard --&gt; Worker
     Worker --&gt; TOps
     TOps --&gt; Radix
-    Radix --&gt; Revive</pre></figure>
+    Radix --&gt; Revive</pre><details class="diagram-source"><summary>View diagram source</summary><pre><code>flowchart TD
+    subgraph API[&#34;Public Surface (src/lib.rs, src/session.rs, src/lloyd.rs)&#34;]
+        Fit[&#34;emeans_fit / EmeansEngine::fit&#34;]
+        Assign[&#34;emeans_assign / EmeansEngine::assign&#34;]
+        Stream[&#34;EmeansSession (begin / accumulate / update / end_epoch / finalize)&#34;]
+        Lloyd[&#34;lloyd::lloyd_fit (full-pass baseline)&#34;]
+    end
+
+    subgraph Policy[&#34;Host-Neutral Policy (src/recipe.rs, src/rng.rs)&#34;]
+        Recipe[&#34;resolve_recipe (BatchLaw, alpha0, fractional epoch_rows)&#34;]
+        RNG[&#34;SplitMix64 (Forgy init, epoch_permutation, Gumbel keys)&#34;]
+        BudgetGuard[&#34;ojas_core::Budget (host Scratch + PoolLedger charge)&#34;]
+    end
+
+    subgraph CPU[&#34;ClusterDevice::Cpu (src/cpu.rs)&#34;]
+        CpuFast[&#34;CpuMath::Fast (Accelerate AMX 2048x4096 / 64x256 ojas-simd tiles)&#34;]
+        CpuDet[&#34;CpuMath::DeterministicFma (64x256 ojas-simd FMA tiles)&#34;]
+        CpuExact[&#34;CpuMath::Exact (non-FMA ascending f32 dot products)&#34;]
+        CpuCSR[&#34;Direct ascending-row CSR fold (16-cluster blocks) + f64 closing pass&#34;]
+    end
+
+    subgraph Metal[&#34;ClusterDevice::Metal (macOS + metal feature)&#34;]
+        Worker[&#34;Dedicated Metal worker thread + PoolLedger&#34;]
+        TOps[&#34;64x64 cooperative TensorOps / 32x32 simdgroup_float8x8 argmin&#34;]
+        Radix[&#34;8-bit ulong GPU radix-sort CSR + 256-row slice gather&#34;]
+        Revive[&#34;GPU EMA update + SplitMix64 Gumbel split revival + f64 host closing divide&#34;]
+    end
+
+    Fit --&gt; Recipe
+    Stream --&gt; Recipe
+    Assign --&gt; BudgetGuard
+    Lloyd --&gt; BudgetGuard
+    Recipe --&gt; RNG
+    RNG --&gt; BudgetGuard
+    BudgetGuard --&gt; CpuFast
+    BudgetGuard --&gt; CpuDet
+    BudgetGuard --&gt; CpuExact
+    CpuFast --&gt; CpuCSR
+    CpuDet --&gt; CpuCSR
+    CpuExact --&gt; CpuCSR
+    BudgetGuard --&gt; Worker
+    Worker --&gt; TOps
+    TOps --&gt; Radix
+    Radix --&gt; Revive</code></pre></details></figure>
 <hr>
 <h2 id="canonical-v1-recipe--algorithmic-mechanics"><code>canonical_v1</code> Recipe &amp; Algorithmic Mechanics <a class="anchor" href="#canonical-v1-recipe--algorithmic-mechanics" aria-label="Link to this section">#</a></h2>
 <p><a href="https://github.com/bharathvbcr/ojas/blob/main/ojas-cluster/src/recipe.rs" rel="noopener"><code>resolve_recipe</code></a> translates <code>(global_n, d, EmeansConfig)</code> into a <a href="https://github.com/bharathvbcr/ojas/blob/main/ojas-cluster/src/lib.rs" rel="noopener"><code>ResolvedRecipe</code></a> before any device memory is reserved:</p>

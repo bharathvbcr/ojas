@@ -152,7 +152,7 @@
 <p><strong>Verified</strong> at <code>nanolab/config.py</code> (<code>n_layer=12</code>, <code>d_model=768</code>, <code>n_head=12</code>, <code>head_dim=64</code>, <code>vocab_size=50304</code>, <code>optimizer=&#34;muon_ns5_adamw&#34;</code>, <code>gated_attention=True</code>, <code>value_residual=True</code>).</p>
 <hr>
 <h2 id="transformer-block-execution-flow">Transformer Block Execution Flow <a class="anchor" href="#transformer-block-execution-flow" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" aria-labelledby="diagram-1-caption"><figcaption id="diagram-1-caption">Transformer Block Execution Flow (diagram)</figcaption><pre class="mermaid" data-diagram-label="Transformer Block Execution Flow (diagram)">flowchart TD
     subgraph TransformerBlock[&#34;nanolab GPT Layer Execution&#34;]
         X[&#34;Input Activations x [B, T, D]&#34;] --&gt; Norm1[&#34;Pre-RMSNorm (eps = 1e-6)&#34;]
         
@@ -195,10 +195,53 @@
         Res1 --&gt; Res2
         
         Res2 --&gt; NextX[&#34;Next Layer Activations [B, T, D]&#34;]
-    end</pre></figure>
+    end</pre><details class="diagram-source"><summary>View diagram source</summary><pre><code>flowchart TD
+    subgraph TransformerBlock[&#34;nanolab GPT Layer Execution&#34;]
+        X[&#34;Input Activations x [B, T, D]&#34;] --&gt; Norm1[&#34;Pre-RMSNorm (eps = 1e-6)&#34;]
+        
+        subgraph AttentionMixer[&#34;Attention Mixer&#34;]
+            Norm1 --&gt; QProj[&#34;Linear Q: [B, T, D] -&gt; [B, T, H, d]&#34;]
+            Norm1 --&gt; KProj[&#34;Linear K: [B, T, D] -&gt; [B, T, H, d]&#34;]
+            Norm1 --&gt; VProj[&#34;Linear V: [B, T, D] -&gt; [B, T, H, d]&#34;]
+            
+            QProj --&gt; NormQ[&#34;RMS Q-Norm&#34;]
+            KProj --&gt; NormK[&#34;RMS K-Norm&#34;]
+            
+            NormQ --&gt; RoPEQ[&#34;Half-Split RoPE (Q)&#34;]
+            NormK --&gt; RoPEK[&#34;Half-Split RoPE (K)&#34;]
+            
+            VProj --&gt; VR[&#34;Value Residual Blend\nv = (1 - s) v + s v0, s = sigmoid(vr_lambda)\n(layer 0 publishes v0)&#34;]
+            
+            RoPEQ --&gt; SDPA[&#34;Causal Scaled Dot-Product Attn\nscale = 1/sqrt(d_head) = 1/8&#34;]
+            RoPEK --&gt; SDPA
+            VR --&gt; SDPA
+            
+            Norm1 --&gt; Gate[&#34;Linear Gate: [B, T, D] -&gt; [B, T, H] + Bias\nGate = sigmoid(x W_g + b_g)&#34;]
+            
+            SDPA --&gt; GatedAttn[&#34;Per-Head Gated Attention\nAttn = SDPA * Gate&#34;]
+            Gate --&gt; GatedAttn
+            
+            GatedAttn --&gt; OutProj[&#34;Linear Output Projection: [B, T, D]&#34;]
+        end
+        
+        OutProj --&gt; Res1[&#34;Residual Add (+)&#34;]
+        X --&gt; Res1
+        
+        subgraph MLPMixer[&#34;SwiGLU MLP Mixer&#34;]
+            Res1 --&gt; Norm2[&#34;RMSNorm (eps = 1e-6)&#34;]
+            Norm2 --&gt; GateUp[&#34;Linear Gate &amp; Up Projections&#34;]
+            GateUp --&gt; Swish[&#34;SwiGLU: silu(x W_gate) * (x W_up)&#34;]
+            Swish --&gt; Down[&#34;Linear Down Projection&#34;]
+        end
+        
+        Down --&gt; Res2[&#34;Residual Add (+)&#34;]
+        Res1 --&gt; Res2
+        
+        Res2 --&gt; NextX[&#34;Next Layer Activations [B, T, D]&#34;]
+    end</code></pre></details></figure>
 <hr>
 <h2 id="dual-optimizer-partitioning">Dual Optimizer Partitioning <a class="anchor" href="#dual-optimizer-partitioning" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" aria-labelledby="diagram-2-caption"><figcaption id="diagram-2-caption">Dual Optimizer Partitioning (diagram)</figcaption><pre class="mermaid" data-diagram-label="Dual Optimizer Partitioning (diagram)">flowchart TD
     subgraph ModelWeights[&#34;Model Parameters&#34;]
         HiddenMat[&#34;Hidden 2D Weight Matrices (Rank &gt;= 2)\n- Q, K, V Projections\n- Attention Out Projection\n- SwiGLU Gate, Up, Down Projections\n- Attention Gate Weight&#34;]
         OneD[&#34;1D Parameters &amp; Embeddings (Rank &lt; 2)\n- Token / LM Head Embedding\n- RMSNorm Scale Weights\n- Attention Gate Biases\n- Value Residual Lambdas (vr_lambda)&#34;]
@@ -210,7 +253,19 @@
     end
 
     HiddenMat --&gt; Muon
-    OneD --&gt; AdamW</pre></figure>
+    OneD --&gt; AdamW</pre><details class="diagram-source"><summary>View diagram source</summary><pre><code>flowchart TD
+    subgraph ModelWeights[&#34;Model Parameters&#34;]
+        HiddenMat[&#34;Hidden 2D Weight Matrices (Rank &gt;= 2)\n- Q, K, V Projections\n- Attention Out Projection\n- SwiGLU Gate, Up, Down Projections\n- Attention Gate Weight&#34;]
+        OneD[&#34;1D Parameters &amp; Embeddings (Rank &lt; 2)\n- Token / LM Head Embedding\n- RMSNorm Scale Weights\n- Attention Gate Biases\n- Value Residual Lambdas (vr_lambda)&#34;]
+    end
+
+    subgraph Optimizers[&#34;Dual Optimizers&#34;]
+        Muon[&#34;Muon NS5 Optimizer\n- LR = 0.025, Momentum = 0.99, Nesterov = True\n- 5th-order Newton-Schulz iterate (nanolab: bf16; ojas: f32, or bf16 by config)\n- Zeropower orthogonalization&#34;]
+        AdamW[&#34;AdamW Optimizer\n- PyTorch single-tensor order (decay first)\n- eps = 1e-8 outside sqrt: sqrt(v)/sqrt(bc2) + eps\n- Weight decay = 0.0 on Muon hybrid&#34;]
+    end
+
+    HiddenMat --&gt; Muon
+    OneD --&gt; AdamW</code></pre></details></figure>
 <aside class="alert alert-note"><p class="alert-title">Note</p><ul>
 <li><strong>Muon NS5:</strong> nanolab runs the quintic Newton-Schulz iteration in <code>bf16</code> (<code>X = G.bfloat16()</code>). ojas runs it in <code>f32</code> by default on CPU, Metal and wgpu. With <code>MuonNs5Config.ns5 = Ns5Precision::Bf16</code> (<code>TrainConfig.muon_ns5</code>), CPU, Metal and wgpu run stock nanolab&#39;s bf16 iteration, rounding every intermediate as torch&#39;s eager bf16 ops do (wgpu since 2026-10-10, held to the same fixture at <code>TRACE_BF16_PARAM_NORMWISE_REL_TOL</code>). The CPU path is checked against one stock nanolab <code>Muon.step</code> per case (<code>ojas-oracle</code> <code>muon_step_bf16</code>) and against the stock bf16 training trace.
 </li>
@@ -433,10 +488,13 @@
 </tbody></table></div>
 <hr>
 <h2 id="memory-footprint-at-default-micro-batch">Memory Footprint at Default Micro-batch <a class="anchor" href="#memory-footprint-at-default-micro-batch" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">flowchart LR
+<figure class="diagram" aria-labelledby="diagram-3-caption"><figcaption id="diagram-3-caption">Memory Footprint at Default Micro-batch (diagram)</figcaption><pre class="mermaid" data-diagram-label="Memory Footprint at Default Micro-batch (diagram)">flowchart LR
     Tokens[&#34;16,384 Tokens\nBatch=16, Seq=1024&#34;] --&gt; Logits[&#34;3x Logit Tensors [16384, 50304]\n~9.89 GB (f32)&#34;]
     Logits --&gt; Chunking[&#34;Chunked Cross-Entropy\nTile Size = 16 Rows&#34;]
-    Chunking --&gt; BoundedMem[&#34;Memory Fits Within Budget\nZero Clamping&#34;]</pre></figure>
+    Chunking --&gt; BoundedMem[&#34;Memory Fits Within Budget\nZero Clamping&#34;]</pre><details class="diagram-source"><summary>View diagram source</summary><pre><code>flowchart LR
+    Tokens[&#34;16,384 Tokens\nBatch=16, Seq=1024&#34;] --&gt; Logits[&#34;3x Logit Tensors [16384, 50304]\n~9.89 GB (f32)&#34;]
+    Logits --&gt; Chunking[&#34;Chunked Cross-Entropy\nTile Size = 16 Rows&#34;]
+    Chunking --&gt; BoundedMem[&#34;Memory Fits Within Budget\nZero Clamping&#34;]</code></pre></details></figure>
 <ul>
 <li><strong>Micro-batch Shape:</strong> Batch size 16, sequence length 1024 = 16,384 tokens.
 </li>

@@ -637,3 +637,92 @@ func TestUnmarkedCountsSkipsSpansAndNonCounts(t *testing.T) {
 		t.Fatalf("got %q, want %q", got, want)
 	}
 }
+
+func TestMermaidAccDirectives(t *testing.T) {
+	md := "# Architecture\n\n## Layer map\n\n```mermaid\nflowchart TD\n  accTitle: Crate layers & boundaries\n  accDescr: Shows <ojas-core> at the bottom and \"adapters\" on top.\n  A --> B\n```\n"
+	r := newRenderer("docs/architecture.md")
+	out := r.blocks(splitLines(md))
+
+	wantParts := []string{
+		`<figure class="diagram" aria-labelledby="diagram-1-caption">`,
+		`<figcaption id="diagram-1-caption">Crate layers &amp; boundaries</figcaption>`,
+		`data-diagram-label="Crate layers &amp; boundaries"`,
+		`data-diagram-desc="Shows &lt;ojas-core&gt; at the bottom and &#34;adapters&#34; on top."`,
+		`<details class="diagram-source"><summary>View diagram source</summary><pre><code>`,
+		`A --&gt; B`,
+	}
+	for _, want := range wantParts {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in output:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, `<figcaption id="diagram-1-caption">accTitle:`) {
+		t.Errorf("raw accTitle directive leaked into figcaption:\n%s", out)
+	}
+}
+
+func TestMermaidMultilineAccDescr(t *testing.T) {
+	title, desc := parseMermaidAcc("flowchart LR\n  accTitle: Pipeline\n  accDescr {\n    First line\n    Second line\n  }\n  A --> B")
+	if title != "Pipeline" {
+		t.Errorf("title = %q, want %q", title, "Pipeline")
+	}
+	if desc != "First line Second line" {
+		t.Errorf("desc = %q, want %q", desc, "First line Second line")
+	}
+}
+
+func TestMermaidFallbackHeadingAndNumbering(t *testing.T) {
+	md := strings.Join([]string{
+		"# System Overview",
+		"",
+		"```mermaid",
+		"graph TD",
+		"  A --> B",
+		"```",
+		"",
+		"## `Execution` & Flow",
+		"",
+		"```mermaid",
+		"graph LR",
+		"  C --> D",
+		"```",
+		"",
+		"```mermaid",
+		"graph LR",
+		"  E --> F",
+		"```",
+		"",
+		"### Memory Layout",
+		"",
+		"```mermaid",
+		"graph TD",
+		"  G --> H",
+		"```",
+	}, "\n")
+	r := newRenderer("docs/overview.md")
+	out := r.blocks(splitLines(md))
+
+	wantCaptions := []string{
+		`<figure class="diagram" aria-labelledby="diagram-1-caption"><figcaption id="diagram-1-caption">System Overview (diagram)</figcaption>`,
+		`<figure class="diagram" aria-labelledby="diagram-2-caption"><figcaption id="diagram-2-caption">Execution &amp; Flow (diagram)</figcaption>`,
+		`<figure class="diagram" aria-labelledby="diagram-3-caption"><figcaption id="diagram-3-caption">Execution &amp; Flow (diagram 2)</figcaption>`,
+		`<figure class="diagram" aria-labelledby="diagram-4-caption"><figcaption id="diagram-4-caption">Memory Layout (diagram)</figcaption>`,
+	}
+	for _, want := range wantCaptions {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in output:\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, `data-diagram-desc=`) {
+		t.Errorf("unexpected data-diagram-desc when no accDescr is present:\n%s", out)
+	}
+}
+
+func TestMermaidFallbackWithoutHeadingsUsesSlug(t *testing.T) {
+	r := newRenderer("docs/nohead.md")
+	r.doc.Slug = "nohead"
+	out := r.blocks(splitLines("```mermaid\ngraph TD\n  A --> B\n```"))
+	if !strings.Contains(out, `<figcaption id="diagram-1-caption">nohead (diagram)</figcaption>`) {
+		t.Errorf("unexpected caption without headings:\n%s", out)
+	}
+}

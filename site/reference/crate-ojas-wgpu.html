@@ -152,7 +152,7 @@
 <p>It implements full device-resident tensor operations (<code>WgpuBackend</code>), running through the Metal HAL on macOS and iOS and the Vulkan HAL on every other host (<code>hal_backends</code>, <code>ojas-wgpu/src/lib.rs:64-75</code>; the open path at <code>context.rs:1075</code>). DirectX 12 is never requested, and Windows is untested (CI has no Windows job).</p>
 <hr>
 <h2 id="compute-pipeline--device-residency">Compute Pipeline &amp; Device Residency <a class="anchor" href="#compute-pipeline--device-residency" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" aria-labelledby="diagram-1-caption"><figcaption id="diagram-1-caption">Compute Pipeline &amp; Device Residency (diagram)</figcaption><pre class="mermaid" data-diagram-label="Compute Pipeline &amp; Device Residency (diagram)">flowchart TD
     subgraph Host[&#34;Host Application&#34;]
         Upload[&#34;Tensor Upload&#34;]
         Readback[&#34;Loss / Greedy Logit Readback&#34;]
@@ -175,10 +175,33 @@
     Upload --&gt; RMS
     RMS --&gt; GEMM --&gt; RoPE --&gt; SDPA --&gt; SwiGLU --&gt; CE --&gt; AdamW
     Pipeline &lt;--&gt; BufferStore
-    CE -.-&gt;|4 Bytes| Readback</pre></figure>
+    CE -.-&gt;|4 Bytes| Readback</pre><details class="diagram-source"><summary>View diagram source</summary><pre><code>flowchart TD
+    subgraph Host[&#34;Host Application&#34;]
+        Upload[&#34;Tensor Upload&#34;]
+        Readback[&#34;Loss / Greedy Logit Readback&#34;]
+    end
+
+    subgraph WgpuDevice[&#34;Portable GPU Device (WgpuBackend)&#34;]
+        subgraph Pipeline[&#34;WGSL Compute Pass Pipeline&#34;]
+            RMS[&#34;RMSNorm (norm.wgsl)&#34;]
+            GEMM[&#34;Tiled GEMM (gemm.wgsl with whole-vec4 stores)&#34;]
+            RoPE[&#34;Rotary Embeddings (pointwise.wgsl)&#34;]
+            SDPA[&#34;Causal SDPA, tiled flash attention (attention.wgsl)&#34;]
+            SwiGLU[&#34;SiLU / mul (pointwise.wgsl)&#34;]
+            CE[&#34;Cross-Entropy Loss (loss.wgsl)&#34;]
+            AdamW[&#34;AdamW and Muon NS5 (optim.wgsl)&#34;]
+        end
+        
+        BufferStore[&#34;Device Buffer Store (WgpuBuffer)\n[Zero intermediate host transfers]&#34;]
+    end
+
+    Upload --&gt; RMS
+    RMS --&gt; GEMM --&gt; RoPE --&gt; SDPA --&gt; SwiGLU --&gt; CE --&gt; AdamW
+    Pipeline &lt;--&gt; BufferStore
+    CE -.-&gt;|4 Bytes| Readback</code></pre></details></figure>
 <hr>
 <h2 id="wgsl-kernel-distribution--hardware-portability">WGSL Kernel Distribution &amp; Hardware Portability <a class="anchor" href="#wgsl-kernel-distribution--hardware-portability" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">flowchart LR
+<figure class="diagram" aria-labelledby="diagram-2-caption"><figcaption id="diagram-2-caption">WGSL Kernel Distribution &amp; Hardware Portability (diagram)</figcaption><pre class="mermaid" data-diagram-label="WGSL Kernel Distribution &amp; Hardware Portability (diagram)">flowchart LR
     subgraph WgpuInstance[&#34;wgpu Runtime Instance&#34;]
         Adapter[&#34;request_adapter()&#34;]
     end
@@ -196,7 +219,25 @@
     Adapter --&gt; MetalHAL
     Adapter --&gt; VulkanHAL
     MetalHAL --&gt; Shaders
-    VulkanHAL --&gt; Shaders</pre></figure>
+    VulkanHAL --&gt; Shaders</pre><details class="diagram-source"><summary>View diagram source</summary><pre><code>flowchart LR
+    subgraph WgpuInstance[&#34;wgpu Runtime Instance&#34;]
+        Adapter[&#34;request_adapter()&#34;]
+    end
+
+    subgraph HAL[&#34;Native Hardware Abstraction Layers&#34;]
+        MetalHAL[&#34;Apple Metal HAL (macOS)&#34;]
+        VulkanHAL[&#34;Vulkan HAL (Linux and other non-Apple hosts; Windows untested)&#34;]
+    end
+
+    subgraph Shaders[&#34;Compiled WGSL Shaders (ojas-kernels)&#34;]
+        Common[&#34;common.wgsl (fault words), fault.wgsl, layout.wgsl (permute)&#34;]
+        Ops[&#34;attention, gemm, norm, pointwise, reduce, loss, optim&#34;]
+    end
+
+    Adapter --&gt; MetalHAL
+    Adapter --&gt; VulkanHAL
+    MetalHAL --&gt; Shaders
+    VulkanHAL --&gt; Shaders</code></pre></details></figure>
 <hr>
 <h2 id="numerical-tolerance--backend-contract">Numerical Tolerance &amp; Backend Contract <a class="anchor" href="#numerical-tolerance--backend-contract" aria-label="Link to this section">#</a></h2>
 <aside class="alert alert-note"><p class="alert-title">Note</p><ul>

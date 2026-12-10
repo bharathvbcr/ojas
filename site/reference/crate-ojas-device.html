@@ -151,7 +151,7 @@
 <p><code>ojas-device</code> provides hardware device enumeration, host resource probing, memory planning (<code>ResourcePolicy</code>), and strict error propagation for hardware accelerators across <strong>ojas</strong>.</p>
 <hr>
 <h2 id="device-enumeration--fallback-policy">Device Enumeration &amp; Fallback Policy <a class="anchor" href="#device-enumeration--fallback-policy" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" aria-labelledby="diagram-1-caption"><figcaption id="diagram-1-caption">Device Enumeration &amp; Fallback Policy (diagram)</figcaption><pre class="mermaid" data-diagram-label="Device Enumeration &amp; Fallback Policy (diagram)">flowchart TD
     subgraph Enumeration[&#34;Hardware Device Kinds&#34;]
         CPU[&#34;Device::Cpu&#34;]
         Metal[&#34;Device::Metal&#34;]
@@ -168,7 +168,24 @@
     end
 
     HIP -.-&gt;|Feature hip disabled| NotCompiled
-    Metal -.-&gt;|&#34;Non-macOS build (ojas-metal returns OjasError::Unsupported)&#34;| MetalOff[&#34;not a DeviceError&#34;]</pre></figure>
+    Metal -.-&gt;|&#34;Non-macOS build (ojas-metal returns OjasError::Unsupported)&#34;| MetalOff[&#34;not a DeviceError&#34;]</pre><details class="diagram-source"><summary>View diagram source</summary><pre><code>flowchart TD
+    subgraph Enumeration[&#34;Hardware Device Kinds&#34;]
+        CPU[&#34;Device::Cpu&#34;]
+        Metal[&#34;Device::Metal&#34;]
+        Vulkan[&#34;Device::Vulkan&#34;]
+        CUDA[&#34;Device::Cuda&#34;]
+        HIP[&#34;Device::Hip&#34;]
+    end
+
+    subgraph ErrorTaxonomy[&#34;DeviceError (Zero Silent Fallbacks!)&#34;]
+        NotCompiled[&#34;DeviceError::NotCompiled\n(Requested accelerator feature disabled at compile time)&#34;]
+        NoDevice[&#34;DeviceError::NoDevice\n(Target hardware absent on host machine)&#34;]
+        Mismatch[&#34;DeviceError::DeviceMismatch\n(Operation dispatched across incompatible device buffers)&#34;]
+        Other[&#34;DeviceError::Capacity, Compile, Launch, Unsupported, Init\n(device present; the named step failed)&#34;]
+    end
+
+    HIP -.-&gt;|Feature hip disabled| NotCompiled
+    Metal -.-&gt;|&#34;Non-macOS build (ojas-metal returns OjasError::Unsupported)&#34;| MetalOff[&#34;not a DeviceError&#34;]</code></pre></details></figure>
 <hr>
 <h2 id="host-probing--resource-planning">Host Probing &amp; Resource Planning <a class="anchor" href="#host-probing--resource-planning" aria-label="Link to this section">#</a></h2>
 <p><code>probe_system()</code> reads the machine once: memory, CPU topology, caches, memory architecture and pressure. Every field is a <code>MemoryReport</code>: <code>Known(n)</code> when a probe read it, <code>Unknown</code> when it could not. Nothing is filled in from a table.</p>
@@ -186,7 +203,7 @@
 </tbody></table></div>
 <p>Windows and other targets build and report <code>Unknown</code> for everything except the usable CPU count.</p>
 <p>Copy bandwidth is <strong>not</strong> measured at startup. <code>measure_bandwidth(&amp;BandwidthConfig)</code> copies one buffer into another on 1 and on N threads and keeps the fastest of several repetitions. Allocation is fallible and capped at 64 MiB per buffer for every caller (two buffers, shared by the threads; <code>for_profile</code> may use less, down to 1/16 of available memory), wall time is capped, and the 1-minute load average is recorded so a figure taken on a busy machine reads as a lower bound. <code>cached_bandwidth</code> keeps the first successful measurement for the process; a refusal is not kept.</p>
-<figure class="diagram"><pre class="mermaid">flowchart LR
+<figure class="diagram" aria-labelledby="diagram-2-caption"><figcaption id="diagram-2-caption">Host Probing &amp; Resource Planning (diagram)</figcaption><pre class="mermaid" data-diagram-label="Host Probing &amp; Resource Planning (diagram)">flowchart LR
     subgraph Probe[&#34;probe_system()&#34;]
         Mem[&#34;HostMemory\n(RAM, cgroup limit and room)&#34;]
         Cpu[&#34;CpuTopology\n(clusters, caches, quota)&#34;]
@@ -202,7 +219,23 @@
     end
     Probe --&gt; Plan
     BW --&gt; Plan
-    GPU --&gt; Plan</pre></figure>
+    GPU --&gt; Plan</pre><details class="diagram-source"><summary>View diagram source</summary><pre><code>flowchart LR
+    subgraph Probe[&#34;probe_system()&#34;]
+        Mem[&#34;HostMemory\n(RAM, cgroup limit and room)&#34;]
+        Cpu[&#34;CpuTopology\n(clusters, caches, quota)&#34;]
+        Arch[&#34;MemoryArchitecture\nMemoryPressure&#34;]
+    end
+    BW[&#34;measure_bandwidth()\n(opt-in, bounded)&#34;]
+    GPU[&#34;MemoryProbe\n(e.g. ojas_metal::MetalMemory)&#34;]
+    subgraph Plan[&#34;ResourcePlan::derive(policy, profile, probes)&#34;]
+        Budget[&#34;budget_bytes = caller budget\ncut by every known limit&#34;]
+        Threads[&#34;thread_ceiling, fast_threads,\nmemory_bound_threads (with_bandwidth)&#34;]
+        Room[&#34;device_room; shared_budget\non unified memory&#34;]
+        Cache[&#34;cache: CacheBudget\n→ GemmBlocks::derive&#34;]
+    end
+    Probe --&gt; Plan
+    BW --&gt; Plan
+    GPU --&gt; Plan</code></pre></details></figure>
 <p>The plan never widens the caller&#39;s request:</p>
 <ul>
 <li><code>budget_bytes</code> is the caller&#39;s budget cut by total RAM, available RAM, the cgroup limit, and the cgroup room. Under <code>MemoryPressure::Critical</code>, <code>budget_bytes</code> is cut to <code>0</code> (critical pressure admits no new allocations).

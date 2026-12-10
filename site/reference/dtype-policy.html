@@ -151,7 +151,7 @@
 <p>This document formalizes numeric types, precision transitions, and epsilon constants across <strong>ojas</strong>.</p>
 <hr>
 <h2 id="numeric-precision-topology">Numeric Precision Topology <a class="anchor" href="#numeric-precision-topology" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" aria-labelledby="diagram-1-caption"><figcaption id="diagram-1-caption">Numeric Precision Topology (diagram)</figcaption><pre class="mermaid" data-diagram-label="Numeric Precision Topology (diagram)">flowchart TD
     subgraph F32Domain[&#34;f32 Single Precision (Default Engine Storage &amp; Compute)&#34;]
         Params[&#34;Model Parameters (Weights &amp; Biases)&#34;]
         Acts[&#34;Layer Activations &amp; Hidden States&#34;]
@@ -184,7 +184,40 @@
     NSIterate --&gt;|f32 master grads| MuonMom
     MuonMom --&gt;|ns5 Bf16| NS5Bf16
     TokenIDs --&gt; Acts
-    Oracles -.-&gt;|Verification Reference| Acts</pre></figure>
+    Oracles -.-&gt;|Verification Reference| Acts</pre><details class="diagram-source"><summary>View diagram source</summary><pre><code>flowchart TD
+    subgraph F32Domain[&#34;f32 Single Precision (Default Engine Storage &amp; Compute)&#34;]
+        Params[&#34;Model Parameters (Weights &amp; Biases)&#34;]
+        Acts[&#34;Layer Activations &amp; Hidden States&#34;]
+        Grads[&#34;Analytic Gradients (Backward Pass)&#34;]
+        AdamWStates[&#34;AdamW 1st &amp; 2nd Moments&#34;]
+        MuonMom[&#34;Muon Momentum Buffers&#34;]
+    end
+
+    subgraph BF16Domain[&#34;optional bf16: autocast region, Bf16 operands, Muon NS5, Metal bf16 accumulation&#34;]
+        NSIterate[&#34;Matmul-class copies\n- Off by default; storage stays f32\n- Rounded operands and activation outputs only&#34;]
+        NS5Bf16[&#34;Muon Newton-Schulz iterate\n- Ns5Precision::Bf16, off by default\n- Every intermediate rounded, f32 GEMM accumulation&#34;]
+        MetalBF16Accum[&#34;Metal GPU bf16 accumulation\n- MetalBackend::with_bf16_accumulation(true), off by default\n- Step-by-step RNE bf16 sums across Metal ops (attention backward refuses)&#34;]
+    end
+
+    subgraph U32Domain[&#34;u32 Integer Domain&#34;]
+        TokenIDs[&#34;Input Token IDs &amp; Vocabulary Targets\n- ignore_index is Option&lt;u32&gt;\n- Some(id) drops that class; None drops nothing&#34;]
+        Dimensions[&#34;Tensor Shape &amp; Stride Metadata&#34;]
+    end
+
+    subgraph F64Domain[&#34;f64 Double Precision&#34;]
+        Oracles[&#34;Offline Oracle Fixtures (ojas-oracle)\n- RMSNorm f64 reference\n- Central difference gradcheck (ojas-autograd)&#34;]
+        Scalars[&#34;AdamW Moment Scaling Factors (Internal Step Scalars)&#34;]
+    end
+
+    Params --&gt; Grads
+    Grads --&gt; AdamWStates
+    Grads --&gt; MuonMom
+    Params --&gt;|region on| NSIterate
+    Acts --&gt;|with_bf16_accumulation| MetalBF16Accum
+    NSIterate --&gt;|f32 master grads| MuonMom
+    MuonMom --&gt;|ns5 Bf16| NS5Bf16
+    TokenIDs --&gt; Acts
+    Oracles -.-&gt;|Verification Reference| Acts</code></pre></details></figure>
 <hr>
 <h2 id="tensor-data-type-matrix">Tensor Data Type Matrix <a class="anchor" href="#tensor-data-type-matrix" aria-label="Link to this section">#</a></h2>
 <div class="table-wrap"><table>
@@ -219,13 +252,19 @@
 <hr>
 <h2 id="epsilon-constants-never-interchangeable">Epsilon Constants: Never Interchangeable <a class="anchor" href="#epsilon-constants-never-interchangeable" aria-label="Link to this section">#</a></h2>
 <p>ojas defines three distinct epsilon constants for numerical stability. They represent different physical quantities and must <strong>never</strong> be substituted for one another:</p>
-<figure class="diagram"><pre class="mermaid">flowchart LR
+<figure class="diagram" aria-labelledby="diagram-2-caption"><figcaption id="diagram-2-caption">Epsilon Constants: Never Interchangeable (diagram)</figcaption><pre class="mermaid" data-diagram-label="Epsilon Constants: Never Interchangeable (diagram)">flowchart LR
     E1[&#34;RMS_NORM_EPS = 1e-6\n(Denominator Variance Regularizer)&#34;]
     E2[&#34;ADAMW_EPS = 1e-8\n(Second Moment Floor, Outside Sqrt)&#34;]
     E3[&#34;CLIP_GRAD_NORM_EPS = 1e-6\n(Gradient Norm Denominator Offset)&#34;]
 
     E1 -.-&gt;|Different Physical Meaning| E2
-    E2 -.-&gt;|Different Physical Meaning| E3</pre></figure>
+    E2 -.-&gt;|Different Physical Meaning| E3</pre><details class="diagram-source"><summary>View diagram source</summary><pre><code>flowchart LR
+    E1[&#34;RMS_NORM_EPS = 1e-6\n(Denominator Variance Regularizer)&#34;]
+    E2[&#34;ADAMW_EPS = 1e-8\n(Second Moment Floor, Outside Sqrt)&#34;]
+    E3[&#34;CLIP_GRAD_NORM_EPS = 1e-6\n(Gradient Norm Denominator Offset)&#34;]
+
+    E1 -.-&gt;|Different Physical Meaning| E2
+    E2 -.-&gt;|Different Physical Meaning| E3</code></pre></details></figure>
 <aside class="alert alert-important"><p class="alert-title">Important</p><ol>
 <li><strong><code>RMS_NORM_EPS = 1e-6</code></strong>
 <ul>

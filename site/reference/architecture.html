@@ -204,7 +204,7 @@
 </ol>
 <h3 id="crate-layers-today-and-target">Crate layers: today and target <a class="anchor" href="#crate-layers-today-and-target" aria-label="Link to this section">#</a></h3>
 <p>Today, ojas connects to its modular extensions via clean path dependencies:</p>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" aria-labelledby="diagram-1-caption"><figcaption id="diagram-1-caption">Crate layers: today and target (diagram)</figcaption><pre class="mermaid" data-diagram-label="Crate layers: today and target (diagram)">flowchart TD
     subgraph OjasUniversal[&#34;ojas: Universal Framework&#34;]
         GCore[&#34;ojas-core: Tensor, DType, OjasError, Budget, Backend, validators, autocast&#34;]
         GTrain[&#34;ojas-autograd, ojas-model, ojas-train, ojas-io, ojas-data, ojas-infer, ojas-qwen35, ojas-cluster&#34;]
@@ -232,7 +232,35 @@
     end
 
     GAdapter --&gt;|HAL Traits &amp; Kernels| TRt
-    GCore -.-&gt;|Sparse Matrices &amp; Masking| SRpr</pre></figure>
+    GCore -.-&gt;|Sparse Matrices &amp; Masking| SRpr</pre><details class="diagram-source"><summary>View diagram source</summary><pre><code>flowchart TD
+    subgraph OjasUniversal[&#34;ojas: Universal Framework&#34;]
+        GCore[&#34;ojas-core: Tensor, DType, OjasError, Budget, Backend, validators, autocast&#34;]
+        GTrain[&#34;ojas-autograd, ojas-model, ojas-train, ojas-io, ojas-data, ojas-infer, ojas-qwen35, ojas-cluster&#34;]
+        GCpu[&#34;ojas-cpu (reference, Exact)&#34;]
+        GExt[&#34;portable backends: ojas-wgpu, ojas-hip (copy probe)&#34;]
+        GAdapter[&#34;ojas-metal: Metal extension ADAPTER (maps Backend ops onto tessl)&#34;]
+        GTrain --&gt; GCore
+        GCpu --&gt; GCore
+        GExt --&gt; GCore
+        GAdapter --&gt; GCore
+    end
+
+    subgraph TesslExtension[&#34;tessl: Apple Silicon Metal 4 Extension&#34;]
+        TRt[&#34;SharedBuf (StorageModeShared) + BufferPool under Budget&#34;]
+        TKern[&#34;kernel library: GEMM, norms, attention, AdamW, GDN, quant&#34;]
+        TInf[&#34;inference engines: Qwen3.5, EmbeddingGemma 2, BERT, KV caches, ICB decode&#34;]
+        TRt --&gt; TKern --&gt; TInf
+    end
+
+    subgraph SparslExtension[&#34;sparsl: Sparse Computing Extension&#34;]
+        SRpr[&#34;Sparse Representations: CSR, CSC, Structure-of-Arrays&#34;]
+        SKern[&#34;Sparse Kernels: SpMV, Affine Scan, Event Simulation&#34;]
+        SGate[&#34;Fail-Closed Gates &amp; Property Verification&#34;]
+        SRpr --&gt; SKern --&gt; SGate
+    end
+
+    GAdapter --&gt;|HAL Traits &amp; Kernels| TRt
+    GCore -.-&gt;|Sparse Matrices &amp; Masking| SRpr</code></pre></details></figure>
 <h3 id="unified-memory-single-shared-pool-for-cpu-and-gpu-shipped-in-m2">Unified memory: single shared pool for CPU and GPU (shipped in M2) <a class="anchor" href="#unified-memory-single-shared-pool-for-cpu-and-gpu-shipped-in-m2" aria-label="Link to this section">#</a></h3>
 <p>On Apple Silicon, one authoritative root ledger (<code>ojas_core::Budget</code>) manages unified-memory allocations that carry both a host pointer and a GPU address, eliminating duplicate memory representations and bridging <code>tessl::SharedBuf</code> and <code>ojas-core::MappedBuffer</code> via <code>Payload::Mapped</code>.</p>
 <ul>
@@ -264,21 +292,28 @@
 <hr>
 <h2 id="1-system-philosophy-a-modern-dl-engine">1. System Philosophy: A Modern DL Engine <a class="anchor" href="#1-system-philosophy-a-modern-dl-engine" aria-label="Link to this section">#</a></h2>
 <p>ojas is architected from first principles to overcome fundamental design flaws common in legacy machine learning frameworks:</p>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" aria-labelledby="diagram-2-caption"><figcaption id="diagram-2-caption">1. System Philosophy: A Modern DL Engine (diagram)</figcaption><pre class="mermaid" data-diagram-label="1. System Philosophy: A Modern DL Engine (diagram)">flowchart TD
     subgraph CorePillars[&#34;The Five Pillars of ojas&#34;]
         P1[&#34;1. Deterministic Bit-Identicality\n(Reproducible scientific results without hidden seed drift)&#34;]
         P2[&#34;2. Zero Silent Fallbacks\n(Hardware unavailability fails loud and early; no secret CPU throttling)&#34;]
         P3[&#34;3. Strict Memory Budgets\n(try_reserve refuses. vec!, format!, and thread::spawn can still abort)&#34;]
         P4[&#34;4. In-Process Multi-Language Runtime\n(Native Rust core exposed seamlessly to Go and C without IPC overhead)&#34;]
         P5[&#34;5. Zero-Copy Tensor Views\n(Slices preserve explicit byte offsets across multi-backend kernels)&#34;]
-    end</pre></figure>
+    end</pre><details class="diagram-source"><summary>View diagram source</summary><pre><code>flowchart TD
+    subgraph CorePillars[&#34;The Five Pillars of ojas&#34;]
+        P1[&#34;1. Deterministic Bit-Identicality\n(Reproducible scientific results without hidden seed drift)&#34;]
+        P2[&#34;2. Zero Silent Fallbacks\n(Hardware unavailability fails loud and early; no secret CPU throttling)&#34;]
+        P3[&#34;3. Strict Memory Budgets\n(try_reserve refuses. vec!, format!, and thread::spawn can still abort)&#34;]
+        P4[&#34;4. In-Process Multi-Language Runtime\n(Native Rust core exposed seamlessly to Go and C without IPC overhead)&#34;]
+        P5[&#34;5. Zero-Copy Tensor Views\n(Slices preserve explicit byte offsets across multi-backend kernels)&#34;]
+    end</code></pre></details></figure>
 <aside class="alert alert-important"><p class="alert-title">Important</p><p><strong>Radical Determinism:</strong> Deep learning research requires exact reproducibility. ojas enforces bit-identical outputs across single-threaded CPU runs and across SIMD backends in the Exact tier, avoiding nondeterministic thread reduction tree races. (On Metal, the fixed-order GEMMs flush every subnormal value to zero, so bit-identity with CPU Exact holds only when no operand, product, partial sum or result is subnormal; tessl card ft-02eec315.)</p>
 <p><strong>Zero Silent Fallback Guarantee:</strong> When an accelerator backend is selected (Metal, wgpu, HIP), driver initialization failures produce immediate, explicit errors—<strong>never silently falling back to host CPU execution</strong>.</p>
 </aside>
 <hr>
 <h2 id="2-framework-decomposition">2. Framework Decomposition <a class="anchor" href="#2-framework-decomposition" aria-label="Link to this section">#</a></h2>
 <p>ojas separates concerns into decoupled layers with unidirectional dependencies:</p>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" aria-labelledby="diagram-3-caption"><figcaption id="diagram-3-caption">2. Framework Decomposition (diagram)</figcaption><pre class="mermaid" data-diagram-label="2. Framework Decomposition (diagram)">flowchart TD
     subgraph Layer5[&#34;5. Language Bindings &amp; Client Applications&#34;]
         GoPkg[&#34;Go API (github.com/bharathvbcr/ojas/go)&#34;]
         RustApps[&#34;Rust Client Applications&#34;]
@@ -320,7 +355,49 @@
     Layer4 --&gt; Layer3
     Layer3 --&gt; Layer2
     Layer2 --&gt; Layer1
-    Layer3 --&gt; Layer1</pre></figure>
+    Layer3 --&gt; Layer1</pre><details class="diagram-source"><summary>View diagram source</summary><pre><code>flowchart TD
+    subgraph Layer5[&#34;5. Language Bindings &amp; Client Applications&#34;]
+        GoPkg[&#34;Go API (github.com/bharathvbcr/ojas/go)&#34;]
+        RustApps[&#34;Rust Client Applications&#34;]
+        ForeignHost[&#34;C / C++ Embeddings&#34;]
+    end
+
+    subgraph Layer4[&#34;4. In-Process Runtime &amp; FFI Bridge&#34;]
+        Gusset[&#34;ojas-gusset-engine (Worker Pool &amp; Ticket Management)&#34;]
+        CAPI[&#34;ojas-capi (C-ABI Engine, Session Store, Panic Boundaries)&#34;]
+    end
+
+    subgraph Layer3[&#34;3. Models, Autograd &amp; High-Level Primitives&#34;]
+        Infer[&#34;ojas-infer (KV Cache, Greedy and Sampled Decode, Logit Guard; CpuGpt on the CPU, DeviceDecoder on any Backend)&#34;]
+        Model[&#34;ojas-model (nanolab GPT written once: spec, init, Graph block, Eval, Trainer, checkpoint dir)&#34;]
+        Qwen35[&#34;ojas-qwen35 (Qwen3.5 config, tensor names, optimizer groups, state format; macOS only; no step: TapeStepProvider in ojas-model)&#34;]
+        Autograd[&#34;ojas-autograd (Reverse-Mode Tape; uploads on GPU)&#34;]
+        Train[&#34;ojas-train (Training loop, schedules, recipes; re-exports the StepProvider contract from ojas-core)&#34;]
+        Cluster[&#34;ojas-cluster (e-means and Lloyd&#39;s k-means; CPU SIMD, Metal via tessl on macOS)&#34;]
+    end
+
+    subgraph Layer2[&#34;2. Hardware Compute Acceleration Backends&#34;]
+        CPU[&#34;ojas-cpu (CpuBackend: Exact packed GEMM, or Fast with Accelerate)&#34;]
+        SIMD[&#34;ojas-simd (NEON GEMM, AVX2, Accelerate cblas_sgemm, vDSP / vForce)&#34;]
+        Metal[&#34;ojas-metal (MetalBackend via tessl &amp; MSL, device-resident)&#34;]
+        WGPU[&#34;ojas-wgpu (WgpuBackend, device-resident WGSL)&#34;]
+        Kernels[&#34;ojas-kernels (Shared WGSL sources, workgroup geometry)&#34;]
+        HIP[&#34;ojas-hip (copy probe, feature hip; not a Backend)&#34;]
+    end
+
+    subgraph Layer1[&#34;1. Core Substrates &amp; Data Ingestion&#34;]
+        Core[&#34;ojas-core (Tensor host &amp; device, Layout, Budget, DType, Numerics, OjasError)&#34;]
+        Device[&#34;ojas-device (Device kinds, host probe, ResourcePolicy; no router)&#34;]
+        IO[&#34;ojas-io (Safetensors Reader/Writer, Checkpoint v1 Binary Codec)&lt;br/&gt;canonical for tessl too — see io-ownership.md&#34;]
+        Data[&#34;ojas-data (Dataset Binary Streaming, Deterministic Counter RNG)&#34;]
+        Oracle[&#34;ojas-oracle (IEEE-754 f64 Analytical Reference Data)&#34;]
+    end
+
+    Layer5 --&gt; Layer4
+    Layer4 --&gt; Layer3
+    Layer3 --&gt; Layer2
+    Layer2 --&gt; Layer1
+    Layer3 --&gt; Layer1</code></pre></details></figure>
 <p>Inside layer 3, <code>ojas-model</code> sits on <code>ojas-autograd</code>, <code>ojas-io</code> and <code>ojas-data</code>, and <code>ojas-infer</code> sits on <code>ojas-model</code>. <code>ojas-capi</code> depends on the model, inference, io, data, cpu, wgpu, metal and device crates. <code>ojas-qwen35</code> depends on <code>ojas-core</code> and <code>ojas-io</code>, plus tessl and <code>ojas-model</code> on macOS, and is empty off macOS.</p>
 <p><code>ojas-io</code> is the canonical safetensors, JSON, and NPY reader/writer for both repositories: tessl retired its duplicate <code>safetensors</code>, <code>json</code>, <code>npy</code>, and <code>plain</code> modules (-1,645 LOC), re-exports <code>ojas_io::{npy, safetensors}</code> directly in <code>tessl/src/lib.rs</code>, and parses model configs via <code>ojas_io::json</code>, while <code>ojas-qwen35</code> opens checkpoints through <code>ojas-io</code> directly. The ownership split and deduplication record are in <a href="io-ownership.html"><code>io-ownership.md</code></a>. The design is in <a href="framework-design.html"><code>framework-design.md</code></a>.</p>
 <hr>
@@ -328,7 +405,7 @@
 <h3 id="31-tensor-view-model">3.1 Tensor View Model <a class="anchor" href="#31-tensor-view-model" aria-label="Link to this section">#</a></h3>
 <p>A <code>Tensor</code> in <code>ojas-core</code> is an immutable or mutably borrowable view into typed host storage (<code>HostData</code>: <code>Vec&lt;f32&gt;</code> for <code>F32</code>, <code>Vec&lt;u32&gt;</code> for <code>U32</code>, <code>Vec&lt;u16&gt;</code> for <code>Bf16</code>/<code>F16</code>) or an accelerator backend&#39;s device buffer (<code>Arc&lt;dyn DeviceBuffer&gt;</code>). <code>Tensor::from_device</code> wraps a device buffer; <code>to_host</code> copies it back and is counted per budget tree by <code>Budget::device_readbacks</code>; <code>device_buffer_mut</code> requires sole ownership. Host accessors such as <code>to_f32_vec</code>, <code>f32_slice</code>, and <code>f32_slice_mut</code> refuse a device tensor rather than reading it back implicitly across the PCIe/memory bus.</p>
 <p>$$\text{Element Index}(\mathbf{i}) = \text{byte\_offset} + \sum_{k=0}^{\text{rank}-1} i_k \cdot \text{strides}[k] \cdot \text{dtype.size\_bytes}()$$</p>
-<figure class="diagram"><pre class="mermaid">flowchart LR
+<figure class="diagram" aria-labelledby="diagram-4-caption"><figcaption id="diagram-4-caption">3.1 Tensor View Model (diagram)</figcaption><pre class="mermaid" data-diagram-label="3.1 Tensor View Model (diagram)">flowchart LR
     subgraph PhysicalBuffer[&#34;Underlying Physical Memory (typed host Vec, or a device buffer)&#34;]
         Prefix[&#34;Leading Offset Padding\n[0 .. byte_offset)&#34;]
         Active[&#34;Active Tensor Slice\n[byte_offset .. byte_offset + active_bytes)&#34;]
@@ -346,13 +423,31 @@
     end
 
     View1 --&gt; Active
-    ViewB --&gt; Active</pre></figure>
+    ViewB --&gt; Active</pre><details class="diagram-source"><summary>View diagram source</summary><pre><code>flowchart LR
+    subgraph PhysicalBuffer[&#34;Underlying Physical Memory (typed host Vec, or a device buffer)&#34;]
+        Prefix[&#34;Leading Offset Padding\n[0 .. byte_offset)&#34;]
+        Active[&#34;Active Tensor Slice\n[byte_offset .. byte_offset + active_bytes)&#34;]
+        Suffix[&#34;Trailing Capacity\n[byte_offset + active_bytes .. capacity)&#34;]
+    end
+
+    subgraph View1[&#34;Tensor View A [B, T, D]&#34;]
+        OffA[&#34;byte_offset = 0&#34;]
+        ShapeA[&#34;shape = [1, 16, 64]&#34;]
+    end
+
+    subgraph ViewB[&#34;Tensor View B (Slices View A)&#34;]
+        OffB[&#34;byte_offset = 2048&#34;]
+        ShapeB[&#34;shape = [1, 8, 64]&#34;]
+    end
+
+    View1 --&gt; Active
+    ViewB --&gt; Active</code></pre></details></figure>
 <aside class="alert alert-note"><p class="alert-title">Note</p><p><code>Tensor::narrow(dim, start, len)</code> creates a new zero-copy view by calculating the new <code>byte_offset</code> and updating dimensions. It never copies underlying buffer elements or causes memory fragmentation.</p>
 </aside>
 <hr>
 <h3 id="32-memory-budgeting-state-machine">3.2 Memory Budgeting State Machine <a class="anchor" href="#32-memory-budgeting-state-machine" aria-label="Link to this section">#</a></h3>
 <p>All tensor allocations in <code>ojas</code> must request permits from a <code>Budget</code>. Memory cannot be silently resized, overcommitted, or swapped:</p>
-<figure class="diagram"><pre class="mermaid">stateDiagram-v2
+<figure class="diagram" aria-labelledby="diagram-5-caption"><figcaption id="diagram-5-caption">3.2 Memory Budgeting State Machine (diagram)</figcaption><pre class="mermaid" data-diagram-label="3.2 Memory Budgeting State Machine (diagram)">stateDiagram-v2
     [*] --&gt; Initialized: Budget#58;#58;new(max_bytes)
     
     Initialized --&gt; Active: try_reserve(req) [req &lt;= remaining]
@@ -362,7 +457,17 @@
     Initialized --&gt; Rejected: try_reserve(req) [req &gt; remaining]
     Active --&gt; Rejected: try_reserve(req) [req &gt; remaining]
     
-    Rejected --&gt; [*]: Returns Err(OjasError#58;#58;CapacityExceeded)</pre></figure>
+    Rejected --&gt; [*]: Returns Err(OjasError#58;#58;CapacityExceeded)</pre><details class="diagram-source"><summary>View diagram source</summary><pre><code>stateDiagram-v2
+    [*] --&gt; Initialized: Budget#58;#58;new(max_bytes)
+    
+    Initialized --&gt; Active: try_reserve(req) [req &lt;= remaining]
+    Active --&gt; Active: try_reserve(req) [req &lt;= remaining]
+    Active --&gt; Initialized: drop(Reservation) [frees bytes]
+    
+    Initialized --&gt; Rejected: try_reserve(req) [req &gt; remaining]
+    Active --&gt; Rejected: try_reserve(req) [req &gt; remaining]
+    
+    Rejected --&gt; [*]: Returns Err(OjasError#58;#58;CapacityExceeded)</code></pre></details></figure>
 <aside class="alert alert-important"><p class="alert-title">Important</p><p>If an allocation exceeds remaining budget limits, <code>try_reserve()</code> returns <code>Err(OjasError::CapacityExceeded)</code> immediately. The engine <strong>refuses to silently swap to disk or resize limits</strong>. <code>check_room(bytes)</code> allows checking capacity ahead of multi-step execution without reserving, and <code>peak_bytes()</code> / <code>reset_peak()</code> enable exact phase-by-phase peak memory measurement. Device readbacks are strictly scoped and audited per budget tree via <code>Budget::device_readbacks()</code>. On Apple Silicon Metal, <code>MetalBackend::set_mem_cap</code> and <code>mem_cap</code> allow enforcing hard device memory ceilings. Infallible system allocators (<code>vec!</code>, <code>format!</code>, <code>thread::spawn</code>) operate outside this software budget and can still abort if physical host memory is exhausted.</p>
 </aside>
 <hr>
@@ -396,7 +501,7 @@
 <li><strong>Hardware Device Testing:</strong> On macOS Metal, <code>tests/metal_tape.rs</code> runs real GPU device-resident seeded backward adjoint sweeps with zero unbudgeted readbacks.
 </li>
 </ul>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" aria-labelledby="diagram-6-caption"><figcaption id="diagram-6-caption">4. Dynamic Reverse-Mode Autograd Tape (diagram)</figcaption><pre class="mermaid" data-diagram-label="4. Dynamic Reverse-Mode Autograd Tape (diagram)">flowchart TD
     subgraph GraphBuilding[&#34;Dynamic Graph Construction (Forward Pass)&#34;]
         X[&#34;Input Var x&#34;] --&gt; L1[&#34;Linear Node&#34;]
         W1[&#34;Weight Var W1&#34;] --&gt; L1
@@ -416,7 +521,27 @@
         AdjL1 --&gt; GradX[&#34;Accumulate dx&#34;]
     end
 
-    GraphBuilding ==&gt; BackwardSweep</pre></figure>
+    GraphBuilding ==&gt; BackwardSweep</pre><details class="diagram-source"><summary>View diagram source</summary><pre><code>flowchart TD
+    subgraph GraphBuilding[&#34;Dynamic Graph Construction (Forward Pass)&#34;]
+        X[&#34;Input Var x&#34;] --&gt; L1[&#34;Linear Node&#34;]
+        W1[&#34;Weight Var W1&#34;] --&gt; L1
+        L1 --&gt; A1[&#34;Activation Node (SiLU / GELU / ReLU)&#34;]
+        A1 --&gt; L2[&#34;Linear Node&#34;]
+        W2[&#34;Weight Var W2&#34;] --&gt; L2
+        L2 --&gt; LossNode[&#34;Loss Node (Cross-Entropy / MSE)&#34;]
+    end
+
+    subgraph BackwardSweep[&#34;Reverse Adjoint Sweep (Backward Pass)&#34;]
+        Seed[&#34;Seed: dLoss = 1.0&#34;] --&gt; AdjLoss[&#34;Adjoint: Cross-Entropy Backward&#34;]
+        AdjLoss --&gt; AdjL2[&#34;Adjoint: Linear Backward&#34;]
+        AdjL2 --&gt; GradW2[&#34;Accumulate dW2&#34;]
+        AdjL2 --&gt; AdjA1[&#34;Adjoint: Activation Backward&#34;]
+        AdjA1 --&gt; AdjL1[&#34;Adjoint: Linear Backward&#34;]
+        AdjL1 --&gt; GradW1[&#34;Accumulate dW1&#34;]
+        AdjL1 --&gt; GradX[&#34;Accumulate dx&#34;]
+    end
+
+    GraphBuilding ==&gt; BackwardSweep</code></pre></details></figure>
 <h3 id="41-numerical-verification-oracle-central-diff">4.1 Numerical Verification Oracle (<code>central_diff</code>) <a class="anchor" href="#41-numerical-verification-oracle-central-diff" aria-label="Link to this section">#</a></h3>
 <p>Every gradient calculation is mathematically tested against an offline <code>f64</code> numerical oracle using central finite differences:</p>
 <p>$$\frac{\partial f}{\partial x_i} \approx \frac{f(\mathbf{x} + h \mathbf{e}_i) - f(\mathbf{x} - h \mathbf{e}_i)}{2h}$$</p>
@@ -424,7 +549,7 @@
 <hr>
 <h2 id="5-in-process-multi-language-bridge-gusset--ojas-capi">5. In-Process Multi-Language Bridge (<code>gusset</code> + <code>ojas-capi</code>) <a class="anchor" href="#5-in-process-multi-language-bridge-gusset--ojas-capi" aria-label="Link to this section">#</a></h2>
 <p>Rather than relying on Python runtimes with global interpreter locks (GIL), <code>ojas</code> supports seamless in-process foreign language integration (e.g. Go, C):</p>
-<figure class="diagram"><pre class="mermaid">sequenceDiagram
+<figure class="diagram" aria-labelledby="diagram-7-caption"><figcaption id="diagram-7-caption">5. In-Process Multi-Language Bridge (gusset + ojas-capi) (diagram)</figcaption><pre class="mermaid" data-diagram-label="5. In-Process Multi-Language Bridge (gusset + ojas-capi) (diagram)">sequenceDiagram
     autonumber
     participant App as Host Application (Go / C)
     participant CGO as CGO Wrapper (go/ffi.go)
@@ -447,14 +572,37 @@
         Gusset-&gt;&gt;Gusset: catch_unwind on the worker, poison the handle
         Gusset--&gt;&gt;CGO: gusset.ErrPanic
         CGO--&gt;&gt;App: error (later calls: gusset.ErrPoisoned until Close)
-    end</pre></figure>
+    end</pre><details class="diagram-source"><summary>View diagram source</summary><pre><code>sequenceDiagram
+    autonumber
+    participant App as Host Application (Go / C)
+    participant CGO as CGO Wrapper (go/ffi.go)
+    participant Gusset as Worker Pool (libgusset.a)
+    participant CAPI as Dispatcher (ojas-capi)
+    participant Engine as Session Backend (CpuBackend / MetalBackend / WgpuBackend)
+
+    App-&gt;&gt;CGO: ojas.TrainStep(ctx, id)
+    CGO-&gt;&gt;Gusset: Submit job to worker thread
+    Gusset-&gt;&gt;CAPI: dispatch(OP_TRAIN_STEP)
+    
+    Note over CAPI: catch_unwind catches a panic, not an abort
+    alt Successful Execution
+        CAPI-&gt;&gt;Engine: Trainer step: forward, fused CE, backward, Muon + AdamW
+        Engine--&gt;&gt;CAPI: StepResult{Loss, GradNorm, MatrixLR, AdamLR, Step, Tokens}
+        CAPI--&gt;&gt;Gusset: Serialized f32 Result Buffer
+        Gusset--&gt;&gt;CGO: Return Buffer
+        CGO--&gt;&gt;App: StepResult, nil
+    else Rust Panic Triggered
+        Gusset-&gt;&gt;Gusset: catch_unwind on the worker, poison the handle
+        Gusset--&gt;&gt;CGO: gusset.ErrPanic
+        CGO--&gt;&gt;App: error (later calls: gusset.ErrPoisoned until Close)
+    end</code></pre></details></figure>
 <p>The Go surface is <code>LoadModel</code> or <code>NewModel</code> (<code>DeviceCPU</code>, <code>DeviceCPUParallel</code>, <code>DeviceCPUAuto</code>, <code>DeviceMetal</code>, <code>DeviceWgpu</code>), <code>OpenTrainer</code>, <code>TrainStep</code>, <code>SaveCheckpoint</code> and <code>Resume</code>, <code>LoadTokenizer</code>, <code>Tokenize</code>, <code>Detokenize</code>, <code>DetokenizeLossy</code>, <code>TokenID</code>, <code>GenerateIDs</code>, <code>SystemProfile</code>, <code>SetMemoryCeiling</code>, <code>Free</code> and <code>Close</code>. The opcodes are in <code>ojas-capi/src/engine.rs</code>; the old stub step opcode (2) is retired. Every model&#39;s byte budget is a child of one process-wide ceiling (default 1 GiB, or machine hard limit <code>hard_memory_limit</code> if smaller), which <code>SetMemoryCeiling</code> raises up to physical/cgroup limits and which cannot change while a model is open. Failures cross the boundary as typed kinds (<code>ErrCapacity</code>, <code>ErrNonFinite</code>, <code>ErrDeviceLost</code>, <code>ErrBusy</code>, <code>ErrPoisoned</code>, <code>ErrPressure</code>), listed in <a href="https://github.com/bharathvbcr/ojas/blob/main/go/README.md" rel="noopener"><code>go/README.md</code></a>.</p>
 <aside class="alert alert-caution"><p class="alert-title">Caution</p><p>A panic on a gusset worker is caught by <code>catch_unwind</code> and poisons the entire gusset handle: subsequent calls return <code>gusset.ErrPoisoned</code> until the handle is closed. If the panic occurred while holding the session table lock, the next lock acquisition <strong>drops every session in the table</strong> (<code>ojas-capi/src/session.rs</code>) to prevent corruption. Note that <code>catch_unwind</code> cannot intercept OS process aborts or stack overflows.</p>
 </aside>
 <hr>
 <h2 id="6-flagship-reference-architecture-nanolab-default-gpt">6. Flagship Reference Architecture: nanolab Default GPT <a class="anchor" href="#6-flagship-reference-architecture-nanolab-default-gpt" aria-label="Link to this section">#</a></h2>
 <p>To validate full-stack training, <code>ojas</code> targets the 124M nanolab default GPT (12 layers, width 768, 12 heads of 64, SwiGLU 2048, vocabulary 50304, tied embedding) as its v1 vertical slice. <code>ojas-model</code> writes the model once. The <code>Graph</code> trait has one method per op, and two executors implement it: <code>ojas_autograd::Tape</code> records for training and <code>Eval</code> runs eagerly for decoding, so training and decoding share one block. Parameter names are nanolab <code>state_dict</code> keys, init is order-independent (one counter RNG per name), and <code>Trainer</code> saves and resumes a checkpoint directory. CI exercises <code>ModelSpec::tiny</code> and a 40 KB fixture; no full 124M run is recorded in <a href="status.html"><code>status.md</code></a>. The block:</p>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" aria-labelledby="diagram-8-caption"><figcaption id="diagram-8-caption">6. Flagship Reference Architecture: nanolab Default GPT (diagram)</figcaption><pre class="mermaid" data-diagram-label="6. Flagship Reference Architecture: nanolab Default GPT (diagram)">flowchart TD
     subgraph TransformerBlock[&#34;Transformer Block with Gated Attention &amp; Value Residual&#34;]
         In[&#34;Input x [B, T, D]&#34;] --&gt; PreNorm[&#34;RMSNorm (eps=1e-6)&#34;]
         
@@ -477,9 +625,32 @@
         PostNorm --&gt; SwiGLU[&#34;SwiGLU MLP: (silu(x W_gate) * (x W_up)) W_down&#34;]
         SwiGLU --&gt; ResAdd2[&#34;Residual Add (+)&#34;]
         ResAdd1 --&gt; ResAdd2
-    end</pre></figure>
+    end</pre><details class="diagram-source"><summary>View diagram source</summary><pre><code>flowchart TD
+    subgraph TransformerBlock[&#34;Transformer Block with Gated Attention &amp; Value Residual&#34;]
+        In[&#34;Input x [B, T, D]&#34;] --&gt; PreNorm[&#34;RMSNorm (eps=1e-6)&#34;]
+        
+        PreNorm --&gt; QKV[&#34;Q, K, V Projections&#34;]
+        QKV --&gt; QKN[&#34;RMS QK-Norm (Q and K)&#34;]
+        QKN --&gt; RoPE[&#34;Half-Split RoPE (Q and K)&#34;]
+        RoPE --&gt; SDPA[&#34;Causal Scaled Dot-Product Attention (scale=1/8)&#34;]
+        QKV --&gt; VR[&#34;Value Residual Blend on V: (1 - s) v + s v0, s = sigmoid(vr_lambda)&#34;]
+        VR --&gt; SDPA
+        
+        PreNorm --&gt; Gate[&#34;Linear Gate + Bias: sigmoid(x W_g + b_g)&#34;]
+        SDPA --&gt; GatedAttn[&#34;Per-Head Gated Attn = SDPA * Gate&#34;]
+        Gate --&gt; GatedAttn
+        
+        GatedAttn --&gt; OutProj[&#34;Linear Output Projection&#34;]
+        OutProj --&gt; ResAdd1[&#34;Residual Add (+)&#34;]
+        In --&gt; ResAdd1
+        
+        ResAdd1 --&gt; PostNorm[&#34;RMSNorm (eps=1e-6)&#34;]
+        PostNorm --&gt; SwiGLU[&#34;SwiGLU MLP: (silu(x W_gate) * (x W_up)) W_down&#34;]
+        SwiGLU --&gt; ResAdd2[&#34;Residual Add (+)&#34;]
+        ResAdd1 --&gt; ResAdd2
+    end</code></pre></details></figure>
 <h3 id="dual-optimizer-topology">Dual Optimizer Topology <a class="anchor" href="#dual-optimizer-topology" aria-label="Link to this section">#</a></h3>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" aria-labelledby="diagram-9-caption"><figcaption id="diagram-9-caption">Dual Optimizer Topology (diagram)</figcaption><pre class="mermaid" data-diagram-label="Dual Optimizer Topology (diagram)">flowchart TD
     subgraph ModelWeights[&#34;Model Parameters&#34;]
         HiddenMat[&#34;Hidden 2D Weight Matrices (Rank &gt;= 2)\n- Q, K, V Projections\n- Attention Out Projection\n- SwiGLU Gate, Up, Down Projections\n- Attention Gate Weight&#34;]
         OneD[&#34;1D Parameters &amp; Embeddings\n- Token / LM Head Embedding\n- RMSNorm Scale Weights\n- Attention Gate Biases\n- Value Residual Lambdas (vr_lambda)&#34;]
@@ -491,7 +662,19 @@
     end
 
     HiddenMat --&gt; Muon
-    OneD --&gt; AdamW</pre></figure>
+    OneD --&gt; AdamW</pre><details class="diagram-source"><summary>View diagram source</summary><pre><code>flowchart TD
+    subgraph ModelWeights[&#34;Model Parameters&#34;]
+        HiddenMat[&#34;Hidden 2D Weight Matrices (Rank &gt;= 2)\n- Q, K, V Projections\n- Attention Out Projection\n- SwiGLU Gate, Up, Down Projections\n- Attention Gate Weight&#34;]
+        OneD[&#34;1D Parameters &amp; Embeddings\n- Token / LM Head Embedding\n- RMSNorm Scale Weights\n- Attention Gate Biases\n- Value Residual Lambdas (vr_lambda)&#34;]
+    end
+
+    subgraph Optimizers[&#34;Dual Optimizers&#34;]
+        Muon[&#34;Muon NS5 Optimizer\n- LR = 0.025, Momentum = 0.99, Nesterov = True\n- 5th-order Newton-Schulz iterate (f32 by default, bf16 with Ns5Precision::Bf16)\n- Zeropower orthogonalization&#34;]
+        AdamW[&#34;AdamW Optimizer\n- PyTorch single-tensor order (decay first)\n- eps = 1e-8 outside sqrt\n- Weight decay = 0.0 on Muon hybrid&#34;]
+    end
+
+    HiddenMat --&gt; Muon
+    OneD --&gt; AdamW</code></pre></details></figure>
 <ul>
 <li><strong>Matrices ($\text{rank} \ge 2$):</strong> Optimized via <strong>Muon NS5</strong> (Nesterov momentum, quintic Newton-Schulz iterate in <code>f32</code> by default in ojas, or <code>bf16</code> with <code>Ns5Precision::Bf16</code>, on CPU, Metal and wgpu; nanolab baseline runs <code>bf16</code>).
 </li>

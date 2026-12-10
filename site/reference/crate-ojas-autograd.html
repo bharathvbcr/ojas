@@ -152,7 +152,7 @@
 <p>It supports reverse-mode differentiation across CPU and GPU backends (<code>MetalBackend</code>, <code>WgpuBackend</code>) with device-resident gradient evaluation.</p>
 <hr>
 <h2 id="tape-graph--reverse-mode-adjoint-execution">Tape Graph &amp; Reverse-Mode Adjoint Execution <a class="anchor" href="#tape-graph--reverse-mode-adjoint-execution" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" aria-labelledby="diagram-1-caption"><figcaption id="diagram-1-caption">Tape Graph &amp; Reverse-Mode Adjoint Execution (diagram)</figcaption><pre class="mermaid" data-diagram-label="Tape Graph &amp; Reverse-Mode Adjoint Execution (diagram)">flowchart TD
     subgraph TapeForward[&#34;Forward Tape Construction (Graph Recording)&#34;]
         X[&#34;Var x (Leaf)&#34;] --&gt; Op1[&#34;Tape::linear(x, W)&#34;]
         W[&#34;Var W (Leaf)&#34;] --&gt; Op1
@@ -168,15 +168,35 @@
         AdjLin --&gt; GradX[&#34;Accumulate dx in Tape Store&#34;]
     end
 
-    TapeForward ==&gt; TapeBackward</pre></figure>
+    TapeForward ==&gt; TapeBackward</pre><details class="diagram-source"><summary>View diagram source</summary><pre><code>flowchart TD
+    subgraph TapeForward[&#34;Forward Tape Construction (Graph Recording)&#34;]
+        X[&#34;Var x (Leaf)&#34;] --&gt; Op1[&#34;Tape::linear(x, W)&#34;]
+        W[&#34;Var W (Leaf)&#34;] --&gt; Op1
+        Op1 --&gt; H[&#34;Var h (Hidden)&#34;]
+        H --&gt; Op2[&#34;Tape::rms_norm(h, weight)&#34;]
+        Op2 --&gt; Loss[&#34;Var Loss (Root)&#34;]
+    end
+
+    subgraph TapeBackward[&#34;Reverse Adjoint Sweep (Backward Pass)&#34;]
+        Seed[&#34;Seed: dLoss = 1.0 (Uploaded to Device)&#34;] --&gt; AdjNorm[&#34;Adjoint: RMSNorm Backward&#34;]
+        AdjNorm --&gt; AdjLin[&#34;Adjoint: Linear Backward&#34;]
+        AdjLin --&gt; GradW[&#34;Accumulate dW in Tape Store&#34;]
+        AdjLin --&gt; GradX[&#34;Accumulate dx in Tape Store&#34;]
+    end
+
+    TapeForward ==&gt; TapeBackward</code></pre></details></figure>
 <hr>
 <h2 id="multi-backend-tape-execution--device-residency">Multi-Backend Tape Execution &amp; Device Residency <a class="anchor" href="#multi-backend-tape-execution--device-residency" aria-label="Link to this section">#</a></h2>
 <p>The autograd tape automatically adjusts its execution strategy depending on the underlying backend:</p>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" aria-labelledby="diagram-2-caption"><figcaption id="diagram-2-caption">Multi-Backend Tape Execution &amp; Device Residency (diagram)</figcaption><pre class="mermaid" data-diagram-label="Multi-Backend Tape Execution &amp; Device Residency (diagram)">flowchart TD
     BackendCheck{&#34;Session Backend&#34;}
 
     BackendCheck --&gt;|CpuBackend| CPUFlow[&#34;Host Execution\n- Tensors remain in host memory\n- Cross-entropy seed scaled on host&#34;]
-    BackendCheck --&gt;|MetalBackend / WgpuBackend| GPUFlow[&#34;Device-Resident Execution\n- Leaf inputs uploaded once\n- Reshape is a zero-copy Tensor::view\n- Backward seed uploaded\n- Non-root CE scaled on device via rank-1 linears\n- Zero intermediate readbacks (Loss download is only transfer)&#34;]</pre></figure>
+    BackendCheck --&gt;|MetalBackend / WgpuBackend| GPUFlow[&#34;Device-Resident Execution\n- Leaf inputs uploaded once\n- Reshape is a zero-copy Tensor::view\n- Backward seed uploaded\n- Non-root CE scaled on device via rank-1 linears\n- Zero intermediate readbacks (Loss download is only transfer)&#34;]</pre><details class="diagram-source"><summary>View diagram source</summary><pre><code>flowchart TD
+    BackendCheck{&#34;Session Backend&#34;}
+
+    BackendCheck --&gt;|CpuBackend| CPUFlow[&#34;Host Execution\n- Tensors remain in host memory\n- Cross-entropy seed scaled on host&#34;]
+    BackendCheck --&gt;|MetalBackend / WgpuBackend| GPUFlow[&#34;Device-Resident Execution\n- Leaf inputs uploaded once\n- Reshape is a zero-copy Tensor::view\n- Backward seed uploaded\n- Non-root CE scaled on device via rank-1 linears\n- Zero intermediate readbacks (Loss download is only transfer)&#34;]</code></pre></details></figure>
 <aside class="alert alert-note"><p class="alert-title">Note</p><p>In <code>wgpu_tape</code>, <code>device_tape</code>, and <code>metal_tape</code> test suites, intermediate backward activations stay entirely in GPU memory. The loss download is the single audited readback from the device. On macOS, <code>metal_tape.rs</code> executes the seeded-backward G6 test suite on real Apple Silicon hardware.</p>
 </aside>
 <hr>
@@ -211,7 +231,7 @@
 <h2 id="numerical-gradcheck-oracle-central-diff">Numerical Gradcheck Oracle (<code>central_diff</code>) <a class="anchor" href="#numerical-gradcheck-oracle-central-diff" aria-label="Link to this section">#</a></h2>
 <p>Every analytical gradient kernel is mathematically validated against an offline double-precision (<code>f64</code>) numerical oracle using central finite differences:</p>
 <p>$$\frac{\partial f}{\partial x_i} \approx \frac{f(\mathbf{x} + h \mathbf{e}_i) - f(\mathbf{x} - h \mathbf{e}_i)}{2h}$$</p>
-<figure class="diagram"><pre class="mermaid">flowchart LR
+<figure class="diagram" aria-labelledby="diagram-3-caption"><figcaption id="diagram-3-caption">Numerical Gradcheck Oracle (central_diff) (diagram)</figcaption><pre class="mermaid" data-diagram-label="Numerical Gradcheck Oracle (central_diff) (diagram)">flowchart LR
     subgraph Analytical[&#34;Analytic Kernel Gradient&#34;]
         Grad[&#34;f32 Backward Pass Result&#34;]
     end
@@ -233,7 +253,29 @@
     Grad --&gt; Check
     Slope --&gt; Check
     Check --&gt;|Pass| Pass
-    Check --&gt;|Fail or NaN| Fail</pre></figure>
+    Check --&gt;|Fail or NaN| Fail</pre><details class="diagram-source"><summary>View diagram source</summary><pre><code>flowchart LR
+    subgraph Analytical[&#34;Analytic Kernel Gradient&#34;]
+        Grad[&#34;f32 Backward Pass Result&#34;]
+    end
+
+    subgraph Numerical[&#34;Oracle Finite Difference (f64)&#34;]
+        PerturbPlus[&#34;f(x + h e_i) [f64]&#34;]
+        PerturbMinus[&#34;f(x - h e_i) [f64]&#34;]
+        Slope[&#34;[f(x+h) - f(x-h)] / (2h)\nStep h chosen by the caller (f64)&#34;]
+        PerturbPlus --&gt; Slope
+        PerturbMinus --&gt; Slope
+    end
+
+    subgraph Verifier[&#34;gradients_match()&#34;]
+        Check{&#34;Coordinate Match?\ncaller-supplied atol, rtol&#34;}
+        Pass[&#34;Verified Analytic Gradient&#34;]
+        Fail[&#34;Fail Fast with Coordinate Diagnostic&#34;]
+    end
+
+    Grad --&gt; Check
+    Slope --&gt; Check
+    Check --&gt;|Pass| Pass
+    Check --&gt;|Fail or NaN| Fail</code></pre></details></figure>
 <hr>
 <h2 id="safety-invariants--defect-defenses">Safety Invariants &amp; Defect Defenses <a class="anchor" href="#safety-invariants--defect-defenses" aria-label="Link to this section">#</a></h2>
 <aside class="alert alert-important"><p class="alert-title">Important</p><ol>

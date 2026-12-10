@@ -61,10 +61,18 @@
 .prose-ojas .code-lang ~ pre { padding-top: 1.6rem; }
 .prose-ojas .copy { position: absolute; top: .4rem; right: .5rem; font: 500 .65rem "Fira Code", monospace; padding: .15rem .5rem; border-radius: .4rem; background: rgba(255,255,255,.08); color: #94a3b8; }
 .prose-ojas .copy:hover { color: #fff; background: rgba(255,255,255,.15); }
-.prose-ojas figure.diagram { margin: 1.25rem 0; border: 1px solid rgba(255,255,255,.1); border-radius: .75rem; background: #0d0d11; overflow-x: auto; }
-.prose-ojas figure.diagram pre { margin: 0; padding: 1rem; font: 400 .75rem/1.6 "Fira Code", monospace; color: #94a3b8; white-space: pre; }
+.prose-ojas figure.diagram { margin: 1.25rem 0; border: 1px solid rgba(255,255,255,.1); border-radius: .75rem; background: #0d0d11; overflow: hidden; }
+.prose-ojas figure.diagram figcaption { padding: .55rem 1rem; border-bottom: 1px solid rgba(255,255,255,.08); background: rgba(255,255,255,.02); font-size: .8rem; font-weight: 600; line-height: 1.4; color: #cbd5e1; }
+.prose-ojas figure.diagram pre.mermaid { margin: 0; padding: 1rem; overflow-x: auto; font: 400 .75rem/1.6 "Fira Code", monospace; color: #94a3b8; white-space: pre; }
 .prose-ojas figure.diagram pre.mermaid[data-processed] { text-align: center; color: inherit; }
 .prose-ojas figure.diagram svg { max-width: none; height: auto; margin: 0 auto; }
+.prose-ojas figure.diagram details.diagram-source { border-top: 1px solid rgba(255,255,255,.08); background: rgba(255,255,255,.02); }
+.prose-ojas figure.diagram details.diagram-source summary { display: flex; align-items: center; gap: .45rem; cursor: pointer; padding: .5rem 1rem; font: 500 .75rem/1.4 "Fira Code", ui-monospace, monospace; color: #cbd5e1; user-select: none; }
+.prose-ojas figure.diagram details.diagram-source summary::before { content: "\25B8"; font-size: .7rem; color: #fda4af; transition: transform .15s; }
+.prose-ojas figure.diagram details.diagram-source[open] > summary::before { transform: rotate(90deg); }
+.prose-ojas figure.diagram details.diagram-source summary:hover { color: #fff; background: rgba(255,255,255,.04); }
+.prose-ojas figure.diagram details.diagram-source summary:focus-visible { outline: 2px solid #fda4af; outline-offset: -2px; color: #fff; }
+.prose-ojas figure.diagram details.diagram-source pre { margin: 0; padding: .85rem 1rem; border-top: 1px solid rgba(255,255,255,.06); background: #08080a; overflow-x: auto; }
 .prose-ojas .table-wrap { overflow-x: auto; margin: 1rem 0; border: 1px solid rgba(255,255,255,.1); border-radius: .75rem; }
 .prose-ojas table { width: 100%; border-collapse: collapse; font-size: .82rem; }
 .prose-ojas th { text-align: left; font-weight: 600; color: #fff; background: rgba(255,255,255,.04); white-space: nowrap; }

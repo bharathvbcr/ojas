@@ -301,7 +301,7 @@
 </aside>
 <hr>
 <h2 id="component-implementation-status">Component Implementation Status <a class="anchor" href="#component-implementation-status" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">flowchart LR
+<figure class="diagram" aria-labelledby="diagram-1-caption"><figcaption id="diagram-1-caption">Component Implementation Status (diagram)</figcaption><pre class="mermaid" data-diagram-label="Component Implementation Status (diagram)">flowchart LR
     subgraph Backends[&#34;Hardware Compute Backends&#34;]
         direction TB
         b1[&#34;ojas-cpu CpuBackend (Exact, or Fast with Accelerate)&#34;]
@@ -325,17 +325,48 @@
         p3[&#34;ojas-device (kinds, system profile, ResourcePlan, bandwidth)&#34;]
     end
 
-    Host --&gt; Backends</pre></figure>
+    Host --&gt; Backends</pre><details class="diagram-source"><summary>View diagram source</summary><pre><code>flowchart LR
+    subgraph Backends[&#34;Hardware Compute Backends&#34;]
+        direction TB
+        b1[&#34;ojas-cpu CpuBackend (Exact, or Fast with Accelerate)&#34;]
+        b2[&#34;ojas-metal MetalBackend (118 of 120 Backend methods on 2026-11-30, device-resident, Fast f32 + opt-in bf16 accumulation)&#34;]
+        b3[&#34;ojas-wgpu WgpuBackend (device-resident WGSL, Fast)&#34;]
+    end
+
+    subgraph Host[&#34;Host-Side Subsystems&#34;]
+        direction TB
+        h1[&#34;ojas-core (Tensor host &amp; device, Budget, Numerics)&#34;]
+        h2[&#34;ojas-autograd Tape (Reverse-mode AD, device tape)&#34;]
+        h3[&#34;ojas-infer (KV cache, greedy decode; CpuGpt on the CPU, DeviceDecoder on any Backend)&#34;]
+        h4[&#34;ojas-capi + go/ (In-process Go &amp; C-ABI bridge)&#34;]
+        h5[&#34;ojas-io, ojas-data, ojas-oracle&#34;]
+        h6[&#34;ojas-model, ojas-train (StepProvider contract lives in ojas-core), ojas-qwen35 (config, names, groups, state; no step), ojas-cluster&#34;]
+    end
+
+    subgraph Probes[&#34;HIP and Device Probes&#34;]
+        direction TB
+        p2[&#34;ojas-hip (copy probe, feature hip)&#34;]
+        p3[&#34;ojas-device (kinds, system profile, ResourcePlan, bandwidth)&#34;]
+    end
+
+    Host --&gt; Backends</code></pre></details></figure>
 <hr>
 <h2 id="defect-countermeasures--hardening-invariants">Defect Countermeasures &amp; Hardening Invariants <a class="anchor" href="#defect-countermeasures--hardening-invariants" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" aria-labelledby="diagram-2-caption"><figcaption id="diagram-2-caption">Defect Countermeasures &amp; Hardening Invariants (diagram)</figcaption><pre class="mermaid" data-diagram-label="Defect Countermeasures &amp; Hardening Invariants (diagram)">flowchart TD
     subgraph InvariantChecks[&#34;Defensive Hardening Guarantees&#34;]
         C2[&#34;AdamW step counter overflow: next_step checked_add refuses u64::MAX&#34;]
         C3[&#34;All-ignored cross-entropy: Zero valid targets returns Err(NonFinite)&#34;]
         C4[&#34;AdamW non-finite store: Aborts before touching moment buffers&#34;]
         C5[&#34;Head dim limit: Metal causal forward &gt; 512; Metal backward, cached and general kernels and wgpu &gt; 256 produce UnsupportedHeadDim&#34;]
         C6[&#34;Safetensors parser: Capped 100MB header, max depth 64, no overlaps&#34;]
-    end</pre></figure>
+    end</pre><details class="diagram-source"><summary>View diagram source</summary><pre><code>flowchart TD
+    subgraph InvariantChecks[&#34;Defensive Hardening Guarantees&#34;]
+        C2[&#34;AdamW step counter overflow: next_step checked_add refuses u64::MAX&#34;]
+        C3[&#34;All-ignored cross-entropy: Zero valid targets returns Err(NonFinite)&#34;]
+        C4[&#34;AdamW non-finite store: Aborts before touching moment buffers&#34;]
+        C5[&#34;Head dim limit: Metal causal forward &gt; 512; Metal backward, cached and general kernels and wgpu &gt; 256 produce UnsupportedHeadDim&#34;]
+        C6[&#34;Safetensors parser: Capped 100MB header, max depth 64, no overlaps&#34;]
+    end</code></pre></details></figure>
 <ul>
 <li><strong>AdamW step counter overflow (verified):</strong> <code>next_step</code> uses <code>checked_add</code> and refuses <code>u64::MAX</code>; verified by <code>step_counter_refuses_wrap</code> (<code>ojas-core/src/backend.rs</code>).
 </li>

@@ -153,7 +153,7 @@
 </aside>
 <hr>
 <h2 id="architecture--simd-dispatch">Architecture &amp; SIMD Dispatch <a class="anchor" href="#architecture--simd-dispatch" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" aria-labelledby="diagram-1-caption"><figcaption id="diagram-1-caption">Architecture &amp; SIMD Dispatch (diagram)</figcaption><pre class="mermaid" data-diagram-label="Architecture &amp; SIMD Dispatch (diagram)">flowchart TD
     subgraph Caller[&#34;ojas-cpu / High-Level Kernels&#34;]
         Req[&#34;Matrix Multiplication Request\nC[m, n] = A[m, k] @ B[k, n]&#34;]
     end
@@ -187,12 +187,46 @@
     AppleBLAS --&gt; C
     NEON --&gt; C
     AVX2 --&gt; C
-    Portable --&gt; C</pre></figure>
+    Portable --&gt; C</pre><details class="diagram-source"><summary>View diagram source</summary><pre><code>flowchart TD
+    subgraph Caller[&#34;ojas-cpu / High-Level Kernels&#34;]
+        Req[&#34;Matrix Multiplication Request\nC[m, n] = A[m, k] @ B[k, n]&#34;]
+    end
+
+    subgraph Dispatcher[&#34;ojas-simd::sgemm_tile / sgemm_tile_with&#34;]
+        Check{&#34;Backend::detect()&#34;}
+    end
+
+    subgraph AccelerateCall[&#34;ojas-cpu call site (macOS, accelerate feature)&#34;]
+        Accelerate{&#34;Fast product &gt;= FAST_WHOLE_CALL_MACS\n(2^13 MAdds on macOS, ojas-cpu/src/gemm.rs:134)&#34;}
+    end
+
+    subgraph ComputeEngines[&#34;SIMD Compute Kernels&#34;]
+        NEON[&#34;ARM64 NEON Kernel\n(arch::neon)&#34;]
+        AVX2[&#34;x86_64 AVX2 + FMA Kernel\n(arch::avx2)&#34;]
+        Portable[&#34;Portable Fallback\n(f32::mul_add chains)&#34;]
+        AppleBLAS[&#34;Apple Accelerate BLAS\n(cblas_sgemm, about 1.5–1.9 TFLOP/s recorded)&#34;]
+    end
+
+    subgraph Output[&#34;Output Tensor&#34;]
+        C[&#34;Destination Matrix C[m, n]&#34;]
+    end
+
+    Req --&gt; Accelerate
+    Accelerate --&gt;|Large GEMM: sgemm_accelerate| AppleBLAS
+    Accelerate --&gt;|Small GEMM: sgemm_tile| Check
+    Check --&gt;|NEON available| NEON
+    Check --&gt;|AVX2 + FMA available| AVX2
+    Check --&gt;|neither| Portable
+
+    AppleBLAS --&gt; C
+    NEON --&gt; C
+    AVX2 --&gt; C
+    Portable --&gt; C</code></pre></details></figure>
 <hr>
 <h2 id="determinism-contract-sgemm-tile-sgemm-tile-with">Determinism Contract (<code>sgemm_tile</code>, <code>sgemm_tile_with</code>) <a class="anchor" href="#determinism-contract-sgemm-tile-sgemm-tile-with" aria-label="Link to this section">#</a></h2>
 <p>Each output element in <code>sgemm_tile</code> evaluates an uninterrupted fused multiply-add (FMA) chain in strictly ascending inner-product index $p$:</p>
 <p>$$\text{acc} = \begin{cases} C[i, j] &amp; \text{if accumulate} \\ +0.0 &amp; \text{otherwise} \end{cases}$$ $$\text{for } p = 0 \dots k-1: \quad \text{acc} = \text{fma}(A[i, p], B[p, j], \text{acc})$$ $$C[i, j] = \text{acc}$$</p>
-<figure class="diagram"><pre class="mermaid">sequenceDiagram
+<figure class="diagram" aria-labelledby="diagram-2-caption"><figcaption id="diagram-2-caption">Determinism Contract (sgemm_tile, sgemm_tile_with) (diagram)</figcaption><pre class="mermaid" data-diagram-label="Determinism Contract (sgemm_tile, sgemm_tile_with) (diagram)">sequenceDiagram
     autonumber
     participant A as Row A[i, :]
     participant B as Col B[:, j]
@@ -205,7 +239,20 @@
         B-&gt;&gt;FMA: Load B[p, j]
         FMA-&gt;&gt;FMA: acc = fma(A[i, p], B[p, j], acc) [single rounding]
     end
-    FMA-&gt;&gt;C: Store final acc</pre></figure>
+    FMA-&gt;&gt;C: Store final acc</pre><details class="diagram-source"><summary>View diagram source</summary><pre><code>sequenceDiagram
+    autonumber
+    participant A as Row A[i, :]
+    participant B as Col B[:, j]
+    participant FMA as SIMD FMA Lane
+    participant C as Out C[i, j]
+
+    Note over FMA: acc = accumulate ? C[i,j] : 0.0
+    loop For p = 0 to k - 1
+        A-&gt;&gt;FMA: Load A[i, p]
+        B-&gt;&gt;FMA: Load B[p, j]
+        FMA-&gt;&gt;FMA: acc = fma(A[i, p], B[p, j], acc) [single rounding]
+    end
+    FMA-&gt;&gt;C: Store final acc</code></pre></details></figure>
 <h3 id="determinism-guarantees">Determinism Guarantees <a class="anchor" href="#determinism-guarantees" aria-label="Link to this section">#</a></h3>
 <ul>
 <li><strong>Independent SIMD Chains:</strong> Every SIMD lane executes an independent FMA chain without cross-lane reductions, guaranteeing that the bitwise result depends only on the corresponding row of $A$ and column of $B$.

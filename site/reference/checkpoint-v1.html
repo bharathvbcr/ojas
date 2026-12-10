@@ -152,7 +152,7 @@
 <p>The in-memory types are <a href="https://github.com/bharathvbcr/ojas/blob/main/ojas-core/src/checkpoint.rs" rel="noopener"><code>CheckpointV1</code></a> and its member fields in <code>ojas-core</code>. Serialization and deserialization are implemented in <a href="https://github.com/bharathvbcr/ojas/blob/main/ojas-io/src/checkpoint.rs" rel="noopener"><code>ojas-io</code></a> (<code>write_checkpoint</code> and <code>read_checkpoint</code>).</p>
 <hr>
 <h2 id="binary-layout-overview">Binary Layout Overview <a class="anchor" href="#binary-layout-overview" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" aria-labelledby="diagram-1-caption"><figcaption id="diagram-1-caption">Binary Layout Overview (diagram)</figcaption><pre class="mermaid" data-diagram-label="Binary Layout Overview (diagram)">flowchart TD
     subgraph FileFrame[&#34;Checkpoint v1 Binary File Layout (Little-Endian)&#34;]
         direction TB
         Prefix[&#34;1. Prefix (12 Bytes)\n- Magic: &#39;OJAS0001&#39; (8 bytes ASCII)\n- Version: 1 (u32, 4 bytes)&#34;]
@@ -183,13 +183,44 @@
         Weights --&gt; Muon
         Muon --&gt; AdamW1
         AdamW1 --&gt; AdamW2
-    end</pre></figure>
+    end</pre><details class="diagram-source"><summary>View diagram source</summary><pre><code>flowchart TD
+    subgraph FileFrame[&#34;Checkpoint v1 Binary File Layout (Little-Endian)&#34;]
+        direction TB
+        Prefix[&#34;1. Prefix (12 Bytes)\n- Magic: &#39;OJAS0001&#39; (8 bytes ASCII)\n- Version: 1 (u32, 4 bytes)&#34;]
+        
+        subgraph FixedBody[&#34;2. Fixed Header &amp; Hyperparameters&#34;]
+            Config[&#34;Config Blob\n- len: u64\n- bytes: [len]u8 (JSON hyperparameters)&#34;]
+            TokHash[&#34;Tokenizer Hash\n- exactly 32 bytes (raw BLAKE3 / SHA-256)&#34;]
+            GitSHA[&#34;Git Commit SHA\n- exactly 20 bytes (raw SHA-1)&#34;]
+            Step[&#34;Training Step\n- u64 (checked math)&#34;]
+            Cursor[&#34;Data Cursor\n- shard: u64\n- token_index: u64&#34;]
+            RNG[&#34;RNG State Blob\n- len: u64\n- bytes: [len]u8&#34;]
+        end
+
+        subgraph ArrayBody[&#34;3. Named Tensor Record Sections&#34;]
+            Weights[&#34;Weights Section (length-prefixed array of NamedBlob)&#34;]
+            Muon[&#34;Muon Momentum Section (same format)&#34;]
+            AdamW1[&#34;AdamW First Moment Section (same format)&#34;]
+            AdamW2[&#34;AdamW Second Moment Section (same format)&#34;]
+        end
+
+        Prefix --&gt; Config
+        Config --&gt; TokHash
+        TokHash --&gt; GitSHA
+        GitSHA --&gt; Step
+        Step --&gt; Cursor
+        Cursor --&gt; RNG
+        RNG --&gt; Weights
+        Weights --&gt; Muon
+        Muon --&gt; AdamW1
+        AdamW1 --&gt; AdamW2
+    end</code></pre></details></figure>
 <aside class="alert alert-important"><p class="alert-title">Important</p><p><strong>Magic String &amp; Version Verification:</strong> Checkpoint v1 files begin strictly with the 8-byte ASCII string <code>OJAS0001</code> followed by little-endian <code>u32</code> value <code>1</code>. A mismatched magic, a short prefix or another version is <code>OjasError::OutOfRange { op: &#34;read_prefix&#34;, .. }</code> (<code>ojas-core/src/checkpoint.rs:31-50</code>), which <code>ojas-io</code> wraps into an <code>ojas_io::IoError</code> (<code>ojas-io/src/checkpoint.rs:194</code>); no <code>InvalidCheckpoint</code> variant exists. The refusal is immediate—<strong>never attempting guessing or silent migration</strong>.</p>
 </aside>
 <hr>
 <h2 id="namedblob-record-structure">NamedBlob Record Structure <a class="anchor" href="#namedblob-record-structure" aria-label="Link to this section">#</a></h2>
 <p>Each parameter or optimizer tensor is serialized as a self-contained, offset-aware record:</p>
-<figure class="diagram"><pre class="mermaid">flowchart LR
+<figure class="diagram" aria-labelledby="diagram-2-caption"><figcaption id="diagram-2-caption">NamedBlob Record Structure (diagram)</figcaption><pre class="mermaid" data-diagram-label="NamedBlob Record Structure (diagram)">flowchart LR
     subgraph Record[&#34;NamedBlob Record Layout&#34;]
         direction TB
         NL[&#34;name_length: u64&#34;] --&gt; Name[&#34;name: UTF-8 bytes&#34;]
@@ -199,7 +230,17 @@
         Shape --&gt; BO[&#34;byte_offset: u64&#34;]
         BO --&gt; PL[&#34;payload_length: u64&#34;]
         PL --&gt; Payload[&#34;payload: [payload_length]u8&#34;]
-    end</pre></figure>
+    end</pre><details class="diagram-source"><summary>View diagram source</summary><pre><code>flowchart LR
+    subgraph Record[&#34;NamedBlob Record Layout&#34;]
+        direction TB
+        NL[&#34;name_length: u64&#34;] --&gt; Name[&#34;name: UTF-8 bytes&#34;]
+        Name --&gt; DT[&#34;dtype_tag: u32\n(0=F32, 1=Bf16, 2=F16, 3=U32)&#34;]
+        DT --&gt; RK[&#34;rank: u32&#34;]
+        RK --&gt; Shape[&#34;shape: rank x u64&#34;]
+        Shape --&gt; BO[&#34;byte_offset: u64&#34;]
+        BO --&gt; PL[&#34;payload_length: u64&#34;]
+        PL --&gt; Payload[&#34;payload: [payload_length]u8&#34;]
+    end</code></pre></details></figure>
 <h3 id="record-fields">Record Fields <a class="anchor" href="#record-fields" aria-label="Link to this section">#</a></h3>
 <div class="table-wrap"><table>
 <thead><tr><th>Field</th><th>Type</th><th>Description</th></tr></thead>

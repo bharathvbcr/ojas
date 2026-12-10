@@ -152,7 +152,7 @@
 <p>It depends on <code>ojas-core</code>, <code>ojas-cpu</code>, <code>ojas-autograd</code>, <code>ojas-io</code>, <code>ojas-data</code>, <code>ojas-kernels</code> (<code>SplitMix64</code>), <code>ojas-device</code> (free disk space before a checkpoint save) and <code>ojas-train</code> (the <code>StepProvider</code> contract the Qwen3.5 tape tower implements) (<code>#![forbid(unsafe_code)]</code>; <code>ojas-model/Cargo.toml</code>, <code>src/lib.rs:20</code>).</p>
 <hr>
 <h2 id="architecture--subsystems">Architecture &amp; Subsystems <a class="anchor" href="#architecture--subsystems" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" aria-labelledby="diagram-1-caption"><figcaption id="diagram-1-caption">Architecture &amp; Subsystems (diagram)</figcaption><pre class="mermaid" data-diagram-label="Architecture &amp; Subsystems (diagram)">flowchart TD
     subgraph ModelDefinition[&#34;Model Specification &amp; Names&#34;]
         Spec[&#34;ModelSpec\n(nanolab_124m: 12 layers, d=768, 12x64 heads, V=50304)\n(tiny: 2 layers, d=64, 4x16 heads, V=256)&#34;]
         Names[&#34;param_table / ModelParams\n(Nanolab state_dict keys, shapes, init rules, optim groups)&#34;]
@@ -175,7 +175,30 @@
     GraphExecution --&gt; TrainingAndPersistence
     Graph --&gt; TapeExec
     Graph --&gt; EvalExec
-    Block --&gt; Graph</pre></figure>
+    Block --&gt; Graph</pre><details class="diagram-source"><summary>View diagram source</summary><pre><code>flowchart TD
+    subgraph ModelDefinition[&#34;Model Specification &amp; Names&#34;]
+        Spec[&#34;ModelSpec\n(nanolab_124m: 12 layers, d=768, 12x64 heads, V=50304)\n(tiny: 2 layers, d=64, 4x16 heads, V=256)&#34;]
+        Names[&#34;param_table / ModelParams\n(Nanolab state_dict keys, shapes, init rules, optim groups)&#34;]
+        Init[&#34;init_params\n(Order-independent initialization via CounterRng seeded per parameter)&#34;]
+    end
+
+    subgraph GraphExecution[&#34;Graph Trait &amp; Dual Execution Modes&#34;]
+        Graph[&#34;Graph Trait (op vocabulary)&#34;]
+        TapeExec[&#34;ojas_autograd::Tape&lt;B&gt;\n(Reverse-mode training autograd)&#34;]
+        EvalExec[&#34;Eval&lt;B&gt;\n(Eager forward evaluation for decoding)&#34;]
+        Block[&#34;block / forward_loss\n(RMSNorm, Q/K/V projections, QK-norm, RoPE, Causal SDPA, Gate, SwiGLU, Head CE)&#34;]
+    end
+
+    subgraph TrainingAndPersistence[&#34;Trainer &amp; Checkpoints&#34;]
+        Trainer[&#34;Trainer&lt;B&gt;\n- Dual Optimizers: Muon NS5 (2D weights) + AdamW (1D / Embeddings)\n- LR Schedules: Cosine, WSD\n- Preflight memory check_room &amp; peak tracking\n- Poisoning state machine on non-finite updates&#34;]
+        Checkpoint[&#34;Checkpoint Persistence\n- Atomic staging and directory swap (replace_dir_with_if)\n- model.safetensors, optim.safetensors, state.ojck&#34;]
+    end
+
+    ModelDefinition --&gt; GraphExecution
+    GraphExecution --&gt; TrainingAndPersistence
+    Graph --&gt; TapeExec
+    Graph --&gt; EvalExec
+    Block --&gt; Graph</code></pre></details></figure>
 <hr>
 <h2 id="model-specification--parameters">Model Specification &amp; Parameters <a class="anchor" href="#model-specification--parameters" aria-label="Link to this section">#</a></h2>
 <p>The default model follows the nanolab GPT-2 architecture:</p>

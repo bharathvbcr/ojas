@@ -23,7 +23,52 @@
       if (!window.mermaid) return;
       window.mermaid.initialize({ startOnLoad: false, theme: 'dark', securityLevel: 'strict', fontFamily: 'Plus Jakarta Sans, system-ui, sans-serif' });
       window.mermaid.run({ nodes: Array.prototype.slice.call(diagrams) }).then(function () {
-        document.querySelectorAll('figure.diagram').forEach(function (f) { f.classList.add('drawn'); });
+        var svgNS = 'http://www.w3.org/2000/svg';
+        document.querySelectorAll('figure.diagram').forEach(function (f, idx) {
+          f.classList.add('drawn');
+          var svg = f.querySelector('svg');
+          if (!svg) return;
+          var cap = f.querySelector('figcaption');
+          var pre = f.querySelector('pre.mermaid');
+          var label = (cap && cap.textContent.trim()) || (pre && pre.getAttribute('data-diagram-label')) || '';
+          var desc = (pre && pre.getAttribute('data-diagram-desc')) || '';
+          svg.setAttribute('role', 'img');
+          if (cap && cap.id) {
+            svg.setAttribute('aria-labelledby', cap.id);
+          } else if (label) {
+            svg.setAttribute('aria-label', label);
+          }
+          var hasTitle = false;
+          var descEl = null;
+          for (var i = 0; i < svg.children.length; i++) {
+            var tag = svg.children[i].tagName.toLowerCase();
+            if (tag === 'title') hasTitle = true;
+            if (tag === 'desc' && !descEl) descEl = svg.children[i];
+          }
+          var titleEl = null;
+          if (!hasTitle && label) {
+            titleEl = document.createElementNS(svgNS, 'title');
+            titleEl.textContent = label;
+            svg.insertBefore(titleEl, svg.firstChild);
+          }
+          if (desc) {
+            if (!descEl) {
+              descEl = document.createElementNS(svgNS, 'desc');
+              descEl.textContent = desc;
+              if (titleEl && titleEl.nextSibling) {
+                svg.insertBefore(descEl, titleEl.nextSibling);
+              } else if (titleEl) {
+                svg.appendChild(descEl);
+              } else {
+                svg.insertBefore(descEl, svg.firstChild);
+              }
+            }
+            if (!descEl.id) {
+              descEl.id = cap && cap.id ? cap.id.replace(/-caption$/, '-desc') : 'diagram-' + (idx + 1) + '-desc';
+            }
+            svg.setAttribute('aria-describedby', descEl.id);
+          }
+        });
       }).catch(function () {});
     };
     document.head.appendChild(s);

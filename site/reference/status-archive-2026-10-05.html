@@ -396,7 +396,7 @@
 <p>The sections below are the earlier record from the same day. Where they disagree with this table (counts, Metal head dim 64, wgpu Muon unsupported, no sampling), this table is current.</p>
 <h2 id="workspace-test-suite-results-earlier-the-same-day">Workspace Test Suite Results (earlier the same day) <a class="anchor" href="#workspace-test-suite-results-earlier-the-same-day" aria-label="Link to this section">#</a></h2>
 <p>On 2026-10-01, <code>cargo test --workspace --release -- --test-threads=1</code> finished in 57s: <strong>449 passed, 0 failed, 4 ignored</strong>. Doc-tests ran and contained no tests. The 4 ignored are <code>ojas-cpu</code> benches (2), one exact-golden case (1), and the wgpu bench (1). The HIP suite is the default build: feature <code>hip</code> was not enabled, and no device kernel ran.</p>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" aria-labelledby="diagram-1-caption"><figcaption id="diagram-1-caption">Workspace Test Suite Results (earlier the same day) (diagram)</figcaption><pre class="mermaid" data-diagram-label="Workspace Test Suite Results (earlier the same day) (diagram)">flowchart TD
     subgraph SuiteSummary[&#34;Workspace Test Execution (2026-10-01)&#34;]
         Total[&#34;449 Passed | 0 Failed | 4 Ignored&#34;]
     end
@@ -426,7 +426,37 @@
 
     SuiteSummary --&gt; Backends
     SuiteSummary --&gt; CoreAndIO
-    SuiteSummary --&gt; FFIAndProbes</pre></figure>
+    SuiteSummary --&gt; FFIAndProbes</pre><details class="diagram-source"><summary>View diagram source</summary><pre><code>flowchart TD
+    subgraph SuiteSummary[&#34;Workspace Test Execution (2026-10-01)&#34;]
+        Total[&#34;449 Passed | 0 Failed | 4 Ignored&#34;]
+    end
+
+    subgraph Backends[&#34;Hardware Compute Backends&#34;]
+        CPU[&#34;ojas-cpu: 89 passed, 3 ignored&#34;]
+        SIMD[&#34;ojas-simd: 24 passed&#34;]
+        Metal[&#34;ojas-metal: 66 passed&#34;]
+        WGPU[&#34;ojas-wgpu: 45 passed, 1 ignored&#34;]
+        Kernels[&#34;ojas-kernels: 8 passed&#34;]
+    end
+
+    subgraph CoreAndIO[&#34;Core &amp; Subsystems&#34;]
+        Core[&#34;ojas-core: 37 passed&#34;]
+        IO[&#34;ojas-io: 36 passed&#34;]
+        Autograd[&#34;ojas-autograd: 28 passed&#34;]
+        Data[&#34;ojas-data: 21 passed&#34;]
+        Infer[&#34;ojas-infer: 14 passed&#34;]
+        Device[&#34;ojas-device: 18 passed&#34;]
+        Oracle[&#34;ojas-oracle: 6 passed&#34;]
+    end
+
+    subgraph FFIAndProbes[&#34;FFI &amp; Probes&#34;]
+        CAPI[&#34;ojas-capi: 41 passed&#34;]
+        HIP[&#34;ojas-hip: 8 passed (feature off)&#34;]
+    end
+
+    SuiteSummary --&gt; Backends
+    SuiteSummary --&gt; CoreAndIO
+    SuiteSummary --&gt; FFIAndProbes</code></pre></details></figure>
 <div class="table-wrap"><table>
 <thead><tr><th>Crate</th><th style="text-align:right">Passed</th><th style="text-align:right">Failed</th><th style="text-align:right">Ignored</th><th>Notes</th></tr></thead>
 <tbody>

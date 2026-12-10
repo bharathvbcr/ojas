@@ -151,7 +151,7 @@
 <p>This document catalogs structural defects, undefined behaviors, and numerical hazards identified across peer codebases during Phase 0 analysis, along with the precise architectural defenses codified in <strong>ojas</strong>.</p>
 <hr>
 <h2 id="defect-taxonomy--ojas-defense-mapping">Defect Taxonomy &amp; ojas Defense Mapping <a class="anchor" href="#defect-taxonomy--ojas-defense-mapping" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" aria-labelledby="diagram-1-caption"><figcaption id="diagram-1-caption">Defect Taxonomy &amp; ojas Defense Mapping (diagram)</figcaption><pre class="mermaid" data-diagram-label="Defect Taxonomy &amp; ojas Defense Mapping (diagram)">flowchart TD
     subgraph Defects[&#34;Upstream &amp; Peer Defects&#34;]
         D1[&#34;tessl: CE writes dh via Cols::dense (Forces offset 0)\nCorrupts leading memory when dh is offset&#34;]
         D2[&#34;metal-native: flash_attn_bwd clamps d_lim = min(D, 64u)\nSilently truncates dimensions above 64&#34;]
@@ -175,7 +175,31 @@
     D3 ==&gt; R3
     D4 ==&gt; R4
     D5 ==&gt; R5
-    D6 ==&gt; R6</pre></figure>
+    D6 ==&gt; R6</pre><details class="diagram-source"><summary>View diagram source</summary><pre><code>flowchart TD
+    subgraph Defects[&#34;Upstream &amp; Peer Defects&#34;]
+        D1[&#34;tessl: CE writes dh via Cols::dense (Forces offset 0)\nCorrupts leading memory when dh is offset&#34;]
+        D2[&#34;metal-native: flash_attn_bwd clamps d_lim = min(D, 64u)\nSilently truncates dimensions above 64&#34;]
+        D3[&#34;tessl: AdamW step + 1 wraps at u64::MAX without overflow checks\nProduces 0 step count and non-finite updates&#34;]
+        D4[&#34;metal-native &amp; gusset: C-ABI exports lack catch_unwind\nPanics abort process or leak worker permits&#34;]
+        D5[&#34;gemma-metal: NaN logit row returns token 0\nSilent model collapse&#34;]
+        D6[&#34;BINN &amp; Lappi: All-ignored CE loss returns 0.0\nFalsely trains on masked tokens&#34;]
+    end
+
+    subgraph Defenses[&#34;ojas Structural Defenses&#34;]
+        R1[&#34;Tensor::byte_offset is first-class.\nojas-metal reserves 16-element canary prefix and validates it.&#34;]
+        R2[&#34;refuse_unsupported_metal_head_dim returns UnsupportedHeadDim loud and early.&#34;]
+        R3[&#34;next_step uses checked_add; refuses u64::MAX.\nCargo.toml enforces overflow-checks=true in release.&#34;]
+        R4[&#34;ojas-capi wraps all entries in catch_unwind.\nDrops poisoned session; returns error to Go.&#34;]
+        R5[&#34;ojas-infer validates logits before decoding.\nNon-finite values return Err(OjasError::NonFinite).&#34;]
+        R6[&#34;ojas-cpu checks valid token count.\nZero valid rows returns Err(OjasError::NonFinite).&#34;]
+    end
+
+    D1 ==&gt; R1
+    D2 ==&gt; R2
+    D3 ==&gt; R3
+    D4 ==&gt; R4
+    D5 ==&gt; R5
+    D6 ==&gt; R6</code></pre></details></figure>
 <hr>
 <h2 id="detailed-findings-by-codebase">Detailed Findings by Codebase <a class="anchor" href="#detailed-findings-by-codebase" aria-label="Link to this section">#</a></h2>
 <h3 id="1-tessl">1. <code>tessl</code> <a class="anchor" href="#1-tessl" aria-label="Link to this section">#</a></h3>
@@ -264,13 +288,19 @@
 </ul>
 <hr>
 <h2 id="the-6-immutable-api-freezes-in-ojas">The 6 Immutable API Freezes in ojas <a class="anchor" href="#the-6-immutable-api-freezes-in-ojas" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">flowchart LR
+<figure class="diagram" aria-labelledby="diagram-2-caption"><figcaption id="diagram-2-caption">The 6 Immutable API Freezes in ojas (diagram)</figcaption><pre class="mermaid" data-diagram-label="The 6 Immutable API Freezes in ojas (diagram)">flowchart LR
     F1[&#34;1. Tensor byte_offset is explicit and preserved by narrow()&#34;]
     F2[&#34;2. Head dim &gt; 256 returns UnsupportedHeadDim (Never Clamped; cap was 64 when written, METAL_MAX_HEAD_DIM)&#34;]
     F3[&#34;3. Budget::try_reserve returns CapacityExceeded (Never Shrinks)&#34;]
     F4[&#34;4. next_step refuses u64::MAX (Never Wraps)&#34;]
     F5[&#34;5. Non-finite values return NonFinite (Never Applied to Weights)&#34;]
-    F6[&#34;6. Device is explicit (Never Silent CPU Fallback)&#34;]</pre></figure>
+    F6[&#34;6. Device is explicit (Never Silent CPU Fallback)&#34;]</pre><details class="diagram-source"><summary>View diagram source</summary><pre><code>flowchart LR
+    F1[&#34;1. Tensor byte_offset is explicit and preserved by narrow()&#34;]
+    F2[&#34;2. Head dim &gt; 256 returns UnsupportedHeadDim (Never Clamped; cap was 64 when written, METAL_MAX_HEAD_DIM)&#34;]
+    F3[&#34;3. Budget::try_reserve returns CapacityExceeded (Never Shrinks)&#34;]
+    F4[&#34;4. next_step refuses u64::MAX (Never Wraps)&#34;]
+    F5[&#34;5. Non-finite values return NonFinite (Never Applied to Weights)&#34;]
+    F6[&#34;6. Device is explicit (Never Silent CPU Fallback)&#34;]</code></pre></details></figure>
 <aside class="alert alert-important"><p class="alert-title">Important</p><p>These six behavioral guarantees are <strong>permanently frozen</strong> across the <code>ojas</code> codebase. Any proposed modification that weakens error reporting, introduces silent clamping, allows integer wrap, or permits silent CPU fallbacks is rejected as an invariant violation.</p>
 </aside>
       </article>

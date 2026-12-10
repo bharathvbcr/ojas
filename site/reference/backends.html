@@ -154,7 +154,7 @@
 <h2 id="who-selects-the-device">Who Selects the Device <a class="anchor" href="#who-selects-the-device" aria-label="Link to this section">#</a></h2>
 <p>There is no device router in Rust. <code>ojas-device</code> defines the <code>Device</code> kinds (<code>Cpu</code>, <code>Metal</code>, <code>Cuda</code>, <code>Hip</code>, <code>Vulkan</code>), <code>require_kind</code> (returns <code>DeviceMismatch</code> when two kinds differ), <code>probe()</code> (host CPU only; GPU probes live in the crates that link those runtimes), what those crates share (<code>poll_until</code>, the one bounded device wait, and <code>free_bytes_fit</code>, the free-memory check), and memory planning (<code>ResourcePlan</code>, <code>ResourcePolicy</code>). It does not open a GPU and does not choose a backend.</p>
 <p>A caller chooses a backend by constructing it in Rust (<code>CpuBackend</code>, <code>MetalBackend</code>, <code>WgpuBackend</code>), or through the Go <code>LoadModel(ctx, path, LoadOptions{Device: ...})</code> or <code>NewModel</code> call, which <code>ojas-capi</code> turns into a session on one backend at load time:</p>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" aria-labelledby="diagram-1-caption"><figcaption id="diagram-1-caption">Who Selects the Device (diagram)</figcaption><pre class="mermaid" data-diagram-label="Who Selects the Device (diagram)">flowchart TD
     LoadOn[&#34;Go LoadModel(ctx, path, LoadOptions)&#34;] --&gt; Kind{&#34;opts.Device&#34;}
 
     Kind --&gt;|DeviceCPU| CPU[&#34;CpuBackend (1 thread)&#34;]
@@ -166,7 +166,19 @@
     Metal --&gt;|Yes| MetalB[&#34;MetalBackend session\nTrainStep / GenerateIDs on device&#34;]
     Metal --&gt;|No| MetalErr[&#34;Load returns explicit device error\n(NO silent CPU session)&#34;]
     Wgpu --&gt;|Yes| WgpuB[&#34;WgpuBackend session\nTrainStep / GenerateIDs on device&#34;]
-    Wgpu --&gt;|No| WgpuErr[&#34;Load returns explicit wgpu error\n(NO silent CPU session)&#34;]</pre></figure>
+    Wgpu --&gt;|No| WgpuErr[&#34;Load returns explicit wgpu error\n(NO silent CPU session)&#34;]</pre><details class="diagram-source"><summary>View diagram source</summary><pre><code>flowchart TD
+    LoadOn[&#34;Go LoadModel(ctx, path, LoadOptions)&#34;] --&gt; Kind{&#34;opts.Device&#34;}
+
+    Kind --&gt;|DeviceCPU| CPU[&#34;CpuBackend (1 thread)&#34;]
+    Kind --&gt;|&#34;DeviceCPUParallel (threads 1..=256; 0 or &gt;256 refused)&#34;| CPUP[&#34;CpuBackend, threads&#34;]
+    Kind --&gt;|DeviceCPUAuto| CPUA[&#34;CpuBackend (threads from ResourcePlan thread_ceiling)&#34;]
+    Kind --&gt;|DeviceMetal| Metal{&#34;Metal device opens?&#34;}
+    Kind --&gt;|DeviceWgpu| Wgpu{&#34;wgpu adapter opens?&#34;}
+
+    Metal --&gt;|Yes| MetalB[&#34;MetalBackend session\nTrainStep / GenerateIDs on device&#34;]
+    Metal --&gt;|No| MetalErr[&#34;Load returns explicit device error\n(NO silent CPU session)&#34;]
+    Wgpu --&gt;|Yes| WgpuB[&#34;WgpuBackend session\nTrainStep / GenerateIDs on device&#34;]
+    Wgpu --&gt;|No| WgpuErr[&#34;Load returns explicit wgpu error\n(NO silent CPU session)&#34;]</code></pre></details></figure>
 <aside class="alert alert-important"><p class="alert-title">Important</p><p><strong>Zero Silent Fallback Policy:</strong> HIP has no Go device selector and does not implement <code>Backend</code>. The C API refuses device code 5 (CUDA) at load. If Metal or wgpu cannot open their respective hardware contexts, <code>LoadModel</code> or <code>NewModel</code> returns an immediate error—<strong>it will never silently substitute a CPU session</strong>.</p>
 <p><strong>CPU Auto Thread Selection:</strong> <code>DeviceCPUAuto</code> automatically queries <code>ResourcePlan::thread_ceiling</code> (usable host CPUs capped by cgroup CPU quota) to configure the CPU thread pool. If the host CPU count is unreadable, load is refused rather than guessed.</p>
 </aside>
@@ -174,7 +186,7 @@
 <p>Device tensors: <code>Tensor::from_device</code> wraps a backend buffer, <code>to_host</code> copies it back and is counted per budget tree by <code>Budget::device_readbacks</code>, and <code>device_buffer_mut</code> requires sole ownership. The default <code>Backend::upload</code> returns <code>Unsupported</code> for a host tensor on a non-CPU backend, so a backend that has not implemented upload does not silently compute on the host.</p>
 <hr>
 <h2 id="memory-residency--zero-copy-lifecycle">Memory Residency &amp; Zero-Copy Lifecycle <a class="anchor" href="#memory-residency--zero-copy-lifecycle" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">flowchart LR
+<figure class="diagram" aria-labelledby="diagram-2-caption"><figcaption id="diagram-2-caption">Memory Residency &amp; Zero-Copy Lifecycle (diagram)</figcaption><pre class="mermaid" data-diagram-label="Memory Residency &amp; Zero-Copy Lifecycle (diagram)">flowchart LR
     subgraph HostRAM[&#34;Host RAM&#34;]
         HostTen[&#34;Host Tensor (typed Vec: f32, u32 or u16)&#34;]
         Audit[&#34;Budget::device_readbacks Audit Counter&#34;]
@@ -186,7 +198,19 @@
 
     HostTen --&gt;|&#34;Backend::upload() [Explicit]&#34;| DeviceTen
     DeviceTen --&gt;|&#34;Tensor::to_host() [Counted Transfer]&#34;| HostTen
-    DeviceTen -.-&gt;|Triggered on download| Audit</pre></figure>
+    DeviceTen -.-&gt;|Triggered on download| Audit</pre><details class="diagram-source"><summary>View diagram source</summary><pre><code>flowchart LR
+    subgraph HostRAM[&#34;Host RAM&#34;]
+        HostTen[&#34;Host Tensor (typed Vec: f32, u32 or u16)&#34;]
+        Audit[&#34;Budget::device_readbacks Audit Counter&#34;]
+    end
+
+    subgraph GPUMem[&#34;GPU Unified / VRAM&#34;]
+        DeviceTen[&#34;Device Tensor (DeviceBuffer)&#34;]
+    end
+
+    HostTen --&gt;|&#34;Backend::upload() [Explicit]&#34;| DeviceTen
+    DeviceTen --&gt;|&#34;Tensor::to_host() [Counted Transfer]&#34;| HostTen
+    DeviceTen -.-&gt;|Triggered on download| Audit</code></pre></details></figure>
 <aside class="alert alert-caution"><p class="alert-title">Caution</p><p>Host tensor accessors (<code>to_f32_vec</code>, <code>f32_slice</code>) refuse device-resident tensors immediately rather than reading them back implicitly across the bus. This prevents unmetered PCIe/memory bus bottlenecks from corrupting latency profiles.</p>
 </aside>
 <hr>
@@ -209,7 +233,7 @@
 <hr>
 <h2 id="modular-extensions-architecture">Modular Extensions Architecture <a class="anchor" href="#modular-extensions-architecture" aria-label="Link to this section">#</a></h2>
 <p>In addition to in-tree backends, ojas coordinates execution with dedicated, out-of-tree modular extensions that provide specialized hardware runtimes and mathematical substrates:</p>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" aria-labelledby="diagram-3-caption"><figcaption id="diagram-3-caption">Modular Extensions Architecture (diagram)</figcaption><pre class="mermaid" data-diagram-label="Modular Extensions Architecture (diagram)">flowchart TD
     Ojas[&#34;ojas (Universal Training Framework)&#34;]
     
     subgraph MetalExtension[&#34;Apple Silicon Extension&#34;]
@@ -223,7 +247,21 @@
     
     Ojas --&gt; OMetal
     OMetal --&gt;|Zero-Copy UMA &amp; Kernels| Tessl
-    Ojas -.-&gt;|Sparse Tensors &amp; Masks| Sparsl</pre></figure>
+    Ojas -.-&gt;|Sparse Tensors &amp; Masks| Sparsl</pre><details class="diagram-source"><summary>View diagram source</summary><pre><code>flowchart TD
+    Ojas[&#34;ojas (Universal Training Framework)&#34;]
+    
+    subgraph MetalExtension[&#34;Apple Silicon Extension&#34;]
+        OMetal[&#34;ojas-metal (Adapter)&#34;]
+        Tessl[&#34;tessl (Metal 4 Runtime &amp; Mac Inference)&#34;]
+    end
+    
+    subgraph SparseExtension[&#34;Sparse Computing Extension&#34;]
+        Sparsl[&#34;sparsl (Deterministic SpMV &amp; Affine Scan)&#34;]
+    end
+    
+    Ojas --&gt; OMetal
+    OMetal --&gt;|Zero-Copy UMA &amp; Kernels| Tessl
+    Ojas -.-&gt;|Sparse Tensors &amp; Masks| Sparsl</code></pre></details></figure>
 <h3 id="1-tessl-dedicated-apple-silicon--metal-4-extension">1. <code>tessl</code>: Dedicated Apple Silicon / Metal 4 Extension <a class="anchor" href="#1-tessl-dedicated-apple-silicon--metal-4-extension" aria-label="Link to this section">#</a></h3>
 <ul>
 <li><strong>Role:</strong> High-performance GPU tensor runtime for Apple Silicon and Mac inference engine.
@@ -245,7 +283,7 @@
 <p>See <a href="modular-extensions.html"><code>modular-extensions.md</code></a> for full contracts and design details.</p>
 <hr>
 <h2 id="package-adoption-decisions">Package Adoption Decisions <a class="anchor" href="#package-adoption-decisions" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">flowchart LR
+<figure class="diagram" aria-labelledby="diagram-4-caption"><figcaption id="diagram-4-caption">Package Adoption Decisions (diagram)</figcaption><pre class="mermaid" data-diagram-label="Package Adoption Decisions (diagram)">flowchart LR
     subgraph Adopted[&#34;Adopted Frameworks&#34;]
         WGPU[&#34;wgpu (30.0.1)\nPortable compute launcher&#34;]
         Pollster[&#34;pollster (1.0.1)\nBlocks async adapter acquisition&#34;]
@@ -258,7 +296,20 @@
         Candle[&#34;Candle (Avoid heavy generic dependency)&#34;]
         Cubecl[&#34;CubeCL (Indirect compiler dependency)&#34;]
         Gorgonia[&#34;Go GPU modules (Keep Gusset C-ABI boundary)&#34;]
-    end</pre></figure>
+    end</pre><details class="diagram-source"><summary>View diagram source</summary><pre><code>flowchart LR
+    subgraph Adopted[&#34;Adopted Frameworks&#34;]
+        WGPU[&#34;wgpu (30.0.1)\nPortable compute launcher&#34;]
+        Pollster[&#34;pollster (1.0.1)\nBlocks async adapter acquisition&#34;]
+        HipSys[&#34;hip-runtime-sys (0.1.2)\nOptional feature &#39;hip&#39;&#34;]
+        Tessl[&#34;tessl (0.2.0)\nApple Metal 4 training kernels&#34;]
+    end
+
+    subgraph Rejected[&#34;Rejected Frameworks&#34;]
+        Burn[&#34;Burn (hand port, ~2,900 ms/step vs 56.6 ms/step; see table)&#34;]
+        Candle[&#34;Candle (Avoid heavy generic dependency)&#34;]
+        Cubecl[&#34;CubeCL (Indirect compiler dependency)&#34;]
+        Gorgonia[&#34;Go GPU modules (Keep Gusset C-ABI boundary)&#34;]
+    end</code></pre></details></figure>
 <h3 id="adopted">Adopted <a class="anchor" href="#adopted" aria-label="Link to this section">#</a></h3>
 <div class="table-wrap"><table>
 <thead><tr><th>Package</th><th>Version</th><th>License</th><th>Role</th><th style="text-align:center">Decision</th><th>Rationale</th></tr></thead>

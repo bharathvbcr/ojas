@@ -152,7 +152,7 @@
 <p>It also holds the workspace&#39;s and <code>tessl</code>&#39;s shared format code (<code>tessl</code> re-exports <code>ojas_io::{npy, safetensors}</code> and consumes <code>ojas_io::json</code>, so neither repository carries a duplicate parser): the strict JSON reader (<code>JsonValue</code>, <code>JsonLimits</code> with max depth 64 and structural node budget <code>8 * len + 64 KiB</code>) and compact writer (<code>JsonValue::render</code>, <code>JsonObj</code>, <code>quote</code>; a non-finite float is written as the string <code>&#34;NaN&#34;</code>, <code>&#34;inf&#34;</code> or <code>&#34;-inf&#34;</code>, never as a number) and the <code>.npy</code> reader and writer (<code>npy</code>: little-endian <code>&lt;f4</code>, <code>&lt;f8</code> and <code>&lt;i8</code>, C order, format versions 1.0 to 3.0, read through <code>read_npy</code>, <code>read_npy_with_limit</code> (byte budget), <code>read</code> and <code>parse</code> (typed <code>Npy</code>/<code>Data</code>), written by <code>write_npy_f32</code>; anything else is refused by name).</p>
 <hr>
 <h2 id="formats--parsing-engine">Formats &amp; Parsing Engine <a class="anchor" href="#formats--parsing-engine" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" aria-labelledby="diagram-1-caption"><figcaption id="diagram-1-caption">Formats &amp; Parsing Engine (diagram)</figcaption><pre class="mermaid" data-diagram-label="Formats &amp; Parsing Engine (diagram)">flowchart TD
     subgraph StorageFormats[&#34;Persistent Storage Formats&#34;]
         ST[&#34;.safetensors File\n- Strict JSON header\n- Positioned reads, no mmap\n- F32, BF16, F16, I64, U16 dtypes\n- BF16/F16: exact decode, RNE encode&#34;]
         CKPT[&#34;.ckpt File (Checkpoint v1)\n- 12-byte prefix (OJAS0001)\n- Weights &amp; optimizer moments\n- Training cursor &amp; RNG state&#34;]
@@ -173,7 +173,28 @@
     STValidator --&gt; JSONParser
     JSONParser --&gt; Tensors
     CKPT --&gt; CKPTValidator
-    CKPTValidator --&gt; Checkpoint</pre></figure>
+    CKPTValidator --&gt; Checkpoint</pre><details class="diagram-source"><summary>View diagram source</summary><pre><code>flowchart TD
+    subgraph StorageFormats[&#34;Persistent Storage Formats&#34;]
+        ST[&#34;.safetensors File\n- Strict JSON header\n- Positioned reads, no mmap\n- F32, BF16, F16, I64, U16 dtypes\n- BF16/F16: exact decode, RNE encode&#34;]
+        CKPT[&#34;.ckpt File (Checkpoint v1)\n- 12-byte prefix (OJAS0001)\n- Weights &amp; optimizer moments\n- Training cursor &amp; RNG state&#34;]
+    end
+
+    subgraph SecurityFilters[&#34;Hardened Validation Pipeline&#34;]
+        JSONParser[&#34;json.rs\n- Max recursion depth = 64\n- Rejects duplicate keys&#34;]
+        STValidator[&#34;safetensors.rs\n- Enforces header length cap (100 MB)\n- Rejects overlapping byte spans\n- Validates shape overflow&#34;]
+        CKPTValidator[&#34;checkpoint.rs\n- Little-endian validation\n- Validates NamedBlob byte_offsets\n- Rejects truncated frames&#34;]
+    end
+
+    subgraph EngineOutput[&#34;Core Data Structures&#34;]
+        Tensors[&#34;ojas-core::Tensor&#34;]
+        Checkpoint[&#34;ojas-core::CheckpointV1&#34;]
+    end
+
+    ST --&gt; STValidator
+    STValidator --&gt; JSONParser
+    JSONParser --&gt; Tensors
+    CKPT --&gt; CKPTValidator
+    CKPTValidator --&gt; Checkpoint</code></pre></details></figure>
 <hr>
 <h2 id="reading-tensors-into-caller-storage">Reading tensors into caller storage <a class="anchor" href="#reading-tensors-into-caller-storage" aria-label="Link to this section">#</a></h2>
 <p><code>SafeTensors::open</code> reads the header only; <code>info</code>, <code>read_into</code> and <code>read_bytes</code> already look one tensor up by name. Three additions let a loader land the bytes where it wants them, with no decode and no intermediate buffer:</p>
@@ -188,7 +209,7 @@
 <p>The bytes land as stored, little-endian, and are bit-equal to <code>read_bytes</code> of the same tensor. None of this uses <code>unsafe</code>.</p>
 <hr>
 <h2 id="binary-checkpoint-v1-record-structure">Binary Checkpoint v1 Record Structure <a class="anchor" href="#binary-checkpoint-v1-record-structure" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">flowchart LR
+<figure class="diagram" aria-labelledby="diagram-2-caption"><figcaption id="diagram-2-caption">Binary Checkpoint v1 Record Structure (diagram)</figcaption><pre class="mermaid" data-diagram-label="Binary Checkpoint v1 Record Structure (diagram)">flowchart LR
     subgraph Frame[&#34;Checkpoint v1 Binary Envelope&#34;]
         Prefix[&#34;Magic: &#39;OJAS0001&#39; (8B) + Version: 1 (4B)&#34;]
         Config[&#34;Config Blob&#34;]
@@ -197,7 +218,16 @@
         Sections[&#34;Weights, Muon &amp; AdamW NamedBlob Records&#34;]
     end
 
-    Prefix --&gt; Config --&gt; Hashes --&gt; State --&gt; Sections</pre></figure>
+    Prefix --&gt; Config --&gt; Hashes --&gt; State --&gt; Sections</pre><details class="diagram-source"><summary>View diagram source</summary><pre><code>flowchart LR
+    subgraph Frame[&#34;Checkpoint v1 Binary Envelope&#34;]
+        Prefix[&#34;Magic: &#39;OJAS0001&#39; (8B) + Version: 1 (4B)&#34;]
+        Config[&#34;Config Blob&#34;]
+        Hashes[&#34;Tokenizer Hash (32B) + Git SHA (20B)&#34;]
+        State[&#34;Step (u64) + Cursor (Shard + Tok) + RNG&#34;]
+        Sections[&#34;Weights, Muon &amp; AdamW NamedBlob Records&#34;]
+    end
+
+    Prefix --&gt; Config --&gt; Hashes --&gt; State --&gt; Sections</code></pre></details></figure>
 <hr>
 <h2 id="safety-invariants--hardening-guarantees">Safety Invariants &amp; Hardening Guarantees <a class="anchor" href="#safety-invariants--hardening-guarantees" aria-label="Link to this section">#</a></h2>
 <aside class="alert alert-important"><p class="alert-title">Important</p><ol>
