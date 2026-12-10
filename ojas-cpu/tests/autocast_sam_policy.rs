@@ -88,6 +88,7 @@ const OUTSIDE_THE_SAM_SET: &[&str] = &[
     "rope_partial_backward",
     "rope_partial_forward",
     "scale_grad",
+    "scan_f32_grads",
     "sigmoid_backward",
     "sigmoid_forward",
     "silu_backward",

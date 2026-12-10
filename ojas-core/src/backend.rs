@@ -1001,6 +1001,23 @@ pub trait BackendCore {
         crate::lend::lend_by_download(self, tensors, fold)
     }
 
+    /// Summarise each contiguous `F32` gradient tensor in `tensors` (per-tensor
+    /// squared L2 norm when `norm` is `true`, largest magnitude `|x|`, and
+    /// finiteness).
+    ///
+    /// The default delegates to [`crate::scan_f32_grads_by_lend`] (through
+    /// [`crate::lend_at`]), so host and unified-memory backends fold in place
+    /// and match the sequential host `f64` sum bit for bit. A discrete GPU
+    /// backend may override this with an opt-in multi-tensor device reduction
+    /// to avoid per-tensor host readbacks.
+    fn scan_f32_grads(
+        &self,
+        tensors: &[&Tensor],
+        norm: bool,
+    ) -> Result<Vec<crate::GradScanSummary>, OjasError> {
+        crate::lend::scan_f32_grads_by_lend(self, tensors, norm)
+    }
+
     /// A new tensor of `shape` and `dtype` on this backend, its values
     /// written once by `source` into a [`crate::HostSink`] of exactly its
     /// element count. Callers use [`crate::upload_from`], which validates the
@@ -2962,6 +2979,7 @@ macro_rules! with_backend_methods {
             op fn upload(&self, tensor: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn download(&self, tensor: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn lend_host(&self, tensors: &[&$crate::Tensor], fold: Box<dyn $crate::HostFold>) -> Result<$crate::Lent, $crate::OjasError>;
+            op fn scan_f32_grads(&self, tensors: &[&$crate::Tensor], norm: bool) -> Result<Vec<$crate::GradScanSummary>, $crate::OjasError>;
             op fn upload_from(&self, shape: &[usize], dtype: $crate::DType, source: Box<dyn $crate::HostSource>) -> Result<$crate::Sourced, $crate::OjasError>;
             op fn permute(&self, input: &$crate::Tensor, dims: &[usize]) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn embedding_forward(&self, table: &$crate::Tensor, token_ids: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
@@ -3125,6 +3143,7 @@ macro_rules! emit_in_group {
     (core, upload, $($then:tt)*) => { $($then)* };
     (core, download, $($then:tt)*) => { $($then)* };
     (core, lend_host, $($then:tt)*) => { $($then)* };
+    (core, scan_f32_grads, $($then:tt)*) => { $($then)* };
     (core, upload_from, $($then:tt)*) => { $($then)* };
     (core, sync, $($then:tt)*) => { $($then)* };
     (core, bf16_operands, $($then:tt)*) => { $($then)* };
@@ -4146,6 +4165,7 @@ pub(crate) mod tests {
             op(backend.upload(&t)),
             op(backend.download(&t)),
             op(backend.lend_host(&[&t], Box::new(NoFold)).map(drop)),
+            op(backend.scan_f32_grads(&[&t], true).map(drop)),
             op(backend
                 .upload_from(&[1], DType::F32, Box::new(NoSource))
                 .map(drop)),
@@ -4284,6 +4304,7 @@ pub(crate) mod tests {
             "upload",
             "download",
             "lend_host",
+            "scan_f32_grads",
             "upload_from",
             "permute",
             "embedding_forward",
@@ -4445,6 +4466,7 @@ pub(crate) mod tests {
                     "upload",
                     "download",
                     "lend_host",
+                    "scan_f32_grads",
                     "upload_from",
                     "sync",
                     "bf16_operands",
