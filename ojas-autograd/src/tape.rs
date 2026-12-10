@@ -288,6 +288,49 @@ enum Rec {
         seg: usize,
         part: usize,
     },
+    Sub {
+        a: usize,
+        b: usize,
+    },
+    Div {
+        a: usize,
+        b: usize,
+    },
+    Pow {
+        x: usize,
+        exponent: f32,
+    },
+    Sqrt {
+        x: usize,
+        out: usize,
+    },
+    Exp {
+        x: usize,
+        out: usize,
+    },
+    Log {
+        x: usize,
+    },
+    Dropout {
+        x: usize,
+        p: f32,
+        seed: u64,
+        stream: u64,
+        mask: Option<Tensor>,
+    },
+    MseLoss {
+        pred: usize,
+        target: usize,
+    },
+    L1Loss {
+        pred: usize,
+        target: usize,
+    },
+    HuberLoss {
+        pred: usize,
+        target: usize,
+        delta: f32,
+    },
     /// GroupNorm of `x` `[N, C, H, W]` into `groups` channel groups, with
     /// weight `w` and bias `b` `[C]`.
     GroupNorm {
@@ -650,6 +693,48 @@ impl Rec {
             Rec::SeqMean { x, key_lens } => Rec::SeqMean { x: m(x), key_lens },
             Rec::L2Norm { x, eps } => Rec::L2Norm { x: m(x), eps },
             Rec::RmsOnes { x, ones, eps } => Rec::RmsOnes { x: m(x), ones, eps },
+            Rec::Sub { a, b } => Rec::Sub { a: m(a), b: m(b) },
+            Rec::Div { a, b } => Rec::Div { a: m(a), b: m(b) },
+            Rec::Pow { x, exponent } => Rec::Pow { x: m(x), exponent },
+            Rec::Sqrt { x, out } => Rec::Sqrt {
+                x: m(x),
+                out: m(out),
+            },
+            Rec::Exp { x, out } => Rec::Exp {
+                x: m(x),
+                out: m(out),
+            },
+            Rec::Log { x } => Rec::Log { x: m(x) },
+            Rec::Dropout {
+                x,
+                p,
+                seed,
+                stream,
+                mask,
+            } => Rec::Dropout {
+                x: m(x),
+                p,
+                seed,
+                stream,
+                mask,
+            },
+            Rec::MseLoss { pred, target } => Rec::MseLoss {
+                pred: m(pred),
+                target: m(target),
+            },
+            Rec::L1Loss { pred, target } => Rec::L1Loss {
+                pred: m(pred),
+                target: m(target),
+            },
+            Rec::HuberLoss {
+                pred,
+                target,
+                delta,
+            } => Rec::HuberLoss {
+                pred: m(pred),
+                target: m(target),
+                delta,
+            },
         }
     }
 
@@ -661,6 +746,7 @@ impl Rec {
             Rec::Gate { scales, .. } => *scales = None,
             Rec::Gdn { checkpoints, .. } => *checkpoints = None,
             Rec::LinearCe { grads, .. } => *grads = None,
+            Rec::Dropout { mask, .. } => *mask = None,
             Rec::BatchNorm2d { saved, updated, .. } => {
                 *saved = None;
                 *updated = None;
@@ -1349,6 +1435,81 @@ impl<B: Backend> Tape<B> {
         })
     }
 
+    /// Elementwise `a - b` ([`ojas_core::BackendFloat::sub_forward`]).
+    pub fn sub(&mut self, a: Var, b: Var) -> Result<Var, OjasError> {
+        let a = self.index(a, "Tape::sub")?;
+        let b = self.index(b, "Tape::sub")?;
+        self.record(Rec::Sub { a, b })
+    }
+
+    /// Elementwise `a / b` ([`ojas_core::BackendFloat::div_forward`]).
+    pub fn div(&mut self, a: Var, b: Var) -> Result<Var, OjasError> {
+        let a = self.index(a, "Tape::div")?;
+        let b = self.index(b, "Tape::div")?;
+        self.record(Rec::Div { a, b })
+    }
+
+    /// Elementwise `x^exponent` ([`ojas_core::BackendFloat::pow_forward`]).
+    pub fn pow(&mut self, x: Var, exponent: f32) -> Result<Var, OjasError> {
+        let x = self.index(x, "Tape::pow")?;
+        self.record(Rec::Pow { x, exponent })
+    }
+
+    /// Elementwise `sqrt(x)` ([`ojas_core::BackendFloat::sqrt_forward`]).
+    pub fn sqrt(&mut self, x: Var) -> Result<Var, OjasError> {
+        let x = self.index(x, "Tape::sqrt")?;
+        self.record(Rec::Sqrt { x, out: 0 })
+    }
+
+    /// Elementwise `exp(x)` ([`ojas_core::BackendFloat::exp_forward`]).
+    pub fn exp(&mut self, x: Var) -> Result<Var, OjasError> {
+        let x = self.index(x, "Tape::exp")?;
+        self.record(Rec::Exp { x, out: 0 })
+    }
+
+    /// Elementwise `ln(x)` ([`ojas_core::BackendFloat::log_forward`]).
+    pub fn log(&mut self, x: Var) -> Result<Var, OjasError> {
+        let x = self.index(x, "Tape::log")?;
+        self.record(Rec::Log { x })
+    }
+
+    /// Deterministic seeded inverted dropout ([`ojas_core::BackendFloat::dropout_forward`]).
+    pub fn dropout(&mut self, x: Var, p: f32, seed: u64, stream: u64) -> Result<Var, OjasError> {
+        let x = self.index(x, "Tape::dropout")?;
+        self.record(Rec::Dropout {
+            x,
+            p,
+            seed,
+            stream,
+            mask: None,
+        })
+    }
+
+    /// Scalar `[1]` mean squared error ([`ojas_core::BackendModule::mse_loss_forward`]).
+    pub fn mse_loss(&mut self, pred: Var, target: Var) -> Result<Var, OjasError> {
+        let pred = self.index(pred, "Tape::mse_loss")?;
+        let target = self.index(target, "Tape::mse_loss")?;
+        self.record(Rec::MseLoss { pred, target })
+    }
+
+    /// Scalar `[1]` mean absolute error ([`ojas_core::BackendModule::l1_loss_forward`]).
+    pub fn l1_loss(&mut self, pred: Var, target: Var) -> Result<Var, OjasError> {
+        let pred = self.index(pred, "Tape::l1_loss")?;
+        let target = self.index(target, "Tape::l1_loss")?;
+        self.record(Rec::L1Loss { pred, target })
+    }
+
+    /// Scalar `[1]` Huber loss ([`ojas_core::BackendModule::huber_loss_forward`]).
+    pub fn huber_loss(&mut self, pred: Var, target: Var, delta: f32) -> Result<Var, OjasError> {
+        let pred = self.index(pred, "Tape::huber_loss")?;
+        let target = self.index(target, "Tape::huber_loss")?;
+        self.record(Rec::HuberLoss {
+            pred,
+            target,
+            delta,
+        })
+    }
+
     /// The masked mean over time ([`ojas_core::BackendFloat::seq_mean_forward`]): `x`
     /// `[B, T, D]` and `U32` `key_lens` `[B]`, giving `[B, D]`. The lengths
     /// are a constant, placed on the backend like [`Tape::rope`]'s tables,
@@ -1930,6 +2091,40 @@ impl<B: Backend> Tape<B> {
                 let y = be.tanh_forward(&v[x])?;
                 (y, Rec::Tanh { x, out: v.len() })
             }
+            Rec::Sub { a, b } => (be.sub_forward(&v[a], &v[b])?, rec),
+            Rec::Div { a, b } => (be.div_forward(&v[a], &v[b])?, rec),
+            Rec::Pow { x, exponent } => (be.pow_forward(&v[x], exponent)?, rec),
+            Rec::Sqrt { x, .. } => {
+                let y = be.sqrt_forward(&v[x])?;
+                (y, Rec::Sqrt { x, out: v.len() })
+            }
+            Rec::Exp { x, .. } => {
+                let y = be.exp_forward(&v[x])?;
+                (y, Rec::Exp { x, out: v.len() })
+            }
+            Rec::Log { x } => (be.log_forward(&v[x])?, rec),
+            Rec::Dropout {
+                x, p, seed, stream, ..
+            } => {
+                let (y, mask) = be.dropout_forward(&v[x], p, seed, stream)?;
+                (
+                    y,
+                    Rec::Dropout {
+                        x,
+                        p,
+                        seed,
+                        stream,
+                        mask: Some(mask),
+                    },
+                )
+            }
+            Rec::MseLoss { pred, target } => (be.mse_loss_forward(&v[pred], &v[target])?, rec),
+            Rec::L1Loss { pred, target } => (be.l1_loss_forward(&v[pred], &v[target])?, rec),
+            Rec::HuberLoss {
+                pred,
+                target,
+                delta,
+            } => (be.huber_loss_forward(&v[pred], &v[target], delta)?, rec),
             Rec::ReduceSum { x, axis, .. } => {
                 let y = be.reduce_sum(&v[x], axis)?;
                 let in_shape = v[x].shape().to_vec();
@@ -2609,6 +2804,98 @@ impl<B: Backend> Tape<B> {
                 let yv = self.values[out].clone();
                 let gx = self.backend.tanh_backward(&yv, grad)?;
                 self.acc(x, gx)
+            }
+            Rec::Sub { a, b } => {
+                let (av, bv) = (self.values[a].clone(), self.values[b].clone());
+                let (ga, gb) = self.backend.sub_backward(&av, &bv, grad)?;
+                self.acc(a, ga)?;
+                self.acc(b, gb)
+            }
+            Rec::Div { a, b } => {
+                let (av, bv) = (self.values[a].clone(), self.values[b].clone());
+                let (ga, gb) = self.backend.div_backward(&av, &bv, grad)?;
+                self.acc(a, ga)?;
+                self.acc(b, gb)
+            }
+            Rec::Pow { x, exponent } => {
+                let xv = self.values[x].clone();
+                let gx = self.backend.pow_backward(&xv, grad, exponent)?;
+                self.acc(x, gx)
+            }
+            Rec::Sqrt { x, out } => {
+                let yv = self.values[out].clone();
+                let gx = self.backend.sqrt_backward(&yv, grad)?;
+                self.acc(x, gx)
+            }
+            Rec::Exp { x, out } => {
+                let yv = self.values[out].clone();
+                let gx = self.backend.exp_backward(&yv, grad)?;
+                self.acc(x, gx)
+            }
+            Rec::Log { x } => {
+                let xv = self.values[x].clone();
+                let gx = self.backend.log_backward(&xv, grad)?;
+                self.acc(x, gx)
+            }
+            Rec::Dropout {
+                x,
+                p,
+                seed,
+                stream,
+                mask,
+            } => {
+                let mask = match mask {
+                    Some(m) => m,
+                    None => {
+                        self.backend
+                            .dropout_forward(&self.values[x], p, seed, stream)?
+                            .1
+                    }
+                };
+                let gx = self.backend.dropout_backward(&mask, grad)?;
+                self.acc(x, gx)
+            }
+            Rec::MseLoss { pred, target } => {
+                require_scalar(grad)?;
+                let raw = self
+                    .backend
+                    .mse_loss_backward(&self.values[pred], &self.values[target])?;
+                let scaled = self.scale_loss_grad(raw, grad, seed)?;
+                if !self.is_frozen(target) {
+                    let g_target = self.backend.scale_forward(&scaled, -1.0)?;
+                    self.acc(target, g_target)?;
+                }
+                self.acc(pred, scaled)
+            }
+            Rec::L1Loss { pred, target } => {
+                require_scalar(grad)?;
+                let raw = self
+                    .backend
+                    .l1_loss_backward(&self.values[pred], &self.values[target])?;
+                let scaled = self.scale_loss_grad(raw, grad, seed)?;
+                if !self.is_frozen(target) {
+                    let g_target = self.backend.scale_forward(&scaled, -1.0)?;
+                    self.acc(target, g_target)?;
+                }
+                self.acc(pred, scaled)
+            }
+            Rec::HuberLoss {
+                pred,
+                target,
+                delta,
+            } => {
+                require_scalar(grad)?;
+                let raw = self.backend.huber_loss_backward(
+                    &self.values[pred],
+                    &self.values[target],
+                    delta,
+                )?;
+                let scaled = self.scale_loss_grad(raw, grad, seed)?;
+                if !self.is_frozen(target) {
+                    let g_target = self.backend.scale_forward(&scaled, -1.0)?;
+                    self.acc(target, g_target)?;
+                }
+                self.acc(pred, scaled)
             }
             Rec::ReduceSum {
                 x,

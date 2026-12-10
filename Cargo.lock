@@ -691,6 +691,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ojas-nn"
+version = "0.1.0"
+dependencies = [
+ "ojas-autograd",
+ "ojas-core",
+ "ojas-cpu",
+ "ojas-io",
+]
+
+[[package]]
 name = "ojas-oracle"
 version = "0.1.0"
 dependencies = [
