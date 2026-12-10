@@ -467,6 +467,10 @@ impl DeviceBuffer for OtherDevice {
     fn as_any(&self) -> &dyn Any {
         self
     }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
 }
 
 fn device(cpu: &CpuBackend, shape: &[usize], dtype: DType) -> Tensor {

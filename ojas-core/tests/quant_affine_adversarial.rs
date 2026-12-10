@@ -606,6 +606,10 @@ impl DeviceBuffer for Resident {
     fn as_any(&self) -> &dyn Any {
         self
     }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
 }
 
 /// BUILD_REPORT-qv2 reviewer minor: a non-contiguous or device-resident weight or part is a

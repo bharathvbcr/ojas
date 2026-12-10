@@ -3556,6 +3556,10 @@ pub(crate) mod tests {
         fn as_any(&self) -> &dyn Any {
             self
         }
+
+        fn as_any_mut(&mut self) -> &mut dyn Any {
+            self
+        }
     }
 
     /// Implements only the required methods, so every defaulted method
@@ -5031,6 +5035,10 @@ pub(crate) mod tests {
             Ok(vec![0; len])
         }
         fn as_any(&self) -> &dyn Any {
+            self
+        }
+
+        fn as_any_mut(&mut self) -> &mut dyn Any {
             self
         }
     }

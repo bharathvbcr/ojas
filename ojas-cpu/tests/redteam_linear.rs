@@ -1020,6 +1020,10 @@ impl DeviceBuffer for FakeDevice {
     fn as_any(&self) -> &dyn Any {
         self
     }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
 }
 
 /// Device-placed operands are `Placement` with nothing charged and no

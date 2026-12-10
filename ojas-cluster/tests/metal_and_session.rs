@@ -93,6 +93,10 @@ impl DeviceBuffer for MockMappedBuffer {
     fn as_any(&self) -> &dyn Any {
         self
     }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
 }
 
 impl MappedBuffer for MockMappedBuffer {
@@ -144,6 +148,10 @@ impl DeviceBuffer for MockDiscreteDevice {
         Ok(vec![0; self.byte_len])
     }
     fn as_any(&self) -> &dyn Any {
+        self
+    }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
         self
     }
 }

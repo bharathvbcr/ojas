@@ -316,6 +316,10 @@ impl DeviceBuffer for FakeDevice {
     fn as_any(&self) -> &dyn Any {
         self
     }
+
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
 }
 
 /// A device tensor is `Placement` from both decoders and is not read back.

@@ -1951,6 +1951,10 @@ impl ojas_core::DeviceBuffer for FakeDeviceBuffer {
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
+
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
 }
 
 fn fake_device_tensor(budget: &Budget) -> Tensor {
