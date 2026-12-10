@@ -1,7 +1,7 @@
 //! Dynamic bf16 autocast for any [`Backend`].
 //!
-//! A region is a per-thread stack on one [`Autocast`] value, not a process
-//! global. Inside a [`AutocastMode::Bf16`] region, matmul-class ops round
+//! A region is a per-thread stack on one [`Autocast`] value (and any clones
+//! created from it), not a process global. Inside a [`AutocastMode::Bf16`] region, matmul-class ops round
 //! untagged f32 operands and their activation outputs, into rounded `F32`
 //! copies. A `Bf16` tensor the caller holds passes through to the
 //! matmul-class ops that take it ([`crate::BackendCore::bf16_operands`]); the region
@@ -441,8 +441,8 @@ fn pop(shared: &Shared, thread: ThreadId, id: u64) {
             shared.depth.fetch_or(POISON_BIT, Ordering::Release);
             return Ok(());
         };
-        if stack.last().is_some_and(|frame| frame.id == id) {
-            stack.pop();
+        if let Some(pos) = stack.iter().rposition(|frame| frame.id == id) {
+            stack.remove(pos);
             if stack.is_empty() {
                 state.threads.remove(&thread);
             }
@@ -456,7 +456,8 @@ fn pop(shared: &Shared, thread: ThreadId, id: u64) {
 }
 
 /// Ends one autocast region when dropped. Not `Send`: the frame belongs to
-/// the thread that entered it. Dropping out of order poisons the wrapper.
+/// the thread that entered it. Dropping guards out of order removes only the
+/// dropped guard's frame without poisoning the wrapper.
 #[must_use = "the guard ends the autocast region when dropped; bind it"]
 pub struct AutocastGuard {
     pop: Option<Box<dyn FnOnce()>>,
@@ -484,11 +485,20 @@ impl Drop for AutocastGuard {
     }
 }
 
-/// Policy wrapper. Delegates every op to `inner`. Not `Clone`: two wrappers
-/// do not share a region stack.
+/// Policy wrapper. Delegates every op to `inner`. Implements `Clone` when
+/// `B: Clone`; clones share the per-thread region stack.
 pub struct Autocast<B: Backend> {
     inner: B,
     shared: Arc<Shared>,
+}
+
+impl<B: Backend + Clone> Clone for Autocast<B> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            shared: Arc::clone(&self.shared),
+        }
+    }
 }
 
 impl<B: Backend> Autocast<B> {
@@ -2278,6 +2288,29 @@ mod tests {
         to_bf16_calls: AtomicU64,
     }
 
+    impl Clone for Rec {
+        fn clone(&self) -> Self {
+            Self {
+                budget: self.budget.clone(),
+                numerics: self.numerics,
+                casts: AtomicU64::new(self.casts.load(Ordering::Relaxed)),
+                linear_calls: AtomicU64::new(self.linear_calls.load(Ordering::Relaxed)),
+                saving_calls: AtomicU64::new(self.saving_calls.load(Ordering::Relaxed)),
+                saved_calls: AtomicU64::new(self.saved_calls.load(Ordering::Relaxed)),
+                grad_bits: AtomicU32::new(self.grad_bits.load(Ordering::Relaxed)),
+                seen_input: AtomicU32::new(self.seen_input.load(Ordering::Relaxed)),
+                seen_weight: AtomicU32::new(self.seen_weight.load(Ordering::Relaxed)),
+                seen_bias: AtomicU32::new(self.seen_bias.load(Ordering::Relaxed)),
+                seen_attn: AtomicU32::new(self.seen_attn.load(Ordering::Relaxed)),
+                seen_k: AtomicU32::new(self.seen_k.load(Ordering::Relaxed)),
+                seen_lse: AtomicU32::new(self.seen_lse.load(Ordering::Relaxed)),
+                scale_bits: AtomicU32::new(self.scale_bits.load(Ordering::Relaxed)),
+                bf16_ops: self.bf16_ops,
+                to_bf16_calls: AtomicU64::new(self.to_bf16_calls.load(Ordering::Relaxed)),
+            }
+        }
+    }
+
     impl Rec {
         fn new(budget: Budget) -> Self {
             Self {
@@ -3209,7 +3242,7 @@ mod tests {
     }
 
     #[test]
-    fn guard_is_not_send_and_autocast_is_not_clone() {
+    fn guard_is_not_send_and_autocast_clone_shares_region_state() {
         trait AmbiguousIfSend<A> {
             fn some_item() {}
         }
@@ -3217,12 +3250,26 @@ mod tests {
         impl<T: ?Sized + Send> AmbiguousIfSend<u8> for T {}
         let _ = <AutocastGuard as AmbiguousIfSend<_>>::some_item;
 
-        trait AmbiguousIfClone<A> {
-            fn some_item() {}
-        }
-        impl<T: ?Sized> AmbiguousIfClone<()> for T {}
-        impl<T: Clone> AmbiguousIfClone<u8> for T {}
-        let _ = <Autocast<Rec> as AmbiguousIfClone<_>>::some_item;
+        let a = Autocast::new(Rec::new(Budget::new(1 << 12)));
+        let b = a.clone();
+        assert!(!a.autocast_enabled().unwrap());
+        assert!(!b.autocast_enabled().unwrap());
+
+        let g1 = a.autocast_region(AutocastMode::Bf16).unwrap();
+        assert!(a.autocast_enabled().unwrap());
+        assert!(b.autocast_enabled().unwrap());
+
+        let g2 = b.autocast_region(AutocastMode::Off).unwrap();
+        assert!(!a.autocast_enabled().unwrap());
+        assert!(!b.autocast_enabled().unwrap());
+
+        drop(g2);
+        assert!(a.autocast_enabled().unwrap());
+        assert!(b.autocast_enabled().unwrap());
+
+        drop(g1);
+        assert!(!a.autocast_enabled().unwrap());
+        assert!(!b.autocast_enabled().unwrap());
     }
 
     #[test]
@@ -3336,38 +3383,42 @@ mod tests {
     }
 
     #[test]
-    fn non_lifo_drop_poisons_every_thread_and_leaves_accessors() {
+    fn non_lifo_drop_removes_only_its_frame_and_stays_usable() {
         let (autocast, _) = wrap(1 << 16);
         let first = autocast.autocast_region(AutocastMode::Bf16).unwrap();
         let second = autocast.autocast_region(AutocastMode::Off).unwrap();
+        assert!(!autocast.autocast_enabled().unwrap());
+
+        // Drop the outer guard first: only `first` is removed, `second` stays active,
+        // and the wrapper is not poisoned.
         drop(first);
         let depth = autocast.shared.depth.load(Ordering::Acquire);
-        assert_ne!(depth & POISON_BIT, 0);
-        assert_eq!(depth & !POISON_BIT, 2);
+        assert_eq!(depth & POISON_BIT, 0);
+        assert_eq!(depth & !POISON_BIT, 1);
+        assert!(!autocast.autocast_enabled().unwrap());
+
+        // Drop the remaining guard: depth returns to 0 and ops still run.
         drop(second);
-        assert_eq!(
-            autocast.shared.depth.load(Ordering::Acquire) & !POISON_BIT,
-            2
-        );
-        assert!(matches!(
-            autocast.autocast_enabled(),
-            Err(OjasError::Poisoned)
-        ));
-        assert_eq!(autocast.id(), BackendId::Cpu);
-        assert_eq!(autocast.numerics(), Numerics::Exact);
-        let _ = autocast.budget();
+        assert_eq!(autocast.shared.depth.load(Ordering::Acquire), 0);
+        assert!(!autocast.autocast_enabled().unwrap());
+
+        // Three-deep middle drop: outer Bf16, middle Off, inner Bf16.
+        let g1 = autocast.autocast_region(AutocastMode::Bf16).unwrap();
+        let g2 = autocast.autocast_region(AutocastMode::Off).unwrap();
+        let g3 = autocast.autocast_region(AutocastMode::Bf16).unwrap();
+        assert!(autocast.autocast_enabled().unwrap());
+        drop(g2);
+        assert_eq!(autocast.shared.depth.load(Ordering::Acquire), 2);
+        assert!(autocast.autocast_enabled().unwrap());
+        drop(g3);
+        assert_eq!(autocast.shared.depth.load(Ordering::Acquire), 1);
+        assert!(autocast.autocast_enabled().unwrap());
         let x = host(autocast.budget(), ONE);
-        let err = autocast.linear_forward(&x, &x).unwrap_err();
-        assert!(matches!(err, OjasError::Poisoned));
-        assert_eq!(autocast.inner.linear_calls.load(Ordering::Relaxed), 0);
-        let autocast = Arc::new(autocast);
-        let err = thread::spawn({
-            let autocast = Arc::clone(&autocast);
-            move || autocast.sync().unwrap_err()
-        })
-        .join()
-        .unwrap();
-        assert!(matches!(err, OjasError::Poisoned));
+        autocast.linear_forward(&x, &x).unwrap();
+        assert_eq!(autocast.inner.linear_calls.load(Ordering::Relaxed), 1);
+        drop(g1);
+        assert_eq!(autocast.shared.depth.load(Ordering::Acquire), 0);
+        assert!(!autocast.autocast_enabled().unwrap());
     }
 
     #[test]
