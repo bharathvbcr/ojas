@@ -10,12 +10,12 @@ Related pages: [why-ojas](why-ojas.md), [getting-started](getting-started.md), [
 
 ## 1. Backend coverage
 
-The canonical per-method table is [op-coverage.md](../op-coverage.md) (118 trait methods, one row each, read at the 2026-11-23 land). This section gives the shape of the gaps, not the cells.
+The canonical per-method table is [op-coverage.md](../op-coverage.md) (120 trait methods, one row each, including `lend_host` and `upload_from`). This section gives the shape of the gaps, not the cells.
 
 | Backend | Compute | The main limits |
 | :--- | :--- | :--- |
-| CPU (`CpuBackend`) | Every trait method computes; the audit found no `Unsupported` in `ojas-cpu/src/backend.rs` (op-coverage.md, "Implemented" definition) | Slowest backend for GPU-sized work. bf16 accumulation is not available (README.md:69; see section 3) |
-| Metal (macOS only) | Most methods; 116 of 118 per docs/backends.md:71 at the 2026-11-23 land | Head dim at most 256 on most attention paths, one method that refuses (`group_norm_backward`), several data-dependent refusals, macOS and Metal 4 only |
+| CPU (`CpuBackend`) | Every trait method computes; 110 overrides of 120 (`ojas-cpu/src/backend.rs`, 10 trait defaults; no `Unsupported`) | Slowest backend for GPU-sized work. bf16 accumulation is not available (README.md:69; see section 3) |
+| Metal (macOS only) | Most methods; 118 of 120 per docs/backends.md:71 and docs/op-coverage.md | Head dim up to 512 in causal forward (and non-causal `attention_forward` routed to tessl `encoder_attn`), 256 otherwise; one method that refuses (`group_norm_backward`), several data-dependent refusals, macOS and Metal 4 only |
 | wgpu | Training and decode for the nanolab GPT; the Qwen3.5 hybrid ops (conv1d + SiLU, gated RMSNorm, partial RoPE, sigmoid, GDN log decay, chunked GDN) at a tolerance, not bits, with a Tape layer test; no SAM or encoder ops, no Qwen3.5 `TapeStepProvider` run on it | Refuses the ops listed below by name; CPU adapters refused unless opted in |
 | HIP | None. `ojas-hip` is a copy probe, not a `Backend` | Planned only |
 
@@ -36,9 +36,9 @@ A private CUDA extension exists outside this repository and is not part of it; o
 
 ### 1.4 Metal
 
-- **Refusing methods.** On main the trait defaults still refuse `relu_backward`, `slice_backward`, `interpolate_bilinear_backward` and `group_norm_backward` (docs/backends.md:71; a `rg` of `ojas-metal/src/backend.rs` found no `fn` for these four). The unmerged branch gp/kw-cnn-ops adds Metal `relu_backward` and `slice_backward` and a bilinear backward (BUILD_REPORT-kw-2026-11-22.md); that is not on main.
+- **Refusing methods.** On main, `MetalBackend` overrides 118 of the 120 `Backend` methods: `group_norm_backward` is the only trait default that refuses (`autocast_region` is a trait default on every backend). `relu_backward`, `slice_backward`, and `interpolate_bilinear_backward` are implemented in `ojas-metal/src/backend.rs`.
 - **Data-dependent refusals ("Partial").** Examples: `conv2d_forward` refuses dilation other than 1 and groups other than 1 or depthwise; `chunked_gdn_forward` needs key dim 128 and a value dim that is a multiple of 16; `dequant_affine_bf16` refuses an operand window at a non-zero byte offset; an upload of a mapped buffer that is not a tessl `SharedBuf` is refused (docs/op-coverage.md, the UMA warning's 2026-11-02 update) (docs/op-coverage.md rows 266, 276 and 301).
-- **Head dim.** Attention refuses head dim above 256 with `UnsupportedHeadDim` (`METAL_MAX_HEAD_DIM`; docs/op-coverage.md:177). The kw run added a causal width-512 forward kernel on branch gp/kw-attn-width512 only; the backward stays at 256 (BUILD_REPORT-kw-2026-11-22.md). Unmerged.
+- **Head dim.** Causal attention forward runs up to head dim 512 (`METAL_MAX_HEAD_DIM`, as does a non-causal `attention_forward` routed to tessl's `encoder_attn`). The backward, cached attention, and general forward kernels stop at 256 (`METAL_MAX_GENERAL_HEAD_DIM`) and refuse larger head dims with `UnsupportedHeadDim` (`ojas-metal/src/lib.rs:4-7`).
 - **Deferred faults.** Metal and wgpu report a non-finite fault at the next sync point, not at the op that produced it, so a fault in op A surfaces on the next `sync`, `download` or `clip_grad_norm`, naming the first faulting op in recording order. A raw `Tensor::to_host` does not report or clear it. Faults are per backend, not per caller; callers needing isolation open one backend each (docs/metal-deferred-faults.md:§2, items 2-4 and §2.1). An encode error discards the whole open command buffer and loses other calls' pending faults (docs/metal-deferred-faults.md:342, §9.2, "An encode error discards earlier work"). Phase B is implemented; its remaining gaps are upload waits above 64 KiB for F32 or BF16 and an un-remeasured memory-cap wait split at 124M (docs/metal-deferred-faults.md:431-436, §9.4). The 2026-11-16 dated note says many file:line citations in §§1-8 have drifted (docs/metal-deferred-faults.md:7).
 - **Platform.** The `ojas-metal` crate builds a stub whose `MetalBackend::new` returns `OjasError::Unsupported` on any non-macOS target or without the `metal` feature (ojas-metal/Cargo.toml:3-12; ojas-metal/src/lib.rs:59). Selecting Metal with no device fails closed; there is no CPU fallback (README.md:37).
 - **CI never runs the real Metal tests.** Linux builds the stub and the macOS job uses `--exclude ojas-metal` (section 6).

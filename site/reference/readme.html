@@ -78,6 +78,16 @@
 <summary class="lg:hidden">Reference pages</summary>
 <nav class="ref-nav" aria-label="Reference">
 <a href="./" class="ref-nav-home">All reference pages</a>
+<p class="ref-nav-cat">Handbook</p>
+<ul>
+<li><a href="handbook-readme.html">ojas guide</a></li>
+<li><a href="handbook-for-ai-agents.html">Field guide for AI coding agents</a></li>
+<li><a href="handbook-getting-started.html">Getting started with ojas</a></li>
+<li><a href="handbook-limitations-and-known-issues.html">Limitations and known issues</a></li>
+<li><a href="handbook-specifications.html">ojas specifications: the contracts in one place</a></li>
+<li><a href="handbook-using-ojas.html">Using ojas: a feature guide</a></li>
+<li><a href="handbook-why-ojas.html">Why ojas</a></li>
+</ul>
 <p class="ref-nav-cat">Design and contracts</p>
 <ul>
 <li><a href="adapter-checkpoint.html">Adapter checkpoint, layout version 1</a></li>
@@ -153,7 +163,7 @@
 <ul>
 <li><strong><a href="https://github.com/bharathvbcr/tessl" rel="noopener">tessl</a></strong>: Dedicated Apple Silicon / Metal 4 acceleration extension and Mac inference engine (MPP TensorOps <code>matmul2d</code>, unified memory allocator, ICB decode, MLX quantization, EmbeddingGemma 2 multimodal towers, and canonical Metal compute kernels for <code>ojas-metal</code>).
 </li>
-<li><strong><a href="https://github.com/bharathvbcr/sparsl" rel="noopener">sparsl</a></strong>: Dedicated Sparse Computing extension (CSR/CSC sparse matrix representations, deterministic SpMV, affine prefix scans, event-driven simulation, and structured sparsity).
+<li><strong><a href="https://github.com/bharathvbcr/sparsl" rel="noopener">sparsl</a></strong>: Planned Sparse Computing extension (CSR/CSC sparse matrix representations, deterministic SpMV, affine prefix scans, event-driven simulation, and structured sparsity). Integration with <code>ojas</code> is planned only; no <code>ojas</code> code or Cargo manifest depends on <code>sparsl</code>.
 </li>
 </ul>
 <aside class="alert alert-note"><p class="alert-title">Note</p><p><strong>Modularity Rationale:</strong> ojas, tessl, and sparsl are intentionally developed across separate checkouts and crates to guarantee:</p>
@@ -188,7 +198,7 @@
 </ul>
 <p><strong>What runs today:</strong></p>
 <ul>
-<li>Coverage differs by backend; <a href="op-coverage.html"><code>docs/op-coverage.md</code></a> has one row per <code>Backend</code> method (118, read at the 2026-11-23 land). The CPU overrides 108 of the 118; its other ten are trait defaults: host behaviour for <code>upload</code>, <code>download</code>, <code>cast_bf16</code>, <code>to_bf16</code>, <code>to_f32</code>, <code>argmax_rows</code> and <code>topk_rows</code>, a constant for <code>sync</code>, <code>autocast_region</code> (which refuses <code>Bf16</code>), and <code>causal_sdpa_backward_recompute</code>, which composes the causal SDPA forward and backward. Metal overrides 116: <code>group_norm_backward</code> is a trait default that refuses, and <code>autocast_region</code> is a default on every backend. wgpu runs the nanolab GPT op set and the Qwen3.5 hybrid-layer ops (causal conv1d+SiLU, chunked GDN, gated RMSNorm, partial RoPE, sigmoid and GDN log-decay, each a tolerance match to the CPU rather than bit for bit), and refuses the encoder and spatial ops. On wgpu, tiled GEMM (<code>gemm.wgsl</code>) keeps each lane&#39;s outputs in explicit <code>vec4&lt;f32&gt;</code> accumulators (four on the 64x64 tile, sixteen on the 128x128 tile) and reads or writes a whole <code>vec4</code> when all four elements are in bounds, with per-element guards at the edges; FlashAttention-2 (<code>attention.wgsl</code>, expanded by <code>ojas-kernels/src/source.rs</code>) holds its accumulators in generated <code>vec4&lt;f32&gt;</code> registers and runs the head-dimension loop (<code>d4</code>) outside the unrolled key columns (<code>c</code>); on Metal, RMSNorm, LayerNorm, RoPE, Per-Head Gate, and FlashAttention fold <code>ST_IN</code>/<code>ST_OUT</code> finiteness checks in-kernel (<code>ojas-metal/kernels/ojas_backend.metal</code>).
+<li>Coverage differs by backend; <a href="op-coverage.html"><code>docs/op-coverage.md</code></a> has one row per <code>Backend</code> method (120, including <code>lend_host</code> and <code>upload_from</code>). The CPU overrides 110 of the 120; its other ten are trait defaults: host behaviour for <code>upload</code>, <code>download</code>, <code>cast_bf16</code>, <code>to_bf16</code>, <code>to_f32</code>, <code>argmax_rows</code> and <code>topk_rows</code>, a constant for <code>sync</code>, <code>autocast_region</code> (which refuses <code>Bf16</code>), and <code>causal_sdpa_backward_recompute</code>, which composes the causal SDPA forward and backward. Metal overrides 118 of 120: <code>group_norm_backward</code> is a trait default that refuses, and <code>autocast_region</code> is a default on every backend. wgpu runs the nanolab GPT op set and the Qwen3.5 hybrid-layer ops (causal conv1d+SiLU, chunked GDN, gated RMSNorm, partial RoPE, sigmoid and GDN log-decay, each a tolerance match to the CPU rather than bit for bit), and refuses the encoder and spatial ops. On wgpu, tiled GEMM (<code>gemm.wgsl</code>) keeps each lane&#39;s outputs in explicit <code>vec4&lt;f32&gt;</code> accumulators (four on the 64x64 tile, sixteen on the 128x128 tile) and reads or writes a whole <code>vec4</code> when all four elements are in bounds, with per-element guards at the edges; FlashAttention-2 (<code>attention.wgsl</code>, expanded by <code>ojas-kernels/src/source.rs</code>) holds its accumulators in generated <code>vec4&lt;f32&gt;</code> registers and runs the head-dimension loop (<code>d4</code>) outside the unrolled key columns (<code>c</code>); on Metal, RMSNorm, LayerNorm, RoPE, Per-Head Gate, and FlashAttention fold <code>ST_IN</code>/<code>ST_OUT</code> finiteness checks in-kernel (<code>ojas-metal/kernels/ojas_backend.metal</code>).
 </li>
 <li>General attention (<code>attention_forward</code>, <code>attention_forward_saving</code>, <code>attention_backward</code>): bidirectional self-attention, cross-attention ($T_q \ne T_k$), broadcastable additive score bias with dedicated gradient pass, and per-batch key-length masks. On Metal: routed to <code>tessl encoder_attn</code> at D=32/64 for self-attention ($T_q = T_k$), native decoupled $T_q \times T_k$ TensorOps flash cross-attention (<code>ojas_attn_fwd_d32</code> and <code>ojas_attn_fwd_d64</code>, without $O(m^2)$ pad-q zero-padding), tile-register additive logit bias (<code>boxRPB</code> via buffers <code>13..18</code>), split-K tiled attention (<code>ojas_xattn_part_dD</code>/<code>combine</code>) for short queries or D=16, and scalar fallback.
 </li>
@@ -327,7 +337,7 @@ License:         MIT OR Apache-2.0</code></pre></div>
 
     subgraph ModularExtensions[&#34;Modular Compute Extensions (Dedicated Checkouts)&#34;]
         TesslExt[&#34;tessl (Metal 4 Extension &amp; Mac Inference)\nMPP TensorOps, SharedBuf UMA, KV Caches, EmbeddingGemma 2&#34;]
-        SparslExt[&#34;sparsl (Sparse Computing Extension)\nDeterministic SpMV, CSR/CSC, Affine Scans, Event Simulation&#34;]
+        SparslExt[&#34;sparsl (Planned Sparse Computing Extension)\nDeterministic SpMV, CSR/CSC, Affine Scans, Event Simulation (not wired in ojas)&#34;]
     end
 
     GoApp --&gt; Gusset
@@ -454,15 +464,15 @@ License:         MIT OR Apache-2.0</code></pre></div>
 </li>
 </ul>
 <ul>
-<li><strong>Sparse Computing Extension (<code>sparsl</code>):</strong>
+<li><strong>Sparse Computing Extension (<code>sparsl</code> — planned, not yet wired in <code>ojas</code>):</strong>
 <ul>
-<li><strong>Role:</strong> Deterministic sparse and scan compute kernels for event-driven simulation, structured sparsity, and sparse neural execution.
+<li><strong>Role:</strong> Standalone sparse and scan compute repository for deterministic event-driven simulation, structured sparsity, and sparse neural execution.
 </li>
 <li><strong>Representations &amp; Operations:</strong> Compressed Sparse Row (CSR) and Column (CSC) matrix representations, deterministic Sparse Matrix-Vector multiplication (SpMV), chunked prefix scans over affine maps, and structure-of-arrays column buffers.
 </li>
 <li><strong>Honesty Invariant &amp; Fail-Closed Gates:</strong> Backends cannot silently degrade or substitute CPU execution; every <code>SparseOp</code> validates column indices against matrix extents before dispatch.
 </li>
-<li><strong>Deep Learning Interop:</strong> Provides sparse gradient masks, dynamic sparse recompute maps, and event gating (<code>st-gate</code>) for sparse neural architectures.
+<li><strong>Deep Learning Interop (Planned):</strong> Integration with <code>ojas</code> (sparse gradient masks, dynamic sparse recompute maps, and event gating) is planned only and is not currently wired in <code>ojas</code> Rust/Go code or Cargo manifests.
 </li>
 </ul>
 </li>
@@ -581,7 +591,7 @@ License:         MIT OR Apache-2.0</code></pre></div>
 <tr><td><a href="crate-ojas-core.html"><code>ojas-core</code></a></td><td>Core tensor engine &amp; invariants</td><td><code>Tensor</code> (host &amp; device, typed host storage), <code>Backend</code> (<code>optimizer_scratch_bytes</code>), <code>Numerics</code>, <code>Budget</code> (<code>peak_bytes</code>, <code>reset_peak</code>, <code>check_room</code>), <code>DType</code>, <code>OjasError</code>, <code>shapes</code> validators</td><td>356 passed, 6 ignored</td></tr>
 <tr><td><a href="crate-ojas-cpu.html"><code>ojas-cpu</code></a></td><td>High-performance CPU backend</td><td><code>CpuBackend</code>, <code>with_threads</code>, <code>with_numerics</code>, packed GEMM, Accelerate BLAS, cosine and WSD schedules, pointwise parallel, budget scratch &amp; pool stress</td><td>634 passed, 19 ignored</td></tr>
 <tr><td><a href="crate-ojas-simd.html"><code>ojas-simd</code></a></td><td>SIMD GEMM &amp; NEON vector kernels</td><td>NEON GEMM, AVX2, <code>sgemm_accelerate</code>, <code>gather_embedding_rows</code>, <code>split_nanolab_head_pairs_append</code>, token bands, vDSP, vForce</td><td>61 passed</td></tr>
-<tr><td><a href="crate-ojas-metal.html"><code>ojas-metal</code></a></td><td>Apple Silicon Metal backend</td><td><code>MetalBackend</code> (116 of 118 <code>Backend</code> methods; tiled attention, D ≤ 512 causal forward and D ≤ 256 otherwise, grouped-query; opt-in <code>with_bf16_accumulation</code>; deferred faults; training step)</td><td>855 passed, 24 ignored</td></tr>
+<tr><td><a href="crate-ojas-metal.html"><code>ojas-metal</code></a></td><td>Apple Silicon Metal backend</td><td><code>MetalBackend</code> (118 of 120 <code>Backend</code> methods; tiled attention, D ≤ 512 causal forward and D ≤ 256 otherwise, grouped-query; opt-in <code>with_bf16_accumulation</code>; deferred faults; training step)</td><td>855 passed, 24 ignored</td></tr>
 <tr><td><a href="crate-ojas-wgpu.html"><code>ojas-wgpu</code></a></td><td>Portable WGSL backend</td><td><code>WgpuBackend</code> (device-resident WGSL compute; Muon NS5; named first fault; linear CE)</td><td>351 passed, 7 ignored</td></tr>
 <tr><td><a href="crate-ojas-kernels.html"><code>ojas-kernels</code></a></td><td>Shared kernel geometry &amp; sources</td><td>Launch geometry, kernel source, NaN-safe parity harness</td><td>18 passed</td></tr>
 <tr><td><a href="crate-ojas-autograd.html"><code>ojas-autograd</code></a></td><td>Reverse-mode tape &amp; gradcheck</td><td><code>Tape</code>, <code>Var</code>, <code>backward_seeded</code>, <code>take_grad</code>, fused head, <code>central_diff</code> (f64 oracle)</td><td>228 passed, 1 ignored</td></tr>
@@ -728,6 +738,25 @@ cd go &amp;&amp; PKG_CONFIG_PATH=&#34;$PWD&#34; go test -a -tags gusset_pkgconfi
 </aside>
 <hr>
 <h2 id="documentation--web-directory">Documentation &amp; Web Directory <a class="anchor" href="#documentation--web-directory" aria-label="Link to this section">#</a></h2>
+<h3 id="handbook">Handbook <a class="anchor" href="#handbook" aria-label="Link to this section">#</a></h3>
+<p>Start here for onboarding, setup, contracts, and known limits (also published under <code>site/reference/</code>):</p>
+<ul>
+<li><a href="handbook-readme.html"><code>docs/handbook/README.md</code></a> — Handbook index, reading paths, and map of the docs.
+</li>
+<li><a href="handbook-why-ojas.html"><code>docs/handbook/why-ojas.md</code></a> — Why ojas exists, its principles, scope and non-goals, and the ecosystem.
+</li>
+<li><a href="handbook-getting-started.html"><code>docs/handbook/getting-started.md</code></a> — Checkout layout, toolchains, first build, and first run.
+</li>
+<li><a href="handbook-using-ojas.html"><code>docs/handbook/using-ojas.md</code></a> — Feature guide for Rust and Go callers.
+</li>
+<li><a href="handbook-specifications.html"><code>docs/handbook/specifications.md</code></a> — The contracts: errors, budgets, shapes, numerics, and checkpoints.
+</li>
+<li><a href="handbook-limitations-and-known-issues.html"><code>docs/handbook/limitations-and-known-issues.md</code></a> — What does not work, what is unverified, and known limits.
+</li>
+<li><a href="handbook-for-ai-agents.html"><code>docs/handbook/for-ai-agents.md</code></a> — How a coding agent should navigate, change, and verify this repo.
+</li>
+</ul>
+<h3 id="reference--architecture">Reference &amp; Architecture <a class="anchor" href="#reference--architecture" aria-label="Link to this section">#</a></h3>
 <ul>
 <li><a href="https://ojas.vbcr.dev" rel="noopener"><strong>Interactive Documentation</strong></a> (<a href="../"><code>site/index.html</code></a>) — Live labs for determinism, memory budgets, device refusal, the panic firewall, and checked shapes, plus the benchmark comparison.
 </li>
@@ -816,6 +845,8 @@ cd go &amp;&amp; PKG_CONFIG_PATH=&#34;$PWD&#34; go test -a -tags gusset_pkgconfi
 <li><a href="#verification--test-commands">Verification &amp; Test Commands</a></li>
 <li class="sub"><a href="#in-process-go-client-tests">In-Process Go Client Tests</a></li>
 <li><a href="#documentation--web-directory">Documentation &amp; Web Directory</a></li>
+<li class="sub"><a href="#handbook">Handbook</a></li>
+<li class="sub"><a href="#reference--architecture">Reference &amp; Architecture</a></li>
 <li><a href="#topics--discoverability">Topics &amp; Discoverability</a></li>
 <li><a href="#license--acknowledgements">License &amp; Acknowledgements</a></li>
 </ol></nav>

@@ -47,6 +47,7 @@ type category struct {
 }
 
 var categories = []category{
+	{"handbook", "Handbook", "Onboarding guides: why ojas exists, getting started, using the APIs, contracts, and known limits."},
 	{"design", "Design and contracts", "How the engine is put together and the rules every backend follows."},
 	{"status", "Status and plans", "What passes today, what is planned, and the limits that remain."},
 	{"bench", "Benchmarks", "Raw tables and commands behind the numbers on the home page."},
@@ -291,6 +292,18 @@ func collect(tracked trackedSet, members []string) ([]*doc, error) {
 		}
 		out = append(out, &doc{Slug: slug, Src: filepath.ToSlash(p), Cat: cat})
 	}
+	handbookMds, err := filepath.Glob("docs/handbook/*.md")
+	if err != nil {
+		return nil, err
+	}
+	for _, p := range handbookMds {
+		sl := filepath.ToSlash(p)
+		if _, ok := tracked[sl]; !ok {
+			continue
+		}
+		base := strings.ToLower(strings.TrimSuffix(filepath.Base(p), ".md"))
+		out = append(out, &doc{Slug: "handbook-" + base, Src: sl, Cat: "handbook"})
+	}
 	for _, dir := range members {
 		p := dir + "/README.md"
 		if _, ok := tracked[p]; !ok {
@@ -308,8 +321,10 @@ func collect(tracked trackedSet, members []string) ([]*doc, error) {
 		if a.Cat != b.Cat {
 			return order[a.Cat] < order[b.Cat]
 		}
-		if (a.Slug == "readme") != (b.Slug == "readme") {
-			return a.Slug == "readme"
+		aIndex := a.Slug == "readme" || a.Slug == "handbook-readme"
+		bIndex := b.Slug == "readme" || b.Slug == "handbook-readme"
+		if aIndex != bIndex {
+			return aIndex
 		}
 		return a.Slug < b.Slug
 	})

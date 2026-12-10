@@ -2,6 +2,13 @@
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
   <url><loc>https://ojas.vbcr.dev/</loc></url>
   <url><loc>https://ojas.vbcr.dev/reference/</loc></url>
+  <url><loc>https://ojas.vbcr.dev/reference/handbook-readme.html</loc></url>
+  <url><loc>https://ojas.vbcr.dev/reference/handbook-for-ai-agents.html</loc></url>
+  <url><loc>https://ojas.vbcr.dev/reference/handbook-getting-started.html</loc></url>
+  <url><loc>https://ojas.vbcr.dev/reference/handbook-limitations-and-known-issues.html</loc></url>
+  <url><loc>https://ojas.vbcr.dev/reference/handbook-specifications.html</loc></url>
+  <url><loc>https://ojas.vbcr.dev/reference/handbook-using-ojas.html</loc></url>
+  <url><loc>https://ojas.vbcr.dev/reference/handbook-why-ojas.html</loc></url>
   <url><loc>https://ojas.vbcr.dev/reference/adapter-checkpoint.html</loc></url>
   <url><loc>https://ojas.vbcr.dev/reference/adaptive-resources.html</loc></url>
   <url><loc>https://ojas.vbcr.dev/reference/architecture.html</loc></url>

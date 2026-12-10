@@ -1,0 +1,398 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Limitations and known issues · ojas reference</title>
+  <meta name="description" content="_Read at ojas d405669 plus the uncommitted working tree, 2026-11-22. Claims carry file:line evidence; where code and this page disagree, the code wins._">
+  <meta name="keywords" content="ojas, limitations and known issues, rust deep learning, machine learning, pytorch alternative, neural network, autograd, tensors, metal, wgpu">
+  <meta name="author" content="Bharath Chandra Vaddaram">
+  <meta name="robots" content="index, follow">
+  <meta name="theme-color" content="#08080a">
+  <link rel="canonical" href="https://ojas.vbcr.dev/reference/handbook-limitations-and-known-issues.html">
+  <meta property="og:type" content="article">
+  <meta property="og:site_name" content="ojas">
+  <meta property="og:url" content="https://ojas.vbcr.dev/reference/handbook-limitations-and-known-issues.html">
+  <meta property="og:title" content="Limitations and known issues · ojas reference">
+  <meta property="og:description" content="_Read at ojas d405669 plus the uncommitted working tree, 2026-11-22. Claims carry file:line evidence; where code and this page disagree, the code wins._">
+  <meta property="og:image" content="https://ojas.vbcr.dev/assets/ojas-og.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="Limitations and known issues · ojas reference">
+  <meta property="og:locale" content="en_US">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Limitations and known issues · ojas reference">
+  <meta name="twitter:description" content="_Read at ojas d405669 plus the uncommitted working tree, 2026-11-22. Claims carry file:line evidence; where code and this page disagree, the code wins._">
+  <meta name="twitter:image" content="https://ojas.vbcr.dev/assets/ojas-og.png">
+  <meta name="twitter:image:alt" content="Limitations and known issues · ojas reference">
+  <link rel="icon" href="../assets/favicon-32.png" type="image/png" sizes="32x32">
+  <link rel="apple-touch-icon" href="../assets/apple-touch-icon.png" sizes="180x180">
+  <link rel="manifest" href="../site.webmanifest">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Fira+Code:wght@400;500;600&family=Plus+Jakarta+Sans:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>tailwind.config={darkMode:'class',theme:{extend:{colors:{brand:{50:'#fff1f2',100:'#ffe4e6',200:'#fecdd3',300:'#fda4af',400:'#fb7185',500:'#f43f5e',600:'#e11d48',700:'#be123c',800:'#9f1239',900:'#881337',950:'#4c0519',crimson:'#ff2d55',ruby:'#d90429',flame:'#ff4b2b',glow:'#ff3366'}},fontFamily:{sans:['"Plus Jakarta Sans"','system-ui','-apple-system','sans-serif'],mono:['"Fira Code"','ui-monospace','monospace']},boxShadow:{'glow-red':'0 0 35px -5px rgba(255,45,85,0.35)','glow-subtle':'0 0 20px -5px rgba(255,45,85,0.15)'}}}}</script>
+  <link rel="stylesheet" href="../assets/ojas.css">
+  <link rel="stylesheet" href="../assets/reference.css">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "TechArticle",
+    "headline": "Limitations and known issues · ojas reference",
+    "description": "_Read at ojas d405669 plus the uncommitted working tree, 2026-11-22. Claims carry file:line evidence; where code and this page disagree, the code wins._",
+    "url": "https://ojas.vbcr.dev/reference/handbook-limitations-and-known-issues.html",
+    "image": "https://ojas.vbcr.dev/assets/ojas-og.png",
+    "author": {
+      "@type": "Person",
+      "name": "Bharath Chandra Vaddaram",
+      "url": "https://bharath.vbcr.dev/"
+    },
+    "publisher": {
+      "@type": "Organization",
+      "name": "ojas",
+      "url": "https://ojas.vbcr.dev"
+    }
+  }
+  </script>
+</head>
+<body class="font-sans antialiased bg-[#08080a] text-slate-100 min-h-screen relative bg-grid">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="sticky top-0 z-50 glass-nav">
+    <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-3">
+      <a href="../" class="flex items-center gap-3 shrink-0">
+        <img src="../assets/ojas-tile-512.png" alt="ojas" class="w-9 h-9" width="36" height="36">
+        <span class="text-xl font-extrabold tracking-wider font-mono text-gradient-red">ojas</span>
+      </a>
+      <nav class="flex items-center gap-1 text-sm" aria-label="Site">
+        <a href="../#labs" class="hidden sm:inline px-2.5 py-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/5 transition">Labs</a>
+        <a href="../#benchmarks" class="hidden sm:inline px-2.5 py-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/5 transition">Benchmarks</a>
+        <a href="../#guide" class="px-2.5 py-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/5 transition">Guide</a>
+        <a href="./" class="px-2.5 py-1.5 rounded-lg text-white bg-white/10 transition" aria-current="page">Reference</a>
+        <a href="https://github.com/bharathvbcr/ojas" rel="noopener" class="px-2.5 py-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/5 transition">GitHub</a>
+      </nav>
+    </div>
+  </header>
+  <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 grid lg:grid-cols-[16rem_minmax(0,1fr)] xl:grid-cols-[16rem_minmax(0,1fr)_13rem] gap-8">
+    <aside class="ref-side"><details class="lg:open-always" open>
+<summary class="lg:hidden">Reference pages</summary>
+<nav class="ref-nav" aria-label="Reference">
+<a href="./" class="ref-nav-home">All reference pages</a>
+<p class="ref-nav-cat">Handbook</p>
+<ul>
+<li><a href="handbook-readme.html">ojas guide</a></li>
+<li><a href="handbook-for-ai-agents.html">Field guide for AI coding agents</a></li>
+<li><a href="handbook-getting-started.html">Getting started with ojas</a></li>
+<li><a href="handbook-limitations-and-known-issues.html" class="current" aria-current="page">Limitations and known issues</a></li>
+<li><a href="handbook-specifications.html">ojas specifications: the contracts in one place</a></li>
+<li><a href="handbook-using-ojas.html">Using ojas: a feature guide</a></li>
+<li><a href="handbook-why-ojas.html">Why ojas</a></li>
+</ul>
+<p class="ref-nav-cat">Design and contracts</p>
+<ul>
+<li><a href="adapter-checkpoint.html">Adapter checkpoint, layout version 1</a></li>
+<li><a href="adaptive-resources.html">Adaptive resources audit</a></li>
+<li><a href="architecture.html">ojas Architecture &amp; System Design</a></li>
+<li><a href="backends.html">Hardware Backends &amp; Device Architecture</a></li>
+<li><a href="checkpoint-v1.html">Checkpoint v1 Specification</a></li>
+<li><a href="data-formats.html">Image data formats</a></li>
+<li><a href="dtype-policy.html">Dtype Policy (v1)</a></li>
+<li><a href="framework-design.html">Framework layer design (approved; items 1–13 landed)</a></li>
+<li><a href="io-ownership.html">Decision: ojas owns safetensors IO and checkpoints</a></li>
+<li><a href="modular-extensions.html">Modular Compute Extensions Architecture</a></li>
+<li><a href="op-coverage.html">Op Coverage — nanolab Default GPT</a></li>
+<li><a href="shape-contract.html">Shape contract: ojas_core::shapes</a></li>
+</ul>
+<p class="ref-nav-cat">Status and plans</p>
+<ul>
+<li><a href="baseline.html">p0-env Baseline</a></li>
+<li><a href="lappi-lora-mac-runbook.html">Runbook: Lappi decision-model LoRA on the M5 Pro, bf16 then quantised (2026-10-17)</a></li>
+<li><a href="metal-deferred-faults.html">Metal deferred-fault contract</a></li>
+<li><a href="pytorch-parity-plan.html">PyTorch parity plan</a></li>
+<li><a href="status.html">ojas Status &amp; Verification Matrix</a></li>
+<li><a href="status-archive-2026-10-05.html">ojas Status Archive: test runs through 2026-10-05</a></li>
+<li><a href="typed-storage-plan.html">Typed Host Storage: Plan</a></li>
+<li><a href="unification-plan.html">Unification Plan: ojas as the Training Framework, tessl as the Metal Extension</a></li>
+</ul>
+<p class="ref-nav-cat">Benchmarks</p>
+<ul>
+<li><a href="bench-cpu-vs-torch.html">CPU Reference versus PyTorch CPU Benchmarks</a></li>
+<li><a href="bench-gpu-vs-torch.html">GPU Backends versus PyTorch MPS</a></li>
+<li><a href="bench-plots.html">Benchmark Plots, Every Result Folder</a></li>
+</ul>
+<p class="ref-nav-cat">Audits</p>
+<ul>
+<li><a href="audit.html">Audit Notes &amp; Structural Defect Countermeasures</a></li>
+<li><a href="audit-close.html">Audit Close &amp; Liveness Verification</a></li>
+<li><a href="audit-cpu-hot.html">CPU hot path for one step</a></li>
+<li><a href="audit-larger-step.html">Larger-step section times</a></li>
+<li><a href="audit-phase2.html">Phase 2 audit</a></li>
+<li><a href="audit-phase3.html">Phase 3 audit</a></li>
+<li><a href="audit-resources.html">Resource governor audit</a></li>
+</ul>
+<p class="ref-nav-cat">Crates</p>
+<ul>
+<li><a href="readme.html">Project README</a></li>
+<li><a href="crate-ojas-autograd.html">ojas-autograd</a></li>
+<li><a href="crate-ojas-capi.html">ojas-capi</a></li>
+<li><a href="crate-ojas-cluster.html">ojas-cluster</a></li>
+<li><a href="crate-ojas-core.html">ojas-core</a></li>
+<li><a href="crate-ojas-cpu.html">ojas-cpu</a></li>
+<li><a href="crate-ojas-data.html">ojas-data</a></li>
+<li><a href="crate-ojas-device.html">ojas-device</a></li>
+<li><a href="crate-ojas-gusset-engine.html">ojas-gusset-engine</a></li>
+<li><a href="crate-ojas-hip.html">ojas-hip</a></li>
+<li><a href="crate-ojas-infer.html">ojas-infer</a></li>
+<li><a href="crate-ojas-io.html">ojas-io</a></li>
+<li><a href="crate-ojas-kernels.html">ojas-kernels</a></li>
+<li><a href="crate-ojas-metal.html">ojas-metal</a></li>
+<li><a href="crate-ojas-model.html">ojas-model</a></li>
+<li><a href="crate-ojas-oracle.html">ojas-oracle</a></li>
+<li><a href="crate-ojas-qwen35.html">ojas-qwen35</a></li>
+<li><a href="crate-ojas-simd.html">ojas-simd</a></li>
+<li><a href="crate-ojas-wgpu.html">ojas-wgpu</a></li>
+</ul>
+</nav>
+</details></aside>
+    <main id="main" class="min-w-0">
+      <p class="ref-crumb"><a href="./">Reference</a> / Handbook</p>
+      <article class="prose-ojas">
+<h1 id="limitations-and-known-issues">Limitations and known issues <a class="anchor" href="#limitations-and-known-issues" aria-label="Link to this section">#</a></h1>
+<p>_Read at ojas d405669 plus the uncommitted working tree, 2026-11-22. Claims carry file:line evidence; where code and this page disagree, the code wins._</p>
+<p>This page lists what ojas does not do, where it is restricted, and what is recorded as broken or open. It is a snapshot, not a status board. Every issue is dated by the document that recorded it, and the wording &#34;as recorded in X on DATE; not re-run&#34; means this page did not re-execute the check. Nothing here was built or tested while writing it. Sibling repositories: tessl at fba6fc0 (4 dirty files), sparsl at 27f0500 (clean).</p>
+<p>Evidence labels: <strong>verified</strong> means read in code or in a dated report; <strong>inferred</strong> means deduced; <strong>(unverified)</strong> means not checked.</p>
+<p>Related pages: <a href="handbook-why-ojas.html">why-ojas</a>, <a href="handbook-getting-started.html">getting-started</a>, <a href="handbook-using-ojas.html">using-ojas</a>, <a href="handbook-specifications.html">specifications</a>, <a href="handbook-for-ai-agents.html">for-ai-agents</a>, and the guide <a href="handbook-readme.html">README</a>.</p>
+<h2 id="1-backend-coverage">1. Backend coverage <a class="anchor" href="#1-backend-coverage" aria-label="Link to this section">#</a></h2>
+<p>The canonical per-method table is <a href="op-coverage.html">op-coverage.md</a> (120 trait methods, one row each, including <code>lend_host</code> and <code>upload_from</code>). This section gives the shape of the gaps, not the cells.</p>
+<div class="table-wrap"><table>
+<thead><tr><th>Backend</th><th>Compute</th><th>The main limits</th></tr></thead>
+<tbody>
+<tr><td>CPU (<code>CpuBackend</code>)</td><td>Every trait method computes; 110 overrides of 120 (<code>ojas-cpu/src/backend.rs</code>, 10 trait defaults; no <code>Unsupported</code>)</td><td>Slowest backend for GPU-sized work. bf16 accumulation is not available (README.md:69; see section 3)</td></tr>
+<tr><td>Metal (macOS only)</td><td>Most methods; 118 of 120 per docs/backends.md:71 and docs/op-coverage.md</td><td>Head dim up to 512 in causal forward (and non-causal <code>attention_forward</code> routed to tessl <code>encoder_attn</code>), 256 otherwise; one method that refuses (<code>group_norm_backward</code>), several data-dependent refusals, macOS and Metal 4 only</td></tr>
+<tr><td>wgpu</td><td>Training and decode for the nanolab GPT; the Qwen3.5 hybrid ops (conv1d + SiLU, gated RMSNorm, partial RoPE, sigmoid, GDN log decay, chunked GDN) at a tolerance, not bits, with a Tape layer test; no SAM or encoder ops, no Qwen3.5 <code>TapeStepProvider</code> run on it</td><td>Refuses the ops listed below by name; CPU adapters refused unless opted in</td></tr>
+<tr><td>HIP</td><td>None. <code>ojas-hip</code> is a copy probe, not a <code>Backend</code></td><td>Planned only</td></tr>
+</tbody></table></div>
+<h3 id="11-cuda">1.1 CUDA <a class="anchor" href="#11-cuda" aria-label="Link to this section">#</a></h3>
+<p>A private CUDA extension exists outside this repository and is not part of it; ojas never depends on it.</p>
+<h3 id="12-wgpu-no-encoder-or-spatial-ops-the-hybrid-ops-are-implemented">1.2 wgpu: no encoder or spatial ops (the hybrid ops are implemented) <a class="anchor" href="#12-wgpu-no-encoder-or-spatial-ops-the-hybrid-ops-are-implemented" aria-label="Link to this section">#</a></h3>
+<ul>
+<li>The 52 ops of <code>SAM_AUTOCAST_POLICY</code> (spatial ops, LayerNorm, erf GELU, linear bias, broadcast ops, softmax backward and so on) are the trait&#39;s refusing default and return <code>OjasError::Unsupported</code> under their own names (<code>ojas-wgpu/README.md:82</code>; <code>docs/op-coverage.md:137</code>). The test that pins this is <code>ojas-wgpu/tests/sam_ops_refused.rs</code> (<code>ojas-wgpu/README.md:121</code>). <code>MaxPool2d</code> is &#34;Unsupported&#34; for wgpu in the op table (docs/op-coverage.md:123).
+</li>
+<li>Qwen3.5 hybrid ops are implemented on wgpu (card ft-353fa922): <code>causal_conv1d_silu</code>, <code>gated_rms_norm</code>, <code>rope_partial</code>, <code>sigmoid</code>, <code>gdn_log_decay</code> and <code>chunked_gdn</code>, forward and backward, as WGSL (<code>ojas-kernels/src/wgsl/hybrid.wgsl</code>, <code>gdn.wgsl</code>, <code>pointwise.wgsl</code>). They match the CPU to a tolerance, not bit for bit (WGSL <code>exp</code>, tree sums, FMA contraction); the gated delta rule&#39;s bound is 2e-4 peak-relative. Limits: the gated delta rule takes key and value dims up to 256, and its backward refuses (<code>CapacityExceeded</code>, before allocating) when its state replay buffer, <code>B * H * min(T, 64) * Dk * Dv * 4</code> bytes, passes the device&#39;s binding size (B * H at most 32 at 128 x 128 on default limits). A linear-attention layer built from these ops matches the CPU Tape in <code>ojas-model/tests/wgpu_hybrid_tape.rs</code>. What is not claimed: a full Qwen3.5 training step through <code>TapeStepProvider</code> on wgpu (no test), throughput, and any adapter other than the one the lane&#39;s verify ran on (an Apple GPU through the Metal HAL).
+</li>
+<li>Adapter and attention limits: a CPU adapter (lavapipe, SwiftShader) is refused unless <code>OJAS_WGPU_ALLOW_CPU_ADAPTER=1</code> (<code>ojas-wgpu/README.md:83</code>). Attention refuses head dim above 256 with <code>UnsupportedHeadDim</code>, and the kw run left wgpu at 256 on purpose because WebGPU only guarantees 256 invocations per workgroup (BUILD_REPORT-kw-2026-11-22.md (a local session report at the repo root; gitignored, <code>.gitignore:166-170</code>, so not in a clone), card ft-0ae1027f).
+</li>
+<li><strong>Open bug, as recorded in tasks/gp-wgpu-folded-grid-tails.md (status ready, severity high; card undated; not re-run):</strong> <code>norm_partial</code> and <code>sum_partial</code> have no tail guard on a folded grid, so the global grad norm can drop a chunk at Qwen3.5-2B embedding size. A capped-limit test harness exists (<code>ojas-wgpu/tests/folded_grid.rs:1-12</code>) and a 2 GiB test is ignored (<code>ojas-wgpu/tests/folded_grid.rs:236</code>); the card itself says the criteria are not closed (commit 7003f66 subject, &#34;criteria 1 and 3 not closed&#34;).
+</li>
+</ul>
+<h3 id="13-hip">1.3 HIP <a class="anchor" href="#13-hip" aria-label="Link to this section">#</a></h3>
+<p><code>ojas-hip</code> is a copy probe: <code>copy_roundtrip</code> (<code>ojas-hip/src/lib.rs:84</code>), no <code>Backend</code> impl (no <code>impl Backend for</code> hit in <code>ojas-hip/src</code>). The user recorded on 2026-10-08 that it will become a full backend on ROCm (docs/backends.md:165); the card is status backlog (tasks/gp-hip-backend.md). The <code>hip</code> feature is never built in CI because <code>hip-runtime-sys</code> 0.1.2 panics without <code>hip/hip_runtime_api.h</code> (<code>.github/workflows/test.yml:264-268</code>), and the local script skips HIP on macOS (<code>scripts/ci_local.sh</code>, &#34;ojas-hip check: not applicable on macOS&#34;).</p>
+<h3 id="14-metal">1.4 Metal <a class="anchor" href="#14-metal" aria-label="Link to this section">#</a></h3>
+<ul>
+<li><strong>Refusing methods.</strong> On main, <code>MetalBackend</code> overrides 118 of the 120 <code>Backend</code> methods: <code>group_norm_backward</code> is the only trait default that refuses (<code>autocast_region</code> is a trait default on every backend). <code>relu_backward</code>, <code>slice_backward</code>, and <code>interpolate_bilinear_backward</code> are implemented in <code>ojas-metal/src/backend.rs</code>.
+</li>
+<li><strong>Data-dependent refusals (&#34;Partial&#34;).</strong> Examples: <code>conv2d_forward</code> refuses dilation other than 1 and groups other than 1 or depthwise; <code>chunked_gdn_forward</code> needs key dim 128 and a value dim that is a multiple of 16; <code>dequant_affine_bf16</code> refuses an operand window at a non-zero byte offset; an upload of a mapped buffer that is not a tessl <code>SharedBuf</code> is refused (docs/op-coverage.md, the UMA warning&#39;s 2026-11-02 update) (docs/op-coverage.md rows 266, 276 and 301).
+</li>
+<li><strong>Head dim.</strong> Causal attention forward runs up to head dim 512 (<code>METAL_MAX_HEAD_DIM</code>, as does a non-causal <code>attention_forward</code> routed to tessl&#39;s <code>encoder_attn</code>). The backward, cached attention, and general forward kernels stop at 256 (<code>METAL_MAX_GENERAL_HEAD_DIM</code>) and refuse larger head dims with <code>UnsupportedHeadDim</code> (<code>ojas-metal/src/lib.rs:4-7</code>).
+</li>
+<li><strong>Deferred faults.</strong> Metal and wgpu report a non-finite fault at the next sync point, not at the op that produced it, so a fault in op A surfaces on the next <code>sync</code>, <code>download</code> or <code>clip_grad_norm</code>, naming the first faulting op in recording order. A raw <code>Tensor::to_host</code> does not report or clear it. Faults are per backend, not per caller; callers needing isolation open one backend each (docs/metal-deferred-faults.md:§2, items 2-4 and §2.1). An encode error discards the whole open command buffer and loses other calls&#39; pending faults (docs/metal-deferred-faults.md:342, §9.2, &#34;An encode error discards earlier work&#34;). Phase B is implemented; its remaining gaps are upload waits above 64 KiB for F32 or BF16 and an un-remeasured memory-cap wait split at 124M (docs/metal-deferred-faults.md:431-436, §9.4). The 2026-11-16 dated note says many file:line citations in §§1-8 have drifted (docs/metal-deferred-faults.md:7).
+</li>
+<li><strong>Platform.</strong> The <code>ojas-metal</code> crate builds a stub whose <code>MetalBackend::new</code> returns <code>OjasError::Unsupported</code> on any non-macOS target or without the <code>metal</code> feature (ojas-metal/Cargo.toml:3-12; ojas-metal/src/lib.rs:59). Selecting Metal with no device fails closed; there is no CPU fallback (README.md:37).
+</li>
+<li><strong>CI never runs the real Metal tests.</strong> Linux builds the stub and the macOS job uses <code>--exclude ojas-metal</code> (section 6).
+</li>
+</ul>
+<h2 id="2-models">2. Models <a class="anchor" href="#2-models" aria-label="Link to this section">#</a></h2>
+<div class="table-wrap"><table>
+<thead><tr><th>Model</th><th>Status</th><th>Evidence</th></tr></thead>
+<tbody>
+<tr><td>nanolab GPT</td><td>Trains on CPU, Metal, wgpu</td><td>docs/op-coverage.md:309 (test names cited there; not re-run)</td></tr>
+<tr><td>Qwen3.5 (text tower)</td><td>CPU and Metal through <code>TapeStepProvider</code>; not wgpu</td><td>README.md:64, docs/op-coverage.md:310</td></tr>
+<tr><td>Toy image MLP</td><td>CPU and Metal; the Metal test is <code>#[ignore]</code>d</td><td>docs/op-coverage.md:311</td></tr>
+<tr><td>CNN, ViT</td><td>Not on main. The table says &#34;not yet&#34; (vision cards ft-4f11ce5a, ft-96023b34, ft-7f4f2d87)</td><td>README.md:66</td></tr>
+<tr><td>Qwen3.5 above 2B</td><td>Not supported: GDN value-head grouping, untied head, newer config keys and a bf16 memory model are open</td><td>tasks/gp-qwen35-above-2b.md:3-4 (title, status backlog)</td></tr>
+</tbody></table></div>
+<ul>
+<li><strong>CNN and ViT.</strong> The kw run (2026-11-22) moved the vision cards to review on unmerged branches: tanh, reduce ops, frozen-input dW, avg pool, BatchNorm2d and a Metal bilinear backward. It records <strong>NOT MET</strong>: torch goldens, LeNet and ResNet runs, bench rows, the im2col budget-peak test and the ViT golden; BatchNorm running statistics are not bit-identical to CPU by design (f32 tree on Metal, f64 on CPU; measured gap 4.8e-7) (BUILD_REPORT-kw-2026-11-22.md, cards ft-4f11ce5a and ft-96023b34). The SAM-oriented ops (conv2d, attention variants, group norm and others) do exist on CPU and Metal (docs/op-coverage.md:121-123).
+</li>
+<li><strong>Qwen3.5 coverage.</strong> Measured and gated at 2B-Base (bench/results/2026-10-15-qwen35-2b-tape-gate/README.md:4) and the tiny fixtures. <code>ojas-qwen35</code> is macOS only (<code>ojas-qwen35/src/lib.rs:27</code>, <code>#![cfg(target_os = &#34;macos&#34;)]</code>) and has no training step (<code>ojas-qwen35/src/lib.rs:1-12</code>). Its Metal GPU tests are <code>#[ignore]</code>d with reason &#34;opens a Metal runtime; run in the GPU window&#34; (<code>ojas-qwen35/tests/gpu_tape_provider.rs:419</code>), so a default test run does not exercise them; the g22 run noted they &#34;were not run&#34; (BUILD_REPORT-g22-2026-11-22.md (a local session report at the repo root; gitignored, <code>.gitignore:166-170</code>, so not in a clone)).
+</li>
+<li><strong>Quantised frozen bases.</strong> A resident q8 base exists on the Tape (<code>Rec::LinearQ</code>, docs/status.md, 2026-11-02 to 2026-11-16 table); the card for the stage-2 resident base is backlog (tasks/gp-ft-quantized-stage2-resident-base.md).
+</li>
+<li><strong>Other base architectures</strong> are card gp-ft-other-base-architectures, backlog.
+</li>
+</ul>
+<h2 id="3-performance-versus-pytorch">3. Performance versus PyTorch <a class="anchor" href="#3-performance-versus-pytorch" aria-label="Link to this section">#</a></h2>
+<p>Read the sources, not this summary: <a href="bench-gpu-vs-torch.html">bench-gpu-vs-torch.md</a>, <a href="bench-cpu-vs-torch.html">bench-cpu-vs-torch.md</a>, and the run folders under <code>bench/results/</code>.</p>
+<ul>
+<li><strong>Direction only.</strong> The README states the GPU comparison against torch MPS was &#34;measured under heavy external GPU load, so only direction is verified&#34; and that ojas &#34;is slower on most rows&#34; (README.md:75-76). In round 5 (torch 2.13.0, the latest paired round it names), a nanolab block forward plus backward read 1.07x [0.96-1.16] on Metal and 0.50x [0.49-0.56] on wgpu, both flagged &#34;noisy - not quoted&#34; (README.md:76, citing bench/results/2026-10-02-r5/summary.md:69,122). Round 1 read 0.37x and 0.18x. Treat these as dated (2026-10-01 and -02) and not representative of the current tree.
+</li>
+<li><strong>Noise caveats the docs carry.</strong> docs/bench-gpu-vs-torch.md says &#34;Every row is &#39;noisy - not quoted&#39;&#34; for a run where another process kept the GPU 54 to 79 percent busy (docs/bench-gpu-vs-torch.md:135-136) and that some rows swing up to 20 percent between runs (docs/bench-gpu-vs-torch.md:240). The CPU doc says to read columns against each other, not as absolute speeds, at load average 21 to 33 (docs/bench-cpu-vs-torch.md:137).
+</li>
+<li><strong>Leads are narrow and conditional.</strong> Metal attention backward at head dim 64 and Metal AdamW led in noisy rounds (README.md:77). The <code>clip_grad_norm</code> lead is against torch 2.13 to 2.14 only; torch 2.15 fixed that kernel (README.md:77; docs/bench-gpu-vs-torch.md:71).
+</li>
+<li><strong>No bf16 accumulation on CPU or wgpu.</strong> Metal has opt-in full bf16 accumulation (<code>MetalBackend::with_bf16_accumulation</code>); CPU and wgpu sum in f32 (README.md:69, &#34;What does not run yet&#34;). Muon runs Newton-Schulz in f32 by default; bf16 is opt-in via <code>Ns5Precision::Bf16</code> (docs/op-coverage.md:79).
+</li>
+<li><strong>Test counts come from one recorded run.</strong> The counts in docs/data/test-runs.json come from one recorded run, at a9c807b on 2026-12-05, whose logs are kept outside the repository (docs/status.md, &#34;Current test counts&#34;). It replaced earlier records taken before the public cut (not in this repository), the oldest a 2026-11-01 record that had no surviving source.
+</li>
+</ul>
+<h2 id="4-platform-constraints">4. Platform constraints <a class="anchor" href="#4-platform-constraints" aria-label="Link to this section">#</a></h2>
+<ul>
+<li><strong>Sibling layout is mandatory.</strong> ojas path-depends on tessl and gusset outside the repository: <code>ojas-metal</code>, <code>ojas-qwen35</code> and <code>ojas-cluster</code> on <code>../../tessl</code>, <code>ojas-gusset-engine</code> and <code>ojas-capi</code> on <code>../../../devtools/gusset/crates/gusset</code> (scripts/check_siblings.sh:4-8; AGENTS.md:37; <code>ojas-cluster/Cargo.toml:21</code> declares it as an optional dependency). The checkout must sit at <code>.../research/ojas</code> beside <code>.../research/tessl</code> and <code>.../devtools/gusset</code> (.github/workflows/test.yml:3-11). Cargo reads tessl&#39;s manifest on every OS, even though the dependency is macOS-only.
+</li>
+<li><strong>No build from a git worktree.</strong> <code>scripts/check_siblings.sh</code> stops in a linked worktree: &#34;ojas cannot be built from a worktree, at any path&#34; (scripts/check_siblings.sh:46-56), because <code>../../tessl</code> resolves to nothing there. The error cargo would give names the wrong cause (scripts/check_siblings.sh:20-22: an agent read it as an MSRV failure for most of an hour). Parallel work therefore needs a separate clone with its own sibling layout (inferred from the script).
+</li>
+<li><strong>macOS-only crates.</strong> <code>ojas-qwen35</code> is gated <code>cfg(target_os = &#34;macos&#34;)</code>; <code>ojas-metal</code> is a stub elsewhere (section 1.4); the Metal path needs Apple Silicon with Metal 4 (AGENTS.md:31; README.md:82 records the host as an Apple M5 Pro, macOS 27). I did not find a code check of a minimum OS or GPU family in ojas itself; that requirement is enforced in tessl (unverified).
+</li>
+<li><strong>Toolchains.</strong> The workspace <code>rust-version</code> is 1.100 (Cargo.toml:35), set by owner override on 2026-11-12 (AGENTS.md MSRV bullet). Go is 1.27.x in CI (test.yml env <code>GO_VERSION</code>). Rust 1.100 changed Cargo&#39;s build-dir layout: test binaries are under <code>target/&lt;profile&gt;/build/&lt;pkg&gt;/&lt;hash&gt;/out/</code>, so a <code>deps/</code> glob finds nothing (AGENTS.md Commands section).
+</li>
+<li><strong>Machine lock.</strong> On macOS <code>scripts/ci_local.sh</code> takes the <code>mac_heavy</code> lock, found via <code>OJAS_MAC_HEAVY</code> or a sibling path, and fails closed (exit 1) if none exists; waits are bounded and its exit codes 75 and 76 pass through (scripts/ci_local.sh header). The lock script lives outside this repo, in the Lappi-decision checkout.
+</li>
+<li><strong>Linux.</strong> The Linux CI job runs the whole workspace including wgpu on software Vulkan; the Metal stub runs, device tests do not (test.yml:101-116).
+</li>
+<li><strong>The 1 GiB default.</strong> The C ABI session budget defaults to 1 GiB and draws from a process ceiling of 1 GiB until configured (<code>ojas-capi/src/load.rs:58-62</code>).
+</li>
+</ul>
+<h2 id="5-data-and-io-limits">5. Data and IO limits <a class="anchor" href="#5-data-and-io-limits" aria-label="Link to this section">#</a></h2>
+<ul>
+<li><strong>Tokens.</strong> <code>ojas-data</code> reads headerless <code>u16</code> or <code>u32</code> windows and the FineWeb .bin format with its 256-byte header; sampling is non-overlapping T+1 windows, one epoch each (ojas-data/README.md:12-19). Multi-shard datasets with rank partitioning, sampler prefetch and buffer reuse are not built: card gp-data-io-scaling, status backlog, priority 3.
+</li>
+<li><strong>Distributed.</strong> No collectives; the parity plan marks distributed collectives &#34;Missing; not needed on one device&#34; (docs/pytorch-parity-plan.md:82). <code>ojas-cluster</code> is k-means, not a training collective.
+</li>
+<li><strong>Images.</strong> MNIST idx and CIFAR-10 binary only. PNG and JPEG are not supported (docs/data-formats.md:3-4). A label of 10 or more, a mismatched count or an over-budget payload is a typed <code>ImageError</code> (docs/data-formats.md:18-35). Pixels stay u8 on the host; there is no <code>DType U8</code> (docs/data-formats.md, &#34;Host storage&#34;).
+</li>
+<li><strong>Safetensors.</strong> Every dtype tag parses, but only F32, BF16, F16, I64 and U16 have decoders; others stay readable as raw bytes (<code>ojas-io/src/safetensors.rs:36-41</code>). Duplicate keys are refused, JSON depth is capped at 64 (ojas-io/README.md:71-74).
+</li>
+<li><strong>Tokenizer.</strong> The GPT-2 BPE tokenizer is the supported path. The tests that parse the real Qwen3.5 tokenizer.json read the local Hugging Face cache and are <code>#[ignore]</code>d (<code>ojas-data/src/bpe.rs:1758</code>; <code>ojas-data/tests/pre_tokenizer_adversarial.rs:367</code>).
+</li>
+<li><strong>Checkpoints.</strong> Checkpoint v1 and the adapter format are specified in <a href="checkpoint-v1.html">checkpoint-v1.md</a> and <a href="adapter-checkpoint.html">adapter-checkpoint.md</a>. Export to PEFT is &#34;not in this wave&#34; and card gp-ft-export is backlog.
+</li>
+<li><strong>UMA zero-copy.</strong> <code>Payload::Mapped</code> exists (<code>ojas-core/src/tensor.rs:204</code>). The UMA warning in docs/op-coverage.md (checked 2026-11-01) says no production path shares a mapped tensor; its 2026-11-02 update records that <code>Worker::upload</code> now adopts a tessl <code>SharedBuf</code> without copying (docs/op-coverage.md:166-168), while the other half, producing mapped tensors outside tests, remains open. Card gp-uma-zero-copy-io-and-budget-preflight is ready. Not re-run.
+</li>
+<li><strong>Fixtures need local files.</strong> The SAM fixture tests need <code>OJAS_SAM_FIXTURES</code> (and <code>OJAS_SAM_WEIGHTS</code>) and are ignored without them (<code>ojas-metal/tests/sam_fixtures_metal.rs:62,199</code>); the 124M golden needs a generated <code>model.safetensors</code> (<code>ojas-oracle/tests/golden.rs:390</code>).
+</li>
+</ul>
+<h2 id="6-tooling-and-ci">6. Tooling and CI <a class="anchor" href="#6-tooling-and-ci" aria-label="Link to this section">#</a></h2>
+<p>Compare: CI is <code>.github/workflows/test.yml</code> (330 lines); <code>scripts/ci_local.sh</code> is an approximation, not a copy (AGENTS.md Commands section). I checked the AGENTS.md account against both files and it matches, with the line numbers below.</p>
+<p><strong>What CI runs</strong> (jobs: linux, macos, go, gpu-compile, msrv, deny):</p>
+<div class="table-wrap"><table>
+<thead><tr><th>Job</th><th>Lines</th><th>Runs</th></tr></thead>
+<tbody>
+<tr><td>linux</td><td>test.yml:45-131</td><td>tracked-targets guard, #[ignore]-reason check, sibling-guard self-tests, fmt, clippy, workspace tests (release, serialized, --no-fail-fast) with lavapipe and <code>OJAS_WGPU_ALLOW_CPU_ADAPTER=1</code></td></tr>
+<tr><td>macos</td><td>test.yml:133-192</td><td>clippy; workspace tests <code>--exclude ojas-metal</code>, its <code>OJAS-SKIP:</code> lines held to the <code>macos-hosted</code> row of <code>scripts/skip_counts.txt</code>; <code>cargo test -p ojas-metal --release --no-run</code> (build only)</td></tr>
+<tr><td>go</td><td>test.yml:194-248</td><td><code>sitegen -check</code>, <code>benchreport plots -check</code>, build of libgusset.a, <code>go test</code> (Linux and macOS matrix)</td></tr>
+<tr><td>gpu-compile</td><td>test.yml:250-276</td><td><code>cargo check -p ojas-hip --all-targets</code> (no <code>hip</code> feature)</td></tr>
+<tr><td>msrv</td><td>test.yml:278-311</td><td><code>cargo check --workspace --all-targets</code> at the manifest&#39;s <code>rust-version</code></td></tr>
+<tr><td>deny</td><td>test.yml:313-336</td><td>cargo-deny</td></tr>
+</tbody></table></div>
+<p><strong>What CI does not run.</strong> No job runs the real <code>ojas-metal</code> tests (Linux builds a stub, macOS excludes it), so every Metal result in this repository comes from a local run on a Mac (AGENTS.md Commands section; test.yml:167-170). No job runs a HIP build with the feature on, or any GPU kernel with a real adapter other than lavapipe. <code>ojas-qwen35</code>&#39;s GPU tests are ignored. A CI pass is therefore not evidence about Metal numerics. Also, a push only reproduces a local tree whose sibling changes (tessl, gusset) have been pushed, since the jobs check out each sibling&#39;s <code>main</code> by default (test.yml:13-14).</p>
+<p><strong>What ci_local runs that CI does not</strong> (AGENTS.md; verified against <code>scripts/ci_local.sh</code>): the full <code>check_siblings.sh</code>, the <code>parity_check</code>, <code>gotip_simd</code> and <code>ci_local</code> self-tests, the real Metal tests on a Mac, <code>ojas-simd</code> tests with Accelerate, <code>simd_bench.sh</code> on a dated nightly, <code>gotip.sh</code>, <code>RUSTDOCFLAGS=&#34;-D warnings&#34; cargo doc</code> and the Metal no-default-features clippy.</p>
+<p><strong>ci_local exits 3 (INCOMPLETE) when a toolchain is missing.</strong> The header of <code>scripts/ci_local.sh</code> defines it: exit 3 means every gate that ran passed but a gate could not run because gotip, the dated nightly or the MSRV toolchain is absent; the last line is <code>ci:local INCOMPLETE (...)</code> and &#34;This is not a pass&#34; (scripts/ci_local.sh:9-12, 367-372). <code>OJAS_CI_LOCAL_ALLOW_NOT_RUN</code> waives named steps and yields exit 0 with &#34;OK WITH WAIVED SKIPS&#34; (scripts/ci_local.sh:28-30, 367-368). Recorded examples:</p>
+<ul>
+<li>BRANCH_REPORT.md (a local session report at the repo root; gitignored, <code>.gitignore:166-170</code>, so not in a clone) (2026-11-19): ci:local on c2a7349 returned INCOMPLETE (exit 3), &#34;nightly and msrv did not run&#34; (BRANCH_REPORT.md:5-8).
+</li>
+<li>BUILD_REPORT-g22-2026-11-22.md (postland3): &#34;OK WITH WAIVED SKIPS&#34;; nightly, msrv and gotip did not run, so &#34;not a plain OK&#34;.
+</li>
+<li>The MSRV gate wants a toolchain whose name starts with the <code>rust-version</code> (<code>scripts/ci_local.sh:197-221</code>). Not run is never to be reported as passed.
+</li>
+</ul>
+<p><strong>Gaps in the checks themselves.</strong></p>
+<ul>
+<li>The cargo-deny step uses the pinned action in CI and the installed binary locally (ci_local.sh header).
+</li>
+<li>Test counts quoted in README.md and docs/status.md come from <code>docs/data/test-runs.json</code>, whose counts come from one recorded run with its logs kept outside the repository (section 3).
+</li>
+</ul>
+<h2 id="7-open-known-issues">7. Open known issues <a class="anchor" href="#7-open-known-issues" aria-label="Link to this section">#</a></h2>
+<p>Each entry gives its source and date. Status words are the card&#39;s or report&#39;s own, not re-checked.</p>
+<h3 id="71-main-state-as-recorded-in-build-report-g22-2026-11-22md-on-2026-11-22-not-re-run">7.1 Main state (as recorded in BUILD_REPORT-g22-2026-11-22.md on 2026-11-22; not re-run) <a class="anchor" href="#71-main-state-as-recorded-in-build-report-g22-2026-11-22md-on-2026-11-22-not-re-run" aria-label="Link to this section">#</a></h3>
+<ul>
+<li><strong>Main d405669 fails its own ci_local gate</strong> at &#34;bench charts&#34;: <code>benchreport plots -check</code> reports docs/bench-plots.md stale, because merge 8b9011f added a <code>bench/results/</code> folder without regenerating it. The next gate, the site gate, was also stale. Because those gates run before the test step, a ci_local run on main never reaches the workspace tests. The fix is commit c9393da on branch gp/g22-postland (docs and site only), unmerged. Branch postland3 on c9393da: ci_local &#34;OK WITH WAIVED SKIPS&#34;, 506 test binaries, 4801 passed, 0 failed, 150 ignored.
+</li>
+<li><strong>The 2026-11-21 land was untested.</strong> BUILD_REPORT-g22 says main d405669 &#34;landed untested on 2026-11-21&#34; (card ft-9f9d0818).
+</li>
+<li><strong>gp/e9-device-skip</strong> (the branch that makes device tests report skips): 3 failing parity asserts fixed, one third copy of a &#34;fixed before measured&#34; bound still red on one wgpu test in the ds3 run (ojas-wgpu/tests/parity.rs, ordinary_rows_are_bit_identical_to_the_commit_before), then &#34;Full gate green (ds4)&#34;. Unmerged; criteria C3, C7, C9, C10 open.
+</li>
+</ul>
+<h3 id="72-ci-card-that-is-older-than-the-evidence">7.2 CI card that is older than the evidence <a class="anchor" href="#72-ci-card-that-is-older-than-the-evidence" aria-label="Link to this section">#</a></h3>
+<p>tasks/gp-ci-main-green.md (status ready, severity critical) says main CI is red on every push, Linux fmt fails on about 15 files and &#34;Linux tests have not run since 85d1f5a (2026-10-05)&#34;. The card is undated and predates later fixes: later reports show fmt, clippy and the workspace tests running green on branch builds. Treat the card as superseded in part; the current known red is the bench-plots and site gate in 7.1. Whether GitHub Actions is green on origin/main is unverified, because origin/main was last recorded at e97125a with local main ahead and unpushed (BRANCH_REPORT.md:5-6, 2026-11-19).</p>
+<h3 id="73-open-cards-worth-knowing-status-from-the-card-front-matter-read-2026-11-22">7.3 Open cards worth knowing (status from the card front matter, read 2026-11-22) <a class="anchor" href="#73-open-cards-worth-knowing-status-from-the-card-front-matter-read-2026-11-22" aria-label="Link to this section">#</a></h3>
+<div class="table-wrap"><table>
+<thead><tr><th>Card</th><th>Status</th><th>What it records</th></tr></thead>
+<tbody>
+<tr><td>gp-wgpu-folded-grid-tails</td><td>ready, severity high</td><td>wgpu norm and sum partials lack a tail guard on a folded grid (section 1.2)</td></tr>
+<tr><td>gp-uma-zero-copy-io-and-budget-preflight</td><td>ready, high</td><td>mapped-tensor path unused in production (section 5)</td></tr>
+<tr><td>gp-gpu-step-throughput</td><td>ready, high</td><td>GPU step throughput</td></tr>
+<tr><td>gp-test-suite-integrity</td><td>ready, high</td><td>test-suite integrity work (not read in detail; unverified)</td></tr>
+<tr><td>gp-exact-libm-determinism-and-tape-capi-hardening</td><td>ready, high</td><td>determinism and C-API hardening</td></tr>
+<tr><td>gp-backend-wrapper-forwarding</td><td>ready, high</td><td>wrapper backends forwarding trait methods</td></tr>
+<tr><td>gp-bf16-compute-tier</td><td>ready, high</td><td>bf16 compute tier (CPU and wgpu have no bf16 accumulation, section 3)</td></tr>
+<tr><td>gp-oom-error-class</td><td>in_progress, medium, priority 0</td><td>an OOM error class</td></tr>
+<tr><td>gp-gpu-vision-stack-and-vit-sdpa</td><td>backlog, high</td><td>CNN and ViT stack (section 2)</td></tr>
+<tr><td>gp-hip-backend</td><td>backlog, medium</td><td>HIP backend (section 1.3)</td></tr>
+<tr><td>gp-qwen35-above-2b</td><td>backlog, high</td><td>Qwen3.5 above 2B (section 2)</td></tr>
+<tr><td>gp-data-io-scaling</td><td>backlog, low</td><td>multi-shard data, sampler prefetch, more safetensors dtypes</td></tr>
+</tbody></table></div>
+<p>Done cards (status done) include gp-attention-kernels, gp-data-and-checkpoint-robustness, gp-device-memory-probes and gp-gpu-runtime-hardening. A card reaching &#34;done&#34; needs the owner-started Manvi verify, and agents stop at review (BUILD_REPORT-kw-2026-11-22.md, &#34;agent ceiling&#34;), so &#34;review&#34; cards (for example gp-bidirectional-attention, gp-spatial-ops, gp-vision-norm-act-bias) are built but not accepted.</p>
+<h3 id="74-notable-ignored-tests-and-what-they-hide">7.4 Notable ignored tests and what they hide <a class="anchor" href="#74-notable-ignored-tests-and-what-they-hide" aria-label="Link to this section">#</a></h3>
+<p>CI enforces that every <code>#[ignore]</code> has a reason (<code>scripts/check_ignore_reasons.sh</code>, test.yml:79-83). Reasons fall into four groups; counts are deliberately not quoted:</p>
+<ul>
+<li><strong>Needs a Metal runtime:</strong> <code>ojas-qwen35/tests/gpu_tape_provider.rs</code>, <code>gpu_tape_2b.rs</code>, <code>gpu_memory_rows.rs</code>, and the Metal image-MLP resume test (op-coverage.md:311).
+</li>
+<li><strong>Needs local data:</strong> SAM fixtures and weights, the 124M golden, the real tokenizer caches (section 5).
+</li>
+<li><strong>Slow or exhaustive:</strong> the exp_exact sweep of about 2.2e9 inputs (<code>ojas-core/src/exp_exact.rs:224</code>), the 2 GiB wgpu gradient (<code>ojas-wgpu/tests/folded_grid.rs:236</code>), the GDN long-sequence check (<code>ojas-oracle/tests/gdn_stress.rs:629</code>), 1152 x 1152 conv references (<code>ojas-metal/tests/conv2d_gemm.rs:447</code>).
+</li>
+<li><strong>Benchmarks and known-out-of-scope:</strong> timing tests, and two schedule tests marked &#34;out of scope: inherited from Lappi LRSchedule parity, filed on ft-b5e64557&#34; (<code>ojas-train/tests/schedule_adversarial.rs:579,609</code>).
+</li>
+</ul>
+<h3 id="75-recorded-and-fixed-do-not-re-report">7.5 Recorded and fixed (do not re-report) <a class="anchor" href="#75-recorded-and-fixed-do-not-re-report" aria-label="Link to this section">#</a></h3>
+<ul>
+<li>Metal deferred-fault early-return capi test: the Metal twin now exists (<code>ojas-capi/src/tests.rs:2404</code>), verified at bfc24e5 per docs/metal-deferred-faults.md:437. Not re-run.
+</li>
+<li>wgpu bf16 Newton-Schulz was refused and has run since 2026-10-10 (docs/status.md, &#34;bf16 GEMM and Muon&#34; row).
+</li>
+</ul>
+<h2 id="doc-drift-noticed">Doc drift noticed <a class="anchor" href="#doc-drift-noticed" aria-label="Link to this section">#</a></h2>
+<div class="table-wrap"><table>
+<thead><tr><th>Doc</th><th>Says</th><th>Code or newer evidence says</th></tr></thead>
+<tbody>
+<tr><td>tasks/gp-ci-main-green.md</td><td>Main CI red on fmt; Linux tests not run since 2026-10-05</td><td>Later branch gates are green; the current red is the bench-plots and site gate on d405669 (section 7)</td></tr>
+</tbody></table></div>
+<p>Gaps in this page: I did not check tessl&#39;s or sparsl&#39;s own limits (outside the assignment), did not re-run any test, and did not read every open card in full.</p>
+      </article>
+      <p class="ref-source">Rendered from <a href="https://github.com/bharathvbcr/ojas/blob/main/docs/handbook/limitations-and-known-issues.md" rel="noopener"><code>docs/handbook/limitations-and-known-issues.md</code></a>. If this page and the repository disagree, the repository wins.</p>
+      <nav class="ref-pager" aria-label="Previous and next">
+        <a href="handbook-getting-started.html" rel="prev"><span>Previous</span>Getting started with ojas</a>
+        <a href="handbook-specifications.html" rel="next" class="next"><span>Next</span>ojas specifications: the contracts in one place</a>
+      </nav>
+    </main>
+    <nav class="ref-toc" aria-label="On this page"><p>On this page</p><ol>
+<li><a href="#1-backend-coverage">1. Backend coverage</a></li>
+<li class="sub"><a href="#11-cuda">1.1 CUDA</a></li>
+<li class="sub"><a href="#12-wgpu-no-encoder-or-spatial-ops-the-hybrid-ops-are-implemented">1.2 wgpu: no encoder or spatial ops (the hybrid ops are implemented)</a></li>
+<li class="sub"><a href="#13-hip">1.3 HIP</a></li>
+<li class="sub"><a href="#14-metal">1.4 Metal</a></li>
+<li><a href="#2-models">2. Models</a></li>
+<li><a href="#3-performance-versus-pytorch">3. Performance versus PyTorch</a></li>
+<li><a href="#4-platform-constraints">4. Platform constraints</a></li>
+<li><a href="#5-data-and-io-limits">5. Data and IO limits</a></li>
+<li><a href="#6-tooling-and-ci">6. Tooling and CI</a></li>
+<li><a href="#7-open-known-issues">7. Open known issues</a></li>
+<li class="sub"><a href="#71-main-state-as-recorded-in-build-report-g22-2026-11-22md-on-2026-11-22-not-re-run">7.1 Main state (as recorded in BUILD_REPORT-g22-2026-11-22.md on 2026-11-22; not re-run)</a></li>
+<li class="sub"><a href="#72-ci-card-that-is-older-than-the-evidence">7.2 CI card that is older than the evidence</a></li>
+<li class="sub"><a href="#73-open-cards-worth-knowing-status-from-the-card-front-matter-read-2026-11-22">7.3 Open cards worth knowing (status from the card front matter, read 2026-11-22)</a></li>
+<li class="sub"><a href="#74-notable-ignored-tests-and-what-they-hide">7.4 Notable ignored tests and what they hide</a></li>
+<li class="sub"><a href="#75-recorded-and-fixed-do-not-re-report">7.5 Recorded and fixed (do not re-report)</a></li>
+<li><a href="#doc-drift-noticed">Doc drift noticed</a></li>
+</ol></nav>
+  </div>
+  <footer class="border-t border-white/10 bg-black py-8 mt-16 text-slate-500 text-xs">
+    <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex flex-col sm:flex-row items-center justify-between gap-3">
+      <span class="font-mono">ojas · dual licensed MIT OR Apache-2.0</span>
+      <span>Pages are rendered from the repository's markdown; <a class="underline hover:text-white" href="https://github.com/bharathvbcr/ojas/tree/main/docs" rel="noopener">the markdown is the source</a>.</span>
+    </div>
+  </footer>
+  <script src="../assets/reference.js"></script>
+</body>
+</html>

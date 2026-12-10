@@ -637,3 +637,62 @@ func TestUnmarkedCountsSkipsSpansAndNonCounts(t *testing.T) {
 		t.Fatalf("got %q, want %q", got, want)
 	}
 }
+
+func TestHandbookPagesAreCollectedAndRendered(t *testing.T) {
+	files := baseFiles()
+	files["docs/handbook/README.md"] = "# ojas guide\n\nSee [getting started](getting-started.md) and [backends](../backends.md).\n"
+	files["docs/handbook/getting-started.md"] = "# Getting started\n\nClone ojas, tessl, and gusset, then see [the guide](README.md).\n"
+	scratchRepo(t, files)
+
+	// Untracked handbook files must be ignored, matching docs/*.md behavior.
+	if err := os.WriteFile(filepath.Join("docs", "handbook", "scratch.md"), []byte("# Scratch\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	tracked, err := loadTracked()
+	if err != nil {
+		t.Fatal(err)
+	}
+	members, err := workspaceMembersFile("Cargo.toml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	docs, err := collect(tracked, members)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var hbSlugs []string
+	for _, d := range docs {
+		if d.Cat == "handbook" {
+			hbSlugs = append(hbSlugs, d.Slug)
+		}
+	}
+	if got, want := strings.Join(hbSlugs, ","), "handbook-readme,handbook-getting-started"; got != want {
+		t.Fatalf("handbook slugs = %q, want %q", got, want)
+	}
+
+	if err := run(false); err != nil {
+		t.Fatalf("run(false): %v", err)
+	}
+	if err := run(true); err != nil {
+		t.Fatalf("run(true): %v", err)
+	}
+
+	page, err := os.ReadFile("site/reference/handbook-readme.html")
+	if err != nil {
+		t.Fatalf("missing handbook-readme.html: %v", err)
+	}
+	if !strings.Contains(string(page), `href="handbook-getting-started.html"`) || !strings.Contains(string(page), `href="backends.html"`) {
+		t.Errorf("handbook-readme.html did not rewrite relative links to reference pages")
+	}
+	idx, err := os.ReadFile("site/reference/index.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`href="handbook-readme.html"`, `href="handbook-getting-started.html"`} {
+		if !strings.Contains(string(idx), want) {
+			t.Errorf("site/reference/index.html missing %s", want)
+		}
+	}
+}
