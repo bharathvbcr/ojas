@@ -7,6 +7,23 @@
 //! ([`PlacedAffine`](ojas_core::PlacedAffine)), dequantising it to a transient in the forward and
 //! again in the backward, so the base is never held dense on the tape.
 //! Gradcheck compares the f32 gradients to a central difference of an f64 forward.
+//!
+//! # Example
+//!
+//! ```
+//! use ojas_autograd::Tape;
+//! use ojas_core::{Budget, Tensor};
+//! use ojas_cpu::CpuBackend;
+//!
+//! let budget = Budget::new(1 << 20);
+//! let mut tape = Tape::new(CpuBackend::new(budget.clone()));
+//! let x = tape.leaf(Tensor::from_f32(&[1.0, 2.0], &[1, 2], &budget).unwrap()).unwrap();
+//! let w = tape.leaf(Tensor::from_f32(&[3.0, 4.0], &[1, 2], &budget).unwrap()).unwrap();
+//! let y = tape.linear(x, w).unwrap();
+//! tape.backward(y).unwrap();
+//! assert_eq!(tape.grad(x).unwrap().to_f32_vec().unwrap(), vec![3.0, 4.0]);
+//! assert_eq!(tape.grad(w).unwrap().to_f32_vec().unwrap(), vec![1.0, 2.0]);
+//! ```
 
 #![forbid(unsafe_code)]
 

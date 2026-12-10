@@ -16,6 +16,19 @@
 //!   checkpoint.
 //! - [`Trainer`]: the §3 step on any `Backend`; [`Trainer::save`] and
 //!   [`Trainer::resume_from`] for the §4 checkpoint directory.
+//!
+//! # Example
+//!
+//! ```
+//! use ojas_core::Budget;
+//! use ojas_model::{init_params, param_count, ModelParams, ModelSpec};
+//!
+//! let spec = ModelSpec::tiny();
+//! let budget = Budget::new(1 << 26);
+//! let params = ModelParams::from_flat(&spec, init_params(&spec, 7, &budget).unwrap()).unwrap();
+//! assert!(param_count(&spec).unwrap() > 0);
+//! assert_eq!(params.blocks.len(), spec.n_layer);
+//! ```
 
 #![forbid(unsafe_code)]
 

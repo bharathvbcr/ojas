@@ -14,6 +14,22 @@
 //!
 //! Token files are read with `File` positioned reads. There is no `memmap2`
 //! dependency.
+//!
+//! # Example
+//!
+//! ```
+//! use ojas_data::{BatchSampler, SamplerConfig, TokenBin};
+//!
+//! let path = std::env::temp_dir().join(format!("ojas-data-doctest-{}.bin", std::process::id()));
+//! let bytes: Vec<u8> = (0..103u16).flat_map(|i| i.to_le_bytes()).collect();
+//! std::fs::write(&path, bytes).unwrap();
+//! let tokens = TokenBin::open_headerless(&path).unwrap();
+//! let mut sampler = BatchSampler::new(&tokens, SamplerConfig { seq_len: 8, batch: 4, seed: 7 }).unwrap();
+//! assert_eq!(sampler.windows_per_epoch(), 12);
+//! let batch = sampler.next_batch().unwrap();
+//! assert_eq!((batch.batch, batch.seq_len), (4, 8));
+//! let _ = std::fs::remove_file(&path);
+//! ```
 
 #![forbid(unsafe_code)]
 

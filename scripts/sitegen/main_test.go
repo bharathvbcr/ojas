@@ -211,8 +211,11 @@ func baseFiles() map[string]string {
 		"ojas-wgpu/README.md":      "# ojas-wgpu\n\nCounts: <!--count:crate.ojas-a-->0<!--/count-->.\n",
 		"bench/README.md":          "# bench\n\nNot a workspace member, so it gets no crate page of its own here.\n",
 		"go/README.md":             "# go\n\nNot a workspace member either, so no crate page is generated for it.\n",
-		"notes/README.md":          "# notes\n\nAlso not a workspace member, so it is reached by a GitHub link only.\n",
-		"site/assets/plots/p.svg":  "<svg/>",
+		"notes/README.md":                  "# notes\n\nAlso not a workspace member, so it is reached by a GitHub link only.\n",
+		"site/assets/plots/p.svg":          "<svg/>",
+		"ojas-examples/src/bin/demo.rs":    "fn main() {\n    // snippet:start demo_rust\n    let x = 1 + 1;\n    assert_eq!(x, 2);\n    // snippet:end demo_rust\n}\n",
+		"docs/handbook/getting-started.md": "# Getting started\n\n<!--snippet:ojas-examples/src/bin/demo.rs#demo_rust:rust-->\n```rust\nold\n```\n<!--/snippet-->\n",
+		"docs/handbook/using-ojas.md":      "# Using ojas\n\n<!--snippet:ojas-examples/src/bin/demo.rs#demo_rust:rust-->\n```rust\nold\n```\n<!--/snippet-->\n",
 	}
 }
 
@@ -637,3 +640,72 @@ func TestUnmarkedCountsSkipsSpansAndNonCounts(t *testing.T) {
 		t.Fatalf("got %q, want %q", got, want)
 	}
 }
+
+func TestSnippetSyncAndDriftDetection(t *testing.T) {
+	scratchRepo(t, baseFiles())
+	if err := run(false); err != nil {
+		t.Fatalf("initial run failed: %v", err)
+	}
+	if err := run(true); err != nil {
+		t.Fatalf("-check failed right after sync: %v", err)
+	}
+	got, err := os.ReadFile("docs/handbook/getting-started.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(got), "```rust\nlet x = 1 + 1;\nassert_eq!(x, 2);\n```") {
+		t.Fatalf("synced snippet was not dedented and embedded:\n%s", got)
+	}
+	if strings.Contains(string(got), "snippet:start") || strings.Contains(string(got), "snippet:end") {
+		t.Fatalf("raw source markers leaked into handbook markdown:\n%s", got)
+	}
+
+	// Mutating a line inside a marked region without regenerating must fail -check.
+	src, err := os.ReadFile("ojas-examples/src/bin/demo.rs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	mutated := strings.Replace(string(src), "let x = 1 + 1;", "let x = 2 + 2;", 1)
+	if err := os.WriteFile("ojas-examples/src/bin/demo.rs", []byte(mutated), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	err = run(true)
+	if err == nil || !strings.Contains(err.Error(), "docs/handbook/getting-started.md") {
+		t.Fatalf("expected -check to fail on drifted snippet, got %v", err)
+	}
+	// Regenerating repairs it.
+	if err := run(false); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(true); err != nil {
+		t.Fatalf("-check failed after regenerating: %v", err)
+	}
+}
+
+func TestSnippetUnsyncedRustOrGoBlockIsRejected(t *testing.T) {
+	for _, lang := range []string{"rust", "go"} {
+		files := baseFiles()
+		files["docs/handbook/getting-started.md"] += "\n```" + lang + "\n// manual block\n```\n"
+		scratchRepo(t, files)
+		for _, check := range []bool{true, false} {
+			err := run(check)
+			if err == nil || !strings.Contains(err.Error(), "unsynced code block") {
+				t.Errorf("%s (check=%v): got %v, want unsynced code block error", lang, check, err)
+			}
+		}
+	}
+}
+
+func TestSnippetMalformedMarkersFail(t *testing.T) {
+	for name, in := range map[string]string{
+		"open without close": "<!--snippet:a.rs#x:rust-->\n```rust\n```\n",
+		"close without open": "<!--/snippet-->\n",
+		"nested spans":       "<!--snippet:a.rs#x:rust--><!--snippet:a.rs#y:rust--><!--/snippet--><!--/snippet-->",
+		"missing lang":       "<!--snippet:a.rs#x-->\n<!--/snippet-->",
+	} {
+		if _, _, err := applySnippets(in); err == nil {
+			t.Errorf("%s: applySnippets accepted %q", name, in)
+		}
+	}
+}
+

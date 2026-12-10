@@ -26,6 +26,20 @@
 //!
 //! [`sha256`] is the workspace's one SHA-256 (streaming, one-shot, and
 //! [`sha256::file_sha256_hex`], a digest of a file read in bounded chunks).
+//!
+//! # Example
+//!
+//! ```
+//! use ojas_io::{encode_f32_as, encode_safetensors, SafeTensors, StDtype, TensorOut};
+//!
+//! let data = encode_f32_as(StDtype::F32, &[1.0, 2.0, 3.0, 4.0]).unwrap();
+//! let raw = encode_safetensors(
+//!     &[TensorOut { name: "w", dtype: StDtype::F32, shape: &[2, 2], data: &data }],
+//!     &[],
+//! ).unwrap();
+//! let st = SafeTensors::parse(&raw).unwrap();
+//! assert_eq!(st.read_f32("w").unwrap(), (vec![2, 2], vec![1.0, 2.0, 3.0, 4.0]));
+//! ```
 
 #![forbid(unsafe_code)]
 

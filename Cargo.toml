@@ -21,6 +21,7 @@ members = [
     "ojas-train",
     "ojas-cluster",
     "ojas-test-support",
+    "ojas-examples",
 ]
 
 [workspace.package]

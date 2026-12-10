@@ -4,6 +4,17 @@
 //! the checkpoint v1 types live here. Numeric kernels do not. This crate
 //! depends only on the standard library.
 //!
+//! # Example
+//!
+//! ```
+//! use ojas_core::{Budget, Tensor};
+//!
+//! let budget = Budget::new(1 << 16);
+//! let t = Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0], &[2, 2], &budget).unwrap();
+//! assert_eq!(t.shape(), &[2, 2]);
+//! assert_eq!(t.to_f32_vec().unwrap(), vec![1.0, 2.0, 3.0, 4.0]);
+//! ```
+//!
 //! [`Backend`]: backend::Backend
 
 #![forbid(unsafe_code)]

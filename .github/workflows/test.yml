@@ -103,6 +103,15 @@ jobs:
       - name: clippy
         working-directory: ${{ env.OJAS }}
         run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: doctests (workspace)
+        working-directory: ${{ env.OJAS }}
+        run: cargo test --workspace --doc --no-fail-fast
+      - name: starter examples (ojas-examples)
+        working-directory: ${{ env.OJAS }}
+        run: |
+          for bin in tensor_ops autograd nanolab_gpt qwen35_lora inference data_loading io_safetensors extras; do
+            cargo run --release -p ojas-examples --bin "$bin"
+          done
       - name: test (release, serialized)
         working-directory: ${{ env.OJAS }}
         # ojas-metal builds as a stub off macOS (tessl is a macOS-only
@@ -230,10 +239,12 @@ jobs:
         with:
           go-version: ${{ env.GO_VERSION }}
           cache: false
-      - name: site is generated from the markdown
+      - name: site and handbook snippets are generated from source
         if: runner.os == 'Linux'
         working-directory: ${{ env.OJAS }}
-        run: go run scripts/sitegen/main.go -check
+        run: |
+          go test scripts/sitegen/main.go scripts/sitegen/main_test.go
+          go run scripts/sitegen/main.go -check
       - name: bench charts are generated from bench/results
         if: runner.os == 'Linux'
         working-directory: ${{ env.OJAS }}

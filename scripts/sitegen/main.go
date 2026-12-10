@@ -84,7 +84,7 @@ type head struct {
 }
 
 func main() {
-	check := flag.Bool("check", false, "verify every generated file (reference pages, test counts) is current instead of writing it")
+	check := flag.Bool("check", false, "verify every generated file (reference pages, test counts, handbook snippets) is current instead of writing it")
 	flag.Parse()
 	if err := run(*check); err != nil {
 		fmt.Fprintln(os.Stderr, "sitegen:", err)
@@ -138,6 +138,25 @@ func run(check bool) error {
 		}
 		if hits := unmarkedCounts(gen); len(hits) > 0 {
 			return fmt.Errorf("%s: unmarked count outside a <!--count:KEY--> span (%s); take the number from %s through a span, or drop it", p, strings.Join(hits, "; "), testRunsPath)
+		}
+		sources[p] = gen
+		files[p] = []byte(gen)
+	}
+	// Handbook snippets are synchronized from compiled Rust and Go source files.
+	for _, p := range snippetFiles {
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		gen, n, err := applySnippets(string(raw))
+		if err != nil {
+			return fmt.Errorf("%s: %w", p, err)
+		}
+		if n == 0 {
+			return fmt.Errorf("%s has no snippet markers; wrap code blocks in <!--snippet:PATH#ID:LANG-->...<!--/snippet-->", p)
+		}
+		if hits := unmarkedCodeBlocks(gen); len(hits) > 0 {
+			return fmt.Errorf("%s: unsynced code block outside a <!--snippet:...--> span (%s); source it from compiled code", p, strings.Join(hits, "; "))
 		}
 		sources[p] = gen
 		files[p] = []byte(gen)
@@ -1405,6 +1424,201 @@ func applyCountsWith(text string, t *testRuns, esc func(string) string) (string,
 		return "<!--count:" + key + "-->" + esc(v) + "<!--/count-->"
 	})
 	return out, n, firstErr
+}
+
+// ---------------------------------------------------------------- handbook snippets
+
+// snippetFiles are handbook markdown files whose Rust and Go code blocks are
+// synchronized from compiled source files via <!--snippet:PATH#ID:LANG--> spans.
+var snippetFiles = []string{
+	"docs/handbook/getting-started.md",
+	"docs/handbook/using-ojas.md",
+}
+
+var (
+	snippetTokenRe = regexp.MustCompile(`(?s)<!--\s*/?\s*snippet\b.*?-->`)
+	snippetOpenRe  = regexp.MustCompile(`^<!--snippet:([A-Za-z0-9_./-]+)#([A-Za-z0-9_-]+):([A-Za-z0-9_+-]+)-->$`)
+	snippetSpanRe  = regexp.MustCompile(`(?s)<!--snippet:([A-Za-z0-9_./-]+)#([A-Za-z0-9_-]+):([A-Za-z0-9_+-]+)-->(.*?)<!--/snippet-->`)
+	snippetCloseTk = "<!--/snippet-->"
+	srcMarkerRe    = regexp.MustCompile(`^\s*//\s*snippet:(start|end)\s+([A-Za-z0-9_-]+)\s*$`)
+)
+
+// validateSnippetSpans requires snippet markers to alternate open and close,
+// with exact spelling.
+func validateSnippetSpans(text string) error {
+	open := ""
+	for _, tok := range snippetTokenRe.FindAllString(text, -1) {
+		switch {
+		case snippetOpenRe.MatchString(tok):
+			if open != "" {
+				return fmt.Errorf("snippet span %q is opened inside the unclosed span %q", tok, open)
+			}
+			open = tok
+		case tok == snippetCloseTk:
+			if open == "" {
+				return fmt.Errorf("stray %s with no open marker", snippetCloseTk)
+			}
+			open = ""
+		default:
+			return fmt.Errorf("malformed snippet marker %q: write <!--snippet:PATH#ID:LANG--> ... %s", tok, snippetCloseTk)
+		}
+	}
+	if open != "" {
+		return fmt.Errorf("snippet span %q is never closed", open)
+	}
+	return nil
+}
+
+// extractSnippet reads the marked region `// snippet:start <id>` .. `// snippet:end <id>`
+// from srcPath, strips nested snippet markers, trims surrounding blank lines, and
+// removes common leading indentation so the snippet renders flush-left in markdown.
+func extractSnippet(srcPath, id string) (string, error) {
+	cleaned := path.Clean(srcPath)
+	if cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") || strings.HasPrefix(cleaned, "/") {
+		return "", fmt.Errorf("snippet source %q must be a repo-relative path", srcPath)
+	}
+	b, err := os.ReadFile(filepath.FromSlash(cleaned))
+	if err != nil {
+		return "", fmt.Errorf("snippet %s#%s: %w", cleaned, id, err)
+	}
+	lines := splitLines(string(b))
+	inRegion := false
+	found := 0
+	var region []string
+	for _, line := range lines {
+		if m := srcMarkerRe.FindStringSubmatch(line); m != nil {
+			kind, name := m[1], m[2]
+			if name == id {
+				if kind == "start" {
+					if inRegion {
+						return "", fmt.Errorf("snippet %s#%s: nested start marker", cleaned, id)
+					}
+					inRegion = true
+					found++
+					continue
+				}
+				if !inRegion {
+					return "", fmt.Errorf("snippet %s#%s: end marker without start", cleaned, id)
+				}
+				inRegion = false
+				continue
+			}
+			// Strip any nested marker comment lines so raw markers never leak.
+			continue
+		}
+		if inRegion {
+			region = append(region, line)
+		}
+	}
+	if inRegion {
+		return "", fmt.Errorf("snippet %s#%s: unclosed start marker", cleaned, id)
+	}
+	if found == 0 {
+		return "", fmt.Errorf("snippet %s#%s: region not found", cleaned, id)
+	}
+	if found > 1 {
+		return "", fmt.Errorf("snippet %s#%s: duplicate region (%d occurrences)", cleaned, id, found)
+	}
+	for len(region) > 0 && strings.TrimSpace(region[0]) == "" {
+		region = region[1:]
+	}
+	for len(region) > 0 && strings.TrimSpace(region[len(region)-1]) == "" {
+		region = region[:len(region)-1]
+	}
+	if len(region) == 0 {
+		return "", fmt.Errorf("snippet %s#%s: region is empty", cleaned, id)
+	}
+	// Compute common leading whitespace prefix across non-empty lines.
+	prefix := ""
+	havePrefix := false
+	for _, l := range region {
+		if strings.TrimSpace(l) == "" {
+			continue
+		}
+		ws := leadingWhitespace(l)
+		if !havePrefix {
+			prefix = ws
+			havePrefix = true
+		} else {
+			prefix = commonPrefix(prefix, ws)
+		}
+	}
+	for i, l := range region {
+		if strings.TrimSpace(l) == "" {
+			region[i] = ""
+		} else {
+			region[i] = strings.TrimPrefix(l, prefix)
+		}
+	}
+	return strings.Join(region, "\n"), nil
+}
+
+func leadingWhitespace(s string) string {
+	i := 0
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+		i++
+	}
+	return s[:i]
+}
+
+func commonPrefix(a, b string) string {
+	n := len(a)
+	if len(b) < n {
+		n = len(b)
+	}
+	i := 0
+	for i < n && a[i] == b[i] {
+		i++
+	}
+	return a[:i]
+}
+
+// applySnippets rewrites every marked snippet span from its compiled source file.
+func applySnippets(text string) (string, int, error) {
+	if err := validateSnippetSpans(text); err != nil {
+		return "", 0, err
+	}
+	n := 0
+	var firstErr error
+	out := snippetSpanRe.ReplaceAllStringFunc(text, func(m string) string {
+		sm := snippetSpanRe.FindStringSubmatch(m)
+		srcPath, id, lang := sm[1], sm[2], sm[3]
+		code, err := extractSnippet(srcPath, id)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			return m
+		}
+		n++
+		return "<!--snippet:" + srcPath + "#" + id + ":" + lang + "-->\n```" + lang + "\n" + code + "\n```\n<!--/snippet-->"
+	})
+	return out, n, firstErr
+}
+
+// unmarkedCodeBlocks reports any fenced rust or go code block outside a
+// <!--snippet:...--> span in a handbook file.
+func unmarkedCodeBlocks(text string) []string {
+	bare := snippetSpanRe.ReplaceAllStringFunc(text, func(m string) string {
+		return strings.Repeat("\n", strings.Count(m, "\n"))
+	})
+	lines := splitLines(bare)
+	var hits []string
+	fenced, mark := false, ""
+	for i, l := range lines {
+		if m := reFence.FindStringSubmatch(l); m != nil {
+			if !fenced {
+				fenced, mark = true, m[2][:3]
+				lang := strings.ToLower(m[3])
+				if lang == "rust" || lang == "go" {
+					hits = append(hits, fmt.Sprintf("line %d: unsynced %s block", i+1, lang))
+				}
+			} else if strings.HasPrefix(strings.TrimSpace(l), mark) {
+				fenced = false
+			}
+		}
+	}
+	return hits
 }
 
 // ---------------------------------------------------------------- pages
