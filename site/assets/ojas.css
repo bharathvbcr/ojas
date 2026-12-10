@@ -94,12 +94,12 @@
     /* Lab tabs */
     .lab-tab[aria-selected="true"] {
       background: rgba(244, 63, 94, 0.18);
-      border-color: rgba(244, 63, 94, 0.45);
+      border-color: #f43f5e;
       color: #fda4af;
     }
     .seg-btn[aria-pressed="true"] {
       background: rgba(244, 63, 94, 0.2);
-      border-color: rgba(244, 63, 94, 0.45);
+      border-color: #f43f5e;
       color: #fff;
     }
 
