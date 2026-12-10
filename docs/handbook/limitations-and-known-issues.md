@@ -80,7 +80,7 @@ Read the sources, not this summary: [bench-gpu-vs-torch.md](../bench-gpu-vs-torc
 
 ## 5. Data and IO limits
 
-- **Tokens.** `ojas-data` reads headerless `u16` or `u32` windows and the FineWeb .bin format with its 256-byte header; sampling is non-overlapping T+1 windows, one epoch each (ojas-data/README.md:12-19). Multi-shard datasets with rank partitioning, sampler prefetch and buffer reuse are not built: card gp-data-io-scaling, status backlog, priority 3.
+- **Tokens.** `ojas-data` reads headerless `u16` or `u32` windows and the FineWeb .bin format with its 1,024-byte header (256 little-endian `i32` words); sampling is non-overlapping T+1 windows, one epoch each (ojas-data/README.md:12-19). Multi-shard datasets with rank partitioning, sampler prefetch and buffer reuse are not built: card gp-data-io-scaling, status backlog, priority 3.
 - **Distributed.** No collectives; the parity plan marks distributed collectives "Missing; not needed on one device" (docs/pytorch-parity-plan.md:82). `ojas-cluster` is k-means, not a training collective.
 - **Images.** MNIST idx and CIFAR-10 binary only. PNG and JPEG are not supported (docs/data-formats.md:3-4). A label of 10 or more, a mismatched count or an over-budget payload is a typed `ImageError` (docs/data-formats.md:18-35). Pixels stay u8 on the host; there is no `DType U8` (docs/data-formats.md, "Host storage").
 - **Safetensors.** Every dtype tag parses, but only F32, BF16, F16, I64 and U16 have decoders; others stay readable as raw bytes (`ojas-io/src/safetensors.rs:36-41`). Duplicate keys are refused, JSON depth is capped at 64 (ojas-io/README.md:71-74).

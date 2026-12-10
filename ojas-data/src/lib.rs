@@ -41,7 +41,8 @@ pub use sampler::{
     RNG_STATE_BYTES, RNG_STATE_VERSION,
 };
 pub use tokens::{
-    BinLayout, TokenBin, TokenWidth, FINEWEB_HEADER_BYTES, FINEWEB_MAGIC, FINEWEB_U32_MAGIC,
+    write_fineweb_u16, write_fineweb_u32, write_headerless_u16, write_headerless_u32, BinLayout,
+    TokenBin, TokenBinWriter, TokenWidth, FINEWEB_HEADER_BYTES, FINEWEB_MAGIC, FINEWEB_U32_MAGIC,
     FINEWEB_U32_VERSION, FINEWEB_VERSION,
 };
 

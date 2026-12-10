@@ -170,21 +170,9 @@ fn loadavg() -> String {
         .unwrap_or_else(|| "unavailable".to_string())
 }
 
-/// A headerless u16 token bin of `len` tokens below `vocab`, in a fresh
-/// directory under the system temp dir; removed with the returned guard.
-struct TempBin(std::path::PathBuf);
-
-impl Drop for TempBin {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-fn token_bin(len: usize, vocab: u32) -> R<(TempBin, TokenBin)> {
-    let dir = std::env::temp_dir().join(format!("ojas-config-ab-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).map_err(|e| fail(format!("temp dir: {e}")))?;
-    let guard = TempBin(dir.clone());
-    let mut bytes = Vec::with_capacity(len * 2);
+/// An in-memory `u16` token bin of `len` tokens below `vocab`.
+fn token_bin(len: usize, vocab: u32) -> TokenBin {
+    let mut tokens = Vec::with_capacity(len);
     let mut x = 1u32;
     for i in 0..len {
         x = if i % 97 == 0 {
@@ -192,12 +180,9 @@ fn token_bin(len: usize, vocab: u32) -> R<(TempBin, TokenBin)> {
         } else {
             (5 * x + 3) % vocab
         };
-        bytes.extend_from_slice(&(x as u16).to_le_bytes());
+        tokens.push(x as u16);
     }
-    let path = dir.join("tokens.bin");
-    std::fs::write(&path, &bytes).map_err(|e| fail(format!("token bin: {e}")))?;
-    let bin = TokenBin::open_headerless(&path).map_err(|e| fail(format!("token bin: {e}")))?;
-    Ok((guard, bin))
+    TokenBin::from_u16(tokens)
 }
 
 fn list<T: std::fmt::Display>(v: &[T]) -> String {
@@ -227,7 +212,7 @@ fn step_row<B: Backend>(backend: B, a: &StepArgs) -> R<String> {
     cfg.activations = a.activations;
     let host = init_params(&spec, 1337, &Budget::new(4 << 30))?;
     let tokens = (a.batch * (a.seq + 1) * (a.steps + 2)).max(1 << 20);
-    let (_guard, bin) = token_bin(tokens, spec.vocab as u32)?;
+    let bin = token_bin(tokens, spec.vocab as u32);
     let backend = Autocast::new(backend);
     let budget = backend.budget().clone();
     let limit = budget.cap_bytes();
@@ -290,14 +275,11 @@ fn clip_row<B: Backend + Clone>(backend: B, a: &ClipArgs) -> R<String> {
     let spec = ModelSpec::nanolab_124m();
     let host = init_params(&spec, 1337, &Budget::new(4 << 30))?;
     let tokens = (a.batch * (a.seq + 1) * (a.rounds + 2)).max(1 << 20);
-    let (guard, first) = token_bin(tokens, spec.vocab as u32)?;
-    // Each trainer owns its bin; the twins open the same file, so every arm
-    // reads the same windows in the same order.
-    let mut bins = vec![first];
-    for _ in 1..3 {
-        let path = guard.0.join("tokens.bin");
-        bins.push(TokenBin::open_headerless(&path).map_err(|e| fail(format!("token bin: {e}")))?);
-    }
+    // Each trainer owns its bin; every arm gets an identical in-memory token
+    // stream, so every arm reads the same windows in the same order.
+    let bins: Vec<TokenBin> = (0..3)
+        .map(|_| token_bin(tokens, spec.vocab as u32))
+        .collect();
     let budget = backend.budget().clone();
     let mut arms = Vec::with_capacity(3);
     for ((name, grad_clip), bin) in [
