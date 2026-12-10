@@ -10,9 +10,9 @@
 //! checkpointing).
 
 use ojas_core::{
-    checked_product, inverse_permutation, permute_output_shape, AffineGrad, AttentionOpts, Backend,
-    BackendId, CeChunk, CeGrads, Conv2dParams, ConvGrad, ConvTranspose2dParams, GdnInputs,
-    OjasError, PlacedAffine, RunningStats, Tensor,
+    checked_product, inverse_permutation, permute_output_shape, AffineGrad, AttentionOpts,
+    AutocastMode, Backend, BackendId, CeChunk, CeGrads, Conv2dParams, ConvGrad,
+    ConvTranspose2dParams, GdnInputs, OjasError, PlacedAffine, RunningStats, Tensor,
 };
 use ojas_cpu::CpuBackend;
 
@@ -681,6 +681,8 @@ struct Segment {
     outputs: Vec<usize>,
     /// One slot per output.
     pending: Vec<Option<Tensor>>,
+    /// The backend's autocast mode when the segment was recorded.
+    autocast: AutocastMode,
 }
 
 /// Records ops and backpropagates into leaf gradients.
@@ -1608,6 +1610,7 @@ impl<B: Backend> Tape<B> {
                 detail: "a checkpoint inside a checkpointed segment".to_string(),
             });
         }
+        let autocast = self.backend.autocast_mode()?;
         let start = self.values.len();
         self.in_segment = true;
         let recorded = body(self);
@@ -1628,6 +1631,7 @@ impl<B: Backend> Tape<B> {
             ops,
             outputs: outputs.iter().map(|&o| o - start).collect(),
             pending: vec![None; kept.len()],
+            autocast,
         });
         Ok(kept
             .into_iter()
@@ -2208,9 +2212,13 @@ impl<B: Backend> Tape<B> {
         }
         let base = self.values.len();
         let start = self.segments[seg].start;
-        for i in 0..self.segments[seg].ops.len() {
-            let rec = self.segments[seg].ops[i].clone().moved(start, base);
-            self.record(rec)?;
+        let mode = self.segments[seg].autocast;
+        {
+            let _guard = self.backend.autocast_region(mode)?;
+            for i in 0..self.segments[seg].ops.len() {
+                let rec = self.segments[seg].ops[i].clone().moved(start, base);
+                self.record(rec)?;
+            }
         }
         for (k, grad) in pending.into_iter().enumerate() {
             let out = base + self.segments[seg].outputs[k];
@@ -2730,17 +2738,28 @@ impl<B: Backend> Tape<B> {
             }
             Rec::Add { x, y } => {
                 // Both gradients of `x + y` are `grad` itself, so both inputs
-                // share its allocation: no copy and no charge (before
-                // 2026-10-07 `residual_add_backward` wrote two copies). That
-                // op's checks would add nothing here: the forward's
-                // `residual_add_forward` refused a non-finite `x` or `y`, the
-                // tape's handles keep them unchanged, and `grad` came from
-                // an op that refused a non-finite output. A shared gradient
-                // is never written: `acc` adds into an unshared side or into
-                // a new tensor, and `unshare_leaf_grads` gives each leaf its
-                // own before `backward_seeded` returns.
-                self.acc(x, grad.clone())?;
-                self.acc(y, grad.clone())
+                // share its allocation whenever the compute tag matches
+                // `Autocast::residual_add_backward`: no copy and no charge
+                // (before 2026-10-07 `residual_add_backward` wrote two copies).
+                // When `grad` is bf16-tagged outside a bf16 region or with an
+                // untagged addend, delegate to `residual_add_backward` so the
+                // resulting gradients carry `COMPUTE_F32` consistently.
+                let keep_shared = !grad.bf16_exact()
+                    || (self.backend.autocast_mode()? == AutocastMode::Bf16
+                        && self.values[x].bf16_exact()
+                        && self.values[y].bf16_exact());
+                if keep_shared {
+                    self.acc(x, grad.clone())?;
+                    self.acc(y, grad.clone())
+                } else {
+                    let (gx, gy) = self.backend.residual_add_backward(
+                        &self.values[x],
+                        &self.values[y],
+                        grad,
+                    )?;
+                    self.acc(x, gx)?;
+                    self.acc(y, gy)
+                }
             }
             Rec::Reshape { src, src_shape, .. } => {
                 let gx = grad.reshape(&src_shape)?;
@@ -2820,6 +2839,7 @@ impl<B: Backend> Tape<B> {
             Some(seed) => seed,
             None if self.backend.id() == BackendId::Cpu => scalar_seed(grad)?,
             None => {
+                let _guard = self.backend.autocast_region(AutocastMode::Off)?;
                 let full = ojas_core::broadcast_scalar(&self.backend, grad, raw.shape())?;
                 return self.backend.mul_forward(&raw, &full);
             }

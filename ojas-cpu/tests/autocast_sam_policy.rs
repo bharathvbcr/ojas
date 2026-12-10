@@ -35,6 +35,7 @@ const OUTSIDE_THE_SAM_SET: &[&str] = &[
     "accumulate_grad",
     "adamw_step",
     "argmax_rows",
+    "autocast_mode",
     "autocast_region",
     "bf16_operands",
     "budget",
