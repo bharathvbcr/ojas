@@ -143,6 +143,7 @@ pub fn call<B: Backend + ?Sized>(b: &B, name: &str) -> Option<Result<(), OjasErr
         g: &t,
         beta: &t,
         initial_state: None,
+        cu_seqlens: None,
     };
     let _ = (&mut m2, &mut m3, &mut gs, &inputs);
     Some(match name {
@@ -206,6 +207,12 @@ pub fn call<B: Backend + ?Sized>(b: &B, name: &str) -> Option<Result<(), OjasErr
         "chunked_gdn_backward" => b.chunked_gdn_backward(inputs, &t, &t, None).map(|_| ()),
         "causal_conv1d_silu_forward" => b.causal_conv1d_silu_forward(&t, &t).map(|_| ()),
         "causal_conv1d_silu_backward" => b.causal_conv1d_silu_backward(&t, &t, &t).map(|_| ()),
+        "causal_conv1d_silu_packed_forward" => b
+            .causal_conv1d_silu_packed_forward(&t, &t, &[0, 1])
+            .map(|_| ()),
+        "causal_conv1d_silu_packed_backward" => b
+            .causal_conv1d_silu_packed_backward(&t, &t, &[0, 1], &t)
+            .map(|_| ()),
         "gated_rms_norm_forward" => b.gated_rms_norm_forward(&t, &t, &t, 1.0).map(|_| ()),
         "gated_rms_norm_backward" => b.gated_rms_norm_backward(&t, &t, &t, &t, 1.0).map(|_| ()),
         "rope_partial_forward" => b.rope_partial_forward(&t, &t, &t).map(|_| ()),

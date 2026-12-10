@@ -281,6 +281,7 @@ mod tests {
             g: &gate,
             beta: &beta,
             initial_state: None,
+            cu_seqlens: None,
         };
         let fwd = g.chunked_gdn_forward(x).unwrap();
         let want = g.inner.chunked_gdn_forward(x).unwrap();

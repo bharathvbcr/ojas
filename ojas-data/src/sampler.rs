@@ -317,3 +317,475 @@ impl<'a> BatchSampler<'a> {
         (left << h) | right
     }
 }
+
+/// Version of the [`PackedSamplerState`] checkpoint layout.
+pub const PACKED_STATE_VERSION: u32 = 1;
+
+/// Encoded length in bytes of [`PackedSamplerState`].
+pub const PACKED_STATE_BYTES: usize = 36;
+
+/// Configuration for deterministic multi-shard sequence packing and async
+/// prefetching ([`MultiShardPacker`] and [`PrefetchSampler`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PackedSamplerConfig {
+    /// Window length `T` per sampled sequence before optional EOS splitting.
+    pub seq_len: usize,
+    /// Maximum packed token capacity per emitted [`PackedBatch`].
+    pub pack_tokens: usize,
+    /// Deterministic Feistel permutation seed.
+    pub seed: u64,
+    /// Bounded prefetch queue depth (in packed batches) for [`PrefetchSampler`].
+    pub prefetch_depth: usize,
+    /// Optional EOS token id: when `Some(eos)`, splits windows at `eos`
+    /// boundaries (inclusive of `eos`) so packed attention/GDN/RoPE reset
+    /// between documents.
+    pub eos_token: Option<u32>,
+}
+
+/// Versioned checkpoint state for [`MultiShardPacker`] / [`PrefetchSampler`].
+///
+/// Refuses incompatible resume configs (different version, generator, seed,
+/// `pack_tokens`, `seq_len`, shard count, or total window count).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PackedSamplerState {
+    pub seed: u64,
+    pub pack_tokens: u32,
+    pub seq_len: u32,
+    pub shard_count: u32,
+    pub total_windows: u64,
+}
+
+impl PackedSamplerState {
+    pub fn encode(&self) -> [u8; PACKED_STATE_BYTES] {
+        let mut out = [0u8; PACKED_STATE_BYTES];
+        out[0..4].copy_from_slice(&PACKED_STATE_VERSION.to_le_bytes());
+        out[4..8].copy_from_slice(&RNG_GENERATOR_FEISTEL4_SPLITMIX64.to_le_bytes());
+        out[8..16].copy_from_slice(&self.seed.to_le_bytes());
+        out[16..20].copy_from_slice(&self.pack_tokens.to_le_bytes());
+        out[20..24].copy_from_slice(&self.seq_len.to_le_bytes());
+        out[24..28].copy_from_slice(&self.shard_count.to_le_bytes());
+        out[28..36].copy_from_slice(&self.total_windows.to_le_bytes());
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self, DataError> {
+        let bytes: &[u8; PACKED_STATE_BYTES] = bytes.try_into().map_err(|_| {
+            DataError::new(format!(
+                "packed_state: {} bytes, v{PACKED_STATE_VERSION} layout is {PACKED_STATE_BYTES}",
+                bytes.len()
+            ))
+        })?;
+        let u32_at = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+        let u64_at = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
+        let version = u32_at(0);
+        if version != PACKED_STATE_VERSION {
+            return Err(DataError::new(format!(
+                "packed_state: version {version}, expected {PACKED_STATE_VERSION}"
+            )));
+        }
+        let generator = u32_at(4);
+        if generator != RNG_GENERATOR_FEISTEL4_SPLITMIX64 {
+            return Err(DataError::new(format!(
+                "packed_state: generator {generator}, expected {RNG_GENERATOR_FEISTEL4_SPLITMIX64}"
+            )));
+        }
+        Ok(Self {
+            seed: u64_at(8),
+            pack_tokens: u32_at(16),
+            seq_len: u32_at(20),
+            shard_count: u32_at(24),
+            total_windows: u64_at(28),
+        })
+    }
+
+    /// Refuse resuming if any stream-defining parameter disagrees.
+    pub fn verify_compatible(
+        &self,
+        cfg: &PackedSamplerConfig,
+        shard_count: usize,
+        total_windows: u64,
+    ) -> Result<(), DataError> {
+        if self.seed != cfg.seed {
+            return Err(DataError::new(format!(
+                "packed_state: seed {} does not match config seed {}",
+                self.seed, cfg.seed
+            )));
+        }
+        if self.pack_tokens as usize != cfg.pack_tokens {
+            return Err(DataError::new(format!(
+                "packed_state: pack_tokens {} does not match config {}",
+                self.pack_tokens, cfg.pack_tokens
+            )));
+        }
+        if self.seq_len as usize != cfg.seq_len {
+            return Err(DataError::new(format!(
+                "packed_state: seq_len {} does not match config {}",
+                self.seq_len, cfg.seq_len
+            )));
+        }
+        if self.shard_count as usize != shard_count {
+            return Err(DataError::new(format!(
+                "packed_state: shard_count {} does not match {}",
+                self.shard_count, shard_count
+            )));
+        }
+        if self.total_windows != total_windows {
+            return Err(DataError::new(format!(
+                "packed_state: total_windows {} does not match {}",
+                self.total_windows, total_windows
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// One packed multi-sequence batch whose host memory is charged to an
+/// [`ojas_core::Budget`] for its entire lifetime.
+#[derive(Debug)]
+pub struct PackedBatch {
+    pub tokens: Vec<u32>,
+    pub targets: Vec<u32>,
+    pub cu_seqlens: Vec<u32>,
+    /// Deterministic post-pack cursor (save in checkpoint after consuming).
+    pub cursor: DataCursor,
+    reserved_bytes: u64,
+    _reservation: ojas_core::Reservation,
+}
+
+impl PackedBatch {
+    /// Host bytes reserved in [`ojas_core::Budget`] for this batch.
+    pub fn reserved_bytes(&self) -> u64 {
+        self.reserved_bytes
+    }
+
+    /// Number of packed segments in this batch.
+    pub fn num_segments(&self) -> usize {
+        self.cu_seqlens.len().saturating_sub(1)
+    }
+}
+
+/// Deterministic multi-shard sequence packer backed by positioned reads and
+/// [`ojas_core::Budget`]-bounded host buffers.
+#[derive(Debug)]
+pub struct MultiShardPacker {
+    shards: Vec<std::sync::Arc<TokenBin>>,
+    /// Prefix sums of window counts per shard (`len == shards.len() + 1`).
+    shard_prefix: Vec<u64>,
+    total_windows: u64,
+    half_bits: u32,
+    cfg: PackedSamplerConfig,
+    epoch: u64,
+    ordinal: u64,
+    budget: ojas_core::Budget,
+    row: Vec<u32>,
+    raw: Vec<u8>,
+}
+
+impl MultiShardPacker {
+    pub fn new(
+        shards: Vec<std::sync::Arc<TokenBin>>,
+        cfg: PackedSamplerConfig,
+        budget: ojas_core::Budget,
+    ) -> Result<Self, DataError> {
+        Self::resume(shards, cfg, DataCursor::default(), None, budget)
+    }
+
+    pub fn resume(
+        shards: Vec<std::sync::Arc<TokenBin>>,
+        cfg: PackedSamplerConfig,
+        cursor: DataCursor,
+        state: Option<&PackedSamplerState>,
+        budget: ojas_core::Budget,
+    ) -> Result<Self, DataError> {
+        if shards.is_empty() {
+            return Err(DataError::new(
+                "packed sampler: requires at least one shard",
+            ));
+        }
+        if cfg.seq_len == 0 || cfg.pack_tokens < cfg.seq_len {
+            return Err(DataError::new(format!(
+                "packed sampler: seq_len {} must be > 0 and <= pack_tokens {}",
+                cfg.seq_len, cfg.pack_tokens
+            )));
+        }
+        if cfg.prefetch_depth == 0 {
+            return Err(DataError::new(
+                "packed sampler: prefetch_depth must be >= 1",
+            ));
+        }
+        u32::try_from(cfg.pack_tokens)
+            .map_err(|_| DataError::new("packed sampler: pack_tokens exceeds u32"))?;
+        u32::try_from(cfg.seq_len)
+            .map_err(|_| DataError::new("packed sampler: seq_len exceeds u32"))?;
+        u32::try_from(shards.len())
+            .map_err(|_| DataError::new("packed sampler: shard count exceeds u32"))?;
+
+        let t = u64::try_from(cfg.seq_len)
+            .map_err(|_| DataError::new("packed sampler: seq_len exceeds u64"))?;
+        let mut shard_prefix = Vec::with_capacity(shards.len() + 1);
+        shard_prefix.push(0u64);
+        let mut total_windows = 0u64;
+        for (i, bin) in shards.iter().enumerate() {
+            if bin.len() < t + 1 {
+                return Err(DataError::new(format!(
+                    "packed sampler: shard {i} has {} tokens, needs at least {}",
+                    bin.len(),
+                    t + 1
+                )));
+            }
+            let w = (bin.len() - 1) / t;
+            total_windows = total_windows
+                .checked_add(w)
+                .ok_or_else(|| DataError::new("packed sampler: total window count overflows"))?;
+            shard_prefix.push(total_windows);
+        }
+        if let Some(st) = state {
+            st.verify_compatible(&cfg, shards.len(), total_windows)?;
+        }
+        if cursor.token_index >= total_windows {
+            return Err(DataError::new(format!(
+                "packed sampler: cursor ordinal {} >= total_windows {total_windows}",
+                cursor.token_index
+            )));
+        }
+        let bits = u64::BITS - (total_windows - 1).leading_zeros();
+        let half_bits = bits.div_ceil(2).max(1);
+        let row_len = cfg
+            .seq_len
+            .checked_add(1)
+            .ok_or_else(|| DataError::new("packed sampler: seq_len + 1 overflows"))?;
+        let mut row = Vec::new();
+        row.try_reserve_exact(row_len)
+            .map_err(|_| DataError::new("packed sampler: row buffer allocation refused"))?;
+        row.resize(row_len, 0);
+        Ok(Self {
+            shards,
+            shard_prefix,
+            total_windows,
+            half_bits,
+            cfg,
+            epoch: cursor.shard,
+            ordinal: cursor.token_index,
+            budget,
+            row,
+            raw: Vec::new(),
+        })
+    }
+
+    pub fn total_windows(&self) -> u64 {
+        self.total_windows
+    }
+
+    pub fn cursor(&self) -> DataCursor {
+        DataCursor {
+            shard: self.epoch,
+            token_index: self.ordinal,
+        }
+    }
+
+    pub fn state(&self) -> PackedSamplerState {
+        PackedSamplerState {
+            seed: self.cfg.seed,
+            pack_tokens: self.cfg.pack_tokens as u32,
+            seq_len: self.cfg.seq_len as u32,
+            shard_count: self.shards.len() as u32,
+            total_windows: self.total_windows,
+        }
+    }
+
+    fn locate_window(&self, global_k: u64) -> (usize, u64) {
+        let shard_idx = self.shard_prefix.partition_point(|&p| p <= global_k) - 1;
+        let local_k = global_k - self.shard_prefix[shard_idx];
+        (shard_idx, local_k * self.cfg.seq_len as u64)
+    }
+
+    fn permute(&self, epoch: u64, ordinal: u64) -> u64 {
+        let mut rng = CounterRng::new(self.cfg.seed);
+        rng.set_state(self.cfg.seed ^ epoch.wrapping_mul(EPOCH_STEP));
+        let mut keys = [0u64; ROUNDS];
+        for key in keys.iter_mut() {
+            *key = rng.next_u64();
+        }
+        let h = self.half_bits;
+        let mask = (1u64 << h) - 1;
+        let mut v = ordinal;
+        loop {
+            let mut left = (v >> h) & mask;
+            let mut right = v & mask;
+            for &key in &keys {
+                let f = CounterRng::new(right ^ key).next_u64() & mask;
+                let next = left ^ f;
+                left = right;
+                right = next;
+            }
+            v = (left << h) | right;
+            if v < self.total_windows {
+                return v;
+            }
+        }
+    }
+
+    /// Assemble the next [`PackedBatch`], reserving its host bytes from
+    /// [`ojas_core::Budget`] before allocating. On error the cursor is unchanged.
+    pub fn next_packed(&mut self) -> Result<PackedBatch, DataError> {
+        let seg_len = self.cfg.seq_len;
+        let windows_per_pack = (self.cfg.pack_tokens / seg_len).max(1);
+        let total_tokens = windows_per_pack * seg_len;
+        // Worst-case cu_seqlens length when EOS splitting is enabled is
+        // `total_tokens + 1`; otherwise `windows_per_pack + 1`.
+        let max_cu_len = if self.cfg.eos_token.is_some() {
+            total_tokens + 1
+        } else {
+            windows_per_pack + 1
+        };
+        let reserve_elems = total_tokens
+            .checked_mul(2)
+            .and_then(|n| n.checked_add(max_cu_len))
+            .ok_or_else(|| DataError::new("packed sampler: buffer byte size overflows"))?;
+        let reserved_bytes = (reserve_elems as u64)
+            .checked_mul(4)
+            .ok_or_else(|| DataError::new("packed sampler: buffer byte size overflows"))?;
+        let reservation = self
+            .budget
+            .try_reserve(reserved_bytes)
+            .map_err(|e| DataError::new(format!("packed sampler: {e}")))?;
+
+        let mut epoch = self.epoch;
+        let mut ordinal = self.ordinal;
+        let mut picks = Vec::with_capacity(windows_per_pack);
+        for _ in 0..windows_per_pack {
+            let k = self.permute(epoch, ordinal);
+            picks.push(self.locate_window(k));
+            ordinal += 1;
+            if ordinal == self.total_windows {
+                ordinal = 0;
+                epoch = epoch
+                    .checked_add(1)
+                    .ok_or_else(|| DataError::new("packed sampler: epoch counter overflows"))?;
+            }
+        }
+
+        let mut tokens = Vec::new();
+        let mut targets = Vec::new();
+        let mut cu_seqlens = Vec::new();
+        tokens
+            .try_reserve_exact(total_tokens)
+            .and_then(|_| targets.try_reserve_exact(total_tokens))
+            .and_then(|_| cu_seqlens.try_reserve_exact(windows_per_pack + 1))
+            .map_err(|_| DataError::new("packed sampler: host allocation refused"))?;
+        cu_seqlens.push(0u32);
+
+        for (shard_idx, start) in picks {
+            self.shards[shard_idx].read_into_u32_with(start, &mut self.row, &mut self.raw)?;
+            let base_offset = tokens.len();
+            tokens.extend_from_slice(&self.row[..seg_len]);
+            targets.extend_from_slice(&self.row[1..=seg_len]);
+            if let Some(eos) = self.cfg.eos_token {
+                let mut seg_start = 0usize;
+                for (i, &tok) in self.row[..seg_len].iter().enumerate() {
+                    if tok == eos {
+                        let end = base_offset + i + 1;
+                        cu_seqlens.push(end as u32);
+                        seg_start = i + 1;
+                    }
+                }
+                if seg_start < seg_len {
+                    cu_seqlens.push((base_offset + seg_len) as u32);
+                }
+            } else {
+                cu_seqlens.push((base_offset + seg_len) as u32);
+            }
+        }
+
+        self.epoch = epoch;
+        self.ordinal = ordinal;
+        let cursor = DataCursor {
+            shard: self.epoch,
+            token_index: self.ordinal,
+        };
+        Ok(PackedBatch {
+            tokens,
+            targets,
+            cu_seqlens,
+            cursor,
+            reserved_bytes,
+            _reservation: reservation,
+        })
+    }
+}
+
+/// Asynchronous, [`ojas_core::Budget`]-bounded prefetching sampler over one or
+/// more [`TokenBin`] shards.
+///
+/// A background worker thread runs [`MultiShardPacker::next_packed`] into a
+/// bounded `sync_channel` of depth `cfg.prefetch_depth`. Every queued
+/// [`PackedBatch`] holds its own [`ojas_core::Reservation`] until consumed and
+/// dropped. Dropping `PrefetchSampler` signals the worker, drains the queue
+/// (releasing all reservations), and joins the thread cleanly.
+pub struct PrefetchSampler {
+    rx: Option<std::sync::mpsc::Receiver<Result<PackedBatch, DataError>>>,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    worker: Option<std::thread::JoinHandle<()>>,
+    state: PackedSamplerState,
+}
+
+impl PrefetchSampler {
+    pub fn spawn(
+        shards: Vec<std::sync::Arc<TokenBin>>,
+        cfg: PackedSamplerConfig,
+        cursor: DataCursor,
+        expected_state: Option<&PackedSamplerState>,
+        budget: ojas_core::Budget,
+    ) -> Result<Self, DataError> {
+        let depth = cfg.prefetch_depth;
+        let mut packer = MultiShardPacker::resume(shards, cfg, cursor, expected_state, budget)?;
+        let state = packer.state();
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Result<PackedBatch, DataError>>(depth);
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let worker_stop = std::sync::Arc::clone(&stop);
+        let worker = std::thread::Builder::new()
+            .name("ojas-prefetch-sampler".to_string())
+            .spawn(move || {
+                while !worker_stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    let item = packer.next_packed();
+                    let is_err = item.is_err();
+                    if tx.send(item).is_err() || is_err {
+                        break;
+                    }
+                }
+            })
+            .map_err(|e| DataError::new(format!("prefetch sampler: spawn failed: {e}")))?;
+        Ok(Self {
+            rx: Some(rx),
+            stop,
+            worker: Some(worker),
+            state,
+        })
+    }
+
+    pub fn state(&self) -> PackedSamplerState {
+        self.state
+    }
+
+    /// Receive the next prefetched [`PackedBatch`] in deterministic order.
+    pub fn next_batch(&mut self) -> Result<PackedBatch, DataError> {
+        let rx = self
+            .rx
+            .as_ref()
+            .ok_or_else(|| DataError::new("prefetch sampler: already closed"))?;
+        rx.recv()
+            .map_err(|_| DataError::new("prefetch sampler: worker stopped unexpectedly"))?
+    }
+}
+
+impl Drop for PrefetchSampler {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        // Drop receiver first so any blocked `tx.send(...)` wakes immediately
+        // and drops queued `PackedBatch` reservations.
+        self.rx.take();
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}

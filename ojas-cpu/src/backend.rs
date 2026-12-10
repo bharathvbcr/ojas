@@ -14,7 +14,8 @@ use ojas_core::{
     tanh_backward_dims, tanh_forward_dims, AffineGrad, LinearDims,
 };
 use ojas_core::{
-    causal_conv1d_silu_backward_dims, causal_conv1d_silu_forward_dims, clip_scale,
+    causal_conv1d_silu_backward_dims, causal_conv1d_silu_forward_dims,
+    causal_conv1d_silu_packed_backward_dims, causal_conv1d_silu_packed_forward_dims, clip_scale,
     gated_rms_norm_backward_dims, gated_rms_norm_forward_dims, gdn_log_decay_backward_dims,
     gdn_log_decay_forward_dims, rope_partial_backward_dims, rope_partial_forward_dims,
     sigmoid_backward_dims, sigmoid_forward_dims, AdamWConfig, BackendCore, BackendFloat, BackendId,
@@ -64,9 +65,9 @@ use crate::gdn::{self, GradsOut, Operands as GdnOperands};
 use crate::gemm::whole_call;
 use crate::gemma_ops;
 use crate::hybrid::{
-    conv1d_silu_backward, conv1d_silu_forward, gated_rms_backward, gated_rms_forward,
-    gdn_log_decay_backward, gdn_log_decay_forward, rope_partial, sigmoid_backward, sigmoid_forward,
-    Turn,
+    conv1d_silu_backward, conv1d_silu_forward, conv1d_silu_packed_backward,
+    conv1d_silu_packed_forward, gated_rms_backward, gated_rms_forward, gdn_log_decay_backward,
+    gdn_log_decay_forward, rope_partial, sigmoid_backward, sigmoid_forward, Turn,
 };
 use crate::layout::{concat, fill, permute, slice, slice_backward};
 use crate::linalg::{
@@ -254,6 +255,7 @@ impl CpuBackend {
         let extras = Extras {
             bias: bias.as_ref().map(|[b]| b.values()),
             key_lens: opts.key_lens.map(|t| u32_values(op, t)).transpose()?,
+            cu_seqlens: opts.cu_seqlens,
         };
         let lse_shape = &q.shape()[..q.shape().len().saturating_sub(1)];
         let [out, lse] = fill_outs(op, &self.budget, exec, [q.shape(), lse_shape], |outs| {
@@ -521,6 +523,7 @@ fn gdn_operands<'t>(
         g: vals[3],
         beta: vals[4],
         s0: vals.get(5).copied(),
+        cu_seqlens: inputs.cu_seqlens,
     })
 }
 
@@ -1255,6 +1258,7 @@ impl BackendModule for CpuBackend {
         let extras = Extras {
             bias: bias.as_ref().map(|[b]| b.values()),
             key_lens: opts.key_lens.map(|t| u32_values(OP, t)).transpose()?,
+            cu_seqlens: opts.cu_seqlens,
         };
         let shapes = [q.shape(), k.shape(), v.shape()];
         let [grad_q, grad_k, grad_v] = fill_outs(OP, &self.budget, exec, shapes, |grads| {
@@ -1507,6 +1511,43 @@ impl BackendModule for CpuBackend {
         let [x, w, gy] = f32_operands(OP, exec, [input, weight, grad_output])?;
         let shapes = [input.shape(), weight.shape()];
         conv1d_silu_backward(OP, &self.budget, exec, dims, x, w, gy, shapes)
+    }
+
+    fn causal_conv1d_silu_packed_forward(
+        &self,
+        input: &Tensor,
+        weight: &Tensor,
+        cu_seqlens: &[u32],
+    ) -> Result<Tensor, OjasError> {
+        const OP: &str = "causal_conv1d_silu_packed_forward";
+        let dims = causal_conv1d_silu_packed_forward_dims(input, weight, cu_seqlens)?;
+        let exec = self.exec();
+        let [x, w] = f32_operands(OP, exec, [input, weight])?;
+        conv1d_silu_packed_forward(
+            OP,
+            &self.budget,
+            exec,
+            dims,
+            x,
+            w,
+            cu_seqlens,
+            input.shape(),
+        )
+    }
+
+    fn causal_conv1d_silu_packed_backward(
+        &self,
+        input: &Tensor,
+        weight: &Tensor,
+        cu_seqlens: &[u32],
+        grad_output: &Tensor,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        const OP: &str = "causal_conv1d_silu_packed_backward";
+        let dims = causal_conv1d_silu_packed_backward_dims(input, weight, cu_seqlens, grad_output)?;
+        let exec = self.exec();
+        let [x, w, gy] = f32_operands(OP, exec, [input, weight, grad_output])?;
+        let shapes = [input.shape(), weight.shape()];
+        conv1d_silu_packed_backward(OP, &self.budget, exec, dims, x, w, gy, cu_seqlens, shapes)
     }
 
     fn gated_rms_norm_forward(

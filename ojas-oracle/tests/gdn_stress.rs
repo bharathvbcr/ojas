@@ -132,6 +132,7 @@ impl T4 {
             g: &self.g,
             beta: &self.beta,
             initial_state: s0.then_some(&self.s0),
+            cu_seqlens: None,
         }
     }
 }

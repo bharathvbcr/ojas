@@ -100,7 +100,8 @@ use ojas_core::{
     accumulate_grad_dims, adamw_step_dims, argmax_rows_dims, attention_forward_dims,
     attention_forward_saving_dims, attention_scale, broadcast_add_forward_dims,
     broadcast_mul_forward_dims, cached_attention_dims, causal_conv1d_silu_backward_dims,
-    causal_conv1d_silu_forward_dims, causal_sdpa_backward_dims, causal_sdpa_forward_dims,
+    causal_conv1d_silu_forward_dims, causal_conv1d_silu_packed_backward_dims,
+    causal_conv1d_silu_packed_forward_dims, causal_sdpa_backward_dims, causal_sdpa_forward_dims,
     causal_sdpa_grad_shape, channel_layer_norm_forward_dims, chunked_gdn_backward_dims,
     chunked_gdn_forward_dims, clip_grad_norm_dims, clip_scale, concat_dims, conv2d_forward_dims,
     conv_transpose2d_forward_dims, cross_entropy_mean_backward_dims,
@@ -126,7 +127,7 @@ use ojas_core::{
     DeviceBuffer, GateDims, GatedRmsGrad, GdnDecayGrad, GdnDims, GdnForward, GdnGrad, GdnInputs,
     InterleavedRopeDims, LinearCe, MuonNs5Config, Ns5Precision, Numerics, OjasError, OptimizerKind,
     PartialRopeDims, PerHeadGateGrad, Reservation, RmsDims, RopeDims, RopeLayout, SdpaDims, Tensor,
-    ValueResidualGrad, MAX_PERMUTE_RANK, METAL_MAX_GENERAL_HEAD_DIM,
+    ValueResidualGrad, GDN_CHECKPOINT_TOKENS, MAX_PERMUTE_RANK, METAL_MAX_GENERAL_HEAD_DIM,
 };
 
 use crate::layout::{CONV1D_BWD_ROWS, CONV1D_WIDTHS, GATED_RMS_BWD_MAX_DIM, GATED_RMS_BWD_ROWS};
@@ -3939,6 +3940,22 @@ impl BackendModule for MetalBackend {
     ) -> Result<Tensor, OjasError> {
         const OP: &str = "attention_forward";
         let dims = attention_forward_dims(q, k, v, &opts)?;
+        if let Some(cu) = opts.cu_seqlens {
+            let seg_opts = AttentionOpts {
+                cu_seqlens: None,
+                ..opts
+            };
+            let mut outs = Vec::with_capacity(cu.len() - 1);
+            for w in cu.windows(2) {
+                let (s0, len) = (w[0] as usize, (w[1] - w[0]) as usize);
+                let qs = self.slice(q, 2, s0, len)?;
+                let ks = self.slice(k, 2, s0, len)?;
+                let vs = self.slice(v, 2, s0, len)?;
+                outs.push(self.attention_forward(&qs, &ks, &vs, seg_opts)?);
+            }
+            let refs: Vec<&Tensor> = outs.iter().collect();
+            return self.concat(&refs, 2);
+        }
         let (q, k, v) = (self.widened(q)?, self.widened(k)?, self.widened(v)?);
         if !self.bf16_accumulation() && routes_to_encoder_attn(&dims, self.link.has_tensorops()) {
             if let Some(output) =
@@ -3985,6 +4002,26 @@ impl BackendModule for MetalBackend {
     ) -> Result<(Tensor, Tensor), OjasError> {
         const OP: &str = "attention_forward_saving";
         let dims = attention_forward_saving_dims(q, k, v, &opts)?;
+        if let Some(cu) = opts.cu_seqlens {
+            let seg_opts = AttentionOpts {
+                cu_seqlens: None,
+                ..opts
+            };
+            let mut outs = Vec::with_capacity(cu.len() - 1);
+            let mut lses = Vec::with_capacity(cu.len() - 1);
+            for w in cu.windows(2) {
+                let (s0, len) = (w[0] as usize, (w[1] - w[0]) as usize);
+                let qs = self.slice(q, 2, s0, len)?;
+                let ks = self.slice(k, 2, s0, len)?;
+                let vs = self.slice(v, 2, s0, len)?;
+                let (o, l) = self.attention_forward_saving(&qs, &ks, &vs, seg_opts)?;
+                outs.push(o);
+                lses.push(l);
+            }
+            let o_refs: Vec<&Tensor> = outs.iter().collect();
+            let l_refs: Vec<&Tensor> = lses.iter().collect();
+            return Ok((self.concat(&o_refs, 2)?, self.concat(&l_refs, 2)?));
+        }
         let (q, k, v) = (self.widened(q)?, self.widened(k)?, self.widened(v)?);
         let bias = opts.bias.map(|b| self.widened(b)).transpose()?;
         self.attn_forward(
@@ -4017,6 +4054,48 @@ impl BackendModule for MetalBackend {
         opts: AttentionOpts<'_>,
         bias_grad: bool,
     ) -> Result<ojas_core::AttentionGrad, OjasError> {
+        if let Some(cu) = opts.cu_seqlens {
+            ojas_core::attention_backward_dims(
+                q,
+                k,
+                v,
+                output,
+                lse,
+                grad_output,
+                &opts,
+                bias_grad,
+            )?;
+            let seg_opts = AttentionOpts {
+                cu_seqlens: None,
+                ..opts
+            };
+            let mut gqs = Vec::with_capacity(cu.len() - 1);
+            let mut gks = Vec::with_capacity(cu.len() - 1);
+            let mut gvs = Vec::with_capacity(cu.len() - 1);
+            for w in cu.windows(2) {
+                let (s0, len) = (w[0] as usize, (w[1] - w[0]) as usize);
+                let qs = self.slice(q, 2, s0, len)?;
+                let ks = self.slice(k, 2, s0, len)?;
+                let vs = self.slice(v, 2, s0, len)?;
+                let os = self.slice(output, 2, s0, len)?;
+                let ls = self.slice(lse, 2, s0, len)?;
+                let gs = self.slice(grad_output, 2, s0, len)?;
+                let g =
+                    self.attention_backward(&qs, &ks, &vs, &os, &ls, &gs, seg_opts, bias_grad)?;
+                gqs.push(g.q);
+                gks.push(g.k);
+                gvs.push(g.v);
+            }
+            let q_refs: Vec<&Tensor> = gqs.iter().collect();
+            let k_refs: Vec<&Tensor> = gks.iter().collect();
+            let v_refs: Vec<&Tensor> = gvs.iter().collect();
+            return Ok(ojas_core::AttentionGrad {
+                q: self.concat(&q_refs, 2)?,
+                k: self.concat(&k_refs, 2)?,
+                v: self.concat(&v_refs, 2)?,
+                bias: None,
+            });
+        }
         self.attn_backward(q, k, v, output, lse, grad_output, opts, bias_grad)
     }
 
@@ -4071,6 +4150,44 @@ impl BackendModule for MetalBackend {
     fn chunked_gdn_forward(&self, inputs: GdnInputs<'_>) -> Result<GdnForward, OjasError> {
         const OP: &str = "chunked_gdn_forward";
         let dims = chunked_gdn_forward_dims(inputs)?;
+        if let Some(cu) = inputs.cu_seqlens {
+            let num_segs = cu.len() - 1;
+            let mut outputs = Vec::with_capacity(num_segs);
+            let mut finals = Vec::with_capacity(num_segs);
+            let mut ckpts = Vec::with_capacity(num_segs);
+            for (seg, w) in cu.windows(2).enumerate() {
+                let (s0, len) = (w[0] as usize, (w[1] - w[0]) as usize);
+                let qs = self.slice(inputs.q, 1, s0, len)?;
+                let ks = self.slice(inputs.k, 1, s0, len)?;
+                let vs = self.slice(inputs.v, 1, s0, len)?;
+                let gs = self.slice(inputs.g, 1, s0, len)?;
+                let bs = self.slice(inputs.beta, 1, s0, len)?;
+                let init = inputs
+                    .initial_state
+                    .map(|st| self.slice(st, 0, seg, 1))
+                    .transpose()?;
+                let r = self.chunked_gdn_forward(GdnInputs {
+                    q: &qs,
+                    k: &ks,
+                    v: &vs,
+                    g: &gs,
+                    beta: &bs,
+                    initial_state: init.as_ref(),
+                    cu_seqlens: None,
+                })?;
+                outputs.push(r.output);
+                finals.push(r.final_state);
+                ckpts.push(r.checkpoints);
+            }
+            let o_refs: Vec<&Tensor> = outputs.iter().collect();
+            let f_refs: Vec<&Tensor> = finals.iter().collect();
+            let c_refs: Vec<&Tensor> = ckpts.iter().collect();
+            return Ok(GdnForward {
+                output: self.concat(&o_refs, 1)?,
+                final_state: self.concat(&f_refs, 0)?,
+                checkpoints: self.concat(&c_refs, 2)?,
+            });
+        }
         let x = self.gdn_args(OP, inputs, &dims)?;
         let shapes: [&[usize]; 3] = [
             inputs.v.shape(),
@@ -4101,6 +4218,80 @@ impl BackendModule for MetalBackend {
     ) -> Result<GdnGrad, OjasError> {
         const OP: &str = "chunked_gdn_backward";
         let dims = chunked_gdn_backward_dims(inputs, checkpoints, grad_output, grad_final_state)?;
+        if let Some(cu) = inputs.cu_seqlens {
+            let num_segs = cu.len() - 1;
+            let mut gqs = Vec::with_capacity(num_segs);
+            let mut gks = Vec::with_capacity(num_segs);
+            let mut gvs = Vec::with_capacity(num_segs);
+            let mut ggs = Vec::with_capacity(num_segs);
+            let mut gbs = Vec::with_capacity(num_segs);
+            let mut gs0s = Vec::with_capacity(if inputs.initial_state.is_some() {
+                num_segs
+            } else {
+                0
+            });
+            let mut ck_off = 0usize;
+            for (seg, w) in cu.windows(2).enumerate() {
+                let (s0, len) = (w[0] as usize, (w[1] - w[0]) as usize);
+                let seg_nc = len.div_ceil(GDN_CHECKPOINT_TOKENS);
+                let qs = self.slice(inputs.q, 1, s0, len)?;
+                let ks = self.slice(inputs.k, 1, s0, len)?;
+                let vs = self.slice(inputs.v, 1, s0, len)?;
+                let gs = self.slice(inputs.g, 1, s0, len)?;
+                let bs = self.slice(inputs.beta, 1, s0, len)?;
+                let init = inputs
+                    .initial_state
+                    .map(|st| self.slice(st, 0, seg, 1))
+                    .transpose()?;
+                let ck = self.slice(checkpoints, 2, ck_off, seg_nc)?;
+                ck_off += seg_nc;
+                let dos = self.slice(grad_output, 1, s0, len)?;
+                let dfin = grad_final_state
+                    .map(|df| self.slice(df, 0, seg, 1))
+                    .transpose()?;
+                let g = self.chunked_gdn_backward(
+                    GdnInputs {
+                        q: &qs,
+                        k: &ks,
+                        v: &vs,
+                        g: &gs,
+                        beta: &bs,
+                        initial_state: init.as_ref(),
+                        cu_seqlens: None,
+                    },
+                    &ck,
+                    &dos,
+                    dfin.as_ref(),
+                )?;
+                gqs.push(g.q);
+                gks.push(g.k);
+                gvs.push(g.v);
+                ggs.push(g.g);
+                gbs.push(g.beta);
+                if let Some(ds0) = g.initial_state {
+                    gs0s.push(ds0);
+                }
+            }
+            let q_refs: Vec<&Tensor> = gqs.iter().collect();
+            let k_refs: Vec<&Tensor> = gks.iter().collect();
+            let v_refs: Vec<&Tensor> = gvs.iter().collect();
+            let g_refs: Vec<&Tensor> = ggs.iter().collect();
+            let b_refs: Vec<&Tensor> = gbs.iter().collect();
+            let initial_state = if gs0s.is_empty() {
+                None
+            } else {
+                let s_refs: Vec<&Tensor> = gs0s.iter().collect();
+                Some(self.concat(&s_refs, 0)?)
+            };
+            return Ok(GdnGrad {
+                q: self.concat(&q_refs, 1)?,
+                k: self.concat(&k_refs, 1)?,
+                v: self.concat(&v_refs, 1)?,
+                g: self.concat(&g_refs, 1)?,
+                beta: self.concat(&b_refs, 1)?,
+                initial_state,
+            });
+        }
         let x = self.gdn_args(OP, inputs, &dims)?;
         let ckpt = self.f32(OP, checkpoints)?;
         let d_o = self.f32(OP, grad_output)?;
@@ -4155,6 +4346,50 @@ impl BackendModule for MetalBackend {
         let geom = conv1d_geom(OP, &dims)?;
         let copies = copied_elems(OP, ReadAs::Whole, &[x, w])?;
         self.one(OP, input.shape(), copies, Cmd::Conv1d { x, w, geom })
+    }
+
+    fn causal_conv1d_silu_packed_forward(
+        &self,
+        input: &Tensor,
+        weight: &Tensor,
+        cu_seqlens: &[u32],
+    ) -> Result<Tensor, OjasError> {
+        causal_conv1d_silu_packed_forward_dims(input, weight, cu_seqlens)?;
+        let mut outs = Vec::with_capacity(cu_seqlens.len() - 1);
+        for w in cu_seqlens.windows(2) {
+            let (s0, len) = (w[0] as usize, (w[1] - w[0]) as usize);
+            let xs = self.slice(input, 1, s0, len)?;
+            outs.push(self.causal_conv1d_silu_forward(&xs, weight)?);
+        }
+        let refs: Vec<&Tensor> = outs.iter().collect();
+        self.concat(&refs, 1)
+    }
+
+    fn causal_conv1d_silu_packed_backward(
+        &self,
+        input: &Tensor,
+        weight: &Tensor,
+        cu_seqlens: &[u32],
+        grad_output: &Tensor,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        causal_conv1d_silu_packed_backward_dims(input, weight, cu_seqlens, grad_output)?;
+        let mut gxs = Vec::with_capacity(cu_seqlens.len() - 1);
+        let mut gw_acc: Option<Tensor> = None;
+        for w in cu_seqlens.windows(2) {
+            let (s0, len) = (w[0] as usize, (w[1] - w[0]) as usize);
+            let xs = self.slice(input, 1, s0, len)?;
+            let gys = self.slice(grad_output, 1, s0, len)?;
+            let (gx, gw) = self.causal_conv1d_silu_backward(&xs, weight, &gys)?;
+            gxs.push(gx);
+            gw_acc = Some(match gw_acc {
+                None => gw,
+                Some(acc) => self.residual_add_forward(&acc, &gw)?,
+            });
+        }
+        let refs: Vec<&Tensor> = gxs.iter().collect();
+        let gx = self.concat(&refs, 1)?;
+        let gw = gw_acc.ok_or_else(|| metal_err("causal_conv1d_silu_packed_backward: empty"))?;
+        Ok((gx, gw))
     }
 
     fn causal_conv1d_silu_backward(
@@ -6507,6 +6742,7 @@ mod tests {
                 g: &g,
                 beta: &beta,
                 initial_state: None,
+                cu_seqlens: None,
             };
             let dims = GdnTrainDims {
                 batch: b as u32,
@@ -6573,6 +6809,7 @@ mod tests {
             g: &g,
             beta: &beta,
             initial_state: Some(&s0),
+            cu_seqlens: None,
         };
         let f = m.chunked_gdn_forward(x).expect("gdn forward");
         let gr = m
@@ -6699,6 +6936,7 @@ mod tests {
                 g: &g,
                 beta: &g,
                 initial_state: None,
+                cu_seqlens: None,
             });
             assert!(
                 matches!(r, Err(OjasError::CapacityExceeded { .. })),

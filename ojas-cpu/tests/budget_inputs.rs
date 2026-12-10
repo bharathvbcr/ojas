@@ -547,6 +547,7 @@ impl Gdn {
             g: &self.g,
             beta: &self.beta,
             initial_state: Some(&self.s0),
+            cu_seqlens: None,
         }
     }
 }

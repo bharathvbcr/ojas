@@ -9,10 +9,12 @@
 //! (`sum / rows`), so the group's loss (the plain mean of its micro-batches') is the per-token mean
 //! over the group and does not shrink with `accum`.
 
-use super::run_control::ConsumedPrefix;
+use std::borrow::Cow;
+
+use super::run_control::{ConsumedPrefix, FoldPart};
 use super::trainer::{
-    BatchCounts, ConsumedBatch, HostParams, MicroBatchPlan, MicroLoss, Objective, SequenceWork,
-    TrainError,
+    BatchCounts, ConsumedBatch, HostParams, MicroBatchPlan, MicroLoss, Objective, PackedBatchPlan,
+    SequenceWork, TrainError,
 };
 
 /// One sequence: `tokens` are fed, position `i` of the first `targets.len()` predicts `targets[i]`.
@@ -58,20 +60,16 @@ impl WindowBatch {
     }
 }
 
-fn le_bytes(v: &[u32]) -> Vec<u8> {
-    v.iter().flat_map(|t| t.to_le_bytes()).collect()
-}
-
 impl ConsumedBatch for WindowBatch {
     fn index(&self) -> u64 {
         self.index
     }
 
     fn fold_into(&self, prefix: &mut ConsumedPrefix) -> Result<(), TrainError> {
-        prefix.fold(&[
-            &self.index.to_be_bytes(),
-            &le_bytes(&self.tokens),
-            &le_bytes(&self.targets),
+        prefix.fold_parts(&[
+            FoldPart::Bytes(&self.index.to_be_bytes()),
+            FoldPart::U32Le(&self.tokens),
+            FoldPart::U32Le(&self.targets),
         ]);
         Ok(())
     }
@@ -125,6 +123,204 @@ impl Objective for NextToken {
             row_scale: 1.0 / (rows as f32 * self.accum as f32),
             counts: BatchCounts::default(),
         })
+    }
+
+    fn plan_packed<'b>(
+        &mut self,
+        batch: &'b WindowBatch,
+    ) -> Result<Option<PackedBatchPlan<'b>>, TrainError> {
+        let rows = batch.targets.len();
+        if rows == 0 || rows > batch.tokens.len() {
+            return Err(TrainError::Refused(format!(
+                "batch {}: {rows} targets for {} fed ids",
+                batch.index,
+                batch.tokens.len()
+            )));
+        }
+        // Only full (unshifted) windows have 1-to-1 tokens and targets; shifted windows
+        // fall back to `plan`.
+        if rows != batch.tokens.len() {
+            return Ok(None);
+        }
+        let rows_u32 = u32::try_from(rows)
+            .map_err(|_| TrainError::Refused(format!("batch {}: {rows} rows", batch.index)))?;
+        self.rows = rows;
+        Ok(Some(PackedBatchPlan {
+            tokens: &batch.tokens,
+            targets: &batch.targets,
+            cu_seqlens: Cow::Owned(vec![0, rows_u32]),
+            row_scale: 1.0 / (rows as f32 * self.accum as f32),
+            counts: BatchCounts {
+                supervised_tokens: rows as u64,
+                total_positions: rows as u64,
+                ..BatchCounts::default()
+            },
+        }))
+    }
+
+    fn hidden_grad(
+        &mut self,
+        _seq: usize,
+        _positions: &[u32],
+        _hidden: &[f32],
+        _width: usize,
+    ) -> Result<Vec<f32>, TrainError> {
+        Err(TrainError::Refused(
+            "this objective has no outside loss".into(),
+        ))
+    }
+
+    fn close(&mut self, row_loss_sums: &[f64]) -> Result<MicroLoss, TrainError> {
+        if self.rows == 0 {
+            return Err(TrainError::Refused("close before plan".into()));
+        }
+        Ok(MicroLoss {
+            total: row_loss_sums.iter().sum::<f64>() / self.rows as f64,
+            channels: Vec::new(),
+        })
+    }
+
+    fn host(&mut self) -> Option<&mut dyn HostParams> {
+        None
+    }
+
+    fn host_ref(&self) -> Option<&dyn HostParams> {
+        None
+    }
+}
+
+/// One packed multi-sequence micro-batch: `tokens` and `targets` have equal length `T_total`
+/// and `cu_seqlens` (`[0, ..., T_total]`, length `S + 1`) marks segment boundaries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackedWindowBatch {
+    pub index: u64,
+    pub tokens: Vec<u32>,
+    pub targets: Vec<u32>,
+    pub cu_seqlens: Vec<u32>,
+}
+
+impl ConsumedBatch for PackedWindowBatch {
+    fn index(&self) -> u64 {
+        self.index
+    }
+
+    fn fold_into(&self, prefix: &mut ConsumedPrefix) -> Result<(), TrainError> {
+        prefix.fold_parts(&[
+            FoldPart::Bytes(&self.index.to_be_bytes()),
+            FoldPart::U32Le(&self.tokens),
+            FoldPart::U32Le(&self.targets),
+            FoldPart::U32Le(&self.cu_seqlens),
+        ]);
+        Ok(())
+    }
+}
+
+/// Next-token cross entropy over a [`PackedWindowBatch`]. Borrows `tokens`, `targets`, and
+/// `cu_seqlens` directly in [`Objective::plan_packed`] (zero heap allocations) when the
+/// provider supports packed execution, and splits into per-segment [`SequenceWork`] otherwise.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PackedNextToken {
+    accum: u32,
+    rows: usize,
+}
+
+impl PackedNextToken {
+    pub fn new(accum: u32) -> Result<Self, TrainError> {
+        if accum == 0 {
+            return Err(TrainError::Refused(
+                "an accumulation group holds at least one micro-batch".into(),
+            ));
+        }
+        Ok(Self { accum, rows: 0 })
+    }
+
+    fn validate_packed(batch: &PackedWindowBatch) -> Result<usize, TrainError> {
+        let total = batch.tokens.len();
+        if total == 0 || batch.targets.len() != total {
+            return Err(TrainError::Refused(format!(
+                "packed batch {}: {} tokens vs {} targets",
+                batch.index,
+                total,
+                batch.targets.len()
+            )));
+        }
+        if batch.cu_seqlens.len() < 2
+            || batch.cu_seqlens[0] != 0
+            || *batch.cu_seqlens.last().unwrap() as usize != total
+        {
+            return Err(TrainError::Refused(format!(
+                "packed batch {}: invalid cu_seqlens {:?} for {total} tokens",
+                batch.index, batch.cu_seqlens
+            )));
+        }
+        for w in batch.cu_seqlens.windows(2) {
+            if w[1] <= w[0] {
+                return Err(TrainError::Refused(format!(
+                    "packed batch {}: cu_seqlens must be strictly increasing, got {:?}",
+                    batch.index, batch.cu_seqlens
+                )));
+            }
+        }
+        Ok(total)
+    }
+}
+
+impl Objective for PackedNextToken {
+    type Batch = PackedWindowBatch;
+
+    fn run_kind(&self) -> &'static str {
+        "ft"
+    }
+
+    fn plan(&mut self, batch: &PackedWindowBatch) -> Result<MicroBatchPlan, TrainError> {
+        let total = Self::validate_packed(batch)?;
+        self.rows = total;
+        let mut sequences = Vec::with_capacity(batch.cu_seqlens.len() - 1);
+        for w in batch.cu_seqlens.windows(2) {
+            let start = w[0] as usize;
+            let end = w[1] as usize;
+            let len = end - start;
+            let len_u32 = u32::try_from(len).map_err(|_| {
+                TrainError::Refused(format!(
+                    "packed batch {}: segment length {len}",
+                    batch.index
+                ))
+            })?;
+            sequences.push(SequenceWork {
+                tokens: batch.tokens[start..end].to_vec(),
+                positions: (0..len_u32).collect(),
+                targets: batch.targets[start..end].to_vec(),
+                hidden_at: Vec::new(),
+            });
+        }
+        Ok(MicroBatchPlan {
+            sequences,
+            row_scale: 1.0 / (total as f32 * self.accum as f32),
+            counts: BatchCounts {
+                supervised_tokens: total as u64,
+                total_positions: total as u64,
+                ..BatchCounts::default()
+            },
+        })
+    }
+
+    fn plan_packed<'b>(
+        &mut self,
+        batch: &'b PackedWindowBatch,
+    ) -> Result<Option<PackedBatchPlan<'b>>, TrainError> {
+        let total = Self::validate_packed(batch)?;
+        self.rows = total;
+        Ok(Some(PackedBatchPlan {
+            tokens: &batch.tokens,
+            targets: &batch.targets,
+            cu_seqlens: Cow::Borrowed(&batch.cu_seqlens),
+            row_scale: 1.0 / (total as f32 * self.accum as f32),
+            counts: BatchCounts {
+                supervised_tokens: total as u64,
+                total_positions: total as u64,
+                ..BatchCounts::default()
+            },
+        }))
     }
 
     fn hidden_grad(

@@ -125,8 +125,8 @@ use ojas_autograd::{Tape, Var};
 use ojas_core::{AdamWConfig, Backend, BackendId, Budget, CeChunk, DType, OjasError, Tensor};
 use ojas_data::CounterRng;
 use ojas_train::lappi::step::{
-    check_per_entry, AdamWHyper, BankMode, CheckpointContext, HiddenGrad, ParamSpec, RowTargets,
-    SequenceJob, StepError, StepProvider, StorageDtype,
+    check_per_entry, AdamWHyper, BankMode, CheckpointContext, HiddenGrad, PackedSequenceJob,
+    ParamSpec, RowTargets, SequenceJob, StepError, StepProvider, StorageDtype,
 };
 
 use crate::block::ActivationCheckpoint;
@@ -140,8 +140,9 @@ use crate::qwen35::adapters::{
 use crate::qwen35::bank::{AdapterBank, BankEntry, BankError};
 use crate::qwen35::optim::{apply_all, check_all, AdamWEntry, GradKnown, OptimError};
 use crate::qwen35::{
-    bind_frozen, forward_hidden_lora, fuse_grads, hf_tensors, place_hf_pinned, HfKind, LoraForward,
-    LoraTarget, Qwen35Lora, Qwen35Mixer, Qwen35Params, Qwen35Spec, Qwen35Tables,
+    bind_frozen, forward_hidden_lora, forward_hidden_packed_lora, fuse_grads, hf_tensors,
+    place_hf_pinned, HfKind, LoraForward, LoraTarget, Qwen35Lora, Qwen35Mixer, Qwen35Params,
+    Qwen35Spec, Qwen35Tables,
 };
 
 /// Freeze a weight on the device.
@@ -307,6 +308,43 @@ fn check_config_limits(spec: &Qwen35Spec, job: &SequenceJob<'_>) -> Result<(), S
             return Err(contract(format!(
                 "a sequence of {} tokens is longer than max_position_embeddings {max}",
                 job.tokens.len()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Config-limit checks for a [`PackedSequenceJob`]: reserved token ids and
+/// per-segment `max_positions`.
+fn check_packed_config_limits(
+    spec: &Qwen35Spec,
+    job: &PackedSequenceJob<'_>,
+) -> Result<(), StepError> {
+    if let Some(id) = job
+        .tokens
+        .iter()
+        .find(|id| spec.reserved_token_ids.contains(id))
+    {
+        return Err(contract(format!(
+            "token {id} is reserved (a vision special token); a text-only run refuses it"
+        )));
+    }
+    if let Some(id) = job
+        .rows
+        .targets
+        .iter()
+        .find(|id| spec.reserved_token_ids.contains(id))
+    {
+        return Err(contract(format!(
+            "row target {id} is reserved (a vision special token); a text-only run cannot train \
+             toward it"
+        )));
+    }
+    if let Some(max) = spec.max_positions {
+        let widest = job.max_segment_len();
+        if widest > max {
+            return Err(contract(format!(
+                "a packed segment of {widest} tokens is longer than max_position_embeddings {max}"
             )));
         }
     }
@@ -544,6 +582,167 @@ fn run_sequence<K: Backend>(
         &params,
         lora_fwd.as_ref(),
         &ids,
+        seq.tables,
+        seq.activations,
+    )?;
+    let table = tape.reshape(h, &[t, d])?;
+
+    let n = job.rows.positions.len();
+    let scale = job.rows.scale;
+    let mut ce: Option<Var> = None;
+    let mut value = 0.0f64;
+    if n > 0 {
+        let x = gather(&mut tape, table, job.rows.positions, &budget)?;
+        let targets = Tensor::from_u32(job.rows.targets, &[n], &budget)?;
+        if scale > 0.0 {
+            let loss = tape.linear_cross_entropy(x, params.embed, targets, None, seq.chunk)?;
+            value = f64::from(scalar(backend, tape.value(loss)?)?) * n as f64;
+            ce = Some(loss);
+        } else {
+            let loss =
+                tape.linear_cross_entropy_value(x, params.embed, &targets, None, seq.chunk)?;
+            value = f64::from(scalar(backend, &loss)?) * n as f64;
+        }
+    }
+
+    let ext: Option<Var> = if job.hidden_at.is_empty() {
+        None
+    } else {
+        let callback = external.ok_or_else(|| {
+            contract("hidden positions were requested without a gradient callback")
+        })?;
+        let m = job.hidden_at.len();
+        let hv = gather(&mut tape, table, job.hidden_at, &budget)?;
+        backend.sync()?;
+        let host = backend.download(tape.value(hv)?)?.to_f32_vec()?;
+        let dh = callback(job.hidden_at, &host)?;
+        if dh.len() != m * d {
+            return Err(contract(format!(
+                "the outside loss returned {} values for {m} positions of width {d}",
+                dh.len()
+            ))
+            .into());
+        }
+        if let Some(i) = dh.iter().position(|x| !x.is_finite()) {
+            return Err(contract(format!(
+                "the outside loss's gradient is {} at element {i}",
+                dh[i]
+            ))
+            .into());
+        }
+        let dh = Tensor::from_f32(&dh, &[1, m * d], &budget)?;
+        let w = tape.frozen_leaf(dh)?;
+        let x = tape.reshape(hv, &[1, m * d])?;
+        Some(tape.linear(x, w)?)
+    };
+
+    let seed = scale * n as f32;
+    let backward = match (ce, ext) {
+        (None, None) => false,
+        (Some(c), None) => {
+            tape.backward_seeded(c, seed)?;
+            true
+        }
+        (None, Some(e)) => {
+            tape.backward(e)?;
+            true
+        }
+        (Some(c), Some(e)) => {
+            refuse_unseedable(backend, seed, &budget)?;
+            let k = tape.frozen_leaf(Tensor::from_f32(&[seed], &[1, 1], &budget)?)?;
+            let c = tape.reshape(c, &[1, 1])?;
+            let scaled = tape.mul(k, c)?;
+            let root = tape.add(scaled, e)?;
+            tape.backward(root)?;
+            true
+        }
+    };
+
+    let grads = if backward {
+        leaf_vars
+            .iter()
+            .map(|v| {
+                tape.take_grad(*v)
+                    .map(LeafGrad::Dense)
+                    .ok_or_else(|| OjasError::OutOfRange {
+                        op: "TapeStepProvider",
+                        detail: format!("leaf {} has no gradient after the backward", v.0),
+                    })
+            })
+            .collect::<Result<Vec<_>, _>>()?
+    } else {
+        seq.leaves.iter().map(|_| LeafGrad::Zero).collect()
+    };
+    backend.sync()?;
+    drop(tape);
+    Ok(SeqOut { value, grads })
+}
+
+/// One packed multi-sequence batch forward and backward on a single tape over
+/// `backend`, with one closing `backend.sync()` before the tape is dropped.
+fn run_packed_sequence<K: Backend>(
+    backend: &K,
+    seq: &Seq<'_>,
+    job: &PackedSequenceJob<'_>,
+    external: Option<&mut HiddenGrad<'_>>,
+) -> Result<SeqOut, Fail> {
+    let spec = seq.spec;
+    let (t, d) = (job.tokens.len(), spec.hidden);
+    let budget = backend.budget().clone();
+    let ids = Tensor::from_u32(job.tokens, &[1, t], &budget)?;
+    let mut tape = Tape::new(backend);
+
+    let (params, lora_fwd, leaf_vars) = match seq.trainable {
+        Trainable::Lora {
+            base,
+            config,
+            targets,
+        } => {
+            let params = bind_frozen(&mut tape, base)?;
+            let mut sites = Qwen35Lora::<LoraSite<Var>>::empty(spec);
+            let mut vars = Vec::with_capacity(seq.leaves.len());
+            let mut at = 0usize;
+            for target in targets {
+                let a = tape.leaf(leaf_at(seq.leaves, at)?.clone())?;
+                at += 1;
+                vars.push(a);
+                let mut b = Vec::with_capacity(target.out_parts.len());
+                for _ in &target.out_parts {
+                    let part = tape.leaf(leaf_at(seq.leaves, at)?.clone())?;
+                    at += 1;
+                    vars.push(part);
+                    b.push(part);
+                }
+                let slot = sites
+                    .slot_mut(target.layer, target.kind)
+                    .ok_or_else(|| contract(format!("{}: no such LoRA slot", target.name)))?;
+                *slot = Some(LoraSite { a, b });
+            }
+            let mut rng = CounterRng::new(0);
+            let fwd = LoraForward::new(&mut tape, sites, config, 1, t, &mut rng, &budget)?;
+            (params, Some(fwd), vars)
+        }
+        Trainable::Full { template } => {
+            let mut leaves = seq.leaves.iter();
+            let bound = template.try_map(&mut |_| {
+                let value = leaves.next().ok_or_else(|| OjasError::OutOfRange {
+                    op: "TapeStepProvider",
+                    detail: "fewer leaves than parameters".into(),
+                })?;
+                tape.leaf(value.clone())
+            })?;
+            let vars: Vec<Var> = bound.values().into_iter().copied().collect();
+            (bound, None, vars)
+        }
+    };
+
+    let h = forward_hidden_packed_lora(
+        &mut tape,
+        spec,
+        &params,
+        lora_fwd.as_ref(),
+        &ids,
+        job.cu_seqlens,
         seq.tables,
         seq.activations,
     )?;
@@ -1016,6 +1215,33 @@ impl<B: Backend> TapeStepProvider<B> {
         Ok(out.value)
     }
 
+    fn accumulate_packed_into_bank(
+        &mut self,
+        job: &PackedSequenceJob<'_>,
+        mode: BankMode,
+        external: Option<&mut HiddenGrad<'_>>,
+    ) -> Result<f64, StepError> {
+        self.require_ready()?;
+        job.validate(self.spec.vocab)?;
+        check_packed_config_limits(&self.spec, job)?;
+        let widest = job.max_segment_len();
+        if widest > self.widest {
+            return Err(contract(format!(
+                "a packed segment of {widest} tokens is wider than the {} the tables were built for",
+                self.widest
+            )));
+        }
+        let out = run_packed_sequence(&self.backend, &self.seq(), job, external)
+            .map_err(Fail::into_step)?;
+        for (i, grad) in out.grads.into_iter().enumerate() {
+            if let Err(e) = fold_grad(&mut self.bank, &self.backend, i, mode, grad) {
+                self.bank.clear();
+                return Err(bank_err(e));
+            }
+        }
+        Ok(out.value)
+    }
+
     fn seq(&self) -> Seq<'_> {
         Seq {
             spec: &self.spec,
@@ -1310,6 +1536,23 @@ impl<B: Backend> StepProvider for TapeStepProvider<B> {
             // A refused first sequence of a step must not leave the previous
             // sum for the following `Add`s to extend (the bank's own rule for
             // a refused `Overwrite`, held here for every refusal).
+            self.bank.clear();
+        }
+        result
+    }
+
+    fn supports_packed(&self) -> bool {
+        true
+    }
+
+    fn accumulate_packed(
+        &mut self,
+        job: &PackedSequenceJob<'_>,
+        mode: BankMode,
+        external: Option<&mut HiddenGrad<'_>>,
+    ) -> Result<f64, StepError> {
+        let result = self.accumulate_packed_into_bank(job, mode, external);
+        if result.is_err() && mode == BankMode::Overwrite {
             self.bank.clear();
         }
         result

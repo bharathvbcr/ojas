@@ -106,6 +106,7 @@ fn inputs(c: &Case) -> GdnInputs<'_> {
         g: &c.g,
         beta: &c.beta,
         initial_state: c.s0.as_ref(),
+        cu_seqlens: None,
     }
 }
 
@@ -304,6 +305,7 @@ fn non_finite_q_k_or_v_is_rejected_and_cancellation_leaves_the_backend_usable() 
                 g: &tg,
                 beta: &tb,
                 initial_state: None,
+                cu_seqlens: None,
             })
             .unwrap_err();
         assert!(
@@ -329,6 +331,7 @@ fn non_finite_q_k_or_v_is_rejected_and_cancellation_leaves_the_backend_usable() 
             g: &tg,
             beta: &tb,
             initial_state: None,
+            cu_seqlens: None,
         })
     };
     cpu.set_cancel(|| {
@@ -379,6 +382,7 @@ fn malformed_shapes_and_an_overflowing_product_are_refused_not_panicked() {
             g: &g,
             beta: &beta,
             initial_state: None,
+            cu_seqlens: None,
         })
         .unwrap_err();
     assert!(matches!(err, OjasError::Shape { .. }), "{err:?}");
@@ -392,6 +396,7 @@ fn malformed_shapes_and_an_overflowing_product_are_refused_not_panicked() {
             g: &g,
             beta: &beta,
             initial_state: None,
+            cu_seqlens: None,
         })
         .unwrap_err();
     assert!(matches!(err, OjasError::Shape { .. }), "{err:?}");

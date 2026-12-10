@@ -79,6 +79,7 @@ fn tape_gradients_are_the_backend_backward_of_an_all_ones_seed() {
         g: &x.g,
         beta: &x.beta,
         initial_state: None,
+        cu_seqlens: None,
     };
     let fwd = b.chunked_gdn_forward(inputs).unwrap();
     assert_eq!(bits(tape.value(y).unwrap()), bits(&fwd.output));
@@ -121,6 +122,7 @@ fn a_variable_used_as_q_and_k_gets_both_gradients() {
         g: &x.g,
         beta: &x.beta,
         initial_state: None,
+        cu_seqlens: None,
     };
     let fwd = b.chunked_gdn_forward(inputs).unwrap();
     let ones = t(&b, vec![1.0; B * T * H * DV], &[B, T, H, DV]);

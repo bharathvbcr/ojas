@@ -51,7 +51,7 @@ use crate::validate::{product, room_for, shape};
 const CKPT: usize = GDN_CHECKPOINT_TOKENS;
 
 /// The forward's operand values, in place: `q`, `k` `[B, T, H, Dk]`, `v`
-/// `[B, T, H, Dv]`, `g`, `beta` `[B, T, H]`, `s0` `[B, H, Dk, Dv]`.
+/// `[B, T, H, Dv]`, `g`, `beta` `[B, T, H]`, `s0` `[S, H, Dk, Dv]`.
 #[derive(Clone, Copy)]
 pub(crate) struct Operands<'a> {
     pub q: &'a [f32],
@@ -60,6 +60,7 @@ pub(crate) struct Operands<'a> {
     pub g: &'a [f32],
     pub beta: &'a [f32],
     pub s0: Option<&'a [f32]>,
+    pub cu_seqlens: Option<&'a [u32]>,
 }
 
 /// The backward's outputs: `dq`, `dk`, `dv`, `dg`, `dbeta` in the inputs'
@@ -226,8 +227,13 @@ pub(crate) fn forward(
     } else {
         product(op, &[rows, g.dv])?
     };
+    let fin_scratch = match x.cu_seqlens {
+        Some(cu) if g.h > 1 => product(op, &[g.heads, cu.len() - 1, g.per])?,
+        _ => 0,
+    };
     let scratch = qk
         .checked_add(head_major)
+        .and_then(|n| n.checked_add(fin_scratch))
         .ok_or_else(|| OjasError::OutOfRange {
             op,
             detail: "gdn forward scratch length overflows".to_string(),
@@ -246,6 +252,82 @@ pub(crate) fn forward(
     }
     let kh = l2norm_apply(x.k, g.dk, None);
     let cancel = exec.pool.cancel_hook();
+    if let Some(cu) = x.cu_seqlens {
+        let num_segs = cu.len() - 1;
+        let head_packed = |head: usize, oh: &mut [f32], fh: &mut [f32], ch: &mut [f32]| {
+            cancel()?;
+            let mut st = vec![0.0f32; g.per];
+            let (mut u, mut delta) = (vec![0.0f32; g.dv], vec![0.0f32; g.dv]);
+            let mut ck_cursor = 0usize;
+            for seg in 0..num_segs {
+                let seg_start = cu[seg] as usize;
+                let seg_end = cu[seg + 1] as usize;
+                match x.s0 {
+                    Some(s0) => {
+                        let base = (seg * g.h + head) * g.per;
+                        st.copy_from_slice(&s0[base..base + g.per]);
+                    }
+                    None => st.fill(0.0),
+                }
+                for (local_t, ti) in (seg_start..seg_end).enumerate() {
+                    if local_t % CKPT == 0 {
+                        let c = ck_cursor * g.per;
+                        ch[c..c + g.per].copy_from_slice(&st);
+                        ck_cursor += 1;
+                    }
+                    let row = g.row(head, ti);
+                    step(
+                        &mut st,
+                        &kh[row * g.dk..(row + 1) * g.dk],
+                        &x.v[row * g.dv..(row + 1) * g.dv],
+                        exp_exact(x.g[row]),
+                        x.beta[row],
+                        &mut u,
+                        &mut delta,
+                    );
+                    read_columns(
+                        &st,
+                        &qh[row * g.dk..(row + 1) * g.dk],
+                        &mut oh[ti * g.dv..(ti + 1) * g.dv],
+                    );
+                }
+                fh[seg * g.per..(seg + 1) * g.per].copy_from_slice(&st);
+            }
+            Ok(())
+        };
+        if g.h == 1 {
+            let parts: Vec<_> = out
+                .chunks_mut(g.t * g.dv)
+                .zip(fin.chunks_mut(num_segs * g.per))
+                .zip(ckpt.chunks_mut(g.nc * g.per))
+                .map(|((o, f), c)| (o, f, c))
+                .collect();
+            fill_parts(exec, work, parts, |i, (oh, fh, ch)| {
+                head_packed(i, oh, fh, ch)
+            })?;
+        } else {
+            let mut heads_out = vec![0.0f32; rows * g.dv];
+            let mut heads_fin = vec![0.0f32; g.heads * num_segs * g.per];
+            let parts: Vec<_> = heads_out
+                .chunks_mut(g.t * g.dv)
+                .zip(heads_fin.chunks_mut(num_segs * g.per))
+                .zip(ckpt.chunks_mut(g.nc * g.per))
+                .map(|((o, f), c)| (o, f, c))
+                .collect();
+            fill_parts(exec, work, parts, |i, (oh, fh, ch)| {
+                head_packed(i, oh, fh, ch)
+            })?;
+            to_token_major(&g, &heads_out, out, g.dv);
+            for head in 0..g.h {
+                for seg in 0..num_segs {
+                    let src = (head * num_segs + seg) * g.per;
+                    let dst = (seg * g.h + head) * g.per;
+                    fin[dst..dst + g.per].copy_from_slice(&heads_fin[src..src + g.per]);
+                }
+            }
+        }
+        return Ok(());
+    }
     let head = |head: usize, oh: &mut [f32], fh: &mut [f32], ch: &mut [f32]| {
         cancel()?;
         let mut st = match x.s0 {
@@ -326,13 +408,17 @@ pub(crate) fn backward(
     ckpt: &[f32],
     d_o: &[f32],
     dfin: Option<&[f32]>,
-    grads: GradsOut<'_>,
+    mut grads: GradsOut<'_>,
 ) -> Result<(), OjasError> {
     let g = Geom::new(op, &d)?;
     let rows = d.rows();
     let work = g.work(8);
     // Normalized q and k with their norms, and the head-major gradients.
-    let scratch = product(op, &[rows, 4 * g.dk + g.dv + 4])?;
+    let ds0_scratch = match (x.cu_seqlens, grads.ds0.is_some()) {
+        (Some(cu), true) if g.h > 1 => product(op, &[g.heads, cu.len() - 1, g.per])?,
+        _ => 0,
+    };
+    let scratch = product(op, &[rows, 4 * g.dk + g.dv + 4])?.saturating_add(ds0_scratch);
     // A chunk of states, the running state, its gradient, the decayed state
     // and its gradient, and the per-token vectors.
     let task = product(op, &[CKPT + 4, g.per])?
@@ -347,6 +433,186 @@ pub(crate) fn backward(
     let mut h_dv = vec![0.0f32; rows * g.dv];
     let mut h_dg = vec![0.0f32; rows];
     let mut h_dbeta = vec![0.0f32; rows];
+    let cancel = exec.pool.cancel_hook();
+    let (dk, dv, per) = (g.dk, g.dv, g.per);
+    if let Some(cu) = x.cu_seqlens {
+        let num_segs = cu.len() - 1;
+        let mut ck_off = Vec::with_capacity(num_segs + 1);
+        ck_off.push(0usize);
+        for seg in 0..num_segs {
+            let seg_len = (cu[seg + 1] - cu[seg]) as usize;
+            ck_off.push(ck_off[seg] + seg_len.div_ceil(CKPT));
+        }
+        let mut heads_ds0 = if grads.ds0.is_some() && g.h > 1 {
+            vec![0.0f32; g.heads * num_segs * per]
+        } else {
+            Vec::new()
+        };
+        let ds0_parts: Vec<Option<&mut [f32]>> = if !heads_ds0.is_empty() {
+            heads_ds0.chunks_mut(num_segs * per).map(Some).collect()
+        } else if let Some(ds0) = grads.ds0.as_deref_mut() {
+            ds0.chunks_mut(num_segs * per).map(Some).collect()
+        } else {
+            (0..g.heads).map(|_| None).collect()
+        };
+        let parts: Vec<HeadGrads<'_>> = h_dq
+            .chunks_mut(g.t * dk)
+            .zip(h_dk.chunks_mut(g.t * dk))
+            .zip(h_dv.chunks_mut(g.t * dv))
+            .zip(h_dg.chunks_mut(g.t))
+            .zip(h_dbeta.chunks_mut(g.t))
+            .zip(ds0_parts)
+            .map(|(((((dq, dk), dv), dg), dbeta), ds0)| HeadGrads {
+                dq,
+                dk,
+                dv,
+                dg,
+                dbeta,
+                ds0,
+            })
+            .collect();
+        fill_parts(exec, work, parts, |head, mut out| {
+            cancel()?;
+            let mut ds = vec![0.0f32; per];
+            let mut states = vec![0.0f32; CKPT * per];
+            let mut st = vec![0.0f32; per];
+            let mut sh = vec![0.0f32; per];
+            let mut dsh = vec![0.0f32; per];
+            let (mut u, mut delta, mut ddelta) =
+                (vec![0.0f32; dv], vec![0.0f32; dv], vec![0.0f32; dv]);
+            let (mut dqh, mut dkh) = (vec![0.0f32; dk], vec![0.0f32; dk]);
+            for seg in 0..num_segs {
+                let seg_start = cu[seg] as usize;
+                let seg_end = cu[seg + 1] as usize;
+                let seg_len = seg_end - seg_start;
+                let seg_nc = ck_off[seg + 1] - ck_off[seg];
+                match dfin {
+                    Some(df) => {
+                        let base = (seg * g.h + head) * per;
+                        ds.copy_from_slice(&df[base..base + per]);
+                    }
+                    None => ds.fill(0.0),
+                }
+                for cc in (0..seg_nc).rev() {
+                    let local_t0 = cc * CKPT;
+                    let local_t1 = seg_len.min(local_t0 + CKPT);
+                    let (t0, t1) = (seg_start + local_t0, seg_start + local_t1);
+                    let c = (head * g.nc + ck_off[seg] + cc) * per;
+                    st.copy_from_slice(&ckpt[c..c + per]);
+                    for ti in t0..t1 {
+                        states[(ti - t0) * per..(ti - t0 + 1) * per].copy_from_slice(&st);
+                        let row = g.row(head, ti);
+                        step(
+                            &mut st,
+                            &kh[row * dk..(row + 1) * dk],
+                            &x.v[row * dv..(row + 1) * dv],
+                            exp_exact(x.g[row]),
+                            x.beta[row],
+                            &mut u,
+                            &mut delta,
+                        );
+                    }
+                    for ti in (t0..t1).rev() {
+                        cancel()?;
+                        let row = g.row(head, ti);
+                        let qr = &qn[row * dk..(row + 1) * dk];
+                        let kr = &kh[row * dk..(row + 1) * dk];
+                        let vr = &x.v[row * dv..(row + 1) * dv];
+                        let dor = &d_o[row * dv..(row + 1) * dv];
+                        let a = exp_exact(x.g[row]);
+                        let beta = x.beta[row];
+                        let prev = &states[(ti - t0) * per..(ti - t0 + 1) * per];
+                        for (s, &p) in sh.iter_mut().zip(prev) {
+                            *s = p * a;
+                        }
+                        read_columns(&sh, kr, &mut u);
+                        for j in 0..dv {
+                            u[j] = vr[j] - u[j];
+                            delta[j] = beta * u[j];
+                        }
+                        for i in 0..dk {
+                            let srow = &sh[i * dv..(i + 1) * dv];
+                            let mut acc = 0.0f32;
+                            for j in 0..dv {
+                                let s = srow[j] + kr[i] * delta[j];
+                                acc += s * dor[j];
+                            }
+                            dqh[i] = acc;
+                            let qi = qr[i] * g.scale;
+                            for (dsv, &dj) in ds[i * dv..(i + 1) * dv].iter_mut().zip(dor) {
+                                *dsv += qi * dj;
+                            }
+                        }
+                        read_columns(&ds, kr, &mut ddelta);
+                        for i in 0..dk {
+                            let mut acc = 0.0f32;
+                            for (&dsv, &dj) in ds[i * dv..(i + 1) * dv].iter().zip(delta.iter()) {
+                                acc += dsv * dj;
+                            }
+                            dkh[i] = acc;
+                        }
+                        let mut dbeta = 0.0f32;
+                        for j in 0..dv {
+                            out.dv[ti * dv + j] = beta * ddelta[j];
+                            dbeta += ddelta[j] * u[j];
+                        }
+                        out.dbeta[ti] = dbeta;
+                        for i in 0..dk {
+                            let bk = beta * kr[i];
+                            let mut acc = dkh[i];
+                            for j in 0..dv {
+                                let ix = i * dv + j;
+                                dsh[ix] = ds[ix] - bk * ddelta[j];
+                                acc -= beta * sh[ix] * ddelta[j];
+                            }
+                            dkh[i] = acc;
+                        }
+                        let mut dg = 0.0f32;
+                        for (&dsv, &shv) in dsh.iter().zip(sh.iter()) {
+                            dg += dsv * shv;
+                        }
+                        out.dg[ti] = dg;
+                        for (dsv, &dshv) in ds.iter_mut().zip(dsh.iter()) {
+                            *dsv = a * dshv;
+                        }
+                        let (rqv, rkv) = (rq[row], rk[row]);
+                        let mut yq = 0.0f32;
+                        let mut yk = 0.0f32;
+                        for i in 0..dk {
+                            yq += qr[i] * (dqh[i] * g.scale);
+                            yk += kr[i] * dkh[i];
+                        }
+                        for i in 0..dk {
+                            out.dq[ti * dk + i] =
+                                (rqv * f64::from(dqh[i] * g.scale - qr[i] * yq)) as f32;
+                            out.dk[ti * dk + i] = (rkv * f64::from(dkh[i] - kr[i] * yk)) as f32;
+                        }
+                    }
+                }
+                if let Some(p) = out.ds0.as_deref_mut() {
+                    p[seg * per..(seg + 1) * per].copy_from_slice(&ds);
+                }
+            }
+            Ok(())
+        })?;
+        if !heads_ds0.is_empty() {
+            if let Some(ds0) = grads.ds0 {
+                for head in 0..g.h {
+                    for seg in 0..num_segs {
+                        let src = (head * num_segs + seg) * per;
+                        let dst = (seg * g.h + head) * per;
+                        ds0[dst..dst + per].copy_from_slice(&heads_ds0[src..src + per]);
+                    }
+                }
+            }
+        }
+        to_token_major(&g, &h_dq, grads.dq, g.dk);
+        to_token_major(&g, &h_dk, grads.dk, g.dk);
+        to_token_major(&g, &h_dv, grads.dv, g.dv);
+        to_token_major(&g, &h_dg, grads.dg, 1);
+        to_token_major(&g, &h_dbeta, grads.dbeta, 1);
+        return Ok(());
+    }
     let ds0_parts: Vec<Option<&mut [f32]>> = match grads.ds0 {
         Some(ds0) => ds0.chunks_mut(g.per).map(Some).collect(),
         None => (0..g.heads).map(|_| None).collect(),
@@ -367,8 +633,6 @@ pub(crate) fn backward(
             ds0,
         })
         .collect();
-    let cancel = exec.pool.cancel_hook();
-    let (dk, dv, per) = (g.dk, g.dv, g.per);
     fill_parts(exec, work, parts, |head, out| {
         cancel()?;
         let mut ds = match dfin {

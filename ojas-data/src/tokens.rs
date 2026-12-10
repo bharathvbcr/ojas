@@ -222,6 +222,58 @@ impl TokenBin {
         self.width.bytes_per_token()
     }
 
+    /// Single-pass streaming SHA-256 of the entire file (header + payload)
+    /// while validating that every payload token is `< vocab`.
+    ///
+    /// Uses a fixed 64 KiB read buffer and positioned reads, so neither the
+    /// file's cursor nor a full-file allocation is needed.
+    pub fn validate_and_sha256(&self, vocab: usize) -> Result<String, DataError> {
+        const CHUNK_BYTES: usize = 64 * 1024;
+        let bpt = self.width.bytes_per_token();
+        let mut hasher = ojas_io::sha256::Sha256::new();
+        let mut buf = vec![0u8; CHUNK_BYTES];
+
+        // Hash any header prefix before token 0.
+        let mut pos = 0u64;
+        while pos < self.data_offset {
+            let take = ((self.data_offset - pos) as usize).min(CHUNK_BYTES);
+            read_exact_at(&self.file, &mut buf[..take], pos)
+                .map_err(|e| DataError::new(format!("header read at {pos}: {e}")))?;
+            hasher.update(&buf[..take]);
+            pos += take as u64;
+        }
+
+        // Hash and validate payload tokens in aligned chunks.
+        let total_payload_bytes = self
+            .len_tokens
+            .checked_mul(bpt as u64)
+            .ok_or_else(|| DataError::new("payload byte length overflows"))?;
+        let mut remaining = total_payload_bytes;
+        let mut tok_idx = 0u64;
+        let chunk_aligned = (CHUNK_BYTES / bpt) * bpt;
+        while remaining > 0 {
+            let take = (remaining as usize).min(chunk_aligned);
+            read_exact_at(&self.file, &mut buf[..take], pos)
+                .map_err(|e| DataError::new(format!("token read at {pos}: {e}")))?;
+            hasher.update(&buf[..take]);
+            for word in buf[..take].chunks_exact(bpt) {
+                let val = match self.width {
+                    TokenWidth::U16 => u32::from(u16::from_le_bytes([word[0], word[1]])),
+                    TokenWidth::U32 => u32::from_le_bytes([word[0], word[1], word[2], word[3]]),
+                };
+                if (val as usize) >= vocab {
+                    return Err(DataError::new(format!(
+                        "token {val} at index {tok_idx} is >= vocab {vocab}"
+                    )));
+                }
+                tok_idx += 1;
+            }
+            pos += take as u64;
+            remaining -= take as u64;
+        }
+        Ok(ojas_io::sha256::to_hex(&hasher.finalize()))
+    }
+
     /// Tokens starting at `index`, into `dst`.
     ///
     /// If this bin contains `u16` tokens, they are written directly to `dst`.

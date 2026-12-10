@@ -169,6 +169,148 @@ pub(crate) fn conv1d_silu_backward(
     Ok((gx, gw))
 }
 
+/// Segment `(start, end)` containing token `pos` in a validated `cu_seqlens`.
+fn segment_bounds(cu: &[u32], pos: usize) -> (usize, usize) {
+    let idx = cu.partition_point(|&c| (c as usize) <= pos) - 1;
+    (cu[idx] as usize, cu[idx + 1] as usize)
+}
+
+/// The conv's pre-activation at `(0, t, c)` within a packed segment starting at
+/// `seg_start`: taps before `seg_start` are zero.
+fn conv_pre_packed(
+    d: Conv1dDims,
+    x: &[f32],
+    w: &[f32],
+    t: usize,
+    seg_start: usize,
+    c: usize,
+) -> f32 {
+    let Conv1dDims {
+        channels, width, ..
+    } = d;
+    let mut acc = 0.0f32;
+    for j in 0..width {
+        if let Some(src) = (t + j).checked_sub(width - 1) {
+            if src >= seg_start {
+                acc += w[c * width + j] * x[src * channels + c];
+            }
+        }
+    }
+    acc
+}
+
+/// [`ojas_core::BackendModule::causal_conv1d_silu_packed_forward`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn conv1d_silu_packed_forward(
+    op: &'static str,
+    budget: &Budget,
+    exec: Exec<'_>,
+    d: Conv1dDims,
+    x: &[f32],
+    w: &[f32],
+    cu_seqlens: &[u32],
+    shape: &[usize],
+) -> Result<Tensor, OjasError> {
+    let rows = d.time;
+    fill_rows(op, budget, exec, shape, rows, d.channels, |range, out| {
+        for (local, t) in range.enumerate() {
+            let (seg_start, _) = segment_bounds(cu_seqlens, t);
+            for c in 0..d.channels {
+                out[local * d.channels + c] =
+                    silu_and_slope(conv_pre_packed(d, x, w, t, seg_start, c)).0;
+            }
+        }
+        Ok(())
+    })
+}
+
+/// [`ojas_core::BackendModule::causal_conv1d_silu_packed_backward`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn conv1d_silu_packed_backward(
+    op: &'static str,
+    budget: &Budget,
+    exec: Exec<'_>,
+    d: Conv1dDims,
+    x: &[f32],
+    w: &[f32],
+    gy: &[f32],
+    cu_seqlens: &[u32],
+    shapes: [&[usize]; 2],
+) -> Result<(Tensor, Tensor), OjasError> {
+    let Conv1dDims {
+        time,
+        channels,
+        width,
+        ..
+    } = d;
+    let rows = time;
+    let [gx, gw] = fill_outs(op, budget, exec, shapes, |[gx, gw]| {
+        let mut scratch = Scratch::try_alloc(x.len(), budget)?;
+        let da = scratch.as_mut_slice();
+        scoped::rows_into(exec, da, rows, channels, |range, part| {
+            for (local, t) in range.enumerate() {
+                let (seg_start, _) = segment_bounds(cu_seqlens, t);
+                let base = t * channels;
+                for c in 0..channels {
+                    let slope = silu_and_slope(conv_pre_packed(d, x, w, t, seg_start, c)).1;
+                    part[local * channels + c] = gy[base + c] * slope;
+                }
+            }
+            Ok(())
+        })?;
+        let da = &*da;
+        scoped::rows_into(exec, gx, rows, channels, |range, part| {
+            for (local, s) in range.enumerate() {
+                let (_, seg_end) = segment_bounds(cu_seqlens, s);
+                for c in 0..channels {
+                    let mut acc = 0.0f32;
+                    for j in 0..width {
+                        let t = s + (width - 1) - j;
+                        if t < seg_end {
+                            acc += w[c * width + j] * da[t * channels + c];
+                        }
+                    }
+                    part[local * channels + c] = acc;
+                }
+            }
+            Ok(())
+        })?;
+        let min_channels = (ROW_MIN_ELEMS / rows.max(1)).max(1);
+        scoped::chunks_into(exec, gw, channels, width, min_channels, |cs, sums| {
+            let n = cs.len();
+            let mut tap_major = Scratch::try_alloc(width * n, budget)?;
+            let acc = tap_major.as_mut_slice();
+            for seg in cu_seqlens.windows(2) {
+                let (seg_start, seg_end) = (seg[0] as usize, seg[1] as usize);
+                for t in seg_start..seg_end {
+                    let row = t * channels + cs.start;
+                    for j in 0..width {
+                        let Some(src) = (t + j).checked_sub(width - 1) else {
+                            continue;
+                        };
+                        if src < seg_start {
+                            continue;
+                        }
+                        let from = src * channels + cs.start;
+                        let terms = da[row..row + n].iter().zip(&x[from..from + n]);
+                        for (sum, (&dv, &xv)) in acc[j * n..(j + 1) * n].iter_mut().zip(terms) {
+                            *sum += dv * xv;
+                        }
+                    }
+                }
+            }
+            for (k, out) in sums.chunks_exact_mut(width).enumerate() {
+                for (j, value) in out.iter_mut().enumerate() {
+                    *value = acc[j * n + k];
+                }
+            }
+            Ok(())
+        })?;
+        Ok(())
+    })?;
+    Ok((gx, gw))
+}
+
 /// `1 / sqrt(sum_sq / dim + eps)` of one row, refusing a non-finite one
 /// (the RMSNorm rule).
 fn rstd(op: &'static str, row: &[f32], eps: f32) -> Result<f32, OjasError> {

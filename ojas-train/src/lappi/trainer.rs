@@ -29,6 +29,7 @@
 //! checkpoint that resumes the exact trajectory (the consumed digest of the skipped prefix must
 //! match), and the three termination reasons.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fmt;
 use std::fs;
@@ -36,7 +37,7 @@ use std::io::{Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
 
 use ojas_io::json::{DEFAULT_MAX_INPUT_BYTES, JsonValue as Value, parse_json};
-use ojas_io::sha256::{Sha256, handle_sha256_hex, sha256};
+use ojas_io::sha256::{Sha256, Sha256State, handle_sha256_hex, sha256};
 use ojas_io::{IoError, open_nofollow, read_regular_text};
 
 use super::adamw::{EntryState, Moments, adamw_entry_check};
@@ -47,8 +48,8 @@ use super::run_control::{
 };
 use super::schedule::{Decay, LrSchedule, ScheduleError};
 use super::step::{
-    AdamWHyper, BankMode, CheckpointContext, ParamSpec, RowTargets, SequenceJob, StepError,
-    StepProvider,
+    AdamWHyper, BankMode, CheckpointContext, PackedSequenceJob, ParamSpec, RowTargets, SequenceJob,
+    StepError, StepProvider,
 };
 
 /// `run_control.MAX_GRAD_ACCUM`.
@@ -414,6 +415,17 @@ pub struct MicroBatchPlan {
     pub counts: BatchCounts,
 }
 
+/// A borrowed packed multi-sequence plan that avoids cloning tokens/targets when the
+/// [`StepProvider`] supports packed execution ([`StepProvider::supports_packed`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct PackedBatchPlan<'a> {
+    pub tokens: &'a [u32],
+    pub targets: &'a [u32],
+    pub cu_seqlens: Cow<'a, [u32]>,
+    pub row_scale: f32,
+    pub counts: BatchCounts,
+}
+
 /// A micro-batch's loss and its named channels (Lappi: `letter`, `span`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct MicroLoss {
@@ -432,6 +444,16 @@ pub trait Objective {
 
     /// Plan one micro-batch. Called once per batch, before any of its sequences runs.
     fn plan(&mut self, batch: &Self::Batch) -> Result<MicroBatchPlan, TrainError>;
+
+    /// Optional borrowed packed multi-sequence plan. When [`StepProvider::supports_packed`] is
+    /// true and this returns `Ok(Some(..))`, [`train`] executes the entire micro-batch in a
+    /// single [`StepProvider::accumulate_packed`] call without cloning token/target buffers.
+    fn plan_packed<'b>(
+        &mut self,
+        _batch: &'b Self::Batch,
+    ) -> Result<Option<PackedBatchPlan<'b>>, TrainError> {
+        Ok(None)
+    }
 
     /// The outside loss's gradient at sequence `seq` of the batch last planned: `hidden` is
     /// `[positions.len(), width]`, row-major; returns the same shape. Accumulates the host
@@ -648,6 +670,11 @@ pub struct ResumeState {
     pub steps: Vec<StepRecord>,
     pub channel_log: Vec<(String, Vec<f64>)>,
     pub consumed_digest: String,
+    /// Total batches folded up to this checkpoint.
+    pub consumed_n: u64,
+    /// Optional intermediate SHA-256 snapshot of `ConsumedPrefix`, enabling O(1) resume
+    /// without re-reading and re-hashing batches `0..next_index`.
+    pub consumed_prefix_state: Option<Sha256State>,
     pub host_entries: Vec<ParamSpec>,
     pub host_values: Vec<Vec<f32>>,
     /// Each host entry's moments and its own AdamW step count.
@@ -906,6 +933,7 @@ where
     let mut channel_log: Vec<(String, Vec<f64>)> = Vec::new();
     let mut start_index = 0u64;
     let mut resume_digest: Option<String> = None;
+    let mut resume_prefix_state: Option<(Sha256State, u64)> = None;
     let mut epoch_link: Option<EpochLink> = None;
     let mut resumed_from: Option<PathBuf> = None;
     if let Some(r) = resume {
@@ -983,6 +1011,7 @@ where
         channel_log = r.channel_log;
         start_index = r.next_index;
         resume_digest = Some(r.consumed_digest);
+        resume_prefix_state = r.consumed_prefix_state.map(|s| (s, r.consumed_n));
         epoch_link = r.epoch_link;
     } else if provider.step_count() != 0 {
         return Err(TrainError::Refused(format!(
@@ -1014,6 +1043,16 @@ where
                 )));
             };
             let b = b?;
+            if skipped == 0
+                && b.index() == start_index
+                && let Some((st, n)) = resume_prefix_state
+            {
+                // O(1) resume: the source seeked directly to `start_index`, and the
+                // checkpoint recorded the intermediate SHA-256 prefix state.
+                consumed = ConsumedPrefix::from_snapshot(st, n)?;
+                pending = Some(b);
+                break;
+            }
             if skipped >= max_micro {
                 return Err(TrainError::Refused(format!(
                     "skipped {skipped} batches without reaching index {start_index}"
@@ -1054,6 +1093,7 @@ where
     let mut first_in_group = true;
     let mut last_checkpoint: Option<PathBuf> = None;
     let mut eta_projected_s: Option<f64> = None;
+    let mut packed_positions: Vec<u32> = Vec::new();
     let termination;
 
     loop {
@@ -1100,57 +1140,94 @@ where
         last_index = Some(index);
         batch.fold_into(&mut consumed)?;
 
-        let plan = objective.plan(&batch)?;
-        if plan.sequences.is_empty() {
-            return Err(TrainError::Refused(format!(
-                "batch {index} planned no sequence"
-            )));
-        }
-        if first_in_group && let Some(h) = objective.host() {
-            h.zero_grads();
-        }
-        let width = provider.hidden_size();
-        let mut row_sums = Vec::with_capacity(plan.sequences.len());
-        for (i, seq) in plan.sequences.iter().enumerate() {
+        let (batch_counts, row_sums) = if provider.supports_packed()
+            && let Some(packed_plan) = objective.plan_packed(&batch)?
+        {
+            if first_in_group && let Some(h) = objective.host() {
+                h.zero_grads();
+            }
             let mode = if first_in_group {
                 BankMode::Overwrite
             } else {
                 BankMode::Add
             };
             first_in_group = false;
-            let job = SequenceJob {
-                tokens: &seq.tokens,
-                rows: RowTargets {
-                    positions: &seq.positions,
-                    targets: &seq.targets,
-                    scale: plan.row_scale,
-                },
-                hidden_at: &seq.hidden_at,
-            };
-            // The objective's own error is kept and preferred over the provider's report of it.
-            let mut objective_error: Option<TrainError> = None;
-            let result = if seq.hidden_at.is_empty() {
-                provider.accumulate(&job, mode, None)
-            } else {
-                let obj = &mut *objective;
-                let err = &mut objective_error;
-                let mut ext = |pos: &[u32], hidden: &[f32]| -> Result<Vec<f32>, StepError> {
-                    obj.hidden_grad(i, pos, hidden, width).map_err(|e| {
-                        let msg = e.to_string();
-                        *err = Some(e);
-                        StepError::Contract(format!(
-                            "the objective's hidden-state loss failed: {msg}"
-                        ))
-                    })
-                };
-                provider.accumulate(&job, mode, Some(&mut ext))
-            };
-            match (result, objective_error) {
-                (Ok(sum), None) => row_sums.push(sum),
-                (_, Some(e)) => return Err(e),
-                (Err(e), None) => return Err(e.into()),
+            let n_targets = packed_plan.targets.len();
+            if packed_positions.len() < n_targets {
+                let start = packed_positions.len();
+                packed_positions.reserve(n_targets - start);
+                for p in start..n_targets {
+                    packed_positions.push(u32::try_from(p).map_err(|_| {
+                        TrainError::Refused(format!("batch {index}: {n_targets} rows overflow u32"))
+                    })?);
+                }
             }
-        }
+            let job = PackedSequenceJob {
+                tokens: packed_plan.tokens,
+                cu_seqlens: &packed_plan.cu_seqlens,
+                rows: RowTargets {
+                    positions: &packed_positions[..n_targets],
+                    targets: packed_plan.targets,
+                    scale: packed_plan.row_scale,
+                },
+                hidden_at: &[],
+            };
+            let sum = provider.accumulate_packed(&job, mode, None)?;
+            (packed_plan.counts, vec![sum])
+        } else {
+            let plan = objective.plan(&batch)?;
+            if plan.sequences.is_empty() {
+                return Err(TrainError::Refused(format!(
+                    "batch {index} planned no sequence"
+                )));
+            }
+            if first_in_group && let Some(h) = objective.host() {
+                h.zero_grads();
+            }
+            let width = provider.hidden_size();
+            let mut row_sums = Vec::with_capacity(plan.sequences.len());
+            for (i, seq) in plan.sequences.iter().enumerate() {
+                let mode = if first_in_group {
+                    BankMode::Overwrite
+                } else {
+                    BankMode::Add
+                };
+                first_in_group = false;
+                let job = SequenceJob {
+                    tokens: &seq.tokens,
+                    rows: RowTargets {
+                        positions: &seq.positions,
+                        targets: &seq.targets,
+                        scale: plan.row_scale,
+                    },
+                    hidden_at: &seq.hidden_at,
+                };
+                // The objective's own error is kept and preferred over the provider's report of it.
+                let mut objective_error: Option<TrainError> = None;
+                let result = if seq.hidden_at.is_empty() {
+                    provider.accumulate(&job, mode, None)
+                } else {
+                    let obj = &mut *objective;
+                    let err = &mut objective_error;
+                    let mut ext = |pos: &[u32], hidden: &[f32]| -> Result<Vec<f32>, StepError> {
+                        obj.hidden_grad(i, pos, hidden, width).map_err(|e| {
+                            let msg = e.to_string();
+                            *err = Some(e);
+                            StepError::Contract(format!(
+                                "the objective's hidden-state loss failed: {msg}"
+                            ))
+                        })
+                    };
+                    provider.accumulate(&job, mode, Some(&mut ext))
+                };
+                match (result, objective_error) {
+                    (Ok(sum), None) => row_sums.push(sum),
+                    (_, Some(e)) => return Err(e),
+                    (Err(e), None) => return Err(e.into()),
+                }
+            }
+            (plan.counts, row_sums)
+        };
         let loss = objective.close(&row_sums)?;
         let where_ = format!("epoch {}, batch {index}", cfg.epoch);
         if !loss.total.is_finite() {
@@ -1168,7 +1245,7 @@ where
         group.losses.push(loss.total);
         group.channels.push(loss.channels);
         micro_batches += 1;
-        counts.add(&plan.counts);
+        counts.add(&batch_counts);
         if group.losses.len() < cfg.grad_accum as usize {
             continue;
         }
@@ -1791,6 +1868,10 @@ fn write_checkpoint<P: StepProvider, O: Objective>(
         ),
         ("consumed_digest", Value::from(body.consumed.hexdigest())),
         ("consumed_n", Value::from(body.consumed.n_folded())),
+        (
+            "consumed_prefix_state",
+            Value::from(hex(&body.consumed.snapshot().0.to_bytes())),
+        ),
         ("provider_files", obj(provider_files)?),
         (
             "host_entries",
@@ -1864,6 +1945,23 @@ fn as_object<'a>(v: &'a Value, what: &str) -> Result<&'a [(String, Value)], Trai
         .map_err(|_| TrainError::Refused(what.to_owned()))
 }
 
+fn unhex_bytes(s: &str) -> Option<Vec<u8>> {
+    let b = s.as_bytes();
+    if !b.len().is_multiple_of(2) {
+        return None;
+    }
+    let nibble = |c: u8| match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        _ => None,
+    };
+    let mut out = Vec::with_capacity(b.len() / 2);
+    for pair in b.as_chunks::<2>().0 {
+        out.push((nibble(pair[0])? << 4) | nibble(pair[1])?);
+    }
+    Some(out)
+}
+
 /// The schedule's `"decay"` member: absent is cosine (every checkpoint written before decay
 /// kinds existed, and Python's own); anything unrecognised or ill-typed is refused.
 fn read_decay(sched: &Value, path: &Path) -> Result<Decay, TrainError> {
@@ -1920,6 +2018,8 @@ impl ResumeState {
             )));
         }
         self.consumed_digest = link.prefix().hexdigest();
+        self.consumed_n = link.n;
+        self.consumed_prefix_state = None;
         self.epoch_link = Some(link);
         self.epoch = epoch;
         self.next_index = 0;
@@ -2134,6 +2234,47 @@ impl ResumeState {
                 p.display()
             )));
         }
+        let consumed_digest = field(&v, "consumed_digest", p)?
+            .as_str()
+            .map_err(|_| TrainError::Refused("consumed_digest".into()))?
+            .to_string();
+        let consumed_n = as_u64(&v, "consumed_n", p)?;
+        let consumed_prefix_state = match v
+            .field_opt("consumed_prefix_state")
+            .map_err(|e| io(p, e))?
+        {
+            None => None,
+            Some(raw) => {
+                let s = raw.as_str().map_err(|_| {
+                    TrainError::Refused(format!(
+                        "{}: consumed_prefix_state is not a hex string",
+                        p.display()
+                    ))
+                })?;
+                let bytes = unhex_bytes(s).ok_or_else(|| {
+                    TrainError::Refused(format!(
+                        "{}: consumed_prefix_state is not valid hex",
+                        p.display()
+                    ))
+                })?;
+                let st = Sha256State::from_bytes(&bytes).map_err(|e| {
+                    TrainError::Refused(format!(
+                        "{}: consumed_prefix_state is not a valid SHA-256 snapshot: {e}",
+                        p.display()
+                    ))
+                })?;
+                let restored_digest =
+                    ConsumedPrefix::from_snapshot(st.clone(), consumed_n)?.hexdigest();
+                if restored_digest != consumed_digest {
+                    return Err(TrainError::Refused(format!(
+                        "{}: consumed_prefix_state hashes to {restored_digest}, disagreeing with \
+                         consumed_digest {consumed_digest}",
+                        p.display()
+                    )));
+                }
+                Some(st)
+            }
+        };
         let state = Self {
             dir: ckpt_dir.to_path_buf(),
             epoch,
@@ -2147,10 +2288,9 @@ impl ResumeState {
             loss_log,
             steps,
             channel_log,
-            consumed_digest: field(&v, "consumed_digest", p)?
-                .as_str()
-                .map_err(|_| TrainError::Refused("consumed_digest".into()))?
-                .to_string(),
+            consumed_digest,
+            consumed_n,
+            consumed_prefix_state,
             host_entries,
             host_values,
             host_state,

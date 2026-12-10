@@ -50,6 +50,8 @@ const GDN_FORWARD: &str = "chunked_gdn_forward";
 const GDN_BACKWARD: &str = "chunked_gdn_backward";
 const CONV1D_FORWARD: &str = "causal_conv1d_silu_forward";
 const CONV1D_BACKWARD: &str = "causal_conv1d_silu_backward";
+const CONV1D_PACKED_FORWARD: &str = "causal_conv1d_silu_packed_forward";
+const CONV1D_PACKED_BACKWARD: &str = "causal_conv1d_silu_packed_backward";
 const GATED_RMS_FORWARD: &str = "gated_rms_norm_forward";
 const GATED_RMS_BACKWARD: &str = "gated_rms_norm_backward";
 const ROPE_PARTIAL_FORWARD: &str = "rope_partial_forward";
@@ -278,11 +280,13 @@ pub struct AttentionDims {
     pub bias: Option<AttentionBias>,
     /// A `key_lens` tensor `[B]` was given.
     pub key_lens: bool,
+    /// Cumulative segment offsets `cu_seqlens` were given for packed causal attention.
+    pub cu_seqlens: bool,
 }
 
 /// Dimensions of the gated delta rule ([`crate::GdnInputs`]): `q`, `k`
 /// `[B, T, H, Dk]`, `v` `[B, T, H, Dv]`, `g`, `beta` `[B, T, H]`, states
-/// `[B, H, Dk, Dv]`, checkpoints `[B, H, checkpoints, Dk, Dv]`. Every one of
+/// `[segments, H, Dk, Dv]`, checkpoints `[B, H, checkpoints, Dk, Dv]`. Every one of
 /// those tensors' `f32` byte counts fits `usize`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GdnDims {
@@ -291,8 +295,12 @@ pub struct GdnDims {
     pub heads: usize,
     pub key_dim: usize,
     pub value_dim: usize,
-    /// `ceil(seq / GDN_CHECKPOINT_TOKENS)`.
+    /// `ceil(seq / GDN_CHECKPOINT_TOKENS)` when unpacked, or
+    /// `sum_s ceil(T_s / GDN_CHECKPOINT_TOKENS)` when `cu_seqlens` is given.
     pub checkpoints: usize,
+    /// Number of independent sequences: `batch` when unpacked, or
+    /// `cu_seqlens.len() - 1` when packed (`batch == 1`).
+    pub segments: usize,
 }
 
 impl GdnDims {
@@ -301,9 +309,9 @@ impl GdnDims {
         self.batch * self.seq * self.heads
     }
 
-    /// `[B, H, Dk, Dv]`.
+    /// `[segments, H, Dk, Dv]` (`[B, H, Dk, Dv]` when unpacked).
     pub fn state_shape(&self) -> [usize; 4] {
-        [self.batch, self.heads, self.key_dim, self.value_dim]
+        [self.segments, self.heads, self.key_dim, self.value_dim]
     }
 
     /// `[B, H, checkpoints, Dk, Dv]`.
@@ -1030,6 +1038,44 @@ pub fn per_head_sigmoid_gate_backward_dims(
     gate_layout(OP, input, weight, bias, attn_out)
 }
 
+/// Validate cumulative segment lengths `cu_seqlens` for a packed `[1, total_seq, ...]`
+/// sequence: must have at least 2 entries, start at 0, strictly increase, and end at
+/// `total_seq`. Returns the number of segments `S = cu_seqlens.len() - 1`.
+pub fn validate_cu_seqlens(
+    op: &'static str,
+    cu_seqlens: &[u32],
+    total_seq: usize,
+) -> Result<usize, OjasError> {
+    if cu_seqlens.len() < 2 {
+        return Err(refuse(op, "cu_seqlens must have at least 2 entries [0, T]"));
+    }
+    if cu_seqlens[0] != 0 {
+        return Err(refuse(
+            op,
+            format!("cu_seqlens[0] is {}, expected 0", cu_seqlens[0]),
+        ));
+    }
+    for (i, w) in cu_seqlens.windows(2).enumerate() {
+        if w[1] <= w[0] {
+            return Err(refuse(
+                op,
+                format!(
+                    "cu_seqlens segment {i} is empty or non-increasing ({} -> {})",
+                    w[0], w[1]
+                ),
+            ));
+        }
+    }
+    let last = *cu_seqlens.last().unwrap() as usize;
+    if last != total_seq {
+        return Err(refuse(
+            op,
+            format!("cu_seqlens ends at {last}, expected total seq {total_seq}"),
+        ));
+    }
+    Ok(cu_seqlens.len() - 1)
+}
+
 fn gdn_layout(op: &'static str, x: &GdnInputs<'_>) -> Result<GdnDims, OjasError> {
     let &[batch, seq, heads, key_dim] = x.q.shape() else {
         return Err(refuse(op, "gdn q must be rank 4 [B, T, H, Dk]"));
@@ -1065,13 +1111,37 @@ fn gdn_layout(op: &'static str, x: &GdnInputs<'_>) -> Result<GdnDims, OjasError>
             ));
         }
     }
+    let (segments, checkpoints) = match x.cu_seqlens {
+        None => (batch, seq.div_ceil(GDN_CHECKPOINT_TOKENS)),
+        Some(cu) => {
+            if batch != 1 {
+                return Err(refuse(
+                    op,
+                    format!("gdn cu_seqlens requires batch == 1, got {batch}"),
+                ));
+            }
+            if x.initial_state.is_some() {
+                return Err(refuse(op, "gdn cu_seqlens does not accept initial_state"));
+            }
+            let segs = validate_cu_seqlens(op, cu, seq)?;
+            let mut ckpts = 0usize;
+            for w in cu.windows(2) {
+                let len = (w[1] - w[0]) as usize;
+                ckpts = ckpts
+                    .checked_add(len.div_ceil(GDN_CHECKPOINT_TOKENS))
+                    .ok_or_else(|| refuse(op, "gdn packed checkpoint count overflows"))?;
+            }
+            (segs, ckpts)
+        }
+    };
     let dims = GdnDims {
         batch,
         seq,
         heads,
         key_dim,
         value_dim,
-        checkpoints: seq.div_ceil(GDN_CHECKPOINT_TOKENS),
+        checkpoints,
+        segments,
     };
     if let Some(s0) = x.initial_state {
         if s0.shape() != dims.state_shape() {
@@ -1215,6 +1285,48 @@ pub fn causal_conv1d_silu_backward_dims(
     f32_operands(OP, &[input, weight, grad_output])?;
     same(OP, input.shape(), grad_output.shape())?;
     conv1d_layout(OP, input, weight)
+}
+
+/// [`crate::BackendModule::causal_conv1d_silu_packed_forward`]: `input` `[1, T, C]`,
+/// `weight` `[C, K]`, both `F32`, and `cu_seqlens` `[0, T_0, ..., T]`.
+pub fn causal_conv1d_silu_packed_forward_dims(
+    input: &Tensor,
+    weight: &Tensor,
+    cu_seqlens: &[u32],
+) -> Result<Conv1dDims, OjasError> {
+    const OP: &str = CONV1D_PACKED_FORWARD;
+    f32_operands(OP, &[input, weight])?;
+    let d = conv1d_layout(OP, input, weight)?;
+    if d.batch != 1 {
+        return Err(refuse(
+            OP,
+            format!("packed conv1d requires batch == 1, got {}", d.batch),
+        ));
+    }
+    validate_cu_seqlens(OP, cu_seqlens, d.time)?;
+    Ok(d)
+}
+
+/// [`crate::BackendModule::causal_conv1d_silu_packed_backward`]: the forward's operands
+/// and `grad_output` shaped like `input`.
+pub fn causal_conv1d_silu_packed_backward_dims(
+    input: &Tensor,
+    weight: &Tensor,
+    cu_seqlens: &[u32],
+    grad_output: &Tensor,
+) -> Result<Conv1dDims, OjasError> {
+    const OP: &str = CONV1D_PACKED_BACKWARD;
+    f32_operands(OP, &[input, weight, grad_output])?;
+    same(OP, input.shape(), grad_output.shape())?;
+    let d = conv1d_layout(OP, input, weight)?;
+    if d.batch != 1 {
+        return Err(refuse(
+            OP,
+            format!("packed conv1d requires batch == 1, got {}", d.batch),
+        ));
+    }
+    validate_cu_seqlens(OP, cu_seqlens, d.time)?;
+    Ok(d)
 }
 
 /// [`crate::BackendModule::gated_rms_norm_forward`]: `input` and `gate` of one
@@ -2736,6 +2848,30 @@ fn attention_layout(
             ));
         }
     }
+    if let Some(cu) = opts.cu_seqlens {
+        if !opts.causal {
+            return Err(refuse(op, "attention cu_seqlens requires causal = true"));
+        }
+        if batch != 1 {
+            return Err(refuse(
+                op,
+                format!("attention cu_seqlens requires batch == 1, got {batch}"),
+            ));
+        }
+        if q_len != kv_len {
+            return Err(refuse(
+                op,
+                format!("attention cu_seqlens requires q_len ({q_len}) == kv_len ({kv_len})"),
+            ));
+        }
+        if opts.key_lens.is_some() || opts.radius.is_some() || opts.bias.is_some() {
+            return Err(refuse(
+                op,
+                "attention cu_seqlens cannot be combined with key_lens, radius, or bias",
+            ));
+        }
+        validate_cu_seqlens(op, cu, q_len)?;
+    }
     Ok(AttentionDims {
         batch,
         heads,
@@ -2748,6 +2884,7 @@ fn attention_layout(
         radius: opts.radius.filter(|&r| r < kv_len.saturating_sub(1)),
         bias,
         key_lens: opts.key_lens.is_some(),
+        cu_seqlens: opts.cu_seqlens.is_some(),
     })
 }
 
@@ -4409,6 +4546,7 @@ mod tests {
             g: x,
             beta: x,
             initial_state: Some(x),
+            cu_seqlens: None,
         }
     }
 
@@ -4421,6 +4559,7 @@ mod tests {
             g: &t[3],
             beta: &t[4],
             initial_state: Some(&t[5]),
+            cu_seqlens: None,
         }
     }
 
@@ -4454,6 +4593,7 @@ mod tests {
                 key_dim: 4,
                 value_dim: 3,
                 checkpoints: 2,
+                segments: 1,
             }
         );
         assert_eq!(dims.rows(), 130);
@@ -4481,6 +4621,7 @@ mod tests {
                 g: &gb,
                 beta: &gb,
                 initial_state: None,
+                cu_seqlens: None,
             };
             assert_eq!(
                 chunked_gdn_forward_dims(x).unwrap().checkpoints,

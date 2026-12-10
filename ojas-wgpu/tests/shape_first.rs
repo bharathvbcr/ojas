@@ -103,6 +103,7 @@ fn gdn_in(o: &[Tensor]) -> GdnInputs<'_> {
         g: &o[3],
         beta: &o[4],
         initial_state: o.get(5),
+        cu_seqlens: None,
     }
 }
 
