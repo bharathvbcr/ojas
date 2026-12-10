@@ -117,8 +117,8 @@ use ojas_core::{
     rms_qk_norm_backward_dims, rms_qk_norm_forward_dims, rms_qkv_norm_forward_dims,
     rope_half_split_backward_dims, rope_half_split_forward_dims, rope_interleaved_backward_dims,
     rope_interleaved_forward_dims, rope_partial_backward_dims, rope_partial_forward_dims,
-    scale_forward_dims, sigmoid_backward_dims, sigmoid_forward_dims, silu_backward_dims,
-    silu_forward_dims, slice_dims, softmax_forward_dims, topk_rows_dims,
+    scale_forward_dims, scale_grad_tensor_dims, sigmoid_backward_dims, sigmoid_forward_dims,
+    silu_backward_dims, silu_forward_dims, slice_dims, softmax_forward_dims, topk_rows_dims,
     value_residual_blend_backward_dims, value_residual_blend_forward_dims, AdamWConfig,
     AdamWScalars, AttentionDims, AttentionOpts, BackendCore, BackendFloat, BackendId, BackendInt,
     BackendModule, BroadcastDims, Budget, BudgetTrimHandler, CeChunk, CeGrads, Conv1dDims,
@@ -3375,6 +3375,39 @@ impl BackendFloat for MetalBackend {
         let scalar = self.upload(&host)?;
         let full = ojas_core::broadcast_scalar(self, &scalar, grad.shape())?;
         *grad = self.mul_forward(grad, &full)?;
+        Ok(())
+    }
+
+    /// `grad *= scale[0]` on the device: in place when `grad` solely owns its
+    /// buffer, otherwise into a new buffer so other handles keep the old
+    /// values. Non-finite `scale`, `grad`, or product surfaces at the next
+    /// sync point.
+    fn scale_grad_tensor(&self, grad: &mut Tensor, scale: &Tensor) -> Result<(), OjasError> {
+        const OP: &str = "scale_grad_tensor";
+        scale_grad_tensor_dims(grad, scale)?;
+        let g = self.f32(OP, grad)?;
+        let s = self.f32(OP, scale)?;
+        if self.unique(OP, grad).is_ok() {
+            return match self.call(Cmd::ScaleTensor {
+                grad: g,
+                scale: s,
+                in_place: true,
+            })? {
+                Reply::Done => Ok(()),
+                other => Err(metal_err(format!("{OP}: device returned {other:?}"))),
+            };
+        }
+        let scaled = self.one(
+            OP,
+            grad.shape(),
+            0,
+            Cmd::ScaleTensor {
+                grad: g,
+                scale: s,
+                in_place: false,
+            },
+        )?;
+        *grad = scaled;
         Ok(())
     }
 }

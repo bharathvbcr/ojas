@@ -334,6 +334,7 @@ pub const SAM_AUTOCAST_POLICY: &[(&str, AutocastClass)] = &[
         AutocastClass::Pointwise { tag_from: &[0] },
     ),
     ("fill", AutocastClass::Source),
+    ("scale_grad_tensor", AutocastClass::Reduction),
 ];
 
 struct Frame {
@@ -544,8 +545,12 @@ impl<B: Backend> Autocast<B> {
     /// 4-byte widened scratch per element, where this one costs 4, for the
     /// same bits (gp-bf16-compute-tier, 2026-10-11).
     fn prep<'a>(&self, tensor: &'a Tensor) -> Result<Operand<'a>, OjasError> {
-        if !self.region()? || tensor.dtype() == DType::Bf16 || tensor.compute_tag() == COMPUTE_BF16
-        {
+        let on = self.region()?;
+        self.prep_in(on, tensor)
+    }
+
+    fn prep_in<'a>(&self, on: bool, tensor: &'a Tensor) -> Result<Operand<'a>, OjasError> {
+        if !on || tensor.dtype() == DType::Bf16 || tensor.compute_tag() == COMPUTE_BF16 {
             return Ok(Operand::Same(tensor));
         }
         Ok(Operand::Rounded(self.round_new(tensor)?))
@@ -558,7 +563,12 @@ impl<B: Backend> Autocast<B> {
     }
 
     fn emit(&self, tensor: Tensor) -> Result<Tensor, OjasError> {
-        if !self.region()? || tensor.compute_tag() == COMPUTE_BF16 {
+        let on = self.region()?;
+        self.emit_in(on, tensor)
+    }
+
+    fn emit_in(&self, on: bool, tensor: Tensor) -> Result<Tensor, OjasError> {
+        if !on || tensor.compute_tag() == COMPUTE_BF16 {
             return Ok(tensor);
         }
         self.round_new(&tensor)
@@ -694,6 +704,14 @@ impl<B: Backend> BackendCore for Autocast<B> {
         Ok(AutocastGuard {
             pop: Some(Box::new(move || pop(&shared, thread, id))),
         })
+    }
+
+    fn autocast_mode(&self) -> Result<AutocastMode, OjasError> {
+        if self.region()? {
+            Ok(AutocastMode::Bf16)
+        } else {
+            Ok(AutocastMode::Off)
+        }
     }
 
     fn upload(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
@@ -1140,6 +1158,13 @@ impl<B: Backend> BackendFloat for Autocast<B> {
         self.wrote(grad);
         Ok(())
     }
+
+    fn scale_grad_tensor(&self, grad: &mut Tensor, scale: &Tensor) -> Result<(), OjasError> {
+        self.pass()?;
+        self.inner.scale_grad_tensor(grad, scale)?;
+        self.wrote(grad);
+        Ok(())
+    }
 }
 
 impl<B: Backend> BackendInt for Autocast<B> {
@@ -1353,7 +1378,19 @@ impl<B: Backend> BackendModule for Autocast<B> {
         window: Option<usize>,
     ) -> Result<(Tensor, Tensor, Tensor), OjasError> {
         if output.compute_tag() == COMPUTE_BF16 {
-            return self.causal_sdpa_backward_recompute(q, k, v, grad_output, window);
+            self.pass()?;
+            let q = self.prep_in(true, q)?;
+            let k = self.prep_in(true, k)?;
+            let v = self.prep_in(true, v)?;
+            let grad_output = self.prep_in(true, grad_output)?;
+            let (gq, gk, gv) =
+                self.inner
+                    .causal_sdpa_backward_recompute(&q, &k, &v, &grad_output, window)?;
+            return Ok((
+                self.emit_in(true, gq)?,
+                self.emit_in(true, gk)?,
+                self.emit_in(true, gv)?,
+            ));
         }
         let q = self.prep(q)?;
         let k = self.prep(k)?;
@@ -1443,16 +1480,18 @@ impl<B: Backend> BackendModule for Autocast<B> {
         opts: AttentionOpts<'_>,
         bias_grad: bool,
     ) -> Result<AttentionGrad, OjasError> {
-        let q = self.prep(q)?;
-        let k = self.prep(k)?;
-        let v = self.prep(v)?;
-        let grad_output = self.prep(grad_output)?;
-        let bias = opts.bias.map(|b| self.prep(b)).transpose()?;
+        let recompute = output.compute_tag() == COMPUTE_BF16;
+        let on = self.region()? || recompute;
+        let q = self.prep_in(on, q)?;
+        let k = self.prep_in(on, k)?;
+        let v = self.prep_in(on, v)?;
+        let grad_output = self.prep_in(on, grad_output)?;
+        let bias = opts.bias.map(|b| self.prep_in(on, b)).transpose()?;
         let opts = AttentionOpts {
             bias: bias.as_deref(),
             ..opts
         };
-        let grads = if output.compute_tag() == COMPUTE_BF16 {
+        let grads = if recompute {
             // The same operands the forward saw, so the recomputed lse has
             // the saved lse's bits.
             let (output, lse) = self.inner.attention_forward_saving(&q, &k, &v, opts)?;
@@ -1471,10 +1510,10 @@ impl<B: Backend> BackendModule for Autocast<B> {
                 .attention_backward(&q, &k, &v, output, lse, &grad_output, opts, bias_grad)?
         };
         Ok(AttentionGrad {
-            q: self.emit(grads.q)?,
-            k: self.emit(grads.k)?,
-            v: self.emit(grads.v)?,
-            bias: grads.bias.map(|g| self.emit(g)).transpose()?,
+            q: self.emit_in(on, grads.q)?,
+            k: self.emit_in(on, grads.k)?,
+            v: self.emit_in(on, grads.v)?,
+            bias: grads.bias.map(|g| self.emit_in(on, g)).transpose()?,
         })
     }
 
@@ -3498,7 +3537,8 @@ mod tests {
             budget: Budget::new(1 << 10),
         };
         let wrapped = Autocast::new(&inner);
-        let checked = every_call_reaches_except(&wrapped, &inner, &["autocast_region"]);
+        let checked =
+            every_call_reaches_except(&wrapped, &inner, &["autocast_region", "autocast_mode"]);
         assert_eq!(checked, crate::BACKEND_METHODS.len());
     }
 

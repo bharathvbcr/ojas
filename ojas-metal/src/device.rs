@@ -289,6 +289,8 @@ const KERNELS: &[&str] = &[
     "ojas_reduce_partial",
     "ojas_reduce_final",
     "ojas_scale_multi",
+    "ojas_scale_tensor_inplace",
+    "ojas_scale_tensor",
     "ojas_ce_fused",
     "ojas_ce_mean",
     "ojas_rms_fwd",
@@ -2304,6 +2306,11 @@ impl Worker {
             } => self.ce(logits, targets, rows, vocab, ignore, valid, grad),
             Cmd::ClipNorm { grads } => self.clip_norm(&grads),
             Cmd::Scale { op, grads, scale } => self.scale(op, &grads, scale),
+            Cmd::ScaleTensor {
+                grad,
+                scale,
+                in_place,
+            } => self.scale_tensor(grad, scale, in_place),
             Cmd::Accumulate { acc, g, in_place } => self.accumulate(acc, g, in_place),
             Cmd::LinearCe {
                 x,
@@ -6011,6 +6018,37 @@ impl Worker {
             })?;
         }
         Ok(Reply::Done)
+    }
+
+    /// `grad *= scale[0]` on the device, in place when `in_place`, otherwise
+    /// into a freshly allocated buffer.
+    fn scale_tensor(&mut self, grad: Arg, scale: Arg, in_place: bool) -> Res<Reply> {
+        const OP: &str = "scale_grad_tensor";
+        if in_place {
+            self.writable(OP, grad)?;
+        }
+        let (gv, sv) = (self.view(grad)?, self.view(scale)?);
+        let n = u32_of(gv.n)?;
+        let st = self.status(OP)?;
+        if in_place {
+            self.k1("ojas_scale_tensor_inplace", gv.n, |b| {
+                bind(b, &gv, 0);
+                bind(b, &sv, 1);
+                bind_st(b, &st, 2);
+                set_u32(b, n, 3);
+            })?;
+            Ok(Reply::Done)
+        } else {
+            let out = self.fresh(gv.n)?;
+            self.k1("ojas_scale_tensor", gv.n, |b| {
+                bind(b, &gv, 0);
+                bind(b, &sv, 1);
+                bind(b, &out, 2);
+                bind_st(b, &st, 3);
+                set_u32(b, n, 4);
+            })?;
+            Ok(self.keep(vec![out]))
+        }
     }
 
     /// A GEMM operand for rows `row0..row0 + rows` of a `[_, cols]` matrix:

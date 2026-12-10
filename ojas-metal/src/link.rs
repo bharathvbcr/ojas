@@ -1597,6 +1597,13 @@ pub(crate) enum Cmd {
         g: Arg,
         in_place: bool,
     },
+    /// `grad *= scale[0]`, in place when `in_place`, otherwise into a new
+    /// buffer that is returned.
+    ScaleTensor {
+        grad: Arg,
+        scale: Arg,
+        in_place: bool,
+    },
     /// Writes `p`, `m`, `v` only if the whole step is finite.
     AdamW {
         p: Arg,

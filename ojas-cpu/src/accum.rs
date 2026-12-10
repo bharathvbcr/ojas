@@ -1,7 +1,7 @@
 //! `acc += grad` in place, for gradient accumulation across micro-batches
 //! and for a tape's gradient fan-in.
 
-use ojas_core::{accumulate_grad_dims, Budget, OjasError, Tensor};
+use ojas_core::{accumulate_grad_dims, scale_grad_tensor_dims, Budget, OjasError, Tensor};
 
 use crate::pool::{scoped, Exec};
 use crate::validate::{f32_layouts, fill_outs_chunked_trusted, nonfinite};
@@ -182,4 +182,18 @@ pub(crate) fn scale_grad(
         }
         Err(err) => Err(err),
     }
+}
+
+/// [`ojas_core::BackendFloat::scale_grad_tensor`] on the CPU: `grad *= scale[0]`.
+pub(crate) fn scale_grad_tensor(
+    op: &'static str,
+    budget: &Budget,
+    exec: Exec<'_>,
+    grad: &mut Tensor,
+    scale: &Tensor,
+) -> Result<(), OjasError> {
+    scale_grad_tensor_dims(grad, scale)?;
+    f32_layouts(op, exec, &[&*grad, scale])?;
+    let s = scale.f32_slice()?[0];
+    scale_grad(op, budget, exec, grad, s)
 }

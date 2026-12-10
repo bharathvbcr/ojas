@@ -891,6 +891,10 @@ impl BackendFloat for CpuBackend {
         crate::accum::scale_grad("scale_grad", &self.budget, self.exec(), grad, scale)
     }
 
+    fn scale_grad_tensor(&self, grad: &mut Tensor, scale: &Tensor) -> Result<(), OjasError> {
+        crate::accum::scale_grad_tensor("scale_grad_tensor", &self.budget, self.exec(), grad, scale)
+    }
+
     fn gelu_tanh_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "gelu_tanh_forward";
         gelu_tanh_forward_dims(input)?;

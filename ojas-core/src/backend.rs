@@ -1188,6 +1188,17 @@ pub trait BackendCore {
             }),
         }
     }
+
+    /// The active autocast mode on the calling thread.
+    ///
+    /// Returns [`AutocastMode::Off`] on every backend that is not
+    /// [`crate::Autocast`]. On [`crate::Autocast`], returns the innermost
+    /// active region mode on the calling thread, or [`AutocastMode::Off`] when
+    /// no region is active, and fails closed with [`OjasError::Poisoned`] if
+    /// the wrapper is poisoned.
+    fn autocast_mode(&self) -> Result<AutocastMode, OjasError> {
+        Ok(AutocastMode::Off)
+    }
 }
 /// Activations, elementwise ops, reductions, and gradient utilities.
 ///
@@ -1662,6 +1673,27 @@ pub trait BackendFloat: BackendModule {
         }
         let scalar = place_host(self, Tensor::from_f32(&[scale], &[1], self.budget())?)?;
         let full = broadcast_scalar(self, &scalar, grad.shape())?;
+        *grad = self.mul_forward(grad, &full)?;
+        Ok(())
+    }
+
+    /// `grad *= scale[0]`, where `scale` is a 1-element `F32` tensor resident
+    /// on this backend: the loss-gradient scaling a tape applies to a non-root
+    /// loss without reading `scale` back to the host.
+    ///
+    /// Validated with [`crate::scale_grad_tensor_dims`] first. Each value is
+    /// one `f32` rounding of `grad[i] * scale[0]`. A non-finite `scale`,
+    /// input, or product is [`OjasError::NonFinite`], reported as
+    /// [`crate::BackendCore::sync`] describes. Like [`Self::scale_grad`], a
+    /// uniquely owned `grad` is written in place and a shared `grad` is
+    /// replaced with a new tensor so other handles keep the old values.
+    fn scale_grad_tensor(&self, grad: &mut Tensor, scale: &Tensor) -> Result<(), OjasError> {
+        crate::scale_grad_tensor_dims(grad, scale)?;
+        let full = if grad.shape().is_empty() {
+            scale.reshape(&[])?
+        } else {
+            broadcast_scalar(self, scale, grad.shape())?
+        };
         *grad = self.mul_forward(grad, &full)?;
         Ok(())
     }
@@ -3065,6 +3097,7 @@ macro_rules! with_backend_methods {
             op fn sync(&self) -> Result<(), $crate::OjasError>;
             op fn accumulate_grad(&self, acc: &mut $crate::Tensor, grad: &$crate::Tensor) -> Result<(), $crate::OjasError>;
             op fn scale_grad(&self, grad: &mut $crate::Tensor, scale: f32) -> Result<(), $crate::OjasError>;
+            op fn scale_grad_tensor(&self, grad: &mut $crate::Tensor, scale: &$crate::Tensor) -> Result<(), $crate::OjasError>;
             op fn linear_cross_entropy_mean(&self, input: &$crate::Tensor, weight: &$crate::Tensor, targets: &$crate::Tensor, ignore_index: Option<u32>, chunk: $crate::CeChunk, grads: $crate::CeGrads) -> Result<$crate::LinearCe, $crate::OjasError>;
             op fn cached_attention_forward(&self, q: &$crate::Tensor, k_cache: &$crate::Tensor, v_cache: &$crate::Tensor, kv_len: usize, window: Option<usize>) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn kv_cache_write(&self, cache: &mut $crate::Tensor, src: &$crate::Tensor, at: usize) -> Result<(), $crate::OjasError>;
@@ -3076,6 +3109,7 @@ macro_rules! with_backend_methods {
             op fn to_bf16(&self, tensor: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn to_f32(&self, tensor: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn autocast_region(&self, mode: $crate::AutocastMode) -> Result<$crate::AutocastGuard, $crate::OjasError>;
+            op fn autocast_mode(&self) -> Result<$crate::AutocastMode, $crate::OjasError>;
         }
     };
 }
@@ -3129,6 +3163,7 @@ macro_rules! emit_in_group {
     (core, sync, $($then:tt)*) => { $($then)* };
     (core, bf16_operands, $($then:tt)*) => { $($then)* };
     (core, autocast_region, $($then:tt)*) => { $($then)* };
+    (core, autocast_mode, $($then:tt)*) => { $($then)* };
     (core, to_bf16, $($then:tt)*) => { $($then)* };
     (core, to_f32, $($then:tt)*) => { $($then)* };
     (core, cast_bf16, $($then:tt)*) => { $($then)* };
@@ -3172,6 +3207,7 @@ macro_rules! emit_in_group {
     (float, clip_grad_norm, $($then:tt)*) => { $($then)* };
     (float, accumulate_grad, $($then:tt)*) => { $($then)* };
     (float, scale_grad, $($then:tt)*) => { $($then)* };
+    (float, scale_grad_tensor, $($then:tt)*) => { $($then)* };
     (int, argmax_rows, $($then:tt)*) => { $($then)* };
     (int, topk_rows, $($then:tt)*) => { $($then)* };
     (module, embedding_forward, $($then:tt)*) => { $($then)* };
@@ -4269,6 +4305,7 @@ pub(crate) mod tests {
             op(backend.sync()),
             op(backend.accumulate_grad(&mut m, &t)),
             op(backend.scale_grad(&mut m, 0.5)),
+            op(backend.scale_grad_tensor(&mut m, &t)),
             op(backend.linear_cross_entropy_mean(&t, &t, &t, None, chunk, CeGrads::BOTH)),
             op(backend.cached_attention_forward(&t, &t, &t, 1, None)),
             op(backend.kv_cache_write(&mut m, &t, 0)),
@@ -4279,6 +4316,7 @@ pub(crate) mod tests {
             op(backend.to_bf16(&t)),
             op(backend.to_f32(&t)),
             op(backend.autocast_region(AutocastMode::Off).map(drop)),
+            op(backend.autocast_mode().map(drop)),
         ];
         let expected = [
             "upload",
@@ -4387,6 +4425,7 @@ pub(crate) mod tests {
             "sync",
             "accumulate_grad",
             "scale_grad",
+            "scale_grad_tensor",
             "linear_cross_entropy_mean",
             "cached_attention_forward",
             "kv_cache_write",
@@ -4397,6 +4436,7 @@ pub(crate) mod tests {
             "to_bf16",
             "to_f32",
             "autocast_region",
+            "autocast_mode",
         ];
         // The harness calls every method in the generated list: a method
         // added to the trait and the list but not called here fails.
@@ -4449,6 +4489,7 @@ pub(crate) mod tests {
                     "sync",
                     "bf16_operands",
                     "autocast_region",
+                    "autocast_mode",
                     "to_bf16",
                     "to_f32",
                     "cast_bf16",
@@ -4497,6 +4538,7 @@ pub(crate) mod tests {
                     "clip_grad_norm",
                     "accumulate_grad",
                     "scale_grad",
+                    "scale_grad_tensor",
                 ],
             ),
             ("BackendInt", &["argmax_rows", "topk_rows"]),

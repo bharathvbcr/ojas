@@ -66,6 +66,7 @@ const ADD_FORWARD: &str = "residual_add_forward";
 const ADD_BACKWARD: &str = "residual_add_backward";
 const ACCUMULATE_GRAD: &str = "accumulate_grad";
 const SCALE_GRAD: &str = "scale_grad";
+const SCALE_GRAD_TENSOR: &str = "scale_grad_tensor";
 const PERMUTE: &str = "permute";
 const LAYER_NORM_FORWARD: &str = "layer_norm_forward";
 const LAYER_NORM_BACKWARD: &str = "layer_norm_backward";
@@ -1455,6 +1456,20 @@ pub fn accumulate_grad_dims(acc: &Tensor, grad: &Tensor) -> Result<usize, OjasEr
 /// element count.
 pub fn scale_grad_dims(grad: &Tensor) -> Result<usize, OjasError> {
     f32_operand(SCALE_GRAD, grad)
+}
+
+/// [`crate::BackendFloat::scale_grad_tensor`]: an `F32` `grad` of any rank and
+/// a 1-element `F32` `scale` of any rank. Returns `grad`'s element count.
+pub fn scale_grad_tensor_dims(grad: &Tensor, scale: &Tensor) -> Result<usize, OjasError> {
+    let n = f32_operand(SCALE_GRAD_TENSOR, grad)?;
+    let s = f32_operand(SCALE_GRAD_TENSOR, scale)?;
+    if s != 1 {
+        return Err(refuse(
+            SCALE_GRAD_TENSOR,
+            format!("scale must have 1 element, got shape {:?}", scale.shape()),
+        ));
+    }
+    Ok(n)
 }
 
 /// [`crate::BackendModule::layer_norm_forward`]: `input` `[..., dim]` of rank 1 or

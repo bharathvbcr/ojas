@@ -35,6 +35,7 @@ const OUTSIDE_THE_SAM_SET: &[&str] = &[
     "accumulate_grad",
     "adamw_step",
     "argmax_rows",
+    "autocast_mode",
     "autocast_region",
     "bf16_operands",
     "budget",
@@ -298,6 +299,7 @@ fn arguments(op: &str) -> Vec<Tensor> {
         "slice" => vec![tensor(&[2, 6], 35, 2.0)],
         "slice_backward" => vec![tensor(&[2, 2], 35, 2.0)],
         "relu_backward" => vec![tensor(&[3, 8], 16, 2.0), tensor(&[3, 8], 41, 1.0)],
+        "scale_grad_tensor" => vec![tensor(&[3, 8], 54, 2.0), tensor(&[1], 55, 1.5)],
         // The forward's output (inside `[-1, 1]`) and the incoming gradient.
         "tanh_backward" => vec![tensor(&[3, 8], 16, 1.0), tensor(&[3, 8], 41, 1.0)],
         // The gradient of a reduction of a `[3, 8]` input over axis 1.
@@ -447,6 +449,10 @@ fn try_call<B: Backend>(op: &str, backend: &B, a: &[Tensor]) -> Result<Vec<Tenso
         "slice" => one(backend.slice(&a[0], 1, 1, 3)),
         "slice_backward" => one(backend.slice_backward(&a[0], &[2, 6], 1, 1)),
         "relu_backward" => one(backend.relu_backward(&a[0], &a[1])),
+        "scale_grad_tensor" => {
+            let mut g = a[0].clone();
+            backend.scale_grad_tensor(&mut g, &a[1]).map(|()| vec![g])
+        }
         "fill" => one(backend.fill(&[2, 3], DType::F32, f32::from_bits(0x3f80_0001))),
         "attention_forward" => {
             one(backend.attention_forward(&a[0], &a[1], &a[2], opts(Some(&a[3]))))

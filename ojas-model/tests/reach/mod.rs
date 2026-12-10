@@ -304,6 +304,7 @@ pub fn call<B: Backend + ?Sized>(b: &B, name: &str) -> Option<Result<(), OjasErr
         "sync" => b.sync().map(|_| ()),
         "accumulate_grad" => b.accumulate_grad(&mut m, &t).map(|_| ()),
         "scale_grad" => b.scale_grad(&mut m, 1.0).map(|_| ()),
+        "scale_grad_tensor" => b.scale_grad_tensor(&mut m, &t).map(|_| ()),
         "linear_cross_entropy_mean" => b
             .linear_cross_entropy_mean(
                 &t,
@@ -325,6 +326,7 @@ pub fn call<B: Backend + ?Sized>(b: &B, name: &str) -> Option<Result<(), OjasErr
         "to_bf16" => b.to_bf16(&t).map(|_| ()),
         "to_f32" => b.to_f32(&t).map(|_| ()),
         "autocast_region" => b.autocast_region(AutocastMode::Bf16).map(|_| ()),
+        "autocast_mode" => b.autocast_mode().map(|_| ()),
         _ => return None,
     })
 }

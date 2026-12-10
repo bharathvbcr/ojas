@@ -116,6 +116,26 @@ fn scale(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec
     put0(i, x0[i] * pf(1u));
 }
 
+// y0 *= x0[0], in place (scale_grad_tensor).
+@compute @workgroup_size(256, 1, 1)
+fn scale_tensor_inplace(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = lane_index(wg, nwg, lid);
+    if (i >= pw(0u)) { return; }
+    let s = x0[0];
+    report(s);
+    put0(i, y0[i] * s);
+}
+
+// y0 = x0 * x1[0] (scale_grad_tensor, out of place).
+@compute @workgroup_size(256, 1, 1)
+fn scale_tensor(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = lane_index(wg, nwg, lid);
+    if (i >= pw(0u)) { return; }
+    let s = x1[0];
+    report(s);
+    put0(i, x0[i] * s);
+}
+
 // x0 = value, x1 = value0, x2 = [lambda].
 @compute @workgroup_size(256, 1, 1)
 fn vr_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {

@@ -10,9 +10,9 @@
 //! checkpointing).
 
 use ojas_core::{
-    checked_product, inverse_permutation, permute_output_shape, AffineGrad, AttentionOpts, Backend,
-    BackendId, CeChunk, CeGrads, Conv2dParams, ConvGrad, ConvTranspose2dParams, GdnInputs,
-    OjasError, PlacedAffine, RunningStats, Tensor,
+    checked_product, inverse_permutation, permute_output_shape, AffineGrad, AttentionOpts,
+    AutocastGuard, AutocastMode, Backend, BackendId, CeChunk, CeGrads, Conv2dParams, ConvGrad,
+    ConvTranspose2dParams, GdnInputs, OjasError, PlacedAffine, RunningStats, Tensor,
 };
 use ojas_cpu::CpuBackend;
 
@@ -671,12 +671,36 @@ impl Rec {
     }
 }
 
+/// A run of consecutive ops recorded under the same [`AutocastMode`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ModeSpan {
+    mode: AutocastMode,
+    len: usize,
+}
+
+/// Compress a slice of per-op modes into run-length spans.
+fn compress_mode_spans(modes: impl IntoIterator<Item = AutocastMode>) -> Vec<ModeSpan> {
+    let mut spans: Vec<ModeSpan> = Vec::new();
+    for mode in modes {
+        if let Some(last) = spans.last_mut() {
+            if last.mode == mode {
+                last.len += 1;
+                continue;
+            }
+        }
+        spans.push(ModeSpan { mode, len: 1 });
+    }
+    spans
+}
+
 /// A checkpointed segment: its records as they were made from node `start`
 /// on, which of those nodes are its outputs, and the output gradients the
 /// backward walk gathers until part 0 replays it.
 struct Segment {
     start: usize,
     ops: Vec<Rec>,
+    /// Compact run-length spans of the forward [`AutocastMode`] for `ops`.
+    mode_spans: Vec<ModeSpan>,
     /// Offsets of the outputs from `start`.
     outputs: Vec<usize>,
     /// One slot per output.
@@ -692,6 +716,8 @@ pub struct Tape<B: Backend = CpuBackend> {
     values: Vec<Tensor>,
     grads: Vec<Option<Tensor>>,
     ops: Vec<Rec>,
+    /// Active [`AutocastMode`] recorded for each node (1 byte per op).
+    modes: Vec<AutocastMode>,
     segments: Vec<Segment>,
     /// Set while [`Tape::checkpoint`] records a segment, where a nested
     /// checkpoint is refused.
@@ -705,6 +731,7 @@ impl<B: Backend> Tape<B> {
             values: Vec::new(),
             grads: Vec::new(),
             ops: Vec::new(),
+            modes: Vec::new(),
             segments: Vec::new(),
             in_segment: false,
         }
@@ -720,17 +747,19 @@ impl<B: Backend> Tape<B> {
         self.values.clear();
         self.grads.clear();
         self.ops.clear();
+        self.modes.clear();
         self.segments.clear();
         self.values.shrink_to_fit();
         self.grads.shrink_to_fit();
         self.ops.shrink_to_fit();
+        self.modes.shrink_to_fit();
         self.segments.shrink_to_fit();
     }
 
     /// Record a leaf. A host tensor on a device backend is uploaded first.
     pub fn leaf(&mut self, value: Tensor) -> Result<Var, OjasError> {
         let value = self.place(value)?;
-        Ok(self.push(value, Rec::Leaf))
+        self.push(value, Rec::Leaf)
     }
 
     /// Record a leaf that takes no gradient: a frozen parameter.
@@ -752,7 +781,7 @@ impl<B: Backend> Tape<B> {
     /// leaf it is refused inside a [`Tape::checkpoint`] body.
     pub fn frozen_leaf(&mut self, value: Tensor) -> Result<Var, OjasError> {
         let value = self.place(value)?;
-        Ok(self.push(value, Rec::Frozen))
+        self.push(value, Rec::Frozen)
     }
 
     /// Whether node `index` is a frozen leaf or a reshape or permute view
@@ -1229,7 +1258,7 @@ impl<B: Backend> Tape<B> {
             Rec::BatchNorm2d { updated, .. } => updated.take(),
             _ => None,
         };
-        Ok((self.push(value, rec), updated))
+        Ok((self.push(value, rec)?, updated))
     }
 
     /// LayerNorm ([`ojas_core::BackendModule::layer_norm_forward`]) of `x` `[..., dim]` over
@@ -1621,19 +1650,20 @@ impl<B: Backend> Tape<B> {
         };
         let kept: Vec<Tensor> = outputs.iter().map(|&o| self.values[o].clone()).collect();
         let ops = self.ops.drain(start..).map(Rec::stripped).collect();
+        let mode_spans = compress_mode_spans(self.modes.drain(start..));
         self.truncate(start);
         let seg = self.segments.len();
         self.segments.push(Segment {
             start,
             ops,
+            mode_spans,
             outputs: outputs.iter().map(|&o| o - start).collect(),
             pending: vec![None; kept.len()],
         });
-        Ok(kept
-            .into_iter()
+        kept.into_iter()
             .enumerate()
             .map(|(part, value)| self.push(value, Rec::Checkpoint { seg, part }))
-            .collect())
+            .collect()
     }
 
     /// `outs` as indices, checked: at least one, each recorded at or after
@@ -1678,7 +1708,7 @@ impl<B: Backend> Tape<B> {
     /// completed record. Nothing is pushed on an error.
     fn record(&mut self, rec: Rec) -> Result<Var, OjasError> {
         let (value, rec) = self.run_op(rec)?;
-        Ok(self.push(value, rec))
+        self.push(value, rec)
     }
 
     /// The forward of one record, whose inputs are already on the tape:
@@ -2144,6 +2174,9 @@ impl<B: Backend> Tape<B> {
         top: usize,
         root: Option<(usize, f32)>,
     ) -> Result<(), OjasError> {
+        let outer_mode = self.backend.autocast_mode()?;
+        let mut active_mode = outer_mode;
+        let mut guard: Option<AutocastGuard> = None;
         for index in (bottom..=top).rev() {
             let grad = self.grads[index].take();
             if let Rec::Checkpoint { seg, part } = self.ops[index] {
@@ -2151,6 +2184,8 @@ impl<B: Backend> Tape<B> {
                 // of the segment's outputs, so this gradient is final.
                 self.segments[seg].pending[part] = grad;
                 if part == 0 {
+                    drop(guard.take());
+                    active_mode = outer_mode;
                     self.replay(seg)?;
                 }
                 continue;
@@ -2163,11 +2198,22 @@ impl<B: Backend> Tape<B> {
             // gradient has been pushed into its inputs, so it is dropped.
             let retain = matches!(op, Rec::Leaf);
             let seed = root.and_then(|(at, seed)| (at == index).then_some(seed));
+            if !matches!(op, Rec::Leaf | Rec::Frozen) {
+                let op_mode = self.modes[index];
+                if op_mode != active_mode {
+                    drop(guard.take());
+                    if op_mode != outer_mode {
+                        guard = Some(self.backend.autocast_region(op_mode)?);
+                    }
+                    active_mode = op_mode;
+                }
+            }
             self.backward_one(op, &grad, seed)?;
             if retain {
                 self.grads[index] = Some(grad);
             }
         }
+        drop(guard);
         Ok(())
     }
 
@@ -2208,10 +2254,26 @@ impl<B: Backend> Tape<B> {
         }
         let base = self.values.len();
         let start = self.segments[seg].start;
-        for i in 0..self.segments[seg].ops.len() {
-            let rec = self.segments[seg].ops[i].clone().moved(start, base);
-            self.record(rec)?;
+        let spans = self.segments[seg].mode_spans.clone();
+        let outer_mode = self.backend.autocast_mode()?;
+        let mut active_mode = outer_mode;
+        let mut guard: Option<AutocastGuard> = None;
+        let mut offset = 0usize;
+        for span in spans {
+            if span.mode != active_mode {
+                drop(guard.take());
+                if span.mode != outer_mode {
+                    guard = Some(self.backend.autocast_region(span.mode)?);
+                }
+                active_mode = span.mode;
+            }
+            for i in offset..offset + span.len {
+                let rec = self.segments[seg].ops[i].clone().moved(start, base);
+                self.record(rec)?;
+            }
+            offset += span.len;
         }
+        drop(guard);
         for (k, grad) in pending.into_iter().enumerate() {
             let out = base + self.segments[seg].outputs[k];
             self.grads[out] = grad;
@@ -2227,6 +2289,7 @@ impl<B: Backend> Tape<B> {
         self.values.truncate(len);
         self.grads.truncate(len);
         self.ops.truncate(len);
+        self.modes.truncate(len);
     }
 
     /// The record at `index`, for one backward step. A fused cross-entropy's
@@ -2804,38 +2867,37 @@ impl<B: Backend> Tape<B> {
     ///
     /// A loss at the root knows its seed on the host (`seed`): 1 returns
     /// `raw` as is, and any other seed (a trainer's `1 / K`) is
-    /// [`ojas_core::BackendFloat::scale_grad`], which the CPU does in place with no copy
-    /// (before 2026-10-07 the CPU path copied `raw` out to a `Vec`, scaled
-    /// it and built a new tensor, for a fused loss including the
-    /// vocab-by-d_model weight gradient). A loss below the root scales by
-    /// `grad`: read on the CPU, and on a device broadcast there and
-    /// multiplied ([`ojas_core::broadcast_scalar`]), so nothing is read back.
+    /// [`ojas_core::BackendFloat::scale_grad`]. A loss below the root scales
+    /// by the 1-element `grad` tensor directly on the backend via
+    /// [`ojas_core::BackendFloat::scale_grad_tensor`], with zero host
+    /// readbacks and no broadcast GEMM scratch.
     fn scale_loss_grad(
         &self,
         mut raw: Tensor,
         grad: &Tensor,
         seed: Option<f32>,
     ) -> Result<Tensor, OjasError> {
-        let seed = match seed {
-            Some(seed) => seed,
-            None if self.backend.id() == BackendId::Cpu => scalar_seed(grad)?,
-            None => {
-                let full = ojas_core::broadcast_scalar(&self.backend, grad, raw.shape())?;
-                return self.backend.mul_forward(&raw, &full);
+        match seed {
+            Some(seed) => {
+                if seed != 1.0 {
+                    self.backend.scale_grad(&mut raw, seed)?;
+                }
             }
-        };
-        if seed != 1.0 {
-            self.backend.scale_grad(&mut raw, seed)?;
+            None => {
+                self.backend.scale_grad_tensor(&mut raw, grad)?;
+            }
         }
         Ok(raw)
     }
 
-    fn push(&mut self, value: Tensor, op: Rec) -> Var {
+    fn push(&mut self, value: Tensor, op: Rec) -> Result<Var, OjasError> {
+        let mode = self.backend.autocast_mode()?;
         let id = self.values.len();
         self.values.push(value);
         self.grads.push(None);
         self.ops.push(op);
-        Var(id)
+        self.modes.push(mode);
+        Ok(Var(id))
     }
 
     /// An input, weight and bias gradient into their nodes.
@@ -2953,15 +3015,4 @@ fn require_scalar(grad: &Tensor) -> Result<(), OjasError> {
             detail: "cross-entropy seed must be a scalar".to_string(),
         })
     }
-}
-
-fn scalar_seed(grad: &Tensor) -> Result<f32, OjasError> {
-    let data = grad.to_f32_vec()?;
-    if data.len() != 1 {
-        return Err(OjasError::Shape {
-            op: "Tape::backward",
-            detail: "cross-entropy seed must be a scalar".to_string(),
-        });
-    }
-    Ok(data[0])
 }

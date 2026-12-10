@@ -105,8 +105,8 @@ use ojas_core::{
     refuse_bf16_table, require_ns5, residual_add_backward_dims, residual_add_forward_dims,
     rms_norm_backward_dims, rms_norm_forward_dims, rms_qk_norm_backward_dims,
     rms_qk_norm_forward_dims, rope_half_split_backward_dims, rope_half_split_forward_dims,
-    rope_partial_backward_dims, rope_partial_forward_dims, scale_grad_dims, sdpa_scale,
-    sigmoid_backward_dims, sigmoid_forward_dims, silu_backward_dims, silu_forward_dims,
+    rope_partial_backward_dims, rope_partial_forward_dims, scale_grad_dims, scale_grad_tensor_dims,
+    sdpa_scale, sigmoid_backward_dims, sigmoid_forward_dims, silu_backward_dims, silu_forward_dims,
     topk_rows_dims, value_residual_blend_backward_dims, value_residual_blend_forward_dims,
     AdamWConfig, AdamWScalars, BackendCore, BackendFloat, BackendId, BackendInt, BackendModule,
     Budget, CeChunk, CeGrads, DType, GatedRmsGrad, GdnDecayGrad, LinearCe, MuonNs5Config,
@@ -135,7 +135,7 @@ pub const WGPU_TOPK_MAX_K: usize = 1024;
 /// One fault bit per op, by index. The fault words hold a 64-bit mask
 /// ([`FAULT_OPS`]); `OP_NAMES` may grow to that many, and the build refuses
 /// more.
-const OP_NAMES: [&str; 50] = [
+const OP_NAMES: [&str; 51] = [
     "embedding_forward",
     "embedding_backward",
     "linear_forward",
@@ -186,6 +186,7 @@ const OP_NAMES: [&str; 50] = [
     "rope_partial_backward",
     "chunked_gdn_forward",
     "chunked_gdn_backward",
+    "scale_grad_tensor",
 ];
 
 const _: () = assert!(
@@ -256,6 +257,7 @@ const ROPEP_F: Op = Op(46);
 const ROPEP_B: Op = Op(47);
 const GDN_F: Op = Op(48);
 const GDN_B: Op = Op(49);
+const SCALE_TENSOR: Op = Op(50);
 
 const fn k(module: WgslModule, entry: &'static str, slots: &'static [Slot]) -> Kernel {
     Kernel {
@@ -320,6 +322,8 @@ const ADD_FWD: Kernel = k(Pointwise, "add_fwd", &[R(2), R(3), W(6)]);
 const ADD_BWD: Kernel = k(Pointwise, "add_bwd", &[R(2), R(3), R(4), W(6), W(7)]);
 const ADD_INPLACE: Kernel = k(Pointwise, "add_inplace", &[R(2), W(6)]);
 const SCALE_K: Kernel = k(Pointwise, "scale", &[R(2), W(6)]);
+const SCALE_TENSOR_INPLACE: Kernel = k(Pointwise, "scale_tensor_inplace", &[R(2), W(6)]);
+const SCALE_TENSOR_K: Kernel = k(Pointwise, "scale_tensor", &[R(2), R(3), W(6)]);
 const CHECK_FINITE: Kernel = k(Pointwise, "check_finite", &[R(2)]);
 const VR_FWD: Kernel = k(Pointwise, "vr_fwd", &[R(2), R(3), R(4), W(6)]);
 const VR_BWD: Kernel = k(Pointwise, "vr_bwd", &[R(2), R(4), W(6), W(7)]);
@@ -2346,6 +2350,34 @@ impl BackendFloat for WgpuBackend {
         };
         *grad = out.pop().ok_or_else(|| shape(op, "no output"))?;
         Ok(())
+    }
+
+    /// `grad *= scale[0]` in place when `grad` solely owns its buffer from byte
+    /// 0; otherwise replaces `grad` with a new buffer so other handles keep the
+    /// old values. A non-finite `scale`, `grad`, or product surfaces as
+    /// `NonFinite` naming `scale_grad_tensor` at the next sync point.
+    fn scale_grad_tensor(&self, grad: &mut Tensor, scale: &Tensor) -> Result<(), OjasError> {
+        let op = SCALE_TENSOR;
+        let n = scale_grad_tensor_dims(grad, scale)?;
+        self.placed(op, grad)?;
+        let sv = self.placed(op, scale)?;
+        let grid = self.lanes(n)?;
+        match exclusive(op, grad) {
+            Ok(gb) => {
+                let mut job = self.job(op);
+                let sb = bind(op, &mut job, &sv)?;
+                job.dispatch(&SCALE_TENSOR_INPLACE, &[u(op, n)?], &[&sb, &gb], grid)?;
+                job.commit()
+            }
+            // Shared, or a view that does not start at byte 0.
+            Err(OjasError::Shape { .. }) => {
+                let gv = self.placed(op, grad)?;
+                let mut out = self.pointwise(op, &SCALE_TENSOR_K, &[&gv, &sv], 1, &[])?;
+                *grad = out.pop().ok_or_else(|| shape(op, "no output"))?;
+                Ok(())
+            }
+            Err(other) => Err(other),
+        }
     }
 
     /// `acc += grad` in `acc`'s own buffer when `acc` solely owns it from

@@ -1321,6 +1321,43 @@ kernel void ojas_scale_multi(
     if (bad) atomic_store_explicit(&st[ST_OUT], 1u, memory_order_relaxed);
 }
 
+/// `g[i] *= scale[0]` in place; a non-finite scale, input, or product sets st[ST_OUT].
+kernel void ojas_scale_tensor_inplace(
+    device float *g [[buffer(0)]],
+    device const float *scale [[buffer(1)]],
+    device atomic_uint *st [[buffer(2)]],
+    constant uint &n [[buffer(3)]],
+    uint i [[thread_position_in_grid]])
+{
+    if (i >= n) return;
+    const float s = scale[0];
+    const float x = g[i];
+    const float r = x * s;
+    if (!(isfinite(s) && isfinite(x) && isfinite(r))) {
+        atomic_store_explicit(&st[ST_OUT], 1u, memory_order_relaxed);
+    }
+    g[i] = r;
+}
+
+/// `dst[i] = src[i] * scale[0]` out of place; a non-finite scale, input, or product sets st[ST_OUT].
+kernel void ojas_scale_tensor(
+    device const float *src [[buffer(0)]],
+    device const float *scale [[buffer(1)]],
+    device float *dst [[buffer(2)]],
+    device atomic_uint *st [[buffer(3)]],
+    constant uint &n [[buffer(4)]],
+    uint i [[thread_position_in_grid]])
+{
+    if (i >= n) return;
+    const float s = scale[0];
+    const float x = src[i];
+    const float r = x * s;
+    if (!(isfinite(s) && isfinite(x) && isfinite(r))) {
+        atomic_store_explicit(&st[ST_OUT], 1u, memory_order_relaxed);
+    }
+    dst[i] = r;
+}
+
 // -------------------------------------------------------- cross-entropy ---
 
 #define CE_TG 256u
