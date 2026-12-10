@@ -55,3 +55,11 @@ pub use trainer::{
     MomentsRef, NonFinitePolicy, StepReport, TrainConfig, TrainState, Trainer, DEFAULT_CE_CHUNK,
     NANOLAB_ADAM_LR, NANOLAB_GRAD_CLIP, NANOLAB_MATRIX_LR,
 };
+
+/// Curated user-facing model, graph, and trainer types for `ojas-model`.
+pub mod prelude {
+    pub use crate::{
+        init_params, load_model, load_params, load_spec, ActivationCheckpoint, Eval, Graph,
+        ModelParams, ModelSpec, NonFinitePolicy, StepReport, TrainConfig, TrainState, Trainer,
+    };
+}

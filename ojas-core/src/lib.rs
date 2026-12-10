@@ -133,3 +133,11 @@ pub use spatial::{
 pub use tensor::{
     f32_all_finite, DeviceBuffer, HostElement, Tensor, LE_READ_CHUNK_BYTES, READBACK_CHUNK_BYTES,
 };
+
+/// Curated user-facing traits and types for `ojas-core`.
+pub mod prelude {
+    pub use crate::{
+        AdamWConfig, Autocast, AutocastMode, Backend, BackendCore, BackendFloat, BackendInt,
+        BackendModule, Budget, DType, MuonNs5Config, Numerics, OjasError, Tensor,
+    };
+}
