@@ -7,6 +7,7 @@
 
 #![cfg(target_os = "macos")]
 
+#[path = "../../ojas-model/tests/qwen35_common/mod.rs"]
 mod qwen35_common;
 
 use ojas_core::{Budget, DType, Tensor};

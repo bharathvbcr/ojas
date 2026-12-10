@@ -3,24 +3,27 @@ resolver = "2"
 members = [
     "ojas-core",
     "ojas-cpu",
+    "ojas-simd",
     "ojas-autograd",
     "ojas-oracle",
     "ojas-data",
     "ojas-io",
     "ojas-infer",
-    "ojas-metal",
     "ojas-device",
     "ojas-kernels",
     "ojas-wgpu",
     "ojas-hip",
-    "ojas-capi",
-    "ojas-gusset-engine",
-    "ojas-simd",
-    "ojas-qwen35",
     "ojas-model",
     "ojas-train",
-    "ojas-cluster",
     "ojas-test-support",
+]
+exclude = [
+    "ojas-metal",
+    "ojas-qwen35",
+    "ojas-cluster",
+    "ojas-capi",
+    "ojas-gusset-engine",
+    "siblings",
 ]
 
 [workspace.package]

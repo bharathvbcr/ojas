@@ -24,7 +24,7 @@ printf '[workspace.package]\nrust-version = "1.97"\n' >"$ROOT/Cargo.toml"
 for s in ci_local.sh gotip.sh simd_bench.sh; do cp "$SRC/$s" "$ROOT/scripts/$s"; done
 # Every other script ci_local calls: log its name and succeed.
 for s in check_siblings.sh check_tracked_targets_test.sh check_tracked_targets_adversarial_test.sh \
-  check_ignore_reasons_test.sh check_siblings_test.sh parity_check_test.sh gotip_simd_test.sh \
+  check_ignore_reasons_test.sh check_siblings_test.sh bootstrap_siblings_test.sh parity_check_test.sh gotip_simd_test.sh \
   ci_local_test.sh fmt_check.sh check_tracked_targets.sh check_ignore_reasons.sh \
   check_skips_test.sh check_skips.sh; do
   printf '#!/usr/bin/env bash\necho "script %s $*" >>"$STUB_LOG"\n[ "${STUB_RC3_SCRIPT:-}" = "%s" ] && exit 3\nexit 0\n' "$s" "$s" >"$ROOT/scripts/$s"
@@ -147,9 +147,9 @@ run "$HEAVY" MAC_HEAVY_LABEL=x -- "${BASE[@]}" gotip
 [[ "$rc" -eq 0 ]] && [[ "$(cnt mac_heavy)" -eq 0 ]]; check "2 MAC_HEAVY_LABEL set: wrapper not invoked, rc 0" $?
 has "already under mac_heavy (x)"; check "2 MAC_HEAVY_LABEL set: says so" $?
 
-# 3. No wrapper anywhere: fail closed before any cargo.
+# 3. No wrapper anywhere on macOS: runs unlocked with an explicit notice (does not exit 1).
 run -- "${BASE[@]}" gotip
-[[ "$rc" -eq 1 ]] && has "OJAS_MAC_HEAVY" && log_lacks "cargo"; check "3 no wrapper: rc 1, names OJAS_MAC_HEAVY, no cargo (got $rc)" $?
+[[ "$rc" -eq 0 ]] && has "lock: UNLOCKED" && has "OJAS_MAC_HEAVY" && log_has "cargo clippy"; check "3 no wrapper on macOS: rc 0, explicit UNLOCKED notice, gates ran (got $rc)" $?
 run OJAS_MAC_HEAVY="$tmp/nonexistent" -- "${BASE[@]}" gotip
 [[ "$rc" -eq 64 ]] && log_lacks "cargo"; check "3b OJAS_MAC_HEAVY not a file: rc 64 (got $rc)" $?
 
@@ -308,6 +308,30 @@ for sig in TERM INT; do
   [[ "$rc" -eq "$want" ]] && lacks "ci:local" && log_lacks "cargo deny"; check "15 SIG$sig mid-gate: exit $want, no verdict, no later gate (got $rc)" $?
 done
 set +m
+
+# 22. --core-only skips sibling workspace, Go FFI, gotip, and ojas-metal gates, and runs check_siblings.sh --core.
+rm -f "$BIN"/*
+for t in "${BASE[@]}"; do ln -s "$STUBS/$t" "$BIN/$t"; done
+: >"$LOG"
+env -u MAC_HEAVY_LABEL -u OJAS_CI_LOCAL_ALLOW_NOT_RUN -u OJAS_MAC_HEAVY -u OJAS_CI_LOCAL_SENTINEL -u OJAS_HEAVY_LOCK \
+  PATH="$BIN:/usr/bin:/bin" HOME="$tmp/home" TMPDIR="$tmp/tmpdir" STUB_LOG="$LOG" STUB_UNAME=Linux \
+  "$ROOT/scripts/ci_local.sh" --core-only >"$tmp/run.out" 2>&1 &
+bounded_wait $!
+out="$(cat "$tmp/run.out")"
+[[ "$rc" -eq 0 ]] && [[ "$(last)" == "ci:local OK" ]]; check "22 --core-only (without gotip): rc 0, ci:local OK (got $rc)" $?
+log_has "script check_siblings.sh --core" && log_lacks "siblings/Cargo.toml" && log_lacks "ojas-gusset-engine" && log_lacks "ojas-metal"
+check "22 --core-only: uses --core and skips sibling workspace, gusset, and metal gates" $?
+
+# 23. Unknown CLI flag is rejected with rc 64 before running any cargo.
+rm -f "$BIN"/*
+for t in "${BASE[@]}" gotip; do ln -s "$STUBS/$t" "$BIN/$t"; done
+: >"$LOG"
+env -u MAC_HEAVY_LABEL -u OJAS_CI_LOCAL_ALLOW_NOT_RUN -u OJAS_MAC_HEAVY -u OJAS_CI_LOCAL_SENTINEL -u OJAS_HEAVY_LOCK \
+  PATH="$BIN:/usr/bin:/bin" HOME="$tmp/home" TMPDIR="$tmp/tmpdir" STUB_LOG="$LOG" STUB_UNAME=Linux \
+  "$ROOT/scripts/ci_local.sh" --bogus >"$tmp/run.out" 2>&1 &
+bounded_wait $!
+out="$(cat "$tmp/run.out")"
+[[ "$rc" -eq 64 ]] && log_lacks "cargo"; check "23 unknown flag --bogus: rc 64, no cargo (got $rc)" $?
 
 if [[ "$fails" -ne 0 ]]; then echo "ci_local_test: $fails check(s) failed" >&2; exit 1; fi
 echo "ci_local_test OK"

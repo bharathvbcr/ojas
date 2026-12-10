@@ -23,53 +23,61 @@ Nothing on this page was executed: no cargo, go or script was run, and no snippe
 - The Metal backend is macOS-only. Off macOS, or with the `metal` feature off, `ojas-metal` builds a stub whose `MetalBackend::new` returns `OjasError::Unsupported` (`ojas-metal/Cargo.toml:11-14`). `ojas-qwen35` is empty off macOS (`ojas-qwen35/Cargo.toml:18`).
 - The versions above are read from manifests and CI, not from an installed compiler.
 
-## 2. Checkout layout
+## 2. Quick start: standalone core (single repository)
 
-ojas path-depends on sibling repositories, and tessl path-depends back on ojas. The directories must keep these relative positions and names (`README.md:449-458`; CI reproduces the shape, `.github/workflows/test.yml:3-14`):
+Most contributors can clone **only `ojas`** into any directory and build and test all 15 portable core crates (`ojas-core`, `ojas-cpu`, `ojas-simd`, `ojas-autograd`, `ojas-oracle`, `ojas-data`, `ojas-io`, `ojas-infer`, `ojas-device`, `ojas-kernels`, `ojas-wgpu`, `ojas-hip`, `ojas-model`, `ojas-train`, `ojas-test-support`) immediately without `tessl` or `gusset` (`Cargo.toml:3-29`):
+
+```bash
+git clone https://github.com/bharathvbcr/ojas.git
+cd ojas
+./scripts/check_siblings.sh --core
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+- **Linked git worktrees work for standalone core crates.** Because none of the 15 default workspace members path-depends outside the repository, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`, and `./scripts/check_siblings.sh --core` all work cleanly inside a linked git worktree (`scripts/check_siblings.sh:53-140`).
+- **No silent CPU fallbacks.** Excluding `ojas-metal` and `tessl` from the default workspace never introduces a silent CPU fallback; portable GPU execution uses `ojas-wgpu`.
+
+## 2a. Optional extensions: sibling workspace (`tessl` and `gusset`)
+
+The five sibling-coupled crates (`ojas-metal`, `ojas-qwen35`, `ojas-cluster`, `ojas-capi`, `ojas-gusset-engine`) live in a separate workspace manifest at `siblings/Cargo.toml` and are listed in root `Cargo.toml`'s `exclude`. You only need sibling checkouts when working on Apple Silicon Metal 4 (`tessl`) or the C/Go FFI surface (`gusset`).
+
+The sibling directories must keep these relative positions and names (`siblings/Cargo.toml`; CI reproduces the shape in `.github/workflows/test.yml:3-14`):
 
 ```text
 $BASE/research/ojas        required   github.com/bharathvbcr/ojas
-$BASE/research/tessl       required   github.com/bharathvbcr/tessl    (every build, on every OS)
-$BASE/devtools/gusset      required   github.com/bharathvbcr/gusset   (every build, on every OS)
+$BASE/research/tessl       optional   github.com/bharathvbcr/tessl    (Metal 4: ojas-metal, ojas-qwen35, ojas-cluster)
+$BASE/devtools/gusset      optional   github.com/bharathvbcr/gusset   (C/Go FFI: ojas-capi, ojas-gusset-engine, go/)
 $BASE/research/sparsl      optional   github.com/bharathvbcr/sparsl   (no ojas manifest depends on it)
 ```
 
-Why each one is needed:
+### One-command sibling bootstrap
 
-- **tessl.** `ojas-metal`, `ojas-qwen35` and `ojas-cluster` declare `path = "../../tessl"` (`ojas-metal/Cargo.toml:22`, `ojas-qwen35/Cargo.toml:21`, `ojas-cluster/Cargo.toml:21`). Cargo reads that manifest on every OS to resolve the workspace, even where tessl does not compile. tessl depends back on `../ojas/ojas-core` and `../ojas/ojas-io` (`scripts/check_siblings.sh:60-61`).
-- **gusset.** `ojas-capi` and `ojas-gusset-engine` depend on `../../../devtools/gusset/crates/gusset` (`ojas-gusset-engine/Cargo.toml:17`). The Go module uses a `replace` to `../../../devtools/gusset` (`go/go.mod:7`), and `go/gusset.pc` points its `includedir` at the same checkout.
-- **sparsl.** Optional. The preflight script's list of path dependencies that leave the tree names tessl and gusset only (`scripts/check_siblings.sh:4-8`), and the README says no manifest depends on sparsl (`README.md:458`). Spell it "sparsl".
-
-### Clone and check
+From a primary checkout placed at `$BASE/research/ojas`, run the idempotent bootstrapper to clone or update `tessl` and `gusset` at the pinned commits in `scripts/siblings.env` and verify the sibling workspace (`scripts/bootstrap_siblings.sh`):
 
 ```bash
-BASE=$HOME/Code   # any directory
-mkdir -p "$BASE/research" "$BASE/devtools"
-git clone https://github.com/bharathvbcr/ojas.git   "$BASE/research/ojas"
-git clone https://github.com/bharathvbcr/tessl.git  "$BASE/research/tessl"
-git clone https://github.com/bharathvbcr/gusset.git "$BASE/devtools/gusset"
-git clone https://github.com/bharathvbcr/sparsl.git "$BASE/research/sparsl"   # optional
-
-cd "$BASE/research/ojas"
-./scripts/check_siblings.sh        # must end with "==> siblings ok"
+./scripts/bootstrap_siblings.sh        # provisions ../tessl and ../../devtools/gusset, then runs check_siblings.sh --siblings
 ```
 
-Source: `README.md:473-481` (the script exists, `scripts/check_siblings.sh:31`). What the script does, in order:
+Then build or test the sibling workspace with `--manifest-path siblings/Cargo.toml`:
 
-1. Refuses a linked git worktree, detected as a `.git` that is a file (`scripts/check_siblings.sh:53-80`).
-2. Resolves every `path = "..."` dependency in every tracked `Cargo.toml` that leaves its member directory, and lists all that are missing instead of stopping at the first (`:89-134`). It fails if it parsed none that leave the repository, because then its parser has gone blind (`:173-180`).
-3. Reports each sibling's branch, HEAD, uncommitted-path count and commits not on `origin/main`. This is a report, not a failure (`:192-200`).
-4. Checks that cargo resolves the workspace with `--locked --offline` and says so when layout passed but resolution failed (`:219-225`).
+```bash
+cargo clippy --manifest-path siblings/Cargo.toml --workspace --all-targets -- -D warnings
+cargo test --manifest-path siblings/Cargo.toml --workspace --release -- --test-threads=1
+```
 
-### Why ojas cannot build from a git worktree
+What `./scripts/check_siblings.sh` checks:
 
-The script's own refusal text gives the reason (`scripts/check_siblings.sh:56-74`):
+1. `--core`: allows linked git worktrees, verifies every core workspace path dependency stays inside the repository, and runs `cargo metadata --locked --offline` on `Cargo.toml`.
+2. `--siblings` (default): refuses a linked git worktree (detected as a `.git` file), resolves every `path = "..."` dependency across tracked manifests, reports each sibling's branch/HEAD/dirty state, and runs `cargo metadata --manifest-path siblings/Cargo.toml --locked --offline`.
 
-- `ojas-metal/Cargo.toml` reaches tessl at `../../tessl`. From `.claude/worktrees/<lane>/` that path resolves to nothing, and cargo reports a missing tessl manifest on every toolchain.
-- Moved to a depth where it does resolve, tessl pulls the primary checkout's `ojas-core` while the worktree's own `ojas-core` is a workspace member, and cargo refuses two packages of one name: `package collision in the lockfile: packages ojas-core v0.1.0 (<worktree>/ojas-core) and ojas-core v0.1.0 (<primary>/ojas-core)`.
-- Symlinking does not help; "cargo canonicalises paths first" (`:74`).
+### Why sibling-coupled crates cannot build from a git worktree
 
-Build and test from the primary checkout, one writer at a time. A docs-only lane may live in a worktree if it never runs cargo or this gate (`:76-78`). tessl has a mirror script at `../tessl/scripts/check_siblings.sh` (the file exists).
+Linked git worktrees remain unsupported **only for sibling-workspace builds** (`siblings/Cargo.toml`), because `ojas-metal/Cargo.toml` path-depends on `../../tessl` and `tessl/Cargo.toml` path-depends back on `../ojas/ojas-core` (`scripts/check_siblings.sh:58-82`):
+
+- From a nested worktree path, `../../tessl` resolves to nothing.
+- Moved to a sibling depth where it does resolve, `tessl` pulls the primary checkout's `ojas-core` alongside the worktree's own `ojas-core`, causing a Cargo lockfile collision.
+- Build and test sibling-coupled crates from the primary checkout; use linked worktrees freely for the 15 standalone core crates.
 
 ## 3. First build and first test
 
@@ -78,11 +86,16 @@ Build and test from the primary checkout, one writer at a time. A docs-only lane
 ### Set-up gate
 
 ```bash
-./scripts/check_siblings.sh
+./scripts/check_siblings.sh --core
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-This is where the README's agent set-up prompt stops (`README.md:482`, `:489`). Clippy is the first real build of the workspace.
+For the optional sibling workspace after `./scripts/bootstrap_siblings.sh`:
+
+```bash
+./scripts/check_siblings.sh --siblings
+cargo clippy --manifest-path siblings/Cargo.toml --workspace --all-targets -- -D warnings
+```
 
 ### Inner loop: `scripts/dev_fast_check.sh`
 
@@ -110,13 +123,13 @@ The full suites take tens of minutes; the README says CI gives them 60 to 90 min
 
 ### `scripts/ci_local.sh`: the local approximation of CI
 
-`./scripts/ci_local.sh` is "a local approximation of [CI], not a copy" (`AGENTS.md:115-116`). Before you start it:
+`./scripts/ci_local.sh` is "a local approximation of [CI], not a copy" (`AGENTS.md:115-116`). Pass `--core-only` to run only the standalone core workspace gates without `tessl`, `gusset`, Go FFI, or `ojas-metal`. Before you start it:
 
-- On macOS it takes the `mac_heavy` lock and **fails closed (exit 1)** when no wrapper exists. It looks at `OJAS_MAC_HEAVY`, then `../Lappi-decision/tools/mac_heavy.sh`, then `$HOME/Code/research/Lappi-decision/tools/mac_heavy.sh` (`scripts/ci_local.sh:32-35`, `:113-128`). `OJAS_MAC_HEAVY` must be an absolute path to an executable file, or the script exits 64 (`:117-123`). `Lappi-decision` is not in the sibling set of section 2, so a plain clone on a Mac will stop here (inferred; not run).
-- `MAC_HEAVY_MAX_LOAD` defaults to 12 and the lock's wait is 4 h, after which it exits 76 (`:36-37`).
-- Exit 0 means every gate ran and passed. **Exit 3 means a gate could not run** (gotip, the dated nightly or the MSRV toolchain is absent) and is not a pass. 64 is bad usage; otherwise a failed gate's own code (`:6-19`). The waiver variable is `OJAS_CI_LOCAL_ALLOW_NOT_RUN`, with exact names `gotip`, `nightly`, `msrv` (`:26-28`, `:55`).
-- On a Mac with a Metal 4 GPU it also runs the real `ojas-metal` tests, which no CI job runs (`AGENTS.md:144-146`).
-- Its MSRV step adds a second artifact set to the target directory (`scripts/ci_local.sh:45-46`); check free disk first.
+- On macOS it looks for `mac_heavy.sh` at `OJAS_MAC_HEAVY`, then `../Lappi-decision/tools/mac_heavy.sh`, then `$HOME/Code/research/Lappi-decision/tools/mac_heavy.sh` (`scripts/ci_local.sh`). If `OJAS_MAC_HEAVY` is unset and no `Lappi-decision` wrapper is present, it prints an explicit `==> lock: UNLOCKED` notice and runs without a machine lock instead of exiting 1. If `OJAS_MAC_HEAVY` is explicitly set, it must be an absolute path to an executable file (exit 64 otherwise).
+- `MAC_HEAVY_MAX_LOAD` defaults to 12 and the lock's wait is 4 h, after which it exits 76.
+- Exit 0 means every gate ran and passed. **Exit 3 means a gate could not run** (gotip, the dated nightly or the MSRV toolchain is absent) and is not a pass. 64 is bad usage; otherwise a failed gate's own code. The waiver variable is `OJAS_CI_LOCAL_ALLOW_NOT_RUN`, with exact names `gotip`, `nightly`, `msrv`.
+- On a Mac with a Metal 4 GPU (full mode, without `--core-only`) it also runs the real `ojas-metal` tests in `siblings/Cargo.toml`, which no CI job runs (`AGENTS.md:144-146`).
+- Its MSRV step adds a second artifact set to the target directory; check free disk first.
 
 For a quick check use `dev_fast_check.sh` instead.
 
@@ -211,9 +224,11 @@ The Go package `github.com/bharathvbcr/ojas/go` links the Rust engine in process
 
 ### Build and test
 
+Requires `./scripts/bootstrap_siblings.sh` first (section 2a).
+
 ```bash
-# 1. Build the umbrella Rust static library archive (debug profile)
-cargo build -p ojas-gusset-engine
+# 1. Build the umbrella Rust static library archive (debug profile, writes to target/debug/libgusset.a)
+cargo build --manifest-path siblings/Cargo.toml -p ojas-gusset-engine
 
 # 2. Run the Go tests with pkg-config linking against target/debug/libgusset.a
 cd go && PKG_CONFIG_PATH="$PWD" go test -a -tags gusset_pkgconfig -count=1 -timeout 15m ./...
@@ -263,9 +278,9 @@ Each row names where the message or behavior comes from. Rows marked (inferred) 
 
 | Symptom | Cause | Fix | Evidence |
 | :--- | :--- | :--- | :--- |
-| `MISSING  <manifest> -> <path>` from `check_siblings.sh`, or cargo reports a missing manifest | A sibling is absent or misplaced | Clone it at the layout in section 2; do not edit `Cargo.toml` paths | `scripts/check_siblings.sh:129-131`, `:181` |
-| "parsed N path dependencies but NONE of them leaves this repository" | The script's parser stopped matching the sibling paths | Fix the parser; do not ignore it | `scripts/check_siblings.sh:173-179` |
-| "This is a linked git worktree" | You ran from a worktree | Use the primary checkout | `scripts/check_siblings.sh:54-79` |
+| `MISSING  <manifest> -> <path>` from `check_siblings.sh --siblings`, or cargo reports a missing manifest | A sibling is absent or misplaced | Run `./scripts/bootstrap_siblings.sh` from `$BASE/research/ojas` (or use standalone core crates with `cargo test --workspace`) | `scripts/bootstrap_siblings.sh`; `scripts/check_siblings.sh` |
+| "parsed N path dependencies but NONE of them leaves this repository" | The script's parser stopped matching the sibling paths | Fix the parser; do not ignore it | `scripts/check_siblings.sh` |
+| "This is a linked git worktree" | You ran `--siblings` from a worktree | Use `./scripts/check_siblings.sh --core` for core crates, or use the primary checkout for `siblings/Cargo.toml` | `scripts/check_siblings.sh` |
 | `package collision in the lockfile: packages ojas-core ...` | tessl pulls the primary's `ojas-core` beside the worktree's own | same | `scripts/check_siblings.sh:70-72` |
 | "cargo cannot resolve this workspace. The layout checks above passed" | A dependency version mismatch, not layout | Read the cargo error printed above that line | `scripts/check_siblings.sh:219-225` |
 | Build errors on an older compiler | The workspace needs Rust 1.100 or newer | Update stable (inferred); compare `rustc --version` with `Cargo.toml:35` | `Cargo.toml:30-35`; CI's msrv job reads that field (`.github/workflows/test.yml:293-298`) |
@@ -281,7 +296,7 @@ Each row names where the message or behavior comes from. Rows marked (inferred) 
 | Go: `ErrCapacity` at load | `BudgetBytes` is above the process memory ceiling (1 GiB default) | `SetMemoryCeiling` before any model is open | `go/api.go:198-203` |
 | Go: `ErrTimeout` | A device wait ran out of its budget; the model is usable | Retry the call, but do not re-issue work the device already accepted | `go/api.go:140-151` |
 | `ci:local INCOMPLETE`, exit 3 | gotip, the dated nightly or the MSRV toolchain is missing | Install it, or name it in `OJAS_CI_LOCAL_ALLOW_NOT_RUN` if you accept the gap | `scripts/ci_local.sh:10-13`, `:26-28` |
-| `ci_local.sh` on a Mac exits 1 with no wrapper | No `mac_heavy.sh` found | Set `OJAS_MAC_HEAVY` to an absolute path to an executable | `scripts/ci_local.sh:32-35`, `:113-128` |
+| `ci_local.sh` on a Mac prints `==> lock: UNLOCKED` | No `mac_heavy.sh` found in `Lappi-decision` | Expected on machines without `Lappi-decision`; set `OJAS_MAC_HEAVY` to an absolute path to opt into a machine lock | `scripts/ci_local.sh` |
 
 ## 9. Where to go next
 

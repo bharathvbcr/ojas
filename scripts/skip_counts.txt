@@ -7,13 +7,13 @@
 #                  open failure panics), and the lavapipe adapter opens.
 #   darwin-gpu     scripts/ci_local.sh on a Mac with a Metal 4 device and TensorOps. A Mac
 #                  without TensorOps fails it on purpose, listing the TensorOps lines.
+#   macos-core     the standalone-core macOS job: portable crates only, no Metal tests.
 #   macos-hosted   the hosted macOS job: its GPU has no Metal 4 command queue, so every Metal
-#                  open outside ojas-metal (whose tests only build there) skips under
-#                  OJAS_ALLOW_NO_GPU=1, and wgpu opens. Predicted by the job's own command with
-#                  OJAS_FORCE_NO_GPU=metal on a Mac with a Metal 4 GPU (2026-11-30, at 567dff6:
-#                  83 lines, all [metal], 378 suites, no failure).
+#                  open in the sibling workspace outside ojas-metal (ojas-cluster, ojas-capi)
+#                  skips under OJAS_ALLOW_NO_GPU=1, and wgpu opens.
 #   windows        reserved; no Windows job counts skips yet.
 linux 0
 darwin-gpu 0
-macos-hosted 83
+macos-core 0
+macos-hosted 18
 windows 0

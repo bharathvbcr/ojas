@@ -14,6 +14,7 @@
 
 #![cfg(target_os = "macos")]
 
+#[path = "../../ojas-model/tests/common/mod.rs"]
 mod common;
 
 use std::time::{Duration, Instant};

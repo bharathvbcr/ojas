@@ -166,5 +166,59 @@ printf '%s\n' '[package]' 'name = "mycrate"' '[dependencies]' \
   'ext = { path = "../../nowhere-spacey" }' > "$spacey/my crate/Cargo.toml"
 check "$spacey" 'my crate/Cargo.toml' "a manifest path containing a space is read whole"
 
+# 8. --core in a linked git worktree is allowed (no worktree refusal) and passes
+#    layout when all core workspace path dependencies stay inside the repo.
+wt_core_base="$tmp/wtcorebase"
+fixture "$wt_core_base"
+printf '%s\n' '[workspace]' 'resolver = "2"' 'members = ["a", "b"]' > "$wt_core_base/Cargo.toml"
+mkdir -p "$wt_core_base/a/src" "$wt_core_base/b/src"
+printf '%s\n' 'pub fn f() {}' > "$wt_core_base/a/src/lib.rs"
+printf '%s\n' 'pub fn g() {}' > "$wt_core_base/b/src/lib.rs"
+printf '%s\n' '[package]' 'name = "a"' 'version = "0.1.0"' 'edition = "2021"' '[dependencies]' \
+  'b = { path = "../b" }' > "$wt_core_base/a/Cargo.toml"
+printf '%s\n' '[package]' 'name = "b"' 'version = "0.1.0"' 'edition = "2021"' > "$wt_core_base/b/Cargo.toml"
+git -C "$wt_core_base" add -A >/dev/null 2>&1
+git -C "$wt_core_base" commit -qm init
+git -C "$wt_core_base" worktree add -q --detach "$tmp/wt_core" >/dev/null 2>&1
+mkdir -p "$tmp/wt_core/scripts"
+cp "$HERE/check_siblings.sh" "$tmp/wt_core/scripts/"
+set +e
+wt_core_out="$("$tmp/wt_core/scripts/check_siblings.sh" --core 2>&1)"
+set -e
+if printf '%s' "$wt_core_out" | grep -q 'allowed for standalone core workspace' \
+  && printf '%s' "$wt_core_out" | grep -q 'core path dependencies resolve inside this repository'; then
+  echo "  PASS  --core allows a linked git worktree with in-repo deps"
+  pass=$((pass + 1))
+else
+  echo "  FAIL  --core in a linked worktree did not pass layout"
+  printf '%s\n' "$wt_core_out" | sed 's/^/        /'
+  fail=$((fail + 1))
+fi
+git -C "$wt_core_base" worktree remove --force "$tmp/wt_core" >/dev/null 2>&1 || true
+
+# 9. --core refuses if a core workspace member path-depends outside the repository.
+core_ext="$tmp/core_ext/repo"
+mkdir -p "$tmp/core_ext/outsider/src"
+printf '%s\n' 'pub fn x() {}' > "$tmp/core_ext/outsider/src/lib.rs"
+printf '%s\n' '[package]' 'name = "outsider"' 'version = "0.1.0"' 'edition = "2021"' > "$tmp/core_ext/outsider/Cargo.toml"
+fixture "$core_ext"
+printf '%s\n' '[workspace]' 'resolver = "2"' 'members = ["a"]' > "$core_ext/Cargo.toml"
+mkdir -p "$core_ext/a/src"
+printf '%s\n' 'pub fn f() {}' > "$core_ext/a/src/lib.rs"
+printf '%s\n' '[package]' 'name = "a"' 'version = "0.1.0"' 'edition = "2021"' '[dependencies]' \
+  'outsider = { path = "../../outsider" }' > "$core_ext/a/Cargo.toml"
+set +e
+core_ext_out="$("$core_ext/scripts/check_siblings.sh" --core 2>&1)"
+core_ext_rc=$?
+set -e
+if [ "$core_ext_rc" -ne 0 ] && printf '%s' "$core_ext_out" | grep -q 'EXTERNAL'; then
+  echo "  PASS  --core refuses an out-of-repo path dependency"
+  pass=$((pass + 1))
+else
+  echo "  FAIL  --core did not refuse an out-of-repo path dependency (rc=$core_ext_rc)"
+  printf '%s\n' "$core_ext_out" | sed 's/^/        /'
+  fail=$((fail + 1))
+fi
+
 echo "==> $pass passed, $fail failed"
 [ "$fail" -eq 0 ] || exit 1

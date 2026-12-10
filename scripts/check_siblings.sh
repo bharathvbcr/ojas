@@ -28,13 +28,32 @@
 #      checkouts, what is on disk beside you is frequently not what is
 #      published.
 #
-# Invoke: ./scripts/check_siblings.sh
+# Invoke:
+#   ./scripts/check_siblings.sh [--siblings]   check sibling checkouts and siblings/Cargo.toml (default)
+#   ./scripts/check_siblings.sh --core         check standalone core Cargo.toml (allows git worktrees)
 # Exits non-zero on the first hard failure. Nothing here is skippable: a check
 # that cannot run must not report what a check that ran and passed reports.
 
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+MODE="siblings"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --core)
+      MODE="core"
+      ;;
+    --siblings)
+      MODE="siblings"
+      ;;
+    *)
+      echo "ERROR: unknown argument '$1' (expected --core or --siblings)" >&2
+      exit 64
+      ;;
+  esac
+  shift
+done
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
 cd "$ROOT"
 
 fail() {
@@ -43,42 +62,103 @@ fail() {
 }
 
 # ---------------------------------------------------------------------------
-# 1. Are we in a linked worktree? If so, stop: this workspace cannot build
-#    from one, and the error cargo would give names the wrong cause.
+# 1. Checkout kind: linked git worktrees are allowed for the standalone core
+#    workspace (--core), but refused for sibling-workspace builds (--siblings)
+#    because tessl path-depends back on ../ojas/ojas-core.
 #
 # A linked worktree's `.git` is a regular file holding a gitdir pointer; a
 # primary checkout's is a directory.
 # ---------------------------------------------------------------------------
 echo "==> checkout kind"
 if [ -f .git ]; then
-  echo "This is a linked git worktree: $ROOT" >&2
-  echo >&2
-  echo "ojas cannot be built from a worktree, at any path, and the reason is a" >&2
-  echo "dependency cycle between fixed on-disk locations rather than anything" >&2
-  echo "about this worktree:" >&2
-  echo >&2
-  echo "  ojas-metal/Cargo.toml  ->  tessl = { path = \"../../tessl\" }" >&2
-  echo "  tessl/Cargo.toml       ->  ojas-core, ojas-io at \"../ojas/ojas-core\"" >&2
-  echo >&2
-  echo "Under .claude/worktrees/<lane>/ the first path resolves to nothing, and" >&2
-  echo "cargo reports a missing tessl manifest on every toolchain — which says" >&2
-  echo "nothing about MSRV, features or your changes. Moved to a sibling depth" >&2
-  echo "where it does resolve, tessl then pulls the PRIMARY checkout's" >&2
-  echo "ojas-core while this worktree's own ojas-core is a workspace member," >&2
-  echo "and cargo refuses two different packages of one name:" >&2
-  echo >&2
-  echo "  error: package collision in the lockfile: packages ojas-core v0.1.0" >&2
-  echo "  (<worktree>/ojas-core) and ojas-core v0.1.0 (<primary>/ojas-core)" >&2
-  echo "  are different, but only one can be written to lockfile unambiguously" >&2
-  echo >&2
-  echo "Symlinking does not help; cargo canonicalises paths first." >&2
-  echo >&2
-  echo "Build and test from the primary checkout, one writer at a time. A" >&2
-  echo "docs-only lane is fine in a worktree — it just must not run this gate," >&2
-  echo "or cargo." >&2
-  exit 1
+  if [ "$MODE" = "core" ]; then
+    echo "linked git worktree: $ROOT (allowed for standalone core workspace)"
+  else
+    echo "This is a linked git worktree: $ROOT" >&2
+    echo >&2
+    echo "The sibling workspace (siblings/Cargo.toml) cannot be built from a worktree," >&2
+    echo "at any path, and the reason is a dependency cycle between fixed on-disk" >&2
+    echo "locations rather than anything about this worktree:" >&2
+    echo >&2
+    echo "  ojas-metal/Cargo.toml  ->  tessl = { path = \"../../tessl\" }" >&2
+    echo "  tessl/Cargo.toml       ->  ojas-core, ojas-io at \"../ojas/ojas-core\"" >&2
+    echo >&2
+    echo "Under .claude/worktrees/<lane>/ the first path resolves to nothing, and" >&2
+    echo "cargo reports a missing tessl manifest on every toolchain — which says" >&2
+    echo "nothing about MSRV, features or your changes. Moved to a sibling depth" >&2
+    echo "where it does resolve, tessl then pulls the PRIMARY checkout's" >&2
+    echo "ojas-core while this worktree's own ojas-core is a workspace member," >&2
+    echo "and cargo refuses two different packages of one name:" >&2
+    echo >&2
+    echo "  error: package collision in the lockfile: packages ojas-core v0.1.0" >&2
+    echo "  (<worktree>/ojas-core) and ojas-core v0.1.0 (<primary>/ojas-core)" >&2
+    echo "  are different, but only one can be written to lockfile unambiguously" >&2
+    echo >&2
+    echo "Symlinking does not help; cargo canonicalises paths first." >&2
+    echo >&2
+    echo "For portable core crates, use standalone mode instead:" >&2
+    echo "  ./scripts/check_siblings.sh --core && cargo test --workspace" >&2
+    echo >&2
+    echo "Build and test sibling-coupled crates from the primary checkout, one writer" >&2
+    echo "at a time." >&2
+    exit 1
+  fi
+else
+  echo "primary checkout: $ROOT"
 fi
-echo "primary checkout: $ROOT"
+
+if [ "$MODE" = "core" ]; then
+  echo "==> standalone core path dependencies stay inside repository"
+  manifests="$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[].manifest_path')"
+  [ -n "$manifests" ] || fail "cargo metadata listed no core workspace packages"
+
+  missing=0
+  external=0
+  checked=0
+  while IFS= read -r manifest <&3; do
+    [ -n "$manifest" ] || continue
+    [ -f "$manifest" ] || continue
+    rel="${manifest#"$ROOT"/}"
+    dir="$(dirname "$manifest")"
+    while IFS= read -r raw; do
+      [ -n "$raw" ] || continue
+      case "$raw" in *..*) ;; *) continue ;; esac
+      target="$(cd "$dir" 2>/dev/null && cd "$raw" 2>/dev/null && pwd -P || true)"
+      checked=$((checked + 1))
+      if [ -z "$target" ] || [ ! -f "$target/Cargo.toml" ]; then
+        echo "  MISSING  $rel -> $raw" >&2
+        missing=$((missing + 1))
+        continue
+      fi
+      case "$target" in
+        "$ROOT"/*|"$ROOT")
+          echo "  ok       $rel -> $raw"
+          ;;
+        *)
+          echo "  EXTERNAL $rel -> $raw (standalone core crates must not depend on out-of-repo siblings)" >&2
+          external=$((external + 1))
+          ;;
+      esac
+    done <<EOF_PATHS
+$(grep -oE "path[[:space:]]*=[[:space:]]*['\"][^'\"]+['\"]" "$manifest" 2>/dev/null | sed -E "s/.*['\"]([^'\"]+)['\"].*/\1/" || true)
+EOF_PATHS
+  done 3<<EOF_MANIFESTS
+$manifests
+EOF_MANIFESTS
+
+  [ "$missing" -eq 0 ] || fail "$missing of $checked core path dependencies do not resolve (see above)"
+  [ "$external" -eq 0 ] || fail "$external of $checked core path dependencies leave this repository (see above)"
+  echo "$checked core path dependencies resolve inside this repository"
+
+  echo "==> cargo resolves the standalone core workspace (--locked --offline)"
+  if ! err="$(cargo metadata --locked --offline --format-version 1 2>&1 >/dev/null)"; then
+    echo "$err" >&2
+    fail "cargo cannot resolve the standalone core workspace."
+  fi
+  echo "resolved"
+  echo "==> standalone core workspace ok"
+  exit 0
+fi
 
 # ---------------------------------------------------------------------------
 # 2. Every path dependency in every member manifest resolves to a real crate.
@@ -217,7 +297,11 @@ done
 # failure cannot be read as a layout failure.
 # ---------------------------------------------------------------------------
 echo "==> cargo resolves the workspace (--locked --offline)"
-if ! err="$(cargo metadata --locked --offline --format-version 1 2>&1 >/dev/null)"; then
+manifest_args=()
+if [ -f "$ROOT/siblings/Cargo.toml" ]; then
+  manifest_args=(--manifest-path "$ROOT/siblings/Cargo.toml")
+fi
+if ! err="$(cargo metadata "${manifest_args[@]}" --locked --offline --format-version 1 2>&1 >/dev/null)"; then
   echo "$err" >&2
   fail "cargo cannot resolve this workspace. The layout checks above passed, so
        this is a manifest or lockfile problem, not a missing sibling."

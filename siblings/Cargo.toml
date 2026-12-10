@@ -1,0 +1,24 @@
+[workspace]
+resolver = "2"
+members = [
+    "../ojas-metal",
+    "../ojas-qwen35",
+    "../ojas-cluster",
+    "../ojas-capi",
+    "../ojas-gusset-engine",
+]
+
+[workspace.package]
+edition = "2021"
+license = "MIT OR Apache-2.0"
+# Keep identical to root Cargo.toml.
+rust-version = "1.100"
+publish = false
+
+# panic = "unwind" is Cargo's default. Keep identical to root Cargo.toml.
+[profile.dev]
+panic = "unwind"
+
+[profile.release]
+panic = "unwind"
+overflow-checks = true

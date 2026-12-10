@@ -10,6 +10,7 @@
 
 #![cfg(target_os = "macos")]
 
+#[path = "common/mod.rs"]
 mod common;
 
 use ojas_autograd::{Tape, Var};

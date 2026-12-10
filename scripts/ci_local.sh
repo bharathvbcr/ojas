@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # Local gates for this tree, mirroring .github/workflows/test.yml (Linux and
 # Go jobs) so a push is not the first place a gate runs.
-# Invoke: ./scripts/ci_local.sh
+# Invoke: ./scripts/ci_local.sh [--core-only]
+#   --core-only  Run standalone core workspace gates only (no tessl/gusset siblings,
+#                no Go FFI / ojas-gusset-engine, no ojas-metal).
 #
 # Exit codes:
 #   0    every gate ran and passed (last line `ci:local OK`), or every gate that
@@ -32,8 +34,11 @@
 #
 # Lock: on macOS the whole run takes mac_heavy (OJAS_MAC_HEAVY, else
 # ../Lappi-decision/tools/mac_heavy.sh, else
-# ~/Code/research/Lappi-decision/tools/mac_heavy.sh) and fails closed (exit 1)
-# when none exists. The sibling-path lookup is macOS-only. mac_heavy's own
+# ~/Code/research/Lappi-decision/tools/mac_heavy.sh). When OJAS_MAC_HEAVY is
+# unset and no Lappi-decision wrapper exists, the run prints an explicit
+# unlocked-run notice and proceeds without taking a machine lock. If
+# OJAS_MAC_HEAVY is explicitly set, it must be an absolute path to an executable
+# file (exit 64 otherwise). The sibling-path lookup is macOS-only. mac_heavy's own
 # environment applies (MAC_HEAVY_MAX_LOAD default 12, a 4 h wait that exits 76),
 # so on a busy host set MAC_HEAVY_MAX_LOAD; its exit codes (75, 76, ...) pass
 # through with no `ci:local` line. When MAC_HEAVY_LABEL is already set the run
@@ -59,6 +64,21 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
+
+CORE_ONLY=0
+ORIG_ARGS=("$@")
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --core-only)
+      CORE_ONLY=1
+      ;;
+    *)
+      echo "ERROR: unknown argument '$1' (expected --core-only)" >&2
+      exit 64
+      ;;
+  esac
+  shift
+done
 
 # 0. Lock bypass switch: parsed before anything else prints, so a bypassed run
 # says so on its first line.
@@ -165,26 +185,26 @@ elif [ "$(uname -s)" = Darwin ]; then
       done
     fi
     if [ -z "$wrapper" ]; then
-      echo "ERROR: mac_heavy.sh not found; ci_local takes the machine lock on macOS and will not run without it. Set OJAS_MAC_HEAVY to its path." >&2
-      exit 1
+      echo "==> lock: UNLOCKED (mac_heavy.sh not found; running without the machine lock; set OJAS_MAC_HEAVY to use one)"
+    else
+      echo "==> lock: taking mac_heavy via $wrapper"
+      SENTINEL="$(mktemp "${TMPDIR:-/tmp}/ojas-ci-local-ran.XXXXXX")"
+      export OJAS_CI_LOCAL_SENTINEL="$SENTINEL"
+      bash "$wrapper" ojas-ci-local "$ROOT/scripts/ci_local.sh" "${ORIG_ARGS[@]}" &
+      child=$!
+      wrapper_rc=0
+      wait "$child" || wrapper_rc=$?
+      child=""
+      if [ "$wrapper_rc" -eq 0 ] && [ ! -s "$SENTINEL" ]; then
+        VERDICT_3=1
+        echo "ci:local INCOMPLETE (not run: the lock wrapper $wrapper exited 0 without running the gates)" >&2
+        exit 3
+      fi
+      # The wrapped run already printed its own verdict (and mapped a stray 3 to 1);
+      # a 3 here is that verdict, so it passes through.
+      if [ "$wrapper_rc" -eq 3 ]; then VERDICT_3=1; fi
+      exit "$wrapper_rc"
     fi
-    echo "==> lock: taking mac_heavy via $wrapper"
-    SENTINEL="$(mktemp "${TMPDIR:-/tmp}/ojas-ci-local-ran.XXXXXX")"
-    export OJAS_CI_LOCAL_SENTINEL="$SENTINEL"
-    bash "$wrapper" ojas-ci-local "$ROOT/scripts/ci_local.sh" "$@" &
-    child=$!
-    wrapper_rc=0
-    wait "$child" || wrapper_rc=$?
-    child=""
-    if [ "$wrapper_rc" -eq 0 ] && [ ! -s "$SENTINEL" ]; then
-      VERDICT_3=1
-      echo "ci:local INCOMPLETE (not run: the lock wrapper $wrapper exited 0 without running the gates)" >&2
-      exit 3
-    fi
-    # The wrapped run already printed its own verdict (and mapped a stray 3 to 1);
-    # a 3 here is that verdict, so it passes through.
-    if [ "$wrapper_rc" -eq 3 ]; then VERDICT_3=1; fi
-    exit "$wrapper_rc"
   fi
 else
   echo "==> lock: not macOS; mac_heavy not used"
@@ -248,6 +268,9 @@ msrv_gate() {
       ;;
   esac
   cargo "+$msrv" check --workspace --all-targets || rc=$?
+  if [ "$rc" -eq 0 ] && [ "$CORE_ONLY" -eq 0 ]; then
+    cargo "+$msrv" check --manifest-path siblings/Cargo.toml --workspace --all-targets || rc=$?
+  fi
   if [ "$rc" -eq 3 ]; then
     echo "ERROR: cargo exited 3, which ci_local reserves for NOT RUN; reporting 1" >&2
     rc=1
@@ -255,12 +278,14 @@ msrv_gate() {
   return "$rc"
 }
 
-# First, because every gate below it needs cargo to resolve this workspace, and
-# this workspace path-depends on sibling checkouts (tessl, gusset). When one is
-# missing or this is a worktree, cargo fails with a manifest error that names
-# the wrong cause; this says what is actually wrong instead.
-echo "==> sibling checkouts and path dependencies"
-./scripts/check_siblings.sh
+# First, check layout and workspace resolution.
+if [ "$CORE_ONLY" -eq 1 ]; then
+  echo "==> standalone core workspace check (--core-only)"
+  ./scripts/check_siblings.sh --core
+else
+  echo "==> sibling checkouts and path dependencies"
+  ./scripts/check_siblings.sh --siblings
+fi
 
 echo "==> script self-tests"
 ./scripts/check_tracked_targets_test.sh
@@ -268,6 +293,7 @@ echo "==> script self-tests"
 ./scripts/check_ignore_reasons_test.sh
 ./scripts/check_skips_test.sh
 ./scripts/check_siblings_test.sh
+./scripts/bootstrap_siblings_test.sh
 ./scripts/parity_check_test.sh
 ./scripts/gotip_simd_test.sh
 ./scripts/ci_local_test.sh
@@ -277,9 +303,15 @@ fi
 
 echo "==> fmt"
 ./scripts/fmt_check.sh
+if [ "$CORE_ONLY" -eq 0 ]; then
+  ./scripts/fmt_check.sh --siblings
+fi
 
 echo "==> cargo target sources are tracked"
 ./scripts/check_tracked_targets.sh
+if [ "$CORE_ONLY" -eq 0 ]; then
+  ./scripts/check_tracked_targets.sh --siblings
+fi
 
 echo "==> no bare #[ignore]"
 ./scripts/check_ignore_reasons.sh
@@ -293,6 +325,9 @@ devcouncil spec validate --all --strict
 
 echo "==> clippy"
 cargo clippy --workspace --all-targets -- -D warnings
+if [ "$CORE_ONLY" -eq 0 ]; then
+  cargo clippy --manifest-path siblings/Cargo.toml --workspace --all-targets -- -D warnings
+fi
 
 echo "==> cargo-deny (deny.toml)"
 if ! command -v cargo-deny >/dev/null 2>&1; then
@@ -300,6 +335,9 @@ if ! command -v cargo-deny >/dev/null 2>&1; then
   exit 1
 fi
 cargo deny check
+if [ "$CORE_ONLY" -eq 0 ]; then
+  cargo deny --manifest-path siblings/Cargo.toml check -c deny.toml
+fi
 
 echo "==> ojas-simd (plain; Accelerate on macOS)"
 cargo test -p ojas-simd
@@ -335,14 +373,18 @@ go run scripts/sitegen/main.go -check
 echo "==> bench charts (site/assets/plots/bench and docs/bench-plots.md must match bench/results)"
 go test -count=1 scripts/benchreport/main.go scripts/benchreport/main_test.go
 go run scripts/benchreport/main.go plots -check
-cargo build -p ojas-gusset-engine
-(
-  cd "$ROOT/go"
-  PKG_CONFIG_PATH="$PC_DIR" go test -a -tags gusset_pkgconfig -count=1 -timeout 20m ./...
-)
+if [ "$CORE_ONLY" -eq 0 ]; then
+  cargo build --manifest-path siblings/Cargo.toml -p ojas-gusset-engine
+  (
+    cd "$ROOT/go"
+    PKG_CONFIG_PATH="$PC_DIR" go test -a -tags gusset_pkgconfig -count=1 -timeout 20m ./...
+  )
 
-echo "==> gotip (optional)"
-optional_step gotip ./scripts/gotip.sh
+  echo "==> gotip (optional)"
+  optional_step gotip ./scripts/gotip.sh
+else
+  echo "==> go FFI (ojas-gusset-engine, go test, gotip): skipped (--core-only)"
+fi
 
 echo "==> test (release, serialized)"
 # --no-fail-fast to match test.yml's Linux job. Without it cargo stops at the
@@ -357,6 +399,9 @@ echo "==> test (release, serialized)"
 # here on purpose, with the TensorOps lines listed.
 TEST_LOG="$(mktemp "${TMPDIR:-/tmp}/ojas-ci-local-test.XXXXXX")"
 cargo test --workspace --release --no-fail-fast -- --test-threads=1 2>&1 | tee "$TEST_LOG"
+if [ "$CORE_ONLY" -eq 0 ]; then
+  cargo test --manifest-path siblings/Cargo.toml --workspace --release --no-fail-fast -- --test-threads=1 2>&1 | tee -a "$TEST_LOG"
+fi
 case "$(uname -s)" in
   Darwin) ./scripts/check_skips.sh count darwin-gpu "$TEST_LOG" ;;
   *) ./scripts/check_skips.sh count linux "$TEST_LOG" ;;
@@ -364,6 +409,9 @@ esac
 
 echo "==> rustdoc (intra-doc links resolve; no link to a private item)"
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
+if [ "$CORE_ONLY" -eq 0 ]; then
+  RUSTDOCFLAGS="-D warnings" cargo doc --manifest-path siblings/Cargo.toml --workspace --no-deps
+fi
 # The workspace run above builds ojas-simd with Accelerate on macOS (feature
 # unification), so the plain feature set is documented on its own, and on macOS the
 # accelerate set too. Off macOS that feature is a compile_error!.
@@ -372,8 +420,12 @@ if [ "$(uname -s)" = Darwin ]; then
   RUSTDOCFLAGS="-D warnings" cargo doc -p ojas-simd --no-deps --features accelerate
 fi
 
-echo "==> ojas-metal without the metal feature (stub build, every target)"
-cargo clippy -p ojas-metal --no-default-features --all-targets -- -D warnings
+if [ "$CORE_ONLY" -eq 0 ]; then
+  echo "==> ojas-metal without the metal feature (stub build, every target)"
+  cargo clippy --manifest-path siblings/Cargo.toml -p ojas-metal --no-default-features --all-targets -- -D warnings
+else
+  echo "==> ojas-metal stub clippy: skipped (--core-only)"
+fi
 
 # HIP: hip-runtime-sys 0.1.2 panics in its build script when
 # hip/hip_runtime_api.h is absent, which it is on macOS. That is not a skip.
