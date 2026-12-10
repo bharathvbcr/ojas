@@ -1,14 +1,73 @@
 (function () {
   // Copy buttons on code blocks.
-  document.querySelectorAll('.code .copy').forEach(function (btn) {
-    btn.addEventListener('click', function () {
-      var code = btn.parentElement.querySelector('code');
-      var done = function () { btn.textContent = 'Copied'; setTimeout(function () { btn.textContent = 'Copy'; }, 1500); };
-      if (navigator.clipboard && window.isSecureContext) {
-        navigator.clipboard.writeText(code.textContent).then(done, function () {});
+  var copyButtons = document.querySelectorAll('.code .copy');
+  if (copyButtons.length) {
+    var status = null;
+    if (document.body) {
+      status = document.createElement('div');
+      status.className = 'sr-only';
+      status.setAttribute('role', 'status');
+      status.setAttribute('aria-live', 'polite');
+      status.setAttribute('aria-atomic', 'true');
+      document.body.appendChild(status);
+    }
+    var announceTimer = null;
+    var announce = function (msg) {
+      if (!status) return;
+      if (announceTimer) {
+        clearTimeout(announceTimer);
+        announceTimer = null;
       }
+      if (status.textContent) {
+        status.textContent = '';
+        announceTimer = setTimeout(function () {
+          status.textContent = msg;
+          announceTimer = null;
+        }, 20);
+      } else {
+        status.textContent = msg;
+      }
+    };
+    copyButtons.forEach(function (btn) {
+      var resetTimer = null;
+      var reset = function () {
+        btn.textContent = 'Copy';
+        btn.setAttribute('aria-label', 'Copy code');
+        resetTimer = null;
+      };
+      var done = function () {
+        if (resetTimer) clearTimeout(resetTimer);
+        btn.textContent = 'Copied';
+        btn.setAttribute('aria-label', 'Code copied');
+        announce('Code copied to clipboard');
+        resetTimer = setTimeout(reset, 1500);
+      };
+      var fail = function () {
+        if (resetTimer) {
+          clearTimeout(resetTimer);
+          reset();
+        }
+        announce('Copy failed. Select the code and copy it manually.');
+      };
+      btn.addEventListener('click', function () {
+        var code = btn.parentElement && btn.parentElement.querySelector('code');
+        if (code && navigator.clipboard && typeof navigator.clipboard.writeText === 'function' && window.isSecureContext) {
+          try {
+            var p = navigator.clipboard.writeText(code.textContent);
+            if (p && typeof p.then === 'function') {
+              p.then(done, fail);
+            } else {
+              done();
+            }
+          } catch (e) {
+            fail();
+          }
+        } else {
+          fail();
+        }
+      });
     });
-  });
+  }
 
   // Mermaid diagrams: loaded from cdnjs only on pages that have one. The pinned
   // version carries its SRI hash; if the script fails, the source text stays visible.
