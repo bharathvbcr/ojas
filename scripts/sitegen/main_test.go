@@ -637,3 +637,41 @@ func TestUnmarkedCountsSkipsSpansAndNonCounts(t *testing.T) {
 		t.Fatalf("got %q, want %q", got, want)
 	}
 }
+
+func TestCodeBlockCopyButtonHasNoStaleAriaLabel(t *testing.T) {
+	got := codeBlock("rust", "fn main() {}")
+	if strings.Contains(got, "aria-label=") {
+		t.Errorf("codeBlock copy button should not have a static aria-label: %s", got)
+	}
+	if !strings.Contains(got, `<button type="button" class="copy">Copy</button>`) {
+		t.Errorf("codeBlock missing expected copy button: %s", got)
+	}
+}
+
+func TestGeneratedReferencePagesIncludeStatusLiveRegion(t *testing.T) {
+	scratchRepo(t, baseFiles())
+	if err := run(false); err != nil {
+		t.Fatal(err)
+	}
+	pages, err := filepath.Glob("site/reference/*.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pages) == 0 {
+		t.Fatal("no reference pages generated")
+	}
+	const wantRegion = `<div id="refStatus" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>`
+	for _, p := range pages {
+		b, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		s := string(b)
+		if count := strings.Count(s, `role="status"`); count != 1 {
+			t.Errorf("%s: role=\"status\" count = %d, want 1", p, count)
+		}
+		if !strings.Contains(s, wantRegion) {
+			t.Errorf("%s: missing shared status live region %s", p, wantRegion)
+		}
+	}
+}

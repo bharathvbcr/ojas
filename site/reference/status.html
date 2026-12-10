@@ -295,7 +295,7 @@
 <hr>
 <h2 id="in-process-go-client-test-suite">In-Process Go Client Test Suite <a class="anchor" href="#in-process-go-client-test-suite" aria-label="Link to this section">#</a></h2>
 <p><strong>Verified.</strong> <code>cargo build -p ojas-gusset-engine</code> then:</p>
-<div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>cd go &amp;&amp; PKG_CONFIG_PATH=&#34;$PWD&#34; go test -a -tags gusset_pkgconfig -count=1 -timeout 15m ./...</code></pre></div>
+<div class="code"><span class="code-lang">bash</span><button type="button" class="copy">Copy</button><pre><code>cd go &amp;&amp; PKG_CONFIG_PATH=&#34;$PWD&#34; go test -a -tags gusset_pkgconfig -count=1 -timeout 15m ./...</code></pre></div>
 <p>Exited 0 with <strong>55 tests passed</strong> in the run of 2026-12-05.</p>
 <aside class="alert alert-caution"><p class="alert-title">Caution</p><p>The <code>-a</code> flag is required because Go&#39;s build cache does not track changes to external archives like <code>libgusset.a</code>. <code>go/gusset.pc</code> links Apple frameworks (<code>-framework Accelerate</code>, <code>-framework Metal</code>); on Linux machines point <code>PKG_CONFIG_PATH</code> to <code>go/linux</code>.</p>
 </aside>
@@ -370,6 +370,7 @@
       <span>Pages are rendered from the repository's markdown; <a class="underline hover:text-white" href="https://github.com/bharathvbcr/ojas/tree/main/docs" rel="noopener">the markdown is the source</a>.</span>
     </div>
   </footer>
+  <div id="refStatus" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
   <script src="../assets/reference.js"></script>
 </body>
 </html>

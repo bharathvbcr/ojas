@@ -237,7 +237,7 @@
 <hr>
 <h2 id="usage">Usage <a class="anchor" href="#usage" aria-label="Link to this section">#</a></h2>
 <h3 id="one-shot-fit--assignment">One-Shot Fit &amp; Assignment <a class="anchor" href="#one-shot-fit--assignment" aria-label="Link to this section">#</a></h3>
-<div class="code"><span class="code-lang">rust</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>use ojas_cluster::{emeans_assign, ClusterDevice, CpuMath, EmeansConfig, EmeansEngine};
+<div class="code"><span class="code-lang">rust</span><button type="button" class="copy">Copy</button><pre><code>use ojas_cluster::{emeans_assign, ClusterDevice, CpuMath, EmeansConfig, EmeansEngine};
 use ojas_core::{Budget, Tensor};
 
 let budget = Budget::new(256 * 1024 * 1024);
@@ -265,7 +265,7 @@ let (_one_shot_labels, _one_shot_obj) =
     emeans_assign(&amp;x, &amp;fit.centroids, cfg.spherical, engine.device(), &amp;budget)?;</code></pre></div>
 <h3 id="out-of-core-streaming-emeanssession">Out-of-Core Streaming (<code>EmeansSession</code>) <a class="anchor" href="#out-of-core-streaming-emeanssession" aria-label="Link to this section">#</a></h3>
 <p><a href="https://github.com/bharathvbcr/ojas/blob/main/ojas-cluster/src/session.rs" rel="noopener"><code>EmeansSession</code></a> accepts arbitrary <code>[m, d]</code> <code>F32</code> or <code>Bf16</code> (<code>Host</code> or <code>Mapped</code>) row chunks bounded by <code>1 &lt;= m &lt;= session.remaining_in_batch()</code>, returning <code>(AccumulateStep, Option&lt;Vec&lt;u32&gt;&gt;)</code> and producing a <code>0</code>-ULP bit-identical <a href="https://github.com/bharathvbcr/ojas/blob/main/ojas-cluster/src/lib.rs" rel="noopener"><code>EmeansFit</code></a> relative to <code>EmeansEngine::fit_with_init</code>:</p>
-<div class="code"><span class="code-lang">rust</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>use ojas_cluster::EmeansSession;
+<div class="code"><span class="code-lang">rust</span><button type="button" class="copy">Copy</button><pre><code>use ojas_cluster::EmeansSession;
 
 let mut session = EmeansSession::begin(&amp;engine, global_n, &amp;init_centroids, &amp;cfg)?;
 let num_epochs = session.recipe().epoch_rows.len();
@@ -341,6 +341,7 @@ let fit = session.finalize()?;</code></pre></div>
       <span>Pages are rendered from the repository's markdown; <a class="underline hover:text-white" href="https://github.com/bharathvbcr/ojas/tree/main/docs" rel="noopener">the markdown is the source</a>.</span>
     </div>
   </footer>
+  <div id="refStatus" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
   <script src="../assets/reference.js"></script>
 </body>
 </html>

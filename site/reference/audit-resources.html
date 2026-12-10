@@ -152,10 +152,10 @@
 <p>This file does not add behavior. It records what the current tree locks, and what it does not.</p>
 <h2 id="what-this-session-ran">What this session ran <a class="anchor" href="#what-this-session-ran" aria-label="Link to this section">#</a></h2>
 <p><strong>Verified.</strong> From <code>&lt;BASE&gt;/research/ojas</code>:</p>
-<div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>cargo test --workspace --release -- --test-threads=1</code></pre></div>
+<div class="code"><span class="code-lang">bash</span><button type="button" class="copy">Copy</button><pre><code>cargo test --workspace --release -- --test-threads=1</code></pre></div>
 <p>Exit 0 in 57s. 449 passed, 0 failed, 4 ignored. Doc-tests ran and contained no tests. The ignored tests are two <code>ojas-cpu</code> benches, one exact-golden case, and the wgpu bench. Feature <code>hip</code> was not enabled. Per-crate counts are in <code>docs/status.md</code>.</p>
 <p><strong>Verified.</strong> <code>cargo build -p ojas-gusset-engine</code>, then:</p>
-<div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>cd go &amp;&amp; PKG_CONFIG_PATH=&#34;$PWD&#34; go test -tags gusset_pkgconfig -count=1 -timeout 15m ./...</code></pre></div>
+<div class="code"><span class="code-lang">bash</span><button type="button" class="copy">Copy</button><pre><code>cd go &amp;&amp; PKG_CONFIG_PATH=&#34;$PWD&#34; go test -tags gusset_pkgconfig -count=1 -timeout 15m ./...</code></pre></div>
 <p>Exit 0, test time 1.443s. The output did not show a Go compile after the archive rebuild, so that run may have reused a cached test binary. A second run with <code>-a</code> (required by the comment in <code>go/api.go</code>, because the cache does not track <code>libgusset.a</code>) also exited 0, test time 3.417s. <code>go test -tags gusset_pkgconfig -list &#39;^Test&#39; ./...</code> lists 27 tests, including <code>TestCloseRacingAnInFlightStepLeavesOnePool</code>, <code>TestConcurrentSessionStress</code>, and <code>TestPoisonDropsSession</code>.</p>
 <p><strong>Reported.</strong> A prior lane on 2026-10-01 ran tessl <code>shared_event_timeout_poison_rejects_further_encode</code> in release: 1 passed, 110 filtered. This session did not run tessl&#39;s suite.</p>
 <h2 id="crash">Crash <a class="anchor" href="#crash" aria-label="Link to this section">#</a></h2>
@@ -283,6 +283,7 @@
       <span>Pages are rendered from the repository's markdown; <a class="underline hover:text-white" href="https://github.com/bharathvbcr/ojas/tree/main/docs" rel="noopener">the markdown is the source</a>.</span>
     </div>
   </footer>
+  <div id="refStatus" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
   <script src="../assets/reference.js"></script>
 </body>
 </html>

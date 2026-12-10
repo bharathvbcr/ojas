@@ -847,7 +847,7 @@ func codeBlock(lang, code string) string {
 	if lang != "" {
 		label = fmt.Sprintf("<span class=\"code-lang\">%s</span>", html.EscapeString(lang))
 	}
-	return fmt.Sprintf("<div class=\"code\">%s<button type=\"button\" class=\"copy\" aria-label=\"Copy code\">Copy</button><pre><code>%s</code></pre></div>\n", label, esc)
+	return fmt.Sprintf("<div class=\"code\">%s<button type=\"button\" class=\"copy\">Copy</button><pre><code>%s</code></pre></div>\n", label, esc)
 }
 
 var (
@@ -1523,6 +1523,7 @@ const footer = `  <footer class="border-t border-white/10 bg-black py-8 mt-16 te
       <span>Pages are rendered from the repository's markdown; <a class="underline hover:text-white" href="https://github.com/bharathvbcr/ojas/tree/main/docs" rel="noopener">the markdown is the source</a>.</span>
     </div>
   </footer>
+  <div id="refStatus" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
   <script src="../assets/reference.js"></script>
 </body>
 </html>

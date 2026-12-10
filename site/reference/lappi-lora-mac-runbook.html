@@ -162,7 +162,7 @@
 </tbody></table></div>
 <p>Also queued at the lock: pid 30722, a <code>saved-mem-torch</code> mac_heavy wrapper that is not this session&#39;s and not tessl&#39;s (<code>BUILD_REPORT-a6.md</code> section 4 item 7, section 5). Leave it. A job started behind it waits [V].</p>
 <p>Run order for blocker 2, with the load override only for the CPU batch (the variable is read by <code>mac_heavy.sh</code>, which the scripts call; whether the script forwards your environment is [I], check <code>owner-merge.sh</code> line 81 context):</p>
-<div class="code"><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>! MAC_HEAVY_MAX_LOAD=&lt;n&gt; bash backups/a6-tools/owner-merge.sh</code></pre></div>
+<div class="code"><button type="button" class="copy">Copy</button><pre><code>! MAC_HEAVY_MAX_LOAD=&lt;n&gt; bash backups/a6-tools/owner-merge.sh</code></pre></div>
 <p><strong>Phase A (the ojas-train import) is BLOCKED on the Lappi freeze sha.</strong> <code>backups/a6-tools/owner-phase-a-import.sh</code> is <strong>planned</strong>: it does not exist yet [V <code>ls</code>, no such file]. It needs Lappi to land wave-l1/l2 and freeze <code>qd-train/src/{step,trainer,schedule,recipe,adamw,mock,run_control,pyjson,lib}.rs</code> (ft-b5e64557 criterion 2; <code>BUILD_REPORT-a6.md</code> section 5). Until it exists there is no ojas trainer for the Tape, and steps 2, 4, 5 and 6 below cannot start.</p>
 <p>Also pending before any training step (Lappi <code>campaign/lora-2b-preregistered.json</code> amendment 3 [V]): the v5r shards are <strong>withdrawn</strong>. LoRA-2B trains on a shard set rebuilt under the v6 data rules. The new shard paths, hashes and <code>max_width</code> are <code>pending_before_step_0</code>, as are a passing <code>qd-train-data</code> containment check and <code>qd-prereg-bind</code>. If the width distribution changes, N is re-derived by amendment 2&#39;s rule. Until that later amendment is committed, &#34;no LoRA-2B run is a registered row&#34;. The mechanics check on ft-da2c4ab1&#39;s last criterion names v5r train-shard rows: re-confirm which shard set it may read before running it.</p>
 <h2 id="1-fables-order">1. Fable&#39;s order <a class="anchor" href="#1-fables-order" aria-label="Link to this section">#</a></h2>
@@ -189,7 +189,7 @@
 <tr><td>Not covered</td><td>D17 and the span head (the arm scores every position through the fused tied head), real data, the provider and torch comparison rows [V README &#34;What this does not show&#34;]</td></tr>
 </tbody></table></div>
 <p>The same row can be re-taken. This is the command the handoff gives, and the test arm exists [V <code>gpu_memory_rows.rs:163</code> (it was <code>:114</code> on 2026-10-17); env vars <code>QWEN35_MEM_ARM</code>, <code>QWEN35_MEM_TOKENS</code>, <code>QWEN35_MEM_CKPT</code> (<code>on</code> default or <code>off</code>), <code>QWEN35_MEM_SNAPSHOT</code>]:</p>
-<div class="code"><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>QWEN35_MEM_ARM=tape-lora QWEN35_MEM_TOKENS=9638 \
+<div class="code"><button type="button" class="copy">Copy</button><pre><code>QWEN35_MEM_ARM=tape-lora QWEN35_MEM_TOKENS=9638 \
 bash &lt;BASE&gt;/research/Lappi-decision/tools/mac_heavy.sh lora-mem-row-2b-9638 \
   cargo test --manifest-path &lt;BASE&gt;/research/ojas/Cargo.toml -p ojas-qwen35 --release \
   --test gpu_memory_rows -- --ignored --test-threads=1 --nocapture gpu_memory_row</code></pre></div>
@@ -311,6 +311,7 @@ bash &lt;BASE&gt;/research/Lappi-decision/tools/mac_heavy.sh lora-mem-row-2b-963
       <span>Pages are rendered from the repository's markdown; <a class="underline hover:text-white" href="https://github.com/bharathvbcr/ojas/tree/main/docs" rel="noopener">the markdown is the source</a>.</span>
     </div>
   </footer>
+  <div id="refStatus" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
   <script src="../assets/reference.js"></script>
 </body>
 </html>

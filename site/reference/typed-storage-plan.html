@@ -190,7 +190,7 @@
 </li>
 </ul>
 <h2 id="api-shape-ojas-core">API shape (ojas-core) <a class="anchor" href="#api-shape-ojas-core" aria-label="Link to this section">#</a></h2>
-<div class="code"><span class="code-lang">rust</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>enum Payload {
+<div class="code"><span class="code-lang">rust</span><button type="button" class="copy">Copy</button><pre><code>enum Payload {
     Host(HostData),
     Device(Arc&lt;dyn DeviceBuffer&gt;),
 }
@@ -285,7 +285,7 @@ enum HostData {
 </ul>
 <h2 id="step-1-api-exact-patch-call-sites-against-this">Step 1 API (exact; patch call sites against this) <a class="anchor" href="#step-1-api-exact-patch-call-sites-against-this" aria-label="Link to this section">#</a></h2>
 <p>Every length is a count of <strong>elements</strong>. Byte offsets (<code>byte_offset</code>, <code>view</code>, <code>narrow</code>, <code>storage_len</code>) stay in bytes. <code>storage_len</code> is the element count times <code>dtype.size()</code>.</p>
-<div class="code"><span class="code-lang">rust</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>/// Sealed. Implemented for f32 (DType::F32) and u32 (DType::U32).
+<div class="code"><span class="code-lang">rust</span><button type="button" class="copy">Copy</button><pre><code>/// Sealed. Implemented for f32 (DType::F32) and u32 (DType::U32).
 pub trait HostElement: Copy + Default + private::Sealed { const DTYPE: DType; }
 
 impl Tensor {
@@ -532,6 +532,7 @@ impl Tensor {
       <span>Pages are rendered from the repository's markdown; <a class="underline hover:text-white" href="https://github.com/bharathvbcr/ojas/tree/main/docs" rel="noopener">the markdown is the source</a>.</span>
     </div>
   </footer>
+  <div id="refStatus" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
   <script src="../assets/reference.js"></script>
 </body>
 </html>

@@ -245,7 +245,7 @@
 <li>HIP is a copy probe that does not implement <code>Backend</code>.
 </li>
 </ul>
-<div class="code"><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>Status:          Kernel set, backends, nanolab model, trainer, adaptive resource planning and Go API built; remaining gaps in docs/pytorch-parity-plan.md
+<div class="code"><button type="button" class="copy">Copy</button><pre><code>Status:          Kernel set, backends, nanolab model, trainer, adaptive resource planning and Go API built; remaining gaps in docs/pytorch-parity-plan.md
 Host Target:     Apple M5 Pro (Metal 4), macOS 27 (Darwin 27.0.0 arm64)
 Interactive App: https://ojas.vbcr.dev (Alternate: https://bharath.vbcr.dev/ojas)
 License:         MIT OR Apache-2.0</code></pre></div>
@@ -613,7 +613,7 @@ License:         MIT OR Apache-2.0</code></pre></div>
 <tr><td><code>$BASE/research/sparsl</code></td><td><a href="https://github.com/bharathvbcr/sparsl" rel="noopener">bharathvbcr/sparsl</a></td><td>optional. No ojas manifest depends on it; clone it only to work on the sparse extension.</td></tr>
 </tbody></table></div>
 <p>All three required repositories are public. The checkout directory must be named <code>ojas</code>, with <code>tessl</code> beside it and <code>gusset</code> at <code>../../devtools/gusset</code> from it, because tessl depends back on <code>../ojas</code>:</p>
-<div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>mkdir -p &#34;$BASE/research&#34; &#34;$BASE/devtools&#34;
+<div class="code"><span class="code-lang">bash</span><button type="button" class="copy">Copy</button><pre><code>mkdir -p &#34;$BASE/research&#34; &#34;$BASE/devtools&#34;
 git clone https://github.com/bharathvbcr/ojas.git   &#34;$BASE/research/ojas&#34;
 git clone https://github.com/bharathvbcr/tessl.git  &#34;$BASE/research/tessl&#34;
 git clone https://github.com/bharathvbcr/gusset.git &#34;$BASE/devtools/gusset&#34;</code></pre></div>
@@ -632,7 +632,7 @@ git clone https://github.com/bharathvbcr/gusset.git &#34;$BASE/devtools/gusset&#
 </li>
 </ul>
 <h3 id="set-up-by-hand">Set up by hand <a class="anchor" href="#set-up-by-hand" aria-label="Link to this section">#</a></h3>
-<div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>BASE=~/Code   # any directory
+<div class="code"><span class="code-lang">bash</span><button type="button" class="copy">Copy</button><pre><code>BASE=~/Code   # any directory
 mkdir -p &#34;$BASE/research&#34; &#34;$BASE/devtools&#34;
 git clone https://github.com/bharathvbcr/ojas.git   &#34;$BASE/research/ojas&#34;
 git clone https://github.com/bharathvbcr/tessl.git  &#34;$BASE/research/tessl&#34;
@@ -645,7 +645,7 @@ cargo clippy --workspace --all-targets -- -D warnings</code></pre></div>
 <p>Then run the tests in <a href="#verification--test-commands">Verification &amp; Test Commands</a>. On a Mac without a Metal 4 GPU, do what the macOS CI job does: <code>OJAS_ALLOW_NO_GPU=1 cargo test --workspace --release --exclude ojas-metal --no-fail-fast -- --test-threads=1</code>. That variable turns a GPU backend that fails to open into a printed <code>SKIP</code> instead of a failure, so do not set it on a machine whose GPU results you are reporting.</p>
 <h3 id="agent-set-up-prompt">Agent set-up prompt <a class="anchor" href="#agent-set-up-prompt" aria-label="Link to this section">#</a></h3>
 <p>Paste this into a coding agent (Claude Code, Codex, Cursor and the like), started either inside an existing ojas checkout or in an empty directory that should become <code>$BASE</code>. It stops after the layout check and clippy; the full test suites (CI gives them 60 to 90 minutes) run only when you ask.</p>
-<div class="code"><span class="code-lang">text</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>Set up the ojas workspace and the sibling repositories it builds against. Run every
+<div class="code"><span class="code-lang">text</span><button type="button" class="copy">Copy</button><pre><code>Set up the ojas workspace and the sibling repositories it builds against. Run every
 command yourself, and report what passed and what failed with the actual output.
 Do not guess a path, version or command: read it from the files named below.
 
@@ -713,13 +713,13 @@ Do not guess a path, version or command: read it from the files named below.
 <hr>
 <h2 id="verification--test-commands">Verification &amp; Test Commands <a class="anchor" href="#verification--test-commands" aria-label="Link to this section">#</a></h2>
 <p>The per-crate command below is how the counts above were produced (see <code>docs/data/test-runs.json</code>). CI gates on <code>cargo clippy --workspace --all-targets -- -D warnings</code> and <code>./scripts/fmt_check.sh</code> (use it, not <code>cargo fmt --all</code>, which also formats the tessl and gusset path dependencies). Every command needs the sibling checkouts from <a href="#quick-start">Quick start</a> on every OS. The real Metal tests need macOS with a Metal 4 GPU; <code>ojas-qwen35</code> is empty off macOS.</p>
-<div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code># Run one crate&#39;s suite in release mode (how docs/status.md counts are taken)
+<div class="code"><span class="code-lang">bash</span><button type="button" class="copy">Copy</button><pre><code># Run one crate&#39;s suite in release mode (how docs/status.md counts are taken)
 cargo test -p ojas-model --release --no-fail-fast -- --test-threads=1
 
 # Run the complete workspace test suite in release mode
 cargo test --workspace --release -- --test-threads=1</code></pre></div>
 <h3 id="in-process-go-client-tests">In-Process Go Client Tests <a class="anchor" href="#in-process-go-client-tests" aria-label="Link to this section">#</a></h3>
-<div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code># 1. Build the umbrella Rust static library archive
+<div class="code"><span class="code-lang">bash</span><button type="button" class="copy">Copy</button><pre><code># 1. Build the umbrella Rust static library archive
 cargo build -p ojas-gusset-engine
 
 # 2. Run the Go tests with pkg-config linking against target/debug/libgusset.a
@@ -826,6 +826,7 @@ cd go &amp;&amp; PKG_CONFIG_PATH=&#34;$PWD&#34; go test -a -tags gusset_pkgconfi
       <span>Pages are rendered from the repository's markdown; <a class="underline hover:text-white" href="https://github.com/bharathvbcr/ojas/tree/main/docs" rel="noopener">the markdown is the source</a>.</span>
     </div>
   </footer>
+  <div id="refStatus" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
   <script src="../assets/reference.js"></script>
 </body>
 </html>

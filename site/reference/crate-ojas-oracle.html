@@ -258,7 +258,7 @@
 <p>Tensor names are nanolab <code>state_dict</code> keys (§2): <code>_orig_mod.</code> stripped, <code>lm_head.weight</code> not stored (the exporter first checks it is bit-equal to <code>tok_emb.weight</code>), all F32.</p>
 <h2 id="regenerating">Regenerating <a class="anchor" href="#regenerating" aria-label="Link to this section">#</a></h2>
 <p>Interpreter: <code>/opt/homebrew/opt/python@3.14/bin/python3.14</code> (Python 3.14.7, torch 2.13.0, numpy 2.4.6, safetensors 0.8.0), the one <code>bench/</code> uses. nanolab is read from the checkout named by <code>OJAS_NANOLAB_ROOT</code> (required; unset is an error naming it) with bytecode writing off. CPU only.</p>
-<div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code># every tiny fixture, in order (about 7 s)
+<div class="code"><span class="code-lang">bash</span><button type="button" class="copy">Copy</button><pre><code># every tiny fixture, in order (about 7 s)
 bash ojas-oracle/python/regen_tiny.sh
 # the same twice, failing unless every file is byte-identical
 bash ojas-oracle/python/check_determinism.sh 2
@@ -299,7 +299,7 @@ cargo test -p ojas-oracle --release --test golden -- --ignored   # checks it aga
 </tbody></table></div>
 <h2 id="enabling-the-model-parity-tests">Enabling the model parity tests <a class="anchor" href="#enabling-the-model-parity-tests" aria-label="Link to this section">#</a></h2>
 <p>ojas-oracle depends on no model crate. ojas-model (items 8–9) takes <code>ojas-oracle</code> as a dev-dependency (no cycle: ojas-oracle depends on ojas-core and ojas-io only) and implements <code>ojas_oracle::parity::ParityModel</code> in its tests. The real adapter is <code>Device&lt;B&gt;</code> (<code>ojas-model/tests/oracle_parity.rs:243</code>); the sketch below shows its shape:</p>
-<div class="code"><span class="code-lang">rust</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>// ojas-model/tests/oracle_parity.rs
+<div class="code"><span class="code-lang">rust</span><button type="button" class="copy">Copy</button><pre><code>// ojas-model/tests/oracle_parity.rs
 use ojas_oracle::golden::{GradsAt, TensorSet, TokenBatch, TrainSetup};
 use ojas_oracle::parity::{self, ParityModel};
 
@@ -350,6 +350,7 @@ impl ParityModel for Cpu {
       <span>Pages are rendered from the repository's markdown; <a class="underline hover:text-white" href="https://github.com/bharathvbcr/ojas/tree/main/docs" rel="noopener">the markdown is the source</a>.</span>
     </div>
   </footer>
+  <div id="refStatus" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
   <script src="../assets/reference.js"></script>
 </body>
 </html>

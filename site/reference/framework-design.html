@@ -389,7 +389,7 @@
 </li>
 </ul>
 <h2 id="8-trait-and-tape-additions">8. Trait and Tape additions <a class="anchor" href="#8-trait-and-tape-additions" aria-label="Link to this section">#</a></h2>
-<div class="code"><span class="code-lang">rust</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>// ojas-core Backend
+<div class="code"><span class="code-lang">rust</span><button type="button" class="copy">Copy</button><pre><code>// ojas-core Backend
 fn sync(&amp;self) -&gt; Result&lt;(), OjasError&gt; { Ok(()) }                                          // T1
 fn accumulate_grad(&amp;self, acc: &amp;mut Tensor, grad: &amp;Tensor) -&gt; Result&lt;(), OjasError&gt;;         // T2: acc += grad
 fn linear_cross_entropy_mean(&amp;self, input: &amp;Tensor /*[N,d]*/, weight: &amp;Tensor /*[V,d]*/,       // T3
@@ -547,6 +547,7 @@ pub fn linear_cross_entropy(&amp;mut self, x: Var, w: Var, targets: Tensor,
       <span>Pages are rendered from the repository's markdown; <a class="underline hover:text-white" href="https://github.com/bharathvbcr/ojas/tree/main/docs" rel="noopener">the markdown is the source</a>.</span>
     </div>
   </footer>
+  <div id="refStatus" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
   <script src="../assets/reference.js"></script>
 </body>
 </html>

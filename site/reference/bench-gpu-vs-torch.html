@@ -1558,7 +1558,7 @@
 </li>
 </ol>
 <h2 id="reproduce">Reproduce <a class="anchor" href="#reproduce" aria-label="Link to this section">#</a></h2>
-<div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>bash bench/run_paired.sh 5                    # run A protocol
+<div class="code"><span class="code-lang">bash</span><button type="button" class="copy">Copy</button><pre><code>bash bench/run_paired.sh 5                    # run A protocol
 BENCH_ITERS=30 bash bench/run_paired.sh 5     # runs B and C
 go run scripts/benchreport/main.go aggregate \
     bench/results/2026-10-01/runA bench/results/2026-10-01/runB bench/results/2026-10-01/runC   # direction table</code></pre></div>
@@ -1618,6 +1618,7 @@ go run scripts/benchreport/main.go aggregate \
       <span>Pages are rendered from the repository's markdown; <a class="underline hover:text-white" href="https://github.com/bharathvbcr/ojas/tree/main/docs" rel="noopener">the markdown is the source</a>.</span>
     </div>
   </footer>
+  <div id="refStatus" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
   <script src="../assets/reference.js"></script>
 </body>
 </html>

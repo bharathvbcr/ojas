@@ -1,11 +1,38 @@
 (function () {
+  // Shared status live region for polite screen reader announcements.
+  var statusEl = document.getElementById('refStatus');
+  var statusTimer;
+  function announce(msg) {
+    if (!statusEl) return;
+    clearTimeout(statusTimer);
+    statusEl.textContent = '';
+    statusTimer = setTimeout(function () {
+      statusEl.textContent = msg;
+    }, 20);
+  }
+
   // Copy buttons on code blocks.
   document.querySelectorAll('.code .copy').forEach(function (btn) {
+    var resetTimer;
     btn.addEventListener('click', function () {
-      var code = btn.parentElement.querySelector('code');
-      var done = function () { btn.textContent = 'Copied'; setTimeout(function () { btn.textContent = 'Copy'; }, 1500); };
-      if (navigator.clipboard && window.isSecureContext) {
-        navigator.clipboard.writeText(code.textContent).then(done, function () {});
+      var code = btn.parentElement && btn.parentElement.querySelector('code');
+      var fail = function () {
+        announce('Copy failed. Select the code and copy it manually.');
+      };
+      var done = function () {
+        btn.textContent = 'Copied';
+        clearTimeout(resetTimer);
+        resetTimer = setTimeout(function () { btn.textContent = 'Copy'; }, 1500);
+        announce('Code copied to clipboard');
+      };
+      if (code && navigator.clipboard && navigator.clipboard.writeText && window.isSecureContext) {
+        try {
+          navigator.clipboard.writeText(code.textContent).then(done, fail);
+        } catch (e) {
+          fail();
+        }
+      } else {
+        fail();
       }
     });
   });
