@@ -121,7 +121,9 @@ fn scale(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec
 fn vr_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let i = lane_index(wg, nwg, lid);
     if (i >= pw(0u)) { return; }
-    let s = sigmoid(x2[0]);
+    let lam = x2[0];
+    report(lam);
+    let s = sigmoid(lam);
     put0(i, (1.0 - s) * x0[i] + s * x1[i]);
 }
 
@@ -130,7 +132,9 @@ fn vr_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: ve
 fn vr_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let i = lane_index(wg, nwg, lid);
     if (i >= pw(0u)) { return; }
-    let s = sigmoid(x2[0]);
+    let lam = x2[0];
+    report(lam);
+    let s = sigmoid(lam);
     let g = x0[i];
     put0(i, (1.0 - s) * g);
     put1(i, s * g);

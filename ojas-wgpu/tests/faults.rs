@@ -99,3 +99,82 @@ fn adamw_fault_is_named_at_every_kind_of_sync_point() {
     );
     g.sync().unwrap();
 }
+
+#[test]
+fn cross_entropy_non_target_neg_inf_faults_with_and_without_ignored_rows() {
+    let g = &fresh();
+    g.sync().unwrap();
+
+    // Case 1: no ignored rows, -inf at a non-target logit.
+    let logits_no_ignore = g
+        .upload(
+            &Tensor::from_f32(
+                &[1.0, f32::NEG_INFINITY, 0.5, -0.5, 0.2, 0.4, 0.6, 0.8],
+                &[2, 4],
+                host_budget(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let targets_no_ignore = g.upload(&host_u32(&[0, 3], &[2])).unwrap();
+
+    let _ = g
+        .cross_entropy_mean_forward(&logits_no_ignore, &targets_no_ignore, None)
+        .unwrap();
+    assert_eq!(nonfinite_op(g.sync()), "cross_entropy_mean_forward");
+
+    let _ = g
+        .cross_entropy_mean_backward(&logits_no_ignore, &targets_no_ignore, None)
+        .unwrap();
+    assert_eq!(nonfinite_op(g.sync()), "cross_entropy_mean_backward");
+
+    // Case 2: with an ignored row, -inf at a non-target logit in an active row
+    // and -inf inside the ignored row itself.
+    let targets_with_ignore = g.upload(&host_u32(&[0, 99], &[2])).unwrap();
+    let logits_in_ignored_row = g
+        .upload(
+            &Tensor::from_f32(
+                &[1.0, 0.2, 0.5, -0.5, 0.2, 0.4, f32::NEG_INFINITY, 0.8],
+                &[2, 4],
+                host_budget(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+    for logits in [&logits_no_ignore, &logits_in_ignored_row] {
+        let _ = g
+            .cross_entropy_mean_forward(logits, &targets_with_ignore, Some(99))
+            .unwrap();
+        assert_eq!(nonfinite_op(g.sync()), "cross_entropy_mean_forward");
+
+        let _ = g
+            .cross_entropy_mean_backward(logits, &targets_with_ignore, Some(99))
+            .unwrap();
+        assert_eq!(nonfinite_op(g.sync()), "cross_entropy_mean_backward");
+    }
+    g.sync().unwrap();
+}
+
+#[test]
+fn value_residual_infinite_lambda_faults_in_forward_and_backward() {
+    let g = &fresh();
+    g.sync().unwrap();
+
+    let v = g.upload(&host(4200, &[4, 8])).unwrap();
+    let v0 = g.upload(&host(4201, &[4, 8])).unwrap();
+    let gy = g.upload(&host(4202, &[4, 8])).unwrap();
+
+    for lam_val in [f32::INFINITY, f32::NEG_INFINITY] {
+        let lam = g
+            .upload(&Tensor::from_f32(&[lam_val], &[1], host_budget()).unwrap())
+            .unwrap();
+
+        let _ = g.value_residual_blend_forward(&v, &v0, &lam).unwrap();
+        assert_eq!(nonfinite_op(g.sync()), "value_residual_blend_forward");
+
+        let _ = g.value_residual_blend_backward(&v, &v0, &lam, &gy).unwrap();
+        assert_eq!(nonfinite_op(g.sync()), "value_residual_blend_backward");
+    }
+    g.sync().unwrap();
+}

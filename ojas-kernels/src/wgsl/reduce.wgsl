@@ -56,7 +56,9 @@ fn sum_finish(@builtin(local_invocation_id) lid: vec3<u32>) {
     if (lid.x == 0u) {
         var out = total / pf(2u);
         if (pw(1u) == 1u) {
-            let s = sigmoid(x1[0]);
+            let lam = x1[0];
+            report(lam);
+            let s = sigmoid(lam);
             out = total * s * (1.0 - s);
         }
         report(out);

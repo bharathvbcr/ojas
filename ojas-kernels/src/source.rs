@@ -251,7 +251,7 @@ fn attention_source(tiles: AttentionTiles) -> Result<String, OjasError> {
     fwd_dots.push_str("            }\n        }\n");
     for c in 0..fkpt {
         fwd_dots.push_str(&format!(
-            "        {{\n            let jj = part * FKPT + {c}u;\n            var sv = NEG;\n            if (live_row && live_key(qi, kb + jj)) {{\n                sv = hsum(fdot{c}) * scale;\n                if (nonfinite(sv)) {{\n                    raise();\n                    sv = NEG;\n                }}\n            }}\n            f_p[r * FKP + jj] = sv;\n            bmax = max(bmax, sv);\n        }}\n"
+            "        {{\n            let jj = part * FKPT + {c}u;\n            var sv = 0.0;\n            if (live_row && live_key(qi, kb + jj)) {{\n                let sc = hsum(fdot{c}) * scale;\n                if (nonfinite(sc)) {{\n                    raise();\n                }} else {{\n                    sv = sc;\n                    live_mask = live_mask | (1u << {c}u);\n                    if (has_bmax) {{\n                        bmax = max(bmax, sc);\n                    }} else {{\n                        bmax = sc;\n                        has_bmax = true;\n                    }}\n                }}\n            }}\n            f_p[r * FKP + jj] = sv;\n        }}\n"
         ));
     }
 

@@ -56,7 +56,6 @@ const BB: u32 = {{BB}}u;
 const BBP: u32 = {{BBP}}u;
 const BKPT: u32 = {{BKPT}}u;
 const BWG: u32 = {{BWG}}u;
-const NEG: f32 = -3.0e38;
 
 // attn_bwd_dr reads O through `aq` and the forward's lse through `astats`.
 @group(0) @binding(2) var<storage, read> aq: array<f32>;
@@ -251,8 +250,9 @@ fn fwd_core(qblock: u32, bh: u32, lane: u32) -> Fwd {
         f_q[(e / DP4) * SP + e % DP4] = ld4_q(base, q0 + e / DP4, (e % DP4) * 4u);
     }
     var st: Fwd;
-    st.m = NEG;
+    st.m = 0.0;
     st.l = 0.0;
+    var has_seen = false;
 {{FWD_ACC_INIT}}    let kend = min(time, q0 + FQ);
     let row_first = first_key(qi);
     for (var kb = (first_key(q0) / FK) * FK; kb < kend; kb = kb + FK) {
@@ -261,18 +261,30 @@ fn fwd_core(qblock: u32, bh: u32, lane: u32) -> Fwd {
             f_kv[(e / DP4) * SP + e % DP4] = ld4_k(kvb, kb + e / DP4, (e % DP4) * 4u);
         }
         workgroupBarrier();
-        var bmax = NEG;
+        var bmax = 0.0;
+        var has_bmax = false;
+        var live_mask = 0u;
         let q_row = r * SP;
 {{FWD_DOTS}}        f_red[r * PARTS + part] = bmax;
+        f_red2[r * PARTS + part] = select(0.0, 1.0, has_bmax);
         workgroupBarrier();
         var m_new = st.m;
+        var has_new = has_seen;
         for (var p = 0u; p < PARTS; p = p + 1u) {
-            m_new = max(m_new, f_red[r * PARTS + p]);
+            if (f_red2[r * PARTS + p] != 0.0) {
+                let pm = f_red[r * PARTS + p];
+                if (has_new) {
+                    m_new = max(m_new, pm);
+                } else {
+                    m_new = pm;
+                    has_new = true;
+                }
+            }
         }
         // A row that has seen nothing has a zero accumulator; its rescale is
-        // exactly 0, never exp(NEG - NEG).
+        // exactly 0, never exp(st.m - m_new).
         var alpha = 0.0;
-        if (st.m != NEG) {
+        if (has_seen) {
             alpha = exp(st.m - m_new);
         }
         var psum = 0.0;
@@ -280,12 +292,13 @@ fn fwd_core(qblock: u32, bh: u32, lane: u32) -> Fwd {
             let jj = part * FKPT + c;
             let sv = f_p[r * FKP + jj];
             var p = 0.0;
-            if (sv != NEG) {
+            if ((live_mask & (1u << c)) != 0u) {
                 p = exp(sv - m_new);
             }
             f_p[r * FKP + jj] = p;
             psum = psum + p;
         }
+        workgroupBarrier();
         f_red2[r * PARTS + part] = psum;
         workgroupBarrier();
         for (var e = lane; e < FK * DP4; e = e + FWG) {
@@ -298,6 +311,7 @@ fn fwd_core(qblock: u32, bh: u32, lane: u32) -> Fwd {
         }
         st.l = st.l * alpha + bsum;
         st.m = m_new;
+        has_seen = has_new;
 {{FWD_ACC_SCALE}}        if (live_row && qi >= kb && row_first < kb + FK) {
             var jstart = 0u;
             if (row_first > kb) {
