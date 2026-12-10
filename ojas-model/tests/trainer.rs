@@ -1439,3 +1439,33 @@ fn a_save_that_settles_into_a_lost_device_leaves_the_checkpoint_alone() {
     assert_eq!(t.state(), TrainState::Poisoned);
     assert_eq!(ckpt_files(&dirs.ckpt()), at_one);
 }
+
+/// A backend that refuses a required trainer op fails at `Trainer::new` with
+/// `OjasError::Unsupported` before uploading model weights or wasting any
+/// forward/backward compute.
+#[test]
+fn trainer_new_preflight_refuses_unsupported_backend_ops_before_stepping() {
+    for op in ["clip_grad_norm", "rope_half_split_forward"] {
+        let (_tmp, bin) = token_bin(20_000, 256);
+        let probe = Probe::new(exact(1 << 30));
+        probe.fail(op, 0, Fault::Unsupported);
+        let err = match Trainer::new(&probe, ModelSpec::tiny(), &host_params(5), bin, config(1)) {
+            Ok(_) => panic!("Trainer::new succeeded despite unsupported {op}"),
+            Err(err) => err,
+        };
+        assert!(
+            matches!(err, OjasError::Unsupported { op: got, .. } if got == op),
+            "{op}: got {err:?}"
+        );
+        assert_eq!(
+            probe.count("embedding_forward"),
+            0,
+            "{op}: forward ran despite preflight refusal"
+        );
+        assert_eq!(
+            probe.budget().live_bytes().unwrap(),
+            0,
+            "{op}: weights leaked after preflight refusal"
+        );
+    }
+}
