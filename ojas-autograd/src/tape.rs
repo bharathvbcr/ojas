@@ -10,9 +10,9 @@
 //! checkpointing).
 
 use ojas_core::{
-    checked_product, inverse_permutation, permute_output_shape, AffineGrad, AttentionOpts, Backend,
-    BackendId, CeChunk, CeGrads, Conv2dParams, ConvGrad, ConvTranspose2dParams, GdnInputs,
-    OjasError, PlacedAffine, RunningStats, Tensor,
+    checked_product, inverse_permutation, permute_output_shape, AffineGrad, AttentionOpts,
+    AutocastPolicy, Backend, BackendId, CeChunk, CeGrads, Conv2dParams, ConvGrad,
+    ConvTranspose2dParams, DType, GdnInputs, OjasError, PlacedAffine, RunningStats, Tensor,
 };
 use ojas_cpu::CpuBackend;
 
@@ -43,6 +43,9 @@ enum Rec {
     Linear {
         x: usize,
         w: usize,
+        /// Native `DType::Bf16` activation saved by forward under BF16 autocast
+        /// so backward reuses it directly without re-casting from FP32.
+        saved_x: Option<Tensor>,
     },
     /// `x @ dequant(q)^T` over a frozen, resident affine-quantised weight
     /// ([`Tape::linear_q`]). The record holds `q` (three shared tensors, the
@@ -52,6 +55,7 @@ enum Rec {
     LinearQ {
         x: usize,
         q: PlacedAffine,
+        saved_x: Option<Tensor>,
     },
     Rms {
         x: usize,
@@ -384,8 +388,16 @@ impl Rec {
                 table: m(table),
                 ids,
             },
-            Rec::Linear { x, w } => Rec::Linear { x: m(x), w: m(w) },
-            Rec::LinearQ { x, q } => Rec::LinearQ { x: m(x), q },
+            Rec::Linear { x, w, .. } => Rec::Linear {
+                x: m(x),
+                w: m(w),
+                saved_x: None,
+            },
+            Rec::LinearQ { x, q, .. } => Rec::LinearQ {
+                x: m(x),
+                q,
+                saved_x: None,
+            },
             Rec::Rms { x, w, eps } => Rec::Rms {
                 x: m(x),
                 w: m(w),
@@ -657,6 +669,7 @@ impl Rec {
     /// which a replay computes again.
     fn stripped(mut self) -> Self {
         match &mut self {
+            Rec::Linear { saved_x, .. } | Rec::LinearQ { saved_x, .. } => *saved_x = None,
             Rec::Sdpa { lse, .. } | Rec::Attn { lse, .. } => *lse = None,
             Rec::Gate { scales, .. } => *scales = None,
             Rec::Gdn { checkpoints, .. } => *checkpoints = None,
@@ -689,6 +702,7 @@ struct Segment {
 /// instead. Gradients are whatever that backend returns.
 pub struct Tape<B: Backend = CpuBackend> {
     backend: B,
+    autocast_policy: AutocastPolicy,
     values: Vec<Tensor>,
     grads: Vec<Option<Tensor>>,
     ops: Vec<Rec>,
@@ -702,6 +716,7 @@ impl<B: Backend> Tape<B> {
     pub fn new(backend: B) -> Self {
         Self {
             backend,
+            autocast_policy: AutocastPolicy::ExactF32,
             values: Vec::new(),
             grads: Vec::new(),
             ops: Vec::new(),
@@ -710,8 +725,47 @@ impl<B: Backend> Tape<B> {
         }
     }
 
+    /// Create a tape with an explicit [`AutocastPolicy`].
+    ///
+    /// Never silently falls back: if `policy.native_bf16_activations()` is true
+    /// and `!backend.bf16_operands()`, returns [`OjasError::Unsupported`].
+    pub fn with_autocast_policy(backend: B, policy: AutocastPolicy) -> Result<Self, OjasError> {
+        policy.validate()?;
+        if policy.native_bf16_activations() && !backend.bf16_operands() {
+            return Err(OjasError::Unsupported {
+                op: "Tape::with_autocast_policy",
+                detail: "backend does not support native Bf16 operands".to_string(),
+            });
+        }
+        Ok(Self {
+            backend,
+            autocast_policy: policy,
+            values: Vec::new(),
+            grads: Vec::new(),
+            ops: Vec::new(),
+            segments: Vec::new(),
+            in_segment: false,
+        })
+    }
+
     pub fn backend(&self) -> &B {
         &self.backend
+    }
+
+    /// The tape's configured [`AutocastPolicy`].
+    pub fn autocast_policy(&self) -> AutocastPolicy {
+        self.autocast_policy
+    }
+
+    fn native_bf16(&self, op_dtype: DType, tensor: &Tensor) -> Result<Option<Tensor>, OjasError> {
+        if self.autocast_policy.native_bf16_activations()
+            && op_dtype == DType::Bf16
+            && tensor.dtype() != DType::Bf16
+        {
+            Ok(Some(self.backend.to_bf16(tensor)?))
+        } else {
+            Ok(None)
+        }
     }
 
     /// Drop recorded values, gradients, ops and checkpointed segments so the
@@ -830,7 +884,11 @@ impl<B: Backend> Tape<B> {
     pub fn linear(&mut self, x: Var, w: Var) -> Result<Var, OjasError> {
         let x = self.index(x, "Tape::linear")?;
         let w = self.index(w, "Tape::linear")?;
-        self.record(Rec::Linear { x, w })
+        self.record(Rec::Linear {
+            x,
+            w,
+            saved_x: None,
+        })
     }
 
     /// `x @ W^T` where `W` is the dequantisation of the frozen, resident affine-quantised
@@ -855,7 +913,11 @@ impl<B: Backend> Tape<B> {
         let x = self.index(x, OP)?;
         q.require_on(OP, self.backend.id())?;
         q.check_input(OP, self.values[x].shape())?;
-        self.record(Rec::LinearQ { x, q: q.clone() })
+        self.record(Rec::LinearQ {
+            x,
+            q: q.clone(),
+            saved_x: None,
+        })
     }
 
     pub fn rms_norm(&mut self, x: Var, w: Var, eps: f32) -> Result<Var, OjasError> {
@@ -1699,11 +1761,58 @@ impl<B: Backend> Tape<B> {
                 let y = be.embedding_forward(&v[table], &ids)?;
                 (y, Rec::Embed { table, ids })
             }
-            Rec::Linear { x, w } => (be.linear_forward(&v[x], &v[w])?, rec),
-            Rec::LinearQ { x, ref q } => {
+            Rec::Linear { x, w, .. } => {
+                let dt = self.autocast_policy.linear_dtype();
+                if self.autocast_policy.native_bf16_activations() && dt == DType::Bf16 {
+                    let x_bf16 = if v[x].dtype() == DType::Bf16 {
+                        v[x].clone()
+                    } else {
+                        be.to_bf16(&v[x])?
+                    };
+                    let w_cast = self.native_bf16(dt, &v[w])?;
+                    let w_ref = w_cast.as_ref().unwrap_or(&v[w]);
+                    let y = be.linear_forward(&x_bf16, w_ref)?;
+                    (
+                        y,
+                        Rec::Linear {
+                            x,
+                            w,
+                            saved_x: Some(x_bf16),
+                        },
+                    )
+                } else {
+                    (be.linear_forward(&v[x], &v[w])?, rec)
+                }
+            }
+            Rec::LinearQ { x, q, .. } => {
                 // The dequantised weight lives for this arm only: it is never pushed.
                 let w = be.dequant_affine_bf16(q.packed(), q.scales(), q.biases(), q.spec())?;
-                (be.linear_forward(&v[x], &w)?, rec)
+                let dt = self.autocast_policy.linear_dtype();
+                if self.autocast_policy.native_bf16_activations() && dt == DType::Bf16 {
+                    let x_bf16 = if v[x].dtype() == DType::Bf16 {
+                        v[x].clone()
+                    } else {
+                        be.to_bf16(&v[x])?
+                    };
+                    let y = be.linear_forward(&x_bf16, &w)?;
+                    (
+                        y,
+                        Rec::LinearQ {
+                            x,
+                            q,
+                            saved_x: Some(x_bf16),
+                        },
+                    )
+                } else {
+                    (
+                        be.linear_forward(&v[x], &w)?,
+                        Rec::LinearQ {
+                            x,
+                            q,
+                            saved_x: None,
+                        },
+                    )
+                }
             }
             Rec::Rms { x, w, eps } => (be.rms_norm_forward(&v[x], &v[w], eps)?, rec),
             Rec::Rope { x, cos, sin } => {
@@ -2030,9 +2139,17 @@ impl<B: Backend> Tape<B> {
         chunk: CeChunk,
     ) -> Result<(Tensor, CeGradPair), OjasError> {
         let (xv, wv) = (&self.values[x], &self.values[w]);
-        let out = self
-            .backend
-            .linear_cross_entropy_mean(xv, wv, targets, ignore, chunk, want)?;
+        let dt = self.autocast_policy.cross_entropy_dtype();
+        let x_cast = self.native_bf16(dt, xv)?;
+        let w_cast = self.native_bf16(dt, wv)?;
+        let out = self.backend.linear_cross_entropy_mean(
+            x_cast.as_ref().unwrap_or(xv),
+            w_cast.as_ref().unwrap_or(wv),
+            targets,
+            ignore,
+            chunk,
+            want,
+        )?;
         let contract = |detail: String| OjasError::Backend {
             id: self.backend.id(),
             detail: format!("linear_cross_entropy_mean: {detail}"),
@@ -2256,21 +2373,34 @@ impl<B: Backend> Tape<B> {
                     .embedding_backward(&self.values[table], &ids, grad)?;
                 self.acc(table, gx)
             }
-            Rec::Linear { x, w } if self.is_frozen(w) => {
-                let xv = self.values[x].clone();
+            Rec::Linear { x, w, saved_x } if self.is_frozen(w) => {
+                let dt = self.autocast_policy.linear_dtype();
+                let xv = saved_x.unwrap_or_else(|| self.values[x].clone());
                 let wv = self.values[w].clone();
-                let gx = self.backend.linear_backward_input(&xv, &wv, grad)?;
+                let w_cast = self.native_bf16(dt, &wv)?;
+                let g_cast = self.native_bf16(dt, grad)?;
+                let gx = self.backend.linear_backward_input(
+                    &xv,
+                    w_cast.as_ref().unwrap_or(&wv),
+                    g_cast.as_ref().unwrap_or(grad),
+                )?;
                 self.acc(x, gx)
             }
-            Rec::LinearQ { x, q } => {
-                let xv = self.values[x].clone();
+            Rec::LinearQ { x, q, saved_x } => {
+                let dt = self.autocast_policy.linear_dtype();
+                let xv = saved_x.unwrap_or_else(|| self.values[x].clone());
                 let wv = self.backend.dequant_affine_bf16(
                     q.packed(),
                     q.scales(),
                     q.biases(),
                     q.spec(),
                 )?;
-                let gx = self.backend.linear_backward_input(&xv, &wv, grad)?;
+                let g_cast = self.native_bf16(dt, grad)?;
+                let gx = self.backend.linear_backward_input(
+                    &xv,
+                    &wv,
+                    g_cast.as_ref().unwrap_or(grad),
+                )?;
                 self.acc(x, gx)
             }
             // A frozen input with a trainable weight: no input gradient is
@@ -2278,16 +2408,30 @@ impl<B: Backend> Tape<B> {
             // `linear_backward_weight`'s, the full path's `grad_weight` bit
             // for bit. (Both frozen is the arm above, which keeps the dX-only
             // call; a frozen `x` then drops its gradient in `acc`.)
-            Rec::Linear { x, w } if self.is_frozen(x) => {
-                let xv = self.values[x].clone();
+            Rec::Linear { x, w, saved_x } if self.is_frozen(x) => {
+                let dt = self.autocast_policy.linear_dtype();
+                let xv = saved_x.unwrap_or_else(|| self.values[x].clone());
                 let wv = self.values[w].clone();
-                let gw = self.backend.linear_backward_weight(&xv, &wv, grad)?;
+                let w_cast = self.native_bf16(dt, &wv)?;
+                let g_cast = self.native_bf16(dt, grad)?;
+                let gw = self.backend.linear_backward_weight(
+                    &xv,
+                    w_cast.as_ref().unwrap_or(&wv),
+                    g_cast.as_ref().unwrap_or(grad),
+                )?;
                 self.acc(w, gw)
             }
-            Rec::Linear { x, w } => {
-                let xv = self.values[x].clone();
+            Rec::Linear { x, w, saved_x } => {
+                let dt = self.autocast_policy.linear_dtype();
+                let xv = saved_x.unwrap_or_else(|| self.values[x].clone());
                 let wv = self.values[w].clone();
-                let (gx, gw) = self.backend.linear_backward(&xv, &wv, grad)?;
+                let w_cast = self.native_bf16(dt, &wv)?;
+                let g_cast = self.native_bf16(dt, grad)?;
+                let (gx, gw) = self.backend.linear_backward(
+                    &xv,
+                    w_cast.as_ref().unwrap_or(&wv),
+                    g_cast.as_ref().unwrap_or(grad),
+                )?;
                 self.acc(x, gx)?;
                 self.acc(w, gw)
             }

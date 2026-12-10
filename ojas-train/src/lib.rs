@@ -18,4 +18,5 @@
 
 pub mod lappi;
 
+pub use ojas_core::AutocastPolicy;
 pub use ojas_io::sha256;

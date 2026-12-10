@@ -2535,7 +2535,7 @@ pub struct LinearCeDims {
 }
 
 /// Check the operands of [`crate::BackendModule::linear_cross_entropy_mean`]: `input`
-/// `[N, d]` in `F32`, `weight` `[V, d]` in `F32` or `Bf16`, `targets` `[N]` in
+/// `[N, d]` in `F32` or `Bf16`, `weight` `[V, d]` in `F32` or `Bf16`, `targets` `[N]` in
 /// `U32`, `N`,
 /// `d` and `V` non-zero, and both chunk dimensions non-zero. Target values
 /// are the backend's to check, as in the unfused path.
@@ -2546,8 +2546,7 @@ pub fn linear_ce_dims(
     chunk: CeChunk,
 ) -> Result<LinearCeDims, OjasError> {
     const OP: &str = "linear_cross_entropy_mean";
-    operand(OP, input, DType::F32)?;
-    matmul_operand(OP, weight)?;
+    matmul_operands(OP, &[input, weight])?;
     operand(OP, targets, DType::U32)?;
     let (x, w, t) = (input.shape(), weight.shape(), targets.shape());
     let ([rows, model_dim], [vocab, w_dim], [t_rows]) = (x, w, t) else {
@@ -4589,8 +4588,9 @@ mod tests {
             linear_ce_dims(&u(4), &f(&[11, 8]), &u(4), chunk),
             Err(OjasError::Dtype { .. })
         ));
-        // The weight (the tied table) may be Bf16; the input may not.
+        // Both input and weight may be Bf16; unsupported dtypes (F16, U32) are refused.
         let bf = |shape: &[usize]| Tensor::zeros(shape, DType::Bf16, &budget).unwrap();
+        let f16 = |shape: &[usize]| Tensor::zeros(shape, DType::F16, &budget).unwrap();
         assert_eq!(
             linear_ce_dims(&f(&[4, 8]), &bf(&[11, 8]), &u(4), chunk).unwrap(),
             LinearCeDims {
@@ -4599,11 +4599,27 @@ mod tests {
                 vocab: 11
             }
         );
+        assert_eq!(
+            linear_ce_dims(&bf(&[4, 8]), &f(&[11, 8]), &u(4), chunk).unwrap(),
+            LinearCeDims {
+                rows: 4,
+                model_dim: 8,
+                vocab: 11
+            }
+        );
+        assert_eq!(
+            linear_ce_dims(&bf(&[4, 8]), &bf(&[11, 8]), &u(4), chunk).unwrap(),
+            LinearCeDims {
+                rows: 4,
+                model_dim: 8,
+                vocab: 11
+            }
+        );
         assert!(matches!(
-            linear_ce_dims(&bf(&[4, 8]), &f(&[11, 8]), &u(4), chunk),
+            linear_ce_dims(&f16(&[4, 8]), &bf(&[11, 8]), &u(4), chunk),
             Err(OjasError::Dtype {
                 expected: DType::F32,
-                got: DType::Bf16,
+                got: DType::F16,
                 ..
             })
         ));

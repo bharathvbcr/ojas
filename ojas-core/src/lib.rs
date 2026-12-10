@@ -37,6 +37,7 @@ mod tensor;
 
 pub use autocast::{
     bf16_to_f32, f32_to_bf16, round_f32_to_bf16, Autocast, AutocastGuard, AutocastMode,
+    AutocastPolicy,
 };
 #[doc(hidden)]
 pub use autocast::{AutocastClass, SAM_AUTOCAST_POLICY};

@@ -122,7 +122,9 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use ojas_autograd::{Tape, Var};
-use ojas_core::{AdamWConfig, Backend, BackendId, Budget, CeChunk, DType, OjasError, Tensor};
+use ojas_core::{
+    AdamWConfig, AutocastPolicy, Backend, BackendId, Budget, CeChunk, DType, OjasError, Tensor,
+};
 use ojas_data::CounterRng;
 use ojas_train::lappi::step::{
     check_per_entry, AdamWHyper, BankMode, CheckpointContext, HiddenGrad, ParamSpec, RowTargets,
@@ -385,6 +387,7 @@ struct Seq<'a> {
     trainable: &'a Trainable,
     leaves: &'a [Tensor],
     activations: ActivationCheckpoint,
+    autocast: AutocastPolicy,
     chunk: CeChunk,
 }
 
@@ -492,7 +495,7 @@ fn run_sequence<K: Backend>(
     let (t, d) = (job.tokens.len(), spec.hidden);
     let budget = backend.budget().clone();
     let ids = Tensor::from_u32(job.tokens, &[1, t], &budget)?;
-    let mut tape = Tape::new(backend);
+    let mut tape = Tape::with_autocast_policy(backend, seq.autocast)?;
 
     let (params, lora_fwd, leaf_vars) = match seq.trainable {
         Trainable::Lora {
@@ -664,6 +667,7 @@ pub struct TapeStepProvider<B: Backend> {
     bank: AdapterBank,
     step: u64,
     activations: ActivationCheckpoint,
+    autocast: AutocastPolicy,
     chunk: CeChunk,
     base_id: BaseIdentity,
     preflighted: bool,
@@ -948,6 +952,7 @@ impl<B: Backend> TapeStepProvider<B> {
             bank,
             step: 0,
             activations: cfg.activations,
+            autocast: AutocastPolicy::ExactF32,
             chunk: cfg.chunk,
             base_id: cfg.base_id,
             preflighted: false,
@@ -971,6 +976,37 @@ impl<B: Backend> TapeStepProvider<B> {
             self.activations = activations;
             self.preflighted = false;
         }
+    }
+
+    /// The [`AutocastPolicy`] the next step runs with.
+    pub fn autocast_policy(&self) -> AutocastPolicy {
+        self.autocast
+    }
+
+    /// Configure the provider's [`AutocastPolicy`] (builder form).
+    ///
+    /// Never silently falls back: refuses native BF16 activations if the
+    /// backend does not report [`ojas_core::BackendCore::bf16_operands`].
+    pub fn with_autocast_policy(mut self, policy: AutocastPolicy) -> Result<Self, StepError> {
+        self.set_autocast_policy(policy)?;
+        Ok(self)
+    }
+
+    /// Change the [`AutocastPolicy`] of an open provider. Closes the pre-flight
+    /// gate until [`TapeStepProvider::preflight`] passes under the new policy.
+    pub fn set_autocast_policy(&mut self, policy: AutocastPolicy) -> Result<(), StepError> {
+        policy.validate().map_err(core_err)?;
+        if policy.native_bf16_activations() && !self.backend.bf16_operands() {
+            return Err(core_err(OjasError::Unsupported {
+                op: "TapeStepProvider::set_autocast_policy",
+                detail: "backend does not support native Bf16 operands".to_string(),
+            }));
+        }
+        if policy != self.autocast {
+            self.autocast = policy;
+            self.preflighted = false;
+        }
+        Ok(())
     }
 
     /// The gradient bank, per trainable leaf: the seam for a caller that adds
@@ -1023,6 +1059,7 @@ impl<B: Backend> TapeStepProvider<B> {
             trainable: &self.trainable,
             leaves: &self.leaves,
             activations: self.activations,
+            autocast: self.autocast,
             chunk: self.chunk,
         }
     }

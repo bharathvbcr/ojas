@@ -3639,6 +3639,7 @@ impl BackendModule for WgpuBackend {
     ) -> Result<LinearCe, OjasError> {
         let op = LCE;
         let dims = linear_ce_dims(input, weight, targets, chunk)?;
+        refuse_bf16_table(op.name(), input)?;
         refuse_bf16_table(op.name(), weight)?;
         let (n, d, vocab) = (dims.rows, dims.model_dim, dims.vocab);
         let xv = self.placed(op, input)?;

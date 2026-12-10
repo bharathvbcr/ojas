@@ -63,6 +63,141 @@ pub enum AutocastMode {
     Bf16,
 }
 
+/// Backend-neutral mixed-precision compute dtype policy.
+///
+/// Specifies the compute dtypes for linear, attention, and cross-entropy ops
+/// while keeping reductions (norms, softmax, loss accumulation), master
+/// weights, and optimizer states in [`DType::F32`].
+///
+/// Under [`AutocastPolicy::ExactF32`], all tensors and compute stay in FP32.
+/// Under [`AutocastPolicy::Bf16`], linear, attention, and cross-entropy ops
+/// run in BF16 with native [`DType::Bf16`] activations (requiring
+/// [`crate::BackendCore::bf16_operands`]; backends that do not support BF16
+/// compute refuse rather than silently falling back).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AutocastPolicy {
+    /// Keep all tensors and compute in FP32 (bit-identical ExactF32).
+    #[default]
+    ExactF32,
+    /// Native BF16 compute for linear, attention, and cross-entropy ops with
+    /// native `DType::Bf16` activations; reductions, master weights, and
+    /// optimizer states stay FP32.
+    Bf16,
+    /// Explicit per-family compute dtype policy. Reductions, master weights,
+    /// and optimizer states always remain `DType::F32`.
+    Custom {
+        linear: DType,
+        attention: DType,
+        cross_entropy: DType,
+        native_bf16_activations: bool,
+    },
+}
+
+impl AutocastPolicy {
+    /// Compute dtype for linear ops (`linear_forward`, `linear_backward`, etc.).
+    pub const fn linear_dtype(self) -> DType {
+        match self {
+            Self::ExactF32 => DType::F32,
+            Self::Bf16 => DType::Bf16,
+            Self::Custom { linear, .. } => linear,
+        }
+    }
+
+    /// Compute dtype for attention ops (`causal_sdpa_*`, `attention_*`).
+    pub const fn attention_dtype(self) -> DType {
+        match self {
+            Self::ExactF32 => DType::F32,
+            Self::Bf16 => DType::Bf16,
+            Self::Custom { attention, .. } => attention,
+        }
+    }
+
+    /// Compute dtype for fused linear cross-entropy ops.
+    pub const fn cross_entropy_dtype(self) -> DType {
+        match self {
+            Self::ExactF32 => DType::F32,
+            Self::Bf16 => DType::Bf16,
+            Self::Custom { cross_entropy, .. } => cross_entropy,
+        }
+    }
+
+    /// Reductions (norms, softmax, loss accumulation) always stay `DType::F32`.
+    pub const fn reduction_dtype(self) -> DType {
+        DType::F32
+    }
+
+    /// Master weights always stay `DType::F32`.
+    pub const fn master_weight_dtype(self) -> DType {
+        DType::F32
+    }
+
+    /// Optimizer states (AdamW moments, Muon momentum) always stay `DType::F32`.
+    pub const fn optimizer_state_dtype(self) -> DType {
+        DType::F32
+    }
+
+    /// Whether activations passed to and saved for BF16 compute ops stay in
+    /// native `DType::Bf16` storage rather than rounded `DType::F32`.
+    pub const fn native_bf16_activations(self) -> bool {
+        match self {
+            Self::ExactF32 => false,
+            Self::Bf16 => true,
+            Self::Custom {
+                native_bf16_activations,
+                ..
+            } => native_bf16_activations,
+        }
+    }
+
+    /// Whether every compute family is FP32 and native BF16 activations are off.
+    pub const fn is_exact_f32(self) -> bool {
+        matches!(self.linear_dtype(), DType::F32)
+            && matches!(self.attention_dtype(), DType::F32)
+            && matches!(self.cross_entropy_dtype(), DType::F32)
+            && !self.native_bf16_activations()
+    }
+
+    /// The [`AutocastMode`] corresponding to this policy.
+    pub const fn mode(self) -> AutocastMode {
+        if self.is_exact_f32() {
+            AutocastMode::Off
+        } else {
+            AutocastMode::Bf16
+        }
+    }
+
+    /// Validate that every configured compute dtype is supported (`F32` or `Bf16`)
+    /// and that `native_bf16_activations` is only enabled when at least one
+    /// compute family uses `Bf16`.
+    pub fn validate(self) -> Result<(), OjasError> {
+        const OP: &str = "AutocastPolicy::validate";
+        for dtype in [
+            self.linear_dtype(),
+            self.attention_dtype(),
+            self.cross_entropy_dtype(),
+        ] {
+            if !matches!(dtype, DType::F32 | DType::Bf16) {
+                return Err(OjasError::Dtype {
+                    op: OP,
+                    expected: DType::Bf16,
+                    got: dtype,
+                });
+            }
+        }
+        let any_bf16 = matches!(self.linear_dtype(), DType::Bf16)
+            || matches!(self.attention_dtype(), DType::Bf16)
+            || matches!(self.cross_entropy_dtype(), DType::Bf16);
+        if self.native_bf16_activations() && !any_bf16 {
+            return Err(OjasError::Unsupported {
+                op: OP,
+                detail: "native_bf16_activations requires at least one Bf16 compute family"
+                    .to_string(),
+            });
+        }
+        Ok(())
+    }
+}
+
 /// `bits << 16`. Every bf16 value is an f32.
 pub fn bf16_to_f32(bits: u16) -> f32 {
     f32::from_bits(u32::from(bits) << 16)
@@ -488,6 +623,7 @@ impl Drop for AutocastGuard {
 /// do not share a region stack.
 pub struct Autocast<B: Backend> {
     inner: B,
+    policy: AutocastPolicy,
     shared: Arc<Shared>,
 }
 
@@ -495,6 +631,12 @@ impl<B: Backend> Autocast<B> {
     pub fn new(inner: B) -> Self {
         Self {
             inner,
+            policy: AutocastPolicy::Custom {
+                linear: DType::Bf16,
+                attention: DType::Bf16,
+                cross_entropy: DType::Bf16,
+                native_bf16_activations: false,
+            },
             shared: Arc::new(Shared {
                 depth: AtomicU32::new(0),
                 state: Mutex::new(RegionState {
@@ -504,6 +646,42 @@ impl<B: Backend> Autocast<B> {
                 }),
             }),
         }
+    }
+
+    /// Wrap `inner` with an explicit [`AutocastPolicy`].
+    ///
+    /// Never silently falls back: if `policy.native_bf16_activations()` is true
+    /// and `!inner.bf16_operands()`, returns [`OjasError::Unsupported`].
+    pub fn with_policy(inner: B, policy: AutocastPolicy) -> Result<Self, OjasError> {
+        policy.validate()?;
+        if policy.native_bf16_activations() && !inner.bf16_operands() {
+            return Err(OjasError::Unsupported {
+                op: "Autocast::with_policy",
+                detail: "backend does not support native Bf16 operands".to_string(),
+            });
+        }
+        Ok(Self {
+            inner,
+            policy,
+            shared: Arc::new(Shared {
+                depth: AtomicU32::new(0),
+                state: Mutex::new(RegionState {
+                    poisoned: false,
+                    next_id: 0,
+                    threads: HashMap::new(),
+                }),
+            }),
+        })
+    }
+
+    /// The configured [`AutocastPolicy`].
+    pub fn policy(&self) -> AutocastPolicy {
+        self.policy
+    }
+
+    /// The wrapped backend.
+    pub fn inner(&self) -> &B {
+        &self.inner
     }
 
     /// Innermost region on this thread is [`AutocastMode::Bf16`].
@@ -551,6 +729,23 @@ impl<B: Backend> Autocast<B> {
         Ok(Operand::Rounded(self.round_new(tensor)?))
     }
 
+    /// Operand preparation governed by the configured [`AutocastPolicy`] family
+    /// dtype. Under `native_bf16_activations`, narrows `F32` operands once to
+    /// native `DType::Bf16` via `to_bf16` and passes already-`DType::Bf16`
+    /// tensors straight through without casting.
+    fn prep_op<'a>(&self, op_dtype: DType, tensor: &'a Tensor) -> Result<Operand<'a>, OjasError> {
+        if !self.region()? || op_dtype != DType::Bf16 || tensor.dtype() == DType::Bf16 {
+            return Ok(Operand::Same(tensor));
+        }
+        if self.policy.native_bf16_activations() {
+            return Ok(Operand::Rounded(self.inner.to_bf16(tensor)?));
+        }
+        if tensor.compute_tag() == COMPUTE_BF16 {
+            return Ok(Operand::Same(tensor));
+        }
+        Ok(Operand::Rounded(self.round_new(tensor)?))
+    }
+
     fn round_new(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
         let rounded = self.inner.cast_bf16(tensor)?;
         rounded.set_compute_tag(COMPUTE_BF16);
@@ -559,6 +754,17 @@ impl<B: Backend> Autocast<B> {
 
     fn emit(&self, tensor: Tensor) -> Result<Tensor, OjasError> {
         if !self.region()? || tensor.compute_tag() == COMPUTE_BF16 {
+            return Ok(tensor);
+        }
+        self.round_new(&tensor)
+    }
+
+    fn emit_op(&self, op_dtype: DType, tensor: Tensor) -> Result<Tensor, OjasError> {
+        if !self.region()?
+            || op_dtype != DType::Bf16
+            || self.policy.native_bf16_activations()
+            || tensor.compute_tag() == COMPUTE_BF16
+        {
             return Ok(tensor);
         }
         self.round_new(&tensor)
@@ -1173,10 +1379,11 @@ impl<B: Backend> BackendModule for Autocast<B> {
     }
 
     fn linear_forward(&self, input: &Tensor, weight: &Tensor) -> Result<Tensor, OjasError> {
-        let input = self.prep(input)?;
-        let weight = self.prep(weight)?;
+        let dt = self.policy.linear_dtype();
+        let input = self.prep_op(dt, input)?;
+        let weight = self.prep_op(dt, weight)?;
         let out = self.inner.linear_forward(&input, &weight)?;
-        self.emit(out)
+        self.emit_op(dt, out)
     }
 
     fn linear_backward(
@@ -1185,12 +1392,13 @@ impl<B: Backend> BackendModule for Autocast<B> {
         weight: &Tensor,
         grad_output: &Tensor,
     ) -> Result<(Tensor, Tensor), OjasError> {
-        let input = self.prep(input)?;
-        let weight = self.prep(weight)?;
-        let grad_output = self.prep(grad_output)?;
+        let dt = self.policy.linear_dtype();
+        let input = self.prep_op(dt, input)?;
+        let weight = self.prep_op(dt, weight)?;
+        let grad_output = self.prep_op(dt, grad_output)?;
         let (grad_input, grad_weight) =
             self.inner.linear_backward(&input, &weight, &grad_output)?;
-        Ok((self.emit(grad_input)?, self.keep_f32(grad_weight)))
+        Ok((self.emit_op(dt, grad_input)?, self.keep_f32(grad_weight)))
     }
 
     fn linear_backward_input(
@@ -1199,13 +1407,14 @@ impl<B: Backend> BackendModule for Autocast<B> {
         weight: &Tensor,
         grad_output: &Tensor,
     ) -> Result<Tensor, OjasError> {
-        let input = self.prep(input)?;
-        let weight = self.prep(weight)?;
-        let grad_output = self.prep(grad_output)?;
+        let dt = self.policy.linear_dtype();
+        let input = self.prep_op(dt, input)?;
+        let weight = self.prep_op(dt, weight)?;
+        let grad_output = self.prep_op(dt, grad_output)?;
         let grad_input = self
             .inner
             .linear_backward_input(&input, &weight, &grad_output)?;
-        self.emit(grad_input)
+        self.emit_op(dt, grad_input)
     }
 
     /// The weight gradient of [`Self::linear_backward`] alone: the operands
@@ -1216,9 +1425,10 @@ impl<B: Backend> BackendModule for Autocast<B> {
         weight: &Tensor,
         grad_output: &Tensor,
     ) -> Result<Tensor, OjasError> {
-        let input = self.prep(input)?;
-        let weight = self.prep(weight)?;
-        let grad_output = self.prep(grad_output)?;
+        let dt = self.policy.linear_dtype();
+        let input = self.prep_op(dt, input)?;
+        let weight = self.prep_op(dt, weight)?;
+        let grad_output = self.prep_op(dt, grad_output)?;
         let grad_weight = self
             .inner
             .linear_backward_weight(&input, &weight, &grad_output)?;
@@ -1323,11 +1533,12 @@ impl<B: Backend> BackendModule for Autocast<B> {
         v: &Tensor,
         window: Option<usize>,
     ) -> Result<(Tensor, Tensor), OjasError> {
-        let q = self.prep(q)?;
-        let k = self.prep(k)?;
-        let v = self.prep(v)?;
+        let dt = self.policy.attention_dtype();
+        let q = self.prep_op(dt, q)?;
+        let k = self.prep_op(dt, k)?;
+        let v = self.prep_op(dt, v)?;
         let (out, lse) = self.inner.causal_sdpa_forward(&q, &k, &v, window)?;
-        Ok((self.emit(out)?, lse))
+        Ok((self.emit_op(dt, out)?, lse))
     }
 
     /// `lse` is passed through unrounded (see the forward).
@@ -2187,8 +2398,9 @@ impl<B: Backend> BackendModule for Autocast<B> {
         chunk: CeChunk,
         grads: CeGrads,
     ) -> Result<LinearCe, OjasError> {
-        let input = self.prep(input)?;
-        let weight = self.prep(weight)?;
+        let dt = self.policy.cross_entropy_dtype();
+        let input = self.prep_op(dt, input)?;
+        let weight = self.prep_op(dt, weight)?;
         let out = self.inner.linear_cross_entropy_mean(
             &input,
             &weight,
@@ -2200,7 +2412,7 @@ impl<B: Backend> BackendModule for Autocast<B> {
         Ok(LinearCe {
             loss: out.loss,
             grad_input: match out.grad_input {
-                Some(grad) => Some(self.emit(grad)?),
+                Some(grad) => Some(self.emit_op(dt, grad)?),
                 None => None,
             },
             grad_weight: out.grad_weight.map(|grad| self.keep_f32(grad)),
@@ -2327,6 +2539,13 @@ mod tests {
     }
 
     fn finite(op: &'static str, tensor: &Tensor) -> Result<(), OjasError> {
+        if tensor.dtype() == DType::Bf16 {
+            let values = tensor.bf16_slice()?;
+            if values.iter().any(|&bits| !bf16_to_f32(bits).is_finite()) {
+                return Err(OjasError::NonFinite { op });
+            }
+            return Ok(());
+        }
         let values = tensor.f32_slice()?;
         if values.iter().any(|value| !value.is_finite()) {
             Err(OjasError::NonFinite { op })
@@ -3976,5 +4195,89 @@ mod tests {
         assert_eq!(bits_of(&down), DIRTY);
         assert_eq!(down.compute_tag(), COMPUTE_BF16);
         assert_eq!(autocast.inner.casts.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn autocast_policy_defaults_and_validation() {
+        assert_eq!(AutocastPolicy::default(), AutocastPolicy::ExactF32);
+        assert!(AutocastPolicy::ExactF32.is_exact_f32());
+        assert_eq!(AutocastPolicy::ExactF32.mode(), AutocastMode::Off);
+        assert_eq!(AutocastPolicy::ExactF32.linear_dtype(), DType::F32);
+        assert_eq!(AutocastPolicy::ExactF32.attention_dtype(), DType::F32);
+        assert_eq!(AutocastPolicy::ExactF32.cross_entropy_dtype(), DType::F32);
+        assert_eq!(AutocastPolicy::ExactF32.reduction_dtype(), DType::F32);
+        assert_eq!(AutocastPolicy::ExactF32.master_weight_dtype(), DType::F32);
+        assert_eq!(AutocastPolicy::ExactF32.optimizer_state_dtype(), DType::F32);
+        assert!(!AutocastPolicy::ExactF32.native_bf16_activations());
+        assert!(AutocastPolicy::ExactF32.validate().is_ok());
+
+        assert!(!AutocastPolicy::Bf16.is_exact_f32());
+        assert_eq!(AutocastPolicy::Bf16.mode(), AutocastMode::Bf16);
+        assert_eq!(AutocastPolicy::Bf16.linear_dtype(), DType::Bf16);
+        assert_eq!(AutocastPolicy::Bf16.attention_dtype(), DType::Bf16);
+        assert_eq!(AutocastPolicy::Bf16.cross_entropy_dtype(), DType::Bf16);
+        assert_eq!(AutocastPolicy::Bf16.reduction_dtype(), DType::F32);
+        assert_eq!(AutocastPolicy::Bf16.master_weight_dtype(), DType::F32);
+        assert_eq!(AutocastPolicy::Bf16.optimizer_state_dtype(), DType::F32);
+        assert!(AutocastPolicy::Bf16.native_bf16_activations());
+        assert!(AutocastPolicy::Bf16.validate().is_ok());
+
+        // Unsupported compute dtype is refused.
+        let bad_dtype = AutocastPolicy::Custom {
+            linear: DType::F16,
+            attention: DType::F32,
+            cross_entropy: DType::F32,
+            native_bf16_activations: false,
+        };
+        assert!(matches!(
+            bad_dtype.validate(),
+            Err(OjasError::Dtype {
+                got: DType::F16,
+                ..
+            })
+        ));
+
+        // native_bf16_activations without any Bf16 family is refused.
+        let bad_native = AutocastPolicy::Custom {
+            linear: DType::F32,
+            attention: DType::F32,
+            cross_entropy: DType::F32,
+            native_bf16_activations: true,
+        };
+        assert!(matches!(
+            bad_native.validate(),
+            Err(OjasError::Unsupported { .. })
+        ));
+    }
+
+    #[test]
+    fn with_policy_refuses_native_bf16_without_bf16_operands_and_passes_bf16_without_recast() {
+        let budget = Budget::new(1 << 14);
+        // Rec defaults to bf16_operands() == false: must refuse, never silently fall back.
+        let err = Autocast::with_policy(Rec::new(budget.clone()), AutocastPolicy::Bf16);
+        assert!(matches!(err, Err(OjasError::Unsupported { .. })));
+
+        // ExactF32 succeeds even without bf16_operands().
+        let exact = Autocast::with_policy(Rec::new(budget.clone()), AutocastPolicy::ExactF32)
+            .expect("ExactF32 always accepted");
+        assert_eq!(exact.policy(), AutocastPolicy::ExactF32);
+
+        // With bf16_operands() == true, native Bf16 policy narrows F32 once via to_bf16
+        // and passes already-Bf16 tensors straight through without any cast.
+        let autocast =
+            Autocast::with_policy(Rec::new(budget.clone()).taking_bf16(), AutocastPolicy::Bf16)
+                .unwrap();
+        let _guard = autocast.autocast_region(AutocastMode::Bf16).unwrap();
+        let x_bf16 = Tensor::zeros(&[1, 2], DType::Bf16, &budget).unwrap();
+        let w_bf16 = Tensor::zeros(&[1, 2], DType::Bf16, &budget).unwrap();
+        let _ = autocast.linear_forward(&x_bf16, &w_bf16).unwrap();
+        assert_eq!(autocast.inner.casts.load(Ordering::Relaxed), 0);
+        assert_eq!(autocast.inner.to_bf16_calls.load(Ordering::Relaxed), 0);
+
+        // An F32 operand is narrowed via to_bf16 (not cast_bf16).
+        let x_f32 = host(&budget, DIRTY);
+        let _ = autocast.linear_forward(&x_f32, &w_bf16).unwrap();
+        assert_eq!(autocast.inner.casts.load(Ordering::Relaxed), 0);
+        assert_eq!(autocast.inner.to_bf16_calls.load(Ordering::Relaxed), 1);
     }
 }

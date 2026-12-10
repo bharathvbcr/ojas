@@ -106,7 +106,13 @@ pub(crate) fn linear_cross_entropy_mean(
 ) -> Result<LinearCe, OjasError> {
     let dims = linear_ce_dims(input, weight, targets, chunk)?;
     check_u32(OP, targets)?;
-    let [x] = f32_operands(OP, exec, [input])?;
+    let x = match input.dtype() {
+        DType::Bf16 => {
+            scan_matmul_operand(OP, exec, input)?;
+            Weight::Bf16(input.bf16_slice()?)
+        }
+        _ => Weight::F32(f32_operands(OP, exec, [input])?[0]),
+    };
     let w = match weight.dtype() {
         DType::Bf16 => {
             scan_matmul_operand(OP, exec, weight)?;
@@ -219,11 +225,17 @@ fn tile_scratch(
     cols: usize,
     dim: usize,
     grads: CeGrads,
-    widened: bool,
+    widened_w: bool,
+    widened_x: bool,
 ) -> Result<usize, OjasError> {
     let tile = product(OP, &[rows, cols])?;
-    let block = if widened {
+    let block = if widened_w {
         product(OP, &[cols, dim])?
+    } else {
+        0
+    };
+    let x_block = if widened_x {
+        product(OP, &[rows, dim])?
     } else {
         0
     };
@@ -238,7 +250,7 @@ fn tile_scratch(
         gemm_work = gemm_work.max(scratch(OP, exec, cols, rows, dim)?);
         grad_product = grad_product.max(product(OP, &[cols, dim])?);
     }
-    [tile, stats, gemm_work, grad_product, block]
+    [tile, stats, gemm_work, grad_product, block, x_block]
         .into_iter()
         .try_fold(0usize, |sum, n| sum.checked_add(n))
         .ok_or_else(|| OjasError::OutOfRange {
@@ -290,7 +302,7 @@ struct Targets<'a> {
 fn fused(
     budget: &Budget,
     exec: Exec<'_>,
-    x: &[f32],
+    x: Weight<'_>,
     w: Weight<'_>,
     targets: &Targets<'_>,
     dims: LinearCeDims,
@@ -329,8 +341,9 @@ fn fused(
     let (rows, cols) = (chunk.rows.min(n), chunk.cols.min(v));
     // The tile charge ends when this function returns; the gradients are
     // the caller's.
-    let widened = matches!(w, Weight::Bf16(_));
-    let scratch = tile_scratch(exec, rows, cols, d, grads, widened)?;
+    let widened_w = matches!(w, Weight::Bf16(_));
+    let widened_x = matches!(x, Weight::Bf16(_));
+    let scratch = tile_scratch(exec, rows, cols, d, grads, widened_w, widened_x)?;
     let _tiles = room_for(OP, budget, scratch)?;
     let vocab_blocks = || (0..v).step_by(cols).map(move |c0| c0..(c0 + cols).min(v));
     let single = cols == v;
@@ -338,7 +351,15 @@ fn fused(
     for r0 in (0..n).step_by(rows) {
         let r1 = (r0 + rows).min(n);
         let r = r1 - r0;
-        let x_block = Mat::row_major(&x[r0 * d..r1 * d], r, d);
+        let x_wide = match x {
+            Weight::F32(x) => Wide::Read(&x[r0 * d..r1 * d]),
+            Weight::Bf16(bits) => {
+                let mut wide = vec![0.0f32; r * d];
+                widen_bf16_into(exec, &bits[r0 * d..r1 * d], &mut wide)?;
+                Wide::Owned(wide)
+            }
+        };
+        let x_block = Mat::row_major(x_wide.values(), r, d);
         let block_targets = &targets[r0..r1];
         let ignored = |i: usize| ignore == Some(block_targets[i]);
         let mut maxes = vec![f32::NEG_INFINITY; r];

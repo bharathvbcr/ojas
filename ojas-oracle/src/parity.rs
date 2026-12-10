@@ -73,6 +73,70 @@ pub const LR_MULT_REL_TOL: f64 = 1e-12;
 /// torch's bf16 run, only reported against it.
 pub const AUTOCAST_GAP_FACTOR: f64 = 2.0;
 
+/// Backend-neutral parity bounds for [`ojas_core::AutocastPolicy::Bf16`]
+/// training runs (native BF16 activations/weights in linear and fused CE ops,
+/// FP32 reductions/master weights/optimizer states).
+///
+/// Two comparisons are bounded:
+/// - **Same-policy cross-backend** (`device BF16` vs `CPU BF16`): both sides
+///   round the same activations and weights to BF16 and accumulate in FP32, so
+///   they differ only in GEMM/reduction summation order (`vs_bf16_*`).
+/// - **Against FP32 reference** (`BF16` vs `ExactF32` / torch FP32): captures
+///   BF16 operand quantization (7-bit mantissa, ~`2^-8` ≈ `3.9e-3` ULP)
+///   propagated through a short multi-step training trajectory (`vs_f32_*`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Bf16AutocastBounds {
+    /// Per-step loss relative tolerance: device BF16 vs CPU BF16 under the
+    /// same [`ojas_core::AutocastPolicy::Bf16`].
+    pub vs_bf16_loss_rel: f64,
+    /// Per-adapter peak-normalized tolerance after multi-step AdamW: device
+    /// BF16 vs CPU BF16 under the same policy.
+    pub vs_bf16_adapter_peak: f32,
+    /// Per-step loss relative tolerance: BF16 autocast vs FP32 reference.
+    pub vs_f32_loss_rel: f64,
+    /// Per-adapter peak-normalized tolerance after multi-step AdamW: BF16
+    /// autocast vs FP32 reference.
+    pub vs_f32_adapter_peak: f32,
+    /// Accumulated gradient peak-normalized tolerance: BF16 autocast vs FP32
+    /// reference.
+    pub vs_f32_grad_peak: f32,
+}
+
+impl Bf16AutocastBounds {
+    /// Agreed backend-neutral BF16 autocast parity bounds.
+    ///
+    /// `vs_f32_adapter_peak` accounts for AdamW's `m / sqrt(v)` update
+    /// amplifying near-zero gradient sign flips under BF16 quantization by
+    /// `~2 * lr / peak` over a short multi-step trajectory.
+    pub const DEFAULT: Self = Self {
+        vs_bf16_loss_rel: 1e-4,
+        vs_bf16_adapter_peak: 1e-3,
+        vs_f32_loss_rel: 2e-2,
+        vs_f32_adapter_peak: 2.5e-1,
+        vs_f32_grad_peak: 5e-2,
+    };
+
+    /// Every tolerance positive and finite.
+    pub fn validate(&self) -> Result<(), ParityFailure> {
+        let fields = [
+            ("vs_bf16_loss_rel", self.vs_bf16_loss_rel),
+            ("vs_bf16_adapter_peak", f64::from(self.vs_bf16_adapter_peak)),
+            ("vs_f32_loss_rel", self.vs_f32_loss_rel),
+            ("vs_f32_adapter_peak", f64::from(self.vs_f32_adapter_peak)),
+            ("vs_f32_grad_peak", f64::from(self.vs_f32_grad_peak)),
+        ];
+        for (name, v) in fields {
+            if !(v.is_finite() && v > 0.0) {
+                return Err(fail(
+                    "bf16_autocast_bounds",
+                    format!("{name} = {v} is not positive and finite"),
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// The tolerances one backend is held to. [`Gates::EXACT`] is the constants
 /// above, which `CpuBackend` (Exact) meets; a device backend passes its own,
 /// every field of which must be positive and finite

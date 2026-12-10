@@ -19,10 +19,12 @@ fn cpu_exact_keeps_the_bf16_operand_contract() {
     // embedding_backward and 8 fused cross-entropy calls (2 chunks, each
     // asking for each of the four `CeGrads` combinations).
     assert!(r.table_lane);
+    assert!(r.lce_bf16_input);
     assert!(r.sdpa_window);
-    assert_eq!(r.mixed_calls, 2 * (2 * 10 + 2 * 38) + 2 * 10);
-    assert_eq!(r.refusals, 2 + 14);
-    assert_eq!(r.non_finite, 2 * 5 + 2 * 8 + 3);
+    // + 2 layouts x 8 (chunk, grads) x 3 non-all-f32 mixes for native Bf16 LCE input.
+    assert_eq!(r.mixed_calls, 2 * (2 * 10 + 2 * 38) + 2 * 10 + 2 * 8 * 3);
+    assert_eq!(r.refusals, 1 + 14);
+    assert_eq!(r.non_finite, 2 * 5 + 2 * 8 + 3 + 1);
 }
 
 #[test]

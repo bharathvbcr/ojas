@@ -1848,3 +1848,160 @@ fn the_rng_state_is_the_seed_then_the_epoch_little_endian_and_round_trips() {
         assert!(resumed.load_state_with(&tmp.0, &wrong).is_err(), "{what}");
     }
 }
+
+#[test]
+fn autocast_policy_bf16_stays_within_oracle_bounds_and_refuses_without_bf16_operands() {
+    use ojas_core::AutocastPolicy;
+    use ojas_oracle::parity::Bf16AutocastBounds;
+
+    let bounds = Bf16AutocastBounds::DEFAULT;
+    bounds.validate().unwrap();
+
+    let mut exact = open(16, true);
+    assert_eq!(exact.autocast_policy(), AutocastPolicy::ExactF32);
+    let mut ext1 = outside;
+    let l_exact_0 = exact
+        .accumulate(
+            &job(10, 3, 1.0, true).view(),
+            BankMode::Overwrite,
+            Some(&mut ext1),
+        )
+        .unwrap();
+    let exact_grads: Vec<Vec<f32>> = (0..exact.bank().len())
+        .map(|i| exact.bank().grad(i).unwrap().to_f32_vec().unwrap())
+        .collect();
+
+    let mut bf16 = open(16, true)
+        .with_autocast_policy(AutocastPolicy::Bf16)
+        .unwrap();
+    assert_eq!(bf16.autocast_policy(), AutocastPolicy::Bf16);
+    let mut ext2 = outside;
+    let l_bf16_0 = bf16
+        .accumulate(
+            &job(10, 3, 1.0, true).view(),
+            BankMode::Overwrite,
+            Some(&mut ext2),
+        )
+        .unwrap();
+    let bf16_grads: Vec<Vec<f32>> = (0..bf16.bank().len())
+        .map(|i| bf16.bank().grad(i).unwrap().to_f32_vec().unwrap())
+        .collect();
+
+    let grad_loss_rel = (l_bf16_0 - l_exact_0).abs() / l_exact_0.abs().max(1e-12);
+    let mut max_grad_peak = 0.0_f32;
+    let mut worst_grad_idx = 0usize;
+    for (idx, (g_bf16, g_f32)) in bf16_grads.iter().zip(&exact_grads).enumerate() {
+        let peak = g_f32.iter().fold(0.0_f32, |m, &x| m.max(x.abs())).max(1e-6);
+        let diff = g_bf16
+            .iter()
+            .zip(g_f32)
+            .fold(0.0_f32, |m, (&a, &b)| m.max((a - b).abs()));
+        let rel = diff / peak;
+        if rel > max_grad_peak {
+            max_grad_peak = rel;
+            worst_grad_idx = idx;
+        }
+    }
+    assert!(
+        grad_loss_rel <= bounds.vs_f32_loss_rel,
+        "1-step bf16 vs f32 loss rel {grad_loss_rel:.3e} > {:.3e}",
+        bounds.vs_f32_loss_rel
+    );
+    assert!(
+        max_grad_peak <= bounds.vs_f32_grad_peak,
+        "1-step param {worst_grad_idx}: bf16 vs f32 grad peak-rel {max_grad_peak:.3e} > {:.3e}",
+        bounds.vs_f32_grad_peak
+    );
+
+    let exact_losses = run_steps(&mut exact, 0, 3);
+    let exact_params = exact.read_parameters().unwrap();
+    let bf16_losses = run_steps(&mut bf16, 0, 3);
+    let bf16_params = bf16.read_parameters().unwrap();
+
+    let mut max_loss_rel = 0.0_f64;
+    for (step, (&l_bf16, &l_f32)) in bf16_losses.iter().zip(&exact_losses).enumerate() {
+        assert!(l_bf16.is_finite(), "step {step}: non-finite bf16 loss");
+        let rel = (l_bf16 - l_f32).abs() / l_f32.abs().max(1e-12);
+        max_loss_rel = max_loss_rel.max(rel);
+        assert!(
+            rel <= bounds.vs_f32_loss_rel,
+            "step {step}: bf16 vs f32 loss rel {rel:.3e} > {:.3e} (bf16={l_bf16}, f32={l_f32})",
+            bounds.vs_f32_loss_rel
+        );
+    }
+
+    let mut max_adapter_peak = 0.0_f32;
+    let mut worst_adapter = (0usize, 0.0_f32, 0.0_f32);
+    for (idx, (p_bf16, p_f32)) in bf16_params.iter().zip(&exact_params).enumerate() {
+        let peak = p_f32.iter().fold(0.0_f32, |m, &x| m.max(x.abs())).max(1e-6);
+        let diff = p_bf16
+            .iter()
+            .zip(p_f32)
+            .fold(0.0_f32, |m, (&a, &b)| m.max((a - b).abs()));
+        let rel = diff / peak;
+        if rel > max_adapter_peak {
+            max_adapter_peak = rel;
+            worst_adapter = (idx, diff, peak);
+        }
+    }
+    assert!(
+        max_adapter_peak <= bounds.vs_f32_adapter_peak,
+        "param {}: bf16 vs f32 peak-rel {max_adapter_peak:.3e} > {:.3e} (diff={:.3e}, peak={:.3e})",
+        worst_adapter.0,
+        bounds.vs_f32_adapter_peak,
+        worst_adapter.1,
+        worst_adapter.2
+    );
+    assert!(
+        max_loss_rel > 0.0 || max_adapter_peak > 0.0,
+        "bf16 autocast must not silently run exact f32"
+    );
+
+    // A backend without `bf16_operands` must refuse native BF16 autocast loudly.
+    macro_rules! all_but_bf16_operands {
+        (bf16_operands, { $($item:tt)* }) => {};
+        ($name:ident, { $($item:tt)* }) => {
+            $($item)*
+        };
+    }
+    struct NoBf16(CpuBackend);
+    impl BackendCore for NoBf16 {
+        ojas_core::with_backend_methods!(forward_backend_methods, {
+            self, self.0, none, all_but_bf16_operands, core
+        });
+        fn bf16_operands(&self) -> bool {
+            false
+        }
+    }
+    impl BackendFloat for NoBf16 {
+        ojas_core::with_backend_methods!(forward_backend_methods, {
+            self, self.0, none, all_but_bf16_operands, float
+        });
+    }
+    impl BackendInt for NoBf16 {
+        ojas_core::with_backend_methods!(forward_backend_methods, {
+            self, self.0, none, all_but_bf16_operands, int
+        });
+    }
+    impl BackendModule for NoBf16 {
+        ojas_core::with_backend_methods!(forward_backend_methods, {
+            self, self.0, none, all_but_bf16_operands, module
+        });
+    }
+
+    let no_bf16 = TapeStepProvider::open_lora(
+        NoBf16(cpu()),
+        DeviceHooks::default(),
+        open_config(16),
+        lora_init(true),
+    )
+    .unwrap();
+    let err = match no_bf16.with_autocast_policy(AutocastPolicy::Bf16) {
+        Err(e) => e,
+        Ok(_) => panic!("backend without bf16_operands must refuse AutocastPolicy::Bf16"),
+    };
+    assert!(
+        matches!(err, StepError::Backend(ref msg) if msg.contains("native Bf16 operands")),
+        "expected native Bf16 operands refusal, got {err:?}"
+    );
+}

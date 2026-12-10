@@ -55,6 +55,10 @@ pub struct Bf16Report {
     /// table call was refused with [`OjasError::Dtype`] and counted in
     /// `refusals`.
     pub table_lane: bool,
+    /// Whether the backend accepts a `Bf16` input activation in
+    /// `linear_cross_entropy_mean`. Without it, a `Bf16` input was refused
+    /// with [`OjasError::Dtype`] and counted in `refusals`.
+    pub lce_bf16_input: bool,
     /// Whether the windowed causal-SDPA case ran. Without a sliding-window
     /// lane, the all-`F32` windowed call and every `Bf16` mix of it (forward
     /// and backward, packed and offset) were refused with
@@ -640,6 +644,51 @@ fn table_cases<B: Backend + ?Sized>(
     let call = lce_call(chunks[0], ojas_core::CeGrads::BOTH);
     refuses_non_finite(b, "linear_cross_entropy_mean", &lce, 1, f32::NAN, &call)?;
     report.non_finite += 3;
+
+    // Probe native Bf16 input support for linear_cross_entropy_mean: backends
+    // that accept it must match the widened F32 input bit-for-bit and refuse
+    // non-finite Bf16 inputs; backends without it must refuse with Dtype.
+    let lce_in = [
+        Slot::matmul(values(rows * dim, seed + 2, 2.0), &[rows, dim]),
+        table(),
+    ];
+    let probe_in = operands(b, &lce_in, 1, Layout::Packed).map_err(ojas(CHECK))?;
+    match b.linear_cross_entropy_mean(
+        &probe_in[0],
+        &probe_in[1],
+        targets,
+        None,
+        chunks[0],
+        ojas_core::CeGrads::BOTH,
+    ) {
+        Err(OjasError::Dtype { .. }) => {
+            report.refusals += 1;
+        }
+        Err(e) => return Err(fail(CHECK, format!("linear_cross_entropy_mean input: {e}"))),
+        Ok(_) => {
+            report.lce_bf16_input = true;
+            for chunk in chunks {
+                for grads in ojas_core::CeGrads::EACH {
+                    let call = lce_call(chunk, grads);
+                    let name = format!(
+                        "linear_cross_entropy_mean bf16-in [{rows}, {dim}] x [{vocab}, {dim}] \
+                         {chunk:?} grad {grads:?}"
+                    );
+                    report.mixed_calls += every_mix(b, &name, &lce_in, &call)?;
+                }
+            }
+            let call = lce_call(chunks[0], ojas_core::CeGrads::BOTH);
+            refuses_non_finite(
+                b,
+                "linear_cross_entropy_mean input",
+                &lce_in,
+                0,
+                f32::NAN,
+                &call,
+            )?;
+            report.non_finite += 1;
+        }
+    }
     Ok(())
 }
 
@@ -676,20 +725,6 @@ fn other_ops_refuse<B: Backend + ?Sized>(
         (
             "embedding_backward grad_output",
             Box::new(|| b.embedding_backward(&table, &ids, &xb).map(|_| ())),
-        ),
-        (
-            "linear_cross_entropy_mean input",
-            Box::new(|| {
-                b.linear_cross_entropy_mean(
-                    &xb,
-                    &table,
-                    &ids,
-                    None,
-                    chunk,
-                    ojas_core::CeGrads::BOTH,
-                )
-                .map(|_| ())
-            }),
         ),
         (
             "rms_norm_forward input",
@@ -734,6 +769,25 @@ fn other_ops_refuse<B: Backend + ?Sized>(
         ("permute", Box::new(|| b.permute(&xb, &[1, 0]).map(|_| ()))),
         ("cast_bf16", Box::new(|| b.cast_bf16(&xb).map(|_| ()))),
     ];
+    // Also verify linear_cross_entropy_mean input refusal when table_lane is false.
+    if !report.table_lane {
+        match b.linear_cross_entropy_mean(&xb, &table, &ids, None, chunk, ojas_core::CeGrads::BOTH)
+        {
+            Err(OjasError::Dtype { .. }) => report.refusals += 1,
+            Err(e) => {
+                return Err(fail(
+                    CHECK,
+                    format!("linear_cross_entropy_mean input: expected Dtype, got {e}"),
+                ))
+            }
+            Ok(_) => {
+                return Err(fail(
+                    CHECK,
+                    "linear_cross_entropy_mean input: accepted Bf16 without table_lane",
+                ))
+            }
+        }
+    }
     for (name, call) in calls {
         match call() {
             Err(OjasError::Dtype { .. }) => report.refusals += 1,
