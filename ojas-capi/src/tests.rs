@@ -1770,8 +1770,39 @@ fn error_kinds_follow_the_ojas_error_variant() {
             },
             Some(ErrorKind::Capacity),
         ),
+        (
+            OjasError::allocation_failed(
+                "cuMemAlloc",
+                "oom",
+                Some(4096),
+                None,
+                None,
+                ojas_core::AllocationLimitKind::DeviceMemory,
+            ),
+            Some(ErrorKind::Capacity),
+        ),
         (OjasError::NonFinite { op: "x" }, Some(ErrorKind::NonFinite)),
+        (
+            OjasError::NonFiniteDetail {
+                op: "x",
+                detail: "grad norm NaN".into(),
+            },
+            Some(ErrorKind::NonFinite),
+        ),
         (OjasError::Poisoned, Some(ErrorKind::Poisoned)),
+        (
+            OjasError::PoisonedWithCause {
+                cause: "sync failed".into(),
+            },
+            Some(ErrorKind::Poisoned),
+        ),
+        (
+            OjasError::EmptyTargetBatch {
+                op: "Trainer::step",
+                ignore_index: Some(7),
+            },
+            None,
+        ),
         (
             OjasError::DeviceLost {
                 backend: BackendId::Wgpu,

@@ -320,7 +320,7 @@ fn device_tensor_is_placement_and_dtype_is_checked_first() {
     );
     assert_eq!(
         err.to_string(),
-        "Tensor::to_f32_vec: tensor is on Metal device, expected host"
+        "Tensor::to_f32_vec: tensor is on Metal device, expected host (call Tensor::to_host to copy to host memory)"
     );
     // The dtype is checked before placement.
     let err = f.to_u32_vec().unwrap_err();

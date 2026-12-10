@@ -424,7 +424,10 @@ fn operand(op: &'static str, tensor: &Tensor, dtype: DType) -> Result<usize, Oja
         });
     }
     if tensor.shape().contains(&0) {
-        return Err(refuse(op, "empty tensor"));
+        return Err(refuse(
+            op,
+            format!("empty tensor: shape {:?} has a zero axis", tensor.shape()),
+        ));
     }
     sized_product(op, tensor.shape(), dtype.size())
 }
@@ -610,15 +613,26 @@ fn linear_dims(op: &'static str, input: &Tensor, weight: &Tensor) -> Result<Line
         other => {
             return Err(refuse(
                 op,
-                format!("weight rank {} != 2 ([out, in])", other.len()),
+                format!(
+                    "weight rank {} != 2 ([out, in]), got {other:?}",
+                    other.len()
+                ),
             ))
         }
     };
-    let (lead, in_features) = split_last(op, input.shape(), "input rank 0 has no in-features")?;
+    let (lead, in_features) = split_last(
+        op,
+        input.shape(),
+        "input rank 0 has no in-features (shape [])",
+    )?;
     if in_features != w_in {
         return Err(refuse(
             op,
-            format!("input in-features {in_features} != weight in-features {w_in}"),
+            format!(
+                "input in-features {in_features} != weight in-features {w_in} (input {:?}, weight {:?})",
+                input.shape(),
+                weight.shape()
+            ),
         ));
     }
     let rows = f32_product(op, lead)?;
@@ -838,7 +852,7 @@ fn sdpa_dims(op: &'static str, q: &Tensor, k: &Tensor, v: &Tensor) -> Result<Sdp
     let &[batch, heads, seq, head_dim] = qs else {
         return Err(refuse(
             op,
-            format!("sdpa query rank {} != 4 [B, H, T, D]", qs.len()),
+            format!("sdpa query rank {} != 4 [B, H, T, D], got {qs:?}", qs.len()),
         ));
     };
     // K and V are one shape. A mismatch is a shape error even when each
@@ -859,10 +873,18 @@ fn sdpa_dims(op: &'static str, q: &Tensor, k: &Tensor, v: &Tensor) -> Result<Sdp
     let bad_group =
         grouped && (kv_heads == 0 || heads == 0 || kv_heads > heads || heads % kv_heads != 0);
     let bad_axes = kb != batch || kseq != seq || kd != head_dim;
-    if bad_axes || bad_group {
+    if bad_axes {
         return Err(refuse(
             op,
-            format!("sdpa shapes q {qs:?} k {ks:?} v {vs:?} differ"),
+            format!("sdpa shapes q {qs:?} k {ks:?} v {vs:?} differ (batch/seq/head_dim mismatch)"),
+        ));
+    }
+    if bad_group {
+        return Err(refuse(
+            op,
+            format!(
+                "sdpa shapes q {qs:?} k {ks:?} v {vs:?} differ: GQA requires query heads ({heads}) to be a positive multiple of kv_heads ({kv_heads})"
+            ),
         ));
     }
     Ok(SdpaDims {
@@ -966,13 +988,22 @@ fn gate_layout(
 ) -> Result<GateDims, OjasError> {
     let (x, b, a) = (input.shape(), bias.shape(), attn_out.shape());
     let &[heads, w_in] = weight.shape() else {
-        return Err(refuse(op, "gate weight must be [n_head, d_model]"));
+        return Err(refuse(
+            op,
+            format!(
+                "gate weight must be [n_head, d_model], got {:?}",
+                weight.shape()
+            ),
+        ));
     };
-    let (x_lead, d_model) = split_last(op, x, "gate input rank 0")?;
+    let (x_lead, d_model) = split_last(op, x, "gate input rank 0 (shape [])")?;
     if w_in != d_model {
         return Err(refuse(
             op,
-            format!("gate weight in {w_in} != input dim {d_model}"),
+            format!(
+                "gate weight in {w_in} != input dim {d_model} (weight {:?}, input {x:?})",
+                weight.shape()
+            ),
         ));
     }
     if b != [heads] {
@@ -980,17 +1011,34 @@ fn gate_layout(
     }
     // `x` has rank 1 or more here, so a matching `a` has rank 2 or more.
     if a.len() != x.len() + 1 {
-        return Err(refuse(op, "gate attn rank must be input rank + 1"));
+        return Err(refuse(
+            op,
+            format!("gate attn rank must be input rank + 1 (attn {a:?}, input {x:?})"),
+        ));
     }
     let (a_lead, a_tail) = a.split_at(a.len() - 2);
     let &[a_heads, head_dim] = a_tail else {
-        return Err(refuse(op, "gate attn rank must be input rank + 1"));
+        return Err(refuse(
+            op,
+            format!("gate attn rank must be input rank + 1 (attn {a:?}, input {x:?})"),
+        ));
     };
     if a_heads != heads {
-        return Err(refuse(op, "gate attn head axis != weight rows"));
+        return Err(refuse(
+            op,
+            format!(
+                "gate attn head axis {a_heads} != weight rows {heads} (attn {a:?}, weight {:?})",
+                weight.shape()
+            ),
+        ));
     }
     if a_lead != x_lead {
-        return Err(refuse(op, "gate attn prefix does not match input prefix"));
+        return Err(refuse(
+            op,
+            format!(
+                "gate attn prefix {a_lead:?} does not match input prefix {x_lead:?} (attn {a:?}, input {x:?})"
+            ),
+        ));
     }
     Ok(GateDims {
         rows: f32_product(op, x_lead)?,
@@ -2519,7 +2567,13 @@ pub fn muon_ns5_step_dims(
     const OP: &str = MUON;
     f32_operands(OP, &[param, grad, momentum])?;
     let &[rows, cols] = param.shape() else {
-        return Err(refuse(OP, "muon parameter must be a matrix"));
+        return Err(refuse(
+            OP,
+            format!(
+                "muon parameter must be a matrix [rows, cols], got {:?}",
+                param.shape()
+            ),
+        ));
     };
     same(OP, param.shape(), grad.shape())?;
     same(OP, param.shape(), momentum.shape())?;
@@ -6124,5 +6178,78 @@ mod tests {
             "broadcast_mul_backward",
             "cannot broadcast",
         );
+    }
+
+    #[test]
+    fn validators_print_actual_shapes_and_gqa_divisibility_rules() {
+        // operand: zero axis prints full actual shape
+        let err = silu_forward_dims(&f(&[2, 0, 4])).unwrap_err().to_string();
+        assert!(err.contains("[2, 0, 4]"), "{err}");
+
+        // linear_forward_dims: bad weight rank & in-features mismatch print actual shapes
+        let err = linear_forward_dims(&f(&[2, 4]), &f(&[4, 4, 4]))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("[4, 4, 4]"), "{err}");
+        let err = linear_forward_dims(&f(&[2, 3]), &f(&[5, 4]))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("[2, 3]"), "{err}");
+        assert!(err.contains("[5, 4]"), "{err}");
+
+        // causal_sdpa_forward_dims: bad query rank prints actual shape, bad GQA prints divisibility rule
+        let err = causal_sdpa_forward_dims(&f(&[2, 3, 4]), &f(&[2, 3, 4]), &f(&[2, 3, 4]), None)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("[2, 3, 4]"), "{err}");
+        let err = causal_sdpa_forward_dims(
+            &f(&[2, 6, 5, 4]),
+            &f(&[2, 4, 5, 4]),
+            &f(&[2, 4, 5, 4]),
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("[2, 6, 5, 4]"), "{err}");
+        assert!(err.contains("[2, 4, 5, 4]"), "{err}");
+        assert!(err.contains("GQA"), "{err}");
+        assert!(err.contains("multiple"), "{err}");
+
+        // per_head_sigmoid_gate_forward_dims: prints actual shapes
+        let err = per_head_sigmoid_gate_forward_dims(
+            &f(&[2, 5, 8]),
+            &f(&[4, 8, 1]),
+            &f(&[4]),
+            &f(&[2, 5, 4, 2]),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("[4, 8, 1]"), "{err}");
+        let err = per_head_sigmoid_gate_forward_dims(
+            &f(&[2, 5, 8]),
+            &f(&[4, 8]),
+            &f(&[4]),
+            &f(&[2, 5, 3, 2]),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("[2, 5, 3, 2]"), "{err}");
+        assert!(err.contains("[4, 8]"), "{err}");
+        let err = per_head_sigmoid_gate_forward_dims(
+            &f(&[2, 5, 8]),
+            &f(&[4, 8]),
+            &f(&[4]),
+            &f(&[2, 6, 4, 2]),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("[2, 6, 4, 2]"), "{err}");
+        assert!(err.contains("[2, 5, 8]"), "{err}");
+
+        // muon_ns5_step_dims: prints actual non-matrix shape
+        let err = muon_ns5_step_dims(&f(&[2, 3, 4]), &f(&[2, 3, 4]), &f(&[2, 3, 4]))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("[2, 3, 4]"), "{err}");
     }
 }

@@ -112,9 +112,13 @@ pub(crate) fn kinded(kind: ErrorKind, msg: impl std::fmt::Display) -> String {
 pub(crate) fn kind_of(err: &ojas_core::OjasError) -> Option<ErrorKind> {
     use ojas_core::OjasError;
     match err {
-        OjasError::CapacityExceeded { .. } => Some(ErrorKind::Capacity),
-        OjasError::NonFinite { .. } => Some(ErrorKind::NonFinite),
-        OjasError::Poisoned => Some(ErrorKind::Poisoned),
+        OjasError::CapacityExceeded { .. } | OjasError::AllocationFailed(_) => {
+            Some(ErrorKind::Capacity)
+        }
+        OjasError::NonFinite { .. } | OjasError::NonFiniteDetail { .. } => {
+            Some(ErrorKind::NonFinite)
+        }
+        OjasError::Poisoned | OjasError::PoisonedWithCause { .. } => Some(ErrorKind::Poisoned),
         OjasError::DeviceLost { .. } => Some(ErrorKind::DeviceLost),
         OjasError::WaitTimeout { .. } => Some(ErrorKind::Timeout),
         // Every other current variant has no kind, named so that a new
@@ -122,6 +126,7 @@ pub(crate) fn kind_of(err: &ojas_core::OjasError) -> Option<ErrorKind> {
         OjasError::Shape { .. }
         | OjasError::Dtype { .. }
         | OjasError::OutOfRange { .. }
+        | OjasError::EmptyTargetBatch { .. }
         | OjasError::UnsupportedHeadDim { .. }
         | OjasError::Backend { .. }
         | OjasError::Unsupported { .. }

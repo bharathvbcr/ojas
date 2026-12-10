@@ -60,6 +60,7 @@ use ojas_cpu::{
 use ojas_data::{Batch, BatchSampler, DataError, SamplerConfig, TokenBin};
 use ojas_io::quote;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 
 use crate::block::{bind, forward_loss, ActivationCheckpoint, Rope};
 use crate::init::{fnv1a, fnv1a_extend};
@@ -349,6 +350,10 @@ pub struct Trainer<B: Backend> {
     /// partly updated; read through [`Trainer::state`]. Atomic so a `&self`
     /// path ([`Trainer::save`]) can poison.
     pub(crate) poisoned: AtomicBool,
+    /// The first error message that poisoned this trainer, stored via
+    /// [`OnceLock`] so both `&mut self` and `&self` (`save` / `settle`) paths
+    /// can record the cause safely without extra locking.
+    pub(crate) poison_cause: OnceLock<String>,
     /// A step whose optimizer updates all applied, but whose closing
     /// `sync` timed out ([`OjasError::WaitTimeout`]): the device may still
     /// be finishing it. The next step, save or parameter read settles it
@@ -605,6 +610,7 @@ impl<B: Backend> Trainer<B> {
             sampler,
             cursor,
             poisoned: AtomicBool::new(false),
+            poison_cause: OnceLock::new(),
             pending_settle: AtomicBool::new(false),
             run,
             optimizer_scratch,
@@ -673,7 +679,7 @@ impl<B: Backend> Trainer<B> {
             }
             Err(err @ OjasError::WaitTimeout { .. }) => Err(err),
             Err(err) => {
-                self.poisoned.store(true, Ordering::Release);
+                self.poison_with(&err);
                 self.pending_settle.store(false, Ordering::Release);
                 Err(err)
             }
@@ -765,7 +771,12 @@ impl<B: Backend> Trainer<B> {
             Err(err) => {
                 let skippable = self.state() == TrainState::Ready
                     && self.cfg.on_nonfinite == NonFinitePolicy::SkipBatch
-                    && matches!(err, OjasError::NonFinite { .. });
+                    && matches!(
+                        err,
+                        OjasError::NonFinite { .. }
+                            | OjasError::NonFiniteDetail { .. }
+                            | OjasError::EmptyTargetBatch { .. }
+                    );
                 if !skippable {
                     return Err(err);
                 }
@@ -824,10 +835,20 @@ impl<B: Backend> Trainer<B> {
         }
     }
 
+    fn poison_with(&self, err: &OjasError) {
+        let _ = self.poison_cause.set(err.to_string());
+        self.poisoned.store(true, Ordering::Release);
+    }
+
     pub(crate) fn ready(&self) -> Result<(), OjasError> {
         match self.state() {
             TrainState::Ready => Ok(()),
-            TrainState::Poisoned => Err(OjasError::Poisoned),
+            TrainState::Poisoned => match self.poison_cause.get() {
+                Some(cause) => Err(OjasError::PoisonedWithCause {
+                    cause: cause.clone(),
+                }),
+                None => Err(OjasError::Poisoned),
+            },
         }
     }
 
@@ -884,7 +905,7 @@ impl<B: Backend> Trainer<B> {
                 check_ids(&b.x, self.spec.vocab)?;
             }
         }
-        let weights = MicroWeights::new(&counts)?;
+        let weights = MicroWeights::new(&counts, self.cfg.ignore_index)?;
         let configs = self.optimizer_configs(mult)?;
         let budget = self.tape.backend().budget().clone();
         // Before any work: room for the optimizer's scratch, and for the
@@ -908,7 +929,7 @@ impl<B: Backend> Trainer<B> {
         budget.check_room(self.optimizer_scratch)?;
         // Steps 5-6: an error here leaves parameters partly updated.
         if let Err(err) = self.apply(&grads, &configs) {
-            self.poisoned.store(true, Ordering::Release);
+            self.poison_with(&err);
             return Err(err);
         }
         // Step 6: the one wait for the device.
@@ -928,14 +949,14 @@ impl<B: Backend> Trainer<B> {
                 return Err(err);
             }
             Err(err) => {
-                self.poisoned.store(true, Ordering::Release);
+                self.poison_with(&err);
                 return Err(err);
             }
         }
         let loss = match self.read_loss(&loss_sum) {
             Ok(loss) => loss,
             Err(err) => {
-                self.poisoned.store(true, Ordering::Release);
+                self.poison_with(&err);
                 return Err(err);
             }
         };
@@ -1200,8 +1221,9 @@ struct MicroWeights {
 
 impl MicroWeights {
     /// `counts[i]` is micro-batch `i`'s valid targets. `N = 0` is
-    /// [`OjasError::NonFinite`]: the mean has no denominator.
-    fn new(counts: &[u64]) -> Result<Self, OjasError> {
+    /// [`OjasError::EmptyTargetBatch`]: every target was masked out, so the
+    /// mean has no denominator.
+    fn new(counts: &[u64], ignore_index: Option<u32>) -> Result<Self, OjasError> {
         const OP: &str = "Trainer::step";
         let mut total = 0u64;
         for &n in counts {
@@ -1211,7 +1233,10 @@ impl MicroWeights {
             })?;
         }
         let Some(first) = counts.iter().copied().find(|&n| n > 0) else {
-            return Err(OjasError::NonFinite { op: OP });
+            return Err(OjasError::EmptyTargetBatch {
+                op: OP,
+                ignore_index,
+            });
         };
         let run = counts.iter().filter(|&&n| n > 0).count();
         let uniform = counts.iter().all(|&n| n == 0 || n == first);
@@ -1280,7 +1305,7 @@ mod tests {
     fn equal_counts_keep_the_one_over_k_seed() {
         for k in [1usize, 2, 3, 5, 6, 7, 10, 100, 1000, 4096] {
             for n in [1u64, 3, 64, 4096] {
-                let w = MicroWeights::new(&vec![n; k]).unwrap();
+                let w = MicroWeights::new(&vec![n; k], None).unwrap();
                 assert!(w.uniform && w.run == k);
                 let seed = (1.0 / k as f32).to_bits();
                 assert!(w.weights.iter().all(|x| x.to_bits() == seed), "k {k} n {n}");
@@ -1297,25 +1322,28 @@ mod tests {
 
     #[test]
     fn uneven_counts_weigh_by_share_and_an_empty_batch_by_zero() {
-        let w = MicroWeights::new(&[8, 1]).unwrap();
+        let w = MicroWeights::new(&[8, 1], None).unwrap();
         assert!(!w.uniform);
         assert_eq!(
             w.weights,
             vec![(8.0f64 / 9.0) as f32, (1.0f64 / 9.0) as f32]
         );
-        let w = MicroWeights::new(&[0, 5, 0, 5]).unwrap();
+        let w = MicroWeights::new(&[0, 5, 0, 5], Some(7)).unwrap();
         assert!(w.uniform && w.run == 2);
         assert_eq!(w.weights, vec![0.0, 0.5, 0.0, 0.5]);
         assert_eq!(w.report(3.0), 1.5);
-        let w = MicroWeights::new(&[3, 0, 1]).unwrap();
+        let w = MicroWeights::new(&[3, 0, 1], Some(7)).unwrap();
         assert_eq!(w.weights, vec![0.75, 0.0, 0.25]);
         assert_eq!(w.report(3.0), 3.0);
         assert!(matches!(
-            MicroWeights::new(&[0, 0]),
-            Err(OjasError::NonFinite { .. })
+            MicroWeights::new(&[0, 0], Some(7)),
+            Err(OjasError::EmptyTargetBatch {
+                op: "Trainer::step",
+                ignore_index: Some(7),
+            })
         ));
         assert!(matches!(
-            MicroWeights::new(&[u64::MAX, 1]),
+            MicroWeights::new(&[u64::MAX, 1], None),
             Err(OjasError::OutOfRange { .. })
         ));
     }

@@ -475,16 +475,23 @@ fn a_poisoned_trainer_refuses_to_save_and_keeps_the_last_checkpoint() {
     t.save(&dir.ckpt()).unwrap();
     let before = tree(&dir.path);
     probe.fail("muon_ns5_step", 0, Fault::Backend);
-    t.step().unwrap_err();
+    let trigger = t.step().unwrap_err();
+    let trigger_msg = trigger.to_string();
     assert_eq!(t.state(), TrainState::Poisoned);
     let err = t.save(&dir.ckpt()).unwrap_err();
-    assert!(matches!(err, OjasError::Poisoned), "{err:?}");
+    assert!(
+        matches!(&err, OjasError::PoisonedWithCause { cause } if cause == &trigger_msg),
+        "{err:?}"
+    );
     assert!(
         tree(&dir.path) == before,
         "the last good checkpoint changed"
     );
     let other = dir.path.join("other");
-    assert!(matches!(t.save(&other), Err(OjasError::Poisoned)));
+    assert!(matches!(
+        t.save(&other),
+        Err(OjasError::PoisonedWithCause { .. })
+    ));
     assert!(!other.exists());
     let resumed =
         Trainer::resume_from(exact(1 << 30), &dir.ckpt(), reopen(&tmp), config()).unwrap();

@@ -203,7 +203,7 @@ fn assert_untouched<B: Backend>(t: &Trainer<B>, before: &Snapshot, err: &OjasErr
 }
 
 #[test]
-fn an_all_ignored_batch_is_non_finite_and_changes_nothing() {
+fn an_all_ignored_batch_is_empty_target_batch_and_changes_nothing() {
     let cfg = TrainConfig {
         ignore_index: Some(7),
         ..config(1)
@@ -213,7 +213,16 @@ fn an_all_ignored_batch_is_non_finite_and_changes_nothing() {
     let mut bad = batch(1);
     bad.y.iter_mut().for_each(|v| *v = 7);
     let err = t.step_tokens(&[bad]).unwrap_err();
-    assert!(matches!(err, OjasError::NonFinite { .. }), "{err:?}");
+    assert!(
+        matches!(
+            err,
+            OjasError::EmptyTargetBatch {
+                op: "Trainer::step",
+                ignore_index: Some(7),
+            }
+        ),
+        "{err:?}"
+    );
     assert_untouched(&t, &before, &err);
     t.step_tokens(&[batch(1)]).unwrap();
     assert_eq!(t.step_count(), 1);
@@ -325,15 +334,21 @@ fn an_optimizer_or_sync_fault_poisons_and_later_steps_refuse() {
         t.step().unwrap();
         let cursor = t.cursor();
         t.backend().fail(op, nth, Fault::Backend);
-        t.step().unwrap_err();
+        let trigger = t.step().unwrap_err();
+        let trigger_msg = trigger.to_string();
         assert_eq!(t.state(), TrainState::Poisoned, "{op}");
         assert_eq!(t.step_count(), 1, "{op}");
         assert_eq!(t.cursor(), cursor, "{op}");
         t.backend().clear_fault();
-        assert!(matches!(t.step(), Err(OjasError::Poisoned)), "{op}");
+        let step_err = t.step().unwrap_err();
         assert!(
-            matches!(t.step_tokens(&[batch(1)]), Err(OjasError::Poisoned)),
-            "{op}"
+            matches!(&step_err, OjasError::PoisonedWithCause { cause } if cause == &trigger_msg),
+            "{op}: {step_err:?}"
+        );
+        let tokens_err = t.step_tokens(&[batch(1)]).unwrap_err();
+        assert!(
+            matches!(&tokens_err, OjasError::PoisonedWithCause { cause } if cause == &trigger_msg),
+            "{op}: {tokens_err:?}"
         );
         assert_eq!(t.step_count(), 1);
     }
@@ -903,10 +918,10 @@ fn a_skipped_batch_still_refuses_an_out_of_vocab_id() {
     assert_untouched(&t, &before, &err);
 }
 
-/// A step whose every target is ignored stays `NonFinite`, however many
-/// micro-batches it has.
+/// A step whose every target is ignored returns `EmptyTargetBatch` instead
+/// of `NonFinite`, however many micro-batches it has.
 #[test]
-fn a_step_of_only_ignored_micro_batches_is_non_finite() {
+fn a_step_of_only_ignored_micro_batches_is_empty_target_batch() {
     let cfg = TrainConfig {
         ignore_index: Some(7),
         ..config(1)
@@ -916,7 +931,16 @@ fn a_step_of_only_ignored_micro_batches_is_non_finite() {
     let mut ignored = batch(1);
     ignored.y.iter_mut().for_each(|v| *v = 7);
     let err = t.step_tokens(&[ignored.clone(), ignored]).unwrap_err();
-    assert!(matches!(err, OjasError::NonFinite { .. }), "{err:?}");
+    assert!(
+        matches!(
+            err,
+            OjasError::EmptyTargetBatch {
+                op: "Trainer::step",
+                ignore_index: Some(7),
+            }
+        ),
+        "{err:?}"
+    );
     assert_untouched(&t, &before, &err);
     assert_eq!(t.backend().count("embedding_forward"), 0);
 }
@@ -1218,7 +1242,10 @@ fn a_wait_timeout_inside_the_optimizer_still_poisons() {
         assert_eq!(t.step_count(), 1, "{op}");
         assert_eq!(t.cursor(), cursor, "{op}");
         t.backend().clear_fault();
-        assert!(matches!(t.step(), Err(OjasError::Poisoned)), "{op}");
+        assert!(
+            matches!(t.step(), Err(OjasError::PoisonedWithCause { .. })),
+            "{op}"
+        );
     }
 }
 
@@ -1255,9 +1282,18 @@ fn only_a_timeout_is_held_and_any_other_settle_error_poisons() {
             assert!(!matches!(err, OjasError::WaitTimeout { .. }), "{ctx}");
             assert_eq!(t.state(), TrainState::Poisoned, "{ctx}");
             assert_eq!(t.step_count(), 1, "{ctx}");
+            let trigger_msg = err.to_string();
             t.backend().clear_fault();
-            assert!(matches!(t.step(), Err(OjasError::Poisoned)), "{ctx}");
-            assert!(matches!(t.save(&dir), Err(OjasError::Poisoned)), "{ctx}");
+            let step_err = t.step().unwrap_err();
+            assert!(
+                matches!(&step_err, OjasError::PoisonedWithCause { cause } if cause == &trigger_msg),
+                "{ctx}: {step_err:?}"
+            );
+            let save_err = t.save(&dir).unwrap_err();
+            assert!(
+                matches!(&save_err, OjasError::PoisonedWithCause { cause } if cause == &trigger_msg),
+                "{ctx}: {save_err:?}"
+            );
             assert!(!dir.exists(), "{ctx}");
         }
     }
@@ -1438,4 +1474,47 @@ fn a_save_that_settles_into_a_lost_device_leaves_the_checkpoint_alone() {
     assert!(matches!(err, OjasError::DeviceLost { .. }), "{err:?}");
     assert_eq!(t.state(), TrainState::Poisoned);
     assert_eq!(ckpt_files(&dirs.ckpt()), at_one);
+    let later = t.save(&dirs.ckpt()).unwrap_err();
+    assert!(
+        matches!(&later, OjasError::PoisonedWithCause { cause } if cause == &err.to_string()),
+        "{later:?}"
+    );
+    assert!(later.to_string().contains("checkpoint"), "{later}");
+}
+
+/// `NonFinitePolicy::SkipBatch` skips a fully masked batch (returning
+/// `EmptyTargetBatch` instead of `NonFinite`) and advances the cursor.
+#[test]
+fn skip_batch_skips_empty_target_batch_without_reporting_non_finite() {
+    let dir = TempDir::new();
+    let path = dir.path.join("all_ignored.bin");
+    // Every token id is 7, so every sampled target equals ignore_index Some(7).
+    let tokens: Vec<u16> = vec![7u16; 4096];
+    let bytes: Vec<u8> = tokens.iter().flat_map(|t| t.to_le_bytes()).collect();
+    std::fs::write(&path, bytes).unwrap();
+    let bin = TokenBin::open_headerless(&path).unwrap();
+    let cfg = TrainConfig {
+        ignore_index: Some(7),
+        ..skip_config()
+    };
+    let probe = Probe::new(exact(1 << 30));
+    let mut t = Trainer::new(&probe, ModelSpec::tiny(), &host_params(5), bin, cfg).unwrap();
+    let before = t.cursor();
+    let err = t.step().unwrap_err();
+    assert!(
+        matches!(
+            err,
+            OjasError::EmptyTargetBatch {
+                op: "Trainer::step",
+                ignore_index: Some(7),
+            }
+        ),
+        "{err:?}"
+    );
+    assert_eq!(t.state(), TrainState::Ready);
+    assert_eq!(
+        t.cursor().token_index,
+        before.token_index + BATCH as u64,
+        "SkipBatch must advance the cursor past an all-ignored batch"
+    );
 }
