@@ -562,27 +562,31 @@ fn gdn_forward_charges_its_three_outputs_and_the_documented_scratch_only() {
     let inputs = Budget::new(1 << 20);
     let gdn = Gdn::new(&inputs);
     let outputs = (40 + 32 + 32) * F32;
+    // Chunked WY forward (`gdn::forward_chunked`):
+    // - shared: `rows * 2 * Dk` (80) + head-major `rows * Dv` (40) = 120
+    // - one task (max_len=5, Dk=4, Dv=4): state (16) + 2*5*4 (40) + 5*5*4 (100)
+    //   + 4*5*5 (100) + max gemm packing scratch (ceil(5/6)*6*5 + ceil(4/16)*16*5 = 110) = 366.
     exact_peak(
         "chunked_gdn_forward",
-        outputs + (80 + 40 + 24) * F32,
+        outputs + (120 + 366) * F32,
         outputs,
         |cpu| cpu.chunked_gdn_forward(gdn.inputs()),
     );
 }
 
-/// The delta rule's backward writes dq, dk, dv (40 floats each), dg and
-/// dbeta (10 each) and the initial-state gradient (32) and holds
-/// (`gdn::backward`): `rows * (4 * Dk + Dv + 4)` = 240 floats for the
-/// normalized q and k, their norms and the head-major gradients, and one
-/// task's `(64 + 4) * Dk * Dv + 4 * Dv + 3 * Dk` = 1116 floats for a chunk of
-/// states, the running state and its gradients, and the per-token vectors.
+/// The delta rule's chunked WY backward writes dq, dk, dv (40 floats each),
+/// dg and dbeta (10 each) and the initial-state gradient (32) and holds
+/// (`gdn::backward_chunked`): `rows * (4 * Dk + Dv + 6)` = 260 floats for
+/// normalized q/k, f64 norms and head-major gradients, and one task's
+/// `Dk * Dv + 5 * max_len * Dk + 9 * max_len * Dv + 10 * max_len^2 + gemm_scratch`
+/// = `16 + 100 + 180 + 250 + 110` = 656 floats.
 #[test]
 fn gdn_backward_charges_its_six_gradients_and_the_documented_scratch_only() {
     let inputs = Budget::new(1 << 20);
     let gdn = Gdn::new(&inputs);
     assert_eq!(
         GDN_CHECKPOINT_TOKENS, 64,
-        "the 1116 above assumes 64-token chunks"
+        "chunked WY backward assumes 64-token chunks"
     );
     let fwd = CpuBackend::new(inputs.clone())
         .chunked_gdn_forward(gdn.inputs())
@@ -591,7 +595,7 @@ fn gdn_backward_charges_its_six_gradients_and_the_documented_scratch_only() {
     let outputs = (3 * 40 + 2 * 10 + 32) * F32;
     exact_peak(
         "chunked_gdn_backward",
-        outputs + (240 + 1116) * F32,
+        outputs + (260 + 656) * F32,
         outputs,
         |cpu| cpu.chunked_gdn_backward(gdn.inputs(), &fwd.checkpoints, &gy, None),
     );

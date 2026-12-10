@@ -252,6 +252,74 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
         "gdn_unpack",
         GridKind::Folded("lane i >= word 0 (rows * Dv)"),
     ),
+    (
+        "gdn_wy_prep",
+        GridKind::Folded("workgroup bh >= word 0 (B * H)"),
+    ),
+    (
+        "gdn_wy_fwd_r",
+        GridKind::Folded("workgroup bh >= word 0 (B * H)"),
+    ),
+    (
+        "gdn_wy_fwd_d",
+        GridKind::Folded("workgroup bh >= word 0 (B * H)"),
+    ),
+    (
+        "gdn_wy_fwd_o",
+        GridKind::Folded("workgroup bh >= word 0 (B * H)"),
+    ),
+    (
+        "gdn_wy_fwd_s",
+        GridKind::Folded("workgroup bh >= word 0 (B * H)"),
+    ),
+    (
+        "gdn_wy_bwd_xyr",
+        GridKind::Folded("workgroup bh >= word 0 (B * H)"),
+    ),
+    (
+        "gdn_wy_bwd_dd",
+        GridKind::Folded("workgroup bh >= word 0 (B * H)"),
+    ),
+    (
+        "gdn_wy_bwd_dr",
+        GridKind::Folded("workgroup bh >= word 0 (B * H)"),
+    ),
+    (
+        "gdn_wy_bwd_p_o",
+        GridKind::Folded("workgroup bh >= word 0 (B * H)"),
+    ),
+    (
+        "gdn_wy_bwd_p_r",
+        GridKind::Folded("workgroup bh >= word 0 (B * H)"),
+    ),
+    (
+        "gdn_wy_bwd_gterms_a",
+        GridKind::Folded("workgroup bh >= word 0 (B * H)"),
+    ),
+    (
+        "gdn_wy_bwd_gterms_b",
+        GridKind::Folded("workgroup bh >= word 0 (B * H)"),
+    ),
+    (
+        "gdn_wy_bwd_dq",
+        GridKind::Folded("workgroup bh >= word 0 (B * H)"),
+    ),
+    (
+        "gdn_wy_bwd_dk1",
+        GridKind::Folded("workgroup bh >= word 0 (B * H)"),
+    ),
+    (
+        "gdn_wy_bwd_dk2",
+        GridKind::Folded("workgroup bh >= word 0 (B * H)"),
+    ),
+    (
+        "gdn_wy_bwd_gates",
+        GridKind::Folded("workgroup bh >= word 0 (B * H)"),
+    ),
+    (
+        "gdn_wy_bwd_ds",
+        GridKind::Folded("workgroup bh >= word 0 (B * H)"),
+    ),
     // loss.wgsl: one lane per element or one workgroup per row.
     (
         "embed_fwd",
