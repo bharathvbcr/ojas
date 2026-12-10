@@ -199,6 +199,22 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
     ),
     ("decay_fwd", GridKind::Folded("lane i >= word 0 (elements)")),
     ("decay_bwd", GridKind::Folded("lane i >= word 0 (elements)")),
+    ("relu_fwd", GridKind::Folded("lane i >= word 0 (elements)")),
+    ("relu_bwd", GridKind::Folded("lane i >= word 0 (elements)")),
+    ("tanh_fwd", GridKind::Folded("lane i >= word 0 (elements)")),
+    ("tanh_bwd", GridKind::Folded("lane i >= word 0 (elements)")),
+    (
+        "gelu_erf_fwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "gelu_erf_bwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "bcast_binary",
+        GridKind::Folded("lane i >= word 0 (output elements)"),
+    ),
     // hybrid.wgsl: one lane per element, or one workgroup per row.
     ("conv1d_fwd", GridKind::Folded("lane i >= word 0 (elements)")),
     ("conv1d_dpre", GridKind::Folded("lane i >= word 0 (elements)")),
@@ -283,6 +299,19 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
         "narrow_bf16",
         GridKind::Folded("lane 2 * j >= word 0 (elements)"),
     ),
+    (
+        "concat_copy",
+        GridKind::Folded("lane i >= word 0 (source elements)"),
+    ),
+    (
+        "slice_copy",
+        GridKind::Folded("lane i >= word 0 (output elements)"),
+    ),
+    (
+        "slice_bwd",
+        GridKind::Folded("lane i >= word 0 (output elements)"),
+    ),
+    ("fill_words", GridKind::Folded("lane i >= word 0 (words)")),
     // norm.wgsl: `256 / width` rows per workgroup.
     (
         "rms_fwd",
@@ -290,6 +319,22 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
     ),
     (
         "rms_bwd",
+        GridKind::Folded("first row of the workgroup >= word 0 (rows)"),
+    ),
+    (
+        "ln_fwd",
+        GridKind::Folded("first row of the workgroup >= word 0 (rows)"),
+    ),
+    (
+        "ln_bwd",
+        GridKind::Folded("first row of the workgroup >= word 0 (rows)"),
+    ),
+    (
+        "softmax_fwd",
+        GridKind::Folded("first row of the workgroup >= word 0 (rows)"),
+    ),
+    (
+        "softmax_bwd",
         GridKind::Folded("first row of the workgroup >= word 0 (rows)"),
     ),
     // optim.wgsl: one lane per element.
@@ -346,6 +391,14 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
     (
         "topk_rows",
         GridKind::Folded("workgroup row >= word 0 (rows)"),
+    ),
+    (
+        "reduce_axis",
+        GridKind::Folded("lane i >= word 0 (output elements)"),
+    ),
+    (
+        "reduce_axis_bwd",
+        GridKind::Folded("lane i >= word 0 (output elements)"),
     ),
     ("sum_finish", GridKind::Single("one workgroup, (1, 1, 1)")),
     (

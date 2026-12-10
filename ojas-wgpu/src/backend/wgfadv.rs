@@ -52,16 +52,16 @@ fn wait_until(what: &str, limit: Duration, cond: impl Fn() -> bool) {
     }
 }
 
-fn bit(id: u32) -> u64 {
-    1u64 << (id - 1)
+fn bit(id: u32) -> u128 {
+    1u128 << (id - 1)
 }
 
-fn consistent(bits: u64, first: u32) -> bool {
-    (1..=64).contains(&first) && bits & bit(first) != 0
+fn consistent(bits: u128, first: u32) -> bool {
+    (1..=128).contains(&first) && bits & bit(first) != 0
 }
 
 /// Read until a read observes nothing, bounded. Every non-empty report.
-fn drain(gpu: &WgpuBackend) -> Vec<(u64, u32)> {
+fn drain(gpu: &WgpuBackend) -> Vec<(u128, u32)> {
     let mut out = Vec::new();
     for _ in 0..64 {
         let seen = gpu.ctx.sync_observed().unwrap();
@@ -75,8 +75,8 @@ fn drain(gpu: &WgpuBackend) -> Vec<(u64, u32)> {
 
 /// How often each op bit appears across `reports`; also asserts every
 /// report is a consistent pair.
-fn counts(reports: &[(u64, u32)]) -> [u32; 64] {
-    let mut c = [0u32; 64];
+fn counts(reports: &[(u128, u32)]) -> [u32; 128] {
+    let mut c = [0u32; 128];
     for &(bits, first) in reports {
         assert!(consistent(bits, first), "inconsistent ({bits:#x}, {first})");
         for (i, n) in c.iter_mut().enumerate() {
@@ -87,7 +87,7 @@ fn counts(reports: &[(u64, u32)]) -> [u32; 64] {
 }
 
 /// The report set must name exactly `want` (ids), each once.
-fn assert_each_once(reports: &[(u64, u32)], want: &[u32], what: &str) {
+fn assert_each_once(reports: &[(u128, u32)], want: &[u32], what: &str) {
     let c = counts(reports);
     for (i, &n) in c.iter().enumerate() {
         let id = i as u32 + 1;
@@ -127,7 +127,11 @@ fn assert_pool_whole(gpu: &WgpuBackend, what: &str) {
 
 /// One read with the hook armed to `act` at `stage`; `Ok(None)` when it
 /// panicked, otherwise the read's own result.
-fn hooked_read(gpu: &WgpuBackend, stage: Stage, act: Act) -> Option<Result<(u64, u32), OjasError>> {
+fn hooked_read(
+    gpu: &WgpuBackend,
+    stage: Stage,
+    act: Act,
+) -> Option<Result<(u128, u32), OjasError>> {
     set_hook(move |s| if s == stage { act } else { Act::Pass });
     let r = std::panic::catch_unwind(AssertUnwindSafe(|| gpu.ctx.sync_observed()));
     clear_hook();
@@ -140,7 +144,7 @@ fn hooked_read(gpu: &WgpuBackend, stage: Stage, act: Act) -> Option<Result<(u64,
 /// order) and then failing after its hold ran, so all `n` slots are orphans
 /// at once. The reads drop their leases in the order `drop_rank` gives.
 /// Returns what the reads after that report.
-fn orphan_storm(n: usize, drop_rank: impl Fn(usize) -> usize) -> Vec<(u64, u32)> {
+fn orphan_storm(n: usize, drop_rank: impl Fn(usize) -> usize) -> Vec<(u128, u32)> {
     let (gpu, _budget, buf) = open();
     let turn = std::sync::Arc::new(AtomicUsize::new(0));
     let dropped = std::sync::Arc::new(AtomicUsize::new(0));
@@ -188,13 +192,13 @@ fn orphan_storm(n: usize, drop_rank: impl Fn(usize) -> usize) -> Vec<(u64, u32)>
     reports
 }
 
-fn lowest_id(bits: u64) -> u32 {
+fn lowest_id(bits: u128) -> u32 {
     bits.trailing_zeros() + 1
 }
 
 /// Ids ascend with age in these tests, so the oldest first op of a report is
 /// its lowest bit.
-fn assert_oldest_first(reports: &[(u64, u32)]) {
+fn assert_oldest_first(reports: &[(u128, u32)]) {
     for &(bits, first) in reports {
         assert_eq!(
             first,
@@ -278,7 +282,7 @@ fn wgfadv_orphans_drain_while_fresh_faults_arrive() {
 // ---------------------------------------------------------------- attack 2
 
 struct Outcome {
-    reports: Vec<(u64, u32)>,
+    reports: Vec<(u128, u32)>,
     read: &'static str,
 }
 
@@ -456,7 +460,7 @@ fn wgfadv_80_readers_64_leases_raisers_and_failures_deliver_every_fault_once() {
     let gpu = std::sync::Arc::new(gpu);
     let hooked = std::sync::Arc::new(AtomicUsize::new(0));
     let gate = std::sync::Arc::new(AtomicBool::new(false));
-    let (tx, rx) = mpsc::channel::<Result<(u64, u32), String>>();
+    let (tx, rx) = mpsc::channel::<Result<(u128, u32), String>>();
     let mut handles = Vec::new();
     for i in 0..64usize {
         let (gpu, buf, hooked, gate, tx) = (
@@ -609,7 +613,7 @@ fn wgfadv_every_channel_together_delivers_each_fault_exactly_once() {
             }
             log.lock().unwrap().push(format!("{k}: {r:?}"));
         };
-        let took = |k: &str, (bits, first): (u64, u32)| {
+        let took = |k: &str, (bits, first): (u128, u32)| {
             delivered.fetch_add(bits.count_ones() as usize, Ordering::SeqCst);
             log.lock()
                 .unwrap()
@@ -753,7 +757,7 @@ fn wgfadv_a_reader_waiting_for_a_slot_does_not_block_the_recorder() {
     let (who, r) = rx.recv_timeout(Duration::from_secs(30)).expect("reader");
     assert_eq!(who, "reader");
     let (bits, first) = r.unwrap();
-    assert_eq!(bits, (1u64 << 6) - 1);
+    assert_eq!(bits, (1u128 << 6) - 1);
     assert!(consistent(bits, first));
     reader.join().unwrap();
     busy.join().unwrap();

@@ -887,10 +887,6 @@ impl BackendFloat for CpuBackend {
         crate::accum::accumulate_grad("accumulate_grad", &self.budget, self.exec(), acc, grad)
     }
 
-    fn scale_grad(&self, grad: &mut Tensor, scale: f32) -> Result<(), OjasError> {
-        crate::accum::scale_grad("scale_grad", &self.budget, self.exec(), grad, scale)
-    }
-
     fn gelu_tanh_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "gelu_tanh_forward";
         gelu_tanh_forward_dims(input)?;
@@ -931,6 +927,14 @@ impl BackendFloat for CpuBackend {
         let lens = u32_values(OP, key_lens)?;
         gemma_ops::seq_mean_backward(OP, &self.budget, self.exec(), grad, lens, dims, x.shape())
     }
+}
+
+impl BackendInt for CpuBackend {}
+
+impl BackendModule for CpuBackend {
+    fn scale_grad(&self, grad: &mut Tensor, scale: f32) -> Result<(), OjasError> {
+        crate::accum::scale_grad("scale_grad", &self.budget, self.exec(), grad, scale)
+    }
 
     fn l2_normalize_forward(&self, x: &Tensor, eps: f32) -> Result<Tensor, OjasError> {
         const OP: &str = "l2_normalize_forward";
@@ -959,11 +963,7 @@ impl BackendFloat for CpuBackend {
             x.shape(),
         )
     }
-}
 
-impl BackendInt for CpuBackend {}
-
-impl BackendModule for CpuBackend {
     fn embedding_forward(&self, table: &Tensor, token_ids: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "embedding_forward";
         let dims = embedding_forward_dims(table, token_ids)?;

@@ -11,6 +11,7 @@
 @group(0) @binding(5) var<storage, read> x3: array<f32>;
 @group(0) @binding(6) var<storage, read_write> y0: array<f32>;
 @group(0) @binding(7) var<storage, read_write> y1: array<f32>;
+@group(0) @binding(8) var<storage, read> geom: array<u32>;
 
 fn lane_index(wg: vec3<u32>, nwg: vec3<u32>, lid: vec3<u32>) -> u32 {
     return flat_group(wg, nwg) * 256u + lid.x;
@@ -329,4 +330,120 @@ fn decay_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg:
     if (!(x > 20.0)) { slope = sigmoid(x); }
     put0(i, gy * rate * slope);
     put1(i, gy * (rate * softplus(x)));
+}
+
+// ReLU: y0 = max(x0, 0). Input is checked finite so -inf / NaN raise.
+@compute @workgroup_size(256, 1, 1)
+fn relu_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = lane_index(wg, nwg, lid);
+    if (i >= pw(0u)) { return; }
+    let v = x0[i];
+    report(v);
+    put0(i, select(0.0, v, v > 0.0));
+}
+
+// x0 = input, x1 = grad_output. y0 = (x0 > 0) ? x1 : 0.
+@compute @workgroup_size(256, 1, 1)
+fn relu_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = lane_index(wg, nwg, lid);
+    if (i >= pw(0u)) { return; }
+    let v = x0[i];
+    let g = x1[i];
+    report(v);
+    report(g);
+    put0(i, select(0.0, g, v > 0.0));
+}
+
+// Saturating tanh: clamps |x| > 20 to +/-1 so drivers whose tanh uses exp(2x)
+// never produce NaN on large finite inputs.
+fn safe_tanh(x: f32) -> f32 {
+    if (x > 20.0) { return 1.0; }
+    if (x < -20.0) { return -1.0; }
+    return tanh(x);
+}
+
+@compute @workgroup_size(256, 1, 1)
+fn tanh_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = lane_index(wg, nwg, lid);
+    if (i >= pw(0u)) { return; }
+    let v = x0[i];
+    report(v);
+    put0(i, safe_tanh(v));
+}
+
+// x0 = output (y = tanh(x)), x1 = grad_output. y0 = g * (1 - y*y).
+@compute @workgroup_size(256, 1, 1)
+fn tanh_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = lane_index(wg, nwg, lid);
+    if (i >= pw(0u)) { return; }
+    let y = x0[i];
+    let g = x1[i];
+    report(y);
+    report(g);
+    put0(i, g * (1.0 - y * y));
+}
+
+// Abramowitz & Stegun 7.1.26 erf approximation (max error ~1.5e-7).
+fn erf_approx(x: f32) -> f32 {
+    let s = select(-1.0, 1.0, x >= 0.0);
+    let a = abs(x);
+    if (a > 6.0) { return s; }
+    let t = 1.0 / (1.0 + 0.3275911 * a);
+    let poly = ((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t;
+    return s * (1.0 - poly * exp(-a * a));
+}
+
+@compute @workgroup_size(256, 1, 1)
+fn gelu_erf_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = lane_index(wg, nwg, lid);
+    if (i >= pw(0u)) { return; }
+    let v = x0[i];
+    report(v);
+    put0(i, 0.5 * v * (1.0 + erf_approx(v * 0.7071067811865475)));
+}
+
+// x0 = input, x1 = grad_output.
+@compute @workgroup_size(256, 1, 1)
+fn gelu_erf_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = lane_index(wg, nwg, lid);
+    if (i >= pw(0u)) { return; }
+    let v = x0[i];
+    let g = x1[i];
+    report(v);
+    report(g);
+    let cdf = 0.5 * (1.0 + erf_approx(v * 0.7071067811865475));
+    var pdf = 0.0;
+    if (abs(v) <= 14.0) {
+        pdf = 0.3989422804014327 * exp(-0.5 * v * v);
+    }
+    put0(i, g * (cdf + v * pdf));
+}
+
+// Broadcast binary add (mode 0) or mul (mode 1).
+// Words: 0 output elements, 1 rank, 2 mode (0 = add, 1 = mul).
+// geom: out_shape[0..rank], a_strides[0..rank], b_strides[0..rank].
+@compute @workgroup_size(256, 1, 1)
+fn bcast_binary(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = lane_index(wg, nwg, lid);
+    if (i >= pw(0u)) { return; }
+    let rank = pw(1u);
+    var rem = i;
+    var ia = 0u;
+    var ib = 0u;
+    for (var axis = rank; axis > 0u; axis = axis - 1u) {
+        let ext = geom[axis - 1u];
+        let c = rem % ext;
+        rem = rem / ext;
+        ia = ia + c * geom[rank + axis - 1u];
+        ib = ib + c * geom[2u * rank + axis - 1u];
+    }
+    let va = x0[ia];
+    let vb = x1[ib];
+    report(va);
+    report(vb);
+    if (pw(2u) == 0u) {
+        put0(i, va + vb);
+    } else {
+        put0(i, va * vb);
+    }
 }

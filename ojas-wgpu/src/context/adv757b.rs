@@ -4,8 +4,17 @@ use super::*;
 impl WgpuContext {
     /// Test seam: write raw words into a hold slot (as a torn copy would
     /// leave them), orphaned so the next read folds them in and observes them.
-    pub(crate) fn adv_set_held(&self, bits: u64, first: u32) {
-        let words = [bits as u32, (bits >> 32) as u32, first, 0u32];
+    pub(crate) fn adv_set_held(&self, bits: u128, first: u32) {
+        let words = [
+            bits as u32,
+            (bits >> 32) as u32,
+            (bits >> 64) as u32,
+            (bits >> 96) as u32,
+            first,
+            0u32,
+            0u32,
+            0u32,
+        ];
         let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         let mut state = lock(&self.inner.slots.state);
         let slot = state.free.pop().expect("a free hold slot");
@@ -24,7 +33,16 @@ impl WgpuContext {
 
 #[test]
 fn adv2_a5_normalize_never_panics_and_fails_closed() {
-    let edge_bits = [0u64, 1, 1 << 2, 1 << 63, u64::MAX, 0xdead_beef_0000_0001];
+    let edge_bits = [
+        0u128,
+        1,
+        1 << 2,
+        1 << 63,
+        1 << 64,
+        1 << 127,
+        u128::MAX,
+        0xdead_beef_0000_0001,
+    ];
     let edge_first = [
         0u32,
         1,
@@ -35,6 +53,9 @@ fn adv2_a5_normalize_never_panics_and_fails_closed() {
         64,
         65,
         66,
+        127,
+        128,
+        129,
         1 << 31,
         u32::MAX - 1,
         u32::MAX,
@@ -48,8 +69,8 @@ fn adv2_a5_normalize_never_panics_and_fails_closed() {
             }
             assert!(nb != 0 || nf != 0, "({b:#x},{f}) normalized to clean");
             assert_eq!(nb & b, b, "normalization dropped a bit");
-            if (1..=64).contains(&nf) {
-                assert_ne!(nb & (1u64 << (nf - 1)), 0, "first {nf} not in {nb:#x}");
+            if (1..=FAULT_OPS).contains(&nf) {
+                assert_ne!(nb & (1u128 << (nf - 1)), 0, "first {nf} not in {nb:#x}");
             }
             if nb != 0 {
                 assert_ne!(nf, 0, "({b:#x},{f}) -> ({nb:#x}, 0): no first op");
@@ -64,18 +85,20 @@ fn adv2_a5_normalize_never_panics_and_fails_closed() {
 fn adv2_a5_torn_words_on_the_device_are_observed_normalized_and_released() {
     let ctx = WgpuContext::open().expect("wgpu adapter");
     ctx.sync().unwrap();
-    type Pair = (u64, u32);
+    type Pair = (u128, u32);
     let cases: &[(Pair, Pair)] = &[
         ((0, 5), (1 << 4, 5)),
         ((1 << 2, 0), (1 << 2, 3)),
         ((0b1100, 0), (0b1100, 3)),
         ((1 << 2, 9), ((1 << 2) | (1 << 8), 9)),
         ((0, 64), (1 << 63, 64)),
-        ((0, 65), (0, 65)),
-        ((1, 65), (1, 65)),
+        ((0, 65), (1 << 64, 65)),
+        ((0, 128), (1 << 127, 128)),
+        ((0, 129), (0, 129)),
+        ((1, 129), (1, 129)),
         ((0, u32::MAX), (0, u32::MAX)),
-        ((u64::MAX, 0), (u64::MAX, 1)),
-        ((u64::MAX, u32::MAX), (u64::MAX, u32::MAX)),
+        ((u128::MAX, 0), (u128::MAX, 1)),
+        ((u128::MAX, u32::MAX), (u128::MAX, u32::MAX)),
     ];
     for &(raw, want) in cases {
         ctx.adv_set_held(raw.0, raw.1);

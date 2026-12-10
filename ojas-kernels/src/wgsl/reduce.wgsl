@@ -252,3 +252,43 @@ fn topk_rows(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg:
         workgroupBarrier();
     }
 }
+
+// Axis sum (mode 0) or mean (mode 1) of [outer, axis_len, inner] -> [outer, inner].
+// Words: 0 outer*inner, 1 axis_len, 2 inner, 3 mode (0 = sum, 1 = mean).
+@compute @workgroup_size(256, 1, 1)
+fn reduce_axis(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = flat_group(wg, nwg) * 256u + lid.x;
+    if (i >= pw(0u)) { return; }
+    let axis_len = pw(1u);
+    let inner = pw(2u);
+    let o = i / inner;
+    let inn = i % inner;
+    var acc = 0.0;
+    for (var k = 0u; k < axis_len; k = k + 1u) {
+        let v = x0[(o * axis_len + k) * inner + inn];
+        report(v);
+        acc = acc + v;
+    }
+    if (pw(3u) == 1u) {
+        acc = acc / f32(axis_len);
+    }
+    report(acc);
+    y0[i] = acc;
+}
+
+// Axis reduction backward: expands [outer, inner] to [outer, axis_len, inner] * scale.
+// Words: 0 outer*axis_len*inner, 1 axis_len, 2 inner, 3 scale bits.
+@compute @workgroup_size(256, 1, 1)
+fn reduce_axis_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = flat_group(wg, nwg) * 256u + lid.x;
+    if (i >= pw(0u)) { return; }
+    let axis_len = pw(1u);
+    let inner = pw(2u);
+    let o = i / (axis_len * inner);
+    let inn = i % inner;
+    let g = x0[o * inner + inn];
+    report(g);
+    let v = g * pf(3u);
+    report(v);
+    y0[i] = v;
+}

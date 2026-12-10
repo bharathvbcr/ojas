@@ -1782,12 +1782,12 @@ fn l2_normalize_dims(op: &'static str, x: &Tensor, eps: f32) -> Result<RmsDims, 
     Ok(RmsDims { rows, dim })
 }
 
-/// [`crate::BackendFloat::l2_normalize_forward`]: [`l2_normalize_dims`].
+/// [`crate::BackendModule::l2_normalize_forward`]: [`l2_normalize_dims`].
 pub fn l2_normalize_forward_dims(x: &Tensor, eps: f32) -> Result<RmsDims, OjasError> {
     l2_normalize_dims(L2_NORMALIZE_FORWARD, x, eps)
 }
 
-/// [`crate::BackendFloat::l2_normalize_backward`]: `l2_normalize_dims` on the
+/// [`crate::BackendModule::l2_normalize_backward`]: `l2_normalize_dims` on the
 /// forward's `x` and `eps`, then `grad_output`, which is `F32` of `x`'s
 /// shape. The gradient is formed from `x` (the norm is recomputed), so the
 /// forward's output is not an operand.

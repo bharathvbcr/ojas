@@ -1040,27 +1040,6 @@ impl<B: Backend> BackendFloat for Autocast<B> {
         Ok(self.keep_f32(out))
     }
 
-    /// A reduction: the norm stays `f32` and the output is not rounded to
-    /// the compute dtype.
-    fn l2_normalize_forward(&self, x: &Tensor, eps: f32) -> Result<Tensor, OjasError> {
-        self.pass()?;
-        let out = self.inner.l2_normalize_forward(x, eps)?;
-        Ok(self.keep_f32(out))
-    }
-
-    /// The gradient of a reduction: the norm and the dot product stay `f32`
-    /// and the gradient is not rounded to the compute dtype.
-    fn l2_normalize_backward(
-        &self,
-        x: &Tensor,
-        grad_output: &Tensor,
-        eps: f32,
-    ) -> Result<Tensor, OjasError> {
-        self.pass()?;
-        let out = self.inner.l2_normalize_backward(x, grad_output, eps)?;
-        Ok(self.keep_f32(out))
-    }
-
     /// Pointwise, like [`crate::BackendFloat::residual_add_backward`]: rounded and
     /// tagged only when both operands and the incoming gradient are
     /// bf16-tagged.
@@ -1131,13 +1110,6 @@ impl<B: Backend> BackendFloat for Autocast<B> {
         }
         self.inner.accumulate_grad(acc, grad)?;
         self.wrote(acc);
-        Ok(())
-    }
-
-    fn scale_grad(&self, grad: &mut Tensor, scale: f32) -> Result<(), OjasError> {
-        self.pass()?;
-        self.inner.scale_grad(grad, scale)?;
-        self.wrote(grad);
         Ok(())
     }
 }
@@ -2101,6 +2073,27 @@ impl<B: Backend> BackendModule for Autocast<B> {
         Ok(self.keep_affine_f32(grad))
     }
 
+    /// A reduction: the norm stays `f32` and the output is not rounded to
+    /// the compute dtype.
+    fn l2_normalize_forward(&self, x: &Tensor, eps: f32) -> Result<Tensor, OjasError> {
+        self.pass()?;
+        let out = self.inner.l2_normalize_forward(x, eps)?;
+        Ok(self.keep_f32(out))
+    }
+
+    /// The gradient of a reduction: the norm and the dot product stay `f32`
+    /// and the gradient is not rounded to the compute dtype.
+    fn l2_normalize_backward(
+        &self,
+        x: &Tensor,
+        grad_output: &Tensor,
+        eps: f32,
+    ) -> Result<Tensor, OjasError> {
+        self.pass()?;
+        let out = self.inner.l2_normalize_backward(x, grad_output, eps)?;
+        Ok(self.keep_f32(out))
+    }
+
     /// As [`crate::BackendModule::linear_backward`]: the operands rounded, the input
     /// gradient emitted rounded, the weight and bias gradients kept `f32`.
     /// The bias is read for its shape only, so it is not rounded.
@@ -2242,6 +2235,13 @@ impl<B: Backend> BackendModule for Autocast<B> {
     ) -> Result<Tensor, OjasError> {
         self.pass()?;
         self.inner.dequant_affine_bf16(packed, scales, biases, spec)
+    }
+
+    fn scale_grad(&self, grad: &mut Tensor, scale: f32) -> Result<(), OjasError> {
+        self.pass()?;
+        self.inner.scale_grad(grad, scale)?;
+        self.wrote(grad);
+        Ok(())
     }
 }
 

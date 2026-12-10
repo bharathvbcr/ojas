@@ -93,26 +93,31 @@
 use std::sync::Arc;
 
 use ojas_core::{
-    accumulate_grad_dims, adamw_step_dims, argmax_rows_dims, cached_attention_dims,
-    cached_attention_partial_elems, causal_conv1d_silu_backward_dims,
+    accumulate_grad_dims, adamw_step_dims, argmax_rows_dims, broadcast_add_backward_dims,
+    broadcast_add_forward_dims, broadcast_mul_backward_dims, broadcast_mul_forward_dims,
+    cached_attention_dims, cached_attention_partial_elems, causal_conv1d_silu_backward_dims,
     causal_conv1d_silu_forward_dims, causal_sdpa_backward_dims, causal_sdpa_forward_dims,
-    checked_product, clip_grad_norm_dims, clip_scale, cross_entropy_mean_backward_dims,
-    cross_entropy_mean_forward_dims, embedding_backward_dims, embedding_forward_dims,
-    gated_rms_norm_backward_dims, gated_rms_norm_forward_dims, gdn_log_decay_backward_dims,
-    gdn_log_decay_forward_dims, kv_cache_write_dims, linear_backward_dims, linear_ce_dims,
-    linear_forward_dims, mul_backward_dims, mul_forward_dims, muon_ns5_step_dims,
-    per_head_sigmoid_gate_backward_dims, per_head_sigmoid_gate_forward_dims, permute_dims,
-    refuse_bf16_table, require_ns5, residual_add_backward_dims, residual_add_forward_dims,
+    checked_product, clip_grad_norm_dims, clip_scale, concat_dims,
+    cross_entropy_mean_backward_dims, cross_entropy_mean_forward_dims, embedding_backward_dims,
+    embedding_forward_dims, f32_to_bf16, fill_dims, gated_rms_norm_backward_dims,
+    gated_rms_norm_forward_dims, gdn_log_decay_backward_dims, gdn_log_decay_forward_dims,
+    gelu_erf_backward_dims, gelu_erf_forward_dims, kv_cache_write_dims, layer_norm_backward_dims,
+    layer_norm_forward_dims, linear_backward_dims, linear_ce_dims, linear_forward_dims,
+    mul_backward_dims, mul_forward_dims, muon_ns5_step_dims, per_head_sigmoid_gate_backward_dims,
+    per_head_sigmoid_gate_forward_dims, permute_dims, reduce_mean_backward_dims, reduce_mean_dims,
+    reduce_sum_backward_dims, reduce_sum_dims, refuse_bf16_table, relu_backward_dims,
+    relu_forward_dims, require_ns5, residual_add_backward_dims, residual_add_forward_dims,
     rms_norm_backward_dims, rms_norm_forward_dims, rms_qk_norm_backward_dims,
     rms_qk_norm_forward_dims, rope_half_split_backward_dims, rope_half_split_forward_dims,
-    rope_partial_backward_dims, rope_partial_forward_dims, scale_grad_dims, sdpa_scale,
-    sigmoid_backward_dims, sigmoid_forward_dims, silu_backward_dims, silu_forward_dims,
-    topk_rows_dims, value_residual_blend_backward_dims, value_residual_blend_forward_dims,
-    AdamWConfig, AdamWScalars, BackendCore, BackendFloat, BackendId, BackendInt, BackendModule,
-    Budget, CeChunk, CeGrads, DType, GatedRmsGrad, GdnDecayGrad, LinearCe, MuonNs5Config,
-    Ns5Precision, Numerics, OjasError, OptimizerKind, PartialRopeDims, PerHeadGateGrad, RmsDims,
-    RopeDims, RopeLayout, SdpaDims, Tensor, ValueResidualGrad, MUON_NS5_A, MUON_NS5_B, MUON_NS5_C,
-    MUON_NS_EPS,
+    rope_partial_backward_dims, rope_partial_forward_dims, scale_forward_dims, scale_grad_dims,
+    sdpa_scale, sigmoid_backward_dims, sigmoid_forward_dims, silu_backward_dims, silu_forward_dims,
+    slice_backward_dims, slice_dims, softmax_backward_dims, softmax_forward_dims,
+    tanh_backward_dims, tanh_forward_dims, topk_rows_dims, value_residual_blend_backward_dims,
+    value_residual_blend_forward_dims, AdamWConfig, AdamWScalars, AffineGrad, BackendCore,
+    BackendFloat, BackendId, BackendInt, BackendModule, BroadcastDims, Budget, CeChunk, CeGrads,
+    DType, GatedRmsGrad, GdnDecayGrad, LinearCe, MuonNs5Config, Ns5Precision, Numerics, OjasError,
+    OptimizerKind, PartialRopeDims, PerHeadGateGrad, RmsDims, RopeDims, RopeLayout, SdpaDims,
+    Tensor, ValueResidualGrad, MUON_NS5_A, MUON_NS5_B, MUON_NS5_C, MUON_NS_EPS,
 };
 use ojas_core::{
     chunked_gdn_backward_dims, chunked_gdn_forward_dims, GdnDims, GdnForward, GdnGrad, GdnInputs,
@@ -125,17 +130,19 @@ use ojas_kernels::{
     GEMM_BIG_TILE,
 };
 
-use crate::context::{Binding, Job, Kernel, Slot, View, WgpuBuffer, WgpuContext, FAULT_OPS};
+use crate::context::{
+    Binding, Job, Kernel, Slot, View, WgpuBuffer, WgpuContext, FAULT_OPS, HOLD_SLOT_BYTES,
+};
 
 /// Largest `k` the `topk_rows` kernel takes. It walks the whole row once per
 /// leader, so its cost grows as `k * cols`; sampling's top-k sits far below
 /// this, and a larger `k` belongs to a sort, not `k` selection rounds.
 pub const WGPU_TOPK_MAX_K: usize = 1024;
 
-/// One fault bit per op, by index. The fault words hold a 64-bit mask
+/// One fault bit per op, by index. The fault words hold a 128-bit mask
 /// ([`FAULT_OPS`]); `OP_NAMES` may grow to that many, and the build refuses
 /// more.
-const OP_NAMES: [&str; 50] = [
+const OP_NAMES: [&str; 73] = [
     "embedding_forward",
     "embedding_backward",
     "linear_forward",
@@ -186,6 +193,29 @@ const OP_NAMES: [&str; 50] = [
     "rope_partial_backward",
     "chunked_gdn_forward",
     "chunked_gdn_backward",
+    "relu_forward",
+    "relu_backward",
+    "tanh_forward",
+    "tanh_backward",
+    "gelu_erf_forward",
+    "gelu_erf_backward",
+    "scale_forward",
+    "broadcast_add_forward",
+    "broadcast_add_backward",
+    "broadcast_mul_forward",
+    "broadcast_mul_backward",
+    "layer_norm_forward",
+    "layer_norm_backward",
+    "softmax_forward",
+    "softmax_backward",
+    "reduce_sum",
+    "reduce_sum_backward",
+    "reduce_mean",
+    "reduce_mean_backward",
+    "concat",
+    "slice",
+    "slice_backward",
+    "fill",
 ];
 
 const _: () = assert!(
@@ -256,6 +286,30 @@ const ROPEP_F: Op = Op(46);
 const ROPEP_B: Op = Op(47);
 const GDN_F: Op = Op(48);
 const GDN_B: Op = Op(49);
+const RELU_F: Op = Op(50);
+const RELU_B: Op = Op(51);
+const TANH_F: Op = Op(52);
+const TANH_B: Op = Op(53);
+const GELU_ERF_F: Op = Op(54);
+const GELU_ERF_B: Op = Op(55);
+const SCALE_F: Op = Op(56);
+const BCAST_ADD_F: Op = Op(57);
+const BCAST_ADD_B: Op = Op(58);
+const BCAST_MUL_F: Op = Op(59);
+const BCAST_MUL_B: Op = Op(60);
+const LN_F: Op = Op(61);
+const LN_B: Op = Op(62);
+const SOFTMAX_F: Op = Op(63);
+/// Past the second mask word: its bit is bit 0 of fault word 2.
+const SOFTMAX_B: Op = Op(64);
+const REDUCE_SUM: Op = Op(65);
+const REDUCE_SUM_B: Op = Op(66);
+const REDUCE_MEAN: Op = Op(67);
+const REDUCE_MEAN_B: Op = Op(68);
+const CONCAT_OP: Op = Op(69);
+const SLICE_OP: Op = Op(70);
+const SLICE_B: Op = Op(71);
+const FILL_OP: Op = Op(72);
 
 const fn k(module: WgslModule, entry: &'static str, slots: &'static [Slot]) -> Kernel {
     Kernel {
@@ -274,6 +328,10 @@ const PERMUTE_K: Kernel = k(Layout, "permute", &[R(2), R(3), W(4)]);
 const KV_WRITE: Kernel = k(Layout, "kv_write", &[R(2), W(4), R(5)]);
 const WIDEN_BF16: Kernel = k(Layout, "widen_bf16", &[R(2), W(4)]);
 const NARROW_BF16: Kernel = k(Layout, "narrow_bf16", &[R(2), W(4)]);
+const CONCAT_COPY: Kernel = k(Layout, "concat_copy", &[R(2), W(4)]);
+const SLICE_COPY: Kernel = k(Layout, "slice_copy", &[R(2), W(4)]);
+const SLICE_BWD: Kernel = k(Layout, "slice_bwd", &[R(2), W(4)]);
+const FILL_WORDS: Kernel = k(Layout, "fill_words", &[W(4)]);
 const CATTN_SPLIT: Kernel = k(CachedAttention, "cattn_split", &[R(2), R(3), R(4), W(5)]);
 const CATTN_MERGE: Kernel = k(CachedAttention, "cattn_merge", &[W(6), R(7)]);
 
@@ -288,6 +346,13 @@ const SILU_FWD: Kernel = k(Pointwise, "silu_fwd", &[R(2), W(6)]);
 const SILU_BWD: Kernel = k(Pointwise, "silu_bwd", &[R(2), R(3), W(6)]);
 const SIGMOID_FWD: Kernel = k(Pointwise, "sigmoid_fwd", &[R(2), W(6)]);
 const SIGMOID_BWD: Kernel = k(Pointwise, "sigmoid_bwd", &[R(2), R(3), W(6)]);
+const RELU_FWD: Kernel = k(Pointwise, "relu_fwd", &[R(2), W(6)]);
+const RELU_BWD: Kernel = k(Pointwise, "relu_bwd", &[R(2), R(3), W(6)]);
+const TANH_FWD: Kernel = k(Pointwise, "tanh_fwd", &[R(2), W(6)]);
+const TANH_BWD: Kernel = k(Pointwise, "tanh_bwd", &[R(2), R(3), W(6)]);
+const GELU_ERF_FWD: Kernel = k(Pointwise, "gelu_erf_fwd", &[R(2), W(6)]);
+const GELU_ERF_BWD: Kernel = k(Pointwise, "gelu_erf_bwd", &[R(2), R(3), W(6)]);
+const BCAST_BINARY: Kernel = k(Pointwise, "bcast_binary", &[R(2), R(3), W(6), R(8)]);
 const DECAY_FWD: Kernel = k(Pointwise, "decay_fwd", &[R(2), R(3), R(4), W(6)]);
 const DECAY_BWD: Kernel = k(
     Pointwise,
@@ -334,8 +399,14 @@ const ARGMAX_ROWS: Kernel = k(Reduce, "argmax_rows", &[R(2), W(6)]);
 const TOPK_ROWS: Kernel = k(Reduce, "topk_rows", &[R(2), W(5), W(6)]);
 const COL_PARTIAL: Kernel = k(Reduce, "col_partial", &[R(2), R(3), R(4), W(5)]);
 const COL_FINISH: Kernel = k(Reduce, "col_finish", &[R(2), W(5)]);
+const REDUCE_AXIS: Kernel = k(Reduce, "reduce_axis", &[R(2), W(5)]);
+const REDUCE_AXIS_BWD: Kernel = k(Reduce, "reduce_axis_bwd", &[R(2), W(5)]);
 const RMS_FWD: Kernel = k(Norm, "rms_fwd", &[R(2), R(3), W(5)]);
 const RMS_BWD: Kernel = k(Norm, "rms_bwd", &[R(2), R(3), R(4), W(5), W(6)]);
+const LN_FWD: Kernel = k(Norm, "ln_fwd", &[R(2), R(3), R(4), W(5)]);
+const LN_BWD: Kernel = k(Norm, "ln_bwd", &[R(2), R(3), R(4), W(5), W(6)]);
+const SOFTMAX_FWD: Kernel = k(Norm, "softmax_fwd", &[R(2), W(5)]);
+const SOFTMAX_BWD: Kernel = k(Norm, "softmax_bwd", &[R(2), R(3), W(5)]);
 const EMBED_FWD: Kernel = k(Loss, "embed_fwd", &[R(2), R(3), W(6)]);
 const EMBED_BWD: Kernel = k(Loss, "embed_bwd", &[R(2), R(3), R(4), R(5), W(6)]);
 const CE_FWD: Kernel = k(Loss, "ce_fwd", &[R(2), R(3), W(6)]);
@@ -667,7 +738,7 @@ impl WgpuBackend {
     /// the caller itself made ([`WgpuContext::read_observing`]): `Ok` when
     /// both are empty, otherwise [`OjasError::NonFinite`] naming the first
     /// op. The pair's first op, observed earlier, wins over `own`'s.
-    fn fault_error(&self, own: (u64, u32)) -> Result<(), OjasError> {
+    fn fault_error(&self, own: (u128, u32)) -> Result<(), OjasError> {
         let (pending_bits, pending_first) = self.ctx.take_faults();
         let bits = own.0 | pending_bits;
         let first = if pending_first != 0 {
@@ -1386,6 +1457,127 @@ impl WgpuBackend {
         job.dispatch(&CHECK_FINITE, &[u(op, n)?], &[buf], self.lanes(n)?)
     }
 
+    /// Encode `[out_shape, a_strides, b_strides]` for `bcast_binary`.
+    fn bcast_geom(
+        op: Op,
+        out_shape: &[usize],
+        a_strides: &[usize],
+        b_strides: &[usize],
+    ) -> Result<Vec<u32>, OjasError> {
+        let rank = out_shape.len();
+        let mut geom = Vec::with_capacity(3 * rank + 1);
+        for &d in out_shape {
+            geom.push(u(op, d)?);
+        }
+        for &s in a_strides {
+            geom.push(u(op, s)?);
+        }
+        for &s in b_strides {
+            geom.push(u(op, s)?);
+        }
+        if geom.is_empty() {
+            geom.push(0);
+        }
+        Ok(geom)
+    }
+
+    /// Row-major strides for a contiguous tensor of `shape`.
+    fn contiguous_strides(shape: &[usize]) -> Vec<usize> {
+        let mut strides = vec![1usize; shape.len()];
+        for a in (0..shape.len().saturating_sub(1)).rev() {
+            strides[a] = strides[a + 1] * shape[a + 1];
+        }
+        strides
+    }
+
+    /// Broadcast binary forward (mode 0 = add, mode 1 = mul).
+    fn broadcast_binary(
+        &self,
+        op: Op,
+        dims: &BroadcastDims,
+        a: &Tensor,
+        b: &Tensor,
+        mode: u32,
+    ) -> Result<Tensor, OjasError> {
+        let av = self.placed(op, a)?;
+        let bv = self.placed(op, b)?;
+        let n = product(op, &dims.out_shape)?;
+        let geom_words = Self::bcast_geom(op, &dims.out_shape, &dims.a_strides, &dims.b_strides)?;
+        let (y, yb) = self.out(op, &dims.out_shape)?;
+        let mut job = self.job(op);
+        let ab = bind(op, &mut job, &av)?;
+        let bb = bind(op, &mut job, &bv)?;
+        let geom = job.upload_u32(&geom_words)?;
+        job.dispatch(
+            &BCAST_BINARY,
+            &[u(op, n)?, u(op, dims.out_shape.len())?, mode],
+            &[&ab, &bb, &yb, &geom],
+            self.lanes(n)?,
+        )?;
+        job.commit()?;
+        Ok(y)
+    }
+
+    /// Reduce `src` of shape `out_shape` by summing all axes that were broadcast
+    /// from `target_shape`, writing the result into `dst`.
+    #[allow(clippy::too_many_arguments)]
+    fn reduce_broadcast_into(
+        &self,
+        op: Op,
+        job: &mut Job<'_>,
+        src: &dyn Binding,
+        out_shape: &[usize],
+        target_shape: &[usize],
+        dst: &dyn Binding,
+    ) -> Result<(), OjasError> {
+        let rank = out_shape.len();
+        let pad = rank - target_shape.len();
+        let axes: Vec<usize> = (0..rank)
+            .rev()
+            .filter(|&ax| ax < pad || (target_shape[ax - pad] == 1 && out_shape[ax] > 1))
+            .collect();
+        if axes.is_empty() {
+            let n = product(op, out_shape)?;
+            return job.dispatch(
+                &SCALE_K,
+                &[u(op, n)?, 1.0f32.to_bits()],
+                &[src, dst],
+                self.lanes(n)?,
+            );
+        }
+        let mut cur_shape = out_shape.to_vec();
+        let mut cur_scratch: Option<wgpu::Buffer> = None;
+        for (idx, ax) in axes.iter().copied().enumerate() {
+            let outer: usize = cur_shape[..ax].iter().product();
+            let axis_len = cur_shape[ax];
+            let inner: usize = cur_shape[ax + 1..].iter().product();
+            let out_elems = outer * inner;
+            let is_last = idx + 1 == axes.len();
+            let next_scratch = if is_last {
+                None
+            } else {
+                Some(job.scratch((out_elems as u64) * 4)?)
+            };
+            let src_ref: &dyn Binding = match &cur_scratch {
+                Some(b) => b,
+                None => src,
+            };
+            let dst_ref: &dyn Binding = match &next_scratch {
+                Some(b) => b,
+                None => dst,
+            };
+            job.dispatch(
+                &REDUCE_AXIS,
+                &[u(op, out_elems)?, u(op, axis_len)?, u(op, inner)?, 0u32],
+                &[src_ref, dst_ref],
+                self.lanes(out_elems)?,
+            )?;
+            cur_shape.remove(ax);
+            cur_scratch = next_scratch;
+        }
+        Ok(())
+    }
+
     /// One elementwise kernel over `ins`, writing `outs` tensors shaped like
     /// `ins[0]`. Word 0 is the element count; `extra` follows.
     fn pointwise(
@@ -2037,7 +2229,7 @@ impl BackendCore for WgpuBackend {
         };
         let owner = buf.owner();
         let raw = buf.raw()?;
-        let mut seen = (0u64, 0u32);
+        let mut seen = (0u128, 0u32);
         let read = tensor.to_host_via(&self.budget, |offset, len| {
             let (bytes, bits, first) = owner.read_observing(raw, offset as u64, len as u64)?;
             seen.0 |= bits;
@@ -2324,30 +2516,6 @@ impl BackendFloat for WgpuBackend {
         Ok(norm)
     }
 
-    /// In place on the device when `grad` solely owns its buffer from byte
-    /// 0; a shared `grad` (or a view further in) is replaced by the product,
-    /// as the trait default does, and the buffer it shared is not written.
-    /// A non-finite product surfaces as `NonFinite` naming `scale_grad` at
-    /// the next sync point.
-    fn scale_grad(&self, grad: &mut Tensor, scale: f32) -> Result<(), OjasError> {
-        let op = SCALE;
-        if !scale.is_finite() {
-            return Err(OjasError::NonFinite { op: op.name() });
-        }
-        let n = scale_grad_dims(grad)?;
-        self.placed(op, grad)?;
-        if grad.byte_offset() == 0 && grad.device_buffer_mut().is_ok() {
-            let raw = exclusive(op, grad)?;
-            return self.scale_multi(op, &[raw], &[n], scale);
-        }
-        let mut out = {
-            let gv = self.placed(op, grad)?;
-            self.pointwise(op, &SCALE_K, &[&gv], 1, &[scale.to_bits()])?
-        };
-        *grad = out.pop().ok_or_else(|| shape(op, "no output"))?;
-        Ok(())
-    }
-
     /// `acc += grad` in `acc`'s own buffer when `acc` solely owns it from
     /// byte 0; otherwise the sum goes to a new buffer that replaces `acc`
     /// (other handles keep the old values). A non-finite sum is deferred like
@@ -2376,6 +2544,436 @@ impl BackendFloat for WgpuBackend {
             }
             Err(other) => Err(other),
         }
+    }
+
+    fn relu_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        let op = RELU_F;
+        relu_forward_dims(input)?;
+        let x = self.placed(op, input)?;
+        let mut out = self.pointwise(op, &RELU_FWD, &[&x], 1, &[])?;
+        out.pop().ok_or_else(|| shape(op, "no output"))
+    }
+
+    fn relu_backward(&self, input: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
+        let op = RELU_B;
+        relu_backward_dims(input, grad_output)?;
+        let x = self.placed(op, input)?;
+        let gy = self.placed(op, grad_output)?;
+        let mut out = self.pointwise(op, &RELU_BWD, &[&x, &gy], 1, &[])?;
+        out.pop().ok_or_else(|| shape(op, "no output"))
+    }
+
+    fn tanh_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        let op = TANH_F;
+        tanh_forward_dims(input)?;
+        let x = self.placed(op, input)?;
+        let mut out = self.pointwise(op, &TANH_FWD, &[&x], 1, &[])?;
+        out.pop().ok_or_else(|| shape(op, "no output"))
+    }
+
+    fn tanh_backward(&self, output: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
+        let op = TANH_B;
+        tanh_backward_dims(output, grad_output)?;
+        let y = self.placed(op, output)?;
+        let gy = self.placed(op, grad_output)?;
+        let mut out = self.pointwise(op, &TANH_BWD, &[&y, &gy], 1, &[])?;
+        out.pop().ok_or_else(|| shape(op, "no output"))
+    }
+
+    fn gelu_erf_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        let op = GELU_ERF_F;
+        gelu_erf_forward_dims(input)?;
+        let x = self.placed(op, input)?;
+        let mut out = self.pointwise(op, &GELU_ERF_FWD, &[&x], 1, &[])?;
+        out.pop().ok_or_else(|| shape(op, "no output"))
+    }
+
+    fn gelu_erf_backward(&self, input: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
+        let op = GELU_ERF_B;
+        gelu_erf_backward_dims(input, grad_output)?;
+        let x = self.placed(op, input)?;
+        let gy = self.placed(op, grad_output)?;
+        let mut out = self.pointwise(op, &GELU_ERF_BWD, &[&x, &gy], 1, &[])?;
+        out.pop().ok_or_else(|| shape(op, "no output"))
+    }
+
+    fn scale_forward(&self, input: &Tensor, scale: f32) -> Result<Tensor, OjasError> {
+        let op = SCALE_F;
+        scale_forward_dims(input, scale)?;
+        let x = self.placed(op, input)?;
+        let mut out = self.pointwise(op, &SCALE_K, &[&x], 1, &[scale.to_bits()])?;
+        out.pop().ok_or_else(|| shape(op, "no output"))
+    }
+
+    fn broadcast_add_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
+        let op = BCAST_ADD_F;
+        let dims = broadcast_add_forward_dims(a, b)?;
+        self.broadcast_binary(op, &dims, a, b, 0)
+    }
+
+    fn broadcast_add_backward(
+        &self,
+        a: &Tensor,
+        b: &Tensor,
+        grad_output: &Tensor,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        let op = BCAST_ADD_B;
+        let dims = broadcast_add_backward_dims(a, b, grad_output)?;
+        let av = self.placed(op, a)?;
+        let bv = self.placed(op, b)?;
+        let gv = self.placed(op, grad_output)?;
+        let (ga, gab) = self.out(op, a.shape())?;
+        let (gb, gbb) = self.out(op, b.shape())?;
+        let mut job = self.job(op);
+        let ab = bind(op, &mut job, &av)?;
+        let bb = bind(op, &mut job, &bv)?;
+        let gyb = bind(op, &mut job, &gv)?;
+        self.check_finite(op, &mut job, &ab, av.elems)?;
+        self.check_finite(op, &mut job, &bb, bv.elems)?;
+        self.reduce_broadcast_into(op, &mut job, &gyb, &dims.out_shape, a.shape(), &gab)?;
+        self.reduce_broadcast_into(op, &mut job, &gyb, &dims.out_shape, b.shape(), &gbb)?;
+        job.commit()?;
+        Ok((ga, gb))
+    }
+
+    fn broadcast_mul_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
+        let op = BCAST_MUL_F;
+        let dims = broadcast_mul_forward_dims(a, b)?;
+        self.broadcast_binary(op, &dims, a, b, 1)
+    }
+
+    fn broadcast_mul_backward(
+        &self,
+        a: &Tensor,
+        b: &Tensor,
+        grad_output: &Tensor,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        let op = BCAST_MUL_B;
+        let dims = broadcast_mul_backward_dims(a, b, grad_output)?;
+        let av = self.placed(op, a)?;
+        let bv = self.placed(op, b)?;
+        let gv = self.placed(op, grad_output)?;
+        let out_n = product(op, &dims.out_shape)?;
+        let out_strides = Self::contiguous_strides(&dims.out_shape);
+        let geom_a = Self::bcast_geom(op, &dims.out_shape, &out_strides, &dims.b_strides)?;
+        let geom_b = Self::bcast_geom(op, &dims.out_shape, &out_strides, &dims.a_strides)?;
+        let (ga, gab) = self.out(op, a.shape())?;
+        let (gb, gbb) = self.out(op, b.shape())?;
+        let mut job = self.job(op);
+        let ab = bind(op, &mut job, &av)?;
+        let bb = bind(op, &mut job, &bv)?;
+        let gyb = bind(op, &mut job, &gv)?;
+        let ga_geom = job.upload_u32(&geom_a)?;
+        let gb_geom = job.upload_u32(&geom_b)?;
+        let rank_u = u(op, dims.out_shape.len())?;
+        let out_n_u = u(op, out_n)?;
+        let grid = self.lanes(out_n)?;
+
+        let a_same = a.shape() == dims.out_shape.as_slice();
+        if a_same {
+            job.dispatch(
+                &BCAST_BINARY,
+                &[out_n_u, rank_u, 1u32],
+                &[&gyb, &bb, &gab, &ga_geom],
+                grid,
+            )?;
+        } else {
+            let tmp = job.scratch((out_n as u64) * 4)?;
+            job.dispatch(
+                &BCAST_BINARY,
+                &[out_n_u, rank_u, 1u32],
+                &[&gyb, &bb, &tmp, &ga_geom],
+                grid,
+            )?;
+            self.reduce_broadcast_into(op, &mut job, &tmp, &dims.out_shape, a.shape(), &gab)?;
+        }
+
+        let b_same = b.shape() == dims.out_shape.as_slice();
+        if b_same {
+            job.dispatch(
+                &BCAST_BINARY,
+                &[out_n_u, rank_u, 1u32],
+                &[&gyb, &ab, &gbb, &gb_geom],
+                grid,
+            )?;
+        } else {
+            let tmp = job.scratch((out_n as u64) * 4)?;
+            job.dispatch(
+                &BCAST_BINARY,
+                &[out_n_u, rank_u, 1u32],
+                &[&gyb, &ab, &tmp, &gb_geom],
+                grid,
+            )?;
+            self.reduce_broadcast_into(op, &mut job, &tmp, &dims.out_shape, b.shape(), &gbb)?;
+        }
+
+        job.commit()?;
+        Ok((ga, gb))
+    }
+
+    fn softmax_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        let op = SOFTMAX_F;
+        let RmsDims { rows, dim } = softmax_forward_dims(input)?;
+        let xv = self.placed(op, input)?;
+        let grid = self.rms_grid(rows, dim)?;
+        let (y, yb) = self.out(op, xv.shape())?;
+        let mut job = self.job(op);
+        let xb = bind(op, &mut job, &xv)?;
+        job.dispatch(
+            &SOFTMAX_FWD,
+            &[u(op, rows)?, u(op, dim)?, 0u32, u(op, rms_width(dim))?],
+            &[&xb, &yb],
+            grid,
+        )?;
+        job.commit()?;
+        Ok(y)
+    }
+
+    fn softmax_backward(&self, output: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
+        let op = SOFTMAX_B;
+        let RmsDims { rows, dim } = softmax_backward_dims(output, grad_output)?;
+        let yv = self.placed(op, output)?;
+        let gv = self.placed(op, grad_output)?;
+        let grid = self.rms_grid(rows, dim)?;
+        let (gx, gxb) = self.out(op, yv.shape())?;
+        let mut job = self.job(op);
+        let yb = bind(op, &mut job, &yv)?;
+        let gb = bind(op, &mut job, &gv)?;
+        job.dispatch(
+            &SOFTMAX_BWD,
+            &[u(op, rows)?, u(op, dim)?, 0u32, u(op, rms_width(dim))?],
+            &[&yb, &gb, &gxb],
+            grid,
+        )?;
+        job.commit()?;
+        Ok(gx)
+    }
+
+    fn reduce_sum(&self, input: &Tensor, axis: usize) -> Result<Tensor, OjasError> {
+        let op = REDUCE_SUM;
+        let d = reduce_sum_dims(input, axis)?;
+        let xv = self.placed(op, input)?;
+        let out_elems = d.outer * d.inner;
+        let (y, yb) = self.out(op, &d.out_shape)?;
+        let mut job = self.job(op);
+        let xb = bind(op, &mut job, &xv)?;
+        job.dispatch(
+            &REDUCE_AXIS,
+            &[u(op, out_elems)?, u(op, d.axis_len)?, u(op, d.inner)?, 0u32],
+            &[&xb, &yb],
+            self.lanes(out_elems)?,
+        )?;
+        job.commit()?;
+        Ok(y)
+    }
+
+    fn reduce_sum_backward(
+        &self,
+        grad_output: &Tensor,
+        in_shape: &[usize],
+        axis: usize,
+    ) -> Result<Tensor, OjasError> {
+        let op = REDUCE_SUM_B;
+        let d = reduce_sum_backward_dims(grad_output, in_shape, axis)?;
+        let gv = self.placed(op, grad_output)?;
+        let out_elems = d.outer * d.axis_len * d.inner;
+        let (gx, gxb) = self.out(op, in_shape)?;
+        let mut job = self.job(op);
+        let gb = bind(op, &mut job, &gv)?;
+        job.dispatch(
+            &REDUCE_AXIS_BWD,
+            &[
+                u(op, out_elems)?,
+                u(op, d.axis_len)?,
+                u(op, d.inner)?,
+                1.0f32.to_bits(),
+            ],
+            &[&gb, &gxb],
+            self.lanes(out_elems)?,
+        )?;
+        job.commit()?;
+        Ok(gx)
+    }
+
+    fn reduce_mean(&self, input: &Tensor, axis: usize) -> Result<Tensor, OjasError> {
+        let op = REDUCE_MEAN;
+        let d = reduce_mean_dims(input, axis)?;
+        let xv = self.placed(op, input)?;
+        let out_elems = d.outer * d.inner;
+        let (y, yb) = self.out(op, &d.out_shape)?;
+        let mut job = self.job(op);
+        let xb = bind(op, &mut job, &xv)?;
+        job.dispatch(
+            &REDUCE_AXIS,
+            &[u(op, out_elems)?, u(op, d.axis_len)?, u(op, d.inner)?, 1u32],
+            &[&xb, &yb],
+            self.lanes(out_elems)?,
+        )?;
+        job.commit()?;
+        Ok(y)
+    }
+
+    fn reduce_mean_backward(
+        &self,
+        grad_output: &Tensor,
+        in_shape: &[usize],
+        axis: usize,
+    ) -> Result<Tensor, OjasError> {
+        let op = REDUCE_MEAN_B;
+        let d = reduce_mean_backward_dims(grad_output, in_shape, axis)?;
+        let gv = self.placed(op, grad_output)?;
+        let out_elems = d.outer * d.axis_len * d.inner;
+        let (gx, gxb) = self.out(op, in_shape)?;
+        let mut job = self.job(op);
+        let gb = bind(op, &mut job, &gv)?;
+        let scale = 1.0f32 / (d.axis_len as f32);
+        job.dispatch(
+            &REDUCE_AXIS_BWD,
+            &[
+                u(op, out_elems)?,
+                u(op, d.axis_len)?,
+                u(op, d.inner)?,
+                scale.to_bits(),
+            ],
+            &[&gb, &gxb],
+            self.lanes(out_elems)?,
+        )?;
+        job.commit()?;
+        Ok(gx)
+    }
+
+    fn concat(&self, inputs: &[&Tensor], axis: usize) -> Result<Tensor, OjasError> {
+        let op = CONCAT_OP;
+        let d = concat_dims(inputs, axis)?;
+        let mut placed = Vec::with_capacity(inputs.len());
+        for t in inputs {
+            placed.push(self.placed(op, t)?);
+        }
+        let dst_axis = d.out_shape[axis];
+        let (y, yb) = self.out(op, &d.out_shape)?;
+        let mut job = self.job(op);
+        let mut offset = 0usize;
+        for (pv, &src_axis) in placed.iter().zip(&d.axis_lens) {
+            let sb = bind(op, &mut job, pv)?;
+            job.dispatch(
+                &CONCAT_COPY,
+                &[
+                    u(op, pv.elems)?,
+                    u(op, src_axis)?,
+                    u(op, d.inner)?,
+                    u(op, dst_axis)?,
+                    u(op, offset)?,
+                ],
+                &[&sb, &yb],
+                self.lanes(pv.elems)?,
+            )?;
+            offset += src_axis;
+        }
+        job.commit()?;
+        Ok(y)
+    }
+
+    fn slice(
+        &self,
+        input: &Tensor,
+        axis: usize,
+        start: usize,
+        len: usize,
+    ) -> Result<Tensor, OjasError> {
+        let op = SLICE_OP;
+        let d = slice_dims(input, axis, start, len)?;
+        let xv = self.placed(op, input)?;
+        let out_elems = d.outer * d.len * d.inner;
+        let (y, yb) = self.out(op, &d.out_shape)?;
+        let mut job = self.job(op);
+        let xb = bind(op, &mut job, &xv)?;
+        // Check the full input for non-finite values, matching CPU's operand scan.
+        self.check_finite(op, &mut job, &xb, xv.elems)?;
+        job.dispatch(
+            &SLICE_COPY,
+            &[
+                u(op, out_elems)?,
+                u(op, d.len)?,
+                u(op, d.inner)?,
+                u(op, d.axis_len)?,
+                u(op, d.start)?,
+            ],
+            &[&xb, &yb],
+            self.lanes(out_elems)?,
+        )?;
+        job.commit()?;
+        Ok(y)
+    }
+
+    fn slice_backward(
+        &self,
+        grad_output: &Tensor,
+        in_shape: &[usize],
+        axis: usize,
+        start: usize,
+    ) -> Result<Tensor, OjasError> {
+        let op = SLICE_B;
+        let d = slice_backward_dims(grad_output, in_shape, axis, start)?;
+        let gv = self.placed(op, grad_output)?;
+        let out_elems = d.outer * d.axis_len * d.inner;
+        let (gx, gxb) = self.out(op, in_shape)?;
+        let mut job = self.job(op);
+        let gb = bind(op, &mut job, &gv)?;
+        job.dispatch(
+            &SLICE_BWD,
+            &[
+                u(op, out_elems)?,
+                u(op, d.axis_len)?,
+                u(op, d.inner)?,
+                u(op, d.start)?,
+                u(op, d.len)?,
+            ],
+            &[&gb, &gxb],
+            self.lanes(out_elems)?,
+        )?;
+        job.commit()?;
+        Ok(gx)
+    }
+
+    fn fill(&self, shape: &[usize], dtype: DType, value: f32) -> Result<Tensor, OjasError> {
+        let op = FILL_OP;
+        let n = fill_dims(shape, dtype, value)?;
+        let (words, word_val, odd_bf16, bound) = match dtype {
+            DType::F32 => (n, value.to_bits(), 0u32, None),
+            DType::U32 => {
+                let v = value as u32;
+                (n, v, 0u32, v.checked_add(1))
+            }
+            DType::Bf16 => {
+                let half = f32_to_bf16(value) as u32;
+                let packed = half | (half << 16);
+                (n.div_ceil(2), packed, (n & 1) as u32, None)
+            }
+            DType::F16 => unreachable!("fill_dims refused F16"),
+        };
+        let bytes = (words as u64)
+            .checked_mul(4)
+            .ok_or_else(|| overflow(op, "byte length overflows"))?;
+        self.ctx.check_bytes(bytes, &self.budget)?;
+        let charge = self.ctx.reserve(&self.budget, bytes)?;
+        let mut wb = self
+            .ctx
+            .tensor_buffer(bytes)
+            .map_err(|e| self.refused(e, bytes))?;
+        if let Some(b) = bound {
+            wb = wb.bounded(b);
+        }
+        let raw = wb.raw()?.clone();
+        let out = Tensor::from_device_reserved(Arc::new(wb), shape, dtype, charge)?;
+        let mut job = self.job(op);
+        job.dispatch(
+            &FILL_WORDS,
+            &[u(op, words)?, word_val, odd_bf16],
+            &[&raw],
+            self.lanes(words)?,
+        )?;
+        job.commit()?;
+        Ok(out)
     }
 }
 
@@ -2637,6 +3235,111 @@ impl BackendModule for WgpuBackend {
         self.rms_bwd_record(&mut job, &p, eps)?;
         job.commit()?;
         Ok((p.gx, p.gw))
+    }
+
+    fn layer_norm_forward(
+        &self,
+        input: &Tensor,
+        weight: &Tensor,
+        bias: &Tensor,
+        eps: f32,
+    ) -> Result<Tensor, OjasError> {
+        let op = LN_F;
+        let RmsDims { rows, dim } = layer_norm_forward_dims(input, weight, bias, eps)?;
+        let xv = self.placed(op, input)?;
+        let wv = self.placed(op, weight)?;
+        let bv = self.placed(op, bias)?;
+        let grid = self.rms_grid(rows, dim)?;
+        let (y, yb) = self.out(op, xv.shape())?;
+        let mut job = self.job(op);
+        let xb = bind(op, &mut job, &xv)?;
+        let wb = bind(op, &mut job, &wv)?;
+        let bb = bind(op, &mut job, &bv)?;
+        job.dispatch(
+            &LN_FWD,
+            &[
+                u(op, rows)?,
+                u(op, dim)?,
+                eps.to_bits(),
+                u(op, rms_width(dim))?,
+            ],
+            &[&xb, &wb, &bb, &yb],
+            grid,
+        )?;
+        job.commit()?;
+        Ok(y)
+    }
+
+    fn layer_norm_backward(
+        &self,
+        input: &Tensor,
+        weight: &Tensor,
+        bias: &Tensor,
+        grad_output: &Tensor,
+        eps: f32,
+    ) -> Result<AffineGrad, OjasError> {
+        let op = LN_B;
+        let RmsDims { rows, dim } =
+            layer_norm_backward_dims(input, weight, bias, grad_output, eps)?;
+        let xv = self.placed(op, input)?;
+        let wv = self.placed(op, weight)?;
+        let bv = self.placed(op, bias)?;
+        let gv = self.placed(op, grad_output)?;
+        let grid = self.rms_grid(rows, dim)?;
+        self.fits(op, xv.elems)?;
+        let (gx, gxb) = self.out(op, xv.shape())?;
+        let (gw, gwb) = self.out(op, wv.shape())?;
+        let (gb_out, gbb) = self.out(op, bv.shape())?;
+        let mut job = self.job(op);
+        let xb = bind(op, &mut job, &xv)?;
+        let wb = bind(op, &mut job, &wv)?;
+        let bb = bind(op, &mut job, &bv)?;
+        let gyb = bind(op, &mut job, &gv)?;
+        let dw_terms = job.scratch((xv.elems as u64) * 4)?;
+        self.check_finite(op, &mut job, &bb, dim)?;
+        job.dispatch(
+            &LN_BWD,
+            &[
+                u(op, rows)?,
+                u(op, dim)?,
+                eps.to_bits(),
+                u(op, rms_width(dim))?,
+            ],
+            &[&xb, &wb, &gyb, &gxb, &dw_terms],
+            grid,
+        )?;
+        self.col_sum(op, &mut job, &dw_terms, None, rows, dim, &gwb)?;
+        self.col_sum(op, &mut job, &gyb, None, rows, dim, &gbb)?;
+        job.commit()?;
+        Ok(AffineGrad {
+            input: gx,
+            weight: gw,
+            bias: gb_out,
+        })
+    }
+
+    /// `grad *= scale` in `grad`'s own buffer when `grad` solely owns it from
+    /// 0; a shared `grad` (or a view further in) is replaced by the product,
+    /// as the trait default does, and the buffer it shared is not written.
+    /// A non-finite product surfaces as `NonFinite` naming `scale_grad` at
+    /// the next sync point.
+    fn scale_grad(&self, grad: &mut Tensor, scale: f32) -> Result<(), OjasError> {
+        let op = SCALE;
+        if !scale.is_finite() {
+            return Err(OjasError::NonFinite { op: op.name() });
+        }
+        let n = scale_grad_dims(grad)?;
+        self.placed(op, grad)?;
+        if grad.byte_offset() == 0 && grad.device_buffer_mut().is_ok() {
+            let raw = exclusive(op, grad)?;
+            return self.scale_multi(op, &[raw], &[n], scale);
+        }
+        let mut out = {
+            let gv = self.placed(op, grad)?;
+            self.pointwise(op, &SCALE_K, &[&gv], 1, &[scale.to_bits()])?
+        };
+        *grad = out.pop().ok_or_else(|| shape(op, "no output"))?;
+        Ok(())
     }
 
     fn rope_half_split_forward(
@@ -3483,7 +4186,7 @@ impl BackendModule for WgpuBackend {
         let bytes = (n as u64) * 4;
         let mut job = self.job(op);
         let gb = bind(op, &mut job, &gv)?;
-        let local = job.scratch(16)?;
+        let local = job.scratch(HOLD_SLOT_BYTES)?;
         let norm = job.scratch(16)?;
         let buf = job.scratch(bytes)?;
         let upd = job.scratch(bytes)?;
@@ -3609,7 +4312,7 @@ impl BackendModule for WgpuBackend {
         let cb = exclusive(op, cache)?;
         let mut job = self.job(op);
         let sb = bind(op, &mut job, &sv)?;
-        let status = job.scratch(16)?;
+        let status = job.scratch(HOLD_SLOT_BYTES)?;
         job.local_fault(&status);
         self.check_finite(op, &mut job, &sb, n)?;
         job.global_fault();
@@ -4040,11 +4743,11 @@ mod tests {
             .upload(&Tensor::from_f32(&[1.0, f32::NAN], &[2], &budget).unwrap())
             .unwrap();
         let buf = raw_of(&bad);
-        for id in [1, 31, 32, 33, 63, FAULT_OPS] {
+        for id in [1, 31, 32, 33, 63, 64, 65, 95, 96, 97, 127, FAULT_OPS] {
             raise_as(&gpu, id, &buf, 2);
             gpu.ctx.sync().unwrap();
             let (bits, first) = gpu.ctx.take_faults();
-            assert_eq!(bits, 1u64 << (id - 1), "id {id}: mask {bits:#x}");
+            assert_eq!(bits, 1u128 << (id - 1), "id {id}: mask {bits:#x}");
             assert_eq!(first, id, "id {id}");
         }
         // Every read released exactly what it saw: nothing is held over.
@@ -4067,7 +4770,7 @@ mod tests {
         raise_as(&a, id, &raw_of(&bad), 2);
         // A's read observes the fault and hands it to A.
         let seen = a.ctx.sync_observed().unwrap();
-        assert_eq!(seen, (1u64 << (id - 1), id));
+        assert_eq!(seen, (1u128 << (id - 1), id));
         // Another clone syncs before A reports: the observation is A's, not
         // shared, so B is not told it and the pair holds nothing to take.
         let other = std::thread::scope(|s| s.spawn(|| b.sync()).join().unwrap());
@@ -4181,7 +4884,7 @@ mod tests {
         let buf = raw_of(&bad);
         let ids = [1u32, 9, 33, 64];
         let done = AtomicBool::new(false);
-        let mut reports: Vec<(u64, u32)> = Vec::new();
+        let mut reports: Vec<(u128, u32)> = Vec::new();
         std::thread::scope(|s| {
             let syncers: Vec<_> = (0..3)
                 .map(|_| {
@@ -4217,12 +4920,12 @@ mod tests {
         });
         gpu.ctx.sync().unwrap();
         reports.push(gpu.ctx.take_faults());
-        let raised: u64 = ids.iter().fold(0, |m, id| m | 1u64 << (id - 1));
-        let mut union = 0u64;
+        let raised: u128 = ids.iter().fold(0, |m, id| m | 1u128 << (id - 1));
+        let mut union = 0u128;
         for (bits, first) in reports {
             assert_eq!(bits == 0, first == 0, "torn pair ({bits:#x}, {first})");
             if first != 0 {
-                assert_ne!(bits & (1u64 << (first - 1)), 0, "{first} not in {bits:#x}");
+                assert_ne!(bits & (1u128 << (first - 1)), 0, "{first} not in {bits:#x}");
             }
             assert_eq!(bits & !raised, 0, "a fault nobody raised: {bits:#x}");
             union |= bits;
@@ -4355,7 +5058,7 @@ mod tests {
             .upload(&Tensor::from_f32(&[0.0; 8], &[8], &budget).unwrap())
             .unwrap();
         let mut job = gpu.ctx.job(&gpu.budget, CAST.fault_id());
-        let status = job.scratch(16).unwrap();
+        let status = job.scratch(HOLD_SLOT_BYTES).unwrap();
         job.local_fault(&status);
         job.dispatch(&CHECK_FINITE, &[4], &[&raw_of(&src)], (1, 1, 1))
             .unwrap();
@@ -4391,7 +5094,7 @@ mod tests {
         let p = up(&[1.0, 2.0]);
         let m = up(&[3.0, 4.0]);
         let mut job = gpu.ctx.job(&gpu.budget, CAST.fault_id());
-        let status = job.scratch(16).unwrap();
+        let status = job.scratch(HOLD_SLOT_BYTES).unwrap();
         job.local_fault(&status);
         job.dispatch(&CHECK_FINITE, &[2], &[&raw_of(&new_p)], (1, 1, 1))
             .unwrap();

@@ -1190,10 +1190,7 @@ pub trait BackendCore {
     }
 }
 /// Activations, elementwise ops, reductions, and gradient utilities.
-///
-/// Extends [`BackendModule`] so the [`Self::scale_grad`] default can
-/// broadcast its scale with `linear_forward`. An override does not have to.
-pub trait BackendFloat: BackendModule {
+pub trait BackendFloat: BackendCore {
     /// A contiguous copy of an f32 `input` with its axes reordered:
     /// output axis `i` is input axis `dims[i]`, as in
     /// `torch.permute(input, dims).contiguous()`.
@@ -1279,26 +1276,59 @@ pub trait BackendFloat: BackendModule {
     /// (`gelu_pytorch_tanh`): `0.5 * x * (1 + tanh(sqrt(2 / pi) * (x + 0.044715
     /// * x^3)))`. On the CPU it is computed in `f64` and rounded to `f32`
     /// once. A product that overflows `f32` is [`OjasError::NonFinite`].
-    /// [`crate::gelu_tanh_forward_dims`] validates. The default refuses with
-    /// [`OjasError::Unsupported`].
+    /// [`crate::gelu_tanh_forward_dims`] validates. The default composes
+    /// `mul_forward`, `scale_forward`, `residual_add_forward`, `tanh_forward`,
+    /// `fill`, and `broadcast_add_forward` on the device.
     fn gelu_tanh_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
-        let _ = input;
-        Err(unsupported_op(self.id(), "gelu_tanh_forward"))
+        crate::gelu_tanh_forward_dims(input)?;
+        const SQRT_2_OVER_PI: f32 = 0.797_884_6;
+        const CUBIC: f32 = 0.044_715;
+        let x2 = self.mul_forward(input, input)?;
+        let x3 = self.mul_forward(&x2, input)?;
+        let cx3 = self.scale_forward(&x3, CUBIC)?;
+        let inner = self.residual_add_forward(input, &cx3)?;
+        let u = self.scale_forward(&inner, SQRT_2_OVER_PI)?;
+        let t = self.tanh_forward(&u)?;
+        let one = self.fill(&[], DType::F32, 1.0)?;
+        let one_plus_t = self.broadcast_add_forward(&t, &one)?;
+        let half_x = self.scale_forward(input, 0.5)?;
+        self.mul_forward(&half_x, &one_plus_t)
     }
 
     /// `grad_output * gelu_tanh'(input)` with `gelu_tanh'(x) = 0.5 * (1 + t) +
     /// 0.5 * x * (1 - t^2) * sqrt(2 / pi) * (1 + 3 * 0.044715 * x^2)` and `t`
     /// the forward's `tanh`. On the CPU one `f32` rounding of an `f64`
     /// value; a product that overflows `f32` is [`OjasError::NonFinite`].
-    /// [`crate::gelu_tanh_backward_dims`] validates. The default refuses
-    /// with [`OjasError::Unsupported`].
+    /// [`crate::gelu_tanh_backward_dims`] validates. The default composes
+    /// `mul_forward`, `scale_forward`, `residual_add_forward`, `tanh_forward`,
+    /// `tanh_backward`, `fill`, and `broadcast_add_forward` on the device.
     fn gelu_tanh_backward(
         &self,
         input: &Tensor,
         grad_output: &Tensor,
     ) -> Result<Tensor, OjasError> {
-        let _ = (input, grad_output);
-        Err(unsupported_op(self.id(), "gelu_tanh_backward"))
+        crate::gelu_tanh_backward_dims(input, grad_output)?;
+        const SQRT_2_OVER_PI: f32 = 0.797_884_6;
+        const CUBIC: f32 = 0.044_715;
+        const THREE_CUBIC: f32 = 3.0 * 0.044_715;
+        let x2 = self.mul_forward(input, input)?;
+        let x3 = self.mul_forward(&x2, input)?;
+        let cx3 = self.scale_forward(&x3, CUBIC)?;
+        let inner = self.residual_add_forward(input, &cx3)?;
+        let u = self.scale_forward(&inner, SQRT_2_OVER_PI)?;
+        let t = self.tanh_forward(&u)?;
+        let one = self.fill(&[], DType::F32, 1.0)?;
+        let one_plus_t = self.broadcast_add_forward(&t, &one)?;
+        let half_one_plus_t = self.scale_forward(&one_plus_t, 0.5)?;
+        let term1 = self.mul_forward(grad_output, &half_one_plus_t)?;
+        let three_c_x2 = self.scale_forward(&x2, THREE_CUBIC)?;
+        let one_plus_3cx2 = self.broadcast_add_forward(&three_c_x2, &one)?;
+        let du_dx = self.scale_forward(&one_plus_3cx2, SQRT_2_OVER_PI)?;
+        let half_x = self.scale_forward(input, 0.5)?;
+        let half_x_g = self.mul_forward(&half_x, grad_output)?;
+        let grad_u = self.mul_forward(&half_x_g, &du_dx)?;
+        let term2 = self.tanh_backward(&t, &grad_u)?;
+        self.residual_add_forward(&term1, &term2)
     }
 
     /// `max(x, 0)`, torch's `F.relu`: `x` where `x >= 0` and `+0` where
@@ -1503,7 +1533,7 @@ pub trait BackendFloat: BackendModule {
 
     /// `input * scale` into a new tensor, for a finite `scale`
     /// ([`OjasError::NonFinite`] otherwise): one `f32` multiply per element.
-    /// [`Self::scale_grad`] is the in-place gradient form. The default
+    /// [`crate::BackendModule::scale_grad`] is the in-place gradient form. The default
     /// refuses with [`OjasError::Unsupported`].
     fn scale_forward(&self, input: &Tensor, scale: f32) -> Result<Tensor, OjasError> {
         let _ = (input, scale);
@@ -1577,49 +1607,6 @@ pub trait BackendFloat: BackendModule {
     }
 
     /// `x / max(||x||_2, eps)` over the last axis of `x` `[rows, dim]`,
-    /// torch's `F.normalize(x, p=2, dim=-1, eps)` (`norm.clamp_min(eps)`;
-    /// the caller passes `1e-12`). The squared norm is an `f64` sum that
-    /// ascends from index 0, and each output is `x / max(norm, eps)` in `f64`
-    /// rounded once. A zero row stays zero. `eps` is finite and above 0. A
-    /// Matryoshka prefix is [`Self::slice`] first, then this: there is no
-    /// leading-dimension parameter.
-    ///
-    /// [`Self::l2_normalize_backward`] is its gradient.
-    /// [`crate::l2_normalize_forward_dims`] validates. The default refuses
-    /// with [`OjasError::Unsupported`].
-    fn l2_normalize_forward(&self, x: &Tensor, eps: f32) -> Result<Tensor, OjasError> {
-        let _ = (x, eps);
-        Err(unsupported_op(self.id(), "l2_normalize_forward"))
-    }
-
-    /// The gradient of [`Self::l2_normalize_forward`], with `n = ||x||_2`
-    /// over the row and `y = x / n`:
-    ///
-    /// - `n > eps`: `grad_x = (grad_output - y (y . grad_output)) / n`, the
-    ///   gradient of `x / ||x||`.
-    /// - `n <= eps`: `grad_x = grad_output / eps`. Below the clamp the
-    ///   forward divided by the constant `eps`, so it is linear there and
-    ///   its Jacobian is `I / eps`: no projection is subtracted. A zero row
-    ///   takes `grad_output / eps`, not zero, and the tie `n == eps` is this
-    ///   branch, as `max(n, eps)` returning `eps` is.
-    ///
-    /// The squared norm and the dot product are `f64` sums that ascend from
-    /// index 0 and belong to one row, as the forward's norm does, so the
-    /// bits do not depend on the thread count. The forward's output is not
-    /// an operand: `n` is recomputed from `x`, so the branch is decided from
-    /// the same values the forward decided it from.
-    /// [`crate::l2_normalize_backward_dims`] validates. The default refuses
-    /// with [`OjasError::Unsupported`].
-    fn l2_normalize_backward(
-        &self,
-        x: &Tensor,
-        grad_output: &Tensor,
-        eps: f32,
-    ) -> Result<Tensor, OjasError> {
-        let _ = (x, grad_output, eps);
-        Err(unsupported_op(self.id(), "l2_normalize_backward"))
-    }
-
     /// In-place global-norm clip of `grads`. Returns the total norm.
     ///
     /// Scale is `min(1, max_norm / (total_norm + CLIP_GRAD_NORM_EPS))`.
@@ -1640,29 +1627,6 @@ pub trait BackendFloat: BackendModule {
     fn accumulate_grad(&self, acc: &mut Tensor, grad: &Tensor) -> Result<(), OjasError> {
         crate::accumulate_grad_dims(acc, grad)?;
         *acc = self.residual_add_forward(acc, grad)?;
-        Ok(())
-    }
-
-    /// `grad *= scale`, for a gradient its caller owns: the loss seed a
-    /// tape applies to a loss's unit gradient when the walk was not seeded
-    /// with exactly 1 (a trainer averaging K micro-batches seeds `1 / K`).
-    ///
-    /// Each value is one rounding of `value * scale`. A non-finite `scale`,
-    /// input or product is [`OjasError::NonFinite`], reported as
-    /// [`crate::BackendCore::sync`] describes, and `grad`'s values are then
-    /// unspecified: the caller discards it. A backend that overrides this
-    /// writes a uniquely owned `grad` in place and replaces a shared one
-    /// with a new tensor (the other handles keep the old values). The
-    /// default replaces `grad` with [`crate::BackendFloat::mul_forward`] of `grad` and
-    /// `scale` repeated over its shape ([`broadcast_scalar`]), built on the
-    /// backend from one uploaded value, so nothing is read back.
-    fn scale_grad(&self, grad: &mut Tensor, scale: f32) -> Result<(), OjasError> {
-        if !scale.is_finite() {
-            return Err(OjasError::NonFinite { op: "scale_grad" });
-        }
-        let scalar = place_host(self, Tensor::from_f32(&[scale], &[1], self.budget())?)?;
-        let full = broadcast_scalar(self, &scalar, grad.shape())?;
-        *grad = self.mul_forward(grad, &full)?;
         Ok(())
     }
 }
@@ -1763,7 +1727,11 @@ pub trait BackendInt: BackendCore {
     }
 }
 /// Layers: embeddings, matmul, norms, attention, convolution, and optimizers.
-pub trait BackendModule: BackendCore {
+///
+/// Extends [`BackendFloat`] so composite layer defaults (`linear_bias_*`,
+/// `channel_layer_norm_*`, `l2_normalize_*`) can compose elementwise,
+/// reduction, and permute primitives on the device.
+pub trait BackendModule: BackendFloat {
     /// The rows of `table` (`[vocab, dim]`) that `token_ids` pick, as an
     /// `F32` tensor shaped `ids.shape ++ [dim]`. A `Bf16` table is a
     /// bf16-operand slot ([`BackendCore::bf16_operands`]): each picked row is
@@ -2633,9 +2601,9 @@ pub trait BackendModule: BackendCore {
     /// over its `channels` values as [`Self::layer_norm_forward`] does, then
     /// `weight[c]` and `bias[c]` scale and shift channel `c`. This is
     /// SAM's `LayerNorm2d`, and it equals permuting to channels-last,
-    /// `layer_norm_forward`, and permuting back, without the two copies.
+    /// `layer_norm_forward`, and permuting back.
     /// [`crate::channel_layer_norm_forward_dims`] validates. The default
-    /// refuses with [`OjasError::Unsupported`].
+    /// composes `permute` and `layer_norm_forward` on the device.
     fn channel_layer_norm_forward(
         &self,
         input: &Tensor,
@@ -2643,15 +2611,27 @@ pub trait BackendModule: BackendCore {
         bias: &Tensor,
         eps: f32,
     ) -> Result<Tensor, OjasError> {
-        let _ = (input, weight, bias, eps);
-        Err(unsupported_op(self.id(), "channel_layer_norm_forward"))
+        crate::channel_layer_norm_forward_dims(input, weight, bias, eps)?;
+        let rank = input.shape().len();
+        if rank == 2 {
+            return self.layer_norm_forward(input, weight, bias, eps);
+        }
+        let mut to_last = Vec::with_capacity(rank);
+        to_last.push(0);
+        to_last.extend(2..rank);
+        to_last.push(1);
+        let inv = crate::inverse_permutation(&to_last);
+        let x_last = self.permute(input, &to_last)?;
+        let y_last = self.layer_norm_forward(&x_last, weight, bias, eps)?;
+        self.permute(&y_last, &inv)
     }
 
     /// The gradients of [`Self::channel_layer_norm_forward`], as
     /// [`Self::layer_norm_backward`] gives them for each position's
     /// channels: `dw[c]` and `db[c]` sum over the batch and every spatial
     /// position, ascending. [`crate::channel_layer_norm_backward_dims`]
-    /// validates. The default refuses with [`OjasError::Unsupported`].
+    /// validates. The default composes `permute` and `layer_norm_backward`
+    /// on the device.
     fn channel_layer_norm_backward(
         &self,
         input: &Tensor,
@@ -2660,8 +2640,133 @@ pub trait BackendModule: BackendCore {
         grad_output: &Tensor,
         eps: f32,
     ) -> Result<AffineGrad, OjasError> {
-        let _ = (input, weight, bias, grad_output, eps);
-        Err(unsupported_op(self.id(), "channel_layer_norm_backward"))
+        crate::channel_layer_norm_backward_dims(input, weight, bias, grad_output, eps)?;
+        let rank = input.shape().len();
+        if rank == 2 {
+            return self.layer_norm_backward(input, weight, bias, grad_output, eps);
+        }
+        let mut to_last = Vec::with_capacity(rank);
+        to_last.push(0);
+        to_last.extend(2..rank);
+        to_last.push(1);
+        let inv = crate::inverse_permutation(&to_last);
+        let x_last = self.permute(input, &to_last)?;
+        let g_last = self.permute(grad_output, &to_last)?;
+        let grad = self.layer_norm_backward(&x_last, weight, bias, &g_last, eps)?;
+        let dx = self.permute(&grad.input, &inv)?;
+        Ok(AffineGrad {
+            input: dx,
+            weight: grad.weight,
+            bias: grad.bias,
+        })
+    }
+
+    /// torch's `F.normalize(x, p=2, dim=-1, eps)` (`norm.clamp_min(eps)`;
+    /// the caller passes `1e-12`). The squared norm is an `f64` sum that
+    /// ascends from index 0, and each output is `x / max(norm, eps)` in `f64`
+    /// rounded once. A zero row stays zero. `eps` is finite and above 0. A
+    /// Matryoshka prefix is [`BackendFloat::slice`] first, then this: there is
+    /// no leading-dimension parameter.
+    ///
+    /// [`Self::l2_normalize_backward`] is its gradient.
+    /// [`crate::l2_normalize_forward_dims`] validates. The default composes
+    /// `rms_norm_forward` and elementwise/reduction primitives on the device.
+    fn l2_normalize_forward(&self, x: &Tensor, eps: f32) -> Result<Tensor, OjasError> {
+        let dims = crate::l2_normalize_forward_dims(x, eps)?;
+        let inv_sqrt_d = (1.0 / (dims.dim as f64).sqrt()) as f32;
+        let mut rms_eps = ((f64::from(eps) * f64::from(eps)) / (dims.dim as f64)) as f32;
+        if rms_eps == 0.0 {
+            rms_eps = f32::MIN_POSITIVE;
+        }
+        let w = self.fill(&[dims.dim], DType::F32, inv_sqrt_d)?;
+        let y_raw = self.rms_norm_forward(x, &w, rms_eps)?;
+        let y_raw_sq = self.mul_forward(&y_raw, &y_raw)?;
+        let p = self.reduce_sum(&y_raw_sq, 1)?;
+        let one = self.fill(&[], DType::F32, 1.0)?;
+        let three = self.fill(&[], DType::F32, 3.0)?;
+        let neg_2p = self.scale_forward(&p, -2.0)?;
+        let one_minus_2p = self.broadcast_add_forward(&neg_2p, &one)?;
+        let excess = self.relu_forward(&one_minus_2p)?;
+        let ratio = self.residual_add_forward(&p, &excess)?;
+        let mut inv_sqrt = self.fill(&[dims.rows], DType::F32, 1.0)?;
+        for _ in 0..5 {
+            let y2 = self.mul_forward(&inv_sqrt, &inv_sqrt)?;
+            let ry2 = self.mul_forward(&ratio, &y2)?;
+            let neg_ry2 = self.scale_forward(&ry2, -1.0)?;
+            let diff = self.broadcast_add_forward(&neg_ry2, &three)?;
+            let prod = self.mul_forward(&inv_sqrt, &diff)?;
+            inv_sqrt = self.scale_forward(&prod, 0.5)?;
+        }
+        let scale_col = inv_sqrt.reshape(&[dims.rows, 1])?;
+        self.broadcast_mul_forward(&y_raw, &scale_col)
+    }
+
+    /// The gradient of [`Self::l2_normalize_forward`], with `n = ||x||_2`
+    /// over the row and `y = x / n`:
+    ///
+    /// - `n > eps`: `grad_x = (grad_output - y (y . grad_output)) / n`, the
+    ///   gradient of `x / ||x||`.
+    /// - `n <= eps`: `grad_x = grad_output / eps`. Below the clamp the
+    ///   forward divided by the constant `eps`, so it is linear there and
+    ///   its Jacobian is `I / eps`: no projection is subtracted. A zero row
+    ///   takes `grad_output / eps`, not zero, and the tie `n == eps` is this
+    ///   branch, as `max(n, eps)` returning `eps` is.
+    ///
+    /// [`crate::l2_normalize_backward_dims`] validates. The default composes
+    /// `rms_norm_forward`, `rms_norm_backward`, and elementwise/reduction
+    /// primitives on the device.
+    fn l2_normalize_backward(
+        &self,
+        x: &Tensor,
+        grad_output: &Tensor,
+        eps: f32,
+    ) -> Result<Tensor, OjasError> {
+        let dims = crate::l2_normalize_backward_dims(x, grad_output, eps)?;
+        let inv_sqrt_d = (1.0 / (dims.dim as f64).sqrt()) as f32;
+        let mut rms_eps = ((f64::from(eps) * f64::from(eps)) / (dims.dim as f64)) as f32;
+        if rms_eps == 0.0 {
+            rms_eps = f32::MIN_POSITIVE;
+        }
+        let w = self.fill(&[dims.dim], DType::F32, inv_sqrt_d)?;
+        let y_raw = self.rms_norm_forward(x, &w, rms_eps)?;
+        let y_raw_sq = self.mul_forward(&y_raw, &y_raw)?;
+        let p = self.reduce_sum(&y_raw_sq, 1)?;
+        let one = self.fill(&[], DType::F32, 1.0)?;
+        let three = self.fill(&[], DType::F32, 3.0)?;
+        let neg_2p = self.scale_forward(&p, -2.0)?;
+        let one_minus_2p = self.broadcast_add_forward(&neg_2p, &one)?;
+        let excess = self.relu_forward(&one_minus_2p)?;
+        let ratio = self.residual_add_forward(&p, &excess)?;
+        let mut inv_sqrt = self.fill(&[dims.rows], DType::F32, 1.0)?;
+        for _ in 0..5 {
+            let y2 = self.mul_forward(&inv_sqrt, &inv_sqrt)?;
+            let ry2 = self.mul_forward(&ratio, &y2)?;
+            let neg_ry2 = self.scale_forward(&ry2, -1.0)?;
+            let diff = self.broadcast_add_forward(&neg_ry2, &three)?;
+            let prod = self.mul_forward(&inv_sqrt, &diff)?;
+            inv_sqrt = self.scale_forward(&prod, 0.5)?;
+        }
+        let scale_col = inv_sqrt.reshape(&[dims.rows, 1])?;
+        let y = self.broadcast_mul_forward(&y_raw, &scale_col)?;
+        let yg = self.mul_forward(&y, grad_output)?;
+        let dot = self.reduce_sum(&yg, 1)?.reshape(&[dims.rows, 1])?;
+        let proj = self.broadcast_mul_forward(&y, &dot)?;
+        let neg_proj = self.scale_forward(&proj, -1.0)?;
+        let dx_proj = self.residual_add_forward(grad_output, &neg_proj)?;
+        let (dx_rms, _) = self.rms_norm_backward(x, &w, &dx_proj, rms_eps)?;
+        let above = self.broadcast_mul_forward(&dx_rms, &scale_col)?;
+        let below = self.scale_forward(grad_output, 1.0 / eps)?;
+        let neg_half = self.fill(&[], DType::F32, -0.5)?;
+        let p_minus_half = self.broadcast_add_forward(&p, &neg_half)?;
+        let ones_rows = self.fill(&[dims.rows], DType::F32, 1.0)?;
+        let is_above = self
+            .relu_backward(&p_minus_half, &ones_rows)?
+            .reshape(&[dims.rows, 1])?;
+        let neg_is_above = self.scale_forward(&is_above, -1.0)?;
+        let is_below = self.broadcast_add_forward(&neg_is_above, &one)?;
+        let part_above = self.broadcast_mul_forward(&above, &is_above)?;
+        let part_below = self.broadcast_mul_forward(&below, &is_below)?;
+        self.residual_add_forward(&part_above, &part_below)
     }
 
     /// GroupNorm over `input` `[N, C, H, W]`, torch's `nn.GroupNorm`: the `C`
@@ -2716,15 +2821,16 @@ pub trait BackendModule: BackendCore {
     /// bias, so the product is the `linear_forward` bits and the bias adds
     /// one rounding. `x` and `W` follow `linear_forward`'s `F32` or `Bf16`
     /// rules. [`crate::linear_bias_forward_dims`] validates. The default
-    /// refuses with [`OjasError::Unsupported`].
+    /// composes `linear_forward` and `broadcast_add_forward` on the device.
     fn linear_bias_forward(
         &self,
         input: &Tensor,
         weight: &Tensor,
         bias: &Tensor,
     ) -> Result<Tensor, OjasError> {
-        let _ = (input, weight, bias);
-        Err(unsupported_op(self.id(), "linear_bias_forward"))
+        crate::linear_bias_forward_dims(input, weight, bias)?;
+        let y = self.linear_forward(input, weight)?;
+        self.broadcast_add_forward(&y, bias)
     }
 
     /// The gradients of [`Self::linear_bias_forward`] for `grad_output`
@@ -2734,8 +2840,8 @@ pub trait BackendModule: BackendCore {
     /// rows from row 0, rounded once. `bias` is read only to check it as
     /// the forward does. `input` and `weight` follow `linear_backward`'s
     /// `F32` or `Bf16` rules; the gradients are `F32`.
-    /// [`crate::linear_bias_backward_dims`] validates. The default refuses
-    /// with [`OjasError::Unsupported`].
+    /// [`crate::linear_bias_backward_dims`] validates. The default composes
+    /// `linear_backward` and `reduce_sum` on the device.
     fn linear_bias_backward(
         &self,
         input: &Tensor,
@@ -2743,8 +2849,20 @@ pub trait BackendModule: BackendCore {
         bias: &Tensor,
         grad_output: &Tensor,
     ) -> Result<AffineGrad, OjasError> {
-        let _ = (input, weight, bias, grad_output);
-        Err(unsupported_op(self.id(), "linear_bias_backward"))
+        let dims = crate::linear_bias_backward_dims(input, weight, bias, grad_output)?;
+        let (grad_input, grad_weight) = self.linear_backward(input, weight, grad_output)?;
+        let grad_f32 = if grad_output.dtype() == DType::Bf16 {
+            self.to_f32(grad_output)?
+        } else {
+            grad_output.clone()
+        };
+        let grad_2d = grad_f32.reshape(&[dims.rows, dims.out_features])?;
+        let grad_bias = self.reduce_sum(&grad_2d, 0)?;
+        Ok(AffineGrad {
+            input: grad_input,
+            weight: grad_weight,
+            bias: grad_bias,
+        })
     }
 
     /// Scalar mean cross-entropy. Targets are `U32`.
@@ -2891,6 +3009,29 @@ pub trait BackendModule: BackendCore {
     ) -> Result<Tensor, OjasError> {
         let _ = (packed, scales, biases, spec);
         Err(unsupported_op(self.id(), "dequant_affine_bf16"))
+    }
+
+    /// `grad *= scale`, for a gradient its caller owns: the loss seed a
+    /// tape applies to a loss's unit gradient when the walk was not seeded
+    /// with exactly 1 (a trainer averaging K micro-batches seeds `1 / K`).
+    ///
+    /// Each value is one rounding of `value * scale`. A non-finite `scale`,
+    /// input or product is [`OjasError::NonFinite`], reported as
+    /// [`crate::BackendCore::sync`] describes, and `grad`'s values are then
+    /// unspecified: the caller discards it. A backend that overrides this
+    /// writes a uniquely owned `grad` in place and replaces a shared one
+    /// with a new tensor (the other handles keep the old values). The
+    /// default replaces `grad` with [`crate::BackendFloat::mul_forward`] of `grad` and
+    /// `scale` repeated over its shape ([`broadcast_scalar`]), built on the
+    /// backend from one uploaded value, so nothing is read back.
+    fn scale_grad(&self, grad: &mut Tensor, scale: f32) -> Result<(), OjasError> {
+        if !scale.is_finite() {
+            return Err(OjasError::NonFinite { op: "scale_grad" });
+        }
+        let scalar = place_host(self, Tensor::from_f32(&[scale], &[1], self.budget())?)?;
+        let full = broadcast_scalar(self, &scalar, grad.shape())?;
+        *grad = self.mul_forward(grad, &full)?;
+        Ok(())
     }
 }
 
@@ -3167,11 +3308,11 @@ macro_rules! emit_in_group {
     (float, softmax_backward, $($then:tt)*) => { $($then)* };
     (float, seq_mean_forward, $($then:tt)*) => { $($then)* };
     (float, seq_mean_backward, $($then:tt)*) => { $($then)* };
-    (float, l2_normalize_forward, $($then:tt)*) => { $($then)* };
-    (float, l2_normalize_backward, $($then:tt)*) => { $($then)* };
+    (module, l2_normalize_forward, $($then:tt)*) => { $($then)* };
+    (module, l2_normalize_backward, $($then:tt)*) => { $($then)* };
     (float, clip_grad_norm, $($then:tt)*) => { $($then)* };
     (float, accumulate_grad, $($then:tt)*) => { $($then)* };
-    (float, scale_grad, $($then:tt)*) => { $($then)* };
+    (module, scale_grad, $($then:tt)*) => { $($then)* };
     (int, argmax_rows, $($then:tt)*) => { $($then)* };
     (int, topk_rows, $($then:tt)*) => { $($then)* };
     (module, embedding_forward, $($then:tt)*) => { $($then)* };
@@ -4492,11 +4633,8 @@ pub(crate) mod tests {
                     "softmax_backward",
                     "seq_mean_forward",
                     "seq_mean_backward",
-                    "l2_normalize_forward",
-                    "l2_normalize_backward",
                     "clip_grad_norm",
                     "accumulate_grad",
-                    "scale_grad",
                 ],
             ),
             ("BackendInt", &["argmax_rows", "topk_rows"]),
@@ -4560,6 +4698,8 @@ pub(crate) mod tests {
                     "group_norm_backward",
                     "linear_bias_forward",
                     "linear_bias_backward",
+                    "l2_normalize_forward",
+                    "l2_normalize_backward",
                     "cross_entropy_mean_forward",
                     "cross_entropy_mean_backward",
                     "adamw_step",
@@ -4568,6 +4708,7 @@ pub(crate) mod tests {
                     "cached_attention_forward",
                     "kv_cache_write",
                     "dequant_affine_bf16",
+                    "scale_grad",
                 ],
             ),
         ];
@@ -4871,19 +5012,28 @@ pub(crate) mod tests {
             backend.layer_norm_backward(&x, &x, &x, &x, 1e-6).map(drop),
             "layer_norm_backward",
         );
+        // Composed defaults validate shapes first, then propagate Unsupported
+        // from their inner primitives on a minimal backend like NoUpload.
+        let refused_inner = |result: Result<(), OjasError>, want: &str| match result {
+            Err(OjasError::Unsupported { op, .. }) => assert_eq!(op, want),
+            other => panic!("{want}: expected Unsupported, got {other:?}"),
+        };
+        let x4 = Tensor::from_f32(&[1.0, 2.0], &[1, 2, 1, 1], &budget).unwrap();
+        let b2 = Tensor::from_f32(&[1.0, 2.0], &[2], &budget).unwrap();
+        let w2 = Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0], &[2, 2], &budget).unwrap();
         refused(
             backend
-                .channel_layer_norm_backward(&x, &x, &x, &x, 1e-6)
+                .channel_layer_norm_backward(&x4, &b2, &b2, &x4, 1e-6)
                 .map(drop),
-            "channel_layer_norm_backward",
+            "permute",
         );
         refused(
             backend.gelu_erf_backward(&x, &x).map(drop),
             "gelu_erf_backward",
         );
-        refused(
-            backend.linear_bias_backward(&x, &x, &x, &x).map(drop),
-            "linear_bias_backward",
+        refused_inner(
+            backend.linear_bias_backward(&x, &w2, &b2, &x).map(drop),
+            "linear_backward",
         );
         refused(
             backend.broadcast_add_backward(&x, &x, &x).map(drop),
@@ -4917,11 +5067,8 @@ pub(crate) mod tests {
                 .map(drop),
             "group_norm_backward",
         );
-        refused(backend.gelu_tanh_forward(&x).map(drop), "gelu_tanh_forward");
-        refused(
-            backend.gelu_tanh_backward(&x, &x).map(drop),
-            "gelu_tanh_backward",
-        );
+        refused_inner(backend.gelu_tanh_forward(&x).map(drop), "mul_forward");
+        refused_inner(backend.gelu_tanh_backward(&x, &x).map(drop), "mul_forward");
         refused(
             backend
                 .interpolate_bilinear_backward(&x, &x, false)
@@ -4953,13 +5100,10 @@ pub(crate) mod tests {
             backend.slice_backward(&x, &[1], 0, 0).map(drop),
             "slice_backward",
         );
-        refused(
-            backend.l2_normalize_forward(&x, 1e-12).map(drop),
-            "l2_normalize_forward",
-        );
+        refused(backend.l2_normalize_forward(&x, 1e-12).map(drop), "fill");
         refused(
             backend.l2_normalize_backward(&x, &x, 1e-12).map(drop),
-            "l2_normalize_backward",
+            "fill",
         );
         refused(
             backend

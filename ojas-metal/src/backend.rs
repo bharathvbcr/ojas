@@ -3259,23 +3259,6 @@ impl BackendFloat for MetalBackend {
         self.gemma_seq_mean_backward(x, key_lens, grad_output)
     }
 
-    /// tessl's `l2_normalize_rows`, whose epsilon is `1e-12`: any other eps
-    /// is `Unsupported`, not ignored.
-    fn l2_normalize_forward(&self, x: &Tensor, eps: f32) -> Result<Tensor, OjasError> {
-        self.gemma_l2_normalize_forward(x, eps)
-    }
-
-    /// ojas's own `ojas_l2_normalize_bwd`, for the forward's `1e-12` only:
-    /// tessl has no backward for `l2_normalize_rows`.
-    fn l2_normalize_backward(
-        &self,
-        x: &Tensor,
-        grad_output: &Tensor,
-        eps: f32,
-    ) -> Result<Tensor, OjasError> {
-        self.gemma_l2_normalize_backward(x, grad_output, eps)
-    }
-
     fn clip_grad_norm(&self, grads: &mut [Tensor], max_norm: f32) -> Result<f32, OjasError> {
         const OP: &str = "clip_grad_norm";
         clip_grad_norm_dims(grads)?;
@@ -3348,33 +3331,6 @@ impl BackendFloat for MetalBackend {
             },
         )?;
         *acc = sum;
-        Ok(())
-    }
-
-    /// In place on the device when `grad` solely owns its buffer, so a
-    /// frozen buffer is refused ([`Self::freeze_checked`]); a shared `grad`
-    /// is replaced by the product, as the trait default does, and the buffer
-    /// it shared is not written.
-    fn scale_grad(&self, grad: &mut Tensor, scale: f32) -> Result<(), OjasError> {
-        const OP: &str = "scale_grad";
-        if !scale.is_finite() {
-            return Err(OjasError::NonFinite { op: OP });
-        }
-        let g = self.f32(OP, grad)?;
-        if self.unique(OP, grad).is_ok() {
-            return match self.link.call(Cmd::Scale {
-                op: OP,
-                grads: vec![g],
-                scale,
-            })? {
-                Reply::Done => Ok(()),
-                other => Err(metal_err(format!("{OP}: device returned {other:?}"))),
-            };
-        }
-        let host = Tensor::from_f32(&[scale], &[1], self.budget())?;
-        let scalar = self.upload(&host)?;
-        let full = ojas_core::broadcast_scalar(self, &scalar, grad.shape())?;
-        *grad = self.mul_forward(grad, &full)?;
         Ok(())
     }
 }
@@ -3475,6 +3431,50 @@ impl BackendInt for MetalBackend {
 }
 
 impl BackendModule for MetalBackend {
+    /// In place on the device when `grad` solely owns its buffer, so a
+    /// frozen buffer is refused ([`Self::freeze_checked`]); a shared `grad`
+    /// is replaced by the product, as the trait default does, and the buffer
+    /// it shared is not written.
+    fn scale_grad(&self, grad: &mut Tensor, scale: f32) -> Result<(), OjasError> {
+        const OP: &str = "scale_grad";
+        if !scale.is_finite() {
+            return Err(OjasError::NonFinite { op: OP });
+        }
+        let g = self.f32(OP, grad)?;
+        if self.unique(OP, grad).is_ok() {
+            return match self.link.call(Cmd::Scale {
+                op: OP,
+                grads: vec![g],
+                scale,
+            })? {
+                Reply::Done => Ok(()),
+                other => Err(metal_err(format!("{OP}: device returned {other:?}"))),
+            };
+        }
+        let host = Tensor::from_f32(&[scale], &[1], self.budget())?;
+        let scalar = self.upload(&host)?;
+        let full = ojas_core::broadcast_scalar(self, &scalar, grad.shape())?;
+        *grad = self.mul_forward(grad, &full)?;
+        Ok(())
+    }
+
+    /// tessl's `l2_normalize_rows`, whose epsilon is `1e-12`: any other eps
+    /// is `Unsupported`, not ignored.
+    fn l2_normalize_forward(&self, x: &Tensor, eps: f32) -> Result<Tensor, OjasError> {
+        self.gemma_l2_normalize_forward(x, eps)
+    }
+
+    /// ojas's own `ojas_l2_normalize_bwd`, for the forward's `1e-12` only:
+    /// tessl has no backward for `l2_normalize_rows`.
+    fn l2_normalize_backward(
+        &self,
+        x: &Tensor,
+        grad_output: &Tensor,
+        eps: f32,
+    ) -> Result<Tensor, OjasError> {
+        self.gemma_l2_normalize_backward(x, grad_output, eps)
+    }
+
     fn embedding_forward(&self, table: &Tensor, token_ids: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "embedding_forward";
         let dims = embedding_forward_dims(table, token_ids)?;
