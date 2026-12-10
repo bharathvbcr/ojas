@@ -21,7 +21,7 @@
     s.referrerPolicy = 'no-referrer';
     s.onload = function () {
       if (!window.mermaid) return;
-      window.mermaid.initialize({ startOnLoad: false, theme: 'dark', securityLevel: 'strict', fontFamily: 'Plus Jakarta Sans, system-ui, sans-serif' });
+      window.mermaid.initialize({ startOnLoad: false, theme: 'dark', themeVariables: { edgeLabelBackground: '#1e1e26', textColor: '#f1f5f9' }, securityLevel: 'strict', fontFamily: 'Plus Jakarta Sans, system-ui, sans-serif' });
       window.mermaid.run({ nodes: Array.prototype.slice.call(diagrams) }).then(function () {
         document.querySelectorAll('figure.diagram').forEach(function (f) { f.classList.add('drawn'); });
       }).catch(function () {});

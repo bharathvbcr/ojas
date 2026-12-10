@@ -168,7 +168,7 @@
   <main id="main">
 
   <nav id="toc" class="fixed right-4 top-36 z-40 w-36" aria-label="On this page">
-    <p class="text-[10px] font-mono uppercase tracking-widest text-slate-500 mb-2">On this page</p>
+    <p class="text-[10px] font-mono uppercase tracking-widest text-slate-400 mb-2">On this page</p>
     <ol class="space-y-0.5 text-xs border-l border-white/10">
       <li><a href="#determinism" data-spy class="block pl-3 py-1 text-slate-400 hover:text-white">Determinism</a></li>
       <li><a href="#labs" data-spy class="block pl-3 py-1 text-slate-400 hover:text-white">Guarantees</a></li>
@@ -188,7 +188,7 @@
         <div class="lg:col-span-6 flex flex-col items-start text-left">
           <div class="inline-flex items-center gap-2 px-3 py-1.5 rounded-full bg-white/5 border border-brand-500/30 mb-6">
             <span class="text-xs font-mono uppercase tracking-wider text-brand-300 whitespace-nowrap">Deterministic Rust AI Engine</span>
-            <span class="hidden sm:inline text-slate-500" aria-hidden="true">•</span>
+            <span class="hidden sm:inline text-slate-400" aria-hidden="true">•</span>
             <span class="hidden sm:inline text-xs text-slate-300">In-process from Go</span>
           </div>
 
@@ -255,30 +255,30 @@
             <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 mb-4">
               <div class="rounded-2xl bg-black/50 border border-white/10 p-4">
                 <p class="text-[11px] font-mono uppercase tracking-wider text-slate-400 mb-1">Split-k reduction</p>
-                <p class="text-[11px] text-slate-500 leading-snug mb-3">Each thread sums a slice; partials are added in the order threads finish.</p>
+                <p class="text-[11px] text-slate-400 leading-snug mb-3">Each thread sums a slice; partials are added in the order threads finish.</p>
                 <p id="detSplitBits" class="font-mono text-base text-slate-200">—</p>
-                <p id="detSplitVal" class="font-mono text-[11px] text-slate-500 mb-3">&nbsp;</p>
+                <p id="detSplitVal" class="font-mono text-[11px] text-slate-400 mb-3">&nbsp;</p>
                 <p class="text-xs font-mono"><span id="detSplitDistinct" class="text-white font-bold">0</span> <span class="text-slate-400">distinct bit patterns</span></p>
               </div>
               <div class="rounded-2xl bg-black/50 border border-brand-500/30 p-4">
                 <p class="text-[11px] font-mono uppercase tracking-wider text-brand-300 mb-1">ojas Numerics::Exact</p>
-                <p class="text-[11px] text-slate-500 leading-snug mb-3">Threads split the outputs, never one sum; each sum runs in ascending k.</p>
+                <p class="text-[11px] text-slate-400 leading-snug mb-3">Threads split the outputs, never one sum; each sum runs in ascending k.</p>
                 <p id="detExactBits" class="font-mono text-base text-brand-200">—</p>
-                <p id="detExactVal" class="font-mono text-[11px] text-slate-500 mb-3">&nbsp;</p>
+                <p id="detExactVal" class="font-mono text-[11px] text-slate-400 mb-3">&nbsp;</p>
                 <p class="text-xs font-mono"><span id="detExactDistinct" class="text-white font-bold">0</span> <span class="text-slate-400">distinct bit patterns</span></p>
               </div>
             </div>
 
             <div class="flex flex-wrap items-center gap-2 mb-4">
-              <button type="button" id="detRun1" class="px-4 py-2 rounded-xl text-xs font-mono bg-brand-500 text-white hover:bg-brand-400 transition">Run once</button>
+              <button type="button" id="detRun1" class="px-4 py-2 rounded-xl text-xs font-mono bg-brand-600 text-white hover:bg-brand-700 transition">Run once</button>
               <button type="button" id="detRun20" class="px-4 py-2 rounded-xl text-xs font-mono bg-white/5 hover:bg-white/10 border border-white/10 text-slate-200 transition">Run 20 times</button>
               <button type="button" id="detClear" class="px-3 py-2 rounded-xl text-xs font-mono text-slate-400 hover:text-white transition">Clear</button>
-              <span id="detRuns" class="ml-auto text-[11px] font-mono text-slate-500">0 runs</span>
+              <span id="detRuns" class="ml-auto text-[11px] font-mono text-slate-400">0 runs</span>
             </div>
 
             <p id="detVerdict" class="text-xs text-slate-300 leading-relaxed min-h-[2.5rem]" aria-live="polite">Run it a few times, then move the thread slider and run again.</p>
 
-            <p class="mt-4 pt-3 border-t border-white/10 text-[11px] text-slate-500 leading-relaxed">
+            <p class="mt-4 pt-3 border-t border-white/10 text-[11px] text-slate-400 leading-relaxed">
               This demo shows the mechanism and does not measure any framework. In ojas the property is a test: <span class="font-mono text-slate-400">ojas-cpu/tests/exact_golden.rs</span> pins FNV-1a digests of output bits and requires them at 1, 2, 3, 7, 16, and 18 threads.
             </p>
           </div>
@@ -354,7 +354,7 @@
                     <span id="bKCapVal" class="text-slate-200 font-bold">32 MiB</span>
                   </div>
                   <input type="range" id="bKCap" min="8" max="160" step="8" value="32" class="w-full accent-slate-400">
-                  <p class="mt-2 text-[11px] text-slate-500 leading-snug">A child charges its parent first, then itself. If the child refuses, the parent charge is released.</p>
+                  <p class="mt-2 text-[11px] text-slate-400 leading-snug">A child charges its parent first, then itself. If the child refuses, the parent charge is released.</p>
                 </div>
               </div>
             </div>
@@ -380,7 +380,7 @@
             </div>
 
             <div class="rounded-2xl bg-black/70 border border-white/10 p-5">
-              <div class="flex items-center justify-between pb-3 mb-3 border-b border-white/10 text-[11px] font-mono text-slate-500">
+              <div class="flex items-center justify-between pb-3 mb-3 border-b border-white/10 text-[11px] font-mono text-slate-400">
                 <span>ojas-core/src/budget.rs · Budget::try_reserve</span>
                 <span>in order</span>
               </div>
@@ -422,7 +422,7 @@
 
           <div class="lg:col-span-7 flex flex-col gap-4">
             <div class="rounded-2xl bg-black/70 border border-white/10 p-5">
-              <div class="pb-3 mb-3 border-b border-white/10 text-[11px] font-mono text-slate-500">go · github.com/bharathvbcr/ojas/go</div>
+              <div class="pb-3 mb-3 border-b border-white/10 text-[11px] font-mono text-slate-400">go · github.com/bharathvbcr/ojas/go</div>
               <pre id="dTerm" class="term text-slate-300" aria-live="polite"></pre>
             </div>
             <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
@@ -435,7 +435,7 @@
                 <p id="dOjas" class="text-slate-300 leading-relaxed"></p>
               </div>
             </div>
-            <p class="text-[11px] text-slate-500 leading-relaxed">
+            <p class="text-[11px] text-slate-400 leading-relaxed">
               In Rust the same rule is <span class="font-mono text-slate-400">ojas_device::DeviceError</span>: <span class="font-mono">NotCompiled</span> when a runtime is not in the build, <span class="font-mono">NoDevice</span> when it is and nothing answered. Even a policy that lists the CPU second refuses with "refusing CPU fallback" (<span class="font-mono">ojas-capi/src/tests.rs</span>).
             </p>
           </div>
@@ -461,15 +461,15 @@
 
             <div class="mt-6 grid grid-cols-3 gap-2 text-center">
               <div class="rounded-xl bg-white/5 border border-white/10 p-3">
-                <p class="text-[10px] font-mono uppercase text-slate-500">Go process</p>
+                <p class="text-[10px] font-mono uppercase text-slate-400">Go process</p>
                 <p class="text-sm font-mono font-bold text-emerald-400">running</p>
               </div>
               <div class="rounded-xl bg-white/5 border border-white/10 p-3">
-                <p class="text-[10px] font-mono uppercase text-slate-500">Engine</p>
+                <p class="text-[10px] font-mono uppercase text-slate-400">Engine</p>
                 <p id="pState" class="text-sm font-mono font-bold text-slate-300">idle</p>
               </div>
               <div class="rounded-xl bg-white/5 border border-white/10 p-3">
-                <p class="text-[10px] font-mono uppercase text-slate-500">Calls answered</p>
+                <p class="text-[10px] font-mono uppercase text-slate-400">Calls answered</p>
                 <p id="pCalls" class="text-sm font-mono font-bold text-white">0</p>
               </div>
             </div>
@@ -477,7 +477,7 @@
 
           <div class="lg:col-span-7 flex flex-col gap-4">
             <div class="rounded-2xl bg-black/70 border border-white/10 p-5 min-h-[18rem]">
-              <div class="pb-3 mb-3 border-b border-white/10 text-[11px] font-mono text-slate-500 flex justify-between">
+              <div class="pb-3 mb-3 border-b border-white/10 text-[11px] font-mono text-slate-400 flex justify-between">
                 <span>go · calls and what they return</span>
                 <span>follows go/api_test.go TestPoisonDropsSession</span>
               </div>
@@ -546,7 +546,7 @@
                 <input type="range" id="vLen" min="1" max="16" value="8" class="w-full accent-brand-500">
               </div>
             </div>
-            <p class="text-[11px] font-mono text-slate-500 mb-2">storage: 16 × f32 = 64 bytes</p>
+            <p class="text-[11px] font-mono text-slate-400 mb-2">storage: 16 × f32 = 64 bytes</p>
             <div id="vGrid" class="grid grid-cols-8 sm:grid-cols-16 gap-1 mb-4" style="grid-template-columns: repeat(16, minmax(0, 1fr));" aria-hidden="true"></div>
             <div class="rounded-xl bg-black/70 border border-white/10 p-4">
               <pre id="vTerm" class="term text-slate-300" aria-live="polite"></pre>
@@ -718,7 +718,7 @@
             <p>PyTorch was not the way out for this work. In my own runs MPS was 3.8&times; slower than the CPU on a 172K-parameter model, its allocator cache reached 30 GiB with 16 GiB live (Lappi <span class="font-mono">docs/train-plan-2026-09-28.md:393-394</span>), and there is no peak-memory API to catch that early.</p>
             <p>ojas is where each of those fixes lives once, as a refusal with a test behind it, instead of a patch repeated in six repositories.</p>
           </div>
-          <p class="mt-5 pt-4 border-t border-white/10 text-[11px] text-slate-500 leading-relaxed">Sources: <span class="font-mono text-slate-400">docs/audit.md</span> for the defects and their ojas defenses, <span class="font-mono text-slate-400">docs/pytorch-parity-plan.md</span> section 3 for the PyTorch measurements.</p>
+          <p class="mt-5 pt-4 border-t border-white/10 text-[11px] text-slate-400 leading-relaxed">Sources: <span class="font-mono text-slate-400">docs/audit.md</span> for the defects and their ojas defenses, <span class="font-mono text-slate-400">docs/pytorch-parity-plan.md</span> section 3 for the PyTorch measurements.</p>
         </aside>
       </div>
 
@@ -754,7 +754,7 @@
         <details class="glass-card rounded-2xl px-5 py-4 group">
           <summary class="cursor-pointer text-white font-semibold text-sm sm:text-base flex items-center justify-between gap-4">
             What does bit-identical determinism mean?
-            <span class="text-slate-500 group-open:rotate-45 transition text-lg leading-none" aria-hidden="true">+</span>
+            <span class="text-slate-400 group-open:rotate-45 transition text-lg leading-none" aria-hidden="true">+</span>
           </summary>
           <p class="mt-3 text-sm text-slate-300 leading-relaxed">
             In the default <span class="font-mono text-brand-300">Numerics::Exact</span> tier, the same inputs produce the same IEEE-754 bits at every CPU thread count. Threads split outputs, and each reduction runs in ascending order without FMA. <span class="font-mono">ojas-cpu/tests/exact_golden.rs</span> pins output digests at 1, 2, 3, 7, 16, and 18 threads. The CPU reference is checked against PyTorch 2.13, with a measured loss error of 2.38e-7 on the published step. The <span class="font-mono">Fast</span> tier trades this for speed and says so in its name.
@@ -763,7 +763,7 @@
         <details class="glass-card rounded-2xl px-5 py-4 group">
           <summary class="cursor-pointer text-white font-semibold text-sm sm:text-base flex items-center justify-between gap-4">
             What happens when an allocation exceeds the memory budget?
-            <span class="text-slate-500 group-open:rotate-45 transition text-lg leading-none" aria-hidden="true">+</span>
+            <span class="text-slate-400 group-open:rotate-45 transition text-lg leading-none" aria-hidden="true">+</span>
           </summary>
           <p class="mt-3 text-sm text-slate-300 leading-relaxed">
             <span class="font-mono text-brand-300">Budget::try_reserve()</span> returns <span class="font-mono text-brand-300">Err(OjasError::CapacityExceeded)</span> with the requested bytes, the cap, and the live bytes. It does not clamp the request, grow the ceiling, touch the allocator, or abort the process.
@@ -772,7 +772,7 @@
         <details class="glass-card rounded-2xl px-5 py-4 group">
           <summary class="cursor-pointer text-white font-semibold text-sm sm:text-base flex items-center justify-between gap-4">
             How does a Go service call the engine?
-            <span class="text-slate-500 group-open:rotate-45 transition text-lg leading-none" aria-hidden="true">+</span>
+            <span class="text-slate-400 group-open:rotate-45 transition text-lg leading-none" aria-hidden="true">+</span>
           </summary>
           <p class="mt-3 text-sm text-slate-300 leading-relaxed">
             The Go package talks to the Rust engine in-process through gusset. There is no separate model server and no JSON hop for the step. A panic in the engine comes back as <span class="font-mono">gusset.ErrPanic</span>, later calls return <span class="font-mono">gusset.ErrPoisoned</span>, and <span class="font-mono">Close</span> resets the engine.
@@ -781,7 +781,7 @@
         <details class="glass-card rounded-2xl px-5 py-4 group">
           <summary class="cursor-pointer text-white font-semibold text-sm sm:text-base flex items-center justify-between gap-4">
             Which devices does ojas actually run on?
-            <span class="text-slate-500 group-open:rotate-45 transition text-lg leading-none" aria-hidden="true">+</span>
+            <span class="text-slate-400 group-open:rotate-45 transition text-lg leading-none" aria-hidden="true">+</span>
           </summary>
           <p class="mt-3 text-sm text-slate-300 leading-relaxed">
             The CPU backend is the bit-identical reference. Apple Silicon uses Metal 4 through tessl. Portable GPU shaders are WGSL on WebGPU. AMD HIP is behind a feature flag. A private CUDA extension exists outside this repository and is not part of it. If the requested device is missing, the load returns an error instead of a session that silently runs on the CPU.
@@ -790,7 +790,7 @@
         <details class="glass-card rounded-2xl px-5 py-4 group">
           <summary class="cursor-pointer text-white font-semibold text-sm sm:text-base flex items-center justify-between gap-4">
             Is ojas published on crates.io?
-            <span class="text-slate-500 group-open:rotate-45 transition text-lg leading-none" aria-hidden="true">+</span>
+            <span class="text-slate-400 group-open:rotate-45 transition text-lg leading-none" aria-hidden="true">+</span>
           </summary>
           <p class="mt-3 text-sm text-slate-300 leading-relaxed">
             No. The Rust workspace sets <span class="font-mono text-brand-300">publish = false</span>, and there is no crate named ojas. Clone the repository and build a member such as <span class="font-mono">ojas-core</span>. The Go module path is <span class="font-mono text-brand-300">github.com/bharathvbcr/ojas/go</span>.
@@ -799,7 +799,7 @@
         <details class="glass-card rounded-2xl px-5 py-4 group">
           <summary class="cursor-pointer text-white font-semibold text-sm sm:text-base flex items-center justify-between gap-4">
             Are overflow checks on in release builds?
-            <span class="text-slate-500 group-open:rotate-45 transition text-lg leading-none" aria-hidden="true">+</span>
+            <span class="text-slate-400 group-open:rotate-45 transition text-lg leading-none" aria-hidden="true">+</span>
           </summary>
           <p class="mt-3 text-sm text-slate-300 leading-relaxed">
             Yes. The workspace release profile sets <span class="font-mono text-brand-300">overflow-checks = true</span> and <span class="font-mono">panic = "unwind"</span>. Shape, stride, and byte-offset math uses <span class="font-mono">checked_mul</span> and <span class="font-mono">checked_add</span> and returns <span class="font-mono">OjasError::OutOfRange</span> instead of wrapping.
@@ -874,11 +874,11 @@
       <div class="grid grid-cols-1 lg:grid-cols-2 gap-6 mb-8">
         <figure>
           <img src="assets/plots/cpu-step.svg" alt="Bar chart of the tiny training step, both recorded runs: ojas about 22.5 microseconds, PyTorch 354 microseconds in run 1 and 487 microseconds in run 2." width="760" height="280" class="w-full h-auto rounded-2xl border border-white/10">
-          <figcaption class="mt-2 text-xs text-slate-500">Tiny step, both runs. Torch moved; ojas did not.</figcaption>
+          <figcaption class="mt-2 text-xs text-slate-400">Tiny step, both runs. Torch moved; ojas did not.</figcaption>
         </figure>
         <figure>
           <img src="assets/plots/cpu-step-large.svg" alt="Bar chart of the larger training step, both recorded runs: ojas 0.462 and 0.455 milliseconds, PyTorch 0.456 and 0.463 milliseconds." width="760" height="280" class="w-full h-auto rounded-2xl border border-white/10">
-          <figcaption class="mt-2 text-xs text-slate-500">Larger step, both runs. A tie inside the noise of the two recordings.</figcaption>
+          <figcaption class="mt-2 text-xs text-slate-400">Larger step, both runs. A tie inside the noise of the two recordings.</figcaption>
         </figure>
       </div>
 
@@ -896,7 +896,7 @@
         <h3 class="text-lg font-bold text-white mb-1">Where the larger step's time goes</h3>
         <p class="text-xs text-slate-400 mb-5">ojas CPU, B=2, T=32, d=64. Section clocks after the register-tiling, RMSNorm/RoPE, and view-reshape work.</p>
         <div id="benchBreakdown" class="space-y-2.5"></div>
-        <p class="mt-5 text-xs text-slate-500 leading-relaxed">
+        <p class="mt-5 text-xs text-slate-400 leading-relaxed">
           Not every kernel wins: a single 512×768×768 linear forward in the reproducible Exact tier takes 2.50 ms at 6 threads against torch&rsquo;s 1.17&ndash;1.20 ms (2026-10-01, min of 4 interleaved pairs at load 21&ndash;33; it was 4.35 against 1.23 ms before that day&rsquo;s work). The default Fast tier calls Accelerate, as torch does, and is level with torch on the prefill linears (1.00&ndash;1.08 on 2026-10-02). The full-step results come from fewer allocations and fused passes, not faster GEMM. Commands and both raw tables are in <span class="font-mono text-slate-400">docs/bench-cpu-vs-torch.md</span>.
         </p>
       </div>
@@ -912,21 +912,21 @@
 
       <figure class="mb-8">
         <img src="assets/plots/block-fwd-bwd.svg" alt="Bar chart of a nanolab block forward plus backward on a quiet Apple M5 Pro CPU, 2026-10-02: ojas 41.5 ms, PyTorch 2.13 default SDPA 43.1 ms, PyTorch MATH SDPA 55.1 ms. Block forward was 14.4 ms on both." width="760" height="240" class="w-full h-auto rounded-2xl border border-white/10">
-        <figcaption class="mt-2 text-xs text-slate-500">Quiet CPU run, 2026-10-02. The bars are the four numbers in the row below, not a new measurement.</figcaption>
+        <figcaption class="mt-2 text-xs text-slate-400">Quiet CPU run, 2026-10-02. The bars are the four numbers in the row below, not a new measurement.</figcaption>
       </figure>
 
       </div>
       <dl class="grid grid-cols-2 lg:grid-cols-4 gap-4 mb-8 max-w-4xl">
-        <div class="glass-card rounded-2xl p-4"><dt class="text-[11px] font-mono uppercase tracking-wider text-slate-500">Block fwd + bwd, ojas</dt><dd class="text-2xl font-bold font-mono text-white">41.5 ms</dd></div>
-        <div class="glass-card rounded-2xl p-4"><dt class="text-[11px] font-mono uppercase tracking-wider text-slate-500">torch, default SDPA</dt><dd class="text-2xl font-bold font-mono text-white">43.1 ms</dd></div>
-        <div class="glass-card rounded-2xl p-4"><dt class="text-[11px] font-mono uppercase tracking-wider text-slate-500">torch, MATH SDPA</dt><dd class="text-2xl font-bold font-mono text-white">55.1 ms</dd></div>
-        <div class="glass-card rounded-2xl p-4"><dt class="text-[11px] font-mono uppercase tracking-wider text-slate-500">Block forward, both</dt><dd class="text-2xl font-bold font-mono text-white">14.4 ms</dd></div>
+        <div class="glass-card rounded-2xl p-4"><dt class="text-[11px] font-mono uppercase tracking-wider text-slate-400">Block fwd + bwd, ojas</dt><dd class="text-2xl font-bold font-mono text-white">41.5 ms</dd></div>
+        <div class="glass-card rounded-2xl p-4"><dt class="text-[11px] font-mono uppercase tracking-wider text-slate-400">torch, default SDPA</dt><dd class="text-2xl font-bold font-mono text-white">43.1 ms</dd></div>
+        <div class="glass-card rounded-2xl p-4"><dt class="text-[11px] font-mono uppercase tracking-wider text-slate-400">torch, MATH SDPA</dt><dd class="text-2xl font-bold font-mono text-white">55.1 ms</dd></div>
+        <div class="glass-card rounded-2xl p-4"><dt class="text-[11px] font-mono uppercase tracking-wider text-slate-400">Block forward, both</dt><dd class="text-2xl font-bold font-mono text-white">14.4 ms</dd></div>
       </dl>
       <h3 class="text-white font-semibold mb-3">Where ojas is behind</h3>
 
       <figure class="mb-6">
         <img src="assets/plots/cpu-losses.svg" alt="Bar chart of ojas divided by PyTorch CPU time on 2026-10-02. Add backward is 13.2 times, mul forward 4.9 times, and the rest of the slower ops sit between 1.25 and 2.8 times." width="760" height="680" class="w-full h-auto rounded-2xl border border-white/10">
-        <figcaption class="mt-2 text-xs text-slate-500">Each bar is ojas time divided by PyTorch time on 2026-10-02. Above 1 means ojas is slower. The table under the chart is that day's set. The 2026-10-04 re-pair is the next table. Decode linear backward and gate forward are at most 1 on both rounds there; the other gaps stay open.</figcaption>
+        <figcaption class="mt-2 text-xs text-slate-400">Each bar is ojas time divided by PyTorch time on 2026-10-02. Above 1 means ojas is slower. The table under the chart is that day's set. The 2026-10-04 re-pair is the next table. Decode linear backward and gate forward are at most 1 on both rounds there; the other gaps stay open.</figcaption>
       </figure>
 
       <div class="overflow-x-auto glass-card rounded-2xl">
@@ -947,9 +947,9 @@
           </tbody>
         </table>
       </div>
-      <p class="mt-3 mb-8 text-xs text-slate-500 leading-relaxed max-w-4xl">A later partial re-run after splitting mul and add across threads and scanning outputs on the thread that wrote them (load 6.5&ndash;7.0, 3 rounds) read mul forward / backward 2.5 / 1.7&times;, add forward 2.5&times; and add backward 12.1&times;. Add backward copies the gradient into two new tensors, where torch passes it through. Torch&rsquo;s own timings moved as much as ojas&rsquo;s between runs, so ratios within about 15% of each other are not changes. The 2026-10-02 cells above are that recording. The current pairs are the next table.</p>
+      <p class="mt-3 mb-8 text-xs text-slate-400 leading-relaxed max-w-4xl">A later partial re-run after splitting mul and add across threads and scanning outputs on the thread that wrote them (load 6.5&ndash;7.0, 3 rounds) read mul forward / backward 2.5 / 1.7&times;, add forward 2.5&times; and add backward 12.1&times;. Add backward copies the gradient into two new tensors, where torch passes it through. Torch&rsquo;s own timings moved as much as ojas&rsquo;s between runs, so ratios within about 15% of each other are not changes. The 2026-10-02 cells above are that recording. The current pairs are the next table.</p>
       <h3 class="text-white font-semibold mb-3">Re-paired 2026-10-04. The scorecard is not complete</h3>
-      <p class="text-xs text-slate-500 mb-4 leading-relaxed max-w-4xl">Apple Silicon, 6 threads, release. Each pair is one interleaved <span class="font-mono">cpu_vs_torch.sh</span> round (ojas / torch). A gap closes only when that ratio is at most 1. One round at or under 1 leaves the gap open when torch time swings. In-process timers are not in this table. Embedding ran at load 17&ndash;20. Permute, on the caller-640 / worker-384 kernel that runs, is 0.0503 / 0.0612 (0.82) at 1-minute load 5.50&ndash;5.85 and 0.0503 / 0.0448 (1.12) at 1-minute load 5.78&ndash;6.36. Ojas medians were 0.0526 and 0.0534 ms, neither above 1.5&times; its minimum. Parity on <span class="font-mono">y</span> was ok on both. The second round is above 1, so the line stays open.</p>
+      <p class="text-xs text-slate-400 mb-4 leading-relaxed max-w-4xl">Apple Silicon, 6 threads, release. Each pair is one interleaved <span class="font-mono">cpu_vs_torch.sh</span> round (ojas / torch). A gap closes only when that ratio is at most 1. One round at or under 1 leaves the gap open when torch time swings. In-process timers are not in this table. Embedding ran at load 17&ndash;20. Permute, on the caller-640 / worker-384 kernel that runs, is 0.0503 / 0.0612 (0.82) at 1-minute load 5.50&ndash;5.85 and 0.0503 / 0.0448 (1.12) at 1-minute load 5.78&ndash;6.36. Ojas medians were 0.0526 and 0.0534 ms, neither above 1.5&times; its minimum. Parity on <span class="font-mono">y</span> was ok on both. The second round is above 1, so the line stays open.</p>
       <div class="overflow-x-auto glass-card rounded-2xl mb-8">
         <table class="w-full text-left text-sm min-w-[720px]">
           <caption class="sr-only">2026-10-04 interleaved CPU pairs. Decode linear backward, mul backward, and gate forward are at most 1 on both rounds. The other gaps stay open, so the scorecard is not complete.</caption>
@@ -977,7 +977,7 @@
           </tbody>
         </table>
       </div>
-      <p class="mt-3 mb-8 text-xs text-slate-500 leading-relaxed max-w-4xl">SiLU forward, two invocations of <span class="font-mono">cpu_vs_torch.sh 1 silu</span>, is 0.3650 / 0.3251 (1.12) at 1-minute load 5.40&ndash;5.74 and 0.3675 / 0.4059 (0.91) at 1-minute load 6.76&ndash;6.94. Ojas medians were 0.3905 and 0.4010 ms, neither above 1.5&times; its minimum. Parity on <span class="font-mono">y</span> was ok on both. The first round is above 1, so the gap stays open. The earlier pairs stay above: 0.365 / 0.293 (1.25) and, after the s11 re-run, 0.310 / 0.250 (1.24). Decode linear backward (<span class="font-mono">linear_dec_qkvo</span>, <span class="font-mono">linear_dec_up</span>, <span class="font-mono">linear_dec_down</span>), two invocations at load average 7.29&ndash;7.79, is 0.0500 / 0.1342 / 0.1388 against 0.0610 / 0.1694 / 0.1803 (0.82 / 0.79 / 0.77) and 0.0512 / 0.1380 / 0.1467 against 0.0594 / 0.1682 / 0.1806 (0.86 / 0.82 / 0.81). Every ratio on both rounds is at most 1. Parity on <span class="font-mono">gx</span> and <span class="font-mono">gw</span> was ok for all three shapes on both invocations. The 2026-10-02 row above stays the record of that day (1.4 / 1.5 / 1.5). This line does not complete the scorecard. AdamW <span class="font-mono">adamw_50304x768</span>, two invocations of <span class="font-mono">cpu_vs_torch.sh 1 adamw_50304x768</span>, is 15.2515 / 13.4804 (1.13) at 1-minute load 5.86&ndash;6.03 and 11.0512 / 11.9570 (0.92) at 1-minute load 5.56&ndash;6.24 against torch fused. Ojas medians were 19.8658 and 16.5200 ms, neither above 1.5&times; its minimum. Parity on <span class="font-mono">delta</span>, <span class="font-mono">m1</span>, and <span class="font-mono">m2</span> was ok on both. The first fused round is above 1, so the gap stays open. The same rounds against torch default are 15.2515 / 24.6588 (0.62) and 11.0512 / 17.1310 (0.65). The 2026-10-02 fused row above stays that day's record (2.8 / 2.2 / 2.4). The check still finishes before any store. The fast gate sign/&minus;abs path is one NEON pass with the logit finite test in that pass. Muon <span class="font-mono">A@A</span> and <span class="font-mono">B@X</span> use six row bands except on tall 2048&times;768, where each of those products is one cblas call; <span class="font-mono">X@Xᵀ</span> uses two bands when <span class="font-mono">k &lt; 2m</span>. The nanolab permute path is a width-2 copy, tile 32. Each 64-float head is one 8×8 block: <span class="font-mono">ldnp</span>, two <span class="font-mono">trn1</span>/<span class="font-mono">trn2</span> passes, <span class="font-mono">stnp</span>. Embedding forward reserves a 768-wide output without zero-fill and stores each row with <span class="font-mono">stnp</span>.</p>
+      <p class="mt-3 mb-8 text-xs text-slate-400 leading-relaxed max-w-4xl">SiLU forward, two invocations of <span class="font-mono">cpu_vs_torch.sh 1 silu</span>, is 0.3650 / 0.3251 (1.12) at 1-minute load 5.40&ndash;5.74 and 0.3675 / 0.4059 (0.91) at 1-minute load 6.76&ndash;6.94. Ojas medians were 0.3905 and 0.4010 ms, neither above 1.5&times; its minimum. Parity on <span class="font-mono">y</span> was ok on both. The first round is above 1, so the gap stays open. The earlier pairs stay above: 0.365 / 0.293 (1.25) and, after the s11 re-run, 0.310 / 0.250 (1.24). Decode linear backward (<span class="font-mono">linear_dec_qkvo</span>, <span class="font-mono">linear_dec_up</span>, <span class="font-mono">linear_dec_down</span>), two invocations at load average 7.29&ndash;7.79, is 0.0500 / 0.1342 / 0.1388 against 0.0610 / 0.1694 / 0.1803 (0.82 / 0.79 / 0.77) and 0.0512 / 0.1380 / 0.1467 against 0.0594 / 0.1682 / 0.1806 (0.86 / 0.82 / 0.81). Every ratio on both rounds is at most 1. Parity on <span class="font-mono">gx</span> and <span class="font-mono">gw</span> was ok for all three shapes on both invocations. The 2026-10-02 row above stays the record of that day (1.4 / 1.5 / 1.5). This line does not complete the scorecard. AdamW <span class="font-mono">adamw_50304x768</span>, two invocations of <span class="font-mono">cpu_vs_torch.sh 1 adamw_50304x768</span>, is 15.2515 / 13.4804 (1.13) at 1-minute load 5.86&ndash;6.03 and 11.0512 / 11.9570 (0.92) at 1-minute load 5.56&ndash;6.24 against torch fused. Ojas medians were 19.8658 and 16.5200 ms, neither above 1.5&times; its minimum. Parity on <span class="font-mono">delta</span>, <span class="font-mono">m1</span>, and <span class="font-mono">m2</span> was ok on both. The first fused round is above 1, so the gap stays open. The same rounds against torch default are 15.2515 / 24.6588 (0.62) and 11.0512 / 17.1310 (0.65). The 2026-10-02 fused row above stays that day's record (2.8 / 2.2 / 2.4). The check still finishes before any store. The fast gate sign/&minus;abs path is one NEON pass with the logit finite test in that pass. Muon <span class="font-mono">A@A</span> and <span class="font-mono">B@X</span> use six row bands except on tall 2048&times;768, where each of those products is one cblas call; <span class="font-mono">X@Xᵀ</span> uses two bands when <span class="font-mono">k &lt; 2m</span>. The nanolab permute path is a width-2 copy, tile 32. Each 64-float head is one 8×8 block: <span class="font-mono">ldnp</span>, two <span class="font-mono">trn1</span>/<span class="font-mono">trn2</span> passes, <span class="font-mono">stnp</span>. Embedding forward reserves a 768-wide output without zero-fill and stores each row with <span class="font-mono">stnp</span>.</p>
       <h3 class="text-white font-semibold mb-3">Where ojas is ahead or level</h3>
       <div class="overflow-x-auto glass-card rounded-2xl">
         <table class="w-full text-left text-sm min-w-[560px]">
@@ -994,7 +994,7 @@
           </tbody>
         </table>
       </div>
-      <p class="mt-3 mb-8 text-xs text-slate-500 leading-relaxed max-w-4xl">The block result is a tie with one SDPA setting and a win against the other, on one machine. It is not a general claim about PyTorch, and no headline speedup is made.</p>
+      <p class="mt-3 mb-8 text-xs text-slate-400 leading-relaxed max-w-4xl">The block result is a tie with one SDPA setting and a win against the other, on one machine. It is not a general claim about PyTorch, and no headline speedup is made.</p>
       <h3 class="text-white font-semibold mb-3">What the fixes were worth</h3>
       <div class="overflow-x-auto glass-card rounded-2xl">
         <table class="w-full text-left text-sm min-w-[640px]">
@@ -1019,7 +1019,7 @@
         <span class="text-brand-400 font-mono text-xs uppercase tracking-widest font-semibold">GPU, direction only</span>
         <h2 class="text-3xl sm:text-4xl font-extrabold tracking-tight mt-2 text-white">Metal is close, wgpu is not, and the GPU was busy</h2>
         <p class="text-slate-400 text-sm sm:text-base mt-3 leading-relaxed">Against PyTorch 2.13 MPS, ojas&rsquo;s Metal backend ran a nanolab block forward + backward at 0.92&times; torch&rsquo;s speed in round 3 and 1.07&times; in round 5, and the block forward alone at 0.66&times; in round 5, so torch is faster there. The wgpu backend read 0.41&times; on the block forward + backward in round 3 and 0.50&times; in round 5 (<span class="font-mono">bench/results/2026-10-01-r3b</span> and <span class="font-mono">2026-10-02-r5</span>, <span class="font-mono">summary.md</span>). In round 3 the GPU read 100% busy from another process and the 10% spread gate failed on every one of the 94 rows, and round 5 flagged every row noisy, so these are directions and not results. A paired run on an idle GPU is the next item on the <a href="#roadmap" class="text-brand-300 hover:text-white underline underline-offset-2">roadmap</a>. HIP has not run a kernel.</p>
-        <p class="text-slate-500 text-xs mt-4 leading-relaxed">Raw tables and commands: <span class="font-mono text-slate-400">docs/bench-cpu-vs-torch.md</span> and <span class="font-mono text-slate-400">docs/bench-gpu-vs-torch.md</span>.</p>
+        <p class="text-slate-400 text-xs mt-4 leading-relaxed">Raw tables and commands: <span class="font-mono text-slate-400">docs/bench-cpu-vs-torch.md</span> and <span class="font-mono text-slate-400">docs/bench-gpu-vs-torch.md</span>.</p>
       </div>
     </div>
   </section>
@@ -1030,7 +1030,7 @@
       <span class="text-brand-400 font-mono text-xs uppercase tracking-widest font-semibold">Roadmap</span>
       <h2 class="text-4xl sm:text-5xl font-extrabold tracking-tight mt-2 text-white">From a working framework to a measured one</h2>
       <p class="text-slate-300 text-lg mt-4 leading-relaxed">The phase this page used to list has landed: a multi-layer nanolab GPT, a device trainer with Muon and AdamW, checkpoint save and resume, and a Go API that loads real weights, trains, and samples. What is left is proof at full size, speed against PyTorch, and breadth.</p>
-      <p class="text-xs text-slate-500 mt-4 leading-relaxed">Order from <span class="font-mono">docs/pytorch-parity-plan.md</span>: correctness and the framework gap first, then the measured speed gaps, then breadth. That document's lane table still lists work that has since landed; the landed list below is what the source contains, and <span class="font-mono">docs/status.md</span> has the counts.</p>
+      <p class="text-xs text-slate-400 mt-4 leading-relaxed">Order from <span class="font-mono">docs/pytorch-parity-plan.md</span>: correctness and the framework gap first, then the measured speed gaps, then breadth. That document's lane table still lists work that has since landed; the landed list below is what the source contains, and <span class="font-mono">docs/status.md</span> has the counts.</p>
 
       <ol class="mt-12 space-y-10 border-l border-white/10">
         <li class="pl-6">
@@ -1069,23 +1069,23 @@
           <h2 class="text-2xl font-bold text-white mt-1 mb-3">Decisions that touch every backend</h2>
           <p class="text-sm text-slate-300 leading-relaxed mb-3">These change the <span class="font-mono">Backend</span> trait, so each has to cover CPU, Metal and wgpu before it lands.</p>
           <ul class="space-y-2 text-sm text-slate-300">
-            <li class="flex gap-2"><span class="text-slate-500 shrink-0">·</span><span>Answered: the Qwen3.5 step's ops moved into the trait (<span class="font-mono">chunked_gdn_forward</span> at <span class="font-mono">ojas-core/src/backend.rs:1942</span>, <span class="font-mono">rope_partial_forward</span> at <span class="font-mono">:2054</span>), implemented on CPU and Metal and refused by wgpu.</span></li>
-            <li class="flex gap-2"><span class="text-slate-500 shrink-0">·</span><span>A planner on top of the host probe: choosing a device and batch size from the plan, and stopping before a run that cannot fit. Today there is no router, and the CPU kernels do not yet adopt the recommended GEMM block sizes.</span></li>
-            <li class="flex gap-2"><span class="text-slate-500 shrink-0">·</span><span>Training Lappi, a typed decision model, without PyTorch. In ojas, Lappi&rsquo;s trainer modules (<span class="font-mono">ojas_train::lappi</span>) drive any <span class="font-mono">StepProvider</span>, and <span class="font-mono">TapeStepProvider</span> runs Qwen3.5 on the Mac; tessl&rsquo;s own whole-step was retired. No Lappi model has shipped.</span></li>
+            <li class="flex gap-2"><span class="text-slate-400 shrink-0">·</span><span>Answered: the Qwen3.5 step's ops moved into the trait (<span class="font-mono">chunked_gdn_forward</span> at <span class="font-mono">ojas-core/src/backend.rs:1942</span>, <span class="font-mono">rope_partial_forward</span> at <span class="font-mono">:2054</span>), implemented on CPU and Metal and refused by wgpu.</span></li>
+            <li class="flex gap-2"><span class="text-slate-400 shrink-0">·</span><span>A planner on top of the host probe: choosing a device and batch size from the plan, and stopping before a run that cannot fit. Today there is no router, and the CPU kernels do not yet adopt the recommended GEMM block sizes.</span></li>
+            <li class="flex gap-2"><span class="text-slate-400 shrink-0">·</span><span>Training Lappi, a typed decision model, without PyTorch. In ojas, Lappi&rsquo;s trainer modules (<span class="font-mono">ojas_train::lappi</span>) drive any <span class="font-mono">StepProvider</span>, and <span class="font-mono">TapeStepProvider</span> runs Qwen3.5 on the Mac; tessl&rsquo;s own whole-step was retired. No Lappi model has shipped.</span></li>
           </ul>
         </li>
         <li class="pl-6">
           <p class="text-[11px] font-mono uppercase tracking-widest text-slate-400">Later</p>
           <h2 class="text-2xl font-bold text-white mt-1 mb-3">Breadth</h2>
           <ul class="space-y-2 text-sm text-slate-300">
-            <li class="flex gap-2"><span class="text-slate-500 shrink-0">·</span><span>bf16 accumulation on CPU and wgpu. Weights can be stored as BF16 and F16, linear and attention take <span class="font-mono">Bf16</span> operands, and an optional autocast region rounds to bf16; CPU and wgpu still accumulate in f32. Metal has opt-in true bf16 accumulation (<span class="font-mono">MetalBackend::with_bf16_accumulation</span>).</span></li>
-            <li class="flex gap-2"><span class="text-slate-500 shrink-0">·</span><span>ReLU backward on Metal, GELU and ReLU on wgpu, and ReLU². SiLU and sigmoid run forward and backward on CPU and Metal and have <span class="font-mono">Tape</span> ops. Erf-GELU and tanh-GELU run forward and backward on CPU and Metal, and ReLU runs forward on both but backward on CPU only (Metal's refuses); <span class="font-mono">Tape</span> has ops for all three. wgpu refuses them. ReLU² and a standalone tanh exist on no backend. Training v1 refuses grouped-query attention; nanolab's default is multi-head.</span></li>
-            <li class="flex gap-2"><span class="text-slate-500 shrink-0">·</span><span>A HIP backend. HIP is a copy probe and returns <span class="font-mono">NotCompiled</span> when the feature is off.</span></li>
-            <li class="flex gap-2"><span class="text-slate-500 shrink-0">·</span><span>A tokenizer check past the twenty reference strings against tiktoken.</span></li>
+            <li class="flex gap-2"><span class="text-slate-400 shrink-0">·</span><span>bf16 accumulation on CPU and wgpu. Weights can be stored as BF16 and F16, linear and attention take <span class="font-mono">Bf16</span> operands, and an optional autocast region rounds to bf16; CPU and wgpu still accumulate in f32. Metal has opt-in true bf16 accumulation (<span class="font-mono">MetalBackend::with_bf16_accumulation</span>).</span></li>
+            <li class="flex gap-2"><span class="text-slate-400 shrink-0">·</span><span>ReLU backward on Metal, GELU and ReLU on wgpu, and ReLU². SiLU and sigmoid run forward and backward on CPU and Metal and have <span class="font-mono">Tape</span> ops. Erf-GELU and tanh-GELU run forward and backward on CPU and Metal, and ReLU runs forward on both but backward on CPU only (Metal's refuses); <span class="font-mono">Tape</span> has ops for all three. wgpu refuses them. ReLU² and a standalone tanh exist on no backend. Training v1 refuses grouped-query attention; nanolab's default is multi-head.</span></li>
+            <li class="flex gap-2"><span class="text-slate-400 shrink-0">·</span><span>A HIP backend. HIP is a copy probe and returns <span class="font-mono">NotCompiled</span> when the feature is off.</span></li>
+            <li class="flex gap-2"><span class="text-slate-400 shrink-0">·</span><span>A tokenizer check past the twenty reference strings against tiktoken.</span></li>
           </ul>
         </li>
       </ol>
-      <p class="mt-12 text-xs text-slate-500 leading-relaxed">Distributed training is outside this plan. It has one user in the code this plan was ranked against, and a single device covers that user's other work. <a href="#doc-status" class="text-brand-300 hover:text-white underline underline-offset-2">Status and limits</a> is the snapshot of today. <a href="#doc-contributing" class="text-brand-300 hover:text-white underline underline-offset-2">Contributing</a> lists the six behaviours a change is not allowed to weaken.</p>
+      <p class="mt-12 text-xs text-slate-400 leading-relaxed">Distributed training is outside this plan. It has one user in the code this plan was ranked against, and a single device covers that user's other work. <a href="#doc-status" class="text-brand-300 hover:text-white underline underline-offset-2">Status and limits</a> is the snapshot of today. <a href="#doc-contributing" class="text-brand-300 hover:text-white underline underline-offset-2">Contributing</a> lists the six behaviours a change is not allowed to weaken.</p>
     </div>
   </section>
 
@@ -1118,7 +1118,7 @@
         <li><a href="#doc-status" class="glass-card rounded-2xl p-5 flex gap-4 items-start hover:border-brand-500/40 transition"><span class="font-mono text-brand-400 text-sm w-6 shrink-0">6.</span><span><span class="text-white font-semibold">Status</span><span class="block text-sm text-slate-400 mt-1">What is tested, what a Go program can do today, and what is not built or measured.</span></span></a></li>
         <li><a href="#doc-contributing" class="glass-card rounded-2xl p-5 flex gap-4 items-start hover:border-brand-500/40 transition"><span class="font-mono text-brand-400 text-sm w-6 shrink-0">7.</span><span><span class="text-white font-semibold">Contributing</span><span class="block text-sm text-slate-400 mt-1">The six frozen behaviours and the local CI script.</span></span></a></li>
       </ol>
-      <p class="text-xs text-slate-500 mt-8 leading-relaxed">Claims on these pages are checked against the source. Where a document and the code disagreed, the page follows the code. The plan for what comes after is the <a href="#roadmap" class="text-brand-300 hover:text-white underline underline-offset-2">roadmap</a>.</p>
+      <p class="text-xs text-slate-400 mt-8 leading-relaxed">Claims on these pages are checked against the source. Where a document and the code disagreed, the page follows the code. The plan for what comes after is the <a href="#roadmap" class="text-brand-300 hover:text-white underline underline-offset-2">roadmap</a>.</p>
 
 </div>
 <article id="doc-quickstart" class="doc-article">
@@ -1158,7 +1158,7 @@ cd go &amp;&amp; PKG_CONFIG_PATH="$PWD" go test -a -tags gusset_pkgconfig -count
                 <pre id="codeDisplay" class="font-mono text-xs text-slate-200 leading-relaxed whitespace-pre"></pre>
               </div>
               <div id="codeOutputWrap" class="mt-3 rounded-xl bg-black/60 border border-white/10 p-3">
-                <p class="text-[10px] font-mono uppercase tracking-wider text-slate-500 mb-1">Output, run on 2026-10-01</p>
+                <p class="text-[10px] font-mono uppercase tracking-wider text-slate-400 mb-1">Output, run on 2026-10-01</p>
                 <pre id="codeOutput" class="term text-emerald-300"></pre>
               </div>
             </div>
@@ -1180,11 +1180,11 @@ cd go &amp;&amp; PKG_CONFIG_PATH="$PWD" go test -a -tags gusset_pkgconfig -count
                 <h4 class="text-white font-semibold mb-2">Two numerics tiers</h4>
                 <div class="grid grid-cols-1 sm:grid-cols-2 gap-3 text-sm">
                   <div class="rounded-xl bg-black/50 border border-brand-500/30 p-4">
-                    <p class="font-mono text-brand-300 mb-1">Numerics::Exact <span class="text-slate-500">(opt-in)</span></p>
+                    <p class="font-mono text-brand-300 mb-1">Numerics::Exact <span class="text-slate-400">(opt-in)</span></p>
                     <p class="text-slate-300 text-xs leading-relaxed">Packed GEMM on a persistent thread pool. Threads split outputs, and every sum runs in ascending order without FMA, so results are bit-identical at any thread count. Select it with <span class="font-mono">.with_numerics(Numerics::Exact)</span>. The Go API has no selector except the CPU-only <span class="font-mono">LoadOptions.Numerics</span>.</p>
                   </div>
                   <div class="rounded-xl bg-black/50 border border-white/10 p-4">
-                    <p class="font-mono text-slate-200 mb-1">Numerics::Fast <span class="text-slate-500">(default)</span></p>
+                    <p class="font-mono text-slate-200 mb-1">Numerics::Fast <span class="text-slate-400">(default)</span></p>
                     <p class="text-slate-300 text-xs leading-relaxed">FMA is allowed and reductions may be reordered. On macOS, products of at least 2<sup>13</sup> multiply-adds go to Accelerate <span class="font-mono">cblas_sgemm</span>; smaller ones use the SIMD tile. wgpu is Fast. Metal defaults to Fast; on Metal, <span class="font-mono">.with_numerics(Numerics::Exact)</span> sends the GEMMs of the linear ops and <span class="font-mono">conv2d_forward</span> through tessl's fixed-order kernels, and nothing else: attention, norms, softmax and the other reductions stay on the fast kernels.</p>
                   </div>
                 </div>
@@ -1216,7 +1216,7 @@ cd go &amp;&amp; PKG_CONFIG_PATH="$PWD" go test -a -tags gusset_pkgconfig -count
               <div class="glass-card rounded-2xl p-5 overflow-x-auto">
                 <h4 class="text-white font-semibold mb-3">Errors: <span class="font-mono text-brand-300">OjasError</span></h4>
                 <table class="w-full text-left text-xs min-w-[520px]">
-                  <thead class="text-slate-500 font-mono uppercase text-[10px]">
+                  <thead class="text-slate-400 font-mono uppercase text-[10px]">
                     <tr><th class="py-2 pr-4">Variant</th><th class="py-2">Returned when</th></tr>
                   </thead>
                   <tbody class="divide-y divide-white/5 text-slate-300">
@@ -1323,7 +1323,7 @@ cd go &amp;&amp; PKG_CONFIG_PATH="$PWD" go test -a -tags gusset_pkgconfig -count
             <p class="text-sm text-slate-300 leading-relaxed mb-6">A model id names a nanolab GPT held on one device by the Rust engine. Go sends paths, token ids and options; weights never cross the boundary. The usual order is <span class="font-mono text-brand-300">SetModelRoot</span>, <span class="font-mono text-brand-300">LoadModel</span> (or <span class="font-mono text-brand-300">NewModel</span>), <span class="font-mono text-brand-300">OpenTrainer</span>, a loop of <span class="font-mono text-brand-300">TrainStep</span>, <span class="font-mono text-brand-300">SaveCheckpoint</span>, and <span class="font-mono text-brand-300">GenerateIDs</span>. Every path is relative to the model root. The worker pool defaults to 1; <span class="font-mono">SetPoolSize</span> changes it before the first call.</p>
             <div class="glass-card rounded-2xl p-5 overflow-x-auto mb-5">
               <table class="w-full text-left text-xs min-w-[640px]">
-                <thead class="text-slate-500 font-mono uppercase text-[10px]">
+                <thead class="text-slate-400 font-mono uppercase text-[10px]">
                   <tr><th class="py-2 pr-4">Function</th><th class="py-2">Behavior</th></tr>
                 </thead>
                 <tbody class="divide-y divide-white/5 text-slate-300 align-top">
@@ -1369,11 +1369,11 @@ cd go &amp;&amp; PKG_CONFIG_PATH="$PWD" go test -a -tags gusset_pkgconfig -count
             <h2 class="text-3xl sm:text-4xl font-extrabold tracking-tight text-white mb-2">Architecture &amp; crates</h2>
             <p class="text-sm text-slate-400 mb-6">Dependencies point down. Rust programs use the model and backend layers directly; Go and C hosts enter through the C-ABI engine. <span class="font-mono">ojas-model</span> sits on the tape, cpu, io, data, device and train crates; <span class="font-mono">ojas-infer</span> sits on <span class="font-mono">ojas-model</span>; <span class="font-mono">ojas-capi</span> depends on the model, inference, io, data, cpu, wgpu, metal and device crates. <span class="font-mono">ojas-qwen35</span> depends on core and io, plus tessl and <span class="font-mono">ojas-model</span> on macOS; <span class="font-mono">ojas-cluster</span> depends on core and simd, plus tessl on macOS behind its default <span class="font-mono">metal</span> feature.</p>
             <div class="space-y-2 mb-8 text-xs font-mono">
-              <div class="rounded-xl border border-white/10 bg-black/50 p-3 flex flex-wrap items-center gap-2"><span class="w-28 shrink-0 text-slate-500">hosts</span><span class="px-2 py-1 rounded bg-white/5 text-slate-200">Go services</span><span class="px-2 py-1 rounded bg-white/5 text-slate-200">Rust programs</span><span class="px-2 py-1 rounded bg-white/5 text-slate-200">C hosts</span></div>
-              <div class="rounded-xl border border-white/10 bg-black/50 p-3 flex flex-wrap items-center gap-2"><span class="w-28 shrink-0 text-slate-500">bridge</span><span class="px-2 py-1 rounded bg-brand-500/10 text-brand-300">go/</span><span class="px-2 py-1 rounded bg-brand-500/10 text-brand-300">ojas-gusset-engine</span><span class="px-2 py-1 rounded bg-brand-500/10 text-brand-300">ojas-capi</span></div>
-              <div class="rounded-xl border border-white/10 bg-black/50 p-3 flex flex-wrap items-center gap-2"><span class="w-28 shrink-0 text-slate-500">models</span><span class="px-2 py-1 rounded bg-white/5 text-slate-200">ojas-autograd</span><span class="px-2 py-1 rounded bg-white/5 text-slate-200">ojas-model</span><span class="px-2 py-1 rounded bg-white/5 text-slate-200">ojas-infer</span><span class="px-2 py-1 rounded bg-white/5 text-slate-200">ojas-train</span><span class="px-2 py-1 rounded bg-white/5 text-slate-200">ojas-qwen35</span><span class="px-2 py-1 rounded bg-white/5 text-slate-200">ojas-cluster</span></div>
-              <div class="rounded-xl border border-white/10 bg-black/50 p-3 flex flex-wrap items-center gap-2"><span class="w-28 shrink-0 text-slate-500">backends</span><span class="px-2 py-1 rounded bg-white/5 text-slate-200">ojas-cpu</span><span class="px-2 py-1 rounded bg-white/5 text-slate-200">ojas-simd</span><span class="px-2 py-1 rounded bg-white/5 text-slate-200">ojas-metal</span><span class="px-2 py-1 rounded bg-white/5 text-slate-200">ojas-wgpu</span><span class="px-2 py-1 rounded bg-white/5 text-slate-200">ojas-kernels</span><span class="px-2 py-1 rounded bg-white/5 text-slate-500">ojas-hip</span></div>
-              <div class="rounded-xl border border-white/10 bg-black/50 p-3 flex flex-wrap items-center gap-2"><span class="w-28 shrink-0 text-slate-500">substrate</span><span class="px-2 py-1 rounded bg-white/5 text-slate-200">ojas-core</span><span class="px-2 py-1 rounded bg-white/5 text-slate-200">ojas-device</span><span class="px-2 py-1 rounded bg-white/5 text-slate-200">ojas-io</span><span class="px-2 py-1 rounded bg-white/5 text-slate-200">ojas-data</span><span class="px-2 py-1 rounded bg-white/5 text-slate-200">ojas-oracle</span></div>
+              <div class="rounded-xl border border-white/10 bg-black/50 p-3 flex flex-wrap items-center gap-2"><span class="w-28 shrink-0 text-slate-400">hosts</span><span class="px-2 py-1 rounded bg-white/5 text-slate-200">Go services</span><span class="px-2 py-1 rounded bg-white/5 text-slate-200">Rust programs</span><span class="px-2 py-1 rounded bg-white/5 text-slate-200">C hosts</span></div>
+              <div class="rounded-xl border border-white/10 bg-black/50 p-3 flex flex-wrap items-center gap-2"><span class="w-28 shrink-0 text-slate-400">bridge</span><span class="px-2 py-1 rounded bg-brand-500/10 text-brand-300">go/</span><span class="px-2 py-1 rounded bg-brand-500/10 text-brand-300">ojas-gusset-engine</span><span class="px-2 py-1 rounded bg-brand-500/10 text-brand-300">ojas-capi</span></div>
+              <div class="rounded-xl border border-white/10 bg-black/50 p-3 flex flex-wrap items-center gap-2"><span class="w-28 shrink-0 text-slate-400">models</span><span class="px-2 py-1 rounded bg-white/5 text-slate-200">ojas-autograd</span><span class="px-2 py-1 rounded bg-white/5 text-slate-200">ojas-model</span><span class="px-2 py-1 rounded bg-white/5 text-slate-200">ojas-infer</span><span class="px-2 py-1 rounded bg-white/5 text-slate-200">ojas-train</span><span class="px-2 py-1 rounded bg-white/5 text-slate-200">ojas-qwen35</span><span class="px-2 py-1 rounded bg-white/5 text-slate-200">ojas-cluster</span></div>
+              <div class="rounded-xl border border-white/10 bg-black/50 p-3 flex flex-wrap items-center gap-2"><span class="w-28 shrink-0 text-slate-400">backends</span><span class="px-2 py-1 rounded bg-white/5 text-slate-200">ojas-cpu</span><span class="px-2 py-1 rounded bg-white/5 text-slate-200">ojas-simd</span><span class="px-2 py-1 rounded bg-white/5 text-slate-200">ojas-metal</span><span class="px-2 py-1 rounded bg-white/5 text-slate-200">ojas-wgpu</span><span class="px-2 py-1 rounded bg-white/5 text-slate-200">ojas-kernels</span><span class="px-2 py-1 rounded bg-white/5 text-slate-400">ojas-hip</span></div>
+              <div class="rounded-xl border border-white/10 bg-black/50 p-3 flex flex-wrap items-center gap-2"><span class="w-28 shrink-0 text-slate-400">substrate</span><span class="px-2 py-1 rounded bg-white/5 text-slate-200">ojas-core</span><span class="px-2 py-1 rounded bg-white/5 text-slate-200">ojas-device</span><span class="px-2 py-1 rounded bg-white/5 text-slate-200">ojas-io</span><span class="px-2 py-1 rounded bg-white/5 text-slate-200">ojas-data</span><span class="px-2 py-1 rounded bg-white/5 text-slate-200">ojas-oracle</span></div>
             </div>
             <p id="crates" class="text-xs text-slate-400 mb-4">Per-crate counts are from the run of <!--count:crates.date-->2026-12-05<!--/count-->: <!--count:crates.sum-->4330<!--/count--> Rust passed across these crates and <!--count:go.passed-->55<!--/count--> Go.</p>
             <div class="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
@@ -1401,7 +1401,7 @@ cd go &amp;&amp; PKG_CONFIG_PATH="$PWD" go test -a -tags gusset_pkgconfig -count
 <article id="doc-status" class="doc-article">
             <h2 class="text-3xl sm:text-4xl font-extrabold tracking-tight text-white mb-2">Status &amp; limits</h2>
             <p class="text-sm text-slate-400 mb-3">ojas today is a hardened kernel set with a framework layer on top: a nanolab GPT, a device trainer, adaptive resource planning, and a Go API that loads, trains, checkpoints and samples it. What it lacks is a recorded run at full size and timings taken on a quiet machine.</p>
-            <p class="text-xs text-slate-500 mb-6 leading-relaxed">The latest full workspace run, <!--count:ws.date-->2026-12-05<!--/count--> at <span class="font-mono"><!--count:ws.commit-->a9c807b<!--/count--></span>: <!--count:ws.passed-->4353<!--/count--> passed, <!--count:ws.failed-->0<!--/count--> failed, <!--count:ws.ignored-->99<!--/count--> ignored across <!--count:ws.suites-->447<!--/count--> suites, with Metal and wgpu on the real GPU. The per-crate counts above come from the older run of <!--count:crates.date-->2026-12-05<!--/count-->, and the Go suite passed <!--count:go.passed-->55<!--/count--> of <!--count:go.passed-->55<!--/count-->. docs/status.md has the records.</p>
+            <p class="text-xs text-slate-400 mb-6 leading-relaxed">The latest full workspace run, <!--count:ws.date-->2026-12-05<!--/count--> at <span class="font-mono"><!--count:ws.commit-->a9c807b<!--/count--></span>: <!--count:ws.passed-->4353<!--/count--> passed, <!--count:ws.failed-->0<!--/count--> failed, <!--count:ws.ignored-->99<!--/count--> ignored across <!--count:ws.suites-->447<!--/count--> suites, with Metal and wgpu on the real GPU. The per-crate counts above come from the older run of <!--count:crates.date-->2026-12-05<!--/count-->, and the Go suite passed <!--count:go.passed-->55<!--/count--> of <!--count:go.passed-->55<!--/count-->. docs/status.md has the records.</p>
             <div class="grid grid-cols-1 md:grid-cols-2 gap-4 mb-5">
               <div class="rounded-2xl border border-emerald-500/20 bg-emerald-500/5 p-5">
                 <h4 class="text-white font-semibold mb-3">Works and is tested</h4>
@@ -1458,7 +1458,7 @@ cd go &amp;&amp; PKG_CONFIG_PATH="$PWD" go test -a -tags gusset_pkgconfig -count
   </main>
   <footer class="border-t border-white/10 bg-black py-12 text-slate-400 text-xs">
     <nav class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 mb-10" aria-label="Related projects">
-      <h2 class="text-[11px] font-mono uppercase tracking-widest text-slate-500 mb-3">Related projects</h2>
+      <h2 class="text-[11px] font-mono uppercase tracking-widest text-slate-400 mb-3">Related projects</h2>
       <ul class="grid grid-cols-1 sm:grid-cols-3 gap-3">
         <li><a href="https://tessl.vbcr.dev/" class="block h-full p-4 rounded-xl border border-white/10 bg-white/[0.03] hover:bg-white/[0.06] transition"><span class="block font-mono font-bold text-white text-sm mb-1">tessl &nearr;</span><span class="text-slate-400">The Metal 4 kernels the ojas-metal backend is built on.</span></a></li>
         <li><a href="https://gusset.vbcr.dev/" class="block h-full p-4 rounded-xl border border-white/10 bg-white/[0.03] hover:bg-white/[0.06] transition"><span class="block font-mono font-bold text-white text-sm mb-1">Gusset &nearr;</span><span class="text-slate-400">The Go&ndash;Rust runtime contract behind the in-process Go API.</span></a></li>
@@ -1468,7 +1468,7 @@ cd go &amp;&amp; PKG_CONFIG_PATH="$PWD" go test -a -tags gusset_pkgconfig -count
     <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex flex-col sm:flex-row items-center justify-between gap-6">
       <div class="flex items-center gap-3">
         <img src="assets/ojas-tile-512.png" alt="The ojas logo: a dark red liquid-glass icosahedron with a glowing core" class="w-9 h-9" width="36" height="36">
-        <div><span class="font-mono font-bold text-white text-sm">ojas</span><span class="text-slate-500 ml-2">Dual licensed MIT OR Apache-2.0</span></div>
+        <div><span class="font-mono font-bold text-white text-sm">ojas</span><span class="text-slate-400 ml-2">Dual licensed MIT OR Apache-2.0</span></div>
       </div>
       <div class="flex flex-wrap items-center gap-6">
         <a href="https://github.com/bharathvbcr/ojas" class="hover:text-white transition">GitHub</a>
@@ -1478,7 +1478,7 @@ cd go &amp;&amp; PKG_CONFIG_PATH="$PWD" go test -a -tags gusset_pkgconfig -count
         <a href="https://bharath.vbcr.dev/" class="hover:text-white transition">Portfolio</a>
         <a href="https://bharath.vbcr.dev/apps" class="hover:text-white transition">All projects</a>
       </div>
-      <div class="text-slate-500 font-mono text-[11px]">Designed by <a href="https://bharath.vbcr.dev/" class="hover:text-white transition">Bharath Chandra Vaddaram</a></div>
+      <div class="text-slate-400 font-mono text-[11px]">Designed by <a href="https://bharath.vbcr.dev/" class="hover:text-white transition">Bharath Chandra Vaddaram</a></div>
     </div>
   </footer>
   <div id="cmdModal" class="fixed inset-0 z-[80] hidden" role="dialog" aria-modal="true" aria-labelledby="cmdLabel">
@@ -1861,7 +1861,7 @@ const MIB = 1048576;
           ${bar('ojas CPU', r.ojas, 'bg-gradient-to-r from-brand-600 to-brand-400', 'text-brand-300')}
           ${bar('PyTorch 2.13 CPU, 6 threads', r.torch, 'bg-slate-500', 'text-slate-400')}
         </div>
-        <p class="mt-5 pt-3 border-t border-white/10 text-[11px] font-mono text-slate-500">${b === BENCH.tiny ? 'Loss within 2.38e-7 of the frozen torch value.' : 'No frozen torch tensors at this shape; loss checked finite.'}</p>`;
+        <p class="mt-5 pt-3 border-t border-white/10 text-[11px] font-mono text-slate-400">${b === BENCH.tiny ? 'Loss within 2.38e-7 of the frozen torch value.' : 'No frozen torch tensors at this shape; loss checked finite.'}</p>`;
     }
     function renderBench(run) {
       $('benchTiny').innerHTML = benchCard(BENCH.tiny, run);

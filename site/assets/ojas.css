@@ -112,7 +112,7 @@
     }
     .ok { color: #34d399; }
     .err { color: #fb7185; }
-    .dim { color: #64748b; }
+    .dim { color: #94a3b8; }
 
     .view-cell {
       transition: background-color 0.12s ease-out, border-color 0.12s ease-out;
