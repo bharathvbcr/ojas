@@ -27,7 +27,7 @@
 | 15 SET_MEMORY_CEILING | `bytes: u64` | empty |
 | 16 SYSTEM_PROFILE | empty, `budget: u64`, or `budget: u64, flags: u32` | versioned host profile and resource plan record |
 
-Placement: device 0 CPU, 1 CPU parallel (`threads` 1..=256), 2 Metal, 3 wgpu, 4 CPU auto (`auto_threads` from the plan's thread ceiling), 5 CUDA is refused at decode (`load::CUDA_REFUSED`); `budget` bytes (default 1 GiB, per session); `numerics` 1 Exact or 2 Fast (CPU only).
+Placement: device 0 CPU, 1 CPU parallel (`threads` 1..=256), 2 Metal, 3 wgpu, 4 CPU auto (`auto_threads` from the plan's thread ceiling), 5 CUDA routes to a registered external device provider (`register_external_device`) or is refused at decode (`load::CUDA_REFUSED`) when none is registered; `budget` bytes (default 1 GiB, per session); `numerics` 1 Exact or 2 Fast (CPU only).
 
 Memory ceiling: every session's budget is a child of one process-wide root `Budget` (`src/session.rs`), initialized to 1 GiB (`DEFAULT_MEMORY_CEILING_BYTES`) or the machine's `hard_memory_limit` (physical RAM or tighter cgroup limit) if smaller. All sessions together never account more than the ceiling; a charge past it is `ojas:E_CAPACITY:`. A session `budget` above the ceiling can never be met and is refused at load with `ojas:E_CAPACITY:`. SET_MEMORY_CEILING (`set_memory_ceiling`) is the only way to change it. It refuses 0, refuses `bytes` exceeding `hard_memory_limit` (`ojas:E_CAPACITY:`), and refuses while any model holds the ceiling (in the table, being built, or freed while a call is still inside it): a `Budget`'s cap is fixed, so a new root under live sessions would split the accounting. Device readbacks are audited per session budget tree via `Budget::device_readbacks()` rather than a process-wide counter.
 

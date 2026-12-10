@@ -38,9 +38,9 @@ pub const DEVICE_WGPU: u32 = 3;
 /// opt-in adaptivity. `threads` is not read. Memory budgets are unchanged:
 /// they stay the caller's, under the process ceiling.
 pub const DEVICE_CPU_AUTO: u32 = 4;
-/// CUDA: reserved and refused ([`CUDA_REFUSED`]) at decode, before a file is
-/// read or a device opened, for load, new and resume alike. CUDA is a separate
-/// extension outside this repository, and this crate does not link it.
+/// CUDA: routed to the registered external provider when linked against an
+/// external CUDA archive, or refused ([`CUDA_REFUSED`]) at decode before a
+/// file is read or a device opened when no provider is registered.
 pub const DEVICE_CUDA: u32 = 5;
 
 /// The error for [`DEVICE_CUDA`].
@@ -283,7 +283,13 @@ pub(crate) fn placement(f: &Fields<'_>) -> Result<Placement, String> {
         }
         DEVICE_METAL => DeviceKind::Metal,
         DEVICE_WGPU => DeviceKind::Wgpu,
-        DEVICE_CUDA => return Err(CUDA_REFUSED.to_string()),
+        DEVICE_CUDA => {
+            if crate::external::is_external_device_registered(DEVICE_CUDA) {
+                DeviceKind::External(DEVICE_CUDA)
+            } else {
+                return Err(CUDA_REFUSED.to_string());
+            }
+        }
         DEVICE_CPU_AUTO => {
             // A CPU session: no device probe, the host profile is its memory.
             let profile = ojas_device::probe_system();
@@ -296,7 +302,13 @@ pub(crate) fn placement(f: &Fields<'_>) -> Result<Placement, String> {
                 threads: auto_threads(plan.thread_ceiling)?,
             }
         }
-        other => return Err(format!("load: unknown device {other}")),
+        other => {
+            if crate::external::is_external_device_registered(other) {
+                DeviceKind::External(other)
+            } else {
+                return Err(format!("load: unknown device {other}"));
+            }
+        }
     };
     let budget_bytes = f.u64(tag::BUDGET).unwrap_or(DEFAULT_BUDGET_BYTES);
     if budget_bytes == 0 {
@@ -309,7 +321,7 @@ pub(crate) fn placement(f: &Fields<'_>) -> Result<Placement, String> {
         Some(other) => return Err(format!("load: unknown numerics {other}")),
     };
     if numerics.is_some() && !matches!(device, DeviceKind::Cpu { .. }) {
-        return Err("load: numerics is fixed by the Metal and wgpu backends".to_string());
+        return Err("load: numerics is fixed by non-CPU backends".to_string());
     }
     Ok(Placement {
         device,

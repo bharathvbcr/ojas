@@ -172,6 +172,9 @@ pub enum DeviceKind {
     /// The session's own `WgpuBackend`, opened at load. Its non-finite fault
     /// word is per backend, so one session never reports another's fault.
     Wgpu,
+    /// A backend supplied by a registered external device provider (for
+    /// example [`crate::DEVICE_CUDA`]).
+    External(u32),
 }
 
 #[derive(Clone)]

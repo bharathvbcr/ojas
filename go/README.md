@@ -153,12 +153,12 @@ flowchart TD
     DeviceEnum -->|DeviceCPUAuto| D4["DeviceCPUAuto\nAutomatic thread count from system thread ceiling"]
     DeviceEnum -->|DeviceMetal| D2["DeviceMetal\nApple Silicon Metal 4 (tessl + MSL)"]
     DeviceEnum -->|DeviceWgpu| D3["DeviceWgpu\nPortable WebGPU / WGSL (Metal on macOS, Vulkan elsewhere; DX12 is never requested)"]
-    DeviceEnum -->|DeviceCUDA| D5["DeviceCUDA\nReserved: refused"]
+    DeviceEnum -->|DeviceCUDA| D5["DeviceCUDA\nNVIDIA CUDA (requires optional private CUDA archive; CUDA_REFUSED otherwise)"]
 ```
 
 > [!IMPORTANT]
-> * **Zero Silent Fallback:** Selecting `DeviceMetal` or `DeviceWgpu` on a system where that hardware or driver is absent **returns an error immediately**. The client never silently degrades to CPU execution.
-> * **CUDA is refused:** `DeviceCUDA` (5) returns an error naming CUDA and creates no model.
+> * **Zero Silent Fallback:** Selecting `DeviceMetal`, `DeviceWgpu`, or `DeviceCUDA` on a system where that hardware or driver is absent **returns an error immediately**. The client never silently degrades to CPU execution.
+> * **CUDA requires the optional private archive:** `DeviceCUDA` (5) uses the CUDA provider registered by the optional private `ojas-cuda-gusset-engine` archive when linked via `PKG_CONFIG_PATH`. Public `ojas` builds link no CUDA provider and return `CUDA_REFUSED` immediately at decode time without creating a model.
 > * **Thread Constraints:** `DeviceCPUParallel` needs $1 \le \text{Threads} \le 256$ (`MaxCPUThreads`). 0 or more than 256 is an error.
 > * **Auto Thread Sizing:** `DeviceCPUAuto` sizes the CPU pool from this machine's thread ceiling (`SystemProfile`'s `ThreadCeiling`, clamped to `MaxCPUThreads`), factoring in usable CPUs and cgroup CPU quotas. An unreadable CPU count is refused, not guessed.
 > * **Numerics:** `NumericsExact` makes a CPU model bitwise reproducible; Metal and wgpu refuse a Numerics setting.

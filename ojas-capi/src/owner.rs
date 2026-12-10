@@ -52,6 +52,26 @@ pub fn open_wgpu(
     )
 }
 
+/// Open a registered external backend charging `budget` on a worker thread,
+/// polling `check` so a cancelled load returns without waiting for device
+/// initialization.
+pub fn open_external(
+    provider: std::sync::Arc<dyn crate::external::ExternalDeviceProvider>,
+    budget: Budget,
+    check: impl FnMut() -> Result<(), String>,
+) -> Result<Box<dyn crate::external::ExternalBackend>, String> {
+    let label = provider.label();
+    open_on_thread(
+        label,
+        move || {
+            provider
+                .open(budget)
+                .map_err(|err| crate::device_error(label, &err))
+        },
+        check,
+    )
+}
+
 fn open_on_thread<T: Send + 'static>(
     device: &'static str,
     open: impl FnOnce() -> Result<T, String> + Send + 'static,
