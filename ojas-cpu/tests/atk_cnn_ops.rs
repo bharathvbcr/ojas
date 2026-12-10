@@ -351,10 +351,10 @@ fn a_reduction_over_an_infinity_or_an_overflowing_sum_is_non_finite() {
     }
     let both = t(&[f32::INFINITY, f32::NEG_INFINITY], &[2]);
     nonfinite_op(b.reduce_sum(&both, 0), "reduce_sum");
-    // MAX + MAX overflows f32 as a sum; the mean of the same values is MAX.
+    // MAX + MAX overflows f32 in both sum and mean under strict f32 accumulation.
     let big = t(&[f32::MAX, f32::MAX], &[2]);
     nonfinite_op(b.reduce_sum(&big, 0), "reduce_sum");
-    assert_eq!(v(&b.reduce_mean(&big, 0).unwrap()), [f32::MAX]);
+    nonfinite_op(b.reduce_mean(&big, 0), "reduce_mean");
 }
 
 #[test]

@@ -406,10 +406,16 @@ fn challenge_3_seq_mean_hdr_cancellation_and_zero_active_len() {
         );
     }
 
-    // Verify Seq 1 HDR cancellation resistance
+    // Verify Seq 1 under strict ascending-index f32 accumulation:
+    // (1e8_f32 + 42.0_f32 + (-1e8_f32)) / 3.0_f32 = 40.0 / 3.0 = 13.333333.
+    let expected_seq1 = ((1e8f32 + 42.0f32) + (-1e8f32)) / 3.0f32;
     for c in 0..d {
         let val = out[1 * d + c];
-        assert_eq!(val, 14.0, "Seq 1 HDR cancellation: got {val}, want 14.0");
+        assert_eq!(
+            val.to_bits(),
+            expected_seq1.to_bits(),
+            "Seq 1 strict f32 mean: got {val}, want {expected_seq1}"
+        );
     }
 
     // Verify Seq 2 zero length produces exact +0.0
@@ -496,7 +502,8 @@ fn challenge_4_l2_normalization_and_matryoshka_prefix() {
         let y = cpu.l2_normalize_forward(&x, eps).unwrap();
         let y_v = y.to_f32_vec().unwrap();
 
-        // Rows 0, 1, 2 must satisfy unit sphere invariant ||y||_2 = 1.0 +- 1e-6
+        // Rows 0, 1, 2 must satisfy unit sphere invariant ||y||_2 = 1.0 +- 1e-5
+        // under strict ascending-index f32 accumulation.
         for r in 0..3 {
             let row = &y_v[r * d..(r + 1) * d];
             let norm: f64 = row
@@ -505,7 +512,7 @@ fn challenge_4_l2_normalization_and_matryoshka_prefix() {
                 .sum::<f64>()
                 .sqrt();
             assert!(
-                (norm - 1.0).abs() <= 1e-6,
+                (norm - 1.0).abs() <= 1e-5,
                 "Unit sphere invariant failed for d={d}, row={r}: got {norm}"
             );
         }

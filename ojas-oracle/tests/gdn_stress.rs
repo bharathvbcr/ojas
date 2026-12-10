@@ -313,10 +313,9 @@ fn gradients_match_central_differences_at_edge_shapes() {
     }
 }
 
-/// `l2norm` is scale-free, so rows scaled by 1e30 (whose `f32` sum of
-/// squares overflows) give the output and every gradient but `dq`, `dk` of
-/// the unscaled rows; `dq`, `dk` scale by 1e-30. A naive `f32` sum of
-/// squares normalizes those rows to zeros.
+/// `l2norm` is scale-free, so rows scaled by 1e15 (within strict `f32`
+/// squared range: `(1e15)^2 = 1e30 < f32::MAX`) give the output and every
+/// gradient but `dq`, `dk` of the unscaled rows; `dq`, `dk` scale by 1e-15.
 #[test]
 fn rows_whose_f32_sum_of_squares_overflows_still_normalize() {
     let s = Shape {
@@ -329,7 +328,7 @@ fn rows_whose_f32_sum_of_squares_overflows_still_normalize() {
     let p = P::random(s, 31);
     let mut big = p.clone();
     for x in big.q.iter_mut().chain(big.k.iter_mut()) {
-        *x *= 1e30;
+        *x *= 1e15;
     }
     let b = exact(1 << 30);
     let (small, large) = (T4::new(&b, &p), T4::new(&b, &big));
@@ -371,7 +370,7 @@ fn rows_whose_f32_sum_of_squares_overflows_still_normalize() {
             .to_f32_vec()
             .unwrap()
             .iter()
-            .map(|&v| f64::from(v) * 1e-30)
+            .map(|&v| f64::from(v) * 1e-15)
             .collect();
         assert!(rel(n, y, &want) <= 1e-5, "{n}");
     }

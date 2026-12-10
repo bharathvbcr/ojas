@@ -132,11 +132,11 @@ fn fast_first_moment_equals_the_independent_f32_oracle_bits() {
 }
 
 #[test]
-fn exact_first_moment_equals_the_independent_f64_oracle_bits() {
-    for (beta1, g, m, _, exact) in ROWS {
+fn exact_first_moment_equals_the_independent_f32_oracle_bits() {
+    for (beta1, g, m, fast, _) in ROWS {
         assert_eq!(
             moment(Numerics::Exact, beta1, g, m),
-            exact,
+            fast,
             "beta1 {beta1} g {g:#010x} m {m:#010x}"
         );
     }

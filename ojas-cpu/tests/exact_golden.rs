@@ -270,9 +270,9 @@ const GOLDEN: &[(&str, u64)] = &[
     ("rope_bwd", 0x19893dad351dc381),
     ("ce_loss", 0x594e1e25e50639b4),
     ("ce_grad", 0x27da765c8a034a70),
-    ("adamw_p", 0x44272ffc704755ad),
-    ("adamw_m1", 0x23408c00ef235be5),
-    ("adamw_m2", 0x14473793444e7cb3),
+    ("adamw_p", 0x8e9b8f7b9c58be7f),
+    ("adamw_m1", 0x340e72ce0acdbcec),
+    ("adamw_m2", 0x77e00e2d9931217c),
 ];
 
 #[test]

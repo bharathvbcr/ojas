@@ -126,25 +126,23 @@ impl Geom {
     }
 }
 
-/// `1 / sqrt(|row|^2 + eps)` in `f64`. The sum of squares ascends from
-/// `0.0` with a separate multiply and add (no fused multiply-add), so the
-/// scale the forward uses and the scale the backward stores cannot drift.
-fn row_l2_scale(row: &[f32]) -> f64 {
-    let mut ss = 0.0f64;
+/// `1 / sqrt(|row|^2 + eps)` in ascending-index `f32` (no FMA) to match the
+/// `Numerics::Exact` contract across CPU, CUDA, HIP, Metal, and WGSL.
+fn row_l2_scale(row: &[f32]) -> f32 {
+    let mut ss = 0.0f32;
     for &v in row {
-        let v = f64::from(v);
         ss += v * v;
     }
-    1.0 / (ss + f64::from(GDN_L2NORM_EPS)).sqrt()
+    1.0f32 / (ss + GDN_L2NORM_EPS).sqrt()
 }
 
 /// Normalized rows, and, when `scales` is `Some`, each row's scale. The
 /// forward passes `None` and does not allocate the scale vector.
-fn l2norm_apply(x: &[f32], d: usize, mut scales: Option<&mut Vec<f64>>) -> Vec<f32> {
+fn l2norm_apply(x: &[f32], d: usize, mut scales: Option<&mut Vec<f32>>) -> Vec<f32> {
     let mut out = Vec::with_capacity(x.len());
     for row in x.chunks_exact(d) {
         let r = row_l2_scale(row);
-        out.extend(row.iter().map(|&v| (f64::from(v) * r) as f32));
+        out.extend(row.iter().map(|&v| v * r));
         if let Some(rs) = scales.as_mut() {
             rs.push(r);
         }
@@ -153,10 +151,8 @@ fn l2norm_apply(x: &[f32], d: usize, mut scales: Option<&mut Vec<f64>>) -> Vec<f
 }
 
 /// Each `d`-wide row through `l2norm`: the normalized rows, and each
-/// row's scale. The backward keeps both. The sum of squares, the scale
-/// and the product are `f64`, so no finite row overflows or loses its
-/// scale to an `f32` subnormal.
-fn l2norm_rows(x: &[f32], d: usize) -> (Vec<f32>, Vec<f64>) {
+/// row's scale in `f32`.
+fn l2norm_rows(x: &[f32], d: usize) -> (Vec<f32>, Vec<f32>) {
     let mut rs = Vec::with_capacity(x.len() / d.max(1));
     let out = l2norm_apply(x, d, Some(&mut rs));
     (out, rs)
@@ -477,8 +473,8 @@ pub(crate) fn backward(
                     yk += kr[i] * dkh[i];
                 }
                 for i in 0..dk {
-                    out.dq[ti * dk + i] = (rqv * f64::from(dqh[i] * g.scale - qr[i] * yq)) as f32;
-                    out.dk[ti * dk + i] = (rkv * f64::from(dkh[i] - kr[i] * yk)) as f32;
+                    out.dq[ti * dk + i] = rqv * (dqh[i] * g.scale - qr[i] * yq);
+                    out.dk[ti * dk + i] = rkv * (dkh[i] - kr[i] * yk);
                 }
             }
         }

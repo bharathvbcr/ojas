@@ -50,38 +50,38 @@ use crate::attn::softmax_row;
 use crate::pool::{scoped, Exec, ROW_MIN_ELEMS};
 use crate::validate::{fill_rows, nonfinite, product, room_for, shape};
 
-/// `1 / sqrt(sum_sq / dim + eps)`, refusing a result that is not finite.
-fn layer_rstd(op: &'static str, sum_sq_dev: f64, dim: usize, eps: f32) -> Result<f64, OjasError> {
-    let denom = sum_sq_dev / dim as f64 + f64::from(eps);
+/// `1 / sqrt(sum_sq / dim + eps)` in `f32`, refusing a result that is not finite.
+fn layer_rstd(op: &'static str, sum_sq_dev: f32, dim: usize, eps: f32) -> Result<f32, OjasError> {
+    let denom = sum_sq_dev / dim as f32 + eps;
     if !(denom.is_finite() && denom > 0.0) {
         return Err(nonfinite(op));
     }
-    let rstd = 1.0 / denom.sqrt();
+    let rstd = 1.0f32 / denom.sqrt();
     if !rstd.is_finite() {
         return Err(nonfinite(op));
     }
     Ok(rstd)
 }
 
-/// The `f64` mean and reciprocal deviation `1 / sqrt(var + eps)` of one row:
-/// two ascending passes, the deviation taken from the `f64` mean. The forward
-/// and the backward of LayerNorm and GroupNorm all take their statistics
-/// here, so the backward sees exactly the `rstd` the forward used.
-fn row_stats(op: &'static str, row: &[f32], eps: f32) -> Result<(f64, f64), OjasError> {
-    let mut sum = 0.0f64;
+/// The `f32` mean and reciprocal deviation `1 / sqrt(var + eps)` of one row:
+/// two ascending passes without FMA. The forward and the backward of LayerNorm
+/// and GroupNorm all take their statistics here, so the backward sees exactly
+/// the `rstd` the forward used.
+fn row_stats(op: &'static str, row: &[f32], eps: f32) -> Result<(f32, f32), OjasError> {
+    let mut sum = 0.0f32;
     for &v in row {
-        sum += f64::from(v);
+        sum += v;
     }
-    let mean = sum / row.len() as f64;
-    let mut dev = 0.0f64;
+    let mean = sum / row.len() as f32;
+    let mut dev = 0.0f32;
     for &v in row {
-        let d = f64::from(v) - mean;
+        let d = v - mean;
         dev += d * d;
     }
     Ok((mean, layer_rstd(op, dev, row.len(), eps)?))
 }
 
-/// The `f64` mean and reciprocal deviation of each of an image's `spatial`
+/// The `f32` mean and reciprocal deviation of each of an image's `spatial`
 /// positions over its `channels` planes (`img` is `[channels, spatial]`),
 /// into `mean` and `rstd`. The walk visits the channels in order, each
 /// contiguous over `spatial`, so a position's sums ascend over its channels
@@ -92,22 +92,22 @@ fn channel_stats(
     channels: usize,
     spatial: usize,
     eps: f32,
-    mean: &mut [f64],
-    rstd: &mut [f64],
+    mean: &mut [f32],
+    rstd: &mut [f32],
 ) -> Result<(), OjasError> {
     mean.fill(0.0);
     for plane in img.chunks_exact(spatial) {
         for (m, &v) in mean.iter_mut().zip(plane) {
-            *m += f64::from(v);
+            *m += v;
         }
     }
     for m in mean.iter_mut() {
-        *m /= channels as f64;
+        *m /= channels as f32;
     }
     rstd.fill(0.0);
     for plane in img.chunks_exact(spatial) {
         for ((r, &v), &m) in rstd.iter_mut().zip(plane).zip(mean.iter()) {
-            let d = f64::from(v) - m;
+            let d = v - m;
             *r += d * d;
         }
     }
@@ -120,8 +120,8 @@ fn channel_stats(
 /// One normalized, scaled and shifted element: the shared arithmetic of
 /// [`layer_norm_forward`] and [`channel_layer_norm_forward`], so the two agree
 /// bit for bit.
-fn normalized(v: f32, mean: f64, rstd: f64, weight: f32, bias: f32) -> f32 {
-    (((f64::from(v) - mean) * rstd) as f32) * weight + bias
+fn normalized(v: f32, mean: f32, rstd: f32, weight: f32, bias: f32) -> f32 {
+    ((v - mean) * rstd) * weight + bias
 }
 
 /// `dims` comes from [`ojas_core::layer_norm_forward_dims`], which also
@@ -187,14 +187,14 @@ pub(crate) fn channel_layer_norm_forward(
             "channel_layer_norm data length does not match shape",
         ));
     }
-    // Per task: the mean and reciprocal deviation of each position, in `f64`,
+    // Per task: the mean and reciprocal deviation of each position, in `f32`,
     // held beside the output (at most two tasks a thread, as [`fill_rows`]
-    // cuts). Charged in `f32` elements, two apiece.
+    // cuts).
     let tasks = exec.pool.threads().saturating_mul(2).max(1);
-    let _hold = room_for(op, budget, spatial.saturating_mul(4).saturating_mul(tasks))?;
+    let _hold = room_for(op, budget, spatial.saturating_mul(2).saturating_mul(tasks))?;
     fill_rows(op, budget, exec, out_shape, batch, width, |range, y| {
-        let mut mean = vec![0.0f64; spatial];
-        let mut rstd = vec![0.0f64; spatial];
+        let mut mean = vec![0.0f32; spatial];
+        let mut rstd = vec![0.0f32; spatial];
         for (dst, img) in y
             .chunks_exact_mut(width)
             .zip(x[range.start * width..range.end * width].chunks_exact(width))
@@ -487,10 +487,10 @@ pub(crate) fn layer_norm_backward(
             "layer_norm backward data length does not match shape",
         ));
     }
-    // A `(mean, rstd)` pair of `f64` per row, held in the tasks' parts and
-    // again joined for the column pass (four `f32` elements each time), and
-    // the column pass's two `f64` accumulators per column.
-    let held = product(op, &[rows, 8])?.saturating_add(dim.saturating_mul(4));
+    // A `(mean, rstd)` pair of `f32` per row, held in the tasks' parts and
+    // again joined for the column pass, and the column pass's two `f32`
+    // accumulators per column.
+    let held = product(op, &[rows, 4])?.saturating_add(dim.saturating_mul(2));
     let _hold = room_for(op, budget, held)?;
     let parts = scoped::chunks_into(
         exec,
@@ -508,17 +508,17 @@ pub(crate) fn layer_norm_backward(
                 .zip(gy.chunks_exact(dim));
             for ((dst, row), g_row) in rows {
                 let (mean, rstd) = row_stats(op, row, eps)?;
-                let (mut sum_g, mut sum_gx) = (0.0f64, 0.0f64);
+                let (mut sum_g, mut sum_gx) = (0.0f32, 0.0f32);
                 for ((&v, &g), &w) in row.iter().zip(g_row).zip(weight) {
-                    let dxhat = f64::from(g) * f64::from(w);
+                    let dxhat = g * w;
                     sum_g += dxhat;
-                    sum_gx += dxhat * ((f64::from(v) - mean) * rstd);
+                    sum_gx += dxhat * ((v - mean) * rstd);
                 }
-                let (mean_g, mean_gx) = (sum_g / dim as f64, sum_gx / dim as f64);
+                let (mean_g, mean_gx) = (sum_g / dim as f32, sum_gx / dim as f32);
                 for (((out, &v), &g), &w) in dst.iter_mut().zip(row).zip(g_row).zip(weight) {
-                    let xhat = (f64::from(v) - mean) * rstd;
-                    let dxhat = f64::from(g) * f64::from(w);
-                    *out = (rstd * (dxhat - mean_g - xhat * mean_gx)) as f32;
+                    let xhat = (v - mean) * rstd;
+                    let dxhat = g * w;
+                    *out = rstd * (dxhat - mean_g - xhat * mean_gx);
                 }
                 stats.push((mean, rstd));
             }
@@ -534,25 +534,20 @@ pub(crate) fn layer_norm_backward(
         [1, 1],
         min_cols,
         |cols, [grad_w, grad_b]| {
-            let mut sum_gx = vec![0.0f64; cols.len()];
-            let mut sum_g = vec![0.0f64; cols.len()];
+            let mut sum_gx = vec![0.0f32; cols.len()];
+            let mut sum_g = vec![0.0f32; cols.len()];
             for (row, &(mean, rstd)) in stats.iter().enumerate() {
                 let at = row * dim;
                 let src = &x[at + cols.start..at + cols.end];
                 let gy = &grad_y[at + cols.start..at + cols.end];
                 let acc = sum_gx.iter_mut().zip(sum_g.iter_mut());
                 for (((a_gx, a_g), &v), &g) in acc.zip(src).zip(gy) {
-                    let g = f64::from(g);
-                    *a_gx += g * ((f64::from(v) - mean) * rstd);
+                    *a_gx += g * ((v - mean) * rstd);
                     *a_g += g;
                 }
             }
-            for (out, sum) in grad_w.iter_mut().zip(&sum_gx) {
-                *out = *sum as f32;
-            }
-            for (out, sum) in grad_b.iter_mut().zip(&sum_g) {
-                *out = *sum as f32;
-            }
+            grad_w.copy_from_slice(&sum_gx);
+            grad_b.copy_from_slice(&sum_g);
             Ok(())
         },
     )?;
@@ -596,13 +591,13 @@ pub(crate) fn channel_layer_norm_backward(
         ));
     }
     let positions = product(op, &[batch, spatial])?;
-    // The `(mean, rstd)` of every position, in the tasks' parts and joined
-    // (four `f32` elements a position each time), and per task the four
-    // `f64` rows `mean`, `rstd` and the two sums, `spatial` long.
+    // The `(mean, rstd)` of every position, in the tasks' parts and joined,
+    // and per task the four `f32` rows `mean`, `rstd` and the two sums,
+    // `spatial` long.
     let tasks = exec.pool.threads().saturating_mul(2).max(1);
     let held = positions
-        .saturating_mul(8)
-        .saturating_add(spatial.saturating_mul(8).saturating_mul(tasks));
+        .saturating_mul(4)
+        .saturating_add(spatial.saturating_mul(4).saturating_mul(tasks));
     let _hold = room_for(op, budget, held)?;
     let parts = scoped::chunks_into(
         exec,
@@ -611,10 +606,10 @@ pub(crate) fn channel_layer_norm_backward(
         width,
         scoped::min_rows(width),
         |range, grad_x| {
-            let mut mean = vec![0.0f64; spatial];
-            let mut rstd = vec![0.0f64; spatial];
-            let mut sum_g = vec![0.0f64; spatial];
-            let mut sum_gx = vec![0.0f64; spatial];
+            let mut mean = vec![0.0f32; spatial];
+            let mut rstd = vec![0.0f32; spatial];
+            let mut sum_g = vec![0.0f32; spatial];
+            let mut sum_gx = vec![0.0f32; spatial];
             let mut stats = Vec::with_capacity(range.len().saturating_mul(spatial));
             let images = grad_x.chunks_exact_mut(width).zip(range);
             for (dst, image) in images {
@@ -625,30 +620,28 @@ pub(crate) fn channel_layer_norm_backward(
                 sum_gx.fill(0.0);
                 let planes = img.chunks_exact(spatial).zip(g_img.chunks_exact(spatial));
                 for ((plane, g_plane), &w) in planes.zip(weight) {
-                    let w = f64::from(w);
                     let acc = sum_g.iter_mut().zip(sum_gx.iter_mut());
                     let stat = mean.iter().zip(&rstd);
                     for ((((a_g, a_gx), &v), &g), (&m, &r)) in acc.zip(plane).zip(g_plane).zip(stat)
                     {
-                        let dxhat = f64::from(g) * w;
+                        let dxhat = g * w;
                         *a_g += dxhat;
-                        *a_gx += dxhat * ((f64::from(v) - m) * r);
+                        *a_gx += dxhat * ((v - m) * r);
                     }
                 }
-                let channels_f = channels as f64;
+                let channels_f = channels as f32;
                 let planes = dst
                     .chunks_exact_mut(spatial)
                     .zip(img.chunks_exact(spatial))
                     .zip(g_img.chunks_exact(spatial));
                 for (((out_plane, plane), g_plane), &w) in planes.zip(weight) {
-                    let w = f64::from(w);
                     for (s, ((out, &v), &g)) in
                         out_plane.iter_mut().zip(plane).zip(g_plane).enumerate()
                     {
-                        let xhat = (f64::from(v) - mean[s]) * rstd[s];
-                        let dxhat = f64::from(g) * w;
+                        let xhat = (v - mean[s]) * rstd[s];
+                        let dxhat = g * w;
                         let (mean_g, mean_gx) = (sum_g[s] / channels_f, sum_gx[s] / channels_f);
-                        *out = (rstd[s] * (dxhat - mean_g - xhat * mean_gx)) as f32;
+                        *out = rstd[s] * (dxhat - mean_g - xhat * mean_gx);
                     }
                 }
                 stats.extend(mean.iter().copied().zip(rstd.iter().copied()));
@@ -666,20 +659,19 @@ pub(crate) fn channel_layer_norm_backward(
         min_cols,
         |cols, [grad_w, grad_b]| {
             for (local, c) in cols.enumerate() {
-                let (mut sum_gx, mut sum_g) = (0.0f64, 0.0f64);
+                let (mut sum_gx, mut sum_g) = (0.0f32, 0.0f32);
                 for b in 0..batch {
                     let at = (b * channels + c) * spatial;
                     let src = &x[at..at + spatial];
                     let gy = &grad_y[at..at + spatial];
                     let stat = &stats[b * spatial..(b + 1) * spatial];
                     for ((&v, &g), &(m, r)) in src.iter().zip(gy).zip(stat) {
-                        let g = f64::from(g);
-                        sum_gx += g * ((f64::from(v) - m) * r);
+                        sum_gx += g * ((v - m) * r);
                         sum_g += g;
                     }
                 }
-                grad_w[local] = sum_gx as f32;
-                grad_b[local] = sum_g as f32;
+                grad_w[local] = sum_gx;
+                grad_b[local] = sum_g;
             }
             Ok(())
         },
@@ -735,9 +727,9 @@ pub(crate) fn group_norm_backward(
             "group_norm backward data length does not match shape",
         ));
     }
-    // A `(mean, rstd)` pair of `f64` per row, held in the tasks' parts and
-    // again joined for the column pass (four `f32` elements each time).
-    let _hold = room_for(op, budget, product(op, &[rows, 8])?)?;
+    // A `(mean, rstd)` pair of `f32` per row, held in the tasks' parts and
+    // again joined for the column pass.
+    let _hold = room_for(op, budget, product(op, &[rows, 4])?)?;
     let parts = scoped::chunks_into(
         exec,
         grad_x,
@@ -756,27 +748,25 @@ pub(crate) fn group_norm_backward(
                 let (mean, rstd) = row_stats(op, grp, eps)?;
                 let first = (row % groups) * per_group;
                 let w = &weight[first..first + per_group];
-                let (mut sum_g, mut sum_gx) = (0.0f64, 0.0f64);
+                let (mut sum_g, mut sum_gx) = (0.0f32, 0.0f32);
                 let planes = grp.chunks_exact(spatial).zip(g_grp.chunks_exact(spatial));
                 for ((plane, g_plane), &wc) in planes.zip(w) {
-                    let wc = f64::from(wc);
                     for (&v, &g) in plane.iter().zip(g_plane) {
-                        let dxhat = f64::from(g) * wc;
+                        let dxhat = g * wc;
                         sum_g += dxhat;
-                        sum_gx += dxhat * ((f64::from(v) - mean) * rstd);
+                        sum_gx += dxhat * ((v - mean) * rstd);
                     }
                 }
-                let (mean_g, mean_gx) = (sum_g / width as f64, sum_gx / width as f64);
+                let (mean_g, mean_gx) = (sum_g / width as f32, sum_gx / width as f32);
                 let planes = dst
                     .chunks_exact_mut(spatial)
                     .zip(grp.chunks_exact(spatial))
                     .zip(g_grp.chunks_exact(spatial));
                 for (((out_plane, plane), g_plane), &wc) in planes.zip(w) {
-                    let wc = f64::from(wc);
                     for ((out, &v), &g) in out_plane.iter_mut().zip(plane).zip(g_plane) {
-                        let xhat = (f64::from(v) - mean) * rstd;
-                        let dxhat = f64::from(g) * wc;
-                        *out = (rstd * (dxhat - mean_g - xhat * mean_gx)) as f32;
+                        let xhat = (v - mean) * rstd;
+                        let dxhat = g * wc;
+                        *out = rstd * (dxhat - mean_g - xhat * mean_gx);
                     }
                 }
                 stats.push((mean, rstd));
@@ -795,20 +785,19 @@ pub(crate) fn group_norm_backward(
         |cols, [grad_w, grad_b]| {
             for (local, c) in cols.enumerate() {
                 let group = c / per_group;
-                let (mut sum_gx, mut sum_g) = (0.0f64, 0.0f64);
+                let (mut sum_gx, mut sum_g) = (0.0f32, 0.0f32);
                 for b in 0..batch {
                     let (mean, rstd) = stats[b * groups + group];
                     let at = (b * channels + c) * spatial;
                     let src = &x[at..at + spatial];
                     let gy = &grad_y[at..at + spatial];
                     for (&v, &g) in src.iter().zip(gy) {
-                        let g = f64::from(g);
-                        sum_gx += g * ((f64::from(v) - mean) * rstd);
+                        sum_gx += g * ((v - mean) * rstd);
                         sum_g += g;
                     }
                 }
-                grad_w[local] = sum_gx as f32;
-                grad_b[local] = sum_g as f32;
+                grad_w[local] = sum_gx;
+                grad_b[local] = sum_g;
             }
             Ok(())
         },
@@ -861,12 +850,12 @@ pub(crate) fn softmax_backward(
         let gs = &grad_y[range.start * dim..range.end * dim];
         let src = ys.chunks_exact(dim).zip(gs.chunks_exact(dim));
         for (dst, (y_row, g_row)) in dx.chunks_exact_mut(dim).zip(src) {
-            let mut dot = 0.0f64;
+            let mut dot = 0.0f32;
             for (&p, &g) in y_row.iter().zip(g_row) {
-                dot += f64::from(p) * f64::from(g);
+                dot += p * g;
             }
             for ((out, &p), &g) in dst.iter_mut().zip(y_row).zip(g_row) {
-                *out = (f64::from(p) * (f64::from(g) - dot)) as f32;
+                *out = p * (g - dot);
             }
         }
         Ok(())
@@ -956,8 +945,8 @@ pub(crate) fn broadcast_grad(
         None => (None, &[][..]),
     };
     let term = |o: usize, p: usize| match other {
-        Some(other) => f64::from(g[o]) * f64::from(other[p]),
-        None => f64::from(g[o]),
+        Some(other) => g[o] * other[p],
+        None => g[o],
     };
     fill_rows(op, budget, exec, grad_shape, count, 1, |range, y| {
         let mut idx = vec![0usize; outer.len()];
@@ -974,7 +963,7 @@ pub(crate) fn broadcast_grad(
             }
             let (mut o, mut p) = (base_o, base_p);
             idx.fill(0);
-            let mut acc = 0.0f64;
+            let mut acc = 0.0f32;
             loop {
                 match inner {
                     Some(a) => {
@@ -1004,7 +993,7 @@ pub(crate) fn broadcast_grad(
                     break;
                 }
             }
-            *slot = acc as f32;
+            *slot = acc;
         }
         Ok(())
     })

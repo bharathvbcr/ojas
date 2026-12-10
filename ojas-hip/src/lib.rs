@@ -15,6 +15,9 @@
 
 #![cfg_attr(not(feature = "hip"), forbid(unsafe_code))]
 
+pub mod backend;
+pub use backend::HipBackend;
+
 use ojas_device::{require_kind, Device, DeviceError};
 
 /// Proof that HIP opened. The allocation from the startup copy is freed

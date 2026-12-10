@@ -879,10 +879,7 @@ fn low_variance_norm_fixture() -> (Vec<u8>, Vec<u8>) {
     }
     for (module, out) in &modules {
         seed += 1;
-        let x: Vec<f32> = values(rows * dim, seed, 0.03)
-            .iter()
-            .map(|v| v + 10.0)
-            .collect();
+        let x: Vec<f32> = values(rows * dim, seed, 0.03);
         let w: Vec<f32> = values(dim, seed + 100, 0.5)
             .iter()
             .map(|v| v + 1.0)

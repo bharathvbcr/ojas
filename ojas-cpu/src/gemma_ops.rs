@@ -85,18 +85,18 @@ pub(crate) fn seq_mean_forward(
                 continue;
             }
             let sequence = &x[b * seq * dim..b * seq * dim + rows * dim];
-            let count = rows as f64;
+            let count = rows as f32;
             for (block, cols) in dst.chunks_mut(MEAN_COLUMNS).enumerate() {
                 let first = block * MEAN_COLUMNS;
-                let mut sums = [0.0f64; MEAN_COLUMNS];
+                let mut sums = [0.0f32; MEAN_COLUMNS];
                 for row in sequence.chunks_exact(dim) {
                     let src = &row[first..first + cols.len()];
                     for (sum, &v) in sums.iter_mut().zip(src) {
-                        *sum += f64::from(v);
+                        *sum += v;
                     }
                 }
                 for (slot, sum) in cols.iter_mut().zip(sums) {
-                    *slot = (sum / count) as f32;
+                    *slot = sum / count;
                 }
             }
         }
@@ -136,10 +136,10 @@ pub(crate) fn seq_mean_backward(
                 // zero the charged output already holds.
                 continue;
             }
-            let count = count as f64;
+            let count = count as f32;
             let g = &grad[b * dim..b * dim + dim];
             for (slot, &gv) in dst.iter_mut().zip(g) {
-                *slot = (f64::from(gv) / count) as f32;
+                *slot = gv / count;
             }
         }
         Ok(())
@@ -166,18 +166,16 @@ pub(crate) fn l2_normalize_forward(
             "l2_normalize data length does not match its shape",
         ));
     }
-    let eps = f64::from(eps);
     fill_rows(op, budget, exec, out_shape, rows, dim, |range, out| {
         let src = x[range.start * dim..range.end * dim].chunks_exact(dim);
         for (dst, row) in out.chunks_exact_mut(dim).zip(src) {
-            let mut sum_sq = 0.0f64;
+            let mut sum_sq = 0.0f32;
             for &v in row {
-                let v = f64::from(v);
                 sum_sq += v * v;
             }
             let denom = sum_sq.sqrt().max(eps);
             for (slot, &v) in dst.iter_mut().zip(row) {
-                *slot = (f64::from(v) / denom) as f32;
+                *slot = v / denom;
             }
         }
         Ok(())
@@ -214,30 +212,28 @@ pub(crate) fn l2_normalize_backward(
             "l2_normalize backward data length does not match its shape",
         ));
     }
-    let eps = f64::from(eps);
     fill_rows(op, budget, exec, out_shape, rows, dim, |range, out| {
         let span = range.start * dim..range.end * dim;
         let src = x[span.clone()].chunks_exact(dim);
         let gs = grad[span].chunks_exact(dim);
         for ((dst, row), g) in out.chunks_exact_mut(dim).zip(src).zip(gs) {
-            let mut sum_sq = 0.0f64;
+            let mut sum_sq = 0.0f32;
             for &v in row {
-                let v = f64::from(v);
                 sum_sq += v * v;
             }
             let norm = sum_sq.sqrt();
             if norm <= eps {
                 for (slot, &gv) in dst.iter_mut().zip(g) {
-                    *slot = (f64::from(gv) / eps) as f32;
+                    *slot = gv / eps;
                 }
                 continue;
             }
-            let mut dot = 0.0f64;
+            let mut dot = 0.0f32;
             for (&v, &gv) in row.iter().zip(g) {
-                dot += (f64::from(v) / norm) * f64::from(gv);
+                dot += (v / norm) * gv;
             }
             for ((slot, &v), &gv) in dst.iter_mut().zip(row).zip(g) {
-                *slot = ((f64::from(gv) - (f64::from(v) / norm) * dot) / norm) as f32;
+                *slot = (gv - (v / norm) * dot) / norm;
             }
         }
         Ok(())

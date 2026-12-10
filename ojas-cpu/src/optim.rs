@@ -58,6 +58,19 @@ const NORM_BLOCK: usize = 1 << 20;
 /// Partial sums per Fast norm block, combined in lane order.
 const NORM_LANES: usize = 8;
 
+fn norm_of_f32(op: &'static str, sum_sq: f32) -> Result<f32, OjasError> {
+    let norm = sum_sq.sqrt();
+    if !norm.is_finite() {
+        return Err(nonfinite(op));
+    }
+    Ok(norm)
+}
+
+/// `acc + sum v²` in f32, ascending, without FMA.
+fn sum_sq_ascending_f32(acc: f32, values: impl Iterator<Item = f32>) -> f32 {
+    values.fold(acc, |sum, v| sum + v * v)
+}
+
 fn norm_of(op: &'static str, sum_sq: f64) -> Result<f32, OjasError> {
     let norm = sum_sq.sqrt() as f32;
     if !norm.is_finite() {
@@ -66,33 +79,28 @@ fn norm_of(op: &'static str, sum_sq: f64) -> Result<f32, OjasError> {
     Ok(norm)
 }
 
-/// `acc + sum v²` in f64, ascending.
+/// `acc + sum v²` in f64, ascending (used only by Fast lane reduction).
 fn sum_sq_ascending(acc: f64, values: impl Iterator<Item = f32>) -> f64 {
     values.fold(acc, |sum, v| sum + f64::from(v) * f64::from(v))
 }
 
-/// Sum of squares in f64: an f32 sum overflows near 1.8e19 per element while
-/// the norm itself is still a finite f32. Ascending from the first value of
-/// the first part.
+/// Sum of squares in strict ascending-index `f32` (no FMA) matching the
+/// `Numerics::Exact` contract across CPU, CUDA, HIP, Metal, and WGSL.
 pub(crate) fn total_norm(op: &'static str, parts: &[Vec<f32>]) -> Result<f32, OjasError> {
-    norm_of(
+    norm_of_f32(
         op,
-        parts
-            .iter()
-            .fold(0.0, |acc, part| sum_sq_ascending(acc, part.iter().copied())),
+        parts.iter().fold(0.0f32, |acc, part| {
+            sum_sq_ascending_f32(acc, part.iter().copied())
+        }),
     )
 }
 
 /// Global norm of gradients read in place.
 ///
-/// Exact: [`total_norm`]'s ascending f64 sum, the same bits, on the calling
-/// thread. Fast: each gradient is cut into [`NORM_BLOCK`]-value blocks, a
-/// block's f64 sum of squares is [`NORM_LANES`] lane sums combined in lane
-/// order, and the block sums are added in order on the caller. The cut
-/// depends only on the gradients' lengths, so the bits do not depend on the
-/// thread count. The f64 sum of squares of finite f32 values cannot
-/// overflow, so a non-finite norm means a non-finite gradient value:
-/// [`OjasError::NonFinite`], which is how the norm pass doubles as the scan.
+/// Exact: [`total_norm`]'s ascending `f32` sum (no FMA), the same bits, on
+/// the calling thread. Fast: each gradient is cut into [`NORM_BLOCK`]-value
+/// blocks, a block's sum of squares is [`NORM_LANES`] lane sums combined in
+/// lane order, and the block sums are added in order on the caller.
 pub(crate) fn grad_norm(
     op: &'static str,
     exec: Exec<'_>,
@@ -100,10 +108,10 @@ pub(crate) fn grad_norm(
 ) -> Result<f32, OjasError> {
     let value = |v: &f32| *v;
     match exec.numerics {
-        Numerics::Exact => norm_of(
+        Numerics::Exact => norm_of_f32(
             op,
-            parts.iter().fold(0.0, |acc, part| {
-                sum_sq_ascending(acc, part.iter().map(value))
+            parts.iter().fold(0.0f32, |acc, part| {
+                sum_sq_ascending_f32(acc, part.iter().map(value))
             }),
         ),
         Numerics::Fast => {
@@ -256,26 +264,24 @@ impl AdamCoeffs {
         (new_p, m32, v32, finite)
     }
 
-    /// [`AdamCoeffs::step`] for one element with the step's flags, or `None`
-    /// when it is not finite.
+    /// [`AdamCoeffs32::elem`] for one element with the step's flags, or `None`
+    /// when it is not finite. Uses pure `f32` arithmetic without FMA to match
+    /// `Numerics::Exact` across CPU, CUDA, HIP, Metal, and WGSL.
     fn update(&self, p: f32, g: f32, m: f32, v: f32) -> Option<(f32, f32, f32)> {
+        let c = self.fast();
         let (np, nm, nv, finite) = match (self.decays, self.low(Numerics::Exact)) {
-            (true, true) => self.step::<true, true>(p, g, m, v),
-            (true, false) => self.step::<true, false>(p, g, m, v),
-            (false, true) => self.step::<false, true>(p, g, m, v),
-            (false, false) => self.step::<false, false>(p, g, m, v),
+            (true, true) => c.elem::<true, true>(p, g, m, v),
+            (true, false) => c.elem::<true, false>(p, g, m, v),
+            (false, true) => c.elem::<false, true>(p, g, m, v),
+            (false, false) => c.elem::<false, false>(p, g, m, v),
         };
         finite.then_some((np, nm, nv))
     }
 
-    /// The branch of `numerics`: the f64 weight's under Exact, the f32
-    /// weight's under Fast, where the weight is the f32 one the kernel
-    /// multiplies by.
-    fn low(&self, numerics: Numerics) -> bool {
-        match numerics {
-            Numerics::Exact => self.one_minus_b1 < 0.5,
-            Numerics::Fast => self.lerp_low_f32,
-        }
+    /// The branch of `numerics`: pure `f32` weight branch for both `Exact`
+    /// and `Fast` so WGSL/CUDA/HIP/Metal match `ojas-cpu` bit-for-bit.
+    fn low(&self, _numerics: Numerics) -> bool {
+        self.lerp_low_f32
     }
 
     /// The same scalars rounded to f32 once, for [`Numerics::Fast`]; the
@@ -533,19 +539,10 @@ pub(crate) fn adamw_in_place(
         ));
     }
     let flags = (coeffs.decays, coeffs.low(exec.numerics));
-    match exec.numerics {
-        Numerics::Exact => adam_passes(op, exec, param, grad, moment1, moment2, &coeffs, flags),
-        Numerics::Fast => adam_passes(
-            op,
-            exec,
-            param,
-            grad,
-            moment1,
-            moment2,
-            &coeffs.fast(),
-            flags,
-        ),
-    }
+    // Pure f32 element arithmetic (no f64, no FMA) under both Exact and Fast
+    // so CPU Exact matches WGSL, CUDA, HIP, and Metal bit-for-bit.
+    let coeffs32 = coeffs.fast();
+    adam_passes(op, exec, param, grad, moment1, moment2, &coeffs32, flags)
 }
 
 /// One pass-2 block of the parameter and both moments, claimed once by the

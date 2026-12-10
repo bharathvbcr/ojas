@@ -57,17 +57,17 @@ fn lanes(shape: &[usize], axis: usize) -> (usize, usize, usize) {
     )
 }
 
-/// The sum (or mean) over `axis`: ascending `f64`, rounded once.
+/// The sum (or mean) over `axis`: ascending `f32`, no FMA.
 fn ref_reduce(x: &[f32], shape: &[usize], axis: usize, mean: bool) -> Vec<f32> {
     let (outer, len, inner) = lanes(shape, axis);
     let mut out = Vec::with_capacity(outer * inner);
     for o in 0..outer {
         for i in 0..inner {
-            let mut sum = 0.0f64;
+            let mut sum = 0.0f32;
             for a in 0..len {
-                sum += f64::from(x[(o * len + a) * inner + i]);
+                sum += x[(o * len + a) * inner + i];
             }
-            out.push((if mean { sum / len as f64 } else { sum }) as f32);
+            out.push(if mean { sum / len as f32 } else { sum });
         }
     }
     out
@@ -81,11 +81,7 @@ fn ref_spread(g: &[f32], shape: &[usize], axis: usize, mean: bool) -> Vec<f32> {
         for _ in 0..len {
             for i in 0..inner {
                 let value = g[o * inner + i];
-                out.push(if mean {
-                    (f64::from(value) / len as f64) as f32
-                } else {
-                    value
-                });
+                out.push(if mean { value / len as f32 } else { value });
             }
         }
     }
@@ -367,11 +363,11 @@ fn reduce_refuses_a_bad_axis_an_empty_extent_a_bad_gradient_and_non_finite_value
         assert_nonfinite(cpu.reduce_sum_backward(&g, &[2, 3], 1));
         assert_nonfinite(cpu.reduce_mean_backward(&g, &[2, 3], 1));
     }
-    // A sum that overflows f32 is refused, where the mean of the same
-    // values (an f64 sum divided before it is rounded) is finite.
+    // A sum that overflows f32 is refused in both reduce_sum and reduce_mean
+    // under strict f32 accumulation.
     let big = t(&[f32::MAX, f32::MAX], &[2]);
     assert_nonfinite(cpu.reduce_sum(&big, 0));
-    assert_eq!(v(&cpu.reduce_mean(&big, 0).unwrap()), [f32::MAX]);
+    assert_nonfinite(cpu.reduce_mean(&big, 0));
     // Not F32, a transposed view, and a budget too small for the output.
     let ids = Tensor::from_u32(&[1, 2], &[2], &Budget::new(1 << 10)).unwrap();
     match cpu.reduce_sum(&ids, 0) {

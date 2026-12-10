@@ -10,10 +10,10 @@ use ojas_core::{Budget, Numerics};
 use ojas_cpu::CpuBackend;
 use ojas_oracle::encoder_golden::{check, Tolerances};
 
-/// Held to float64 torch at what an `f32` result of an exact value can be:
-/// the backward rounds an `f64` value once (measured at most 2.6e-7, the
-/// softmax cases, whose saved output is torch's own `f32` one).
-const TORCH_F64_TOL: f64 = 1e-6;
+/// Held to float64 torch under strict ascending-index `f32` accumulation
+/// (measured at most 7.3e-5 on `ln_mean_offset`, mean 1000, where `f32`
+/// subtraction loses ~3 digits to cancellation; all other cases are <= 3.4e-6).
+const TORCH_F64_TOL: f64 = 1e-4;
 
 /// Against float32 torch the bound is torch's own rounding: a few `f32` ulp
 /// (measured at most 1.6e-7), except where torch's `f32` statistics lose

@@ -6,9 +6,104 @@
 //! device-resident backend therefore runs its kernels, and a deferred
 //! device fault surfaces as that download's error.
 
-use ojas_core::{Backend, OjasError, Tensor};
+use ojas_core::{Backend, BackendId, Numerics, OjasError, Tensor};
 
 use crate::SplitMix64;
+
+/// Parity comparison policy between a candidate backend and the CPU reference.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum ParityPolicy {
+    /// Strict IEEE-754 `f32` bit-for-bit equality (CPU, CUDA, WGPU, HIP).
+    BitExact,
+    /// Bit-for-bit equality on all non-subnormal values, allowing hardware
+    /// subnormal flush-to-zero (`0.0` / `-0.0`) on Apple Silicon Metal.
+    MetalSubnormalFtz,
+    /// Absolute tolerance comparison for `Numerics::Fast` backends.
+    Tolerance(f64),
+}
+
+impl ParityPolicy {
+    /// Canonical `Numerics::Exact` policy for `backend`: strict bit-exact for
+    /// CPU, CUDA, WGPU, and HIP; documented subnormal FTZ for Metal.
+    pub const fn for_exact(backend: BackendId) -> Self {
+        match backend {
+            BackendId::Metal => Self::MetalSubnormalFtz,
+            BackendId::Cpu | BackendId::Wgpu | BackendId::Cuda | BackendId::Hip => Self::BitExact,
+        }
+    }
+}
+
+/// Compare two `f32` slices for bit-exact equality.
+///
+/// When `allow_metal_subnormal_ftz` is `true`, a candidate value of `0.0` (or
+/// `-0.0`) is accepted if and only if the reference value is subnormal
+/// (`expect.is_subnormal()`), matching the Apple Silicon Metal hardware rule
+/// (`ojas-metal/src/backend.rs`). Non-finite values on either side always fail.
+pub fn bit_exact_eq(
+    got: &[f32],
+    expect: &[f32],
+    allow_metal_subnormal_ftz: bool,
+) -> Result<(), OjasError> {
+    if got.len() != expect.len() {
+        return Err(OjasError::Shape {
+            op: "parity",
+            detail: format!("len {} != {}", got.len(), expect.len()),
+        });
+    }
+    for (idx, (&a, &b)) in got.iter().zip(expect).enumerate() {
+        if !(a.is_finite() && b.is_finite()) {
+            return Err(OjasError::NonFinite { op: "parity" });
+        }
+        if a.to_bits() == b.to_bits() {
+            continue;
+        }
+        // Signed zero equivalence when both are zero.
+        if a == 0.0 && b == 0.0 {
+            continue;
+        }
+        if allow_metal_subnormal_ftz && b.is_subnormal() && a == 0.0 {
+            continue;
+        }
+        return Err(OjasError::OutOfRange {
+            op: "parity",
+            detail: format!(
+                "bit mismatch at index {idx}: got {a:e} (0x{:08x}) != expect {b:e} (0x{:08x})",
+                a.to_bits(),
+                b.to_bits()
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Verify that a backend advertising [`Numerics::Exact`] passes bit-exact
+/// parity against `reference` on core non-transcendental compute ops.
+pub fn verify_exact_contract(
+    reference: &impl Backend,
+    candidate: &impl Backend,
+) -> Result<(), OjasError> {
+    if candidate.numerics() != Numerics::Exact {
+        return Ok(());
+    }
+    let allow_ftz = matches!(
+        ParityPolicy::for_exact(candidate.id()),
+        ParityPolicy::MetalSubnormalFtz
+    );
+    let x = splitmix_f32(42, 4 * 8, 0.5);
+    let w = splitmix_f32(99, 6 * 8, 0.5);
+    let run_linear = |backend: &dyn Backend| -> Result<Vec<f32>, OjasError> {
+        let xt = backend.upload(&Tensor::from_f32(&x, &[4, 8], backend.budget())?)?;
+        let wt = backend.upload(&Tensor::from_f32(&w, &[6, 8], backend.budget())?)?;
+        let y = backend.linear_forward(&xt, &wt)?;
+        backend.download(&y)?.to_f32_vec()
+    };
+    let want = run_linear(reference)?;
+    let got = run_linear(candidate)?;
+    bit_exact_eq(&got, &want, allow_ftz).map_err(|e| OjasError::Backend {
+        id: candidate.id(),
+        detail: format!("Exact contract failed on linear_forward: {e}"),
+    })
+}
 
 /// Largest `|got - expect|`. A non-finite value on either side is
 /// `f64::INFINITY`, so no tolerance accepts it: a NaN difference must never
@@ -117,5 +212,30 @@ mod tests {
         assert_eq!(max_abs(&want, &want).unwrap(), 0.0);
         assert_eq!(max_abs(&[1.0, 2.0], &[1.5, 2.0]).unwrap(), 0.5);
         assert!(max_abs(&[1.0], &want).is_err());
+    }
+
+    #[test]
+    fn bit_exact_eq_enforces_exact_bits_and_metal_subnormal_ftz() {
+        let normal = [1.0f32, -2.5, 0.0, 2.75];
+        assert!(bit_exact_eq(&normal, &normal, false).is_ok());
+        assert!(bit_exact_eq(&normal, &normal, true).is_ok());
+
+        // 1 ULP mismatch fails on both policies.
+        let one_ulp = [f32::from_bits(1.0f32.to_bits() + 1), -2.5, 0.0, 2.75];
+        assert!(bit_exact_eq(&one_ulp, &normal, false).is_err());
+        assert!(bit_exact_eq(&one_ulp, &normal, true).is_err());
+
+        // Subnormal flushed to zero fails strict bit-exact, passes Metal FTZ.
+        let sub = f32::from_bits(1); // smallest positive subnormal
+        assert!(sub.is_subnormal());
+        assert!(bit_exact_eq(&[0.0], &[sub], false).is_err());
+        assert!(bit_exact_eq(&[0.0], &[sub], true).is_ok());
+
+        // Normal flushed to zero fails even on Metal FTZ.
+        assert!(bit_exact_eq(&[0.0], &[f32::MIN_POSITIVE], true).is_err());
+
+        // Non-finite always fails.
+        assert!(bit_exact_eq(&[f32::NAN], &[f32::NAN], true).is_err());
+        assert!(bit_exact_eq(&[f32::INFINITY], &[f32::INFINITY], false).is_err());
     }
 }

@@ -51,7 +51,7 @@ pub(crate) fn avg_pool2d_forward(
     if x.len() != product(op, &[batch, channels, plane_len])? {
         return Err(shape(op, "avg_pool2d data length does not match shape"));
     }
-    let count = (kh * kw) as f64;
+    let count = (kh * kw) as f32;
     fill_rows(
         op,
         budget,
@@ -64,14 +64,14 @@ pub(crate) fn avg_pool2d_forward(
                 let plane = &x[plane_index * plane_len..(plane_index + 1) * plane_len];
                 for oh in 0..out_height {
                     for ow in 0..out_width {
-                        let mut sum = 0.0f64;
+                        let mut sum = 0.0f32;
                         for i in 0..kh {
                             let row = (oh * sh + i) * width + ow * sw;
                             for &v in &plane[row..row + kw] {
-                                sum += f64::from(v);
+                                sum += v;
                             }
                         }
-                        out[local * p + oh * out_width + ow] = (sum / count) as f32;
+                        out[local * p + oh * out_width + ow] = sum / count;
                     }
                 }
             }
@@ -106,7 +106,7 @@ pub(crate) fn avg_pool2d_backward(
             "avg_pool2d backward data length does not match shape",
         ));
     }
-    let count = (kh * kw) as f64;
+    let count = (kh * kw) as f32;
     fill_rows(
         op,
         budget,
@@ -121,13 +121,13 @@ pub(crate) fn avg_pool2d_backward(
                 for ih in 0..height {
                     let rows = covering(ih, kh, sh, out_height);
                     for iw in 0..width {
-                        let mut acc = 0.0f64;
+                        let mut acc = 0.0f32;
                         for oh in rows.clone() {
                             for ow in covering(iw, kw, sw, out_width) {
-                                acc += f64::from(grads[oh * out_width + ow]);
+                                acc += grads[oh * out_width + ow];
                             }
                         }
-                        dst[ih * width + iw] = (acc / count) as f32;
+                        dst[ih * width + iw] = acc / count;
                     }
                 }
             }
@@ -165,12 +165,10 @@ pub(crate) fn batch_norm_forward(
     {
         return Err(shape(op, "batch_norm data length does not match shape"));
     }
-    let (n, mom, eps) = (d.count() as f64, f64::from(momentum), f64::from(eps));
+    let (n, mom, eps) = (d.count() as f32, momentum, eps);
     let per_channel = [channels];
     // One piece is a run of whole channels: the statistics of a channel are
-    // sums in a fixed order that no piece boundary splits. Every output is
-    // scanned, so an eval-mode `running_var` below `-eps` (a NaN `invstd`) or a
-    // statistic that overflows `f32` is `NonFinite`.
+    // ascending f32 sums (no FMA) in a fixed order that no piece boundary splits.
     let ([mean_t, invstd_t, rm_t, rv_t], _) = fill_outs_chunked(
         op,
         budget,
@@ -182,31 +180,30 @@ pub(crate) fn batch_norm_forward(
         |range, [mean_o, invstd_o, rm_o, rv_o]| {
             for (local, c) in range.enumerate() {
                 if training {
-                    let mut sum = 0.0f64;
+                    let mut sum = 0.0f32;
                     for img in 0..batch {
                         let base = (img * channels + c) * spatial;
                         for &v in &x[base..base + spatial] {
-                            sum += f64::from(v);
+                            sum += v;
                         }
                     }
                     let mean = sum / n;
-                    let mut squares = 0.0f64;
+                    let mut squares = 0.0f32;
                     for img in 0..batch {
                         let base = (img * channels + c) * spatial;
                         for &v in &x[base..base + spatial] {
-                            let delta = f64::from(v) - mean;
+                            let delta = v - mean;
                             squares += delta * delta;
                         }
                     }
                     let var = squares / n;
-                    mean_o[local] = mean as f32;
-                    invstd_o[local] = (1.0 / (var + eps).sqrt()) as f32;
-                    rm_o[local] = ((1.0 - mom) * f64::from(rm[c]) + mom * mean) as f32;
-                    rv_o[local] =
-                        ((1.0 - mom) * f64::from(rv[c]) + mom * (var * n / (n - 1.0))) as f32;
+                    mean_o[local] = mean;
+                    invstd_o[local] = 1.0f32 / (var + eps).sqrt();
+                    rm_o[local] = (1.0f32 - mom) * rm[c] + mom * mean;
+                    rv_o[local] = (1.0f32 - mom) * rv[c] + mom * (var * n / (n - 1.0f32));
                 } else {
                     mean_o[local] = rm[c];
-                    invstd_o[local] = (1.0 / (f64::from(rv[c]) + eps).sqrt()) as f32;
+                    invstd_o[local] = 1.0f32 / (rv[c] + eps).sqrt();
                     rm_o[local] = rm[c];
                     rv_o[local] = rv[c];
                 }
@@ -225,12 +222,12 @@ pub(crate) fn batch_norm_forward(
         |range, out| {
             for (local, plane) in range.enumerate() {
                 let c = plane % channels;
-                let (m, iv) = (f64::from(mean[c]), f64::from(invstd[c]));
-                let (wc, bc) = (f64::from(w[c]), f64::from(b[c]));
+                let (m, iv) = (mean[c], invstd[c]);
+                let (wc, bc) = (w[c], b[c]);
                 let src = &x[plane * spatial..(plane + 1) * spatial];
                 let dst = &mut out[local * spatial..(local + 1) * spatial];
                 for (o, &v) in dst.iter_mut().zip(src) {
-                    *o = (((f64::from(v) - m) * iv) * wc + bc) as f32;
+                    *o = ((v - m) * iv) * wc + bc;
                 }
             }
             Ok(())
@@ -291,29 +288,28 @@ pub(crate) fn batch_norm_backward(
         |range, [db_o, dw_o]| {
             let mut sums = Vec::with_capacity(range.len());
             for (local, c) in range.enumerate() {
-                let (m, iv) = (f64::from(mean[c]), f64::from(invstd[c]));
-                let (mut sum_dy, mut sum_dxhat) = (0.0f64, 0.0f64);
+                let (m, iv) = (mean[c], invstd[c]);
+                let (mut sum_dy, mut sum_dxhat) = (0.0f32, 0.0f32);
                 for img in 0..batch {
                     let base = (img * channels + c) * spatial;
                     let values = x[base..base + spatial].iter();
-                    for (&v, &gv) in values.zip(&dy[base..base + spatial]) {
-                        let g = f64::from(gv);
+                    for (&v, &g) in values.zip(&dy[base..base + spatial]) {
                         sum_dy += g;
-                        sum_dxhat += g * ((f64::from(v) - m) * iv);
+                        sum_dxhat += g * ((v - m) * iv);
                     }
                 }
-                db_o[local] = sum_dy as f32;
-                dw_o[local] = sum_dxhat as f32;
+                db_o[local] = sum_dy;
+                dw_o[local] = sum_dxhat;
                 sums.push((sum_dy, sum_dxhat));
             }
             Ok(sums)
         },
     )?;
-    let sums: Vec<(f64, f64)> = pieces.into_iter().flatten().collect();
+    let sums: Vec<(f32, f32)> = pieces.into_iter().flatten().collect();
     if sums.len() != channels {
         return Err(shape(op, "batch_norm backward lost a channel's sums"));
     }
-    let n = d.count() as f64;
+    let n = d.count() as f32;
     let dx = fill_rows(
         op,
         budget,
@@ -324,18 +320,18 @@ pub(crate) fn batch_norm_backward(
         |range, out| {
             for (local, plane) in range.enumerate() {
                 let c = plane % channels;
-                let (m, iv) = (f64::from(mean[c]), f64::from(invstd[c]));
+                let (m, iv) = (mean[c], invstd[c]);
                 let (sum_dy, sum_dxhat) = sums[c];
-                let scale = f64::from(w[c]) * iv;
+                let scale = w[c] * iv;
                 let base = plane * spatial;
                 let dst = &mut out[local * spatial..(local + 1) * spatial];
                 for (j, o) in dst.iter_mut().enumerate() {
-                    let g = f64::from(dy[base + j]);
+                    let g = dy[base + j];
                     *o = if training {
-                        let xhat = (f64::from(x[base + j]) - m) * iv;
-                        (scale * (g - sum_dy / n - xhat * sum_dxhat / n)) as f32
+                        let xhat = (x[base + j] - m) * iv;
+                        scale * (g - sum_dy / n - xhat * sum_dxhat / n)
                     } else {
-                        (g * scale) as f32
+                        g * scale
                     };
                 }
             }

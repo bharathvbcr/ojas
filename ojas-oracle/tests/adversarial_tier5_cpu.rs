@@ -543,10 +543,10 @@ fn tier5_cpu_13_l2_normalize_extreme_vectors_and_subnormals() {
     let be = cpu_exact(1);
     // Row 0: All zeros -> magnitude 0, clamped by eps -> output is exact zeros
     // Row 1: Subnormals [1e-40, 2e-40]
-    // Row 2: Huge floats [1e36, 1.0, -1e36] (sum of squares in f32 would overflow to inf, but in f64 fits!)
+    // Row 2: Large floats [1e18, 1.0, -1e18] whose sum of squares fits in strict f32 (2e36 < f32::MAX)
     // Row 3: Preserving negative zeros [-0.0, -0.0]
     let data = vec![
-        0.0, 0.0, 0.0, 1e-40, 2e-40, 0.0, 1e36, 1.0, -1e36, -0.0, -0.0, 0.0,
+        0.0, 0.0, 0.0, 1e-40, 2e-40, 0.0, 1e18, 1.0, -1e18, -0.0, -0.0, 0.0,
     ];
     let x = upload(&be, &data, &[4, 3]);
     let norm = be.l2_normalize_forward(&x, 1e-12).expect("l2_normalize");
@@ -558,7 +558,7 @@ fn tier5_cpu_13_l2_normalize_extreme_vectors_and_subnormals() {
     // Row 1: finite and non-NaN
     assert!(y[3].is_finite() && y[4].is_finite());
 
-    // Row 2: Huge floats normalized without overflow: norm = sqrt(2 * 1e72) = 1.41421356e36
+    // Row 2: Large floats normalized without overflow in strict f32: norm = sqrt(2 * 1e36) = 1.41421356e18
     let expected_scale = 1.0 / 2.0f32.sqrt();
     assert!(
         (y[6] - expected_scale).abs() < 1e-5,

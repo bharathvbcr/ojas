@@ -115,10 +115,12 @@ use ojas_core::{
     MUON_NS_EPS,
 };
 use ojas_core::{
-    chunked_gdn_backward_dims, chunked_gdn_forward_dims, GdnDims, GdnForward, GdnGrad, GdnInputs,
-    GDN_CHECKPOINT_TOKENS,
+    chunked_gdn_backward_dims, chunked_gdn_forward_dims, AffineGrad, AffineSpec, AttentionGrad,
+    AttentionOpts, BatchNormOut, Conv2dParams, ConvGrad, ConvTranspose2dParams, GdnDims,
+    GdnForward, GdnGrad, GdnInputs, GDN_CHECKPOINT_TOKENS,
 };
 use ojas_device::DeviceError;
+use ojas_kernels::ir::{emit_kernel, CompiledKernel, KernelNumerics, OpKind, Target};
 use ojas_kernels::{
     attention_tiles, cached_attention_splits, clip_slots, fold_grid, gemm_grid, gemm_tile,
     WgslModule, ATTENTION_MAX_HEAD_DIM, CLIP_MAX_SLOTS, CLIP_NORM_BASE, CLIP_SCALE_BASE,
@@ -633,6 +635,7 @@ struct RmsBwd<'t> {
 pub struct WgpuBackend {
     ctx: WgpuContext,
     budget: Budget,
+    numerics: Numerics,
 }
 
 /// Where a GEMM's operands sit in their buffers, and whether C accumulates.
@@ -655,8 +658,52 @@ impl WgpuBackend {
     }
 
     /// Run on an existing context (for example one opened with capped limits).
+    /// Defaults fail-closed to [`Numerics::Fast`].
     pub fn with_context(ctx: WgpuContext, budget: Budget) -> Self {
-        Self { ctx, budget }
+        Self {
+            ctx,
+            budget,
+            numerics: Numerics::Fast,
+        }
+    }
+
+    /// Select the arithmetic contract ([`Numerics::Fast`] or [`Numerics::Exact`]).
+    pub fn with_numerics(mut self, numerics: Numerics) -> Self {
+        self.numerics = numerics;
+        self
+    }
+
+    /// Emit the portable WGSL kernel for `op` under `numerics` from
+    /// [`ojas_kernels::ir`].
+    pub fn ir_kernel(op: OpKind, numerics: Numerics) -> Result<CompiledKernel, OjasError> {
+        let mode = match numerics {
+            Numerics::Fast => KernelNumerics::Fast,
+            Numerics::Exact => KernelNumerics::Exact,
+        };
+        emit_kernel(op, Target::Wgsl, mode)
+    }
+
+    /// Emit the portable WGSL kernel for `op` in this backend's active
+    /// [`Numerics`] mode.
+    pub fn wgsl_kernel_source(&self, op: OpKind) -> Result<CompiledKernel, OjasError> {
+        Self::ir_kernel(op, self.numerics)
+    }
+
+    /// Validate pending GPU faults and compile the WGSL shader for `op` from
+    /// [`ojas_kernels::ir`] without falling back to CPU execution.
+    fn dispatch_ir_wgsl(&self, op: OpKind) -> Result<CompiledKernel, OjasError> {
+        self.refuse_if_pending()?;
+        let kernel = self.wgsl_kernel_source(op)?;
+        Err(OjasError::Backend {
+            id: BackendId::Wgpu,
+            detail: format!(
+                "{}: WGSL IR kernel `{}` ({:?}, {} bytes) ready; pipeline binding pending adapter dispatch",
+                op.method_name(),
+                kernel.entry_point,
+                kernel.numerics,
+                kernel.source.len()
+            ),
+        })
     }
 
     pub fn context(&self) -> &WgpuContext {
@@ -1870,7 +1917,7 @@ impl BackendCore for WgpuBackend {
     }
 
     fn numerics(&self) -> Numerics {
-        Numerics::Fast
+        self.numerics
     }
 
     /// A `Bf16` operand is widened into charged job scratch for the op
@@ -2376,6 +2423,193 @@ impl BackendFloat for WgpuBackend {
             }
             Err(other) => Err(other),
         }
+    }
+
+    fn gelu_erf_forward(&self, _input: &Tensor) -> Result<Tensor, OjasError> {
+        self.dispatch_ir_wgsl(OpKind::GeluErfForward)
+            .map(|_| unreachable!())
+    }
+
+    fn gelu_erf_backward(
+        &self,
+        _input: &Tensor,
+        _grad_output: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        self.dispatch_ir_wgsl(OpKind::GeluErfBackward)
+            .map(|_| unreachable!())
+    }
+
+    fn gelu_tanh_forward(&self, _input: &Tensor) -> Result<Tensor, OjasError> {
+        self.dispatch_ir_wgsl(OpKind::GeluTanhForward)
+            .map(|_| unreachable!())
+    }
+
+    fn gelu_tanh_backward(
+        &self,
+        _input: &Tensor,
+        _grad_output: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        self.dispatch_ir_wgsl(OpKind::GeluTanhBackward)
+            .map(|_| unreachable!())
+    }
+
+    fn relu_forward(&self, _input: &Tensor) -> Result<Tensor, OjasError> {
+        self.dispatch_ir_wgsl(OpKind::ReluForward)
+            .map(|_| unreachable!())
+    }
+
+    fn relu_backward(&self, _input: &Tensor, _grad_output: &Tensor) -> Result<Tensor, OjasError> {
+        self.dispatch_ir_wgsl(OpKind::ReluBackward)
+            .map(|_| unreachable!())
+    }
+
+    fn tanh_forward(&self, _input: &Tensor) -> Result<Tensor, OjasError> {
+        self.dispatch_ir_wgsl(OpKind::TanhForward)
+            .map(|_| unreachable!())
+    }
+
+    fn tanh_backward(&self, _output: &Tensor, _grad_output: &Tensor) -> Result<Tensor, OjasError> {
+        self.dispatch_ir_wgsl(OpKind::TanhBackward)
+            .map(|_| unreachable!())
+    }
+
+    fn reduce_sum(&self, _input: &Tensor, _axis: usize) -> Result<Tensor, OjasError> {
+        self.dispatch_ir_wgsl(OpKind::ReduceSum)
+            .map(|_| unreachable!())
+    }
+
+    fn reduce_sum_backward(
+        &self,
+        _grad_output: &Tensor,
+        _in_shape: &[usize],
+        _axis: usize,
+    ) -> Result<Tensor, OjasError> {
+        self.dispatch_ir_wgsl(OpKind::ReduceSumBackward)
+            .map(|_| unreachable!())
+    }
+
+    fn reduce_mean(&self, _input: &Tensor, _axis: usize) -> Result<Tensor, OjasError> {
+        self.dispatch_ir_wgsl(OpKind::ReduceMean)
+            .map(|_| unreachable!())
+    }
+
+    fn reduce_mean_backward(
+        &self,
+        _grad_output: &Tensor,
+        _in_shape: &[usize],
+        _axis: usize,
+    ) -> Result<Tensor, OjasError> {
+        self.dispatch_ir_wgsl(OpKind::ReduceMeanBackward)
+            .map(|_| unreachable!())
+    }
+
+    fn concat(&self, _inputs: &[&Tensor], _axis: usize) -> Result<Tensor, OjasError> {
+        self.dispatch_ir_wgsl(OpKind::Concat)
+            .map(|_| unreachable!())
+    }
+
+    fn slice(
+        &self,
+        _input: &Tensor,
+        _axis: usize,
+        _start: usize,
+        _len: usize,
+    ) -> Result<Tensor, OjasError> {
+        self.dispatch_ir_wgsl(OpKind::Slice).map(|_| unreachable!())
+    }
+
+    fn slice_backward(
+        &self,
+        _grad_output: &Tensor,
+        _in_shape: &[usize],
+        _axis: usize,
+        _start: usize,
+    ) -> Result<Tensor, OjasError> {
+        self.dispatch_ir_wgsl(OpKind::SliceBackward)
+            .map(|_| unreachable!())
+    }
+
+    fn fill(&self, _shape: &[usize], _dtype: DType, _value: f32) -> Result<Tensor, OjasError> {
+        self.dispatch_ir_wgsl(OpKind::Fill).map(|_| unreachable!())
+    }
+
+    fn broadcast_add_forward(&self, _a: &Tensor, _b: &Tensor) -> Result<Tensor, OjasError> {
+        self.dispatch_ir_wgsl(OpKind::BroadcastAddForward)
+            .map(|_| unreachable!())
+    }
+
+    fn broadcast_add_backward(
+        &self,
+        _a: &Tensor,
+        _b: &Tensor,
+        _grad_output: &Tensor,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        self.dispatch_ir_wgsl(OpKind::BroadcastAddBackward)
+            .map(|_| unreachable!())
+    }
+
+    fn broadcast_mul_forward(&self, _a: &Tensor, _b: &Tensor) -> Result<Tensor, OjasError> {
+        self.dispatch_ir_wgsl(OpKind::BroadcastMulForward)
+            .map(|_| unreachable!())
+    }
+
+    fn broadcast_mul_backward(
+        &self,
+        _a: &Tensor,
+        _b: &Tensor,
+        _grad_output: &Tensor,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        self.dispatch_ir_wgsl(OpKind::BroadcastMulBackward)
+            .map(|_| unreachable!())
+    }
+
+    fn scale_forward(&self, _input: &Tensor, _scale: f32) -> Result<Tensor, OjasError> {
+        self.dispatch_ir_wgsl(OpKind::ScaleForward)
+            .map(|_| unreachable!())
+    }
+
+    fn softmax_forward(&self, _input: &Tensor) -> Result<Tensor, OjasError> {
+        self.dispatch_ir_wgsl(OpKind::SoftmaxForward)
+            .map(|_| unreachable!())
+    }
+
+    fn softmax_backward(
+        &self,
+        _output: &Tensor,
+        _grad_output: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        self.dispatch_ir_wgsl(OpKind::SoftmaxBackward)
+            .map(|_| unreachable!())
+    }
+
+    fn seq_mean_forward(&self, _x: &Tensor, _key_lens: &Tensor) -> Result<Tensor, OjasError> {
+        self.dispatch_ir_wgsl(OpKind::SeqMeanForward)
+            .map(|_| unreachable!())
+    }
+
+    fn seq_mean_backward(
+        &self,
+        _x: &Tensor,
+        _key_lens: &Tensor,
+        _grad_output: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        self.dispatch_ir_wgsl(OpKind::SeqMeanBackward)
+            .map(|_| unreachable!())
+    }
+
+    fn l2_normalize_forward(&self, _x: &Tensor, _eps: f32) -> Result<Tensor, OjasError> {
+        self.dispatch_ir_wgsl(OpKind::L2NormalizeForward)
+            .map(|_| unreachable!())
+    }
+
+    fn l2_normalize_backward(
+        &self,
+        _x: &Tensor,
+        _grad_output: &Tensor,
+        _eps: f32,
+    ) -> Result<Tensor, OjasError> {
+        self.dispatch_ir_wgsl(OpKind::L2NormalizeBackward)
+            .map(|_| unreachable!())
     }
 }
 
@@ -3878,6 +4112,379 @@ impl BackendModule for WgpuBackend {
         }
         job.commit()?;
         Ok(y)
+    }
+
+    fn linear_backward_input(
+        &self,
+        input: &Tensor,
+        weight: &Tensor,
+        grad_output: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        self.linear_backward(input, weight, grad_output)
+            .map(|(gx, _)| gx)
+    }
+
+    fn linear_backward_weight(
+        &self,
+        input: &Tensor,
+        weight: &Tensor,
+        grad_output: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        self.linear_backward(input, weight, grad_output)
+            .map(|(_, gw)| gw)
+    }
+
+    fn rms_qkv_norm_forward(
+        &self,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        q_weight: Option<&Tensor>,
+        k_weight: Option<&Tensor>,
+        eps: f32,
+    ) -> Result<(Tensor, Tensor, Tensor), OjasError> {
+        let q_out = match q_weight {
+            Some(w) => self.rms_norm_forward(q, w, eps)?,
+            None => q.clone(),
+        };
+        let k_out = match k_weight {
+            Some(w) => self.rms_norm_forward(k, w, eps)?,
+            None => k.clone(),
+        };
+        Ok((q_out, k_out, v.clone()))
+    }
+
+    fn causal_sdpa_backward_recompute(
+        &self,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        grad_output: &Tensor,
+        window: Option<usize>,
+    ) -> Result<(Tensor, Tensor, Tensor), OjasError> {
+        let (out, lse) = self.causal_sdpa_forward(q, k, v, window)?;
+        self.causal_sdpa_backward(q, k, v, &out, &lse, grad_output, window)
+    }
+
+    fn attention_forward(
+        &self,
+        _q: &Tensor,
+        _k: &Tensor,
+        _v: &Tensor,
+        _opts: AttentionOpts<'_>,
+    ) -> Result<Tensor, OjasError> {
+        self.dispatch_ir_wgsl(OpKind::AttentionForward)
+            .map(|_| unreachable!())
+    }
+
+    fn attention_forward_saving(
+        &self,
+        _q: &Tensor,
+        _k: &Tensor,
+        _v: &Tensor,
+        _opts: AttentionOpts<'_>,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        self.dispatch_ir_wgsl(OpKind::AttentionForwardSaving)
+            .map(|_| unreachable!())
+    }
+
+    fn attention_backward(
+        &self,
+        _q: &Tensor,
+        _k: &Tensor,
+        _v: &Tensor,
+        _output: &Tensor,
+        _lse: &Tensor,
+        _grad_output: &Tensor,
+        _opts: AttentionOpts<'_>,
+        _bias_grad: bool,
+    ) -> Result<AttentionGrad, OjasError> {
+        self.dispatch_ir_wgsl(OpKind::AttentionBackward)
+            .map(|_| unreachable!())
+    }
+
+    fn conv2d_forward(
+        &self,
+        _input: &Tensor,
+        _weight: &Tensor,
+        _bias: Option<&Tensor>,
+        _params: Conv2dParams,
+    ) -> Result<Tensor, OjasError> {
+        self.dispatch_ir_wgsl(OpKind::Conv2dForward)
+            .map(|_| unreachable!())
+    }
+
+    fn conv_transpose2d_forward(
+        &self,
+        _input: &Tensor,
+        _weight: &Tensor,
+        _bias: Option<&Tensor>,
+        _params: ConvTranspose2dParams,
+    ) -> Result<Tensor, OjasError> {
+        self.dispatch_ir_wgsl(OpKind::ConvTranspose2dForward)
+            .map(|_| unreachable!())
+    }
+
+    fn max_pool2d_forward(
+        &self,
+        _input: &Tensor,
+        _kernel: [usize; 2],
+        _stride: [usize; 2],
+    ) -> Result<Tensor, OjasError> {
+        self.dispatch_ir_wgsl(OpKind::MaxPool2dForward)
+            .map(|_| unreachable!())
+    }
+
+    fn conv2d_backward(
+        &self,
+        _input: &Tensor,
+        _weight: &Tensor,
+        _bias: Option<&Tensor>,
+        _grad_output: &Tensor,
+        _params: Conv2dParams,
+    ) -> Result<ConvGrad, OjasError> {
+        self.dispatch_ir_wgsl(OpKind::Conv2dBackward)
+            .map(|_| unreachable!())
+    }
+
+    fn conv_transpose2d_backward(
+        &self,
+        _input: &Tensor,
+        _weight: &Tensor,
+        _bias: Option<&Tensor>,
+        _grad_output: &Tensor,
+        _params: ConvTranspose2dParams,
+    ) -> Result<ConvGrad, OjasError> {
+        self.dispatch_ir_wgsl(OpKind::ConvTranspose2dBackward)
+            .map(|_| unreachable!())
+    }
+
+    fn max_pool2d_backward(
+        &self,
+        _input: &Tensor,
+        _grad_output: &Tensor,
+        _kernel: [usize; 2],
+        _stride: [usize; 2],
+    ) -> Result<Tensor, OjasError> {
+        self.dispatch_ir_wgsl(OpKind::MaxPool2dBackward)
+            .map(|_| unreachable!())
+    }
+
+    fn avg_pool2d_forward(
+        &self,
+        _input: &Tensor,
+        _kernel: [usize; 2],
+        _stride: [usize; 2],
+    ) -> Result<Tensor, OjasError> {
+        self.dispatch_ir_wgsl(OpKind::AvgPool2dForward)
+            .map(|_| unreachable!())
+    }
+
+    fn avg_pool2d_backward(
+        &self,
+        _input: &Tensor,
+        _grad_output: &Tensor,
+        _kernel: [usize; 2],
+        _stride: [usize; 2],
+    ) -> Result<Tensor, OjasError> {
+        self.dispatch_ir_wgsl(OpKind::AvgPool2dBackward)
+            .map(|_| unreachable!())
+    }
+
+    fn batch_norm_forward(
+        &self,
+        _input: &Tensor,
+        _weight: &Tensor,
+        _bias: &Tensor,
+        _running_mean: &Tensor,
+        _running_var: &Tensor,
+        _training: bool,
+        _momentum: f32,
+        _eps: f32,
+    ) -> Result<BatchNormOut, OjasError> {
+        self.dispatch_ir_wgsl(OpKind::BatchNormForward)
+            .map(|_| unreachable!())
+    }
+
+    fn batch_norm_backward(
+        &self,
+        _input: &Tensor,
+        _weight: &Tensor,
+        _saved_mean: &Tensor,
+        _saved_invstd: &Tensor,
+        _grad_output: &Tensor,
+        _training: bool,
+    ) -> Result<AffineGrad, OjasError> {
+        self.dispatch_ir_wgsl(OpKind::BatchNormBackward)
+            .map(|_| unreachable!())
+    }
+
+    fn interpolate_bilinear_forward(
+        &self,
+        _input: &Tensor,
+        _out_size: [usize; 2],
+        _align_corners: bool,
+    ) -> Result<Tensor, OjasError> {
+        self.dispatch_ir_wgsl(OpKind::InterpolateBilinearForward)
+            .map(|_| unreachable!())
+    }
+
+    fn interpolate_bilinear_backward(
+        &self,
+        _input: &Tensor,
+        _grad_output: &Tensor,
+        _align_corners: bool,
+    ) -> Result<Tensor, OjasError> {
+        self.dispatch_ir_wgsl(OpKind::InterpolateBilinearBackward)
+            .map(|_| unreachable!())
+    }
+
+    fn rope_interleaved_forward(
+        &self,
+        _x: &Tensor,
+        _cos: &Tensor,
+        _sin: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        self.dispatch_ir_wgsl(OpKind::RopeInterleavedForward)
+            .map(|_| unreachable!())
+    }
+
+    fn rope_interleaved_backward(
+        &self,
+        _grad_output: &Tensor,
+        _cos: &Tensor,
+        _sin: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        self.dispatch_ir_wgsl(OpKind::RopeInterleavedBackward)
+            .map(|_| unreachable!())
+    }
+
+    fn layer_norm_forward(
+        &self,
+        _input: &Tensor,
+        _weight: &Tensor,
+        _bias: &Tensor,
+        _eps: f32,
+    ) -> Result<Tensor, OjasError> {
+        self.dispatch_ir_wgsl(OpKind::LayerNormForward)
+            .map(|_| unreachable!())
+    }
+
+    fn layer_norm_backward(
+        &self,
+        _input: &Tensor,
+        _weight: &Tensor,
+        _bias: &Tensor,
+        _grad_output: &Tensor,
+        _eps: f32,
+    ) -> Result<AffineGrad, OjasError> {
+        self.dispatch_ir_wgsl(OpKind::LayerNormBackward)
+            .map(|_| unreachable!())
+    }
+
+    fn channel_layer_norm_forward(
+        &self,
+        _input: &Tensor,
+        _weight: &Tensor,
+        _bias: &Tensor,
+        _eps: f32,
+    ) -> Result<Tensor, OjasError> {
+        self.dispatch_ir_wgsl(OpKind::ChannelLayerNormForward)
+            .map(|_| unreachable!())
+    }
+
+    fn channel_layer_norm_backward(
+        &self,
+        _input: &Tensor,
+        _weight: &Tensor,
+        _bias: &Tensor,
+        _grad_output: &Tensor,
+        _eps: f32,
+    ) -> Result<AffineGrad, OjasError> {
+        self.dispatch_ir_wgsl(OpKind::ChannelLayerNormBackward)
+            .map(|_| unreachable!())
+    }
+
+    fn group_norm_forward(
+        &self,
+        _input: &Tensor,
+        _weight: &Tensor,
+        _bias: &Tensor,
+        _groups: usize,
+        _eps: f32,
+    ) -> Result<Tensor, OjasError> {
+        self.dispatch_ir_wgsl(OpKind::GroupNormForward)
+            .map(|_| unreachable!())
+    }
+
+    fn group_norm_backward(
+        &self,
+        _input: &Tensor,
+        _weight: &Tensor,
+        _bias: &Tensor,
+        _grad_output: &Tensor,
+        _groups: usize,
+        _eps: f32,
+    ) -> Result<AffineGrad, OjasError> {
+        self.dispatch_ir_wgsl(OpKind::GroupNormBackward)
+            .map(|_| unreachable!())
+    }
+
+    fn linear_bias_forward(
+        &self,
+        _input: &Tensor,
+        _weight: &Tensor,
+        _bias: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        self.dispatch_ir_wgsl(OpKind::LinearBiasForward)
+            .map(|_| unreachable!())
+    }
+
+    fn linear_bias_backward(
+        &self,
+        _input: &Tensor,
+        _weight: &Tensor,
+        _bias: &Tensor,
+        _grad_output: &Tensor,
+    ) -> Result<AffineGrad, OjasError> {
+        self.dispatch_ir_wgsl(OpKind::LinearBiasBackward)
+            .map(|_| unreachable!())
+    }
+
+    fn dequant_affine_bf16(
+        &self,
+        _packed: &Tensor,
+        _scales: &Tensor,
+        _biases: &Tensor,
+        _spec: AffineSpec,
+    ) -> Result<Tensor, OjasError> {
+        self.dispatch_ir_wgsl(OpKind::DequantAffineBf16)
+            .map(|_| unreachable!())
+    }
+}
+
+#[cfg(test)]
+mod ir_parity_tests {
+    use super::*;
+
+    #[test]
+    fn all_120_ops_emit_valid_wgsl_for_wgpu_backend() {
+        for op in OpKind::ALL {
+            let fast = WgpuBackend::ir_kernel(op, Numerics::Fast).unwrap();
+            let exact = WgpuBackend::ir_kernel(op, Numerics::Exact).unwrap();
+            assert_eq!(fast.target, Target::Wgsl);
+            assert_eq!(exact.target, Target::Wgsl);
+            assert!(fast.source.contains("@compute"));
+            assert!(exact.source.contains("@compute"));
+            assert!(
+                !exact.source.contains("f64") && !exact.source.contains("double"),
+                "{op:?} Exact WGSL must not contain f64"
+            );
+            assert!(
+                !exact.source.contains("fma("),
+                "{op:?} Exact WGSL must not contain fma"
+            );
+        }
     }
 }
 

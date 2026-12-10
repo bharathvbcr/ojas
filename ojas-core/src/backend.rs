@@ -938,15 +938,14 @@ pub trait BackendCore {
 
     /// Arithmetic contract this backend reports.
     ///
-    /// The default is [`Numerics::Exact`]. A GPU backend whose reductions
-    /// are not ascending-index `f32` without fused multiply-add must
-    /// override this to return [`Numerics::Fast`]. A backend may report
-    /// `Exact` for fewer ops than the whole trait: the Metal backend's
-    /// `Exact` covers its linear products and `conv2d_forward` GEMMs only
-    /// (see `MetalBackend::with_numerics`), and every other op still runs
-    /// its fast kernel. Read the backend's own documentation for the set.
+    /// The default is [`Numerics::Fast`] (fail-closed). A backend may
+    /// override this to advertise [`Numerics::Exact`] only when all 120
+    /// `Backend` ops execute strict ascending-index `f32` reductions without
+    /// fused multiply-add or `f64` accumulation and pass bit-exact parity
+    /// against `ojas-cpu` (subject to documented platform constraints such as
+    /// Apple Silicon subnormal flush-to-zero on Metal).
     fn numerics(&self) -> Numerics {
-        Numerics::Exact
+        Numerics::Fast
     }
 
     /// Make `tensor` resident where this backend computes.
@@ -3830,7 +3829,30 @@ pub(crate) mod tests {
         assert_eq!(same.device(), None);
         assert_eq!(budget.live_bytes().unwrap(), live, "host on Cpu is a clone");
         assert_eq!(same.to_f32_vec().unwrap(), [1.0, 2.0]);
-        assert_eq!(cpu.numerics(), Numerics::Exact);
+        assert_eq!(cpu.numerics(), Numerics::Fast);
+        assert_eq!(wgpu.numerics(), Numerics::Fast);
+    }
+
+    #[test]
+    fn backend_core_numerics_defaults_fail_closed_to_fast() {
+        let budget = Budget::new(1 << 10);
+        for id in [
+            BackendId::Cpu,
+            BackendId::Metal,
+            BackendId::Wgpu,
+            BackendId::Cuda,
+            BackendId::Hip,
+        ] {
+            let b = NoUpload {
+                id,
+                budget: budget.clone(),
+            };
+            assert_eq!(
+                b.numerics(),
+                Numerics::Fast,
+                "{id:?} must default fail-closed to Numerics::Fast"
+            );
+        }
     }
 
     #[test]

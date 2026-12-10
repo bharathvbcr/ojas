@@ -106,26 +106,27 @@ use ojas_core::{
     conv_transpose2d_forward_dims, cross_entropy_mean_backward_dims,
     cross_entropy_mean_forward_dims, embedding_backward_dims, embedding_forward_dims, fill_dims,
     gated_rms_norm_backward_dims, gated_rms_norm_forward_dims, gdn_log_decay_backward_dims,
-    gdn_log_decay_forward_dims, gelu_erf_forward_dims, group_norm_forward_dims,
-    interpolate_bilinear_forward_dims, kv_cache_write_dims, layer_norm_forward_dims,
-    linear_backward_dims, linear_backward_weight_dims, linear_bias_forward_dims, linear_ce_dims,
-    linear_forward_dims, mul_backward_dims, mul_forward_dims, muon_ns5_step_dims,
-    per_head_sigmoid_gate_backward_dims, per_head_sigmoid_gate_forward_dims, permute_dims,
-    refuse_unsupported_metal_gdn, refuse_unsupported_metal_general_head_dim,
-    refuse_unsupported_metal_head_dim, relu_forward_dims, residual_add_backward_dims,
-    residual_add_forward_dims, rms_norm_backward_dims, rms_norm_forward_dims,
-    rms_qk_norm_backward_dims, rms_qk_norm_forward_dims, rms_qkv_norm_forward_dims,
-    rope_half_split_backward_dims, rope_half_split_forward_dims, rope_interleaved_backward_dims,
-    rope_interleaved_forward_dims, rope_partial_backward_dims, rope_partial_forward_dims,
-    scale_forward_dims, sigmoid_backward_dims, sigmoid_forward_dims, silu_backward_dims,
-    silu_forward_dims, slice_dims, softmax_forward_dims, topk_rows_dims,
-    value_residual_blend_backward_dims, value_residual_blend_forward_dims, AdamWConfig,
-    AdamWScalars, AttentionDims, AttentionOpts, BackendCore, BackendFloat, BackendId, BackendInt,
-    BackendModule, BroadcastDims, Budget, BudgetTrimHandler, CeChunk, CeGrads, Conv1dDims,
-    Conv2dDims, Conv2dParams, ConvGrad, ConvTranspose2dDims, ConvTranspose2dParams, DType,
-    DeviceBuffer, GateDims, GatedRmsGrad, GdnDecayGrad, GdnDims, GdnForward, GdnGrad, GdnInputs,
-    InterleavedRopeDims, LinearCe, MuonNs5Config, Ns5Precision, Numerics, OjasError, OptimizerKind,
-    PartialRopeDims, PerHeadGateGrad, Reservation, RmsDims, RopeDims, RopeLayout, SdpaDims, Tensor,
+    gdn_log_decay_forward_dims, gelu_erf_forward_dims, group_norm_backward_dims,
+    group_norm_forward_dims, interpolate_bilinear_forward_dims, kv_cache_write_dims,
+    layer_norm_forward_dims, linear_backward_dims, linear_backward_weight_dims,
+    linear_bias_forward_dims, linear_ce_dims, linear_forward_dims, mul_backward_dims,
+    mul_forward_dims, muon_ns5_step_dims, per_head_sigmoid_gate_backward_dims,
+    per_head_sigmoid_gate_forward_dims, permute_dims, refuse_unsupported_metal_gdn,
+    refuse_unsupported_metal_general_head_dim, refuse_unsupported_metal_head_dim,
+    relu_forward_dims, residual_add_backward_dims, residual_add_forward_dims,
+    rms_norm_backward_dims, rms_norm_forward_dims, rms_qk_norm_backward_dims,
+    rms_qk_norm_forward_dims, rms_qkv_norm_forward_dims, rope_half_split_backward_dims,
+    rope_half_split_forward_dims, rope_interleaved_backward_dims, rope_interleaved_forward_dims,
+    rope_partial_backward_dims, rope_partial_forward_dims, scale_forward_dims,
+    sigmoid_backward_dims, sigmoid_forward_dims, silu_backward_dims, silu_forward_dims, slice_dims,
+    softmax_forward_dims, topk_rows_dims, value_residual_blend_backward_dims,
+    value_residual_blend_forward_dims, AdamWConfig, AdamWScalars, AttentionDims, AttentionOpts,
+    BackendCore, BackendFloat, BackendId, BackendInt, BackendModule, BroadcastDims, Budget,
+    BudgetTrimHandler, CeChunk, CeGrads, Conv1dDims, Conv2dDims, Conv2dParams, ConvGrad,
+    ConvTranspose2dDims, ConvTranspose2dParams, DType, DeviceBuffer, GateDims, GatedRmsGrad,
+    GdnDecayGrad, GdnDims, GdnForward, GdnGrad, GdnInputs, InterleavedRopeDims, LinearCe,
+    MuonNs5Config, Ns5Precision, Numerics, OjasError, OptimizerKind, PartialRopeDims,
+    PerHeadGateGrad, Reservation, RmsDims, RopeDims, RopeLayout, SdpaDims, Tensor,
     ValueResidualGrad, MAX_PERMUTE_RANK, METAL_MAX_GENERAL_HEAD_DIM,
 };
 
@@ -340,6 +341,28 @@ impl MetalBackend {
     pub fn with_numerics(mut self, numerics: Numerics) -> Self {
         self.numerics = numerics;
         self
+    }
+
+    /// Emit the portable MSL kernel for `op` under `numerics` from
+    /// [`ojas_kernels::ir`].
+    pub fn msl_ir_kernel(
+        op: ojas_kernels::ir::OpKind,
+        numerics: Numerics,
+    ) -> Result<ojas_kernels::ir::CompiledKernel, OjasError> {
+        let mode = match numerics {
+            Numerics::Fast => ojas_kernels::ir::KernelNumerics::Fast,
+            Numerics::Exact => ojas_kernels::ir::KernelNumerics::Exact,
+        };
+        ojas_kernels::ir::emit_kernel(op, ojas_kernels::ir::Target::Msl, mode)
+    }
+
+    /// Emit the portable MSL kernel for `op` in this backend's active
+    /// [`Numerics`] mode.
+    pub fn ir_kernel_source(
+        &self,
+        op: ojas_kernels::ir::OpKind,
+    ) -> Result<ojas_kernels::ir::CompiledKernel, OjasError> {
+        Self::msl_ir_kernel(op, self.numerics)
     }
 
     /// Configure this backend's device to run matmul, linear, convolution,
@@ -4469,6 +4492,57 @@ impl BackendModule for MetalBackend {
         )
     }
 
+    /// GroupNorm backward over `[batch, channels, height, width]` composed
+    /// purely on Metal device-resident tensors (zero CPU fallback).
+    fn group_norm_backward(
+        &self,
+        input: &Tensor,
+        weight: &Tensor,
+        bias: &Tensor,
+        grad_output: &Tensor,
+        groups: usize,
+        eps: f32,
+    ) -> Result<ojas_core::AffineGrad, OjasError> {
+        const OP: &str = "group_norm_backward";
+        let dims = group_norm_backward_dims(input, weight, bias, grad_output, groups, eps)?;
+        // Validate device placement on all operands up front.
+        let _ = (
+            self.f32(OP, input)?,
+            self.f32(OP, weight)?,
+            self.f32(OP, bias)?,
+            self.f32(OP, grad_output)?,
+        );
+        let per_group = dims.channels / dims.groups;
+        let rows = product(OP, &[dims.batch, dims.groups])?;
+        let row_width = product(OP, &[per_group, dims.spatial])?;
+        let w_bcast = weight.reshape(&[1, dims.channels, 1, 1])?;
+        let dxhat_4d = self.broadcast_mul_forward(grad_output, &w_bcast)?;
+        let x_rows = input.reshape(&[rows, row_width])?;
+        let dxhat_rows = dxhat_4d.reshape(&[rows, row_width])?;
+        let ones = self.fill(&[row_width], DType::F32, 1.0)?;
+        let zeros = self.fill(&[row_width], DType::F32, 0.0)?;
+        let ln_bwd = self.layer_norm_backward(&x_rows, &ones, &zeros, &dxhat_rows, eps)?;
+        let grad_x = ln_bwd.input.reshape(input.shape())?;
+
+        let xhat_rows = self.layer_norm_forward(&x_rows, &ones, &zeros, eps)?;
+        let xhat_4d = xhat_rows.reshape(input.shape())?;
+        let g_xhat = self.mul_forward(grad_output, &xhat_4d)?;
+
+        let dw_w = self.reduce_sum(&g_xhat, 3)?;
+        let dw_hw = self.reduce_sum(&dw_w, 2)?;
+        let grad_w = self.reduce_sum(&dw_hw, 0)?;
+
+        let db_w = self.reduce_sum(grad_output, 3)?;
+        let db_hw = self.reduce_sum(&db_w, 2)?;
+        let grad_b = self.reduce_sum(&db_hw, 0)?;
+
+        Ok(ojas_core::AffineGrad {
+            input: grad_x,
+            weight: grad_w,
+            bias: grad_b,
+        })
+    }
+
     fn gdn_log_decay_forward(
         &self,
         a: &Tensor,
@@ -7408,5 +7482,31 @@ mod tests {
             m.sync().expect("sync");
         }
         eprintln!("ADV ws summary {seen:?}");
+    }
+}
+
+#[cfg(test)]
+mod msl_ir_parity_tests {
+    use super::*;
+    use ojas_kernels::ir::{OpKind, Target};
+
+    #[test]
+    fn all_120_ops_emit_valid_msl_for_metal_backend() {
+        for op in OpKind::ALL {
+            let fast = MetalBackend::msl_ir_kernel(op, Numerics::Fast).unwrap();
+            let exact = MetalBackend::msl_ir_kernel(op, Numerics::Exact).unwrap();
+            assert_eq!(fast.target, Target::Msl);
+            assert_eq!(exact.target, Target::Msl);
+            assert!(fast.source.contains("#include <metal_stdlib>"));
+            assert!(exact.source.contains("#include <metal_stdlib>"));
+            assert!(
+                !exact.source.contains("double") && !exact.source.contains("f64"),
+                "{op:?} Exact MSL must not contain f64/double"
+            );
+            assert!(
+                !exact.source.contains("fma("),
+                "{op:?} Exact MSL must not contain fma"
+            );
+        }
     }
 }

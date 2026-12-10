@@ -259,11 +259,11 @@ fn mean_ref(x: &[f32], lens: &[u32], t: usize, d: usize) -> Vec<f32> {
     for (b, &len) in lens.iter().enumerate() {
         let rows = (len as usize).min(t);
         for col in 0..d {
-            let mut sum = 0.0f64;
+            let mut sum = 0.0f32;
             for row in 0..rows {
-                sum += f64::from(x[(b * t + row) * d + col]);
+                sum += x[(b * t + row) * d + col];
             }
-            out.push((sum / (rows as f64).max(1e-9)) as f32);
+            out.push(sum / (rows as f32).max(1e-9));
         }
     }
     out
@@ -520,18 +520,18 @@ fn seq_mean_backward_refuses_what_it_cannot_spread_under_its_own_name() {
 
 // ---- L2 normalization ----
 
-/// `x / max(||x||, eps)` row by row in `f64`, rounded once.
+/// `x / max(||x||, eps)` row by row in ascending `f32`, no FMA.
 fn normalize_ref(x: &[f32], rows: usize, dim: usize, eps: f32) -> Vec<f32> {
     let mut out = Vec::new();
     for r in 0..rows {
         let row = &x[r * dim..(r + 1) * dim];
-        let norm = row
-            .iter()
-            .map(|&e| f64::from(e) * f64::from(e))
-            .sum::<f64>()
-            .sqrt();
-        let denom = norm.max(f64::from(eps));
-        out.extend(row.iter().map(|&e| (f64::from(e) / denom) as f32));
+        let mut ss = 0.0f32;
+        for &e in row {
+            ss += e * e;
+        }
+        let norm = ss.sqrt();
+        let denom = norm.max(eps);
+        out.extend(row.iter().map(|&e| e / denom));
     }
     out
 }
@@ -545,7 +545,7 @@ fn l2_normalize_divides_each_row_by_its_norm() {
     data[4 * dim..5 * dim].fill(0.0);
     data[5 * dim..6 * dim].fill(-0.0);
     data[6 * dim..7 * dim].fill(1e-20);
-    data[7 * dim..8 * dim].iter_mut().for_each(|e| *e *= 1e30);
+    data[7 * dim..8 * dim].iter_mut().for_each(|e| *e *= 1e15);
     let cpu = backend(2, Numerics::Exact);
     let x = f32t(&cpu, &data, &[8, dim]);
     let eps = 1e-12;
@@ -659,29 +659,27 @@ fn l2_normalize_refuses_what_it_cannot_normalize_under_its_own_name() {
 /// The gradient of [`normalize_ref`], written independently of it: above the
 /// clamp `(g - y (y . g)) / n` with `y = x / n`, at or below it `g / eps`.
 fn normalize_grad_ref(x: &[f32], g: &[f32], rows: usize, dim: usize, eps: f32) -> Vec<f32> {
-    let eps = f64::from(eps);
     let mut out = Vec::new();
     for r in 0..rows {
         let row = &x[r * dim..(r + 1) * dim];
         let gr = &g[r * dim..(r + 1) * dim];
-        let norm = row
-            .iter()
-            .map(|&e| f64::from(e) * f64::from(e))
-            .sum::<f64>()
-            .sqrt();
+        let mut ss = 0.0f32;
+        for &e in row {
+            ss += e * e;
+        }
+        let norm = ss.sqrt();
         if norm <= eps {
-            out.extend(gr.iter().map(|&e| (f64::from(e) / eps) as f32));
+            out.extend(gr.iter().map(|&e| e / eps));
             continue;
         }
-        let dot: f64 = row
-            .iter()
-            .zip(gr)
-            .map(|(&v, &gv)| (f64::from(v) / norm) * f64::from(gv))
-            .sum();
+        let mut dot = 0.0f32;
+        for (&v, &gv) in row.iter().zip(gr) {
+            dot += (v / norm) * gv;
+        }
         out.extend(
             row.iter()
                 .zip(gr)
-                .map(|(&v, &gv)| ((f64::from(gv) - (f64::from(v) / norm) * dot) / norm) as f32),
+                .map(|(&v, &gv)| (gv - (v / norm) * dot) / norm),
         );
     }
     out
@@ -697,7 +695,7 @@ fn l2_normalize_backward_projects_above_eps_and_divides_by_eps_below() {
     data[4 * dim..5 * dim].fill(0.0);
     data[5 * dim..6 * dim].fill(-0.0);
     data[6 * dim..7 * dim].fill(1e-20);
-    data[7 * dim..8 * dim].iter_mut().for_each(|e| *e *= 1e30);
+    data[7 * dim..8 * dim].iter_mut().for_each(|e| *e *= 1e15);
     let grad = rng.vec(8 * dim, 2.0);
     let cpu = backend(2, Numerics::Exact);
     let eps = 1e-12f32;

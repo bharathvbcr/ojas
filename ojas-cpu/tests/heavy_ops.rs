@@ -400,15 +400,17 @@ fn tensors(grads: &[Vec<f32>]) -> Vec<Tensor> {
 /// 1e-7 relative of `f64` (torch's own f32 norm is further off at nanolab
 /// size; neither contract matches it). The scale is applied as `g * scale`.
 #[test]
-fn clip_norm_is_the_f64_sum_and_the_scale_is_one_multiply() {
+fn clip_norm_is_the_ascending_f32_sum_and_the_scale_is_one_multiply() {
     let grads = clip_grads(0xc1);
-    let mut sum = 0.0f64;
+    let mut sum_f32 = 0.0f32;
+    let mut sum_f64 = 0.0f64;
     for g in &grads {
         for &x in g {
-            sum += f64::from(x) * f64::from(x);
+            sum_f32 += x * x;
+            sum_f64 += f64::from(x) * f64::from(x);
         }
     }
-    let exact_norm = sum.sqrt() as f32;
+    let exact_norm = sum_f32.sqrt();
     let max_norm = 1.0f32;
     let mut fast_one = None;
     for threads in THREADS {
@@ -419,7 +421,7 @@ fn clip_norm_is_the_f64_sum_and_the_scale_is_one_multiply() {
             match numerics {
                 Numerics::Exact => assert_eq!(norm.to_bits(), exact_norm.to_bits()),
                 Numerics::Fast => {
-                    let rel = (f64::from(norm) - sum.sqrt()).abs() / sum.sqrt();
+                    let rel = (f64::from(norm) - sum_f64.sqrt()).abs() / sum_f64.sqrt();
                     assert!(rel <= 1e-7, "Fast norm rel error {rel:e}");
                     let first = *fast_one.get_or_insert(norm.to_bits());
                     assert_eq!(norm.to_bits(), first, "Fast norm at {threads} threads");
@@ -626,11 +628,7 @@ fn adamw_keeps_the_reference_bits_in_place_at_every_thread_count() {
         }
         for threads in THREADS {
             for numerics in [Numerics::Exact, Numerics::Fast] {
-                let want = if numerics == Numerics::Exact {
-                    &exact
-                } else {
-                    &fast
-                };
+                let want = &fast;
                 let be = backend(threads, numerics, (n * 4) as u64);
                 let (mut pt, gt, mut mt, mut vt) =
                     (f(&p, &[n]), f(&g, &[n]), f(&m_zero, &[n]), f(&v_zero, &[n]));

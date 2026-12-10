@@ -85,16 +85,16 @@ pub(crate) fn reduce_forward(
     if axis_len == 0 || x.len() != product(op, &[outer, axis_len, inner])? {
         return Err(shape(op, "reduce data length does not match shape"));
     }
-    let count = axis_len as f64;
+    let count = axis_len as f32;
     fill_rows(op, budget, exec, out_shape, outputs, 1, |range, y| {
         for (out, r) in y.iter_mut().zip(range) {
             let (o, i) = (r / inner, r % inner);
             let base = o * axis_len * inner + i;
-            let mut sum = 0.0f64;
+            let mut sum = 0.0f32;
             for a in 0..axis_len {
-                sum += f64::from(x[base + a * inner]);
+                sum += x[base + a * inner];
             }
-            *out = (if mean { sum / count } else { sum }) as f32;
+            *out = if mean { sum / count } else { sum };
         }
         Ok(())
     })
@@ -125,14 +125,14 @@ pub(crate) fn reduce_backward(
         ));
     }
     let rows = product(op, &[outer, axis_len])?;
-    let count = axis_len as f64;
+    let count = axis_len as f32;
     fill_rows(op, budget, exec, out_shape, rows, inner, |range, dx| {
         for (dst, r) in dx.chunks_exact_mut(inner).zip(range) {
             let o = r / axis_len;
             let lane = &g[o * inner..(o + 1) * inner];
             if mean {
                 for (out, &v) in dst.iter_mut().zip(lane) {
-                    *out = (f64::from(v) / count) as f32;
+                    *out = v / count;
                 }
             } else {
                 dst.copy_from_slice(lane);

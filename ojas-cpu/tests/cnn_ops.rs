@@ -73,18 +73,18 @@ fn out_extent(size: usize, k: usize, s: usize) -> usize {
 /// The window means, each an ascending `f64` sum divided by the area.
 fn ref_avg_forward(x: &[f32], [n, c, h, w]: [usize; 4], k: [usize; 2], s: [usize; 2]) -> Vec<f32> {
     let (oh, ow) = (out_extent(h, k[0], s[0]), out_extent(w, k[1], s[1]));
-    let area = (k[0] * k[1]) as f64;
+    let area = (k[0] * k[1]) as f32;
     let mut out = Vec::with_capacity(n * c * oh * ow);
     for plane in 0..n * c {
         for y in 0..oh {
             for xx in 0..ow {
-                let mut sum = 0.0f64;
+                let mut sum = 0.0f32;
                 for i in 0..k[0] {
                     for j in 0..k[1] {
-                        sum += f64::from(x[plane * h * w + (y * s[0] + i) * w + xx * s[1] + j]);
+                        sum += x[plane * h * w + (y * s[0] + i) * w + xx * s[1] + j];
                     }
                 }
-                out.push((sum / area) as f32);
+                out.push(sum / area);
             }
         }
     }
@@ -100,12 +100,12 @@ fn ref_avg_backward(
     s: [usize; 2],
 ) -> Vec<f32> {
     let (oh, ow) = (out_extent(h, k[0], s[0]), out_extent(w, k[1], s[1]));
-    let area = (k[0] * k[1]) as f64;
-    let mut acc = vec![0.0f64; n * c * h * w];
+    let area = (k[0] * k[1]) as f32;
+    let mut acc = vec![0.0f32; n * c * h * w];
     for plane in 0..n * c {
         for y in 0..oh {
             for xx in 0..ow {
-                let g = f64::from(dy[(plane * oh + y) * ow + xx]);
+                let g = dy[(plane * oh + y) * ow + xx];
                 for i in 0..k[0] {
                     for j in 0..k[1] {
                         acc[plane * h * w + (y * s[0] + i) * w + xx * s[1] + j] += g;
@@ -114,7 +114,7 @@ fn ref_avg_backward(
             }
         }
     }
-    acc.into_iter().map(|a| (a / area) as f32).collect()
+    acc.into_iter().map(|a| a / area).collect()
 }
 
 #[test]
@@ -297,12 +297,10 @@ fn avg_pool_scans_the_whole_forward_input_and_only_the_gradient_of_the_backward(
         cpu.avg_pool2d_backward(&t(&poisoned, &[1, 1, 4, 4]), &ok_dy, [2, 2], [2, 2])
             .unwrap();
     }
-    // A window sum that overflows f32 in f64's range is fine: the mean is finite.
+    // Under strict f32 accumulation, summing four f32::MAX values overflows f32
+    // and is refused as NonFinite.
     let big = t(&[f32::MAX; 4], &[1, 1, 2, 2]);
-    assert_eq!(
-        v(&cpu.avg_pool2d_forward(&big, [2, 2], [2, 2]).unwrap()),
-        [f32::MAX]
-    );
+    assert_nonfinite(cpu.avg_pool2d_forward(&big, [2, 2], [2, 2]));
 }
 
 #[test]
@@ -395,35 +393,38 @@ fn ref_forward(
     eps: f32,
 ) -> RefBn {
     let spatial = h * wd;
-    let count = (n * spatial) as f64;
+    let count_f32 = (n * spatial) as f32;
     let (mut mean, mut invstd, mut new_rm, mut new_rv) = (vec![], vec![], vec![], vec![]);
     for ch in 0..c {
-        let at = |img: usize, s: usize| f64::from(x[(img * c + ch) * spatial + s]);
+        let at = |img: usize, s: usize| x[(img * c + ch) * spatial + s];
         if training {
-            let mut sum = 0.0f64;
+            let mut sum = 0.0f32;
             for img in 0..n {
                 for s in 0..spatial {
                     sum += at(img, s);
                 }
             }
-            let m = sum / count;
-            let mut sq = 0.0f64;
+            let m = sum / count_f32;
+            let mut sq = 0.0f32;
             for img in 0..n {
                 for s in 0..spatial {
-                    sq += (at(img, s) - m) * (at(img, s) - m);
+                    let d = at(img, s) - m;
+                    sq += d * d;
                 }
             }
-            let var = sq / count;
-            mean.push(m as f32);
-            invstd.push((1.0 / (var + f64::from(eps)).sqrt()) as f32);
-            let mom = f64::from(momentum);
-            new_rm.push(((1.0 - mom) * f64::from(rm[ch]) + mom * m) as f32);
-            new_rv.push(
-                ((1.0 - mom) * f64::from(rv[ch]) + mom * (var * count / (count - 1.0))) as f32,
-            );
+            let var = sq / count_f32;
+            mean.push(m);
+            invstd.push(1.0f32 / (var + eps).sqrt());
+            new_rm.push((1.0f32 - momentum) * rm[ch] + momentum * m);
+            let unbiased = if n * spatial > 1 {
+                var * count_f32 / (count_f32 - 1.0)
+            } else {
+                var
+            };
+            new_rv.push((1.0f32 - momentum) * rv[ch] + momentum * unbiased);
         } else {
             mean.push(rm[ch]);
-            invstd.push((1.0 / (f64::from(rv[ch]) + f64::from(eps)).sqrt()) as f32);
+            invstd.push(1.0f32 / (rv[ch] + eps).sqrt());
             new_rm.push(rm[ch]);
             new_rv.push(rv[ch]);
         }
@@ -431,8 +432,8 @@ fn ref_forward(
     let mut y = Vec::with_capacity(x.len());
     for (i, &value) in x.iter().enumerate() {
         let ch = (i / spatial) % c;
-        let xhat = (f64::from(value) - f64::from(mean[ch])) * f64::from(invstd[ch]);
-        y.push((xhat * f64::from(w[ch]) + f64::from(b[ch])) as f32);
+        let xhat = (value - mean[ch]) * invstd[ch];
+        y.push(xhat * w[ch] + b[ch]);
     }
     RefBn {
         y,
@@ -443,7 +444,7 @@ fn ref_forward(
     }
 }
 
-/// `(dx, dweight, dbias)` from the saved statistics, in `f64`.
+/// `(dx, dweight, dbias)` from the saved statistics, in `f32`.
 fn ref_backward(
     x: &[f32],
     w: &[f32],
@@ -454,13 +455,13 @@ fn ref_backward(
     training: bool,
 ) -> (Vec<f32>, Vec<f32>, Vec<f32>) {
     let spatial = h * wd;
-    let count = (n * spatial) as f64;
-    let (mut db, mut dw) = (vec![0.0f64; c], vec![0.0f64; c]);
+    let count = (n * spatial) as f32;
+    let (mut db, mut dw) = (vec![0.0f32; c], vec![0.0f32; c]);
     for (i, (&xv, &g)) in x.iter().zip(dy).enumerate() {
         let ch = (i / spatial) % c;
-        let xhat = (f64::from(xv) - f64::from(mean[ch])) * f64::from(invstd[ch]);
-        db[ch] += f64::from(g);
-        dw[ch] += f64::from(g) * xhat;
+        let xhat = (xv - mean[ch]) * invstd[ch];
+        db[ch] += g;
+        dw[ch] += g * xhat;
     }
     let dx = x
         .iter()
@@ -468,21 +469,16 @@ fn ref_backward(
         .enumerate()
         .map(|(i, (&xv, &g))| {
             let ch = (i / spatial) % c;
-            let (iv, wc) = (f64::from(invstd[ch]), f64::from(w[ch]));
-            let g = f64::from(g);
+            let (iv, wc) = (invstd[ch], w[ch]);
             if training {
-                let xhat = (f64::from(xv) - f64::from(mean[ch])) * iv;
-                (wc * iv * (g - db[ch] / count - xhat * dw[ch] / count)) as f32
+                let xhat = (xv - mean[ch]) * iv;
+                wc * iv * (g - db[ch] / count - xhat * dw[ch] / count)
             } else {
-                (g * (wc * iv)) as f32
+                g * (wc * iv)
             }
         })
         .collect();
-    (
-        dx,
-        dw.into_iter().map(|s| s as f32).collect(),
-        db.into_iter().map(|s| s as f32).collect(),
-    )
+    (dx, dw, db)
 }
 
 #[test]

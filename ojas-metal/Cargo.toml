@@ -16,6 +16,7 @@ metal = ["dep:tessl"]
 [dependencies]
 ojas-core = { path = "../ojas-core" }
 ojas-device = { path = "../ojas-device" }
+ojas-kernels = { path = "../ojas-kernels" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 # Sibling checkout: ojas and tessl sit side by side.

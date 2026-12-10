@@ -627,7 +627,9 @@ name = "ojas-hip"
 version = "0.1.0"
 dependencies = [
  "hip-runtime-sys",
+ "ojas-core",
  "ojas-device",
+ "ojas-kernels",
 ]
 
 [[package]]
@@ -666,6 +668,7 @@ dependencies = [
  "ojas-cpu",
  "ojas-data",
  "ojas-device",
+ "ojas-kernels",
  "ojas-model",
  "ojas-oracle",
  "ojas-test-support",

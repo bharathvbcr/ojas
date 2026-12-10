@@ -805,7 +805,7 @@ pub(crate) fn interpolate_bilinear_forward(
 /// reads it twice) lists that input once with the two weights added.
 struct AxisGather {
     starts: Vec<usize>,
-    taps: Vec<(usize, f64)>,
+    taps: Vec<(usize, f32)>,
 }
 
 impl AxisGather {
@@ -826,11 +826,9 @@ impl AxisGather {
             *s = run;
         }
         let mut next = starts.clone();
-        let mut taps = vec![(0usize, 0.0f64); run];
+        let mut taps = vec![(0usize, 0.0f32); run];
         for (o, &(i0, i1, lambda)) in axis.iter().enumerate() {
-            // The forward's own weights: `1.0 - lambda` in `f32` for the
-            // first source, `lambda` for the second.
-            let (w0, w1) = (f64::from(1.0 - lambda), f64::from(lambda));
+            let (w0, w1) = (1.0f32 - lambda, lambda);
             if i1 == i0 {
                 taps[next[i0]] = (o, w0 + w1);
                 next[i0] += 1;
@@ -845,7 +843,7 @@ impl AxisGather {
     }
 
     /// The `(output index, weight)` pairs that read input index `i`.
-    fn reading(&self, i: usize) -> &[(usize, f64)] {
+    fn reading(&self, i: usize) -> &[(usize, f32)] {
         &self.taps[self.starts[i]..self.starts[i + 1]]
     }
 }
@@ -910,14 +908,14 @@ pub(crate) fn interpolate_bilinear_backward(
                     let rows = ys.reading(ih);
                     for (iw, slot) in dst_row.iter_mut().enumerate() {
                         let cols = xs.reading(iw);
-                        let mut acc = 0.0f64;
+                        let mut acc = 0.0f32;
                         for &(oh, wy) in rows {
                             let row = &grads[oh * out_width..(oh + 1) * out_width];
                             for &(ow, wx) in cols {
-                                acc += f64::from(row[ow]) * (wy * wx);
+                                acc += row[ow] * (wy * wx);
                             }
                         }
-                        *slot = acc as f32;
+                        *slot = acc;
                     }
                 }
             }
