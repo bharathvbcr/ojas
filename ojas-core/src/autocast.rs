@@ -1140,6 +1140,25 @@ impl<B: Backend> BackendFloat for Autocast<B> {
         self.wrote(grad);
         Ok(())
     }
+
+    fn adamw_step_scaled(
+        &self,
+        param: &mut Tensor,
+        grad: &Tensor,
+        moment1: &mut Tensor,
+        moment2: &mut Tensor,
+        step: u64,
+        config: AdamWConfig,
+        grad_scale: f32,
+    ) -> Result<(), OjasError> {
+        self.pass()?;
+        self.inner
+            .adamw_step_scaled(param, grad, moment1, moment2, step, config, grad_scale)?;
+        self.wrote(param);
+        self.wrote(moment1);
+        self.wrote(moment2);
+        Ok(())
+    }
 }
 
 impl<B: Backend> BackendInt for Autocast<B> {

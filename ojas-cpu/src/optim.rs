@@ -418,11 +418,17 @@ fn adam_check<C: AdamMath, const DECAYS: bool, const LOW: bool>(
     g: &[f32],
     m: &[f32],
     v: &[f32],
+    grad_scale: f32,
 ) -> bool {
     let n = block_len(p, g, m, v);
     let mut ok = true;
     for i in 0..n {
-        ok &= c.elem::<DECAYS, LOW>(p[i], g[i], m[i], v[i]).3;
+        let gi = if grad_scale == 1.0 {
+            g[i]
+        } else {
+            g[i] * grad_scale
+        };
+        ok &= c.elem::<DECAYS, LOW>(p[i], gi, m[i], v[i]).3;
     }
     ok
 }
@@ -435,10 +441,16 @@ fn adam_store<C: AdamMath, const DECAYS: bool, const LOW: bool>(
     g: &[f32],
     m: &mut [f32],
     v: &mut [f32],
+    grad_scale: f32,
 ) {
     let n = block_len(p, g, m, v);
     for i in 0..n {
-        let (np, nm, nv, _) = c.elem::<DECAYS, LOW>(p[i], g[i], m[i], v[i]);
+        let gi = if grad_scale == 1.0 {
+            g[i]
+        } else {
+            g[i] * grad_scale
+        };
+        let (np, nm, nv, _) = c.elem::<DECAYS, LOW>(p[i], gi, m[i], v[i]);
         p[i] = np;
         m[i] = nm;
         v[i] = nv;
@@ -510,6 +522,7 @@ pub(crate) fn adamw(
 /// The element arithmetic is f64 under [`Numerics::Exact`] and f32 under
 /// [`Numerics::Fast`] ([`AdamMath`]). Each element is computed alone, so the
 /// bits do not depend on the thread count under either.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn adamw_in_place(
     op: &'static str,
     exec: Exec<'_>,
@@ -518,6 +531,7 @@ pub(crate) fn adamw_in_place(
     moment1: &mut Tensor,
     moment2: &mut Tensor,
     coeffs: AdamCoeffs,
+    grad_scale: f32,
 ) -> Result<(), OjasError> {
     let len = param.num_elements()?;
     let claimed = param
@@ -534,7 +548,9 @@ pub(crate) fn adamw_in_place(
     }
     let flags = (coeffs.decays, coeffs.low(exec.numerics));
     match exec.numerics {
-        Numerics::Exact => adam_passes(op, exec, param, grad, moment1, moment2, &coeffs, flags),
+        Numerics::Exact => adam_passes(
+            op, exec, param, grad, moment1, moment2, &coeffs, flags, grad_scale,
+        ),
         Numerics::Fast => adam_passes(
             op,
             exec,
@@ -544,6 +560,7 @@ pub(crate) fn adamw_in_place(
             moment2,
             &coeffs.fast(),
             flags,
+            grad_scale,
         ),
     }
 }
@@ -564,6 +581,7 @@ fn adam_passes<C: AdamMath>(
     moment2: &mut Tensor,
     c: &C,
     flags: (bool, bool),
+    grad_scale: f32,
 ) -> Result<(), OjasError> {
     let g = f32_values(op, grad)?;
     {
@@ -581,10 +599,10 @@ fn adam_passes<C: AdamMath>(
                 elem_block(op, v, b, n)?,
             );
             Ok(match flags {
-                (true, true) => adam_check::<C, true, true>(c, p, g, m, v),
-                (true, false) => adam_check::<C, true, false>(c, p, g, m, v),
-                (false, true) => adam_check::<C, false, true>(c, p, g, m, v),
-                (false, false) => adam_check::<C, false, false>(c, p, g, m, v),
+                (true, true) => adam_check::<C, true, true>(c, p, g, m, v, grad_scale),
+                (true, false) => adam_check::<C, true, false>(c, p, g, m, v, grad_scale),
+                (false, true) => adam_check::<C, false, true>(c, p, g, m, v, grad_scale),
+                (false, false) => adam_check::<C, false, false>(c, p, g, m, v, grad_scale),
             })
         })?;
         if !finite.into_iter().all(|ok| ok) {
@@ -610,10 +628,10 @@ fn adam_passes<C: AdamMath>(
             .ok_or_else(|| shape(op, "adamw block claimed twice"))?;
         let g = elem_block(op, g, b, p.len())?;
         match flags {
-            (true, true) => adam_store::<C, true, true>(c, p, g, m, v),
-            (true, false) => adam_store::<C, true, false>(c, p, g, m, v),
-            (false, true) => adam_store::<C, false, true>(c, p, g, m, v),
-            (false, false) => adam_store::<C, false, false>(c, p, g, m, v),
+            (true, true) => adam_store::<C, true, true>(c, p, g, m, v, grad_scale),
+            (true, false) => adam_store::<C, true, false>(c, p, g, m, v, grad_scale),
+            (false, true) => adam_store::<C, false, true>(c, p, g, m, v, grad_scale),
+            (false, false) => adam_store::<C, false, false>(c, p, g, m, v, grad_scale),
         }
         Ok(())
     })?;

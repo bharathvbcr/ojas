@@ -304,6 +304,17 @@ pub fn call<B: Backend + ?Sized>(b: &B, name: &str) -> Option<Result<(), OjasErr
         "sync" => b.sync().map(|_| ()),
         "accumulate_grad" => b.accumulate_grad(&mut m, &t).map(|_| ()),
         "scale_grad" => b.scale_grad(&mut m, 1.0).map(|_| ()),
+        "adamw_step_scaled" => b
+            .adamw_step_scaled(
+                &mut m,
+                &t,
+                &mut m2,
+                &mut m3,
+                1,
+                AdamWConfig::nanolab(1e-3, 0.0),
+                0.5,
+            )
+            .map(|_| ()),
         "linear_cross_entropy_mean" => b
             .linear_cross_entropy_mean(
                 &t,

@@ -891,6 +891,29 @@ impl BackendFloat for CpuBackend {
         crate::accum::scale_grad("scale_grad", &self.budget, self.exec(), grad, scale)
     }
 
+    fn adamw_step_scaled(
+        &self,
+        param: &mut Tensor,
+        grad: &Tensor,
+        moment1: &mut Tensor,
+        moment2: &mut Tensor,
+        step: u64,
+        config: AdamWConfig,
+        grad_scale: f32,
+    ) -> Result<(), OjasError> {
+        const OP: &str = "adamw_step_scaled";
+        adamw_step_dims(param, grad, moment1, moment2)?;
+        let exec = self.exec();
+        let inputs = [&*param, grad, &*moment1, &*moment2];
+        f32_layouts(OP, exec, &inputs)?;
+        if !grad_scale.is_finite() {
+            return Err(OjasError::NonFinite { op: OP });
+        }
+        let coeffs =
+            AdamCoeffs::new(config, step).map_err(|err| nonfinite_first(OP, exec, &inputs, err))?;
+        adamw_in_place(OP, exec, param, grad, moment1, moment2, coeffs, grad_scale)
+    }
+
     fn gelu_tanh_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "gelu_tanh_forward";
         gelu_tanh_forward_dims(input)?;
@@ -2095,7 +2118,7 @@ impl BackendModule for CpuBackend {
         f32_layouts(OP, exec, &inputs)?;
         let coeffs =
             AdamCoeffs::new(config, step).map_err(|err| nonfinite_first(OP, exec, &inputs, err))?;
-        adamw_in_place(OP, exec, param, grad, moment1, moment2, coeffs)
+        adamw_in_place(OP, exec, param, grad, moment1, moment2, coeffs, 1.0)
     }
 
     fn muon_ns5_step(

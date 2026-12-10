@@ -173,7 +173,7 @@ pub fn adamw_all_or_nothing<B: Backend + ?Sized>(
     budget: &Budget,
 ) -> Result<(), OptimError> {
     check_all(backend, entries, step, budget, 1.0, None)?;
-    apply_all(backend, entries, step)
+    apply_all(backend, entries, step, 1.0)
 }
 
 /// Pass 1 alone: refuse the batch, or accept it, writing nothing.
@@ -217,16 +217,19 @@ pub fn check_all<B: Backend + ?Sized>(
     Ok(())
 }
 
-/// Pass 2 alone: step every entry in order, then synchronise. Call it only on
-/// a batch [`check_all`] accepted.
+/// Pass 2 alone: step every entry in order with `grad_scale`, then synchronise.
+/// Call it only on a batch [`check_all`] accepted.
 pub fn apply_all<B: Backend + ?Sized>(
     backend: &B,
     entries: &mut [AdamWEntry<'_>],
     step: u64,
+    grad_scale: f32,
 ) -> Result<(), OptimError> {
     for (i, e) in entries.iter_mut().enumerate() {
         backend
-            .adamw_step(e.param, e.grad, e.moment1, e.moment2, step, e.config)
+            .adamw_step_scaled(
+                e.param, e.grad, e.moment1, e.moment2, step, e.config, grad_scale,
+            )
             .map_err(|source| OptimError::Applied {
                 entry: i,
                 name: e.name.to_string(),
