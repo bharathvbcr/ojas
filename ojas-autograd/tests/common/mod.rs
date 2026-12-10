@@ -50,6 +50,9 @@ impl DeviceBuffer for Bytes {
     fn as_any(&self) -> &dyn Any {
         self
     }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
 }
 
 /// A copy of `host` in a fake `id` device buffer, charged to `budget`.

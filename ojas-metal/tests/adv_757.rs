@@ -31,6 +31,9 @@ impl DeviceBuffer for Phantom {
     fn as_any(&self) -> &dyn Any {
         self
     }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
 }
 fn phantom(shape: &[usize]) -> Tensor {
     let n: usize = shape.iter().product();

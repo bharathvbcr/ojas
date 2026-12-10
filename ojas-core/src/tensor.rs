@@ -53,6 +53,10 @@ pub trait DeviceBuffer: Any + Send + Sync + fmt::Debug {
 
     /// Downcast hook so a backend can recover its concrete buffer type.
     fn as_any(&self) -> &dyn Any;
+
+    /// Mutable downcast hook so a backend can recover its concrete buffer type
+    /// for an in-place update through [`Tensor::device_buffer_mut`].
+    fn as_any_mut(&mut self) -> &mut dyn Any;
 }
 
 /// An element type a host tensor can be built from with
@@ -1267,7 +1271,7 @@ impl Tensor {
     /// view or outside handle can observe the write. A host tensor is
     /// [`OjasError::Placement`]; a shared device tensor is
     /// [`OjasError::Shape`] naming the sharing. Downcast with
-    /// [`DeviceBuffer::as_any`].
+    /// [`DeviceBuffer::as_any_mut`].
     pub fn device_buffer_mut(&mut self) -> Result<&mut dyn DeviceBuffer, OjasError> {
         const OP: &str = "Tensor::device_buffer_mut";
         if self.device().is_none() {
@@ -2202,6 +2206,9 @@ mod tests {
         fn as_any(&self) -> &dyn Any {
             self
         }
+        fn as_any_mut(&mut self) -> &mut dyn Any {
+            self
+        }
     }
 
     fn fake(values: &[f32], short_read: bool) -> Arc<FakeDevice> {
@@ -2375,6 +2382,21 @@ mod tests {
             host.device_buffer_mut().unwrap_err(),
             OjasError::Placement { found: None, .. }
         ));
+    }
+
+    #[test]
+    fn device_buffer_mut_downcasts_mutably_through_as_any_mut() {
+        let budget = Budget::new(1 << 10);
+        let mut t =
+            Tensor::from_device(fake(&[1.0, 2.0], false), &[2], DType::F32, &budget).unwrap();
+        let buf = t.device_buffer_mut().unwrap();
+        let dev = buf
+            .as_any_mut()
+            .downcast_mut::<FakeDevice>()
+            .expect("mutable downcast to FakeDevice");
+        dev.bytes[0..4].copy_from_slice(&42.0f32.to_ne_bytes());
+        let host = t.to_host(&budget).unwrap();
+        assert_eq!(host.to_f32_vec().unwrap(), vec![42.0, 2.0]);
     }
 
     #[test]
@@ -2845,6 +2867,9 @@ mod tests {
             Ok(out)
         }
         fn as_any(&self) -> &dyn Any {
+            self
+        }
+        fn as_any_mut(&mut self) -> &mut dyn Any {
             self
         }
     }
@@ -3342,6 +3367,9 @@ mod tests {
         fn as_any(&self) -> &dyn Any {
             self
         }
+        fn as_any_mut(&mut self) -> &mut dyn Any {
+            self
+        }
     }
 
     impl MappedBuffer for FakeMapped {
@@ -3411,6 +3439,9 @@ mod tests {
             Ok(self.bytes[offset..offset + len].to_vec())
         }
         fn as_any(&self) -> &dyn Any {
+            self
+        }
+        fn as_any_mut(&mut self) -> &mut dyn Any {
             self
         }
     }
@@ -3488,6 +3519,9 @@ mod tests {
             Ok(self.bytes[offset..offset + len].to_vec())
         }
         fn as_any(&self) -> &dyn Any {
+            self
+        }
+        fn as_any_mut(&mut self) -> &mut dyn Any {
             self
         }
     }

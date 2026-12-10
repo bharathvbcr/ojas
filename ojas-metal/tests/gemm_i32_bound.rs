@@ -55,6 +55,9 @@ impl DeviceBuffer for Phantom {
     fn as_any(&self) -> &dyn Any {
         self
     }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
 }
 
 /// An f32 tensor of `shape` over a [`Phantom`]. Its reservation is on its

@@ -183,6 +183,9 @@ impl DeviceBuffer for UmaMappedBuffer {
     fn as_any(&self) -> &dyn Any {
         self
     }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
+        self
+    }
 }
 
 impl MappedBuffer for UmaMappedBuffer {
@@ -284,6 +287,9 @@ impl DeviceBuffer for DiscreteDeviceBuffer {
     }
 
     fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
         self
     }
 }
@@ -694,6 +700,9 @@ impl DeviceBuffer for ArcMapped {
         })
     }
     fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn Any {
         self
     }
 }
