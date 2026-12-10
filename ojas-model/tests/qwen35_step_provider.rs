@@ -1848,3 +1848,66 @@ fn the_rng_state_is_the_seed_then_the_epoch_little_endian_and_round_trips() {
         assert!(resumed.load_state_with(&tmp.0, &wrong).is_err(), "{what}");
     }
 }
+
+#[test]
+fn host_entries_uses_batched_lend_and_snapshot_charges_budget() {
+    let tmp = Tmp::new();
+    let mut p = open(16, true);
+    let budget = p
+        .budget()
+        .expect("TapeStepProvider exposes its Budget")
+        .clone();
+    let (lends_before, _) = budget.host_lends();
+    let live_before = budget.live_bytes().unwrap();
+
+    let ctx = CheckpointContext {
+        optimizer_step: 0,
+        seed: 19,
+        epoch: 0,
+        consumed_digest: "ef".repeat(32),
+    };
+    let snapshot = p
+        .snapshot_state_with(&ctx)
+        .unwrap()
+        .expect("LoRA TapeStepProvider returns a background-writable snapshot");
+
+    let (lends_after, lend_bytes) = budget.host_lends();
+    let live_with_snapshot = budget.live_bytes().unwrap();
+    assert!(
+        lends_after > lends_before,
+        "host_entries must read through ojas_core::lend"
+    );
+    assert!(lend_bytes > 0);
+    assert!(
+        live_with_snapshot > live_before,
+        "in-flight snapshot must be charged to Budget while alive"
+    );
+    assert_eq!(
+        budget.device_readbacks(),
+        (0, 0),
+        "CPU lend is in-place with zero device readbacks"
+    );
+
+    let saved = snapshot.write_to_dir(&tmp.0).unwrap();
+    assert_eq!(
+        budget.live_bytes().unwrap(),
+        live_before,
+        "snapshot Budget reservation must be released after write_to_dir drops it"
+    );
+    assert_eq!(saved.len(), 2);
+    for file in &saved {
+        let digest = file
+            .sha256
+            .as_ref()
+            .expect("AdapterSnapshot supplies verified streaming SHA-256 digests");
+        let on_disk = ojas_io::sha256::file_sha256_hex(&file.path).unwrap();
+        assert_eq!(digest, &on_disk);
+    }
+
+    let mut resumed = open(16, false);
+    resumed.load_state_with(&tmp.0, &ctx).unwrap();
+    assert_eq!(
+        bits_all(&resumed.read_parameters().unwrap()),
+        bits_all(&p.read_parameters().unwrap())
+    );
+}

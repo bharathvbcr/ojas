@@ -122,20 +122,24 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use ojas_autograd::{Tape, Var};
-use ojas_core::{AdamWConfig, Backend, BackendId, Budget, CeChunk, DType, OjasError, Tensor};
+use ojas_core::{
+    lend, AdamWConfig, Backend, BackendId, Budget, CeChunk, DType, HostFold, HostSlice, OjasError,
+    Reservation, Tensor,
+};
 use ojas_data::CounterRng;
 use ojas_train::lappi::step::{
-    check_per_entry, AdamWHyper, BankMode, CheckpointContext, HiddenGrad, ParamSpec, RowTargets,
-    SequenceJob, StepError, StepProvider, StorageDtype,
+    check_per_entry, AdamWHyper, BankMode, CheckpointContext, HiddenGrad, ParamSpec,
+    ProviderSnapshot, RowTargets, SavedProviderFile, SequenceJob, StepError, StepProvider,
+    StorageDtype,
 };
 
 use crate::block::ActivationCheckpoint;
 use crate::lora::{LoraConfig, LoraSite};
 use crate::preflight::{self, Calibration, PreflightError};
 use crate::qwen35::adapters::{
-    lora_a_name, lora_b_name, read_adapter_checkpoint, write_adapter_checkpoint, AdapterCheckpoint,
-    AdapterEntry, AdapterError, BaseIdentity, DataState, Expected, ExpectedEntry, ADAPTERS_FILE,
-    MOMENTS_FILE,
+    lora_a_name, lora_b_name, read_adapter_checkpoint, write_adapter_checkpoint_digests,
+    AdapterCheckpoint, AdapterEntry, AdapterError, BaseIdentity, DataState, Expected,
+    ExpectedEntry,
 };
 use crate::qwen35::bank::{AdapterBank, BankEntry, BankError};
 use crate::qwen35::optim::{apply_all, check_all, AdamWEntry, GradKnown, OptimError};
@@ -1068,32 +1072,149 @@ impl<B: Backend> TapeStepProvider<B> {
         self.table.iter().filter(|p| p.trainable)
     }
 
-    /// Every LoRA entry with its values and both moments, `B` fused.
-    fn host_entries(&self) -> Result<Vec<AdapterEntry>, StepError> {
+    /// Every LoRA entry with its values and both moments, `B` fused, read in one
+    /// batched [`ojas_core::lend`] call with host memory reserved from the backend's
+    /// [`Budget`].
+    fn host_entries_reserved(&self) -> Result<(Vec<AdapterEntry>, Reservation), StepError> {
         if !matches!(self.trainable, Trainable::Lora { .. }) {
             return Err(StepError::Unsupported(
                 "only the LoRA provider has adapter entries".into(),
             ));
         }
-        self.entries
-            .iter()
-            .zip(self.trainable_specs())
-            .map(|(e, spec)| {
-                let (mut values, mut m1, mut m2) = (Vec::new(), Vec::new(), Vec::new());
-                for i in e.leaves.clone() {
-                    values.push(self.host(&self.leaves[i])?);
-                    m1.push(self.host(&self.moments[i].0)?);
-                    m2.push(self.host(&self.moments[i].1)?);
+        let mut refs: Vec<&Tensor> = Vec::with_capacity(self.leaves.len() * 3);
+        let mut total_bytes = 0u64;
+        for e in &self.entries {
+            for i in e.leaves.clone() {
+                for t in [&self.leaves[i], &self.moments[i].0, &self.moments[i].1] {
+                    let n = t.num_elements().map_err(core_err)?;
+                    let bytes = (n as u64)
+                        .checked_mul(std::mem::size_of::<f32>() as u64)
+                        .ok_or_else(|| {
+                            core_err(OjasError::OutOfRange {
+                                op: "host_entries",
+                                detail: "host snapshot bytes overflow u64".to_string(),
+                            })
+                        })?;
+                    total_bytes = total_bytes.checked_add(bytes).ok_or_else(|| {
+                        core_err(OjasError::OutOfRange {
+                            op: "host_entries",
+                            detail: "host snapshot bytes overflow u64".to_string(),
+                        })
+                    })?;
+                    refs.push(t);
                 }
-                Ok(AdapterEntry {
-                    name: spec.name.clone(),
-                    shape: spec.shape.clone(),
-                    values: self.fuse(e.role, values),
-                    moment1: self.fuse(e.role, m1),
-                    moment2: self.fuse(e.role, m2),
-                })
-            })
-            .collect()
+            }
+        }
+
+        // Charge the host snapshot copy to the backend's Budget before calling `lend`
+        // (a fold itself must not reserve budget on a device thread).
+        let reservation = self
+            .backend
+            .budget()
+            .try_reserve(total_bytes)
+            .map_err(core_err)?;
+
+        struct CollectF32 {
+            out: Vec<Vec<f32>>,
+        }
+        impl HostFold for CollectF32 {
+            fn fold(&mut self, _index: usize, window: HostSlice<'_>) -> Result<(), OjasError> {
+                let HostSlice::F32(slice) = window else {
+                    return Err(OjasError::Dtype {
+                        op: "host_entries",
+                        expected: DType::F32,
+                        got: window.dtype(),
+                    });
+                };
+                let mut v = Vec::new();
+                v.try_reserve_exact(slice.len())
+                    .map_err(|_| OjasError::CapacityExceeded {
+                        requested: std::mem::size_of_val(slice) as u64,
+                        cap: 0,
+                        live: 0,
+                    })?;
+                v.extend_from_slice(slice);
+                self.out.push(v);
+                Ok(())
+            }
+        }
+
+        let (collected, _route) = lend(
+            &self.backend,
+            &refs,
+            CollectF32 {
+                out: Vec::with_capacity(refs.len()),
+            },
+        )
+        .map_err(core_err)?;
+
+        let mut iter = collected.out.into_iter();
+        let mut entries = Vec::with_capacity(self.entries.len());
+        for (e, spec) in self.entries.iter().zip(self.trainable_specs()) {
+            let count = e.leaves.len();
+            let (mut values, mut m1, mut m2) = (
+                Vec::with_capacity(count),
+                Vec::with_capacity(count),
+                Vec::with_capacity(count),
+            );
+            for _ in e.leaves.clone() {
+                values.push(iter.next().ok_or_else(|| {
+                    contract("lend_host returned fewer windows than leaves requested")
+                })?);
+                m1.push(iter.next().ok_or_else(|| {
+                    contract("lend_host returned fewer windows than moments requested")
+                })?);
+                m2.push(iter.next().ok_or_else(|| {
+                    contract("lend_host returned fewer windows than moments requested")
+                })?);
+            }
+            entries.push(AdapterEntry {
+                name: spec.name.clone(),
+                shape: spec.shape.clone(),
+                values: self.fuse(e.role, values),
+                moment1: self.fuse(e.role, m1),
+                moment2: self.fuse(e.role, m2),
+            });
+        }
+        Ok((entries, reservation))
+    }
+
+    /// Every LoRA entry with its values and both moments, `B` fused.
+    fn host_entries(&self) -> Result<Vec<AdapterEntry>, StepError> {
+        self.host_entries_reserved().map(|(entries, _)| entries)
+    }
+
+    /// Capture a host-resident [`AdapterCheckpoint`] and its [`Budget`] reservation.
+    fn capture_adapter_snapshot(
+        &self,
+        context: &CheckpointContext,
+    ) -> Result<AdapterSnapshot, StepError> {
+        let Trainable::Lora { config, .. } = &self.trainable else {
+            return Err(StepError::Unsupported(
+                "the adapter checkpoint holds LoRA entries; the full provider has none".into(),
+            ));
+        };
+        if self.step != context.optimizer_step {
+            return Err(contract(format!(
+                "the provider is at step {} but the checkpoint context says {}",
+                self.step, context.optimizer_step
+            )));
+        }
+        let (entries, reservation) = self.host_entries_reserved()?;
+        let ckpt = AdapterCheckpoint {
+            lora: *config,
+            step: self.step,
+            data: DataState {
+                rng_state: encode_rng(context.seed, context.epoch),
+                consumed_digest: context.consumed_digest.clone(),
+            },
+            base: self.base_id.clone(),
+            entries,
+        };
+        Ok(AdapterSnapshot {
+            ckpt,
+            _reservation: reservation,
+        })
     }
 
     /// Both AdamW moments of every trainable entry, in table order, `B`
@@ -1470,29 +1591,29 @@ impl<B: Backend> StepProvider for TapeStepProvider<B> {
         dir: &Path,
         context: &CheckpointContext,
     ) -> Result<Vec<PathBuf>, StepError> {
-        let Trainable::Lora { config, .. } = &self.trainable else {
-            return Err(StepError::Unsupported(
-                "the adapter checkpoint holds LoRA entries; the full provider has none".into(),
-            ));
-        };
-        if self.step != context.optimizer_step {
-            return Err(contract(format!(
-                "the provider is at step {} but the checkpoint context says {}",
-                self.step, context.optimizer_step
-            )));
-        }
-        let ckpt = AdapterCheckpoint {
-            lora: *config,
-            step: self.step,
-            data: DataState {
-                rng_state: encode_rng(context.seed, context.epoch),
-                consumed_digest: context.consumed_digest.clone(),
-            },
-            base: self.base_id.clone(),
-            entries: self.host_entries()?,
-        };
-        write_adapter_checkpoint(dir, &ckpt).map_err(adapter_err)?;
-        Ok(vec![dir.join(ADAPTERS_FILE), dir.join(MOMENTS_FILE)])
+        self.save_state_with_digests(dir, context)
+            .map(|files| files.into_iter().map(|f| f.path).collect())
+    }
+
+    fn save_state_with_digests(
+        &mut self,
+        dir: &Path,
+        context: &CheckpointContext,
+    ) -> Result<Vec<SavedProviderFile>, StepError> {
+        let snapshot = self.capture_adapter_snapshot(context)?;
+        Box::new(snapshot).write_to_dir(dir)
+    }
+
+    fn snapshot_state_with(
+        &mut self,
+        context: &CheckpointContext,
+    ) -> Result<Option<Box<dyn ProviderSnapshot>>, StepError> {
+        let snapshot = self.capture_adapter_snapshot(context)?;
+        Ok(Some(Box::new(snapshot)))
+    }
+
+    fn budget(&self) -> Option<&Budget> {
+        Some(self.backend.budget())
     }
 
     fn load_state_with(
@@ -1574,5 +1695,27 @@ impl<B: Backend> StepProvider for TapeStepProvider<B> {
         self.step = ckpt.step;
         self.bank.clear();
         Ok(())
+    }
+}
+
+/// Host-resident snapshot of a LoRA [`TapeStepProvider`]'s checkpointable state.
+///
+/// `ckpt` is declared before `_reservation` so its vectors are freed before the
+/// [`Budget`] reservation is released on drop.
+struct AdapterSnapshot {
+    ckpt: AdapterCheckpoint,
+    _reservation: Reservation,
+}
+
+impl ProviderSnapshot for AdapterSnapshot {
+    fn write_to_dir(self: Box<Self>, dir: &Path) -> Result<Vec<SavedProviderFile>, StepError> {
+        let digests = write_adapter_checkpoint_digests(dir, &self.ckpt).map_err(adapter_err)?;
+        Ok(digests
+            .into_iter()
+            .map(|(file_name, sha256)| SavedProviderFile {
+                path: dir.join(file_name),
+                sha256: Some(sha256),
+            })
+            .collect())
     }
 }

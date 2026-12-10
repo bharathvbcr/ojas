@@ -134,6 +134,31 @@ pub struct CheckpointContext {
     pub consumed_digest: String,
 }
 
+/// One file written by a [`StepProvider`] checkpoint save, with an optional
+/// verified SHA-256 hex digest computed while streaming the file to disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedProviderFile {
+    /// Path to the written file under the provider directory.
+    pub path: PathBuf,
+    /// Lowercase 64-character SHA-256 hex digest of the file's exact bytes on
+    /// disk when computed during a streaming write. `None` asks the trainer to
+    /// hash the file from disk.
+    pub sha256: Option<String>,
+}
+
+/// A host-resident snapshot of a [`StepProvider`]'s checkpointable state that
+/// can be persisted on a background thread without touching the provider or
+/// device again.
+///
+/// Implementations hold any [`crate::Budget`] [`crate::Reservation`] for the
+/// snapshot's host memory so it stays accounted until the snapshot is dropped
+/// after persistence completes.
+pub trait ProviderSnapshot: Send {
+    /// Write the snapshot under `dir` (which exists and is empty) and return
+    /// the files written along with optional verified SHA-256 hex digests.
+    fn write_to_dir(self: Box<Self>, dir: &Path) -> Result<Vec<SavedProviderFile>, StepError>;
+}
+
 /// Whether a sequence's gradients replace the bank or add to it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BankMode {
@@ -362,6 +387,42 @@ pub trait StepProvider {
         _context: &CheckpointContext,
     ) -> Result<Vec<PathBuf>, StepError> {
         self.save_state(dir)
+    }
+
+    /// [`StepProvider::save_state_with`], returning optional verified SHA-256 hex digests
+    /// alongside the written paths so the training loop can skip re-reading provider files
+    /// from disk.
+    ///
+    /// The default delegates to [`StepProvider::save_state_with`] with `sha256: None`.
+    fn save_state_with_digests(
+        &mut self,
+        dir: &Path,
+        context: &CheckpointContext,
+    ) -> Result<Vec<SavedProviderFile>, StepError> {
+        self.save_state_with(dir, context).map(|paths| {
+            paths
+                .into_iter()
+                .map(|path| SavedProviderFile { path, sha256: None })
+                .collect()
+        })
+    }
+
+    /// Capture a host-resident snapshot of the provider's checkpointable state so the training
+    /// loop can persist it on a background worker while training continues.
+    ///
+    /// Returns `Ok(None)` by default for providers that only support synchronous
+    /// [`StepProvider::save_state_with`].
+    fn snapshot_state_with(
+        &mut self,
+        _context: &CheckpointContext,
+    ) -> Result<Option<Box<dyn ProviderSnapshot>>, StepError> {
+        Ok(None)
+    }
+
+    /// Optional [`crate::Budget`] backing this provider's host/device allocations, so the
+    /// training loop can charge in-flight async checkpoint buffers to the same budget.
+    fn budget(&self) -> Option<&crate::Budget> {
+        None
     }
 
     /// [`StepProvider::load_state`] with the loop's checkpoint context (the resumed

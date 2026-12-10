@@ -53,14 +53,13 @@
 use std::cell::RefCell;
 use std::fmt;
 use std::fs::{File, OpenOptions};
-use std::io::BufWriter;
 use std::path::Path;
 
 use ojas_core::{Budget, OjasError, Tensor};
 use ojas_io::sha256::open_sha256_hex;
 use ojas_io::{
-    recover_replaced_dir, replace_dir_with_if, AffineLoadError, IoError, SafeTensors,
-    SafeTensorsWriter, StDtype, TensorSpec,
+    recover_replaced_dir, replace_dir_with_if, AffineLoadError, HashingWriter, IoError,
+    SafeTensors, SafeTensorsWriter, StDtype, TensorSpec,
 };
 
 use crate::checkpoint::check_target_dir;
@@ -750,11 +749,16 @@ struct Staged<'a> {
     values: &'a [f32],
 }
 
+struct WrittenFile {
+    payload_hash: String,
+    sha256: String,
+}
+
 fn write_file(
     path: &Path,
     mut tensors: Vec<Staged<'_>>,
     metadata: &mut Vec<(String, String)>,
-) -> Result<String, IoError> {
+) -> Result<WrittenFile, IoError> {
     tensors.sort_by(|a, b| a.name.cmp(&b.name));
     let hash = format!(
         "{:016x}",
@@ -782,7 +786,7 @@ fn write_file(
         .create_new(true)
         .open(path)
         .map_err(|e| IoError::new(format!("{what}: {e}")))?;
-    let mut writer = SafeTensorsWriter::new(BufWriter::new(file), &specs, &meta)
+    let mut writer = SafeTensorsWriter::new(HashingWriter::buffered(file), &specs, &meta)
         .map_err(|e| IoError::new(format!("{what}: {}", e.detail())))?;
     let mut le = Vec::with_capacity(WRITE_PIECE * 4);
     for t in &tensors {
@@ -796,10 +800,16 @@ fn write_file(
                 .map_err(|e| IoError::new(format!("{what}: {}", e.detail())))?;
         }
     }
-    writer
+    let hashing = writer
         .finish()
         .map_err(|e| IoError::new(format!("{what}: {}", e.detail())))?;
-    Ok(hash)
+    let (_, sha256, _) = hashing
+        .finish_hex()
+        .map_err(|e| IoError::new(format!("{what}: {e}")))?;
+    Ok(WrittenFile {
+        payload_hash: hash,
+        sha256,
+    })
 }
 
 /// Write `ckpt` to the directory `dir`, replacing an earlier adapter
@@ -807,6 +817,16 @@ fn write_file(
 /// the module docs happens before the directory is touched except a
 /// filesystem failure, which leaves the old directory in place.
 pub fn write_adapter_checkpoint(dir: &Path, ckpt: &AdapterCheckpoint) -> Result<(), AdapterError> {
+    write_adapter_checkpoint_digests(dir, ckpt).map(|_| ())
+}
+
+/// Like [`write_adapter_checkpoint`], also returning the streaming SHA-256 hex
+/// digests of the files written (`(file_name, sha256_hex)` for
+/// [`ADAPTERS_FILE`] and [`MOMENTS_FILE`]).
+pub fn write_adapter_checkpoint_digests(
+    dir: &Path,
+    ckpt: &AdapterCheckpoint,
+) -> Result<Vec<(String, String)>, AdapterError> {
     if ckpt.lora.dropout() != 0.0 {
         return Err(AdapterError::Dropout(ckpt.lora.dropout()));
     }
@@ -900,6 +920,7 @@ pub fn write_adapter_checkpoint(dir: &Path, ckpt: &AdapterCheckpoint) -> Result<
     }
 
     let refused: RefCell<Option<String>> = RefCell::new(None);
+    let digests: RefCell<Vec<(String, String)>> = RefCell::new(Vec::new());
     let swapped = replace_dir_with_if(
         dir,
         |existing| {
@@ -909,13 +930,19 @@ pub fn write_adapter_checkpoint(dir: &Path, ckpt: &AdapterCheckpoint) -> Result<
             })
         },
         |stage| {
-            let pair = write_file(&stage.join(ADAPTERS_FILE), adapters, &mut adapter_meta)?;
-            moment_meta.push((KEY_PAIR.to_string(), pair));
-            write_file(&stage.join(MOMENTS_FILE), moments, &mut moment_meta).map(drop)
+            let adapters_written =
+                write_file(&stage.join(ADAPTERS_FILE), adapters, &mut adapter_meta)?;
+            moment_meta.push((KEY_PAIR.to_string(), adapters_written.payload_hash));
+            let moments_written = write_file(&stage.join(MOMENTS_FILE), moments, &mut moment_meta)?;
+            *digests.borrow_mut() = vec![
+                (ADAPTERS_FILE.to_string(), adapters_written.sha256),
+                (MOMENTS_FILE.to_string(), moments_written.sha256),
+            ];
+            Ok(())
         },
     );
     match (swapped, refused.into_inner()) {
-        (Ok(()), _) => Ok(()),
+        (Ok(()), _) => Ok(digests.into_inner()),
         (Err(_), Some(detail)) => Err(AdapterError::TargetRefused(detail)),
         (Err(e), None) => Err(AdapterError::Unreadable {
             file: dir.display().to_string(),

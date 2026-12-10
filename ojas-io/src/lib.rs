@@ -61,6 +61,7 @@ pub use safetensors::{
     Dtype, SafeTensors, SafeTensorsWriter, StDtype, TensorInfo, TensorOut, TensorSource,
     TensorSpec, INDEX_FILE_NAME, MAX_HEADER_BYTES,
 };
+pub use sha256::{HashingWriter, HASHING_WRITER_BUF_BYTES};
 
 pub use slab::{OwnedSlab, SlabEntry, SlabSink, TensorSink, MAX_SLAB_ALIGN};
 

@@ -8,7 +8,7 @@
 use crate::error::IoError;
 use crate::posread::ReadAt;
 use std::fs::File;
-use std::io::{ErrorKind, Read};
+use std::io::{BufWriter, ErrorKind, Read, Write};
 use std::path::Path;
 
 const K: [u32; 64] = [
@@ -272,6 +272,80 @@ pub fn open_sha256_hex(path: &Path) -> Result<(File, String), IoError> {
     Ok((file, hex))
 }
 
+/// Default `BufWriter` capacity used by [`HashingWriter::buffered`] (256 KiB).
+pub const HASHING_WRITER_BUF_BYTES: usize = 256 * 1024;
+
+/// A [`Write`] wrapper that feeds every written byte into a streaming [`Sha256`]
+/// while forwarding writes to an inner writer.
+///
+/// Only the `n` bytes actually accepted by `inner.write(buf)` are absorbed into
+/// the digest, so short writes and retries hash the exact byte stream written.
+pub struct HashingWriter<W> {
+    inner: W,
+    hasher: Sha256,
+    bytes_written: u64,
+}
+
+impl<W> HashingWriter<W> {
+    /// Wrap `inner` directly, hashing every byte written through this writer.
+    pub fn new(inner: W) -> Self {
+        Self {
+            inner,
+            hasher: Sha256::new(),
+            bytes_written: 0,
+        }
+    }
+
+    /// Bytes absorbed so far.
+    pub fn bytes_written(&self) -> u64 {
+        self.bytes_written
+    }
+}
+
+impl<W: Write> HashingWriter<BufWriter<W>> {
+    /// Wrap `inner` in a [`BufWriter`] of at least [`HASHING_WRITER_BUF_BYTES`]
+    /// (256 KiB) and hash every byte written through it.
+    pub fn buffered(inner: W) -> Self {
+        Self::new(BufWriter::with_capacity(HASHING_WRITER_BUF_BYTES, inner))
+    }
+
+    /// Wrap `inner` in a [`BufWriter`] of at least `capacity.max(HASHING_WRITER_BUF_BYTES)`
+    /// bytes and hash every byte written through it.
+    pub fn buffered_with_capacity(capacity: usize, inner: W) -> Self {
+        Self::new(BufWriter::with_capacity(
+            capacity.max(HASHING_WRITER_BUF_BYTES),
+            inner,
+        ))
+    }
+}
+
+impl<W: Write> HashingWriter<W> {
+    /// Flush the inner writer and return `(inner, sha256_bytes, bytes_written)`.
+    pub fn finish(mut self) -> std::io::Result<(W, [u8; 32], u64)> {
+        self.inner.flush()?;
+        Ok((self.inner, self.hasher.finalize(), self.bytes_written))
+    }
+
+    /// Flush the inner writer and return `(inner, sha256_hex, bytes_written)`.
+    pub fn finish_hex(self) -> std::io::Result<(W, String, u64)> {
+        let (inner, digest, bytes) = self.finish()?;
+        Ok((inner, to_hex(&digest), bytes))
+    }
+}
+
+impl<W: Write> Write for HashingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.hasher.update(&buf[..n]);
+        self.bytes_written = self.bytes_written.wrapping_add(n as u64);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -307,6 +381,62 @@ mod tests {
         }
         assert_eq!(to_hex(&h.finalize()), MILLION_A);
         assert_eq!(sha256_hex(&vec![b'a'; 1_000_000]), MILLION_A);
+    }
+
+    #[test]
+    fn hashing_writer_matches_one_shot_across_chunks_and_buffering() {
+        let payload: Vec<u8> = (0..600_000u32)
+            .map(|i| (i.wrapping_mul(31) & 0xff) as u8)
+            .collect();
+        let expected = sha256_hex(&payload);
+
+        let mut writer = HashingWriter::buffered(Vec::new());
+        assert!(writer.inner.capacity() >= HASHING_WRITER_BUF_BYTES);
+        let mut pos = 0usize;
+        for step in [1usize, 7, 63, 64, 65, 1024, 65_537, 262_144] {
+            if pos >= payload.len() {
+                break;
+            }
+            let end = (pos + step).min(payload.len());
+            writer.write_all(&payload[pos..end]).unwrap();
+            pos = end;
+        }
+        if pos < payload.len() {
+            writer.write_all(&payload[pos..]).unwrap();
+        }
+        let (buf_writer, digest, bytes) = writer.finish_hex().unwrap();
+        let written = buf_writer.into_inner().unwrap();
+        assert_eq!(bytes, payload.len() as u64);
+        assert_eq!(written, payload);
+        assert_eq!(digest, expected);
+    }
+
+    #[test]
+    fn hashing_writer_handles_short_writes_without_double_hashing() {
+        struct ShortWriter {
+            out: Vec<u8>,
+            max_per_call: usize,
+        }
+        impl Write for ShortWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                let n = buf.len().min(self.max_per_call);
+                self.out.extend_from_slice(&buf[..n]);
+                Ok(n)
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let payload = b"the quick brown fox jumps over the lazy dog 0123456789";
+        let mut w = HashingWriter::new(ShortWriter {
+            out: Vec::new(),
+            max_per_call: 3,
+        });
+        w.write_all(payload).unwrap();
+        let (inner, digest, bytes) = w.finish_hex().unwrap();
+        assert_eq!(bytes, payload.len() as u64);
+        assert_eq!(inner.out, payload);
+        assert_eq!(digest, sha256_hex(payload));
     }
 
     #[test]

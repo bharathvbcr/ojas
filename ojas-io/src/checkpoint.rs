@@ -10,15 +10,23 @@ use crate::posread::ReadAt;
 use crate::replace::replace_with;
 use ojas_core::{read_prefix, CheckpointV1, DType, DataCursor, NamedBlob, OptimizerCheckpoint};
 use std::fs::File;
-use std::io::{Read, Seek, Write};
+use std::io::{BufReader, BufWriter, Read, Seek, Write};
 use std::path::Path;
+
+/// Buffer capacity for [`write_checkpoint`] and [`read_checkpoint_from`] (256 KiB).
+const CHECKPOINT_IO_BUF_BYTES: usize = 256 * 1024;
 
 /// The target is replaced by rename, so a failed write leaves the previous
 /// checkpoint intact. A checkpoint the reader would refuse is not written.
 pub fn write_checkpoint(path: &Path, ckpt: &CheckpointV1) -> Result<(), IoError> {
     let n = prepare(ckpt)?;
     replace_with(path, |file| {
-        write_to(file, ckpt)?;
+        let mut writer = BufWriter::with_capacity(CHECKPOINT_IO_BUF_BYTES, &mut *file);
+        write_to(&mut writer, ckpt)?;
+        writer
+            .flush()
+            .map_err(|e| IoError::io(format!("checkpoint write: {e}"), e))?;
+        drop(writer);
         let pos = file
             .stream_position()
             .map_err(|e| IoError::io(format!("checkpoint write: {e}"), e))?;
@@ -74,13 +82,16 @@ pub fn read_checkpoint_from(file: File) -> Result<CheckpointV1, IoError> {
             "{file_len} bytes exceeds checkpoint cap {MAX_CHECKPOINT_BYTES}"
         )));
     }
-    // Stream records into the decoded checkpoint. The file bytes are not held
-    // beside a second copy of every payload.
-    let mut at = ReadAt {
+    // Stream records into the decoded checkpoint through a bounded BufReader.
+    // The file bytes are not held beside a second copy of every payload.
+    let at = ReadAt {
         file: &file,
         pos: 0,
     };
-    decode_reader(&mut (&mut at).take(file_len), file_len)
+    let cap = usize::try_from(file_len)
+        .map_or(CHECKPOINT_IO_BUF_BYTES, |l| l.min(CHECKPOINT_IO_BUF_BYTES));
+    let mut reader = BufReader::with_capacity(cap, at.take(file_len));
+    decode_reader(&mut reader, file_len)
 }
 
 pub fn encode_checkpoint(ckpt: &CheckpointV1) -> Result<Vec<u8>, IoError> {
@@ -194,13 +205,11 @@ fn decode_reader(reader: &mut impl Read, len: u64) -> Result<CheckpointV1, IoErr
         r: reader,
         left: len,
     };
-    let prefix = c.take_vec(12)?;
+    let prefix = c.take_array::<12>()?;
     read_prefix(&prefix).map_err(|e| IoError::new(e.to_string()))?;
     let config = c.take_lp()?;
-    let mut tokenizer_hash = [0u8; 32];
-    tokenizer_hash.copy_from_slice(&c.take_vec(32)?);
-    let mut git_sha = [0u8; 20];
-    git_sha.copy_from_slice(&c.take_vec(20)?);
+    let tokenizer_hash = c.take_array::<32>()?;
+    let git_sha = c.take_array::<20>()?;
     let step = c.u64()?;
     let data_cursor = DataCursor {
         shard: c.u64()?,
@@ -340,18 +349,25 @@ impl<R: Read> In<'_, R> {
         Ok(buf)
     }
 
+    fn take_array<const N: usize>(&mut self) -> Result<[u8; N], IoError> {
+        let n = N as u64;
+        if n > self.left {
+            return Err(IoError::new("truncated checkpoint"));
+        }
+        let mut buf = [0u8; N];
+        self.r
+            .read_exact(&mut buf)
+            .map_err(|e| IoError::io(format!("truncated checkpoint: {e}"), e))?;
+        self.left -= n;
+        Ok(buf)
+    }
+
     fn u32(&mut self) -> Result<u32, IoError> {
-        let s = self.take_vec(4)?;
-        let mut a = [0u8; 4];
-        a.copy_from_slice(&s);
-        Ok(u32::from_le_bytes(a))
+        Ok(u32::from_le_bytes(self.take_array::<4>()?))
     }
 
     fn u64(&mut self) -> Result<u64, IoError> {
-        let s = self.take_vec(8)?;
-        let mut a = [0u8; 8];
-        a.copy_from_slice(&s);
-        Ok(u64::from_le_bytes(a))
+        Ok(u64::from_le_bytes(self.take_array::<8>()?))
     }
 
     fn take_lp(&mut self) -> Result<Vec<u8>, IoError> {

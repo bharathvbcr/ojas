@@ -996,3 +996,22 @@ mod metal {
         assert_same_bits(&c, &read_adapter_checkpoint(&dir, &expected(&c)).unwrap());
     }
 }
+
+#[test]
+fn write_adapter_checkpoint_digests_matches_file_sha256() {
+    let t = Tmp::new();
+    let c = checkpoint(5);
+    let dir = t.ckpt();
+    let digests = ojas_model::qwen35::adapters::write_adapter_checkpoint_digests(&dir, &c).unwrap();
+    assert_eq!(digests.len(), 2);
+    assert_eq!(digests[0].0, ADAPTERS_FILE);
+    assert_eq!(digests[1].0, MOMENTS_FILE);
+    for (name, streaming_hex) in &digests {
+        let on_disk = ojas_io::sha256::file_sha256_hex(&dir.join(name)).unwrap();
+        assert_eq!(
+            streaming_hex, &on_disk,
+            "streaming SHA-256 of {name} must match disk file"
+        );
+    }
+    assert_same_bits(&c, &read_adapter_checkpoint(&dir, &expected(&c)).unwrap());
+}
