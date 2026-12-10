@@ -7,6 +7,8 @@
 @group(0) @binding(4) var<storage, read> x2: array<f32>;
 @group(0) @binding(5) var<storage, read_write> y0: array<f32>;
 @group(0) @binding(6) var<storage, read_write> yu: array<u32>;
+@group(0) @binding(7) var<storage, read> u0: array<u32>;
+@group(0) @binding(8) var<storage, read_write> y1: array<f32>;
 
 const CHUNK: u32 = 4096u;
 
@@ -251,4 +253,233 @@ fn topk_rows(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg:
         // Every lane has read the pick before the next round overwrites it.
         workgroupBarrier();
     }
+}
+
+// ---- Axis reduction, broadcast backward reduction, seq_mean, and LN col sums ----
+
+// Two-stage deterministic reduction over axis_len of [outer, axis_len, inner].
+// One workgroup of 256 lanes per (output_idx, chunk).
+// Words: 0 outputs (outer * inner), 1 axis_len, 2 inner, 3 chunks, 4 divisor_bits (0.0 => don't divide, i.e. partial or sum).
+@compute @workgroup_size(256, 1, 1)
+fn reduce_axis_partial(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let g = flat_group(wg, nwg);
+    let outputs = pw(0u);
+    let axis_len = pw(1u);
+    let inner = pw(2u);
+    let chunks = pw(3u);
+    if (g >= outputs * chunks) { return; }
+    let out_idx = g / chunks;
+    let ch = g % chunks;
+    let o = out_idx / inner;
+    let inn = out_idx % inner;
+    let base = o * axis_len * inner + inn;
+    let start = ch * CHUNK;
+    var acc = 0.0;
+    for (var j = 0u; j < CHUNK / 256u; j = j + 1u) {
+        let a = start + j * 256u + lid.x;
+        if (a < axis_len) {
+            let v = x0[base + a * inner];
+            report(v);
+            acc = acc + v;
+        }
+    }
+    let total = tree_sum(lid.x, acc);
+    if (lid.x == 0u) {
+        if (chunks == 1u) {
+            var out = total;
+            if (pw(4u) != 0u) { out = total / pf(4u); }
+            report(out);
+            y0[out_idx] = out;
+        } else {
+            y0[g] = total;
+        }
+    }
+}
+
+// Stage two of reduce_axis: one workgroup per output_idx sums `chunks` partials.
+// Words: 0 outputs, 1 chunks, 2 divisor_bits (0u => sum, else mean divisor).
+@compute @workgroup_size(256, 1, 1)
+fn reduce_axis_finish(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let out_idx = flat_group(wg, nwg);
+    let outputs = pw(0u);
+    let chunks = pw(1u);
+    if (out_idx >= outputs) { return; }
+    let base = out_idx * chunks;
+    var acc = 0.0;
+    for (var ch = lid.x; ch < chunks; ch = ch + 256u) {
+        acc = acc + x0[base + ch];
+    }
+    let total = tree_sum(lid.x, acc);
+    if (lid.x == 0u) {
+        var out = total;
+        if (pw(2u) != 0u) { out = total / pf(2u); }
+        report(out);
+        y0[out_idx] = out;
+    }
+}
+
+// Backward of reduce_sum / reduce_mean: gather [outer, axis_len, inner] from [outer, inner].
+// Words: 0 elems, 1 axis_len, 2 inner, 3 divisor_bits (0u => sum, else mean divisor).
+@compute @workgroup_size(256, 1, 1)
+fn reduce_axis_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = flat_group(wg, nwg) * 256u + lid.x;
+    if (i >= pw(0u)) { return; }
+    let axis_len = pw(1u);
+    let inner = pw(2u);
+    let o = i / (axis_len * inner);
+    let inn = i % inner;
+    let v = x0[o * inner + inn];
+    report(v);
+    var out = v;
+    if (pw(3u) != 0u) { out = v / pf(3u); }
+    report(out);
+    y0[i] = out;
+}
+
+// Broadcast backward reduction over reduced axes.
+// Words: 0 out_elems, 1 red_elems, 2 chunks, 3 kept_rank, 4 red_rank, 5 is_mul (0=add, 1=mul).
+// u0 layout:
+//   [0..kept_rank]: kept extents
+//   [kept_rank..2*kept_rank]: kept strides in grad_out (x0)
+//   [2*kept_rank..3*kept_rank]: kept strides in other (x1)
+//   [base_r..base_r+red_rank]: red extents
+//   [base_r+red_rank..base_r+2*red_rank]: red strides in grad_out (x0)
+//   [base_r+2*red_rank..base_r+3*red_rank]: red strides in other (x1)
+@compute @workgroup_size(256, 1, 1)
+fn bcast_reduce_partial(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let g = flat_group(wg, nwg);
+    let out_elems = pw(0u);
+    let red_elems = pw(1u);
+    let chunks = pw(2u);
+    if (g >= out_elems * chunks) { return; }
+    let out_idx = g / chunks;
+    let ch = g % chunks;
+    let kr = pw(3u);
+    let rr = pw(4u);
+    let is_mul = pw(5u);
+
+    var rem_k = out_idx;
+    var base_o = 0u;
+    var base_other = 0u;
+    for (var a = kr; a > 0u; a = a - 1u) {
+        let ax = a - 1u;
+        let ext = u0[ax];
+        let coord = rem_k % ext;
+        rem_k = rem_k / ext;
+        base_o = base_o + coord * u0[kr + ax];
+        base_other = base_other + coord * u0[2u * kr + ax];
+    }
+
+    let br = 3u * kr;
+    let start = ch * CHUNK;
+    var acc = 0.0;
+    for (var j = 0u; j < CHUNK / 256u; j = j + 1u) {
+        let r = start + j * 256u + lid.x;
+        if (r < red_elems) {
+            var rem_r = r;
+            var oi = base_o;
+            var oti = base_other;
+            for (var a = rr; a > 0u; a = a - 1u) {
+                let ax = a - 1u;
+                let ext = u0[br + ax];
+                let coord = rem_r % ext;
+                rem_r = rem_r / ext;
+                oi = oi + coord * u0[br + rr + ax];
+                oti = oti + coord * u0[br + 2u * rr + ax];
+            }
+            let gv = x0[oi];
+            report(gv);
+            if (is_mul != 0u) {
+                let ov = x1[oti];
+                report(ov);
+                acc = acc + gv * ov;
+            } else {
+                acc = acc + gv;
+            }
+        }
+    }
+    let total = tree_sum(lid.x, acc);
+    if (lid.x == 0u) {
+        if (chunks == 1u) {
+            report(total);
+            y0[out_idx] = total;
+        } else {
+            y0[g] = total;
+        }
+    }
+}
+
+// seq_mean_fwd: x0 [B, T, D], u0 = key_lens [B], y0 = [B, D].
+// Words: 0 batch*dim, 1 seq, 2 dim.
+@compute @workgroup_size(256, 1, 1)
+fn seq_mean_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = flat_group(wg, nwg) * 256u + lid.x;
+    if (i >= pw(0u)) { return; }
+    let seq = pw(1u);
+    let dim = pw(2u);
+    let b = i / dim;
+    let d = i % dim;
+    let count = min(u0[b], seq);
+    if (count == 0u) {
+        y0[i] = 0.0;
+        return;
+    }
+    var acc = 0.0;
+    let base = b * seq * dim + d;
+    for (var t = 0u; t < count; t = t + 1u) {
+        acc = acc + x0[base + t * dim];
+    }
+    let out = acc / f32(count);
+    report(out);
+    y0[i] = out;
+}
+
+// seq_mean_bwd: x0 = grad [B, D], u0 = key_lens [B], y0 = dx [B, T, D].
+// Words: 0 batch*seq*dim, 1 seq, 2 dim.
+@compute @workgroup_size(256, 1, 1)
+fn seq_mean_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = flat_group(wg, nwg) * 256u + lid.x;
+    if (i >= pw(0u)) { return; }
+    let seq = pw(1u);
+    let dim = pw(2u);
+    let d = i % dim;
+    let bt = i / dim;
+    let b = bt / seq;
+    let t = bt % seq;
+    let count = min(u0[b], seq);
+    let g = x0[b * dim + d];
+    report(g);
+    if (t < count) {
+        let out = g / f32(count);
+        report(out);
+        y0[i] = out;
+    } else {
+        y0[i] = 0.0;
+    }
+}
+
+// LayerNorm dw and db column partial sums. Grid (cols / 256, chunks).
+// x0 = grad_output [rows, cols], x1 = x [rows, cols], x2 = stats [rows * 2] (mean, rstd interleaved).
+// y0 = dw_partial [chunks, cols], y1 = db_partial [chunks, cols].
+// Words: 0 rows, 1 cols, 2 rows per chunk.
+@compute @workgroup_size(256, 1, 1)
+fn ln_col_partial(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let rows = pw(0u);
+    let cols = pw(1u);
+    let per = pw(2u);
+    let c = wg.x * 256u + lid.x;
+    if (c >= cols) { return; }
+    let r0 = wg.y * per;
+    let r1 = min(rows, r0 + per);
+    var acc_w = 0.0;
+    var acc_b = 0.0;
+    for (var r = r0; r < r1; r = r + 1u) {
+        let idx = r * cols + c;
+        let gy = x0[idx];
+        let xhat = (x1[idx] - x2[r * 2u]) * x2[r * 2u + 1u];
+        acc_w = acc_w + gy * xhat;
+        acc_b = acc_b + gy;
+    }
+    y0[wg.y * cols + c] = acc_w;
+    y1[wg.y * cols + c] = acc_b;
 }

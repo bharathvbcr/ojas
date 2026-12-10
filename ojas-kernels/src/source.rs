@@ -45,6 +45,8 @@ const FAULT: &str = include_str!("wgsl/fault.wgsl");
 const CLIP: &str = include_str!("wgsl/clip.wgsl");
 const HYBRID: &str = include_str!("wgsl/hybrid.wgsl");
 const GDN: &str = include_str!("wgsl/gdn.wgsl");
+const GENERAL_ATTENTION: &str = include_str!("wgsl/general_attention.wgsl");
+const SPATIAL: &str = include_str!("wgsl/spatial.wgsl");
 
 /// Most gradients one multi-tensor norm or scale dispatch binds.
 pub const CLIP_MAX_SLOTS: u32 = 16;
@@ -107,6 +109,11 @@ pub enum WgslModule {
     /// The gated delta rule's forward and backward stages, each entry within
     /// seven data bindings.
     Gdn,
+    /// General scaled dot-product attention (bidirectional/causal, Tq != Tk,
+    /// window/radius, broadcast bias, per-batch key_lens, GQA, D <= 256).
+    GeneralAttention,
+    /// Spatial (2D vision + interleaved RoPE) kernels, gather-only backwards.
+    Spatial,
 }
 
 /// The multi-tensor clip template with `k` gradient bindings of each kind.
@@ -393,6 +400,14 @@ pub fn wgsl_module(module: WgslModule) -> Result<String, OjasError> {
             src.push_str(TREE);
             src.push_str(GDN);
         }
+        WgslModule::GeneralAttention => {
+            src.push_str(TREE);
+            src.push_str(GENERAL_ATTENTION);
+        }
+        WgslModule::Spatial => {
+            src.push_str(TREE);
+            src.push_str(SPATIAL);
+        }
     }
     Ok(src)
 }
@@ -420,6 +435,8 @@ mod tests {
             WgslModule::Clip(CLIP_MAX_SLOTS),
             WgslModule::Hybrid,
             WgslModule::Gdn,
+            WgslModule::GeneralAttention,
+            WgslModule::Spatial,
         ] {
             let src = wgsl_module(module).unwrap();
             assert!(

@@ -199,6 +199,34 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
     ),
     ("decay_fwd", GridKind::Folded("lane i >= word 0 (elements)")),
     ("decay_bwd", GridKind::Folded("lane i >= word 0 (elements)")),
+    ("relu_fwd", GridKind::Folded("lane i >= word 0 (elements)")),
+    ("relu_bwd", GridKind::Folded("lane i >= word 0 (elements)")),
+    ("tanh_fwd", GridKind::Folded("lane i >= word 0 (elements)")),
+    ("tanh_bwd", GridKind::Folded("lane i >= word 0 (elements)")),
+    (
+        "gelu_erf_fwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "gelu_erf_bwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "gelu_tanh_fwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "gelu_tanh_bwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "bias_add_rows",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "bcast_binary",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
     // hybrid.wgsl: one lane per element, or one workgroup per row.
     ("conv1d_fwd", GridKind::Folded("lane i >= word 0 (elements)")),
     ("conv1d_dpre", GridKind::Folded("lane i >= word 0 (elements)")),
@@ -283,7 +311,17 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
         "narrow_bf16",
         GridKind::Folded("lane 2 * j >= word 0 (elements)"),
     ),
-    // norm.wgsl: `256 / width` rows per workgroup.
+    (
+        "concat_part",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    ("slice_fwd", GridKind::Folded("lane i >= word 0 (elements)")),
+    ("slice_bwd", GridKind::Folded("lane i >= word 0 (elements)")),
+    (
+        "fill_words",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    // norm.wgsl: `256 / width` rows per workgroup, or spatial norm reductions.
     (
         "rms_fwd",
         GridKind::Folded("first row of the workgroup >= word 0 (rows)"),
@@ -291,6 +329,106 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
     (
         "rms_bwd",
         GridKind::Folded("first row of the workgroup >= word 0 (rows)"),
+    ),
+    (
+        "layer_norm_fwd",
+        GridKind::Folded("first row of the workgroup >= word 0 (rows)"),
+    ),
+    (
+        "layer_norm_bwd_rows",
+        GridKind::Folded("first row of the workgroup >= word 0 (rows)"),
+    ),
+    (
+        "softmax_fwd",
+        GridKind::Folded("first row of the workgroup >= word 0 (rows)"),
+    ),
+    (
+        "softmax_bwd",
+        GridKind::Folded("first row of the workgroup >= word 0 (rows)"),
+    ),
+    (
+        "l2_norm_fwd",
+        GridKind::Folded("first row of the workgroup >= word 0 (rows)"),
+    ),
+    (
+        "l2_norm_bwd",
+        GridKind::Folded("first row of the workgroup >= word 0 (rows)"),
+    ),
+    (
+        "bn_sum_partial",
+        GridKind::Exact("grid (chunks, channels) are exact; bounds checked"),
+    ),
+    (
+        "bn_mean_finish",
+        GridKind::Folded("workgroup c >= word 0 (channels)"),
+    ),
+    (
+        "bn_var_partial",
+        GridKind::Exact("grid (chunks, channels) are exact; bounds checked"),
+    ),
+    (
+        "bn_stats_finish",
+        GridKind::Folded("workgroup c >= word 0 (channels)"),
+    ),
+    (
+        "bn_eval_stats",
+        GridKind::Folded("lane c >= word 0 (channels)"),
+    ),
+    ("bn_apply", GridKind::Folded("lane i >= word 0 (elements)")),
+    (
+        "bn_bwd_partial",
+        GridKind::Exact("grid (chunks, channels) are exact; bounds checked"),
+    ),
+    (
+        "bn_bwd_finish",
+        GridKind::Folded("workgroup c >= word 0 (channels)"),
+    ),
+    ("bn_bwd_dx", GridKind::Folded("lane i >= word 0 (elements)")),
+    (
+        "gn_sum_partial",
+        GridKind::Exact("grid (chunks, N*G) are exact; bounds checked"),
+    ),
+    (
+        "gn_mean_finish",
+        GridKind::Folded("workgroup row >= word 0 (N*G)"),
+    ),
+    (
+        "gn_var_partial",
+        GridKind::Exact("grid (chunks, N*G) are exact; bounds checked"),
+    ),
+    (
+        "gn_rstd_finish",
+        GridKind::Folded("workgroup row >= word 0 (N*G)"),
+    ),
+    ("gn_apply", GridKind::Folded("lane i >= word 0 (elements)")),
+    (
+        "gn_bwd_group_partial",
+        GridKind::Exact("grid (chunks, N*G) are exact; bounds checked"),
+    ),
+    (
+        "gn_bwd_group_finish",
+        GridKind::Folded("workgroup row >= word 0 (N*G)"),
+    ),
+    ("gn_bwd_dx", GridKind::Folded("lane i >= word 0 (elements)")),
+    (
+        "gn_bwd_chan_partial",
+        GridKind::Exact("grid (chunks, channels) are exact; bounds checked"),
+    ),
+    (
+        "chan_pair_finish",
+        GridKind::Folded("workgroup c >= word 0 (channels)"),
+    ),
+    (
+        "cln_fwd",
+        GridKind::Folded("first row of the workgroup >= word 0 (N*S)"),
+    ),
+    (
+        "cln_bwd_pos",
+        GridKind::Folded("first row of the workgroup >= word 0 (N*S)"),
+    ),
+    (
+        "cln_bwd_chan_partial",
+        GridKind::Exact("grid (chunks, channels) are exact; bounds checked"),
     ),
     // optim.wgsl: one lane per element.
     (
@@ -353,6 +491,112 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
         GridKind::Exact(
             "grid (cols / 256, row chunks) are the real axes, the chunks sized to fit the y limit; lane c >= cols returns",
         ),
+    ),
+    (
+        "reduce_axis_partial",
+        GridKind::Folded("workgroup g >= out_elems * chunks"),
+    ),
+    (
+        "reduce_axis_finish",
+        GridKind::Folded("workgroup out_idx >= word 0 (out_elems)"),
+    ),
+    (
+        "reduce_axis_bwd",
+        GridKind::Folded("lane i >= word 0 (in_elems)"),
+    ),
+    (
+        "bcast_reduce_partial",
+        GridKind::Folded("workgroup g >= out_elems * chunks"),
+    ),
+    (
+        "seq_mean_fwd",
+        GridKind::Folded("workgroup row >= word 0 (batch * dim)"),
+    ),
+    (
+        "seq_mean_bwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "ln_col_partial",
+        GridKind::Exact("grid (cols / 256, row chunks) are exact; lane c >= cols returns"),
+    ),
+    // general_attention.wgsl.
+    (
+        "gen_attn_fwd",
+        GridKind::Folded("workgroup row >= word 12 (B * H * Tq)"),
+    ),
+    (
+        "gen_attn_bwd_delta",
+        GridKind::Folded("workgroup row >= word 12 (B * H * Tq)"),
+    ),
+    (
+        "gen_attn_bwd_dq",
+        GridKind::Folded("workgroup row >= word 12 (B * H * Tq)"),
+    ),
+    (
+        "gen_attn_bwd_dv",
+        GridKind::Folded("workgroup krow >= B * Hkv * Tk"),
+    ),
+    (
+        "gen_attn_bwd_dk",
+        GridKind::Folded("workgroup krow >= B * Hkv * Tk"),
+    ),
+    (
+        "gen_attn_bwd_dbias",
+        GridKind::Folded("workgroup idx >= Bb * Hb * Tqb * Tk"),
+    ),
+    // spatial.wgsl.
+    ("im2col", GridKind::Folded("lane idx >= total")),
+    ("col2im", GridKind::Folded("lane idx >= total")),
+    ("nchw_from_npc", GridKind::Folded("lane idx >= batch * ch * p")),
+    ("npc_from_nchw", GridKind::Folded("lane idx >= batch * ch * p")),
+    (
+        "chan_sum_partial",
+        GridKind::Exact("grid (chunks, channels) are exact; bounds checked"),
+    ),
+    (
+        "chan_sum_finish",
+        GridKind::Folded("workgroup c >= word 0 (channels)"),
+    ),
+    (
+        "dwconv_fwd",
+        GridKind::Folded("lane idx >= batch * ch * oh * ow"),
+    ),
+    (
+        "dwconv_bwd_dx",
+        GridKind::Folded("lane idx >= batch * ch * h * w"),
+    ),
+    (
+        "dwconv_bwd_dw",
+        GridKind::Folded("workgroup w_idx >= ch * kh * kw"),
+    ),
+    (
+        "max_pool2d_fwd",
+        GridKind::Folded("lane idx >= planes * oh * ow"),
+    ),
+    (
+        "max_pool2d_bwd",
+        GridKind::Folded("lane idx >= planes * h * w"),
+    ),
+    (
+        "avg_pool2d_fwd",
+        GridKind::Folded("lane idx >= planes * oh * ow"),
+    ),
+    (
+        "avg_pool2d_bwd",
+        GridKind::Folded("lane idx >= planes * h * w"),
+    ),
+    (
+        "bilinear_fwd",
+        GridKind::Folded("lane idx >= planes * oh * ow"),
+    ),
+    (
+        "bilinear_bwd",
+        GridKind::Folded("lane idx >= planes * h * w"),
+    ),
+    (
+        "rope_interleaved",
+        GridKind::Folded("lane idx >= rows * half"),
     ),
     // clip.wgsl.
     (
@@ -780,6 +1024,8 @@ mod tests {
             WgslModule::Clip(1),
             WgslModule::Hybrid,
             WgslModule::Gdn,
+            WgslModule::GeneralAttention,
+            WgslModule::Spatial,
         ]
         .into_iter()
         .map(|m| (format!("{m:?}"), wgsl_module(m).unwrap()))
