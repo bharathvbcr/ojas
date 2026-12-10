@@ -2892,6 +2892,46 @@ pub trait BackendModule: BackendCore {
         let _ = (packed, scales, biases, spec);
         Err(unsupported_op(self.id(), "dequant_affine_bf16"))
     }
+
+    /// Fused quantised linear forward: `y = input @ dequant(packed, scales, biases)^T`.
+    ///
+    /// Validated at the boundary by [`linear_q_forward_dims`](crate::linear_q_forward_dims).
+    /// The default composes [`Self::dequant_affine_bf16`] and [`Self::linear_forward`]; a GPU
+    /// backend may override it to dequantise tiles on the fly without materialising a full
+    /// `[out, in]` weight buffer.
+    fn linear_q_forward(
+        &self,
+        input: &Tensor,
+        packed: &Tensor,
+        scales: &Tensor,
+        biases: &Tensor,
+        spec: crate::AffineSpec,
+    ) -> Result<Tensor, OjasError> {
+        crate::linear_q_forward_dims(input, packed, scales, biases, spec)?;
+        let w = self.dequant_affine_bf16(packed, scales, biases, spec)?;
+        self.linear_forward(input, &w)
+    }
+
+    /// Fused quantised linear backward-input: `dx = grad_output @ dequant(packed, scales, biases)`.
+    ///
+    /// Validated at the boundary by
+    /// [`linear_q_backward_input_dims`](crate::linear_q_backward_input_dims). The default composes
+    /// [`Self::dequant_affine_bf16`] and [`Self::linear_backward_input`]; a GPU backend may
+    /// override it to dequantise tiles on the fly without materialising a full `[out, in]` weight
+    /// buffer. No weight gradient is computed because quantised codes are integers.
+    fn linear_q_backward_input(
+        &self,
+        input: &Tensor,
+        packed: &Tensor,
+        scales: &Tensor,
+        biases: &Tensor,
+        spec: crate::AffineSpec,
+        grad_output: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        crate::linear_q_backward_input_dims(input, packed, scales, biases, spec, grad_output)?;
+        let w = self.dequant_affine_bf16(packed, scales, biases, spec)?;
+        self.linear_backward_input(input, &w, grad_output)
+    }
 }
 
 /// Nanolab-default training ops.
@@ -3069,6 +3109,8 @@ macro_rules! with_backend_methods {
             op fn cached_attention_forward(&self, q: &$crate::Tensor, k_cache: &$crate::Tensor, v_cache: &$crate::Tensor, kv_len: usize, window: Option<usize>) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn kv_cache_write(&self, cache: &mut $crate::Tensor, src: &$crate::Tensor, at: usize) -> Result<(), $crate::OjasError>;
             op fn dequant_affine_bf16(&self, packed: &$crate::Tensor, scales: &$crate::Tensor, biases: &$crate::Tensor, spec: $crate::AffineSpec) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn linear_q_forward(&self, input: &$crate::Tensor, packed: &$crate::Tensor, scales: &$crate::Tensor, biases: &$crate::Tensor, spec: $crate::AffineSpec) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn linear_q_backward_input(&self, input: &$crate::Tensor, packed: &$crate::Tensor, scales: &$crate::Tensor, biases: &$crate::Tensor, spec: $crate::AffineSpec, grad_output: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn argmax_rows(&self, x: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn topk_rows(&self, x: &$crate::Tensor, k: usize) -> Result<($crate::Tensor, $crate::Tensor), $crate::OjasError>;
             op fn cast_bf16(&self, tensor: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
@@ -3239,6 +3281,8 @@ macro_rules! emit_in_group {
     (module, cached_attention_forward, $($then:tt)*) => { $($then)* };
     (module, kv_cache_write, $($then:tt)*) => { $($then)* };
     (module, dequant_affine_bf16, $($then:tt)*) => { $($then)* };
+    (module, linear_q_forward, $($then:tt)*) => { $($then)* };
+    (module, linear_q_backward_input, $($then:tt)*) => { $($then)* };
     // A method of another group emits nothing. One arm per known group, so
     // a misspelled target group falls through to the `compile_error!` below
     // instead of silently emitting nothing for every method.
@@ -4273,6 +4317,8 @@ pub(crate) mod tests {
             op(backend.cached_attention_forward(&t, &t, &t, 1, None)),
             op(backend.kv_cache_write(&mut m, &t, 0)),
             op(backend.dequant_affine_bf16(&t, &t, &t, crate::AffineSpec::q8())),
+            op(backend.linear_q_forward(&t, &t, &t, &t, crate::AffineSpec::q8())),
+            op(backend.linear_q_backward_input(&t, &t, &t, &t, crate::AffineSpec::q8(), &t)),
             op(backend.argmax_rows(&t)),
             op(backend.topk_rows(&t, 1)),
             op(backend.cast_bf16(&t)),
@@ -4391,6 +4437,8 @@ pub(crate) mod tests {
             "cached_attention_forward",
             "kv_cache_write",
             "dequant_affine_bf16",
+            "linear_q_forward",
+            "linear_q_backward_input",
             "argmax_rows",
             "topk_rows",
             "cast_bf16",
@@ -4568,6 +4616,8 @@ pub(crate) mod tests {
                     "cached_attention_forward",
                     "kv_cache_write",
                     "dequant_affine_bf16",
+                    "linear_q_forward",
+                    "linear_q_backward_input",
                 ],
             ),
         ];

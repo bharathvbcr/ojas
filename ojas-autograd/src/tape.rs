@@ -1700,11 +1700,10 @@ impl<B: Backend> Tape<B> {
                 (y, Rec::Embed { table, ids })
             }
             Rec::Linear { x, w } => (be.linear_forward(&v[x], &v[w])?, rec),
-            Rec::LinearQ { x, ref q } => {
-                // The dequantised weight lives for this arm only: it is never pushed.
-                let w = be.dequant_affine_bf16(q.packed(), q.scales(), q.biases(), q.spec())?;
-                (be.linear_forward(&v[x], &w)?, rec)
-            }
+            Rec::LinearQ { x, ref q } => (
+                be.linear_q_forward(&v[x], q.packed(), q.scales(), q.biases(), q.spec())?,
+                rec,
+            ),
             Rec::Rms { x, w, eps } => (be.rms_norm_forward(&v[x], &v[w], eps)?, rec),
             Rec::Rope { x, cos, sin } => {
                 let y = be.rope_half_split_forward(&v[x], &cos, &sin)?;
@@ -2264,13 +2263,14 @@ impl<B: Backend> Tape<B> {
             }
             Rec::LinearQ { x, q } => {
                 let xv = self.values[x].clone();
-                let wv = self.backend.dequant_affine_bf16(
+                let gx = self.backend.linear_q_backward_input(
+                    &xv,
                     q.packed(),
                     q.scales(),
                     q.biases(),
                     q.spec(),
+                    grad,
                 )?;
-                let gx = self.backend.linear_backward_input(&xv, &wv, grad)?;
                 self.acc(x, gx)
             }
             // A frozen input with a trainable weight: no input gradient is
