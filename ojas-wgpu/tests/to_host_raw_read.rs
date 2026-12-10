@@ -20,7 +20,7 @@ use ojas_wgpu::WgpuBackend;
 
 fn nonfinite_op(r: Result<impl std::fmt::Debug, OjasError>) -> &'static str {
     match r {
-        Err(OjasError::NonFinite { op }) => op,
+        Err(OjasError::NonFinite { op, .. }) => op,
         other => panic!("expected NonFinite, got {other:?}"),
     }
 }

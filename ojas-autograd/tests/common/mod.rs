@@ -133,6 +133,7 @@ impl Resident {
                 None => Ok(t.clone()),
                 found => Err(OjasError::Placement {
                     op,
+                    operand: "tensor",
                     expected: None,
                     found,
                 }),
@@ -140,6 +141,7 @@ impl Resident {
         }
         let placement = OjasError::Placement {
             op,
+            operand: "tensor",
             expected: Some(self.id),
             found: t.device(),
         };
@@ -211,6 +213,7 @@ impl BackendCore for Resident {
             Some(found) if found == self.id => Ok(tensor.clone()),
             found => Err(OjasError::Placement {
                 op: "Resident::upload",
+                operand: "tensor",
                 expected: Some(self.id),
                 found,
             }),

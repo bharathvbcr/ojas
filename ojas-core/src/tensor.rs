@@ -292,9 +292,12 @@ fn try_copy<T: Copy>(src: &[T]) -> Result<Vec<T>, OjasError> {
     let mut v = Vec::new();
     if v.try_reserve_exact(src.len()).is_err() {
         return Err(OjasError::CapacityExceeded {
-            requested: std::mem::size_of_val(src) as u64,
-            cap: 0,
-            live: 0,
+            op: "Tensor::try_copy".to_string(),
+            detail: "host allocation failed".to_string(),
+            requested: Some(std::mem::size_of_val(src) as u64),
+            cap: None,
+            live: None,
+            cap_kind: crate::CapacityKind::Budget,
         });
     }
     v.extend_from_slice(src);
@@ -429,9 +432,12 @@ impl Tensor {
             // Release first so `live` does not count the refused request.
             drop(reservation);
             return Err(OjasError::CapacityExceeded {
-                requested: nbytes_u64,
-                cap: budget.cap_bytes(),
-                live: budget.live_bytes()?,
+                op: "Tensor::zeros".to_string(),
+                detail: "host allocation failed".to_string(),
+                requested: Some(nbytes_u64),
+                cap: Some(budget.cap_bytes()),
+                live: Some(budget.live_bytes()?),
+                cap_kind: crate::CapacityKind::Budget,
             });
         };
         let tensor = Self {
@@ -473,9 +479,12 @@ impl Tensor {
         let Some(mut data) = HostData::try_with_capacity(dtype, total / dtype.size()) else {
             drop(reservation);
             return Err(OjasError::CapacityExceeded {
-                requested: total_u64,
-                cap: budget.cap_bytes(),
-                live: budget.live_bytes()?,
+                op: OP.to_string(),
+                detail: "host allocation failed".to_string(),
+                requested: Some(total_u64),
+                cap: Some(budget.cap_bytes()),
+                live: Some(budget.live_bytes()?),
+                cap_kind: crate::CapacityKind::Budget,
             }
             .into());
         };
@@ -741,9 +750,12 @@ impl Tensor {
         let mut out = Vec::new();
         if out.try_reserve_exact(len).is_err() {
             return Err(OjasError::CapacityExceeded {
-                requested: len as u64,
-                cap: 0,
-                live: 0,
+                op: OP.to_string(),
+                detail: "host allocation failed".to_string(),
+                requested: Some(len as u64),
+                cap: None,
+                live: None,
+                cap_kind: crate::CapacityKind::Budget,
             });
         }
         out.resize(len, 0);
@@ -772,9 +784,12 @@ impl Tensor {
         let mut buf = Vec::new();
         if buf.try_reserve_exact(per * size).is_err() {
             return Err(OjasError::CapacityExceeded {
-                requested: (per * size) as u64,
-                cap: 0,
-                live: 0,
+                op: OP.to_string(),
+                detail: "host allocation failed".to_string(),
+                requested: Some((per * size) as u64),
+                cap: None,
+                live: None,
+                cap_kind: crate::CapacityKind::Budget,
             });
         }
         fn walk<T: Copy, const N: usize>(
@@ -879,6 +894,7 @@ impl Tensor {
         if let Some(backend) = self.device() {
             return Err(OjasError::Placement {
                 op,
+                operand: "self",
                 expected: None,
                 found: Some(backend),
             });
@@ -915,6 +931,7 @@ impl Tensor {
         if let Some(backend) = self.device() {
             return Err(OjasError::Placement {
                 op,
+                operand: "self",
                 expected: None,
                 found: Some(backend),
             });
@@ -923,6 +940,7 @@ impl Tensor {
             Payload::Host(data) => Ok(data),
             _ => Err(OjasError::Placement {
                 op,
+                operand: "self",
                 expected: None,
                 found: self.device(),
             }),
@@ -938,6 +956,7 @@ impl Tensor {
         if let Some(backend) = self.device() {
             return Err(OjasError::Placement {
                 op,
+                operand: "self",
                 expected: None,
                 found: Some(backend),
             });
@@ -952,11 +971,13 @@ impl Tensor {
             Payload::Host(data) => Ok(data),
             Payload::Device(buf) => Err(OjasError::Placement {
                 op,
+                operand: "self",
                 expected: None,
                 found: Some(buf.backend()),
             }),
             Payload::Mapped(buf) => Err(OjasError::Placement {
                 op,
+                operand: "self",
                 expected: None,
                 found: Some(buf.backend()),
             }),
@@ -1273,6 +1294,7 @@ impl Tensor {
         if self.device().is_none() {
             return Err(OjasError::Placement {
                 op: OP,
+                operand: "self",
                 expected: None,
                 found: None,
             });
@@ -1289,6 +1311,7 @@ impl Tensor {
         match &mut storage.payload {
             Payload::Host(_) => Err(OjasError::Placement {
                 op: OP,
+                operand: "self",
                 expected: None,
                 found: None,
             }),
@@ -1338,6 +1361,7 @@ impl Tensor {
             }
             Payload::Device(buf) => Err(OjasError::Placement {
                 op: "Tensor::host_view",
+                operand: "self",
                 expected: None,
                 found: Some(buf.backend()),
             }),
@@ -1533,9 +1557,12 @@ impl Tensor {
             drop(transient);
             drop(reservation);
             return Err(OjasError::CapacityExceeded {
-                requested: len_u64,
-                cap: budget.cap_bytes(),
-                live: budget.live_bytes()?,
+                op: OP.to_string(),
+                detail: "host allocation failed".to_string(),
+                requested: Some(len_u64),
+                cap: Some(budget.cap_bytes()),
+                live: Some(budget.live_bytes()?),
+                cap_kind: crate::CapacityKind::Budget,
             });
         };
         let mut done = 0usize;
@@ -1932,10 +1959,11 @@ mod tests {
                 requested,
                 cap,
                 live,
+                ..
             } => {
-                assert_eq!(requested, (elems * 4) as u64);
-                assert_eq!(cap, u64::MAX);
-                assert_eq!(live, 16);
+                assert_eq!(requested, Some((elems * 4) as u64));
+                assert_eq!(cap, Some(u64::MAX));
+                assert_eq!(live, Some(16));
             }
             other => panic!("unexpected {other}"),
         }
@@ -2708,10 +2736,12 @@ mod tests {
         let err = t
             .for_each_ne_piece(400, |_| {
                 calls += 1;
-                Err(OjasError::Poisoned)
+                Err(OjasError::Poisoned {
+                    cause: "test".to_string(),
+                })
             })
             .unwrap_err();
-        assert!(matches!(err, OjasError::Poisoned));
+        assert!(matches!(err, OjasError::Poisoned { .. }));
         assert_eq!(calls, 1);
         let dev = Tensor::from_device(fake(&[1.0], false), &[1], DType::F32, &budget).unwrap();
         assert!(matches!(
@@ -2808,8 +2838,8 @@ mod tests {
         assert!(matches!(
             t.to_host(&tight),
             Err(OjasError::CapacityExceeded {
-                requested: 24,
-                live: 48,
+                requested: Some(24),
+                live: Some(48),
                 ..
             })
         ));

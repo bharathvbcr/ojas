@@ -178,7 +178,13 @@ fn topk_rows_default_refuses_nonfinite_and_bad_k() {
         let x = Tensor::from_f32(&host, &[ROWS, COLS], &Budget::new(1 << 30)).unwrap();
         let err = be.topk_rows(&x, 7).unwrap_err();
         assert!(
-            matches!(err, OjasError::NonFinite { op: "topk_rows" }),
+            matches!(
+                err,
+                OjasError::NonFinite {
+                    op: "topk_rows",
+                    ..
+                }
+            ),
             "{bad}: {err:?}"
         );
         host[3 * COLS + 17] = keep;

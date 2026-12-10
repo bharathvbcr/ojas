@@ -240,7 +240,7 @@ fn residual_add_backward_is_one_dispatch_that_checks_every_input() {
             let r = g.residual_add_backward(&dev[0], &dev[1], &dev[2]);
             assert!(r.is_ok(), "the fault is deferred: {r:?}");
             match g.sync() {
-                Err(ojas_core::OjasError::NonFinite { op }) => {
+                Err(ojas_core::OjasError::NonFinite { op, .. }) => {
                     assert_eq!(op, OP, "input {slot}, {bad}")
                 }
                 other => panic!("input {slot}, {bad}: {other:?}"),
@@ -287,7 +287,7 @@ fn scale_grad_of_a_sole_owner_is_in_place_and_charges_no_transient() {
     // A non-finite scale is refused at the call and writes nothing.
     for bad in [f32::NAN, f32::INFINITY] {
         match g.scale_grad(&mut grad, bad) {
-            Err(ojas_core::OjasError::NonFinite { op }) => assert_eq!(op, OP),
+            Err(ojas_core::OjasError::NonFinite { op, .. }) => assert_eq!(op, OP),
             other => panic!("{bad}: {other:?}"),
         }
     }
@@ -302,7 +302,9 @@ fn scale_grad_of_a_sole_owner_is_in_place_and_charges_no_transient() {
         let keep = shared.then(|| big.clone());
         assert!(g.scale_grad(&mut big, 4.0).is_ok(), "the fault is deferred");
         match g.sync() {
-            Err(ojas_core::OjasError::NonFinite { op }) => assert_eq!(op, OP, "shared {shared}"),
+            Err(ojas_core::OjasError::NonFinite { op, .. }) => {
+                assert_eq!(op, OP, "shared {shared}")
+            }
             other => panic!("shared {shared}: {other:?}"),
         }
         drop(keep);
@@ -383,7 +385,7 @@ fn a_nan_in_a_late_slot_group_is_found_and_scales_nothing() {
     hg[37] = Tensor::from_f32(&v, &[100], host_budget()).unwrap();
     let mut dg: Vec<Tensor> = hg.iter().map(|t| g.upload(t).unwrap()).collect();
     match g.clip_grad_norm(&mut dg, 1e-3) {
-        Err(ojas_core::OjasError::NonFinite { op }) => assert_eq!(op, "clip_grad_norm"),
+        Err(ojas_core::OjasError::NonFinite { op, .. }) => assert_eq!(op, "clip_grad_norm"),
         other => panic!("{other:?}"),
     }
     let first = g.download(&dg[0]).unwrap().to_f32_vec().unwrap();

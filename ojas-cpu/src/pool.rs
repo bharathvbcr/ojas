@@ -671,7 +671,10 @@ mod tests {
                 let out = pool
                     .run(count, move |i| {
                         if i % 2 == 0 {
-                            Err(OjasError::NonFinite { op: "test" })
+                            Err(OjasError::NonFinite {
+                                op: "test",
+                                detail: None,
+                            })
                         } else {
                             Ok(held.len() + i)
                         }

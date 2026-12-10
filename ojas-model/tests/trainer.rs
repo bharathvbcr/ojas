@@ -213,7 +213,7 @@ fn an_all_ignored_batch_is_non_finite_and_changes_nothing() {
     let mut bad = batch(1);
     bad.y.iter_mut().for_each(|v| *v = 7);
     let err = t.step_tokens(&[bad]).unwrap_err();
-    assert!(matches!(err, OjasError::NonFinite { .. }), "{err:?}");
+    assert!(matches!(err, OjasError::EmptyTargetBatch { .. }), "{err:?}");
     assert_untouched(&t, &before, &err);
     t.step_tokens(&[batch(1)]).unwrap();
     assert_eq!(t.step_count(), 1);
@@ -330,9 +330,9 @@ fn an_optimizer_or_sync_fault_poisons_and_later_steps_refuse() {
         assert_eq!(t.step_count(), 1, "{op}");
         assert_eq!(t.cursor(), cursor, "{op}");
         t.backend().clear_fault();
-        assert!(matches!(t.step(), Err(OjasError::Poisoned)), "{op}");
+        assert!(matches!(t.step(), Err(OjasError::Poisoned { .. })), "{op}");
         assert!(
-            matches!(t.step_tokens(&[batch(1)]), Err(OjasError::Poisoned)),
+            matches!(t.step_tokens(&[batch(1)]), Err(OjasError::Poisoned { .. })),
             "{op}"
         );
         assert_eq!(t.step_count(), 1);
@@ -726,11 +726,11 @@ fn a_poisoned_autocast_leaves_the_trainer_ready() {
         drop(inner);
     }
     let err = t.step_tokens(&one_batch()).unwrap_err();
-    assert!(matches!(err, OjasError::Poisoned), "{err:?}");
+    assert!(matches!(err, OjasError::Poisoned { .. }), "{err:?}");
     assert_eq!(host_state(&t), before, "state changed after {err:?}");
     assert_eq!(t.state(), TrainState::Ready, "poisoned by {err:?}");
     let again = t.step_tokens(&one_batch()).unwrap_err();
-    assert!(matches!(again, OjasError::Poisoned), "{again:?}");
+    assert!(matches!(again, OjasError::Poisoned { .. }), "{again:?}");
     assert_eq!(t.state(), TrainState::Ready);
     assert_eq!(host_state(&t), before);
 }
@@ -916,9 +916,47 @@ fn a_step_of_only_ignored_micro_batches_is_non_finite() {
     let mut ignored = batch(1);
     ignored.y.iter_mut().for_each(|v| *v = 7);
     let err = t.step_tokens(&[ignored.clone(), ignored]).unwrap_err();
-    assert!(matches!(err, OjasError::NonFinite { .. }), "{err:?}");
+    assert!(matches!(err, OjasError::EmptyTargetBatch { .. }), "{err:?}");
     assert_untouched(&t, &before, &err);
     assert_eq!(t.backend().count("embedding_forward"), 0);
+}
+
+#[test]
+fn skip_batch_skips_empty_target_batch() {
+    let cfg = TrainConfig {
+        ignore_index: Some(7),
+        on_nonfinite: NonFinitePolicy::SkipBatch,
+        ..config(1)
+    };
+    let (_tmp, mut t) = trainer(exact(1 << 30), cfg);
+    let mut bad = batch(1);
+    bad.y.iter_mut().for_each(|v| *v = 7);
+    let err = t.step_tokens(&[bad]).unwrap_err();
+    assert!(matches!(err, OjasError::EmptyTargetBatch { .. }), "{err:?}");
+    assert_eq!(t.step_count(), 0);
+    t.step_tokens(&[batch(1)]).unwrap();
+    assert_eq!(t.step_count(), 1);
+}
+
+#[test]
+fn poisoned_trainer_reports_cause_and_checkpoint_hint() {
+    let (_tmp, mut t) = trainer(Probe::new(exact(1 << 30)), config(1));
+    t.backend().fail("adamw_step", 0, Fault::Backend);
+    let first = t.step_tokens(&[batch(1)]).unwrap_err();
+    assert!(matches!(first, OjasError::Backend { .. }), "{first:?}");
+    let later = t.step_tokens(&[batch(1)]).unwrap_err();
+    match &later {
+        OjasError::Poisoned { cause } => {
+            assert!(
+                cause.contains("adamw_step"),
+                "poison cause should preserve triggering error: {cause}"
+            );
+        }
+        other => panic!("expected Poisoned, got {other:?}"),
+    }
+    let rendered = later.to_string();
+    assert!(rendered.contains("adamw_step"), "{rendered}");
+    assert!(rendered.contains("checkpoint"), "{rendered}");
 }
 
 /// An all-ignored step with an out-of-vocabulary id is the `OutOfRange` the
@@ -1218,7 +1256,7 @@ fn a_wait_timeout_inside_the_optimizer_still_poisons() {
         assert_eq!(t.step_count(), 1, "{op}");
         assert_eq!(t.cursor(), cursor, "{op}");
         t.backend().clear_fault();
-        assert!(matches!(t.step(), Err(OjasError::Poisoned)), "{op}");
+        assert!(matches!(t.step(), Err(OjasError::Poisoned { .. })), "{op}");
     }
 }
 
@@ -1256,8 +1294,11 @@ fn only_a_timeout_is_held_and_any_other_settle_error_poisons() {
             assert_eq!(t.state(), TrainState::Poisoned, "{ctx}");
             assert_eq!(t.step_count(), 1, "{ctx}");
             t.backend().clear_fault();
-            assert!(matches!(t.step(), Err(OjasError::Poisoned)), "{ctx}");
-            assert!(matches!(t.save(&dir), Err(OjasError::Poisoned)), "{ctx}");
+            assert!(matches!(t.step(), Err(OjasError::Poisoned { .. })), "{ctx}");
+            assert!(
+                matches!(t.save(&dir), Err(OjasError::Poisoned { .. })),
+                "{ctx}"
+            );
             assert!(!dir.exists(), "{ctx}");
         }
     }

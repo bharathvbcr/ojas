@@ -16,7 +16,7 @@ fn shape_err(op: &'static str, detail: impl Into<String>) -> OjasError {
 }
 
 fn nonfinite_err(op: &'static str) -> OjasError {
-    OjasError::NonFinite { op }
+    OjasError::NonFinite { op, detail: None }
 }
 
 /// Validates that `k_in <= I8_ACCUMULATOR_MAX_K` so `i8 x i8 -> i32` accumulation

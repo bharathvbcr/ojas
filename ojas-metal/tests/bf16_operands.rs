@@ -266,7 +266,8 @@ fn a_bf16_operand_that_rounded_to_infinity_is_a_non_finite_fault() {
         matches!(
             err,
             OjasError::NonFinite {
-                op: "linear_forward"
+                op: "linear_forward",
+                ..
             }
         ),
         "{err:?}"

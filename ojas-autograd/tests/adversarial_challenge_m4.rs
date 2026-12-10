@@ -179,19 +179,22 @@ fn challenge_1_gelu_tanh_extreme_ranges_and_cancellation() {
         assert!(matches!(
             cpu.gelu_tanh_forward(&t_bad),
             Err(OjasError::NonFinite {
-                op: "gelu_tanh_forward"
+                op: "gelu_tanh_forward",
+                ..
             })
         ));
         assert!(matches!(
             cpu.gelu_tanh_backward(&t_bad, &t_valid),
             Err(OjasError::NonFinite {
-                op: "gelu_tanh_backward"
+                op: "gelu_tanh_backward",
+                ..
             })
         ));
         assert!(matches!(
             cpu.gelu_tanh_backward(&t_valid, &t_bad),
             Err(OjasError::NonFinite {
-                op: "gelu_tanh_backward"
+                op: "gelu_tanh_backward",
+                ..
             })
         ));
     }

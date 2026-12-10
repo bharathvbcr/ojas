@@ -167,7 +167,8 @@ fn test_gelu_tanh_stability_clamp_and_nonfinite_status_words() {
             matches!(
                 fault,
                 Err(OjasError::NonFinite {
-                    op: "gelu_tanh_forward"
+                    op: "gelu_tanh_forward",
+                    ..
                 })
             ),
             "Expected NonFinite for {bad} in gelu_tanh_forward, got {fault:?}"
@@ -188,7 +189,8 @@ fn test_gelu_tanh_stability_clamp_and_nonfinite_status_words() {
             matches!(
                 fault_bwd,
                 Err(OjasError::NonFinite {
-                    op: "gelu_tanh_backward"
+                    op: "gelu_tanh_backward",
+                    ..
                 })
             ),
             "Expected NonFinite for {bad} in gelu_tanh_backward x, got {fault_bwd:?}"
@@ -210,7 +212,8 @@ fn test_gelu_tanh_stability_clamp_and_nonfinite_status_words() {
             matches!(
                 fault_bwd2,
                 Err(OjasError::NonFinite {
-                    op: "gelu_tanh_backward"
+                    op: "gelu_tanh_backward",
+                    ..
                 })
             ),
             "Expected NonFinite for {bad} in gelu_tanh_backward gy, got {fault_bwd2:?}"
@@ -524,7 +527,8 @@ fn test_l2_normalize_forward_fail_closed_eps() {
             matches!(
                 res,
                 Err(OjasError::NonFinite {
-                    op: "l2_normalize_forward"
+                    op: "l2_normalize_forward",
+                    ..
                 })
             ),
             "Expected NonFinite for eps {non_finite_eps}, got {res:?}"

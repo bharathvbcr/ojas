@@ -71,7 +71,10 @@ fn out_of_range(detail: impl Into<String>) -> OjasError {
 }
 
 const fn nonfinite_err() -> OjasError {
-    OjasError::NonFinite { op: "emeans" }
+    OjasError::NonFinite {
+        op: "emeans",
+        detail: None,
+    }
 }
 
 /// Fit full-pass Lloyd's `k`-means on CPU over `x`.

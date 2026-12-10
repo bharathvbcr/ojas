@@ -222,7 +222,7 @@ fn gelu_tanh_is_bit_identical_across_threads_and_numerics() {
 fn gelu_tanh_refuses_what_it_cannot_compute_under_its_own_name() {
     let cpu = backend(1, Numerics::Exact);
     let named = |r: Result<Tensor, OjasError>, want: &str| match r {
-        Err(OjasError::NonFinite { op })
+        Err(OjasError::NonFinite { op, .. })
         | Err(OjasError::Shape { op, .. })
         | Err(OjasError::Dtype { op, .. }) => assert_eq!(op, want),
         other => panic!("{want}: expected a refusal, got {other:?}"),
@@ -349,7 +349,7 @@ fn seq_mean_refuses_what_it_cannot_pool_under_its_own_name() {
     let lens = u32t(&cpu, &[3, 1], &[b]);
     cpu.seq_mean_forward(&x, &lens).unwrap();
     let named = |r: Result<Tensor, OjasError>| match r {
-        Err(OjasError::NonFinite { op })
+        Err(OjasError::NonFinite { op, .. })
         | Err(OjasError::Shape { op, .. })
         | Err(OjasError::Dtype { op, .. }) => assert_eq!(op, "seq_mean_forward"),
         other => panic!("expected a refusal, got {other:?}"),
@@ -473,7 +473,7 @@ fn seq_mean_backward_refuses_what_it_cannot_spread_under_its_own_name() {
     let grad = f32t(&cpu, &vec![0.25; b * d], &[b, d]);
     cpu.seq_mean_backward(&x, &lens, &grad).unwrap();
     let named = |r: Result<Tensor, OjasError>| match r {
-        Err(OjasError::NonFinite { op })
+        Err(OjasError::NonFinite { op, .. })
         | Err(OjasError::Shape { op, .. })
         | Err(OjasError::Dtype { op, .. }) => assert_eq!(op, "seq_mean_backward"),
         other => panic!("expected a refusal, got {other:?}"),
@@ -650,7 +650,7 @@ fn l2_normalize_refuses_what_it_cannot_normalize_under_its_own_name() {
     for bad in [f32::NAN, f32::INFINITY] {
         let b = f32t(&cpu, &[1.0, bad], &[1, 2]);
         match cpu.l2_normalize_forward(&b, 1e-12) {
-            Err(OjasError::NonFinite { op }) => assert_eq!(op, "l2_normalize_forward"),
+            Err(OjasError::NonFinite { op, .. }) => assert_eq!(op, "l2_normalize_forward"),
             other => panic!("expected NonFinite, got {other:?}"),
         }
     }
@@ -796,7 +796,7 @@ fn l2_normalize_backward_refuses_what_it_cannot_differentiate_under_its_own_name
     for bad in [f32::NAN, f32::INFINITY] {
         let poisoned = f32t(&cpu, &[1.0, bad, 1.0, 1.0], &[2, 2]);
         match cpu.l2_normalize_backward(&poisoned, &g, 1e-12) {
-            Err(OjasError::NonFinite { op }) => assert_eq!(op, "l2_normalize_backward"),
+            Err(OjasError::NonFinite { op, .. }) => assert_eq!(op, "l2_normalize_backward"),
             other => panic!("expected NonFinite, got {other:?}"),
         }
         assert_nonfinite(cpu.l2_normalize_backward(&x, &poisoned, 1e-12));

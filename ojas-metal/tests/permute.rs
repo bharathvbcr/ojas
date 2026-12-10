@@ -153,7 +153,7 @@ fn non_finite_inputs_are_refused_like_the_cpu_reference() {
         let want = c.permute(&x, &[2, 0, 1]);
         let got = m.permute(&up(&m, &x), &[2, 0, 1]);
         assert!(
-            matches!(want, Err(OjasError::NonFinite { op: "permute" })),
+            matches!(want, Err(OjasError::NonFinite { op: "permute", .. })),
             "cpu {bad}: {want:?}"
         );
         deferred(&m, &format!("metal {bad}"), got, "permute");
@@ -297,9 +297,10 @@ fn the_output_is_charged_to_the_budget() {
         matches!(
             r,
             Err(OjasError::CapacityExceeded {
-                requested: 16384,
-                cap: 20480,
-                live: 16384
+                requested: Some(16384),
+                cap: Some(20480),
+                live: Some(16384),
+                ..
             })
         ),
         "{r:?}"

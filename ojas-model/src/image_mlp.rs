@@ -184,6 +184,7 @@ fn scalar<K: Backend>(backend: &K, t: &Tensor) -> Result<f32, OjasError> {
     } else {
         Err(OjasError::NonFinite {
             op: "ImageMlpProvider loss",
+            detail: None,
         })
     }
 }

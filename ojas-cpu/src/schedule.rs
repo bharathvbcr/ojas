@@ -84,7 +84,10 @@ impl CosineSchedule {
         let floor = COSINE_FLOOR_FRAC;
         let multiplier = floor + (1.0 - floor) * 0.5 * (1.0 + (std::f64::consts::PI * t).cos());
         if !multiplier.is_finite() {
-            return Err(OjasError::NonFinite { op: OP });
+            return Err(OjasError::NonFinite {
+                op: OP,
+                detail: None,
+            });
         }
         Ok(multiplier)
     }
@@ -193,7 +196,10 @@ impl WsdSchedule {
         let floor = COSINE_FLOOR_FRAC;
         let multiplier = floor + (1.0 - floor) * (1.0 - frac);
         if !multiplier.is_finite() {
-            return Err(OjasError::NonFinite { op: OP });
+            return Err(OjasError::NonFinite {
+                op: OP,
+                detail: None,
+            });
         }
         Ok(multiplier)
     }
@@ -235,11 +241,17 @@ impl LrSchedule {
 pub fn scaled_lr(initial_lr: f64, multiplier: f64) -> Result<f64, OjasError> {
     const OP: &str = "cosine_schedule";
     if !(initial_lr.is_finite() && multiplier.is_finite()) {
-        return Err(OjasError::NonFinite { op: OP });
+        return Err(OjasError::NonFinite {
+            op: OP,
+            detail: None,
+        });
     }
     let lr = initial_lr * multiplier;
     if !lr.is_finite() {
-        return Err(OjasError::NonFinite { op: OP });
+        return Err(OjasError::NonFinite {
+            op: OP,
+            detail: None,
+        });
     }
     Ok(lr)
 }

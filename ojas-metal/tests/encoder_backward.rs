@@ -112,7 +112,7 @@ fn near_one(shape: &[usize], seed: u64) -> Tensor {
 fn pending(m: &MetalBackend) -> Option<&'static str> {
     match m.sync() {
         Ok(()) => None,
-        Err(OjasError::NonFinite { op }) => Some(op),
+        Err(OjasError::NonFinite { op, .. }) => Some(op),
         Err(e) => panic!("sync: {e:?}"),
     }
 }
@@ -857,7 +857,8 @@ fn a_variance_that_is_not_positive_is_reported_as_on_the_cpu() {
         matches!(
             cpu_err,
             OjasError::NonFinite {
-                op: "layer_norm_backward"
+                op: "layer_norm_backward",
+                ..
             }
         ),
         "{cpu_err:?}"

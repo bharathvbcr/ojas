@@ -81,7 +81,7 @@ fn nonfinite(values: &[u32]) -> bool {
 /// non-finite value (the backend's contract for every op).
 fn settle(g: &WgpuBackend, values: &[u32]) {
     match (nonfinite(values), g.sync()) {
-        (true, Err(OjasError::NonFinite { op: "permute" })) | (false, Ok(())) => {}
+        (true, Err(OjasError::NonFinite { op: "permute", .. })) | (false, Ok(())) => {}
         (expect, got) => panic!("non-finite input {expect}: sync gave {got:?}"),
     }
 }
@@ -152,7 +152,7 @@ fn a_non_finite_input_is_moved_and_reported_as_permute() {
     let x = g.upload(&host_bits(&values, &[3, 4])).unwrap();
     let y = g.permute(&x, &[1, 0]).unwrap();
     match g.download(&y) {
-        Err(OjasError::NonFinite { op }) => assert_eq!(op, "permute"),
+        Err(OjasError::NonFinite { op, .. }) => assert_eq!(op, "permute"),
         other => panic!("NaN input passed as a clean result: {other:?}"),
     }
     assert_eq!(down_bits(g, &y), reference(&values, &[3, 4], &[1, 0]));

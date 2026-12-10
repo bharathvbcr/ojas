@@ -135,7 +135,7 @@ fn the_saved_backward_refuses_a_wrong_scale_and_still_checks_the_bias() {
     g.per_head_sigmoid_gate_backward_saved(&x, &w, &bad_bias, &attn, &gy, &scales)
         .unwrap();
     match g.sync() {
-        Err(OjasError::NonFinite { op }) => assert_eq!(op, "per_head_sigmoid_gate_backward"),
+        Err(OjasError::NonFinite { op, .. }) => assert_eq!(op, "per_head_sigmoid_gate_backward"),
         other => panic!("a NaN bias passed the saved backward: {other:?}"),
     }
     g.sync().unwrap();

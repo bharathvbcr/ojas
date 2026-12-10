@@ -874,7 +874,9 @@ impl Worker {
                 continue;
             }
             let out = if self.poisoned {
-                Err(OjasError::Poisoned)
+                Err(OjasError::Poisoned {
+                    cause: "the Metal device thread panicked".into(),
+                })
             } else if self.rt.is_poisoned() {
                 Err(device_lost(
                     "the tessl runtime is poisoned by an earlier faulted command buffer or by its third consecutive event-wait timeout",
@@ -1327,7 +1329,7 @@ impl Worker {
     /// Hand the pending fault to the caller, once.
     fn report(&self) -> Res<()> {
         match self.book.borrow_mut().fault.take() {
-            Some(op) => Err(OjasError::NonFinite { op }),
+            Some(op) => Err(OjasError::NonFinite { op, detail: None }),
             None => Ok(()),
         }
     }
@@ -1460,9 +1462,12 @@ impl Worker {
             return Err(metal_err(failed));
         }
         Err(OjasError::CapacityExceeded {
-            requested: bytes as u64,
-            cap: self.rt.memory_info().recommended_working_set,
-            live: self.rt.current_allocated_bytes(),
+            op: "metal_alloc".into(),
+            detail: failed,
+            requested: Some(bytes as u64),
+            cap: Some(self.rt.memory_info().recommended_working_set),
+            live: Some(self.rt.current_allocated_bytes()),
+            cap_kind: ojas_core::CapacityKind::DeviceFree,
         })
     }
 
@@ -2460,6 +2465,7 @@ impl Worker {
             if mbuf.backend() != ojas_core::BackendId::Metal {
                 return Err(ojas_core::OjasError::Placement {
                     op: "Worker::upload",
+                    operand: "tensor",
                     expected: Some(ojas_core::BackendId::Metal),
                     found: Some(mbuf.backend()),
                 });
@@ -3642,7 +3648,7 @@ impl Worker {
         const ROWS_PER_TG: usize = ATTN_THREADS / 32;
         let scale = extra.scale;
         if !scale.is_finite() {
-            return Err(OjasError::NonFinite { op });
+            return Err(OjasError::NonFinite { op, detail: None });
         }
         let banded = extra.radius != 0;
         if (banded && (g.causal || g.window != 0 || g.q_len != g.kv_len))
@@ -4582,7 +4588,7 @@ impl Worker {
             )));
         }
         if !g.scale.is_finite() {
-            return Err(OjasError::NonFinite { op });
+            return Err(OjasError::NonFinite { op, detail: None });
         }
         u32_of(nq_pad)?;
         let (b, h, hk, t, tq, d) = (g.batch, g.heads, g.kv_heads, g.seq, g.q_len, g.d);
@@ -5977,7 +5983,10 @@ impl Worker {
             decode_sq_norm(&map[at..at + SQ_OUT_WORDS]).map_err(metal_err)?
         };
         if !sq.is_finite() {
-            return Err(OjasError::NonFinite { op: OP });
+            return Err(OjasError::NonFinite {
+                op: OP,
+                detail: None,
+            });
         }
         Ok(Reply::Norm(sq.sqrt() as f32))
     }
@@ -6622,7 +6631,7 @@ mod tests {
         for bytes in [1usize << 50, 1 << 46, isize::MAX as usize, usize::MAX] {
             let r = w.alloc(bytes);
             assert!(
-                matches!(&r, Err(OjasError::CapacityExceeded { requested, .. }) if *requested == bytes as u64),
+                matches!(&r, Err(OjasError::CapacityExceeded { requested, .. }) if *requested == Some(bytes as u64)),
                 "{bytes}: {:?}",
                 r.map(|_| ())
             );
@@ -6722,7 +6731,7 @@ mod tests {
             w.rt.alloc_buffer(usize::MAX).map(|_| ())
         });
         assert!(
-            matches!(&r, Err(OjasError::CapacityExceeded { requested, .. }) if *requested == usize::MAX as u64),
+            matches!(&r, Err(OjasError::CapacityExceeded { requested, .. }) if *requested == Some(usize::MAX as u64)),
             "{r:?}"
         );
         assert_eq!(calls, 1);
@@ -6741,7 +6750,13 @@ mod tests {
             Err("newBuffer(8) failed".to_string())
         });
         assert!(
-            matches!(r, Err(OjasError::CapacityExceeded { requested: 8, .. })),
+            matches!(
+                r,
+                Err(OjasError::CapacityExceeded {
+                    requested: Some(8),
+                    ..
+                })
+            ),
             "{r:?}"
         );
         assert_eq!(calls, 3);

@@ -88,9 +88,12 @@ impl Ring {
             .unwrap_or(u64::MAX);
         let live = (self.len as u64).saturating_mul(width);
         OjasError::CapacityExceeded {
-            requested: live.saturating_add((extra as u64).saturating_mul(width)),
-            cap: (self.capacity as u64).saturating_mul(width),
-            live,
+            op: "kv_cache".into(),
+            detail: format!("KV cache capacity ({} positions) exceeded", self.capacity),
+            requested: Some(live.saturating_add((extra as u64).saturating_mul(width))),
+            cap: Some((self.capacity as u64).saturating_mul(width)),
+            live: Some(live),
+            cap_kind: ojas_core::CapacityKind::Budget,
         }
     }
 

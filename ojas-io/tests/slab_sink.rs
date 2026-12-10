@@ -686,7 +686,8 @@ fn an_owned_slab_budget_refusal_carries_the_ojas_error() {
             requested,
             cap,
             live,
-        }) => assert_eq!((*requested, *cap, *live), (1063, 1062, 0)),
+            ..
+        }) => assert_eq!((*requested, *cap, *live), (Some(1063), Some(1062), Some(0))),
         other => panic!("expected CapacityExceeded, got {other:?}"),
     }
     assert!(err.source().is_some(), "{err:?}");

@@ -370,7 +370,8 @@ fn a_non_finite_input_is_a_deferred_fault_under_the_op_name() {
                 matches!(
                     cpu_result,
                     Err(OjasError::NonFinite {
-                        op: "max_pool2d_forward"
+                        op: "max_pool2d_forward",
+                        ..
                     })
                 ),
                 "the CPU refuses {bad} at ({row}, {col}): {cpu_result:?}"
@@ -398,7 +399,8 @@ fn a_non_finite_backward_operand_or_result_is_a_deferred_fault() {
         assert!(matches!(
             c.max_pool2d_backward(&xb, &dy, [2, 2], [2, 2]),
             Err(OjasError::NonFinite {
-                op: "max_pool2d_backward"
+                op: "max_pool2d_backward",
+                ..
             })
         ));
         let r = m.max_pool2d_backward(&up(&m, &xb), &up(&m, &dy), [2, 2], [2, 2]);
@@ -410,7 +412,8 @@ fn a_non_finite_backward_operand_or_result_is_a_deferred_fault() {
         assert!(matches!(
             c.max_pool2d_backward(&x, &db, [2, 2], [2, 2]),
             Err(OjasError::NonFinite {
-                op: "max_pool2d_backward"
+                op: "max_pool2d_backward",
+                ..
             })
         ));
         let r = m.max_pool2d_backward(&up(&m, &x), &up(&m, &db), [2, 2], [2, 2]);
@@ -425,7 +428,8 @@ fn a_non_finite_backward_operand_or_result_is_a_deferred_fault() {
     assert!(matches!(
         c.max_pool2d_backward(&big, &dy, [3, 3], [1, 1]),
         Err(OjasError::NonFinite {
-            op: "max_pool2d_backward"
+            op: "max_pool2d_backward",
+            ..
         })
     ));
     let r = m.max_pool2d_backward(&up(&m, &big), &up(&m, &dy), [3, 3], [1, 1]);

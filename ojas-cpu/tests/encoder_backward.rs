@@ -572,7 +572,7 @@ fn layer_norm_backward_of_constant_rows_follows_the_eps_edge() {
     // A zero deviation and eps 0 (or less): `var + eps` is not positive.
     for eps in [0.0f32, -1e-6] {
         match be.layer_norm_backward(&x, &w, &b, &gy, eps) {
-            Err(OjasError::NonFinite { op }) => assert_eq!(op, "layer_norm_backward"),
+            Err(OjasError::NonFinite { op, .. }) => assert_eq!(op, "layer_norm_backward"),
             other => panic!("eps {eps}: expected NonFinite, got {other:?}"),
         }
     }
@@ -1086,7 +1086,7 @@ fn a_nan_or_infinity_in_any_operand_is_refused_naming_the_backward() {
                 data[last] = poison;
                 let bad = replaced(&args, at, &data, args[at].shape());
                 match (op.call)(&be, &bad) {
-                    Err(OjasError::NonFinite { op: named }) => assert_eq!(named, op.name),
+                    Err(OjasError::NonFinite { op: named, .. }) => assert_eq!(named, op.name),
                     other => panic!(
                         "{} operand {at} = {poison}: expected NonFinite, got {other:?}",
                         op.name
@@ -1282,11 +1282,11 @@ fn shapes_that_do_not_fit_are_refused() {
     // A non-finite eps is refused before any work.
     for eps in [f32::NAN, f32::INFINITY] {
         match be.layer_norm_backward(&ln.0, &ln.1, &ln.2, &z(&[3, 8]), eps) {
-            Err(OjasError::NonFinite { op }) => assert_eq!(op, "layer_norm_backward"),
+            Err(OjasError::NonFinite { op, .. }) => assert_eq!(op, "layer_norm_backward"),
             other => panic!("eps {eps}: expected NonFinite, got {other:?}"),
         }
         match be.channel_layer_norm_backward(&img, &z(&[4]), &z(&[4]), &img, eps) {
-            Err(OjasError::NonFinite { op }) => assert_eq!(op, "channel_layer_norm_backward"),
+            Err(OjasError::NonFinite { op, .. }) => assert_eq!(op, "channel_layer_norm_backward"),
             other => panic!("eps {eps}: expected NonFinite, got {other:?}"),
         }
     }
@@ -1322,7 +1322,7 @@ fn a_gradient_that_overflows_f32_is_refused_not_returned_as_infinity() {
     let m = f32::MAX;
     let ones = |n: usize| vec![1.0f32; n];
     let nonfinite = |r: Result<(), OjasError>, name: &str| match r {
-        Err(OjasError::NonFinite { op }) => assert_eq!(op, name),
+        Err(OjasError::NonFinite { op, .. }) => assert_eq!(op, name),
         other => panic!("{name}: expected NonFinite, got {other:?}"),
     };
     // GELU: slope 1.13 at 1.5 times f32::MAX.

@@ -357,6 +357,7 @@ mod tests {
                     if i == 7 || i == 30 {
                         Err(OjasError::NonFinite {
                             op: if i == 7 { "seven" } else { "thirty" },
+                            detail: None,
                         })
                     } else {
                         Ok(i)
@@ -365,7 +366,7 @@ mod tests {
             })
             .unwrap_err();
             assert!(
-                matches!(err, OjasError::NonFinite { op: "seven" }),
+                matches!(err, OjasError::NonFinite { op: "seven", .. }),
                 "{err:?}"
             );
             assert!(with(threads, |e| map(e, 0, Ok)).unwrap().is_empty());

@@ -84,12 +84,10 @@ fn a_real_timeout_text_is_wait_timeout_and_everything_else_keeps_its_kind() {
     assert!(is_backend(&near), "a near-miss text: {near:?}");
 
     for typed in [
-        OjasError::Poisoned,
-        OjasError::CapacityExceeded {
-            requested: 1,
-            cap: 1,
-            live: 1,
+        OjasError::Poisoned {
+            cause: "test".into(),
         },
+        OjasError::budget_exceeded("test", 1, 1, 1),
         OjasError::wait_timeout(BackendId::Metal, 9, "already typed"),
     ] {
         let kept = format!("{typed:?}");

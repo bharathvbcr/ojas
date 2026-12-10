@@ -296,7 +296,7 @@ fn finite_inputs_whose_output_overflows_are_non_finite_and_leave_nothing_charged
     let z = Tensor::from_bf16_bits(&[0x7F7F], &[1, 1], &b).unwrap();
     let live = b.live_bytes().unwrap();
     match dequantize_affine_bf16_tensors(&p, &s, &z, spec, &b) {
-        Err(OjasError::NonFinite { op }) => assert_eq!(op, OP),
+        Err(OjasError::NonFinite { op, .. }) => assert_eq!(op, OP),
         other => panic!("expected NonFinite, got {other:?}"),
     }
     assert_eq!(b.live_bytes().unwrap(), live);
@@ -309,7 +309,7 @@ fn finite_inputs_whose_output_overflows_are_non_finite_and_leave_nothing_charged
         let bad_t = Tensor::from_bf16_bits(&[bad], &[1, 1], &b).unwrap();
         for (s, z) in [(&bad_t, &none), (&plain, &bad_t)] {
             match dequantize_affine_bf16_tensors(&zero, s, z, spec, &b) {
-                Err(OjasError::NonFinite { op }) => assert_eq!(op, OP, "{bad:#x}"),
+                Err(OjasError::NonFinite { op, .. }) => assert_eq!(op, OP, "{bad:#x}"),
                 other => panic!("{bad:#x}: expected NonFinite, got {other:?}"),
             }
         }

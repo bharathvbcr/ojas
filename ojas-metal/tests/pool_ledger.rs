@@ -25,9 +25,10 @@ fn bucket(n: usize, kind: BufferKind) -> u64 {
 fn refusal(error: &str) -> Option<(u64, u64, u64)> {
     match BudgetLedger::capacity_error(error) {
         Some(OjasError::CapacityExceeded {
-            requested,
-            cap,
-            live,
+            requested: Some(requested),
+            cap: Some(cap),
+            live: Some(live),
+            ..
         }) => Some((requested, cap, live)),
         _ => None,
     }
@@ -210,8 +211,8 @@ fn adversarial_metal_backend_trim_pool_and_child_budget_invariants() {
     assert!(matches!(
         err,
         OjasError::CapacityExceeded {
-            requested: 101,
-            cap: 100,
+            requested: Some(101),
+            cap: Some(100),
             ..
         }
     ));

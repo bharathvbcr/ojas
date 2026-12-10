@@ -172,7 +172,7 @@ fn cpu_op_refuses_nan_scale_inf_scale_at_code_0_and_inf_bias_as_nonfinite_under_
                 &[bias],
             );
             match p.run(&c) {
-                Err(OjasError::NonFinite { op }) => assert_eq!(op, OP, "{name}"),
+                Err(OjasError::NonFinite { op, .. }) => assert_eq!(op, OP, "{name}"),
                 other => panic!("{name}: expected NonFinite, got {other:?}"),
             }
         }
@@ -187,7 +187,10 @@ fn cpu_op_refuses_nan_scale_inf_scale_at_code_0_and_inf_bias_as_nonfinite_under_
         &[0x7F7F],
         &[0x7F7F],
     );
-    assert!(matches!(p.run(&c), Err(OjasError::NonFinite { op: OP })));
+    assert!(matches!(
+        p.run(&c),
+        Err(OjasError::NonFinite { op: OP, .. })
+    ));
 }
 
 /// scale 2^125, code 8, bias -bf16::MAX: the unfused product overflows f32, the fma is finite.
@@ -308,7 +311,7 @@ fn f32_finite_result_that_rounds_to_a_bf16_infinity_is_non_finite() {
         &[0x7B00],
     );
     match p.run(&c) {
-        Err(OjasError::NonFinite { op }) => assert_eq!(op, OP),
+        Err(OjasError::NonFinite { op, .. }) => assert_eq!(op, OP),
         other => panic!("expected NonFinite, got {other:?}"),
     }
     let p = parts(

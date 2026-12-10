@@ -129,7 +129,7 @@ fn expect_same(what: &str, got: &[u16], want: &[u16]) {
 /// A sync must report `NonFinite` naming `op`, once.
 fn assert_fault(m: &MetalBackend, what: &str, op: &str) {
     match m.sync() {
-        Err(OjasError::NonFinite { op: got }) => assert_eq!(got, op, "{what}"),
+        Err(OjasError::NonFinite { op: got, .. }) => assert_eq!(got, op, "{what}"),
         other => panic!("{what}: expected NonFinite {{ {op} }}, got {other:?}"),
     }
     m.sync()
@@ -304,7 +304,7 @@ fn nonfinite_result_is_nonfinite_at_sync_under_dequant_affine_bf16() {
         assert_eq!(out.shape(), [1, 64]);
         // `download` is a sync point: it reports the pending fault.
         match m.download(&out) {
-            Err(OjasError::NonFinite { op }) => assert_eq!(op, OP, "{spec:?}"),
+            Err(OjasError::NonFinite { op, .. }) => assert_eq!(op, OP, "{spec:?}"),
             other => panic!("{spec:?}: expected NonFinite, got {other:?}"),
         }
         m.sync().expect("reported once");

@@ -497,16 +497,22 @@ where
             requested,
             cap,
             live,
-        }) => Err(PreflightError::Refused(PreflightRefusal {
-            tokens,
-            bucket: tokens,
-            estimated_bytes: live.saturating_add(requested),
-            cap_bytes: cap,
-            live_bytes: live,
-            reason: RefusalReason::DryRun,
-            extrapolated: false,
-            measured_peak_bytes: Some(child.peak_bytes()),
-        })),
+            ..
+        }) => {
+            let req = requested.unwrap_or(0);
+            let live_bytes = live.unwrap_or_else(|| child.live_bytes().unwrap_or(0));
+            let cap_bytes = cap.unwrap_or_else(|| child.cap_bytes());
+            Err(PreflightError::Refused(PreflightRefusal {
+                tokens,
+                bucket: tokens,
+                estimated_bytes: live_bytes.saturating_add(req),
+                cap_bytes,
+                live_bytes,
+                reason: RefusalReason::DryRun,
+                extrapolated: false,
+                measured_peak_bytes: Some(child.peak_bytes()),
+            }))
+        }
         Err(OjasError::OutOfRange {
             op: BUDGET_OVERFLOW_OP,
             ..

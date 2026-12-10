@@ -725,7 +725,8 @@ fn reductions_embedding_accumulate_grad_linear_ce_and_muon_accumulate_in_bf16() 
         matches!(
             err,
             OjasError::NonFinite {
-                op: "linear_forward"
+                op: "linear_forward",
+                ..
             }
         ),
         "{err:?}"

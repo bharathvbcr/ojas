@@ -744,6 +744,7 @@ fn train_step_refuses_a_free_trainer_session_and_reports_the_policy() {
     train::open_request(&payload, never()).unwrap();
     s.inject("linear_cross_entropy_mean", || OjasError::NonFinite {
         op: "test",
+        detail: None,
     });
     let err = step(s.id).unwrap_err();
     assert!(err.starts_with("ojas:E_NONFINITE:"), "{err}");
@@ -1203,6 +1204,7 @@ fn a_poisoning_call_reports_e_poisoned_with_its_cause() {
         train_open(s.id, "tokens.bin").unwrap();
         s.inject(op, || OjasError::NonFinite {
             op: "injected deferred",
+            detail: None,
         });
         let err = step(s.id).unwrap_err();
         assert!(err.starts_with("ojas:E_POISONED:"), "{op}: {err}");
@@ -1222,6 +1224,7 @@ fn a_nonfinite_before_the_optimizer_is_e_nonfinite_and_leaves_the_trainer_clean(
     train_open(s.id, "tokens.bin").unwrap();
     s.inject("linear_cross_entropy_mean", || OjasError::NonFinite {
         op: "injected forward",
+        detail: None,
     });
     let err = step(s.id).unwrap_err();
     assert!(err.starts_with("ojas:E_NONFINITE:"), "{err}");
@@ -1342,14 +1345,7 @@ fn the_kind_of_a_poisoned_call_keeps_a_lost_device_and_carries_every_other_cause
             },
             "injected plain fault",
         ),
-        (
-            || OjasError::CapacityExceeded {
-                requested: 1,
-                cap: 0,
-                live: 0,
-            },
-            "capacity",
-        ),
+        (|| OjasError::budget_exceeded("test", 1, 0, 0), "capacity"),
     ];
     for (make, cause) in faults {
         let s = load_path("model.safetensors").unwrap();

@@ -637,6 +637,7 @@ fn batch_norm_refuses_what_the_validators_refuse_and_what_the_kernel_cannot_coun
             match call(&bn.x, &bn.w, &bn.b, &bn.rm, &bn.rv, true, momentum, eps) {
                 Err(OjasError::NonFinite {
                     op: "batch_norm_forward",
+                    ..
                 }) => {}
                 other => panic!("momentum {momentum} eps {eps}: expected NonFinite, got {other:?}"),
             }

@@ -1071,12 +1071,14 @@ impl MetalBackend {
     fn arg(&self, op: &'static str, t: &Tensor, dtype: DType) -> Res<Arg> {
         let buf = t.device_buffer().ok_or(OjasError::Placement {
             op,
+            operand: "tensor",
             expected: Some(BackendId::Metal),
             found: None,
         })?;
         if buf.backend() != BackendId::Metal {
             return Err(OjasError::Placement {
                 op,
+                operand: "tensor",
                 expected: Some(BackendId::Metal),
                 found: Some(buf.backend()),
             });
@@ -2766,6 +2768,7 @@ impl BackendCore for MetalBackend {
             } else {
                 return Err(OjasError::Placement {
                     op: OP,
+                    operand: "tensor",
                     expected: Some(BackendId::Metal),
                     found: Some(buf.backend()),
                 });
@@ -2785,6 +2788,7 @@ impl BackendCore for MetalBackend {
             if mbuf.backend() != BackendId::Metal {
                 return Err(OjasError::Placement {
                     op: OP,
+                    operand: "tensor",
                     expected: Some(BackendId::Metal),
                     found: Some(mbuf.backend()),
                 });
@@ -3296,7 +3300,10 @@ impl BackendFloat for MetalBackend {
             other => return Err(metal_err(format!("{OP}: device returned {other:?}"))),
         };
         if !norm.is_finite() {
-            return Err(OjasError::NonFinite { op: OP });
+            return Err(OjasError::NonFinite {
+                op: OP,
+                detail: None,
+            });
         }
         let scale = clip_scale(max_norm, norm)?;
         if scale < 1.0 {
@@ -3358,7 +3365,10 @@ impl BackendFloat for MetalBackend {
     fn scale_grad(&self, grad: &mut Tensor, scale: f32) -> Result<(), OjasError> {
         const OP: &str = "scale_grad";
         if !scale.is_finite() {
-            return Err(OjasError::NonFinite { op: OP });
+            return Err(OjasError::NonFinite {
+                op: OP,
+                detail: None,
+            });
         }
         let g = self.f32(OP, grad)?;
         if self.unique(OP, grad).is_ok() {
@@ -4763,7 +4773,10 @@ impl BackendModule for MetalBackend {
         let w = self.arg(OP, weight, weight.dtype())?;
         let (t, valid) = self.ids(OP, targets, u32_dim(OP, dims.vocab)?, ignore_index)?;
         if valid == 0 {
-            return Err(OjasError::NonFinite { op: OP });
+            return Err(OjasError::NonFinite {
+                op: OP,
+                detail: None,
+            });
         }
         let geom = LceGeom::new(
             dims.rows,
@@ -5015,7 +5028,10 @@ impl BackendModule for MetalBackend {
             || !config.momentum.is_finite()
             || !config.weight_decay.is_finite()
         {
-            return Err(OjasError::NonFinite { op: OP });
+            return Err(OjasError::NonFinite {
+                op: OP,
+                detail: None,
+            });
         }
         if config.lr < 0.0 || config.momentum < 0.0 || config.weight_decay < 0.0 {
             return Err(OjasError::OutOfRange {
@@ -5297,7 +5313,7 @@ fn ce(
     let (rows, vocab) = (u32_dim(op, dims.rows)?, u32_dim(op, dims.vocab)?);
     let (ta, valid) = be.ids(op, targets, vocab, ignore)?;
     if valid == 0 {
-        return Err(OjasError::NonFinite { op });
+        return Err(OjasError::NonFinite { op, detail: None });
     }
     let out: &[usize] = if grad { logits.shape() } else { &[] };
     be.one(
@@ -5729,7 +5745,10 @@ mod tests {
 
             let injected = m.link.call(Cmd::InjectPanic);
             assert!(injected.is_err());
-            assert!(matches!(m.silu_forward(&x), Err(OjasError::Poisoned)));
+            assert!(matches!(
+                m.silu_forward(&x),
+                Err(OjasError::Poisoned { .. })
+            ));
             let poisoned = m.memory().expect("memory after poison");
             assert_eq!(
                 poisoned.recommended_working_set,
@@ -5788,12 +5807,18 @@ mod tests {
             for (i, w) in workers.into_iter().enumerate() {
                 let (ok_before, err) = w.join().expect("worker thread");
                 assert!(ok_before > 0, "worker {i} never ran before the panic");
-                assert!(matches!(err, OjasError::Poisoned), "worker {i}: {err:?}");
+                assert!(
+                    matches!(err, OjasError::Poisoned { .. }),
+                    "worker {i}: {err:?}"
+                );
             }
-            assert!(matches!(m.silu_forward(&x), Err(OjasError::Poisoned)));
-            assert!(matches!(m.download(&x), Err(OjasError::Poisoned)));
+            assert!(matches!(
+                m.silu_forward(&x),
+                Err(OjasError::Poisoned { .. })
+            ));
+            assert!(matches!(m.download(&x), Err(OjasError::Poisoned { .. })));
             let fresh = Tensor::from_f32(&[1.0], &[1], &host).expect("host");
-            assert!(matches!(m.upload(&fresh), Err(OjasError::Poisoned)));
+            assert!(matches!(m.upload(&fresh), Err(OjasError::Poisoned { .. })));
             drop(x);
             drop(m);
         });
@@ -6057,7 +6082,7 @@ mod tests {
     fn pending(m: &MetalBackend) -> Option<&'static str> {
         match m.sync() {
             Ok(()) => None,
-            Err(OjasError::NonFinite { op }) => Some(op),
+            Err(OjasError::NonFinite { op, .. }) => Some(op),
             Err(e) => panic!("sync: {e:?}"),
         }
     }
@@ -6399,10 +6424,13 @@ mod tests {
             let y = m.silu_forward(&nan).expect("silu records");
             let injected = m.link.call(Cmd::InjectPanic);
             assert!(injected.is_err(), "{injected:?}");
-            assert!(matches!(m.sync(), Err(OjasError::Poisoned)));
-            assert!(matches!(m.silu_forward(&nan), Err(OjasError::Poisoned)));
-            assert!(matches!(m.download(&y), Err(OjasError::Poisoned)));
-            assert!(matches!(m.sync(), Err(OjasError::Poisoned)));
+            assert!(matches!(m.sync(), Err(OjasError::Poisoned { .. })));
+            assert!(matches!(
+                m.silu_forward(&nan),
+                Err(OjasError::Poisoned { .. })
+            ));
+            assert!(matches!(m.download(&y), Err(OjasError::Poisoned { .. })));
+            assert!(matches!(m.sync(), Err(OjasError::Poisoned { .. })));
             drop((nan, y));
             drop(m);
         });
@@ -6829,10 +6857,14 @@ mod tests {
                     requested,
                     cap,
                     live,
+                    ..
                 }) => {
-                    assert_eq!(requested, 4 << 16);
-                    assert_eq!(cap, ws);
-                    assert!(live >= 4 << 16, "live {live}: x is held on the device");
+                    assert_eq!(requested, Some(4 << 16));
+                    assert_eq!(cap, Some(ws));
+                    assert!(
+                        live.is_some_and(|l| l >= 4 << 16),
+                        "live {live:?}: x is held on the device"
+                    );
                 }
                 other => panic!("{other:?}"),
             }
@@ -6871,7 +6903,7 @@ mod tests {
             let before = m.wait_counts();
             match m.upload(&ids) {
                 Err(OjasError::CapacityExceeded { requested, .. }) => {
-                    assert_eq!(requested, 4 << 18);
+                    assert_eq!(requested, Some(4 << 18));
                 }
                 other => panic!("{other:?}"),
             }
@@ -6915,7 +6947,10 @@ mod tests {
             // In range, wrapping or not, reaches the poisoned device.
             for at in [2usize, 3] {
                 let r = m.kv_cache_write(&mut cache, &src, at);
-                assert!(matches!(r, Err(OjasError::Poisoned)), "at {at}: {r:?}");
+                assert!(
+                    matches!(r, Err(OjasError::Poisoned { .. })),
+                    "at {at}: {r:?}"
+                );
             }
         });
     }
@@ -6948,7 +6983,7 @@ mod tests {
                 );
             }
             let r = m.set_mem_cap(1 << 19);
-            assert!(matches!(r, Err(OjasError::Poisoned)), "{r:?}");
+            assert!(matches!(r, Err(OjasError::Poisoned { .. })), "{r:?}");
             assert_eq!(
                 m.mem_cap().expect("a poisoned backend reports its cap"),
                 opened

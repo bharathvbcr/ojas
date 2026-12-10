@@ -527,7 +527,10 @@ fn io_errors_keep_their_source_and_display() {
     assert!(matches!(e, AffineLoadError::Io(_)));
     assert!(e.to_string().contains("short read"));
     assert!(std::error::Error::source(&e).is_some());
-    let c = AffineLoadError::from(OjasError::NonFinite { op: "x" });
+    let c = AffineLoadError::from(OjasError::NonFinite {
+        op: "x",
+        detail: None,
+    });
     assert!(std::error::Error::source(&c).is_some());
     assert!(std::error::Error::source(&AffineLoadError::Config { detail: "d".into() }).is_none());
 }

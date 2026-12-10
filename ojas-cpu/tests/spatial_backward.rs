@@ -304,7 +304,7 @@ fn group_norm_backward_refuses_what_it_cannot_mean() {
             be.group_norm_backward(&x, &w, &b, &p, 2, 1e-5),
         ] {
             match result {
-                Err(OjasError::NonFinite { op }) => assert_eq!(op, OP),
+                Err(OjasError::NonFinite { op, .. }) => assert_eq!(op, OP),
                 other => panic!("expected NonFinite, got {other:?}"),
             }
         }
@@ -328,7 +328,7 @@ fn group_norm_backward_refuses_an_overflowing_gradient_and_a_small_budget() {
     let x = t(&[1.0, 2.0, 3.0, 4.0], &[1, 1, 2, 2]);
     let (w, b) = (t(&[1.0], &[1]), t(&[0.0], &[1]));
     match be.group_norm_backward(&x, &w, &b, &t(&[3e38; 4], &[1, 1, 2, 2]), 1, 1e-5) {
-        Err(OjasError::NonFinite { op }) => assert_eq!(op, "group_norm_backward"),
+        Err(OjasError::NonFinite { op, .. }) => assert_eq!(op, "group_norm_backward"),
         other => panic!("expected NonFinite, got {other:?}"),
     }
     // The three gradients are charged before they exist.
@@ -605,13 +605,13 @@ fn bilinear_backward_refuses_what_it_cannot_mean() {
         let mut poisoned = [1.0f32; 16];
         poisoned[9] = bad;
         match be.interpolate_bilinear_backward(&x, &t(&poisoned, &[1, 2, 4, 2]), true) {
-            Err(OjasError::NonFinite { op }) => assert_eq!(op, OP),
+            Err(OjasError::NonFinite { op, .. }) => assert_eq!(op, OP),
             other => panic!("expected NonFinite, got {other:?}"),
         }
         let mut bad_x = [0.0f32; 12];
         bad_x[3] = bad;
         match be.interpolate_bilinear_backward(&t(&bad_x, &[1, 2, 2, 3]), &gy, true) {
-            Err(OjasError::NonFinite { op }) => assert_eq!(op, OP),
+            Err(OjasError::NonFinite { op, .. }) => assert_eq!(op, OP),
             other => panic!("expected NonFinite, got {other:?}"),
         }
     }

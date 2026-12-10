@@ -118,11 +118,12 @@ impl BudgetLedger {
 
     /// A refused charge as the error a caller sees.
     pub fn refusal_error(refused: LedgerRefused) -> OjasError {
-        OjasError::CapacityExceeded {
-            requested: refused.requested,
-            cap: refused.cap,
-            live: refused.live,
-        }
+        OjasError::budget_exceeded(
+            "metal_pool_ledger",
+            refused.requested,
+            refused.cap,
+            refused.live,
+        )
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Held> {
@@ -141,9 +142,10 @@ impl BudgetLedger {
     fn refused(&self, class: LedgerClass, bytes: u64, error: OjasError) -> LedgerRefused {
         match error {
             OjasError::CapacityExceeded {
-                requested,
-                cap,
-                live,
+                requested: Some(requested),
+                cap: Some(cap),
+                live: Some(live),
+                ..
             } => LedgerRefused {
                 requested,
                 cap,
@@ -302,9 +304,10 @@ mod tests {
     fn numbers(error: Option<OjasError>) -> Option<(u64, u64, u64)> {
         match error {
             Some(OjasError::CapacityExceeded {
-                requested,
-                cap,
-                live,
+                requested: Some(requested),
+                cap: Some(cap),
+                live: Some(live),
+                ..
             }) => Some((requested, cap, live)),
             _ => None,
         }

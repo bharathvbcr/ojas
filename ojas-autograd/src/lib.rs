@@ -40,7 +40,10 @@ where
         point[i] = original;
         let slope = (pos - neg) / (2.0 * h);
         if !slope.is_finite() {
-            return Err(OjasError::NonFinite { op: "central_diff" });
+            return Err(OjasError::NonFinite {
+                op: "central_diff",
+                detail: None,
+            });
         }
         grad[i] = slope;
     }

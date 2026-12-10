@@ -85,7 +85,13 @@ fn adv2_a1_view_download_reports_once_single_thread() {
     raise_as(&a, CAST.fault_id(), &raw_of(&t), 2);
     let r = a.download(&noncont);
     assert!(
-        matches!(r, Err(OjasError::NonFinite { op: "cast_bf16" })),
+        matches!(
+            r,
+            Err(OjasError::NonFinite {
+                op: "cast_bf16",
+                ..
+            })
+        ),
         "view download of faulted values: {:?}",
         r.map(|_| ())
     );
@@ -396,7 +402,13 @@ fn adv2_a4_refusal_consumes_exactly_the_entry_and_records_nothing() {
         budget.device_readbacks(),
     );
     assert!(
-        matches!(r, Err(OjasError::NonFinite { op: "cast_bf16" })),
+        matches!(
+            r,
+            Err(OjasError::NonFinite {
+                op: "cast_bf16",
+                ..
+            })
+        ),
         "{r:?}"
     );
     assert_eq!(
@@ -483,7 +495,7 @@ fn adv2_a5_fault_error_survives_garbage_pairs() {
     for &(bits, first) in pairs {
         let r = gpu.fault_error((bits, first));
         match &r {
-            Err(OjasError::NonFinite { op }) => assert!(OP_NAMES.contains(op), "{op}"),
+            Err(OjasError::NonFinite { op, .. }) => assert!(OP_NAMES.contains(op), "{op}"),
             Err(OjasError::Backend { detail, .. }) => {
                 assert!(detail.contains("past the op table"), "{detail}")
             }
@@ -615,7 +627,7 @@ fn stress(threads: usize, episodes: usize) {
                         _ => Ok(()),
                     };
                     match &r {
-                        Err(OjasError::NonFinite { op }) => {
+                        Err(OjasError::NonFinite { op, .. }) => {
                             ep_deliveries[ep].fetch_add(1, Ordering::Relaxed);
                             deliveries.fetch_add(1, Ordering::Relaxed);
                             if *op != want {

@@ -478,13 +478,13 @@ fn a_poisoned_trainer_refuses_to_save_and_keeps_the_last_checkpoint() {
     t.step().unwrap_err();
     assert_eq!(t.state(), TrainState::Poisoned);
     let err = t.save(&dir.ckpt()).unwrap_err();
-    assert!(matches!(err, OjasError::Poisoned), "{err:?}");
+    assert!(matches!(err, OjasError::Poisoned { .. }), "{err:?}");
     assert!(
         tree(&dir.path) == before,
         "the last good checkpoint changed"
     );
     let other = dir.path.join("other");
-    assert!(matches!(t.save(&other), Err(OjasError::Poisoned)));
+    assert!(matches!(t.save(&other), Err(OjasError::Poisoned { .. })));
     assert!(!other.exists());
     let resumed =
         Trainer::resume_from(exact(1 << 30), &dir.ckpt(), reopen(&tmp), config()).unwrap();

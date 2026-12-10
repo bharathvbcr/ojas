@@ -232,7 +232,13 @@ fn topk_rows_nonfinite_is_a_deferred_fault() {
             .and_then(|_| m.sync())
             .unwrap_err();
         assert!(
-            matches!(err, OjasError::NonFinite { op: "topk_rows" }),
+            matches!(
+                err,
+                OjasError::NonFinite {
+                    op: "topk_rows",
+                    ..
+                }
+            ),
             "{bad}: {err:?}"
         );
         x[3 * COLS + 17] = keep;

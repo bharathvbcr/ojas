@@ -366,7 +366,8 @@ fn non_finite_operands_are_refused_after_the_shape_check() {
     assert!(matches!(
         b.chunked_gdn_forward(p.inputs()),
         Err(OjasError::NonFinite {
-            op: "chunked_gdn_forward"
+            op: "chunked_gdn_forward",
+            ..
         })
     ));
     // A misshapen beta beside the NaN is the shape error.

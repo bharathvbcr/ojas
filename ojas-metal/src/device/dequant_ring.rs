@@ -146,7 +146,7 @@ fn values_of(w: &mut Worker, reply: Reply) -> Vec<u16> {
 #[track_caller]
 fn assert_reports_once(w: &mut Worker, tag: &str) {
     match sync(w) {
-        Err(OjasError::NonFinite { op }) => assert_eq!(op, OP, "{tag}"),
+        Err(OjasError::NonFinite { op, .. }) => assert_eq!(op, OP, "{tag}"),
         other => panic!("{tag}: expected NonFinite {{ {OP} }}, got {other:?}"),
     }
     assert!(sync(w).is_ok(), "{tag}: a fault is reported once");

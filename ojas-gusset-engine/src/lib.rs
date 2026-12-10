@@ -342,7 +342,7 @@ mod tests {
         };
         match tensor.0.to_ne_bytes() {
             Err(ojas_core::OjasError::CapacityExceeded { requested, .. }) => {
-                assert_eq!(requested, 4 * HEAP_CEILING_MIN_REQUEST as u64);
+                assert_eq!(requested, Some(4 * HEAP_CEILING_MIN_REQUEST as u64));
             }
             other => panic!("to_ne_bytes under the ceiling: {other:?}"),
         }

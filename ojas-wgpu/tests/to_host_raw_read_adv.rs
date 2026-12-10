@@ -23,7 +23,7 @@ use ojas_wgpu::WgpuBackend;
 
 fn nonfinite_op(r: Result<impl std::fmt::Debug, OjasError>) -> &'static str {
     match r {
-        Err(OjasError::NonFinite { op }) => op,
+        Err(OjasError::NonFinite { op, .. }) => op,
         other => panic!("expected NonFinite, got {other:?}"),
     }
 }
@@ -156,7 +156,13 @@ fn exactly_one_of_many_concurrent_syncs_takes_the_deferred_fault() {
         let errs: Vec<_> = reports.iter().filter(|r| r.is_err()).collect();
         assert_eq!(errs.len(), 1, "round {round}: {reports:?}");
         assert!(
-            matches!(errs[0], Err(OjasError::NonFinite { op: "silu_forward" })),
+            matches!(
+                errs[0],
+                Err(OjasError::NonFinite {
+                    op: "silu_forward",
+                    ..
+                })
+            ),
             "round {round}: {errs:?}"
         );
     }

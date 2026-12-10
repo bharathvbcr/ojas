@@ -157,7 +157,7 @@ fn a_non_finite_sum_surfaces_at_sync_naming_accumulate_grad() {
             );
             assert!(r.is_ok(), "the fault is deferred: {r:?}");
             match g.sync() {
-                Err(OjasError::NonFinite { op }) => {
+                Err(OjasError::NonFinite { op, .. }) => {
                     assert_eq!(op, OP, "shared {shared}, acc {av}, grad {gv}")
                 }
                 other => panic!("shared {shared}, acc {av}, grad {gv}: {other:?}"),

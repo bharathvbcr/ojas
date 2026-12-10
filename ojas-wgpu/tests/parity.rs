@@ -1241,7 +1241,7 @@ fn non_finite_values_fail_closed() {
     let w = up(&host(1401, &[2, 4]));
     let y = g.linear_forward(&x, &w).unwrap();
     match g.download(&y) {
-        Err(OjasError::NonFinite { op }) => assert_eq!(op, "linear_forward"),
+        Err(OjasError::NonFinite { op, .. }) => assert_eq!(op, "linear_forward"),
         other => panic!("expected NonFinite, got {other:?}"),
     }
     g.sync().unwrap();

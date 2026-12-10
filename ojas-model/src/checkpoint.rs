@@ -777,6 +777,7 @@ impl<B: Backend> Trainer<B> {
             if host.f32_slice()?.iter().any(|v| !v.is_finite()) {
                 return Err(OjasError::NonFinite {
                     op: "Trainer::resume_from",
+                    detail: None,
                 });
             }
             backend.upload(&host)

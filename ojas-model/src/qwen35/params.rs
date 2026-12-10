@@ -842,9 +842,12 @@ fn decode_runs<T>(
     chunk
         .try_reserve_exact(chunk_len)
         .map_err(|_| OjasError::CapacityExceeded {
-            requested: chunk_len as u64,
-            cap: 0,
-            live: 0,
+            op: LOAD_OP.to_string(),
+            detail: format!("{name}: host allocation failed"),
+            requested: Some(chunk_len as u64),
+            cap: None,
+            live: None,
+            cap_kind: ojas_core::CapacityKind::Budget,
         })?;
     chunk.resize(chunk_len, 0u8);
     let per_chunk = chunk_len / width;

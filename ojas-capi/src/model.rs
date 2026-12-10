@@ -100,8 +100,10 @@ impl<B: Backend + Clone> Model<B> {
             Weights::Training(t) => {
                 // A held step timeout is settled before the parameters are read.
                 t.settle()?;
-                if t.state() == TrainState::Poisoned {
-                    return Err(OjasError::Poisoned);
+                if let Some(cause) = t.poison_cause() {
+                    return Err(OjasError::Poisoned {
+                        cause: cause.to_string(),
+                    });
                 }
                 Ok(t.params().map(|(_, value)| value.clone()).collect())
             }

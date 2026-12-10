@@ -60,6 +60,7 @@ use ojas_cpu::{
 use ojas_data::{Batch, BatchSampler, DataError, SamplerConfig, TokenBin};
 use ojas_io::quote;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 
 use crate::block::{bind, forward_loss, ActivationCheckpoint, Rope};
 use crate::init::{fnv1a, fnv1a_extend};
@@ -346,9 +347,10 @@ pub struct Trainer<B: Backend> {
     pub(crate) sampler: SamplerConfig,
     pub(crate) cursor: DataCursor,
     /// Set once an optimizer, sync or settle error left the parameters
-    /// partly updated; read through [`Trainer::state`]. Atomic so a `&self`
-    /// path ([`Trainer::save`]) can poison.
-    pub(crate) poisoned: AtomicBool,
+    /// partly updated; read through [`Trainer::state`]. `OnceLock` so a `&self`
+    /// path ([`Trainer::save`], [`Trainer::settle`]) can poison and keep the
+    /// triggering error message.
+    pub(crate) poisoned: OnceLock<String>,
     /// A step whose optimizer updates all applied, but whose closing
     /// `sync` timed out ([`OjasError::WaitTimeout`]): the device may still
     /// be finishing it. The next step, save or parameter read settles it
@@ -604,7 +606,7 @@ impl<B: Backend> Trainer<B> {
             bin,
             sampler,
             cursor,
-            poisoned: AtomicBool::new(false),
+            poisoned: OnceLock::new(),
             pending_settle: AtomicBool::new(false),
             run,
             optimizer_scratch,
@@ -643,11 +645,20 @@ impl<B: Backend> Trainer<B> {
     }
 
     pub fn state(&self) -> TrainState {
-        if self.poisoned.load(Ordering::Acquire) {
+        if self.poisoned.get().is_some() {
             TrainState::Poisoned
         } else {
             TrainState::Ready
         }
+    }
+
+    /// The triggering error message if this trainer is [`TrainState::Poisoned`].
+    pub fn poison_cause(&self) -> Option<&str> {
+        self.poisoned.get().map(String::as_str)
+    }
+
+    fn poison(&self, cause: impl Into<String>) {
+        let _ = self.poisoned.set(cause.into());
     }
 
     /// Whether a step's closing `sync` timed out and has not been settled
@@ -673,7 +684,7 @@ impl<B: Backend> Trainer<B> {
             }
             Err(err @ OjasError::WaitTimeout { .. }) => Err(err),
             Err(err) => {
-                self.poisoned.store(true, Ordering::Release);
+                self.poison(err.to_string());
                 self.pending_settle.store(false, Ordering::Release);
                 Err(err)
             }
@@ -765,7 +776,10 @@ impl<B: Backend> Trainer<B> {
             Err(err) => {
                 let skippable = self.state() == TrainState::Ready
                     && self.cfg.on_nonfinite == NonFinitePolicy::SkipBatch
-                    && matches!(err, OjasError::NonFinite { .. });
+                    && matches!(
+                        err,
+                        OjasError::NonFinite { .. } | OjasError::EmptyTargetBatch { .. }
+                    );
                 if !skippable {
                     return Err(err);
                 }
@@ -825,9 +839,12 @@ impl<B: Backend> Trainer<B> {
     }
 
     pub(crate) fn ready(&self) -> Result<(), OjasError> {
-        match self.state() {
-            TrainState::Ready => Ok(()),
-            TrainState::Poisoned => Err(OjasError::Poisoned),
+        if let Some(cause) = self.poisoned.get() {
+            Err(OjasError::Poisoned {
+                cause: cause.clone(),
+            })
+        } else {
+            Ok(())
         }
     }
 
@@ -908,7 +925,7 @@ impl<B: Backend> Trainer<B> {
         budget.check_room(self.optimizer_scratch)?;
         // Steps 5-6: an error here leaves parameters partly updated.
         if let Err(err) = self.apply(&grads, &configs) {
-            self.poisoned.store(true, Ordering::Release);
+            self.poison(err.to_string());
             return Err(err);
         }
         // Step 6: the one wait for the device.
@@ -928,14 +945,14 @@ impl<B: Backend> Trainer<B> {
                 return Err(err);
             }
             Err(err) => {
-                self.poisoned.store(true, Ordering::Release);
+                self.poison(err.to_string());
                 return Err(err);
             }
         }
         let loss = match self.read_loss(&loss_sum) {
             Ok(loss) => loss,
             Err(err) => {
-                self.poisoned.store(true, Ordering::Release);
+                self.poison(err.to_string());
                 return Err(err);
             }
         };
@@ -1149,6 +1166,7 @@ impl<B: Backend> Trainer<B> {
             [loss] if loss.is_finite() => Ok(*loss),
             [_] => Err(OjasError::NonFinite {
                 op: "Trainer::step",
+                detail: None,
             }),
             other => Err(OjasError::Shape {
                 op: "Trainer::step",
@@ -1200,7 +1218,7 @@ struct MicroWeights {
 
 impl MicroWeights {
     /// `counts[i]` is micro-batch `i`'s valid targets. `N = 0` is
-    /// [`OjasError::NonFinite`]: the mean has no denominator.
+    /// [`OjasError::EmptyTargetBatch`]: all targets were masked.
     fn new(counts: &[u64]) -> Result<Self, OjasError> {
         const OP: &str = "Trainer::step";
         let mut total = 0u64;
@@ -1211,7 +1229,7 @@ impl MicroWeights {
             })?;
         }
         let Some(first) = counts.iter().copied().find(|&n| n > 0) else {
-            return Err(OjasError::NonFinite { op: OP });
+            return Err(OjasError::EmptyTargetBatch { op: OP });
         };
         let run = counts.iter().filter(|&&n| n > 0).count();
         let uniform = counts.iter().all(|&n| n == 0 || n == first);
@@ -1253,6 +1271,7 @@ fn fresh<B: Backend + ?Sized>(backend: &B, host: &Tensor) -> Result<Tensor, Ojas
     if host.device().is_some() {
         return Err(OjasError::Placement {
             op: "Trainer::new",
+            operand: "param",
             expected: None,
             found: host.device(),
         });

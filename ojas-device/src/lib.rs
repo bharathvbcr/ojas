@@ -63,7 +63,7 @@ pub struct DeviceInfo {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DeviceError {
     /// The runtime for `kind` was not compiled into this build.
-    NotCompiled { kind: Device },
+    NotCompiled { kind: Device, detail: String },
     /// The runtime is compiled, and no usable device answered.
     NoDevice { kind: Device, detail: String },
     /// The caller asked for one kind and the call is bound to another.
@@ -85,8 +85,15 @@ pub enum DeviceError {
 impl fmt::Display for DeviceError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            DeviceError::NotCompiled { kind } => {
-                write!(f, "{kind:?} runtime is not compiled into this build")
+            DeviceError::NotCompiled { kind, detail } => {
+                if detail.is_empty() {
+                    write!(f, "{kind:?} runtime is not compiled into this build")
+                } else {
+                    write!(
+                        f,
+                        "{kind:?} runtime is not compiled into this build: {detail}"
+                    )
+                }
             }
             DeviceError::NoDevice { kind, detail } => {
                 write!(f, "no {kind:?} device: {detail}")
@@ -174,10 +181,14 @@ mod tests {
 
     #[test]
     fn not_compiled_displays() {
-        let err = DeviceError::NotCompiled { kind: Device::Cuda };
+        let err = DeviceError::NotCompiled {
+            kind: Device::Cuda,
+            detail: "rebuild with `--features cuda`".to_string(),
+        };
         let text = err.to_string();
-        assert!(text.contains("Cuda"));
-        assert!(text.contains("not compiled"));
+        assert!(text.contains("Cuda"), "{text}");
+        assert!(text.contains("not compiled"), "{text}");
+        assert!(text.contains("--features cuda"), "{text}");
     }
 
     const ALL: [Device; 5] = [
@@ -215,9 +226,12 @@ mod tests {
                 text.contains(&name) && text.contains("0 adapters"),
                 "{text}"
             );
-            assert!(DeviceError::NotCompiled { kind }
-                .to_string()
-                .contains(&name));
+            assert!(DeviceError::NotCompiled {
+                kind,
+                detail: String::new(),
+            }
+            .to_string()
+            .contains(&name));
         }
     }
 
@@ -232,7 +246,10 @@ mod tests {
         ] {
             let err = require_kind(expected, actual).unwrap_err();
             assert_eq!(err, DeviceError::DeviceMismatch { expected, actual });
-            let not_compiled = DeviceError::NotCompiled { kind: expected };
+            let not_compiled = DeviceError::NotCompiled {
+                kind: expected,
+                detail: String::new(),
+            };
             assert_ne!(err, not_compiled);
             assert!(not_compiled.to_string().contains("not compiled"));
         }

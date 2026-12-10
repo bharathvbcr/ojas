@@ -17,7 +17,7 @@ pub struct IoError {
     detail: String,
     refusal: bool,
     source: Option<std::io::Error>,
-    core: Option<OjasError>,
+    core: Option<Box<OjasError>>,
 }
 
 impl IoError {
@@ -40,14 +40,14 @@ impl IoError {
             detail: detail.into(),
             refusal: false,
             source: None,
-            core: Some(err),
+            core: Some(Box::new(err)),
         }
     }
 
     /// The [`OjasError`] behind this failure, when a budget charge or another
     /// core call refused it; `None` for every other failure.
     pub fn ojas_error(&self) -> Option<&OjasError> {
-        self.core.as_ref()
+        self.core.as_deref()
     }
 
     /// A file-system failure: `detail` is the full message (the caller formats
@@ -113,7 +113,7 @@ impl std::error::Error for IoError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match (&self.source, &self.core) {
             (Some(e), _) => Some(e),
-            (None, Some(e)) => Some(e),
+            (None, Some(e)) => Some(e.as_ref()),
             (None, None) => None,
         }
     }

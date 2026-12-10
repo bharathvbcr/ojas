@@ -1692,7 +1692,8 @@ mod tests {
                 matches!(
                     err,
                     OjasError::NonFinite {
-                        op: "linear_backward"
+                        op: "linear_backward",
+                        ..
                     }
                 ),
                 "{err:?}"

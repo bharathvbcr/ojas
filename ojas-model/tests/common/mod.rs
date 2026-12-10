@@ -84,6 +84,7 @@ impl Resident {
     fn h(&self, op: &'static str, t: &Tensor) -> Result<Tensor, OjasError> {
         let placement = OjasError::Placement {
             op,
+            operand: "tensor",
             expected: Some(self.id),
             found: t.device(),
         };
@@ -157,6 +158,7 @@ impl BackendCore for Resident {
             Some(found) if found == self.id => Ok(t.clone()),
             found => Err(OjasError::Placement {
                 op: "Resident::upload",
+                operand: "tensor",
                 expected: Some(self.id),
                 found,
             }),
@@ -596,12 +598,8 @@ pub enum Fault {
 impl Fault {
     fn error(self, op: &'static str) -> OjasError {
         match self {
-            Fault::NonFinite | Fault::NanOutput => OjasError::NonFinite { op },
-            Fault::Capacity => OjasError::CapacityExceeded {
-                requested: 1,
-                cap: 0,
-                live: 0,
-            },
+            Fault::NonFinite | Fault::NanOutput => OjasError::NonFinite { op, detail: None },
+            Fault::Capacity => OjasError::budget_exceeded(op, 1, 0, 0),
             Fault::WaitTimeout => {
                 OjasError::wait_timeout(BackendId::Cpu, 1, format!("injected wait timeout in {op}"))
             }

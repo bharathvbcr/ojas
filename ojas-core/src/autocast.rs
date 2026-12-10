@@ -380,7 +380,9 @@ fn lock(shared: &Shared) -> Result<Held<'_>, OjasError> {
             let mut guard = poisoned.into_inner();
             guard.poisoned = true;
             shared.depth.fetch_or(POISON_BIT, Ordering::Release);
-            Err(OjasError::Poisoned)
+            Err(OjasError::Poisoned {
+                cause: "autocast mutex poisoned".to_string(),
+            })
         }
     }
 }
@@ -516,7 +518,9 @@ impl<B: Backend> Autocast<B> {
     fn region(&self) -> Result<bool, OjasError> {
         let depth = self.shared.depth.load(Ordering::Acquire);
         if depth & POISON_BIT != 0 {
-            return Err(OjasError::Poisoned);
+            return Err(OjasError::Poisoned {
+                cause: "autocast region state poisoned".to_string(),
+            });
         }
         if depth & !POISON_BIT == 0 {
             return Ok(false);
@@ -524,7 +528,9 @@ impl<B: Backend> Autocast<B> {
         let thread = thread::current().id();
         with_state(&self.shared, |state| {
             if state.poisoned {
-                return Err(OjasError::Poisoned);
+                return Err(OjasError::Poisoned {
+                    cause: "autocast region state poisoned".to_string(),
+                });
             }
             Ok(state
                 .threads
@@ -658,12 +664,16 @@ impl<B: Backend> BackendCore for Autocast<B> {
 
     fn autocast_region(&self, mode: AutocastMode) -> Result<AutocastGuard, OjasError> {
         if self.shared.depth.load(Ordering::Acquire) & POISON_BIT != 0 {
-            return Err(OjasError::Poisoned);
+            return Err(OjasError::Poisoned {
+                cause: "autocast region state poisoned".to_string(),
+            });
         }
         let thread = thread::current().id();
         let id = with_state(&self.shared, |state| {
             if state.poisoned {
-                return Err(OjasError::Poisoned);
+                return Err(OjasError::Poisoned {
+                    cause: "autocast region state poisoned".to_string(),
+                });
             }
             let new_thread = !state.threads.contains_key(&thread);
             if new_thread && state.threads.len() >= MAX_THREADS {
@@ -2329,7 +2339,7 @@ mod tests {
     fn finite(op: &'static str, tensor: &Tensor) -> Result<(), OjasError> {
         let values = tensor.f32_slice()?;
         if values.iter().any(|value| !value.is_finite()) {
-            Err(OjasError::NonFinite { op })
+            Err(OjasError::NonFinite { op, detail: None })
         } else {
             Ok(())
         }
@@ -2936,7 +2946,10 @@ mod tests {
                 let sl = &logits_v[row * vocab..(row + 1) * vocab];
                 let max = sl.iter().copied().fold(f32::NEG_INFINITY, f32::max);
                 if !max.is_finite() {
-                    return Err(OjasError::NonFinite { op: OP });
+                    return Err(OjasError::NonFinite {
+                        op: OP,
+                        detail: None,
+                    });
                 }
                 let mut lse = 0.0f32;
                 for value in sl {
@@ -2946,7 +2959,10 @@ mod tests {
                 count += 1;
             }
             if count == 0 {
-                return Err(OjasError::NonFinite { op: OP });
+                return Err(OjasError::NonFinite {
+                    op: OP,
+                    detail: None,
+                });
             }
             Tensor::from_f32(&[sum / count as f32], &[1], self.budget())
         }
@@ -3351,14 +3367,14 @@ mod tests {
         );
         assert!(matches!(
             autocast.autocast_enabled(),
-            Err(OjasError::Poisoned)
+            Err(OjasError::Poisoned { .. })
         ));
         assert_eq!(autocast.id(), BackendId::Cpu);
         assert_eq!(autocast.numerics(), Numerics::Exact);
         let _ = autocast.budget();
         let x = host(autocast.budget(), ONE);
         let err = autocast.linear_forward(&x, &x).unwrap_err();
-        assert!(matches!(err, OjasError::Poisoned));
+        assert!(matches!(err, OjasError::Poisoned { .. }));
         assert_eq!(autocast.inner.linear_calls.load(Ordering::Relaxed), 0);
         let autocast = Arc::new(autocast);
         let err = thread::spawn({
@@ -3367,7 +3383,7 @@ mod tests {
         })
         .join()
         .unwrap();
-        assert!(matches!(err, OjasError::Poisoned));
+        assert!(matches!(err, OjasError::Poisoned { .. }));
     }
 
     #[test]
@@ -3389,7 +3405,7 @@ mod tests {
         held.disarm = true;
         assert!(matches!(
             autocast.autocast_enabled(),
-            Err(OjasError::Poisoned)
+            Err(OjasError::Poisoned { .. })
         ));
     }
 
@@ -3402,7 +3418,10 @@ mod tests {
             panic!("raw mutex");
         })
         .join();
-        assert!(matches!(lock(&autocast.shared), Err(OjasError::Poisoned)));
+        assert!(matches!(
+            lock(&autocast.shared),
+            Err(OjasError::Poisoned { .. })
+        ));
         assert_ne!(
             autocast.shared.depth.load(Ordering::Acquire) & POISON_BIT,
             0
@@ -3512,7 +3531,8 @@ mod tests {
         assert!(matches!(
             err,
             OjasError::NonFinite {
-                op: "linear_forward"
+                op: "linear_forward",
+                ..
             }
         ));
         assert_eq!(autocast.inner.linear_calls.load(Ordering::Relaxed), 1);
@@ -3531,9 +3551,10 @@ mod tests {
         assert!(matches!(
             err,
             OjasError::CapacityExceeded {
-                requested: 4,
-                cap: 8,
-                live: 8
+                requested: Some(4),
+                cap: Some(8),
+                live: Some(8),
+                ..
             }
         ));
         assert_eq!(autocast.inner.linear_calls.load(Ordering::Relaxed), 0);
@@ -3854,7 +3875,13 @@ mod tests {
                 AdamWConfig::nanolab(1e-3, 0.0),
             )
             .unwrap_err();
-        assert!(matches!(err, OjasError::NonFinite { op: "adamw_step" }));
+        assert!(matches!(
+            err,
+            OjasError::NonFinite {
+                op: "adamw_step",
+                ..
+            }
+        ));
         assert_eq!(param.compute_tag(), COMPUTE_BF16);
 
         let mut clipped = host(&budget, DIRTY);

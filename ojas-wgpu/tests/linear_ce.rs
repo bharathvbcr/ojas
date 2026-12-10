@@ -361,7 +361,8 @@ fn refusals_are_synchronous() {
     assert!(matches!(
         err(g.linear_cross_entropy_mean(&x, &w, &all, Some(3), chunk, CeGrads::BOTH)),
         OjasError::NonFinite {
-            op: "linear_cross_entropy_mean"
+            op: "linear_cross_entropy_mean",
+            ..
         }
     ));
     let far = g.upload(&host_u32(&[0, 1, 2, 9, 4, 5], &[6])).unwrap();
@@ -417,7 +418,7 @@ fn a_non_finite_input_surfaces_at_sync() {
         );
         assert!(r.is_ok());
         match g.sync() {
-            Err(OjasError::NonFinite { op }) => assert_eq!(op, "linear_cross_entropy_mean"),
+            Err(OjasError::NonFinite { op, .. }) => assert_eq!(op, "linear_cross_entropy_mean"),
             other => panic!("{poison}: {other:?}"),
         }
     }

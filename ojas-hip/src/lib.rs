@@ -62,7 +62,10 @@ impl HipDevice {
         #[cfg(not(feature = "hip"))]
         {
             let _ = ordinal;
-            Err(DeviceError::NotCompiled { kind: Device::Hip })
+            Err(DeviceError::NotCompiled {
+                kind: Device::Hip,
+                detail: "rebuild with `--features hip` to enable HIP support".to_string(),
+            })
         }
         #[cfg(feature = "hip")]
         {
@@ -86,7 +89,10 @@ impl HipDevice {
         #[cfg(not(feature = "hip"))]
         {
             let _ = (self, input);
-            Err(DeviceError::NotCompiled { kind: Device::Hip })
+            Err(DeviceError::NotCompiled {
+                kind: Device::Hip,
+                detail: "rebuild with `--features hip` to enable HIP support".to_string(),
+            })
         }
         #[cfg(feature = "hip")]
         {
@@ -544,7 +550,9 @@ mod tests {
     fn default_build_refuses_every_ordinal_as_not_compiled() {
         for ordinal in [0, 1, -1] {
             match HipDevice::open_ordinal(ordinal) {
-                Err(DeviceError::NotCompiled { kind: Device::Hip }) => {}
+                Err(DeviceError::NotCompiled {
+                    kind: Device::Hip, ..
+                }) => {}
                 Err(other) => panic!("open_ordinal({ordinal}) returned {other}"),
                 Ok(_) => panic!("open_ordinal({ordinal}) succeeded without the hip feature"),
             }
@@ -651,7 +659,9 @@ mod tests {
     #[test]
     fn default_build_reports_not_compiled() {
         match HipDevice::open() {
-            Err(DeviceError::NotCompiled { kind: Device::Hip }) => {}
+            Err(DeviceError::NotCompiled {
+                kind: Device::Hip, ..
+            }) => {}
             Err(other) => panic!("open returned {other}"),
             Ok(_) => panic!("open succeeded without the hip feature"),
         }
@@ -664,7 +674,13 @@ mod tests {
             .copy_roundtrip(Device::Hip, &[1.0, 2.0])
             .unwrap_err();
         assert!(
-            matches!(err, DeviceError::NotCompiled { kind: Device::Hip }),
+            matches!(
+                err,
+                DeviceError::NotCompiled {
+                    kind: Device::Hip,
+                    ..
+                }
+            ),
             "{err}"
         );
     }
@@ -675,7 +691,9 @@ mod tests {
         let caught = std::panic::catch_unwind(HipDevice::open);
         let opened = caught.expect("HipDevice::open panicked on the default build");
         match opened {
-            Err(DeviceError::NotCompiled { kind: Device::Hip }) => {}
+            Err(DeviceError::NotCompiled {
+                kind: Device::Hip, ..
+            }) => {}
             Err(other) => panic!("open returned {other}, not NotCompiled"),
             Ok(_) => panic!("open succeeded without the hip feature"),
         }
@@ -696,7 +714,13 @@ mod tests {
             .copy_roundtrip(Device::Hip, &[4.0, 5.0])
             .unwrap_err();
         assert!(
-            matches!(same, DeviceError::NotCompiled { kind: Device::Hip }),
+            matches!(
+                same,
+                DeviceError::NotCompiled {
+                    kind: Device::Hip,
+                    ..
+                }
+            ),
             "{same}"
         );
     }

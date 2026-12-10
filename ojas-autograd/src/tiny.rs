@@ -188,7 +188,10 @@ impl TinyTrain {
         tape.backward(loss)?;
         let loss_v = tape.value(loss)?.to_f32_vec()?;
         if loss_v.len() != 1 || !loss_v[0].is_finite() {
-            return Err(OjasError::NonFinite { op: "tiny_train" });
+            return Err(OjasError::NonFinite {
+                op: "tiny_train",
+                detail: None,
+            });
         }
         let mut grads = Vec::with_capacity(leaves.len());
         for (index, leaf) in leaves.iter().enumerate() {
@@ -197,7 +200,10 @@ impl TinyTrain {
                 Some(grad) => {
                     let data = grad.to_f32_vec()?;
                     if data.len() != width || data.iter().any(|value| !value.is_finite()) {
-                        return Err(OjasError::NonFinite { op: "tiny_train" });
+                        return Err(OjasError::NonFinite {
+                            op: "tiny_train",
+                            detail: None,
+                        });
                     }
                     grads.push(data);
                 }
@@ -228,7 +234,10 @@ impl TinyTrain {
             let (loss, grads) = self.backward(batch)?;
             loss_sum += loss;
             if !loss_sum.is_finite() {
-                return Err(OjasError::NonFinite { op: "tiny_train" });
+                return Err(OjasError::NonFinite {
+                    op: "tiny_train",
+                    detail: None,
+                });
             }
             for (acc, grad) in accums.iter_mut().zip(grads.iter()) {
                 acc.add(grad)?;
@@ -237,7 +246,10 @@ impl TinyTrain {
         let k = batches.len() as f32;
         let mean_loss = loss_sum / k;
         if !mean_loss.is_finite() {
-            return Err(OjasError::NonFinite { op: "tiny_train" });
+            return Err(OjasError::NonFinite {
+                op: "tiny_train",
+                detail: None,
+            });
         }
         let mut reduced = Vec::with_capacity(accums.len());
         for acc in &accums {

@@ -109,7 +109,10 @@ fn a_non_finite_input_is_a_deferred_fault_under_the_op_name() {
         assert!(
             matches!(
                 r,
-                Err(ojas_core::OjasError::NonFinite { op: "relu_forward" })
+                Err(ojas_core::OjasError::NonFinite {
+                    op: "relu_forward",
+                    ..
+                })
             ),
             "{bad}: {r:?}"
         );

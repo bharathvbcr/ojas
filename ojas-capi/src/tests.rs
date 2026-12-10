@@ -517,7 +517,10 @@ fn step_tokens_match_an_eval_forward_and_a_bad_shape_does_not_free() {
     session::require(s.id).unwrap();
 
     s.inject("linear_cross_entropy_mean", || {
-        ojas_core::OjasError::NonFinite { op: "test" }
+        ojas_core::OjasError::NonFinite {
+            op: "test",
+            detail: None,
+        }
     });
     let nan = call(
         crate::OP_TRAIN_STEP,
@@ -1763,15 +1766,22 @@ fn error_kinds_follow_the_ojas_error_variant() {
     use ojas_core::{BackendId, OjasError};
     let cases = [
         (
-            OjasError::CapacityExceeded {
-                requested: 2,
-                cap: 1,
-                live: 0,
-            },
+            OjasError::budget_exceeded("test", 2, 1, 0),
             Some(ErrorKind::Capacity),
         ),
-        (OjasError::NonFinite { op: "x" }, Some(ErrorKind::NonFinite)),
-        (OjasError::Poisoned, Some(ErrorKind::Poisoned)),
+        (
+            OjasError::NonFinite {
+                op: "x",
+                detail: None,
+            },
+            Some(ErrorKind::NonFinite),
+        ),
+        (
+            OjasError::Poisoned {
+                cause: "test".into(),
+            },
+            Some(ErrorKind::Poisoned),
+        ),
         (
             OjasError::DeviceLost {
                 backend: BackendId::Wgpu,

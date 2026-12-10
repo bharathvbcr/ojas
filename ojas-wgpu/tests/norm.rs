@@ -90,7 +90,7 @@ fn a_non_finite_row_in_a_shared_workgroup_is_reported() {
         let w = g.upload(&host(8, &[dim])).unwrap();
         g.rms_norm_forward(&x, &w, RMS_NORM_EPS).unwrap();
         match g.sync() {
-            Err(OjasError::NonFinite { op }) => assert_eq!(op, "rms_norm_forward"),
+            Err(OjasError::NonFinite { op, .. }) => assert_eq!(op, "rms_norm_forward"),
             other => panic!("{rows}x{dim} row {bad}: {other:?}"),
         }
     }
@@ -112,7 +112,7 @@ fn a_non_finite_row_in_a_shared_workgroup_is_reported() {
         let w = g.upload(&host(10, &[dim])).unwrap();
         g.rms_norm_forward(&x, &w, RMS_NORM_EPS).unwrap();
         match g.sync() {
-            Err(OjasError::NonFinite { op }) => assert_eq!(op, "rms_norm_forward"),
+            Err(OjasError::NonFinite { op, .. }) => assert_eq!(op, "rms_norm_forward"),
             other => panic!("overflow {rows}x{dim} row {bad}: {other:?}"),
         }
     }

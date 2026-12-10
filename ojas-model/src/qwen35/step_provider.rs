@@ -397,6 +397,7 @@ enum LeafGrad {
 }
 
 /// Fold one leaf's gradient into `bank`.
+#[allow(clippy::result_large_err)]
 fn fold_grad<K: Backend>(
     bank: &mut AdapterBank,
     backend: &K,

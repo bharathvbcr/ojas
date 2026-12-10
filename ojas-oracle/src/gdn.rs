@@ -103,7 +103,10 @@ impl Inputs<'_> {
             self.s0.unwrap_or(&[]),
         ];
         if all.iter().any(|xs| xs.iter().any(|x| !x.is_finite())) {
-            return Err(OjasError::NonFinite { op: "gdn_oracle" });
+            return Err(OjasError::NonFinite {
+                op: "gdn_oracle",
+                detail: None,
+            });
         }
         Ok(())
     }

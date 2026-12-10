@@ -83,6 +83,7 @@ pub fn parse_rms_norm(text: &str) -> Result<RmsNormFixture, OjasError> {
     if !eps.is_finite() {
         return Err(OjasError::NonFinite {
             op: "oracle_fixture",
+            detail: None,
         });
     }
     let fixture = RmsNormFixture {

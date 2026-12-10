@@ -165,7 +165,7 @@ fn a_non_finite_source_is_reported_and_the_cache_is_unchanged() {
             );
             assert!(r.is_ok(), "the fault is deferred: {r:?}");
             match g.sync() {
-                Err(OjasError::NonFinite { op }) => assert_eq!(op, "kv_cache_write"),
+                Err(OjasError::NonFinite { op, .. }) => assert_eq!(op, "kv_cache_write"),
                 other => panic!("{val} at {idx}: {other:?}"),
             }
             assert_eq!(
@@ -653,7 +653,7 @@ fn non_finite_values_in_the_read_window_are_reported() {
                 .cached_attention_forward(&qq, &kk, &vv, kv_len, None)
                 .is_ok());
             match g.sync() {
-                Err(OjasError::NonFinite { op }) => {
+                Err(OjasError::NonFinite { op, .. }) => {
                     assert_eq!(op, "cached_attention_forward", "{what} {val}")
                 }
                 other => panic!("{what} {val}: {other:?}"),
@@ -682,7 +682,8 @@ fn non_finite_values_in_the_read_window_are_reported() {
     assert!(matches!(
         g.sync(),
         Err(OjasError::NonFinite {
-            op: "cached_attention_forward"
+            op: "cached_attention_forward",
+            ..
         })
     ));
 }
@@ -708,7 +709,7 @@ fn a_minus_infinity_key_faults_even_when_the_output_stays_finite() {
         )
         .unwrap();
     match g.sync() {
-        Err(OjasError::NonFinite { op }) => assert_eq!(op, "cached_attention_forward"),
+        Err(OjasError::NonFinite { op, .. }) => assert_eq!(op, "cached_attention_forward"),
         other => panic!("{other:?}"),
     }
     drop(y);

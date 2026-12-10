@@ -274,7 +274,10 @@ impl AffineQuantized {
         packed.u32_slice()?;
         for part in [&scales, &biases] {
             if part.bf16_slice()?.iter().any(|&bits| !bf16_is_finite(bits)) {
-                return Err(OjasError::NonFinite { op: OP });
+                return Err(OjasError::NonFinite {
+                    op: OP,
+                    detail: Some("non-finite bf16 scale or bias".to_string()),
+                });
             }
         }
         Ok(Self {
@@ -355,6 +358,7 @@ impl AffineQuantized {
                 if placed.device() != Some(id) {
                     return Err(OjasError::Placement {
                         op: OP,
+                        operand: "weight",
                         expected: Some(id),
                         found: placed.device(),
                     });
@@ -481,6 +485,7 @@ impl PlacedAffine {
         }
         Err(OjasError::Placement {
             op,
+            operand: "weight",
             // Host memory is `None` on both sides, as the CPU backend reports it.
             expected: (computes_on != BackendId::Cpu).then_some(computes_on),
             found: (self.backend != BackendId::Cpu).then_some(self.backend),
@@ -682,12 +687,18 @@ impl Source<'_> {
         match self {
             Source::Bf16(bits) => {
                 if bits.iter().any(|&b| !bf16_is_finite(b)) {
-                    return Err(OjasError::NonFinite { op: OP });
+                    return Err(OjasError::NonFinite {
+                        op: OP,
+                        detail: Some("non-finite bf16 weight".to_string()),
+                    });
                 }
             }
             Source::F32(values) => {
                 if values.iter().any(|v| !v.is_finite()) {
-                    return Err(OjasError::NonFinite { op: OP });
+                    return Err(OjasError::NonFinite {
+                        op: OP,
+                        detail: Some("non-finite f32 weight".to_string()),
+                    });
                 }
                 if let Some(i) = values.iter().position(|v| v.to_bits() & 0xFFFF != 0) {
                     return Err(OjasError::OutOfRange {
@@ -802,11 +813,17 @@ fn expand(
                 let code = ((word >> (lane_bits * i as u32)) & mask) as f32;
                 let r = flush(scale.mul_add(code, bias));
                 if !r.is_finite() {
-                    return Err(OjasError::NonFinite { op });
+                    return Err(OjasError::NonFinite {
+                        op,
+                        detail: Some("dequantized f32 value is non-finite".to_string()),
+                    });
                 }
                 let bits = f32_to_bf16(r);
                 if !bf16_is_finite(bits) {
-                    return Err(OjasError::NonFinite { op });
+                    return Err(OjasError::NonFinite {
+                        op,
+                        detail: Some("dequantized bf16 value is non-finite".to_string()),
+                    });
                 }
                 *v = bits;
             }

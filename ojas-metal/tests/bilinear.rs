@@ -205,7 +205,8 @@ fn a_non_finite_pixel_no_output_samples_is_still_a_fault() {
                 matches!(
                     cpu_result,
                     Err(ojas_core::OjasError::NonFinite {
-                        op: "interpolate_bilinear_forward"
+                        op: "interpolate_bilinear_forward",
+                        ..
                     })
                 ),
                 "the CPU refuses {bad} at ({row}, {col}): {cpu_result:?}"

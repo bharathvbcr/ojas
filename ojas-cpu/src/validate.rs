@@ -22,7 +22,7 @@ pub(crate) fn shape(op: &'static str, detail: impl Into<String>) -> OjasError {
 }
 
 pub(crate) fn nonfinite(op: &'static str) -> OjasError {
-    OjasError::NonFinite { op }
+    OjasError::NonFinite { op, detail: None }
 }
 
 /// The layout checks of a host `U32` tensor (ids and targets), read in

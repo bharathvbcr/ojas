@@ -87,7 +87,7 @@ fn the_live_figure_is_the_budgets() {
     be.context().fail_next_allocs(2);
     let err = be.upload(&src).map(|_| ()).unwrap_err();
     match err {
-        OjasError::CapacityExceeded { live: got, .. } => assert_eq!(got, live),
+        OjasError::CapacityExceeded { live: got, .. } => assert_eq!(got, Some(live)),
         other => panic!("{other:?}"),
     }
 }
@@ -103,8 +103,8 @@ fn live_is_not_zero_beside_a_resident_buffer() {
     let err = ctx.tensor_buffer(1 << 20).expect_err("refused");
     match err {
         OjasError::CapacityExceeded { live, .. } => assert!(
-            live >= 4 << 20,
-            "live {live} with 4 MiB resident (0 means the report was unavailable)"
+            live.is_some_and(|l| l >= 4 << 20),
+            "live {live:?} with 4 MiB resident (0 means the report was unavailable)"
         ),
         other => panic!("{other:?}"),
     }

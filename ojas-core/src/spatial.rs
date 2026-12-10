@@ -705,9 +705,12 @@ pub fn axial_rope_2d_tables(
     let mut freqs: Vec<f32> = Vec::new();
     if freqs.try_reserve_exact(quarter).is_err() {
         return Err(OjasError::CapacityExceeded {
-            requested: freq_bytes as u64,
-            cap: budget.cap_bytes(),
-            live: budget.live_bytes()?,
+            op: "spatial_rope_2d".to_string(),
+            detail: "host allocation failed".to_string(),
+            requested: Some(freq_bytes as u64),
+            cap: Some(budget.cap_bytes()),
+            live: Some(budget.live_bytes()?),
+            cap_kind: crate::CapacityKind::Budget,
         });
     }
     freqs.extend((0..quarter).map(|j| 1.0 / theta32.powf((4 * j) as f32 / head_dim as f32)));

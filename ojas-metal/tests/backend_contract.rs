@@ -500,9 +500,10 @@ fn over_budget_outputs_are_capacity_exceeded_before_device_allocation() {
         matches!(
             r,
             Err(OjasError::CapacityExceeded {
-                requested: 16384,
-                cap: 20480,
-                live: 16384
+                requested: Some(16384),
+                cap: Some(20480),
+                live: Some(16384),
+                ..
             })
         ),
         "{r:?}"

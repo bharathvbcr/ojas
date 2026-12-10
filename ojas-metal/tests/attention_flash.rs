@@ -1029,7 +1029,8 @@ fn flash_cross_attention_adversarial_additive_bias_stress() {
         matches!(
             metal_err,
             ojas_core::OjasError::NonFinite {
-                op: "attention_forward"
+                op: "attention_forward",
+                ..
             }
         ),
         "expected NonFinite for attention_forward on sync, got {metal_err:?}"

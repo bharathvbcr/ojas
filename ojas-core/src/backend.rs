@@ -194,6 +194,7 @@ pub fn attention_scale(head_dim: u32, scale: Option<f32>) -> Result<f32, OjasErr
         Some(s) if s.is_finite() => Ok(s),
         Some(_) => Err(OjasError::NonFinite {
             op: "attention_scale",
+            detail: None,
         }),
     }
 }
@@ -321,7 +322,10 @@ pub fn pow_u64(base: f64, mut exp: u64) -> f64 {
 pub fn clip_scale(max_norm: f32, total_norm: f32) -> Result<f32, OjasError> {
     const OP: &str = "clip_grad_norm";
     if !total_norm.is_finite() || max_norm.is_nan() || max_norm == f32::NEG_INFINITY {
-        return Err(OjasError::NonFinite { op: OP });
+        return Err(OjasError::NonFinite {
+            op: OP,
+            detail: None,
+        });
     }
     if max_norm < 0.0 {
         return Err(OjasError::OutOfRange {
@@ -339,7 +343,10 @@ pub fn clip_scale(max_norm: f32, total_norm: f32) -> Result<f32, OjasError> {
     }
     let coef = max_norm / (total_norm + CLIP_GRAD_NORM_EPS);
     if coef.is_nan() {
-        return Err(OjasError::NonFinite { op: OP });
+        return Err(OjasError::NonFinite {
+            op: OP,
+            detail: None,
+        });
     }
     // `+inf` here is torch's `clamp(max=1.0)` of an overflow, or of
     // `max_norm = +inf`: no clipping.
@@ -363,7 +370,10 @@ pub fn check_adamw(config: AdamWConfig, step: u64) -> Result<(u64, f64, f64), Oj
         config.weight_decay,
     ];
     if scalars.iter().any(|value| !value.is_finite()) {
-        return Err(OjasError::NonFinite { op: OP });
+        return Err(OjasError::NonFinite {
+            op: OP,
+            detail: None,
+        });
     }
     if !(config.beta1 >= 0.0 && config.beta1 < 1.0 && config.beta2 >= 0.0 && config.beta2 < 1.0) {
         return Err(OjasError::OutOfRange {
@@ -514,7 +524,7 @@ impl AdamWScalars {
             self.eps as f32,
         ];
         if words.iter().any(|word| !word.is_finite()) {
-            return Err(OjasError::NonFinite { op });
+            return Err(OjasError::NonFinite { op, detail: None });
         }
         Ok(words)
     }
@@ -973,6 +983,7 @@ pub trait BackendCore {
             Some(found) if found == self.id() => Ok(tensor.clone()),
             Some(found) => Err(OjasError::Placement {
                 op: "Backend::upload",
+                operand: "tensor",
                 expected: Some(self.id()),
                 found: Some(found),
             }),
@@ -1658,7 +1669,10 @@ pub trait BackendFloat: BackendModule {
     /// backend from one uploaded value, so nothing is read back.
     fn scale_grad(&self, grad: &mut Tensor, scale: f32) -> Result<(), OjasError> {
         if !scale.is_finite() {
-            return Err(OjasError::NonFinite { op: "scale_grad" });
+            return Err(OjasError::NonFinite {
+                op: "scale_grad",
+                detail: None,
+            });
         }
         let scalar = place_host(self, Tensor::from_f32(&[scale], &[1], self.budget())?)?;
         let full = broadcast_scalar(self, &scalar, grad.shape())?;
@@ -1696,7 +1710,10 @@ pub trait BackendInt: BackendCore {
             let mut best = 0usize;
             for (i, &v) in row.iter().enumerate() {
                 if !v.is_finite() {
-                    return Err(OjasError::NonFinite { op: OP });
+                    return Err(OjasError::NonFinite {
+                        op: OP,
+                        detail: None,
+                    });
                 }
                 if v > row[best] {
                     best = i;
@@ -1744,7 +1761,10 @@ pub trait BackendInt: BackendCore {
         let mut order: Vec<u32> = Vec::with_capacity(cols);
         for row in values.chunks_exact(cols) {
             if row.iter().any(|v| v.is_nan() || *v == f32::INFINITY) {
-                return Err(OjasError::NonFinite { op: OP });
+                return Err(OjasError::NonFinite {
+                    op: OP,
+                    detail: None,
+                });
             }
             let rank = |a: &u32, b: &u32| rank_logits(row, *a as usize, *b as usize);
             order.clear();
@@ -5108,9 +5128,10 @@ pub(crate) mod tests {
         assert!(matches!(
             tight_backend.cast_bf16(&held),
             Err(OjasError::CapacityExceeded {
-                requested: 8,
-                cap: 8,
-                live: 8
+                requested: Some(8),
+                cap: Some(8),
+                live: Some(8),
+                ..
             })
         ));
         assert_eq!(tight.live_bytes().unwrap(), 8);

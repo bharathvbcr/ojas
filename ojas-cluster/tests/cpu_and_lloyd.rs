@@ -680,7 +680,7 @@ fn test_cpu_refuses_nonfinite_and_norm_overflow_and_budget_cap() {
         assert!(
             matches!(
                 fit_cpu(&pool, &bad_x, Some(&good_c), &cfg, CpuMath::Fast, &budget),
-                Err(OjasError::NonFinite { op: "emeans" })
+                Err(OjasError::NonFinite { op: "emeans", .. })
             ),
             "fit_cpu must refuse row bad_val={bad_val:e}"
         );
@@ -696,7 +696,7 @@ fn test_cpu_refuses_nonfinite_and_norm_overflow_and_budget_cap() {
                 CpuMath::Exact,
                 &budget
             ),
-            Err(OjasError::NonFinite { op: "emeans" })
+            Err(OjasError::NonFinite { op: "emeans", .. })
         ));
         assert!(matches!(
             assign_cpu_f32(
@@ -711,11 +711,11 @@ fn test_cpu_refuses_nonfinite_and_norm_overflow_and_budget_cap() {
                 false,
                 &budget,
             ),
-            Err(OjasError::NonFinite { op: "emeans" })
+            Err(OjasError::NonFinite { op: "emeans", .. })
         ));
         assert!(matches!(
             lloyd_fit(&bad_x, Some(&good_c), &LloydConfig::new(k), &budget),
-            Err(OjasError::NonFinite { op: "emeans" })
+            Err(OjasError::NonFinite { op: "emeans", .. })
         ));
 
         // Bad initial centroids (note: 2.0e19 overflows centroid norm2 when spherical = false!)
@@ -725,13 +725,13 @@ fn test_cpu_refuses_nonfinite_and_norm_overflow_and_budget_cap() {
         assert!(
             matches!(
                 fit_cpu(&pool, &good_x, Some(&bad_c), &cfg, CpuMath::Fast, &budget),
-                Err(OjasError::NonFinite { op: "emeans" })
+                Err(OjasError::NonFinite { op: "emeans", .. })
             ),
             "fit_cpu must refuse centroid bad_val={bad_val:e}"
         );
         assert!(matches!(
             lloyd_fit(&good_x, Some(&bad_c), &LloydConfig::new(k), &budget),
-            Err(OjasError::NonFinite { op: "emeans" })
+            Err(OjasError::NonFinite { op: "emeans", .. })
         ));
     }
 
@@ -754,7 +754,7 @@ fn test_cpu_refuses_nonfinite_and_norm_overflow_and_budget_cap() {
                 CpuMath::Fast,
                 &budget
             ),
-            Err(OjasError::NonFinite { op: "emeans" })
+            Err(OjasError::NonFinite { op: "emeans", .. })
         ));
         assert!(matches!(
             assign_cpu_bf16(
@@ -769,17 +769,17 @@ fn test_cpu_refuses_nonfinite_and_norm_overflow_and_budget_cap() {
                 false,
                 &budget,
             ),
-            Err(OjasError::NonFinite { op: "emeans" })
+            Err(OjasError::NonFinite { op: "emeans", .. })
         ));
     }
     let mut dst_row = [0.0_f32; 4];
     assert!(matches!(
         decode_bf16_row_checked(&[0x3f80, 0x7f80, 0x0000, 0x0000], &mut dst_row),
-        Err(OjasError::NonFinite { op: "emeans" })
+        Err(OjasError::NonFinite { op: "emeans", .. })
     ));
     assert!(matches!(
         decode_bf16_to_scratch(&[0x3f80, 0x7fc0], &budget),
-        Err(OjasError::NonFinite { op: "emeans" })
+        Err(OjasError::NonFinite { op: "emeans", .. })
     ));
 
     // 3. `CpuSession` atomic chunk refusal: bad chunk MUST NOT mutate live session accumulators!
@@ -801,7 +801,7 @@ fn test_cpu_refuses_nonfinite_and_norm_overflow_and_budget_cap() {
         poison_chunk[d * 10 + 3] = 2.0e19_f32;
         assert!(matches!(
             sess.accumulate_f32_chunk(&pool, &poison_chunk, 32, CpuMath::Exact, None, &budget),
-            Err(OjasError::NonFinite { op: "emeans" })
+            Err(OjasError::NonFinite { op: "emeans", .. })
         ));
 
         // Feed valid second half and verify exact match with uninterrupted 64-row session!
@@ -883,6 +883,7 @@ fn test_cpu_refuses_nonfinite_and_norm_overflow_and_budget_cap() {
         ),
         Err(OjasError::Placement {
             op: "emeans",
+            operand: "tensor",
             expected: None,
             found: Some(BackendId::Cuda)
         })
@@ -1317,7 +1318,7 @@ fn test_near_f32_max_dot_overflow_and_opposite_sign_dist_overflow() {
                         false,
                         &budget
                     ),
-                    Err(OjasError::NonFinite { op: "emeans" })
+                    Err(OjasError::NonFinite { op: "emeans", .. })
                 ),
                 "assign_cpu_f32 must refuse dist overflow for mag={mag:e} ({math:?})"
             );
@@ -1330,12 +1331,12 @@ fn test_near_f32_max_dot_overflow_and_opposite_sign_dist_overflow() {
                     math,
                     &budget
                 ),
-                Err(OjasError::NonFinite { op: "emeans" })
+                Err(OjasError::NonFinite { op: "emeans", .. })
             ));
         }
         assert!(matches!(
             lloyd_fit(&opp_x, Some(&opp_c), &LloydConfig::new(1), &budget),
-            Err(OjasError::NonFinite { op: "emeans" })
+            Err(OjasError::NonFinite { op: "emeans", .. })
         ));
 
         // Verify `CpuSession` refuses atomically without mutating accumulators!
@@ -1353,7 +1354,7 @@ fn test_near_f32_max_dot_overflow_and_opposite_sign_dist_overflow() {
                 None,
                 &budget
             ),
-            Err(OjasError::NonFinite { op: "emeans" })
+            Err(OjasError::NonFinite { op: "emeans", .. })
         ));
         let (ep_obj, ep_counts) = sess.finish_epoch();
         assert_eq!(ep_counts, vec![1]);

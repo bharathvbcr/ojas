@@ -482,7 +482,10 @@ pub fn merged_weight_bf16<B: Backend>(
     // A bf16 is finite exactly when its exponent field is not all ones; NaN
     // and infinity keep that field through the rounding.
     if sum.iter().any(|&bits| bits & 0x7F80 == 0x7F80) {
-        return Err(LoraError::Core(OjasError::NonFinite { op: OP }));
+        return Err(LoraError::Core(OjasError::NonFinite {
+            op: OP,
+            detail: None,
+        }));
     }
     Ok(merged)
 }
@@ -584,7 +587,10 @@ impl LoraLinear {
             }
         }
         if sum.iter().any(|v| !v.is_finite()) {
-            return Err(LoraError::Core(OjasError::NonFinite { op: "lora::merge" }));
+            return Err(LoraError::Core(OjasError::NonFinite {
+                op: "lora::merge",
+                detail: None,
+            }));
         }
         self.original = Some(std::mem::replace(&mut self.weight, merged));
         Ok(())

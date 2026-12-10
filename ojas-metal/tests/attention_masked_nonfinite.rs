@@ -214,7 +214,7 @@ fn a_non_finite_padding_embedding_row_reaches_the_real_positions_and_faults_at_t
         // The backend's own read reports the first fault in recording order,
         // and only once.
         match m.download(&y) {
-            Err(ojas_core::OjasError::NonFinite { op }) => {
+            Err(ojas_core::OjasError::NonFinite { op, .. }) => {
                 assert_eq!(op, "embedding_forward", "{name}")
             }
             other => panic!("{name}: download must report the fault: {other:?}"),

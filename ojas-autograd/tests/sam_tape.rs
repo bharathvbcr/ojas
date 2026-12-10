@@ -201,7 +201,7 @@ fn a_record_the_backend_refuses_pushes_nothing() {
         other => panic!("expected OutOfRange, got {other:?}"),
     }
     match tape.group_norm(x, w, b, 2, f32::NAN) {
-        Err(OjasError::NonFinite { op }) => assert_eq!(op, "group_norm_forward"),
+        Err(OjasError::NonFinite { op, .. }) => assert_eq!(op, "group_norm_forward"),
         other => panic!("expected NonFinite, got {other:?}"),
     }
     // A rank-2 value is not an image; an empty output size is no size.

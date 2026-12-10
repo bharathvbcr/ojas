@@ -241,9 +241,12 @@ fn zeroed_f32(
         Err(ojas_simd::SimdError::ReserveFailed { .. }) => {
             drop(reservation);
             return Err(OjasError::CapacityExceeded {
-                requested: bytes,
-                cap: budget.cap_bytes(),
-                live: budget.live_bytes()?,
+                op: op.to_string(),
+                detail: "host allocation failed".to_string(),
+                requested: Some(bytes),
+                cap: Some(budget.cap_bytes()),
+                live: Some(budget.live_bytes()?),
+                cap_kind: ojas_core::CapacityKind::Budget,
             });
         }
         Err(err) => {
@@ -680,9 +683,12 @@ where
         Err(ojas_simd::SimdError::ReserveFailed { .. }) => {
             drop(reservation);
             return Err(OjasError::CapacityExceeded {
-                requested: bytes,
-                cap: budget.cap_bytes(),
-                live: budget.live_bytes()?,
+                op: op.to_string(),
+                detail: "host allocation failed".to_string(),
+                requested: Some(bytes),
+                cap: Some(budget.cap_bytes()),
+                live: Some(budget.live_bytes()?),
+                cap_kind: ojas_core::CapacityKind::Budget,
             });
         }
         Err(err) => {
@@ -914,9 +920,12 @@ fn reserved_alloc_err(
 ) -> Result<OjasError, OjasError> {
     match err {
         ojas_simd::SimdError::ReserveFailed { .. } => Ok(OjasError::CapacityExceeded {
-            requested: bytes,
-            cap: budget.cap_bytes(),
-            live: budget.live_bytes()?,
+            op: op.to_string(),
+            detail: "host allocation failed".to_string(),
+            requested: Some(bytes),
+            cap: Some(budget.cap_bytes()),
+            live: Some(budget.live_bytes()?),
+            cap_kind: ojas_core::CapacityKind::Budget,
         }),
         other => Ok(reserved_refused(op, other)),
     }

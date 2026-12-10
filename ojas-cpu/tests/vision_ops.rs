@@ -548,7 +548,8 @@ fn linear_backward_weight_refuses_what_the_full_path_refuses() {
                 matches!(
                     e,
                     OjasError::NonFinite {
-                        op: "linear_backward_weight"
+                        op: "linear_backward_weight",
+                        ..
                     }
                 )
             },
@@ -562,7 +563,8 @@ fn linear_backward_weight_refuses_what_the_full_path_refuses() {
                 matches!(
                     e,
                     OjasError::NonFinite {
-                        op: "linear_backward_weight"
+                        op: "linear_backward_weight",
+                        ..
                     }
                 )
             },
@@ -578,7 +580,8 @@ fn linear_backward_weight_refuses_what_the_full_path_refuses() {
             matches!(
                 e,
                 OjasError::NonFinite {
-                    op: "linear_backward_weight"
+                    op: "linear_backward_weight",
+                    ..
                 }
             )
         },

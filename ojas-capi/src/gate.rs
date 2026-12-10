@@ -472,7 +472,10 @@ mod tests {
     fn an_error_with_no_cancel_keeps_its_kind() {
         let slot = Arc::new(CancelSlot::default());
         let armed = slot.arm(Box::new(|| Ok(())));
-        let err = OjasError::NonFinite { op: "x" };
+        let err = OjasError::NonFinite {
+            op: "x",
+            detail: None,
+        };
         assert!(armed.report("ctx", &err).starts_with("ojas:E_NONFINITE:"));
     }
 }

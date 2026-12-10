@@ -1333,12 +1333,15 @@ impl WgpuContext {
     /// `cap` and what the context holds as `live` ([`Self::live_bytes`]). A device that was lost is still [`OjasError::DeviceLost`],
     /// as [`Self::failure`] decides.
     fn out_of_memory(&self, requested: u64, detail: String) -> OjasError {
-        match self.failure(detail) {
+        match self.failure(detail.clone()) {
             lost @ OjasError::DeviceLost { .. } => lost,
             _ => OjasError::CapacityExceeded {
-                requested,
-                cap: self.binding_cap(),
-                live: self.live_bytes(),
+                op: "wgpu_alloc".into(),
+                detail,
+                requested: Some(requested),
+                cap: Some(self.binding_cap()),
+                live: Some(self.live_bytes()),
+                cap_kind: ojas_core::CapacityKind::DeviceFree,
             },
         }
     }
@@ -1435,9 +1438,12 @@ impl WgpuContext {
         let cap = self.binding_cap();
         if bytes > cap {
             return Err(OjasError::CapacityExceeded {
-                requested: bytes,
-                cap,
-                live: budget.live_bytes()?,
+                op: "wgpu_binding".into(),
+                detail: "request exceeds wgpu binding limit".into(),
+                requested: Some(bytes),
+                cap: Some(cap),
+                live: Some(budget.live_bytes()?),
+                cap_kind: ojas_core::CapacityKind::DeviceFree,
             });
         }
         Ok(())
@@ -1455,9 +1461,12 @@ impl WgpuContext {
         let limit = self.inner.limits.max_buffer_size;
         if bytes > limit {
             return Err(OjasError::CapacityExceeded {
-                requested: bytes,
-                cap: limit,
-                live: self.live_bytes(),
+                op: "wgpu_alloc".into(),
+                detail: "request exceeds wgpu max_buffer_size".into(),
+                requested: Some(bytes),
+                cap: Some(limit),
+                live: Some(self.live_bytes()),
+                cap_kind: ojas_core::CapacityKind::DeviceFree,
             });
         }
         {
@@ -1950,9 +1959,12 @@ impl WgpuContext {
             usize::try_from(len).map_err(|_| backend_err("read exceeds the address space"))?;
         out.try_reserve_exact(want)
             .map_err(|_| OjasError::CapacityExceeded {
-                requested: len,
-                cap: 0,
-                live: 0,
+                op: "wgpu_read".into(),
+                detail: "host allocation failed".into(),
+                requested: Some(len),
+                cap: None,
+                live: None,
+                cap_kind: ojas_core::CapacityKind::DeviceFree,
             })?;
         let (mut bits, mut first) = (0u64, 0u32);
         let mut at = offset;
@@ -2803,7 +2815,7 @@ mod tests {
         // a `Backend` string a caller must read.
         assert!(
             matches!(&err, OjasError::CapacityExceeded { requested, cap, .. }
-                if *requested == 3 << 20 && *cap > 0),
+                if *requested == Some(3 << 20) && cap.is_some_and(|c| c > 0)),
             "{err:?}"
         );
         assert_eq!(ctx.stats().alloc_retries, 4);

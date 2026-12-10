@@ -116,7 +116,7 @@ fn views_with_a_byte_offset_match_cpu() {
 
 fn nonfinite_op(r: Result<(), OjasError>) -> &'static str {
     match r {
-        Err(OjasError::NonFinite { op }) => op,
+        Err(OjasError::NonFinite { op, .. }) => op,
         other => panic!("expected NonFinite, got {other:?}"),
     }
 }

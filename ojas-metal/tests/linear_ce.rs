@@ -429,7 +429,7 @@ fn refusals() {
     };
     let nonfinite = |r: Result<LinearCe, OjasError>, what: &str| {
         assert!(
-            matches!(r, Err(OjasError::NonFinite { op: OP })),
+            matches!(r, Err(OjasError::NonFinite { op: OP, .. })),
             "{what}: {r:?}"
         );
         assert!(m.sync().is_ok(), "{what}: a host refusal records nothing");

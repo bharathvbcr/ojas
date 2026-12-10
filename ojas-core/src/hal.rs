@@ -157,20 +157,37 @@ impl From<AllocError> for OjasError {
                 requested,
                 cap,
                 live,
-            }
-            | AllocError::Exhausted {
-                requested,
-                cap,
-                live,
-            }
-            | AllocError::TooLarge {
+            } => OjasError::CapacityExceeded {
+                op: "alloc".to_string(),
+                detail: "over budget".to_string(),
+                requested: Some(requested),
+                cap: Some(cap),
+                live: Some(live),
+                cap_kind: crate::CapacityKind::Budget,
+            },
+            AllocError::Exhausted {
                 requested,
                 cap,
                 live,
             } => OjasError::CapacityExceeded {
+                op: "alloc".to_string(),
+                detail: "allocator exhausted".to_string(),
+                requested: Some(requested),
+                cap: Some(cap),
+                live: Some(live),
+                cap_kind: crate::CapacityKind::DeviceFree,
+            },
+            AllocError::TooLarge {
                 requested,
                 cap,
                 live,
+            } => OjasError::CapacityExceeded {
+                op: "alloc".to_string(),
+                detail: "request exceeds allocation limit".to_string(),
+                requested: Some(requested),
+                cap: Some(cap),
+                live: Some(live),
+                cap_kind: crate::CapacityKind::Budget,
             },
             AllocError::InvalidAlignment {
                 requested,
@@ -727,9 +744,10 @@ mod tests {
             assert_eq!(e.requested(), Some(64));
             match OjasError::from(e.clone()) {
                 OjasError::CapacityExceeded {
-                    requested,
-                    cap,
-                    live,
+                    requested: Some(requested),
+                    cap: Some(cap),
+                    live: Some(live),
+                    ..
                 } => assert_eq!((requested, cap, live), (64, 100, 90), "{e}"),
                 other => panic!("{e} became {other}"),
             }
@@ -838,10 +856,12 @@ mod tests {
             .into_ojas(id),
             OjasError::Backend { .. }
         ));
-        let inner = OjasError::Poisoned;
+        let inner = OjasError::Poisoned {
+            cause: "test".to_string(),
+        };
         assert!(matches!(
             FenceError::Refused(inner).into_ojas(id),
-            OjasError::Poisoned
+            OjasError::Poisoned { .. }
         ));
     }
 

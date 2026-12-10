@@ -187,7 +187,13 @@ fn the_checked_scalars_equal_the_cpu_metal_and_wgpu_formulas_bit_for_bit() {
             match s.f32_words("adamw_step") {
                 Ok(words) => assert_eq!(bits(words), bits(metal), "{what}"),
                 Err(err) => {
-                    assert!(matches!(err, OjasError::NonFinite { op: "adamw_step" }));
+                    assert!(matches!(
+                        err,
+                        OjasError::NonFinite {
+                            op: "adamw_step",
+                            ..
+                        }
+                    ));
                     assert!(metal.iter().any(|w| !w.is_finite()), "{what}");
                 }
             }
@@ -446,7 +452,7 @@ fn a_word_that_overflows_f32_is_non_finite_for_the_callers_op() {
     for op in ["adamw_step", "adamw"] {
         assert!(matches!(
             s.f32_words(op),
-            Err(OjasError::NonFinite { op: got }) if got == op
+            Err(OjasError::NonFinite { op: got , .. }) if got == op
         ));
     }
 }

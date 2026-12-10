@@ -77,7 +77,7 @@ fn host_of(g: &WgpuBackend, t: &Tensor) -> Vec<f32> {
 
 fn nonfinite_op(r: Result<(), OjasError>) -> &'static str {
     match r {
-        Err(OjasError::NonFinite { op }) => op,
+        Err(OjasError::NonFinite { op, .. }) => op,
         other => panic!("expected NonFinite, got {other:?}"),
     }
 }
@@ -103,7 +103,7 @@ fn run(
     let (y, lse) = g.causal_sdpa_forward(&q, &k, &v, Some(W)).unwrap();
     let after_forward = match g.sync() {
         Ok(()) => None,
-        Err(OjasError::NonFinite { op }) => Some(op),
+        Err(OjasError::NonFinite { op, .. }) => Some(op),
         Err(e) => panic!("sync after forward: {e:?}"),
     };
     // Host statistics are uploaded; this forward's own stay where they are.
@@ -114,7 +114,7 @@ fn run(
         .unwrap();
     let after_backward = match g.sync() {
         Ok(()) => None,
-        Err(OjasError::NonFinite { op }) => Some(op),
+        Err(OjasError::NonFinite { op, .. }) => Some(op),
         Err(e) => panic!("sync after backward: {e:?}"),
     };
     let out = Run {

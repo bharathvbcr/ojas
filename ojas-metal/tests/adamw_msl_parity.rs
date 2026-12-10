@@ -353,11 +353,15 @@ fn production(
     let mut m1 = up(m, &host(inputs[2], &[n]));
     let mut m2 = up(m, &host(inputs[3], &[n]));
     let refused = match m.adamw_step(&mut p, &g, &mut m1, &mut m2, step, config) {
-        Err(OjasError::NonFinite { op: "adamw_step" }) => true,
+        Err(OjasError::NonFinite {
+            op: "adamw_step", ..
+        }) => true,
         Err(e) => panic!("adamw_step: {e:?}"),
         Ok(()) => match m.sync() {
             Ok(()) => false,
-            Err(OjasError::NonFinite { op: "adamw_step" }) => true,
+            Err(OjasError::NonFinite {
+                op: "adamw_step", ..
+            }) => true,
             Err(e) => panic!("sync: {e:?}"),
         },
     };
@@ -523,7 +527,13 @@ fn the_adamw_kernels_match_the_retired_ones_bit_for_bit() {
             let mut m2 = up(&m, &host(&one, &[n]));
             let r = m.adamw_step(&mut p, &g, &mut m1, &mut m2, step, config);
             assert!(
-                matches!(r, Err(OjasError::NonFinite { op: "adamw_step" })),
+                matches!(
+                    r,
+                    Err(OjasError::NonFinite {
+                        op: "adamw_step",
+                        ..
+                    })
+                ),
                 "{cname}: the host must refuse scalars that do not survive f32: {r:?}"
             );
             continue;

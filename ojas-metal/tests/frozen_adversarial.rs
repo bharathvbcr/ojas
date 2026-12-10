@@ -227,9 +227,11 @@ fn metal_dx_only_and_the_full_path_agree_on_non_finite_operands() {
             (
                 Err(OjasError::NonFinite {
                     op: "linear_backward",
+                    ..
                 }),
                 Err(OjasError::NonFinite {
                     op: "linear_backward_input",
+                    ..
                 }),
             ) => {}
             (f, o) => panic!(

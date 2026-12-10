@@ -412,6 +412,7 @@ fn placement_is_refused_at_the_bind_in_both_directions() {
             op,
             expected,
             found,
+            ..
         }) => {
             assert_eq!(op, "qwen35::bind_frozen_base");
             assert_eq!((expected, found), (Some(BackendId::Wgpu), None));
@@ -430,6 +431,7 @@ fn placement_is_refused_at_the_bind_in_both_directions() {
             op,
             expected,
             found,
+            ..
         }) => {
             assert_eq!(op, "qwen35::bind_frozen_base");
             assert_eq!((expected, found), (None, Some(BackendId::Wgpu)));

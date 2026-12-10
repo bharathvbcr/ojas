@@ -272,10 +272,10 @@ fn a_source_that_panics_on_drop_cannot_end_a_poisoned_backends_device_thread() {
             .is_err(),
         "a panicking closure is refused"
     );
-    assert!(matches!(m.sync(), Err(OjasError::Poisoned)));
+    assert!(matches!(m.sync(), Err(OjasError::Poisoned { .. })));
     let live = m.budget().live_bytes().unwrap();
     match upload_from(&m, &[4], DType::F32, PanicsOnDrop) {
-        Err(OjasError::Poisoned) => {}
+        Err(OjasError::Poisoned { .. }) => {}
         other => panic!("expected the poisoned refusal, got {other:?}"),
     }
     assert_eq!(
@@ -284,7 +284,7 @@ fn a_source_that_panics_on_drop_cannot_end_a_poisoned_backends_device_thread() {
         "the charge came back"
     );
     ok("the device thread still answers", m.memory());
-    assert!(matches!(m.sync(), Err(OjasError::Poisoned)));
+    assert!(matches!(m.sync(), Err(OjasError::Poisoned { .. })));
 }
 
 /// Calls the backend from the device thread.

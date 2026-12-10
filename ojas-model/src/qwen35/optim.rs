@@ -1,3 +1,4 @@
+#![allow(clippy::result_large_err)]
 //! AdamW over a list of trainable tensors, all or nothing.
 //!
 //! [`ojas_core::BackendModule::adamw_step`] is one parameter: it checks its own step and
@@ -253,6 +254,7 @@ fn updatable(t: &mut Tensor) -> Result<(), OjasError> {
     } else {
         Err(OjasError::NonFinite {
             op: "adamw_all_or_nothing",
+            detail: None,
         })
     }
 }

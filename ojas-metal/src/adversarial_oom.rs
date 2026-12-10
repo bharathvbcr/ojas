@@ -233,7 +233,7 @@ fn a_failed_retry_restores_the_pool_cap_and_counters() {
         matches!(
             r,
             Err(OjasError::CapacityExceeded {
-                requested: 4096,
+                requested: Some(4096),
                 ..
             })
         ),
@@ -437,7 +437,7 @@ fn permanent_refusals_report_the_callers_size_and_cost_nothing() {
         let r = w.alloc(bytes);
         assert!(
             matches!(&r, Err(OjasError::CapacityExceeded { requested, cap, .. })
-                if *requested == bytes as u64 && *cap > 0),
+                if *requested == Some(bytes as u64) && cap.is_some_and(|c| c > 0)),
             "{bytes}: {:?}",
             r.map(|_| ())
         );

@@ -97,7 +97,8 @@ fn dx_only_with_a_nan_input_matches_the_full_paths_verdict() {
             matches!(
                 e,
                 OjasError::NonFinite {
-                    op: "linear_backward"
+                    op: "linear_backward",
+                    ..
                 }
             )
         },
@@ -109,7 +110,8 @@ fn dx_only_with_a_nan_input_matches_the_full_paths_verdict() {
             matches!(
                 e,
                 OjasError::NonFinite {
-                    op: "linear_backward_input"
+                    op: "linear_backward_input",
+                    ..
                 }
             )
         },
@@ -140,7 +142,8 @@ fn dx_only_with_a_non_finite_weight_matches_the_full_path() {
                 matches!(
                     full,
                     OjasError::NonFinite {
-                        op: "linear_backward"
+                        op: "linear_backward",
+                        ..
                     }
                 ),
                 "full path: {full:?}"
@@ -149,7 +152,8 @@ fn dx_only_with_a_non_finite_weight_matches_the_full_path() {
                 matches!(
                     only,
                     OjasError::NonFinite {
-                        op: "linear_backward_input"
+                        op: "linear_backward_input",
+                        ..
                     }
                 ),
                 "dX-only path: {only:?}"
@@ -191,7 +195,7 @@ fn dx_only_runs_in_a_budget_too_small_for_dw() {
         &format!("full path must not fit in the dX-only peak {peak} (dW is {dw})"),
         || tight_budget.live_bytes().unwrap(),
         || tight.linear_backward(&x, &w, &g),
-        |e| matches!(e, OjasError::CapacityExceeded { cap, .. } if *cap == peak),
+        |e| matches!(e, OjasError::CapacityExceeded { cap, .. } if *cap == Some(peak)),
     );
 }
 

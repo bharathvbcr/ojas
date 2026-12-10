@@ -593,14 +593,16 @@ fn backward_refuses_wrong_checkpoints_and_non_finite_gradients() {
     assert!(matches!(
         b.chunked_gdn_backward(x.inputs(false), &bad_ck, &d_o, None),
         Err(OjasError::NonFinite {
-            op: "chunked_gdn_backward"
+            op: "chunked_gdn_backward",
+            ..
         })
     ));
     let inf = t(f32::INFINITY, f.final_state.shape());
     assert!(matches!(
         b.chunked_gdn_backward(x.inputs(false), &f.checkpoints, &d_o, Some(&inf)),
         Err(OjasError::NonFinite {
-            op: "chunked_gdn_backward"
+            op: "chunked_gdn_backward",
+            ..
         })
     ));
     // A transposed view of `v` (same shape, column-major over T and Dv) is

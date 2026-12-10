@@ -201,7 +201,7 @@ fn non_finite_gradient_leaves_state_untouched_and_is_named() {
     g.muon_ns5_step(&mut p, &bad, &mut m, MuonNs5Config::nanolab_default())
         .expect("deferred: the step returns Ok and the device refuses it");
     match g.sync() {
-        Err(OjasError::NonFinite { op }) => assert_eq!(op, "muon_ns5_step"),
+        Err(OjasError::NonFinite { op, .. }) => assert_eq!(op, "muon_ns5_step"),
         other => panic!("expected NonFinite, got {other:?}"),
     }
     let want = |t: &Tensor| -> Vec<u32> {
@@ -246,7 +246,7 @@ fn an_unobserved_earlier_fault_does_not_block_a_clean_step() {
         .unwrap();
     c.muon_ns5_step(&mut hp, &grad, &mut hm, cfg).unwrap();
     match g.sync() {
-        Err(OjasError::NonFinite { op }) => assert_eq!(op, "silu_forward"),
+        Err(OjasError::NonFinite { op, .. }) => assert_eq!(op, "silu_forward"),
         other => panic!("expected the earlier silu fault, got {other:?}"),
     }
     let got = g.download(&dp).unwrap().to_f32_vec().unwrap();

@@ -29,7 +29,7 @@ fn bits(t: &Tensor) -> Vec<u32> {
 fn pending(m: &MetalBackend) -> Option<&'static str> {
     match m.sync() {
         Ok(()) => None,
-        Err(OjasError::NonFinite { op }) => Some(op),
+        Err(OjasError::NonFinite { op, .. }) => Some(op),
         Err(e) => panic!("sync: {e:?}"),
     }
 }
@@ -135,7 +135,13 @@ fn every_sync_point_reports_a_pending_adamw_fault() {
     adam_fault(&m, &mut s);
     let r = m.download(&unrelated);
     assert!(
-        matches!(r, Err(OjasError::NonFinite { op: "adamw_step" })),
+        matches!(
+            r,
+            Err(OjasError::NonFinite {
+                op: "adamw_step",
+                ..
+            })
+        ),
         "{r:?}"
     );
     assert_eq!(pending(&m), None);
@@ -152,7 +158,13 @@ fn every_sync_point_reports_a_pending_adamw_fault() {
     let gbits: Vec<_> = grads.iter().map(bits).collect();
     let r = m.clip_grad_norm(&mut grads, 0.1);
     assert!(
-        matches!(r, Err(OjasError::NonFinite { op: "adamw_step" })),
+        matches!(
+            r,
+            Err(OjasError::NonFinite {
+                op: "adamw_step",
+                ..
+            })
+        ),
         "{r:?}"
     );
     assert_eq!(
@@ -184,7 +196,13 @@ fn clip_reports_an_earlier_ops_nan_and_scales_nothing() {
     let before = bits(&grads[0]);
     let r = m.clip_grad_norm(&mut grads, 1.0);
     assert!(
-        matches!(r, Err(OjasError::NonFinite { op: "silu_forward" })),
+        matches!(
+            r,
+            Err(OjasError::NonFinite {
+                op: "silu_forward",
+                ..
+            })
+        ),
         "{r:?}"
     );
     assert_eq!(bits(&grads[0]), before);
@@ -515,7 +533,9 @@ fn concurrent_threads_share_one_pending_fault_reported_exactly_once() {
             }
             let reported = match m.sync() {
                 Ok(()) => 0,
-                Err(OjasError::NonFinite { op: "silu_forward" }) => 1,
+                Err(OjasError::NonFinite {
+                    op: "silu_forward", ..
+                }) => 1,
                 Err(e) => panic!("thread {i}: {e:?}"),
             };
             (got, reported)

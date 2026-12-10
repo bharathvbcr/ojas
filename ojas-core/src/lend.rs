@@ -266,9 +266,12 @@ pub fn lend_at<B: BackendCore + ?Sized, F: HostFold>(
         (
             0,
             OjasError::CapacityExceeded {
-                requested: (tensors.len() * std::mem::size_of::<(DType, usize)>()) as u64,
-                cap: 0,
-                live: 0,
+                op: "lend_at".to_string(),
+                detail: "host allocation failed".to_string(),
+                requested: Some((tensors.len() * std::mem::size_of::<(DType, usize)>()) as u64),
+                cap: None,
+                live: None,
+                cap_kind: crate::CapacityKind::Budget,
             },
         )
     })?;
@@ -428,6 +431,7 @@ mod tests {
             if self.fail_at == Some(index) {
                 return Err(OjasError::NonFinite {
                     op: "fold under test",
+                    detail: None,
                 });
             }
             self.seen.push((index, w.dtype(), w.len()));
@@ -501,6 +505,7 @@ mod tests {
             if self.fail_at == Some(call) {
                 return Err(OjasError::NonFinite {
                     op: "download under test",
+                    detail: None,
                 });
             }
             Ok(t.clone())
@@ -535,7 +540,7 @@ mod tests {
             fail_at: Some(1),
         };
         match lend_at(&b, &refs, Sum::default()) {
-            Err((1, OjasError::NonFinite { op })) => assert_eq!(op, "download under test"),
+            Err((1, OjasError::NonFinite { op, .. })) => assert_eq!(op, "download under test"),
             other => panic!("expected tensor 1's download error, got {other:?}"),
         }
         // A fold error at tensor 2 names tensor 2; nothing read before it fails
@@ -627,7 +632,8 @@ mod tests {
                 matches!(
                     err,
                     OjasError::NonFinite {
-                        op: "fold under test"
+                        op: "fold under test",
+                        ..
                     }
                 ),
                 "{err:?}"

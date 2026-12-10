@@ -447,7 +447,7 @@ fn test_status_word_checks_and_nonfinite_fault_detection() {
     let _ = m.gelu_tanh_forward(&dev_nan);
     let sync_err = m.sync();
     assert!(
-        matches!(sync_err, Err(OjasError::NonFinite { op }) if op == "gelu_tanh_forward"),
+        matches!(sync_err, Err(OjasError::NonFinite { op, .. }) if op == "gelu_tanh_forward"),
         "gelu_tanh_forward must detect NaN input via ST_IN: {sync_err:?}"
     );
 
@@ -456,7 +456,7 @@ fn test_status_word_checks_and_nonfinite_fault_detection() {
     let _ = m.gelu_tanh_backward(&dev_nan, &clean);
     let sync_err_bwd = m.sync();
     assert!(
-        matches!(sync_err_bwd, Err(OjasError::NonFinite { op }) if op == "gelu_tanh_backward"),
+        matches!(sync_err_bwd, Err(OjasError::NonFinite { op, .. }) if op == "gelu_tanh_backward"),
         "gelu_tanh_backward must detect NaN input via ST_IN: {sync_err_bwd:?}"
     );
 
@@ -466,7 +466,7 @@ fn test_status_word_checks_and_nonfinite_fault_detection() {
     let _ = m.max_pool2d_forward(&dev_pool_nan, [2, 2], [1, 1]);
     let sync_pool = m.sync();
     assert!(
-        matches!(sync_pool, Err(OjasError::NonFinite { op }) if op == "max_pool2d_forward"),
+        matches!(sync_pool, Err(OjasError::NonFinite { op, .. }) if op == "max_pool2d_forward"),
         "max_pool2d_forward must detect NaN input via ST_IN: {sync_pool:?}"
     );
 
@@ -478,7 +478,7 @@ fn test_status_word_checks_and_nonfinite_fault_detection() {
     let _ = m.conv_transpose2d_forward(&dev_ct_nan, &ct_w, None, params);
     let sync_ct = m.sync();
     assert!(
-        matches!(sync_ct, Err(OjasError::NonFinite { op }) if op == "conv_transpose2d_forward"),
+        matches!(sync_ct, Err(OjasError::NonFinite { op, .. }) if op == "conv_transpose2d_forward"),
         "conv_transpose2d_forward must detect NaN input via ST_IN: {sync_ct:?}"
     );
 
@@ -488,7 +488,7 @@ fn test_status_word_checks_and_nonfinite_fault_detection() {
     let _ = m.seq_mean_forward(&dev_seq_nan, &key_lens);
     let sync_seq = m.sync();
     assert!(
-        matches!(sync_seq, Err(OjasError::NonFinite { op }) if op == "seq_mean_forward"),
+        matches!(sync_seq, Err(OjasError::NonFinite { op, .. }) if op == "seq_mean_forward"),
         "seq_mean_forward must detect NaN input via ST_IN: {sync_seq:?}"
     );
 
@@ -497,7 +497,7 @@ fn test_status_word_checks_and_nonfinite_fault_detection() {
     let _ = m.l2_normalize_forward(&dev_l2_nan, 1e-12);
     let sync_l2 = m.sync();
     assert!(
-        matches!(sync_l2, Err(OjasError::NonFinite { op }) if op == "l2_normalize_forward"),
+        matches!(sync_l2, Err(OjasError::NonFinite { op, .. }) if op == "l2_normalize_forward"),
         "l2_normalize_forward must detect NaN input via ST_IN: {sync_l2:?}"
     );
 
@@ -690,7 +690,7 @@ fn test_status_word_output_overflow_st_out() {
     let _ = m.linear_forward(&dev_x, &dev_w);
     let sync_res = m.sync();
     assert!(
-        matches!(sync_res, Err(OjasError::NonFinite { op }) if op == "linear_forward"),
+        matches!(sync_res, Err(OjasError::NonFinite { op, .. }) if op == "linear_forward"),
         "finite inputs producing infinite output must be caught by ST_OUT: {sync_res:?}"
     );
 
@@ -740,9 +740,10 @@ fn test_budget_ledger_unmatched_release_and_capacity_error_parsing() {
         matches!(
             parsed,
             Some(OjasError::CapacityExceeded {
-                requested: 4096,
-                cap: 16384,
-                live: 16384
+                requested: Some(4096),
+                cap: Some(16384),
+                live: Some(16384),
+                ..
             })
         ),
         "capacity_error must parse LedgerRefused string into OjasError::CapacityExceeded: {parsed:?}"

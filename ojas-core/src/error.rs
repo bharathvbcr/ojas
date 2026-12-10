@@ -2,6 +2,39 @@ use crate::backend::BackendId;
 use crate::dtype::DType;
 use std::fmt;
 
+/// What limit a [`OjasError::CapacityExceeded`] refusal compared the request against.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CapacityKind {
+    /// The process or backend [`crate::Budget`] cap.
+    Budget,
+    /// Free memory reported by the device or driver (e.g. VRAM).
+    DeviceFree,
+}
+
+impl CapacityKind {
+    fn label(self) -> &'static str {
+        match self {
+            CapacityKind::Budget => "budget cap",
+            CapacityKind::DeviceFree => "device free memory",
+        }
+    }
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const KIB: u64 = 1 << 10;
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+    if bytes >= GIB {
+        format!("{:.2} GiB ({bytes} bytes)", bytes as f64 / GIB as f64)
+    } else if bytes >= MIB {
+        format!("{:.2} MiB ({bytes} bytes)", bytes as f64 / MIB as f64)
+    } else if bytes >= KIB {
+        format!("{:.2} KiB ({bytes} bytes)", bytes as f64 / KIB as f64)
+    } else {
+        format!("{bytes} bytes")
+    }
+}
+
 /// Recoverable failure on a library path.
 ///
 /// Library code returns this instead of panicking. [`OjasError::Poisoned`]
@@ -31,6 +64,12 @@ pub enum OjasError {
     },
     NonFinite {
         op: &'static str,
+        detail: Option<String>,
+    },
+    /// Every target in the batch matched `ignore_index`, leaving no valid
+    /// tokens to compute a loss over.
+    EmptyTargetBatch {
+        op: &'static str,
     },
     /// Head dimension the selected backend's kernel cannot run.
     /// Metal refuses values above [`crate::METAL_MAX_HEAD_DIM`] (the causal
@@ -43,11 +82,16 @@ pub enum OjasError {
     /// The request would pass a configured byte cap, or the allocator refused it.
     /// The cap is not lowered to fit the request.
     CapacityExceeded {
-        requested: u64,
-        cap: u64,
-        live: u64,
+        op: String,
+        detail: String,
+        requested: Option<u64>,
+        cap: Option<u64>,
+        live: Option<u64>,
+        cap_kind: CapacityKind,
     },
-    Poisoned,
+    Poisoned {
+        cause: String,
+    },
     /// The backend's device can no longer run work: wgpu's device-lost
     /// callback fired, Metal's runtime was poisoned (a command buffer faulted
     /// on the GPU, or tessl's third consecutive event-wait timeout,
@@ -113,6 +157,7 @@ pub enum OjasError {
     /// call [`crate::Tensor::to_host`] or [`crate::BackendCore::upload`].
     Placement {
         op: &'static str,
+        operand: &'static str,
         expected: Option<BackendId>,
         found: Option<BackendId>,
     },
@@ -130,6 +175,18 @@ impl OjasError {
             detail: detail.into(),
         }
     }
+
+    /// Build [`OjasError::CapacityExceeded`] for a [`crate::Budget`] cap refusal.
+    pub fn budget_exceeded(op: impl Into<String>, requested: u64, cap: u64, live: u64) -> Self {
+        OjasError::CapacityExceeded {
+            op: op.into(),
+            detail: String::new(),
+            requested: Some(requested),
+            cap: Some(cap),
+            live: Some(live),
+            cap_kind: CapacityKind::Budget,
+        }
+    }
 }
 
 impl fmt::Display for OjasError {
@@ -140,19 +197,60 @@ impl fmt::Display for OjasError {
                 write!(f, "{op}: dtype: expected {expected:?}, got {got:?}")
             }
             OjasError::OutOfRange { op, detail } => write!(f, "{op}: out of range: {detail}"),
-            OjasError::NonFinite { op } => write!(f, "{op}: non-finite value"),
+            OjasError::NonFinite { op, detail } => match detail {
+                Some(detail) if !detail.is_empty() => {
+                    write!(f, "{op}: non-finite value: {detail}")
+                }
+                _ => write!(f, "{op}: non-finite value"),
+            },
+            OjasError::EmptyTargetBatch { op } => write!(
+                f,
+                "{op}: empty target batch: all targets are masked (match ignore_index); \
+                 provide at least one unmasked target or use NonFinitePolicy::SkipBatch"
+            ),
             OjasError::UnsupportedHeadDim { head_dim, limit } => {
                 write!(f, "unsupported head dim {head_dim} (limit {limit})")
             }
             OjasError::CapacityExceeded {
+                op,
+                detail,
                 requested,
                 cap,
                 live,
-            } => write!(
-                f,
-                "capacity exceeded: requested {requested} bytes, cap {cap}, live {live}"
-            ),
-            OjasError::Poisoned => write!(f, "poisoned"),
+                cap_kind,
+            } => {
+                if !op.is_empty() {
+                    write!(f, "{op}: ")?;
+                }
+                write!(f, "capacity exceeded ({})", cap_kind.label())?;
+                let mut parts: Vec<String> = Vec::with_capacity(3);
+                if let Some(r) = requested {
+                    parts.push(format!("requested {}", format_bytes(*r)));
+                }
+                if let Some(c) = cap {
+                    parts.push(format!("{} {}", cap_kind.label(), format_bytes(*c)));
+                }
+                if let Some(l) = live {
+                    parts.push(format!("live {}", format_bytes(*l)));
+                }
+                if !parts.is_empty() {
+                    write!(f, ": {}", parts.join(", "))?;
+                }
+                if !detail.is_empty() {
+                    write!(f, ": {detail}")?;
+                }
+                Ok(())
+            }
+            OjasError::Poisoned { cause } => {
+                if cause.is_empty() {
+                    write!(f, "poisoned; resume from a checkpoint to recover")
+                } else {
+                    write!(
+                        f,
+                        "poisoned ({cause}); resume from a checkpoint to recover"
+                    )
+                }
+            }
             OjasError::DeviceLost { backend, detail } => {
                 write!(f, "backend {backend:?}: device lost: {detail}")
             }
@@ -168,6 +266,7 @@ impl fmt::Display for OjasError {
             OjasError::Unsupported { op, detail } => write!(f, "{op}: unsupported: {detail}"),
             OjasError::Placement {
                 op,
+                operand,
                 expected,
                 found,
             } => {
@@ -175,15 +274,120 @@ impl fmt::Display for OjasError {
                     Some(id) => format!("{id:?} device"),
                     None => "host".to_string(),
                 };
-                write!(
-                    f,
-                    "{op}: tensor is on {}, expected {}",
-                    place(found),
-                    place(expected)
-                )
+                let hint = match (found, expected) {
+                    (Some(_), None) => "call Tensor::to_host to copy it to the host",
+                    (None, Some(_)) => "call BackendCore::upload to copy it to the device",
+                    (Some(_), Some(_)) => {
+                        "call Tensor::to_host then BackendCore::upload to move it between devices"
+                    }
+                    (None, None) => "ensure the tensor is on the expected device",
+                };
+                if operand.is_empty() {
+                    write!(
+                        f,
+                        "{op}: tensor is on {}, expected {} ({hint})",
+                        place(found),
+                        place(expected)
+                    )
+                } else {
+                    write!(
+                        f,
+                        "{op}: operand `{operand}` is on {}, expected {} ({hint})",
+                        place(found),
+                        place(expected)
+                    )
+                }
             }
         }
     }
 }
 
 impl std::error::Error for OjasError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capacity_exceeded_formats_mib_gib_and_omits_unknown_counters() {
+        let budget = OjasError::budget_exceeded(
+            "Budget::try_reserve",
+            4 * (1 << 20),
+            2 * (1 << 30),
+            1 << 20,
+        );
+        let text = budget.to_string();
+        assert!(text.contains("Budget::try_reserve"), "{text}");
+        assert!(text.contains("budget cap"), "{text}");
+        assert!(text.contains("4.00 MiB"), "{text}");
+        assert!(text.contains("2.00 GiB"), "{text}");
+        assert!(text.contains("1.00 MiB"), "{text}");
+
+        let driver_oom = OjasError::CapacityExceeded {
+            op: "cuMemAlloc".to_string(),
+            detail: "CUDA_ERROR_OUT_OF_MEMORY".to_string(),
+            requested: None,
+            cap: None,
+            live: None,
+            cap_kind: CapacityKind::DeviceFree,
+        };
+        let oom_text = driver_oom.to_string();
+        assert!(oom_text.contains("cuMemAlloc"), "{oom_text}");
+        assert!(oom_text.contains("device free memory"), "{oom_text}");
+        assert!(oom_text.contains("CUDA_ERROR_OUT_OF_MEMORY"), "{oom_text}");
+        assert!(!oom_text.contains("0 bytes"), "{oom_text}");
+        assert!(!oom_text.contains("requested"), "{oom_text}");
+        assert!(!oom_text.contains("live"), "{oom_text}");
+    }
+
+    #[test]
+    fn poisoned_includes_cause_and_recovery_hint() {
+        let err = OjasError::Poisoned {
+            cause: "optimizer failed".to_string(),
+        };
+        let text = err.to_string();
+        assert!(text.contains("optimizer failed"), "{text}");
+        assert!(text.contains("checkpoint"), "{text}");
+    }
+
+    #[test]
+    fn placement_includes_operand_and_transfer_hint() {
+        let to_host = OjasError::Placement {
+            op: "Tensor::f32_slice",
+            operand: "self",
+            expected: None,
+            found: Some(BackendId::Cuda),
+        };
+        let text = to_host.to_string();
+        assert!(text.contains("`self`"), "{text}");
+        assert!(text.contains("Tensor::to_host"), "{text}");
+
+        let upload = OjasError::Placement {
+            op: "linear_forward",
+            operand: "weight",
+            expected: Some(BackendId::Wgpu),
+            found: None,
+        };
+        let text = upload.to_string();
+        assert!(text.contains("`weight`"), "{text}");
+        assert!(text.contains("BackendCore::upload"), "{text}");
+    }
+
+    #[test]
+    fn non_finite_and_empty_target_batch_display() {
+        let nf = OjasError::NonFinite {
+            op: "silu_forward",
+            detail: Some("deferred GPU fault".to_string()),
+        };
+        let text = nf.to_string();
+        assert!(text.contains("silu_forward"), "{text}");
+        assert!(text.contains("deferred GPU fault"), "{text}");
+
+        let empty = OjasError::EmptyTargetBatch {
+            op: "Trainer::step",
+        };
+        let text = empty.to_string();
+        assert!(text.contains("Trainer::step"), "{text}");
+        assert!(text.contains("SkipBatch"), "{text}");
+    }
+}

@@ -64,7 +64,10 @@ fn shape_err(detail: impl Into<String>) -> OjasError {
 }
 
 const fn nonfinite_err() -> OjasError {
-    OjasError::NonFinite { op: "emeans" }
+    OjasError::NonFinite {
+        op: "emeans",
+        detail: None,
+    }
 }
 
 fn checked_mul_len(a: usize, b: usize, what: &str) -> Result<usize, OjasError> {
@@ -154,6 +157,7 @@ impl<'a> MatrixView<'a> {
         if let Some(dev_buf) = tensor.device_buffer() {
             return Err(OjasError::Placement {
                 op,
+                operand: "tensor",
                 expected: None,
                 found: Some(dev_buf.backend()),
             });

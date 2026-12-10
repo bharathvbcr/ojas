@@ -100,11 +100,11 @@ fn a_panicking_closure_poisons_the_backend() {
         .unwrap_err();
     assert!(matches!(err, OjasError::Backend { .. }), "got {err:?}");
 
-    assert!(matches!(m.sync(), Err(OjasError::Poisoned)));
-    assert!(matches!(m.download(&kept), Err(OjasError::Poisoned)));
+    assert!(matches!(m.sync(), Err(OjasError::Poisoned { .. })));
+    assert!(matches!(m.download(&kept), Err(OjasError::Poisoned { .. })));
     assert!(matches!(
         m.with_runtime(|_| Ok(())),
-        Err(OjasError::Poisoned)
+        Err(OjasError::Poisoned { .. })
     ));
 }
 
@@ -229,8 +229,11 @@ fn an_op_after_a_closure_panic_is_poisoned() {
     let m = metal();
     let t = probe(&m, &[1.0, 2.0]);
     let _ = m.with_runtime(|_| panic!("provider panic, injected by the test"));
-    assert!(matches!(m.silu_forward(&t), Err(OjasError::Poisoned)));
-    assert!(matches!(m.trim_pool(), Err(OjasError::Poisoned)));
+    assert!(matches!(
+        m.silu_forward(&t),
+        Err(OjasError::Poisoned { .. })
+    ));
+    assert!(matches!(m.trim_pool(), Err(OjasError::Poisoned { .. })));
 }
 
 /// How long the cross-backend scenarios get. A healthy run takes

@@ -111,7 +111,7 @@ fn a_nan_in_a_late_slot_group_is_found_and_scales_nothing() {
     hv[53][99] = f32::NAN;
     let mut dg: Vec<Tensor> = hv.iter().map(|v| m.upload(&vec1(v)).unwrap()).collect();
     match m.clip_grad_norm(&mut dg, 1e-3) {
-        Err(OjasError::NonFinite { op }) => assert_eq!(op, "clip_grad_norm"),
+        Err(OjasError::NonFinite { op, .. }) => assert_eq!(op, "clip_grad_norm"),
         other => panic!("{other:?}"),
     }
     let first = m.download(&dg[0]).unwrap().to_f32_vec().unwrap();

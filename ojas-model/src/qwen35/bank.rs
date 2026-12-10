@@ -1,3 +1,4 @@
+#![allow(clippy::result_large_err)]
 //! The f32 gradient bank: the sum of one optimiser step's per-sequence
 //! gradients, one slot per trainable tensor.
 //!

@@ -180,7 +180,7 @@ fn a_pending_fault_is_reported_before_the_fold_runs_and_only_once() {
     let y = ok("silu records", m.silu_forward(&x));
     let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     match lend(&m, &[&y], Calls(std::sync::Arc::clone(&calls))) {
-        Err(OjasError::NonFinite { op }) => assert_eq!(op, "silu_forward"),
+        Err(OjasError::NonFinite { op, .. }) => assert_eq!(op, "silu_forward"),
         other => panic!("expected the pending fault, got {other:?}"),
     }
     assert_eq!(
@@ -307,7 +307,7 @@ fn a_call_the_device_cannot_map_is_downloaded_whole_and_a_strided_view_refused()
     let faulty = up(&m, &host(&[1.0, f32::NAN], &[2]));
     let _y = ok("silu records", m.silu_forward(&faulty));
     match lend(&m, &[&dev, &on_host], Bits::default()) {
-        Err(OjasError::NonFinite { op }) => assert_eq!(op, "silu_forward"),
+        Err(OjasError::NonFinite { op, .. }) => assert_eq!(op, "silu_forward"),
         other => panic!("expected the pending fault through the copy route, got {other:?}"),
     }
     let square = up(&m, &rand(&[4, 4], 9, 1.0));

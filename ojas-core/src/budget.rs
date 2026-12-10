@@ -390,11 +390,7 @@ impl Budget {
                 detail: format!("live {live} + {bytes} overflows u64"),
             }
         } else {
-            OjasError::CapacityExceeded {
-                requested: bytes,
-                cap,
-                live,
-            }
+            OjasError::budget_exceeded("Budget::try_reserve", bytes, cap, live)
         }
     }
 
@@ -469,9 +465,12 @@ impl<T: Clone + Default> Scratch<T> {
         if data.try_reserve_exact(len).is_err() {
             drop(reservation);
             return Err(OjasError::CapacityExceeded {
-                requested: bytes,
-                cap: budget.cap_bytes(),
-                live: budget.live_bytes()?,
+                op: "Scratch::try_alloc".to_string(),
+                detail: "host allocation failed".to_string(),
+                requested: Some(bytes),
+                cap: Some(budget.cap_bytes()),
+                live: Some(budget.live_bytes()?),
+                cap_kind: crate::CapacityKind::Budget,
             });
         }
         data.resize(len, T::default());
@@ -498,9 +497,12 @@ impl<T: Clone + Default> Scratch<T> {
         if data.try_reserve_exact(len).is_err() {
             drop(reservation);
             return Err(OjasError::CapacityExceeded {
-                requested: bytes,
-                cap: budget.cap_bytes(),
-                live: budget.live_bytes()?,
+                op: "Scratch::try_from_slice".to_string(),
+                detail: "host allocation failed".to_string(),
+                requested: Some(bytes),
+                cap: Some(budget.cap_bytes()),
+                live: Some(budget.live_bytes()?),
+                cap_kind: crate::CapacityKind::Budget,
             });
         }
         data.extend_from_slice(src);
@@ -532,9 +534,12 @@ impl<T: Clone + Default> Scratch<T> {
         if data.try_reserve_exact(len).is_err() {
             drop(reservation);
             return Err(OjasError::CapacityExceeded {
-                requested: bytes,
-                cap: budget.cap_bytes(),
-                live: budget.live_bytes()?,
+                op: "Scratch::try_extend".to_string(),
+                detail: "host allocation failed".to_string(),
+                requested: Some(bytes),
+                cap: Some(budget.cap_bytes()),
+                live: Some(budget.live_bytes()?),
+                cap_kind: crate::CapacityKind::Budget,
             });
         }
         write(&mut data);
@@ -675,9 +680,12 @@ fn pair_reserve_refused<T>(
     drop(first);
     drop(second);
     Ok(OjasError::CapacityExceeded {
-        requested: bytes,
-        cap: budget.cap_bytes(),
-        live: budget.live_bytes()?,
+        op: "Scratch::try_pair".to_string(),
+        detail: "host allocation failed".to_string(),
+        requested: Some(bytes),
+        cap: Some(budget.cap_bytes()),
+        live: Some(budget.live_bytes()?),
+        cap_kind: crate::CapacityKind::Budget,
     })
 }
 
@@ -695,9 +703,10 @@ mod tests {
         assert!(matches!(
             err,
             OjasError::CapacityExceeded {
-                requested: 41,
-                cap: 100,
-                live: 60
+                requested: Some(41),
+                cap: Some(100),
+                live: Some(60),
+                ..
             }
         ));
         assert_eq!(budget.live_bytes().unwrap(), 60);
@@ -731,7 +740,10 @@ mod tests {
         let err = Scratch::<f32>::try_from_slice(&[1.0], &budget).unwrap_err();
         assert!(matches!(
             err,
-            OjasError::CapacityExceeded { requested: 4, .. }
+            OjasError::CapacityExceeded {
+                requested: Some(4),
+                ..
+            }
         ));
         assert_eq!(budget.live_bytes().unwrap(), 16);
         let empty = Scratch::<f32>::try_from_slice(&[], &budget).unwrap();
@@ -771,7 +783,10 @@ mod tests {
         assert!(!called);
         assert!(matches!(
             err,
-            OjasError::CapacityExceeded { requested: 4, .. }
+            OjasError::CapacityExceeded {
+                requested: Some(4),
+                ..
+            }
         ));
         assert_eq!(budget.live_bytes().unwrap(), 16);
 
@@ -828,7 +843,10 @@ mod tests {
         assert!(!called);
         assert!(matches!(
             err,
-            OjasError::CapacityExceeded { requested: 4, .. }
+            OjasError::CapacityExceeded {
+                requested: Some(4),
+                ..
+            }
         ));
         assert_eq!(
             tight.live_bytes().unwrap(),
@@ -931,9 +949,10 @@ mod tests {
                             match budget.try_reserve((z >> 16) % 130) {
                                 Ok(r) => held.push(r),
                                 Err(OjasError::CapacityExceeded {
-                                    live,
-                                    cap,
-                                    requested,
+                                    live: Some(live),
+                                    cap: Some(cap),
+                                    requested: Some(requested),
+                                    ..
                                 }) => {
                                     assert_eq!(cap, CAP);
                                     assert!(live + requested > CAP);
@@ -970,9 +989,10 @@ mod tests {
         assert!(matches!(
             err,
             OjasError::CapacityExceeded {
-                requested: 20,
-                cap: 40,
-                live: 30
+                requested: Some(20),
+                cap: Some(40),
+                live: Some(30),
+                ..
             }
         ));
         assert_eq!(parent.live_bytes().unwrap(), 30);
@@ -983,8 +1003,8 @@ mod tests {
         assert!(matches!(
             err,
             OjasError::CapacityExceeded {
-                cap: 40,
-                live: 30,
+                cap: Some(40),
+                live: Some(30),
                 ..
             }
         ));
@@ -994,8 +1014,8 @@ mod tests {
         assert!(matches!(
             err,
             OjasError::CapacityExceeded {
-                cap: 100,
-                live: 30,
+                cap: Some(100),
+                live: Some(30),
                 ..
             }
         ));
@@ -1033,8 +1053,8 @@ mod tests {
         assert!(matches!(
             err,
             OjasError::CapacityExceeded {
-                cap: 100,
-                live: 60,
+                cap: Some(100),
+                live: Some(60),
                 ..
             }
         ));
@@ -1058,7 +1078,7 @@ mod tests {
         assert_eq!(budget.live_bytes().unwrap(), 0);
         assert!(matches!(
             Scratch::<u8>::try_alloc(101, &budget),
-            Err(OjasError::CapacityExceeded { live: 0, .. })
+            Err(OjasError::CapacityExceeded { live: Some(0), .. })
         ));
         assert_eq!(budget.live_bytes().unwrap(), 0);
     }
@@ -1101,7 +1121,10 @@ mod tests {
     fn scratch_reservation_failure_does_not_leave_a_charge() {
         let budget = Budget::new(u64::MAX);
         let err = Scratch::<u8>::try_alloc(isize::MAX as usize, &budget).unwrap_err();
-        assert!(matches!(err, OjasError::CapacityExceeded { live: 0, .. }));
+        assert!(matches!(
+            err,
+            OjasError::CapacityExceeded { live: Some(0), .. }
+        ));
         assert_eq!(budget.live_bytes().unwrap(), 0);
     }
 
@@ -1140,7 +1163,7 @@ mod tests {
         child.check_room(70).unwrap();
         assert!(matches!(
             child.check_room(71),
-            Err(OjasError::CapacityExceeded { cap: 100, .. })
+            Err(OjasError::CapacityExceeded { cap: Some(100), .. })
         ));
         assert!(matches!(
             child.check_room(81),

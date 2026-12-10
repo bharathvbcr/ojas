@@ -202,7 +202,7 @@ fn qk_norm_is_the_composition_and_refuses_in_its_order() {
     // reports q's NaN at the next sync.
     let pending = |b: &MetalBackend| match b.sync() {
         Ok(()) => None,
-        Err(OjasError::NonFinite { op }) => Some(op),
+        Err(OjasError::NonFinite { op, .. }) => Some(op),
         Err(e) => panic!("sync: {e:?}"),
     };
     const FWD: Option<&str> = Some("rms_norm_forward");

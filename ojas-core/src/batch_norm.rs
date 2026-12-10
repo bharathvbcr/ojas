@@ -140,13 +140,19 @@ pub fn batch_norm_forward_dims(
         ],
     )?;
     if !eps.is_finite() {
-        return Err(OjasError::NonFinite { op: OP });
+        return Err(OjasError::NonFinite {
+            op: OP,
+            detail: Some(format!("eps is {eps}")),
+        });
     }
     if eps <= 0.0 {
         return Err(too_large(OP, format!("eps {eps} is not above 0")));
     }
     if !momentum.is_finite() {
-        return Err(OjasError::NonFinite { op: OP });
+        return Err(OjasError::NonFinite {
+            op: OP,
+            detail: Some(format!("momentum is {momentum}")),
+        });
     }
     if !(0.0..=1.0).contains(&momentum) {
         return Err(too_large(
@@ -263,13 +269,15 @@ mod tests {
             assert!(matches!(
                 forward(&[2, 4, 2, 2], &[4], true, 0.1, bad),
                 Err(OjasError::NonFinite {
-                    op: "batch_norm_forward"
+                    op: "batch_norm_forward",
+                    ..
                 })
             ));
             assert!(matches!(
                 forward(&[2, 4, 2, 2], &[4], true, bad, 1e-5),
                 Err(OjasError::NonFinite {
-                    op: "batch_norm_forward"
+                    op: "batch_norm_forward",
+                    ..
                 })
             ));
         }

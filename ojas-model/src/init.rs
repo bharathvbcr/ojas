@@ -87,9 +87,12 @@ pub fn init_param(
     let mut out = Vec::new();
     out.try_reserve_exact(n)
         .map_err(|_| OjasError::CapacityExceeded {
-            requested: (n as u64).saturating_mul(4),
-            cap: 0,
-            live: 0,
+            op: OP.to_string(),
+            detail: format!("{name}: host allocation failed"),
+            requested: Some((n as u64).saturating_mul(4)),
+            cap: None,
+            live: None,
+            cap_kind: ojas_core::CapacityKind::Budget,
         })?;
     match init {
         Init::Zeros => out.resize(n, 0.0),

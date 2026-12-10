@@ -391,9 +391,12 @@ fn try_reserve_f32(op: &'static str, data: &mut Vec<f32>, len: usize) -> Result<
         })?;
     if data.try_reserve_exact(len).is_err() {
         return Err(OjasError::CapacityExceeded {
-            requested: bytes,
-            cap: bytes,
-            live: 0,
+            op: op.to_string(),
+            detail: "host allocation failed".to_string(),
+            requested: Some(bytes),
+            cap: None,
+            live: None,
+            cap_kind: ojas_core::CapacityKind::Budget,
         });
     }
     Ok(())

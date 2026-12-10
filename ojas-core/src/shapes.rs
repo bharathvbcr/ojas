@@ -424,7 +424,10 @@ fn operand(op: &'static str, tensor: &Tensor, dtype: DType) -> Result<usize, Oja
         });
     }
     if tensor.shape().contains(&0) {
-        return Err(refuse(op, "empty tensor"));
+        return Err(refuse(
+            op,
+            format!("empty tensor with shape {:?}", tensor.shape()),
+        ));
     }
     sized_product(op, tensor.shape(), dtype.size())
 }
@@ -610,15 +613,27 @@ fn linear_dims(op: &'static str, input: &Tensor, weight: &Tensor) -> Result<Line
         other => {
             return Err(refuse(
                 op,
-                format!("weight rank {} != 2 ([out, in])", other.len()),
+                format!(
+                    "weight rank {} != 2 ([out, in]), got shape {other:?}",
+                    other.len()
+                ),
             ))
         }
     };
-    let (lead, in_features) = split_last(op, input.shape(), "input rank 0 has no in-features")?;
+    let (lead, in_features) = split_last(
+        op,
+        input.shape(),
+        "input rank 0 has no in-features (shape [])",
+    )?;
     if in_features != w_in {
         return Err(refuse(
             op,
-            format!("input in-features {in_features} != weight in-features {w_in}"),
+            format!(
+                "input in-features {in_features} != weight in-features {w_in} \
+                 (input shape {:?}, weight shape {:?})",
+                input.shape(),
+                weight.shape()
+            ),
         ));
     }
     let rows = f32_product(op, lead)?;
@@ -672,7 +687,7 @@ fn rms_layout(
     eps: f32,
 ) -> Result<RmsDims, OjasError> {
     if !eps.is_finite() {
-        return Err(OjasError::NonFinite { op });
+        return Err(OjasError::NonFinite { op, detail: None });
     }
     let (lead, dim) = split_last(op, input.shape(), "rms_norm input rank 0")?;
     let w = weight.shape();
@@ -753,7 +768,7 @@ pub fn rms_qkv_norm_forward_dims(
 
 fn rms_weightless_dims(op: &'static str, x: &Tensor, eps: f32) -> Result<RmsDims, OjasError> {
     if !eps.is_finite() {
-        return Err(OjasError::NonFinite { op });
+        return Err(OjasError::NonFinite { op, detail: None });
     }
     f32_operands(op, &[x])?;
     let (lead, dim) = split_last(op, x.shape(), "rms_norm input rank 0")?;
@@ -838,7 +853,10 @@ fn sdpa_dims(op: &'static str, q: &Tensor, k: &Tensor, v: &Tensor) -> Result<Sdp
     let &[batch, heads, seq, head_dim] = qs else {
         return Err(refuse(
             op,
-            format!("sdpa query rank {} != 4 [B, H, T, D]", qs.len()),
+            format!(
+                "sdpa query rank {} != 4 [B, H, T, D] (shape {qs:?})",
+                qs.len()
+            ),
         ));
     };
     // K and V are one shape. A mismatch is a shape error even when each
@@ -849,7 +867,10 @@ fn sdpa_dims(op: &'static str, q: &Tensor, k: &Tensor, v: &Tensor) -> Result<Sdp
     let &[kb, kv_heads, kseq, kd] = ks else {
         return Err(refuse(
             op,
-            format!("sdpa shapes q {qs:?} k {ks:?} v {vs:?} differ"),
+            format!(
+                "sdpa k/v rank {} != 4 [B, H_kv, T, D] (q {qs:?}, k {ks:?}, v {vs:?} differ)",
+                ks.len()
+            ),
         ));
     };
     // Equal shapes, including zero query heads and zero KV heads, stay
@@ -859,10 +880,22 @@ fn sdpa_dims(op: &'static str, q: &Tensor, k: &Tensor, v: &Tensor) -> Result<Sdp
     let bad_group =
         grouped && (kv_heads == 0 || heads == 0 || kv_heads > heads || heads % kv_heads != 0);
     let bad_axes = kb != batch || kseq != seq || kd != head_dim;
-    if bad_axes || bad_group {
+    if bad_axes {
         return Err(refuse(
             op,
-            format!("sdpa shapes q {qs:?} k {ks:?} v {vs:?} differ"),
+            format!(
+                "sdpa shapes q {qs:?} k {ks:?} v {vs:?} differ on batch/seq/head_dim \
+                 (B, T, D must match)"
+            ),
+        ));
+    }
+    if bad_group {
+        return Err(refuse(
+            op,
+            format!(
+                "sdpa shapes q {qs:?} k {ks:?} v {vs:?} differ: GQA requires query heads \
+                 ({heads}) to be a positive multiple of kv_heads ({kv_heads})"
+            ),
         ));
     }
     Ok(SdpaDims {
@@ -966,31 +999,77 @@ fn gate_layout(
 ) -> Result<GateDims, OjasError> {
     let (x, b, a) = (input.shape(), bias.shape(), attn_out.shape());
     let &[heads, w_in] = weight.shape() else {
-        return Err(refuse(op, "gate weight must be [n_head, d_model]"));
+        return Err(refuse(
+            op,
+            format!(
+                "gate weight must be [n_head, d_model] (got shape {:?})",
+                weight.shape()
+            ),
+        ));
     };
-    let (x_lead, d_model) = split_last(op, x, "gate input rank 0")?;
+    let (x_lead, d_model) = split_last(
+        op,
+        x,
+        "gate input rank 0 (shape []) must be at least rank 1 [..., d_model]",
+    )?;
     if w_in != d_model {
         return Err(refuse(
             op,
-            format!("gate weight in {w_in} != input dim {d_model}"),
+            format!(
+                "gate weight in {w_in} != input dim {d_model} (weight shape {:?}, input shape {x:?})",
+                weight.shape()
+            ),
         ));
     }
     if b != [heads] {
-        return Err(refuse(op, format!("gate bias {b:?} != [{heads}]")));
+        return Err(refuse(
+            op,
+            format!(
+                "gate bias {b:?} != [{heads}] (weight shape {:?})",
+                weight.shape()
+            ),
+        ));
     }
     // `x` has rank 1 or more here, so a matching `a` has rank 2 or more.
     if a.len() != x.len() + 1 {
-        return Err(refuse(op, "gate attn rank must be input rank + 1"));
+        return Err(refuse(
+            op,
+            format!(
+                "gate attn rank {} must be input rank + 1 ({}) (attn shape {a:?}, input shape {x:?})",
+                a.len(),
+                x.len() + 1
+            ),
+        ));
     }
     let (a_lead, a_tail) = a.split_at(a.len() - 2);
     let &[a_heads, head_dim] = a_tail else {
-        return Err(refuse(op, "gate attn rank must be input rank + 1"));
+        return Err(refuse(
+            op,
+            format!(
+                "gate attn rank {} must be input rank + 1 ({}) (attn shape {a:?}, input shape {x:?})",
+                a.len(),
+                x.len() + 1
+            ),
+        ));
     };
     if a_heads != heads {
-        return Err(refuse(op, "gate attn head axis != weight rows"));
+        return Err(refuse(
+            op,
+            format!(
+                "gate attn head axis {a_heads} != weight rows {heads} \
+                 (attn shape {a:?}, weight shape {:?})",
+                weight.shape()
+            ),
+        ));
     }
     if a_lead != x_lead {
-        return Err(refuse(op, "gate attn prefix does not match input prefix"));
+        return Err(refuse(
+            op,
+            format!(
+                "gate attn prefix {a_lead:?} does not match input prefix {x_lead:?} \
+                 (attn shape {a:?}, input shape {x:?})"
+            ),
+        ));
     }
     Ok(GateDims {
         rows: f32_product(op, x_lead)?,
@@ -1481,7 +1560,7 @@ fn layer_norm_layout(
     eps: f32,
 ) -> Result<RmsDims, OjasError> {
     if !eps.is_finite() {
-        return Err(OjasError::NonFinite { op });
+        return Err(OjasError::NonFinite { op, detail: None });
     }
     let (lead, dim) = split_last(op, input.shape(), "layer_norm input rank 0")?;
     for (name, t) in [("weight", weight), ("bias", bias)] {
@@ -1538,7 +1617,7 @@ fn channel_norm_layout(
     eps: f32,
 ) -> Result<ChannelNormDims, OjasError> {
     if !eps.is_finite() {
-        return Err(OjasError::NonFinite { op });
+        return Err(OjasError::NonFinite { op, detail: None });
     }
     let shape = input.shape();
     if shape.len() < 2 {
@@ -1650,7 +1729,7 @@ fn group_norm_layout(
         }
     }
     if !eps.is_finite() {
-        return Err(OjasError::NonFinite { op });
+        return Err(OjasError::NonFinite { op, detail: None });
     }
     if eps <= 0.0 {
         return Err(too_large(op, format!("eps {eps} is not above 0")));
@@ -1774,7 +1853,7 @@ fn l2_normalize_dims(op: &'static str, x: &Tensor, eps: f32) -> Result<RmsDims, 
         ));
     };
     if !eps.is_finite() {
-        return Err(OjasError::NonFinite { op });
+        return Err(OjasError::NonFinite { op, detail: None });
     }
     if eps <= 0.0 {
         return Err(too_large(op, format!("eps {eps} is not above 0")));
@@ -2030,7 +2109,10 @@ pub fn fill_dims(shape: &[usize], dtype: DType, value: f32) -> Result<usize, Oja
     }
     let n = sized_product(OP, shape, dtype.size())?;
     if !value.is_finite() {
-        return Err(OjasError::NonFinite { op: OP });
+        return Err(OjasError::NonFinite {
+            op: OP,
+            detail: None,
+        });
     }
     match dtype {
         DType::Bf16 if round_f32_to_bf16(value).to_bits() != value.to_bits() => {
@@ -2339,7 +2421,10 @@ pub fn broadcast_mul_backward_dims(
 pub fn scale_forward_dims(input: &Tensor, scale: f32) -> Result<usize, OjasError> {
     let n = f32_operand(SCALE_FORWARD, input)?;
     if !scale.is_finite() {
-        return Err(OjasError::NonFinite { op: SCALE_FORWARD });
+        return Err(OjasError::NonFinite {
+            op: SCALE_FORWARD,
+            detail: None,
+        });
     }
     Ok(n)
 }
@@ -2519,7 +2604,14 @@ pub fn muon_ns5_step_dims(
     const OP: &str = MUON;
     f32_operands(OP, &[param, grad, momentum])?;
     let &[rows, cols] = param.shape() else {
-        return Err(refuse(OP, "muon parameter must be a matrix"));
+        return Err(refuse(
+            OP,
+            format!(
+                "muon parameter must be a matrix [rows, cols] (got shape {:?}, rank {})",
+                param.shape(),
+                param.shape().len()
+            ),
+        ));
     };
     same(OP, param.shape(), grad.shape())?;
     same(OP, param.shape(), momentum.shape())?;
@@ -2697,7 +2789,7 @@ fn attention_layout(
         }
     }
     if opts.scale.is_some_and(|s| !s.is_finite()) {
-        return Err(OjasError::NonFinite { op });
+        return Err(OjasError::NonFinite { op, detail: None });
     }
     let bias = match opts.bias {
         None => None,
@@ -3515,7 +3607,8 @@ mod tests {
             assert!(matches!(
                 rms_norm_forward_dims(&f(&[2, 8]), &f(&[8]), eps),
                 Err(OjasError::NonFinite {
-                    op: "rms_norm_forward"
+                    op: "rms_norm_forward",
+                    ..
                 })
             ));
             // eps is checked before the shapes, after the operands.
@@ -3560,7 +3653,8 @@ mod tests {
         assert!(matches!(
             rms_norm_backward_dims(&x, &f(&[3]), &f(&[2, 8]), f32::NAN),
             Err(OjasError::NonFinite {
-                op: "rms_norm_backward"
+                op: "rms_norm_backward",
+                ..
             })
         ));
         shape_err(
@@ -5074,7 +5168,8 @@ mod tests {
         assert!(matches!(
             layer_norm_forward_dims(&x, &w, &b, f32::NAN),
             Err(OjasError::NonFinite {
-                op: "layer_norm_forward"
+                op: "layer_norm_forward",
+                ..
             })
         ));
         let s = softmax_forward_dims(&x).unwrap();
@@ -5290,7 +5385,8 @@ mod tests {
             assert!(matches!(
                 group_norm_forward_dims(&x, &w, &b, 3, eps),
                 Err(OjasError::NonFinite {
-                    op: "group_norm_forward"
+                    op: "group_norm_forward",
+                    ..
                 })
             ));
         }
@@ -5495,7 +5591,7 @@ mod tests {
                 attention_forward_saving_dims(&q, &q, &q, &with(Some(s))),
             ] {
                 assert!(
-                    matches!(&got, Err(OjasError::NonFinite { op: o }) if o.starts_with(op)),
+                    matches!(&got, Err(OjasError::NonFinite { op: o, .. }) if o.starts_with(op)),
                     "{s}: {got:?}"
                 );
             }
@@ -5504,7 +5600,8 @@ mod tests {
         assert!(matches!(
             attention_backward_dims(&q, &q, &q, &o, &lse, &o, &with(Some(f32::NAN)), false),
             Err(OjasError::NonFinite {
-                op: "attention_backward"
+                op: "attention_backward",
+                ..
             })
         ));
     }
@@ -5590,7 +5687,8 @@ mod tests {
             assert!(matches!(
                 group_norm_backward_dims(&x, &w, &b, &x, 3, eps),
                 Err(OjasError::NonFinite {
-                    op: "group_norm_backward"
+                    op: "group_norm_backward",
+                    ..
                 })
             ));
         }
@@ -5719,7 +5817,8 @@ mod tests {
             assert!(matches!(
                 l2_normalize_forward_dims(&f(&[4, 9]), eps),
                 Err(OjasError::NonFinite {
-                    op: "l2_normalize_forward"
+                    op: "l2_normalize_forward",
+                    ..
                 })
             ));
         }
@@ -5754,7 +5853,8 @@ mod tests {
             assert!(matches!(
                 l2_normalize_backward_dims(&x, &g, eps),
                 Err(OjasError::NonFinite {
-                    op: "l2_normalize_backward"
+                    op: "l2_normalize_backward",
+                    ..
                 })
             ));
         }
@@ -5883,7 +5983,7 @@ mod tests {
                 assert!(
                     matches!(
                         fill_dims(&[2], dtype, value),
-                        Err(OjasError::NonFinite { op: "fill" })
+                        Err(OjasError::NonFinite { op: "fill", .. })
                     ),
                     "{dtype:?} {value}"
                 );
@@ -5995,7 +6095,8 @@ mod tests {
             assert!(matches!(
                 scale_forward_dims(&f(&[2]), scale),
                 Err(OjasError::NonFinite {
-                    op: "scale_forward"
+                    op: "scale_forward",
+                    ..
                 })
             ));
         }
@@ -6017,7 +6118,8 @@ mod tests {
         assert!(matches!(
             layer_norm_backward_dims(&x, &w, &b, &g, f32::INFINITY),
             Err(OjasError::NonFinite {
-                op: "layer_norm_backward"
+                op: "layer_norm_backward",
+                ..
             })
         ));
         shape_err(

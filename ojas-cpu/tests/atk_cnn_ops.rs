@@ -84,7 +84,7 @@ fn dtype_op<R: Debug>(got: Result<R, OjasError>, op: &str, found: DType) {
 
 fn nonfinite_op<R: Debug>(got: Result<R, OjasError>, op: &str) {
     match got {
-        Err(OjasError::NonFinite { op: named }) => assert_eq!(named, op),
+        Err(OjasError::NonFinite { op: named, .. }) => assert_eq!(named, op),
         other => panic!("{op}: expected NonFinite, got {other:?}"),
     }
 }

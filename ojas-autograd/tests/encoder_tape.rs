@@ -529,11 +529,11 @@ fn a_record_the_backend_refuses_pushes_nothing() {
     );
     shape(tape.linear_bias(a, a, w), "linear_bias_forward");
     match tape.scale(a, f32::NAN) {
-        Err(OjasError::NonFinite { op }) => assert_eq!(op, "scale_forward"),
+        Err(OjasError::NonFinite { op, .. }) => assert_eq!(op, "scale_forward"),
         other => panic!("expected NonFinite, got {other:?}"),
     }
     match tape.layer_norm(a, b, b, f32::INFINITY) {
-        Err(OjasError::NonFinite { op }) => assert_eq!(op, "layer_norm_forward"),
+        Err(OjasError::NonFinite { op, .. }) => assert_eq!(op, "layer_norm_forward"),
         other => panic!("expected NonFinite, got {other:?}"),
     }
     assert!(before(&tape), "a refused record pushed a node");

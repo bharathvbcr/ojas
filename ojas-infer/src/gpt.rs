@@ -486,7 +486,10 @@ pub fn argmax_token(logits: &[f32]) -> Result<u32, OjasError> {
         });
     }
     if logits.iter().any(|v| !v.is_finite()) {
-        return Err(OjasError::NonFinite { op: "argmax_token" });
+        return Err(OjasError::NonFinite {
+            op: "argmax_token",
+            detail: None,
+        });
     }
     let mut best_i = 0usize;
     let mut best_v = logits[0];
@@ -803,9 +806,10 @@ mod tests {
             matches!(
                 err,
                 OjasError::CapacityExceeded {
-                    requested: 128,
-                    cap: 100,
-                    live: 40
+                    requested: Some(128),
+                    cap: Some(100),
+                    live: Some(40),
+                    ..
                 }
             ),
             "{err}"

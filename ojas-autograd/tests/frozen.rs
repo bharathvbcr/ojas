@@ -120,7 +120,8 @@ fn dx_only_refuses_what_the_full_path_refuses() {
             matches!(
                 e,
                 OjasError::NonFinite {
-                    op: "linear_backward"
+                    op: "linear_backward",
+                    ..
                 }
             )
         },
@@ -132,7 +133,8 @@ fn dx_only_refuses_what_the_full_path_refuses() {
             matches!(
                 e,
                 OjasError::NonFinite {
-                    op: "linear_backward_input"
+                    op: "linear_backward_input",
+                    ..
                 }
             )
         },

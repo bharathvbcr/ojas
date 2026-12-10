@@ -175,7 +175,7 @@ fn a_frozen_weight_that_is_not_finite_is_reported_and_scanned_again() {
     let w = up(&m, &host(&data, &[nout, kin]));
     ok("freeze records, it does not refuse", m.freeze_checked(&w));
     match m.sync() {
-        Err(OjasError::NonFinite { op }) => assert_eq!(op, "freeze_checked"),
+        Err(OjasError::NonFinite { op, .. }) => assert_eq!(op, "freeze_checked"),
         other => panic!("sync must name the freeze: {other:?}"),
     }
     ok("the fault is reported once", m.sync());
@@ -306,7 +306,7 @@ fn ops_that_ran_on_the_mark_before_its_fault_surfaced_do_not_hide_it() {
     let x = up(&m, &rand(&[3, 8], 1, 1.0));
     ok("queued over the mark", m.linear_forward(&x, &w));
     match m.sync() {
-        Err(OjasError::NonFinite { op }) => assert_eq!(op, "freeze_checked"),
+        Err(OjasError::NonFinite { op, .. }) => assert_eq!(op, "freeze_checked"),
         other => panic!("the freeze's fault comes first: {other:?}"),
     }
     let r = m.linear_forward(&x, &w);
@@ -370,7 +370,7 @@ fn scale_grad_refuses_a_non_finite_scale_at_the_call_and_leaves_the_grad() {
     let before = bits(&g);
     for s in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
         match m.scale_grad(&mut g, s) {
-            Err(OjasError::NonFinite { op }) => assert_eq!(op, "scale_grad"),
+            Err(OjasError::NonFinite { op, .. }) => assert_eq!(op, "scale_grad"),
             other => panic!("scale {s}: expected NonFinite at the call, got {other:?}"),
         }
     }
@@ -388,7 +388,7 @@ fn scale_grad_overflow_is_deferred_to_the_sync_like_other_in_place_ops() {
         m.scale_grad(&mut g, 4.0),
     );
     match m.sync() {
-        Err(OjasError::NonFinite { op }) => assert_eq!(op, "scale_grad"),
+        Err(OjasError::NonFinite { op, .. }) => assert_eq!(op, "scale_grad"),
         other => panic!("the overflow is reported at sync: {other:?}"),
     }
 }

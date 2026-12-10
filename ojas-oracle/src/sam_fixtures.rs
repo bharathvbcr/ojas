@@ -217,7 +217,10 @@ pub fn compare(
         )));
     }
     if got.iter().any(|v| !v.is_finite()) {
-        return Err(OjasError::NonFinite { op: "sam_fixtures" });
+        return Err(OjasError::NonFinite {
+            op: "sam_fixtures",
+            detail: None,
+        });
     }
     let scale = want.iter().fold(0.0f64, |m, &v| m.max(f64::from(v).abs()));
     let floor = (1e-3 * scale).max(f64::MIN_POSITIVE);

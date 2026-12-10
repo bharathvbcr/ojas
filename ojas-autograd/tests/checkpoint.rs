@@ -422,7 +422,7 @@ fn a_failed_backward_replay_leaves_no_nodes_no_bytes_and_no_gradients() {
                 .backward(root)
                 .expect_err("a cap below the backward's peak accepted it");
             assert!(
-                matches!(err, OjasError::CapacityExceeded { cap: c, .. } if c == cap),
+                matches!(err, OjasError::CapacityExceeded { cap: c, .. } if c == Some(cap)),
                 "cap {cap} {attempt}: {err:?}"
             );
             assert_eq!(

@@ -2932,7 +2932,10 @@ fn shape_product(op: &'static str, shape: &[usize]) -> Result<usize, OjasError> 
 fn check_seed(seed: f32) -> Result<(), OjasError> {
     const OP: &str = "Tape::backward_seeded";
     if !seed.is_finite() {
-        return Err(OjasError::NonFinite { op: OP });
+        return Err(OjasError::NonFinite {
+            op: OP,
+            detail: None,
+        });
     }
     if !(seed.is_normal() && seed > 0.0) {
         return Err(OjasError::OutOfRange {

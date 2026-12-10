@@ -18,7 +18,7 @@ use ojas_metal::MetalBackend;
 fn pending(m: &MetalBackend) -> Option<&'static str> {
     match m.sync() {
         Ok(()) => None,
-        Err(OjasError::NonFinite { op }) => Some(op),
+        Err(OjasError::NonFinite { op, .. }) => Some(op),
         Err(e) => panic!("sync: {e:?}"),
     }
 }

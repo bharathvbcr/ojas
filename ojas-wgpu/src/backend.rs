@@ -578,7 +578,10 @@ fn valid_targets(op: Op, ids: &[u32], vocab: usize, ignore: Option<u32>) -> Resu
         })?;
     }
     if valid == 0 {
-        return Err(OjasError::NonFinite { op: op.name() });
+        return Err(OjasError::NonFinite {
+            op: op.name(),
+            detail: None,
+        });
     }
     Ok(valid)
 }
@@ -594,6 +597,7 @@ fn exclusive(op: Op, t: &mut Tensor) -> Result<wgpu::Buffer, OjasError> {
         .downcast_ref::<WgpuBuffer>()
         .ok_or(OjasError::Placement {
             op: op.name(),
+            operand: "tensor",
             expected: Some(BackendId::Wgpu),
             found: Some(dev.backend()),
         })?;
@@ -694,6 +698,7 @@ impl WgpuBackend {
         }
         Err(OjasError::NonFinite {
             op: Op(index).name(),
+            detail: Some("detected in device fault buffer".into()),
         })
     }
 
@@ -721,6 +726,7 @@ impl WgpuBackend {
     fn placed<'t>(&self, op: Op, t: &'t Tensor) -> Result<In<'t>, OjasError> {
         let placement = |found| OjasError::Placement {
             op: op.name(),
+            operand: "tensor",
             expected: Some(BackendId::Wgpu),
             found,
         };
@@ -779,11 +785,21 @@ impl WgpuBackend {
     /// cannot say fails the call with its error.
     fn refused(&self, err: OjasError, held: u64) -> OjasError {
         match err {
-            OjasError::CapacityExceeded { requested, cap, .. } => match self.budget.live_bytes() {
+            OjasError::CapacityExceeded {
+                op,
+                detail,
+                requested,
+                cap,
+                cap_kind,
+                ..
+            } => match self.budget.live_bytes() {
                 Ok(live) => OjasError::CapacityExceeded {
+                    op,
+                    detail,
                     requested,
                     cap,
-                    live: live.saturating_sub(held),
+                    live: Some(live.saturating_sub(held)),
+                    cap_kind,
                 },
                 Err(broken) => broken,
             },
@@ -1980,6 +1996,7 @@ impl BackendCore for WgpuBackend {
             }
             return Err(OjasError::Placement {
                 op: OP,
+                operand: "tensor",
                 expected: Some(BackendId::Wgpu),
                 found: Some(dev.backend()),
             });
@@ -2068,6 +2085,7 @@ impl BackendCore for WgpuBackend {
         const OP: &str = "cast_bf16";
         let placement = |found| OjasError::Placement {
             op: OP,
+            operand: "tensor",
             expected: Some(BackendId::Wgpu),
             found,
         };
@@ -2311,7 +2329,10 @@ impl BackendFloat for WgpuBackend {
         };
         let norm = f32::from_bits(word(0)?);
         if word(1)? != 0 {
-            return Err(OjasError::NonFinite { op: op.name() });
+            return Err(OjasError::NonFinite {
+                op: op.name(),
+                detail: None,
+            });
         }
         let scale = clip_scale(max_norm, norm)?;
         if scale < 1.0 {
@@ -2332,7 +2353,10 @@ impl BackendFloat for WgpuBackend {
     fn scale_grad(&self, grad: &mut Tensor, scale: f32) -> Result<(), OjasError> {
         let op = SCALE;
         if !scale.is_finite() {
-            return Err(OjasError::NonFinite { op: op.name() });
+            return Err(OjasError::NonFinite {
+                op: op.name(),
+                detail: None,
+            });
         }
         let n = scale_grad_dims(grad)?;
         self.placed(op, grad)?;
@@ -3448,7 +3472,10 @@ impl BackendModule for WgpuBackend {
         self.placed(op, momentum)?;
         let scalars = [config.lr, config.momentum, config.weight_decay];
         if scalars.iter().any(|v| !v.is_finite()) {
-            return Err(OjasError::NonFinite { op: op.name() });
+            return Err(OjasError::NonFinite {
+                op: op.name(),
+                detail: None,
+            });
         }
         for (name, value) in [
             ("lr", config.lr),
@@ -3909,7 +3936,7 @@ mod tests {
         gpu.ctx.fail_next_read();
         assert!(matches!(gpu.sync(), Err(OjasError::Backend { .. })));
         match gpu.sync() {
-            Err(OjasError::NonFinite { op }) => assert_eq!(op, "silu_forward"),
+            Err(OjasError::NonFinite { op, .. }) => assert_eq!(op, "silu_forward"),
             other => panic!("the fault was lost with the failed read: {other:?}"),
         }
         gpu.sync().expect("reported once, then clear");
@@ -4074,7 +4101,13 @@ mod tests {
         assert!(other.is_ok(), "{other:?}");
         let own = a.fault_error(seen);
         assert!(
-            matches!(own, Err(OjasError::NonFinite { op: "cast_bf16" })),
+            matches!(
+                own,
+                Err(OjasError::NonFinite {
+                    op: "cast_bf16",
+                    ..
+                })
+            ),
             "the reader returned Ok with faulted values: {own:?}"
         );
         a.sync().expect("reported once");
@@ -4253,7 +4286,13 @@ mod tests {
         gpu.ctx.sync().unwrap();
         let r = gpu.adamw_step(&mut p, &g, &mut m, &mut v, 1, cfg);
         assert!(
-            matches!(r, Err(OjasError::NonFinite { op: "cast_bf16" })),
+            matches!(
+                r,
+                Err(OjasError::NonFinite {
+                    op: "cast_bf16",
+                    ..
+                })
+            ),
             "{r:?}"
         );
         assert_eq!(host(&p), before, "a refused step changes nothing");
@@ -4316,7 +4355,7 @@ mod tests {
             .unwrap();
         let buf = raw_of(&bad);
         let first_op = |gpu: &WgpuBackend| match gpu.sync() {
-            Err(OjasError::NonFinite { op }) => op,
+            Err(OjasError::NonFinite { op, .. }) => op,
             other => panic!("expected a deferred fault, got {other:?}"),
         };
 
@@ -4369,7 +4408,7 @@ mod tests {
         .unwrap();
         job.commit().unwrap();
         match gpu.sync() {
-            Err(OjasError::NonFinite { op }) => assert_eq!(op, "cast_bf16"),
+            Err(OjasError::NonFinite { op, .. }) => assert_eq!(op, "cast_bf16"),
             other => panic!("the refused write raised nothing: {other:?}"),
         }
         let after = gpu.download(&cache).unwrap().to_f32_vec().unwrap();
@@ -4411,7 +4450,7 @@ mod tests {
         .unwrap();
         job.commit().unwrap();
         match gpu.sync() {
-            Err(OjasError::NonFinite { op }) => assert_eq!(op, "cast_bf16"),
+            Err(OjasError::NonFinite { op, .. }) => assert_eq!(op, "cast_bf16"),
             other => panic!("the refused commit raised nothing: {other:?}"),
         }
         assert_eq!(gpu.download(&p).unwrap().to_f32_vec().unwrap(), [1.0, 2.0]);

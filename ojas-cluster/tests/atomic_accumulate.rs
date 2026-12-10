@@ -199,7 +199,7 @@ fn check_failed_window_leaves_no_trace(engine: &EmeansEngine, arm: Arm, io: &Bud
         .accumulate(&chunk(arm, &[0.0, -BIG], io))
         .expect_err("window 2 must refuse");
     assert!(
-        matches!(err, OjasError::NonFinite { op: "emeans" }),
+        matches!(err, OjasError::NonFinite { op: "emeans", .. }),
         "{arm:?}: expected NonFinite, got {err:?}"
     );
     assert_eq!(s.remaining_in_batch(), 2, "{arm:?}: progress must not move");

@@ -1078,7 +1078,7 @@ fn check_mid_session_error_recovery(device: ClusterDevice) {
             .accumulate(bad)
             .expect_err("must refuse non-finite/overflow");
         assert!(
-            matches!(err, OjasError::NonFinite { op: "emeans" }),
+            matches!(err, OjasError::NonFinite { op: "emeans", .. }),
             "expected NonFinite on {device:?}, got {err:?}"
         );
         assert_eq!(session.remaining_in_batch(), 32);
@@ -1661,7 +1661,7 @@ fn test_metal_near_flt_max_euclidean_parity_and_nonfinite_recovery() {
     for (x_bad, c_bad) in [(&x_opp1, &c_opp1), (&x_opp2, &c_opp2)] {
         assert!(matches!(
             cpu_eng.assign(x_bad, c_bad, false, 64),
-            Err(OjasError::NonFinite { op: "emeans" })
+            Err(OjasError::NonFinite { op: "emeans", .. })
         ));
     }
 
@@ -1725,7 +1725,7 @@ fn test_metal_near_flt_max_euclidean_parity_and_nonfinite_recovery() {
                 .assign(x_bad, c_bad, false, 64)
                 .expect_err("Metal assign must refuse distance overflow");
             assert!(
-                matches!(a_err, OjasError::NonFinite { op: "emeans" }),
+                matches!(a_err, OjasError::NonFinite { op: "emeans", .. }),
                 "expected NonFinite on Metal {prec:?} assign, got {a_err:?}"
             );
 
@@ -1733,7 +1733,7 @@ fn test_metal_near_flt_max_euclidean_parity_and_nonfinite_recovery() {
                 .fit_with_init(x_bad, c_bad, &bad_cfg_1ep)
                 .expect_err("Metal fit must refuse distance overflow");
             assert!(
-                matches!(f_err, OjasError::NonFinite { op: "emeans" }),
+                matches!(f_err, OjasError::NonFinite { op: "emeans", .. }),
                 "expected NonFinite on Metal {prec:?} fit, got {f_err:?}"
             );
 
@@ -1744,7 +1744,7 @@ fn test_metal_near_flt_max_euclidean_parity_and_nonfinite_recovery() {
                 .accumulate(x_bad)
                 .expect_err("1-epoch Metal session accumulate must refuse distance overflow");
             assert!(
-                matches!(s1_err, OjasError::NonFinite { op: "emeans" }),
+                matches!(s1_err, OjasError::NonFinite { op: "emeans", .. }),
                 "expected NonFinite on Metal {prec:?} 1-ep session, got {s1_err:?}"
             );
             drop(s1);
@@ -1754,7 +1754,7 @@ fn test_metal_near_flt_max_euclidean_parity_and_nonfinite_recovery() {
                 EmeansSession::begin(&metal_eng, 2, c_bad, &bad_cfg_2ep).expect("begin s2");
             let s2_res = s2.accumulate(x_bad).and_then(|_| s2.update());
             assert!(
-                matches!(s2_res, Err(OjasError::NonFinite { op: "emeans" })),
+                matches!(s2_res, Err(OjasError::NonFinite { op: "emeans", .. })),
                 "expected NonFinite on Metal {prec:?} 2-ep session, got {s2_res:?}"
             );
             drop(s2);

@@ -571,9 +571,12 @@ pub fn attention_tiles(head_dim: u32, max_shared_bytes: u32) -> Result<Attention
     }
     let dp = attention_padded_dim(head_dim);
     let refuse = |requested: u32| OjasError::CapacityExceeded {
-        requested: u64::from(requested),
-        cap: u64::from(max_shared_bytes),
-        live: 0,
+        op: "attention_tiles".to_string(),
+        detail: "shared memory limit exceeded".to_string(),
+        requested: Some(u64::from(requested)),
+        cap: Some(u64::from(max_shared_bytes)),
+        live: None,
+        cap_kind: ojas_core::CapacityKind::DeviceFree,
     };
     const FWD: [(u32, u32); 6] = [(32, 32), (32, 16), (16, 16), (16, 8), (8, 8), (8, 4)];
     let (fwd_rows, fwd_keys) = FWD

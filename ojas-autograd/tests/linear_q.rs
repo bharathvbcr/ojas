@@ -260,6 +260,7 @@ fn a_weight_placed_elsewhere_is_a_placement_refusal_both_ways() {
             op,
             expected,
             found,
+            ..
         }) => {
             assert_eq!(op, "Tape::linear_q");
             assert_eq!((expected, found), (Some(BackendId::Wgpu), None));
@@ -282,6 +283,7 @@ fn a_weight_placed_elsewhere_is_a_placement_refusal_both_ways() {
             op,
             expected,
             found,
+            ..
         }) => {
             assert_eq!(op, "Tape::linear_q");
             assert_eq!((expected, found), (None, Some(BackendId::Wgpu)));

@@ -260,7 +260,7 @@ fn faults<R>(what: &str, want: &str, run: impl FnOnce(&WgpuBackend) -> Result<R,
     let kept = run(&g)
         .unwrap_or_else(|e| panic!("{what}: the op itself returns Ok (deferred), got {e:?}"));
     match g.sync() {
-        Err(OjasError::NonFinite { op }) => assert_eq!(op, want, "{what}"),
+        Err(OjasError::NonFinite { op, .. }) => assert_eq!(op, want, "{what}"),
         other => panic!("{what}: expected NonFinite({want}), got {other:?}"),
     }
     g.sync().expect("a fault is reported once");

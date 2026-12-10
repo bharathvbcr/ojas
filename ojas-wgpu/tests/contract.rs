@@ -115,7 +115,7 @@ fn the_trait_sync_reports_the_deferred_fault() {
         let x = up(&g, &[1.0, f32::NAN, 0.5, 2.0], &[2, 2]);
         let _s = g.silu_forward(&x).unwrap();
         match sync() {
-            Err(OjasError::NonFinite { op }) => assert!(op.contains("silu"), "{name}: {op}"),
+            Err(OjasError::NonFinite { op, .. }) => assert!(op.contains("silu"), "{name}: {op}"),
             other => panic!("{name}: the deferred NaN was dropped: {other:?}"),
         }
         sync().unwrap_or_else(|e| panic!("{name}: reported once, then clear: {e:?}"));

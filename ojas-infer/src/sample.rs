@@ -104,7 +104,10 @@ pub fn sample_token(
                     a
                 }
             })
-            .ok_or(OjasError::NonFinite { op: OP })?;
+            .ok_or(OjasError::NonFinite {
+                op: OP,
+                detail: None,
+            })?;
         return to_id(best);
     }
     draw(&ranked_candidates(logits, cfg.top_k)?, cfg, rng)
@@ -121,7 +124,10 @@ fn check_row(logits: &[f32]) -> Result<(), OjasError> {
         });
     }
     if logits.iter().any(|v| v.is_nan() || *v == f32::INFINITY) {
-        return Err(OjasError::NonFinite { op: OP });
+        return Err(OjasError::NonFinite {
+            op: OP,
+            detail: None,
+        });
     }
     Ok(())
 }
@@ -140,7 +146,10 @@ pub(crate) fn ranked_candidates(
         .filter(|&i| logits[i].is_finite())
         .collect();
     if ranked.is_empty() {
-        return Err(OjasError::NonFinite { op: OP });
+        return Err(OjasError::NonFinite {
+            op: OP,
+            detail: None,
+        });
     }
     match top_k {
         Some(k) if k < ranked.len() => {
@@ -174,11 +183,17 @@ pub(crate) fn leading_candidates(
         });
     }
     if values.iter().any(|v| v.is_nan() || *v == f32::INFINITY) {
-        return Err(OjasError::NonFinite { op: OP });
+        return Err(OjasError::NonFinite {
+            op: OP,
+            detail: None,
+        });
     }
     let finite = values.iter().take_while(|v| v.is_finite()).count();
     if finite == 0 {
-        return Err(OjasError::NonFinite { op: OP });
+        return Err(OjasError::NonFinite {
+            op: OP,
+            detail: None,
+        });
     }
     if values[finite..].iter().any(|v| v.is_finite()) {
         return Err(OjasError::Shape {
@@ -205,10 +220,16 @@ pub(crate) fn draw(
 ) -> Result<u32, OjasError> {
     cfg.validate()?;
     let Some(&(leader, _)) = candidates.first() else {
-        return Err(OjasError::NonFinite { op: OP });
+        return Err(OjasError::NonFinite {
+            op: OP,
+            detail: None,
+        });
     };
     if candidates.iter().any(|(_, v)| !v.is_finite()) {
-        return Err(OjasError::NonFinite { op: OP });
+        return Err(OjasError::NonFinite {
+            op: OP,
+            detail: None,
+        });
     }
     if cfg.temperature == 0.0 {
         return Ok(leader);
@@ -289,7 +310,7 @@ mod tests {
             let ids: Vec<u32> = (0..values.len() as u32).collect();
             matches!(
                 leading_candidates(values, &ids),
-                Err(OjasError::NonFinite { op: OP })
+                Err(OjasError::NonFinite { op: OP, .. })
             )
         };
         // Every leader masked: the row has no finite logit.
