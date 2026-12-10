@@ -144,6 +144,12 @@ inline float ojas_bf16(float v)
 /// Step-by-step bf16-accumulating GEMM: each operand element, product,
 /// running sum and optional bias addition is rounded to nearest-even bf16.
 /// `flags`: bit 0 trans_a, bit 1 trans_b, bit 2 has_bias.
+///
+/// 16x16 threadgroup-tiled: each 256-thread group stages a 16x16 tile of A and
+/// B into padded threadgroup memory (`[16][17]` to avoid 16-way bank conflicts)
+/// with coalesced loads for both normal and transposed operands, then walks `p`
+/// in strictly ascending order (`0..k`) so the result matches the scalar fold
+/// bit-for-bit.
 kernel void ojas_gemm_bf16_accum(
     device const float *a [[buffer(0)]],
     device const float *b [[buffer(1)]],
@@ -153,24 +159,63 @@ kernel void ojas_gemm_bf16_accum(
     constant uint &n [[buffer(5)]],
     constant uint &k [[buffer(6)]],
     constant uint &flags [[buffer(7)]],
-    uint2 gid [[thread_position_in_grid]])
+    uint2 tgid [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
 {
-    const uint col = gid.x;
-    const uint row = gid.y;
-    if (col >= n || row >= m) return;
+    constexpr uint TILE = 16u;
+    const uint lx = tid & 15u;
+    const uint ly = tid >> 4u;
+    const uint row0 = tgid.y * TILE;
+    const uint col0 = tgid.x * TILE;
+    const uint row = row0 + ly;
+    const uint col = col0 + lx;
     const bool trans_a = (flags & 1u) != 0u;
     const bool trans_b = (flags & 2u) != 0u;
     const bool has_bias = (flags & 4u) != 0u;
+
+    threadgroup float sa[TILE][TILE + 1u];
+    threadgroup float sb[TILE][TILE + 1u];
+
     float acc = 0.0f;
-    for (uint p = 0u; p < k; ++p) {
-        const float av = ojas_bf16(trans_a ? a[(ulong)p * m + row] : a[(ulong)row * k + p]);
-        const float bv = ojas_bf16(trans_b ? b[(ulong)col * k + p] : b[(ulong)p * n + col]);
-        acc = ojas_bf16(acc + ojas_bf16(av * bv));
+    for (uint k0 = 0u; k0 < k; k0 += TILE) {
+        if (trans_a) {
+            // A is [K, M] row-major: contiguous along M (lx).
+            const uint ak = k0 + ly;
+            const uint am = row0 + lx;
+            sa[lx][ly] = (ak < k && am < m) ? ojas_bf16(a[(ulong)ak * m + am]) : 0.0f;
+        } else {
+            // A is [M, K] row-major: contiguous along K (lx).
+            const uint ak = k0 + lx;
+            sa[ly][lx] = (row < m && ak < k) ? ojas_bf16(a[(ulong)row * k + ak]) : 0.0f;
+        }
+
+        if (trans_b) {
+            // B is [N, K] row-major: contiguous along K (lx).
+            const uint bn = col0 + ly;
+            const uint bk = k0 + lx;
+            sb[lx][ly] = (bn < n && bk < k) ? ojas_bf16(b[(ulong)bn * k + bk]) : 0.0f;
+        } else {
+            // B is [K, N] row-major: contiguous along N (lx).
+            const uint bk = k0 + ly;
+            sb[ly][lx] = (bk < k && col < n) ? ojas_bf16(b[(ulong)bk * n + col]) : 0.0f;
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint kk_end = min(TILE, k - k0);
+        for (uint kk = 0u; kk < kk_end; ++kk) {
+            acc = ojas_bf16(acc + ojas_bf16(sa[ly][kk] * sb[kk][lx]));
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    if (has_bias) {
-        acc = ojas_bf16(acc + ojas_bf16(bias[col]));
+
+    if (row < m && col < n) {
+        if (has_bias) {
+            acc = ojas_bf16(acc + ojas_bf16(bias[col]));
+        }
+        c[(ulong)row * n + col] = acc;
     }
-    c[(ulong)row * n + col] = acc;
 }
 
 // Round each f32 to bf16 and widen it back. This kernel takes no status word:

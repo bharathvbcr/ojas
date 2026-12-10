@@ -1585,6 +1585,18 @@ impl Worker {
         self.tt(&dst, &[r, c])
     }
 
+    /// `v` as a 1-D `[n]` operand for tessl's fused-bias GEMMs, copied first
+    /// when its offset is off their 16-byte alignment ([`ReadAs::Matrix`]),
+    /// into memory the backend charged as scratch.
+    fn vec_aligned(&self, v: &V, n: usize) -> Res<TT> {
+        if !copied_at(v.off, ReadAs::Matrix) {
+            return self.tt(v, &[n]);
+        }
+        let dst = self.fresh(v.n)?;
+        self.copy(v, &dst)?;
+        self.tt(&dst, &[n])
+    }
+
     fn copy(&self, src: &V, dst: &V) -> Res<()> {
         gpu_copy(&self.tt(src, &[src.n])?, &self.tt(dst, &[dst.n])?).map_err(metal_err)
     }
@@ -3062,19 +3074,26 @@ impl Worker {
         if let Some(bias) = bias {
             self.tt(bias, &[n])?;
         }
+        const BF16_ACCUM_TILE: usize = 16;
         let (m_u, n_u, k_u) = (u32_of(m)?, u32_of(n)?, u32_of(k)?);
         let mode_flags = mode | if bias.is_some() { 4 } else { 0 };
         let bias_buf = bias.unwrap_or(c);
-        self.k2("ojas_gemm_bf16_accum", n, m, |bd| {
-            bind(bd, a, 0);
-            bind(bd, b, 1);
-            bind(bd, bias_buf, 2);
-            bind(bd, c, 3);
-            set_u32(bd, m_u, 4);
-            set_u32(bd, n_u, 5);
-            set_u32(bd, k_u, 6);
-            set_u32(bd, mode_flags, 7);
-        })
+        self.ktg(
+            "ojas_gemm_bf16_accum",
+            n.div_ceil(BF16_ACCUM_TILE),
+            m.div_ceil(BF16_ACCUM_TILE),
+            BF16_ACCUM_TILE * BF16_ACCUM_TILE,
+            |bd| {
+                bind(bd, a, 0);
+                bind(bd, b, 1);
+                bind(bd, bias_buf, 2);
+                bind(bd, c, 3);
+                set_u32(bd, m_u, 4);
+                set_u32(bd, n_u, 5);
+                set_u32(bd, k_u, 6);
+                set_u32(bd, mode_flags, 7);
+            },
+        )
     }
 
     /// `C [m, n] = A [m, k] @ B [n, k]^T`.
@@ -3238,13 +3257,19 @@ impl Worker {
             let a = self.mat(&xv, rows, kin)?;
             let b = self.mat(&wv, nout, kin)?;
             let c = self.tt(&y, &[rows, nout])?;
-            let bias_t = self.tt(&bv, &[nout])?;
+            let bias_t = self.vec_aligned(&bv, nout)?;
             tessl::gemm::gemm_nt_bf16_bias(&a, &b, &c, &bias_t, false).map_err(metal_err)?;
+        } else if lane == Lane::ExactF32 && self.rt.has_tensorops() {
+            let a = self.mat(&xv, rows, kin)?;
+            let b = self.mat(&wv, nout, kin)?;
+            let c = self.tt(&y, &[rows, nout])?;
+            let bias_t = self.vec_aligned(&bv, nout)?;
+            tessl::gemm::gemm_nt_f32_bias(&a, &b, &c, &bias_t).map_err(metal_err)?;
         } else {
-            // f32: the exact-f32 GEMM, then the bias added in place by a pass
-            // that checks each sum (`ojas_bias_rows`), so no output scan and
-            // no second buffer. Bit for bit `linear_forward` followed by
-            // `broadcast_add_forward`.
+            // FixedOrder, or a device without TensorOps: the GEMM, then the
+            // bias added in place by a pass that checks each sum
+            // (`ojas_bias_rows`), so no output scan and no second buffer.
+            // Bit for bit `linear_forward` followed by `broadcast_add_forward`.
             self.gemm_nt(lane, &xv, &wv, &y, rows, kin, nout)?;
             let (r, c) = (u32_of(rows)?, u32_of(nout)?);
             self.k2("ojas_bias_rows", nout, rows, |b| {
