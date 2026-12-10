@@ -16,8 +16,43 @@ const KC: usize = 512;
 const MC_TARGET: usize = 128;
 /// Target columns of a packed B block. Rounded down to a multiple of `NR`.
 const NC_TARGET: usize = 960;
-/// Largest `MR * NR` of any kernel.
-pub(crate) const MAX_TILE: usize = 96;
+/// Largest `MR * NR` of any kernel (`Avx512F`: `8 * 32 = 256`).
+pub(crate) const MAX_TILE: usize = 256;
+
+/// Row-segment access to the output matrix `C`.
+///
+/// Using a row-segment abstraction lets concurrent scoped tiles write directly
+/// into disjoint 2D sub-rectangles of one `C` buffer without creating
+/// overlapping `&mut [f32]` slices across shared row bands.
+pub(crate) trait CMatrixMut {
+    fn fill_row_zero(&mut self, row: usize, cols: usize);
+    fn load_row(&self, row: usize, col0: usize, dst: &mut [f32]);
+    fn store_row(&mut self, row: usize, col0: usize, src: &[f32]);
+}
+
+pub(crate) struct SliceC<'a> {
+    pub(crate) data: &'a mut [f32],
+    pub(crate) c_rs: usize,
+}
+
+impl CMatrixMut for SliceC<'_> {
+    #[inline]
+    fn fill_row_zero(&mut self, row: usize, cols: usize) {
+        self.data[row * self.c_rs..row * self.c_rs + cols].fill(0.0);
+    }
+
+    #[inline]
+    fn load_row(&self, row: usize, col0: usize, dst: &mut [f32]) {
+        let base = row * self.c_rs + col0;
+        dst.copy_from_slice(&self.data[base..base + dst.len()]);
+    }
+
+    #[inline]
+    fn store_row(&mut self, row: usize, col0: usize, src: &[f32]) {
+        let base = row * self.c_rs + col0;
+        self.data[base..base + src.len()].copy_from_slice(src);
+    }
+}
 
 /// A register-blocked `MR × NR` kernel over packed panels.
 pub(crate) trait MicroKernel: Copy {
@@ -118,11 +153,19 @@ impl Blocks {
 
 /// `C = 0` over the valid region unless accumulating; used when `k == 0`.
 pub(crate) fn zero_unless_accumulate(p: &Problem, c: &mut [f32]) {
+    let mut dst = SliceC {
+        data: c,
+        c_rs: p.c_rs,
+    };
+    zero_unless_accumulate_c(p, &mut dst);
+}
+
+pub(crate) fn zero_unless_accumulate_c<C: CMatrixMut>(p: &Problem, c: &mut C) {
     if p.accumulate || p.n == 0 {
         return;
     }
     for i in 0..p.m {
-        c[i * p.c_rs..i * p.c_rs + p.n].fill(0.0);
+        c.fill_row_zero(i, p.n);
     }
 }
 
@@ -222,12 +265,27 @@ fn pack_a(
 
 /// Runs a validated problem on kernel `K`.
 pub(crate) fn gemm<K: MicroKernel>(kern: K, p: &Problem, a: &[f32], b: &[f32], c: &mut [f32]) {
+    let mut dst = SliceC {
+        data: c,
+        c_rs: p.c_rs,
+    };
+    gemm_with_c(kern, p, a, b, &mut dst);
+}
+
+/// Runs a validated problem on kernel `K` into a [`CMatrixMut`] destination.
+pub(crate) fn gemm_with_c<K: MicroKernel, C: CMatrixMut>(
+    kern: K,
+    p: &Problem,
+    a: &[f32],
+    b: &[f32],
+    c: &mut C,
+) {
     let (m, n, k) = (p.m, p.n, p.k);
     if m == 0 || n == 0 {
         return;
     }
     if k == 0 {
-        zero_unless_accumulate(p, c);
+        zero_unless_accumulate_c(p, c);
         return;
     }
     let (mr, nr) = (K::MR, K::NR);
@@ -239,7 +297,6 @@ pub(crate) fn gemm<K: MicroKernel>(kern: K, p: &Problem, a: &[f32], b: &[f32], c
         a_len,
         b_len,
     } = Blocks::new(mr, nr, m, n, k);
-    let c_rs = p.c_rs;
 
     with_scratch(|scratch| {
         if scratch.len() < a_len + b_len {
@@ -271,14 +328,12 @@ pub(crate) fn gemm<K: MicroKernel>(kern: K, p: &Problem, a: &[f32], b: &[f32], c
                             }
                             if load_c {
                                 for r in 0..h {
-                                    let src = &c[(row0 + r) * c_rs + col0..][..w];
-                                    tile[r * nr..r * nr + w].copy_from_slice(src);
+                                    c.load_row(row0 + r, col0, &mut tile[r * nr..r * nr + w]);
                                 }
                             }
                             kern.run(kc, ap, bp, tile);
                             for r in 0..h {
-                                c[(row0 + r) * c_rs + col0..][..w]
-                                    .copy_from_slice(&tile[r * nr..r * nr + w]);
+                                c.store_row(row0 + r, col0, &tile[r * nr..r * nr + w]);
                             }
                         }
                     }

@@ -187,7 +187,7 @@ fn expected_chain(macs: usize) -> Option<Chain> {
         } else {
             Chain::Plain
         })
-    } else if cfg!(target_os = "macos") {
+    } else if cfg!(any(target_os = "macos", feature = "cblas")) {
         None
     } else {
         Some(Chain::Fma)

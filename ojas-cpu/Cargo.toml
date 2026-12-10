@@ -7,6 +7,10 @@ rust-version.workspace = true
 publish.workspace = true
 description = "CPU reference backend. Lane A."
 
+[features]
+# Optional system CBLAS (`cblas_sgemm` / `cblas_ssyrk`) off macOS.
+cblas = ["ojas-simd/cblas", "ojas-core/cblas"]
+
 [dependencies]
 ojas-core = { path = "../ojas-core" }
 

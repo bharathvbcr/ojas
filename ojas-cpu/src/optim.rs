@@ -35,13 +35,14 @@
 //! Muon `momentum`) are [`OjasError::OutOfRange`], matching the Metal path.
 
 use ojas_core::{
-    require_ns5, round_f32_to_bf16, AdamWConfig, AdamWScalars, MuonNs5Config, Ns5Precision,
-    Numerics, OjasError, Tensor, MUON_NS5_A, MUON_NS5_B, MUON_NS5_C, MUON_NS_EPS,
+    bf16_to_f32, f32_to_bf16, require_ns5, round_f32_to_bf16, AdamWConfig, AdamWScalars, BackendId,
+    MuonNs5Config, Ns5Precision, Numerics, OjasError, Tensor, MUON_NS5_A, MUON_NS5_B, MUON_NS5_C,
+    MUON_NS_EPS,
 };
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
-use crate::gemm::{gemm_out, gram_out, scratch as gemm_scratch, whole_call, Mat};
+use crate::gemm::{gemm_out, gram_out, scratch as gemm_scratch, whole_call, Mat, TASK_MACS};
 use crate::linalg::transpose;
 use crate::pool::Exec;
 use crate::pool::{self, scoped};
@@ -847,6 +848,9 @@ fn newton_schulz(
 ) -> Result<Vec<f32>, OjasError> {
     const OP: &str = "muon_ns5_step";
     let bf16 = precision == Ns5Precision::Bf16;
+    if bf16 && exec.numerics == Numerics::Fast && ojas_simd::bf16_native_available() {
+        return newton_schulz_bf16_native(exec, update, rows, cols);
+    }
     if bf16 {
         round_bf16_in_place(exec, &mut update)?;
     }
@@ -984,6 +988,186 @@ fn newton_schulz(
     Ok(x)
 }
 
+/// Native BF16 Newton-Schulz path for `Numerics::Fast` + `Ns5Precision::Bf16`
+/// on CPUs with hardware BF16 matrix instructions (`bfmmla` or `avx512bf16`).
+///
+/// Keeps the iterate and intermediate `A` / `B` matrices in `u16` bfloat16
+/// storage across the 5 iterations and dispatches `X @ Xᵀ`, `A @ A`, and
+/// `B @ X` directly to `ojas_simd` BF16 GEMM/Gram kernels with F32
+/// accumulation on persistent `Pool` workers.
+fn newton_schulz_bf16_native(
+    exec: Exec<'_>,
+    update: Vec<f32>,
+    rows: usize,
+    cols: usize,
+) -> Result<Vec<f32>, OjasError> {
+    const OP: &str = "muon_ns5_step";
+    let transposed = rows > cols;
+    let (r, c) = if transposed {
+        (cols, rows)
+    } else {
+        (rows, cols)
+    };
+    let len = product(OP, &[r, c])?;
+    let mut x_bf16 = vec![0u16; len];
+    if transposed {
+        for j in 0..cols {
+            for i in 0..rows {
+                x_bf16[j * rows + i] = f32_to_bf16(update[i * cols + j]);
+            }
+        }
+    } else {
+        for (dst, &v) in x_bf16.iter_mut().zip(&update) {
+            *dst = f32_to_bf16(v);
+        }
+    }
+    drop(update);
+
+    let mut sum_sq = 0.0f64;
+    for &bits in &x_bf16 {
+        let v = f64::from(bf16_to_f32(bits));
+        sum_sq += v * v;
+    }
+    let norm = sum_sq.sqrt() as f32;
+    let denom = round_f32_to_bf16(round_f32_to_bf16(norm) + (MUON_NS_EPS as f32));
+    if !(denom.is_finite() && denom != 0.0) {
+        return Err(nonfinite(OP));
+    }
+    for bits in &mut x_bf16 {
+        *bits = f32_to_bf16(bf16_to_f32(*bits) / denom);
+    }
+
+    let a_coef = MUON_NS5_A as f32;
+    let b_coef = MUON_NS5_B as f32;
+    let c_coef = MUON_NS5_C as f32;
+    let sq = product(OP, &[r, r])?;
+    let mut am_f32 = vec![0.0f32; sq];
+    let mut am_bf16 = vec![0u16; sq];
+    let mut a2_f32 = vec![0.0f32; sq];
+    let mut b_bf16 = vec![0u16; sq];
+    let mut bx_f32 = vec![0.0f32; len];
+
+    for _ in 0..5 {
+        bf16_gram_into(OP, exec, &x_bf16, r, c, &mut am_f32)?;
+        for (dst, &v) in am_bf16.iter_mut().zip(&am_f32) {
+            *dst = f32_to_bf16(v);
+        }
+        bf16_gemm_into(OP, exec, &am_bf16, r, r, &am_bf16, r, &mut a2_f32)?;
+        for ((dst, &am_bits), &a2v) in b_bf16.iter_mut().zip(&am_bf16).zip(&a2_f32) {
+            let amv = bf16_to_f32(am_bits);
+            let r_fn = round_f32_to_bf16;
+            *dst = f32_to_bf16(r_fn(b_coef * amv) + r_fn(c_coef * r_fn(a2v)));
+        }
+        bf16_gemm_into(OP, exec, &b_bf16, r, r, &x_bf16, c, &mut bx_f32)?;
+        for (x_bits, &bxv) in x_bf16.iter_mut().zip(&bx_f32) {
+            let xv = bf16_to_f32(*x_bits);
+            let r_fn = round_f32_to_bf16;
+            let next = r_fn(r_fn(a_coef * xv) + r_fn(bxv));
+            if !next.is_finite() {
+                return Err(nonfinite(OP));
+            }
+            *x_bits = f32_to_bf16(next);
+        }
+    }
+    drop((am_f32, am_bf16, a2_f32, b_bf16, bx_f32));
+
+    let mut out = vec![0.0f32; len];
+    if transposed {
+        for j in 0..r {
+            for i in 0..c {
+                out[i * r + j] = bf16_to_f32(x_bf16[j * c + i]);
+            }
+        }
+    } else {
+        for (dst, &bits) in out.iter_mut().zip(&x_bf16) {
+            *dst = bf16_to_f32(bits);
+        }
+    }
+    Ok(out)
+}
+
+fn bf16_simd_err(op: &'static str, err: ojas_simd::SimdError) -> OjasError {
+    OjasError::Backend {
+        id: BackendId::Cpu,
+        detail: format!("{op}: ojas-simd bf16 refused a validated view: {err}"),
+    }
+}
+
+/// Dispatches `C[m×n] = A[m×k] · B[k×n]` (row-major `u16` BF16 inputs, F32
+/// output) using persistent `Pool` workers when large enough.
+#[allow(clippy::too_many_arguments)]
+fn bf16_gemm_into(
+    op: &'static str,
+    exec: Exec<'_>,
+    a: &[u16],
+    m: usize,
+    k: usize,
+    b: &[u16],
+    n: usize,
+    c: &mut [f32],
+) -> Result<(), OjasError> {
+    let cancel = exec.pool.cancel_hook();
+    let threads = exec.pool.threads();
+    let macs = m.saturating_mul(n).saturating_mul(k);
+    if threads <= 1 || macs < 2 * TASK_MACS || m == 0 || n == 0 {
+        cancel()?;
+        return ojas_simd::bf16_gemm_tile(m, n, k, a, k, 1, b, n, 1, c, n, false)
+            .map_err(|err| bf16_simd_err(op, err));
+    }
+    let tm = (m.div_ceil(threads * 2)).max(16);
+    let tn = (n.div_ceil(2)).max(32);
+    ojas_simd::with_bf16_gemm_tiles(m, n, k, a, k, 1, b, n, 1, c, n, false, tm, tn, |runner| {
+        let parts = exec.pool.run(runner.tile_count(), {
+            let cancel = Arc::clone(&cancel);
+            move |t| -> Result<(), OjasError> {
+                cancel()?;
+                runner.run_tile(t);
+                Ok(())
+            }
+        })?;
+        for part in parts {
+            part?;
+        }
+        Ok(())
+    })
+    .map_err(|err| bf16_simd_err(op, err))?
+}
+
+/// Dispatches `C[r×r] = A[r×c] · Aᵀ` (row-major `u16` BF16 input, F32 output).
+fn bf16_gram_into(
+    op: &'static str,
+    exec: Exec<'_>,
+    a: &[u16],
+    r: usize,
+    c: usize,
+    out: &mut [f32],
+) -> Result<(), OjasError> {
+    let cancel = exec.pool.cancel_hook();
+    let threads = exec.pool.threads();
+    let macs = r.saturating_mul(r).saturating_mul(c);
+    if threads <= 1 || macs < 2 * TASK_MACS || r == 0 {
+        cancel()?;
+        return ojas_simd::bf16_gram(r, c, a, c, 1, out, r).map_err(|err| bf16_simd_err(op, err));
+    }
+    let tm = (r.div_ceil(threads * 2)).max(16);
+    let tn = (r.div_ceil(2)).max(32);
+    ojas_simd::with_bf16_gemm_tiles(r, r, c, a, c, 1, a, 1, c, out, r, false, tm, tn, |runner| {
+        let parts = exec.pool.run(runner.tile_count(), {
+            let cancel = Arc::clone(&cancel);
+            move |t| -> Result<(), OjasError> {
+                cancel()?;
+                runner.run_tile(t);
+                Ok(())
+            }
+        })?;
+        for part in parts {
+            part?;
+        }
+        Ok(())
+    })
+    .map_err(|err| bf16_simd_err(op, err))?
+}
+
 /// Most f32 values [`muon_ns5`] holds at once besides its three inputs
 /// (param, grad, momentum), for a `rows x cols` matrix under `exec`.
 ///
@@ -1020,14 +1204,29 @@ pub(crate) fn muon_scratch(
             .ok_or_else(|| scratch_overflow(op))
     };
     let (l3, l4) = (times(l, 3)?, times(l, 4)?);
-    let phases = [
+    let mut peak = [
         l3,
         sum(&[l3, times(sq, 2)?, gemm_scratch(op, exec, r, c, r)?])?,
         sum(&[l3, times(sq, 2)?, gemm_scratch(op, exec, r, r, r)?])?,
         sum(&[l3, times(sq, 2)?, gemm_scratch(op, exec, r, r, c)?])?,
         l4,
-    ];
-    Ok(phases.into_iter().max().unwrap_or(0))
+    ]
+    .into_iter()
+    .max()
+    .unwrap_or(0);
+    if exec.numerics == Numerics::Fast && ojas_simd::bf16_native_available() {
+        // Native BF16 path holds `buf` (L f32), `x_bf16` (L u16 -> ceil(L/2) f32),
+        // `am_f32` + `a2_f32` (2*R f32), `am_bf16` + `b_bf16` (2*R u16 -> R f32),
+        // `bx_f32` (L f32), plus per-thread BF16 packing buffers.
+        let threads = exec.pool.threads().max(1);
+        let bf16_bufs = sum(&[l, l.div_ceil(2), times(sq, 3)?, l])?;
+        for (m, k, n) in [(r, c, r), (r, r, r), (r, r, c)] {
+            let pack_u16 = ojas_simd::bf16_gemm_tile_scratch(m, n, k);
+            let pack_f32 = times(threads, pack_u16.div_ceil(2))?;
+            peak = peak.max(sum(&[bf16_bufs, pack_f32])?);
+        }
+    }
+    Ok(peak)
 }
 
 fn scratch_overflow(op: &'static str) -> OjasError {
@@ -1039,20 +1238,59 @@ fn scratch_overflow(op: &'static str) -> OjasError {
 
 #[cfg(test)]
 mod tests {
-    // The only test here is macOS-only (it counts Accelerate calls), so the
-    // imports are too; elsewhere they would trip `unused_imports`.
-    #[cfg(target_os = "macos")]
     use std::sync::Arc;
 
-    #[cfg(target_os = "macos")]
     use ojas_core::{Ns5Precision, Numerics};
 
-    #[cfg(target_os = "macos")]
-    use super::newton_schulz;
+    use super::{newton_schulz, newton_schulz_bf16_native};
     #[cfg(target_os = "macos")]
     use crate::gemm::whole_calls;
-    #[cfg(target_os = "macos")]
     use crate::pool::{Exec, Pool};
+
+    /// Native BF16 Newton-Schulz matches the F32-with-BF16-rounding path
+    /// well inside `TRACE_BF16_PARAM_NORMWISE_REL_TOL` (5e-2) across square,
+    /// wide, and tall shapes at 1 and 4 threads.
+    #[test]
+    fn native_bf16_newton_schulz_matches_bf16_reference_within_parity_gate() {
+        let mut state = 19u64;
+        let mut next = || -> f32 {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((state >> 40) as f32 / (1u64 << 24) as f32) - 0.5
+        };
+        for &(rows, cols) in &[(32, 32), (32, 64), (64, 32)] {
+            let update: Vec<f32> = (0..rows * cols).map(|_| next()).collect();
+            for threads in [1usize, 4] {
+                let pool = Arc::new(Pool::new(threads).unwrap());
+                let exact = Exec {
+                    pool: &pool,
+                    numerics: Numerics::Exact,
+                };
+                let fast = Exec {
+                    pool: &pool,
+                    numerics: Numerics::Fast,
+                };
+                let reference =
+                    newton_schulz(exact, update.clone(), rows, cols, Ns5Precision::Bf16).unwrap();
+                let got = newton_schulz_bf16_native(fast, update.clone(), rows, cols).unwrap();
+                assert_eq!(got.len(), reference.len());
+                let mut diff_sq = 0.0f64;
+                let mut ref_sq = 0.0f64;
+                for (&g, &r) in got.iter().zip(&reference) {
+                    assert!(g.is_finite());
+                    let d = f64::from(g) - f64::from(r);
+                    diff_sq += d * d;
+                    ref_sq += f64::from(r) * f64::from(r);
+                }
+                let rel = diff_sq.sqrt() / ref_sq.sqrt().max(1e-12);
+                assert!(
+                    rel <= 5e-2,
+                    "shape {rows}x{cols} threads={threads}: normwise rel diff {rel} > 5e-2"
+                );
+            }
+        }
+    }
 
     /// A square 768 Fast Newton-Schulz run on one thread (every band inline,
     /// so this thread sees every whole call) makes 13 Accelerate calls a

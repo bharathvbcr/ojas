@@ -14,9 +14,10 @@
 //! those blocks is not done here. The test `arch_msrv_comment_matches_rust_version`
 //! pins the version named above to `rust-version`.
 
-use crate::gemm::MicroKernel;
+use crate::bf16::Bf16MicroKernel;
+use crate::gemm::{CMatrixMut, MicroKernel};
 use crate::layout::Problem;
-use crate::{Backend, SimdError};
+use crate::{Backend, Bf16Backend, SimdError};
 
 /// Asserts that `kc` packed steps of an `mr × nr` tile fit in the slices.
 #[cfg_attr(
@@ -232,6 +233,395 @@ pub(crate) fn run_avx2_fma(
     })
 }
 
+// -------------------------------------------------------------- AVX-512F ----
+
+pub(crate) fn avx512f_available() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::is_x86_feature_detected!("avx512f")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+mod avx512f {
+    use super::{assert_panels, MicroKernel};
+    use core::arch::x86_64::{
+        __m512, _mm512_fmadd_ps, _mm512_loadu_ps, _mm512_set1_ps, _mm512_storeu_ps,
+    };
+
+    /// 8×32 tile: 16 ZMM accumulator registers, 2 for B, 1 broadcast of A.
+    ///
+    /// Only [`Avx512F::detect`] constructs one, so holding a value proves the
+    /// CPU supports AVX-512F.
+    #[derive(Clone, Copy)]
+    pub(crate) struct Avx512F {
+        _detected: (),
+    }
+
+    impl Avx512F {
+        pub(crate) fn detect() -> Option<Avx512F> {
+            super::avx512f_available().then_some(Avx512F { _detected: () })
+        }
+    }
+
+    impl MicroKernel for Avx512F {
+        const MR: usize = crate::Backend::Avx512F.tile().0;
+        const NR: usize = crate::Backend::Avx512F.tile().1;
+
+        fn run(self, kc: usize, a: &[f32], b: &[f32], acc: &mut [f32]) {
+            assert_panels(kc, 8, 32, a, b, acc);
+            // SAFETY: `self` exists only if `detect` saw AVX-512F at runtime.
+            // `assert_panels` checked `a.len() >= kc*8`, `b.len() >= kc*32`
+            // and `acc.len() == 256`.
+            unsafe { kernel_8x32(kc, a.as_ptr(), b.as_ptr(), acc.as_mut_ptr()) }
+        }
+    }
+
+    /// # Safety
+    ///
+    /// AVX-512F must be available. `a` must be readable for `kc*8` floats,
+    /// `b` for `kc*32`, and `c` readable and writable for 256.
+    #[target_feature(enable = "avx512f")]
+    #[allow(unused_unsafe)]
+    unsafe fn kernel_8x32(kc: usize, a: *const f32, b: *const f32, c: *mut f32) {
+        let mut acc: [[__m512; 2]; 8];
+        // SAFETY: `c` is valid for 256 floats; row `r` reads `c[r*32 .. r*32+32]`.
+        unsafe {
+            acc = core::array::from_fn(|r| {
+                core::array::from_fn(|q| _mm512_loadu_ps(c.add(r * 32 + q * 16)))
+            });
+        }
+        for p in 0..kc {
+            // SAFETY: `p < kc`, so `b[p*32 .. p*32+32]` and `a[p*8 .. p*8+8]`
+            // are in bounds.
+            unsafe {
+                let b0 = _mm512_loadu_ps(b.add(p * 32));
+                let b1 = _mm512_loadu_ps(b.add(p * 32 + 16));
+                for (r, row) in acc.iter_mut().enumerate() {
+                    let av = _mm512_set1_ps(*a.add(p * 8 + r));
+                    row[0] = _mm512_fmadd_ps(av, b0, row[0]);
+                    row[1] = _mm512_fmadd_ps(av, b1, row[1]);
+                }
+            }
+        }
+        // SAFETY: `c` is writable for 256 floats.
+        unsafe {
+            for (r, row) in acc.iter().enumerate() {
+                for (q, v) in row.iter().enumerate() {
+                    _mm512_storeu_ps(c.add(r * 32 + q * 16), *v);
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn run_avx512f(
+    p: &Problem,
+    a: &[f32],
+    b: &[f32],
+    c: &mut [f32],
+) -> Result<(), SimdError> {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(kern) = avx512f::Avx512F::detect() {
+        crate::gemm::gemm(kern, p, a, b, c);
+        return Ok(());
+    }
+    let _ = (p, a, b, c);
+    Err(SimdError::BackendUnavailable {
+        backend: Backend::Avx512F,
+    })
+}
+
+/// Dispatch an F32 GEMM onto the detected backend writing into a [`CMatrixMut`].
+pub(crate) fn run_f32_detected_with_c<C: CMatrixMut>(p: &Problem, a: &[f32], b: &[f32], c: &mut C) {
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        crate::gemm::gemm_with_c(neon::Neon, p, a, b, c);
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if let Some(kern) = avx512f::Avx512F::detect() {
+            crate::gemm::gemm_with_c(kern, p, a, b, c);
+            return;
+        }
+        if let Some(kern) = avx2::Avx2Fma::detect() {
+            crate::gemm::gemm_with_c(kern, p, a, b, c);
+            return;
+        }
+    }
+    #[allow(unreachable_code)]
+    crate::gemm::gemm_with_c(crate::gemm::Portable, p, a, b, c);
+}
+
+// -------------------------------------------------------------- BF16 SIMD ----
+
+pub(crate) fn avx512bf16_available() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::is_x86_feature_detected!("avx512f") && std::is_x86_feature_detected!("avx512bf16")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+pub(crate) fn bfmmla_available() -> bool {
+    #[cfg(target_arch = "aarch64")]
+    {
+        std::arch::is_aarch64_feature_detected!("bf16")
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        false
+    }
+}
+
+#[cfg_attr(
+    not(any(target_arch = "x86_64", target_arch = "aarch64")),
+    allow(dead_code)
+)]
+fn assert_bf16_panels(
+    k_blocks: usize,
+    mr: usize,
+    nr: usize,
+    k_step: usize,
+    a: &[u16],
+    b: &[u16],
+    acc: &[f32],
+) {
+    let a_need = k_blocks
+        .checked_mul(mr)
+        .and_then(|v| v.checked_mul(k_step))
+        .expect("k_blocks*MR*K_STEP overflows");
+    let b_need = k_blocks
+        .checked_mul(nr)
+        .and_then(|v| v.checked_mul(k_step))
+        .expect("k_blocks*NR*K_STEP overflows");
+    assert!(a.len() >= a_need, "packed BF16 A panel too short");
+    assert!(b.len() >= b_need, "packed BF16 B panel too short");
+    assert_eq!(acc.len(), mr * nr, "BF16 accumulator tile has wrong size");
+}
+
+#[cfg(target_arch = "x86_64")]
+mod avx512bf16 {
+    use super::{assert_bf16_panels, Bf16MicroKernel};
+    use core::arch::x86_64::{
+        __m512, __m512bh, _mm512_dpbf16_ps, _mm512_loadu_ps, _mm512_loadu_si512, _mm512_set1_epi32,
+        _mm512_storeu_ps,
+    };
+
+    /// 8×32 BF16 micro-kernel (`K_STEP = 2`) backed by `_mm512_dpbf16_ps`.
+    #[derive(Clone, Copy)]
+    pub(crate) struct Avx512Bf16 {
+        _detected: (),
+    }
+
+    impl Avx512Bf16 {
+        pub(crate) fn detect() -> Option<Avx512Bf16> {
+            super::avx512bf16_available().then_some(Avx512Bf16 { _detected: () })
+        }
+    }
+
+    impl Bf16MicroKernel for Avx512Bf16 {
+        const MR: usize = crate::Bf16Backend::Avx512Bf16.tile().0;
+        const NR: usize = crate::Bf16Backend::Avx512Bf16.tile().1;
+        const K_STEP: usize = crate::Bf16Backend::Avx512Bf16.tile().2;
+
+        fn run(self, k_blocks: usize, a: &[u16], b: &[u16], acc: &mut [f32]) {
+            assert_bf16_panels(k_blocks, 8, 32, 2, a, b, acc);
+            // SAFETY: `self` exists only if `detect` saw AVX-512F and
+            // AVX-512BF16 at runtime. `assert_bf16_panels` checked the panel
+            // and accumulator lengths.
+            unsafe { kernel_8x32_bf16(k_blocks, a.as_ptr(), b.as_ptr(), acc.as_mut_ptr()) }
+        }
+    }
+
+    /// # Safety
+    ///
+    /// AVX-512F and AVX-512BF16 must be available. `a` must be readable for
+    /// `k_blocks * 16` u16s, `b` for `k_blocks * 64` u16s, and `c` readable
+    /// and writable for 256 f32s.
+    #[target_feature(enable = "avx512f,avx512bf16")]
+    #[allow(unused_unsafe)]
+    unsafe fn kernel_8x32_bf16(k_blocks: usize, a: *const u16, b: *const u16, c: *mut f32) {
+        let mut acc: [[__m512; 2]; 8];
+        // SAFETY: `c` is valid for 256 f32s.
+        unsafe {
+            acc = core::array::from_fn(|r| {
+                core::array::from_fn(|q| _mm512_loadu_ps(c.add(r * 32 + q * 16)))
+            });
+        }
+        for kb in 0..k_blocks {
+            // SAFETY: `kb < k_blocks`, so `a[kb*16 .. kb*16+16]` and
+            // `b[kb*64 .. kb*64+64]` are in bounds.
+            unsafe {
+                let b0: __m512bh = core::mem::transmute(_mm512_loadu_si512(b.add(kb * 64).cast()));
+                let b1: __m512bh =
+                    core::mem::transmute(_mm512_loadu_si512(b.add(kb * 64 + 32).cast()));
+                for (r, row) in acc.iter_mut().enumerate() {
+                    let pair = core::ptr::read_unaligned(a.add(kb * 16 + r * 2).cast::<i32>());
+                    let av: __m512bh = core::mem::transmute(_mm512_set1_epi32(pair));
+                    row[0] = _mm512_dpbf16_ps(row[0], av, b0);
+                    row[1] = _mm512_dpbf16_ps(row[1], av, b1);
+                }
+            }
+        }
+        // SAFETY: `c` is writable for 256 f32s.
+        unsafe {
+            for (r, row) in acc.iter().enumerate() {
+                for (q, v) in row.iter().enumerate() {
+                    _mm512_storeu_ps(c.add(r * 32 + q * 16), *v);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+mod bfmmla {
+    use super::{assert_bf16_panels, Bf16MicroKernel};
+    use core::arch::aarch64::{
+        float32x4_t, uint16x8_t, vcombine_f32, vget_high_f32, vget_low_f32, vld1_f32, vld1q_u16,
+        vst1_f32,
+    };
+
+    /// 8×8 BF16 micro-kernel (`K_STEP = 4`) backed by aarch64 `bfmmla`.
+    #[derive(Clone, Copy)]
+    pub(crate) struct Bfmmla {
+        _detected: (),
+    }
+
+    impl Bfmmla {
+        pub(crate) fn detect() -> Option<Bfmmla> {
+            super::bfmmla_available().then_some(Bfmmla { _detected: () })
+        }
+    }
+
+    impl Bf16MicroKernel for Bfmmla {
+        const MR: usize = crate::Bf16Backend::Bfmmla.tile().0;
+        const NR: usize = crate::Bf16Backend::Bfmmla.tile().1;
+        const K_STEP: usize = crate::Bf16Backend::Bfmmla.tile().2;
+
+        fn run(self, k_blocks: usize, a: &[u16], b: &[u16], acc: &mut [f32]) {
+            assert_bf16_panels(k_blocks, 8, 8, 4, a, b, acc);
+            // SAFETY: `self` exists only if `detect` saw aarch64 `bf16` at
+            // runtime. `assert_bf16_panels` checked the panel and accumulator
+            // lengths.
+            unsafe { kernel_8x8_bfmmla(k_blocks, a.as_ptr(), b.as_ptr(), acc.as_mut_ptr()) }
+        }
+    }
+
+    /// # Safety
+    ///
+    /// aarch64 `bf16` (`BFMMLA`) must be available. `a` and `b` must be
+    /// readable for `k_blocks * 32` u16s, and `c` readable and writable for
+    /// 64 f32s.
+    #[target_feature(enable = "bf16")]
+    #[allow(unused_unsafe)]
+    unsafe fn kernel_8x8_bfmmla(k_blocks: usize, a: *const u16, b: *const u16, c: *mut f32) {
+        // 4×4 grid of 2×2 F32 accumulators (each `float32x4_t` holds
+        // `[c(2r,2c), c(2r,2c+1), c(2r+1,2c), c(2r+1,2c+1)]`).
+        let mut acc: [[float32x4_t; 4]; 4];
+        // SAFETY: `c` is valid for 64 f32s.
+        unsafe {
+            acc = core::array::from_fn(|rb| {
+                core::array::from_fn(|cb| {
+                    let lo = vld1_f32(c.add((rb * 2) * 8 + cb * 2));
+                    let hi = vld1_f32(c.add((rb * 2 + 1) * 8 + cb * 2));
+                    vcombine_f32(lo, hi)
+                })
+            });
+        }
+        for kb in 0..k_blocks {
+            // SAFETY: `kb < k_blocks`, so 32 u16s of `a` and `b` are in bounds.
+            unsafe {
+                let a_vecs: [uint16x8_t; 4] =
+                    core::array::from_fn(|rb| vld1q_u16(a.add(kb * 32 + rb * 8)));
+                let b_vecs: [uint16x8_t; 4] =
+                    core::array::from_fn(|cb| vld1q_u16(b.add(kb * 32 + cb * 8)));
+                for rb in 0..4 {
+                    for cb in 0..4 {
+                        core::arch::asm!(
+                            "bfmmla {acc:v}.4s, {av:v}.8h, {bv:v}.8h",
+                            acc = inout(vreg) acc[rb][cb],
+                            av = in(vreg) a_vecs[rb],
+                            bv = in(vreg) b_vecs[cb],
+                            options(pure, nomem, nostack),
+                        );
+                    }
+                }
+            }
+        }
+        // SAFETY: `c` is writable for 64 f32s.
+        unsafe {
+            for (rb, row) in acc.iter().enumerate() {
+                for (cb, &v) in row.iter().enumerate() {
+                    vst1_f32(c.add((rb * 2) * 8 + cb * 2), vget_low_f32(v));
+                    vst1_f32(c.add((rb * 2 + 1) * 8 + cb * 2), vget_high_f32(v));
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn run_bf16_gemm(
+    backend: Bf16Backend,
+    p: &Problem,
+    a: &[u16],
+    b: &[u16],
+    c: &mut [f32],
+) -> Result<(), SimdError> {
+    match backend {
+        Bf16Backend::Portable => {
+            crate::bf16::bf16_gemm(crate::bf16::Bf16Portable, p, a, b, c);
+            Ok(())
+        }
+        Bf16Backend::Avx512Bf16 => {
+            #[cfg(target_arch = "x86_64")]
+            if let Some(kern) = avx512bf16::Avx512Bf16::detect() {
+                crate::bf16::bf16_gemm(kern, p, a, b, c);
+                return Ok(());
+            }
+            let _ = (p, a, b, c);
+            Err(SimdError::Bf16BackendUnavailable { backend })
+        }
+        Bf16Backend::Bfmmla => {
+            #[cfg(target_arch = "aarch64")]
+            if let Some(kern) = bfmmla::Bfmmla::detect() {
+                crate::bf16::bf16_gemm(kern, p, a, b, c);
+                return Ok(());
+            }
+            let _ = (p, a, b, c);
+            Err(SimdError::Bf16BackendUnavailable { backend })
+        }
+    }
+}
+
+pub(crate) fn run_bf16_detected_with_c<C: CMatrixMut>(
+    p: &Problem,
+    a: &[u16],
+    b: &[u16],
+    c: &mut C,
+) {
+    #[cfg(target_arch = "aarch64")]
+    if let Some(kern) = bfmmla::Bfmmla::detect() {
+        crate::bf16::bf16_gemm_with_c(kern, p, a, b, c);
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if let Some(kern) = avx512bf16::Avx512Bf16::detect() {
+        crate::bf16::bf16_gemm_with_c(kern, p, a, b, c);
+        return;
+    }
+    crate::bf16::bf16_gemm_with_c(crate::bf16::Bf16Portable, p, a, b, c);
+}
+
 // ----------------------------------------------------------- Accelerate ----
 
 #[cfg(all(feature = "accelerate", target_os = "macos"))]
@@ -336,7 +726,7 @@ mod accelerate {
 
 /// Elements a row-major BLAS operand of `rows × cols` with leading dimension
 /// `ld` spans: `(rows-1)*ld + cols`.
-#[cfg(all(feature = "accelerate", target_os = "macos"))]
+#[cfg(any(all(feature = "accelerate", target_os = "macos"), feature = "cblas"))]
 fn blas_span(rows: i32, cols: i32, ld: i32) -> usize {
     let (rows, cols, ld) = (rows as usize, cols as usize, ld as usize);
     assert!(ld >= cols.max(1), "leading dimension below column count");
@@ -452,6 +842,545 @@ pub(crate) fn accelerate_ssyrk_upper(call: &crate::layout::BlasCall, a: &[f32], 
             call.ldc,
         );
     }
+}
+
+// ----------------------------------------------------------------- CBLAS ----
+
+#[cfg(feature = "cblas")]
+mod cblas_ffi {
+    use core::ffi::c_int;
+
+    pub(super) const CBLAS_ROW_MAJOR: c_int = 101;
+    pub(super) const CBLAS_NO_TRANS: c_int = 111;
+    pub(super) const CBLAS_TRANS: c_int = 112;
+    pub(super) const CBLAS_UPPER: c_int = 121;
+
+    // Standard CBLAS ABI (OpenBLAS, BLIS, MKL, Netlib cblas.h).
+    extern "C" {
+        pub(super) fn cblas_sgemm(
+            order: c_int,
+            trans_a: c_int,
+            trans_b: c_int,
+            m: c_int,
+            n: c_int,
+            k: c_int,
+            alpha: f32,
+            a: *const f32,
+            lda: c_int,
+            b: *const f32,
+            ldb: c_int,
+            beta: f32,
+            c: *mut f32,
+            ldc: c_int,
+        );
+
+        pub(super) fn cblas_ssyrk(
+            order: c_int,
+            uplo: c_int,
+            trans: c_int,
+            n: c_int,
+            k: c_int,
+            alpha: f32,
+            a: *const f32,
+            lda: c_int,
+            beta: f32,
+            c: *mut f32,
+            ldc: c_int,
+        );
+    }
+}
+
+#[cfg(feature = "cblas")]
+pub(crate) fn cblas_sgemm_call(
+    call: &crate::layout::BlasCall,
+    a: &[f32],
+    b: &[f32],
+    c: &mut [f32],
+) {
+    use cblas_ffi::*;
+    assert!(call.m > 0 && call.n > 0 && call.k > 0, "empty BLAS call");
+    let (a_rows, a_cols) = if call.a.trans {
+        (call.k, call.m)
+    } else {
+        (call.m, call.k)
+    };
+    let (b_rows, b_cols) = if call.b.trans {
+        (call.n, call.k)
+    } else {
+        (call.k, call.n)
+    };
+    assert!(
+        a.len() >= blas_span(a_rows, a_cols, call.a.ld),
+        "A shorter than BLAS span"
+    );
+    assert!(
+        b.len() >= blas_span(b_rows, b_cols, call.b.ld),
+        "B shorter than BLAS span"
+    );
+    assert!(
+        c.len() >= blas_span(call.m, call.n, call.ldc),
+        "C shorter than BLAS span"
+    );
+    let trans = |t: bool| if t { CBLAS_TRANS } else { CBLAS_NO_TRANS };
+    // SAFETY: the asserts above verify every element `cblas_sgemm` may address
+    // lies inside `a`, `b` and `c`. All dimensions are positive and each `ld`
+    // is at least its row length. `c` is an exclusive borrow so it cannot
+    // alias `a` or `b`. CBLAS retains no pointers after returning.
+    unsafe {
+        cblas_sgemm(
+            CBLAS_ROW_MAJOR,
+            trans(call.a.trans),
+            trans(call.b.trans),
+            call.m,
+            call.n,
+            call.k,
+            1.0,
+            a.as_ptr(),
+            call.a.ld,
+            b.as_ptr(),
+            call.b.ld,
+            call.beta,
+            c.as_mut_ptr(),
+            call.ldc,
+        );
+    }
+}
+
+#[cfg(feature = "cblas")]
+pub(crate) fn cblas_ssyrk_upper_call(call: &crate::layout::BlasCall, a: &[f32], c: &mut [f32]) {
+    use cblas_ffi::*;
+    assert!(call.m == call.n, "ssyrk output is square");
+    assert!(call.n > 0 && call.k > 0, "empty BLAS call");
+    assert!(call.beta == 0.0, "ssyrk here never accumulates");
+    let (a_rows, a_cols) = if call.a.trans {
+        (call.k, call.n)
+    } else {
+        (call.n, call.k)
+    };
+    assert!(
+        a.len() >= blas_span(a_rows, a_cols, call.a.ld),
+        "A shorter than BLAS span"
+    );
+    assert!(
+        c.len() >= blas_span(call.n, call.n, call.ldc),
+        "C shorter than BLAS span"
+    );
+    let trans = if call.a.trans {
+        CBLAS_TRANS
+    } else {
+        CBLAS_NO_TRANS
+    };
+    // SAFETY: the asserts above verify every element `cblas_ssyrk` may address
+    // lies inside `a` and `c`. All dimensions are positive and each `ld` is at
+    // least its row length. `c` is an exclusive borrow so it cannot alias `a`.
+    unsafe {
+        cblas_ssyrk(
+            CBLAS_ROW_MAJOR,
+            CBLAS_UPPER,
+            trans,
+            call.n,
+            call.k,
+            1.0,
+            a.as_ptr(),
+            call.a.ld,
+            0.0,
+            c.as_mut_ptr(),
+            call.ldc,
+        );
+    }
+}
+
+// ------------------------------------------------------ Scoped GEMM tiles ----
+
+struct TileScopeCount {
+    closed: bool,
+    active: usize,
+}
+
+/// Synchronization gate for a scoped tile batch.
+///
+/// Mirrors [`BandCell`]: a worker enters only while `!closed`, incrementing
+/// `active`; [`TileScopeGuard::drop`] sets `closed = true` and blocks until
+/// `active == 0` so no worker can dereference borrowed buffers after the
+/// scope returns or unwinds.
+struct TileScopeState {
+    count: std::sync::Mutex<TileScopeCount>,
+    done: std::sync::Condvar,
+    claimed: Vec<std::sync::atomic::AtomicBool>,
+}
+
+impl TileScopeState {
+    fn new(tile_count: usize) -> Self {
+        Self {
+            count: std::sync::Mutex::new(TileScopeCount {
+                closed: false,
+                active: 0,
+            }),
+            done: std::sync::Condvar::new(),
+            claimed: (0..tile_count)
+                .map(|_| std::sync::atomic::AtomicBool::new(false))
+                .collect(),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, TileScopeCount> {
+        self.count
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Runs `f` if the scope is still open and `tile` has not been claimed yet.
+    /// Returns `true` if `f` ran, `false` if the scope was closed or `tile`
+    /// was out of range / already claimed.
+    fn run_tile(&self, tile: usize, f: impl FnOnce()) -> bool {
+        if tile >= self.claimed.len() {
+            return false;
+        }
+        {
+            let mut st = self.lock();
+            if st.closed {
+                return false;
+            }
+            st.active += 1;
+        }
+        struct ActiveGuard<'a>(&'a TileScopeState);
+        impl Drop for ActiveGuard<'_> {
+            fn drop(&mut self) {
+                let mut st = self.0.lock();
+                st.active -= 1;
+                if st.active == 0 && st.closed {
+                    self.0.done.notify_all();
+                }
+            }
+        }
+        let _guard = ActiveGuard(self);
+        if self.claimed[tile].swap(true, std::sync::atomic::Ordering::AcqRel) {
+            return false;
+        }
+        f();
+        true
+    }
+
+    /// Closes the scope and waits for every active worker to exit.
+    fn close(&self) {
+        let mut st = self.lock();
+        st.closed = true;
+        while st.active > 0 {
+            st = self
+                .done
+                .wait(st)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+}
+
+struct TileScopeGuard(std::sync::Arc<TileScopeState>);
+
+impl Drop for TileScopeGuard {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
+/// Alias-free row-segment writer into a disjoint 2D sub-rectangle of `C`.
+///
+/// Never constructs a `&mut [f32]` spanning multiple rows, so concurrent tiles
+/// sharing a row band never create overlapping mutable references.
+struct TileCWriter {
+    base: *mut f32,
+    c_rs: usize,
+    row_start: usize,
+    col_start: usize,
+    rows: usize,
+    cols: usize,
+}
+
+impl CMatrixMut for TileCWriter {
+    #[inline]
+    fn fill_row_zero(&mut self, row: usize, cols: usize) {
+        debug_assert!(row < self.rows && cols <= self.cols);
+        // SAFETY: `(row_start + row, col_start .. col_start + cols)` is inside
+        // this tile's exclusive sub-rectangle of `C`, validated by `Problem`
+        // and guarded by `TileScopeState`.
+        unsafe {
+            let dst = self
+                .base
+                .add((self.row_start + row) * self.c_rs + self.col_start);
+            core::ptr::write_bytes(dst, 0, cols);
+        }
+    }
+
+    #[inline]
+    fn load_row(&self, row: usize, col0: usize, dst: &mut [f32]) {
+        debug_assert!(row < self.rows && col0 + dst.len() <= self.cols);
+        // SAFETY: as above; `dst` is stack-local and does not alias `C`.
+        unsafe {
+            let src = self
+                .base
+                .add((self.row_start + row) * self.c_rs + self.col_start + col0);
+            core::ptr::copy_nonoverlapping(src, dst.as_mut_ptr(), dst.len());
+        }
+    }
+
+    #[inline]
+    fn store_row(&mut self, row: usize, col0: usize, src: &[f32]) {
+        debug_assert!(row < self.rows && col0 + src.len() <= self.cols);
+        // SAFETY: as above; `src` is stack-local and does not alias `C`.
+        unsafe {
+            let dst = self
+                .base
+                .add((self.row_start + row) * self.c_rs + self.col_start + col0);
+            core::ptr::copy_nonoverlapping(src.as_ptr(), dst, src.len());
+        }
+    }
+}
+
+struct SgemmTileShared {
+    problem: Problem,
+    a_ptr: *const f32,
+    a_len: usize,
+    b_ptr: *const f32,
+    b_len: usize,
+    c_ptr: *mut f32,
+    tm: usize,
+    tn: usize,
+    col_tiles: usize,
+    tile_count: usize,
+    state: std::sync::Arc<TileScopeState>,
+}
+
+// SAFETY: `a_ptr`, `b_ptr`, and `c_ptr` are dereferenced only inside
+// `state.run_tile`, which `TileScopeGuard` outwaits on return or unwind.
+// `a_ptr` and `b_ptr` are read-only; each tile writes only to its disjoint
+// `(rows, cols)` sub-rectangle of `c_ptr`, and `state.claimed` ensures no tile
+// runs twice concurrently.
+unsafe impl Send for SgemmTileShared {}
+unsafe impl Sync for SgemmTileShared {}
+
+/// Handle passed to the body of [`crate::with_sgemm_tiles`] for dispatching
+/// disjoint F32 GEMM tiles onto persistent worker threads.
+///
+/// Cloning is cheap (`Arc`). Calling [`Self::run_tile`] after the enclosing
+/// [`crate::with_sgemm_tiles`] call has returned or unwound is a safe no-op
+/// returning `false`.
+#[derive(Clone)]
+pub struct SgemmTileRunner {
+    shared: std::sync::Arc<SgemmTileShared>,
+}
+
+impl SgemmTileRunner {
+    /// Total number of tiles in the grid.
+    pub fn tile_count(&self) -> usize {
+        self.shared.tile_count
+    }
+
+    /// Computes tile `t` directly into its disjoint sub-rectangle of `C` on
+    /// the calling thread, reusing that thread's packing scratch buffer.
+    ///
+    /// Returns `true` if tile `t` executed, or `false` if the scope has
+    /// already ended, `t >= tile_count()`, or tile `t` was already claimed.
+    pub fn run_tile(&self, t: usize) -> bool {
+        let s = &self.shared;
+        s.state.run_tile(t, || {
+            let r_idx = t / s.col_tiles;
+            let c_idx = t % s.col_tiles;
+            let row_start = r_idx * s.tm;
+            let row_end = (row_start + s.tm).min(s.problem.m);
+            let col_start = c_idx * s.tn;
+            let col_end = (col_start + s.tn).min(s.problem.n);
+            let rows = row_end - row_start;
+            let cols = col_end - col_start;
+            if rows == 0 || cols == 0 {
+                return;
+            }
+            let a_off = row_start * s.problem.a_rs;
+            let b_off = col_start * s.problem.b_cs;
+            let tile_problem = Problem {
+                m: rows,
+                n: cols,
+                k: s.problem.k,
+                a_rs: s.problem.a_rs,
+                a_cs: s.problem.a_cs,
+                b_rs: s.problem.b_rs,
+                b_cs: s.problem.b_cs,
+                c_rs: s.problem.c_rs,
+                accumulate: s.problem.accumulate,
+            };
+            // SAFETY: `Problem::validate` checked that every element addressed
+            // by `[0..m, 0..k]` lies in `a_len` and `[0..k, 0..n]` lies in
+            // `b_len`. `TileScopeGuard` guarantees `a`, `b`, and `c` remain
+            // live until `state.run_tile` returns.
+            let (a_slice, b_slice) = unsafe {
+                (
+                    core::slice::from_raw_parts(s.a_ptr.add(a_off), s.a_len - a_off),
+                    core::slice::from_raw_parts(s.b_ptr.add(b_off), s.b_len - b_off),
+                )
+            };
+            let mut writer = TileCWriter {
+                base: s.c_ptr,
+                c_rs: s.problem.c_rs,
+                row_start,
+                col_start,
+                rows,
+                cols,
+            };
+            run_f32_detected_with_c(&tile_problem, a_slice, b_slice, &mut writer);
+        })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_scoped_sgemm_tiles<T, E>(
+    p: Problem,
+    a: &[f32],
+    b: &[f32],
+    c: &mut [f32],
+    tm: usize,
+    tn: usize,
+    body: impl FnOnce(SgemmTileRunner) -> Result<T, E>,
+) -> Result<T, E> {
+    let (col_tiles, tile_count) = if p.m == 0 || p.n == 0 {
+        (0, 0)
+    } else {
+        let ct = p.n.div_ceil(tn);
+        let rt = p.m.div_ceil(tm);
+        (ct, rt * ct)
+    };
+    let state = std::sync::Arc::new(TileScopeState::new(tile_count));
+    let _guard = TileScopeGuard(std::sync::Arc::clone(&state));
+    let runner = SgemmTileRunner {
+        shared: std::sync::Arc::new(SgemmTileShared {
+            problem: p,
+            a_ptr: a.as_ptr(),
+            a_len: a.len(),
+            b_ptr: b.as_ptr(),
+            b_len: b.len(),
+            c_ptr: c.as_mut_ptr(),
+            tm,
+            tn,
+            col_tiles,
+            tile_count,
+            state,
+        }),
+    };
+    body(runner)
+}
+
+struct Bf16TileShared {
+    problem: Problem,
+    a_ptr: *const u16,
+    a_len: usize,
+    b_ptr: *const u16,
+    b_len: usize,
+    c_ptr: *mut f32,
+    tm: usize,
+    tn: usize,
+    col_tiles: usize,
+    tile_count: usize,
+    state: std::sync::Arc<TileScopeState>,
+}
+
+// SAFETY: identical invariants to `SgemmTileShared`.
+unsafe impl Send for Bf16TileShared {}
+unsafe impl Sync for Bf16TileShared {}
+
+/// Handle passed to the body of [`crate::with_bf16_gemm_tiles`] for
+/// dispatching disjoint BF16 GEMM tiles onto persistent worker threads.
+#[derive(Clone)]
+pub struct Bf16GemmTileRunner {
+    shared: std::sync::Arc<Bf16TileShared>,
+}
+
+impl Bf16GemmTileRunner {
+    /// Total number of tiles in the grid.
+    pub fn tile_count(&self) -> usize {
+        self.shared.tile_count
+    }
+
+    /// Computes BF16 tile `t` directly into its disjoint sub-rectangle of `C`.
+    pub fn run_tile(&self, t: usize) -> bool {
+        let s = &self.shared;
+        s.state.run_tile(t, || {
+            let r_idx = t / s.col_tiles;
+            let c_idx = t % s.col_tiles;
+            let row_start = r_idx * s.tm;
+            let row_end = (row_start + s.tm).min(s.problem.m);
+            let col_start = c_idx * s.tn;
+            let col_end = (col_start + s.tn).min(s.problem.n);
+            let rows = row_end - row_start;
+            let cols = col_end - col_start;
+            if rows == 0 || cols == 0 {
+                return;
+            }
+            let a_off = row_start * s.problem.a_rs;
+            let b_off = col_start * s.problem.b_cs;
+            let tile_problem = Problem {
+                m: rows,
+                n: cols,
+                k: s.problem.k,
+                a_rs: s.problem.a_rs,
+                a_cs: s.problem.a_cs,
+                b_rs: s.problem.b_rs,
+                b_cs: s.problem.b_cs,
+                c_rs: s.problem.c_rs,
+                accumulate: s.problem.accumulate,
+            };
+            // SAFETY: validated by `Problem::validate_lens` and guarded by
+            // `TileScopeGuard`.
+            let (a_slice, b_slice) = unsafe {
+                (
+                    core::slice::from_raw_parts(s.a_ptr.add(a_off), s.a_len - a_off),
+                    core::slice::from_raw_parts(s.b_ptr.add(b_off), s.b_len - b_off),
+                )
+            };
+            let mut writer = TileCWriter {
+                base: s.c_ptr,
+                c_rs: s.problem.c_rs,
+                row_start,
+                col_start,
+                rows,
+                cols,
+            };
+            run_bf16_detected_with_c(&tile_problem, a_slice, b_slice, &mut writer);
+        })
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_scoped_bf16_tiles<T, E>(
+    p: Problem,
+    a: &[u16],
+    b: &[u16],
+    c: &mut [f32],
+    tm: usize,
+    tn: usize,
+    body: impl FnOnce(Bf16GemmTileRunner) -> Result<T, E>,
+) -> Result<T, E> {
+    let (col_tiles, tile_count) = if p.m == 0 || p.n == 0 {
+        (0, 0)
+    } else {
+        let ct = p.n.div_ceil(tn);
+        let rt = p.m.div_ceil(tm);
+        (ct, rt * ct)
+    };
+    let state = std::sync::Arc::new(TileScopeState::new(tile_count));
+    let _guard = TileScopeGuard(std::sync::Arc::clone(&state));
+    let runner = Bf16GemmTileRunner {
+        shared: std::sync::Arc::new(Bf16TileShared {
+            problem: p,
+            a_ptr: a.as_ptr(),
+            a_len: a.len(),
+            b_ptr: b.as_ptr(),
+            b_len: b.len(),
+            c_ptr: c.as_mut_ptr(),
+            tm,
+            tn,
+            col_tiles,
+            tile_count,
+            state,
+        }),
+    };
+    body(runner)
 }
 
 /// Which stride-1 two-vector vDSP kernel to run.

@@ -75,8 +75,12 @@ compile_error!(
     "the `accelerate` feature of ojas-simd links Apple's Accelerate framework and is macOS-only"
 );
 
+#[cfg(all(feature = "accelerate", feature = "cblas"))]
+compile_error!("the `accelerate` and `cblas` features of ojas-simd are mutually exclusive");
+
 #[allow(unsafe_code)]
 mod arch;
+mod bf16;
 mod gemm;
 mod layout;
 
@@ -134,16 +138,29 @@ pub enum SimdError {
         /// The backend that was requested.
         backend: Backend,
     },
-    /// `sgemm_accelerate` and `ssyrk_accelerate` only: BLAS needs a unit
-    /// stride on one axis and a
-    /// leading dimension at least the length of the other axis.
+    /// The requested BF16 backend is not compiled in or not supported by this CPU.
+    Bf16BackendUnavailable {
+        /// The BF16 backend that was requested.
+        backend: Bf16Backend,
+    },
+    /// A scoped tile grid specified a zero tile row or column size for a
+    /// non-empty output matrix.
+    InvalidTileSize {
+        /// Requested tile height.
+        rows: usize,
+        /// Requested tile width.
+        cols: usize,
+    },
+    /// `sgemm_accelerate`, `ssyrk_accelerate`, `sgemm_cblas`, and `ssyrk_cblas`
+    /// only: BLAS needs a unit stride on one axis and a leading dimension at
+    /// least the length of the other axis.
     UnsupportedLayout {
         /// The operand BLAS cannot address.
         operand: Operand,
     },
-    /// `sgemm_accelerate` and `ssyrk_accelerate` only: a dimension or
-    /// leading dimension exceeds
-    /// `i32::MAX`, the largest value CBLAS `int` can hold.
+    /// `sgemm_accelerate`, `ssyrk_accelerate`, `sgemm_cblas`, and `ssyrk_cblas`
+    /// only: a dimension or leading dimension exceeds `i32::MAX`, the largest
+    /// value CBLAS `int` can hold.
     DimensionTooLarge {
         /// The value that does not fit.
         value: usize,
@@ -219,6 +236,16 @@ impl fmt::Display for SimdError {
             SimdError::BackendUnavailable { backend } => {
                 write!(f, "backend {} is not available on this CPU", backend.name())
             }
+            SimdError::Bf16BackendUnavailable { backend } => {
+                write!(
+                    f,
+                    "bf16 backend {} is not available on this CPU",
+                    backend.name()
+                )
+            }
+            SimdError::InvalidTileSize { rows, cols } => {
+                write!(f, "invalid tile size {rows}x{cols}: dimensions must be > 0")
+            }
             SimdError::UnsupportedLayout { operand } => write!(
                 f,
                 "operand {operand} has no unit stride with a valid leading dimension for BLAS"
@@ -260,6 +287,8 @@ impl std::error::Error for SimdError {}
 pub enum Backend {
     /// aarch64 NEON 8×12 register tile (`vfmaq_laneq_f32`).
     Neon,
+    /// x86_64 AVX-512F 8×32 register tile, chosen by runtime detection.
+    Avx512F,
     /// x86_64 AVX2 + FMA 6×16 register tile, chosen by runtime detection.
     Avx2Fma,
     /// Safe Rust 8×8 tile using `f32::mul_add`. Available on every target.
@@ -270,7 +299,12 @@ pub enum Backend {
 
 impl Backend {
     /// Every backend, available or not.
-    pub const ALL: [Backend; 3] = [Backend::Neon, Backend::Avx2Fma, Backend::Portable];
+    pub const ALL: [Backend; 4] = [
+        Backend::Neon,
+        Backend::Avx512F,
+        Backend::Avx2Fma,
+        Backend::Portable,
+    ];
 
     /// The `(MR, NR)` register tile of this backend's micro-kernel. The
     /// kernels take their tile from here, so [`sgemm_tile_scratch`] cannot
@@ -278,15 +312,17 @@ impl Backend {
     pub(crate) const fn tile(self) -> (usize, usize) {
         match self {
             Backend::Neon => (8, 12),
+            Backend::Avx512F => (8, 32),
             Backend::Avx2Fma => (6, 16),
             Backend::Portable => (8, 8),
         }
     }
 
-    /// Stable name: `"neon"`, `"avx2-fma"` or `"portable-fma"`.
+    /// Stable name: `"neon"`, `"avx512f"`, `"avx2-fma"` or `"portable-fma"`.
     pub fn name(self) -> &'static str {
         match self {
             Backend::Neon => "neon",
+            Backend::Avx512F => "avx512f",
             Backend::Avx2Fma => "avx2-fma",
             Backend::Portable => "portable-fma",
         }
@@ -296,16 +332,19 @@ impl Backend {
     pub fn is_available(self) -> bool {
         match self {
             Backend::Neon => arch::neon_available(),
+            Backend::Avx512F => arch::avx512f_available(),
             Backend::Avx2Fma => arch::avx2_fma_available(),
             Backend::Portable => true,
         }
     }
 
-    /// The backend [`sgemm_tile`] uses: NEON on aarch64, AVX2+FMA when the
-    /// CPU reports both features, otherwise portable.
+    /// The backend [`sgemm_tile`] uses: NEON on aarch64, AVX-512F or AVX2+FMA
+    /// when the CPU reports those features, otherwise portable.
     pub fn detect() -> Backend {
         if arch::neon_available() {
             Backend::Neon
+        } else if arch::avx512f_available() {
+            Backend::Avx512F
         } else if arch::avx2_fma_available() {
             Backend::Avx2Fma
         } else {
@@ -436,6 +475,7 @@ pub fn sgemm_tile_with(
             Ok(())
         }
         Backend::Neon => arch::run_neon(&p, a, b, c),
+        Backend::Avx512F => arch::run_avx512f(&p, a, b, c),
         Backend::Avx2Fma => arch::run_avx2_fma(&p, a, b, c),
     }
 }
@@ -541,6 +581,80 @@ pub fn ssyrk_accelerate(
     Ok(())
 }
 
+/// `C[m×n] (+)= A[m×k] · B[k×n]` through a linked CBLAS library's
+/// `cblas_sgemm`.
+///
+/// Arguments, addressing, layout validation, and non-exact determinism match
+/// `sgemm_accelerate`. Available only when the `cblas` feature is enabled.
+///
+/// # Errors
+///
+/// The [`sgemm_tile`] shape errors, [`SimdError::UnsupportedLayout`], and
+/// [`SimdError::DimensionTooLarge`] when a dimension or leading dimension
+/// exceeds `i32::MAX`. `C` is unmodified on error.
+#[cfg(feature = "cblas")]
+#[allow(clippy::too_many_arguments)]
+pub fn sgemm_cblas(
+    m: usize,
+    n: usize,
+    k: usize,
+    a: &[f32],
+    a_rs: usize,
+    a_cs: usize,
+    b: &[f32],
+    b_rs: usize,
+    b_cs: usize,
+    c: &mut [f32],
+    c_rs: usize,
+    accumulate: bool,
+) -> Result<(), SimdError> {
+    let p = layout::Problem::validate(m, n, k, a, a_rs, a_cs, b, b_rs, b_cs, c, c_rs, accumulate)?;
+    if m == 0 || n == 0 {
+        return Ok(());
+    }
+    if k == 0 {
+        gemm::zero_unless_accumulate(&p, c);
+        return Ok(());
+    }
+    let call = layout::BlasCall::from_problem(&p)?;
+    arch::cblas_sgemm_call(&call, a, b, c);
+    Ok(())
+}
+
+/// `C[n×n] = A[n×k] · Aᵀ` through a linked CBLAS library's `cblas_ssyrk`,
+/// every element written.
+///
+/// Computes the upper triangle (`j >= i`) via `cblas_ssyrk` and mirrors it to
+/// the lower triangle so `C` is exactly symmetric. Available only when the
+/// `cblas` feature is enabled.
+///
+/// # Errors
+///
+/// As for `sgemm_cblas` on `A · Aᵀ`. `C` is unmodified on error.
+#[cfg(feature = "cblas")]
+pub fn ssyrk_cblas(
+    n: usize,
+    k: usize,
+    a: &[f32],
+    a_rs: usize,
+    a_cs: usize,
+    c: &mut [f32],
+    c_rs: usize,
+) -> Result<(), SimdError> {
+    let p = layout::Problem::validate(n, n, k, a, a_rs, a_cs, a, a_cs, a_rs, c, c_rs, false)?;
+    if n == 0 {
+        return Ok(());
+    }
+    if k == 0 {
+        gemm::zero_unless_accumulate(&p, c);
+        return Ok(());
+    }
+    let call = layout::BlasCall::from_problem(&p)?;
+    arch::cblas_ssyrk_upper_call(&call, a, c);
+    mirror_upper_to_lower(c, n, p.c_rs);
+    Ok(())
+}
+
 /// `c[i, j] = c[j, i]` for every `j < i` of the `n × n` matrix with row
 /// stride `ldc`, in 16 × 16 tiles: each tile's source rows are read
 /// contiguously while its destination rows stay in cache. A plain column
@@ -549,7 +663,6 @@ pub fn ssyrk_accelerate(
 /// collide in cache (M5 Pro, 2026-10-08,
 /// `bench/results/2026-10-08-cpu-hot-paths/probes/mirror.txt`). Only copies,
 /// so the tiling changes no bit.
-#[cfg(all(feature = "accelerate", target_os = "macos"))]
 fn mirror_upper_to_lower(c: &mut [f32], n: usize, ldc: usize) {
     const TILE: usize = 16;
     for ib in (0..n).step_by(TILE) {
@@ -562,6 +675,320 @@ fn mirror_upper_to_lower(c: &mut [f32], n: usize, ldc: usize) {
             }
         }
     }
+}
+
+pub use arch::{Bf16GemmTileRunner, SgemmTileRunner};
+
+/// Runs `body` with a [`SgemmTileRunner`] that dispatches disjoint `tm × tn`
+/// output tiles of `C[m×n] (+)= A[m×k] · B[k×n]` directly into `c` on
+/// persistent worker threads.
+///
+/// The runner is `Clone + Send + Sync + 'static` so `body` can hand it to a
+/// persistent thread pool without spawning scoped OS threads or allocating
+/// per-tile output windows. When `with_sgemm_tiles` returns or unwinds, it
+/// closes the scope and waits for every in-flight tile to finish before
+/// returning, so no worker can access `a`, `b`, or `c` after the scope ends.
+///
+/// # Errors
+///
+/// The [`sgemm_tile`] shape errors, plus [`SimdError::InvalidTileSize`] when
+/// `m > 0 && n > 0` and `tm == 0 || tn == 0`. `C` is unmodified on validation
+/// error.
+#[allow(clippy::too_many_arguments)]
+pub fn with_sgemm_tiles<T, E>(
+    m: usize,
+    n: usize,
+    k: usize,
+    a: &[f32],
+    a_rs: usize,
+    a_cs: usize,
+    b: &[f32],
+    b_rs: usize,
+    b_cs: usize,
+    c: &mut [f32],
+    c_rs: usize,
+    accumulate: bool,
+    tm: usize,
+    tn: usize,
+    body: impl FnOnce(SgemmTileRunner) -> Result<T, E>,
+) -> Result<Result<T, E>, SimdError> {
+    let p = layout::Problem::validate(m, n, k, a, a_rs, a_cs, b, b_rs, b_cs, c, c_rs, accumulate)?;
+    if m > 0 && n > 0 && (tm == 0 || tn == 0) {
+        return Err(SimdError::InvalidTileSize { rows: tm, cols: tn });
+    }
+    Ok(arch::run_scoped_sgemm_tiles(p, a, b, c, tm, tn, body))
+}
+
+/// A micro-kernel family for BF16-input, F32-accumulate GEMM.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Bf16Backend {
+    /// aarch64 `BFMMLA` 8×8 register tile (`k`-step 4), chosen by runtime detection.
+    Bfmmla,
+    /// x86_64 `AVX-512BF16` 8×32 register tile (`k`-step 2), chosen by runtime detection.
+    Avx512Bf16,
+    /// Safe Rust 8×8 BF16-to-F32 kernel (`k`-step 2). Available on every target.
+    Portable,
+}
+
+impl Bf16Backend {
+    /// Every BF16 backend, available or not.
+    pub const ALL: [Bf16Backend; 3] = [
+        Bf16Backend::Bfmmla,
+        Bf16Backend::Avx512Bf16,
+        Bf16Backend::Portable,
+    ];
+
+    /// `(MR, NR, K_STEP)` geometry of this BF16 micro-kernel.
+    pub(crate) const fn tile(self) -> (usize, usize, usize) {
+        match self {
+            Bf16Backend::Bfmmla => (8, 8, 4),
+            Bf16Backend::Avx512Bf16 => (8, 32, 2),
+            Bf16Backend::Portable => (8, 8, 2),
+        }
+    }
+
+    /// Stable name: `"bfmmla"`, `"avx512bf16"`, or `"portable-bf16"`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Bf16Backend::Bfmmla => "bfmmla",
+            Bf16Backend::Avx512Bf16 => "avx512bf16",
+            Bf16Backend::Portable => "portable-bf16",
+        }
+    }
+
+    /// Whether this BF16 backend can run in this process.
+    pub fn is_available(self) -> bool {
+        match self {
+            Bf16Backend::Bfmmla => arch::bfmmla_available(),
+            Bf16Backend::Avx512Bf16 => arch::avx512bf16_available(),
+            Bf16Backend::Portable => true,
+        }
+    }
+
+    /// Whether this backend uses hardware BF16 matrix instructions.
+    pub const fn is_native(self) -> bool {
+        matches!(self, Bf16Backend::Bfmmla | Bf16Backend::Avx512Bf16)
+    }
+
+    /// The best BF16 backend supported by this CPU.
+    pub fn detect() -> Bf16Backend {
+        if arch::bfmmla_available() {
+            Bf16Backend::Bfmmla
+        } else if arch::avx512bf16_available() {
+            Bf16Backend::Avx512Bf16
+        } else {
+            Bf16Backend::Portable
+        }
+    }
+}
+
+/// Returns `true` when the host CPU supports native BF16 matrix instructions
+/// (`bfmmla` on aarch64 or `avx512bf16` on x86_64).
+pub fn bf16_native_available() -> bool {
+    Bf16Backend::detect().is_native()
+}
+
+/// `u16` elements of the thread-local BF16 packing buffer one [`bf16_gemm_tile`]
+/// call of `m × n × k` needs on the detected BF16 backend.
+pub fn bf16_gemm_tile_scratch(m: usize, n: usize, k: usize) -> usize {
+    if m == 0 || n == 0 || k == 0 {
+        return 0;
+    }
+    let (mr, nr, k_step) = Bf16Backend::detect().tile();
+    let blocks = bf16::Bf16Blocks::new(mr, nr, k_step, m, n, k);
+    blocks.a_len + blocks.b_len
+}
+
+/// `C[m×n] (+)= A_bf16[m×k] · B_bf16[k×n]` with F32 accumulation on
+/// [`Bf16Backend::detect`].
+///
+/// `a` and `b` hold raw IEEE-754 bfloat16 bit patterns (`u16`); `c` is `f32`.
+///
+/// # Errors
+///
+/// Shape and bounds errors as for [`sgemm_tile`]. `C` is unmodified on error.
+#[allow(clippy::too_many_arguments)]
+pub fn bf16_gemm_tile(
+    m: usize,
+    n: usize,
+    k: usize,
+    a: &[u16],
+    a_rs: usize,
+    a_cs: usize,
+    b: &[u16],
+    b_rs: usize,
+    b_cs: usize,
+    c: &mut [f32],
+    c_rs: usize,
+    accumulate: bool,
+) -> Result<(), SimdError> {
+    bf16_gemm_tile_with(
+        Bf16Backend::detect(),
+        m,
+        n,
+        k,
+        a,
+        a_rs,
+        a_cs,
+        b,
+        b_rs,
+        b_cs,
+        c,
+        c_rs,
+        accumulate,
+    )
+}
+
+/// [`bf16_gemm_tile`] on an explicit [`Bf16Backend`].
+///
+/// # Errors
+///
+/// As for [`bf16_gemm_tile`], plus [`SimdError::Bf16BackendUnavailable`] when
+/// `!backend.is_available()`. Shape errors are reported first.
+#[allow(clippy::too_many_arguments)]
+pub fn bf16_gemm_tile_with(
+    backend: Bf16Backend,
+    m: usize,
+    n: usize,
+    k: usize,
+    a: &[u16],
+    a_rs: usize,
+    a_cs: usize,
+    b: &[u16],
+    b_rs: usize,
+    b_cs: usize,
+    c: &mut [f32],
+    c_rs: usize,
+    accumulate: bool,
+) -> Result<(), SimdError> {
+    let p = layout::Problem::validate_lens(
+        m,
+        n,
+        k,
+        a.len(),
+        a_rs,
+        a_cs,
+        b.len(),
+        b_rs,
+        b_cs,
+        c.len(),
+        c_rs,
+        accumulate,
+    )?;
+    arch::run_bf16_gemm(backend, &p, a, b, c)
+}
+
+/// `C[n×n] = A_bf16[n×k] · A_bf16ᵀ` with F32 accumulation, every element
+/// written and exactly symmetric (`C[i, j] == C[j, i]`).
+///
+/// Computes upper-triangle blocks (`j >= i`) and mirrors them to the lower
+/// triangle.
+///
+/// # Errors
+///
+/// Shape and bounds errors as for [`bf16_gemm_tile`] on `A · Aᵀ`.
+pub fn bf16_gram(
+    n: usize,
+    k: usize,
+    a: &[u16],
+    a_rs: usize,
+    a_cs: usize,
+    c: &mut [f32],
+    c_rs: usize,
+) -> Result<(), SimdError> {
+    let p = layout::Problem::validate_lens(
+        n,
+        n,
+        k,
+        a.len(),
+        a_rs,
+        a_cs,
+        a.len(),
+        a_cs,
+        a_rs,
+        c.len(),
+        c_rs,
+        false,
+    )?;
+    if n == 0 {
+        return Ok(());
+    }
+    if k == 0 {
+        gemm::zero_unless_accumulate(&p, c);
+        return Ok(());
+    }
+    const BLOCK: usize = 64;
+    let backend = Bf16Backend::detect();
+    for ib in (0..n).step_by(BLOCK) {
+        let h = BLOCK.min(n - ib);
+        for jb in (ib..n).step_by(BLOCK) {
+            let w = BLOCK.min(n - jb);
+            let a_off = ib * a_rs;
+            let b_off = jb * a_rs;
+            let c_off = ib * c_rs + jb;
+            let sub = layout::Problem {
+                m: h,
+                n: w,
+                k,
+                a_rs,
+                a_cs,
+                b_rs: a_cs,
+                b_cs: a_rs,
+                c_rs,
+                accumulate: false,
+            };
+            arch::run_bf16_gemm(backend, &sub, &a[a_off..], &a[b_off..], &mut c[c_off..])?;
+        }
+    }
+    mirror_upper_to_lower(c, n, c_rs);
+    Ok(())
+}
+
+/// Runs `body` with a [`Bf16GemmTileRunner`] that dispatches disjoint `tm × tn`
+/// output tiles of `C[m×n] (+)= A_bf16[m×k] · B_bf16[k×n]` directly into `c`
+/// on persistent worker threads.
+///
+/// # Errors
+///
+/// Shape and bounds errors as for [`bf16_gemm_tile`], plus
+/// [`SimdError::InvalidTileSize`] when `m > 0 && n > 0` and `tm == 0 || tn == 0`.
+#[allow(clippy::too_many_arguments)]
+pub fn with_bf16_gemm_tiles<T, E>(
+    m: usize,
+    n: usize,
+    k: usize,
+    a: &[u16],
+    a_rs: usize,
+    a_cs: usize,
+    b: &[u16],
+    b_rs: usize,
+    b_cs: usize,
+    c: &mut [f32],
+    c_rs: usize,
+    accumulate: bool,
+    tm: usize,
+    tn: usize,
+    body: impl FnOnce(Bf16GemmTileRunner) -> Result<T, E>,
+) -> Result<Result<T, E>, SimdError> {
+    let p = layout::Problem::validate_lens(
+        m,
+        n,
+        k,
+        a.len(),
+        a_rs,
+        a_cs,
+        b.len(),
+        b_rs,
+        b_cs,
+        c.len(),
+        c_rs,
+        accumulate,
+    )?;
+    if m > 0 && n > 0 && (tm == 0 || tn == 0) {
+        return Err(SimdError::InvalidTileSize { rows: tm, cols: tn });
+    }
+    Ok(arch::run_scoped_bf16_tiles(p, a, b, c, tm, tn, body))
 }
 
 /// True when the half-open element ranges `[a, a+a_len)` and `[c, c+c_len)` overlap.
