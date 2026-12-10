@@ -1503,11 +1503,12 @@ impl<B: Backend> BackendModule for Autocast<B> {
         grad_output: &Tensor,
     ) -> Result<PerHeadGateGrad, OjasError> {
         let input = self.prep(input)?;
+        let weight = self.prep(weight)?;
         let attn_out = self.prep(attn_out)?;
         let grad_output = self.prep(grad_output)?;
         let grad = self.inner.per_head_sigmoid_gate_backward(
             &input,
-            weight,
+            &weight,
             bias,
             &attn_out,
             &grad_output,
@@ -1546,11 +1547,12 @@ impl<B: Backend> BackendModule for Autocast<B> {
         scales: &Tensor,
     ) -> Result<PerHeadGateGrad, OjasError> {
         let input = self.prep(input)?;
+        let weight = self.prep(weight)?;
         let attn_out = self.prep(attn_out)?;
         let grad_output = self.prep(grad_output)?;
         let grad = self.inner.per_head_sigmoid_gate_backward_saved(
             &input,
-            weight,
+            &weight,
             bias,
             &attn_out,
             &grad_output,
@@ -3669,17 +3671,49 @@ mod tests {
         assert_eq!(autocast.inner.saving_calls.load(Ordering::Relaxed), 1);
         assert_eq!(autocast.inner.seen_bias.load(Ordering::Relaxed), DIRTY);
         assert_eq!(autocast.inner.seen_input.load(Ordering::Relaxed), ONE);
+        assert_eq!(autocast.inner.seen_weight.load(Ordering::Relaxed), ONE);
         assert_eq!(out.compute_tag(), COMPUTE_BF16);
         let scales = scales.unwrap();
         assert_eq!(bits_of(&scales), DIRTY);
         assert_eq!(scales.compute_tag(), COMPUTE_F32);
+        autocast.inner.seen_weight.store(0, Ordering::Relaxed);
+        autocast.inner.seen_bias.store(0, Ordering::Relaxed);
         let grad = autocast
             .per_head_sigmoid_gate_backward_saved(&input, &weight, &bias, &attn, &out, &scales)
             .unwrap();
         assert_eq!(autocast.inner.saved_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(autocast.inner.seen_weight.load(Ordering::Relaxed), ONE);
+        assert_eq!(autocast.inner.seen_bias.load(Ordering::Relaxed), DIRTY);
         assert_eq!(autocast.inner.scale_bits.load(Ordering::Relaxed), DIRTY);
         assert_eq!(grad.input.compute_tag(), COMPUTE_BF16);
         assert_eq!(grad.attn_out.compute_tag(), COMPUTE_BF16);
+        assert_eq!(grad.weight.compute_tag(), COMPUTE_F32);
+        assert_eq!(bits_of(&grad.weight), DIRTY);
+        assert_eq!(grad.bias.compute_tag(), COMPUTE_F32);
+        assert_eq!(bits_of(&grad.bias), DIRTY);
+    }
+
+    #[test]
+    fn gate_backward_rounds_weight_and_skips_bias() {
+        let (autocast, budget) = wrap(1 << 20);
+        let _guard = autocast.autocast_region(AutocastMode::Bf16).unwrap();
+        let input = host(&budget, DIRTY);
+        let weight = host(&budget, DIRTY);
+        let bias = host(&budget, DIRTY);
+        let attn = host(&budget, DIRTY);
+        let grad_output = host(&budget, DIRTY);
+        let grad = autocast
+            .per_head_sigmoid_gate_backward(&input, &weight, &bias, &attn, &grad_output)
+            .unwrap();
+        assert_eq!(autocast.inner.seen_input.load(Ordering::Relaxed), ONE);
+        assert_eq!(autocast.inner.seen_weight.load(Ordering::Relaxed), ONE);
+        assert_eq!(autocast.inner.seen_bias.load(Ordering::Relaxed), DIRTY);
+        assert_eq!(autocast.inner.seen_attn.load(Ordering::Relaxed), ONE);
+        assert_eq!(autocast.inner.grad_bits.load(Ordering::Relaxed), ONE);
+        assert_eq!(grad.input.compute_tag(), COMPUTE_BF16);
+        assert_eq!(bits_of(&grad.input), ONE);
+        assert_eq!(grad.attn_out.compute_tag(), COMPUTE_BF16);
+        assert_eq!(bits_of(&grad.attn_out), ONE);
         assert_eq!(grad.weight.compute_tag(), COMPUTE_F32);
         assert_eq!(bits_of(&grad.weight), DIRTY);
         assert_eq!(grad.bias.compute_tag(), COMPUTE_F32);
