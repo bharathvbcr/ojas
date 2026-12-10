@@ -95,28 +95,28 @@ use std::sync::Arc;
 use ojas_core::{
     accumulate_grad_dims, adamw_step_dims, argmax_rows_dims, cached_attention_dims,
     cached_attention_partial_elems, causal_conv1d_silu_backward_dims,
-    causal_conv1d_silu_forward_dims, causal_sdpa_backward_dims, causal_sdpa_forward_dims,
-    checked_product, clip_grad_norm_dims, clip_scale, cross_entropy_mean_backward_dims,
-    cross_entropy_mean_forward_dims, embedding_backward_dims, embedding_forward_dims,
-    gated_rms_norm_backward_dims, gated_rms_norm_forward_dims, gdn_log_decay_backward_dims,
-    gdn_log_decay_forward_dims, kv_cache_write_dims, linear_backward_dims, linear_ce_dims,
-    linear_forward_dims, mul_backward_dims, mul_forward_dims, muon_ns5_step_dims,
-    per_head_sigmoid_gate_backward_dims, per_head_sigmoid_gate_forward_dims, permute_dims,
-    refuse_bf16_table, require_ns5, residual_add_backward_dims, residual_add_forward_dims,
-    rms_norm_backward_dims, rms_norm_forward_dims, rms_qk_norm_backward_dims,
-    rms_qk_norm_forward_dims, rope_half_split_backward_dims, rope_half_split_forward_dims,
-    rope_partial_backward_dims, rope_partial_forward_dims, scale_grad_dims, sdpa_scale,
-    sigmoid_backward_dims, sigmoid_forward_dims, silu_backward_dims, silu_forward_dims,
-    topk_rows_dims, value_residual_blend_backward_dims, value_residual_blend_forward_dims,
-    AdamWConfig, AdamWScalars, BackendCore, BackendFloat, BackendId, BackendInt, BackendModule,
-    Budget, CeChunk, CeGrads, DType, GatedRmsGrad, GdnDecayGrad, LinearCe, MuonNs5Config,
-    Ns5Precision, Numerics, OjasError, OptimizerKind, PartialRopeDims, PerHeadGateGrad, RmsDims,
-    RopeDims, RopeLayout, SdpaDims, Tensor, ValueResidualGrad, MUON_NS5_A, MUON_NS5_B, MUON_NS5_C,
-    MUON_NS_EPS,
+    causal_conv1d_silu_forward_dims, causal_conv1d_silu_step_dims, causal_sdpa_backward_dims,
+    causal_sdpa_forward_dims, checked_product, clip_grad_norm_dims, clip_scale,
+    cross_entropy_mean_backward_dims, cross_entropy_mean_forward_dims, embedding_backward_dims,
+    embedding_forward_dims, gated_rms_norm_backward_dims, gated_rms_norm_forward_dims,
+    gdn_log_decay_backward_dims, gdn_log_decay_forward_dims, kv_cache_write_dims,
+    linear_backward_dims, linear_ce_dims, linear_forward_dims, mul_backward_dims, mul_forward_dims,
+    muon_ns5_step_dims, per_head_sigmoid_gate_backward_dims, per_head_sigmoid_gate_forward_dims,
+    permute_dims, refuse_bf16_table, require_ns5, residual_add_backward_dims,
+    residual_add_forward_dims, rms_norm_backward_dims, rms_norm_forward_dims,
+    rms_qk_norm_backward_dims, rms_qk_norm_forward_dims, rope_half_split_backward_dims,
+    rope_half_split_forward_dims, rope_partial_backward_dims, rope_partial_forward_dims,
+    scale_grad_dims, sdpa_scale, sigmoid_backward_dims, sigmoid_forward_dims, silu_backward_dims,
+    silu_forward_dims, topk_rows_dims, value_residual_blend_backward_dims,
+    value_residual_blend_forward_dims, AdamWConfig, AdamWScalars, BackendCore, BackendFloat,
+    BackendId, BackendInt, BackendModule, Budget, CeChunk, CeGrads, DType, GatedRmsGrad,
+    GdnDecayGrad, LinearCe, MuonNs5Config, Ns5Precision, Numerics, OjasError, OptimizerKind,
+    PartialRopeDims, PerHeadGateGrad, RmsDims, RopeDims, RopeLayout, SdpaDims, Tensor,
+    ValueResidualGrad, MUON_NS5_A, MUON_NS5_B, MUON_NS5_C, MUON_NS_EPS,
 };
 use ojas_core::{
-    chunked_gdn_backward_dims, chunked_gdn_forward_dims, GdnDims, GdnForward, GdnGrad, GdnInputs,
-    GDN_CHECKPOINT_TOKENS,
+    chunked_gdn_backward_dims, chunked_gdn_forward_dims, gdn_recurrent_step_dims, GdnDims,
+    GdnForward, GdnGrad, GdnInputs, GDN_CHECKPOINT_TOKENS,
 };
 use ojas_device::DeviceError;
 use ojas_kernels::{
@@ -135,7 +135,7 @@ pub const WGPU_TOPK_MAX_K: usize = 1024;
 /// One fault bit per op, by index. The fault words hold a 64-bit mask
 /// ([`FAULT_OPS`]); `OP_NAMES` may grow to that many, and the build refuses
 /// more.
-const OP_NAMES: [&str; 50] = [
+const OP_NAMES: [&str; 52] = [
     "embedding_forward",
     "embedding_backward",
     "linear_forward",
@@ -186,6 +186,8 @@ const OP_NAMES: [&str; 50] = [
     "rope_partial_backward",
     "chunked_gdn_forward",
     "chunked_gdn_backward",
+    "causal_conv1d_silu_step",
+    "gdn_recurrent_step",
 ];
 
 const _: () = assert!(
@@ -256,6 +258,8 @@ const ROPEP_F: Op = Op(46);
 const ROPEP_B: Op = Op(47);
 const GDN_F: Op = Op(48);
 const GDN_B: Op = Op(49);
+const CONV_S: Op = Op(50);
+const GDN_S: Op = Op(51);
 
 const fn k(module: WgslModule, entry: &'static str, slots: &'static [Slot]) -> Kernel {
     Kernel {
@@ -295,6 +299,8 @@ const DECAY_BWD: Kernel = k(
     &[R(2), R(3), R(4), R(5), W(6), W(7)],
 );
 const CONV1D_FWD: Kernel = k(Hybrid, "conv1d_fwd", &[R(2), R(3), W(6)]);
+const CONV1D_STEP_FWD: Kernel = k(Hybrid, "conv1d_step_fwd", &[R(2), R(3), R(4), W(6)]);
+const CONV1D_STEP_STATE: Kernel = k(Hybrid, "conv1d_step_state", &[R(2), R(3), W(6)]);
 const CONV1D_DPRE: Kernel = k(Hybrid, "conv1d_dpre", &[R(2), R(3), R(4), W(6)]);
 const CONV1D_DX: Kernel = k(Hybrid, "conv1d_dx", &[R(2), R(3), W(6)]);
 const CONV1D_DW: Kernel = k(Hybrid, "conv1d_dw", &[R(2), R(3), W(6)]);
@@ -310,6 +316,7 @@ const ROPE_PARTIAL: Kernel = k(Hybrid, "rope_partial", &[R(2), R(3), R(4), W(6)]
 const GDN_PREP: Kernel = k(Gdn, "gdn_prep", &[R(2), R(3), R(4), R(5), R(6), W(7), W(8)]);
 const GDN_INIT: Kernel = k(Gdn, "gdn_init_state", &[R(2), W(7)]);
 const GDN_FWD_STEP: Kernel = k(Gdn, "gdn_fwd_step", &[R(2), W(7), W(8), W(9)]);
+const GDN_STEP_FWD: Kernel = k(Gdn, "gdn_step_fwd", &[R(2), W(7), W(8)]);
 const GDN_BWD_STATES: Kernel = k(Gdn, "gdn_bwd_states", &[R(2), R(3), W(7)]);
 const GDN_BWD_CHUNK: Kernel = k(Gdn, "gdn_bwd_chunk", &[R(2), R(3), R(4), W(7), W(8)]);
 const GDN_L2_BWD: Kernel = k(Gdn, "gdn_l2_bwd", &[R(2), R(3), R(4), W(7), W(8)]);
@@ -2803,6 +2810,77 @@ impl BackendModule for WgpuBackend {
         })
     }
 
+    fn gdn_recurrent_step(&self, inputs: GdnInputs<'_>) -> Result<(Tensor, Tensor), OjasError> {
+        let op = GDN_S;
+        let d = gdn_recurrent_step_dims(inputs)?;
+        let qv = self.placed(op, inputs.q)?;
+        let kv = self.placed(op, inputs.k)?;
+        let vv = self.placed(op, inputs.v)?;
+        let gv = self.placed(op, inputs.g)?;
+        let bv = self.placed(op, inputs.beta)?;
+        let sv = inputs
+            .initial_state
+            .map(|s| self.placed(op, s))
+            .transpose()?;
+        self.gdn_caps(op, &d)?;
+        let bh = product(op, &[d.batch, d.heads])?;
+        let rows = d.rows();
+        let tok_elems = product(op, &[rows, 2 * d.key_dim + d.value_dim + 2])?;
+        let state = product(op, &[bh, d.key_dim, d.value_dim])?;
+        self.fits(op, tok_elems)?;
+        self.fits(op, product(op, &[rows, 4])?)?;
+        let (rows_grid, state_grid, lane_grid) = (
+            self.groups(rows)?,
+            self.lanes(state)?,
+            self.lanes(product(op, &[bh, d.value_dim])?)?,
+        );
+        let scale = sdpa_scale(u(op, d.key_dim)?)?;
+        let (out, outb) = self.out(op, inputs.v.shape())?;
+        let (fin, finb) = self.out(op, &d.state_shape())?;
+        let mut job = self.job(op);
+        let qb = bind(op, &mut job, &qv)?;
+        let kb = bind(op, &mut job, &kv)?;
+        let vb = bind(op, &mut job, &vv)?;
+        let gb = bind(op, &mut job, &gv)?;
+        let betab = bind(op, &mut job, &bv)?;
+        let tok = job.scratch((tok_elems as u64) * 4)?;
+        let rs = job.scratch((rows as u64) * 16)?;
+        job.dispatch(
+            &GDN_PREP,
+            &[u(op, rows)?, u(op, d.key_dim)?, u(op, d.value_dim)?],
+            &[&qb, &kb, &vb, &gb, &betab, &tok, &rs],
+            rows_grid,
+        )?;
+        match &sv {
+            Some(s) => {
+                let sb = bind(op, &mut job, s)?;
+                job.dispatch(&GDN_INIT, &[u(op, state)?, 1], &[&sb, &finb], state_grid)?;
+            }
+            None => job.dispatch(&GDN_INIT, &[u(op, state)?, 0], &[&tok, &finb], state_grid)?,
+        }
+        for c in 0..d.checkpoints {
+            let t0 = c * GDN_CHECKPOINT_TOKENS;
+            let t1 = d.seq.min(t0 + GDN_CHECKPOINT_TOKENS);
+            job.dispatch(
+                &GDN_STEP_FWD,
+                &[
+                    u(op, bh * d.value_dim)?,
+                    u(op, d.key_dim)?,
+                    u(op, d.value_dim)?,
+                    u(op, d.heads)?,
+                    u(op, d.seq)?,
+                    u(op, t0)?,
+                    u(op, t1)?,
+                    scale.to_bits(),
+                ],
+                &[&tok, &finb, &outb],
+                lane_grid,
+            )?;
+        }
+        job.commit()?;
+        Ok((out, fin))
+    }
+
     fn chunked_gdn_backward(
         &self,
         inputs: GdnInputs<'_>,
@@ -2967,6 +3045,60 @@ impl BackendModule for WgpuBackend {
         let extra = [u(op, d.time)?, u(op, d.channels)?, u(op, d.width)?];
         let mut out = self.pointwise(op, &CONV1D_FWD, &[&xv, &wv], 1, &extra)?;
         out.pop().ok_or_else(|| shape(op, "no output"))
+    }
+
+    fn causal_conv1d_silu_step(
+        &self,
+        input: &Tensor,
+        weight: &Tensor,
+        state: Option<&Tensor>,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        let op = CONV_S;
+        let d = causal_conv1d_silu_step_dims(input, weight, state)?;
+        let xv = self.placed(op, input)?;
+        let wv = self.placed(op, weight)?;
+        let sv = state.map(|s| self.placed(op, s)).transpose()?;
+        let n = product(op, &[d.batch, d.time, d.channels])?;
+        let tail = d.width - 1;
+        let ns = product(op, &[d.batch, d.channels, tail])?;
+        let state_shape = [d.batch, d.channels, tail];
+        let (grid_n, grid_s) = (self.lanes(n)?, self.lanes(ns)?);
+        let (out, outb) = self.out(op, xv.shape())?;
+        let (next_state, nsb) = self.out(op, &state_shape)?;
+        let mut job = self.job(op);
+        let xb = bind(op, &mut job, &xv)?;
+        let wb = bind(op, &mut job, &wv)?;
+        let (sb, has_state) = match &sv {
+            Some(s) => (Some(bind(op, &mut job, s)?), 1u32),
+            None => (None, 0u32),
+        };
+        let state_ref = sb.as_ref().unwrap_or(&xb);
+        job.dispatch(
+            &CONV1D_STEP_FWD,
+            &[
+                u(op, n)?,
+                u(op, d.time)?,
+                u(op, d.channels)?,
+                u(op, d.width)?,
+                has_state,
+            ],
+            &[&xb, &wb, state_ref, &outb],
+            grid_n,
+        )?;
+        job.dispatch(
+            &CONV1D_STEP_STATE,
+            &[
+                u(op, ns)?,
+                u(op, d.time)?,
+                u(op, d.channels)?,
+                u(op, d.width)?,
+                has_state,
+            ],
+            &[&xb, state_ref, &nsb],
+            grid_s,
+        )?;
+        job.commit()?;
+        Ok((out, next_state))
     }
 
     /// `da = gy * silu'(pre)` into scratch, then `gx` and `gw` from it. `gw`

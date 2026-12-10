@@ -1635,6 +1635,12 @@ impl<B: Backend> BackendModule for Autocast<B> {
         })
     }
 
+    fn gdn_recurrent_step(&self, inputs: GdnInputs<'_>) -> Result<(Tensor, Tensor), OjasError> {
+        self.pass()?;
+        let (out, state) = self.inner.gdn_recurrent_step(inputs)?;
+        Ok((self.keep_f32(out), self.keep_f32(state)))
+    }
+
     /// The Qwen3.5 hybrid-layer ops below are not matmul-class: always f32,
     /// operands passed as given and every output tagged f32, as for the
     /// gated delta rule.
@@ -1659,6 +1665,17 @@ impl<B: Backend> BackendModule for Autocast<B> {
             .inner
             .causal_conv1d_silu_backward(input, weight, grad_output)?;
         Ok((self.keep_f32(gx), self.keep_f32(gw)))
+    }
+
+    fn causal_conv1d_silu_step(
+        &self,
+        input: &Tensor,
+        weight: &Tensor,
+        state: Option<&Tensor>,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        self.pass()?;
+        let (out, next_state) = self.inner.causal_conv1d_silu_step(input, weight, state)?;
+        Ok((self.keep_f32(out), self.keep_f32(next_state)))
     }
 
     fn gated_rms_norm_forward(

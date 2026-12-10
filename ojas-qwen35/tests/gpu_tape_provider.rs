@@ -219,6 +219,7 @@ fn base_identity(path: &Path) -> BaseIdentity {
         file_name: path.file_name().unwrap().to_string_lossy().into_owned(),
         sha256,
         quantizer: None,
+        shards: Vec::new(),
     }
 }
 

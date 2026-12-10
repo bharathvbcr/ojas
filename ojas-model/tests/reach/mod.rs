@@ -204,8 +204,10 @@ pub fn call<B: Backend + ?Sized>(b: &B, name: &str) -> Option<Result<(), OjasErr
         }
         "chunked_gdn_forward" => b.chunked_gdn_forward(inputs).map(|_| ()),
         "chunked_gdn_backward" => b.chunked_gdn_backward(inputs, &t, &t, None).map(|_| ()),
+        "gdn_recurrent_step" => b.gdn_recurrent_step(inputs).map(|_| ()),
         "causal_conv1d_silu_forward" => b.causal_conv1d_silu_forward(&t, &t).map(|_| ()),
         "causal_conv1d_silu_backward" => b.causal_conv1d_silu_backward(&t, &t, &t).map(|_| ()),
+        "causal_conv1d_silu_step" => b.causal_conv1d_silu_step(&t, &t, None).map(|_| ()),
         "gated_rms_norm_forward" => b.gated_rms_norm_forward(&t, &t, &t, 1.0).map(|_| ()),
         "gated_rms_norm_backward" => b.gated_rms_norm_backward(&t, &t, &t, &t, 1.0).map(|_| ()),
         "rope_partial_forward" => b.rope_partial_forward(&t, &t, &t).map(|_| ()),

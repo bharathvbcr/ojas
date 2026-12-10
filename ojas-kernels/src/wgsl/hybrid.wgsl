@@ -68,6 +68,66 @@ fn conv1d_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg
     put0(i, silu_of(conv_pre(i)));
 }
 
+// Stateful causal conv1d + SiLU forward. Words: 0 elements (B*T*C), 1 time,
+// 2 channels, 3 width, 4 has_state (0 or 1). x0 = x, x1 = weight, x2 = state
+// [B, C, K - 1] (or x0 dummy when has_state == 0). y0 = silu(conv).
+@compute @workgroup_size(256, 1, 1)
+fn conv1d_step_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = lane_index(wg, nwg, lid);
+    if (i >= pw(0u)) { return; }
+    let time = pw(1u);
+    let channels = pw(2u);
+    let width = pw(3u);
+    let has_state = pw(4u);
+    let tail = width - 1u;
+    let row = i / channels;
+    let c = i % channels;
+    let b = row / time;
+    let t = row % time;
+    let first = row - t;
+    var acc = 0.0;
+    for (var j = 0u; j < width; j = j + 1u) {
+        let w = x1[c * width + j];
+        report(w);
+        if (t + j >= tail) {
+            let v = x0[(first + t + j - tail) * channels + c];
+            report(v);
+            acc = acc + w * v;
+        } else if (has_state != 0u) {
+            let s = x2[(b * channels + c) * tail + (t + j)];
+            report(s);
+            acc = acc + w * s;
+        }
+    }
+    put0(i, silu_of(acc));
+}
+
+// Next tail state [B, C, K - 1] for stateful conv1d. Words: 0 elements
+// (B*C*(K-1)), 1 time, 2 channels, 3 width, 4 has_state. x0 = x, x1 = state
+// (or x0 dummy when has_state == 0). y0 = next_state.
+@compute @workgroup_size(256, 1, 1)
+fn conv1d_step_state(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = lane_index(wg, nwg, lid);
+    if (i >= pw(0u)) { return; }
+    let time = pw(1u);
+    let channels = pw(2u);
+    let width = pw(3u);
+    let has_state = pw(4u);
+    let tail = width - 1u;
+    let bc = i / tail;
+    let s = i % tail;
+    let b = bc / channels;
+    let c = bc % channels;
+    var v = 0.0;
+    if (time + s >= tail) {
+        let src = time + s - tail;
+        v = x0[(b * time + src) * channels + c];
+    } else if (has_state != 0u) {
+        v = x1[bc * tail + (time + s)];
+    }
+    put0(i, v);
+}
+
 // x0 = x, x1 = weight, x2 = grad_output. y0 = da = gy * silu'(pre).
 @compute @workgroup_size(256, 1, 1)
 fn conv1d_dpre(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {

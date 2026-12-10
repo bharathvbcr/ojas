@@ -74,6 +74,17 @@ pub(crate) fn check_params(
     }
     let table = param_table(spec)?;
     let flat = params.clone().into_flat();
+    if flat.len() != table.len() {
+        return Err(OjasError::Shape {
+            op,
+            detail: format!(
+                "parameter count {} != expected {} (tie_embeddings = {})",
+                flat.len(),
+                table.len(),
+                spec.tie_embeddings
+            ),
+        });
+    }
     for (info, tensor) in table.iter().zip(&flat) {
         if tensor.dtype() != DType::F32 {
             return Err(OjasError::Dtype {
@@ -249,6 +260,17 @@ impl CpuGpt {
         let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(64));
         let cpu = CpuBackend::with_threads(Budget::new(scratch), threads)?;
         Self::with_backend(cfg, weights, cpu)
+    }
+
+    /// Load a single-file or sharded safetensors checkpoint (with embedded
+    /// `ojas.model_spec` or sibling `config.json`) via
+    /// [`ojas_model::load_checkpoint`] and construct a [`CpuGpt`].
+    pub fn from_checkpoint(
+        path: impl AsRef<std::path::Path>,
+        budget: &Budget,
+    ) -> Result<Self, OjasError> {
+        let (spec, params) = ojas_model::load_checkpoint(path.as_ref(), budget)?;
+        Self::new(&spec, &params)
     }
 
     /// [`Self::new`] on `cpu`: its threads, numerics and budget (which
@@ -536,6 +558,7 @@ mod tests {
         GptWeights {
             tok_emb: tensor(emb, &[2, 2], budget),
             norm_f: tensor(&[1.0, 1.0], &[2], budget),
+            lm_head: None,
             blocks: vec![BlockWeights {
                 norm1: tensor(&[1.0, 1.0], &[2], budget),
                 q_proj: tensor(&eye, &[2, 2], budget),
@@ -708,6 +731,7 @@ mod tests {
             tok_emb,
             blocks,
             norm_f,
+            lm_head: None,
         };
         (CpuGpt::new(&cfg, &w).unwrap(), cfg)
     }

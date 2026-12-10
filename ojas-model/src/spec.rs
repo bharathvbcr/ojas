@@ -218,12 +218,6 @@ impl ModelSpec {
                 detail: format!("rms_eps {} is not positive and finite in f32", self.rms_eps),
             });
         }
-        if !self.tie_embeddings {
-            return Err(OjasError::Unsupported {
-                op: OP,
-                detail: "an untied lm_head is not supported; nanolab ties it".to_string(),
-            });
-        }
         if self.window == Some(0) {
             return Err(OjasError::OutOfRange {
                 op: OP,
@@ -252,7 +246,7 @@ impl ModelSpec {
         Ok(format!(
             "{{\"format\":\"{format}\",\"arch\":\"{SPEC_ARCH}\",\"vocab\":{},\"n_embd\":{},\
              \"n_layer\":{},\"n_head\":{},\"n_kv_head\":{},\"head_dim\":{},\"hidden\":{},\
-             \"max_seq\":{},\"rope_base\":{:?},\"rms_eps\":{:?},\"tie_embeddings\":true,\
+             \"max_seq\":{},\"rope_base\":{:?},\"rms_eps\":{:?},\"tie_embeddings\":{},\
              \"qk_norm\":true,\"gated_attention\":true,\"value_residual\":true{window}}}",
             self.vocab,
             self.n_embd,
@@ -264,6 +258,7 @@ impl ModelSpec {
             self.max_seq,
             self.rope_base,
             self.rms_eps,
+            self.tie_embeddings,
         ))
     }
 
@@ -448,10 +443,9 @@ mod tests {
             tie_embeddings: false,
             ..base
         };
-        assert!(matches!(
-            untied.validate(),
-            Err(OjasError::Unsupported { .. })
-        ));
+        assert!(untied.validate().is_ok());
+        let untied_json = untied.to_json().unwrap();
+        assert_eq!(ModelSpec::from_json(&untied_json).unwrap(), untied);
     }
 
     #[test]
@@ -575,11 +569,6 @@ mod tests {
                 "no value residual",
                 "\"value_residual\": true",
                 "\"value_residual\": false",
-            ),
-            (
-                "untied",
-                "\"tie_embeddings\": true",
-                "\"tie_embeddings\": false",
             ),
             ("zero eps", "1e-06", "0"),
             ("malformed number", "1e-06", "1e-"),

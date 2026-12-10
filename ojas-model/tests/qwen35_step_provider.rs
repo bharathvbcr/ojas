@@ -91,6 +91,7 @@ fn base_identity() -> BaseIdentity {
         file_name: BASE_FILE.to_string(),
         sha256: sha,
         quantizer: None,
+        shards: Vec::new(),
     }
 }
 

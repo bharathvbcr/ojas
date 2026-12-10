@@ -240,7 +240,7 @@ fn head<B: Backend>(
     let row_bytes = d * DType::F32.size();
     let last = x.narrow((tn - 1) * row_bytes, &[1, d], &[d, 1])?;
     let h = eval.rms_norm(&last, &params.norm_f, spec.eps())?;
-    eval.linear(&h, &params.tok_emb)
+    eval.linear(&h, params.head())
 }
 
 /// Advance `kv`'s length by the last piece of [`run_pieces`], once the

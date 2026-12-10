@@ -73,6 +73,7 @@ fn checkpoint(step: u64) -> AdapterCheckpoint {
             file_name: "model.safetensors".to_string(),
             sha256: BASE.to_string(),
             quantizer: None,
+            shards: Vec::new(),
         },
         entries: vec![
             entry("m.lora_A.weight", &[4, 3], 0),

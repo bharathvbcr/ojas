@@ -32,14 +32,16 @@ use ojas_core::{
 };
 use ojas_data::CounterRng;
 use ojas_io::{
-    affine_spec_from_config, bf16_to_f32, f16_to_f32, read_affine_quantized, JsonValue,
-    SafeTensors, StDtype,
+    affine_spec_from_config, bf16_to_f32, f16_to_f32, read_affine_quantized, CheckpointView,
+    IoError, JsonValue, SafeTensors, StDtype,
 };
 
 use crate::init::fnv1a;
 use crate::lora::{LoraConfig, LoraSite};
 
-use crate::qwen35::adapters::{verify_base_file, AdapterError, BaseIdentity, QuantStorage};
+use crate::qwen35::adapters::{
+    verify_base_checkpoint, verify_base_file, AdapterError, BaseIdentity, QuantStorage,
+};
 use crate::qwen35::spec::{Qwen35Mixer, Qwen35Spec};
 
 /// A frozen linear weight of the base: held dense (`Dense`, a tensor or a graph value) or, for a
@@ -638,15 +640,43 @@ type Run = (usize, usize);
 /// element count of `shape`, or this refuses before anything is charged or
 /// read. A failed read returns its own error, and the half-decoded output is
 /// dropped with its charge.
-fn load_runs(
-    file: &SafeTensors<'_>,
+/// Unified read surface over a single [`SafeTensors`] file or a sharded
+/// [`CheckpointView`].
+trait WeightFile {
+    fn shard_of(&self, name: &str) -> Result<&SafeTensors<'_>, IoError>;
+    fn has_tensor(&self, name: &str) -> bool;
+}
+
+impl WeightFile for SafeTensors<'_> {
+    fn shard_of(&self, _name: &str) -> Result<&SafeTensors<'_>, IoError> {
+        Ok(self)
+    }
+    fn has_tensor(&self, name: &str) -> bool {
+        self.info(name).is_ok()
+    }
+}
+
+impl WeightFile for CheckpointView {
+    fn shard_of(&self, name: &str) -> Result<&SafeTensors<'_>, IoError> {
+        self.shard(name)
+    }
+    fn has_tensor(&self, name: &str) -> bool {
+        self.tensor_info(name).is_some()
+    }
+}
+
+fn load_runs<F: WeightFile>(
+    file: &F,
     name: &str,
     storage: DType,
     shape: &[usize],
     runs: &[Run],
     budget: &Budget,
 ) -> Result<Tensor, OjasError> {
-    let stored = stored_float(file, name)?;
+    let shard = file
+        .shard_of(name)
+        .map_err(|e| refuse(LOAD_OP, format!("{name}: {e}")))?;
+    let stored = stored_float(shard, name)?;
     let n = covered_runs(name, shape, runs)?;
     // `Scratch::try_extend` takes an infallible writer, so a read error is
     // kept here and returned in place of the short-length refusal it causes.
@@ -654,13 +684,13 @@ fn load_runs(
     let out = match storage {
         DType::F32 => {
             let scratch = Scratch::<f32>::try_extend(n, budget, |out| {
-                failed = decode_runs_f32(file, name, stored, runs, out).err();
+                failed = decode_runs_f32(shard, name, stored, runs, out).err();
             });
             failed.map_or_else(|| Tensor::from_scratch(scratch?, shape), Err)
         }
         DType::Bf16 => {
             let scratch = Scratch::<u16>::try_extend(n, budget, |out| {
-                failed = decode_runs_bf16(file, name, stored, runs, out).err();
+                failed = decode_runs_bf16(shard, name, stored, runs, out).err();
             });
             failed.map_or_else(
                 || Tensor::from_half_scratch(scratch?, DType::Bf16, shape),
@@ -701,15 +731,18 @@ fn covered_runs(name: &str, shape: &[usize], runs: &[Run]) -> Result<usize, Ojas
 /// by [`ojas_core::upload_from`] into the new tensor's storage on `backend`
 /// instead of a host tensor ([`place_hf`]). The run list is checked, and the
 /// stored dtype read, before the backend is called.
-fn place_runs<B: BackendCore + ?Sized>(
+fn place_runs<B: BackendCore + ?Sized, F: WeightFile + Send + Sync + 'static>(
     backend: &B,
-    file: &Arc<SafeTensors<'static>>,
+    file: &Arc<F>,
     name: &str,
     storage: DType,
     shape: &[usize],
     runs: &[Run],
 ) -> Result<Tensor, OjasError> {
-    let stored = stored_float(file, name)?;
+    let shard = file
+        .shard_of(name)
+        .map_err(|e| refuse(LOAD_OP, format!("{name}: {e}")))?;
+    let stored = stored_float(shard, name)?;
     covered_runs(name, shape, runs)?;
     if !matches!(storage, DType::F32 | DType::Bf16) {
         return Err(OjasError::Dtype {
@@ -735,20 +768,22 @@ fn place_runs<B: BackendCore + ?Sized>(
 /// One tensor's runs of a checkpoint, decoded by [`decode_runs_f32`] or
 /// [`decode_runs_bf16`] into whatever storage the backend hands over: the
 /// source behind [`place_runs`].
-struct RunsSource {
-    file: Arc<SafeTensors<'static>>,
+struct RunsSource<F> {
+    file: Arc<F>,
     name: String,
     stored: StDtype,
     runs: Vec<Run>,
 }
 
-impl HostSource for RunsSource {
+impl<F: WeightFile + Send + Sync + 'static> HostSource for RunsSource<F> {
     fn write(&mut self, sink: &mut HostSink<'_>) -> Result<(), OjasError> {
+        let shard = self
+            .file
+            .shard_of(&self.name)
+            .map_err(|e| refuse(LOAD_OP, format!("{}: {e}", self.name)))?;
         match sink {
-            HostSink::F32(s) => decode_runs_f32(&self.file, &self.name, self.stored, &self.runs, s),
-            HostSink::Bf16(s) => {
-                decode_runs_bf16(&self.file, &self.name, self.stored, &self.runs, s)
-            }
+            HostSink::F32(s) => decode_runs_f32(shard, &self.name, self.stored, &self.runs, s),
+            HostSink::Bf16(s) => decode_runs_bf16(shard, &self.name, self.stored, &self.runs, s),
             HostSink::F16(_) => Err(OjasError::Dtype {
                 op: LOAD_OP,
                 expected: DType::Bf16,
@@ -942,7 +977,61 @@ pub fn place_hf<B: BackendCore + ?Sized>(
     };
     load_tower(
         spec,
-        file,
+        file.as_ref(),
+        prefix,
+        linears,
+        table,
+        backend.budget(),
+        false,
+        &read,
+        &mut |r| read(r.name, linears, &r.shape, r.runs),
+    )
+}
+
+/// [`load_hf`] over a single-file or sharded [`CheckpointView`].
+pub fn load_hf_view(
+    spec: &Qwen35Spec,
+    view: &CheckpointView,
+    prefix: &str,
+    linears: DType,
+    table: DType,
+    budget: &Budget,
+) -> Result<Qwen35Params<Tensor>, OjasError> {
+    check_storages(linears, table)?;
+    spec.validate()?;
+    let read = |name: &str, storage: DType, shape: &[usize], runs: &[Run]| {
+        load_runs(view, name, storage, shape, runs, budget)
+    };
+    load_tower(
+        spec,
+        view,
+        prefix,
+        linears,
+        table,
+        budget,
+        false,
+        &read,
+        &mut |r| read(r.name, linears, &r.shape, r.runs),
+    )
+}
+
+/// [`place_hf`] over a single-file or sharded [`CheckpointView`].
+pub fn place_hf_view<B: BackendCore + ?Sized>(
+    backend: &B,
+    spec: &Qwen35Spec,
+    view: &Arc<CheckpointView>,
+    prefix: &str,
+    linears: DType,
+    table: DType,
+) -> Result<Qwen35Params<Tensor>, OjasError> {
+    check_storages(linears, table)?;
+    spec.validate()?;
+    let read = |name: &str, storage: DType, shape: &[usize], runs: &[Run]| {
+        place_runs(backend, view, name, storage, shape, runs)
+    };
+    load_tower(
+        spec,
+        view.as_ref(),
         prefix,
         linears,
         table,
@@ -1014,9 +1103,9 @@ type ReadRuns<'a> = dyn Fn(&str, DType, &[usize], &[Run]) -> Result<Tensor, Ojas
 /// tensor for [`load_hf`], [`place_runs`] straight onto a backend for [`place_hf`]. `budget` is the
 /// one the tensors are charged to, checked for the whole tower before any is read.
 #[allow(clippy::too_many_arguments)]
-fn load_tower<W, E: From<OjasError>>(
+fn load_tower<F: WeightFile, W, E: From<OjasError>>(
     spec: &Qwen35Spec,
-    file: &SafeTensors<'_>,
+    file: &F,
     prefix: &str,
     linears: DType,
     table: DType,
@@ -1038,7 +1127,8 @@ fn load_tower<W, E: From<OjasError>>(
             continue;
         }
         let info = file
-            .info(&want.name)
+            .shard_of(&want.name)
+            .and_then(|s| s.info(&want.name))
             .map_err(|e| refuse(OP, format!("{}: {e}", want.name)))?;
         let got: Vec<usize> = info.shape.iter().map(|&n| n as usize).collect();
         if got != want.shape {
@@ -1201,19 +1291,15 @@ pub fn load_hf_pinned(
     table: DType,
     budget: &Budget,
 ) -> Result<Qwen35Params<Tensor>, AdapterError> {
-    let file = verify_base_file(path, expected)?;
-    let st = SafeTensors::from_file(file).map_err(|e| AdapterError::Unreadable {
-        file: expected.file_name.clone(),
-        detail: e.detail().to_string(),
-    })?;
-    Ok(load_hf(spec, &st, prefix, linears, table, budget)?)
+    let view = verify_base_checkpoint(path, expected)?;
+    Ok(load_hf_view(spec, &view, prefix, linears, table, budget)?)
 }
 
-/// [`load_hf_pinned`] straight onto `backend` ([`place_hf`]): the same pin,
+/// [`load_hf_pinned`] straight onto `backend` ([`place_hf_view`]): the same pin,
 /// checked the same way before anything is allocated or charged, then every
 /// tensor decoded into the backend's own memory, charged to its budget, with
 /// no host tower. Errors as for [`load_hf_pinned`], [`AdapterError::Core`]
-/// from [`place_hf`].
+/// from [`place_hf_view`].
 pub fn place_hf_pinned<B: BackendCore + ?Sized>(
     backend: &B,
     spec: &Qwen35Spec,
@@ -1223,15 +1309,11 @@ pub fn place_hf_pinned<B: BackendCore + ?Sized>(
     linears: DType,
     table: DType,
 ) -> Result<Qwen35Params<Tensor>, AdapterError> {
-    let file = verify_base_file(path, expected)?;
-    let st = SafeTensors::from_file(file).map_err(|e| AdapterError::Unreadable {
-        file: expected.file_name.clone(),
-        detail: e.detail().to_string(),
-    })?;
-    Ok(place_hf(
+    let view = verify_base_checkpoint(path, expected)?;
+    Ok(place_hf_view(
         backend,
         spec,
-        &Arc::new(st),
+        &Arc::new(view),
         prefix,
         linears,
         table,
@@ -1696,6 +1778,29 @@ impl LoraTarget {
         file: &SafeTensors<'_>,
         backend: &B,
     ) -> Result<Tensor, OjasError> {
+        self.merged_bf16_source(spec, site, config, file, backend)
+    }
+
+    /// [`Self::merged_bf16`] over a single-file or sharded [`CheckpointView`].
+    pub fn merged_bf16_view<B: Backend>(
+        &self,
+        spec: &Qwen35Spec,
+        site: &LoraSite<Tensor>,
+        config: &LoraConfig,
+        view: &CheckpointView,
+        backend: &B,
+    ) -> Result<Tensor, OjasError> {
+        self.merged_bf16_source(spec, site, config, view, backend)
+    }
+
+    fn merged_bf16_source<F: WeightFile, B: Backend>(
+        &self,
+        spec: &Qwen35Spec,
+        site: &LoraSite<Tensor>,
+        config: &LoraConfig,
+        file: &F,
+        backend: &B,
+    ) -> Result<Tensor, OjasError> {
         const OP: &str = "qwen35::merged_bf16";
         let rank = config.rank();
         let out: usize = self.out_parts.iter().sum();
@@ -1733,12 +1838,13 @@ impl LoraTarget {
             ));
         }
         let info = file
-            .info(&self.name)
+            .shard_of(&self.name)
+            .and_then(|s| s.info(&self.name))
             .map_err(|e| refuse(OP, format!("{}: {e}", self.name)))?;
         // A packed q8 weight is not merged (W3-D4): the shape check below would refuse it for
         // its `[out, in/4]` words, which names the wrong problem.
         let scales = format!("{}.scales", self.module());
-        if info.dtype == StDtype::U32 || file.names().any(|n| n == scales) {
+        if info.dtype == StDtype::U32 || file.has_tensor(&scales) {
             return Err(OjasError::Unsupported {
                 op: OP,
                 detail: format!(
@@ -1797,6 +1903,25 @@ pub fn lora_targets(
     prefix: &str,
     kinds: &[LoraKind],
 ) -> Result<Vec<LoraTarget>, OjasError> {
+    lora_targets_source(spec, file, prefix, kinds)
+}
+
+/// [`lora_targets`] over a single-file or sharded [`CheckpointView`].
+pub fn lora_targets_view(
+    spec: &Qwen35Spec,
+    view: &CheckpointView,
+    prefix: &str,
+    kinds: &[LoraKind],
+) -> Result<Vec<LoraTarget>, OjasError> {
+    lora_targets_source(spec, view, prefix, kinds)
+}
+
+fn lora_targets_source<F: WeightFile>(
+    spec: &Qwen35Spec,
+    file: &F,
+    prefix: &str,
+    kinds: &[LoraKind],
+) -> Result<Vec<LoraTarget>, OjasError> {
     const OP: &str = "qwen35::lora_targets";
     spec.validate()?;
     if kinds.is_empty() {
@@ -1823,12 +1948,15 @@ pub fn lora_targets(
                 LoraKind::MlpDown => (f, vec![d]),
             };
             let name = format!("{prefix}layers.{layer}.{}.weight", kind.suffix());
-            let info = file.info(&name).map_err(|e| {
-                refuse(
-                    OP,
-                    format!("LoRA target {name} is not in the checkpoint: {e}"),
-                )
-            })?;
+            let info = file
+                .shard_of(&name)
+                .and_then(|s| s.info(&name))
+                .map_err(|e| {
+                    refuse(
+                        OP,
+                        format!("LoRA target {name} is not in the checkpoint: {e}"),
+                    )
+                })?;
             if !matches!(
                 info.dtype,
                 ojas_io::StDtype::F32 | ojas_io::StDtype::BF16 | ojas_io::StDtype::F16
@@ -2046,6 +2174,31 @@ impl Qwen35Lora<LoraSite<Tensor>> {
         backend: &B,
         sink: &mut impl FnMut(&str, Tensor) -> Result<(), OjasError>,
     ) -> Result<(), OjasError> {
+        self.merge_bf16_source(spec, targets, config, file, backend, sink)
+    }
+
+    /// [`Self::merge_bf16`] over a single-file or sharded [`CheckpointView`].
+    pub fn merge_bf16_view<B: Backend>(
+        &self,
+        spec: &Qwen35Spec,
+        targets: &[LoraTarget],
+        config: &LoraConfig,
+        view: &CheckpointView,
+        backend: &B,
+        sink: &mut impl FnMut(&str, Tensor) -> Result<(), OjasError>,
+    ) -> Result<(), OjasError> {
+        self.merge_bf16_source(spec, targets, config, view, backend, sink)
+    }
+
+    fn merge_bf16_source<F: WeightFile, B: Backend>(
+        &self,
+        spec: &Qwen35Spec,
+        targets: &[LoraTarget],
+        config: &LoraConfig,
+        file: &F,
+        backend: &B,
+        sink: &mut impl FnMut(&str, Tensor) -> Result<(), OjasError>,
+    ) -> Result<(), OjasError> {
         const OP: &str = "qwen35::merge_bf16";
         if self.layers.len() != spec.layers.len() {
             return Err(refuse(
@@ -2079,7 +2232,7 @@ impl Qwen35Lora<LoraSite<Tensor>> {
             ));
         }
         for (t, site) in targets.iter().zip(sites) {
-            let merged = t.merged_bf16(spec, site, config, file, backend)?;
+            let merged = t.merged_bf16_source(spec, site, config, file, backend)?;
             sink(&t.name, merged)?;
         }
         Ok(())

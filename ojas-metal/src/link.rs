@@ -1413,6 +1413,10 @@ pub(crate) enum Cmd {
     Gdn {
         x: GdnArgs,
     },
+    /// The gated delta rule's recurrent inference step: `o`, the final state.
+    GdnStep {
+        x: GdnArgs,
+    },
     /// Its backward: `dq`, `dk`, `dv`, `dg`, `dbeta`, then `ds0` when the
     /// forward had an initial state.
     GdnBwd {
@@ -1426,6 +1430,15 @@ pub(crate) enum Cmd {
     Conv1d {
         x: Arg,
         w: Arg,
+        geom: Conv1dGeom,
+    },
+    /// Stateful depthwise causal conv + SiLU over `[batch, seq, channels]`
+    /// with optional `[batch, channels, width - 1]` tail state; returns
+    /// `(y, next_state)`.
+    Conv1dStep {
+        x: Arg,
+        w: Arg,
+        state: Option<Arg>,
         geom: Conv1dGeom,
     },
     /// Its backward: `dx`, then `dw`. `part` is the weight-gradient

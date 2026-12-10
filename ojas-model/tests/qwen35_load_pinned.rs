@@ -26,6 +26,7 @@ fn identity(file_name: &str, sha256: String) -> BaseIdentity {
         file_name: file_name.to_string(),
         sha256,
         quantizer: None,
+        shards: Vec::new(),
     }
 }
 

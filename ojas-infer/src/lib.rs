@@ -23,11 +23,13 @@ mod cache;
 mod decode;
 mod device;
 mod gpt;
+mod qwen35;
 mod sample;
 
 pub use device::{DeviceDecoder, HostTraffic};
 pub use gpt::{argmax_token, BlockWeights, CpuGpt, GptConfig, GptWeights, KvCache};
 pub use ojas_model::{BlockParams, ModelParams, ModelSpec};
+pub use qwen35::{Qwen35Cache, Qwen35Decoder};
 pub use sample::{sample_token, GenerateConfig, SamplingConfig, SplitMix64};
 
 #[doc(hidden)]

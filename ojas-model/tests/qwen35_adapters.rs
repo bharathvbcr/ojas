@@ -108,6 +108,7 @@ fn base(quantizer: Option<QuantizerRecord>) -> BaseIdentity {
         file_name: "Qwen3.5-2B-Base-fakequant-bf16.safetensors".to_string(),
         sha256: BASE.to_string(),
         quantizer,
+        shards: Vec::new(),
     }
 }
 

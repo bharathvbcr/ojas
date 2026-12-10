@@ -48,8 +48,10 @@ const VALUE_RESIDUAL_FORWARD: &str = "value_residual_blend_forward";
 const VALUE_RESIDUAL_BACKWARD: &str = "value_residual_blend_backward";
 const GDN_FORWARD: &str = "chunked_gdn_forward";
 const GDN_BACKWARD: &str = "chunked_gdn_backward";
+const GDN_STEP: &str = "gdn_recurrent_step";
 const CONV1D_FORWARD: &str = "causal_conv1d_silu_forward";
 const CONV1D_BACKWARD: &str = "causal_conv1d_silu_backward";
+const CONV1D_STEP: &str = "causal_conv1d_silu_step";
 const GATED_RMS_FORWARD: &str = "gated_rms_norm_forward";
 const GATED_RMS_BACKWARD: &str = "gated_rms_norm_backward";
 const ROPE_PARTIAL_FORWARD: &str = "rope_partial_forward";
@@ -1106,6 +1108,14 @@ pub fn chunked_gdn_forward_dims(inputs: GdnInputs<'_>) -> Result<GdnDims, OjasEr
     gdn_layout(OP, &inputs)
 }
 
+/// [`crate::BackendModule::gdn_recurrent_step`]: same operands and layout as
+/// [`chunked_gdn_forward_dims`] without backward checkpoints.
+pub fn gdn_recurrent_step_dims(inputs: GdnInputs<'_>) -> Result<GdnDims, OjasError> {
+    const OP: &str = GDN_STEP;
+    f32_operands(OP, &gdn_operands(&inputs))?;
+    gdn_layout(OP, &inputs)
+}
+
 /// [`crate::BackendModule::chunked_gdn_backward`]: the forward's operands, then
 /// `checkpoints`, `grad_output` and `grad_final_state`, all `F32`. Then the
 /// forward's layout, `checkpoints` `[B, H, ceil(T / 64), Dk, Dv]`,
@@ -1215,6 +1225,46 @@ pub fn causal_conv1d_silu_backward_dims(
     f32_operands(OP, &[input, weight, grad_output])?;
     same(OP, input.shape(), grad_output.shape())?;
     conv1d_layout(OP, input, weight)
+}
+
+/// [`crate::BackendModule::causal_conv1d_silu_step`]: `input` `[batch, time,
+/// channels]`, `weight` `[channels, width]` (`width >= 2`), and optional
+/// `state` `[batch, channels, width - 1]`, all `F32`. Returns the validated
+/// [`Conv1dDims`]; the output is `[batch, time, channels]` and the next state
+/// is `[batch, channels, width - 1]`.
+pub fn causal_conv1d_silu_step_dims(
+    input: &Tensor,
+    weight: &Tensor,
+    state: Option<&Tensor>,
+) -> Result<Conv1dDims, OjasError> {
+    const OP: &str = CONV1D_STEP;
+    let mut ops = vec![input, weight];
+    ops.extend(state);
+    f32_operands(OP, &ops)?;
+    let dims = conv1d_layout(OP, input, weight)?;
+    if dims.width < 2 {
+        return Err(refuse(
+            OP,
+            format!(
+                "conv1d step width {} < 2 (no tail state buffer)",
+                dims.width
+            ),
+        ));
+    }
+    let state_shape = [dims.batch, dims.channels, dims.width - 1];
+    if let Some(s) = state {
+        if s.shape() != state_shape {
+            return Err(refuse(
+                OP,
+                format!(
+                    "conv1d state shape {:?} != [batch, channels, width - 1] {state_shape:?}",
+                    s.shape()
+                ),
+            ));
+        }
+    }
+    f32_product(OP, &state_shape)?;
+    Ok(dims)
 }
 
 /// [`crate::BackendModule::gated_rms_norm_forward`]: `input` and `gate` of one

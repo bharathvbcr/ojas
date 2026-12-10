@@ -301,6 +301,90 @@ pub(crate) fn forward(
     Ok(())
 }
 
+/// Recurrent forward into `[output, final_state]` without saving backward
+/// checkpoints. Bit-identical to [`forward`].
+pub(crate) fn forward_step(
+    op: &'static str,
+    budget: &Budget,
+    exec: Exec<'_>,
+    d: GdnDims,
+    x: Operands<'_>,
+    [out, fin]: [&mut [f32]; 2],
+) -> Result<(), OjasError> {
+    let g = Geom::new(op, &d)?;
+    let rows = d.rows();
+    let work = g.work(3);
+    let qk = product(op, &[rows, 2, g.dk])?;
+    let head_major = if g.h == 1 {
+        0
+    } else {
+        product(op, &[rows, g.dv])?
+    };
+    let scratch = qk
+        .checked_add(head_major)
+        .ok_or_else(|| OjasError::OutOfRange {
+            op,
+            detail: "gdn recurrent step scratch length overflows".to_string(),
+        })?;
+    let per_task = product(op, &[g.inflight(exec, work), g.per + 2 * g.dv])?;
+    let charged = scratch
+        .checked_add(per_task)
+        .ok_or_else(|| OjasError::OutOfRange {
+            op,
+            detail: "gdn recurrent step scratch length overflows".to_string(),
+        })?;
+    let _hold = room_for(op, budget, charged)?;
+    let mut qh = l2norm_apply(x.q, g.dk, None);
+    for qv in qh.iter_mut() {
+        *qv *= g.scale;
+    }
+    let kh = l2norm_apply(x.k, g.dk, None);
+    let cancel = exec.pool.cancel_hook();
+    let head = |head: usize, oh: &mut [f32], fh: &mut [f32]| {
+        cancel()?;
+        let mut st = match x.s0 {
+            Some(s0) => s0[head * g.per..(head + 1) * g.per].to_vec(),
+            None => vec![0.0f32; g.per],
+        };
+        let (mut u, mut delta) = (vec![0.0f32; g.dv], vec![0.0f32; g.dv]);
+        for ti in 0..g.t {
+            let row = g.row(head, ti);
+            step(
+                &mut st,
+                &kh[row * g.dk..(row + 1) * g.dk],
+                &x.v[row * g.dv..(row + 1) * g.dv],
+                exp_exact(x.g[row]),
+                x.beta[row],
+                &mut u,
+                &mut delta,
+            );
+            read_columns(
+                &st,
+                &qh[row * g.dk..(row + 1) * g.dk],
+                &mut oh[ti * g.dv..(ti + 1) * g.dv],
+            );
+        }
+        fh.copy_from_slice(&st);
+        Ok(())
+    };
+    if g.h == 1 {
+        let parts: Vec<_> = out
+            .chunks_mut(g.t * g.dv)
+            .zip(fin.chunks_mut(g.per))
+            .collect();
+        fill_parts(exec, work, parts, |i, (oh, fh)| head(i, oh, fh))?;
+    } else {
+        let mut heads_out = vec![0.0f32; rows * g.dv];
+        let parts: Vec<_> = heads_out
+            .chunks_mut(g.t * g.dv)
+            .zip(fin.chunks_mut(g.per))
+            .collect();
+        fill_parts(exec, work, parts, |i, (oh, fh)| head(i, oh, fh))?;
+        to_token_major(&g, &heads_out, out, g.dv);
+    }
+    Ok(())
+}
+
 /// One head's slices of the head-major gradient scratch.
 struct HeadGrads<'a> {
     dq: &'a mut [f32],

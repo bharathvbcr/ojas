@@ -136,6 +136,19 @@ const OP: &str = "DeviceDecoder::forward";
 const DECODE_OP: &str = "DeviceDecoder::decode";
 
 impl<B: Backend> DeviceDecoder<B> {
+    /// Load a single-file or sharded safetensors checkpoint (with embedded
+    /// `ojas.model_spec` or sibling `config.json`) via
+    /// [`ojas_model::load_checkpoint`] and construct a [`DeviceDecoder`] on
+    /// `backend`.
+    pub fn from_checkpoint(
+        backend: B,
+        path: impl AsRef<std::path::Path>,
+        capacity: usize,
+    ) -> Result<Self, OjasError> {
+        let (spec, params) = ojas_model::load_checkpoint(path.as_ref(), backend.budget())?;
+        Self::new(backend, &spec, &params, capacity)
+    }
+
     /// Check `params` against `spec` (as [`crate::CpuGpt::new`] does),
     /// upload every parameter to `backend` and allocate a cache of
     /// `capacity` positions, `1..=spec.max_seq`. Grouped-query attention is

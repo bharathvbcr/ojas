@@ -2227,6 +2227,7 @@ impl Worker {
             Cmd::Vres { v, v0, lam } => self.vres(v, v0, lam, None),
             Cmd::VresBwd { v, v0, lam, gy } => self.vres(v, v0, lam, Some(gy)),
             Cmd::Gdn { x } => self.gdn(x),
+            Cmd::GdnStep { x } => self.gdn_step(x),
             Cmd::GdnBwd {
                 x,
                 ckpt,
@@ -2234,6 +2235,7 @@ impl Worker {
                 d_fin,
             } => self.gdn_bwd(x, ckpt, d_o, d_fin),
             Cmd::Conv1d { x, w, geom } => self.conv1d(x, w, geom),
+            Cmd::Conv1dStep { x, w, state, geom } => self.conv1d_step(x, w, state, geom),
             Cmd::Conv1dBwd {
                 x,
                 w,
@@ -5023,6 +5025,40 @@ impl Worker {
         Ok(self.keep(vec![o, fin, ckpt]))
     }
 
+    fn gdn_step(&mut self, x: GdnArgs) -> Res<Reply> {
+        const OP: &str = "gdn_recurrent_step";
+        let (dims, [q, k, v, g, beta], s0) = self.gdn_views(&x)?;
+        let (tok, key, val, state) = Self::gdn_shapes(&dims);
+        let o = self.fresh(val.iter().product())?;
+        let fin = self.fresh(state.iter().product())?;
+        let ckpt = self.fresh(dims.checkpoint_shape().iter().product())?;
+        let st = self.status(OP)?;
+        for input in [&q, &k, &v, &g, &beta].into_iter().chain(s0.as_ref()) {
+            self.check(&st, input, ST_IN)?;
+        }
+        let s0_t = s0.as_ref().map(|s| self.tt(s, &state)).transpose()?;
+        gdn_train_forward(
+            &self.rt,
+            dims,
+            GdnTrainInputs {
+                q: &self.tt(&q, &key)?,
+                k: &self.tt(&k, &key)?,
+                v: &self.tt(&v, &val)?,
+                g: &self.tt(&g, &tok)?,
+                beta: &self.tt(&beta, &tok)?,
+                s0: s0_t.as_ref(),
+            },
+            &self.tt(&o, &val)?,
+            Some(&self.tt(&fin, &state)?),
+            &self.tt(&ckpt, &dims.checkpoint_shape())?,
+        )
+        .map_err(metal_err)?;
+        for out in [&o, &fin] {
+            self.check(&st, out, ST_OUT)?;
+        }
+        Ok(self.keep(vec![o, fin]))
+    }
+
     fn gdn_bwd(&mut self, x: GdnArgs, ckpt: Arg, d_o: Arg, d_fin: Option<Arg>) -> Res<Reply> {
         const OP: &str = "chunked_gdn_backward";
         let (dims, [q, k, v, g, beta], s0) = self.gdn_views(&x)?;
@@ -5154,6 +5190,49 @@ impl Worker {
         }
         self.check(&st, &y, ST_OUT)?;
         Ok(self.keep(vec![y]))
+    }
+
+    /// Stateful `tessl::qwen35::conv1d_silu` carrying `[B, C, K - 1]` tail
+    /// state (oldest-first).
+    fn conv1d_step(&mut self, x: Arg, w: Arg, state: Option<Arg>, g: Conv1dGeom) -> Res<Reply> {
+        const OP: &str = "causal_conv1d_silu_step";
+        let [xv, wv] = self.wholes([x, w])?;
+        let sv = match state {
+            Some(s) => {
+                let [v] = self.wholes([s])?;
+                Some(v)
+            }
+            None => None,
+        };
+        let tail = (g.width - 1) as usize;
+        let state_elems = (g.batch as usize) * (g.channels as usize) * tail;
+        let y = self.fresh(xv.n)?;
+        let ns = self.fresh(state_elems)?;
+        let st = self.status(OP)?;
+        for v in [&xv, &wv].into_iter().chain(sv.as_ref()) {
+            self.check(&st, v, ST_IN)?;
+        }
+        let state_in = match &sv {
+            Some(s) => StateIn::PerBatch(&s.buf),
+            None => StateIn::Zero,
+        };
+        conv1d_silu(
+            &self.rt,
+            Cols::dense(&xv.buf, g.channels),
+            &wv.buf,
+            g.width,
+            state_in,
+            &y.buf,
+            Some(&ns.buf),
+            g.batch,
+            g.seq,
+            g.channels,
+        )
+        .map_err(metal_err)?;
+        for out in [&y, &ns] {
+            self.check(&st, out, ST_OUT)?;
+        }
+        Ok(self.keep(vec![y, ns]))
     }
 
     fn conv1d_bwd(&mut self, args: [Arg; 3], g: Conv1dGeom, part: usize) -> Res<Reply> {

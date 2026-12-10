@@ -412,7 +412,7 @@ pub fn forward_logits<G: Graph>(
     rope: &Rope,
 ) -> Result<G::V, OjasError> {
     let h = forward_hidden(g, spec, params, ids, rope)?;
-    g.linear(&h, &params.tok_emb)
+    g.linear(&h, params.head())
 }
 
 /// Mean cross-entropy of the next-token `targets` through the fused tied
@@ -443,5 +443,5 @@ pub fn forward_loss<G: Graph>(
     let targets = targets.reshape(&[rows])?;
     let h = hidden(g, spec, params, ids, rope, activations)?;
     let h = g.reshape(&h, &[rows, spec.n_embd])?;
-    g.lin_ce(&h, &params.tok_emb, &targets, ignore, chunk)
+    g.lin_ce(&h, params.head(), &targets, ignore, chunk)
 }

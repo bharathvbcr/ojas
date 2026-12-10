@@ -189,6 +189,48 @@ fn gdn_fwd_step(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) n
     }
 }
 
+// Recurrent forward over tokens [t0, t1) without backward checkpoints.
+// Words: 0 lanes (B * H * Dv), 1 dk, 2 dv, 3 heads, 4 T, 5 t0, 6 t1, 7 scale bits.
+// x0 = tok. y0 = state [B, H, Dk, Dv] updated in place, y1 = out [B, T, H, Dv].
+@compute @workgroup_size(256, 1, 1)
+fn gdn_step_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = lane_index(wg, nwg, lid);
+    if (i >= pw(0u)) { return; }
+    let dk = pw(1u);
+    let dv = pw(2u);
+    let heads = pw(3u);
+    let time = pw(4u);
+    let bh = i / dv;
+    let j = i % dv;
+    let b = bh / heads;
+    let h = bh % heads;
+    let ts = 2u * dk + dv + 2u;
+    let scale = pf(7u);
+    for (var ti = pw(5u); ti < pw(6u); ti = ti + 1u) {
+        let row = (b * time + ti) * heads + h;
+        let tb = row * ts;
+        let a = exp(x0[tb + 2u * dk + dv]);
+        var acc = 0.0;
+        for (var ik = 0u; ik < dk; ik = ik + 1u) {
+            let at = (bh * dk + ik) * dv + j;
+            let s = y0[at] * a;
+            y0[at] = s;
+            acc = acc + s * x0[tb + dk + ik];
+        }
+        let u = x0[tb + 2u * dk + j] - acc;
+        let delta = x0[tb + 2u * dk + dv + 1u] * u;
+        var o = 0.0;
+        for (var ik = 0u; ik < dk; ik = ik + 1u) {
+            let at = (bh * dk + ik) * dv + j;
+            let s = y0[at] + x0[tb + dk + ik] * delta;
+            report(s);
+            y0[at] = s;
+            o = o + s * (x0[tb + ik] * scale);
+        }
+        put1(row * dv + j, o);
+    }
+}
+
 // The state entering each token of chunk c, from its checkpoint, for the
 // backward. Words: 0 lanes, 1 dk, 2 dv, 3 heads, 4 T, 5 t0, 6 t1, 7 chunks,
 // 8 chunk index, 9 ws tokens (min(T, 64)). x0 = tok, x1 = checkpoints.

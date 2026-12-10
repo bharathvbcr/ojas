@@ -14,26 +14,27 @@ use ojas_core::{
     tanh_backward_dims, tanh_forward_dims, AffineGrad, LinearDims,
 };
 use ojas_core::{
-    causal_conv1d_silu_backward_dims, causal_conv1d_silu_forward_dims, clip_scale,
-    gated_rms_norm_backward_dims, gated_rms_norm_forward_dims, gdn_log_decay_backward_dims,
-    gdn_log_decay_forward_dims, rope_partial_backward_dims, rope_partial_forward_dims,
-    sigmoid_backward_dims, sigmoid_forward_dims, AdamWConfig, BackendCore, BackendFloat, BackendId,
-    BackendInt, BackendModule, Budget, DType, GatedRmsGrad, GdnDecayGrad, GdnForward, GdnGrad,
-    GdnInputs, MuonNs5Config, Numerics, OjasError, OptimizerKind, PerHeadGateGrad, Tensor,
-    ValueResidualGrad,
+    causal_conv1d_silu_backward_dims, causal_conv1d_silu_forward_dims,
+    causal_conv1d_silu_step_dims, clip_scale, gated_rms_norm_backward_dims,
+    gated_rms_norm_forward_dims, gdn_log_decay_backward_dims, gdn_log_decay_forward_dims,
+    rope_partial_backward_dims, rope_partial_forward_dims, sigmoid_backward_dims,
+    sigmoid_forward_dims, AdamWConfig, BackendCore, BackendFloat, BackendId, BackendInt,
+    BackendModule, Budget, DType, GatedRmsGrad, GdnDecayGrad, GdnForward, GdnGrad, GdnInputs,
+    MuonNs5Config, Numerics, OjasError, OptimizerKind, PerHeadGateGrad, Tensor, ValueResidualGrad,
 };
 // Every op below runs its `ojas_core::shapes` validator before it checks
 // values, copies an input or charges the budget (docs/shape-contract.md).
 use ojas_core::{
     attention_backward_dims, attention_forward_dims, attention_forward_saving_dims,
     causal_sdpa_backward_dims, causal_sdpa_forward_dims, chunked_gdn_backward_dims,
-    chunked_gdn_forward_dims, linear_backward_dims, linear_forward_dims, mul_backward_dims,
-    mul_forward_dims, per_head_sigmoid_gate_backward_dims, per_head_sigmoid_gate_forward_dims,
-    residual_add_backward_dims, residual_add_forward_dims, rms_norm_backward_dims,
-    rms_norm_forward_dims, rms_qk_norm_backward_dims, rms_qk_norm_forward_dims,
-    rms_qkv_norm_forward_dims, rope_half_split_backward_dims, rope_half_split_forward_dims,
-    silu_backward_dims, silu_forward_dims, value_residual_blend_backward_dims,
-    value_residual_blend_forward_dims, AttentionDims, AttentionGrad, AttentionOpts, RmsDims,
+    chunked_gdn_forward_dims, gdn_recurrent_step_dims, linear_backward_dims, linear_forward_dims,
+    mul_backward_dims, mul_forward_dims, per_head_sigmoid_gate_backward_dims,
+    per_head_sigmoid_gate_forward_dims, residual_add_backward_dims, residual_add_forward_dims,
+    rms_norm_backward_dims, rms_norm_forward_dims, rms_qk_norm_backward_dims,
+    rms_qk_norm_forward_dims, rms_qkv_norm_forward_dims, rope_half_split_backward_dims,
+    rope_half_split_forward_dims, silu_backward_dims, silu_forward_dims,
+    value_residual_blend_backward_dims, value_residual_blend_forward_dims, AttentionDims,
+    AttentionGrad, AttentionOpts, RmsDims,
 };
 use ojas_core::{
     avg_pool2d_backward_dims, avg_pool2d_forward_dims, batch_norm_backward_dims,
@@ -64,9 +65,9 @@ use crate::gdn::{self, GradsOut, Operands as GdnOperands};
 use crate::gemm::whole_call;
 use crate::gemma_ops;
 use crate::hybrid::{
-    conv1d_silu_backward, conv1d_silu_forward, gated_rms_backward, gated_rms_forward,
-    gdn_log_decay_backward, gdn_log_decay_forward, rope_partial, sigmoid_backward, sigmoid_forward,
-    Turn,
+    conv1d_silu_backward, conv1d_silu_forward, conv1d_silu_step, gated_rms_backward,
+    gated_rms_forward, gdn_log_decay_backward, gdn_log_decay_forward, rope_partial,
+    sigmoid_backward, sigmoid_forward, Turn,
 };
 use crate::layout::{concat, fill, permute, slice, slice_backward};
 use crate::linalg::{
@@ -1483,6 +1484,22 @@ impl BackendModule for CpuBackend {
         }
     }
 
+    fn gdn_recurrent_step(&self, inputs: GdnInputs<'_>) -> Result<(Tensor, Tensor), OjasError> {
+        const OP: &str = "gdn_recurrent_step";
+        let dims = gdn_recurrent_step_dims(inputs)?;
+        let exec = self.exec();
+        let x = gdn_operands(OP, exec, inputs)?;
+        let out_shape = inputs.v.shape();
+        let [output, final_state] = fill_outs(
+            OP,
+            &self.budget,
+            exec,
+            [out_shape, &dims.state_shape()],
+            |outs| gdn::forward_step(OP, &self.budget, exec, dims, x, outs),
+        )?;
+        Ok((output, final_state))
+    }
+
     fn causal_conv1d_silu_forward(
         &self,
         input: &Tensor,
@@ -1507,6 +1524,22 @@ impl BackendModule for CpuBackend {
         let [x, w, gy] = f32_operands(OP, exec, [input, weight, grad_output])?;
         let shapes = [input.shape(), weight.shape()];
         conv1d_silu_backward(OP, &self.budget, exec, dims, x, w, gy, shapes)
+    }
+
+    fn causal_conv1d_silu_step(
+        &self,
+        input: &Tensor,
+        weight: &Tensor,
+        state: Option<&Tensor>,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        const OP: &str = "causal_conv1d_silu_step";
+        let dims = causal_conv1d_silu_step_dims(input, weight, state)?;
+        let exec = self.exec();
+        let mut ops = vec![input, weight];
+        ops.extend(state);
+        let slices = check_f32s(OP, exec, &ops)?;
+        let (x, w, st) = (slices[0], slices[1], slices.get(2).copied());
+        conv1d_silu_step(OP, &self.budget, exec, dims, x, w, st, input.shape())
     }
 
     fn gated_rms_norm_forward(

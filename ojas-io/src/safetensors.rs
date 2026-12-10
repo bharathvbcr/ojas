@@ -985,8 +985,33 @@ impl CheckpointView {
         }
     }
 
+    /// Wrap an already-opened single [`SafeTensors`] file as a one-shard view.
+    pub fn from_single(what: String, st: SafeTensors<'static>) -> Self {
+        let owner = st.names().map(|n| (n.to_string(), 0)).collect();
+        Self {
+            what,
+            shards: vec![st],
+            owner,
+        }
+    }
+
     pub fn shard_count(&self) -> usize {
         self.shards.len()
+    }
+
+    /// The opened shards, in index order (or the single file).
+    pub fn shards(&self) -> &[SafeTensors<'static>] {
+        &self.shards
+    }
+
+    /// `__metadata__` from the first shard, if any.
+    pub fn metadata(&self) -> Option<&BTreeMap<String, String>> {
+        self.shards.first().map(SafeTensors::metadata)
+    }
+
+    /// Read an F32, BF16 or F16 tensor as f32 via [`SafeTensors::read_f32_widened`].
+    pub fn read_f32_widened(&self, name: &str) -> Result<(Vec<u64>, Vec<f32>), IoError> {
+        self.shard(name)?.read_f32_widened(name)
     }
 
     /// Tensor bytes the shards' headers declare in total. What a caller

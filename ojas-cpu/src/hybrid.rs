@@ -47,6 +47,38 @@ fn conv_pre(d: Conv1dDims, x: &[f32], w: &[f32], b: usize, t: usize, c: usize) -
     acc
 }
 
+/// The conv's pre-activation at `(b, t, c)` with an optional `[B, C, K - 1]`
+/// oldest-first tail state: taps `j` ascending, missing history zero.
+fn conv_pre_with_state(
+    d: Conv1dDims,
+    x: &[f32],
+    w: &[f32],
+    state: Option<&[f32]>,
+    b: usize,
+    t: usize,
+    c: usize,
+) -> f32 {
+    let Conv1dDims {
+        time,
+        channels,
+        width,
+        ..
+    } = d;
+    let tail = width - 1;
+    let mut acc = 0.0f32;
+    for j in 0..width {
+        let val = if let Some(src) = (t + j).checked_sub(tail) {
+            x[(b * time + src) * channels + c]
+        } else if let Some(st) = state {
+            st[(b * channels + c) * tail + (t + j)]
+        } else {
+            continue;
+        };
+        acc += w[c * width + j] * val;
+    }
+    acc
+}
+
 /// [`ojas_core::BackendModule::causal_conv1d_silu_forward`].
 pub(crate) fn conv1d_silu_forward(
     op: &'static str,
@@ -67,6 +99,51 @@ pub(crate) fn conv1d_silu_forward(
         }
         Ok(())
     })
+}
+
+/// [`ojas_core::BackendModule::causal_conv1d_silu_step`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn conv1d_silu_step(
+    op: &'static str,
+    budget: &Budget,
+    exec: Exec<'_>,
+    d: Conv1dDims,
+    x: &[f32],
+    w: &[f32],
+    state: Option<&[f32]>,
+    out_shape: &[usize],
+) -> Result<(Tensor, Tensor), OjasError> {
+    let tail = d.width - 1;
+    let state_shape = [d.batch, d.channels, tail];
+    let rows = d.batch * d.time;
+    let state_rows = d.batch * d.channels;
+    let [out, next_state] = fill_outs(op, budget, exec, [out_shape, &state_shape], |[y, ns]| {
+        scoped::rows_into(exec, y, rows, d.channels, |range, part| {
+            for (local, row) in range.enumerate() {
+                let (b, t) = (row / d.time, row % d.time);
+                for c in 0..d.channels {
+                    let pre = conv_pre_with_state(d, x, w, state, b, t, c);
+                    part[local * d.channels + c] = silu_and_slope(pre).0;
+                }
+            }
+            Ok(())
+        })?;
+        scoped::rows_into(exec, ns, state_rows, tail, |range, part| {
+            for (local, row) in range.enumerate() {
+                let (b, c) = (row / d.channels, row % d.channels);
+                for s in 0..tail {
+                    part[local * tail + s] = if let Some(src) = (d.time + s).checked_sub(tail) {
+                        x[(b * d.time + src) * d.channels + c]
+                    } else {
+                        state.map_or(0.0, |st| st[row * tail + (d.time + s)])
+                    };
+                }
+            }
+            Ok(())
+        })?;
+        Ok(())
+    })?;
+    Ok((out, next_state))
 }
 
 /// [`ojas_core::BackendModule::causal_conv1d_silu_backward`]: `(grad_input,
