@@ -47,6 +47,7 @@ type category struct {
 }
 
 var categories = []category{
+	{"handbook", "Handbook", "Onboarding guides covering setup, usage, contracts, and known limits."},
 	{"design", "Design and contracts", "How the engine is put together and the rules every backend follows."},
 	{"status", "Status and plans", "What passes today, what is planned, and the limits that remain."},
 	{"bench", "Benchmarks", "Raw tables and commands behind the numbers on the home page."},
@@ -108,6 +109,10 @@ func run(check bool) error {
 	if err != nil {
 		return err
 	}
+	facts, err := loadSourceFacts(members)
+	if err != nil {
+		return err
+	}
 	docs, err := collect(tracked, members)
 	if err != nil {
 		return err
@@ -117,7 +122,7 @@ func run(check bool) error {
 		bySrc[d.Src] = d
 	}
 	files := map[string][]byte{}
-	// Count-bearing sources are regenerated first; the pages render the
+	// Count- and fact-bearing sources are regenerated first; the pages render the
 	// regenerated text, so a page can never show a number its source does not.
 	sources := map[string]string{}
 	for _, p := range countFiles {
@@ -138,6 +143,32 @@ func run(check bool) error {
 		}
 		if hits := unmarkedCounts(gen); len(hits) > 0 {
 			return fmt.Errorf("%s: unmarked count outside a <!--count:KEY--> span (%s); take the number from %s through a span, or drop it", p, strings.Join(hits, "; "), testRunsPath)
+		}
+		sources[p] = gen
+		files[p] = []byte(gen)
+	}
+	for _, p := range factFiles {
+		text, ok := sources[p]
+		if !ok {
+			raw, err := os.ReadFile(p)
+			if err != nil {
+				if os.IsNotExist(err) {
+					continue
+				}
+				return err
+			}
+			text = string(raw)
+		}
+		esc := func(v string) string { return v }
+		if strings.HasSuffix(p, ".html") {
+			esc = html.EscapeString
+		}
+		gen, _, err := applyFactsWith(text, facts, esc)
+		if err != nil {
+			return fmt.Errorf("%s: %w", p, err)
+		}
+		if hits := unmarkedFacts(gen); len(hits) > 0 {
+			return fmt.Errorf("%s: unmarked capability count outside a <!--fact:KEY--> span (%s); derive it from source through a span, or drop it", p, strings.Join(hits, "; "))
 		}
 		sources[p] = gen
 		files[p] = []byte(gen)
@@ -291,6 +322,22 @@ func collect(tracked trackedSet, members []string) ([]*doc, error) {
 		}
 		out = append(out, &doc{Slug: slug, Src: filepath.ToSlash(p), Cat: cat})
 	}
+	hbMds, err := filepath.Glob("docs/handbook/*.md")
+	if err != nil {
+		return nil, err
+	}
+	for _, p := range hbMds {
+		slash := filepath.ToSlash(p)
+		if _, ok := tracked[slash]; !ok {
+			continue
+		}
+		base := strings.TrimSuffix(filepath.Base(p), ".md")
+		slug := "handbook-" + base
+		if base == "README" {
+			slug = "handbook"
+		}
+		out = append(out, &doc{Slug: slug, Src: slash, Cat: "handbook"})
+	}
 	for _, dir := range members {
 		p := dir + "/README.md"
 		if _, ok := tracked[p]; !ok {
@@ -307,6 +354,9 @@ func collect(tracked trackedSet, members []string) ([]*doc, error) {
 		a, b := out[i], out[j]
 		if a.Cat != b.Cat {
 			return order[a.Cat] < order[b.Cat]
+		}
+		if (a.Slug == "handbook") != (b.Slug == "handbook") {
+			return a.Slug == "handbook"
 		}
 		if (a.Slug == "readme") != (b.Slug == "readme") {
 			return a.Slug == "readme"
@@ -1403,6 +1453,380 @@ func applyCountsWith(text string, t *testRuns, esc func(string) string) (string,
 		}
 		n++
 		return "<!--count:" + key + "-->" + esc(v) + "<!--/count-->"
+	})
+	return out, n, firstErr
+}
+
+// ---------------------------------------------------------------- source facts
+
+// factFiles are the sources that carry source-derived capability fact markers.
+var factFiles = []string{
+	"site/index.html",
+	"README.md",
+	"docs/backends.md",
+	"docs/op-coverage.md",
+	"docs/handbook/limitations-and-known-issues.md",
+}
+
+// sourceFacts holds live capability and workspace facts extracted directly
+// from Rust source files and workspace Cargo.toml manifests.
+type sourceFacts struct {
+	BackendMethods      int
+	CpuOverrides        int
+	MetalOverrides      int
+	WgpuOverrides       int
+	MetalMaxHeadDim     int
+	MetalMaxGenHeadDim  int
+	SiblingPathDeps     []string // sorted unique sibling repo paths (e.g. "../../tessl")
+	RequiredSiblings    []string // sorted unique sibling repo names (e.g. "gusset", "tessl")
+}
+
+func loadSourceFacts(members []string) (*sourceFacts, error) {
+	f := &sourceFacts{}
+
+	coreSrc, err := os.ReadFile("ojas-core/src/backend.rs")
+	if err != nil {
+		return nil, fmt.Errorf("source facts: %w", err)
+	}
+	methods, err := extractBackendMethodCount(string(coreSrc))
+	if err != nil {
+		return nil, fmt.Errorf("ojas-core/src/backend.rs: %w", err)
+	}
+	f.BackendMethods = methods
+
+	cpuSrc, err := os.ReadFile("ojas-cpu/src/backend.rs")
+	if err != nil {
+		return nil, fmt.Errorf("source facts: %w", err)
+	}
+	f.CpuOverrides = countBackendOverrides(string(cpuSrc), "CpuBackend")
+
+	metalSrc, err := os.ReadFile("ojas-metal/src/backend.rs")
+	if err != nil {
+		return nil, fmt.Errorf("source facts: %w", err)
+	}
+	f.MetalOverrides = countBackendOverrides(string(metalSrc), "MetalBackend")
+
+	wgpuSrc, err := os.ReadFile("ojas-wgpu/src/backend.rs")
+	if err != nil {
+		return nil, fmt.Errorf("source facts: %w", err)
+	}
+	f.WgpuOverrides = countBackendOverrides(string(wgpuSrc), "WgpuBackend")
+
+	metalLib, _ := os.ReadFile("ojas-metal/src/lib.rs")
+	maxHD, maxGenHD, err := extractMetalHeadDims(string(metalLib), string(coreSrc))
+	if err != nil {
+		return nil, fmt.Errorf("source facts: %w", err)
+	}
+	f.MetalMaxHeadDim = maxHD
+	f.MetalMaxGenHeadDim = maxGenHD
+
+	paths, names, err := extractSiblingDeps(members)
+	if err != nil {
+		return nil, fmt.Errorf("source facts: %w", err)
+	}
+	f.SiblingPathDeps = paths
+	f.RequiredSiblings = names
+
+	return f, nil
+}
+
+var (
+	reBackendMethodEntry = regexp.MustCompile(`^\s+(?:op|pure)\s+fn\s+[a-z_0-9]+`)
+	reImplBackendHead    = regexp.MustCompile(`^impl\s+Backend(?:Core|Float|Int|Module)\s+for\s+([A-Za-z_][A-Za-z0-9_]*)`)
+	reImplFn             = regexp.MustCompile(`^    fn\s+([a-z_0-9]+)`)
+	rePathDep            = regexp.MustCompile(`\bpath\s*=\s*(?:"([^"]+)"|'([^']+)')`)
+)
+
+// extractBackendMethodCount counts `(op|pure) fn <name>` entries inside
+// `macro_rules! with_backend_methods` in ojas-core/src/backend.rs.
+func extractBackendMethodCount(src string) (int, error) {
+	lines := splitLines(src)
+	inMacro := false
+	depth := 0
+	count := 0
+	for _, line := range lines {
+		if !inMacro {
+			if strings.Contains(line, "macro_rules! with_backend_methods") {
+				inMacro = true
+				depth += strings.Count(line, "{") - strings.Count(line, "}")
+			}
+			continue
+		}
+		if reBackendMethodEntry.MatchString(line) {
+			count++
+		}
+		depth += strings.Count(line, "{") - strings.Count(line, "}")
+		if depth <= 0 {
+			break
+		}
+	}
+	if !inMacro || count == 0 {
+		return 0, fmt.Errorf("could not extract Backend methods from with_backend_methods!")
+	}
+	return count, nil
+}
+
+// countBackendOverrides counts `    fn <name>` declarations inside
+// `impl Backend(Core|Float|Int|Module) for <ty>` blocks.
+func countBackendOverrides(src, ty string) int {
+	lines := splitLines(src)
+	inImpl := false
+	count := 0
+	for _, line := range lines {
+		if m := reImplBackendHead.FindStringSubmatch(line); m != nil && m[1] == ty {
+			inImpl = true
+			continue
+		}
+		if inImpl {
+			if strings.HasPrefix(line, "}") {
+				inImpl = false
+				continue
+			}
+			if reImplFn.MatchString(line) {
+				count++
+			}
+		}
+	}
+	return count
+}
+
+func extractU32Const(src, name string) (int, bool) {
+	re := regexp.MustCompile(`pub\s+const\s+` + regexp.QuoteMeta(name) + `\s*:\s*u32\s*=\s*(\d+)\s*;`)
+	if m := re.FindStringSubmatch(src); m != nil {
+		var v int
+		if _, err := fmt.Sscanf(m[1], "%d", &v); err == nil {
+			return v, true
+		}
+	}
+	return 0, false
+}
+
+func extractDocHeadDim(src, name string) (int, bool) {
+	re := regexp.MustCompile("`" + regexp.QuoteMeta(name) + "`\\s*\\((\\d+)\\)")
+	if m := re.FindStringSubmatch(src); m != nil {
+		var v int
+		if _, err := fmt.Sscanf(m[1], "%d", &v); err == nil {
+			return v, true
+		}
+	}
+	return 0, false
+}
+
+// extractMetalHeadDims extracts METAL_MAX_HEAD_DIM and METAL_MAX_GENERAL_HEAD_DIM.
+// It checks `pub const` definitions in ojas-metal/src/lib.rs first, then
+// ojas-core/src/backend.rs (where the constants are defined), and falls back to
+// doc comments in ojas-metal/src/lib.rs.
+func extractMetalHeadDims(metalLib, coreBackend string) (maxDim, maxGenDim int, err error) {
+	find := func(name string) (int, bool) {
+		if v, ok := extractU32Const(metalLib, name); ok {
+			return v, true
+		}
+		if v, ok := extractU32Const(coreBackend, name); ok {
+			return v, true
+		}
+		if v, ok := extractDocHeadDim(metalLib, name); ok {
+			return v, true
+		}
+		return 0, false
+	}
+	var ok1, ok2 bool
+	maxDim, ok1 = find("METAL_MAX_HEAD_DIM")
+	maxGenDim, ok2 = find("METAL_MAX_GENERAL_HEAD_DIM")
+	if !ok1 || !ok2 {
+		return 0, 0, fmt.Errorf("could not extract METAL_MAX_HEAD_DIM and METAL_MAX_GENERAL_HEAD_DIM")
+	}
+	return maxDim, maxGenDim, nil
+}
+
+// extractSiblingDeps scans workspace member Cargo.toml manifests for path
+// dependencies that leave the repository root (sibling checkouts).
+func extractSiblingDeps(members []string) (paths, names []string, err error) {
+	pathSet := map[string]bool{}
+	nameSet := map[string]bool{}
+	for _, member := range members {
+		raw, err := os.ReadFile(filepath.Join(member, "Cargo.toml"))
+		if err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			return nil, nil, err
+		}
+		p, n := parseSiblingPathDeps(member, string(raw))
+		for _, dep := range p {
+			pathSet[dep] = true
+		}
+		for _, nm := range n {
+			nameSet[nm] = true
+		}
+	}
+	for p := range pathSet {
+		paths = append(paths, p)
+	}
+	for n := range nameSet {
+		names = append(names, n)
+	}
+	sort.Strings(paths)
+	sort.Strings(names)
+	return paths, names, nil
+}
+
+// parseSiblingPathDeps extracts sibling path dependencies from a single
+// member's Cargo.toml content.
+func parseSiblingPathDeps(member, cargoToml string) (paths, names []string) {
+	inDeps := false
+	for _, rawLine := range splitLines(cargoToml) {
+		line := strings.TrimSpace(rawLine)
+		if idx := strings.IndexByte(line, '#'); idx >= 0 {
+			line = strings.TrimSpace(line[:idx])
+		}
+		if line == "" {
+			continue
+		}
+		if strings.HasPrefix(line, "[") && !strings.HasPrefix(line, "[[") {
+			end := strings.IndexByte(line, ']')
+			if end > 0 {
+				hdr := strings.TrimSpace(line[1:end])
+				inDeps = hdr == "dependencies" || hdr == "dev-dependencies" || hdr == "build-dependencies" ||
+					strings.HasSuffix(hdr, ".dependencies") || strings.HasSuffix(hdr, ".dev-dependencies") || strings.HasSuffix(hdr, ".build-dependencies")
+			}
+			continue
+		}
+		if !inDeps {
+			continue
+		}
+		for _, m := range rePathDep.FindAllStringSubmatch(line, -1) {
+			depPath := m[1]
+			if depPath == "" {
+				depPath = m[2]
+			}
+			resolved := path.Clean(path.Join(member, depPath))
+			if resolved == ".." || strings.HasPrefix(resolved, "../") {
+				paths = append(paths, depPath)
+				// Extract the sibling repo name from the resolved path (first non-".." segment,
+				// or the segment after "devtools"/"research" when nested).
+				parts := strings.Split(resolved, "/")
+				var segs []string
+				for _, s := range parts {
+					if s != "" && s != ".." {
+						segs = append(segs, s)
+					}
+				}
+				if len(segs) > 0 {
+					repoName := segs[0]
+					if (repoName == "devtools" || repoName == "research") && len(segs) > 1 {
+						repoName = segs[1]
+					}
+					names = append(names, repoName)
+				}
+			}
+		}
+	}
+	return paths, names
+}
+
+func (f *sourceFacts) value(key string) (string, error) {
+	switch key {
+	case "backend.methods":
+		return fmt.Sprint(f.BackendMethods), nil
+	case "backend.cpu.overrides":
+		return fmt.Sprint(f.CpuOverrides), nil
+	case "backend.cpu.defaults":
+		return fmt.Sprint(f.BackendMethods - f.CpuOverrides), nil
+	case "backend.metal.overrides":
+		return fmt.Sprint(f.MetalOverrides), nil
+	case "backend.metal.defaults":
+		return fmt.Sprint(f.BackendMethods - f.MetalOverrides), nil
+	case "backend.wgpu.overrides":
+		return fmt.Sprint(f.WgpuOverrides), nil
+	case "backend.wgpu.defaults":
+		return fmt.Sprint(f.BackendMethods - f.WgpuOverrides), nil
+	case "metal.max_head_dim":
+		return fmt.Sprint(f.MetalMaxHeadDim), nil
+	case "metal.max_general_head_dim":
+		return fmt.Sprint(f.MetalMaxGenHeadDim), nil
+	case "siblings.required":
+		return strings.Join(f.RequiredSiblings, ", "), nil
+	case "siblings.paths":
+		return strings.Join(f.SiblingPathDeps, ", "), nil
+	}
+	return "", fmt.Errorf("unknown fact key %q", key)
+}
+
+// factRe matches <!--fact:KEY-->old text<!--/fact-->.
+var factRe = regexp.MustCompile(`(?s)<!--fact:([A-Za-z0-9._-]+)-->(.*?)<!--/fact-->`)
+
+// unmarkedFactRe matches prose that hardcodes Backend/trait method totals or
+// per-backend override ratios outside a <!--fact:KEY--> span.
+var unmarkedFactRe = regexp.MustCompile(`\b\d+\s+(?:of\s+(?:the\s+)?)?(?:\d+\s+)?(?:` + "`?" + `Backend` + "`?" + `|trait)\s+methods?\b|\b\d+\s+of\s+(?:the\s+)?\d+\s+methods?\b|\b(?:CPU|Metal|wgpu)\s+overrides?\s+\d+(?:\s+of\s+(?:the\s+)?\d+)?\b`)
+
+// unmarkedFacts lists, as "line N: text", every hardcoded Backend method count
+// in text that sits outside a <!--fact:KEY--> span.
+func unmarkedFacts(text string) []string {
+	bare := factRe.ReplaceAllStringFunc(text, func(m string) string {
+		return strings.Repeat("\n", strings.Count(m, "\n"))
+	})
+	var hits []string
+	for _, loc := range unmarkedFactRe.FindAllStringIndex(bare, -1) {
+		line := strings.Count(bare[:loc[0]], "\n") + 1
+		hits = append(hits, fmt.Sprintf("line %d: %q", line, bare[loc[0]:loc[1]]))
+	}
+	return hits
+}
+
+var (
+	factTokenRe = regexp.MustCompile(`(?s)<!--\s*/?\s*fact\b.*?-->`)
+	factOpenRe  = regexp.MustCompile(`^<!--fact:([A-Za-z0-9._-]+)-->$`)
+	factCloseTk = "<!--/fact-->"
+)
+
+// validateFactSpans requires fact markers to alternate open, close, exactly spelled.
+func validateFactSpans(text string) error {
+	open := ""
+	for _, tok := range factTokenRe.FindAllString(text, -1) {
+		switch {
+		case factOpenRe.MatchString(tok):
+			if open != "" {
+				return fmt.Errorf("fact span %q is opened inside the unclosed span %q", tok, open)
+			}
+			open = tok
+		case tok == factCloseTk:
+			if open == "" {
+				return fmt.Errorf("stray %s with no open marker", factCloseTk)
+			}
+			open = ""
+		default:
+			return fmt.Errorf("malformed fact marker %q: write <!--fact:KEY--> ... %s", tok, factCloseTk)
+		}
+	}
+	if open != "" {
+		return fmt.Errorf("fact span %q is never closed", open)
+	}
+	return nil
+}
+
+// applyFacts rewrites every marked fact span from sourceFacts (markdown text).
+func applyFacts(text string, f *sourceFacts) (string, int, error) {
+	return applyFactsWith(text, f, func(v string) string { return v })
+}
+
+// applyFactsWith is applyFacts with an escaper for HTML sources.
+func applyFactsWith(text string, f *sourceFacts, esc func(string) string) (string, int, error) {
+	if err := validateFactSpans(text); err != nil {
+		return "", 0, err
+	}
+	n := 0
+	var firstErr error
+	out := factRe.ReplaceAllStringFunc(text, func(m string) string {
+		key := factRe.FindStringSubmatch(m)[1]
+		v, err := f.value(key)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			return m
+		}
+		n++
+		return "<!--fact:" + key + "-->" + esc(v) + "<!--/fact-->"
 	})
 	return out, n, firstErr
 }

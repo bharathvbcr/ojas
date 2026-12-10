@@ -202,6 +202,11 @@ func scratchRepo(t *testing.T, files map[string]string) {
 func baseFiles() map[string]string {
 	return map[string]string{
 		"Cargo.toml":               "[workspace]\nmembers = [\"ojas-a\"]\n",
+		"ojas-core/src/backend.rs": "pub const METAL_MAX_HEAD_DIM: u32 = 512;\npub const METAL_MAX_GENERAL_HEAD_DIM: u32 = 256;\nmacro_rules! with_backend_methods {\n    ($m:ident) => {\n        $m! {\n            pure fn id(&self);\n            op fn add(&self);\n            op fn mul(&self);\n        }\n    };\n}\n",
+		"ojas-cpu/src/backend.rs":  "impl BackendCore for CpuBackend {\n    fn id(&self) {}\n    fn add(&self) {}\n}\n",
+		"ojas-metal/src/backend.rs": "impl BackendCore for MetalBackend {\n    fn id(&self) {}\n    fn add(&self) {}\n}\n",
+		"ojas-metal/src/lib.rs":    "//! Metal backend.\n",
+		"ojas-wgpu/src/backend.rs": "impl BackendCore for WgpuBackend {\n    fn id(&self) {}\n}\n",
 		"docs/data/test-runs.json": fixtureRuns,
 		"README.md":                "# Project\n\nTests: <!--count:ws.passed-->0<!--/count-->.\n",
 		"docs/status.md":           "# Status\n\n<!--count:ws.line-->0<!--/count-->\n",
@@ -637,3 +642,225 @@ func TestUnmarkedCountsSkipsSpansAndNonCounts(t *testing.T) {
 		t.Fatalf("got %q, want %q", got, want)
 	}
 }
+
+func TestHandbookPagesCollectedAndOrdered(t *testing.T) {
+	files := baseFiles()
+	files["docs/handbook/README.md"] = "# Handbook\n\nOverview of the onboarding handbook.\n"
+	files["docs/handbook/why-ojas.md"] = "# Why ojas\n\nPrinciples and architecture.\n"
+	files["docs/handbook/getting-started.md"] = "# Getting started\n\nCheckout and first build.\n"
+	scratchRepo(t, files)
+	// Write an untracked handbook file; collect must ignore it.
+	if err := os.WriteFile("docs/handbook/scratch.md", []byte("# Scratch\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tracked, err := loadTracked()
+	if err != nil {
+		t.Fatal(err)
+	}
+	members, err := workspaceMembersFile("Cargo.toml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	docs, err := collect(tracked, members)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var hbSlugs []string
+	for _, d := range docs {
+		if d.Cat == "handbook" {
+			hbSlugs = append(hbSlugs, d.Slug)
+		}
+	}
+	want := "handbook,handbook-getting-started,handbook-why-ojas"
+	if got := strings.Join(hbSlugs, ","); got != want {
+		t.Fatalf("handbook slugs = %q, want %q", got, want)
+	}
+}
+
+func TestExtractSourceFactsFromRustAndCargo(t *testing.T) {
+	backendRS := `
+pub const METAL_MAX_HEAD_DIM: u32 = 512;
+pub const METAL_MAX_GENERAL_HEAD_DIM: u32 = 256;
+macro_rules! with_backend_methods {
+    ($m:ident) => {
+        $m! {
+            pure fn id(&self);
+            pure fn budget(&self);
+            op fn linear_forward(&self);
+            op fn causal_sdpa_forward(&self);
+        }
+    };
+}
+`
+	n, err := extractBackendMethodCount(backendRS)
+	if err != nil || n != 4 {
+		t.Fatalf("extractBackendMethodCount = %d, %v; want 4, nil", n, err)
+	}
+	if _, err := extractBackendMethodCount("fn nope() {}"); err == nil {
+		t.Fatal("extractBackendMethodCount accepted input without with_backend_methods!")
+	}
+
+	implRS := `
+impl BackendCore for MetalBackend {
+    fn id(&self) {}
+    fn budget(&self) {}
+}
+impl BackendModule for MetalBackend {
+    fn linear_forward(&self) {}
+}
+impl OtherTrait for MetalBackend {
+    fn ignored(&self) {}
+}
+`
+	if got := countBackendOverrides(implRS, "MetalBackend"); got != 3 {
+		t.Fatalf("countBackendOverrides = %d, want 3", got)
+	}
+	if got := countBackendOverrides(implRS, "CpuBackend"); got != 0 {
+		t.Fatalf("countBackendOverrides(CpuBackend) = %d, want 0", got)
+	}
+
+	maxHD, genHD, err := extractMetalHeadDims("//! `METAL_MAX_HEAD_DIM` (512)", backendRS)
+	if err != nil || maxHD != 512 || genHD != 256 {
+		t.Fatalf("extractMetalHeadDims = (%d, %d, %v), want (512, 256, nil)", maxHD, genHD, err)
+	}
+	maxHD2, genHD2, err := extractMetalHeadDims("pub const METAL_MAX_HEAD_DIM: u32 = 1024;\npub const METAL_MAX_GENERAL_HEAD_DIM: u32 = 512;\n", "")
+	if err != nil || maxHD2 != 1024 || genHD2 != 512 {
+		t.Fatalf("extractMetalHeadDims(lib.rs const) = (%d, %d, %v), want (1024, 512, nil)", maxHD2, genHD2, err)
+	}
+	if _, _, err := extractMetalHeadDims("", ""); err == nil {
+		t.Fatal("extractMetalHeadDims accepted missing constants")
+	}
+
+	cargo := `
+[dependencies]
+ojas-core = { path = "../ojas-core" }
+gusset = { package = "gusset", path = "../../../devtools/gusset/crates/gusset" }
+[target.'cfg(target_os = "macos")'.dependencies]
+tessl = { path = "../../tessl", optional = true }
+# commented = { path = "../../ignored" }
+`
+	paths, names := parseSiblingPathDeps("ojas-metal", cargo)
+	if got := strings.Join(paths, ","); got != "../../../devtools/gusset/crates/gusset,../../tessl" {
+		t.Fatalf("paths = %q", got)
+	}
+	if got := strings.Join(names, ","); got != "gusset,tessl" {
+		t.Fatalf("names = %q", got)
+	}
+}
+
+func TestFactSpanGenerationAndValidation(t *testing.T) {
+	f := &sourceFacts{
+		BackendMethods:     120,
+		CpuOverrides:       110,
+		MetalOverrides:     118,
+		WgpuOverrides:      60,
+		MetalMaxHeadDim:    512,
+		MetalMaxGenHeadDim: 256,
+		RequiredSiblings:   []string{"gusset", "tessl"},
+	}
+	in := "Metal: <!--fact:backend.metal.overrides-->0<!--/fact--> of <!--fact:backend.methods-->0<!--/fact-->; " +
+		"head dim <!--fact:metal.max_head_dim-->0<!--/fact-->/<!--fact:metal.max_general_head_dim-->0<!--/fact-->; " +
+		"siblings: <!--fact:siblings.required-->none<!--/fact-->"
+	want := "Metal: <!--fact:backend.metal.overrides-->118<!--/fact--> of <!--fact:backend.methods-->120<!--/fact-->; " +
+		"head dim <!--fact:metal.max_head_dim-->512<!--/fact-->/<!--fact:metal.max_general_head_dim-->256<!--/fact-->; " +
+		"siblings: <!--fact:siblings.required-->gusset, tessl<!--/fact-->"
+	got, n, err := applyFacts(in, f)
+	if err != nil || n != 5 || got != want {
+		t.Fatalf("applyFacts = (%q, %d, %v), want (%q, 5, nil)", got, n, err, want)
+	}
+	again, _, err := applyFacts(got, f)
+	if err != nil || again != got {
+		t.Fatalf("applyFacts not idempotent: %v", err)
+	}
+	for name, bad := range map[string]string{
+		"unknown key":   "<!--fact:no.such.key-->1<!--/fact-->",
+		"unclosed":      "<!--fact:backend.methods-->120",
+		"stray close":   "120<!--/fact-->",
+		"nested":        "<!--fact:backend.methods-->1<!--fact:metal.max_head_dim-->2<!--/fact--><!--/fact-->",
+		"spaced marker": "<!-- fact:backend.methods -->120<!--/fact-->",
+	} {
+		if _, _, err := applyFacts(bad, f); err == nil {
+			t.Errorf("%s: applyFacts accepted %q", name, bad)
+		}
+	}
+}
+
+func TestUnmarkedFactsDetection(t *testing.T) {
+	in := "Marked: <!--fact:backend.metal.overrides-->118<!--/fact--> of the <!--fact:backend.methods-->120<!--/fact--> Backend methods.\n" +
+		"Unmarked 1: 101 of the 107 Backend methods.\n" +
+		"Unmarked 2: 118 `Backend` methods and 118 trait methods.\n" +
+		"Unmarked 3: CPU overrides 97 of 107 methods.\n" +
+		"Benign: 512 tokens, 256 threads, 107 rows.\n"
+	got := unmarkedFacts(in)
+	want := []string{
+		`line 2: "101 of the 107 Backend methods"`,
+		`line 3: "118 ` + "`Backend`" + ` methods"`,
+		`line 3: "118 trait methods"`,
+		`line 4: "CPU overrides 97 of 107"`,
+	}
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Fatalf("unmarkedFacts:\n got  %q\n want %q", got, want)
+	}
+}
+
+func TestCheckFailsOnStaleFactSpanAndUnmarkedFact(t *testing.T) {
+	files := baseFiles()
+	files["docs/op-coverage.md"] = "# Op Coverage\n\nMethods: <!--fact:backend.methods-->999<!--/fact-->.\n"
+	scratchRepo(t, files)
+	if err := run(true); err == nil {
+		t.Fatal("-check passed with stale fact span")
+	}
+	if err := run(false); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(true); err != nil {
+		t.Fatalf("-check failed after regenerating: %v", err)
+	}
+	b, _ := os.ReadFile("docs/op-coverage.md")
+	if !strings.Contains(string(b), "<!--fact:backend.methods-->3<!--/fact-->") {
+		t.Fatalf("fact span not updated: %s", b)
+	}
+
+	// Introducing an unmarked Backend method count must fail -check.
+	if err := os.WriteFile("docs/op-coverage.md", append(b, []byte("\nStale: 107 Backend methods.\n")...), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(true); err == nil || !strings.Contains(err.Error(), "unmarked capability count") {
+		t.Fatalf("expected unmarked capability count error, got %v", err)
+	}
+}
+
+func TestRecordedFactFilesAreValid(t *testing.T) {
+	t.Chdir("../..")
+	members, err := workspaceMembersFile("Cargo.toml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	facts, err := loadSourceFacts(members)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if facts.BackendMethods != 120 || facts.CpuOverrides != 110 || facts.MetalOverrides != 118 || facts.WgpuOverrides != 60 {
+		t.Fatalf("unexpected backend counts: %+v", facts)
+	}
+	if facts.MetalMaxHeadDim != 512 || facts.MetalMaxGenHeadDim != 256 {
+		t.Fatalf("unexpected Metal head dims: %+v", facts)
+	}
+	if got := strings.Join(facts.RequiredSiblings, ","); got != "gusset,tessl" {
+		t.Fatalf("RequiredSiblings = %q, want gusset,tessl", got)
+	}
+	for _, p := range factFiles {
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		gen, n, err := applyFacts(string(raw), facts)
+		if err != nil || n == 0 {
+			t.Errorf("%s: fact spans=%d err=%v", p, n, err)
+		}
+		if hits := unmarkedFacts(gen); len(hits) > 0 {
+			t.Errorf("%s: unmarked capability counts: %v", p, hits)
+		}
+	}
+}
+
