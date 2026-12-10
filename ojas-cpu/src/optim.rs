@@ -41,7 +41,10 @@ use ojas_core::{
 
 use std::sync::Mutex;
 
-use crate::gemm::{gemm_out, gram_out, scratch as gemm_scratch, whole_call, Mat};
+use crate::gemm::{
+    bf16_gemm_out, bf16_gram_out, bf16_scratch, gemm_out, gram_out, scratch as gemm_scratch,
+    whole_call, Mat,
+};
 use crate::linalg::transpose;
 use crate::pool::Exec;
 use crate::pool::{self, scoped};
@@ -924,18 +927,25 @@ fn newton_schulz(
     let mut am = vec![0.0f32; sq];
     let mut a2 = vec![0.0f32; sq];
     let mut bx = vec![0.0f32; x.len()];
+    let use_bf16_simd = bf16 && exec.numerics == Numerics::Fast && ojas_simd::bf16_gemm_available();
     for _ in 0..5 {
         let xm = if view {
             Mat::row_major(&x, c, r).t()
         } else {
             Mat::row_major(&x, r, c)
         };
-        gram_out(OP, exec, &xm, &mut am)?;
+        if use_bf16_simd && whole_call(exec.numerics, r, c, r) {
+            bf16_gram_out(OP, exec, &xm, &mut am)?;
+        } else {
+            gram_out(OP, exec, &xm, &mut am)?;
+        }
         if bf16 {
             round_bf16_in_place(exec, &mut am)?;
         }
         let a_mat = Mat::row_major(&am, r, r);
-        if one_cblas {
+        if use_bf16_simd && whole_call(exec.numerics, r, r, r) {
+            bf16_gemm_out(OP, exec, &a_mat, &a_mat, &mut a2)?;
+        } else if one_cblas {
             gemm_out(OP, exec, &a_mat, &a_mat, &mut a2)?;
         } else {
             ns_gemm_out(exec, a_mat, a_mat, &mut a2)?;
@@ -956,7 +966,14 @@ fn newton_schulz(
         if view {
             let sm = Mat::row_major(&x, c, r);
             let bt = Mat::row_major(b_mat, r, r).t();
-            gemm_out(OP, exec, &sm, &bt, &mut bx)?;
+            if use_bf16_simd && whole_call(exec.numerics, c, r, r) {
+                bf16_gemm_out(OP, exec, &sm, &bt, &mut bx)?;
+            } else {
+                gemm_out(OP, exec, &sm, &bt, &mut bx)?;
+            }
+        } else if use_bf16_simd && whole_call(exec.numerics, r, r, c) {
+            let bm = Mat::row_major(b_mat, r, r);
+            bf16_gemm_out(OP, exec, &bm, &xm, &mut bx)?;
         } else if one_cblas {
             let bm = Mat::row_major(b_mat, r, r);
             gemm_out(OP, exec, &bm, &xm, &mut bx)?;
@@ -1020,11 +1037,19 @@ pub(crate) fn muon_scratch(
             .ok_or_else(|| scratch_overflow(op))
     };
     let (l3, l4) = (times(l, 3)?, times(l, 4)?);
+    let prod_scratch = |m: usize, k: usize, n: usize| -> Result<usize, OjasError> {
+        let f32_s = gemm_scratch(op, exec, m, k, n)?;
+        if ojas_simd::bf16_gemm_available() {
+            Ok(f32_s.max(bf16_scratch(op, exec, m, k, n)?))
+        } else {
+            Ok(f32_s)
+        }
+    };
     let phases = [
         l3,
-        sum(&[l3, times(sq, 2)?, gemm_scratch(op, exec, r, c, r)?])?,
-        sum(&[l3, times(sq, 2)?, gemm_scratch(op, exec, r, r, r)?])?,
-        sum(&[l3, times(sq, 2)?, gemm_scratch(op, exec, r, r, c)?])?,
+        sum(&[l3, times(sq, 2)?, prod_scratch(r, c, r)?])?,
+        sum(&[l3, times(sq, 2)?, prod_scratch(r, r, r)?])?,
+        sum(&[l3, times(sq, 2)?, prod_scratch(r, r, c)?])?,
         l4,
     ];
     Ok(phases.into_iter().max().unwrap_or(0))
