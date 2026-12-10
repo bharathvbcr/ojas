@@ -848,14 +848,19 @@ fn non_attention_ops_and_the_attention_forward_still_run_under_the_flag() {
         &ok("softmax_backward", m.softmax_backward(&y, &g)),
     );
 
+    // Cross-entropy ops also refuse under bf16 accumulation (they lack
+    // Softmax Collapse recovery and would silently emit zero loss and
+    // non-zero-sum gradients).
     let tgt = up(&m, &host_u32(&[0, 3, 5, 7, 9, 11, 13, 15], &[8]));
-    finite(
-        "cross_entropy_forward",
-        &ok("ce fwd", m.cross_entropy_mean_forward(&x, &tgt, None)),
+    refused(
+        "cross_entropy_mean_forward",
+        m.cross_entropy_mean_forward(&x, &tgt, None),
+        "cross_entropy_mean_forward",
     );
-    finite(
-        "cross_entropy_backward",
-        &ok("ce bwd", m.cross_entropy_mean_backward(&x, &tgt, None)),
+    refused(
+        "cross_entropy_mean_backward",
+        m.cross_entropy_mean_backward(&x, &tgt, None),
+        "cross_entropy_mean_backward",
     );
 
     let rw = up(&m, &rand(&[16], 5, 1.0));

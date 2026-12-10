@@ -651,7 +651,8 @@ fn reductions_embedding_accumulate_grad_linear_ce_and_muon_accumulate_in_bf16() 
     ok("acc in_place", m.accumulate_grad(&mut acc, &g_small));
     assert_eq!(down(&acc), vec![1.0f32, 2.0f32]);
 
-    // 4. linear_cross_entropy_mean (with F32 and Bf16 weights, multi-tile).
+    // 4. linear_cross_entropy_mean (with F32 and Bf16 weights, multi-tile):
+    // runs in f32 and refuses under bf16 accumulation (both with and without grads).
     let (n, d, v) = (8usize, 32usize, 16usize);
     let x_lce = up(&m, &rand(&[n, d], 801, 1.0));
     let w_lce = up(&m, &rand(&[v, d], 802, 1.0));
@@ -666,32 +667,23 @@ fn reductions_embedding_accumulate_grad_linear_ce_and_muon_accumulate_in_bf16() 
         m.linear_cross_entropy_mean(&x_lce, &wf_lce, &t_lce, None, chunk, CeGrads::BOTH),
     );
     m.set_bf16_accumulation(true);
-    let lce_bf16 = ok(
+    refused(
         "lce bf16",
         m.linear_cross_entropy_mean(&x_lce, &wf_lce, &t_lce, None, chunk, CeGrads::BOTH),
+        "linear_cross_entropy_mean",
     );
-    let lce_h = ok(
+    refused(
         "lce half bf16",
         m.linear_cross_entropy_mean(&x_lce, &wh_lce, &t_lce, None, chunk, CeGrads::BOTH),
+        "linear_cross_entropy_mean",
+    );
+    refused(
+        "lce none bf16",
+        m.linear_cross_entropy_mean(&x_lce, &wf_lce, &t_lce, None, chunk, CeGrads::NONE),
+        "linear_cross_entropy_mean",
     );
     ok("sync lce", m.sync());
-    assert_ne!(
-        bits(lce_bf16.grad_input.as_ref().unwrap()),
-        bits(lce_f32.grad_input.as_ref().unwrap())
-    );
-    assert_ne!(
-        bits(lce_bf16.grad_weight.as_ref().unwrap()),
-        bits(lce_f32.grad_weight.as_ref().unwrap())
-    );
-    assert_eq!(bits(&lce_bf16.loss), bits(&lce_h.loss));
-    assert_eq!(
-        bits(&lce_bf16.grad_input.unwrap()),
-        bits(&lce_h.grad_input.unwrap())
-    );
-    assert_eq!(
-        bits(&lce_bf16.grad_weight.unwrap()),
-        bits(&lce_h.grad_weight.unwrap())
-    );
+    assert!(down(&lce_f32.loss)[0].is_finite());
 
     // 5. muon_ns5_step: Newton-Schulz GEMMs accumulate in bf16 when enabled.
     for prec in [Ns5Precision::F32, Ns5Precision::Bf16] {
@@ -1117,10 +1109,9 @@ fn softmax_and_cross_entropy_online_reductions_accumulate_in_bf16() {
     assert_eq!(down(&smb_bf16)[0].to_bits(), 0.0f32.to_bits());
     assert!(down(&smb_f32)[0] < -0.10);
 
-    // 3. cross_entropy_mean_forward & cross_entropy_mean_backward: online softmax denom in bf16.
-    // Target is class 0 (logit 0.0), classes 1..64 have logit -6.25.
-    // In bf16 accumulation, denom = 1.0 -> log(denom) = 0.0 -> loss = 0.0, dlogits[0] = 0.0.
-    // In f32 accumulation, denom ~ 1.121 -> loss = log(1.121) > 0.11, dlogits[0] = p[0] - 1 < -0.10.
+    // 3. cross_entropy_mean_forward & cross_entropy_mean_backward: refused under bf16
+    // accumulation because the Metal kernels accumulate softmax denominators in bf16
+    // and disable Softmax Collapse recovery.
     let targets = up(&m, &host_u32(&[0], &[1]));
     m.set_bf16_accumulation(false);
     let ce_f32 = ok(
@@ -1132,21 +1123,21 @@ fn softmax_and_cross_entropy_online_reductions_accumulate_in_bf16() {
         m.cross_entropy_mean_backward(&logits, &targets, None),
     );
     m.set_bf16_accumulation(true);
-    let ce_bf16 = ok(
+    refused(
         "ce bf16",
         m.cross_entropy_mean_forward(&logits, &targets, None),
+        "cross_entropy_mean_forward",
     );
-    let ceb_bf16 = ok(
+    refused(
         "ce_bwd bf16",
         m.cross_entropy_mean_backward(&logits, &targets, None),
+        "cross_entropy_mean_backward",
     );
-    assert_eq!(down(&ce_bf16)[0].to_bits(), 0.0f32.to_bits());
     assert!(down(&ce_f32)[0] > 0.10);
-    assert_eq!(down(&ceb_bf16)[0].to_bits(), 0.0f32.to_bits());
     assert!(down(&ceb_f32)[0] < -0.10);
 
-    // 4. linear_cross_entropy_mean: logits formed via bf16 GEMM + online stats in bf16.
-    // Hidden h = [1.0] (bt=1, d=1), weight w has row 0 = [0.0] and rows 1..64 = [-6.25].
+    // 4. linear_cross_entropy_mean: refused under bf16 accumulation (both forward-only
+    // and with gradients).
     let h_lce = up(&m, &host(&[1.0], &[1, 1]));
     let w_lce = up(&m, &host(&logits_v, &[cols, 1]));
     let chunk = CeChunk { rows: 1, cols };
@@ -1156,16 +1147,17 @@ fn softmax_and_cross_entropy_online_reductions_accumulate_in_bf16() {
         m.linear_cross_entropy_mean(&h_lce, &w_lce, &targets, None, chunk, CeGrads::BOTH),
     );
     m.set_bf16_accumulation(true);
-    let lce_bf16 = ok(
+    refused(
         "lce bf16",
         m.linear_cross_entropy_mean(&h_lce, &w_lce, &targets, None, chunk, CeGrads::BOTH),
+        "linear_cross_entropy_mean",
     );
-    assert_eq!(down(&lce_bf16.loss)[0].to_bits(), 0.0f32.to_bits());
+    refused(
+        "lce none bf16",
+        m.linear_cross_entropy_mean(&h_lce, &w_lce, &targets, None, chunk, CeGrads::NONE),
+        "linear_cross_entropy_mean",
+    );
     assert!(down(&lce_f32.loss)[0] > 0.10);
-    assert_ne!(
-        bits(lce_bf16.grad_weight.as_ref().unwrap()),
-        bits(lce_f32.grad_weight.as_ref().unwrap())
-    );
 
     m.set_bf16_accumulation(false);
 }
@@ -1398,7 +1390,8 @@ fn edge_cases_multi_chunk_and_non_finite_under_bf16_accumulation() {
     let sm_zero = ok("seq_mean zero len", m.seq_mean_forward(&x_sm, &zero_len));
     assert_eq!(down(&sm_zero), vec![0.0, 0.0]);
 
-    // 2. Multi-tile linear_cross_entropy_mean (vocab = 64, chunk.cols = 16 -> 4 tiles).
+    // 2. Multi-tile linear_cross_entropy_mean (vocab = 64, chunk.cols = 16 -> 4 tiles)
+    // runs in f32 and refuses under bf16 accumulation.
     let neg_logit = -6.25f32;
     let mut logits_v = vec![neg_logit; 64];
     logits_v[0] = 0.0;
@@ -1412,11 +1405,11 @@ fn edge_cases_multi_chunk_and_non_finite_under_bf16_accumulation() {
         m.linear_cross_entropy_mean(&h_lce, &w_lce, &targets, None, tiled_chunk, CeGrads::BOTH),
     );
     m.set_bf16_accumulation(true);
-    let lce_bf16 = ok(
+    refused(
         "lce tiled bf16",
         m.linear_cross_entropy_mean(&h_lce, &w_lce, &targets, None, tiled_chunk, CeGrads::BOTH),
+        "linear_cross_entropy_mean",
     );
-    assert_eq!(down(&lce_bf16.loss)[0].to_bits(), 0.0f32.to_bits());
     assert!(down(&lce_f32.loss)[0] > 0.10);
 
     // 3. Multi-chunk causal_conv1d_silu_backward (rows = 300 > CONV1D_BWD_ROWS = 256,

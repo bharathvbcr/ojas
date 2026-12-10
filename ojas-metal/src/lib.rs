@@ -11,8 +11,8 @@
 //! (`docs/op-coverage.md`, per-method table). By default every op accumulates in `f32`; callers can
 //! opt into step-by-step IEEE-754 RNE `bf16` accumulation across all GPU
 //! reductions and dot products via [`MetalBackend::with_bf16_accumulation`] or
-//! [`MetalBackend::set_bf16_accumulation`], except attention backward, which
-//! refuses under that mode with `OjasError::Unsupported`. Its kernels live in
+//! [`MetalBackend::set_bf16_accumulation`], except attention backward and
+//! cross-entropy ops, which refuse under that mode with `OjasError::Unsupported`. Its kernels live in
 //! `kernels/ojas_backend.metal`, `kernels/encoder_bwd.metal`,
 //! `kernels/gemma_ops.metal`, `kernels/max_pool.metal`,
 //! `kernels/ojas_vision.metal` (tanh, the sum and mean over one axis), and

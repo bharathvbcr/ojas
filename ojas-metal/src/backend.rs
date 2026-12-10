@@ -345,8 +345,10 @@ impl MetalBackend {
     /// Configure this backend's device to run matmul, linear, convolution,
     /// attention forward, per-head gate and gradient/bias reductions with true
     /// bf16 accumulation (`enabled == true`) or f32 accumulation
-    /// (`enabled == false`), and return a cloned handle. Attention backward is
-    /// not among them: it refuses under this mode with `OjasError::Unsupported`.
+    /// (`enabled == false`), and return a cloned handle. Attention backward and
+    /// cross-entropy ops (`cross_entropy_mean_forward`,
+    /// `cross_entropy_mean_backward`, `linear_cross_entropy_mean`) are not
+    /// among them: they refuse under this mode with `OjasError::Unsupported`.
     pub fn with_bf16_accumulation(&self, enabled: bool) -> Self {
         self.link.set_bf16_accumulation(enabled);
         self.clone()
@@ -392,6 +394,31 @@ impl MetalBackend {
                          rowsum(dO . O) delta are bf16 there, so the score-gradient rows do \
                          not sum to zero; run the backward with set_bf16_accumulation(false) \
                          on a forward that was also run in f32"
+                    .to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Cross-entropy has no bf16-accumulation form that is correct: the
+    /// kernels accumulate softmax denominators in bf16 and disable Softmax
+    /// Collapse recovery, silently emitting zero loss and non-zero-sum
+    /// gradients. It refuses under the mode, under the caller's op name,
+    /// before any widening or budget charge.
+    ///
+    /// The flag is shared and another thread may flip it at any time, so this
+    /// reads it once. `Ok` means that read was off: the caller then dispatches
+    /// with an explicit `bf16_accum = false` ([`Self::outputs_with`]) and
+    /// never re-reads the shared flag, so a toggle after the guard cannot turn
+    /// a checked call into bf16 kernels.
+    fn refuse_bf16_cross_entropy(&self, op: &'static str) -> Res<()> {
+        if self.bf16_accumulation() {
+            return Err(OjasError::Unsupported {
+                op,
+                detail: "cross-entropy under bf16 accumulation is refused: the kernels accumulate \
+                         softmax denominators in bf16 and disable Softmax Collapse recovery, \
+                         silently producing zero loss and non-zero-sum gradients; run \
+                         cross-entropy with set_bf16_accumulation(false)"
                     .to_string(),
             });
         }
@@ -4757,6 +4784,7 @@ impl BackendModule for MetalBackend {
     ) -> Result<LinearCe, OjasError> {
         const OP: &str = "linear_cross_entropy_mean";
         let dims = linear_ce_dims(input, weight, targets, chunk)?;
+        self.refuse_bf16_cross_entropy(OP)?;
         let (rt, ct) = LceGeom::tiles(OP, dims.rows, dims.model_dim, dims.vocab, chunk)?;
         let x = self.f32(OP, input)?;
         let w_half = weight.dtype() == DType::Bf16;
@@ -4794,7 +4822,10 @@ impl BackendModule for MetalBackend {
         if grads.weight {
             shapes.push(weight.shape());
         }
-        let mut out = self.outputs(OP, &shapes, scratch, cmd)?.into_iter();
+        // The guard read the flag as off; the command carries that, not a re-read.
+        let mut out = self
+            .outputs_with(OP, &shapes, scratch, cmd, false)?
+            .into_iter();
         let missing = || metal_err(format!("{OP}: missing outputs"));
         let loss = out.next().ok_or_else(missing)?;
         let grad_input = grads
@@ -5292,6 +5323,7 @@ fn ce(
     } else {
         cross_entropy_mean_forward_dims(logits, targets)?
     };
+    be.refuse_bf16_cross_entropy(op)?;
     let la = be.f32(op, logits)?;
     be.arg(op, targets, DType::U32)?;
     let (rows, vocab) = (u32_dim(op, dims.rows)?, u32_dim(op, dims.vocab)?);
@@ -5300,9 +5332,10 @@ fn ce(
         return Err(OjasError::NonFinite { op });
     }
     let out: &[usize] = if grad { logits.shape() } else { &[] };
-    be.one(
+    // The guard read the flag as off; the command carries that, not a re-read.
+    let mut v = be.outputs_with(
         op,
-        out,
+        &[out],
         rows as usize + 2048,
         Cmd::Ce {
             logits: la,
@@ -5313,7 +5346,9 @@ fn ce(
             valid,
             grad,
         },
-    )
+        false,
+    )?;
+    v.pop().ok_or_else(|| metal_err(format!("{op}: no output")))
 }
 
 #[cfg(all(test, target_os = "macos", feature = "metal"))]
