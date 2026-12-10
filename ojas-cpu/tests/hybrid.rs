@@ -398,11 +398,12 @@ fn gated_bwd_serial(
     for row in 0..x.len() / dim {
         let span = row * dim..(row + 1) * dim;
         let (xs, zs, gs) = (&x[span.clone()], &z[span.clone()], &gy[span.clone()]);
-        let mut sum_sq = 0.0f32;
+        let mut sum_sq = 0.0f64;
         for &v in xs {
+            let v = f64::from(v);
             sum_sq += v * v;
         }
-        let r = 1.0 / (sum_sq / dim as f32 + eps).sqrt();
+        let r = (1.0 / (sum_sq / dim as f64 + f64::from(eps)).sqrt()) as f32;
         let each = || xs.iter().zip(zs).zip(gs).zip(w);
         let mut dot = 0.0f32;
         for (((&xv, &zv), &gv), &wv) in each() {
@@ -482,9 +483,9 @@ fn split_backward_passes_match_the_serial_loops_bit_for_bit() {
 }
 
 /// Prime row count and a width that does not divide a piece: the last
-/// piece has fewer rows than the earlier ones. A finite row whose squares
-/// overflow, in the first piece and in that last piece, is refused after
-/// the scratch exists and releases it. A NaN gradient is refused by the
+/// piece has fewer rows than the earlier ones. A finite row whose `gy * w`
+/// product overflows, in the first piece and in that last piece, is refused
+/// after the scratch exists and releases it. A NaN gradient is refused by the
 /// operand scan and also releases nothing.
 #[test]
 fn gated_rms_backward_short_last_piece_matches_the_serial_loop_and_releases() {
@@ -532,15 +533,15 @@ fn gated_rms_backward_short_last_piece_matches_the_serial_loop_and_releases() {
         let be = cpu(7, Numerics::Exact);
         let f = |v: &[f32], shape: &[usize]| Tensor::from_f32(v, shape, &inputs).unwrap();
         for at in [0usize, rows - 1] {
-            let mut overflow = nx.clone();
+            let mut overflow_gy = ng.clone();
             let row = at * dim;
-            overflow[row..row + dim].fill(1.0e20);
+            overflow_gy[row..row + dim].fill(f32::MAX);
             let err = be
                 .gated_rms_norm_backward(
-                    &f(&overflow, &[rows, dim]),
+                    &f(&nx, &[rows, dim]),
                     &f(&nz, &[rows, dim]),
                     &f(&nw, &[dim]),
-                    &f(&ng, &[rows, dim]),
+                    &f(&overflow_gy, &[rows, dim]),
                     1e-6,
                 )
                 .unwrap_err();
