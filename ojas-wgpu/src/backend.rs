@@ -108,11 +108,11 @@ use ojas_core::{
     rope_partial_backward_dims, rope_partial_forward_dims, scale_grad_dims, sdpa_scale,
     sigmoid_backward_dims, sigmoid_forward_dims, silu_backward_dims, silu_forward_dims,
     topk_rows_dims, value_residual_blend_backward_dims, value_residual_blend_forward_dims,
-    AdamWConfig, AdamWScalars, BackendCore, BackendFloat, BackendId, BackendInt, BackendModule,
-    Budget, CeChunk, CeGrads, DType, GatedRmsGrad, GdnDecayGrad, LinearCe, MuonNs5Config,
-    Ns5Precision, Numerics, OjasError, OptimizerKind, PartialRopeDims, PerHeadGateGrad, RmsDims,
-    RopeDims, RopeLayout, SdpaDims, Tensor, ValueResidualGrad, MUON_NS5_A, MUON_NS5_B, MUON_NS5_C,
-    MUON_NS_EPS,
+    AdamWConfig, AdamWScalars, BackendCapabilities, BackendCore, BackendFloat, BackendId,
+    BackendInt, BackendModule, Budget, CeChunk, CeGrads, DType, GatedRmsGrad, GdnDecayGrad,
+    LinearCe, MuonNs5Config, Ns5Precision, Numerics, OjasError, OptimizerKind, PartialRopeDims,
+    PerHeadGateGrad, RmsDims, RopeDims, RopeLayout, SdpaDims, Tensor, ValueResidualGrad,
+    MUON_NS5_A, MUON_NS5_B, MUON_NS5_C, MUON_NS_EPS,
 };
 use ojas_core::{
     chunked_gdn_backward_dims, chunked_gdn_forward_dims, GdnDims, GdnForward, GdnGrad, GdnInputs,
@@ -1860,6 +1860,81 @@ fn optimizer_scratch(kind: OptimizerKind, rows: usize, cols: usize) -> Result<u6
     }
 }
 
+/// Trait `op` methods supported by [`WgpuBackend`] (55 overridden ops plus 6
+/// working trait defaults: `lend_host`, `upload_from`, `linear_backward_input`,
+/// `linear_backward_weight`, `causal_sdpa_backward_recompute`, `autocast_region`).
+pub const WGPU_SUPPORTED_OPS: &[&str] = &[
+    "upload",
+    "download",
+    "lend_host",
+    "upload_from",
+    "permute",
+    "embedding_forward",
+    "embedding_backward",
+    "linear_forward",
+    "linear_backward",
+    "linear_backward_input",
+    "linear_backward_weight",
+    "rms_norm_forward",
+    "rms_norm_backward",
+    "rope_half_split_forward",
+    "rope_half_split_backward",
+    "rms_qk_norm_forward",
+    "rms_qk_norm_backward",
+    "causal_sdpa_forward",
+    "causal_sdpa_backward",
+    "causal_sdpa_backward_recompute",
+    "per_head_sigmoid_gate_forward",
+    "per_head_sigmoid_gate_backward",
+    "per_head_sigmoid_gate_forward_saving",
+    "per_head_sigmoid_gate_backward_saved",
+    "value_residual_blend_forward",
+    "value_residual_blend_backward",
+    "chunked_gdn_forward",
+    "chunked_gdn_backward",
+    "causal_conv1d_silu_forward",
+    "causal_conv1d_silu_backward",
+    "gated_rms_norm_forward",
+    "gated_rms_norm_backward",
+    "rope_partial_forward",
+    "rope_partial_backward",
+    "sigmoid_forward",
+    "sigmoid_backward",
+    "gdn_log_decay_forward",
+    "gdn_log_decay_backward",
+    "silu_forward",
+    "silu_backward",
+    "mul_forward",
+    "mul_backward",
+    "residual_add_forward",
+    "residual_add_backward",
+    "cross_entropy_mean_forward",
+    "cross_entropy_mean_backward",
+    "clip_grad_norm",
+    "adamw_step",
+    "muon_ns5_step",
+    "sync",
+    "accumulate_grad",
+    "scale_grad",
+    "linear_cross_entropy_mean",
+    "cached_attention_forward",
+    "kv_cache_write",
+    "argmax_rows",
+    "topk_rows",
+    "cast_bf16",
+    "to_bf16",
+    "to_f32",
+    "autocast_region",
+];
+
+impl WgpuBackend {
+    /// Static capability descriptor for [`WgpuBackend`] (`Numerics::Fast` only).
+    pub const CAPABILITIES: BackendCapabilities = BackendCapabilities {
+        supported_ops: WGPU_SUPPORTED_OPS,
+        exact_ops: &[],
+    };
+}
+
 impl BackendCore for WgpuBackend {
     fn id(&self) -> BackendId {
         BackendId::Wgpu
@@ -1871,6 +1946,10 @@ impl BackendCore for WgpuBackend {
 
     fn numerics(&self) -> Numerics {
         Numerics::Fast
+    }
+
+    fn capabilities(&self) -> BackendCapabilities {
+        Self::CAPABILITIES
     }
 
     /// A `Bf16` operand is widened into charged job scratch for the op
