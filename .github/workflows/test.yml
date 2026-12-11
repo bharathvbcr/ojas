@@ -55,6 +55,8 @@ jobs:
         run: ./scripts/fmt_check.sh
       - name: clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Build libgusset.a (release, for gusset exports_match)
+        run: cargo build -p ojas-gusset-engine --release
       - name: test (release, serialized)
         # tessl and ojas-metal build as stubs off macOS, so the whole workspace
         # is tested here. The opt-in lets the wgpu tests run on lavapipe;
@@ -87,6 +89,8 @@ jobs:
           rustup default stable
       - name: clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Build libgusset.a (release, for gusset exports_match)
+        run: cargo build -p ojas-gusset-engine --release
       - name: test (release, serialized, without ojas-metal and tessl)
         # The hosted runner's paravirtual GPU has no Metal 4 command queue
         # (newMTL4CommandQueue returns nil), so ojas-metal and tessl GPU tests

@@ -131,7 +131,7 @@ fn test_exports_match_list() {
     assert!(
         !candidates.is_empty(),
         "neither target/debug/libgusset.a nor target/release/libgusset.a exists; \
-         run cargo build first"
+         run `cargo build -p ojas-gusset-engine` (or `--release`) first"
     );
 
     // Prefer the toolchain's llvm-nm: the release archive is fat-LTO bitcode that a

@@ -1,0 +1,724 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>crate-extensions-tessl · ojas reference</title>
+  <meta name="description" content="">
+  <meta name="keywords" content="ojas, crate-extensions-tessl, rust deep learning, machine learning, pytorch alternative, neural network, autograd, tensors, metal, wgpu">
+  <meta name="author" content="Bharath Chandra Vaddaram">
+  <meta name="robots" content="index, follow">
+  <meta name="theme-color" content="#08080a">
+  <link rel="canonical" href="https://ojas.vbcr.dev/reference/crate-extensions-tessl.html">
+  <meta property="og:type" content="article">
+  <meta property="og:site_name" content="ojas">
+  <meta property="og:url" content="https://ojas.vbcr.dev/reference/crate-extensions-tessl.html">
+  <meta property="og:title" content="crate-extensions-tessl · ojas reference">
+  <meta property="og:description" content="">
+  <meta property="og:image" content="https://ojas.vbcr.dev/assets/ojas-og.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="crate-extensions-tessl · ojas reference">
+  <meta property="og:locale" content="en_US">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="crate-extensions-tessl · ojas reference">
+  <meta name="twitter:description" content="">
+  <meta name="twitter:image" content="https://ojas.vbcr.dev/assets/ojas-og.png">
+  <meta name="twitter:image:alt" content="crate-extensions-tessl · ojas reference">
+  <link rel="icon" href="../assets/favicon-32.png" type="image/png" sizes="32x32">
+  <link rel="apple-touch-icon" href="../assets/apple-touch-icon.png" sizes="180x180">
+  <link rel="manifest" href="../site.webmanifest">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Fira+Code:wght@400;500;600&family=Plus+Jakarta+Sans:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>tailwind.config={darkMode:'class',theme:{extend:{colors:{brand:{50:'#fff1f2',100:'#ffe4e6',200:'#fecdd3',300:'#fda4af',400:'#fb7185',500:'#f43f5e',600:'#e11d48',700:'#be123c',800:'#9f1239',900:'#881337',950:'#4c0519',crimson:'#ff2d55',ruby:'#d90429',flame:'#ff4b2b',glow:'#ff3366'}},fontFamily:{sans:['"Plus Jakarta Sans"','system-ui','-apple-system','sans-serif'],mono:['"Fira Code"','ui-monospace','monospace']},boxShadow:{'glow-red':'0 0 35px -5px rgba(255,45,85,0.35)','glow-subtle':'0 0 20px -5px rgba(255,45,85,0.15)'}}}}</script>
+  <link rel="stylesheet" href="../assets/ojas.css">
+  <link rel="stylesheet" href="../assets/reference.css">
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "TechArticle",
+    "headline": "crate-extensions-tessl · ojas reference",
+    "description": "",
+    "url": "https://ojas.vbcr.dev/reference/crate-extensions-tessl.html",
+    "image": "https://ojas.vbcr.dev/assets/ojas-og.png",
+    "author": {
+      "@type": "Person",
+      "name": "Bharath Chandra Vaddaram",
+      "url": "https://bharath.vbcr.dev/"
+    },
+    "publisher": {
+      "@type": "Organization",
+      "name": "ojas",
+      "url": "https://ojas.vbcr.dev"
+    }
+  }
+  </script>
+</head>
+<body class="font-sans antialiased bg-[#08080a] text-slate-100 min-h-screen relative bg-grid">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="sticky top-0 z-50 glass-nav">
+    <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-3">
+      <a href="../" class="flex items-center gap-3 shrink-0">
+        <img src="../assets/ojas-tile-512.png" alt="ojas" class="w-9 h-9" width="36" height="36">
+        <span class="text-xl font-extrabold tracking-wider font-mono text-gradient-red">ojas</span>
+      </a>
+      <nav class="flex items-center gap-1 text-sm" aria-label="Site">
+        <a href="../#labs" class="hidden sm:inline px-2.5 py-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/5 transition">Labs</a>
+        <a href="../#benchmarks" class="hidden sm:inline px-2.5 py-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/5 transition">Benchmarks</a>
+        <a href="../#guide" class="px-2.5 py-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/5 transition">Guide</a>
+        <a href="./" class="px-2.5 py-1.5 rounded-lg text-white bg-white/10 transition" aria-current="page">Reference</a>
+        <a href="https://github.com/bharathvbcr/ojas" rel="noopener" class="px-2.5 py-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/5 transition">GitHub</a>
+      </nav>
+    </div>
+  </header>
+  <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 grid lg:grid-cols-[16rem_minmax(0,1fr)] xl:grid-cols-[16rem_minmax(0,1fr)_13rem] gap-8">
+    <aside class="ref-side"><details class="lg:open-always" open>
+<summary class="lg:hidden">Reference pages</summary>
+<nav class="ref-nav" aria-label="Reference">
+<a href="./" class="ref-nav-home">All reference pages</a>
+<p class="ref-nav-cat">Design and contracts</p>
+<ul>
+<li><a href="adapter-checkpoint.html">Adapter checkpoint, layout version 1</a></li>
+<li><a href="adaptive-resources.html">Adaptive resources audit</a></li>
+<li><a href="architecture.html">ojas Architecture &amp; System Design</a></li>
+<li><a href="backends.html">Hardware Backends &amp; Device Architecture</a></li>
+<li><a href="checkpoint-v1.html">Checkpoint v1 Specification</a></li>
+<li><a href="data-formats.html">Image data formats</a></li>
+<li><a href="dtype-policy.html">Dtype Policy (v1)</a></li>
+<li><a href="framework-design.html">Framework layer design (approved; items 1–13 landed)</a></li>
+<li><a href="io-ownership.html">Decision: ojas owns safetensors IO and checkpoints</a></li>
+<li><a href="modular-extensions.html">Modular Compute Extensions Architecture</a></li>
+<li><a href="op-coverage.html">Op Coverage — nanolab Default GPT</a></li>
+<li><a href="shape-contract.html">Shape contract: ojas_core::shapes</a></li>
+</ul>
+<p class="ref-nav-cat">Status and plans</p>
+<ul>
+<li><a href="baseline.html">p0-env Baseline</a></li>
+<li><a href="lappi-lora-mac-runbook.html">Runbook: Lappi decision-model LoRA on the M5 Pro, bf16 then quantised (2026-10-17)</a></li>
+<li><a href="metal-deferred-faults.html">Metal deferred-fault contract</a></li>
+<li><a href="pytorch-parity-plan.html">PyTorch parity plan</a></li>
+<li><a href="status.html">ojas Status &amp; Verification Matrix</a></li>
+<li><a href="status-archive-2026-10-05.html">ojas Status Archive: test runs through 2026-10-05</a></li>
+<li><a href="typed-storage-plan.html">Typed Host Storage: Plan</a></li>
+<li><a href="unification-plan.html">Unification Plan: ojas as the Training Framework, tessl as the Metal Extension</a></li>
+</ul>
+<p class="ref-nav-cat">Benchmarks</p>
+<ul>
+<li><a href="bench-cpu-vs-torch.html">CPU Reference versus PyTorch CPU Benchmarks</a></li>
+<li><a href="bench-gpu-vs-torch.html">GPU Backends versus PyTorch MPS</a></li>
+<li><a href="bench-plots.html">Benchmark Plots, Every Result Folder</a></li>
+</ul>
+<p class="ref-nav-cat">Audits</p>
+<ul>
+<li><a href="audit.html">Audit Notes &amp; Structural Defect Countermeasures</a></li>
+<li><a href="audit-close.html">Audit Close &amp; Liveness Verification</a></li>
+<li><a href="audit-cpu-hot.html">CPU hot path for one step</a></li>
+<li><a href="audit-larger-step.html">Larger-step section times</a></li>
+<li><a href="audit-phase2.html">Phase 2 audit</a></li>
+<li><a href="audit-phase3.html">Phase 3 audit</a></li>
+<li><a href="audit-resources.html">Resource governor audit</a></li>
+</ul>
+<p class="ref-nav-cat">Crates</p>
+<ul>
+<li><a href="readme.html">Project README</a></li>
+<li><a href="crate-extensions-tessl.html" class="current" aria-current="page">extensions-tessl</a></li>
+<li><a href="crate-ojas-autograd.html">ojas-autograd</a></li>
+<li><a href="crate-ojas-capi.html">ojas-capi</a></li>
+<li><a href="crate-ojas-cluster.html">ojas-cluster</a></li>
+<li><a href="crate-ojas-core.html">ojas-core</a></li>
+<li><a href="crate-ojas-cpu.html">ojas-cpu</a></li>
+<li><a href="crate-ojas-data.html">ojas-data</a></li>
+<li><a href="crate-ojas-device.html">ojas-device</a></li>
+<li><a href="crate-ojas-gusset-engine.html">ojas-gusset-engine</a></li>
+<li><a href="crate-ojas-hip.html">ojas-hip</a></li>
+<li><a href="crate-ojas-infer.html">ojas-infer</a></li>
+<li><a href="crate-ojas-io.html">ojas-io</a></li>
+<li><a href="crate-ojas-kernels.html">ojas-kernels</a></li>
+<li><a href="crate-ojas-metal.html">ojas-metal</a></li>
+<li><a href="crate-ojas-model.html">ojas-model</a></li>
+<li><a href="crate-ojas-oracle.html">ojas-oracle</a></li>
+<li><a href="crate-ojas-qwen35.html">ojas-qwen35</a></li>
+<li><a href="crate-ojas-simd.html">ojas-simd</a></li>
+<li><a href="crate-ojas-wgpu.html">ojas-wgpu</a></li>
+</ul>
+</nav>
+</details></aside>
+    <main id="main" class="min-w-0">
+      <p class="ref-crumb"><a href="./">Reference</a> / Crates</p>
+      <article class="prose-ojas">
+<hr>
+<p><code>tessl</code> is a Rust GPU runtime substrate that executes high-performance matrix multiplication and deep learning operations on Apple silicon through Metal 4 and Metal Performance Primitives (MPP) <code>matmul2d</code>, targeting the neural accelerators on Apple M-series hardware.</p>
+<p>The name is short for <em>tessellation</em> — the design centers around how matrix operations are partitioned into tile geometries and the order in which those tiles are traversed.</p>
+<aside class="alert alert-note"><p class="alert-title">Note</p><p><strong>Role &amp; Unified Architecture.</strong> tessl has two core roles. It is the <strong>Mac inference engine</strong>: hand-tuned Qwen3.5 prefill and decode, the decode ICB, KV caches, MLX Q4/Q8 quantization, EmbeddingGemma 2, BERT, and the fused kernels under them are its product. It is also the <strong>dedicated Metal 4 extension of <a href="https://github.com/bharathvbcr/ojas" rel="noopener">ojas</a></strong>, the universal Rust training framework: providing the Metal runtime, allocator, and compute kernels that ojas&#39;s Metal backend uses for training and general ops.</p>
+<p><em>Unified Memory &amp; HAL Integration:</em> <code>SharedBuf</code> in <code>src/shared_buf.rs</code> implements ojas&#39;s <code>MappedBuffer</code> trait, providing zero-copy CPU/GPU memory sharing over pooled <code>StorageModeShared</code> allocations guarded by timeline fences and host leases (<code>HostLease</code>, <code>HostLeaseMut</code>), plus <code>SharedBuf::to_gpu_buffer()</code> for zero-copy device tensor adoption on <code>ojas-metal</code> upload. Memory allocations are tracked under <code>ojas_core::Budget</code> via <code>PoolLedger</code> (<code>src/pool_ledger.rs</code>) with <code>BudgetTrimHandler</code> clearing freelist caches under memory pressure.</p>
+<p><em>ABI 14 Updates:</em> Under ABI version 14 (<code>tessl_abi_version</code>), tessl retired standalone whole-step training, gradient banks, and host AdamW from its C-API surface into ojas&#39;s autograd <code>Tape</code> (<code>TapeStepProvider</code>), establishing ojas as the sole authoritative training engine while tessl focuses on hardware-accelerated Metal execution (<code>src/qwen35_adamw.rs</code> delegates scalar calculation to <code>ojas_core::AdamWScalars::new</code>).</p>
+<p><em>Checkpoint &amp; Format IO:</em> The owner decided on 2026-11-01 (completed in Milestone M2 on 2026-11-02) that ojas owns safetensors, JSON, and NPY IO. <code>src/safetensors.rs</code>, <code>src/json.rs</code>, <code>src/npy.rs</code>, and <code>src/plain.rs</code> (-1,595 LOC) are retired in full: <code>src/lib.rs</code> re-exports <code>pub use ojas_io::{npy, safetensors};</code> directly and <code>src/config_json.rs</code> consumes <code>ojas_io::json::{JsonValue, JsonLimits}</code>. See <a href="https://github.com/bharathvbcr/ojas/blob/main/extensions/tessl/docs/io-ownership.md" rel="noopener"><code>docs/io-ownership.md</code></a>.</p>
+<p><strong>The Modularity Rationale (Why a Dedicated Extension):</strong></p>
+<ol>
+<li><em>Decoupled Compile Cycles:</em> Xcode 26 and Metal toolchain compilation (<code>xcrun metal</code>, <code>metallib</code>, <code>-std=metal4.0</code>) remain fully isolated from ojas&#39;s multi-platform CI and standard Linux/Windows development environments.
+</li>
+<li><em>Isolated Hardware Requirements:</em> Targets Apple Silicon Neural Accelerators and Metal 4 (<code>MTL4*</code>) directly without forcing macOS dependencies onto universal CPU/wgpu/CUDA users.
+</li>
+<li><em>Independent Profiling:</em> Register occupancy sweeps, cooperative destination tile swizzling (<code>bench_gemm_sweep</code>), and ICB replay optimization iterate on specialized benchmark harnesses.
+</li>
+<li><em>Independent Release Cadence:</em> Lightweight downstream Mac inference tools import tessl directly without dragging in the full ojas autograd and training framework.
+</li>
+</ol>
+</aside>
+<div class="table-wrap"><table>
+<thead><tr><th></th><th></th></tr></thead>
+<tbody>
+<tr><td><strong>Status</strong></td><td><a href="https://crates.io/crates/tessl" rel="noopener"><code>0.2.0</code></a> — Metal 4 / MPP TensorOps verified on M5 Pro</td></tr>
+<tr><td><strong>API docs</strong></td><td><a href="https://docs.rs/tessl" rel="noopener">docs.rs/tessl</a> — built on <code>aarch64-apple-darwin</code> with all features</td></tr>
+<tr><td><strong>Tests</strong></td><td>2,081 <code>#[test]</code> attributes by source count on 2026-10-23: 1,727 across 168 integration test files and 354 in <code>src/</code> (299 in the library, 55 in bench and profile binaries and their shared helpers), plus doc tests; <code>ignore</code> is not subtracted. The last full GPU run on record (2026-10-15, <code>60a6240</code>, <a href="https://github.com/bharathvbcr/ojas/blob/main/extensions/tessl/docs/verification.md" rel="noopener">docs/verification.md</a>) passed 1,255 with 0 failed and 16 ignored. Run it with <code>cargo test --release -- --test-threads=1</code>; the GPU suite needs an M-series Mac.</td></tr>
+<tr><td><strong>Kernel coverage</strong></td><td>All 45 promoted kernels have a numeric test, not only a name check</td></tr>
+<tr><td><strong>Platform</strong></td><td>Apple silicon, macOS 26+, Xcode 26 Metal Toolchain</td></tr>
+<tr><td><strong>License</strong></td><td>MIT OR Apache-2.0</td></tr>
+</tbody></table></div>
+<hr>
+<h2 id="key-highlights">Key Highlights <a class="anchor" href="#key-highlights" aria-label="Link to this section">#</a></h2>
+<ul>
+<li><strong>Pure Metal 4 Architecture:</strong> Built strictly on Metal 4 primitives (<code>MTL4CommandBuffer</code>, <code>MTL4ComputeCommandEncoder</code>, <code>MTL4ArgumentTable</code>, <code>MTLResidencySet</code>). Legacy <code>MTLCommandQueue</code> and command buffer paths are deliberately absent.
+</li>
+<li><strong>Hardware-Accelerated GEMM:</strong> Direct integration with MPP TensorOps <code>matmul2d</code> across NN, TN, and NT layouts in <code>f32</code>, <code>bf16</code> (with <code>f32</code> accumulate), and <code>tf32-relaxed</code> precision modes.
+</li>
+<li><strong>Cooperative Register Accumulators:</strong> High-throughput cooperative destination kernels (<code>get_destination_cooperative_tensor</code>) holding <code>f32</code> accumulators in GPU registers across the entire $K$-reduction, eliminating device memory round-trips for NN, TN, NT, and accumulating paths.
+</li>
+<li><strong>In-Kernel Grid Swizzling &amp; Bounds Checking:</strong> Column-panel tile swizzling bounding operand rereads (once $B$ holds $\ge 2^{23}$ elements, one <code>tile_walk</code> policy for every GEMM family), combined with origin-shifted slice bounds checking for ragged edges.
+</li>
+<li><strong>Zero-Wait Execution Pipeline:</strong> Packed command encoding with bump-allocated constant arenas (16 MiB) and <code>MTLSharedEvent</code> synchronization—host threads never block mid-step, except to rewind the constant arena once per ~12 MiB of constants in a run that never synchronizes.
+</li>
+<li><strong>Neural-Network Kernel Library:</strong> 49 Metal source files providing 414 kernel entry points — RMSNorm, gated MLP activations (SiLU / GELU-tanh), flash attention (sliding-window $h{=}128/256$, global $h{=}512$), fused RMSNorm+QKV+RoPE, MLX-format Q4 GEMV/GEMM, Q8 GEMV and per-group matmul2d, KV-cache stores, embedding lookup, row-wise softmax/sum/max, and softcap sampling. All reachable through 95 shape-checked entry points in <code>tessl::nn</code>, not as raw pipeline-name strings.
+</li>
+<li><strong>Qwen3.5 Layer Kernels (<code>tessl::qwen35</code>):</strong> the gated delta net as two fused dispatches (a parallel per-chunk prep with the 64×64 triangular solve in threadgroup memory, then a sequential <code>simdgroup_matrix</code> scan), a snapshot-reading recurrent decode, shared-prefix attention (one KV prefix at batch stride 0 for many questions), causal conv+SiLU, gated RMSNorm, Qwen&#39;s partial RoPE and output gate, and scoring of only the answer rows — see <a href="https://github.com/bharathvbcr/ojas/blob/main/extensions/tessl/docs/qwen35.md" rel="noopener">docs/qwen35.md</a>. Checked against transformers&#39; own Qwen3.5 code on a CPU emulator of the kernels and compiled by Apple&#39;s Metal compiler in CI (<code>-std=metal4.0 -Werror</code>), and tested on the M5 Pro GPU (<code>tests/qwen35_kernels.rs</code>); per-kernel, forward and <code>train_step</code> timings on the M5 Pro are in the same document.
+</li>
+<li><strong>Qwen3.5 Training kernels (<code>qwen35_bwd</code>, <code>gdn_train</code>, <code>attn_train</code>, <code>cross_entropy</code>; the whole-step <code>tessl::qwen35_train</code> retired with ABI 14, owner decision D5, and ojas&#39;s Tape now owns the step):</strong> historically one full training step of the Qwen3.5 text model — forward with per-layer recompute, causal-LM loss, and every parameter&#39;s gradient — without leaving Metal. The gated delta rule saves one state per 64 tokens (32 MiB/layer at the 2B&#39;s shapes, T = 2048, versus 435 MiB in torch); the LM-head cross-entropy runs in vocabulary chunks and never forms <code>[rows, vocab]</code> logits; every weight gradient is a per-block partial summed in order, so a step is deterministic with no atomics. A step can also be split in two halves for a loss computed outside tessl, accumulated into a gradient bank, and scored only at chosen positions. Measured against transformers&#39; own f32 reference in <a href="https://github.com/bharathvbcr/ojas/blob/main/extensions/tessl/docs/qwen35.md" rel="noopener">docs/qwen35.md</a>.
+</li>
+<li><strong>TimesFM 3 forecasting (<code>tessl::timesfm3</code>, <code>timesfm3_forecast</code>, <code>timesfm3_host</code>):</strong> <code>google/timesfm-3.0-pytorch</code> from <code>config.json</code> and <code>model.safetensors</code> to quantile forecasts on the GPU: upstream&#39;s forecaster (ragged series, NaN filling, z-normalisation, symmetric averaging, covariates, grouping) and <code>decode()</code> on the host around an exact-f32 Metal forward, plus a <code>timesfm3_forecast</code> command line from CSV to CSV — no Python on the path. Held to upstream&#39;s own PyTorch code on a seeded tiny model and on the real checkpoint (max error ≤ 1.4e-5 of peak) in <a href="https://github.com/bharathvbcr/ojas/blob/main/extensions/tessl/docs/timesfm3.md" rel="noopener">TimesFM 3</a>.
+</li>
+<li><strong>EmbeddingGemma 2, multimodal (<code>tessl::embedgemma2</code>, <code>embedgemma2_vision</code>, <code>embedgemma2_audio</code>, <code>embedgemma2_mm</code>, <code>embedgemma2_tok</code>, <code>embedgemma2_pre</code>, <code>media</code>):</strong> the <code>google/embeddinggemma-2</code> text encoder, vision tower and audio tower from the checkpoint, so text, images, audio clips, videos (with or without timestamps) and mixed items embed in one call with one GPU wait — exact f32 or bf16 operands, Matryoshka prefixes normalized on the GPU. Its own tokenizer, image/audio/video preprocessing and file decoding (ImageIO, AudioToolbox, AVFoundation) are in Rust, so no Python stands between a file and its embedding. Held to sentence-transformers&#39; output in <a href="https://github.com/bharathvbcr/ojas/blob/main/extensions/tessl/docs/embedgemma2.md" rel="noopener">EmbeddingGemma 2</a>.
+</li>
+<li><strong>BERT &amp; DistilBERT Sparse Encoders (<code>tessl::bert</code>):</strong> <code>BertForMaskedLM</code> and <code>DistilBertForMaskedLM</code> checkpoints producing exact vocabulary term weights (<code>max_t log1p(relu(logits))</code>) directly from safetensors. Features fused LayerNorms, exact erf GELU, and segmented sparse vocabulary reductions without materializing full logit tensors — see <a href="https://github.com/bharathvbcr/ojas/blob/main/extensions/tessl/docs/bert.md" rel="noopener">BERT Encoders</a>.
+</li>
+<li><strong>Whisper Transcription &amp; Word-Level Timestamps (<code>tessl::whisper</code>, <code>tessl_whisper</code>):</strong> Native Metal 4 / MPP TensorOps Whisper (<code>tiny</code>..<code>large-v3-turbo</code> in <code>f32</code>, <code>bf16</code>, IEEE <code>f16</code> via zero-transpose <code>gemm_nt_f16</code>, and <code>i8</code>) directly from HuggingFace safetensors with AudioToolbox media decoding, GPU 400-pt STFT + Slaney log-mel, Conv1d <code>k=3</code> im2col, fused <code>D=64</code> cross-attention alignment-head capture, GPU median/z-score post-processing, DTW word alignment, and HyperFrames <code>caption-skin.html</code> / SRT / VTT export — see <a href="https://github.com/bharathvbcr/ojas/blob/main/extensions/tessl/docs/whisper.md" rel="noopener">Whisper</a>.
+</li>
+<li><strong>Qwen3.5 bf16 Storage Training &amp; Optimizers (retired with ABI 14; the kernels remain):</strong> Trained <code>Precision::Bf16</code> models with matrices kept in bf16 and arithmetic in f32. Supports <code>UpdateRule</code> strategies (<code>F32Master</code>, <code>Bf16Kahan</code>, <code>Bf16Stochastic</code>) and <code>MomentStorage::Block8</code> (8-bit quantized moments with one f32 scale per 256 elements), fitting 4B training into a 48 GiB working set. Features scaled per-parameter learning rates (<code>adamw_step_scaled</code>) and unwaited AdamW execution.
+</li>
+<li><strong>Device AdamW (<code>tessl::qwen35_adamw</code>):</strong> <code>adamw_step</code> on any f32 tensor (the model-level optimizer retired with ABI 14); it was also <code>Qwen35Model::adamw_step</code> over the model&#39;s own parameters in place — packed windows included — with <code>clip_grad_norm_</code>-style clipping and checkpoint/restore of the moments and step count. Params, gradients and both moments for the 2B come to 32 GB, which is what lets it fit a 64 GB Mac.
+</li>
+<li><strong>bf16 Operands per Call (<code>GemmOperands</code>):</strong> <code>gemm_bf16</code>, <code>gemm_tn_bf16</code>, <code>gemm_nt_bf16</code> and <code>qwen35_train</code> / <code>cross_entropy</code> options choose bf16 operands (f32 accumulate) for one call without changing the model&#39;s f32 storage; the 2B <code>train_step</code> on bf16 operands measured 2.44× the exact step at T = 2048 on 2026-09-30 (both runs on battery in low-power mode, so the ratio is the claim, not the seconds; <code>bench/results/qwen35_train_step_bf16_m5pro.txt</code>; not re-measured since).
+</li>
+<li><strong>C ABI and torch binding (<code>src/capi.rs</code>, <code>python/tessl_torch</code>):</strong> <code>libtessl.dylib</code> exposes, at ABI version 14 (<code>tessl_abi_version</code>), the cross-entropy, the Qwen3.5 parameter table and its copies, and <code>clip_coef</code> (the Qwen3.5 training step, its gradient bank, AdamW and <code>chunk_gated_delta_rule</code> retired with ABI 14: ojas owns Metal training), so a torch loop can call into tessl, and EmbeddingGemma 2 from raw texts, pixels, PCM and video frames (<code>tessl_embedgemma2_*</code>). See <a href="https://github.com/bharathvbcr/ojas/blob/main/extensions/tessl/python/README.md" rel="noopener">python/README.md</a>.
+</li>
+<li><strong>Go binding (<code>go/</code>):</strong> <code>github.com/bharathvbcr/tessl/go/embedgemma2</code> embeds text, images, audio, video (with or without timestamps), mixed items and files or bytes from Go, in-process on Metal with no Python, through <a href="https://github.com/bharathvbcr/gusset" rel="noopener">gusset</a> and a one-archive Rust engine (<code>go/engine</code>). Concurrent goroutines share one worker thread per model, <code>ctx</code> cancellation is bounded by what a GPU wait allows (documented), and errors are typed with tessl&#39;s own message. Equal to the Rust C ABI bit for bit, and to sentence-transformers within 4e-7 on the real checkpoint — see <a href="https://github.com/bharathvbcr/ojas/blob/main/extensions/tessl/go/README.md" rel="noopener">the Go README</a> and <a href="https://github.com/bharathvbcr/ojas/blob/main/extensions/tessl/docs/embedgemma2.md#go" rel="noopener">EmbeddingGemma 2 from Go</a>.
+</li>
+<li><strong>Ollama-Compatible Embedding Server (<code>tessl-embed</code>):</strong> <code>go/cmd/tessl-embed</code> serves EmbeddingGemma 2 over Ollama&#39;s <code>/api/embed</code> on <code>127.0.0.1</code> via <a href="https://github.com/bharathvbcr/gusset" rel="noopener">gusset</a> in-process without Python, matching sentence-transformers float32 on the real checkpoint to max abs 5.4e-7 and cosine 1.000000000 with 9–13 µs boundary overhead.
+</li>
+<li><strong>Qwen3.5 Decode Fusion (<code>Decode::set_fusion</code>):</strong> Fused add+RMSNorm and gate/up GEMV+SiLU kernels (<code>TESSL_QWEN35_DECODE_FUSION=1</code>), reducing per-token dispatches from 273 to 225 on Qwen3.5-2B in bf16 (saving 2 per layer across 24 layers; 4 saved per layer in exact f32).
+</li>
+<li><strong>Direct MLX 4-bit Weights (<code>Qwen35Model::load_mlx_q4</code>):</strong> Loads MLX affine 4-bit quantized safetensors directly into Q4 model banks with validate-before-allocate checks, matching mlx-lm float32 (155/155 default prompt top-1 match, KL 3.7e-5).
+</li>
+<li><strong>Numerically Stable Cross-Entropy:</strong> Evaluates loss as <code>softplus(-margin)</code> with the target excluded from the log-sum-exp (Barron arXiv:2610.31642), preventing target gradient collapse past margin 16.6 in f32, with IEEE 754 bit-pattern classification for <code>-inf</code> and zero to avoid fast-math <code>-FLT_MAX</code> comparison hazards.
+</li>
+<li><strong>Embedded Metallib:</strong> <code>GpuRuntime::new</code> loads the shader library from bytes included at compile time (<code>newLibraryWithData</code>), so a binary no longer depends on the build directory&#39;s <code>.metallib</code> still existing. <code>add_metallib_bytes</code> is the same load for an overlay.
+</li>
+<li><strong>Fused GEMM Epilogue:</strong> <code>C = activation(alpha * A@B + beta * C_prev + bias)</code> in a single dispatch, applied while the accumulator is still in registers — measured 1.6–2.4× cheaper than the same work as a separate pass over $C$.
+</li>
+<li><strong>Mixed Precision &amp; Quantization:</strong> <code>f32</code>, <code>bf16</code>, <code>tf32-relaxed</code>, IEEE <code>binary16</code> (<code>DType::F16</code>), and an exact <code>int8 x int8 -&gt; int32</code> GEMM with fused per-column dequantization (<code>nn::gemm_i8_dequant</code>).
+</li>
+<li><strong>Quantized TensorOps and fixed-order f32:</strong> <code>nn::gemm_q8_tensorops</code> folds group-wise Q8 (<code>scale * (q - zero)</code>, groups 32/64/128) into a <code>float × int8</code> <code>matmul2d</code>. <code>i8_pipeline::gemm_i8</code> is int8×int8 with per-row and per-group scales, and <code>gemm_w4a8</code> is the int4b arm and the zero-point-8 unpack arm. <code>gqa_decode</code> is decode-only grouped-query attention at head dims 32, 64, 128, 256, and 512. <code>gemm_fixed_order_{nn,tn,nt}</code> is the ascending-k f32 fold with contraction off; it matches an IEEE CPU fold bit for bit only when no operand, product or partial sum is an f32 subnormal, because the GPU flushes those to zero (measured on an M5 Pro, see <code>gemm::gemm_fixed_order_nn</code>). No speedup is claimed for the quantized kernels.
+</li>
+<li><strong>Strided Batched GEMM:</strong> <code>gemm_batched</code> with explicit per-operand batch strides, so a batch dimension is expressed rather than inferred from a rank-2 shape.
+</li>
+<li><strong>Decode ICB Capture &amp; Replay (opt-in, off by default):</strong> Indirect Command Buffer (ICB) capture of a Binder tape and ping-pong replay through MTL4 prebuilt argument tables, for the mini and layer-level decode graphs. It is a measured experiment, not the shipping decode path: dispatch with prebuilt argument tables beat the ICB bind variants on product tok/s (the freeze-binds, range-batch and coarse-range variants were removed), and the full decode graph is not migrated. See Known Gaps.
+</li>
+</ul>
+<aside class="alert alert-important"><p class="alert-title">Important</p><p><strong>Platform Requirements:</strong></p>
+<ul>
+<li><strong>OS:</strong> macOS 26+
+</li>
+<li><strong>Toolchain:</strong> Xcode 26 with the Metal Toolchain component (<code>xcodebuild -downloadComponent MetalToolchain</code>).
+</li>
+<li><strong>Hardware:</strong> Apple Silicon GPU with Neural Accelerators (Apple M-series) for the MPP TensorOps path. A portable <code>simdgroup_matrix</code> fallback is available for A/B testing, but is 2–3× slower.
+</li>
+</ul>
+</aside>
+<hr>
+<h2 id="system-architecture">System Architecture <a class="anchor" href="#system-architecture" aria-label="Link to this section">#</a></h2>
+<figure class="diagram"><pre class="mermaid">flowchart TD
+    subgraph Downstream[&#34;Primary Framework &amp; Downstream Ecosystem&#34;]
+        Ojas[&#34;ojas (Universal Training Framework)&lt;br/&gt;ojas-metal adapter &amp;amp; ojas-core HAL&#34;]
+        Gemma[&#34;gemma-metal&lt;br/&gt;(LLM Inference Runtime)&#34;]
+        Arch02[&#34;tessl-arch02&lt;br/&gt;(Value Residual Training)&#34;]
+        CustomApp[&#34;Custom Overlays &amp; Pipelines&lt;br/&gt;(links = &#39;tessl&#39;, DEP_TESSL_KERNELS)&#34;]
+    end
+
+    subgraph TesslAPI[&#34;tessl Public API Surface&#34;]
+        GpuRt[&#34;GpuRuntime&lt;br/&gt;(Device, Allocator, Encoder Lease)&#34;]
+        GemmAPI[&#34;GEMM Suite&lt;br/&gt;gemm() · gemm_epilogue() · gemm_batched()&#34;]
+        NnAPI[&#34;tessl::nn (93 Typed Entry Points)&lt;br/&gt;RMSNorm · FlashAttn · Softmax · Q4 GEMV/GEMM · Q8 GEMV/matmul2d&#34;]
+        BertAPI[&#34;tessl::bert (Sparse Encoders)&lt;br/&gt;BERT · DistilBERT · OpenSearch&#34;]
+        TensorTypes[&#34;Tensor &amp;lt;T&amp;gt; / GpuBuffer&lt;br/&gt;(DType: F32, BF16, F16, I8, I32)&#34;]
+        IcbAPI[&#34;DecodeIcb &amp;amp; PingPongCbReplay&lt;br/&gt;(ICB Capture &amp;amp; Dual-Slot Replay)&#34;]
+    end
+
+    subgraph CoreEngine[&#34;tessl Core Runtime Engine&#34;]
+        RuntimeMod[&#34;runtime.rs&lt;br/&gt;• MTL4 Buffers, FreeList Pools, Bump Arena&lt;br/&gt;• 16 MiB Constant Arena (Scalar Binds)&lt;br/&gt;• Deferred Recycle on MTLSharedEvent&#34;]
+        GemmMod[&#34;gemm.rs&lt;br/&gt;• Rank-2 Extent &amp;amp; Alignment Validation&lt;br/&gt;• Layout Resolution (NN, TN, NT, Batched)&lt;br/&gt;• Coop Destination (128x64 &amp;amp; 64x64 sg4)&lt;br/&gt;• Short-M bf16 &amp;amp; Epilogue Tile Specialization&#34;]
+        DispatchMod[&#34;dispatch.rs&lt;br/&gt;• Binder &amp;amp; 31-slot MTL4ArgumentTable&lt;br/&gt;• Threadgroup Grid Geometry Helpers&#34;]
+        NnMod[&#34;nn.rs&lt;br/&gt;• Checked elems() &amp;amp; require::&amp;lt;T&amp;gt; Bounds&lt;br/&gt;• _with_scalars Binding Seam&#34;]
+        IcbMod[&#34;decode_icb.rs &amp;amp; cb_replay.rs&lt;br/&gt;• Capture Tape, Freeze-Binds &amp;amp; Range-Batching&lt;br/&gt;• Dual-Slot Ping-Pong State Machine&#34;]
+        MtlTensorMod[&#34;mtl_tensor.rs&lt;br/&gt;• Quantized MTLTensor Prep (WWDC26-330)&#34;]
+    end
+
+    subgraph Metal4Driver[&#34;Metal 4 Driver &amp;amp; Hardware Abstraction Layer&#34;]
+        CmdBuf[&#34;MTL4CommandBuffer &amp;amp; CommandAllocator&#34;]
+        ComputeEnc[&#34;MTL4ComputeCommandEncoder&lt;br/&gt;(Packed with_binder encoding)&#34;]
+        ArgTable[&#34;MTL4ArgumentTable (31 Buffer Slots)&#34;]
+        ResSet[&#34;MTLResidencySet (Hot, Cold, Bump, External)&#34;]
+        SharedEvt[&#34;MTLSharedEvent (Zero-Host-Wait Synchronization)&#34;]
+    end
+
+    subgraph MetallibShaders[&#34;Compiled Metallib Shader Kernels&#34;]
+        TensorOps[&#34;matmul_tensorops.metal&lt;br/&gt;(MPP TensorOps matmul2d · Register Accumulation)&#34;]
+        SimdFallback[&#34;matmul_simdgroup.metal&lt;br/&gt;(Portable SIMDgroup Matrix Fallback)&#34;]
+        NnKernels[&#34;49 Kernel Sources (414 Entry Points)&lt;br/&gt;RMSNorm · FlashAttn SWA/Global · MLX Q4/Q8 · RoPE · Qwen3.5 fwd/bwd · AdamW · BERT&#34;]
+    end
+
+    Downstream --&gt;|Typed API Calls| TesslAPI
+    TesslAPI --&gt; CoreEngine
+    CoreEngine --&gt; Metal4Driver
+    Metal4Driver --&gt; MetallibShaders</pre></figure>
+<hr>
+<h2 id="performance-vs-pytorch-mps--mlx">Performance vs. PyTorch MPS &amp; MLX <a class="anchor" href="#performance-vs-pytorch-mps--mlx" aria-label="Link to this section">#</a></h2>
+<p>Apple M5 Pro, <code>bench_paired --format rows:shape,backend,gflops</code> (recipe in <a href="https://github.com/bharathvbcr/ojas/blob/main/extensions/tessl/docs/benchmarking.md" rel="noopener">docs/benchmarking.md</a>) against PyTorch (MPS) and MLX. The harness interleaves <code>tessl</code> and the baseline round by round so thermal throttling and frequency scaling hit both lanes alike — see <a href="https://github.com/bharathvbcr/ojas/blob/main/extensions/tessl/docs/benchmarking.md" rel="noopener">Benchmarking</a>. The torch and MLX versions are not recorded in the result files.</p>
+<p><em>Geomean of per-shape medians over 5 rounds across an 8-shape ladder, two runs (<code>bench/results/gemm_speed_ladder_m5pro.json</code> and <code>..._b.json</code>), each figure rounded down. These two files were imported from the MLSystemsLab copy of this crate, so they are that copy&#39;s measurements, not a run of this tree&#39;s kernels (see the provenance note in <a href="https://github.com/bharathvbcr/ojas/blob/main/extensions/tessl/docs/benchmarking.md" rel="noopener">docs/benchmarking.md</a>):</em></p>
+<div class="table-wrap"><table>
+<thead><tr><th>Comparison</th><th>Geomean (run 1 / run 2)</th><th>Worst shape</th><th>Best shape</th><th>Shapes below 1.0</th></tr></thead>
+<tbody>
+<tr><td><strong>bf16 vs. PyTorch MPS bf16</strong></td><td><strong>0.99× / 0.97×</strong></td><td>0.89–0.91×</td><td>1.03–1.06×</td><td><strong>3 / 5 of 8</strong></td></tr>
+<tr><td><strong>f32 exact vs. PyTorch MPS f32</strong></td><td><strong>1.07× / 1.04×</strong></td><td>0.90–0.93×</td><td>1.24–1.62×</td><td>4 / 3 of 8</td></tr>
+<tr><td><strong>tf32-relaxed vs. PyTorch MPS f32</strong></td><td><strong>2.09× / 2.14×</strong></td><td>1.60–1.65×</td><td>2.30–2.53×</td><td>0 / 0 of 8</td></tr>
+<tr><td><strong>bf16 vs. MLX bf16</strong></td><td><strong>2.66× / 2.63×</strong></td><td>1.23–1.27×</td><td>3.49–3.94×</td><td>0 / 0 of 8</td></tr>
+<tr><td><strong>f32 exact vs. MLX f32</strong></td><td><strong>0.97× / 0.99×</strong></td><td>0.88–0.92×</td><td>1.04–1.14×</td><td>4 / 4 of 8</td></tr>
+</tbody></table></div>
+<p>A separate 9-round bf16-only run (<code>bench/results/gemm_speed_bf16_confirm_m5pro.json</code>) read 1.02× against PyTorch MPS bf16, worst shape 0.85× (8192×3072×768), best 1.34×, 4 of 8 below 1.0.</p>
+<p>A re-measure of bf16 against torch 2.15.0 MPS with this tree&#39;s kernels was attempted twice on 2026-11-09 and was inconclusive: bench_paired refused every series at its 1.25× bound, and the A/A controls (tessl against tessl, torch against torch) already spread up to 4.1× (tessl) and 2.8× (torch) on the small shapes. No ratio is reported; see <code>bench/results/gemm_speed_bf16_vs_torch215_m5pro_verdict.txt</code>.</p>
+<aside class="alert alert-important"><p class="alert-title">Important</p><p><strong>bf16 against MPS is parity, not a win.</strong> An earlier version of this table claimed 1.11× with a worst shape of 1.01×, which reads as &#34;never loses&#34;. Re-run with the same harness it is 0.97–1.02× and it loses on 3 to 5 of the 8 shapes, by as much as 0.85× at 8192×3072×768. The number that is worth something is the <strong>tf32 lane at 2.09–2.14×</strong>, which wins on every shape, and the bf16 comparison against MLX at 2.63–2.66×, also clean. Apple&#39;s own bf16 GEMM is well tuned; matching it is the honest claim, and exact f32 is at parity with both MPS and MLX.</p>
+</aside>
+<p><strong>End to end, tessl is not the fastest Mac runtime.</strong> Qwen3.5-2B prefill plus scoring of 17 answer rows, bf16, M5 Pro, 2026-10-23: paired and interleaved (<code>bench_paired --evidence --max-spread 1.25 --rounds 6</code>), the same Base snapshot, token ids and work on every lane, GPU idle checked inside the lock, min of rounds. tessl is 5.09× / 5.35× / 5.35× / 4.47× faster than torch 2.14.1 on MPS at 200 / 1,024 / 2,048 / 8,192 tokens, <strong>but mlx-lm 0.32 beats tessl at every length</strong>: it takes 0.890× / 0.887× / 0.896× / 0.836× of tessl&#39;s time, each interval entirely below 1. This supersedes the earlier unpaired 8k comparison. Raw file: <code>bench/results/qwen35_prefill_score_h2h_m5pro.txt</code>, which also records the open follow-up to profile the MLX lead at 1k and 8k. The same comparison is in <a href="https://github.com/bharathvbcr/ojas/blob/main/extensions/tessl/docs/qwen35.md" rel="noopener">docs/qwen35.md</a>.</p>
+<p>Peak observed throughput, <code>cargo run --release --bin bench_gemm_sweep</code>, medians over 50 iterations after 10 warmup:</p>
+<div class="table-wrap"><table>
+<thead><tr><th>Precision</th><th style="text-align:right">Peak</th><th>Shape</th></tr></thead>
+<tbody>
+<tr><td>bf16</td><td style="text-align:right"><strong>26,642 GFLOP/s</strong></td><td><code>square_4096</code></td></tr>
+<tr><td>tf32-relaxed</td><td style="text-align:right">16,293 GFLOP/s</td><td><code>mlp_up</code></td></tr>
+<tr><td>f32 exact</td><td style="text-align:right">6,431 GFLOP/s</td><td><code>square_2048</code></td></tr>
+</tbody></table></div>
+<aside class="alert alert-warning"><p class="alert-title">Warning</p><p><strong>Benchmarking rigor.</strong></p>
+<ul>
+<li><strong>Clock drift.</strong> Single-run cross-runtime numbers fluctuate 15–20% on identical work as the power governor moves. Use the paired sweep (<code>bench_paired</code>, <a href="https://github.com/bharathvbcr/ojas/blob/main/extensions/tessl/docs/benchmarking.md" rel="noopener">docs/benchmarking.md</a>); for kernel-vs-kernel A/B use <code>bench_gemm_tile_tune</code> or <code>bench_gemm_tnnt_tune</code> behind <code>TESSL_GEMM_TUNE=1</code>.
+</li>
+<li><strong>Dispatch floor.</strong> Below ~2 GFLOP of total work both runtimes sit on a ~0.25 ms host submit-and-wait floor, which measures driver dispatch latency rather than shader throughput.
+</li>
+<li><strong>These figures are reproducible, and were reproduced.</strong> The f32 and tf32 peaks previously published here (10,897 and 18,040 GFLOP/s) are not: the crate&#39;s own committed sweep in <code>bench/results/</code> records 6,606 for f32, and a fresh run gives 6,431. Two independent sources agreeing against a third is why they were replaced rather than averaged.
+</li>
+</ul>
+</aside>
+<hr>
+<h2 id="metal-4-memory--residency-hierarchy">Metal 4 Memory &amp; Residency Hierarchy <a class="anchor" href="#metal-4-memory--residency-hierarchy" aria-label="Link to this section">#</a></h2>
+<p><code>tessl</code> manages GPU memory allocations explicitly to eliminate mid-command buffer host stalls and memory thrashing.</p>
+<figure class="diagram"><pre class="mermaid">flowchart TD
+    subgraph UnifiedMem[&#34;Unified System Memory (Apple Silicon Unified Memory)&#34;]
+        subgraph Pools[&#34;tessl Managed Buffer Pools (BufferKind)&#34;]
+            Hot[&#34;BufferKind::Hot&lt;br/&gt;(Weights, Biases, Long-lived State)&lt;br/&gt;• Registered once in MTLResidencySet&lt;br/&gt;• Retired on Drop after in-flight CBs&#34;]
+            Cold[&#34;BufferKind::Cold&lt;br/&gt;(Intermediate Activations)&lt;br/&gt;• Active FreeList (2 GiB default cap)&lt;br/&gt;• Recycled via removeAllocation on CB completion&#34;]
+            Bump[&#34;BufferKind::Bump&lt;br/&gt;(Ephemeral Per-Step Slabs)&lt;br/&gt;• Sub-allocated linear views&lt;br/&gt;• Cursor reset at synchronize()&#34;]
+            Ext[&#34;BufferKind::External&lt;br/&gt;(Caller-Owned MTLBuffer)&lt;br/&gt;• Wrapped via from_mtl_buffer()&lt;br/&gt;• Stays resident; never enters FreeList&#34;]
+        end
+
+        subgraph LowLatencyArenas[&#34;Low-Latency Host-to-Device Staging&#34;]
+            ConstArena[&#34;Constant Arena (16 MiB Linear Bump)&lt;br/&gt;• 16-byte aligned scalar &amp;amp; uniform offsets&lt;br/&gt;• Zero per-dispatch allocation tax&lt;br/&gt;• Bump offset reset at synchronize()&#34;]
+        end
+    end
+
+    subgraph DriverResidency[&#34;Metal 4 Driver &amp;amp; Synchronization Architecture&#34;]
+        ResSet[&#34;MTLResidencySet&lt;br/&gt;(Driver Residency Management)&#34;]
+        ArgTable[&#34;MTL4ArgumentTable (31-slot Buffer Table)&#34;]
+        SharedEvt[&#34;MTLSharedEvent&lt;br/&gt;(Deferred Drop &amp;amp; FreeList Recycling)&#34;]
+    end
+
+    Hot --&gt;|Registered Once| ResSet
+    Ext --&gt;|Registered for Lifetime| ResSet
+    Cold --&gt;|Dynamic Register / FreeList Recycle| ResSet
+    Bump --&gt;|Pre-allocated Slabs| ResSet
+    ConstArena --&gt;|Direct 16-byte Offset Binds| ArgTable
+    Cold -.-&gt;|Arc::drop triggers pending_cold_recycle| SharedEvt
+    Hot -.-&gt;|Arc::drop triggers pending_retirement| SharedEvt
+    SharedEvt --&gt;|Signal on CB Completion| Pools</pre></figure>
+<ul>
+<li><strong><code>BufferKind::Hot</code></strong>: Persistent allocations (model weights, optimizer state, KV cache banks). Added to the <code>MTLResidencySet</code> once at initialization and retained across steps. Retired via <code>pending_retirement</code> on <code>Drop</code> after GPU in-flight completion.
+</li>
+<li><strong><code>BufferKind::Cold</code></strong>: Intermediate activations. Managed via an active freelist pool with a default 2 GiB cap (<code>DEFAULT_POOL_CACHE_BYTES</code>). Unused slabs are evicted via <code>removeAllocation</code> upon command buffer completion (<code>pending_cold_recycle</code>). A buffer dropped after a wait is also released by the next allocation, when no command buffer is open and the GPU has finished everything submitted, so it serves that allocation without a commit in between.
+</li>
+<li><strong><code>BufferKind::Bump</code></strong>: Ephemeral scratch memory allocated linearly from pre-committed slabs. Bump cursors are reset at synchronization points without individual buffer deallocations.
+</li>
+<li><strong><code>BufferKind::External</code></strong>: Caller-owned <code>MTLBuffer</code> allocations wrapped through <a href="https://docs.rs/tessl" rel="noopener"><code>Tensor::from_mtl_buffer</code></a>. Stays resident in the working set without entering the cold freelist upon drop.
+</li>
+<li><strong><code>SharedBuf</code> Zero-Copy UMA Sharing</strong>: Implements <code>MappedBuffer</code> from <code>ojas-core</code>. Provides zero-copy CPU/GPU memory sharing over pooled <code>StorageModeShared</code> buffers with timeline fences (<code>last_use</code>, <code>last_write</code>), mutual exclusion leases, poison detection on failed dispatches, and <code>SharedBuf::to_gpu_buffer()</code> for direct zero-copy <code>GpuBuffer</code> adoption in <code>ojas-metal</code>.
+</li>
+<li><strong>Constant Arena (16 MiB)</strong>: Eliminates per-dispatch host allocation overhead for scalars and small metadata buffers by writing directly into a shared staging buffer at 16-byte aligned offsets into the 31-slot argument table.
+</li>
+</ul>
+<hr>
+<h2 id="gemm-pipeline--cooperative-destination-execution">GEMM Pipeline &amp; Cooperative Destination Execution <a class="anchor" href="#gemm-pipeline--cooperative-destination-execution" aria-label="Link to this section">#</a></h2>
+<figure class="diagram"><pre class="mermaid">flowchart TD
+    Start[&#34;gemm() / gemm_tiled() / gemm_epilogue() / gemm_epilogue_tiled() / gemm_batched()&#34;] --&gt; Validate{&#34;validate_gemm()&lt;br/&gt;• Rank-2, Non-empty, Bounds &amp;lt;= 2^31&lt;br/&gt;• 16-byte operand alignment, every family&lt;br/&gt;• Same runtime, No In/Out overlap&#34;}
+    Validate -- Fail --&gt; Err[&#34;Return Err(String)&#34;]
+    Validate -- Pass --&gt; EpilogueCheck{&#34;Epilogue / Batched?&#34;}
+
+    EpilogueCheck -- &#34;Batched GEMM&#34; --&gt; BatchedDispatch[&#34;gemm_batched()&lt;br/&gt;• BatchStrides (A, B, C strides)&lt;br/&gt;• Stride-B = 0 broadcasts weight B&lt;br/&gt;• 16-byte alignment at every batch start&#34;]
+    EpilogueCheck -- &#34;Fused Epilogue&#34; --&gt; EpilogueDispatch[&#34;gemm_epilogue() / gemm_epilogue_tiled()&lt;br/&gt;• Requires Coop Path (BF16, F16, TF32)&lt;br/&gt;• Evaluates alpha*A@B + beta*C + bias&lt;br/&gt;• Row-stride-0 column bias broadcast&lt;br/&gt;• In-register clamped activation&lt;br/&gt;• 64x64 tile specialization for short-M bf16&#34;]
+    EpilogueCheck -- &#34;Standard GEMM&#34; --&gt; BackendCheck{&#34;Backend?&#34;}
+
+    BackendCheck -- SimdGroup --&gt; SimdGroupKernel[&#34;matmul_simdgroup / edges&lt;br/&gt;• Portable fallback (16x16 / 32x32)&lt;br/&gt;• Direct write to device memory C&#34;]
+    BackendCheck -- TensorOps --&gt; LayoutCheck{&#34;Layout Resolution&#34;}
+
+    LayoutCheck -- &#34;TN exact f32, C under 128 tiles, K of 2+ partitions&#34; --&gt; ParTN[&#34;matmul2d_tensorops_tn_splitk_par_f32&lt;br/&gt;+ reduce_partitions_f32&lt;br/&gt;(all K partitions in one dispatch)&#34;]
+    LayoutCheck -- &#34;TN / NT Layout&#34; --&gt; SplitKCheck{&#34;prefer_tn_splitk?&lt;br/&gt;(K &amp;gt;= 2048, M,N &amp;lt;= 384,&lt;br/&gt;min(M,N) &amp;lt;= 128)&#34;}
+    SplitKCheck -- Yes --&gt; SplitKKernel[&#34;bf16: matmul2d_tensorops_tn_splitk_par_bf16_f32&lt;br/&gt;+ reduce_partitions_f32 (all K partitions in one dispatch)&lt;br/&gt;exact f32 C +=: matmul2d_tensorops_tn_splitk_f32&#34;]
+    SplitKCheck -- No --&gt; CoopTN[&#34;matmul2d_tensorops_tn/nt_*_f32&lt;br/&gt;• 128x64 sg4 Cooperative Destination&lt;br/&gt;• Single store, zero host pre-zeroing&#34;]
+
+    LayoutCheck -- &#34;NN Layout&#34; --&gt; PrecisionCheck{&#34;Precision Mode&#34;}
+    
+    PrecisionCheck -- &#34;f32 exact, call opted in (gemm_small_m), N up to 512, K of 512+, C under 64 tiles of 32x32&#34; --&gt; ParNN[&#34;matmul2d_tensorops_nn_splitk_par_f32&lt;br/&gt;+ reduce_partitions_f32&lt;br/&gt;(small M: all K partitions in one dispatch)&#34;]
+    PrecisionCheck -- &#34;f32 exact&#34; --&gt; F32Exact[&#34;matmul2d_tensorops_f32&lt;br/&gt;• Tile: 32x32, 1 simdgroup&lt;br/&gt;• Packed C-zero + matmul binder&#34;]
+    
+    PrecisionCheck -- &#34;bf16 / f16 / tf32-relaxed&#34; --&gt; NNTable{&#34;nn_coop_kernel()&lt;br/&gt;(bf16 and M &amp;lt; 128) or N &amp;lt;= 512?&#34;}
+    
+    NNTable -- &#34;Yes (Narrow 64x64)&#34; --&gt; NNNarrow[&#34;matmul2d_tensorops_*_64x64_sg4&lt;br/&gt;• TILE_COOP_NARROW (64x64, 4 simdgroups)&lt;br/&gt;• Register accumulator, cT.store&lt;br/&gt;• Origin-shifted edge-checked slices&#34;]
+    
+    NNTable -- &#34;No (Default 128x64)&#34; --&gt; NNDefault[&#34;matmul2d_tensorops_*&lt;br/&gt;• TILE_COOP_DEFAULT (128x64, 4 simdgroups)&lt;br/&gt;• 8-tile-row column swizzle if grid &amp;gt;= 2048&lt;br/&gt;• Register accumulator, cT.store&lt;br/&gt;• Origin-shifted edge-checked slices&#34;]</pre></figure>
+<h3 id="cooperative-destination-advantages">Cooperative Destination Advantages <a class="anchor" href="#cooperative-destination-advantages" aria-label="Link to this section">#</a></h3>
+<ol>
+<li><strong>Register Accumulation:</strong> <code>op.template get_destination_cooperative_tensor&lt;...&gt;()</code> maintains the full <code>f32</code> accumulator in hardware SIMDgroup registers across the entire $K$-reduction loop.
+</li>
+<li><strong>Zero Pre-Zero Overhead:</strong> Register accumulators are initialized via <code>.set(i, 0.0f)</code> in shader code. The host-side <code>zero_f32(C)</code> pre-pass is completely eliminated.
+</li>
+<li><strong>Single Store to Memory:</strong> Device memory $C$ is written <strong>exactly once</strong> (<code>cT.store(tC)</code>) at threadgroup termination.
+</li>
+<li><strong>Ragged Edge Handling:</strong> Boundary tiles use origin-shifted full-extent tensor slices (<code>mA.slice(...)</code>, <code>mB.slice(...)</code>, <code>mC.slice(...)</code>), executing the same cooperative register accumulation without dropping tail elements.
+</li>
+<li><strong>Column-Panel Grid Swizzling:</strong> For large dispatch grids ($\text{tiles}_n \times \text{tiles}_m \ge 2048$), threadgroups are swizzled into 8-tile-row bands to bound operand $B$ cache rereads, delivering $+11\%$ throughput at $4096^3$. The exact-f32 kernels (NN, TN, NT and their accumulate forms), the bf16 TN/NT coop kernels (plain and accumulate) and the int8 dequant kernel use the same walk (<code>tile_walk</code>) in bands of 512 rows of C, chosen by the size of $B$ rather than the grid: once $N \times K \ge 2^{23}$ elements (32 MiB of f32, 16 MiB of bf16, 8 MiB of int8), at which point row-major order re-reads all of $B$ from DRAM for every tile row. Square power-of-two grids keep their Morton order. On M5 Pro that took a 4096×50304×768 f32 LM-head NT from 135–138 ms to 64 ms, a bf16 768×50304×4096 TN accumulate to 0.60× and an int8 4096×50304×768 NN to 0.76× of their earlier times.
+</li>
+</ol>
+<hr>
+<h2 id="indirect-command-buffer-icb-decode-pipeline">Indirect Command Buffer (ICB) Decode Pipeline <a class="anchor" href="#indirect-command-buffer-icb-decode-pipeline" aria-label="Link to this section">#</a></h2>
+<p>For auto-regressive generation where kernel execution times approach dispatch overheads, <code>tessl</code> provides Indirect Command Buffer (ICB) capture and tape replay.</p>
+<figure class="diagram"><pre class="mermaid">sequenceDiagram
+    autonumber
+    participant Host as Host Runtime / Client
+    participant Binder as Binder / Dispatcher
+    participant Tape as DecodeIcb Capture Tape
+    participant ICB as Metal 4 MTLIndirectCommandBuffer
+    participant GPU as Apple Silicon GPU
+
+    rect rgb(240, 245, 255)
+    Note over Host,GPU: Phase 1: Capture &amp;amp; Bake Tape (Warmup / Initial Step)
+    Host-&gt;&gt;Binder: begin_decode_icb_capture()
+    loop Decode Graph Dispatches
+        Host-&gt;&gt;Binder: bind_buffer(), set_pipeline(), dispatch()
+        Binder-&gt;&gt;Tape: Record Command (PSO, ArgTable, Buffer Pointers, Grid Geometry)
+    end
+    Host-&gt;&gt;Tape: take_decode_icb_capture()
+    Tape-&gt;&gt;ICB: Encode ICB Commands&lt;br/&gt;(inheritBuffers: pipeline + grid per command)
+    end
+
+    rect rgb(245, 255, 245)
+    Note over Host,GPU: Phase 2: Steady-State Low-Latency Replay (Subsequent Tokens)
+    loop Each Autoregressive Token
+        Host-&gt;&gt;Tape: try_replay_icb(runtime)
+        Tape-&gt;&gt;ICB: executeCommandsInBuffer:withRange:&lt;br/&gt;(prebuilt argument tables · recorded barriers)
+        Host-&gt;&gt;GPU: Commit MTL4CommandBuffer (Ping-Pong A/B allocators)
+        GPU--&gt;&gt;Host: Signal MTLSharedEvent (Zero-wait async execution)
+    end
+    end</pre></figure>
+<hr>
+<h2 id="quickstart">Quickstart <a class="anchor" href="#quickstart" aria-label="Link to this section">#</a></h2>
+<div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>cargo add tessl</code></pre></div>
+<p>That fetches the crates.io release, 0.2.0 (published 2026-09-18). It predates the <code>ojas-core</code> and <code>ojas-io</code> path dependencies, so it lacks the API this README describes. <code>ojas-core</code> and <code>ojas-io</code> are not on crates.io, so current <code>main</code> builds only from source, with an ojas checkout beside this one:</p>
+<div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>git clone https://github.com/bharathvbcr/ojas.git  research/ojas
+git clone https://github.com/bharathvbcr/tessl.git research/tessl
+cd research/tessl &amp;&amp; ./scripts/check_siblings.sh</code></pre></div>
+<p>The directories must be named <code>ojas</code> and <code>tessl</code> and sit side by side (<code>Cargo.toml</code> points at <code>../ojas/ojas-core</code>). To set up ojas, tessl and gusset together, with a copy-paste prompt for a coding agent, see ojas&#39;s README, &#34;Quick start&#34; (&lt;https://github.com/bharathvbcr/ojas#quick-start&gt;).</p>
+<p>Both snippets below are compiled and run as examples, so they cannot drift from the API:</p>
+<div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>cargo run --release --example gemm      # the GEMM quickstart
+cargo run --release --example nn_layer  # RMSNorm -&gt; gate/up -&gt; GELU -&gt; residual</code></pre></div>
+<h3 id="basic-gemm">Basic GEMM <a class="anchor" href="#basic-gemm" aria-label="Link to this section">#</a></h3>
+<div class="code"><span class="code-lang">rust</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>use tessl::{gemm, GemmBackend, GpuRuntime};
+
+fn main() -&gt; Result&lt;(), Box&lt;dyn std::error::Error&gt;&gt; {
+    let rt = GpuRuntime::new()?;
+
+    let a = rt.alloc_tensor_f32(&amp;[4096, 2304])?;
+    let b = rt.alloc_tensor_f32(&amp;[2304, 768])?;
+    let c = rt.alloc_tensor_f32(&amp;[4096, 768])?;
+
+    gemm(&amp;a, &amp;b, &amp;c, GemmBackend::TensorOps)?;   // C = A @ B via MPP TensorOps
+    rt.synchronize()?;
+    Ok(())
+}</code></pre></div>
+<h3 id="consuming-kernels-from-a-downstream-crate">Consuming kernels from a downstream crate <a class="anchor" href="#consuming-kernels-from-a-downstream-crate" aria-label="Link to this section">#</a></h3>
+<p><code>tessl</code> sets <code>links = &#34;tessl&#34;</code> and exports <code>DEP_TESSL_KERNELS</code>, so a crate that compiles its own metallib can build against the canonical kernel sources rather than keeping a copy that silently drifts. In a downstream <code>build.rs</code>:</p>
+<div class="code"><span class="code-lang">rust</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>let tessl_kernels = std::path::PathBuf::from(std::env::var(&#34;DEP_TESSL_KERNELS&#34;).unwrap());
+let matmul_shader = tessl_kernels.join(&#34;matmul_tensorops.metal&#34;);
+// ... compile matmul_shader into your own metallib</code></pre></div>
+<p><code>GpuRuntime::new()</code> needs no file on disk: tessl&#39;s own metallib is embedded in the binary at build time. <code>metallib_path()</code> and <code>DEP_TESSL_METALLIB</code> still name the on-disk artifact for tooling that wants it.</p>
+<p>To overlay a custom metallib at runtime:</p>
+<div class="code"><span class="code-lang">rust</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>use std::path::Path;
+
+let rt = GpuRuntime::from_metallib_path(Path::new(&#34;/path/to/custom.metallib&#34;))?;
+
+// Or overlay onto tessl&#39;s default library. Pipeline names must be unique across
+// the primary library and every overlay: an overlay that repeats an entry point
+// is refused with an error naming it and the library that already holds it.
+let rt = GpuRuntime::new()?;
+rt.add_metallib(Path::new(&#34;/path/to/custom_overlay.metallib&#34;))?;
+
+// Or overlay from bytes already in memory (for example include_bytes!).
+rt.add_metallib_bytes(include_bytes!(&#34;custom_overlay.metallib&#34;))?;</code></pre></div>
+<hr>
+<h2 id="neural-network-kernels">Neural-Network Kernels <a class="anchor" href="#neural-network-kernels" aria-label="Link to this section">#</a></h2>
+<p>Every kernel is reached through a typed, shape-checked function in <code>tessl::nn</code>. None of them require the caller to name a pipeline string or hand-compute a threadgroup grid.</p>
+<div class="table-wrap"><table>
+<thead><tr><th>Group</th><th>Entry points</th><th>Notes</th></tr></thead>
+<tbody>
+<tr><td>Normalization</td><td><code>rms_norm_f32</code></td><td>Fused weight multiply; <code>eps</code> applied inside the kernel.</td></tr>
+<tr><td>MLP</td><td><code>mlp_silu</code>, <code>mlp_gelu_tanh</code>, <code>gate_up_*</code></td><td><code>GeluTanh</code> uses a clamped <code>precise::tanh</code>; plain <code>tanh</code> lowers to <code>air.fast_tanh</code> at <code>-O2</code> and returns NaN past roughly |10|.</td></tr>
+<tr><td>Attention</td><td><code>flash_attn_swa_h128/h256</code>, <code>flash_attn_global_h512</code></td><td>Sliding-window and global variants, selected by <code>AttnHeadDim</code>.</td></tr>
+<tr><td>Fused prologue</td><td><code>rms_qkv_rope</code></td><td>RMSNorm → QKV projection → RoPE in one dispatch.</td></tr>
+<tr><td>Reductions</td><td><code>softmax_rows_f32</code>, <code>row_sum_f32</code>, <code>row_max_f32</code></td><td>Max-subtracted softmax; a fully masked row returns uniform, not NaN.</td></tr>
+<tr><td>Quantized</td><td><code>Q4Bank</code>, <code>Q4MlxBank</code>, <code>gemv_q8</code>, <code>gemm_q8_tensorops</code>, <code>gemm_i8_dequant</code>, <code>gemm_q4_mlx_tensorops</code></td><td>Signed-int4 and MLX unsigned-affine Q4, plus group-wise Q8. Qwen Q4 with <code>M&gt;1</code> calls <code>gemm_q4_mlx_tensorops</code> (<code>Q4Weight::matmul</code>, <code>project_residual</code>). <code>M==1</code> stays on <code>gemv_q4_mlx_simd</code>. A fused residual for <code>M&gt;1</code> is a separate add. <code>gemm_q8_tensorops</code> takes groups 32, 64, and 128: f32 activations times packed int8, with <code>scale * (q - zero)</code> in the epilogue. <code>gemv_q8</code> stays the M=1 decode path. gemma-metal&#39;s multi-row Q8 path calls <code>gemm_q8_tensorops</code>. Both kernels were timed on <code>(M, 4096, 4096)</code> for M in {1, 16, 64, 128, 256, 512, 1024, 2048}. No speedup is claimed.</td></tr>
+<tr><td>Cache / IO</td><td><code>kv_store</code>, <code>embed_lookup</code>, <code>softcap_sample</code></td><td></td></tr>
+</tbody></table></div>
+<p>Argument validation is not advisory. Every entry point checks buffer capacity and dimension products before encoding anything, and returns <code>Err</code> without dispatching — <code>tests/nn_adversarial.rs</code> asserts all three properties (error returned, no panic, dispatch count still zero) across the whole surface.</p>
+<hr>
+<h2 id="fused-gemm-epilogue">Fused GEMM Epilogue <a class="anchor" href="#fused-gemm-epilogue" aria-label="Link to this section">#</a></h2>
+<p><code>gemm_epilogue</code> computes <code>C = activation(alpha * A@B + beta * C_prev + bias)</code> in one dispatch.</p>
+<p>Every term there is otherwise a separate kernel that reads all of <code>C</code> and writes all of <code>C</code>. A bias plus an activation costs two extra full round-trips through device memory — on a bandwidth-bound machine, most of what the GEMM saved. Applied inside the cooperative-destination kernel the accumulator is still in registers, so <code>C</code> is written exactly once and read at most once, only when <code>beta != 0</code>.</p>
+<div class="code"><span class="code-lang">rust</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>use tessl::{gemm_epilogue, Activation, Epilogue, GemmBackend};
+
+gemm_epilogue(&amp;a, &amp;b, &amp;c, GemmBackend::TensorOps, Epilogue {
+    alpha: 1.0,
+    beta: 0.0,                 // skips reading C entirely
+    bias: Some(&amp;bias),         // per-column, length N
+    activation: Activation::GeluTanh,
+})?;</code></pre></div>
+<p>Bias is per-column and broadcasts across rows through a <strong>row-stride-0 tensor view</strong>, so the same cooperative <code>load</code> that fetches <code>C_prev</code> fetches the bias with no separate indexing.</p>
+<div class="table-wrap"><table>
+<thead><tr><th>Shape</th><th style="text-align:right"><code>gemm</code></th><th style="text-align:right">Fused</th><th style="text-align:right"><code>gemm</code> + one pass over C</th><th style="text-align:right">Epilogue cost</th><th style="text-align:right">vs. one pass</th></tr></thead>
+<tbody>
+<tr><td>512³</td><td style="text-align:right">0.377 ms</td><td style="text-align:right">0.558 ms</td><td style="text-align:right">0.661 ms</td><td style="text-align:right">0.181 ms</td><td style="text-align:right"><strong>1.57× cheaper</strong></td></tr>
+<tr><td>1024³</td><td style="text-align:right">0.471 ms</td><td style="text-align:right">0.584 ms</td><td style="text-align:right">0.746 ms</td><td style="text-align:right">0.113 ms</td><td style="text-align:right"><strong>2.43× cheaper</strong></td></tr>
+<tr><td>2048×2048×512</td><td style="text-align:right">0.916 ms</td><td style="text-align:right">1.139 ms</td><td style="text-align:right">1.297 ms</td><td style="text-align:right">0.223 ms</td><td style="text-align:right"><strong>1.71× cheaper</strong></td></tr>
+</tbody></table></div>
+<p><code>cargo run --release --example epilogue_cost</code>. The comparison arm is <code>gemm</code> plus a <em>single</em> <code>add_inplace_f32</code> sweep — strictly less work than a real bias broadcast, and half the work of bias plus a separate activation. Fusing beats even that lower bound at every shape. All three arms are GPU-side in one interleaved run, so machine load during measurement affects them alike.</p>
+<p>It requires the cooperative-destination path — bf16 operands, or f32 with relaxed precision. The exact-f32 and simdgroup kernels write <code>C</code> straight from the matmul with no register accumulator, so there is nothing to fuse into; those are refused rather than silently falling back to separate dispatches, which would make the call quietly slower than the unfused code it replaced.</p>
+<hr>
+<h2 id="verification">Verification <a class="anchor" href="#verification" aria-label="Link to this section">#</a></h2>
+<div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code># Full suite. GPU tests are not thread-safe across concurrent OS threads
+# sharing default command encoders, so --test-threads=1 is required.
+cargo test --release -- --test-threads=1
+
+# Validate static TileGeom definitions against compiled Metal kernel constants
+# (a #[test]; it is also part of the full suite above)
+cargo test --release --test audit_gemm_tiles
+
+# The device-free selection the hosted CI job runs, with the Metal device hidden
+# from every test (a test in it that opens a device fails)
+scripts/hosted_tests.sh
+
+# Quick shape fuzz (160 cases) runs as part of the ordinary suite:
+cargo test --release --lib -- --test-threads=1 --nocapture gemm_fuzz_quick
+
+# Deep soak (2500 cases), #[ignore]d so it stays out of the default run:
+cargo test --release --lib -- --ignored --test-threads=1 --nocapture gemm_fuzz_deep
+
+# Replay a specific failing seed:
+STRESS_SEED=0xdeadbeef cargo test --release --lib -- --test-threads=1 gemm_fuzz_quick</code></pre></div>
+<p><strong>Static tile audit</strong> (<code>tests/audit_gemm_tiles.rs</code>) reads the Rust selectors (<code>coop_kernel</code>, <code>epi_kernel</code>, the batched <code>match</code>, <code>SplitKPar::kernel</code>) and every <code>pipeline(&#34;matmul2d_tensorops_...&#34;)</code> site, and cross-references each <code>TileGeom</code> they pair a kernel with against the <code>constexpr int SM/SN</code> parameters compiled into <code>matmul_tensorops.metal</code>, including macro-instantiated kernels (<code>NN_COOP_KERNEL</code>, <code>TN_NT_COOP_KERNEL</code>). A mismatch would make the host dispatch incorrect threadgroup grids, silently leaving output tiles unwritten.</p>
+<p><strong>Shape fuzzer</strong> <code>gemm_fuzz_quick</code> / <code>gemm_fuzz_deep</code> check numerical correctness across non-standard dimensions, reporting the failing seed for replay via <code>STRESS_SEED</code>.</p>
+<aside class="alert alert-note"><p class="alert-title">Note</p><p>An earlier version of this section claimed the fuzzer &#34;asserts its own coverage — the test panics if any selectable NN kernel is exercised in fewer than 1% of fuzz iterations&#34;. No such assertion is implemented. It named a test (<code>gemm_randomized_shape_fuzz</code>) and environment variables (<code>GEMM_FUZZ_SEED</code>, <code>GEMM_FUZZ_CASES</code>) that do not exist either, so the documented command ran zero tests and reported success. Per-kernel coverage accounting would be worth adding; until it is, the fuzzer checks correctness on the shapes it happens to draw and nothing more.</p>
+</aside>
+<hr>
+<h2 id="benchmarking--tuning-binaries">Benchmarking &amp; Tuning Binaries <a class="anchor" href="#benchmarking--tuning-binaries" aria-label="Link to this section">#</a></h2>
+<p>Tuning and A/B measurement kernels (152 variants) are excluded from the default metallib to keep release binaries light (0.20 MB vs. 1.07 MB):</p>
+<p><code>TESSL_GEMM_TUNE</code> is a build-time variable that decides what the metallib holds, so every <code>cargo</code> command that may rebuild it needs it (a plain <code>cargo run</code> afterwards rebuilds the metallib without the tune kernels):</p>
+<div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>TESSL_GEMM_TUNE=1 cargo run --release --bin bench_gemm_tnnt_tune</code></pre></div>
+<div class="table-wrap"><table>
+<thead><tr><th>Binary</th><th>Purpose</th></tr></thead>
+<tbody>
+<tr><td><code>bench_gemm_tile_tune</code></td><td>Exhaustive tile geometry ($SM \times SN$) and $BK$ ladder benchmark.</td></tr>
+<tr><td><code>bench_gemm_tnnt_tune</code></td><td>TN/NT tile sweep; the paired, round-interleaved A/B comparison lane.</td></tr>
+<tr><td><code>bench_gemm_coop_tile</code></td><td>Paired, interleaved A/B benchmark for GEMM tile geometries (128×64 vs 64×64); <code>--family plain</code> or <code>--family epilogue</code>.</td></tr>
+<tr><td><code>bench_gemm_sweep</code></td><td>Cross-runtime sweep (<code>f32</code>, <code>tf32</code>, <code>bf16</code>) with JSON telemetry output.</td></tr>
+<tr><td><code>bench_nn_kernels</code></td><td>Throughput of the <code>nn</code> library, timed both batched and solo so the dispatch floor is visible rather than hidden.</td></tr>
+<tr><td><code>bench_qwen35_layers</code></td><td><code>Qwen35Model</code> prefill, per-layer and decode timings at the 2B&#39;s shapes (random or <code>--weights=DIR</code>); <code>--paired-attn</code> times paired prefill attention.</td></tr>
+<tr><td><code>bench_qwen35_train</code></td><td>Retired with ABI 14 (the step it timed is ojas&#39;s now; the rows below are records). Was: The training step&#39;s time at Qwen3.5-2B&#39;s shapes, each activation mode alone; <code>--batch</code> times a batch run row by row.</td></tr>
+<tr><td><code>bench_paired</code></td><td>Rust round-robin runner for paired benchmark lanes (JSON workloads, <code>METRIC</code> lines, or cross-runtime rows) with per-round ratios, per-lane environment, a drift gate and, with <code>--evidence</code>, provenance and atomic publication.</td></tr>
+<tr><td><code>bench_embedgemma2</code></td><td>EmbeddingGemma 2 benchmark over ragged workloads, measuring peak device allocation and RSS.</td></tr>
+<tr><td><code>bench_embedgemma2_{vision,audio,video,mm,pre,tok}</code></td><td>EmbeddingGemma 2 per-tower, mixed-call, preprocessing and tokenizer benchmarks; <code>profile_embedgemma2{,_vision,_audio}</code> time each stage class alone.</td></tr>
+<tr><td><code>bench_media_decode</code></td><td>Native image, audio and video decode time per format (<code>tessl::media</code>).</td></tr>
+<tr><td><code>bench_media_resample</code>, <code>bench_jpeg_decode</code></td><td>The Rust sample-rate converter against <code>AudioConverter</code>, and the native JPEG decoder against ImageIO, on the same files.</td></tr>
+<tr><td><code>bench_encoder_attn</code></td><td>Encoder attention (EmbeddingGemma 2, BERT, vision towers), kernel against kernel, including the tune geometries (<code>TESSL_GEMM_TUNE=1</code>).</td></tr>
+<tr><td><code>plot_results</code></td><td>Draws the benchmark figures in <code>bench/results/*.svg</code> from their JSON, with no plotting dependency.</td></tr>
+<tr><td><code>results_report</code></td><td>Rebuilds the tables in <code>bench/results/*.txt</code> from raw profile and benchmark output.</td></tr>
+<tr><td><code>release_check</code>, <code>dialect_lint</code></td><td>Release gates (README, CHANGELOG, Cargo.lock) and the Metal dialect lint; each builds with a bare <code>rustc</code> for CI runners that cannot build tessl.</td></tr>
+<tr><td><code>probe_gdn_scan</code></td><td>Probe of the gated-delta-net scan; <code>--paired</code> times paired 32- vs 16-column slice widths.</td></tr>
+<tr><td><code>probe_gemm_parity</code></td><td>Bit-exact verification probe comparing TensorOps against the reference SIMD path.</td></tr>
+<tr><td><code>probe_gemm_bits</code></td><td>Hashes every production GEMM entry point&#39;s output over a fixed shape grid; diff two builds&#39; output to show a refactor kept every bit.</td></tr>
+<tr><td><code>probe_storage_memory</code></td><td>Measures parameter and optimizer memory footprint across Qwen3.5 precision variants.</td></tr>
+<tr><td><code>probe_load_memory</code></td><td>Measures model load memory and residency behavior.</td></tr>
+</tbody></table></div>
+<hr>
+<h2 id="environment-variables">Environment Variables <a class="anchor" href="#environment-variables" aria-label="Link to this section">#</a></h2>
+<p>All runtime configuration uses the canonical <code>TESSL_*</code> prefix. Legacy <code>METAL_RUNTIME_*</code> variants are still accepted. The removed <code>GEMMA_METAL_*</code> and <code>METAL_NATIVE_*</code> spellings are no longer read.</p>
+<div class="table-wrap"><table>
+<thead><tr><th>Variable</th><th>Default</th><th>Description</th></tr></thead>
+<tbody>
+<tr><td><code>TESSL_GEMM_TUNE</code></td><td><code>0</code></td><td>Compiles the 152-kernel A/B tuning suite into the metallib (build-time).</td></tr>
+<tr><td><code>TESSL_HAZARD_BARRIERS</code></td><td><code>0</code> (barriers on)</td><td><strong>Unsafe, do not enable.</strong> <code>1</code> <em>removes</em> the always-on Dispatch→Dispatch device barrier. The sense is the opposite of what this row said until 2026-08-31, and following the old wording to &#34;enforce barriers&#34; removed them. Enabling it requires the caller to place an explicit <code>Binder::barrier</code> at every RAW edge, and tessl&#39;s own ops do not: measured on an M5 Pro, <code>gemm_tn_accum_train</code> 64×64×128 under async encode produced wrong results in <strong>300 of 300</strong> repetitions with this set.</td></tr>
+<tr><td><code>TESSL_COARSE_BARRIERS</code></td><td>inherits <code>TESSL_HAZARD_BARRIERS</code></td><td>Replaces per-RAW barriers with coarse phase-level synchronization.</td></tr>
+<tr><td><code>TESSL_MID_COMMIT=N</code></td><td><code>0</code></td><td>Overlaps host command encoding with GPU execution every $N$ dispatches.</td></tr>
+<tr><td><code>TESSL_DECODE_ICB</code></td><td><code>0</code></td><td>Enables the Indirect Command Buffer capture and execution path.</td></tr>
+<tr><td><code>TESSL_SKIP_AOT</code></td><td>unset</td><td>Offline escape hatch: skips the <code>build.rs</code> shader compile. Requires <code>TESSL_PREBUILT_METALLIB</code>; the build panics if that is missing, not absolute, or not a file. The prebuilt library is embedded the same way a freshly built one is.</td></tr>
+<tr><td><code>TESSL_PREBUILT_METALLIB</code></td><td>unset</td><td>Absolute path of an existing metallib to embed when <code>TESSL_SKIP_AOT</code> is set. Ignored otherwise.</td></tr>
+<tr><td><code>TESSL_ICB_EXECUTE</code></td><td><code>0</code></td><td>Executes captured decode commands through the ICB.</td></tr>
+<tr><td><code>TESSL_ICB_PIPELINES</code></td><td><code>0</code></td><td>Builds ICB-capable pipelines. Needed for ICB execute; replay refuses without it rather than running a path that cannot execute.</td></tr>
+<tr><td><code>TESSL_ICB_PREBUILT_TABLES</code></td><td><code>1</code> (on)</td><td>Freezes buffer binds into per-command argument tables, shared by fingerprint. <code>0</code> opts out.</td></tr>
+<tr><td><code>TESSL_ICB_TRIAGE</code></td><td><code>0</code></td><td>Decode-ICB triage mode for diagnosing a replay regression.</td></tr>
+<tr><td><code>TESSL_ICB_SMOKE</code></td><td><code>0</code></td><td>Opt-in ICB smoke wiring.</td></tr>
+<tr><td><code>TESSL_ATTN_TILED</code></td><td>unset</td><td>Set (any value) to force the original tiled attention kernels instead of the router&#39;s split-KV/rows kernels. Read once per process. It is <code>bench_flash_attn</code>&#39;s A/B baseline (kept on purpose, with <code>nn::flash_attn_swa_tiled</code>, <code>nn::flash_attn_global_h512_tiled</code> and the <code>flash_attn_*_with_scalars</code> entries), not a production path.</td></tr>
+<tr><td><code>TESSL_KERNEL_TRACE</code></td><td>unset</td><td>Set (any value) to record which kernels a process used.</td></tr>
+</tbody></table></div>
+<hr>
+<h2 id="feature-flags">Feature Flags <a class="anchor" href="#feature-flags" aria-label="Link to this section">#</a></h2>
+<div class="table-wrap"><table>
+<thead><tr><th>Feature</th><th>Default</th><th>Description</th></tr></thead>
+<tbody>
+<tr><td><code>quant-prep</code></td><td><strong>Disabled</strong></td><td>Compiles <code>mtl_tensor</code>&#39;s host-side <code>MTLTensor</code> helpers (WWDC26-330): size, allocate, wrap a buffer as, and bind an Int8 tensor. Off by default because nothing calls them and no quantized GEMM is built on them. Quantized TensorOps does not need this feature: <code>nn::gemm_i8_dequant</code> is in the default build. Its tests run with <code>cargo test --release --features quant-prep --lib mtl_tensor:: -- --test-threads=1</code>.</td></tr>
+</tbody></table></div>
+<hr>
+<h2 id="documentation">Documentation <a class="anchor" href="#documentation" aria-label="Link to this section">#</a></h2>
+<div class="table-wrap"><table>
+<thead><tr><th>Document</th><th>Topic &amp; Scope</th></tr></thead>
+<tbody>
+<tr><td><a href="https://github.com/bharathvbcr/ojas/blob/main/extensions/tessl/docs/README.md" rel="noopener"><strong>Docs index</strong></a></td><td>Central guide and index to all architecture, model, benchmarking, and Apple Silicon hardware docs.</td></tr>
+<tr><td><a href="https://docs.rs/tessl" rel="noopener"><strong>API reference</strong></a></td><td>Every public type, entry point and feature flag on docs.rs, rendered from the source of the released version. Start at the crate root for the platform requirements, the two quickstarts and the module map.</td></tr>
+<tr><td><a href="https://github.com/bharathvbcr/ojas/blob/main/extensions/tessl/docs/architecture.md" rel="noopener"><strong>Architecture</strong></a></td><td>Deep dive into kernel selection, cooperative destination register mechanics, $K$-reduction bandwidth analysis, and TN/NT layout optimizations.</td></tr>
+<tr><td><a href="https://github.com/bharathvbcr/ojas/blob/main/extensions/tessl/docs/benchmarking.md" rel="noopener"><strong>Benchmarking</strong></a></td><td>The paired measurement protocol, GPU thermal and frequency scaling mitigation, five measurement pitfalls, and plots of every recorded result in <code>bench/results/</code> (tessl against PyTorch and MLX, tile tuning, attention, Qwen3.5 memory and step time).</td></tr>
+<tr><td><a href="https://github.com/bharathvbcr/ojas/blob/main/extensions/tessl/docs/embedgemma2.md" rel="noopener"><strong>EmbeddingGemma 2</strong></a></td><td>The <code>google/embeddinggemma-2</code> text encoder, vision and audio towers, tokenizer, preprocessing and media decoding: what each computes, its kernels, the bounds it is held to against sentence-transformers and the errors observed on an M5 Pro.</td></tr>
+<tr><td><a href="https://github.com/bharathvbcr/ojas/blob/main/extensions/tessl/docs/timesfm3.md" rel="noopener"><strong>TimesFM 3</strong></a></td><td>Time-series forecasting with <code>google/timesfm-3.0-pytorch</code>: the forecaster, host steps and Metal forward, the command line, compatibility with upstream at 918df02, and the errors measured against upstream&#39;s PyTorch code.</td></tr>
+<tr><td><a href="https://github.com/bharathvbcr/ojas/blob/main/extensions/tessl/docs/bert.md" rel="noopener"><strong>BERT &amp; DistilBERT</strong></a></td><td>Learned sparse document encoders: fused LayerNorms, exact erf GELU, and segment sparse max reduction.</td></tr>
+<tr><td><a href="https://github.com/bharathvbcr/ojas/blob/main/extensions/tessl/docs/qwen35.md" rel="noopener"><strong>Qwen3.5</strong></a></td><td>The Qwen3.5 kernels, the training step and its backward, training-memory attribution against torch, AdamW, numerics and measured timings.</td></tr>
+<tr><td><a href="https://github.com/bharathvbcr/ojas/blob/main/extensions/tessl/python/README.md" rel="noopener"><strong>torch binding</strong></a></td><td><code>tessl_torch</code>: calling the cross-entropy, GDN seam and whole-model <code>train_step</code> / AdamW from a PyTorch loop.</td></tr>
+<tr><td><a href="https://github.com/bharathvbcr/ojas/blob/main/extensions/tessl/go/README.md" rel="noopener"><strong>Go binding</strong></a></td><td><code>embedgemma2</code> for Go over gusset: the one-archive build, one worker thread per model, what a context can cancel, typed errors, and the parity, thread and overhead results.</td></tr>
+<tr><td><a href="https://github.com/bharathvbcr/ojas/blob/main/extensions/tessl/docs/verification.md" rel="noopener"><strong>Verification</strong></a></td><td>Static tile geometry audit, randomized shape fuzzing, and fault injection test suites.</td></tr>
+<tr><td><a href="https://github.com/bharathvbcr/ojas/blob/main/extensions/tessl/bench/results/bf16_tile_tune_FINDINGS.md" rel="noopener"><strong>Tuning log</strong></a></td><td>Empirical $BK$ ladder benchmarks, root causes, and the landed M5 Pro speedups.</td></tr>
+<tr><td><a href="https://github.com/bharathvbcr/ojas/blob/main/extensions/tessl/CHANGELOG.md" rel="noopener"><strong>Changelog</strong></a></td><td>Release history.</td></tr>
+</tbody></table></div>
+<hr>
+<h2 id="known-gaps">Known Gaps <a class="anchor" href="#known-gaps" aria-label="Link to this section">#</a></h2>
+<p>Recorded rather than implied. Every kernel is wired to a typed Rust API and the suite is warning-free. Each row is a capability the crate does not have.</p>
+<div class="table-wrap"><table>
+<thead><tr><th>Gap</th><th>Why it matters</th><th>Why not yet</th></tr></thead>
+<tbody>
+<tr><td><strong>Full decode-graph ICB replay</strong></td><td>Replaying a whole decode step from an indirect command buffer would skip the per-token host encode.</td><td><code>MTL4CommandBuffer</code> has no replay-prior-encoding API, so <code>PingPongCbReplay::try_replay</code> returns <code>CbReplayError::NotWired</code> outside dry runs. Mini and layer-level <code>DecodeIcb</code> replay is real (<code>PingPongCbReplay::try_replay_icb</code>, opt-in via <code>TESSL_DECODE_ICB</code>) but the full decode graph is not migrated. <code>cb_replay_api_gap_summary()</code> is the single record of the surveyed gaps.</td></tr>
+<tr><td><strong>No off-device check for <code>attn_prefill</code></strong></td><td><code>attn_prefill</code> (the TensorOps tiled kernel, which <code>attn_prefill_by_length</code> calls at every query length) is checked against f64 only on a Metal 4 device.</td><td>The CPU emulator in <code>tools/msl_emu</code> cannot execute TensorOps, so there is no off-device numeric check; <code>check_qwen35.py</code>&#39;s host contract reads its buffer slots and <code>TILED_ATTN_*</code> constants from source and nothing more. The same holds for <code>encoder_attn_tiled_*</code>; the rows kernels <code>encoder_attn_rows_*</code> and <code>embed_pool.metal</code> are emulated.</td></tr>
+<tr><td><strong>Host <code>MTLTensor</code> Int4 descriptor</strong></td><td>A host-created Int4 tensor would let this module build a prefill descriptor itself.</td><td><code>nn::gemm_q4_mlx_tensorops</code> is built, parity-tested (<code>tests/gemm_q4_mlx_tensorops.rs</code>, <code>tests/int4b_tensorops.rs</code>), and called by Qwen Q4 with <code>M&gt;1</code> (<code>src/qwen35_q4.rs</code>, <code>src/qwen35_model.rs</code>). <code>M==1</code> stays on <code>gemv_q4_mlx_simd</code>. A fused residual for <code>M&gt;1</code> is a separate add. <code>gemm_q8_tensorops</code> is the group-wise Q8 matmul (groups 32, 64, and 128); gemma-metal&#39;s multi-row Q8 path calls it, and <code>gemv_q8</code> stays the M=1 path. Both cooperative GEMMs were timed on <code>(M, 4096, 4096)</code> for M in {1, 16, 64, 128, 256, 512, 1024, 2048}. No speedup is claimed. <code>QUANT_PREFILL_GEMM_WIRED</code> stays false because the host <code>MTLTensor</code> Int4 descriptor is unbound. <code>nn::gemm_i8_dequant</code> still ships the legacy int8 case. <code>i8_pipeline::gemm_i8</code> and <code>gemm_w4a8</code> are the newer int8 and int4-weight paths; a failed int4b probe is an explicit unsupported error and does not fall back to the host.</td></tr>
+<tr><td><strong>No CPU fallback</strong></td><td>Without a Metal 4 device, nothing runs.</td><td>Deliberate. This is an Apple-silicon runtime, and a silent CPU path would make every &#34;GPU&#34; benchmark here meaningless.</td></tr>
+<tr><td><strong>GPU CI on hosted runners</strong></td><td>Whether the suite runs unattended, or only on hardware I own.</td><td>Measured, not assumed: it does not. On <code>macos-26</code> the Metal Toolchain installs and every source under <code>kernels/</code> compiles and lints — the <code>check</code> job&#39;s <code>cargo build</code> does exactly that every push — but the device probe fails, so the shaders build there and cannot execute. The suite therefore runs on a gated self-hosted M5 runner. CI covers build, clippy, rustdoc, the device-free cargo tests (run with the Metal device hidden, including the static tile audit), the kernel IR fast-math scan and the parity harness&#39;s host-only sections on every push; the GPU tests do not run unattended. The <code>gpu</code> job is gated on <code>vars.HAS_METAL_RUNNER == &#39;true&#39;</code> and skips pull requests from forks, but that <code>if</code> lives in a workflow file a fork&#39;s PR can edit, so it is a guard against accidents, not a security boundary. <strong>No runner is registered</strong>, and none should be on this public repository until the owner has set &#34;Approval for running fork pull request workflows from contributors&#34; to &#34;Require approval for all external contributors&#34; (Settings, Actions, General) and limited the runner to this repository with a runner group; neither is asserted to be set. Both are owner actions (ft-2ffbdcd5). Until then the recorded manual GPU run (ft-2238696a) is the stand-in.</td></tr>
+<tr><td><strong>Benchmark numbers in CI</strong></td><td>The GFLOP/s figures above are reproducible only by hand.</td><td>Hosted runners are virtualised and shared, so a timing from one describes the runner. The <code>bench</code> job runs the sweep on bare-metal Apple silicon and is gated behind <code>vars.HAS_METAL_RUNNER == &#39;true&#39;</code> and the same accident guard as <code>gpu</code> (not a security boundary; see that row). <strong>No runner is registered</strong> (owner action, ft-2ffbdcd5), so the job never runs; ft-2238696a&#39;s recorded manual run is the stand-in for numbers.</td></tr>
+</tbody></table></div>
+<hr>
+<h2 id="ecosystem--topics">Ecosystem &amp; Topics <a class="anchor" href="#ecosystem--topics" aria-label="Link to this section">#</a></h2>
+<p><code>tessl</code> powers low-latency inference and on-device training workloads across the Apple Silicon GPU ecosystem:</p>
+<ul>
+<li><strong>Keywords &amp; Topic Tags:</strong> <code>metal-4</code>, <code>apple-silicon</code>, <code>gemm</code>, <code>tensorops</code>, <code>mpp</code>, <code>rust</code>, <code>deep-learning</code>, <code>machine-learning</code>, <code>pytorch</code>, <code>qwen35</code>, <code>embeddinggemma</code>, <code>bert</code>, <code>gpu-computing</code>, <code>llm</code>, <code>matrix-multiplication</code>, <code>neural-networks</code>, <code>bf16</code>, <code>zero-copy</code>
+</li>
+<li><strong>Related Projects:</strong>
+<ul>
+<li><a href="https://tessl.vbcr.dev/" rel="noopener"><strong>Interactive Benchmark Showcase</strong></a> — Live benchmark telemetry, interactive visual charts, and device performance ladders.
+</li>
+<li><a href="https://github.com/bharathvbcr/ojas/blob/main/extensions/tessl/python/README.md" rel="noopener"><strong><code>tessl_torch</code></strong></a> — PyTorch bindings and drop-in autograd extensions via <code>libtessl.dylib</code>.
+</li>
+<li><a href="https://github.com/bharathvbcr/sparsl" rel="noopener"><strong><code>sparsl</code></strong></a> — Metal 4 sparse matrix multiplication (SpMV / CSR / SpMM) companion library for Apple silicon.
+</li>
+</ul>
+</li>
+</ul>
+<hr>
+<h2 id="requirements">Requirements <a class="anchor" href="#requirements" aria-label="Link to this section">#</a></h2>
+<ul>
+<li><strong>OS:</strong> Apple Silicon, macOS 26 or newer
+</li>
+<li><strong>Toolchain:</strong> Xcode 26 with the Metal Toolchain (<code>xcodebuild -downloadComponent MetalToolchain</code>)
+</li>
+<li><strong>Sibling checkout:</strong> ojas at <code>../ojas</code> (see Quickstart); <code>./scripts/check_siblings.sh</code> verifies it
+</li>
+<li><strong>Language:</strong> Rust 1.100+ (owner override, 2026-11-12; it was 1.97, the floor the <code>ojas-core</code> / <code>ojas-io</code> path dependencies inherit from the ojas workspace, which is 1.100 as well)
+</li>
+</ul>
+<hr>
+<h2 id="license">License <a class="anchor" href="#license" aria-label="Link to this section">#</a></h2>
+<p>Dual-licensed under either of:</p>
+<ul>
+<li>Apache License, Version 2.0 (<a href="https://github.com/bharathvbcr/ojas/blob/main/extensions/tessl/LICENSE-APACHE" rel="noopener">LICENSE-APACHE</a>)
+</li>
+<li>MIT License (<a href="https://github.com/bharathvbcr/ojas/blob/main/extensions/tessl/LICENSE-MIT" rel="noopener">LICENSE-MIT</a>)
+</li>
+</ul>
+<p>at your option.</p>
+<p>The JPEG decoder (<code>src/media/jpeg/</code>) is based in part on the work of the Independent JPEG Group; see <a href="https://github.com/bharathvbcr/ojas/blob/main/extensions/tessl/THIRD_PARTY_NOTICES.md" rel="noopener">THIRD_PARTY_NOTICES.md</a>.</p>
+      </article>
+      <p class="ref-source">Rendered from <a href="https://github.com/bharathvbcr/ojas/blob/main/extensions/tessl/README.md" rel="noopener"><code>extensions/tessl/README.md</code></a>. If this page and the repository disagree, the repository wins.</p>
+      <nav class="ref-pager" aria-label="Previous and next">
+        <a href="readme.html" rel="prev"><span>Previous</span>Project README</a>
+        <a href="crate-ojas-autograd.html" rel="next" class="next"><span>Next</span>ojas-autograd</a>
+      </nav>
+    </main>
+    <nav class="ref-toc" aria-label="On this page"><p>On this page</p><ol>
+<li><a href="#key-highlights">Key Highlights</a></li>
+<li><a href="#system-architecture">System Architecture</a></li>
+<li><a href="#performance-vs-pytorch-mps--mlx">Performance vs. PyTorch MPS &amp; MLX</a></li>
+<li><a href="#metal-4-memory--residency-hierarchy">Metal 4 Memory &amp; Residency Hierarchy</a></li>
+<li><a href="#gemm-pipeline--cooperative-destination-execution">GEMM Pipeline &amp; Cooperative Destination Execution</a></li>
+<li class="sub"><a href="#cooperative-destination-advantages">Cooperative Destination Advantages</a></li>
+<li><a href="#indirect-command-buffer-icb-decode-pipeline">Indirect Command Buffer (ICB) Decode Pipeline</a></li>
+<li><a href="#quickstart">Quickstart</a></li>
+<li class="sub"><a href="#basic-gemm">Basic GEMM</a></li>
+<li class="sub"><a href="#consuming-kernels-from-a-downstream-crate">Consuming kernels from a downstream crate</a></li>
+<li><a href="#neural-network-kernels">Neural-Network Kernels</a></li>
+<li><a href="#fused-gemm-epilogue">Fused GEMM Epilogue</a></li>
+<li><a href="#verification">Verification</a></li>
+<li><a href="#benchmarking--tuning-binaries">Benchmarking &amp; Tuning Binaries</a></li>
+<li><a href="#environment-variables">Environment Variables</a></li>
+<li><a href="#feature-flags">Feature Flags</a></li>
+<li><a href="#documentation">Documentation</a></li>
+<li><a href="#known-gaps">Known Gaps</a></li>
+<li><a href="#ecosystem--topics">Ecosystem &amp; Topics</a></li>
+<li><a href="#requirements">Requirements</a></li>
+<li><a href="#license">License</a></li>
+</ol></nav>
+  </div>
+  <footer class="border-t border-white/10 bg-black py-8 mt-16 text-slate-500 text-xs">
+    <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex flex-col sm:flex-row items-center justify-between gap-3">
+      <span class="font-mono">ojas · dual licensed MIT OR Apache-2.0</span>
+      <span>Pages are rendered from the repository's markdown; <a class="underline hover:text-white" href="https://github.com/bharathvbcr/ojas/tree/main/docs" rel="noopener">the markdown is the source</a>.</span>
+    </div>
+  </footer>
+  <script src="../assets/reference.js"></script>
+</body>
+</html>
