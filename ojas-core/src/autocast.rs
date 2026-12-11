@@ -3385,9 +3385,24 @@ mod tests {
     #[test]
     fn non_lifo_drop_removes_only_its_frame_and_stays_usable() {
         let (autocast, _) = wrap(1 << 16);
+        let thread_modes = || -> Option<Vec<AutocastMode>> {
+            autocast
+                .shared
+                .state
+                .lock()
+                .unwrap()
+                .threads
+                .get(&thread::current().id())
+                .map(|stack| stack.iter().map(|frame| frame.mode).collect())
+        };
+
         let first = autocast.autocast_region(AutocastMode::Bf16).unwrap();
         let second = autocast.autocast_region(AutocastMode::Off).unwrap();
         assert!(!autocast.autocast_enabled().unwrap());
+        assert_eq!(
+            thread_modes(),
+            Some(vec![AutocastMode::Bf16, AutocastMode::Off])
+        );
 
         // Drop the outer guard first: only `first` is removed, `second` stays active,
         // and the wrapper is not poisoned.
@@ -3396,29 +3411,45 @@ mod tests {
         assert_eq!(depth & POISON_BIT, 0);
         assert_eq!(depth & !POISON_BIT, 1);
         assert!(!autocast.autocast_enabled().unwrap());
+        assert_eq!(thread_modes(), Some(vec![AutocastMode::Off]));
 
-        // Drop the remaining guard: depth returns to 0 and ops still run.
+        // Drop the remaining guard: depth returns to 0, thread entry is removed, and ops still run.
         drop(second);
         assert_eq!(autocast.shared.depth.load(Ordering::Acquire), 0);
         assert!(!autocast.autocast_enabled().unwrap());
+        assert_eq!(thread_modes(), None);
 
         // Three-deep middle drop: outer Bf16, middle Off, inner Bf16.
         let g1 = autocast.autocast_region(AutocastMode::Bf16).unwrap();
         let g2 = autocast.autocast_region(AutocastMode::Off).unwrap();
         let g3 = autocast.autocast_region(AutocastMode::Bf16).unwrap();
         assert!(autocast.autocast_enabled().unwrap());
+        assert_eq!(
+            thread_modes(),
+            Some(vec![
+                AutocastMode::Bf16,
+                AutocastMode::Off,
+                AutocastMode::Bf16
+            ])
+        );
         drop(g2);
         assert_eq!(autocast.shared.depth.load(Ordering::Acquire), 2);
         assert!(autocast.autocast_enabled().unwrap());
+        assert_eq!(
+            thread_modes(),
+            Some(vec![AutocastMode::Bf16, AutocastMode::Bf16])
+        );
         drop(g3);
         assert_eq!(autocast.shared.depth.load(Ordering::Acquire), 1);
         assert!(autocast.autocast_enabled().unwrap());
+        assert_eq!(thread_modes(), Some(vec![AutocastMode::Bf16]));
         let x = host(autocast.budget(), ONE);
         autocast.linear_forward(&x, &x).unwrap();
         assert_eq!(autocast.inner.linear_calls.load(Ordering::Relaxed), 1);
         drop(g1);
         assert_eq!(autocast.shared.depth.load(Ordering::Acquire), 0);
         assert!(!autocast.autocast_enabled().unwrap());
+        assert_eq!(thread_modes(), None);
     }
 
     #[test]

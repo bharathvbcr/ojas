@@ -713,11 +713,31 @@ fn host_state<B: Backend>(t: &Trainer<B>) -> (Vec<Vec<u32>>, Vec<Vec<Vec<u32>>>,
     (params, moments, t.step_count(), t.cursor())
 }
 
-/// A poisoned wrapper fails the step and the next one. The trainer stays Ready.
+/// A poisoned autocast wrapper fails the step and the next one. The trainer stays Ready.
 #[test]
 fn a_poisoned_autocast_leaves_the_trainer_ready() {
-    let (_tmp, mut t) = trainer(Autocast::new(exact(1 << 30)), config(1));
+    let cfg = TrainConfig {
+        autocast: AutocastMode::Bf16,
+        ..config(1)
+    };
+    let (_tmp, mut t) = trainer(Probe::new(Autocast::new(exact(1 << 30))), cfg);
     let before = host_state(&t);
+    t.backend().fail("autocast_region", 0, Fault::Poisoned);
+    let err = t.step_tokens(&one_batch()).unwrap_err();
+    assert!(matches!(err, OjasError::Poisoned), "{err:?}");
+    assert_eq!(host_state(&t), before, "state changed after {err:?}");
+    assert_eq!(t.state(), TrainState::Ready, "poisoned by {err:?}");
+    t.backend().fail("autocast_region", 0, Fault::Poisoned);
+    let again = t.step_tokens(&one_batch()).unwrap_err();
+    assert!(matches!(again, OjasError::Poisoned), "{again:?}");
+    assert_eq!(t.state(), TrainState::Ready);
+    assert_eq!(host_state(&t), before);
+}
+
+/// Out-of-order autocast guard drops remove only their own frame and leave the trainer usable.
+#[test]
+fn out_of_order_autocast_drop_keeps_the_trainer_usable() {
+    let (_tmp, mut t) = trainer(Autocast::new(exact(1 << 30)), config(1));
     {
         let backend = t.backend();
         let outer = backend.autocast_region(AutocastMode::Bf16).unwrap();
@@ -725,14 +745,12 @@ fn a_poisoned_autocast_leaves_the_trainer_ready() {
         drop(outer);
         drop(inner);
     }
-    let err = t.step_tokens(&one_batch()).unwrap_err();
-    assert!(matches!(err, OjasError::Poisoned), "{err:?}");
-    assert_eq!(host_state(&t), before, "state changed after {err:?}");
-    assert_eq!(t.state(), TrainState::Ready, "poisoned by {err:?}");
-    let again = t.step_tokens(&one_batch()).unwrap_err();
-    assert!(matches!(again, OjasError::Poisoned), "{again:?}");
+    let report = t.step_tokens(&one_batch()).unwrap();
+    assert!(
+        report.loss.is_finite() && report.grad_norm.is_finite(),
+        "{report:?}"
+    );
     assert_eq!(t.state(), TrainState::Ready);
-    assert_eq!(host_state(&t), before);
 }
 
 // ------------------------------- ft-9c13f472: token-weighted accumulation
