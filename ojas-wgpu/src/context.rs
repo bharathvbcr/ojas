@@ -538,6 +538,10 @@ pub(crate) struct Inner {
     adapter_name: String,
     hal: String,
     vendor: String,
+    /// True only when the `coop-matrix` feature is enabled and the adapter
+    /// opened with `Features::EXPERIMENTAL_COOPERATIVE_MATRIX` and an 8x8x8 f32
+    /// configuration.
+    coop_matrix_f32_8x8: bool,
     modules: Mutex<HashMap<WgslModule, wgpu::ShaderModule>>,
     pipelines: Mutex<HashMap<(WgslModule, &'static str), Arc<Pipe>>>,
     pool: Mutex<Pool>,
@@ -1060,6 +1064,66 @@ fn device_lost(detail: impl Into<String>) -> OjasError {
     }
 }
 
+/// Whether an adapter's features and cooperative-matrix properties support
+/// the 8x8x8 f32 non-saturating configuration used by `gemm_coop.wgsl`.
+#[cfg(any(feature = "coop-matrix", test))]
+pub(crate) fn has_coop_matrix_f32_8x8(
+    features: wgpu::Features,
+    props: &[wgpu::CooperativeMatrixProperties],
+) -> bool {
+    features.contains(wgpu::Features::EXPERIMENTAL_COOPERATIVE_MATRIX)
+        && props.iter().any(|p| {
+            p.m_size == 8
+                && p.n_size == 8
+                && p.k_size == 8
+                && p.ab_type == wgpu::CooperativeScalarType::F32
+                && p.cr_type == wgpu::CooperativeScalarType::F32
+                && !p.saturating_accumulation
+        })
+}
+
+#[cfg(feature = "coop-matrix")]
+fn coop_matrix_request(
+    adapter: &wgpu::Adapter,
+    info: &wgpu::AdapterInfo,
+    limits: &wgpu::Limits,
+) -> (bool, wgpu::Features, wgpu::ExperimentalFeatures) {
+    let supported =
+        has_coop_matrix_f32_8x8(adapter.features(), &adapter.cooperative_matrix_properties())
+            && limits.max_compute_workgroup_storage_size >= ojas_kernels::GEMM_COOP_SHARED_BYTES
+            && limits.max_compute_invocations_per_workgroup >= ojas_kernels::GEMM_COOP_THREADS
+            && info.subgroup_min_size <= 32
+            && info.subgroup_max_size >= 32;
+    if supported {
+        // SAFETY: `ExperimentalFeatures::enabled()` opts into wgpu's
+        // experimental cooperative-matrix API surface only when the opt-in
+        // `coop-matrix` Cargo feature is enabled and the adapter reports an
+        // 8x8x8 f32 configuration. No unsafe memory access is performed.
+        #[allow(unsafe_code)]
+        let exp = unsafe { wgpu::ExperimentalFeatures::enabled() };
+        (true, wgpu::Features::EXPERIMENTAL_COOPERATIVE_MATRIX, exp)
+    } else {
+        (
+            false,
+            wgpu::Features::empty(),
+            wgpu::ExperimentalFeatures::disabled(),
+        )
+    }
+}
+
+#[cfg(not(feature = "coop-matrix"))]
+fn coop_matrix_request(
+    _adapter: &wgpu::Adapter,
+    _info: &wgpu::AdapterInfo,
+    _limits: &wgpu::Limits,
+) -> (bool, wgpu::Features, wgpu::ExperimentalFeatures) {
+    (
+        false,
+        wgpu::Features::empty(),
+        wgpu::ExperimentalFeatures::disabled(),
+    )
+}
+
 impl WgpuContext {
     /// Open the adapter with every limit it reports.
     pub fn open() -> Result<Self, DeviceError> {
@@ -1097,11 +1161,13 @@ impl WgpuContext {
         if let Some(cap) = cap {
             limits = cap_limits(&limits, cap);
         }
+        let (coop_matrix_f32_8x8, required_features, experimental_features) =
+            coop_matrix_request(&adapter, &info, &limits);
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("ojas-wgpu"),
-            required_features: wgpu::Features::empty(),
+            required_features,
             required_limits: limits.clone(),
-            experimental_features: wgpu::ExperimentalFeatures::disabled(),
+            experimental_features,
             memory_hints: wgpu::MemoryHints::Performance,
             trace: wgpu::Trace::Off,
         }))
@@ -1143,6 +1209,7 @@ impl WgpuContext {
                 adapter_name,
                 hal,
                 vendor,
+                coop_matrix_f32_8x8,
                 modules: Mutex::new(HashMap::new()),
                 pipelines: Mutex::new(HashMap::new()),
                 pool: Mutex::new(Pool::default()),
@@ -1205,6 +1272,12 @@ impl WgpuContext {
 
     pub fn limits(&self) -> &wgpu::Limits {
         &self.inner.limits
+    }
+
+    /// Whether this context opened with `Features::EXPERIMENTAL_COOPERATIVE_MATRIX`
+    /// and a matching 8x8x8 f32 configuration (requires the `coop-matrix` feature).
+    pub fn has_coop_matrix_f32_8x8(&self) -> bool {
+        self.inner.coop_matrix_f32_8x8
     }
 
     pub fn stats(&self) -> CacheStats {
@@ -3392,6 +3465,39 @@ mod tests {
                 "round {round}: {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn coop_matrix_config_selection_requires_feature_and_8x8x8_f32() {
+        let f32_8 = wgpu::CooperativeMatrixProperties {
+            m_size: 8,
+            n_size: 8,
+            k_size: 8,
+            ab_type: wgpu::CooperativeScalarType::F32,
+            cr_type: wgpu::CooperativeScalarType::F32,
+            saturating_accumulation: false,
+        };
+        let f16_8 = wgpu::CooperativeMatrixProperties {
+            ab_type: wgpu::CooperativeScalarType::F16,
+            cr_type: wgpu::CooperativeScalarType::F32,
+            ..f32_8
+        };
+        let f32_16 = wgpu::CooperativeMatrixProperties {
+            m_size: 16,
+            n_size: 16,
+            k_size: 16,
+            ..f32_8
+        };
+        let f32_sat = wgpu::CooperativeMatrixProperties {
+            saturating_accumulation: true,
+            ..f32_8
+        };
+        let feat = wgpu::Features::EXPERIMENTAL_COOPERATIVE_MATRIX;
+
+        assert!(!has_coop_matrix_f32_8x8(wgpu::Features::empty(), &[f32_8]));
+        assert!(!has_coop_matrix_f32_8x8(feat, &[]));
+        assert!(!has_coop_matrix_f32_8x8(feat, &[f16_8, f32_16, f32_sat]));
+        assert!(has_coop_matrix_f32_8x8(feat, &[f16_8, f32_8]));
     }
 }
 
