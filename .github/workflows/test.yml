@@ -3,11 +3,19 @@ name: test
 # ojas is a standalone Rust workspace + Go module consuming versioned crates.io
 # releases (including gusset). tessl and ojas-metal live in github.com/bharathvbcr/tessl
 # as a one-way downstream extension of ojas.
+#
+# Until gusset 0.0.3 is published on crates.io, CI checks out bharathvbcr/gusset
+# at GUSSET_REF (default v0.0.3) and writes a temporary [patch.crates-io] entry
+# in $GITHUB_WORKSPACE/.cargo/config.toml (outside the ojas working tree).
 
 on:
   push:
   pull_request:
   workflow_dispatch:
+    inputs:
+      gusset_ref:
+        description: gusset ref
+        default: v0.0.3
 
 permissions:
   contents: read
@@ -20,6 +28,7 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  GUSSET_REF: ${{ inputs.gusset_ref || 'v0.0.3' }}
   OJAS: code/research/ojas
   GO_VERSION: "1.27.x"
 
@@ -32,6 +41,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           path: code/research/ojas
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: bharathvbcr/gusset
+          ref: ${{ env.GUSSET_REF }}
+          path: code/devtools/gusset
+      - name: Patch unpublished gusset 0.0.3 from checkout
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/.cargo"
+          printf '[patch.crates-io]\ngusset = { path = "%s/code/devtools/gusset/crates/gusset" }\n' "$GITHUB_WORKSPACE" > "$GITHUB_WORKSPACE/.cargo/config.toml"
       - name: Rust toolchain
         run: |
           rustup toolchain install stable --profile minimal --component clippy,rustfmt
@@ -110,6 +128,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           path: code/research/ojas
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: bharathvbcr/gusset
+          ref: ${{ env.GUSSET_REF }}
+          path: code/devtools/gusset
+      - name: Patch unpublished gusset 0.0.3 from checkout
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/.cargo"
+          printf '[patch.crates-io]\ngusset = { path = "%s/code/devtools/gusset/crates/gusset" }\n' "$GITHUB_WORKSPACE" > "$GITHUB_WORKSPACE/.cargo/config.toml"
       - name: Rust toolchain
         run: |
           rustup toolchain install stable --profile minimal --component clippy
@@ -143,6 +170,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           path: code/research/ojas
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: bharathvbcr/gusset
+          ref: ${{ env.GUSSET_REF }}
+          path: code/devtools/gusset
+      - name: Patch unpublished gusset 0.0.3 from checkout
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/.cargo"
+          printf '[patch.crates-io]\ngusset = { path = "%s/code/devtools/gusset/crates/gusset" }\n' "$GITHUB_WORKSPACE" > "$GITHUB_WORKSPACE/.cargo/config.toml"
       - name: Rust toolchain
         run: |
           rustup toolchain install stable --profile minimal
@@ -176,6 +212,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           path: code/research/ojas
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: bharathvbcr/gusset
+          ref: ${{ env.GUSSET_REF }}
+          path: code/devtools/gusset
+      - name: Patch unpublished gusset 0.0.3 from checkout
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/.cargo"
+          printf '[patch.crates-io]\ngusset = { path = "%s/code/devtools/gusset/crates/gusset" }\n' "$GITHUB_WORKSPACE" > "$GITHUB_WORKSPACE/.cargo/config.toml"
       - name: Rust toolchain
         run: |
           rustup toolchain install stable --profile minimal --component clippy
@@ -199,6 +244,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           path: code/research/ojas
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: bharathvbcr/gusset
+          ref: ${{ env.GUSSET_REF }}
+          path: code/devtools/gusset
+      - name: Patch unpublished gusset 0.0.3 from checkout
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/.cargo"
+          printf '[patch.crates-io]\ngusset = { path = "%s/code/devtools/gusset/crates/gusset" }\n' "$GITHUB_WORKSPACE" > "$GITHUB_WORKSPACE/.cargo/config.toml"
       - name: Rust toolchain at the declared rust-version
         working-directory: ${{ env.OJAS }}
         run: |
@@ -220,6 +274,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           path: code/research/ojas
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: bharathvbcr/gusset
+          ref: ${{ env.GUSSET_REF }}
+          path: code/devtools/gusset
+      - name: Patch unpublished gusset 0.0.3 from checkout
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/.cargo"
+          printf '[patch.crates-io]\ngusset = { path = "%s/code/devtools/gusset/crates/gusset" }\n' "$GITHUB_WORKSPACE" > "$GITHUB_WORKSPACE/.cargo/config.toml"
       - uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
         with:
           manifest-path: code/research/ojas/Cargo.toml
