@@ -716,15 +716,9 @@ fn host_state<B: Backend>(t: &Trainer<B>) -> (Vec<Vec<u32>>, Vec<Vec<Vec<u32>>>,
 /// A poisoned wrapper fails the step and the next one. The trainer stays Ready.
 #[test]
 fn a_poisoned_autocast_leaves_the_trainer_ready() {
-    let (_tmp, mut t) = trainer(Autocast::new(exact(1 << 30)), config(1));
+    let (_tmp, mut t) = trainer(Probe::new(Autocast::new(exact(1 << 30))), config(1));
     let before = host_state(&t);
-    {
-        let backend = t.backend();
-        let outer = backend.autocast_region(AutocastMode::Bf16).unwrap();
-        let inner = backend.autocast_region(AutocastMode::Bf16).unwrap();
-        drop(outer);
-        drop(inner);
-    }
+    t.backend().poison();
     let err = t.step_tokens(&one_batch()).unwrap_err();
     assert!(matches!(err, OjasError::Poisoned), "{err:?}");
     assert_eq!(host_state(&t), before, "state changed after {err:?}");
@@ -733,6 +727,23 @@ fn a_poisoned_autocast_leaves_the_trainer_ready() {
     assert!(matches!(again, OjasError::Poisoned), "{again:?}");
     assert_eq!(t.state(), TrainState::Ready);
     assert_eq!(host_state(&t), before);
+}
+
+/// Out-of-order `AutocastGuard` drops remove only their own frame and do not
+/// poison the wrapper or disrupt subsequent trainer steps.
+#[test]
+fn out_of_order_autocast_guards_do_not_poison_the_trainer() {
+    let (_tmp, mut t) = trainer(Autocast::new(exact(1 << 30)), config(1));
+    {
+        let backend = t.backend();
+        let outer = backend.autocast_region(AutocastMode::Bf16).unwrap();
+        let inner = backend.autocast_region(AutocastMode::Bf16).unwrap();
+        drop(outer);
+        drop(inner);
+    }
+    let report = t.step_tokens(&one_batch()).unwrap();
+    assert!(report.loss.is_finite(), "{report:?}");
+    assert_eq!(t.state(), TrainState::Ready);
 }
 
 // ------------------------------- ft-9c13f472: token-weighted accumulation

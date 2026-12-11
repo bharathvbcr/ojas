@@ -17,7 +17,7 @@
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ojas_core::{forward_backend_methods, DataCursor};
@@ -591,6 +591,8 @@ pub enum Fault {
     WaitTimeout,
     /// A lost device ([`OjasError::DeviceLost`]), the third timeout in a row.
     DeviceLost,
+    /// A poisoned backend or wrapper ([`OjasError::Poisoned`]).
+    Poisoned,
 }
 
 impl Fault {
@@ -613,6 +615,7 @@ impl Fault {
                 id: BackendId::Cpu,
                 detail: format!("injected fault in {op}"),
             },
+            Fault::Poisoned => OjasError::Poisoned,
         }
     }
 }
@@ -647,6 +650,8 @@ pub struct Probe<B: Backend> {
     /// between the gradients and the optimizer).
     squeeze: Mutex<Option<(usize, u64)>>,
     held: Mutex<Vec<Reservation>>,
+    /// Once set, every gated op returns [`OjasError::Poisoned`].
+    poisoned: AtomicBool,
 }
 
 impl<B: Backend> Probe<B> {
@@ -661,7 +666,14 @@ impl<B: Backend> Probe<B> {
             upload_live: Mutex::new(Vec::new()),
             squeeze: Mutex::new(None),
             held: Mutex::new(Vec::new()),
+            poisoned: AtomicBool::new(false),
         }
+    }
+
+    /// Permanently poison this probe so every subsequent gated op returns
+    /// [`OjasError::Poisoned`].
+    pub fn poison(&self) {
+        self.poisoned.store(true, Ordering::Release);
     }
 
     /// After call `nth` (from 0, counted from now on) of `clip_grad_norm`,
@@ -722,6 +734,9 @@ impl<B: Backend> Probe<B> {
         let n = counts.entry(op).or_insert(0);
         let index = *n;
         *n += 1;
+        if self.poisoned.load(Ordering::Acquire) {
+            return Some(Fault::Poisoned);
+        }
         match *self.fault.lock().unwrap() {
             Some((fop, at, fault)) if fop == op && at == index => Some(fault),
             _ => None,
