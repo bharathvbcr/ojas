@@ -21,12 +21,12 @@
 //! range-checked, and the cross-entropy valid count formed, with no readback.
 //!
 //! bf16 operands ([`ojas_core::BackendCore::bf16_operands`]): the matmul-class ops take a
-//! `Bf16` operand (two values a word, any element offset) and widen it
-//! exactly (`bits << 16`) into charged job scratch with `widen_bf16`, then
-//! run the f32 kernels, so a `Bf16` operand gives the bits its bf16-exact
-//! `F32` twin gives. WGSL has no bf16 type, so this is bf16 storage over f32
-//! compute. A bf16 NaN or infinity raises the op's fault bit, reported at
-//! the next sync point as below.
+//! `Bf16` operand (two values a word, any element offset) directly into the
+//! `GemmBf16` / `AttentionBf16` kernels and unpack it inline (`bits << 16`)
+//! during tile loads with no widening dispatch or F32 scratch allocation, so a
+//! `Bf16` operand gives the bits its bf16-exact `F32` twin gives. WGSL has no
+//! bf16 type, so this is bf16 storage over f32 compute. A bf16 NaN or infinity
+//! raises the op's fault bit, reported at the next sync point as below.
 //!
 //! Ops record into one shared encoder and do not wait. Nothing is read back
 //! until `download`, `clip_grad_norm` (the trait returns the norm) or
@@ -121,8 +121,8 @@ use ojas_core::{
 use ojas_device::DeviceError;
 use ojas_kernels::{
     attention_tiles, cached_attention_splits, clip_slots, fold_grid, gemm_grid, gemm_tile,
-    WgslModule, ATTENTION_MAX_HEAD_DIM, CLIP_MAX_SLOTS, CLIP_NORM_BASE, CLIP_SCALE_BASE,
-    GEMM_BIG_TILE,
+    AttentionTiles, WgslModule, ATTENTION_MAX_HEAD_DIM, CLIP_MAX_SLOTS, CLIP_NORM_BASE,
+    CLIP_SCALE_BASE, GEMM_BIG_TILE,
 };
 
 use crate::context::{Binding, Job, Kernel, Slot, View, WgpuBuffer, WgpuContext, FAULT_OPS};
@@ -267,7 +267,7 @@ const fn k(module: WgslModule, entry: &'static str, slots: &'static [Slot]) -> K
 
 use Slot::{R, W};
 use WgslModule::{
-    CachedAttention, Gdn, Gemm, Hybrid, Layout, Loss, Norm, Optim, Pointwise, Reduce,
+    CachedAttention, Gdn, Gemm, GemmBf16, Hybrid, Layout, Loss, Norm, Optim, Pointwise, Reduce,
 };
 
 const PERMUTE_K: Kernel = k(Layout, "permute", &[R(2), R(3), W(4)]);
@@ -283,6 +283,12 @@ const GEMM_TN: Kernel = k(Gemm, "gemm_tn", &[R(2), R(3), W(4)]);
 const GEMM_NT_BIG: Kernel = k(Gemm, "gemm_nt_big", &[R(2), R(3), W(4)]);
 const GEMM_NN_BIG: Kernel = k(Gemm, "gemm_nn_big", &[R(2), R(3), W(4)]);
 const GEMM_TN_BIG: Kernel = k(Gemm, "gemm_tn_big", &[R(2), R(3), W(4)]);
+const GEMM_NT_BF16: Kernel = k(GemmBf16, "gemm_nt_bf16", &[R(2), R(3), W(4)]);
+const GEMM_NN_BF16: Kernel = k(GemmBf16, "gemm_nn_bf16", &[R(2), R(3), W(4)]);
+const GEMM_TN_BF16: Kernel = k(GemmBf16, "gemm_tn_bf16", &[R(2), R(3), W(4)]);
+const GEMM_NT_BIG_BF16: Kernel = k(GemmBf16, "gemm_nt_big_bf16", &[R(2), R(3), W(4)]);
+const GEMM_NN_BIG_BF16: Kernel = k(GemmBf16, "gemm_nn_big_bf16", &[R(2), R(3), W(4)]);
+const GEMM_TN_BIG_BF16: Kernel = k(GemmBf16, "gemm_tn_big_bf16", &[R(2), R(3), W(4)]);
 const ROUND_BF16: Kernel = k(Pointwise, "round_bf16", &[R(2), W(6)]);
 const SILU_FWD: Kernel = k(Pointwise, "silu_fwd", &[R(2), W(6)]);
 const SILU_BWD: Kernel = k(Pointwise, "silu_bwd", &[R(2), R(3), W(6)]);
@@ -405,16 +411,16 @@ const MUON_COMMIT: Kernel = k(Optim, "muon_commit", &[R(2), R(3), W(5), W(6), R(
 
 fn attn_kernel(module: WgslModule, entry: &'static str) -> Kernel {
     let slots: &'static [Slot] = match entry {
-        "attn_fwd" => &[R(2), R(3), R(4), W(7), W(8)],
-        "attn_bwd_dr" => &[R(2), R(5), R(6), W(7)],
-        "attn_bwd_dq" => &[R(2), R(3), R(4), R(5), R(6), W(7)],
+        "attn_fwd" | "attn_fwd_bf16" => &[R(2), R(3), R(4), W(7), W(8)],
+        "attn_bwd_dr" | "attn_bwd_dr_bf16" => &[R(2), R(5), R(6), W(7)],
+        "attn_bwd_dq" | "attn_bwd_dq_bf16" => &[R(2), R(3), R(4), R(5), R(6), W(7)],
         _ => &[R(2), R(3), R(4), R(5), R(6), W(7), W(8)],
     };
     k(module, entry, slots)
 }
 
-/// One SDPA call: its planes, the compiled module, and the rows one
-/// workgroup owns in the forward/stats and in the dQ/dK/dV kernels.
+/// One SDPA call: its planes, the tile plan, and the rows one workgroup owns
+/// in the forward and in the dQ/dK/dV kernels.
 struct SdpaPlan {
     bh: usize,
     time: usize,
@@ -425,7 +431,7 @@ struct SdpaPlan {
     /// below `time` when set.
     window: usize,
     scale: f32,
-    module: WgslModule,
+    tiles: AttentionTiles,
     fwd_rows: usize,
     bwd_rows: usize,
 }
@@ -441,6 +447,16 @@ impl SdpaPlan {
             u(op, self.dim)?,
             u(op, self.rep)?,
             u(op, self.window)?,
+        ])
+    }
+
+    /// Extended words for `AttentionBf16`: the 6 base words plus `flags`
+    /// (bits 0..3 for `aq`, `ak`, `av`, `ado`) and their half-word offsets.
+    fn words_bf16(&self, op: Op, flags: u32, first: [u32; 4]) -> Result<[u32; 11], OjasError> {
+        let base = self.words(op)?;
+        Ok([
+            base[0], base[1], base[2], base[3], base[4], base[5], flags, first[0], first[1],
+            first[2], first[3],
         ])
     }
 }
@@ -506,6 +522,15 @@ impl In<'_> {
     fn shape(&self) -> &[usize] {
         self.t.shape()
     }
+}
+
+/// A bound matmul-class operand: its storage buffer view, whether its storage
+/// holds packed `Bf16` pairs, and the half-word start offset (`0` or `1`) when
+/// `bf16` is true.
+struct Operand {
+    view: View,
+    bf16: bool,
+    first: u32,
 }
 
 /// What a kernel binds for `a`: its elements in place, or a compacted copy.
@@ -834,23 +859,24 @@ impl WgpuBackend {
         self.ctx.job(&self.budget, op.fault_id())
     }
 
-    /// A matmul-class operand ([`ojas_core::BackendCore::bf16_operands`]) as f32 words: an
-    /// `F32` operand's own ([`bind`]); a `Bf16` one's widened exactly by
-    /// `widen_bf16` into job scratch charged to the budget, raising `op`'s
-    /// fault bit on a NaN or an infinity.
-    fn operand(&self, op: Op, job: &mut Job<'_>, a: &In<'_>) -> Result<View, OjasError> {
-        if a.t.dtype() != DType::Bf16 {
-            return bind(op, job, a);
+    /// A matmul-class operand ([`ojas_core::BackendCore::bf16_operands`]) bound
+    /// directly with no widening dispatch or F32 scratch allocation: an `F32`
+    /// operand via [`bind`], or a `Bf16` operand's packed `u32` words via
+    /// [`bf16_words`] plus its half-word start offset (`0` or `1`).
+    fn operand_raw(&self, op: Op, job: &mut Job<'_>, a: &In<'_>) -> Result<Operand, OjasError> {
+        if a.t.dtype() == DType::Bf16 {
+            let (view, first) = bf16_words(op, job, a)?;
+            return Ok(Operand {
+                view,
+                bf16: true,
+                first,
+            });
         }
-        let (src, first) = bf16_words(op, job, a)?;
-        let dst = job.scratch((a.elems as u64) * 4)?;
-        job.dispatch(
-            &WIDEN_BF16,
-            &[u(op, a.elems)?, first, 1],
-            &[&src, &dst],
-            self.lanes(a.elems)?,
-        )?;
-        Ok(View::whole(&dst))
+        Ok(Operand {
+            view: bind(op, job, a)?,
+            bf16: false,
+            first: 0,
+        })
     }
 
     /// The gate forward: `z = x @ W^T` on the GEMM, then the gated product,
@@ -996,6 +1022,54 @@ impl WgpuBackend {
             bias: gbias,
             attn_out: ga,
         })
+    }
+
+    /// `C[m, n] = A(m, k) B(k, n)` where `a` and `b` may each be `F32` or
+    /// packed `Bf16`. Dispatches the pure-F32 GEMM when both are `F32` and
+    /// `GemmBf16` (unpacking inline) when either is `Bf16`.
+    #[allow(clippy::too_many_arguments)]
+    fn gemm_operands(
+        &self,
+        op: Op,
+        job: &mut Job<'_>,
+        kind: Mm,
+        a: &Operand,
+        b: &Operand,
+        c: &dyn Binding,
+        mnk: (usize, usize, usize),
+        strides: [usize; 4],
+    ) -> Result<(), OjasError> {
+        if !a.bf16 && !b.bf16 {
+            return self.gemm(op, job, kind, &a.view, &b.view, c, mnk, strides);
+        }
+        let (m, n, kk) = mnk;
+        let max = self.ctx.limits().max_compute_workgroups_per_dimension;
+        let big = gemm_tile(m, n) == GEMM_BIG_TILE;
+        let (gx, gy) = gemm_grid(m, n, max)?;
+        let kernel = match (kind, big) {
+            (Mm::Nt, false) => &GEMM_NT_BF16,
+            (Mm::Nn, false) => &GEMM_NN_BF16,
+            (Mm::Tn, false) => &GEMM_TN_BF16,
+            (Mm::Nt, true) => &GEMM_NT_BIG_BF16,
+            (Mm::Nn, true) => &GEMM_NN_BIG_BF16,
+            (Mm::Tn, true) => &GEMM_TN_BIG_BF16,
+        };
+        let flags = u32::from(a.bf16) | (u32::from(b.bf16) << 1);
+        let words = [
+            u(op, m)?,
+            u(op, n)?,
+            u(op, kk)?,
+            u(op, strides[0])?,
+            u(op, strides[1])?,
+            u(op, strides[2])?,
+            u(op, strides[3])?,
+            a.first,
+            b.first,
+            0,
+            0,
+            flags,
+        ];
+        job.dispatch(kernel, &words, &[&a.view, &b.view, c], (gx, gy, 1))
     }
 
     /// `C[m, n] = A(m, k) B(k, n)` with element strides `[a_rs, a_cs, b_rs, b_cs]`.
@@ -1662,7 +1736,7 @@ impl WgpuBackend {
             rep,
             window: window.filter(|&w| w < d.seq).unwrap_or(0),
             scale,
-            module: WgslModule::Attention(tiles),
+            tiles,
             fwd_rows: tiles.fwd_rows as usize,
             bwd_rows: tiles.bwd_block as usize,
         })
@@ -1670,8 +1744,8 @@ impl WgpuBackend {
 
     /// Causal SDPA forward after its validator: the output and the
     /// `[B, H, T]` row log-sum-exp. Grouped-query heads read their KV head
-    /// in place, so nothing beyond the two outputs is allocated except the
-    /// widened copy of a `Bf16` operand (`WgpuBackend::operand`).
+    /// in place and `Bf16` operands unpack inline, so nothing beyond the two
+    /// outputs is allocated.
     fn sdpa_forward(
         &self,
         op: Op,
@@ -1687,15 +1761,26 @@ impl WgpuBackend {
         let (y, yb) = self.out(op, qv.shape())?;
         let (lse, lb) = self.out(op, &qv.shape()[..qv.shape().len().saturating_sub(1)])?;
         let mut job = self.job(op);
-        let qb = self.operand(op, &mut job, &qv)?;
-        let kb = self.operand(op, &mut job, &kv)?;
-        let vb = self.operand(op, &mut job, &vv)?;
-        job.dispatch(
-            &attn_kernel(plan.module, "attn_fwd"),
-            &plan.words(op)?,
-            &[&qb, &kb, &vb, &yb, &lb],
-            grid,
-        )?;
+        let qb = self.operand_raw(op, &mut job, &qv)?;
+        let kb = self.operand_raw(op, &mut job, &kv)?;
+        let vb = self.operand_raw(op, &mut job, &vv)?;
+        let flags = u32::from(qb.bf16) | (u32::from(kb.bf16) << 1) | (u32::from(vb.bf16) << 2);
+        if flags != 0 {
+            let words = plan.words_bf16(op, flags, [qb.first, kb.first, vb.first, 0])?;
+            job.dispatch(
+                &attn_kernel(WgslModule::AttentionBf16(plan.tiles), "attn_fwd_bf16"),
+                &words,
+                &[&qb.view, &kb.view, &vb.view, &yb, &lb],
+                grid,
+            )?;
+        } else {
+            job.dispatch(
+                &attn_kernel(WgslModule::Attention(plan.tiles), "attn_fwd"),
+                &plan.words(op)?,
+                &[&qb.view, &kb.view, &vb.view, &yb, &lb],
+                grid,
+            )?;
+        }
         job.commit()?;
         Ok((y, lse))
     }
@@ -1703,7 +1788,8 @@ impl WgpuBackend {
     /// Causal SDPA backward after its validator, from the forward's output
     /// and log-sum-exp: `[q, k, v, output, lse, grad_output]`. The only
     /// scratch is the `2 * B * H * T` row statistics; grouped-query
-    /// gradients are summed onto their KV head inside `attn_bwd_dkv`.
+    /// gradients are summed onto their KV head inside `attn_bwd_dkv` and
+    /// `Bf16` operands unpack inline.
     fn sdpa_backward(
         &self,
         op: Op,
@@ -1727,32 +1813,66 @@ impl WgpuBackend {
         let (gk, gkb) = self.out(op, kv.shape())?;
         let (gvv, gvb) = self.out(op, vv.shape())?;
         let mut job = self.job(op);
-        let qb = self.operand(op, &mut job, &qv)?;
-        let kb = self.operand(op, &mut job, &kv)?;
-        let vb = self.operand(op, &mut job, &vv)?;
-        let ob = self.operand(op, &mut job, &ov)?;
+        let qb = self.operand_raw(op, &mut job, &qv)?;
+        let kb = self.operand_raw(op, &mut job, &kv)?;
+        let vb = self.operand_raw(op, &mut job, &vv)?;
+        let ob = self.operand_raw(op, &mut job, &ov)?;
         let lb = bind(op, &mut job, &lv)?;
-        let gb = self.operand(op, &mut job, &gv)?;
+        let gb = self.operand_raw(op, &mut job, &gv)?;
         let stats = job.scratch((stats_len as u64) * 4)?;
-        let words = plan.words(op)?;
-        job.dispatch(
-            &attn_kernel(plan.module, "attn_bwd_dr"),
-            &words,
-            &[&ob, &gb, &lb, &stats],
-            self.lanes(bht)?,
-        )?;
-        job.dispatch(
-            &attn_kernel(plan.module, "attn_bwd_dq"),
-            &words,
-            &[&qb, &kb, &vb, &gb, &stats, &gqb],
-            q_grid,
-        )?;
-        job.dispatch(
-            &attn_kernel(plan.module, "attn_bwd_dkv"),
-            &words,
-            &[&qb, &kb, &vb, &gb, &stats, &gkb, &gvb],
-            kv_grid,
-        )?;
+        let base_words = plan.words(op)?;
+        let dr_flags = u32::from(ob.bf16) | (u32::from(gb.bf16) << 3);
+        if dr_flags != 0 {
+            let dr_words = plan.words_bf16(op, dr_flags, [ob.first, 0, 0, gb.first])?;
+            job.dispatch(
+                &attn_kernel(WgslModule::AttentionBf16(plan.tiles), "attn_bwd_dr_bf16"),
+                &dr_words,
+                &[&ob.view, &gb.view, &lb, &stats],
+                self.lanes(bht)?,
+            )?;
+        } else {
+            job.dispatch(
+                &attn_kernel(WgslModule::Attention(plan.tiles), "attn_bwd_dr"),
+                &base_words,
+                &[&ob.view, &gb.view, &lb, &stats],
+                self.lanes(bht)?,
+            )?;
+        }
+        let qkvg_flags = u32::from(qb.bf16)
+            | (u32::from(kb.bf16) << 1)
+            | (u32::from(vb.bf16) << 2)
+            | (u32::from(gb.bf16) << 3);
+        if qkvg_flags != 0 {
+            let words =
+                plan.words_bf16(op, qkvg_flags, [qb.first, kb.first, vb.first, gb.first])?;
+            let module = WgslModule::AttentionBf16(plan.tiles);
+            job.dispatch(
+                &attn_kernel(module, "attn_bwd_dq_bf16"),
+                &words,
+                &[&qb.view, &kb.view, &vb.view, &gb.view, &stats, &gqb],
+                q_grid,
+            )?;
+            job.dispatch(
+                &attn_kernel(module, "attn_bwd_dkv_bf16"),
+                &words,
+                &[&qb.view, &kb.view, &vb.view, &gb.view, &stats, &gkb, &gvb],
+                kv_grid,
+            )?;
+        } else {
+            let module = WgslModule::Attention(plan.tiles);
+            job.dispatch(
+                &attn_kernel(module, "attn_bwd_dq"),
+                &base_words,
+                &[&qb.view, &kb.view, &vb.view, &gb.view, &stats, &gqb],
+                q_grid,
+            )?;
+            job.dispatch(
+                &attn_kernel(module, "attn_bwd_dkv"),
+                &base_words,
+                &[&qb.view, &kb.view, &vb.view, &gb.view, &stats, &gkb, &gvb],
+                kv_grid,
+            )?;
+        }
         job.commit()?;
         Ok((gq, gk, gvv))
     }
@@ -2552,9 +2672,9 @@ impl BackendModule for WgpuBackend {
         let wv = self.placed(op, weight)?;
         let (y, yb) = self.out(op, &d.out_shape)?;
         let mut job = self.job(op);
-        let xb = self.operand(op, &mut job, &xv)?;
-        let wb = self.operand(op, &mut job, &wv)?;
-        self.gemm(
+        let xb = self.operand_raw(op, &mut job, &xv)?;
+        let wb = self.operand_raw(op, &mut job, &wv)?;
+        self.gemm_operands(
             op,
             &mut job,
             Mm::Nt,
@@ -2583,10 +2703,10 @@ impl BackendModule for WgpuBackend {
         let (gx, gxb) = self.out(op, xv.shape())?;
         let (gw, gwb) = self.out(op, wv.shape())?;
         let mut job = self.job(op);
-        let xb = self.operand(op, &mut job, &xv)?;
-        let wb = self.operand(op, &mut job, &wv)?;
-        let gb = self.operand(op, &mut job, &gv)?;
-        self.gemm(
+        let xb = self.operand_raw(op, &mut job, &xv)?;
+        let wb = self.operand_raw(op, &mut job, &wv)?;
+        let gb = self.operand_raw(op, &mut job, &gv)?;
+        self.gemm_operands(
             op,
             &mut job,
             Mm::Nn,
@@ -2596,7 +2716,7 @@ impl BackendModule for WgpuBackend {
             (rows, kin, nout),
             [nout, 1, kin, 1],
         )?;
-        self.gemm(
+        self.gemm_operands(
             op,
             &mut job,
             Mm::Tn,

@@ -370,7 +370,17 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
         GridKind::Folded("lane row >= word 2 (query rows)"),
     ),
     (
+        "attn_bwd_dr_bf16",
+        GridKind::Folded("lane row >= word 2 (query rows)"),
+    ),
+    (
         "attn_fwd",
+        GridKind::Exact(
+            "grid (ceil(time / rows), bh), each axis checked; query qi >= time writes nothing",
+        ),
+    ),
+    (
+        "attn_fwd_bf16",
         GridKind::Exact(
             "grid (ceil(time / rows), bh), each axis checked; query qi >= time writes nothing",
         ),
@@ -382,7 +392,19 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
         ),
     ),
     (
+        "attn_bwd_dq_bf16",
+        GridKind::Exact(
+            "grid (ceil(time / rows), bh), each axis checked; query rows past time are masked",
+        ),
+    ),
+    (
         "attn_bwd_dkv",
+        GridKind::Exact(
+            "grid (ceil(time / rows), bh / rep), each axis checked; key rows past time are masked",
+        ),
+    ),
+    (
+        "attn_bwd_dkv_bf16",
         GridKind::Exact(
             "grid (ceil(time / rows), bh / rep), each axis checked; key rows past time are masked",
         ),
@@ -421,6 +443,30 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
     ),
     (
         "gemm_tn_big",
+        GridKind::Exact("gemm_grid axes are the real tile counts"),
+    ),
+    (
+        "gemm_nt_bf16",
+        GridKind::Exact("gemm_grid axes are the real tile counts"),
+    ),
+    (
+        "gemm_nn_bf16",
+        GridKind::Exact("gemm_grid axes are the real tile counts"),
+    ),
+    (
+        "gemm_tn_bf16",
+        GridKind::Exact("gemm_grid axes are the real tile counts"),
+    ),
+    (
+        "gemm_nt_big_bf16",
+        GridKind::Exact("gemm_grid axes are the real tile counts"),
+    ),
+    (
+        "gemm_nn_big_bf16",
+        GridKind::Exact("gemm_grid axes are the real tile counts"),
+    ),
+    (
+        "gemm_tn_big_bf16",
         GridKind::Exact("gemm_grid axes are the real tile counts"),
     ),
     // fault.wgsl.
@@ -527,16 +573,21 @@ pub struct AttentionTiles {
 }
 
 impl AttentionTiles {
-    /// Workgroup memory of the forward and stats kernels.
+    /// Workgroup memory of the forward kernel: `f_kv` (K then V), `f_p`, and
+    /// the two per-row reduction buffers. Q is read directly by the 4 lanes
+    /// sharing each query row, freeing a full `rows * sp * 16` tile.
     pub fn fwd_bytes(padded_dim: u32, rows: u32, keys: u32) -> u32 {
         let sp = padded_dim / 4 + 1;
-        (rows + keys) * sp * 16 + rows * (keys + 1) * 4 + 2 * rows * ATTENTION_PARTS * 4
+        keys * sp * 16 + rows * (keys + 1) * 4 + 2 * rows * ATTENTION_PARTS * 4
     }
 
-    /// Workgroup memory of the dK/dV kernel, the larger backward kernel.
+    /// Workgroup memory of the dK/dV kernel, the larger backward kernel: two
+    /// row blocks (`b_a`, `b_b`), `b_p`, `b_s`, and `b_st`. Fixed row blocks
+    /// (`Q`/`dO` in dQ, `K`/`V` in dK/dV) are read directly by each row's
+    /// lanes, eliminating the third `block * sp * 16` tile.
     pub fn bwd_bytes(padded_dim: u32, block: u32) -> u32 {
         let sp = padded_dim / 4 + 1;
-        3 * block * sp * 16 + 2 * block * (block + 1) * 4 + 2 * block * 4
+        2 * block * sp * 16 + 2 * block * (block + 1) * 4 + 2 * block * 4
     }
 }
 
@@ -575,12 +626,25 @@ pub fn attention_tiles(head_dim: u32, max_shared_bytes: u32) -> Result<Attention
         cap: u64::from(max_shared_bytes),
         live: 0,
     };
-    const FWD: [(u32, u32); 6] = [(32, 32), (32, 16), (16, 16), (16, 8), (8, 8), (8, 4)];
+    const FWD: [(u32, u32); 12] = [
+        (32, 32),
+        (32, 24),
+        (32, 16),
+        (32, 12),
+        (32, 8),
+        (32, 4),
+        (16, 16),
+        (16, 12),
+        (16, 8),
+        (16, 4),
+        (8, 8),
+        (8, 4),
+    ];
     let (fwd_rows, fwd_keys) = FWD
         .into_iter()
         .find(|&(r, k)| AttentionTiles::fwd_bytes(dp, r, k) <= max_shared_bytes)
         .ok_or_else(|| refuse(AttentionTiles::fwd_bytes(dp, 8, 4)))?;
-    let bwd_block = [32u32, 16, 8, 4]
+    let bwd_block = [32u32, 24, 16, 12, 8, 4]
         .into_iter()
         .find(|&b| AttentionTiles::bwd_bytes(dp, b) <= max_shared_bytes)
         .ok_or_else(|| refuse(AttentionTiles::bwd_bytes(dp, 4)))?;
@@ -768,6 +832,7 @@ mod tests {
         let tiles = attention_tiles(64, 32 * 1024).unwrap();
         [
             WgslModule::Gemm,
+            WgslModule::GemmBf16,
             WgslModule::Pointwise,
             WgslModule::Reduce,
             WgslModule::Norm,
@@ -776,6 +841,7 @@ mod tests {
             WgslModule::Layout,
             WgslModule::Fault,
             WgslModule::Attention(tiles),
+            WgslModule::AttentionBf16(tiles),
             WgslModule::CachedAttention,
             WgslModule::Clip(1),
             WgslModule::Hybrid,
@@ -935,17 +1001,17 @@ mod tests {
         let t = attention_tiles(64, 32 * 1024).unwrap();
         assert_eq!(
             (t.padded_dim, t.fwd_rows, t.fwd_keys, t.bwd_block),
-            (64, 32, 32, 16)
+            (64, 32, 32, 32)
         );
         assert!(t.shared_bytes <= 32 * 1024);
         let t = attention_tiles(128, 32 * 1024).unwrap();
         assert_eq!(
             (t.padded_dim, t.fwd_rows, t.fwd_keys, t.bwd_block),
-            (128, 32, 16, 16)
+            (128, 32, 32, 24)
         );
         assert!(t.shared_bytes <= 32 * 1024);
         // The WebGPU minimum of 16 KiB still fits every head dim, including
-        // the widths that pad to 256 (those take the smallest tiles).
+        // the widths that pad to 256.
         for d in [1u32, 16, 17, 33, 64, 100, 128, 129, 192, 200, 256] {
             let t = attention_tiles(d, 16 * 1024).unwrap();
             assert!(t.shared_bytes <= 16 * 1024, "{d}: {t:?}");
@@ -963,8 +1029,9 @@ mod tests {
                 wide32.fwd_keys,
                 wide32.bwd_block
             ),
-            (256, 16, 8, 8)
+            (256, 32, 24, 12)
         );
+        assert!(wide32.fwd_rows > 16 && wide32.fwd_keys > 8 && wide32.bwd_block > 8);
         assert!(wide32.shared_bytes <= 32 * 1024);
         let wide16 = attention_tiles(256, 16 * 1024).unwrap();
         assert_eq!(
@@ -974,7 +1041,7 @@ mod tests {
                 wide16.fwd_keys,
                 wide16.bwd_block
             ),
-            (256, 8, 4, 4)
+            (256, 32, 12, 4)
         );
         assert!(wide16.shared_bytes <= 16 * 1024);
         assert_eq!(attention_tiles(1, 1 << 20).unwrap().padded_dim, 16);
