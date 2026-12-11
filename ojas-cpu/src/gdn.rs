@@ -43,7 +43,8 @@
 use std::sync::Arc;
 
 use ojas_core::{
-    exp_exact, sdpa_scale, Budget, GdnDims, OjasError, GDN_CHECKPOINT_TOKENS, GDN_L2NORM_EPS,
+    exp_exact, sdpa_scale, Budget, GdnDims, Numerics, OjasError, GDN_CHECKPOINT_TOKENS,
+    GDN_L2NORM_EPS,
 };
 
 use crate::attn::fill_parts;
@@ -60,13 +61,34 @@ const CKPT: usize = GDN_CHECKPOINT_TOKENS;
 /// dispatched through [`crate::gemm`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum GdnKernel {
-    #[allow(dead_code)]
     Sequential,
     Chunked,
 }
 
-/// Production GDN kernel route for `ojas-cpu`.
+/// Production GDN kernel route for `ojas-cpu` when chunked WY is selected.
 pub(crate) const GDN_PRODUCTION: GdnKernel = GdnKernel::Chunked;
+
+/// Under [`Numerics::Fast`], sequences longer than this with head dimensions at
+/// least [`CHUNKED_MIN_DIM`] use the 64-token chunked WY GEMM kernel;
+/// [`Numerics::Exact`], shorter sequences (`T <= CHUNKED_MIN_TIME`), and
+/// smaller head dimensions (where the `64x64` WY matrices outweigh `Dk * Dv`)
+/// use [`GdnKernel::Sequential`], matching `attn.rs`'s `FLASH_MIN_TIME = 256`
+/// contract.
+const CHUNKED_MIN_TIME: usize = 256;
+const CHUNKED_MIN_DIM: usize = 64;
+
+/// Selects the production kernel for `(exec, d)`.
+fn select_kernel(exec: Exec<'_>, d: GdnDims) -> GdnKernel {
+    if exec.numerics == Numerics::Fast
+        && d.seq > CHUNKED_MIN_TIME
+        && d.key_dim >= CHUNKED_MIN_DIM
+        && d.value_dim >= CHUNKED_MIN_DIM
+    {
+        GDN_PRODUCTION
+    } else {
+        GdnKernel::Sequential
+    }
+}
 
 /// The forward's operand values, in place: `q`, `k` `[B, T, H, Dk]`, `v`
 /// `[B, T, H, Dv]`, `g`, `beta` `[B, T, H]`, `s0` `[B, H, Dk, Dv]`.
@@ -224,7 +246,8 @@ fn to_token_major(g: &Geom, src: &[f32], dst: &mut [f32], width: usize) {
 }
 
 /// Forward into `[output, final_state, checkpoints]`, which the caller
-/// charged and zeroed, using [`GDN_PRODUCTION`].
+/// charged and zeroed, selecting [`GDN_PRODUCTION`] under [`Numerics::Fast`]
+/// above [`CHUNKED_MIN_TIME`] and [`GdnKernel::Sequential`] otherwise.
 pub(crate) fn forward(
     op: &'static str,
     budget: &Budget,
@@ -233,7 +256,7 @@ pub(crate) fn forward(
     x: Operands<'_>,
     outs: [&mut [f32]; 3],
 ) -> Result<(), OjasError> {
-    forward_with(GDN_PRODUCTION, op, budget, exec, d, x, outs)
+    forward_with(select_kernel(exec, d), op, budget, exec, d, x, outs)
 }
 
 /// Forward selecting [`GdnKernel::Sequential`] or [`GdnKernel::Chunked`].
@@ -357,8 +380,9 @@ struct HeadGrads<'a> {
     ds0: Option<&'a mut [f32]>,
 }
 
-/// Backward into `grads` (charged and zeroed by the caller) using
-/// [`GDN_PRODUCTION`].
+/// Backward into `grads` (charged and zeroed by the caller), selecting
+/// [`GDN_PRODUCTION`] under [`Numerics::Fast`] above [`CHUNKED_MIN_TIME`]
+/// and [`GdnKernel::Sequential`] otherwise.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn backward(
     op: &'static str,
@@ -372,7 +396,7 @@ pub(crate) fn backward(
     grads: GradsOut<'_>,
 ) -> Result<(), OjasError> {
     backward_with(
-        GDN_PRODUCTION,
+        select_kernel(exec, d),
         op,
         budget,
         exec,

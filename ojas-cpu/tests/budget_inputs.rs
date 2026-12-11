@@ -562,31 +562,27 @@ fn gdn_forward_charges_its_three_outputs_and_the_documented_scratch_only() {
     let inputs = Budget::new(1 << 20);
     let gdn = Gdn::new(&inputs);
     let outputs = (40 + 32 + 32) * F32;
-    // Chunked WY forward (`gdn::forward_chunked`):
-    // - shared: `rows * 2 * Dk` (80) + head-major `rows * Dv` (40) = 120
-    // - one task (max_len=5, Dk=4, Dv=4): state (16) + 2*5*4 (40) + 5*5*4 (100)
-    //   + 4*5*5 (100) + max gemm packing scratch (ceil(5/6)*6*5 + ceil(4/16)*16*5 = 110) = 366.
     exact_peak(
         "chunked_gdn_forward",
-        outputs + (120 + 366) * F32,
+        outputs + (80 + 40 + 24) * F32,
         outputs,
         |cpu| cpu.chunked_gdn_forward(gdn.inputs()),
     );
 }
 
-/// The delta rule's chunked WY backward writes dq, dk, dv (40 floats each),
-/// dg and dbeta (10 each) and the initial-state gradient (32) and holds
-/// (`gdn::backward_chunked`): `rows * (4 * Dk + Dv + 6)` = 260 floats for
-/// normalized q/k, f64 norms and head-major gradients, and one task's
-/// `Dk * Dv + 5 * max_len * Dk + 9 * max_len * Dv + 10 * max_len^2 + gemm_scratch`
-/// = `16 + 100 + 180 + 250 + 110` = 656 floats.
+/// The delta rule's backward writes dq, dk, dv (40 floats each), dg and
+/// dbeta (10 each) and the initial-state gradient (32) and holds
+/// (`gdn::backward`): `rows * (4 * Dk + Dv + 4)` = 240 floats for the
+/// normalized q and k, their norms and the head-major gradients, and one
+/// task's `(64 + 4) * Dk * Dv + 4 * Dv + 3 * Dk` = 1116 floats for a chunk of
+/// states, the running state and its gradients, and the per-token vectors.
 #[test]
 fn gdn_backward_charges_its_six_gradients_and_the_documented_scratch_only() {
     let inputs = Budget::new(1 << 20);
     let gdn = Gdn::new(&inputs);
     assert_eq!(
         GDN_CHECKPOINT_TOKENS, 64,
-        "chunked WY backward assumes 64-token chunks"
+        "the 1116 above assumes 64-token chunks"
     );
     let fwd = CpuBackend::new(inputs.clone())
         .chunked_gdn_forward(gdn.inputs())
@@ -595,9 +591,62 @@ fn gdn_backward_charges_its_six_gradients_and_the_documented_scratch_only() {
     let outputs = (3 * 40 + 2 * 10 + 32) * F32;
     exact_peak(
         "chunked_gdn_backward",
-        outputs + (260 + 656) * F32,
+        outputs + (240 + 1116) * F32,
         outputs,
         |cpu| cpu.chunked_gdn_backward(gdn.inputs(), &fwd.checkpoints, &gy, None),
+    );
+}
+
+/// Above `CHUNKED_MIN_TIME` (256) with `Dk, Dv >= CHUNKED_MIN_DIM` (64) under
+/// `Numerics::Fast`, `chunked_gdn_forward` and `_backward` route to the
+/// 64-token chunked WY kernel and charge its documented workspace
+/// (`T = 257, B = 1, H = 1, Dk = Dv = 64, NC = 5`).
+#[test]
+fn gdn_chunked_wy_charges_its_documented_scratch_only() {
+    let inputs = Budget::new(16 << 20);
+    let (t, dk, dv) = (257usize, 64usize, 64usize);
+    let nc = t.div_ceil(GDN_CHECKPOINT_TOKENS);
+    let q = f32t(&inputs, t * dk, &[1, t, 1, dk]);
+    let k = f32t(&inputs, t * dk, &[1, t, 1, dk]);
+    let v = f32t(&inputs, t * dv, &[1, t, 1, dv]);
+    let g = f32t(&inputs, t, &[1, t, 1]);
+    let beta = f32t(&inputs, t, &[1, t, 1]);
+    let s0 = f32t(&inputs, dk * dv, &[1, 1, dk, dv]);
+    let gdn_in = GdnInputs {
+        q: &q,
+        k: &k,
+        v: &v,
+        g: &g,
+        beta: &beta,
+        initial_state: Some(&s0),
+    };
+    let max_len = GDN_CHECKPOINT_TOKENS;
+    // Fast GEMM packing scratch for (m=64, k=64, n=64):
+    // ceil(64/6)*6*64 + ceil(64/16)*16*64 = 4224 + 4096 = 8320.
+    let gemm_scratch: u64 = 66 * 64 + 64 * 64;
+    let fwd_outputs = ((t * dv) + (dk * dv) + (nc * dk * dv)) as u64 * F32;
+    let fwd_shared = (t * 2 * dk) as u64;
+    let fwd_task = (dk * dv + 2 * max_len * dk + 5 * max_len * dv + 4 * max_len * max_len) as u64
+        + gemm_scratch;
+    exact_peak(
+        "chunked_gdn_forward",
+        fwd_outputs + (fwd_shared + fwd_task) * F32,
+        fwd_outputs,
+        |cpu| cpu.chunked_gdn_forward(gdn_in),
+    );
+    let fwd = CpuBackend::new(inputs.clone())
+        .chunked_gdn_forward(gdn_in)
+        .unwrap();
+    let gy = f32t(&inputs, t * dv, &[1, t, 1, dv]);
+    let bwd_outputs = (2 * t * dk + t * dv + 2 * t + dk * dv) as u64 * F32;
+    let bwd_shared = (t * (4 * dk + dv + 6)) as u64;
+    let bwd_task = (dk * dv + 5 * max_len * dk + 9 * max_len * dv + 10 * max_len * max_len) as u64
+        + gemm_scratch;
+    exact_peak(
+        "chunked_gdn_backward",
+        bwd_outputs + (bwd_shared + bwd_task) * F32,
+        bwd_outputs,
+        |cpu| cpu.chunked_gdn_backward(gdn_in, &fwd.checkpoints, &gy, None),
     );
 }
 
