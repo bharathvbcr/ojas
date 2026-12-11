@@ -173,6 +173,14 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
         GridKind::Folded("lane i >= word 0 (elements)"),
     ),
     ("scale", GridKind::Folded("lane i >= word 0 (elements)")),
+    (
+        "scale_tensor_inplace",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "scale_tensor",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
     ("vr_fwd", GridKind::Folded("lane i >= word 0 (elements)")),
     ("vr_bwd", GridKind::Folded("lane i >= word 0 (elements)")),
     ("gate_fwd", GridKind::Folded("lane i >= word 0 (elements)")),

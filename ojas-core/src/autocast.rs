@@ -334,7 +334,6 @@ pub const SAM_AUTOCAST_POLICY: &[(&str, AutocastClass)] = &[
         AutocastClass::Pointwise { tag_from: &[0] },
     ),
     ("fill", AutocastClass::Source),
-    ("scale_grad_tensor", AutocastClass::Reduction),
 ];
 
 struct Frame {

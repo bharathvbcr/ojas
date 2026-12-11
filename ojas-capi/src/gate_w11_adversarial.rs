@@ -90,10 +90,12 @@ fn the_call_table_covers_every_op() {
     // trainer, which still ends with `sync` and `download`; so `refused`
     // rises by one. 115 since `upload_from` (`ojas_core::upload_from`):
     // polled, as `upload` is. It makes a tensor and never finishes the
-    // trainer, so `refused` rises by one.
+    // trainer, so `refused` rises by one. 117 since `autocast_mode` and
+    // `scale_grad_tensor`: both are polled (not commit ops), so `refused`
+    // rises by two.
     assert_eq!(
         ops.len(),
-        115,
+        117,
         "op count changed: pin the new op's admission"
     );
 }
@@ -197,8 +199,10 @@ fn a_tripped_gate_refuses_polling_ops_without_repolling_and_keeps_commit_ops_ope
     // 105 since the seven vision ops (109 ops less the same four); 109 since
     // the four CNN ops (113 ops less the same four); 110 since `lend_host`
     // (114 ops less the same four), polled and not in NEVER_POLL; 111 since
-    // `upload_from` (115 ops less the same four), polled as `upload` is.
-    assert_eq!(refused, 111);
+    // `upload_from` (115 ops less the same four), polled as `upload` is;
+    // 113 since `autocast_mode` and `scale_grad_tensor` (117 ops less the
+    // same four), both polled and not in NEVER_POLL.
+    assert_eq!(refused, 113);
     assert_eq!(
         polls.load(Ordering::SeqCst),
         1,
@@ -298,15 +302,15 @@ fn the_saving_ops_answer_to_their_own_fault_key_only() {
 #[test]
 fn every_op_reaches_the_inner_backend_once_through_every_stack() {
     /// `Autocast` owns regions itself and never forwards `autocast_region`
-    /// to its inner backend: by design, so it is the one expected
-    /// exception for a stack that contains one.
+    /// or `autocast_mode` to its inner backend: by design, so they are the
+    /// expected exceptions for a stack that contains one.
     fn sweep<W: Backend>(label: &str, stack: &W, reach: &Reach, problems: &mut Vec<String>) {
         let has_autocast = label.contains("Autocast");
         for name in op_names() {
             let before = (reach.count(name), reach.total());
             let result = call(stack, name).unwrap();
             let after = (reach.count(name), reach.total());
-            if has_autocast && name == "autocast_region" {
+            if has_autocast && matches!(name, "autocast_region" | "autocast_mode") {
                 continue;
             }
             match result {
@@ -392,7 +396,9 @@ fn a_cancel_under_either_order_refuses_exactly_the_polling_ops() {
             let result = call(stack, name).unwrap();
             let reached = reach.count(name) - before;
             let never = OLD_NEVER_POLLED.contains(&name);
-            if reached != usize::from(never) || (result.is_ok() && name != "autocast_region") {
+            if reached != usize::from(never)
+                || (result.is_ok() && !matches!(name, "autocast_region" | "autocast_mode"))
+            {
                 problems.push(format!(
                     "{label}/{name}: reached={reached} never_polls={never} ok={}",
                     result.is_ok()
