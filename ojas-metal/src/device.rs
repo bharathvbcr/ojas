@@ -5414,12 +5414,12 @@ impl Worker {
     fn widen_f16(&mut self, x: Arg) -> Res<Reply> {
         let h = self.half_view(x)?;
         let y = self.fresh(h.n)?;
-        let n = u32_of(y.n)?;
+        let (n, first) = (u32_of(y.n)?, u32_of(h.first)?);
         self.k1("ojas_f16_to_f32", y.n, |b| {
-            b.set_buffer(0, Some(&h.buf), h.off);
+            set_gpu_buf_offset(b, &h.buf, h.base, 0);
             bind(b, &y, 1);
             set_u32(b, n, 2);
-            set_u32(b, h.first, 3);
+            set_u32(b, first, 3);
         })?;
         Ok(self.keep(vec![y]))
     }

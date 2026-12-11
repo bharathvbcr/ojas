@@ -1730,7 +1730,9 @@ impl<B: Backend> BackendModule for Autocast<B> {
         grad_output: &Tensor,
         window: Option<usize>,
     ) -> Result<(Tensor, Tensor, Tensor), OjasError> {
-        if output.compute_tag() != COMPUTE_F32 || matches!(output.dtype(), DType::Bf16 | DType::F16)
+        if output.compute_tag() != COMPUTE_F32
+            || (self.mode()? != AutocastMode::Off
+                && matches!(output.dtype(), DType::Bf16 | DType::F16))
         {
             return self.causal_sdpa_backward_recompute(q, k, v, grad_output, window);
         }
@@ -1832,7 +1834,8 @@ impl<B: Backend> BackendModule for Autocast<B> {
             ..opts
         };
         let grads = if output.compute_tag() != COMPUTE_F32
-            || matches!(output.dtype(), DType::Bf16 | DType::F16)
+            || (self.mode()? != AutocastMode::Off
+                && matches!(output.dtype(), DType::Bf16 | DType::F16))
         {
             // The same operands the forward saw, so the recomputed lse has
             // the saved lse's bits.
