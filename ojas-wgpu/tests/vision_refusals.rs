@@ -42,7 +42,6 @@ fn every_new_vision_op_is_the_refusing_default_on_wgpu() {
     let seen = [
         refusal("tanh_forward", g.tanh_forward(&x).map(drop)),
         refusal("tanh_backward", g.tanh_backward(&x, &x).map(drop)),
-        refusal("reduce_sum", g.reduce_sum(&x, 1).map(drop)),
         refusal(
             "reduce_sum_backward",
             g.reduce_sum_backward(&dev(3, &[2]), &[2, 8], 1).map(drop),
@@ -53,6 +52,11 @@ fn every_new_vision_op_is_the_refusing_default_on_wgpu() {
             g.reduce_mean_backward(&col, &[2, 8], 0).map(drop),
         ),
     ];
+    // `reduce_sum` is implemented on WgpuBackend for shared WY GDN.
+    assert_eq!(
+        g.reduce_sum(&x, 1).expect("reduce_sum on wgpu").shape(),
+        &[2]
+    );
     for (op, detail) in seen {
         assert!(
             detail.contains(&format!("{:?}", BackendId::Wgpu)) && detail.contains(op),

@@ -90,10 +90,13 @@ fn the_call_table_covers_every_op() {
     // trainer, which still ends with `sync` and `download`; so `refused`
     // rises by one. 115 since `upload_from` (`ojas_core::upload_from`):
     // polled, as `upload` is. It makes a tensor and never finishes the
-    // trainer, so `refused` rises by one.
+    // trainer, so `refused` rises by one. 119 since the four GDN WY ops
+    // (`batched_gemm`, `gdn_wy_tril_solve`, `gdn_state_recurrence_forward`,
+    // `gdn_state_recurrence_backward`): compute ops named nowhere in this
+    // file, so they are polled and `refused` below rises by four.
     assert_eq!(
         ops.len(),
-        115,
+        119,
         "op count changed: pin the new op's admission"
     );
 }
@@ -197,8 +200,9 @@ fn a_tripped_gate_refuses_polling_ops_without_repolling_and_keeps_commit_ops_ope
     // 105 since the seven vision ops (109 ops less the same four); 109 since
     // the four CNN ops (113 ops less the same four); 110 since `lend_host`
     // (114 ops less the same four), polled and not in NEVER_POLL; 111 since
-    // `upload_from` (115 ops less the same four), polled as `upload` is.
-    assert_eq!(refused, 111);
+    // `upload_from` (115 ops less the same four), polled as `upload` is; 115
+    // since the four GDN WY ops (119 ops less the same four), all polled.
+    assert_eq!(refused, 115);
     assert_eq!(
         polls.load(Ordering::SeqCst),
         1,

@@ -149,15 +149,6 @@ fn every_sam_op_is_the_refusing_default_on_wgpu() {
         refusal("softmax_backward", g.softmax_backward(&x, &x).map(drop)),
         refusal("gelu_erf_forward", g.gelu_erf_forward(&x).map(drop)),
         refusal("relu_forward", g.relu_forward(&x).map(drop)),
-        refusal("scale_forward", g.scale_forward(&x, 2.0).map(drop)),
-        refusal(
-            "broadcast_add_forward",
-            g.broadcast_add_forward(&x, &w8).map(drop),
-        ),
-        refusal(
-            "broadcast_mul_forward",
-            g.broadcast_mul_forward(&x, &w8).map(drop),
-        ),
         refusal(
             "max_pool2d_forward",
             g.max_pool2d_forward(&img, [2, 2], [2, 2]).map(drop),
@@ -234,24 +225,12 @@ fn every_sam_op_is_the_refusing_default_on_wgpu() {
             .map(drop),
         ),
         refusal(
-            "l2_normalize_forward",
-            g.l2_normalize_forward(&x, 1e-12).map(drop),
-        ),
-        refusal(
-            "l2_normalize_backward",
-            g.l2_normalize_backward(&x, &dev(36, &[2, 8]), 1e-12)
-                .map(drop),
-        ),
-        refusal("concat", g.concat(&[&x, &x], 0).map(drop)),
-        refusal("slice", g.slice(&x, 0, 0, 1).map(drop)),
-        refusal(
             "slice_backward",
             g.slice_backward(&dev(34, &[1, 8]), &[2, 8], 0, 0).map(drop),
         ),
         refusal("relu_backward", g.relu_backward(&x, &x).map(drop)),
         refusal("tanh_forward", g.tanh_forward(&x).map(drop)),
         refusal("tanh_backward", g.tanh_backward(&x, &x).map(drop)),
-        refusal("reduce_sum", g.reduce_sum(&x, 1).map(drop)),
         refusal(
             "reduce_sum_backward",
             g.reduce_sum_backward(&dev(37, &[2]), &[2, 8], 1).map(drop),
@@ -261,16 +240,50 @@ fn every_sam_op_is_the_refusing_default_on_wgpu() {
             "reduce_mean_backward",
             g.reduce_mean_backward(&w8, &[2, 8], 0).map(drop),
         ),
-        refusal("fill", g.fill(&[2, 2], DType::F32, 1.0).map(drop)),
     ];
 
-    // The list above is the policy's list: a SAM op added to the policy
-    // without a case here fails this assertion.
+    // The 9 ops from SAM_AUTOCAST_POLICY now implemented on WgpuBackend to
+    // support the shared backend-agnostic WY GDN orchestrator.
+    const WGPU_IMPLEMENTED: &[&str] = &[
+        "broadcast_add_forward",
+        "broadcast_mul_forward",
+        "concat",
+        "fill",
+        "l2_normalize_backward",
+        "l2_normalize_forward",
+        "reduce_sum",
+        "scale_forward",
+        "slice",
+    ];
+    assert_eq!(g.scale_forward(&x, 2.0).unwrap().shape(), &[2, 8]);
+    assert_eq!(g.broadcast_add_forward(&x, &w8).unwrap().shape(), &[2, 8]);
+    assert_eq!(g.broadcast_mul_forward(&x, &w8).unwrap().shape(), &[2, 8]);
+    assert_eq!(g.l2_normalize_forward(&x, 1e-12).unwrap().shape(), &[2, 8]);
+    assert_eq!(
+        g.l2_normalize_backward(&x, &dev(36, &[2, 8]), 1e-12)
+            .unwrap()
+            .shape(),
+        &[2, 8]
+    );
+    assert_eq!(g.concat(&[&x, &x], 0).unwrap().shape(), &[4, 8]);
+    assert_eq!(g.slice(&x, 0, 0, 1).unwrap().shape(), &[1, 8]);
+    assert_eq!(g.reduce_sum(&x, 1).unwrap().shape(), &[2]);
+    assert_eq!(g.fill(&[2, 2], DType::F32, 1.0).unwrap().shape(), &[2, 2]);
+
+    // The refusal list plus WGPU_IMPLEMENTED covers SAM_AUTOCAST_POLICY
+    // exactly: a new SAM op added to the policy without a case here fails.
     let mut want: Vec<&str> = SAM_AUTOCAST_POLICY.iter().map(|(name, _)| *name).collect();
-    let mut got: Vec<&str> = seen.iter().map(|(op, _)| *op).collect();
+    let mut got: Vec<&str> = seen
+        .iter()
+        .map(|(op, _)| *op)
+        .chain(WGPU_IMPLEMENTED.iter().copied())
+        .collect();
     want.sort_unstable();
     got.sort_unstable();
-    assert_eq!(got, want, "the refusals cover exactly SAM_AUTOCAST_POLICY");
+    assert_eq!(
+        got, want,
+        "the refusals + implemented cover SAM_AUTOCAST_POLICY"
+    );
 
     // Each refusal is the default's, under the op's own name, from this
     // backend.

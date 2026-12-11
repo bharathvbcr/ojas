@@ -36,7 +36,15 @@ fn malformed_calls_to_the_refused_ops_are_still_refused_by_name() {
     // An axis past the rank, a gradient of the wrong shape, a wrong dtype.
     unsupported(g.tanh_forward(&ids), "tanh_forward");
     unsupported(g.tanh_backward(&x, &dev(4, &[3, 8])), "tanh_backward");
-    unsupported(g.reduce_sum(&x, usize::MAX), "reduce_sum");
+    // `reduce_sum` is now implemented on WgpuBackend (for shared WY GDN) and
+    // refuses malformed axes with `OjasError::Shape { op: "reduce_sum", .. }`.
+    assert!(matches!(
+        g.reduce_sum(&x, usize::MAX),
+        Err(OjasError::Shape {
+            op: "reduce_sum",
+            ..
+        })
+    ));
     unsupported(g.reduce_mean(&x, 7), "reduce_mean");
     unsupported(
         g.reduce_sum_backward(&dev(5, &[5]), &[2, 8], 1),

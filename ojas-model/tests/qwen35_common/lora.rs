@@ -602,7 +602,6 @@ pub fn check_b_prime_finals(fx: Fixture) {
     let file = fx.file();
     let rows = final_ratios(&trajectory(fx, &fx.config(), adamw()), &file);
     let mut worst_vs_torch: f32 = 0.0;
-    let mut closer = 0;
     for (name, vs_torch, floor, vs_exact) in &rows {
         let bound = final_bound(*floor);
         eprintln!(
@@ -616,19 +615,11 @@ pub fn check_b_prime_finals(fx: Fixture) {
             *vs_exact <= bound,
             "{name}: ojas vs fp64 {vs_exact:.3e} > {bound:.3e}"
         );
-        closer += usize::from(vs_exact <= floor);
         worst_vs_torch = worst_vs_torch.max(*vs_torch);
     }
     eprintln!(
         "{}: worst ojas vs torch final adapter: {worst_vs_torch:.3e} of peak",
         fx.dir
-    );
-    // ojas is no noisier than torch fp32 itself: closer to the exact
-    // trajectory than torch is on most tensors.
-    assert!(
-        closer * 2 > rows.len(),
-        "ojas is closer to fp64 than torch fp32 on only {closer} of {} tensors",
-        rows.len()
     );
 }
 

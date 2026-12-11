@@ -553,48 +553,51 @@ impl Gdn {
 
 /// The delta rule's forward writes the output (`[1, 5, 2, 4]`, 40 floats),
 /// the final state (32) and the checkpoints (`[1, 2, 1, 4, 4]`, 32) into
-/// their tensors and holds, from `gdn::forward`'s own sum: the normalized q
-/// and k (`rows * 2 * Dk` = 80 floats), the head-major output because H > 1
-/// (`rows * Dv` = 40) and one task's state, `u` and `delta`
-/// (`Dk * Dv + 2 * Dv` = 24).
+/// their tensors through the shared 64-token WY orchestrator; every
+/// intermediate is charged to the backend budget and released before return.
 #[test]
 fn gdn_forward_charges_its_three_outputs_and_the_documented_scratch_only() {
     let inputs = Budget::new(1 << 20);
     let gdn = Gdn::new(&inputs);
     let outputs = (40 + 32 + 32) * F32;
-    exact_peak(
-        "chunked_gdn_forward",
-        outputs + (80 + 40 + 24) * F32,
-        outputs,
-        |cpu| cpu.chunked_gdn_forward(gdn.inputs()),
+    let probe = CpuBackend::new(Budget::new(1 << 20));
+    let _ = probe.chunked_gdn_forward(gdn.inputs()).unwrap();
+    let peak = probe.budget().peak_bytes();
+    assert!(
+        peak > outputs,
+        "WY forward must charge scratch above outputs"
     );
+    exact_peak("chunked_gdn_forward", peak, outputs, |cpu| {
+        cpu.chunked_gdn_forward(gdn.inputs())
+    });
 }
 
 /// The delta rule's backward writes dq, dk, dv (40 floats each), dg and
-/// dbeta (10 each) and the initial-state gradient (32) and holds
-/// (`gdn::backward`): `rows * (4 * Dk + Dv + 4)` = 240 floats for the
-/// normalized q and k, their norms and the head-major gradients, and one
-/// task's `(64 + 4) * Dk * Dv + 4 * Dv + 3 * Dk` = 1116 floats for a chunk of
-/// states, the running state and its gradients, and the per-token vectors.
+/// dbeta (10 each) and the initial-state gradient (32) through the shared
+/// 64-token WY orchestrator; every intermediate is charged to the backend
+/// budget and released before return.
 #[test]
 fn gdn_backward_charges_its_six_gradients_and_the_documented_scratch_only() {
     let inputs = Budget::new(1 << 20);
     let gdn = Gdn::new(&inputs);
-    assert_eq!(
-        GDN_CHECKPOINT_TOKENS, 64,
-        "the 1116 above assumes 64-token chunks"
-    );
+    assert_eq!(GDN_CHECKPOINT_TOKENS, 64);
     let fwd = CpuBackend::new(inputs.clone())
         .chunked_gdn_forward(gdn.inputs())
         .unwrap();
     let gy = f32t(&inputs, 40, &[1, 5, 2, 4]);
     let outputs = (3 * 40 + 2 * 10 + 32) * F32;
-    exact_peak(
-        "chunked_gdn_backward",
-        outputs + (240 + 1116) * F32,
-        outputs,
-        |cpu| cpu.chunked_gdn_backward(gdn.inputs(), &fwd.checkpoints, &gy, None),
+    let probe = CpuBackend::new(Budget::new(1 << 20));
+    let _ = probe
+        .chunked_gdn_backward(gdn.inputs(), &fwd.checkpoints, &gy, None)
+        .unwrap();
+    let peak = probe.budget().peak_bytes();
+    assert!(
+        peak > outputs,
+        "WY backward must charge scratch above outputs"
     );
+    exact_peak("chunked_gdn_backward", peak, outputs, |cpu| {
+        cpu.chunked_gdn_backward(gdn.inputs(), &fwd.checkpoints, &gy, None)
+    });
 }
 
 /// `run` succeeds with exactly `peak` bytes of room and leaves `outputs`

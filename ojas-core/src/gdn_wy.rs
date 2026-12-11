@@ -143,6 +143,61 @@ fn map_gdn_err(op: &'static str, err: OjasError) -> OjasError {
     }
 }
 
+/// Refuse non-contiguous inputs under the enclosing GDN op name before any
+/// `reshape` call can surface `Tensor::reshape`.
+fn require_contiguous(op: &'static str, name: &str, t: &Tensor) -> Result<(), OjasError> {
+    if !t.is_contiguous()? {
+        return Err(OjasError::Shape {
+            op,
+            detail: format!("{name} must be contiguous"),
+        });
+    }
+    Ok(())
+}
+
+/// GDN L2 normalization `x / sqrt(||x||_2^2 + GDN_L2NORM_EPS)`.
+///
+/// `BackendFloat::l2_normalize_forward` computes `x / max(||x||_2, eps)`.
+/// Appending a constant `sqrt(eps)` column yields
+/// `||[x, sqrt(eps)]||_2 = sqrt(||x||_2^2 + eps) >= sqrt(eps) > eps`, so the
+/// clamped op computes the exact additive-eps GDN norm while preserving
+/// overflow-safe scaling for extreme (`1e30`) rows.
+fn gdn_l2norm_forward<B: BackendCore + BackendFloat + ?Sized>(
+    backend: &B,
+    x_2d: &Tensor,
+    rows: usize,
+    dk: usize,
+) -> Result<Tensor, OjasError> {
+    let eps_sqrt = f64::from(GDN_L2NORM_EPS).sqrt() as f32;
+    let pad = backend.fill(&[rows, 1], DType::F32, eps_sqrt)?;
+    let aug = backend.concat(&[x_2d, &pad], 1)?;
+    drop(pad);
+    let y_aug = backend.l2_normalize_forward(&aug, GDN_L2NORM_EPS)?;
+    drop(aug);
+    backend.slice(&y_aug, 1, 0, dk)
+}
+
+/// Backward of `x / sqrt(||x||_2^2 + GDN_L2NORM_EPS)`.
+fn gdn_l2norm_backward<B: BackendCore + BackendFloat + ?Sized>(
+    backend: &B,
+    x_2d: &Tensor,
+    dy_2d: &Tensor,
+    rows: usize,
+    dk: usize,
+) -> Result<Tensor, OjasError> {
+    let eps_sqrt = f64::from(GDN_L2NORM_EPS).sqrt() as f32;
+    let x_pad = backend.fill(&[rows, 1], DType::F32, eps_sqrt)?;
+    let x_aug = backend.concat(&[x_2d, &x_pad], 1)?;
+    drop(x_pad);
+    let dy_pad = backend.fill(&[rows, 1], DType::F32, 0.0)?;
+    let dy_aug = backend.concat(&[dy_2d, &dy_pad], 1)?;
+    drop(dy_pad);
+    let dx_aug = backend.l2_normalize_backward(&x_aug, &dy_aug, GDN_L2NORM_EPS)?;
+    drop(x_aug);
+    drop(dy_aug);
+    backend.slice(&dx_aug, 1, 0, dk)
+}
+
 /// Shared backend-agnostic 64-token WY forward orchestration for
 /// [`BackendModule::chunked_gdn_forward`].
 pub fn chunked_gdn_forward_wy<B: BackendCore + BackendFloat + BackendModule + ?Sized>(
@@ -157,6 +212,15 @@ fn chunked_gdn_forward_wy_inner<B: BackendCore + BackendFloat + BackendModule + 
     inputs: GdnInputs<'_>,
 ) -> Result<GdnForward, OjasError> {
     let d = chunked_gdn_forward_dims(inputs)?;
+    const OP: &str = "chunked_gdn_forward";
+    require_contiguous(OP, "q", inputs.q)?;
+    require_contiguous(OP, "k", inputs.k)?;
+    require_contiguous(OP, "v", inputs.v)?;
+    require_contiguous(OP, "g", inputs.g)?;
+    require_contiguous(OP, "beta", inputs.beta)?;
+    if let Some(s0) = inputs.initial_state {
+        require_contiguous(OP, "initial_state", s0)?;
+    }
     let (b, t, h, dk, dv, nc) = (
         d.batch,
         d.seq,
@@ -176,18 +240,14 @@ fn chunked_gdn_forward_wy_inner<B: BackendCore + BackendFloat + BackendModule + 
 
     // 1. L2-normalize q (scaled by 1/sqrt(Dk)) and k, and lay out chunked tensors.
     let q_2d = inputs.q.reshape(&[rows, dk])?;
-    let qn = backend
-        .l2_normalize_forward(&q_2d, GDN_L2NORM_EPS)?
-        .reshape(&[b, t, h, dk])?;
+    let qn = gdn_l2norm_forward(backend, &q_2d, rows, dk)?.reshape(&[b, t, h, dk])?;
     let qh = backend.scale_forward(&qn, scale)?;
     drop(qn);
     let qh_c = to_chunked_4d(backend, &qh, b, t, h, nc, c, dk)?;
     drop(qh);
 
     let k_2d = inputs.k.reshape(&[rows, dk])?;
-    let kh = backend
-        .l2_normalize_forward(&k_2d, GDN_L2NORM_EPS)?
-        .reshape(&[b, t, h, dk])?;
+    let kh = gdn_l2norm_forward(backend, &k_2d, rows, dk)?.reshape(&[b, t, h, dk])?;
     let kh_c = to_chunked_4d(backend, &kh, b, t, h, nc, c, dk)?;
     drop(kh);
 
@@ -294,6 +354,20 @@ fn chunked_gdn_backward_wy_inner<B: BackendCore + BackendFloat + BackendModule +
     grad_final_state: Option<&Tensor>,
 ) -> Result<GdnGrad, OjasError> {
     let d = chunked_gdn_backward_dims(inputs, checkpoints, grad_output, grad_final_state)?;
+    const OP: &str = "chunked_gdn_backward";
+    require_contiguous(OP, "q", inputs.q)?;
+    require_contiguous(OP, "k", inputs.k)?;
+    require_contiguous(OP, "v", inputs.v)?;
+    require_contiguous(OP, "g", inputs.g)?;
+    require_contiguous(OP, "beta", inputs.beta)?;
+    if let Some(s0) = inputs.initial_state {
+        require_contiguous(OP, "initial_state", s0)?;
+    }
+    require_contiguous(OP, "checkpoints", checkpoints)?;
+    require_contiguous(OP, "grad_output", grad_output)?;
+    if let Some(ds_fin) = grad_final_state {
+        require_contiguous(OP, "grad_final_state", ds_fin)?;
+    }
     let (b, t, h, dk, dv, nc) = (
         d.batch,
         d.seq,
@@ -318,18 +392,14 @@ fn chunked_gdn_backward_wy_inner<B: BackendCore + BackendFloat + BackendModule +
 
     // 1. Re-normalize q, k and lay out chunked operands.
     let q_2d = inputs.q.reshape(&[rows, dk])?;
-    let qn = backend
-        .l2_normalize_forward(&q_2d, GDN_L2NORM_EPS)?
-        .reshape(&[b, t, h, dk])?;
+    let qn = gdn_l2norm_forward(backend, &q_2d, rows, dk)?.reshape(&[b, t, h, dk])?;
     let qh = backend.scale_forward(&qn, scale)?;
     drop(qn);
     let qh_c = to_chunked_4d(backend, &qh, b, t, h, nc, c, dk)?;
     drop(qh);
 
     let k_2d = inputs.k.reshape(&[rows, dk])?;
-    let kh = backend
-        .l2_normalize_forward(&k_2d, GDN_L2NORM_EPS)?
-        .reshape(&[b, t, h, dk])?;
+    let kh = gdn_l2norm_forward(backend, &k_2d, rows, dk)?.reshape(&[b, t, h, dk])?;
     let kh_c = to_chunked_4d(backend, &kh, b, t, h, nc, c, dk)?;
     drop(kh);
 
@@ -616,17 +686,15 @@ fn chunked_gdn_backward_wy_inner<B: BackendCore + BackendFloat + BackendModule +
     let dq_scaled = backend.scale_forward(&dq_bth, scale)?;
     drop(dq_bth);
     let dq_scaled_2d = dq_scaled.reshape(&[rows, dk])?;
-    let grad_q = backend
-        .l2_normalize_backward(&q_2d, &dq_scaled_2d, GDN_L2NORM_EPS)?
-        .reshape(&[b, t, h, dk])?;
+    let grad_q =
+        gdn_l2norm_backward(backend, &q_2d, &dq_scaled_2d, rows, dk)?.reshape(&[b, t, h, dk])?;
     drop(dq_scaled_2d);
     drop(dq_scaled);
 
     let dk_bth = from_chunked_4d(backend, dk_c, b, t, h, tp, dk)?;
     let dk_bth_2d = dk_bth.reshape(&[rows, dk])?;
-    let grad_k = backend
-        .l2_normalize_backward(&k_2d, &dk_bth_2d, GDN_L2NORM_EPS)?
-        .reshape(&[b, t, h, dk])?;
+    let grad_k =
+        gdn_l2norm_backward(backend, &k_2d, &dk_bth_2d, rows, dk)?.reshape(&[b, t, h, dk])?;
     drop(dk_bth_2d);
     drop(dk_bth);
 

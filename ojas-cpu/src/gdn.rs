@@ -108,8 +108,8 @@ pub(crate) fn wy_tril_solve(
     } else {
         1
     };
-    // Per-chunk local A matrix scratch `[CKPT, CKPT]`.
-    let _hold = room_for(op, budget, product(op, &[inflight, cc])?)?;
+    // Per-chunk local A matrix scratch `[CKPT, CKPT]` of `f64` (2 f32 slots each).
+    let _hold = room_for(op, budget, product(op, &[inflight, 2 * cc])?)?;
     let cancel = exec.pool.cancel_hook();
 
     let e_tril_parts: Vec<Option<&mut [f32]>> = match e_tril {
@@ -164,8 +164,8 @@ pub(crate) fn wy_tril_solve(
                 let bi = f64::from(b_in[i]);
                 let row = i * CKPT;
                 for j in 0..=i {
-                    let e64 = (gi - gc64[j]).exp();
                     let e = exp_exact((gi - gc64[j]) as f32);
+                    let e64 = f64::from(e);
                     mc[row + j] = (e64 * f64::from(qkc[row + j])) as f32;
                     if let Some(et_buf) = et.as_deref_mut() {
                         et_buf[row + j] = e;

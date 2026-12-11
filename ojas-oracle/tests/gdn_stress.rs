@@ -455,15 +455,30 @@ fn bits_do_not_depend_on_numerics_threads_or_concurrent_callers() {
     let serial = exact(1 << 31);
     let want = all_bits(&serial, &T4::new(&serial, &p), true);
     for threads in [2usize, 3, 7, 18] {
-        for numerics in [Numerics::Exact, Numerics::Fast] {
+        // Under `Numerics::Exact`, thread count never changes a bit on any platform.
+        let b = CpuBackend::with_threads(Budget::new(1 << 31), threads)
+            .unwrap()
+            .with_numerics(Numerics::Exact);
+        let got = all_bits(&b, &T4::new(&b, &p), true);
+        assert!(got == want, "threads {threads} Exact changed bits");
+
+        // Under `Numerics::Fast`, off-macOS baseline x86_64 below the SIMD cutoff
+        // uses the same exact GEMM bits; on macOS, Fast uses FMA / Accelerate, so
+        // bits may differ by f32 rounding from Exact.
+        #[cfg(not(target_os = "macos"))]
+        {
             let b = CpuBackend::with_threads(Budget::new(1 << 31), threads)
                 .unwrap()
-                .with_numerics(numerics);
+                .with_numerics(Numerics::Fast);
             let got = all_bits(&b, &T4::new(&b, &p), true);
-            assert!(got == want, "threads {threads} {numerics:?} changed bits");
+            assert!(got == want, "threads {threads} Fast changed bits");
         }
     }
-    let shared = Arc::new(CpuBackend::with_threads(Budget::new(1 << 32), 4).unwrap());
+    let shared = Arc::new(
+        CpuBackend::with_threads(Budget::new(1 << 32), 4)
+            .unwrap()
+            .with_numerics(Numerics::Exact),
+    );
     let p = Arc::new(p);
     let handles: Vec<_> = (0..8)
         .map(|_| {

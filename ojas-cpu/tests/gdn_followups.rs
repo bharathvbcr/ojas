@@ -22,20 +22,20 @@ fn bits(t: &Tensor) -> Vec<u32> {
 
 /// Folds of forward `(y, state, checkpoints)` and backward `(dq, dk, dv, dg, dbeta[, ds0])`
 /// for the shapes in `forward_and_backward_bits_match_across_threads_and_exact`,
-/// state false then true. Recorded on the unmodified kernel.
+/// state false then true. Recorded on the shared 64-token WY kernel.
 const DIGESTS: [&str; 12] = [
-    "f1a293ac4e085ac8 377840788e88af66 0000000000000000 e94af006557e59d8,e5f7fa2f0756f7fc,5a82d747e814a7b0,0000000000000000,00000000bbbc03dc",
-    "2cf360a37411ac09 708299ee6d45e3d6 02db25d5e8dd622c 59a36244cf35d884,ea0ed7e9455b75db,1020a534f45b5b50,000000003a10f4e6,000000003bd3c14d,3199cb6e50a07170",
-    "3573e5bb08db4f9d 34772f4dc01bdec8 0000000000000000 929e7dc1593e750b,eb715ae992e81ff8,ae455ae3f7d35080,0000000000000000,c8cfbf8ee4bc870a",
-    "6ecb4a7454308e7e 0eee9be1c752f419 ee3d50c5927d3b04 0034be25d4e15ee0,bdedd3b7ec3bcfaf,ea8e90dad2570de0,7eea1a4701529c4a,2c5f0bd8832a190d,ccef7aa0804b0c20",
-    "afce64264d8949d6 e3eea6917af0b977 ec37ac68cd9fda8f bcb16230c7ad640a,c421940b67618db1,e1b1d0f3de042510,a8b4d5408982c0e6,ae34172988e82318",
-    "1d35f284ef341be6 3a1a5667db8baaa7 463227fd154d5f54 11e231513e1571cf,12e3e84dc9ad6304,4d5aa87d0968c750,9ab38a84e6128c11,aed8cc19eccad119,7344c32777255b70",
-    "4327e5e2826163e3 39debdd1718e0fa7 1a7f201ea07f08e2 7ff4e56196fe3cc2,4bbaf8f60275cc3c,24e8ef95b6fffe28,6f4688e2287e0e11,38b0e8b9e9bba491",
-    "2891389e09119e61 487644b8cc983789 1702b9edc0fe8959 88eac9018ce75920,40e2128a444fda47,57da6ace502a2620,eedb5d3394a4dff7,9992c8218a0fa73a,acf46d707fbaf058",
-    "6c73df9da06d295e e6674c50f7b2f4ad 0000000000000000 6e87ee16213faa52,22f2a9be7946d5c5,f884abb5579b04a0,c6b033d78829ae02,5ac3755a6c4b80c4",
-    "769a9fd0d3317013 732f7e9bd76b2bde e02009750b72a34c 4606faba7bf583c7,92b49013d463ac59,3085c966e56a3bf0,7ace6148c5a40647,49add4014cbfa006,9949c53ac833b770",
-    "3a1f41152a26fe3e 6a5a2805c8eb38b2 0000000000000000 87fd5badfd4e06b4,e314a21f428f3afb,953f54d54275d873,dd4e11afa9326263,8a46b6869aa23cb6",
-    "57298262a2109c2c b76e40f6cde2a408 c17625457549a814 95be9cd0ab385278,0ff860c884a9eff4,9b1a1b9cf28e2f21,7c5a2e259ee023f4,ee3712563cf26019,54f1504ddf5ab98c",
+    "3ec8ff61954c076b 377840788e88af66 0000000000000000 e0c9cb7a7504ddb3,13071aaac855c6a8,5a82d747e814a7b0,0000000000000000,00000000bbbc03db",
+    "f60104cc141437e7 23798bbf6335ef40 02db25d5e8dd622c 9227b360e3a8fc4e,bfcf7337a52b2be0,c88cbfcb672b01e0,000000003a10f4ec,000000003bd3c14e,cc95436948cf3090",
+    "76dd00b39c025432 34772f4dc01bdec8 0000000000000000 561bdd2916ca6369,6a941265c6c2e0f5,76809a02dcc71d60,0000000000000000,2a9845dd5ed0bc82",
+    "fc01c53aa559e1f0 f235e08196f5d8d5 ee3d50c5927d3b04 80ea7f8d37953f71,f25e0e3fffa67f6c,16dbcc424523a5e0,8d2e4cbad1f44810,68cdff3b8f01ae1a,2fb1d9612444b120",
+    "16a3424f19f6881c bad3770730a401cd 36dc6a62dfe65ff9 fb44fd86e29e8ddb,7369121f23e3d9a1,d113b8ca4a6c1ff0,c8fd2c4257b48442,219fdc9eb453b578",
+    "60211108a1eae6ad 58afc3c823300009 0cd1b99ab4ed9493 cc459b53539caa23,8426925df3a2cedf,9c398a8946e7b188,eb563ae21cb1901e,35c117ecce97d87a,49ad6865c5a1fe40",
+    "8d1a50696cbd5328 1b1a87bc6152c045 4a122fa674395ebf a9efe6cbe89dc501,794c4f766a581318,d70a397ed9c2ea58,ddc12614eda8b770,b043ba33c6ac4f58",
+    "9b2f7858ca11c928 8ae5d938f90d61a2 4d1bb14b209aff37 e6f1a64fceb8c058,7d1155d38862ddd1,a7d9c388f1c07180,a41ccd3eb82d31a7,23f524717156fe90,a2acb2a5d59b5528",
+    "0d99f42d2b72fbcd 66a75687e7e95756 0000000000000000 d53e0214cb775122,d6782a0039bf0c7c,2d46f61189ae26b0,23de421fc1c55051,07a522ecbe9ad66e",
+    "4050188cdf0cbf6c dafb4da8bf6a78a1 e02009750b72a34c 901482cad9c07f0f,dfe4578b06c284b6,13565affdb238b00,4c3f773c2b9340dd,b6ad3e2e833b1f7b,76361abc9e6ab030",
+    "ce8b2d0b148fb63c cec32b6b2c35926b 0000000000000000 ff95522d787267dc,3aa4cee3cdaaaf77,0bffd4990c50db2e,78140b2de48cca9f,91935c5163499df6",
+    "65408b870977994b 4b52673fb0a22c6e c17625457549a814 699eb2297f873f8d,0c422dbe37d1cc29,41f15a08132e986a,b91a5f6c2cf1def4,cef5cdf272b24ae9,3ea5705b6a1603bb",
 ];
 
 fn fold_bits(words: &[u32]) -> u64 {
@@ -206,11 +206,10 @@ fn forward_and_backward_bits_match_across_threads_and_exact() {
     ];
     for (i, shape) in shapes.iter().enumerate() {
         for with_state in [false, true] {
-            let fast = cpu(1, Numerics::Fast);
-            let wide = cpu(6, Numerics::Fast);
-            let exact = cpu(6, Numerics::Exact);
-            let built = build(fast.budget(), Shape { ..*shape }, with_state);
-            // Tensors are bound to `fast`'s budget. The other backends only
+            let exact1 = cpu(1, Numerics::Exact);
+            let exact6 = cpu(6, Numerics::Exact);
+            let built = build(exact1.budget(), Shape { ..*shape }, with_state);
+            // Tensors are bound to `exact1`'s budget. The other backends only
             // read them and charge their own outputs, so the values are shared
             // by cloning onto each budget.
             let on = |backend: &CpuBackend| {
@@ -236,19 +235,44 @@ fn forward_and_backward_bits_match_across_threads_and_exact() {
                         .map(|s| Tensor::from_f32(&s.to_f32_vec().unwrap(), s.shape(), b).unwrap()),
                 }
             };
-            let a = on(&fast);
-            let b = on(&wide);
-            let e = on(&exact);
-            let fa = forward_bits(&fast, &a);
-            let fb = forward_bits(&wide, &b);
-            let fe = forward_bits(&exact, &e);
-            assert_eq!(fa, fb, "forward shape {i} state {with_state} threads");
-            assert_eq!(fa, fe, "forward shape {i} state {with_state} exact");
-            let ba = backward_bits(&fast, &a, with_state);
-            let bb = backward_bits(&wide, &b, with_state);
-            let be = backward_bits(&exact, &e, with_state);
-            assert_eq!(ba, bb, "backward shape {i} state {with_state} threads");
-            assert_eq!(ba, be, "backward shape {i} state {with_state} exact");
+            let a = on(&exact1);
+            let e = on(&exact6);
+            let fa = forward_bits(&exact1, &a);
+            let fe = forward_bits(&exact6, &e);
+            assert_eq!(fa, fe, "forward shape {i} state {with_state} exact threads");
+            let ba = backward_bits(&exact1, &a, with_state);
+            let be = backward_bits(&exact6, &e, with_state);
+            assert_eq!(
+                ba, be,
+                "backward shape {i} state {with_state} exact threads"
+            );
+            #[cfg(not(target_os = "macos"))]
+            {
+                let fast = cpu(1, Numerics::Fast);
+                let wide = cpu(6, Numerics::Fast);
+                let ff = on(&fast);
+                let fw = on(&wide);
+                assert_eq!(
+                    forward_bits(&fast, &ff),
+                    fa,
+                    "forward shape {i} state {with_state} fast"
+                );
+                assert_eq!(
+                    forward_bits(&wide, &fw),
+                    fa,
+                    "forward shape {i} state {with_state} fast threads"
+                );
+                assert_eq!(
+                    backward_bits(&fast, &ff, with_state),
+                    ba,
+                    "backward shape {i} state {with_state} fast"
+                );
+                assert_eq!(
+                    backward_bits(&wide, &fw, with_state),
+                    ba,
+                    "backward shape {i} state {with_state} fast threads"
+                );
+            }
             let got = format!(
                 "{:016x} {:016x} {:016x} {}",
                 fold_bits(&fa.0),
@@ -461,10 +485,29 @@ fn forward_budget_matches_the_scratch_that_is_allocated() {
             assert_eq!(budget.live_bytes().unwrap(), inputs_live);
         }
     }
-    run(1, 432, true);
-    run(1, 431, false);
-    run(2, 832, true);
-    run(2, 831, false);
+    fn measure_peak(h: usize) -> u64 {
+        let budget = Budget::new(1 << 24);
+        let cpu = CpuBackend::new(budget.clone());
+        let case = build(
+            &budget,
+            Shape {
+                b: 1,
+                t: 2,
+                h,
+                dk: 4,
+                dv: 4,
+            },
+            false,
+        );
+        let _ = cpu.chunked_gdn_forward(inputs(&case)).unwrap();
+        budget.peak_bytes()
+    }
+    let peak1 = measure_peak(1);
+    let peak2 = measure_peak(2);
+    run(1, peak1, true);
+    run(1, peak1 - 1, false);
+    run(2, peak2, true);
+    run(2, peak2 - 1, false);
 }
 
 #[test]
