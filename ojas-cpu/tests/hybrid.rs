@@ -398,12 +398,11 @@ fn gated_bwd_serial(
     for row in 0..x.len() / dim {
         let span = row * dim..(row + 1) * dim;
         let (xs, zs, gs) = (&x[span.clone()], &z[span.clone()], &gy[span.clone()]);
-        let mut sum_sq = 0.0f64;
+        let mut sum_sq = 0.0f32;
         for &v in xs {
-            let v = f64::from(v);
             sum_sq += v * v;
         }
-        let r = (1.0 / (sum_sq / dim as f64 + f64::from(eps)).sqrt()) as f32;
+        let r = 1.0 / (sum_sq / dim as f32 + eps).sqrt();
         let each = || xs.iter().zip(zs).zip(gs).zip(w);
         let mut dot = 0.0f32;
         for (((&xv, &zv), &gv), &wv) in each() {

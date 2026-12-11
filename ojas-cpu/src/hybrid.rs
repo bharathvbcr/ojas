@@ -169,20 +169,36 @@ pub(crate) fn conv1d_silu_backward(
     Ok((gx, gw))
 }
 
-/// `1 / sqrt(sum_sq / dim + eps)` of one row, accumulating `sum_sq` in `f64`
-/// (matching `gdn.rs`, `encoder_ops.rs`, and `gemma_ops.rs`) and refusing a
-/// non-finite result (the RMSNorm rule).
+/// `1 / sqrt(sum_sq / dim + eps)` of one row, refusing a non-finite one
+/// (the RMSNorm rule). Accumulates in `f32` on the normal fast path so
+/// finite rows keep bit-identical results, and falls back to `f64`
+/// accumulation when `f32` sum-of-squares overflows on large finite rows.
 fn rstd(op: &'static str, row: &[f32], eps: f32) -> Result<f32, OjasError> {
-    let mut sum_sq = 0.0f64;
+    let mut sum_sq = 0.0f32;
     for &v in row {
-        let v = f64::from(v);
         sum_sq += v * v;
     }
-    let denom = sum_sq / row.len() as f64 + f64::from(eps);
-    if !(denom.is_finite() && denom > 0.0) {
+    let denom = sum_sq / row.len() as f32 + eps;
+    if denom.is_finite() {
+        if denom <= 0.0 {
+            return Err(nonfinite(op));
+        }
+        let r = 1.0 / denom.sqrt();
+        if !r.is_finite() {
+            return Err(nonfinite(op));
+        }
+        return Ok(r);
+    }
+    let mut sum_sq64 = 0.0f64;
+    for &v in row {
+        let v = f64::from(v);
+        sum_sq64 += v * v;
+    }
+    let denom64 = sum_sq64 / row.len() as f64 + f64::from(eps);
+    if !(denom64.is_finite() && denom64 > 0.0) {
         return Err(nonfinite(op));
     }
-    let r = (1.0 / denom.sqrt()) as f32;
+    let r = (1.0 / denom64.sqrt()) as f32;
     if !r.is_finite() {
         return Err(nonfinite(op));
     }
