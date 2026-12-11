@@ -3,7 +3,9 @@
 
 use ojas_core::OjasError;
 
-use crate::geometry::{AttentionTiles, ATTENTION_MAX_HEAD_DIM, ATTENTION_PARTS};
+use crate::geometry::{
+    AttentionTiles, CoopAttentionTiles, ATTENTION_MAX_HEAD_DIM, ATTENTION_PARTS,
+};
 
 pub const fn affine_wgsl() -> &'static str {
     r#"
@@ -33,12 +35,14 @@ fn main(
 const COMMON: &str = include_str!("wgsl/common.wgsl");
 const TREE: &str = include_str!("wgsl/tree.wgsl");
 const GEMM: &str = include_str!("wgsl/gemm.wgsl");
+const GEMM_COOP: &str = include_str!("wgsl/gemm_coop.wgsl");
 const POINTWISE: &str = include_str!("wgsl/pointwise.wgsl");
 const REDUCE: &str = include_str!("wgsl/reduce.wgsl");
 const NORM: &str = include_str!("wgsl/norm.wgsl");
 const LOSS: &str = include_str!("wgsl/loss.wgsl");
 const OPTIM: &str = include_str!("wgsl/optim.wgsl");
 const ATTENTION: &str = include_str!("wgsl/attention.wgsl");
+const ATTENTION_COOP: &str = include_str!("wgsl/attention_coop.wgsl");
 const CACHED_ATTENTION: &str = include_str!("wgsl/cached_attention.wgsl");
 const LAYOUT: &str = include_str!("wgsl/layout.wgsl");
 const FAULT: &str = include_str!("wgsl/fault.wgsl");
@@ -84,6 +88,9 @@ pub const CLIP_SCALE_BASE: u32 = CLIP_NORM_BASE + CLIP_MAX_SLOTS;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum WgslModule {
     Gemm,
+    /// Cooperative-matrix 64x64 GEMM with inline BF16 unpacking (requires
+    /// `wgpu_cooperative_matrix` and 8x8x8 f32 support).
+    GemmCoop,
     Pointwise,
     Reduce,
     Norm,
@@ -95,6 +102,8 @@ pub enum WgslModule {
     Fault,
     /// Tiled flash attention for one padded head width and block plan.
     Attention(AttentionTiles),
+    /// Cooperative-matrix flash attention with inline BF16 unpacking.
+    AttentionCoop(CoopAttentionTiles),
     /// Split-key causal attention of new queries against a time-major KV
     /// cache (decode, and prefill onto a non-empty cache).
     CachedAttention,
@@ -354,12 +363,65 @@ fn attention_source(tiles: AttentionTiles) -> Result<String, OjasError> {
     Ok(body)
 }
 
+/// The cooperative-matrix attention template for `tiles`.
+fn attention_coop_source(tiles: CoopAttentionTiles) -> Result<String, OjasError> {
+    let CoopAttentionTiles {
+        padded_dim: dp,
+        fwd_rows: fq,
+        fwd_keys: fk,
+        bwd_block: bb,
+        ..
+    } = tiles;
+    let ok_dim = matches!(dp, 16 | 32 | 64 | 128 | 256) && dp <= ATTENTION_MAX_HEAD_DIM;
+    let ok_block = |b: u32| (8..=32).contains(&b) && b.is_multiple_of(8);
+    if !(ok_dim && ok_block(fq) && ok_block(fk) && ok_block(bb)) {
+        return Err(OjasError::OutOfRange {
+            op: "wgsl_module",
+            detail: format!("coop attention plan {tiles:?} is not a valid template"),
+        });
+    }
+    let sq = dp + 4;
+    let fkp = fk + 4;
+    let bbp = bb + 4;
+    let cv = dp / ATTENTION_PARTS;
+    let words: [(&str, u32); 18] = [
+        ("{{DP}}", dp),
+        ("{{SQ}}", sq),
+        ("{{CV}}", cv),
+        ("{{FQ}}", fq),
+        ("{{FK}}", fk),
+        ("{{FKP}}", fkp),
+        ("{{FWG}}", (fq / 8) * 32),
+        ("{{BB}}", bb),
+        ("{{BBP}}", bbp),
+        ("{{BWG}}", (bb / 8) * 32),
+        ("{{FQ_SQ}}", fq * sq),
+        ("{{FK_SQ}}", fk * sq),
+        ("{{FQ_FKP}}", fq * fkp),
+        ("{{FQ_8}}", fq * 8),
+        ("{{BB_SQ}}", bb * sq),
+        ("{{BB_BBP}}", bb * bbp),
+        ("{{BB2}}", 2 * bb),
+        ("{{BB_8}}", bb * 8),
+    ];
+    let mut body = ATTENTION_COOP.to_string();
+    for (name, value) in words {
+        body = body.replace(name, &value.to_string());
+    }
+    Ok(body)
+}
+
 /// Full source for `module`. The attention template is checked against the
 /// head-dimension cap and its own tile rule; it is never truncated to fit.
 pub fn wgsl_module(module: WgslModule) -> Result<String, OjasError> {
-    let mut src = String::from(COMMON);
+    let mut src = String::new();
+    if matches!(module, WgslModule::GemmCoop | WgslModule::AttentionCoop(_)) {
+        src.push_str("enable wgpu_cooperative_matrix;\n\n");
+    }
+    src.push_str(COMMON);
     match module {
         WgslModule::Gemm => src.push_str(GEMM),
+        WgslModule::GemmCoop => src.push_str(GEMM_COOP),
         WgslModule::Pointwise => src.push_str(POINTWISE),
         WgslModule::Reduce => {
             src.push_str(TREE);
@@ -380,6 +442,7 @@ pub fn wgsl_module(module: WgslModule) -> Result<String, OjasError> {
         WgslModule::Layout => src.push_str(LAYOUT),
         WgslModule::Fault => src.push_str(FAULT),
         WgslModule::Attention(tiles) => src.push_str(&attention_source(tiles)?),
+        WgslModule::AttentionCoop(tiles) => src.push_str(&attention_coop_source(tiles)?),
         WgslModule::CachedAttention => src.push_str(CACHED_ATTENTION),
         WgslModule::Clip(k) => {
             src.push_str(TREE);
@@ -405,8 +468,10 @@ mod tests {
     #[test]
     fn every_module_carries_the_header_and_no_placeholder() {
         let tiles = attention_tiles(64, 32 * 1024).unwrap();
+        let coop_tiles = crate::geometry::coop_attention_tiles(64, 32 * 1024).unwrap();
         for module in [
             WgslModule::Gemm,
+            WgslModule::GemmCoop,
             WgslModule::Pointwise,
             WgslModule::Reduce,
             WgslModule::Norm,
@@ -415,6 +480,7 @@ mod tests {
             WgslModule::Layout,
             WgslModule::Fault,
             WgslModule::Attention(tiles),
+            WgslModule::AttentionCoop(coop_tiles),
             WgslModule::CachedAttention,
             WgslModule::Clip(1),
             WgslModule::Clip(CLIP_MAX_SLOTS),

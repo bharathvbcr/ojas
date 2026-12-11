@@ -423,6 +423,42 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
         "gemm_tn_big",
         GridKind::Exact("gemm_grid axes are the real tile counts"),
     ),
+    // gemm_coop.wgsl: 64x64 cooperative-matrix output tiles.
+    (
+        "gemm_coop_nt",
+        GridKind::Exact("coop_gemm_grid axes are the real 64x64 tile counts"),
+    ),
+    (
+        "gemm_coop_nn",
+        GridKind::Exact("coop_gemm_grid axes are the real 64x64 tile counts"),
+    ),
+    (
+        "gemm_coop_tn",
+        GridKind::Exact("coop_gemm_grid axes are the real 64x64 tile counts"),
+    ),
+    // attention_coop.wgsl: cooperative-matrix causal attention.
+    (
+        "attn_coop_fwd",
+        GridKind::Exact(
+            "grid (ceil(time / rows), bh), each axis checked; query qi >= time writes nothing",
+        ),
+    ),
+    (
+        "attn_coop_bwd_dr",
+        GridKind::Folded("lanes(bht), guarded by row >= bht"),
+    ),
+    (
+        "attn_coop_bwd_dq",
+        GridKind::Exact(
+            "grid (ceil(time / rows), bh), each axis checked; query rows past time are masked",
+        ),
+    ),
+    (
+        "attn_coop_bwd_dkv",
+        GridKind::Exact(
+            "grid (ceil(time / rows), bh / rep), each axis checked; key rows past time are masked",
+        ),
+    ),
     // fault.wgsl.
     ("fault_hold", GridKind::Single("one workgroup, (1, 1, 1)")),
 ];
@@ -459,6 +495,26 @@ pub fn gemm_grid(m: usize, n: usize, max_per_dim: u32) -> Result<(u32, u32), Oja
         });
     }
     Ok((gx as u32, gy as u32))
+}
+
+/// Edge of the square output tile one cooperative-matrix GEMM workgroup owns.
+pub const COOP_GEMM_TILE: u32 = 64;
+
+/// Workgroup storage bytes of `gemm_coop.wgsl`: `tile_a` (`64 * 36`) plus
+/// `tile_b` (`32 * 68`) of `f32`.
+pub const COOP_GEMM_SHARED_BYTES: u32 = (64 * 36 + 32 * 68) * 4;
+
+/// `(x, y)` workgroups for an `m x n` output in [`COOP_GEMM_TILE`] tiles, or
+/// `None` if the grid would exceed `max_per_dim` (in which case the caller
+/// falls back to the portable 128x128 GEMM or refuses via [`gemm_grid`]).
+pub fn coop_gemm_grid(m: usize, n: usize, max_per_dim: u32) -> Option<(u32, u32)> {
+    let tile = COOP_GEMM_TILE as usize;
+    let gx = n.div_ceil(tile);
+    let gy = m.div_ceil(tile);
+    if gx == 0 || gy == 0 || gx > max_per_dim as usize || gy > max_per_dim as usize {
+        return None;
+    }
+    Some((gx as u32, gy as u32))
 }
 
 /// Largest head dimension the WGSL attention template accepts.
@@ -591,6 +647,63 @@ pub fn attention_tiles(head_dim: u32, max_shared_bytes: u32) -> Result<Attention
         bwd_block,
         shared_bytes: AttentionTiles::fwd_bytes(dp, fwd_rows, fwd_keys)
             .max(AttentionTiles::bwd_bytes(dp, bwd_block)),
+    })
+}
+
+/// Shared-memory plan for the cooperative-matrix attention kernels
+/// (`attention_coop.wgsl`). Every tile edge is a multiple of 8 so 8x8
+/// cooperative matrices cover the tile without partial matrix edges.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct CoopAttentionTiles {
+    pub padded_dim: u32,
+    pub fwd_rows: u32,
+    pub fwd_keys: u32,
+    pub bwd_block: u32,
+    pub shared_bytes: u32,
+}
+
+impl CoopAttentionTiles {
+    /// Workgroup storage bytes of `attn_fwd` in `attention_coop.wgsl`.
+    pub fn fwd_bytes(padded_dim: u32, rows: u32, keys: u32) -> u32 {
+        let sq = padded_dim + 4;
+        let fkp = keys + 4;
+        // f_q + f_kv + f_p + f_tmp(rows*8) + f_alpha/f_l/f_m(3*rows) + f_nf(1)
+        ((rows + keys) * sq + rows * fkp + rows * 8 + rows * 3 + 1) * 4
+    }
+
+    /// Workgroup storage bytes of `attn_bwd_dkv` (the larger backward kernel)
+    /// in `attention_coop.wgsl`.
+    pub fn bwd_bytes(padded_dim: u32, block: u32) -> u32 {
+        let sq = padded_dim + 4;
+        let bbp = block + 4;
+        // b_a + b_b + b_c + b_p + b_s + b_st(2*block) + b_tmp(block*8) + b_nf(1)
+        (3 * block * sq + 2 * block * bbp + 2 * block + block * 8 + 1) * 4
+    }
+}
+
+/// Pick the largest 8-aligned cooperative-matrix attention tiles that fit
+/// `max_shared_bytes`, or `None` when the device's workgroup storage cannot
+/// hold the minimum 8x8 cooperative tiles (caller falls back to portable
+/// [`attention_tiles`]).
+pub fn coop_attention_tiles(head_dim: u32, max_shared_bytes: u32) -> Option<CoopAttentionTiles> {
+    if head_dim == 0 || head_dim > ATTENTION_MAX_HEAD_DIM {
+        return None;
+    }
+    let dp = attention_padded_dim(head_dim);
+    const FWD: [(u32, u32); 5] = [(32, 32), (32, 16), (16, 16), (16, 8), (8, 8)];
+    let (fwd_rows, fwd_keys) = FWD
+        .into_iter()
+        .find(|&(r, k)| CoopAttentionTiles::fwd_bytes(dp, r, k) <= max_shared_bytes)?;
+    let bwd_block = [24u32, 16, 8]
+        .into_iter()
+        .find(|&b| CoopAttentionTiles::bwd_bytes(dp, b) <= max_shared_bytes)?;
+    Some(CoopAttentionTiles {
+        padded_dim: dp,
+        fwd_rows,
+        fwd_keys,
+        bwd_block,
+        shared_bytes: CoopAttentionTiles::fwd_bytes(dp, fwd_rows, fwd_keys)
+            .max(CoopAttentionTiles::bwd_bytes(dp, bwd_block)),
     })
 }
 
@@ -768,6 +881,7 @@ mod tests {
         let tiles = attention_tiles(64, 32 * 1024).unwrap();
         [
             WgslModule::Gemm,
+            WgslModule::GemmCoop,
             WgslModule::Pointwise,
             WgslModule::Reduce,
             WgslModule::Norm,
@@ -776,6 +890,7 @@ mod tests {
             WgslModule::Layout,
             WgslModule::Fault,
             WgslModule::Attention(tiles),
+            WgslModule::AttentionCoop(coop_attention_tiles(64, 32 * 1024).unwrap()),
             WgslModule::CachedAttention,
             WgslModule::Clip(1),
             WgslModule::Hybrid,

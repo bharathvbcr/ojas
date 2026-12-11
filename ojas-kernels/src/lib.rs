@@ -12,9 +12,11 @@ mod rng;
 mod source;
 
 pub use geometry::{
-    attention_tiles, cached_attention_splits, cover_1d, fold_grid, gemm_grid, gemm_tile, grid_1d,
-    AttentionTiles, Grid, Limits, ATTENTION_MAX_HEAD_DIM, ATTENTION_PARTS, CACHED_ATTENTION_LANES,
-    CACHED_ATTENTION_MAX_SPLIT, CACHED_ATTENTION_TARGET_GROUPS, GEMM_BIG_TILE, GEMM_TILE,
+    attention_tiles, cached_attention_splits, coop_attention_tiles, coop_gemm_grid, cover_1d,
+    fold_grid, gemm_grid, gemm_tile, grid_1d, AttentionTiles, CoopAttentionTiles, Grid, Limits,
+    ATTENTION_MAX_HEAD_DIM, ATTENTION_PARTS, CACHED_ATTENTION_LANES, CACHED_ATTENTION_MAX_SPLIT,
+    CACHED_ATTENTION_TARGET_GROUPS, COOP_GEMM_SHARED_BYTES, COOP_GEMM_TILE, GEMM_BIG_TILE,
+    GEMM_TILE,
 };
 pub use harness::{linear_close, max_abs, splitmix_f32};
 pub use rng::SplitMix64;

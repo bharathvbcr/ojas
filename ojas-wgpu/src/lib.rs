@@ -11,7 +11,7 @@
 //! Every path here opens its device through [`WgpuContext`], so the adapter
 //! policy and the error capture are one implementation.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 mod backend;
 mod context;
@@ -19,9 +19,10 @@ mod memory;
 
 pub use backend::{WgpuBackend, WGPU_TOPK_MAX_K};
 pub use context::{
-    drop_stats, CacheStats, DropStats, WgpuBuffer, WgpuContext, ALLOW_CPU_ADAPTER_ENV,
-    BIND_CACHE_CAP, DROP_WAIT, FLUSH_AT, MAX_ELEMENTS, MAX_PARKED_DROPS, PARAM_SLOTS,
-    POOL_CAP_BYTES, READ_STAGING_BYTES, SCRATCH_FLUSH_AT, STAGING_CACHE_BYTES,
+    drop_stats, select_cooperative_matrix, CacheStats, CooperativeMatrixSupport, DropStats,
+    WgpuBuffer, WgpuContext, ALLOW_CPU_ADAPTER_ENV, BIND_CACHE_CAP, DROP_WAIT, FLUSH_AT,
+    MAX_ELEMENTS, MAX_PARKED_DROPS, PARAM_SLOTS, POOL_CAP_BYTES, READ_STAGING_BYTES,
+    SCRATCH_FLUSH_AT, STAGING_CACHE_BYTES,
 };
 pub use memory::WgpuMemory;
 

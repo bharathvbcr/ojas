@@ -128,8 +128,13 @@ fn bench_linear_and_attention() {
         });
     }
 
-    for &t in &[128usize, 512, 2048] {
-        let (b, h, d) = (4usize, 8usize, 64usize);
+    for &(b, h, t, d) in &[
+        (4usize, 8usize, 128usize, 64usize),
+        (4, 8, 512, 64),
+        (4, 8, 2048, 64),
+        (2, 8, 1024, 128),
+        (1, 8, 2048, 256),
+    ] {
         let shape = [b, h, t, d];
         let (q, k, v, gy) = (
             host(10, &shape),
@@ -228,5 +233,10 @@ fn bench_linear_and_attention() {
             ),
         });
     }
-    print(&rows, g.context().adapter_name());
+    let coop = g
+        .context()
+        .cooperative_matrix()
+        .map(|c| format!("coop {}x{}x{}", c.m_size, c.n_size, c.k_size))
+        .unwrap_or_else(|| "portable".to_string());
+    print(&rows, &format!("{} ({coop})", g.context().adapter_name()));
 }

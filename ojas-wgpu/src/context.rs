@@ -526,6 +526,59 @@ struct StagingCache {
     bytes: u64,
 }
 
+/// Active cooperative-matrix capability probed on the adapter.
+///
+/// Only populated when the `cooperative-matrix` Cargo feature is enabled and
+/// the adapter advertises [`wgpu::Features::EXPERIMENTAL_COOPERATIVE_MATRIX`]
+/// together with an 8x8x8 f32 configuration.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CooperativeMatrixSupport {
+    pub m_size: u32,
+    pub n_size: u32,
+    pub k_size: u32,
+    /// True when the adapter also reports an 8x8x8 f16-input / f32-accumulator
+    /// configuration (for example Apple M5 Pro).
+    pub has_f16_f32: bool,
+}
+
+/// Select the cooperative-matrix configuration `ojas-wgpu` can dispatch from
+/// an adapter's advertised features and cooperative-matrix properties.
+///
+/// Returns `None` when `EXPERIMENTAL_COOPERATIVE_MATRIX` is absent or when no
+/// 8x8x8 f32 configuration is reported, so callers fall back to the portable
+/// GEMM and attention kernels.
+pub fn select_cooperative_matrix(
+    features: wgpu::Features,
+    props: &[wgpu::CooperativeMatrixProperties],
+) -> Option<CooperativeMatrixSupport> {
+    if !features.contains(wgpu::Features::EXPERIMENTAL_COOPERATIVE_MATRIX) {
+        return None;
+    }
+    let has_f32 = props.iter().any(|p| {
+        p.m_size == 8
+            && p.n_size == 8
+            && p.k_size == 8
+            && p.ab_type == wgpu::CooperativeScalarType::F32
+            && p.cr_type == wgpu::CooperativeScalarType::F32
+    });
+    if !has_f32 {
+        return None;
+    }
+    let has_f16_f32 = props.iter().any(|p| {
+        p.m_size == 8
+            && p.n_size == 8
+            && p.k_size == 8
+            && p.ab_type == wgpu::CooperativeScalarType::F16
+            && p.cr_type == wgpu::CooperativeScalarType::F32
+    });
+    Some(CooperativeMatrixSupport {
+        m_size: 8,
+        n_size: 8,
+        k_size: 8,
+        has_f16_f32,
+    })
+}
+
 pub(crate) struct Inner {
     device: wgpu::Device,
     /// `Some` for the context's whole life: only [`Inner`]'s `Drop` takes it,
@@ -534,6 +587,7 @@ pub(crate) struct Inner {
     /// [`DROP_WAIT`] unless a test changed it, in milliseconds.
     drop_wait_ms: AtomicU64,
     limits: wgpu::Limits,
+    coop_matrix: Option<CooperativeMatrixSupport>,
     device_type: wgpu::DeviceType,
     adapter_name: String,
     hal: String,
@@ -1097,11 +1151,37 @@ impl WgpuContext {
         if let Some(cap) = cap {
             limits = cap_limits(&limits, cap);
         }
+        #[cfg(feature = "cooperative-matrix")]
+        let coop_matrix =
+            select_cooperative_matrix(adapter.features(), &adapter.cooperative_matrix_properties());
+        #[cfg(not(feature = "cooperative-matrix"))]
+        let coop_matrix: Option<CooperativeMatrixSupport> = None;
+        let required_features = if coop_matrix.is_some() {
+            wgpu::Features::EXPERIMENTAL_COOPERATIVE_MATRIX
+        } else {
+            wgpu::Features::empty()
+        };
+        #[cfg(feature = "cooperative-matrix")]
+        let experimental_features = if coop_matrix.is_some() {
+            // SAFETY: ExperimentalFeatures::enabled() only opts into wgpu's
+            // experimental cooperative-matrix API surface after verifying that
+            // the adapter advertises EXPERIMENTAL_COOPERATIVE_MATRIX and a
+            // matching 8x8x8 f32 configuration; it performs no raw pointer or
+            // memory-unsafety operations.
+            #[allow(unsafe_code)]
+            unsafe {
+                wgpu::ExperimentalFeatures::enabled()
+            }
+        } else {
+            wgpu::ExperimentalFeatures::disabled()
+        };
+        #[cfg(not(feature = "cooperative-matrix"))]
+        let experimental_features = wgpu::ExperimentalFeatures::disabled();
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("ojas-wgpu"),
-            required_features: wgpu::Features::empty(),
+            required_features,
             required_limits: limits.clone(),
-            experimental_features: wgpu::ExperimentalFeatures::disabled(),
+            experimental_features,
             memory_hints: wgpu::MemoryHints::Performance,
             trace: wgpu::Trace::Off,
         }))
@@ -1139,6 +1219,7 @@ impl WgpuContext {
                 queue: Some(queue),
                 drop_wait_ms: AtomicU64::new(DROP_WAIT.as_millis() as u64),
                 limits,
+                coop_matrix,
                 device_type: info.device_type,
                 adapter_name,
                 hal,
@@ -1192,6 +1273,13 @@ impl WgpuContext {
 
     pub fn queue(&self) -> &wgpu::Queue {
         self.inner.queue()
+    }
+
+    /// Active cooperative-matrix capability on this device, or `None` when
+    /// the `cooperative-matrix` feature is off or the adapter lacks a matching
+    /// 8x8x8 f32 configuration.
+    pub fn cooperative_matrix(&self) -> Option<CooperativeMatrixSupport> {
+        self.inner.coop_matrix
     }
 
     /// How long dropping the last handle on this context (the backend and
