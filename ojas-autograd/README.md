@@ -10,6 +10,8 @@ It supports reverse-mode differentiation across CPU and GPU backends (`MetalBack
 
 ```mermaid
 flowchart TD
+    accTitle: Autograd tape forward recording and reverse adjoint sweep
+    accDescr: Shows forward graph recording from leaf variables through linear and RMSNorm operations to a root loss, followed by a reverse sweep from a unit loss seed accumulating weight and input gradients.
     subgraph TapeForward["Forward Tape Construction (Graph Recording)"]
         X["Var x (Leaf)"] --> Op1["Tape::linear(x, W)"]
         W["Var W (Leaf)"] --> Op1
@@ -36,6 +38,8 @@ The autograd tape automatically adjusts its execution strategy depending on the 
 
 ```mermaid
 flowchart TD
+    accTitle: Multi-backend tape execution and device residency paths
+    accDescr: Branches between host-resident execution on CpuBackend and device-resident execution on MetalBackend or WgpuBackend where inputs upload once, reshapes are zero-copy views, and only the final loss is read back.
     BackendCheck{"Session Backend"}
 
     BackendCheck -->|CpuBackend| CPUFlow["Host Execution\n- Tensors remain in host memory\n- Cross-entropy seed scaled on host"]
@@ -85,6 +89,8 @@ $$\frac{\partial f}{\partial x_i} \approx \frac{f(\mathbf{x} + h \mathbf{e}_i) -
 
 ```mermaid
 flowchart LR
+    accTitle: Numerical central-difference gradcheck verification pipeline
+    accDescr: Compares analytic f32 backward gradients against f64 central finite differences inside gradients_match using caller-supplied tolerances, either verifying the gradient or failing fast with a coordinate diagnostic.
     subgraph Analytical["Analytic Kernel Gradient"]
         Grad["f32 Backward Pass Result"]
     end

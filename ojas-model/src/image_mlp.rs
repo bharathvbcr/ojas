@@ -340,31 +340,34 @@ impl<B: Backend> ImageMlpProvider<B> {
         let hidden = tape.linear(x, w1)?;
         let act = tape.silu(hidden)?;
         let target = Tensor::from_u32(&[label], &[1], &budget)?;
-        let (value, grads) = if scale > 0.0 {
-            let loss = tape.linear_cross_entropy(act, w2, target, None, self.chunk)?;
-            let value = scalar(&self.backend, tape.value(loss)?)?;
-            tape.backward_seeded(loss, scale)?;
-            let mut grads = Vec::with_capacity(2);
-            for (v, name) in [(w1, "W1"), (w2, "W2")] {
-                grads.push(tape.take_grad(v).ok_or_else(|| OjasError::OutOfRange {
-                    op: "ImageMlpProvider",
-                    detail: format!("{name} has no gradient after the backward"),
-                })?);
-            }
-            (value, grads)
-        } else {
-            let loss = tape.linear_cross_entropy_value(act, w2, &target, None, self.chunk)?;
-            let value = scalar(&self.backend, &loss)?;
-            let grads = self
-                .leaves
-                .iter()
-                .map(|leaf| {
-                    let zeros = Tensor::zeros(leaf.shape(), DType::F32, &budget)?;
-                    self.backend.upload(&zeros)
-                })
-                .collect::<Result<Vec<_>, _>>()?;
-            (value, grads)
-        };
+        let (value, grads) =
+            if scale > 0.0 {
+                let loss = tape.linear_cross_entropy(act, w2, target, None, self.chunk)?;
+                let value = scalar(&self.backend, tape.value(loss)?)?;
+                tape.backward_seeded(loss, scale)?;
+                let mut grads = Vec::with_capacity(2);
+                for (v, name) in [(w1, "W1"), (w2, "W2")] {
+                    grads.push(tape.take_grad(v)?.present().ok_or_else(|| {
+                        OjasError::OutOfRange {
+                            op: "ImageMlpProvider",
+                            detail: format!("{name} has no gradient after the backward"),
+                        }
+                    })?);
+                }
+                (value, grads)
+            } else {
+                let loss = tape.linear_cross_entropy_value(act, w2, &target, None, self.chunk)?;
+                let value = scalar(&self.backend, &loss)?;
+                let grads = self
+                    .leaves
+                    .iter()
+                    .map(|leaf| {
+                        let zeros = Tensor::zeros(leaf.shape(), DType::F32, &budget)?;
+                        self.backend.upload(&zeros)
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                (value, grads)
+            };
         self.backend.sync()?;
         drop(tape);
         Ok((f64::from(value), grads))

@@ -1,0 +1,312 @@
+//! General scaled dot-product attention (`attention_forward`,
+//! `attention_forward_saving`, `attention_backward`).
+
+use ojas_core::backend_contract::attention_scale;
+use ojas_core::shapes::{
+    attention_backward_dims, attention_forward_dims, attention_forward_saving_dims, AttentionDims,
+};
+use ojas_core::{AttentionGrad, AttentionOpts, OjasError, Tensor};
+use ojas_kernels::{WgslModule, ATTENTION_MAX_HEAD_DIM};
+
+use super::{bind, k, product, u, Kernel, Op, WgpuBackend, ATTN_B, ATTN_F, ATTN_FS};
+use crate::context::{Slot::R, Slot::W};
+
+const GEN_ATTN_FWD: Kernel = k(
+    WgslModule::GeneralAttention,
+    "gen_attn_fwd",
+    &[R(2), R(3), R(4), R(6), R(8), W(9), W(10)],
+);
+const GEN_ATTN_BWD_DELTA: Kernel = k(
+    WgslModule::GeneralAttention,
+    "gen_attn_bwd_delta",
+    &[R(2), R(3), R(4), R(8), W(9)],
+);
+const GEN_ATTN_BWD_DQ: Kernel = k(
+    WgslModule::GeneralAttention,
+    "gen_attn_bwd_dq",
+    &[R(2), R(3), R(4), R(5), R(6), R(7), W(9)],
+);
+const GEN_ATTN_BWD_DV: Kernel = k(
+    WgslModule::GeneralAttention,
+    "gen_attn_bwd_dv",
+    &[R(2), R(3), R(5), R(6), R(7), W(9)],
+);
+const GEN_ATTN_BWD_DK: Kernel = k(
+    WgslModule::GeneralAttention,
+    "gen_attn_bwd_dk",
+    &[R(2), R(3), R(4), R(5), R(6), R(7), W(9)],
+);
+const GEN_ATTN_BWD_DBIAS: Kernel = k(
+    WgslModule::GeneralAttention,
+    "gen_attn_bwd_dbias",
+    &[R(2), R(3), R(4), R(5), R(6), R(7), W(9)],
+);
+
+fn attn_words(
+    op: Op,
+    d: &AttentionDims,
+    scale: f32,
+    has_key_lens: bool,
+    write_lse: bool,
+) -> Result<[u32; 13], OjasError> {
+    if d.head_dim > ATTENTION_MAX_HEAD_DIM as usize {
+        return Err(OjasError::UnsupportedHeadDim {
+            head_dim: d.head_dim.min(u32::MAX as usize) as u32,
+            limit: ATTENTION_MAX_HEAD_DIM,
+        });
+    }
+    let mut flags = 0u32;
+    if d.causal {
+        flags |= 1;
+    }
+    if d.bias.is_some() {
+        flags |= 2;
+    }
+    if has_key_lens {
+        flags |= 4;
+    }
+    let wr = if let Some(w) = d.window {
+        flags |= 8;
+        u(op, w)?
+    } else if let Some(r) = d.radius {
+        flags |= 16;
+        u(op, r)?
+    } else {
+        0
+    };
+    if write_lse {
+        flags |= 32;
+    }
+    let (bb, bh, bq) = match d.bias {
+        Some(b) => (u(op, b.batch)?, u(op, b.heads)?, u(op, b.queries)?),
+        None => (1, 1, 1),
+    };
+    let bht = product(op, &[d.batch, d.heads, d.q_len])?;
+    Ok([
+        u(op, d.batch)?,
+        u(op, d.heads)?,
+        u(op, d.kv_heads)?,
+        u(op, d.q_len)?,
+        u(op, d.kv_len)?,
+        u(op, d.head_dim)?,
+        scale.to_bits(),
+        flags,
+        wr,
+        bb,
+        bh,
+        bq,
+        u(op, bht)?,
+    ])
+}
+
+impl WgpuBackend {
+    #[allow(clippy::too_many_arguments)]
+    fn general_attention_fwd(
+        &self,
+        op: Op,
+        d: AttentionDims,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        opts: AttentionOpts<'_>,
+        save_lse: bool,
+    ) -> Result<(Tensor, Option<Tensor>), OjasError> {
+        let qv = self.placed(op, q)?;
+        let kv = self.placed(op, k)?;
+        let vv = self.placed(op, v)?;
+        let bias_v = opts.bias.map(|b| self.placed(op, b)).transpose()?;
+        let kl_v = opts.key_lens.map(|l| self.placed(op, l)).transpose()?;
+        let dim_u32 = u(op, d.head_dim)?;
+        let scale = attention_scale(dim_u32, opts.scale)?;
+        let words = attn_words(op, &d, scale, kl_v.is_some(), save_lse)?;
+        let bht = product(op, &[d.batch, d.heads, d.q_len])?;
+        let grid = self.groups(bht)?;
+        let (out, out_b) = self.out(op, qv.shape())?;
+        let saved = if save_lse {
+            Some(self.out(op, &[d.batch, d.heads, d.q_len])?)
+        } else {
+            None
+        };
+        let mut job = self.job(op);
+        let qb = self.operand(op, &mut job, &qv)?;
+        let kb = self.operand(op, &mut job, &kv)?;
+        let vb = self.operand(op, &mut job, &vv)?;
+        let dummy_r = job.scratch(4)?;
+        let bb = match &bias_v {
+            Some(bv) => Some(bind(op, &mut job, bv)?),
+            None => None,
+        };
+        let klb = match &kl_v {
+            Some(lv) => Some(bind(op, &mut job, lv)?),
+            None => None,
+        };
+        let b_ref: &dyn crate::context::Binding = match &bb {
+            Some(b) => b,
+            None => &dummy_r,
+        };
+        let kl_ref: &dyn crate::context::Binding = match &klb {
+            Some(l) => l,
+            None => &dummy_r,
+        };
+        let dummy_lse = if saved.is_none() {
+            Some(job.scratch(4)?)
+        } else {
+            None
+        };
+        let lse_ref: &dyn crate::context::Binding = match (&saved, &dummy_lse) {
+            (Some((_, lb)), _) => lb,
+            (None, Some(dl)) => dl,
+            _ => unreachable!(),
+        };
+        job.dispatch(
+            &GEN_ATTN_FWD,
+            &words,
+            &[&qb, &kb, &vb, b_ref, kl_ref, &out_b, lse_ref],
+            grid,
+        )?;
+        job.commit()?;
+        Ok((out, saved.map(|(t, _)| t)))
+    }
+
+    pub(super) fn attention_forward_impl(
+        &self,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        opts: AttentionOpts<'_>,
+    ) -> Result<Tensor, OjasError> {
+        let d = attention_forward_dims(q, k, v, &opts)?;
+        let (out, _) = self.general_attention_fwd(ATTN_F, d, q, k, v, opts, false)?;
+        Ok(out)
+    }
+
+    pub(super) fn attention_forward_saving_impl(
+        &self,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        opts: AttentionOpts<'_>,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        let d = attention_forward_saving_dims(q, k, v, &opts)?;
+        let (out, lse) = self.general_attention_fwd(ATTN_FS, d, q, k, v, opts, true)?;
+        Ok((out, lse.expect("saved lse")))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn attention_backward_impl(
+        &self,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        output: &Tensor,
+        lse: &Tensor,
+        grad_output: &Tensor,
+        opts: AttentionOpts<'_>,
+        bias_grad: bool,
+    ) -> Result<AttentionGrad, OjasError> {
+        let op = ATTN_B;
+        let d = attention_backward_dims(q, k, v, output, lse, grad_output, &opts, bias_grad)?;
+        let qv = self.placed(op, q)?;
+        let kv = self.placed(op, k)?;
+        let vv = self.placed(op, v)?;
+        let ov = self.placed(op, output)?;
+        let lsev = self.placed(op, lse)?;
+        let dov = self.placed(op, grad_output)?;
+        let bias_v = opts.bias.map(|b| self.placed(op, b)).transpose()?;
+        let kl_v = opts.key_lens.map(|l| self.placed(op, l)).transpose()?;
+        let dim_u32 = u(op, d.head_dim)?;
+        let scale = attention_scale(dim_u32, opts.scale)?;
+        let words = attn_words(op, &d, scale, kl_v.is_some(), false)?;
+
+        let bht = product(op, &[d.batch, d.heads, d.q_len])?;
+        let bhkvt = product(op, &[d.batch, d.kv_heads, d.kv_len])?;
+        let stats_elems = bht
+            .checked_mul(2)
+            .and_then(|x| x.checked_add(d.batch))
+            .ok_or_else(|| super::overflow(op, "attention stats overflow"))?;
+        self.fits(op, stats_elems)?;
+
+        let q_grid = self.groups(bht)?;
+        let kv_grid = self.groups(bhkvt)?;
+        let (gq, gqb) = self.out(op, qv.shape())?;
+        let (gk, gkb) = self.out(op, kv.shape())?;
+        let (gv, gvb) = self.out(op, vv.shape())?;
+        let gbias = if bias_grad {
+            let bv = bias_v.as_ref().expect("bias_grad requires bias");
+            Some(self.out(op, bv.shape())?)
+        } else {
+            None
+        };
+
+        let mut job = self.job(op);
+        let qb = self.operand(op, &mut job, &qv)?;
+        let kb = self.operand(op, &mut job, &kv)?;
+        let vb = self.operand(op, &mut job, &vv)?;
+        let ob = bind(op, &mut job, &ov)?;
+        let lseb = bind(op, &mut job, &lsev)?;
+        let dob = self.operand(op, &mut job, &dov)?;
+        let dummy_r = job.scratch(4)?;
+        let bb = match &bias_v {
+            Some(bv) => Some(bind(op, &mut job, bv)?),
+            None => None,
+        };
+        let klb = match &kl_v {
+            Some(lv) => Some(bind(op, &mut job, lv)?),
+            None => None,
+        };
+        let b_ref: &dyn crate::context::Binding = match &bb {
+            Some(b) => b,
+            None => &dummy_r,
+        };
+        let kl_ref: &dyn crate::context::Binding = match &klb {
+            Some(l) => l,
+            None => &dummy_r,
+        };
+
+        let stats = job.scratch((stats_elems as u64) * 4)?;
+        job.dispatch(
+            &GEN_ATTN_BWD_DELTA,
+            &words,
+            &[&ob, &dob, &lseb, kl_ref, &stats],
+            q_grid,
+        )?;
+        job.dispatch(
+            &GEN_ATTN_BWD_DQ,
+            &words,
+            &[&qb, &kb, &vb, &dob, b_ref, &stats, &gqb],
+            q_grid,
+        )?;
+        job.dispatch(
+            &GEN_ATTN_BWD_DV,
+            &words,
+            &[&qb, &kb, &dob, b_ref, &stats, &gvb],
+            kv_grid,
+        )?;
+        job.dispatch(
+            &GEN_ATTN_BWD_DK,
+            &words,
+            &[&qb, &kb, &vb, &dob, b_ref, &stats, &gkb],
+            kv_grid,
+        )?;
+        let bias_out = if let Some((gb_t, gb_b)) = gbias {
+            let b_elems = bias_v.as_ref().expect("bias").elems;
+            let b_grid = self.groups(b_elems)?;
+            job.dispatch(
+                &GEN_ATTN_BWD_DBIAS,
+                &words,
+                &[&qb, &kb, &vb, &dob, b_ref, &stats, &gb_b],
+                b_grid,
+            )?;
+            Some(gb_t)
+        } else {
+            None
+        };
+        job.commit()?;
+        Ok(AttentionGrad {
+            q: gq,
+            k: gk,
+            v: gv,
+            bias: bias_out,
+        })
+    }
+}

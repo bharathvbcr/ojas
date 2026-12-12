@@ -3,7 +3,10 @@
 //! It is a real [`StepProvider`], not a stub: a forward, an analytic backward that
 //! `tests/trainer_loop.rs` checks against central differences, AdamW through
 //! [`super::adamw::adamw_update`], and a checkpoint that resumes bit for bit. What it does not
-//! do is resemble Qwen3.5 beyond the parts the contract touches:
+//! do is resemble Qwen3.5 beyond the parts the contract touches. Its loop checkpoint
+//! (`save_state_with`) records the step, seed, epoch and consumed digest it was cut at, and
+//! `load_state_with` refuses any other context, as the Qwen3.5 Tape provider does, so a toy run
+//! meets the same resume check a real one does:
 //!
 //! ```text
 //! h0[p]   = E[tok[p]]                                  embed_tokens.weight [V, H]
@@ -23,8 +26,8 @@ use std::path::{Path, PathBuf};
 
 use super::adamw::{Moments, adamw_check};
 use super::step::{
-    AdamWConfig, BankMode, HiddenGrad, ParamSpec, SequenceJob, StepError, StepProvider,
-    StorageDtype, check_per_entry, refuse_lr_scale,
+    AdamWConfig, BankMode, CheckpointContext, HiddenGrad, ParamSpec, SequenceJob, StepError,
+    StepProvider, StorageDtype, check_per_entry, refuse_lr_scale,
 };
 
 /// The toy model.
@@ -287,6 +290,135 @@ impl ToyProvider {
     }
 }
 
+/// The file [`ToyProvider`] checkpoints to.
+const STATE_FILE: &str = "toy-state.f32";
+/// The tag before the context [`StepProvider::save_state_with`] appends to [`STATE_FILE`].
+const CONTEXT_TAG: &[u8; 8] = b"toyctx01";
+
+/// The state file's parts: the step, every trainable entry's value and moments, and the bytes
+/// after them (empty, or a context record).
+struct ParsedState<'a> {
+    step: u64,
+    values: Vec<Vec<f32>>,
+    moments: Vec<Moments>,
+    rest: &'a [u8],
+}
+
+/// The context a checkpoint was written under, as [`STATE_FILE`] records it (the step is the
+/// state's own).
+struct ContextRecord<'a> {
+    seed: u64,
+    epoch: u64,
+    consumed_digest: &'a [u8],
+}
+
+impl<'a> ContextRecord<'a> {
+    /// The record `context_record` wrote, or `None` for anything else (absent, short, long).
+    fn decode(bytes: &'a [u8]) -> Option<Self> {
+        let body = bytes.strip_prefix(CONTEXT_TAG.as_slice())?;
+        let word = |at: usize| -> Option<u64> {
+            Some(u64::from_le_bytes(body.get(at..at + 8)?.try_into().ok()?))
+        };
+        let (seed, epoch, len) = (word(0)?, word(8)?, word(16)?);
+        let digest = body.get(24..)?;
+        (u64::try_from(digest.len()).ok()? == len).then_some(Self {
+            seed,
+            epoch,
+            consumed_digest: digest,
+        })
+    }
+}
+
+fn context_record(context: &CheckpointContext) -> Vec<u8> {
+    let digest = context.consumed_digest.as_bytes();
+    let mut out = Vec::with_capacity(CONTEXT_TAG.len() + 24 + digest.len());
+    out.extend_from_slice(CONTEXT_TAG);
+    out.extend_from_slice(&context.seed.to_le_bytes());
+    out.extend_from_slice(&context.epoch.to_le_bytes());
+    out.extend_from_slice(&(digest.len() as u64).to_le_bytes());
+    out.extend_from_slice(digest);
+    out
+}
+
+fn write_new(path: &Path, bytes: &[u8]) -> Result<(), StepError> {
+    let io = |e: std::io::Error| StepError::Io(format!("{}: {e}", path.display()));
+    let mut f = fs::File::options()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(io)?;
+    f.write_all(bytes).map_err(io)?;
+    f.sync_all().map_err(io)
+}
+
+impl ToyProvider {
+    /// The step, then every trainable entry's element count, value and both moments.
+    fn state_bytes(&self) -> Result<Vec<u8>, StepError> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&self.step.to_le_bytes());
+        for ((v, m), s) in self
+            .values
+            .iter()
+            .zip(&self.moments)
+            .zip(self.trainable_specs())
+        {
+            bytes.extend_from_slice(&(s.numel()? as u64).to_le_bytes());
+            for x in v.iter().chain(&m.m).chain(&m.v) {
+                bytes.extend_from_slice(&x.to_le_bytes());
+            }
+        }
+        Ok(bytes)
+    }
+
+    /// [`Self::state_bytes`] read back against this model's entries; what follows them is
+    /// returned unread.
+    fn parse_state<'a>(&self, path: &Path, bytes: &'a [u8]) -> Result<ParsedState<'a>, StepError> {
+        let bad =
+            || StepError::Contract(format!("{} does not describe this model", path.display()));
+        let mut at = 0usize;
+        let take8 = |at: &mut usize| -> Result<u64, StepError> {
+            let s = bytes.get(*at..*at + 8).ok_or_else(bad)?;
+            *at += 8;
+            Ok(u64::from_le_bytes(s.try_into().map_err(|_| bad())?))
+        };
+        let step = take8(&mut at)?;
+        let mut values = Vec::new();
+        let mut moments = Vec::new();
+        for s in self.trainable_specs() {
+            let n = s.numel()?;
+            if take8(&mut at)? != n as u64 {
+                return Err(bad());
+            }
+            let read = |at: &mut usize| -> Result<Vec<f32>, StepError> {
+                let s = bytes.get(*at..*at + 4 * n).ok_or_else(bad)?;
+                *at += 4 * n;
+                Ok(s.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|c| f32::from_le_bytes(*c))
+                    .collect())
+            };
+            values.push(read(&mut at)?);
+            moments.push(Moments {
+                m: read(&mut at)?,
+                v: read(&mut at)?,
+            });
+        }
+        Ok(ParsedState {
+            step,
+            values,
+            moments,
+            rest: &bytes[at..],
+        })
+    }
+
+    fn install(&mut self, parsed: ParsedState<'_>) {
+        self.values = parsed.values;
+        self.moments = parsed.moments;
+        self.step = parsed.step;
+    }
+}
+
 impl StepProvider for ToyProvider {
     fn parameters(&self) -> &[ParamSpec] {
         &self.specs
@@ -486,73 +618,83 @@ impl StepProvider for ToyProvider {
     }
 
     fn save_state(&mut self, dir: &Path) -> Result<Vec<PathBuf>, StepError> {
-        let path = dir.join("toy-state.f32");
-        let mut bytes = Vec::new();
-        bytes.extend_from_slice(&self.step.to_le_bytes());
-        for ((v, m), s) in self
-            .values
-            .iter()
-            .zip(&self.moments)
-            .zip(self.trainable_specs())
-        {
-            bytes.extend_from_slice(&(s.numel()? as u64).to_le_bytes());
-            for x in v.iter().chain(&m.m).chain(&m.v) {
-                bytes.extend_from_slice(&x.to_le_bytes());
-            }
-        }
-        let mut f = fs::File::options()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .map_err(|e| StepError::Io(format!("{}: {e}", path.display())))?;
-        f.write_all(&bytes)
-            .map_err(|e| StepError::Io(format!("{}: {e}", path.display())))?;
-        f.sync_all()
-            .map_err(|e| StepError::Io(format!("{}: {e}", path.display())))?;
+        let path = dir.join(STATE_FILE);
+        write_new(&path, &self.state_bytes()?)?;
         Ok(vec![path])
     }
 
     fn load_state(&mut self, dir: &Path) -> Result<(), StepError> {
-        let path = dir.join("toy-state.f32");
+        let path = dir.join(STATE_FILE);
         let bytes =
             fs::read(&path).map_err(|e| StepError::Io(format!("{}: {e}", path.display())))?;
-        let bad =
-            || StepError::Contract(format!("{} does not describe this model", path.display()));
-        let mut at = 0usize;
-        let take8 = |at: &mut usize| -> Result<u64, StepError> {
-            let s = bytes.get(*at..*at + 8).ok_or_else(bad)?;
-            *at += 8;
-            Ok(u64::from_le_bytes(s.try_into().map_err(|_| bad())?))
+        let parsed = self.parse_state(&path, &bytes)?;
+        if !parsed.rest.is_empty() {
+            return Err(StepError::Contract(format!(
+                "{} carries a data-order record; a checkpoint the loop wrote is resumed with \
+                 load_state_with",
+                path.display()
+            )));
+        }
+        self.install(parsed);
+        Ok(())
+    }
+
+    /// [`StepProvider::save_state`]'s file with the loop's context appended: the step, seed,
+    /// epoch and consumed digest the checkpoint was cut at, as the Tape provider records them.
+    fn save_state_with(
+        &mut self,
+        dir: &Path,
+        context: &CheckpointContext,
+    ) -> Result<Vec<PathBuf>, StepError> {
+        if self.step != context.optimizer_step {
+            return Err(StepError::Contract(format!(
+                "the provider is at step {} but the checkpoint context says {}",
+                self.step, context.optimizer_step
+            )));
+        }
+        let path = dir.join(STATE_FILE);
+        let mut bytes = self.state_bytes()?;
+        bytes.extend_from_slice(&context_record(context));
+        write_new(&path, &bytes)?;
+        Ok(vec![path])
+    }
+
+    /// Resume only under the context the checkpoint was written in, checked as the Tape
+    /// provider checks it: the step, then the seed and epoch (the data order), then the
+    /// consumed digest. A loop that hands a resumed checkpoint any other context is refused
+    /// here, so a toy run exercises the same refusal a real one does.
+    fn load_state_with(
+        &mut self,
+        dir: &Path,
+        context: &CheckpointContext,
+    ) -> Result<(), StepError> {
+        let path = dir.join(STATE_FILE);
+        let bytes =
+            fs::read(&path).map_err(|e| StepError::Io(format!("{}: {e}", path.display())))?;
+        let parsed = self.parse_state(&path, &bytes)?;
+        let Some(saved) = ContextRecord::decode(parsed.rest) else {
+            return Err(StepError::Contract(format!(
+                "{} holds no data-order record (written by save_state, not save_state_with)",
+                path.display()
+            )));
         };
-        let step = take8(&mut at)?;
-        let mut values = Vec::new();
-        let mut moments = Vec::new();
-        for s in self.trainable_specs() {
-            let n = s.numel()?;
-            if take8(&mut at)? != n as u64 {
-                return Err(bad());
-            }
-            let read = |at: &mut usize| -> Result<Vec<f32>, StepError> {
-                let s = bytes.get(*at..*at + 4 * n).ok_or_else(bad)?;
-                *at += 4 * n;
-                Ok(s.as_chunks::<4>()
-                    .0
-                    .iter()
-                    .map(|c| f32::from_le_bytes(*c))
-                    .collect())
-            };
-            values.push(read(&mut at)?);
-            moments.push(Moments {
-                m: read(&mut at)?,
-                v: read(&mut at)?,
-            });
+        if parsed.step != context.optimizer_step {
+            return Err(StepError::Contract(format!(
+                "the toy checkpoint is at step {} but the loop resumes at step {}",
+                parsed.step, context.optimizer_step
+            )));
         }
-        if at != bytes.len() {
-            return Err(bad());
+        if (saved.seed, saved.epoch) != (context.seed, context.epoch) {
+            return Err(StepError::Contract(
+                "the toy checkpoint's data-order state is not the loop's seed and epoch".into(),
+            ));
         }
-        self.values = values;
-        self.moments = moments;
-        self.step = step;
+        if saved.consumed_digest != context.consumed_digest.as_bytes() {
+            return Err(StepError::Contract(
+                "the toy checkpoint's consumed-data digest is not the loop's".into(),
+            ));
+        }
+        self.install(parsed);
         Ok(())
     }
 }

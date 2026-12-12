@@ -10,7 +10,6 @@ mod common;
 use common::{token_bin, TempDir};
 use ojas_core::{Budget, Numerics};
 use ojas_cpu::{CosineSchedule, CpuBackend, LrSchedule};
-use ojas_data::TokenBin;
 use ojas_model::{init_params, ModelSpec, TrainConfig, Trainer};
 use ojas_test_support::PeakAlloc;
 
@@ -49,7 +48,7 @@ fn resume_peaks_below_one_extra_embedding() {
     // The largest tensors (the embedding and its two AdamW moments).
     let embedding = spec.vocab * spec.n_embd * 4;
     let backend = exact();
-    let bin = TokenBin::open_headerless(&tmp.path).unwrap();
+    let bin = tmp.reopen();
     let cfg = config();
     let base = ALLOC.live();
     ALLOC.reset_peak();

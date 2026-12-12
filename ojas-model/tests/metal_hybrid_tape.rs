@@ -96,9 +96,8 @@ fn run<Bk: Backend>(be: Bk, up: impl Fn(&Tensor) -> Tensor, checkpoint: bool) ->
     } else {
         layer(&mut t, &v).unwrap()
     };
-    let r = t.leaf(up(&f(11, &[B, T, H, DV], -1.0, 1.0))).unwrap();
-    let loss = t.mul(y, r).unwrap();
-    t.backward(loss).unwrap();
+    let r = up(&f(11, &[B, T, H, DV], -1.0, 1.0));
+    t.backward_with_grad(y, r).unwrap();
     let host = |x: &Tensor| {
         x.to_host(&Budget::new(1 << 30))
             .unwrap()
@@ -106,7 +105,10 @@ fn run<Bk: Backend>(be: Bk, up: impl Fn(&Tensor) -> Tensor, checkpoint: bool) ->
             .unwrap()
     };
     let mut out = vec![host(t.value(y).unwrap())];
-    out.extend(v.iter().map(|&v| host(t.grad(v).unwrap())));
+    out.extend(
+        v.iter()
+            .map(|&v| host(t.grad(v).unwrap().present().unwrap())),
+    );
     out
 }
 

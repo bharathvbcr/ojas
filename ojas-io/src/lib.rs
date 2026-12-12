@@ -26,6 +26,26 @@
 //!
 //! [`sha256`] is the workspace's one SHA-256 (streaming, one-shot, and
 //! [`sha256::file_sha256_hex`], a digest of a file read in bounded chunks).
+//!
+//! # Example
+//!
+//! ```
+//! use ojas_io::{encode_safetensors, SafeTensors, StDtype, TensorOut};
+//!
+//! let mut raw = Vec::with_capacity(8);
+//! for v in [1.5f32, -2.25] {
+//!     raw.extend_from_slice(&v.to_le_bytes());
+//! }
+//! let encoded = encode_safetensors(
+//!     &[TensorOut { name: "w", dtype: StDtype::F32, shape: &[2], data: &raw }],
+//!     &[],
+//! )?;
+//! let st = SafeTensors::parse(&encoded)?;
+//! let (shape, values) = st.read_f32("w")?;
+//! assert_eq!(shape, vec![2]);
+//! assert_eq!(values, vec![1.5, -2.25]);
+//! # Ok::<(), ojas_io::IoError>(())
+//! ```
 
 #![forbid(unsafe_code)]
 
@@ -67,11 +87,11 @@ pub use slab::{OwnedSlab, SlabEntry, SlabSink, TensorSink, MAX_SLAB_ALIGN};
 #[doc(hidden)]
 pub use ojas_core::CheckpointV1;
 
-/// Commonly used safetensors, checkpoint, and JSON IO types.
+/// Curated user-facing checkpoint, safetensors, and JSON IO types for `ojas-io`.
 pub mod prelude {
     pub use crate::{
         encode_safetensors, parse_json, read_checkpoint, write_checkpoint, write_safetensors,
-        CheckpointView, IoError, JsonLimits, JsonValue, OwnedSlab, SafeTensors, SafeTensorsWriter,
-        StDtype, TensorInfo, TensorOut, TensorSource, TensorSpec,
+        CheckpointView, Dtype, IoError, JsonLimits, JsonObj, JsonValue, OwnedSlab, SafeTensors,
+        SafeTensorsWriter, StDtype, TensorInfo, TensorOut, TensorSource, TensorSpec,
     };
 }

@@ -58,7 +58,7 @@ if [ -f .git ]; then
   echo "about this worktree:" >&2
   echo >&2
   echo "  ojas-metal/Cargo.toml  ->  tessl = { path = \"../../tessl\" }" >&2
-  echo "  tessl/Cargo.toml       ->  ojas-core, ojas-io at \"../ojas/ojas-core\"" >&2
+  echo "  tessl/Cargo.toml       ->  ojas-core, ojas-io (path ../ojas/... in older tessl; versioned, patched to this workspace, in tessl main)" >&2
   echo >&2
   echo "Under .claude/worktrees/<lane>/ the first path resolves to nothing, and" >&2
   echo "cargo reports a missing tessl manifest on every toolchain — which says" >&2

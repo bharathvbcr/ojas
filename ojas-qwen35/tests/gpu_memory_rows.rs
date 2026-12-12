@@ -121,7 +121,7 @@ use ojas_model::qwen35::{
     MixerLora, MixerParams, Qwen35Lora, Qwen35Params, Qwen35Spec, LORA_KINDS,
 };
 
-use ojas_autograd::{Tape, Var};
+use ojas_autograd::{Grad, Tape, Var};
 use ojas_core::{BackendCore, BackendModule, Budget, DType, Tensor};
 use ojas_io::sha256::open_sha256_hex;
 use ojas_io::SafeTensors;
@@ -729,9 +729,14 @@ impl LoraTrainer {
             self.backward_ms = ms(backward_start.elapsed());
             // With the dW skip a base parameter holding a gradient is a
             // fault; the full-dW variant gives the linears one on purpose.
-            if let Some(i) = vars
+            let held_by = vars
                 .iter()
-                .position(|v| tape.grad(*v).is_some())
+                .map(|v| tape.grad(*v).map(|g| matches!(g, Grad::Present(_))))
+                .collect::<Result<Vec<bool>, _>>()
+                .map_err(at("base gradient"))?;
+            if let Some(i) = held_by
+                .iter()
+                .position(|held| *held)
                 .filter(|_| !self.variant.full_dw)
             {
                 return Err(StepFault {
@@ -744,7 +749,7 @@ impl LoraTrainer {
             // silent fall back to the skipped backward would be the plain
             // `tape-lora` row under another name.
             if self.variant.full_dw {
-                let held = vars.iter().filter(|v| tape.grad(**v).is_some()).count();
+                let held = held_by.iter().filter(|held| **held).count();
                 let want = match &self.base {
                     Base::Dense(base) => linear_leaf_count(base),
                     Base::Packed(_) => {
@@ -772,10 +777,13 @@ impl LoraTrainer {
                 .iter()
                 .flat_map(|site| std::iter::once(&site.a).chain(&site.b))
                 .map(|v| {
-                    tape.take_grad(*v).ok_or_else(|| StepFault {
-                        phase: "adapter gradient",
-                        error: "an adapter leaf has no gradient".to_string(),
-                    })
+                    tape.take_grad(*v)
+                        .map_err(at("adapter gradient"))?
+                        .present()
+                        .ok_or_else(|| StepFault {
+                            phase: "adapter gradient",
+                            error: "an adapter leaf has no gradient".to_string(),
+                        })
                 })
                 .collect::<Result<_, _>>()?;
         }
@@ -1140,6 +1148,7 @@ fn provider_base_identity(path: &std::path::Path) -> BaseIdentity {
     BaseIdentity {
         file_name: path.file_name().unwrap().to_string_lossy().into_owned(),
         sha256,
+        shards: Vec::new(),
         quantizer: None,
     }
 }
@@ -1271,6 +1280,7 @@ fn tape_provider(snap: &Snapshot, ids: &[u32], mut r: Row, clip: bool) -> Row {
         prefix: cfg.tower_prefix.clone(),
         base_id: provider_base_identity(&weights),
         base_path: weights,
+        base_file: None,
         linears: DType::Bf16,
         table: DType::Bf16,
         widest: n,

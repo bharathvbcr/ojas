@@ -138,6 +138,7 @@ fn base_identity() -> BaseIdentity {
     BaseIdentity {
         file_name: BASE_FILE.to_string(),
         sha256: sha,
+        shards: Vec::new(),
         quantizer: None,
     }
 }
@@ -147,6 +148,7 @@ fn open_config() -> OpenConfig {
         spec: spec(),
         prefix: PREFIX.to_string(),
         base_path: dir().join(BASE_FILE),
+        base_file: None,
         base_id: base_identity(),
         linears: DType::F32,
         table: DType::F32,

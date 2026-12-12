@@ -117,11 +117,80 @@ pub fn log1p_exact(x: f32) -> f32 {
     (2.0 * sum) as f32
 }
 
+/// `ln x` for a positive finite `f32`, rounded once to `f32` with no libm
+/// call, so the bits are the same on every platform. Non-positive or
+/// non-finite `x` returns `f32::NAN`.
+#[inline]
+pub fn ln_exact(x: f32) -> f32 {
+    if !(x.is_finite() && x > 0.0) {
+        return f32::NAN;
+    }
+    ln_wide(f64::from(x)) as f32
+}
+
+/// `x^p` for finite `f32` operands, computed in `f64` with no libm call so
+/// the bits are the same on every platform.
+///
+/// Handles special cases deterministically:
+/// - `p == 0.0`: `1.0` (for finite `x`)
+/// - `p == 1.0`: `x`
+/// - `p == 2.0`: `(x as f64 * x as f64) as f32`
+/// - `x == 0.0`: `0.0` if `p > 0.0`, `+inf` if `p < 0.0`
+/// - `x < 0.0`: exact integer exponents are supported (`|x|^p` with sign
+///   for odd integers); non-integer exponents return `f32::NAN`.
+/// - `x > 0.0`: `exp_in_range_f64(p * ln_wide(x))` clamped to `+inf` / `0.0`
+///   outside `[EXACT_LO, EXACT_HI]`.
+#[inline]
+pub fn pow_exact(x: f32, p: f32) -> f32 {
+    if !x.is_finite() || !p.is_finite() {
+        return f32::NAN;
+    }
+    if p == 0.0 {
+        return 1.0;
+    }
+    if p == 1.0 {
+        return x;
+    }
+    if p == 2.0 {
+        let xd = f64::from(x);
+        return (xd * xd) as f32;
+    }
+    if x == 0.0 {
+        return if p > 0.0 { 0.0 } else { f32::INFINITY };
+    }
+    let neg = x < 0.0;
+    let abs_x = if neg { -f64::from(x) } else { f64::from(x) };
+    let sign = if neg {
+        let pd = f64::from(p);
+        let trunc = pd.trunc();
+        if pd != trunc {
+            return f32::NAN;
+        }
+        // Check parity of integer exponent; all |p| >= 2^24 in f32 are even.
+        if pd.abs() < 16_777_216.0 && (trunc as i64).rem_euclid(2) == 1 {
+            -1.0f64
+        } else {
+            1.0f64
+        }
+    } else {
+        1.0f64
+    };
+    let y = f64::from(p) * ln_wide(abs_x);
+    let mag = if y > f64::from(EXACT_HI) {
+        f64::INFINITY
+    } else if y < f64::from(EXACT_LO) {
+        0.0
+    } else {
+        exp_in_range_f64(y)
+    };
+    (sign * mag) as f32
+}
+
 /// `ln x` for a positive normal `f64` (every positive finite `f32` is one):
 /// `x = m · 2^e` with `m` in `[√½, √2)`, then
 /// `ln m = 2·atanh(z)`, `z = (m - 1)/(m + 1)`, `|z| <= 0.1716`, by its odd
 /// series. Twelve terms leave out `z^25/25 < 2^-63` relative.
-fn ln_wide(x: f64) -> f64 {
+pub(crate) fn ln_wide(x: f64) -> f64 {
     let bits = x.to_bits();
     let mut e = ((bits >> 52) & 0x7ff) as i64 - 1023;
     let mut m = f64::from_bits((bits & 0x000f_ffff_ffff_ffff) | (1023u64 << 52));

@@ -8,6 +8,19 @@
 //! constants and helpers live under [`backend_contract`].
 //!
 //! [`Backend`]: backend::Backend
+//!
+//! # Example
+//!
+//! ```
+//! use ojas_core::{Budget, Tensor};
+//!
+//! let budget = Budget::new(1 << 20);
+//! let t = Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0], &[2, 2], &budget)?;
+//! assert_eq!(t.shape(), &[2, 2]);
+//! assert_eq!(t.to_f32_vec()?, vec![1.0, 2.0, 3.0, 4.0]);
+//! assert!(budget.live_bytes()? >= 16);
+//! # Ok::<(), ojas_core::OjasError>(())
+//! ```
 
 #![forbid(unsafe_code)]
 
@@ -42,12 +55,13 @@ mod tensor;
 /// Backend-contract constants and helper functions used by backend implementations.
 pub mod backend_contract {
     pub use crate::backend::{
-        attention_scale, broadcast_scalar, check_adamw, clip_scale, next_step, pow_u64,
-        rank_logits, refuse_bf16_operands, refuse_bf16_table, refuse_unsupported_metal_gdn,
-        refuse_unsupported_metal_general_head_dim, refuse_unsupported_metal_head_dim, require_ns5,
-        sdpa_scale, ADAMW_BETA1, ADAMW_BETA2, ADAMW_EPS, CLIP_GRAD_NORM_EPS, GDN_CHECKPOINT_TOKENS,
-        GDN_L2NORM_EPS, METAL_GDN_KEY_DIM, METAL_GDN_VALUE_BLOCK, METAL_MAX_GENERAL_HEAD_DIM,
-        METAL_MAX_HEAD_DIM, MUON_NS5_A, MUON_NS5_B, MUON_NS5_C, MUON_NS_EPS, RMS_NORM_EPS,
+        adamw_step_batch_via_scale_grad, attention_scale, broadcast_scalar, check_adamw,
+        clip_scale, next_step, pow_u64, rank_logits, refuse_bf16_operands, refuse_bf16_table,
+        refuse_unsupported_metal_gdn, refuse_unsupported_metal_general_head_dim,
+        refuse_unsupported_metal_head_dim, require_ns5, sdpa_scale, ADAMW_BETA1, ADAMW_BETA2,
+        ADAMW_EPS, CLIP_GRAD_NORM_EPS, GDN_CHECKPOINT_TOKENS, GDN_L2NORM_EPS, METAL_GDN_KEY_DIM,
+        METAL_GDN_VALUE_BLOCK, METAL_MAX_GENERAL_HEAD_DIM, METAL_MAX_HEAD_DIM, MUON_NS5_A,
+        MUON_NS5_B, MUON_NS5_C, MUON_NS_EPS, RMS_NORM_EPS,
     };
     pub use crate::limits::CPU_THREAD_CEILING;
     pub use crate::shapes::{cached_attention_partial_elems, window_start};
@@ -68,11 +82,11 @@ pub use autocast::{
 #[doc(hidden)]
 pub use autocast::{AutocastClass, SAM_AUTOCAST_POLICY};
 pub use backend::{
-    AdamWConfig, AdamWScalars, AffineGrad, AttentionGrad, AttentionOpts, Backend, BackendCore,
-    BackendFloat, BackendId, BackendInt, BackendModule, BackendOptim, CeChunk, CeGrads,
-    GatedRmsGrad, GdnDecayGrad, GdnForward, GdnGrad, GdnInputs, GemmProvider, LinearCe,
-    MuonNs5Config, Ns5Precision, Numerics, OptimizerKind, PerHeadGateGrad, ValueResidualGrad,
-    BACKEND_METHODS,
+    AdamWBatchEntry, AdamWConfig, AdamWScalars, AffineGrad, AttentionGrad, AttentionOpts, Backend,
+    BackendCapabilities, BackendCore, BackendFloat, BackendId, BackendInt, BackendModule,
+    BackendOptim, CeChunk, CeGrads, GatedRmsGrad, GdnDecayGrad, GdnForward, GdnGrad, GdnInputs,
+    GemmProvider, LinearCe, MuonNs5Config, Ns5Precision, Numerics, OptimizerKind, PerHeadGateGrad,
+    ValueResidualGrad, BACKEND_METHODS, BACKEND_OP_METHODS,
 };
 pub use batch_norm::{BatchNormOut, RunningStats};
 pub use budget::{Budget, BudgetTrimHandler, Reservation, Scratch};
@@ -83,18 +97,20 @@ pub use checkpoint::{
 pub use dtype::DType;
 pub use erf_exact::{erf_exact, erf_f64, gelu_erf_backward_exact, gelu_erf_exact};
 pub use error::OjasError;
-pub use exp_exact::{exp_exact, log1p_exact, log_sum_exp_exact};
+pub use exp_exact::{exp_exact, ln_exact, log1p_exact, log_sum_exp_exact, pow_exact};
 pub use gelu_tanh::{gelu_tanh_backward_exact, gelu_tanh_exact};
 pub use hal::{
     AllocError, FenceError, HostLease, HostLeaseMut, MappedBuffer, Provenance, Timeline,
 };
 pub use lend::{
-    lend, lend_at, lend_by_download, lend_host_in_place, HostFold, HostSlice, LendRoute, Lent,
+    lend, lend_at, lend_by_download, lend_host_in_place, scan_f32_grads_by_lend, GradScanSummary,
+    HostFold, HostSlice, LendRoute, Lent,
 };
 pub use limits::{checked_product, shape_product, GIBIBYTE, KIBIBYTE, MEBIBYTE};
 pub use quant::{
     dequantize_affine_bf16, dequantize_affine_bf16_tensors, quantize_affine, AffineBits,
     AffineGeometry, AffineQuantized, AffineSpec, PlacedAffine, AFFINE_GROUP_SIZE,
+    AFFINE_ORACLE_MLX_VERSION, AFFINE_QUANTISER_ID,
 };
 pub use rope::{mrope_tables, mrope_text_tables, MropeSection};
 pub use schedule::{
@@ -115,5 +131,6 @@ pub use spatial::{
 };
 pub use tanh_exact::{tanh_backward_exact, tanh_exact};
 pub use tensor::{
-    f32_all_finite, DeviceBuffer, HostElement, Tensor, LE_READ_CHUNK_BYTES, READBACK_CHUNK_BYTES,
+    f32_all_finite, mix_seed_stream, splitmix64_counter, stream_key, DeviceBuffer, HostElement,
+    Tensor, LE_READ_CHUNK_BYTES, READBACK_CHUNK_BYTES,
 };

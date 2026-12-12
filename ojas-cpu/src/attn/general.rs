@@ -32,7 +32,8 @@ use ojas_core::shapes::AttentionDims;
 use ojas_core::{exp_exact, AttentionBias, Budget, OjasError};
 
 use super::{
-    dot_up, fill_parts, mix_values, pack_keys, row, saxpy_up, score_range, softmax_range, TASK_WORK,
+    add_into_exact, bwd_chunk_cuts, dot_up, fill_parts, mix_values, pack_keys, row, saxpy_up,
+    score_range, softmax_range, TASK_WORK,
 };
 use crate::pool::{scoped, Exec};
 use crate::validate::{nonfinite, product, room_for, shape};
@@ -473,81 +474,184 @@ pub(crate) fn attention_backward(
         ));
     }
     check_extras(op, &g, &extras, true)?;
-    // One KV group is an independent reduction: its `rep` query heads are
-    // contiguous and accumulate into the same grad_k / grad_v in increasing
-    // query-head order, so a group is never split.
-    let groups = g.batch * g.kv_heads;
-    let inflight = in_flight(exec, g.work(), groups);
-    let _hold = room_for(op, budget, backward_scratch(op, &g, inflight)?)?;
-    let cancel = exec.pool.cancel_hook();
+    let work = g.work();
+    let heads = g.batch * g.heads;
     let rep = g.rep();
     let (q_stride, kv_stride) = (g.q_plane_len(), g.kv_plane_len());
-    let q_lens = vec![q_stride * rep; groups];
-    let kv_lens = vec![kv_stride; groups];
-    let parts: Vec<Grads<'_>> = scoped::cut(gq, &q_lens)?
-        .into_iter()
-        .zip(scoped::cut(gk, &kv_lens)?)
-        .zip(scoped::cut(gv, &kv_lens)?)
-        .map(|((q, k), v)| [q, k, v])
+    let cuts = bwd_chunk_cuts(g.q_len, heads, work, g.causal);
+    let chunks = cuts.len() - 1;
+    let split = work >= 2 * TASK_WORK && (rep > 1 || chunks > 1);
+    let cancel = exec.pool.cancel_hook();
+    if !split {
+        let groups = g.batch * g.kv_heads;
+        let inflight = in_flight(exec, work, groups);
+        let _hold = room_for(op, budget, backward_scratch(op, &g, inflight)?)?;
+        let q_lens = vec![q_stride * rep; groups];
+        let kv_lens = vec![kv_stride; groups];
+        let parts: Vec<Grads<'_>> = scoped::cut(gq, &q_lens)?
+            .into_iter()
+            .zip(scoped::cut(gk, &kv_lens)?)
+            .zip(scoped::cut(gv, &kv_lens)?)
+            .map(|((q, k), v)| [q, k, v])
+            .collect();
+        fill_parts(exec, work, parts, |group, part| {
+            cancel()?;
+            let [mut gq_rest, gk, gv] = part;
+            let (b, kv_head) = (group / g.kv_heads, group % g.kv_heads);
+            let kv_span = group * kv_stride..(group + 1) * kv_stride;
+            for r in 0..rep {
+                let (gq_r, rest) = gq_rest.split_at_mut(q_stride);
+                gq_rest = rest;
+                let h = kv_head * rep + r;
+                let plane = b * g.heads + h;
+                let span = plane * q_stride..(plane + 1) * q_stride;
+                let heads_in = [
+                    &q[span.clone()],
+                    &k[kv_span.clone()],
+                    &v[kv_span.clone()],
+                    &out[span.clone()],
+                    &lse[plane * g.q_len..(plane + 1) * g.q_len],
+                    &grad_y[span],
+                ];
+                backward_rows(
+                    op,
+                    heads_in,
+                    extras,
+                    (b, h),
+                    0..g.q_len,
+                    0,
+                    &g,
+                    cancel.as_ref(),
+                    [gq_r, &mut gk[..], &mut gv[..]],
+                )?;
+            }
+            Ok(())
+        })?;
+        return Ok(());
+    }
+    // Split across query heads and fixed query-row chunks. Each task writes
+    // its disjoint `grad_q` slice directly and accumulates its own `dK`/`dV`
+    // partials over the keys its chunk can see; after the pool returns,
+    // partials are reduced in fixed ascending `(query_head_in_group, chunk)`
+    // order.
+    let tasks = heads * chunks;
+    let key_spans: Vec<(usize, usize)> = (0..chunks)
+        .map(|c| {
+            let mut lo = g.kv_len;
+            let mut hi = 0usize;
+            for i in cuts[c]..cuts[c + 1] {
+                let r = g.keys(g.kv_len, i);
+                if !r.is_empty() {
+                    lo = lo.min(r.start);
+                    hi = hi.max(r.end);
+                }
+            }
+            if lo < hi {
+                (lo, hi)
+            } else {
+                (0, 0)
+            }
+        })
         .collect();
-    fill_parts(exec, g.work(), parts, |group, part| {
+    let partial_rows = key_spans
+        .iter()
+        .try_fold(0usize, |acc, &(lo, end)| acc.checked_add(end - lo))
+        .ok_or_else(|| scratch_overflow(op))?;
+    let partial_elems = heads
+        .checked_mul(partial_rows)
+        .and_then(|n| n.checked_mul(2))
+        .and_then(|n| n.checked_mul(g.dim))
+        .ok_or_else(|| scratch_overflow(op))?;
+    let inflight = in_flight(exec, work, tasks);
+    let row_scratch = backward_scratch(op, &g, inflight)?;
+    let total_scratch = partial_elems
+        .checked_add(row_scratch)
+        .ok_or_else(|| scratch_overflow(op))?;
+    let _hold = room_for(op, budget, total_scratch)?;
+    let dq_lens: Vec<usize> = (0..tasks)
+        .map(|task| {
+            let c = task % chunks;
+            (cuts[c + 1] - cuts[c]) * g.dim
+        })
+        .collect();
+    let partials = fill_parts(exec, work, scoped::cut(gq, &dq_lens)?, |task, gq_part| {
         cancel()?;
-        let [mut gq_rest, gk, gv] = part;
-        let (b, kv_head) = (group / g.kv_heads, group % g.kv_heads);
-        let kv_span = group * kv_stride..(group + 1) * kv_stride;
-        for r in 0..rep {
-            let (gq_r, rest) = gq_rest.split_at_mut(q_stride);
-            gq_rest = rest;
-            let h = kv_head * rep + r;
-            let plane = b * g.heads + h;
-            let span = plane * q_stride..(plane + 1) * q_stride;
-            let heads_in = [
-                &q[span.clone()],
-                &k[kv_span.clone()],
-                &v[kv_span.clone()],
-                &out[span.clone()],
-                &lse[plane * g.q_len..(plane + 1) * g.q_len],
-                &grad_y[span],
-            ];
-            backward_head(
-                op,
-                heads_in,
-                extras,
-                (b, h),
-                &g,
-                cancel.as_ref(),
-                [gq_r, &mut gk[..], &mut gv[..]],
-            )?;
-        }
-        Ok(())
+        let (plane, c) = (task / chunks, task % chunks);
+        let (b, h) = (plane / g.heads, plane % g.heads);
+        let kv_group = b * g.kv_heads + h / rep;
+        let rows = cuts[c]..cuts[c + 1];
+        let (klo, kend) = key_spans[c];
+        let span = plane * q_stride..(plane + 1) * q_stride;
+        let kv_span = kv_group * kv_stride..(kv_group + 1) * kv_stride;
+        let heads_in = [
+            &q[span.clone()],
+            &k[kv_span.clone()],
+            &v[kv_span],
+            &out[span.clone()],
+            &lse[plane * g.q_len..(plane + 1) * g.q_len],
+            &grad_y[span],
+        ];
+        let mut dk = vec![0.0f32; (kend - klo) * g.dim];
+        let mut dv = vec![0.0f32; (kend - klo) * g.dim];
+        backward_rows(
+            op,
+            heads_in,
+            extras,
+            (b, h),
+            rows,
+            klo,
+            &g,
+            cancel.as_ref(),
+            [gq_part, &mut dk, &mut dv],
+        )?;
+        Ok::<(Vec<f32>, Vec<f32>), OjasError>((dk, dv))
     })?;
+    for (task, (dk, dv)) in partials.into_iter().enumerate() {
+        let (plane, c) = (task / chunks, task % chunks);
+        let (b, h) = (plane / g.heads, plane % g.heads);
+        let kv_group = b * g.kv_heads + h / rep;
+        let (klo, _) = key_spans[c];
+        let base = kv_group * kv_stride + klo * g.dim;
+        add_into_exact(&mut gk[base..base + dk.len()], &dk);
+        add_into_exact(&mut gv[base..base + dv.len()], &dv);
+    }
     Ok(())
 }
 
-/// Backward for head `h` of batch `b`, accumulated into `grads` (zeroed
-/// `[Tq, D]`, `[Tk, D]` and `[Tk, D]` slices), from the forward's output rows
-/// and log-sum-exp: `P = e^(S - lse)` and `Dr = dO . O`.
-fn backward_head(
+/// Backward for query rows `rows` of head `h` of batch `b`, writing `grad_q`
+/// (`rows.len() * D`) and accumulating `grad_k`/`grad_v` for keys starting at
+/// `klo`, from the forward's output rows and log-sum-exp: `P = e^(S - lse)`
+/// and `Dr = dO . O`.
+#[allow(clippy::too_many_arguments)]
+fn backward_rows(
     op: &'static str,
     [q, k, v, out, lse, grad_y]: [&[f32]; 6],
     extras: Extras<'_>,
     (b, h): (usize, usize),
+    rows: Range<usize>,
+    klo: usize,
     g: &Geom,
     cancel: &dyn Fn() -> Result<(), OjasError>,
     [grad_q, grad_k, grad_v]: Grads<'_>,
 ) -> Result<(), OjasError> {
     let (dim, scale) = (g.dim, g.scale);
     let (q_w, kv_w) = (g.q_plane_len(), g.kv_plane_len());
-    if [q.len(), out.len(), grad_y.len(), grad_q.len()] != [q_w; 4]
-        || [k.len(), v.len(), grad_k.len(), grad_v.len()] != [kv_w; 4]
+    if [q.len(), out.len(), grad_y.len()] != [q_w; 3]
+        || [k.len(), v.len()] != [kv_w; 2]
         || lse.len() != g.q_len
+        || rows.end > g.q_len
+        || grad_q.len() != rows.len() * dim
+        || grad_k.len() != grad_v.len()
     {
         return Err(shape(op, "attention head length does not match its shape"));
+    }
+    if rows.is_empty() || dim == 0 {
+        return Ok(());
     }
     let len = g.len_of(extras.key_lens, b);
     let mut probs = vec![0.0f32; g.kv_len];
     let mut dprobs = vec![0.0f32; g.kv_len];
-    for i in 0..g.q_len {
+    for i in rows.clone() {
         cancel()?;
         let keys = g.keys(len, i);
         if keys.is_empty() {
@@ -576,12 +680,18 @@ fn backward_head(
             probs[j] = p;
             dprobs[j] = dot_up(gy_row, row(v, j, dim));
         }
+        let local_i = i - rows.start;
         for j in keys {
             let p = probs[j];
             let coef = scale * (p * (dprobs[j] - expected));
-            saxpy_up(&mut grad_q[i * dim..(i + 1) * dim], row(k, j, dim), coef);
-            saxpy_up(&mut grad_k[j * dim..(j + 1) * dim], q_row, coef);
-            saxpy_up(&mut grad_v[j * dim..(j + 1) * dim], gy_row, p);
+            let local_j = j - klo;
+            saxpy_up(
+                &mut grad_q[local_i * dim..(local_i + 1) * dim],
+                row(k, j, dim),
+                coef,
+            );
+            saxpy_up(&mut grad_k[local_j * dim..(local_j + 1) * dim], q_row, coef);
+            saxpy_up(&mut grad_v[local_j * dim..(local_j + 1) * dim], gy_row, p);
         }
     }
     Ok(())

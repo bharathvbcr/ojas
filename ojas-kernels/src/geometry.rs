@@ -199,9 +199,43 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
     ),
     ("decay_fwd", GridKind::Folded("lane i >= word 0 (elements)")),
     ("decay_bwd", GridKind::Folded("lane i >= word 0 (elements)")),
+    ("relu_fwd", GridKind::Folded("lane i >= word 0 (elements)")),
+    ("relu_bwd", GridKind::Folded("lane i >= word 0 (elements)")),
+    ("tanh_fwd", GridKind::Folded("lane i >= word 0 (elements)")),
+    ("tanh_bwd", GridKind::Folded("lane i >= word 0 (elements)")),
+    (
+        "gelu_erf_fwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "gelu_erf_bwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "gelu_tanh_fwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "gelu_tanh_bwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "bias_add_rows",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "bcast_binary",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
     // hybrid.wgsl: one lane per element, or one workgroup per row.
-    ("conv1d_fwd", GridKind::Folded("lane i >= word 0 (elements)")),
-    ("conv1d_dpre", GridKind::Folded("lane i >= word 0 (elements)")),
+    (
+        "conv1d_fwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "conv1d_dpre",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
     ("conv1d_dx", GridKind::Folded("lane i >= word 0 (elements)")),
     (
         "conv1d_dw",
@@ -252,6 +286,74 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
         "gdn_unpack",
         GridKind::Folded("lane i >= word 0 (rows * Dv)"),
     ),
+    (
+        "gdn_wy_prep",
+        GridKind::Folded("workgroup bh >= word 0 (B * H)"),
+    ),
+    (
+        "gdn_wy_fwd_r",
+        GridKind::Folded("workgroup bh >= word 0 (B * H)"),
+    ),
+    (
+        "gdn_wy_fwd_d",
+        GridKind::Folded("workgroup bh >= word 0 (B * H)"),
+    ),
+    (
+        "gdn_wy_fwd_o",
+        GridKind::Folded("workgroup bh >= word 0 (B * H)"),
+    ),
+    (
+        "gdn_wy_fwd_s",
+        GridKind::Folded("workgroup bh >= word 0 (B * H)"),
+    ),
+    (
+        "gdn_wy_bwd_xyr",
+        GridKind::Folded("workgroup bh >= word 0 (B * H)"),
+    ),
+    (
+        "gdn_wy_bwd_dd",
+        GridKind::Folded("workgroup bh >= word 0 (B * H)"),
+    ),
+    (
+        "gdn_wy_bwd_dr",
+        GridKind::Folded("workgroup bh >= word 0 (B * H)"),
+    ),
+    (
+        "gdn_wy_bwd_p_o",
+        GridKind::Folded("workgroup bh >= word 0 (B * H)"),
+    ),
+    (
+        "gdn_wy_bwd_p_r",
+        GridKind::Folded("workgroup bh >= word 0 (B * H)"),
+    ),
+    (
+        "gdn_wy_bwd_gterms_a",
+        GridKind::Folded("workgroup bh >= word 0 (B * H)"),
+    ),
+    (
+        "gdn_wy_bwd_gterms_b",
+        GridKind::Folded("workgroup bh >= word 0 (B * H)"),
+    ),
+    (
+        "gdn_wy_bwd_dq",
+        GridKind::Folded("workgroup bh >= word 0 (B * H)"),
+    ),
+    (
+        "gdn_wy_bwd_dk1",
+        GridKind::Folded("workgroup bh >= word 0 (B * H)"),
+    ),
+    (
+        "gdn_wy_bwd_dk2",
+        GridKind::Folded("workgroup bh >= word 0 (B * H)"),
+    ),
+    (
+        "gdn_wy_bwd_gates",
+        GridKind::Folded("workgroup bh >= word 0 (B * H)"),
+    ),
+    (
+        "gdn_wy_bwd_ds",
+        GridKind::Folded("workgroup bh >= word 0 (B * H)"),
+    ),
     // loss.wgsl: one lane per element or one workgroup per row.
     (
         "embed_fwd",
@@ -283,7 +385,17 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
         "narrow_bf16",
         GridKind::Folded("lane 2 * j >= word 0 (elements)"),
     ),
-    // norm.wgsl: `256 / width` rows per workgroup.
+    (
+        "concat_part",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    ("slice_fwd", GridKind::Folded("lane i >= word 0 (elements)")),
+    ("slice_bwd", GridKind::Folded("lane i >= word 0 (elements)")),
+    (
+        "fill_words",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    // norm.wgsl: `256 / width` rows per workgroup, or spatial norm reductions.
     (
         "rms_fwd",
         GridKind::Folded("first row of the workgroup >= word 0 (rows)"),
@@ -291,6 +403,106 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
     (
         "rms_bwd",
         GridKind::Folded("first row of the workgroup >= word 0 (rows)"),
+    ),
+    (
+        "layer_norm_fwd",
+        GridKind::Folded("first row of the workgroup >= word 0 (rows)"),
+    ),
+    (
+        "layer_norm_bwd_rows",
+        GridKind::Folded("first row of the workgroup >= word 0 (rows)"),
+    ),
+    (
+        "softmax_fwd",
+        GridKind::Folded("first row of the workgroup >= word 0 (rows)"),
+    ),
+    (
+        "softmax_bwd",
+        GridKind::Folded("first row of the workgroup >= word 0 (rows)"),
+    ),
+    (
+        "l2_norm_fwd",
+        GridKind::Folded("first row of the workgroup >= word 0 (rows)"),
+    ),
+    (
+        "l2_norm_bwd",
+        GridKind::Folded("first row of the workgroup >= word 0 (rows)"),
+    ),
+    (
+        "bn_sum_partial",
+        GridKind::Exact("grid (chunks, channels) are exact; bounds checked"),
+    ),
+    (
+        "bn_mean_finish",
+        GridKind::Folded("workgroup c >= word 0 (channels)"),
+    ),
+    (
+        "bn_var_partial",
+        GridKind::Exact("grid (chunks, channels) are exact; bounds checked"),
+    ),
+    (
+        "bn_stats_finish",
+        GridKind::Folded("workgroup c >= word 0 (channels)"),
+    ),
+    (
+        "bn_eval_stats",
+        GridKind::Folded("lane c >= word 0 (channels)"),
+    ),
+    ("bn_apply", GridKind::Folded("lane i >= word 0 (elements)")),
+    (
+        "bn_bwd_partial",
+        GridKind::Exact("grid (chunks, channels) are exact; bounds checked"),
+    ),
+    (
+        "bn_bwd_finish",
+        GridKind::Folded("workgroup c >= word 0 (channels)"),
+    ),
+    ("bn_bwd_dx", GridKind::Folded("lane i >= word 0 (elements)")),
+    (
+        "gn_sum_partial",
+        GridKind::Exact("grid (chunks, N*G) are exact; bounds checked"),
+    ),
+    (
+        "gn_mean_finish",
+        GridKind::Folded("workgroup row >= word 0 (N*G)"),
+    ),
+    (
+        "gn_var_partial",
+        GridKind::Exact("grid (chunks, N*G) are exact; bounds checked"),
+    ),
+    (
+        "gn_rstd_finish",
+        GridKind::Folded("workgroup row >= word 0 (N*G)"),
+    ),
+    ("gn_apply", GridKind::Folded("lane i >= word 0 (elements)")),
+    (
+        "gn_bwd_group_partial",
+        GridKind::Exact("grid (chunks, N*G) are exact; bounds checked"),
+    ),
+    (
+        "gn_bwd_group_finish",
+        GridKind::Folded("workgroup row >= word 0 (N*G)"),
+    ),
+    ("gn_bwd_dx", GridKind::Folded("lane i >= word 0 (elements)")),
+    (
+        "gn_bwd_chan_partial",
+        GridKind::Exact("grid (chunks, channels) are exact; bounds checked"),
+    ),
+    (
+        "chan_pair_finish",
+        GridKind::Folded("workgroup c >= word 0 (channels)"),
+    ),
+    (
+        "cln_fwd",
+        GridKind::Folded("first row of the workgroup >= word 0 (N*S)"),
+    ),
+    (
+        "cln_bwd_pos",
+        GridKind::Folded("first row of the workgroup >= word 0 (N*S)"),
+    ),
+    (
+        "cln_bwd_chan_partial",
+        GridKind::Exact("grid (chunks, channels) are exact; bounds checked"),
     ),
     // optim.wgsl: one lane per element.
     (
@@ -350,9 +562,121 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
     ("sum_finish", GridKind::Single("one workgroup, (1, 1, 1)")),
     (
         "col_partial",
-        GridKind::Exact(
-            "grid (cols / 256, row chunks) are the real axes, the chunks sized to fit the y limit; lane c >= cols returns",
+        GridKind::Folded(
+            "workgroup chunk >= ceil(word 0 / word 2) (row chunks) and lane c >= word 1 (columns)",
         ),
+    ),
+    (
+        "reduce_axis_partial",
+        GridKind::Folded("workgroup g >= out_elems * chunks"),
+    ),
+    (
+        "reduce_axis_finish",
+        GridKind::Folded("workgroup out_idx >= word 0 (out_elems)"),
+    ),
+    (
+        "reduce_axis_bwd",
+        GridKind::Folded("lane i >= word 0 (in_elems)"),
+    ),
+    (
+        "bcast_reduce_partial",
+        GridKind::Folded("workgroup g >= out_elems * chunks"),
+    ),
+    (
+        "seq_mean_fwd",
+        GridKind::Folded("workgroup row >= word 0 (batch * dim)"),
+    ),
+    (
+        "seq_mean_bwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "ln_col_partial",
+        GridKind::Exact("grid (cols / 256, row chunks) are exact; lane c >= cols returns"),
+    ),
+    // general_attention.wgsl.
+    (
+        "gen_attn_fwd",
+        GridKind::Folded("workgroup row >= word 12 (B * H * Tq)"),
+    ),
+    (
+        "gen_attn_bwd_delta",
+        GridKind::Folded("workgroup row >= word 12 (B * H * Tq)"),
+    ),
+    (
+        "gen_attn_bwd_dq",
+        GridKind::Folded("workgroup row >= word 12 (B * H * Tq)"),
+    ),
+    (
+        "gen_attn_bwd_dv",
+        GridKind::Folded("workgroup krow >= B * Hkv * Tk"),
+    ),
+    (
+        "gen_attn_bwd_dk",
+        GridKind::Folded("workgroup krow >= B * Hkv * Tk"),
+    ),
+    (
+        "gen_attn_bwd_dbias",
+        GridKind::Folded("workgroup idx >= Bb * Hb * Tqb * Tk"),
+    ),
+    // spatial.wgsl.
+    ("im2col", GridKind::Folded("lane idx >= total")),
+    ("col2im", GridKind::Folded("lane idx >= total")),
+    (
+        "nchw_from_npc",
+        GridKind::Folded("lane idx >= batch * ch * p"),
+    ),
+    (
+        "npc_from_nchw",
+        GridKind::Folded("lane idx >= batch * ch * p"),
+    ),
+    (
+        "chan_sum_partial",
+        GridKind::Exact("grid (chunks, channels) are exact; bounds checked"),
+    ),
+    (
+        "chan_sum_finish",
+        GridKind::Folded("workgroup c >= word 0 (channels)"),
+    ),
+    (
+        "dwconv_fwd",
+        GridKind::Folded("lane idx >= batch * ch * oh * ow"),
+    ),
+    (
+        "dwconv_bwd_dx",
+        GridKind::Folded("lane idx >= batch * ch * h * w"),
+    ),
+    (
+        "dwconv_bwd_dw",
+        GridKind::Folded("workgroup w_idx >= ch * kh * kw"),
+    ),
+    (
+        "max_pool2d_fwd",
+        GridKind::Folded("lane idx >= planes * oh * ow"),
+    ),
+    (
+        "max_pool2d_bwd",
+        GridKind::Folded("lane idx >= planes * h * w"),
+    ),
+    (
+        "avg_pool2d_fwd",
+        GridKind::Folded("lane idx >= planes * oh * ow"),
+    ),
+    (
+        "avg_pool2d_bwd",
+        GridKind::Folded("lane idx >= planes * h * w"),
+    ),
+    (
+        "bilinear_fwd",
+        GridKind::Folded("lane idx >= planes * oh * ow"),
+    ),
+    (
+        "bilinear_bwd",
+        GridKind::Folded("lane idx >= planes * h * w"),
+    ),
+    (
+        "rope_interleaved",
+        GridKind::Folded("lane idx >= rows * half"),
     ),
     // clip.wgsl.
     (
@@ -370,7 +694,17 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
         GridKind::Folded("lane row >= word 2 (query rows)"),
     ),
     (
+        "attn_bwd_dr_bf16",
+        GridKind::Folded("lane row >= word 2 (query rows)"),
+    ),
+    (
         "attn_fwd",
+        GridKind::Exact(
+            "grid (ceil(time / rows), bh), each axis checked; query qi >= time writes nothing",
+        ),
+    ),
+    (
+        "attn_fwd_bf16",
         GridKind::Exact(
             "grid (ceil(time / rows), bh), each axis checked; query qi >= time writes nothing",
         ),
@@ -382,7 +716,19 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
         ),
     ),
     (
+        "attn_bwd_dq_bf16",
+        GridKind::Exact(
+            "grid (ceil(time / rows), bh), each axis checked; query rows past time are masked",
+        ),
+    ),
+    (
         "attn_bwd_dkv",
+        GridKind::Exact(
+            "grid (ceil(time / rows), bh / rep), each axis checked; key rows past time are masked",
+        ),
+    ),
+    (
+        "attn_bwd_dkv_bf16",
         GridKind::Exact(
             "grid (ceil(time / rows), bh / rep), each axis checked; key rows past time are masked",
         ),
@@ -423,6 +769,43 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
         "gemm_tn_big",
         GridKind::Exact("gemm_grid axes are the real tile counts"),
     ),
+    // gemm_coop.wgsl: 64x64 cooperative-matrix tiles; grid is ceil(N/64) x ceil(M/64).
+    (
+        "gemm_nt_coop",
+        GridKind::Exact("gemm_coop_grid axes are the real tile counts"),
+    ),
+    (
+        "gemm_nn_coop",
+        GridKind::Exact("gemm_coop_grid axes are the real tile counts"),
+    ),
+    (
+        "gemm_tn_coop",
+        GridKind::Exact("gemm_coop_grid axes are the real tile counts"),
+    ),
+    (
+        "gemm_nt_bf16",
+        GridKind::Exact("gemm_grid axes are the real tile counts"),
+    ),
+    (
+        "gemm_nn_bf16",
+        GridKind::Exact("gemm_grid axes are the real tile counts"),
+    ),
+    (
+        "gemm_tn_bf16",
+        GridKind::Exact("gemm_grid axes are the real tile counts"),
+    ),
+    (
+        "gemm_nt_big_bf16",
+        GridKind::Exact("gemm_grid axes are the real tile counts"),
+    ),
+    (
+        "gemm_nn_big_bf16",
+        GridKind::Exact("gemm_grid axes are the real tile counts"),
+    ),
+    (
+        "gemm_tn_big_bf16",
+        GridKind::Exact("gemm_grid axes are the real tile counts"),
+    ),
     // fault.wgsl.
     ("fault_hold", GridKind::Single("one workgroup, (1, 1, 1)")),
 ];
@@ -433,6 +816,47 @@ pub const GEMM_TILE: u32 = 64;
 /// Edge of the register-blocked tile (`gemm_*_big`), used when both output
 /// sides are at least this long; below that most of its lanes would idle.
 pub const GEMM_BIG_TILE: u32 = 128;
+
+/// Edge of the square output tile one cooperative-matrix GEMM workgroup owns.
+pub const GEMM_COOP_TILE: u32 = 64;
+
+/// Minimum `K` dimension for cooperative-matrix GEMM dispatch.
+pub const GEMM_COOP_MIN_K: usize = 16;
+
+/// Workgroup storage bytes required by `gemm_coop.wgsl` (`4096 * sizeof(f32)`).
+pub const GEMM_COOP_SHARED_BYTES: u32 = 4096 * 4;
+
+/// Workgroup invocation count of `gemm_coop.wgsl` (4 subgroups of 32 lanes).
+pub const GEMM_COOP_THREADS: u32 = 128;
+
+/// Whether `(m, n, k)` is eligible for the cooperative-matrix GEMM path under
+/// `max_per_dim`: all three dimensions meet the tile minimums and the 64x64
+/// tile grid fits within `max_per_dim` per axis.
+pub fn gemm_coop_eligible(m: usize, n: usize, k: usize, max_per_dim: u32) -> bool {
+    let tile = GEMM_COOP_TILE as usize;
+    if m < tile || n < tile || k < GEMM_COOP_MIN_K || max_per_dim == 0 {
+        return false;
+    }
+    let gx = n.div_ceil(tile);
+    let gy = m.div_ceil(tile);
+    gx <= max_per_dim as usize && gy <= max_per_dim as usize
+}
+
+/// `(x, y)` workgroups for an `m x n` output in tiles of [`GEMM_COOP_TILE`].
+pub fn gemm_coop_grid(m: usize, n: usize, max_per_dim: u32) -> Result<(u32, u32), OjasError> {
+    let tile = GEMM_COOP_TILE as usize;
+    let gx = n.div_ceil(tile);
+    let gy = m.div_ceil(tile);
+    if gx == 0 || gy == 0 || gx > max_per_dim as usize || gy > max_per_dim as usize {
+        return Err(OjasError::OutOfRange {
+            op: "gemm_coop_grid",
+            detail: format!(
+                "gemm_coop {m}x{n} needs a {gx}x{gy} grid; limit {max_per_dim} per axis"
+            ),
+        });
+    }
+    Ok((gx as u32, gy as u32))
+}
 
 /// The output tile for an `m x n` product: [`GEMM_BIG_TILE`] when both sides
 /// reach it, else [`GEMM_TILE`].
@@ -527,16 +951,21 @@ pub struct AttentionTiles {
 }
 
 impl AttentionTiles {
-    /// Workgroup memory of the forward and stats kernels.
+    /// Workgroup memory of the forward kernel: `f_kv` (K then V), `f_p`, and
+    /// the two per-row reduction buffers. Q is read directly by the 4 lanes
+    /// sharing each query row, freeing a full `rows * sp * 16` tile.
     pub fn fwd_bytes(padded_dim: u32, rows: u32, keys: u32) -> u32 {
         let sp = padded_dim / 4 + 1;
-        (rows + keys) * sp * 16 + rows * (keys + 1) * 4 + 2 * rows * ATTENTION_PARTS * 4
+        keys * sp * 16 + rows * (keys + 1) * 4 + 2 * rows * ATTENTION_PARTS * 4
     }
 
-    /// Workgroup memory of the dK/dV kernel, the larger backward kernel.
+    /// Workgroup memory of the dK/dV kernel, the larger backward kernel: two
+    /// row blocks (`b_a`, `b_b`), `b_p`, `b_s`, and `b_st`. Fixed row blocks
+    /// (`Q`/`dO` in dQ, `K`/`V` in dK/dV) are read directly by each row's
+    /// lanes, eliminating the third `block * sp * 16` tile.
     pub fn bwd_bytes(padded_dim: u32, block: u32) -> u32 {
         let sp = padded_dim / 4 + 1;
-        3 * block * sp * 16 + 2 * block * (block + 1) * 4 + 2 * block * 4
+        2 * block * sp * 16 + 2 * block * (block + 1) * 4 + 2 * block * 4
     }
 }
 
@@ -575,12 +1004,25 @@ pub fn attention_tiles(head_dim: u32, max_shared_bytes: u32) -> Result<Attention
         cap: u64::from(max_shared_bytes),
         live: 0,
     };
-    const FWD: [(u32, u32); 6] = [(32, 32), (32, 16), (16, 16), (16, 8), (8, 8), (8, 4)];
+    const FWD: [(u32, u32); 12] = [
+        (32, 32),
+        (32, 24),
+        (32, 16),
+        (32, 12),
+        (32, 8),
+        (32, 4),
+        (16, 16),
+        (16, 12),
+        (16, 8),
+        (16, 4),
+        (8, 8),
+        (8, 4),
+    ];
     let (fwd_rows, fwd_keys) = FWD
         .into_iter()
         .find(|&(r, k)| AttentionTiles::fwd_bytes(dp, r, k) <= max_shared_bytes)
         .ok_or_else(|| refuse(AttentionTiles::fwd_bytes(dp, 8, 4)))?;
-    let bwd_block = [32u32, 16, 8, 4]
+    let bwd_block = [32u32, 24, 16, 12, 8, 4]
         .into_iter()
         .find(|&b| AttentionTiles::bwd_bytes(dp, b) <= max_shared_bytes)
         .ok_or_else(|| refuse(AttentionTiles::bwd_bytes(dp, 4)))?;
@@ -768,6 +1210,8 @@ mod tests {
         let tiles = attention_tiles(64, 32 * 1024).unwrap();
         [
             WgslModule::Gemm,
+            WgslModule::GemmCoop,
+            WgslModule::GemmBf16,
             WgslModule::Pointwise,
             WgslModule::Reduce,
             WgslModule::Norm,
@@ -776,10 +1220,13 @@ mod tests {
             WgslModule::Layout,
             WgslModule::Fault,
             WgslModule::Attention(tiles),
+            WgslModule::AttentionBf16(tiles),
             WgslModule::CachedAttention,
             WgslModule::Clip(1),
             WgslModule::Hybrid,
             WgslModule::Gdn,
+            WgslModule::GeneralAttention,
+            WgslModule::Spatial,
         ]
         .into_iter()
         .map(|m| (format!("{m:?}"), wgsl_module(m).unwrap()))
@@ -935,17 +1382,17 @@ mod tests {
         let t = attention_tiles(64, 32 * 1024).unwrap();
         assert_eq!(
             (t.padded_dim, t.fwd_rows, t.fwd_keys, t.bwd_block),
-            (64, 32, 32, 16)
+            (64, 32, 32, 32)
         );
         assert!(t.shared_bytes <= 32 * 1024);
         let t = attention_tiles(128, 32 * 1024).unwrap();
         assert_eq!(
             (t.padded_dim, t.fwd_rows, t.fwd_keys, t.bwd_block),
-            (128, 32, 16, 16)
+            (128, 32, 32, 24)
         );
         assert!(t.shared_bytes <= 32 * 1024);
         // The WebGPU minimum of 16 KiB still fits every head dim, including
-        // the widths that pad to 256 (those take the smallest tiles).
+        // the widths that pad to 256.
         for d in [1u32, 16, 17, 33, 64, 100, 128, 129, 192, 200, 256] {
             let t = attention_tiles(d, 16 * 1024).unwrap();
             assert!(t.shared_bytes <= 16 * 1024, "{d}: {t:?}");
@@ -963,8 +1410,9 @@ mod tests {
                 wide32.fwd_keys,
                 wide32.bwd_block
             ),
-            (256, 16, 8, 8)
+            (256, 32, 24, 12)
         );
+        assert!(wide32.fwd_rows > 16 && wide32.fwd_keys > 8 && wide32.bwd_block > 8);
         assert!(wide32.shared_bytes <= 32 * 1024);
         let wide16 = attention_tiles(256, 16 * 1024).unwrap();
         assert_eq!(
@@ -974,7 +1422,7 @@ mod tests {
                 wide16.fwd_keys,
                 wide16.bwd_block
             ),
-            (256, 8, 4, 4)
+            (256, 32, 12, 4)
         );
         assert!(wide16.shared_bytes <= 16 * 1024);
         assert_eq!(attention_tiles(1, 1 << 20).unwrap().padded_dim, 16);

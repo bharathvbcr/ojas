@@ -132,6 +132,18 @@ impl OjasError {
     }
 }
 
+fn fmt_bytes(bytes: u64) -> String {
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * 1024 * 1024;
+    if bytes >= GIB {
+        format!("{:.2} GiB ({bytes} bytes)", bytes as f64 / GIB as f64)
+    } else if bytes >= MIB {
+        format!("{:.2} MiB ({bytes} bytes)", bytes as f64 / MIB as f64)
+    } else {
+        format!("{bytes} bytes")
+    }
+}
+
 impl fmt::Display for OjasError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -150,9 +162,15 @@ impl fmt::Display for OjasError {
                 live,
             } => write!(
                 f,
-                "capacity exceeded: requested {requested} bytes, cap {cap}, live {live}"
+                "capacity exceeded: requested {}, cap {}, live {} (hint: lower batch size or raise the budget cap)",
+                fmt_bytes(*requested),
+                fmt_bytes(*cap),
+                fmt_bytes(*live),
             ),
-            OjasError::Poisoned => write!(f, "poisoned"),
+            OjasError::Poisoned => write!(
+                f,
+                "poisoned (call Trainer::poison_cause() to inspect the triggering error and recreate Trainer from the last checkpoint)"
+            ),
             OjasError::DeviceLost { backend, detail } => {
                 write!(f, "backend {backend:?}: device lost: {detail}")
             }
@@ -175,11 +193,19 @@ impl fmt::Display for OjasError {
                     Some(id) => format!("{id:?} device"),
                     None => "host".to_string(),
                 };
+                let hint = match (expected, found) {
+                    (None, Some(_)) => "call Tensor::to_host to copy to host",
+                    (Some(_), None) => "call BackendCore::upload to copy to device",
+                    (Some(_), Some(_)) => {
+                        "call Tensor::to_host then BackendCore::upload to transfer between devices"
+                    }
+                    (None, None) => "check tensor placement",
+                };
                 write!(
                     f,
-                    "{op}: tensor is on {}, expected {}",
+                    "{op}: tensor is on {}, expected {} (hint: {hint})",
                     place(found),
-                    place(expected)
+                    place(expected),
                 )
             }
         }
@@ -187,3 +213,69 @@ impl fmt::Display for OjasError {
 }
 
 impl std::error::Error for OjasError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn capacity_exceeded_displays_mib_gib_raw_bytes_and_hint() {
+        let mib = OjasError::CapacityExceeded {
+            requested: 16 * 1024 * 1024,
+            cap: 8 * 1024 * 1024,
+            live: 4 * 1024 * 1024,
+        }
+        .to_string();
+        assert!(mib.contains("16.00 MiB (16777216 bytes)"), "{mib}");
+        assert!(mib.contains("8.00 MiB (8388608 bytes)"), "{mib}");
+        assert!(mib.contains("4.00 MiB (4194304 bytes)"), "{mib}");
+        assert!(mib.contains("lower batch size"), "{mib}");
+        assert!(mib.contains("raise the budget cap"), "{mib}");
+
+        let gib = OjasError::CapacityExceeded {
+            requested: 2 * 1024 * 1024 * 1024,
+            cap: 1024 * 1024 * 1024,
+            live: 512,
+        }
+        .to_string();
+        assert!(gib.contains("2.00 GiB (2147483648 bytes)"), "{gib}");
+        assert!(gib.contains("1.00 GiB (1073741824 bytes)"), "{gib}");
+        assert!(gib.contains("512 bytes"), "{gib}");
+    }
+
+    #[test]
+    fn placement_displays_transfer_hints() {
+        let to_host = OjasError::Placement {
+            op: "host_op",
+            expected: None,
+            found: Some(BackendId::Cuda),
+        }
+        .to_string();
+        assert!(to_host.contains("Tensor::to_host"), "{to_host}");
+
+        let upload = OjasError::Placement {
+            op: "device_op",
+            expected: Some(BackendId::Cuda),
+            found: None,
+        }
+        .to_string();
+        assert!(upload.contains("BackendCore::upload"), "{upload}");
+
+        let cross = OjasError::Placement {
+            op: "cross_op",
+            expected: Some(BackendId::Cuda),
+            found: Some(BackendId::Metal),
+        }
+        .to_string();
+        assert!(cross.contains("Tensor::to_host"), "{cross}");
+        assert!(cross.contains("BackendCore::upload"), "{cross}");
+    }
+
+    #[test]
+    fn poisoned_displays_recovery_guidance() {
+        let msg = OjasError::Poisoned.to_string();
+        assert!(msg.starts_with("poisoned"), "{msg}");
+        assert!(msg.contains("Trainer::poison_cause"), "{msg}");
+        assert!(msg.contains("checkpoint"), "{msg}");
+    }
+}

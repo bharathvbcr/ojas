@@ -147,3 +147,92 @@ fn outside_a_region_the_wrapper_is_the_inner_backend() {
     let want = exact.attention_forward(&f.q, &f.k, &f.v, opts).unwrap();
     assert_eq!(bits(&got), bits(&want));
 }
+
+#[test]
+fn bf16_forward_attention_backward_in_off_matches_bf16_backward() {
+    let f = fixture();
+    let ac = Autocast::new(raw());
+    let opts = AttentionOpts {
+        causal: false,
+        window: None,
+        bias: Some(&f.bias),
+        key_lens: Some(&f.lens),
+        ..Default::default()
+    };
+
+    let (y, lse, want) = {
+        let _region = ac.autocast_region(AutocastMode::Bf16).unwrap();
+        let (y, lse) = ac.attention_forward_saving(&f.q, &f.k, &f.v, opts).unwrap();
+        let want = ac
+            .attention_backward(&f.q, &f.k, &f.v, &y, &lse, &f.gy, opts, true)
+            .unwrap();
+        (y, lse, want)
+    };
+    assert_eq!(ac.autocast_mode().unwrap(), AutocastMode::Off);
+    assert!(y.bf16_exact());
+
+    let got = ac
+        .attention_backward(&f.q, &f.k, &f.v, &y, &lse, &f.gy, opts, true)
+        .unwrap();
+    assert_eq!(bits(&got.q), bits(&want.q), "grad q");
+    assert_eq!(bits(&got.k), bits(&want.k), "grad k");
+    assert_eq!(bits(&got.v), bits(&want.v), "grad v");
+    assert_eq!(
+        bits(got.bias.as_ref().unwrap()),
+        bits(want.bias.as_ref().unwrap()),
+        "grad bias"
+    );
+    assert!(got.q.bf16_exact());
+    assert!(got.k.bf16_exact());
+    assert!(got.v.bf16_exact());
+    assert!(got.bias.as_ref().unwrap().bf16_exact());
+}
+
+#[test]
+fn bf16_forward_causal_sdpa_backward_in_off_matches_bf16_backward() {
+    let f = fixture();
+    // Square sequence lengths for causal SDPA: [2, 4, 5, 8] with grouped KV [2, 2, 5, 8].
+    let q = f32t(&values(2 * 4 * 5 * 8, 11, 1.0), &[2, 4, 5, 8]);
+    let k = f32t(&values(2 * 2 * 5 * 8, 12, 1.0), &[2, 2, 5, 8]);
+    let v = f32t(&values(2 * 2 * 5 * 8, 13, 1.0), &[2, 2, 5, 8]);
+    let gy = f.gy;
+    let ac = Autocast::new(raw());
+
+    let (y, lse, (want_q, want_k, want_v)) = {
+        let _region = ac.autocast_region(AutocastMode::Bf16).unwrap();
+        let (y, lse) = ac.causal_sdpa_forward(&q, &k, &v, None).unwrap();
+        let want = ac
+            .causal_sdpa_backward(&q, &k, &v, &y, &lse, &gy, None)
+            .unwrap();
+        (y, lse, want)
+    };
+    assert_eq!(ac.autocast_mode().unwrap(), AutocastMode::Off);
+    assert!(y.bf16_exact());
+
+    let (got_q, got_k, got_v) = ac
+        .causal_sdpa_backward(&q, &k, &v, &y, &lse, &gy, None)
+        .unwrap();
+    assert_eq!(bits(&got_q), bits(&want_q), "grad q");
+    assert_eq!(bits(&got_k), bits(&want_k), "grad k");
+    assert_eq!(bits(&got_v), bits(&want_v), "grad v");
+    assert!(got_q.bf16_exact());
+    assert!(got_k.bf16_exact());
+    assert!(got_v.bf16_exact());
+}
+
+#[test]
+fn broadcast_scalar_inside_bf16_region_stays_exact_f32() {
+    let ac = Autocast::new(raw());
+    let weight = 1.0f32 / 3.0;
+    assert_ne!(
+        round_f32_to_bf16(weight).to_bits(),
+        weight.to_bits(),
+        "test weight must not be bf16-representable"
+    );
+    let scalar = Tensor::from_f32(&[weight], &[1], ac.budget()).unwrap();
+    let _region = ac.autocast_region(AutocastMode::Bf16).unwrap();
+    let full = ojas_core::backend_contract::broadcast_scalar(&ac, &scalar, &[3, 4]).unwrap();
+    assert_eq!(ac.autocast_mode().unwrap(), AutocastMode::Bf16);
+    assert!(!full.bf16_exact(), "broadcast_scalar must keep COMPUTE_F32");
+    assert_eq!(bits(&full), vec![weight.to_bits(); 12]);
+}

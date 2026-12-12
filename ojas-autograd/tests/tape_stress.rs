@@ -16,8 +16,8 @@
 
 mod common;
 
-use common::{Resident, Rng};
-use ojas_autograd::{Tape, Var};
+use common::{fill_like, Resident, Rng};
+use ojas_autograd::{Grad, Tape, Var};
 use ojas_core::backend_contract::RMS_NORM_EPS;
 use ojas_core::{Backend, BackendId, Budget, CeChunk, DType, Numerics, OjasError, Tensor};
 use ojas_cpu::CpuBackend;
@@ -141,15 +141,23 @@ fn stress<B: Backend>(backend: &B, seed: u64, fused: bool, check_bytes: bool) ->
         let (root, leaves, kind) = record(&mut tape, &mut rng, fused).unwrap();
         kinds[kind] += 1;
         let seed = SEEDS[rng.below(SEEDS.len())];
-        tape.backward_seeded(root, seed)
-            .unwrap_or_else(|e| panic!("iter {iter}: backward: {e}"));
+        let bwd = if kind == 2 {
+            let g = fill_like(&tape, root, seed);
+            tape.backward_with_grad(root, g)
+        } else {
+            tape.backward_seeded(root, seed)
+        };
+        bwd.unwrap_or_else(|e| panic!("iter {iter}: backward: {e}"));
         let mut row = Vec::new();
         for (i, leaf) in leaves.iter().enumerate() {
-            let Some(mut g) = tape.take_grad(*leaf) else {
+            let Some(mut g) = tape.take_grad(*leaf).unwrap().present() else {
                 row.push(u32::MAX);
                 continue;
             };
-            assert!(tape.take_grad(*leaf).is_none(), "iter {iter}: second take");
+            assert!(
+                matches!(tape.take_grad(*leaf).unwrap(), Grad::Taken),
+                "iter {iter}: second take"
+            );
             assert_sole_owner(&mut g);
             let host = backend.download(&g).unwrap();
             row.extend(host.to_f32_vec().unwrap().iter().map(|v| v.to_bits()));
@@ -262,10 +270,15 @@ fn a_device_stress_keeps_gradients_on_the_device() {
     let mut rng = Rng(9);
     for _ in 0..20 {
         tape.clear();
-        let (root, leaves, _) = record(&mut tape, &mut rng, true).unwrap();
-        tape.backward_seeded(root, 0.5).unwrap();
+        let (root, leaves, kind) = record(&mut tape, &mut rng, true).unwrap();
+        if kind == 2 {
+            let g = fill_like(&tape, root, 0.5);
+            tape.backward_with_grad(root, g).unwrap();
+        } else {
+            tape.backward_seeded(root, 0.5).unwrap();
+        }
         for leaf in leaves {
-            if let Some(g) = tape.take_grad(leaf) {
+            if let Some(g) = tape.take_grad(leaf).unwrap().present() {
                 assert_eq!(g.device(), Some(BackendId::Wgpu));
             }
         }

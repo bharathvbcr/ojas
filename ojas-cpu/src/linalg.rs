@@ -125,10 +125,12 @@ pub(crate) fn linear_backward(
     }
     // Two products that each fit in one task run side by side, so their
     // scratch is live at once; larger ones split themselves in turn. A whole
-    // `ojas-simd` call must not run inside a pool task. On macOS a Fast
-    // product of at least `TASK_MACS / 2` is always a whole call, so only
-    // Exact pairs there; off macOS Fast pairs too.
+    // `ojas-simd` call must not run inside a pool task. For a single forward
+    // row (decode), `grad_x` is a small GEMV and `grad_w` is an outer product,
+    // so spawning a scoped thread adds spawn overhead and memory contention
+    // that slows 4-thread decode backward behind 1 thread.
     let pair = exec.pool.threads() > 1
+        && rows > 1
         && single_task(exec, rows, kin, nout)
         && single_task(exec, nout, kin, rows)
         && !whole_call(exec.numerics, rows, nout, kin)

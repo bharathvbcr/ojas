@@ -17,8 +17,8 @@ use ojas_train::lappi::step::{
     StepProvider, StorageDtype,
 };
 use ojas_train::lappi::trainer::{
-    CheckpointPolicy, Hooks, LappiTrainConfig, ResumeState, TrainError, TrainResult,
-    parameters_digest, train,
+    CheckpointPolicy, EpochSource, Hooks, LappiTrainConfig, ResumeState, TrainError, TrainResult,
+    parameters_digest, train, train_epochs,
 };
 
 const VOCAB: usize = 8;
@@ -329,7 +329,7 @@ impl StepProvider for Recording {
         context: &CheckpointContext,
     ) -> Result<Vec<PathBuf>, StepError> {
         self.saved.push(context.clone());
-        self.inner.save_state(dir)
+        self.inner.save_state_with(dir, context)
     }
     fn load_state_with(
         &mut self,
@@ -337,7 +337,7 @@ impl StepProvider for Recording {
         context: &CheckpointContext,
     ) -> Result<(), StepError> {
         self.loaded.push(context.clone());
-        self.inner.load_state(dir)
+        self.inner.load_state_with(dir, context)
     }
 }
 
@@ -369,5 +369,69 @@ fn the_loop_hands_the_checkpoint_context_to_save_and_resume() {
     };
     run(&mut second, 4, 4, Some(policy()), Some(state));
     assert_eq!(second.loaded, first.saved);
+    std::fs::remove_dir_all(&dir).expect("remove scratch");
+}
+
+/// Bug (a two-epoch run on the Qwen3.5 Tape provider died at the first epoch boundary): the loop
+/// read the epoch-end checkpoint back, moved it to the next epoch with
+/// `ResumeState::advance_to_epoch`, and handed the provider a context with the NEW epoch and
+/// the new epoch's chained digest, though the provider's files were written under the old ones.
+/// A provider that checks its context (the Tape provider, the image classifier, the toy) refused.
+/// Expected: every context the loop loads a provider checkpoint under is one it saved that
+/// checkpoint under, across three epochs, checkpointing every step.
+#[test]
+fn across_epochs_every_loaded_context_is_one_the_checkpoint_was_saved_under() {
+    let dir = scratch("epoch-contexts");
+    let mut p = Recording {
+        inner: plain(),
+        saved: Vec::new(),
+        loaded: Vec::new(),
+    };
+    let mut cfg = config(
+        6,
+        Some(CheckpointPolicy {
+            dir: dir.clone(),
+            every: 1,
+        }),
+    );
+    cfg.epochs = 3;
+    let r = train_epochs(
+        &mut p,
+        &mut NextToken::new(1).expect("objective"),
+        |epoch| {
+            Ok(EpochSource {
+                batches: batches(2 + epoch)
+                    .into_iter()
+                    .skip(epoch as usize)
+                    .enumerate()
+                    .map(|(i, b)| {
+                        Ok::<_, TrainError>(WindowBatch {
+                            index: i as u64,
+                            ..b
+                        })
+                    }),
+                count: 2,
+            })
+        },
+        &cfg,
+        &MonotonicClock::new(),
+        None,
+        &mut Hooks::default(),
+    )
+    .unwrap_or_else(|e| panic!("train_epochs: {e}"));
+    assert_eq!(r.optimizer_steps, 6);
+    // Two boundaries, each crossed by reading the epoch-end checkpoint back into the provider.
+    assert_eq!(p.loaded.len(), 2, "{:?}", p.loaded);
+    for ctx in &p.loaded {
+        assert!(
+            p.saved.contains(ctx),
+            "loaded under {ctx:?}, which no checkpoint was saved under: {:?}",
+            p.saved
+        );
+    }
+    assert_eq!(
+        p.saved.iter().map(|c| c.epoch).collect::<Vec<_>>(),
+        [0, 0, 1, 1, 2, 2]
+    );
     std::fs::remove_dir_all(&dir).expect("remove scratch");
 }

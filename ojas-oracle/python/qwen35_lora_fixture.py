@@ -3,6 +3,9 @@
     /opt/homebrew/opt/python@3.14/bin/python3.14 ojas-oracle/python/qwen35_lora_fixture.py
     /opt/homebrew/opt/python@3.14/bin/python3.14 ojas-oracle/python/qwen35_lora_fixture.py \
         --alpha 4 --out ojas-model/tests/fixtures/qwen35_tiny_lora_s1
+    /opt/homebrew/opt/python@3.14/bin/python3.14 ojas-oracle/python/qwen35_lora_fixture.py \
+        --base ojas-model/tests/fixtures/qwen35_tiny_fq4 \
+        --out ojas-model/tests/fixtures/qwen35_tiny_lora_fq4 --teacher-forced
 
 The oracle is the plain-torch LoRA arm of Lappi's `python/qd_train/lora.py`
 (Fable D7), not peft and not mlx-lm. `LoRALinear` and `attach_lora` below
@@ -38,6 +41,14 @@ thread, deterministic algorithms:
           is torch's own noise floor on this trajectory.
 - `lin.*` one LoRA linear alone, x/W/A/B/gy given: y, merged W, and
           dX, dA, dB of `sum(y * gy)`.
+- `tf.*`  teacher-forced step 2, added by `--teacher-forced` to an existing
+          file without touching its other entries: `tf.param.*` is the
+          float64 trajectory's parameters after its first AdamW step, rounded
+          once to f32; `tf.grad64.*` the float64 gradient at exactly those
+          (rounded) parameters, rounded once to f32; `tf.grad.*` the fp32
+          gradient there. Both fp32 arms start step 2 from the same
+          parameters, so each one's gradient error is its own, not carried
+          from step 1.
 
 Adapter tensors are named `<hf module>.lora_A.weight` / `.lora_B.weight`.
 """
@@ -45,9 +56,11 @@ import argparse
 import json
 import math
 import os
+import struct
 
 import torch
-from safetensors.torch import load_file, save_file
+from safetensors import safe_open
+from safetensors.torch import load_file, save
 from torch import nn
 from transformers.models.qwen3_5 import modeling_qwen3_5 as mq
 
@@ -143,6 +156,86 @@ def loss_of(model, ids, labels):
     return model(input_ids=ids, labels=labels).loss
 
 
+def save_file(tensors, path, metadata):
+    """safetensors' save_file with deterministic bytes: the library keeps the metadata in a hash
+    map, so its key order in the header changes from run to run. The header is rewritten with the
+    metadata keys sorted and the tensor entries as the library wrote them (offsets are relative to
+    the data, so the data bytes are untouched), padded with spaces to a multiple of 8 as the
+    library pads it."""
+    raw = save(tensors, metadata=metadata)
+    n = struct.unpack("<Q", raw[:8])[0]
+    header = json.loads(raw[8:8 + n])
+    meta = header.pop("__metadata__", None)
+    ordered = {"__metadata__": dict(sorted(meta.items()))} if meta else {}
+    ordered.update(header)
+    text = json.dumps(ordered, separators=(",", ":")).encode()
+    text += b" " * (-len(text) % 8)
+    with open(path, "wb") as f:
+        f.write(struct.pack("<Q", len(text)) + text + raw[8 + n:])
+
+
+def to_double(model):
+    model.double()
+    for m in model.modules():
+        if isinstance(m, LoRALinear):
+            m.lora_A.double()
+            m.lora_B.double()
+    return model
+
+
+def grads_at(model, params, ids, labels):
+    """Every adapter gradient of one forward and backward with the adapters set to `params`."""
+    with torch.no_grad():
+        for n, p in adapters(model):
+            p.copy_(params[n].to(p.dtype))
+    model.zero_grad(set_to_none=True)
+    loss_of(model, ids, labels).backward()
+    return {n: p.grad.detach().clone() for n, p in adapters(model)}
+
+
+def teacher_forced(out_dir, base_dir, alpha):
+    """Adds the `tf.*` entries to `out_dir`'s existing lora.safetensors. Every
+    entry already there is written back with the same bytes, and the metadata
+    keeps its keys (`tf_torch` records the torch that wrote the new ones)."""
+    path = os.path.join(out_dir, "lora.safetensors")
+    with safe_open(path, framework="pt") as f:
+        meta = dict(f.metadata())
+    old = load_file(path)
+    assert not any(k.startswith("tf.") for k in old), "already holds tf.* entries"
+    assert meta["alpha"] == str(alpha) and meta["seed"] == str(SEED), meta
+    ids, labels, _ = batch(base_dir)
+    init = {k[len("init."):]: v for k, v in old.items() if k.startswith("init.")}
+
+    # The float64 trajectory's first step, from the fixture's own init (A, B = 0).
+    m64 = build_model(base_dir)
+    attach_lora(m64, seed=SEED, r=RANK, alpha=alpha)
+    to_double(m64)
+    with torch.no_grad():
+        for n, p in adapters(m64):
+            p.copy_(init[n].double() if n in init else torch.zeros_like(p))
+    opt64 = torch.optim.AdamW([p for _, p in adapters(m64)], lr=LR, betas=(0.9, 0.999), eps=1e-8, weight_decay=WD)
+    opt64.zero_grad(set_to_none=True)
+    loss_of(m64, ids, labels).backward()
+    opt64.step()
+    param = {n: p.detach().float().contiguous() for n, p in adapters(m64)}
+
+    g64 = grads_at(m64, param, ids, labels)
+    m32 = build_model(base_dir)
+    attach_lora(m32, seed=SEED, r=RANK, alpha=alpha)
+    g32 = grads_at(m32, param, ids, labels)
+
+    out = dict(old)
+    for n in param:
+        out[f"tf.param.{n}"] = param[n]
+        out[f"tf.grad64.{n}"] = g64[n].float().contiguous()  # fp64 gradient rounded once to f32
+        out[f"tf.grad.{n}"] = g32[n].contiguous()
+    meta["tf_torch"] = torch.__version__
+    save_file(out, path, metadata=meta)
+    again = load_file(path)
+    assert all(torch.equal(again[k], v) and again[k].dtype == v.dtype for k, v in old.items())
+    print(f"{len(out) - len(old)} tf.* tensors added -> {path}")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--alpha", type=int, default=ALPHA,
@@ -151,10 +244,15 @@ def main():
     ap.add_argument("--base", default=BASE,
                     help="base checkpoint dir: config.json, model.safetensors, and reference.safetensors "
                          "holding ids and labels (default: qwen35_tiny)")
+    ap.add_argument("--teacher-forced", action="store_true",
+                    help="add only the tf.* entries to the existing lora.safetensors in --out")
     args = ap.parse_args()
     alpha, out_dir, base_dir = args.alpha, args.out, args.base
     torch.set_num_threads(1)
     torch.use_deterministic_algorithms(True)
+    if args.teacher_forced:
+        teacher_forced(out_dir, base_dir, alpha)
+        return
     os.makedirs(out_dir, exist_ok=True)
     ids, labels, base_loss = batch(base_dir)
     out = {}

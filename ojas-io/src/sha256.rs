@@ -4,12 +4,23 @@
 //! Hand-rolled because ojas carries no `sha2` dependency. It is for artifact
 //! and checkpoint digests (integrity pins), not for anything secret: it makes
 //! no constant-time claim.
+//!
+//! The block function runs on the CPU's SHA-256 instructions
+//! ([`ojas_simd::sha256_compress_blocks`]: x86_64 SHA extensions, Armv8
+//! `FEAT_SHA256`) when the CPU has them and they reproduce this module's
+//! portable compression on a fixed three-block message, checked once per
+//! process ([`hash_unit`] names the unit in use). Otherwise it runs the
+//! portable compression here. SHA-256 is exact integer arithmetic, so the
+//! digest is the same bits either way; only the speed differs (on a 4.5 GB
+//! file, seconds on the instructions against tens of seconds portable).
 
 use crate::error::IoError;
 use crate::posread::ReadAt;
+use crate::safetensors::SafeTensors;
 use std::fs::File;
 use std::io::{ErrorKind, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 const K: [u32; 64] = [
     0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
@@ -35,6 +46,8 @@ pub struct Sha256 {
     buf: [u8; BLOCK],
     buf_len: usize,
     total_bytes: u64,
+    /// Whole blocks go to the CPU's SHA-256 unit ([`hardware`]).
+    hardware: bool,
 }
 
 impl Default for Sha256 {
@@ -82,6 +95,104 @@ fn compress(state: &mut [u32; 8], block: &[u8; BLOCK]) {
     }
 }
 
+/// What the once-per-process check of the CPU's SHA-256 unit found.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum UnitCheck {
+    /// The CPU has no SHA-256 unit; the portable compression is the only one.
+    Absent,
+    /// The unit ran and left the portable compression's state.
+    Agrees,
+    /// The CPU has a unit and it refused the probe or left another state.
+    Disagrees,
+}
+
+/// The fixed three-block message the unit is checked on.
+fn probe_blocks() -> [[u8; BLOCK]; 3] {
+    let mut blocks = [[0u8; BLOCK]; 3];
+    for (i, byte) in blocks.as_flattened_mut().iter_mut().enumerate() {
+        *byte = (i as u8).wrapping_mul(151).wrapping_add(17);
+    }
+    blocks
+}
+
+/// [`UnitCheck`] of `unit`, a block function that is run on the probe from
+/// the initial state and answers whether it ran.
+fn check_unit(unit: impl FnOnce(&mut [u32; 8], &[[u8; BLOCK]]) -> bool) -> UnitCheck {
+    let blocks = probe_blocks();
+    let mut portable = INITIAL;
+    for block in &blocks {
+        compress(&mut portable, block);
+    }
+    let mut state = INITIAL;
+    if unit(&mut state, &blocks) && state == portable {
+        UnitCheck::Agrees
+    } else {
+        UnitCheck::Disagrees
+    }
+}
+
+/// What a process prints, once, when the CPU's unit disagrees.
+const DISAGREEMENT_NOTICE: &str =
+    "ojas-io: the CPU's SHA-256 instructions disagreed with the portable \
+compression on the probe message; every digest in this process runs on the portable compression \
+(correct, but several times slower). Treat this host's SHA-256 unit as faulty.";
+
+/// The check, decided once per process; a disagreement is reported once on
+/// standard error as it is found and by [`hash_unit`] and
+/// [`hash_unit_disagrees`] after.
+fn unit_check() -> UnitCheck {
+    static CHECK: OnceLock<UnitCheck> = OnceLock::new();
+    *CHECK.get_or_init(|| {
+        if ojas_simd::sha256_unit() == ojas_simd::Sha256Unit::None {
+            return UnitCheck::Absent;
+        }
+        let found = check_unit(ojas_simd::sha256_compress_blocks);
+        if found == UnitCheck::Disagrees {
+            eprintln!("{DISAGREEMENT_NOTICE}");
+        }
+        found
+    })
+}
+
+/// Whether whole blocks run on the CPU's SHA-256 unit: it exists
+/// ([`ojas_simd::sha256_unit`]) and, on a fixed three-block message, left the
+/// same state as [`compress`].
+fn hardware() -> bool {
+    unit_check() == UnitCheck::Agrees
+}
+
+/// Whether the CPU has a SHA-256 unit that disagreed with the portable
+/// compression, so this process hashes on the portable one without it. A
+/// caller that reports a run's facts records this beside [`hash_unit`].
+pub fn hash_unit_disagrees() -> bool {
+    unit_check() == UnitCheck::Disagrees
+}
+
+/// The unit this module's digests run their block function on:
+/// [`ojas_simd::Sha256Unit::name`] of the CPU's SHA-256 unit when it is used,
+/// `"portable"` on a CPU without one, and a refusal-shaped name when the CPU
+/// has one that disagreed with the portable compression (the digests are then
+/// portable, and correct, and the disagreement was reported on standard error).
+pub fn hash_unit() -> &'static str {
+    match (ojas_simd::sha256_unit(), unit_check()) {
+        (ojas_simd::Sha256Unit::None, _) | (_, UnitCheck::Absent) => "portable",
+        (unit, UnitCheck::Agrees) => unit.name(),
+        (_, UnitCheck::Disagrees) => {
+            "portable (the CPU's SHA-256 unit disagreed with the portable compression)"
+        }
+    }
+}
+
+/// `blocks` through the block function, on the CPU's unit when `hardware`.
+fn compress_blocks(state: &mut [u32; 8], blocks: &[[u8; BLOCK]], hardware: bool) {
+    if hardware && ojas_simd::sha256_compress_blocks(state, blocks) {
+        return;
+    }
+    for block in blocks {
+        compress(state, block);
+    }
+}
+
 impl Sha256 {
     pub fn new() -> Self {
         Self {
@@ -89,6 +200,17 @@ impl Sha256 {
             buf: [0; BLOCK],
             buf_len: 0,
             total_bytes: 0,
+            hardware: hardware(),
+        }
+    }
+
+    /// A state that never uses the CPU's unit: the portable oracle the
+    /// hardware digests are compared with.
+    #[cfg(test)]
+    fn portable() -> Self {
+        Self {
+            hardware: false,
+            ..Self::new()
         }
     }
 
@@ -105,13 +227,11 @@ impl Sha256 {
                 return;
             }
             let block = self.buf;
-            compress(&mut self.state, &block);
+            compress_blocks(&mut self.state, &[block], self.hardware);
             self.buf_len = 0;
         }
         let (blocks, rest) = data.as_chunks::<BLOCK>();
-        for block in blocks {
-            compress(&mut self.state, block);
-        }
+        compress_blocks(&mut self.state, blocks, self.hardware);
         self.buf[..rest.len()].copy_from_slice(rest);
         self.buf_len = rest.len();
     }
@@ -203,6 +323,18 @@ pub fn handle_sha256_hex(file: &File) -> Result<String, IoError> {
 /// would otherwise name bytes the caller's later parse of the same handle
 /// does not see.
 fn digest_exact(file: &File, len: u64, reader: &mut impl Read) -> Result<String, IoError> {
+    digest_exact_keeping(file, len, reader, None)
+}
+
+/// [`digest_exact`] that also appends every byte it hashes to `keep`, from
+/// the same chunk the hash consumed: what `keep` holds is, byte for byte, what
+/// the digest names, however the file changes while it is read.
+fn digest_exact_keeping(
+    file: &File,
+    len: u64,
+    reader: &mut impl Read,
+    mut keep: Option<&mut Vec<u8>>,
+) -> Result<String, IoError> {
     let mut chunk = Vec::new();
     let cap = usize::try_from(len).map_or(FILE_CHUNK_BYTES, |l| l.min(FILE_CHUNK_BYTES));
     chunk
@@ -221,6 +353,9 @@ fn digest_exact(file: &File, len: u64, reader: &mut impl Read) -> Result<String,
             }
             Ok(n) => {
                 hash.update(&chunk[..n]);
+                if let Some(keep) = keep.as_deref_mut() {
+                    keep.extend_from_slice(&chunk[..n]);
+                }
                 done += n as u64;
             }
             Err(e) if e.kind() == ErrorKind::Interrupted => {}
@@ -245,8 +380,9 @@ fn digest_exact(file: &File, len: u64, reader: &mut impl Read) -> Result<String,
 /// symbolic link is followed (a Hugging Face snapshot file is one); an error
 /// about a link names the path it resolves to. A missing path, a directory
 /// and any other non-regular file are errors; a zero-length file hashes to
-/// the empty message's digest. The whole file is read once: at this module's
-/// measured throughput that is seconds per GB (see `bench/sha256_throughput.rs`).
+/// the empty message's digest. The whole file is read once: about 0.4 s per GB
+/// on a CPU's SHA-256 unit, about 2.7 s per GB on the portable compression
+/// (M5 Pro; see `bench/sha256_throughput.rs` and [`hash_unit`]).
 pub fn file_sha256_hex(path: &Path) -> Result<String, IoError> {
     open_sha256_hex(path).map(|(_, hex)| hex)
 }
@@ -255,9 +391,17 @@ pub fn file_sha256_hex(path: &Path) -> Result<String, IoError> {
 /// that goes on to parse the file reads the very bytes that were hashed (a
 /// second `open` of the path could see a different file). Same errors.
 pub fn open_sha256_hex(path: &Path) -> Result<(File, String), IoError> {
-    // Opening a FIFO for reading blocks until a writer appears, so the path is
-    // judged by `stat` (which follows links) before it is opened; the handle is
-    // judged again in `handle_sha256_hex`.
+    let file = open_regular(path)?;
+    let hex = handle_sha256_hex(&file)
+        .map_err(|e| IoError::wrap(format!("{}: {}", describe(path), e.detail()), e))?;
+    Ok((file, hex))
+}
+
+/// `path` opened for reading, refused unless it names a regular file (links
+/// are followed). Opening a FIFO for reading blocks until a writer appears, so
+/// the path is judged by `stat` (which follows links) before it is opened; the
+/// handle is judged again by whoever reads it.
+fn open_regular(path: &Path) -> Result<File, IoError> {
     let meta =
         std::fs::metadata(path).map_err(|e| IoError::io(format!("{}: {e}", describe(path)), e))?;
     if !meta.is_file() {
@@ -266,10 +410,150 @@ pub fn open_sha256_hex(path: &Path) -> Result<(File, String), IoError> {
             describe(path)
         )));
     }
-    let file = File::open(path).map_err(|e| IoError::io(format!("{}: {e}", describe(path)), e))?;
-    let hex = handle_sha256_hex(&file)
+    File::open(path).map_err(|e| IoError::io(format!("{}: {e}", describe(path)), e))
+}
+
+/// A file read once, into memory, while it was hashed: the sha256 of the
+/// bytes, and those very bytes. A caller can hash a large file early and
+/// parse it later, and what it parses ([`HashedFile::safetensors`]) is the
+/// bytes the digest names, never a second read of the file.
+///
+/// Each chunk that goes through the hash is the chunk that is kept, so no
+/// write to the file at any moment (in place, with its modification time put
+/// back, through another link, or by a rename over the path) can make the
+/// parsed bytes differ from the hashed ones: the pin check and the parse see
+/// one buffer. There is no second pass over the file and no later `open`.
+/// The price is the file's size in memory for as long as the buffer lives
+/// (about 4.5 GB for a 2B base): [`HashedFile::open_with_limit`] refuses a
+/// file above a budget before it is allocated, and [`HashedFile::release`]
+/// drops the handle's own reference once every parse is done.
+///
+/// The fields are private and [`HashedFile::open`] and
+/// [`HashedFile::open_with_limit`] are the only constructors, so a
+/// `HashedFile` never pairs a digest with bytes of some other file.
+#[derive(Debug)]
+pub struct HashedFile {
+    path: PathBuf,
+    sha256: String,
+    len: u64,
+    bytes: Mutex<Option<Arc<Vec<u8>>>>,
+}
+
+impl HashedFile {
+    /// Reads `path` once, hashing and keeping each chunk. Same errors as
+    /// [`open_sha256_hex`], and a file that changes length while it is read.
+    pub fn open(path: &Path) -> Result<Self, IoError> {
+        Self::open_with_limit(path, None)
+    }
+
+    /// [`Self::open`], refusing a file longer than `limit` bytes before any
+    /// memory is allocated for it. `None` is unbounded.
+    pub fn open_with_limit(path: &Path, limit: Option<u64>) -> Result<Self, IoError> {
+        let file = open_regular(path)?;
+        let meta = file
+            .metadata()
+            .map_err(|e| IoError::io(format!("{}: metadata: {e}", describe(path)), e))?;
+        if !meta.is_file() {
+            return Err(IoError::new(format!(
+                "{}: not a regular file",
+                describe(path)
+            )));
+        }
+        let len = meta.len();
+        if let Some(limit) = limit.filter(|l| len > *l) {
+            return Err(IoError::new(format!(
+                "{}: {len} bytes exceed the {limit}-byte budget for a file held in memory",
+                describe(path)
+            )));
+        }
+        let mut bytes = Vec::new();
+        let need = usize::try_from(len).map_err(|_| {
+            IoError::new(format!(
+                "{}: {len} bytes do not fit in memory on this host",
+                describe(path)
+            ))
+        })?;
+        bytes.try_reserve_exact(need).map_err(|_| {
+            IoError::new(format!(
+                "{}: allocation of {len} bytes refused",
+                describe(path)
+            ))
+        })?;
+        let sha256 = digest_exact_keeping(
+            &file,
+            len,
+            &mut ReadAt {
+                file: &file,
+                pos: 0,
+            },
+            Some(&mut bytes),
+        )
         .map_err(|e| IoError::wrap(format!("{}: {}", describe(path), e.detail()), e))?;
-    Ok((file, hex))
+        Ok(HashedFile {
+            path: path.to_path_buf(),
+            sha256,
+            len,
+            bytes: Mutex::new(Some(Arc::new(bytes))),
+        })
+    }
+
+    /// The path the file was opened from, as given.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// The sha256 of the bytes held, 64 lowercase hex characters.
+    pub fn sha256(&self) -> &str {
+        &self.sha256
+    }
+
+    /// The unit the digest ran on ([`hash_unit`]), for a run's facts: a CPU unit
+    /// that disagreed with the portable compression shows here, not only on
+    /// standard error.
+    pub fn hash_unit(&self) -> &'static str {
+        hash_unit()
+    }
+
+    /// The length of the bytes held.
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+
+    /// Whether the file held no bytes.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// The held bytes parsed as a safetensors file ([`SafeTensors::from_bytes`]'s
+    /// validation, over the shared buffer: nothing is copied). Every read
+    /// of the result is a read of the hashed bytes. Refused once
+    /// [`Self::release`] has run.
+    pub fn safetensors(&self) -> Result<SafeTensors<'static>, IoError> {
+        let held = self
+            .bytes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+            .ok_or_else(|| {
+                IoError::new(format!(
+                    "{}: the hashed bytes were released and are no longer held",
+                    describe(&self.path)
+                ))
+            })?;
+        SafeTensors::from_shared(held)
+            .map_err(|e| IoError::wrap(format!("{}: {}", describe(&self.path), e.detail()), e))
+    }
+
+    /// Drops this handle's reference to the bytes. A reader already made by
+    /// [`Self::safetensors`] keeps its own, so the memory is freed when the
+    /// last of them is dropped; a later [`Self::safetensors`] is refused, so a
+    /// released handle is never read as if it still held the file.
+    pub fn release(&self) {
+        self.bytes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+    }
 }
 
 #[cfg(test)]
@@ -346,6 +630,43 @@ mod tests {
                 assert_eq!(h.finalize(), want, "len {len}, chunk {chunk}");
             }
         }
+    }
+
+    /// The CPU's unit and the portable compression give the same digest for
+    /// every length across the block and padding boundaries, under every
+    /// split, and on a message long enough to stream many blocks per update.
+    #[test]
+    fn the_hardware_digest_equals_the_portable_digest() {
+        for len in (0..=300).chain([4095, 4096, 4097, (1 << 20) + 13]) {
+            let data = pattern(len);
+            let mut portable = Sha256::portable();
+            portable.update(&data);
+            let want = portable.finalize();
+            for chunk in [1usize, 7, 55, 64, 65, 1000, 1 << 16] {
+                let mut h = Sha256::new();
+                for piece in data.chunks(chunk) {
+                    h.update(piece);
+                }
+                assert_eq!(h.finalize(), want, "len {len}, chunk {chunk}");
+            }
+        }
+        let mut portable = Sha256::portable();
+        portable.update(&vec![b'a'; 1_000_000]);
+        assert_eq!(to_hex(&portable.finalize()), MILLION_A);
+    }
+
+    /// On a CPU with a SHA-256 unit the digests run on it: a unit that
+    /// disagreed with the portable compression fails here, not silently.
+    #[test]
+    fn a_cpu_with_a_sha256_unit_hashes_on_it() {
+        let unit = ojas_simd::sha256_unit();
+        if unit == ojas_simd::Sha256Unit::None {
+            assert_eq!(hash_unit(), "portable");
+        } else {
+            assert_eq!(hash_unit(), unit.name());
+            assert!(Sha256::new().hardware);
+        }
+        assert!(!Sha256::portable().hardware);
     }
 
     #[test]
@@ -557,5 +878,179 @@ mod tests {
         std::os::unix::fs::symlink(dir.0.join("nowhere"), &dangling).unwrap();
         let err = file_sha256_hex(&dangling).unwrap_err();
         assert!(err.detail().contains("does not resolve"), "{err}");
+    }
+
+    /// A whole safetensors serialization of one F32 tensor `w` whose bytes
+    /// are `fill` repeated.
+    fn one_tensor_file(elems: usize, fill: u8) -> Vec<u8> {
+        let header = format!(
+            r#"{{"w":{{"dtype":"F32","shape":[{elems}],"data_offsets":[0,{}]}}}}"#,
+            elems * 4
+        );
+        let mut out = (header.len() as u64).to_le_bytes().to_vec();
+        out.extend_from_slice(header.as_bytes());
+        out.extend(std::iter::repeat_n(fill, elems * 4));
+        out
+    }
+
+    fn w_bytes(hashed: &HashedFile) -> Vec<u8> {
+        hashed.safetensors().unwrap().read_bytes("w").unwrap()
+    }
+
+    #[test]
+    fn hashed_file_parses_the_bytes_it_hashed_when_the_path_is_replaced() {
+        let dir = tmp_dir("sha-hashed-swap");
+        let path = dir.0.join("model.safetensors");
+        let first = one_tensor_file(1000, 0x11);
+        std::fs::write(&path, &first).unwrap();
+        let hashed = HashedFile::open(&path).unwrap();
+        assert_eq!(hashed.sha256(), sha256_hex(&first));
+        assert_eq!(hashed.path(), path.as_path());
+        assert_eq!(hashed.len(), first.len() as u64);
+
+        // Another file renamed over the path: the path now names other bytes.
+        let other = dir.0.join("other");
+        let second = one_tensor_file(1500, 0x5a);
+        std::fs::write(&other, &second).unwrap();
+        std::fs::rename(&other, &path).unwrap();
+        assert_eq!(file_sha256_hex(&path).unwrap(), sha256_hex(&second));
+
+        assert_eq!(w_bytes(&hashed), vec![0x11; 4000]);
+    }
+
+    /// The window the owner named: the file is rewritten in place to the same
+    /// length with its modification time put back, after the hash and before
+    /// the parse. A length-and-mtime check passes it; the bytes parsed must
+    /// still be the bytes hashed.
+    #[cfg(unix)]
+    #[test]
+    fn a_same_length_rewrite_with_the_time_restored_does_not_reach_the_parse() {
+        let dir = tmp_dir("sha-hashed-rewrite");
+        let path = dir.0.join("model.safetensors");
+        let first = one_tensor_file(1000, 0x11);
+        std::fs::write(&path, &first).unwrap();
+        let before = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let hashed = HashedFile::open(&path).unwrap();
+
+        let evil = one_tensor_file(1000, 0xee);
+        assert_eq!(evil.len(), first.len());
+        let f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        std::io::Write::write_all(&mut &f, &evil).unwrap();
+        f.set_modified(before).unwrap();
+        drop(f);
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            evil,
+            "the file was rewritten"
+        );
+
+        let st = hashed.safetensors().unwrap();
+        let got = st.read_bytes("w").unwrap();
+        assert_eq!(got, vec![0x11; 4000]);
+        assert_eq!(hashed.sha256(), sha256_hex(&first));
+    }
+
+    /// Rewrites the file's tail in place on the first read, as a writer racing
+    /// the hash, then serves the file's bytes as they are at each read.
+    #[cfg(unix)]
+    struct Rewriting<'a> {
+        file: &'a File,
+        path: &'a Path,
+        done: bool,
+    }
+
+    #[cfg(unix)]
+    impl Read for Rewriting<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if !self.done {
+                self.done = true;
+                let w = std::fs::OpenOptions::new().write(true).open(self.path)?;
+                let at = 4000u64;
+                std::os::unix::fs::FileExt::write_all_at(&w, &[0xee; 64], at)?;
+            }
+            crate::posread::read_at(self.file, buf, 0)
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn what_is_kept_is_what_the_digest_names_whatever_is_written_during_the_read() {
+        let file = tmp("sha-keep-race");
+        let data = pattern(FILE_CHUNK_BYTES * 2 + 4096);
+        std::fs::write(&file.0, &data).unwrap();
+        let open = File::open(&file.0).unwrap();
+        let len = open.metadata().unwrap().len();
+        let mut kept = Vec::new();
+        let mut r = Rewriting {
+            file: &open,
+            path: &file.0,
+            done: false,
+        };
+        let digest = digest_exact_keeping(&open, len, &mut r, Some(&mut kept)).unwrap();
+        assert_eq!(kept.len() as u64, len);
+        assert_eq!(digest, sha256_hex(&kept), "the digest is of the kept bytes");
+    }
+
+    #[test]
+    fn hashed_file_is_refused_over_its_budget_and_after_release() {
+        let dir = tmp_dir("sha-hashed-limit");
+        let path = dir.0.join("model.safetensors");
+        let bytes = one_tensor_file(10, 0x22);
+        std::fs::write(&path, &bytes).unwrap();
+        let n = bytes.len() as u64;
+        let err = HashedFile::open_with_limit(&path, Some(n - 1)).unwrap_err();
+        assert!(err.detail().contains("budget"), "{err}");
+        let hashed = HashedFile::open_with_limit(&path, Some(n)).unwrap();
+
+        // A reader made before the release keeps its own reference.
+        let kept = hashed.safetensors().unwrap();
+        hashed.release();
+        assert_eq!(kept.read_bytes("w").unwrap(), vec![0x22; 40]);
+        let err = hashed.safetensors().unwrap_err();
+        assert!(err.detail().contains("released"), "{err}");
+    }
+
+    /// A unit that leaves a wrong state, one that refuses the probe and one that
+    /// is the portable compression itself: only the last is trusted. The
+    /// disagreement is a named outcome, never a quiet "portable".
+    #[test]
+    fn a_sha_unit_that_disagrees_is_named_not_trusted() {
+        let wrong = |s: &mut [u32; 8], blocks: &[[u8; BLOCK]]| {
+            for b in blocks {
+                compress(s, b);
+            }
+            s[3] ^= 1;
+            true
+        };
+        assert_eq!(check_unit(wrong), UnitCheck::Disagrees);
+        assert_eq!(check_unit(|_, _| false), UnitCheck::Disagrees);
+        let same = |s: &mut [u32; 8], blocks: &[[u8; BLOCK]]| {
+            for b in blocks {
+                compress(s, b);
+            }
+            true
+        };
+        assert_eq!(check_unit(same), UnitCheck::Agrees);
+        assert!(DISAGREEMENT_NOTICE.contains("disagreed"));
+        // This host: the unit, when there is one, agrees, and says so at open.
+        let dir = tmp_dir("sha-hash-unit");
+        let path = dir.0.join("f");
+        std::fs::write(&path, one_tensor_file(2, 1)).unwrap();
+        let opened = HashedFile::open(&path).unwrap();
+        assert_eq!(opened.hash_unit(), hash_unit());
+        assert_eq!(
+            hash_unit_disagrees(),
+            hash_unit().contains("disagreed"),
+            "the name and the flag say the same"
+        );
+    }
+
+    #[test]
+    fn hashed_file_refuses_what_open_sha256_hex_refuses() {
+        let dir = tmp_dir("sha-hashed-refuse");
+        let err = HashedFile::open(&dir.0.join("missing")).unwrap_err();
+        assert!(!err.detail().is_empty());
+        let err = HashedFile::open(&dir.0).unwrap_err();
+        assert!(err.detail().contains("not a regular file"), "{err}");
     }
 }

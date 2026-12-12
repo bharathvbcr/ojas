@@ -30,9 +30,9 @@ use ojas_train::lappi::run_control::{ConsumedPrefix, MonotonicClock, WallClockCa
 use ojas_train::lappi::schedule::LrSchedule;
 use ojas_train::lappi::step::ParamSpec;
 use ojas_train::lappi::trainer::{
-    BatchCounts, CheckpointPolicy, ConsumedBatch, EpochSource, Hooks, HostParams, LappiTrainConfig,
-    MAX_TRAINER_JSON_BYTES, MicroBatchPlan, MicroLoss, Objective, ResumeState, SequenceWork,
-    TrainError, train, train_epochs,
+    BatchCounts, CheckpointPolicy, ConsumedBatch, EpochLink, EpochSource, Hooks, HostParams,
+    LappiTrainConfig, MAX_TRAINER_JSON_BYTES, MicroBatchPlan, MicroLoss, Objective, ResumeState,
+    SequenceWork, TrainError, train, train_epochs,
 };
 
 // ---------------------------------------------------------------- the run that writes a checkpoint
@@ -731,5 +731,182 @@ fn a_resume_cut_at_an_epoch_end_finishes_and_leaves_one_resume_point() {
         "superseded resume points remain"
     );
     ResumeState::read(&last).unwrap();
+    std::fs::remove_dir_all(root).ok();
+}
+
+/// A checkpoint of epoch 0 after `n` of its two batches, in a run of three epochs.
+fn epoch_zero_checkpoint(dir: PathBuf, n: u64) -> ResumeState {
+    let mut provider = ToyProvider::new(8, 4, 2, 42).unwrap();
+    let mut c = epochs_cfg(dir, 3);
+    c.checkpoint = Some(CheckpointPolicy {
+        dir: c.checkpoint.unwrap().dir,
+        every: 1,
+    });
+    let ckpt = train(
+        &mut provider,
+        &mut Obj::new(Vec::new()),
+        (0..n).map(|i| Ok::<_, TrainError>(Batch(i))),
+        &c,
+        &MonotonicClock::new(),
+        None,
+        &mut Hooks::default(),
+    )
+    .unwrap_or_else(|e| panic!("train: {e}"))
+    .final_checkpoint
+    .expect("a checkpoint");
+    ResumeState::read(&ckpt).unwrap()
+}
+
+/// The provider is handed only a context its checkpoint was written in, and only two resume
+/// positions stand on one: the checkpoint's own, and the start of the next epoch reached
+/// through `advance_to_epoch` from the end of the last. A position moved across an epoch by
+/// hand is refused: a mid-epoch checkpoint presented in the next epoch, and an epoch-end
+/// checkpoint moved to the next epoch without its digest chained on.
+#[test]
+fn a_checkpoint_moved_to_another_epoch_by_hand_is_refused() {
+    let root = scratch("handmoved");
+    let mut mid = epoch_zero_checkpoint(root.join("mid"), 1);
+    assert_eq!((mid.epoch, mid.next_index), (0, 1));
+    mid.epoch = 1;
+    let m = format!(
+        "{}",
+        run_epochs(root.join("mid"), 3, Some(mid)).unwrap_err()
+    );
+    assert!(m.contains("epoch"), "{m}");
+
+    let mut end = epoch_zero_checkpoint(root.join("end"), 2);
+    assert_eq!((end.epoch, end.next_index), (0, 2));
+    end.epoch_link = Some(EpochLink {
+        digest: end.consumed_digest.clone(),
+        n: 2,
+    });
+    end.epoch = 1;
+    end.next_index = 0;
+    let m = format!(
+        "{}",
+        run_epochs(root.join("end"), 3, Some(end)).unwrap_err()
+    );
+    assert!(m.contains("epoch") || m.contains("digest"), "{m}");
+    std::fs::remove_dir_all(root).ok();
+}
+
+struct DigestProvider {
+    inner: ToyProvider,
+    malformed: bool,
+}
+
+impl ojas_train::lappi::step::StepProvider for DigestProvider {
+    fn parameters(&self) -> &[ParamSpec] {
+        self.inner.parameters()
+    }
+    fn hidden_size(&self) -> usize {
+        self.inner.hidden_size()
+    }
+    fn vocab_size(&self) -> usize {
+        self.inner.vocab_size()
+    }
+    fn accumulate(
+        &mut self,
+        job: &ojas_train::lappi::step::SequenceJob<'_>,
+        mode: ojas_train::lappi::step::BankMode,
+        external: Option<&mut ojas_train::lappi::step::HiddenGrad<'_>>,
+    ) -> Result<f64, ojas_train::lappi::step::StepError> {
+        self.inner.accumulate(job, mode, external)
+    }
+    fn grad_sq_norm(&mut self) -> Result<f64, ojas_train::lappi::step::StepError> {
+        self.inner.grad_sq_norm()
+    }
+    fn supports_lr_scale(&self) -> bool {
+        self.inner.supports_lr_scale()
+    }
+    fn adamw_step(
+        &mut self,
+        hyper: &ojas_core::AdamWConfig,
+        step: u64,
+        lr_scale: &[f64],
+        weight_decay: &[f64],
+    ) -> Result<(), ojas_train::lappi::step::StepError> {
+        self.inner.adamw_step(hyper, step, lr_scale, weight_decay)
+    }
+    fn step_count(&self) -> u64 {
+        self.inner.step_count()
+    }
+    fn read_parameters(&mut self) -> Result<Vec<Vec<f32>>, ojas_train::lappi::step::StepError> {
+        self.inner.read_parameters()
+    }
+    fn describe(&self) -> String {
+        self.inner.describe()
+    }
+    fn save_state(
+        &mut self,
+        dir: &Path,
+    ) -> Result<Vec<PathBuf>, ojas_train::lappi::step::StepError> {
+        self.inner.save_state(dir)
+    }
+    fn load_state(&mut self, dir: &Path) -> Result<(), ojas_train::lappi::step::StepError> {
+        self.inner.load_state(dir)
+    }
+    fn save_state_with_digests(
+        &mut self,
+        dir: &Path,
+        context: &ojas_train::lappi::step::CheckpointContext,
+    ) -> Result<Vec<(PathBuf, Option<String>)>, ojas_train::lappi::step::StepError> {
+        let files = self.inner.save_state_with(dir, context)?;
+        Ok(files
+            .into_iter()
+            .map(|p| {
+                let d = if self.malformed {
+                    "not-a-valid-sha256".to_string()
+                } else {
+                    sha256_hex(&std::fs::read(&p).unwrap())
+                };
+                (p, Some(d))
+            })
+            .collect())
+    }
+}
+
+#[test]
+fn write_checkpoint_uses_precomputed_provider_digests_and_refuses_malformed() {
+    let root = scratch("precomputed_digests");
+    let ok_dir = root.join("ok");
+    let mut good = DigestProvider {
+        inner: ToyProvider::new(8, 4, 2, 42).unwrap(),
+        malformed: false,
+    };
+    let ckpt = train(
+        &mut good,
+        &mut Obj::new(Vec::new()),
+        (0..2).map(|n| Ok::<_, TrainError>(Batch(n))),
+        &epochs_cfg(ok_dir, 2),
+        &MonotonicClock::new(),
+        None,
+        &mut Hooks::default(),
+    )
+    .unwrap()
+    .final_checkpoint
+    .expect("a checkpoint");
+    // ResumeState::read re-hashes every provider file on disk and verifies it matches trainer.json.
+    ResumeState::read(&ckpt).unwrap();
+
+    let bad_dir = root.join("bad");
+    let mut bad = DigestProvider {
+        inner: ToyProvider::new(8, 4, 2, 42).unwrap(),
+        malformed: true,
+    };
+    let err = train(
+        &mut bad,
+        &mut Obj::new(Vec::new()),
+        (0..2).map(|n| Ok::<_, TrainError>(Batch(n))),
+        &epochs_cfg(bad_dir, 2),
+        &MonotonicClock::new(),
+        None,
+        &mut Hooks::default(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, TrainError::Refused(ref msg) if msg.contains("malformed sha256")),
+        "expected refusal for malformed precomputed digest, got {err:?}",
+    );
     std::fs::remove_dir_all(root).ok();
 }

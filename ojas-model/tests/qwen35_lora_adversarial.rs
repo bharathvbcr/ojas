@@ -137,7 +137,8 @@ fn autocast_forwards_dx_only_to_the_inner_backend() {
                 tape.leaf(tens(2, &[6, 8])).unwrap()
             };
             let y = tape.linear(x, w).unwrap();
-            tape.backward(y).unwrap();
+            let ones = Tensor::from_f32(&[1.0; 24], &[4, 6], tape.backend().budget()).unwrap();
+            tape.backward_with_grad(y, ones).unwrap();
             let (d, f) = (dx_only.load(Ordering::SeqCst), full.load(Ordering::SeqCst));
             if frozen {
                 assert_eq!((d, f), (1, 0), "region={region}: dx_only={d} full={f}");
@@ -168,8 +169,11 @@ fn autocast_dx_only_bits_equal_the_full_path_in_a_bf16_region() {
             tape.leaf(wv).unwrap()
         };
         let y = tape.linear(x, w).unwrap();
-        tape.backward(y).unwrap();
+        let gy = Tensor::from_f32(&[1.0; 5 * 7], &[5, 7], tape.backend().budget()).unwrap();
+        tape.backward_with_grad(y, gy).unwrap();
         tape.grad(x)
+            .unwrap()
+            .present()
             .unwrap()
             .to_f32_vec()
             .unwrap()

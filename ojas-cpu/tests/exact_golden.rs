@@ -26,6 +26,11 @@
 //! move. The f64 reference gates in `ops.rs` and `sliding_window.rs` hold
 //! the new gradients.
 //!
+//! `sdpa_gk` and `sdpa_gv` for `[1, 2, 300, 64]` were re-recorded when
+//! `causal_sdpa_backward` gained fixed query-row chunking (independent of
+//! thread count, reduced in ascending chunk order) for passes above
+//! `2 * TASK_WORK`; `sdpa_gq` and the smaller shapes did not move.
+//!
 //! Every digest but `ce_loss` is now plain `f32` arithmetic, `sqrt` and
 //! `exp_exact`, so it holds on every platform. `ce_loss` still takes the
 //! log-sum from libm `f32::ln`; it is checked only on Apple silicon, where it
@@ -258,8 +263,8 @@ const GOLDEN: &[(&str, u64)] = &[
     ("sdpa_fwd [1, 2, 300, 64]", 0x4eea62887d667b58),
     ("sdpa_lse [1, 2, 300, 64]", 0xb2303c82e11e1a67),
     ("sdpa_gq [1, 2, 300, 64]", 0x2f4057e424cd36f6),
-    ("sdpa_gk [1, 2, 300, 64]", 0xb976a5c53358ea12),
-    ("sdpa_gv [1, 2, 300, 64]", 0x0c34ed5022bf489d),
+    ("sdpa_gk [1, 2, 300, 64]", 0xa150384aedbc9197),
+    ("sdpa_gv [1, 2, 300, 64]", 0x970833fb8a6904bb),
     ("sdpa_fwd [2, 2, 64, 16]", 0x0ee154d24d440900),
     ("sdpa_lse [2, 2, 64, 16]", 0x6a9eb7059b4ec9d6),
     ("sdpa_gq [2, 2, 64, 16]", 0x1d3ea501f5f90084),

@@ -1040,3 +1040,90 @@ fn a_serial_pass_reserves_one_tasks_scratch_not_one_per_worker() {
     );
     assert!(grad.is_ok(), "{grad:?}");
 }
+
+#[test]
+fn gqa_chunked_backward_is_bit_identical_across_thread_counts() {
+    let cases = [
+        // B = 1, H = 8, kv_heads = 2: work = 8 * 128 * 128 * 64 = 8M >= 2 * TASK_WORK
+        // so both general and causal_sdpa split across query heads and query chunks.
+        Case::new(1, 8, 2, 128, 128, 64),
+        Case::new(1, 8, 2, 128, 128, 64).causal(None),
+        Case::new(1, 8, 2, 96, 128, 64),
+    ];
+    for (idx, c) in cases.iter().enumerate() {
+        let x = inputs(c, 900 + idx as u64);
+        let t = Built::new(c, &x);
+        let one = {
+            let be = backend(1, Numerics::Exact);
+            let (y, lse) = be
+                .attention_forward_saving(&t.q, &t.k, &t.v, t.opts(c))
+                .unwrap();
+            let g = be
+                .attention_backward(&t.q, &t.k, &t.v, &y, &lse, &t.gy, t.opts(c), false)
+                .unwrap();
+            (bits(&g.q), bits(&g.k), bits(&g.v))
+        };
+        for threads in [2usize, 4, 18] {
+            let be = backend(threads, Numerics::Exact);
+            let (y, lse) = be
+                .attention_forward_saving(&t.q, &t.k, &t.v, t.opts(c))
+                .unwrap();
+            let g = be
+                .attention_backward(&t.q, &t.k, &t.v, &y, &lse, &t.gy, t.opts(c), false)
+                .unwrap();
+            assert_eq!(
+                (bits(&g.q), bits(&g.k), bits(&g.v)),
+                one,
+                "{c:?}: attention_backward differed at {threads} threads"
+            );
+            if c.causal && c.tq == c.tk {
+                let (ry, rlse) = be.causal_sdpa_forward(&t.q, &t.k, &t.v, c.window).unwrap();
+                let (gq, gk, gv) = be
+                    .causal_sdpa_backward(&t.q, &t.k, &t.v, &ry, &rlse, &t.gy, c.window)
+                    .unwrap();
+                assert_eq!(
+                    (bits(&gq), bits(&gk), bits(&gv)),
+                    one,
+                    "{c:?}: causal_sdpa_backward differed from general at {threads} threads"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn chunked_backward_refuses_budget_without_partial_scratch() {
+    // B = 1, H = 8, kv_heads = 2, T = 128, D = 64: chunked backward needs
+    // per-task dK/dV partials in addition to the three output gradients.
+    let c = Case::new(1, 8, 2, 128, 128, 64).causal(None);
+    let x = inputs(&c, 950);
+    let t = Built::new(&c, &x);
+    let roomy = backend(4, Numerics::Exact);
+    let (y, lse) = roomy
+        .attention_forward_saving(&t.q, &t.k, &t.v, t.opts(&c))
+        .unwrap();
+    // Room for the three output gradients plus row scratch, but NOT partials.
+    let q_bytes = (c.b * c.h * c.tq * c.d * 4) as u64;
+    let kv_bytes = (c.b * c.hkv * c.tk * c.d * 4) as u64;
+    let row_scratch = (16 * 2 * c.tk * 4) as u64;
+    let tight_limit = q_bytes + 2 * kv_bytes + row_scratch;
+    for threads in [1usize, 4] {
+        let tight = CpuBackend::with_threads(Budget::new(tight_limit), threads)
+            .unwrap()
+            .with_numerics(Numerics::Exact);
+        let err = tight
+            .attention_backward(&t.q, &t.k, &t.v, &y, &lse, &t.gy, t.opts(&c), false)
+            .expect_err("general attention_backward must refuse without partial scratch");
+        assert!(
+            matches!(err, OjasError::CapacityExceeded { .. }),
+            "threads {threads}: {err:?}"
+        );
+        let err = tight
+            .causal_sdpa_backward(&t.q, &t.k, &t.v, &y, &lse, &t.gy, None)
+            .expect_err("causal_sdpa_backward must refuse without partial scratch");
+        assert!(
+            matches!(err, OjasError::CapacityExceeded { .. }),
+            "threads {threads}: {err:?}"
+        );
+    }
+}

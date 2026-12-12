@@ -1,7 +1,7 @@
 //! f64 central differences against the f32 CPU backward.
 //! Loss is the sum of the forward outputs, so the analytic seed is ones.
 
-use ojas_autograd::{central_diff, gradients_match, Tape};
+use ojas_autograd::{central_diff, gradients_match, Grad, Tape};
 use ojas_core::backend_contract::RMS_NORM_EPS;
 use ojas_core::{BackendFloat, BackendModule, Budget, OjasError, Tensor};
 use ojas_cpu::CpuBackend;
@@ -389,17 +389,32 @@ fn gradcheck_grouped_query_attention() {
     let kv = tape.leaf(k.clone()).unwrap();
     let vv = tape.leaf(v.clone()).unwrap();
     let yv = tape.causal_sdpa(qv, kv, vv, None).unwrap();
-    tape.backward(yv).unwrap();
+    tape.backward_with_grad(yv, gy).unwrap();
     assert_eq!(
-        tape.grad(qv).unwrap().to_f32_vec().unwrap(),
+        tape.grad(qv)
+            .unwrap()
+            .present()
+            .unwrap()
+            .to_f32_vec()
+            .unwrap(),
         gq.to_f32_vec().unwrap()
     );
     assert_eq!(
-        tape.grad(kv).unwrap().to_f32_vec().unwrap(),
+        tape.grad(kv)
+            .unwrap()
+            .present()
+            .unwrap()
+            .to_f32_vec()
+            .unwrap(),
         gk.to_f32_vec().unwrap()
     );
     assert_eq!(
-        tape.grad(vv).unwrap().to_f32_vec().unwrap(),
+        tape.grad(vv)
+            .unwrap()
+            .present()
+            .unwrap()
+            .to_f32_vec()
+            .unwrap(),
         gv.to_f32_vec().unwrap()
     );
 }
@@ -432,7 +447,7 @@ fn tape_clear_drops_recorded_values_and_gradients() {
     let _ = tape.silu(x).unwrap();
     tape.clear();
     assert!(tape.value(x).is_err());
-    assert!(tape.grad(x).is_none());
+    assert!(tape.grad(x).is_err());
     assert!(tape.backward(x).is_err());
 }
 
@@ -451,17 +466,20 @@ fn tape_frees_a_gradient_after_backward_consumes_it() {
         ))
         .unwrap();
     let y = tape.linear(x, w).unwrap();
-    tape.backward(y).unwrap();
+    let gy = ones(tape.backend(), tape.value(y).unwrap().shape());
+    tape.backward_with_grad(y, gy).unwrap();
     assert!(tape
         .grad(x)
+        .unwrap()
+        .present()
         .unwrap()
         .to_f32_vec()
         .unwrap()
         .iter()
         .all(|v| v.is_finite()));
-    assert!(tape.grad(w).is_some());
+    assert!(tape.grad(w).unwrap().present().is_some());
     assert!(
-        tape.grad(y).is_none(),
+        matches!(tape.grad(y).unwrap(), Grad::NotComputed),
         "the seed gradient is still stored after it was consumed"
     );
 }
@@ -486,13 +504,23 @@ fn tape_backward_matches_direct_cpu() {
     let (gx, gw) = direct
         .linear_backward(tape.value(x).unwrap(), tape.value(w).unwrap(), &gy)
         .unwrap();
-    tape.backward(y).unwrap();
+    tape.backward_with_grad(y, gy).unwrap();
     assert_eq!(
-        tape.grad(x).unwrap().to_f32_vec().unwrap(),
+        tape.grad(x)
+            .unwrap()
+            .present()
+            .unwrap()
+            .to_f32_vec()
+            .unwrap(),
         gx.to_f32_vec().unwrap()
     );
     assert_eq!(
-        tape.grad(w).unwrap().to_f32_vec().unwrap(),
+        tape.grad(w)
+            .unwrap()
+            .present()
+            .unwrap()
+            .to_f32_vec()
+            .unwrap(),
         gw.to_f32_vec().unwrap()
     );
 
@@ -505,26 +533,28 @@ fn tape_backward_matches_direct_cpu() {
         .leaf(tensor(tape.backend(), &[0.5, 0.5], &[2]))
         .unwrap();
     let mixed = tape.mul(activated, other).unwrap();
-    tape.backward(mixed).unwrap();
+    let gm = ones(&cpu, tape.value(mixed).unwrap().shape());
+    tape.backward_with_grad(mixed, gm).unwrap();
     assert!(tape
         .grad(hidden)
+        .unwrap()
+        .present()
         .unwrap()
         .to_f32_vec()
         .unwrap()
         .iter()
         .all(|v| v.is_finite()));
-    assert!(
-        tape.grad(mixed).is_none()
-            || tape
-                .grad(mixed)
-                .unwrap()
-                .to_f32_vec()
-                .unwrap()
-                .iter()
-                .all(|v| v.is_finite())
-    );
+    assert!(match tape.grad(mixed).unwrap() {
+        Grad::NotComputed => true,
+        Grad::Present(g) => g.to_f32_vec().unwrap().iter().all(|v| v.is_finite()),
+        _ => false,
+    });
 
-    match tape.value(ojas_autograd::Var(50)) {
+    let mut other_tape = Tape::new(cpu);
+    let ghost = other_tape
+        .leaf(tensor(other_tape.backend(), &[1.0], &[1]))
+        .unwrap();
+    match tape.value(ghost) {
         Err(ojas_core::OjasError::OutOfRange { .. }) => {}
         other => panic!("expected OutOfRange, got {other:?}"),
     }
@@ -561,7 +591,8 @@ fn rms_qk_norm_matches_central_diff() {
 
     let (qn, kn) = tape.rms_qk_norm(q, k, qw, kw, 1e-6).unwrap();
     let sum = tape.add(qn, kn).unwrap();
-    tape.backward(sum).unwrap();
+    let gs = ones(&cpu, tape.value(sum).unwrap().shape());
+    tape.backward_with_grad(sum, gs).unwrap();
 
     let nq = central_diff(&q0, H, |p| {
         Ok(rms_sum(&p[0..4], &qw0) + rms_sum(&p[4..8], &qw0))
@@ -580,10 +611,46 @@ fn rms_qk_norm_matches_central_diff() {
     })
     .unwrap();
 
-    check(&tape.grad(q).unwrap().to_f32_vec().unwrap(), &nq);
-    check(&tape.grad(k).unwrap().to_f32_vec().unwrap(), &nk);
-    check(&tape.grad(qw).unwrap().to_f32_vec().unwrap(), &nqw);
-    check(&tape.grad(kw).unwrap().to_f32_vec().unwrap(), &nkw);
+    check(
+        &tape
+            .grad(q)
+            .unwrap()
+            .present()
+            .unwrap()
+            .to_f32_vec()
+            .unwrap(),
+        &nq,
+    );
+    check(
+        &tape
+            .grad(k)
+            .unwrap()
+            .present()
+            .unwrap()
+            .to_f32_vec()
+            .unwrap(),
+        &nk,
+    );
+    check(
+        &tape
+            .grad(qw)
+            .unwrap()
+            .present()
+            .unwrap()
+            .to_f32_vec()
+            .unwrap(),
+        &nqw,
+    );
+    check(
+        &tape
+            .grad(kw)
+            .unwrap()
+            .present()
+            .unwrap()
+            .to_f32_vec()
+            .unwrap(),
+        &nkw,
+    );
 }
 
 #[test]
@@ -684,5 +751,14 @@ fn gradcheck_tape_tanh_then_reduce_chain() {
         Ok((row(0) + row(1)) / 2.0)
     })
     .unwrap();
-    check(&tape.grad(x).unwrap().to_f32_vec().unwrap(), &numeric);
+    check(
+        &tape
+            .grad(x)
+            .unwrap()
+            .present()
+            .unwrap()
+            .to_f32_vec()
+            .unwrap(),
+        &numeric,
+    );
 }

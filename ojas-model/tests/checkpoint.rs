@@ -44,7 +44,7 @@ fn host_params(seed: u64) -> Vec<Tensor> {
 }
 
 fn reopen(bin: &TempBin) -> TokenBin {
-    TokenBin::open_headerless(&bin.path).unwrap()
+    bin.reopen()
 }
 
 /// Every entry under `root` (not following links) with its file bytes.
@@ -237,7 +237,7 @@ fn g9_forty_steps_equal_twenty_saved_dropped_resumed_and_twenty_more() {
 #[test]
 fn the_directory_holds_the_three_files_as_documented() {
     let dir = TempDir::new();
-    let (tmp, bin) = token_bin(20_000, 256);
+    let (_tmp, bin) = token_bin(20_000, 256);
     let mut t = Trainer::new(
         exact(1 << 30),
         ModelSpec::tiny(),
@@ -250,7 +250,6 @@ fn the_directory_holds_the_three_files_as_documented() {
         t.step().unwrap();
     }
     t.save(&dir.ckpt()).unwrap();
-    drop(tmp);
 
     let mut names: Vec<String> = fs::read_dir(dir.ckpt())
         .unwrap()

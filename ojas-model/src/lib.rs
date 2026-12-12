@@ -16,6 +16,35 @@
 //!   checkpoint.
 //! - [`Trainer`]: the §3 step on any `Backend`; [`Trainer::save`] and
 //!   [`Trainer::resume_from`] for the §4 checkpoint directory.
+//!
+//! # Example
+//!
+//! ```
+//! use ojas_core::{Budget, Numerics};
+//! use ojas_cpu::{CpuBackend, LrSchedule};
+//! use ojas_data::TokenBin;
+//! use ojas_model::{init_params, ModelSpec, TrainConfig, Trainer};
+//!
+//! let spec = ModelSpec::tiny();
+//! let params = init_params(&spec, 7, &Budget::new(1 << 30))?;
+//! let backend = CpuBackend::new(Budget::new(1 << 30)).with_numerics(Numerics::Exact);
+//!
+//! let mut bytes = Vec::with_capacity(256 * 2);
+//! for i in 0..256u16 {
+//!     bytes.extend_from_slice(&((i * 5 + 3) % (spec.vocab as u16)).to_le_bytes());
+//! }
+//! let path = std::env::temp_dir().join(format!("ojas-model-doc-{}.bin", std::process::id()));
+//! std::fs::write(&path, &bytes)?;
+//! let bin = TokenBin::open_headerless(&path)?;
+//!
+//! let schedule = LrSchedule::cosine(2, 40)?;
+//! let cfg = TrainConfig::nanolab(1, 8, 1, 1337, schedule);
+//! let mut trainer = Trainer::new(backend, spec, &params, bin, cfg)?;
+//! let report = trainer.step()?;
+//! let _ = std::fs::remove_file(&path);
+//! assert!(report.loss.is_finite());
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
 
 #![forbid(unsafe_code)]
 
@@ -43,7 +72,9 @@ pub use checkpoint::{
 };
 pub use graph::{Eval, Graph};
 pub use init::{fnv1a, init_params, init_values};
-pub use load::{load_model, load_params, load_spec, COMPILED_PREFIX, LM_HEAD};
+pub use load::{
+    load_model, load_model_from_path, load_params, load_spec, COMPILED_PREFIX, LM_HEAD,
+};
 pub use names::{
     param_bytes, param_count, param_table, BlockParams, Init, ModelParams, ParamInfo, BLOCK_PARAMS,
     INIT_STD,
@@ -56,7 +87,7 @@ pub use trainer::{
     NANOLAB_ADAM_LR, NANOLAB_GRAD_CLIP, NANOLAB_MATRIX_LR,
 };
 
-/// Commonly used model, graph, and trainer types.
+/// Curated user-facing model, graph, and trainer types for `ojas-model`.
 pub mod prelude {
     pub use crate::{
         init_params, load_model, load_params, load_spec, ActivationCheckpoint, Eval, Graph,

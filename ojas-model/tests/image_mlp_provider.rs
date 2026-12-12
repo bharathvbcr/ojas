@@ -30,8 +30,8 @@ use ojas_train::lappi::step::{
     AdamWConfig, BankMode, CheckpointContext, RowTargets, SequenceJob, StepError, StepProvider,
 };
 use ojas_train::lappi::trainer::{
-    train, CheckpointPolicy, ConsumedBatch, Hooks, LappiTrainConfig, Objective, ResumeState,
-    TrainError, TrainResult,
+    train, train_epochs, CheckpointPolicy, ConsumedBatch, EpochSource, Hooks, LappiTrainConfig,
+    Objective, ResumeState, TrainError, TrainResult,
 };
 
 const N: usize = 96;
@@ -250,6 +250,44 @@ fn resume_is_bit_identical<B: Backend>(make: impl Fn() -> B) -> Vec<f64> {
 fn six_straight_steps_equal_three_a_checkpoint_a_fresh_provider_and_three_more() {
     let l = resume_is_bit_identical(cpu);
     eprintln!("cpu per-step losses: {l:?}");
+}
+
+/// The classifier's checkpoint records the seed, epoch and consumed digest it was cut at and its
+/// resume refuses any other, so a run of more than one epoch crosses each boundary only if the
+/// loop hands it the context the epoch-end checkpoint was written in (not the next epoch's).
+#[test]
+fn two_epochs_checkpointing_every_step_cross_the_boundary() {
+    let set = image_set();
+    let count = EpochBatches::new(&set, sampler_config(), 0)
+        .unwrap()
+        .count() as u64;
+    let tmp = Tmp::new();
+    let mut cfg = config(
+        2 * count,
+        Some(CheckpointPolicy {
+            dir: tmp.0.join("checkpoints"),
+            every: 1,
+        }),
+    );
+    cfg.epochs = 2;
+    let mut p = ImageMlpProvider::open(cpu(), spec()).unwrap();
+    let r = train_epochs(
+        &mut p,
+        &mut ClassificationObjective::new(),
+        |epoch| {
+            Ok(EpochSource {
+                batches: EpochBatches::new(&set, sampler_config(), epoch)?,
+                count,
+            })
+        },
+        &cfg,
+        &MonotonicClock::new(),
+        None,
+        &mut Hooks::default(),
+    )
+    .unwrap_or_else(|e| panic!("train_epochs: {e}"));
+    assert_eq!(r.optimizer_steps, 2 * count);
+    assert_eq!(p.step_count(), 2 * count);
 }
 
 #[test]

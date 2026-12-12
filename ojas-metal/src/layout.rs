@@ -66,12 +66,18 @@ pub(crate) use literal::{
     SQ_PIECE,
 };
 
+/// Output and K-slice tile side of `ojas_gemm_bf16_accum` (`16 x 16` tile,
+/// `256` threads per threadgroup). Pinned to `#define BF16_GEMM_TILE` in
+/// `kernels/ojas_backend.metal` by [`source_pins`].
+#[cfg_attr(not(all(target_os = "macos", feature = "metal")), allow(dead_code))]
+pub(crate) const BF16_GEMM_TILE: usize = 16;
+
 /// The Metal source repeats three of these numbers as `#define`s. A Rust
 /// constant cannot reach it, so each line is looked up in the source text: a
 /// change on either side fails here, not as a wrong reduction on a device.
 #[cfg(test)]
 mod source_pins {
-    use super::{CONV1D_BWD_ROWS, GATED_RMS_BWD_ROWS, SQ_PIECE};
+    use super::{BF16_GEMM_TILE, CONV1D_BWD_ROWS, GATED_RMS_BWD_ROWS, SQ_PIECE};
     use crate::backend::GROUP_NORM_THREADS;
     use crate::link::RMS_W_CHUNK;
 
@@ -84,12 +90,14 @@ mod source_pins {
         let gn_threads = GROUP_NORM_THREADS;
         let gated_rms_bwd_rows = GATED_RMS_BWD_ROWS;
         let conv1d_bwd_rows = CONV1D_BWD_ROWS;
+        let bf16_gemm_tile = BF16_GEMM_TILE;
         for line in [
             format!("#define NORM_CHUNK {norm_chunk}u"),
             format!("#define RMS_W_CHUNK {rms_w_chunk}u"),
             format!("#define GN_THREADS {gn_threads}u"),
             format!("#define GATED_RMS_BWD_ROWS {gated_rms_bwd_rows}u"),
             format!("#define CONV1D_BWD_ROWS {conv1d_bwd_rows}u"),
+            format!("#define BF16_GEMM_TILE {bf16_gemm_tile}u"),
         ] {
             assert!(
                 SOURCE.contains(&line),

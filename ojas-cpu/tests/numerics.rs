@@ -378,7 +378,9 @@ fn fast_gemm_off_accelerate_is_the_ascending_fma_chain() {
         let fast = backend(threads, Numerics::Fast);
         let mut checked = 0;
         for &(rows, kin, nout) in &DISPATCH {
-            if cfg!(target_os = "macos") && rows * kin * nout >= ojas_cpu::FAST_WHOLE_CALL_MACS {
+            if cfg!(any(target_os = "macos", feature = "cblas"))
+                && rows * kin * nout >= ojas_cpu::FAST_WHOLE_CALL_MACS
+            {
                 continue;
             }
             checked += 1;
@@ -411,7 +413,7 @@ fn fast_gemm_without_fma_is_the_two_rounding_chain_below_the_cutoff() {
         let mut checked = 0;
         for &(rows, kin, nout) in &DISPATCH {
             let whole = rows * kin * nout >= ojas_cpu::FAST_WHOLE_CALL_MACS;
-            if whole && cfg!(target_os = "macos") {
+            if whole && cfg!(any(target_os = "macos", feature = "cblas")) {
                 continue;
             }
             checked += 1;

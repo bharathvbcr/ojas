@@ -24,6 +24,7 @@ fn identity(base: &std::path::Path) -> BaseIdentity {
     BaseIdentity {
         file_name: "model.safetensors".to_string(),
         sha256: open_sha256_hex(base).unwrap().1,
+        shards: Vec::new(),
         quantizer: None,
     }
 }
@@ -59,6 +60,7 @@ fn bench_one_step() {
         spec: spec(),
         prefix: PREFIX.to_string(),
         base_path: base.clone(),
+        base_file: None,
         base_id: identity(&base),
         linears: DType::F32,
         table: DType::F32,

@@ -14,6 +14,8 @@ Tensors stay device-resident between ops. `MetalBackend` is driven through the `
 
 ```mermaid
 flowchart TD
+    accTitle: Metal 4 device-resident forward, backward, and optimizer pipeline
+    accDescr: Shows the host autograd tape dispatching forward RMSNorm, tessl GEMM, RoPE, FlashAttention-2, custom MSL gating, and LM head ops followed by fused cross-entropy, backward passes, and in-place AdamW on GPU with explicit host readback only on sync.
     subgraph Host["Host CPU Runtime"]
         Tape["autograd Tape (Backend calls)"]
         Read["sync / download (explicit reads)"]
@@ -149,6 +151,8 @@ By default, `MetalBackend` sums and accumulates in `f32`. Callers can opt into s
 
 ```mermaid
 flowchart TD
+    accTitle: ojas-metal unified HAL and tessl runtime integration
+    accDescr: Connects ojas_core Budget, Payload Mapped views, and the MappedBuffer trait onto tessl SharedBuf, StorageModeShared BufferPool, and HostFence monotonic timeline synchronization.
     subgraph OjasStack["ojas Framework"]
         Budget["ojas_core::Budget (Authoritative Root Ledger)"]
         MappedPayload["Payload::Mapped (Zero-Copy UMA View)"]

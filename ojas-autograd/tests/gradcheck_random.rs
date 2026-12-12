@@ -458,10 +458,11 @@ fn tape_accumulates_reused_nodes() {
     let sq = tape.mul(x, x).unwrap();
     let twice = tape.add(sq, x).unwrap();
     let out = tape.add(twice, twice).unwrap();
-    tape.backward(out).unwrap();
+    let ones = Tensor::from_f32(&[1.0; 3], &[3], cpu.budget()).unwrap();
+    tape.backward_with_grad(out, ones).unwrap();
     // out = 2 * (x^2 + x), d/dx = 4x + 2.
     let want: Vec<f64> = x0.iter().map(|a| 4.0 * a + 2.0).collect();
-    check("reused", tape.grad(x).unwrap(), &want);
+    check("reused", tape.grad(x).unwrap().present().unwrap(), &want);
 }
 
 #[test]
@@ -472,24 +473,27 @@ fn tape_backward_twice_starts_from_fresh_gradients() {
     let x = tape.leaf(t(&cpu, &x0, &[2])).unwrap();
     let y = tape.silu(x).unwrap();
     let z = tape.silu(y).unwrap();
-    tape.backward(z).unwrap();
-    let first = v(tape.grad(x).unwrap());
-    tape.backward(z).unwrap();
+    let ones = || Tensor::from_f32(&[1.0; 2], &[2], cpu.budget()).unwrap();
+    tape.backward_with_grad(z, ones()).unwrap();
+    let first = v(tape.grad(x).unwrap().present().unwrap());
+    tape.clear_grads();
+    tape.backward_with_grad(z, ones()).unwrap();
     assert_eq!(
-        v(tape.grad(x).unwrap()),
+        v(tape.grad(x).unwrap().present().unwrap()),
         first,
         "repeat backward must not double-count"
     );
 
-    tape.backward(y).unwrap();
+    tape.clear_grads();
+    tape.backward_with_grad(y, ones()).unwrap();
     let want = fd(&x0, |p| silu(p).iter().sum());
     check(
         "backward(y) after backward(z)",
-        tape.grad(x).unwrap(),
+        tape.grad(x).unwrap().present().unwrap(),
         &want,
     );
     assert!(
-        tape.grad(z).is_none(),
+        matches!(tape.grad(z), Ok(ojas_autograd::Grad::NotComputed)),
         "a node above the seed has no gradient"
     );
 }
@@ -509,8 +513,14 @@ fn tape_backward_failure_leaves_no_partial_gradients() {
         other => panic!("expected NonFinite, got {other:?}"),
     }
     for var in [x, big, c, a, b] {
-        assert!(tape.grad(var).is_none(), "{var:?} kept a partial gradient");
+        assert!(
+            matches!(tape.grad(var), Ok(ojas_autograd::Grad::NotComputed)),
+            "{var:?} kept a partial gradient"
+        );
     }
+    // Mid-pass failure must also reset backward_ran so a subsequent backward is not blocked.
+    tape.backward(a).unwrap();
+    assert!(matches!(tape.grad(x), Ok(ojas_autograd::Grad::Present(_))));
 }
 
 /// Small nanolab block with tied embeddings, on the tape and in f64.
@@ -667,6 +677,8 @@ fn tape_gradcheck_tied_embedding_block() {
             });
             let grad = tape
                 .grad(vars[i])
+                .unwrap()
+                .present()
                 .unwrap_or_else(|| panic!("{name} has no gradient"));
             check(&format!("block T{t_len} C{c} {name}"), grad, &numeric);
         }
