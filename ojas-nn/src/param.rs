@@ -12,8 +12,55 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use ojas_autograd::Var;
-use ojas_core::{Backend, Budget, DType, OjasError, Tensor};
+use ojas_core::{bf16_to_f32, f32_to_bf16, Backend, Budget, DType, OjasError, Tensor};
 use ojas_io::{encode_f32_as, write_safetensors, SafeTensors, StDtype, TensorOut, TensorSource};
+
+/// Summary returned by [`ParamStore::load_safetensors_partial`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LoadReport {
+    /// Parameter names present in the file and loaded into the store.
+    pub loaded: Vec<String>,
+    /// Parameter names registered in the store that were absent from the file.
+    pub missing: Vec<String>,
+    /// Tensor names present in the file that are not registered in the store.
+    pub unexpected: Vec<String>,
+}
+
+fn host_tensor_to_f32(host: &Tensor) -> Result<Vec<f32>, OjasError> {
+    match host.dtype() {
+        DType::F32 => host.to_f32_vec(),
+        DType::Bf16 => Ok(host
+            .bf16_slice()?
+            .iter()
+            .map(|&bits| bf16_to_f32(bits))
+            .collect()),
+        other => Err(OjasError::Dtype {
+            op: "ParamStore::save_safetensors",
+            expected: DType::F32,
+            got: other,
+        }),
+    }
+}
+
+fn f32_to_host_tensor(
+    values: &[f32],
+    shape: &[usize],
+    dtype: DType,
+    budget: &Budget,
+) -> Result<Tensor, OjasError> {
+    match dtype {
+        DType::F32 => Tensor::from_f32(values, shape, budget),
+        DType::Bf16 => {
+            let bits: Vec<u16> = values.iter().map(|&v| f32_to_bf16(v)).collect();
+            Tensor::from_bf16_bits(&bits, shape, budget)
+        }
+        other => Err(OjasError::Dtype {
+            op: "ParamStore::load_safetensors",
+            expected: DType::F32,
+            got: other,
+        }),
+    }
+}
 
 #[derive(Debug)]
 struct ParamInner {
@@ -244,13 +291,31 @@ impl ParamStore {
         path: &Path,
         metadata: &BTreeMap<String, String>,
     ) -> Result<(), OjasError> {
+        self.save_safetensors_with_dtype(backend, path, metadata, StDtype::F32)
+    }
+
+    /// Export all parameters and buffers to a safetensors file encoded in
+    /// `dtype` (`StDtype::F32` or `StDtype::BF16`).
+    pub fn save_safetensors_with_dtype<B: Backend>(
+        &self,
+        backend: &B,
+        path: &Path,
+        metadata: &BTreeMap<String, String>,
+        dtype: StDtype,
+    ) -> Result<(), OjasError> {
+        if !matches!(dtype, StDtype::F32 | StDtype::BF16) {
+            return Err(OjasError::OutOfRange {
+                op: "ParamStore::save_safetensors_with_dtype",
+                detail: format!("unsupported export dtype {dtype:?}; expected F32 or BF16"),
+            });
+        }
         let mut owned: Vec<(String, Vec<u64>, Vec<u8>)> = Vec::with_capacity(self.params.len());
         for p in &self.params {
             let name = p.name();
             let host = p.with_tensor(|t| backend.download(t))?;
             let shape: Vec<u64> = host.shape().iter().map(|&d| d as u64).collect();
-            let values = host.to_f32_vec()?;
-            let bytes = encode_f32_as(StDtype::F32, &values).map_err(|e| OjasError::Backend {
+            let values = host_tensor_to_f32(&host)?;
+            let bytes = encode_f32_as(dtype, &values).map_err(|e| OjasError::Backend {
                 id: backend.id(),
                 detail: format!("save_safetensors encode '{name}': {e}"),
             })?;
@@ -260,7 +325,7 @@ impl ParamStore {
             .iter()
             .map(|(name, shape, bytes)| TensorOut {
                 name: name.as_str(),
-                dtype: StDtype::F32,
+                dtype,
                 shape: shape.as_slice(),
                 data: bytes.as_slice(),
             })
@@ -275,27 +340,59 @@ impl ParamStore {
         })
     }
 
-    /// Load all registered parameters and buffers from a safetensors file,
-    /// validating shapes and finiteness before mutating any parameter.
+    /// Load all registered parameters and buffers from a safetensors file
+    /// (supporting `F32`, `BF16`, and `F16` tensors widened to each parameter's
+    /// target dtype), validating shapes and finiteness before mutating any
+    /// parameter.
     pub fn load_safetensors<B: Backend>(
         &self,
         backend: &B,
         path: &Path,
         budget: &Budget,
     ) -> Result<(), OjasError> {
+        self.load_safetensors_partial(backend, path, budget, true)
+            .map(|_| ())
+    }
+
+    /// Load parameters and buffers from a safetensors file with configurable
+    /// `strict` key matching.
+    ///
+    /// Reads `F32`, `BF16`, and `F16` tensors via
+    /// [`SafeTensors::read_f32_widened`], converts into each parameter's target
+    /// dtype charged to `budget`, and validates shapes and finiteness
+    /// all-or-nothing before mutating any parameter. When `strict` is `false`,
+    /// missing keys are skipped and recorded in [`LoadReport::missing`].
+    pub fn load_safetensors_partial<B: Backend>(
+        &self,
+        backend: &B,
+        path: &Path,
+        budget: &Budget,
+        strict: bool,
+    ) -> Result<LoadReport, OjasError> {
         let st = SafeTensors::open(path).map_err(|e| OjasError::Backend {
             id: backend.id(),
             detail: format!("load_safetensors {}: {e}", path.display()),
         })?;
         let mut loaded: Vec<(usize, Tensor)> = Vec::with_capacity(self.params.len());
+        let mut report = LoadReport::default();
         for (i, p) in self.params.iter().enumerate() {
             let name = p.name();
             let expected_shape = p.shape();
+            let target_dtype = p.dtype();
             let expected_u64: Vec<u64> = expected_shape.iter().map(|&d| d as u64).collect();
-            let info = st.tensor_info(&name).map_err(|e| OjasError::Shape {
-                op: "ParamStore::load_safetensors",
-                detail: format!("missing tensor '{name}' in {}: {e}", path.display()),
-            })?;
+            let info = match st.tensor_info(&name) {
+                Ok(info) => info,
+                Err(e) => {
+                    if strict {
+                        return Err(OjasError::Shape {
+                            op: "ParamStore::load_safetensors",
+                            detail: format!("missing tensor '{name}' in {}: {e}", path.display()),
+                        });
+                    }
+                    report.missing.push(name);
+                    continue;
+                }
+            };
             if info.shape != expected_u64 {
                 return Err(OjasError::Shape {
                     op: "ParamStore::load_safetensors",
@@ -305,7 +402,7 @@ impl ParamStore {
                     ),
                 });
             }
-            let (_shape, values) = st.read_f32(&name).map_err(|e| OjasError::Backend {
+            let (_shape, values) = st.read_f32_widened(&name).map_err(|e| OjasError::Backend {
                 id: backend.id(),
                 detail: format!("load_safetensors '{name}': {e}"),
             })?;
@@ -314,13 +411,19 @@ impl ParamStore {
                     op: "ParamStore::load_safetensors",
                 });
             }
-            let host = Tensor::from_f32(&values, &expected_shape, budget)?;
+            let host = f32_to_host_tensor(&values, &expected_shape, target_dtype, budget)?;
             let placed = backend.upload(&host)?;
             loaded.push((i, placed));
+            report.loaded.push(name);
+        }
+        for name in st.names() {
+            if !self.index.contains_key(name) {
+                report.unexpected.push(name.to_string());
+            }
         }
         for (i, tensor) in loaded {
             self.params[i].set_tensor(tensor);
         }
-        Ok(())
+        Ok(report)
     }
 }

@@ -5,22 +5,35 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use ojas_autograd::{Tape, Var};
-use ojas_core::{stream_key, Backend, Budget, Conv2dParams, DType, OjasError, Tensor};
+use ojas_core::{f32_to_bf16, stream_key, Backend, Budget, Conv2dParams, DType, OjasError, Tensor};
 
 use crate::exec::{Eval, Executor};
 use crate::module::{AnyModule, Module};
 use crate::param::{ParamStore, Parameter};
 
-/// Helper: scale a `randn_seeded` tensor in-place on the host by `std` before
-/// registering it.
-fn init_normal(
+fn validate_param_dtype(op: &'static str, dtype: DType) -> Result<(), OjasError> {
+    match dtype {
+        DType::F32 | DType::Bf16 => Ok(()),
+        other => Err(OjasError::Dtype {
+            op,
+            expected: DType::F32,
+            got: other,
+        }),
+    }
+}
+
+/// Helper: scale a `randn_seeded` tensor in-place on the host by `std` and
+/// optionally round to `DType::Bf16` before registering it.
+fn init_normal_dtype(
     shape: &[usize],
     std: f32,
+    dtype: DType,
     seed: u64,
     name: &str,
     budget: &Budget,
 ) -> Result<Tensor, OjasError> {
     const OP: &str = "ojas_nn::init_normal";
+    validate_param_dtype(OP, dtype)?;
     if !(std.is_finite() && std > 0.0) {
         return Err(OjasError::OutOfRange {
             op: OP,
@@ -32,7 +45,19 @@ fn init_normal(
     for v in t.f32_slice_mut()? {
         *v = (f64::from(*v) * scale) as f32;
     }
-    Ok(t)
+    match dtype {
+        DType::F32 => Ok(t),
+        DType::Bf16 => {
+            let bits: Vec<u16> = t.f32_slice()?.iter().map(|&v| f32_to_bf16(v)).collect();
+            drop(t);
+            Tensor::from_bf16_bits(&bits, shape, budget)
+        }
+        other => Err(OjasError::Dtype {
+            op: OP,
+            expected: DType::F32,
+            got: other,
+        }),
+    }
 }
 
 /// Affine layer `y = x @ W^T + b` (or `x @ W^T` when `bias` is `None`).
@@ -56,6 +81,32 @@ impl Linear {
         budget: &Budget,
         store: &mut ParamStore,
     ) -> Result<Self, OjasError> {
+        Self::new_with_dtype(
+            prefix,
+            in_features,
+            out_features,
+            use_bias,
+            DType::F32,
+            seed,
+            budget,
+            store,
+        )
+    }
+
+    /// Construct a `Linear(in_features -> out_features)` layer with explicit
+    /// parameter `dtype` (`DType::F32` or `DType::Bf16`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_dtype(
+        prefix: &str,
+        in_features: usize,
+        out_features: usize,
+        use_bias: bool,
+        dtype: DType,
+        seed: u64,
+        budget: &Budget,
+        store: &mut ParamStore,
+    ) -> Result<Self, OjasError> {
+        validate_param_dtype("Linear::new_with_dtype", dtype)?;
         if in_features == 0 || out_features == 0 {
             return Err(OjasError::Shape {
                 op: "Linear::new",
@@ -66,11 +117,18 @@ impl Linear {
         }
         let std = (1.0f64 / (in_features as f64).sqrt()) as f32;
         let w_name = format!("{prefix}.weight");
-        let w = init_normal(&[out_features, in_features], std, seed, &w_name, budget)?;
+        let w = init_normal_dtype(
+            &[out_features, in_features],
+            std,
+            dtype,
+            seed,
+            &w_name,
+            budget,
+        )?;
         let weight = store.register(w_name, w)?;
         let bias = if use_bias {
             let b_name = format!("{prefix}.bias");
-            let b = Tensor::zeros(&[out_features], DType::F32, budget)?;
+            let b = Tensor::zeros(&[out_features], dtype, budget)?;
             Some(store.register(b_name, b)?)
         } else {
             None
@@ -106,6 +164,29 @@ impl Embedding {
         budget: &Budget,
         store: &mut ParamStore,
     ) -> Result<Self, OjasError> {
+        Self::new_with_dtype(
+            prefix,
+            vocab_size,
+            embed_dim,
+            DType::F32,
+            seed,
+            budget,
+            store,
+        )
+    }
+
+    /// Construct an `Embedding` table with explicit parameter `dtype`
+    /// (`DType::F32` or `DType::Bf16`).
+    pub fn new_with_dtype(
+        prefix: &str,
+        vocab_size: usize,
+        embed_dim: usize,
+        dtype: DType,
+        seed: u64,
+        budget: &Budget,
+        store: &mut ParamStore,
+    ) -> Result<Self, OjasError> {
+        validate_param_dtype("Embedding::new_with_dtype", dtype)?;
         if vocab_size == 0 || embed_dim == 0 {
             return Err(OjasError::Shape {
                 op: "Embedding::new",
@@ -115,7 +196,7 @@ impl Embedding {
             });
         }
         let w_name = format!("{prefix}.weight");
-        let w = init_normal(&[vocab_size, embed_dim], 0.02, seed, &w_name, budget)?;
+        let w = init_normal_dtype(&[vocab_size, embed_dim], 0.02, dtype, seed, &w_name, budget)?;
         let weight = store.register(w_name, w)?;
         Ok(Self { weight })
     }
@@ -126,8 +207,23 @@ impl Embedding {
         exec: &mut E,
         ids: &Tensor,
     ) -> Result<E::Value, OjasError> {
+        let ids_val = exec.constant(ids.clone())?;
+        self.forward(exec, ids_val)
+    }
+}
+
+impl Module for Embedding {
+    fn forward<E: Executor>(&self, exec: &mut E, input: E::Value) -> Result<E::Value, OjasError> {
+        let got = exec.dtype_of(&input)?;
+        if got != DType::U32 {
+            return Err(OjasError::Dtype {
+                op: "Embedding::forward",
+                expected: DType::U32,
+                got,
+            });
+        }
         let table = exec.param(&self.weight)?;
-        exec.embedding(&table, ids)
+        exec.embedding(&table, &input)
     }
 }
 
@@ -147,14 +243,28 @@ impl LayerNorm {
         budget: &Budget,
         store: &mut ParamStore,
     ) -> Result<Self, OjasError> {
+        Self::new_with_dtype(prefix, dim, eps, DType::F32, budget, store)
+    }
+
+    /// Construct a `LayerNorm` layer with explicit parameter `dtype`
+    /// (`DType::F32` or `DType::Bf16`).
+    pub fn new_with_dtype(
+        prefix: &str,
+        dim: usize,
+        eps: f32,
+        dtype: DType,
+        budget: &Budget,
+        store: &mut ParamStore,
+    ) -> Result<Self, OjasError> {
+        validate_param_dtype("LayerNorm::new_with_dtype", dtype)?;
         if dim == 0 {
             return Err(OjasError::Shape {
                 op: "LayerNorm::new",
                 detail: "dim must be > 0".to_string(),
             });
         }
-        let w = Tensor::ones(&[dim], DType::F32, budget)?;
-        let b = Tensor::zeros(&[dim], DType::F32, budget)?;
+        let w = Tensor::ones(&[dim], dtype, budget)?;
+        let b = Tensor::zeros(&[dim], dtype, budget)?;
         let weight = store.register(format!("{prefix}.weight"), w)?;
         let bias = store.register(format!("{prefix}.bias"), b)?;
         Ok(Self { weight, bias, eps })
@@ -184,13 +294,27 @@ impl RmsNorm {
         budget: &Budget,
         store: &mut ParamStore,
     ) -> Result<Self, OjasError> {
+        Self::new_with_dtype(prefix, dim, eps, DType::F32, budget, store)
+    }
+
+    /// Construct an `RmsNorm` layer with explicit parameter `dtype`
+    /// (`DType::F32` or `DType::Bf16`).
+    pub fn new_with_dtype(
+        prefix: &str,
+        dim: usize,
+        eps: f32,
+        dtype: DType,
+        budget: &Budget,
+        store: &mut ParamStore,
+    ) -> Result<Self, OjasError> {
+        validate_param_dtype("RmsNorm::new_with_dtype", dtype)?;
         if dim == 0 {
             return Err(OjasError::Shape {
                 op: "RmsNorm::new",
                 detail: "dim must be > 0".to_string(),
             });
         }
-        let w = Tensor::ones(&[dim], DType::F32, budget)?;
+        let w = Tensor::ones(&[dim], dtype, budget)?;
         let weight = store.register(format!("{prefix}.weight"), w)?;
         Ok(Self { weight, eps })
     }
@@ -224,6 +348,36 @@ impl Conv2d {
         budget: &Budget,
         store: &mut ParamStore,
     ) -> Result<Self, OjasError> {
+        Self::new_with_dtype(
+            prefix,
+            in_channels,
+            out_channels,
+            kernel_size,
+            params,
+            use_bias,
+            DType::F32,
+            seed,
+            budget,
+            store,
+        )
+    }
+
+    /// Construct a `Conv2d` layer with explicit parameter `dtype`
+    /// (`DType::F32` or `DType::Bf16`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_dtype(
+        prefix: &str,
+        in_channels: usize,
+        out_channels: usize,
+        kernel_size: [usize; 2],
+        params: Conv2dParams,
+        use_bias: bool,
+        dtype: DType,
+        seed: u64,
+        budget: &Budget,
+        store: &mut ParamStore,
+    ) -> Result<Self, OjasError> {
+        validate_param_dtype("Conv2d::new_with_dtype", dtype)?;
         if in_channels == 0
             || out_channels == 0
             || kernel_size[0] == 0
@@ -250,9 +404,10 @@ impl Conv2d {
             })?;
         let std = (1.0f64 / (fan_in as f64).sqrt()) as f32;
         let w_name = format!("{prefix}.weight");
-        let w = init_normal(
+        let w = init_normal_dtype(
             &[out_channels, in_per_group, kernel_size[0], kernel_size[1]],
             std,
+            dtype,
             seed,
             &w_name,
             budget,
@@ -260,7 +415,7 @@ impl Conv2d {
         let weight = store.register(w_name, w)?;
         let bias = if use_bias {
             let b_name = format!("{prefix}.bias");
-            let b = Tensor::zeros(&[out_channels], DType::F32, budget)?;
+            let b = Tensor::zeros(&[out_channels], dtype, budget)?;
             Some(store.register(b_name, b)?)
         } else {
             None
@@ -308,6 +463,29 @@ impl BatchNorm2d {
         budget: &Budget,
         store: &mut ParamStore,
     ) -> Result<Self, OjasError> {
+        Self::new_with_dtype(
+            prefix,
+            num_features,
+            momentum,
+            eps,
+            DType::F32,
+            budget,
+            store,
+        )
+    }
+
+    /// Construct a `BatchNorm2d` layer with explicit affine parameter `dtype`
+    /// (`DType::F32` or `DType::Bf16`). Running statistics remain `DType::F32`.
+    pub fn new_with_dtype(
+        prefix: &str,
+        num_features: usize,
+        momentum: f32,
+        eps: f32,
+        dtype: DType,
+        budget: &Budget,
+        store: &mut ParamStore,
+    ) -> Result<Self, OjasError> {
+        validate_param_dtype("BatchNorm2d::new_with_dtype", dtype)?;
         if num_features == 0 {
             return Err(OjasError::Shape {
                 op: "BatchNorm2d::new",
@@ -316,11 +494,11 @@ impl BatchNorm2d {
         }
         let weight = store.register(
             format!("{prefix}.weight"),
-            Tensor::ones(&[num_features], DType::F32, budget)?,
+            Tensor::ones(&[num_features], dtype, budget)?,
         )?;
         let bias = store.register(
             format!("{prefix}.bias"),
-            Tensor::zeros(&[num_features], DType::F32, budget)?,
+            Tensor::zeros(&[num_features], dtype, budget)?,
         )?;
         let running_mean = store.register_buffer(
             format!("{prefix}.running_mean"),
@@ -375,6 +553,30 @@ impl GroupNorm {
         budget: &Budget,
         store: &mut ParamStore,
     ) -> Result<Self, OjasError> {
+        Self::new_with_dtype(
+            prefix,
+            num_groups,
+            num_channels,
+            eps,
+            DType::F32,
+            budget,
+            store,
+        )
+    }
+
+    /// Construct a `GroupNorm` layer with explicit parameter `dtype`
+    /// (`DType::F32` or `DType::Bf16`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_dtype(
+        prefix: &str,
+        num_groups: usize,
+        num_channels: usize,
+        eps: f32,
+        dtype: DType,
+        budget: &Budget,
+        store: &mut ParamStore,
+    ) -> Result<Self, OjasError> {
+        validate_param_dtype("GroupNorm::new_with_dtype", dtype)?;
         if num_groups == 0 || num_channels == 0 || !num_channels.is_multiple_of(num_groups) {
             return Err(OjasError::Shape {
                 op: "GroupNorm::new",
@@ -385,11 +587,11 @@ impl GroupNorm {
         }
         let weight = store.register(
             format!("{prefix}.weight"),
-            Tensor::ones(&[num_channels], DType::F32, budget)?,
+            Tensor::ones(&[num_channels], dtype, budget)?,
         )?;
         let bias = store.register(
             format!("{prefix}.bias"),
-            Tensor::zeros(&[num_channels], DType::F32, budget)?,
+            Tensor::zeros(&[num_channels], dtype, budget)?,
         )?;
         Ok(Self {
             weight,

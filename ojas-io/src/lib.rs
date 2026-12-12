@@ -51,6 +51,7 @@
 
 mod affine;
 mod checkpoint;
+mod checkpoint_dir;
 mod error;
 pub mod half;
 pub mod json;
@@ -69,6 +70,11 @@ pub use affine::{affine_spec_from_config, read_affine_quantized, AffineLoadError
 pub use checkpoint::{
     checkpoint_file_len, decode_checkpoint, encode_checkpoint, read_checkpoint,
     read_checkpoint_from, write_checkpoint, MAX_CHECKPOINT_BYTES,
+};
+pub use checkpoint_dir::{
+    check_checkpoint_target_dir, check_three_file_checkpoint_target, checkpoint_staging_parent,
+    recover_checkpoint_dir, save_checkpoint_dir, CheckpointDirError, DISK_SLACK_PER_FILE,
+    MODEL_FILE, OPTIM_FILE, RUN_METADATA_KEY, STATE_FILE, STEP_METADATA_KEY,
 };
 pub use error::IoError;
 pub use half::{bf16_to_f32, f16_to_f32, f32_to_bf16, f32_to_f16, widen_in_place};

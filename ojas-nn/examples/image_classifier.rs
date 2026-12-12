@@ -1,7 +1,7 @@
 //! Multi-layer CNN image classifier with >256 classes (300 classes) trained on
 //! `CpuBackend` using `ojas-nn` modules, `AdamW`, and `Trainer`.
 
-use ojas_core::{AdamWConfig, Budget, Conv2dParams, Tensor};
+use ojas_core::{AdamWConfig, AutocastMode, Budget, Conv2dParams, Tensor};
 use ojas_cpu::CpuBackend;
 use ojas_nn::{
     AdamW, BatchNorm2d, Conv2d, Eval, Flatten, GroupNorm, Linear, LrSchedule, ParamStore, Relu,
@@ -47,6 +47,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         grad_accum_steps: 1,
         max_grad_norm: Some(5.0),
         lr_schedule: LrSchedule::Constant(5e-2),
+        autocast: AutocastMode::Off,
     };
     let mut trainer = Trainer::new(backend, opt, cfg)?;
 

@@ -1,7 +1,7 @@
 //! Continuous regression MLP trained with `mse_loss`, `AdamW`, and `Trainer`
 //! on `CpuBackend`.
 
-use ojas_core::{AdamWConfig, Budget, Tensor};
+use ojas_core::{AdamWConfig, AutocastMode, Budget, Tensor};
 use ojas_cpu::CpuBackend;
 use ojas_nn::{
     AdamW, Eval, Gelu, LayerNorm, Linear, LrSchedule, ParamStore, RmsNorm, Sequential, Silu,
@@ -53,6 +53,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             warmup_steps: 5,
             total_steps: 50,
         },
+        autocast: AutocastMode::Off,
     };
     let mut trainer = Trainer::new(backend, opt, cfg)?;
 

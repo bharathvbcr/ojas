@@ -59,12 +59,11 @@ use std::path::{Path, PathBuf};
 use ojas_core::{Budget, OjasError, Tensor};
 use ojas_io::sha256::{open_sha256_hex, sha256_hex, to_hex, HashedFile, Sha256};
 use ojas_io::{
-    parse_json, recover_replaced_dir, replace_dir_with_if, AffineLoadError, CheckpointView,
-    IoError, JsonObj, JsonValue, SafeTensors, SafeTensorsWriter, StDtype, TensorSpec,
-    INDEX_FILE_NAME,
+    check_checkpoint_target_dir, parse_json, recover_replaced_dir, replace_dir_with_if,
+    AffineLoadError, CheckpointView, IoError, JsonObj, JsonValue, SafeTensors, SafeTensorsWriter,
+    StDtype, TensorSpec, INDEX_FILE_NAME,
 };
 
-use crate::checkpoint::check_target_dir;
 use crate::init::{fnv1a, fnv1a_extend};
 use crate::lora::LoraConfig;
 
@@ -1314,10 +1313,11 @@ pub fn write_adapter_checkpoint_with_digests(
     let swapped = replace_dir_with_if(
         dir,
         |existing| {
-            check_target_dir(existing, &[ADAPTERS_FILE, MOMENTS_FILE], ADAPTERS_FILE).map_err(|d| {
-                *refused.borrow_mut() = Some(d.clone());
-                IoError::new(d)
-            })
+            check_checkpoint_target_dir(existing, &[ADAPTERS_FILE, MOMENTS_FILE], ADAPTERS_FILE)
+                .map_err(|d| {
+                    *refused.borrow_mut() = Some(d.clone());
+                    IoError::new(d)
+                })
         },
         |stage| {
             let (pair, adapters_sha) =

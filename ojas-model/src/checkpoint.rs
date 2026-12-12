@@ -27,10 +27,8 @@
 //! exactly the expected ones. Only then are tensors streamed in, one at a
 //! time, and the trainer built. A refusal leaves nothing behind.
 
-use std::cell::RefCell;
-use std::ffi::OsStr;
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{File, OpenOptions};
 use std::io::BufWriter;
 use std::path::Path;
 
@@ -38,26 +36,18 @@ use ojas_core::{Backend, CheckpointV1, DType, OjasError, OptimizerCheckpoint, Te
 use ojas_cpu::OptimGroup;
 use ojas_data::{SamplerRngState, TokenBin};
 use ojas_io::{
-    checkpoint_file_len, quote, read_checkpoint_from, recover_replaced_dir, replace_dir_with_if,
-    safetensors_file_len, write_checkpoint, IoError, SafeTensors, SafeTensorsWriter, StDtype,
-    TensorSpec,
+    check_three_file_checkpoint_target, checkpoint_file_len, checkpoint_staging_parent, quote,
+    read_checkpoint_from, recover_checkpoint_dir, safetensors_file_len, save_checkpoint_dir,
+    write_checkpoint, CheckpointDirError, IoError, SafeTensors, SafeTensorsWriter, StDtype,
+    TensorSpec, DISK_SLACK_PER_FILE,
 };
+pub use ojas_io::{MODEL_FILE, OPTIM_FILE, RUN_METADATA_KEY, STATE_FILE, STEP_METADATA_KEY};
 
 use crate::json::flat_object;
 use crate::names::{param_table, ParamInfo};
 use crate::spec::{ModelSpec, SPEC_METADATA_KEY};
 use crate::trainer::{Moments, Slot, TrainConfig, Trainer};
 
-/// Weights file of a checkpoint directory.
-pub const MODEL_FILE: &str = "model.safetensors";
-/// Optimizer-moment file of a checkpoint directory.
-pub const OPTIM_FILE: &str = "optim.safetensors";
-/// Checkpoint v1 state file of a checkpoint directory.
-pub const STATE_FILE: &str = "state.ojck";
-/// Safetensors metadata key holding the completed step count, in decimal.
-pub const STEP_METADATA_KEY: &str = "ojas.step";
-/// Safetensors metadata key holding the run id.
-pub const RUN_METADATA_KEY: &str = "ojas.run";
 /// `format` of the state file's config object.
 pub const STATE_FORMAT: &str = "ojas-train-v1";
 /// Keys of the state file's config object, all strings, all required.
@@ -133,10 +123,6 @@ impl std::error::Error for SaveError {}
 /// the caller's cancel message.
 pub type SavePoll<'a> = &'a mut dyn FnMut() -> Result<(), String>;
 
-/// The file Finder drops into a directory it has opened. [`check_save_target`]
-/// lets it ride along, as a regular file only.
-const FINDER_FILE: &str = ".DS_Store";
-
 /// May `dir`, an existing directory, be replaced by a checkpoint? Only an
 /// empty one, or one that holds [`STATE_FILE`] and nothing outside
 /// {[`MODEL_FILE`], [`OPTIM_FILE`], [`STATE_FILE`]}, each a regular file.
@@ -153,64 +139,7 @@ const FINDER_FILE: &str = ".DS_Store";
 /// [`Trainer::save`] runs this under the replace lock, so no writer that
 /// takes that lock can change the directory between this check and the swap.
 pub fn check_save_target(dir: &Path) -> Result<(), String> {
-    check_target_dir(dir, &[MODEL_FILE, OPTIM_FILE, STATE_FILE], STATE_FILE)
-}
-
-/// [`check_save_target`] for any checkpoint layout: `files` are the names it
-/// may hold and `marker` the one of them that proves a directory is a
-/// checkpoint. The adapter checkpoint ([`crate::qwen35::adapters`]) shares it.
-pub(crate) fn check_target_dir(dir: &Path, files: &[&str], marker: &str) -> Result<(), String> {
-    let what = dir.display();
-    let listed = files.join(", ");
-    let refuse = |why: String| {
-        Err(format!(
-            "{what}: {why}; SAVE replaces only an absent path, an empty directory or an \
-             earlier checkpoint ({listed}) and left it as it was"
-        ))
-    };
-    let entries = match fs::read_dir(dir) {
-        Ok(entries) => entries,
-        Err(e) => return refuse(format!("the directory cannot be listed ({e})")),
-    };
-    let mut held = 0usize;
-    let mut has_state = false;
-    for entry in entries {
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(e) => return refuse(format!("the directory cannot be listed ({e})")),
-        };
-        let name = entry.file_name();
-        if name == OsStr::new(FINDER_FILE) {
-            match entry.file_type() {
-                Ok(kind) if kind.is_file() => continue,
-                _ => return refuse(format!("{FINDER_FILE} in it is not a regular file")),
-            }
-        }
-        if !files.iter().any(|f| name == OsStr::new(f)) {
-            return refuse(format!(
-                "it is not a checkpoint directory: it holds {:?}",
-                name.to_string_lossy()
-            ));
-        }
-        match entry.file_type() {
-            Ok(kind) if kind.is_file() => {}
-            Ok(_) => {
-                return refuse(format!(
-                    "{:?} in it is not a regular file",
-                    name.to_string_lossy()
-                ))
-            }
-            Err(e) => return refuse(format!("{:?} cannot be inspected ({e})", name)),
-        }
-        has_state |= name == OsStr::new(marker);
-        held += 1;
-    }
-    if held > 0 && !has_state {
-        return refuse(format!(
-            "it is not a checkpoint directory: it has no {marker}"
-        ));
-    }
-    Ok(())
+    check_three_file_checkpoint_target(dir)
 }
 
 /// The optimizer tensors of one parameter, by its table row. The trainer
@@ -438,20 +367,6 @@ fn tensors_file_len(
         .map_err(|e| save_error(e.detail().to_string()))
 }
 
-/// Disk space allowed per checkpoint file on top of its length, for the
-/// filesystem rounding it up to whole blocks and for its directory entry.
-/// A mebibyte covers every block size in use.
-const DISK_SLACK_PER_FILE: u64 = 1 << 20;
-
-/// The directory [`replace_dir_with`] stages `dir` in: its parent, or `.`
-/// for a bare name.
-fn staging_parent(dir: &Path) -> &Path {
-    match dir.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
-    }
-}
-
 /// Write `tensors` as `F32` safetensors at `path`: each one downloaded,
 /// written in little-endian pieces of [`LE_CHUNK`] bytes, and dropped
 /// before the next is downloaded.
@@ -620,7 +535,7 @@ impl<B: Backend> Trainer<B> {
                 n.checked_add(len)?.checked_add(DISK_SLACK_PER_FILE)
             })
             .ok_or_else(|| save_error("checkpoint size overflows u64".to_string()))?;
-        let parent = staging_parent(dir);
+        let parent = checkpoint_staging_parent(dir);
         let have = free(parent).map_err(|e| {
             save_error(format!(
                 "{}: free disk space could not be read ({e}); nothing was written",
@@ -638,49 +553,23 @@ impl<B: Backend> Trainer<B> {
             ))
             .into());
         }
-        // `replace_dir_with_if` takes `IoError`s; the trainer's own error is
-        // kept here and returned as it was.
-        let failed: RefCell<Option<SaveError>> = RefCell::new(None);
-        let keep = |e: SaveError| {
-            let detail = e.to_string();
-            *failed.borrow_mut() = Some(e);
-            IoError::new(detail)
-        };
-        let poll = RefCell::new(poll);
-        let swapped = replace_dir_with_if(
+        save_checkpoint_dir(
             dir,
-            |existing| check_save_target(existing).map_err(|d| keep(SaveError::TargetRefused(d))),
+            &[MODEL_FILE, OPTIM_FILE, STATE_FILE],
+            STATE_FILE,
             |stage| {
-                let mut poll = poll.borrow_mut();
-                let written = write_tensors(
-                    backend,
-                    &stage.join(MODEL_FILE),
-                    &model,
-                    &model_meta,
-                    &mut **poll,
-                )
-                .and_then(|()| {
-                    write_tensors(
-                        backend,
-                        &stage.join(OPTIM_FILE),
-                        &optim,
-                        &optim_meta,
-                        &mut **poll,
-                    )
-                })
-                .and_then(|()| {
-                    write_checkpoint(&stage.join(STATE_FILE), &state)
-                        .map_err(|e| save_error(format!("{STATE_FILE}: {}", e.detail())).into())
-                })
-                .and_then(|()| (**poll)().map_err(SaveError::Cancelled));
-                written.map_err(keep)
+                write_tensors(backend, &stage.join(MODEL_FILE), &model, &model_meta, poll)?;
+                write_tensors(backend, &stage.join(OPTIM_FILE), &optim, &optim_meta, poll)?;
+                write_checkpoint(&stage.join(STATE_FILE), &state)
+                    .map_err(|e| save_error(format!("{STATE_FILE}: {}", e.detail())))?;
+                poll().map_err(SaveError::Cancelled)
             },
-        );
-        match (swapped, failed.into_inner()) {
-            (Ok(()), _) => Ok(()),
-            (Err(_), Some(err)) => Err(err),
-            (Err(e), None) => Err(save_error(e.detail().to_string()).into()),
-        }
+        )
+        .map_err(|err| match err {
+            CheckpointDirError::TargetRefused(d) => SaveError::TargetRefused(d),
+            CheckpointDirError::Fill(e) => e,
+            CheckpointDirError::Io(e) => save_error(e.detail().to_string()).into(),
+        })
     }
 
     /// A trainer restored from the checkpoint directory `dir` written by
@@ -698,7 +587,7 @@ impl<B: Backend> Trainer<B> {
         bin: TokenBin,
         cfg: TrainConfig,
     ) -> Result<Self, OjasError> {
-        recover_replaced_dir(dir).map_err(|e| refuse(e.detail().to_string()))?;
+        recover_checkpoint_dir(dir).map_err(|e| refuse(e.detail().to_string()))?;
         let (state, rng) = read_state(&dir.join(STATE_FILE))?;
         let saved = SavedConfig::parse(&state.config)?;
         let train = cfg.to_json();
