@@ -444,3 +444,1166 @@ fn gdn_unpack(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg
         put2(row, x0[tb + 2u * dk + dv + 1u]);
     }
 }
+
+// ============================================================================
+// 64-token chunked WY compute shaders (reusing wk, wq, wu, wd workgroup tiles;
+// <= 7 data storage buffers per dispatch, 1 workgroup of 256 threads per bh).
+// ============================================================================
+
+fn wy_row_base(bh: u32, heads: u32, time: u32, t0: u32, ri: u32, ts: u32) -> u32 {
+    let b = bh / heads;
+    let h = bh % heads;
+    return ((b * time + t0 + ri) * heads + h) * ts;
+}
+
+fn wy_out_row(bh: u32, heads: u32, time: u32, t0: u32, ri: u32) -> u32 {
+    let b = bh / heads;
+    let h = bh % heads;
+    return (b * time + t0 + ri) * heads + h;
+}
+
+// Stage 1 (fwd & bwd): build chunk-local G, exp(G), exp(G_last - G), beta,
+// M = lower_incl((Q K^T) * E), and W = (I + A)^-1 (unit lower triangular).
+// Words: 0 bh_count, 1 dk, 2 dv, 3 heads, 4 T, 5 t0, 6 len, 7 scale_bits.
+// x0 = tok. y0 = gc_bt [bh, 256], y1 = aq [bh, 64, 64], y2 = wm [bh, 64, 64].
+@compute @workgroup_size(256, 1, 1)
+fn gdn_wy_prep(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let bh = flat_group(wg, nwg);
+    if (bh >= pw(0u)) { return; }
+    let lane = lid.x;
+    let dk = pw(1u);
+    let dv = pw(2u);
+    let heads = pw(3u);
+    let time = pw(4u);
+    let t0 = pw(5u);
+    let len = pw(6u);
+    let scale = pf(7u);
+    let ts = 2u * dk + dv + 2u;
+    let gb_off = bh * 256u;
+    let mat_off = bh * 4096u;
+
+    // Prefix sum g and load beta in lane 0 (len <= 64).
+    if (lane == 0u) {
+        var acc = 0.0;
+        for (var i = 0u; i < CK; i = i + 1u) {
+            if (i < len) {
+                let tb = wy_row_base(bh, heads, time, t0, i, ts);
+                let gv = x0[tb + 2u * dk + dv];
+                let bv = x0[tb + 2u * dk + dv + 1u];
+                acc = acc + gv;
+                wu[i] = acc;
+                wu[64u + i] = exp(acc);
+                wu[192u + i] = bv;
+            } else {
+                wu[i] = acc;
+                wu[64u + i] = 0.0;
+                wu[192u + i] = 0.0;
+            }
+        }
+        let glast = wu[len - 1u];
+        for (var i = 0u; i < CK; i = i + 1u) {
+            if (i + 1u < len) {
+                wu[128u + i] = exp(glast - wu[i]);
+            } else if (i + 1u == len) {
+                wu[128u + i] = 1.0;
+            } else {
+                wu[128u + i] = 0.0;
+            }
+        }
+    }
+    workgroupBarrier();
+    y0[gb_off + lane] = wu[lane];
+
+    // 16x16 tiled Q K^T -> M in aq, and K K^T -> A^T in upper triangle of wm.
+    let ty = lane / 16u;
+    let tx = lane % 16u;
+    for (var mr = 0u; mr < CK; mr = mr + 16u) {
+        let r = mr + ty;
+        for (var mc = 0u; mc < CK; mc = mc + 16u) {
+            let c = mc + tx;
+            var acc_qk = 0.0;
+            var acc_kk = 0.0;
+            for (var kk = 0u; kk < dk; kk = kk + 16u) {
+                let kr = kk + tx;
+                let kc = kk + ty;
+                if (r < len && kr < dk) {
+                    let tb_r = wy_row_base(bh, heads, time, t0, r, ts);
+                    wk[ty * 16u + tx] = x0[tb_r + kr] * scale;
+                    wd[ty * 16u + tx] = x0[tb_r + dk + kr];
+                } else {
+                    wk[ty * 16u + tx] = 0.0;
+                    wd[ty * 16u + tx] = 0.0;
+                }
+                if (c < len && kc < dk) {
+                    let tb_c = wy_row_base(bh, heads, time, t0, c, ts);
+                    wq[ty * 16u + tx] = x0[tb_c + dk + kc];
+                } else {
+                    wq[ty * 16u + tx] = 0.0;
+                }
+                workgroupBarrier();
+                for (var p = 0u; p < 16u; p = p + 1u) {
+                    let kb = wq[p * 16u + tx];
+                    acc_qk = acc_qk + wk[ty * 16u + p] * kb;
+                    acc_kk = acc_kk + wd[ty * 16u + p] * kb;
+                }
+                workgroupBarrier();
+            }
+            if (r < len && c <= r) {
+                var e = 1.0;
+                if (c < r) {
+                    e = exp(wu[r] - wu[c]);
+                }
+                y1[mat_off + r * CK + c] = acc_qk * e;
+                if (c < r) {
+                    // Store A[r, c] in upper triangle wm[c, r] so forward sub can write W[r, c] into lower triangle.
+                    y2[mat_off + c * CK + r] = (wu[192u + r] * e) * acc_kk;
+                }
+            } else {
+                y1[mat_off + r * CK + c] = 0.0;
+            }
+            if (r == c) {
+                y2[mat_off + r * CK + c] = 1.0;
+            } else if (c < r) {
+                y2[mat_off + r * CK + c] = 0.0;
+            }
+        }
+    }
+    storageBarrier();
+    workgroupBarrier();
+
+    // Forward substitution for W = (I + A)^-1 in lower triangle of y2 (wm).
+    for (var i = 1u; i < len; i = i + 1u) {
+        if (lane < i) {
+            let j = lane;
+            var s = 0.0;
+            for (var k = j; k < i; k = k + 1u) {
+                // A[i, k] is at y2[k * CK + i]; W[k, j] is at y2[k * CK + j].
+                s = s + y2[mat_off + k * CK + i] * y2[mat_off + k * CK + j];
+            }
+            y2[mat_off + i * CK + j] = -s;
+        }
+        storageBarrier();
+        workgroupBarrier();
+    }
+
+    // Zero strict upper triangle and out-of-range rows/cols of wm.
+    for (var idx = lane; idx < 4096u; idx = idx + 256u) {
+        let r = idx / CK;
+        let c = idx % CK;
+        if (c > r || r >= len) {
+            y2[mat_off + idx] = 0.0;
+        }
+    }
+}
+
+// Forward stage 2: save S -> ckpt[c], compute X = K S and R = beta (V - exp(G) X).
+// Words: 0 bh_count, 1 dk, 2 dv, 3 heads, 4 T, 5 t0, 6 len, 7 chunks, 8 c, 9 ck_stride.
+// x0 = tok, x1 = gc_bt, x2 = finb (S). y0 = rbuf [bh, ck_stride, dv], y1 = ckptb.
+@compute @workgroup_size(256, 1, 1)
+fn gdn_wy_fwd_r(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let bh = flat_group(wg, nwg);
+    if (bh >= pw(0u)) { return; }
+    let lane = lid.x;
+    let dk = pw(1u);
+    let dv = pw(2u);
+    let heads = pw(3u);
+    let time = pw(4u);
+    let t0 = pw(5u);
+    let len = pw(6u);
+    let chunks = pw(7u);
+    let ch = pw(8u);
+    let ck_stride = pw(9u);
+    let ts = 2u * dk + dv + 2u;
+    let s_off = bh * dk * dv;
+    let ck_off = (bh * chunks + ch) * dk * dv;
+    let r_off = bh * ck_stride * dv;
+
+    wu[lane] = x1[bh * 256u + lane];
+    for (var idx = lane; idx < dk * dv; idx = idx + 256u) {
+        y1[ck_off + idx] = x2[s_off + idx];
+    }
+    workgroupBarrier();
+
+    let ty = lane / 16u;
+    let tx = lane % 16u;
+    for (var mr = 0u; mr < len; mr = mr + 16u) {
+        let r = mr + ty;
+        for (var mc = 0u; mc < dv; mc = mc + 16u) {
+            let c = mc + tx;
+            var acc = 0.0;
+            for (var kk = 0u; kk < dk; kk = kk + 16u) {
+                let kr = kk + tx;
+                let kc = kk + ty;
+                if (r < len && kr < dk) {
+                    let tb = wy_row_base(bh, heads, time, t0, r, ts);
+                    wk[ty * 16u + tx] = x0[tb + dk + kr];
+                } else {
+                    wk[ty * 16u + tx] = 0.0;
+                }
+                if (kc < dk && c < dv) {
+                    wq[ty * 16u + tx] = x2[s_off + kc * dv + c];
+                } else {
+                    wq[ty * 16u + tx] = 0.0;
+                }
+                workgroupBarrier();
+                for (var p = 0u; p < 16u; p = p + 1u) {
+                    acc = acc + wk[ty * 16u + p] * wq[p * 16u + tx];
+                }
+                workgroupBarrier();
+            }
+            if (r < len && c < dv) {
+                let tb = wy_row_base(bh, heads, time, t0, r, ts);
+                let v = x0[tb + 2u * dk + c];
+                y0[r_off + r * dv + c] = wu[192u + r] * (v - wu[64u + r] * acc);
+            }
+        }
+    }
+}
+
+// Forward & backward stage 3: D = W R ([len, len] * [len, dv]).
+// Words: 0 bh_count, 1 len, 2 dv, 3 ck_stride.
+// x0 = wm [bh, 64, 64], x1 = rbuf [bh, ck_stride, dv]. y0 = dbuf [bh, ck_stride, dv].
+@compute @workgroup_size(256, 1, 1)
+fn gdn_wy_fwd_d(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let bh = flat_group(wg, nwg);
+    if (bh >= pw(0u)) { return; }
+    let lane = lid.x;
+    let len = pw(1u);
+    let dv = pw(2u);
+    let ck_stride = pw(3u);
+    let mat_off = bh * 4096u;
+    let buf_off = bh * ck_stride * dv;
+    let ty = lane / 16u;
+    let tx = lane % 16u;
+    for (var mr = 0u; mr < len; mr = mr + 16u) {
+        let r = mr + ty;
+        for (var mc = 0u; mc < dv; mc = mc + 16u) {
+            let c = mc + tx;
+            var acc = 0.0;
+            for (var kk = 0u; kk < len; kk = kk + 16u) {
+                let kr = kk + tx;
+                let kc = kk + ty;
+                if (r < len && kr < len) {
+                    wk[ty * 16u + tx] = x0[mat_off + r * CK + kr];
+                } else {
+                    wk[ty * 16u + tx] = 0.0;
+                }
+                if (kc < len && c < dv) {
+                    wq[ty * 16u + tx] = x1[buf_off + kc * dv + c];
+                } else {
+                    wq[ty * 16u + tx] = 0.0;
+                }
+                workgroupBarrier();
+                for (var p = 0u; p < 16u; p = p + 1u) {
+                    acc = acc + wk[ty * 16u + p] * wq[p * 16u + tx];
+                }
+                workgroupBarrier();
+            }
+            if (r < len && c < dv) {
+                y0[buf_off + r * dv + c] = acc;
+            }
+        }
+    }
+}
+
+// Forward stage 4: O = exp(G) (Q S) + M D.
+// Words: 0 bh_count, 1 dk, 2 dv, 3 heads, 4 T, 5 t0, 6 len, 7 scale_bits, 8 ck_stride.
+// x0 = tok, x1 = gc_bt, x2 = finb (S), x3 = aq (M), x4 = dbuf (D). y0 = outb.
+@compute @workgroup_size(256, 1, 1)
+fn gdn_wy_fwd_o(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let bh = flat_group(wg, nwg);
+    if (bh >= pw(0u)) { return; }
+    let lane = lid.x;
+    let dk = pw(1u);
+    let dv = pw(2u);
+    let heads = pw(3u);
+    let time = pw(4u);
+    let t0 = pw(5u);
+    let len = pw(6u);
+    let scale = pf(7u);
+    let ck_stride = pw(8u);
+    let ts = 2u * dk + dv + 2u;
+    let s_off = bh * dk * dv;
+    let mat_off = bh * 4096u;
+    let d_off = bh * ck_stride * dv;
+    wu[lane] = x1[bh * 256u + lane];
+    workgroupBarrier();
+
+    let ty = lane / 16u;
+    let tx = lane % 16u;
+    for (var mr = 0u; mr < len; mr = mr + 16u) {
+        let r = mr + ty;
+        for (var mc = 0u; mc < dv; mc = mc + 16u) {
+            let c = mc + tx;
+            var acc_y = 0.0;
+            for (var kk = 0u; kk < dk; kk = kk + 16u) {
+                let kr = kk + tx;
+                let kc = kk + ty;
+                if (r < len && kr < dk) {
+                    let tb = wy_row_base(bh, heads, time, t0, r, ts);
+                    wk[ty * 16u + tx] = x0[tb + kr] * scale;
+                } else {
+                    wk[ty * 16u + tx] = 0.0;
+                }
+                if (kc < dk && c < dv) {
+                    wq[ty * 16u + tx] = x2[s_off + kc * dv + c];
+                } else {
+                    wq[ty * 16u + tx] = 0.0;
+                }
+                workgroupBarrier();
+                for (var p = 0u; p < 16u; p = p + 1u) {
+                    acc_y = acc_y + wk[ty * 16u + p] * wq[p * 16u + tx];
+                }
+                workgroupBarrier();
+            }
+            var acc_m = 0.0;
+            for (var kk = 0u; kk < len; kk = kk + 16u) {
+                let kr = kk + tx;
+                let kc = kk + ty;
+                if (r < len && kr < len) {
+                    wk[ty * 16u + tx] = x3[mat_off + r * CK + kr];
+                } else {
+                    wk[ty * 16u + tx] = 0.0;
+                }
+                if (kc < len && c < dv) {
+                    wq[ty * 16u + tx] = x4[d_off + kc * dv + c];
+                } else {
+                    wq[ty * 16u + tx] = 0.0;
+                }
+                workgroupBarrier();
+                for (var p = 0u; p < 16u; p = p + 1u) {
+                    acc_m = acc_m + wk[ty * 16u + p] * wq[p * 16u + tx];
+                }
+                workgroupBarrier();
+            }
+            if (r < len && c < dv) {
+                let row = wy_out_row(bh, heads, time, t0, r);
+                put0(row * dv + c, wu[64u + r] * acc_y + acc_m);
+            }
+        }
+    }
+}
+
+// Forward stage 5: S = exp(G_last) S + K^T (exp(G_last - G) D).
+// Words: 0 bh_count, 1 dk, 2 dv, 3 heads, 4 T, 5 t0, 6 len, 7 ck_stride.
+// x0 = tok, x1 = gc_bt, x2 = dbuf (D). y0 = finb (S in place).
+@compute @workgroup_size(256, 1, 1)
+fn gdn_wy_fwd_s(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let bh = flat_group(wg, nwg);
+    if (bh >= pw(0u)) { return; }
+    let lane = lid.x;
+    let dk = pw(1u);
+    let dv = pw(2u);
+    let heads = pw(3u);
+    let time = pw(4u);
+    let t0 = pw(5u);
+    let len = pw(6u);
+    let ck_stride = pw(7u);
+    let ts = 2u * dk + dv + 2u;
+    let s_off = bh * dk * dv;
+    let d_off = bh * ck_stride * dv;
+    wu[lane] = x1[bh * 256u + lane];
+    workgroupBarrier();
+    let e_last = wu[64u + len - 1u];
+
+    let ty = lane / 16u;
+    let tx = lane % 16u;
+    for (var mr = 0u; mr < dk; mr = mr + 16u) {
+        let r = mr + ty;
+        for (var mc = 0u; mc < dv; mc = mc + 16u) {
+            let c = mc + tx;
+            var acc = 0.0;
+            for (var kk = 0u; kk < len; kk = kk + 16u) {
+                let kr = kk + tx;
+                let kc = kk + ty;
+                if (r < dk && kr < len) {
+                    let tb = wy_row_base(bh, heads, time, t0, kr, ts);
+                    wk[ty * 16u + tx] = x0[tb + dk + r];
+                } else {
+                    wk[ty * 16u + tx] = 0.0;
+                }
+                if (kc < len && c < dv) {
+                    wq[ty * 16u + tx] = x2[d_off + kc * dv + c] * wu[128u + kc];
+                } else {
+                    wq[ty * 16u + tx] = 0.0;
+                }
+                workgroupBarrier();
+                for (var p = 0u; p < 16u; p = p + 1u) {
+                    acc = acc + wk[ty * 16u + p] * wq[p * 16u + tx];
+                }
+                workgroupBarrier();
+            }
+            if (r < dk && c < dv) {
+                let at = s_off + r * dv + c;
+                put0(at, y0[at] * e_last + acc);
+            }
+        }
+    }
+}
+
+// Backward stage 2: X = K S0, Y = Q S0, R = beta (V - exp(G) X); reports S0 finite.
+// Words: 0 bh_count, 1 dk, 2 dv, 3 heads, 4 T, 5 t0, 6 len, 7 chunks, 8 c, 9 scale_bits, 10 ck_stride.
+// x0 = tok, x1 = gc_bt, x2 = ckpt. y0 = xbuf, y1 = ybuf, y2 = rbuf.
+@compute @workgroup_size(256, 1, 1)
+fn gdn_wy_bwd_xyr(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let bh = flat_group(wg, nwg);
+    if (bh >= pw(0u)) { return; }
+    let lane = lid.x;
+    let dk = pw(1u);
+    let dv = pw(2u);
+    let heads = pw(3u);
+    let time = pw(4u);
+    let t0 = pw(5u);
+    let len = pw(6u);
+    let chunks = pw(7u);
+    let ch = pw(8u);
+    let scale = pf(9u);
+    let ck_stride = pw(10u);
+    let ts = 2u * dk + dv + 2u;
+    let ck_off = (bh * chunks + ch) * dk * dv;
+    let buf_off = bh * ck_stride * dv;
+    wu[lane] = x1[bh * 256u + lane];
+    for (var idx = lane; idx < dk * dv; idx = idx + 256u) {
+        report(x2[ck_off + idx]);
+    }
+    workgroupBarrier();
+
+    let ty = lane / 16u;
+    let tx = lane % 16u;
+    for (var mr = 0u; mr < len; mr = mr + 16u) {
+        let r = mr + ty;
+        for (var mc = 0u; mc < dv; mc = mc + 16u) {
+            let c = mc + tx;
+            var acc_x = 0.0;
+            var acc_y = 0.0;
+            for (var kk = 0u; kk < dk; kk = kk + 16u) {
+                let kr = kk + tx;
+                let kc = kk + ty;
+                if (r < len && kr < dk) {
+                    let tb = wy_row_base(bh, heads, time, t0, r, ts);
+                    wk[ty * 16u + tx] = x0[tb + dk + kr];
+                    wd[ty * 16u + tx] = x0[tb + kr] * scale;
+                } else {
+                    wk[ty * 16u + tx] = 0.0;
+                    wd[ty * 16u + tx] = 0.0;
+                }
+                if (kc < dk && c < dv) {
+                    wq[ty * 16u + tx] = x2[ck_off + kc * dv + c];
+                } else {
+                    wq[ty * 16u + tx] = 0.0;
+                }
+                workgroupBarrier();
+                for (var p = 0u; p < 16u; p = p + 1u) {
+                    let sv = wq[p * 16u + tx];
+                    acc_x = acc_x + wk[ty * 16u + p] * sv;
+                    acc_y = acc_y + wd[ty * 16u + p] * sv;
+                }
+                workgroupBarrier();
+            }
+            if (r < len && c < dv) {
+                let tb = wy_row_base(bh, heads, time, t0, r, ts);
+                let v = x0[tb + 2u * dk + c];
+                let out_i = buf_off + r * dv + c;
+                y0[out_i] = acc_x;
+                y1[out_i] = acc_y;
+                y2[out_i] = wu[192u + r] * (v - wu[64u + r] * acc_x);
+            }
+        }
+    }
+}
+
+// Backward stage 4: kds = K dS, dD = M^T dO + exp(G_last - G) kds; reports dO finite.
+// Words: 0 bh_count, 1 dk, 2 dv, 3 heads, 4 T, 5 t0, 6 len, 7 ck_stride.
+// x0 = tok, x1 = gc_bt, x2 = dob, x3 = aq (M), x4 = ds. y0 = rbuf (dD), y1 = kds.
+@compute @workgroup_size(256, 1, 1)
+fn gdn_wy_bwd_dd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let bh = flat_group(wg, nwg);
+    if (bh >= pw(0u)) { return; }
+    let lane = lid.x;
+    let dk = pw(1u);
+    let dv = pw(2u);
+    let heads = pw(3u);
+    let time = pw(4u);
+    let t0 = pw(5u);
+    let len = pw(6u);
+    let ck_stride = pw(7u);
+    let ts = 2u * dk + dv + 2u;
+    let s_off = bh * dk * dv;
+    let mat_off = bh * 4096u;
+    let buf_off = bh * ck_stride * dv;
+    wu[lane] = x1[bh * 256u + lane];
+    for (var idx = lane; idx < len * dv; idx = idx + 256u) {
+        let r = idx / dv;
+        let c = idx % dv;
+        let row = wy_out_row(bh, heads, time, t0, r);
+        report(x2[row * dv + c]);
+    }
+    workgroupBarrier();
+
+    let ty = lane / 16u;
+    let tx = lane % 16u;
+    for (var mr = 0u; mr < len; mr = mr + 16u) {
+        let r = mr + ty;
+        for (var mc = 0u; mc < dv; mc = mc + 16u) {
+            let c = mc + tx;
+            var acc_k = 0.0;
+            for (var kk = 0u; kk < dk; kk = kk + 16u) {
+                let kr = kk + tx;
+                let kc = kk + ty;
+                if (r < len && kr < dk) {
+                    let tb = wy_row_base(bh, heads, time, t0, r, ts);
+                    wk[ty * 16u + tx] = x0[tb + dk + kr];
+                } else {
+                    wk[ty * 16u + tx] = 0.0;
+                }
+                if (kc < dk && c < dv) {
+                    wq[ty * 16u + tx] = x4[s_off + kc * dv + c];
+                } else {
+                    wq[ty * 16u + tx] = 0.0;
+                }
+                workgroupBarrier();
+                for (var p = 0u; p < 16u; p = p + 1u) {
+                    acc_k = acc_k + wk[ty * 16u + p] * wq[p * 16u + tx];
+                }
+                workgroupBarrier();
+            }
+            var acc_m = 0.0;
+            for (var kk = 0u; kk < len; kk = kk + 16u) {
+                let kr = kk + tx;
+                let kc = kk + ty;
+                if (r < len && kr < len) {
+                    // M^T[r, kr] = M[kr, r]
+                    wk[ty * 16u + tx] = x3[mat_off + kr * CK + r];
+                } else {
+                    wk[ty * 16u + tx] = 0.0;
+                }
+                if (kc < len && c < dv) {
+                    let row = wy_out_row(bh, heads, time, t0, kc);
+                    wq[ty * 16u + tx] = x2[row * dv + c];
+                } else {
+                    wq[ty * 16u + tx] = 0.0;
+                }
+                workgroupBarrier();
+                for (var p = 0u; p < 16u; p = p + 1u) {
+                    acc_m = acc_m + wk[ty * 16u + p] * wq[p * 16u + tx];
+                }
+                workgroupBarrier();
+            }
+            if (r < len && c < dv) {
+                let out_i = buf_off + r * dv + c;
+                y1[out_i] = acc_k;
+                y0[out_i] = acc_m + wu[128u + r] * acc_k;
+            }
+        }
+    }
+}
+
+// Backward stage 5: dR = W^T dD.
+// Words: 0 bh_count, 1 len, 2 dv, 3 ck_stride.
+// x0 = wm [bh, 64, 64], x1 = rbuf (dD). y0 = drbuf (dR).
+@compute @workgroup_size(256, 1, 1)
+fn gdn_wy_bwd_dr(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let bh = flat_group(wg, nwg);
+    if (bh >= pw(0u)) { return; }
+    let lane = lid.x;
+    let len = pw(1u);
+    let dv = pw(2u);
+    let ck_stride = pw(3u);
+    let mat_off = bh * 4096u;
+    let buf_off = bh * ck_stride * dv;
+    let ty = lane / 16u;
+    let tx = lane % 16u;
+    for (var mr = 0u; mr < len; mr = mr + 16u) {
+        let r = mr + ty;
+        for (var mc = 0u; mc < dv; mc = mc + 16u) {
+            let c = mc + tx;
+            var acc = 0.0;
+            for (var kk = 0u; kk < len; kk = kk + 16u) {
+                let kr = kk + tx;
+                let kc = kk + ty;
+                if (r < len && kr < len) {
+                    wk[ty * 16u + tx] = x0[mat_off + kr * CK + r];
+                } else {
+                    wk[ty * 16u + tx] = 0.0;
+                }
+                if (kc < len && c < dv) {
+                    wq[ty * 16u + tx] = x1[buf_off + kc * dv + c];
+                } else {
+                    wq[ty * 16u + tx] = 0.0;
+                }
+                workgroupBarrier();
+                for (var p = 0u; p < 16u; p = p + 1u) {
+                    acc = acc + wk[ty * 16u + p] * wq[p * 16u + tx];
+                }
+                workgroupBarrier();
+            }
+            if (r < len && c < dv) {
+                y0[buf_off + r * dv + c] = acc;
+            }
+        }
+    }
+}
+
+// Backward stage 6a: P = dO D^T -> dscore = E * P (lower-incl), gbuf[t, i] = M[t, i] * P[t, i] (strict lower).
+// Words: 0 bh_count, 1 dv, 2 heads, 3 T, 4 t0, 5 len, 6 ck_stride.
+// x0 = dob, x1 = dbuf (D), x2 = gc_bt, x3 = aq (M). y0 = dscore, y1 = gbuf.
+@compute @workgroup_size(256, 1, 1)
+fn gdn_wy_bwd_p_o(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let bh = flat_group(wg, nwg);
+    if (bh >= pw(0u)) { return; }
+    let lane = lid.x;
+    let dv = pw(1u);
+    let heads = pw(2u);
+    let time = pw(3u);
+    let t0 = pw(4u);
+    let len = pw(5u);
+    let ck_stride = pw(6u);
+    let mat_off = bh * 4096u;
+    let buf_off = bh * ck_stride * dv;
+    wu[lane] = x2[bh * 256u + lane];
+    workgroupBarrier();
+
+    let ty = lane / 16u;
+    let tx = lane % 16u;
+    for (var mr = 0u; mr < CK; mr = mr + 16u) {
+        let r = mr + ty;
+        for (var mc = 0u; mc < CK; mc = mc + 16u) {
+            let c = mc + tx;
+            var acc = 0.0;
+            for (var kk = 0u; kk < dv; kk = kk + 16u) {
+                let kr = kk + tx;
+                let kc = kk + ty;
+                if (r < len && kr < dv) {
+                    let row = wy_out_row(bh, heads, time, t0, r);
+                    wk[ty * 16u + tx] = x0[row * dv + kr];
+                } else {
+                    wk[ty * 16u + tx] = 0.0;
+                }
+                if (c < len && kc < dv) {
+                    wq[ty * 16u + tx] = x1[buf_off + c * dv + kc];
+                } else {
+                    wq[ty * 16u + tx] = 0.0;
+                }
+                workgroupBarrier();
+                for (var p = 0u; p < 16u; p = p + 1u) {
+                    acc = acc + wk[ty * 16u + p] * wq[p * 16u + tx];
+                }
+                workgroupBarrier();
+            }
+            if (r < len && c <= r) {
+                var e = 1.0;
+                if (c < r) {
+                    e = exp(wu[r] - wu[c]);
+                }
+                y0[mat_off + r * CK + c] = e * acc;
+                if (c < r) {
+                    y1[mat_off + r * CK + c] = x3[mat_off + r * CK + c] * acc;
+                } else {
+                    y1[mat_off + r * CK + c] = 0.0;
+                }
+            } else {
+                y0[mat_off + r * CK + c] = 0.0;
+                if (r >= len || c >= len) {
+                    y1[mat_off + r * CK + c] = 0.0;
+                }
+            }
+        }
+    }
+}
+
+// Backward stage 6b: dP = dR D^T -> das_sym[r, c] = das_sym[c, r] = (-dP * beta[r]) * E (c < r),
+// and gbuf[c, r] = -dP * E (strict upper triangle of gbuf).
+// Words: 0 bh_count, 1 dv, 2 len, 3 ck_stride.
+// x0 = drbuf (dR), x1 = dbuf (D), x2 = gc_bt. y0 = das_sym, y1 = gbuf.
+@compute @workgroup_size(256, 1, 1)
+fn gdn_wy_bwd_p_r(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let bh = flat_group(wg, nwg);
+    if (bh >= pw(0u)) { return; }
+    let lane = lid.x;
+    let dv = pw(1u);
+    let len = pw(2u);
+    let ck_stride = pw(3u);
+    let mat_off = bh * 4096u;
+    let buf_off = bh * ck_stride * dv;
+    wu[lane] = x2[bh * 256u + lane];
+    for (var idx = lane; idx < 4096u; idx = idx + 256u) {
+        y0[mat_off + idx] = 0.0;
+    }
+    storageBarrier();
+    workgroupBarrier();
+
+    let ty = lane / 16u;
+    let tx = lane % 16u;
+    for (var mr = 0u; mr < len; mr = mr + 16u) {
+        let r = mr + ty;
+        for (var mc = 0u; mc < len; mc = mc + 16u) {
+            let c = mc + tx;
+            var acc = 0.0;
+            for (var kk = 0u; kk < dv; kk = kk + 16u) {
+                let kr = kk + tx;
+                let kc = kk + ty;
+                if (r < len && kr < dv) {
+                    wk[ty * 16u + tx] = x0[buf_off + r * dv + kr];
+                } else {
+                    wk[ty * 16u + tx] = 0.0;
+                }
+                if (c < len && kc < dv) {
+                    wq[ty * 16u + tx] = x1[buf_off + c * dv + kc];
+                } else {
+                    wq[ty * 16u + tx] = 0.0;
+                }
+                workgroupBarrier();
+                for (var p = 0u; p < 16u; p = p + 1u) {
+                    acc = acc + wk[ty * 16u + p] * wq[p * 16u + tx];
+                }
+                workgroupBarrier();
+            }
+            if (r < len && c < r) {
+                let e = exp(wu[r] - wu[c]);
+                let dae = (-acc) * e;
+                let das_v = dae * wu[192u + r];
+                y0[mat_off + r * CK + c] = das_v;
+                y0[mat_off + c * CK + r] = das_v;
+                y1[mat_off + c * CK + r] = dae;
+            }
+        }
+    }
+}
+
+// Backward stage 7a: per-row dbr = <dR, V - exp(G) X>, xr = -(exp(G) beta) <X, dR>, and dv = beta dR.
+// Words: 0 bh_count, 1 dk, 2 dv, 3 heads, 4 T, 5 t0, 6 len, 7 ck_stride.
+// x0 = tok, x1 = gc_bt, x2 = xbuf, x3 = drbuf. y0 = gterms [bh, 256], y1 = dtok.
+@compute @workgroup_size(256, 1, 1)
+fn gdn_wy_bwd_gterms_a(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let bh = flat_group(wg, nwg);
+    if (bh >= pw(0u)) { return; }
+    let lane = lid.x;
+    let dk = pw(1u);
+    let dv = pw(2u);
+    let heads = pw(3u);
+    let time = pw(4u);
+    let t0 = pw(5u);
+    let len = pw(6u);
+    let ck_stride = pw(7u);
+    let ts = 2u * dk + dv + 2u;
+    let buf_off = bh * ck_stride * dv;
+    let gt_off = bh * 256u;
+    wu[lane] = x1[bh * 256u + lane];
+    workgroupBarrier();
+
+    // Write dv = beta * dR
+    for (var idx = lane; idx < len * dv; idx = idx + 256u) {
+        let r = idx / dv;
+        let c = idx % dv;
+        let tb = wy_row_base(bh, heads, time, t0, r, ts);
+        put1(tb + 2u * dk + c, wu[192u + r] * x3[buf_off + idx]);
+    }
+    // One lane per row r < len reduces over dv (dv <= 256).
+    if (lane < len) {
+        let r = lane;
+        let e = wu[64u + r];
+        let b = wu[192u + r];
+        let tb = wy_row_base(bh, heads, time, t0, r, ts);
+        var dbr = 0.0;
+        var xr = 0.0;
+        for (var j = 0u; j < dv; j = j + 1u) {
+            let xv = x2[buf_off + r * dv + j];
+            let drv = x3[buf_off + r * dv + j];
+            let z = x0[tb + 2u * dk + j] - e * xv;
+            dbr = dbr + drv * z;
+            xr = xr + xv * drv;
+        }
+        y0[gt_off + r] = -(e * b) * xr;
+        y0[gt_off + 64u + r] = dbr;
+    } else if (lane < CK) {
+        y0[gt_off + lane] = 0.0;
+        y0[gt_off + 64u + lane] = 0.0;
+    }
+}
+
+// Backward stage 7b: add exp(G) <Y, dO> to gterms[0..64], write xs = exp(G_last - G) <kds, D> to gterms[128..192].
+// Words: 0 bh_count, 1 dv, 2 heads, 3 T, 4 t0, 5 len, 6 ck_stride.
+// x0 = dob, x1 = ybuf, x2 = kds, x3 = dbuf, x4 = gc_bt. y0 = gterms [bh, 256].
+@compute @workgroup_size(256, 1, 1)
+fn gdn_wy_bwd_gterms_b(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let bh = flat_group(wg, nwg);
+    if (bh >= pw(0u)) { return; }
+    let lane = lid.x;
+    let dv = pw(1u);
+    let heads = pw(2u);
+    let time = pw(3u);
+    let t0 = pw(4u);
+    let len = pw(5u);
+    let ck_stride = pw(6u);
+    let buf_off = bh * ck_stride * dv;
+    let gt_off = bh * 256u;
+    wu[lane] = x4[bh * 256u + lane];
+    workgroupBarrier();
+
+    if (lane < len) {
+        let r = lane;
+        let row = wy_out_row(bh, heads, time, t0, r);
+        var ydot = 0.0;
+        var xacc = 0.0;
+        for (var j = 0u; j < dv; j = j + 1u) {
+            ydot = ydot + x1[buf_off + r * dv + j] * x0[row * dv + j];
+            xacc = xacc + x2[buf_off + r * dv + j] * x3[buf_off + r * dv + j];
+        }
+        y0[gt_off + r] = y0[gt_off + r] + wu[64u + r] * ydot;
+        y0[gt_off + 128u + r] = wu[128u + r] * xacc;
+    } else if (lane < CK) {
+        y0[gt_off + 128u + lane] = 0.0;
+    }
+}
+
+// Backward stage 8a: dqh = (dscore K + exp(G) (dO S0^T)) * scale -> dtok[0..dk].
+// Words: 0 bh_count, 1 dk, 2 dv, 3 heads, 4 T, 5 t0, 6 len, 7 chunks, 8 c, 9 scale_bits.
+// x0 = tok, x1 = gc_bt, x2 = dscore, x3 = dob, x4 = ckpt. y0 = dtok.
+@compute @workgroup_size(256, 1, 1)
+fn gdn_wy_bwd_dq(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let bh = flat_group(wg, nwg);
+    if (bh >= pw(0u)) { return; }
+    let lane = lid.x;
+    let dk = pw(1u);
+    let dv = pw(2u);
+    let heads = pw(3u);
+    let time = pw(4u);
+    let t0 = pw(5u);
+    let len = pw(6u);
+    let chunks = pw(7u);
+    let ch = pw(8u);
+    let scale = pf(9u);
+    let ts = 2u * dk + dv + 2u;
+    let mat_off = bh * 4096u;
+    let ck_off = (bh * chunks + ch) * dk * dv;
+    wu[lane] = x1[bh * 256u + lane];
+    workgroupBarrier();
+
+    let ty = lane / 16u;
+    let tx = lane % 16u;
+    for (var mr = 0u; mr < len; mr = mr + 16u) {
+        let r = mr + ty;
+        for (var mc = 0u; mc < dk; mc = mc + 16u) {
+            let c = mc + tx;
+            var acc1 = 0.0;
+            for (var kk = 0u; kk < len; kk = kk + 16u) {
+                let kr = kk + tx;
+                let kc = kk + ty;
+                if (r < len && kr < len) {
+                    wk[ty * 16u + tx] = x2[mat_off + r * CK + kr];
+                } else {
+                    wk[ty * 16u + tx] = 0.0;
+                }
+                if (kc < len && c < dk) {
+                    let tb = wy_row_base(bh, heads, time, t0, kc, ts);
+                    wq[ty * 16u + tx] = x0[tb + dk + c];
+                } else {
+                    wq[ty * 16u + tx] = 0.0;
+                }
+                workgroupBarrier();
+                for (var p = 0u; p < 16u; p = p + 1u) {
+                    acc1 = acc1 + wk[ty * 16u + p] * wq[p * 16u + tx];
+                }
+                workgroupBarrier();
+            }
+            var acc2 = 0.0;
+            for (var kk = 0u; kk < dv; kk = kk + 16u) {
+                let kr = kk + tx;
+                let kc = kk + ty;
+                if (r < len && kr < dv) {
+                    let row = wy_out_row(bh, heads, time, t0, r);
+                    wk[ty * 16u + tx] = x3[row * dv + kr];
+                } else {
+                    wk[ty * 16u + tx] = 0.0;
+                }
+                if (c < dk && kc < dv) {
+                    wq[ty * 16u + tx] = x4[ck_off + c * dv + kc];
+                } else {
+                    wq[ty * 16u + tx] = 0.0;
+                }
+                workgroupBarrier();
+                for (var p = 0u; p < 16u; p = p + 1u) {
+                    acc2 = acc2 + wk[ty * 16u + p] * wq[p * 16u + tx];
+                }
+                workgroupBarrier();
+            }
+            if (r < len && c < dk) {
+                let tb = wy_row_base(bh, heads, time, t0, r, ts);
+                put0(tb + c, (acc1 + wu[64u + r] * acc2) * scale);
+            }
+        }
+    }
+}
+
+// Backward stage 8b: dkh part 1 = dscore^T Q + das_sym K -> dtok[dk..2*dk].
+// Words: 0 bh_count, 1 dk, 2 dv, 3 heads, 4 T, 5 t0, 6 len, 7 scale_bits.
+// x0 = tok, x1 = dscore, x2 = das_sym. y0 = dtok.
+@compute @workgroup_size(256, 1, 1)
+fn gdn_wy_bwd_dk1(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let bh = flat_group(wg, nwg);
+    if (bh >= pw(0u)) { return; }
+    let lane = lid.x;
+    let dk = pw(1u);
+    let dv = pw(2u);
+    let heads = pw(3u);
+    let time = pw(4u);
+    let t0 = pw(5u);
+    let len = pw(6u);
+    let scale = pf(7u);
+    let ts = 2u * dk + dv + 2u;
+    let mat_off = bh * 4096u;
+    let ty = lane / 16u;
+    let tx = lane % 16u;
+
+    for (var mr = 0u; mr < len; mr = mr + 16u) {
+        let r = mr + ty;
+        for (var mc = 0u; mc < dk; mc = mc + 16u) {
+            let c = mc + tx;
+            var acc = 0.0;
+            for (var kk = 0u; kk < len; kk = kk + 16u) {
+                let kr = kk + tx;
+                let kc = kk + ty;
+                if (r < len && kr < len) {
+                    wk[ty * 16u + tx] = x1[mat_off + kr * CK + r];
+                    wd[ty * 16u + tx] = x2[mat_off + r * CK + kr];
+                } else {
+                    wk[ty * 16u + tx] = 0.0;
+                    wd[ty * 16u + tx] = 0.0;
+                }
+                if (kc < len && c < dk) {
+                    let tb = wy_row_base(bh, heads, time, t0, kc, ts);
+                    wq[ty * 16u + tx] = x0[tb + c] * scale;
+                    wu[ty * 16u + tx] = x0[tb + dk + c];
+                } else {
+                    wq[ty * 16u + tx] = 0.0;
+                    wu[ty * 16u + tx] = 0.0;
+                }
+                workgroupBarrier();
+                for (var p = 0u; p < 16u; p = p + 1u) {
+                    acc = acc + wk[ty * 16u + p] * wq[p * 16u + tx] + wd[ty * 16u + p] * wu[p * 16u + tx];
+                }
+                workgroupBarrier();
+            }
+            if (r < len && c < dk) {
+                let tb = wy_row_base(bh, heads, time, t0, r, ts);
+                y0[tb + dk + c] = acc;
+            }
+        }
+    }
+}
+
+// Backward stage 8c: dkh += exp(G_last - G) (D dS^T) - exp(G) beta (dR S0^T),
+// and sdot = <S0, dS> -> gterms[bh, 192].
+// Words: 0 bh_count, 1 dk, 2 dv, 3 heads, 4 T, 5 t0, 6 len, 7 chunks, 8 c, 9 ck_stride.
+// x0 = gc_bt, x1 = dbuf (D), x2 = drbuf (dR), x3 = ckpt (S0), x4 = ds. y0 = dtok, y1 = gterms.
+@compute @workgroup_size(256, 1, 1)
+fn gdn_wy_bwd_dk2(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let bh = flat_group(wg, nwg);
+    if (bh >= pw(0u)) { return; }
+    let lane = lid.x;
+    let dk = pw(1u);
+    let dv = pw(2u);
+    let heads = pw(3u);
+    let time = pw(4u);
+    let t0 = pw(5u);
+    let len = pw(6u);
+    let chunks = pw(7u);
+    let ch = pw(8u);
+    let ck_stride = pw(9u);
+    let ts = 2u * dk + dv + 2u;
+    let ck_off = (bh * chunks + ch) * dk * dv;
+    let s_off = bh * dk * dv;
+    let buf_off = bh * ck_stride * dv;
+
+    var sdot_part = 0.0;
+    for (var idx = lane; idx < dk * dv; idx = idx + 256u) {
+        sdot_part = sdot_part + x3[ck_off + idx] * x4[s_off + idx];
+    }
+    let sdot = tree_sum(lane, sdot_part);
+    if (lane == 0u) {
+        y1[bh * 256u + 192u] = sdot;
+    }
+    wu[lane] = x0[bh * 256u + lane];
+    workgroupBarrier();
+
+    let ty = lane / 16u;
+    let tx = lane % 16u;
+    for (var mr = 0u; mr < len; mr = mr + 16u) {
+        let r = mr + ty;
+        for (var mc = 0u; mc < dk; mc = mc + 16u) {
+            let c = mc + tx;
+            var acc_d = 0.0;
+            var acc_r = 0.0;
+            for (var kk = 0u; kk < dv; kk = kk + 16u) {
+                let kr = kk + tx;
+                let kc = kk + ty;
+                if (r < len && kr < dv) {
+                    wk[ty * 16u + tx] = x1[buf_off + r * dv + kr];
+                    wd[ty * 16u + tx] = x2[buf_off + r * dv + kr];
+                } else {
+                    wk[ty * 16u + tx] = 0.0;
+                    wd[ty * 16u + tx] = 0.0;
+                }
+                if (c < dk && kc < dv) {
+                    wq[ty * 16u + tx] = x4[s_off + c * dv + kc];
+                    wdd[ty * 16u + tx] = x3[ck_off + c * dv + kc];
+                } else {
+                    wq[ty * 16u + tx] = 0.0;
+                    wdd[ty * 16u + tx] = 0.0;
+                }
+                workgroupBarrier();
+                for (var p = 0u; p < 16u; p = p + 1u) {
+                    acc_d = acc_d + wk[ty * 16u + p] * wq[p * 16u + tx];
+                    acc_r = acc_r + wd[ty * 16u + p] * wdd[p * 16u + tx];
+                }
+                workgroupBarrier();
+            }
+            if (r < len && c < dk) {
+                let tb = wy_row_base(bh, heads, time, t0, r, ts);
+                let prev = y0[tb + dk + c];
+                let eb = wu[64u + r] * wu[192u + r];
+                put0(tb + dk + c, prev + wu[128u + r] * acc_d - eb * acc_r);
+            }
+        }
+    }
+}
+
+// Backward stage 9: reduce gbuf (M*P lower, dae upper) * KK + gterms -> dg, dbeta in dtok.
+// Words: 0 bh_count, 1 dk, 2 dv, 3 heads, 4 T, 5 t0, 6 len.
+// x0 = tok, x1 = gc_bt, x2 = gbuf, x3 = gterms. y0 = dtok.
+@compute @workgroup_size(256, 1, 1)
+fn gdn_wy_bwd_gates(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let bh = flat_group(wg, nwg);
+    if (bh >= pw(0u)) { return; }
+    let lane = lid.x;
+    let dk = pw(1u);
+    let dv = pw(2u);
+    let heads = pw(3u);
+    let time = pw(4u);
+    let t0 = pw(5u);
+    let len = pw(6u);
+    let ts = 2u * dk + dv + 2u;
+    let mat_off = bh * 4096u;
+    let gt_off = bh * 256u;
+    wu[lane] = x1[bh * 256u + lane];
+    wd[lane] = x3[gt_off + lane];
+    workgroupBarrier();
+
+    // One lane per row i < len computes row sum rs, col sum cs of gtot, and row sum db of dbs.
+    if (lane < len) {
+        let i = lane;
+        let tb_i = wy_row_base(bh, heads, time, t0, i, ts);
+        let bi = wu[192u + i];
+        var rs = 0.0;
+        var db = 0.0;
+        for (var j = 0u; j < i; j = j + 1u) {
+            let tb_j = wy_row_base(bh, heads, time, t0, j, ts);
+            var kk = 0.0;
+            for (var d = 0u; d < dk; d = d + 1u) {
+                kk = kk + x0[tb_i + dk + d] * x0[tb_j + dk + d];
+            }
+            let gm = x2[mat_off + i * CK + j];
+            let dae = x2[mat_off + j * CK + i];
+            rs = rs + gm + (dae * bi) * kk;
+            db = db + dae * kk;
+        }
+        var cs = 0.0;
+        for (var r = i + 1u; r < len; r = r + 1u) {
+            let tb_r = wy_row_base(bh, heads, time, t0, r, ts);
+            var kk = 0.0;
+            for (var d = 0u; d < dk; d = d + 1u) {
+                kk = kk + x0[tb_r + dk + d] * x0[tb_i + dk + d];
+            }
+            let gm = x2[mat_off + r * CK + i];
+            let dae = x2[mat_off + i * CK + r];
+            cs = cs + gm + (dae * wu[192u + r]) * kk;
+        }
+        var dg_i = (rs - cs) + wd[i];
+        if (i + 1u == len) {
+            dg_i = dg_i + wu[64u + len - 1u] * wd[192u];
+        }
+        wdq[i] = dg_i;
+        wdk[i] = db + wd[64u + i];
+    }
+    workgroupBarrier();
+
+    if (lane < len) {
+        let i = lane;
+        var cum = 0.0;
+        for (var u = len; u > i; u = u - 1u) {
+            cum = cum + wdq[u - 1u];
+        }
+        var pre = 0.0;
+        for (var j = 0u; j < i; j = j + 1u) {
+            pre = pre + wd[128u + j];
+        }
+        let tb = wy_row_base(bh, heads, time, t0, i, ts);
+        put0(tb + 2u * dk + dv, cum + pre);
+        put0(tb + 2u * dk + dv + 1u, wdk[i]);
+    }
+}
+
+// Backward stage 10: dS = exp(G_last) dS + Q^T (exp(G) dO) - K^T (exp(G) beta dR).
+// Does NOT call report on dS: ds0 finiteness is checked by the host only when s0 was given.
+// Words: 0 bh_count, 1 dk, 2 dv, 3 heads, 4 T, 5 t0, 6 len, 7 scale_bits, 8 ck_stride.
+// x0 = tok, x1 = gc_bt, x2 = dob, x3 = drbuf. y0 = ds (in place).
+@compute @workgroup_size(256, 1, 1)
+fn gdn_wy_bwd_ds(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let bh = flat_group(wg, nwg);
+    if (bh >= pw(0u)) { return; }
+    let lane = lid.x;
+    let dk = pw(1u);
+    let dv = pw(2u);
+    let heads = pw(3u);
+    let time = pw(4u);
+    let t0 = pw(5u);
+    let len = pw(6u);
+    let scale = pf(7u);
+    let ck_stride = pw(8u);
+    let ts = 2u * dk + dv + 2u;
+    let s_off = bh * dk * dv;
+    let buf_off = bh * ck_stride * dv;
+    wu[lane] = x1[bh * 256u + lane];
+    workgroupBarrier();
+    let e_last = wu[64u + len - 1u];
+
+    let ty = lane / 16u;
+    let tx = lane % 16u;
+    for (var mr = 0u; mr < dk; mr = mr + 16u) {
+        let r = mr + ty;
+        for (var mc = 0u; mc < dv; mc = mc + 16u) {
+            let c = mc + tx;
+            var acc = 0.0;
+            for (var kk = 0u; kk < len; kk = kk + 16u) {
+                let kr = kk + tx;
+                let kc = kk + ty;
+                if (r < dk && kr < len) {
+                    let tb = wy_row_base(bh, heads, time, t0, kr, ts);
+                    wk[ty * 16u + tx] = x0[tb + r] * scale;
+                    wd[ty * 16u + tx] = x0[tb + dk + r];
+                } else {
+                    wk[ty * 16u + tx] = 0.0;
+                    wd[ty * 16u + tx] = 0.0;
+                }
+                if (kc < len && c < dv) {
+                    let row = wy_out_row(bh, heads, time, t0, kc);
+                    let e = wu[64u + kc];
+                    wq[ty * 16u + tx] = x2[row * dv + c] * e;
+                    wdd[ty * 16u + tx] = x3[buf_off + kc * dv + c] * (-(e * wu[192u + kc]));
+                } else {
+                    wq[ty * 16u + tx] = 0.0;
+                    wdd[ty * 16u + tx] = 0.0;
+                }
+                workgroupBarrier();
+                for (var p = 0u; p < 16u; p = p + 1u) {
+                    acc = acc + wk[ty * 16u + p] * wq[p * 16u + tx] + wd[ty * 16u + p] * wdd[p * 16u + tx];
+                }
+                workgroupBarrier();
+            }
+            if (r < dk && c < dv) {
+                let at = s_off + r * dv + c;
+                y0[at] = y0[at] * e_last + acc;
+            }
+        }
+    }
+}

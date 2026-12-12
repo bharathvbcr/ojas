@@ -26,9 +26,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use ojas_core::{Budget, DType, OjasError, Tensor};
-use ojas_io::{
-    parse_json, CheckpointView, IoError, JsonValue, SafeTensors, StDtype, TensorInfo, TensorSource,
-};
+use ojas_io::{parse_json, CheckpointView, JsonValue, SafeTensors, StDtype, TensorSource};
 
 use crate::names::{param_table, ModelParams};
 use crate::spec::{ModelSpec, SPEC_METADATA_KEY};
@@ -36,56 +34,15 @@ use crate::spec::{ModelSpec, SPEC_METADATA_KEY};
 /// The `torch.compile` wrapper prefix nanolab checkpoints may carry.
 pub const COMPILED_PREFIX: &str = "_orig_mod.";
 
-/// The output head name: required when `!spec.tie_embeddings`, or accepted
-/// when `spec.tie_embeddings` only as a bit-equal copy of the embedding.
+/// The output head tensor name (`lm_head.weight`). When [`ModelSpec::tie_embeddings`]
+/// is true, accepted only as a bit-equal copy of `tok_emb.weight`; when false,
+/// required and loaded as the untied head.
 pub const LM_HEAD: &str = "lm_head.weight";
-
-/// f32 values of `lm_head.weight` compared per read (256 KiB).
-const LM_HEAD_CHUNK_VALUES: usize = 64 << 10;
 
 fn refuse(detail: String) -> OjasError {
     OjasError::Shape {
         op: "load_params",
         detail,
-    }
-}
-
-/// Unified read surface over a single [`SafeTensors`] file or a sharded
-/// [`CheckpointView`].
-trait ParamSource {
-    fn tensor_names(&self) -> Vec<String>;
-    fn tensor_info(&self, name: &str) -> Result<TensorInfo, IoError>;
-    fn read_into(&self, name: &str, offset: u64, dst: &mut [u8]) -> Result<(), IoError>;
-    fn read_f32_widened(&self, name: &str) -> Result<(Vec<u64>, Vec<f32>), IoError>;
-}
-
-impl ParamSource for SafeTensors<'_> {
-    fn tensor_names(&self) -> Vec<String> {
-        self.names().map(str::to_string).collect()
-    }
-    fn tensor_info(&self, name: &str) -> Result<TensorInfo, IoError> {
-        self.info(name).cloned()
-    }
-    fn read_into(&self, name: &str, offset: u64, dst: &mut [u8]) -> Result<(), IoError> {
-        SafeTensors::read_into(self, name, offset, dst)
-    }
-    fn read_f32_widened(&self, name: &str) -> Result<(Vec<u64>, Vec<f32>), IoError> {
-        SafeTensors::read_f32_widened(self, name)
-    }
-}
-
-impl ParamSource for CheckpointView {
-    fn tensor_names(&self) -> Vec<String> {
-        TensorSource::names(self).map(str::to_string).collect()
-    }
-    fn tensor_info(&self, name: &str) -> Result<TensorInfo, IoError> {
-        self.shard(name)?.info(name).cloned()
-    }
-    fn read_into(&self, name: &str, offset: u64, dst: &mut [u8]) -> Result<(), IoError> {
-        self.shard(name)?.read_into(name, offset, dst)
-    }
-    fn read_f32_widened(&self, name: &str) -> Result<(Vec<u64>, Vec<f32>), IoError> {
-        CheckpointView::read_f32_widened(self, name)
     }
 }
 
@@ -135,7 +92,7 @@ fn load_spec_from_view_and_path(
     let config_path = config_dir.join("config.json");
     let text = std::fs::read_to_string(&config_path).map_err(|e| {
         refuse(format!(
-            "no {SPEC_METADATA_KEY:?} metadata and cannot read {}: {e}",
+            "no {SPEC_METADATA_KEY:?} metadata, explicit ModelSpec, or {}: {e}",
             config_path.display()
         ))
     })?;
@@ -236,23 +193,31 @@ pub fn load_checkpoint(
     path: &Path,
     budget: &Budget,
 ) -> Result<(ModelSpec, ModelParams<Tensor>), OjasError> {
-    let view = CheckpointView::open(path)
-        .map_err(|e| refuse(format!("{}: {}", path.display(), e.detail())))?;
-    let spec = load_spec_from_view_and_path(&view, path)?;
-    let flat = load_params_view(&spec, &view, budget)?;
-    let params = ModelParams::from_flat(&spec, flat)?;
-    Ok((spec, params))
+    load_model_from_path(path, None, budget)
 }
 
-/// Every parameter of `spec` from `file`, in [`param_table`] order, as host
-/// `F32` tensors charged to `budget`. Supports `F32`, `BF16`, and `F16`
-/// (widened exactly to `F32`), and tied or untied `lm_head.weight`.
-pub fn load_params(
-    spec: &ModelSpec,
-    file: &SafeTensors<'_>,
+/// Load a nanolab GPT checkpoint from a `.safetensors` file, a
+/// `model.safetensors.index.json`, or a directory containing either, via
+/// [`CheckpointView`].
+///
+/// When `spec` is `Some`, it is used directly and `__metadata__["ojas.spec"]`
+/// is not required. When `spec` is `None`, the loader reads
+/// `__metadata__["ojas.spec"]` (for single-file checkpoints) or a sibling
+/// `config.json` in `ojas-spec` or HuggingFace JSON format.
+pub fn load_model_from_path(
+    path: &Path,
+    spec: Option<&ModelSpec>,
     budget: &Budget,
-) -> Result<Vec<Tensor>, OjasError> {
-    load_params_source(spec, file, budget)
+) -> Result<(ModelSpec, ModelParams<Tensor>), OjasError> {
+    let view = CheckpointView::open(path)
+        .map_err(|e| refuse(format!("{}: {}", path.display(), e.detail())))?;
+    let resolved = match spec {
+        Some(s) => *s,
+        None => load_spec_from_view_and_path(&view, path)?,
+    };
+    let flat = load_params(&resolved, &view, budget)?;
+    let params = ModelParams::from_flat(&resolved, flat)?;
+    Ok((resolved, params))
 }
 
 /// [`load_params`] over a single-file or sharded [`CheckpointView`].
@@ -261,21 +226,28 @@ pub fn load_params_view(
     view: &CheckpointView,
     budget: &Budget,
 ) -> Result<Vec<Tensor>, OjasError> {
-    load_params_source(spec, view, budget)
+    load_params(spec, view, budget)
 }
 
-fn load_params_source<S: ParamSource>(
+/// Every parameter of `spec` from `source` (a single [`SafeTensors`] file or a
+/// sharded [`CheckpointView`]), in [`param_table`] order, as host `F32` tensors
+/// charged to `budget`.
+///
+/// `F32`, `BF16`, and `F16` tensors are accepted; half-precision weights are
+/// widened exactly to `F32` (matching [`SafeTensors::read_f32_widened`]).
+/// When `spec.tie_embeddings` is false, `lm_head.weight` is part of
+/// [`param_table`] and loaded as an independent tensor.
+pub fn load_params<S: TensorSource + ?Sized>(
     spec: &ModelSpec,
     source: &S,
     budget: &Budget,
 ) -> Result<Vec<Tensor>, OjasError> {
     let table = param_table(spec)?;
-    let raw_names = source.tensor_names();
     // Stored name for each stripped name; a collision is refused.
-    let mut stored: BTreeMap<&str, &str> = BTreeMap::new();
-    for raw in &raw_names {
+    let mut stored: BTreeMap<String, String> = BTreeMap::new();
+    for raw in source.names() {
         let name = raw.trim_prefix(COMPILED_PREFIX);
-        if let Some(prev) = stored.insert(name, raw.as_str()) {
+        if let Some(prev) = stored.insert(name.to_string(), raw.to_string()) {
             return Err(refuse(format!(
                 "{prev:?} and {raw:?} name the same parameter"
             )));
@@ -283,8 +255,8 @@ fn load_params_source<S: ParamSource>(
     }
     // The header alone: every name, dtype and shape, and the total bytes
     // against the budget, before one byte of tensor data is read.
-    let header = |name: &str, shape: &[usize]| -> Result<(&str, StDtype), OjasError> {
-        let raw = *stored
+    let header = |name: &str, shape: &[usize]| -> Result<String, OjasError> {
+        let raw = stored
             .get(name)
             .ok_or_else(|| refuse(format!("missing tensor {name:?}")))?;
         let info = source
@@ -307,7 +279,7 @@ fn load_params_source<S: ParamSource>(
                 info.shape
             )));
         }
-        Ok((raw, info.dtype))
+        Ok(raw.clone())
     };
     let mut raws = Vec::with_capacity(table.len());
     let mut total = 0u64;
@@ -322,7 +294,7 @@ fn load_params_source<S: ParamSource>(
     }
     let mut tied_head = None;
     for name in stored.keys() {
-        if *name == LM_HEAD && spec.tie_embeddings {
+        if spec.tie_embeddings && name == LM_HEAD {
             // A head of another dtype or shape cannot be the tie.
             tied_head = Some(header(LM_HEAD, &table[0].shape).map_err(|_| untied())?);
         } else if !table.iter().any(|info| info.name == *name) {
@@ -330,30 +302,19 @@ fn load_params_source<S: ParamSource>(
         }
     }
     budget.check_room(total)?;
-    // Each tensor is decoded into charged F32 storage. F32 streams in bounded
-    // chunks; BF16/F16 widens exactly via `read_f32_widened`.
+    // Each tensor is decoded straight into charged storage in bounded
+    // chunks, widening BF16/F16 to F32. Values are not scanned for finiteness
+    // here (see the module doc).
     let mut values = Vec::with_capacity(table.len());
-    for (info, (raw, dtype)) in table.iter().zip(raws) {
-        let tensor = match dtype {
-            StDtype::F32 => {
-                Tensor::from_le_reader(&info.shape, DType::F32, budget, |offset, chunk| {
-                    source
-                        .read_into(raw, offset, chunk)
-                        .map_err(|e| refuse(format!("{}: {}", info.name, e.detail())))
-                })?
-            }
-            StDtype::BF16 | StDtype::F16 => {
-                let (_, widened) = source
-                    .read_f32_widened(raw)
-                    .map_err(|e| refuse(format!("{}: {}", info.name, e.detail())))?;
-                Tensor::from_f32(&widened, &info.shape, budget)?
-            }
-            _ => unreachable!("checked in header"),
-        };
+    for (info, raw) in table.iter().zip(&raws) {
+        let mut tensor = Tensor::zeros(&info.shape, DType::F32, budget)?;
+        source
+            .read_f32_into(raw, &info.shape, tensor.f32_slice_mut()?)
+            .map_err(|e| refuse(format!("{}: {}", info.name, e.detail())))?;
         values.push(tensor);
     }
-    if let Some((raw, dtype)) = tied_head {
-        same_bits_as(source, raw, dtype, &values[0])?;
+    if let Some(raw) = tied_head {
+        same_bits_as(source, &raw, &values[0])?;
     }
     Ok(values)
 }
@@ -365,47 +326,189 @@ fn untied() -> OjasError {
 }
 
 /// `raw` in `source` holds exactly `emb`'s widened f32 bits.
-fn same_bits_as<S: ParamSource>(
+fn same_bits_as<S: TensorSource + ?Sized>(
     source: &S,
     raw: &str,
-    dtype: StDtype,
     emb: &Tensor,
 ) -> Result<(), OjasError> {
     let emb = emb.f32_slice()?;
-    match dtype {
-        StDtype::F32 => {
-            let mut buf = vec![0u8; LM_HEAD_CHUNK_VALUES * 4];
-            for (index, piece) in emb.chunks(LM_HEAD_CHUNK_VALUES).enumerate() {
-                let bytes = &mut buf[..piece.len() * 4];
-                let offset = (index * LM_HEAD_CHUNK_VALUES * 4) as u64;
-                source
-                    .read_into(raw, offset, bytes)
-                    .map_err(|e| refuse(format!("{LM_HEAD}: {}", e.detail())))?;
-                let equal = bytes
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .zip(piece)
-                    .all(|(b, v)| u32::from_le_bytes(*b) == v.to_bits());
-                if !equal {
-                    return Err(untied());
-                }
-            }
-        }
-        StDtype::BF16 | StDtype::F16 => {
-            let (_, widened) = source
-                .read_f32_widened(raw)
-                .map_err(|e| refuse(format!("{LM_HEAD}: {}", e.detail())))?;
-            if widened.len() != emb.len()
-                || !widened
-                    .iter()
-                    .zip(emb)
-                    .all(|(a, b)| a.to_bits() == b.to_bits())
-            {
-                return Err(untied());
-            }
-        }
-        _ => return Err(untied()),
+    let (_, head_vals) = source
+        .read_f32(raw)
+        .map_err(|e| refuse(format!("{LM_HEAD}: {}", e.detail())))?;
+    let equal = head_vals.len() == emb.len()
+        && head_vals
+            .iter()
+            .zip(emb)
+            .all(|(a, b)| a.to_bits() == b.to_bits());
+    if !equal {
+        return Err(untied());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use ojas_io::{encode_f32_as, write_safetensors, SafeTensors, TensorOut};
+
+    fn tmp_dir(tag: &str) -> PathBuf {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "ojas-model-load-test-{}-{}-{id}",
+            std::process::id(),
+            tag
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn tiny_spec(tie_embeddings: bool) -> ModelSpec {
+        ModelSpec {
+            vocab: 8,
+            n_embd: 4,
+            n_layer: 1,
+            n_head: 2,
+            n_kv_head: 1,
+            head_dim: 2,
+            hidden: 8,
+            max_seq: 16,
+            rope_base: 10_000.0,
+            rms_eps: 1e-5,
+            window: None,
+            tie_embeddings,
+        }
+    }
+
+    fn sample_values(seed: u32, len: usize) -> Vec<f32> {
+        (0..len)
+            .map(|i| {
+                let x = ((seed as usize * 31 + i * 17) % 97) as f32 - 48.0;
+                x * 0.03125
+            })
+            .collect()
+    }
+
+    #[test]
+    fn loads_bf16_and_f16_without_ojas_spec_metadata() {
+        let spec = tiny_spec(true);
+        let table = param_table(&spec).unwrap();
+        let dir = tmp_dir("bf16-f16");
+
+        for (tag, dtype) in [("bf16", StDtype::BF16), ("f16", StDtype::F16)] {
+            let encoded: Vec<(String, Vec<u64>, Vec<u8>)> = table
+                .iter()
+                .enumerate()
+                .map(|(i, info)| {
+                    let vals = sample_values(i as u32 + 1, info.numel());
+                    let bytes = encode_f32_as(dtype, &vals).unwrap();
+                    let shape = info.shape.iter().map(|&d| d as u64).collect();
+                    (info.name.clone(), shape, bytes)
+                })
+                .collect();
+            let items: Vec<TensorOut<'_>> = encoded
+                .iter()
+                .map(|(name, shape, data)| TensorOut {
+                    name,
+                    dtype,
+                    shape,
+                    data,
+                })
+                .collect();
+            let path = dir.join(format!("{tag}.safetensors"));
+            // No __metadata__["ojas.spec"] written at all.
+            write_safetensors(&path, &items, &[]).unwrap();
+
+            let st = SafeTensors::open(&path).unwrap();
+            let budget = Budget::new(1 << 20);
+            let loaded = load_params(&spec, &st, &budget).unwrap();
+            assert_eq!(loaded.len(), table.len());
+            for (info, tensor) in table.iter().zip(&loaded) {
+                let (_, expected) = st.read_f32_widened(&info.name).unwrap();
+                let got = tensor.f32_slice().unwrap();
+                assert_eq!(got.len(), expected.len());
+                for (a, b) in got.iter().zip(&expected) {
+                    assert_eq!(a.to_bits(), b.to_bits(), "{tag} mismatch on {}", info.name);
+                }
+            }
+
+            // load_model_from_path with explicit spec succeeds without ojas.spec.
+            let (resolved, params) =
+                load_model_from_path(&path, Some(&spec), &Budget::new(1 << 20)).unwrap();
+            assert_eq!(resolved, spec);
+            assert!(params.lm_head.is_none());
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn loads_untied_sharded_checkpoint_and_checks_budget_up_front() {
+        let spec = tiny_spec(false);
+        let table = param_table(&spec).unwrap();
+        let dir = tmp_dir("untied-sharded");
+
+        let encoded: Vec<(String, Vec<u64>, Vec<u8>)> = table
+            .iter()
+            .enumerate()
+            .map(|(i, info)| {
+                let vals = sample_values(i as u32 + 10, info.numel());
+                let bytes = encode_f32_as(StDtype::BF16, &vals).unwrap();
+                let shape = info.shape.iter().map(|&d| d as u64).collect();
+                (info.name.clone(), shape, bytes)
+            })
+            .collect();
+        let mid = encoded.len() / 2;
+        let shard1 = "model-00001-of-00002.safetensors";
+        let shard2 = "model-00002-of-00002.safetensors";
+        fn to_out(slice: &[(String, Vec<u64>, Vec<u8>)]) -> Vec<TensorOut<'_>> {
+            slice
+                .iter()
+                .map(|(name, shape, data)| TensorOut {
+                    name,
+                    dtype: StDtype::BF16,
+                    shape,
+                    data,
+                })
+                .collect()
+        }
+        write_safetensors(&dir.join(shard1), &to_out(&encoded[..mid]), &[]).unwrap();
+        write_safetensors(&dir.join(shard2), &to_out(&encoded[mid..]), &[]).unwrap();
+
+        let mut weight_map = String::from("{\"metadata\":{},\"weight_map\":{");
+        for (idx, (name, _, _)) in encoded.iter().enumerate() {
+            if idx > 0 {
+                weight_map.push(',');
+            }
+            let shard = if idx < mid { shard1 } else { shard2 };
+            weight_map.push_str(&format!("\"{name}\":\"{shard}\""));
+        }
+        weight_map.push_str("}}");
+        let index_path = dir.join("model.safetensors.index.json");
+        std::fs::write(&index_path, weight_map).unwrap();
+
+        // Budget smaller than total F32 bytes must fail before allocating anything.
+        let total_f32_bytes: u64 = table.iter().map(|t| (t.numel() * 4) as u64).sum();
+        let tight = Budget::new(total_f32_bytes - 4);
+        assert!(matches!(
+            load_model_from_path(&index_path, Some(&spec), &tight),
+            Err(OjasError::CapacityExceeded { .. })
+        ));
+        assert_eq!(tight.live_bytes().unwrap(), 0);
+
+        let budget = Budget::new(total_f32_bytes * 2);
+        let (resolved, params) = load_model_from_path(&index_path, Some(&spec), &budget).unwrap();
+        assert_eq!(resolved, spec);
+        assert!(params.lm_head.is_some());
+        assert_ne!(
+            params.tok_emb.f32_slice().unwrap(),
+            params.head().f32_slice().unwrap()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -375,8 +375,8 @@ impl<B: Backend> Qwen35Decoder<B> {
     #[allow(clippy::too_many_arguments)]
     pub fn from_checkpoint(
         backend: B,
-        spec: &Qwen35Spec,
         path: impl AsRef<Path>,
+        spec: &Qwen35Spec,
         prefix: &str,
         linears: DType,
         table: DType,
@@ -398,8 +398,8 @@ impl<B: Backend> Qwen35Decoder<B> {
     #[allow(clippy::too_many_arguments)]
     pub fn from_checkpoint_with_lora(
         backend: B,
-        spec: &Qwen35Spec,
         path: impl AsRef<Path>,
+        spec: &Qwen35Spec,
         prefix: &str,
         linears: DType,
         table: DType,
@@ -490,6 +490,11 @@ impl<B: Backend> Qwen35Decoder<B> {
     }
 
     pub fn capacity(&self) -> usize {
+        self.cache.capacity()
+    }
+
+    /// Maximum sequence length supported by this decoder's cache and RoPE tables.
+    pub fn max_seq(&self) -> usize {
         self.cache.capacity()
     }
 

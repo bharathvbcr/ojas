@@ -5,6 +5,19 @@
 //! depends only on the standard library.
 //!
 //! [`Backend`]: backend::Backend
+//!
+//! # Example
+//!
+//! ```
+//! use ojas_core::{Budget, Tensor};
+//!
+//! let budget = Budget::new(1 << 20);
+//! let t = Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0], &[2, 2], &budget)?;
+//! assert_eq!(t.shape(), &[2, 2]);
+//! assert_eq!(t.to_f32_vec()?, vec![1.0, 2.0, 3.0, 4.0]);
+//! assert!(budget.live_bytes()? >= 16);
+//! # Ok::<(), ojas_core::OjasError>(())
+//! ```
 
 #![forbid(unsafe_code)]
 
@@ -41,14 +54,15 @@ pub use autocast::{
 #[doc(hidden)]
 pub use autocast::{AutocastClass, SAM_AUTOCAST_POLICY};
 pub use backend::{
-    attention_scale, broadcast_scalar, check_adamw, clip_scale, next_step, pow_u64, rank_logits,
-    refuse_bf16_operands, refuse_bf16_table, refuse_unsupported_metal_gdn,
-    refuse_unsupported_metal_general_head_dim, refuse_unsupported_metal_head_dim, require_ns5,
-    sdpa_scale, AdamWConfig, AdamWScalars, AffineGrad, AttentionGrad, AttentionOpts, Backend,
+    adamw_step_batch_via_scale_grad, attention_scale, broadcast_scalar, check_adamw, clip_scale,
+    next_step, pow_u64, rank_logits, refuse_bf16_operands, refuse_bf16_table,
+    refuse_unsupported_metal_gdn, refuse_unsupported_metal_general_head_dim,
+    refuse_unsupported_metal_head_dim, require_ns5, sdpa_scale, AdamWBatchEntry, AdamWConfig,
+    AdamWScalars, AffineGrad, AttentionGrad, AttentionOpts, Backend, BackendCapabilities,
     BackendCore, BackendFloat, BackendId, BackendInt, BackendModule, CeChunk, CeGrads,
     GatedRmsGrad, GdnDecayGrad, GdnForward, GdnGrad, GdnInputs, GemmProvider, LinearCe,
     MuonNs5Config, Ns5Precision, Numerics, OptimizerKind, PerHeadGateGrad, ValueResidualGrad,
-    ADAMW_BETA1, ADAMW_BETA2, ADAMW_EPS, BACKEND_METHODS, CLIP_GRAD_NORM_EPS,
+    ADAMW_BETA1, ADAMW_BETA2, ADAMW_EPS, BACKEND_METHODS, BACKEND_OP_METHODS, CLIP_GRAD_NORM_EPS,
     GDN_CHECKPOINT_TOKENS, GDN_L2NORM_EPS, METAL_GDN_KEY_DIM, METAL_GDN_VALUE_BLOCK,
     METAL_MAX_GENERAL_HEAD_DIM, METAL_MAX_HEAD_DIM, MUON_NS5_A, MUON_NS5_B, MUON_NS5_C,
     MUON_NS_EPS, RMS_NORM_EPS,
@@ -64,13 +78,14 @@ pub use checkpoint::{
 pub use dtype::DType;
 pub use erf_exact::{erf_exact, erf_f64, gelu_erf_backward_exact, gelu_erf_exact};
 pub use error::OjasError;
-pub use exp_exact::{exp_exact, log1p_exact, log_sum_exp_exact};
+pub use exp_exact::{exp_exact, ln_exact, log1p_exact, log_sum_exp_exact, pow_exact};
 pub use gelu_tanh::{gelu_tanh_backward_exact, gelu_tanh_exact};
 pub use hal::{
     AllocError, FenceError, HostLease, HostLeaseMut, MappedBuffer, Provenance, Timeline,
 };
 pub use lend::{
-    lend, lend_at, lend_by_download, lend_host_in_place, HostFold, HostSlice, LendRoute, Lent,
+    lend, lend_at, lend_by_download, lend_host_in_place, scan_f32_grads_by_lend, GradScanSummary,
+    HostFold, HostSlice, LendRoute, Lent,
 };
 pub use limits::{
     checked_product, shape_product, CPU_THREAD_CEILING, GIBIBYTE, KIBIBYTE, MEBIBYTE,
@@ -78,40 +93,48 @@ pub use limits::{
 pub use quant::{
     dequantize_affine_bf16, dequantize_affine_bf16_tensors, quantize_affine, AffineBits,
     AffineGeometry, AffineQuantized, AffineSpec, PlacedAffine, AFFINE_GROUP_SIZE,
+    AFFINE_ORACLE_MLX_VERSION, AFFINE_QUANTISER_ID,
 };
 pub use rope::{mrope_tables, mrope_text_tables, MropeSection};
 pub use shapes::{
-    accumulate_grad_dims, adamw_step_dims, argmax_rows_dims, attention_backward_dims,
-    attention_forward_dims, attention_forward_saving_dims, broadcast_add_backward_dims,
-    broadcast_add_forward_dims, broadcast_mul_backward_dims, broadcast_mul_forward_dims,
-    broadcast_shapes, cached_attention_dims, causal_conv1d_silu_backward_dims,
-    causal_conv1d_silu_forward_dims, causal_conv1d_silu_step_dims, causal_sdpa_backward_dims,
-    causal_sdpa_forward_dims, causal_sdpa_grad_shape, channel_layer_norm_backward_dims,
-    channel_layer_norm_forward_dims, chunked_gdn_backward_dims, chunked_gdn_forward_dims,
-    clip_grad_norm_dims, concat_dims, cross_entropy_mean_backward_dims,
-    cross_entropy_mean_forward_dims, dequant_affine_bf16_dims, embedding_backward_dims,
-    embedding_forward_dims, fill_dims, gated_rms_norm_backward_dims, gated_rms_norm_forward_dims,
+    accumulate_grad_dims, adamw_step_batch_dims, adamw_step_dims, argmax_rows_dims,
+    attention_backward_dims, attention_forward_dims, attention_forward_saving_dims,
+    broadcast_add_backward_dims, broadcast_add_forward_dims, broadcast_mul_backward_dims,
+    broadcast_mul_forward_dims, broadcast_shapes, cached_attention_dims,
+    causal_conv1d_silu_backward_dims, causal_conv1d_silu_forward_dims,
+    causal_conv1d_silu_step_dims, causal_sdpa_backward_dims, causal_sdpa_forward_dims,
+    causal_sdpa_grad_shape, channel_layer_norm_backward_dims, channel_layer_norm_forward_dims,
+    chunked_gdn_backward_dims, chunked_gdn_forward_dims, clip_grad_norm_dims, concat_dims,
+    cross_entropy_mean_backward_dims, cross_entropy_mean_forward_dims, dequant_affine_bf16_dims,
+    div_backward_dims, div_forward_dims, dropout_backward_dims, dropout_forward_dims,
+    embedding_backward_dims, embedding_forward_dims, exp_backward_dims, exp_forward_dims,
+    fill_dims, gated_rms_norm_backward_dims, gated_rms_norm_forward_dims,
     gdn_log_decay_backward_dims, gdn_log_decay_forward_dims, gdn_recurrent_step_dims,
     gelu_erf_backward_dims, gelu_erf_forward_dims, gelu_tanh_backward_dims, gelu_tanh_forward_dims,
-    group_norm_backward_dims, group_norm_forward_dims, inverse_permutation, kv_cache_write_dims,
-    l2_normalize_backward_dims, l2_normalize_forward_dims, layer_norm_backward_dims,
-    layer_norm_forward_dims, linear_backward_dims, linear_backward_weight_dims,
-    linear_bias_backward_dims, linear_bias_forward_dims, linear_ce_dims, linear_forward_dims,
-    mul_backward_dims, mul_forward_dims, muon_ns5_step_dims, per_head_sigmoid_gate_backward_dims,
-    per_head_sigmoid_gate_forward_dims, permute_dims, permute_output_shape,
-    reduce_mean_backward_dims, reduce_mean_dims, reduce_sum_backward_dims, reduce_sum_dims,
-    relu_backward_dims, relu_forward_dims, residual_add_backward_dims, residual_add_forward_dims,
+    group_norm_backward_dims, group_norm_forward_dims, huber_loss_backward_dims,
+    huber_loss_forward_dims, inverse_permutation, kv_cache_write_dims, l1_loss_backward_dims,
+    l1_loss_forward_dims, l2_normalize_backward_dims, l2_normalize_forward_dims,
+    layer_norm_backward_dims, layer_norm_forward_dims, linear_accumulate_dims,
+    linear_backward_dims, linear_backward_weight_dims, linear_bias_backward_dims,
+    linear_bias_forward_dims, linear_ce_dims, linear_forward_dims, linear_q_backward_input_dims,
+    linear_q_forward_dims, log_backward_dims, log_forward_dims, mse_loss_backward_dims,
+    mse_loss_forward_dims, mul_backward_dims, mul_forward_dims, muon_ns5_step_dims,
+    per_head_sigmoid_gate_backward_dims, per_head_sigmoid_gate_forward_dims, permute_dims,
+    permute_output_shape, pow_backward_dims, pow_forward_dims, reduce_mean_backward_dims,
+    reduce_mean_dims, reduce_sum_backward_dims, reduce_sum_dims, relu_backward_dims,
+    relu_forward_dims, residual_add_backward_dims, residual_add_forward_dims,
     rms_norm_backward_dims, rms_norm_forward_dims, rms_qk_norm_backward_dims,
     rms_qk_norm_forward_dims, rms_qkv_norm_forward_dims, rope_half_split_backward_dims,
     rope_half_split_forward_dims, rope_partial_backward_dims, rope_partial_forward_dims,
     scale_forward_dims, scale_grad_dims, seq_mean_backward_dims, seq_mean_forward_dims,
     sigmoid_backward_dims, sigmoid_forward_dims, silu_backward_dims, silu_forward_dims,
     slice_backward_dims, slice_dims, softmax_backward_dims, softmax_forward_dims,
-    tanh_backward_dims, tanh_forward_dims, topk_rows_dims, value_residual_blend_backward_dims,
+    sqrt_backward_dims, sqrt_forward_dims, sub_backward_dims, sub_forward_dims, tanh_backward_dims,
+    tanh_forward_dims, topk_rows_dims, value_residual_blend_backward_dims,
     value_residual_blend_forward_dims, AffineDims, AttentionBias, AttentionDims, BroadcastDims,
     CeDims, ChannelNormDims, ConcatDims, Conv1dDims, EmbeddingDims, GateDims, GdnDecayDims,
-    GdnDims, GroupNormDims, KvDims, LinearCeDims, LinearDims, MuonDims, PartialRopeDims,
-    ReduceDims, RmsDims, RopeDims, RopeLayout, SdpaDims, SeqMeanDims, SliceDims,
+    GdnDims, GroupNormDims, KvDims, LinearCeDims, LinearDims, LinearQDims, MuonDims,
+    PartialRopeDims, ReduceDims, RmsDims, RopeDims, RopeLayout, SdpaDims, SeqMeanDims, SliceDims,
     MAX_BROADCAST_RANK, MAX_PERMUTE_RANK,
 };
 pub use source::{
@@ -132,5 +155,14 @@ pub use spatial::{
     ConvTranspose2dParams, InterleavedRopeDims, MaxPool2dDims,
 };
 pub use tensor::{
-    f32_all_finite, DeviceBuffer, HostElement, Tensor, LE_READ_CHUNK_BYTES, READBACK_CHUNK_BYTES,
+    f32_all_finite, mix_seed_stream, splitmix64_counter, stream_key, DeviceBuffer, HostElement,
+    Tensor, LE_READ_CHUNK_BYTES, READBACK_CHUNK_BYTES,
 };
+
+/// Curated user-facing traits and types for `ojas-core`.
+pub mod prelude {
+    pub use crate::{
+        AdamWConfig, Autocast, AutocastMode, Backend, BackendCore, BackendFloat, BackendInt,
+        BackendModule, Budget, DType, MuonNs5Config, Numerics, OjasError, Tensor,
+    };
+}

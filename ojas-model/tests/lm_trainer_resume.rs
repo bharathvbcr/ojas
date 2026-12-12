@@ -65,11 +65,12 @@ fn open() -> P {
             spec: spec(),
             prefix: PREFIX.to_string(),
             base_path: dir().join(BASE_FILE),
+            base_file: None,
             base_id: BaseIdentity {
                 file_name: BASE_FILE.to_string(),
                 sha256: sha,
-                quantizer: None,
                 shards: Vec::new(),
+                quantizer: None,
             },
             linears: DType::F32,
             table: DType::F32,

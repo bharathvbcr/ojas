@@ -18,8 +18,8 @@ use ojas_io::sha256::file_sha256_hex;
 use ojas_io::{parse_json, write_safetensors, JsonValue, SafeTensors, StDtype, TensorOut};
 use ojas_model::qwen35::adapters::{AdapterError, BaseIdentity, QuantStorage, QuantizerRecord};
 use ojas_model::qwen35::{
-    bind_frozen_base, forward_loss_lora_base, load_hf, load_hf_q8_pinned, AttnParams, FrozenWeight,
-    GdnParams, LayerParams, LoraForward, MixerParams, Qwen35Params,
+    bind_frozen_base, forward_loss_lora_base, load_hf, load_hf_affine_pinned, load_hf_q8_pinned,
+    AttnParams, FrozenWeight, GdnParams, LayerParams, LoraForward, MixerParams, Qwen35Params,
 };
 use ojas_model::{ActivationCheckpoint, DEFAULT_CE_CHUNK};
 
@@ -29,6 +29,10 @@ use crate::qwen35_common::{budget, spec, IGNORE, PREFIX};
 
 pub const Q8_DIR: &str = "qwen35_tiny_q8";
 pub const FQ8_DIR: &str = "qwen35_tiny_fq8";
+/// The q4 pair: mlx 0.31.2 `mx.quantize(.., group_size=64, bits=4, stream=mx.gpu)` of the same
+/// base and `mx.dequantize` of it (`qwen35_fakequant_base.py --bits 4 --packed-out`).
+pub const Q4_DIR: &str = "qwen35_tiny_q4";
+pub const FQ4_DIR: &str = "qwen35_tiny_fq4";
 pub const MODEL_FILE: &str = "model.safetensors";
 
 /// The wrapped weights the tiny tower has: layer 0 (gated delta net) `wq wk wv wz out` and the
@@ -86,8 +90,8 @@ pub fn identity_of(path: &Path, record: Option<QuantizerRecord>) -> BaseIdentity
     BaseIdentity {
         file_name: path.file_name().unwrap().to_str().unwrap().to_string(),
         sha256: file_sha256_hex(path).unwrap(),
-        quantizer: record,
         shards: Vec::new(),
+        quantizer: record,
     }
 }
 
@@ -124,15 +128,76 @@ pub fn load_q8<B: Backend + ?Sized>(backend: &B) -> Qwen35Params<Tensor, FrozenW
 /// The fake-quant twin: every wrapped weight is `mx.dequantize` of the q8 base's, held dense in
 /// bf16, and everything else is read the way the q8 loader reads it.
 pub fn fq8_host() -> Qwen35Params<Tensor> {
+    dense_host(&fq8_path())
+}
+
+/// The base at `path` held dense, read the way the resident loaders read the dense tensors.
+pub fn dense_host(path: &Path) -> Qwen35Params<Tensor> {
     load_hf(
         &spec(),
-        &SafeTensors::open(&fq8_path()).unwrap(),
+        &SafeTensors::open(path).unwrap(),
         PREFIX,
         DType::Bf16,
         DType::F32,
         &budget(),
     )
     .unwrap()
+}
+
+pub fn q4_path() -> PathBuf {
+    fixture(Q4_DIR, MODEL_FILE)
+}
+
+pub fn fq4_path() -> PathBuf {
+    fixture(FQ4_DIR, MODEL_FILE)
+}
+
+/// The q4 base's `config.json`: its `quantization` block says 4 bits, group size 64.
+pub fn q4_config() -> JsonValue {
+    parse_json(&config_text(Q4_DIR)).unwrap()
+}
+
+/// The record a resident q4 run pins its base with.
+pub fn q4_record() -> QuantizerRecord {
+    QuantizerRecord {
+        bits: Some(4),
+        ..q8_record()
+    }
+}
+
+pub fn q4_identity() -> BaseIdentity {
+    identity_of(&q4_path(), Some(q4_record()))
+}
+
+/// `load_hf_affine_pinned` (the q4 opt-in) of `path`, dense tensors read as `load_q8_from` reads
+/// them.
+pub fn load_affine_from<B: Backend + ?Sized>(
+    path: &Path,
+    identity: &BaseIdentity,
+    config: &JsonValue,
+    backend: &B,
+) -> Result<Qwen35Params<Tensor, FrozenWeight<Tensor>>, AdapterError> {
+    load_hf_affine_pinned(
+        &spec(),
+        path,
+        identity,
+        config,
+        PREFIX,
+        DType::Bf16,
+        DType::F32,
+        &budget(),
+        backend,
+    )
+}
+
+/// The tiny q4 base, placed on `backend`.
+pub fn load_q4<B: Backend + ?Sized>(backend: &B) -> Qwen35Params<Tensor, FrozenWeight<Tensor>> {
+    load_affine_from(&q4_path(), &q4_identity(), &q4_config(), backend).unwrap()
+}
+
+/// The q4 fake-quant twin, held dense in bf16.
+pub fn fq4_host() -> Qwen35Params<Tensor> {
+    dense_host(&fq4_path())
 }
 
 /// The wrapped parts of a tower by name, in the tower's order.
@@ -306,6 +371,13 @@ pub fn rewrite(
 /// The op name every backend reports for a dequantisation.
 pub const DEQUANT: &str = "dequant_affine_bf16";
 
+/// The dequantisations a counting backend saw: `dequant_affine_bf16` itself and the fused
+/// `linear_q_forward` / `linear_q_backward_input` the tape dispatches for a packed weight
+/// (whose defaults dequantise inside the inner backend, out of the probe's sight).
+pub fn dequant_dispatches<B: Backend>(p: &Probe<B>) -> usize {
+    p.count(DEQUANT) + p.count("linear_q_forward") + p.count("linear_q_backward_input")
+}
+
 /// The dequantisations counted after the bind, after the forward and after the backward.
 pub struct Counted {
     pub after_bind: usize,
@@ -333,8 +405,9 @@ pub fn counted_step<B: Backend>(
         base
     };
     let mut tape = Tape::new(&probe);
+    let count_dequant = dequant_dispatches::<B>;
     let params = bind_frozen_base(&mut tape, used).unwrap();
-    let after_bind = probe.count(DEQUANT);
+    let after_bind = count_dequant(&probe);
     let bound = sites
         .try_map(&mut |site| site.try_map(&mut |t| tape.leaf(t.clone())))
         .unwrap();
@@ -354,12 +427,12 @@ pub fn counted_step<B: Backend>(
         activations,
     )
     .unwrap();
-    let after_forward = probe.count(DEQUANT);
+    let after_forward = count_dequant(&probe);
     tape.backward(loss).unwrap();
     Counted {
         after_bind,
         after_forward,
-        after_backward: probe.count(DEQUANT),
+        after_backward: count_dequant(&probe),
     }
 }
 

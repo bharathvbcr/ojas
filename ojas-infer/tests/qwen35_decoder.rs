@@ -671,7 +671,7 @@ fn checkpoint_constructors_load_gpt_and_sharded_qwen35() {
     let spec_json = gpt_spec.to_json().unwrap();
     write_safetensors(&gpt_path, &items, &[("ojas.spec", spec_json.as_str())]).unwrap();
 
-    let cpu_gpt = CpuGpt::from_checkpoint(&gpt_path, &budget).unwrap();
+    let cpu_gpt = CpuGpt::from_checkpoint(&gpt_path, None, &budget).unwrap();
     let mut kv = KvCache::new(
         gpt_spec.n_layer,
         gpt_spec.n_kv_head,
@@ -683,7 +683,7 @@ fn checkpoint_constructors_load_gpt_and_sharded_qwen35() {
     let logits_cpu = cpu_gpt.forward_tokens(&[1, 2, 3], &mut kv).unwrap();
 
     let dev_cpu = CpuBackend::new(budget.clone()).with_numerics(Numerics::Exact);
-    let mut dev = DeviceDecoder::from_checkpoint(dev_cpu, &gpt_path, 8).unwrap();
+    let mut dev = DeviceDecoder::from_checkpoint(dev_cpu, &gpt_path, None, 8).unwrap();
     let logits_dev = dev.forward(&[1, 2, 3]).unwrap();
     assert_eq!(logits_cpu.len(), gpt_spec.vocab);
     assert_eq!(logits_dev.len(), gpt_spec.vocab);
@@ -703,8 +703,8 @@ fn checkpoint_constructors_load_gpt_and_sharded_qwen35() {
     let cpu_q = CpuBackend::new(budget.clone()).with_numerics(Numerics::Exact);
     let mut q_dec = Qwen35Decoder::from_checkpoint(
         cpu_q,
-        &q_spec,
         &q_dir,
+        &q_spec,
         "model.",
         DType::F32,
         DType::F32,

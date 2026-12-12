@@ -9,7 +9,7 @@
 //! A node read by two bilinear records sums their gradients, and a record the
 //! backend refuses pushes nothing.
 
-use ojas_autograd::{Tape, Var};
+use ojas_autograd::{Grad, Tape, Var};
 use ojas_core::{BackendFloat, BackendModule, Budget, Numerics, OjasError, Tensor};
 use ojas_cpu::CpuBackend;
 use ojas_test_support::vals::vals_unit as vals;
@@ -107,10 +107,13 @@ fn the_tape_chains_group_norm_and_the_bilinear_backwards() {
     let v = leaves(&mut tape, &k);
     let y = net(&mut tape, v);
     assert_eq!(tape.value(y).unwrap().shape(), &[N, C, DOWN[0], DOWN[1]]);
-    tape.backward(y).unwrap();
+    let seed = ones_like(&be, tape.value(y).unwrap());
+    tape.backward_with_grad(y, seed).unwrap();
     for ((var, want), name) in v.iter().zip(&want).zip(NAMES) {
         let got = tape
             .grad(*var)
+            .unwrap()
+            .present()
             .unwrap_or_else(|| panic!("{name} takes a gradient"));
         assert_eq!(got.shape(), want.shape(), "{name}");
         assert_eq!(bits(got), bits(want), "{name}");
@@ -125,9 +128,14 @@ fn a_checkpointed_group_norm_and_resample_segment_gives_the_same_bits() {
     let mut tape = Tape::new(be.clone());
     let v = leaves(&mut tape, &k);
     let out = tape.checkpoint(|t| Ok(vec![net(t, v)])).unwrap();
-    tape.backward(out[0]).unwrap();
+    let seed = ones_like(&be, tape.value(out[0]).unwrap());
+    tape.backward_with_grad(out[0], seed).unwrap();
     for ((var, want), name) in v.iter().zip(&want).zip(NAMES) {
-        assert_eq!(bits(tape.grad(*var).unwrap()), bits(want), "{name}");
+        assert_eq!(
+            bits(tape.grad(*var).unwrap().present().unwrap()),
+            bits(want),
+            "{name}"
+        );
     }
 }
 
@@ -142,20 +150,34 @@ fn a_frozen_image_and_a_frozen_weight_take_no_gradient_and_the_rest_do() {
     let w = tape.leaf(k.w.clone()).unwrap();
     let b = tape.leaf(k.b.clone()).unwrap();
     let y = net(&mut tape, [x, w, b]);
-    tape.backward(y).unwrap();
-    assert!(tape.grad(x).is_none());
-    assert_eq!(bits(tape.grad(w).unwrap()), bits(&want[1]));
-    assert_eq!(bits(tape.grad(b).unwrap()), bits(&want[2]));
+    let seed = ones_like(&be, tape.value(y).unwrap());
+    tape.backward_with_grad(y, seed).unwrap();
+    assert!(matches!(tape.grad(x).unwrap(), Grad::Frozen));
+    assert_eq!(
+        bits(tape.grad(w).unwrap().present().unwrap()),
+        bits(&want[1])
+    );
+    assert_eq!(
+        bits(tape.grad(b).unwrap().present().unwrap()),
+        bits(&want[2])
+    );
     // The weight frozen: the image and bias still take theirs.
     let mut tape = Tape::new(be.clone());
     let x = tape.leaf(k.x.clone()).unwrap();
     let w = tape.frozen_leaf(k.w.clone()).unwrap();
     let b = tape.leaf(k.b.clone()).unwrap();
     let y = net(&mut tape, [x, w, b]);
-    tape.backward(y).unwrap();
-    assert!(tape.grad(w).is_none());
-    assert_eq!(bits(tape.grad(x).unwrap()), bits(&want[0]));
-    assert_eq!(bits(tape.grad(b).unwrap()), bits(&want[2]));
+    let seed = ones_like(&be, tape.value(y).unwrap());
+    tape.backward_with_grad(y, seed).unwrap();
+    assert!(matches!(tape.grad(w).unwrap(), Grad::Frozen));
+    assert_eq!(
+        bits(tape.grad(x).unwrap().present().unwrap()),
+        bits(&want[0])
+    );
+    assert_eq!(
+        bits(tape.grad(b).unwrap().present().unwrap()),
+        bits(&want[2])
+    );
 }
 
 #[test]
@@ -167,8 +189,8 @@ fn a_node_read_by_two_resamples_sums_their_gradients() {
     let a = tape.interpolate_bilinear(v, [6, 7], false).unwrap();
     let b = tape.interpolate_bilinear(v, [6, 7], true).unwrap();
     let y = tape.add(a, b).unwrap();
-    tape.backward(y).unwrap();
     let ones = ones_like(&be, tape.value(y).unwrap());
+    tape.backward_with_grad(y, ones.clone()).unwrap();
     let ga = be.interpolate_bilinear_backward(&x, &ones, false).unwrap();
     let gb = be.interpolate_bilinear_backward(&x, &ones, true).unwrap();
     let want: Vec<u32> = ga
@@ -178,7 +200,7 @@ fn a_node_read_by_two_resamples_sums_their_gradients() {
         .zip(gb.to_f32_vec().unwrap())
         .map(|(p, q)| (p + q).to_bits())
         .collect();
-    assert_eq!(bits(tape.grad(v).unwrap()), want);
+    assert_eq!(bits(tape.grad(v).unwrap().present().unwrap()), want);
 }
 
 #[test]
@@ -189,7 +211,7 @@ fn a_record_the_backend_refuses_pushes_nothing() {
     let w = tape.leaf(tensor(&be, 42, &[6])).unwrap();
     let b = tape.leaf(tensor(&be, 43, &[6])).unwrap();
     let flat = tape.leaf(tensor(&be, 44, &[2, 3])).unwrap();
-    let not_pushed = |tape: &Tape<CpuBackend>| tape.value(Var(4)).is_err();
+    let not_pushed = |tape: &Tape<CpuBackend>| tape.len() == 4;
     assert!(not_pushed(&tape));
     // 4 groups do not divide 6 channels.
     match tape.group_norm(x, w, b, 4, EPS) {
@@ -216,7 +238,8 @@ fn a_record_the_backend_refuses_pushes_nothing() {
     }
     assert!(not_pushed(&tape), "a refused record pushed a node");
     // A variable that is not on this tape.
-    let ghost = Var(99);
+    let mut other = Tape::new(be.clone());
+    let ghost = other.leaf(tensor(&be, 99, &[1, 6, 3, 3])).unwrap();
     for (r, name) in [
         (tape.group_norm(x, ghost, b, 2, EPS), "Tape::group_norm"),
         (tape.group_norm(ghost, w, b, 2, EPS), "Tape::group_norm"),
@@ -243,10 +266,10 @@ fn the_tape_chains_relu_backward() {
     let mut tape = Tape::new(be.clone());
     let vx = tape.leaf(x.clone()).unwrap();
     let vy = tape.relu(vx).unwrap();
-    tape.backward(vy).unwrap();
     let seed = ones_like(&be, &x);
+    tape.backward_with_grad(vy, seed.clone()).unwrap();
     let want = be.relu_backward(&x, &seed).unwrap();
-    assert_eq!(bits(tape.grad(vx).unwrap()), bits(&want));
+    assert_eq!(bits(tape.grad(vx).unwrap().present().unwrap()), bits(&want));
 }
 
 #[test]
@@ -261,15 +284,21 @@ fn the_tape_chains_slice_and_concat_backwards() {
     assert_eq!(tape.value(cat).unwrap().shape(), &[2, 8, 4]);
     let sl = tape.slice(cat, 1, 1, 4).unwrap();
     assert_eq!(tape.value(sl).unwrap().shape(), &[2, 4, 4]);
-    tape.backward(sl).unwrap();
-
     let ones_sl = ones_like(&be, tape.value(sl).unwrap());
+    tape.backward_with_grad(sl, ones_sl.clone()).unwrap();
+
     let g_cat = be.slice_backward(&ones_sl, &[2, 8, 4], 1, 1).unwrap();
     let want_a = be.slice(&g_cat, 1, 0, 3).unwrap();
     let want_b = be.slice(&g_cat, 1, 3, 5).unwrap();
 
-    assert_eq!(bits(tape.grad(va).unwrap()), bits(&want_a));
-    assert_eq!(bits(tape.grad(vb).unwrap()), bits(&want_b));
+    assert_eq!(
+        bits(tape.grad(va).unwrap().present().unwrap()),
+        bits(&want_a)
+    );
+    assert_eq!(
+        bits(tape.grad(vb).unwrap().present().unwrap()),
+        bits(&want_b)
+    );
 }
 
 #[test]
@@ -281,11 +310,11 @@ fn the_tape_chains_rope_interleaved_backward() {
     let mut tape = Tape::new(be.clone());
     let vx = tape.leaf(x.clone()).unwrap();
     let vy = tape.rope_interleaved(vx, cos.clone(), sin.clone()).unwrap();
-    tape.backward(vy).unwrap();
-
     let seed = ones_like(&be, tape.value(vy).unwrap());
+    tape.backward_with_grad(vy, seed.clone()).unwrap();
+
     let want = be.rope_interleaved_backward(&seed, &cos, &sin).unwrap();
-    assert_eq!(bits(tape.grad(vx).unwrap()), bits(&want));
+    assert_eq!(bits(tape.grad(vx).unwrap().present().unwrap()), bits(&want));
 }
 
 #[test]
@@ -343,12 +372,24 @@ fn adversarial_vision_tape_all_ops_chaining_and_checkpointing() {
     let vb = tape.leaf(gn_b.clone()).unwrap();
     let vside = tape.leaf(side.clone()).unwrap();
     let out = run_net(&mut tape, vx, vw, vb, vside);
-    tape.backward(out).unwrap();
+    tape.backward_with_grad(out, seed.clone()).unwrap();
 
-    assert_eq!(bits(tape.grad(vx).unwrap()), bits(&g_x_want));
-    assert_eq!(bits(tape.grad(vw).unwrap()), bits(&g_w_want));
-    assert_eq!(bits(tape.grad(vb).unwrap()), bits(&g_b_want));
-    assert_eq!(bits(tape.grad(vside).unwrap()), bits(&g_side_want));
+    assert_eq!(
+        bits(tape.grad(vx).unwrap().present().unwrap()),
+        bits(&g_x_want)
+    );
+    assert_eq!(
+        bits(tape.grad(vw).unwrap().present().unwrap()),
+        bits(&g_w_want)
+    );
+    assert_eq!(
+        bits(tape.grad(vb).unwrap().present().unwrap()),
+        bits(&g_b_want)
+    );
+    assert_eq!(
+        bits(tape.grad(vside).unwrap().present().unwrap()),
+        bits(&g_side_want)
+    );
 
     // Checkpointed segment run:
     let mut tape_cp = Tape::new(be.clone());
@@ -359,12 +400,24 @@ fn adversarial_vision_tape_all_ops_chaining_and_checkpointing() {
     let out_cp = tape_cp
         .checkpoint(|t| Ok(vec![run_net(t, vx, vw, vb, vside)]))
         .unwrap();
-    tape_cp.backward(out_cp[0]).unwrap();
+    tape_cp.backward_with_grad(out_cp[0], seed.clone()).unwrap();
 
-    assert_eq!(bits(tape_cp.grad(vx).unwrap()), bits(&g_x_want));
-    assert_eq!(bits(tape_cp.grad(vw).unwrap()), bits(&g_w_want));
-    assert_eq!(bits(tape_cp.grad(vb).unwrap()), bits(&g_b_want));
-    assert_eq!(bits(tape_cp.grad(vside).unwrap()), bits(&g_side_want));
+    assert_eq!(
+        bits(tape_cp.grad(vx).unwrap().present().unwrap()),
+        bits(&g_x_want)
+    );
+    assert_eq!(
+        bits(tape_cp.grad(vw).unwrap().present().unwrap()),
+        bits(&g_w_want)
+    );
+    assert_eq!(
+        bits(tape_cp.grad(vb).unwrap().present().unwrap()),
+        bits(&g_b_want)
+    );
+    assert_eq!(
+        bits(tape_cp.grad(vside).unwrap().present().unwrap()),
+        bits(&g_side_want)
+    );
 
     // Frozen leaf run (e.g. frozen weight and frozen side):
     let mut tape_frz = Tape::new(be.clone());
@@ -373,12 +426,18 @@ fn adversarial_vision_tape_all_ops_chaining_and_checkpointing() {
     let vb = tape_frz.leaf(gn_b.clone()).unwrap();
     let vside = tape_frz.frozen_leaf(side.clone()).unwrap();
     let out_frz = run_net(&mut tape_frz, vx, vw, vb, vside);
-    tape_frz.backward(out_frz).unwrap();
+    tape_frz.backward_with_grad(out_frz, seed).unwrap();
 
-    assert!(tape_frz.grad(vw).is_none());
-    assert!(tape_frz.grad(vside).is_none());
-    assert_eq!(bits(tape_frz.grad(vx).unwrap()), bits(&g_x_want));
-    assert_eq!(bits(tape_frz.grad(vb).unwrap()), bits(&g_b_want));
+    assert!(matches!(tape_frz.grad(vw).unwrap(), Grad::Frozen));
+    assert!(matches!(tape_frz.grad(vside).unwrap(), Grad::Frozen));
+    assert_eq!(
+        bits(tape_frz.grad(vx).unwrap().present().unwrap()),
+        bits(&g_x_want)
+    );
+    assert_eq!(
+        bits(tape_frz.grad(vb).unwrap().present().unwrap()),
+        bits(&g_b_want)
+    );
 }
 
 #[test]
@@ -414,9 +473,9 @@ fn adversarial_multi_branch_fanin_summation() {
         .map(|((a, b), c)| (a + b + c).to_bits())
         .collect();
 
-    tape.backward(y).unwrap();
+    tape.backward_with_grad(y, ones).unwrap();
 
-    assert_eq!(bits(tape.grad(vx).unwrap()), g_total);
+    assert_eq!(bits(tape.grad(vx).unwrap().present().unwrap()), g_total);
 }
 
 #[test]

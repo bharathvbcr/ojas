@@ -1,9 +1,13 @@
+use std::path::Path;
+
 use crate::cache::{append, run_pieces, Kv, Ring};
 use crate::decode::{self, check_token, Forward};
 use crate::sample::GenerateConfig;
 use ojas_core::{BackendCore, Budget, DType, Numerics, OjasError, Tensor};
 use ojas_cpu::CpuBackend;
-use ojas_model::{param_table, BlockParams, Eval, ModelParams, ModelSpec, Rope};
+use ojas_model::{
+    load_model_from_path, param_table, BlockParams, Eval, ModelParams, ModelSpec, Rope,
+};
 
 /// The decoder's shape: `ojas_model`'s [`ModelSpec`], the one definition
 /// the trainer, the checkpoint and both decoders share.
@@ -72,13 +76,23 @@ pub(crate) fn check_params(
             ),
         });
     }
+    if params.lm_head.is_some() != !spec.tie_embeddings {
+        return Err(OjasError::Shape {
+            op,
+            detail: if spec.tie_embeddings {
+                "tied model does not take an lm_head weight".into()
+            } else {
+                "untied model requires an lm_head weight".into()
+            },
+        });
+    }
     let table = param_table(spec)?;
     let flat = params.clone().into_flat();
     if flat.len() != table.len() {
         return Err(OjasError::Shape {
             op,
             detail: format!(
-                "parameter count {} != expected {} (tie_embeddings = {})",
+                "parameter count {} != {} (tie_embeddings = {})",
                 flat.len(),
                 table.len(),
                 spec.tie_embeddings
@@ -262,17 +276,6 @@ impl CpuGpt {
         Self::with_backend(cfg, weights, cpu)
     }
 
-    /// Load a single-file or sharded safetensors checkpoint (with embedded
-    /// `ojas.model_spec` or sibling `config.json`) via
-    /// [`ojas_model::load_checkpoint`] and construct a [`CpuGpt`].
-    pub fn from_checkpoint(
-        path: impl AsRef<std::path::Path>,
-        budget: &Budget,
-    ) -> Result<Self, OjasError> {
-        let (spec, params) = ojas_model::load_checkpoint(path.as_ref(), budget)?;
-        Self::new(&spec, &params)
-    }
-
     /// [`Self::new`] on `cpu`: its threads, numerics and budget (which
     /// holds the RoPE table and the activations) are this model's.
     pub fn with_backend(
@@ -292,6 +295,30 @@ impl CpuGpt {
             params: weights.clone(),
             rope,
         })
+    }
+
+    /// Load a single-file or sharded safetensors checkpoint at `path` via
+    /// [`load_model_from_path`] and construct a [`CpuGpt`]. When `spec` is
+    /// `None`, the spec is read from `__metadata__["ojas.spec"]` or an
+    /// adjacent `config.json`.
+    pub fn from_checkpoint(
+        path: &Path,
+        spec: Option<&ModelSpec>,
+        budget: &Budget,
+    ) -> Result<Self, OjasError> {
+        let (spec, weights) = load_model_from_path(path, spec, budget)?;
+        Self::new(&spec, &weights)
+    }
+
+    /// [`Self::from_checkpoint`] on a caller-supplied [`CpuBackend`].
+    pub fn from_checkpoint_with_backend(
+        path: &Path,
+        spec: Option<&ModelSpec>,
+        budget: &Budget,
+        cpu: CpuBackend,
+    ) -> Result<Self, OjasError> {
+        let (spec, weights) = load_model_from_path(path, spec, budget)?;
+        Self::with_backend(&spec, &weights, cpu)
     }
 
     /// Same model, with every [`CpuBackend`] op it runs under `numerics`.

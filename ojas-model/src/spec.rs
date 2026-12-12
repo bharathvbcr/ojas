@@ -444,8 +444,10 @@ mod tests {
             ..base
         };
         assert!(untied.validate().is_ok());
-        let untied_json = untied.to_json().unwrap();
-        assert_eq!(ModelSpec::from_json(&untied_json).unwrap(), untied);
+        assert_eq!(
+            ModelSpec::from_json(&untied.to_json().unwrap()).unwrap(),
+            untied
+        );
     }
 
     #[test]

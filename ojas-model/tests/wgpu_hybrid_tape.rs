@@ -139,11 +139,13 @@ fn run<Bk: Backend>(be: Bk, gates: bool, checkpoint: bool) -> Vec<Vec<f32>> {
     } else {
         layer(&mut t, &v, gates).unwrap()
     };
-    let r = t.leaf(f(11, &[B, T, H, DV], -1.0, 1.0)).unwrap();
-    let loss = t.mul(y, r).unwrap();
-    t.backward(loss).unwrap();
+    let r = f(11, &[B, T, H, DV], -1.0, 1.0);
+    t.backward_with_grad(y, r).unwrap();
     let mut out = vec![host(&t, t.value(y).unwrap())];
-    out.extend(v.iter().map(|&v| host(&t, t.grad(v).unwrap())));
+    out.extend(
+        v.iter()
+            .map(|&v| host(&t, t.grad(v).unwrap().present().unwrap())),
+    );
     out
 }
 

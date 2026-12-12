@@ -72,8 +72,8 @@ fn checkpoint(step: u64) -> AdapterCheckpoint {
         base: BaseIdentity {
             file_name: "model.safetensors".to_string(),
             sha256: BASE.to_string(),
-            quantizer: None,
             shards: Vec::new(),
+            quantizer: None,
         },
         entries: vec![
             entry("m.lora_A.weight", &[4, 3], 0),

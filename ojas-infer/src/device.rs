@@ -19,8 +19,10 @@
 //! `new`. The only per-call upload is the token ids, and none when the call
 //! forwards the one id the previous call picked on the device.
 
+use std::path::Path;
+
 use ojas_core::{Backend, DType, OjasError, Tensor};
-use ojas_model::{bind, Eval, ModelParams, ModelSpec, Rope};
+use ojas_model::{bind, load_model_from_path, Eval, ModelParams, ModelSpec, Rope};
 
 use crate::cache::{append, run_pieces, Kv, Ring};
 use crate::decode::{self, check_token, Forward};
@@ -136,19 +138,6 @@ const OP: &str = "DeviceDecoder::forward";
 const DECODE_OP: &str = "DeviceDecoder::decode";
 
 impl<B: Backend> DeviceDecoder<B> {
-    /// Load a single-file or sharded safetensors checkpoint (with embedded
-    /// `ojas.model_spec` or sibling `config.json`) via
-    /// [`ojas_model::load_checkpoint`] and construct a [`DeviceDecoder`] on
-    /// `backend`.
-    pub fn from_checkpoint(
-        backend: B,
-        path: impl AsRef<std::path::Path>,
-        capacity: usize,
-    ) -> Result<Self, OjasError> {
-        let (spec, params) = ojas_model::load_checkpoint(path.as_ref(), backend.budget())?;
-        Self::new(backend, &spec, &params, capacity)
-    }
-
     /// Check `params` against `spec` (as [`crate::CpuGpt::new`] does),
     /// upload every parameter to `backend` and allocate a cache of
     /// `capacity` positions, `1..=spec.max_seq`. Grouped-query attention is
@@ -194,6 +183,21 @@ impl<B: Backend> DeviceDecoder<B> {
             traffic: HostTraffic::default(),
             pending: None,
         })
+    }
+
+    /// Load a single-file or sharded safetensors checkpoint at `path` via
+    /// [`load_model_from_path`], upload its weights to `backend`, and allocate
+    /// a device-resident KV cache of `capacity` positions.
+    pub fn from_checkpoint(
+        backend: B,
+        path: &Path,
+        spec: Option<&ModelSpec>,
+        capacity: usize,
+    ) -> Result<Self, OjasError> {
+        let (spec, weights) = load_model_from_path(path, spec, backend.budget())?;
+        let decoder = Self::new(backend, &spec, &weights, capacity)?;
+        drop(weights);
+        Ok(decoder)
     }
 
     /// Transfers made by forwards so far, failed calls included.

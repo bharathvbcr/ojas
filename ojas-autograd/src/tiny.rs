@@ -193,15 +193,17 @@ impl TinyTrain {
         let mut grads = Vec::with_capacity(leaves.len());
         for (index, leaf) in leaves.iter().enumerate() {
             let width = self.opt.params[index].param.len();
-            match tape.grad(*leaf) {
-                Some(grad) => {
+            match tape.grad(*leaf)? {
+                crate::Grad::Present(grad) => {
                     let data = grad.to_f32_vec()?;
                     if data.len() != width || data.iter().any(|value| !value.is_finite()) {
                         return Err(OjasError::NonFinite { op: "tiny_train" });
                     }
                     grads.push(data);
                 }
-                None => grads.push(vec![0.0; width]),
+                crate::Grad::Frozen | crate::Grad::Taken | crate::Grad::NotComputed => {
+                    grads.push(vec![0.0; width])
+                }
             }
         }
         Ok((loss_v[0], grads))

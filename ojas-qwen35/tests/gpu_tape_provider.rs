@@ -218,8 +218,8 @@ fn base_identity(path: &Path) -> BaseIdentity {
     BaseIdentity {
         file_name: path.file_name().unwrap().to_string_lossy().into_owned(),
         sha256,
-        quantizer: None,
         shards: Vec::new(),
+        quantizer: None,
     }
 }
 
@@ -258,6 +258,7 @@ fn open_tiny<B: Backend>(backend: B, hooks: DeviceHooks<B>) -> P<B> {
         spec: t.spec.clone(),
         prefix: t.prefix.clone(),
         base_path: t.base_path.clone(),
+        base_file: None,
         base_id: t.base_id.clone(),
         linears: DType::F32,
         table: DType::F32,
@@ -773,6 +774,7 @@ fn open_2b(tokens: usize) -> P<MetalBackend> {
         prefix,
         base_id: base_identity(&base_path),
         base_path,
+        base_file: None,
         linears: DType::Bf16,
         table: DType::Bf16,
         widest: tokens,

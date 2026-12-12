@@ -41,7 +41,7 @@ ojas pairs a compile-time safe Rust engine with an in-process Go API via `gusset
 - **Dual Optimizers & Target Model:** Out-of-the-box support for the nanolab GPT architecture with Muon NS5 (Newton-Schulz orthogonalization) and AdamW, sliding-window KV-cache autoregressive inference, top-k row sampling, streaming dataset loaders, and fast BPE tokenization.
 
 **What runs today:**
-- Coverage differs by backend; [`docs/op-coverage.md`](docs/op-coverage.md) has one row per `Backend` method (118, read at the 2026-11-23 land). The CPU overrides 108 of the 118; its other ten are trait defaults: host behaviour for `upload`, `download`, `cast_bf16`, `to_bf16`, `to_f32`, `argmax_rows` and `topk_rows`, a constant for `sync`, `autocast_region` (which refuses `Bf16`), and `causal_sdpa_backward_recompute`, which composes the causal SDPA forward and backward. Metal overrides 116: `group_norm_backward` is a trait default that refuses, and `autocast_region` is a default on every backend. wgpu runs the nanolab GPT op set and the Qwen3.5 hybrid-layer ops (causal conv1d+SiLU, chunked GDN, gated RMSNorm, partial RoPE, sigmoid and GDN log-decay, each a tolerance match to the CPU rather than bit for bit), and refuses the encoder and spatial ops. On wgpu, tiled GEMM (`gemm.wgsl`) keeps each lane's outputs in explicit `vec4<f32>` accumulators (four on the 64x64 tile, sixteen on the 128x128 tile) and reads or writes a whole `vec4` when all four elements are in bounds, with per-element guards at the edges; FlashAttention-2 (`attention.wgsl`, expanded by `ojas-kernels/src/source.rs`) holds its accumulators in generated `vec4<f32>` registers and runs the head-dimension loop (`d4`) outside the unrolled key columns (`c`); on Metal, RMSNorm, LayerNorm, RoPE, Per-Head Gate, and FlashAttention fold `ST_IN`/`ST_OUT` finiteness checks in-kernel (`ojas-metal/kernels/ojas_backend.metal`).
+- Coverage differs by backend; [`docs/op-coverage.md`](docs/op-coverage.md) has one row per `Backend` method (<!--cap:backend.total-->151<!--/cap-->). The CPU overrides <!--cap:backend.cpu.implemented-->135<!--/cap--> of the <!--cap:backend.total-->151<!--/cap-->; its other <!--cap:backend.cpu.defaults-->16<!--/cap--> are trait defaults: host behaviour for `upload`, `download`, `cast_bf16`, `to_bf16`, `to_f32`, `argmax_rows` and `topk_rows`, a constant for `sync`, `autocast_region` (which refuses `Bf16`), and `causal_sdpa_backward_recompute`, which composes the causal SDPA forward and backward. Metal overrides <!--cap:backend.metal.implemented-->122<!--/cap-->: <!--cap:backend.metal.refusing_code_list-->`div_backward`, `div_forward`, `dropout_backward`, `dropout_forward`, `exp_backward`, `exp_forward`, `group_norm_backward`, `huber_loss_backward`, `huber_loss_forward`, `l1_loss_backward`, `l1_loss_forward`, `log_backward`, `log_forward`, `mse_loss_backward`, `mse_loss_forward`, `pow_backward`, `pow_forward`, `sqrt_backward`, `sqrt_forward`, `sub_backward`, and `sub_forward`<!--/cap--> is a trait default that refuses, and `autocast_region` is a default on every backend. wgpu overrides <!--cap:backend.wgpu.implemented-->116<!--/cap--> of the <!--cap:backend.total-->151<!--/cap-->: it runs the nanolab GPT op set and the Qwen3.5 hybrid-layer ops (causal conv1d+SiLU, chunked GDN, gated RMSNorm, partial RoPE, sigmoid and GDN log-decay, each a tolerance match to the CPU rather than bit for bit), and refuses the encoder and spatial ops. On wgpu, tiled GEMM (`gemm.wgsl`) keeps each lane's outputs in explicit `vec4<f32>` accumulators (four on the 64x64 tile, sixteen on the 128x128 tile) and reads or writes a whole `vec4` when all four elements are in bounds, with per-element guards at the edges; FlashAttention-2 (`attention.wgsl`, expanded by `ojas-kernels/src/source.rs`) holds its accumulators in generated `vec4<f32>` registers and runs the head-dimension loop (`d4`) outside the unrolled key columns (`c`); on Metal, RMSNorm, LayerNorm, RoPE, Per-Head Gate, and FlashAttention fold `ST_IN`/`ST_OUT` finiteness checks in-kernel (`ojas-metal/kernels/ojas_backend.metal`).
 - General attention (`attention_forward`, `attention_forward_saving`, `attention_backward`): bidirectional self-attention, cross-attention ($T_q \ne T_k$), broadcastable additive score bias with dedicated gradient pass, and per-batch key-length masks. On Metal: routed to `tessl encoder_attn` at D=32/64 for self-attention ($T_q = T_k$), native decoupled $T_q \times T_k$ TensorOps flash cross-attention (`ojas_attn_fwd_d32` and `ojas_attn_fwd_d64`, without $O(m^2)$ pad-q zero-padding), tile-register additive logit bias (`boxRPB` via buffers `13..18`), split-K tiled attention (`ojas_xattn_part_dD`/`combine`) for short queries or D=16, and scalar fallback.
 - Spatial operators: `conv2d` (arbitrary stride, pad, dilation, groups, depthwise; on Metal, 1x1 stride-1 unpadded conv skips im2col for direct NN GEMM, 2.03× (f32) and 2.1× (bf16-exact) faster than the im2col route it replaced at `[1, 256, 288, 288]` (min of 3 processes; no torch comparison; [`bench/results/2026-10-30-gemm-class/summary.md`](bench/results/2026-10-30-gemm-class/summary.md)), and selects the bf16 GEMM lane on bf16-exact operands), `conv_transpose2d` (kernel == stride), `max_pool2d`, `interpolate_bilinear` (both `align_corners` modes), window partition padding/cropping, and interleaved RoPE with 2-D axial tables. Planned `permute` executes row copies for contiguous 16-float spans and 2-D transpose tiles with fused finite tests.
 - Vision & encoder forward and backward ops: LayerNorm forward and backward (two-pass f64 sums for mean and variance on CPU), channel LayerNorm forward and backward, `group_norm` (exact f64 two-pass on CPU, 3-pass GPU kernel on Metal with large-mean residual correction), erf GELU forward and backward (`gelu_erf_backward_exact`), `linear_bias` backward (evaluates $dX, dW, db$ simultaneously with frozen-weight $dW$ bypass), `broadcast_add` backward, `broadcast_mul` backward, `softmax_backward`, ReLU, `concat`, `slice` (whole-input finite check), and `fill` (torch.full equivalent with U32 `Ids::Below` bound).
@@ -98,6 +98,8 @@ ojas is engineered from first principles with radical architectural guarantees:
 
 ```mermaid
 flowchart TD
+    accTitle: Legacy deep learning framework issues mapped to ojas architectural guarantees
+    accDescr: Contrasts six pain points of legacy frameworks—seed drift, silent CPU fallback, memory clamping, Python runtime overhead, integer overflow, and opaque C++ internals—against six explicit guarantees in ojas.
     subgraph PyTorchTF["Legacy Frameworks (PyTorch / TensorFlow)"]
         L1["Implicit Global State & Seed Drift"]
         L2["Silent CPU Fallback on Missing GPU\n(Hides deployment bottlenecks)"]
@@ -137,6 +139,8 @@ ojas is structured as a modular stack of focused, single-responsibility crates:
 
 ```mermaid
 flowchart TD
+    accTitle: Full ojas workspace architecture and modular compute extensions
+    accDescr: Maps Go, Rust, and C applications through gusset and ojas-capi into high-level model, autograd, training, inference, and clustering crates, core substrates, hardware compute backends, and external tessl and sparsl extensions.
     subgraph Applications["User Applications & Service APIs"]
         GoApp["Go Services & Applications\n(github.com/bharathvbcr/ojas/go)"]
         RustApp["Rust Binaries, Services & CLIs"]
@@ -209,6 +213,8 @@ flowchart TD
 
 ```mermaid
 flowchart LR
+    accTitle: Zero-copy tensor slicing over shared Arc storage
+    accDescr: Shows a parent tensor view at byte offset 0 and a narrowed child view at byte offset 1024 sharing the same underlying active storage region without copying data.
     subgraph Storage["Shared Storage (Arc<Storage>: typed host Vec, device or mapped buffer)"]
         Pad["Leading Offset [0 .. byte_offset)"]
         Active["Active Tensor Slices [byte_offset .. byte_offset + active_bytes)"]
@@ -239,6 +245,8 @@ flowchart LR
 
 ```mermaid
 flowchart LR
+    accTitle: Reverse-mode autograd forward tape and backward adjoint pass
+    accDescr: Illustrates forward execution from leaf variables through linear and activation ops to loss, followed by reverse-mode adjoint propagation from a unit loss seed to accumulate weight and input gradients.
     subgraph ForwardTape["Forward Execution"]
         x["Var x"] --> op1["Op: Linear(x, W)"]
         W["Var W"] --> op1
@@ -262,13 +270,15 @@ flowchart LR
 ### 3. Native & Portable Hardware Backends
 * **CPU (`ojas-cpu`):** `CpuBackend` defaults to `Numerics::Fast`; `Numerics::Exact` (opt-in) uses a packed GEMM on a persistent thread pool; bit-identical to pre-change golden digests at thread counts 1, 2, 3, 7, 16, and 18. `Numerics::Fast` on macOS sends products of $\ge 2^{13}$ multiply-adds (`FAST_WHOLE_CALL_MACS`) to Apple Accelerate `cblas_sgemm`; smaller Fast products stay on `tile_fast`. Off macOS the cutoff is $2^{21}$.
 * **SIMD (`ojas-simd`):** Fast-tier GEMM kernels including ARM64 NEON (single-thread throughput not recorded in any committed artifact), x86_64 AVX2+FMA, portable FMA fallback, and Apple Accelerate wrapper.
-* **Metal (`ojas-metal`):** `MetalBackend` implements 116 of the 118 `Backend` methods on device tensors through `tessl` GEMM and its own `.metal` kernels (`group_norm_backward` and `autocast_region` are trait defaults on Metal; see `docs/op-coverage.md`). Causal attention is a tiled TensorOps forward plus a FlashAttention-2-style backward, with no `T×T` scores stored, at head dims up to 512 in the causal forward and 256 in the backward (`METAL_MAX_HEAD_DIM`, `METAL_MAX_GENERAL_HEAD_DIM`). Grouped-query attention is native: training accepts fewer KV heads than query heads (`ojas-model/src/spec.rs:236`), and the kernels read each KV head in place. Numerics default to `Fast` (`f32` accumulation; opt-in step-by-step `bf16` accumulation via `with_bf16_accumulation(true)` / `set_bf16_accumulation(true)`). `with_numerics(Numerics::Exact)` sends linear products and the grouped conv2d GEMM through tessl `gemm_fixed_order_*` (ascending `k`, contraction off). That flag does not redirect attention or the other reductions, and bf16 accumulation does not take the Exact GEMM.
+* **Metal (`ojas-metal`):** `MetalBackend` implements <!--cap:backend.metal.implemented-->122<!--/cap--> of the <!--cap:backend.total-->151<!--/cap--> `Backend` methods on device tensors through `tessl` GEMM and its own `.metal` kernels (<!--cap:backend.metal.defaults_code_list-->`adamw_step_scaled`, `autocast_mode`, `autocast_region`, `div_backward`, `div_forward`, `dropout_backward`, `dropout_forward`, `exp_backward`, `exp_forward`, `group_norm_backward`, `huber_loss_backward`, `huber_loss_forward`, `l1_loss_backward`, `l1_loss_forward`, `linear_accumulate`, `linear_q_backward_input`, `linear_q_forward`, `log_backward`, `log_forward`, `mse_loss_backward`, `mse_loss_forward`, `native_bf16_compute`, `pow_backward`, `pow_forward`, `scan_f32_grads`, `sqrt_backward`, `sqrt_forward`, `sub_backward`, and `sub_forward`<!--/cap--> are trait defaults on Metal; see `docs/op-coverage.md`). Causal attention is a tiled TensorOps forward plus a FlashAttention-2-style backward, with no `T×T` scores stored, at head dims up to <!--cap:attention.metal_causal_max_head_dim-->512<!--/cap--> in the causal forward and <!--cap:attention.metal_general_max_head_dim-->256<!--/cap--> in the backward (`METAL_MAX_HEAD_DIM`, `METAL_MAX_GENERAL_HEAD_DIM`). Grouped-query attention is native: <!--cap:attention.gqa_training-->Training and eval both support grouped-query attention (n_head a multiple of n_kv_head); nanolab's default is multi-head.<!--/cap--> (`ojas-model/src/spec.rs:236`), and the kernels read each KV head in place. Numerics default to `Fast` (`f32` accumulation; opt-in step-by-step `bf16` accumulation via `with_bf16_accumulation(true)` / `set_bf16_accumulation(true)`). `with_numerics(Numerics::Exact)` sends linear products and the grouped conv2d GEMM through tessl `gemm_fixed_order_*` (ascending `k`, contraction off). That flag does not redirect attention or the other reductions, and bf16 accumulation does not take the Exact GEMM.
 * **wgpu (`ojas-wgpu`):** `WgpuBackend` keeps tensors device-resident and executes portable WGSL compute shaders. Numerics `Fast`, tolerance 1e-4 relative against CPU. Muon NS5 runs in f32 and is checked against `CpuBackend` (`ojas-wgpu/tests/muon.rs`). A non-finite result is reported at the next `sync`, `download` or `clip_grad_norm`, naming the first op that produced it (`ojas-wgpu/tests/faults.rs`).
 * **Kernels (`ojas-kernels`):** WGSL shader modules for `WgpuBackend` (`ojas-kernels/src/wgsl/`), workgroup grid calculations, and a parity harness whose comparison fails on any non-finite value.
 * **HIP (`ojas-hip`):** Optional compile flag (`--features hip`). `ojas-hip` is a copy probe and does not implement `Backend`; it is not reachable from Go.
 
 ```mermaid
 flowchart TD
+    accTitle: Explicit device selection and refusal paths in Go LoadModel
+    accDescr: Branches on opts.Device to configure single-thread, parallel, or auto CPU sessions or probe Metal and wgpu hardware, returning an explicit error instead of silently falling back to CPU when a GPU is unavailable.
     LoadOn["Go LoadModel(ctx, path, LoadOptions)"] --> Kind{"opts.Device"}
 
     Kind -->|DeviceCPU| CPU["CpuBackend (1 thread)"]
@@ -284,7 +294,7 @@ flowchart TD
 ```
 
 > [!WARNING]
-> Metal and wgpu attention enforce strict head dimension limits. wgpu stops at $d_{\text{head}} \le 256$ (`ATTENTION_MAX_HEAD_DIM`). Metal's causal attention forward runs to 512 (`METAL_MAX_HEAD_DIM`, the `ojas_attn_fwd_d512` kernel; a head of 257 to 511 pads onto it), while the other attention kernels ojas builds (the backward, cached attention, the general forward kernels) stop at 256 (`METAL_MAX_GENERAL_HEAD_DIM`; a non-causal `attention_forward` routed to tessl's `encoder_attn` runs 512 on that kernel's own limit). A larger head dimension returns `Err(OjasError::UnsupportedHeadDim)`; nothing is clamped or truncated. Causal SDPA accepts fewer KV heads than query heads.
+> Metal and wgpu attention enforce strict head dimension limits. wgpu stops at $d_{\text{head}} \le$ <!--cap:attention.wgpu_max_head_dim-->256<!--/cap--> (`ATTENTION_MAX_HEAD_DIM`). Metal's causal attention forward runs to <!--cap:attention.metal_causal_max_head_dim-->512<!--/cap--> (`METAL_MAX_HEAD_DIM`, the `ojas_attn_fwd_d512` kernel; a head of 257 to 511 pads onto it), while the other attention kernels ojas builds (the backward, cached attention, the general forward kernels) stop at <!--cap:attention.metal_general_max_head_dim-->256<!--/cap--> (`METAL_MAX_GENERAL_HEAD_DIM`; a non-causal `attention_forward` routed to tessl's `encoder_attn` runs 512 on that kernel's own limit). A larger head dimension returns `Err(OjasError::UnsupportedHeadDim)`; nothing is clamped or truncated. Causal SDPA accepts fewer KV heads than query heads.
 
 ---
 
@@ -299,6 +309,7 @@ ojas delegates platform-specialized and domain-specialized execution to dedicate
   - **Kernels:** MPP TensorOps `matmul2d`, cooperative register accumulation, flash cross-attention, KV-cache managers, MLX Q4 GEMV/GEMM, Q8 GEMV and a per-group matmul2d, int8 and W4A8 GEMM, decode-only grouped-query attention, a fixed-order f32 GEMM for `Numerics::Exact` linear products and the grouped conv2d GEMM, and EmbeddingGemma 2 multimodal towers.
 
 * **Sparse Computing Extension (`sparsl`):**
+  - **Workspace Status:** <!--cap:extensions.sparsl.status-->optional; not wired into any ojas workspace manifest<!--/cap-->.
   - **Role:** Deterministic sparse and scan compute kernels for event-driven simulation, structured sparsity, and sparse neural execution.
   - **Representations & Operations:** Compressed Sparse Row (CSR) and Column (CSC) matrix representations, deterministic Sparse Matrix-Vector multiplication (SpMV), chunked prefix scans over affine maps, and structure-of-arrays column buffers.
   - **Honesty Invariant & Fail-Closed Gates:** Backends cannot silently degrade or substitute CPU execution; every `SparseOp` validates column indices against matrix extents before dispatch.
@@ -319,6 +330,8 @@ Model parameters are automatically partitioned across two distinct optimizers ba
 
 ```mermaid
 flowchart TD
+    accTitle: Dual optimizer architecture routing parameters to Muon and AdamW
+    accDescr: Partitions model parameters so 2D weight matrices are optimized by Muon NS5 with Newton-Schulz orthogonalization and 1D vectors, embeddings, norms, and biases are optimized by AdamW.
     subgraph ModelParams["Model Parameter Topology"]
         Matrices["2D Weight Matrices (Rank >= 2)\n- Attention Q, K, V, Out Projections\n- SwiGLU Gate, Up, Down Projections\n- Attention Gate Matrix"]
         Vectors["1D Vectors & Embeddings (Rank < 2)\n- Token / LM Head Embeddings\n- RMSNorm Scale Weights\n- Attention Gate Biases\n- Value Residual Lambdas"]
@@ -348,6 +361,8 @@ flowchart TD
 
 ```mermaid
 sequenceDiagram
+    accTitle: In-process Go to Rust training step sequence through gusset and ojas-capi
+    accDescr: Traces a Go TrainStep call through libgusset.a, ojas-capi with panic isolation, and ojas-model Trainer onto the session backend, returning only the scalar loss and serialized StepResult stats.
     autonumber
     participant Go as Go Application (go/api.go)
     participant Gusset as Worker Pool (libgusset.a)
@@ -377,6 +392,8 @@ The v1 target is the **124M parameter nanolab default GPT** (12 layers, width 76
 
 ```mermaid
 flowchart TD
+    accTitle: nanolab default GPT transformer layer architecture
+    accDescr: Follows input activations through pre-RMSNorm, QKV projections, per-head QK-norm, half-split RoPE, value residual blending, causal SDPA, per-head sigmoid gating, output projection, residual addition, post-RMSNorm, SwiGLU MLP, and final residual addition.
     subgraph TransformerBlock["nanolab GPT Transformer Layer"]
         In["Input x [B, T, D]"] --> Norm1["RMSNorm (eps = 1e-6)"]
         
@@ -420,7 +437,7 @@ Per-crate counts are from the run of <!--count:crates.date-->2026-12-05<!--/coun
 | [`ojas-core`](ojas-core) | Core tensor engine & invariants | `Tensor` (host & device, typed host storage), `Backend` (`optimizer_scratch_bytes`), `Numerics`, `Budget` (`peak_bytes`, `reset_peak`, `check_room`), `DType`, `OjasError`, `shapes` validators | <!--count:crate.ojas-core-->356 passed, 6 ignored<!--/count--> |
 | [`ojas-cpu`](ojas-cpu) | High-performance CPU backend | `CpuBackend`, `with_threads`, `with_numerics`, packed GEMM, Accelerate BLAS, cosine and WSD schedules, pointwise parallel, budget scratch & pool stress | <!--count:crate.ojas-cpu-->634 passed, 19 ignored<!--/count--> |
 | [`ojas-simd`](ojas-simd) | SIMD GEMM & NEON vector kernels | NEON GEMM, AVX2, `sgemm_accelerate`, `gather_embedding_rows`, `split_nanolab_head_pairs_append`, token bands, vDSP, vForce | <!--count:crate.ojas-simd-->61 passed<!--/count--> |
-| [`ojas-metal`](ojas-metal) | Apple Silicon Metal backend | `MetalBackend` (116 of 118 `Backend` methods; tiled attention, D ≤ 512 causal forward and D ≤ 256 otherwise, grouped-query; opt-in `with_bf16_accumulation`; deferred faults; training step) | <!--count:crate.ojas-metal-->855 passed, 24 ignored<!--/count--> |
+| [`ojas-metal`](ojas-metal) | Apple Silicon Metal backend | `MetalBackend` (<!--cap:backend.metal.implemented-->122<!--/cap--> of <!--cap:backend.total-->151<!--/cap--> `Backend` methods; tiled attention, D ≤ <!--cap:attention.metal_causal_max_head_dim-->512<!--/cap--> causal forward and D ≤ <!--cap:attention.metal_general_max_head_dim-->256<!--/cap--> otherwise, grouped-query; opt-in `with_bf16_accumulation`; deferred faults; training step) | <!--count:crate.ojas-metal-->855 passed, 24 ignored<!--/count--> |
 | [`ojas-wgpu`](ojas-wgpu) | Portable WGSL backend | `WgpuBackend` (device-resident WGSL compute; Muon NS5; named first fault; linear CE) | <!--count:crate.ojas-wgpu-->351 passed, 7 ignored<!--/count--> |
 | [`ojas-kernels`](ojas-kernels) | Shared kernel geometry & sources | Launch geometry, kernel source, NaN-safe parity harness | <!--count:crate.ojas-kernels-->18 passed<!--/count--> |
 | [`ojas-autograd`](ojas-autograd) | Reverse-mode tape & gradcheck | `Tape`, `Var`, `backward_seeded`, `take_grad`, fused head, `central_diff` (f64 oracle) | <!--count:crate.ojas-autograd-->228 passed, 1 ignored<!--/count--> |
@@ -451,7 +468,7 @@ ojas path-depends on two sibling repositories, and one of them path-depends back
 | Path | Repository | Needed for |
 | :--- | :--- | :--- |
 | `$BASE/research/ojas` | [bharathvbcr/ojas](https://github.com/bharathvbcr/ojas) | this workspace |
-| `$BASE/research/tessl` | [bharathvbcr/tessl](https://github.com/bharathvbcr/tessl) | every build, on every OS. `ojas-metal`, `ojas-qwen35` and `ojas-cluster` declare `path = "../../tessl"`, and cargo reads that manifest to resolve the workspace even where tessl itself does not compile (it builds only on macOS). tessl in turn depends on `../ojas/ojas-core` and `../ojas/ojas-io`. |
+| `$BASE/research/tessl` | [bharathvbcr/tessl](https://github.com/bharathvbcr/tessl) | every build, on every OS. `ojas-metal`, `ojas-qwen35` and `ojas-cluster` declare `path = "../../tessl"`, and cargo reads that manifest to resolve the workspace even where tessl itself does not compile (it builds only on macOS). tessl in turn names `ojas-core` and `ojas-io` as versioned crates.io dependencies (older tessl: paths `../ojas/ojas-core` and `../ojas/ojas-io`); the root `Cargo.toml` `[patch.crates-io]` points both at this workspace, since neither is published. |
 | `$BASE/devtools/gusset` | [bharathvbcr/gusset](https://github.com/bharathvbcr/gusset) | every build, on every OS. `ojas-capi` and `ojas-gusset-engine` depend on `../../../devtools/gusset/crates/gusset`; `go/go.mod` (`replace`) and `go/gusset.pc` point at the same checkout. |
 | `$BASE/research/sparsl` | [bharathvbcr/sparsl](https://github.com/bharathvbcr/sparsl) | optional. No ojas manifest depends on it; clone it only to work on the sparse extension. |
 
@@ -513,7 +530,7 @@ Do not guess a path, version or command: read it from the files named below.
    Clone only what is missing. If a repository already exists, do not re-clone, reset,
    pull or switch its branch: report its branch, HEAD and whether it has uncommitted work.
    tessl and gusset are needed even on Linux because cargo reads every path dependency's
-   manifest before it builds anything, and tessl depends back on ../ojas/ojas-core.
+   manifest before it builds anything, and tessl depends back on ojas-core and ojas-io (resolved through the root Cargo.toml [patch.crates-io]).
 
 2. Toolchains. Check and report each version:
    - rustc/cargo stable, at least rust-version in ojas/Cargo.toml; clippy and rustfmt.
@@ -595,6 +612,13 @@ cd go && PKG_CONFIG_PATH="$PWD" go test -a -tags gusset_pkgconfig -count=1 -time
 ## Documentation & Web Directory
 
 * [**Interactive Documentation**](https://ojas.vbcr.dev) ([`site/index.html`](site/index.html)) — Live labs for determinism, memory budgets, device refusal, the panic firewall, and checked shapes, plus the benchmark comparison.
+* **Handbook** ([`docs/handbook/README.md`](docs/handbook/README.md)):
+  * [`docs/handbook/why-ojas.md`](docs/handbook/why-ojas.md) — Why ojas exists, its principles, scope and non-goals, and ecosystem roles.
+  * [`docs/handbook/getting-started.md`](docs/handbook/getting-started.md) — Checkout layout, toolchains, first build, and first run.
+  * [`docs/handbook/using-ojas.md`](docs/handbook/using-ojas.md) — Feature guide for Rust and Go callers.
+  * [`docs/handbook/specifications.md`](docs/handbook/specifications.md) — Contracts: errors, budgets, shapes, numerics, and checkpoints.
+  * [`docs/handbook/limitations-and-known-issues.md`](docs/handbook/limitations-and-known-issues.md) — Backend gaps, platform limits, and open known issues.
+  * [`docs/handbook/for-ai-agents.md`](docs/handbook/for-ai-agents.md) — How coding agents navigate, change, and verify this repository.
 * [`docs/web-and-domain.md`](docs/web-and-domain.md) — Domain architecture, CNAME routing (`ojas.vbcr.dev`), and deployment topology.
 * [`docs/architecture.md`](docs/architecture.md) — Comprehensive architectural specification and memory layout.
 * [`docs/io-ownership.md`](docs/io-ownership.md) — Owner decision (2026-11-01, completed 2026-11-02): ojas owns safetensors, JSON, and NPY IO; tessl re-exports `ojas_io::{npy, safetensors}` directly with zero duplicate parsers.

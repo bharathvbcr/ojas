@@ -37,8 +37,14 @@ fn run_case(c: &Case, base: &Base<'_>, act: ActivationCheckpoint) -> Step {
 /// Loss bits and an FNV-1a hash of every gradient's bits of `forward_loss` on
 /// the `qwen35_tiny` batch, recorded by `qwen35_loss_bench` (its `PIN cpu`
 /// line) on the tree before `forward_loss` was split onto `forward_hidden`.
+///
+/// `PIN_GRADS` was re-recorded when `ojas-cpu`'s `causal_sdpa_backward` gained
+/// fixed, thread-count-independent query-row chunking and ascending
+/// `(query_head_in_group, chunk)` partial reduction for passes above
+/// `2 * TASK_WORK` (matching `ojas-cpu/tests/exact_golden.rs`). `PIN_LOSS` did
+/// not move, and `qwen35_fixture` holds all 27 gradients against transformers.
 const PIN_LOSS: u32 = 0x412d_d22b;
-const PIN_GRADS: u64 = 0xa78b_729e_f5d1_c13a;
+const PIN_GRADS: u64 = 0xd0fc_3657_3b3f_346b;
 
 fn fnv(grads: &Qwen35Params<Tensor>) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325u64;

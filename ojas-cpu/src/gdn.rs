@@ -40,15 +40,55 @@
 //! l2norm scale as a scalar and does not store it; the backward does. The
 //! states and checkpoints are head-major already.
 
+use std::sync::Arc;
+
 use ojas_core::{
-    exp_exact, sdpa_scale, Budget, GdnDims, OjasError, GDN_CHECKPOINT_TOKENS, GDN_L2NORM_EPS,
+    exp_exact, sdpa_scale, Budget, GdnDims, Numerics, OjasError, GDN_CHECKPOINT_TOKENS,
+    GDN_L2NORM_EPS,
 };
 
 use crate::attn::fill_parts;
-use crate::pool::Exec;
+use crate::gemm::{self, Mat};
+use crate::pool::{Exec, Pool};
 use crate::validate::{product, room_for, shape};
 
 const CKPT: usize = GDN_CHECKPOINT_TOKENS;
+
+/// Kernel implementation for GDN training forward and backward.
+///
+/// [`Self::Sequential`] is retained as the token-sequential parity oracle;
+/// [`Self::Chunked`] decomposes each 64-token chunk into WY matrix products
+/// dispatched through [`crate::gemm`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GdnKernel {
+    Sequential,
+    Chunked,
+}
+
+/// Production GDN kernel route for `ojas-cpu` when chunked WY is selected.
+pub(crate) const GDN_PRODUCTION: GdnKernel = GdnKernel::Chunked;
+
+/// Under [`Numerics::Fast`], sequences longer than this with head dimensions at
+/// least [`CHUNKED_MIN_DIM`] use the 64-token chunked WY GEMM kernel;
+/// [`Numerics::Exact`], shorter sequences (`T <= CHUNKED_MIN_TIME`), and
+/// smaller head dimensions (where the `64x64` WY matrices outweigh `Dk * Dv`)
+/// use [`GdnKernel::Sequential`], matching `attn.rs`'s `FLASH_MIN_TIME = 256`
+/// contract.
+const CHUNKED_MIN_TIME: usize = 256;
+const CHUNKED_MIN_DIM: usize = 64;
+
+/// Selects the production kernel for `(exec, d)`.
+fn select_kernel(exec: Exec<'_>, d: GdnDims) -> GdnKernel {
+    if exec.numerics == Numerics::Fast
+        && d.seq > CHUNKED_MIN_TIME
+        && d.key_dim >= CHUNKED_MIN_DIM
+        && d.value_dim >= CHUNKED_MIN_DIM
+    {
+        GDN_PRODUCTION
+    } else {
+        GdnKernel::Sequential
+    }
+}
 
 /// The forward's operand values, in place: `q`, `k` `[B, T, H, Dk]`, `v`
 /// `[B, T, H, Dv]`, `g`, `beta` `[B, T, H]`, `s0` `[B, H, Dk, Dv]`.
@@ -206,8 +246,37 @@ fn to_token_major(g: &Geom, src: &[f32], dst: &mut [f32], width: usize) {
 }
 
 /// Forward into `[output, final_state, checkpoints]`, which the caller
-/// charged and zeroed.
+/// charged and zeroed, selecting [`GDN_PRODUCTION`] under [`Numerics::Fast`]
+/// above [`CHUNKED_MIN_TIME`] and [`GdnKernel::Sequential`] otherwise.
 pub(crate) fn forward(
+    op: &'static str,
+    budget: &Budget,
+    exec: Exec<'_>,
+    d: GdnDims,
+    x: Operands<'_>,
+    outs: [&mut [f32]; 3],
+) -> Result<(), OjasError> {
+    forward_with(select_kernel(exec, d), op, budget, exec, d, x, outs)
+}
+
+/// Forward selecting [`GdnKernel::Sequential`] or [`GdnKernel::Chunked`].
+pub(crate) fn forward_with(
+    kernel: GdnKernel,
+    op: &'static str,
+    budget: &Budget,
+    exec: Exec<'_>,
+    d: GdnDims,
+    x: Operands<'_>,
+    outs: [&mut [f32]; 3],
+) -> Result<(), OjasError> {
+    match kernel {
+        GdnKernel::Sequential => forward_sequential(op, budget, exec, d, x, outs),
+        GdnKernel::Chunked => forward_chunked(op, budget, exec, d, x, outs),
+    }
+}
+
+/// Token-sequential forward oracle.
+fn forward_sequential(
     op: &'static str,
     budget: &Budget,
     exec: Exec<'_>,
@@ -395,13 +464,62 @@ struct HeadGrads<'a> {
     ds0: Option<&'a mut [f32]>,
 }
 
-/// Backward into `grads` (charged and zeroed by the caller) from the
-/// forward's inputs, its checkpoints, `d_o` `[B, T, H, Dv]` and `dfin`
-/// `[B, H, Dk, Dv]` (zeros when `None`).
+/// Backward into `grads` (charged and zeroed by the caller), selecting
+/// [`GDN_PRODUCTION`] under [`Numerics::Fast`] above [`CHUNKED_MIN_TIME`]
+/// and [`GdnKernel::Sequential`] otherwise.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn backward(
+    op: &'static str,
+    budget: &Budget,
+    exec: Exec<'_>,
+    d: GdnDims,
+    x: Operands<'_>,
+    ckpt: &[f32],
+    d_o: &[f32],
+    dfin: Option<&[f32]>,
+    grads: GradsOut<'_>,
+) -> Result<(), OjasError> {
+    backward_with(
+        select_kernel(exec, d),
+        op,
+        budget,
+        exec,
+        d,
+        x,
+        ckpt,
+        d_o,
+        dfin,
+        grads,
+    )
+}
+
+/// Backward selecting [`GdnKernel::Sequential`] or [`GdnKernel::Chunked`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn backward_with(
+    kernel: GdnKernel,
+    op: &'static str,
+    budget: &Budget,
+    exec: Exec<'_>,
+    d: GdnDims,
+    x: Operands<'_>,
+    ckpt: &[f32],
+    d_o: &[f32],
+    dfin: Option<&[f32]>,
+    grads: GradsOut<'_>,
+) -> Result<(), OjasError> {
+    match kernel {
+        GdnKernel::Sequential => {
+            backward_sequential(op, budget, exec, d, x, ckpt, d_o, dfin, grads)
+        }
+        GdnKernel::Chunked => backward_chunked(op, budget, exec, d, x, ckpt, d_o, dfin, grads),
+    }
+}
+
+/// Token-sequential backward oracle.
 // The reverse-mode step indexes its vectors as the out-of-tree f64
 // reference that generated the published goldens does, term for term.
 #[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
-pub(crate) fn backward(
+fn backward_sequential(
     op: &'static str,
     budget: &Budget,
     exec: Exec<'_>,
@@ -577,4 +695,943 @@ pub(crate) fn backward(
     to_token_major(&g, &h_dg, grads.dg, 1);
     to_token_major(&g, &h_dbeta, grads.dbeta, 1);
     Ok(())
+}
+
+/// Build the chunk-local WY matrices for `len <= CKPT` tokens:
+/// - `m_mat [len, len]`: lower-inclusive `(Q_c K_c^T) * E`
+/// - `kk [len, len]`: `K_c K_c^T`
+/// - `w_mat [len, len]`: unit lower-triangular `(I + A)^-1`, where strictly-lower `A_ij = beta_i E_ij KK_ij`
+/// - `g_pre [len]`: prefix sum of `g` in `f64`
+/// - `es [len]`: `exp_exact(G[i])`
+/// - `ws [len]`: `exp_exact(G[len-1] - G[i])` (`1.0` at `len - 1`)
+#[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
+fn build_chunk_wy(
+    op: &'static str,
+    exec: Exec<'_>,
+    len: usize,
+    dk: usize,
+    qc: &[f32],
+    kc: &[f32],
+    gs: &[f32],
+    bs: &[f32],
+    g_pre: &mut [f64],
+    es: &mut [f32],
+    ws: &mut [f32],
+    m_mat: &mut [f32],
+    kk: &mut [f32],
+    a_mat: &mut [f32],
+    w_mat: &mut [f32],
+) -> Result<(), OjasError> {
+    let mut acc = 0.0f64;
+    for i in 0..len {
+        acc += f64::from(gs[i]);
+        g_pre[i] = acc;
+        es[i] = exp_exact(acc as f32);
+    }
+    let glast = g_pre[len - 1];
+    for i in 0..len {
+        ws[i] = if i + 1 == len {
+            1.0
+        } else {
+            exp_exact((glast - g_pre[i]) as f32)
+        };
+    }
+
+    let q_view = Mat::row_major(qc, len, dk);
+    let k_view = Mat::row_major(kc, len, dk);
+    let kt_view = k_view.t();
+    gemm::gemm_out(op, exec, &q_view, &kt_view, &mut m_mat[..len * len])?;
+    gemm::gram_out(op, exec, &k_view, &mut kk[..len * len])?;
+
+    a_mat[..len * len].fill(0.0);
+    w_mat[..len * len].fill(0.0);
+    for r in 0..len {
+        let gr = g_pre[r];
+        let br = bs[r];
+        for c in 0..len {
+            let idx = r * len + c;
+            if c > r {
+                m_mat[idx] = 0.0;
+            } else if c == r {
+                // e = 1.0; m_mat[idx] already holds Q_r . K_r.
+            } else {
+                let e = exp_exact((gr - g_pre[c]) as f32);
+                m_mat[idx] *= e;
+                a_mat[idx] = (br * e) * kk[idx];
+            }
+        }
+    }
+
+    // Forward substitution for W = (I + A)^-1 (unit lower triangular).
+    for i in 0..len {
+        w_mat[i * len + i] = 1.0;
+        for j in 0..i {
+            let mut s = 0.0f32;
+            for k in j..i {
+                s += a_mat[i * len + k] * w_mat[k * len + j];
+            }
+            w_mat[i * len + j] = -s;
+        }
+    }
+    Ok(())
+}
+
+/// 64-token chunked WY forward dispatched through [`crate::gemm`].
+#[allow(clippy::needless_range_loop)]
+fn forward_chunked(
+    op: &'static str,
+    budget: &Budget,
+    exec: Exec<'_>,
+    d: GdnDims,
+    x: Operands<'_>,
+    [out, fin, ckpt]: [&mut [f32]; 3],
+) -> Result<(), OjasError> {
+    let g = Geom::new(op, &d)?;
+    let rows = d.rows();
+    let work = g.work(3);
+    let inflight = g.inflight(exec, work);
+    let max_len = g.t.min(CKPT);
+    let serial_pool = Arc::new(Pool::serial());
+    let gemm_exec = if inflight > 1 {
+        Exec {
+            pool: &serial_pool,
+            numerics: exec.numerics,
+        }
+    } else {
+        exec
+    };
+    let gemm_scratch = [
+        gemm::scratch(op, gemm_exec, max_len, g.dk, max_len)?,
+        gemm::scratch(op, gemm_exec, max_len, g.dk, g.dv)?,
+        gemm::scratch(op, gemm_exec, max_len, max_len, g.dv)?,
+        gemm::scratch(op, gemm_exec, g.dk, max_len, g.dv)?,
+    ]
+    .into_iter()
+    .max()
+    .unwrap_or(0);
+
+    let overflow = || OjasError::OutOfRange {
+        op,
+        detail: "gdn chunked forward scratch length overflows".to_string(),
+    };
+    let qk = product(op, &[rows, 2, g.dk])?;
+    let head_major = if g.h == 1 {
+        0
+    } else {
+        product(op, &[rows, g.dv])?
+    };
+    let shared = qk.checked_add(head_major).ok_or_else(overflow)?;
+    let chunk_sq = product(op, &[max_len, max_len])?;
+    let chunk_dk = product(op, &[max_len, g.dk])?;
+    let chunk_dv = product(op, &[max_len, g.dv])?;
+    let task_bufs = g
+        .per
+        .checked_add(product(op, &[2, chunk_dk])?)
+        .and_then(|v| v.checked_add(product(op, &[5, chunk_dv]).ok()?))
+        .and_then(|v| v.checked_add(product(op, &[4, chunk_sq]).ok()?))
+        .and_then(|v| v.checked_add(gemm_scratch))
+        .ok_or_else(overflow)?;
+    let per_task = product(op, &[inflight, task_bufs])?;
+    let charged = shared.checked_add(per_task).ok_or_else(overflow)?;
+    let _hold = room_for(op, budget, charged)?;
+
+    let mut qh = l2norm_apply(x.q, g.dk, None);
+    for qv in qh.iter_mut() {
+        *qv *= g.scale;
+    }
+    let kh = l2norm_apply(x.k, g.dk, None);
+    let cancel = exec.pool.cancel_hook();
+    let (dk, dv, per) = (g.dk, g.dv, g.per);
+
+    let head =
+        |head: usize, oh: &mut [f32], fh: &mut [f32], ch: &mut [f32]| -> Result<(), OjasError> {
+            cancel()?;
+            let lexec = gemm_exec;
+            let mut st = match x.s0 {
+                Some(s0) => s0[head * per..(head + 1) * per].to_vec(),
+                None => vec![0.0f32; per],
+            };
+            let mut qc = vec![0.0f32; max_len * dk];
+            let mut kc = vec![0.0f32; max_len * dk];
+            let mut vc = vec![0.0f32; max_len * dv];
+            let mut xv = vec![0.0f32; max_len * dv];
+            let mut yv = vec![0.0f32; max_len * dv];
+            let mut dm = vec![0.0f32; max_len * dv];
+            let mut md = vec![0.0f32; max_len * dv];
+            let mut m_mat = vec![0.0f32; max_len * max_len];
+            let mut kk = vec![0.0f32; max_len * max_len];
+            let mut a_mat = vec![0.0f32; max_len * max_len];
+            let mut w_mat = vec![0.0f32; max_len * max_len];
+            let mut gs = [0.0f32; CKPT];
+            let mut bs = [0.0f32; CKPT];
+            let mut g_pre = [0.0f64; CKPT];
+            let mut es = [0.0f32; CKPT];
+            let mut ws = [0.0f32; CKPT];
+
+            for cc in 0..g.nc {
+                cancel()?;
+                let t0 = cc * CKPT;
+                let t1 = g.t.min(t0 + CKPT);
+                let len = t1 - t0;
+                let c_off = cc * per;
+                ch[c_off..c_off + per].copy_from_slice(&st);
+
+                for ri in 0..len {
+                    let row = g.row(head, t0 + ri);
+                    qc[ri * dk..(ri + 1) * dk].copy_from_slice(&qh[row * dk..(row + 1) * dk]);
+                    kc[ri * dk..(ri + 1) * dk].copy_from_slice(&kh[row * dk..(row + 1) * dk]);
+                    vc[ri * dv..(ri + 1) * dv].copy_from_slice(&x.v[row * dv..(row + 1) * dv]);
+                    gs[ri] = x.g[row];
+                    bs[ri] = x.beta[row];
+                }
+
+                build_chunk_wy(
+                    op,
+                    lexec,
+                    len,
+                    dk,
+                    &qc[..len * dk],
+                    &kc[..len * dk],
+                    &gs[..len],
+                    &bs[..len],
+                    &mut g_pre[..len],
+                    &mut es[..len],
+                    &mut ws[..len],
+                    &mut m_mat[..len * len],
+                    &mut kk[..len * len],
+                    &mut a_mat[..len * len],
+                    &mut w_mat[..len * len],
+                )?;
+
+                let k_view = Mat::row_major(&kc[..len * dk], len, dk);
+                let q_view = Mat::row_major(&qc[..len * dk], len, dk);
+                let s_view = Mat::row_major(&st, dk, dv);
+
+                // X = K_c S, Y = Q_c S
+                gemm::gemm_out(op, lexec, &k_view, &s_view, &mut xv[..len * dv])?;
+                gemm::gemm_out(op, lexec, &q_view, &s_view, &mut yv[..len * dv])?;
+
+                // R = beta * (V - exp(G) * X) in place in xv
+                for ri in 0..len {
+                    let e = es[ri];
+                    let b = bs[ri];
+                    let xrow = &mut xv[ri * dv..(ri + 1) * dv];
+                    let vrow = &vc[ri * dv..(ri + 1) * dv];
+                    for j in 0..dv {
+                        xrow[j] = b * (vrow[j] - e * xrow[j]);
+                    }
+                }
+
+                // D = W R
+                let w_view = Mat::row_major(&w_mat[..len * len], len, len);
+                let r_view = Mat::row_major(&xv[..len * dv], len, dv);
+                gemm::gemm_out(op, lexec, &w_view, &r_view, &mut dm[..len * dv])?;
+
+                // O = exp(G) Y + M D
+                let m_view = Mat::row_major(&m_mat[..len * len], len, len);
+                let d_view = Mat::row_major(&dm[..len * dv], len, dv);
+                gemm::gemm_out(op, lexec, &m_view, &d_view, &mut md[..len * dv])?;
+                for ri in 0..len {
+                    let e = es[ri];
+                    let dst = &mut oh[(t0 + ri) * dv..(t0 + ri + 1) * dv];
+                    let yrow = &yv[ri * dv..(ri + 1) * dv];
+                    let mdrow = &md[ri * dv..(ri + 1) * dv];
+                    for j in 0..dv {
+                        dst[j] = e * yrow[j] + mdrow[j];
+                    }
+                }
+
+                // S = exp(G_last) S + K_c^T (exp(G_last - G) D)
+                let e_last = es[len - 1];
+                for s in st.iter_mut() {
+                    *s *= e_last;
+                }
+                for ri in 0..len {
+                    let w = ws[ri];
+                    let drow = &mut dm[ri * dv..(ri + 1) * dv];
+                    for v in drow.iter_mut() {
+                        *v *= w;
+                    }
+                }
+                let kt_view = k_view.t();
+                let dw_view = Mat::row_major(&dm[..len * dv], len, dv);
+                gemm::gemm_acc(op, lexec, &kt_view, &dw_view, &mut st)?;
+            }
+
+            fh.copy_from_slice(&st);
+            Ok(())
+        };
+
+    if g.h == 1 {
+        let parts: Vec<_> = out
+            .chunks_mut(g.t * dv)
+            .zip(fin.chunks_mut(per))
+            .zip(ckpt.chunks_mut(g.nc * per))
+            .map(|((o, f), c)| (o, f, c))
+            .collect();
+        fill_parts(exec, work, parts, |i, (oh, fh, ch)| head(i, oh, fh, ch))?;
+    } else {
+        let mut heads_out = vec![0.0f32; rows * dv];
+        let parts: Vec<_> = heads_out
+            .chunks_mut(g.t * dv)
+            .zip(fin.chunks_mut(per))
+            .zip(ckpt.chunks_mut(g.nc * per))
+            .map(|((o, f), c)| (o, f, c))
+            .collect();
+        fill_parts(exec, work, parts, |i, (oh, fh, ch)| head(i, oh, fh, ch))?;
+        to_token_major(&g, &heads_out, out, dv);
+    }
+    Ok(())
+}
+
+/// 64-token chunked WY backward dispatched through [`crate::gemm`].
+#[allow(clippy::too_many_arguments, clippy::needless_range_loop)]
+fn backward_chunked(
+    op: &'static str,
+    budget: &Budget,
+    exec: Exec<'_>,
+    d: GdnDims,
+    x: Operands<'_>,
+    ckpt: &[f32],
+    d_o: &[f32],
+    dfin: Option<&[f32]>,
+    grads: GradsOut<'_>,
+) -> Result<(), OjasError> {
+    let g = Geom::new(op, &d)?;
+    let rows = d.rows();
+    let work = g.work(8);
+    let inflight = g.inflight(exec, work);
+    let max_len = g.t.min(CKPT);
+    let serial_pool = Arc::new(Pool::serial());
+    let gemm_exec = if inflight > 1 {
+        Exec {
+            pool: &serial_pool,
+            numerics: exec.numerics,
+        }
+    } else {
+        exec
+    };
+    let gemm_scratch = [
+        gemm::scratch(op, gemm_exec, max_len, g.dk, max_len)?,
+        gemm::scratch(op, gemm_exec, max_len, g.dk, g.dv)?,
+        gemm::scratch(op, gemm_exec, max_len, max_len, g.dv)?,
+        gemm::scratch(op, gemm_exec, max_len, g.dv, max_len)?,
+        gemm::scratch(op, gemm_exec, max_len, g.dv, g.dk)?,
+        gemm::scratch(op, gemm_exec, max_len, max_len, g.dk)?,
+        gemm::scratch(op, gemm_exec, g.dk, max_len, g.dv)?,
+    ]
+    .into_iter()
+    .max()
+    .unwrap_or(0);
+
+    let overflow = || OjasError::OutOfRange {
+        op,
+        detail: "gdn chunked backward scratch length overflows".to_string(),
+    };
+    let shared = product(op, &[rows, 4 * g.dk + g.dv + 6])?;
+    let chunk_sq = product(op, &[max_len, max_len])?;
+    let chunk_dk = product(op, &[max_len, g.dk])?;
+    let chunk_dv = product(op, &[max_len, g.dv])?;
+    let task_bufs = g
+        .per
+        .checked_add(product(op, &[5, chunk_dk])?)
+        .and_then(|v| v.checked_add(product(op, &[9, chunk_dv]).ok()?))
+        .and_then(|v| v.checked_add(product(op, &[10, chunk_sq]).ok()?))
+        .and_then(|v| v.checked_add(gemm_scratch))
+        .ok_or_else(overflow)?;
+    let per_task = product(op, &[inflight, task_bufs])?;
+    let charged = shared.checked_add(per_task).ok_or_else(overflow)?;
+    let _hold = room_for(op, budget, charged)?;
+
+    let (qn, rq) = l2norm_rows(x.q, g.dk);
+    let (kh, rk) = l2norm_rows(x.k, g.dk);
+    let mut h_dq = vec![0.0f32; rows * g.dk];
+    let mut h_dk = vec![0.0f32; rows * g.dk];
+    let mut h_dv = vec![0.0f32; rows * g.dv];
+    let mut h_dg = vec![0.0f32; rows];
+    let mut h_dbeta = vec![0.0f32; rows];
+    let ds0_parts: Vec<Option<&mut [f32]>> = match grads.ds0 {
+        Some(ds0) => ds0.chunks_mut(g.per).map(Some).collect(),
+        None => (0..g.heads).map(|_| None).collect(),
+    };
+    let parts: Vec<HeadGrads<'_>> = h_dq
+        .chunks_mut(g.t * g.dk)
+        .zip(h_dk.chunks_mut(g.t * g.dk))
+        .zip(h_dv.chunks_mut(g.t * g.dv))
+        .zip(h_dg.chunks_mut(g.t))
+        .zip(h_dbeta.chunks_mut(g.t))
+        .zip(ds0_parts)
+        .map(|(((((dq, dk), dv), dg), dbeta), ds0)| HeadGrads {
+            dq,
+            dk,
+            dv,
+            dg,
+            dbeta,
+            ds0,
+        })
+        .collect();
+    let cancel = exec.pool.cancel_hook();
+    let (dk, dv, per) = (g.dk, g.dv, g.per);
+
+    fill_parts(exec, work, parts, |head, out| {
+        cancel()?;
+        let lexec = gemm_exec;
+        let mut ds = match dfin {
+            Some(df) => df[head * per..(head + 1) * per].to_vec(),
+            None => vec![0.0f32; per],
+        };
+        let mut qc = vec![0.0f32; max_len * dk];
+        let mut kc = vec![0.0f32; max_len * dk];
+        let mut dqh_c = vec![0.0f32; max_len * dk];
+        let mut dkh_c = vec![0.0f32; max_len * dk];
+        let mut tmp_dk = vec![0.0f32; max_len * dk];
+        let mut vc = vec![0.0f32; max_len * dv];
+        let mut dop = vec![0.0f32; max_len * dv];
+        let mut xv = vec![0.0f32; max_len * dv];
+        let mut yv = vec![0.0f32; max_len * dv];
+        let mut rv = vec![0.0f32; max_len * dv];
+        let mut dm = vec![0.0f32; max_len * dv];
+        let mut kds = vec![0.0f32; max_len * dv];
+        let mut dd = vec![0.0f32; max_len * dv];
+        let mut dr = vec![0.0f32; max_len * dv];
+        let mut m_mat = vec![0.0f32; max_len * max_len];
+        let mut kk = vec![0.0f32; max_len * max_len];
+        let mut a_mat = vec![0.0f32; max_len * max_len];
+        let mut w_mat = vec![0.0f32; max_len * max_len];
+        let mut p_mat = vec![0.0f32; max_len * max_len];
+        let mut dp_mat = vec![0.0f32; max_len * max_len];
+        let mut dscore = vec![0.0f32; max_len * max_len];
+        let mut das_sym = vec![0.0f32; max_len * max_len];
+        let mut gtot = vec![0.0f32; max_len * max_len];
+        let mut dbs = vec![0.0f32; max_len * max_len];
+
+        let mut gs = [0.0f32; CKPT];
+        let mut bs = [0.0f32; CKPT];
+        let mut g_pre = [0.0f64; CKPT];
+        let mut es = [0.0f32; CKPT];
+        let mut ws = [0.0f32; CKPT];
+        let mut xs = [0.0f32; CKPT];
+        let mut dgs = [0.0f32; CKPT];
+        let mut dbrs = [0.0f32; CKPT];
+        let mut dgs_tot = [0.0f32; CKPT];
+        let mut db_tot = [0.0f32; CKPT];
+
+        for cc in (0..g.nc).rev() {
+            cancel()?;
+            let t0 = cc * CKPT;
+            let t1 = g.t.min(t0 + CKPT);
+            let len = t1 - t0;
+            let c_off = (head * g.nc + cc) * per;
+            let s0_c = &ckpt[c_off..c_off + per];
+
+            for ri in 0..len {
+                let row = g.row(head, t0 + ri);
+                let qrow = &qn[row * dk..(row + 1) * dk];
+                let qdst = &mut qc[ri * dk..(ri + 1) * dk];
+                for i in 0..dk {
+                    qdst[i] = qrow[i] * g.scale;
+                }
+                kc[ri * dk..(ri + 1) * dk].copy_from_slice(&kh[row * dk..(row + 1) * dk]);
+                vc[ri * dv..(ri + 1) * dv].copy_from_slice(&x.v[row * dv..(row + 1) * dv]);
+                dop[ri * dv..(ri + 1) * dv].copy_from_slice(&d_o[row * dv..(row + 1) * dv]);
+                gs[ri] = x.g[row];
+                bs[ri] = x.beta[row];
+            }
+
+            build_chunk_wy(
+                op,
+                lexec,
+                len,
+                dk,
+                &qc[..len * dk],
+                &kc[..len * dk],
+                &gs[..len],
+                &bs[..len],
+                &mut g_pre[..len],
+                &mut es[..len],
+                &mut ws[..len],
+                &mut m_mat[..len * len],
+                &mut kk[..len * len],
+                &mut a_mat[..len * len],
+                &mut w_mat[..len * len],
+            )?;
+
+            let mut sdot = 0.0f32;
+            for (&s0v, &dsv) in s0_c.iter().zip(ds.iter()) {
+                sdot += s0v * dsv;
+            }
+
+            let k_view = Mat::row_major(&kc[..len * dk], len, dk);
+            let q_view = Mat::row_major(&qc[..len * dk], len, dk);
+            let s0_view = Mat::row_major(s0_c, dk, dv);
+            let ds_view = Mat::row_major(&ds, dk, dv);
+
+            // X = K S0, Y = Q S0, R = beta (V - exp(G) X), D = W R
+            gemm::gemm_out(op, lexec, &k_view, &s0_view, &mut xv[..len * dv])?;
+            gemm::gemm_out(op, lexec, &q_view, &s0_view, &mut yv[..len * dv])?;
+            for ri in 0..len {
+                let e = es[ri];
+                let b = bs[ri];
+                let xrow = &xv[ri * dv..(ri + 1) * dv];
+                let vrow = &vc[ri * dv..(ri + 1) * dv];
+                let rrow = &mut rv[ri * dv..(ri + 1) * dv];
+                for j in 0..dv {
+                    rrow[j] = b * (vrow[j] - e * xrow[j]);
+                }
+            }
+            let w_view = Mat::row_major(&w_mat[..len * len], len, len);
+            let r_view = Mat::row_major(&rv[..len * dv], len, dv);
+            gemm::gemm_out(op, lexec, &w_view, &r_view, &mut dm[..len * dv])?;
+
+            // K dS, dD = M^T dO + exp(G_last - G) (K dS), dR = W^T dD
+            gemm::gemm_out(op, lexec, &k_view, &ds_view, &mut kds[..len * dv])?;
+            let mt_view = Mat::row_major(&m_mat[..len * len], len, len).t();
+            let dop_view = Mat::row_major(&dop[..len * dv], len, dv);
+            gemm::gemm_out(op, lexec, &mt_view, &dop_view, &mut dd[..len * dv])?;
+            for ri in 0..len {
+                let w = ws[ri];
+                let krow = &kds[ri * dv..(ri + 1) * dv];
+                let drow = &dm[ri * dv..(ri + 1) * dv];
+                let ddrow = &mut dd[ri * dv..(ri + 1) * dv];
+                let mut xacc = 0.0f32;
+                for j in 0..dv {
+                    xacc += krow[j] * drow[j];
+                    ddrow[j] += w * krow[j];
+                }
+                xs[ri] = w * xacc;
+            }
+            let wt_view = w_view.t();
+            let dd_view = Mat::row_major(&dd[..len * dv], len, dv);
+            gemm::gemm_out(op, lexec, &wt_view, &dd_view, &mut dr[..len * dv])?;
+
+            // Per-row gate partials and dv
+            for ri in 0..len {
+                let e = es[ri];
+                let b = bs[ri];
+                let yrow = &yv[ri * dv..(ri + 1) * dv];
+                let xrow = &xv[ri * dv..(ri + 1) * dv];
+                let vrow = &vc[ri * dv..(ri + 1) * dv];
+                let dorow = &dop[ri * dv..(ri + 1) * dv];
+                let drrow = &dr[ri * dv..(ri + 1) * dv];
+                let dvdst = &mut out.dv[(t0 + ri) * dv..(t0 + ri + 1) * dv];
+                let (mut ydot, mut dbr, mut xr) = (0.0f32, 0.0f32, 0.0f32);
+                for j in 0..dv {
+                    ydot += yrow[j] * dorow[j];
+                    let z = vrow[j] - e * xrow[j];
+                    let drv = drrow[j];
+                    dbr += drv * z;
+                    xr += xrow[j] * drv;
+                    dvdst[j] = b * drv;
+                }
+                let mut dg_i = e * ydot - (e * b) * xr;
+                if ri + 1 == len {
+                    dg_i += es[len - 1] * sdot;
+                }
+                dgs[ri] = dg_i;
+                dbrs[ri] = dbr;
+            }
+
+            // P = dO D^T, dP = dR D^T
+            let dt_view = Mat::row_major(&dm[..len * dv], len, dv).t();
+            let dr_view = Mat::row_major(&dr[..len * dv], len, dv);
+            gemm::gemm_out(op, lexec, &dop_view, &dt_view, &mut p_mat[..len * len])?;
+            gemm::gemm_out(op, lexec, &dr_view, &dt_view, &mut dp_mat[..len * len])?;
+
+            dscore[..len * len].fill(0.0);
+            das_sym[..len * len].fill(0.0);
+            gtot[..len * len].fill(0.0);
+            dbs[..len * len].fill(0.0);
+            for t in 0..len {
+                let gt = g_pre[t];
+                let bt = bs[t];
+                for ii in 0..=t {
+                    let idx = t * len + ii;
+                    let p = p_mat[idx];
+                    let e = if ii == t {
+                        1.0
+                    } else {
+                        exp_exact((gt - g_pre[ii]) as f32)
+                    };
+                    dscore[idx] = e * p;
+                    if ii < t {
+                        let gm = m_mat[idx] * p;
+                        let da = -dp_mat[idx];
+                        let das_v = (da * bt) * e;
+                        das_sym[idx] = das_v;
+                        das_sym[ii * len + t] = das_v;
+                        let kkv = kk[idx];
+                        gtot[idx] = gm + das_v * kkv;
+                        dbs[idx] = (da * e) * kkv;
+                    }
+                }
+            }
+
+            // Gate reductions -> dg, dbeta
+            for i in 0..len {
+                let (mut rs, mut cs, mut db) = (0.0f32, 0.0f32, 0.0f32);
+                for j in 0..=i {
+                    rs += gtot[i * len + j];
+                    db += dbs[i * len + j];
+                }
+                for r in i..len {
+                    cs += gtot[r * len + i];
+                }
+                dgs_tot[i] = (rs - cs) + dgs[i];
+                db_tot[i] = db + dbrs[i];
+            }
+            for i in 0..len {
+                let (mut cum, mut pre) = (0.0f32, 0.0f32);
+                for u in (i..len).rev() {
+                    cum += dgs_tot[u];
+                }
+                for j in 0..i {
+                    pre += xs[j];
+                }
+                out.dg[t0 + i] = cum + pre;
+                out.dbeta[t0 + i] = db_tot[i];
+            }
+
+            // dqh = dscore K_c + exp(G) (dO S0^T)
+            let dscore_view = Mat::row_major(&dscore[..len * len], len, len);
+            let s0t_view = s0_view.t();
+            let dst_view = ds_view.t();
+            gemm::gemm_out(op, lexec, &dscore_view, &k_view, &mut dqh_c[..len * dk])?;
+            gemm::gemm_out(op, lexec, &dop_view, &s0t_view, &mut tmp_dk[..len * dk])?;
+            for ri in 0..len {
+                let e = es[ri];
+                let dst = &mut dqh_c[ri * dk..(ri + 1) * dk];
+                let src = &tmp_dk[ri * dk..(ri + 1) * dk];
+                for i in 0..dk {
+                    dst[i] += e * src[i];
+                }
+            }
+
+            // dkh = dscore^T Q_c + (das + das^T) K_c + exp(G_last - G) (D dS^T) - exp(G) beta (dR S0^T)
+            let dscoret_view = dscore_view.t();
+            let das_view = Mat::row_major(&das_sym[..len * len], len, len);
+            gemm::gemm_out(op, lexec, &dscoret_view, &q_view, &mut dkh_c[..len * dk])?;
+            gemm::gemm_acc(op, lexec, &das_view, &k_view, &mut dkh_c[..len * dk])?;
+            let d_view = Mat::row_major(&dm[..len * dv], len, dv);
+            gemm::gemm_out(op, lexec, &d_view, &dst_view, &mut tmp_dk[..len * dk])?;
+            for ri in 0..len {
+                let w = ws[ri];
+                let dst = &mut dkh_c[ri * dk..(ri + 1) * dk];
+                let src = &tmp_dk[ri * dk..(ri + 1) * dk];
+                for i in 0..dk {
+                    dst[i] += w * src[i];
+                }
+            }
+            gemm::gemm_out(op, lexec, &dr_view, &s0t_view, &mut tmp_dk[..len * dk])?;
+            for ri in 0..len {
+                let eb = es[ri] * bs[ri];
+                let dst = &mut dkh_c[ri * dk..(ri + 1) * dk];
+                let src = &tmp_dk[ri * dk..(ri + 1) * dk];
+                for i in 0..dk {
+                    dst[i] -= eb * src[i];
+                }
+            }
+
+            // l2norm backward in f64 scale: y = x r => dx = r (dy - y (y . dy)); q^ = scale y
+            for ri in 0..len {
+                let ti = t0 + ri;
+                let row = g.row(head, ti);
+                let qr = &qn[row * dk..(row + 1) * dk];
+                let kr = &kh[row * dk..(row + 1) * dk];
+                let dqh_r = &dqh_c[ri * dk..(ri + 1) * dk];
+                let dkh_r = &dkh_c[ri * dk..(ri + 1) * dk];
+                let (rqv, rkv) = (rq[row], rk[row]);
+                let mut yq = 0.0f32;
+                let mut yk = 0.0f32;
+                for i in 0..dk {
+                    yq += qr[i] * (dqh_r[i] * g.scale);
+                    yk += kr[i] * dkh_r[i];
+                }
+                for i in 0..dk {
+                    out.dq[ti * dk + i] = (rqv * f64::from(dqh_r[i] * g.scale - qr[i] * yq)) as f32;
+                    out.dk[ti * dk + i] = (rkv * f64::from(dkh_r[i] - kr[i] * yk)) as f32;
+                }
+            }
+
+            // dS = exp(G_last) dS + Q_c^T (exp(G) dO) - K_c^T (exp(G) beta dR)
+            let e_last = es[len - 1];
+            for s in ds.iter_mut() {
+                *s *= e_last;
+            }
+            for ri in 0..len {
+                let e = es[ri];
+                let eb = -(e * bs[ri]);
+                let dorow = &mut dop[ri * dv..(ri + 1) * dv];
+                let drrow = &mut dr[ri * dv..(ri + 1) * dv];
+                for j in 0..dv {
+                    dorow[j] *= e;
+                    drrow[j] *= eb;
+                }
+            }
+            let qt_view = q_view.t();
+            let kt_view = k_view.t();
+            let dop_scaled = Mat::row_major(&dop[..len * dv], len, dv);
+            let dr_scaled = Mat::row_major(&dr[..len * dv], len, dv);
+            gemm::gemm_acc(op, lexec, &qt_view, &dop_scaled, &mut ds)?;
+            gemm::gemm_acc(op, lexec, &kt_view, &dr_scaled, &mut ds)?;
+        }
+
+        if let Some(p) = out.ds0 {
+            p.copy_from_slice(&ds);
+        }
+        Ok(())
+    })?;
+
+    to_token_major(&g, &h_dq, grads.dq, dk);
+    to_token_major(&g, &h_dk, grads.dk, dk);
+    to_token_major(&g, &h_dv, grads.dv, dv);
+    to_token_major(&g, &h_dg, grads.dg, 1);
+    to_token_major(&g, &h_dbeta, grads.dbeta, 1);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ojas_core::Numerics;
+
+    fn lcg_vec(n: usize, seed: u64, lo: f32, hi: f32) -> Vec<f32> {
+        let mut s = seed;
+        (0..n)
+            .map(|_| {
+                s = s
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                let u = ((s >> 40) as f32) / ((1u32 << 24) as f32);
+                lo + (hi - lo) * u
+            })
+            .collect()
+    }
+
+    fn rel_err(a: &[f32], b: &[f32]) -> f64 {
+        assert_eq!(a.len(), b.len());
+        let mut max_abs = 0.0f64;
+        let mut max_ref = 0.0f64;
+        for (&x, &y) in a.iter().zip(b.iter()) {
+            assert!(x.is_finite() && y.is_finite());
+            max_abs = max_abs.max((f64::from(x) - f64::from(y)).abs());
+            max_ref = max_ref.max(f64::from(y).abs());
+        }
+        max_abs / max_ref.max(1e-30)
+    }
+
+    #[test]
+    fn chunked_matches_sequential_and_cross_composes_checkpoints() {
+        let budget = Budget::new(1 << 28);
+        let pool = Arc::new(Pool::new(2).unwrap());
+        for numerics in [Numerics::Exact, Numerics::Fast] {
+            let exec = Exec {
+                pool: &pool,
+                numerics,
+            };
+            for &(t, h) in &[(1usize, 1usize), (63, 2), (64, 2), (65, 2), (130, 3)] {
+                let d = GdnDims {
+                    batch: 2,
+                    seq: t,
+                    heads: h,
+                    key_dim: 16,
+                    value_dim: 12,
+                    checkpoints: t.div_ceil(CKPT),
+                };
+                let rows = d.rows();
+                let q = lcg_vec(rows * d.key_dim, 1 + t as u64, -1.0, 1.0);
+                let k = lcg_vec(rows * d.key_dim, 2 + t as u64, -1.0, 1.0);
+                let v = lcg_vec(rows * d.value_dim, 3 + t as u64, -1.0, 1.0);
+                let g = lcg_vec(rows, 4 + t as u64, -0.8, -0.05);
+                let beta = lcg_vec(rows, 5 + t as u64, 0.1, 0.9);
+                let s0 = lcg_vec(d.batch * d.heads * d.key_dim * d.value_dim, 6, -0.5, 0.5);
+                let d_o = lcg_vec(rows * d.value_dim, 7, -1.0, 1.0);
+                let dfin = lcg_vec(d.batch * d.heads * d.key_dim * d.value_dim, 8, -0.5, 0.5);
+                let x = Operands {
+                    q: &q,
+                    k: &k,
+                    v: &v,
+                    g: &g,
+                    beta: &beta,
+                    s0: Some(&s0),
+                };
+                let st_len = s0.len();
+                let ck_len = d.batch * d.heads * d.checkpoints * d.key_dim * d.value_dim;
+
+                let (mut o_seq, mut fin_seq, mut ck_seq) = (
+                    vec![0.0; rows * d.value_dim],
+                    vec![0.0; st_len],
+                    vec![0.0; ck_len],
+                );
+                forward_with(
+                    GdnKernel::Sequential,
+                    "test_fwd_seq",
+                    &budget,
+                    exec,
+                    d,
+                    x,
+                    [&mut o_seq, &mut fin_seq, &mut ck_seq],
+                )
+                .unwrap();
+
+                let (mut o_chk, mut fin_chk, mut ck_chk) = (
+                    vec![0.0; rows * d.value_dim],
+                    vec![0.0; st_len],
+                    vec![0.0; ck_len],
+                );
+                forward_with(
+                    GdnKernel::Chunked,
+                    "test_fwd_chk",
+                    &budget,
+                    exec,
+                    d,
+                    x,
+                    [&mut o_chk, &mut fin_chk, &mut ck_chk],
+                )
+                .unwrap();
+
+                assert!(rel_err(&o_chk, &o_seq) <= 1e-4, "o mismatch at T={t}");
+                assert!(rel_err(&fin_chk, &fin_seq) <= 1e-4, "fin mismatch at T={t}");
+                assert!(rel_err(&ck_chk, &ck_seq) <= 1e-4, "ckpt mismatch at T={t}");
+
+                let run_bwd = |kernel: GdnKernel, ck: &[f32]| {
+                    let mut dq = vec![0.0; rows * d.key_dim];
+                    let mut dk = vec![0.0; rows * d.key_dim];
+                    let mut dv = vec![0.0; rows * d.value_dim];
+                    let mut dg = vec![0.0; rows];
+                    let mut dbeta = vec![0.0; rows];
+                    let mut ds0 = vec![0.0; st_len];
+                    backward_with(
+                        kernel,
+                        "test_bwd",
+                        &budget,
+                        exec,
+                        d,
+                        x,
+                        ck,
+                        &d_o,
+                        Some(&dfin),
+                        GradsOut {
+                            dq: &mut dq,
+                            dk: &mut dk,
+                            dv: &mut dv,
+                            dg: &mut dg,
+                            dbeta: &mut dbeta,
+                            ds0: Some(&mut ds0),
+                        },
+                    )
+                    .unwrap();
+                    (dq, dk, dv, dg, dbeta, ds0)
+                };
+
+                let g_seq = run_bwd(GdnKernel::Sequential, &ck_seq);
+                let g_chk = run_bwd(GdnKernel::Chunked, &ck_chk);
+                let g_cross1 = run_bwd(GdnKernel::Sequential, &ck_chk);
+                let g_cross2 = run_bwd(GdnKernel::Chunked, &ck_seq);
+
+                for (tag, got) in [
+                    ("chk", &g_chk),
+                    ("chk_fwd->seq_bwd", &g_cross1),
+                    ("seq_fwd->chk_bwd", &g_cross2),
+                ] {
+                    assert!(rel_err(&got.0, &g_seq.0) <= 1e-4, "{tag} dq T={t}");
+                    assert!(rel_err(&got.1, &g_seq.1) <= 1e-4, "{tag} dk T={t}");
+                    assert!(rel_err(&got.2, &g_seq.2) <= 1e-4, "{tag} dv T={t}");
+                    assert!(rel_err(&got.3, &g_seq.3) <= 1e-4, "{tag} dg T={t}");
+                    assert!(rel_err(&got.4, &g_seq.4) <= 1e-4, "{tag} dbeta T={t}");
+                    assert!(rel_err(&got.5, &g_seq.5) <= 1e-4, "{tag} ds0 T={t}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn chunked_exact_is_thread_count_independent() {
+        let budget = Budget::new(1 << 28);
+        let d = GdnDims {
+            batch: 2,
+            seq: 130,
+            heads: 4,
+            key_dim: 16,
+            value_dim: 16,
+            checkpoints: 130usize.div_ceil(CKPT),
+        };
+        let rows = d.rows();
+        let q = lcg_vec(rows * d.key_dim, 11, -1.0, 1.0);
+        let k = lcg_vec(rows * d.key_dim, 12, -1.0, 1.0);
+        let v = lcg_vec(rows * d.value_dim, 13, -1.0, 1.0);
+        let g = lcg_vec(rows, 14, -0.7, -0.05);
+        let beta = lcg_vec(rows, 15, 0.1, 0.9);
+        let s0 = lcg_vec(d.batch * d.heads * d.key_dim * d.value_dim, 16, -0.5, 0.5);
+        let d_o = lcg_vec(rows * d.value_dim, 17, -1.0, 1.0);
+        let dfin = lcg_vec(s0.len(), 18, -0.5, 0.5);
+        let x = Operands {
+            q: &q,
+            k: &k,
+            v: &v,
+            g: &g,
+            beta: &beta,
+            s0: Some(&s0),
+        };
+        let ck_len = d.batch * d.heads * d.checkpoints * d.key_dim * d.value_dim;
+
+        let run = |threads: usize| {
+            let pool = Arc::new(Pool::new(threads).unwrap());
+            let exec = Exec {
+                pool: &pool,
+                numerics: Numerics::Exact,
+            };
+            let (mut o, mut fin, mut ck) = (
+                vec![0.0; rows * d.value_dim],
+                vec![0.0; s0.len()],
+                vec![0.0; ck_len],
+            );
+            forward_with(
+                GdnKernel::Chunked,
+                "exact_fwd",
+                &budget,
+                exec,
+                d,
+                x,
+                [&mut o, &mut fin, &mut ck],
+            )
+            .unwrap();
+            let mut dq = vec![0.0; rows * d.key_dim];
+            let mut dk = vec![0.0; rows * d.key_dim];
+            let mut dv = vec![0.0; rows * d.value_dim];
+            let mut dg = vec![0.0; rows];
+            let mut dbeta = vec![0.0; rows];
+            let mut ds0 = vec![0.0; s0.len()];
+            backward_with(
+                GdnKernel::Chunked,
+                "exact_bwd",
+                &budget,
+                exec,
+                d,
+                x,
+                &ck,
+                &d_o,
+                Some(&dfin),
+                GradsOut {
+                    dq: &mut dq,
+                    dk: &mut dk,
+                    dv: &mut dv,
+                    dg: &mut dg,
+                    dbeta: &mut dbeta,
+                    ds0: Some(&mut ds0),
+                },
+            )
+            .unwrap();
+            [o, fin, ck, dq, dk, dv, dg, dbeta, ds0]
+        };
+
+        let one = run(1);
+        let four = run(4);
+        for (idx, (a, b)) in one.iter().zip(four.iter()).enumerate() {
+            assert_eq!(
+                a.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                b.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "Exact bits differed between 1 and 4 threads on output {idx}"
+            );
+        }
+    }
 }

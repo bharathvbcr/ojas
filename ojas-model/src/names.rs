@@ -110,8 +110,9 @@ impl<V> BlockParams<V> {
     }
 }
 
-/// Every parameter of the model. When `lm_head` is `None`, `tok_emb` is the
-/// tied head; when `Some`, `lm_head` is the untied output projection.
+/// Every parameter of the model. When [`ModelSpec::tie_embeddings`] is true,
+/// `lm_head` is `None` and `tok_emb` is also the tied head; when false,
+/// `lm_head` holds the separate `[vocab, n_embd]` output projection.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ModelParams<V> {
     pub tok_emb: V,
@@ -121,13 +122,14 @@ pub struct ModelParams<V> {
 }
 
 impl<V> ModelParams<V> {
-    /// The output projection weight: `lm_head` when untied, otherwise `tok_emb`.
+    /// The output head weight: `lm_head` when untied, otherwise `tok_emb`.
     pub fn head(&self) -> &V {
         self.lm_head.as_ref().unwrap_or(&self.tok_emb)
     }
 
     /// Build from values in [`param_table`] order. The count must be
-    /// `2 + BLOCK_PARAMS * n_layer` (tied) or `3 + BLOCK_PARAMS * n_layer` (untied).
+    /// `param_count(spec)` (`2 + BLOCK_PARAMS * n_layer` when tied, plus 1
+    /// for `lm_head.weight` when untied).
     pub fn from_flat(spec: &ModelSpec, flat: Vec<V>) -> Result<Self, OjasError> {
         let want = param_count(spec)?;
         if flat.len() != want {
@@ -169,19 +171,19 @@ impl<V> ModelParams<V> {
             block.push_into(&mut out);
         }
         out.push(self.norm_f);
-        if let Some(head) = self.lm_head {
-            out.push(head);
+        if let Some(lm_head) = self.lm_head {
+            out.push(lm_head);
         }
         out
     }
 }
 
-/// `2 + 14 * n_layer` (tied) or `3 + 14 * n_layer` (untied).
+/// `2 + 14 * n_layer` when `tie_embeddings` is true, or `3 + 14 * n_layer` when untied.
 pub fn param_count(spec: &ModelSpec) -> Result<usize, OjasError> {
-    let fixed = if spec.tie_embeddings { 2 } else { 3 };
+    let base = if spec.tie_embeddings { 2 } else { 3 };
     spec.n_layer
         .checked_mul(BLOCK_PARAMS)
-        .and_then(|n| n.checked_add(fixed))
+        .and_then(|n| n.checked_add(base))
         .ok_or_else(|| OjasError::OutOfRange {
             op: "param_count",
             detail: "parameter count overflows".to_string(),

@@ -25,8 +25,8 @@ fn identity(file_name: &str, sha256: String) -> BaseIdentity {
     BaseIdentity {
         file_name: file_name.to_string(),
         sha256,
-        quantizer: None,
         shards: Vec::new(),
+        quantizer: None,
     }
 }
 
@@ -274,4 +274,22 @@ fn unpinned_load_hf_is_unchanged() {
     let again = load_hf(&spec(), &st, PREFIX, DType::F32, DType::F32, &budget()).unwrap();
     assert_eq!(bits(&a), bits(&again));
     assert!(b.live_bytes().unwrap() > 0);
+}
+
+/// The single-file readers (`verify_base_file`, and the hashed and resident loads over it) refuse
+/// a sharded identity before any byte is read, rather than hashing the file they are given as if
+/// it were the identity's index.
+#[test]
+fn a_single_file_read_of_a_sharded_identity_is_refused() {
+    use ojas_model::qwen35::adapters::{verify_base_file, ShardDigest};
+    let mut id = identity(
+        "model.safetensors.index.json",
+        file_sha256_hex(&model_path()).unwrap(),
+    );
+    id.shards = vec![ShardDigest {
+        file_name: "model-00001-of-00001.safetensors".to_string(),
+        sha256: "0".repeat(64),
+    }];
+    let err = verify_base_file(&model_path(), &id).unwrap_err();
+    assert!(matches!(err, AdapterError::ShardedBase { .. }), "{err:?}");
 }
