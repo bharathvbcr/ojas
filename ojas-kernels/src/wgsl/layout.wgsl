@@ -159,3 +159,91 @@ fn fill_words(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg
     if (i >= n) { return; }
     dst[i] = select(pw(1u), pw(2u), i + 1u == n);
 }
+
+// Flush subnormal f32 values to a zero of the same sign, matching Apple/MLX GPU
+// arithmetic (`ojas_core::quant::flush`).
+fn flush_subnormal(x: f32) -> f32 {
+    let w = bitcast<u32>(x);
+    if ((w & 0x7f800000u) == 0u) {
+        return bitcast<f32>(w & 0x80000000u);
+    }
+    return x;
+}
+
+// Exact fma(scale, code, bias) for bf16 scale/bias and u8 code.
+// scale (<= 8 mantissa bits) * code (<= 8 mantissa bits) fits exactly in f32's
+// 24-bit mantissa, so unfused WGSL fma() can only diverge when scale * code
+// overflows f32. Shifting exponents by -16/+16 via u32 bitcasts when
+// |scale| >= 2^112 prevents both intermediate overflow and fast-math
+// reassociation while preserving exact single rounding.
+fn exact_fma_bf16(scale: f32, code: f32, bias: f32) -> f32 {
+    let s_u = bitcast<u32>(scale);
+    let s_exp = s_u & 0x7f800000u;
+    if (s_exp >= 0x77800000u && s_exp < 0x7f800000u && code != 0.0) {
+        let b_u = bitcast<u32>(bias);
+        let b_exp = b_u & 0x7f800000u;
+        if (b_exp == 0x7f800000u) {
+            return bias;
+        }
+        let s_scaled = bitcast<f32>(s_u - 0x08000000u);
+        var b_scaled = 0.0;
+        if (b_exp > 0x08000000u) {
+            b_scaled = bitcast<f32>(b_u - 0x08000000u);
+        }
+        let t = fma(s_scaled, code, b_scaled);
+        let t_u = bitcast<u32>(t);
+        let t_exp = t_u & 0x7f800000u;
+        if (t_exp == 0u) {
+            return t;
+        }
+        if (t_exp >= 0x77800000u) {
+            return bitcast<f32>((t_u & 0x80000000u) | 0x7f800000u);
+        }
+        return bitcast<f32>(t_u + 0x08000000u);
+    }
+    return fma(scale, code, bias);
+}
+
+// dequant_affine_bf16: MLX-exact affine Q4/Q8 group-64 dequantisation to packed bf16.
+// One lane per output u32 word (two consecutive elements e0 = 2j, e1 = 2j + 1, which
+// always share group g = j >> 5 and one packed u32 word).
+// Bindings: src (2) = packed U32, geom (3) = scales Bf16, status_in (5) = biases Bf16,
+// dst (4) = output Bf16.
+// Words: 0 output word count ((rows * cols) / 2), 1 bits (4 or 8),
+// 2 scales half-word start offset (0 or 1), 3 biases half-word start offset (0 or 1).
+@compute @workgroup_size(256, 1, 1)
+fn dequant_affine_bf16(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let j = flat_group(wg, nwg) * 256u + lid.x;
+    if (j >= pw(0u)) { return; }
+    let bits = pw(1u);
+    let g = j >> 5u;
+    let sg = pw(2u) + g;
+    let bg = pw(3u) + g;
+    let s_bits = (geom[sg >> 1u] >> ((sg & 1u) * 16u)) & 0xffffu;
+    let b_bits = (status_in[bg >> 1u] >> ((bg & 1u) * 16u)) & 0xffffu;
+    let scale = flush_subnormal(bitcast<f32>(s_bits << 16u));
+    let bias = flush_subnormal(bitcast<f32>(b_bits << 16u));
+
+    var code0: f32;
+    var code1: f32;
+    if (bits == 4u) {
+        let word = src[j >> 2u];
+        let shift = (j & 3u) * 8u;
+        code0 = f32((word >> shift) & 0xfu);
+        code1 = f32((word >> (shift + 4u)) & 0xfu);
+    } else {
+        let word = src[j >> 1u];
+        let shift = (j & 1u) * 16u;
+        code0 = f32((word >> shift) & 0xffu);
+        code1 = f32((word >> (shift + 8u)) & 0xffu);
+    }
+
+    let r0 = flush_subnormal(exact_fma_bf16(scale, code0, bias));
+    let r1 = flush_subnormal(exact_fma_bf16(scale, code1, bias));
+    let o0 = bf16_bits(bitcast<u32>(r0));
+    let o1 = bf16_bits(bitcast<u32>(r1));
+    if (nonfinite(r0) || nonfinite(r1) || (o0 & 0x7f80u) == 0x7f80u || (o1 & 0x7f80u) == 0x7f80u) {
+        raise();
+    }
+    dst[j] = o0 | (o1 << 16u);
+}

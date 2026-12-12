@@ -395,6 +395,10 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
         "fill_words",
         GridKind::Folded("lane i >= word 0 (elements)"),
     ),
+    (
+        "dequant_affine_bf16",
+        GridKind::Folded("lane j >= word 0 (output words)"),
+    ),
     // norm.wgsl: `256 / width` rows per workgroup, or spatial norm reductions.
     (
         "rms_fwd",

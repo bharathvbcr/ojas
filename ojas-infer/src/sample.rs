@@ -33,11 +33,16 @@ pub use ojas_kernels::SplitMix64;
 
 /// `temperature == 0` is greedy. `top_k`, when set, is at least 1.
 /// `top_p`, when set, is in `(0, 1]`.
+/// `repetition_penalty`, when set, is finite and `> 0.0` (`1.0` is neutral).
+/// `frequency_penalty` and `presence_penalty`, when set, are finite (`0.0` is neutral).
 #[derive(Clone, Debug, PartialEq)]
 pub struct SamplingConfig {
     pub temperature: f32,
     pub top_k: Option<usize>,
     pub top_p: Option<f32>,
+    pub repetition_penalty: Option<f32>,
+    pub frequency_penalty: Option<f32>,
+    pub presence_penalty: Option<f32>,
 }
 
 impl SamplingConfig {
@@ -46,7 +51,17 @@ impl SamplingConfig {
             temperature: 0.0,
             top_k: None,
             top_p: None,
+            repetition_penalty: None,
+            frequency_penalty: None,
+            presence_penalty: None,
         }
+    }
+
+    /// True when any penalty is set to a non-neutral value.
+    pub fn has_penalties(&self) -> bool {
+        self.repetition_penalty.is_some_and(|p| p != 1.0)
+            || self.frequency_penalty.is_some_and(|p| p != 0.0)
+            || self.presence_penalty.is_some_and(|p| p != 0.0)
     }
 
     pub fn validate(&self) -> Result<(), OjasError> {
@@ -68,6 +83,21 @@ impl SamplingConfig {
                 return Err(bad(format!("top_p {p} is outside (0, 1]")));
             }
         }
+        if let Some(p) = self.repetition_penalty {
+            if !(p.is_finite() && p > 0.0) {
+                return Err(bad(format!("repetition_penalty {p} is not finite and > 0")));
+            }
+        }
+        if let Some(p) = self.frequency_penalty {
+            if !p.is_finite() {
+                return Err(bad(format!("frequency_penalty {p} is not finite")));
+            }
+        }
+        if let Some(p) = self.presence_penalty {
+            if !p.is_finite() {
+                return Err(bad(format!("presence_penalty {p} is not finite")));
+            }
+        }
         Ok(())
     }
 }
@@ -83,6 +113,63 @@ pub struct GenerateConfig {
     pub stop_tokens: Vec<u32>,
 }
 
+/// Apply repetition, frequency, and presence penalties to `logits` in place
+/// based on `history`, before temperature scaling.
+///
+/// Masked entries (`-inf`) stay `-inf`. When all penalties are absent or
+/// neutral (`repetition_penalty` is `None` or `Some(1.0)`, `frequency_penalty`
+/// and `presence_penalty` are `None` or `Some(0.0)`), or `history` is empty,
+/// `logits` is untouched so `ojas_core::rank_logits` tie-breaking is preserved
+/// bit-for-bit.
+pub fn apply_penalties(
+    logits: &mut [f32],
+    history: &[u32],
+    cfg: &SamplingConfig,
+) -> Result<(), OjasError> {
+    cfg.validate()?;
+    if !cfg.has_penalties() || history.is_empty() {
+        return Ok(());
+    }
+    let rep = cfg.repetition_penalty.filter(|&p| p != 1.0);
+    let freq = cfg.frequency_penalty.filter(|&p| p != 0.0);
+    let pres = cfg.presence_penalty.filter(|&p| p != 0.0);
+
+    let mut counts: std::collections::HashMap<usize, u32> = std::collections::HashMap::new();
+    for &id in history {
+        if let Ok(idx) = usize::try_from(id) {
+            if idx < logits.len() {
+                *counts.entry(idx).or_insert(0) += 1;
+            }
+        }
+    }
+    for (idx, count) in counts {
+        let v = logits[idx];
+        if !v.is_finite() {
+            // Preserve `-inf` masks; NaN/+inf are refused by `check_row`.
+            continue;
+        }
+        let mut adjusted = v;
+        if let Some(r) = rep {
+            adjusted = if adjusted > 0.0 {
+                adjusted / r
+            } else {
+                adjusted * r
+            };
+        }
+        if let Some(f) = freq {
+            adjusted -= f * (count as f32);
+        }
+        if let Some(p) = pres {
+            adjusted -= p;
+        }
+        if !adjusted.is_finite() {
+            return Err(OjasError::NonFinite { op: OP });
+        }
+        logits[idx] = adjusted;
+    }
+    Ok(())
+}
+
 /// One token id from `logits`. A refused call does not advance `rng`; a
 /// greedy call never reads it. The same draw as `draw` over
 /// `ranked_candidates(logits, cfg.top_k)`.
@@ -91,23 +178,37 @@ pub fn sample_token(
     cfg: &SamplingConfig,
     rng: &mut SplitMix64,
 ) -> Result<u32, OjasError> {
+    sample_token_with_history(logits, &[], cfg, rng)
+}
+
+/// [`sample_token`] with token `history` for repetition, frequency, and
+/// presence penalties applied before temperature scaling.
+pub fn sample_token_with_history(
+    logits: &[f32],
+    history: &[u32],
+    cfg: &SamplingConfig,
+    rng: &mut SplitMix64,
+) -> Result<u32, OjasError> {
     cfg.validate()?;
     check_row(logits)?;
+    let penalized_buf;
+    let row: &[f32] = if cfg.has_penalties() && !history.is_empty() {
+        let mut buf = logits.to_vec();
+        apply_penalties(&mut buf, history, cfg)?;
+        penalized_buf = buf;
+        &penalized_buf
+    } else {
+        logits
+    };
     if cfg.temperature == 0.0 {
         // The leader alone, in one pass with no allocation.
-        let best = (0..logits.len())
-            .filter(|&i| logits[i].is_finite())
-            .reduce(|a, b| {
-                if rank_logits(logits, b, a).is_lt() {
-                    b
-                } else {
-                    a
-                }
-            })
+        let best = (0..row.len())
+            .filter(|&i| row[i].is_finite())
+            .reduce(|a, b| if rank_logits(row, b, a).is_lt() { b } else { a })
             .ok_or(OjasError::NonFinite { op: OP })?;
         return to_id(best);
     }
-    draw(&ranked_candidates(logits, cfg.top_k)?, cfg, rng)
+    draw(&ranked_candidates(row, cfg.top_k)?, cfg, rng)
 }
 
 const OP: &str = "sample_token";

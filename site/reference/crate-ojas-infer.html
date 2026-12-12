@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>ojas-infer · ojas reference</title>
-  <meta name="description" content="ojas-infer serves nanolab&#39;s default decoder: KV-cached incremental decoding on the CPU (CpuGpt) and on any Backend (DeviceDecoder), greedy decoding, and seeded temperature / top-k / top-p sampling.">
+  <meta name="description" content="ojas-infer serves nanolab&#39;s default decoder: KV-cached incremental decoding (single-sequence and batched static B &gt;= 1) on the CPU (CpuGpt) and on any Backend (DeviceDecoder), greedy decoding, and se…">
   <meta name="keywords" content="ojas, ojas-infer, rust deep learning, machine learning, pytorch alternative, neural network, autograd, tensors, metal, wgpu">
   <meta name="author" content="Bharath Chandra Vaddaram">
   <meta name="robots" content="index, follow">
@@ -14,7 +14,7 @@
   <meta property="og:site_name" content="ojas">
   <meta property="og:url" content="https://ojas.vbcr.dev/reference/crate-ojas-infer.html">
   <meta property="og:title" content="ojas-infer · ojas reference">
-  <meta property="og:description" content="ojas-infer serves nanolab&#39;s default decoder: KV-cached incremental decoding on the CPU (CpuGpt) and on any Backend (DeviceDecoder), greedy decoding, and seeded temperature / top-k / top-p sampling.">
+  <meta property="og:description" content="ojas-infer serves nanolab&#39;s default decoder: KV-cached incremental decoding (single-sequence and batched static B &gt;= 1) on the CPU (CpuGpt) and on any Backend (DeviceDecoder), greedy decoding, and se…">
   <meta property="og:image" content="https://ojas.vbcr.dev/assets/ojas-og.png">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
@@ -22,7 +22,7 @@
   <meta property="og:locale" content="en_US">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="ojas-infer · ojas reference">
-  <meta name="twitter:description" content="ojas-infer serves nanolab&#39;s default decoder: KV-cached incremental decoding on the CPU (CpuGpt) and on any Backend (DeviceDecoder), greedy decoding, and seeded temperature / top-k / top-p sampling.">
+  <meta name="twitter:description" content="ojas-infer serves nanolab&#39;s default decoder: KV-cached incremental decoding (single-sequence and batched static B &gt;= 1) on the CPU (CpuGpt) and on any Backend (DeviceDecoder), greedy decoding, and se…">
   <meta name="twitter:image" content="https://ojas.vbcr.dev/assets/ojas-og.png">
   <meta name="twitter:image:alt" content="ojas-infer · ojas reference">
   <link rel="icon" href="../assets/favicon-32.png" type="image/png" sizes="32x32">
@@ -41,7 +41,7 @@
     "@context": "https://schema.org",
     "@type": "TechArticle",
     "headline": "ojas-infer · ojas reference",
-    "description": "ojas-infer serves nanolab's default decoder: KV-cached incremental decoding on the CPU (CpuGpt) and on any Backend (DeviceDecoder), greedy decoding, and seeded temperature / top-k / top-p sampling.",
+    "description": "ojas-infer serves nanolab's default decoder: KV-cached incremental decoding (single-sequence and batched static B \u003e= 1) on the CPU (CpuGpt) and on any Backend (DeviceDecoder), greedy decoding, and se…",
     "url": "https://ojas.vbcr.dev/reference/crate-ojas-infer.html",
     "image": "https://ojas.vbcr.dev/assets/ojas-og.png",
     "author": {
@@ -172,7 +172,7 @@
       <p class="ref-crumb"><a href="./">Reference</a> / Crates</p>
       <article class="prose-ojas">
 <h1 id="ojas-infer">ojas-infer <a class="anchor" href="#ojas-infer" aria-label="Link to this section">#</a></h1>
-<p><code>ojas-infer</code> serves nanolab&#39;s default decoder: KV-cached incremental decoding on the CPU (<code>CpuGpt</code>) and on any <code>Backend</code> (<code>DeviceDecoder</code>), greedy decoding, and seeded temperature / top-k / top-p sampling.</p>
+<p><code>ojas-infer</code> serves nanolab&#39;s default decoder: KV-cached incremental decoding (single-sequence and batched static <code>B &gt;= 1</code>) on the CPU (<code>CpuGpt</code>) and on any <code>Backend</code> (<code>DeviceDecoder</code>), greedy decoding, and seeded temperature / top-k / top-p sampling with optional repetition, frequency, and presence penalties.</p>
 <p>The model is defined once, in <code>ojas-model</code>. <code>GptConfig</code> is <code>ojas_model::ModelSpec</code>, <code>GptWeights</code> is <code>ojas_model::ModelParams&lt;Tensor&gt;</code> and <code>BlockWeights</code> is <code>ojas_model::BlockParams&lt;Tensor&gt;</code>, all under nanolab&#39;s <code>state_dict</code> names. Both decoders check the weights against <code>ojas_model::param_table</code>.</p>
 <hr>
 <h2 id="the-block">The block <a class="anchor" href="#the-block" aria-label="Link to this section">#</a></h2>
@@ -191,9 +191,9 @@
 <p>The head is the tied embedding (<code>tok_emb</code>) after a final RMSNorm (<code>norm_f</code>). <code>head_dim</code> is its own config field, so <code>H * Dh</code> need not equal <code>d</code>. RoPE rows come from <code>ojas_model::Rope</code>: angles computed in f64 and rounded once, as <code>ojas-autograd</code>&#39;s <code>rope_cache</code> does; nanolab builds its table in f32, so the last bits differ and the gap grows with position.</p>
 <h2 id="three-forwards-one-model">Three forwards, one model <a class="anchor" href="#three-forwards-one-model" aria-label="Link to this section">#</a></h2>
 <ul>
-<li><code>DeviceDecoder&lt;B&gt;::forward(tokens)</code>: decode on any <code>Backend</code> with the KV cache resident there, one <code>[1, slots, Hkv, D]</code> key and value tensor per layer. Each layer is <code>ojas_model::block_with</code> on <code>Eval</code>, the same block the trainer uses. Only the attention step belongs to this crate (<code>src/cache.rs</code>): it writes the new positions&#39; post-RoPE keys and blended values with <code>kv_cache_write</code>, then attends with <code>cached_attention_forward</code> at <code>kv_len = len + Tn</code>. One path serves prefill (several tokens, onto an empty or warm cache) and decode (one token), and it runs GQA. Only the last position runs the final norm and the head. A call past the capacity is <code>CapacityExceeded</code> before anything runs, and a failed call leaves <code>len</code> unchanged.
+<li><code>DeviceDecoder&lt;B&gt;::forward(tokens)</code> / <code>forward_batch(prompts)</code>: decode on any <code>Backend</code> with the KV cache resident there, one <code>[B, slots, Hkv, D]</code> key and value tensor per layer (<code>new</code> sets <code>B = 1</code>; <code>new_batched</code> / <code>from_checkpoint_batched</code> accept any <code>B &gt;= 1</code>). Each layer is <code>ojas_model::block_with</code> on <code>Eval</code>, the same block the trainer uses. Only the attention step belongs to this crate (<code>src/cache.rs</code>): it writes the new positions&#39; post-RoPE keys and blended values with <code>kv_cache_write</code>, then attends with <code>cached_attention_forward</code> at <code>kv_len = len + Tn</code>. One path serves prefill (several tokens, onto an empty or warm cache) and decode (one token), and it runs GQA. Only the last position runs the final norm and the head. A call past the capacity is <code>CapacityExceeded</code> before anything runs, and a failed call leaves <code>len</code> unchanged.
 </li>
-<li><code>CpuGpt::forward_tokens(tokens, cache)</code>: the same step on an <code>ojas_cpu::CpuBackend</code> (one thread per core, <code>Numerics::Fast</code> by default) against a caller-owned host <code>KvCache</code>. <code>forward_token</code> is the one-token case. There is no second copy of the block.
+<li><code>CpuGpt::forward_tokens(tokens, cache)</code> / <code>forward_batch(prompts, cache)</code>: the same step on an <code>ojas_cpu::CpuBackend</code> (one thread per core, <code>Numerics::Fast</code> by default) against a caller-owned host <code>KvCache</code> (<code>new</code> / <code>for_model</code> for <code>B = 1</code>, <code>new_batched</code> / <code>for_model_batched</code> for <code>B &gt;= 1</code>). <code>forward_token</code> is the one-token case. There is no second copy of the block.
 </li>
 <li>The full forward is <code>ojas_model::forward_logits</code> on <code>ojas_model::Eval</code>: causal SDPA, with the model&#39;s sliding window if it has one.
 </li>
@@ -220,7 +220,7 @@
 <tr><td><code>generate</code> with a <code>top_k</code> &gt; 1, or neither</td><td><code>forward_top</code> (<code>k</code> &gt; 1) or <code>forward</code>: ranked on the host</td><td>the <code>[vocab]</code> logit row</td></tr>
 </tbody></table></div>
 <p><code>forward_top</code> selects on the device only for one leader (temperature 0, or <code>top_k = 1</code>): it refuses an all-masked row (a <code>-inf</code> leader) as the host ranking does, and the next forward takes the id from the device with no upload, as after <code>forward_greedy</code>. With <code>k</code> &gt; 1 it reads the row back and ranks it on the host, because the <code>topk_rows</code> kernels make <code>k</code> passes over the row. At nanolab&#39;s vocabulary and <code>top_k = 50</code>, device selection made a sampled step about 0.5 ms slower on Metal (+4.6%), and a per-<code>k</code> probe found it slower than the 201 KB readback plus a host select at every <code>k</code> from 2 to 1024 on Metal and wgpu (<code>bench/results/2026-10-10-decode-after/</code>, <code>ab/</code> and <code>probes/</code>). At <code>k</code> = 1 it reads back 8 B instead of 201 KB and uploads nothing; its time against the row path is below the A/B&#39;s noise (<code>ab-k1/</code> there), so no speedup is claimed. A faster selection would need a kernel that does not take <code>k</code> passes, and a machine where the readback costs more than this unified-memory one.</p>
-<p><code>sample_token</code> order: divide by temperature, keep the top <code>k</code>, softmax (f64), keep the smallest most-probable prefix whose mass reaches <code>top_p</code>, draw. Differences from nanolab&#39;s <code>GPT.generate</code>, on purpose:</p>
+<p><code>sample_token</code> / <code>sample_token_with_history</code> order: apply optional <code>repetition_penalty</code> (finite, <code>&gt; 0</code>), <code>frequency_penalty</code> (finite), and <code>presence_penalty</code> (finite) to the logit row using token history, then divide by temperature, keep the top <code>k</code>, softmax (f64), keep the smallest most-probable prefix whose mass reaches <code>top_p</code>, draw. When all penalties are absent or neutral (<code>repetition_penalty = 1.0</code>, <code>frequency_penalty = 0.0</code>, <code>presence_penalty = 0.0</code>), the fast path runs untouched and preserves <code>ojas_core::rank_logits</code> tie-breaking. Differences from nanolab&#39;s <code>GPT.generate</code>, on purpose:</p>
 <ul>
 <li>temperature <code>0</code> is greedy (nanolab divides by <code>max(T, 1e-6)</code> and always draws);
 </li>
@@ -234,7 +234,7 @@
 <h2 id="scope">Scope <a class="anchor" href="#scope" aria-label="Link to this section">#</a></h2>
 <p>Recorded 2026-10-10:</p>
 <ul>
-<li><strong>Batch &gt; 1 decode and paged KV: out of scope.</strong> <code>DeviceDecoder</code> and <code>KvCache</code> decode one request: the cache is <code>[1, slots, Hkv, D]</code> per layer (<code>src/cache.rs</code>). Every consumer decodes one request at a time: <code>ojas-capi</code>&#39;s <code>sample_on</code> (Go&#39;s <code>GenerateIDs</code>) builds one decoder per request with a cache sized to it, and the bench&#39;s decode rows run one prompt. The fine-tune path, the current focus, scores with a forward pass, not decode. The trait already takes a batch (<code>kv_cache_write</code> and <code>cached_attention_forward</code> take <code>[B, ...]</code>, and <code>bench/</code>&#39;s <code>sweep_decode_b{B}</code> rows price batched attention), so batching is a decoder change when a consumer serves concurrent requests. Paged KV pays off when many requests of different lengths share one pool; with one request per decoder, a cache sized to the request (a ring under a sliding window) is the whole cache.
+<li><strong>Batched static KV (<code>B &gt;= 1</code>) is supported; paged KV remains out of scope.</strong> <code>DeviceDecoder::new_batched</code> and <code>KvCache::new_batched</code> allocate <code>[B, slots, Hkv, D]</code> caches per layer and track per-sequence finish masks (<code>finished()</code>, <code>set_finished()</code>) for <code>greedy_decode_batch</code> and <code>generate_batch</code> across MHA, GQA, and sliding-window rings. Paged KV for dynamic heterogeneous-length continuous batching remains out of scope.
 </li>
 <li><strong>Hybrid (Gated DeltaNet) layers are not decoded in ojas.</strong> These decoders run nanolab&#39;s attention block only. On the trait, <code>chunked_gdn_forward</code> already takes <code>GdnInputs::initial_state</code> and returns <code>GdnForward::final_state</code>, but the tape passes <code>initial_state: None</code> (whole training sequences), and <code>causal_conv1d_silu_forward</code> starts from a zero state and takes no tail. <code>ojas-qwen35</code> is a training provider and does not decode. Qwen3.5 decode with carried recurrent and conv state is tessl&#39;s (<code>tessl/src/qwen35.rs</code>: <code>gdn_recurrent</code>, <code>conv1d_silu</code> with <code>state_in</code> / <code>state_out</code>). Hybrid decode stays there; the conv tail and state threading come to the trait with the first ojas decoder for a hybrid model.
 </li>

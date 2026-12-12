@@ -30,7 +30,10 @@ pub use device::{DeviceDecoder, HostTraffic};
 pub use gpt::{argmax_token, BlockWeights, CpuGpt, GptConfig, GptWeights, KvCache};
 pub use ojas_model::{BlockParams, ModelParams, ModelSpec};
 pub use qwen35::Qwen35Decoder;
-pub use sample::{sample_token, GenerateConfig, SamplingConfig, SplitMix64};
+pub use sample::{
+    apply_penalties, sample_token, sample_token_with_history, GenerateConfig, SamplingConfig,
+    SplitMix64,
+};
 
 #[doc(hidden)]
 pub use ojas_core::OjasError;

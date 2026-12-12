@@ -3,8 +3,8 @@
 use ojas_core::{exp_exact, BackendInt, Budget, Numerics, OjasError, Tensor};
 use ojas_cpu::CpuBackend;
 use ojas_infer::{
-    argmax_token, sample_token, BlockWeights, CpuGpt, DeviceDecoder, GenerateConfig, GptConfig,
-    GptWeights, KvCache, SamplingConfig, SplitMix64,
+    apply_penalties, argmax_token, sample_token, sample_token_with_history, BlockWeights, CpuGpt,
+    DeviceDecoder, GenerateConfig, GptConfig, GptWeights, KvCache, SamplingConfig, SplitMix64,
 };
 use ojas_test_support::refusal::expect_refusal;
 
@@ -13,6 +13,9 @@ fn cfg(temperature: f32, top_k: Option<usize>, top_p: Option<f32>) -> SamplingCo
         temperature,
         top_k,
         top_p,
+        repetition_penalty: None,
+        frequency_penalty: None,
+        presence_penalty: None,
     }
 }
 
@@ -850,4 +853,154 @@ fn argmax_rows_default_and_greedy_feedback_on_the_cpu() {
     let len = dec.len();
     dec.forward(&[*want.last().unwrap()]).unwrap();
     assert_eq!(dec.len(), len + 1);
+}
+
+#[test]
+fn penalty_validation_rejects_bad_values() {
+    let mut rng = SplitMix64::new(0);
+    let ok = [0.0f32, 1.0];
+    let bad_configs = [
+        SamplingConfig {
+            repetition_penalty: Some(0.0),
+            ..cfg(1.0, None, None)
+        },
+        SamplingConfig {
+            repetition_penalty: Some(-1.0),
+            ..cfg(1.0, None, None)
+        },
+        SamplingConfig {
+            repetition_penalty: Some(f32::NAN),
+            ..cfg(1.0, None, None)
+        },
+        SamplingConfig {
+            repetition_penalty: Some(f32::INFINITY),
+            ..cfg(1.0, None, None)
+        },
+        SamplingConfig {
+            frequency_penalty: Some(f32::NAN),
+            ..cfg(1.0, None, None)
+        },
+        SamplingConfig {
+            frequency_penalty: Some(f32::NEG_INFINITY),
+            ..cfg(1.0, None, None)
+        },
+        SamplingConfig {
+            presence_penalty: Some(f32::NAN),
+            ..cfg(1.0, None, None)
+        },
+        SamplingConfig {
+            presence_penalty: Some(f32::INFINITY),
+            ..cfg(1.0, None, None)
+        },
+    ];
+    for c in bad_configs {
+        assert!(
+            matches!(c.validate(), Err(OjasError::OutOfRange { .. })),
+            "validate should reject {c:?}"
+        );
+        let before = rng.state();
+        let err = sample_token_with_history(&ok, &[0], &c, &mut rng).unwrap_err();
+        assert!(matches!(err, OjasError::OutOfRange { .. }), "{c:?}: {err}");
+        assert_eq!(rng.state(), before);
+    }
+}
+
+#[test]
+fn neutral_penalties_preserve_rank_logits_tie_breaking() {
+    let mut rng = SplitMix64::new(7);
+    let tied = [-1.0f32, -0.0, 0.0, -2.0];
+    for c in [
+        SamplingConfig {
+            repetition_penalty: Some(1.0),
+            frequency_penalty: Some(0.0),
+            presence_penalty: Some(0.0),
+            ..cfg(0.0, None, None)
+        },
+        cfg(0.0, None, None),
+    ] {
+        assert!(!c.has_penalties());
+        assert_eq!(
+            sample_token_with_history(&tied, &[1, 2], &c, &mut rng).unwrap(),
+            1
+        );
+    }
+}
+
+#[test]
+fn apply_penalties_math_and_mask_preservation() {
+    let mut logits = [2.0f32, -2.0, 3.0, f32::NEG_INFINITY];
+    let c = SamplingConfig {
+        repetition_penalty: Some(2.0),
+        frequency_penalty: Some(0.5),
+        presence_penalty: Some(0.25),
+        ..cfg(1.0, None, None)
+    };
+    // Token 0 seen twice (positive: 2.0 / 2.0 - 2*0.5 - 0.25 = -0.25).
+    // Token 1 seen once (negative: -2.0 * 2.0 - 1*0.5 - 0.25 = -4.75).
+    // Token 2 unseen (unchanged: 3.0).
+    // Token 3 masked (-inf stays -inf even when in history).
+    // Out-of-range token 99 is ignored.
+    apply_penalties(&mut logits, &[0, 1, 0, 3, 99], &c).unwrap();
+    assert!((logits[0] - (-0.25)).abs() < 1e-6, "got {}", logits[0]);
+    assert!((logits[1] - (-4.75)).abs() < 1e-6, "got {}", logits[1]);
+    assert!((logits[2] - 3.0).abs() < 1e-6, "got {}", logits[2]);
+    assert!(logits[3].is_infinite() && logits[3].is_sign_negative());
+}
+
+#[test]
+fn penalties_apply_before_temperature_and_are_deterministic() {
+    // Token 0 has logit 2.0, token 1 has logit 1.5. With repetition_penalty=2.0
+    // on history [0], token 0 drops to 1.0 < 1.5, so greedy picks token 1.
+    let logits = [2.0f32, 1.5, 0.0];
+    let c = SamplingConfig {
+        repetition_penalty: Some(2.0),
+        ..cfg(0.0, None, None)
+    };
+    let mut rng = SplitMix64::new(11);
+    assert_eq!(
+        sample_token_with_history(&logits, &[0], &c, &mut rng).unwrap(),
+        1
+    );
+    // Deterministic sampled draws with penalties under SplitMix64.
+    let sampled = SamplingConfig {
+        repetition_penalty: Some(1.3),
+        frequency_penalty: Some(0.2),
+        presence_penalty: Some(0.1),
+        ..cfg(0.7, Some(3), Some(0.95))
+    };
+    let draw = |seed| {
+        let mut r = SplitMix64::new(seed);
+        (0..64)
+            .map(|_| sample_token_with_history(&logits, &[0, 0, 1], &sampled, &mut r).unwrap())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(draw(42), draw(42));
+}
+
+#[test]
+fn generate_with_penalties_matches_between_cpu_gpt_and_device_decoder() {
+    let budget = Budget::new(1 << 24);
+    let (m, c) = model(&budget);
+    let (_, w) = weights(&budget);
+    let m = m.with_numerics(Numerics::Exact);
+    let cpu = CpuBackend::new(Budget::new(1 << 26)).with_numerics(Numerics::Exact);
+    let mut dec = DeviceDecoder::new(cpu, &c, &w, c.max_seq).unwrap();
+    let mut cache = KvCache::for_model(&m, c.max_seq, &budget).unwrap();
+    let prompt = [2u32, 5, 2];
+    let g = GenerateConfig {
+        sampling: SamplingConfig {
+            temperature: 0.8,
+            top_k: Some(6),
+            top_p: Some(0.9),
+            repetition_penalty: Some(1.4),
+            frequency_penalty: Some(0.3),
+            presence_penalty: Some(0.2),
+        },
+        seed: 123,
+        max_new_tokens: 10,
+        stop_tokens: vec![],
+    };
+    let want = m.generate(&prompt, &mut cache, &g).unwrap();
+    let got = dec.generate(&prompt, &g).unwrap();
+    assert_eq!(got, want);
 }
