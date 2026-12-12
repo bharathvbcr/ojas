@@ -97,6 +97,8 @@ fn agree(
     for ((var, cvar), name) in vars.iter().zip(cvars).zip(names) {
         let grad = tape
             .grad(*var)
+            .unwrap()
+            .present()
             .unwrap_or_else(|| panic!("{name}: no gradient"));
         assert_eq!(
             grad.device(),
@@ -104,7 +106,13 @@ fn agree(
             "{name}: left the device"
         );
         let got = gpu.download(grad).unwrap().to_f32_vec().unwrap();
-        let want = cpu.grad(*cvar).unwrap().to_f32_vec().unwrap();
+        let want = cpu
+            .grad(*cvar)
+            .unwrap()
+            .present()
+            .unwrap()
+            .to_f32_vec()
+            .unwrap();
         let peak = want.iter().fold(0.0f32, |m, w| m.max(w.abs()));
         assert!(peak > 0.0, "{name}: the CPU gradient is all zero");
         let worst = got
@@ -137,7 +145,17 @@ fn the_encoder_block_backward_runs_on_metal_and_agrees_with_the_cpu() {
     let mut cpu = cpu_tape();
     let cv = k.each_ref().map(|t| cpu.leaf(t.clone()).unwrap());
     let z = net(&mut cpu, &cv);
-    cpu.backward(z).unwrap();
+    let ones = |t: &Tape<CpuBackend>, var: Var| {
+        let v = t.value(var).unwrap();
+        Tensor::from_f32(
+            &vec![1.0; v.num_elements().unwrap()],
+            v.shape(),
+            t.backend().budget(),
+        )
+        .unwrap()
+    };
+    let g_cpu = ones(&cpu, z);
+    cpu.backward_with_grad(z, g_cpu).unwrap();
 
     let mut tape = Tape::new(&gpu);
     let v = k
@@ -146,7 +164,16 @@ fn the_encoder_block_backward_runs_on_metal_and_agrees_with_the_cpu() {
     let z = net(&mut tape, &v);
     let before = BACKWARD_KERNELS.map(|n| gpu.kernel_dispatches(n));
     let reads = gpu.budget().device_readbacks();
-    tape.backward(z).unwrap();
+    let g_gpu = {
+        let v = tape.value(z).unwrap();
+        Tensor::from_f32(
+            &vec![1.0; v.num_elements().unwrap()],
+            v.shape(),
+            gpu.budget(),
+        )
+        .unwrap()
+    };
+    tape.backward_with_grad(z, g_gpu).unwrap();
     gpu.sync().unwrap();
     for (n, b) in BACKWARD_KERNELS.iter().zip(before) {
         assert!(
@@ -172,14 +199,32 @@ fn a_checkpointed_encoder_segment_runs_its_backward_on_metal() {
     let mut cpu = cpu_tape();
     let cv = k.each_ref().map(|t| cpu.leaf(t.clone()).unwrap());
     let z = net(&mut cpu, &cv);
-    cpu.backward(z).unwrap();
+    let g_cpu = {
+        let v = cpu.value(z).unwrap();
+        Tensor::from_f32(
+            &vec![1.0; v.num_elements().unwrap()],
+            v.shape(),
+            cpu.backend().budget(),
+        )
+        .unwrap()
+    };
+    cpu.backward_with_grad(z, g_cpu).unwrap();
 
     let mut tape = Tape::new(&gpu);
     let v = k
         .each_ref()
         .map(|t| tape.leaf(gpu.upload(t).unwrap()).unwrap());
     let out = tape.checkpoint(|t| Ok(vec![net(t, &v)])).unwrap();
-    tape.backward(out[0]).unwrap();
+    let g_gpu = {
+        let v = tape.value(out[0]).unwrap();
+        Tensor::from_f32(
+            &vec![1.0; v.num_elements().unwrap()],
+            v.shape(),
+            gpu.budget(),
+        )
+        .unwrap()
+    };
+    tape.backward_with_grad(out[0], g_gpu).unwrap();
     agree(&gpu, &tape, &v, &cpu, &cv, &NAMES);
 }
 
@@ -198,7 +243,16 @@ fn the_channel_layer_norm_neck_runs_its_backward_on_metal() {
     let mut cpu = cpu_tape();
     let cv = k.each_ref().map(|t| cpu.leaf(t.clone()).unwrap());
     let z = neck(&mut cpu, &cv);
-    cpu.backward(z).unwrap();
+    let g_cpu = {
+        let v = cpu.value(z).unwrap();
+        Tensor::from_f32(
+            &vec![1.0; v.num_elements().unwrap()],
+            v.shape(),
+            cpu.backend().budget(),
+        )
+        .unwrap()
+    };
+    cpu.backward_with_grad(z, g_cpu).unwrap();
 
     let mut tape = Tape::new(&gpu);
     let v = k
@@ -206,7 +260,16 @@ fn the_channel_layer_norm_neck_runs_its_backward_on_metal() {
         .map(|t| tape.leaf(gpu.upload(t).unwrap()).unwrap());
     let z = neck(&mut tape, &v);
     let before = gpu.kernel_dispatches("ojas_cln_bwd_pos");
-    tape.backward(z).unwrap();
+    let g_gpu = {
+        let v = tape.value(z).unwrap();
+        Tensor::from_f32(
+            &vec![1.0; v.num_elements().unwrap()],
+            v.shape(),
+            gpu.budget(),
+        )
+        .unwrap()
+    };
+    tape.backward_with_grad(z, g_gpu).unwrap();
     gpu.sync().unwrap();
     assert!(
         gpu.kernel_dispatches("ojas_cln_bwd_pos") > before,

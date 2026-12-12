@@ -9,6 +9,8 @@ description = "Safetensors and checkpoint v1 IO. Lane C."
 
 [dependencies]
 ojas-core = { path = "../ojas-core" }
+# The SHA-256 block function on the CPU's SHA instructions (`sha256`): the
+# `unsafe` they need lives in ojas-simd, which has no dependencies of its own.
 ojas-simd = { path = "../ojas-simd" }
 
 [dev-dependencies]

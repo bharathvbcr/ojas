@@ -1,9 +1,6 @@
 //! NIST FIPS 180-4 SHA-256 test vectors and cross-backend bit-identity tests.
 
-use ojas_simd::{
-    sha256_backend_name, sha256_compress_blocks, sha256_compress_blocks_with, Sha256Backend,
-    SimdError,
-};
+use ojas_simd::{sha256_backend_name, sha256_compress_blocks_with, Sha256Backend, SimdError};
 
 const INITIAL: [u32; 8] = [
     0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
@@ -107,7 +104,8 @@ fn multi_block_matches_portable_for_every_block_count() {
         sha256_compress_blocks_with(Sha256Backend::Portable, &mut portable, &blocks[..count])
             .unwrap();
         let mut detected = INITIAL;
-        sha256_compress_blocks(&mut detected, &blocks[..count]);
+        sha256_compress_blocks_with(Sha256Backend::detect(), &mut detected, &blocks[..count])
+            .unwrap();
         assert_eq!(detected, portable, "detected mismatch at {count} blocks");
 
         for backend in Sha256Backend::ALL {

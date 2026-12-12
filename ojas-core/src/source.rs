@@ -211,20 +211,36 @@ impl<'a, T> Sink<'a, T> {
         Ok(())
     }
 
-    fn put(&mut self, value: T) {
+    /// Writes the values `iter` yields, in order, until the sink holds
+    /// `cap`; then pulls one more and, if there is one, marks the sink
+    /// overflowed. A sink already overflowed pulls nothing.
+    ///
+    /// The values are written as a run, not one bounds-checked store per
+    /// value: into existing storage by a zip over the unwritten tail, onto a
+    /// vector by one `Vec::extend` of at most the room left. The vector was
+    /// reserved for `cap` values, so that extend never reallocates.
+    fn write_run<I: Iterator<Item = T>>(&mut self, mut iter: I) {
         if self.over {
             return;
         }
         if matches!(&self.to, Backing::Chunked { err: Some(_), .. }) {
             return;
         }
-        if self.written == self.cap {
-            self.over = true;
-            return;
-        }
-        match &mut self.to {
-            Backing::Slice(s) => s[self.written] = value,
-            Backing::Vec(v) => v.push(value),
+        let room = self.cap - self.written;
+        let took = match &mut self.to {
+            Backing::Slice(s) => {
+                let mut took = 0usize;
+                for (slot, value) in s[self.written..].iter_mut().zip(iter.by_ref()) {
+                    *slot = value;
+                    took += 1;
+                }
+                took
+            }
+            Backing::Vec(v) => {
+                let before = v.len();
+                v.extend(iter.by_ref().take(room));
+                v.len() - before
+            }
             Backing::Chunked {
                 target,
                 active,
@@ -232,29 +248,39 @@ impl<'a, T> Sink<'a, T> {
                 flushed,
                 err,
             } => {
-                let slot_len = {
-                    let slot = target.slot_mut(*active);
-                    slot[*pos] = value;
-                    *pos += 1;
-                    slot.len()
-                };
-                if *pos == slot_len {
-                    let count = *pos;
-                    let offset = *flushed;
-                    match target.flush(*active, offset, count) {
-                        Ok(()) => {
-                            *flushed += count;
-                            *pos = 0;
-                            *active = (*active + 1) % target.num_slots();
-                        }
-                        Err(e) => {
-                            *err = Some(e);
+                let mut took = 0usize;
+                for value in iter.by_ref().take(room) {
+                    let slot_len = {
+                        let slot = target.slot_mut(*active);
+                        slot[*pos] = value;
+                        *pos += 1;
+                        slot.len()
+                    };
+                    took += 1;
+                    if *pos == slot_len {
+                        let count = *pos;
+                        let offset = *flushed;
+                        match target.flush(*active, offset, count) {
+                            Ok(()) => {
+                                *flushed += count;
+                                *pos = 0;
+                                *active = (*active + 1) % target.num_slots();
+                            }
+                            Err(e) => {
+                                *err = Some(e);
+                                self.written += took;
+                                return;
+                            }
                         }
                     }
                 }
+                took
             }
+        };
+        self.written += took;
+        if self.written == self.cap && iter.next().is_some() {
+            self.over = true;
         }
-        self.written += 1;
     }
 }
 
@@ -333,23 +359,13 @@ impl<T: Copy> Sink<'_, T> {
 
 impl<T> Extend<T> for Sink<'_, T> {
     fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) {
-        for value in iter {
-            if self.over {
-                break;
-            }
-            self.put(value);
-        }
+        self.write_run(iter.into_iter());
     }
 }
 
 impl<'a, 'b, T: Copy + 'b> Extend<&'b T> for Sink<'a, T> {
     fn extend<I: IntoIterator<Item = &'b T>>(&mut self, iter: I) {
-        for value in iter {
-            if self.over {
-                break;
-            }
-            self.put(*value);
-        }
+        self.write_run(iter.into_iter().copied());
     }
 }
 
@@ -934,6 +950,48 @@ mod tests {
         let mut out = [0.0f32; 3];
         assert!(fill_f32(&mut Endless, &mut out).is_err());
         assert_eq!(budget.live_bytes().unwrap(), 0);
+    }
+
+    /// Counts the values pulled from `0, 1, 2, ...`.
+    fn counting(pulled: &std::cell::Cell<usize>) -> impl Iterator<Item = u16> + '_ {
+        (0u16..).inspect(move |_| pulled.set(pulled.get() + 1))
+    }
+
+    /// A sink takes values in order up to its capacity, pulls exactly one
+    /// value past it to learn the source offers more, and then pulls nothing,
+    /// over a backend's storage and onto a reserved vector alike; values
+    /// written across several extends land after one another.
+    #[test]
+    fn a_sink_writes_runs_in_order_and_pulls_one_value_past_its_capacity() {
+        let pulled = std::cell::Cell::new(0usize);
+        let mut out = [9u16; 5];
+        let mut sink = Sink::over_slice(&mut out);
+        sink.extend(counting(&pulled).take(2));
+        sink.extend(&[7u16, 8]);
+        assert!(!sink.is_full());
+        sink.extend(counting(&pulled));
+        assert_eq!(pulled.get(), 2 + 2, "one value written, one pulled past");
+        assert!(!sink.is_full());
+        sink.extend(counting(&pulled));
+        assert_eq!(pulled.get(), 4, "an overflowed sink pulls nothing");
+        assert_eq!(out, [0, 1, 7, 8, 0]);
+
+        let pulled = std::cell::Cell::new(0usize);
+        let mut v = Vec::with_capacity(4);
+        let mut sink = Sink::onto_vec(&mut v, 4);
+        sink.extend(counting(&pulled).take(3));
+        sink.extend(counting(&pulled).take(1));
+        assert!(sink.is_full());
+        sink.extend(std::iter::empty::<u16>());
+        assert!(
+            sink.is_full(),
+            "an empty extend of a full sink is not an overflow"
+        );
+        sink.extend(counting(&pulled));
+        assert!(!sink.is_full());
+        assert_eq!(pulled.get(), 3 + 1 + 1);
+        assert_eq!(v, [0, 1, 2, 0]);
+        assert_eq!(v.capacity(), 4, "the reserved vector never grew");
     }
 
     #[test]

@@ -11,6 +11,8 @@
 
 ```mermaid
 flowchart TD
+    accTitle: ojas-simd GEMM runtime dispatch across Accelerate, NEON, AVX2, and portable kernels
+    accDescr: Routes matrix multiplication requests by size on macOS to Apple Accelerate BLAS for large products or to Backend detect, which selects ARM64 NEON, x86_64 AVX2 with FMA, or portable mul_add fallback kernels.
     subgraph Caller["ojas-cpu / High-Level Kernels"]
         Req["Matrix Multiplication Request\nC[m, n] = A[m, k] @ B[k, n]"]
     end
@@ -59,6 +61,8 @@ $$C[i, j] = \text{acc}$$
 
 ```mermaid
 sequenceDiagram
+    accTitle: Deterministic single-rounding FMA accumulation order in sgemm_tile
+    accDescr: Steps through ascending p from 0 to k-1 loading row A and column B elements into a SIMD FMA lane with single rounding per multiply-add before storing the final accumulator to output C.
     autonumber
     participant A as Row A[i, :]
     participant B as Col B[:, j]

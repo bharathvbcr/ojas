@@ -1290,6 +1290,98 @@ fn non_finite_values_fail_closed() {
     assert!(down(&m).iter().chain(down(&v).iter()).all(|x| *x == 0.0));
 }
 
+#[test]
+fn adamw_rounding_order_and_negative_zero_match_cpu_fast() {
+    let fast = CpuBackend::new(Budget::new(8 << 30)).with_numerics(Numerics::Fast);
+    let cfg = AdamWConfig {
+        lr: 1e-3,
+        beta1: 0.9,
+        beta2: 0.999,
+        eps: 1e-8,
+        weight_decay: 0.0,
+    };
+    let step = 1u64;
+    let s = ojas_core::AdamWScalars::new(cfg, step).unwrap();
+    let step_size = s.step_size as f32;
+    let bc2_sqrt = s.bc2_sqrt as f32;
+    let eps = s.eps as f32;
+    let lerp_w = s.lerp_weight_f32();
+    let beta2 = s.beta2 as f32;
+    let one_minus_b2 = s.one_minus_b2 as f32;
+
+    // Select inputs where ((-step_size) * m) / denom differs in f32 from
+    // (-step_size) * (m / denom), plus a -0.0 zero-step element.
+    let mut p_vec = vec![-0.0f32];
+    let mut g_vec = vec![0.0f32];
+    let mut m_vec = vec![0.0f32];
+    let mut v_vec = vec![0.0f32];
+    for k in 1u32..500 {
+        let g_val = f32::from_bits(0x3e80_0000 + k * 7919);
+        let m_val = f32::from_bits(0x3d80_0000 + k * 3571);
+        let v_val = f32::from_bits(0x3c00_0000 + k * 104729);
+        let mi = m_val + lerp_w * (g_val - m_val);
+        let vi = beta2 * v_val + one_minus_b2 * g_val * g_val;
+        let denom = vi.sqrt() / bc2_sqrt + eps;
+        let cpu_order = ((-step_size) * mi) / denom;
+        let old_order = (-step_size) * (mi / denom);
+        if cpu_order.to_bits() != old_order.to_bits() {
+            p_vec.push(0.0f32);
+            g_vec.push(g_val);
+            m_vec.push(m_val);
+            v_vec.push(v_val);
+        }
+    }
+    assert!(p_vec.len() > 1, "expected rounding-boundary vectors");
+
+    let n = p_vec.len();
+    let mut hp = Tensor::from_f32(&p_vec, &[n], host_budget()).unwrap();
+    let hg = Tensor::from_f32(&g_vec, &[n], host_budget()).unwrap();
+    let mut hm = Tensor::from_f32(&m_vec, &[n], host_budget()).unwrap();
+    let mut hv = Tensor::from_f32(&v_vec, &[n], host_budget()).unwrap();
+    let (mut dp, mut dm, mut dv) = (up(&hp), up(&hm), up(&hv));
+    gpu()
+        .adamw_step(&mut dp, &up(&hg), &mut dm, &mut dv, step, cfg)
+        .unwrap();
+    fast.adamw_step(&mut hp, &hg, &mut hm, &mut hv, step, cfg)
+        .unwrap();
+
+    let got_p = down(&dp);
+    let want_p = hp.to_f32_vec().unwrap();
+    assert_eq!(got_p[0].to_bits(), (-0.0f32).to_bits(), "-0.0 preserved");
+    // Bit parity with CPU Fast holds on a software adapter (lavapipe, Linux
+    // CI). A real GPU's f32 divide and sqrt need not round like the host's
+    // (the Apple GPU lands 1-3 ulp off on these rounding-boundary inputs), so
+    // there the update is held to the Fast-tier wgpu-vs-CPU bound the other
+    // AdamW parity checks here use (`close_vec`), and the sign of every
+    // element must still match exactly.
+    let kind = gpu().context().memory().device_type;
+    if kind == wgpu::DeviceType::Cpu {
+        assert_eq!(
+            got_p.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            want_p.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+        );
+    } else {
+        close_vec("adamw rounding-order p", &got_p, &want_p);
+        for (i, (g, w)) in got_p.iter().zip(&want_p).enumerate() {
+            assert_eq!(
+                g.is_sign_negative(),
+                w.is_sign_negative(),
+                "element {i}: sign differs from CPU Fast ({g:e} vs {w:e})"
+            );
+        }
+        let max_gap = got_p
+            .iter()
+            .zip(&want_p)
+            .map(|(g, w)| ulp_gap(*g, *w))
+            .max()
+            .unwrap_or(0);
+        eprintln!(
+            "WGPU-ADAMW-ORDER {kind:?} {}: max gap to CPU Fast {max_gap} ulp over {n} elements",
+            gpu().context().adapter_name()
+        );
+    }
+}
+
 #[derive(Debug)]
 struct Foreign;
 

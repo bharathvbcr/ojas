@@ -216,9 +216,19 @@ impl BackendCore for Resident {
             }),
         }
     }
+    fn cast_bf16(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
+        let host = self.host_of("cast_bf16", tensor)?;
+        self.dev(self.cpu.cast_bf16(&host)?)
+    }
 }
 
 impl BackendFloat for Resident {
+    fn scale_forward(&self, x: &Tensor, scale: f32) -> Result<Tensor, OjasError> {
+        let y = self
+            .cpu
+            .scale_forward(&self.host_of("scale_forward", x)?, scale)?;
+        self.dev(y)
+    }
     fn silu_forward(&self, x: &Tensor) -> Result<Tensor, OjasError> {
         let y = self.cpu.silu_forward(&self.host_of("silu_forward", x)?)?;
         self.dev(y)
@@ -621,8 +631,18 @@ pub fn record<B: Backend>(tape: &mut Tape<B>, doubled: bool) -> Result<Graph, Oj
 }
 
 pub fn host_bits<B: Backend>(tape: &Tape<B>, var: Var) -> Vec<u32> {
-    let grad = tape.grad(var).expect("leaf gradient");
+    let grad = tape.grad(var).unwrap().present().expect("leaf gradient");
     bits(&tape.backend().download(grad).unwrap())
+}
+
+pub fn ones_like<B: Backend>(tape: &Tape<B>, var: Var) -> Tensor {
+    fill_like(tape, var, 1.0)
+}
+
+pub fn fill_like<B: Backend>(tape: &Tape<B>, var: Var, value: f32) -> Tensor {
+    let v = tape.value(var).unwrap();
+    let n = v.num_elements().unwrap();
+    Tensor::from_f32(&vec![value; n], v.shape(), tape.backend().budget()).unwrap()
 }
 
 /// Leaf gradient bits of [`record`] seeded with `seed`.

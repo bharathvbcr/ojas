@@ -56,28 +56,28 @@ const BB: u32 = {{BB}}u;
 const BBP: u32 = {{BBP}}u;
 const BKPT: u32 = {{BKPT}}u;
 const BWG: u32 = {{BWG}}u;
-const NEG: f32 = -3.0e38;
 
 // attn_bwd_dr reads O through `aq` and the forward's lse through `astats`.
-@group(0) @binding(2) var<storage, read> aq: array<f32>;
-@group(0) @binding(3) var<storage, read> ak: array<f32>;
-@group(0) @binding(4) var<storage, read> av: array<f32>;
-@group(0) @binding(5) var<storage, read> ado: array<f32>;
+@group(0) @binding(2) var<storage, read> aq: array<{{IN_TY}}>;
+@group(0) @binding(3) var<storage, read> ak: array<{{IN_TY}}>;
+@group(0) @binding(4) var<storage, read> av: array<{{IN_TY}}>;
+@group(0) @binding(5) var<storage, read> ado: array<{{IN_TY}}>;
 @group(0) @binding(6) var<storage, read> astats: array<f32>;
 @group(0) @binding(7) var<storage, read_write> out0: array<f32>;
 @group(0) @binding(8) var<storage, read_write> out1: array<f32>;
 
-// Forward tiles: Q block, K then V block, P, and two per-row reductions.
-var<workgroup> f_q: array<vec4<f32>, {{FQ_SP}}>;
+{{LD_HELPERS}}
+
+// Forward tiles: K then V block, P, and two per-row reductions.
 var<workgroup> f_kv: array<vec4<f32>, {{FK_SP}}>;
 var<workgroup> f_p: array<f32, {{FQ_FKP}}>;
 var<workgroup> f_red: array<f32, {{FQ_PARTS}}>;
 var<workgroup> f_red2: array<f32, {{FQ_PARTS}}>;
 
-// Backward tiles: three row blocks, P^T and dS tiles, and row statistics.
+// Backward tiles: two row blocks (K/V in dQ, Q/dO in dK/dV), P^T and dS
+// tiles, and row statistics.
 var<workgroup> b_a: array<vec4<f32>, {{BB_SP}}>;
 var<workgroup> b_b: array<vec4<f32>, {{BB_SP}}>;
-var<workgroup> b_c: array<vec4<f32>, {{BB_SP}}>;
 var<workgroup> b_p: array<f32, {{BB_BBP}}>;
 var<workgroup> b_s: array<f32, {{BB_BBP}}>;
 var<workgroup> b_st: array<f32, {{BB2}}>;
@@ -110,12 +110,12 @@ fn ld4_q(base: u32, row: u32, c: u32) -> vec4<f32> {
     let d = pw(3u);
     let i = base + row * d + c;
     if (c + 3u < d) {
-        return vec4<f32>(aq[i], aq[i + 1u], aq[i + 2u], aq[i + 3u]);
+        return vec4<f32>(ld_q(i), ld_q(i + 1u), ld_q(i + 2u), ld_q(i + 3u));
     }
     var v = vec4<f32>(0.0);
-    if (c < d) { v.x = aq[i]; }
-    if (c + 1u < d) { v.y = aq[i + 1u]; }
-    if (c + 2u < d) { v.z = aq[i + 2u]; }
+    if (c < d) { v.x = ld_q(i); }
+    if (c + 1u < d) { v.y = ld_q(i + 1u); }
+    if (c + 2u < d) { v.z = ld_q(i + 2u); }
     return v;
 }
 
@@ -126,12 +126,12 @@ fn ld4_k(base: u32, row: u32, c: u32) -> vec4<f32> {
     let d = pw(3u);
     let i = base + row * d + c;
     if (c + 3u < d) {
-        return vec4<f32>(ak[i], ak[i + 1u], ak[i + 2u], ak[i + 3u]);
+        return vec4<f32>(ld_k(i), ld_k(i + 1u), ld_k(i + 2u), ld_k(i + 3u));
     }
     var v = vec4<f32>(0.0);
-    if (c < d) { v.x = ak[i]; }
-    if (c + 1u < d) { v.y = ak[i + 1u]; }
-    if (c + 2u < d) { v.z = ak[i + 2u]; }
+    if (c < d) { v.x = ld_k(i); }
+    if (c + 1u < d) { v.y = ld_k(i + 1u); }
+    if (c + 2u < d) { v.z = ld_k(i + 2u); }
     return v;
 }
 
@@ -142,12 +142,12 @@ fn ld4_v(base: u32, row: u32, c: u32) -> vec4<f32> {
     let d = pw(3u);
     let i = base + row * d + c;
     if (c + 3u < d) {
-        return vec4<f32>(av[i], av[i + 1u], av[i + 2u], av[i + 3u]);
+        return vec4<f32>(ld_v(i), ld_v(i + 1u), ld_v(i + 2u), ld_v(i + 3u));
     }
     var v = vec4<f32>(0.0);
-    if (c < d) { v.x = av[i]; }
-    if (c + 1u < d) { v.y = av[i + 1u]; }
-    if (c + 2u < d) { v.z = av[i + 2u]; }
+    if (c < d) { v.x = ld_v(i); }
+    if (c + 1u < d) { v.y = ld_v(i + 1u); }
+    if (c + 2u < d) { v.z = ld_v(i + 2u); }
     return v;
 }
 
@@ -158,12 +158,12 @@ fn ld4_do(base: u32, row: u32, c: u32) -> vec4<f32> {
     let d = pw(3u);
     let i = base + row * d + c;
     if (c + 3u < d) {
-        return vec4<f32>(ado[i], ado[i + 1u], ado[i + 2u], ado[i + 3u]);
+        return vec4<f32>(ld_do(i), ld_do(i + 1u), ld_do(i + 2u), ld_do(i + 3u));
     }
     var v = vec4<f32>(0.0);
-    if (c < d) { v.x = ado[i]; }
-    if (c + 1u < d) { v.y = ado[i + 1u]; }
-    if (c + 2u < d) { v.z = ado[i + 2u]; }
+    if (c < d) { v.x = ld_do(i); }
+    if (c + 1u < d) { v.y = ld_do(i + 1u); }
+    if (c + 2u < d) { v.z = ld_do(i + 2u); }
     return v;
 }
 
@@ -247,32 +247,40 @@ fn fwd_core(qblock: u32, bh: u32, lane: u32) -> Fwd {
     let live_row = qi < time;
     let base = bh * time * pw(3u);
     let kvb = kv_base(bh);
-    for (var e = lane; e < FQ * DP4; e = e + FWG) {
-        f_q[(e / DP4) * SP + e % DP4] = ld4_q(base, q0 + e / DP4, (e % DP4) * 4u);
-    }
     var st: Fwd;
-    st.m = NEG;
+    st.m = 0.0;
     st.l = 0.0;
+    var has_seen = false;
 {{FWD_ACC_INIT}}    let kend = min(time, q0 + FQ);
     let row_first = first_key(qi);
     for (var kb = (first_key(q0) / FK) * FK; kb < kend; kb = kb + FK) {
-        workgroupBarrier();
         for (var e = lane; e < FK * DP4; e = e + FWG) {
             f_kv[(e / DP4) * SP + e % DP4] = ld4_k(kvb, kb + e / DP4, (e % DP4) * 4u);
         }
         workgroupBarrier();
-        var bmax = NEG;
-        let q_row = r * SP;
+        var bmax = 0.0;
+        var has_bmax = false;
+        var live_mask = 0u;
 {{FWD_DOTS}}        f_red[r * PARTS + part] = bmax;
+        f_red2[r * PARTS + part] = select(0.0, 1.0, has_bmax);
         workgroupBarrier();
         var m_new = st.m;
+        var has_new = has_seen;
         for (var p = 0u; p < PARTS; p = p + 1u) {
-            m_new = max(m_new, f_red[r * PARTS + p]);
+            if (f_red2[r * PARTS + p] != 0.0) {
+                let pm = f_red[r * PARTS + p];
+                if (has_new) {
+                    m_new = max(m_new, pm);
+                } else {
+                    m_new = pm;
+                    has_new = true;
+                }
+            }
         }
         // A row that has seen nothing has a zero accumulator; its rescale is
-        // exactly 0, never exp(NEG - NEG).
+        // exactly 0, never exp(st.m - m_new).
         var alpha = 0.0;
-        if (st.m != NEG) {
+        if (has_seen) {
             alpha = exp(st.m - m_new);
         }
         var psum = 0.0;
@@ -280,14 +288,14 @@ fn fwd_core(qblock: u32, bh: u32, lane: u32) -> Fwd {
             let jj = part * FKPT + c;
             let sv = f_p[r * FKP + jj];
             var p = 0.0;
-            if (sv != NEG) {
+            if ((live_mask & (1u << c)) != 0u) {
                 p = exp(sv - m_new);
             }
             f_p[r * FKP + jj] = p;
             psum = psum + p;
         }
-        f_red2[r * PARTS + part] = psum;
         workgroupBarrier();
+        f_red2[r * PARTS + part] = psum;
         for (var e = lane; e < FK * DP4; e = e + FWG) {
             f_kv[(e / DP4) * SP + e % DP4] = ld4_v(kvb, kb + e / DP4, (e % DP4) * 4u);
         }
@@ -298,6 +306,7 @@ fn fwd_core(qblock: u32, bh: u32, lane: u32) -> Fwd {
         }
         st.l = st.l * alpha + bsum;
         st.m = m_new;
+        has_seen = has_new;
 {{FWD_ACC_SCALE}}        if (live_row && qi >= kb && row_first < kb + FK) {
             var jstart = 0u;
             if (row_first > kb) {
@@ -309,13 +318,14 @@ fn fwd_core(qblock: u32, bh: u32, lane: u32) -> Fwd {
                 let kv_col = jj * SP + part * CV;
 {{FWD_ACC_MADD}}            }
         }
+        workgroupBarrier();
     }
     return st;
 }
 
 // out0 = O, out1 = the row log-sum-exp m + log l.
 @compute @workgroup_size({{FWG}}, 1, 1)
-fn attn_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+fn attn_fwd{{SFX}}(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let st = fwd_core(wg.x, wg.y, lid.x);
     let time = pw(0u);
     let r = lid.x / PARTS;
@@ -340,7 +350,7 @@ fn attn_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) 
 // `astats`. A non-finite lse or Dr raises the fault bit: an infinite lse
 // would otherwise zero the row's gradients without a trace.
 @compute @workgroup_size(256, 1, 1)
-fn attn_bwd_dr(
+fn attn_bwd_dr{{SFX}}(
     @builtin(workgroup_id) wg: vec3<u32>,
     @builtin(num_workgroups) nwg: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>,
@@ -354,7 +364,7 @@ fn attn_bwd_dr(
     let at = row * d;
     var acc = 0.0;
     for (var c = 0u; c < d; c = c + 1u) {
-        acc = acc + ado[at + c] * aq[at + c];
+        acc = acc + ld_do(at + c) * ld_q(at + c);
     }
     let lse = astats[row];
     report(lse);
@@ -363,10 +373,10 @@ fn attn_bwd_dr(
     out0[bht + row] = acc;
 }
 
-// dQ for one block of BB query rows. b_a = Q, b_b = dO, b_c = V then K of
-// the current key block, b_s = dS. out0 = grad_q.
+// dQ for one block of BB query rows. b_a = K and b_b = V of the current key
+// block, b_s = dS. out0 = grad_q.
 @compute @workgroup_size({{BWG}}, 1, 1)
-fn attn_bwd_dq(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+fn attn_bwd_dq{{SFX}}(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let time = pw(0u);
     let scale = pf(1u);
     let bht = pw(2u);
@@ -378,11 +388,6 @@ fn attn_bwd_dq(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_i
     let live_row = qi < time;
     let base = wg.y * time * pw(3u);
     let kvb = kv_base(wg.y);
-    for (var e = lane; e < BB * DP4; e = e + BWG) {
-        let at = (e / DP4) * SP + e % DP4;
-        b_a[at] = ld4_q(base, q0 + e / DP4, (e % DP4) * 4u);
-        b_b[at] = ld4_do(base, q0 + e / DP4, (e % DP4) * 4u);
-    }
     var lse = 0.0;
     var delta = 0.0;
     if (live_row) {
@@ -391,19 +396,14 @@ fn attn_bwd_dq(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_i
     }
 {{DQ_ACC_INIT}}    let kend = min(time, q0 + BB);
     let row_first = first_key(qi);
-    let q_row = r * SP;
     for (var kb = (first_key(q0) / BB) * BB; kb < kend; kb = kb + BB) {
-        workgroupBarrier();
         for (var e = lane; e < BB * DP4; e = e + BWG) {
-            b_c[(e / DP4) * SP + e % DP4] = ld4_v(kvb, kb + e / DP4, (e % DP4) * 4u);
+            let at = (e / DP4) * SP + e % DP4;
+            b_a[at] = ld4_k(kvb, kb + e / DP4, (e % DP4) * 4u);
+            b_b[at] = ld4_v(kvb, kb + e / DP4, (e % DP4) * 4u);
         }
         workgroupBarrier();
-{{DQ_DP_DOTS}}        workgroupBarrier();
-        for (var e = lane; e < BB * DP4; e = e + BWG) {
-            b_c[(e / DP4) * SP + e % DP4] = ld4_k(kvb, kb + e / DP4, (e % DP4) * 4u);
-        }
-        workgroupBarrier();
-{{DQ_S_DOTS}}        workgroupBarrier();
+{{DQ_DOTS}}        workgroupBarrier();
         if (live_row && qi >= kb && row_first < kb + BB) {
             var jstart = 0u;
             if (row_first > kb) {
@@ -415,6 +415,7 @@ fn attn_bwd_dq(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_i
                 let kv_col = jj * SP + part * CV;
 {{DQ_ACC_MADD}}            }
         }
+        workgroupBarrier();
     }
     if (live_row) {
 {{DQ_ACC_STORE}}    }
@@ -423,11 +424,11 @@ fn attn_bwd_dq(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_i
 // dK and dV for one block of BB key rows of KV plane wg.y. For each of its
 // `rep` query planes in increasing order, walk the query blocks from the
 // one holding the first key through the last query whose window holds a
-// key of the block. b_b = K, b_c = V (fixed), b_a = Q, then dO, then Q of
-// the current query block; b_p = P^T, b_s = dS^T, b_st = the block's lse
-// and Dr. out0 = grad_k, out1 = grad_v.
+// key of the block. b_a = Q and b_b = dO of the current query block;
+// b_p = P^T, b_s = dS^T, b_st = the block's lse and Dr.
+// out0 = grad_k, out1 = grad_v.
 @compute @workgroup_size({{BWG}}, 1, 1)
-fn attn_bwd_dkv(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+fn attn_bwd_dkv{{SFX}}(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let time = pw(0u);
     let scale = pf(1u);
     let bht = pw(2u);
@@ -448,19 +449,17 @@ fn attn_bwd_dkv(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_
         q_end = min(time, min(k0 + BB, time) - 1u + w);
         kj_end = min(time, kj + w);
     }
-    for (var e = lane; e < BB * DP4; e = e + BWG) {
-        let at = (e / DP4) * SP + e % DP4;
-        b_b[at] = ld4_k(kvb, k0 + e / DP4, (e % DP4) * 4u);
-        b_c[at] = ld4_v(kvb, k0 + e / DP4, (e % DP4) * 4u);
-    }
-{{DKV_ACC_INIT}}    let kv_row = r * SP;
-    for (var h = 0u; h < rep; h = h + 1u) {
+{{DKV_ACC_INIT}}    for (var h = 0u; h < rep; h = h + 1u) {
         let bh = wg.y * rep + h;
         let base = bh * time * pw(3u);
         let srow = bh * time;
         for (var qb = k0; qb < q_end; qb = qb + BB) {
-            workgroupBarrier();
-{{DKV_Q_LOAD}}            if (lane < BB) {
+            for (var e = lane; e < BB * DP4; e = e + BWG) {
+                let at = (e / DP4) * SP + e % DP4;
+                b_a[at] = ld4_q(base, qb + e / DP4, (e % DP4) * 4u);
+                b_b[at] = ld4_do(base, qb + e / DP4, (e % DP4) * 4u);
+            }
+            if (lane < BB) {
                 let i = qb + lane;
                 var lse = 0.0;
                 var dr = 0.0;
@@ -472,12 +471,7 @@ fn attn_bwd_dkv(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_
                 b_st[BB + lane] = dr;
             }
             workgroupBarrier();
-{{DKV_S_DOTS}}            workgroupBarrier();
-            for (var e = lane; e < BB * DP4; e = e + BWG) {
-                b_a[(e / DP4) * SP + e % DP4] = ld4_do(base, qb + e / DP4, (e % DP4) * 4u);
-            }
-            workgroupBarrier();
-{{DKV_DP_DOTS}}            workgroupBarrier();
+{{DKV_DOTS}}            workgroupBarrier();
             var istart = 0u;
             if (kj > qb) {
                 istart = kj - qb;
@@ -489,20 +483,13 @@ fn attn_bwd_dkv(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_
             if (live_key_row) {
                 for (var ii = istart; ii < iend; ii = ii + 1u) {
                     let pv = b_p[r * BBP + ii];
-                    let q_col = ii * SP + part * CV;
-{{DV_ACC_MADD}}                }
-            }
-            workgroupBarrier();
-{{DKV_Q_RELOAD}}            workgroupBarrier();
-            if (live_key_row) {
-                for (var ii = istart; ii < iend; ii = ii + 1u) {
                     let ds = b_s[r * BBP + ii];
                     let q_col = ii * SP + part * CV;
-{{DK_ACC_MADD}}                }
+{{DKV_ACC_MADD}}                }
             }
+            workgroupBarrier();
         }
     }
     if (live_key_row) {
 {{DKV_ACC_STORE}}    }
 }
-
