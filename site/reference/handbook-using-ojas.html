@@ -161,6 +161,7 @@
 <li><a href="crate-ojas-kernels.html">ojas-kernels</a></li>
 <li><a href="crate-ojas-metal.html">ojas-metal</a></li>
 <li><a href="crate-ojas-model.html">ojas-model</a></li>
+<li><a href="crate-ojas-nn.html">ojas-nn</a></li>
 <li><a href="crate-ojas-oracle.html">ojas-oracle</a></li>
 <li><a href="crate-ojas-qwen35.html">ojas-qwen35</a></li>
 <li><a href="crate-ojas-simd.html">ojas-simd</a></li>
@@ -175,17 +176,17 @@
 <p>_Read at ojas d405669 plus the uncommitted working tree, 2026-11-22. Claims carry file:line evidence; where code and this page disagree, the code wins._</p>
 <p>This page tours the subsystems of the ojas workspace one by one: what each is for, where its entry points are, a snippet lifted from a real test, and the traps. It follows the main path of each crate and links to the crate README for depth. Sibling pages: <a href="handbook.html">index</a>, <a href="handbook-why-ojas.html">why ojas</a>, <a href="handbook-getting-started.html">getting started</a>, <a href="handbook-specifications.html">specifications</a>, <a href="handbook-limitations-and-known-issues.html">limitations and known issues</a>, <a href="handbook-for-ai-agents.html">notes for AI agents</a>. Conventions. Paths are relative to the ojas repo root. Line numbers were read at the stamp above and will drift; the symbol name is the stable handle. Snippets are trimmed from the cited test, never written fresh. &#34;(inferred)&#34; marks a claim I derived but did not see stated or run; &#34;(unverified)&#34; marks one I could not check. I did not build or run anything for this page, so every behavioural claim is from reading code or a dated report, not from a run.</p>
 <h2 id="map-of-the-workspace">Map of the workspace <a class="anchor" href="#map-of-the-workspace" aria-label="Link to this section">#</a></h2>
-<p>The workspace members are listed in <code>Cargo.toml:3-24</code> (20 crates). The ones this page covers:</p>
+<p>The workspace members are listed in <code>Cargo.toml:3-27</code> (23 crates). The ones this page covers:</p>
 <div class="table-wrap"><table>
 <thead><tr><th>Layer</th><th>Crates</th></tr></thead>
 <tbody>
 <tr><td>Frozen API, no kernels</td><td><code>ojas-core</code> (<code>#![forbid(unsafe_code)]</code>, std only: <code>ojas-core/src/lib.rs:1-9</code>)</td></tr>
 <tr><td>Backends</td><td><code>ojas-cpu</code> (Exact reference), <code>ojas-simd</code> (Fast GEMM), <code>ojas-metal</code>, <code>ojas-wgpu</code>, <code>ojas-hip</code></td></tr>
-<tr><td>Autograd, models, training</td><td><code>ojas-autograd</code>, <code>ojas-model</code>, <code>ojas-train</code>, <code>ojas-qwen35</code></td></tr>
+<tr><td>Autograd, neural networks, models, training</td><td><code>ojas-autograd</code>, <code>ojas-nn</code>, <code>ojas-model</code>, <code>ojas-train</code>, <code>ojas-qwen35</code></td></tr>
 <tr><td>Serving</td><td><code>ojas-infer</code></td></tr>
 <tr><td>Data and IO</td><td><code>ojas-data</code>, <code>ojas-io</code></td></tr>
 <tr><td>Host boundary</td><td><code>ojas-capi</code>, <code>ojas-gusset-engine</code>, <code>go/</code></td></tr>
-<tr><td>Extras</td><td><code>ojas-cluster</code>, <code>ojas-oracle</code>, <code>ojas-device</code>, <code>ojas-kernels</code>, <code>ojas-test-support</code></td></tr>
+<tr><td>Extras</td><td><code>ojas</code>, <code>ojas-cluster</code>, <code>ojas-oracle</code>, <code>ojas-device</code>, <code>ojas-kernels</code>, <code>ojas-test-support</code>, <code>xtask</code></td></tr>
 </tbody></table></div>
 <p>Running things (commands that exist in the repo): the per-crate form is <code>cargo test -p &lt;crate&gt; --release --no-fail-fast -- --test-threads=1</code> (<code>README.md:417</code>); the lint gate is <code>cargo clippy --workspace --all-targets -- -D warnings</code> (<code>README.md:482</code>); Go is <code>go test -a -tags gusset_pkgconfig ./...</code> with <code>PKG_CONFIG_PATH</code> pointing at the <code>.pc</code> directory (<code>.github/workflows/test.yml:226</code>). On a machine without a Metal 4 GPU, <code>README.md:485</code> documents <code>OJAS_ALLOW_NO_GPU=1</code>, which turns a GPU backend that cannot open into a printed SKIP; never set it when reporting GPU results. For test counts and run provenance see <a href="status.html">status.md</a> and <a href="https://github.com/bharathvbcr/ojas/blob/main/docs/data/test-runs.json" rel="noopener">docs/data/test-runs.json</a>; this page quotes none of them.</p>
 <h2 id="1-the-tensor-engine-and-the-backend-trait">1. The tensor engine and the Backend trait <a class="anchor" href="#1-the-tensor-engine-and-the-backend-trait" aria-label="Link to this section">#</a></h2>
@@ -293,12 +294,16 @@ let grads: Vec&lt;Option&lt;Vec&lt;u32&gt;&gt;&gt; = [x, w1, w2]
     .iter()
     .map(|&amp;v| {
         tape.grad(v)
+            .unwrap()
+            .present()
             .map(|g| g.to_f32_vec().unwrap().into_iter().map(f32::to_bits).collect())
     })
     .collect();</code></pre></div>
 <p><strong>Gotchas.</strong></p>
 <ul>
-<li><code>grad</code> returns <code>Option</code>: a frozen leaf&#39;s gradient is absent, not zero (<code>ojas-autograd/tests/frozen.rs:1-6</code>). The dX-only backward is bit-equal to the full path and allocates no weight gradient (same file, <code>dx_only_equals_the_full_path_bit_for_bit_and_allocates_no_dw</code>).
+<li><code>grad</code> returns <code>Result&lt;Grad&lt;&amp;Tensor&gt;, OjasError&gt;</code> (<code>ojas-autograd/src/tape.rs:1015-1027</code>): <code>Grad::Present(&amp;Tensor)</code> holds a computed gradient, while <code>Grad::Frozen</code>, <code>Grad::Taken</code>, and <code>Grad::NotComputed</code> distinguish why a gradient is absent (<code>Grad::present</code> converts to <code>Option&lt;&amp;Tensor&gt;</code>). A frozen leaf&#39;s gradient is <code>Grad::Frozen</code>, not zero (<code>ojas-autograd/tests/frozen.rs:1-6</code>). The dX-only backward is bit-equal to the full path and allocates no weight gradient (same file, <code>dx_only_equals_the_full_path_bit_for_bit_and_allocates_no_dw</code>).
+</li>
+<li>For composable layers (<code>Linear</code>, <code>Conv2d</code>, <code>Sequential</code>), stateful optimizers (<code>AdamW</code>, <code>Sgd</code>, <code>Muon</code>), and a generic <code>Trainer</code> built on top of <code>Tape</code> and <code>Eval</code>, see <a href="crate-ojas-nn.html">ojas-nn README</a> and the runnable examples <code>ojas-nn/examples/regression_mlp.rs</code> and <code>ojas-nn/examples/image_classifier.rs</code>.
 </li>
 <li><code>backward_seeded</code> scales the root seed; the Qwen3.5 provider uses it to turn a mean cross-entropy into a scaled sum (<code>ojas-model/src/qwen35/step_provider.rs:1-40</code> module docs). A subnormal or otherwise unsafe seed is refused.
 </li>

@@ -161,6 +161,7 @@
 <li><a href="crate-ojas-kernels.html">ojas-kernels</a></li>
 <li><a href="crate-ojas-metal.html">ojas-metal</a></li>
 <li><a href="crate-ojas-model.html">ojas-model</a></li>
+<li><a href="crate-ojas-nn.html">ojas-nn</a></li>
 <li><a href="crate-ojas-oracle.html">ojas-oracle</a></li>
 <li><a href="crate-ojas-qwen35.html">ojas-qwen35</a></li>
 <li><a href="crate-ojas-simd.html">ojas-simd</a></li>
@@ -377,6 +378,18 @@ assert!(report.loss.is_finite());</code></pre></div>
 </li>
 </ul>
 <p>What trains on which backend is in the README&#39;s &#34;Model coverage by backend&#34; table (<code>README.md:59-66</code>, read at bfc24e5 per the README, tests not re-run there). CNN and ViT are listed there as not yet running.</p>
+<h3 id="composable-neural-networks-with-ojas-nn">Composable neural networks with <code>ojas-nn</code> <a class="anchor" href="#composable-neural-networks-with-ojas-nn" aria-label="Link to this section">#</a></h3>
+<p>For custom architectures beyond the built-in nanolab GPT, <code>ojas-nn</code> (<a href="crate-ojas-nn.html">../../ojas-nn/README.md</a>) provides composable layers (<code>Linear</code>, <code>Conv2d</code>, <code>Embedding</code>, <code>LayerNorm</code>, <code>RmsNorm</code>, <code>BatchNorm2d</code>, <code>GroupNorm</code>, <code>Dropout</code>, <code>Flatten</code>, <code>Relu</code>, <code>Gelu</code>, <code>Silu</code>, <code>Sigmoid</code>, <code>Tanh</code>), <code>Sequential</code> containers, named parameter storage (<code>ParamStore</code>), stateful device-resident optimizers (<code>AdamW</code>, <code>Sgd</code>, <code>Muon</code>), and a generic <code>Trainer</code>. Every <code>Module</code> runs identically on <code>ojas_autograd::Tape</code> (training) and <code>ojas_nn::Eval</code> (inference), with all parameters and optimizer moments charged to an explicit <code>Budget</code>.</p>
+<p>Two runnable CPU examples ship with the crate:</p>
+<ul>
+<li><code>ojas-nn/examples/regression_mlp.rs</code>: builds a <code>Sequential</code> MLP (<code>Linear</code>, <code>LayerNorm</code>, <code>Gelu</code>, <code>RmsNorm</code>, <code>Silu</code>), trains it with <code>mse_loss</code>, <code>AdamW</code>, <code>LrSchedule::LinearWarmupCosine</code>, and <code>Trainer</code>, and evaluates with <code>Eval</code>.
+</li>
+<li><code>ojas-nn/examples/image_classifier.rs</code>: builds a 300-class CNN (<code>Conv2d</code>, <code>BatchNorm2d</code>, <code>GroupNorm</code>, <code>Relu</code>, <code>Flatten</code>, <code>Linear</code>) and trains it with <code>cross_entropy</code>, <code>AdamW</code>, and <code>Trainer</code>.
+</li>
+</ul>
+<p>Run them with:</p>
+<div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>cargo run --release -p ojas-nn --example regression_mlp
+cargo run --release -p ojas-nn --example image_classifier</code></pre></div>
 <h2 id="7-go-build-libgusseta-then-train">7. Go: build libgusset.a, then train <a class="anchor" href="#7-go-build-libgusseta-then-train" aria-label="Link to this section">#</a></h2>
 <p>The Go package <code>github.com/bharathvbcr/ojas/go</code> links the Rust engine in process. <code>ojas-gusset-engine</code> builds a static library named <code>gusset</code> (<code>ojas-gusset-engine/Cargo.toml:10-14</code>), and cgo links <code>-lgusset</code> through pkg-config (<code>go/gusset.pc</code>).</p>
 <h3 id="build-and-test">Build and test <a class="anchor" href="#build-and-test" aria-label="Link to this section">#</a></h3>
@@ -501,6 +514,7 @@ fmt.Printf(&#34;step %d loss %.4f\n&#34;, res.Step, res.Loss)</code></pre></div>
 <li class="sub"><a href="#environment-variables-that-matter">Environment variables that matter</a></li>
 <li><a href="#5-hello-tensor-rust">5. Hello tensor (Rust)</a></li>
 <li><a href="#6-first-training-step-rust">6. First training step (Rust)</a></li>
+<li class="sub"><a href="#composable-neural-networks-with-ojas-nn">Composable neural networks with ojas-nn</a></li>
 <li><a href="#7-go-build-libgusseta-then-train">7. Go: build libgusset.a, then train</a></li>
 <li class="sub"><a href="#build-and-test">Build and test</a></li>
 <li class="sub"><a href="#hello-go">Hello Go</a></li>
