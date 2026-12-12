@@ -2616,6 +2616,52 @@ impl<B: Backend> BackendModule for Autocast<B> {
         self.inner.dequant_affine_bf16(packed, scales, biases, spec)
     }
 
+    fn dequant_fp8_bf16(
+        &self,
+        data: &Tensor,
+        scales: &Tensor,
+        spec: crate::Fp8Spec,
+    ) -> Result<Tensor, OjasError> {
+        self.pass()?;
+        self.inner.dequant_fp8_bf16(data, scales, spec)
+    }
+
+    fn paged_kv_cache_write(
+        &self,
+        cache_pool: &mut Tensor,
+        src: &Tensor,
+        slot_mapping: &Tensor,
+    ) -> Result<(), OjasError> {
+        self.pass()?;
+        self.inner
+            .paged_kv_cache_write(cache_pool, src, slot_mapping)?;
+        self.wrote(cache_pool);
+        Ok(())
+    }
+
+    fn paged_attention_forward(
+        &self,
+        q: &Tensor,
+        k_pool: &Tensor,
+        v_pool: &Tensor,
+        block_tables: &Tensor,
+        context_lens: &Tensor,
+        query_offsets: &Tensor,
+        window: Option<usize>,
+    ) -> Result<Tensor, OjasError> {
+        let q = self.prep(q)?;
+        let out = self.inner.paged_attention_forward(
+            &q,
+            k_pool,
+            v_pool,
+            block_tables,
+            context_lens,
+            query_offsets,
+            window,
+        )?;
+        self.emit(out)
+    }
+
     /// Quantised linear forward: `input` rounds in a bf16 region as for [`Self::linear_forward`];
     /// integer codes and bf16 scale/bias parameters pass through unchanged; the output rounds and
     /// is bf16-tagged.

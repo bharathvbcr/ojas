@@ -67,8 +67,11 @@ use crate::{
     bf16_to_f32, f32_to_bf16, Backend, BackendId, Budget, DType, OjasError, Scratch, Tensor,
 };
 
-/// The group size every [`AffineSpec`] carries: the size mlx's goldens cover.
+/// The default MLX group size (64): the size the mlx goldens cover.
 pub const AFFINE_GROUP_SIZE: usize = 64;
+
+/// Supported affine and FP8 quantisation group sizes.
+pub const AFFINE_GROUP_SIZES: &[usize] = &[32, 64, 128, 256];
 
 /// The identity of what [`quantize_affine`] and [`dequantize_affine_bf16`] write: a quantised
 /// base or twin records it beside the bytes it made. It changes whenever the codes, scales,
@@ -133,15 +136,15 @@ pub struct AffineSpec {
 }
 
 impl AffineSpec {
-    /// A spec for `bits` (4 or 8) and `group_size`. Only 64 is accepted: it is the only size the
-    /// mlx goldens cover. Zero is refused like any other size.
+    /// A spec for `bits` (4 or 8) and `group_size` (32, 64, 128, or 256).
+    /// Group size 64 matches the MLX GPU goldens bit for bit.
     pub fn new(bits: u32, group_size: usize) -> Result<Self, OjasError> {
         let bits = AffineBits::from_bits(bits)?;
-        if group_size != AFFINE_GROUP_SIZE {
+        if !AFFINE_GROUP_SIZES.contains(&group_size) {
             return Err(OjasError::OutOfRange {
                 op: "AffineSpec::new",
                 detail: format!(
-                    "group size {group_size} is not supported (only {AFFINE_GROUP_SIZE})"
+                    "group size {group_size} is not supported (expected one of {AFFINE_GROUP_SIZES:?})"
                 ),
             });
         }
@@ -556,11 +559,7 @@ fn code_of(x: f32, n_bins: f32) -> Result<u32, GroupRefusal> {
 
 /// Quantise one group of already-flushed values; returns the unrounded f32 `(scale, bias)` and
 /// writes the codes.
-fn quantize_group(
-    w: &[f32; AFFINE_GROUP_SIZE],
-    n_bins: f32,
-    codes: &mut [u32; AFFINE_GROUP_SIZE],
-) -> Result<(f32, f32), GroupRefusal> {
+fn quantize_group(w: &[f32], n_bins: f32, codes: &mut [u32]) -> Result<(f32, f32), GroupRefusal> {
     let mut w_min = BF16_MAX;
     let mut w_max = 0.0f32;
     for &x in w {
@@ -639,10 +638,11 @@ pub fn quantize_affine(
         let per_word = spec.bits.codes_per_word();
         let lane_bits = spec.bits.bits();
         let wpg = spec.words_per_group();
-        let mut w = [0.0f32; AFFINE_GROUP_SIZE];
-        let mut codes = [0u32; AFFINE_GROUP_SIZE];
+        let gs = spec.group_size();
+        let mut w = vec![0.0f32; gs];
+        let mut codes = vec![0u32; gs];
         for (g, out) in packed.as_mut_slice().chunks_exact_mut(wpg).enumerate() {
-            src.load_group(g * AFFINE_GROUP_SIZE, &mut w);
+            src.load_group(g * gs, &mut w);
             let (scale, bias) = match quantize_group(&w, n_bins, &mut codes) {
                 Ok(sb) => sb,
                 Err(GroupRefusal::RangeOverflow) => {
@@ -716,18 +716,16 @@ impl Source<'_> {
     }
 
     /// Copy `out.len()` values starting at element `start` into `out`, flushing subnormals.
-    fn load_group(&self, start: usize, out: &mut [f32; AFFINE_GROUP_SIZE]) {
+    fn load_group(&self, start: usize, out: &mut [f32]) {
+        let len = out.len();
         match self {
             Source::Bf16(bits) => {
-                for (o, &b) in out.iter_mut().zip(&bits[start..start + AFFINE_GROUP_SIZE]) {
+                for (o, &b) in out.iter_mut().zip(&bits[start..start + len]) {
                     *o = flush(bf16_to_f32(b));
                 }
             }
             Source::F32(values) => {
-                for (o, &v) in out
-                    .iter_mut()
-                    .zip(&values[start..start + AFFINE_GROUP_SIZE])
-                {
+                for (o, &v) in out.iter_mut().zip(&values[start..start + len]) {
                     *o = flush(v);
                 }
             }
@@ -801,9 +799,10 @@ fn expand(
     let lane_bits = spec.bits.bits();
     let mask = spec.bits.max_code();
     let wpg = spec.words_per_group();
+    let gs = spec.group_size();
     for (g, (words, values)) in packed
         .chunks_exact(wpg)
-        .zip(dst.as_chunks_mut::<AFFINE_GROUP_SIZE>().0)
+        .zip(dst.chunks_exact_mut(gs))
         .enumerate()
     {
         let scale = flush(bf16_to_f32(scales[g]));
@@ -824,6 +823,347 @@ fn expand(
         }
     }
     Ok(())
+}
+
+// ------------------------------------------------------------------- FP8 E4M3FN weights ---
+
+/// Group-size specification for FP8 E4M3FN block-scaled weights.
+///
+/// Each group of `group_size` consecutive elements along a row shares one `Bf16` scale,
+/// and each element is stored as an OCP FP8 E4M3FN byte (`DType::Fp8E4m3`).
+/// Dequantised value: `bf16(flush(fp8_e4m3_to_f32(code) * flush(bf16_to_f32(scale))))`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct Fp8Spec {
+    group_size: usize,
+}
+
+impl Fp8Spec {
+    /// A spec for `group_size` in [`AFFINE_GROUP_SIZES`] (`32`, `64`, `128`, or `256`).
+    pub fn new(group_size: usize) -> Result<Self, OjasError> {
+        if !AFFINE_GROUP_SIZES.contains(&group_size) {
+            return Err(OjasError::OutOfRange {
+                op: "Fp8Spec::new",
+                detail: format!(
+                    "FP8 group size {group_size} is not supported (expected one of {AFFINE_GROUP_SIZES:?})"
+                ),
+            });
+        }
+        Ok(Self { group_size })
+    }
+
+    /// Default FP8 group size (64).
+    pub fn g64() -> Self {
+        Self {
+            group_size: AFFINE_GROUP_SIZE,
+        }
+    }
+
+    pub fn group_size(&self) -> usize {
+        self.group_size
+    }
+
+    /// Checked `[rows, cols]` geometry of an FP8 quantised matrix.
+    pub fn geometry(
+        &self,
+        op: &'static str,
+        rows: usize,
+        cols: usize,
+    ) -> Result<Fp8Geometry, OjasError> {
+        if rows == 0 || cols == 0 {
+            return Err(OjasError::Shape {
+                op,
+                detail: format!("an empty matrix [{rows}, {cols}] cannot be quantised"),
+            });
+        }
+        if !cols.is_multiple_of(self.group_size) {
+            return Err(OjasError::Shape {
+                op,
+                detail: format!(
+                    "cols {cols} is not a multiple of the FP8 group size {}",
+                    self.group_size
+                ),
+            });
+        }
+        let groups = cols / self.group_size;
+        let elems = rows
+            .checked_mul(cols)
+            .ok_or_else(|| overflow(op, "rows * cols"))?;
+        elems
+            .checked_mul(DType::Bf16.size())
+            .ok_or_else(|| overflow(op, "rows * cols * 2 bytes"))?;
+        rows.checked_mul(groups)
+            .and_then(|n| n.checked_mul(DType::Bf16.size()))
+            .ok_or_else(|| overflow(op, "rows * groups * 2 bytes"))?;
+        Ok(Fp8Geometry { groups })
+    }
+}
+
+/// Per-row group count of a checked FP8 quantised matrix.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Fp8Geometry {
+    pub groups: usize,
+}
+
+/// An FP8 E4M3FN block-scaled `[rows, cols]` matrix: `Fp8E4m3` codes plus `Bf16` scales.
+#[derive(Clone, Debug)]
+pub struct Fp8Quantized {
+    spec: Fp8Spec,
+    rows: usize,
+    cols: usize,
+    data: Tensor,
+    scales: Tensor,
+}
+
+impl Fp8Quantized {
+    /// Validate stored parts: `data` is `Fp8E4m3 [rows, cols]` (all finite), `scales` is
+    /// `Bf16 [rows, cols / group_size]` (all finite).
+    pub fn from_parts(
+        spec: Fp8Spec,
+        rows: usize,
+        cols: usize,
+        data: Tensor,
+        scales: Tensor,
+    ) -> Result<Self, OjasError> {
+        const OP: &str = "Fp8Quantized::from_parts";
+        let Fp8Geometry { groups } = spec.geometry(OP, rows, cols)?;
+        check_part(OP, "data", &data, DType::Fp8E4m3, &[rows, cols])?;
+        check_part(OP, "scales", &scales, DType::Bf16, &[rows, groups])?;
+        if data
+            .fp8_slice()?
+            .iter()
+            .any(|&b| !crate::fp8::fp8_e4m3_is_finite(b))
+        {
+            return Err(OjasError::NonFinite { op: OP });
+        }
+        if scales.bf16_slice()?.iter().any(|&b| !bf16_is_finite(b)) {
+            return Err(OjasError::NonFinite { op: OP });
+        }
+        Ok(Self {
+            spec,
+            rows,
+            cols,
+            data,
+            scales,
+        })
+    }
+
+    pub fn spec(&self) -> Fp8Spec {
+        self.spec
+    }
+
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
+    pub fn cols(&self) -> usize {
+        self.cols
+    }
+
+    pub fn data(&self) -> &Tensor {
+        &self.data
+    }
+
+    pub fn scales(&self) -> &Tensor {
+        &self.scales
+    }
+
+    pub fn nbytes(&self) -> Result<usize, OjasError> {
+        let d = self.data.num_elements()?;
+        let s = self
+            .scales
+            .num_elements()?
+            .checked_mul(DType::Bf16.size())
+            .ok_or_else(|| overflow("Fp8Quantized::nbytes", "scales bytes"))?;
+        d.checked_add(s)
+            .ok_or_else(|| overflow("Fp8Quantized::nbytes", "total bytes"))
+    }
+
+    pub fn into_parts(self) -> (Tensor, Tensor) {
+        (self.data, self.scales)
+    }
+
+    /// Upload the FP8 weight to `backend` (or keep on host for CPU).
+    pub fn place<B: Backend + ?Sized>(self, backend: &B) -> Result<PlacedFp8, OjasError> {
+        const OP: &str = "Fp8Quantized::place";
+        let id = backend.id();
+        let (data, scales) = if id == BackendId::Cpu {
+            (self.data, self.scales)
+        } else {
+            let bytes = self.nbytes()?;
+            backend.budget().check_room(bytes as u64)?;
+            let up = |t: &Tensor| -> Result<Tensor, OjasError> {
+                let placed = backend.upload(t)?;
+                if placed.device() != Some(id) {
+                    return Err(OjasError::Placement {
+                        op: OP,
+                        expected: Some(id),
+                        found: placed.device(),
+                    });
+                }
+                Ok(placed)
+            };
+            (up(&self.data)?, up(&self.scales)?)
+        };
+        Ok(PlacedFp8 {
+            backend: id,
+            spec: self.spec,
+            rows: self.rows,
+            cols: self.cols,
+            data,
+            scales,
+        })
+    }
+}
+
+/// An FP8 E4M3FN weight resident on one backend.
+#[derive(Clone, Debug)]
+pub struct PlacedFp8 {
+    backend: BackendId,
+    spec: Fp8Spec,
+    rows: usize,
+    cols: usize,
+    data: Tensor,
+    scales: Tensor,
+}
+
+impl PlacedFp8 {
+    pub fn backend(&self) -> BackendId {
+        self.backend
+    }
+
+    pub fn spec(&self) -> Fp8Spec {
+        self.spec
+    }
+
+    pub fn rows(&self) -> usize {
+        self.rows
+    }
+
+    pub fn cols(&self) -> usize {
+        self.cols
+    }
+
+    pub fn data(&self) -> &Tensor {
+        &self.data
+    }
+
+    pub fn scales(&self) -> &Tensor {
+        &self.scales
+    }
+}
+
+/// Quantise a 2-D `F32` or `Bf16` weight `[rows, cols]` to block-scaled OCP FP8 E4M3FN.
+///
+/// For each group of `spec.group_size()` values, `scale = max(|w|) / 448.0` (floored at `1e-7`,
+/// rounded to bf16), and each element is encoded as `f32_to_fp8_e4m3(w / bf16_to_f32(scale))`.
+pub fn quantize_fp8_e4m3(
+    weight: &Tensor,
+    spec: Fp8Spec,
+    budget: &Budget,
+) -> Result<Fp8Quantized, OjasError> {
+    const OP: &str = "quantize_fp8_e4m3";
+    let shape = weight.shape();
+    let [rows, cols] = *shape else {
+        return Err(OjasError::Shape {
+            op: OP,
+            detail: format!("weight must be 2-D, got shape {shape:?}"),
+        });
+    };
+    let Fp8Geometry { groups } = spec.geometry(OP, rows, cols)?;
+    let vals: Vec<f32> = match weight.dtype() {
+        DType::Bf16 => {
+            let s = weight.bf16_slice()?;
+            if s.iter().any(|&b| !bf16_is_finite(b)) {
+                return Err(OjasError::NonFinite { op: OP });
+            }
+            s.iter().map(|&b| flush(bf16_to_f32(b))).collect()
+        }
+        DType::F32 => {
+            let s = weight.f32_slice()?;
+            if s.iter().any(|v| !v.is_finite()) {
+                return Err(OjasError::NonFinite { op: OP });
+            }
+            s.iter().map(|&v| flush(v)).collect()
+        }
+        got => {
+            return Err(OjasError::Dtype {
+                op: OP,
+                expected: DType::Bf16,
+                got,
+            })
+        }
+    };
+    let mut data = Tensor::zeros(&[rows, cols], DType::Fp8E4m3, budget)?;
+    let mut scales = Tensor::zeros(&[rows, groups], DType::Bf16, budget)?;
+    {
+        let dst = data.fp8_slice_mut()?;
+        let scale_bits = scales.bf16_slice_mut()?;
+        let gs = spec.group_size();
+        for (g, (src_grp, dst_grp)) in vals
+            .chunks_exact(gs)
+            .zip(dst.chunks_exact_mut(gs))
+            .enumerate()
+        {
+            let amax = src_grp.iter().fold(0.0f32, |m, &v| m.max(v.abs()));
+            let raw_scale = (amax / crate::fp8::FP8_E4M3_MAX).max(SCALE_FLOOR);
+            let sb = f32_to_bf16(raw_scale);
+            let eff_scale = flush(bf16_to_f32(sb));
+            scale_bits[g] = sb;
+            for (out_b, &v) in dst_grp.iter_mut().zip(src_grp) {
+                *out_b = crate::fp8::f32_to_fp8_e4m3(v / eff_scale);
+            }
+        }
+    }
+    Fp8Quantized::from_parts(spec, rows, cols, data, scales)
+}
+
+/// Dequantise an [`Fp8Quantized`] weight to `Bf16 [rows, cols]`.
+pub fn dequantize_fp8_bf16(q: &Fp8Quantized, budget: &Budget) -> Result<Tensor, OjasError> {
+    dequantize_fp8_bf16_tensors(&q.data, &q.scales, q.spec, budget)
+}
+
+/// Host reference implementation of [`crate::BackendModule::dequant_fp8_bf16`].
+///
+/// Each element is `bf16(flush(fp8_e4m3_to_f32(data[i]) * flush(bf16_to_f32(scales[i / gs]))))`.
+/// Any NaN code, non-finite scale, or overflowing product is [`OjasError::NonFinite`].
+pub fn dequantize_fp8_bf16_tensors(
+    data: &Tensor,
+    scales: &Tensor,
+    spec: Fp8Spec,
+    budget: &Budget,
+) -> Result<Tensor, OjasError> {
+    const OP: &str = "dequant_fp8_bf16";
+    let dims = crate::dequant_fp8_bf16_dims(data, scales, spec)?;
+    let codes = data.fp8_slice()?;
+    let scale_bits = scales.bf16_slice()?;
+    let mut out = Tensor::zeros(&[dims.rows, dims.cols], DType::Bf16, budget)?;
+    let dst = out.bf16_slice_mut()?;
+    let gs = spec.group_size();
+    for (g, (src_grp, dst_grp)) in codes
+        .chunks_exact(gs)
+        .zip(dst.chunks_exact_mut(gs))
+        .enumerate()
+    {
+        let scale = flush(bf16_to_f32(scale_bits[g]));
+        if !scale.is_finite() {
+            return Err(OjasError::NonFinite { op: OP });
+        }
+        for (o, &code) in dst_grp.iter_mut().zip(src_grp) {
+            if !crate::fp8::fp8_e4m3_is_finite(code) {
+                return Err(OjasError::NonFinite { op: OP });
+            }
+            let r = flush(crate::fp8::fp8_e4m3_to_f32(code) * scale);
+            if !r.is_finite() {
+                return Err(OjasError::NonFinite { op: OP });
+            }
+            let bits = f32_to_bf16(r);
+            if !bf16_is_finite(bits) {
+                return Err(OjasError::NonFinite { op: OP });
+            }
+            *o = bits;
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

@@ -3,8 +3,8 @@
 //! elementwise math and regression-loss ops in
 //! `REFUSED_ON_WGPU_UNTIL_IMPLEMENTED`, which must still refuse.
 //!
-//! `rms_qkv_norm_forward` and `dequant_affine_bf16` remain outside the SAM set
-//! and stay pinned as the trait's refusing default on `WgpuBackend`.
+//! `rms_qkv_norm_forward` remains outside the SAM set and stays pinned as
+//! the trait's refusing default on `WgpuBackend`.
 
 mod common;
 
@@ -618,20 +618,4 @@ fn the_per_head_qkv_rms_norm_is_the_refusing_default_on_wgpu() {
             g.rms_qkv_norm_forward(&q, &kv, &kv, qw, kw, 1e-6).map(drop),
         );
     }
-}
-
-/// `dequant_affine_bf16` is not a wgpu op: well-formed operands get the trait's refusing default
-/// under the method's own name, and `docs/op-coverage.md` says so in the wgpu column.
-#[test]
-fn dequant_affine_bf16_is_the_refusing_default_on_wgpu() {
-    let g = gpu();
-    let b = ojas_core::Budget::new(1 << 20);
-    let packed = Tensor::from_u32(&[0; 16], &[1, 16], &b).unwrap();
-    let params = Tensor::from_bf16_bits(&[0x3F80], &[1, 1], &b).unwrap();
-    let (op, detail) = refusal(
-        "dequant_affine_bf16",
-        g.dequant_affine_bf16(&packed, &params, &params, ojas_core::AffineSpec::q8()),
-    );
-    assert_eq!(op, "dequant_affine_bf16");
-    assert!(detail.contains("Wgpu"), "{detail}");
 }

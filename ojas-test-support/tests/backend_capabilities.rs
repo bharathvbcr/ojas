@@ -356,8 +356,15 @@ fn invoke_op<B: Backend + ?Sized>(
             .cached_attention_forward(dev_t, dev_t, dev_t, 1, None)
             .map(|_| ()),
         "kv_cache_write" => b.kv_cache_write(&mut m, dev_t, 0),
+        "paged_kv_cache_write" => b.paged_kv_cache_write(&mut m, dev_t, dev_t),
+        "paged_attention_forward" => b
+            .paged_attention_forward(dev_t, dev_t, dev_t, dev_t, dev_t, dev_t, None)
+            .map(|_| ()),
         "dequant_affine_bf16" => b
             .dequant_affine_bf16(dev_t, dev_t, dev_t, AffineSpec::q8())
+            .map(|_| ()),
+        "dequant_fp8_bf16" => b
+            .dequant_fp8_bf16(dev_t, dev_t, ojas_core::Fp8Spec::g64())
             .map(|_| ()),
         // The quantised linears' trait defaults validate their operands
         // before they reach `dequant_affine_bf16`, so a `[1]` operand would

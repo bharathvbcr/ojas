@@ -16,6 +16,42 @@
 use ojas_core::{Backend, DType, OjasError, Tensor};
 use ojas_model::{block_with, Eval, Graph, ModelParams, ModelSpec, Rope};
 
+/// Storage precision for KV-cache tensors.
+///
+/// Compute remains in F32 (attention scores, softmax, and value accumulation);
+/// [`Self::Bf16`] halves KV memory and [`Self::Fp8E4m3`] quarters KV memory
+/// relative to [`Self::F32`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum KvCacheDType {
+    /// 32-bit IEEE float (4 bytes/element).
+    #[default]
+    F32,
+    /// 16-bit bfloat16 (2 bytes/element).
+    Bf16,
+    /// 8-bit OCP FP8 E4M3FN (1 byte/element).
+    Fp8E4m3,
+}
+
+impl KvCacheDType {
+    /// Underlying tensor [`DType`].
+    pub const fn dtype(self) -> DType {
+        match self {
+            Self::F32 => DType::F32,
+            Self::Bf16 => DType::Bf16,
+            Self::Fp8E4m3 => DType::Fp8E4m3,
+        }
+    }
+
+    /// Bytes per stored element.
+    pub const fn bytes_per_element(self) -> usize {
+        match self {
+            Self::F32 => 4,
+            Self::Bf16 => 2,
+            Self::Fp8E4m3 => 1,
+        }
+    }
+}
+
 /// Where a cache's positions live, and which of them are valid.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Ring {

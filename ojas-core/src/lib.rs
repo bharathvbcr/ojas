@@ -30,6 +30,7 @@ mod dtype;
 mod erf_exact;
 mod error;
 mod exp_exact;
+mod fp8;
 mod gelu_tanh;
 mod hal;
 mod lend;
@@ -79,6 +80,7 @@ pub use dtype::DType;
 pub use erf_exact::{erf_exact, erf_f64, gelu_erf_backward_exact, gelu_erf_exact};
 pub use error::OjasError;
 pub use exp_exact::{exp_exact, ln_exact, log1p_exact, log_sum_exp_exact, pow_exact};
+pub use fp8::{f32_to_fp8_e4m3, fp8_e4m3_is_finite, fp8_e4m3_to_f32, FP8_E4M3_MAX, FP8_E4M3_ONE};
 pub use gelu_tanh::{gelu_tanh_backward_exact, gelu_tanh_exact};
 pub use hal::{
     AllocError, FenceError, HostLease, HostLeaseMut, MappedBuffer, Provenance, Timeline,
@@ -91,9 +93,10 @@ pub use limits::{
     checked_product, shape_product, CPU_THREAD_CEILING, GIBIBYTE, KIBIBYTE, MEBIBYTE,
 };
 pub use quant::{
-    dequantize_affine_bf16, dequantize_affine_bf16_tensors, quantize_affine, AffineBits,
-    AffineGeometry, AffineQuantized, AffineSpec, PlacedAffine, AFFINE_GROUP_SIZE,
-    AFFINE_ORACLE_MLX_VERSION, AFFINE_QUANTISER_ID,
+    dequantize_affine_bf16, dequantize_affine_bf16_tensors, dequantize_fp8_bf16,
+    dequantize_fp8_bf16_tensors, quantize_affine, quantize_fp8_e4m3, AffineBits, AffineGeometry,
+    AffineQuantized, AffineSpec, Fp8Geometry, Fp8Quantized, Fp8Spec, PlacedAffine, PlacedFp8,
+    AFFINE_GROUP_SIZE, AFFINE_GROUP_SIZES, AFFINE_ORACLE_MLX_VERSION, AFFINE_QUANTISER_ID,
 };
 pub use rope::{mrope_tables, mrope_text_tables, MropeSection};
 pub use shapes::{
@@ -105,11 +108,12 @@ pub use shapes::{
     causal_sdpa_forward_dims, causal_sdpa_grad_shape, channel_layer_norm_backward_dims,
     channel_layer_norm_forward_dims, chunked_gdn_backward_dims, chunked_gdn_forward_dims,
     clip_grad_norm_dims, concat_dims, cross_entropy_mean_backward_dims,
-    cross_entropy_mean_forward_dims, dequant_affine_bf16_dims, div_backward_dims, div_forward_dims,
-    dropout_backward_dims, dropout_forward_dims, embedding_backward_dims, embedding_forward_dims,
-    exp_backward_dims, exp_forward_dims, fill_dims, gated_rms_norm_backward_dims,
-    gated_rms_norm_forward_dims, gdn_log_decay_backward_dims, gdn_log_decay_forward_dims,
-    gelu_erf_backward_dims, gelu_erf_forward_dims, gelu_tanh_backward_dims, gelu_tanh_forward_dims,
+    cross_entropy_mean_forward_dims, dequant_affine_bf16_dims, dequant_fp8_bf16_dims,
+    div_backward_dims, div_forward_dims, dropout_backward_dims, dropout_forward_dims,
+    embedding_backward_dims, embedding_forward_dims, exp_backward_dims, exp_forward_dims,
+    fill_dims, gated_rms_norm_backward_dims, gated_rms_norm_forward_dims,
+    gdn_log_decay_backward_dims, gdn_log_decay_forward_dims, gelu_erf_backward_dims,
+    gelu_erf_forward_dims, gelu_tanh_backward_dims, gelu_tanh_forward_dims,
     group_norm_backward_dims, group_norm_forward_dims, huber_loss_backward_dims,
     huber_loss_forward_dims, inverse_permutation, kv_cache_write_dims, l1_loss_backward_dims,
     l1_loss_forward_dims, l2_normalize_backward_dims, l2_normalize_forward_dims,
@@ -118,22 +122,23 @@ pub use shapes::{
     linear_bias_forward_dims, linear_ce_dims, linear_forward_dims, linear_q_backward_input_dims,
     linear_q_forward_dims, log_backward_dims, log_forward_dims, mse_loss_backward_dims,
     mse_loss_forward_dims, mul_backward_dims, mul_forward_dims, muon_ns5_step_dims,
-    per_head_sigmoid_gate_backward_dims, per_head_sigmoid_gate_forward_dims, permute_dims,
-    permute_output_shape, pow_backward_dims, pow_forward_dims, reduce_mean_backward_dims,
-    reduce_mean_dims, reduce_sum_backward_dims, reduce_sum_dims, relu_backward_dims,
-    relu_forward_dims, residual_add_backward_dims, residual_add_forward_dims,
-    rms_norm_backward_dims, rms_norm_forward_dims, rms_qk_norm_backward_dims,
-    rms_qk_norm_forward_dims, rms_qkv_norm_forward_dims, rope_half_split_backward_dims,
-    rope_half_split_forward_dims, rope_partial_backward_dims, rope_partial_forward_dims,
-    scale_forward_dims, scale_grad_dims, seq_mean_backward_dims, seq_mean_forward_dims,
-    sigmoid_backward_dims, sigmoid_forward_dims, silu_backward_dims, silu_forward_dims,
-    slice_backward_dims, slice_dims, softmax_backward_dims, softmax_forward_dims,
-    sqrt_backward_dims, sqrt_forward_dims, sub_backward_dims, sub_forward_dims, tanh_backward_dims,
-    tanh_forward_dims, topk_rows_dims, value_residual_blend_backward_dims,
-    value_residual_blend_forward_dims, AffineDims, AttentionBias, AttentionDims, BroadcastDims,
-    CeDims, ChannelNormDims, ConcatDims, Conv1dDims, EmbeddingDims, GateDims, GdnDecayDims,
-    GdnDims, GroupNormDims, KvDims, LinearCeDims, LinearDims, LinearQDims, MuonDims,
-    PartialRopeDims, ReduceDims, RmsDims, RopeDims, RopeLayout, SdpaDims, SeqMeanDims, SliceDims,
+    paged_attention_dims, paged_kv_cache_write_dims, per_head_sigmoid_gate_backward_dims,
+    per_head_sigmoid_gate_forward_dims, permute_dims, permute_output_shape, pow_backward_dims,
+    pow_forward_dims, reduce_mean_backward_dims, reduce_mean_dims, reduce_sum_backward_dims,
+    reduce_sum_dims, relu_backward_dims, relu_forward_dims, residual_add_backward_dims,
+    residual_add_forward_dims, rms_norm_backward_dims, rms_norm_forward_dims,
+    rms_qk_norm_backward_dims, rms_qk_norm_forward_dims, rms_qkv_norm_forward_dims,
+    rope_half_split_backward_dims, rope_half_split_forward_dims, rope_partial_backward_dims,
+    rope_partial_forward_dims, scale_forward_dims, scale_grad_dims, seq_mean_backward_dims,
+    seq_mean_forward_dims, sigmoid_backward_dims, sigmoid_forward_dims, silu_backward_dims,
+    silu_forward_dims, slice_backward_dims, slice_dims, softmax_backward_dims,
+    softmax_forward_dims, sqrt_backward_dims, sqrt_forward_dims, sub_backward_dims,
+    sub_forward_dims, tanh_backward_dims, tanh_forward_dims, topk_rows_dims,
+    value_residual_blend_backward_dims, value_residual_blend_forward_dims, AffineDims,
+    AttentionBias, AttentionDims, BroadcastDims, CeDims, ChannelNormDims, ConcatDims, Conv1dDims,
+    EmbeddingDims, Fp8Dims, GateDims, GdnDecayDims, GdnDims, GroupNormDims, KvDims, LinearCeDims,
+    LinearDims, LinearQDims, MuonDims, PagedAttentionDims, PagedKvWriteDims, PartialRopeDims,
+    ReduceDims, RmsDims, RopeDims, RopeLayout, SdpaDims, SeqMeanDims, SliceDims,
     MAX_BROADCAST_RANK, MAX_PERMUTE_RANK,
 };
 pub use source::{

@@ -52,10 +52,12 @@
 mod affine;
 mod checkpoint;
 mod error;
+pub mod gguf;
 pub mod half;
 pub mod json;
 mod json_write;
 pub mod npy;
+pub mod onnx;
 mod open;
 mod posread;
 mod replace;
@@ -71,9 +73,11 @@ pub use checkpoint::{
     read_checkpoint_from, write_checkpoint, MAX_CHECKPOINT_BYTES,
 };
 pub use error::IoError;
+pub use gguf::{encode_gguf, GgufDtype, GgufFile, GgufTensorInfo, GgufTensorOut, GgufValue};
 pub use half::{bf16_to_f32, f16_to_f32, f32_to_bf16, f32_to_f16, widen_in_place};
 pub use json::{parse_json, parse_json_with, JsonLimits, JsonNumber, JsonValue};
 pub use json_write::{quote, JsonObj};
+pub use onnx::{encode_onnx_model, OnnxDtype, OnnxModel, OnnxTensorInfo, OnnxTensorOut};
 pub use open::{open_nofollow, open_regular_file, read_regular_text};
 pub use replace::{recover_replaced_dir, replace_dir_with, replace_dir_with_if};
 pub use safetensors::{
