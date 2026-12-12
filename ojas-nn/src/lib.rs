@@ -15,7 +15,7 @@ pub mod optim;
 pub mod param;
 pub mod train;
 
-pub use exec::{Eval, Executor};
+pub use exec::{AttentionOps, Eval, Executor, TensorOps, VisionOps};
 pub use layers::{
     BatchNorm2d, Conv2d, Dropout, Embedding, Flatten, Gelu, GroupNorm, LayerNorm, Linear, Relu,
     RmsNorm, Sequential, Sigmoid, Silu, Tanh,

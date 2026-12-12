@@ -2,16 +2,19 @@
 
 use std::collections::BTreeMap;
 
-use ojas_autograd::Tape;
+use ojas_autograd::{Grad, Tape};
 use ojas_core::{
-    AdamWConfig, BackendCore, BackendFloat, BackendId, BackendModule, Budget, Conv2dParams, DType,
-    MuonNs5Config, OjasError, PerHeadGateGrad, Tensor, ValueResidualGrad,
+    AdamWConfig, BackendCore, BackendFloat, BackendId, BackendModule, Budget, Conv2dParams,
+    ConvTranspose2dParams, DType, MuonNs5Config, OjasError, PerHeadGateGrad, Tensor,
+    ValueResidualGrad,
 };
 use ojas_cpu::CpuBackend;
+use ojas_io::{encode_f32_as, write_safetensors, StDtype, TensorOut};
 use ojas_nn::{
-    AdamW, BatchNorm2d, Conv2d, Dropout, Embedding, Eval, Flatten, Gelu, GroupNorm, LayerNorm,
-    Linear, LrSchedule, Module, Muon, Optimizer, ParamStore, Relu, RmsNorm, Sequential, Sgd,
-    SgdConfig, Sigmoid, Silu, Tanh, Trainer, TrainerConfig, GRAD_ABS_LIMIT,
+    AdamW, AttentionOps, BatchNorm2d, Conv2d, Dropout, Embedding, Eval, Flatten, Gelu, GroupNorm,
+    LayerNorm, Linear, LrSchedule, Module, Muon, Optimizer, ParamStore, Relu, RmsNorm, Sequential,
+    Sgd, SgdConfig, Sigmoid, Silu, Tanh, TensorOps, Trainer, TrainerConfig, VisionOps,
+    GRAD_ABS_LIMIT,
 };
 
 fn exact_cpu(bytes: u64) -> (Budget, CpuBackend) {
@@ -694,4 +697,608 @@ fn seeded_host_constructors_deterministic_and_stream_independent() {
         Tensor::randn_seeded(&[64], 1, 0, &tiny),
         Err(OjasError::CapacityExceeded { .. })
     ));
+}
+
+fn bits_of(t: &Tensor) -> Vec<u32> {
+    t.to_f32_vec()
+        .unwrap()
+        .into_iter()
+        .map(f32::to_bits)
+        .collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_attention_ops_helper<E: AttentionOps>(
+    ex: &mut E,
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    cos: &Tensor,
+    sin: &Tensor,
+    bias: &Tensor,
+    key_lens: &Tensor,
+) -> Result<[E::Value; 4], OjasError> {
+    let qv = ex.constant(q.clone())?;
+    let kv = ex.constant(k.clone())?;
+    let vv = ex.constant(v.clone())?;
+    let bv = ex.constant(bias.clone())?;
+
+    let q_rot = ex.rope(&qv, cos, sin)?;
+    let k_rot = ex.rope(&kv, cos, sin)?;
+    let sdpa_out = ex.causal_sdpa(&q_rot, &k_rot, &vv, Some(2))?;
+    let attn_out = ex.attention(&q_rot, &k_rot, &vv, Some(&bv), Some(key_lens), false, None)?;
+    let sm_out = ex.softmax(&sdpa_out)?;
+    Ok([q_rot, sdpa_out, attn_out, sm_out])
+}
+
+fn run_vision_ops_helper<E: VisionOps>(
+    ex: &mut E,
+    x: &Tensor,
+    deconv_w: &Tensor,
+    deconv_b: &Tensor,
+) -> Result<[E::Value; 4], OjasError> {
+    let xv = ex.constant(x.clone())?;
+    let wv = ex.constant(deconv_w.clone())?;
+    let bv = ex.constant(deconv_b.clone())?;
+
+    let params = ConvTranspose2dParams {
+        stride: [2, 2],
+        padding: [0, 0],
+        output_padding: [0, 0],
+    };
+    let deconv = ex.conv_transpose2d(&xv, &wv, Some(&bv), params)?;
+    let maxp = ex.max_pool2d(&deconv, [2, 2], [2, 2])?;
+    let avgp = ex.avg_pool2d(&deconv, [2, 2], [2, 2])?;
+    let interp = ex.interpolate_bilinear(&maxp, [5, 5], false)?;
+    Ok([deconv, maxp, avgp, interp])
+}
+
+fn run_tensor_ops_helper<E: TensorOps>(
+    ex: &mut E,
+    a: &Tensor,
+    b: &Tensor,
+    bias_row: &Tensor,
+    scale_row: &Tensor,
+) -> Result<[E::Value; 8], OjasError> {
+    let av = ex.constant(a.clone())?;
+    let bv = ex.constant(b.clone())?;
+    let bias_v = ex.constant(bias_row.clone())?;
+    let scale_v = ex.constant(scale_row.clone())?;
+
+    let cat = ex.concat(&[&av, &bv], 1)?;
+    let sl = ex.slice(&cat, 1, 1, 3)?;
+    let rsum = ex.reduce_sum(&sl, 2)?;
+    let rmean = ex.reduce_mean(&sl, 2)?;
+    let badd = ex.broadcast_add(&sl, &bias_v)?;
+    let bmul = ex.broadcast_mul(&badd, &scale_v)?;
+    let sc = ex.scale(&bmul, 0.25)?;
+    let perm = ex.permute(&sc, &[0, 2, 1])?;
+    Ok([cat, sl, rsum, rmean, badd, bmul, sc, perm])
+}
+
+#[test]
+fn extension_traits_all_16_ops_tape_vs_eval_bit_equal() {
+    let (budget, backend) = exact_cpu(64 * 1024 * 1024);
+
+    // 1. AttentionOps (4 ops: rope, causal_sdpa, attention, softmax)
+    {
+        // q, k, v: [B=1, H=2, T=4, D=4]
+        let q = Tensor::randn_seeded(&[1, 2, 4, 4], 101, 0, &budget).unwrap();
+        let k = Tensor::randn_seeded(&[1, 2, 4, 4], 101, 1, &budget).unwrap();
+        let v = Tensor::randn_seeded(&[1, 2, 4, 4], 101, 2, &budget).unwrap();
+        // cos, sin: [B=1, H=2, T=4, D=4] matching q/k
+        let cos = Tensor::randn_seeded(&[1, 2, 4, 4], 101, 3, &budget).unwrap();
+        let sin = Tensor::randn_seeded(&[1, 2, 4, 4], 101, 4, &budget).unwrap();
+        let bias = Tensor::randn_seeded(&[1, 2, 4, 4], 101, 5, &budget).unwrap();
+        let key_lens = Tensor::from_u32(&[3], &[1], &budget).unwrap();
+
+        let mut tape = Tape::new(backend.clone());
+        let [tq, tsdpa, tattn, tsm] =
+            run_attention_ops_helper(&mut tape, &q, &k, &v, &cos, &sin, &bias, &key_lens).unwrap();
+        let mut eval = Eval::new(backend.clone());
+        let [eq, esdpa, eattn, esm] =
+            run_attention_ops_helper(&mut eval, &q, &k, &v, &cos, &sin, &bias, &key_lens).unwrap();
+
+        for (name, tv, et) in [
+            ("rope", tq, eq),
+            ("causal_sdpa", tsdpa, esdpa),
+            ("attention", tattn, eattn),
+            ("softmax", tsm, esm),
+        ] {
+            assert_eq!(
+                bits_of(tape.value(tv).unwrap()),
+                bits_of(&et),
+                "{name} Tape vs Eval mismatch"
+            );
+        }
+
+        // Verify backward flows through AttentionOps on Tape.
+        let mut tape = Tape::new(backend.clone());
+        let q_leaf = tape.leaf(q.clone()).unwrap();
+        let k_leaf = tape.leaf(k.clone()).unwrap();
+        let v_leaf = tape.leaf(v.clone()).unwrap();
+        let qr = AttentionOps::rope(&mut tape, &q_leaf, &cos, &sin).unwrap();
+        let out = AttentionOps::causal_sdpa(&mut tape, &qr, &k_leaf, &v_leaf, None).unwrap();
+        let sm = AttentionOps::softmax(&mut tape, &out).unwrap();
+        let target = tape
+            .frozen_leaf(Tensor::zeros(&[1, 2, 4, 4], DType::F32, &budget).unwrap())
+            .unwrap();
+        let loss = tape.mse_loss(sm, target).unwrap();
+        tape.backward(loss).unwrap();
+        assert!(matches!(tape.grad(q_leaf).unwrap(), Grad::Present(_)));
+    }
+
+    // 2. VisionOps (4 ops: conv_transpose2d, max_pool2d, avg_pool2d, interpolate_bilinear)
+    {
+        let x = Tensor::randn_seeded(&[1, 2, 3, 3], 202, 0, &budget).unwrap();
+        let w = Tensor::randn_seeded(&[2, 3, 2, 2], 202, 1, &budget).unwrap();
+        let b = Tensor::randn_seeded(&[3], 202, 2, &budget).unwrap();
+
+        let mut tape = Tape::new(backend.clone());
+        let [tdeconv, tmax, tavg, tinterp] = run_vision_ops_helper(&mut tape, &x, &w, &b).unwrap();
+        let mut eval = Eval::new(backend.clone());
+        let [edeconv, emax, eavg, einterp] = run_vision_ops_helper(&mut eval, &x, &w, &b).unwrap();
+
+        for (name, tv, et) in [
+            ("conv_transpose2d", tdeconv, edeconv),
+            ("max_pool2d", tmax, emax),
+            ("avg_pool2d", tavg, eavg),
+            ("interpolate_bilinear", tinterp, einterp),
+        ] {
+            assert_eq!(
+                bits_of(tape.value(tv).unwrap()),
+                bits_of(&et),
+                "{name} Tape vs Eval mismatch"
+            );
+        }
+
+        // Verify backward flows through VisionOps on Tape.
+        let mut tape = Tape::new(backend.clone());
+        let x_leaf = tape.leaf(x.clone()).unwrap();
+        let w_leaf = tape.leaf(w.clone()).unwrap();
+        let params = ConvTranspose2dParams {
+            stride: [2, 2],
+            padding: [0, 0],
+            output_padding: [0, 0],
+        };
+        let d = VisionOps::conv_transpose2d(&mut tape, &x_leaf, &w_leaf, None, params).unwrap();
+        let p = VisionOps::avg_pool2d(&mut tape, &d, [2, 2], [2, 2]).unwrap();
+        let u = VisionOps::interpolate_bilinear(&mut tape, &p, [4, 4], true).unwrap();
+        let target = tape
+            .frozen_leaf(Tensor::zeros(&[1, 3, 4, 4], DType::F32, &budget).unwrap())
+            .unwrap();
+        let loss = tape.mse_loss(u, target).unwrap();
+        tape.backward(loss).unwrap();
+        assert!(matches!(tape.grad(w_leaf).unwrap(), Grad::Present(_)));
+    }
+
+    // 3. TensorOps (8 ops: concat, slice, reduce_sum, reduce_mean, broadcast_add, broadcast_mul, scale, permute)
+    {
+        let a = Tensor::randn_seeded(&[2, 2, 4], 303, 0, &budget).unwrap();
+        let b = Tensor::randn_seeded(&[2, 3, 4], 303, 1, &budget).unwrap();
+        let bias_row = Tensor::randn_seeded(&[1, 1, 4], 303, 2, &budget).unwrap();
+        let scale_row = Tensor::randn_seeded(&[1, 3, 1], 303, 3, &budget).unwrap();
+
+        let mut tape = Tape::new(backend.clone());
+        let [tcat, tsl, trsum, trmean, tbadd, tbmul, tsc, tperm] =
+            run_tensor_ops_helper(&mut tape, &a, &b, &bias_row, &scale_row).unwrap();
+        let mut eval = Eval::new(backend.clone());
+        let [ecat, esl, ersum, ermean, ebadd, ebmul, esc, eperm] =
+            run_tensor_ops_helper(&mut eval, &a, &b, &bias_row, &scale_row).unwrap();
+
+        for (name, tv, et) in [
+            ("concat", tcat, ecat),
+            ("slice", tsl, esl),
+            ("reduce_sum", trsum, ersum),
+            ("reduce_mean", trmean, ermean),
+            ("broadcast_add", tbadd, ebadd),
+            ("broadcast_mul", tbmul, ebmul),
+            ("scale", tsc, esc),
+            ("permute", tperm, eperm),
+        ] {
+            assert_eq!(
+                bits_of(tape.value(tv).unwrap()),
+                bits_of(&et),
+                "{name} Tape vs Eval mismatch"
+            );
+        }
+
+        // Verify backward flows through TensorOps on Tape.
+        let mut tape = Tape::new(backend.clone());
+        let a_leaf = tape.leaf(a.clone()).unwrap();
+        let b_leaf = tape.leaf(b.clone()).unwrap();
+        let cat = TensorOps::concat(&mut tape, &[&a_leaf, &b_leaf], 1).unwrap();
+        let sl = TensorOps::slice(&mut tape, &cat, 1, 0, 3).unwrap();
+        let sc = TensorOps::scale(&mut tape, &sl, 0.5).unwrap();
+        let pm = TensorOps::permute(&mut tape, &sc, &[0, 2, 1]).unwrap();
+        let rm = TensorOps::reduce_mean(&mut tape, &pm, 2).unwrap();
+        let target = tape
+            .frozen_leaf(Tensor::zeros(&[2, 4], DType::F32, &budget).unwrap())
+            .unwrap();
+        let loss = tape.mse_loss(rm, target).unwrap();
+        tape.backward(loss).unwrap();
+        assert!(matches!(tape.grad(a_leaf).unwrap(), Grad::Present(_)));
+        assert!(matches!(tape.grad(b_leaf).unwrap(), Grad::Present(_)));
+    }
+}
+
+fn verify_trainer_checkpoint_dir_roundtrip<O, F>(label: &str, make_opt: F)
+where
+    O: Optimizer<CpuBackend>,
+    F: Fn(&CpuBackend, Vec<ojas_nn::Parameter>, &Budget) -> O,
+{
+    let (budget, backend) = exact_cpu(64 * 1024 * 1024);
+    let mut store_a = ParamStore::new();
+    let model_a = Linear::new("fc", 4, 4, false, 7, &budget, &mut store_a).unwrap();
+    let opt_a = make_opt(&backend, store_a.trainable(), &budget);
+    let cfg = TrainerConfig::new(1e-2);
+    let mut trainer_a = Trainer::new(backend.clone(), opt_a, cfg).unwrap();
+
+    let batch1 = (
+        Tensor::randn_seeded(&[2, 4], 41, 0, &budget).unwrap(),
+        Tensor::randn_seeded(&[2, 4], 41, 1, &budget).unwrap(),
+    );
+    let batch2 = (
+        Tensor::randn_seeded(&[2, 4], 42, 0, &budget).unwrap(),
+        Tensor::randn_seeded(&[2, 4], 42, 1, &budget).unwrap(),
+    );
+    let batch3 = (
+        Tensor::randn_seeded(&[2, 4], 43, 0, &budget).unwrap(),
+        Tensor::randn_seeded(&[2, 4], 43, 1, &budget).unwrap(),
+    );
+
+    for batch in [&batch1, &batch2] {
+        trainer_a
+            .step(&[batch], |tape, (x, y)| {
+                let xv = tape.frozen_leaf(x.clone())?;
+                let yv = tape.frozen_leaf(y.clone())?;
+                let pred = model_a.forward(tape, xv)?;
+                tape.mse_loss(pred, yv)
+            })
+            .unwrap();
+    }
+    assert_eq!(trainer_a.optimizer().step_count(), 2);
+    let step2_bits = bits_of(&model_a.weight.tensor());
+
+    let dir =
+        std::env::temp_dir().join(format!("ojas_nn_ckpt_dir_{}_{}", label, std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    trainer_a.save_checkpoint_dir(&store_a, &dir).unwrap();
+    assert!(dir.join("model.safetensors").exists());
+    assert!(dir.join("optim.safetensors").exists());
+
+    // Continue trainer_a for step 3 as ground truth.
+    let rep_a3 = trainer_a
+        .step(&[&batch3], |tape, (x, y)| {
+            let xv = tape.frozen_leaf(x.clone())?;
+            let yv = tape.frozen_leaf(y.clone())?;
+            let pred = model_a.forward(tape, xv)?;
+            tape.mse_loss(pred, yv)
+        })
+        .unwrap();
+    let step3_bits_a = bits_of(&model_a.weight.tensor());
+
+    // Restore into a fresh model + optimizer initialized with a different seed.
+    let mut store_b = ParamStore::new();
+    let model_b = Linear::new("fc", 4, 4, false, 999, &budget, &mut store_b).unwrap();
+    let opt_b = make_opt(&backend, store_b.trainable(), &budget);
+    let mut trainer_b = Trainer::new(backend.clone(), opt_b, cfg).unwrap();
+
+    let restored_step = trainer_b
+        .load_checkpoint_dir(&store_b, &dir, &budget)
+        .unwrap();
+    assert_eq!(restored_step, 2, "{label}: restored step mismatch");
+    assert_eq!(trainer_b.optimizer().step_count(), 2);
+    assert_eq!(
+        bits_of(&model_b.weight.tensor()),
+        step2_bits,
+        "{label}: restored weights mismatch"
+    );
+
+    // Step 3 on resumed trainer must match uninterrupted trainer bit-for-bit
+    // (proving optimizer moments/velocities were restored accurately).
+    let rep_b3 = trainer_b
+        .step(&[&batch3], |tape, (x, y)| {
+            let xv = tape.frozen_leaf(x.clone())?;
+            let yv = tape.frozen_leaf(y.clone())?;
+            let pred = model_b.forward(tape, xv)?;
+            tape.mse_loss(pred, yv)
+        })
+        .unwrap();
+    assert_eq!(rep_a3.step, rep_b3.step);
+    assert_eq!(rep_a3.loss.to_bits(), rep_b3.loss.to_bits());
+    assert_eq!(
+        bits_of(&model_b.weight.tensor()),
+        step3_bits_a,
+        "{label}: post-resume step 3 weights diverged from uninterrupted run"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn trainer_checkpoint_dir_roundtrip_for_adamw_sgd_and_muon() {
+    verify_trainer_checkpoint_dir_roundtrip("adamw", |be, params, budget| {
+        AdamW::new(be, params, AdamWConfig::nanolab(1e-2, 1e-2), budget).unwrap()
+    });
+    verify_trainer_checkpoint_dir_roundtrip("sgd_momentum", |be, params, budget| {
+        Sgd::new(
+            be,
+            params,
+            SgdConfig {
+                lr: 1e-2,
+                momentum: 0.9,
+                weight_decay: 1e-3,
+                nesterov: true,
+            },
+            budget,
+        )
+        .unwrap()
+    });
+    verify_trainer_checkpoint_dir_roundtrip("sgd_plain", |be, params, budget| {
+        Sgd::new(be, params, SgdConfig::new(1e-2), budget).unwrap()
+    });
+    verify_trainer_checkpoint_dir_roundtrip("muon", |be, params, budget| {
+        let mut cfg = MuonNs5Config::nanolab_default();
+        cfg.lr = 1e-2;
+        Muon::new(be, params, cfg, budget).unwrap()
+    });
+}
+
+#[test]
+fn trainer_load_checkpoint_dir_step_mismatch_leaves_state_untouched() {
+    let (budget, backend) = exact_cpu(32 * 1024 * 1024);
+    let mut store_src = ParamStore::new();
+    let model_src = Linear::new("fc", 4, 4, true, 11, &budget, &mut store_src).unwrap();
+    let opt_src = AdamW::new(
+        &backend,
+        store_src.trainable(),
+        AdamWConfig::nanolab(1e-2, 0.0),
+        &budget,
+    )
+    .unwrap();
+    let mut trainer_src = Trainer::new(backend.clone(), opt_src, TrainerConfig::new(1e-2)).unwrap();
+
+    let batch = (
+        Tensor::randn_seeded(&[2, 4], 55, 0, &budget).unwrap(),
+        Tensor::randn_seeded(&[2, 4], 55, 1, &budget).unwrap(),
+    );
+
+    let dir = std::env::temp_dir().join(format!("ojas_nn_step_mismatch_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // Step 1: save optim.safetensors at step 1.
+    trainer_src
+        .step(&[&batch], |tape, (x, y)| {
+            let xv = tape.frozen_leaf(x.clone())?;
+            let yv = tape.frozen_leaf(y.clone())?;
+            let pred = model_src.forward(tape, xv)?;
+            tape.mse_loss(pred, yv)
+        })
+        .unwrap();
+    trainer_src
+        .optimizer()
+        .save_state(&backend, &dir.join("optim.safetensors"))
+        .unwrap();
+
+    // Step 2: save model.safetensors at step 2 -> mismatch (model=2, optim=1).
+    trainer_src
+        .step(&[&batch], |tape, (x, y)| {
+            let xv = tape.frozen_leaf(x.clone())?;
+            let yv = tape.frozen_leaf(y.clone())?;
+            let pred = model_src.forward(tape, xv)?;
+            tape.mse_loss(pred, yv)
+        })
+        .unwrap();
+    trainer_src
+        .save_checkpoint(&store_src, &dir.join("model.safetensors"))
+        .unwrap();
+
+    // Target trainer at step 0 with distinct weights.
+    let mut store_dst = ParamStore::new();
+    let _model_dst = Linear::new("fc", 4, 4, true, 777, &budget, &mut store_dst).unwrap();
+    let snapshot: Vec<Vec<u32>> = store_dst
+        .all()
+        .iter()
+        .map(|p| bits_of(&p.tensor()))
+        .collect();
+    let opt_dst = AdamW::new(
+        &backend,
+        store_dst.trainable(),
+        AdamWConfig::nanolab(1e-2, 0.0),
+        &budget,
+    )
+    .unwrap();
+    let mut trainer_dst = Trainer::new(backend.clone(), opt_dst, TrainerConfig::new(1e-2)).unwrap();
+
+    let err = trainer_dst
+        .load_checkpoint_dir(&store_dst, &dir, &budget)
+        .unwrap_err();
+    assert!(
+        matches!(err, OjasError::OutOfRange { .. }),
+        "expected OutOfRange on step mismatch, got {err:?}"
+    );
+    assert_eq!(trainer_dst.optimizer().step_count(), 0);
+    for (p, expected) in store_dst.all().iter().zip(&snapshot) {
+        assert_eq!(&bits_of(&p.tensor()), expected);
+    }
+
+    // Also verify mismatched optimizer type at matching step leaves store untouched.
+    let sgd_same_step = Sgd::new(
+        &backend,
+        store_src.trainable(),
+        SgdConfig::new(1e-2),
+        &budget,
+    )
+    .unwrap();
+    // Save model at step 0 and sgd optim at step 0, then try loading into AdamW trainer.
+    let dir2 = std::env::temp_dir().join(format!("ojas_nn_opt_mismatch_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir2);
+    std::fs::create_dir_all(&dir2).unwrap();
+    let mut meta = BTreeMap::new();
+    meta.insert("format".to_string(), "ojas-nn".to_string());
+    meta.insert("step".to_string(), "0".to_string());
+    store_src
+        .save_safetensors(&backend, &dir2.join("model.safetensors"), &meta)
+        .unwrap();
+    sgd_same_step
+        .save_state(&backend, &dir2.join("optim.safetensors"))
+        .unwrap();
+
+    let err2 = trainer_dst
+        .load_checkpoint_dir(&store_dst, &dir2, &budget)
+        .unwrap_err();
+    assert!(
+        matches!(err2, OjasError::OutOfRange { .. }),
+        "expected OutOfRange on optimizer mismatch, got {err2:?}"
+    );
+    for (p, expected) in store_dst.all().iter().zip(&snapshot) {
+        assert_eq!(&bits_of(&p.tensor()), expected);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&dir2);
+}
+
+#[test]
+fn param_store_loads_bf16_f16_and_partial_keys() {
+    let (budget, backend) = exact_cpu(32 * 1024 * 1024);
+    let dir = std::env::temp_dir().join(format!("ojas_nn_widened_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let w_vals = vec![0.5f32, -1.25, 2.0, 0.25, -0.5, 1.5];
+    let b_vals = vec![0.125f32, -0.75];
+
+    // 1. Strict load of BF16 and F16 files.
+    for (tag, dtype) in [("bf16", StDtype::BF16), ("f16", StDtype::F16)] {
+        let path = dir.join(format!("weights_{tag}.safetensors"));
+        let w_bytes = encode_f32_as(dtype, &w_vals).unwrap();
+        let b_bytes = encode_f32_as(dtype, &b_vals).unwrap();
+        let entries = [
+            TensorOut {
+                name: "backbone.weight",
+                dtype,
+                shape: &[2, 3],
+                data: &w_bytes,
+            },
+            TensorOut {
+                name: "backbone.bias",
+                dtype,
+                shape: &[2],
+                data: &b_bytes,
+            },
+        ];
+        write_safetensors(&path, &entries, &[]).unwrap();
+
+        let mut store = ParamStore::new();
+        let layer = Linear::new("backbone", 3, 2, true, 1, &budget, &mut store).unwrap();
+        store.load_safetensors(&backend, &path, &budget).unwrap();
+        assert_eq!(layer.weight.tensor().to_f32_vec().unwrap(), w_vals);
+        assert_eq!(
+            layer.bias.as_ref().unwrap().tensor().to_f32_vec().unwrap(),
+            b_vals
+        );
+    }
+
+    // 2. Non-strict partial load from BF16 backbone checkpoint (head keys missing).
+    let bf16_path = dir.join("weights_bf16.safetensors");
+    let mut store = ParamStore::new();
+    let backbone = Linear::new("backbone", 3, 2, true, 10, &budget, &mut store).unwrap();
+    let head = Linear::new("head", 2, 4, true, 20, &budget, &mut store).unwrap();
+    let head_w_before = bits_of(&head.weight.tensor());
+    let head_b_before = bits_of(&head.bias.as_ref().unwrap().tensor());
+
+    let skipped = store
+        .load_safetensors_partial(&backend, &bf16_path, &budget)
+        .unwrap();
+    assert_eq!(
+        skipped,
+        vec!["head.weight".to_string(), "head.bias".to_string()]
+    );
+    assert_eq!(backbone.weight.tensor().to_f32_vec().unwrap(), w_vals);
+    assert_eq!(
+        backbone
+            .bias
+            .as_ref()
+            .unwrap()
+            .tensor()
+            .to_f32_vec()
+            .unwrap(),
+        b_vals
+    );
+    assert_eq!(bits_of(&head.weight.tensor()), head_w_before);
+    assert_eq!(
+        bits_of(&head.bias.as_ref().unwrap().tensor()),
+        head_b_before
+    );
+
+    // 3. Partial load refuses non-finite values without mutating earlier valid keys.
+    let nan_path = dir.join("nan.safetensors");
+    let valid_w_bytes = encode_f32_as(StDtype::F32, &[9.0; 6]).unwrap();
+    let nan_b_bytes = encode_f32_as(StDtype::F32, &[0.0, f32::NAN]).unwrap();
+    write_safetensors(
+        &nan_path,
+        &[
+            TensorOut {
+                name: "backbone.weight",
+                dtype: StDtype::F32,
+                shape: &[2, 3],
+                data: &valid_w_bytes,
+            },
+            TensorOut {
+                name: "backbone.bias",
+                dtype: StDtype::F32,
+                shape: &[2],
+                data: &nan_b_bytes,
+            },
+        ],
+        &[],
+    )
+    .unwrap();
+    let err = store
+        .load_safetensors_partial(&backend, &nan_path, &budget)
+        .unwrap_err();
+    assert!(matches!(err, OjasError::NonFinite { .. }));
+    // backbone.weight must remain untouched (still w_vals, NOT 9.0).
+    assert_eq!(backbone.weight.tensor().to_f32_vec().unwrap(), w_vals);
+
+    // 4. Partial load refuses shape mismatch without mutating earlier valid keys.
+    let bad_shape_path = dir.join("bad_shape.safetensors");
+    let bad_b_bytes = encode_f32_as(StDtype::F32, &[1.0, 2.0, 3.0]).unwrap();
+    write_safetensors(
+        &bad_shape_path,
+        &[
+            TensorOut {
+                name: "backbone.weight",
+                dtype: StDtype::F32,
+                shape: &[2, 3],
+                data: &valid_w_bytes,
+            },
+            TensorOut {
+                name: "backbone.bias",
+                dtype: StDtype::F32,
+                shape: &[3],
+                data: &bad_b_bytes,
+            },
+        ],
+        &[],
+    )
+    .unwrap();
+    let err = store
+        .load_safetensors_partial(&backend, &bad_shape_path, &budget)
+        .unwrap_err();
+    assert!(matches!(err, OjasError::Shape { .. }));
+    assert_eq!(backbone.weight.tensor().to_f32_vec().unwrap(), w_vals);
+
+    // 5. Budget overflow refuses cleanly without mutating parameters.
+    let tiny = Budget::new(8);
+    let err = store
+        .load_safetensors_partial(&backend, &bf16_path, &tiny)
+        .unwrap_err();
+    assert!(matches!(err, OjasError::CapacityExceeded { .. }));
+    assert_eq!(backbone.weight.tensor().to_f32_vec().unwrap(), w_vals);
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

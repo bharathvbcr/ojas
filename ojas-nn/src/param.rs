@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 
 use ojas_autograd::Var;
 use ojas_core::{Backend, Budget, DType, OjasError, Tensor};
-use ojas_io::{encode_f32_as, write_safetensors, SafeTensors, StDtype, TensorOut, TensorSource};
+use ojas_io::{encode_f32_as, write_safetensors, SafeTensors, StDtype, TensorOut};
 
 #[derive(Debug)]
 struct ParamInner {
@@ -275,7 +275,8 @@ impl ParamStore {
         })
     }
 
-    /// Load all registered parameters and buffers from a safetensors file,
+    /// Load all registered parameters and buffers from a safetensors file
+    /// (supporting `F32`, `BF16`, and `F16` tensors widened to `F32`),
     /// validating shapes and finiteness before mutating any parameter.
     pub fn load_safetensors<B: Backend>(
         &self,
@@ -283,44 +284,118 @@ impl ParamStore {
         path: &Path,
         budget: &Budget,
     ) -> Result<(), OjasError> {
+        let staged = self.stage_safetensors_inner(
+            backend,
+            path,
+            budget,
+            true,
+            "ParamStore::load_safetensors",
+        )?;
+        self.apply_staged(staged.tensors);
+        Ok(())
+    }
+
+    /// Load registered parameters and buffers present in a safetensors file
+    /// (supporting `F32`, `BF16`, and `F16` tensors widened to `F32`),
+    /// skipping missing keys and returning the list of skipped parameter names.
+    ///
+    /// Shapes, finiteness, and `budget` limits are validated for all present
+    /// keys before mutating any parameter.
+    pub fn load_safetensors_partial<B: Backend>(
+        &self,
+        backend: &B,
+        path: &Path,
+        budget: &Budget,
+    ) -> Result<Vec<String>, OjasError> {
+        let staged = self.stage_safetensors_inner(
+            backend,
+            path,
+            budget,
+            false,
+            "ParamStore::load_safetensors_partial",
+        )?;
+        self.apply_staged(staged.tensors);
+        Ok(staged.skipped)
+    }
+
+    pub(crate) fn stage_safetensors<B: Backend>(
+        &self,
+        backend: &B,
+        path: &Path,
+        budget: &Budget,
+    ) -> Result<Vec<(usize, Tensor)>, OjasError> {
+        let staged = self.stage_safetensors_inner(
+            backend,
+            path,
+            budget,
+            true,
+            "ParamStore::load_safetensors",
+        )?;
+        Ok(staged.tensors)
+    }
+
+    pub(crate) fn apply_staged(&self, loaded: Vec<(usize, Tensor)>) {
+        for (i, tensor) in loaded {
+            self.params[i].set_tensor(tensor);
+        }
+    }
+
+    fn stage_safetensors_inner<B: Backend>(
+        &self,
+        backend: &B,
+        path: &Path,
+        budget: &Budget,
+        strict: bool,
+        op: &'static str,
+    ) -> Result<StagedLoad, OjasError> {
         let st = SafeTensors::open(path).map_err(|e| OjasError::Backend {
             id: backend.id(),
-            detail: format!("load_safetensors {}: {e}", path.display()),
+            detail: format!("{op} {}: {e}", path.display()),
         })?;
-        let mut loaded: Vec<(usize, Tensor)> = Vec::with_capacity(self.params.len());
+        let mut tensors: Vec<(usize, Tensor)> = Vec::with_capacity(self.params.len());
+        let mut skipped: Vec<String> = Vec::new();
         for (i, p) in self.params.iter().enumerate() {
             let name = p.name();
             let expected_shape = p.shape();
             let expected_u64: Vec<u64> = expected_shape.iter().map(|&d| d as u64).collect();
-            let info = st.tensor_info(&name).map_err(|e| OjasError::Shape {
-                op: "ParamStore::load_safetensors",
-                detail: format!("missing tensor '{name}' in {}: {e}", path.display()),
-            })?;
+            let info = match st.info(&name) {
+                Ok(info) => info,
+                Err(_) if !strict => {
+                    skipped.push(name);
+                    continue;
+                }
+                Err(e) => {
+                    return Err(OjasError::Shape {
+                        op,
+                        detail: format!("missing tensor '{name}' in {}: {e}", path.display()),
+                    });
+                }
+            };
             if info.shape != expected_u64 {
                 return Err(OjasError::Shape {
-                    op: "ParamStore::load_safetensors",
+                    op,
                     detail: format!(
                         "tensor '{name}': expected shape {expected_shape:?}, got {:?}",
                         info.shape
                     ),
                 });
             }
-            let (_shape, values) = st.read_f32(&name).map_err(|e| OjasError::Backend {
+            let (_shape, values) = st.read_f32_widened(&name).map_err(|e| OjasError::Backend {
                 id: backend.id(),
-                detail: format!("load_safetensors '{name}': {e}"),
+                detail: format!("{op} '{name}': {e}"),
             })?;
             if !values.iter().all(|v| v.is_finite()) {
-                return Err(OjasError::NonFinite {
-                    op: "ParamStore::load_safetensors",
-                });
+                return Err(OjasError::NonFinite { op });
             }
             let host = Tensor::from_f32(&values, &expected_shape, budget)?;
             let placed = backend.upload(&host)?;
-            loaded.push((i, placed));
+            tensors.push((i, placed));
         }
-        for (i, tensor) in loaded {
-            self.params[i].set_tensor(tensor);
-        }
-        Ok(())
+        Ok(StagedLoad { tensors, skipped })
     }
+}
+
+struct StagedLoad {
+    tensors: Vec<(usize, Tensor)>,
+    skipped: Vec<String>,
 }
