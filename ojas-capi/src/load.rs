@@ -42,6 +42,15 @@ pub const DEVICE_CPU_AUTO: u32 = 4;
 /// read or a device opened, for load, new and resume alike. CUDA is a separate
 /// extension outside this repository, and this crate does not link it.
 pub const DEVICE_CUDA: u32 = 5;
+/// AMD ROCm/HIP: enabled when `ojas-capi` is compiled with the `hip` feature;
+/// otherwise refused fail-closed with [`ojas_device::DeviceError::NotCompiled`].
+pub const DEVICE_HIP: u32 = 6;
+/// Google TPU (libtpu/PJRT): enabled when `ojas-capi` is compiled with the
+/// `tpu` feature; otherwise refused fail-closed with [`ojas_device::DeviceError::NotCompiled`].
+pub const DEVICE_TPU: u32 = 7;
+/// AWS Trainium (NRT/NKI): enabled when `ojas-capi` is compiled with the
+/// `trainium` feature; otherwise refused fail-closed with [`ojas_device::DeviceError::NotCompiled`].
+pub const DEVICE_TRAINIUM: u32 = 8;
 
 /// The error for [`DEVICE_CUDA`].
 pub const CUDA_REFUSED: &str = "load: device 5 (CUDA) is refused: this build has no CUDA \
@@ -288,6 +297,51 @@ pub(crate) fn placement(f: &Fields<'_>) -> Result<Placement, String> {
                 DeviceKind::External(DEVICE_CUDA)
             } else {
                 return Err(CUDA_REFUSED.to_string());
+            }
+        }
+        DEVICE_HIP => {
+            #[cfg(feature = "hip")]
+            {
+                DeviceKind::Hip
+            }
+            #[cfg(not(feature = "hip"))]
+            {
+                return Err(crate::device_error(
+                    "load",
+                    &ojas_device::DeviceError::NotCompiled {
+                        kind: ojas_device::Device::Hip,
+                    },
+                ));
+            }
+        }
+        DEVICE_TPU => {
+            #[cfg(feature = "tpu")]
+            {
+                DeviceKind::Tpu
+            }
+            #[cfg(not(feature = "tpu"))]
+            {
+                return Err(crate::device_error(
+                    "load",
+                    &ojas_device::DeviceError::NotCompiled {
+                        kind: ojas_device::Device::Tpu,
+                    },
+                ));
+            }
+        }
+        DEVICE_TRAINIUM => {
+            #[cfg(feature = "trainium")]
+            {
+                DeviceKind::Trainium
+            }
+            #[cfg(not(feature = "trainium"))]
+            {
+                return Err(crate::device_error(
+                    "load",
+                    &ojas_device::DeviceError::NotCompiled {
+                        kind: ojas_device::Device::Trainium,
+                    },
+                ));
             }
         }
         DEVICE_CPU_AUTO => {

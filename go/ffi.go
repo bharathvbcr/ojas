@@ -71,6 +71,9 @@ const (
 	deviceWgpu        uint32 = 3
 	deviceCPUAuto     uint32 = 4
 	deviceCUDA        uint32 = 5
+	deviceHIP         uint32 = 6
+	deviceTPU         uint32 = 7
+	deviceTrainium    uint32 = 8
 
 	inlineLimit = 4096
 

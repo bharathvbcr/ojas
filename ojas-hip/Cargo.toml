@@ -5,16 +5,18 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 publish.workspace = true
-description = "AMD HIP device. The hip feature is off unless requested."
+description = "Native AMD ROCm/HIP backend (HIP runtime, HIPRTC kernels, and rocBLAS). The hip feature is off by default."
 
 [features]
 default = []
-# Links hip-runtime-sys. Off by default so a host without ROCm still tests.
-hip = ["dep:hip-runtime-sys"]
+# Dynamically loads libamdhip64.so, libhiprtc.so, and librocblas.so at runtime.
+# Off by default so hosts without ROCm still build and test with forbid(unsafe_code).
+hip = ["dep:libc"]
 
 [dependencies]
+ojas-core = { path = "../ojas-core" }
 ojas-device = { path = "../ojas-device" }
-# crates.io hip-runtime-sys 0.1.2, published 2026-09-01.
-# docs.rs documents hipInit, hipGetDeviceCount, hipMalloc, hipMemcpy, hipFree.
-# hip-sys 0.1.2 is a re-export of this crate and is not linked separately.
-hip-runtime-sys = { version = "=0.1.2", optional = true }
+libc = { version = "0.2", optional = true }
+
+[dev-dependencies]
+ojas-cpu = { path = "../ojas-cpu" }

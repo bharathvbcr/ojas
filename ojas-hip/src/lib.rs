@@ -1,21 +1,32 @@
-//! AMD ROCm through `hip-runtime-sys`.
+//! Native AMD ROCm/HIP backend (`HipBackend`, `HipBuffer`, `HipMemory`,
+//! and the [`HipDevice`] copy probe).
 //!
-//! With the `hip` feature off, [`HipDevice::open`] returns
-//! [`DeviceError::NotCompiled`]. It does not copy the buffer on the CPU.
-//! With the feature on, open calls the HIP runtime functions documented for
-//! `hip-runtime-sys` 0.1.2: `hipInit`, `hipGetDeviceCount`, `hipMalloc`,
-//! `hipMemcpyAsync`, and `hipFree`. A missing device is [`DeviceError::NoDevice`];
-//! out of memory is [`DeviceError::Capacity`]; any other failure of a present
-//! device (a copy, a stream, an event) is [`DeviceError::Launch`].
-//! The feature stays off by default: that crate's build script panics when
-//! the HIP headers are missing.
-//!
-//! This crate is a copy probe today. A full HIP `Backend` is planned in
-//! `tasks/gp-hip-backend.md`.
+//! With the `hip` feature off, [`HipDevice::open`] and [`HipBackend::open`]
+//! return [`DeviceError::NotCompiled`] without falling back to the CPU.
+//! With the feature on, the crate dynamically loads `libamdhip64.so`,
+//! `libhiprtc.so`, and `librocblas.so` at runtime. A missing runtime or device
+//! is [`DeviceError::NoDevice`]; out of memory is [`DeviceError::Capacity`];
+//! any other failure of a present device is [`DeviceError::Launch`].
+//! The `hip` feature stays off by default.
 
 #![cfg_attr(not(feature = "hip"), forbid(unsafe_code))]
 
+mod backend;
+mod buffer;
+mod error;
+mod kernels;
+mod memory;
+#[cfg(feature = "hip")]
+mod runtime;
+
+pub use backend::{HipBackend, HIP_SUPPORTED_OPS};
+pub use buffer::HipBuffer;
+pub use memory::HipMemory;
+
 use ojas_device::{require_kind, Device, DeviceError};
+
+#[cfg_attr(not(feature = "hip"), allow(dead_code))]
+use crate::error::{hip_status, HIP_ERROR_NOT_READY};
 
 /// Proof that HIP opened. The allocation from the startup copy is freed
 /// before this value is returned.
@@ -95,35 +106,9 @@ impl HipDevice {
     }
 }
 
-/// Status codes from hip-runtime-sys 0.1.2 `hipError_t`. Only a runtime or
-/// device that is not there is [`DeviceError::NoDevice`]: `hipErrorNotInitialized`
-/// (3), `hipErrorDeinitialized` (4), `hipErrorInsufficientDriver` (35),
-/// `hipErrorNoDevice` (100) and `hipErrorInvalidDevice` (101).
-/// `hipErrorOutOfMemory` (2) is [`DeviceError::Capacity`]. Every other code,
-/// a failed copy, stream or event included, came from a device that answered
-/// and is [`DeviceError::Launch`]. Pre-fix, all of those were `NoDevice`.
-#[cfg_attr(not(feature = "hip"), allow(dead_code))]
-fn hip_status(op: &str, code: i32) -> Result<(), DeviceError> {
-    match code {
-        0 => Ok(()),
-        2 => Err(DeviceError::Capacity {
-            kind: Device::Hip,
-            detail: format!("{op} ran out of memory"),
-        }),
-        3 | 4 | 35 | 100 | 101 => Err(DeviceError::NoDevice {
-            kind: Device::Hip,
-            detail: format!("{op} returned status {code}"),
-        }),
-        _ => Err(DeviceError::Launch {
-            kind: Device::Hip,
-            detail: format!("{op} returned status {code}"),
-        }),
-    }
-}
-
 /// `ordinal` must name one of the `count` devices `hipGetDeviceCount` reported.
 #[cfg_attr(not(feature = "hip"), allow(dead_code))]
-fn check_ordinal(ordinal: i32, count: i32) -> Result<(), DeviceError> {
+pub(crate) fn check_ordinal(ordinal: i32, count: i32) -> Result<(), DeviceError> {
     if (0..count).contains(&ordinal) {
         Ok(())
     } else {
@@ -148,7 +133,7 @@ fn hip_free_covers(free: usize, need: usize) -> Result<(), DeviceError> {
 /// copy still running at `timeout` is [`DeviceError::Launch`], naming that
 /// bound.
 #[cfg_attr(not(feature = "hip"), allow(dead_code))]
-fn copy_wait(
+pub(crate) fn copy_wait(
     timeout: std::time::Duration,
     ready: impl FnMut() -> Result<bool, DeviceError>,
 ) -> Result<(), DeviceError> {
@@ -166,7 +151,7 @@ fn copy_wait(
 /// A HIP query's status as readiness: `hipErrorNotReady` (600) is still
 /// running, success is done, anything else is [`hip_status`]'s error.
 #[cfg_attr(not(feature = "hip"), allow(dead_code))]
-fn not_ready(op: &str, status: i32) -> Result<bool, DeviceError> {
+pub(crate) fn not_ready(op: &str, status: i32) -> Result<bool, DeviceError> {
     if status == HIP_ERROR_NOT_READY {
         Ok(false)
     } else {
@@ -174,73 +159,15 @@ fn not_ready(op: &str, status: i32) -> Result<bool, DeviceError> {
     }
 }
 
-/// `hipErrorNotReady` in hip-runtime-sys 0.1.2's `hipError_t`, as a literal
-/// so the host build can test [`not_ready`]; the `hip` build checks it
-/// against the binding.
-#[cfg_attr(not(feature = "hip"), allow(dead_code))]
-const HIP_ERROR_NOT_READY: i32 = 600;
-#[cfg(feature = "hip")]
-const _: () = assert!(HIP_ERROR_NOT_READY == hip_runtime_sys::hipError_t::hipErrorNotReady as i32);
-
-/// The HIP runtime calls this crate makes, declared to return the raw status.
-///
-/// hip-runtime-sys 0.1.2 declares each of these to return `hipError_t`, a
-/// `#[repr(u32)]` Rust enum. A status the runtime returns that the enum does
-/// not list (a newer ROCm, or a negative value) would be an invalid enum
-/// value: undefined behaviour before any check could run. Declared here with
-/// a `c_int` return, the same ABI, every status is a plain integer that
-/// [`hip_status`] classifies. Argument types come from the binding, and the
-/// binding's build script supplies the library search path.
-#[cfg(feature = "hip")]
-mod ffi {
-    use hip_runtime_sys::{hipEvent_t, hipMemcpyKind, hipStream_t};
-    use std::ffi::c_void;
-    use std::os::raw::{c_int, c_uint};
-
-    #[link(name = "amdhip64")]
-    extern "C" {
-        pub fn hipInit(flags: c_uint) -> c_int;
-        pub fn hipGetDeviceCount(count: *mut c_int) -> c_int;
-        pub fn hipSetDevice(device_id: c_int) -> c_int;
-        pub fn hipMemGetInfo(free: *mut usize, total: *mut usize) -> c_int;
-        pub fn hipMalloc(ptr: *mut *mut c_void, size: usize) -> c_int;
-        pub fn hipFree(ptr: *mut c_void) -> c_int;
-        pub fn hipHostMalloc(ptr: *mut *mut c_void, size: usize, flags: c_uint) -> c_int;
-        pub fn hipHostFree(ptr: *mut c_void) -> c_int;
-        pub fn hipStreamCreateWithFlags(stream: *mut hipStream_t, flags: c_uint) -> c_int;
-        pub fn hipStreamDestroy(stream: hipStream_t) -> c_int;
-        pub fn hipEventCreateWithFlags(event: *mut hipEvent_t, flags: c_uint) -> c_int;
-        pub fn hipEventDestroy(event: hipEvent_t) -> c_int;
-        pub fn hipMemcpyAsync(
-            dst: *mut c_void,
-            src: *const c_void,
-            size_bytes: usize,
-            kind: hipMemcpyKind,
-            stream: hipStream_t,
-        ) -> c_int;
-        pub fn hipEventRecord(event: hipEvent_t, stream: hipStream_t) -> c_int;
-        pub fn hipEventQuery(event: hipEvent_t) -> c_int;
-        pub fn hipStreamQuery(stream: hipStream_t) -> c_int;
-    }
-}
-
-/// Make `ordinal` the calling thread's current device. HIP keeps the current
-/// device per thread, so every entry point sets it before allocating.
-#[cfg(feature = "hip")]
-fn set_device(ordinal: i32) -> Result<(), DeviceError> {
-    // SAFETY: takes the ordinal by value; an out-of-range one is a returned
-    // status (hipErrorInvalidDevice), not undefined behaviour.
-    hip_status("hipSetDevice", unsafe { ffi::hipSetDevice(ordinal) })
-}
-
 #[cfg(feature = "hip")]
 fn open_runtime(ordinal: i32) -> Result<HipDevice, DeviceError> {
+    let api = runtime::HipApi::load()?;
     // SAFETY: flags must be 0, as documented; no pointers are passed.
-    hip_status("hipInit", unsafe { ffi::hipInit(0) })?;
+    hip_status("hipInit", unsafe { (api.hipInit)(0) })?;
     let mut count: std::os::raw::c_int = 0;
     // SAFETY: `count` is a live, aligned c_int the call writes once.
     hip_status("hipGetDeviceCount", unsafe {
-        ffi::hipGetDeviceCount(&mut count)
+        (api.hipGetDeviceCount)(&mut count)
     })?;
     if count <= 0 {
         return Err(DeviceError::NoDevice {
@@ -249,12 +176,12 @@ fn open_runtime(ordinal: i32) -> Result<HipDevice, DeviceError> {
         });
     }
     check_ordinal(ordinal, count)?;
-    set_device(ordinal)?;
+    hip_status("hipSetDevice", unsafe { (api.hipSetDevice)(ordinal) })?;
     let mut free = 0usize;
     let mut total = 0usize;
     // SAFETY: `free` and `total` are live, aligned usizes (size_t) the call writes.
     hip_status("hipMemGetInfo", unsafe {
-        ffi::hipMemGetInfo(&mut free, &mut total)
+        (api.hipMemGetInfo)(&mut free, &mut total)
     })?;
     if total == 0 {
         return Err(DeviceError::NoDevice {
@@ -282,167 +209,94 @@ fn copy_through_hip(ordinal: i32, input: &[f32]) -> Result<Vec<f32>, DeviceError
         return Ok(Vec::new());
     }
     let nbytes = copy_bytes(input.len())?;
-    set_device(ordinal)?;
+    let api = runtime::HipApi::load()?;
+    hip_status("hipSetDevice", unsafe { (api.hipSetDevice)(ordinal) })?;
     let mut free = 0usize;
     let mut total = 0usize;
-    // SAFETY: `free` and `total` are live, aligned usizes (size_t) the call writes.
     hip_status("hipMemGetInfo", unsafe {
-        ffi::hipMemGetInfo(&mut free, &mut total)
+        (api.hipMemGetInfo)(&mut free, &mut total)
     })?;
     let _ = total;
     hip_free_covers(free, nbytes)?;
-    // Freed on drop: on any return before a copy is queued, and after that
-    // only once a wait saw the stream drain (`leak_unless_idle` below).
-    struct Dev(*mut std::ffi::c_void);
-    impl Drop for Dev {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                // SAFETY: a non-null pointer here came from a successful
-                // hipMalloc and is freed once: the field is nulled after.
-                unsafe {
-                    let _ = ffi::hipFree(self.0);
-                }
-                self.0 = std::ptr::null_mut();
-            }
-        }
-    }
-    struct Host(*mut std::ffi::c_void);
-    impl Drop for Host {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                // SAFETY: a non-null pointer here came from a successful
-                // hipHostMalloc and is freed once: the field is nulled after.
-                unsafe {
-                    let _ = ffi::hipHostFree(self.0);
-                }
-                self.0 = std::ptr::null_mut();
-            }
-        }
-    }
-    struct Stream(hip_runtime_sys::hipStream_t);
-    impl Drop for Stream {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                // SAFETY: a non-null handle here came from a successful
-                // hipStreamCreateWithFlags and is destroyed once. Once work
-                // is queued on it, it drops only after a wait saw the stream
-                // drain (`leak_unless_idle` below), so nothing in flight
-                // still reads or writes `host` or `dev`.
-                unsafe {
-                    let _ = ffi::hipStreamDestroy(self.0);
-                }
-                self.0 = std::ptr::null_mut();
-            }
-        }
-    }
-    struct Event(hip_runtime_sys::hipEvent_t);
-    impl Drop for Event {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                // SAFETY: a non-null handle here came from a successful
-                // hipEventCreateWithFlags and is destroyed once.
-                unsafe {
-                    let _ = ffi::hipEventDestroy(self.0);
-                }
-                self.0 = std::ptr::null_mut();
-            }
-        }
-    }
     let mut dev = std::ptr::null_mut();
-    // SAFETY: `dev` is a live out-pointer; `nbytes` is non-zero and at most
-    // MAX_COPY_BYTES (checked by `copy_bytes`).
-    hip_status("hipMalloc", unsafe { ffi::hipMalloc(&mut dev, nbytes) })?;
+    hip_status("hipMalloc", unsafe { (api.hipMalloc)(&mut dev, nbytes) })?;
     if dev.is_null() {
         return Err(DeviceError::Launch {
             kind: Device::Hip,
             detail: format!("hipMalloc({nbytes}) returned success and a null pointer"),
         });
     }
-    let dev = Dev(dev);
     let mut host = std::ptr::null_mut();
-    // SAFETY: `host` is a live out-pointer; `nbytes` as for hipMalloc.
-    hip_status("hipHostMalloc", unsafe {
-        ffi::hipHostMalloc(&mut host, nbytes, hip_runtime_sys::hipHostMallocDefault)
-    })?;
-    if host.is_null() {
-        return Err(DeviceError::Capacity {
-            kind: Device::Hip,
-            detail: format!("hipHostMalloc({nbytes}) returned success and a null pointer"),
-        });
+    let host_res = hip_status("hipHostMalloc", unsafe {
+        (api.hipHostMalloc)(&mut host, nbytes, runtime::HIP_HOST_MALLOC_DEFAULT)
+    });
+    if let Err(err) = host_res {
+        unsafe {
+            let _ = (api.hipFree)(dev);
+        }
+        return Err(err);
     }
-    let host = Host(host);
-    // SAFETY: `host.0` is a fresh, non-null pinned allocation of `nbytes` =
-    // `input.len() * 4` bytes, aligned for f32 (HIP allocations are at least
-    // 256-byte aligned), and cannot overlap the borrowed `input`.
     unsafe {
-        std::ptr::copy_nonoverlapping(input.as_ptr(), host.0.cast::<f32>(), input.len());
+        std::ptr::copy_nonoverlapping(input.as_ptr(), host.cast::<f32>(), input.len());
     }
     let mut stream = std::ptr::null_mut();
-    // SAFETY: `stream` is a live out-pointer; the flag is a binding constant.
-    hip_status("hipStreamCreateWithFlags", unsafe {
-        ffi::hipStreamCreateWithFlags(&mut stream, hip_runtime_sys::hipStreamNonBlocking)
-    })?;
-    let stream = Stream(stream);
+    let st_res = hip_status("hipStreamCreateWithFlags", unsafe {
+        (api.hipStreamCreateWithFlags)(&mut stream, runtime::HIP_STREAM_NON_BLOCKING)
+    });
+    if let Err(err) = st_res {
+        unsafe {
+            let _ = (api.hipHostFree)(host);
+            let _ = (api.hipFree)(dev);
+        }
+        return Err(err);
+    }
     let mut event = std::ptr::null_mut();
-    // SAFETY: `event` is a live out-pointer; the flag is a binding constant.
-    hip_status("hipEventCreateWithFlags", unsafe {
-        ffi::hipEventCreateWithFlags(&mut event, hip_runtime_sys::hipEventDisableTiming)
-    })?;
-    let event = Event(event);
-    // From the first copy queued on, the four handles are freed only after a
-    // wait saw the stream drain. A timed-out or failed wait leaks them
-    // (`leak_unless_idle`): freeing `dev` or `host`, or destroying `stream`,
-    // with a copy possibly still running would wait on that device again,
-    // without a bound.
+    let ev_res = hip_status("hipEventCreateWithFlags", unsafe {
+        (api.hipEventCreateWithFlags)(&mut event, runtime::HIP_EVENT_DISABLE_TIMING)
+    });
+    if let Err(err) = ev_res {
+        unsafe {
+            let _ = (api.hipStreamDestroy)(stream);
+            let _ = (api.hipHostFree)(host);
+            let _ = (api.hipFree)(dev);
+        }
+        return Err(err);
+    }
     let queued = (|| {
-        // SAFETY: both buffers hold `nbytes` and are not freed until the
-        // stream is known to have drained (below). Nothing else touches
-        // `host` until then.
         hip_status("hipMemcpyAsync host to device", unsafe {
-            ffi::hipMemcpyAsync(
-                dev.0,
-                host.0,
-                nbytes,
-                hip_runtime_sys::hipMemcpyKind::hipMemcpyHostToDevice,
-                stream.0,
-            )
+            (api.hipMemcpyAsync)(dev, host, nbytes, runtime::HIP_MEMCPY_H2D, stream)
         })?;
-        // SAFETY: as above; same-stream order puts this after the upload.
         hip_status("hipMemcpyAsync device to host", unsafe {
-            ffi::hipMemcpyAsync(
-                host.0,
-                dev.0,
-                nbytes,
-                hip_runtime_sys::hipMemcpyKind::hipMemcpyDeviceToHost,
-                stream.0,
-            )
+            (api.hipMemcpyAsync)(host, dev, nbytes, runtime::HIP_MEMCPY_D2H, stream)
         })?;
-        // SAFETY: `event` and `stream` are live handles created above.
         hip_status("hipEventRecord", unsafe {
-            ffi::hipEventRecord(event.0, stream.0)
+            (api.hipEventRecord)(event, stream)
         })
     })();
     let drained = match &queued {
         Ok(()) => copy_wait(COPY_TIMEOUT, || {
-            // SAFETY: `event` is a live handle recorded above.
-            not_ready("hipEventQuery", unsafe { ffi::hipEventQuery(event.0) })
+            not_ready("hipEventQuery", unsafe { (api.hipEventQuery)(event) })
         }),
-        // A copy may have been queued before the call that failed: wait for
-        // the stream itself under the same bound.
         Err(_) => copy_wait(COPY_TIMEOUT, || {
-            // SAFETY: `stream` is a live handle created above.
-            not_ready("hipStreamQuery", unsafe { ffi::hipStreamQuery(stream.0) })
+            not_ready("hipStreamQuery", unsafe { (api.hipStreamQuery)(stream) })
         }),
     };
-    let held = ojas_device::leak_unless_idle((event, stream, host, dev), drained);
-    queued?;
-    let (_event, _stream, host, _dev) = held?;
     let mut back = vec![0.0f32; input.len()];
-    // SAFETY: the event completed, so both copies have finished and `host.0`
-    // holds `input.len()` f32 values; `back` is a distinct allocation of that length.
-    unsafe {
-        std::ptr::copy_nonoverlapping(host.0.cast::<f32>(), back.as_mut_ptr(), input.len());
+    if drained.is_ok() {
+        if queued.is_ok() {
+            unsafe {
+                std::ptr::copy_nonoverlapping(host.cast::<f32>(), back.as_mut_ptr(), input.len());
+            }
+        }
+        unsafe {
+            let _ = (api.hipEventDestroy)(event);
+            let _ = (api.hipStreamDestroy)(stream);
+            let _ = (api.hipHostFree)(host);
+            let _ = (api.hipFree)(dev);
+        }
     }
+    queued?;
+    drained?;
     Ok(back)
 }
 

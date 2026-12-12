@@ -12,6 +12,8 @@ default = []
 wgpu = ["dep:ojas-wgpu"]
 metal = ["dep:ojas-metal"]
 hip = ["dep:ojas-hip"]
+tpu = ["dep:ojas-tpu"]
+trainium = ["dep:ojas-trainium"]
 
 [dependencies]
 ojas-autograd = { path = "../ojas-autograd" }
@@ -25,3 +27,5 @@ ojas-train = { path = "../ojas-train" }
 ojas-wgpu = { path = "../ojas-wgpu", optional = true }
 ojas-metal = { path = "../ojas-metal", optional = true }
 ojas-hip = { path = "../ojas-hip", optional = true }
+ojas-tpu = { path = "../ojas-tpu", optional = true }
+ojas-trainium = { path = "../ojas-trainium", optional = true }

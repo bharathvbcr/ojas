@@ -172,6 +172,15 @@ pub enum DeviceKind {
     /// The session's own `WgpuBackend`, opened at load. Its non-finite fault
     /// word is per backend, so one session never reports another's fault.
     Wgpu,
+    /// The session's own `HipBackend`, opened at load when compiled with `hip`.
+    #[cfg(feature = "hip")]
+    Hip,
+    /// The session's own `TpuBackend`, opened at load when compiled with `tpu`.
+    #[cfg(feature = "tpu")]
+    Tpu,
+    /// The session's own `TrainiumBackend`, opened at load when compiled with `trainium`.
+    #[cfg(feature = "trainium")]
+    Trainium,
     /// An externally registered backend for a reserved device code (such as
     /// `DEVICE_CUDA`).
     External(u32),

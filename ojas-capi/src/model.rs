@@ -115,6 +115,12 @@ pub enum Engine {
     #[cfg(target_os = "macos")]
     Metal(Model<Gated<ojas_metal::MetalBackend>>),
     Wgpu(Model<Gated<Arc<ojas_wgpu::WgpuBackend>>>),
+    #[cfg(feature = "hip")]
+    Hip(Model<Gated<Arc<ojas_hip::HipBackend>>>),
+    #[cfg(feature = "tpu")]
+    Tpu(Model<Gated<Arc<ojas_tpu::TpuBackend>>>),
+    #[cfg(feature = "trainium")]
+    Trainium(Model<Gated<Arc<ojas_trainium::TrainiumBackend>>>),
     External(Model<Gated<Arc<dyn Backend + Send + Sync>>>),
 }
 
@@ -127,6 +133,12 @@ macro_rules! on_model {
             #[cfg(target_os = "macos")]
             $crate::model::Engine::Metal($m) => $body,
             $crate::model::Engine::Wgpu($m) => $body,
+            #[cfg(feature = "hip")]
+            $crate::model::Engine::Hip($m) => $body,
+            #[cfg(feature = "tpu")]
+            $crate::model::Engine::Tpu($m) => $body,
+            #[cfg(feature = "trainium")]
+            $crate::model::Engine::Trainium($m) => $body,
             $crate::model::Engine::External($m) => $body,
         }
     };
@@ -168,6 +180,12 @@ pub enum Opened {
     #[cfg(target_os = "macos")]
     Metal(ojas_metal::MetalBackend),
     Wgpu(Arc<ojas_wgpu::WgpuBackend>),
+    #[cfg(feature = "hip")]
+    Hip(Arc<ojas_hip::HipBackend>),
+    #[cfg(feature = "tpu")]
+    Tpu(Arc<ojas_tpu::TpuBackend>),
+    #[cfg(feature = "trainium")]
+    Trainium(Arc<ojas_trainium::TrainiumBackend>),
     External {
         backend: Arc<dyn Backend + Send + Sync>,
         provider: Arc<dyn ExternalDeviceProvider>,
@@ -182,6 +200,12 @@ pub enum DeviceProbe {
     #[cfg(target_os = "macos")]
     Metal(ojas_metal::MetalMemory),
     Wgpu(ojas_wgpu::WgpuMemory),
+    #[cfg(feature = "hip")]
+    Hip(ojas_hip::HipMemory),
+    #[cfg(feature = "tpu")]
+    Tpu(ojas_tpu::TpuMemory),
+    #[cfg(feature = "trainium")]
+    Trainium(ojas_trainium::TrainiumMemory),
     External(ExternalMemory),
 }
 
@@ -192,6 +216,12 @@ macro_rules! on_probe {
             #[cfg(target_os = "macos")]
             DeviceProbe::Metal($p) => $body,
             DeviceProbe::Wgpu($p) => $body,
+            #[cfg(feature = "hip")]
+            DeviceProbe::Hip($p) => $body,
+            #[cfg(feature = "tpu")]
+            DeviceProbe::Tpu($p) => $body,
+            #[cfg(feature = "trainium")]
+            DeviceProbe::Trainium($p) => $body,
             DeviceProbe::External($p) => $body,
         }
     };
@@ -225,6 +255,21 @@ pub fn device_probe(opened: &Opened) -> Result<Option<DeviceProbe>, String> {
             .map(|m| Some(DeviceProbe::Metal(m)))
             .map_err(|e| crate::ojas_error("metal", &e)),
         Opened::Wgpu(b) => Ok(Some(DeviceProbe::Wgpu(b.context().memory()))),
+        #[cfg(feature = "hip")]
+        Opened::Hip(b) => b
+            .memory()
+            .map(|m| Some(DeviceProbe::Hip(m)))
+            .map_err(|e| crate::ojas_error("hip", &e)),
+        #[cfg(feature = "tpu")]
+        Opened::Tpu(b) => b
+            .memory()
+            .map(|m| Some(DeviceProbe::Tpu(m)))
+            .map_err(|e| crate::device_error("tpu", &e)),
+        #[cfg(feature = "trainium")]
+        Opened::Trainium(b) => b
+            .memory()
+            .map(|m| Some(DeviceProbe::Trainium(m)))
+            .map_err(|e| crate::device_error("trainium", &e)),
         Opened::External { backend, provider } => Ok(provider
             .memory_probe(backend.as_ref())
             .map(DeviceProbe::External)),
@@ -293,6 +338,8 @@ pub fn device_label(device: Device) -> &'static str {
         Device::Cpu => "CPU",
         Device::Cuda => "CUDA",
         Device::Hip => "HIP",
+        Device::Tpu => "TPU",
+        Device::Trainium => "Trainium",
     }
 }
 
@@ -306,6 +353,12 @@ fn rebudget(opened: Opened, budget: Budget) -> Opened {
             b.context().clone(),
             budget,
         ))),
+        #[cfg(feature = "hip")]
+        Opened::Hip(b) => Opened::Hip(Arc::new(b.with_budget(budget))),
+        #[cfg(feature = "tpu")]
+        Opened::Tpu(b) => Opened::Tpu(Arc::new(b.with_budget(budget))),
+        #[cfg(feature = "trainium")]
+        Opened::Trainium(b) => Opened::Trainium(Arc::new(b.with_budget(budget))),
         Opened::External { backend, provider } => {
             let backend = provider.rebudget(backend, budget);
             Opened::External { backend, provider }
@@ -344,6 +397,14 @@ fn open_on(
         }
         DeviceKind::Wgpu => {
             crate::owner::open_wgpu(budget, check).map(|w| Opened::Wgpu(Arc::new(w)))
+        }
+        #[cfg(feature = "hip")]
+        DeviceKind::Hip => crate::owner::open_hip(budget, check).map(|b| Opened::Hip(Arc::new(b))),
+        #[cfg(feature = "tpu")]
+        DeviceKind::Tpu => crate::owner::open_tpu(budget, check).map(|b| Opened::Tpu(Arc::new(b))),
+        #[cfg(feature = "trainium")]
+        DeviceKind::Trainium => {
+            crate::owner::open_trainium(budget, check).map(|b| Opened::Trainium(Arc::new(b)))
         }
         DeviceKind::External(code) => {
             check()?;
@@ -393,6 +454,27 @@ pub fn state_on(
             let backend = Gated::new(b, Arc::clone(&slot));
             let sync = backend.clone();
             let built = build.build(backend).map(Engine::Wgpu);
+            settle_build(&sync, built)
+        }
+        #[cfg(feature = "hip")]
+        Opened::Hip(b) => {
+            let backend = Gated::new(b, Arc::clone(&slot));
+            let sync = backend.clone();
+            let built = build.build(backend).map(Engine::Hip);
+            settle_build(&sync, built)
+        }
+        #[cfg(feature = "tpu")]
+        Opened::Tpu(b) => {
+            let backend = Gated::new(b, Arc::clone(&slot));
+            let sync = backend.clone();
+            let built = build.build(backend).map(Engine::Tpu);
+            settle_build(&sync, built)
+        }
+        #[cfg(feature = "trainium")]
+        Opened::Trainium(b) => {
+            let backend = Gated::new(b, Arc::clone(&slot));
+            let sync = backend.clone();
+            let built = build.build(backend).map(Engine::Trainium);
             settle_build(&sync, built)
         }
         Opened::External { backend, .. } => {
