@@ -40,7 +40,8 @@ pub use external::{
 };
 pub use generate::{argmax, generate_argmax, GEN_LOGITS};
 pub use load::{
-    inspect, resolve_dir_under_root, resolve_under_root, CUDA_REFUSED, DEVICE_CUDA, INLINE_PATH_MAX,
+    inspect, resolve_dir_under_root, resolve_under_root, CUDA_REFUSED, DEVICE_CUDA, DEVICE_HIP,
+    DEVICE_TPU, DEVICE_TRAINIUM, INLINE_PATH_MAX,
 };
 pub use session::{
     clear_last_error, clear_sessions, last_error, memory_ceiling, reset_sessions, session_count,

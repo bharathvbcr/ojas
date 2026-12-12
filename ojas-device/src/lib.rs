@@ -49,6 +49,8 @@ pub enum Device {
     Cuda,
     Hip,
     Vulkan,
+    Tpu,
+    Trainium,
 }
 
 /// A device a compiled-in probe actually saw.
@@ -102,6 +104,14 @@ impl fmt::Display for DeviceError {
                     f,
                     "{kind:?} runtime is not compiled into this build (enable the ojas-wgpu backend)"
                 ),
+                Device::Tpu => write!(
+                    f,
+                    "{kind:?} runtime is not compiled into this build (enable the ojas-pjrt backend with a TPU PJRT plugin)"
+                ),
+                Device::Trainium => write!(
+                    f,
+                    "{kind:?} runtime is not compiled into this build (enable the ojas-pjrt backend with a Neuron PJRT plugin)"
+                ),
                 Device::Cpu => write!(f, "{kind:?} runtime is not compiled into this build"),
             },
             DeviceError::NoDevice { kind, detail } => {
@@ -135,6 +145,8 @@ impl Device {
             Device::Cuda => ojas_core::BackendId::Cuda,
             Device::Hip => ojas_core::BackendId::Hip,
             Device::Vulkan => ojas_core::BackendId::Wgpu,
+            Device::Tpu => ojas_core::BackendId::Tpu,
+            Device::Trainium => ojas_core::BackendId::Trainium,
         }
     }
 }
@@ -174,6 +186,8 @@ mod tests {
         assert!(found.iter().all(|d| d.backend != Device::Hip));
         assert!(found.iter().all(|d| d.backend != Device::Vulkan));
         assert!(found.iter().all(|d| d.backend != Device::Metal));
+        assert!(found.iter().all(|d| d.backend != Device::Tpu));
+        assert!(found.iter().all(|d| d.backend != Device::Trainium));
     }
 
     #[test]
@@ -204,14 +218,28 @@ mod tests {
         }
         .to_string();
         assert!(metal.contains("--features metal"), "{metal}");
+
+        let tpu = DeviceError::NotCompiled { kind: Device::Tpu }.to_string();
+        assert!(tpu.contains("Tpu") && tpu.contains("ojas-pjrt"), "{tpu}");
+
+        let trainium = DeviceError::NotCompiled {
+            kind: Device::Trainium,
+        }
+        .to_string();
+        assert!(
+            trainium.contains("Trainium") && trainium.contains("ojas-pjrt"),
+            "{trainium}"
+        );
     }
 
-    const ALL: [Device; 5] = [
+    const ALL: [Device; 7] = [
         Device::Cpu,
         Device::Metal,
         Device::Cuda,
         Device::Hip,
         Device::Vulkan,
+        Device::Tpu,
+        Device::Trainium,
     ];
 
     #[test]
@@ -302,5 +330,7 @@ mod tests {
         assert_eq!(Device::Cuda.backend_id(), BackendId::Cuda);
         assert_eq!(Device::Hip.backend_id(), BackendId::Hip);
         assert_eq!(Device::Vulkan.backend_id(), BackendId::Wgpu);
+        assert_eq!(Device::Tpu.backend_id(), BackendId::Tpu);
+        assert_eq!(Device::Trainium.backend_id(), BackendId::Trainium);
     }
 }

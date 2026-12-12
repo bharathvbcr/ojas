@@ -15,6 +15,7 @@ members = [
     "ojas-kernels",
     "ojas-wgpu",
     "ojas-hip",
+    "ojas-pjrt",
     "ojas-capi",
     "ojas-gusset-engine",
     "ojas-simd",

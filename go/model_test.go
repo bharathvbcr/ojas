@@ -140,6 +140,32 @@ func TestDeviceCUDAIsRefusedUntilItsProviderLands(t *testing.T) {
 	}
 }
 
+// DeviceHIP, DeviceTPU, and DeviceTrainium fail closed when their runtime
+// library, plugin, or hardware is absent, never substituting CPU.
+func TestDeviceHIPTPUAndTrainiumFailClosedWithoutHardware(t *testing.T) {
+	harness(t)
+	ctx := context.Background()
+	cases := []struct {
+		name   string
+		device uint32
+		substr string
+	}{
+		{"HIP", DeviceHIP, "hip"},
+		{"TPU", DeviceTPU, "tpu"},
+		{"Trainium", DeviceTrainium, "trainium"},
+	}
+	for _, tc := range cases {
+		id, err := NewModel(ctx, nanoSpec(), 1, LoadOptions{Device: tc.device})
+		if err == nil {
+			_ = Free(ctx, id)
+			t.Fatalf("NewModel on %s unexpectedly succeeded without hardware", tc.name)
+		}
+		if !strings.Contains(strings.ToLower(err.Error()), tc.substr) {
+			t.Fatalf("NewModel on %s returned unexpected error: %v", tc.name, err)
+		}
+	}
+}
+
 // With two workers, two goroutines stepping one id either both succeed (one
 // waited for the pool) or exactly one gets ErrBusy; never both. Every
 // success is committed once: the step count is the successes plus one.

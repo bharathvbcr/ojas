@@ -96,6 +96,13 @@ func SetModelRoot(ctx context.Context, dir string) error {
 // DeviceCUDA is reserved and refused: LoadModel, NewModel and Resume return
 // an error naming CUDA and create nothing. The CUDA backend is the separate
 // ojas-cuda extension, which this engine does not link.
+//
+// DeviceHIP opens an AMD ROCm HIP device via ojas-hip. DeviceTPU opens a
+// Google TPU via PJRT StableHLO (libtpu.so) and DeviceTrainium opens an AWS
+// Trainium device via PJRT StableHLO (libneuronpjrt.so). All three fail
+// closed when the runtime library, plugin, or hardware is absent, never
+// substituting CPU, and report deferred device faults (ErrNonFinite,
+// ErrDeviceLost, ErrTimeout) at synchronization boundaries.
 const (
 	DeviceCPU         uint32 = deviceCPU
 	DeviceCPUParallel uint32 = deviceCPUParallel
@@ -103,6 +110,9 @@ const (
 	DeviceWgpu        uint32 = deviceWgpu
 	DeviceCPUAuto     uint32 = deviceCPUAuto
 	DeviceCUDA        uint32 = deviceCUDA
+	DeviceHIP         uint32 = deviceHIP
+	DeviceTPU         uint32 = deviceTPU
+	DeviceTrainium    uint32 = deviceTrainium
 )
 
 // MaxCPUThreads is the largest Threads DeviceCPUParallel accepts. Larger
