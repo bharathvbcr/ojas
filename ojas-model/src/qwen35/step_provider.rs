@@ -157,11 +157,13 @@ use crate::qwen35::adapters::{
 };
 use crate::qwen35::bank::{AdapterBank, BankEntry, BankError};
 use crate::qwen35::optim::{apply_all, check_all, AdamWEntry, GradKnown, OptimError};
+use crate::qwen35::params::is_wrapped_tensor;
 use crate::qwen35::{
-    bind_frozen, forward_hidden_lora, fuse_grads, hf_tensors, place_hf_hashed, place_hf_pinned,
-    HfKind, LoraForward, LoraTarget, Qwen35Lora, Qwen35Mixer, Qwen35Params, Qwen35Spec,
-    Qwen35Tables,
+    bind_frozen_base, forward_hidden_lora_base, fuse_grads, hf_tensors, load_hf_affine_pinned,
+    place_hf_hashed, place_hf_pinned, FrozenWeight, HfKind, LoraForward, LoraTarget, Qwen35Lora, Qwen35Mixer,
+    Qwen35Params, Qwen35Spec, Qwen35Tables,
 };
+use ojas_io::JsonValue;
 
 /// Freeze a weight on the device.
 pub type FreezeHook<B> = Box<dyn Fn(&B, &Tensor) -> Result<(), OjasError>>;
@@ -230,9 +232,94 @@ pub struct LoraInit {
     pub adapters: Qwen35Lora<LoraSite<Tensor>>,
 }
 
+/// How the frozen base of a provider is held ([`BaseReport::storage`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BaseStorageKind {
+    /// Every base tensor is dense ([`TapeStepProvider::open_lora`], [`TapeStepProvider::open_full`]).
+    Dense,
+    /// The wrapped linears are packed and resident, dequantised per use
+    /// ([`TapeStepProvider::open_lora_resident`]).
+    ResidentPacked,
+}
+
+/// What a provider's frozen base holds, for the run summary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BaseReport {
+    pub storage: BaseStorageKind,
+    /// The code width of the packed weights; `None` for a dense base.
+    pub bits: Option<u32>,
+    /// The quantisation group; `None` for a dense base.
+    pub group_size: Option<usize>,
+    /// Bytes the packed weights hold (codes, scales and biases); 0 for a dense base.
+    pub packed_bytes: u64,
+    /// Bytes every dense base tensor holds, at its storage dtype. A full fine-tune's base is its
+    /// leaves, counted here as they were loaded.
+    pub dense_bytes: u64,
+}
+
+impl BaseReport {
+    /// The report of `base`: its packed weights' spec (they all share one) and bytes, and the
+    /// bytes of everything held dense.
+    fn of(base: &Qwen35Params<Tensor, FrozenWeight<Tensor>>) -> Result<Self, OjasError> {
+        let mut dense = 0u64;
+        let mut packed = 0u64;
+        let mut spec = None;
+        base.try_map_base(
+            &mut |t| {
+                let n = t.num_elements()? * t.dtype().size();
+                dense += n as u64;
+                Ok::<(), OjasError>(())
+            },
+            &mut |q| {
+                packed += q.nbytes()? as u64;
+                match spec {
+                    None => spec = Some(q.spec()),
+                    Some(s) if s == q.spec() => {}
+                    Some(s) => {
+                        return Err(OjasError::OutOfRange {
+                            op: "BaseReport",
+                            detail: format!(
+                                "packed weights of two specs: {s:?} and {:?}",
+                                q.spec()
+                            ),
+                        })
+                    }
+                }
+                Ok(q.clone())
+            },
+        )?;
+        Ok(match spec {
+            None => Self {
+                storage: BaseStorageKind::Dense,
+                bits: None,
+                group_size: None,
+                packed_bytes: 0,
+                dense_bytes: dense,
+            },
+            Some(s) => Self {
+                storage: BaseStorageKind::ResidentPacked,
+                bits: Some(s.bits().bits()),
+                group_size: Some(s.group_size()),
+                packed_bytes: packed,
+                dense_bytes: dense,
+            },
+        })
+    }
+}
+
+/// Where a LoRA provider's base comes from.
+enum BaseSource<'a> {
+    /// [`place_hf_pinned`]: every tensor dense.
+    Dense,
+    /// [`load_hf_affine_pinned`] with the packed file's `config.json`.
+    Resident(&'a JsonValue),
+}
+
 enum Trainable {
     Lora {
-        base: Qwen35Params<Tensor>,
+        /// The frozen base: every wrapped weight `Dense` for [`TapeStepProvider::open_lora`],
+        /// `Quant` for [`TapeStepProvider::open_lora_resident`].
+        base: Qwen35Params<Tensor, FrozenWeight<Tensor>>,
         config: LoraConfig,
         targets: Vec<LoraTarget>,
     },
@@ -441,6 +528,8 @@ struct SeqOut {
     values: Vec<f64>,
     /// One gradient per leaf, in leaf order, summed over the pass's sequences.
     grads: Vec<LeafGrad>,
+    /// The dequantisations the sequence's tape issued ([`Tape::dequants`]).
+    dequants: u64,
 }
 
 fn leaf_at(leaves: &[Tensor], at: usize) -> Result<&Tensor, OjasError> {
@@ -548,7 +637,7 @@ fn run_pass<K: Backend>(
             config,
             targets,
         } => {
-            let params = bind_frozen(&mut tape, base)?;
+            let params = bind_frozen_base(&mut tape, base)?;
             let mut sites = Qwen35Lora::<LoraSite<Var>>::empty(spec);
             let mut vars = Vec::with_capacity(seq.leaves.len());
             let mut at = 0usize;
@@ -582,11 +671,11 @@ fn run_pass<K: Backend>(
                 tape.leaf(value.clone())
             })?;
             let vars: Vec<Var> = bound.values().into_iter().copied().collect();
-            (bound, None, vars)
+            (bound.frozen_view(), None, vars)
         }
     };
 
-    let h = forward_hidden_lora(
+    let h = forward_hidden_lora_base(
         &mut tape,
         spec,
         &params,
@@ -713,8 +802,13 @@ fn run_pass<K: Backend>(
         seq.leaves.iter().map(|_| LeafGrad::Zero).collect()
     };
     backend.sync()?;
+    let dequants = tape.dequants();
     drop(tape);
-    Ok(SeqOut { values, grads })
+    Ok(SeqOut {
+        values,
+        grads,
+        dequants,
+    })
 }
 
 /// Synthetic jobs for a dry run: `rows` sequences of `width` tokens (the config's allowed
@@ -813,6 +907,11 @@ pub struct TapeStepProvider<B: Backend> {
     row_fits: Vec<RowFit>,
     /// Passes of two or more sequences [`StepProvider::accumulate_batch`] has run.
     multi_row_passes: u64,
+    base_report: BaseReport,
+    /// Dequantisations of the sequences accumulated since the last `Overwrite`.
+    dequants_pending: u64,
+    /// [`TapeStepProvider::dequants_last_step`].
+    dequants_last_step: u64,
 }
 
 /// How many leaves each Hugging Face tensor of [`hf_tensors`] is made of:
@@ -842,6 +941,57 @@ impl<B: Backend> TapeStepProvider<B> {
         hooks: DeviceHooks<B>,
         cfg: OpenConfig,
         lora: LoraInit,
+    ) -> Result<Self, StepError> {
+        Self::open_lora_from(backend, hooks, cfg, lora, BaseSource::Dense)
+    }
+
+    /// A LoRA provider over a resident packed base (MLX affine q8 or q4): the ten adapted linears
+    /// stay packed on the backend and every linear over one dequantises it per use, so the dense
+    /// weight is never held. Everything else is [`Self::open_lora`]'s, and a run is bit for bit
+    /// the run `open_lora` makes over the base's dense twin (each packed weight dequantised once
+    /// into bf16) with `linears = Bf16`.
+    ///
+    /// `cfg.base_path` is the packed file and `cfg.base_id` its identity, whose record must say
+    /// [`crate::qwen35::adapters::QuantStorage::ResidentPacked`] with the file's width;
+    /// `base_config` is the packed file's `config.json`; `cfg.linears` and `cfg.table` are the
+    /// storage of the dense tensors. This is the explicit opt-in to a q4 base:
+    /// the base is read by [`load_hf_affine_pinned`], and every refusal of it applies (a record
+    /// that is not resident, a config without a quantization block or disagreeing with the
+    /// record, another file, a quantised tensor outside the adapted kinds), as do the LoRA
+    /// refusals of [`Self::open_lora`].
+    ///
+    /// The table's frozen entries are the base's Hugging Face tensors at their dense shapes; a
+    /// packed weight is listed at [`StorageDtype::Bf16`], the dtype each use dequantises it to.
+    /// How the base is held is [`Self::base_report`].
+    pub fn open_lora_resident(
+        backend: B,
+        hooks: DeviceHooks<B>,
+        cfg: OpenConfig,
+        base_config: &JsonValue,
+        lora: LoraInit,
+    ) -> Result<Self, StepError> {
+        Self::open_lora_from(backend, hooks, cfg, lora, BaseSource::Resident(base_config))
+    }
+
+    /// How the frozen base is held: storage, width and bytes.
+    pub fn base_report(&self) -> BaseReport {
+        self.base_report
+    }
+
+    /// The dequantisations of the last optimizer step: every `dequant_affine_bf16` the tapes of
+    /// the sequences accumulated into that step issued, all summed (from its `Overwrite` to the
+    /// step). 0 before the first step and for a dense base; the pre-flight's dry run is not
+    /// counted.
+    pub fn dequants_last_step(&self) -> u64 {
+        self.dequants_last_step
+    }
+
+    fn open_lora_from(
+        backend: B,
+        hooks: DeviceHooks<B>,
+        cfg: OpenConfig,
+        lora: LoraInit,
+        source: BaseSource<'_>,
     ) -> Result<Self, StepError> {
         let LoraInit {
             config,
@@ -942,17 +1092,40 @@ impl<B: Backend> TapeStepProvider<B> {
         // writes the leaves in place.
         drop(adapters);
 
-        let base = load_base(&backend, &cfg)?;
-        if let Some(freeze) = &hooks.freeze {
-            for t in base.values() {
-                freeze(&backend, t).map_err(core_err)?;
+        let (base, packed) = match source {
+            BaseSource::Dense => (load_base(&backend, &cfg)?.frozen_view(), false),
+            BaseSource::Resident(config) => {
+                // The resident loader reads the dense tensors on the host and places only the
+                // packed parts; each dense tensor is uploaded here once, as `place_hf_pinned`
+                // places a dense base, so no tape uploads it again per sequence. The host copy is
+                // dropped as soon as its upload returns.
+                let host = load_resident_base(&backend, &cfg, config)?;
+                let placed = host
+                    .try_map_base(&mut |t| backend.upload(t), &mut |q| Ok(q.clone()))
+                    .map_err(core_err)?;
+                drop(host);
+                (placed, true)
             }
+        };
+        if let Some(freeze) = &hooks.freeze {
+            // A packed weight's scales and biases are frozen like any float tensor. Its codes
+            // are U32 words, which a backend's freeze (a guard over float buffers: Metal's
+            // `freeze_checked` takes F32 and Bf16 only) does not take.
+            base.try_map_base(&mut |t| freeze(&backend, t), &mut |q| {
+                for t in [q.scales(), q.biases()] {
+                    freeze(&backend, t)?;
+                }
+                Ok(q.clone())
+            })
+            .map_err(core_err)?;
             backend.sync().map_err(core_err)?;
         }
+        let base_report = BaseReport::of(&base).map_err(core_err)?;
         let mut table = Vec::new();
         for t in hf_tensors(&cfg.spec, &cfg.prefix) {
             let storage = match t.kind {
                 HfKind::Table => storage_of(cfg.table)?,
+                HfKind::Linear if packed && is_wrapped_tensor(&t.name) => StorageDtype::Bf16,
                 HfKind::Linear => storage_of(cfg.linears)?,
                 HfKind::Plain => StorageDtype::F32,
             };
@@ -973,6 +1146,7 @@ impl<B: Backend> TapeStepProvider<B> {
             leaf_names,
             entries,
             table,
+            base_report,
         )
     }
 
@@ -991,6 +1165,7 @@ impl<B: Backend> TapeStepProvider<B> {
             ));
         }
         let base = load_base(&backend, &cfg)?;
+        let base_report = BaseReport::of(&base.frozen_view()).map_err(core_err)?;
         let template = base
             .try_map(&mut |_| Ok::<(), OjasError>(()))
             .map_err(core_err)?;
@@ -1039,6 +1214,7 @@ impl<B: Backend> TapeStepProvider<B> {
             leaf_names,
             entries,
             table,
+            base_report,
         )
     }
 
@@ -1053,6 +1229,7 @@ impl<B: Backend> TapeStepProvider<B> {
         leaf_names: Vec<String>,
         entries: Vec<EntryMap>,
         table: Vec<ParamSpec>,
+        base_report: BaseReport,
     ) -> Result<Self, StepError> {
         if cfg.widest == 0 {
             return Err(contract("the widest sequence is 0 tokens"));
@@ -1102,6 +1279,9 @@ impl<B: Backend> TapeStepProvider<B> {
             row_limits: BTreeMap::new(),
             row_fits: Vec::new(),
             multi_row_passes: 0,
+            base_report,
+            dequants_pending: 0,
+            dequants_last_step: 0,
         })
     }
 
@@ -1293,12 +1473,22 @@ impl<B: Backend> TapeStepProvider<B> {
         }
         let out =
             run_pass(&self.backend, &self.seq(), &[*job], external).map_err(Fail::into_step)?;
-        self.fold_pass(out.grads, mode)?;
+        self.fold_pass(out.grads, out.dequants, mode)?;
         Ok(out.values.first().copied().unwrap_or(0.0))
     }
 
-    /// Fold a pass's leaf gradients into the bank under `mode`.
-    fn fold_pass(&mut self, grads: Vec<LeafGrad>, mode: BankMode) -> Result<(), StepError> {
+    /// Fold a pass's leaf gradients into the bank under `mode`, counting the pass's
+    /// dequantisations toward the step being accumulated.
+    fn fold_pass(
+        &mut self,
+        grads: Vec<LeafGrad>,
+        dequants: u64,
+        mode: BankMode,
+    ) -> Result<(), StepError> {
+        if mode == BankMode::Overwrite {
+            self.dequants_pending = 0;
+        }
+        self.dequants_pending += dequants;
         for (i, grad) in grads.into_iter().enumerate() {
             if let Err(e) = fold_grad(&mut self.bank, &self.backend, i, mode, grad) {
                 // A half-written bank must not look complete.
@@ -1340,7 +1530,7 @@ impl<B: Backend> TapeStepProvider<B> {
             )));
         }
         let out = run_pass(&self.backend, &self.seq(), jobs, external).map_err(Fail::into_step)?;
-        self.fold_pass(out.grads, mode)?;
+        self.fold_pass(out.grads, out.dequants, mode)?;
         self.multi_row_passes += 1;
         Ok(out.values)
     }
@@ -1641,6 +1831,40 @@ fn load_base<B: Backend>(backend: &B, cfg: &OpenConfig) -> Result<Qwen35Params<T
     })
 }
 
+/// [`load_base`] of a resident packed base ([`load_hf_affine_pinned`]), charged to the backend's
+/// budget, with the same error mapping.
+fn load_resident_base<B: Backend>(
+    backend: &B,
+    cfg: &OpenConfig,
+    config: &JsonValue,
+) -> Result<Qwen35Params<Tensor, FrozenWeight<Tensor>>, StepError> {
+    // The resident loader opens and hashes `base_path` itself; a handle hashed by the caller
+    // ([`OpenConfig::base_file`]) is refused rather than set aside unread.
+    if cfg.base_file.is_some() {
+        return Err(adapter_err(AdapterError::InvalidField {
+            field: "base_file",
+            detail: "a resident base is opened and hashed from base_path; a pre-hashed handle \
+                     is taken only by a dense base"
+                .to_string(),
+        }));
+    }
+    load_hf_affine_pinned(
+        &cfg.spec,
+        &cfg.base_path,
+        &cfg.base_id,
+        config,
+        &cfg.prefix,
+        cfg.linears,
+        cfg.table,
+        backend.budget(),
+        backend,
+    )
+    .map_err(|e| match e {
+        AdapterError::Core(e) => core_err(e),
+        other => adapter_err(other),
+    })
+}
+
 impl<B: Backend> StepProvider for TapeStepProvider<B> {
     fn parameters(&self) -> &[ParamSpec] {
         &self.table
@@ -1814,6 +2038,7 @@ impl<B: Backend> StepProvider for TapeStepProvider<B> {
         apply_all(&self.backend, &mut batch, self.step, scale)
             .map_err(|e: OptimError| StepError::Backend(e.to_string()))?;
         self.step += 1;
+        self.dequants_last_step = std::mem::take(&mut self.dequants_pending);
         Ok(())
     }
 
