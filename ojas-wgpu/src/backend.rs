@@ -1769,21 +1769,19 @@ impl WgpuBackend {
         Ok((gx, gy, 1))
     }
 
-    /// `(ignore word, valid count, any ignored)` of targets the op's
-    /// validator accepted against `rows` logits rows of `vocab`: each target
-    /// range-checked on the upload's host copy, and the global valid count.
+    /// `(ignore word, valid count)` of targets the op's validator accepted
+    /// against logits of width `vocab`: each target range-checked on the
+    /// upload's host copy, and the global valid count.
     fn ce_targets(
         &self,
         op: Op,
         targets: &In<'_>,
         vocab: usize,
         ignore: Option<u32>,
-        rows: usize,
-    ) -> Result<(u32, u32, bool), OjasError> {
+    ) -> Result<(u32, u32), OjasError> {
         let ids = self.ids(op, targets)?;
         let valid = valid_targets(op, ids, vocab, ignore)?;
-        let any_ignored = (valid as usize) < rows;
-        Ok((ignore.unwrap_or(0), valid, any_ignored))
+        Ok((ignore.unwrap_or(0), valid))
     }
 }
 
@@ -3274,16 +3272,13 @@ impl BackendModule for WgpuBackend {
         let (rows, vocab) = (d.rows, d.vocab);
         let lv = self.placed(op, logits)?;
         let tv = self.placed(op, targets)?;
-        let (ignore, valid, any_ignored) = self.ce_targets(op, &tv, vocab, ignore_index, rows)?;
+        let (ignore, valid) = self.ce_targets(op, &tv, vocab, ignore_index)?;
         let grid = self.groups(rows)?;
         self.fits(op, rows)?;
         let (y, yb) = self.out(op, &[])?;
         let mut job = self.job(op);
         let lb = bind(op, &mut job, &lv)?;
         let tb = bind(op, &mut job, &tv)?;
-        if any_ignored {
-            self.check_finite(op, &mut job, &lb, lv.elems)?;
-        }
         let row_loss = job.scratch((rows as u64) * 4)?;
         let denom = valid as f32;
         job.dispatch(
@@ -3323,15 +3318,12 @@ impl BackendModule for WgpuBackend {
         let (rows, vocab) = (d.rows, d.vocab);
         let lv = self.placed(op, logits)?;
         let tv = self.placed(op, targets)?;
-        let (ignore, valid, any_ignored) = self.ce_targets(op, &tv, vocab, ignore_index, rows)?;
+        let (ignore, valid) = self.ce_targets(op, &tv, vocab, ignore_index)?;
         let grid = self.groups(rows)?;
         let (y, yb) = self.out(op, lv.shape())?;
         let mut job = self.job(op);
         let lb = bind(op, &mut job, &lv)?;
         let tb = bind(op, &mut job, &tv)?;
-        if any_ignored {
-            self.check_finite(op, &mut job, &lb, lv.elems)?;
-        }
         job.dispatch(
             &CE_BWD,
             &[
