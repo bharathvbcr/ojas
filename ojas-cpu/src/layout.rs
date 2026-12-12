@@ -241,6 +241,11 @@ pub(crate) fn fill(
             let out = Scratch::<f32>::try_extend(n, budget, |v| v.resize(n, value))?;
             Tensor::from_scratch(out, shape)
         }
+        DType::F64 => {
+            let mut out = Tensor::zeros(shape, DType::F64, budget)?;
+            out.f64_slice_mut()?.fill(f64::from(value));
+            Ok(out)
+        }
         DType::U32 => {
             let out = Scratch::<u32>::try_extend(n, budget, |v| v.resize(n, value as u32))?;
             Tensor::from_scratch(out, shape)
@@ -250,11 +255,51 @@ pub(crate) fn fill(
             out.bf16_slice_mut()?.fill((value.to_bits() >> 16) as u16);
             Ok(out)
         }
-        got => Err(OjasError::Dtype {
-            op,
-            expected: DType::F32,
-            got,
-        }),
+        DType::F16 => {
+            let mut out = Tensor::zeros(shape, DType::F16, budget)?;
+            out.f16_slice_mut()?.fill(ojas_core::f32_to_f16(value));
+            Ok(out)
+        }
+        DType::I8 => {
+            let mut out = Tensor::zeros(shape, DType::I8, budget)?;
+            out.i8_slice_mut()?.fill(value as i8);
+            Ok(out)
+        }
+        DType::I16 => {
+            let mut out = Tensor::zeros(shape, DType::I16, budget)?;
+            out.i16_slice_mut()?.fill(value as i16);
+            Ok(out)
+        }
+        DType::I32 => {
+            let mut out = Tensor::zeros(shape, DType::I32, budget)?;
+            out.i32_slice_mut()?.fill(value as i32);
+            Ok(out)
+        }
+        DType::I64 => {
+            let mut out = Tensor::zeros(shape, DType::I64, budget)?;
+            out.i64_slice_mut()?.fill(value as i64);
+            Ok(out)
+        }
+        DType::U8 => {
+            let mut out = Tensor::zeros(shape, DType::U8, budget)?;
+            out.u8_slice_mut()?.fill(value as u8);
+            Ok(out)
+        }
+        DType::Bool => {
+            let mut out = Tensor::zeros(shape, DType::Bool, budget)?;
+            out.bool_slice_mut()?.fill(u8::from(value != 0.0));
+            Ok(out)
+        }
+        DType::Fp8E4M3 => {
+            let mut out = Tensor::zeros(shape, DType::Fp8E4M3, budget)?;
+            out.fp8_slice_mut()?.fill(ojas_core::f32_to_fp8_e4m3(value));
+            Ok(out)
+        }
+        DType::Fp8E5M2 => {
+            let mut out = Tensor::zeros(shape, DType::Fp8E5M2, budget)?;
+            out.fp8_slice_mut()?.fill(ojas_core::f32_to_fp8_e5m2(value));
+            Ok(out)
+        }
     }
 }
 

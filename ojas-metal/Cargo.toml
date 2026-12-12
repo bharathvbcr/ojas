@@ -12,6 +12,9 @@ default = ["metal"]
 # GPU code. Without it, or on a target other than macOS, the crate builds a
 # stub whose `MetalBackend::new` returns `OjasError::Unsupported`.
 metal = ["dep:tessl"]
+# Pluggable MPSGraph vendor operator bridge for OpRegistry (general matmul,
+# reductions, Conv3d, RNN/LSTM/GRU, Dropout, MSE/BCE/KLDiv, F16/FP8).
+mpsgraph = []
 
 [dependencies]
 ojas-core = { path = "../ojas-core" }

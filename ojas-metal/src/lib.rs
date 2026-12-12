@@ -36,6 +36,8 @@ mod gemma_ops;
 mod layout;
 mod link;
 mod memory;
+#[cfg(feature = "mpsgraph")]
+mod mpsgraph_bridge;
 mod permute;
 
 pub use backend::{
@@ -43,6 +45,8 @@ pub use backend::{
 };
 pub use link::{Conv2dTensorOps, UploadCounts, WaitCounts};
 pub use memory::MetalMemory;
+#[cfg(feature = "mpsgraph")]
+pub use mpsgraph_bridge::MpsGraphBridge;
 
 #[cfg(all(target_os = "macos", feature = "metal"))]
 mod device;

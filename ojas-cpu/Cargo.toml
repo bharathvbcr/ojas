@@ -11,6 +11,9 @@ description = "CPU reference backend. Lane A."
 # Non-macOS vendor CBLAS (`cblas_sgemm`, `cblas_ssyrk`) for Fast-tier f32 GEMM
 # and Gram products. Links OpenBLAS by default (`OJAS_CBLAS_LIB` to override).
 cblas = ["ojas-core/cblas", "ojas-simd/cblas"]
+# Pluggable oneDNN vendor operator bridge for OpRegistry (general matmul,
+# reductions, Conv3d, RNN/LSTM/GRU, Dropout, MSE/BCE/KLDiv, F16/FP8).
+onednn = []
 
 [dependencies]
 ojas-core = { path = "../ojas-core" }
