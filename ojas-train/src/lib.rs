@@ -31,6 +31,8 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "dist")]
+pub mod dist;
 pub mod lappi;
 
 pub use ojas_io::sha256;

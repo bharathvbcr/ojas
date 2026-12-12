@@ -3118,7 +3118,10 @@ impl BackendCore for MetalBackend {
     ) -> Result<Option<u64>, OjasError> {
         const OP: &str = "optimizer_scratch_bytes";
         match kind {
-            OptimizerKind::AdamW => Ok(Some(0)),
+            OptimizerKind::AdamW
+            | OptimizerKind::Sgd
+            | OptimizerKind::Adam
+            | OptimizerKind::Rmsprop => Ok(Some(0)),
             OptimizerKind::MuonNs5 => muon_scratch_elems(OP, rows, cols)?
                 .checked_mul(4)
                 .map(|b| Some(b as u64))

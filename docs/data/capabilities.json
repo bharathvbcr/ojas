@@ -9,7 +9,7 @@
     "implementations": {
       "cpu": {
         "crate": "ojas-cpu",
-        "implemented": 133,
+        "implemented": 136,
         "refusing_defaults": [],
         "trait_defaults": [
           "argmax_rows",
@@ -34,6 +34,7 @@
         "crate": "ojas-metal",
         "implemented": 120,
         "refusing_defaults": [
+          "adam_step",
           "div_backward",
           "div_forward",
           "dropout_backward",
@@ -51,12 +52,15 @@
           "mse_loss_forward",
           "pow_backward",
           "pow_forward",
+          "rmsprop_step",
+          "sgd_step",
           "sqrt_backward",
           "sqrt_forward",
           "sub_backward",
           "sub_forward"
         ],
         "trait_defaults": [
+          "adam_step",
           "adamw_step_scaled",
           "autocast_mode",
           "autocast_region",
@@ -81,7 +85,9 @@
           "native_bf16_compute",
           "pow_backward",
           "pow_forward",
+          "rmsprop_step",
           "scan_f32_grads",
+          "sgd_step",
           "sqrt_backward",
           "sqrt_forward",
           "sub_backward",
@@ -90,7 +96,7 @@
       },
       "wgpu": {
         "crate": "ojas-wgpu",
-        "implemented": 114,
+        "implemented": 117,
         "refusing_defaults": [
           "dequant_affine_bf16",
           "div_backward",
@@ -155,6 +161,7 @@
       }
     },
     "refusing_trait_defaults": [
+      "adam_step",
       "attention_backward",
       "attention_forward",
       "attention_forward_saving",
@@ -226,6 +233,7 @@
       "relu_backward",
       "relu_forward",
       "rms_qkv_norm_forward",
+      "rmsprop_step",
       "rope_interleaved_backward",
       "rope_interleaved_forward",
       "rope_partial_backward",
@@ -233,6 +241,7 @@
       "scale_forward",
       "seq_mean_backward",
       "seq_mean_forward",
+      "sgd_step",
       "sigmoid_backward",
       "sigmoid_forward",
       "slice",
@@ -246,7 +255,7 @@
       "tanh_backward",
       "tanh_forward"
     ],
-    "total_methods": 149
+    "total_methods": 152
   },
   "extensions": [
     {

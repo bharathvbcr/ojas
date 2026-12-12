@@ -12,7 +12,10 @@ mod common;
 use std::sync::Arc;
 
 use common::*;
-use ojas_core::{BackendCore, BackendFloat, BackendModule, Budget, OjasError, Tensor};
+use ojas_core::{
+    AdamConfig, BackendCore, BackendFloat, BackendModule, Budget, OjasError, RmspropConfig,
+    SgdConfig, Tensor,
+};
 use ojas_test_support::refusal::refuses_and_leaves_live_unchanged;
 use ojas_wgpu::WgpuBackend;
 
@@ -254,6 +257,15 @@ fn reported_optimizer_scratch_bounds_the_measured_peak() {
                         0,
                         AdamWConfig::nanolab(1e-3, 0.0),
                     )
+                    .unwrap(),
+                OptimizerKind::Sgd => g
+                    .sgd_step(&mut p, &grad, Some(&mut m1), SgdConfig::new(1e-3))
+                    .unwrap(),
+                OptimizerKind::Adam => g
+                    .adam_step(&mut p, &grad, &mut m1, &mut m2, 0, AdamConfig::new(1e-3))
+                    .unwrap(),
+                OptimizerKind::Rmsprop => g
+                    .rmsprop_step(&mut p, &grad, &mut m2, None, None, RmspropConfig::new(1e-3))
                     .unwrap(),
             }
             g.sync().unwrap();

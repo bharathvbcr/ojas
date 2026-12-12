@@ -74,7 +74,8 @@ use crate::linalg::{
 };
 use crate::norm::{rms_backward, rms_forward, rope_backward, rope_forward};
 use crate::optim::{
-    adamw_in_place, check_muon, grad_norm, muon_ns5, muon_scratch, scale_in_place, AdamCoeffs,
+    adam_in_place, adamw_in_place, check_muon, grad_norm, muon_ns5, muon_scratch, rmsprop_in_place,
+    scale_in_place, sgd_in_place, AdamCoeffs,
 };
 use crate::pointwise::{
     add_backward, add_forward, ce_input, cross_entropy_grad, embedding_backward, embedding_forward,
@@ -94,9 +95,10 @@ use crate::validate::{
 };
 use crate::vision_ops;
 use ojas_core::{
-    adamw_step_dims, clip_grad_norm_dims, cross_entropy_mean_backward_dims,
+    adam_step_dims, adamw_step_dims, clip_grad_norm_dims, cross_entropy_mean_backward_dims,
     cross_entropy_mean_forward_dims, embedding_backward_dims, embedding_forward_dims,
-    muon_ns5_step_dims, MuonDims, Scratch,
+    muon_ns5_step_dims, rmsprop_step_dims, sgd_step_dims, AdamConfig, MuonDims, RmspropConfig,
+    Scratch, SgdConfig,
 };
 
 /// CPU backend. [`CpuBackend::new`] uses one thread.
@@ -600,7 +602,10 @@ impl BackendCore for CpuBackend {
         cols: usize,
     ) -> Result<Option<u64>, OjasError> {
         match kind {
-            OptimizerKind::AdamW => Ok(Some(0)),
+            OptimizerKind::AdamW
+            | OptimizerKind::Sgd
+            | OptimizerKind::Adam
+            | OptimizerKind::Rmsprop => Ok(Some(0)),
             OptimizerKind::MuonNs5 => self
                 .muon_headroom("optimizer_scratch_bytes", rows, cols)
                 .map(Some),
@@ -2320,6 +2325,77 @@ impl BackendModule for CpuBackend {
         }
         momentum.write_f32(&new_m)?;
         Ok(())
+    }
+
+    fn sgd_step(
+        &self,
+        param: &mut Tensor,
+        grad: &Tensor,
+        momentum: Option<&mut Tensor>,
+        config: SgdConfig,
+    ) -> Result<(), OjasError> {
+        const OP: &str = "sgd_step";
+        let n = sgd_step_dims(param, grad, momentum.as_deref())?;
+        let exec = self.exec();
+        let mut inputs: Vec<&Tensor> = Vec::with_capacity(3);
+        inputs.push(&*param);
+        inputs.push(grad);
+        if let Some(m) = momentum.as_deref() {
+            inputs.push(m);
+        }
+        f32_layouts(OP, exec, &inputs)?;
+        sgd_in_place(OP, exec, n, param, grad, momentum, config)
+    }
+
+    fn adam_step(
+        &self,
+        param: &mut Tensor,
+        grad: &Tensor,
+        moment1: &mut Tensor,
+        moment2: &mut Tensor,
+        step: u64,
+        config: AdamConfig,
+    ) -> Result<(), OjasError> {
+        const OP: &str = "adam_step";
+        let n = adam_step_dims(param, grad, moment1, moment2)?;
+        let exec = self.exec();
+        let inputs = [&*param, grad, &*moment1, &*moment2];
+        f32_layouts(OP, exec, &inputs)?;
+        adam_in_place(OP, exec, n, param, grad, moment1, moment2, step, config)
+    }
+
+    fn rmsprop_step(
+        &self,
+        param: &mut Tensor,
+        grad: &Tensor,
+        square_avg: &mut Tensor,
+        momentum: Option<&mut Tensor>,
+        grad_avg: Option<&mut Tensor>,
+        config: RmspropConfig,
+    ) -> Result<(), OjasError> {
+        const OP: &str = "rmsprop_step";
+        let n = rmsprop_step_dims(
+            param,
+            grad,
+            square_avg,
+            momentum.as_deref(),
+            grad_avg.as_deref(),
+        )?;
+        let exec = self.exec();
+        let mut inputs: Vec<&Tensor> = Vec::with_capacity(5);
+        inputs.push(&*param);
+        inputs.push(grad);
+        inputs.push(&*square_avg);
+        if let Some(m) = momentum.as_deref() {
+            inputs.push(m);
+        }
+        if let Some(g) = grad_avg.as_deref() {
+            inputs.push(g);
+        }
+        f32_layouts(OP, exec, &inputs)?;
+        rmsprop_in_place(
+            OP, exec, n, param, grad, square_avg, momentum, grad_avg, config,
+        )
     }
 
     fn linear_cross_entropy_mean(

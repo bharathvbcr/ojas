@@ -652,11 +652,249 @@ impl AdamWConfig {
     }
 }
 
+/// Configuration for [`crate::BackendModule::sgd_step`] matching `torch.optim.SGD`.
+///
+/// Order:
+/// 1. Coupled L2 weight decay: `d_p = grad + weight_decay * param` (if `weight_decay != 0`).
+/// 2. Momentum (if `momentum != 0`):
+///    - `buf = d_p` if `first_step`, else `buf = momentum * buf + (1 - dampening) * d_p`.
+///    - `d_p = d_p + momentum * buf` if `nesterov`, else `d_p = buf`.
+/// 3. Parameter update: `param = param - lr * d_p`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SgdConfig {
+    pub lr: f64,
+    pub momentum: f64,
+    pub dampening: f64,
+    pub weight_decay: f64,
+    pub nesterov: bool,
+    /// When `true` and `momentum != 0`, initializes the momentum buffer to `d_p`
+    /// without multiplying by `(1 - dampening)`, matching PyTorch's first step.
+    pub first_step: bool,
+}
+
+impl SgdConfig {
+    pub fn new(lr: f64) -> Self {
+        Self {
+            lr,
+            momentum: 0.0,
+            dampening: 0.0,
+            weight_decay: 0.0,
+            nesterov: false,
+            first_step: false,
+        }
+    }
+}
+
+/// Validate [`SgdConfig`] before any parameter or momentum update.
+pub fn check_sgd(config: SgdConfig, has_momentum_buf: bool) -> Result<(), OjasError> {
+    const OP: &str = "sgd_step";
+    let scalars = [
+        config.lr,
+        config.momentum,
+        config.dampening,
+        config.weight_decay,
+    ];
+    if scalars.iter().any(|v| !v.is_finite()) {
+        return Err(OjasError::NonFinite { op: OP });
+    }
+    for (name, value) in [
+        ("lr", config.lr),
+        ("momentum", config.momentum),
+        ("weight_decay", config.weight_decay),
+    ] {
+        if value < 0.0 {
+            return Err(OjasError::OutOfRange {
+                op: OP,
+                detail: format!("{name} {value} is negative"),
+            });
+        }
+    }
+    if config.nesterov && (config.momentum <= 0.0 || config.dampening != 0.0) {
+        return Err(OjasError::OutOfRange {
+            op: OP,
+            detail: "nesterov momentum requires momentum > 0 and dampening == 0".to_string(),
+        });
+    }
+    if config.momentum > 0.0 && !has_momentum_buf {
+        return Err(OjasError::OutOfRange {
+            op: OP,
+            detail: "sgd_step with momentum > 0 requires a momentum buffer tensor".to_string(),
+        });
+    }
+    Ok(())
+}
+
+/// Configuration for [`crate::BackendModule::adam_step`] matching `torch.optim.Adam`
+/// (coupled L2 weight decay).
+///
+/// Order:
+/// 1. Coupled L2 decay: `g = grad + weight_decay * param` (if `weight_decay != 0`).
+/// 2. `m = beta1 * m + (1 - beta1) * g`, `v = beta2 * v + (1 - beta2) * g * g`.
+/// 3. `denom = sqrt(v) / sqrt(1 - beta2^step) + eps`.
+/// 4. `param = param - (lr / (1 - beta1^step)) * m / denom`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct AdamConfig {
+    pub lr: f64,
+    pub beta1: f64,
+    pub beta2: f64,
+    pub eps: f64,
+    pub weight_decay: f64,
+}
+
+impl AdamConfig {
+    pub fn new(lr: f64) -> Self {
+        Self {
+            lr,
+            beta1: 0.9,
+            beta2: 0.999,
+            eps: 1e-8,
+            weight_decay: 0.0,
+        }
+    }
+}
+
+/// Validate [`AdamConfig`] and form `(next_step, bc1, bc2)`.
+pub fn check_adam(config: AdamConfig, step: u64) -> Result<(u64, f64, f64), OjasError> {
+    const OP: &str = "adam_step";
+    let scalars = [
+        config.lr,
+        config.beta1,
+        config.beta2,
+        config.eps,
+        config.weight_decay,
+    ];
+    if scalars.iter().any(|value| !value.is_finite()) {
+        return Err(OjasError::NonFinite { op: OP });
+    }
+    if !(config.beta1 >= 0.0 && config.beta1 < 1.0 && config.beta2 >= 0.0 && config.beta2 < 1.0) {
+        return Err(OjasError::OutOfRange {
+            op: OP,
+            detail: "adam beta must be in [0, 1)".to_string(),
+        });
+    }
+    if config.eps <= 0.0 {
+        return Err(OjasError::OutOfRange {
+            op: OP,
+            detail: "adam eps must be > 0".to_string(),
+        });
+    }
+    for (name, value) in [("lr", config.lr), ("weight_decay", config.weight_decay)] {
+        if value < 0.0 {
+            return Err(OjasError::OutOfRange {
+                op: OP,
+                detail: format!("{name} {value} is negative"),
+            });
+        }
+    }
+    let next = next_step(step)?;
+    let bc1 = 1.0 - pow_u64(config.beta1, next);
+    let bc2 = 1.0 - pow_u64(config.beta2, next);
+    if !(bc1.is_finite() && bc2.is_finite() && bc1 > 0.0 && bc2 > 0.0) {
+        return Err(OjasError::OutOfRange {
+            op: OP,
+            detail: "adam bias correction is not a positive finite value".to_string(),
+        });
+    }
+    Ok((next, bc1, bc2))
+}
+
+/// Configuration for [`crate::BackendModule::rmsprop_step`] matching `torch.optim.RMSprop`.
+///
+/// Order:
+/// 1. Coupled L2 decay: `g = grad + weight_decay * param` (if `weight_decay != 0`).
+/// 2. `square_avg = alpha * square_avg + (1 - alpha) * g * g`.
+/// 3. If `centered`: `grad_avg = alpha * grad_avg + (1 - alpha) * g`,
+///    `avg = sqrt(max(square_avg - grad_avg^2, 0)) + eps`; else `avg = sqrt(square_avg) + eps`.
+/// 4. If `momentum > 0`: `buf = momentum * buf + g / avg`, `param = param - lr * buf`;
+///    else `param = param - lr * g / avg`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RmspropConfig {
+    pub lr: f64,
+    pub alpha: f64,
+    pub eps: f64,
+    pub weight_decay: f64,
+    pub momentum: f64,
+    pub centered: bool,
+}
+
+impl RmspropConfig {
+    pub fn new(lr: f64) -> Self {
+        Self {
+            lr,
+            alpha: 0.99,
+            eps: 1e-8,
+            weight_decay: 0.0,
+            momentum: 0.0,
+            centered: false,
+        }
+    }
+}
+
+/// Validate [`RmspropConfig`] before any parameter or state update.
+pub fn check_rmsprop(
+    config: RmspropConfig,
+    has_momentum_buf: bool,
+    has_grad_avg: bool,
+) -> Result<(), OjasError> {
+    const OP: &str = "rmsprop_step";
+    let scalars = [
+        config.lr,
+        config.alpha,
+        config.eps,
+        config.weight_decay,
+        config.momentum,
+    ];
+    if scalars.iter().any(|v| !v.is_finite()) {
+        return Err(OjasError::NonFinite { op: OP });
+    }
+    for (name, value) in [
+        ("lr", config.lr),
+        ("weight_decay", config.weight_decay),
+        ("momentum", config.momentum),
+    ] {
+        if value < 0.0 {
+            return Err(OjasError::OutOfRange {
+                op: OP,
+                detail: format!("{name} {value} is negative"),
+            });
+        }
+    }
+    if !(config.alpha >= 0.0 && config.alpha < 1.0) {
+        return Err(OjasError::OutOfRange {
+            op: OP,
+            detail: "rmsprop alpha must be in [0, 1)".to_string(),
+        });
+    }
+    if config.eps <= 0.0 {
+        return Err(OjasError::OutOfRange {
+            op: OP,
+            detail: "rmsprop eps must be > 0".to_string(),
+        });
+    }
+    if config.momentum > 0.0 && !has_momentum_buf {
+        return Err(OjasError::OutOfRange {
+            op: OP,
+            detail: "rmsprop_step with momentum > 0 requires a momentum buffer tensor".to_string(),
+        });
+    }
+    if config.centered && !has_grad_avg {
+        return Err(OjasError::OutOfRange {
+            op: OP,
+            detail: "rmsprop_step with centered == true requires a grad_avg buffer tensor"
+                .to_string(),
+        });
+    }
+    Ok(())
+}
+
 /// Which optimizer call [`crate::BackendCore::optimizer_scratch_bytes`] sizes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OptimizerKind {
     AdamW,
     MuonNs5,
+    Sgd,
+    Adam,
+    Rmsprop,
 }
 
 /// Precision of the Newton-Schulz iterate in [`crate::BackendModule::muon_ns5_step`].
@@ -1319,13 +1557,16 @@ pub trait BackendCore {
     fn autocast_region(&self, mode: AutocastMode) -> Result<AutocastGuard, OjasError> {
         match mode {
             AutocastMode::Off => Ok(AutocastGuard::noop()),
-            AutocastMode::Bf16 => Err(OjasError::Unsupported {
-                op: "autocast_region",
-                detail: format!(
-                    "{:?} backend has no bf16 autocast region; wrap it in Autocast",
-                    self.id()
-                ),
-            }),
+            AutocastMode::Bf16 | AutocastMode::F16 | AutocastMode::Fp8 => {
+                Err(OjasError::Unsupported {
+                    op: "autocast_region",
+                    detail: format!(
+                        "{:?} backend has no {:?} autocast region; wrap it in Autocast",
+                        self.id(),
+                        mode
+                    ),
+                })
+            }
         }
     }
 
@@ -3149,6 +3390,53 @@ pub trait BackendModule: BackendCore {
         config: MuonNs5Config,
     ) -> Result<(), OjasError>;
 
+    /// One parameter SGD update matching `torch.optim.SGD`.
+    /// [`crate::sgd_step_dims`] validates the shapes and [`crate::check_sgd`] validates the config.
+    /// The default refuses with [`OjasError::Unsupported`].
+    fn sgd_step(
+        &self,
+        param: &mut Tensor,
+        grad: &Tensor,
+        momentum: Option<&mut Tensor>,
+        config: SgdConfig,
+    ) -> Result<(), OjasError> {
+        let _ = (param, grad, momentum, config);
+        Err(unsupported_op(self.id(), "sgd_step"))
+    }
+
+    /// One parameter Adam update (coupled L2 weight decay) matching `torch.optim.Adam`.
+    /// `step` is the count before this update; [`crate::adam_step_dims`] validates the shapes
+    /// and [`crate::check_adam`] validates the config. The default refuses with
+    /// [`OjasError::Unsupported`].
+    fn adam_step(
+        &self,
+        param: &mut Tensor,
+        grad: &Tensor,
+        moment1: &mut Tensor,
+        moment2: &mut Tensor,
+        step: u64,
+        config: AdamConfig,
+    ) -> Result<(), OjasError> {
+        let _ = (param, grad, moment1, moment2, step, config);
+        Err(unsupported_op(self.id(), "adam_step"))
+    }
+
+    /// One parameter RMSprop update matching `torch.optim.RMSprop`.
+    /// [`crate::rmsprop_step_dims`] validates the shapes and [`crate::check_rmsprop`] validates
+    /// the config. The default refuses with [`OjasError::Unsupported`].
+    fn rmsprop_step(
+        &self,
+        param: &mut Tensor,
+        grad: &Tensor,
+        square_avg: &mut Tensor,
+        momentum: Option<&mut Tensor>,
+        grad_avg: Option<&mut Tensor>,
+        config: RmspropConfig,
+    ) -> Result<(), OjasError> {
+        let _ = (param, grad, square_avg, momentum, grad_avg, config);
+        Err(unsupported_op(self.id(), "rmsprop_step"))
+    }
+
     /// Mean cross-entropy of `input @ weight^T` without materializing the
     /// `[N, V]` logits, plus the gradients `grads` asks for: each of
     /// [`LinearCe`]'s gradients is present exactly when its flag is set, and
@@ -3517,6 +3805,9 @@ macro_rules! with_backend_methods {
             op fn adamw_step(&self, param: &mut $crate::Tensor, grad: &$crate::Tensor, moment1: &mut $crate::Tensor, moment2: &mut $crate::Tensor, step: u64, config: $crate::AdamWConfig) -> Result<(), $crate::OjasError>;
             op fn adamw_step_batch(&self, entries: &mut [$crate::AdamWBatchEntry<'_>], step: u64, grad_scale: f32) -> Result<(), $crate::OjasError>;
             op fn muon_ns5_step(&self, param: &mut $crate::Tensor, grad: &$crate::Tensor, momentum: &mut $crate::Tensor, config: $crate::MuonNs5Config) -> Result<(), $crate::OjasError>;
+            op fn sgd_step(&self, param: &mut $crate::Tensor, grad: &$crate::Tensor, momentum: Option<&mut $crate::Tensor>, config: $crate::SgdConfig) -> Result<(), $crate::OjasError>;
+            op fn adam_step(&self, param: &mut $crate::Tensor, grad: &$crate::Tensor, moment1: &mut $crate::Tensor, moment2: &mut $crate::Tensor, step: u64, config: $crate::AdamConfig) -> Result<(), $crate::OjasError>;
+            op fn rmsprop_step(&self, param: &mut $crate::Tensor, grad: &$crate::Tensor, square_avg: &mut $crate::Tensor, momentum: Option<&mut $crate::Tensor>, grad_avg: Option<&mut $crate::Tensor>, config: $crate::RmspropConfig) -> Result<(), $crate::OjasError>;
             pure fn optimizer_scratch_bytes(&self, kind: $crate::OptimizerKind, rows: usize, cols: usize) -> Result<Option<u64>, $crate::OjasError>;
             op fn sync(&self) -> Result<(), $crate::OjasError>;
             op fn accumulate_grad(&self, acc: &mut $crate::Tensor, grad: &$crate::Tensor) -> Result<(), $crate::OjasError>;
@@ -3779,6 +4070,9 @@ macro_rules! emit_in_group {
     (module, adamw_step, $($then:tt)*) => { $($then)* };
     (module, adamw_step_batch, $($then:tt)*) => { $($then)* };
     (module, muon_ns5_step, $($then:tt)*) => { $($then)* };
+    (module, sgd_step, $($then:tt)*) => { $($then)* };
+    (module, adam_step, $($then:tt)*) => { $($then)* };
+    (module, rmsprop_step, $($then:tt)*) => { $($then)* };
     (module, linear_cross_entropy_mean, $($then:tt)*) => { $($then)* };
     (module, cached_attention_forward, $($then:tt)*) => { $($then)* };
     (module, kv_cache_write, $($then:tt)*) => { $($then)* };
@@ -4885,6 +5179,9 @@ pub(crate) mod tests {
             op(backend.adamw_step(&mut m, &t, &mut m2, &mut m3, 0, adamw)),
             op(backend.adamw_step_batch(&mut [], 0, 1.0)),
             op(backend.muon_ns5_step(&mut m, &t, &mut m2, muon)),
+            op(backend.sgd_step(&mut m, &t, None, SgdConfig::new(1e-2))),
+            op(backend.adam_step(&mut m, &t, &mut m2, &mut m3, 0, AdamConfig::new(1e-3))),
+            op(backend.rmsprop_step(&mut m, &t, &mut m2, None, None, RmspropConfig::new(1e-2))),
             op(backend.optimizer_scratch_bytes(OptimizerKind::MuonNs5, 1, 1)),
             op(backend.sync()),
             op(backend.accumulate_grad(&mut m, &t)),
@@ -5030,6 +5327,9 @@ pub(crate) mod tests {
             "adamw_step",
             "adamw_step_batch",
             "muon_ns5_step",
+            "sgd_step",
+            "adam_step",
+            "rmsprop_step",
             "optimizer_scratch_bytes",
             "sync",
             "accumulate_grad",
@@ -5274,6 +5574,9 @@ pub(crate) mod tests {
                     "adamw_step",
                     "adamw_step_batch",
                     "muon_ns5_step",
+                    "sgd_step",
+                    "adam_step",
+                    "rmsprop_step",
                     "linear_cross_entropy_mean",
                     "cached_attention_forward",
                     "kv_cache_write",
@@ -5633,6 +5936,21 @@ pub(crate) mod tests {
         refused(
             backend.softmax_backward(&x, &x).map(drop),
             "softmax_backward",
+        );
+        let mut p = x.clone();
+        let mut s1 = x.clone();
+        let mut s2 = x.clone();
+        refused(
+            backend.sgd_step(&mut p, &x, None, SgdConfig::new(1e-2)),
+            "sgd_step",
+        );
+        refused(
+            backend.adam_step(&mut p, &x, &mut s1, &mut s2, 0, AdamConfig::new(1e-3)),
+            "adam_step",
+        );
+        refused(
+            backend.rmsprop_step(&mut p, &x, &mut s1, None, None, RmspropConfig::new(1e-2)),
+            "rmsprop_step",
         );
         refused(
             backend
