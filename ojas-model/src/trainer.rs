@@ -201,6 +201,8 @@ impl TrainConfig {
         let autocast = match self.autocast {
             AutocastMode::Off => "",
             AutocastMode::Bf16 => "\"autocast\":\"bf16\",",
+            AutocastMode::F16 => "\"autocast\":\"f16\",",
+            AutocastMode::Fp8 => "\"autocast\":\"fp8\",",
         };
         // Absent when F32, for the same reason.
         let muon_ns5 = match self.muon_ns5 {
@@ -998,7 +1000,9 @@ impl<B: Backend> Trainer<B> {
     fn enter_autocast(backend: &B, mode: AutocastMode) -> Result<Option<AutocastGuard>, OjasError> {
         match mode {
             AutocastMode::Off => Ok(None),
-            AutocastMode::Bf16 => Ok(Some(backend.autocast_region(mode)?)),
+            AutocastMode::Bf16 | AutocastMode::F16 | AutocastMode::Fp8 => {
+                Ok(Some(backend.autocast_region(mode)?))
+            }
         }
     }
 

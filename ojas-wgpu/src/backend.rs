@@ -93,27 +93,28 @@
 use std::sync::Arc;
 
 use ojas_core::{
-    accumulate_grad_dims, adamw_step_dims, argmax_rows_dims, cached_attention_dims,
+    accumulate_grad_dims, adam_step_dims, adamw_step_dims, argmax_rows_dims, cached_attention_dims,
     cached_attention_partial_elems, causal_conv1d_silu_backward_dims,
     causal_conv1d_silu_forward_dims, causal_sdpa_backward_dims, causal_sdpa_forward_dims,
-    checked_product, clip_grad_norm_dims, clip_scale, cross_entropy_mean_backward_dims,
-    cross_entropy_mean_forward_dims, embedding_backward_dims, embedding_forward_dims,
-    gated_rms_norm_backward_dims, gated_rms_norm_forward_dims, gdn_log_decay_backward_dims,
-    gdn_log_decay_forward_dims, kv_cache_write_dims, linear_backward_dims, linear_ce_dims,
-    linear_forward_dims, mul_backward_dims, mul_forward_dims, muon_ns5_step_dims,
-    per_head_sigmoid_gate_backward_dims, per_head_sigmoid_gate_forward_dims, permute_dims,
-    refuse_bf16_table, require_ns5, residual_add_backward_dims, residual_add_forward_dims,
-    rms_norm_backward_dims, rms_norm_forward_dims, rms_qk_norm_backward_dims,
-    rms_qk_norm_forward_dims, rope_half_split_backward_dims, rope_half_split_forward_dims,
-    rope_partial_backward_dims, rope_partial_forward_dims, scale_grad_dims, sdpa_scale,
-    sigmoid_backward_dims, sigmoid_forward_dims, silu_backward_dims, silu_forward_dims,
-    topk_rows_dims, value_residual_blend_backward_dims, value_residual_blend_forward_dims,
-    AdamWConfig, AdamWScalars, AffineGrad, AttentionGrad, AttentionOpts, BackendCapabilities,
-    BackendCore, BackendFloat, BackendId, BackendInt, BackendModule, BatchNormOut, Budget, CeChunk,
-    CeGrads, Conv2dParams, ConvGrad, ConvTranspose2dParams, DType, GatedRmsGrad, GdnDecayGrad,
-    LinearCe, MuonNs5Config, Ns5Precision, Numerics, OjasError, OptimizerKind, PartialRopeDims,
-    PerHeadGateGrad, RmsDims, RopeDims, RopeLayout, SdpaDims, Tensor, ValueResidualGrad,
-    MUON_NS5_A, MUON_NS5_B, MUON_NS5_C, MUON_NS_EPS,
+    check_adam, check_rmsprop, check_sgd, checked_product, clip_grad_norm_dims, clip_scale,
+    cross_entropy_mean_backward_dims, cross_entropy_mean_forward_dims, embedding_backward_dims,
+    embedding_forward_dims, gated_rms_norm_backward_dims, gated_rms_norm_forward_dims,
+    gdn_log_decay_backward_dims, gdn_log_decay_forward_dims, kv_cache_write_dims,
+    linear_backward_dims, linear_ce_dims, linear_forward_dims, mul_backward_dims, mul_forward_dims,
+    muon_ns5_step_dims, per_head_sigmoid_gate_backward_dims, per_head_sigmoid_gate_forward_dims,
+    permute_dims, refuse_bf16_table, require_ns5, residual_add_backward_dims,
+    residual_add_forward_dims, rms_norm_backward_dims, rms_norm_forward_dims,
+    rms_qk_norm_backward_dims, rms_qk_norm_forward_dims, rmsprop_step_dims,
+    rope_half_split_backward_dims, rope_half_split_forward_dims, rope_partial_backward_dims,
+    rope_partial_forward_dims, scale_grad_dims, sdpa_scale, sgd_step_dims, sigmoid_backward_dims,
+    sigmoid_forward_dims, silu_backward_dims, silu_forward_dims, topk_rows_dims,
+    value_residual_blend_backward_dims, value_residual_blend_forward_dims, AdamConfig, AdamWConfig,
+    AdamWScalars, AffineGrad, AttentionGrad, AttentionOpts, BackendCapabilities, BackendCore,
+    BackendFloat, BackendId, BackendInt, BackendModule, BatchNormOut, Budget, CeChunk, CeGrads,
+    Conv2dParams, ConvGrad, ConvTranspose2dParams, DType, GatedRmsGrad, GdnDecayGrad, LinearCe,
+    MuonNs5Config, Ns5Precision, Numerics, OjasError, OptimizerKind, PartialRopeDims,
+    PerHeadGateGrad, RmsDims, RmspropConfig, RopeDims, RopeLayout, SdpaDims, SgdConfig, Tensor,
+    ValueResidualGrad, MUON_NS5_A, MUON_NS5_B, MUON_NS5_C, MUON_NS_EPS,
 };
 use ojas_core::{
     chunked_gdn_backward_dims, chunked_gdn_forward_dims, GdnDims, GdnForward, GdnGrad, GdnInputs,
@@ -140,7 +141,7 @@ pub const WGPU_TOPK_MAX_K: usize = 1024;
 /// One fault bit per op, by index. The fault words hold a 128-bit mask
 /// ([`FAULT_OPS`]); `OP_NAMES` may grow to that many, and the build refuses
 /// more.
-const OP_NAMES: [&str; 102] = [
+const OP_NAMES: [&str; 105] = [
     "embedding_forward",
     "embedding_backward",
     "linear_forward",
@@ -243,6 +244,9 @@ const OP_NAMES: [&str; 102] = [
     "interpolate_bilinear_backward",
     "rope_interleaved_forward",
     "rope_interleaved_backward",
+    "sgd_step",
+    "adam_step",
+    "rmsprop_step",
 ];
 
 const _: () = assert!(
@@ -365,6 +369,9 @@ const BILINEAR_F: Op = Op(98);
 const BILINEAR_B: Op = Op(99);
 const ROPE_INT_F: Op = Op(100);
 const ROPE_INT_B: Op = Op(101);
+const SGD_OP: Op = Op(102);
+const ADAM_STD_OP: Op = Op(103);
+const RMSPROP_OP: Op = Op(104);
 
 const fn k(module: WgslModule, entry: &'static str, slots: &'static [Slot]) -> Kernel {
     Kernel {
@@ -561,6 +568,20 @@ const _: () = assert!(
 );
 const ADAM_CHECK: Kernel = k(Optim, "adam_check", &[R(2), W(5), W(6), W(7), W(8)]);
 const ADAM_APPLY: Kernel = k(Optim, "adam_apply", &[R(2), W(5), W(6), W(7), R(9)]);
+const SGD_CHECK: Kernel = k(Optim, "sgd_check", &[R(2), W(5), W(6), W(8)]);
+const SGD_APPLY: Kernel = k(Optim, "sgd_apply", &[R(2), W(5), W(6), R(9)]);
+const ADAM_STD_CHECK: Kernel = k(Optim, "adam_std_check", &[R(2), W(5), W(6), W(7), W(8)]);
+const ADAM_STD_APPLY: Kernel = k(Optim, "adam_std_apply", &[R(2), W(5), W(6), W(7), R(9)]);
+const RMSPROP_CHECK: Kernel = k(
+    Optim,
+    "rmsprop_check",
+    &[R(2), W(5), W(6), W(7), W(8), W(10)],
+);
+const RMSPROP_APPLY: Kernel = k(
+    Optim,
+    "rmsprop_apply",
+    &[R(2), W(5), W(6), W(7), R(9), W(10)],
+);
 const MUON_MOMENTUM: Kernel = k(Optim, "muon_momentum", &[R(2), R(3), W(5), W(6)]);
 const MUON_NORMALIZE: Kernel = k(Optim, "muon_normalize", &[R(2), W(5), R(9)]);
 const MUON_LINCOMB: Kernel = k(Optim, "muon_lincomb", &[R(2), R(3), W(5)]);
@@ -2582,7 +2603,10 @@ fn optimizer_scratch(kind: OptimizerKind, rows: usize, cols: usize) -> Result<u6
             .ok_or_else(overflow)
     };
     match kind {
-        OptimizerKind::AdamW => sum(&[Some(b), Some(16)]),
+        OptimizerKind::AdamW
+        | OptimizerKind::Sgd
+        | OptimizerKind::Adam
+        | OptimizerKind::Rmsprop => sum(&[Some(b), Some(16)]),
         OptimizerKind::MuonNs5 => {
             let r = rows.min(cols) as u64;
             let norm = norm_scratch(1, n.div_ceil(CHUNK as u64));
@@ -2715,6 +2739,9 @@ pub const WGPU_SUPPORTED_OPS: &[&str] = &[
     "adamw_step",
     "adamw_step_batch",
     "muon_ns5_step",
+    "sgd_step",
+    "adam_step",
+    "rmsprop_step",
     "sync",
     "accumulate_grad",
     "linear_accumulate",
@@ -4407,6 +4434,193 @@ impl BackendModule for WgpuBackend {
             &MUON_COMMIT,
             &[u(op, n)?],
             &[&new_p, &buf, &pb, &mb, &local],
+            grid,
+        )?;
+        job.commit()
+    }
+
+    fn sgd_step(
+        &self,
+        param: &mut Tensor,
+        grad: &Tensor,
+        momentum: Option<&mut Tensor>,
+        config: SgdConfig,
+    ) -> Result<(), OjasError> {
+        let op = SGD_OP;
+        let n = sgd_step_dims(param, grad, momentum.as_deref())?;
+        self.placed(op, param)?;
+        let gv = self.placed(op, grad)?;
+        if let Some(m) = momentum.as_deref() {
+            self.placed(op, m)?;
+        }
+        check_sgd(config, momentum.is_some())?;
+        let grid = self.lanes(n)?;
+        let flags = u32::from(config.weight_decay != 0.0)
+            | (u32::from(config.momentum != 0.0) << 1)
+            | (u32::from(config.nesterov) << 2)
+            | (u32::from(config.first_step) << 3);
+        let words = [
+            u(op, n)?,
+            (config.lr as f32).to_bits(),
+            (config.momentum as f32).to_bits(),
+            ((1.0 - config.dampening) as f32).to_bits(),
+            (config.weight_decay as f32).to_bits(),
+            flags,
+        ];
+        let pb = exclusive(op, param)?;
+        let mb = match momentum {
+            Some(m) => Some(exclusive(op, m)?),
+            None => None,
+        };
+        self.refuse_if_pending()?;
+        let mut job = self.job(op);
+        let gb = bind(op, &mut job, &gv)?;
+        let dummy = if mb.is_none() {
+            Some(job.scratch(4)?)
+        } else {
+            None
+        };
+        let mb_ref = mb.as_ref().unwrap_or_else(|| dummy.as_ref().unwrap());
+        let status = job.scratch(16)?;
+        job.clear(&status);
+        job.dispatch(&SGD_CHECK, &words, &[&gb, &pb, mb_ref, &status], grid)?;
+        job.dispatch(&SGD_APPLY, &words, &[&gb, &pb, mb_ref, &status], grid)?;
+        job.commit()
+    }
+
+    fn adam_step(
+        &self,
+        param: &mut Tensor,
+        grad: &Tensor,
+        moment1: &mut Tensor,
+        moment2: &mut Tensor,
+        step: u64,
+        config: AdamConfig,
+    ) -> Result<(), OjasError> {
+        let op = ADAM_STD_OP;
+        let n = adam_step_dims(param, grad, moment1, moment2)?;
+        self.placed(op, param)?;
+        let gv = self.placed(op, grad)?;
+        self.placed(op, moment1)?;
+        self.placed(op, moment2)?;
+        let (_next, bc1, bc2) = check_adam(config, step)?;
+        let grid = self.lanes(n)?;
+        let step_size = (config.lr / bc1) as f32;
+        let bc2_sqrt = bc2.sqrt() as f32;
+        let flags = u32::from(config.weight_decay != 0.0);
+        let words = [
+            u(op, n)?,
+            step_size.to_bits(),
+            bc2_sqrt.to_bits(),
+            (config.eps as f32).to_bits(),
+            (config.beta1 as f32).to_bits(),
+            ((1.0 - config.beta1) as f32).to_bits(),
+            (config.beta2 as f32).to_bits(),
+            ((1.0 - config.beta2) as f32).to_bits(),
+            (config.weight_decay as f32).to_bits(),
+            flags,
+        ];
+        let pb = exclusive(op, param)?;
+        let mb = exclusive(op, moment1)?;
+        let vb = exclusive(op, moment2)?;
+        self.refuse_if_pending()?;
+        let mut job = self.job(op);
+        let gb = bind(op, &mut job, &gv)?;
+        let status = job.scratch(16)?;
+        job.clear(&status);
+        job.dispatch(
+            &ADAM_STD_CHECK,
+            &words,
+            &[&gb, &pb, &mb, &vb, &status],
+            grid,
+        )?;
+        job.dispatch(
+            &ADAM_STD_APPLY,
+            &words,
+            &[&gb, &pb, &mb, &vb, &status],
+            grid,
+        )?;
+        job.commit()
+    }
+
+    fn rmsprop_step(
+        &self,
+        param: &mut Tensor,
+        grad: &Tensor,
+        square_avg: &mut Tensor,
+        momentum: Option<&mut Tensor>,
+        grad_avg: Option<&mut Tensor>,
+        config: RmspropConfig,
+    ) -> Result<(), OjasError> {
+        let op = RMSPROP_OP;
+        let n = rmsprop_step_dims(
+            param,
+            grad,
+            square_avg,
+            momentum.as_deref(),
+            grad_avg.as_deref(),
+        )?;
+        self.placed(op, param)?;
+        let gv = self.placed(op, grad)?;
+        self.placed(op, square_avg)?;
+        if let Some(m) = momentum.as_deref() {
+            self.placed(op, m)?;
+        }
+        if let Some(ga) = grad_avg.as_deref() {
+            self.placed(op, ga)?;
+        }
+        check_rmsprop(config, momentum.is_some(), grad_avg.is_some())?;
+        let grid = self.lanes(n)?;
+        let flags = u32::from(config.weight_decay != 0.0)
+            | (u32::from(config.momentum > 0.0) << 1)
+            | (u32::from(config.centered) << 2);
+        let words = [
+            u(op, n)?,
+            (config.lr as f32).to_bits(),
+            (config.alpha as f32).to_bits(),
+            ((1.0 - config.alpha) as f32).to_bits(),
+            (config.eps as f32).to_bits(),
+            (config.weight_decay as f32).to_bits(),
+            (config.momentum as f32).to_bits(),
+            flags,
+        ];
+        let pb = exclusive(op, param)?;
+        let sqb = exclusive(op, square_avg)?;
+        let mb = match momentum {
+            Some(m) => Some(exclusive(op, m)?),
+            None => None,
+        };
+        let gab = match grad_avg {
+            Some(ga) => Some(exclusive(op, ga)?),
+            None => None,
+        };
+        self.refuse_if_pending()?;
+        let mut job = self.job(op);
+        let gb = bind(op, &mut job, &gv)?;
+        let dummy_m = if mb.is_none() {
+            Some(job.scratch(4)?)
+        } else {
+            None
+        };
+        let dummy_ga = if gab.is_none() {
+            Some(job.scratch(4)?)
+        } else {
+            None
+        };
+        let mb_ref = mb.as_ref().unwrap_or_else(|| dummy_m.as_ref().unwrap());
+        let gab_ref = gab.as_ref().unwrap_or_else(|| dummy_ga.as_ref().unwrap());
+        let status = job.scratch(16)?;
+        job.clear(&status);
+        job.dispatch(
+            &RMSPROP_CHECK,
+            &words,
+            &[&gb, &pb, &sqb, mb_ref, &status, gab_ref],
+            grid,
+        )?;
+        job.dispatch(
+            &RMSPROP_APPLY,
+            &words,
+            &[&gb, &pb, &sqb, mb_ref, &status, gab_ref],
             grid,
         )?;
         job.commit()

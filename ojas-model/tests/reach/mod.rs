@@ -307,6 +307,29 @@ pub fn call<B: Backend + ?Sized>(b: &B, name: &str) -> Option<Result<(), OjasErr
         "muon_ns5_step" => b
             .muon_ns5_step(&mut m, &t, &mut m2, MuonNs5Config::nanolab_default())
             .map(|_| ()),
+        "sgd_step" => b
+            .sgd_step(&mut m, &t, None, ojas_core::SgdConfig::new(1e-2))
+            .map(|_| ()),
+        "adam_step" => b
+            .adam_step(
+                &mut m,
+                &t,
+                &mut m2,
+                &mut m3,
+                1,
+                ojas_core::AdamConfig::new(1e-3),
+            )
+            .map(|_| ()),
+        "rmsprop_step" => b
+            .rmsprop_step(
+                &mut m,
+                &t,
+                &mut m2,
+                None,
+                None,
+                ojas_core::RmspropConfig::new(1e-2),
+            )
+            .map(|_| ()),
         "sync" => b.sync().map(|_| ()),
         "accumulate_grad" => b.accumulate_grad(&mut m, &t).map(|_| ()),
         "scale_grad" => b.scale_grad(&mut m, 1.0).map(|_| ()),

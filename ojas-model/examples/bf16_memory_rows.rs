@@ -126,6 +126,8 @@ fn row<B: Backend>(backend: B, a: &Args) -> R<String> {
     let precision = match a.mode {
         AutocastMode::Off => "f32",
         AutocastMode::Bf16 => "bf16",
+        AutocastMode::F16 => "f16",
+        AutocastMode::Fp8 => "fp8",
     };
     let fmt = |v: &[f64]| {
         v.iter()

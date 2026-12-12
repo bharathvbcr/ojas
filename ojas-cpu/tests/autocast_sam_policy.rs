@@ -33,10 +33,13 @@ const REFUSED_ON_CPU_UNTIL_IMPLEMENTED: &[&str] = &[];
 /// not classified here.
 const OUTSIDE_THE_SAM_SET: &[&str] = &[
     "accumulate_grad",
+    "adam_step",
     "adamw_step",
     "adamw_step_scaled",
     "adamw_step_batch",
     "argmax_rows",
+    "rmsprop_step",
+    "sgd_step",
     "autocast_mode",
     "autocast_region",
     "bf16_operands",

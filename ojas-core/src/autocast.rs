@@ -36,16 +36,17 @@
 //! [`Backend`]: crate::Backend
 
 use crate::backend::{
-    AdamWConfig, AffineGrad, AttentionGrad, AttentionOpts, Backend, BackendCore, BackendFloat,
-    BackendId, BackendInt, BackendModule, CeChunk, CeGrads, GatedRmsGrad, GdnDecayGrad, GdnForward,
-    GdnGrad, GdnInputs, LinearCe, MuonNs5Config, PerHeadGateGrad, ValueResidualGrad,
+    AdamConfig, AdamWConfig, AffineGrad, AttentionGrad, AttentionOpts, Backend, BackendCore,
+    BackendFloat, BackendId, BackendInt, BackendModule, CeChunk, CeGrads, GatedRmsGrad,
+    GdnDecayGrad, GdnForward, GdnGrad, GdnInputs, LinearCe, MuonNs5Config, PerHeadGateGrad,
+    RmspropConfig, SgdConfig, ValueResidualGrad,
 };
 use crate::batch_norm::{BatchNormOut, RunningStats};
 use crate::budget::Budget;
 use crate::dtype::DType;
 use crate::error::OjasError;
 use crate::spatial::{Conv2dParams, ConvGrad, ConvTranspose2dParams};
-use crate::tensor::{Tensor, COMPUTE_BF16, COMPUTE_F32};
+use crate::tensor::{Tensor, COMPUTE_BF16, COMPUTE_F16, COMPUTE_F32, COMPUTE_FP8};
 use std::collections::HashMap;
 use std::ops::Deref;
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
@@ -66,6 +67,396 @@ pub enum AutocastMode {
     Off,
     /// Round operands and activation outputs of matmul-class ops to bf16.
     Bf16,
+    /// Round operands and activation outputs of matmul-class ops to IEEE 754 f16.
+    /// Pair with [`GradScaler`] to prevent gradient underflow/overflow.
+    F16,
+    /// Round operands and activation outputs of matmul-class ops to FP8 E4M3FN.
+    /// Pair with [`GradScaler`] to prevent gradient underflow/overflow.
+    Fp8,
+}
+
+/// Exact IEEE 754 binary16 decode to f32.
+pub fn f16_to_f32(bits: u16) -> f32 {
+    let sign = u32::from(bits & 0x8000) << 16;
+    let exp = u32::from((bits >> 10) & 0x1F);
+    let man = u32::from(bits & 0x03FF);
+    match (exp, man) {
+        (0, 0) => f32::from_bits(sign),
+        (0, _) => f32::from_bits(sign | (man as f32 * f32::from_bits(0x3380_0000)).to_bits()),
+        (31, 0) => f32::from_bits(sign | 0x7F80_0000),
+        (31, _) => f32::from_bits(sign | 0x7F80_0000 | (man << 13)),
+        _ => f32::from_bits(sign | ((exp + 112) << 23) | (man << 13)),
+    }
+}
+
+/// Round-to-nearest-even f32 -> IEEE 754 binary16 (`|value| >= 65520` becomes infinity).
+pub fn f32_to_f16(value: f32) -> u16 {
+    let bits = value.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let abs = bits & 0x7FFF_FFFF;
+    if abs > 0x7F80_0000 {
+        return sign | 0x7C00 | 0x0200 | ((abs >> 13) & 0x03FF) as u16;
+    }
+    let e = (abs >> 23) as i32 - 127 + 15;
+    if e >= 31 {
+        return sign | 0x7C00;
+    }
+    if e <= 0 {
+        if e < -10 {
+            return sign;
+        }
+        let m = (abs & 0x007F_FFFF) | 0x0080_0000;
+        let shift = (14 - e) as u32;
+        let r = m >> shift;
+        let rem = m & ((1u32 << shift) - 1);
+        let half = 1u32 << (shift - 1);
+        let rounded = if rem > half || (rem == half && (r & 1) == 1) {
+            r + 1
+        } else {
+            r
+        };
+        return sign | rounded as u16;
+    }
+    let h = ((e as u32) << 10) | ((abs >> 13) & 0x03FF);
+    let rem = abs & 0x1FFF;
+    let h = if rem > 0x1000 || (rem == 0x1000 && (h & 1) == 1) {
+        h + 1
+    } else {
+        h
+    };
+    sign | h as u16
+}
+
+/// Round `value` to IEEE 754 f16 and widen back to f32.
+pub fn round_f32_to_f16(value: f32) -> f32 {
+    f16_to_f32(f32_to_f16(value))
+}
+
+/// Decode OCP FP8 E4M3FN (1 sign, 4 exponent bias 7, 3 mantissa; no Inf, `0x7F`/`0xFF` = NaN).
+pub fn fp8_e4m3_to_f32(bits: u8) -> f32 {
+    let sign = u32::from(bits & 0x80) << 24;
+    let exp = u32::from((bits >> 3) & 0x0F);
+    let man = u32::from(bits & 0x07);
+    match (exp, man) {
+        (0, 0) => f32::from_bits(sign),
+        // Subnormal: man * 2^-9
+        (0, _) => f32::from_bits(sign | (man as f32 * (1.0f32 / 512.0f32)).to_bits()),
+        (15, 7) => f32::from_bits(sign | 0x7FC0_0000),
+        _ => f32::from_bits(sign | ((exp + 120) << 23) | (man << 20)),
+    }
+}
+
+/// Round-to-nearest-even f32 -> OCP FP8 E4M3FN (saturating finite values > 448.0 to 448.0;
+/// NaN/Inf map to `0x7F`/`0xFF` NaN).
+pub fn f32_to_fp8_e4m3(value: f32) -> u8 {
+    let bits = value.to_bits();
+    let sign = ((bits >> 24) & 0x80) as u8;
+    if !value.is_finite() {
+        return sign | 0x7F;
+    }
+    let abs_val = value.abs();
+    if abs_val >= 448.0 {
+        return sign | 0x7E; // max finite E4M3FN = 448.0
+    }
+    let abs = bits & 0x7FFF_FFFF;
+    let e = (abs >> 23) as i32 - 127 + 7;
+    if e <= 0 {
+        if e < -3 {
+            return sign;
+        }
+        let m = (abs & 0x007F_FFFF) | 0x0080_0000;
+        let shift = (21 - e) as u32;
+        let r = m >> shift;
+        let rem = m & ((1u32 << shift) - 1);
+        let half = 1u32 << (shift - 1);
+        let rounded = if rem > half || (rem == half && (r & 1) == 1) {
+            r + 1
+        } else {
+            r
+        };
+        return sign | rounded as u8;
+    }
+    let mut h = ((e as u32) << 3) | ((abs >> 20) & 0x07);
+    let rem = abs & 0x000F_FFFF;
+    if rem > 0x0008_0000 || (rem == 0x0008_0000 && (h & 1) == 1) {
+        h += 1;
+    }
+    // 0x7F is NaN in E4M3FN; clamp finite overflow to max finite 0x7E.
+    if h >= 0x7F {
+        h = 0x7E;
+    }
+    sign | h as u8
+}
+
+/// Round `value` to OCP FP8 E4M3FN and widen back to f32.
+pub fn round_f32_to_fp8_e4m3(value: f32) -> f32 {
+    fp8_e4m3_to_f32(f32_to_fp8_e4m3(value))
+}
+
+/// Configuration for [`GradScaler`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GradScalerConfig {
+    /// Initial loss scale factor (default `65536.0`, i.e. `2^16`).
+    pub init_scale: f64,
+    /// Factor by which scale is multiplied after `growth_interval` clean steps (default `2.0`).
+    pub growth_factor: f64,
+    /// Factor by which scale is multiplied when non-finite gradients are detected (default `0.5`).
+    pub backoff_factor: f64,
+    /// Number of consecutive finite steps required before growing the scale (default `2000`).
+    pub growth_interval: u64,
+    /// Minimum allowed scale factor after repeated backoffs (default `1.0`).
+    pub min_scale: f64,
+    /// Whether dynamic loss scaling is enabled (default `true`).
+    pub enabled: bool,
+}
+
+impl Default for GradScalerConfig {
+    fn default() -> Self {
+        Self {
+            init_scale: 65536.0,
+            growth_factor: 2.0,
+            backoff_factor: 0.5,
+            growth_interval: 2000,
+            min_scale: 1.0,
+            enabled: true,
+        }
+    }
+}
+
+/// Dynamic loss scaler for `AutocastMode::F16` and `AutocastMode::Fp8` mixed-precision training.
+///
+/// Scales the loss before backward to keep small gradients representable, unscales gradients
+/// before gradient clipping and optimizer updates, detects non-finite gradients without
+/// mutating parameters or optimizer states, backs off the scale factor on overflow, and grows
+/// the scale factor after `growth_interval` consecutive clean steps.
+#[derive(Clone, Debug)]
+pub struct GradScaler {
+    scale: f64,
+    growth_factor: f64,
+    backoff_factor: f64,
+    growth_interval: u64,
+    min_scale: f64,
+    growth_tracker: u64,
+    found_inf: bool,
+    enabled: bool,
+}
+
+impl GradScaler {
+    /// Create a [`GradScaler`] with default PyTorch-compatible settings (`init_scale = 2^16`).
+    pub fn new() -> Self {
+        Self::with_config(GradScalerConfig::default()).expect("default GradScalerConfig is valid")
+    }
+
+    /// Create a [`GradScaler`] from a validated [`GradScalerConfig`].
+    pub fn with_config(cfg: GradScalerConfig) -> Result<Self, OjasError> {
+        const OP: &str = "GradScaler::with_config";
+        if !cfg.init_scale.is_finite() || cfg.init_scale <= 0.0 {
+            return Err(OjasError::OutOfRange {
+                op: OP,
+                detail: format!("init_scale {} must be finite and > 0", cfg.init_scale),
+            });
+        }
+        if !cfg.growth_factor.is_finite() || cfg.growth_factor <= 1.0 {
+            return Err(OjasError::OutOfRange {
+                op: OP,
+                detail: format!("growth_factor {} must be finite and > 1", cfg.growth_factor),
+            });
+        }
+        if !cfg.backoff_factor.is_finite() || cfg.backoff_factor <= 0.0 || cfg.backoff_factor >= 1.0
+        {
+            return Err(OjasError::OutOfRange {
+                op: OP,
+                detail: format!(
+                    "backoff_factor {} must be finite and in (0, 1)",
+                    cfg.backoff_factor
+                ),
+            });
+        }
+        if cfg.growth_interval == 0 {
+            return Err(OjasError::OutOfRange {
+                op: OP,
+                detail: "growth_interval must be >= 1".to_string(),
+            });
+        }
+        if !cfg.min_scale.is_finite() || cfg.min_scale <= 0.0 {
+            return Err(OjasError::OutOfRange {
+                op: OP,
+                detail: format!("min_scale {} must be finite and > 0", cfg.min_scale),
+            });
+        }
+        Ok(Self {
+            scale: cfg.init_scale,
+            growth_factor: cfg.growth_factor,
+            backoff_factor: cfg.backoff_factor,
+            growth_interval: cfg.growth_interval,
+            min_scale: cfg.min_scale,
+            growth_tracker: 0,
+            found_inf: false,
+            enabled: cfg.enabled,
+        })
+    }
+
+    /// Current loss scale factor (`1.0` when disabled).
+    pub fn scale(&self) -> f64 {
+        if self.enabled {
+            self.scale
+        } else {
+            1.0
+        }
+    }
+
+    /// Whether scaling is enabled.
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// Consecutive clean steps since the last scale change.
+    pub fn growth_tracker(&self) -> u64 {
+        self.growth_tracker
+    }
+
+    /// Whether non-finite values were detected during the current step's unscale.
+    pub fn found_inf(&self) -> bool {
+        self.found_inf
+    }
+
+    /// Scale a scalar loss value before backward.
+    pub fn scale_loss(&self, loss: f32) -> Result<f32, OjasError> {
+        if !loss.is_finite() {
+            return Err(OjasError::NonFinite {
+                op: "GradScaler::scale_loss",
+            });
+        }
+        if !self.enabled {
+            return Ok(loss);
+        }
+        let scaled = (f64::from(loss) * self.scale) as f32;
+        if !scaled.is_finite() {
+            return Err(OjasError::NonFinite {
+                op: "GradScaler::scale_loss",
+            });
+        }
+        Ok(scaled)
+    }
+
+    /// Scale a loss or gradient tensor on `backend` by the current scale factor.
+    pub fn scale_tensor<B: Backend + ?Sized>(
+        &self,
+        backend: &B,
+        tensor: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        if !self.enabled {
+            return Ok(tensor.clone());
+        }
+        let factor = self.scale as f32;
+        if !factor.is_finite() || factor <= 0.0 {
+            return Err(OjasError::NonFinite {
+                op: "GradScaler::scale_tensor",
+            });
+        }
+        backend.scale_forward(tensor, factor)
+    }
+
+    /// Unscale `grads` in place by `1 / scale` and check for non-finite values.
+    ///
+    /// Returns `Ok(true)` if all gradients are finite and were unscaled cleanly, or
+    /// `Ok(false)` if any gradient was non-finite (in which case `grads` is left
+    /// unmodified and [`Self::found_inf`] is set to `true` so [`Self::step`] skips
+    /// the optimizer update).
+    pub fn unscale_grads<B: Backend + ?Sized>(
+        &mut self,
+        backend: &B,
+        grads: &mut [Tensor],
+    ) -> Result<bool, OjasError> {
+        self.found_inf = false;
+        if grads.is_empty() {
+            return Ok(true);
+        }
+        // Check input finiteness first on every backend without mutating grads.
+        let refs: Vec<&Tensor> = grads.iter().collect();
+        let summary = backend.scan_f32_grads(&refs, false)?;
+        if summary.iter().any(|s| s.non_finite) {
+            self.found_inf = true;
+            return Ok(false);
+        }
+        if !self.enabled {
+            return Ok(true);
+        }
+        let inv_scale = (1.0f64 / self.scale) as f32;
+        if !inv_scale.is_finite() || inv_scale <= 0.0 {
+            self.found_inf = true;
+            return Ok(false);
+        }
+        // Unscale into fresh tensors first so an overflow leaves caller grads untouched.
+        let mut unscaled = Vec::with_capacity(grads.len());
+        for g in grads.iter() {
+            match backend.scale_forward(g, inv_scale) {
+                Ok(t) => unscaled.push(t),
+                Err(OjasError::NonFinite { .. }) => {
+                    self.found_inf = true;
+                    return Ok(false);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        let unscaled_refs: Vec<&Tensor> = unscaled.iter().collect();
+        let after = backend.scan_f32_grads(&unscaled_refs, false)?;
+        if after.iter().any(|s| s.non_finite) {
+            self.found_inf = true;
+            return Ok(false);
+        }
+        for (dst, src) in grads.iter_mut().zip(unscaled) {
+            *dst = src;
+        }
+        Ok(true)
+    }
+
+    /// Execute the optimizer step closure if and only if no non-finite gradients were
+    /// detected in [`Self::unscale_grads`]. Returns `Ok(true)` if the step ran and
+    /// `Ok(false)` if it was skipped.
+    pub fn step<F>(&mut self, step_fn: F) -> Result<bool, OjasError>
+    where
+        F: FnOnce() -> Result<(), OjasError>,
+    {
+        if self.found_inf {
+            return Ok(false);
+        }
+        step_fn()?;
+        Ok(true)
+    }
+
+    /// Update the scale factor for the next iteration.
+    ///
+    /// - If non-finite gradients were found, multiplies `scale` by `backoff_factor`
+    ///   (clamped below at `min_scale`) and resets `growth_tracker` to 0.
+    /// - Otherwise increments `growth_tracker` and, when it reaches `growth_interval`,
+    ///   multiplies `scale` by `growth_factor` (if finite) and resets `growth_tracker`.
+    pub fn update(&mut self) {
+        if !self.enabled {
+            self.found_inf = false;
+            return;
+        }
+        if self.found_inf {
+            self.scale = (self.scale * self.backoff_factor).max(self.min_scale);
+            self.growth_tracker = 0;
+        } else {
+            self.growth_tracker = self.growth_tracker.saturating_add(1);
+            if self.growth_tracker >= self.growth_interval {
+                let next = self.scale * self.growth_factor;
+                if next.is_finite() && (next as f32).is_finite() {
+                    self.scale = next;
+                }
+                self.growth_tracker = 0;
+            }
+        }
+        self.found_inf = false;
+    }
+}
+
+impl Default for GradScaler {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// `bits << 16`. Every bf16 value is an f32.
@@ -582,13 +973,13 @@ impl<B: Backend> Autocast<B> {
         self.region()
     }
 
-    fn region(&self) -> Result<bool, OjasError> {
+    fn active_mode(&self) -> Result<AutocastMode, OjasError> {
         let depth = self.shared.depth.load(Ordering::Acquire);
         if depth & POISON_BIT != 0 {
             return Err(OjasError::Poisoned);
         }
         if depth & !POISON_BIT == 0 {
-            return Ok(false);
+            return Ok(AutocastMode::Off);
         }
         let thread = thread::current().id();
         with_state(&self.shared, |state| {
@@ -599,28 +990,80 @@ impl<B: Backend> Autocast<B> {
                 .threads
                 .get(&thread)
                 .and_then(|stack| stack.last())
-                .is_some_and(|frame| frame.mode == AutocastMode::Bf16))
+                .map_or(AutocastMode::Off, |frame| frame.mode))
         })
+    }
+
+    fn region(&self) -> Result<bool, OjasError> {
+        Ok(self.active_mode()? != AutocastMode::Off)
+    }
+
+    fn expected_tag(mode: AutocastMode) -> u8 {
+        match mode {
+            AutocastMode::Off => COMPUTE_F32,
+            AutocastMode::Bf16 => COMPUTE_BF16,
+            AutocastMode::F16 => COMPUTE_F16,
+            AutocastMode::Fp8 => COMPUTE_FP8,
+        }
+    }
+
+    fn round_host_f32(
+        &self,
+        tensor: &Tensor,
+        op: &'static str,
+        round: fn(f32) -> f32,
+        tag: u8,
+    ) -> Result<Tensor, OjasError> {
+        if tensor.dtype() != DType::F32 {
+            return Err(OjasError::Dtype {
+                op,
+                expected: DType::F32,
+                got: tensor.dtype(),
+            });
+        }
+        if tensor.device().is_some() {
+            return Err(OjasError::Unsupported {
+                op,
+                detail: format!(
+                    "{:?} backend does not support device-resident {:?} autocast rounding",
+                    self.inner.id(),
+                    self.active_mode()?
+                ),
+            });
+        }
+        let src = tensor.to_f32_vec()?;
+        let rounded: Vec<f32> = src.into_iter().map(round).collect();
+        let out = Tensor::from_f32(&rounded, tensor.shape(), self.inner.budget())?;
+        out.set_compute_tag(tag);
+        Ok(out)
     }
 
     /// An operand of a matmul-class op that requires `F32` storage: an
     /// already-rounded `F32` tensor (or `Bf16` tensor) as it is, otherwise a
-    /// rounded 4-byte `F32` copy (`cast_bf16`).
+    /// rounded 4-byte `F32` copy.
     fn prep<'a>(&self, tensor: &'a Tensor) -> Result<Operand<'a>, OjasError> {
-        if !self.region()? || tensor.dtype() == DType::Bf16 || tensor.compute_tag() == COMPUTE_BF16
+        let mode = self.active_mode()?;
+        if mode == AutocastMode::Off {
+            return Ok(Operand::Same(tensor));
+        }
+        let tag = Self::expected_tag(mode);
+        if tensor.compute_tag() == tag
+            || (mode == AutocastMode::Bf16 && tensor.dtype() == DType::Bf16)
         {
             return Ok(Operand::Same(tensor));
         }
-        Ok(Operand::Rounded(self.round_new(tensor)?))
+        Ok(Operand::Rounded(self.round_for_mode(tensor, mode)?))
     }
 
     /// An operand of a matmul-class op that accepts `DType::Bf16` storage:
     /// inside a region, [`Self::prep_rounded`]; outside one, as it is.
     fn prep_bf16<'a>(&self, tensor: &'a Tensor) -> Result<Operand<'a>, OjasError> {
-        if !self.region()? {
-            return Ok(Operand::Same(tensor));
+        let mode = self.active_mode()?;
+        match mode {
+            AutocastMode::Off => Ok(Operand::Same(tensor)),
+            AutocastMode::Bf16 => self.prep_rounded(tensor),
+            AutocastMode::F16 | AutocastMode::Fp8 => self.prep(tensor),
         }
-        self.prep_rounded(tensor)
     }
 
     /// A rounded operand whether or not a region is open (the bf16-tagged
@@ -639,6 +1082,19 @@ impl<B: Backend> Autocast<B> {
         Ok(Operand::Rounded(self.round_new(tensor)?))
     }
 
+    fn round_for_mode(&self, tensor: &Tensor, mode: AutocastMode) -> Result<Tensor, OjasError> {
+        match mode {
+            AutocastMode::Off => Ok(tensor.clone()),
+            AutocastMode::Bf16 => self.round_new(tensor),
+            AutocastMode::F16 => {
+                self.round_host_f32(tensor, "autocast_f16", round_f32_to_f16, COMPUTE_F16)
+            }
+            AutocastMode::Fp8 => {
+                self.round_host_f32(tensor, "autocast_fp8", round_f32_to_fp8_e4m3, COMPUTE_FP8)
+            }
+        }
+    }
+
     fn round_new(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
         let rounded = self.inner.cast_bf16(tensor)?;
         rounded.set_compute_tag(COMPUTE_BF16);
@@ -652,18 +1108,26 @@ impl<B: Backend> Autocast<B> {
     }
 
     fn emit(&self, tensor: Tensor) -> Result<Tensor, OjasError> {
-        if !self.region()? || tensor.dtype() == DType::Bf16 || tensor.compute_tag() == COMPUTE_BF16
+        let mode = self.active_mode()?;
+        if mode == AutocastMode::Off {
+            return Ok(tensor);
+        }
+        let tag = Self::expected_tag(mode);
+        if tensor.compute_tag() == tag
+            || (mode == AutocastMode::Bf16 && tensor.dtype() == DType::Bf16)
         {
             return Ok(tensor);
         }
-        self.round_new(&tensor)
+        self.round_for_mode(&tensor, mode)
     }
 
     fn emit_bf16(&self, tensor: Tensor) -> Result<Tensor, OjasError> {
-        if !self.region()? {
-            return Ok(tensor);
+        let mode = self.active_mode()?;
+        match mode {
+            AutocastMode::Off => Ok(tensor),
+            AutocastMode::Bf16 => self.emit_rounded(tensor),
+            AutocastMode::F16 | AutocastMode::Fp8 => self.emit(tensor),
         }
-        self.emit_rounded(tensor)
     }
 
     /// [`Self::prep_rounded`] for an output.
@@ -819,11 +1283,7 @@ impl<B: Backend> BackendCore for Autocast<B> {
     }
 
     fn autocast_mode(&self) -> Result<AutocastMode, OjasError> {
-        if self.region()? {
-            Ok(AutocastMode::Bf16)
-        } else {
-            Ok(AutocastMode::Off)
-        }
+        self.active_mode()
     }
 
     fn upload(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
@@ -2550,6 +3010,73 @@ impl<B: Backend> BackendModule for Autocast<B> {
         Ok(())
     }
 
+    fn sgd_step(
+        &self,
+        param: &mut Tensor,
+        grad: &Tensor,
+        momentum: Option<&mut Tensor>,
+        config: SgdConfig,
+    ) -> Result<(), OjasError> {
+        self.pass()?;
+        let mut momentum = momentum;
+        self.inner
+            .sgd_step(param, grad, momentum.as_deref_mut(), config)?;
+        self.wrote(param);
+        if let Some(m) = momentum {
+            self.wrote(m);
+        }
+        Ok(())
+    }
+
+    fn adam_step(
+        &self,
+        param: &mut Tensor,
+        grad: &Tensor,
+        moment1: &mut Tensor,
+        moment2: &mut Tensor,
+        step: u64,
+        config: AdamConfig,
+    ) -> Result<(), OjasError> {
+        self.pass()?;
+        self.inner
+            .adam_step(param, grad, moment1, moment2, step, config)?;
+        self.wrote(param);
+        self.wrote(moment1);
+        self.wrote(moment2);
+        Ok(())
+    }
+
+    fn rmsprop_step(
+        &self,
+        param: &mut Tensor,
+        grad: &Tensor,
+        square_avg: &mut Tensor,
+        momentum: Option<&mut Tensor>,
+        grad_avg: Option<&mut Tensor>,
+        config: RmspropConfig,
+    ) -> Result<(), OjasError> {
+        self.pass()?;
+        let mut momentum = momentum;
+        let mut grad_avg = grad_avg;
+        self.inner.rmsprop_step(
+            param,
+            grad,
+            square_avg,
+            momentum.as_deref_mut(),
+            grad_avg.as_deref_mut(),
+            config,
+        )?;
+        self.wrote(param);
+        self.wrote(square_avg);
+        if let Some(m) = momentum {
+            self.wrote(m);
+        }
+        if let Some(g) = grad_avg {
+            self.wrote(g);
+        }
+        Ok(())
+    }
+
     fn linear_cross_entropy_mean(
         &self,
         input: &Tensor,
@@ -2939,6 +3466,11 @@ mod tests {
     }
 
     impl BackendFloat for Rec {
+        fn scale_forward(&self, input: &Tensor, scale: f32) -> Result<Tensor, OjasError> {
+            let vals: Vec<f32> = input.to_f32_vec()?.into_iter().map(|v| v * scale).collect();
+            Tensor::from_f32(&vals, input.shape(), self.budget())
+        }
+
         fn permute(&self, input: &Tensor, dims: &[usize]) -> Result<Tensor, OjasError> {
             const OP: &str = "permute";
             let out_shape = permute_output_shape(OP, input.shape(), dims)?;
@@ -4785,5 +5317,125 @@ mod tests {
         assert_eq!(bits_of(&down), DIRTY);
         assert_eq!(down.compute_tag(), COMPUTE_BF16);
         assert_eq!(autocast.inner.casts.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn f16_and_fp8_rounding_helpers_handle_normals_subnormals_and_bounds() {
+        assert_eq!(round_f32_to_f16(1.5), 1.5);
+        assert_eq!(round_f32_to_f16(0.0), 0.0);
+        assert!(round_f32_to_f16(70000.0).is_infinite());
+        assert!(round_f32_to_f16(f32::NAN).is_nan());
+        // f16 has 10 mantissa bits vs f32's 23.
+        let r16 = round_f32_to_f16(1.0 + 1.0 / 2048.0 + 1.0 / 8192.0);
+        assert!((r16 - (1.0 + 1.0 / 1024.0)).abs() < 1e-6);
+
+        // FP8 E4M3FN max finite is 448.0, 3 mantissa bits.
+        assert_eq!(round_f32_to_fp8_e4m3(1.5), 1.5);
+        assert_eq!(round_f32_to_fp8_e4m3(0.0), 0.0);
+        assert_eq!(round_f32_to_fp8_e4m3(500.0), 448.0);
+        assert_eq!(round_f32_to_fp8_e4m3(-500.0), -448.0);
+        assert!(round_f32_to_fp8_e4m3(f32::NAN).is_nan());
+        assert!(round_f32_to_fp8_e4m3(f32::INFINITY).is_nan());
+        // Subnormal 2^-9
+        assert_eq!(round_f32_to_fp8_e4m3(1.0 / 512.0), 1.0 / 512.0);
+    }
+
+    #[test]
+    fn autocast_f16_and_fp8_regions_round_and_tag_matmul_operands() {
+        let (autocast, budget) = wrap(1 << 16);
+        let x = Tensor::from_f32(&[1.123456], &[1, 1], &budget).unwrap();
+        let w = Tensor::from_f32(&[1.0], &[1, 1], &budget).unwrap();
+
+        {
+            let _g = autocast.autocast_region(AutocastMode::F16).unwrap();
+            assert_eq!(autocast.autocast_mode().unwrap(), AutocastMode::F16);
+            let y = autocast.linear_forward(&x, &w).unwrap();
+            assert_eq!(y.compute_tag(), COMPUTE_F16);
+            assert_eq!(
+                autocast.inner.seen_input.load(Ordering::Relaxed),
+                round_f32_to_f16(1.123456).to_bits()
+            );
+        }
+        assert_eq!(autocast.autocast_mode().unwrap(), AutocastMode::Off);
+
+        {
+            let _g = autocast.autocast_region(AutocastMode::Fp8).unwrap();
+            assert_eq!(autocast.autocast_mode().unwrap(), AutocastMode::Fp8);
+            let y = autocast.linear_forward(&x, &w).unwrap();
+            assert_eq!(y.compute_tag(), COMPUTE_FP8);
+            assert_eq!(
+                autocast.inner.seen_input.load(Ordering::Relaxed),
+                round_f32_to_fp8_e4m3(1.123456).to_bits()
+            );
+        }
+        assert_eq!(autocast.autocast_mode().unwrap(), AutocastMode::Off);
+    }
+
+    #[test]
+    fn grad_scaler_skips_overflow_backs_off_and_recovers_growth_under_f16_and_fp8() {
+        let (autocast, budget) = wrap(1 << 16);
+        for mode in [AutocastMode::F16, AutocastMode::Fp8] {
+            let _g = autocast.autocast_region(mode).unwrap();
+            let mut scaler = GradScaler::with_config(GradScalerConfig {
+                init_scale: 128.0,
+                growth_factor: 2.0,
+                backoff_factor: 0.5,
+                growth_interval: 2,
+                min_scale: 1.0,
+                enabled: true,
+            })
+            .unwrap();
+
+            assert_eq!(scaler.scale_loss(0.5).unwrap(), 64.0);
+
+            // Step 1: non-finite gradient (Inf) -> unscale detects overflow, step is skipped,
+            // grads are not mutated, and scale backs off by 0.5x to 64.0.
+            let mut bad_grads =
+                vec![Tensor::from_f32(&[1.0, f32::INFINITY], &[2], &budget).unwrap()];
+            let ok = scaler.unscale_grads(&autocast, &mut bad_grads).unwrap();
+            assert!(!ok);
+            assert!(scaler.found_inf());
+            let mut stepped = false;
+            let ran = scaler
+                .step(|| {
+                    stepped = true;
+                    Ok(())
+                })
+                .unwrap();
+            assert!(!ran);
+            assert!(!stepped);
+            assert_eq!(bad_grads[0].to_f32_vec().unwrap()[0], 1.0);
+            scaler.update();
+            assert_eq!(scaler.scale(), 64.0);
+            assert_eq!(scaler.growth_tracker(), 0);
+            assert!(!scaler.found_inf());
+
+            // Step 2: NaN gradient -> also skipped, backs off to 32.0.
+            let mut nan_grads = vec![Tensor::from_f32(&[f32::NAN, 2.0], &[2], &budget).unwrap()];
+            assert!(!scaler.unscale_grads(&autocast, &mut nan_grads).unwrap());
+            assert!(!scaler.step(|| Ok(())).unwrap());
+            scaler.update();
+            assert_eq!(scaler.scale(), 32.0);
+            assert_eq!(scaler.growth_tracker(), 0);
+
+            // Steps 3 & 4: two consecutive clean steps -> step runs, then scale grows 2x to 64.0.
+            for expected_tracker in [1u64, 0u64] {
+                let mut clean_grads =
+                    vec![Tensor::from_f32(&[32.0, -64.0], &[2], &budget).unwrap()];
+                assert!(scaler.unscale_grads(&autocast, &mut clean_grads).unwrap());
+                assert!(!scaler.found_inf());
+                let mut ran_inner = false;
+                assert!(scaler
+                    .step(|| {
+                        ran_inner = true;
+                        Ok(())
+                    })
+                    .unwrap());
+                assert!(ran_inner);
+                scaler.update();
+                assert_eq!(scaler.growth_tracker(), expected_tracker);
+            }
+            assert_eq!(scaler.scale(), 64.0);
+        }
     }
 }

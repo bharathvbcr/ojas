@@ -630,6 +630,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "ojas-dist"
+version = "0.1.0"
+dependencies = [
+ "ojas-core",
+ "ojas-cpu",
+]
+
+[[package]]
 name = "ojas-gusset-engine"
 version = "0.1.0"
 dependencies = [
@@ -766,6 +774,7 @@ name = "ojas-train"
 version = "0.1.0"
 dependencies = [
  "ojas-core",
+ "ojas-dist",
  "ojas-io",
 ]
 

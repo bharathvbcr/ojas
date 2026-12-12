@@ -130,6 +130,9 @@ const CLIP: &str = "clip_grad_norm";
 const ADAMW: &str = "adamw_step";
 const ADAMW_BATCH: &str = "adamw_step_batch";
 const MUON: &str = "muon_ns5_step";
+const SGD: &str = "sgd_step";
+const ADAM: &str = "adam_step";
+const RMSPROP: &str = "rmsprop_step";
 
 /// Dimensions of an embedding lookup or its gradient.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2818,6 +2821,55 @@ pub fn muon_ns5_step_dims(
     same(OP, param.shape(), grad.shape())?;
     same(OP, param.shape(), momentum.shape())?;
     Ok(MuonDims { rows, cols })
+}
+
+/// [`crate::BackendModule::sgd_step`]: `param`, `grad`, and optional `momentum`
+/// `F32`, each later one shaped like `param`. Returns the element count.
+/// The config is checked by [`crate::check_sgd`].
+pub fn sgd_step_dims(
+    param: &Tensor,
+    grad: &Tensor,
+    momentum: Option<&Tensor>,
+) -> Result<usize, OjasError> {
+    match momentum {
+        Some(m) => same_shape(SGD, &[param, grad, m]),
+        None => same_shape(SGD, &[param, grad]),
+    }
+}
+
+/// [`crate::BackendModule::adam_step`]: `param`, `grad`, `moment1` and `moment2`
+/// `F32`, each later one shaped like `param`. Returns the element count.
+/// The config and step are checked by [`crate::check_adam`].
+pub fn adam_step_dims(
+    param: &Tensor,
+    grad: &Tensor,
+    moment1: &Tensor,
+    moment2: &Tensor,
+) -> Result<usize, OjasError> {
+    same_shape(ADAM, &[param, grad, moment1, moment2])
+}
+
+/// [`crate::BackendModule::rmsprop_step`]: `param`, `grad`, `square_avg`, and
+/// optional `momentum` and `grad_avg` `F32`, each later one shaped like `param`.
+/// Returns the element count. The config is checked by [`crate::check_rmsprop`].
+pub fn rmsprop_step_dims(
+    param: &Tensor,
+    grad: &Tensor,
+    square_avg: &Tensor,
+    momentum: Option<&Tensor>,
+    grad_avg: Option<&Tensor>,
+) -> Result<usize, OjasError> {
+    let mut list = Vec::with_capacity(5);
+    list.push(param);
+    list.push(grad);
+    list.push(square_avg);
+    if let Some(m) = momentum {
+        list.push(m);
+    }
+    if let Some(g) = grad_avg {
+        list.push(g);
+    }
+    same_shape(RMSPROP, &list)
 }
 
 /// Validated dimensions of a [`crate::BackendModule::linear_cross_entropy_mean`] call.

@@ -35,8 +35,9 @@
 //! Muon `momentum`) are [`OjasError::OutOfRange`], matching the Metal path.
 
 use ojas_core::{
-    require_ns5, round_f32_to_bf16, AdamWConfig, AdamWScalars, MuonNs5Config, Ns5Precision,
-    Numerics, OjasError, Tensor, MUON_NS5_A, MUON_NS5_B, MUON_NS5_C, MUON_NS_EPS,
+    check_adam, check_rmsprop, check_sgd, require_ns5, round_f32_to_bf16, AdamConfig, AdamWConfig,
+    AdamWScalars, MuonNs5Config, Ns5Precision, Numerics, OjasError, RmspropConfig, SgdConfig,
+    Tensor, MUON_NS5_A, MUON_NS5_B, MUON_NS5_C, MUON_NS_EPS,
 };
 
 use std::sync::Mutex;
@@ -1080,6 +1081,314 @@ fn scratch_overflow(op: &'static str) -> OjasError {
         op,
         detail: "optimizer scratch length overflows".to_string(),
     }
+}
+
+/// Two-pass transactional SGD in place (`torch.optim.SGD`).
+pub(crate) fn sgd_in_place(
+    op: &'static str,
+    exec: Exec<'_>,
+    n: usize,
+    param: &mut Tensor,
+    grad: &Tensor,
+    mut momentum: Option<&mut Tensor>,
+    config: SgdConfig,
+) -> Result<(), OjasError> {
+    let mut inputs: Vec<&Tensor> = Vec::with_capacity(3);
+    inputs.push(&*param);
+    inputs.push(grad);
+    if let Some(m) = momentum.as_deref() {
+        inputs.push(m);
+    }
+    check_sgd(config, momentum.is_some()).map_err(|err| nonfinite_first(op, exec, &inputs, err))?;
+    param.ensure_writable_f32(n)?;
+    if let Some(m) = momentum.as_deref_mut() {
+        m.ensure_writable_f32(n)?;
+    }
+
+    let step_elem = |p: f32, g: f32, mb: Option<f32>| -> (f32, Option<f32>, bool) {
+        let mut ok = p.is_finite() && g.is_finite();
+        let p64 = f64::from(p);
+        let mut d_p = f64::from(g);
+        if config.weight_decay != 0.0 {
+            d_p += config.weight_decay * p64;
+        }
+        let new_m = if config.momentum != 0.0 {
+            let m0 = mb.unwrap_or(0.0);
+            ok &= m0.is_finite();
+            let buf = if config.first_step {
+                d_p
+            } else {
+                config.momentum * f64::from(m0) + (1.0 - config.dampening) * d_p
+            };
+            d_p = if config.nesterov {
+                d_p + config.momentum * buf
+            } else {
+                buf
+            };
+            let buf32 = buf as f32;
+            ok &= buf.is_finite() && buf32.is_finite();
+            Some(buf32)
+        } else {
+            mb
+        };
+        let new_p64 = p64 - config.lr * d_p;
+        let new_p = new_p64 as f32;
+        ok &= d_p.is_finite() && new_p64.is_finite() && new_p.is_finite();
+        (new_p, new_m, ok)
+    };
+
+    // Pass 1: validate finiteness of every element before writing anything.
+    {
+        let p_vals = f32_values(op, param)?;
+        let g_vals = f32_values(op, grad)?;
+        let m_vals = match momentum.as_deref() {
+            Some(m) => Some(f32_values(op, m)?),
+            None => None,
+        };
+        let mut all_ok = true;
+        for i in 0..n {
+            let mb = m_vals.map(|ms| ms[i]);
+            all_ok &= step_elem(p_vals[i], g_vals[i], mb).2;
+        }
+        if !all_ok {
+            return Err(nonfinite(op));
+        }
+    }
+
+    // Pass 2: write updated values in place.
+    let g_vals = f32_values(op, grad)?;
+    let p_mut = param.f32_slice_mut()?;
+    if let Some(m) = momentum {
+        let m_mut = m.f32_slice_mut()?;
+        for i in 0..n {
+            let (np, nm, _) = step_elem(p_mut[i], g_vals[i], Some(m_mut[i]));
+            p_mut[i] = np;
+            if config.momentum != 0.0 {
+                m_mut[i] = nm.unwrap();
+            }
+        }
+    } else {
+        for i in 0..n {
+            let (np, _, _) = step_elem(p_mut[i], g_vals[i], None);
+            p_mut[i] = np;
+        }
+    }
+    Ok(())
+}
+
+/// Two-pass transactional Adam (coupled L2 weight decay) in place (`torch.optim.Adam`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn adam_in_place(
+    op: &'static str,
+    exec: Exec<'_>,
+    n: usize,
+    param: &mut Tensor,
+    grad: &Tensor,
+    moment1: &mut Tensor,
+    moment2: &mut Tensor,
+    step: u64,
+    config: AdamConfig,
+) -> Result<(), OjasError> {
+    let inputs = [&*param, grad, &*moment1, &*moment2];
+    let (_next, bc1, bc2) =
+        check_adam(config, step).map_err(|err| nonfinite_first(op, exec, &inputs, err))?;
+    param.ensure_writable_f32(n)?;
+    moment1.ensure_writable_f32(n)?;
+    moment2.ensure_writable_f32(n)?;
+
+    let step_size = config.lr / bc1;
+    let bc2_sqrt = bc2.sqrt();
+    let one_minus_b1 = 1.0 - config.beta1;
+    let one_minus_b2 = 1.0 - config.beta2;
+    let step_elem = |p: f32, g: f32, m: f32, v: f32| -> (f32, f32, f32, bool) {
+        let mut ok = p.is_finite() && g.is_finite() && m.is_finite() && v.is_finite();
+        let p64 = f64::from(p);
+        let mut g64 = f64::from(g);
+        if config.weight_decay != 0.0 {
+            g64 += config.weight_decay * p64;
+        }
+        let nm = config.beta1 * f64::from(m) + one_minus_b1 * g64;
+        let nv = config.beta2 * f64::from(v) + one_minus_b2 * g64 * g64;
+        let denom = nv.sqrt() / bc2_sqrt + config.eps;
+        let delta = (-step_size) * nm / denom;
+        let np64 = p64 + delta;
+        let (np, nm32, nv32) = (np64 as f32, nm as f32, nv as f32);
+        ok &= nm.is_finite()
+            && nv.is_finite()
+            && denom.is_finite()
+            && delta.is_finite()
+            && np.is_finite()
+            && nm32.is_finite()
+            && nv32.is_finite();
+        (np, nm32, nv32, ok)
+    };
+
+    // Pass 1: check finiteness before mutating anything.
+    {
+        let p_vals = f32_values(op, param)?;
+        let g_vals = f32_values(op, grad)?;
+        let m_vals = f32_values(op, moment1)?;
+        let v_vals = f32_values(op, moment2)?;
+        let mut all_ok = true;
+        for i in 0..n {
+            all_ok &= step_elem(p_vals[i], g_vals[i], m_vals[i], v_vals[i]).3;
+        }
+        if !all_ok {
+            return Err(nonfinite(op));
+        }
+    }
+
+    // Pass 2: store in place.
+    let g_vals = f32_values(op, grad)?;
+    let p_mut = param.f32_slice_mut()?;
+    let m_mut = moment1.f32_slice_mut()?;
+    let v_mut = moment2.f32_slice_mut()?;
+    for i in 0..n {
+        let (np, nm, nv, _) = step_elem(p_mut[i], g_vals[i], m_mut[i], v_mut[i]);
+        p_mut[i] = np;
+        m_mut[i] = nm;
+        v_mut[i] = nv;
+    }
+    Ok(())
+}
+
+/// Two-pass transactional RMSprop in place (`torch.optim.RMSprop`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn rmsprop_in_place(
+    op: &'static str,
+    exec: Exec<'_>,
+    n: usize,
+    param: &mut Tensor,
+    grad: &Tensor,
+    square_avg: &mut Tensor,
+    mut momentum: Option<&mut Tensor>,
+    mut grad_avg: Option<&mut Tensor>,
+    config: RmspropConfig,
+) -> Result<(), OjasError> {
+    let mut inputs: Vec<&Tensor> = Vec::with_capacity(5);
+    inputs.push(&*param);
+    inputs.push(grad);
+    inputs.push(&*square_avg);
+    if let Some(m) = momentum.as_deref() {
+        inputs.push(m);
+    }
+    if let Some(ga) = grad_avg.as_deref() {
+        inputs.push(ga);
+    }
+    check_rmsprop(config, momentum.is_some(), grad_avg.is_some())
+        .map_err(|err| nonfinite_first(op, exec, &inputs, err))?;
+    param.ensure_writable_f32(n)?;
+    square_avg.ensure_writable_f32(n)?;
+    if let Some(m) = momentum.as_deref_mut() {
+        m.ensure_writable_f32(n)?;
+    }
+    if let Some(ga) = grad_avg.as_deref_mut() {
+        ga.ensure_writable_f32(n)?;
+    }
+
+    let one_minus_alpha = 1.0 - config.alpha;
+    let step_elem = |p: f32,
+                     g: f32,
+                     sq: f32,
+                     mb: Option<f32>,
+                     ga: Option<f32>|
+     -> (f32, f32, Option<f32>, Option<f32>, bool) {
+        let mut ok = p.is_finite() && g.is_finite() && sq.is_finite();
+        let p64 = f64::from(p);
+        let mut g64 = f64::from(g);
+        if config.weight_decay != 0.0 {
+            g64 += config.weight_decay * p64;
+        }
+        let nsq = config.alpha * f64::from(sq) + one_minus_alpha * g64 * g64;
+        let (avg, new_ga) = if config.centered {
+            let ga0 = ga.unwrap_or(0.0);
+            ok &= ga0.is_finite();
+            let nga = config.alpha * f64::from(ga0) + one_minus_alpha * g64;
+            let var = (nsq - nga * nga).max(0.0);
+            let nga32 = nga as f32;
+            ok &= nga.is_finite() && nga32.is_finite();
+            (var.sqrt() + config.eps, Some(nga32))
+        } else {
+            (nsq.sqrt() + config.eps, ga)
+        };
+        let (np64, new_m) = if config.momentum > 0.0 {
+            let m0 = mb.unwrap_or(0.0);
+            ok &= m0.is_finite();
+            let buf = config.momentum * f64::from(m0) + g64 / avg;
+            let buf32 = buf as f32;
+            ok &= buf.is_finite() && buf32.is_finite();
+            (p64 - config.lr * buf, Some(buf32))
+        } else {
+            (p64 - config.lr * g64 / avg, mb)
+        };
+        let (np, nsq32) = (np64 as f32, nsq as f32);
+        ok &= nsq.is_finite()
+            && avg.is_finite()
+            && np64.is_finite()
+            && np.is_finite()
+            && nsq32.is_finite();
+        (np, nsq32, new_m, new_ga, ok)
+    };
+
+    // Pass 1: check finiteness before mutating anything.
+    {
+        let p_vals = f32_values(op, param)?;
+        let g_vals = f32_values(op, grad)?;
+        let sq_vals = f32_values(op, square_avg)?;
+        let m_vals = match momentum.as_deref() {
+            Some(m) => Some(f32_values(op, m)?),
+            None => None,
+        };
+        let ga_vals = match grad_avg.as_deref() {
+            Some(ga) => Some(f32_values(op, ga)?),
+            None => None,
+        };
+        let mut all_ok = true;
+        for i in 0..n {
+            all_ok &= step_elem(
+                p_vals[i],
+                g_vals[i],
+                sq_vals[i],
+                m_vals.map(|s| s[i]),
+                ga_vals.map(|s| s[i]),
+            )
+            .4;
+        }
+        if !all_ok {
+            return Err(nonfinite(op));
+        }
+    }
+
+    // Pass 2: store in place.
+    let g_vals = f32_values(op, grad)?;
+    let p_mut = param.f32_slice_mut()?;
+    let sq_mut = square_avg.f32_slice_mut()?;
+    let mut m_mut = match momentum {
+        Some(m) => Some(m.f32_slice_mut()?),
+        None => None,
+    };
+    let mut ga_mut = match grad_avg {
+        Some(ga) => Some(ga.f32_slice_mut()?),
+        None => None,
+    };
+    for i in 0..n {
+        let mb = m_mut.as_deref().map(|s| s[i]);
+        let ga = ga_mut.as_deref().map(|s| s[i]);
+        let (np, nsq, nm, nga, _) = step_elem(p_mut[i], g_vals[i], sq_mut[i], mb, ga);
+        p_mut[i] = np;
+        sq_mut[i] = nsq;
+        if config.momentum > 0.0 {
+            if let (Some(ms), Some(v)) = (m_mut.as_deref_mut(), nm) {
+                ms[i] = v;
+            }
+        }
+        if config.centered {
+            if let (Some(gs), Some(v)) = (ga_mut.as_deref_mut(), nga) {
+                gs[i] = v;
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
