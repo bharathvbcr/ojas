@@ -9,9 +9,10 @@ mod common;
 use std::sync::Mutex;
 
 use common::*;
+use ojas_core::backend_contract::RMS_NORM_EPS;
 use ojas_core::{
-    AdamWConfig, Backend, BackendCore, BackendFloat, BackendId, BackendModule, DType, Tensor,
-    RMS_NORM_EPS,
+    AdamWConfig, Backend, BackendCore, BackendFloat, BackendId, BackendModule, BackendOptim, DType,
+    Tensor,
 };
 
 static SERIAL: Mutex<()> = Mutex::new(());

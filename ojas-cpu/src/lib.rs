@@ -32,7 +32,7 @@
 //! `mul_add` per value, the same on every platform.
 //! Off macOS those GEMMs use `ojas_simd::sgemm_tile`, which keeps the
 //! thread-count guarantee. Any positive head dimension is computed here; the
-//! Metal limits are `ojas_core::refuse_unsupported_metal_head_dim` (the causal forward) and `ojas_core::refuse_unsupported_metal_general_head_dim` (the backward, general and cached attention).
+//! Metal limits are `ojas_core::backend_contract::refuse_unsupported_metal_head_dim` (the causal forward) and `ojas_core::backend_contract::refuse_unsupported_metal_general_head_dim` (the backward, general and cached attention).
 //!
 //! Where Fast and Exact agree, as the tests assert it. "Bit-equal" means the
 //! test compares bits; a tolerance is `max |fast - ref| / max |ref|` per
@@ -125,7 +125,7 @@ pub use train::{
 /// Curated user-facing backend, schedule, and optimizer types for `ojas-cpu`.
 pub mod prelude {
     pub use crate::{
-        CosineSchedule, CpuBackend, GradAccumulator, HybridOptimizer, HybridParam, LrSchedule,
-        OptimGroup, WsdSchedule,
+        clip_grads, mean_micrograds, optim_group, scaled_lr, CosineSchedule, CpuBackend,
+        GradAccumulator, HybridOptimizer, HybridParam, LrSchedule, OptimGroup, WsdSchedule,
     };
 }

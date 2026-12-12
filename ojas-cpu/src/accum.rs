@@ -1,12 +1,13 @@
 //! `acc += grad` in place, for gradient accumulation across micro-batches
 //! and for a tape's gradient fan-in.
 
-use ojas_core::{accumulate_grad_dims, Budget, OjasError, Tensor};
+use ojas_core::shapes::accumulate_grad_dims;
+use ojas_core::{Budget, OjasError, Tensor};
 
 use crate::pool::{scoped, Exec};
 use crate::validate::{f32_layouts, fill_outs_chunked_trusted, nonfinite};
 
-/// [`ojas_core::BackendFloat::accumulate_grad`] on the CPU.
+/// [`ojas_core::BackendOptim::accumulate_grad`] on the CPU.
 ///
 /// Both operands are read in place. Every sum is checked finite before
 /// anything is written or charged: a NaN or infinity in either operand, or
@@ -117,7 +118,7 @@ fn sums_finite(a: &[f32], g: &[f32]) -> bool {
 /// Sums [`sums_finite`] tests per branch.
 const FINITE_BLOCK: usize = 64;
 
-/// [`ojas_core::BackendFloat::scale_grad`] on the CPU: `grad *= scale`.
+/// [`ojas_core::BackendOptim::scale_grad`] on the CPU: `grad *= scale`.
 ///
 /// One pass in the [`scoped::pieces`] cut, each product one rounding of
 /// `value * scale` (the bits of the host loop the tape ran before

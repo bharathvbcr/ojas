@@ -31,8 +31,8 @@ use ojas_train::lappi::schedule::LrSchedule;
 use ojas_train::lappi::step::ParamSpec;
 use ojas_train::lappi::trainer::{
     BatchCounts, CheckpointPolicy, ConsumedBatch, EpochLink, EpochSource, Hooks, HostParams,
-    MAX_TRAINER_JSON_BYTES, MicroBatchPlan, MicroLoss, Objective, ResumeState, SequenceWork,
-    TrainConfig, TrainError, train, train_epochs,
+    LappiTrainConfig, MAX_TRAINER_JSON_BYTES, MicroBatchPlan, MicroLoss, Objective, ResumeState,
+    SequenceWork, TrainError, train, train_epochs,
 };
 
 // ---------------------------------------------------------------- the run that writes a checkpoint
@@ -151,9 +151,9 @@ fn scratch(tag: &str) -> PathBuf {
     root
 }
 
-fn cfg(dir: PathBuf) -> TrainConfig {
+fn cfg(dir: PathBuf) -> LappiTrainConfig {
     let schedule = LrSchedule::new(1e-2, 4, 1, 1e-3).unwrap();
-    TrainConfig {
+    LappiTrainConfig {
         schedule,
         cap: WallClockCap::new(3600.0).unwrap(),
         grad_accum: 1,
@@ -649,7 +649,7 @@ fn a_checkpoint_resumed_from_elsewhere_is_never_removed() {
 
 /// `epochs` epochs of two batches each, one optimizer step per batch, a checkpoint every two
 /// steps: every epoch ends on a checkpoint.
-fn epochs_cfg(dir: PathBuf, epochs: u64) -> TrainConfig {
+fn epochs_cfg(dir: PathBuf, epochs: u64) -> LappiTrainConfig {
     let mut c = cfg(dir);
     c.schedule = LrSchedule::new(1e-2, 2 * epochs, 1, 1e-3).unwrap();
     c.optimizer.lr = c.schedule.peak_lr();
@@ -821,7 +821,7 @@ impl ojas_train::lappi::step::StepProvider for DigestProvider {
     }
     fn adamw_step(
         &mut self,
-        hyper: &ojas_train::lappi::step::AdamWHyper,
+        hyper: &ojas_core::AdamWConfig,
         step: u64,
         lr_scale: &[f64],
         weight_decay: &[f64],

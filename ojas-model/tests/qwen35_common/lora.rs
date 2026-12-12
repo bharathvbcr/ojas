@@ -366,6 +366,7 @@ pub fn adamw() -> AdamWConfig {
         beta2: 0.999,
         eps: 1e-8,
         weight_decay: WD,
+        grad_scale: 1.0,
     }
 }
 

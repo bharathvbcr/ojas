@@ -1,9 +1,10 @@
 //! Axis permutation, concatenation and slicing along an axis, and a constant
 //! fill: values move or are written, nothing is computed.
 
-use ojas_core::{permute_dims, Budget, ConcatDims, DType, OjasError, Scratch, SliceDims, Tensor};
+use ojas_core::shapes::{permute_dims, ConcatDims, SliceDims};
 #[cfg(target_os = "macos")]
 use ojas_core::{BackendId, Numerics};
+use ojas_core::{Budget, DType, OjasError, Scratch, Tensor};
 
 use crate::pool::{scoped, Exec};
 
@@ -114,7 +115,7 @@ pub(crate) fn permute(
 /// rows are appended in order, so each output value is written once, by a
 /// copy. The output is the only charge. Bits are the inputs' bits.
 ///
-/// `dims` comes from [`ojas_core::concat_dims`], which refused the shapes
+/// `dims` comes from [`ojas_core::shapes::concat_dims`], which refused the shapes
 /// first. Then a device tensor or a strided view, and a NaN or infinity in
 /// any input, as every other CPU op refuses one.
 pub(crate) fn concat(
@@ -156,7 +157,7 @@ pub(crate) fn concat(
 
 /// `input.narrow(axis, start, len).contiguous()` of a host f32 tensor: for
 /// every outer index one contiguous run of `len * inner` values. `dims`
-/// comes from [`ojas_core::slice_dims`]. Refused after it as
+/// comes from [`ojas_core::shapes::slice_dims`]. Refused after it as
 /// [`concat`] refuses its inputs.
 pub(crate) fn slice(
     op: &'static str,
@@ -221,7 +222,7 @@ pub(crate) fn slice_backward(
 }
 
 /// A tensor of `shape` and `dtype` with every element `value`. `dtype` and
-/// `value` come from [`ojas_core::fill_dims`], which refused a value the
+/// `value` come from [`ojas_core::shapes::fill_dims`], which refused a value the
 /// dtype cannot hold exactly: an `F32` fill stores `value`'s bits, a `U32`
 /// fill its integer, a `Bf16` fill the high half of its bits (the low half is
 /// clear). The output is the only charge, and nothing is read. An `F32` or

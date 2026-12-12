@@ -82,11 +82,11 @@ fn setup(f: &Fields<'_>) -> Result<Setup, String> {
                     "train: decay_frac is a WSD field; the cosine schedule refuses it".into(),
                 );
             }
-            LrSchedule::Cosine(CosineSchedule::new(warmup, total).map_err(show)?)
+            LrSchedule::from(CosineSchedule::new(warmup, total).map_err(show)?)
         }
         SCHEDULE_WSD => {
             let decay = required(f.f64(tag::DECAY_FRAC), tag::DECAY_FRAC)?;
-            LrSchedule::Wsd(WsdSchedule::new(warmup, total, decay).map_err(show)?)
+            LrSchedule::from(WsdSchedule::new(warmup, total, decay).map_err(show)?)
         }
         other => return Err(format!("train: unknown schedule {other}")),
     };

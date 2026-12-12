@@ -13,10 +13,10 @@ use ojas_train::lappi::mock::ToyProvider;
 use ojas_train::lappi::recipe::{BETA1, EPS, OptimizerRecipe, WEIGHT_DECAY};
 use ojas_train::lappi::run_control::{ConsumedPrefix, MonotonicClock, WallClockCap};
 use ojas_train::lappi::schedule::LrSchedule;
-use ojas_train::lappi::step::{AdamWHyper, ParamSpec, StepError, StepProvider};
+use ojas_train::lappi::step::{AdamWConfig, ParamSpec, StepError, StepProvider};
 use ojas_train::lappi::trainer::{
-    BatchCounts, ConsumedBatch, Hooks, HostParams, MicroBatchPlan, MicroLoss, Objective,
-    SequenceWork, TrainConfig, TrainError, train,
+    BatchCounts, ConsumedBatch, Hooks, HostParams, LappiTrainConfig, MicroBatchPlan, MicroLoss,
+    Objective, SequenceWork, TrainError, train,
 };
 
 const VOCAB: usize = 8;
@@ -35,13 +35,14 @@ fn toy() -> ToyProvider {
     ToyProvider::new(VOCAB, HIDDEN, LAYERS, 42).expect("toy provider")
 }
 
-fn hyper() -> AdamWHyper {
-    AdamWHyper {
+fn hyper() -> AdamWConfig {
+    AdamWConfig {
         lr: LR,
         beta1: BETA1,
         beta2: BETA2,
         eps: EPS,
         grad_scale: 1.0,
+        weight_decay: 0.0,
     }
 }
 
@@ -270,8 +271,8 @@ impl Objective for HostObjective {
     }
 }
 
-fn config(steps: u64) -> TrainConfig {
-    TrainConfig {
+fn config(steps: u64) -> LappiTrainConfig {
+    LappiTrainConfig {
         schedule: LrSchedule::new(LR, steps, 1, LR / 10.0).expect("schedule"),
         cap: WallClockCap::new(3600.0).expect("cap"),
         grad_accum: 1,

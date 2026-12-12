@@ -18,7 +18,7 @@ mod qwen35_q8_common;
 
 use std::path::Path;
 
-use ojas_core::{Backend, DType};
+use ojas_core::{AdamWConfig, Backend, DType};
 use ojas_io::{JsonValue, SafeTensors};
 use ojas_model::lora::LoraConfig;
 use ojas_model::qwen35::adapters::{
@@ -30,7 +30,7 @@ use ojas_model::qwen35::{
 };
 use ojas_model::{ActivationCheckpoint, DEFAULT_CE_CHUNK};
 use ojas_train::lappi::step::{
-    AdamWHyper, BankMode, CheckpointContext, RowTargets, SequenceJob, StepError, StepProvider,
+    BankMode, CheckpointContext, RowTargets, SequenceJob, StepError, StepProvider,
 };
 use qwen35_common::lora::*;
 use qwen35_common::*;
@@ -202,12 +202,13 @@ fn outside(_: &[u32], hidden: &[f32]) -> Result<Vec<f32>, StepError> {
     Ok(hidden.iter().map(|x| 0.01 * x).collect())
 }
 
-fn hyper() -> AdamWHyper {
-    AdamWHyper {
+fn hyper() -> AdamWConfig {
+    AdamWConfig {
         lr: 5e-3,
         beta1: 0.9,
         beta2: 0.999,
         eps: 1e-8,
+        weight_decay: 0.0,
         grad_scale: 0.5,
     }
 }

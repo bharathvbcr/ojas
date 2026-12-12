@@ -7,7 +7,8 @@
 
 use super::*;
 use crate::link::Waits;
-use ojas_core::{sdpa_scale, AttentionOpts, BackendModule, Budget, Numerics, Tensor};
+use ojas_core::backend_contract::sdpa_scale;
+use ojas_core::{AttentionOpts, BackendModule, Budget, Numerics, Tensor};
 use std::sync::Arc;
 
 const B: usize = 2;

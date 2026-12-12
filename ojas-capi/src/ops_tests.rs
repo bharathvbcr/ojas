@@ -1047,7 +1047,7 @@ fn resume_preflights_the_spec_header_before_anything_else() {
     assert!(err.starts_with("ojas:E_CAPACITY:"), "{err}");
     assert!(err.contains("resume"), "{err}");
     let wide = ojas_model::ModelSpec {
-        head_dim: ojas_core::METAL_MAX_GENERAL_HEAD_DIM as usize + 2,
+        head_dim: ojas_core::backend_contract::METAL_MAX_GENERAL_HEAD_DIM as usize + 2,
         ..nano_spec()
     };
     header_only_checkpoint(&dir.join("wide"), &wide);

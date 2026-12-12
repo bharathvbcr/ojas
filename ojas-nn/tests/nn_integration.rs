@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 
 use ojas_autograd::Tape;
 use ojas_core::{
-    AdamWConfig, BackendCore, BackendFloat, BackendId, BackendModule, Budget, Conv2dParams, DType,
-    MuonNs5Config, OjasError, PerHeadGateGrad, Tensor, ValueResidualGrad,
+    AdamWConfig, BackendCore, BackendFloat, BackendId, BackendModule, BackendOptim, Budget,
+    Conv2dParams, DType, MuonNs5Config, OjasError, PerHeadGateGrad, Tensor, ValueResidualGrad,
 };
 use ojas_cpu::CpuBackend;
 use ojas_nn::{
@@ -457,9 +457,6 @@ impl BackendFloat for StubBackend {
     ) -> Result<(Tensor, Tensor), OjasError> {
         unreachable!()
     }
-    fn clip_grad_norm(&self, _: &mut [Tensor], _: f32) -> Result<f32, OjasError> {
-        unreachable!()
-    }
 }
 
 impl BackendModule for StubBackend {
@@ -601,6 +598,12 @@ impl BackendModule for StubBackend {
         _: &Tensor,
         _: Option<u32>,
     ) -> Result<Tensor, OjasError> {
+        unreachable!()
+    }
+}
+
+impl BackendOptim for StubBackend {
+    fn clip_grad_norm(&self, _: &mut [Tensor], _: f32) -> Result<f32, OjasError> {
         unreachable!()
     }
     fn adamw_step(

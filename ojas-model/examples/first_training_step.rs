@@ -10,7 +10,7 @@
 use std::path::PathBuf;
 
 use ojas_core::{Budget, Numerics};
-use ojas_cpu::{CosineSchedule, CpuBackend, LrSchedule};
+use ojas_cpu::{CpuBackend, LrSchedule};
 use ojas_data::TokenBin;
 use ojas_model::{init_params, ModelSpec, TrainConfig, Trainer};
 
@@ -53,7 +53,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let params = init_params(&spec, 7, &budget)?;
     let backend = CpuBackend::new(Budget::new(1 << 30)).with_numerics(Numerics::Exact);
 
-    let schedule = LrSchedule::Cosine(CosineSchedule::new(2, 40)?);
+    let schedule = LrSchedule::cosine(2, 40)?;
     let cfg = TrainConfig::nanolab(2, 32, 2, 1337, schedule);
 
     let (_tmp, bin) = synthetic_token_bin(4_096, spec.vocab as u16)?;

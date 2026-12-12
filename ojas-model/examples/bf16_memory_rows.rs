@@ -99,7 +99,7 @@ fn token_bin(len: usize, vocab: u32) -> TokenBin {
 
 fn row<B: Backend>(backend: B, a: &Args) -> R<String> {
     let spec = ModelSpec::nanolab_124m();
-    let schedule = LrSchedule::Cosine(CosineSchedule::new(1, 1000)?);
+    let schedule = LrSchedule::from(CosineSchedule::new(1, 1000)?);
     let mut cfg = TrainConfig::nanolab(a.batch, a.seq, 1, 1337, schedule);
     cfg.autocast = a.mode;
     cfg.activations = a.activations;

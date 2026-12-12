@@ -12,7 +12,7 @@ mod common;
 use ojas_io::json::JsonValue;
 use ojas_train::lappi::adamw::{Moments, adamw_update};
 use ojas_train::lappi::recipe;
-use ojas_train::lappi::step::AdamWHyper;
+use ojas_train::lappi::step::AdamWConfig;
 
 fn as_f32(v: &JsonValue) -> Vec<f32> {
     common::fhex_list(v).into_iter().map(|x| x as f32).collect()
@@ -46,12 +46,13 @@ fn host_adamw_tracks_torch_adamw_step_by_step() {
     let (mut same, mut total) = (0, 0);
     for (k, step) in a["steps"].as_array().unwrap().iter().enumerate() {
         let lr = common::fhex(&step["lr"]);
-        let hyper = AdamWHyper {
+        let hyper = AdamWConfig {
             lr,
             beta1: recipe::BETA1,
             beta2,
             eps: recipe::EPS,
             grad_scale: 1.0,
+            weight_decay: 0.0,
         };
         let grads: Vec<Vec<f32>> = step["clipped_grads"]
             .as_array()

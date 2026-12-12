@@ -69,9 +69,9 @@
 
 use std::ops::Range;
 
+use ojas_core::shapes::{linear_ce_dims, LinearCeDims};
 use ojas_core::{
-    exp_exact, linear_ce_dims, log1p_exact, Budget, CeChunk, CeGrads, DType, LinearCe,
-    LinearCeDims, Numerics, OjasError, Tensor,
+    exp_exact, log1p_exact, Budget, CeChunk, CeGrads, DType, LinearCe, Numerics, OjasError, Tensor,
 };
 
 use crate::exp::{exp, exp_sub_sum};

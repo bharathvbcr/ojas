@@ -11,10 +11,10 @@
 //! the thread count. The shapes are checked by the `ojas_core::spatial`
 //! validators before these run.
 
-use ojas_core::{
-    BilinearDims, Budget, Conv2dDims, Conv2dParams, ConvGrad, ConvTranspose2dDims,
-    InterleavedRopeDims, MaxPool2dDims, OjasError, Scratch, Tensor,
+use ojas_core::spatial::{
+    BilinearDims, Conv2dDims, ConvTranspose2dDims, InterleavedRopeDims, MaxPool2dDims,
 };
+use ojas_core::{Budget, Conv2dParams, ConvGrad, OjasError, Scratch, Tensor};
 
 use crate::gemm::{gemm_acc, gemm_out, scratch, Mat};
 use crate::pool::{scoped, Exec};
@@ -856,7 +856,7 @@ impl AxisGather {
 /// ow)`, as one `f64` sum rounded once. `wy` and `wx` are the forward's
 /// weights ([`AxisGather`]), so nothing is scattered, no two threads write
 /// one value, and the bits do not depend on the thread count. `d` comes from
-/// [`ojas_core::interpolate_bilinear_backward_dims`] and `dy` is the
+/// [`ojas_core::spatial::interpolate_bilinear_backward_dims`] and `dy` is the
 /// gradient `[batch, channels, out_height, out_width]`.
 pub(crate) fn interpolate_bilinear_backward(
     op: &'static str,

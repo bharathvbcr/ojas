@@ -16,11 +16,13 @@
 //! only what the op charges. Every cell runs and is printed before the test
 //! asserts, so a failure lists each cell that broke.
 
-use ojas_core::{
+use ojas_core::shapes::{
     adamw_step_dims, clip_grad_norm_dims, cross_entropy_mean_backward_dims,
     cross_entropy_mean_forward_dims, embedding_backward_dims, embedding_forward_dims,
-    muon_ns5_step_dims, AdamWConfig, BackendFloat, BackendModule, Budget, MuonNs5Config, OjasError,
-    Tensor,
+    muon_ns5_step_dims,
+};
+use ojas_core::{
+    AdamWConfig, BackendModule, BackendOptim, Budget, MuonNs5Config, OjasError, Tensor,
 };
 use ojas_cpu::CpuBackend;
 

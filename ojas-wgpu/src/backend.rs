@@ -41,7 +41,7 @@
 //!
 //! - the kernel raises its op's bit in a device fault word and keeps going;
 //! - the next [`WgpuBackend::sync`], [`ojas_core::BackendCore::download`] (of any tensor,
-//!   any layout, any context) or [`ojas_core::BackendFloat::clip_grad_norm`] whose own read
+//!   any layout, any context) or [`ojas_core::BackendOptim::clip_grad_norm`] whose own read
 //!   observes it returns [`OjasError::NonFinite`] naming the first op, in
 //!   recording order, that faulted. The caller that made the read is the one
 //!   told, whichever thread raised the fault, so a read through these that
@@ -92,33 +92,37 @@
 
 use std::sync::Arc;
 
-use ojas_core::{
+use ojas_core::backend_contract::GDN_CHECKPOINT_TOKENS;
+use ojas_core::backend_contract::{
+    cached_attention_partial_elems, clip_scale, refuse_bf16_table, require_ns5, sdpa_scale,
+    MUON_NS5_A, MUON_NS5_B, MUON_NS5_C, MUON_NS_EPS,
+};
+use ojas_core::shapes::{
     accumulate_grad_dims, adamw_step_dims, argmax_rows_dims, cached_attention_dims,
-    cached_attention_partial_elems, causal_conv1d_silu_backward_dims,
-    causal_conv1d_silu_forward_dims, causal_sdpa_backward_dims, causal_sdpa_forward_dims,
-    checked_product, clip_grad_norm_dims, clip_scale, cross_entropy_mean_backward_dims,
+    causal_conv1d_silu_backward_dims, causal_conv1d_silu_forward_dims, causal_sdpa_backward_dims,
+    causal_sdpa_forward_dims, clip_grad_norm_dims, cross_entropy_mean_backward_dims,
     cross_entropy_mean_forward_dims, embedding_backward_dims, embedding_forward_dims,
     gated_rms_norm_backward_dims, gated_rms_norm_forward_dims, gdn_log_decay_backward_dims,
     gdn_log_decay_forward_dims, kv_cache_write_dims, linear_backward_dims, linear_ce_dims,
     linear_forward_dims, mul_backward_dims, mul_forward_dims, muon_ns5_step_dims,
     per_head_sigmoid_gate_backward_dims, per_head_sigmoid_gate_forward_dims, permute_dims,
-    refuse_bf16_table, require_ns5, residual_add_backward_dims, residual_add_forward_dims,
-    rms_norm_backward_dims, rms_norm_forward_dims, rms_qk_norm_backward_dims,
-    rms_qk_norm_forward_dims, rope_half_split_backward_dims, rope_half_split_forward_dims,
-    rope_partial_backward_dims, rope_partial_forward_dims, scale_grad_dims, sdpa_scale,
-    sigmoid_backward_dims, sigmoid_forward_dims, silu_backward_dims, silu_forward_dims,
-    topk_rows_dims, value_residual_blend_backward_dims, value_residual_blend_forward_dims,
-    AdamWConfig, AdamWScalars, AffineGrad, AttentionGrad, AttentionOpts, BackendCapabilities,
-    BackendCore, BackendFloat, BackendId, BackendInt, BackendModule, BatchNormOut, Budget, CeChunk,
-    CeGrads, Conv2dParams, ConvGrad, ConvTranspose2dParams, DType, GatedRmsGrad, GdnDecayGrad,
-    LinearCe, MuonNs5Config, Ns5Precision, Numerics, OjasError, OptimizerKind, PartialRopeDims,
-    PerHeadGateGrad, RmsDims, RopeDims, RopeLayout, SdpaDims, Tensor, ValueResidualGrad,
-    MUON_NS5_A, MUON_NS5_B, MUON_NS5_C, MUON_NS_EPS,
+    residual_add_backward_dims, residual_add_forward_dims, rms_norm_backward_dims,
+    rms_norm_forward_dims, rms_qk_norm_backward_dims, rms_qk_norm_forward_dims,
+    rope_half_split_backward_dims, rope_half_split_forward_dims, rope_partial_backward_dims,
+    rope_partial_forward_dims, scale_grad_dims, sigmoid_backward_dims, sigmoid_forward_dims,
+    silu_backward_dims, silu_forward_dims, topk_rows_dims, value_residual_blend_backward_dims,
+    value_residual_blend_forward_dims, PartialRopeDims, RmsDims, RopeDims, SdpaDims,
 };
+use ojas_core::shapes::{chunked_gdn_backward_dims, chunked_gdn_forward_dims, GdnDims};
 use ojas_core::{
-    chunked_gdn_backward_dims, chunked_gdn_forward_dims, GdnDims, GdnForward, GdnGrad, GdnInputs,
-    GDN_CHECKPOINT_TOKENS,
+    checked_product, AdamWConfig, AdamWScalars, AffineGrad, AttentionGrad, AttentionOpts,
+    BackendCapabilities, BackendCore, BackendFloat, BackendId, BackendInt, BackendModule,
+    BackendOptim, BatchNormOut, Budget, CeChunk, CeGrads, Conv2dParams, ConvGrad,
+    ConvTranspose2dParams, DType, GatedRmsGrad, GdnDecayGrad, LinearCe, MuonNs5Config,
+    Ns5Precision, Numerics, OjasError, OptimizerKind, PerHeadGateGrad, RopeLayout, Tensor,
+    ValueResidualGrad,
 };
+use ojas_core::{GdnForward, GdnGrad, GdnInputs};
 use ojas_device::DeviceError;
 #[cfg(feature = "coop-matrix")]
 use ojas_kernels::gemm_coop_grid;
@@ -3143,124 +3147,6 @@ impl BackendFloat for WgpuBackend {
         let gx = out.pop().ok_or_else(|| shape(op, "no output"))?;
         Ok((gx, gyy))
     }
-
-    /// The global norm in one read of every gradient (`Self::global_norm`:
-    /// `ceil(len / k)` fused dispatches and a finish), then four words read
-    /// back (the norm and a non-finite flag), then, when the norm is over
-    /// `max_norm`, every gradient scaled in place in `ceil(len / k)` more
-    /// dispatches. Any fault deferred by an earlier op is reported here,
-    /// before anything is scaled. `max_norm` is checked after the norm, by
-    /// [`clip_scale`], as the CPU and Metal do (shape contract D13):
-    /// non-finite gradients outrank a bad `max_norm`.
-    fn clip_grad_norm(&self, grads: &mut [Tensor], max_norm: f32) -> Result<f32, OjasError> {
-        let op = CLIP;
-        clip_grad_norm_dims(grads)?;
-        let mut sizes = Vec::with_capacity(grads.len());
-        for g in grads.iter() {
-            sizes.push(self.placed(op, g)?.elems);
-        }
-        let (_, chunks) = self.clip_table(op, &sizes)?;
-        self.groups(chunks)?;
-        self.fits(op, 2 * chunks)?;
-        // The status words are read in a later submission. Job scratch goes
-        // back to the pool at the next submit by any thread, where another
-        // caller could take and overwrite it before that read; a tensor's
-        // buffer is held until `_held` drops, after the read.
-        let (_held, status) = self.out(op, &[4])?;
-        {
-            let mut job = self.job(op);
-            let mut bound = Vec::with_capacity(grads.len());
-            for g in grads.iter() {
-                let gv = self.placed(op, g)?;
-                bound.push(bind(op, &mut job, &gv)?);
-            }
-            let parts: Vec<(&dyn Binding, usize)> = bound
-                .iter()
-                .map(|b| b as &dyn Binding)
-                .zip(sizes.iter().copied())
-                .collect();
-            self.global_norm(op, &mut job, &parts, &status)?;
-            job.commit()?;
-        }
-        let (words, bits, first) = self.ctx.read_observing(&status, 0, 8)?;
-        self.fault_error((bits, first))?;
-        let word = |i: usize| -> Result<u32, OjasError> {
-            let bytes = words
-                .get(i * 4..i * 4 + 4)
-                .ok_or_else(|| shape(op, "short status read"))?;
-            let mut raw = [0u8; 4];
-            raw.copy_from_slice(bytes);
-            Ok(u32::from_le_bytes(raw))
-        };
-        let norm = f32::from_bits(word(0)?);
-        if word(1)? != 0 {
-            return Err(OjasError::NonFinite { op: op.name() });
-        }
-        let scale = clip_scale(max_norm, norm)?;
-        if scale < 1.0 {
-            let mut raws = Vec::with_capacity(grads.len());
-            for g in grads.iter_mut() {
-                raws.push(exclusive(op, g)?);
-            }
-            self.scale_multi(op, &raws, &sizes, scale)?;
-        }
-        Ok(norm)
-    }
-
-    /// In place on the device when `grad` solely owns its buffer from byte
-    /// 0; a shared `grad` (or a view further in) is replaced by the product,
-    /// as the trait default does, and the buffer it shared is not written.
-    /// A non-finite product surfaces as `NonFinite` naming `scale_grad` at
-    /// the next sync point.
-    fn scale_grad(&self, grad: &mut Tensor, scale: f32) -> Result<(), OjasError> {
-        let op = SCALE;
-        if !scale.is_finite() {
-            return Err(OjasError::NonFinite { op: op.name() });
-        }
-        let n = scale_grad_dims(grad)?;
-        self.placed(op, grad)?;
-        if grad.byte_offset() == 0 && grad.device_buffer_mut().is_ok() {
-            let raw = exclusive(op, grad)?;
-            return self.scale_multi(op, &[raw], &[n], scale);
-        }
-        let mut out = {
-            let gv = self.placed(op, grad)?;
-            self.pointwise(op, &SCALE_K, &[&gv], 1, &[scale.to_bits()])?
-        };
-        *grad = out.pop().ok_or_else(|| shape(op, "no output"))?;
-        Ok(())
-    }
-
-    /// `acc += grad` in `acc`'s own buffer when `acc` solely owns it from
-    /// byte 0; otherwise the sum goes to a new buffer that replaces `acc`
-    /// (other handles keep the old values). A non-finite sum is deferred like
-    /// every wgpu fault: `Ok` here, `NonFinite` naming this op at the next
-    /// sync point, and `acc` is then invalid (the trait's rule for a
-    /// deferring backend). Shape, dtype and placement are refused first.
-    fn accumulate_grad(&self, acc: &mut Tensor, grad: &Tensor) -> Result<(), OjasError> {
-        let op = ACC;
-        let n = accumulate_grad_dims(acc, grad)?;
-        self.placed(op, acc)?;
-        let gv = self.placed(op, grad)?;
-        let grid = self.lanes(n)?;
-        match exclusive(op, acc) {
-            Ok(ab) => {
-                let mut job = self.job(op);
-                let gb = bind(op, &mut job, &gv)?;
-                job.dispatch(&ADD_INPLACE, &[u(op, n)?], &[&gb, &ab], grid)?;
-                job.commit()
-            }
-            // Shared, or a view that does not start at byte 0.
-            Err(OjasError::Shape { .. }) => {
-                let av = self.placed(op, acc)?;
-                let mut out = self.pointwise(op, &ADD_FWD, &[&av, &gv], 1, &[])?;
-                *acc = out.pop().ok_or_else(|| shape(op, "no output"))?;
-                Ok(())
-            }
-            Err(other) => Err(other),
-        }
-    }
-
     fn relu_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
         self.relu_forward_impl(input)
     }
@@ -4178,240 +4064,6 @@ impl BackendModule for WgpuBackend {
         Ok(y)
     }
 
-    /// In place on `param`, `moment1` and `moment2`, which must each be the
-    /// sole owner of their device buffer. `adam_check` computes every
-    /// element's step into a per-call status word and `adam_apply` writes
-    /// only if that word is clear, so a step with any non-finite value
-    /// changes nothing and copies nothing. A non-finite value of this call
-    /// still returns `Ok(())` and surfaces as [`OjasError::NonFinite`] at the
-    /// next sync point, naming `adamw_step` unless an op recorded earlier
-    /// faulted first (see the module docs). A call made while the context
-    /// already holds an uncaptured wgpu error, a lost device, or a fault a
-    /// boundary deferred to the shared pair is refused with that error
-    /// before anything is recorded: the parameter and moments are unchanged.
-    fn adamw_step(
-        &self,
-        param: &mut Tensor,
-        grad: &Tensor,
-        moment1: &mut Tensor,
-        moment2: &mut Tensor,
-        step: u64,
-        config: AdamWConfig,
-    ) -> Result<(), OjasError> {
-        let op = ADAM;
-        let n = adamw_step_dims(param, grad, moment1, moment2)?;
-        self.placed(op, param)?;
-        let gv = self.placed(op, grad)?;
-        self.placed(op, moment1)?;
-        self.placed(op, moment2)?;
-        let s = AdamWScalars::new(config, step)?;
-        let grid = self.lanes(n)?;
-        // Bit 0: the decay multiply runs. Bit 1: torch's low-weight `lerp`.
-        // The branch is torch's, tested on the f32 weight the kernel holds
-        // (word 5), and word 4 is `1 - weight` in f32: Metal's form
-        // (ft-9c13f472 D5), not `f32(beta1)`.
-        let flags = u32::from(s.decays) | (u32::from(s.lerp_low_f32()) << 1);
-        let words = [
-            u(op, n)?,
-            (s.step_size as f32).to_bits(),
-            (s.bc2_sqrt as f32).to_bits(),
-            (s.eps as f32).to_bits(),
-            s.lerp_high_f32().to_bits(),
-            s.lerp_weight_f32().to_bits(),
-            (s.beta2 as f32).to_bits(),
-            (s.one_minus_b2 as f32).to_bits(),
-            (s.decay as f32).to_bits(),
-            flags,
-        ];
-        let pb = exclusive(op, param)?;
-        let mb = exclusive(op, moment1)?;
-        let vb = exclusive(op, moment2)?;
-        // Nothing is recorded while an error or a fault is already pending.
-        self.refuse_if_pending()?;
-        let mut job = self.job(op);
-        let gb = bind(op, &mut job, &gv)?;
-        let status = job.scratch(16)?;
-        job.clear(&status);
-        job.dispatch(&ADAM_CHECK, &words, &[&gb, &pb, &mb, &vb, &status], grid)?;
-        job.dispatch(&ADAM_APPLY, &words, &[&gb, &pb, &mb, &vb, &status], grid)?;
-        job.commit()
-    }
-
-    fn adamw_step_batch(
-        &self,
-        entries: &mut [ojas_core::AdamWBatchEntry<'_>],
-        step: u64,
-        grad_scale: f32,
-    ) -> Result<(), OjasError> {
-        ojas_core::adamw_step_batch_via_scale_grad(self, entries, step, grad_scale)
-    }
-
-    /// Newton-Schulz with the CPU reference's semantics: Nesterov
-    /// momentum, Frobenius normalization with [`MUON_NS_EPS`] added to the
-    /// norm, five steps with [`MUON_NS5_A`]/[`MUON_NS5_B`]/[`MUON_NS5_C`] on
-    /// the wide orientation (a tall matrix is transposed first and back
-    /// after), scale `max(1, rows/cols)^0.5`, and decoupled decay.
-    /// [`Ns5Precision::Bf16`] is stock nanolab's iteration as the CPU runs
-    /// it: the update, the norm, `norm + eps`, the division, each GEMM
-    /// output and each scalar multiple and sum rounded to bf16, with the
-    /// f32 GEMMs on those bf16 values. Only a GEMM's summation order differs
-    /// from the CPU's.
-    ///
-    /// In place on `param` and `momentum`, which must each be the sole owner
-    /// of their device buffer. Everything is computed into scratch with a
-    /// per-call fault word; a final kernel writes the new state only if that
-    /// word is clear. Otherwise nothing changes and the fault surfaces as
-    /// [`OjasError::NonFinite`] at the next sync point, as for AdamW.
-    fn muon_ns5_step(
-        &self,
-        param: &mut Tensor,
-        grad: &Tensor,
-        momentum: &mut Tensor,
-        config: MuonNs5Config,
-    ) -> Result<(), OjasError> {
-        let op = MUON;
-        let d = muon_ns5_step_dims(param, grad, momentum)?;
-        let (rows, cols) = (d.rows, d.cols);
-        require_ns5(5)?;
-        let bf16 = config.ns5 == Ns5Precision::Bf16;
-        self.placed(op, param)?;
-        let gv = self.placed(op, grad)?;
-        self.placed(op, momentum)?;
-        let scalars = [config.lr, config.momentum, config.weight_decay];
-        if scalars.iter().any(|v| !v.is_finite()) {
-            return Err(OjasError::NonFinite { op: op.name() });
-        }
-        for (name, value) in [
-            ("lr", config.lr),
-            ("momentum", config.momentum),
-            ("weight_decay", config.weight_decay),
-        ] {
-            if value < 0.0 {
-                return Err(OjasError::OutOfRange {
-                    op: op.name(),
-                    detail: format!("{name} {value} is negative"),
-                });
-            }
-        }
-        let n = product(op, &[rows, cols])?;
-        // Newton-Schulz runs on the wide orientation [r, c], r <= c.
-        let tall = rows > cols;
-        let (r, c) = if tall { (cols, rows) } else { (rows, cols) };
-        let rr = product(op, &[r, r])?;
-        let grid = self.lanes(n)?;
-        self.lanes(rr)?;
-        self.fits(op, n)?;
-        self.fits(op, rr)?;
-        let scale = (rows as f64 / cols as f64).max(1.0).sqrt();
-        let alpha = (-config.lr * scale) as f32;
-        let decays = config.weight_decay != 0.0;
-        let decay = (1.0 - config.lr * config.weight_decay) as f32;
-        let mom = config.momentum as f32;
-        let (a, b, cc) = (MUON_NS5_A as f32, MUON_NS5_B as f32, MUON_NS5_C as f32);
-
-        let pb = exclusive(op, param)?;
-        let mb = exclusive(op, momentum)?;
-        // Nothing is recorded while an error or a fault is already pending.
-        self.refuse_if_pending()?;
-        let bytes = (n as u64) * 4;
-        let mut job = self.job(op);
-        let gb = bind(op, &mut job, &gv)?;
-        let local = job.scratch(HOLD_SLOT_BYTES)?;
-        let norm = job.scratch(16)?;
-        let buf = job.scratch(bytes)?;
-        let upd = job.scratch(bytes)?;
-        let mut x = job.scratch(bytes)?;
-        let mut x_next = job.scratch(bytes)?;
-        let bx = job.scratch(bytes)?;
-        let am = job.scratch((rr as u64) * 4)?;
-        let a2 = job.scratch((rr as u64) * 4)?;
-        let bm = job.scratch((rr as u64) * 4)?;
-
-        job.local_fault(&local);
-        job.dispatch(
-            &MUON_MOMENTUM,
-            &[u(op, n)?, mom.to_bits(), u32::from(config.nesterov)],
-            &[&gb, &mb, &buf, &upd],
-            grid,
-        )?;
-        // `X = G.bfloat16()`: the update is rounded before its norm.
-        if bf16 {
-            self.round_in_place(op, &mut job, n, &upd)?;
-        }
-        let src = if tall {
-            let t = job.scratch(bytes)?;
-            self.permute_into(op, &mut job, &upd, &t, &[rows, cols], &[1, 0])?;
-            t
-        } else {
-            upd.clone()
-        };
-        self.global_norm(op, &mut job, &[(&src, n)], &norm)?;
-        job.dispatch(
-            if bf16 {
-                &MUON_NORMALIZE_BF16
-            } else {
-                &MUON_NORMALIZE
-            },
-            &[u(op, n)?, (MUON_NS_EPS as f32).to_bits()],
-            &[&src, &x, &norm],
-            grid,
-        )?;
-        // Under bf16 each GEMM output is rounded before the combination
-        // reads it, and each combination rounds its products and its sum:
-        // B = r(r(b A) + r(c r(A A))), X' = r(r(a X) + r(B X)), the CPU's
-        // order (ojas-cpu/src/optim.rs `newton_schulz`).
-        let comb = if bf16 {
-            Self::lincomb_bf16
-        } else {
-            Self::lincomb
-        };
-        for _ in 0..5 {
-            // A = X X^T, A2 = A A, B = b A + c A2, X' = a X + B X.
-            self.gemm(op, &mut job, Mm::Nt, &x, &x, &am, (r, r, c), [c, 1, 1, c])?;
-            if bf16 {
-                self.round_in_place(op, &mut job, rr, &am)?;
-            }
-            self.gemm(op, &mut job, Mm::Nn, &am, &am, &a2, (r, r, r), [r, 1, r, 1])?;
-            if bf16 {
-                self.round_in_place(op, &mut job, rr, &a2)?;
-            }
-            comb(self, op, &mut job, rr, b, &am, cc, &a2, &bm)?;
-            self.gemm(op, &mut job, Mm::Nn, &bm, &x, &bx, (r, c, r), [r, 1, c, 1])?;
-            if bf16 {
-                self.round_in_place(op, &mut job, n, &bx)?;
-            }
-            comb(self, op, &mut job, n, a, &x, 1.0, &bx, &x_next)?;
-            std::mem::swap(&mut x, &mut x_next);
-        }
-        let ortho = if tall {
-            let t = job.scratch(bytes)?;
-            self.permute_into(op, &mut job, &x, &t, &[r, c], &[1, 0])?;
-            t
-        } else {
-            x
-        };
-        let new_p = job.scratch(bytes)?;
-        job.dispatch(
-            &MUON_APPLY,
-            &[
-                u(op, n)?,
-                alpha.to_bits(),
-                decay.to_bits(),
-                u32::from(decays),
-            ],
-            &[&pb, &ortho, &new_p],
-            grid,
-        )?;
-        job.global_fault();
-        job.dispatch(
-            &MUON_COMMIT,
-            &[u(op, n)?],
-            &[&new_p, &buf, &pb, &mb, &local],
-            grid,
-        )?;
-        job.commit()
-    }
-
     /// Copy `src` `[B, Tn, Hkv, D]` into the ring `cache` `[B, Tcap, Hkv,
     /// D]`, position `at + t` in slot `(at + t) % Tcap`. Everything [`kv_cache_write_dims`] checks, placement, and a
     /// cache shared with another handle are refused before anything is
@@ -4990,10 +4642,365 @@ impl BackendModule for WgpuBackend {
     }
 }
 
+impl BackendOptim for WgpuBackend {
+    /// The global norm in one read of every gradient (`Self::global_norm`:
+    /// `ceil(len / k)` fused dispatches and a finish), then four words read
+    /// back (the norm and a non-finite flag), then, when the norm is over
+    /// `max_norm`, every gradient scaled in place in `ceil(len / k)` more
+    /// dispatches. Any fault deferred by an earlier op is reported here,
+    /// before anything is scaled. `max_norm` is checked after the norm, by
+    /// [`clip_scale`], as the CPU and Metal do (shape contract D13):
+    /// non-finite gradients outrank a bad `max_norm`.
+    fn clip_grad_norm(&self, grads: &mut [Tensor], max_norm: f32) -> Result<f32, OjasError> {
+        let op = CLIP;
+        clip_grad_norm_dims(grads)?;
+        let mut sizes = Vec::with_capacity(grads.len());
+        for g in grads.iter() {
+            sizes.push(self.placed(op, g)?.elems);
+        }
+        let (_, chunks) = self.clip_table(op, &sizes)?;
+        self.groups(chunks)?;
+        self.fits(op, 2 * chunks)?;
+        // The status words are read in a later submission. Job scratch goes
+        // back to the pool at the next submit by any thread, where another
+        // caller could take and overwrite it before that read; a tensor's
+        // buffer is held until `_held` drops, after the read.
+        let (_held, status) = self.out(op, &[4])?;
+        {
+            let mut job = self.job(op);
+            let mut bound = Vec::with_capacity(grads.len());
+            for g in grads.iter() {
+                let gv = self.placed(op, g)?;
+                bound.push(bind(op, &mut job, &gv)?);
+            }
+            let parts: Vec<(&dyn Binding, usize)> = bound
+                .iter()
+                .map(|b| b as &dyn Binding)
+                .zip(sizes.iter().copied())
+                .collect();
+            self.global_norm(op, &mut job, &parts, &status)?;
+            job.commit()?;
+        }
+        let (words, bits, first) = self.ctx.read_observing(&status, 0, 8)?;
+        self.fault_error((bits, first))?;
+        let word = |i: usize| -> Result<u32, OjasError> {
+            let bytes = words
+                .get(i * 4..i * 4 + 4)
+                .ok_or_else(|| shape(op, "short status read"))?;
+            let mut raw = [0u8; 4];
+            raw.copy_from_slice(bytes);
+            Ok(u32::from_le_bytes(raw))
+        };
+        let norm = f32::from_bits(word(0)?);
+        if word(1)? != 0 {
+            return Err(OjasError::NonFinite { op: op.name() });
+        }
+        let scale = clip_scale(max_norm, norm)?;
+        if scale < 1.0 {
+            let mut raws = Vec::with_capacity(grads.len());
+            for g in grads.iter_mut() {
+                raws.push(exclusive(op, g)?);
+            }
+            self.scale_multi(op, &raws, &sizes, scale)?;
+        }
+        Ok(norm)
+    }
+
+    /// In place on the device when `grad` solely owns its buffer from byte
+    /// 0; a shared `grad` (or a view further in) is replaced by the product,
+    /// as the trait default does, and the buffer it shared is not written.
+    /// A non-finite product surfaces as `NonFinite` naming `scale_grad` at
+    /// the next sync point.
+    fn scale_grad(&self, grad: &mut Tensor, scale: f32) -> Result<(), OjasError> {
+        let op = SCALE;
+        if !scale.is_finite() {
+            return Err(OjasError::NonFinite { op: op.name() });
+        }
+        let n = scale_grad_dims(grad)?;
+        self.placed(op, grad)?;
+        if grad.byte_offset() == 0 && grad.device_buffer_mut().is_ok() {
+            let raw = exclusive(op, grad)?;
+            return self.scale_multi(op, &[raw], &[n], scale);
+        }
+        let mut out = {
+            let gv = self.placed(op, grad)?;
+            self.pointwise(op, &SCALE_K, &[&gv], 1, &[scale.to_bits()])?
+        };
+        *grad = out.pop().ok_or_else(|| shape(op, "no output"))?;
+        Ok(())
+    }
+
+    /// `acc += grad` in `acc`'s own buffer when `acc` solely owns it from
+    /// byte 0; otherwise the sum goes to a new buffer that replaces `acc`
+    /// (other handles keep the old values). A non-finite sum is deferred like
+    /// every wgpu fault: `Ok` here, `NonFinite` naming this op at the next
+    /// sync point, and `acc` is then invalid (the trait's rule for a
+    /// deferring backend). Shape, dtype and placement are refused first.
+    fn accumulate_grad(&self, acc: &mut Tensor, grad: &Tensor) -> Result<(), OjasError> {
+        let op = ACC;
+        let n = accumulate_grad_dims(acc, grad)?;
+        self.placed(op, acc)?;
+        let gv = self.placed(op, grad)?;
+        let grid = self.lanes(n)?;
+        match exclusive(op, acc) {
+            Ok(ab) => {
+                let mut job = self.job(op);
+                let gb = bind(op, &mut job, &gv)?;
+                job.dispatch(&ADD_INPLACE, &[u(op, n)?], &[&gb, &ab], grid)?;
+                job.commit()
+            }
+            // Shared, or a view that does not start at byte 0.
+            Err(OjasError::Shape { .. }) => {
+                let av = self.placed(op, acc)?;
+                let mut out = self.pointwise(op, &ADD_FWD, &[&av, &gv], 1, &[])?;
+                *acc = out.pop().ok_or_else(|| shape(op, "no output"))?;
+                Ok(())
+            }
+            Err(other) => Err(other),
+        }
+    }
+
+    /// In place on `param`, `moment1` and `moment2`, which must each be the
+    /// sole owner of their device buffer. `adam_check` computes every
+    /// element's step into a per-call status word and `adam_apply` writes
+    /// only if that word is clear, so a step with any non-finite value
+    /// changes nothing and copies nothing. A non-finite value of this call
+    /// still returns `Ok(())` and surfaces as [`OjasError::NonFinite`] at the
+    /// next sync point, naming `adamw_step` unless an op recorded earlier
+    /// faulted first (see the module docs). A call made while the context
+    /// already holds an uncaptured wgpu error, a lost device, or a fault a
+    /// boundary deferred to the shared pair is refused with that error
+    /// before anything is recorded: the parameter and moments are unchanged.
+    fn adamw_step(
+        &self,
+        param: &mut Tensor,
+        grad: &Tensor,
+        moment1: &mut Tensor,
+        moment2: &mut Tensor,
+        step: u64,
+        config: AdamWConfig,
+    ) -> Result<(), OjasError> {
+        let op = ADAM;
+        let n = adamw_step_dims(param, grad, moment1, moment2)?;
+        self.placed(op, param)?;
+        let gv = self.placed(op, grad)?;
+        self.placed(op, moment1)?;
+        self.placed(op, moment2)?;
+        let s = AdamWScalars::new(config, step)?;
+        let grid = self.lanes(n)?;
+        // Bit 0: the decay multiply runs. Bit 1: torch's low-weight `lerp`.
+        // The branch is torch's, tested on the f32 weight the kernel holds
+        // (word 5), and word 4 is `1 - weight` in f32: Metal's form
+        // (ft-9c13f472 D5), not `f32(beta1)`.
+        let flags = u32::from(s.decays) | (u32::from(s.lerp_low_f32()) << 1);
+        let words = [
+            u(op, n)?,
+            (s.step_size as f32).to_bits(),
+            (s.bc2_sqrt as f32).to_bits(),
+            (s.eps as f32).to_bits(),
+            s.lerp_high_f32().to_bits(),
+            s.lerp_weight_f32().to_bits(),
+            (s.beta2 as f32).to_bits(),
+            (s.one_minus_b2 as f32).to_bits(),
+            (s.decay as f32).to_bits(),
+            flags,
+        ];
+        let pb = exclusive(op, param)?;
+        let mb = exclusive(op, moment1)?;
+        let vb = exclusive(op, moment2)?;
+        // Nothing is recorded while an error or a fault is already pending.
+        self.refuse_if_pending()?;
+        let mut job = self.job(op);
+        let gb = bind(op, &mut job, &gv)?;
+        let status = job.scratch(16)?;
+        job.clear(&status);
+        job.dispatch(&ADAM_CHECK, &words, &[&gb, &pb, &mb, &vb, &status], grid)?;
+        job.dispatch(&ADAM_APPLY, &words, &[&gb, &pb, &mb, &vb, &status], grid)?;
+        job.commit()
+    }
+
+    fn adamw_step_batch(
+        &self,
+        entries: &mut [ojas_core::AdamWBatchEntry<'_>],
+        step: u64,
+        grad_scale: f32,
+    ) -> Result<(), OjasError> {
+        ojas_core::backend_contract::adamw_step_batch_via_scale_grad(
+            self, entries, step, grad_scale,
+        )
+    }
+
+    /// Newton-Schulz with the CPU reference's semantics: Nesterov
+    /// momentum, Frobenius normalization with [`MUON_NS_EPS`] added to the
+    /// norm, five steps with [`MUON_NS5_A`]/[`MUON_NS5_B`]/[`MUON_NS5_C`] on
+    /// the wide orientation (a tall matrix is transposed first and back
+    /// after), scale `max(1, rows/cols)^0.5`, and decoupled decay.
+    /// [`Ns5Precision::Bf16`] is stock nanolab's iteration as the CPU runs
+    /// it: the update, the norm, `norm + eps`, the division, each GEMM
+    /// output and each scalar multiple and sum rounded to bf16, with the
+    /// f32 GEMMs on those bf16 values. Only a GEMM's summation order differs
+    /// from the CPU's.
+    ///
+    /// In place on `param` and `momentum`, which must each be the sole owner
+    /// of their device buffer. Everything is computed into scratch with a
+    /// per-call fault word; a final kernel writes the new state only if that
+    /// word is clear. Otherwise nothing changes and the fault surfaces as
+    /// [`OjasError::NonFinite`] at the next sync point, as for AdamW.
+    fn muon_ns5_step(
+        &self,
+        param: &mut Tensor,
+        grad: &Tensor,
+        momentum: &mut Tensor,
+        config: MuonNs5Config,
+    ) -> Result<(), OjasError> {
+        let op = MUON;
+        let d = muon_ns5_step_dims(param, grad, momentum)?;
+        let (rows, cols) = (d.rows, d.cols);
+        require_ns5(5)?;
+        let bf16 = config.ns5 == Ns5Precision::Bf16;
+        self.placed(op, param)?;
+        let gv = self.placed(op, grad)?;
+        self.placed(op, momentum)?;
+        let scalars = [config.lr, config.momentum, config.weight_decay];
+        if scalars.iter().any(|v| !v.is_finite()) {
+            return Err(OjasError::NonFinite { op: op.name() });
+        }
+        for (name, value) in [
+            ("lr", config.lr),
+            ("momentum", config.momentum),
+            ("weight_decay", config.weight_decay),
+        ] {
+            if value < 0.0 {
+                return Err(OjasError::OutOfRange {
+                    op: op.name(),
+                    detail: format!("{name} {value} is negative"),
+                });
+            }
+        }
+        let n = product(op, &[rows, cols])?;
+        // Newton-Schulz runs on the wide orientation [r, c], r <= c.
+        let tall = rows > cols;
+        let (r, c) = if tall { (cols, rows) } else { (rows, cols) };
+        let rr = product(op, &[r, r])?;
+        let grid = self.lanes(n)?;
+        self.lanes(rr)?;
+        self.fits(op, n)?;
+        self.fits(op, rr)?;
+        let scale = (rows as f64 / cols as f64).max(1.0).sqrt();
+        let alpha = (-config.lr * scale) as f32;
+        let decays = config.weight_decay != 0.0;
+        let decay = (1.0 - config.lr * config.weight_decay) as f32;
+        let mom = config.momentum as f32;
+        let (a, b, cc) = (MUON_NS5_A as f32, MUON_NS5_B as f32, MUON_NS5_C as f32);
+
+        let pb = exclusive(op, param)?;
+        let mb = exclusive(op, momentum)?;
+        // Nothing is recorded while an error or a fault is already pending.
+        self.refuse_if_pending()?;
+        let bytes = (n as u64) * 4;
+        let mut job = self.job(op);
+        let gb = bind(op, &mut job, &gv)?;
+        let local = job.scratch(HOLD_SLOT_BYTES)?;
+        let norm = job.scratch(16)?;
+        let buf = job.scratch(bytes)?;
+        let upd = job.scratch(bytes)?;
+        let mut x = job.scratch(bytes)?;
+        let mut x_next = job.scratch(bytes)?;
+        let bx = job.scratch(bytes)?;
+        let am = job.scratch((rr as u64) * 4)?;
+        let a2 = job.scratch((rr as u64) * 4)?;
+        let bm = job.scratch((rr as u64) * 4)?;
+
+        job.local_fault(&local);
+        job.dispatch(
+            &MUON_MOMENTUM,
+            &[u(op, n)?, mom.to_bits(), u32::from(config.nesterov)],
+            &[&gb, &mb, &buf, &upd],
+            grid,
+        )?;
+        // `X = G.bfloat16()`: the update is rounded before its norm.
+        if bf16 {
+            self.round_in_place(op, &mut job, n, &upd)?;
+        }
+        let src = if tall {
+            let t = job.scratch(bytes)?;
+            self.permute_into(op, &mut job, &upd, &t, &[rows, cols], &[1, 0])?;
+            t
+        } else {
+            upd.clone()
+        };
+        self.global_norm(op, &mut job, &[(&src, n)], &norm)?;
+        job.dispatch(
+            if bf16 {
+                &MUON_NORMALIZE_BF16
+            } else {
+                &MUON_NORMALIZE
+            },
+            &[u(op, n)?, (MUON_NS_EPS as f32).to_bits()],
+            &[&src, &x, &norm],
+            grid,
+        )?;
+        // Under bf16 each GEMM output is rounded before the combination
+        // reads it, and each combination rounds its products and its sum:
+        // B = r(r(b A) + r(c r(A A))), X' = r(r(a X) + r(B X)), the CPU's
+        // order (ojas-cpu/src/optim.rs `newton_schulz`).
+        let comb = if bf16 {
+            Self::lincomb_bf16
+        } else {
+            Self::lincomb
+        };
+        for _ in 0..5 {
+            // A = X X^T, A2 = A A, B = b A + c A2, X' = a X + B X.
+            self.gemm(op, &mut job, Mm::Nt, &x, &x, &am, (r, r, c), [c, 1, 1, c])?;
+            if bf16 {
+                self.round_in_place(op, &mut job, rr, &am)?;
+            }
+            self.gemm(op, &mut job, Mm::Nn, &am, &am, &a2, (r, r, r), [r, 1, r, 1])?;
+            if bf16 {
+                self.round_in_place(op, &mut job, rr, &a2)?;
+            }
+            comb(self, op, &mut job, rr, b, &am, cc, &a2, &bm)?;
+            self.gemm(op, &mut job, Mm::Nn, &bm, &x, &bx, (r, c, r), [r, 1, c, 1])?;
+            if bf16 {
+                self.round_in_place(op, &mut job, n, &bx)?;
+            }
+            comb(self, op, &mut job, n, a, &x, 1.0, &bx, &x_next)?;
+            std::mem::swap(&mut x, &mut x_next);
+        }
+        let ortho = if tall {
+            let t = job.scratch(bytes)?;
+            self.permute_into(op, &mut job, &x, &t, &[r, c], &[1, 0])?;
+            t
+        } else {
+            x
+        };
+        let new_p = job.scratch(bytes)?;
+        job.dispatch(
+            &MUON_APPLY,
+            &[
+                u(op, n)?,
+                alpha.to_bits(),
+                decay.to_bits(),
+                u32::from(decays),
+            ],
+            &[&pb, &ortho, &new_p],
+            grid,
+        )?;
+        job.global_fault();
+        job.dispatch(
+            &MUON_COMMIT,
+            &[u(op, n)?],
+            &[&new_p, &buf, &pb, &mb, &local],
+            grid,
+        )?;
+        job.commit()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ojas_core::RMS_NORM_EPS;
+    use ojas_core::backend_contract::RMS_NORM_EPS;
     use ojas_cpu::CpuBackend;
 
     const ELEMENT_ABS_TOL: f64 = 1.0e-4;

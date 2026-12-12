@@ -187,7 +187,7 @@ Through `ojas::prelude::*`, disambiguated aliases (`NanolabLrSchedule`, `Nanolab
 ```rust
 use ojas::prelude::*;
 
-let schedule = NanolabLrSchedule::Cosine(CosineSchedule::new(2, 40).unwrap());
+let schedule = LrSchedule::cosine(2, 40).unwrap();
 let cfg = NanolabTrainConfig::nanolab(2, 32, 2, 1337, schedule);   // batch, seq, accum, data seed, schedule
 let params = init_params(&ModelSpec::tiny(), 7, &Budget::new(1 << 30)).unwrap();
 let backend = CpuBackend::new(Budget::new(1 << 30)).with_numerics(Numerics::Exact);

@@ -1,12 +1,12 @@
 //! Torch `clip_grad_norm_` and single-tensor AdamW, plus Muon NS5 in f32 or bf16.
 //!
 //! Clip coefficient is `max_norm / (total_norm + CLIP_GRAD_NORM_EPS)` with
-//! [`ojas_core::CLIP_GRAD_NORM_EPS`] = `1e-6`, then `min(1, coefficient)`.
+//! [`ojas_core::backend_contract::CLIP_GRAD_NORM_EPS`] = `1e-6`, then `min(1, coefficient)`.
 //! The epsilon stays in the denominator; the scale is not `max_norm / total_norm`.
 //! When the clamped coefficient is 1, the gradient bits are left unchanged.
 //!
 //! AdamW (torch decoupled; the step's scalars are formed in f64 by
-//! [`ojas_core::check_adamw`]). Under [`Numerics::Exact`] every element
+//! [`ojas_core::backend_contract::check_adamw`]). Under [`Numerics::Exact`] every element
 //! operation is f64 and rounds to f32 once at the store. Under
 //! [`Numerics::Fast`] the scalars are rounded to f32 once and every element
 //! operation is f32, as torch's single-tensor AdamW is on f32 tensors and as
@@ -17,8 +17,8 @@
 //! 3. `denom = sqrt(v) / sqrt(1 - beta2^step) + eps`, with `eps` outside the square root.
 //! 4. `p += -lr / (1 - beta1^step) * m / denom`.
 //!
-//! `beta^step` is computed in f64 by [`ojas_core::pow_u64`] (binary exponentiation),
-//! not `f32` pow, inside [`ojas_core::check_adamw`], which also advances the step.
+//! `beta^step` is computed in f64 by [`ojas_core::backend_contract::pow_u64`] (binary exponentiation),
+//! not `f32` pow, inside [`ojas_core::backend_contract::check_adamw`], which also advances the step.
 //!
 //! Newton-Schulz on CPU stores the iterate in f32. Under
 //! [`Ns5Precision::Bf16`] that iterate holds bf16 values and every
@@ -34,9 +34,10 @@
 //! Configs outside torch's accepted ranges (negative `lr`, `weight_decay`, or
 //! Muon `momentum`) are [`OjasError::OutOfRange`], matching the Metal path.
 
+use ojas_core::backend_contract::{require_ns5, MUON_NS5_A, MUON_NS5_B, MUON_NS5_C, MUON_NS_EPS};
 use ojas_core::{
-    require_ns5, round_f32_to_bf16, AdamWConfig, AdamWScalars, MuonNs5Config, Ns5Precision,
-    Numerics, OjasError, Tensor, MUON_NS5_A, MUON_NS5_B, MUON_NS5_C, MUON_NS_EPS,
+    round_f32_to_bf16, AdamWConfig, AdamWScalars, MuonNs5Config, Ns5Precision, Numerics, OjasError,
+    Tensor,
 };
 
 use std::sync::Mutex;
@@ -134,7 +135,7 @@ pub(crate) fn grad_norm(
 /// Every gradient is proven writable ([`Tensor::ensure_writable_f32`])
 /// before the first one changes, so a shared or device gradient is refused
 /// with nothing scaled. Each gradient's blocks are then scaled where they
-/// are, on the pool. `scale` is in `[0, 1)` ([`ojas_core::clip_scale`]) and
+/// are, on the pool. `scale` is in `[0, 1)` ([`ojas_core::backend_contract::clip_scale`]) and
 /// the values are finite (the norm pass scanned them), so every product is
 /// finite, and a [`scoped::fill`] task never refuses: a refusal leaves
 /// nothing scaled, and nothing else can stop the pass part-way except a

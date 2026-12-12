@@ -23,9 +23,9 @@ use std::sync::{Arc, Mutex};
 use ojas_core::{forward_backend_methods, DataCursor};
 use ojas_core::{
     AdamWConfig, AutocastGuard, AutocastMode, Backend, BackendCore, BackendFloat, BackendId,
-    BackendInt, BackendModule, Budget, CeChunk, CeGrads, DType, DeviceBuffer, LinearCe,
-    MuonNs5Config, Numerics, OjasError, OptimizerKind, PerHeadGateGrad, Reservation, Tensor,
-    ValueResidualGrad,
+    BackendInt, BackendModule, BackendOptim, Budget, CeChunk, CeGrads, DType, DeviceBuffer,
+    LinearCe, MuonNs5Config, Numerics, OjasError, OptimizerKind, PerHeadGateGrad, Reservation,
+    Tensor, ValueResidualGrad,
 };
 use ojas_cpu::CpuBackend;
 use ojas_data::TokenBin;
@@ -213,31 +213,6 @@ impl BackendFloat for Resident {
             self.cpu
                 .residual_add_backward(&self.h(OP, x)?, &self.h(OP, y)?, &self.h(OP, g)?)?;
         Ok((self.d(a)?, self.d(b)?))
-    }
-    fn clip_grad_norm(&self, grads: &mut [Tensor], max_norm: f32) -> Result<f32, OjasError> {
-        const OP: &str = "clip_grad_norm";
-        let mut hosts = Vec::with_capacity(grads.len());
-        for g in grads.iter_mut() {
-            Self::unique(OP, g)?;
-            hosts.push(self.h(OP, g)?);
-        }
-        let norm = self.cpu.clip_grad_norm(&mut hosts, max_norm)?;
-        let fresh = hosts
-            .into_iter()
-            .map(|h| self.d(h))
-            .collect::<Result<Vec<_>, _>>()?;
-        for (g, f) in grads.iter_mut().zip(fresh) {
-            *g = f;
-        }
-        Ok(norm)
-    }
-    fn accumulate_grad(&self, acc: &mut Tensor, g: &Tensor) -> Result<(), OjasError> {
-        const OP: &str = "accumulate_grad";
-        Self::unique(OP, acc)?;
-        let mut h = self.h(OP, acc)?;
-        self.cpu.accumulate_grad(&mut h, &self.h(OP, g)?)?;
-        *acc = self.d(h)?;
-        Ok(())
     }
 }
 
@@ -488,44 +463,6 @@ impl BackendModule for Resident {
             .cpu
             .cross_entropy_mean_backward(&self.h(OP, l)?, &self.h(OP, t)?, ignore)?)
     }
-    fn adamw_step(
-        &self,
-        p: &mut Tensor,
-        g: &Tensor,
-        m: &mut Tensor,
-        v: &mut Tensor,
-        step: u64,
-        config: AdamWConfig,
-    ) -> Result<(), OjasError> {
-        const OP: &str = "adamw_step";
-        for t in [&mut *p, &mut *m, &mut *v] {
-            Self::unique(OP, t)?;
-        }
-        let (mut hp, mut hm, mut hv) = (self.h(OP, p)?, self.h(OP, m)?, self.h(OP, v)?);
-        self.cpu
-            .adamw_step(&mut hp, &self.h(OP, g)?, &mut hm, &mut hv, step, config)?;
-        let (np, nm, nv) = (self.d(hp)?, self.d(hm)?, self.d(hv)?);
-        (*p, *m, *v) = (np, nm, nv);
-        Ok(())
-    }
-    fn muon_ns5_step(
-        &self,
-        p: &mut Tensor,
-        g: &Tensor,
-        m: &mut Tensor,
-        config: MuonNs5Config,
-    ) -> Result<(), OjasError> {
-        const OP: &str = "muon_ns5_step";
-        for t in [&mut *p, &mut *m] {
-            Self::unique(OP, t)?;
-        }
-        let (mut hp, mut hm) = (self.h(OP, p)?, self.h(OP, m)?);
-        self.cpu
-            .muon_ns5_step(&mut hp, &self.h(OP, g)?, &mut hm, config)?;
-        let (np, nm) = (self.d(hp)?, self.d(hm)?);
-        (*p, *m) = (np, nm);
-        Ok(())
-    }
     fn linear_cross_entropy_mean(
         &self,
         x: &Tensor,
@@ -573,6 +510,72 @@ impl BackendModule for Resident {
         let mut h = self.h(OP, cache)?;
         self.cpu.kv_cache_write(&mut h, &self.h(OP, src)?, at)?;
         *cache = self.d(h)?;
+        Ok(())
+    }
+}
+
+impl BackendOptim for Resident {
+    fn clip_grad_norm(&self, grads: &mut [Tensor], max_norm: f32) -> Result<f32, OjasError> {
+        const OP: &str = "clip_grad_norm";
+        let mut hosts = Vec::with_capacity(grads.len());
+        for g in grads.iter_mut() {
+            Self::unique(OP, g)?;
+            hosts.push(self.h(OP, g)?);
+        }
+        let norm = self.cpu.clip_grad_norm(&mut hosts, max_norm)?;
+        let fresh = hosts
+            .into_iter()
+            .map(|h| self.d(h))
+            .collect::<Result<Vec<_>, _>>()?;
+        for (g, f) in grads.iter_mut().zip(fresh) {
+            *g = f;
+        }
+        Ok(norm)
+    }
+    fn accumulate_grad(&self, acc: &mut Tensor, g: &Tensor) -> Result<(), OjasError> {
+        const OP: &str = "accumulate_grad";
+        Self::unique(OP, acc)?;
+        let mut h = self.h(OP, acc)?;
+        self.cpu.accumulate_grad(&mut h, &self.h(OP, g)?)?;
+        *acc = self.d(h)?;
+        Ok(())
+    }
+    fn adamw_step(
+        &self,
+        p: &mut Tensor,
+        g: &Tensor,
+        m: &mut Tensor,
+        v: &mut Tensor,
+        step: u64,
+        config: AdamWConfig,
+    ) -> Result<(), OjasError> {
+        const OP: &str = "adamw_step";
+        for t in [&mut *p, &mut *m, &mut *v] {
+            Self::unique(OP, t)?;
+        }
+        let (mut hp, mut hm, mut hv) = (self.h(OP, p)?, self.h(OP, m)?, self.h(OP, v)?);
+        self.cpu
+            .adamw_step(&mut hp, &self.h(OP, g)?, &mut hm, &mut hv, step, config)?;
+        let (np, nm, nv) = (self.d(hp)?, self.d(hm)?, self.d(hv)?);
+        (*p, *m, *v) = (np, nm, nv);
+        Ok(())
+    }
+    fn muon_ns5_step(
+        &self,
+        p: &mut Tensor,
+        g: &Tensor,
+        m: &mut Tensor,
+        config: MuonNs5Config,
+    ) -> Result<(), OjasError> {
+        const OP: &str = "muon_ns5_step";
+        for t in [&mut *p, &mut *m] {
+            Self::unique(OP, t)?;
+        }
+        let (mut hp, mut hm) = (self.h(OP, p)?, self.h(OP, m)?);
+        self.cpu
+            .muon_ns5_step(&mut hp, &self.h(OP, g)?, &mut hm, config)?;
+        let (np, nm) = (self.d(hp)?, self.d(hm)?);
+        (*p, *m) = (np, nm);
         Ok(())
     }
 }
@@ -895,27 +898,6 @@ impl<B: Backend> BackendFloat for Probe<B> {
         self.gate("residual_add_backward")?;
         self.inner.residual_add_backward(x, y, g)
     }
-    fn clip_grad_norm(&self, grads: &mut [Tensor], max_norm: f32) -> Result<f32, OjasError> {
-        self.gate("clip_grad_norm")?;
-        let norm = self.inner.clip_grad_norm(grads, max_norm)?;
-        let index = self.count("clip_grad_norm") - 1;
-        let squeeze = *self.squeeze.lock().unwrap();
-        if let Some((at, room)) = squeeze {
-            if at == index {
-                let budget = self.inner.budget();
-                let free = budget.cap_bytes() - budget.live_bytes()?;
-                if free > room {
-                    let held = budget.try_reserve(free - room)?;
-                    self.held.lock().unwrap().push(held);
-                }
-            }
-        }
-        Ok(norm)
-    }
-    fn accumulate_grad(&self, acc: &mut Tensor, g: &Tensor) -> Result<(), OjasError> {
-        self.gate("accumulate_grad")?;
-        self.inner.accumulate_grad(acc, g)
-    }
 }
 
 impl<B: Backend> BackendInt for Probe<B> {
@@ -1108,6 +1090,62 @@ impl<B: Backend> BackendModule for Probe<B> {
         self.gate("cross_entropy_mean_backward")?;
         self.inner.cross_entropy_mean_backward(l, t, ignore)
     }
+    fn linear_cross_entropy_mean(
+        &self,
+        x: &Tensor,
+        w: &Tensor,
+        t: &Tensor,
+        ignore: Option<u32>,
+        chunk: CeChunk,
+        grads: CeGrads,
+    ) -> Result<LinearCe, OjasError> {
+        self.gate("linear_cross_entropy_mean")?;
+        self.inner
+            .linear_cross_entropy_mean(x, w, t, ignore, chunk, grads)
+    }
+    fn cached_attention_forward(
+        &self,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        kv_len: usize,
+        window: Option<usize>,
+    ) -> Result<Tensor, OjasError> {
+        self.gate("cached_attention_forward")?;
+        self.inner.cached_attention_forward(q, k, v, kv_len, window)
+    }
+    fn kv_cache_write(&self, cache: &mut Tensor, src: &Tensor, at: usize) -> Result<(), OjasError> {
+        self.gate("kv_cache_write")?;
+        self.inner.kv_cache_write(cache, src, at)
+    }
+}
+
+impl<B: Backend> BackendOptim for Probe<B> {
+    ojas_core::with_backend_methods!(
+        forward_backend_methods,
+        { self, self.inner, gate, forward_unwritten, optim}
+    );
+    fn clip_grad_norm(&self, grads: &mut [Tensor], max_norm: f32) -> Result<f32, OjasError> {
+        self.gate("clip_grad_norm")?;
+        let norm = self.inner.clip_grad_norm(grads, max_norm)?;
+        let index = self.count("clip_grad_norm") - 1;
+        let squeeze = *self.squeeze.lock().unwrap();
+        if let Some((at, room)) = squeeze {
+            if at == index {
+                let budget = self.inner.budget();
+                let free = budget.cap_bytes() - budget.live_bytes()?;
+                if free > room {
+                    let held = budget.try_reserve(free - room)?;
+                    self.held.lock().unwrap().push(held);
+                }
+            }
+        }
+        Ok(norm)
+    }
+    fn accumulate_grad(&self, acc: &mut Tensor, g: &Tensor) -> Result<(), OjasError> {
+        self.gate("accumulate_grad")?;
+        self.inner.accumulate_grad(acc, g)
+    }
     fn adamw_step(
         &self,
         p: &mut Tensor,
@@ -1143,34 +1181,6 @@ impl<B: Backend> BackendModule for Probe<B> {
                 .push(OptCall::Muon { grad, config });
         }
         self.inner.muon_ns5_step(p, g, m, config)
-    }
-    fn linear_cross_entropy_mean(
-        &self,
-        x: &Tensor,
-        w: &Tensor,
-        t: &Tensor,
-        ignore: Option<u32>,
-        chunk: CeChunk,
-        grads: CeGrads,
-    ) -> Result<LinearCe, OjasError> {
-        self.gate("linear_cross_entropy_mean")?;
-        self.inner
-            .linear_cross_entropy_mean(x, w, t, ignore, chunk, grads)
-    }
-    fn cached_attention_forward(
-        &self,
-        q: &Tensor,
-        k: &Tensor,
-        v: &Tensor,
-        kv_len: usize,
-        window: Option<usize>,
-    ) -> Result<Tensor, OjasError> {
-        self.gate("cached_attention_forward")?;
-        self.inner.cached_attention_forward(q, k, v, kv_len, window)
-    }
-    fn kv_cache_write(&self, cache: &mut Tensor, src: &Tensor, at: usize) -> Result<(), OjasError> {
-        self.gate("kv_cache_write")?;
-        self.inner.kv_cache_write(cache, src, at)
     }
 }
 

@@ -3,18 +3,18 @@
 
 use std::sync::Arc;
 
-use ojas_core::{
+use ojas_core::shapes::{
     broadcast_add_backward_dims, broadcast_add_forward_dims, broadcast_mul_backward_dims,
-    broadcast_mul_forward_dims, concat_dims, f32_to_bf16, fill_dims, gelu_erf_backward_dims,
+    broadcast_mul_forward_dims, concat_dims, fill_dims, gelu_erf_backward_dims,
     gelu_erf_forward_dims, gelu_tanh_backward_dims, gelu_tanh_forward_dims,
     l2_normalize_backward_dims, l2_normalize_forward_dims, layer_norm_backward_dims,
     layer_norm_forward_dims, linear_bias_backward_dims, linear_bias_forward_dims,
     reduce_mean_backward_dims, reduce_mean_dims, reduce_sum_backward_dims, reduce_sum_dims,
     relu_backward_dims, relu_forward_dims, scale_forward_dims, seq_mean_backward_dims,
     seq_mean_forward_dims, slice_backward_dims, slice_dims, softmax_backward_dims,
-    softmax_forward_dims, tanh_backward_dims, tanh_forward_dims, AffineGrad, BroadcastDims, DType,
-    OjasError, RmsDims, Tensor,
+    softmax_forward_dims, tanh_backward_dims, tanh_forward_dims, BroadcastDims, RmsDims,
 };
+use ojas_core::{f32_to_bf16, AffineGrad, DType, OjasError, Tensor};
 use ojas_kernels::WgslModule;
 
 use super::{

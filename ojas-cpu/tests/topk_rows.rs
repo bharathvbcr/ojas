@@ -1,6 +1,6 @@
 //! The trait's host `topk_rows` (CpuBackend keeps the default): each row's
 //! `k` leaders by value descending (`+0.0` and `-0.0` one value, as
-//! `ojas_core::rank_logits` has it), then column ascending, against a full
+//! `ojas_core::backend_contract::rank_logits` has it), then column ascending, against a full
 //! sort of the row by the same order.
 
 use ojas_core::{BackendInt, BackendModule, Budget, DType, OjasError, Tensor};

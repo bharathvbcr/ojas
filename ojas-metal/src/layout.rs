@@ -111,7 +111,7 @@ mod source_pins {
 mod tests {
     use super::*;
     use crate::backend::{conv1d_part_elems, gated_rms_part_elems};
-    use ojas_core::{Conv1dDims, RmsDims};
+    use ojas_core::shapes::{Conv1dDims, RmsDims};
 
     /// Only the macOS-with-tessl build reaches a device, and there every
     /// number is tessl's constant. These two keep the conversion honest: the

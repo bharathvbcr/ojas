@@ -38,9 +38,10 @@ use std::borrow::Cow;
 #[cfg(target_os = "macos")]
 use std::sync::Arc;
 
+use ojas_core::shapes::{CeDims, EmbeddingDims, GateDims};
 use ojas_core::{
-    bf16_to_f32, exp_exact, log1p_exact, BackendId, Budget, CeDims, EmbeddingDims, GateDims,
-    Numerics, OjasError, Reservation, Scratch, Tensor,
+    bf16_to_f32, exp_exact, log1p_exact, BackendId, Budget, Numerics, OjasError, Reservation,
+    Scratch, Tensor,
 };
 
 use crate::exp::{exp, exp_sub_store, exp_sub_sum};
@@ -1137,7 +1138,7 @@ fn finish_extend(
 }
 
 /// Both gradients of `x + y` are `grad_y` itself. The caller has run
-/// [`ojas_core::residual_add_backward_dims`]; every operand is then checked
+/// [`ojas_core::shapes::residual_add_backward_dims`]; every operand is then checked
 /// in place (layout, a NaN or infinity) before anything is charged; `x` and
 /// `y` are read for nothing else and are not copied. The gradient is read
 /// once, in [`ADD_BWD_TILE`] chunks, and that chunk is appended into both
@@ -1408,7 +1409,7 @@ fn fast_row_logits(
 /// preceding clamp minima 148.250 µs and 140.292 µs, medians 149.583 µs and
 /// 139.208 µs against 154.104 µs and 158.771 µs.
 ///
-/// `dims` comes from [`ojas_core::per_head_sigmoid_gate_forward_dims`].
+/// `dims` comes from [`ojas_core::shapes::per_head_sigmoid_gate_forward_dims`].
 ///
 /// On macOS Fast, when `attn_tensor` is the attention operand and this
 /// pool's workers are already running, the logits are two row bands. Band
@@ -1644,7 +1645,7 @@ pub(crate) type GateGrads<'a> = [&'a mut [f32]; 4];
 /// [`dot_lanes`]. `grad_attn` and `gz` are filled in row chunks on scoped
 /// threads, and the two products write straight into their outputs
 /// ([`gemm_out`]); `grad_bias` sums into its zeroed output. `dims` comes
-/// from [`ojas_core::per_head_sigmoid_gate_backward_dims`].
+/// from [`ojas_core::shapes::per_head_sigmoid_gate_backward_dims`].
 ///
 /// Under [`Numerics::Fast`], on every platform, `g` is clamped into `[0, 1]`
 /// by [`bound_sigmoid_scales`] (a non-finite scale is refused and is not

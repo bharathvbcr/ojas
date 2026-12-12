@@ -3,7 +3,7 @@
 //!
 //! Tracks `moment1`, `moment2`, and `step` per parameter tensor on any
 //! [`Backend`], delegating each parameter update to
-//! [`ojas_core::BackendModule::adamw_step`].
+//! [`ojas_core::BackendOptim::adamw_step`].
 //!
 //! [`AdamW::step`] runs in two passes, matching the safety model of
 //! `ojas-model/src/qwen35/optim.rs`:
@@ -20,10 +20,9 @@
 //!    `backend.adamw_step` for each parameter with a gradient, advances its
 //!    `step` counter, and synchronizes the backend.
 
-use ojas_core::{
-    adamw_step_dims, check_adamw, next_step, AdamWConfig, Backend, BackendId, DType, OjasError,
-    Tensor,
-};
+use ojas_core::backend_contract::{check_adamw, next_step};
+use ojas_core::shapes::adamw_step_dims;
+use ojas_core::{AdamWConfig, Backend, BackendId, DType, OjasError, Tensor};
 use ojas_cpu::CpuBackend;
 
 /// A gradient entry accepted by [`AdamW::step`].

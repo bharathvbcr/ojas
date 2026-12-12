@@ -231,7 +231,7 @@ fn broadcast_scalar_inside_bf16_region_stays_exact_f32() {
     );
     let scalar = Tensor::from_f32(&[weight], &[1], ac.budget()).unwrap();
     let _region = ac.autocast_region(AutocastMode::Bf16).unwrap();
-    let full = ojas_core::broadcast_scalar(&ac, &scalar, &[3, 4]).unwrap();
+    let full = ojas_core::backend_contract::broadcast_scalar(&ac, &scalar, &[3, 4]).unwrap();
     assert_eq!(ac.autocast_mode().unwrap(), AutocastMode::Bf16);
     assert!(!full.bf16_exact(), "broadcast_scalar must keep COMPUTE_F32");
     assert_eq!(bits(&full), vec![weight.to_bits(); 12]);

@@ -32,9 +32,10 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use ojas_core::{BackendId, Numerics, OjasError, CPU_THREAD_CEILING};
+use ojas_core::backend_contract::CPU_THREAD_CEILING;
+use ojas_core::{BackendId, Numerics, OjasError};
 
-/// Ceiling shared with [`ojas_core::CPU_THREAD_CEILING`]. Refused, not clamped.
+/// Ceiling shared with [`ojas_core::backend_contract::CPU_THREAD_CEILING`]. Refused, not clamped.
 pub(crate) const MAX_THREADS: usize = CPU_THREAD_CEILING as usize;
 
 /// Explicit stack for every worker this crate spawns.

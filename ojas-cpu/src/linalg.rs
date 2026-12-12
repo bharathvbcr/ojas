@@ -7,7 +7,8 @@
 //! index 0 upward in `f32` without `mul_add`, and the bits do not depend on
 //! the thread count.
 
-use ojas_core::{Budget, LinearDims, OjasError};
+use ojas_core::shapes::LinearDims;
+use ojas_core::{Budget, OjasError};
 
 use crate::gemm::{fma, gemm_out, scratch, single_task, whole_call, Mat, TASK_MACS};
 use crate::pool::{scoped, Exec};
@@ -63,7 +64,7 @@ pub(crate) fn transpose(
 
 /// `x` is `[rows, in]`, `weight` is `[out, in]`, and the output `y`
 /// (`[rows, out]`, zeroed, charged by the caller) is written in place;
-/// `dims` comes from [`ojas_core::linear_forward_dims`]. The operands are
+/// `dims` comes from [`ojas_core::shapes::linear_forward_dims`]. The operands are
 /// read where they are (a tensor's own storage), so beside the output only
 /// the GEMM scratch is charged.
 pub(crate) fn linear_forward(
@@ -90,7 +91,7 @@ pub(crate) fn linear_forward(
 
 /// `grad_x` (`[rows, in]`) and `grad_w` (`[out, in]`) for `grad_y`
 /// `[rows, out]`, written into `grads` (zeroed, charged by the caller);
-/// `dims` comes from [`ojas_core::linear_backward_dims`]. The operands are
+/// `dims` comes from [`ojas_core::shapes::linear_backward_dims`]. The operands are
 /// read where they are, as in [`linear_forward`].
 ///
 /// When the forward has one row and the weight gradient would be a Fast

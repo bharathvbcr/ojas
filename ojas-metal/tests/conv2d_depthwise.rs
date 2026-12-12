@@ -11,7 +11,8 @@
 mod common;
 
 use common::*;
-use ojas_core::{conv2d_forward_dims, BackendCore, BackendModule, Conv2dParams, OjasError, Tensor};
+use ojas_core::spatial::conv2d_forward_dims;
+use ojas_core::{BackendCore, BackendModule, Conv2dParams, OjasError, Tensor};
 use ojas_metal::MetalBackend;
 
 /// Bound for the one case that is not on the direct kernel (see `check`).

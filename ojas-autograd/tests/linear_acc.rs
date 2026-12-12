@@ -8,8 +8,8 @@ use std::sync::Mutex;
 
 use ojas_autograd::{Tape, Var};
 use ojas_core::{
-    forward_backend_methods, Backend, BackendCore, BackendFloat, BackendInt, BackendModule, Budget,
-    Numerics, OjasError, Tensor,
+    forward_backend_methods, Backend, BackendCore, BackendFloat, BackendInt, BackendModule,
+    BackendOptim, Budget, Numerics, OjasError, Tensor,
 };
 use ojas_cpu::CpuBackend;
 use ojas_test_support::vals::vals_range as vals;
@@ -98,6 +98,13 @@ impl BackendModule for Probe {
         self.linears.fetch_add(1, Ordering::Relaxed);
         self.inner.linear_forward(input, weight)
     }
+}
+
+impl BackendOptim for Probe {
+    ojas_core::with_backend_methods!(
+        forward_backend_methods,
+        { self, self.inner, none, all_but_the_counted, optim }
+    );
 }
 
 fn bits(t: &Tensor) -> Vec<u32> {

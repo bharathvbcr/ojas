@@ -5,9 +5,10 @@
 use std::sync::mpsc;
 use std::time::Duration;
 
+use ojas_core::backend_contract::RMS_NORM_EPS;
 use ojas_core::{
-    AdamWConfig, BackendFloat, BackendModule, Budget, MuonNs5Config, OjasError, Tensor,
-    RMS_NORM_EPS,
+    AdamWConfig, BackendFloat, BackendModule, BackendOptim, Budget, MuonNs5Config, OjasError,
+    Tensor,
 };
 use ojas_cpu::CpuBackend;
 

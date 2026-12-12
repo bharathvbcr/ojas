@@ -179,7 +179,7 @@ impl AffineSpec {
 
     /// Checked `[rows, cols]` geometry of a quantised matrix: groups per row and packed words per
     /// row. The one owner of the size arithmetic: [`quantize_affine`],
-    /// [`AffineQuantized::from_parts`], [`dequant_affine_bf16_dims`](crate::dequant_affine_bf16_dims)
+    /// [`AffineQuantized::from_parts`], [`dequant_affine_bf16_dims`](crate::shapes::dequant_affine_bf16_dims)
     /// and the loaders and row helpers in other crates all call it, so no copy can drift.
     ///
     /// `rows` and `cols` must be non-zero ([`OjasError::Shape`]) and `cols` a multiple of the group
@@ -760,7 +760,7 @@ pub fn dequantize_affine_bf16(q: &AffineQuantized, budget: &Budget) -> Result<Te
 /// [`BackendModule::dequant_affine_bf16`](crate::BackendModule::dequant_affine_bf16), under the
 /// op name `"dequant_affine_bf16"` every backend reports.
 ///
-/// The operands are checked by [`dequant_affine_bf16_dims`](crate::dequant_affine_bf16_dims)
+/// The operands are checked by [`dequant_affine_bf16_dims`](crate::shapes::dequant_affine_bf16_dims)
 /// first, then read through the host slice accessors (a device-resident or non-contiguous operand
 /// is refused by them, before anything is charged). The `[rows, cols]` bf16 output is charged to
 /// `budget` before it is written. The inputs are not scanned: a non-finite scale or bias makes
@@ -774,7 +774,7 @@ pub fn dequantize_affine_bf16_tensors(
     budget: &Budget,
 ) -> Result<Tensor, OjasError> {
     const OP: &str = "dequant_affine_bf16";
-    let dims = crate::dequant_affine_bf16_dims(packed, scales, biases, spec)?;
+    let dims = crate::shapes::dequant_affine_bf16_dims(packed, scales, biases, spec)?;
     let (packed, scales, biases) = (
         packed.u32_slice()?,
         scales.bf16_slice()?,

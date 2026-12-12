@@ -13,7 +13,8 @@
 //! unknown key (`window` in v1 included), a duplicate key, a value of the
 //! wrong type, or trailing text is refused; nothing is defaulted.
 
-use ojas_core::{OjasError, RMS_NORM_EPS};
+use ojas_core::backend_contract::RMS_NORM_EPS;
+use ojas_core::OjasError;
 use ojas_io::IoError;
 
 use crate::json::flat_object;
@@ -111,7 +112,7 @@ impl ModelSpec {
     }
 
     /// The RMSNorm epsilon as the kernels take it. For `rms_eps = 1e-6`
-    /// this is `ojas_core::RMS_NORM_EPS`.
+    /// this is `ojas_core::backend_contract::RMS_NORM_EPS`.
     pub fn eps(&self) -> f32 {
         self.rms_eps as f32
     }
@@ -352,7 +353,7 @@ pub fn swiglu_hidden(n_embd: usize) -> usize {
     h.div_ceil(64) * 64
 }
 
-/// `ojas_core::RMS_NORM_EPS` is the nanolab default this module's presets use.
+/// `ojas_core::backend_contract::RMS_NORM_EPS` is the nanolab default this module's presets use.
 const _: () = assert!(RMS_NORM_EPS == 1e-6f32);
 
 fn spec_error(detail: String) -> OjasError {

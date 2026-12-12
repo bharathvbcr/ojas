@@ -35,7 +35,7 @@
 use ojas_core::{AdamWConfig, AdamWScalars};
 
 use super::recipe::EntryHyper;
-use super::step::{AdamWHyper, StepError};
+use super::step::StepError;
 
 /// The two moments of one tensor.
 #[derive(Debug, Clone, PartialEq)]
@@ -139,12 +139,13 @@ pub fn adamw_entry_check<'a>(
         .steps
         .checked_add(1)
         .ok_or_else(|| StepError::Contract(format!("{}: the step count overflows", row.name)))?;
-    let hyper = AdamWHyper {
+    let hyper = AdamWConfig {
         lr,
         beta1: row.beta1,
         beta2: row.beta2,
         eps: row.eps,
         grad_scale,
+        weight_decay: 0.0,
     };
     let update = adamw_check(
         param,
@@ -171,7 +172,7 @@ fn prepare(
     param: &[f32],
     grad: &[f32],
     moments: &Moments,
-    hyper: &AdamWHyper,
+    hyper: &AdamWConfig,
     lr: f64,
     weight_decay: f64,
     step: u64,
@@ -271,7 +272,7 @@ pub fn adamw_check<'a>(
     param: &'a mut [f32],
     grad: &'a [f32],
     moments: &'a mut Moments,
-    hyper: &AdamWHyper,
+    hyper: &AdamWConfig,
     lr: f64,
     weight_decay: f64,
     step: u64,
@@ -300,7 +301,7 @@ pub fn adamw_update(
     param: &mut [f32],
     grad: &[f32],
     moments: &mut Moments,
-    hyper: &AdamWHyper,
+    hyper: &AdamWConfig,
     lr: f64,
     weight_decay: f64,
     step: u64,
@@ -323,7 +324,7 @@ struct Kernel {
 }
 
 /// The scalars of one update, from validated inputs.
-fn kernel(hyper: &AdamWHyper, lr: f64, weight_decay: f64, step: u64) -> Kernel {
+fn kernel(hyper: &AdamWConfig, lr: f64, weight_decay: f64, step: u64) -> Kernel {
     let t = step as f64;
     let scale = hyper.grad_scale as f32;
     let bc1 = 1.0 - hyper.beta1.powf(t);
@@ -336,6 +337,7 @@ fn kernel(hyper: &AdamWHyper, lr: f64, weight_decay: f64, step: u64) -> Kernel {
             beta2: hyper.beta2,
             eps: hyper.eps,
             weight_decay,
+            grad_scale: 1.0,
         },
         step,
         bc1,
@@ -525,13 +527,14 @@ fn first_refusal(
 mod tests {
     use super::*;
 
-    fn hyper() -> AdamWHyper {
-        AdamWHyper {
+    fn hyper() -> AdamWConfig {
+        AdamWConfig {
             lr: 1e-3,
             beta1: 0.9,
             beta2: 0.999,
             eps: 1e-8,
             grad_scale: 1.0,
+            weight_decay: 0.0,
         }
     }
 
@@ -585,7 +588,7 @@ mod tests {
         p: &[f32],
         g: &[f32],
         mo: &Moments,
-        h: &AdamWHyper,
+        h: &AdamWConfig,
     ) -> (Result<(), StepError>, Vec<u32>, Vec<u32>, Vec<u32>) {
         let (mut p, mut mo) = (p.to_vec(), mo.clone());
         let r = adamw_update(&mut p, g, &mut mo, h, 1e-3, 0.01, 3);
@@ -604,7 +607,7 @@ mod tests {
 
     /// A refusal must leave `param`, `m` and `v` exactly as they came in, whichever element
     /// overflowed.
-    fn assert_refused_untouched(g: &[f32], h: &AdamWHyper, what: &str) {
+    fn assert_refused_untouched(g: &[f32], h: &AdamWConfig, what: &str) {
         let (p0, mo0) = state();
         let (r, p, m, v) = run(&p0, g, &mo0, h);
         let e = r.expect_err("a non-finite moment must be refused");
@@ -704,18 +707,19 @@ mod tests {
     }
 
     /// The update loop exactly as aff9179 had it, before the refusal pass existed.
-    fn reference_aff9179(p: &mut [f32], g: &[f32], mo: &mut Moments, h: &AdamWHyper, step: u64) {
+    fn reference_aff9179(p: &mut [f32], g: &[f32], mo: &mut Moments, h: &AdamWConfig, step: u64) {
         // Opaque scalars, as they are to `adamw_update` (a caller's runtime values): with
         // literals the compiler folds the lerp and decay branches and the baseline is not the
         // function aff9179 shipped.
         use std::hint::black_box;
         let (lr, wd) = (black_box(1e-3f64), black_box(0.01f64));
-        let h = &AdamWHyper {
+        let h = &AdamWConfig {
             lr: black_box(h.lr),
             beta1: black_box(h.beta1),
             beta2: black_box(h.beta2),
             eps: black_box(h.eps),
             grad_scale: black_box(h.grad_scale),
+            weight_decay: 0.0,
         };
         let step = black_box(step);
         let t = step as f64;
@@ -728,6 +732,7 @@ mod tests {
                 beta2: h.beta2,
                 eps: h.eps,
                 weight_decay: wd,
+                grad_scale: 1.0,
             },
             step,
             bc1,

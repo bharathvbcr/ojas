@@ -7,7 +7,8 @@
 //! result repeat bit for bit: the number of splits a column sum is cut into,
 //! and the threads a row sum meets in, never depend on the machine or the run.
 
-use ojas_core::{BroadcastDims, MAX_BROADCAST_RANK};
+use ojas_core::shapes::BroadcastDims;
+use ojas_core::MAX_BROADCAST_RANK;
 
 use crate::link::{metal_err, Res};
 

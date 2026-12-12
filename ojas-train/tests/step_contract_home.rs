@@ -25,8 +25,8 @@ fn the_trainers_step_module_is_the_core_contract() {
         TypeId::of::<core_step::ParamSpec>()
     );
     assert_eq!(
-        TypeId::of::<train_step::AdamWHyper>(),
-        TypeId::of::<core_step::AdamWHyper>()
+        TypeId::of::<train_step::AdamWConfig>(),
+        TypeId::of::<core_step::AdamWConfig>()
     );
     assert_eq!(
         TypeId::of::<train_step::BankMode>(),
@@ -87,7 +87,7 @@ fn the_mock_refuses_a_repeated_row_position_through_the_shared_validate() {
 /// after a step at `grad_scale` 0.5 the bank still holds the unscaled sums, bit for bit.
 #[test]
 fn the_mock_applies_the_clip_scale_on_read_and_leaves_the_bank_unscaled() {
-    use ojas_train::lappi::step::{AdamWHyper, BankMode, RowTargets, SequenceJob, StepProvider};
+    use ojas_train::lappi::step::{AdamWConfig, BankMode, RowTargets, SequenceJob, StepProvider};
 
     let mut p = ToyProvider::new(8, 4, 1, 7).unwrap();
     let tokens = [1u32, 2, 3, 4];
@@ -113,12 +113,13 @@ fn the_mock_applies_the_clip_scale_on_read_and_leaves_the_bank_unscaled() {
     );
     let values = bits(p.values());
     let n = p.values().len();
-    let hyper = AdamWHyper {
+    let hyper = AdamWConfig {
         lr: 1e-2,
         beta1: 0.9,
         beta2: 0.999,
         eps: 1e-8,
         grad_scale: 0.5,
+        weight_decay: 0.0,
     };
     p.adamw_step(&hyper, 1, &vec![1.0; n], &vec![0.0; n])
         .unwrap();

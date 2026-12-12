@@ -37,7 +37,7 @@
 //!    bias correction at the wrong `t` is a silently different optimizer.
 //!
 //!    **The bank is never clipped where a reader can see it.** Unlike
-//!    [`BackendFloat::clip_grad_norm`](crate::BackendFloat::clip_grad_norm), which rewrites
+//!    [`BackendOptim::clip_grad_norm`](crate::BackendOptim::clip_grad_norm), which rewrites
 //!    `.grad` in place as torch does, `grad_scale` is applied only to the gradients this update
 //!    consumes. A gradient read from the bank before the step keeps its unscaled values after it,
 //!    whether it was read as a host copy or as a device handle sharing the bank's storage. After the step the bank holds either the
@@ -238,19 +238,11 @@ impl SequenceJob<'_> {
     }
 }
 
-/// AdamW's scalars other than the per-entry vectors, as torch names them, plus the step's
-/// gradient scale (`clip_grad_norm_`'s coefficient, or 1). The scale is applied to the
-/// gradients [`StepProvider::adamw_step`] consumes, never to the bank (the module docs' item 5).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct AdamWHyper {
-    pub lr: f64,
-    pub beta1: f64,
-    pub beta2: f64,
-    pub eps: f64,
-    pub grad_scale: f64,
-}
+pub use crate::AdamWConfig;
 
-impl AdamWHyper {
+impl crate::AdamWConfig {
+    /// Validate the step-provider AdamW hyperparameters (`lr > 0`, `beta1`/`beta2` in `[0, 1)`,
+    /// `eps > 0`, `grad_scale > 0`, all finite).
     pub fn validate(&self) -> Result<(), StepError> {
         let ok = self.lr.is_finite()
             && self.lr > 0.0
@@ -494,7 +486,7 @@ pub trait StepProvider {
     /// model can leave an entry without a gradient breaks this contract.
     fn adamw_step(
         &mut self,
-        hyper: &AdamWHyper,
+        hyper: &crate::AdamWConfig,
         step: u64,
         lr_scale: &[f64],
         weight_decay: &[f64],
@@ -743,7 +735,7 @@ mod tests {
         }
         fn adamw_step(
             &mut self,
-            _: &AdamWHyper,
+            _: &crate::AdamWConfig,
             _: u64,
             _: &[f64],
             _: &[f64],

@@ -13,10 +13,8 @@
 //! shapes are checked by the `ojas_core::shapes` validators before these
 //! run.
 
-use ojas_core::{
-    exp_exact, Budget, Conv1dDims, GdnDecayDims, OjasError, PartialRopeDims, RmsDims, Scratch,
-    Tensor,
-};
+use ojas_core::shapes::{Conv1dDims, GdnDecayDims, PartialRopeDims, RmsDims};
+use ojas_core::{exp_exact, Budget, OjasError, Scratch, Tensor};
 
 use crate::pointwise::sigmoid;
 use crate::pool::{scoped, Exec, ROW_MIN_ELEMS};

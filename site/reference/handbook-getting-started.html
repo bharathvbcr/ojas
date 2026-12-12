@@ -328,7 +328,7 @@ assert_eq!(y.to_f32_vec().unwrap(), vec![1.0, 2.0, 4.0, 5.0]);</code></pre></div
 <p>Through <code>ojas::prelude::*</code>, disambiguated aliases (<code>NanolabLrSchedule</code>, <code>NanolabTrainConfig</code>) avoid collisions with <code>ojas-train</code>&#39;s Lappi trainer and schedule types without manual <code>as</code> renames. <code>token_bin</code> is a test helper (<code>ojas-model/tests/common/mod.rs:1216</code>) that writes a deterministic headerless token file and opens it:</p>
 <div class="code"><span class="code-lang">rust</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>use ojas::prelude::*;
 
-let schedule = NanolabLrSchedule::Cosine(CosineSchedule::new(2, 40).unwrap());
+let schedule = LrSchedule::cosine(2, 40).unwrap();
 let cfg = NanolabTrainConfig::nanolab(2, 32, 2, 1337, schedule);   // batch, seq, accum, data seed, schedule
 let params = init_params(&amp;ModelSpec::tiny(), 7, &amp;Budget::new(1 &lt;&lt; 30)).unwrap();
 let backend = CpuBackend::new(Budget::new(1 &lt;&lt; 30)).with_numerics(Numerics::Exact);

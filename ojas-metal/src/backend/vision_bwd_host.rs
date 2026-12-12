@@ -18,9 +18,9 @@
 //!   at most (outputs reading it in y) * (outputs reading it in x) products,
 //!   which the tests bound.
 
-use ojas_core::{
-    interpolate_bilinear_backward_dims, relu_backward_dims, slice_backward_dims, Tensor,
-};
+use ojas_core::shapes::{relu_backward_dims, slice_backward_dims};
+use ojas_core::spatial::interpolate_bilinear_backward_dims;
+use ojas_core::Tensor;
 
 use super::{bilinear_scale, overflow, product, u32_dim, MetalBackend, Res};
 use crate::link::{AxisTable, BilinearGeom, Cmd};

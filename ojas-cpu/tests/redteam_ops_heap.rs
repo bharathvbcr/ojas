@@ -35,8 +35,8 @@ use std::sync::Mutex;
 
 use common::SplitMix64;
 use ojas_core::{
-    AdamWConfig, BackendFloat, BackendModule, Budget, GdnInputs, MuonNs5Config, Numerics,
-    OjasError, Tensor,
+    AdamWConfig, BackendFloat, BackendModule, BackendOptim, Budget, GdnInputs, MuonNs5Config,
+    Numerics, OjasError, Tensor,
 };
 use ojas_cpu::CpuBackend;
 use ojas_test_support::PeakAlloc;

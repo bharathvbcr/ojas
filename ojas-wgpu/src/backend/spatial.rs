@@ -1,15 +1,15 @@
 //! Spatial (2D vision + interleaved RoPE) ops on `WgpuBackend`.
 //! Every backward pass is gather-only (zero float atomics).
 
-use ojas_core::{
+use ojas_core::spatial::{
     avg_pool2d_backward_dims, avg_pool2d_forward_dims, conv2d_backward_dims, conv2d_forward_dims,
     conv_transpose2d_backward_dims, conv_transpose2d_forward_dims,
     interpolate_bilinear_backward_dims, interpolate_bilinear_forward_dims,
     max_pool2d_backward_dims, max_pool2d_forward_dims, rope_interleaved_backward_dims,
-    rope_interleaved_forward_dims, BilinearDims, Conv2dDims, Conv2dParams, ConvGrad,
-    ConvTranspose2dDims, ConvTranspose2dParams, InterleavedRopeDims, MaxPool2dDims, OjasError,
-    Tensor,
+    rope_interleaved_forward_dims, BilinearDims, Conv2dDims, ConvTranspose2dDims,
+    InterleavedRopeDims, MaxPool2dDims,
 };
+use ojas_core::{Conv2dParams, ConvGrad, ConvTranspose2dParams, OjasError, Tensor};
 use ojas_kernels::WgslModule;
 
 use super::{

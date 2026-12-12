@@ -13,11 +13,11 @@ use ojas_train::lappi::recipe::{self, BETA1, EPS, OptimizerRecipe, WEIGHT_DECAY}
 use ojas_train::lappi::run_control::{MonotonicClock, WallClockCap};
 use ojas_train::lappi::schedule::LrSchedule;
 use ojas_train::lappi::step::{
-    AdamWHyper, BankMode, CheckpointContext, ParamSpec, RowTargets, SequenceJob, StepError,
+    AdamWConfig, BankMode, CheckpointContext, ParamSpec, RowTargets, SequenceJob, StepError,
     StepProvider, StorageDtype,
 };
 use ojas_train::lappi::trainer::{
-    CheckpointPolicy, EpochSource, Hooks, ResumeState, TrainConfig, TrainError, TrainResult,
+    CheckpointPolicy, EpochSource, Hooks, LappiTrainConfig, ResumeState, TrainError, TrainResult,
     parameters_digest, train, train_epochs,
 };
 
@@ -49,8 +49,8 @@ fn with_frozen() -> ToyProvider {
         .expect("frozen entry")
 }
 
-fn config(steps: u64, checkpoint: Option<CheckpointPolicy>) -> TrainConfig {
-    TrainConfig {
+fn config(steps: u64, checkpoint: Option<CheckpointPolicy>) -> LappiTrainConfig {
+    LappiTrainConfig {
         schedule: LrSchedule::new(LR, steps, 1, LR / 10.0).expect("schedule"),
         cap: WallClockCap::new(3600.0).expect("cap"),
         grad_accum: 1,
@@ -137,12 +137,13 @@ fn a_frozen_entry_is_listed_but_absent_from_every_trainable_view() {
         b.grad_sq_norm().unwrap().to_bits()
     );
 
-    let hyper = AdamWHyper {
+    let hyper = AdamWConfig {
         lr: LR,
         beta1: BETA1,
         beta2: BETA2,
         eps: EPS,
         grad_scale: 1.0,
+        weight_decay: 0.0,
     };
     let n = a.parameters().len();
     let long = vec![1.0; n + 1];
@@ -223,12 +224,13 @@ fn an_all_trainable_loop_step_is_the_direct_provider_step() {
             "step {}",
             i + 1
         );
-        let hyper = AdamWHyper {
+        let hyper = AdamWConfig {
             lr: rec.lr,
             beta1: BETA1,
             beta2: BETA2,
             eps: EPS,
             grad_scale: coef,
+            weight_decay: 0.0,
         };
         let n = direct.parameters().len();
         direct
@@ -299,7 +301,7 @@ impl StepProvider for Recording {
     }
     fn adamw_step(
         &mut self,
-        hyper: &AdamWHyper,
+        hyper: &AdamWConfig,
         step: u64,
         lr_scale: &[f64],
         weight_decay: &[f64],

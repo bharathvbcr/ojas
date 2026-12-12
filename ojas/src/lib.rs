@@ -24,20 +24,17 @@
 /// Nanolab trainer configuration (`ojas_model::TrainConfig`).
 pub type NanolabTrainConfig = ojas_model::TrainConfig;
 
-/// Lappi trainer configuration (`ojas_train::lappi::trainer::TrainConfig`).
-pub type LappiTrainConfig = ojas_train::lappi::trainer::TrainConfig;
+/// Lappi trainer configuration (`ojas_train::lappi::trainer::LappiTrainConfig`).
+pub type LappiTrainConfig = ojas_train::lappi::trainer::LappiTrainConfig;
 
-/// Nanolab learning-rate schedule (`ojas_cpu::LrSchedule`).
-pub type NanolabLrSchedule = ojas_cpu::LrSchedule;
+/// Nanolab learning-rate schedule (`ojas_core::LrSchedule`).
+pub type NanolabLrSchedule = ojas_core::LrSchedule;
 
-/// Lappi learning-rate schedule (`ojas_train::lappi::schedule::LrSchedule`).
-pub type LappiLrSchedule = ojas_train::lappi::schedule::LrSchedule;
+/// Lappi learning-rate schedule (`ojas_core::LrSchedule`).
+pub type LappiLrSchedule = ojas_core::LrSchedule;
 
 /// Safetensors archive reader (`ojas_io::SafeTensors`).
 pub type SafeTensors<'a> = ojas_io::SafeTensors<'a>;
-
-/// Step-provider AdamW hyperparameters (`ojas_core::step::AdamWHyper`).
-pub type StepAdamWHyper = ojas_core::step::AdamWHyper;
 
 /// Curated core tensor, budget, backend trait, autocast, and step-provider APIs.
 ///
@@ -46,10 +43,10 @@ pub mod core {
     pub use ojas_core::{
         step, AdamWConfig, AffineBits, AffineQuantized, AffineSpec, AttentionBias, AttentionOpts,
         Autocast, AutocastGuard, AutocastMode, Backend, BackendCore, BackendFloat, BackendId,
-        BackendInt, BackendModule, Budget, BudgetTrimHandler, CeChunk, CheckpointPrefix,
-        CheckpointV1, DType, DataCursor, DeviceBuffer, HostElement, MuonNs5Config, NamedBlob,
-        Ns5Precision, Numerics, OjasError, OptimizerCheckpoint, OptimizerKind, PlacedAffine,
-        Reservation, RopeLayout, Scratch, Tensor,
+        BackendInt, BackendModule, BackendOptim, Budget, BudgetTrimHandler, CeChunk,
+        CheckpointPrefix, CheckpointV1, DType, DataCursor, DeviceBuffer, HostElement, LrSchedule,
+        MuonNs5Config, NamedBlob, Ns5Precision, Numerics, OjasError, OptimizerCheckpoint,
+        OptimizerKind, PlacedAffine, Reservation, RopeLayout, Scratch, Tensor,
     };
 }
 
@@ -125,7 +122,6 @@ pub use ojas_hip as hip;
 pub mod prelude {
     pub use crate::{
         LappiLrSchedule, LappiTrainConfig, NanolabLrSchedule, NanolabTrainConfig, SafeTensors,
-        StepAdamWHyper,
     };
     pub use ojas_autograd::prelude::*;
     pub use ojas_core::prelude::*;

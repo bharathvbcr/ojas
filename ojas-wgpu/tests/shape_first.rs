@@ -15,7 +15,7 @@
 
 use std::sync::OnceLock;
 
-use ojas_core::{
+use ojas_core::shapes::{
     accumulate_grad_dims, adamw_step_dims, cached_attention_dims, causal_conv1d_silu_backward_dims,
     causal_conv1d_silu_forward_dims, causal_sdpa_backward_dims, causal_sdpa_forward_dims,
     clip_grad_norm_dims, cross_entropy_mean_backward_dims, cross_entropy_mean_forward_dims,
@@ -28,11 +28,14 @@ use ojas_core::{
     rms_qk_norm_backward_dims, rms_qk_norm_forward_dims, rope_half_split_backward_dims,
     rope_half_split_forward_dims, rope_partial_backward_dims, rope_partial_forward_dims,
     sigmoid_backward_dims, sigmoid_forward_dims, silu_backward_dims, silu_forward_dims,
-    value_residual_blend_backward_dims, value_residual_blend_forward_dims, AdamWConfig,
-    BackendCore, BackendFloat, BackendModule, Budget, CeChunk, CeGrads, DType, MuonNs5Config,
-    OjasError, Tensor,
+    value_residual_blend_backward_dims, value_residual_blend_forward_dims,
 };
-use ojas_core::{chunked_gdn_backward_dims, chunked_gdn_forward_dims, GdnInputs};
+use ojas_core::shapes::{chunked_gdn_backward_dims, chunked_gdn_forward_dims};
+use ojas_core::GdnInputs;
+use ojas_core::{
+    AdamWConfig, BackendCore, BackendFloat, BackendModule, BackendOptim, Budget, CeChunk, CeGrads,
+    DType, MuonNs5Config, OjasError, Tensor,
+};
 use ojas_wgpu::WgpuBackend;
 
 type Check = Box<dyn Fn(&[Tensor]) -> Result<(), OjasError>>;
@@ -108,7 +111,7 @@ fn gdn_in(o: &[Tensor]) -> GdnInputs<'_> {
 
 /// The backward's operands: `[q, k, v, g, beta, checkpoints, grad_output,
 /// grad_final_state]`, no initial state.
-fn gdn_back_dims(o: &[Tensor]) -> Result<ojas_core::GdnDims, OjasError> {
+fn gdn_back_dims(o: &[Tensor]) -> Result<ojas_core::shapes::GdnDims, OjasError> {
     chunked_gdn_backward_dims(gdn_in(&o[..5]), &o[5], &o[6], o.get(7))
 }
 
@@ -1094,7 +1097,7 @@ fn a_non_contiguous_view_in_a_malformed_call_reports_the_validator_error() {
     g.sync().unwrap();
 }
 
-/// D17: `ojas_core::permute_dims` refuses a zero axis, so an empty device
+/// D17: `ojas_core::shapes::permute_dims` refuses a zero axis, so an empty device
 /// view gets the validator's error before placement or dispatch.
 #[test]
 fn permute_refuses_an_empty_device_view() {

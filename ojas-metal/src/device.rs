@@ -20,7 +20,8 @@ use std::sync::{mpsc, Arc};
 use std::thread;
 
 use crate::pool_ledger::BudgetLedger;
-use ojas_core::{sdpa_scale, Budget, OjasError, MUON_NS5_A, MUON_NS5_B, MUON_NS5_C, MUON_NS_EPS};
+use ojas_core::backend_contract::{sdpa_scale, MUON_NS5_A, MUON_NS5_B, MUON_NS5_C, MUON_NS_EPS};
+use ojas_core::{Budget, OjasError};
 use tessl::dispatch::{self, set_f32, set_gpu_buf_offset, set_u32, Binder};
 use tessl::embedgemma2::{encoder_attn, EncoderAttnDims};
 use tessl::gdn_train::{
@@ -208,13 +209,13 @@ const XA_ROWS: usize = 128;
 const GN_THREADS: usize = 256;
 const ATTN_ROWS: usize = 32;
 /// Largest head dim the tiled attention *forward* is compiled for
-/// (`ojas_attn_fwd_d512`). Equal to `ojas_core::METAL_MAX_HEAD_DIM`
+/// (`ojas_attn_fwd_d512`). Equal to `ojas_core::backend_contract::METAL_MAX_HEAD_DIM`
 /// (a test holds them together).
 const ATTN_MAX_HEAD_DIM: u32 = 512;
 /// Largest head dim of every other attention kernel: the tiled backward
 /// (`ojas_attn_bwd_*`, `ojas_attn_gen_bwd_*`), the scalar general forward
 /// (`AG_PER_LANE` 8 over 32 lanes), the split-K kernels and cached attention.
-/// Equal to `ojas_core::METAL_MAX_GENERAL_HEAD_DIM`.
+/// Equal to `ojas_core::backend_contract::METAL_MAX_GENERAL_HEAD_DIM`.
 const ATTN_MAX_GENERAL_HEAD_DIM: u32 = 256;
 /// Threads of the 512-wide forward: 8 simdgroups, so a thread holds the same
 /// 64 floats of the output accumulator the 256 entry does on 4 (see
@@ -3548,7 +3549,7 @@ impl Worker {
 
     /// Compiled width of the tiled attention *forward* (`ojas_attn_fwd_d*`).
     /// Their threadgroup memory does not grow with the head dim, so they are
-    /// built up to 512; `ojas_core::METAL_MAX_HEAD_DIM` may refuse less
+    /// built up to 512; `ojas_core::backend_contract::METAL_MAX_HEAD_DIM` may refuse less
     /// before a call gets here. The backward has no 512 entry:
     /// [`Self::attn_bwd_width`].
     fn attn_width(d: u32) -> Res<u32> {
@@ -7560,10 +7561,13 @@ mod tests {
     /// The two limits are `ojas_core`'s, so the three layers cannot drift.
     #[test]
     fn attention_width_buckets_and_limits_agree_with_core() {
-        assert_eq!(ATTN_MAX_HEAD_DIM, ojas_core::METAL_MAX_HEAD_DIM);
+        assert_eq!(
+            ATTN_MAX_HEAD_DIM,
+            ojas_core::backend_contract::METAL_MAX_HEAD_DIM
+        );
         assert_eq!(
             ATTN_MAX_GENERAL_HEAD_DIM,
-            ojas_core::METAL_MAX_GENERAL_HEAD_DIM
+            ojas_core::backend_contract::METAL_MAX_GENERAL_HEAD_DIM
         );
         for (d, want) in [
             (1u32, 16u32),

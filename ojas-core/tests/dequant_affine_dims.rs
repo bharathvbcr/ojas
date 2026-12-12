@@ -2,9 +2,10 @@
 //! one public owner of the checked size arithmetic (`AffineSpec::geometry`), and the host
 //! implementation `dequantize_affine_bf16_tensors` that the CPU backend calls.
 
+use ojas_core::shapes::{dequant_affine_bf16_dims, AffineDims};
 use ojas_core::{
-    dequant_affine_bf16_dims, dequantize_affine_bf16, dequantize_affine_bf16_tensors, AffineDims,
-    AffineGeometry, AffineQuantized, AffineSpec, Budget, DType, DeviceBuffer, OjasError, Tensor,
+    dequantize_affine_bf16, dequantize_affine_bf16_tensors, AffineGeometry, AffineQuantized,
+    AffineSpec, Budget, DType, DeviceBuffer, OjasError, Tensor,
 };
 use std::any::Any;
 use std::sync::Arc;

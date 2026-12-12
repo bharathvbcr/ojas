@@ -33,8 +33,8 @@ pub enum OjasError {
         op: &'static str,
     },
     /// Head dimension the selected backend's kernel cannot run.
-    /// Metal refuses values above [`crate::METAL_MAX_HEAD_DIM`] (the causal
-    /// forward) and [`crate::METAL_MAX_GENERAL_HEAD_DIM`] (the backward, the
+    /// Metal refuses values above [`crate::backend_contract::METAL_MAX_HEAD_DIM`] (the causal
+    /// forward) and [`crate::backend_contract::METAL_MAX_GENERAL_HEAD_DIM`] (the backward, the
     /// general attention kernels, cached attention).
     UnsupportedHeadDim {
         head_dim: u32,

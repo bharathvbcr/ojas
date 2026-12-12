@@ -10,9 +10,10 @@ mod common;
 use std::sync::Arc;
 
 use common::*;
+use ojas_core::backend_contract::RMS_NORM_EPS;
 use ojas_core::{
-    AdamWConfig, AdamWScalars, BackendCore, BackendFloat, BackendId, BackendModule, Budget, DType,
-    DeviceBuffer, MuonNs5Config, Numerics, OjasError, Tensor, RMS_NORM_EPS,
+    AdamWConfig, AdamWScalars, BackendCore, BackendFloat, BackendId, BackendModule, BackendOptim,
+    Budget, DType, DeviceBuffer, MuonNs5Config, Numerics, OjasError, Tensor,
 };
 use ojas_cpu::CpuBackend;
 use ojas_wgpu::{WgpuBackend, WgpuContext};
@@ -292,7 +293,7 @@ fn attention_head_dim_past_the_kernel_limit_is_refused() {
     }
 }
 
-/// Metal's causal forward is built at head dim 512 (`ojas_core::METAL_MAX_HEAD_DIM`);
+/// Metal's causal forward is built at head dim 512 (`ojas_core::backend_contract::METAL_MAX_HEAD_DIM`);
 /// WGSL is not. The attention template's merge kernel is one invocation per
 /// head dimension (`@workgroup_size(ATTENTION_MAX_HEAD_DIM)`), and WebGPU only
 /// guarantees 256 invocations per workgroup, so `ojas_kernels::ATTENTION_MAX_HEAD_DIM`
@@ -301,7 +302,7 @@ fn attention_head_dim_past_the_kernel_limit_is_refused() {
 #[test]
 fn attention_head_dim_512_is_refused_on_wgpu_though_metal_runs_it() {
     assert_eq!(ojas_kernels::ATTENTION_MAX_HEAD_DIM, 256);
-    assert_eq!(ojas_core::METAL_MAX_HEAD_DIM, 512);
+    assert_eq!(ojas_core::backend_contract::METAL_MAX_HEAD_DIM, 512);
     let q = up(&host(1, &[1, 1, 4, 512]));
     match gpu().causal_sdpa_forward(&q, &q, &q, None).map(|(y, _)| y) {
         Err(OjasError::UnsupportedHeadDim {
@@ -1299,6 +1300,7 @@ fn adamw_rounding_order_and_negative_zero_match_cpu_fast() {
         beta2: 0.999,
         eps: 1e-8,
         weight_decay: 0.0,
+        grad_scale: 1.0,
     };
     let step = 1u64;
     let s = ojas_core::AdamWScalars::new(cfg, step).unwrap();

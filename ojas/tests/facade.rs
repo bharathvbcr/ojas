@@ -43,7 +43,7 @@ fn handbook_hello_tensor_compiles_and_runs_with_facade_prelude() {
 fn handbook_first_training_step_compiles_and_runs_with_facade_prelude() {
     use ojas::prelude::*;
 
-    let schedule = NanolabLrSchedule::Cosine(CosineSchedule::new(2, 40).unwrap());
+    let schedule = NanolabLrSchedule::cosine(2, 40).unwrap();
     let cfg = NanolabTrainConfig::nanolab(2, 32, 2, 1337, schedule);
     let params = init_params(&ModelSpec::tiny(), 7, &Budget::new(1 << 30)).unwrap();
     let backend = CpuBackend::new(Budget::new(1 << 30)).with_numerics(Numerics::Exact);
@@ -58,23 +58,16 @@ fn handbook_first_training_step_compiles_and_runs_with_facade_prelude() {
 fn disambiguated_aliases_coexist_without_renames() {
     use ojas::prelude::*;
 
-    let _nanolab_sched: NanolabLrSchedule =
-        NanolabLrSchedule::Cosine(CosineSchedule::new(1, 10).unwrap());
+    let _nanolab_sched: NanolabLrSchedule = NanolabLrSchedule::cosine(1, 10).unwrap();
     let _lappi_sched: Option<LappiLrSchedule> = None;
     let _nanolab_cfg: Option<NanolabTrainConfig> = None;
     let _lappi_cfg: Option<LappiTrainConfig> = None;
     let _st: Option<SafeTensors<'static>> = None;
 
     let adamw_cfg = AdamWConfig::nanolab(1e-3, 0.1);
-    let step_hyper = StepAdamWHyper {
-        lr: 1e-3,
-        beta1: 0.9,
-        beta2: 0.999,
-        eps: 1e-8,
-        grad_scale: 1.0,
-    };
+    let step_cfg = AdamWConfig::new(1e-3, 0.9, 0.999, 1e-8).with_grad_scale(1.0);
     assert_eq!(adamw_cfg.lr, 1e-3);
-    assert!(step_hyper.validate().is_ok());
+    assert!(step_cfg.validate().is_ok());
 }
 
 #[test]
@@ -93,6 +86,7 @@ fn all_per_crate_preludes_compile_and_work() {
         let _: fn(&dyn BackendFloat) = |_| {};
         let _: fn(&dyn BackendInt) = |_| {};
         let _: fn(&dyn BackendModule) = |_| {};
+        let _: fn(&dyn BackendOptim) = |_| {};
         let _: fn(&dyn Backend) = |_| {};
         let _: Option<OjasError> = None;
         let _: Option<Autocast<ojas_cpu::CpuBackend>> = None;
@@ -111,7 +105,7 @@ fn all_per_crate_preludes_compile_and_work() {
         use ojas_cpu::prelude::*;
 
         let _cpu = CpuBackend::new(ojas_core::Budget::new(1 << 16));
-        let _sched = LrSchedule::Cosine(CosineSchedule::new(1, 10).unwrap());
+        let _sched = LrSchedule::cosine(1, 10).unwrap();
     }
 
     {
@@ -143,9 +137,9 @@ fn all_per_crate_preludes_compile_and_work() {
 
         let digest = sha256::sha256(b"ojas");
         assert_eq!(digest.len(), 32);
-        let _: Option<TrainConfig> = None;
+        let _: Option<LappiTrainConfig> = None;
         let _: Option<LrSchedule> = None;
-        let _: Option<AdamWHyper> = None;
+        let _: Option<AdamWConfig> = None;
     }
 }
 

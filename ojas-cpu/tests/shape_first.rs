@@ -10,7 +10,7 @@
 //! - (b) under a cap that holds the input copies but not an output as well;
 //! - (c) with a NaN in a well-formed operand, under an ample budget.
 
-use ojas_core::{
+use ojas_core::shapes::{
     accumulate_grad_dims, attention_backward_dims, attention_forward_dims,
     attention_forward_saving_dims, cached_attention_dims, causal_conv1d_silu_backward_dims,
     causal_conv1d_silu_forward_dims, causal_sdpa_backward_dims, causal_sdpa_forward_dims,
@@ -23,9 +23,11 @@ use ojas_core::{
     rms_qk_norm_backward_dims, rms_qk_norm_forward_dims, rope_half_split_backward_dims,
     rope_half_split_forward_dims, rope_partial_backward_dims, rope_partial_forward_dims,
     sigmoid_backward_dims, sigmoid_forward_dims, silu_backward_dims, silu_forward_dims,
-    value_residual_blend_backward_dims, value_residual_blend_forward_dims, AffineSpec,
-    AttentionOpts, BackendFloat, BackendModule, Budget, CeChunk, CeGrads, DType, GdnInputs,
-    OjasError, Tensor,
+    value_residual_blend_backward_dims, value_residual_blend_forward_dims,
+};
+use ojas_core::{
+    AffineSpec, AttentionOpts, BackendFloat, BackendModule, BackendOptim, Budget, CeChunk, CeGrads,
+    DType, GdnInputs, OjasError, Tensor,
 };
 use ojas_cpu::CpuBackend;
 

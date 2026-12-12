@@ -4,9 +4,9 @@
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
+use ojas_core::backend_contract::RMS_NORM_EPS;
 use ojas_core::{
     Backend, BackendCore, BackendFloat, BackendId, BackendModule, Budget, OjasError, Tensor,
-    RMS_NORM_EPS,
 };
 use ojas_wgpu::WgpuBackend;
 

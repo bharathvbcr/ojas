@@ -3,15 +3,16 @@
 //! threshold of `adamw_check` (and so of `adamw_update`) and prints it.
 
 use ojas_train::lappi::adamw::{Moments, adamw_check};
-use ojas_train::lappi::step::AdamWHyper;
+use ojas_train::lappi::step::AdamWConfig;
 
 fn refused(g: f32, beta2: f64) -> bool {
-    let h = AdamWHyper {
+    let h = AdamWConfig {
         lr: 1e-3,
         beta1: 0.9,
         beta2,
         eps: 1e-8,
         grad_scale: 1.0,
+        weight_decay: 0.0,
     };
     adamw_check(&mut [0.5], &[g], &mut Moments::zeros(1), &h, 1e-3, 0.01, 1).is_err()
 }

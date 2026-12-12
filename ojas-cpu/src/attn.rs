@@ -21,7 +21,9 @@
 
 use std::ops::Range;
 
-use ojas_core::{exp_exact, log_sum_exp_exact, sdpa_scale, Budget, Numerics, OjasError, SdpaDims};
+use ojas_core::backend_contract::sdpa_scale;
+use ojas_core::shapes::SdpaDims;
+use ojas_core::{exp_exact, log_sum_exp_exact, Budget, Numerics, OjasError};
 
 use crate::exp::exp_sub_store;
 use crate::pool::{guarded, scoped, Exec};
@@ -862,7 +864,7 @@ fn scratch_overflow(op: &'static str) -> OjasError {
 }
 
 impl Dims {
-    /// The kernel's dimensions from [`ojas_core::causal_sdpa_forward_dims`]
+    /// The kernel's dimensions from [`ojas_core::shapes::causal_sdpa_forward_dims`]
     /// or its backward. A head dimension past `u32` is this backend's limit
     /// (shape-contract D15), checked here, after the validator and before
     /// anything is copied or charged. A `window` of 0 is refused; one of at

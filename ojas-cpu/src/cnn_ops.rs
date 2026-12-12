@@ -21,9 +21,9 @@
 //! the two, which is what a reference is for; `ojas-metal/src/backend/cnn_host.rs`
 //! states the bound the tests hold).
 
-use ojas_core::{
-    AffineGrad, AvgPool2dDims, BatchNormDims, BatchNormOut, Budget, OjasError, RunningStats, Tensor,
-};
+use ojas_core::shapes::BatchNormDims;
+use ojas_core::spatial::AvgPool2dDims;
+use ojas_core::{AffineGrad, BatchNormOut, Budget, OjasError, RunningStats, Tensor};
 
 use crate::pool::Exec;
 use crate::spatial::covering;
@@ -142,7 +142,7 @@ pub(crate) fn avg_pool2d_backward(
 pub(crate) type BatchNormOperands<'t> = [&'t [f32]; 5];
 
 /// [`ojas_core::BackendModule::batch_norm_forward`] over `dims` from
-/// [`ojas_core::batch_norm_forward_dims`]; `out_shape` is the input's shape.
+/// [`ojas_core::shapes::batch_norm_forward_dims`]; `out_shape` is the input's shape.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn batch_norm_forward(
     op: &'static str,
@@ -252,7 +252,7 @@ pub(crate) fn batch_norm_forward(
 pub(crate) type BatchNormBackwardOperands<'t> = [&'t [f32]; 5];
 
 /// [`ojas_core::BackendModule::batch_norm_backward`] over `dims` from
-/// [`ojas_core::batch_norm_backward_dims`]; `out_shape` is the input's shape.
+/// [`ojas_core::shapes::batch_norm_backward_dims`]; `out_shape` is the input's shape.
 pub(crate) fn batch_norm_backward(
     op: &'static str,
     budget: &Budget,

@@ -8,17 +8,18 @@ use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+use ojas_core::AdamWConfig;
 use ojas_train::lappi::lm::WindowBatch;
 use ojas_train::lappi::mock::ToyProvider;
 use ojas_train::lappi::recipe::OptimizerRecipe;
 use ojas_train::lappi::run_control::{MonotonicClock, WallClockCap};
 use ojas_train::lappi::schedule::LrSchedule;
 use ojas_train::lappi::step::{
-    AdamWHyper, BankMode, HiddenGrad, ParamSpec, SequenceJob, StepError, StepProvider,
+    BankMode, HiddenGrad, ParamSpec, SequenceJob, StepError, StepProvider,
 };
 use ojas_train::lappi::trainer::{
-    BatchCounts, Hooks, HostParams, MicroBatchPlan, MicroLoss, Objective, SequenceWork,
-    TrainConfig, TrainError, TrainResult, train,
+    BatchCounts, Hooks, HostParams, LappiTrainConfig, MicroBatchPlan, MicroLoss, Objective,
+    SequenceWork, TrainError, TrainResult, train,
 };
 
 const STEPS: u64 = 3;
@@ -184,7 +185,7 @@ impl StepProvider for Passes {
     }
     fn adamw_step(
         &mut self,
-        hyper: &AdamWHyper,
+        hyper: &AdamWConfig,
         step: u64,
         lr_scale: &[f64],
         weight_decay: &[f64],
@@ -212,8 +213,8 @@ fn toy() -> ToyProvider {
     ToyProvider::new(8, 4, 2, 42).expect("toy provider")
 }
 
-fn config() -> TrainConfig {
-    TrainConfig {
+fn config() -> LappiTrainConfig {
+    LappiTrainConfig {
         schedule: LrSchedule::new(1e-2, STEPS, 1, 1e-3).expect("schedule"),
         cap: WallClockCap::new(3600.0).expect("cap"),
         grad_accum: 1,

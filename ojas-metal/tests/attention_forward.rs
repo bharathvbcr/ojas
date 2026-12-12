@@ -103,7 +103,7 @@ fn forward_matches_cpu_with_sharp_softmax() {
 #[test]
 fn head_dims_above_64_follow_the_core_limit() {
     let (m, c) = (metal(), cpu());
-    let limit = ojas_core::METAL_MAX_GENERAL_HEAD_DIM as usize;
+    let limit = ojas_core::backend_contract::METAL_MAX_GENERAL_HEAD_DIM as usize;
     for &d in &[96usize, 128, 192, 256, 257] {
         let shape = [2usize, 2, 45, d];
         let q = rand(&shape, d as u64, 1.0);
@@ -117,7 +117,7 @@ fn head_dims_above_64_follow_the_core_limit() {
         let bwd = m.causal_sdpa_backward_recompute(&dd[0], &dd[1], &dd[2], &dd[3], None);
         if d > limit {
             assert!(
-                d <= ojas_core::METAL_MAX_HEAD_DIM as usize,
+                d <= ojas_core::backend_contract::METAL_MAX_HEAD_DIM as usize,
                 "d{d} is past the forward limit too"
             );
             ok(&format!("d{d} forward"), fwd);

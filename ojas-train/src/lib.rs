@@ -38,13 +38,14 @@ pub use ojas_io::sha256;
 /// Curated user-facing training loop, schedule, recipe, and step-provider types for `ojas-train`.
 pub mod prelude {
     pub use crate::lappi::recipe::{EntryHyper, OptimizerRecipe};
-    pub use crate::lappi::schedule::{Decay, LrSchedule, ScheduleError};
+    pub use crate::lappi::schedule::{Decay, DecayJson, LrSchedule, LrScheduleJson, ScheduleError};
     pub use crate::lappi::step::{
-        AdamWHyper, BankMode, ParamSpec, SequenceJob, StepError, StepProvider, StorageDtype,
+        BankMode, ParamSpec, SequenceJob, StepError, StepProvider, StorageDtype,
     };
     pub use crate::lappi::trainer::{
-        CheckpointPolicy, EtaRule, Hooks, Objective, Progress, ResumeState, StepRecord,
-        Termination, TrainConfig, TrainError, TrainResult, train,
+        CheckpointPolicy, EtaRule, Hooks, LappiTrainConfig, Objective, Progress, ResumeState,
+        StepRecord, Termination, TrainError, TrainResult, train,
     };
     pub use crate::sha256;
+    pub use ojas_core::AdamWConfig;
 }

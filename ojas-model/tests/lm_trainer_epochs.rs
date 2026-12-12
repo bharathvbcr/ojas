@@ -29,7 +29,7 @@ use ojas_train::lappi::run_control::{MonotonicClock, WallClockCap};
 use ojas_train::lappi::schedule::LrSchedule;
 use ojas_train::lappi::step::StepProvider;
 use ojas_train::lappi::trainer::{
-    train, train_epochs, CheckpointPolicy, EpochSource, Hooks, ResumeState, TrainConfig,
+    train, train_epochs, CheckpointPolicy, EpochSource, Hooks, LappiTrainConfig, ResumeState,
     TrainError, TrainResult,
 };
 use qwen35_common::lora::*;
@@ -95,8 +95,8 @@ fn open() -> P {
 }
 
 /// A run of `epochs` epochs of `EPOCH_LEN` steps under `seed`, a checkpoint after every step.
-fn config_for(dir: &Path, epochs: u64, seed: u64) -> TrainConfig {
-    TrainConfig {
+fn config_for(dir: &Path, epochs: u64, seed: u64) -> LappiTrainConfig {
+    LappiTrainConfig {
         schedule: LrSchedule::new(5e-3, EPOCH_LEN * epochs, 2, 5e-4).unwrap(),
         cap: WallClockCap::new(3600.0).unwrap(),
         grad_accum: 1,
@@ -135,7 +135,7 @@ fn epoch_batches(epoch: u64) -> Vec<Result<WindowBatch, TrainError>> {
 /// stay on disk).
 fn run_epochs(
     p: &mut P,
-    cfg: &TrainConfig,
+    cfg: &LappiTrainConfig,
     kill: Option<(u64, u64)>,
     resume: Option<ResumeState>,
 ) -> Result<TrainResult, TrainError> {

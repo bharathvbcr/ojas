@@ -459,7 +459,7 @@ fn trainer_bits(t: &Trainer<MetalBackend>) -> Vec<Vec<u32>> {
 fn tiny_trainer(bin: &std::path::Path) -> Trainer<MetalBackend> {
     let spec = ModelSpec::tiny();
     let params = init_params(&spec, 5, &host()).expect("init");
-    let schedule = LrSchedule::Cosine(CosineSchedule::new(2, 40).expect("schedule"));
+    let schedule = LrSchedule::from(CosineSchedule::new(2, 40).expect("schedule"));
     let cfg = TrainConfig::nanolab(2, 32, 1, 1337, schedule);
     let backend = MetalBackend::new(Budget::new(1 << 30)).expect("Metal device");
     let bin = TokenBin::open_headerless(bin).expect("token bin");

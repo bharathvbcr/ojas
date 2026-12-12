@@ -18,7 +18,7 @@ use std::sync::OnceLock;
 
 use ojas_core::{
     forward_backend_methods, BackendCore, BackendFloat, BackendId, BackendInt, BackendModule,
-    Budget, DType, Numerics, Tensor,
+    BackendOptim, Budget, DType, Numerics, Tensor,
 };
 use ojas_cpu::CpuBackend;
 use ojas_io::sha256::open_sha256_hex;
@@ -341,6 +341,10 @@ impl BackendInt for DeviceLike {
 
 impl BackendModule for DeviceLike {
     ojas_core::with_backend_methods!(forward_backend_methods, { self, self.0, none, all_but_id, module});
+}
+
+impl BackendOptim for DeviceLike {
+    ojas_core::with_backend_methods!(forward_backend_methods, { self, self.0, none, all_but_id, optim});
 }
 
 fn device() -> TapeStepProvider<DeviceLike> {

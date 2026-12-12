@@ -5,8 +5,8 @@
 
 use ojas_autograd::{Tape, Var};
 use ojas_core::{
-    Autocast, AutocastMode, Backend, BackendCore, BackendFloat, BackendModule, Budget, CeChunk,
-    Numerics, OjasError, Tensor,
+    Autocast, AutocastMode, Backend, BackendCore, BackendFloat, BackendModule, BackendOptim,
+    Budget, CeChunk, Numerics, OjasError, Tensor,
 };
 use ojas_cpu::CpuBackend;
 use ojas_test_support::vals::vals_range as vals;

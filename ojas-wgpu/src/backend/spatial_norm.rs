@@ -1,10 +1,11 @@
 //! Spatial normalization ops: BatchNorm2d, GroupNorm, ChannelLayerNorm.
 
-use ojas_core::{
+use ojas_core::shapes::{
     batch_norm_backward_dims, batch_norm_forward_dims, channel_layer_norm_backward_dims,
-    channel_layer_norm_forward_dims, group_norm_backward_dims, group_norm_forward_dims, AffineGrad,
-    BatchNormDims, BatchNormOut, ChannelNormDims, GroupNormDims, OjasError, RunningStats, Tensor,
+    channel_layer_norm_forward_dims, group_norm_backward_dims, group_norm_forward_dims,
+    BatchNormDims, ChannelNormDims, GroupNormDims,
 };
+use ojas_core::{AffineGrad, BatchNormOut, OjasError, RunningStats, Tensor};
 use ojas_kernels::WgslModule;
 
 use super::{

@@ -31,11 +31,11 @@
 //!   runs: it is the constant of tessl's kernel and the one `F.normalize`
 //!   uses, and any other value is `OjasError::Unsupported`, never ignored.
 
-use ojas_core::{
+use ojas_core::shapes::{
     gelu_tanh_backward_dims, gelu_tanh_forward_dims, l2_normalize_backward_dims,
-    l2_normalize_forward_dims, seq_mean_backward_dims, seq_mean_forward_dims, DType, OjasError,
-    Tensor,
+    l2_normalize_forward_dims, seq_mean_backward_dims, seq_mean_forward_dims,
 };
+use ojas_core::{DType, OjasError, Tensor};
 
 use super::{copied_elems, plus, product, u32_dim, MetalBackend, Res};
 use crate::gemma_ops::{SeqMeanGeom, L2_EPS};

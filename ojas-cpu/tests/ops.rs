@@ -1,11 +1,13 @@
 //! Numeric checks and adversarial inputs for the CPU reference.
 //! Empty, NaN, mismatched shape, and a full budget each return a typed error.
 
+use ojas_core::backend_contract::{
+    refuse_unsupported_metal_general_head_dim, refuse_unsupported_metal_head_dim,
+    METAL_MAX_GENERAL_HEAD_DIM, METAL_MAX_HEAD_DIM, RMS_NORM_EPS,
+};
 use ojas_core::{
-    exp_exact, log_sum_exp_exact, refuse_unsupported_metal_general_head_dim,
-    refuse_unsupported_metal_head_dim, AdamWConfig, BackendFloat, BackendId, BackendModule, Budget,
-    DType, MuonNs5Config, Numerics, OjasError, Tensor, METAL_MAX_GENERAL_HEAD_DIM,
-    METAL_MAX_HEAD_DIM, RMS_NORM_EPS,
+    exp_exact, log_sum_exp_exact, AdamWConfig, BackendFloat, BackendId, BackendModule,
+    BackendOptim, Budget, DType, MuonNs5Config, Numerics, OjasError, Tensor,
 };
 use ojas_cpu::CpuBackend;
 

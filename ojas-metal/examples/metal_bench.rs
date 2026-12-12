@@ -79,7 +79,9 @@
 
 use std::time::Instant;
 
-use ojas_core::{AdamWConfig, BackendCore, BackendFloat, BackendModule, Budget, OjasError, Tensor};
+use ojas_core::{
+    AdamWConfig, BackendCore, BackendFloat, BackendModule, BackendOptim, Budget, OjasError, Tensor,
+};
 use ojas_metal::MetalBackend;
 
 type R<T> = Result<T, OjasError>;

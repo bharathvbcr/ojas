@@ -10,7 +10,8 @@
 use std::sync::{mpsc, Barrier};
 use std::time::Duration;
 
-use ojas_core::{AdamWConfig, BackendModule, Budget, Numerics, Tensor, RMS_NORM_EPS};
+use ojas_core::backend_contract::RMS_NORM_EPS;
+use ojas_core::{AdamWConfig, BackendModule, BackendOptim, Budget, Numerics, Tensor};
 use ojas_cpu::CpuBackend;
 
 mod common;

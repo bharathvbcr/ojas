@@ -116,6 +116,13 @@ impl BackendModule for Copying {
     );
 }
 
+impl ojas_core::BackendOptim for Copying {
+    ojas_core::with_backend_methods!(
+        forward_backend_methods,
+        { self, self.0, none, all_but_upload_and_fill, optim}
+    );
+}
+
 fn copying(budget: &Budget) -> Copying {
     Copying(
         CpuBackend::new(budget.clone()).with_numerics(Numerics::Exact),

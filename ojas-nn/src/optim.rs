@@ -10,10 +10,9 @@
 use std::path::Path;
 
 use ojas_autograd::{Grad, Tape};
-use ojas_core::{
-    adamw_step_dims, check_adamw, muon_ns5_step_dims, AdamWConfig, Backend, Budget, DType,
-    MuonNs5Config, OjasError, Tensor,
-};
+use ojas_core::backend_contract::check_adamw;
+use ojas_core::shapes::{adamw_step_dims, muon_ns5_step_dims};
+use ojas_core::{AdamWConfig, Backend, Budget, DType, MuonNs5Config, OjasError, Tensor};
 use ojas_io::{encode_f32_as, write_safetensors, SafeTensors, StDtype, TensorOut, TensorSource};
 
 use crate::param::Parameter;

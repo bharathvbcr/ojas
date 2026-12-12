@@ -1,30 +1,34 @@
 use std::sync::Arc;
 
-use ojas_core::{
+use ojas_core::backend_contract::clip_scale;
+use ojas_core::shapes::{
     broadcast_add_backward_dims, broadcast_add_forward_dims, broadcast_mul_backward_dims,
-    broadcast_mul_forward_dims, broadcast_shapes, channel_layer_norm_backward_dims,
-    channel_layer_norm_forward_dims, concat_dims, fill_dims, gelu_erf_backward_dims,
-    gelu_erf_forward_dims, gelu_tanh_backward_dims, gelu_tanh_forward_dims,
-    group_norm_forward_dims, l2_normalize_backward_dims, l2_normalize_forward_dims,
-    layer_norm_backward_dims, layer_norm_forward_dims, linear_backward_weight_dims,
-    linear_bias_backward_dims, linear_bias_forward_dims, reduce_mean_backward_dims,
-    reduce_mean_dims, reduce_sum_backward_dims, reduce_sum_dims, relu_backward_dims,
-    relu_forward_dims, scale_forward_dims, seq_mean_backward_dims, seq_mean_forward_dims,
-    slice_backward_dims, slice_dims, softmax_backward_dims, softmax_forward_dims,
-    tanh_backward_dims, tanh_forward_dims, AffineGrad, LinearDims,
+    broadcast_mul_forward_dims, channel_layer_norm_backward_dims, channel_layer_norm_forward_dims,
+    concat_dims, fill_dims, gelu_erf_backward_dims, gelu_erf_forward_dims, gelu_tanh_backward_dims,
+    gelu_tanh_forward_dims, group_norm_forward_dims, l2_normalize_backward_dims,
+    l2_normalize_forward_dims, layer_norm_backward_dims, layer_norm_forward_dims,
+    linear_backward_weight_dims, linear_bias_backward_dims, linear_bias_forward_dims,
+    reduce_mean_backward_dims, reduce_mean_dims, reduce_sum_backward_dims, reduce_sum_dims,
+    relu_backward_dims, relu_forward_dims, scale_forward_dims, seq_mean_backward_dims,
+    seq_mean_forward_dims, slice_backward_dims, slice_dims, softmax_backward_dims,
+    softmax_forward_dims, tanh_backward_dims, tanh_forward_dims, LinearDims,
 };
-use ojas_core::{
-    causal_conv1d_silu_backward_dims, causal_conv1d_silu_forward_dims, clip_scale,
+use ojas_core::shapes::{
+    causal_conv1d_silu_backward_dims, causal_conv1d_silu_forward_dims,
     gated_rms_norm_backward_dims, gated_rms_norm_forward_dims, gdn_log_decay_backward_dims,
     gdn_log_decay_forward_dims, rope_partial_backward_dims, rope_partial_forward_dims,
-    sigmoid_backward_dims, sigmoid_forward_dims, AdamWConfig, BackendCapabilities, BackendCore,
-    BackendFloat, BackendId, BackendInt, BackendModule, Budget, DType, GatedRmsGrad, GdnDecayGrad,
-    GdnForward, GdnGrad, GdnInputs, MuonNs5Config, Numerics, OjasError, OptimizerKind,
-    PerHeadGateGrad, Tensor, ValueResidualGrad, BACKEND_OP_METHODS,
+    sigmoid_backward_dims, sigmoid_forward_dims,
+};
+use ojas_core::{broadcast_shapes, AffineGrad};
+use ojas_core::{
+    AdamWConfig, BackendCapabilities, BackendCore, BackendFloat, BackendId, BackendInt,
+    BackendModule, BackendOptim, Budget, DType, GatedRmsGrad, GdnDecayGrad, GdnForward, GdnGrad,
+    GdnInputs, MuonNs5Config, Numerics, OjasError, OptimizerKind, PerHeadGateGrad, Tensor,
+    ValueResidualGrad, BACKEND_OP_METHODS,
 };
 // Every op below runs its `ojas_core::shapes` validator before it checks
 // values, copies an input or charges the budget (docs/shape-contract.md).
-use ojas_core::{
+use ojas_core::shapes::{
     attention_backward_dims, attention_forward_dims, attention_forward_saving_dims,
     causal_sdpa_backward_dims, causal_sdpa_forward_dims, chunked_gdn_backward_dims,
     chunked_gdn_forward_dims, linear_backward_dims, linear_forward_dims, mul_backward_dims,
@@ -33,23 +37,24 @@ use ojas_core::{
     rms_norm_forward_dims, rms_qk_norm_backward_dims, rms_qk_norm_forward_dims,
     rms_qkv_norm_forward_dims, rope_half_split_backward_dims, rope_half_split_forward_dims,
     silu_backward_dims, silu_forward_dims, value_residual_blend_backward_dims,
-    value_residual_blend_forward_dims, AttentionDims, AttentionGrad, AttentionOpts, RmsDims,
+    value_residual_blend_forward_dims, AttentionDims, RmsDims,
 };
-use ojas_core::{
-    avg_pool2d_backward_dims, avg_pool2d_forward_dims, batch_norm_backward_dims,
-    batch_norm_forward_dims, BatchNormOut,
-};
-use ojas_core::{
+use ojas_core::shapes::{batch_norm_backward_dims, batch_norm_forward_dims};
+use ojas_core::spatial::{avg_pool2d_backward_dims, avg_pool2d_forward_dims};
+use ojas_core::spatial::{
     conv2d_backward_dims, conv2d_forward_dims, conv_transpose2d_backward_dims,
     conv_transpose2d_forward_dims, interpolate_bilinear_forward_dims, max_pool2d_backward_dims,
     max_pool2d_forward_dims, rope_interleaved_backward_dims, rope_interleaved_forward_dims,
-    Conv2dParams, ConvGrad, ConvTranspose2dParams,
 };
+use ojas_core::BatchNormOut;
+use ojas_core::{AttentionGrad, AttentionOpts};
+use ojas_core::{Conv2dParams, ConvGrad, ConvTranspose2dParams};
 
 // The cpu-sam lane's ops: GroupNorm and bilinear backward.
 use crate::encoder_ops::group_norm_backward;
 use crate::spatial::interpolate_bilinear_backward;
-use ojas_core::{group_norm_backward_dims, interpolate_bilinear_backward_dims};
+use ojas_core::shapes::group_norm_backward_dims;
+use ojas_core::spatial::interpolate_bilinear_backward_dims;
 
 use crate::attn::general::{self, Extras, Geom};
 use crate::attn::{causal_sdpa_backward, causal_sdpa_forward, Dims as SdpaKernelDims};
@@ -93,11 +98,12 @@ use crate::validate::{
     scanned_f32, trusted_finite_f32, u32_values, Wide,
 };
 use crate::vision_ops;
-use ojas_core::{
+use ojas_core::shapes::{
     adamw_step_dims, clip_grad_norm_dims, cross_entropy_mean_backward_dims,
     cross_entropy_mean_forward_dims, embedding_backward_dims, embedding_forward_dims,
-    muon_ns5_step_dims, MuonDims, Scratch,
+    muon_ns5_step_dims, MuonDims,
 };
+use ojas_core::Scratch;
 
 /// CPU backend. [`CpuBackend::new`] uses one thread.
 /// [`CpuBackend::with_threads`] gives the backend a persistent worker pool
@@ -399,7 +405,7 @@ impl CpuBackend {
         bias: &[f32],
         attn: &[f32],
         attn_tensor: &Tensor,
-        dims: ojas_core::GateDims,
+        dims: ojas_core::shapes::GateDims,
         out_shape: &[usize],
         keep_scales: bool,
     ) -> Result<(Tensor, Option<Tensor>), OjasError> {
@@ -472,7 +478,7 @@ impl CpuBackend {
         exec: Exec<'_>,
         ins: [&[f32]; 5],
         scales: Option<&[f32]>,
-        dims: ojas_core::GateDims,
+        dims: ojas_core::shapes::GateDims,
         input: &Tensor,
         weight: &Tensor,
         bias: &Tensor,
@@ -874,67 +880,9 @@ impl BackendFloat for CpuBackend {
         softmax_backward(OP, &self.budget, self.exec(), y, gy, dims, output.shape())
     }
 
-    fn clip_grad_norm(&self, grads: &mut [Tensor], max_norm: f32) -> Result<f32, OjasError> {
-        const OP: &str = "clip_grad_norm";
-        clip_grad_norm_dims(grads)?;
-        // Layouts in argument order, then the norm, read in place. The norm
-        // pass is also the NaN scan (optim.rs `grad_norm`); a layout refusal
-        // of gradient `i` first scans gradients `0..i`, so an earlier NaN
-        // still outranks it, as checking each gradient in turn would.
-        let mut parts = Vec::with_capacity(grads.len());
-        for (i, grad) in grads.iter().enumerate() {
-            match f32_values(OP, grad) {
-                Ok(words) => parts.push(words),
-                Err(err) => {
-                    let refs: Vec<&Tensor> = grads[..i].iter().collect();
-                    check_f32s(OP, self.exec(), &refs)?;
-                    return Err(err);
-                }
-            }
-        }
-        let norm = grad_norm(OP, self.exec(), &parts)?;
-        drop(parts);
-        let scale = clip_scale(max_norm, norm)?;
-        if scale < 1.0 {
-            scale_in_place(self.exec(), grads, scale)?;
-        }
-        Ok(norm)
-    }
-
-    fn accumulate_grad(&self, acc: &mut Tensor, grad: &Tensor) -> Result<(), OjasError> {
-        crate::accum::accumulate_grad("accumulate_grad", &self.budget, self.exec(), acc, grad)
-    }
-
-    fn scale_grad(&self, grad: &mut Tensor, scale: f32) -> Result<(), OjasError> {
-        crate::accum::scale_grad("scale_grad", &self.budget, self.exec(), grad, scale)
-    }
-
-    fn adamw_step_scaled(
-        &self,
-        param: &mut Tensor,
-        grad: &Tensor,
-        moment1: &mut Tensor,
-        moment2: &mut Tensor,
-        step: u64,
-        config: AdamWConfig,
-        grad_scale: f32,
-    ) -> Result<(), OjasError> {
-        const OP: &str = "adamw_step_scaled";
-        adamw_step_dims(param, grad, moment1, moment2)?;
-        let exec = self.exec();
-        let inputs = [&*param, grad, &*moment1, &*moment2];
-        f32_layouts(OP, exec, &inputs)?;
-        if !grad_scale.is_finite() {
-            return Err(OjasError::NonFinite { op: OP });
-        }
-        let coeffs =
-            AdamCoeffs::new(config, step).map_err(|err| nonfinite_first(OP, exec, &inputs, err))?;
-        adamw_in_place(OP, exec, param, grad, moment1, moment2, coeffs, grad_scale)
-    }
-
     fn sub_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "sub_forward";
-        ojas_core::sub_forward_dims(a, b)?;
+        ojas_core::shapes::sub_forward_dims(a, b)?;
         let [av, bv] = f32_operands(OP, self.exec(), [a, b])?;
         crate::math_ops::sub_forward(OP, &self.budget, self.exec(), a.shape(), av, bv)
     }
@@ -946,14 +894,14 @@ impl BackendFloat for CpuBackend {
         grad_output: &Tensor,
     ) -> Result<(Tensor, Tensor), OjasError> {
         const OP: &str = "sub_backward";
-        ojas_core::sub_backward_dims(a, b, grad_output)?;
+        ojas_core::shapes::sub_backward_dims(a, b, grad_output)?;
         let [_, _, gv] = f32_operands(OP, self.exec(), [a, b, grad_output])?;
         crate::math_ops::sub_backward(OP, &self.budget, self.exec(), a.shape(), gv)
     }
 
     fn div_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "div_forward";
-        ojas_core::div_forward_dims(a, b)?;
+        ojas_core::shapes::div_forward_dims(a, b)?;
         let [av, bv] = f32_operands(OP, self.exec(), [a, b])?;
         crate::math_ops::div_forward(OP, &self.budget, self.exec(), a.shape(), av, bv)
     }
@@ -965,14 +913,14 @@ impl BackendFloat for CpuBackend {
         grad_output: &Tensor,
     ) -> Result<(Tensor, Tensor), OjasError> {
         const OP: &str = "div_backward";
-        ojas_core::div_backward_dims(a, b, grad_output)?;
+        ojas_core::shapes::div_backward_dims(a, b, grad_output)?;
         let [av, bv, gv] = f32_operands(OP, self.exec(), [a, b, grad_output])?;
         crate::math_ops::div_backward(OP, &self.budget, self.exec(), a.shape(), av, bv, gv)
     }
 
     fn pow_forward(&self, input: &Tensor, exponent: f32) -> Result<Tensor, OjasError> {
         const OP: &str = "pow_forward";
-        ojas_core::pow_forward_dims(input, exponent)?;
+        ojas_core::shapes::pow_forward_dims(input, exponent)?;
         let [x] = f32_operands(OP, self.exec(), [input])?;
         crate::math_ops::pow_forward(OP, &self.budget, self.exec(), input.shape(), x, exponent)
     }
@@ -984,7 +932,7 @@ impl BackendFloat for CpuBackend {
         exponent: f32,
     ) -> Result<Tensor, OjasError> {
         const OP: &str = "pow_backward";
-        ojas_core::pow_backward_dims(input, grad_output, exponent)?;
+        ojas_core::shapes::pow_backward_dims(input, grad_output, exponent)?;
         let [x, gy] = f32_operands(OP, self.exec(), [input, grad_output])?;
         crate::math_ops::pow_backward(
             OP,
@@ -999,42 +947,42 @@ impl BackendFloat for CpuBackend {
 
     fn sqrt_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "sqrt_forward";
-        ojas_core::sqrt_forward_dims(input)?;
+        ojas_core::shapes::sqrt_forward_dims(input)?;
         let [x] = f32_operands(OP, self.exec(), [input])?;
         crate::math_ops::sqrt_forward(OP, &self.budget, self.exec(), input.shape(), x)
     }
 
     fn sqrt_backward(&self, output: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "sqrt_backward";
-        ojas_core::sqrt_backward_dims(output, grad_output)?;
+        ojas_core::shapes::sqrt_backward_dims(output, grad_output)?;
         let [y, gy] = f32_operands(OP, self.exec(), [output, grad_output])?;
         crate::math_ops::sqrt_backward(OP, &self.budget, self.exec(), output.shape(), y, gy)
     }
 
     fn exp_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "exp_forward";
-        ojas_core::exp_forward_dims(input)?;
+        ojas_core::shapes::exp_forward_dims(input)?;
         let [x] = f32_operands(OP, self.exec(), [input])?;
         crate::math_ops::exp_forward(OP, &self.budget, self.exec(), input.shape(), x)
     }
 
     fn exp_backward(&self, output: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "exp_backward";
-        ojas_core::exp_backward_dims(output, grad_output)?;
+        ojas_core::shapes::exp_backward_dims(output, grad_output)?;
         let [y, gy] = f32_operands(OP, self.exec(), [output, grad_output])?;
         crate::math_ops::exp_backward(OP, &self.budget, self.exec(), output.shape(), y, gy)
     }
 
     fn log_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "log_forward";
-        ojas_core::log_forward_dims(input)?;
+        ojas_core::shapes::log_forward_dims(input)?;
         let [x] = f32_operands(OP, self.exec(), [input])?;
         crate::math_ops::log_forward(OP, &self.budget, self.exec(), input.shape(), x)
     }
 
     fn log_backward(&self, input: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "log_backward";
-        ojas_core::log_backward_dims(input, grad_output)?;
+        ojas_core::shapes::log_backward_dims(input, grad_output)?;
         let [x, gy] = f32_operands(OP, self.exec(), [input, grad_output])?;
         crate::math_ops::log_backward(OP, &self.budget, self.exec(), input.shape(), x, gy)
     }
@@ -1047,7 +995,7 @@ impl BackendFloat for CpuBackend {
         stream: u64,
     ) -> Result<(Tensor, Tensor), OjasError> {
         const OP: &str = "dropout_forward";
-        ojas_core::dropout_forward_dims(input, p)?;
+        ojas_core::shapes::dropout_forward_dims(input, p)?;
         let [x] = f32_operands(OP, self.exec(), [input])?;
         crate::math_ops::dropout_forward(
             OP,
@@ -1063,11 +1011,10 @@ impl BackendFloat for CpuBackend {
 
     fn dropout_backward(&self, mask: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "dropout_backward";
-        ojas_core::dropout_backward_dims(mask, grad_output)?;
+        ojas_core::shapes::dropout_backward_dims(mask, grad_output)?;
         let [m, gy] = f32_operands(OP, self.exec(), [mask, grad_output])?;
         crate::math_ops::dropout_backward(OP, &self.budget, self.exec(), mask.shape(), m, gy)
     }
-
     fn gelu_tanh_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "gelu_tanh_forward";
         gelu_tanh_forward_dims(input)?;
@@ -2253,75 +2200,6 @@ impl BackendModule for CpuBackend {
         cross_entropy_grad(OP, exec, input, out, logits.shape())
     }
 
-    fn adamw_step(
-        &self,
-        param: &mut Tensor,
-        grad: &Tensor,
-        moment1: &mut Tensor,
-        moment2: &mut Tensor,
-        step: u64,
-        config: AdamWConfig,
-    ) -> Result<(), OjasError> {
-        const OP: &str = "adamw_step";
-        adamw_step_dims(param, grad, moment1, moment2)?;
-        // Layouts in argument order; the update pass is the NaN scan
-        // (optim.rs `adamw_in_place`), and every refusal before it scans
-        // first. The config comes before any charge (shape contract D14).
-        let exec = self.exec();
-        let inputs = [&*param, grad, &*moment1, &*moment2];
-        f32_layouts(OP, exec, &inputs)?;
-        let coeffs =
-            AdamCoeffs::new(config, step).map_err(|err| nonfinite_first(OP, exec, &inputs, err))?;
-        adamw_in_place(OP, exec, param, grad, moment1, moment2, coeffs, 1.0)
-    }
-
-    fn adamw_step_batch(
-        &self,
-        entries: &mut [ojas_core::AdamWBatchEntry<'_>],
-        step: u64,
-        grad_scale: f32,
-    ) -> Result<(), OjasError> {
-        ojas_core::adamw_step_batch_via_scale_grad(self, entries, step, grad_scale)
-    }
-
-    fn muon_ns5_step(
-        &self,
-        param: &mut Tensor,
-        grad: &Tensor,
-        momentum: &mut Tensor,
-        config: MuonNs5Config,
-    ) -> Result<(), OjasError> {
-        const OP: &str = "muon_ns5_step";
-        let MuonDims { rows, cols } = muon_ns5_step_dims(param, grad, momentum)?;
-        check_f32s(OP, self.exec(), &[param, grad, momentum])?;
-        // The config before any charge (shape contract D14).
-        check_muon(config)?;
-        let len = product(OP, &[rows, cols])?;
-        // The operands are read in place; this covers what `muon_ns5`
-        // builds, Newton-Schulz and its GEMMs included (optim.rs
-        // `muon_scratch`).
-        let _guard = headroom(OP, &self.budget, self.muon_headroom(OP, rows, cols)?)?;
-        // Both targets are proven writable before anything is computed, so
-        // a refusal leaves them unchanged; `muon_ns5` borrows all three
-        // and its new values are written once it returns.
-        param.ensure_writable_f32(len)?;
-        momentum.ensure_writable_f32(len)?;
-        let (new_p, new_m) = muon_ns5(
-            self.exec(),
-            f32_values(OP, param)?,
-            f32_values(OP, grad)?,
-            f32_values(OP, momentum)?,
-            rows,
-            cols,
-            config,
-        )?;
-        if let Some(new_p) = new_p {
-            param.write_f32(&new_p)?;
-        }
-        momentum.write_f32(&new_m)?;
-        Ok(())
-    }
-
     fn linear_cross_entropy_mean(
         &self,
         input: &Tensor,
@@ -2381,28 +2259,28 @@ impl BackendModule for CpuBackend {
 
     fn mse_loss_forward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "mse_loss_forward";
-        ojas_core::mse_loss_forward_dims(pred, target)?;
+        ojas_core::shapes::mse_loss_forward_dims(pred, target)?;
         let [p, t] = f32_operands(OP, self.exec(), [pred, target])?;
         crate::math_ops::mse_loss_forward(OP, &self.budget, p, t)
     }
 
     fn mse_loss_backward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "mse_loss_backward";
-        ojas_core::mse_loss_backward_dims(pred, target)?;
+        ojas_core::shapes::mse_loss_backward_dims(pred, target)?;
         let [p, t] = f32_operands(OP, self.exec(), [pred, target])?;
         crate::math_ops::mse_loss_backward(OP, &self.budget, self.exec(), pred.shape(), p, t)
     }
 
     fn l1_loss_forward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "l1_loss_forward";
-        ojas_core::l1_loss_forward_dims(pred, target)?;
+        ojas_core::shapes::l1_loss_forward_dims(pred, target)?;
         let [p, t] = f32_operands(OP, self.exec(), [pred, target])?;
         crate::math_ops::l1_loss_forward(OP, &self.budget, p, t)
     }
 
     fn l1_loss_backward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "l1_loss_backward";
-        ojas_core::l1_loss_backward_dims(pred, target)?;
+        ojas_core::shapes::l1_loss_backward_dims(pred, target)?;
         let [p, t] = f32_operands(OP, self.exec(), [pred, target])?;
         crate::math_ops::l1_loss_backward(OP, &self.budget, self.exec(), pred.shape(), p, t)
     }
@@ -2414,7 +2292,7 @@ impl BackendModule for CpuBackend {
         delta: f32,
     ) -> Result<Tensor, OjasError> {
         const OP: &str = "huber_loss_forward";
-        ojas_core::huber_loss_forward_dims(pred, target, delta)?;
+        ojas_core::shapes::huber_loss_forward_dims(pred, target, delta)?;
         let [p, t] = f32_operands(OP, self.exec(), [pred, target])?;
         crate::math_ops::huber_loss_forward(OP, &self.budget, p, t, delta)
     }
@@ -2426,7 +2304,7 @@ impl BackendModule for CpuBackend {
         delta: f32,
     ) -> Result<Tensor, OjasError> {
         const OP: &str = "huber_loss_backward";
-        ojas_core::huber_loss_backward_dims(pred, target, delta)?;
+        ojas_core::shapes::huber_loss_backward_dims(pred, target, delta)?;
         let [p, t] = f32_operands(OP, self.exec(), [pred, target])?;
         crate::math_ops::huber_loss_backward(
             OP,
@@ -2440,10 +2318,141 @@ impl BackendModule for CpuBackend {
     }
 }
 
+impl BackendOptim for CpuBackend {
+    fn clip_grad_norm(&self, grads: &mut [Tensor], max_norm: f32) -> Result<f32, OjasError> {
+        const OP: &str = "clip_grad_norm";
+        clip_grad_norm_dims(grads)?;
+        // Layouts in argument order, then the norm, read in place. The norm
+        // pass is also the NaN scan (optim.rs `grad_norm`); a layout refusal
+        // of gradient `i` first scans gradients `0..i`, so an earlier NaN
+        // still outranks it, as checking each gradient in turn would.
+        let mut parts = Vec::with_capacity(grads.len());
+        for (i, grad) in grads.iter().enumerate() {
+            match f32_values(OP, grad) {
+                Ok(words) => parts.push(words),
+                Err(err) => {
+                    let refs: Vec<&Tensor> = grads[..i].iter().collect();
+                    check_f32s(OP, self.exec(), &refs)?;
+                    return Err(err);
+                }
+            }
+        }
+        let norm = grad_norm(OP, self.exec(), &parts)?;
+        drop(parts);
+        let scale = clip_scale(max_norm, norm)?;
+        if scale < 1.0 {
+            scale_in_place(self.exec(), grads, scale)?;
+        }
+        Ok(norm)
+    }
+
+    fn accumulate_grad(&self, acc: &mut Tensor, grad: &Tensor) -> Result<(), OjasError> {
+        crate::accum::accumulate_grad("accumulate_grad", &self.budget, self.exec(), acc, grad)
+    }
+
+    fn scale_grad(&self, grad: &mut Tensor, scale: f32) -> Result<(), OjasError> {
+        crate::accum::scale_grad("scale_grad", &self.budget, self.exec(), grad, scale)
+    }
+
+    fn adamw_step(
+        &self,
+        param: &mut Tensor,
+        grad: &Tensor,
+        moment1: &mut Tensor,
+        moment2: &mut Tensor,
+        step: u64,
+        config: AdamWConfig,
+    ) -> Result<(), OjasError> {
+        const OP: &str = "adamw_step";
+        adamw_step_dims(param, grad, moment1, moment2)?;
+        // Layouts in argument order; the update pass is the NaN scan
+        // (optim.rs `adamw_in_place`), and every refusal before it scans
+        // first. The config comes before any charge (shape contract D14).
+        let exec = self.exec();
+        let inputs = [&*param, grad, &*moment1, &*moment2];
+        f32_layouts(OP, exec, &inputs)?;
+        let coeffs =
+            AdamCoeffs::new(config, step).map_err(|err| nonfinite_first(OP, exec, &inputs, err))?;
+        adamw_in_place(OP, exec, param, grad, moment1, moment2, coeffs, 1.0)
+    }
+
+    fn adamw_step_scaled(
+        &self,
+        param: &mut Tensor,
+        grad: &Tensor,
+        moment1: &mut Tensor,
+        moment2: &mut Tensor,
+        step: u64,
+        config: AdamWConfig,
+        grad_scale: f32,
+    ) -> Result<(), OjasError> {
+        const OP: &str = "adamw_step_scaled";
+        adamw_step_dims(param, grad, moment1, moment2)?;
+        let exec = self.exec();
+        let inputs = [&*param, grad, &*moment1, &*moment2];
+        f32_layouts(OP, exec, &inputs)?;
+        if !grad_scale.is_finite() {
+            return Err(OjasError::NonFinite { op: OP });
+        }
+        let coeffs =
+            AdamCoeffs::new(config, step).map_err(|err| nonfinite_first(OP, exec, &inputs, err))?;
+        adamw_in_place(OP, exec, param, grad, moment1, moment2, coeffs, grad_scale)
+    }
+
+    fn adamw_step_batch(
+        &self,
+        entries: &mut [ojas_core::AdamWBatchEntry<'_>],
+        step: u64,
+        grad_scale: f32,
+    ) -> Result<(), OjasError> {
+        ojas_core::backend_contract::adamw_step_batch_via_scale_grad(
+            self, entries, step, grad_scale,
+        )
+    }
+
+    fn muon_ns5_step(
+        &self,
+        param: &mut Tensor,
+        grad: &Tensor,
+        momentum: &mut Tensor,
+        config: MuonNs5Config,
+    ) -> Result<(), OjasError> {
+        const OP: &str = "muon_ns5_step";
+        let MuonDims { rows, cols } = muon_ns5_step_dims(param, grad, momentum)?;
+        check_f32s(OP, self.exec(), &[param, grad, momentum])?;
+        // The config before any charge (shape contract D14).
+        check_muon(config)?;
+        let len = product(OP, &[rows, cols])?;
+        // The operands are read in place; this covers what `muon_ns5`
+        // builds, Newton-Schulz and its GEMMs included (optim.rs
+        // `muon_scratch`).
+        let _guard = headroom(OP, &self.budget, self.muon_headroom(OP, rows, cols)?)?;
+        // Both targets are proven writable before anything is computed, so
+        // a refusal leaves them unchanged; `muon_ns5` borrows all three
+        // and its new values are written once it returns.
+        param.ensure_writable_f32(len)?;
+        momentum.ensure_writable_f32(len)?;
+        let (new_p, new_m) = muon_ns5(
+            self.exec(),
+            f32_values(OP, param)?,
+            f32_values(OP, grad)?,
+            f32_values(OP, momentum)?,
+            rows,
+            cols,
+            config,
+        )?;
+        if let Some(new_p) = new_p {
+            param.write_f32(&new_p)?;
+        }
+        momentum.write_f32(&new_m)?;
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod adamw_batch_tests {
     use super::*;
-    use ojas_core::{AdamWBatchEntry, BackendFloat, BackendModule};
+    use ojas_core::{AdamWBatchEntry, BackendOptim};
 
     fn bits(t: &Tensor) -> Vec<u32> {
         t.to_f32_vec()
@@ -2467,6 +2476,7 @@ mod adamw_batch_tests {
                 beta2: 0.99,
                 eps: 1e-6,
                 weight_decay: 0.05,
+                grad_scale: 1.0,
             },
         ];
         for grad_scale in [1.0f32, 0.375f32] {

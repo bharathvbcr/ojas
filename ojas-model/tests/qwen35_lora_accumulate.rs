@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ojas_core::{
-    forward_backend_methods, BackendCore, BackendFloat, BackendInt, BackendModule, OjasError,
-    Tensor,
+    forward_backend_methods, BackendCore, BackendFloat, BackendInt, BackendModule, BackendOptim,
+    OjasError, Tensor,
 };
 use ojas_cpu::CpuBackend;
 use ojas_model::ActivationCheckpoint;
@@ -74,6 +74,13 @@ impl BackendModule for Probe {
     ojas_core::with_backend_methods!(
         forward_backend_methods,
         { self, self.inner, none, all_but_the_counted, module }
+    );
+}
+
+impl BackendOptim for Probe {
+    ojas_core::with_backend_methods!(
+        forward_backend_methods,
+        { self, self.inner, none, all_but_the_counted, optim }
     );
 }
 

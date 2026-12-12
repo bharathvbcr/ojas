@@ -50,8 +50,8 @@ use ojas_data::{Augment, ImageBatchSampler, ImageSamplerConfig, ImageSet, Normal
 use ojas_io::{encode_f32_as, write_safetensors, IoError, SafeTensors, StDtype, TensorOut};
 use ojas_train::lappi::run_control::ConsumedPrefix;
 use ojas_train::lappi::step::{
-    check_per_entry, AdamWHyper, BankMode, CheckpointContext, HiddenGrad, ParamSpec, SequenceJob,
-    StepError, StepProvider,
+    check_per_entry, BankMode, CheckpointContext, HiddenGrad, ParamSpec, SequenceJob, StepError,
+    StepProvider,
 };
 use ojas_train::lappi::trainer::{
     BatchCounts, ConsumedBatch, HostParams, MicroBatchPlan, MicroLoss, Objective, SequenceWork,
@@ -459,7 +459,7 @@ impl<B: Backend> StepProvider for ImageMlpProvider<B> {
     /// exposes no bank handle, so no reader can hold one across the step.
     fn adamw_step(
         &mut self,
-        hyper: &AdamWHyper,
+        hyper: &AdamWConfig,
         step: u64,
         lr_scale: &[f64],
         weight_decay: &[f64],
@@ -500,6 +500,7 @@ impl<B: Backend> StepProvider for ImageMlpProvider<B> {
                     beta2: hyper.beta2,
                     eps: hyper.eps,
                     weight_decay: weight_decay[i],
+                    grad_scale: 1.0,
                 },
             })
             .collect();

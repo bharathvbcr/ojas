@@ -8,9 +8,10 @@
 mod common;
 
 use common::*;
+use ojas_core::backend_contract::METAL_GDN_KEY_DIM;
 use ojas_core::{
     Autocast, AutocastMode, Backend, BackendCore, BackendModule, GdnForward, GdnGrad, GdnInputs,
-    OjasError, Tensor, METAL_GDN_KEY_DIM,
+    OjasError, Tensor,
 };
 
 /// `max |metal - cpu| / max |cpu|` per tensor. tessl holds its kernels to

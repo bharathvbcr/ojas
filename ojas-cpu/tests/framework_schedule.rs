@@ -76,7 +76,7 @@ fn wsd_matches_nanolab_bit_for_bit() {
             "warmup {warmup} total {total} frac {frac} step {step}: got {got}, nanolab {}",
             f64::from_bits(bits)
         );
-        let via_enum = LrSchedule::Wsd(s).multiplier(step).unwrap();
+        let via_enum = LrSchedule::from(s).multiplier(step).unwrap();
         assert_eq!(via_enum.to_bits(), bits);
     }
 }
@@ -161,21 +161,18 @@ fn lr_schedule_dispatches_to_the_wrapped_schedule() {
     let wsd = WsdSchedule::new(10, 100, 0.2).unwrap();
     for step in [0u64, 9, 10, 50, 80, 99, 100] {
         assert_eq!(
-            LrSchedule::Cosine(cosine)
-                .multiplier(step)
-                .unwrap()
-                .to_bits(),
+            LrSchedule::from(cosine).multiplier(step).unwrap().to_bits(),
             cosine.multiplier(step).unwrap().to_bits()
         );
         assert_eq!(
-            LrSchedule::Wsd(wsd).multiplier(step).unwrap().to_bits(),
+            LrSchedule::from(wsd).multiplier(step).unwrap().to_bits(),
             wsd.multiplier(step).unwrap().to_bits()
         );
     }
     // The cosine schedule clamps past `total`; WSD refuses.
-    assert!(LrSchedule::Cosine(cosine).multiplier(150).is_ok());
-    assert_range(LrSchedule::Wsd(wsd).multiplier(150));
-    assert_eq!(LrSchedule::Wsd(wsd).warmup_steps(), 10);
-    assert_eq!(LrSchedule::Wsd(wsd).total_steps(), 100);
-    assert_eq!(LrSchedule::Cosine(cosine).total_steps(), 100);
+    assert!(LrSchedule::from(cosine).multiplier(150).is_ok());
+    assert_range(LrSchedule::from(wsd).multiplier(150));
+    assert_eq!(LrSchedule::from(wsd).warmup_steps(), 10);
+    assert_eq!(LrSchedule::from(wsd).total_steps(), 100);
+    assert_eq!(LrSchedule::from(cosine).total_steps(), 100);
 }

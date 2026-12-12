@@ -7,7 +7,8 @@
 //! repository, ojas-train `adamw_update`). Every comparison is on bits, so a change to
 //! the shared formation that moved a scalar by one ulp fails here.
 
-use ojas_core::{check_adamw, pow_u64, AdamWConfig, AdamWScalars, OjasError};
+use ojas_core::backend_contract::{check_adamw, pow_u64};
+use ojas_core::{AdamWConfig, AdamWScalars, OjasError};
 
 fn configs() -> Vec<AdamWConfig> {
     let base = AdamWConfig::nanolab(1e-3, 0.1);

@@ -36,9 +36,9 @@ pub trait DeviceBuffer: Any + Send + Sync + fmt::Debug {
     /// - Metal reports it at the next
     ///   [`BackendCore::sync`](crate::BackendCore::sync),
     ///   [`BackendCore::download`](crate::BackendCore::download),
-    ///   [`BackendFloat::clip_grad_norm`](crate::BackendFloat::clip_grad_norm)
+    ///   [`BackendOptim::clip_grad_norm`](crate::BackendOptim::clip_grad_norm)
     ///   or `MetalBackend::with_runtime`.
-    ///   [`BackendModule::adamw_step`](crate::BackendModule::adamw_step)
+    ///   [`BackendOptim::adamw_step`](crate::BackendOptim::adamw_step)
     ///   neither reports nor clears it.
     /// - wgpu defers the fault the read observed to one pair shared by every
     ///   thread of the context, which the next `sync`, `download`,

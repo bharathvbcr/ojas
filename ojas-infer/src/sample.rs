@@ -12,7 +12,7 @@
 //!   `logits < v[:, [-1]]` keeps every logit tied with the k-th.
 //! - nanolab has no top-p.
 //!
-//! One greedy rule: the rank is [`ojas_core::rank_logits`], in which `+0.0`
+//! One greedy rule: the rank is [`ojas_core::backend_contract::rank_logits`], in which `+0.0`
 //! and `-0.0` are one value, so temperature 0 (and `top_k == 1`) takes the
 //! lowest index of the largest logit, as [`crate::argmax_token`],
 //! `ojas_core::BackendInt::argmax_rows` and `torch.argmax` do; `ojas_core::BackendInt::topk_rows` ranks
@@ -24,7 +24,8 @@
 //! [`OjasError::NonFinite`], and so is a row with no finite entry.
 //! [`crate::argmax_token`] stays strict and refuses `-inf` too.
 
-use ojas_core::{exp_exact, rank_logits, OjasError};
+use ojas_core::backend_contract::rank_logits;
+use ojas_core::{exp_exact, OjasError};
 
 /// The sampler's generator: ojas's one SplitMix64 (`ojas_kernels`), the same
 /// stream as `ojas_data::CounterRng`. `next_f64` is uniform in `[0, 1)`

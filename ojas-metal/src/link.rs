@@ -16,10 +16,8 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc};
 
-use ojas_core::{
-    cached_attention_partial_elems, window_start, BackendId, CeChunk, CeGrads, OjasError,
-    MAX_PERMUTE_RANK,
-};
+use ojas_core::backend_contract::{cached_attention_partial_elems, window_start};
+use ojas_core::{BackendId, CeChunk, CeGrads, OjasError, MAX_PERMUTE_RANK};
 
 pub(crate) type Res<T> = Result<T, OjasError>;
 
@@ -425,7 +423,7 @@ pub(crate) fn cached_attn_splits(rows: usize, kv_len: usize) -> usize {
 
 /// The first cached position `ojas_cached_attn` reads for `tq` new queries
 /// over `kv_len` positions: query 0's window start, or 0 with no window.
-/// Its splits cover `origin..kv_len`. The rule is `ojas_core::window_start`;
+/// Its splits cover `origin..kv_len`. The rule is `ojas_core::backend_contract::window_start`;
 /// this only maps the device's raw counts (`window` 0 meaning none) to it.
 pub(crate) fn cached_attn_origin(tq: u32, kv_len: u32, window: u32) -> u32 {
     let first = kv_len.saturating_sub(tq) as usize;
