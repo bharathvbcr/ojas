@@ -14,8 +14,8 @@ default = ["metal"]
 metal = ["dep:tessl"]
 
 [dependencies]
-ojas-core = { path = "../ojas-core" }
-ojas-device = { path = "../ojas-device" }
+ojas-core = { version = "0.1.0", path = "../ojas-core" }
+ojas-device = { version = "0.1.0", path = "../ojas-device" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 tessl = { version = "0.2.0", path = "../extensions/tessl", optional = true }

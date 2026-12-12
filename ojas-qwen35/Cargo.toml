@@ -8,8 +8,8 @@ publish.workspace = true
 description = "Host-neutral Qwen3.5 training route: config, tensor names, optimizer groups and state format. No step; Metal training is ojas-model's TapeStepProvider."
 
 [dependencies]
-ojas-core = { path = "../ojas-core" }
-ojas-io = { path = "../ojas-io" }
+ojas-core = { version = "0.1.0", path = "../ojas-core" }
+ojas-io = { version = "0.1.0", path = "../ojas-io" }
 
 # Path dependencies only. tessl resolves to the in-repo workspace crate
 # (`extensions/tessl`), the same package ojas-metal and ojas-cluster depend on;
@@ -20,7 +20,7 @@ ojas-io = { path = "../ojas-io" }
 [target.'cfg(target_os = "macos")'.dependencies]
 tessl = { version = "0.2.0", path = "../extensions/tessl" }
 # The hybrid tower over ojas's Tape (`Qwen35TextConfig::tape_spec`).
-ojas-model = { path = "../ojas-model" }
+ojas-model = { version = "0.1.0", path = "../ojas-model" }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 ojas-test-support = { path = "../ojas-test-support" }
