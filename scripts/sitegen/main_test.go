@@ -918,3 +918,15 @@ func TestHandbookPagesAreCollected(t *testing.T) {
 		t.Fatalf("handbook slugs = %q, want %q", strings.Join(handbookSlugs, ","), want)
 	}
 }
+
+func TestUnmarkedCapsFlagsHardcodedBackendCounts(t *testing.T) {
+	in := "Metal <!--cap:backend.metal.implemented-->118<!--/cap--> of the <!--cap:backend.total-->123<!--/cap--> Backend methods.\nStale: 101 of the 107 Backend methods.\nCPU overrides 97 of 107\n"
+	got := unmarkedCaps(in)
+	want := []string{`line 2: "101 of the 107 Backend methods"`, `line 3: "CPU overrides 97 of 107"`}
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+	if hits := unmarkedCaps("Metal <!--cap:backend.metal.implemented-->118<!--/cap--> of <!--cap:backend.total-->123<!--/cap--> Backend methods"); len(hits) != 0 {
+		t.Fatalf("marked counts flagged: %q", hits)
+	}
+}

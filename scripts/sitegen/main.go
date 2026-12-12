@@ -168,6 +168,9 @@ func run(check bool) error {
 		if n == 0 {
 			return fmt.Errorf("%s has no capability markers; wrap capability values in <!--cap:KEY-->...<!--/cap-->", p)
 		}
+		if hits := unmarkedCaps(gen); len(hits) > 0 {
+			return fmt.Errorf("%s: backend method count outside a <!--cap:KEY--> span (%s); derive it from docs/data/capabilities.json through a span, or drop it", p, strings.Join(hits, "; "))
+		}
 		sources[p] = gen
 		files[p] = []byte(gen)
 	}
@@ -1900,6 +1903,25 @@ func validateCapSpans(text string) error {
 		return fmt.Errorf("capability span %q is never closed", open)
 	}
 	return nil
+}
+
+// unmarkedCapRe matches prose that hardcodes a Backend method total or a
+// per-backend override ratio outside a <!--cap:KEY--> span, which is how such
+// a number drifts from the source.
+var unmarkedCapRe = regexp.MustCompile(`\b\d+\s+(?:of\s+(?:the\s+)?)?(?:\d+\s+)?(?:` + "`?" + `Backend` + "`?" + `|trait)\s+methods?\b|\b\d+\s+of\s+(?:the\s+)?\d+\s+methods?\b|\b(?:CPU|Metal|wgpu)\s+overrides?\s+\d+(?:\s+of\s+(?:the\s+)?\d+)?\b`)
+
+// unmarkedCaps lists, as "line N: text", every hardcoded Backend method count
+// in text that sits outside a <!--cap:KEY--> span.
+func unmarkedCaps(text string) []string {
+	bare := capRe.ReplaceAllStringFunc(text, func(m string) string {
+		return strings.Repeat("\n", strings.Count(m, "\n"))
+	})
+	var hits []string
+	for _, loc := range unmarkedCapRe.FindAllStringIndex(bare, -1) {
+		line := strings.Count(bare[:loc[0]], "\n") + 1
+		hits = append(hits, fmt.Sprintf("line %d: %q", line, bare[loc[0]:loc[1]]))
+	}
+	return hits
 }
 
 func applyCapsWith(text string, c *capabilitiesData, esc func(string) string) (string, int, error) {
