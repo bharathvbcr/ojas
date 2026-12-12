@@ -73,13 +73,17 @@ fn metal_seeded_backward_stays_on_the_device_and_agrees_with_the_cpu() {
             "seeded backward read a tensor back"
         );
         for (i, (var, cvar)) in g.params.iter().zip(cg.params).enumerate() {
-            let mut grad = tape.take_grad(*var).expect("leaf gradient");
+            let mut grad = tape
+                .take_grad(*var)
+                .unwrap()
+                .present()
+                .expect("leaf gradient");
             assert_eq!(grad.device(), Some(BackendId::Metal));
             if let Err(e) = grad.device_buffer_mut() {
                 panic!("the taken Metal gradient is not uniquely owned: {e}");
             }
             let got = bits(&tape.backend().download(&grad).unwrap());
-            let want = bits(cpu_tape.grad(cvar).unwrap());
+            let want = bits(cpu_tape.grad(cvar).unwrap().present().unwrap());
             let peak = want
                 .iter()
                 .map(|b| f32::from_bits(*b).abs())

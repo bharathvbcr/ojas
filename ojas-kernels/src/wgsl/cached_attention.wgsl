@@ -33,17 +33,27 @@
 const LANES: u32 = 64u;
 const MAX_SPLIT: u32 = 1024u;
 const MAX_D: u32 = 256u;
-const NEG: f32 = -3.0e38;
 
 var<workgroup> q_s: array<f32, MAX_D>;
 var<workgroup> p_s: array<f32, MAX_SPLIT>;
 var<workgroup> red: array<f32, LANES>;
+var<workgroup> red_has: array<u32, LANES>;
 
-fn wg_max(lane: u32, x: f32) -> f32 {
+fn wg_max(lane: u32, x: f32, has: bool) -> f32 {
     red[lane] = x;
+    red_has[lane] = select(0u, 1u, has);
     workgroupBarrier();
     for (var w = LANES / 2u; w > 0u; w = w / 2u) {
-        if (lane < w) { red[lane] = max(red[lane], red[lane + w]); }
+        if (lane < w) {
+            if (red_has[lane + w] != 0u) {
+                if (red_has[lane] != 0u) {
+                    red[lane] = max(red[lane], red[lane + w]);
+                } else {
+                    red[lane] = red[lane + w];
+                    red_has[lane] = 1u;
+                }
+            }
+        }
         workgroupBarrier();
     }
     let r = red[0];
@@ -101,7 +111,7 @@ fn cattn_split(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_i
     if (start >= end) {
         // Outside this row's keys: an empty split.
         if (lane == 0u) {
-            part[base] = NEG;
+            part[base] = 0.0;
             part[base + 1u] = 0.0;
         }
         for (var d = lane; d < dim; d = d + LANES) {
@@ -117,7 +127,8 @@ fn cattn_split(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_i
     let kvh = h / (heads / kv_heads);
     let row = kv_heads * dim;
     let kvbase = (b * cap) * row + kvh * dim;
-    var peak = NEG;
+    var peak = 0.0;
+    var has_peak = false;
     for (var j = start + lane; j < end; j = j + LANES) {
         let kb = kvbase + (j % cap) * row;
         var dot = 0.0;
@@ -127,9 +138,14 @@ fn cattn_split(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_i
         let sc = dot * scale;
         report(sc);
         p_s[j - start] = sc;
-        peak = max(peak, sc);
+        if (has_peak) {
+            peak = max(peak, sc);
+        } else {
+            peak = sc;
+            has_peak = true;
+        }
     }
-    let m = wg_max(lane, peak);
+    let m = wg_max(lane, peak, has_peak);
     var acc_l = 0.0;
     for (var j = start + lane; j < end; j = j + LANES) {
         let p = exp(p_s[j - start] - m);
@@ -163,16 +179,27 @@ fn cattn_merge(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_i
     let h = rh % heads;
     let b = wg.y;
     let rowpart = ((b * tq + i) * heads + h) * splits;
-    var m = NEG;
+    var m = 0.0;
+    var has_m = false;
     for (var s = 0u; s < splits; s = s + 1u) {
-        m = max(m, part_in[(rowpart + s) * (dim + 2u)]);
+        let at = (rowpart + s) * (dim + 2u);
+        if (part_in[at + 1u] == 0.0) { continue; }
+        let sm = part_in[at];
+        if (has_m) {
+            m = max(m, sm);
+        } else {
+            m = sm;
+            has_m = true;
+        }
     }
     var l = 0.0;
     var acc = 0.0;
     for (var s = 0u; s < splits; s = s + 1u) {
         let at = (rowpart + s) * (dim + 2u);
+        let sl = part_in[at + 1u];
+        if (sl == 0.0) { continue; }
         let w = exp(part_in[at] - m);
-        l = l + w * part_in[at + 1u];
+        l = l + w * sl;
         acc = acc + w * part_in[at + 2u + d];
     }
     let o = acc / l;

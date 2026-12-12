@@ -33,6 +33,7 @@ fn main(
 const COMMON: &str = include_str!("wgsl/common.wgsl");
 const TREE: &str = include_str!("wgsl/tree.wgsl");
 const GEMM: &str = include_str!("wgsl/gemm.wgsl");
+const GEMM_COOP: &str = include_str!("wgsl/gemm_coop.wgsl");
 const POINTWISE: &str = include_str!("wgsl/pointwise.wgsl");
 const REDUCE: &str = include_str!("wgsl/reduce.wgsl");
 const NORM: &str = include_str!("wgsl/norm.wgsl");
@@ -45,6 +46,8 @@ const FAULT: &str = include_str!("wgsl/fault.wgsl");
 const CLIP: &str = include_str!("wgsl/clip.wgsl");
 const HYBRID: &str = include_str!("wgsl/hybrid.wgsl");
 const GDN: &str = include_str!("wgsl/gdn.wgsl");
+const GENERAL_ATTENTION: &str = include_str!("wgsl/general_attention.wgsl");
+const SPATIAL: &str = include_str!("wgsl/spatial.wgsl");
 
 /// Most gradients one multi-tensor norm or scale dispatch binds.
 pub const CLIP_MAX_SLOTS: u32 = 16;
@@ -84,6 +87,11 @@ pub const CLIP_SCALE_BASE: u32 = CLIP_NORM_BASE + CLIP_MAX_SLOTS;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum WgslModule {
     Gemm,
+    /// Cooperative-matrix f32 GEMM (`wgpu_cooperative_matrix`, 8x8x8 f32).
+    GemmCoop,
+    /// Tiled GEMM reading packed `u32` storage buffers with per-operand BF16
+    /// inline unpacking (`pw(11u)` bits 0..1) and non-finite fault raising.
+    GemmBf16,
     Pointwise,
     Reduce,
     Norm,
@@ -95,6 +103,10 @@ pub enum WgslModule {
     Fault,
     /// Tiled flash attention for one padded head width and block plan.
     Attention(AttentionTiles),
+    /// Tiled flash attention reading packed `u32` storage buffers with
+    /// per-operand BF16 inline unpacking (`pw(6u)` bits 0..3) and non-finite
+    /// fault raising.
+    AttentionBf16(AttentionTiles),
     /// Split-key causal attention of new queries against a time-major KV
     /// cache (decode, and prefill onto a non-empty cache).
     CachedAttention,
@@ -107,6 +119,11 @@ pub enum WgslModule {
     /// The gated delta rule's forward and backward stages, each entry within
     /// seven data bindings.
     Gdn,
+    /// General scaled dot-product attention (bidirectional/causal, Tq != Tk,
+    /// window/radius, broadcast bias, per-batch key_lens, GQA, D <= 256).
+    GeneralAttention,
+    /// Spatial (2D vision + interleaved RoPE) kernels, gather-only backwards.
+    Spatial,
 }
 
 /// The multi-tensor clip template with `k` gradient bindings of each kind.
@@ -139,10 +156,48 @@ fn clip_source(k: u32) -> Result<String, OjasError> {
         .replace("{{STORE}}", &store))
 }
 
+/// The GEMM template for pure F32 (`bf16 == false`) or mixed/BF16
+/// (`bf16 == true`, where `pw(11u)` bit 0 marks A as BF16 and bit 1 marks B).
+fn gemm_source(bf16: bool) -> String {
+    let (ty, helpers, sfx) = if bf16 {
+        (
+            "u32",
+            "fn ld_a(i: u32) -> f32 {\n\
+                 if ((pw(11u) & 1u) != 0u) {\n\
+                     let w = ((ga[i >> 1u] >> ((i & 1u) * 16u)) & 0xffffu) << 16u;\n\
+                     if ((w & 0x7f800000u) == 0x7f800000u) { raise(); }\n\
+                     return bitcast<f32>(w);\n\
+                 }\n\
+                 return bitcast<f32>(ga[i]);\n\
+             }\n\
+             fn ld_b(i: u32) -> f32 {\n\
+                 if ((pw(11u) & 2u) != 0u) {\n\
+                     let w = ((gb[i >> 1u] >> ((i & 1u) * 16u)) & 0xffffu) << 16u;\n\
+                     if ((w & 0x7f800000u) == 0x7f800000u) { raise(); }\n\
+                     return bitcast<f32>(w);\n\
+                 }\n\
+                 return bitcast<f32>(gb[i]);\n\
+             }",
+            "_bf16",
+        )
+    } else {
+        (
+            "f32",
+            "fn ld_a(i: u32) -> f32 { return ga[i]; }\n\
+             fn ld_b(i: u32) -> f32 { return gb[i]; }",
+            "",
+        )
+    };
+    GEMM.replace("{{A_TY}}", ty)
+        .replace("{{B_TY}}", ty)
+        .replace("{{LD_HELPERS}}", helpers)
+        .replace("{{SFX}}", sfx)
+}
+
 /// The tiled attention template for `tiles`. A plan the template cannot
 /// realise (padded width not 16/32/64/128/256, a block not a multiple of
 /// [`ATTENTION_PARTS`]) is refused, never adjusted.
-fn attention_source(tiles: AttentionTiles) -> Result<String, OjasError> {
+fn attention_source(tiles: AttentionTiles, bf16: bool) -> Result<String, OjasError> {
     let AttentionTiles {
         padded_dim: dp,
         fwd_rows: fq,
@@ -164,7 +219,7 @@ fn attention_source(tiles: AttentionTiles) -> Result<String, OjasError> {
     let cv = dp4 / parts;
     let fkpt = fk / parts;
     let bkpt = bb / parts;
-    let words: [(&str, u32); 21] = [
+    let words: [(&str, u32); 20] = [
         ("{{DP4}}", dp4),
         ("{{SP}}", sp),
         ("{{CV}}", cv),
@@ -176,7 +231,6 @@ fn attention_source(tiles: AttentionTiles) -> Result<String, OjasError> {
         ("{{BBP}}", bb + 1),
         ("{{BKPT}}", bkpt),
         ("{{BWG}}", bb * parts),
-        ("{{FQ_SP}}", fq * sp),
         ("{{FK_SP}}", fk * sp),
         ("{{FQ_FKP}}", fq * (fk + 1)),
         ("{{FQ_PARTS}}", fq * parts),
@@ -196,10 +250,7 @@ fn attention_source(tiles: AttentionTiles) -> Result<String, OjasError> {
     let mut dq_acc_madd = String::new();
     let mut dq_acc_store = String::new();
     let mut dkv_acc_init = String::new();
-    let mut dkv_q_load = String::new();
-    let mut dkv_q_reload = String::new();
-    let mut dv_acc_madd = String::new();
-    let mut dk_acc_madd = String::new();
+    let mut dkv_acc_madd = String::new();
     let mut dkv_acc_store = String::new();
     for c in 0..cv {
         fwd_acc_fields.push_str(&format!("    acc{c}: vec4<f32>,\n"));
@@ -213,7 +264,7 @@ fn attention_source(tiles: AttentionTiles) -> Result<String, OjasError> {
         ));
         dq_acc_init.push_str(&format!("    var acc{c} = vec4<f32>(0.0);\n"));
         dq_acc_madd.push_str(&format!(
-            "                acc{c} = acc{c} + ds * b_c[kv_col + {c}u];\n"
+            "                acc{c} = acc{c} + ds * b_a[kv_col + {c}u];\n"
         ));
         dq_acc_store.push_str(&format!(
             "        st4_0(base, qi, (part * CV + {c}u) * 4u, acc{c});\n"
@@ -221,17 +272,9 @@ fn attention_source(tiles: AttentionTiles) -> Result<String, OjasError> {
         dkv_acc_init.push_str(&format!(
             "    var dk{c} = vec4<f32>(0.0);\n    var dv{c} = vec4<f32>(0.0);\n"
         ));
-        dkv_q_load.push_str(&format!(
-            "            let e_q{c} = lane + {c}u * BWG;\n            let q_reg{c} = ld4_q(base, qb + e_q{c} / DP4, (e_q{c} % DP4) * 4u);\n            b_a[(e_q{c} / DP4) * SP + e_q{c} % DP4] = q_reg{c};\n"
-        ));
-        dkv_q_reload.push_str(&format!(
-            "            b_a[(e_q{c} / DP4) * SP + e_q{c} % DP4] = q_reg{c};\n"
-        ));
-        dv_acc_madd.push_str(&format!(
-            "                    dv{c} = dv{c} + pv * b_a[q_col + {c}u];\n"
-        ));
-        dk_acc_madd.push_str(&format!(
-            "                    dk{c} = dk{c} + ds * b_a[q_col + {c}u];\n"
+        dkv_acc_madd.push_str(&format!(
+            "                    dv{c} = dv{c} + pv * b_b[q_col + {c}u];\n\
+             \x20                   dk{c} = dk{c} + ds * b_a[q_col + {c}u];\n"
         ));
         dkv_acc_store.push_str(&format!(
             "        st4_0(kvb, kj, (part * CV + {c}u) * 4u, dk{c});\n        st4_1(kvb, kj, (part * CV + {c}u) * 4u, dv{c});\n"
@@ -242,7 +285,7 @@ fn attention_source(tiles: AttentionTiles) -> Result<String, OjasError> {
     for c in 0..fkpt {
         fwd_dots.push_str(&format!("        var fdot{c} = vec4<f32>(0.0);\n"));
     }
-    fwd_dots.push_str("        if (live_row && qi >= kb && row_first < kb + FK) {\n            for (var d4 = 0u; d4 < DP4; d4 = d4 + 1u) {\n                let qv = f_q[q_row + d4];\n");
+    fwd_dots.push_str("        if (live_row && qi >= kb && row_first < kb + FK) {\n            for (var d4 = 0u; d4 < DP4; d4 = d4 + 1u) {\n                let qv = ld4_q(base, qi, d4 * 4u);\n");
     for c in 0..fkpt {
         fwd_dots.push_str(&format!(
             "                fdot{c} = fdot{c} + qv * f_kv[(part * FKPT + {c}u) * SP + d4];\n"
@@ -251,79 +294,131 @@ fn attention_source(tiles: AttentionTiles) -> Result<String, OjasError> {
     fwd_dots.push_str("            }\n        }\n");
     for c in 0..fkpt {
         fwd_dots.push_str(&format!(
-            "        {{\n            let jj = part * FKPT + {c}u;\n            var sv = NEG;\n            if (live_row && live_key(qi, kb + jj)) {{\n                sv = hsum(fdot{c}) * scale;\n                if (nonfinite(sv)) {{\n                    raise();\n                    sv = NEG;\n                }}\n            }}\n            f_p[r * FKP + jj] = sv;\n            bmax = max(bmax, sv);\n        }}\n"
+            "        {{\n            let jj = part * FKPT + {c}u;\n            var sv = 0.0;\n            if (live_row && live_key(qi, kb + jj)) {{\n                let sc = hsum(fdot{c}) * scale;\n                if (nonfinite(sc)) {{\n                    raise();\n                }} else {{\n                    sv = sc;\n                    live_mask = live_mask | (1u << {c}u);\n                    if (has_bmax) {{\n                        bmax = max(bmax, sc);\n                    }} else {{\n                        bmax = sc;\n                        has_bmax = true;\n                    }}\n                }}\n            }}\n            f_p[r * FKP + jj] = sv;\n        }}\n"
         ));
     }
 
-    let mut dq_dp_dots = String::new();
+    // dQ dots: dP = dO · V^T (V in b_b) then S = Q · K^T (K in b_a), writing dS to b_s
+    // with no barrier between the two loops.
+    let mut dq_dots = String::new();
     for c in 0..bkpt {
-        dq_dp_dots.push_str(&format!("        var dpdot{c} = vec4<f32>(0.0);\n"));
+        dq_dots.push_str(&format!("        var dpdot{c} = vec4<f32>(0.0);\n"));
     }
-    dq_dp_dots.push_str("        if (live_row && qi >= kb && row_first < kb + BB) {\n            for (var d4 = 0u; d4 < DP4; d4 = d4 + 1u) {\n                let dov = b_b[q_row + d4];\n");
+    dq_dots.push_str("        if (live_row && qi >= kb && row_first < kb + BB) {\n            for (var d4 = 0u; d4 < DP4; d4 = d4 + 1u) {\n                let dov = ld4_do(base, qi, d4 * 4u);\n");
     for c in 0..bkpt {
-        dq_dp_dots.push_str(&format!(
-            "                dpdot{c} = dpdot{c} + dov * b_c[(part * BKPT + {c}u) * SP + d4];\n"
+        dq_dots.push_str(&format!(
+            "                dpdot{c} = dpdot{c} + dov * b_b[(part * BKPT + {c}u) * SP + d4];\n"
         ));
     }
-    dq_dp_dots.push_str("            }\n        }\n");
+    dq_dots.push_str("            }\n        }\n");
     for c in 0..bkpt {
-        dq_dp_dots.push_str(&format!(
-            "        b_s[r * BBP + part * BKPT + {c}u] = hsum(dpdot{c});\n"
+        dq_dots.push_str(&format!(
+            "        let dpv{c} = hsum(dpdot{c});\n        var sdot{c} = vec4<f32>(0.0);\n"
         ));
     }
-
-    let mut dq_s_dots = String::new();
+    dq_dots.push_str("        if (live_row && qi >= kb && row_first < kb + BB) {\n            for (var d4 = 0u; d4 < DP4; d4 = d4 + 1u) {\n                let qv = ld4_q(base, qi, d4 * 4u);\n");
     for c in 0..bkpt {
-        dq_s_dots.push_str(&format!("        var sdot{c} = vec4<f32>(0.0);\n"));
-    }
-    dq_s_dots.push_str("        if (live_row && qi >= kb && row_first < kb + BB) {\n            for (var d4 = 0u; d4 < DP4; d4 = d4 + 1u) {\n                let qv = b_a[q_row + d4];\n");
-    for c in 0..bkpt {
-        dq_s_dots.push_str(&format!(
-            "                sdot{c} = sdot{c} + qv * b_c[(part * BKPT + {c}u) * SP + d4];\n"
+        dq_dots.push_str(&format!(
+            "                sdot{c} = sdot{c} + qv * b_a[(part * BKPT + {c}u) * SP + d4];\n"
         ));
     }
-    dq_s_dots.push_str("            }\n        }\n");
+    dq_dots.push_str("            }\n        }\n");
     for c in 0..bkpt {
-        dq_s_dots.push_str(&format!(
-            "        {{\n            let jj = part * BKPT + {c}u;\n            let dpv = b_s[r * BBP + jj];\n            var ds = 0.0;\n            if (live_row && live_key(qi, kb + jj)) {{\n                let s = hsum(sdot{c}) * scale;\n                report(s);\n                let p = exp(s - lse);\n                ds = scale * (p * (dpv - delta));\n            }}\n            b_s[r * BBP + jj] = ds;\n        }}\n"
+        dq_dots.push_str(&format!(
+            "        {{\n            let jj = part * BKPT + {c}u;\n            var ds = 0.0;\n            if (live_row && live_key(qi, kb + jj)) {{\n                let s = hsum(sdot{c}) * scale;\n                report(s);\n                let p = exp(s - lse);\n                ds = scale * (p * (dpv{c} - delta));\n            }}\n            b_s[r * BBP + jj] = ds;\n        }}\n"
         ));
     }
 
-    let mut dkv_s_dots = String::new();
+    // dK/dV dots: S = Q · K^T (Q in b_a) -> P in b_p, then dP = dO · V^T (dO in b_b) -> dS in b_s,
+    // with no barrier between the two loops.
+    let mut dkv_dots = String::new();
     for c in 0..bkpt {
-        dkv_s_dots.push_str(&format!("            var ksdot{c} = vec4<f32>(0.0);\n"));
+        dkv_dots.push_str(&format!("            var ksdot{c} = vec4<f32>(0.0);\n"));
     }
-    dkv_s_dots.push_str("            if (live_key_row) {\n                for (var d4 = 0u; d4 < DP4; d4 = d4 + 1u) {\n                    let kv = b_b[kv_row + d4];\n");
+    dkv_dots.push_str("            if (live_key_row) {\n                for (var d4 = 0u; d4 < DP4; d4 = d4 + 1u) {\n                    let kv = ld4_k(kvb, kj, d4 * 4u);\n");
     for c in 0..bkpt {
-        dkv_s_dots.push_str(&format!(
+        dkv_dots.push_str(&format!(
             "                    ksdot{c} = ksdot{c} + b_a[(part * BKPT + {c}u) * SP + d4] * kv;\n"
         ));
     }
-    dkv_s_dots.push_str("                }\n            }\n");
+    dkv_dots.push_str("                }\n            }\n");
     for c in 0..bkpt {
-        dkv_s_dots.push_str(&format!(
+        dkv_dots.push_str(&format!(
             "            {{\n                let ii = part * BKPT + {c}u;\n                let i = qb + ii;\n                var pv = 0.0;\n                if (live_key_row && i < time && live_key(i, kj)) {{\n                    let s = hsum(ksdot{c}) * scale;\n                    report(s);\n                    pv = exp(s - b_st[ii]);\n                }}\n                b_p[r * BBP + ii] = pv;\n            }}\n"
         ));
     }
-
-    let mut dkv_dp_dots = String::new();
     for c in 0..bkpt {
-        dkv_dp_dots.push_str(&format!("            var kdpdot{c} = vec4<f32>(0.0);\n"));
+        dkv_dots.push_str(&format!("            var kdpdot{c} = vec4<f32>(0.0);\n"));
     }
-    dkv_dp_dots.push_str("            if (live_key_row) {\n                for (var d4 = 0u; d4 < DP4; d4 = d4 + 1u) {\n                    let vv = b_c[kv_row + d4];\n");
+    dkv_dots.push_str("            if (live_key_row) {\n                for (var d4 = 0u; d4 < DP4; d4 = d4 + 1u) {\n                    let vv = ld4_v(kvb, kj, d4 * 4u);\n");
     for c in 0..bkpt {
-        dkv_dp_dots.push_str(&format!(
-            "                    kdpdot{c} = kdpdot{c} + b_a[(part * BKPT + {c}u) * SP + d4] * vv;\n"
+        dkv_dots.push_str(&format!(
+            "                    kdpdot{c} = kdpdot{c} + b_b[(part * BKPT + {c}u) * SP + d4] * vv;\n"
         ));
     }
-    dkv_dp_dots.push_str("                }\n            }\n");
+    dkv_dots.push_str("                }\n            }\n");
     for c in 0..bkpt {
-        dkv_dp_dots.push_str(&format!(
+        dkv_dots.push_str(&format!(
             "            {{\n                let ii = part * BKPT + {c}u;\n                let i = qb + ii;\n                let pv = b_p[r * BBP + ii];\n                var ds = 0.0;\n                if (live_key_row && i < time && live_key(i, kj)) {{\n                    ds = scale * (pv * (hsum(kdpdot{c}) - b_st[BB + ii]));\n                }}\n                b_s[r * BBP + ii] = ds;\n            }}\n"
         ));
     }
 
-    let blocks: [(&str, &str); 19] = [
+    let (in_ty, ld_helpers, sfx) = if bf16 {
+        (
+            "u32",
+            "fn ld_q(i: u32) -> f32 {\n\
+                 if ((pw(6u) & 1u) != 0u) {\n\
+                     let e = pw(7u) + i;\n\
+                     let w = ((aq[e >> 1u] >> ((e & 1u) * 16u)) & 0xffffu) << 16u;\n\
+                     if ((w & 0x7f800000u) == 0x7f800000u) { raise(); }\n\
+                     return bitcast<f32>(w);\n\
+                 }\n\
+                 return bitcast<f32>(aq[i]);\n\
+             }\n\
+             fn ld_k(i: u32) -> f32 {\n\
+                 if ((pw(6u) & 2u) != 0u) {\n\
+                     let e = pw(8u) + i;\n\
+                     let w = ((ak[e >> 1u] >> ((e & 1u) * 16u)) & 0xffffu) << 16u;\n\
+                     if ((w & 0x7f800000u) == 0x7f800000u) { raise(); }\n\
+                     return bitcast<f32>(w);\n\
+                 }\n\
+                 return bitcast<f32>(ak[i]);\n\
+             }\n\
+             fn ld_v(i: u32) -> f32 {\n\
+                 if ((pw(6u) & 4u) != 0u) {\n\
+                     let e = pw(9u) + i;\n\
+                     let w = ((av[e >> 1u] >> ((e & 1u) * 16u)) & 0xffffu) << 16u;\n\
+                     if ((w & 0x7f800000u) == 0x7f800000u) { raise(); }\n\
+                     return bitcast<f32>(w);\n\
+                 }\n\
+                 return bitcast<f32>(av[i]);\n\
+             }\n\
+             fn ld_do(i: u32) -> f32 {\n\
+                 if ((pw(6u) & 8u) != 0u) {\n\
+                     let e = pw(10u) + i;\n\
+                     let w = ((ado[e >> 1u] >> ((e & 1u) * 16u)) & 0xffffu) << 16u;\n\
+                     if ((w & 0x7f800000u) == 0x7f800000u) { raise(); }\n\
+                     return bitcast<f32>(w);\n\
+                 }\n\
+                 return bitcast<f32>(ado[i]);\n\
+             }",
+            "_bf16",
+        )
+    } else {
+        (
+            "f32",
+            "fn ld_q(i: u32) -> f32 { return aq[i]; }\n\
+             fn ld_k(i: u32) -> f32 { return ak[i]; }\n\
+             fn ld_v(i: u32) -> f32 { return av[i]; }\n\
+             fn ld_do(i: u32) -> f32 { return ado[i]; }",
+            "",
+        )
+    };
+
+    let blocks: [(&str, &str); 17] = [
+        ("{{IN_TY}}", in_ty),
+        ("{{LD_HELPERS}}", ld_helpers),
+        ("{{SFX}}", sfx),
         ("{{FWD_ACC_FIELDS}}", &fwd_acc_fields),
         ("{{FWD_ACC_INIT}}", &fwd_acc_init),
         ("{{FWD_ACC_SCALE}}", &fwd_acc_scale),
@@ -333,16 +428,11 @@ fn attention_source(tiles: AttentionTiles) -> Result<String, OjasError> {
         ("{{DQ_ACC_MADD}}", &dq_acc_madd),
         ("{{DQ_ACC_STORE}}", &dq_acc_store),
         ("{{DKV_ACC_INIT}}", &dkv_acc_init),
-        ("{{DKV_Q_LOAD}}", &dkv_q_load),
-        ("{{DKV_Q_RELOAD}}", &dkv_q_reload),
-        ("{{DV_ACC_MADD}}", &dv_acc_madd),
-        ("{{DK_ACC_MADD}}", &dk_acc_madd),
+        ("{{DKV_ACC_MADD}}", &dkv_acc_madd),
         ("{{DKV_ACC_STORE}}", &dkv_acc_store),
         ("{{FWD_DOTS}}", &fwd_dots),
-        ("{{DQ_DP_DOTS}}", &dq_dp_dots),
-        ("{{DQ_S_DOTS}}", &dq_s_dots),
-        ("{{DKV_S_DOTS}}", &dkv_s_dots),
-        ("{{DKV_DP_DOTS}}", &dkv_dp_dots),
+        ("{{DQ_DOTS}}", &dq_dots),
+        ("{{DKV_DOTS}}", &dkv_dots),
     ];
     let mut body = ATTENTION.to_string();
     for (name, value) in blocks {
@@ -357,9 +447,15 @@ fn attention_source(tiles: AttentionTiles) -> Result<String, OjasError> {
 /// Full source for `module`. The attention template is checked against the
 /// head-dimension cap and its own tile rule; it is never truncated to fit.
 pub fn wgsl_module(module: WgslModule) -> Result<String, OjasError> {
-    let mut src = String::from(COMMON);
+    let mut src = String::new();
+    if matches!(module, WgslModule::GemmCoop) {
+        src.push_str("enable wgpu_cooperative_matrix;\n\n");
+    }
+    src.push_str(COMMON);
     match module {
-        WgslModule::Gemm => src.push_str(GEMM),
+        WgslModule::Gemm => src.push_str(&gemm_source(false)),
+        WgslModule::GemmCoop => src.push_str(GEMM_COOP),
+        WgslModule::GemmBf16 => src.push_str(&gemm_source(true)),
         WgslModule::Pointwise => src.push_str(POINTWISE),
         WgslModule::Reduce => {
             src.push_str(TREE);
@@ -379,7 +475,8 @@ pub fn wgsl_module(module: WgslModule) -> Result<String, OjasError> {
         }
         WgslModule::Layout => src.push_str(LAYOUT),
         WgslModule::Fault => src.push_str(FAULT),
-        WgslModule::Attention(tiles) => src.push_str(&attention_source(tiles)?),
+        WgslModule::Attention(tiles) => src.push_str(&attention_source(tiles, false)?),
+        WgslModule::AttentionBf16(tiles) => src.push_str(&attention_source(tiles, true)?),
         WgslModule::CachedAttention => src.push_str(CACHED_ATTENTION),
         WgslModule::Clip(k) => {
             src.push_str(TREE);
@@ -392,6 +489,14 @@ pub fn wgsl_module(module: WgslModule) -> Result<String, OjasError> {
         WgslModule::Gdn => {
             src.push_str(TREE);
             src.push_str(GDN);
+        }
+        WgslModule::GeneralAttention => {
+            src.push_str(TREE);
+            src.push_str(GENERAL_ATTENTION);
+        }
+        WgslModule::Spatial => {
+            src.push_str(TREE);
+            src.push_str(SPATIAL);
         }
     }
     Ok(src)
@@ -407,6 +512,8 @@ mod tests {
         let tiles = attention_tiles(64, 32 * 1024).unwrap();
         for module in [
             WgslModule::Gemm,
+            WgslModule::GemmCoop,
+            WgslModule::GemmBf16,
             WgslModule::Pointwise,
             WgslModule::Reduce,
             WgslModule::Norm,
@@ -415,11 +522,14 @@ mod tests {
             WgslModule::Layout,
             WgslModule::Fault,
             WgslModule::Attention(tiles),
+            WgslModule::AttentionBf16(tiles),
             WgslModule::CachedAttention,
             WgslModule::Clip(1),
             WgslModule::Clip(CLIP_MAX_SLOTS),
             WgslModule::Hybrid,
             WgslModule::Gdn,
+            WgslModule::GeneralAttention,
+            WgslModule::Spatial,
         ] {
             let src = wgsl_module(module).unwrap();
             assert!(
@@ -475,8 +585,10 @@ mod tests {
         for d in [16u32, 32, 64, 128, 129, 192, 256] {
             for cap in [16 * 1024, 32 * 1024] {
                 let t = attention_tiles(d, cap).unwrap();
-                let src = wgsl_module(WgslModule::Attention(t)).unwrap();
-                assert!(!src.contains("{{"), "{t:?}");
+                for m in [WgslModule::Attention(t), WgslModule::AttentionBf16(t)] {
+                    let src = wgsl_module(m).unwrap();
+                    assert!(!src.contains("{{"), "{m:?}");
+                }
             }
         }
     }

@@ -127,7 +127,10 @@ fn empty_axis_is_refused_as_an_empty_tensor() {
             Err(OjasError::Shape {
                 op: "permute",
                 detail,
-            }) => assert_eq!(detail, "empty tensor", "threads {threads}"),
+            }) => assert!(
+                detail.contains("empty tensor"),
+                "threads {threads}: {detail}"
+            ),
             other => panic!("threads {threads}: expected Shape(empty tensor), got {other:?}"),
         }
         assert_eq!(backend.budget().live_bytes().unwrap(), live);

@@ -239,8 +239,7 @@ fn add_lora<G: Graph>(
         ctx.consts.iter().find(|(s, _)| *s == want).map(|(_, c)| c)
     };
     let b_eff = scaled_b(g, b, ctx.scale, like)?;
-    let delta = lora_up(g, down, &b_eff)?;
-    g.add(&base, &delta)
+    lora_up(g, base, down, &b_eff)
 }
 
 /// `x @ w^T` for a frozen base weight: [`Graph::linear`] over a dense one, [`Graph::linear_q`]

@@ -109,11 +109,18 @@ fn gradcheck_avg_pool2d_through_the_tape() {
         assert_eq!(tape.value(y).unwrap().shape(), out.as_slice());
         let weight = tape.frozen_leaf(tensor(&cpu, &c, &out)).unwrap();
         let loss = tape.mul(y, weight).unwrap();
-        tape.backward(loss).unwrap();
+        let ones = tensor(&cpu, &vec![1.0; out.iter().product()], &out);
+        tape.backward_with_grad(loss, ones).unwrap();
         let numeric = central_diff(&x0, H, |p| Ok(pool_loss(p, shape, k, s, &c))).unwrap();
         check(
             &format!("tape avg_pool2d {k:?}/{s:?}"),
-            &tape.grad(x).unwrap().to_f32_vec().unwrap(),
+            &tape
+                .grad(x)
+                .unwrap()
+                .present()
+                .unwrap()
+                .to_f32_vec()
+                .unwrap(),
             &numeric,
         );
     }
@@ -320,32 +327,53 @@ fn gradcheck_batch_norm_through_the_tape_and_its_running_statistics_are_buffers(
         assert_eq!(tape_len_probe(&tape), before + 1);
         let weight = tape.frozen_leaf(t(&d.c, &shape)).unwrap();
         let loss = tape.mul(y, weight).unwrap();
-        tape.backward(loss).unwrap();
+        let ones = t(&vec![1.0; shape.iter().product()], &shape);
+        tape.backward_with_grad(loss, ones).unwrap();
         let f = |x: &[f64], w: &[f64], b: &[f64]| {
             Ok(bn_loss(x, w, b, &d.rm, &d.rv, &d.c, shape, training))
         };
         let nx = central_diff(&d.x, H, |p| f(p, &d.w, &d.b)).unwrap();
         let nw = central_diff(&d.w, H, |p| f(&d.x, p, &d.b)).unwrap();
         let nb = central_diff(&d.b, H, |p| f(&d.x, &d.w, p)).unwrap();
-        check("tape dx", &tape.grad(x).unwrap().to_f32_vec().unwrap(), &nx);
+        check(
+            "tape dx",
+            &tape
+                .grad(x)
+                .unwrap()
+                .present()
+                .unwrap()
+                .to_f32_vec()
+                .unwrap(),
+            &nx,
+        );
         check(
             "tape dweight",
-            &tape.grad(w).unwrap().to_f32_vec().unwrap(),
+            &tape
+                .grad(w)
+                .unwrap()
+                .present()
+                .unwrap()
+                .to_f32_vec()
+                .unwrap(),
             &nw,
         );
         check(
             "tape dbias",
-            &tape.grad(b).unwrap().to_f32_vec().unwrap(),
+            &tape
+                .grad(b)
+                .unwrap()
+                .present()
+                .unwrap()
+                .to_f32_vec()
+                .unwrap(),
             &nb,
         );
     }
 }
 
-/// The number of values on the tape, observed through `Tape::value`.
+/// The number of values on the tape.
 fn tape_len_probe(tape: &Tape<CpuBackend>) -> usize {
-    (0..)
-        .take_while(|&i| tape.value(ojas_autograd::Var(i)).is_ok())
-        .count()
+    tape.len()
 }
 
 #[test]
@@ -378,8 +406,16 @@ fn a_checkpointed_batch_norm_replays_to_the_same_gradients() {
                 .unwrap();
             tape.mul(y, weight).unwrap()
         };
-        tape.backward(loss).unwrap();
-        [x, w, b].map(|v| tape.grad(v).unwrap().to_f32_vec().unwrap())
+        let ones = t(&vec![1.0; shape.iter().product()], &shape);
+        tape.backward_with_grad(loss, ones).unwrap();
+        [x, w, b].map(|v| {
+            tape.grad(v)
+                .unwrap()
+                .present()
+                .unwrap()
+                .to_f32_vec()
+                .unwrap()
+        })
     };
     assert_eq!(run(true), run(false));
 }

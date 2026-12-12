@@ -18,6 +18,21 @@
 //! returned value is the unscaled sum of the row cross-entropies (the fused
 //! cross-entropy's mean times the row count).
 //!
+//! # Several sequences per pass (opt-in)
+//!
+//! Under a [`RowBatch`] other than `Off` ([`TapeStepProvider::set_row_batch`]),
+//! [`StepProvider::accumulate_batch`] runs sequences of one width as the rows of one
+//! `[rows, t]` forward and one backward: each row keeps its own cross-entropy (and so its own
+//! value, seeded with its own scale), the outside loss reads every row's positions in one
+//! gather and one callback (flat indices `row * t + position`), and each leaf's gradient is
+//! summed over all `rows * t` positions by the backend in one fixed order, then folded into the
+//! bank once. That sum is not the per-row path's sequence of bank additions, so the bits differ
+//! from it (to rounding); runs of one choice repeat bit for bit. How many rows a pass holds is
+//! measured, not assumed: [`StepProvider::batch_rows`] dry-runs passes under the last passing
+//! pre-flight's cap and keeps the largest that fit (`Auto`) or refuses a count that does not
+//! (`Rows(n)`); [`TapeStepProvider::row_fits`] lists every dry run. One sequence, and every
+//! sequence under `Off`, is the per-row path unchanged.
+//!
 //! The backward has one root. Rows alone: the mean cross-entropy seeded with
 //! `scale * rows` ([`ojas_autograd::Tape::backward_seeded`]), so the bank gets
 //! `scale` times the gradient of the sum. An outside loss alone (the span
@@ -117,33 +132,40 @@
 //! [`OptimError::Applied`]) has already consumed the sums: those are not
 //! recoverable.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use ojas_autograd::{Tape, Var};
 use ojas_core::{AdamWConfig, Backend, BackendId, Budget, CeChunk, DType, OjasError, Tensor};
 use ojas_data::CounterRng;
+use ojas_io::sha256::HashedFile;
 use ojas_train::lappi::step::{
-    check_per_entry, AdamWHyper, BankMode, CheckpointContext, HiddenGrad, PackedSequenceJob,
-    ParamSpec, RowTargets, SequenceJob, StepError, StepProvider, StorageDtype,
+    accumulate_rows, check_batch, check_batch_request, check_per_entry, AdamWHyper, BankMode,
+    CheckpointContext, HiddenGrad, PackedSequenceJob, ParamSpec, RowBatch, RowTargets, SequenceJob,
+    StepError, StepProvider, StorageDtype,
 };
 
 use crate::block::ActivationCheckpoint;
 use crate::lora::{LoraConfig, LoraSite};
 use crate::preflight::{self, Calibration, PreflightError};
 use crate::qwen35::adapters::{
-    lora_a_name, lora_b_name, read_adapter_checkpoint, write_adapter_checkpoint, AdapterCheckpoint,
-    AdapterEntry, AdapterError, BaseIdentity, DataState, Expected, ExpectedEntry, ADAPTERS_FILE,
-    MOMENTS_FILE,
+    lora_a_name, lora_b_name, read_adapter_checkpoint, write_adapter_checkpoint_with_digests,
+    AdapterCheckpoint, AdapterEntry, AdapterError, BaseIdentity, DataState, Expected,
+    ExpectedEntry,
 };
 use crate::qwen35::bank::{AdapterBank, BankEntry, BankError};
-use crate::qwen35::optim::{apply_all, check_all, AdamWEntry, GradKnown, OptimError};
-use crate::qwen35::{
-    bind_frozen, forward_hidden_lora, forward_hidden_packed_lora, fuse_grads, hf_tensors,
-    place_hf_pinned, HfKind, LoraForward, LoraTarget, Qwen35Lora, Qwen35Mixer, Qwen35Params,
-    Qwen35Spec, Qwen35Tables,
+use crate::qwen35::optim::{
+    apply_all, apply_all_no_sync, check_all, check_all_metadata, AdamWEntry, GradKnown, OptimError,
 };
+use crate::qwen35::params::is_wrapped_tensor;
+use crate::qwen35::{
+    bind_frozen_base, forward_hidden_lora_base, forward_hidden_packed_lora_base, fuse_grads,
+    hf_tensors, load_hf_affine_pinned, place_hf_hashed, place_hf_pinned, FrozenWeight, HfKind,
+    LoraForward, LoraTarget, Qwen35Lora, Qwen35Mixer, Qwen35Params, Qwen35Spec, Qwen35Tables,
+};
+use ojas_io::JsonValue;
 
 /// Freeze a weight on the device.
 pub type FreezeHook<B> = Box<dyn Fn(&B, &Tensor) -> Result<(), OjasError>>;
@@ -153,6 +175,70 @@ pub type HostMoments = Vec<(Vec<f32>, Vec<f32>)>;
 
 /// Another handle on the backend that charges the given budget.
 pub type RebindHook<B> = Box<dyn Fn(&B, Budget) -> B>;
+
+/// Configuration for opt-in fixed-shape CUDA Graph capture on [`TapeStepProvider`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GraphCaptureConfig {
+    /// Number of eager warmup steps to run before capturing the fixed-shape graph.
+    pub warmup_steps: u64,
+}
+
+impl Default for GraphCaptureConfig {
+    fn default() -> Self {
+        Self { warmup_steps: 2 }
+    }
+}
+
+/// Execution policy for [`TapeStepProvider`].
+///
+/// [`StepExecutionPolicy::Eager`] is the default and keeps exact per-op execution
+/// and dynamic sequence-length support. [`StepExecutionPolicy::GraphCapture`] is
+/// opt-in and requires fixed shapes across micro-batches; dynamic sequence lengths
+/// or variable-shape micro-batches are refused loudly with `OjasError::Unsupported`
+/// rather than silently falling back to eager execution.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StepExecutionPolicy {
+    #[default]
+    Eager,
+    GraphCapture(GraphCaptureConfig),
+}
+
+/// Fixed shape signature for a captured forward+backward micro-batch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct GraphStepShape {
+    pub seq_len: usize,
+    pub supervised_rows: usize,
+}
+
+/// Opt-in device-side optimizer hook: runs gradient norm calculation, clip-scale
+/// computation, multi-tensor in-place AdamW, and step-boundary finiteness checking
+/// on the device without mid-step host round-trips.
+///
+/// Arguments: `(backend, entries, step_before_update, grad_scale)`.
+/// Must return `Err(OjasError::NonFinite { .. })` if any loss or updated adapter
+/// state is non-finite so the provider does not commit `step += 1`.
+pub type DeviceOptimHook<B> =
+    Box<dyn Fn(&B, &mut [AdamWEntry<'_>], u64, f32) -> Result<(), OjasError>>;
+
+/// Opt-in step-boundary finiteness check hook: validates finiteness of the updated
+/// adapter leaves and moments at the step boundary before committing `step += 1`.
+pub type StepBoundaryCheckHook<B> =
+    Box<dyn Fn(&B, &[Tensor], &[(Tensor, Tensor)]) -> Result<(), OjasError>>;
+
+/// Opt-in graph capture-and-replay hook for fixed-shape forward+backward micro-batches.
+///
+/// Arguments: `(backend, shape, mode, job, run_eager_body)`.
+/// The hook decides whether to warm up, capture, or replay for `shape`, invoking
+/// `run_eager_body` during warmup or capture and returning the micro-batch loss sum.
+pub type GraphStepHook<B> = Box<
+    dyn FnMut(
+        &B,
+        GraphStepShape,
+        BankMode,
+        &SequenceJob<'_>,
+        &mut dyn FnMut() -> Result<f64, StepError>,
+    ) -> Result<f64, StepError>,
+>;
 
 /// The optional device operations a step provider needs from a concrete
 /// backend `B`; see the module docs.
@@ -181,6 +267,13 @@ pub struct OpenConfig {
     pub prefix: String,
     /// The single-file base checkpoint.
     pub base_path: PathBuf,
+    /// `base_path` already opened and hashed by the caller
+    /// ([`HashedFile::open`]), or `None` to open and hash it here. When set,
+    /// its path must be `base_path` as given and the base is placed through
+    /// [`place_hf_hashed`]: the pin is checked against the digest taken when
+    /// the caller opened it and the bytes are read from that same open file,
+    /// so the file is read once to hash it, not twice.
+    pub base_file: Option<Arc<HashedFile>>,
     /// The base the run is pinned to: [`place_hf_pinned`] refuses any other.
     pub base_id: BaseIdentity,
     /// Storage of the linear weights, [`DType::F32`] or [`DType::Bf16`].
@@ -205,9 +298,94 @@ pub struct LoraInit {
     pub adapters: Qwen35Lora<LoraSite<Tensor>>,
 }
 
+/// How the frozen base of a provider is held ([`BaseReport::storage`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BaseStorageKind {
+    /// Every base tensor is dense ([`TapeStepProvider::open_lora`], [`TapeStepProvider::open_full`]).
+    Dense,
+    /// The wrapped linears are packed and resident, dequantised per use
+    /// ([`TapeStepProvider::open_lora_resident`]).
+    ResidentPacked,
+}
+
+/// What a provider's frozen base holds, for the run summary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BaseReport {
+    pub storage: BaseStorageKind,
+    /// The code width of the packed weights; `None` for a dense base.
+    pub bits: Option<u32>,
+    /// The quantisation group; `None` for a dense base.
+    pub group_size: Option<usize>,
+    /// Bytes the packed weights hold (codes, scales and biases); 0 for a dense base.
+    pub packed_bytes: u64,
+    /// Bytes every dense base tensor holds, at its storage dtype. A full fine-tune's base is its
+    /// leaves, counted here as they were loaded.
+    pub dense_bytes: u64,
+}
+
+impl BaseReport {
+    /// The report of `base`: its packed weights' spec (they all share one) and bytes, and the
+    /// bytes of everything held dense.
+    fn of(base: &Qwen35Params<Tensor, FrozenWeight<Tensor>>) -> Result<Self, OjasError> {
+        let mut dense = 0u64;
+        let mut packed = 0u64;
+        let mut spec = None;
+        base.try_map_base(
+            &mut |t| {
+                let n = t.num_elements()? * t.dtype().size();
+                dense += n as u64;
+                Ok::<(), OjasError>(())
+            },
+            &mut |q| {
+                packed += q.nbytes()? as u64;
+                match spec {
+                    None => spec = Some(q.spec()),
+                    Some(s) if s == q.spec() => {}
+                    Some(s) => {
+                        return Err(OjasError::OutOfRange {
+                            op: "BaseReport",
+                            detail: format!(
+                                "packed weights of two specs: {s:?} and {:?}",
+                                q.spec()
+                            ),
+                        })
+                    }
+                }
+                Ok(q.clone())
+            },
+        )?;
+        Ok(match spec {
+            None => Self {
+                storage: BaseStorageKind::Dense,
+                bits: None,
+                group_size: None,
+                packed_bytes: 0,
+                dense_bytes: dense,
+            },
+            Some(s) => Self {
+                storage: BaseStorageKind::ResidentPacked,
+                bits: Some(s.bits().bits()),
+                group_size: Some(s.group_size()),
+                packed_bytes: packed,
+                dense_bytes: dense,
+            },
+        })
+    }
+}
+
+/// Where a LoRA provider's base comes from.
+enum BaseSource<'a> {
+    /// [`place_hf_pinned`]: every tensor dense.
+    Dense,
+    /// [`load_hf_affine_pinned`] with the packed file's `config.json`.
+    Resident(&'a JsonValue),
+}
+
 enum Trainable {
     Lora {
-        base: Qwen35Params<Tensor>,
+        /// The frozen base: every wrapped weight `Dense` for [`TapeStepProvider::open_lora`],
+        /// `Quant` for [`TapeStepProvider::open_lora_resident`].
+        base: Qwen35Params<Tensor, FrozenWeight<Tensor>>,
         config: LoraConfig,
         targets: Vec<LoraTarget>,
     },
@@ -449,10 +627,12 @@ fn fold_grad<K: Backend>(
 }
 
 struct SeqOut {
-    /// The unscaled sum of the row cross-entropies.
-    value: f64,
-    /// One gradient per leaf, in leaf order.
+    /// The unscaled sum of each sequence's row cross-entropies, in job order.
+    values: Vec<f64>,
+    /// One gradient per leaf, in leaf order, summed over the pass's sequences.
     grads: Vec<LeafGrad>,
+    /// The dequantisations the sequence's tape issued ([`Tape::dequants`]).
+    dequants: u64,
 }
 
 fn leaf_at(leaves: &[Tensor], at: usize) -> Result<&Tensor, OjasError> {
@@ -462,26 +642,55 @@ fn leaf_at(leaves: &[Tensor], at: usize) -> Result<&Tensor, OjasError> {
     })
 }
 
-/// The loss tensor's first element, read in one [`ojas_core::lend`]: the lend
+/// Each loss tensor's first element, read in one [`ojas_core::lend`]: the lend
 /// waits and reports a deferred device fault before it reads, so the fault
 /// surfaces here rather than as a silent NaN, and on a backend that lends in
 /// place nothing is copied.
-fn scalar<K: Backend>(backend: &K, t: &Tensor) -> Result<f32, OjasError> {
-    let (first, _) = ojas_core::lend(backend, &[t], FirstF32(None))?;
-    first.0.ok_or_else(|| OjasError::OutOfRange {
-        op: "TapeStepProvider",
-        detail: "the loss tensor is empty".into(),
-    })
+fn scalars<K: Backend>(backend: &K, ts: &[&Tensor]) -> Result<Vec<f32>, OjasError> {
+    if ts.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (firsts, _) = ojas_core::lend(backend, ts, FirstEach(Vec::with_capacity(ts.len())))?;
+    if firsts.0.len() != ts.len() {
+        return Err(OjasError::OutOfRange {
+            op: "TapeStepProvider",
+            detail: format!("{} of {} loss tensors were read", firsts.0.len(), ts.len()),
+        });
+    }
+    Ok(firsts.0)
 }
 
-/// The first element of a lent `F32` window.
-struct FirstF32(Option<f32>);
+/// The first element of every lent `F32` window, in order; an empty window is refused.
+struct FirstEach(Vec<f32>);
 
-impl ojas_core::HostFold for FirstF32 {
+impl ojas_core::HostFold for FirstEach {
     fn fold(&mut self, _: usize, window: ojas_core::HostSlice<'_>) -> Result<(), OjasError> {
         match window {
             ojas_core::HostSlice::F32(v) => {
-                self.0 = v.first().copied();
+                let first = v.first().copied().ok_or_else(|| OjasError::OutOfRange {
+                    op: "TapeStepProvider",
+                    detail: "the loss tensor is empty".into(),
+                })?;
+                self.0.push(first);
+                Ok(())
+            }
+            other => Err(OjasError::Dtype {
+                op: "TapeStepProvider",
+                expected: ojas_core::DType::F32,
+                got: other.dtype(),
+            }),
+        }
+    }
+}
+
+/// Collects every lent `F32` window into its own `Vec<f32>`, in argument order.
+struct CollectF32(Vec<Vec<f32>>);
+
+impl ojas_core::HostFold for CollectF32 {
+    fn fold(&mut self, _: usize, window: ojas_core::HostSlice<'_>) -> Result<(), OjasError> {
+        match window {
+            ojas_core::HostSlice::F32(v) => {
+                self.0.push(v.to_vec());
                 Ok(())
             }
             other => Err(OjasError::Dtype {
@@ -518,18 +727,30 @@ fn refuse_unseedable<K: Backend>(backend: &K, seed: f32, budget: &Budget) -> Res
     probe.backward_seeded(leaf, seed)
 }
 
-/// One sequence forward and backward on a fresh tape over `backend`, which is
-/// dropped before this returns. See the module docs for the backward's root.
-fn run_sequence<K: Backend>(
+/// One pass on a fresh tape over `backend`, which is dropped before this
+/// returns: `jobs` (one width, at least one; the caller has checked each) as
+/// the rows of one `[jobs.len(), t]` forward and one backward. See the module
+/// docs for the backward's root.
+///
+/// One job is the per-row step exactly: its CE seeds the backward
+/// (`backward_seeded`), or the outside loss's dot product is the root, or the
+/// two are combined as `seed * ce + dot`. With several jobs each row keeps its
+/// own CE (so its own value) and the root is `sum_r seed_r * ce_r` plus one dot
+/// product over every row's outside positions; each CE still receives exactly
+/// its row's seed. The weight gradients the backward leaves are sums over the
+/// pass's `jobs.len() * t` positions in the backend's own fixed order.
+fn run_pass<K: Backend>(
     backend: &K,
     seq: &Seq<'_>,
-    job: &SequenceJob<'_>,
+    jobs: &[SequenceJob<'_>],
     external: Option<&mut HiddenGrad<'_>>,
 ) -> Result<SeqOut, Fail> {
     let spec = seq.spec;
-    let (t, d) = (job.tokens.len(), spec.hidden);
+    let t = jobs.first().map_or(0, |j| j.tokens.len());
+    let (n_rows, d) = (jobs.len(), spec.hidden);
     let budget = backend.budget().clone();
-    let ids = Tensor::from_u32(job.tokens, &[1, t], &budget)?;
+    let all_tokens: Vec<u32> = jobs.iter().flat_map(|j| j.tokens.iter().copied()).collect();
+    let ids = Tensor::from_u32(&all_tokens, &[n_rows, t], &budget)?;
     let mut tape = Tape::new(backend);
 
     let (params, lora_fwd, leaf_vars) = match seq.trainable {
@@ -538,7 +759,7 @@ fn run_sequence<K: Backend>(
             config,
             targets,
         } => {
-            let params = bind_frozen(&mut tape, base)?;
+            let params = bind_frozen_base(&mut tape, base)?;
             let mut sites = Qwen35Lora::<LoraSite<Var>>::empty(spec);
             let mut vars = Vec::with_capacity(seq.leaves.len());
             let mut at = 0usize;
@@ -559,7 +780,7 @@ fn run_sequence<K: Backend>(
                 *slot = Some(LoraSite { a, b });
             }
             let mut rng = CounterRng::new(0);
-            let fwd = LoraForward::new(&mut tape, sites, config, 1, t, &mut rng, &budget)?;
+            let fwd = LoraForward::new(&mut tape, sites, config, n_rows, t, &mut rng, &budget)?;
             (params, Some(fwd), vars)
         }
         Trainable::Full { template } => {
@@ -572,11 +793,11 @@ fn run_sequence<K: Backend>(
                 tape.leaf(value.clone())
             })?;
             let vars: Vec<Var> = bound.values().into_iter().copied().collect();
-            (bound, None, vars)
+            (bound.frozen_view(), None, vars)
         }
     };
 
-    let h = forward_hidden_lora(
+    let h = forward_hidden_lora_base(
         &mut tape,
         spec,
         &params,
@@ -585,37 +806,59 @@ fn run_sequence<K: Backend>(
         seq.tables,
         seq.activations,
     )?;
-    let table = tape.reshape(h, &[t, d])?;
+    let table = tape.reshape(h, &[n_rows * t, d])?;
 
-    let n = job.rows.positions.len();
-    let scale = job.rows.scale;
-    let mut ce: Option<Var> = None;
-    let mut value = 0.0f64;
-    if n > 0 {
-        let x = gather(&mut tape, table, job.rows.positions, &budget)?;
+    // Each row's CE over its own positions (flat `r * t + p`), in row order: the
+    // seeded node and its seed for the backward, the loss tensor for the value.
+    let mut ces: Vec<(Var, f32)> = Vec::new();
+    let mut losses: Vec<Tensor> = Vec::new();
+    let mut scored: Vec<(usize, usize)> = Vec::new();
+    for (r, job) in jobs.iter().enumerate() {
+        let n = job.rows.positions.len();
+        if n == 0 {
+            continue;
+        }
+        let scale = job.rows.scale;
+        let base = (r * t) as u32;
+        let flat: Vec<u32> = job.rows.positions.iter().map(|&p| base + p).collect();
+        let x = gather(&mut tape, table, &flat, &budget)?;
         let targets = Tensor::from_u32(job.rows.targets, &[n], &budget)?;
         if scale > 0.0 {
             let loss = tape.linear_cross_entropy(x, params.embed, targets, None, seq.chunk)?;
-            value = f64::from(scalar(backend, tape.value(loss)?)?) * n as f64;
-            ce = Some(loss);
+            losses.push(tape.value(loss)?.clone());
+            ces.push((loss, scale * n as f32));
         } else {
             let loss =
                 tape.linear_cross_entropy_value(x, params.embed, &targets, None, seq.chunk)?;
-            value = f64::from(scalar(backend, &loss)?) * n as f64;
+            losses.push(loss);
         }
+        scored.push((r, n));
+    }
+    let firsts = scalars(backend, &losses.iter().collect::<Vec<_>>())?;
+    let mut values = vec![0.0f64; n_rows];
+    for (&(r, n), v) in scored.iter().zip(&firsts) {
+        values[r] = f64::from(*v) * n as f64;
     }
 
-    let ext: Option<Var> = if job.hidden_at.is_empty() {
+    let hidden_flat: Vec<u32> = jobs
+        .iter()
+        .enumerate()
+        .flat_map(|(r, j)| {
+            let base = (r * t) as u32;
+            j.hidden_at.iter().map(move |&p| base + p)
+        })
+        .collect();
+    let ext: Option<Var> = if hidden_flat.is_empty() {
         None
     } else {
         let callback = external.ok_or_else(|| {
             contract("hidden positions were requested without a gradient callback")
         })?;
-        let m = job.hidden_at.len();
-        let hv = gather(&mut tape, table, job.hidden_at, &budget)?;
+        let m = hidden_flat.len();
+        let hv = gather(&mut tape, table, &hidden_flat, &budget)?;
         backend.sync()?;
         let host = backend.download(tape.value(hv)?)?.to_f32_vec()?;
-        let dh = callback(job.hidden_at, &host)?;
+        let dh = callback(&hidden_flat, &host)?;
         if dh.len() != m * d {
             return Err(contract(format!(
                 "the outside loss returned {} values for {m} positions of width {d}",
@@ -636,23 +879,30 @@ fn run_sequence<K: Backend>(
         Some(tape.linear(x, w)?)
     };
 
-    let seed = scale * n as f32;
-    let backward = match (ce, ext) {
-        (None, None) => false,
-        (Some(c), None) => {
+    let backward = match (ces.as_slice(), ext) {
+        ([], None) => false,
+        (&[(c, seed)], None) => {
             tape.backward_seeded(c, seed)?;
             true
         }
-        (None, Some(e)) => {
+        ([], Some(e)) => {
             tape.backward(e)?;
             true
         }
-        (Some(c), Some(e)) => {
-            refuse_unseedable(backend, seed, &budget)?;
-            let k = tape.frozen_leaf(Tensor::from_f32(&[seed], &[1, 1], &budget)?)?;
-            let c = tape.reshape(c, &[1, 1])?;
-            let scaled = tape.mul(k, c)?;
-            let root = tape.add(scaled, e)?;
+        (terms, e) => {
+            let mut root: Option<Var> = e;
+            for &(c, seed) in terms {
+                refuse_unseedable(backend, seed, &budget)?;
+                let k = tape.frozen_leaf(Tensor::from_f32(&[seed], &[1, 1], &budget)?)?;
+                let c = tape.reshape(c, &[1, 1])?;
+                let scaled = tape.mul(k, c)?;
+                root = Some(match root {
+                    // One row: `seed * ce + dot`, the per-row combined arm's order.
+                    Some(r) => tape.add(scaled, r)?,
+                    None => scaled,
+                });
+            }
+            let root = root.ok_or_else(|| contract("a combined root with no term"))?;
             tape.backward(root)?;
             true
         }
@@ -662,11 +912,12 @@ fn run_sequence<K: Backend>(
         leaf_vars
             .iter()
             .map(|v| {
-                tape.take_grad(*v)
+                tape.take_grad(*v)?
+                    .present()
                     .map(LeafGrad::Dense)
                     .ok_or_else(|| OjasError::OutOfRange {
                         op: "TapeStepProvider",
-                        detail: format!("leaf {} has no gradient after the backward", v.0),
+                        detail: format!("leaf {} has no gradient after the backward", v.index()),
                     })
             })
             .collect::<Result<Vec<_>, _>>()?
@@ -674,8 +925,13 @@ fn run_sequence<K: Backend>(
         seq.leaves.iter().map(|_| LeafGrad::Zero).collect()
     };
     backend.sync()?;
+    let dequants = tape.dequants();
     drop(tape);
-    Ok(SeqOut { value, grads })
+    Ok(SeqOut {
+        values,
+        grads,
+        dequants,
+    })
 }
 
 /// One packed multi-sequence batch forward and backward on a single tape over
@@ -698,7 +954,7 @@ fn run_packed_sequence<K: Backend>(
             config,
             targets,
         } => {
-            let params = bind_frozen(&mut tape, base)?;
+            let params = bind_frozen_base(&mut tape, base)?;
             let mut sites = Qwen35Lora::<LoraSite<Var>>::empty(spec);
             let mut vars = Vec::with_capacity(seq.leaves.len());
             let mut at = 0usize;
@@ -732,11 +988,11 @@ fn run_packed_sequence<K: Backend>(
                 tape.leaf(value.clone())
             })?;
             let vars: Vec<Var> = bound.values().into_iter().copied().collect();
-            (bound, None, vars)
+            (bound.frozen_view(), None, vars)
         }
     };
 
-    let h = forward_hidden_packed_lora(
+    let h = forward_hidden_packed_lora_base(
         &mut tape,
         spec,
         &params,
@@ -757,12 +1013,12 @@ fn run_packed_sequence<K: Backend>(
         let targets = Tensor::from_u32(job.rows.targets, &[n], &budget)?;
         if scale > 0.0 {
             let loss = tape.linear_cross_entropy(x, params.embed, targets, None, seq.chunk)?;
-            value = f64::from(scalar(backend, tape.value(loss)?)?) * n as f64;
+            value = f64::from(scalars(backend, &[tape.value(loss)?])?[0]) * n as f64;
             ce = Some(loss);
         } else {
             let loss =
                 tape.linear_cross_entropy_value(x, params.embed, &targets, None, seq.chunk)?;
-            value = f64::from(scalar(backend, &loss)?) * n as f64;
+            value = f64::from(scalars(backend, &[&loss])?[0]) * n as f64;
         }
     }
 
@@ -823,11 +1079,12 @@ fn run_packed_sequence<K: Backend>(
         leaf_vars
             .iter()
             .map(|v| {
-                tape.take_grad(*v)
+                tape.take_grad(*v)?
+                    .present()
                     .map(LeafGrad::Dense)
                     .ok_or_else(|| OjasError::OutOfRange {
                         op: "TapeStepProvider",
-                        detail: format!("leaf {} has no gradient after the backward", v.0),
+                        detail: format!("leaf {} has no gradient after the backward", v.index()),
                     })
             })
             .collect::<Result<Vec<_>, _>>()?
@@ -835,9 +1092,72 @@ fn run_packed_sequence<K: Backend>(
         seq.leaves.iter().map(|_| LeafGrad::Zero).collect()
     };
     backend.sync()?;
+    let dequants = tape.dequants();
     drop(tape);
-    Ok(SeqOut { value, grads })
+    Ok(SeqOut {
+        values: vec![value],
+        grads,
+        dequants,
+    })
 }
+
+/// Synthetic jobs for a dry run: `rows` sequences of `width` tokens (the config's allowed
+/// ids, each row from its own offset), each scoring its last position and reading it for the
+/// outside loss, so a dry run exercises every part of a step at that shape.
+struct DryRows {
+    tokens: Vec<Vec<u32>>,
+    last: [u32; 1],
+    targets: Vec<[u32; 1]>,
+}
+
+impl DryRows {
+    fn new(spec: &Qwen35Spec, width: usize, rows: usize) -> Result<Self, StepError> {
+        let one = dry_run_tokens(spec, width)?;
+        let tokens: Vec<Vec<u32>> = (0..rows)
+            .map(|r| (0..width).map(|i| one[(i + r) % width]).collect())
+            .collect();
+        let targets = tokens.iter().map(|t| [t[0]]).collect();
+        Ok(Self {
+            tokens,
+            last: [(width - 1) as u32],
+            targets,
+        })
+    }
+
+    fn jobs(&self) -> Vec<SequenceJob<'_>> {
+        self.tokens
+            .iter()
+            .zip(&self.targets)
+            .map(|(tokens, target)| SequenceJob {
+                tokens,
+                rows: RowTargets {
+                    positions: &self.last,
+                    targets: target,
+                    scale: 1.0,
+                },
+                hidden_at: &self.last,
+            })
+            .collect()
+    }
+}
+
+/// One measurement of a pass of several rows ([`TapeStepProvider::batch_rows`]): a dry run of
+/// `rows` sequences of `width` tokens under a child budget capped at the room the pre-flight's
+/// cap leaves, and whether it fit. `peak_bytes` is the child budget's peak: what the pass charged
+/// above what was live when it began (a refused pass's peak is where it stopped).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RowFit {
+    pub width: usize,
+    pub rows: usize,
+    pub fits: bool,
+    pub peak_bytes: u64,
+    /// The child budget's cap: the pre-flight's cap less what was live.
+    pub room_bytes: u64,
+}
+
+/// The most passes of [`TapeStepProvider::batch_rows`]'s search at one width: a bisection
+/// over 1..=count takes at most `log2(count) + 1`, so 40 covers any `usize`.
+const MAX_FIT_TRIES: usize = 40;
 
 /// The Qwen3.5 Tape tower, driven one sequence at a time. See the module docs.
 pub struct TapeStepProvider<B: Backend> {
@@ -866,6 +1186,27 @@ pub struct TapeStepProvider<B: Backend> {
     chunk: CeChunk,
     base_id: BaseIdentity,
     preflighted: bool,
+    /// The caller's choice of sequences per pass ([`StepProvider::batch_rows`]).
+    row_batch: RowBatch,
+    /// The bytes the last passing pre-flight planned against (its cap less the bytes held by
+    /// others): what a pass of several rows must fit, measured by a dry run.
+    pass_cap: Option<u64>,
+    /// Per width, the most rows known to fit one pass and the fewest known not to.
+    row_limits: BTreeMap<usize, (usize, Option<usize>)>,
+    /// Every dry run of a pass of several rows, in the order they ran.
+    row_fits: Vec<RowFit>,
+    /// Passes of two or more sequences [`StepProvider::accumulate_batch`] has run.
+    multi_row_passes: u64,
+    base_report: BaseReport,
+    /// Dequantisations of the sequences accumulated since the last `Overwrite`.
+    dequants_pending: u64,
+    /// [`TapeStepProvider::dequants_last_step`].
+    dequants_last_step: u64,
+    execution_policy: StepExecutionPolicy,
+    captured_shape: Option<GraphStepShape>,
+    device_optim_hook: Option<DeviceOptimHook<B>>,
+    step_boundary_check_hook: Option<StepBoundaryCheckHook<B>>,
+    graph_step_hook: Option<GraphStepHook<B>>,
 }
 
 /// How many leaves each Hugging Face tensor of [`hf_tensors`] is made of:
@@ -895,6 +1236,57 @@ impl<B: Backend> TapeStepProvider<B> {
         hooks: DeviceHooks<B>,
         cfg: OpenConfig,
         lora: LoraInit,
+    ) -> Result<Self, StepError> {
+        Self::open_lora_from(backend, hooks, cfg, lora, BaseSource::Dense)
+    }
+
+    /// A LoRA provider over a resident packed base (MLX affine q8 or q4): the ten adapted linears
+    /// stay packed on the backend and every linear over one dequantises it per use, so the dense
+    /// weight is never held. Everything else is [`Self::open_lora`]'s, and a run is bit for bit
+    /// the run `open_lora` makes over the base's dense twin (each packed weight dequantised once
+    /// into bf16) with `linears = Bf16`.
+    ///
+    /// `cfg.base_path` is the packed file and `cfg.base_id` its identity, whose record must say
+    /// [`crate::qwen35::adapters::QuantStorage::ResidentPacked`] with the file's width;
+    /// `base_config` is the packed file's `config.json`; `cfg.linears` and `cfg.table` are the
+    /// storage of the dense tensors. This is the explicit opt-in to a q4 base:
+    /// the base is read by [`load_hf_affine_pinned`], and every refusal of it applies (a record
+    /// that is not resident, a config without a quantization block or disagreeing with the
+    /// record, another file, a quantised tensor outside the adapted kinds), as do the LoRA
+    /// refusals of [`Self::open_lora`].
+    ///
+    /// The table's frozen entries are the base's Hugging Face tensors at their dense shapes; a
+    /// packed weight is listed at [`StorageDtype::Bf16`], the dtype each use dequantises it to.
+    /// How the base is held is [`Self::base_report`].
+    pub fn open_lora_resident(
+        backend: B,
+        hooks: DeviceHooks<B>,
+        cfg: OpenConfig,
+        base_config: &JsonValue,
+        lora: LoraInit,
+    ) -> Result<Self, StepError> {
+        Self::open_lora_from(backend, hooks, cfg, lora, BaseSource::Resident(base_config))
+    }
+
+    /// How the frozen base is held: storage, width and bytes.
+    pub fn base_report(&self) -> BaseReport {
+        self.base_report
+    }
+
+    /// The dequantisations of the last optimizer step: every `dequant_affine_bf16` the tapes of
+    /// the sequences accumulated into that step issued, all summed (from its `Overwrite` to the
+    /// step). 0 before the first step and for a dense base; the pre-flight's dry run is not
+    /// counted.
+    pub fn dequants_last_step(&self) -> u64 {
+        self.dequants_last_step
+    }
+
+    fn open_lora_from(
+        backend: B,
+        hooks: DeviceHooks<B>,
+        cfg: OpenConfig,
+        lora: LoraInit,
+        source: BaseSource<'_>,
     ) -> Result<Self, StepError> {
         let LoraInit {
             config,
@@ -995,17 +1387,40 @@ impl<B: Backend> TapeStepProvider<B> {
         // writes the leaves in place.
         drop(adapters);
 
-        let base = load_base(&backend, &cfg)?;
-        if let Some(freeze) = &hooks.freeze {
-            for t in base.values() {
-                freeze(&backend, t).map_err(core_err)?;
+        let (base, packed) = match source {
+            BaseSource::Dense => (load_base(&backend, &cfg)?.frozen_view(), false),
+            BaseSource::Resident(config) => {
+                // The resident loader reads the dense tensors on the host and places only the
+                // packed parts; each dense tensor is uploaded here once, as `place_hf_pinned`
+                // places a dense base, so no tape uploads it again per sequence. The host copy is
+                // dropped as soon as its upload returns.
+                let host = load_resident_base(&backend, &cfg, config)?;
+                let placed = host
+                    .try_map_base(&mut |t| backend.upload(t), &mut |q| Ok(q.clone()))
+                    .map_err(core_err)?;
+                drop(host);
+                (placed, true)
             }
+        };
+        if let Some(freeze) = &hooks.freeze {
+            // A packed weight's scales and biases are frozen like any float tensor. Its codes
+            // are U32 words, which a backend's freeze (a guard over float buffers: Metal's
+            // `freeze_checked` takes F32 and Bf16 only) does not take.
+            base.try_map_base(&mut |t| freeze(&backend, t), &mut |q| {
+                for t in [q.scales(), q.biases()] {
+                    freeze(&backend, t)?;
+                }
+                Ok(q.clone())
+            })
+            .map_err(core_err)?;
             backend.sync().map_err(core_err)?;
         }
+        let base_report = BaseReport::of(&base).map_err(core_err)?;
         let mut table = Vec::new();
         for t in hf_tensors(&cfg.spec, &cfg.prefix) {
             let storage = match t.kind {
                 HfKind::Table => storage_of(cfg.table)?,
+                HfKind::Linear if packed && is_wrapped_tensor(&t.name) => StorageDtype::Bf16,
                 HfKind::Linear => storage_of(cfg.linears)?,
                 HfKind::Plain => StorageDtype::F32,
             };
@@ -1026,6 +1441,7 @@ impl<B: Backend> TapeStepProvider<B> {
             leaf_names,
             entries,
             table,
+            base_report,
         )
     }
 
@@ -1044,6 +1460,7 @@ impl<B: Backend> TapeStepProvider<B> {
             ));
         }
         let base = load_base(&backend, &cfg)?;
+        let base_report = BaseReport::of(&base.frozen_view()).map_err(core_err)?;
         let template = base
             .try_map(&mut |_| Ok::<(), OjasError>(()))
             .map_err(core_err)?;
@@ -1092,6 +1509,7 @@ impl<B: Backend> TapeStepProvider<B> {
             leaf_names,
             entries,
             table,
+            base_report,
         )
     }
 
@@ -1106,6 +1524,7 @@ impl<B: Backend> TapeStepProvider<B> {
         leaf_names: Vec<String>,
         entries: Vec<EntryMap>,
         table: Vec<ParamSpec>,
+        base_report: BaseReport,
     ) -> Result<Self, StepError> {
         if cfg.widest == 0 {
             return Err(contract("the widest sequence is 0 tokens"));
@@ -1150,6 +1569,19 @@ impl<B: Backend> TapeStepProvider<B> {
             chunk: cfg.chunk,
             base_id: cfg.base_id,
             preflighted: false,
+            row_batch: RowBatch::Off,
+            pass_cap: None,
+            row_limits: BTreeMap::new(),
+            row_fits: Vec::new(),
+            multi_row_passes: 0,
+            base_report,
+            dequants_pending: 0,
+            dequants_last_step: 0,
+            execution_policy: StepExecutionPolicy::Eager,
+            captured_shape: None,
+            device_optim_hook: None,
+            step_boundary_check_hook: None,
+            graph_step_hook: None,
         })
     }
 
@@ -1169,7 +1601,182 @@ impl<B: Backend> TapeStepProvider<B> {
         if activations != self.activations {
             self.activations = activations;
             self.preflighted = false;
+            self.pass_cap = None;
+            self.row_limits.clear();
+            self.captured_shape = None;
         }
+    }
+
+    /// How many sequences of one width the next steps may run in one pass. [`RowBatch::Off`]
+    /// (the default) answers 1 for every width, so the loop runs the per-row path bit for bit.
+    /// Anything else sums a pass's weight gradients over its rows at once (`ojas_core::step`,
+    /// item 8): the values are the per-row path's to rounding, not its bits. A change forgets
+    /// every measured fit.
+    pub fn set_row_batch(&mut self, row_batch: RowBatch) {
+        if row_batch != self.row_batch {
+            self.row_batch = row_batch;
+            self.row_limits.clear();
+        }
+    }
+
+    /// The choice [`TapeStepProvider::set_row_batch`] made.
+    pub fn row_batch(&self) -> RowBatch {
+        self.row_batch
+    }
+
+    /// Every dry run [`StepProvider::batch_rows`] has made, in order: the shape, whether it fit,
+    /// and what it charged.
+    pub fn row_fits(&self) -> &[RowFit] {
+        &self.row_fits
+    }
+
+    /// How many passes of two or more sequences have run (dry runs not counted): 0 means every
+    /// step so far was the per-row path.
+    pub fn multi_row_passes(&self) -> u64 {
+        self.multi_row_passes
+    }
+
+    /// One dry run of `rows` sequences of `width` tokens as one pass, under a child budget of
+    /// the backend's whose cap is `pass_cap` less what the backend's budget holds now (through
+    /// [`DeviceHooks::rebind`]), into a scratch bank. A capacity refusal is "does not fit"; any
+    /// other failure is returned.
+    fn measure_pass(
+        &mut self,
+        width: usize,
+        rows: usize,
+        pass_cap: u64,
+    ) -> Result<bool, StepError> {
+        let rebind = self.hooks.rebind.as_ref().ok_or_else(|| {
+            StepError::Unsupported(
+                "measuring a pass of several rows needs DeviceHooks::rebind to charge a child \
+                 budget; without it nothing would be measured"
+                    .into(),
+            )
+        })?;
+        let dry = DryRows::new(&self.spec, width, rows)?;
+        let jobs = dry.jobs();
+        for job in &jobs {
+            check_config_limits(&self.spec, job)?;
+        }
+        let parent = self.backend.budget();
+        let live = parent.live_bytes().map_err(core_err)?;
+        let room = pass_cap.saturating_sub(live);
+        let child = parent.child(room);
+        let scratch = rebind(&self.backend, child.clone());
+        let seq = self.seq();
+        let mut zero =
+            |_: &[u32], h: &[f32]| -> Result<Vec<f32>, StepError> { Ok(vec![0.0; h.len()]) };
+        let ran = run_pass(&scratch, &seq, &jobs, Some(&mut zero)).and_then(|out| {
+            let mut bank = AdapterBank::new(self.bank.entries().to_vec())
+                .map_err(|e| Fail::Core(bank_to_ojas(e)))?;
+            for (i, g) in out.grads.into_iter().enumerate() {
+                fold_grad(&mut bank, &scratch, i, BankMode::Overwrite, g)
+                    .map_err(|e| Fail::Core(bank_to_ojas(e)))?;
+            }
+            Ok(())
+        });
+        drop(scratch);
+        let fits = match ran {
+            Ok(()) => true,
+            Err(Fail::Core(OjasError::CapacityExceeded { .. })) => false,
+            Err(Fail::Core(OjasError::OutOfRange {
+                op: "Budget::try_reserve",
+                ..
+            })) => false,
+            Err(other) => return Err(other.into_step()),
+        };
+        self.row_fits.push(RowFit {
+            width,
+            rows,
+            fits,
+            peak_bytes: child.peak_bytes(),
+            room_bytes: room,
+        });
+        Ok(fits)
+    }
+
+    /// The most rows of `width`, at most `want`, that one pass fits under `pass_cap`: one row
+    /// is the per-row step the pre-flight admitted; above it a bisection between the most rows
+    /// known to fit and the fewest known not to, each probe a dry run ([`Self::measure_pass`]),
+    /// remembered per width. `exact` measures `want` alone and answers it or the most known to
+    /// fit below it.
+    fn fit_rows(
+        &mut self,
+        width: usize,
+        want: usize,
+        pass_cap: u64,
+        exact: bool,
+    ) -> Result<usize, StepError> {
+        let (mut lo, mut hi) = self.row_limits.get(&width).copied().unwrap_or((1, None));
+        let mut tries = 0usize;
+        loop {
+            let top = hi.map_or(want, |h| want.min(h - 1));
+            if lo >= top || (exact && top < want) {
+                break;
+            }
+            let probe = if exact || lo + 1 == top {
+                top
+            } else if hi.is_none() {
+                want
+            } else {
+                lo + (top - lo).div_ceil(2)
+            };
+            tries += 1;
+            if tries > MAX_FIT_TRIES {
+                return Err(StepError::Backend(format!(
+                    "the pass search at {width} tokens ran {MAX_FIT_TRIES} dry runs without \
+                     settling ({lo} fit, {hi:?} did not)"
+                )));
+            }
+            if self.measure_pass(width, probe, pass_cap)? {
+                lo = probe;
+            } else {
+                hi = Some(probe);
+            }
+            if exact {
+                break;
+            }
+        }
+        self.row_limits.insert(width, (lo, hi));
+        Ok(lo.min(want))
+    }
+
+    /// The current execution policy ([`StepExecutionPolicy::Eager`] by default).
+    pub fn execution_policy(&self) -> StepExecutionPolicy {
+        self.execution_policy
+    }
+
+    /// Opt in to fixed-shape graph capture or switch back to eager execution.
+    /// Changing the policy invalidates any previously recorded capture shape.
+    pub fn set_execution_policy(&mut self, policy: StepExecutionPolicy) {
+        if policy != self.execution_policy {
+            self.execution_policy = policy;
+            self.captured_shape = None;
+        }
+    }
+
+    /// Invalidate any recorded fixed capture shape (for example after an explicit
+    /// sequence-length reconfiguration between runs).
+    pub fn invalidate_graphs(&mut self) {
+        self.captured_shape = None;
+    }
+
+    /// Install an opt-in device-side optimizer hook (grad norm, clip-scale,
+    /// multi-tensor in-place AdamW, and step-boundary finiteness check on device).
+    pub fn set_device_optim_hook(&mut self, hook: Option<DeviceOptimHook<B>>) {
+        self.device_optim_hook = hook;
+    }
+
+    /// Install an opt-in step-boundary finiteness check hook, called before
+    /// committing `step += 1`.
+    pub fn set_step_boundary_check_hook(&mut self, hook: Option<StepBoundaryCheckHook<B>>) {
+        self.step_boundary_check_hook = hook;
+    }
+
+    /// Install an opt-in fixed-shape graph capture/replay hook.
+    pub fn set_graph_step_hook(&mut self, hook: Option<GraphStepHook<B>>) {
+        self.graph_step_hook = hook;
+        self.captured_shape = None;
     }
 
     /// The gradient bank, per trainable leaf: the seam for a caller that adds
@@ -1203,16 +1810,140 @@ impl<B: Backend> TapeStepProvider<B> {
                 self.widest
             )));
         }
+        if let StepExecutionPolicy::GraphCapture(_) = self.execution_policy {
+            if external.is_some() {
+                return Err(core_err(OjasError::Unsupported {
+                    op: "TapeStepProvider::graph_capture",
+                    detail: "external host hidden-gradient callbacks are not supported under \
+                             StepExecutionPolicy::GraphCapture; select StepExecutionPolicy::Eager"
+                        .to_string(),
+                }));
+            }
+            if job.rows.scale <= 0.0 || job.rows.positions.is_empty() {
+                return Err(core_err(OjasError::Unsupported {
+                    op: "TapeStepProvider::graph_capture",
+                    detail: "zero-scale or empty-row micro-batches are not supported under \
+                             StepExecutionPolicy::GraphCapture; select StepExecutionPolicy::Eager"
+                        .to_string(),
+                }));
+            }
+            let shape = GraphStepShape {
+                seq_len: job.tokens.len(),
+                supervised_rows: job.rows.positions.len(),
+            };
+            if let Some(expected) = self.captured_shape {
+                if expected != shape {
+                    return Err(core_err(OjasError::Unsupported {
+                        op: "TapeStepProvider::graph_capture",
+                        detail: format!(
+                            "dynamic sequence length or variable-shape micro-batch \
+                             (got seq_len={}, supervised_rows={}; captured seq_len={}, \
+                             supervised_rows={}) is refused under StepExecutionPolicy::GraphCapture \
+                             (no silent fallback to eager); select StepExecutionPolicy::Eager for \
+                             dynamic shapes",
+                            shape.seq_len,
+                            shape.supervised_rows,
+                            expected.seq_len,
+                            expected.supervised_rows,
+                        ),
+                    }));
+                }
+            }
+            let Some(mut hook) = self.graph_step_hook.take() else {
+                return Err(core_err(OjasError::Unsupported {
+                    op: "TapeStepProvider::graph_capture",
+                    detail: "StepExecutionPolicy::GraphCapture was requested without a backend \
+                             graph capture hook; select StepExecutionPolicy::Eager for eager \
+                             execution"
+                        .to_string(),
+                }));
+            };
+            self.captured_shape = Some(shape);
+            let backend_ref = &self.backend;
+            let seq = Seq {
+                spec: &self.spec,
+                tables: &self.tables,
+                trainable: &self.trainable,
+                leaves: &self.leaves,
+                activations: self.activations,
+                chunk: self.chunk,
+            };
+            let bank = &mut self.bank;
+            let result = hook(backend_ref, shape, mode, job, &mut || {
+                let out = run_pass(backend_ref, &seq, &[*job], None).map_err(Fail::into_step)?;
+                for (i, grad) in out.grads.into_iter().enumerate() {
+                    if let Err(e) = fold_grad(bank, backend_ref, i, mode, grad) {
+                        bank.clear();
+                        return Err(bank_err(e));
+                    }
+                }
+                Ok(out.values.first().copied().unwrap_or(0.0))
+            });
+            self.graph_step_hook = Some(hook);
+            return result;
+        }
         let out =
-            run_sequence(&self.backend, &self.seq(), job, external).map_err(Fail::into_step)?;
-        for (i, grad) in out.grads.into_iter().enumerate() {
+            run_pass(&self.backend, &self.seq(), &[*job], external).map_err(Fail::into_step)?;
+        self.fold_pass(out.grads, out.dequants, mode)?;
+        Ok(out.values.first().copied().unwrap_or(0.0))
+    }
+
+    /// Fold a pass's leaf gradients into the bank under `mode`, counting the pass's
+    /// dequantisations toward the step being accumulated.
+    fn fold_pass(
+        &mut self,
+        grads: Vec<LeafGrad>,
+        dequants: u64,
+        mode: BankMode,
+    ) -> Result<(), StepError> {
+        if mode == BankMode::Overwrite {
+            self.dequants_pending = 0;
+        }
+        self.dequants_pending += dequants;
+        for (i, grad) in grads.into_iter().enumerate() {
             if let Err(e) = fold_grad(&mut self.bank, &self.backend, i, mode, grad) {
                 // A half-written bank must not look complete.
                 self.bank.clear();
                 return Err(bank_err(e));
             }
         }
-        Ok(out.value)
+        Ok(())
+    }
+
+    /// [`StepProvider::accumulate_batch`] for a pass of two or more: every job checked as
+    /// `accumulate` checks it, the pass admitted by [`StepProvider::batch_rows`]'s measure, then
+    /// one [`run_pass`] and one fold.
+    fn accumulate_pass(
+        &mut self,
+        jobs: &[SequenceJob<'_>],
+        mode: BankMode,
+        external: Option<&mut HiddenGrad<'_>>,
+    ) -> Result<Vec<f64>, StepError> {
+        self.require_ready()?;
+        let width = check_batch(jobs)?;
+        for job in jobs {
+            job.validate(self.spec.vocab)?;
+            check_config_limits(&self.spec, job)?;
+        }
+        if width > self.widest {
+            return Err(contract(format!(
+                "a sequence of {width} tokens is wider than the {} the tables were built for",
+                self.widest
+            )));
+        }
+        let admitted = self.batch_rows(width, jobs.len())?;
+        if admitted < jobs.len() {
+            return Err(contract(format!(
+                "a pass of {} sequences of {width} tokens was asked for and {admitted} are \
+                 admitted (row batch {}); a pass is never run with fewer",
+                jobs.len(),
+                self.row_batch.as_string()
+            )));
+        }
+        let out = run_pass(&self.backend, &self.seq(), jobs, external).map_err(Fail::into_step)?;
+        self.fold_pass(out.grads, out.dequants, mode)?;
+        self.multi_row_passes += 1;
+        Ok(out.values)
     }
 
     fn accumulate_packed_into_bank(
@@ -1233,13 +1964,8 @@ impl<B: Backend> TapeStepProvider<B> {
         }
         let out = run_packed_sequence(&self.backend, &self.seq(), job, external)
             .map_err(Fail::into_step)?;
-        for (i, grad) in out.grads.into_iter().enumerate() {
-            if let Err(e) = fold_grad(&mut self.bank, &self.backend, i, mode, grad) {
-                self.bank.clear();
-                return Err(bank_err(e));
-            }
-        }
-        Ok(out.value)
+        self.fold_pass(out.grads, out.dequants, mode)?;
+        Ok(out.values.into_iter().next().unwrap_or(0.0))
     }
 
     fn seq(&self) -> Seq<'_> {
@@ -1301,15 +2027,42 @@ impl<B: Backend> TapeStepProvider<B> {
                 "only the LoRA provider has adapter entries".into(),
             ));
         }
+        let leaf_count: usize = self.entries.iter().map(|e| e.leaves.len()).sum();
+        let mut refs: Vec<&Tensor> = Vec::with_capacity(leaf_count * 3);
+        for e in &self.entries {
+            for i in e.leaves.clone() {
+                refs.push(&self.leaves[i]);
+                refs.push(&self.moments[i].0);
+                refs.push(&self.moments[i].1);
+            }
+        }
+        let (collected, _) = ojas_core::lend(
+            &self.backend,
+            &refs,
+            CollectF32(Vec::with_capacity(refs.len())),
+        )
+        .map_err(core_err)?;
+        let mut iter = collected.0.into_iter();
         self.entries
             .iter()
             .zip(self.trainable_specs())
             .map(|(e, spec)| {
-                let (mut values, mut m1, mut m2) = (Vec::new(), Vec::new(), Vec::new());
-                for i in e.leaves.clone() {
-                    values.push(self.host(&self.leaves[i])?);
-                    m1.push(self.host(&self.moments[i].0)?);
-                    m2.push(self.host(&self.moments[i].1)?);
+                let n = e.leaves.len();
+                let (mut values, mut m1, mut m2) = (
+                    Vec::with_capacity(n),
+                    Vec::with_capacity(n),
+                    Vec::with_capacity(n),
+                );
+                for _ in 0..n {
+                    values.push(iter.next().ok_or_else(|| {
+                        contract("lend returned fewer leaf values than requested")
+                    })?);
+                    m1.push(iter.next().ok_or_else(|| {
+                        contract("lend returned fewer first moments than requested")
+                    })?);
+                    m2.push(iter.next().ok_or_else(|| {
+                        contract("lend returned fewer second moments than requested")
+                    })?);
                 }
                 Ok(AdapterEntry {
                     name: spec.name.clone(),
@@ -1353,6 +2106,42 @@ impl<B: Backend> TapeStepProvider<B> {
             .collect()
     }
 
+    /// Export the current LoRA configuration, targets, and host `F32` adapter
+    /// sites charged to `budget`, ready for [`Qwen35Lora::merge_bf16`].
+    #[allow(clippy::type_complexity)]
+    pub fn export_lora(
+        &self,
+        budget: &Budget,
+    ) -> Result<(LoraConfig, Vec<LoraTarget>, Qwen35Lora<LoraSite<Tensor>>), StepError> {
+        let Trainable::Lora {
+            config, targets, ..
+        } = &self.trainable
+        else {
+            return Err(StepError::Unsupported(
+                "only the LoRA provider exports adapters".into(),
+            ));
+        };
+        let mut adapters = Qwen35Lora::empty(&self.spec);
+        for (idx, target) in targets.iter().enumerate() {
+            let a_entry = &self.entries[2 * idx];
+            let b_entry = &self.entries[2 * idx + 1];
+            let a_leaf = &self.leaves[a_entry.leaves.start];
+            let a_vals = self.host(a_leaf)?;
+            let a = Tensor::from_f32(&a_vals, a_leaf.shape(), budget).map_err(core_err)?;
+            let mut b = Vec::with_capacity(b_entry.leaves.len());
+            for i in b_entry.leaves.clone() {
+                let leaf = &self.leaves[i];
+                let vals = self.host(leaf)?;
+                b.push(Tensor::from_f32(&vals, leaf.shape(), budget).map_err(core_err)?);
+            }
+            let slot = adapters
+                .slot_mut(target.layer, target.kind)
+                .ok_or_else(|| contract(format!("{}: target has no adapter slot", target.name)))?;
+            *slot = Some(LoraSite { a, b });
+        }
+        Ok((*config, targets.clone(), adapters))
+    }
+
     /// The memory pre-flight: plan the run's widest bucket against
     /// `calibration` and `cap_bytes` ([`preflight::plan`]), then run one real
     /// step at that bucket's width under a child budget of the backend's
@@ -1385,6 +2174,8 @@ impl<B: Backend> TapeStepProvider<B> {
         self.preflighted = false;
         let tokens = i64::try_from(widest_tokens)
             .map_err(|_| contract(format!("{widest_tokens} tokens do not fit i64")))?;
+        self.pass_cap = None;
+        self.row_limits.clear();
         let plan = preflight::plan(calibration, tokens, buckets, cap_bytes, external_live_bytes)
             .map_err(preflight_err)?;
         let bucket = usize::try_from(plan.bucket)
@@ -1434,18 +2225,19 @@ impl<B: Backend> TapeStepProvider<B> {
                     Ok(vec![0.0; h.len()])
                 };
                 let out =
-                    run_sequence(&scratch, &seq, &job, Some(&mut zero)).map_err(Fail::into_ojas)?;
+                    run_pass(&scratch, &seq, &[job], Some(&mut zero)).map_err(Fail::into_ojas)?;
                 let mut bank =
                     AdapterBank::new(self.bank.entries().to_vec()).map_err(bank_to_ojas)?;
                 for (i, g) in out.grads.into_iter().enumerate() {
                     fold_grad(&mut bank, &scratch, i, BankMode::Overwrite, g)
                         .map_err(bank_to_ojas)?;
                 }
-                Ok(out.value)
+                Ok(out.values.first().copied().unwrap_or(0.0))
             },
         )
         .map_err(preflight_err)?;
         self.preflighted = true;
+        self.pass_cap = Some(cap_bytes.saturating_sub(external_live_bytes));
         Ok(plan)
     }
 }
@@ -1496,15 +2288,72 @@ fn adamw_batch<'a>(
 /// placing a tensor (a short read, a device allocation, a budget refusal on the backend) is the
 /// backend's or the base file's, not the adapter checkpoint's, so it is reported as
 /// [`core_err`] reports any backend error.
+///
+/// With [`OpenConfig::base_file`] set, the handle's path must be `cfg.base_path` (compared as
+/// given, never resolved) and the pin is checked against it ([`place_hf_hashed`]); a handle
+/// opened from any other path is the checkpoint's [`AdapterError::InvalidField`].
 fn load_base<B: Backend>(backend: &B, cfg: &OpenConfig) -> Result<Qwen35Params<Tensor>, StepError> {
-    place_hf_pinned(
-        backend,
+    match &cfg.base_file {
+        None => place_hf_pinned(
+            backend,
+            &cfg.spec,
+            &cfg.base_path,
+            &cfg.base_id,
+            &cfg.prefix,
+            cfg.linears,
+            cfg.table,
+        ),
+        Some(file) if file.path() != cfg.base_path.as_path() => Err(AdapterError::InvalidField {
+            field: "base_file",
+            detail: format!(
+                "the hashed handle was opened from {}, not the base path {}",
+                file.path().display(),
+                cfg.base_path.display()
+            ),
+        }),
+        Some(file) => place_hf_hashed(
+            backend,
+            &cfg.spec,
+            file,
+            &cfg.base_id,
+            &cfg.prefix,
+            cfg.linears,
+            cfg.table,
+        ),
+    }
+    .map_err(|e| match e {
+        AdapterError::Core(e) => core_err(e),
+        other => adapter_err(other),
+    })
+}
+
+/// [`load_base`] of a resident packed base ([`load_hf_affine_pinned`]), charged to the backend's
+/// budget, with the same error mapping.
+fn load_resident_base<B: Backend>(
+    backend: &B,
+    cfg: &OpenConfig,
+    config: &JsonValue,
+) -> Result<Qwen35Params<Tensor, FrozenWeight<Tensor>>, StepError> {
+    // The resident loader opens and hashes `base_path` itself; a handle hashed by the caller
+    // ([`OpenConfig::base_file`]) is refused rather than set aside unread.
+    if cfg.base_file.is_some() {
+        return Err(adapter_err(AdapterError::InvalidField {
+            field: "base_file",
+            detail: "a resident base is opened and hashed from base_path; a pre-hashed handle \
+                     is taken only by a dense base"
+                .to_string(),
+        }));
+    }
+    load_hf_affine_pinned(
         &cfg.spec,
         &cfg.base_path,
         &cfg.base_id,
+        config,
         &cfg.prefix,
         cfg.linears,
         cfg.table,
+        backend.budget(),
+        backend,
     )
     .map_err(|e| match e {
         AdapterError::Core(e) => core_err(e),
@@ -1558,6 +2407,67 @@ impl<B: Backend> StepProvider for TapeStepProvider<B> {
         result
     }
 
+    /// Under [`RowBatch::Off`], 1. Otherwise the count the choice allows (`want` under `Auto`,
+    /// at most `n` under `Rows(n)`), held to what one pass fits: on a provider that has passed a
+    /// pre-flight, by dry runs under the pre-flight's cap ([`TapeStepProvider::row_fits`] lists
+    /// them); a CPU provider that never ran one has no cap to measure against, and its budget
+    /// refuses at the allocation. `Auto` answers the most that fit; `Rows(n)` refuses when its
+    /// count does not fit, never answering fewer.
+    fn batch_rows(&mut self, width: usize, want: usize) -> Result<usize, StepError> {
+        check_batch_request(width, want)?;
+        if width > self.widest {
+            return Err(contract(format!(
+                "a pass of {width} tokens is wider than the {} the tables were built for",
+                self.widest
+            )));
+        }
+        let (count, exact) = match self.row_batch {
+            RowBatch::Off => return Ok(1),
+            RowBatch::Auto => (want, false),
+            RowBatch::Rows(n) => (n.get().min(want), true),
+        };
+        if count == 1 {
+            return Ok(1);
+        }
+        let Some(pass_cap) = self.pass_cap else {
+            self.require_ready()?;
+            return Ok(count);
+        };
+        let fit = self.fit_rows(width, count, pass_cap, exact)?;
+        if exact && fit < count {
+            return Err(contract(format!(
+                "row batch {}: a pass of {count} sequences of {width} tokens does not fit the \
+                 pre-flight's {pass_cap} bytes (dry run: {:?}); budgets refuse, so the run is \
+                 refused rather than run with fewer",
+                self.row_batch.as_string(),
+                self.row_fits.last()
+            )));
+        }
+        Ok(fit)
+    }
+
+    /// One sequence is [`StepProvider::accumulate`]. Under [`RowBatch::Off`] several run row by
+    /// row ([`accumulate_rows`], the per-row path); otherwise they are one pass, which
+    /// [`TapeStepProvider::batch_rows`] must admit whole.
+    fn accumulate_batch(
+        &mut self,
+        jobs: &[SequenceJob<'_>],
+        mode: BankMode,
+        external: Option<&mut HiddenGrad<'_>>,
+    ) -> Result<Vec<f64>, StepError> {
+        if let [job] = jobs {
+            return self.accumulate(job, mode, external).map(|v| vec![v]);
+        }
+        if self.row_batch == RowBatch::Off {
+            return accumulate_rows(self, jobs, mode, external);
+        }
+        let result = self.accumulate_pass(jobs, mode, external);
+        if result.is_err() && mode == BankMode::Overwrite {
+            self.bank.clear();
+        }
+        result
+    }
+
     fn grad_sq_norm(&mut self) -> Result<f64, StepError> {
         self.bank.sq_norm_scanned(&self.backend).map_err(bank_err)
     }
@@ -1588,6 +2498,60 @@ impl<B: Backend> StepProvider for TapeStepProvider<B> {
             )));
         }
         let scale = hyper.grad_scale as f32;
+        if let Some(device_optim) = &self.device_optim_hook {
+            let grads = self.bank.grads_on(&self.backend).map_err(bank_err)?;
+            let mut batch = adamw_batch(
+                &mut self.leaves,
+                &mut self.moments,
+                &grads,
+                &self.leaf_names,
+                &self.leaf_entry,
+                hyper,
+                lr_scale,
+                weight_decay,
+            );
+            check_all_metadata(&mut batch, self.step)
+                .map_err(|e: OptimError| StepError::Backend(e.to_string()))?;
+            device_optim(&self.backend, &mut batch, self.step, scale).map_err(core_err)?;
+            self.bank.clear();
+            self.step += 1;
+            return Ok(());
+        }
+        if let Some(boundary_check) = &self.step_boundary_check_hook {
+            let grads = self.bank.grads_on(&self.backend).map_err(bank_err)?;
+            {
+                let mut batch = adamw_batch(
+                    &mut self.leaves,
+                    &mut self.moments,
+                    &grads,
+                    &self.leaf_names,
+                    &self.leaf_entry,
+                    hyper,
+                    lr_scale,
+                    weight_decay,
+                );
+                check_all_metadata(&mut batch, self.step)
+                    .map_err(|e: OptimError| StepError::Backend(e.to_string()))?;
+            }
+            let mut batch = adamw_batch(
+                &mut self.leaves,
+                &mut self.moments,
+                &grads,
+                &self.leaf_names,
+                &self.leaf_entry,
+                hyper,
+                lr_scale,
+                weight_decay,
+            );
+            // `grad_scale` is applied inside `adamw_step_scaled`, as on the eager path.
+            apply_all_no_sync(&self.backend, &mut batch, self.step, scale)
+                .map_err(|e: OptimError| StepError::Backend(e.to_string()))?;
+            // Validate finiteness at the step boundary before committing `self.step += 1`.
+            boundary_check(&self.backend, &self.leaves, &self.moments).map_err(core_err)?;
+            self.bank.clear();
+            self.step += 1;
+            return Ok(());
+        }
         // Everything that can refuse runs while the bank still holds the sums:
         // the finiteness and shape rule is `check_all`, on the gradients as the
         // clip scale will leave them, and the readback is the norm's (or the
@@ -1602,7 +2566,7 @@ impl<B: Backend> StepProvider for TapeStepProvider<B> {
                 non_finite: s.non_finite,
             })
             .collect();
-        let mut grads = self.bank.grads_on(&self.backend).map_err(bank_err)?;
+        let grads = self.bank.grads_on(&self.backend).map_err(bank_err)?;
         {
             let mut batch = adamw_batch(
                 &mut self.leaves,
@@ -1624,14 +2588,9 @@ impl<B: Backend> StepProvider for TapeStepProvider<B> {
             )
             .map_err(|e: OptimError| StepError::Backend(e.to_string()))?;
         }
-        // `scale_grad` replaces the local handle with a new tensor and writes
-        // nothing the bank holds, so a refusal here leaves the sums in place.
-        if scale != 1.0 {
-            for g in &mut grads {
-                self.backend.scale_grad(g, scale).map_err(core_err)?;
-            }
-        }
-        // Accepted and scaled: the update begins, and the bank gives its sums up.
+        // Accepted: the update begins, and the bank gives its sums up.
+        // `grad_scale` is applied inside `adamw_step_scaled`, avoiding a
+        // separate `scale_grad` pass over every gradient tensor.
         self.bank.clear();
         let mut batch = adamw_batch(
             &mut self.leaves,
@@ -1643,9 +2602,10 @@ impl<B: Backend> StepProvider for TapeStepProvider<B> {
             lr_scale,
             weight_decay,
         );
-        apply_all(&self.backend, &mut batch, self.step)
+        apply_all(&self.backend, &mut batch, self.step, scale)
             .map_err(|e: OptimError| StepError::Backend(e.to_string()))?;
         self.step += 1;
+        self.dequants_last_step = std::mem::take(&mut self.dequants_pending);
         Ok(())
     }
 
@@ -1713,6 +2673,18 @@ impl<B: Backend> StepProvider for TapeStepProvider<B> {
         dir: &Path,
         context: &CheckpointContext,
     ) -> Result<Vec<PathBuf>, StepError> {
+        Ok(self
+            .save_state_with_digests(dir, context)?
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect())
+    }
+
+    fn save_state_with_digests(
+        &mut self,
+        dir: &Path,
+        context: &CheckpointContext,
+    ) -> Result<Vec<(PathBuf, Option<String>)>, StepError> {
         let Trainable::Lora { config, .. } = &self.trainable else {
             return Err(StepError::Unsupported(
                 "the adapter checkpoint holds LoRA entries; the full provider has none".into(),
@@ -1734,8 +2706,11 @@ impl<B: Backend> StepProvider for TapeStepProvider<B> {
             base: self.base_id.clone(),
             entries: self.host_entries()?,
         };
-        write_adapter_checkpoint(dir, &ckpt).map_err(adapter_err)?;
-        Ok(vec![dir.join(ADAPTERS_FILE), dir.join(MOMENTS_FILE)])
+        let files = write_adapter_checkpoint_with_digests(dir, &ckpt).map_err(adapter_err)?;
+        Ok(files
+            .into_iter()
+            .map(|(path, digest)| (path, Some(digest)))
+            .collect())
     }
 
     fn load_state_with(

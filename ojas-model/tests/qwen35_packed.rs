@@ -133,7 +133,7 @@ fn packed_qwen35_negative_isolation_mutating_middle_segment_zero_leak() {
         let grads: Vec<Vec<u32>> = bound2
             .values()
             .into_iter()
-            .map(|v| bits(&to_vec(tape2.grad(*v).unwrap())))
+            .map(|v| bits(&to_vec(tape2.grad(*v).unwrap().present().unwrap())))
             .collect();
         (h_vals, loss_val.to_bits(), grads)
     };
@@ -210,7 +210,7 @@ fn packed_qwen35_loss_and_grads_match_sum_of_independent_segments() {
     let grads_p: Vec<Vec<f32>> = bound_p
         .values()
         .into_iter()
-        .map(|v| to_vec(tape_p.grad(*v).unwrap()))
+        .map(|v| to_vec(tape_p.grad(*v).unwrap().present().unwrap()))
         .collect();
 
     // Run seg0 and seg1 independently and sum losses & gradients.
@@ -236,7 +236,7 @@ fn packed_qwen35_loss_and_grads_match_sum_of_independent_segments() {
         let grads: Vec<Vec<f32>> = bound
             .values()
             .into_iter()
-            .map(|v| to_vec(tape.grad(*v).unwrap()))
+            .map(|v| to_vec(tape.grad(*v).unwrap().present().unwrap()))
             .collect();
         (val, grads)
     };

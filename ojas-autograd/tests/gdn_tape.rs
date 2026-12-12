@@ -70,7 +70,8 @@ fn tape_gradients_are_the_backend_backward_of_an_all_ones_seed() {
         tape.leaf(x.beta.clone()).unwrap(),
     );
     let y = tape.chunked_gdn(q, k, v, g, beta).unwrap();
-    tape.backward(y).unwrap();
+    let ones = t(&b, vec![1.0; B * T * H * DV], &[B, T, H, DV]);
+    tape.backward_with_grad(y, ones.clone()).unwrap();
 
     let inputs = GdnInputs {
         q: &x.q,
@@ -83,7 +84,6 @@ fn tape_gradients_are_the_backend_backward_of_an_all_ones_seed() {
     };
     let fwd = b.chunked_gdn_forward(inputs).unwrap();
     assert_eq!(bits(tape.value(y).unwrap()), bits(&fwd.output));
-    let ones = t(&b, vec![1.0; B * T * H * DV], &[B, T, H, DV]);
     let want = b
         .chunked_gdn_backward(inputs, &fwd.checkpoints, &ones, None)
         .unwrap();
@@ -94,7 +94,11 @@ fn tape_gradients_are_the_backend_backward_of_an_all_ones_seed() {
         ("g", g, &want.g),
         ("beta", beta, &want.beta),
     ] {
-        assert_eq!(bits(tape.grad(var).unwrap()), bits(w), "d{name}");
+        assert_eq!(
+            bits(tape.grad(var).unwrap().present().unwrap()),
+            bits(w),
+            "d{name}"
+        );
     }
     assert!(want.initial_state.is_none());
 }
@@ -113,7 +117,8 @@ fn a_variable_used_as_q_and_k_gets_both_gradients() {
         tape.leaf(x.beta.clone()).unwrap(),
     );
     let y = tape.chunked_gdn(qk, qk, v, g, beta).unwrap();
-    tape.backward(y).unwrap();
+    let ones = t(&b, vec![1.0; B * T * H * DV], &[B, T, H, DV]);
+    tape.backward_with_grad(y, ones.clone()).unwrap();
 
     let inputs = GdnInputs {
         q: &x.q,
@@ -125,11 +130,10 @@ fn a_variable_used_as_q_and_k_gets_both_gradients() {
         cu_seqlens: None,
     };
     let fwd = b.chunked_gdn_forward(inputs).unwrap();
-    let ones = t(&b, vec![1.0; B * T * H * DV], &[B, T, H, DV]);
     let want = b
         .chunked_gdn_backward(inputs, &fwd.checkpoints, &ones, None)
         .unwrap();
     let sum = b.residual_add_forward(&want.q, &want.k).unwrap();
     // The record hands `q`'s gradient over first, then `k`'s is added to it.
-    assert_eq!(bits(tape.grad(qk).unwrap()), bits(&sum));
+    assert_eq!(bits(tape.grad(qk).unwrap().present().unwrap()), bits(&sum));
 }

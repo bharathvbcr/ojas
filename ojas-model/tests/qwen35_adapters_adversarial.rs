@@ -72,6 +72,7 @@ fn checkpoint(step: u64) -> AdapterCheckpoint {
         base: BaseIdentity {
             file_name: "model.safetensors".to_string(),
             sha256: BASE.to_string(),
+            shards: Vec::new(),
             quantizer: None,
         },
         entries: vec![

@@ -23,7 +23,7 @@ mod common;
 use common::*;
 use ojas_core::{BackendCore, BackendModule, GdnForward, GdnGrad, GdnInputs, OjasError, Tensor};
 use ojas_test_support::close::assert_normwise;
-use ojas_wgpu::WgpuBackend;
+use ojas_wgpu::{GdnWgpuKernel, WgpuBackend};
 
 const BOUND: f64 = 2.0e-4;
 
@@ -520,9 +520,11 @@ fn key_or_value_dims_past_the_kernels_are_refused_and_record_nothing() {
     }
 }
 
-/// The backward's state replay holds B * H * 64 * Dk * Dv f32: 33 heads of
-/// 128 x 128 is 138 MB, past the 128 MiB binding of a default-limit device.
-/// The refusal is CapacityExceeded, before anything is allocated or recorded.
+/// The sequential backward's state replay holds B * H * 64 * Dk * Dv f32:
+/// 33 heads of 128 x 128 is 138 MB, past the 128 MiB binding of a default-limit
+/// device. The refusal is CapacityExceeded, before anything is allocated or
+/// recorded. (The default Chunked WY backward eliminates the 138 MB replay
+/// buffer and fits comfortably.)
 #[test]
 fn a_replay_buffer_past_the_binding_size_is_refused_up_front() {
     let g = capped(65535);
@@ -532,7 +534,8 @@ fn a_replay_buffer_past_the_binding_size_is_refused_up_front() {
     let ck = put(&g, &rnd(&[b, h, 1, dk, dv], 1201, 1.0));
     let d_o = put(&g, &rnd(&[b, t, h, dv], 1202, 1.0));
     let live = g.budget().live_bytes().unwrap();
-    let r = g.chunked_gdn_backward(x.inputs(false), &ck, &d_o, None);
+    let r =
+        g.chunked_gdn_backward_with(GdnWgpuKernel::Sequential, x.inputs(false), &ck, &d_o, None);
     assert!(
         matches!(r, Err(OjasError::CapacityExceeded { .. })),
         "{r:?}"
@@ -543,6 +546,72 @@ fn a_replay_buffer_past_the_binding_size_is_refused_up_front() {
         "nothing was allocated"
     );
     assert!(g.sync().is_ok(), "a refusal records nothing");
+}
+
+#[test]
+fn chunked_wy_cross_composes_checkpoints_with_sequential_and_respects_budget() {
+    let g = fresh();
+    g.sync().unwrap();
+    let c = cpu();
+    let (b, t, h, dk, dv) = (1, 70, 2, 16, 16);
+    let x = problem(b, t, h, dk, dv, 1400);
+    let d_o = rnd(&[b, t, h, dv], 1401, 1.0);
+    let d_fin = rnd(&[b, h, dk, dv], 1402, 1.0);
+    let want = run(&c, &x, true, &d_o, Some(&d_fin));
+    let dx = x.map(|t| put(&g, t));
+    let (dd_o, dd_fin) = (put(&g, &d_o), put(&g, &d_fin));
+
+    let chk_fwd = g
+        .chunked_gdn_forward_with(GdnWgpuKernel::Chunked, dx.inputs(true))
+        .unwrap();
+    let seq_bwd_from_chk = g
+        .chunked_gdn_backward_with(
+            GdnWgpuKernel::Sequential,
+            dx.inputs(true),
+            &chk_fwd.checkpoints,
+            &dd_o,
+            Some(&dd_fin),
+        )
+        .unwrap();
+    compare(
+        "chk_fwd->seq_bwd",
+        &g,
+        (&chk_fwd, &seq_bwd_from_chk),
+        (&want.0, &want.1),
+    );
+
+    let seq_fwd = g
+        .chunked_gdn_forward_with(GdnWgpuKernel::Sequential, dx.inputs(true))
+        .unwrap();
+    let chk_bwd_from_seq = g
+        .chunked_gdn_backward_with(
+            GdnWgpuKernel::Chunked,
+            dx.inputs(true),
+            &seq_fwd.checkpoints,
+            &dd_o,
+            Some(&dd_fin),
+        )
+        .unwrap();
+    compare(
+        "seq_fwd->chk_bwd",
+        &g,
+        (&seq_fwd, &chk_bwd_from_seq),
+        (&want.0, &want.1),
+    );
+    g.sync().unwrap();
+
+    // Tight budget refuses Chunked WY scratch allocation cleanly without recording.
+    let ctx = ojas_wgpu::WgpuContext::open().expect("wgpu adapter");
+    let tight = WgpuBackend::with_context(ctx, ojas_core::Budget::new(128 * 1024));
+    let tx = x.map(|t| put(&tight, t));
+    let live = tight.budget().live_bytes().unwrap();
+    let r = tight.chunked_gdn_forward(tx.inputs(true));
+    assert!(
+        matches!(r, Err(OjasError::CapacityExceeded { .. })),
+        "expected CapacityExceeded under tight budget, got {r:?}"
+    );
+    assert_eq!(tight.budget().live_bytes().unwrap(), live);
+    assert!(tight.sync().is_ok());
 }
 
 /// One token, Dk = Dv = 1: s0 = 0, g = 88 (exp = 1.65e38), beta = 0, v = 0,
