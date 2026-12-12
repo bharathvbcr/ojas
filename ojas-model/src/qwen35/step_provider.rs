@@ -686,7 +686,13 @@ fn gather<B: Backend>(
 /// combined backward and writes no gradient anywhere real.
 fn refuse_unseedable<K: Backend>(backend: &K, seed: f32, budget: &Budget) -> Result<(), OjasError> {
     let mut probe = Tape::new(backend);
-    let leaf = probe.leaf(Tensor::from_f32(&[0.0], &[1], budget)?)?;
+    let zero = Tensor::from_f32(&[0.0], &[1], budget)?;
+    let zero = if backend.id() == BackendId::Cpu {
+        zero
+    } else {
+        backend.upload(&zero)?
+    };
+    let leaf = probe.leaf(zero)?;
     probe.backward_seeded(leaf, seed)
 }
 
@@ -837,6 +843,11 @@ fn run_pass<K: Backend>(
             .into());
         }
         let dh = Tensor::from_f32(&dh, &[1, m * d], &budget)?;
+        let dh = if backend.id() == BackendId::Cpu {
+            dh
+        } else {
+            backend.upload(&dh)?
+        };
         let w = tape.frozen_leaf(dh)?;
         let x = tape.reshape(hv, &[1, m * d])?;
         Some(tape.linear(x, w)?)
@@ -856,7 +867,13 @@ fn run_pass<K: Backend>(
             let mut root: Option<Var> = e;
             for &(c, seed) in terms {
                 refuse_unseedable(backend, seed, &budget)?;
-                let k = tape.frozen_leaf(Tensor::from_f32(&[seed], &[1, 1], &budget)?)?;
+                let k_host = Tensor::from_f32(&[seed], &[1, 1], &budget)?;
+                let k_placed = if backend.id() == BackendId::Cpu {
+                    k_host
+                } else {
+                    backend.upload(&k_host)?
+                };
+                let k = tape.frozen_leaf(k_placed)?;
                 let c = tape.reshape(c, &[1, 1])?;
                 let scaled = tape.mul(k, c)?;
                 root = Some(match root {

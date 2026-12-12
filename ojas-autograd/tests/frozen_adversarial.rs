@@ -513,12 +513,12 @@ fn a_backend_without_the_override_runs_the_trait_default_correctly() {
                 Resident::host()
             };
             let mut tp = Tape::new(backend);
-            let x = tp.leaf(t(&budget, 1, &[5, 12])).unwrap();
+            let x = common::place_leaf(&mut tp, t(&budget, 1, &[5, 12])).unwrap();
             let wv = t(&budget, 2, &[7, 12]);
             let w = if frozen {
-                tp.frozen_leaf(wv).unwrap()
+                common::place_frozen_leaf(&mut tp, wv).unwrap()
             } else {
-                tp.leaf(wv).unwrap()
+                common::place_leaf(&mut tp, wv).unwrap()
             };
             let y = tp.linear(x, w).unwrap();
             let ones = ones_like(&tp, y);

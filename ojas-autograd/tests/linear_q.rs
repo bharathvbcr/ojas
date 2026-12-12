@@ -72,8 +72,11 @@ fn weights(spec: AffineSpec, budget: &Budget) -> Weights {
 
 fn x_leaf<B: Backend>(tape: &mut Tape<B>) -> Var {
     let budget = tape.backend().budget().clone();
-    tape.leaf(Tensor::from_f32(&vals(7, ROWS * D0, -1.0, 1.0), &[ROWS, D0], &budget).unwrap())
-        .unwrap()
+    common::place_leaf(
+        tape,
+        Tensor::from_f32(&vals(7, ROWS * D0, -1.0, 1.0), &[ROWS, D0], &budget).unwrap(),
+    )
+    .unwrap()
 }
 
 /// The result `(y2 bits, dx bits)` of the two-layer chain over packed weights, optionally with

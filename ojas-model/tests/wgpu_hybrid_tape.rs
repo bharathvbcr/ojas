@@ -131,7 +131,14 @@ fn run<Bk: Backend>(be: Bk, gates: bool, checkpoint: bool) -> Vec<Vec<f32>> {
     let mut t = Tape::new(be);
     let v: Vec<Var> = leaves(gates)
         .into_iter()
-        .map(|x| t.leaf(x).unwrap())
+        .map(|x| {
+            let x = if t.backend().id() == ojas_core::BackendId::Cpu {
+                x
+            } else {
+                t.backend().upload(&x).unwrap()
+            };
+            t.leaf(x).unwrap()
+        })
         .collect();
     let y = if checkpoint {
         t.checkpoint(|t| layer(t, &v, gates).map(|y| vec![y]))

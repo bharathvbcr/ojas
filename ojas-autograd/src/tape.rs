@@ -948,9 +948,10 @@ impl<B: Backend> Tape<B> {
         self.backward_ran = false;
     }
 
-    /// Record a leaf. A host tensor on a device backend is uploaded first.
+    /// Record a leaf. On non-CPU backends, `value` must already be resident on
+    /// `self.backend` (otherwise returns [`OjasError::Placement`]).
     pub fn leaf(&mut self, value: Tensor) -> Result<Var, OjasError> {
-        let value = self.place(value)?;
+        self.check_placed("Tape::leaf", &value)?;
         Ok(self.push(value, Rec::Leaf))
     }
 
@@ -970,10 +971,27 @@ impl<B: Backend> Tape<B> {
     ///
     /// Frozen is per record, not per tensor: the same tensor recorded
     /// again with [`Tape::leaf`] is a separate trainable leaf. Like any
-    /// leaf it is refused inside a [`Tape::checkpoint`] body.
+    /// leaf it is refused inside a [`Tape::checkpoint`] body. On non-CPU
+    /// backends, `value` must already be resident on `self.backend` (otherwise
+    /// returns [`OjasError::Placement`]).
     pub fn frozen_leaf(&mut self, value: Tensor) -> Result<Var, OjasError> {
-        let value = self.place(value)?;
+        self.check_placed("Tape::frozen_leaf", &value)?;
         Ok(self.push(value, Rec::Frozen))
+    }
+
+    /// Verify that `tensor` is resident on `self.backend` (host for
+    /// [`BackendId::Cpu`], `Some(self.backend.id())` for device backends).
+    fn check_placed(&self, op: &'static str, tensor: &Tensor) -> Result<(), OjasError> {
+        let expected = (self.backend.id() != BackendId::Cpu).then_some(self.backend.id());
+        let found = tensor.device();
+        if found != expected {
+            return Err(OjasError::Placement {
+                op,
+                expected,
+                found,
+            });
+        }
+        Ok(())
     }
 
     /// Whether node `index` is a frozen leaf or a reshape or permute view
@@ -989,9 +1007,10 @@ impl<B: Backend> Tape<B> {
     }
 
     /// Make `tensor` resident on the backend. The CPU path keeps the tensor
-    /// exactly as given.
+    /// exactly as given, and a tensor already on `self.backend` is kept
+    /// without invoking [`ojas_core::BackendCore::upload`].
     fn place(&self, tensor: Tensor) -> Result<Tensor, OjasError> {
-        if self.backend.id() == BackendId::Cpu {
+        if self.backend.id() == BackendId::Cpu || tensor.device() == Some(self.backend.id()) {
             Ok(tensor)
         } else {
             self.backend.upload(&tensor)
@@ -1492,12 +1511,14 @@ impl<B: Backend> Tape<B> {
     ) -> Result<(Var, Option<RunningStats>), OjasError> {
         const OP: &str = "Tape::batch_norm2d";
         let (x, w, b) = (self.index(x, OP)?, self.index(w, OP)?, self.index(b, OP)?);
+        self.check_placed(OP, running_mean)?;
+        self.check_placed(OP, running_var)?;
         let rec = Rec::BatchNorm2d {
             x,
             w,
             b,
-            running_mean: self.place(running_mean.clone())?,
-            running_var: self.place(running_var.clone())?,
+            running_mean: running_mean.clone(),
+            running_var: running_var.clone(),
             training,
             momentum,
             eps,
