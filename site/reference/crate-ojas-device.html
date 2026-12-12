@@ -151,7 +151,9 @@
 <p><code>ojas-device</code> provides hardware device enumeration, host resource probing, memory planning (<code>ResourcePolicy</code>), and strict error propagation for hardware accelerators across <strong>ojas</strong>.</p>
 <hr>
 <h2 id="device-enumeration--fallback-policy">Device Enumeration &amp; Fallback Policy <a class="anchor" href="#device-enumeration--fallback-policy" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" aria-labelledby="diagram-1-title"><pre class="mermaid">flowchart TD
+    accTitle: Hardware device kinds and strict DeviceError taxonomy
+    accDescr: Lists the five device kinds—CPU, Metal, Vulkan, CUDA, and HIP—alongside explicit DeviceError variants that refuse unavailable or mismatched hardware without falling back to CPU.
     subgraph Enumeration[&#34;Hardware Device Kinds&#34;]
         CPU[&#34;Device::Cpu&#34;]
         Metal[&#34;Device::Metal&#34;]
@@ -168,7 +170,7 @@
     end
 
     HIP -.-&gt;|Feature hip disabled| NotCompiled
-    Metal -.-&gt;|&#34;Non-macOS build (ojas-metal returns OjasError::Unsupported)&#34;| MetalOff[&#34;not a DeviceError&#34;]</pre></figure>
+    Metal -.-&gt;|&#34;Non-macOS build (ojas-metal returns OjasError::Unsupported)&#34;| MetalOff[&#34;not a DeviceError&#34;]</pre><figcaption id="diagram-1-title">Hardware device kinds and strict DeviceError taxonomy</figcaption></figure>
 <hr>
 <h2 id="host-probing--resource-planning">Host Probing &amp; Resource Planning <a class="anchor" href="#host-probing--resource-planning" aria-label="Link to this section">#</a></h2>
 <p><code>probe_system()</code> reads the machine once: memory, CPU topology, caches, memory architecture and pressure. Every field is a <code>MemoryReport</code>: <code>Known(n)</code> when a probe read it, <code>Unknown</code> when it could not. Nothing is filled in from a table.</p>
@@ -186,7 +188,9 @@
 </tbody></table></div>
 <p>Windows and other targets build and report <code>Unknown</code> for everything except the usable CPU count.</p>
 <p>Copy bandwidth is <strong>not</strong> measured at startup. <code>measure_bandwidth(&amp;BandwidthConfig)</code> copies one buffer into another on 1 and on N threads and keeps the fastest of several repetitions. Allocation is fallible and capped at 64 MiB per buffer for every caller (two buffers, shared by the threads; <code>for_profile</code> may use less, down to 1/16 of available memory), wall time is capped, and the 1-minute load average is recorded so a figure taken on a busy machine reads as a lower bound. <code>cached_bandwidth</code> keeps the first successful measurement for the process; a refusal is not kept.</p>
-<figure class="diagram"><pre class="mermaid">flowchart LR
+<figure class="diagram" aria-labelledby="diagram-2-title"><pre class="mermaid">flowchart LR
+    accTitle: System probing and ResourcePlan derivation flow
+    accDescr: Feeds probe_system host memory, CPU topology, and memory pressure metrics together with optional bandwidth measurement and GPU memory probes into ResourcePlan derive to compute budgets, thread ceilings, device room, and GEMM cache blocks.
     subgraph Probe[&#34;probe_system()&#34;]
         Mem[&#34;HostMemory\n(RAM, cgroup limit and room)&#34;]
         Cpu[&#34;CpuTopology\n(clusters, caches, quota)&#34;]
@@ -202,7 +206,7 @@
     end
     Probe --&gt; Plan
     BW --&gt; Plan
-    GPU --&gt; Plan</pre></figure>
+    GPU --&gt; Plan</pre><figcaption id="diagram-2-title">System probing and ResourcePlan derivation flow</figcaption></figure>
 <p>The plan never widens the caller&#39;s request:</p>
 <ul>
 <li><code>budget_bytes</code> is the caller&#39;s budget cut by total RAM, available RAM, the cgroup limit, and the cgroup room. Under <code>MemoryPressure::Critical</code>, <code>budget_bytes</code> is cut to <code>0</code> (critical pressure admits no new allocations).

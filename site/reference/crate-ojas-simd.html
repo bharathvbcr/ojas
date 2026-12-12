@@ -153,7 +153,9 @@
 </aside>
 <hr>
 <h2 id="architecture--simd-dispatch">Architecture &amp; SIMD Dispatch <a class="anchor" href="#architecture--simd-dispatch" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" aria-labelledby="diagram-1-title"><pre class="mermaid">flowchart TD
+    accTitle: ojas-simd GEMM runtime dispatch across Accelerate, NEON, AVX2, and portable kernels
+    accDescr: Routes matrix multiplication requests by size on macOS to Apple Accelerate BLAS for large products or to Backend detect, which selects ARM64 NEON, x86_64 AVX2 with FMA, or portable mul_add fallback kernels.
     subgraph Caller[&#34;ojas-cpu / High-Level Kernels&#34;]
         Req[&#34;Matrix Multiplication Request\nC[m, n] = A[m, k] @ B[k, n]&#34;]
     end
@@ -187,12 +189,14 @@
     AppleBLAS --&gt; C
     NEON --&gt; C
     AVX2 --&gt; C
-    Portable --&gt; C</pre></figure>
+    Portable --&gt; C</pre><figcaption id="diagram-1-title">ojas-simd GEMM runtime dispatch across Accelerate, NEON, AVX2, and portable kernels</figcaption></figure>
 <hr>
 <h2 id="determinism-contract-sgemm-tile-sgemm-tile-with">Determinism Contract (<code>sgemm_tile</code>, <code>sgemm_tile_with</code>) <a class="anchor" href="#determinism-contract-sgemm-tile-sgemm-tile-with" aria-label="Link to this section">#</a></h2>
 <p>Each output element in <code>sgemm_tile</code> evaluates an uninterrupted fused multiply-add (FMA) chain in strictly ascending inner-product index $p$:</p>
 <p>$$\text{acc} = \begin{cases} C[i, j] &amp; \text{if accumulate} \\ +0.0 &amp; \text{otherwise} \end{cases}$$ $$\text{for } p = 0 \dots k-1: \quad \text{acc} = \text{fma}(A[i, p], B[p, j], \text{acc})$$ $$C[i, j] = \text{acc}$$</p>
-<figure class="diagram"><pre class="mermaid">sequenceDiagram
+<figure class="diagram" aria-labelledby="diagram-2-title"><pre class="mermaid">sequenceDiagram
+    accTitle: Deterministic single-rounding FMA accumulation order in sgemm_tile
+    accDescr: Steps through ascending p from 0 to k-1 loading row A and column B elements into a SIMD FMA lane with single rounding per multiply-add before storing the final accumulator to output C.
     autonumber
     participant A as Row A[i, :]
     participant B as Col B[:, j]
@@ -205,7 +209,7 @@
         B-&gt;&gt;FMA: Load B[p, j]
         FMA-&gt;&gt;FMA: acc = fma(A[i, p], B[p, j], acc) [single rounding]
     end
-    FMA-&gt;&gt;C: Store final acc</pre></figure>
+    FMA-&gt;&gt;C: Store final acc</pre><figcaption id="diagram-2-title">Deterministic single-rounding FMA accumulation order in sgemm_tile</figcaption></figure>
 <h3 id="determinism-guarantees">Determinism Guarantees <a class="anchor" href="#determinism-guarantees" aria-label="Link to this section">#</a></h3>
 <ul>
 <li><strong>Independent SIMD Chains:</strong> Every SIMD lane executes an independent FMA chain without cross-lane reductions, guaranteeing that the bitwise result depends only on the corresponding row of $A$ and column of $B$.

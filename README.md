@@ -98,6 +98,8 @@ ojas is engineered from first principles with radical architectural guarantees:
 
 ```mermaid
 flowchart TD
+    accTitle: Legacy deep learning framework issues mapped to ojas architectural guarantees
+    accDescr: Contrasts six pain points of legacy frameworks—seed drift, silent CPU fallback, memory clamping, Python runtime overhead, integer overflow, and opaque C++ internals—against six explicit guarantees in ojas.
     subgraph PyTorchTF["Legacy Frameworks (PyTorch / TensorFlow)"]
         L1["Implicit Global State & Seed Drift"]
         L2["Silent CPU Fallback on Missing GPU\n(Hides deployment bottlenecks)"]
@@ -137,6 +139,8 @@ ojas is structured as a modular stack of focused, single-responsibility crates:
 
 ```mermaid
 flowchart TD
+    accTitle: Full ojas workspace architecture and modular compute extensions
+    accDescr: Maps Go, Rust, and C applications through gusset and ojas-capi into high-level model, autograd, training, inference, and clustering crates, core substrates, hardware compute backends, and external tessl and sparsl extensions.
     subgraph Applications["User Applications & Service APIs"]
         GoApp["Go Services & Applications\n(github.com/bharathvbcr/ojas/go)"]
         RustApp["Rust Binaries, Services & CLIs"]
@@ -209,6 +213,8 @@ flowchart TD
 
 ```mermaid
 flowchart LR
+    accTitle: Zero-copy tensor slicing over shared Arc storage
+    accDescr: Shows a parent tensor view at byte offset 0 and a narrowed child view at byte offset 1024 sharing the same underlying active storage region without copying data.
     subgraph Storage["Shared Storage (Arc<Storage>: typed host Vec, device or mapped buffer)"]
         Pad["Leading Offset [0 .. byte_offset)"]
         Active["Active Tensor Slices [byte_offset .. byte_offset + active_bytes)"]
@@ -239,6 +245,8 @@ flowchart LR
 
 ```mermaid
 flowchart LR
+    accTitle: Reverse-mode autograd forward tape and backward adjoint pass
+    accDescr: Illustrates forward execution from leaf variables through linear and activation ops to loss, followed by reverse-mode adjoint propagation from a unit loss seed to accumulate weight and input gradients.
     subgraph ForwardTape["Forward Execution"]
         x["Var x"] --> op1["Op: Linear(x, W)"]
         W["Var W"] --> op1
@@ -269,6 +277,8 @@ flowchart LR
 
 ```mermaid
 flowchart TD
+    accTitle: Explicit device selection and refusal paths in Go LoadModel
+    accDescr: Branches on opts.Device to configure single-thread, parallel, or auto CPU sessions or probe Metal and wgpu hardware, returning an explicit error instead of silently falling back to CPU when a GPU is unavailable.
     LoadOn["Go LoadModel(ctx, path, LoadOptions)"] --> Kind{"opts.Device"}
 
     Kind -->|DeviceCPU| CPU["CpuBackend (1 thread)"]
@@ -319,6 +329,8 @@ Model parameters are automatically partitioned across two distinct optimizers ba
 
 ```mermaid
 flowchart TD
+    accTitle: Dual optimizer architecture routing parameters to Muon and AdamW
+    accDescr: Partitions model parameters so 2D weight matrices are optimized by Muon NS5 with Newton-Schulz orthogonalization and 1D vectors, embeddings, norms, and biases are optimized by AdamW.
     subgraph ModelParams["Model Parameter Topology"]
         Matrices["2D Weight Matrices (Rank >= 2)\n- Attention Q, K, V, Out Projections\n- SwiGLU Gate, Up, Down Projections\n- Attention Gate Matrix"]
         Vectors["1D Vectors & Embeddings (Rank < 2)\n- Token / LM Head Embeddings\n- RMSNorm Scale Weights\n- Attention Gate Biases\n- Value Residual Lambdas"]
@@ -348,6 +360,8 @@ flowchart TD
 
 ```mermaid
 sequenceDiagram
+    accTitle: In-process Go to Rust training step sequence through gusset and ojas-capi
+    accDescr: Traces a Go TrainStep call through libgusset.a, ojas-capi with panic isolation, and ojas-model Trainer onto the session backend, returning only the scalar loss and serialized StepResult stats.
     autonumber
     participant Go as Go Application (go/api.go)
     participant Gusset as Worker Pool (libgusset.a)
@@ -377,6 +391,8 @@ The v1 target is the **124M parameter nanolab default GPT** (12 layers, width 76
 
 ```mermaid
 flowchart TD
+    accTitle: nanolab default GPT transformer layer architecture
+    accDescr: Follows input activations through pre-RMSNorm, QKV projections, per-head QK-norm, half-split RoPE, value residual blending, causal SDPA, per-head sigmoid gating, output projection, residual addition, post-RMSNorm, SwiGLU MLP, and final residual addition.
     subgraph TransformerBlock["nanolab GPT Transformer Layer"]
         In["Input x [B, T, D]"] --> Norm1["RMSNorm (eps = 1e-6)"]
         

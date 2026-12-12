@@ -151,7 +151,9 @@
 <p><code>ojas-data</code> provides token streaming from pre-tokenized binary datasets, image dataset ingestion (MNIST, CIFAR-10), counter-based deterministic pseudo-random number generators, and GPT-2 byte-pair encoding (BPE) tokenization routines.</p>
 <hr>
 <h2 id="data-pipeline-architecture">Data Pipeline Architecture <a class="anchor" href="#data-pipeline-architecture" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" aria-labelledby="diagram-1-title"><pre class="mermaid">flowchart TD
+    accTitle: ojas-data ingestion, sampling, and batching pipeline
+    accDescr: Connects on-disk FineWeb token binaries, headerless windows, and MNIST or CIFAR-10 image sets through token validation, deterministic CounterRng, BPE mapping, and batch samplers to produce u32 token and f32 image training batches.
     subgraph Storage[&#34;On-Disk Dataset Sources&#34;]
         FineWeb[&#34;FineWeb Binary Files (.bin)\n- 1,024-byte header (256 little-endian i32 words) with magic\n- Stream of u16 or u32 token IDs&#34;]
         RawWindows[&#34;Headerless Token Windows (u16 or u32)&#34;]
@@ -179,12 +181,14 @@
     BPE -.-&gt; Tokens
     Tokens --&gt; Sampler
     Sampler --&gt; OutTokens
-    ImageEngine --&gt; OutImages</pre></figure>
+    ImageEngine --&gt; OutImages</pre><figcaption id="diagram-1-title">ojas-data ingestion, sampling, and batching pipeline</figcaption></figure>
 <p><code>BatchSampler</code> covers <code>W = (len - 1) / T</code> windows; window <code>k</code> is tokens <code>[kT, kT + T]</code>, <code>x</code> its first <code>T</code> and <code>y</code> its last <code>T</code>. Each epoch visits every window once in an order keyed by <code>(seed, epoch)</code> (a Feistel permutation over <code>CounterRng</code>, so no per-epoch table). A batch that runs past the end of an epoch continues into the next one. The checkpoint&#39;s <code>DataCursor</code> stores the epoch in <code>shard</code> and the next window&#39;s ordinal in <code>token_index</code>. nanolab&#39;s batcher instead draws starts uniformly with replacement; this sampler does not reproduce that stream.</p>
 <p>Image datasets (<code>ImageSet::from_mnist</code>, <code>ImageSet::from_cifar10</code>) decode streamed binary pixel arrays directly under <code>Budget</code> limits, widening <code>u8</code> pixels to <code>f32</code> during <code>ImageBatchSampler::next_batch</code> in NCHW order with labels as <code>u32</code>. Pre-computed 256-entry <code>Normalization</code> tables apply channel-wise <code>(p / 255 - mean) / std</code> with zero runtime transcendental operations.</p>
 <hr>
 <h2 id="deterministic-counter-based-rng">Deterministic Counter-Based RNG <a class="anchor" href="#deterministic-counter-based-rng" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">flowchart LR
+<figure class="diagram" aria-labelledby="diagram-2-title"><pre class="mermaid">flowchart LR
+    accTitle: Deterministic counter-based SplitMix64 RNG data flow
+    accDescr: Feeds an explicit u64 seed and u64 counter state into SplitMix64 bit mixing to produce a deterministic stream of uniform floats and token indices.
     subgraph RNGState[&#34;RNG State Invariants&#34;]
         Seed[&#34;seed: u64&#34;]
         Counter[&#34;counter state: u64 (SplitMix64 state)&#34;]
@@ -200,7 +204,7 @@
 
     Seed --&gt; Permute
     Counter --&gt; Permute
-    Permute --&gt; Rands</pre></figure>
+    Permute --&gt; Rands</pre><figcaption id="diagram-2-title">Deterministic counter-based SplitMix64 RNG data flow</figcaption></figure>
 <aside class="alert alert-note"><p class="alert-title">Note</p><p>Unlike standard global RNG state (which causes nondeterministic outputs when threads interleave), counter-based RNG state evaluates purely as a function of <code>(seed, epoch, index)</code> (<code>rng.rs</code> <code>counter_stream</code>). Successive executions produce bit-identical training batches regardless of thread scheduling.</p>
 </aside>
 <hr>

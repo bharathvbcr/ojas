@@ -154,7 +154,9 @@
 </aside>
 <hr>
 <h2 id="architectural-role">Architectural Role <a class="anchor" href="#architectural-role" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" aria-labelledby="diagram-1-title"><pre class="mermaid">flowchart TD
+    accTitle: ojas-kernels architectural role and crate dependencies
+    accDescr: Shows ojas-wgpu and RNG consumer crates depending on ojas-kernels for launch geometry, WGSL shader sources, parity test helpers, and SplitMix64, while ojas-kernels builds on ojas-core.
     subgraph Consumers[&#34;Crates that depend on it (Cargo.toml)&#34;]
         WGPU[&#34;ojas-wgpu (WgpuBackend)&#34;]
         Rng2[&#34;ojas-autograd, ojas-infer, ojas-data, ojas-model (SplitMix64)&#34;]
@@ -173,11 +175,13 @@
 
     WGPU --&gt; KernelSubstrate
     Rng2 --&gt; KernelSubstrate
-    KernelSubstrate --&gt; OjasCore</pre></figure>
+    KernelSubstrate --&gt; OjasCore</pre><figcaption id="diagram-1-title">ojas-kernels architectural role and crate dependencies</figcaption></figure>
 <hr>
 <h2 id="geometry--workgroup-tiling">Geometry &amp; Workgroup Tiling <a class="anchor" href="#geometry--workgroup-tiling" aria-label="Link to this section">#</a></h2>
 <p>Execution grid dimensions are computed dynamically based on hardware limits and operator topologies:</p>
-<figure class="diagram"><pre class="mermaid">flowchart LR
+<figure class="diagram" aria-labelledby="diagram-2-title"><pre class="mermaid">flowchart LR
+    accTitle: GEMM matrix tiling and GPU workgroup grid calculation
+    accDescr: Maps output matrix dimensions M and N through gemm_grid tile sizing of 64 or 128 into 3D workgroup dispatch counts for x, y, and z.
     subgraph MatrixInput[&#34;Matrix C[M, N]&#34;]
         Dims[&#34;M rows, N cols&#34;]
     end
@@ -193,7 +197,7 @@
     end
 
     Dims --&gt; Tiling
-    Tiling --&gt; GPUGrid</pre></figure>
+    Tiling --&gt; GPUGrid</pre><figcaption id="diagram-2-title">GEMM matrix tiling and GPU workgroup grid calculation</figcaption></figure>
 <h3 id="key-geometric-invariants">Key Geometric Invariants <a class="anchor" href="#key-geometric-invariants" aria-label="Link to this section">#</a></h3>
 <ul>
 <li><strong><code>ATTENTION_MAX_HEAD_DIM = 256</code>:</strong> This is WGSL&#39;s limit only (one <code>@workgroup_size</code> invocation per head dimension, and WebGPU guarantees 256); Metal&#39;s causal forward is built at 512 (<code>ojas_core::METAL_MAX_HEAD_DIM</code>), so the constants differ on purpose until ft-6964cdbd unifies them. The tiled attention template is instantiated for padded head widths 16, 32, 64, 128 and 256; a wider head is refused with <code>OjasError::UnsupportedHeadDim</code>. <code>attention_tiles</code> picks the forward row/key blocks and the backward block that fit the device&#39;s workgroup storage (every width fits 16 KiB), with <code>ATTENTION_PARTS = 4</code> lanes per row. <code>attention_module</code> (<code>source.rs</code>) expands thread-private array accumulators into explicit register variables (<code>acc0..</code>, <code>dk0..</code>, <code>dv0..</code>, <code>fdot0..</code>, <code>dpdot0..</code>, <code>sdot0..</code>, <code>ksdot0..</code>, <code>kdpdot0..</code>, <code>q_reg0..</code>), inverts inner dot-product loops from <code>(c, d4)</code> to <code>(d4, c)</code> so each <code>Q</code>/<code>dO</code>/<code>K</code> <code>vec4&lt;f32&gt;</code> slice is loaded once and reused across keys in the tile with unchanged per-key accumulation order (<code>d4 = 0..DP4</code>), and in <code>attn_bwd_dkv</code> keeps each query block&#39;s <code>Q</code> in registers (<code>q_reg0..</code>), so after the <code>dO</code> pass <code>b_a</code> is refilled from registers rather than read again from global memory.
@@ -205,7 +209,9 @@
 </ul>
 <hr>
 <h2 id="shader-catalog--dispatch-modules">Shader Catalog &amp; Dispatch Modules <a class="anchor" href="#shader-catalog--dispatch-modules" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" aria-labelledby="diagram-3-title"><pre class="mermaid">flowchart TD
+    accTitle: WGSL shader catalog and module assembly pipeline
+    accDescr: Feeds common, affine, GEMM, attention, and cached attention WGSL sources into wgsl_module, which injects shared declarations, concatenates kernel code, and returns a module ready for naga validation.
     subgraph Shaders[&#34;Shader Distribution Pipeline&#34;]
         direction TB
         Common[&#34;common.wgsl\nParameter words, fault word, first-fault record&#34;]
@@ -225,7 +231,7 @@
     AffineWGSL --&gt; Assembly
     GemmWGSL --&gt; Assembly
     AttnWGSL --&gt; Assembly
-    CachedWGSL --&gt; Assembly</pre></figure>
+    CachedWGSL --&gt; Assembly</pre><figcaption id="diagram-3-title">WGSL shader catalog and module assembly pipeline</figcaption></figure>
 <hr>
 <h2 id="parity-verification-harness-harnessrs">Parity Verification Harness (<code>harness.rs</code>) <a class="anchor" href="#parity-verification-harness-harnessrs" aria-label="Link to this section">#</a></h2>
 <p><code>linear_close</code> runs <code>linear_forward</code> on two backends from the same deterministic inputs (<code>splitmix_f32</code>), moving data with each backend&#39;s own <code>upload</code> and <code>download</code>, so a device backend runs its kernel. <code>ojas-wgpu/tests/parity.rs</code> calls it against <code>ojas-cpu</code>.</p>

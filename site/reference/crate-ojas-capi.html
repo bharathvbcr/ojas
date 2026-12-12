@@ -177,7 +177,9 @@
 <p>Preflight validation: <code>preflight</code> verifies that the model spec&#39;s <code>head_dim</code> is supported by Metal (if Metal is requested) and that total parameter bytes fit the session budget before any device opens or weights are read from disk.</p>
 <hr>
 <h2 id="calls-and-the-model-lock">Calls and the model lock <a class="anchor" href="#calls-and-the-model-lock" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">sequenceDiagram
+<figure class="diagram" aria-labelledby="diagram-1-title"><pre class="mermaid">sequenceDiagram
+    accTitle: ojas-capi TRAIN_STEP locking, cancellation gate, and sync sequence
+    accDescr: Traces a Go TRAIN_STEP call through dispatch and session lookup to try_lock on ModelState, returning E_BUSY if locked or arming the cancel gate, stepping the Trainer, synchronizing the backend, and returning StepResult.
     autonumber
     participant Go as go/api.go
     participant Dispatch as engine.rs dispatch
@@ -195,7 +197,7 @@
         Gate-&gt;&gt;Gate: Trainer::step#59; each op before the optimizer polls the check
         Dispatch-&gt;&gt;Gate: settled(): backend.sync()
         Gate--&gt;&gt;Go: StepResult, or a kinded error
-    end</pre></figure>
+    end</pre><figcaption id="diagram-1-title">ojas-capi TRAIN_STEP locking, cancellation gate, and sync sequence</figcaption></figure>
 <ul>
 <li><strong>Cancellation.</strong> <code>Trainer::step</code> has no cancel hook, so the backend is wrapped (<code>gate.rs</code>): every op polls the job&#39;s cancel check except <code>muon_ns5_step</code>, <code>adamw_step</code>, <code>sync</code> and <code>download</code>, the trainer&#39;s optimizer and finish. A cancel therefore always lands before the optimizer and a cancelled step commits nothing. The call returns gusset&#39;s own <code>cancelled: Explicit</code>, which Go maps to <code>context.Canceled</code>. SAVE polls the cancel before each tensor is downloaded and once before the swap (the backend does not poll its downloads), so a cancel stops it within one tensor&#39;s write with the old checkpoint intact and no stage left. TOKENIZER polls before its files are opened and after both are parsed; <code>ojas_data::load_hf_gpt2</code> has no hook, so a cancel during the two parses takes effect when they return, and nothing is installed. The C-API call gate covers 115 ops total with 111 ops refused after cancel.
 </li>

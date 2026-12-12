@@ -152,7 +152,9 @@
 <p>It depends on <code>ojas-core</code>, <code>ojas-cpu</code>, <code>ojas-autograd</code>, <code>ojas-io</code>, <code>ojas-data</code>, <code>ojas-kernels</code> (<code>SplitMix64</code>), <code>ojas-device</code> (free disk space before a checkpoint save) and <code>ojas-train</code> (the <code>StepProvider</code> contract the Qwen3.5 tape tower implements) (<code>#![forbid(unsafe_code)]</code>; <code>ojas-model/Cargo.toml</code>, <code>src/lib.rs:20</code>).</p>
 <hr>
 <h2 id="architecture--subsystems">Architecture &amp; Subsystems <a class="anchor" href="#architecture--subsystems" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" aria-labelledby="diagram-1-title"><pre class="mermaid">flowchart TD
+    accTitle: ojas-model specification, Graph execution modes, and Trainer architecture
+    accDescr: Connects ModelSpec, parameter tables, and deterministic initialization into the shared Graph trait executed by either Tape for training or Eval for decoding, feeding Trainer dual optimizers and atomic checkpoint persistence.
     subgraph ModelDefinition[&#34;Model Specification &amp; Names&#34;]
         Spec[&#34;ModelSpec\n(nanolab_124m: 12 layers, d=768, 12x64 heads, V=50304)\n(tiny: 2 layers, d=64, 4x16 heads, V=256)&#34;]
         Names[&#34;param_table / ModelParams\n(Nanolab state_dict keys, shapes, init rules, optim groups)&#34;]
@@ -175,7 +177,7 @@
     GraphExecution --&gt; TrainingAndPersistence
     Graph --&gt; TapeExec
     Graph --&gt; EvalExec
-    Block --&gt; Graph</pre></figure>
+    Block --&gt; Graph</pre><figcaption id="diagram-1-title">ojas-model specification, Graph execution modes, and Trainer architecture</figcaption></figure>
 <hr>
 <h2 id="model-specification--parameters">Model Specification &amp; Parameters <a class="anchor" href="#model-specification--parameters" aria-label="Link to this section">#</a></h2>
 <p>The default model follows the nanolab GPT-2 architecture:</p>

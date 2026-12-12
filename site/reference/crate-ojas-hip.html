@@ -152,7 +152,9 @@
 <p>It is feature-gated under <code>--features hip</code> and is disabled in the default workspace build.</p>
 <hr>
 <h2 id="execution-model--compilation-gate">Execution Model &amp; Compilation Gate <a class="anchor" href="#execution-model--compilation-gate" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" aria-labelledby="diagram-1-title"><pre class="mermaid">flowchart TD
+    accTitle: ojas-hip compilation gate and memory copy probe lifecycle
+    accDescr: Checks whether the hip feature is enabled, immediately returning DeviceError NotCompiled when disabled, or initializing HIP, allocating buffers, running an async host-device copy probe with a 30-second timeout, and freeing or leaking resources on timeout.
     Init[&#34;HipDevice::open()&#34;] --&gt; CheckFeature{&#34;Is &#39;hip&#39; feature flag enabled?&#34;}
     
     CheckFeature --&gt;|&#34;No (Default Build)&#34;| NotCompiled[&#34;Return Err(DeviceError::NotCompiled)\n(Strict refusal; never CPU fallback)&#34;]
@@ -163,7 +165,7 @@
     Buffer --&gt; Copy[&#34;Memory Transfer Probe (hipMemcpyAsync HtoD / DtoH)&#34;]
     Copy --&gt; Wait[&#34;Poll the copy&#39;s event (30 s bound)&#34;]
     Wait --&gt;|Drained| Free[&#34;Deallocate HIP memory (hipFree)&#34;]
-    Wait --&gt;|&#34;Timed out or failed&#34;| Leak[&#34;Leak the buffers, stream and event&#34;]</pre></figure>
+    Wait --&gt;|&#34;Timed out or failed&#34;| Leak[&#34;Leak the buffers, stream and event&#34;]</pre><figcaption id="diagram-1-title">ojas-hip compilation gate and memory copy probe lifecycle</figcaption></figure>
 <hr>
 <h2 id="architectural-role--boundaries">Architectural Role &amp; Boundaries <a class="anchor" href="#architectural-role--boundaries" aria-label="Link to this section">#</a></h2>
 <aside class="alert alert-note"><p class="alert-title">Note</p><p><code>ojas-hip</code> does <strong>not</strong> implement the <code>ojas_core::Backend</code> trait and carries no compute kernels. It operates strictly as an isolated device and memory transfer probe for AMD ROCm hardware. A full HIP backend is planned: see <a href="https://github.com/bharathvbcr/ojas/blob/main/tasks/gp-hip-backend.md" rel="noopener"><code>tasks/gp-hip-backend.md</code></a> and the HIP decision in <a href="backends.html"><code>docs/backends.md</code></a>.</p>

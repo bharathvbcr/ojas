@@ -152,7 +152,9 @@
 <p>It supports both the bit-identical <strong>Exact tier</strong> and the hardware-accelerated <strong>Fast tier</strong> (via <code>ojas-simd</code> and Apple Accelerate).</p>
 <hr>
 <h2 id="architectural-topology--execution-modes">Architectural Topology &amp; Execution Modes <a class="anchor" href="#architectural-topology--execution-modes" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" aria-labelledby="diagram-1-title"><pre class="mermaid">flowchart TD
+    accTitle: ojas-cpu execution modes, thread pool, and operator dispatch
+    accDescr: Routes incoming CPU operations through either Numerics Exact bit-identical packed GEMM or Numerics Fast FMA and Accelerate BLAS paths, dispatching through a persistent scoped thread pool to core compute kernels.
     subgraph Client[&#34;Execution Request&#34;]
         Op[&#34;Matrix Multiplication / Transformer Step&#34;]
     end
@@ -183,10 +185,12 @@
     Config --&gt;|Fast| FastMode
     ExactMode --&gt; Pool
     FastMode --&gt; Pool
-    Pool --&gt; Kernels</pre></figure>
+    Pool --&gt; Kernels</pre><figcaption id="diagram-1-title">ojas-cpu execution modes, thread pool, and operator dispatch</figcaption></figure>
 <hr>
 <h2 id="transformer-layer--optimizer-flow">Transformer Layer &amp; Optimizer Flow <a class="anchor" href="#transformer-layer--optimizer-flow" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" aria-labelledby="diagram-2-title"><pre class="mermaid">flowchart TD
+    accTitle: ojas-cpu transformer forward, loss, backward, and optimizer pipeline
+    accDescr: Traces a transformer forward pass through RMSNorm, QKV projections, RoPE, QK-norm, causal SDPA, per-head gating, value residual blending, SwiGLU MLP, chunked cross-entropy, gradient clipping, and rank-based Muon or AdamW updates.
     subgraph LayerFlow[&#34;Transformer Forward Pass&#34;]
         X[&#34;Input Tensors [B, T, D]&#34;] --&gt; Norm1[&#34;RMSNorm (eps = 1e-6)&#34;]
         Norm1 --&gt; Proj[&#34;Q, K, V Projections (Packed GEMM)&#34;]
@@ -214,7 +218,7 @@
         OptSplit --&gt;|&#34;Rank &lt; 2 (1D / Embeds)&#34;| AdamW[&#34;AdamW (decay first, eps = 1e-8 outside sqrt)&#34;]
     end
 
-    LayerFlow --&gt; BackwardOptim</pre></figure>
+    LayerFlow --&gt; BackwardOptim</pre><figcaption id="diagram-2-title">ojas-cpu transformer forward, loss, backward, and optimizer pipeline</figcaption></figure>
 <hr>
 <h2 id="exact-vs-fast-numerics-contract">Exact vs. Fast Numerics Contract <a class="anchor" href="#exact-vs-fast-numerics-contract" aria-label="Link to this section">#</a></h2>
 <aside class="alert alert-note"><p class="alert-title">Note</p><ul>

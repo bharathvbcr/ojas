@@ -161,6 +161,8 @@ Exited 0 with **<!--count:go.passed-->55<!--/count--> tests passed** in the run 
 
 ```mermaid
 flowchart LR
+    accTitle: Component implementation status across host, backends, and probes
+    accDescr: Organizes implemented crates into host-side subsystems, hardware compute backends covering CPU, Metal, and wgpu, and standalone HIP and device probes.
     subgraph Backends["Hardware Compute Backends"]
         direction TB
         b1["ojas-cpu CpuBackend (Exact, or Fast with Accelerate)"]
@@ -193,6 +195,8 @@ flowchart LR
 
 ```mermaid
 flowchart TD
+    accTitle: Defensive hardening invariants and defect countermeasures
+    accDescr: Summarizes five runtime safety guarantees covering checked AdamW step counters, all-ignored cross-entropy rejection, non-finite AdamW aborting, explicit GPU head-dimension caps, and bounded Safetensors header parsing.
     subgraph InvariantChecks["Defensive Hardening Guarantees"]
         C2["AdamW step counter overflow: next_step checked_add refuses u64::MAX"]
         C3["All-ignored cross-entropy: Zero valid targets returns Err(NonFinite)"]

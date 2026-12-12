@@ -396,7 +396,9 @@
 <p>The sections below are the earlier record from the same day. Where they disagree with this table (counts, Metal head dim 64, wgpu Muon unsupported, no sampling), this table is current.</p>
 <h2 id="workspace-test-suite-results-earlier-the-same-day">Workspace Test Suite Results (earlier the same day) <a class="anchor" href="#workspace-test-suite-results-earlier-the-same-day" aria-label="Link to this section">#</a></h2>
 <p>On 2026-10-01, <code>cargo test --workspace --release -- --test-threads=1</code> finished in 57s: <strong>449 passed, 0 failed, 4 ignored</strong>. Doc-tests ran and contained no tests. The 4 ignored are <code>ojas-cpu</code> benches (2), one exact-golden case (1), and the wgpu bench (1). The HIP suite is the default build: feature <code>hip</code> was not enabled, and no device kernel ran.</p>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" aria-labelledby="diagram-1-title"><pre class="mermaid">flowchart TD
+    accTitle: Archived workspace test suite results by subsystem
+    accDescr: Groups the October 2026 workspace test results into hardware compute backends, core and data subsystems, and FFI and probe crates.
     subgraph SuiteSummary[&#34;Workspace Test Execution (2026-10-01)&#34;]
         Total[&#34;449 Passed | 0 Failed | 4 Ignored&#34;]
     end
@@ -426,7 +428,7 @@
 
     SuiteSummary --&gt; Backends
     SuiteSummary --&gt; CoreAndIO
-    SuiteSummary --&gt; FFIAndProbes</pre></figure>
+    SuiteSummary --&gt; FFIAndProbes</pre><figcaption id="diagram-1-title">Archived workspace test suite results by subsystem</figcaption></figure>
 <div class="table-wrap"><table>
 <thead><tr><th>Crate</th><th style="text-align:right">Passed</th><th style="text-align:right">Failed</th><th style="text-align:right">Ignored</th><th>Notes</th></tr></thead>
 <tbody>

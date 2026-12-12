@@ -153,7 +153,9 @@
 </aside>
 <hr>
 <h2 id="architecture--dispatch">Architecture &amp; Dispatch <a class="anchor" href="#architecture--dispatch" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" aria-labelledby="diagram-1-title"><pre class="mermaid">flowchart TD
+    accTitle: ojas-cluster e-means and Lloyd k-means API, policy, and CPU or Metal dispatch
+    accDescr: Routes fit, assign, streaming session, and Lloyd baseline calls through host-neutral recipe, SplitMix64 RNG, and Budget guards into either CPU Fast, DeterministicFma, or Exact CSR paths or the macOS Metal TensorOps and GPU radix-sort pipeline.
     subgraph API[&#34;Public Surface (src/lib.rs, src/session.rs, src/lloyd.rs)&#34;]
         Fit[&#34;emeans_fit / EmeansEngine::fit&#34;]
         Assign[&#34;emeans_assign / EmeansEngine::assign&#34;]
@@ -196,7 +198,7 @@
     BudgetGuard --&gt; Worker
     Worker --&gt; TOps
     TOps --&gt; Radix
-    Radix --&gt; Revive</pre></figure>
+    Radix --&gt; Revive</pre><figcaption id="diagram-1-title">ojas-cluster e-means and Lloyd k-means API, policy, and CPU or Metal dispatch</figcaption></figure>
 <hr>
 <h2 id="canonical-v1-recipe--algorithmic-mechanics"><code>canonical_v1</code> Recipe &amp; Algorithmic Mechanics <a class="anchor" href="#canonical-v1-recipe--algorithmic-mechanics" aria-label="Link to this section">#</a></h2>
 <p><a href="https://github.com/bharathvbcr/ojas/blob/main/ojas-cluster/src/recipe.rs" rel="noopener"><code>resolve_recipe</code></a> translates <code>(global_n, d, EmeansConfig)</code> into a <a href="https://github.com/bharathvbcr/ojas/blob/main/ojas-cluster/src/lib.rs" rel="noopener"><code>ResolvedRecipe</code></a> before any device memory is reserved:</p>

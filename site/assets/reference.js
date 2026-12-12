@@ -230,7 +230,31 @@
       if (!window.mermaid) return;
       window.mermaid.initialize({ startOnLoad: false, theme: 'dark', securityLevel: 'strict', fontFamily: 'Plus Jakarta Sans, system-ui, sans-serif' });
       window.mermaid.run({ nodes: Array.prototype.slice.call(diagrams) }).then(function () {
-        document.querySelectorAll('figure.diagram').forEach(function (f) { f.classList.add('drawn'); });
+        document.querySelectorAll('figure.diagram').forEach(function (f) {
+          f.classList.add('drawn');
+          var svg = f.querySelector('svg');
+          if (!svg) return;
+          var caption = f.querySelector('figcaption');
+          var label = caption ? caption.textContent.trim() : '';
+          var titleEl = svg.querySelector('title');
+          var descEl = svg.querySelector('desc');
+          if (!svg.getAttribute('aria-labelledby')) {
+            if (titleEl && titleEl.id) {
+              svg.setAttribute('aria-labelledby', titleEl.id);
+            } else if (caption && caption.id) {
+              svg.setAttribute('aria-labelledby', caption.id);
+            } else if (label) {
+              svg.setAttribute('aria-label', label);
+            }
+          }
+          if (!svg.getAttribute('aria-describedby')) {
+            if (descEl && descEl.id) {
+              svg.setAttribute('aria-describedby', descEl.id);
+            } else if (!svg.getAttribute('aria-label') && label) {
+              svg.setAttribute('aria-label', label);
+            }
+          }
+        });
         syncAllOverflow();
         scheduleOverflowSync();
       }).catch(function () {});

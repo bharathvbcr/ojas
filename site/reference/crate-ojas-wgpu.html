@@ -152,7 +152,9 @@
 <p>It implements full device-resident tensor operations (<code>WgpuBackend</code>), running through the Metal HAL on macOS and iOS and the Vulkan HAL on every other host (<code>hal_backends</code>, <code>ojas-wgpu/src/lib.rs:64-75</code>; the open path at <code>context.rs:1075</code>). DirectX 12 is never requested, and Windows is untested (CI has no Windows job).</p>
 <hr>
 <h2 id="compute-pipeline--device-residency">Compute Pipeline &amp; Device Residency <a class="anchor" href="#compute-pipeline--device-residency" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" aria-labelledby="diagram-1-title"><pre class="mermaid">flowchart TD
+    accTitle: WgpuBackend device-resident WGSL compute pipeline
+    accDescr: Shows host tensor upload entering a device-resident sequence of RMSNorm, tiled GEMM, RoPE, causal SDPA, SwiGLU, cross-entropy, and optimizer WGSL passes backed by WgpuBuffer with only a 4-byte loss or logit readback.
     subgraph Host[&#34;Host Application&#34;]
         Upload[&#34;Tensor Upload&#34;]
         Readback[&#34;Loss / Greedy Logit Readback&#34;]
@@ -175,10 +177,12 @@
     Upload --&gt; RMS
     RMS --&gt; GEMM --&gt; RoPE --&gt; SDPA --&gt; SwiGLU --&gt; CE --&gt; AdamW
     Pipeline &lt;--&gt; BufferStore
-    CE -.-&gt;|4 Bytes| Readback</pre></figure>
+    CE -.-&gt;|4 Bytes| Readback</pre><figcaption id="diagram-1-title">WgpuBackend device-resident WGSL compute pipeline</figcaption></figure>
 <hr>
 <h2 id="wgsl-kernel-distribution--hardware-portability">WGSL Kernel Distribution &amp; Hardware Portability <a class="anchor" href="#wgsl-kernel-distribution--hardware-portability" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">flowchart LR
+<figure class="diagram" aria-labelledby="diagram-2-title"><pre class="mermaid">flowchart LR
+    accTitle: WGSL kernel portability across Metal and Vulkan HALs
+    accDescr: Shows the wgpu runtime requesting an adapter over Apple Metal on macOS or Vulkan on Linux to execute shared WGSL shaders from ojas-kernels.
     subgraph WgpuInstance[&#34;wgpu Runtime Instance&#34;]
         Adapter[&#34;request_adapter()&#34;]
     end
@@ -196,7 +200,7 @@
     Adapter --&gt; MetalHAL
     Adapter --&gt; VulkanHAL
     MetalHAL --&gt; Shaders
-    VulkanHAL --&gt; Shaders</pre></figure>
+    VulkanHAL --&gt; Shaders</pre><figcaption id="diagram-2-title">WGSL kernel portability across Metal and Vulkan HALs</figcaption></figure>
 <hr>
 <h2 id="numerical-tolerance--backend-contract">Numerical Tolerance &amp; Backend Contract <a class="anchor" href="#numerical-tolerance--backend-contract" aria-label="Link to this section">#</a></h2>
 <aside class="alert alert-note"><p class="alert-title">Note</p><ul>

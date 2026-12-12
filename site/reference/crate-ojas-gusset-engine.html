@@ -151,7 +151,9 @@
 <p><code>ojas-gusset-engine</code> compiles the umbrella <code>staticlib</code> archive (<code>libgusset.a</code>) consumed by the Go client package (<code>github.com/bharathvbcr/ojas/go</code>) via CGO and <code>pkg-config</code>.</p>
 <hr>
 <h2 id="build--linking-pipeline">Build &amp; Linking Pipeline <a class="anchor" href="#build--linking-pipeline" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" aria-labelledby="diagram-1-title"><pre class="mermaid">flowchart TD
+    accTitle: ojas-gusset-engine static library build and Go CGO linking pipeline
+    accDescr: Follows Rust crates compiling into the libgusset.a staticlib archive, wiring platform linker flags through macOS or Linux pkg-config files, and linking into Go tests via CGO.
     subgraph CargoStack[&#34;Rust Compilation Stack&#34;]
         Crates[&#34;ojas-capi and the crates it links: ojas-core, ojas-cpu, ojas-data, ojas-device, ojas-infer, ojas-io, ojas-model, ojas-wgpu, ojas-metal (macOS)&#34;]
         Engine[&#34;ojas-gusset-engine (crate-type = [&#39;staticlib&#39;])&#34;]
@@ -174,7 +176,7 @@
     Archive --&gt; PCMac
     Archive --&gt; PCLinux
     PCMac --&gt; GoTest
-    PCLinux --&gt; GoTest</pre></figure>
+    PCLinux --&gt; GoTest</pre><figcaption id="diagram-1-title">ojas-gusset-engine static library build and Go CGO linking pipeline</figcaption></figure>
 <hr>
 <h2 id="pkg-config-specification-gogussetpc">Pkg-Config Specification (<code>go/gusset.pc</code>) <a class="anchor" href="#pkg-config-specification-gogussetpc" aria-label="Link to this section">#</a></h2>
 <div class="code"><span class="code-lang">ini</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>prefix=${pcfiledir}/..

@@ -10,6 +10,8 @@ The v1 model is the nanolab default GPT architecture: 12 layers, hidden width $d
 
 ```mermaid
 flowchart TD
+    accTitle: nanolab GPT transformer layer operator execution flow
+    accDescr: Traces activations through pre-RMSNorm, QKV projections, QK-norm, half-split RoPE, value residual blending, causal SDPA, per-head sigmoid gating, output projection, residual addition, post-RMSNorm, SwiGLU MLP, and final residual addition.
     subgraph TransformerBlock["nanolab GPT Layer Execution"]
         X["Input Activations x [B, T, D]"] --> Norm1["Pre-RMSNorm (eps = 1e-6)"]
         
@@ -61,6 +63,8 @@ flowchart TD
 
 ```mermaid
 flowchart TD
+    accTitle: Dual optimizer parameter partitioning between Muon and AdamW
+    accDescr: Routes rank-2 and higher hidden weight matrices to the Muon NS5 optimizer with Newton-Schulz orthogonalization and routes rank-1 parameters, embeddings, norms, biases, and value residual lambdas to AdamW.
     subgraph ModelWeights["Model Parameters"]
         HiddenMat["Hidden 2D Weight Matrices (Rank >= 2)\n- Q, K, V Projections\n- Attention Out Projection\n- SwiGLU Gate, Up, Down Projections\n- Attention Gate Weight"]
         OneD["1D Parameters & Embeddings (Rank < 2)\n- Token / LM Head Embedding\n- RMSNorm Scale Weights\n- Attention Gate Biases\n- Value Residual Lambdas (vr_lambda)"]
@@ -332,6 +336,8 @@ A cell says "yes" only where a test in the repository constructs that backend an
 
 ```mermaid
 flowchart LR
+    accTitle: Chunked cross-entropy memory footprint reduction
+    accDescr: Illustrates how 16,384 tokens would require roughly 9.89 GB for three f32 logit tensors, and how chunked cross-entropy with 16-row tiles keeps memory bounded within budget without clamping.
     Tokens["16,384 Tokens\nBatch=16, Seq=1024"] --> Logits["3x Logit Tensors [16384, 50304]\n~9.89 GB (f32)"]
     Logits --> Chunking["Chunked Cross-Entropy\nTile Size = 16 Rows"]
     Chunking --> BoundedMem["Memory Fits Within Budget\nZero Clamping"]

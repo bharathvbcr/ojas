@@ -152,7 +152,9 @@
 <hr>
 <h2 id="1-system-topology--ecosystem-roles">1. System Topology &amp; Ecosystem Roles <a class="anchor" href="#1-system-topology--ecosystem-roles" aria-label="Link to this section">#</a></h2>
 <p>The computing ecosystem is structured into three specialized, cleanly separated checkouts:</p>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" aria-labelledby="diagram-1-title"><pre class="mermaid">flowchart TD
+    accTitle: System topology of ojas with tessl and sparsl extensions
+    accDescr: Shows the central ojas workspace crates feeding into the dedicated tessl Metal 4 extension via ojas-metal mapped buffers and kernel dispatch, and connecting optionally to the sparsl sparse computing extension.
     subgraph UniversalCore[&#34;Central Universal Framework: ojas&#34;]
         Core[&#34;ojas-core (Tensor, DType, Budget, OjasError, HAL Traits)&#34;]
         Tape[&#34;ojas-autograd (Dynamic Tape, Var, f64 Gradcheck)&#34;]
@@ -183,7 +185,7 @@
 
     MetalAd --&gt;|MappedBuffer &amp; Timeline| SharedBuf
     MetalAd --&gt;|Kernel Dispatch| MetalKern
-    Core -.-&gt;|Sparse Matrices &amp; Masking| SparseRep</pre></figure>
+    Core -.-&gt;|Sparse Matrices &amp; Masking| SparseRep</pre><figcaption id="diagram-1-title">System topology of ojas with tessl and sparsl extensions</figcaption></figure>
 <h3 id="role-separation-matrix">Role Separation Matrix <a class="anchor" href="#role-separation-matrix" aria-label="Link to this section">#</a></h3>
 <div class="table-wrap"><table>
 <thead><tr><th>Component</th><th>Repository</th><th>Primary Role</th><th>Target Hardware</th><th>Code Duplication Rule</th></tr></thead>
