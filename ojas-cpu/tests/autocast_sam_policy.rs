@@ -34,6 +34,7 @@ const REFUSED_ON_CPU_UNTIL_IMPLEMENTED: &[&str] = &[];
 const OUTSIDE_THE_SAM_SET: &[&str] = &[
     "accumulate_grad",
     "adamw_step",
+    "adamw_step_batch",
     "argmax_rows",
     "autocast_mode",
     "autocast_region",
