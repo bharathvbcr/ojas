@@ -10,10 +10,10 @@
 use std::collections::BTreeSet;
 
 use ojas_core::{
-    AdamWBatchEntry, AdamWConfig, AffineSpec, AttentionOpts, AutocastMode, Backend,
+    AdamConfig, AdamWBatchEntry, AdamWConfig, AffineSpec, AttentionOpts, AutocastMode, Backend,
     BackendCapabilities, BackendCore, BackendId, Budget, CeChunk, CeGrads, Conv2dParams,
     ConvTranspose2dParams, DType, GdnInputs, HostFold, HostSink, HostSlice, HostSource,
-    MuonNs5Config, Numerics, OjasError, Tensor, BACKEND_OP_METHODS,
+    MuonNs5Config, Numerics, OjasError, RmspropConfig, SgdConfig, Tensor, BACKEND_OP_METHODS,
 };
 use ojas_cpu::CpuBackend;
 use ojas_metal::{Conv2dTensorOps, MetalBackend, METAL_EXACT_OPS, METAL_SUPPORTED_OPS};
@@ -328,6 +328,15 @@ fn invoke_op<B: Backend + ?Sized>(
         "muon_ns5_step" => b
             .muon_ns5_step(&mut m, dev_t, &mut m2, MuonNs5Config::nanolab_default())
             .map(|_| ()),
+        "sgd_step" => b
+            .sgd_step(&mut m, dev_t, None, SgdConfig::new(1e-2))
+            .map(|_| ()),
+        "adam_step" => b
+            .adam_step(&mut m, dev_t, &mut m2, &mut m3, 1, AdamConfig::new(1e-3))
+            .map(|_| ()),
+        "rmsprop_step" => b
+            .rmsprop_step(&mut m, dev_t, &mut m2, None, None, RmspropConfig::new(1e-2))
+            .map(|_| ()),
         "sync" => b.sync(),
         "accumulate_grad" => b.accumulate_grad(&mut m, dev_t),
         "scale_grad" => b.scale_grad(&mut m, 1.0),
@@ -492,6 +501,9 @@ fn cpu_capabilities_conform_in_fast_and_exact() {
 /// default, in trait order.
 const METAL_REFUSED_OPS: &[&str] = &[
     "group_norm_backward",
+    "sgd_step",
+    "adam_step",
+    "rmsprop_step",
     "sub_forward",
     "sub_backward",
     "div_forward",

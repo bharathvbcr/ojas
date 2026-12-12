@@ -545,6 +545,24 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
         "muon_commit",
         GridKind::Folded("lane i >= word 0 (elements)"),
     ),
+    ("sgd_check", GridKind::Folded("lane i >= word 0 (elements)")),
+    ("sgd_apply", GridKind::Folded("lane i >= word 0 (elements)")),
+    (
+        "adam_std_check",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "adam_std_apply",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "rmsprop_check",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "rmsprop_apply",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
     // reduce.wgsl.
     (
         "sum_partial",
