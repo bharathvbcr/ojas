@@ -1971,3 +1971,122 @@ fn a_same_length_rewrite_between_hash_and_open_cannot_change_what_is_placed() {
     let released = expect_err(open_hashed(path, Some(hashed)));
     assert!(released.to_string().contains("released"), "{released}");
 }
+
+#[test]
+fn graph_capture_refuses_dynamic_shapes_and_missing_hook_without_silent_fallback() {
+    use ojas_model::qwen35::{GraphCaptureConfig, StepExecutionPolicy};
+    use std::sync::{Arc, Mutex};
+
+    let mut p = open(16, true);
+    assert_eq!(p.execution_policy(), StepExecutionPolicy::Eager);
+    p.set_execution_policy(StepExecutionPolicy::GraphCapture(
+        GraphCaptureConfig::default(),
+    ));
+
+    let tokens_8: Vec<u32> = (0..8).collect();
+    let pos_7: Vec<u32> = (0..7).collect();
+    let tgt_7: Vec<u32> = (1..8).collect();
+    let job_8 = SequenceJob {
+        tokens: &tokens_8,
+        rows: RowTargets {
+            positions: &pos_7,
+            targets: &tgt_7,
+            scale: 1.0,
+        },
+        hidden_at: &[],
+    };
+
+    // Missing graph hook must refuse with Unsupported (no silent eager fallback).
+    let err = p.accumulate(&job_8, BankMode::Overwrite, None).unwrap_err();
+    assert!(
+        err.to_string().contains("unsupported") || err.to_string().contains("GraphCapture"),
+        "expected Unsupported refusal when graph hook is missing, got: {err}"
+    );
+
+    // Install a graph hook that delegates to the eager body and counts invocations.
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let calls_cl = Arc::clone(&calls);
+    p.set_graph_step_hook(Some(Box::new(move |_b, shape, _mode, _job, run_body| {
+        calls_cl.lock().unwrap().push(shape);
+        run_body()
+    })));
+
+    // First fixed-shape micro-batch succeeds.
+    let loss1 = p.accumulate(&job_8, BankMode::Overwrite, None).unwrap();
+    assert!(loss1.is_finite());
+
+    // Second micro-batch with the exact same shape succeeds.
+    let loss2 = p.accumulate(&job_8, BankMode::Add, None).unwrap();
+    assert!(loss2.is_finite());
+    assert_eq!(calls.lock().unwrap().len(), 2);
+
+    // Variable-shape micro-batch (different sequence length) must be refused loudly!
+    let tokens_6: Vec<u32> = (0..6).collect();
+    let pos_5: Vec<u32> = (0..5).collect();
+    let tgt_5: Vec<u32> = (1..6).collect();
+    let job_6 = SequenceJob {
+        tokens: &tokens_6,
+        rows: RowTargets {
+            positions: &pos_5,
+            targets: &tgt_5,
+            scale: 1.0,
+        },
+        hidden_at: &[],
+    };
+    let err = p.accumulate(&job_6, BankMode::Add, None).unwrap_err();
+    assert!(
+        err.to_string().contains("dynamic sequence length")
+            || err.to_string().contains("no silent fallback"),
+        "expected loud Unsupported refusal on dynamic shape, got: {err}"
+    );
+
+    // Explicit invalidation allows re-capturing for a new fixed shape.
+    p.invalidate_graphs();
+    let loss3 = p.accumulate(&job_6, BankMode::Overwrite, None).unwrap();
+    assert!(loss3.is_finite());
+}
+
+#[test]
+fn step_boundary_nonfinite_fault_injection_halts_before_committing_step() {
+    let mut p = open(16, true);
+    let tokens: Vec<u32> = (0..8).collect();
+    let pos: Vec<u32> = (0..7).collect();
+    let tgt: Vec<u32> = (1..8).collect();
+    let job = SequenceJob {
+        tokens: &tokens,
+        rows: RowTargets {
+            positions: &pos,
+            targets: &tgt,
+            scale: 1.0,
+        },
+        hidden_at: &[],
+    };
+    p.accumulate(&job, BankMode::Overwrite, None).unwrap();
+
+    // Inject a step-boundary NonFinite fault via the step_boundary_check_hook.
+    p.set_step_boundary_check_hook(Some(Box::new(|_b, _leaves, _moments| {
+        Err(ojas_core::OjasError::NonFinite {
+            op: "step_boundary (FinitenessPolicy::StepBoundary; rerun with FinitenessPolicy::PerOp for op-level fault attribution)",
+        })
+    })));
+
+    let n_entries = p.parameters().iter().filter(|s| s.trainable).count();
+    let lr_scale = vec![1.0; n_entries];
+    let wd = vec![0.0; n_entries];
+    let hyper = AdamWHyper {
+        lr: 1e-3,
+        beta1: 0.9,
+        beta2: 0.95,
+        eps: 1e-8,
+        grad_scale: 1.0,
+    };
+
+    assert_eq!(p.step_count(), 0);
+    let err = p.adamw_step(&hyper, 1, &lr_scale, &wd).unwrap_err();
+    assert!(
+        err.to_string().contains("StepBoundary") && err.to_string().contains("PerOp"),
+        "expected step-boundary NonFinite error message, got: {err}"
+    );
+    // Step counter must NOT have been incremented!
+    assert_eq!(p.step_count(), 0);
+}
