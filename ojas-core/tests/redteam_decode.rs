@@ -256,28 +256,46 @@ fn from_f32_and_from_u32_roundtrip_is_bit_identity() {
     assert_words(&u.to_u32_vec().unwrap(), &words, "from_u32 roundtrip");
 }
 
-/// Strided or padded views are `Shape`; the other dtype is `Dtype`.
+/// Strided or padded views decode logically in row-major order; the other dtype is `Dtype`.
 #[test]
 fn noncontiguous_and_wrong_dtype_are_errors() {
     let words: Vec<u32> = (0..64).collect();
     let bytes = words_to_bytes(&words);
+    let cases: &[(&[usize], &[usize], usize, Vec<u32>)] = &[
+        (
+            &[4, 3],
+            &[1, 4],
+            0,
+            vec![0, 4, 8, 1, 5, 9, 2, 6, 10, 3, 7, 11],
+        ),
+        (
+            &[3, 4],
+            &[0, 1],
+            0,
+            vec![0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3],
+        ),
+        (
+            &[3, 4],
+            &[8, 1],
+            4,
+            vec![1, 2, 3, 4, 9, 10, 11, 12, 17, 18, 19, 20],
+        ),
+        (&[8], &[2], 0, vec![0, 2, 4, 6, 8, 10, 12, 14]),
+    ];
     for dtype in [DType::F32, DType::U32] {
         let base = raw(&bytes, dtype);
-        for view in [
-            base.view(&[4, 3], &[1, 4], 0).unwrap(),
-            base.view(&[3, 4], &[0, 1], 0).unwrap(),
-            base.view(&[3, 4], &[8, 1], 4).unwrap(),
-            base.view(&[8], &[2], 0).unwrap(),
-        ] {
-            let r = match dtype {
-                DType::F32 => view.to_f32_vec().map(drop),
-                _ => view.to_u32_vec().map(drop),
+        for (shape, strides, offset, expected) in cases {
+            let view = base.view(shape, strides, *offset).unwrap();
+            let got: Vec<u32> = match dtype {
+                DType::F32 => view
+                    .to_f32_vec()
+                    .unwrap()
+                    .into_iter()
+                    .map(f32::to_bits)
+                    .collect(),
+                _ => view.to_u32_vec().unwrap(),
             };
-            assert!(
-                matches!(r, Err(OjasError::Shape { .. })),
-                "{dtype:?} {:?}: {r:?}",
-                view.strides()
-            );
+            assert_words(&got, expected, "strided decode");
         }
     }
     let f = raw(&bytes, DType::F32);

@@ -43,6 +43,7 @@ const OUTSIDE_THE_SAM_SET: &[&str] = &[
     "budget",
     "cached_attention_forward",
     "capabilities",
+    "cast",
     "cast_bf16",
     "causal_conv1d_silu_backward",
     "causal_conv1d_silu_forward",
@@ -52,6 +53,8 @@ const OUTSIDE_THE_SAM_SET: &[&str] = &[
     "chunked_gdn_backward",
     "chunked_gdn_forward",
     "clip_grad_norm",
+    "compare_op",
+    "contiguous",
     "cross_entropy_mean_backward",
     "cross_entropy_mean_forward",
     "dequant_affine_bf16",
@@ -201,7 +204,13 @@ fn arguments(op: &str) -> Vec<Tensor> {
         | "reduce_mean"
         | "softmax_forward"
         | "scale_forward"
-        | "l2_normalize_forward" => vec![tensor(&[3, 8], 16, 2.0)],
+        | "l2_normalize_forward"
+        | "cast"
+        | "contiguous"
+        | "unary_op"
+        | "reduce_op" => vec![tensor(&[3, 8], 16, 2.0)],
+        "binary_op" | "compare_op" => vec![tensor(&[3, 8], 17, 2.0), tensor(&[8], 18, 2.0)],
+        "matmul" => vec![tensor(&[3, 8], 19, 1.0), tensor(&[8, 5], 20, 1.0)],
         // `try_call` supplies the lengths `[5, 3]`: `U32` cannot be rounded.
         "seq_mean_forward" => vec![tensor(&[2, 5, 8], 46, 2.0)],
         // The pooled input and the `[2, 8]` gradient of its mean.
@@ -390,6 +399,13 @@ fn try_call<B: Backend>(op: &str, backend: &B, a: &[Tensor]) -> Result<Vec<Tenso
         "reduce_mean" => one(backend.reduce_mean(&a[0], 1)),
         "reduce_sum_backward" => one(backend.reduce_sum_backward(&a[0], &[3, 8], 1)),
         "reduce_mean_backward" => one(backend.reduce_mean_backward(&a[0], &[3, 8], 1)),
+        "cast" => one(backend.cast(&a[0], ojas_core::DType::F32)),
+        "contiguous" => one(backend.contiguous(&a[0])),
+        "compare_op" => one(backend.compare_op(&a[0], &a[1], ojas_core::CompareOp::Gt)),
+        "unary_op" => one(backend.unary_op(&a[0], ojas_core::UnaryOp::Neg)),
+        "binary_op" => one(backend.binary_op(&a[0], &a[1], ojas_core::BinaryOp::Add)),
+        "reduce_op" => one(backend.reduce_op(&a[0], &[1], ojas_core::ReduceOp::Sum, false)),
+        "matmul" => one(backend.matmul(&a[0], &a[1])),
         "softmax_forward" => one(backend.softmax_forward(&a[0])),
         "scale_forward" => one(backend.scale_forward(&a[0], 0.37)),
         "broadcast_add_forward" => one(backend.broadcast_add_forward(&a[0], &a[1])),

@@ -34,12 +34,12 @@ mod tape;
 mod tiny;
 
 pub use optim::{AdamW, GradInput};
-pub use tape::{Grad, Tape, Var};
+pub use tape::{CustomOp, Grad, Tape, Var};
 pub use tiny::{reduce_micrograds, TinyTrain, TokenBatch};
 
 /// Curated user-facing types and gradcheck helpers for `ojas-autograd`.
 pub mod prelude {
-    pub use crate::{central_diff, gradients_match, Tape, Var};
+    pub use crate::{central_diff, gradients_match, CustomOp, Tape, Var};
 }
 
 use ojas_core::OjasError;

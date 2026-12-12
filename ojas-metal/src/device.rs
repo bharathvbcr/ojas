@@ -2501,7 +2501,7 @@ impl Worker {
             book.dirty && book.inline_uploads
         };
         if behind && src.dtype() == ojas_core::DType::U32 {
-            let ids = self.fresh_from(src.u32_slice()?)?;
+            let ids = self.fresh_from(&src.to_u32_vec()?)?;
             self.waits.note_upload(UploadRoute::FreshIds, len);
             return Ok(self.adopt(ids.buf, len));
         }

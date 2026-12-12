@@ -269,6 +269,19 @@ fn invoke_op<B: Backend + ?Sized>(
         "log_backward" => b.log_backward(dev_t, dev_t).map(|_| ()),
         "dropout_forward" => b.dropout_forward(dev_t, 0.5, 7, 11).map(|_| ()),
         "dropout_backward" => b.dropout_backward(dev_t, dev_t).map(|_| ()),
+        "cast" => b.cast(dev_t, DType::F32).map(|_| ()),
+        "contiguous" => b.contiguous(dev_t).map(|_| ()),
+        "compare_op" => b
+            .compare_op(dev_t, dev_t, ojas_core::CompareOp::Eq)
+            .map(|_| ()),
+        "unary_op" => b.unary_op(dev_t, ojas_core::UnaryOp::Neg).map(|_| ()),
+        "binary_op" => b
+            .binary_op(dev_t, dev_t, ojas_core::BinaryOp::Add)
+            .map(|_| ()),
+        "reduce_op" => b
+            .reduce_op(dev_t, &[0], ojas_core::ReduceOp::Sum, false)
+            .map(|_| ()),
+        "matmul" => b.matmul(dev_t, dev_t).map(|_| ()),
         "mse_loss_forward" => b.mse_loss_forward(dev_t, dev_t).map(|_| ()),
         "mse_loss_backward" => b.mse_loss_backward(dev_t, dev_t).map(|_| ()),
         "l1_loss_forward" => b.l1_loss_forward(dev_t, dev_t).map(|_| ()),
@@ -506,12 +519,19 @@ const METAL_REFUSED_OPS: &[&str] = &[
     "log_backward",
     "dropout_forward",
     "dropout_backward",
+    "unary_op",
+    "binary_op",
+    "reduce_op",
+    "matmul",
     "mse_loss_forward",
     "mse_loss_backward",
     "l1_loss_forward",
     "l1_loss_backward",
     "huber_loss_forward",
     "huber_loss_backward",
+    "cast",
+    "contiguous",
+    "compare_op",
 ];
 
 #[test]

@@ -10,13 +10,35 @@
 //! checkpointing).
 
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use ojas_core::{
     checked_product, inverse_permutation, permute_output_shape, AffineGrad, AttentionOpts,
-    AutocastMode, Backend, BackendId, CeChunk, CeGrads, Conv2dParams, ConvGrad,
-    ConvTranspose2dParams, GdnInputs, OjasError, PlacedAffine, RunningStats, Tensor,
+    AutocastMode, Backend, BackendId, BinaryOp, CeChunk, CeGrads, CompareOp, Conv2dParams,
+    ConvGrad, ConvTranspose2dParams, DType, GdnInputs, OjasError, PlacedAffine, ReduceOp,
+    RunningStats, Tensor, UnaryOp,
 };
 use ojas_cpu::CpuBackend;
+
+/// User-defined differentiable operation with custom forward and backward
+/// (vector-Jacobian product) hooks.
+pub trait CustomOp<B: Backend>: Send + Sync {
+    /// Human-readable operation name for diagnostics and error messages.
+    fn name(&self) -> &'static str;
+
+    /// Compute the forward output tensor from the recorded input tensors.
+    fn forward(&self, backend: &B, inputs: &[&Tensor]) -> Result<Tensor, OjasError>;
+
+    /// Compute one optional gradient per forward input given the upstream
+    /// `grad_output`, original `inputs`, and forward `output`.
+    fn backward(
+        &self,
+        backend: &B,
+        inputs: &[&Tensor],
+        output: &Tensor,
+        grad_output: &Tensor,
+    ) -> Result<Vec<Option<Tensor>>, OjasError>;
+}
 
 static NEXT_TAPE_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -377,6 +399,42 @@ enum Rec {
         pred: usize,
         target: usize,
         delta: f32,
+    },
+    Cast {
+        x: usize,
+        dtype: DType,
+    },
+    Contiguous {
+        x: usize,
+    },
+    CompareOp {
+        a: usize,
+        b: usize,
+        op: CompareOp,
+    },
+    UnaryOp {
+        x: usize,
+        op: UnaryOp,
+    },
+    BinaryOp {
+        a: usize,
+        b: usize,
+        op: BinaryOp,
+    },
+    ReduceOp {
+        x: usize,
+        axes: Vec<usize>,
+        op: ReduceOp,
+        keep_dims: bool,
+        in_shape: Vec<usize>,
+    },
+    Matmul {
+        a: usize,
+        b: usize,
+    },
+    Custom {
+        inputs: Vec<usize>,
+        op_idx: usize,
     },
     /// GroupNorm of `x` `[N, C, H, W]` into `groups` channel groups, with
     /// weight `w` and bias `b` `[C]`.
@@ -804,6 +862,37 @@ impl Rec {
                 target: m(target),
                 delta,
             },
+            Rec::Cast { x, dtype } => Rec::Cast { x: m(x), dtype },
+            Rec::Contiguous { x } => Rec::Contiguous { x: m(x) },
+            Rec::CompareOp { a, b, op } => Rec::CompareOp {
+                a: m(a),
+                b: m(b),
+                op,
+            },
+            Rec::UnaryOp { x, op } => Rec::UnaryOp { x: m(x), op },
+            Rec::BinaryOp { a, b, op } => Rec::BinaryOp {
+                a: m(a),
+                b: m(b),
+                op,
+            },
+            Rec::ReduceOp {
+                x,
+                axes,
+                op,
+                keep_dims,
+                in_shape,
+            } => Rec::ReduceOp {
+                x: m(x),
+                axes,
+                op,
+                keep_dims,
+                in_shape,
+            },
+            Rec::Matmul { a, b } => Rec::Matmul { a: m(a), b: m(b) },
+            Rec::Custom { inputs, op_idx } => Rec::Custom {
+                inputs: inputs.into_iter().map(m).collect(),
+                op_idx,
+            },
         }
     }
 
@@ -868,6 +957,11 @@ pub struct Tape<B: Backend = CpuBackend> {
     /// Set after a successful backward pass until [`Tape::clear_grads`] or
     /// [`Tape::clear`] is called.
     backward_ran: bool,
+    /// When `true`, backward passes retain the recorded graph so subsequent
+    /// backward calls can run without calling [`Tape::clear_grads`] first.
+    retain_graph: bool,
+    /// Registered custom ops referenced by [`Rec::Custom::op_idx`].
+    custom_ops: Vec<Arc<dyn CustomOp<B>>>,
 }
 
 impl<B: Backend> Tape<B> {
@@ -886,7 +980,19 @@ impl<B: Backend> Tape<B> {
             floor: 0,
             dequants: 0,
             backward_ran: false,
+            retain_graph: false,
+            custom_ops: Vec::new(),
         }
+    }
+
+    /// Enable or disable graph-retaining mode for backward passes.
+    pub fn set_retain_graph(&mut self, retain: bool) {
+        self.retain_graph = retain;
+    }
+
+    /// Returns whether graph-retaining mode is enabled.
+    pub fn retain_graph(&self) -> bool {
+        self.retain_graph
     }
 
     pub fn backend(&self) -> &B {
@@ -930,12 +1036,14 @@ impl<B: Backend> Tape<B> {
         self.ops.clear();
         self.segments.clear();
         self.consumed.clear();
+        self.custom_ops.clear();
         self.values.shrink_to_fit();
         self.grads.shrink_to_fit();
         self.taken.shrink_to_fit();
         self.ops.shrink_to_fit();
         self.segments.shrink_to_fit();
         self.consumed.shrink_to_fit();
+        self.custom_ops.shrink_to_fit();
         self.backward_ran = false;
         self.generation = self.generation.wrapping_add(1);
     }
@@ -1704,6 +1812,104 @@ impl<B: Backend> Tape<B> {
         })
     }
 
+    /// Cast a tensor to `dtype` ([`ojas_core::BackendCore::cast`]).
+    pub fn cast(&mut self, x: Var, dtype: DType) -> Result<Var, OjasError> {
+        let x = self.index(x, "Tape::cast")?;
+        self.record(Rec::Cast { x, dtype })
+    }
+
+    /// Materialise a contiguous copy of a tensor or strided view
+    /// ([`ojas_core::BackendCore::contiguous`]).
+    pub fn contiguous(&mut self, x: Var) -> Result<Var, OjasError> {
+        let x = self.index(x, "Tape::contiguous")?;
+        self.record(Rec::Contiguous { x })
+    }
+
+    /// Elementwise comparison returning a `DType::Bool` tensor
+    /// ([`ojas_core::BackendCore::compare_op`]). Non-differentiable.
+    pub fn compare_op(&mut self, a: Var, b: Var, op: CompareOp) -> Result<Var, OjasError> {
+        let a = self.index(a, "Tape::compare_op")?;
+        let b = self.index(b, "Tape::compare_op")?;
+        self.record(Rec::CompareOp { a, b, op })
+    }
+
+    /// Primitive elementwise unary op ([`ojas_core::BackendFloat::unary_op`]).
+    pub fn unary_op(&mut self, x: Var, op: UnaryOp) -> Result<Var, OjasError> {
+        let x = self.index(x, "Tape::unary_op")?;
+        self.record(Rec::UnaryOp { x, op })
+    }
+
+    /// Primitive elementwise binary op with NumPy broadcasting
+    /// ([`ojas_core::BackendFloat::binary_op`]).
+    pub fn binary_op(&mut self, a: Var, b: Var, op: BinaryOp) -> Result<Var, OjasError> {
+        let a = self.index(a, "Tape::binary_op")?;
+        let b = self.index(b, "Tape::binary_op")?;
+        self.record(Rec::BinaryOp { a, b, op })
+    }
+
+    /// General multi-axis reduction ([`ojas_core::BackendFloat::reduce_op`]).
+    pub fn reduce_op(
+        &mut self,
+        x: Var,
+        axes: &[usize],
+        op: ReduceOp,
+        keep_dims: bool,
+    ) -> Result<Var, OjasError> {
+        let x = self.index(x, "Tape::reduce_op")?;
+        self.record(Rec::ReduceOp {
+            x,
+            axes: axes.to_vec(),
+            op,
+            keep_dims,
+            in_shape: Vec::new(),
+        })
+    }
+
+    /// General batched matrix multiplication with NumPy batch broadcasting
+    /// ([`ojas_core::BackendFloat::matmul`]).
+    pub fn matmul(&mut self, a: Var, b: Var) -> Result<Var, OjasError> {
+        let a = self.index(a, "Tape::matmul")?;
+        let b = self.index(b, "Tape::matmul")?;
+        self.record(Rec::Matmul { a, b })
+    }
+
+    /// Swap two dimensions of `x` (convenience wrapper over [`Tape::permute`]).
+    pub fn transpose(&mut self, x: Var, dim0: usize, dim1: usize) -> Result<Var, OjasError> {
+        let xi = self.index(x, "Tape::transpose")?;
+        let rank = self.values[xi].shape().len();
+        if dim0 >= rank || dim1 >= rank {
+            return Err(OjasError::OutOfRange {
+                op: "Tape::transpose",
+                detail: format!("transpose dims ({dim0}, {dim1}) out of range for rank {rank}"),
+            });
+        }
+        let mut order: Vec<usize> = (0..rank).collect();
+        order.swap(dim0, dim1);
+        self.permute(x, &order)
+    }
+
+    /// Execute and record a user-defined differentiable [`CustomOp`].
+    pub fn custom_op(
+        &mut self,
+        inputs: &[Var],
+        op: Arc<dyn CustomOp<B>>,
+    ) -> Result<Var, OjasError> {
+        let mut indices = Vec::with_capacity(inputs.len());
+        for &v in inputs {
+            indices.push(self.index(v, "Tape::custom_op")?);
+        }
+        let op_idx = self.custom_ops.len();
+        self.custom_ops.push(op);
+        let res = self.record(Rec::Custom {
+            inputs: indices,
+            op_idx,
+        });
+        if res.is_err() {
+            self.custom_ops.pop();
+        }
+        res
+    }
+
     /// The masked mean over time ([`ojas_core::BackendFloat::seq_mean_forward`]): `x`
     /// `[B, T, D]` and `U32` `key_lens` `[B]`, giving `[B, D]`. The lengths
     /// are a constant, placed on the backend like [`Tape::rope`]'s tables,
@@ -2385,6 +2591,37 @@ impl<B: Backend> Tape<B> {
                 target,
                 delta,
             } => (be.huber_loss_forward(&v[pred], &v[target], delta)?, rec),
+            Rec::Cast { x, dtype } => (be.cast(&v[x], dtype)?, rec),
+            Rec::Contiguous { x } => (be.contiguous(&v[x])?, rec),
+            Rec::CompareOp { a, b, op } => (be.compare_op(&v[a], &v[b], op)?, rec),
+            Rec::UnaryOp { x, op } => (be.unary_op(&v[x], op)?, rec),
+            Rec::BinaryOp { a, b, op } => (be.binary_op(&v[a], &v[b], op)?, rec),
+            Rec::ReduceOp {
+                x,
+                axes,
+                op,
+                keep_dims,
+                ..
+            } => {
+                let y = be.reduce_op(&v[x], &axes, op, keep_dims)?;
+                let in_shape = v[x].shape().to_vec();
+                (
+                    y,
+                    Rec::ReduceOp {
+                        x,
+                        axes,
+                        op,
+                        keep_dims,
+                        in_shape,
+                    },
+                )
+            }
+            Rec::Matmul { a, b } => (be.matmul(&v[a], &v[b])?, rec),
+            Rec::Custom { ref inputs, op_idx } => {
+                let in_refs: Vec<&Tensor> = inputs.iter().map(|&idx| &v[idx]).collect();
+                let y = self.custom_ops[op_idx].forward(be, &in_refs)?;
+                (y, rec)
+            }
             Rec::ReduceSum { x, axis, .. } => {
                 let y = be.reduce_sum(&v[x], axis)?;
                 let in_shape = v[x].shape().to_vec();
@@ -2583,8 +2820,28 @@ impl<B: Backend> Tape<B> {
     /// [`Tape::clear_grads`] or [`Tape::clear`] is refused with
     /// [`OjasError::Unsupported`]. If a backward walk fails mid-pass, partial
     /// gradients are cleared and `backward_ran` is reset to `false`.
+    /// [`Tape::backward`] while retaining the recorded graph for subsequent
+    /// backward passes without calling [`Tape::clear_grads`].
+    pub fn backward_retain(&mut self, var: Var) -> Result<(), OjasError> {
+        let prev = self.retain_graph;
+        self.retain_graph = true;
+        let res = self.backward_seeded(var, 1.0);
+        self.retain_graph = prev;
+        res
+    }
+
+    /// [`Tape::backward_with_grad`] while retaining the recorded graph for
+    /// subsequent backward passes without calling [`Tape::clear_grads`].
+    pub fn backward_with_grad_retain(&mut self, var: Var, grad: Tensor) -> Result<(), OjasError> {
+        let prev = self.retain_graph;
+        self.retain_graph = true;
+        let res = self.backward_with_grad(var, grad);
+        self.retain_graph = prev;
+        res
+    }
+
     pub fn backward_seeded(&mut self, var: Var, seed: f32) -> Result<(), OjasError> {
-        if self.backward_ran {
+        if self.backward_ran && !self.retain_graph {
             return Err(OjasError::Unsupported {
                 op: "Tape::backward_seeded",
                 detail: "backward already ran; call Tape::clear_grads or Tape::clear first"
@@ -2626,7 +2883,7 @@ impl<B: Backend> Tape<B> {
     /// [`OjasError::Unsupported`].
     pub fn backward_with_grad(&mut self, var: Var, grad: Tensor) -> Result<(), OjasError> {
         const OP: &str = "Tape::backward_with_grad";
-        if self.backward_ran {
+        if self.backward_ran && !self.retain_graph {
             return Err(OjasError::Unsupported {
                 op: OP,
                 detail: "backward already ran; call Tape::clear_grads or Tape::clear first"
@@ -2680,10 +2937,610 @@ impl<B: Backend> Tape<B> {
         }
         if walked.is_err() {
             self.clear_grads();
-        } else {
+        } else if !self.retain_graph {
             self.backward_ran = true;
         }
         walked
+    }
+
+    /// Differentiate `output` with respect to `inputs`, recording the backward
+    /// graph onto this tape as differentiable [`Var`] nodes. Calling
+    /// [`Tape::backward`] or [`Tape::grad_vars`] again on the returned `Var`s
+    /// computes higher-order (second-order, Hessian-vector products, etc.)
+    /// derivatives.
+    ///
+    /// If `grad_output` is `None`, `output` must be a scalar (`num_elements() == 1`)
+    /// and is seeded with `1.0`.
+    pub fn grad_vars(
+        &mut self,
+        output: Var,
+        inputs: &[Var],
+        grad_output: Option<Var>,
+    ) -> Result<Vec<Option<Var>>, OjasError> {
+        const OP: &str = "Tape::grad_vars";
+        let root = self.index(output, OP)?;
+        let mut target_indices = Vec::with_capacity(inputs.len());
+        for &inp in inputs {
+            target_indices.push(self.index(inp, OP)?);
+        }
+        let seed_var = match grad_output {
+            Some(g) => {
+                let gi = self.index(g, OP)?;
+                if self.values[gi].shape() != self.values[root].shape() {
+                    return Err(OjasError::Shape {
+                        op: OP,
+                        detail: format!(
+                            "grad_output shape {:?} does not match output shape {:?}",
+                            self.values[gi].shape(),
+                            self.values[root].shape()
+                        ),
+                    });
+                }
+                g
+            }
+            None => {
+                if self.values[root].num_elements()? != 1 {
+                    return Err(OjasError::Shape {
+                        op: OP,
+                        detail: format!(
+                            "grad_vars root shape {:?} is not a scalar; pass grad_output",
+                            self.values[root].shape()
+                        ),
+                    });
+                }
+                let ones =
+                    self.backend
+                        .fill(self.values[root].shape(), self.values[root].dtype(), 1.0)?;
+                self.frozen_leaf(ones)?
+            }
+        };
+
+        let mut gmap: Vec<Option<Var>> = vec![None; root + 1];
+        gmap[root] = Some(seed_var);
+
+        for idx in (0..=root).rev() {
+            let Some(g) = gmap[idx] else {
+                continue;
+            };
+            let op = self.ops[idx].clone();
+            let v_out = self.var_of_idx(idx);
+            match op {
+                Rec::Leaf | Rec::Frozen | Rec::CompareOp { .. } => {}
+                Rec::Add { x, y } | Rec::BroadcastAdd { a: x, b: y } => {
+                    let xs = self.values[x].shape().to_vec();
+                    let ys = self.values[y].shape().to_vec();
+                    let gx = self.unbroadcast_var(g, &xs)?;
+                    let gy = self.unbroadcast_var(g, &ys)?;
+                    self.acc_var(&mut gmap, x, gx)?;
+                    self.acc_var(&mut gmap, y, gy)?;
+                }
+                Rec::Sub { a, b } => {
+                    let as_ = self.values[a].shape().to_vec();
+                    let bs = self.values[b].shape().to_vec();
+                    let ga = self.unbroadcast_var(g, &as_)?;
+                    let neg_g = self.unary_op(g, UnaryOp::Neg)?;
+                    let gb = self.unbroadcast_var(neg_g, &bs)?;
+                    self.acc_var(&mut gmap, a, ga)?;
+                    self.acc_var(&mut gmap, b, gb)?;
+                }
+                Rec::Mul { a, b } | Rec::BroadcastMul { a, b } => {
+                    let va = self.var_of_idx(a);
+                    let vb = self.var_of_idx(b);
+                    let as_ = self.values[a].shape().to_vec();
+                    let bs = self.values[b].shape().to_vec();
+                    let ga = self.binary_op(g, vb, BinaryOp::Mul)?;
+                    let ga = self.unbroadcast_var(ga, &as_)?;
+                    let gb = self.binary_op(g, va, BinaryOp::Mul)?;
+                    let gb = self.unbroadcast_var(gb, &bs)?;
+                    self.acc_var(&mut gmap, a, ga)?;
+                    self.acc_var(&mut gmap, b, gb)?;
+                }
+                Rec::Div { a, b } => {
+                    let va = self.var_of_idx(a);
+                    let vb = self.var_of_idx(b);
+                    let as_ = self.values[a].shape().to_vec();
+                    let bs = self.values[b].shape().to_vec();
+                    let ga = self.binary_op(g, vb, BinaryOp::Div)?;
+                    let ga = self.unbroadcast_var(ga, &as_)?;
+                    let b2 = self.binary_op(vb, vb, BinaryOp::Mul)?;
+                    let ga_num = self.binary_op(g, va, BinaryOp::Mul)?;
+                    let gb_pos = self.binary_op(ga_num, b2, BinaryOp::Div)?;
+                    let gb_neg = self.unary_op(gb_pos, UnaryOp::Neg)?;
+                    let gb = self.unbroadcast_var(gb_neg, &bs)?;
+                    self.acc_var(&mut gmap, a, ga)?;
+                    self.acc_var(&mut gmap, b, gb)?;
+                }
+                Rec::Scale { x, scale } => {
+                    let gx = self.scale(g, scale)?;
+                    self.acc_var(&mut gmap, x, gx)?;
+                }
+                Rec::Pow { x, exponent } => {
+                    let vx = self.var_of_idx(x);
+                    let xp = self.pow(vx, exponent - 1.0)?;
+                    let coeff = self.scale(xp, exponent)?;
+                    let gx = self.binary_op(g, coeff, BinaryOp::Mul)?;
+                    self.acc_var(&mut gmap, x, gx)?;
+                }
+                Rec::Sqrt { x, .. } => {
+                    let two_y = self.scale(v_out, 2.0)?;
+                    let gx = self.binary_op(g, two_y, BinaryOp::Div)?;
+                    self.acc_var(&mut gmap, x, gx)?;
+                }
+                Rec::Exp { x, .. } => {
+                    let gx = self.binary_op(g, v_out, BinaryOp::Mul)?;
+                    self.acc_var(&mut gmap, x, gx)?;
+                }
+                Rec::Log { x } => {
+                    let vx = self.var_of_idx(x);
+                    let gx = self.binary_op(g, vx, BinaryOp::Div)?;
+                    self.acc_var(&mut gmap, x, gx)?;
+                }
+                Rec::Tanh { x, .. } => {
+                    let one = self.frozen_scalar_like(v_out, 1.0)?;
+                    let y2 = self.binary_op(v_out, v_out, BinaryOp::Mul)?;
+                    let deriv = self.binary_op(one, y2, BinaryOp::Sub)?;
+                    let gx = self.binary_op(g, deriv, BinaryOp::Mul)?;
+                    self.acc_var(&mut gmap, x, gx)?;
+                }
+                Rec::Sigmoid { x } => {
+                    let one = self.frozen_scalar_like(v_out, 1.0)?;
+                    let one_minus_y = self.binary_op(one, v_out, BinaryOp::Sub)?;
+                    let deriv = self.binary_op(v_out, one_minus_y, BinaryOp::Mul)?;
+                    let gx = self.binary_op(g, deriv, BinaryOp::Mul)?;
+                    self.acc_var(&mut gmap, x, gx)?;
+                }
+                Rec::Relu { x } => {
+                    let vx = self.var_of_idx(x);
+                    let dt = self.values[x].dtype();
+                    let zero = self.frozen_scalar_like(vx, 0.0)?;
+                    let mask_b = self.compare_op(vx, zero, CompareOp::Gt)?;
+                    let mask = self.cast(mask_b, dt)?;
+                    let gx = self.binary_op(g, mask, BinaryOp::Mul)?;
+                    self.acc_var(&mut gmap, x, gx)?;
+                }
+                Rec::Silu { x } => {
+                    let vx = self.var_of_idx(x);
+                    let s = self.unary_op(vx, UnaryOp::Sigmoid)?;
+                    let one = self.frozen_scalar_like(vx, 1.0)?;
+                    let one_minus_s = self.binary_op(one, s, BinaryOp::Sub)?;
+                    let x_term = self.binary_op(vx, one_minus_s, BinaryOp::Mul)?;
+                    let bracket = self.binary_op(one, x_term, BinaryOp::Add)?;
+                    let deriv = self.binary_op(s, bracket, BinaryOp::Mul)?;
+                    let gx = self.binary_op(g, deriv, BinaryOp::Mul)?;
+                    self.acc_var(&mut gmap, x, gx)?;
+                }
+                Rec::UnaryOp { x, op } => {
+                    let vx = self.var_of_idx(x);
+                    let gx = self.prim_unary_grad_var(vx, v_out, g, op)?;
+                    self.acc_var(&mut gmap, x, gx)?;
+                }
+                Rec::BinaryOp { a, b, op } => {
+                    let va = self.var_of_idx(a);
+                    let vb = self.var_of_idx(b);
+                    let (ga, gb) = self.prim_binary_grad_var(va, vb, v_out, g, op)?;
+                    if let Some(ga) = ga {
+                        self.acc_var(&mut gmap, a, ga)?;
+                    }
+                    if let Some(gb) = gb {
+                        self.acc_var(&mut gmap, b, gb)?;
+                    }
+                }
+                Rec::ReduceOp {
+                    x,
+                    ref axes,
+                    op,
+                    keep_dims,
+                    ref in_shape,
+                } => {
+                    let vx = self.var_of_idx(x);
+                    let gx =
+                        self.prim_reduce_grad_var(vx, v_out, g, axes, op, keep_dims, in_shape)?;
+                    self.acc_var(&mut gmap, x, gx)?;
+                }
+                Rec::ReduceSum {
+                    x,
+                    axis,
+                    ref in_shape,
+                } => {
+                    let vx = self.var_of_idx(x);
+                    let gx = self.prim_reduce_grad_var(
+                        vx,
+                        v_out,
+                        g,
+                        &[axis],
+                        ReduceOp::Sum,
+                        false,
+                        in_shape,
+                    )?;
+                    self.acc_var(&mut gmap, x, gx)?;
+                }
+                Rec::ReduceMean {
+                    x,
+                    axis,
+                    ref in_shape,
+                } => {
+                    let vx = self.var_of_idx(x);
+                    let gx = self.prim_reduce_grad_var(
+                        vx,
+                        v_out,
+                        g,
+                        &[axis],
+                        ReduceOp::Mean,
+                        false,
+                        in_shape,
+                    )?;
+                    self.acc_var(&mut gmap, x, gx)?;
+                }
+                Rec::Matmul { a, b } => {
+                    let va = self.var_of_idx(a);
+                    let vb = self.var_of_idx(b);
+                    let (ga, gb) = self.prim_matmul_grad_var(va, vb, g)?;
+                    self.acc_var(&mut gmap, a, ga)?;
+                    self.acc_var(&mut gmap, b, gb)?;
+                }
+                Rec::Linear { x, w } => {
+                    let vx = self.var_of_idx(x);
+                    let vw = self.var_of_idx(w);
+                    let gx = self.matmul(g, vw)?;
+                    self.acc_var(&mut gmap, x, gx)?;
+                    if !self.is_frozen(w) {
+                        let x_shape = self.values[x].shape().to_vec();
+                        let g_shape = self.values[g.index].shape().to_vec();
+                        let in_f = *x_shape.last().unwrap_or(&1);
+                        let out_f = *g_shape.last().unwrap_or(&1);
+                        let rows = self.values[x].num_elements()? / in_f;
+                        let x2 = self.reshape(vx, &[rows, in_f])?;
+                        let g2 = self.reshape(g, &[rows, out_f])?;
+                        let g2_t = self.transpose(g2, 0, 1)?;
+                        let gw = self.matmul(g2_t, x2)?;
+                        self.acc_var(&mut gmap, w, gw)?;
+                    }
+                }
+                Rec::Reshape {
+                    src, ref src_shape, ..
+                } => {
+                    let gx = self.reshape(g, src_shape)?;
+                    self.acc_var(&mut gmap, src, gx)?;
+                }
+                Rec::Permute { src, ref inverse } => {
+                    let gx = self.permute(g, inverse)?;
+                    self.acc_var(&mut gmap, src, gx)?;
+                }
+                Rec::Contiguous { x } => {
+                    self.acc_var(&mut gmap, x, g)?;
+                }
+                Rec::Cast { x, .. } => {
+                    let orig_dt = self.values[x].dtype();
+                    if orig_dt.is_float() {
+                        let gx = self.cast(g, orig_dt)?;
+                        self.acc_var(&mut gmap, x, gx)?;
+                    }
+                }
+                _ => {
+                    return Err(OjasError::Unsupported {
+                        op: OP,
+                        detail: format!(
+                            "higher-order grad_vars does not yet support tape record at index {idx}"
+                        ),
+                    });
+                }
+            }
+        }
+
+        Ok(target_indices.into_iter().map(|i| gmap[i]).collect())
+    }
+
+    fn var_of_idx(&self, index: usize) -> Var {
+        Var {
+            index,
+            tape_id: self.tape_id,
+            generation: self.generation,
+        }
+    }
+
+    fn frozen_scalar_like(&mut self, like: Var, val: f64) -> Result<Var, OjasError> {
+        let dt = self.values[like.index].dtype();
+        let t = self.backend.fill(&[1], dt, val as f32)?;
+        self.frozen_leaf(t)
+    }
+
+    fn acc_var(&mut self, gmap: &mut [Option<Var>], id: usize, grad: Var) -> Result<(), OjasError> {
+        if self.is_frozen(id) {
+            return Ok(());
+        }
+        if let Some(prev) = gmap[id] {
+            let sum = self.binary_op(prev, grad, BinaryOp::Add)?;
+            gmap[id] = Some(sum);
+        } else {
+            gmap[id] = Some(grad);
+        }
+        Ok(())
+    }
+
+    fn unbroadcast_var(&mut self, mut g: Var, target_shape: &[usize]) -> Result<Var, OjasError> {
+        let cur_shape = self.values[g.index].shape().to_vec();
+        if cur_shape == target_shape {
+            return Ok(g);
+        }
+        let extra = cur_shape.len().saturating_sub(target_shape.len());
+        let mut axes = Vec::new();
+        for ax in 0..extra {
+            axes.push(ax);
+        }
+        for (i, &t_dim) in target_shape.iter().enumerate() {
+            let cur_ax = extra + i;
+            if t_dim == 1 && cur_shape[cur_ax] > 1 {
+                axes.push(cur_ax);
+            }
+        }
+        if !axes.is_empty() {
+            g = self.reduce_op(g, &axes, ReduceOp::Sum, true)?;
+        }
+        if self.values[g.index].shape() != target_shape {
+            g = self.reshape(g, target_shape)?;
+        }
+        Ok(g)
+    }
+
+    fn prim_unary_grad_var(
+        &mut self,
+        vx: Var,
+        vy: Var,
+        g: Var,
+        op: UnaryOp,
+    ) -> Result<Var, OjasError> {
+        let dt = self.values[vx.index].dtype();
+        match op {
+            UnaryOp::Neg => self.unary_op(g, UnaryOp::Neg),
+            UnaryOp::Abs => {
+                let zero = self.frozen_scalar_like(vx, 0.0)?;
+                let pos_b = self.compare_op(vx, zero, CompareOp::Gt)?;
+                let pos = self.cast(pos_b, dt)?;
+                let neg_b = self.compare_op(vx, zero, CompareOp::Lt)?;
+                let neg = self.cast(neg_b, dt)?;
+                let sign = self.binary_op(pos, neg, BinaryOp::Sub)?;
+                self.binary_op(g, sign, BinaryOp::Mul)
+            }
+            UnaryOp::Exp => self.binary_op(g, vy, BinaryOp::Mul),
+            UnaryOp::Log => self.binary_op(g, vx, BinaryOp::Div),
+            UnaryOp::Sqrt => {
+                let two = self.frozen_scalar_like(vy, 2.0)?;
+                let denom = self.binary_op(vy, two, BinaryOp::Mul)?;
+                self.binary_op(g, denom, BinaryOp::Div)
+            }
+            UnaryOp::Rsqrt => {
+                let half = self.frozen_scalar_like(vy, -0.5)?;
+                let y2 = self.binary_op(vy, vy, BinaryOp::Mul)?;
+                let y3 = self.binary_op(y2, vy, BinaryOp::Mul)?;
+                let gy3 = self.binary_op(g, y3, BinaryOp::Mul)?;
+                self.binary_op(gy3, half, BinaryOp::Mul)
+            }
+            UnaryOp::Sin => {
+                let cx = self.unary_op(vx, UnaryOp::Cos)?;
+                self.binary_op(g, cx, BinaryOp::Mul)
+            }
+            UnaryOp::Cos => {
+                let sx = self.unary_op(vx, UnaryOp::Sin)?;
+                let gs = self.binary_op(g, sx, BinaryOp::Mul)?;
+                self.unary_op(gs, UnaryOp::Neg)
+            }
+            UnaryOp::Tanh => {
+                let one = self.frozen_scalar_like(vy, 1.0)?;
+                let y2 = self.binary_op(vy, vy, BinaryOp::Mul)?;
+                let deriv = self.binary_op(one, y2, BinaryOp::Sub)?;
+                self.binary_op(g, deriv, BinaryOp::Mul)
+            }
+            UnaryOp::Sigmoid => {
+                let one = self.frozen_scalar_like(vy, 1.0)?;
+                let one_minus_y = self.binary_op(one, vy, BinaryOp::Sub)?;
+                let deriv = self.binary_op(vy, one_minus_y, BinaryOp::Mul)?;
+                self.binary_op(g, deriv, BinaryOp::Mul)
+            }
+            UnaryOp::Relu => {
+                let zero = self.frozen_scalar_like(vx, 0.0)?;
+                let mask_b = self.compare_op(vx, zero, CompareOp::Gt)?;
+                let mask = self.cast(mask_b, dt)?;
+                self.binary_op(g, mask, BinaryOp::Mul)
+            }
+            UnaryOp::Silu => {
+                let s = self.unary_op(vx, UnaryOp::Sigmoid)?;
+                let one = self.frozen_scalar_like(vx, 1.0)?;
+                let one_minus_s = self.binary_op(one, s, BinaryOp::Sub)?;
+                let x_term = self.binary_op(vx, one_minus_s, BinaryOp::Mul)?;
+                let bracket = self.binary_op(one, x_term, BinaryOp::Add)?;
+                let deriv = self.binary_op(s, bracket, BinaryOp::Mul)?;
+                self.binary_op(g, deriv, BinaryOp::Mul)
+            }
+            UnaryOp::Recip => {
+                let y2 = self.binary_op(vy, vy, BinaryOp::Mul)?;
+                let gy2 = self.binary_op(g, y2, BinaryOp::Mul)?;
+                self.unary_op(gy2, UnaryOp::Neg)
+            }
+            UnaryOp::Square => {
+                let two = self.frozen_scalar_like(vx, 2.0)?;
+                let two_x = self.binary_op(vx, two, BinaryOp::Mul)?;
+                self.binary_op(g, two_x, BinaryOp::Mul)
+            }
+        }
+    }
+
+    fn prim_binary_grad_var(
+        &mut self,
+        va: Var,
+        vb: Var,
+        vy: Var,
+        g: Var,
+        op: BinaryOp,
+    ) -> Result<(Option<Var>, Option<Var>), OjasError> {
+        let as_ = self.values[va.index].shape().to_vec();
+        let bs = self.values[vb.index].shape().to_vec();
+        let dt = self.values[va.index].dtype();
+        match op {
+            BinaryOp::Add => Ok((
+                Some(self.unbroadcast_var(g, &as_)?),
+                Some(self.unbroadcast_var(g, &bs)?),
+            )),
+            BinaryOp::Sub => {
+                let ng = self.unary_op(g, UnaryOp::Neg)?;
+                Ok((
+                    Some(self.unbroadcast_var(g, &as_)?),
+                    Some(self.unbroadcast_var(ng, &bs)?),
+                ))
+            }
+            BinaryOp::Mul => {
+                let ga = self.binary_op(g, vb, BinaryOp::Mul)?;
+                let gb = self.binary_op(g, va, BinaryOp::Mul)?;
+                Ok((
+                    Some(self.unbroadcast_var(ga, &as_)?),
+                    Some(self.unbroadcast_var(gb, &bs)?),
+                ))
+            }
+            BinaryOp::Div => {
+                let ga = self.binary_op(g, vb, BinaryOp::Div)?;
+                let b2 = self.binary_op(vb, vb, BinaryOp::Mul)?;
+                let ga_num = self.binary_op(g, va, BinaryOp::Mul)?;
+                let gb_pos = self.binary_op(ga_num, b2, BinaryOp::Div)?;
+                let gb = self.unary_op(gb_pos, UnaryOp::Neg)?;
+                Ok((
+                    Some(self.unbroadcast_var(ga, &as_)?),
+                    Some(self.unbroadcast_var(gb, &bs)?),
+                ))
+            }
+            BinaryOp::Max | BinaryOp::Min => {
+                let cmp = if matches!(op, BinaryOp::Max) {
+                    CompareOp::Ge
+                } else {
+                    CompareOp::Le
+                };
+                let mask_b_cmp = self.compare_op(va, vb, cmp)?;
+                let mask_a = self.cast(mask_b_cmp, dt)?;
+                let one = self.frozen_scalar_like(va, 1.0)?;
+                let mask_b = self.binary_op(one, mask_a, BinaryOp::Sub)?;
+                let ga = self.binary_op(g, mask_a, BinaryOp::Mul)?;
+                let gb = self.binary_op(g, mask_b, BinaryOp::Mul)?;
+                Ok((
+                    Some(self.unbroadcast_var(ga, &as_)?),
+                    Some(self.unbroadcast_var(gb, &bs)?),
+                ))
+            }
+            BinaryOp::Pow => {
+                let one = self.frozen_scalar_like(va, 1.0)?;
+                let b_minus_1 = self.binary_op(vb, one, BinaryOp::Sub)?;
+                let a_pow = self.binary_op(va, b_minus_1, BinaryOp::Pow)?;
+                let b_a_pow = self.binary_op(vb, a_pow, BinaryOp::Mul)?;
+                let ga = self.binary_op(g, b_a_pow, BinaryOp::Mul)?;
+                let ga = self.unbroadcast_var(ga, &as_)?;
+                let gb = if !self.is_frozen(vb.index) {
+                    let log_a = self.unary_op(va, UnaryOp::Log)?;
+                    let y_log_a = self.binary_op(vy, log_a, BinaryOp::Mul)?;
+                    let gb_raw = self.binary_op(g, y_log_a, BinaryOp::Mul)?;
+                    Some(self.unbroadcast_var(gb_raw, &bs)?)
+                } else {
+                    None
+                };
+                Ok((Some(ga), gb))
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prim_reduce_grad_var(
+        &mut self,
+        vx: Var,
+        vy: Var,
+        g: Var,
+        axes: &[usize],
+        op: ReduceOp,
+        keep_dims: bool,
+        in_shape: &[usize],
+    ) -> Result<Var, OjasError> {
+        let dt = self.values[vx.index].dtype();
+        let mut kd_shape = in_shape.to_vec();
+        let mut reduced_count = 1usize;
+        for &ax in axes {
+            reduced_count *= in_shape[ax];
+            kd_shape[ax] = 1;
+        }
+        let g_kd = if keep_dims {
+            g
+        } else {
+            self.reshape(g, &kd_shape)?
+        };
+        let zeros = self.frozen_leaf(self.backend.fill(in_shape, dt, 0.0)?)?;
+        let expanded = self.binary_op(zeros, g_kd, BinaryOp::Add)?;
+        match op {
+            ReduceOp::Sum => Ok(expanded),
+            ReduceOp::Mean => {
+                let inv = self.frozen_scalar_like(vx, 1.0 / reduced_count as f64)?;
+                self.binary_op(expanded, inv, BinaryOp::Mul)
+            }
+            ReduceOp::Max => {
+                let y_kd = if keep_dims {
+                    vy
+                } else {
+                    self.reshape(vy, &kd_shape)?
+                };
+                let eq = self.compare_op(vx, y_kd, CompareOp::Eq)?;
+                let mask = self.cast(eq, dt)?;
+                let count = self.reduce_op(mask, axes, ReduceOp::Sum, true)?;
+                let norm_mask = self.binary_op(mask, count, BinaryOp::Div)?;
+                self.binary_op(expanded, norm_mask, BinaryOp::Mul)
+            }
+        }
+    }
+
+    fn prim_matmul_grad_var(&mut self, va: Var, vb: Var, g: Var) -> Result<(Var, Var), OjasError> {
+        let a_shape = self.values[va.index].shape().to_vec();
+        let b_shape = self.values[vb.index].shape().to_vec();
+        let g_shape = self.values[g.index].shape().to_vec();
+        let a_1d = a_shape.len() == 1;
+        let b_1d = b_shape.len() == 1;
+        let a_nd = if a_1d {
+            self.reshape(va, &[1, a_shape[0]])?
+        } else {
+            va
+        };
+        let b_nd = if b_1d {
+            self.reshape(vb, &[b_shape[0], 1])?
+        } else {
+            vb
+        };
+        let g_nd = match (a_1d, b_1d) {
+            (true, true) => self.reshape(g, &[1, 1])?,
+            (true, false) => {
+                let mut s = g_shape.clone();
+                let last = s.len() - 1;
+                s.insert(last, 1);
+                self.reshape(g, &s)?
+            }
+            (false, true) => {
+                let mut s = g_shape.clone();
+                s.push(1);
+                self.reshape(g, &s)?
+            }
+            (false, false) => g,
+        };
+        let ra = self.values[a_nd.index].shape().len();
+        let rb = self.values[b_nd.index].shape().len();
+        let b_t = self.transpose(b_nd, rb - 2, rb - 1)?;
+        let a_t = self.transpose(a_nd, ra - 2, ra - 1)?;
+        let ga_full = self.matmul(g_nd, b_t)?;
+        let gb_full = self.matmul(a_t, g_nd)?;
+        let a_nd_shape = self.values[a_nd.index].shape().to_vec();
+        let b_nd_shape = self.values[b_nd.index].shape().to_vec();
+        let ga_unb = self.unbroadcast_var(ga_full, &a_nd_shape)?;
+        let gb_unb = self.unbroadcast_var(gb_full, &b_nd_shape)?;
+        let ga = if a_1d {
+            self.reshape(ga_unb, &a_shape)?
+        } else {
+            ga_unb
+        };
+        let gb = if b_1d {
+            self.reshape(gb_unb, &b_shape)?
+        } else {
+            gb_unb
+        };
+        Ok((ga, gb))
     }
 
     /// Backpropagate every node from `top` down to `bottom`, inclusive.
@@ -2714,7 +3571,7 @@ impl<B: Backend> Tape<B> {
             // gradient has been pushed into its inputs, so it is dropped.
             let retain = matches!(op, Rec::Leaf);
             let seed = root.and_then(|(at, seed)| (at == index).then_some(seed));
-            self.backward_one(op, &grad, seed)?;
+            self.backward_one(index, op, &grad, seed)?;
             if retain {
                 self.grads[index] = Some(grad);
             }
@@ -2802,7 +3659,13 @@ impl<B: Backend> Tape<B> {
         op
     }
 
-    fn backward_one(&mut self, op: Rec, grad: &Tensor, seed: Option<f32>) -> Result<(), OjasError> {
+    fn backward_one(
+        &mut self,
+        index: usize,
+        op: Rec,
+        grad: &Tensor,
+        seed: Option<f32>,
+    ) -> Result<(), OjasError> {
         match op {
             Rec::Leaf | Rec::Frozen => Ok(()),
             // `walk` replays segments itself and never passes one here.
@@ -3247,6 +4110,89 @@ impl<B: Backend> Tape<B> {
                 }
                 self.acc(pred, scaled)
             }
+            Rec::Cast { x, .. } => {
+                let orig_dt = self.values[x].dtype();
+                if orig_dt.is_float() {
+                    let gx = self.backend.cast(grad, orig_dt)?;
+                    self.acc(x, gx)
+                } else {
+                    Ok(())
+                }
+            }
+            Rec::Contiguous { x } => self.acc(x, grad.clone()),
+            Rec::CompareOp { .. } => Ok(()),
+            Rec::UnaryOp { x, op } => {
+                let xv = self.values[x].clone();
+                let yv = self.values[index].clone();
+                let gx = prim_unary_backward(&self.backend, &xv, &yv, grad, op)?;
+                self.acc(x, gx)
+            }
+            Rec::BinaryOp { a, b, op } => {
+                let av = self.values[a].clone();
+                let bv = self.values[b].clone();
+                let yv = self.values[index].clone();
+                let need_b = !self.is_frozen(b);
+                let (ga, gb) =
+                    prim_binary_backward(&self.backend, &av, &bv, &yv, grad, op, need_b)?;
+                self.acc(a, ga)?;
+                if let Some(gb) = gb {
+                    self.acc(b, gb)?;
+                }
+                Ok(())
+            }
+            Rec::ReduceOp {
+                x,
+                ref axes,
+                op,
+                keep_dims,
+                ref in_shape,
+            } => {
+                let xv = self.values[x].clone();
+                let yv = self.values[index].clone();
+                let gx = prim_reduce_backward(
+                    &self.backend,
+                    &xv,
+                    &yv,
+                    grad,
+                    axes,
+                    op,
+                    keep_dims,
+                    in_shape,
+                )?;
+                self.acc(x, gx)
+            }
+            Rec::Matmul { a, b } => {
+                let av = self.values[a].clone();
+                let bv = self.values[b].clone();
+                let (ga, gb) = prim_matmul_backward(&self.backend, &av, &bv, grad)?;
+                self.acc(a, ga)?;
+                self.acc(b, gb)
+            }
+            Rec::Custom { ref inputs, op_idx } => {
+                let op = Arc::clone(&self.custom_ops[op_idx]);
+                let in_vals: Vec<Tensor> =
+                    inputs.iter().map(|&idx| self.values[idx].clone()).collect();
+                let in_refs: Vec<&Tensor> = in_vals.iter().collect();
+                let out_val = self.values[index].clone();
+                let grads = op.backward(&self.backend, &in_refs, &out_val, grad)?;
+                if grads.len() != inputs.len() {
+                    return Err(OjasError::Backend {
+                        id: self.backend.id(),
+                        detail: format!(
+                            "CustomOp({}) backward returned {} grads for {} inputs",
+                            op.name(),
+                            grads.len(),
+                            inputs.len()
+                        ),
+                    });
+                }
+                for (&inp_idx, g_opt) in inputs.iter().zip(grads) {
+                    if let Some(g) = g_opt {
+                        self.acc(inp_idx, g)?;
+                    }
+                }
+                Ok(())
+            }
             Rec::ReduceSum {
                 x,
                 axis,
@@ -3373,10 +4319,12 @@ impl<B: Backend> Tape<B> {
                 // When `grad` is bf16-tagged outside a bf16 region or with an
                 // untagged addend, delegate to `residual_add_backward` so the
                 // resulting gradients carry `COMPUTE_F32` consistently.
-                let keep_shared = !grad.bf16_exact()
-                    || (self.backend.autocast_mode()? == AutocastMode::Bf16
-                        && self.values[x].bf16_exact()
-                        && self.values[y].bf16_exact());
+                let same_shape = self.values[x].shape() == self.values[y].shape();
+                let keep_shared = same_shape
+                    && (!grad.bf16_exact()
+                        || (self.backend.autocast_mode()? == AutocastMode::Bf16
+                            && self.values[x].bf16_exact()
+                            && self.values[y].bf16_exact()));
                 if keep_shared {
                     self.acc(x, grad.clone())?;
                     self.acc(y, grad.clone())
@@ -3656,4 +4604,321 @@ fn scalar_seed(grad: &Tensor) -> Result<f32, OjasError> {
         });
     }
     Ok(data[0])
+}
+
+fn unbroadcast_tensor<B: Backend>(
+    be: &B,
+    mut g: Tensor,
+    target_shape: &[usize],
+) -> Result<Tensor, OjasError> {
+    if g.shape() == target_shape {
+        return Ok(g);
+    }
+    let cur_shape = g.shape().to_vec();
+    let extra = cur_shape.len().saturating_sub(target_shape.len());
+    let mut axes = Vec::new();
+    for ax in 0..extra {
+        axes.push(ax);
+    }
+    for (i, &t_dim) in target_shape.iter().enumerate() {
+        let cur_ax = extra + i;
+        if t_dim == 1 && cur_shape[cur_ax] > 1 {
+            axes.push(cur_ax);
+        }
+    }
+    if !axes.is_empty() {
+        g = be.reduce_op(&g, &axes, ReduceOp::Sum, true)?;
+    }
+    if g.shape() != target_shape {
+        g = g.reshape(target_shape)?;
+    }
+    Ok(g)
+}
+
+fn prim_unary_backward<B: Backend>(
+    be: &B,
+    x: &Tensor,
+    y: &Tensor,
+    grad: &Tensor,
+    op: UnaryOp,
+) -> Result<Tensor, OjasError> {
+    let dt = x.dtype();
+    match op {
+        UnaryOp::Neg => be.unary_op(grad, UnaryOp::Neg),
+        UnaryOp::Abs => {
+            let zero = be.fill(&[1], dt, 0.0)?;
+            let pos = be.cast(&be.compare_op(x, &zero, CompareOp::Gt)?, dt)?;
+            let neg = be.cast(&be.compare_op(x, &zero, CompareOp::Lt)?, dt)?;
+            let sign = be.binary_op(&pos, &neg, BinaryOp::Sub)?;
+            be.binary_op(grad, &sign, BinaryOp::Mul)
+        }
+        UnaryOp::Exp => be.binary_op(grad, y, BinaryOp::Mul),
+        UnaryOp::Log => be.binary_op(grad, x, BinaryOp::Div),
+        UnaryOp::Sqrt => {
+            let two = be.fill(&[1], dt, 2.0)?;
+            let denom = be.binary_op(y, &two, BinaryOp::Mul)?;
+            be.binary_op(grad, &denom, BinaryOp::Div)
+        }
+        UnaryOp::Rsqrt => {
+            let half = be.fill(&[1], dt, -0.5)?;
+            let y2 = be.binary_op(y, y, BinaryOp::Mul)?;
+            let y3 = be.binary_op(&y2, y, BinaryOp::Mul)?;
+            let gy3 = be.binary_op(grad, &y3, BinaryOp::Mul)?;
+            be.binary_op(&gy3, &half, BinaryOp::Mul)
+        }
+        UnaryOp::Sin => {
+            let cx = be.unary_op(x, UnaryOp::Cos)?;
+            be.binary_op(grad, &cx, BinaryOp::Mul)
+        }
+        UnaryOp::Cos => {
+            let sx = be.unary_op(x, UnaryOp::Sin)?;
+            let gs = be.binary_op(grad, &sx, BinaryOp::Mul)?;
+            be.unary_op(&gs, UnaryOp::Neg)
+        }
+        UnaryOp::Tanh => {
+            let one = be.fill(&[1], dt, 1.0)?;
+            let y2 = be.binary_op(y, y, BinaryOp::Mul)?;
+            let deriv = be.binary_op(&one, &y2, BinaryOp::Sub)?;
+            be.binary_op(grad, &deriv, BinaryOp::Mul)
+        }
+        UnaryOp::Sigmoid => {
+            let one = be.fill(&[1], dt, 1.0)?;
+            let one_minus_y = be.binary_op(&one, y, BinaryOp::Sub)?;
+            let deriv = be.binary_op(y, &one_minus_y, BinaryOp::Mul)?;
+            be.binary_op(grad, &deriv, BinaryOp::Mul)
+        }
+        UnaryOp::Relu => {
+            let zero = be.fill(&[1], dt, 0.0)?;
+            let mask = be.cast(&be.compare_op(x, &zero, CompareOp::Gt)?, dt)?;
+            be.binary_op(grad, &mask, BinaryOp::Mul)
+        }
+        UnaryOp::Silu => {
+            let s = be.unary_op(x, UnaryOp::Sigmoid)?;
+            let one = be.fill(&[1], dt, 1.0)?;
+            let one_minus_s = be.binary_op(&one, &s, BinaryOp::Sub)?;
+            let x_term = be.binary_op(x, &one_minus_s, BinaryOp::Mul)?;
+            let bracket = be.binary_op(&one, &x_term, BinaryOp::Add)?;
+            let deriv = be.binary_op(&s, &bracket, BinaryOp::Mul)?;
+            be.binary_op(grad, &deriv, BinaryOp::Mul)
+        }
+        UnaryOp::Recip => {
+            let y2 = be.binary_op(y, y, BinaryOp::Mul)?;
+            let gy2 = be.binary_op(grad, &y2, BinaryOp::Mul)?;
+            be.unary_op(&gy2, UnaryOp::Neg)
+        }
+        UnaryOp::Square => {
+            let two = be.fill(&[1], dt, 2.0)?;
+            let two_x = be.binary_op(x, &two, BinaryOp::Mul)?;
+            be.binary_op(grad, &two_x, BinaryOp::Mul)
+        }
+    }
+}
+
+fn prim_binary_backward<B: Backend>(
+    be: &B,
+    a: &Tensor,
+    b: &Tensor,
+    y: &Tensor,
+    grad: &Tensor,
+    op: BinaryOp,
+    need_b: bool,
+) -> Result<(Tensor, Option<Tensor>), OjasError> {
+    let dt = a.dtype();
+    match op {
+        BinaryOp::Add => Ok((
+            unbroadcast_tensor(be, grad.clone(), a.shape())?,
+            if need_b {
+                Some(unbroadcast_tensor(be, grad.clone(), b.shape())?)
+            } else {
+                None
+            },
+        )),
+        BinaryOp::Sub => Ok((
+            unbroadcast_tensor(be, grad.clone(), a.shape())?,
+            if need_b {
+                let ng = be.unary_op(grad, UnaryOp::Neg)?;
+                Some(unbroadcast_tensor(be, ng, b.shape())?)
+            } else {
+                None
+            },
+        )),
+        BinaryOp::Mul => {
+            let ga = unbroadcast_tensor(be, be.binary_op(grad, b, BinaryOp::Mul)?, a.shape())?;
+            let gb = if need_b {
+                Some(unbroadcast_tensor(
+                    be,
+                    be.binary_op(grad, a, BinaryOp::Mul)?,
+                    b.shape(),
+                )?)
+            } else {
+                None
+            };
+            Ok((ga, gb))
+        }
+        BinaryOp::Div => {
+            let ga = unbroadcast_tensor(be, be.binary_op(grad, b, BinaryOp::Div)?, a.shape())?;
+            let gb = if need_b {
+                let b2 = be.binary_op(b, b, BinaryOp::Mul)?;
+                let ga_num = be.binary_op(grad, a, BinaryOp::Mul)?;
+                let gb_pos = be.binary_op(&ga_num, &b2, BinaryOp::Div)?;
+                let gb_neg = be.unary_op(&gb_pos, UnaryOp::Neg)?;
+                Some(unbroadcast_tensor(be, gb_neg, b.shape())?)
+            } else {
+                None
+            };
+            Ok((ga, gb))
+        }
+        BinaryOp::Max | BinaryOp::Min => {
+            let cmp = if matches!(op, BinaryOp::Max) {
+                CompareOp::Ge
+            } else {
+                CompareOp::Le
+            };
+            let mask_a = be.cast(&be.compare_op(a, b, cmp)?, dt)?;
+            let ga =
+                unbroadcast_tensor(be, be.binary_op(grad, &mask_a, BinaryOp::Mul)?, a.shape())?;
+            let gb = if need_b {
+                let one = be.fill(&[1], dt, 1.0)?;
+                let mask_b = be.binary_op(&one, &mask_a, BinaryOp::Sub)?;
+                Some(unbroadcast_tensor(
+                    be,
+                    be.binary_op(grad, &mask_b, BinaryOp::Mul)?,
+                    b.shape(),
+                )?)
+            } else {
+                None
+            };
+            Ok((ga, gb))
+        }
+        BinaryOp::Pow => {
+            let one = be.fill(&[1], dt, 1.0)?;
+            let b_minus_1 = be.binary_op(b, &one, BinaryOp::Sub)?;
+            let a_pow = be.binary_op(a, &b_minus_1, BinaryOp::Pow)?;
+            let b_a_pow = be.binary_op(b, &a_pow, BinaryOp::Mul)?;
+            let ga =
+                unbroadcast_tensor(be, be.binary_op(grad, &b_a_pow, BinaryOp::Mul)?, a.shape())?;
+            let gb = if need_b {
+                let log_a = be.unary_op(a, UnaryOp::Log)?;
+                let y_log_a = be.binary_op(y, &log_a, BinaryOp::Mul)?;
+                Some(unbroadcast_tensor(
+                    be,
+                    be.binary_op(grad, &y_log_a, BinaryOp::Mul)?,
+                    b.shape(),
+                )?)
+            } else {
+                None
+            };
+            Ok((ga, gb))
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prim_reduce_backward<B: Backend>(
+    be: &B,
+    x: &Tensor,
+    y: &Tensor,
+    grad: &Tensor,
+    axes: &[usize],
+    op: ReduceOp,
+    keep_dims: bool,
+    in_shape: &[usize],
+) -> Result<Tensor, OjasError> {
+    let dt = x.dtype();
+    let mut kd_shape = in_shape.to_vec();
+    let mut reduced_count = 1usize;
+    for &ax in axes {
+        reduced_count *= in_shape[ax];
+        kd_shape[ax] = 1;
+    }
+    let g_kd = if keep_dims {
+        grad.clone()
+    } else {
+        grad.reshape(&kd_shape)?
+    };
+    let zeros = be.fill(in_shape, dt, 0.0)?;
+    let expanded = be.binary_op(&zeros, &g_kd, BinaryOp::Add)?;
+    match op {
+        ReduceOp::Sum => Ok(expanded),
+        ReduceOp::Mean => {
+            let inv = be.fill(&[1], dt, (1.0 / reduced_count as f64) as f32)?;
+            be.binary_op(&expanded, &inv, BinaryOp::Mul)
+        }
+        ReduceOp::Max => {
+            let y_kd = if keep_dims {
+                y.clone()
+            } else {
+                y.reshape(&kd_shape)?
+            };
+            let eq = be.compare_op(x, &y_kd, CompareOp::Eq)?;
+            let mask = be.cast(&eq, dt)?;
+            let count = be.reduce_op(&mask, axes, ReduceOp::Sum, true)?;
+            let norm_mask = be.binary_op(&mask, &count, BinaryOp::Div)?;
+            be.binary_op(&expanded, &norm_mask, BinaryOp::Mul)
+        }
+    }
+}
+
+fn prim_matmul_backward<B: Backend>(
+    be: &B,
+    a: &Tensor,
+    b: &Tensor,
+    grad: &Tensor,
+) -> Result<(Tensor, Tensor), OjasError> {
+    let a_shape = a.shape();
+    let b_shape = b.shape();
+    let a_1d = a_shape.len() == 1;
+    let b_1d = b_shape.len() == 1;
+    let a_nd = if a_1d {
+        a.reshape(&[1, a_shape[0]])?
+    } else {
+        a.clone()
+    };
+    let b_nd = if b_1d {
+        b.reshape(&[b_shape[0], 1])?
+    } else {
+        b.clone()
+    };
+    let g_nd = match (a_1d, b_1d) {
+        (true, true) => grad.reshape(&[1, 1])?,
+        (true, false) => {
+            let mut s = grad.shape().to_vec();
+            let last = s.len() - 1;
+            s.insert(last, 1);
+            grad.reshape(&s)?
+        }
+        (false, true) => {
+            let mut s = grad.shape().to_vec();
+            s.push(1);
+            grad.reshape(&s)?
+        }
+        (false, false) => grad.clone(),
+    };
+    let ra = a_nd.shape().len();
+    let rb = b_nd.shape().len();
+    let b_t = tensor_transpose_last2(&b_nd, rb - 2, rb - 1)?;
+    let a_t = tensor_transpose_last2(&a_nd, ra - 2, ra - 1)?;
+    let ga_full = be.matmul(&g_nd, &b_t)?;
+    let gb_full = be.matmul(&a_t, &g_nd)?;
+    let ga_unb = unbroadcast_tensor(be, ga_full, a_nd.shape())?;
+    let gb_unb = unbroadcast_tensor(be, gb_full, b_nd.shape())?;
+    let ga = if a_1d {
+        ga_unb.reshape(a_shape)?
+    } else {
+        ga_unb
+    };
+    let gb = if b_1d {
+        gb_unb.reshape(b_shape)?
+    } else {
+        gb_unb
+    };
+    Ok((ga, gb))
+}
+
+fn tensor_transpose_last2(t: &Tensor, d0: usize, d1: usize) -> Result<Tensor, OjasError> {
+    let mut shape = t.shape().to_vec();
+    let mut strides = t.strides().to_vec();
+    shape.swap(d0, d1);
+    strides.swap(d0, d1);
+    t.view(&shape, &strides, t.byte_offset())
 }

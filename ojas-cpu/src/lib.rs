@@ -100,6 +100,7 @@ mod norm;
 mod optim;
 mod pointwise;
 mod pool;
+mod prim;
 pub mod quant_sparse;
 mod schedule;
 mod spatial;

@@ -30,7 +30,19 @@
 //! [`crate::METAL_MAX_HEAD_DIM`], 32-bit index caps and workgroup limits.
 
 use crate::autocast::round_f32_to_bf16;
-use crate::{AttentionOpts, CeChunk, DType, GdnInputs, OjasError, Tensor, GDN_CHECKPOINT_TOKENS};
+use crate::{
+    f16_bits_to_f32, f32_to_f16_bits, f32_to_fp8_e4m3_bits, f32_to_fp8_e5m2_bits,
+    fp8_e4m3_bits_to_f32, fp8_e5m2_bits_to_f32, AttentionOpts, BinaryOp, CeChunk, CompareOp, DType,
+    GdnInputs, OjasError, ReduceOp, Tensor, UnaryOp, GDN_CHECKPOINT_TOKENS,
+};
+
+const CAST: &str = "cast";
+const CONTIGUOUS: &str = "contiguous";
+const UNARY_OP: &str = "unary_op";
+const BINARY_OP: &str = "binary_op";
+const COMPARE_OP: &str = "compare_op";
+const REDUCE_OP: &str = "reduce_op";
+const MATMUL: &str = "matmul";
 
 const EMBEDDING_FORWARD: &str = "embedding_forward";
 const EMBEDDING_BACKWARD: &str = "embedding_backward";
@@ -1524,29 +1536,32 @@ pub fn gdn_log_decay_backward_dims(
     Ok(dims)
 }
 
-/// [`crate::BackendFloat::mul_forward`]: `a` and `b` of one shape, no broadcast.
-pub fn mul_forward_dims(a: &Tensor, b: &Tensor) -> Result<usize, OjasError> {
-    same_shape(MUL_FORWARD, &[a, b])
+/// [`crate::BackendFloat::mul_forward`]: `a` and `b` `F32`, NumPy-broadcastable shapes.
+pub fn mul_forward_dims(a: &Tensor, b: &Tensor) -> Result<BroadcastDims, OjasError> {
+    broadcast_dims(MUL_FORWARD, a, b)
 }
 
-/// [`crate::BackendFloat::mul_backward`]: `b`, then `grad_output`, shaped like `a`.
-pub fn mul_backward_dims(a: &Tensor, b: &Tensor, grad_output: &Tensor) -> Result<usize, OjasError> {
-    same_shape(MUL_BACKWARD, &[a, b, grad_output])
+/// [`crate::BackendFloat::mul_backward`]: `a`, `b`, and `grad_output` shaped like their broadcast.
+pub fn mul_backward_dims(
+    a: &Tensor,
+    b: &Tensor,
+    grad_output: &Tensor,
+) -> Result<BroadcastDims, OjasError> {
+    broadcast_backward_dims(MUL_BACKWARD, a, b, grad_output)
 }
 
-/// [`crate::BackendFloat::residual_add_forward`]: `x` and `y` of one shape.
-pub fn residual_add_forward_dims(x: &Tensor, y: &Tensor) -> Result<usize, OjasError> {
-    same_shape(ADD_FORWARD, &[x, y])
+/// [`crate::BackendFloat::residual_add_forward`]: `x` and `y` `F32`, NumPy-broadcastable shapes.
+pub fn residual_add_forward_dims(x: &Tensor, y: &Tensor) -> Result<BroadcastDims, OjasError> {
+    broadcast_dims(ADD_FORWARD, x, y)
 }
 
-/// [`crate::BackendFloat::residual_add_backward`]: `y`, then `grad_output`,
-/// shaped like `x`.
+/// [`crate::BackendFloat::residual_add_backward`]: `x`, `y`, and `grad_output` shaped like their broadcast.
 pub fn residual_add_backward_dims(
     x: &Tensor,
     y: &Tensor,
     grad_output: &Tensor,
-) -> Result<usize, OjasError> {
-    same_shape(ADD_BACKWARD, &[x, y, grad_output])
+) -> Result<BroadcastDims, OjasError> {
+    broadcast_backward_dims(ADD_BACKWARD, x, y, grad_output)
 }
 
 /// [`crate::BackendFloat::accumulate_grad`]: `grad` shaped like `acc`, both `F32`
@@ -1931,24 +1946,32 @@ pub fn tanh_backward_dims(output: &Tensor, grad_output: &Tensor) -> Result<usize
     same_shape(TANH_BACKWARD, &[output, grad_output])
 }
 
-/// [`crate::BackendFloat::sub_forward`]: `a` and `b` of one shape, `F32`.
-pub fn sub_forward_dims(a: &Tensor, b: &Tensor) -> Result<usize, OjasError> {
-    same_shape(SUB_FORWARD, &[a, b])
+/// [`crate::BackendFloat::sub_forward`]: `a` and `b` `F32`, NumPy-broadcastable shapes.
+pub fn sub_forward_dims(a: &Tensor, b: &Tensor) -> Result<BroadcastDims, OjasError> {
+    broadcast_dims(SUB_FORWARD, a, b)
 }
 
-/// [`crate::BackendFloat::sub_backward`]: `a`, `b`, `grad_output` of one shape, `F32`.
-pub fn sub_backward_dims(a: &Tensor, b: &Tensor, grad_output: &Tensor) -> Result<usize, OjasError> {
-    same_shape(SUB_BACKWARD, &[a, b, grad_output])
+/// [`crate::BackendFloat::sub_backward`]: `a`, `b`, `grad_output` shaped like their broadcast.
+pub fn sub_backward_dims(
+    a: &Tensor,
+    b: &Tensor,
+    grad_output: &Tensor,
+) -> Result<BroadcastDims, OjasError> {
+    broadcast_backward_dims(SUB_BACKWARD, a, b, grad_output)
 }
 
-/// [`crate::BackendFloat::div_forward`]: `a` and `b` of one shape, `F32`.
-pub fn div_forward_dims(a: &Tensor, b: &Tensor) -> Result<usize, OjasError> {
-    same_shape(DIV_FORWARD, &[a, b])
+/// [`crate::BackendFloat::div_forward`]: `a` and `b` `F32`, NumPy-broadcastable shapes.
+pub fn div_forward_dims(a: &Tensor, b: &Tensor) -> Result<BroadcastDims, OjasError> {
+    broadcast_dims(DIV_FORWARD, a, b)
 }
 
-/// [`crate::BackendFloat::div_backward`]: `a`, `b`, `grad_output` of one shape, `F32`.
-pub fn div_backward_dims(a: &Tensor, b: &Tensor, grad_output: &Tensor) -> Result<usize, OjasError> {
-    same_shape(DIV_BACKWARD, &[a, b, grad_output])
+/// [`crate::BackendFloat::div_backward`]: `a`, `b`, `grad_output` shaped like their broadcast.
+pub fn div_backward_dims(
+    a: &Tensor,
+    b: &Tensor,
+    grad_output: &Tensor,
+) -> Result<BroadcastDims, OjasError> {
+    broadcast_backward_dims(DIV_BACKWARD, a, b, grad_output)
 }
 
 /// [`crate::BackendFloat::pow_forward`]: one `F32` tensor and a finite `exponent`.
@@ -2282,13 +2305,6 @@ pub fn fill_dims(shape: &[usize], dtype: DType, value: f32) -> Result<usize, Oja
     if shape.contains(&0) {
         return Err(refuse(OP, "empty tensor"));
     }
-    if dtype == DType::F16 {
-        return Err(OjasError::Dtype {
-            op: OP,
-            expected: DType::F32,
-            got: dtype,
-        });
-    }
     let n = sized_product(OP, shape, dtype.size())?;
     if !value.is_finite() {
         return Err(OjasError::NonFinite { op: OP });
@@ -2300,11 +2316,72 @@ pub fn fill_dims(shape: &[usize], dtype: DType, value: f32) -> Result<usize, Oja
                 format!("{value:e} is not exactly representable in bf16"),
             ));
         }
+        DType::F16 if f16_bits_to_f32(f32_to_f16_bits(value)).to_bits() != value.to_bits() => {
+            return Err(too_large(
+                OP,
+                format!("{value:e} is not exactly representable in f16"),
+            ));
+        }
+        DType::Fp8E4M3
+            if fp8_e4m3_bits_to_f32(f32_to_fp8_e4m3_bits(value)).to_bits() != value.to_bits() =>
+        {
+            return Err(too_large(
+                OP,
+                format!("{value:e} is not exactly representable in fp8_e4m3"),
+            ));
+        }
+        DType::Fp8E5M2
+            if fp8_e5m2_bits_to_f32(f32_to_fp8_e5m2_bits(value)).to_bits() != value.to_bits() =>
+        {
+            return Err(too_large(
+                OP,
+                format!("{value:e} is not exactly representable in fp8_e5m2"),
+            ));
+        }
         DType::U32 if value.fract() != 0.0 || value < 0.0 || value >= 4_294_967_296.0 => {
             return Err(too_large(
                 OP,
                 format!("{value:e} is not an integer in 0..2^32"),
             ));
+        }
+        DType::U8 if value.fract() != 0.0 || !(0.0..=255.0).contains(&value) => {
+            return Err(too_large(
+                OP,
+                format!("{value:e} is not an integer in 0..=255"),
+            ));
+        }
+        DType::I8 if value.fract() != 0.0 || !(-128.0..=127.0).contains(&value) => {
+            return Err(too_large(
+                OP,
+                format!("{value:e} is not an integer in -128..=127"),
+            ));
+        }
+        DType::I16 if value.fract() != 0.0 || !(-32768.0..=32767.0).contains(&value) => {
+            return Err(too_large(
+                OP,
+                format!("{value:e} is not an integer in -32768..=32767"),
+            ));
+        }
+        DType::I32
+            if value.fract() != 0.0 || !(-2_147_483_648.0..2_147_483_648.0).contains(&value) =>
+        {
+            return Err(too_large(
+                OP,
+                format!("{value:e} is not an integer in -2^31..2^31"),
+            ));
+        }
+        DType::I64
+            if value.fract() != 0.0
+                || !(-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0)
+                    .contains(&value) =>
+        {
+            return Err(too_large(
+                OP,
+                format!("{value:e} is not an integer in -2^63..2^63"),
+            ));
+        }
+        DType::Bool if value != 0.0 && value != 1.0 => {
+            return Err(too_large(OP, format!("{value:e} is not 0 or 1 for bool")));
         }
         _ => {}
     }
@@ -2592,6 +2669,241 @@ pub fn broadcast_mul_backward_dims(
     grad_output: &Tensor,
 ) -> Result<BroadcastDims, OjasError> {
     broadcast_backward_dims(BROADCAST_MUL_BACKWARD, a, b, grad_output)
+}
+
+/// Validated multi-axis reduction layout for [`crate::BackendFloat::reduce_op`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MultiReduceDims {
+    /// Sorted, deduplicated axes being reduced.
+    pub axes: Vec<usize>,
+    /// Output tensor shape.
+    pub out_shape: Vec<usize>,
+    /// Number of input elements reduced per output element.
+    pub reduce_count: usize,
+}
+
+/// Validated batched matrix multiplication layout for [`crate::BackendFloat::matmul`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MatmulDims {
+    /// Broadcasted batch shape (empty for 2D matmul).
+    pub batch_shape: Vec<usize>,
+    /// Strides over `a`'s batch dimensions (in units of `m * k` matrices).
+    pub a_batch_strides: Vec<usize>,
+    /// Strides over `b`'s batch dimensions (in units of `k * n` matrices).
+    pub b_batch_strides: Vec<usize>,
+    pub m: usize,
+    pub k: usize,
+    pub n: usize,
+    pub out_shape: Vec<usize>,
+}
+
+/// [`crate::BackendCore::cast`]: any non-empty tensor to any target [`DType`].
+pub fn cast_dims(input: &Tensor, dtype: DType) -> Result<usize, OjasError> {
+    if input.shape().contains(&0) {
+        return Err(refuse(CAST, "empty tensor"));
+    }
+    sized_product(CAST, input.shape(), input.dtype().size())?;
+    sized_product(CAST, input.shape(), dtype.size())
+}
+
+/// [`crate::BackendCore::contiguous`]: any non-empty tensor of any dtype.
+pub fn contiguous_dims(input: &Tensor) -> Result<usize, OjasError> {
+    if input.shape().contains(&0) {
+        return Err(refuse(CONTIGUOUS, "empty tensor"));
+    }
+    sized_product(CONTIGUOUS, input.shape(), input.dtype().size())
+}
+
+/// [`crate::BackendFloat::unary_op`]: floating-point tensor of any rank.
+pub fn unary_op_dims(input: &Tensor, _op: UnaryOp) -> Result<usize, OjasError> {
+    if !input.dtype().is_float() {
+        return Err(OjasError::Dtype {
+            op: UNARY_OP,
+            expected: DType::F32,
+            got: input.dtype(),
+        });
+    }
+    if input.shape().contains(&0) {
+        return Err(refuse(UNARY_OP, "empty tensor"));
+    }
+    sized_product(UNARY_OP, input.shape(), input.dtype().size())
+}
+
+/// [`crate::BackendFloat::binary_op`]: matching float or integer dtype, NumPy-broadcastable shapes.
+pub fn binary_op_dims(a: &Tensor, b: &Tensor, _op: BinaryOp) -> Result<BroadcastDims, OjasError> {
+    if !(a.dtype().is_float() || a.dtype().is_int()) {
+        return Err(OjasError::Dtype {
+            op: BINARY_OP,
+            expected: DType::F32,
+            got: a.dtype(),
+        });
+    }
+    if b.dtype() != a.dtype() {
+        return Err(OjasError::Dtype {
+            op: BINARY_OP,
+            expected: a.dtype(),
+            got: b.dtype(),
+        });
+    }
+    if a.shape().contains(&0) || b.shape().contains(&0) {
+        return Err(refuse(BINARY_OP, "empty tensor"));
+    }
+    sized_product(BINARY_OP, a.shape(), a.dtype().size())?;
+    sized_product(BINARY_OP, b.shape(), b.dtype().size())?;
+    let dims = broadcast_shapes(BINARY_OP, a.shape(), b.shape())?;
+    sized_product(BINARY_OP, &dims.out_shape, a.dtype().size())?;
+    Ok(dims)
+}
+
+/// [`crate::BackendCore::compare_op`]: matching dtype, NumPy-broadcastable shapes, outputs `DType::Bool`.
+pub fn compare_op_dims(a: &Tensor, b: &Tensor, _op: CompareOp) -> Result<BroadcastDims, OjasError> {
+    if b.dtype() != a.dtype() {
+        return Err(OjasError::Dtype {
+            op: COMPARE_OP,
+            expected: a.dtype(),
+            got: b.dtype(),
+        });
+    }
+    if a.shape().contains(&0) || b.shape().contains(&0) {
+        return Err(refuse(COMPARE_OP, "empty tensor"));
+    }
+    sized_product(COMPARE_OP, a.shape(), a.dtype().size())?;
+    sized_product(COMPARE_OP, b.shape(), b.dtype().size())?;
+    let dims = broadcast_shapes(COMPARE_OP, a.shape(), b.shape())?;
+    sized_product(COMPARE_OP, &dims.out_shape, DType::Bool.size())?;
+    Ok(dims)
+}
+
+/// [`crate::BackendFloat::reduce_op`]: general multi-axis reduction (`Sum`, `Mean`, `Max`).
+/// Empty `axes` reduces over all axes.
+pub fn reduce_op_dims(
+    input: &Tensor,
+    axes: &[usize],
+    op: ReduceOp,
+    keepdim: bool,
+) -> Result<MultiReduceDims, OjasError> {
+    let valid_dtype = input.dtype().is_float()
+        || (matches!(op, ReduceOp::Sum | ReduceOp::Max) && input.dtype().is_int());
+    if !valid_dtype {
+        return Err(OjasError::Dtype {
+            op: REDUCE_OP,
+            expected: DType::F32,
+            got: input.dtype(),
+        });
+    }
+    if input.shape().contains(&0) {
+        return Err(refuse(REDUCE_OP, "empty tensor"));
+    }
+    sized_product(REDUCE_OP, input.shape(), input.dtype().size())?;
+    let rank = input.shape().len();
+    let mut norm_axes: Vec<usize> = if axes.is_empty() {
+        (0..rank).collect()
+    } else {
+        axes.to_vec()
+    };
+    for &ax in &norm_axes {
+        if ax >= rank {
+            return Err(refuse(
+                REDUCE_OP,
+                format!("axis {ax} out of bounds for rank {rank}"),
+            ));
+        }
+    }
+    norm_axes.sort_unstable();
+    for pair in norm_axes.windows(2) {
+        if pair[0] == pair[1] {
+            return Err(refuse(
+                REDUCE_OP,
+                format!("duplicate reduction axis {}", pair[0]),
+            ));
+        }
+    }
+    let mut is_reduced = vec![false; rank];
+    let mut reduce_count = 1usize;
+    for &ax in &norm_axes {
+        is_reduced[ax] = true;
+        reduce_count = reduce_count
+            .checked_mul(input.shape()[ax])
+            .ok_or_else(|| too_large(REDUCE_OP, "reduction count overflow".to_string()))?;
+    }
+    let mut out_shape = Vec::new();
+    for (ax, &dim) in input.shape().iter().enumerate() {
+        if is_reduced[ax] {
+            if keepdim {
+                out_shape.push(1);
+            }
+        } else {
+            out_shape.push(dim);
+        }
+    }
+    if out_shape.is_empty() {
+        out_shape.push(1);
+    }
+    sized_product(REDUCE_OP, &out_shape, input.dtype().size())?;
+    Ok(MultiReduceDims {
+        axes: norm_axes,
+        out_shape,
+        reduce_count,
+    })
+}
+
+/// [`crate::BackendFloat::matmul`]: general batched matrix multiplication `[..., M, K] @ [..., K, N]`.
+pub fn matmul_dims(a: &Tensor, b: &Tensor) -> Result<MatmulDims, OjasError> {
+    if !a.dtype().is_float() {
+        return Err(OjasError::Dtype {
+            op: MATMUL,
+            expected: DType::F32,
+            got: a.dtype(),
+        });
+    }
+    if b.dtype() != a.dtype() {
+        return Err(OjasError::Dtype {
+            op: MATMUL,
+            expected: a.dtype(),
+            got: b.dtype(),
+        });
+    }
+    if a.shape().contains(&0) || b.shape().contains(&0) {
+        return Err(refuse(MATMUL, "empty tensor"));
+    }
+    if a.shape().len() < 2 || b.shape().len() < 2 {
+        return Err(refuse(
+            MATMUL,
+            format!(
+                "matmul requires rank >= 2, got {:?} and {:?}",
+                a.shape(),
+                b.shape()
+            ),
+        ));
+    }
+    sized_product(MATMUL, a.shape(), a.dtype().size())?;
+    sized_product(MATMUL, b.shape(), b.dtype().size())?;
+    let ra = a.shape().len();
+    let rb = b.shape().len();
+    let m = a.shape()[ra - 2];
+    let k_a = a.shape()[ra - 1];
+    let k_b = b.shape()[rb - 2];
+    let n = b.shape()[rb - 1];
+    if k_a != k_b {
+        return Err(refuse(
+            MATMUL,
+            format!("matmul inner dimensions mismatch: {k_a} != {k_b}"),
+        ));
+    }
+    let batch = broadcast_shapes(MATMUL, &a.shape()[..ra - 2], &b.shape()[..rb - 2])?;
+    let mut out_shape = batch.out_shape.clone();
+    out_shape.push(m);
+    out_shape.push(n);
+    sized_product(MATMUL, &out_shape, a.dtype().size())?;
+    Ok(MatmulDims {
+        batch_shape: batch.out_shape,
+        a_batch_strides: batch.a_strides,
+        b_batch_strides: batch.b_strides,
+        m,
+        k: k_a,
+        n,
+        out_shape,
+    })
 }
 
 /// [`crate::BackendFloat::scale_forward`]: an `F32` `input` of any rank and a
@@ -4266,31 +4578,54 @@ mod tests {
 
     #[test]
     fn pointwise_rules() {
-        type Two = fn(&Tensor, &Tensor) -> Result<usize, OjasError>;
-        type Three = fn(&Tensor, &Tensor, &Tensor) -> Result<usize, OjasError>;
         let (a, s) = (f(&[2, 3]), f(&[]));
         assert_eq!(silu_forward_dims(&a).unwrap(), 6);
         assert_eq!(silu_forward_dims(&s).unwrap(), 1);
-        let twos: [(&str, Two); 3] = [
-            ("silu_backward", silu_backward_dims),
+        assert_eq!(silu_backward_dims(&a, &a).unwrap(), 6);
+        assert_eq!(silu_backward_dims(&s, &s).unwrap(), 1);
+        for bad in [&[3, 2][..], &[6], &[2, 3, 1], &[]] {
+            shape_err(
+                silu_backward_dims(&a, &f(bad)),
+                "silu_backward",
+                "does not match",
+            );
+        }
+        dtype_err(
+            silu_backward_dims(&a, &u(&[2, 3])),
+            "silu_backward",
+            DType::F32,
+            DType::U32,
+        );
+
+        type TwoBcast = fn(&Tensor, &Tensor) -> Result<BroadcastDims, OjasError>;
+        type ThreeBcast = fn(&Tensor, &Tensor, &Tensor) -> Result<BroadcastDims, OjasError>;
+        let twos: [(&str, TwoBcast); 4] = [
             ("mul_forward", mul_forward_dims),
             ("residual_add_forward", residual_add_forward_dims),
+            ("sub_forward", sub_forward_dims),
+            ("div_forward", div_forward_dims),
         ];
         for (op, check) in twos {
-            assert_eq!(check(&a, &a).unwrap(), 6);
-            assert_eq!(check(&s, &s).unwrap(), 1);
-            for bad in [&[3, 2][..], &[6], &[2, 3, 1], &[]] {
-                shape_err(check(&a, &f(bad)), op, "does not match");
+            assert_eq!(check(&a, &a).unwrap().out_shape, vec![2, 3]);
+            assert_eq!(check(&s, &s).unwrap().out_shape, Vec::<usize>::new());
+            assert_eq!(check(&a, &f(&[1, 3])).unwrap().out_shape, vec![2, 3]);
+            assert_eq!(check(&a, &f(&[3])).unwrap().out_shape, vec![2, 3]);
+            assert_eq!(check(&a, &s).unwrap().out_shape, vec![2, 3]);
+            for bad in [&[3, 2][..], &[6]] {
+                shape_err(check(&a, &f(bad)), op, "cannot broadcast");
             }
             dtype_err(check(&a, &u(&[2, 3])), op, DType::F32, DType::U32);
         }
-        let threes: [(&str, Three); 2] = [
+        let threes: [(&str, ThreeBcast); 4] = [
             ("mul_backward", mul_backward_dims),
             ("residual_add_backward", residual_add_backward_dims),
+            ("sub_backward", sub_backward_dims),
+            ("div_backward", div_backward_dims),
         ];
         for (op, check) in threes {
-            assert_eq!(check(&a, &a, &a).unwrap(), 6);
-            shape_err(check(&a, &f(&[3, 2]), &a), op, "does not match");
+            assert_eq!(check(&a, &a, &a).unwrap().out_shape, vec![2, 3]);
+            assert_eq!(check(&a, &f(&[3]), &a).unwrap().out_shape, vec![2, 3]);
+            shape_err(check(&a, &f(&[3, 2]), &a), op, "cannot broadcast");
             shape_err(check(&a, &a, &f(&[6])), op, "does not match");
             // The second operand's mismatch is reported before the third's.
             shape_err(check(&a, &f(&[3, 2]), &f(&[6])), op, "[3, 2]");
@@ -5278,19 +5613,24 @@ mod tests {
         );
         let huge = broadcast(DType::F32, &[usize::MAX, 2]);
         range_err(accumulate_grad_dims(&huge, &huge), OP, "overflows");
-        // The same verdict as residual_add_forward_dims, renamed and nothing else.
-        let cases = [
-            (f(&[2, 3]), f(&[3, 2])),
-            (u(&[2]), f(&[2])),
-            (f(&[0]), f(&[0])),
-            (huge.clone(), huge.clone()),
-            (f(&[4]), f(&[4])),
-        ];
-        for (a, b) in &cases {
-            let want = format!("{:?}", residual_add_forward_dims(a, b))
-                .replace("residual_add_forward", OP);
-            assert_eq!(format!("{:?}", accumulate_grad_dims(a, b)), want);
-        }
+        // accumulate_grad requires exact shapes (unlike broadcastable residual_add_forward).
+        shape_err(
+            accumulate_grad_dims(&f(&[2, 3]), &f(&[3, 2])),
+            OP,
+            "does not match",
+        );
+        shape_err(
+            accumulate_grad_dims(&f(&[2, 3]), &f(&[1, 3])),
+            OP,
+            "does not match",
+        );
+        dtype_err(
+            accumulate_grad_dims(&u(&[2]), &f(&[2])),
+            OP,
+            DType::F32,
+            DType::U32,
+        );
+        assert_eq!(accumulate_grad_dims(&f(&[4]), &f(&[4])).unwrap(), 4);
     }
 
     #[test]
@@ -6330,9 +6670,11 @@ mod tests {
                 );
             }
         }
-        dtype_err(fill_dims(&[2], DType::F16, 1.0), op, DType::F32, DType::F16);
-        // A zero extent is a shape error whatever the dtype, F16 included,
-        // and before an F16 fill's own refusal.
+        // F16 fill is accepted for exactly representable f16 values and refused otherwise.
+        assert_eq!(fill_dims(&[2], DType::F16, 1.0).unwrap(), 2);
+        assert_eq!(fill_dims(&[3], DType::F16, -2.5).unwrap(), 3);
+        range_err(fill_dims(&[2], DType::F16, 1.0 + 1e-5), op, "f16");
+        // A zero extent is a shape error whatever the dtype, F16 included.
         for dtype in [DType::F32, DType::Bf16, DType::U32, DType::F16] {
             shape_err(fill_dims(&[2, 0], dtype, 1.0), op, "empty tensor");
             shape_err(fill_dims(&[0], dtype, f32::NAN), op, "empty tensor");
