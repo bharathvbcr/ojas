@@ -556,6 +556,183 @@ pub trait StepProvider {
     }
 }
 
+/// A model a training loop can drive with an arbitrary batch payload `B`.
+///
+/// Unlike [`StepProvider`], this contract imposes no language-model abstractions
+/// (`SequenceJob`, `vocab_size`, `hidden_size`, or `HiddenGrad`) on vision,
+/// regression, or other custom architectures. Existing [`StepProvider`]
+/// implementations interoperate via [`SequenceProviderAdapter`].
+pub trait BatchStepProvider<B: ?Sized> {
+    /// Every parameter-table entry, in the provider's fixed order, frozen ones
+    /// included ([`ParamSpec::trainable`]).
+    fn parameters(&self) -> &[ParamSpec];
+
+    /// Forward and backward one batch into the gradient bank. Returns the
+    /// micro-batch's scalar loss.
+    fn accumulate(&mut self, batch: &B, mode: BankMode) -> Result<f64, StepError>;
+
+    /// Sum of squares of every gradient in the bank (f64).
+    fn grad_sq_norm(&mut self) -> Result<f64, StepError>;
+
+    /// Whether [`BatchStepProvider::adamw_step`] honours an `lr_scale` other
+    /// than `1.0`. Defaults to `false`.
+    fn supports_lr_scale(&self) -> bool {
+        false
+    }
+
+    /// One AdamW update of every trainable parameter from the bank; `step` is
+    /// the 1-based count it makes.
+    fn adamw_step(
+        &mut self,
+        hyper: &AdamWHyper,
+        step: u64,
+        lr_scale: &[f64],
+        weight_decay: &[f64],
+    ) -> Result<(), StepError>;
+
+    /// Optimizer steps taken so far.
+    fn step_count(&self) -> u64;
+
+    /// Every trainable parameter's current value, f32, row-major in its
+    /// [`ParamSpec::shape`], in [`BatchStepProvider::parameters`] order
+    /// (frozen entries skipped).
+    fn read_parameters(&mut self) -> Result<Vec<Vec<f32>>, StepError>;
+
+    /// Short description of the model and backend for the ledger.
+    fn describe(&self) -> String {
+        "custom model".to_owned()
+    }
+
+    /// Write parameters, moments, and step count under `dir`.
+    fn save_state(&mut self, _dir: &Path) -> Result<Vec<PathBuf>, StepError> {
+        Err(StepError::Unsupported(
+            "this provider does not implement standalone save_state".into(),
+        ))
+    }
+
+    /// Restore what [`BatchStepProvider::save_state`] wrote.
+    fn load_state(&mut self, _dir: &Path) -> Result<(), StepError> {
+        Err(StepError::Unsupported(
+            "this provider does not implement standalone load_state".into(),
+        ))
+    }
+
+    /// [`BatchStepProvider::save_state`] with the loop's [`CheckpointContext`].
+    fn save_state_with(
+        &mut self,
+        dir: &Path,
+        _context: &CheckpointContext,
+    ) -> Result<Vec<PathBuf>, StepError> {
+        self.save_state(dir)
+    }
+
+    /// [`BatchStepProvider::save_state_with`], returning each written file paired with an optional
+    /// precomputed lowercase-hex SHA-256 digest of its on-disk bytes.
+    fn save_state_with_digests(
+        &mut self,
+        dir: &Path,
+        context: &CheckpointContext,
+    ) -> Result<Vec<(PathBuf, Option<String>)>, StepError> {
+        Ok(self
+            .save_state_with(dir, context)?
+            .into_iter()
+            .map(|p| (p, None))
+            .collect())
+    }
+
+    /// [`BatchStepProvider::load_state`] with the loop's [`CheckpointContext`].
+    fn load_state_with(
+        &mut self,
+        dir: &Path,
+        _context: &CheckpointContext,
+    ) -> Result<(), StepError> {
+        self.load_state(dir)
+    }
+}
+
+/// Compatibility adapter exposing any [`StepProvider`] as a
+/// [`BatchStepProvider`] over [`SequenceJob`] batches (with no external hidden
+/// callback).
+pub struct SequenceProviderAdapter<P>(pub P);
+
+impl<P> SequenceProviderAdapter<P> {
+    pub fn into_inner(self) -> P {
+        self.0
+    }
+
+    pub fn inner(&self) -> &P {
+        &self.0
+    }
+
+    pub fn inner_mut(&mut self) -> &mut P {
+        &mut self.0
+    }
+}
+
+impl<P: StepProvider> BatchStepProvider<SequenceJob<'_>> for SequenceProviderAdapter<P> {
+    fn parameters(&self) -> &[ParamSpec] {
+        self.0.parameters()
+    }
+
+    fn accumulate(&mut self, batch: &SequenceJob<'_>, mode: BankMode) -> Result<f64, StepError> {
+        self.0.accumulate(batch, mode, None)
+    }
+
+    fn grad_sq_norm(&mut self) -> Result<f64, StepError> {
+        self.0.grad_sq_norm()
+    }
+
+    fn supports_lr_scale(&self) -> bool {
+        self.0.supports_lr_scale()
+    }
+
+    fn adamw_step(
+        &mut self,
+        hyper: &AdamWHyper,
+        step: u64,
+        lr_scale: &[f64],
+        weight_decay: &[f64],
+    ) -> Result<(), StepError> {
+        self.0.adamw_step(hyper, step, lr_scale, weight_decay)
+    }
+
+    fn step_count(&self) -> u64 {
+        self.0.step_count()
+    }
+
+    fn read_parameters(&mut self) -> Result<Vec<Vec<f32>>, StepError> {
+        self.0.read_parameters()
+    }
+
+    fn describe(&self) -> String {
+        self.0.describe()
+    }
+
+    fn save_state(&mut self, dir: &Path) -> Result<Vec<PathBuf>, StepError> {
+        self.0.save_state(dir)
+    }
+
+    fn load_state(&mut self, dir: &Path) -> Result<(), StepError> {
+        self.0.load_state(dir)
+    }
+
+    fn save_state_with(
+        &mut self,
+        dir: &Path,
+        context: &CheckpointContext,
+    ) -> Result<Vec<PathBuf>, StepError> {
+        self.0.save_state_with(dir, context)
+    }
+
+    fn load_state_with(
+        &mut self,
+        dir: &Path,
+        context: &CheckpointContext,
+    ) -> Result<(), StepError> {
+        self.0.load_state_with(dir, context)
+    }
+}
+
 /// `lr_scale` and `weight_decay` fit `n` entries and hold finite values in range. A shared
 /// check so every provider refuses the same malformed vectors with the same words.
 pub fn check_per_entry(n: usize, lr_scale: &[f64], weight_decay: &[f64]) -> Result<(), StepError> {

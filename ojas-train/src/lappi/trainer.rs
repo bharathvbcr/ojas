@@ -50,8 +50,8 @@ use super::run_control::{
 };
 use super::schedule::{Decay, LrSchedule, ScheduleError};
 use super::step::{
-    AdamWHyper, BankMode, CheckpointContext, ParamSpec, RowTargets, SequenceJob, StepError,
-    StepProvider,
+    AdamWHyper, BankMode, BatchStepProvider, CheckpointContext, ParamSpec, RowTargets, SequenceJob,
+    StepError, StepProvider,
 };
 
 /// `run_control.MAX_GRAD_ACCUM`.
@@ -859,6 +859,421 @@ where
 /// host entries (D17, the span head) is refused: the full table would train the heads at the
 /// adapters' rate, where Lappi's LoRA recipe (`lora.lora_param_groups`) trains them at
 /// [`recipe::HEAD_LR_SCALE`], so the run would be a different recipe from the one its row names.
+/// Internal adapter unifying the legacy [`StepProvider`] + [`Objective`] loop
+/// and the generalized [`BatchStepProvider`] tensor-batch loop so both share the
+/// exact same [`train_core`] implementation with zero drift.
+trait StepDriver {
+    type Batch: ConsumedBatch;
+    type Provider;
+
+    fn provider_mut(&mut self) -> &mut Self::Provider;
+
+    fn parameters(&self) -> &[ParamSpec];
+    fn supports_lr_scale(&self) -> bool;
+    fn describe(&self) -> String;
+    fn step_count(&self) -> u64;
+    fn grad_sq_norm(&mut self) -> Result<f64, StepError>;
+    #[allow(clippy::too_many_arguments)]
+    fn step_optimizer(
+        &mut self,
+        hyper: &AdamWHyper,
+        step: u64,
+        lr: f64,
+        coef: f64,
+        lr_scale: &[f64],
+        weight_decay: &[f64],
+        host_rows: &[recipe::EntryHyper],
+        host_state: &mut [EntryState],
+    ) -> Result<(), TrainError>;
+    fn save_state_with_digests(
+        &mut self,
+        dir: &Path,
+        context: &CheckpointContext,
+    ) -> Result<Vec<(PathBuf, Option<String>)>, StepError>;
+    fn load_state_with(&mut self, dir: &Path, context: &CheckpointContext)
+    -> Result<(), StepError>;
+
+    fn host(&mut self) -> Option<&mut dyn HostParams>;
+    fn host_ref(&self) -> Option<&dyn HostParams>;
+
+    fn accumulate_micro_batch(
+        &mut self,
+        batch: &Self::Batch,
+        index: u64,
+        first_in_group: &mut bool,
+    ) -> Result<(MicroLoss, BatchCounts), TrainError>;
+}
+
+struct SequenceDriver<'a, P, O> {
+    provider: &'a mut P,
+    objective: &'a mut O,
+}
+
+impl<P: StepProvider, O: Objective> StepDriver for SequenceDriver<'_, P, O> {
+    type Batch = O::Batch;
+    type Provider = P;
+
+    fn provider_mut(&mut self) -> &mut P {
+        self.provider
+    }
+
+    fn parameters(&self) -> &[ParamSpec] {
+        self.provider.parameters()
+    }
+
+    fn supports_lr_scale(&self) -> bool {
+        self.provider.supports_lr_scale()
+    }
+
+    fn describe(&self) -> String {
+        self.provider.describe()
+    }
+
+    fn step_count(&self) -> u64 {
+        self.provider.step_count()
+    }
+
+    fn grad_sq_norm(&mut self) -> Result<f64, StepError> {
+        self.provider.grad_sq_norm()
+    }
+
+    fn step_optimizer(
+        &mut self,
+        hyper: &AdamWHyper,
+        step: u64,
+        lr: f64,
+        coef: f64,
+        lr_scale: &[f64],
+        weight_decay: &[f64],
+        host_rows: &[recipe::EntryHyper],
+        host_state: &mut [EntryState],
+    ) -> Result<(), TrainError> {
+        let snapshot = self
+            .objective
+            .host()
+            .map(|h| h.values_and_grads())
+            .unwrap_or_default();
+        if snapshot.len() != host_rows.len() || host_state.len() != host_rows.len() {
+            return Err(TrainError::Refused(
+                "the host parameters no longer match the optimizer table".into(),
+            ));
+        }
+        let mut checked = Vec::with_capacity(snapshot.len());
+        for (((value, grad), s), row) in snapshot
+            .into_iter()
+            .zip(host_state.iter_mut())
+            .zip(host_rows)
+        {
+            if grad.is_some_and(|g| g.len() != value.len()) || s.moments.m.len() != value.len() {
+                return Err(TrainError::Refused(
+                    "a host tensor's gradient or moments do not fit it".into(),
+                ));
+            }
+            checked.push(adamw_entry_check(value, grad, s, row, lr, coef)?);
+        }
+        self.provider
+            .adamw_step(hyper, step, lr_scale, weight_decay)?;
+        for entry in checked {
+            entry.apply();
+        }
+        Ok(())
+    }
+
+    fn save_state_with_digests(
+        &mut self,
+        dir: &Path,
+        context: &CheckpointContext,
+    ) -> Result<Vec<(PathBuf, Option<String>)>, StepError> {
+        self.provider.save_state_with_digests(dir, context)
+    }
+
+    fn load_state_with(
+        &mut self,
+        dir: &Path,
+        context: &CheckpointContext,
+    ) -> Result<(), StepError> {
+        self.provider.load_state_with(dir, context)
+    }
+
+    fn host(&mut self) -> Option<&mut dyn HostParams> {
+        self.objective.host()
+    }
+
+    fn host_ref(&self) -> Option<&dyn HostParams> {
+        self.objective.host_ref()
+    }
+
+    fn accumulate_micro_batch(
+        &mut self,
+        batch: &Self::Batch,
+        index: u64,
+        first_in_group: &mut bool,
+    ) -> Result<(MicroLoss, BatchCounts), TrainError> {
+        let plan = self.objective.plan(batch)?;
+        if plan.sequences.is_empty() {
+            return Err(TrainError::Refused(format!(
+                "batch {index} planned no sequence"
+            )));
+        }
+        if *first_in_group && let Some(h) = self.objective.host() {
+            h.zero_grads();
+        }
+        let width = self.provider.hidden_size();
+        let passes = row_passes(self.provider, &plan.sequences)?;
+        let mut row_sums = vec![0.0f64; plan.sequences.len()];
+        for pass in &passes {
+            let mode = if *first_in_group {
+                BankMode::Overwrite
+            } else {
+                BankMode::Add
+            };
+            *first_in_group = false;
+            // The objective's own error is kept and preferred over the provider's report of it.
+            let mut objective_error: Option<TrainError> = None;
+            if let &[i] = pass.as_slice() {
+                let seq = &plan.sequences[i];
+                let job = sequence_job(seq, plan.row_scale);
+                let result = if seq.hidden_at.is_empty() {
+                    self.provider.accumulate(&job, mode, None)
+                } else {
+                    let obj = &mut *self.objective;
+                    let err = &mut objective_error;
+                    let mut ext = |pos: &[u32], hidden: &[f32]| -> Result<Vec<f32>, StepError> {
+                        obj.hidden_grad(i, pos, hidden, width)
+                            .map_err(|e| keep_objective_error(err, e))
+                    };
+                    self.provider.accumulate(&job, mode, Some(&mut ext))
+                };
+                match (result, objective_error) {
+                    (Ok(sum), None) => row_sums[i] = sum,
+                    (_, Some(e)) => return Err(e),
+                    (Err(e), None) => return Err(e.into()),
+                }
+                continue;
+            }
+            let jobs: Vec<SequenceJob<'_>> = pass
+                .iter()
+                .map(|&i| sequence_job(&plan.sequences[i], plan.row_scale))
+                .collect();
+            let tokens = plan.sequences[pass[0]].tokens.len();
+            let result = if pass.iter().all(|&i| plan.sequences[i].hidden_at.is_empty()) {
+                self.provider.accumulate_batch(&jobs, mode, None)
+            } else {
+                let obj = &mut *self.objective;
+                let err = &mut objective_error;
+                let mut ext = |flat: &[u32], hidden: &[f32]| -> Result<Vec<f32>, StepError> {
+                    split_outside(flat, hidden, tokens, width, pass, &mut |i, pos, h| {
+                        obj.hidden_grad(i, pos, h, width)
+                            .map_err(|e| keep_objective_error(err, e))
+                    })
+                };
+                self.provider.accumulate_batch(&jobs, mode, Some(&mut ext))
+            };
+            match (result, objective_error) {
+                (Ok(sums), None) if sums.len() == pass.len() => {
+                    for (&i, sum) in pass.iter().zip(sums) {
+                        row_sums[i] = sum;
+                    }
+                }
+                (Ok(sums), None) => {
+                    return Err(TrainError::Refused(format!(
+                        "the provider returned {} row sums for a pass of {} sequences",
+                        sums.len(),
+                        pass.len()
+                    )));
+                }
+                (_, Some(e)) => return Err(e),
+                (Err(e), None) => return Err(e.into()),
+            }
+        }
+        let loss = self.objective.close(&row_sums)?;
+        Ok((loss, plan.counts))
+    }
+}
+
+struct BatchDriver<'a, P, B> {
+    provider: &'a mut P,
+    _batch: std::marker::PhantomData<fn(&B)>,
+}
+
+impl<P, B> StepDriver for BatchDriver<'_, P, B>
+where
+    P: BatchStepProvider<B>,
+    B: ConsumedBatch,
+{
+    type Batch = B;
+    type Provider = P;
+
+    fn provider_mut(&mut self) -> &mut P {
+        self.provider
+    }
+
+    fn parameters(&self) -> &[ParamSpec] {
+        self.provider.parameters()
+    }
+
+    fn supports_lr_scale(&self) -> bool {
+        self.provider.supports_lr_scale()
+    }
+
+    fn describe(&self) -> String {
+        self.provider.describe()
+    }
+
+    fn step_count(&self) -> u64 {
+        self.provider.step_count()
+    }
+
+    fn grad_sq_norm(&mut self) -> Result<f64, StepError> {
+        self.provider.grad_sq_norm()
+    }
+
+    fn step_optimizer(
+        &mut self,
+        hyper: &AdamWHyper,
+        step: u64,
+        _lr: f64,
+        _coef: f64,
+        lr_scale: &[f64],
+        weight_decay: &[f64],
+        _host_rows: &[recipe::EntryHyper],
+        _host_state: &mut [EntryState],
+    ) -> Result<(), TrainError> {
+        self.provider
+            .adamw_step(hyper, step, lr_scale, weight_decay)?;
+        Ok(())
+    }
+
+    fn save_state_with_digests(
+        &mut self,
+        dir: &Path,
+        context: &CheckpointContext,
+    ) -> Result<Vec<(PathBuf, Option<String>)>, StepError> {
+        self.provider.save_state_with_digests(dir, context)
+    }
+
+    fn load_state_with(
+        &mut self,
+        dir: &Path,
+        context: &CheckpointContext,
+    ) -> Result<(), StepError> {
+        self.provider.load_state_with(dir, context)
+    }
+
+    fn host(&mut self) -> Option<&mut dyn HostParams> {
+        None
+    }
+
+    fn host_ref(&self) -> Option<&dyn HostParams> {
+        None
+    }
+
+    fn accumulate_micro_batch(
+        &mut self,
+        batch: &B,
+        _index: u64,
+        first_in_group: &mut bool,
+    ) -> Result<(MicroLoss, BatchCounts), TrainError> {
+        let mode = if *first_in_group {
+            BankMode::Overwrite
+        } else {
+            BankMode::Add
+        };
+        *first_in_group = false;
+        let loss = self.provider.accumulate(batch, mode)?;
+        Ok((
+            MicroLoss {
+                total: loss,
+                channels: Vec::new(),
+            },
+            BatchCounts::default(),
+        ))
+    }
+}
+
+/// Run the generalized training loop over any [`BatchStepProvider`] and
+/// [`ConsumedBatch`] payload without requiring `SequenceJob`, `vocab_size`, or
+/// `hidden_size`.
+pub fn train_batches<P, B, I>(
+    provider: &mut P,
+    batches: I,
+    cfg: &TrainConfig,
+    clock: &dyn Clock,
+    resume: Option<ResumeState>,
+    hooks: &mut Hooks<'_>,
+) -> Result<TrainResult, TrainError>
+where
+    P: BatchStepProvider<B>,
+    B: ConsumedBatch,
+    I: IntoIterator<Item = Result<B, TrainError>>,
+{
+    train_batches_with_table(
+        provider,
+        batches,
+        cfg,
+        TableRule::Full,
+        clock,
+        resume,
+        hooks,
+    )
+}
+
+/// [`train_batches`] under the optimizer table `rule` names.
+#[allow(clippy::too_many_arguments)]
+pub fn train_batches_with_table<P, B, I>(
+    provider: &mut P,
+    batches: I,
+    cfg: &TrainConfig,
+    rule: TableRule<'_>,
+    clock: &dyn Clock,
+    resume: Option<ResumeState>,
+    hooks: &mut Hooks<'_>,
+) -> Result<TrainResult, TrainError>
+where
+    P: BatchStepProvider<B>,
+    B: ConsumedBatch,
+    I: IntoIterator<Item = Result<B, TrainError>>,
+{
+    let mut driver = BatchDriver {
+        provider,
+        _batch: std::marker::PhantomData,
+    };
+    train_core(&mut driver, batches, cfg, rule, clock, resume, hooks, None)
+}
+
+/// [`train_batches_with_table`] with an `after_step` callback.
+#[allow(clippy::too_many_arguments)]
+pub fn train_batches_with_after_step<P, B, I>(
+    provider: &mut P,
+    batches: I,
+    cfg: &TrainConfig,
+    rule: TableRule<'_>,
+    clock: &dyn Clock,
+    resume: Option<ResumeState>,
+    hooks: &mut Hooks<'_>,
+    after_step: &mut AfterStep<'_, P>,
+) -> Result<TrainResult, TrainError>
+where
+    P: BatchStepProvider<B>,
+    B: ConsumedBatch,
+    I: IntoIterator<Item = Result<B, TrainError>>,
+{
+    let mut driver = BatchDriver {
+        provider,
+        _batch: std::marker::PhantomData,
+    };
+    train_core(
+        &mut driver,
+        batches,
+        cfg,
+        rule,
+        clock,
+        resume,
+        hooks,
+        Some(after_step),
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn train_with_table<P, O, I>(
     provider: &mut P,
@@ -875,9 +1290,11 @@ where
     O: Objective,
     I: IntoIterator<Item = Result<O::Batch, TrainError>>,
 {
-    train_core(
-        provider, objective, batches, cfg, rule, clock, resume, hooks, None,
-    )
+    let mut driver = SequenceDriver {
+        provider,
+        objective,
+    };
+    train_core(&mut driver, batches, cfg, rule, clock, resume, hooks, None)
 }
 
 /// A callback that sees the provider after every optimizer step ([`train_with_after_step`]).
@@ -909,9 +1326,12 @@ where
     O: Objective,
     I: IntoIterator<Item = Result<O::Batch, TrainError>>,
 {
-    train_core(
+    let mut driver = SequenceDriver {
         provider,
         objective,
+    };
+    train_core(
+        &mut driver,
         batches,
         cfg,
         rule,
@@ -923,21 +1343,19 @@ where
 }
 
 #[allow(clippy::too_many_arguments)]
-fn train_core<P, O, I>(
-    provider: &mut P,
-    objective: &mut O,
+fn train_core<D, I>(
+    driver: &mut D,
     batches: I,
     cfg: &TrainConfig,
     rule: TableRule<'_>,
     clock: &dyn Clock,
     resume: Option<ResumeState>,
     hooks: &mut Hooks<'_>,
-    mut after_step: Option<&mut AfterStep<'_, P>>,
+    mut after_step: Option<&mut AfterStep<'_, D::Provider>>,
 ) -> Result<TrainResult, TrainError>
 where
-    P: StepProvider,
-    O: Objective,
-    I: IntoIterator<Item = Result<O::Batch, TrainError>>,
+    D: StepDriver,
+    I: IntoIterator<Item = Result<D::Batch, TrainError>>,
 {
     // ---- everything refusable is refused before the clock starts -------------------------
     if !(1..=MAX_GRAD_ACCUM).contains(&cfg.grad_accum) {
@@ -971,16 +1389,13 @@ where
     }
     // Frozen entries have no gradient, moments or step: the optimizer table, the per-entry
     // vectors and the provider's bank are all the trainable subsequence.
-    let entries: Vec<ParamSpec> = provider
+    let entries: Vec<ParamSpec> = driver
         .parameters()
         .iter()
         .filter(|e| e.trainable)
         .cloned()
         .collect();
-    let host_entries = objective
-        .host_ref()
-        .map(|h| h.entries())
-        .unwrap_or_default();
+    let host_entries = driver.host_ref().map(|h| h.entries()).unwrap_or_default();
     // Every per-entry number the optimizer uses comes out of this one table (Amendment 2 (ii)).
     let table = match rule {
         TableRule::Full => {
@@ -1022,13 +1437,13 @@ where
             e.name, e.beta1, e.beta2, e.eps
         )));
     }
-    if lr_scale.iter().any(|s| *s != 1.0) && !provider.supports_lr_scale() {
+    if lr_scale.iter().any(|s| *s != 1.0) && !driver.supports_lr_scale() {
         return Err(TrainError::Refused(format!(
             "the recipe asks for a layer-wise learning rate ({:?}) and this provider ({}) has no \
              per-entry learning rate. Folding the scale into one rate or running two updates would \
              change the optimizer under test, so the run is refused before it starts",
             cfg.optimizer.lower_layers,
-            provider.describe()
+            driver.describe()
         )));
     }
     let mut host_state: Vec<EntryState> = host_entries
@@ -1080,15 +1495,15 @@ where
             ));
         }
         r.check_provider_context()?;
-        provider.load_state_with(&r.dir.join("provider"), &r.provider_context)?;
-        if provider.step_count() != r.optimizer_step {
+        driver.load_state_with(&r.dir.join("provider"), &r.provider_context)?;
+        if driver.step_count() != r.optimizer_step {
             return Err(TrainError::Refused(format!(
                 "the provider's restored step count is {} but the checkpoint is at step {}",
-                provider.step_count(),
+                driver.step_count(),
                 r.optimizer_step
             )));
         }
-        if let Some(h) = objective.host() {
+        if let Some(h) = driver.host() {
             for ((value, _), saved) in h.values_and_grads().into_iter().zip(&r.host_values) {
                 if value.len() != saved.len() {
                     return Err(TrainError::Refused(
@@ -1113,10 +1528,10 @@ where
         start_index = r.next_index;
         resume_digest = Some(r.consumed_digest);
         epoch_link = r.epoch_link;
-    } else if provider.step_count() != 0 {
+    } else if driver.step_count() != 0 {
         return Err(TrainError::Refused(format!(
             "a fresh run was handed a provider that has already taken {} step(s)",
-            provider.step_count()
+            driver.step_count()
         )));
     }
     let first_step = optimizer_step;
@@ -1130,7 +1545,7 @@ where
         .as_ref()
         .map_or_else(ConsumedPrefix::new, EpochLink::prefix);
     let mut source = batches.into_iter();
-    let mut pending: Option<O::Batch> = None;
+    let mut pending: Option<D::Batch> = None;
 
     // ---- a resume rebuilds the data side and proves it is the same data ------------------
     if start_index > 0 {
@@ -1229,84 +1644,8 @@ where
         last_index = Some(index);
         batch.fold_into(&mut consumed)?;
 
-        let plan = objective.plan(&batch)?;
-        if plan.sequences.is_empty() {
-            return Err(TrainError::Refused(format!(
-                "batch {index} planned no sequence"
-            )));
-        }
-        if first_in_group && let Some(h) = objective.host() {
-            h.zero_grads();
-        }
-        let width = provider.hidden_size();
-        let passes = row_passes(provider, &plan.sequences)?;
-        let mut row_sums = vec![0.0f64; plan.sequences.len()];
-        for pass in &passes {
-            let mode = if first_in_group {
-                BankMode::Overwrite
-            } else {
-                BankMode::Add
-            };
-            first_in_group = false;
-            // The objective's own error is kept and preferred over the provider's report of it.
-            let mut objective_error: Option<TrainError> = None;
-            if let &[i] = pass.as_slice() {
-                let seq = &plan.sequences[i];
-                let job = sequence_job(seq, plan.row_scale);
-                let result = if seq.hidden_at.is_empty() {
-                    provider.accumulate(&job, mode, None)
-                } else {
-                    let obj = &mut *objective;
-                    let err = &mut objective_error;
-                    let mut ext = |pos: &[u32], hidden: &[f32]| -> Result<Vec<f32>, StepError> {
-                        obj.hidden_grad(i, pos, hidden, width)
-                            .map_err(|e| keep_objective_error(err, e))
-                    };
-                    provider.accumulate(&job, mode, Some(&mut ext))
-                };
-                match (result, objective_error) {
-                    (Ok(sum), None) => row_sums[i] = sum,
-                    (_, Some(e)) => return Err(e),
-                    (Err(e), None) => return Err(e.into()),
-                }
-                continue;
-            }
-            let jobs: Vec<SequenceJob<'_>> = pass
-                .iter()
-                .map(|&i| sequence_job(&plan.sequences[i], plan.row_scale))
-                .collect();
-            let tokens = plan.sequences[pass[0]].tokens.len();
-            let result = if pass.iter().all(|&i| plan.sequences[i].hidden_at.is_empty()) {
-                provider.accumulate_batch(&jobs, mode, None)
-            } else {
-                let obj = &mut *objective;
-                let err = &mut objective_error;
-                let mut ext = |flat: &[u32], hidden: &[f32]| -> Result<Vec<f32>, StepError> {
-                    split_outside(flat, hidden, tokens, width, pass, &mut |i, pos, h| {
-                        obj.hidden_grad(i, pos, h, width)
-                            .map_err(|e| keep_objective_error(err, e))
-                    })
-                };
-                provider.accumulate_batch(&jobs, mode, Some(&mut ext))
-            };
-            match (result, objective_error) {
-                (Ok(sums), None) if sums.len() == pass.len() => {
-                    for (&i, sum) in pass.iter().zip(sums) {
-                        row_sums[i] = sum;
-                    }
-                }
-                (Ok(sums), None) => {
-                    return Err(TrainError::Refused(format!(
-                        "the provider returned {} row sums for a pass of {} sequences",
-                        sums.len(),
-                        pass.len()
-                    )));
-                }
-                (_, Some(e)) => return Err(e),
-                (Err(e), None) => return Err(e.into()),
-            }
-        }
-        let loss = objective.close(&row_sums)?;
+        let (loss, batch_counts) =
+            driver.accumulate_micro_batch(&batch, index, &mut first_in_group)?;
         let where_ = format!("epoch {}, batch {index}", cfg.epoch);
         if !loss.total.is_finite() {
             return Err(TrainError::NonFinite(format!(
@@ -1323,7 +1662,7 @@ where
         group.losses.push(loss.total);
         group.channels.push(loss.channels);
         micro_batches += 1;
-        counts.add(&plan.counts);
+        counts.add(&batch_counts);
         if group.losses.len() < cfg.grad_accum as usize {
             continue;
         }
@@ -1342,9 +1681,9 @@ where
         first_in_group = true;
 
         let lr = cfg.schedule.lr_at(optimizer_step)?;
-        let tower_sq = provider.grad_sq_norm()?;
+        let tower_sq = driver.grad_sq_norm()?;
         // `clip_grad_norm_` reads only parameters whose grad is not None.
-        let host_sq: f64 = objective
+        let host_sq: f64 = driver
             .host_ref()
             .map(|h| {
                 h.grads()
@@ -1366,40 +1705,16 @@ where
             grad_scale: coef,
         };
         let t = optimizer_step + 1;
-        // One snapshot of the host tensors serves the shape check, the refusal check and the
-        // step: `values_and_grads` is read once, so the three cannot disagree, and every host
-        // entry is checked BEFORE the provider moves, so the step is atomic across the provider
-        // and the host (a refusal after the provider stepped would leave it a step ahead of the
-        // host and of `optimizer_step`, as the non-finite-norm refusal above never does). The
-        // checked entries hold the borrows of the objective's tensors and of `host_state`, so
-        // what is applied after the provider's step is what was checked.
-        let snapshot = objective
-            .host()
-            .map(|h| h.values_and_grads())
-            .unwrap_or_default();
-        if snapshot.len() != host_rows.len() || host_state.len() != host_rows.len() {
-            return Err(TrainError::Refused(
-                "the host parameters no longer match the optimizer table".into(),
-            ));
-        }
-        let mut checked = Vec::with_capacity(snapshot.len());
-        // Each host entry steps on its own count, and not at all without a gradient.
-        for (((value, grad), s), row) in snapshot
-            .into_iter()
-            .zip(host_state.iter_mut())
-            .zip(&host_rows)
-        {
-            if grad.is_some_and(|g| g.len() != value.len()) || s.moments.m.len() != value.len() {
-                return Err(TrainError::Refused(
-                    "a host tensor's gradient or moments do not fit it".into(),
-                ));
-            }
-            checked.push(adamw_entry_check(value, grad, s, row, lr, coef)?);
-        }
-        provider.adamw_step(&hyper, t, &lr_scale, &weight_decay)?;
-        for entry in checked {
-            entry.apply();
-        }
+        driver.step_optimizer(
+            &hyper,
+            t,
+            lr,
+            coef,
+            &lr_scale,
+            &weight_decay,
+            &host_rows,
+            &mut host_state,
+        )?;
         log.append(LossPoint {
             optimizer_step,
             epoch: cfg.epoch,
@@ -1426,7 +1741,7 @@ where
                 cb(&progress);
             }
             if let Some(after) = after_step.as_mut() {
-                after(&mut *provider, &progress)?;
+                after(driver.provider_mut(), &progress)?;
             }
         }
         if let Some(policy) = &cfg.checkpoint {
@@ -1449,8 +1764,7 @@ where
                 last_checkpoint = Some(write_checkpoint(
                     &policy.dir,
                     &state,
-                    provider,
-                    objective,
+                    driver,
                     &host_state,
                     previous_resume_point(
                         last_checkpoint.as_deref(),
@@ -1509,8 +1823,7 @@ where
             last_checkpoint = Some(write_checkpoint(
                 &policy.dir,
                 &state,
-                provider,
-                objective,
+                driver,
                 &host_state,
                 previous_resume_point(
                     last_checkpoint.as_deref(),
@@ -1712,6 +2025,144 @@ where
     }
 }
 
+/// Multi-epoch generalized training loop over any [`BatchStepProvider`] and
+/// [`ConsumedBatch`].
+pub fn train_batches_epochs<P, B, I, F>(
+    provider: &mut P,
+    mut source: F,
+    cfg: &TrainConfig,
+    clock: &dyn Clock,
+    resume: Option<ResumeState>,
+    hooks: &mut Hooks<'_>,
+) -> Result<TrainResult, TrainError>
+where
+    P: BatchStepProvider<B>,
+    B: ConsumedBatch,
+    I: IntoIterator<Item = Result<B, TrainError>>,
+    F: FnMut(u64) -> Result<EpochSource<I>, TrainError>,
+{
+    if cfg.epochs == 0 {
+        return Err(TrainError::Refused(
+            "a run has at least one epoch, got 0".into(),
+        ));
+    }
+    if cfg.epoch != 0 {
+        return Err(TrainError::Refused(format!(
+            "train_batches_epochs owns the epoch and starts a fresh run at 0, got epoch {}",
+            cfg.epoch
+        )));
+    }
+    if cfg.epochs > 1 {
+        if cfg.eta.is_some() {
+            return Err(TrainError::Refused(
+                "the ETA rule projects one process's steps against one cap and is not defined \
+                 across epochs; give no rule for a run of more than one epoch"
+                    .into(),
+            ));
+        }
+        if cfg.checkpoint.is_none() {
+            return Err(TrainError::Refused(
+                "a run of more than one epoch needs a checkpoint policy: the epoch-end checkpoint \
+                 is how the model and optimizer cross into the next epoch"
+                    .into(),
+            ));
+        }
+    }
+    let mut run_clock = RunClock::start(clock, cfg.cap)?;
+    let mut state = resume;
+    let mut epoch = state.as_ref().map_or(0, |r| r.epoch);
+    if epoch >= cfg.epochs {
+        return Err(TrainError::Refused(format!(
+            "the checkpoint is at epoch {epoch} of a run of {} epoch(s)",
+            cfg.epochs
+        )));
+    }
+    let mut micro_batches = 0u64;
+    let mut counts = BatchCounts::default();
+    loop {
+        let EpochSource { batches, count } = source(epoch)?;
+        if let Some(s) = &state
+            && s.next_index == count
+            && epoch + 1 < cfg.epochs
+        {
+            state = state
+                .take()
+                .map(|s| s.advance_to_epoch(epoch + 1, count))
+                .transpose()?;
+            epoch += 1;
+            continue;
+        }
+        let mut epoch_cfg = cfg.clone();
+        epoch_cfg.epoch = epoch;
+        let elapsed = run_clock.elapsed_s()?;
+        if elapsed > 0.0 {
+            epoch_cfg.cap = WallClockCap::new(cfg.cap.cap_s() - elapsed)?;
+        }
+        let mut result = train_batches(provider, batches, &epoch_cfg, clock, state.take(), hooks)?;
+        micro_batches += result.micro_batches;
+        counts.add(&result.counts);
+        result.micro_batches = micro_batches;
+        result.counts = counts;
+        result.wall_clock_s = run_clock.elapsed_s()?;
+        if epoch + 1 == cfg.epochs || result.termination != Termination::DataExhausted {
+            if result.termination == Termination::StepsExhausted && epoch + 1 < cfg.epochs {
+                return Err(TrainError::Refused(format!(
+                    "the schedule's {} steps ended inside epoch {epoch} of {}: its total_steps \
+                     must cover every epoch",
+                    cfg.schedule.total_steps(),
+                    cfg.epochs
+                )));
+            }
+            return Ok(result);
+        }
+        if run_clock.expired()? {
+            result.termination = Termination::WallClockCap;
+            return Ok(result);
+        }
+        let Some(ckpt) = result.final_checkpoint.clone() else {
+            return Err(TrainError::Refused(format!(
+                "epoch {epoch} wrote no checkpoint to carry into epoch {}",
+                epoch + 1
+            )));
+        };
+        state = Some(ResumeState::read(&ckpt)?.advance_to_epoch(epoch + 1, count)?);
+        epoch += 1;
+    }
+}
+
+/// sha256 over every trainable parameter's f32 bytes for a [`BatchStepProvider`].
+pub fn parameters_digest_batch<P, B>(provider: &mut P) -> Result<String, TrainError>
+where
+    P: BatchStepProvider<B>,
+    B: ?Sized,
+{
+    let mut h = Sha256::new();
+    let values = provider.read_parameters()?;
+    let entries: Vec<ParamSpec> = provider
+        .parameters()
+        .iter()
+        .filter(|e| e.trainable)
+        .cloned()
+        .collect();
+    if values.len() != entries.len() {
+        return Err(TrainError::Refused(
+            "the provider read a different number of tensors than it lists as trainable".into(),
+        ));
+    }
+    for (e, v) in entries.iter().zip(&values) {
+        h.update(&(e.name.len() as u64).to_le_bytes());
+        h.update(e.name.as_bytes());
+        h.update(&(e.shape.len() as u64).to_le_bytes());
+        for d in &e.shape {
+            h.update(&(*d as u64).to_le_bytes());
+        }
+        for x in v {
+            h.update(&x.to_le_bytes());
+        }
+    }
+    Ok(hex(&h.finalize()))
+}
+
 /// sha256 over every trainable parameter's f32 bytes (provider entries, then host entries, each with its
 /// name and shape), the identity of a trained model for a repeat-run comparison.
 pub fn parameters_digest<P: StepProvider>(
@@ -1820,11 +2271,10 @@ fn sync_dir(dir: &Path) -> Result<(), TrainError> {
 
 /// Write `<dir>/ckpt-<step>/` through a staging directory and a rename, then remove the
 /// previous checkpoint: one resume point, replaced atomically (`CheckpointSink`'s policy).
-fn write_checkpoint<P: StepProvider, O: Objective>(
+fn write_checkpoint<D: StepDriver>(
     dir: &Path,
     body: &CheckpointBody<'_>,
-    provider: &mut P,
-    objective: &O,
+    driver: &mut D,
     host_state: &[EntryState],
     previous: Option<&Path>,
 ) -> Result<PathBuf, TrainError> {
@@ -1841,7 +2291,7 @@ fn write_checkpoint<P: StepProvider, O: Objective>(
     fs::create_dir(&staging).map_err(|e| io(&staging, e))?;
     let provider_dir = staging.join("provider");
     fs::create_dir(&provider_dir).map_err(|e| io(&provider_dir, e))?;
-    let written = provider.save_state_with_digests(
+    let written = driver.save_state_with_digests(
         &provider_dir,
         &CheckpointContext {
             optimizer_step: body.optimizer_step,
@@ -1888,10 +2338,7 @@ fn write_checkpoint<P: StepProvider, O: Objective>(
     // Host values and moments: raw little-endian f32, value then m then v per entry. Each
     // entry's own AdamW step count goes in trainer.json beside its name.
     let mut host_bytes = Vec::new();
-    let host_entries = objective
-        .host_ref()
-        .map(|h| h.entries())
-        .unwrap_or_default();
+    let host_entries = driver.host_ref().map(|h| h.entries()).unwrap_or_default();
     if host_entries.len() != host_state.len() {
         return Err(TrainError::Refused(format!(
             "{} host entries and {} optimizer states",
@@ -1899,7 +2346,7 @@ fn write_checkpoint<P: StepProvider, O: Objective>(
             host_state.len()
         )));
     }
-    if let Some(h) = objective.host_ref() {
+    if let Some(h) = driver.host_ref() {
         for (v, s) in h.values().iter().zip(host_state) {
             for x in v.iter().chain(&s.moments.m).chain(&s.moments.v) {
                 host_bytes.extend_from_slice(&x.to_le_bytes());
