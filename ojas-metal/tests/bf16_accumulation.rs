@@ -170,13 +170,23 @@ fn linear_forward_and_backward_accumulate_in_bf16() {
             .collect();
         let want_gx = host_gemm_nn_bf16(&gd, &wd, rows, nout, kin);
         let want_gw = host_gemm_tn_bf16(&gd, &xd, nout, rows, kin);
+        // The bias gradient is ojas_bcast_grad_part's plan: the rows cut into
+        // splits of at most 32 terms (TERMS_PER_SPLIT in encoder_bwd.rs), each
+        // summed in bf16 in row order, then ojas_bcast_grad_fin adding the
+        // splits' sums in bf16 in split order. Up to 32 rows that is one split.
+        let splits = rows.div_ceil(32).max(1);
+        let chunk = rows.div_ceil(splits);
         let mut want_gb = vec![0.0f32; nout];
         for col in 0..nout {
-            let mut acc = 0.0f32;
-            for row in 0..rows {
-                acc = bf16_add(acc, gd[row * nout + col]);
+            let mut total = 0.0f32;
+            for (i, start) in (0..rows).step_by(chunk).enumerate() {
+                let mut acc = 0.0f32;
+                for row in start..(start + chunk).min(rows) {
+                    acc = bf16_add(acc, gd[row * nout + col]);
+                }
+                total = if i == 0 { acc } else { bf16_add(total, acc) };
             }
-            want_gb[col] = acc;
+            want_gb[col] = total;
         }
 
         let got_y = ok("y", m.linear_forward(&xt, &wt));
