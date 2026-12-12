@@ -49,16 +49,12 @@
 
 use std::time::Instant;
 
-use ojas_core::{
-    Autocast, AutocastMode, Backend, BackendCore, Budget, CeChunk, CeGrads, MuonNs5Config,
-    Ns5Precision, OjasError, Tensor,
-};
-use ojas_cpu::{CosineSchedule, LrSchedule, OptimGroup};
-use ojas_data::TokenBin;
-use ojas_model::{
-    init_params, param_table, ActivationCheckpoint, ModelSpec, TrainConfig, Trainer,
-    DEFAULT_CE_CHUNK,
-};
+use ojas_core::prelude::*;
+use ojas_core::{CeChunk, CeGrads, Ns5Precision};
+use ojas_cpu::prelude::*;
+use ojas_data::prelude::*;
+use ojas_model::prelude::*;
+use ojas_model::{param_table, DEFAULT_CE_CHUNK};
 
 type R<T> = Result<T, OjasError>;
 

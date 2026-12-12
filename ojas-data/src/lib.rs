@@ -48,3 +48,12 @@ pub use tokens::{
 
 #[doc(hidden)]
 pub use ojas_core::DType;
+
+/// Curated user-facing data loading, sampling, and tokenizer types for `ojas-data`.
+pub mod prelude {
+    pub use crate::{
+        Batch, BatchSampler, BinLayout, Bpe, BpeBuilder, CounterRng, DataError, ImageBatchSampler,
+        ImageError, ImageSamplerConfig, ImageSet, Normalization, SamplerConfig, SamplerRngState,
+        TokenBin, TokenWidth,
+    };
+}

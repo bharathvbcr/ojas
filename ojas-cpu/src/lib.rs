@@ -105,3 +105,11 @@ pub use train::{
     clip_grads, mean_micrograds, optim_group, GradAccumulator, HybridOptimizer, HybridParam,
     OptimGroup, ADAM_HYBRID_WEIGHT_DECAY, MUON_MOMENTUM, MUON_WEIGHT_DECAY,
 };
+
+/// Curated user-facing backend, schedule, and optimizer types for `ojas-cpu`.
+pub mod prelude {
+    pub use crate::{
+        CosineSchedule, CpuBackend, GradAccumulator, HybridOptimizer, HybridParam, LrSchedule,
+        OptimGroup, WsdSchedule,
+    };
+}

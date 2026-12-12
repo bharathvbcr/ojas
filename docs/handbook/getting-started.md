@@ -158,11 +158,10 @@ The other `OJAS_*` variables found (`OJAS_BENCH_*`, `OJAS_SAM_*`, `OJAS_GPT2_DIR
 
 Tensors are made against a `Budget`: an allocation over the cap returns an error instead of growing. `Budget::new(cap_bytes)` is at `ojas-core/src/budget.rs:81` and `Tensor::from_f32(data, shape, &budget)` at `ojas-core/src/tensor.rs:506`.
 
-Lifted from the CPU op tests, `ojas-cpu/tests/ops.rs:100-106`. The helper `wide()` there is `CpuBackend::new(Budget::new(1 << 20))` (`ojas-cpu/tests/ops.rs:14-16`); the helper `f32t` is `Tensor::from_f32(data, shape, cpu.budget())` (`ojas-cpu/tests/common/mod.rs:13-15`), inlined here. Imports follow `ojas-cpu/tests/ops.rs:4-9` and `ojas-cpu/tests/fill.rs:15-19`.
+Through the `ojas` facade crate, one `use ojas::prelude::*;` brings all backend traits, `Tensor`, `Budget`, and `CpuBackend` into scope (callers depending directly on individual crates can use `ojas_core::prelude::*` and `ojas_cpu::prelude::*`):
 
 ```rust
-use ojas_core::{BackendCore, BackendFloat, BackendModule, Budget, Tensor};
-use ojas_cpu::CpuBackend;
+use ojas::prelude::*;
 
 let cpu = CpuBackend::new(Budget::new(1 << 20));
 // y = x @ W^T, W is [out, in].
@@ -173,23 +172,21 @@ assert_eq!(y.shape(), &[2, 2]);
 assert_eq!(y.to_f32_vec().unwrap(), vec![1.0, 2.0, 4.0, 5.0]);
 ```
 
-The import list is my merge of the two test files and was not compiled. The authoritative run is the test itself: `cargo test -p ojas-cpu --test ops --release` (command shape from `README.md:567`).
+This snippet is compiled and run by `cargo test -p ojas --test facade` and `cargo run -p ojas --example quickstart` (and mirrors `ojas-cpu/tests/ops.rs:100-106`, run via `cargo test -p ojas-cpu --test ops --release`).
 
 To run the same op elsewhere, construct another backend (section 4) with a `Budget` and call the same trait method. `ojas-model/tests/device.rs:75-87` shows the open-or-skip pattern for wgpu and Metal. What each backend implements is tabulated, with a read-at provenance, in [../op-coverage.md](../op-coverage.md).
 
 ## 6. First training step (Rust)
 
-The entry point is `ojas_model::Trainer`. `Trainer::new(backend, spec, &params, bin, cfg)` builds it and `step()` returns a `StepReport` with a `loss` (`ojas-model/src/trainer.rs:496` for `new`, `:744` for `step`; `ojas-model/tests/oracle_parity.rs:470` reads `.loss`). The tiny spec is `ModelSpec::tiny()` and its parameters come from `init_params(&spec, seed, &budget)`.
+The entry point is `ojas_model::Trainer` (re-exported in `ojas::prelude`). `Trainer::new(backend, spec, &params, bin, cfg)` builds it and `step()` returns a `StepReport` with a `loss` (`ojas-model/src/trainer.rs:496` for `new`, `:744` for `step`; `ojas-model/tests/oracle_parity.rs:470` reads `.loss`). The tiny spec is `ModelSpec::tiny()` and its parameters come from `init_params(&spec, seed, &budget)`.
 
-Lifted from `ojas-model/tests/checkpoint.rs:9-39` and `:81-97`, trimmed to the part that needs no checkpoint. `token_bin` is a test helper (`ojas-model/tests/common/mod.rs:1216`) that writes a deterministic headerless token file and opens it:
+Through `ojas::prelude::*`, disambiguated aliases (`NanolabLrSchedule`, `NanolabTrainConfig`) avoid collisions with `ojas-train`'s Lappi trainer and schedule types without manual `as` renames. `token_bin` is a test helper (`ojas-model/tests/common/mod.rs:1216`) that writes a deterministic headerless token file and opens it:
 
 ```rust
-use ojas_core::{Budget, Numerics};
-use ojas_cpu::{CosineSchedule, CpuBackend, LrSchedule};
-use ojas_model::{init_params, ModelSpec, TrainConfig, Trainer};
+use ojas::prelude::*;
 
-let schedule = LrSchedule::Cosine(CosineSchedule::new(2, 40).unwrap());
-let cfg = TrainConfig::nanolab(2, 32, 2, 1337, schedule);   // batch, seq, accum, data seed, schedule
+let schedule = NanolabLrSchedule::Cosine(CosineSchedule::new(2, 40).unwrap());
+let cfg = NanolabTrainConfig::nanolab(2, 32, 2, 1337, schedule);   // batch, seq, accum, data seed, schedule
 let params = init_params(&ModelSpec::tiny(), 7, &Budget::new(1 << 30)).unwrap();
 let backend = CpuBackend::new(Budget::new(1 << 30)).with_numerics(Numerics::Exact);
 let (_tmp, bin) = token_bin(20_000, 256);                   // test helper
@@ -198,9 +195,9 @@ let report = t.step().unwrap();                             // one step; report.
 ```
 
 - In `checkpoint.rs` the config also sets `tokenizer_hash` and `git_sha` by struct update (`checkpoint.rs:33-39`) because that test writes checkpoints. `ojas-model/src/trainer.rs:1341-1357` builds the same trainer from `TrainConfig::nanolab(2, 32, 1, 1337, schedule)` without them. `nanolab` is at `ojas-model/src/trainer.rs:157`.
-- For your own data, `ojas_data::TokenBin::open_headerless(path)` reads a headerless `u16` file (`ojas-model/src/trainer.rs:1352`).
+- For your own data, `TokenBin::open_headerless(path)` reads a headerless `u16` file (`ojas-model/src/trainer.rs:1352`).
 - `Numerics::Exact` is the reproducible contract: bits do not depend on thread count, tiling or machine; `Numerics::Fast` is the CPU default (`ojas-cpu/src/backend.rs:97-107`, doc block of `CpuBackend`).
-- Not compiled for this page. Run `cargo test -p ojas-model --release --test checkpoint -- --test-threads=1`.
+- Verified by `cargo test -p ojas --test facade` and `cargo test -p ojas-model --release --test checkpoint -- --test-threads=1`.
 - Save, drop and resume bit for bit is the subject of `ojas-model/tests/checkpoint.rs:1-4` and [../checkpoint-v1.md](../checkpoint-v1.md).
 
 What trains on which backend is in the README's "Model coverage by backend" table (`README.md:59-66`, read at bfc24e5 per the README, tests not re-run there). CNN and ViT are listed there as not yet running.

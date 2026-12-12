@@ -541,6 +541,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "ojas"
+version = "0.1.0"
+dependencies = [
+ "ojas-autograd",
+ "ojas-core",
+ "ojas-cpu",
+ "ojas-data",
+ "ojas-hip",
+ "ojas-io",
+ "ojas-metal",
+ "ojas-model",
+ "ojas-train",
+ "ojas-wgpu",
+]
+
+[[package]]
 name = "ojas-autograd"
 version = "0.1.0"
 dependencies = [
