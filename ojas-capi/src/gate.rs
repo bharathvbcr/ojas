@@ -5,14 +5,19 @@
 //! the call's cancel check before every op that can fail without changing
 //! what the trainer owns, and refuses the op once the check fails.
 //!
-//! Which ops poll is the commit contract. `Trainer::step`
+//! Which ops poll is the phase-aware commit contract. `Trainer::step`
 //! (`ojas-model/src/trainer.rs`, `run`) computes gradients and clips them
 //! (phases 2-4) before it touches a parameter; an error there leaves
 //! parameters, moments, step and cursor unchanged. Its optimizer phase
 //! (`muon_ns5_step`, `adamw_step`) and its finish (`sync`, then one
-//! `download`) mark the trainer poisoned on any error. So those four never
-//! poll: a cancel always lands in phases 2-4, and a cancelled step commits
-//! nothing. Every other op polls.
+//! `download`) mark the trainer poisoned on any error.
+//!
+//! - [`COMMIT_OPS`] (`adamw_step`, `muon_ns5_step`) never poll and latch
+//!   `in_commit_phase = true` for the remainder of the armed call.
+//! - [`COMMIT_FINISH_OPS`] (`sync`, `download`) poll and abort when
+//!   `!in_commit_phase` (e.g., during sampling, uploads, or gradient phases),
+//!   and stay uninterruptible once `in_commit_phase` is latched.
+//! - Every other op polls.
 //!
 //! The check is armed for one C-ABI call by [`CancelSlot::arm`] and disarmed
 //! when the returned [`Armed`] drops, so a later call never sees an earlier
@@ -30,6 +35,17 @@ use ojas_core::{
 /// (`"cancelled: Explicit"`, which gusset maps to `context.Canceled`).
 pub type Check = Box<dyn FnMut() -> Result<(), String> + Send>;
 
+/// Backend-level cancellation hooks propagated by [`CancelSlot`] so GPU
+/// backends can poll cancellation between command chunks and abort waits
+/// outside the trainer commit phase.
+pub(crate) type BackendCancelPoll = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
+
+pub(crate) struct BackendCancelHooks {
+    pub(crate) set_cancel_poll: Box<dyn Fn(Option<BackendCancelPoll>) + Send + Sync>,
+    pub(crate) set_commit_phase: Box<dyn Fn(bool) + Send + Sync>,
+    pub(crate) discard_pending: Box<dyn Fn() + Send + Sync>,
+}
+
 /// A test fault: the op it fires on and the error it returns.
 #[cfg(test)]
 type Fault = (&'static str, fn() -> OjasError);
@@ -38,6 +54,7 @@ type Fault = (&'static str, fn() -> OjasError);
 struct SlotState {
     check: Option<Check>,
     tripped: Option<String>,
+    in_commit_phase: bool,
     #[cfg(test)]
     fault: Option<Fault>,
 }
@@ -46,6 +63,7 @@ struct SlotState {
 #[derive(Default)]
 pub struct CancelSlot {
     state: Mutex<SlotState>,
+    hooks: Mutex<Option<Arc<BackendCancelHooks>>>,
 }
 
 impl CancelSlot {
@@ -55,22 +73,123 @@ impl CancelSlot {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    fn hooks(&self) -> Option<Arc<BackendCancelHooks>> {
+        self.hooks.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Attach backend-specific cancellation hooks for this session.
+    pub(crate) fn attach_backend_hooks(&self, hooks: BackendCancelHooks) {
+        *self.hooks.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(hooks));
+    }
+
     /// Install `check` for one call. The call ends when the guard drops.
     pub fn arm(self: &Arc<Self>, check: Check) -> Armed {
-        let mut state = self.lock();
-        state.check = Some(check);
-        state.tripped = None;
+        {
+            let mut state = self.lock();
+            state.check = Some(check);
+            state.tripped = None;
+            state.in_commit_phase = false;
+        }
+        if let Some(hooks) = self.hooks() {
+            (hooks.set_commit_phase)(false);
+            let weak = Arc::downgrade(self);
+            let poll: BackendCancelPoll = Arc::new(move || match weak.upgrade() {
+                Some(slot) => slot.poll_message(),
+                None => Ok(()),
+            });
+            (hooks.set_cancel_poll)(Some(poll));
+        }
         Armed {
             slot: Arc::clone(self),
         }
     }
 
-    /// Run the armed check. A failure is recorded and stays failed for the
-    /// rest of the call.
-    fn poll(&self) -> Result<(), ()> {
+    /// Latch the trainer commit phase for the remainder of the armed call so
+    /// subsequent `sync` and `download` ops stay uninterruptible.
+    fn enter_commit_phase(&self) {
+        let changed = {
+            let mut state = self.lock();
+            let prev = state.in_commit_phase;
+            state.in_commit_phase = true;
+            !prev
+        };
+        if changed {
+            if let Some(hooks) = self.hooks() {
+                (hooks.set_commit_phase)(true);
+            }
+        }
+    }
+
+    fn in_commit_phase(&self) -> bool {
+        self.lock().in_commit_phase
+    }
+
+    /// Run `f` with the commit phase temporarily enabled (e.g. settling a
+    /// previous step's held timeout), then restore the previous state.
+    pub(crate) fn with_commit_phase<T>(&self, f: impl FnOnce() -> T) -> T {
+        let prev = {
+            let mut state = self.lock();
+            let prev = state.in_commit_phase;
+            state.in_commit_phase = true;
+            prev
+        };
+        if !prev {
+            if let Some(hooks) = self.hooks() {
+                (hooks.set_commit_phase)(true);
+            }
+        }
+        let out = f();
+        if !prev {
+            {
+                let mut state = self.lock();
+                state.in_commit_phase = false;
+            }
+            if let Some(hooks) = self.hooks() {
+                (hooks.set_commit_phase)(false);
+            }
+        }
+        out
+    }
+
+    /// Run a closing `sync` after a call was cancelled: bypasses `Gated`'s
+    /// immediate `sync` refusal and gives the GPU backend a single bounded
+    /// chunk-wait window to drain any already-recorded deferred fault so it
+    /// never leaks into the next call, without hanging on slow GPU work.
+    pub(crate) fn with_bounded_drain<T>(&self, f: impl FnOnce() -> T) -> T {
+        let prev_commit = {
+            let mut state = self.lock();
+            let prev = state.in_commit_phase;
+            state.in_commit_phase = true;
+            prev
+        };
+        let hooks = self.hooks();
+        if let Some(ref h) = hooks {
+            let deadline = std::time::Instant::now() + ojas_wgpu::DEFAULT_CHUNK_WAIT;
+            (h.set_commit_phase)(false);
+            (h.set_cancel_poll)(Some(Arc::new(move || {
+                if std::time::Instant::now() >= deadline {
+                    Err("cancelled: drain budget elapsed".to_string())
+                } else {
+                    Ok(())
+                }
+            })));
+        }
+        let out = f();
+        {
+            let mut state = self.lock();
+            state.in_commit_phase = prev_commit;
+        }
+        if let Some(ref h) = hooks {
+            (h.set_commit_phase)(prev_commit);
+        }
+        out
+    }
+
+    /// Run the armed check, returning the cancel message on failure.
+    fn poll_message(&self) -> Result<(), String> {
         let mut state = self.lock();
-        if state.tripped.is_some() {
-            return Err(());
+        if let Some(msg) = state.tripped.clone() {
+            return Err(msg);
         }
         let Some(check) = state.check.as_mut() else {
             return Ok(());
@@ -78,10 +197,16 @@ impl CancelSlot {
         match check() {
             Ok(()) => Ok(()),
             Err(msg) => {
-                state.tripped = Some(msg);
-                Err(())
+                state.tripped = Some(msg.clone());
+                Err(msg)
             }
         }
+    }
+
+    /// Run the armed check. A failure is recorded and stays failed for the
+    /// rest of the call.
+    fn poll(&self) -> Result<(), ()> {
+        self.poll_message().map_err(|_| ())
     }
 
     /// A test fault: the next call of `op` fails with `make()`, once.
@@ -114,6 +239,25 @@ impl Armed {
         self.slot.lock().tripped.clone()
     }
 
+    /// Discard any uncommitted pending GPU commands on the attached backend
+    /// after a cancellation outside the commit phase.
+    pub(crate) fn discard_pending(&self) {
+        if let Some(hooks) = self.slot.hooks() {
+            (hooks.discard_pending)();
+        }
+    }
+
+    /// Run `f` with a bounded drain window on a cancelled call so deferred
+    /// faults are reported on this call without hanging.
+    pub(crate) fn with_bounded_drain<T>(&self, f: impl FnOnce() -> T) -> T {
+        self.slot.with_bounded_drain(f)
+    }
+
+    /// Run `f` uninterruptibly while settling a previous step's held timeout.
+    pub(crate) fn with_commit_phase<T>(&self, f: impl FnOnce() -> T) -> T {
+        self.slot.with_commit_phase(f)
+    }
+
     /// `err` as the call reports it: the recorded cancel when one tripped
     /// (the refused op's error is the gate's own), otherwise `err` with its
     /// kind ([`crate::ojas_error`]).
@@ -127,9 +271,16 @@ impl Armed {
 
 impl Drop for Armed {
     fn drop(&mut self) {
-        let mut state = self.slot.lock();
-        state.check = None;
-        state.tripped = None;
+        {
+            let mut state = self.slot.lock();
+            state.check = None;
+            state.tripped = None;
+            state.in_commit_phase = false;
+        }
+        if let Some(hooks) = self.slot.hooks() {
+            (hooks.set_cancel_poll)(None);
+            (hooks.set_commit_phase)(false);
+        }
     }
 }
 
@@ -164,17 +315,27 @@ impl<B: Backend> Gated<B> {
     }
 }
 
-/// The ops that never poll: the trainer's optimizer phase (`adamw_step`,
-/// `muon_ns5_step`) and its finish (`sync`, then one `download`). See the
-/// module docs for why a cancel must never land after phase 4.
-const NEVER_POLL: [&str; 4] = ["download", "adamw_step", "muon_ns5_step", "sync"];
+/// The optimizer commit ops that never poll and latch `in_commit_phase = true`
+/// so the trainer's closing `sync` and `download` stay uninterruptible.
+const COMMIT_OPS: [&str; 2] = ["adamw_step", "muon_ns5_step"];
+
+/// Ops that poll outside the commit phase (sampling, uploads, gradient
+/// computation) and stay uninterruptible once a commit op has started.
+const COMMIT_FINISH_OPS: [&str; 2] = ["sync", "download"];
 
 impl<B: Backend> Gated<B> {
-    /// Admission for one `op` method: a test fault, then the cancel poll
-    /// unless `op` is in [`NEVER_POLL`]. Run by the generated forwarding
-    /// before the inner backend is touched.
+    /// Admission for one `op` method: a test fault, then the phase-aware
+    /// cancel poll. Run by the generated forwarding before the inner backend
+    /// is touched.
     fn admit(&self, op: &'static str) -> Result<(), OjasError> {
-        self.enter(op, !NEVER_POLL.contains(&op))
+        if COMMIT_OPS.contains(&op) {
+            self.slot.enter_commit_phase();
+            return self.enter(op, false);
+        }
+        if COMMIT_FINISH_OPS.contains(&op) {
+            return self.enter(op, !self.slot.in_commit_phase());
+        }
+        self.enter(op, true)
     }
 }
 
@@ -233,9 +394,11 @@ mod tests {
         assert!(matches!(err, OjasError::Backend { .. }), "{err}");
         assert_eq!(armed.tripped().as_deref(), Some("cancelled: Explicit"));
         assert_eq!(armed.report("op", &err), "cancelled: Explicit");
-        // The commit ops still run once the call is cancelled.
-        g.sync().unwrap();
-        g.download(&x).unwrap();
+        // Outside the commit phase, sync and download poll and abort.
+        assert!(g.sync().is_err());
+        assert!(g.download(&x).is_err());
+        // Entering an optimizer commit op latches the commit phase: the
+        // optimizer op and the closing sync/download run uninterruptibly.
         let mut p = Tensor::from_f32(&[0.5], &[1], &budget).unwrap();
         let grad = Tensor::from_f32(&[0.1], &[1], &budget).unwrap();
         let mut m = Tensor::from_f32(&[0.0], &[1], &budget).unwrap();
@@ -249,6 +412,8 @@ mod tests {
             AdamWConfig::nanolab(1e-3, 0.0),
         )
         .unwrap();
+        g.sync().unwrap();
+        g.download(&x).unwrap();
         drop(armed);
         // Disarmed: the next call's ops run and nothing is remembered.
         g.linear_forward(&x, &x).unwrap();
@@ -421,21 +586,35 @@ mod tests {
         ojas_core::with_backend_methods!(kinds, {})
     };
 
-    /// The commit contract in the module docs: a cancel refuses every `op`
-    /// method but the four in `NEVER_POLL`, which are real `op` methods.
+    /// The phase-aware commit contract: outside the commit phase only
+    /// `COMMIT_OPS` skip polling (`sync` and `download` abort); once a commit
+    /// op runs, `COMMIT_FINISH_OPS` also stay uninterruptible.
     #[test]
     fn only_the_commit_ops_skip_the_cancel_poll() {
         let slot = Arc::new(CancelSlot::default());
         let g = gated(&slot);
-        let _armed = slot.arm(Box::new(|| Err("cancelled: Explicit".to_string())));
+        // Outside commit phase: test each op with a fresh armed guard so
+        // commit ops do not latch commit phase for subsequent iterations.
         for &(_, name) in METHODS.iter().filter(|(kind, _)| *kind == "op") {
+            let _armed = slot.arm(Box::new(|| Err("cancelled: Explicit".to_string())));
             assert_eq!(
                 g.admit(name).is_err(),
-                !NEVER_POLL.contains(&name),
-                "{name}: wrong polling under a cancel"
+                !COMMIT_OPS.contains(&name),
+                "{name}: wrong polling outside commit phase"
             );
         }
-        for name in NEVER_POLL {
+        // Inside commit phase: both COMMIT_OPS and COMMIT_FINISH_OPS skip polling.
+        let _armed = slot.arm(Box::new(|| Err("cancelled: Explicit".to_string())));
+        g.admit("adamw_step").unwrap();
+        for &(_, name) in METHODS.iter().filter(|(kind, _)| *kind == "op") {
+            let uninterruptible = COMMIT_OPS.contains(&name) || COMMIT_FINISH_OPS.contains(&name);
+            assert_eq!(
+                g.admit(name).is_err(),
+                !uninterruptible,
+                "{name}: wrong polling inside commit phase"
+            );
+        }
+        for name in COMMIT_OPS.into_iter().chain(COMMIT_FINISH_OPS) {
             assert!(
                 METHODS.contains(&("op", name)),
                 "{name} is not an op method"

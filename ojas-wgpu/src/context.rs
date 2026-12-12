@@ -57,8 +57,8 @@ use std::collections::{BTreeMap, HashMap};
 use std::num::NonZeroU64;
 #[cfg(test)]
 use std::sync::atomic::AtomicU32;
-use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
 
 use ojas_core::{BackendId, Budget, DeviceBuffer, OjasError, Reservation};
 use ojas_device::{Device, DeviceError};
@@ -68,6 +68,179 @@ use crate::{gpu_error, hal_backends, info_of};
 
 /// Dispatches recorded before the encoder is submitted without a read.
 pub const FLUSH_AT: usize = 64;
+
+/// Default poll slice for abortable GPU waits when a [`CancelPoll`] is armed.
+/// Keeps cancellation latency bounded without busy-spinning.
+pub const DEFAULT_CHUNK_WAIT: std::time::Duration = std::time::Duration::from_millis(25);
+
+/// Default maximum dispatches per command-buffer batch while a [`CancelPoll`]
+/// is armed (outside the trainer commit phase). Submitting bounded chunks lets
+/// cancellation land between batches and keeps in-flight GPU work short so
+/// context teardown drains promptly.
+pub const DEFAULT_CHUNK_DISPATCHES: usize = 16;
+
+/// Cooperative cancellation poll installed on a [`WgpuContext`] for the
+/// duration of a cancellable call. Returning `Err(msg)` aborts chunked
+/// dispatch recording and abortable GPU wait loops.
+pub type CancelPoll = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
+
+/// Live contexts in this process, weakly held for [`process_memory_stats`].
+static LIVE_CONTEXTS: Mutex<Vec<Weak<Inner>>> = Mutex::new(Vec::new());
+
+/// Process-wide wgpu device memory and parked-drop telemetry.
+///
+/// Uses `try_lock` on the live-context registry so calling this from an
+/// allocator or telemetry hook can never deadlock. Reports GPU driver
+/// allocations (`AllocatorReport::total_reserved_bytes`, falling back to
+/// tracked resident device bytes when the HAL keeps no report) and excludes
+/// Rust host staging allocations already counted by `gusset::Counting`.
+pub fn process_memory_stats() -> crate::WgpuProcessMemory {
+    let parked_drops = drop_stats().parked;
+    let contexts: Vec<Arc<Inner>> = match LIVE_CONTEXTS.try_lock() {
+        Ok(mut registry) => {
+            registry.retain(|w| w.strong_count() > 0);
+            registry.iter().filter_map(Weak::upgrade).collect()
+        }
+        Err(_) => {
+            return crate::WgpuProcessMemory {
+                device_live_bytes: 0,
+                unified_device_bytes: 0,
+                parked_drops,
+            };
+        }
+    };
+    let mut device_live_bytes = 0u64;
+    let mut unified_device_bytes = 0u64;
+    for inner in contexts {
+        let bytes = match inner.device.generate_allocator_report() {
+            Some(r) => r.total_reserved_bytes,
+            None => inner
+                .counters
+                .resident_bytes
+                .load(Ordering::Relaxed)
+                .saturating_add(inner.pool.try_lock().map_or(0, |p| p.bytes)),
+        };
+        device_live_bytes = device_live_bytes.saturating_add(bytes);
+        if matches!(
+            inner.device_type,
+            wgpu::DeviceType::IntegratedGpu | wgpu::DeviceType::Cpu
+        ) {
+            unified_device_bytes = unified_device_bytes.saturating_add(bytes);
+        }
+    }
+    crate::WgpuProcessMemory {
+        device_live_bytes,
+        unified_device_bytes,
+        parked_drops,
+    }
+}
+
+/// Probe native VRAM capacity/budget from the underlying wgpu HAL adapter.
+/// Returns `None` on platforms without Vulkan or DXGI budget support.
+#[cfg(all(
+    not(target_arch = "wasm32"),
+    not(any(target_os = "macos", target_os = "ios"))
+))]
+fn probe_vulkan_capacity(adapter: &wgpu::Adapter) -> Option<u64> {
+    use ash::vk;
+    // SAFETY: Read-only Vulkan physical-device memory queries performed while
+    // holding `as_hal`'s guard; the guard is dropped before returning.
+    #[allow(unsafe_code)]
+    unsafe {
+        let hal_adapter = adapter.as_hal::<wgpu::hal::api::Vulkan>()?;
+        let phd = hal_adapter.raw_physical_device();
+        let instance = hal_adapter.shared_instance().raw_instance();
+        let has_budget = hal_adapter
+            .physical_device_capabilities()
+            .supports_extension(ash::ext::memory_budget::NAME);
+
+        if has_budget {
+            let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+            let mut props2 = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
+            instance.get_physical_device_memory_properties2(phd, &mut props2);
+            let mem = &props2.memory_properties;
+            let count = (mem.memory_heap_count as usize).min(mem.memory_heaps.len());
+            let mut device_local_total = 0u64;
+            let mut any_total = 0u64;
+            for i in 0..count {
+                let heap = mem.memory_heaps[i];
+                let bytes = if budget.heap_budget[i] > 0 {
+                    budget.heap_budget[i]
+                } else {
+                    heap.size
+                };
+                any_total = any_total.saturating_add(bytes);
+                if heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL) {
+                    device_local_total = device_local_total.saturating_add(bytes);
+                }
+            }
+            let total = if device_local_total > 0 {
+                device_local_total
+            } else {
+                any_total
+            };
+            return (total > 0).then_some(total);
+        }
+
+        let mem = instance.get_physical_device_memory_properties(phd);
+        let count = (mem.memory_heap_count as usize).min(mem.memory_heaps.len());
+        let mut device_local_total = 0u64;
+        for heap in mem.memory_heaps.iter().take(count) {
+            if heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL) {
+                device_local_total = device_local_total.saturating_add(heap.size);
+            }
+        }
+        (device_local_total > 0).then_some(device_local_total)
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn probe_dxgi_capacity(adapter: &wgpu::Adapter) -> Option<u64> {
+    use windows::Win32::Graphics::Dxgi::{
+        DXGI_MEMORY_SEGMENT_GROUP_LOCAL, DXGI_QUERY_VIDEO_MEMORY_INFO,
+    };
+    // SAFETY: Read-only DXGI adapter queries performed while holding `as_hal`'s guard.
+    #[allow(unsafe_code)]
+    unsafe {
+        let hal_adapter = adapter.as_hal::<wgpu::hal::api::Dx12>()?;
+        let dxgi = hal_adapter.raw_adapter();
+        let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+        if dxgi
+            .QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info)
+            .is_ok()
+            && info.Budget > 0
+        {
+            return Some(info.Budget);
+        }
+        if let Ok(desc) = dxgi.GetDesc1() {
+            let bytes = desc.DedicatedVideoMemory as u64;
+            if bytes > 0 {
+                return Some(bytes);
+            }
+            let shared = desc.SharedSystemMemory as u64;
+            if shared > 0 {
+                return Some(shared);
+            }
+        }
+        None
+    }
+}
+
+fn probe_adapter_capacity(adapter: &wgpu::Adapter) -> Option<u64> {
+    #[cfg(all(
+        not(target_arch = "wasm32"),
+        not(any(target_os = "macos", target_os = "ios"))
+    ))]
+    if let Some(bytes) = probe_vulkan_capacity(adapter) {
+        return Some(bytes);
+    }
+    #[cfg(target_os = "windows")]
+    if let Some(bytes) = probe_dxgi_capacity(adapter) {
+        return Some(bytes);
+    }
+    let _ = adapter;
+    None
+}
 
 /// Pending scratch bytes that submit the recorder beside [`FLUSH_AT`].
 /// `u64::MAX` leaves the common path alone: a call the budget cannot carry
@@ -535,6 +708,7 @@ pub(crate) struct Inner {
     drop_wait_ms: AtomicU64,
     limits: wgpu::Limits,
     device_type: wgpu::DeviceType,
+    capacity_bytes: Option<u64>,
     adapter_name: String,
     hal: String,
     vendor: String,
@@ -560,6 +734,15 @@ pub(crate) struct Inner {
     /// Pending scratch bytes that force a submit beside [`FLUSH_AT`].
     /// [`SCRATCH_FLUSH_AT`] (`u64::MAX`) leaves that to a budget refusal.
     scratch_flush_at: AtomicU64,
+    /// Optional cooperative cancel poll armed for the active call.
+    cancel_poll: Mutex<Option<CancelPoll>>,
+    /// True while inside an atomic trainer commit phase (`adamw_step`,
+    /// `muon_ns5_step`, and the trainer's closing `sync`/`download`).
+    in_commit_phase: AtomicBool,
+    /// Poll slice in milliseconds for abortable GPU waits.
+    chunk_wait_ms: AtomicU64,
+    /// Maximum dispatches per submitted command batch while cancel is armed.
+    chunk_dispatches: AtomicUsize,
     /// Live fault words, written by kernels: 0 and 1 the op mask (ops 0..31,
     /// then 32..63), 2 the first op + 1.
     fault: wgpu::Buffer,
@@ -643,6 +826,10 @@ impl Drop for Inner {
         let Some(queue) = self.queue.take() else {
             return;
         };
+        // Discard any unsubmitted command encoder before tearing down the
+        // queue so cancelled batches never linger or get submitted at drop.
+        let mut rec = std::mem::take(&mut *lock(&self.rec));
+        rec.encoder = None;
         let rest = (
             (self.device.clone(), self.params.clone()),
             self.fault.clone(),
@@ -650,7 +837,7 @@ impl Drop for Inner {
             std::mem::take(&mut *lock(&self.modules)),
             std::mem::take(&mut *lock(&self.pipelines)),
             std::mem::take(&mut *lock(&self.pool)),
-            std::mem::take(&mut *lock(&self.rec)),
+            rec,
             lock(&self.hold).take(),
             (
                 std::mem::take(&mut *lock(&self.binds)),
@@ -1149,6 +1336,7 @@ impl WgpuContext {
         }))
         .map_err(|err| gpu_error(format!("request_adapter: {err}")))?;
         let info = adapter.get_info();
+        let capacity_bytes = probe_adapter_capacity(&adapter);
         let opt_in = std::env::var(ALLOW_CPU_ADAPTER_ENV).ok();
         if !admits_adapter(info.device_type, opt_in.as_deref()) {
             return Err(gpu_error(format!(
@@ -1199,46 +1387,55 @@ impl WgpuContext {
         let param_slots = ring_slots(limits.max_buffer_size, param_stride)?;
         let params = param_ring(&device, param_stride, param_slots)?;
         let (adapter_name, hal, vendor) = info_of(&info);
-        Ok(Self {
-            inner: Arc::new(Inner {
-                device,
-                queue: Some(queue),
-                drop_wait_ms: AtomicU64::new(DROP_WAIT.as_millis() as u64),
-                limits,
-                device_type: info.device_type,
-                adapter_name,
-                hal,
-                vendor,
-                coop_matrix_f32_8x8,
-                modules: Mutex::new(HashMap::new()),
-                pipelines: Mutex::new(HashMap::new()),
-                pool: Mutex::new(Pool::default()),
-                rec: Mutex::new(Recorder::default()),
-                params,
-                param_stride,
-                param_slots,
-                binds: Mutex::new(BindCache::default()),
-                staging: Mutex::new(StagingCache::default()),
-                flush_at: AtomicUsize::new(FLUSH_AT),
-                scratch_flush_at: AtomicU64::new(SCRATCH_FLUSH_AT),
-                fault,
-                held,
-                slots: HoldSlots::new(),
-                hold: Mutex::new(None),
-                faults: Faults::default(),
-                errors,
-                lost,
-                counters: Counters::default(),
-                #[cfg(test)]
-                fail_next_read: std::sync::atomic::AtomicBool::new(false),
-                #[cfg(test)]
-                fail_countdown: AtomicU32::new(0),
-                #[cfg(test)]
-                fail_allocs: AtomicU32::new(0),
-                #[cfg(test)]
-                torn_pairs: AtomicU64::new(0),
-            }),
-        })
+        let inner = Arc::new(Inner {
+            device,
+            queue: Some(queue),
+            drop_wait_ms: AtomicU64::new(DROP_WAIT.as_millis() as u64),
+            limits,
+            device_type: info.device_type,
+            capacity_bytes,
+            adapter_name,
+            hal,
+            vendor,
+            coop_matrix_f32_8x8,
+            modules: Mutex::new(HashMap::new()),
+            pipelines: Mutex::new(HashMap::new()),
+            pool: Mutex::new(Pool::default()),
+            rec: Mutex::new(Recorder::default()),
+            params,
+            param_stride,
+            param_slots,
+            binds: Mutex::new(BindCache::default()),
+            staging: Mutex::new(StagingCache::default()),
+            flush_at: AtomicUsize::new(FLUSH_AT),
+            scratch_flush_at: AtomicU64::new(SCRATCH_FLUSH_AT),
+            cancel_poll: Mutex::new(None),
+            in_commit_phase: AtomicBool::new(false),
+            chunk_wait_ms: AtomicU64::new(DEFAULT_CHUNK_WAIT.as_millis() as u64),
+            chunk_dispatches: AtomicUsize::new(DEFAULT_CHUNK_DISPATCHES),
+            fault,
+            held,
+            slots: HoldSlots::new(),
+            hold: Mutex::new(None),
+            faults: Faults::default(),
+            errors,
+            lost,
+            counters: Counters::default(),
+            #[cfg(test)]
+            fail_next_read: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            fail_countdown: AtomicU32::new(0),
+            #[cfg(test)]
+            fail_allocs: AtomicU32::new(0),
+            #[cfg(test)]
+            torn_pairs: AtomicU64::new(0),
+        });
+        {
+            let mut registry = lock(&LIVE_CONTEXTS);
+            registry.retain(|w| w.strong_count() > 0);
+            registry.push(Arc::downgrade(&inner));
+        }
+        Ok(Self { inner })
     }
 
     pub fn adapter_name(&self) -> &str {
@@ -1319,6 +1516,75 @@ impl WgpuContext {
         self.inner.scratch_flush_at.store(bytes, Ordering::Relaxed);
     }
 
+    /// Install or clear the cooperative cancellation poll for this context.
+    pub fn set_cancel_poll(&self, poll: Option<CancelPoll>) {
+        *lock(&self.inner.cancel_poll) = poll;
+    }
+
+    /// Mark whether the current call has entered an atomic optimizer commit
+    /// phase. While true, `poll_cancel` does not abort dispatches or waits.
+    pub fn set_commit_phase(&self, in_commit: bool) {
+        self.inner
+            .in_commit_phase
+            .store(in_commit, Ordering::Release);
+    }
+
+    /// Configure the per-slice wait duration for abortable GPU waits
+    /// ([`DEFAULT_CHUNK_WAIT`] by default). Clamped to at least 1 ms.
+    pub fn set_chunk_wait(&self, wait: std::time::Duration) {
+        let ms = u64::try_from(wait.as_millis()).unwrap_or(u64::MAX).max(1);
+        self.inner.chunk_wait_ms.store(ms, Ordering::Relaxed);
+    }
+
+    /// Current per-slice wait duration for abortable GPU waits.
+    pub fn chunk_wait(&self) -> std::time::Duration {
+        std::time::Duration::from_millis(self.inner.chunk_wait_ms.load(Ordering::Relaxed).max(1))
+    }
+
+    /// Configure the maximum dispatches per command-buffer batch while a
+    /// [`CancelPoll`] is armed ([`DEFAULT_CHUNK_DISPATCHES`] by default).
+    pub fn set_chunk_dispatches(&self, dispatches: usize) {
+        self.inner
+            .chunk_dispatches
+            .store(dispatches.max(1), Ordering::Relaxed);
+    }
+
+    /// Discard any unsubmitted commands in the open recorder and return their
+    /// scratch buffers to the pool without submitting them to the GPU.
+    pub fn discard_pending(&self) {
+        let mut rec = lock(&self.inner.rec);
+        rec.encoder = None;
+        rec.slots = 0;
+        rec.dispatches = 0;
+        if !rec.scratch.is_empty() {
+            for s in rec.scratch.drain(..) {
+                self.give_back(s.buf, s.bytes);
+            }
+            rec.scratch_bytes = 0;
+        }
+    }
+
+    /// Returns whether an abortable cancel poll is currently armed (i.e. a
+    /// poll is installed and the context is not in an atomic commit phase).
+    fn has_abortable_cancel(&self) -> bool {
+        !self.inner.in_commit_phase.load(Ordering::Acquire)
+            && lock(&self.inner.cancel_poll).is_some()
+    }
+
+    /// Poll the armed cancel check if outside the commit phase.
+    fn poll_cancel(&self) -> Result<(), OjasError> {
+        if self.inner.in_commit_phase.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let poll = lock(&self.inner.cancel_poll).clone();
+        if let Some(poll) = poll {
+            if let Err(msg) = poll() {
+                return Err(backend_err(msg));
+            }
+        }
+        Ok(())
+    }
+
     /// One more operand compacted into scratch for want of an aligned
     /// in-place binding.
     pub(crate) fn note_offset_copy(&self) {
@@ -1364,12 +1630,11 @@ impl WgpuContext {
     }
 
     /// What the device reports about its memory, as an
-    /// [`ojas_device::MemoryProbe`] for [`ojas_device::ResourcePlan`]. wgpu
-    /// has no device memory size, so the plan's room stays unknown
-    /// ([`crate::WgpuMemory`]).
+    /// [`ojas_device::MemoryProbe`] for [`ojas_device::ResourcePlan`].
     pub fn memory(&self) -> crate::WgpuMemory {
         crate::WgpuMemory {
             device_type: self.inner.device_type,
+            capacity_bytes: self.inner.capacity_bytes,
             reserved_bytes: self
                 .inner
                 .device
@@ -1971,14 +2236,37 @@ impl WgpuContext {
     }
 
     fn wait(&self, index: wgpu::SubmissionIndex) -> Result<(), OjasError> {
-        self.inner
-            .device
-            .poll(wgpu::PollType::Wait {
-                submission_index: Some(index),
-                timeout: Some(std::time::Duration::from_secs(120)),
-            })
-            .map(|_| ())
-            .map_err(|err| self.failure(format!("poll: {err}")))
+        let total_budget = std::time::Duration::from_secs(120);
+        if !self.has_abortable_cancel() {
+            return self
+                .inner
+                .device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: Some(index),
+                    timeout: Some(total_budget),
+                })
+                .map(|_| ())
+                .map_err(|err| self.failure(format!("poll: {err}")));
+        }
+        let deadline = std::time::Instant::now() + total_budget;
+        loop {
+            self.poll_cancel()?;
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return Err(self.failure("poll: wait timed out after 120 s".to_string()));
+            }
+            let slice = self
+                .chunk_wait()
+                .min(deadline.saturating_duration_since(now));
+            match self.inner.device.poll(wgpu::PollType::Wait {
+                submission_index: Some(index.clone()),
+                timeout: Some(slice),
+            }) {
+                Ok(_) => return Ok(()),
+                Err(wgpu::PollError::Timeout) => continue,
+                Err(err) => return Err(self.failure(format!("poll: {err}"))),
+            }
+        }
     }
 
     /// [`Self::read_observing`] for a boundary that can return only bytes
@@ -2030,6 +2318,7 @@ impl WgpuContext {
         let (mut bits, mut first) = (0u128, 0u32);
         let mut at = offset;
         while at < end {
+            self.poll_cancel()?;
             // Each piece starts on a word at or before `at` and spans at most
             // `piece` bytes, so its staging buffer fits.
             let to = ((at & !3) + piece).min(end);
@@ -2141,6 +2430,7 @@ impl WgpuContext {
                     );
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    self.poll_cancel()?;
                     if std::time::Instant::now() >= deadline {
                         return Err(
                             self.failure("map callback did not run within 120 s".to_string())
@@ -2648,13 +2938,36 @@ impl Job<'_> {
         if let Some(lost) = lock(&ctx.inner.lost).clone() {
             return Err(device_lost(format!("recording an op: {lost}")));
         }
+        ctx.poll_cancel()?;
         let (stride, ring) = (ctx.inner.param_stride, ctx.inner.param_slots);
+        let abortable = ctx.has_abortable_cancel();
+        let chunk_limit = if abortable {
+            ctx.inner
+                .chunk_dispatches
+                .load(Ordering::Relaxed)
+                .max(1)
+                .min(ring)
+        } else {
+            ring
+        };
         let mut rec = lock(&ctx.inner.rec);
         let mut dispatched = 0usize;
+        let mut batch_dispatched = 0usize;
         let mut i = 0;
         while i < self.steps.len() {
-            if matches!(self.steps[i], Step::Dispatch { .. }) && rec.slots >= ring {
+            if matches!(self.steps[i], Step::Dispatch { .. })
+                && (rec.slots >= ring || (abortable && batch_dispatched >= chunk_limit))
+            {
                 ctx.submit_locked(&mut rec);
+                batch_dispatched = 0;
+                if abortable {
+                    if let Err(err) = ctx.poll_cancel() {
+                        rec.encoder = None;
+                        rec.slots = 0;
+                        rec.dispatches = 0;
+                        return Err(err);
+                    }
+                }
             }
             let rec = &mut *rec;
             let encoder = rec.encoder.get_or_insert_with(|| ctx.encoder());
@@ -2671,7 +2984,7 @@ impl Job<'_> {
                         grid,
                     }) = self.steps.get(i)
                     {
-                        if rec.slots >= ring {
+                        if rec.slots >= ring || (abortable && batch_dispatched >= chunk_limit) {
                             break;
                         }
                         let at = put_slot(&mut rec.params, &mut rec.slots, words, stride);
@@ -2679,6 +2992,7 @@ impl Job<'_> {
                         pass.set_bind_group(0, group, &[at]);
                         pass.dispatch_workgroups(grid.0, grid.1, grid.2);
                         dispatched += 1;
+                        batch_dispatched += 1;
                         i += 1;
                     }
                 }
@@ -2706,7 +3020,12 @@ impl Job<'_> {
             .fetch_add(dispatched as u64, Ordering::Relaxed);
         let scratch_at = ctx.inner.scratch_flush_at.load(Ordering::Relaxed);
         let scratch_full = rec.scratch_bytes > 0 && rec.scratch_bytes >= scratch_at;
-        if rec.dispatches >= ctx.inner.flush_at.load(Ordering::Relaxed) || scratch_full {
+        let flush_limit = if abortable {
+            ctx.inner.flush_at.load(Ordering::Relaxed).min(chunk_limit)
+        } else {
+            ctx.inner.flush_at.load(Ordering::Relaxed)
+        };
+        if rec.dispatches >= flush_limit || scratch_full {
             ctx.submit_locked(&mut rec);
         }
         Ok(())
@@ -3144,15 +3463,28 @@ mod tests {
     }
 
     /// The probe reports the adapter's type, what its caches may keep idle
-    /// (the pool and the staging cache), and no device memory size: wgpu
-    /// has none to give.
+    /// (the pool and the staging cache), and native VRAM capacity when the
+    /// underlying Vulkan/DX12 backend exposes it (falling back to `Unknown`
+    /// elsewhere).
     #[test]
     fn the_memory_probe_reports_what_wgpu_knows() {
         use ojas_device::{MemoryProbe, MemoryReport};
         let ctx = WgpuContext::open().expect("wgpu adapter");
         let m = ctx.memory();
         assert_eq!(m.pool_cache_cap, POOL_CAP_BYTES + STAGING_CACHE_BYTES);
-        assert_eq!(m.memory_bytes(), MemoryReport::Unknown);
+        let backend = ctx.inner.device.adapter_info().backend;
+        match backend {
+            wgpu::Backend::Vulkan | wgpu::Backend::Dx12 => {
+                assert!(
+                    matches!(m.memory_bytes(), MemoryReport::Known(n) if n > 0),
+                    "expected native VRAM capacity on {backend:?}, got {:?}",
+                    m.memory_bytes()
+                );
+            }
+            _ => {
+                assert_eq!(m.memory_bytes(), MemoryReport::Unknown);
+            }
+        }
         assert_eq!(m.kind(), Device::Vulkan);
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         {
@@ -3161,6 +3493,107 @@ mod tests {
             assert_eq!(m.reserved_bytes, None, "{m:?}");
             assert_eq!(m.device_type, wgpu::DeviceType::IntegratedGpu, "{m:?}");
         }
+    }
+
+    #[test]
+    fn chunked_dispatch_and_abortable_wait_respect_cancel_and_commit_phase() {
+        use std::time::{Duration, Instant};
+
+        let ctx = WgpuContext::open().expect("wgpu adapter");
+        ctx.set_chunk_wait(Duration::from_millis(10));
+        ctx.set_chunk_dispatches(2);
+
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&cancelled);
+        ctx.set_cancel_poll(Some(Arc::new(move || {
+            if flag.load(Ordering::Acquire) {
+                Err("cancelled: Explicit".to_string())
+            } else {
+                Ok(())
+            }
+        })));
+
+        // Non-commit phase: tripping cancel aborts sync and read promptly.
+        let raw: Vec<u8> = [1.0f32, 2.0, 3.0, 4.0]
+            .into_iter()
+            .flat_map(f32::to_ne_bytes)
+            .collect();
+        let buf = ctx.device().create_buffer(&wgpu::BufferDescriptor {
+            label: Some("cancel-test"),
+            size: raw.len() as u64,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_SRC
+                | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        ctx.queue().write_buffer(&buf, 0, &raw);
+        cancelled.store(true, Ordering::Release);
+        let t0 = Instant::now();
+        let err = ctx.sync().expect_err("sync should abort when cancelled");
+        assert!(
+            matches!(err, OjasError::Backend { ref detail, .. } if detail.contains("cancelled")),
+            "unexpected error: {err:?}"
+        );
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "cancelled sync took too long: {:?}",
+            t0.elapsed()
+        );
+        let read_err = ctx
+            .read(&buf, 0, raw.len() as u64)
+            .expect_err("read should abort when cancelled outside commit phase");
+        assert!(
+            matches!(read_err, OjasError::Backend { ref detail, .. } if detail.contains("cancelled")),
+            "unexpected read error: {read_err:?}"
+        );
+
+        // Commit phase: sync and read remain uninterruptible even when cancelled.
+        ctx.set_commit_phase(true);
+        ctx.sync()
+            .expect("sync must complete uninterruptibly in commit phase");
+        let bytes = ctx
+            .read(&buf, 0, raw.len() as u64)
+            .expect("read must complete uninterruptibly in commit phase");
+        assert_eq!(bytes, raw);
+
+        ctx.set_commit_phase(false);
+        ctx.set_cancel_poll(None);
+    }
+
+    #[test]
+    fn repeated_cancelled_sessions_drain_without_parking_drops() {
+        use std::time::Duration;
+
+        let before = drop_stats();
+        let raw = vec![0u8; 4096];
+        for _ in 0..8 {
+            let ctx = WgpuContext::open().expect("wgpu adapter");
+            ctx.set_chunk_wait(Duration::from_millis(10));
+            ctx.set_chunk_dispatches(2);
+            let buf = ctx.device().create_buffer(&wgpu::BufferDescriptor {
+                label: Some("teardown-test"),
+                size: raw.len() as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            ctx.queue().write_buffer(&buf, 0, &raw);
+            let stats = process_memory_stats();
+            assert!(
+                stats.device_live_bytes > 0 || ctx.memory().reserved_bytes.is_none(),
+                "process_memory_stats should reflect live wgpu memory: {stats:?}"
+            );
+            ctx.set_cancel_poll(Some(Arc::new(|| Err("cancelled: Deadline".to_string()))));
+            let _ = ctx.sync();
+            ctx.discard_pending();
+            ctx.set_cancel_poll(None);
+            drop(buf);
+            drop(ctx);
+        }
+        let after = drop_stats();
+        assert_eq!(
+            after.parked, before.parked,
+            "cancelled sessions must drain without parking drops: before={before:?}, after={after:?}"
+        );
     }
 
     #[test]

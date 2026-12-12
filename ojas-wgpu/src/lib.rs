@@ -24,11 +24,12 @@ pub use backend::{
     GdnWgpuKernel, WgpuBackend, GDN_WGPU_PRODUCTION, WGPU_SUPPORTED_OPS, WGPU_TOPK_MAX_K,
 };
 pub use context::{
-    drop_stats, CacheStats, DropStats, WgpuBuffer, WgpuContext, ALLOW_CPU_ADAPTER_ENV,
-    BIND_CACHE_CAP, DROP_WAIT, FLUSH_AT, MAX_ELEMENTS, MAX_PARKED_DROPS, PARAM_SLOTS,
-    POOL_CAP_BYTES, READ_STAGING_BYTES, SCRATCH_FLUSH_AT, STAGING_CACHE_BYTES,
+    drop_stats, process_memory_stats, CacheStats, CancelPoll, DropStats, WgpuBuffer, WgpuContext,
+    ALLOW_CPU_ADAPTER_ENV, BIND_CACHE_CAP, DEFAULT_CHUNK_DISPATCHES, DEFAULT_CHUNK_WAIT, DROP_WAIT,
+    FLUSH_AT, MAX_ELEMENTS, MAX_PARKED_DROPS, PARAM_SLOTS, POOL_CAP_BYTES, READ_STAGING_BYTES,
+    SCRATCH_FLUSH_AT, STAGING_CACHE_BYTES,
 };
-pub use memory::WgpuMemory;
+pub use memory::{WgpuMemory, WgpuProcessMemory};
 
 use ojas_device::{require_kind, Device, DeviceError, DeviceInfo};
 use ojas_kernels::{affine_wgsl, fold_grid};

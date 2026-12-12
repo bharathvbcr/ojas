@@ -80,8 +80,11 @@ pub fn sample_request(bytes: &[u8], mut check: Check) -> Result<Vec<u32>, String
     let state = &mut *guard;
     let armed = state.slot.arm(check);
     on_model!(&state.engine, m => {
-        let ids = sample_on(m, &prompt, &cfg).map_err(|e| armed.report("sample", &e));
-        m.finished("sample", ids)
+        let ids = m
+            .settle_pending(&armed)
+            .and_then(|()| sample_on(m, &prompt, &cfg))
+            .map_err(|e| armed.report("sample", &e));
+        m.finished("sample", &armed, ids)
     })
 }
 
