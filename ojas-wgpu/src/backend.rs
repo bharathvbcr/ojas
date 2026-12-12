@@ -1101,23 +1101,15 @@ impl WgpuBackend {
         cols: usize,
         out: &dyn Binding,
     ) -> Result<(), OjasError> {
-        let max = self.ctx.limits().max_compute_workgroups_per_dimension;
-        // Rows per chunk grow until the chunk count fits the y axis, so a
-        // device with a small per-axis limit gets fewer, longer chunks
-        // rather than a refusal. The x axis (columns) is not foldable here.
-        let per = rows
-            .div_ceil(1024)
-            .max(64)
-            .max(rows.div_ceil((max as usize).max(1)));
+        // Chunk size depends only on `rows`, never on the adapter's per-axis
+        // workgroup cap, so every GPU builds the same reduction tree.
+        let per = rows.div_ceil(1024).max(64);
         let chunks = rows.div_ceil(per);
-        let gx = u(op, cols.div_ceil(256))?;
-        let gy = u(op, chunks)?;
-        if gx > max || gy > max {
-            return Err(OjasError::OutOfRange {
-                op: op.name(),
-                detail: format!("column sum grid ({gx}, {gy}) exceeds {max} per axis"),
-            });
-        }
+        let col_groups = cols.div_ceil(256);
+        let total_groups = col_groups
+            .checked_mul(chunks)
+            .ok_or_else(|| overflow(op, "column sum grid overflows"))?;
+        let grid = self.groups(total_groups)?;
         let partial_len = chunks
             .checked_mul(cols)
             .ok_or_else(|| overflow(op, "column partials overflow"))?;
@@ -1130,7 +1122,7 @@ impl WgpuBackend {
             &COL_PARTIAL,
             &[u(op, rows)?, u(op, cols)?, u(op, per)?, mode],
             &[src, x1, x2, &partial],
-            (gx, gy, 1),
+            grid,
         )?;
         job.dispatch(
             &COL_FINISH,
@@ -4518,6 +4510,189 @@ mod tests {
                         "cap {cap} n {n} run {run}"
                     );
                 }
+            }
+        }
+    }
+
+    /// `col_partial` + `col_finish` over a `[rows, cols]` matrix in mode 0 or mode 1.
+    fn col_sum_of(
+        gpu: &WgpuBackend,
+        rows: usize,
+        cols: usize,
+        x0: &[f32],
+        extra: Option<(&[f32], &[f32])>,
+    ) -> Result<Vec<f32>, OjasError> {
+        let budget = &gpu.budget;
+        let t0 = gpu.upload(&Tensor::from_f32(x0, &[rows, cols], budget)?)?;
+        let t_extra = match extra {
+            Some((x1, x2)) => Some((
+                gpu.upload(&Tensor::from_f32(x1, &[rows, cols], budget)?)?,
+                gpu.upload(&Tensor::from_f32(x2, &[rows], budget)?)?,
+            )),
+            None => None,
+        };
+        let (out, raw_out) = gpu.out(RMS_B, &[cols])?;
+        let src = raw_of(&t0);
+        let extra_raw = t_extra.as_ref().map(|(a, b)| (raw_of(a), raw_of(b)));
+        let extra_ref = extra_raw
+            .as_ref()
+            .map(|(a, b)| (a as &dyn Binding, b as &dyn Binding));
+        let mut job = gpu.job(RMS_B);
+        gpu.col_sum(RMS_B, &mut job, &src, extra_ref, rows, cols, &raw_out)?;
+        job.commit()?;
+        gpu.download(&out)?.to_f32_vec()
+    }
+
+    /// Deterministic varied-magnitude values so changing the row chunk boundary
+    /// changes f32 rounding bits.
+    fn col_pattern(seed: usize, len: usize) -> Vec<f32> {
+        (0..len)
+            .map(|i| {
+                let k = (i.wrapping_mul(37).wrapping_add(seed * 131)) % 997;
+                let sign = if (k & 1) == 0 { 1.0f32 } else { -1.0f32 };
+                sign * (0.1 + (k as f32) * 0.0137)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn col_sum_is_bit_identical_across_workgroup_caps() {
+        let open = WgpuBackend::open(Budget::new(1 << 30)).expect("wgpu adapter");
+        for cap in [2u32, 3, 4] {
+            let gpu = capped(cap);
+            let max_groups = (cap * cap) as usize;
+            // Shapes that exercise single and multi-tile columns, folded grids
+            // with spare workgroups, and folded `col_finish` (cols > 256 * cap).
+            let cases: Vec<(usize, usize)> = [
+                (1usize, 1usize),
+                (64, 256),
+                (65, 17),
+                (129, 33),
+                (193, 64),
+                (64, 513),
+                (65, 257),
+                (129, 257),
+                (257, 33),
+                (513, 19),
+            ]
+            .into_iter()
+            .filter(|&(rows, cols)| {
+                let per = rows.div_ceil(1024).max(64);
+                let chunks = rows.div_ceil(per);
+                let col_groups = cols.div_ceil(256);
+                col_groups * chunks <= max_groups
+            })
+            .collect();
+            assert!(!cases.is_empty());
+
+            for &(rows, cols) in &cases {
+                let x0 = col_pattern(1, rows * cols);
+                let x1 = col_pattern(2, rows * cols);
+                let x2 = col_pattern(3, rows);
+
+                // Mode 0: sum_r x0[r, c]
+                let got0 = col_sum_of(&gpu, rows, cols, &x0, None).unwrap();
+                let ref0 = col_sum_of(&open, rows, cols, &x0, None).unwrap();
+                let got0_bits: Vec<u32> = got0.iter().map(|v| v.to_bits()).collect();
+                let ref0_bits: Vec<u32> = ref0.iter().map(|v| v.to_bits()).collect();
+                assert_eq!(got0_bits, ref0_bits, "mode 0 cap {cap} ({rows}x{cols})");
+                for (c, &got) in got0.iter().enumerate() {
+                    let want: f64 = (0..rows).map(|r| f64::from(x0[r * cols + c])).sum();
+                    let err = (f64::from(got) - want).abs();
+                    assert!(
+                        err <= 1e-3 * want.abs().max(1.0),
+                        "mode 0 cap {cap} ({rows}x{cols}) col {c}: got {got} want {want}",
+                    );
+                }
+
+                // Mode 1: sum_r x0[r, c] * (x1[r, c] * x2[r])
+                let got1 = col_sum_of(&gpu, rows, cols, &x0, Some((&x1, &x2))).unwrap();
+                let ref1 = col_sum_of(&open, rows, cols, &x0, Some((&x1, &x2))).unwrap();
+                let got1_bits: Vec<u32> = got1.iter().map(|v| v.to_bits()).collect();
+                let ref1_bits: Vec<u32> = ref1.iter().map(|v| v.to_bits()).collect();
+                assert_eq!(got1_bits, ref1_bits, "mode 1 cap {cap} ({rows}x{cols})");
+                for (c, &got) in got1.iter().enumerate() {
+                    let want: f64 = (0..rows)
+                        .map(|r| {
+                            let i = r * cols + c;
+                            f64::from(x0[i]) * (f64::from(x1[i]) * f64::from(x2[r]))
+                        })
+                        .sum();
+                    let err = (f64::from(got) - want).abs();
+                    assert!(
+                        err <= 1e-3 * want.abs().max(1.0),
+                        "mode 1 cap {cap} ({rows}x{cols}) col {c}: got {got} want {want}",
+                    );
+                }
+            }
+
+            // Exceeding cap * cap total workgroups returns OutOfRange.
+            let over_rows = (max_groups + 1) * 64;
+            let over_x = vec![1.0f32; over_rows];
+            let err = col_sum_of(&gpu, over_rows, 1, &over_x, None);
+            assert!(
+                matches!(err, Err(OjasError::OutOfRange { .. })),
+                "cap {cap} expected OutOfRange for {over_rows} rows, got {err:?}"
+            );
+
+            // End-to-end backward op (`rms_norm_backward`) stays bit-identical
+            // when `col_partial` folds across chunks.
+            let rms_cases: Vec<(usize, usize)> = [(129usize, 4usize), (193, 4), (257, 2)]
+                .into_iter()
+                .filter(|&(rows, dim)| {
+                    let per = rows.div_ceil(1024).max(64);
+                    let chunks = rows.div_ceil(per);
+                    let col_groups = dim.div_ceil(256);
+                    let rms_groups = rows.div_ceil(256 / rms_width(dim));
+                    col_groups * chunks <= max_groups && rms_groups <= max_groups
+                })
+                .collect();
+            assert!(!rms_cases.is_empty());
+
+            for &(rows, dim) in &rms_cases {
+                let x = Tensor::from_f32(&col_pattern(11, rows * dim), &[rows, dim], &open.budget)
+                    .unwrap();
+                let w = Tensor::from_f32(&col_pattern(12, dim), &[dim], &open.budget).unwrap();
+                let g = Tensor::from_f32(&col_pattern(13, rows * dim), &[rows, dim], &open.budget)
+                    .unwrap();
+                let eps = 1e-5;
+
+                let (ref_gx, ref_gw) = open
+                    .rms_norm_backward(
+                        &open.upload(&x).unwrap(),
+                        &open.upload(&w).unwrap(),
+                        &open.upload(&g).unwrap(),
+                        eps,
+                    )
+                    .unwrap();
+                let (got_gx, got_gw) = gpu
+                    .rms_norm_backward(
+                        &gpu.upload(&x).unwrap(),
+                        &gpu.upload(&w).unwrap(),
+                        &gpu.upload(&g).unwrap(),
+                        eps,
+                    )
+                    .unwrap();
+
+                let to_bits = |b: &WgpuBackend, t: &Tensor| -> Vec<u32> {
+                    b.download(t)
+                        .unwrap()
+                        .to_f32_vec()
+                        .unwrap()
+                        .into_iter()
+                        .map(f32::to_bits)
+                        .collect()
+                };
+                assert_eq!(
+                    to_bits(&gpu, &got_gx),
+                    to_bits(&open, &ref_gx),
+                    "rms_norm_backward gx cap {cap} ({rows}x{dim})"
+                );
+                assert_eq!(
+                    to_bits(&gpu, &got_gw),
+                    to_bits(&open, &ref_gw),
+                    "rms_norm_backward gw cap {cap} ({rows}x{dim})"
+                );
             }
         }
     }

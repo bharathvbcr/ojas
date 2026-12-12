@@ -64,17 +64,25 @@ fn sum_finish(@builtin(local_invocation_id) lid: vec3<u32>) {
     }
 }
 
-// Column sums of a [rows, cols] matrix, stage one. Grid (cols / 256, chunks).
+// Column sums of a [rows, cols] matrix, stage one. Folded grid over
+// chunks * ceil(cols / 256) workgroups.
 // Words: 0 rows, 1 cols, 2 rows per chunk, 3 mode.
 // mode 0: x0[r, c]. mode 1: x0[r, c] * (x1[r, c] * x2[r]) (RMSNorm grad_weight).
 @compute @workgroup_size(256, 1, 1)
-fn col_partial(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+fn col_partial(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let group = flat_group(wg, nwg);
     let rows = pw(0u);
     let cols = pw(1u);
     let per = pw(2u);
-    let c = wg.x * 256u + lid.x;
+    let col_groups = chunks_of(cols, 256u);
+    let chunks = chunks_of(rows, per);
+    let chunk = group / col_groups;
+    let col_tile = group % col_groups;
+    // Spare workgroups of a folded grid return before touching any buffer.
+    if (chunk >= chunks) { return; }
+    let c = col_tile * 256u + lid.x;
     if (c >= cols) { return; }
-    let r0 = wg.y * per;
+    let r0 = chunk * per;
     let r1 = min(rows, r0 + per);
     var acc = 0.0;
     for (var r = r0; r < r1; r = r + 1u) {
@@ -85,7 +93,7 @@ fn col_partial(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_i
             acc = acc + x0[i];
         }
     }
-    y0[wg.y * cols + c] = acc;
+    y0[chunk * cols + c] = acc;
 }
 
 // Stage two. Words: 0 chunks, 1 cols. One lane per column.
