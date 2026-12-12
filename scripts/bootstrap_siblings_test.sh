@@ -5,6 +5,10 @@
 # Invoke: ./scripts/bootstrap_siblings_test.sh
 set -euo pipefail
 
+# Clear any caller-supplied sibling overrides (for example TESSL_REF/GUSSET_REF
+# exported by CI workflows) so the test exercises its synthetic siblings.env.
+unset TESSL_REPO TESSL_REF GUSSET_REPO GUSSET_REF
+
 HERE="$(cd "$(dirname "$0")" && pwd)"
 tmp="$(mktemp -d)"
 trap 'rm -rf "$tmp"' EXIT
