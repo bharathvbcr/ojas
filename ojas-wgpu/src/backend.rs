@@ -5094,6 +5094,54 @@ mod tests {
     }
 
     #[test]
+    fn muon_ns5_step_refuses_while_a_fault_or_an_uncaptured_error_is_pending() {
+        let budget = Budget::new(1 << 20);
+        let gpu = WgpuBackend::open(budget.clone()).expect("wgpu adapter");
+        gpu.sync().unwrap();
+        let cfg = MuonNs5Config::nanolab_default();
+        let up = |v: &[f32], shape: &[usize]| {
+            gpu.upload(&Tensor::from_f32(v, shape, &budget).unwrap())
+                .unwrap()
+        };
+        let host = |t: &Tensor| gpu.download(t).unwrap().to_f32_vec().unwrap();
+        let (mut p, g, mut m) = (
+            up(&[1.0; 16], &[4, 4]),
+            up(&[0.5; 16], &[4, 4]),
+            up(&[0.0; 16], &[4, 4]),
+        );
+        let before = host(&p);
+        let bad = up(&[f32::NAN, 1.0], &[2]);
+
+        // A fault a read has already seen, and nobody has reported yet.
+        raise_as(&gpu, CAST.fault_id(), &raw_of(&bad), 2);
+        gpu.ctx.sync().unwrap();
+        let r = gpu.muon_ns5_step(&mut p, &g, &mut m, cfg);
+        assert!(
+            matches!(r, Err(OjasError::NonFinite { op: "cast_bf16" })),
+            "{r:?}"
+        );
+        assert_eq!(host(&p), before, "a refused Muon step changes nothing");
+
+        // Nothing pending: the step applies.
+        gpu.muon_ns5_step(&mut p, &g, &mut m, cfg).unwrap();
+        gpu.sync().unwrap();
+        let applied = host(&p);
+        assert_ne!(applied, before, "a clean Muon step applies");
+
+        // An uncaptured error is sticky for the context: every step refuses.
+        gpu.ctx.push_uncaptured("queued-uncaptured-error");
+        for _ in 0..2 {
+            let r = gpu.muon_ns5_step(&mut p, &g, &mut m, cfg);
+            assert!(
+                matches!(&r, Err(OjasError::Backend { detail, .. }) if detail.contains("queued-uncaptured-error")),
+                "{r:?}"
+            );
+        }
+        assert_eq!(gpu.ctx.take_faults(), (0, 0));
+    }
+
+
+    #[test]
     fn a_backend_sharing_the_context_fails_with_the_uncaptured_error_too() {
         // `rebudget` backends share the context, so the sticky error is theirs too.
         let budget = Budget::new(1 << 20);
