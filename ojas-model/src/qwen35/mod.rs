@@ -62,5 +62,7 @@ pub use params::{
 };
 pub use spec::{Qwen35Mixer, Qwen35Spec};
 pub use step_provider::{
-    BaseReport, BaseStorageKind, DeviceHooks, LoraInit, OpenConfig, RowFit, TapeStepProvider,
+    BaseReport, BaseStorageKind, DeviceHooks, DeviceOptimHook, GraphCaptureConfig, GraphStepHook,
+    GraphStepShape, LoraInit, OpenConfig, RowFit, StepBoundaryCheckHook, StepExecutionPolicy,
+    TapeStepProvider,
 };

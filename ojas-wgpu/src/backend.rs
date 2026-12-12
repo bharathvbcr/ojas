@@ -2603,8 +2603,11 @@ fn optimizer_scratch(kind: OptimizerKind, rows: usize, cols: usize) -> Result<u6
     }
 }
 
-/// Trait `op` methods supported by [`WgpuBackend`]: every op except `rms_qkv_norm_forward` and `dequant_affine_bf16`,
-/// which keep the refusing trait default. Includes the working trait defaults
+/// Trait `op` methods supported by [`WgpuBackend`]: every op except `rms_qkv_norm_forward`,
+/// `dequant_affine_bf16` and the elementwise math and regression loss ops (`sub`, `div`, `pow`,
+/// `sqrt`, `exp`, `log`, `dropout`, `mse_loss`, `l1_loss`, `huber_loss`, forward and backward),
+/// which keep the refusing trait default, and `linear_q_forward` / `linear_q_backward_input`,
+/// whose trait defaults reach the refused `dequant_affine_bf16`. Includes the working trait defaults
 /// (`lend_host`, `scan_f32_grads`, `upload_from`, `linear_backward_input`,
 /// `linear_backward_weight`, `causal_sdpa_backward_recompute`,
 /// `linear_accumulate`, `adamw_step_scaled`, `autocast_region`).
@@ -2710,6 +2713,7 @@ pub const WGPU_SUPPORTED_OPS: &[&str] = &[
     "cross_entropy_mean_backward",
     "clip_grad_norm",
     "adamw_step",
+    "adamw_step_batch",
     "muon_ns5_step",
     "sync",
     "accumulate_grad",
@@ -4231,6 +4235,15 @@ impl BackendModule for WgpuBackend {
         job.dispatch(&ADAM_CHECK, &words, &[&gb, &pb, &mb, &vb, &status], grid)?;
         job.dispatch(&ADAM_APPLY, &words, &[&gb, &pb, &mb, &vb, &status], grid)?;
         job.commit()
+    }
+
+    fn adamw_step_batch(
+        &self,
+        entries: &mut [ojas_core::AdamWBatchEntry<'_>],
+        step: u64,
+        grad_scale: f32,
+    ) -> Result<(), OjasError> {
+        ojas_core::adamw_step_batch_via_scale_grad(self, entries, step, grad_scale)
     }
 
     /// Newton-Schulz with the CPU reference's semantics: Nesterov

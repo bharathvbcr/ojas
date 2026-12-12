@@ -10,10 +10,10 @@
 use std::collections::BTreeSet;
 
 use ojas_core::{
-    AdamWConfig, AffineSpec, AttentionOpts, AutocastMode, Backend, BackendCapabilities,
-    BackendCore, BackendId, Budget, CeChunk, CeGrads, Conv2dParams, ConvTranspose2dParams, DType,
-    GdnInputs, HostFold, HostSink, HostSlice, HostSource, MuonNs5Config, Numerics, OjasError,
-    Tensor, BACKEND_OP_METHODS,
+    AdamWBatchEntry, AdamWConfig, AffineSpec, AttentionOpts, AutocastMode, Backend,
+    BackendCapabilities, BackendCore, BackendId, Budget, CeChunk, CeGrads, Conv2dParams,
+    ConvTranspose2dParams, DType, GdnInputs, HostFold, HostSink, HostSlice, HostSource,
+    MuonNs5Config, Numerics, OjasError, Tensor, BACKEND_OP_METHODS,
 };
 use ojas_cpu::CpuBackend;
 use ojas_metal::{Conv2dTensorOps, MetalBackend, METAL_EXACT_OPS, METAL_SUPPORTED_OPS};
@@ -52,6 +52,28 @@ impl BackendCore for DefaultStub {
     fn budget(&self) -> &Budget {
         &self.budget
     }
+}
+
+/// Well-formed q8 operands for the quantised linears, resident on `b`: an
+/// `[1, 64]` F32 input, `[1, 16]` U32 codes, `[1, 1]` bf16 scales and
+/// biases, and (when `grad`) an `[1, 1]` F32 output gradient.
+type QuantOperands = (Tensor, Tensor, Tensor, Tensor, Option<Tensor>);
+
+fn quant_operands<B: Backend + ?Sized>(b: &B, grad: bool) -> Result<QuantOperands, OjasError> {
+    let budget = b.budget();
+    let up = |shape: &[usize], dtype: DType| b.upload(&Tensor::zeros(shape, dtype, budget)?);
+    let dy = if grad {
+        Some(up(&[1, 1], DType::F32)?)
+    } else {
+        None
+    };
+    Ok((
+        up(&[1, 64], DType::F32)?,
+        up(&[1, 16], DType::U32)?,
+        up(&[1, 1], DType::Bf16)?,
+        up(&[1, 1], DType::Bf16)?,
+        dy,
+    ))
 }
 
 /// Invoke any trait `op` method by name on `b` using minimal operands.
@@ -233,6 +255,26 @@ fn invoke_op<B: Backend + ?Sized>(
         "relu_backward" => b.relu_backward(dev_t, dev_t).map(|_| ()),
         "tanh_forward" => b.tanh_forward(dev_t).map(|_| ()),
         "tanh_backward" => b.tanh_backward(dev_t, dev_t).map(|_| ()),
+        "sub_forward" => b.sub_forward(dev_t, dev_t).map(|_| ()),
+        "sub_backward" => b.sub_backward(dev_t, dev_t, dev_t).map(|_| ()),
+        "div_forward" => b.div_forward(dev_t, dev_t).map(|_| ()),
+        "div_backward" => b.div_backward(dev_t, dev_t, dev_t).map(|_| ()),
+        "pow_forward" => b.pow_forward(dev_t, 2.0).map(|_| ()),
+        "pow_backward" => b.pow_backward(dev_t, dev_t, 2.0).map(|_| ()),
+        "sqrt_forward" => b.sqrt_forward(dev_t).map(|_| ()),
+        "sqrt_backward" => b.sqrt_backward(dev_t, dev_t).map(|_| ()),
+        "exp_forward" => b.exp_forward(dev_t).map(|_| ()),
+        "exp_backward" => b.exp_backward(dev_t, dev_t).map(|_| ()),
+        "log_forward" => b.log_forward(dev_t).map(|_| ()),
+        "log_backward" => b.log_backward(dev_t, dev_t).map(|_| ()),
+        "dropout_forward" => b.dropout_forward(dev_t, 0.5, 7).map(|_| ()),
+        "dropout_backward" => b.dropout_backward(dev_t, 0.5, 7).map(|_| ()),
+        "mse_loss_forward" => b.mse_loss_forward(dev_t, dev_t).map(|_| ()),
+        "mse_loss_backward" => b.mse_loss_backward(dev_t, dev_t).map(|_| ()),
+        "l1_loss_forward" => b.l1_loss_forward(dev_t, dev_t).map(|_| ()),
+        "l1_loss_backward" => b.l1_loss_backward(dev_t, dev_t).map(|_| ()),
+        "huber_loss_forward" => b.huber_loss_forward(dev_t, dev_t, 1.0).map(|_| ()),
+        "huber_loss_backward" => b.huber_loss_backward(dev_t, dev_t, 1.0).map(|_| ()),
         "reduce_sum" => b.reduce_sum(dev_t, 0).map(|_| ()),
         "reduce_sum_backward" => b.reduce_sum_backward(dev_t, &[1], 0).map(|_| ()),
         "reduce_mean" => b.reduce_mean(dev_t, 0).map(|_| ()),
@@ -273,6 +315,16 @@ fn invoke_op<B: Backend + ?Sized>(
                 AdamWConfig::nanolab(1e-3, 0.0),
             )
             .map(|_| ()),
+        "adamw_step_batch" => {
+            let mut entries = [AdamWBatchEntry {
+                param: &mut m,
+                grad: dev_t,
+                moment1: &mut m2,
+                moment2: &mut m3,
+                config: AdamWConfig::nanolab(1e-3, 0.0),
+            }];
+            b.adamw_step_batch(&mut entries, 1, 0.5)
+        }
         "muon_ns5_step" => b
             .muon_ns5_step(&mut m, dev_t, &mut m2, MuonNs5Config::nanolab_default())
             .map(|_| ()),
@@ -307,6 +359,24 @@ fn invoke_op<B: Backend + ?Sized>(
         "dequant_affine_bf16" => b
             .dequant_affine_bf16(dev_t, dev_t, dev_t, AffineSpec::q8())
             .map(|_| ()),
+        // The quantised linears' trait defaults validate their operands
+        // before they reach `dequant_affine_bf16`, so a `[1]` operand would
+        // stop at the validator on every backend. Well-formed q8 operands
+        // (`[1, 64]` input, one row of 16 words, one group) reach the
+        // backend's own refusal or its kernel.
+        "linear_q_forward" => {
+            quant_operands(b, false).and_then(|(x, packed, scales, biases, _)| {
+                b.linear_q_forward(&x, &packed, &scales, &biases, AffineSpec::q8())
+                    .map(|_| ())
+            })
+        }
+        "linear_q_backward_input" => {
+            quant_operands(b, true).and_then(|(x, packed, scales, biases, dy)| {
+                let dy = dy.expect("quant_operands(.., true) makes a gradient");
+                b.linear_q_backward_input(&x, &packed, &scales, &biases, AffineSpec::q8(), &dy)
+                    .map(|_| ())
+            })
+        }
         "argmax_rows" => b.argmax_rows(dev_t).map(|_| ()),
         "topk_rows" => b.topk_rows(dev_t, 1).map(|_| ()),
         "cast_bf16" => b.cast_bf16(dev_t).map(|_| ()),
@@ -418,13 +488,49 @@ fn cpu_capabilities_conform_in_fast_and_exact() {
     );
 }
 
+/// Every trait `op` method [`MetalBackend`] leaves at a refusing trait
+/// default, in trait order.
+const METAL_REFUSED_OPS: &[&str] = &[
+    "group_norm_backward",
+    "sub_forward",
+    "sub_backward",
+    "div_forward",
+    "div_backward",
+    "pow_forward",
+    "pow_backward",
+    "sqrt_forward",
+    "sqrt_backward",
+    "exp_forward",
+    "exp_backward",
+    "log_forward",
+    "log_backward",
+    "dropout_forward",
+    "dropout_backward",
+    "mse_loss_forward",
+    "mse_loss_backward",
+    "l1_loss_forward",
+    "l1_loss_backward",
+    "huber_loss_forward",
+    "huber_loss_backward",
+];
+
 #[test]
 fn metal_capabilities_reflect_partial_exact_contract() {
     let fast = MetalBackend::capabilities_for(Numerics::Fast, Conv2dTensorOps::Off);
     assert_capabilities_valid("MetalBackend(Fast)", Numerics::Fast, fast);
     assert!(fast.exact_ops.is_empty());
-    assert!(!fast.supports("group_norm_backward"));
-    assert_eq!(fast.supported_ops.len(), BACKEND_OP_METHODS.len() - 1);
+    // Metal refuses exactly the trait defaults that refuse: `group_norm_backward`
+    // and the elementwise math and regression loss ops it has no kernel for.
+    let refused: Vec<&str> = BACKEND_OP_METHODS
+        .iter()
+        .copied()
+        .filter(|op| !fast.supports(op))
+        .collect();
+    assert_eq!(refused, METAL_REFUSED_OPS);
+    assert_eq!(
+        fast.supported_ops.len(),
+        BACKEND_OP_METHODS.len() - METAL_REFUSED_OPS.len()
+    );
     assert_eq!(fast.supported_ops, METAL_SUPPORTED_OPS);
 
     let exact_im2col = MetalBackend::capabilities_for(Numerics::Exact, Conv2dTensorOps::Off);

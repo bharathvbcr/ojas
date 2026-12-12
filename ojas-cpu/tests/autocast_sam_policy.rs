@@ -35,7 +35,9 @@ const OUTSIDE_THE_SAM_SET: &[&str] = &[
     "accumulate_grad",
     "adamw_step",
     "adamw_step_scaled",
+    "adamw_step_batch",
     "argmax_rows",
+    "autocast_mode",
     "autocast_region",
     "bf16_operands",
     "budget",
@@ -69,9 +71,12 @@ const OUTSIDE_THE_SAM_SET: &[&str] = &[
     "linear_backward_weight",
     "linear_cross_entropy_mean",
     "linear_forward",
+    "linear_q_backward_input",
+    "linear_q_forward",
     "mul_backward",
     "mul_forward",
     "muon_ns5_step",
+    "native_bf16_compute",
     "numerics",
     "optimizer_scratch_bytes",
     "per_head_sigmoid_gate_backward",
@@ -304,6 +309,32 @@ fn arguments(op: &str) -> Vec<Tensor> {
         "relu_backward" => vec![tensor(&[3, 8], 16, 2.0), tensor(&[3, 8], 41, 1.0)],
         // The forward's output (inside `[-1, 1]`) and the incoming gradient.
         "tanh_backward" => vec![tensor(&[3, 8], 16, 1.0), tensor(&[3, 8], 41, 1.0)],
+        "sub_forward"
+        | "mse_loss_forward"
+        | "mse_loss_backward"
+        | "l1_loss_forward"
+        | "l1_loss_backward"
+        | "huber_loss_forward"
+        | "huber_loss_backward" => {
+            vec![tensor(&[3, 8], 50, 2.0), tensor(&[3, 8], 51, 2.0)]
+        }
+        "sub_backward" => vec![
+            tensor(&[3, 8], 50, 2.0),
+            tensor(&[3, 8], 51, 2.0),
+            tensor(&[3, 8], 52, 1.0),
+        ],
+        "div_forward" => vec![tensor(&[3, 8], 50, 2.0), positive(&[3, 8], 51)],
+        "div_backward" => vec![
+            tensor(&[3, 8], 50, 2.0),
+            positive(&[3, 8], 51),
+            tensor(&[3, 8], 52, 1.0),
+        ],
+        "pow_forward" | "sqrt_forward" | "log_forward" => vec![positive(&[3, 8], 53)],
+        "pow_backward" | "sqrt_backward" | "log_backward" => {
+            vec![positive(&[3, 8], 53), tensor(&[3, 8], 54, 1.0)]
+        }
+        "exp_forward" | "dropout_forward" | "dropout_backward" => vec![tensor(&[3, 8], 55, 1.5)],
+        "exp_backward" => vec![positive(&[3, 8], 56), tensor(&[3, 8], 57, 1.0)],
         // The gradient of a reduction of a `[3, 8]` input over axis 1.
         "reduce_sum_backward" | "reduce_mean_backward" => vec![tensor(&[3], 36, 2.0)],
         "fill" => vec![],
@@ -354,6 +385,30 @@ fn try_call<B: Backend>(op: &str, backend: &B, a: &[Tensor]) -> Result<Vec<Tenso
         "relu_forward" => one(backend.relu_forward(&a[0])),
         "tanh_forward" => one(backend.tanh_forward(&a[0])),
         "tanh_backward" => one(backend.tanh_backward(&a[0], &a[1])),
+        "sub_forward" => one(backend.sub_forward(&a[0], &a[1])),
+        "sub_backward" => backend
+            .sub_backward(&a[0], &a[1], &a[2])
+            .map(|(ga, gb)| vec![ga, gb]),
+        "div_forward" => one(backend.div_forward(&a[0], &a[1])),
+        "div_backward" => backend
+            .div_backward(&a[0], &a[1], &a[2])
+            .map(|(ga, gb)| vec![ga, gb]),
+        "pow_forward" => one(backend.pow_forward(&a[0], 1.7)),
+        "pow_backward" => one(backend.pow_backward(&a[0], &a[1], 1.7)),
+        "sqrt_forward" => one(backend.sqrt_forward(&a[0])),
+        "sqrt_backward" => one(backend.sqrt_backward(&a[0], &a[1])),
+        "exp_forward" => one(backend.exp_forward(&a[0])),
+        "exp_backward" => one(backend.exp_backward(&a[0], &a[1])),
+        "log_forward" => one(backend.log_forward(&a[0])),
+        "log_backward" => one(backend.log_backward(&a[0], &a[1])),
+        "dropout_forward" => one(backend.dropout_forward(&a[0], 0.25, 7)),
+        "dropout_backward" => one(backend.dropout_backward(&a[0], 0.25, 7)),
+        "mse_loss_forward" => one(backend.mse_loss_forward(&a[0], &a[1])),
+        "mse_loss_backward" => one(backend.mse_loss_backward(&a[0], &a[1])),
+        "l1_loss_forward" => one(backend.l1_loss_forward(&a[0], &a[1])),
+        "l1_loss_backward" => one(backend.l1_loss_backward(&a[0], &a[1])),
+        "huber_loss_forward" => one(backend.huber_loss_forward(&a[0], &a[1], 1.0)),
+        "huber_loss_backward" => one(backend.huber_loss_backward(&a[0], &a[1], 1.0)),
         "reduce_sum" => one(backend.reduce_sum(&a[0], 1)),
         "reduce_mean" => one(backend.reduce_mean(&a[0], 1)),
         "reduce_sum_backward" => one(backend.reduce_sum_backward(&a[0], &[3, 8], 1)),

@@ -279,8 +279,12 @@ impl BudgetTrimHandler for MetalTrimHandler {
     }
 }
 
-/// Every trait `op` method supported by [`MetalBackend`] (all ops except
-/// `group_norm_backward`, which uses the refusing trait default).
+/// Every trait `op` method supported by [`MetalBackend`]: all ops except
+/// `group_norm_backward` and the elementwise math and regression loss ops
+/// (`sub`, `div`, `pow`, `sqrt`, `exp`, `log`, `dropout`, `mse_loss`,
+/// `l1_loss`, `huber_loss`, forward and backward), which keep the refusing
+/// trait default. `linear_q_forward` and `linear_q_backward_input` are the
+/// working trait defaults over `dequant_affine_bf16`.
 pub const METAL_SUPPORTED_OPS: &[&str] = &[
     "upload",
     "download",
@@ -383,6 +387,7 @@ pub const METAL_SUPPORTED_OPS: &[&str] = &[
     "cross_entropy_mean_backward",
     "clip_grad_norm",
     "adamw_step",
+    "adamw_step_batch",
     "muon_ns5_step",
     "sync",
     "accumulate_grad",
@@ -393,6 +398,8 @@ pub const METAL_SUPPORTED_OPS: &[&str] = &[
     "cached_attention_forward",
     "kv_cache_write",
     "dequant_affine_bf16",
+    "linear_q_forward",
+    "linear_q_backward_input",
     "argmax_rows",
     "topk_rows",
     "cast_bf16",
@@ -5195,6 +5202,15 @@ impl BackendModule for MetalBackend {
             Reply::Done => Ok(()),
             other => Err(metal_err(format!("{OP}: device returned {other:?}"))),
         }
+    }
+
+    fn adamw_step_batch(
+        &self,
+        entries: &mut [ojas_core::AdamWBatchEntry<'_>],
+        step: u64,
+        grad_scale: f32,
+    ) -> Result<(), OjasError> {
+        ojas_core::adamw_step_batch_via_scale_grad(self, entries, step, grad_scale)
     }
 
     fn muon_ns5_step(

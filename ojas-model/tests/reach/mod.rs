@@ -113,6 +113,9 @@ impl BackendCore for Reach {
     fn bf16_operands(&self) -> bool {
         false
     }
+    fn native_bf16_compute(&self) -> bool {
+        false
+    }
 }
 
 impl BackendFloat for Reach {
@@ -266,6 +269,20 @@ pub fn call<B: Backend + ?Sized>(b: &B, name: &str) -> Option<Result<(), OjasErr
         "relu_backward" => b.relu_backward(&t, &t).map(|_| ()),
         "tanh_forward" => b.tanh_forward(&t).map(|_| ()),
         "tanh_backward" => b.tanh_backward(&t, &t).map(|_| ()),
+        "sub_forward" => b.sub_forward(&t, &t).map(|_| ()),
+        "sub_backward" => b.sub_backward(&t, &t, &t).map(|_| ()),
+        "div_forward" => b.div_forward(&t, &t).map(|_| ()),
+        "div_backward" => b.div_backward(&t, &t, &t).map(|_| ()),
+        "pow_forward" => b.pow_forward(&t, 2.0).map(|_| ()),
+        "pow_backward" => b.pow_backward(&t, &t, 2.0).map(|_| ()),
+        "sqrt_forward" => b.sqrt_forward(&t).map(|_| ()),
+        "sqrt_backward" => b.sqrt_backward(&t, &t).map(|_| ()),
+        "exp_forward" => b.exp_forward(&t).map(|_| ()),
+        "exp_backward" => b.exp_backward(&t, &t).map(|_| ()),
+        "log_forward" => b.log_forward(&t).map(|_| ()),
+        "log_backward" => b.log_backward(&t, &t).map(|_| ()),
+        "dropout_forward" => b.dropout_forward(&t, 0.5, 1).map(|_| ()),
+        "dropout_backward" => b.dropout_backward(&t, 0.5, 1).map(|_| ()),
         "reduce_sum" => b.reduce_sum(&t, 0).map(|_| ()),
         "reduce_sum_backward" => b.reduce_sum_backward(&t, &[1], 0).map(|_| ()),
         "reduce_mean" => b.reduce_mean(&t, 0).map(|_| ()),
@@ -289,6 +306,12 @@ pub fn call<B: Backend + ?Sized>(b: &B, name: &str) -> Option<Result<(), OjasErr
         "l2_normalize_backward" => b.l2_normalize_backward(&t, &t, 1e-12).map(|_| ()),
         "cross_entropy_mean_forward" => b.cross_entropy_mean_forward(&t, &t, None).map(|_| ()),
         "cross_entropy_mean_backward" => b.cross_entropy_mean_backward(&t, &t, None).map(|_| ()),
+        "mse_loss_forward" => b.mse_loss_forward(&t, &t).map(|_| ()),
+        "mse_loss_backward" => b.mse_loss_backward(&t, &t).map(|_| ()),
+        "l1_loss_forward" => b.l1_loss_forward(&t, &t).map(|_| ()),
+        "l1_loss_backward" => b.l1_loss_backward(&t, &t).map(|_| ()),
+        "huber_loss_forward" => b.huber_loss_forward(&t, &t, 1.0).map(|_| ()),
+        "huber_loss_backward" => b.huber_loss_backward(&t, &t, 1.0).map(|_| ()),
         "clip_grad_norm" => b.clip_grad_norm(&mut gs[..], 1.0).map(|_| ()),
         "adamw_step" => b
             .adamw_step(
@@ -300,6 +323,7 @@ pub fn call<B: Backend + ?Sized>(b: &B, name: &str) -> Option<Result<(), OjasErr
                 AdamWConfig::nanolab(1e-3, 0.0),
             )
             .map(|_| ()),
+        "adamw_step_batch" => b.adamw_step_batch(&mut [], 1, 1.0).map(|_| ()),
         "muon_ns5_step" => b
             .muon_ns5_step(&mut m, &t, &mut m2, MuonNs5Config::nanolab_default())
             .map(|_| ()),
@@ -331,6 +355,12 @@ pub fn call<B: Backend + ?Sized>(b: &B, name: &str) -> Option<Result<(), OjasErr
         "kv_cache_write" => b.kv_cache_write(&mut m, &t, 1).map(|_| ()),
         "dequant_affine_bf16" => b
             .dequant_affine_bf16(&t, &t, &t, AffineSpec::q8())
+            .map(|_| ()),
+        "linear_q_forward" => b
+            .linear_q_forward(&t, &t, &t, &t, AffineSpec::q8())
+            .map(|_| ()),
+        "linear_q_backward_input" => b
+            .linear_q_backward_input(&t, &t, &t, &t, AffineSpec::q8(), &t)
             .map(|_| ()),
         "argmax_rows" => b.argmax_rows(&t).map(|_| ()),
         "topk_rows" => b.topk_rows(&t, 1).map(|_| ()),

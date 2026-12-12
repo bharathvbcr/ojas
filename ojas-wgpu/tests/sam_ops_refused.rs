@@ -1,5 +1,7 @@
 //! Every op in `SAM_AUTOCAST_POLICY` (52 ops) is implemented on `WgpuBackend`
-//! and matches `CpuBackend` (`Numerics::Exact`) within `TOL`.
+//! and matches `CpuBackend` (`Numerics::Exact`) within `TOL`, except the
+//! elementwise math and regression-loss ops in
+//! `REFUSED_ON_WGPU_UNTIL_IMPLEMENTED`, which must still refuse.
 //!
 //! `rms_qkv_norm_forward` and `dequant_affine_bf16` remain outside the SAM set
 //! and stay pinned as the trait's refusing default on `WgpuBackend`.
@@ -11,6 +13,32 @@ use ojas_core::{
     AttentionOpts, BackendFloat, BackendModule, Conv2dParams, ConvTranspose2dParams, DType,
     OjasError, Tensor, SAM_AUTOCAST_POLICY,
 };
+
+/// `SAM_AUTOCAST_POLICY` entries `WgpuBackend` does not implement yet: the
+/// trait default refuses them. The parity test pins the refusal of each, and
+/// a wgpu implementation moves the name from here into the parity checks.
+const REFUSED_ON_WGPU_UNTIL_IMPLEMENTED: &[&str] = &[
+    "sub_forward",
+    "sub_backward",
+    "div_forward",
+    "div_backward",
+    "pow_forward",
+    "pow_backward",
+    "sqrt_forward",
+    "sqrt_backward",
+    "exp_forward",
+    "exp_backward",
+    "log_forward",
+    "log_backward",
+    "dropout_forward",
+    "dropout_backward",
+    "mse_loss_forward",
+    "mse_loss_backward",
+    "l1_loss_forward",
+    "l1_loss_backward",
+    "huber_loss_forward",
+    "huber_loss_backward",
+];
 
 fn dev(seed: u64, shape: &[usize]) -> Tensor {
     up(&host(seed, shape))
@@ -512,7 +540,54 @@ fn every_sam_op_matches_cpu_on_wgpu() {
         record("fill");
     }
 
-    let mut want: Vec<&str> = SAM_AUTOCAST_POLICY.iter().map(|(name, _)| *name).collect();
+    // The policy entries wgpu does not implement yet refuse under their own
+    // name (no silent fallback); each must still refuse, so the list cannot
+    // outlive an implementation.
+    {
+        let hp = host(36, &[2, 8]);
+        let p = up(&hp);
+        let unit = |op: &'static str, got: Result<(), OjasError>| {
+            refusal(op, got);
+        };
+        unit("sub_forward", g.sub_forward(&x, &p).map(drop));
+        unit("sub_backward", g.sub_backward(&x, &p, &x).map(drop));
+        unit("div_forward", g.div_forward(&x, &p).map(drop));
+        unit("div_backward", g.div_backward(&x, &p, &x).map(drop));
+        unit("pow_forward", g.pow_forward(&x, 2.0).map(drop));
+        unit("pow_backward", g.pow_backward(&x, &p, 2.0).map(drop));
+        unit("sqrt_forward", g.sqrt_forward(&x).map(drop));
+        unit("sqrt_backward", g.sqrt_backward(&x, &p).map(drop));
+        unit("exp_forward", g.exp_forward(&x).map(drop));
+        unit("exp_backward", g.exp_backward(&x, &p).map(drop));
+        unit("log_forward", g.log_forward(&x).map(drop));
+        unit("log_backward", g.log_backward(&x, &p).map(drop));
+        unit("dropout_forward", g.dropout_forward(&x, 0.5, 7).map(drop));
+        unit("dropout_backward", g.dropout_backward(&x, 0.5, 7).map(drop));
+        unit("mse_loss_forward", g.mse_loss_forward(&x, &p).map(drop));
+        unit("mse_loss_backward", g.mse_loss_backward(&x, &p).map(drop));
+        unit("l1_loss_forward", g.l1_loss_forward(&x, &p).map(drop));
+        unit("l1_loss_backward", g.l1_loss_backward(&x, &p).map(drop));
+        unit(
+            "huber_loss_forward",
+            g.huber_loss_forward(&x, &p, 1.0).map(drop),
+        );
+        unit(
+            "huber_loss_backward",
+            g.huber_loss_backward(&x, &p, 1.0).map(drop),
+        );
+    }
+
+    let mut want: Vec<&str> = SAM_AUTOCAST_POLICY
+        .iter()
+        .map(|(name, _)| *name)
+        .filter(|name| !REFUSED_ON_WGPU_UNTIL_IMPLEMENTED.contains(name))
+        .collect();
+    for name in REFUSED_ON_WGPU_UNTIL_IMPLEMENTED {
+        assert!(
+            SAM_AUTOCAST_POLICY.iter().any(|(op, _)| op == name),
+            "{name} is listed as refused on wgpu but is not in SAM_AUTOCAST_POLICY"
+        );
+    }
     seen.sort_unstable();
     want.sort_unstable();
     assert_eq!(

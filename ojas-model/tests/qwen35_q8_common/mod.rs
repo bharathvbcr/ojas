@@ -398,8 +398,11 @@ pub fn counted_step<B: Backend>(
         base
     };
     let mut tape = Tape::new(&probe);
+    let count_dequant = |p: &Probe<B>| {
+        p.count(DEQUANT) + p.count("linear_q_forward") + p.count("linear_q_backward_input")
+    };
     let params = bind_frozen_base(&mut tape, used).unwrap();
-    let after_bind = probe.count(DEQUANT);
+    let after_bind = count_dequant(&probe);
     let bound = sites
         .try_map(&mut |site| site.try_map(&mut |t| tape.leaf(t.clone())))
         .unwrap();
@@ -419,12 +422,12 @@ pub fn counted_step<B: Backend>(
         activations,
     )
     .unwrap();
-    let after_forward = probe.count(DEQUANT);
+    let after_forward = count_dequant(&probe);
     tape.backward(loss).unwrap();
     Counted {
         after_bind,
         after_forward,
-        after_backward: probe.count(DEQUANT),
+        after_backward: count_dequant(&probe),
     }
 }
 

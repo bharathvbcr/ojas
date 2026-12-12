@@ -915,6 +915,7 @@ pub fn broadcast_scalar<B: BackendModule + ?Sized>(
         });
     }
     let rows = n / cols;
+    let _guard = backend.autocast_region(AutocastMode::Off)?;
     let ones = |len: usize| {
         let host = Tensor::from_f32(&vec![1.0; len], &[len, 1], backend.budget())?;
         place_host(backend, host)
@@ -1236,6 +1237,21 @@ pub trait BackendCore {
         false
     }
 
+    /// Whether this backend computes matmul-class ops natively on 2-byte
+    /// `DType::Bf16` storage (for example cuBLAS bf16 tensor-core GEMM) without
+    /// widening operands into an extra 4-byte `F32` scratch buffer.
+    ///
+    /// When `true`, [`crate::Autocast`] allocates 2-byte `DType::Bf16` copies
+    /// via [`Self::to_bf16`] for ops that accept `Bf16` operands instead of
+    /// 4-byte rounded `F32` copies via [`Self::cast_bf16`]. A backend that
+    /// returns `true` must also accept `Bf16` operands ([`Self::bf16_operands`]).
+    ///
+    /// The default is `false`, so CPU and wgpu keep the 4-byte `cast_bf16`
+    /// rounding path and avoid double 2-byte plus 4-byte widening scratch.
+    fn native_bf16_compute(&self) -> bool {
+        false
+    }
+
     /// A new `Bf16` tensor holding `tensor`'s `F32` values rounded to nearest
     /// even ([`f32_to_bf16`]), on the same backend.
     ///
@@ -1311,6 +1327,15 @@ pub trait BackendCore {
                 ),
             }),
         }
+    }
+
+    /// The active autocast mode on the current thread.
+    ///
+    /// Returns [`AutocastMode::Off`] on backends without an autocast region
+    /// stack. [`crate::Autocast`] returns the innermost active region mode on
+    /// this thread, or [`OjasError::Poisoned`] if the wrapper is poisoned.
+    fn autocast_mode(&self) -> Result<AutocastMode, OjasError> {
+        Ok(AutocastMode::Off)
     }
 }
 /// Activations, elementwise ops, reductions, and gradient utilities.
@@ -1463,6 +1488,139 @@ pub trait BackendFloat: BackendModule {
     fn tanh_backward(&self, output: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
         let _ = (output, grad_output);
         Err(unsupported_op(self.id(), "tanh_backward"))
+    }
+
+    /// Elementwise `a - b` of same-shaped `F32` tensors, no broadcast.
+    /// [`crate::sub_forward_dims`] validates. The default refuses with
+    /// [`OjasError::Unsupported`].
+    fn sub_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
+        let _ = (a, b);
+        Err(unsupported_op(self.id(), "sub_forward"))
+    }
+
+    /// Gradients of [`Self::sub_forward`]: `(grad_output, -grad_output)`.
+    /// [`crate::sub_backward_dims`] validates. The default refuses with
+    /// [`OjasError::Unsupported`].
+    fn sub_backward(
+        &self,
+        a: &Tensor,
+        b: &Tensor,
+        grad_output: &Tensor,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        let _ = (a, b, grad_output);
+        Err(unsupported_op(self.id(), "sub_backward"))
+    }
+
+    /// Elementwise `a / b` of same-shaped `F32` tensors, no broadcast. Division
+    /// by zero or overflow returns [`OjasError::NonFinite`].
+    /// [`crate::div_forward_dims`] validates. The default refuses with
+    /// [`OjasError::Unsupported`].
+    fn div_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
+        let _ = (a, b);
+        Err(unsupported_op(self.id(), "div_forward"))
+    }
+
+    /// Gradients of [`Self::div_forward`]: `(grad_output / b, -grad_output * a / b^2)`.
+    /// [`crate::div_backward_dims`] validates. The default refuses with
+    /// [`OjasError::Unsupported`].
+    fn div_backward(
+        &self,
+        a: &Tensor,
+        b: &Tensor,
+        grad_output: &Tensor,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        let _ = (a, b, grad_output);
+        Err(unsupported_op(self.id(), "div_backward"))
+    }
+
+    /// Elementwise `input^exponent` for a finite `f32` `exponent`.
+    /// [`crate::pow_forward_dims`] validates. The default refuses with
+    /// [`OjasError::Unsupported`].
+    fn pow_forward(&self, input: &Tensor, exponent: f32) -> Result<Tensor, OjasError> {
+        let _ = (input, exponent);
+        Err(unsupported_op(self.id(), "pow_forward"))
+    }
+
+    /// Gradient of [`Self::pow_forward`]: `grad_output * exponent * input^(exponent - 1)`.
+    /// [`crate::pow_backward_dims`] validates. The default refuses with
+    /// [`OjasError::Unsupported`].
+    fn pow_backward(
+        &self,
+        input: &Tensor,
+        grad_output: &Tensor,
+        exponent: f32,
+    ) -> Result<Tensor, OjasError> {
+        let _ = (input, grad_output, exponent);
+        Err(unsupported_op(self.id(), "pow_backward"))
+    }
+
+    /// Elementwise `sqrt(input)`. Negative elements return [`OjasError::NonFinite`].
+    /// [`crate::sqrt_forward_dims`] validates. The default refuses with
+    /// [`OjasError::Unsupported`].
+    fn sqrt_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        let _ = input;
+        Err(unsupported_op(self.id(), "sqrt_forward"))
+    }
+
+    /// Gradient of [`Self::sqrt_forward`] from its forward `output = sqrt(x)`:
+    /// `grad_output / (2 * output)`. [`crate::sqrt_backward_dims`] validates.
+    /// The default refuses with [`OjasError::Unsupported`].
+    fn sqrt_backward(&self, output: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
+        let _ = (output, grad_output);
+        Err(unsupported_op(self.id(), "sqrt_backward"))
+    }
+
+    /// Elementwise `exp(input)`. Overflow returns [`OjasError::NonFinite`].
+    /// [`crate::exp_forward_dims`] validates. The default refuses with
+    /// [`OjasError::Unsupported`].
+    fn exp_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        let _ = input;
+        Err(unsupported_op(self.id(), "exp_forward"))
+    }
+
+    /// Gradient of [`Self::exp_forward`] from its forward `output = exp(x)`:
+    /// `grad_output * output`. [`crate::exp_backward_dims`] validates. The
+    /// default refuses with [`OjasError::Unsupported`].
+    fn exp_backward(&self, output: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
+        let _ = (output, grad_output);
+        Err(unsupported_op(self.id(), "exp_backward"))
+    }
+
+    /// Elementwise natural logarithm `ln(input)`. Non-positive elements return
+    /// [`OjasError::NonFinite`]. [`crate::log_forward_dims`] validates. The
+    /// default refuses with [`OjasError::Unsupported`].
+    fn log_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        let _ = input;
+        Err(unsupported_op(self.id(), "log_forward"))
+    }
+
+    /// Gradient of [`Self::log_forward`]: `grad_output / input`.
+    /// [`crate::log_backward_dims`] validates. The default refuses with
+    /// [`OjasError::Unsupported`].
+    fn log_backward(&self, input: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
+        let _ = (input, grad_output);
+        Err(unsupported_op(self.id(), "log_backward"))
+    }
+
+    /// Deterministic seeded inverted dropout with drop probability `p` in `[0, 1)`.
+    /// [`crate::dropout_forward_dims`] validates. The default refuses with
+    /// [`OjasError::Unsupported`].
+    fn dropout_forward(&self, input: &Tensor, p: f32, seed: u64) -> Result<Tensor, OjasError> {
+        let _ = (input, p, seed);
+        Err(unsupported_op(self.id(), "dropout_forward"))
+    }
+
+    /// Gradient of [`Self::dropout_forward`] using the same `(p, seed)` mask.
+    /// [`crate::dropout_backward_dims`] validates. The default refuses with
+    /// [`OjasError::Unsupported`].
+    fn dropout_backward(
+        &self,
+        grad_output: &Tensor,
+        p: f32,
+        seed: u64,
+    ) -> Result<Tensor, OjasError> {
+        let _ = (grad_output, p, seed);
+        Err(unsupported_op(self.id(), "dropout_backward"))
     }
 
     /// The sum of `input` over `axis`, removing that axis, torch's
@@ -2943,6 +3101,64 @@ pub trait BackendModule: BackendCore {
         ignore_index: Option<u32>,
     ) -> Result<Tensor, OjasError>;
 
+    /// Scalar mean squared error `(1/N) * sum((pred - target)^2)`.
+    /// [`crate::mse_loss_forward_dims`] validates. The default refuses with
+    /// [`OjasError::Unsupported`].
+    fn mse_loss_forward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
+        let _ = (pred, target);
+        Err(unsupported_op(self.id(), "mse_loss_forward"))
+    }
+
+    /// Gradient of [`Self::mse_loss_forward`] w.r.t. `pred`: `2 * (pred - target) / N`.
+    /// [`crate::mse_loss_backward_dims`] validates. The default refuses with
+    /// [`OjasError::Unsupported`].
+    fn mse_loss_backward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
+        let _ = (pred, target);
+        Err(unsupported_op(self.id(), "mse_loss_backward"))
+    }
+
+    /// Scalar mean absolute error `(1/N) * sum(|pred - target|)`.
+    /// [`crate::l1_loss_forward_dims`] validates. The default refuses with
+    /// [`OjasError::Unsupported`].
+    fn l1_loss_forward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
+        let _ = (pred, target);
+        Err(unsupported_op(self.id(), "l1_loss_forward"))
+    }
+
+    /// Gradient of [`Self::l1_loss_forward`] w.r.t. `pred`: `sign(pred - target) / N`.
+    /// [`crate::l1_loss_backward_dims`] validates. The default refuses with
+    /// [`OjasError::Unsupported`].
+    fn l1_loss_backward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
+        let _ = (pred, target);
+        Err(unsupported_op(self.id(), "l1_loss_backward"))
+    }
+
+    /// Scalar mean Huber loss with threshold `delta > 0`.
+    /// [`crate::huber_loss_forward_dims`] validates. The default refuses with
+    /// [`OjasError::Unsupported`].
+    fn huber_loss_forward(
+        &self,
+        pred: &Tensor,
+        target: &Tensor,
+        delta: f32,
+    ) -> Result<Tensor, OjasError> {
+        let _ = (pred, target, delta);
+        Err(unsupported_op(self.id(), "huber_loss_forward"))
+    }
+
+    /// Gradient of [`Self::huber_loss_forward`] w.r.t. `pred`.
+    /// [`crate::huber_loss_backward_dims`] validates. The default refuses with
+    /// [`OjasError::Unsupported`].
+    fn huber_loss_backward(
+        &self,
+        pred: &Tensor,
+        target: &Tensor,
+        delta: f32,
+    ) -> Result<Tensor, OjasError> {
+        let _ = (pred, target, delta);
+        Err(unsupported_op(self.id(), "huber_loss_backward"))
+    }
+
     /// One parameter. `step` is the count before this update; the body calls
     /// [`next_step`]. Gradient is already clipped. This method does not clip again.
     fn adamw_step(
@@ -2954,6 +3170,47 @@ pub trait BackendModule: BackendCore {
         step: u64,
         config: AdamWConfig,
     ) -> Result<(), OjasError>;
+
+    /// Batched multi-tensor AdamW step across `entries`, applying `grad_scale`
+    /// to each gradient as it is read (without mutating `entry.grad`).
+    ///
+    /// `step` is the count before this update; each entry carries its own
+    /// [`AdamWConfig`] (per-entry learning rate and weight decay). Validate at
+    /// the boundary with [`crate::adamw_step_batch_dims`].
+    ///
+    /// The default implementation validates the batch and steps each entry in
+    /// order via [`Self::adamw_step`], scaling gradients on-device when
+    /// `grad_scale != 1.0`. Backends with a fused multi-tensor kernel override
+    /// this to launch all updates in one pass.
+    fn adamw_step_batch(
+        &self,
+        entries: &mut [AdamWBatchEntry<'_>],
+        step: u64,
+        grad_scale: f32,
+    ) -> Result<(), OjasError> {
+        let lens = crate::adamw_step_batch_dims(entries, grad_scale)?;
+        if entries.is_empty() {
+            return Ok(());
+        }
+        if grad_scale == 1.0 {
+            for e in entries.iter_mut() {
+                self.adamw_step(e.param, e.grad, e.moment1, e.moment2, step, e.config)?;
+            }
+            return Ok(());
+        }
+        let weight = place_host(
+            self,
+            Tensor::from_f32(&[grad_scale], &[1, 1], self.budget())?,
+        )?;
+        for (e, n) in entries.iter_mut().zip(lens) {
+            let flat = e.grad.reshape(&[n, 1])?;
+            let scaled = self
+                .linear_forward(&flat, &weight)?
+                .reshape(e.grad.shape())?;
+            self.adamw_step(e.param, &scaled, e.moment1, e.moment2, step, e.config)?;
+        }
+        Ok(())
+    }
 
     /// One matrix. Newton-Schulz runs at `config.ns5` ([`Ns5Precision`]). A
     /// backend without a [`Ns5Precision::Bf16`] path refuses it with
@@ -3070,6 +3327,46 @@ pub trait BackendModule: BackendCore {
     ) -> Result<Tensor, OjasError> {
         let _ = (packed, scales, biases, spec);
         Err(unsupported_op(self.id(), "dequant_affine_bf16"))
+    }
+
+    /// Fused quantised linear forward: `y = input @ dequant(packed, scales, biases)^T`.
+    ///
+    /// Validated at the boundary by [`linear_q_forward_dims`](crate::linear_q_forward_dims).
+    /// The default composes [`Self::dequant_affine_bf16`] and [`Self::linear_forward`]; a GPU
+    /// backend may override it to dequantise tiles on the fly without materialising a full
+    /// `[out, in]` weight buffer.
+    fn linear_q_forward(
+        &self,
+        input: &Tensor,
+        packed: &Tensor,
+        scales: &Tensor,
+        biases: &Tensor,
+        spec: crate::AffineSpec,
+    ) -> Result<Tensor, OjasError> {
+        crate::linear_q_forward_dims(input, packed, scales, biases, spec)?;
+        let w = self.dequant_affine_bf16(packed, scales, biases, spec)?;
+        self.linear_forward(input, &w)
+    }
+
+    /// Fused quantised linear backward-input: `dx = grad_output @ dequant(packed, scales, biases)`.
+    ///
+    /// Validated at the boundary by
+    /// [`linear_q_backward_input_dims`](crate::linear_q_backward_input_dims). The default composes
+    /// [`Self::dequant_affine_bf16`] and [`Self::linear_backward_input`]; a GPU backend may
+    /// override it to dequantise tiles on the fly without materialising a full `[out, in]` weight
+    /// buffer. No weight gradient is computed because quantised codes are integers.
+    fn linear_q_backward_input(
+        &self,
+        input: &Tensor,
+        packed: &Tensor,
+        scales: &Tensor,
+        biases: &Tensor,
+        spec: crate::AffineSpec,
+        grad_output: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        crate::linear_q_backward_input_dims(input, packed, scales, biases, spec, grad_output)?;
+        let w = self.dequant_affine_bf16(packed, scales, biases, spec)?;
+        self.linear_backward_input(input, &w, grad_output)
     }
 }
 
@@ -3216,6 +3513,20 @@ macro_rules! with_backend_methods {
             op fn relu_backward(&self, input: &$crate::Tensor, grad_output: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn tanh_forward(&self, input: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn tanh_backward(&self, output: &$crate::Tensor, grad_output: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn sub_forward(&self, a: &$crate::Tensor, b: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn sub_backward(&self, a: &$crate::Tensor, b: &$crate::Tensor, grad_output: &$crate::Tensor) -> Result<($crate::Tensor, $crate::Tensor), $crate::OjasError>;
+            op fn div_forward(&self, a: &$crate::Tensor, b: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn div_backward(&self, a: &$crate::Tensor, b: &$crate::Tensor, grad_output: &$crate::Tensor) -> Result<($crate::Tensor, $crate::Tensor), $crate::OjasError>;
+            op fn pow_forward(&self, input: &$crate::Tensor, exponent: f32) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn pow_backward(&self, input: &$crate::Tensor, grad_output: &$crate::Tensor, exponent: f32) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn sqrt_forward(&self, input: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn sqrt_backward(&self, output: &$crate::Tensor, grad_output: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn exp_forward(&self, input: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn exp_backward(&self, output: &$crate::Tensor, grad_output: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn log_forward(&self, input: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn log_backward(&self, input: &$crate::Tensor, grad_output: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn dropout_forward(&self, input: &$crate::Tensor, p: f32, seed: u64) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn dropout_backward(&self, grad_output: &$crate::Tensor, p: f32, seed: u64) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn reduce_sum(&self, input: &$crate::Tensor, axis: usize) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn reduce_sum_backward(&self, grad_output: &$crate::Tensor, in_shape: &[usize], axis: usize) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn reduce_mean(&self, input: &$crate::Tensor, axis: usize) -> Result<$crate::Tensor, $crate::OjasError>;
@@ -3239,8 +3550,15 @@ macro_rules! with_backend_methods {
             op fn l2_normalize_backward(&self, x: &$crate::Tensor, grad_output: &$crate::Tensor, eps: f32) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn cross_entropy_mean_forward(&self, logits: &$crate::Tensor, targets: &$crate::Tensor, ignore_index: Option<u32>) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn cross_entropy_mean_backward(&self, logits: &$crate::Tensor, targets: &$crate::Tensor, ignore_index: Option<u32>) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn mse_loss_forward(&self, pred: &$crate::Tensor, target: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn mse_loss_backward(&self, pred: &$crate::Tensor, target: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn l1_loss_forward(&self, pred: &$crate::Tensor, target: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn l1_loss_backward(&self, pred: &$crate::Tensor, target: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn huber_loss_forward(&self, pred: &$crate::Tensor, target: &$crate::Tensor, delta: f32) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn huber_loss_backward(&self, pred: &$crate::Tensor, target: &$crate::Tensor, delta: f32) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn clip_grad_norm(&self, grads: &mut [$crate::Tensor], max_norm: f32) -> Result<f32, $crate::OjasError>;
             op fn adamw_step(&self, param: &mut $crate::Tensor, grad: &$crate::Tensor, moment1: &mut $crate::Tensor, moment2: &mut $crate::Tensor, step: u64, config: $crate::AdamWConfig) -> Result<(), $crate::OjasError>;
+            op fn adamw_step_batch(&self, entries: &mut [$crate::AdamWBatchEntry<'_>], step: u64, grad_scale: f32) -> Result<(), $crate::OjasError>;
             op fn muon_ns5_step(&self, param: &mut $crate::Tensor, grad: &$crate::Tensor, momentum: &mut $crate::Tensor, config: $crate::MuonNs5Config) -> Result<(), $crate::OjasError>;
             pure fn optimizer_scratch_bytes(&self, kind: $crate::OptimizerKind, rows: usize, cols: usize) -> Result<Option<u64>, $crate::OjasError>;
             op fn sync(&self) -> Result<(), $crate::OjasError>;
@@ -3252,13 +3570,17 @@ macro_rules! with_backend_methods {
             op fn cached_attention_forward(&self, q: &$crate::Tensor, k_cache: &$crate::Tensor, v_cache: &$crate::Tensor, kv_len: usize, window: Option<usize>) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn kv_cache_write(&self, cache: &mut $crate::Tensor, src: &$crate::Tensor, at: usize) -> Result<(), $crate::OjasError>;
             op fn dequant_affine_bf16(&self, packed: &$crate::Tensor, scales: &$crate::Tensor, biases: &$crate::Tensor, spec: $crate::AffineSpec) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn linear_q_forward(&self, input: &$crate::Tensor, packed: &$crate::Tensor, scales: &$crate::Tensor, biases: &$crate::Tensor, spec: $crate::AffineSpec) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn linear_q_backward_input(&self, input: &$crate::Tensor, packed: &$crate::Tensor, scales: &$crate::Tensor, biases: &$crate::Tensor, spec: $crate::AffineSpec, grad_output: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn argmax_rows(&self, x: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn topk_rows(&self, x: &$crate::Tensor, k: usize) -> Result<($crate::Tensor, $crate::Tensor), $crate::OjasError>;
             op fn cast_bf16(&self, tensor: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             pure fn bf16_operands(&self) -> bool;
+            pure fn native_bf16_compute(&self) -> bool;
             op fn to_bf16(&self, tensor: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn to_f32(&self, tensor: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn autocast_region(&self, mode: $crate::AutocastMode) -> Result<$crate::AutocastGuard, $crate::OjasError>;
+            pure fn autocast_mode(&self) -> Result<$crate::AutocastMode, $crate::OjasError>;
         }
     };
 }
@@ -3354,7 +3676,9 @@ macro_rules! emit_in_group {
     (core, upload_from, $($then:tt)*) => { $($then)* };
     (core, sync, $($then:tt)*) => { $($then)* };
     (core, bf16_operands, $($then:tt)*) => { $($then)* };
+    (core, native_bf16_compute, $($then:tt)*) => { $($then)* };
     (core, autocast_region, $($then:tt)*) => { $($then)* };
+    (core, autocast_mode, $($then:tt)*) => { $($then)* };
     (core, to_bf16, $($then:tt)*) => { $($then)* };
     (core, to_f32, $($then:tt)*) => { $($then)* };
     (core, cast_bf16, $($then:tt)*) => { $($then)* };
@@ -3376,6 +3700,20 @@ macro_rules! emit_in_group {
     (float, relu_backward, $($then:tt)*) => { $($then)* };
     (float, tanh_forward, $($then:tt)*) => { $($then)* };
     (float, tanh_backward, $($then:tt)*) => { $($then)* };
+    (float, sub_forward, $($then:tt)*) => { $($then)* };
+    (float, sub_backward, $($then:tt)*) => { $($then)* };
+    (float, div_forward, $($then:tt)*) => { $($then)* };
+    (float, div_backward, $($then:tt)*) => { $($then)* };
+    (float, pow_forward, $($then:tt)*) => { $($then)* };
+    (float, pow_backward, $($then:tt)*) => { $($then)* };
+    (float, sqrt_forward, $($then:tt)*) => { $($then)* };
+    (float, sqrt_backward, $($then:tt)*) => { $($then)* };
+    (float, exp_forward, $($then:tt)*) => { $($then)* };
+    (float, exp_backward, $($then:tt)*) => { $($then)* };
+    (float, log_forward, $($then:tt)*) => { $($then)* };
+    (float, log_backward, $($then:tt)*) => { $($then)* };
+    (float, dropout_forward, $($then:tt)*) => { $($then)* };
+    (float, dropout_backward, $($then:tt)*) => { $($then)* };
     (float, reduce_sum, $($then:tt)*) => { $($then)* };
     (float, reduce_sum_backward, $($then:tt)*) => { $($then)* };
     (float, reduce_mean, $($then:tt)*) => { $($then)* };
@@ -3461,12 +3799,21 @@ macro_rules! emit_in_group {
     (module, linear_bias_backward, $($then:tt)*) => { $($then)* };
     (module, cross_entropy_mean_forward, $($then:tt)*) => { $($then)* };
     (module, cross_entropy_mean_backward, $($then:tt)*) => { $($then)* };
+    (module, mse_loss_forward, $($then:tt)*) => { $($then)* };
+    (module, mse_loss_backward, $($then:tt)*) => { $($then)* };
+    (module, l1_loss_forward, $($then:tt)*) => { $($then)* };
+    (module, l1_loss_backward, $($then:tt)*) => { $($then)* };
+    (module, huber_loss_forward, $($then:tt)*) => { $($then)* };
+    (module, huber_loss_backward, $($then:tt)*) => { $($then)* };
     (module, adamw_step, $($then:tt)*) => { $($then)* };
+    (module, adamw_step_batch, $($then:tt)*) => { $($then)* };
     (module, muon_ns5_step, $($then:tt)*) => { $($then)* };
     (module, linear_cross_entropy_mean, $($then:tt)*) => { $($then)* };
     (module, cached_attention_forward, $($then:tt)*) => { $($then)* };
     (module, kv_cache_write, $($then:tt)*) => { $($then)* };
     (module, dequant_affine_bf16, $($then:tt)*) => { $($then)* };
+    (module, linear_q_forward, $($then:tt)*) => { $($then)* };
+    (module, linear_q_backward_input, $($then:tt)*) => { $($then)* };
     // A method of another group emits nothing. One arm per known group, so
     // a misspelled target group falls through to the `compile_error!` below
     // instead of silently emitting nothing for every method.
@@ -3624,6 +3971,46 @@ impl<B: Backend + ?Sized> BackendModule for std::sync::Arc<B> {
         forward_backend_methods,
         { self, (**self), none, forward_backend_keep, module}
     );
+}
+
+/// One entry in a batched [`BackendModule::adamw_step_batch`] call: its
+/// parameter, gradient, moments, and per-entry hyperparameters.
+pub struct AdamWBatchEntry<'a> {
+    pub param: &'a mut Tensor,
+    pub grad: &'a Tensor,
+    pub moment1: &'a mut Tensor,
+    pub moment2: &'a mut Tensor,
+    pub config: AdamWConfig,
+}
+
+/// Per-entry [`BackendModule::adamw_step_batch`] helper for backends that
+/// implement [`BackendFloat::scale_grad`] and [`BackendModule::adamw_step`].
+///
+/// Validates the batch with [`crate::adamw_step_batch_dims`] first, then steps
+/// each entry in order, cloning and scaling each gradient handle with
+/// `scale_grad` when `grad_scale != 1.0` so `entry.grad` is never mutated.
+pub fn adamw_step_batch_via_scale_grad<B: Backend + ?Sized>(
+    backend: &B,
+    entries: &mut [AdamWBatchEntry<'_>],
+    step: u64,
+    grad_scale: f32,
+) -> Result<(), OjasError> {
+    crate::adamw_step_batch_dims(entries, grad_scale)?;
+    for e in entries.iter_mut() {
+        check_adamw(e.config, step)?;
+    }
+    if grad_scale == 1.0 {
+        for e in entries.iter_mut() {
+            backend.adamw_step(e.param, e.grad, e.moment1, e.moment2, step, e.config)?;
+        }
+    } else {
+        for e in entries.iter_mut() {
+            let mut scaled = e.grad.clone();
+            backend.scale_grad(&mut scaled, grad_scale)?;
+            backend.adamw_step(e.param, &scaled, e.moment1, e.moment2, step, e.config)?;
+        }
+    }
+    Ok(())
 }
 
 /// Tiling of [`crate::BackendModule::linear_cross_entropy_mean`]: at most `rows` rows and
@@ -4325,6 +4712,9 @@ pub(crate) mod tests {
         fn bf16_operands(&self) -> bool {
             true
         }
+        fn native_bf16_compute(&self) -> bool {
+            true
+        }
         fn optimizer_scratch_bytes(
             &self,
             _: OptimizerKind,
@@ -4332,6 +4722,9 @@ pub(crate) mod tests {
             _: usize,
         ) -> Result<Option<u64>, OjasError> {
             Err(mark("optimizer_scratch_bytes"))
+        }
+        fn autocast_mode(&self) -> Result<AutocastMode, OjasError> {
+            Err(mark("autocast_mode"))
         }
         with_backend_methods!(marker_methods, { core });
     }
@@ -4488,6 +4881,20 @@ pub(crate) mod tests {
             op(backend.relu_backward(&t, &t)),
             op(backend.tanh_forward(&t)),
             op(backend.tanh_backward(&t, &t)),
+            op(backend.sub_forward(&t, &t)),
+            op(backend.sub_backward(&t, &t, &t).map(drop)),
+            op(backend.div_forward(&t, &t)),
+            op(backend.div_backward(&t, &t, &t).map(drop)),
+            op(backend.pow_forward(&t, 2.0)),
+            op(backend.pow_backward(&t, &t, 2.0)),
+            op(backend.sqrt_forward(&t)),
+            op(backend.sqrt_backward(&t, &t)),
+            op(backend.exp_forward(&t)),
+            op(backend.exp_backward(&t, &t)),
+            op(backend.log_forward(&t)),
+            op(backend.log_backward(&t, &t)),
+            op(backend.dropout_forward(&t, 0.5, 1)),
+            op(backend.dropout_backward(&t, 0.5, 1)),
             op(backend.reduce_sum(&t, 0)),
             op(backend.reduce_sum_backward(&t, &[1], 0)),
             op(backend.reduce_mean(&t, 0)),
@@ -4511,8 +4918,15 @@ pub(crate) mod tests {
             op(backend.l2_normalize_backward(&t, &t, 1e-12)),
             op(backend.cross_entropy_mean_forward(&t, &t, None)),
             op(backend.cross_entropy_mean_backward(&t, &t, None)),
+            op(backend.mse_loss_forward(&t, &t)),
+            op(backend.mse_loss_backward(&t, &t)),
+            op(backend.l1_loss_forward(&t, &t)),
+            op(backend.l1_loss_backward(&t, &t)),
+            op(backend.huber_loss_forward(&t, &t, 1.0)),
+            op(backend.huber_loss_backward(&t, &t, 1.0)),
             op(backend.clip_grad_norm(std::slice::from_mut(&mut m), 1.0)),
             op(backend.adamw_step(&mut m, &t, &mut m2, &mut m3, 0, adamw)),
+            op(backend.adamw_step_batch(&mut [], 0, 1.0)),
             op(backend.muon_ns5_step(&mut m, &t, &mut m2, muon)),
             op(backend.optimizer_scratch_bytes(OptimizerKind::MuonNs5, 1, 1)),
             op(backend.sync()),
@@ -4523,12 +4937,15 @@ pub(crate) mod tests {
             op(backend.cached_attention_forward(&t, &t, &t, 1, None)),
             op(backend.kv_cache_write(&mut m, &t, 0)),
             op(backend.dequant_affine_bf16(&t, &t, &t, crate::AffineSpec::q8())),
+            op(backend.linear_q_forward(&t, &t, &t, &t, crate::AffineSpec::q8())),
+            op(backend.linear_q_backward_input(&t, &t, &t, &t, crate::AffineSpec::q8(), &t)),
             op(backend.argmax_rows(&t)),
             op(backend.topk_rows(&t, 1)),
             op(backend.cast_bf16(&t)),
             op(backend.to_bf16(&t)),
             op(backend.to_f32(&t)),
             op(backend.autocast_region(AutocastMode::Off).map(drop)),
+            op(backend.autocast_mode().map(drop)),
         ];
         let expected = [
             "upload",
@@ -4609,6 +5026,20 @@ pub(crate) mod tests {
             "relu_backward",
             "tanh_forward",
             "tanh_backward",
+            "sub_forward",
+            "sub_backward",
+            "div_forward",
+            "div_backward",
+            "pow_forward",
+            "pow_backward",
+            "sqrt_forward",
+            "sqrt_backward",
+            "exp_forward",
+            "exp_backward",
+            "log_forward",
+            "log_backward",
+            "dropout_forward",
+            "dropout_backward",
             "reduce_sum",
             "reduce_sum_backward",
             "reduce_mean",
@@ -4632,8 +5063,15 @@ pub(crate) mod tests {
             "l2_normalize_backward",
             "cross_entropy_mean_forward",
             "cross_entropy_mean_backward",
+            "mse_loss_forward",
+            "mse_loss_backward",
+            "l1_loss_forward",
+            "l1_loss_backward",
+            "huber_loss_forward",
+            "huber_loss_backward",
             "clip_grad_norm",
             "adamw_step",
+            "adamw_step_batch",
             "muon_ns5_step",
             "optimizer_scratch_bytes",
             "sync",
@@ -4644,16 +5082,26 @@ pub(crate) mod tests {
             "cached_attention_forward",
             "kv_cache_write",
             "dequant_affine_bf16",
+            "linear_q_forward",
+            "linear_q_backward_input",
             "argmax_rows",
             "topk_rows",
             "cast_bf16",
             "to_bf16",
             "to_f32",
             "autocast_region",
+            "autocast_mode",
         ];
         // The harness calls every method in the generated list: a method
         // added to the trait and the list but not called here fails.
-        let accessors = ["id", "budget", "numerics", "capabilities", "bf16_operands"];
+        let accessors = [
+            "id",
+            "budget",
+            "numerics",
+            "capabilities",
+            "bf16_operands",
+            "native_bf16_compute",
+        ];
         let mut called: Vec<&str> = expected.iter().chain(&accessors).copied().collect();
         let mut listed: Vec<&str> = crate::BACKEND_METHODS.to_vec();
         called.sort_unstable();
@@ -4683,6 +5131,10 @@ pub(crate) mod tests {
             }
         );
         assert!(backend.bf16_operands(), "bf16_operands did not reach inner");
+        assert!(
+            backend.native_bf16_compute(),
+            "native_bf16_compute did not reach inner"
+        );
         assert!(std::ptr::eq(backend.budget(), budget));
         // The four accessors plus every op above.
         accessors.len() + reached.len()
@@ -4710,7 +5162,9 @@ pub(crate) mod tests {
                     "upload_from",
                     "sync",
                     "bf16_operands",
+                    "native_bf16_compute",
                     "autocast_region",
+                    "autocast_mode",
                     "to_bf16",
                     "to_f32",
                     "cast_bf16",
@@ -4737,6 +5191,20 @@ pub(crate) mod tests {
                     "relu_backward",
                     "tanh_forward",
                     "tanh_backward",
+                    "sub_forward",
+                    "sub_backward",
+                    "div_forward",
+                    "div_backward",
+                    "pow_forward",
+                    "pow_backward",
+                    "sqrt_forward",
+                    "sqrt_backward",
+                    "exp_forward",
+                    "exp_backward",
+                    "log_forward",
+                    "log_backward",
+                    "dropout_forward",
+                    "dropout_backward",
                     "reduce_sum",
                     "reduce_sum_backward",
                     "reduce_mean",
@@ -4826,12 +5294,21 @@ pub(crate) mod tests {
                     "linear_bias_backward",
                     "cross_entropy_mean_forward",
                     "cross_entropy_mean_backward",
+                    "mse_loss_forward",
+                    "mse_loss_backward",
+                    "l1_loss_forward",
+                    "l1_loss_backward",
+                    "huber_loss_forward",
+                    "huber_loss_backward",
                     "adamw_step",
+                    "adamw_step_batch",
                     "muon_ns5_step",
                     "linear_cross_entropy_mean",
                     "cached_attention_forward",
                     "kv_cache_write",
                     "dequant_affine_bf16",
+                    "linear_q_forward",
+                    "linear_q_backward_input",
                 ],
             ),
         ];
@@ -5250,6 +5727,47 @@ pub(crate) mod tests {
                 .map(drop),
             "rms_qkv_norm_forward",
         );
+        refused(backend.sub_forward(&x, &x).map(drop), "sub_forward");
+        refused(backend.sub_backward(&x, &x, &x).map(drop), "sub_backward");
+        refused(backend.div_forward(&x, &x).map(drop), "div_forward");
+        refused(backend.div_backward(&x, &x, &x).map(drop), "div_backward");
+        refused(backend.pow_forward(&x, 2.0).map(drop), "pow_forward");
+        refused(backend.pow_backward(&x, &x, 2.0).map(drop), "pow_backward");
+        refused(backend.sqrt_forward(&x).map(drop), "sqrt_forward");
+        refused(backend.sqrt_backward(&x, &x).map(drop), "sqrt_backward");
+        refused(backend.exp_forward(&x).map(drop), "exp_forward");
+        refused(backend.exp_backward(&x, &x).map(drop), "exp_backward");
+        refused(backend.log_forward(&x).map(drop), "log_forward");
+        refused(backend.log_backward(&x, &x).map(drop), "log_backward");
+        refused(
+            backend.dropout_forward(&x, 0.5, 1).map(drop),
+            "dropout_forward",
+        );
+        refused(
+            backend.dropout_backward(&x, 0.5, 1).map(drop),
+            "dropout_backward",
+        );
+        refused(
+            backend.mse_loss_forward(&x, &x).map(drop),
+            "mse_loss_forward",
+        );
+        refused(
+            backend.mse_loss_backward(&x, &x).map(drop),
+            "mse_loss_backward",
+        );
+        refused(backend.l1_loss_forward(&x, &x).map(drop), "l1_loss_forward");
+        refused(
+            backend.l1_loss_backward(&x, &x).map(drop),
+            "l1_loss_backward",
+        );
+        refused(
+            backend.huber_loss_forward(&x, &x, 1.0).map(drop),
+            "huber_loss_forward",
+        );
+        refused(
+            backend.huber_loss_backward(&x, &x, 1.0).map(drop),
+            "huber_loss_backward",
+        );
     }
 
     #[test]
@@ -5427,6 +5945,7 @@ pub(crate) mod tests {
         ));
         assert_eq!(tight.live_bytes().unwrap(), 8);
 
+        assert_eq!(backend.autocast_mode().unwrap(), AutocastMode::Off);
         let guard = backend.autocast_region(AutocastMode::Off).unwrap();
         drop(guard);
         assert!(matches!(

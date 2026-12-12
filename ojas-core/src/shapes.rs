@@ -86,6 +86,26 @@ const RELU_FORWARD: &str = "relu_forward";
 const RELU_BACKWARD: &str = "relu_backward";
 const TANH_FORWARD: &str = "tanh_forward";
 const TANH_BACKWARD: &str = "tanh_backward";
+const SUB_FORWARD: &str = "sub_forward";
+const SUB_BACKWARD: &str = "sub_backward";
+const DIV_FORWARD: &str = "div_forward";
+const DIV_BACKWARD: &str = "div_backward";
+const POW_FORWARD: &str = "pow_forward";
+const POW_BACKWARD: &str = "pow_backward";
+const SQRT_FORWARD: &str = "sqrt_forward";
+const SQRT_BACKWARD: &str = "sqrt_backward";
+const EXP_FORWARD: &str = "exp_forward";
+const EXP_BACKWARD: &str = "exp_backward";
+const LOG_FORWARD: &str = "log_forward";
+const LOG_BACKWARD: &str = "log_backward";
+const DROPOUT_FORWARD: &str = "dropout_forward";
+const DROPOUT_BACKWARD: &str = "dropout_backward";
+const MSE_LOSS_FORWARD: &str = "mse_loss_forward";
+const MSE_LOSS_BACKWARD: &str = "mse_loss_backward";
+const L1_LOSS_FORWARD: &str = "l1_loss_forward";
+const L1_LOSS_BACKWARD: &str = "l1_loss_backward";
+const HUBER_LOSS_FORWARD: &str = "huber_loss_forward";
+const HUBER_LOSS_BACKWARD: &str = "huber_loss_backward";
 const REDUCE_SUM: &str = "reduce_sum";
 const REDUCE_SUM_BACKWARD: &str = "reduce_sum_backward";
 const REDUCE_MEAN: &str = "reduce_mean";
@@ -108,6 +128,7 @@ const CE_FORWARD: &str = "cross_entropy_mean_forward";
 const CE_BACKWARD: &str = "cross_entropy_mean_backward";
 const CLIP: &str = "clip_grad_norm";
 const ADAMW: &str = "adamw_step";
+const ADAMW_BATCH: &str = "adamw_step_batch";
 const MUON: &str = "muon_ns5_step";
 
 /// Dimensions of an embedding lookup or its gradient.
@@ -620,6 +641,15 @@ fn linear_dims(op: &'static str, input: &Tensor, weight: &Tensor) -> Result<Line
             ),
         ));
     };
+    linear_dims_with_weight(op, input, out_features, w_in)
+}
+
+fn linear_dims_with_weight(
+    op: &'static str,
+    input: &Tensor,
+    out_features: usize,
+    w_in: usize,
+) -> Result<LinearDims, OjasError> {
     let (lead, in_features) = split_last(op, input.shape(), "input rank 0 has no in-features")?;
     if in_features != w_in {
         return Err(refuse(
@@ -627,7 +657,7 @@ fn linear_dims(op: &'static str, input: &Tensor, weight: &Tensor) -> Result<Line
             format!(
                 "input in-features {in_features} != weight in-features {w_in} (input {:?}, weight {:?})",
                 input.shape(),
-                weight.shape()
+                [out_features, w_in]
             ),
         ));
     }
@@ -1901,6 +1931,160 @@ pub fn tanh_backward_dims(output: &Tensor, grad_output: &Tensor) -> Result<usize
     same_shape(TANH_BACKWARD, &[output, grad_output])
 }
 
+/// [`crate::BackendFloat::sub_forward`]: `a` and `b` of one shape, both `F32`, no broadcast.
+pub fn sub_forward_dims(a: &Tensor, b: &Tensor) -> Result<usize, OjasError> {
+    same_shape(SUB_FORWARD, &[a, b])
+}
+
+/// [`crate::BackendFloat::sub_backward`]: `a`, `b`, and `grad_output` of one shape, all `F32`.
+pub fn sub_backward_dims(a: &Tensor, b: &Tensor, grad_output: &Tensor) -> Result<usize, OjasError> {
+    same_shape(SUB_BACKWARD, &[a, b, grad_output])
+}
+
+/// [`crate::BackendFloat::div_forward`]: `a` and `b` of one shape, both `F32`, no broadcast.
+pub fn div_forward_dims(a: &Tensor, b: &Tensor) -> Result<usize, OjasError> {
+    same_shape(DIV_FORWARD, &[a, b])
+}
+
+/// [`crate::BackendFloat::div_backward`]: `a`, `b`, and `grad_output` of one shape, all `F32`.
+pub fn div_backward_dims(a: &Tensor, b: &Tensor, grad_output: &Tensor) -> Result<usize, OjasError> {
+    same_shape(DIV_BACKWARD, &[a, b, grad_output])
+}
+
+/// [`crate::BackendFloat::pow_forward`]: one `F32` tensor and a finite `exponent`.
+pub fn pow_forward_dims(input: &Tensor, exponent: f32) -> Result<usize, OjasError> {
+    let n = same_shape(POW_FORWARD, &[input])?;
+    if !exponent.is_finite() {
+        return Err(OjasError::NonFinite { op: POW_FORWARD });
+    }
+    Ok(n)
+}
+
+/// [`crate::BackendFloat::pow_backward`]: `input` and `grad_output` of one shape, finite `exponent`.
+pub fn pow_backward_dims(
+    input: &Tensor,
+    grad_output: &Tensor,
+    exponent: f32,
+) -> Result<usize, OjasError> {
+    let n = same_shape(POW_BACKWARD, &[input, grad_output])?;
+    if !exponent.is_finite() {
+        return Err(OjasError::NonFinite { op: POW_BACKWARD });
+    }
+    Ok(n)
+}
+
+/// [`crate::BackendFloat::sqrt_forward`]: one `F32` tensor of any rank.
+pub fn sqrt_forward_dims(input: &Tensor) -> Result<usize, OjasError> {
+    same_shape(SQRT_FORWARD, &[input])
+}
+
+/// [`crate::BackendFloat::sqrt_backward`]: `output` and `grad_output` of one shape, both `F32`.
+pub fn sqrt_backward_dims(output: &Tensor, grad_output: &Tensor) -> Result<usize, OjasError> {
+    same_shape(SQRT_BACKWARD, &[output, grad_output])
+}
+
+/// [`crate::BackendFloat::exp_forward`]: one `F32` tensor of any rank.
+pub fn exp_forward_dims(input: &Tensor) -> Result<usize, OjasError> {
+    same_shape(EXP_FORWARD, &[input])
+}
+
+/// [`crate::BackendFloat::exp_backward`]: `output` and `grad_output` of one shape, both `F32`.
+pub fn exp_backward_dims(output: &Tensor, grad_output: &Tensor) -> Result<usize, OjasError> {
+    same_shape(EXP_BACKWARD, &[output, grad_output])
+}
+
+/// [`crate::BackendFloat::log_forward`]: one `F32` tensor of any rank.
+pub fn log_forward_dims(input: &Tensor) -> Result<usize, OjasError> {
+    same_shape(LOG_FORWARD, &[input])
+}
+
+/// [`crate::BackendFloat::log_backward`]: `input` and `grad_output` of one shape, both `F32`.
+pub fn log_backward_dims(input: &Tensor, grad_output: &Tensor) -> Result<usize, OjasError> {
+    same_shape(LOG_BACKWARD, &[input, grad_output])
+}
+
+fn check_dropout_p(op: &'static str, p: f32) -> Result<(), OjasError> {
+    if !p.is_finite() {
+        return Err(OjasError::NonFinite { op });
+    }
+    if !(0.0..1.0).contains(&p) {
+        return Err(OjasError::OutOfRange {
+            op,
+            detail: format!("dropout probability {p} must be in [0, 1)"),
+        });
+    }
+    Ok(())
+}
+
+/// [`crate::BackendFloat::dropout_forward`]: one `F32` tensor and `p` in `[0, 1)`.
+pub fn dropout_forward_dims(input: &Tensor, p: f32) -> Result<usize, OjasError> {
+    let n = same_shape(DROPOUT_FORWARD, &[input])?;
+    check_dropout_p(DROPOUT_FORWARD, p)?;
+    Ok(n)
+}
+
+/// [`crate::BackendFloat::dropout_backward`]: one `F32` tensor and `p` in `[0, 1)`.
+pub fn dropout_backward_dims(grad_output: &Tensor, p: f32) -> Result<usize, OjasError> {
+    let n = same_shape(DROPOUT_BACKWARD, &[grad_output])?;
+    check_dropout_p(DROPOUT_BACKWARD, p)?;
+    Ok(n)
+}
+
+/// [`crate::BackendModule::mse_loss_forward`]: `pred` and `target` of one non-empty shape, both `F32`.
+pub fn mse_loss_forward_dims(pred: &Tensor, target: &Tensor) -> Result<usize, OjasError> {
+    same_shape(MSE_LOSS_FORWARD, &[pred, target])
+}
+
+/// [`crate::BackendModule::mse_loss_backward`]: `pred` and `target` of one non-empty shape, both `F32`.
+pub fn mse_loss_backward_dims(pred: &Tensor, target: &Tensor) -> Result<usize, OjasError> {
+    same_shape(MSE_LOSS_BACKWARD, &[pred, target])
+}
+
+/// [`crate::BackendModule::l1_loss_forward`]: `pred` and `target` of one non-empty shape, both `F32`.
+pub fn l1_loss_forward_dims(pred: &Tensor, target: &Tensor) -> Result<usize, OjasError> {
+    same_shape(L1_LOSS_FORWARD, &[pred, target])
+}
+
+/// [`crate::BackendModule::l1_loss_backward`]: `pred` and `target` of one non-empty shape, both `F32`.
+pub fn l1_loss_backward_dims(pred: &Tensor, target: &Tensor) -> Result<usize, OjasError> {
+    same_shape(L1_LOSS_BACKWARD, &[pred, target])
+}
+
+fn check_huber_delta(op: &'static str, delta: f32) -> Result<(), OjasError> {
+    if !delta.is_finite() {
+        return Err(OjasError::NonFinite { op });
+    }
+    if delta <= 0.0 {
+        return Err(OjasError::OutOfRange {
+            op,
+            detail: format!("huber delta {delta} must be positive"),
+        });
+    }
+    Ok(())
+}
+
+/// [`crate::BackendModule::huber_loss_forward`]: `pred` and `target` of one non-empty shape, `delta > 0`.
+pub fn huber_loss_forward_dims(
+    pred: &Tensor,
+    target: &Tensor,
+    delta: f32,
+) -> Result<usize, OjasError> {
+    let n = same_shape(HUBER_LOSS_FORWARD, &[pred, target])?;
+    check_huber_delta(HUBER_LOSS_FORWARD, delta)?;
+    Ok(n)
+}
+
+/// [`crate::BackendModule::huber_loss_backward`]: `pred` and `target` of one non-empty shape, `delta > 0`.
+pub fn huber_loss_backward_dims(
+    pred: &Tensor,
+    target: &Tensor,
+    delta: f32,
+) -> Result<usize, OjasError> {
+    let n = same_shape(HUBER_LOSS_BACKWARD, &[pred, target])?;
+    check_huber_delta(HUBER_LOSS_BACKWARD, delta)?;
+    Ok(n)
+}
+
 /// Geometry of a reduction over one axis: the input is viewed as
 /// `[outer, axis_len, inner]` (`outer` the product of the axes before
 /// `axis`, `inner` of those after) and the output as `[outer, inner]`.
@@ -2584,6 +2768,33 @@ pub fn adamw_step_dims(
     same_shape(ADAMW, &[param, grad, moment1, moment2])
 }
 
+/// [`crate::BackendModule::adamw_step_batch`]: `grad_scale` finite and `>= 0`,
+/// and for every entry `param`, `grad`, `moment1` and `moment2` `F32` with
+/// identical non-empty shape. Returns each entry's element count in order.
+/// Each entry's config and step are checked by [`crate::check_adamw`].
+pub fn adamw_step_batch_dims(
+    entries: &[crate::AdamWBatchEntry<'_>],
+    grad_scale: f32,
+) -> Result<Vec<usize>, OjasError> {
+    if !grad_scale.is_finite() {
+        return Err(OjasError::NonFinite { op: ADAMW_BATCH });
+    }
+    if grad_scale < 0.0 {
+        return Err(OjasError::OutOfRange {
+            op: ADAMW_BATCH,
+            detail: format!("grad_scale {grad_scale} is negative"),
+        });
+    }
+    let mut lens = Vec::with_capacity(entries.len());
+    for e in entries {
+        lens.push(same_shape(
+            ADAMW_BATCH,
+            &[e.param, e.grad, e.moment1, e.moment2],
+        )?);
+    }
+    Ok(lens)
+}
+
 /// [`crate::BackendModule::muon_ns5_step`]: `param` a rank-2 `F32` matrix, `grad`
 /// and then `momentum` shaped like it. The config is the backend's.
 pub fn muon_ns5_step_dims(
@@ -3117,16 +3328,25 @@ pub fn dequant_affine_bf16_dims(
     biases: &Tensor,
     spec: crate::AffineSpec,
 ) -> Result<AffineDims, OjasError> {
-    const OP: &str = "dequant_affine_bf16";
-    operand(OP, packed, DType::U32)?;
-    operand(OP, scales, DType::Bf16)?;
-    operand(OP, biases, DType::Bf16)?;
-    let (rows, words) = rank2(OP, "packed", packed)?;
-    let (srows, groups) = rank2(OP, "scales", scales)?;
-    let (brows, bgroups) = rank2(OP, "biases", biases)?;
+    dequant_affine_bf16_dims_op("dequant_affine_bf16", packed, scales, biases, spec)
+}
+
+fn dequant_affine_bf16_dims_op(
+    op: &'static str,
+    packed: &Tensor,
+    scales: &Tensor,
+    biases: &Tensor,
+    spec: crate::AffineSpec,
+) -> Result<AffineDims, OjasError> {
+    operand(op, packed, DType::U32)?;
+    operand(op, scales, DType::Bf16)?;
+    operand(op, biases, DType::Bf16)?;
+    let (rows, words) = rank2(op, "packed", packed)?;
+    let (srows, groups) = rank2(op, "scales", scales)?;
+    let (brows, bgroups) = rank2(op, "biases", biases)?;
     if srows != rows || brows != rows {
         return Err(refuse(
-            OP,
+            op,
             format!(
                 "rows disagree: packed {:?}, scales {:?}, biases {:?}",
                 packed.shape(),
@@ -3137,7 +3357,7 @@ pub fn dequant_affine_bf16_dims(
     }
     if bgroups != groups {
         return Err(refuse(
-            OP,
+            op,
             format!(
                 "scales {:?} and biases {:?} differ",
                 scales.shape(),
@@ -3147,8 +3367,8 @@ pub fn dequant_affine_bf16_dims(
     }
     let cols = groups
         .checked_mul(spec.group_size())
-        .ok_or_else(|| too_large(OP, format!("{groups} groups * group size overflows")))?;
-    let geometry = spec.geometry(OP, rows, cols)?;
+        .ok_or_else(|| too_large(op, format!("{groups} groups * group size overflows")))?;
+    let geometry = spec.geometry(op, rows, cols)?;
     if words != geometry.words {
         // Words per group are `bits * group_size / 32`, so the stored words imply
         // `words_per_group * 32 / group_size` bits when that is a whole number.
@@ -3163,7 +3383,7 @@ pub fn dequant_affine_bf16_dims(
             |bits| format!("{bits}-bit codes"),
         );
         return Err(refuse(
-            OP,
+            op,
             format!(
                 "packed has {words} words per row for {groups} groups, which implies {implied_note}; \
                  {}-bit codes at group size {} need {}",
@@ -3179,6 +3399,60 @@ pub fn dequant_affine_bf16_dims(
         groups,
         words,
     })
+}
+
+/// Dimensions of a checked [`crate::BackendModule::linear_q_forward`] or
+/// [`crate::BackendModule::linear_q_backward_input`] call.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinearQDims {
+    pub linear: LinearDims,
+    pub affine: AffineDims,
+}
+
+/// [`crate::BackendModule::linear_q_forward`]: composes [`dequant_affine_bf16_dims`]
+/// for the quantised `[out, in]` weight and [`linear_forward_dims`] for `input` `[..., in]`
+/// (`F32` or `Bf16`). The output is `F32` `[..., out]`.
+pub fn linear_q_forward_dims(
+    input: &Tensor,
+    packed: &Tensor,
+    scales: &Tensor,
+    biases: &Tensor,
+    spec: crate::AffineSpec,
+) -> Result<LinearQDims, OjasError> {
+    const OP: &str = "linear_q_forward";
+    matmul_operand(OP, input)?;
+    let affine = dequant_affine_bf16_dims_op(OP, packed, scales, biases, spec)?;
+    let linear = linear_dims_with_weight(OP, input, affine.rows, affine.cols)?;
+    Ok(LinearQDims { linear, affine })
+}
+
+/// [`crate::BackendModule::linear_q_backward_input`]: composes [`dequant_affine_bf16_dims`]
+/// for the quantised `[out, in]` weight and [`linear_backward_dims`] for `input` `[..., in]`
+/// and `grad_output` `[..., out]` (each `F32` or `Bf16`). The returned gradient is `F32`
+/// shaped like `input`.
+pub fn linear_q_backward_input_dims(
+    input: &Tensor,
+    packed: &Tensor,
+    scales: &Tensor,
+    biases: &Tensor,
+    spec: crate::AffineSpec,
+    grad_output: &Tensor,
+) -> Result<LinearQDims, OjasError> {
+    const OP: &str = "linear_q_backward_input";
+    matmul_operands(OP, &[input, grad_output])?;
+    let affine = dequant_affine_bf16_dims_op(OP, packed, scales, biases, spec)?;
+    let linear = linear_dims_with_weight(OP, input, affine.rows, affine.cols)?;
+    if grad_output.shape() != linear.out_shape.as_slice() {
+        return Err(refuse(
+            OP,
+            format!(
+                "grad shape {:?} != forward shape {:?}",
+                grad_output.shape(),
+                linear.out_shape
+            ),
+        ));
+    }
+    Ok(LinearQDims { linear, affine })
 }
 
 fn rank2(op: &'static str, what: &str, tensor: &Tensor) -> Result<(usize, usize), OjasError> {
@@ -4099,6 +4373,90 @@ mod tests {
             adamw_step_dims(&f(&[]), &f(&[]), &f(&[]), &f(&[])).unwrap(),
             1
         );
+        let bad = f(&[4, 3]);
+        shape_err(adamw_step_dims(&p, &bad, &p, &p), op, "does not match");
+    }
+
+    #[test]
+    fn adamw_batch_rules() {
+        let op = "adamw_step_batch";
+        assert_eq!(
+            adamw_step_batch_dims(&[], 1.0).unwrap(),
+            Vec::<usize>::new()
+        );
+        assert_eq!(
+            adamw_step_batch_dims(&[], 0.0).unwrap(),
+            Vec::<usize>::new()
+        );
+        assert!(matches!(
+            adamw_step_batch_dims(&[], f32::NAN),
+            Err(OjasError::NonFinite {
+                op: "adamw_step_batch"
+            })
+        ));
+        assert!(matches!(
+            adamw_step_batch_dims(&[], f32::INFINITY),
+            Err(OjasError::NonFinite {
+                op: "adamw_step_batch"
+            })
+        ));
+        range_err(adamw_step_batch_dims(&[], -0.5), op, "negative");
+
+        let cfg = crate::AdamWConfig::nanolab(1e-3, 0.01);
+        let (mut p1, g1, mut m1, mut v1) = (f(&[3, 4]), f(&[3, 4]), f(&[3, 4]), f(&[3, 4]));
+        let (mut p2, g2, mut m2, mut v2) = (f(&[5]), f(&[5]), f(&[5]), f(&[5]));
+        let entries = [
+            crate::AdamWBatchEntry {
+                param: &mut p1,
+                grad: &g1,
+                moment1: &mut m1,
+                moment2: &mut v1,
+                config: cfg,
+            },
+            crate::AdamWBatchEntry {
+                param: &mut p2,
+                grad: &g2,
+                moment1: &mut m2,
+                moment2: &mut v2,
+                config: cfg,
+            },
+        ];
+        assert_eq!(adamw_step_batch_dims(&entries, 0.5).unwrap(), vec![12, 5]);
+
+        let bad_shape = f(&[4, 3]);
+        let bad_entries = [crate::AdamWBatchEntry {
+            param: &mut p1,
+            grad: &bad_shape,
+            moment1: &mut m1,
+            moment2: &mut v1,
+            config: cfg,
+        }];
+        shape_err(
+            adamw_step_batch_dims(&bad_entries, 1.0),
+            op,
+            "does not match",
+        );
+
+        let bad_dtype = u(&[3, 4]);
+        let bad_dtype_entries = [crate::AdamWBatchEntry {
+            param: &mut p1,
+            grad: &bad_dtype,
+            moment1: &mut m1,
+            moment2: &mut v1,
+            config: cfg,
+        }];
+        dtype_err(
+            adamw_step_batch_dims(&bad_dtype_entries, 1.0),
+            op,
+            DType::F32,
+            DType::U32,
+        );
+    }
+
+    #[test]
+    fn adamw_rules_extra() {
+        let op = "adamw_step";
+        let p = f(&[3, 4]);
         let bad = f(&[4, 3]);
         shape_err(adamw_step_dims(&p, &bad, &p, &p), op, "does not match");
         shape_err(adamw_step_dims(&p, &p, &bad, &p), op, "does not match");

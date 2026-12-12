@@ -156,7 +156,9 @@ use crate::qwen35::adapters::{
     ExpectedEntry,
 };
 use crate::qwen35::bank::{AdapterBank, BankEntry, BankError};
-use crate::qwen35::optim::{apply_all, check_all, AdamWEntry, GradKnown, OptimError};
+use crate::qwen35::optim::{
+    apply_all, apply_all_no_sync, check_all, check_all_metadata, AdamWEntry, GradKnown, OptimError,
+};
 use crate::qwen35::params::is_wrapped_tensor;
 use crate::qwen35::{
     bind_frozen_base, forward_hidden_lora_base, fuse_grads, hf_tensors, load_hf_affine_pinned,
@@ -173,6 +175,70 @@ pub type HostMoments = Vec<(Vec<f32>, Vec<f32>)>;
 
 /// Another handle on the backend that charges the given budget.
 pub type RebindHook<B> = Box<dyn Fn(&B, Budget) -> B>;
+
+/// Configuration for opt-in fixed-shape CUDA Graph capture on [`TapeStepProvider`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GraphCaptureConfig {
+    /// Number of eager warmup steps to run before capturing the fixed-shape graph.
+    pub warmup_steps: u64,
+}
+
+impl Default for GraphCaptureConfig {
+    fn default() -> Self {
+        Self { warmup_steps: 2 }
+    }
+}
+
+/// Execution policy for [`TapeStepProvider`].
+///
+/// [`StepExecutionPolicy::Eager`] is the default and keeps exact per-op execution
+/// and dynamic sequence-length support. [`StepExecutionPolicy::GraphCapture`] is
+/// opt-in and requires fixed shapes across micro-batches; dynamic sequence lengths
+/// or variable-shape micro-batches are refused loudly with `OjasError::Unsupported`
+/// rather than silently falling back to eager execution.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum StepExecutionPolicy {
+    #[default]
+    Eager,
+    GraphCapture(GraphCaptureConfig),
+}
+
+/// Fixed shape signature for a captured forward+backward micro-batch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct GraphStepShape {
+    pub seq_len: usize,
+    pub supervised_rows: usize,
+}
+
+/// Opt-in device-side optimizer hook: runs gradient norm calculation, clip-scale
+/// computation, multi-tensor in-place AdamW, and step-boundary finiteness checking
+/// on the device without mid-step host round-trips.
+///
+/// Arguments: `(backend, entries, step_before_update, grad_scale)`.
+/// Must return `Err(OjasError::NonFinite { .. })` if any loss or updated adapter
+/// state is non-finite so the provider does not commit `step += 1`.
+pub type DeviceOptimHook<B> =
+    Box<dyn Fn(&B, &mut [AdamWEntry<'_>], u64, f32) -> Result<(), OjasError>>;
+
+/// Opt-in step-boundary finiteness check hook: validates finiteness of the updated
+/// adapter leaves and moments at the step boundary before committing `step += 1`.
+pub type StepBoundaryCheckHook<B> =
+    Box<dyn Fn(&B, &[Tensor], &[(Tensor, Tensor)]) -> Result<(), OjasError>>;
+
+/// Opt-in graph capture-and-replay hook for fixed-shape forward+backward micro-batches.
+///
+/// Arguments: `(backend, shape, mode, job, run_eager_body)`.
+/// The hook decides whether to warm up, capture, or replay for `shape`, invoking
+/// `run_eager_body` during warmup or capture and returning the micro-batch loss sum.
+pub type GraphStepHook<B> = Box<
+    dyn FnMut(
+        &B,
+        GraphStepShape,
+        BankMode,
+        &SequenceJob<'_>,
+        &mut dyn FnMut() -> Result<f64, StepError>,
+    ) -> Result<f64, StepError>,
+>;
 
 /// The optional device operations a step provider needs from a concrete
 /// backend `B`; see the module docs.
@@ -931,6 +997,11 @@ pub struct TapeStepProvider<B: Backend> {
     dequants_pending: u64,
     /// [`TapeStepProvider::dequants_last_step`].
     dequants_last_step: u64,
+    execution_policy: StepExecutionPolicy,
+    captured_shape: Option<GraphStepShape>,
+    device_optim_hook: Option<DeviceOptimHook<B>>,
+    step_boundary_check_hook: Option<StepBoundaryCheckHook<B>>,
+    graph_step_hook: Option<GraphStepHook<B>>,
 }
 
 /// How many leaves each Hugging Face tensor of [`hf_tensors`] is made of:
@@ -1301,6 +1372,11 @@ impl<B: Backend> TapeStepProvider<B> {
             base_report,
             dequants_pending: 0,
             dequants_last_step: 0,
+            execution_policy: StepExecutionPolicy::Eager,
+            captured_shape: None,
+            device_optim_hook: None,
+            step_boundary_check_hook: None,
+            graph_step_hook: None,
         })
     }
 
@@ -1322,6 +1398,7 @@ impl<B: Backend> TapeStepProvider<B> {
             self.preflighted = false;
             self.pass_cap = None;
             self.row_limits.clear();
+            self.captured_shape = None;
         }
     }
 
@@ -1459,6 +1536,44 @@ impl<B: Backend> TapeStepProvider<B> {
         Ok(lo.min(want))
     }
 
+    /// The current execution policy ([`StepExecutionPolicy::Eager`] by default).
+    pub fn execution_policy(&self) -> StepExecutionPolicy {
+        self.execution_policy
+    }
+
+    /// Opt in to fixed-shape graph capture or switch back to eager execution.
+    /// Changing the policy invalidates any previously recorded capture shape.
+    pub fn set_execution_policy(&mut self, policy: StepExecutionPolicy) {
+        if policy != self.execution_policy {
+            self.execution_policy = policy;
+            self.captured_shape = None;
+        }
+    }
+
+    /// Invalidate any recorded fixed capture shape (for example after an explicit
+    /// sequence-length reconfiguration between runs).
+    pub fn invalidate_graphs(&mut self) {
+        self.captured_shape = None;
+    }
+
+    /// Install an opt-in device-side optimizer hook (grad norm, clip-scale,
+    /// multi-tensor in-place AdamW, and step-boundary finiteness check on device).
+    pub fn set_device_optim_hook(&mut self, hook: Option<DeviceOptimHook<B>>) {
+        self.device_optim_hook = hook;
+    }
+
+    /// Install an opt-in step-boundary finiteness check hook, called before
+    /// committing `step += 1`.
+    pub fn set_step_boundary_check_hook(&mut self, hook: Option<StepBoundaryCheckHook<B>>) {
+        self.step_boundary_check_hook = hook;
+    }
+
+    /// Install an opt-in fixed-shape graph capture/replay hook.
+    pub fn set_graph_step_hook(&mut self, hook: Option<GraphStepHook<B>>) {
+        self.graph_step_hook = hook;
+        self.captured_shape = None;
+    }
+
     /// The gradient bank, per trainable leaf: the seam for a caller that adds
     /// a gradient the tape did not produce, and for tests that poison one.
     pub fn bank(&self) -> &AdapterBank {
@@ -1489,6 +1604,78 @@ impl<B: Backend> TapeStepProvider<B> {
                 job.tokens.len(),
                 self.widest
             )));
+        }
+        if let StepExecutionPolicy::GraphCapture(_) = self.execution_policy {
+            if external.is_some() {
+                return Err(core_err(OjasError::Unsupported {
+                    op: "TapeStepProvider::graph_capture",
+                    detail: "external host hidden-gradient callbacks are not supported under \
+                             StepExecutionPolicy::GraphCapture; select StepExecutionPolicy::Eager"
+                        .to_string(),
+                }));
+            }
+            if job.rows.scale <= 0.0 || job.rows.positions.is_empty() {
+                return Err(core_err(OjasError::Unsupported {
+                    op: "TapeStepProvider::graph_capture",
+                    detail: "zero-scale or empty-row micro-batches are not supported under \
+                             StepExecutionPolicy::GraphCapture; select StepExecutionPolicy::Eager"
+                        .to_string(),
+                }));
+            }
+            let shape = GraphStepShape {
+                seq_len: job.tokens.len(),
+                supervised_rows: job.rows.positions.len(),
+            };
+            if let Some(expected) = self.captured_shape {
+                if expected != shape {
+                    return Err(core_err(OjasError::Unsupported {
+                        op: "TapeStepProvider::graph_capture",
+                        detail: format!(
+                            "dynamic sequence length or variable-shape micro-batch \
+                             (got seq_len={}, supervised_rows={}; captured seq_len={}, \
+                             supervised_rows={}) is refused under StepExecutionPolicy::GraphCapture \
+                             (no silent fallback to eager); select StepExecutionPolicy::Eager for \
+                             dynamic shapes",
+                            shape.seq_len,
+                            shape.supervised_rows,
+                            expected.seq_len,
+                            expected.supervised_rows,
+                        ),
+                    }));
+                }
+            }
+            let Some(mut hook) = self.graph_step_hook.take() else {
+                return Err(core_err(OjasError::Unsupported {
+                    op: "TapeStepProvider::graph_capture",
+                    detail: "StepExecutionPolicy::GraphCapture was requested without a backend \
+                             graph capture hook; select StepExecutionPolicy::Eager for eager \
+                             execution"
+                        .to_string(),
+                }));
+            };
+            self.captured_shape = Some(shape);
+            let backend_ref = &self.backend;
+            let seq = Seq {
+                spec: &self.spec,
+                tables: &self.tables,
+                trainable: &self.trainable,
+                leaves: &self.leaves,
+                activations: self.activations,
+                chunk: self.chunk,
+            };
+            let bank = &mut self.bank;
+            let result = hook(backend_ref, shape, mode, job, &mut || {
+                let out = run_pass(backend_ref, &seq, &[*job], None).map_err(Fail::into_step)?;
+                for (i, grad) in out.grads.into_iter().enumerate() {
+                    if let Err(e) = fold_grad(bank, backend_ref, i, mode, grad) {
+                        bank.clear();
+                        return Err(bank_err(e));
+                    }
+                }
+                Ok(out.values.first().copied().unwrap_or(0.0))
+            });
+            self.graph_step_hook = Some(hook);
+            return result;
         }
         let out =
             run_pass(&self.backend, &self.seq(), &[*job], external).map_err(Fail::into_step)?;
@@ -2067,6 +2254,60 @@ impl<B: Backend> StepProvider for TapeStepProvider<B> {
             )));
         }
         let scale = hyper.grad_scale as f32;
+        if let Some(device_optim) = &self.device_optim_hook {
+            let grads = self.bank.grads_on(&self.backend).map_err(bank_err)?;
+            let mut batch = adamw_batch(
+                &mut self.leaves,
+                &mut self.moments,
+                &grads,
+                &self.leaf_names,
+                &self.leaf_entry,
+                hyper,
+                lr_scale,
+                weight_decay,
+            );
+            check_all_metadata(&mut batch, self.step)
+                .map_err(|e: OptimError| StepError::Backend(e.to_string()))?;
+            device_optim(&self.backend, &mut batch, self.step, scale).map_err(core_err)?;
+            self.bank.clear();
+            self.step += 1;
+            return Ok(());
+        }
+        if let Some(boundary_check) = &self.step_boundary_check_hook {
+            let grads = self.bank.grads_on(&self.backend).map_err(bank_err)?;
+            {
+                let mut batch = adamw_batch(
+                    &mut self.leaves,
+                    &mut self.moments,
+                    &grads,
+                    &self.leaf_names,
+                    &self.leaf_entry,
+                    hyper,
+                    lr_scale,
+                    weight_decay,
+                );
+                check_all_metadata(&mut batch, self.step)
+                    .map_err(|e: OptimError| StepError::Backend(e.to_string()))?;
+            }
+            let mut batch = adamw_batch(
+                &mut self.leaves,
+                &mut self.moments,
+                &grads,
+                &self.leaf_names,
+                &self.leaf_entry,
+                hyper,
+                lr_scale,
+                weight_decay,
+            );
+            // `grad_scale` is applied inside `adamw_step_scaled`, as on the eager path.
+            apply_all_no_sync(&self.backend, &mut batch, self.step, scale)
+                .map_err(|e: OptimError| StepError::Backend(e.to_string()))?;
+            // Validate finiteness at the step boundary before committing `self.step += 1`.
+            boundary_check(&self.backend, &self.leaves, &self.moments).map_err(core_err)?;
+            self.bank.clear();
+            self.step += 1;
+            return Ok(());
+        }
         // Everything that can refuse runs while the bank still holds the sums:
         // the finiteness and shape rule is `check_all`, on the gradients as the
         // clip scale will leave them, and the readback is the norm's (or the

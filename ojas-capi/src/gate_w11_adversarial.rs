@@ -92,17 +92,17 @@ fn the_call_table_covers_every_op() {
     // polled, as `upload` is. It makes a tensor and never finishes the
     // trainer, so `refused` rises by one. 116 since `linear_accumulate`: a
     // compute op named nowhere in this file, so it is polled and `refused`
-    // rises by one. 118 since `scan_f32_grads` and `adamw_step_scaled`.
-    // `scan_f32_grads` reads gradients (a finiteness and norm scan, by
-    // default through `lend_host`) and writes nothing, so it is polled as
-    // `lend_host` is. `adamw_step_scaled` writes a parameter and its moments,
-    // but the commit contract is `Trainer::step`'s, and its optimizer phase
-    // calls `adamw_step`, never `adamw_step_scaled` (only the qwen35
-    // `apply_all` does, and no session runs it); so it is not a commit op of
-    // any gated trainer and is polled by default. `refused` rises by two.
+    // rises by one. 118 with `scan_f32_grads` and `adamw_step_scaled`
+    // (polled, refused before any write). 141 since `linear_q_forward`,
+    // `linear_q_backward_input`, `adamw_step_batch` (polled once before
+    // any entry moves, so a cancel refuses the whole batch) and the 20 core
+    // elementwise math and regression loss ops (`sub`, `div`, `pow`,
+    // `sqrt`, `exp`, `log`, `dropout`, `mse_loss`, `l1_loss`,
+    // `huber_loss`, forward and backward): compute ops named nowhere in
+    // this file, so they are polled and `refused` rises by 25 in all.
     assert_eq!(
         ops.len(),
-        118,
+        141,
         "op count changed: pin the new op's admission"
     );
 }
@@ -207,10 +207,9 @@ fn a_tripped_gate_refuses_polling_ops_without_repolling_and_keeps_commit_ops_ope
     // the four CNN ops (113 ops less the same four); 110 since `lend_host`
     // (114 ops less the same four), polled and not in NEVER_POLL; 111 since
     // `upload_from` (115 ops less the same four), polled as `upload` is;
-    // 112 since `linear_accumulate` (116 ops less the same four); 114 since
-    // `scan_f32_grads` and `adamw_step_scaled` (118 ops less the same four),
-    // both polled and not in NEVER_POLL.
-    assert_eq!(refused, 114);
+    // 112 since `linear_accumulate` (116 ops less the same four); 137 since
+    // the 25 ops above (141 ops less the same four), none in NEVER_POLL.
+    assert_eq!(refused, 137);
     assert_eq!(
         polls.load(Ordering::SeqCst),
         1,
@@ -224,6 +223,7 @@ fn a_tripped_gate_refuses_polling_ops_without_repolling_and_keeps_commit_ops_ope
             .unwrap(),
         None
     );
+    assert_eq!(g.autocast_mode().unwrap(), AutocastMode::Off);
     assert_eq!(polls.load(Ordering::SeqCst), 1, "an accessor polled");
     assert_eq!(armed.tripped().as_deref(), Some(CANCEL));
     drop(armed);
