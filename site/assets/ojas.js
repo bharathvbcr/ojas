@@ -79,7 +79,7 @@ function showToast(msg) {
       const found = [];
       if (root.matches && root.matches(FOCUSABLE)) found.push(root);
       root.querySelectorAll(FOCUSABLE).forEach((el) => found.push(el));
-      return found.filter((el) => el.getClientRects().length > 0);
+      return found.filter((el) => el.getClientRects().length > 0 && el.getAttribute('tabindex') !== '-1');
     }
     function onTrapKey(e) {
       if (!trapRoots || e.key !== 'Tab') return;
@@ -117,6 +117,8 @@ function showToast(msg) {
     const cmdModal = $('cmdModal');
     const cmdInput = $('cmdInput');
     const cmdResults = $('cmdResults');
+    const cmdEmpty = $('cmdEmpty');
+    const cmdStatus = $('cmdStatus');
     let activeCmdIndex = -1;
     const searchCatalog = [
       { title: 'Bit-identical reduction lab', category: 'Home', href: '#determinism', tab: null, tags: 'determinism bit-identical ieee-754 reproducibility threads exact numerics float sum home' },
@@ -173,21 +175,56 @@ function showToast(msg) {
       if (el) el.scrollIntoView();
       history.replaceState(null, '', url.pathname + url.search + url.hash);
     }
+    function setActiveCmdOption(index) {
+      const items = cmdResults.querySelectorAll('.cmd-item');
+      if (!items.length || index < 0 || index >= items.length) {
+        activeCmdIndex = -1;
+        cmdInput.removeAttribute('aria-activedescendant');
+        items.forEach((it) => it.setAttribute('aria-selected', 'false'));
+        return;
+      }
+      activeCmdIndex = index;
+      items.forEach((it, idx) => {
+        it.setAttribute('aria-selected', idx === activeCmdIndex ? 'true' : 'false');
+      });
+      const active = items[activeCmdIndex];
+      cmdInput.setAttribute('aria-activedescendant', active.id);
+      active.scrollIntoView({ block: 'nearest' });
+    }
     function filterCmdResults(query) {
       activeCmdIndex = -1;
       const q = (query || '').trim().toLowerCase();
       const filtered = q === '' ? searchCatalog : searchCatalog.filter((item) =>
         item.title.toLowerCase().includes(q) || item.category.toLowerCase().includes(q) || item.tags.includes(q));
       if (!filtered.length) {
-        cmdResults.innerHTML = `<div class="p-6 text-center text-muted text-xs">No match for <span class="text-brand-400 font-mono">"${esc(query)}"</span></div>`;
+        cmdResults.innerHTML = '';
+        cmdResults.classList.add('hidden');
+        if (cmdEmpty) {
+          cmdEmpty.innerHTML = `No match for <span class="text-brand-300 font-mono">"${esc(query)}"</span>`;
+          cmdEmpty.classList.remove('hidden');
+        }
+        setActiveCmdOption(-1);
+        if (cmdStatus) {
+          const trimmed = (query || '').trim();
+          cmdStatus.textContent = trimmed ? `No results for "${trimmed}"` : 'No results';
+        }
         return;
       }
-      cmdResults.innerHTML = filtered.map((item) => `
-        <button type="button" data-i="${searchCatalog.indexOf(item)}" class="cmd-item w-full text-left flex items-center justify-between p-2.5 rounded-lg hover:bg-brand-500/20 text-slate-300 hover:text-white transition">
+      if (cmdEmpty) {
+        cmdEmpty.classList.add('hidden');
+        cmdEmpty.textContent = '';
+      }
+      cmdResults.classList.remove('hidden');
+      cmdResults.innerHTML = filtered.map((item, idx) => `
+        <button type="button" id="cmd-opt-${idx}" role="option" aria-selected="false" tabindex="-1" data-i="${searchCatalog.indexOf(item)}" class="cmd-item w-full text-left flex items-center justify-between p-2.5 rounded-lg hover:bg-brand-500/20 text-slate-300 hover:text-white transition">
           <span>${esc(item.title)}</span>
-          <span class="text-[10px] text-brand-400 px-1.5 py-0.5 rounded bg-brand-500/10 border border-brand-500/20">${esc(item.category)}</span>
+          <span class="text-[10px] text-brand-300 px-1.5 py-0.5 rounded bg-brand-500/10 border border-brand-500/20">${esc(item.category)}</span>
         </button>`).join('');
       cmdResults.querySelectorAll('.cmd-item').forEach((b) => b.addEventListener('click', () => goToResult(searchCatalog[Number(b.dataset.i)])));
+      if (cmdStatus) {
+        cmdStatus.textContent = filtered.length === 1 ? '1 result' : `${filtered.length} results`;
+      }
+      setActiveCmdOption(0);
     }
     cmdInput.addEventListener('input', (e) => filterCmdResults(e.target.value));
     cmdInput.addEventListener('keydown', (e) => {
@@ -195,9 +232,16 @@ function showToast(msg) {
       if (!items.length) return;
       if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
         e.preventDefault();
-        activeCmdIndex = e.key === 'ArrowDown' ? (activeCmdIndex + 1) % items.length : (activeCmdIndex - 1 + items.length) % items.length;
-        items.forEach((it, idx) => it.classList.toggle('bg-brand-500/30', idx === activeCmdIndex));
-        items[activeCmdIndex].scrollIntoView({ block: 'nearest' });
+        const next = e.key === 'ArrowDown'
+          ? (activeCmdIndex + 1) % items.length
+          : (activeCmdIndex <= 0 ? items.length - 1 : activeCmdIndex - 1);
+        setActiveCmdOption(next);
+      } else if (e.key === 'Home') {
+        e.preventDefault();
+        setActiveCmdOption(0);
+      } else if (e.key === 'End') {
+        e.preventDefault();
+        setActiveCmdOption(items.length - 1);
       } else if (e.key === 'Enter') {
         e.preventDefault();
         items[Math.max(0, activeCmdIndex)].click();
@@ -205,13 +249,20 @@ function showToast(msg) {
     });
     function openCmdModal() {
       cmdModal.classList.remove('hidden');
+      cmdInput.setAttribute('aria-expanded', 'true');
       cmdInput.value = '';
       filterCmdResults('');
       beginTrap([cmdModal], cmdInput);
     }
     function closeCmdModal(restore = true) {
       if (cmdModal.classList.contains('hidden')) return;
+      if (!restore && document.activeElement && cmdModal.contains(document.activeElement)) {
+        document.activeElement.blur();
+      }
       cmdModal.classList.add('hidden');
+      cmdInput.setAttribute('aria-expanded', 'false');
+      activeCmdIndex = -1;
+      cmdInput.removeAttribute('aria-activedescendant');
       endTrap(restore);
     }
     $('cmdBtn').addEventListener('click', openCmdModal);
