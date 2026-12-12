@@ -105,6 +105,8 @@ The name is short for *tessellation* — the design centers around how matrix op
 
 ```mermaid
 flowchart TD
+    accTitle: tessl system architecture and downstream ecosystem
+    accDescr: Shows downstream frameworks including ojas and gemma-metal calling the tessl public API surface for GPU runtime, GEMM, and neural network kernels.
     subgraph Downstream["Primary Framework & Downstream Ecosystem"]
         Ojas["ojas (Universal Training Framework)<br/>ojas-metal adapter &amp; ojas-core HAL"]
         Gemma["gemma-metal<br/>(LLM Inference Runtime)"]
@@ -233,6 +235,8 @@ over 50 iterations after 10 warmup:
 
 ```mermaid
 flowchart TD
+    accTitle: Metal 4 memory pools and residency hierarchy in tessl
+    accDescr: Illustrates how tessl organizes unified system memory into Hot, Cold, Bump, and External buffer pools alongside the 16 MiB constant staging arena.
     subgraph UnifiedMem["Unified System Memory (Apple Silicon Unified Memory)"]
         subgraph Pools["tessl Managed Buffer Pools (BufferKind)"]
             Hot["BufferKind::Hot<br/>(Weights, Biases, Long-lived State)<br/>• Registered once in MTLResidencySet<br/>• Retired on Drop after in-flight CBs"]
@@ -275,6 +279,8 @@ flowchart TD
 
 ```mermaid
 flowchart TD
+    accTitle: tessl GEMM validation and cooperative dispatch pipeline
+    accDescr: Traces GEMM entry points through argument validation into batched, fused-epilogue, simdgroup fallback, or TensorOps cooperative execution paths.
     Start["gemm() / gemm_tiled() / gemm_epilogue() / gemm_epilogue_tiled() / gemm_batched()"] --> Validate{"validate_gemm()<br/>• Rank-2, Non-empty, Bounds &lt;= 2^31<br/>• 16-byte operand alignment, every family<br/>• Same runtime, No In/Out overlap"}
     Validate -- Fail --> Err["Return Err(String)"]
     Validate -- Pass --> EpilogueCheck{"Epilogue / Batched?"}
@@ -319,6 +325,8 @@ For auto-regressive generation where kernel execution times approach dispatch ov
 
 ```mermaid
 sequenceDiagram
+    accTitle: Indirect Command Buffer decode capture and replay pipeline
+    accDescr: Details the two-phase decode workflow between Host, Binder, DecodeIcb Capture Tape, Metal 4 MTLIndirectCommandBuffer, and Apple Silicon GPU.
     autonumber
     participant Host as Host Runtime / Client
     participant Binder as Binder / Dispatcher

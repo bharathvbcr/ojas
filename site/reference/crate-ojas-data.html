@@ -32,9 +32,10 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Fira+Code:wght@400;500;600&family=Plus+Jakarta+Sans:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
   <script src="https://cdn.tailwindcss.com"></script>
-  <script>tailwind.config={darkMode:'class',theme:{extend:{colors:{brand:{50:'#fff1f2',100:'#ffe4e6',200:'#fecdd3',300:'#fda4af',400:'#fb7185',500:'#f43f5e',600:'#e11d48',700:'#be123c',800:'#9f1239',900:'#881337',950:'#4c0519',crimson:'#ff2d55',ruby:'#d90429',flame:'#ff4b2b',glow:'#ff3366'}},fontFamily:{sans:['"Plus Jakarta Sans"','system-ui','-apple-system','sans-serif'],mono:['"Fira Code"','ui-monospace','monospace']},boxShadow:{'glow-red':'0 0 35px -5px rgba(255,45,85,0.35)','glow-subtle':'0 0 20px -5px rgba(255,45,85,0.15)'}}}}</script>
+  <script>tailwind.config={darkMode:'class',theme:{extend:{colors:{brand:{50:'#fff1f2',100:'#ffe4e6',200:'#fecdd3',300:'#fda4af',400:'#fb7185',500:'#f43f5e',600:'#e11d48',700:'#be123c',800:'#9f1239',900:'#881337',950:'#4c0519',crimson:'#ff2d55',ruby:'#d90429',flame:'#ff4b2b',glow:'#ff3366'},muted:'var(--ojas-text-muted)',accent:{fill:'var(--ojas-accent-fill)',hover:'var(--ojas-accent-fill-hover)',ink:'var(--ojas-accent-ink)'}},fontFamily:{sans:['"Plus Jakarta Sans"','system-ui','-apple-system','sans-serif'],mono:['"Fira Code"','ui-monospace','monospace']},boxShadow:{'glow-red':'0 0 35px -5px rgba(255,45,85,0.35)','glow-subtle':'0 0 20px -5px rgba(255,45,85,0.15)'}}}}</script>
   <link rel="stylesheet" href="../assets/ojas.css">
   <link rel="stylesheet" href="../assets/reference.css">
+  <noscript><style>@media (max-width: 639px) { #mobileNav { display: block !important; } #menuBtn { display: none !important; } }</style></noscript>
   <script type="application/ld+json">
   {
     "@context": "https://schema.org",
@@ -59,25 +60,48 @@
 <body class="font-sans antialiased bg-[#08080a] text-slate-100 min-h-screen relative bg-grid">
   <a class="skip-link" href="#main">Skip to content</a>
   <header class="sticky top-0 z-50 glass-nav">
-    <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-3">
+    <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 min-h-16 py-2 sm:py-0 flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
       <a href="../" class="flex items-center gap-3 shrink-0">
         <img src="../assets/ojas-tile-512.png" alt="ojas" class="w-9 h-9" width="36" height="36">
         <span class="text-xl font-extrabold tracking-wider font-mono text-gradient-red">ojas</span>
       </a>
-      <nav class="flex items-center gap-1 text-sm" aria-label="Site">
-        <a href="../#labs" class="hidden sm:inline px-2.5 py-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/5 transition">Labs</a>
-        <a href="../#benchmarks" class="hidden sm:inline px-2.5 py-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/5 transition">Benchmarks</a>
+      <nav class="hidden sm:flex flex-wrap items-center gap-1 text-sm min-w-0" aria-label="Site">
+        <a href="../#labs" class="px-2.5 py-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/5 transition">Labs</a>
+        <a href="../#benchmarks" class="px-2.5 py-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/5 transition">Benchmarks</a>
         <a href="../#guide" class="px-2.5 py-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/5 transition">Guide</a>
         <a href="./" class="px-2.5 py-1.5 rounded-lg text-white bg-white/10 transition" aria-current="page">Reference</a>
         <a href="https://github.com/bharathvbcr/ojas" rel="noopener" class="px-2.5 py-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/5 transition">GitHub</a>
       </nav>
+      <button type="button" id="menuBtn" class="ojas-control sm:hidden p-2 rounded-lg bg-white/5 hover:bg-white/10 text-slate-300 hover:text-white transition" aria-expanded="false" aria-controls="mobileNav" aria-label="Open menu">
+        <svg id="menuIconOpen" class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"></path></svg>
+        <svg id="menuIconClose" class="w-5 h-5 hidden" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path></svg>
+      </button>
     </div>
+    <nav id="mobileNav" class="sm:hidden hidden border-t border-white/10" aria-label="Site">
+      <div class="max-w-7xl mx-auto px-4 py-3 grid grid-cols-2 gap-1">
+        <a href="../#labs" class="px-3 py-2.5 rounded-lg text-sm text-slate-300 hover:text-white hover:bg-white/5">Labs</a>
+        <a href="../#benchmarks" class="px-3 py-2.5 rounded-lg text-sm text-slate-300 hover:text-white hover:bg-white/5">Benchmarks</a>
+        <a href="../#guide" class="px-3 py-2.5 rounded-lg text-sm text-slate-300 hover:text-white hover:bg-white/5">Guide</a>
+        <a href="./" class="px-3 py-2.5 rounded-lg text-sm text-white bg-white/10" aria-current="page">Reference</a>
+        <a href="https://github.com/bharathvbcr/ojas" rel="noopener" class="px-3 py-2.5 rounded-lg text-sm text-slate-300 hover:text-white hover:bg-white/5">GitHub</a>
+      </div>
+    </nav>
   </header>
   <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 grid lg:grid-cols-[16rem_minmax(0,1fr)] xl:grid-cols-[16rem_minmax(0,1fr)_13rem] gap-8">
     <aside class="ref-side"><details class="lg:open-always" open>
 <summary class="lg:hidden">Reference pages</summary>
 <nav class="ref-nav" aria-label="Reference">
 <a href="./" class="ref-nav-home">All reference pages</a>
+<p class="ref-nav-cat">Handbook</p>
+<ul>
+<li><a href="handbook.html">ojas guide</a></li>
+<li><a href="handbook-for-ai-agents.html">Field guide for AI coding agents</a></li>
+<li><a href="handbook-getting-started.html">Getting started with ojas</a></li>
+<li><a href="handbook-limitations-and-known-issues.html">Limitations and known issues</a></li>
+<li><a href="handbook-specifications.html">ojas specifications: the contracts in one place</a></li>
+<li><a href="handbook-using-ojas.html">Using ojas: a feature guide</a></li>
+<li><a href="handbook-why-ojas.html">Why ojas</a></li>
+</ul>
 <p class="ref-nav-cat">Design and contracts</p>
 <ul>
 <li><a href="adapter-checkpoint.html">Adapter checkpoint, layout version 1</a></li>
@@ -152,9 +176,11 @@
 <p><code>ojas-data</code> provides token streaming from pre-tokenized binary datasets, image dataset ingestion (MNIST, CIFAR-10), counter-based deterministic pseudo-random number generators, and GPT-2 byte-pair encoding (BPE) tokenization routines.</p>
 <hr>
 <h2 id="data-pipeline-architecture">Data Pipeline Architecture <a class="anchor" href="#data-pipeline-architecture" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" aria-labelledby="diagram-1-title"><pre class="mermaid">flowchart TD
+    accTitle: ojas-data ingestion, sampling, and batching pipeline
+    accDescr: Connects on-disk FineWeb token binaries, headerless windows, and MNIST or CIFAR-10 image sets through token validation, deterministic CounterRng, BPE mapping, and batch samplers to produce u32 token and f32 image training batches.
     subgraph Storage[&#34;On-Disk Dataset Sources&#34;]
-        FineWeb[&#34;FineWeb Binary Files (.bin)\n- 256-byte header with magic\n- Stream of u16 or u32 token IDs&#34;]
+        FineWeb[&#34;FineWeb Binary Files (.bin)\n- 1,024-byte header (256 little-endian i32 words) with magic\n- Stream of u16 or u32 token IDs&#34;]
         RawWindows[&#34;Headerless Token Windows (u16 or u32)&#34;]
         Images[&#34;Image Datasets\n- MNIST IDX (u8 pixel matrices)\n- CIFAR-10 Binary (3x32x32 CHW u8)&#34;]
     end
@@ -180,12 +206,14 @@
     BPE -.-&gt; Tokens
     Tokens --&gt; Sampler
     Sampler --&gt; OutTokens
-    ImageEngine --&gt; OutImages</pre></figure>
+    ImageEngine --&gt; OutImages</pre><figcaption id="diagram-1-title">ojas-data ingestion, sampling, and batching pipeline</figcaption></figure>
 <p><code>BatchSampler</code> covers <code>W = (len - 1) / T</code> windows; window <code>k</code> is tokens <code>[kT, kT + T]</code>, <code>x</code> its first <code>T</code> and <code>y</code> its last <code>T</code>. Each epoch visits every window once in an order keyed by <code>(seed, epoch)</code> (a Feistel permutation over <code>CounterRng</code>, so no per-epoch table). A batch that runs past the end of an epoch continues into the next one. The checkpoint&#39;s <code>DataCursor</code> stores the epoch in <code>shard</code> and the next window&#39;s ordinal in <code>token_index</code>. nanolab&#39;s batcher instead draws starts uniformly with replacement; this sampler does not reproduce that stream.</p>
 <p>Image datasets (<code>ImageSet::from_mnist</code>, <code>ImageSet::from_cifar10</code>) decode streamed binary pixel arrays directly under <code>Budget</code> limits, widening <code>u8</code> pixels to <code>f32</code> during <code>ImageBatchSampler::next_batch</code> in NCHW order with labels as <code>u32</code>. Pre-computed 256-entry <code>Normalization</code> tables apply channel-wise <code>(p / 255 - mean) / std</code> with zero runtime transcendental operations.</p>
 <hr>
 <h2 id="deterministic-counter-based-rng">Deterministic Counter-Based RNG <a class="anchor" href="#deterministic-counter-based-rng" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">flowchart LR
+<figure class="diagram" aria-labelledby="diagram-2-title"><pre class="mermaid">flowchart LR
+    accTitle: Deterministic counter-based SplitMix64 RNG data flow
+    accDescr: Feeds an explicit u64 seed and u64 counter state into SplitMix64 bit mixing to produce a deterministic stream of uniform floats and token indices.
     subgraph RNGState[&#34;RNG State Invariants&#34;]
         Seed[&#34;seed: u64&#34;]
         Counter[&#34;counter state: u64 (SplitMix64 state)&#34;]
@@ -201,7 +229,7 @@
 
     Seed --&gt; Permute
     Counter --&gt; Permute
-    Permute --&gt; Rands</pre></figure>
+    Permute --&gt; Rands</pre><figcaption id="diagram-2-title">Deterministic counter-based SplitMix64 RNG data flow</figcaption></figure>
 <aside class="alert alert-note"><p class="alert-title">Note</p><p>Unlike standard global RNG state (which causes nondeterministic outputs when threads interleave), counter-based RNG state evaluates purely as a function of <code>(seed, epoch, index)</code> (<code>rng.rs</code> <code>counter_stream</code>). Successive executions produce bit-identical training batches regardless of thread scheduling.</p>
 </aside>
 <hr>
@@ -228,7 +256,7 @@
 <li><a href="#defensive-countermeasures--hardening">Defensive Countermeasures &amp; Hardening</a></li>
 </ol></nav>
   </div>
-  <footer class="border-t border-white/10 bg-black py-8 mt-16 text-slate-500 text-xs">
+  <footer class="border-t border-white/10 bg-black py-8 mt-16 text-muted text-xs">
     <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex flex-col sm:flex-row items-center justify-between gap-3">
       <span class="font-mono">ojas · dual licensed MIT OR Apache-2.0</span>
       <span>Pages are rendered from the repository's markdown; <a class="underline hover:text-white" href="https://github.com/bharathvbcr/ojas/tree/main/docs" rel="noopener">the markdown is the source</a>.</span>

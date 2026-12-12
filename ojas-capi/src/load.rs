@@ -283,7 +283,13 @@ pub(crate) fn placement(f: &Fields<'_>) -> Result<Placement, String> {
         }
         DEVICE_METAL => DeviceKind::Metal,
         DEVICE_WGPU => DeviceKind::Wgpu,
-        DEVICE_CUDA => return Err(CUDA_REFUSED.to_string()),
+        DEVICE_CUDA => {
+            if crate::external::has_external_provider(DEVICE_CUDA) {
+                DeviceKind::External(DEVICE_CUDA)
+            } else {
+                return Err(CUDA_REFUSED.to_string());
+            }
+        }
         DEVICE_CPU_AUTO => {
             // A CPU session: no device probe, the host profile is its memory.
             let profile = ojas_device::probe_system();

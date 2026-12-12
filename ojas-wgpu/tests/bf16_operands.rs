@@ -9,8 +9,25 @@
 
 mod common;
 
-use common::fresh;
+use common::{data, fresh, host_budget};
+use ojas_core::{
+    f32_to_bf16, round_f32_to_bf16, BackendCore, BackendModule, DType, OjasError, Tensor,
+};
 use ojas_oracle::bf16_operands::bf16_operand_contract;
+use ojas_wgpu::WgpuBackend;
+
+fn up_bf16(g: &WgpuBackend, vals: &[f32], shape: &[usize]) -> Tensor {
+    let bits: Vec<u16> = vals.iter().map(|&v| f32_to_bf16(v)).collect();
+    let host = Tensor::from_bf16_bits(&bits, shape, host_budget()).unwrap();
+    g.upload(&host).unwrap()
+}
+
+fn nonfinite_op(r: Result<(), OjasError>) -> &'static str {
+    match r {
+        Err(OjasError::NonFinite { op }) => op,
+        other => panic!("expected NonFinite, got {other:?}"),
+    }
+}
 
 #[test]
 fn wgpu_keeps_the_bf16_operand_contract() {
@@ -22,4 +39,130 @@ fn wgpu_keeps_the_bf16_operand_contract() {
     // The CPU's 2 + 14, plus the three Bf16 tables.
     assert_eq!(r.refusals, 2 + 14 + 3);
     assert_eq!(r.non_finite, 2 * 5 + 2 * 8);
+}
+
+/// BF16 `linear_forward`, `linear_backward`, `causal_sdpa_forward`, and
+/// `causal_sdpa_backward` unpack inline and charge zero F32 widening scratch.
+#[test]
+fn bf16_linear_and_sdpa_allocate_no_widening_scratch() {
+    let g = fresh();
+    // Test both 64x64 (`gemm_tile`) and 128x128 (`gemm_big`) GEMM paths.
+    for (m, k, n) in [(32usize, 48usize, 40usize), (132, 144, 136)] {
+        let x = up_bf16(&g, &data(7100, m * k), &[m, k]);
+        let w = up_bf16(&g, &data(7101, n * k), &[n, k]);
+        let gy = up_bf16(&g, &data(7102, m * n), &[m, n]);
+        g.sync().unwrap();
+
+        let live = g.budget().live_bytes().unwrap();
+        g.budget().reset_peak();
+        let y = g.linear_forward(&x, &w).unwrap();
+        let fwd_delta = g.budget().peak_bytes() - live;
+        assert_eq!(
+            fwd_delta,
+            (m * n * 4) as u64,
+            "BF16 linear_forward [{m},{k}]x[{n},{k}] charged extra scratch"
+        );
+        drop(y);
+        g.sync().unwrap();
+
+        let live = g.budget().live_bytes().unwrap();
+        g.budget().reset_peak();
+        let (gx, gw) = g.linear_backward(&x, &w, &gy).unwrap();
+        let bwd_delta = g.budget().peak_bytes() - live;
+        assert_eq!(
+            bwd_delta,
+            ((m * k + n * k) * 4) as u64,
+            "BF16 linear_backward [{m},{k}]x[{n},{k}] charged extra scratch"
+        );
+        drop((gx, gw));
+        g.sync().unwrap();
+    }
+
+    // BF16 causal SDPA forward and backward at D=256 with GQA (H=4, Hkv=2).
+    let (b, h, hkv, t, d) = (1usize, 4usize, 2usize, 64usize, 256usize);
+    let q = up_bf16(&g, &data(7200, b * h * t * d), &[b, h, t, d]);
+    let k = up_bf16(&g, &data(7201, b * hkv * t * d), &[b, hkv, t, d]);
+    let v = up_bf16(&g, &data(7202, b * hkv * t * d), &[b, hkv, t, d]);
+    let gy = up_bf16(&g, &data(7203, b * h * t * d), &[b, h, t, d]);
+    g.sync().unwrap();
+
+    let live = g.budget().live_bytes().unwrap();
+    g.budget().reset_peak();
+    let (y, lse) = g.causal_sdpa_forward(&q, &k, &v, None).unwrap();
+    let fwd_delta = g.budget().peak_bytes() - live;
+    let expected_fwd = ((b * h * t * d + b * h * t) * 4) as u64;
+    assert_eq!(
+        fwd_delta, expected_fwd,
+        "BF16 causal_sdpa_forward charged widening scratch"
+    );
+    let y_bf16 = g.to_bf16(&y).unwrap();
+    g.sync().unwrap();
+
+    let live = g.budget().live_bytes().unwrap();
+    g.budget().reset_peak();
+    let (gq, gk, gv) = g
+        .causal_sdpa_backward(&q, &k, &v, &y_bf16, &lse, &gy, None)
+        .unwrap();
+    let bwd_delta = g.budget().peak_bytes() - live;
+    // Outputs (gq + gk + gv) plus the 2 * B * H * T row stats scratch; zero widening scratch.
+    let expected_bwd = ((b * h * t * d + 2 * b * hkv * t * d + 2 * b * h * t) * 4) as u64;
+    assert_eq!(
+        bwd_delta, expected_bwd,
+        "BF16 causal_sdpa_backward charged widening scratch"
+    );
+    drop((gq, gk, gv, y, y_bf16, lse));
+    g.sync().unwrap();
+}
+
+/// BF16 inline unpacking detects NaN and +/-Inf at `sync` on both GEMM tile
+/// sizes and on D=256 SDPA, including odd-offset BF16 views.
+#[test]
+fn bf16_inline_unpack_detects_nan_and_inf_at_sync() {
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        // Large 128x128 GEMM tile with BF16 non-finite in weight.
+        let g = fresh();
+        let (m, k, n) = (128usize, 64usize, 128usize);
+        let x = up_bf16(&g, &data(7300, m * k), &[m, k]);
+        let mut w_vals = data(7301, n * k);
+        w_vals[n * k / 2 + 3] = bad;
+        let w = up_bf16(&g, &w_vals, &[n, k]);
+        let _ = g.linear_forward(&x, &w).unwrap();
+        assert_eq!(nonfinite_op(g.sync()), "linear_forward");
+
+        // Odd-offset BF16 view with non-finite in linear_backward.
+        let gy_vals = data(7302, m * n);
+        let mut padded = vec![f32_to_bf16(1.0)];
+        padded.extend(gy_vals.iter().map(|&v| f32_to_bf16(round_f32_to_bf16(v))));
+        padded[1 + 7] = f32_to_bf16(bad);
+        let whole = g
+            .upload(&Tensor::from_bf16_bits(&padded, &[padded.len()], host_budget()).unwrap())
+            .unwrap();
+        let gy_odd = whole.view(&[m, n], &[n, 1], 2).unwrap();
+        let w_clean = up_bf16(&g, &data(7301, n * k), &[n, k]);
+        assert_eq!(gy_odd.dtype(), DType::Bf16);
+        let _ = g.linear_backward(&x, &w_clean, &gy_odd).unwrap();
+        assert_eq!(nonfinite_op(g.sync()), "linear_backward");
+
+        // D=256 SDPA forward and backward with BF16 non-finite.
+        let (b, h, t, d) = (1usize, 1usize, 32usize, 256usize);
+        let q = up_bf16(&g, &data(7400, b * h * t * d), &[b, h, t, d]);
+        let mut k_vals = data(7401, b * h * t * d);
+        k_vals[13 * d + 19] = bad;
+        let k_bad = up_bf16(&g, &k_vals, &[b, h, t, d]);
+        let v = up_bf16(&g, &data(7402, b * h * t * d), &[b, h, t, d]);
+        let _ = g.causal_sdpa_forward(&q, &k_bad, &v, None).unwrap();
+        assert_eq!(nonfinite_op(g.sync()), "causal_sdpa_forward");
+
+        let k_clean = up_bf16(&g, &data(7401, b * h * t * d), &[b, h, t, d]);
+        let (y, lse) = g.causal_sdpa_forward(&q, &k_clean, &v, None).unwrap();
+        let y_bf16 = g.to_bf16(&y).unwrap();
+        let mut gy_sdpa = data(7403, b * h * t * d);
+        gy_sdpa[7 * d + 201] = bad;
+        let gy_bad = up_bf16(&g, &gy_sdpa, &[b, h, t, d]);
+        g.sync().unwrap();
+        let _ = g
+            .causal_sdpa_backward(&q, &k_clean, &v, &y_bf16, &lse, &gy_bad, None)
+            .unwrap();
+        assert_eq!(nonfinite_op(g.sync()), "causal_sdpa_backward");
+    }
 }

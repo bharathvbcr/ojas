@@ -1,0 +1,471 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>ojas specifications: the contracts in one place · ojas reference</title>
+  <meta name="description" content="_Read at ojas d405669 plus the uncommitted working tree, 2026-11-22. Claims carry file:line evidence; where code and this page disagree, the code wins._">
+  <meta name="keywords" content="ojas, ojas specifications: the contracts in one place, rust deep learning, machine learning, pytorch alternative, neural network, autograd, tensors, metal, wgpu">
+  <meta name="author" content="Bharath Chandra Vaddaram">
+  <meta name="robots" content="index, follow">
+  <meta name="theme-color" content="#08080a">
+  <link rel="canonical" href="https://ojas.vbcr.dev/reference/handbook-specifications.html">
+  <meta property="og:type" content="article">
+  <meta property="og:site_name" content="ojas">
+  <meta property="og:url" content="https://ojas.vbcr.dev/reference/handbook-specifications.html">
+  <meta property="og:title" content="ojas specifications: the contracts in one place · ojas reference">
+  <meta property="og:description" content="_Read at ojas d405669 plus the uncommitted working tree, 2026-11-22. Claims carry file:line evidence; where code and this page disagree, the code wins._">
+  <meta property="og:image" content="https://ojas.vbcr.dev/assets/ojas-og.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="ojas specifications: the contracts in one place · ojas reference">
+  <meta property="og:locale" content="en_US">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="ojas specifications: the contracts in one place · ojas reference">
+  <meta name="twitter:description" content="_Read at ojas d405669 plus the uncommitted working tree, 2026-11-22. Claims carry file:line evidence; where code and this page disagree, the code wins._">
+  <meta name="twitter:image" content="https://ojas.vbcr.dev/assets/ojas-og.png">
+  <meta name="twitter:image:alt" content="ojas specifications: the contracts in one place · ojas reference">
+  <link rel="icon" href="../assets/favicon-32.png" type="image/png" sizes="32x32">
+  <link rel="apple-touch-icon" href="../assets/apple-touch-icon.png" sizes="180x180">
+  <link rel="manifest" href="../site.webmanifest">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Fira+Code:wght@400;500;600&family=Plus+Jakarta+Sans:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>tailwind.config={darkMode:'class',theme:{extend:{colors:{brand:{50:'#fff1f2',100:'#ffe4e6',200:'#fecdd3',300:'#fda4af',400:'#fb7185',500:'#f43f5e',600:'#e11d48',700:'#be123c',800:'#9f1239',900:'#881337',950:'#4c0519',crimson:'#ff2d55',ruby:'#d90429',flame:'#ff4b2b',glow:'#ff3366'},muted:'var(--ojas-text-muted)',accent:{fill:'var(--ojas-accent-fill)',hover:'var(--ojas-accent-fill-hover)',ink:'var(--ojas-accent-ink)'}},fontFamily:{sans:['"Plus Jakarta Sans"','system-ui','-apple-system','sans-serif'],mono:['"Fira Code"','ui-monospace','monospace']},boxShadow:{'glow-red':'0 0 35px -5px rgba(255,45,85,0.35)','glow-subtle':'0 0 20px -5px rgba(255,45,85,0.15)'}}}}</script>
+  <link rel="stylesheet" href="../assets/ojas.css">
+  <link rel="stylesheet" href="../assets/reference.css">
+  <noscript><style>@media (max-width: 639px) { #mobileNav { display: block !important; } #menuBtn { display: none !important; } }</style></noscript>
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "TechArticle",
+    "headline": "ojas specifications: the contracts in one place · ojas reference",
+    "description": "_Read at ojas d405669 plus the uncommitted working tree, 2026-11-22. Claims carry file:line evidence; where code and this page disagree, the code wins._",
+    "url": "https://ojas.vbcr.dev/reference/handbook-specifications.html",
+    "image": "https://ojas.vbcr.dev/assets/ojas-og.png",
+    "author": {
+      "@type": "Person",
+      "name": "Bharath Chandra Vaddaram",
+      "url": "https://bharath.vbcr.dev/"
+    },
+    "publisher": {
+      "@type": "Organization",
+      "name": "ojas",
+      "url": "https://ojas.vbcr.dev"
+    }
+  }
+  </script>
+</head>
+<body class="font-sans antialiased bg-[#08080a] text-slate-100 min-h-screen relative bg-grid">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="sticky top-0 z-50 glass-nav">
+    <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 min-h-16 py-2 sm:py-0 flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
+      <a href="../" class="flex items-center gap-3 shrink-0">
+        <img src="../assets/ojas-tile-512.png" alt="ojas" class="w-9 h-9" width="36" height="36">
+        <span class="text-xl font-extrabold tracking-wider font-mono text-gradient-red">ojas</span>
+      </a>
+      <nav class="hidden sm:flex flex-wrap items-center gap-1 text-sm min-w-0" aria-label="Site">
+        <a href="../#labs" class="px-2.5 py-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/5 transition">Labs</a>
+        <a href="../#benchmarks" class="px-2.5 py-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/5 transition">Benchmarks</a>
+        <a href="../#guide" class="px-2.5 py-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/5 transition">Guide</a>
+        <a href="./" class="px-2.5 py-1.5 rounded-lg text-white bg-white/10 transition" aria-current="page">Reference</a>
+        <a href="https://github.com/bharathvbcr/ojas" rel="noopener" class="px-2.5 py-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/5 transition">GitHub</a>
+      </nav>
+      <button type="button" id="menuBtn" class="ojas-control sm:hidden p-2 rounded-lg bg-white/5 hover:bg-white/10 text-slate-300 hover:text-white transition" aria-expanded="false" aria-controls="mobileNav" aria-label="Open menu">
+        <svg id="menuIconOpen" class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"></path></svg>
+        <svg id="menuIconClose" class="w-5 h-5 hidden" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path></svg>
+      </button>
+    </div>
+    <nav id="mobileNav" class="sm:hidden hidden border-t border-white/10" aria-label="Site">
+      <div class="max-w-7xl mx-auto px-4 py-3 grid grid-cols-2 gap-1">
+        <a href="../#labs" class="px-3 py-2.5 rounded-lg text-sm text-slate-300 hover:text-white hover:bg-white/5">Labs</a>
+        <a href="../#benchmarks" class="px-3 py-2.5 rounded-lg text-sm text-slate-300 hover:text-white hover:bg-white/5">Benchmarks</a>
+        <a href="../#guide" class="px-3 py-2.5 rounded-lg text-sm text-slate-300 hover:text-white hover:bg-white/5">Guide</a>
+        <a href="./" class="px-3 py-2.5 rounded-lg text-sm text-white bg-white/10" aria-current="page">Reference</a>
+        <a href="https://github.com/bharathvbcr/ojas" rel="noopener" class="px-3 py-2.5 rounded-lg text-sm text-slate-300 hover:text-white hover:bg-white/5">GitHub</a>
+      </div>
+    </nav>
+  </header>
+  <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 grid lg:grid-cols-[16rem_minmax(0,1fr)] xl:grid-cols-[16rem_minmax(0,1fr)_13rem] gap-8">
+    <aside class="ref-side"><details class="lg:open-always" open>
+<summary class="lg:hidden">Reference pages</summary>
+<nav class="ref-nav" aria-label="Reference">
+<a href="./" class="ref-nav-home">All reference pages</a>
+<p class="ref-nav-cat">Handbook</p>
+<ul>
+<li><a href="handbook.html">ojas guide</a></li>
+<li><a href="handbook-for-ai-agents.html">Field guide for AI coding agents</a></li>
+<li><a href="handbook-getting-started.html">Getting started with ojas</a></li>
+<li><a href="handbook-limitations-and-known-issues.html">Limitations and known issues</a></li>
+<li><a href="handbook-specifications.html" class="current" aria-current="page">ojas specifications: the contracts in one place</a></li>
+<li><a href="handbook-using-ojas.html">Using ojas: a feature guide</a></li>
+<li><a href="handbook-why-ojas.html">Why ojas</a></li>
+</ul>
+<p class="ref-nav-cat">Design and contracts</p>
+<ul>
+<li><a href="adapter-checkpoint.html">Adapter checkpoint, layout version 1</a></li>
+<li><a href="adaptive-resources.html">Adaptive resources audit</a></li>
+<li><a href="architecture.html">ojas Architecture &amp; System Design</a></li>
+<li><a href="backends.html">Hardware Backends &amp; Device Architecture</a></li>
+<li><a href="checkpoint-v1.html">Checkpoint v1 Specification</a></li>
+<li><a href="data-formats.html">Image data formats</a></li>
+<li><a href="dtype-policy.html">Dtype Policy (v1)</a></li>
+<li><a href="framework-design.html">Framework layer design (approved; items 1–13 landed)</a></li>
+<li><a href="io-ownership.html">Decision: ojas owns safetensors IO and checkpoints</a></li>
+<li><a href="modular-extensions.html">Modular Compute Extensions Architecture</a></li>
+<li><a href="op-coverage.html">Op Coverage — nanolab Default GPT</a></li>
+<li><a href="shape-contract.html">Shape contract: ojas_core::shapes</a></li>
+</ul>
+<p class="ref-nav-cat">Status and plans</p>
+<ul>
+<li><a href="baseline.html">p0-env Baseline</a></li>
+<li><a href="lappi-lora-mac-runbook.html">Runbook: Lappi decision-model LoRA on the M5 Pro, bf16 then quantised (2026-10-17)</a></li>
+<li><a href="metal-deferred-faults.html">Metal deferred-fault contract</a></li>
+<li><a href="pytorch-parity-plan.html">PyTorch parity plan</a></li>
+<li><a href="status.html">ojas Status &amp; Verification Matrix</a></li>
+<li><a href="status-archive-2026-10-05.html">ojas Status Archive: test runs through 2026-10-05</a></li>
+<li><a href="typed-storage-plan.html">Typed Host Storage: Plan</a></li>
+<li><a href="unification-plan.html">Unification Plan: ojas as the Training Framework, tessl as the Metal Extension</a></li>
+</ul>
+<p class="ref-nav-cat">Benchmarks</p>
+<ul>
+<li><a href="bench-cpu-vs-torch.html">CPU Reference versus PyTorch CPU Benchmarks</a></li>
+<li><a href="bench-gpu-vs-torch.html">GPU Backends versus PyTorch MPS</a></li>
+<li><a href="bench-plots.html">Benchmark Plots, Every Result Folder</a></li>
+</ul>
+<p class="ref-nav-cat">Audits</p>
+<ul>
+<li><a href="audit.html">Audit Notes &amp; Structural Defect Countermeasures</a></li>
+<li><a href="audit-close.html">Audit Close &amp; Liveness Verification</a></li>
+<li><a href="audit-cpu-hot.html">CPU hot path for one step</a></li>
+<li><a href="audit-larger-step.html">Larger-step section times</a></li>
+<li><a href="audit-phase2.html">Phase 2 audit</a></li>
+<li><a href="audit-phase3.html">Phase 3 audit</a></li>
+<li><a href="audit-resources.html">Resource governor audit</a></li>
+</ul>
+<p class="ref-nav-cat">Crates</p>
+<ul>
+<li><a href="readme.html">Project README</a></li>
+<li><a href="crate-extensions-tessl.html">extensions-tessl</a></li>
+<li><a href="crate-ojas-autograd.html">ojas-autograd</a></li>
+<li><a href="crate-ojas-capi.html">ojas-capi</a></li>
+<li><a href="crate-ojas-cluster.html">ojas-cluster</a></li>
+<li><a href="crate-ojas-core.html">ojas-core</a></li>
+<li><a href="crate-ojas-cpu.html">ojas-cpu</a></li>
+<li><a href="crate-ojas-data.html">ojas-data</a></li>
+<li><a href="crate-ojas-device.html">ojas-device</a></li>
+<li><a href="crate-ojas-gusset-engine.html">ojas-gusset-engine</a></li>
+<li><a href="crate-ojas-hip.html">ojas-hip</a></li>
+<li><a href="crate-ojas-infer.html">ojas-infer</a></li>
+<li><a href="crate-ojas-io.html">ojas-io</a></li>
+<li><a href="crate-ojas-kernels.html">ojas-kernels</a></li>
+<li><a href="crate-ojas-metal.html">ojas-metal</a></li>
+<li><a href="crate-ojas-model.html">ojas-model</a></li>
+<li><a href="crate-ojas-oracle.html">ojas-oracle</a></li>
+<li><a href="crate-ojas-qwen35.html">ojas-qwen35</a></li>
+<li><a href="crate-ojas-simd.html">ojas-simd</a></li>
+<li><a href="crate-ojas-wgpu.html">ojas-wgpu</a></li>
+</ul>
+</nav>
+</details></aside>
+    <main id="main" class="min-w-0">
+      <p class="ref-crumb"><a href="./">Reference</a> / Handbook</p>
+      <article class="prose-ojas">
+<h1 id="ojas-specifications-the-contracts-in-one-place">ojas specifications: the contracts in one place <a class="anchor" href="#ojas-specifications-the-contracts-in-one-place" aria-label="Link to this section">#</a></h1>
+<p>_Read at ojas d405669 plus the uncommitted working tree, 2026-11-22. Claims carry file:line evidence; where code and this page disagree, the code wins._</p>
+<p>This page summarizes each normative contract of ojas, names the code and tests that enforce it, and links the canonical document. It does not restate counts, coverage tables or benchmark numbers; those drift, so it links <a href="op-coverage.html">op-coverage.md</a>, <a href="status.html">status.md</a> and <a href="https://github.com/bharathvbcr/ojas/blob/main/docs/data/test-runs.json" rel="noopener">test-runs.json</a> instead. The other guide pages are <a href="handbook.html">README.md</a>, <a href="handbook-why-ojas.html">why-ojas.md</a>, <a href="handbook-getting-started.html">getting-started.md</a>, <a href="handbook-using-ojas.html">using-ojas.md</a>, <a href="handbook-limitations-and-known-issues.html">limitations-and-known-issues.md</a> and <a href="handbook-for-ai-agents.html">for-ai-agents.md</a>.</p>
+<p>Paths are relative to the ojas repository root unless they start with <code>../tessl</code> or <code>../../devtools/gusset</code>. Labels: a claim with a path:line was read at that line; &#34;(inferred)&#34; means read from code but not run; &#34;(unverified)&#34; means not checked. No test was run for this page (no cargo, no GPU), so &#34;pinned by&#34; means &#34;a test of that name exists and asserts it&#34;, not &#34;it passed today&#34;. Passing runs are recorded in <a href="https://github.com/bharathvbcr/ojas/blob/main/docs/data/test-runs.json" rel="noopener">test-runs.json</a>.</p>
+<h2 id="contract-index">Contract index <a class="anchor" href="#contract-index" aria-label="Link to this section">#</a></h2>
+<div class="table-wrap"><table>
+<thead><tr><th>#</th><th>Contract</th><th>Normative owner (code)</th><th>Canonical doc</th></tr></thead>
+<tbody>
+<tr><td>1</td><td>Backend trait</td><td><code>ojas-core/src/backend.rs</code></td><td><a href="https://github.com/bharathvbcr/ojas/blob/main/AGENTS.md" rel="noopener">AGENTS.md</a>, <a href="backends.html">backends.md</a></td></tr>
+<tr><td>2</td><td>Error model</td><td><code>ojas-core/src/error.rs</code></td><td>doc comments in <code>error.rs</code></td></tr>
+<tr><td>3</td><td>Numerics</td><td><code>ojas-core/src/backend.rs</code>, <code>ojas-cpu</code></td><td><a href="dtype-policy.html">dtype-policy.md</a>, <code>ojas-cpu/src/lib.rs</code> docs</td></tr>
+<tr><td>4</td><td>Dtype policy</td><td><code>ojas-core/src/dtype.rs</code>, <code>autocast.rs</code></td><td><a href="dtype-policy.html">dtype-policy.md</a></td></tr>
+<tr><td>5</td><td>Shape contract</td><td><code>ojas-core/src/shapes.rs</code></td><td><a href="shape-contract.html">shape-contract.md</a></td></tr>
+<tr><td>6</td><td>Memory Budget</td><td><code>ojas-core/src/budget.rs</code></td><td><code>budget.rs</code> docs (<a href="adaptive-resources.html">adaptive-resources.md</a> is an audit log)</td></tr>
+<tr><td>7</td><td>Checkpoint v1 and adapter checkpoint</td><td><code>ojas-core/src/checkpoint.rs</code>, <code>ojas-io</code>, <code>ojas-model/src/qwen35/adapters.rs</code></td><td><a href="checkpoint-v1.html">checkpoint-v1.md</a>, <a href="adapter-checkpoint.html">adapter-checkpoint.md</a></td></tr>
+<tr><td>8</td><td>Data formats</td><td><code>ojas-data/src/image.rs</code>, <code>tokens.rs</code></td><td><a href="data-formats.html">data-formats.md</a> (images only), <a href="crate-ojas-data.html">ojas-data/README.md</a></td></tr>
+<tr><td>9</td><td>IO ownership</td><td><code>ojas-io</code></td><td><a href="io-ownership.html">io-ownership.md</a></td></tr>
+<tr><td>10</td><td>C ABI and Go API</td><td><code>ojas-gusset-engine</code>, <code>ojas-capi</code>, <code>go/</code></td><td><a href="crate-ojas-capi.html">ojas-capi/README.md</a>, <a href="https://github.com/bharathvbcr/ojas/blob/main/go/README.md" rel="noopener">go/README.md</a></td></tr>
+<tr><td>11</td><td>Unsafe-code policy</td><td>per-crate lint lines</td><td><a href="https://github.com/bharathvbcr/ojas/blob/main/AGENTS.md" rel="noopener">AGENTS.md</a> &#34;Safe Rust&#34;</td></tr>
+<tr><td>12</td><td>MSRV and toolchain</td><td><code>Cargo.toml</code>, CI</td><td><a href="https://github.com/bharathvbcr/ojas/blob/main/AGENTS.md" rel="noopener">AGENTS.md</a> &#34;Commands&#34;</td></tr>
+</tbody></table></div>
+<p>Cross-cutting invariants (from <a href="https://github.com/bharathvbcr/ojas/blob/main/AGENTS.md" rel="noopener">AGENTS.md</a> &#34;Invariants a change must keep&#34;): no silent fallback, exact means bit-identical, budgets refuse and never clamp, validate at the boundary, no generic logic in an extension. The sections below attach each to its enforcement.</p>
+<hr>
+<h2 id="1-backend-trait">1. Backend trait <a class="anchor" href="#1-backend-trait" aria-label="Link to this section">#</a></h2>
+<p><strong>Normative statement.</strong> A backend implements the capability traits that <code>Backend</code> aggregates. Every op that a backend has not implemented refuses with <code>OjasError::Unsupported</code> (op name, backend id, &#34;no CPU fallback&#34;); it never computes on the host behind the caller&#39;s back. Every wrapper that must forward the whole trait (<code>&amp;B</code>, <code>Arc&lt;B&gt;</code>, the admission <code>Gated</code> wrapper, test probes; the <code>Autocast</code> wrapper in <code>autocast.rs</code> does not use the macro, and the doc comment at <code>ojas-core/src/backend.rs:2941-2950</code> does not list it) is generated from one method list, <code>with_backend_methods!</code>, so a wrapper cannot silently run a trait default in place of the wrapped backend&#39;s override.</p>
+<p>Structure (not what older docs say, see Doc drift): the methods live in four capability traits, <code>BackendCore</code> (residency, numerics, casts, autocast region; <code>ojas-core/src/backend.rs:933</code>), <code>BackendFloat</code> (ojas-core/src/backend.rs:1196), <code>BackendInt</code> (ojas-core/src/backend.rs:1670) and <code>BackendModule</code> (ojas-core/src/backend.rs:1766). <code>Backend</code> itself has no methods of its own: <code>pub trait Backend: BackendFloat + BackendInt + BackendModule {}</code> with a blanket impl (ojas-core/src/backend.rs:2935-2939).</p>
+<p>Defaults refuse. Example of the pattern (<code>ojas-core/src/backend.rs:1213-1216</code>, trimmed):</p>
+<div class="code"><span class="code-lang">rust</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>fn permute(&amp;self, input: &amp;Tensor, dims: &amp;[usize]) -&gt; Result&lt;Tensor, OjasError&gt; {
+    let _ = (input, dims);
+    Err(unsupported_op(self.id(), &#34;permute&#34;))
+}</code></pre></div>
+<p>The shared constructor <code>unsupported_op</code> is at ojas-core/src/backend.rs:836. The exceptions are the residency and bookkeeping methods that have a real default: <code>numerics</code> defaults to <code>Numerics::Exact</code> (ojas-core/src/backend.rs:939-950) and <code>upload</code> has a host-backend default that itself refuses a host tensor on a non-CPU backend with <code>Unsupported</code> and another device&#39;s tensor with <code>Placement</code> (ojas-core/src/backend.rs:952-980).</p>
+<p>The list, one entry per method, <code>op</code> (gate-able computation) or <code>pure</code> (accessor, never gated); <code>with_backend_methods!</code> is at ojas-core/src/backend.rs:2956 and, for example, <code>ojas-core/src/backend.rs:2966</code> reads <code>op fn permute(&amp;self, input: &amp;$crate::Tensor, dims: &amp;[usize]) -&gt; Result&lt;$crate::Tensor, $crate::OjasError&gt;;</code>. <code>BACKEND_METHODS</code> (ojas-core/src/backend.rs:3090) is the list of names, generated from the same macro.</p>
+<p><strong>Adding a Backend method</strong> (AGENTS.md &#34;Adding a Backend method&#34;, re-checked against the code):</p>
+<ol>
+<li>Add the method to the right capability trait with a refusing default (see the structure note above; AGENTS.md says &#34;the Backend trait&#34;).
+</li>
+<li>Add it to <code>with_backend_methods!</code>. Enforced by <code>the_method_list_names_every_trait_method</code> (ojas-core/src/backend.rs:4436), which reads the trait source and fails on a missing or stale name.
+</li>
+<li>Add it to the harness lists in the same file: <code>every_call_reaches</code> (ojas-core/src/backend.rs:4107, final length assertion against <code>BACKEND_METHODS</code> near ojas-core/src/backend.rs:4709) and, if the default refuses, <code>default_framework_ops_refuse_and_sync_succeeds</code> (ojas-core/src/backend.rs:4713); and to the call table in <code>ojas-model/tests/reach/mod.rs</code> (<code>ojas-model/tests/reach/mod.rs:112</code> says the caller asserts the table covers <code>BACKEND_METHODS</code>).
+</li>
+<li>Give it an autocast class. The enforced mechanism is the table <code>SAM_AUTOCAST_POLICY</code> (<code>ojas-core/src/autocast.rs:162</code>) and the test <code>every_backend_method_has_one_autocast_policy_and_every_sam_op_follows_it</code> (<code>ojas-cpu/tests/autocast_sam_policy.rs:592</code>), which fails when a <code>Backend</code> method is in neither that table nor the test&#39;s <code>OUTSIDE_THE_SAM_SET</code> list. The module doc states the four classes: matmul-class, pointwise, reduction, data movement (<code>ojas-core/src/autocast.rs:17-26</code>).
+</li>
+<li>Put the shape validator in <code>ojas-core</code> (<code>shapes.rs</code>) and the CPU implementation in <code>ojas-cpu</code>; check it against an f64 reference or torch fixture and check the thread count does not change a bit (see section 3).
+</li>
+<li>If the op has a gradient, add the <code>Tape</code> record and op in <code>ojas-autograd/src/tape.rs</code> and a test that the tape&#39;s gradients equal the hand-chained backward calls.
+</li>
+</ol>
+<p><strong>Enforced by:</strong> the tests above; <code>ojas-metal/tests/backend_contract.rs:383</code> (<code>shape_errors_match_the_cpu_classification</code>) for cross-backend error parity; the Go-side check that no backend falls back is the C ABI&#39;s &#34;device 5 refused&#34; rule (section 10).</p>
+<p><strong>Canonical doc:</strong> <a href="https://github.com/bharathvbcr/ojas/blob/main/AGENTS.md" rel="noopener">AGENTS.md</a> &#34;Invariants&#34; and &#34;Adding a Backend method&#34;; <a href="backends.html">backends.md</a>; <a href="modular-extensions.html">modular-extensions.md</a> for the ojas/tessl/sparsl split (&#34;a backend extension only maps a Backend op onto its device&#34;).</p>
+<hr>
+<h2 id="2-error-model">2. Error model <a class="anchor" href="#2-error-model" aria-label="Link to this section">#</a></h2>
+<p><strong>Normative statement.</strong> Library code returns <code>OjasError</code> instead of panicking. The enum is <code>#[non_exhaustive]</code>; a <code>match</code> outside <code>ojas-core</code> needs a wildcard arm and must fail closed (an unknown error is never success, never weaker than the nearest known kind), per the doc comment at <code>ojas-core/src/error.rs:5-15</code>.</p>
+<div class="table-wrap"><table>
+<thead><tr><th>Variant (<code>error.rs</code>)</th><th>Returned when</th><th>Evidence</th></tr></thead>
+<tbody>
+<tr><td><code>Shape { op, detail }</code> (<code>ojas-core/src/error.rs:19</code>)</td><td>A validator finds a rank or cross-operand mismatch. Built by <code>shapes::refuse</code></td><td><code>ojas-core/src/shapes.rs:373-378</code></td></tr>
+<tr><td><code>Dtype { op, expected, got }</code> (<code>ojas-core/src/error.rs:23</code>)</td><td>An operand has a dtype the op does not take (for example <code>Bf16</code> on an op outside the matmul-class set)</td><td><a href="dtype-policy.html">dtype-policy.md</a>; check order in <a href="shape-contract.html">shape-contract.md</a></td></tr>
+<tr><td><code>OutOfRange { op, detail }</code> (<code>ojas-core/src/error.rs:28</code>)</td><td>A count or size overflows <code>usize</code>/<code>u64</code>, a step counter is <code>u64::MAX</code>, a checkpoint prefix is wrong</td><td><code>ojas-core/src/backend.rs:264-269</code> (<code>next_step</code>), <code>ojas-core/src/checkpoint.rs:31-56</code>; <code>Budget</code> adding past <code>u64::MAX</code> (<code>ojas-core/src/budget.rs:5-16</code> doc)</td></tr>
+<tr><td><code>NonFinite { op }</code> (<code>ojas-core/src/error.rs:32</code>)</td><td>A NaN or infinity reaches an op that refuses it (the CPU backend refuses non-finite operands instead of propagating them; new ops follow it)</td><td>AGENTS.md &#34;Validate at the boundary&#34;; <code>ojas-cpu/src/validate.rs:25</code>; GPU backends may report it at the next sync point (<code>ojas-capi/src/lib.rs:44-50</code> doc)</td></tr>
+<tr><td><code>UnsupportedHeadDim { head_dim, limit }</code> (<code>ojas-core/src/error.rs:39</code>)</td><td>Metal head dimension above <code>METAL_MAX_HEAD_DIM</code>; also wgpu</td><td><code>ojas-core/src/backend.rs:214-226</code>, <code>ojas-wgpu/src/backend.rs:1516</code></td></tr>
+<tr><td><code>CapacityExceeded { requested, cap, live }</code> (<code>ojas-core/src/error.rs:45</code>)</td><td>A reservation would pass the configured cap, or the allocator refused it. The cap is not lowered to fit</td><td>section 6</td></tr>
+<tr><td><code>Poisoned</code> (<code>ojas-core/src/error.rs:50</code>)</td><td>A lock was poisoned: the autocast region&#39;s shared state, or a trainer left partly updated</td><td><code>ojas-core/src/autocast.rs:358,494,502</code>; the C ABI maps it to <code>E_POISONED</code> (<code>ojas-capi/src/lib.rs:117</code>). The enum doc says no <code>Budget</code> call returns it (<code>ojas-core/src/error.rs:7-11</code>)</td></tr>
+<tr><td><code>DeviceLost { backend, detail }</code> (<code>ojas-core/src/error.rs:59</code>)</td><td>The device can no longer run work (wgpu device-lost callback, a faulted Metal command buffer or tessl&#39;s third consecutive event-wait timeout). Permanent: open a new backend</td><td><code>ojas-wgpu/src/context.rs:1057</code>, <code>ojas-metal/src/link.rs:2183-2188</code></td></tr>
+<tr><td><code>WaitTimeout { backend, waited_ms, detail }</code> (<code>ojas-core/src/error.rs:97</code>)</td><td>A device wait ran out of its budget; the work is slow, not faulted. Retryable: call <code>sync</code> again, never re-run an already-committed closure. A host lease on a mapped buffer whose wait timed out is one too (<code>FenceError::TimedOut</code> with its <code>waited_ms</code>, folded by <code>FenceError::into_ojas</code>, <code>ojas-core/src/hal.rs</code>): the lease took nothing, so the read can be repeated</td><td>built only by <code>OjasError::wait_timeout</code> (<code>ojas-core/src/error.rs:126</code>); Metal behaviour in <a href="metal-deferred-faults.html">metal-deferred-faults.md</a></td></tr>
+<tr><td><code>Backend { id, detail }</code> (<code>ojas-core/src/error.rs:102</code>)</td><td>A backend-level or tape-level contract breach with no more specific variant</td><td>for example <code>ojas-autograd/src/tape.rs:1504</code></td></tr>
+<tr><td><code>Unsupported { op, detail }</code> (<code>ojas-core/src/error.rs:107</code>)</td><td>The backend cannot run this op. There is no CPU fallback</td><td>section 1; <code>ojas-core/src/backend.rs:836</code></td></tr>
+<tr><td><code>Placement { op, expected, found }</code> (<code>ojas-core/src/error.rs:114</code>)</td><td>A tensor lives on a different device than the call needs. Nothing is copied implicitly; use <code>Tensor::to_host</code> or <code>BackendCore::upload</code></td><td><code>ojas-core/src/tensor.rs:878-885</code></td></tr>
+</tbody></table></div>
+<p>Cross-backend rule: a malformed call returns the same variant, op name and detail on every backend (section 5). A deferred fault (NaN or device loss on Metal and wgpu) is reported at the backend&#39;s next sync point, so a call that wants a definite answer ends with <code>sync</code>; the C ABI does this for every call (<code>settled</code>, <code>ojas-capi/src/lib.rs:140-150</code>).</p>
+<p><strong>Mapping across the C ABI.</strong> Only five variants have an in-band kind: <code>CapacityExceeded</code>, <code>NonFinite</code>, <code>Poisoned</code>, <code>DeviceLost</code>, <code>WaitTimeout</code>. Every other variant has none, and a variant this build does not know reaches Go as a plain error string, never as success (<code>ojas-capi/src/lib.rs:112-137</code>). A kind is chosen from the typed variant, never by reading message text.</p>
+<p><strong>Enforced by:</strong> <code>ojas-capi/src/tests.rs:1755</code> (<code>error_kinds_follow_the_ojas_error_variant</code>); <code>ojas-capi/src/lib.rs:112</code> (<code>kind_of</code> names every current variant so a new one is a decision); <code>ojas-metal/src/backend/wait_timeout_tests.rs</code> and <code>go/wait_timeout_test.go</code> for the retryable timeout.</p>
+<hr>
+<h2 id="3-numerics">3. Numerics <a class="anchor" href="#3-numerics" aria-label="Link to this section">#</a></h2>
+<p><strong>Normative statement.</strong> A backend reports one of two arithmetic contracts through <code>BackendCore::numerics</code> (<code>Numerics</code> enum, <code>ojas-core/src/backend.rs:41</code>).</p>
+<ul>
+<li><strong><code>Numerics::Exact</code>.</strong> Reductions run in ascending index order in f32, with no fused multiply-add, and the bits do not depend on the thread count (<code>ojas-core/src/backend.rs:27-40</code> doc). Parallel passes split whole rows and never split a sum; write gathers, not scatters (AGENTS.md). On the CPU <code>exp</code> is correctly rounded (<code>ojas-core/src/exp_exact.rs:40</code>) and platform-independent.
+</li>
+<li><strong><code>Numerics::Fast</code>.</strong> May fuse multiply-adds, use SIMD or a vendor BLAS, and reorder within a reduction. The bits must still not depend on the thread count, and results are compared with Exact at a stated tolerance, not bitwise.
+</li>
+</ul>
+<p><strong>Exact scope of the guarantees (read this before relying on &#34;deterministic&#34;).</strong></p>
+<div class="table-wrap"><table>
+<thead><tr><th>Claim</th><th>Holds</th><th>Does not hold</th><th>Evidence</th></tr></thead>
+<tbody>
+<tr><td>Exact on <code>CpuBackend</code>: same bits at any thread count</td><td>yes</td><td>n/a</td><td><code>ojas-cpu/tests/numerics.rs:198</code> (<code>exact_bits_do_not_depend_on_thread_count_on_parallel_shapes</code>); digests in <code>ojas-cpu/tests/exact_golden.rs</code></td></tr>
+<tr><td>Exact on CPU: same bits across platforms</td><td>every digest except <code>ce_loss</code></td><td><code>ce_loss</code>: <code>ln</code> comes from the platform libm (glibc and Apple differ), so the loss matches across thread counts, not across platforms</td><td><code>ojas-core/src/backend.rs:31-35</code>; <code>exact_golden.rs:1-43</code> (its <code>ce_loss</code> digest is checked only on Apple silicon)</td></tr>
+<tr><td>Fast on CPU: same bits at any thread count</td><td>every op except a macOS GEMM of at least <code>FAST_WHOLE_CALL_MACS</code> multiply-adds, which is one Accelerate call whose order Apple does not specify</td><td>across machines and OS builds for that GEMM</td><td><code>ojas-cpu/src/gemm.rs:134-137</code>, <code>ojas-cpu/src/lib.rs:15-62</code>; <code>numerics.rs:193</code></td></tr>
+<tr><td>Metal Exact</td><td>only the GEMMs of <code>linear_forward</code>, <code>linear_backward</code>, <code>linear_backward_input</code>, <code>linear_backward_weight</code>, <code>linear_bias_forward</code> and <code>conv2d_forward</code> run tessl&#39;s fixed-order kernels; every other op (softmax, attention, norms, GDN, losses, optimizers, elementwise) still runs its fast kernel while <code>numerics()</code> still reports <code>Exact</code></td><td>bit-identity with CPU Exact when any operand, product, partial sum or result is subnormal (the Apple GPU path flushes subnormals to zero)</td><td><code>ojas-metal/src/backend.rs:305-339</code> doc; pinned by <code>exact_numerics_dispatches_fixed_order_only_for_the_documented_ops</code> and <code>metal_exact_matches_cpu_exact_except_for_flushed_subnormals</code> (<code>ojas-metal/src/device.rs:7340</code>)</td></tr>
+<tr><td>wgpu</td><td>reports <code>Fast</code> unconditionally</td><td>any Exact request</td><td><code>ojas-wgpu/src/backend.rs:1751</code></td></tr>
+</tbody></table></div>
+<p>Traps:</p>
+<ul>
+<li>The trait default is <code>Exact</code> (<code>ojas-core/src/backend.rs:939-950</code>) but <code>CpuBackend::new</code> and <code>with_threads</code> start at <code>Fast</code> (<code>ojas-cpu/src/backend.rs:116-131</code>); opt in with <code>with_numerics(Numerics::Exact)</code> (<code>ojas-cpu/src/backend.rs:135</code>). Golden tests, gradient checks and bit-identity checks select Exact explicitly.
+</li>
+<li><code>GemmProvider::select</code> never returns MPS, MLX or Accelerate for Exact (<code>ojas-core/src/backend.rs:78-96</code>); Exact on Metal is <code>TesslFixedOrder</code>, on the other backends <code>CpuReference</code>.
+</li>
+<li>Muon&#39;s Nesterov blend and parameter update are one <code>mul_add</code> per value under both tiers, to match torch&#39;s fused <code>add(.., alpha=..)</code> (<code>ojas-cpu/src/lib.rs:30-32</code>).
+</li>
+<li>Across the C ABI, numerics is selectable only for CPU sessions (<code>ojas-capi/src/load.rs:313-321</code>; <code>go/api.go:180-190,213</code>); Metal and wgpu refuse a choice.
+</li>
+<li>No claim here covers training across machines, GPU backends other than the Metal GEMM set, or a checkpoint resumed on a different backend. Reproduction at the loop level is a data-cursor and RNG property (section 7), not a numerics one.
+</li>
+</ul>
+<p><strong>Canonical doc:</strong> doc comments at <code>ojas-cpu/src/lib.rs:1-62</code> (the Fast-versus-Exact tolerance table) and <code>ojas-metal/src/backend.rs:305-339</code>; <a href="dtype-policy.html">dtype-policy.md</a>; <a href="metal-deferred-faults.html">metal-deferred-faults.md</a>.</p>
+<hr>
+<h2 id="4-dtype-policy">4. Dtype policy <a class="anchor" href="#4-dtype-policy" aria-label="Link to this section">#</a></h2>
+<p><strong>Normative statement.</strong> <code>DType</code> is <code>F32</code>, <code>Bf16</code>, <code>F16</code>, <code>U32</code> (<code>ojas-core/src/dtype.rs:5-10</code>). Storage and master weights are f32; <code>F16</code> exists for checkpoint compatibility and v1 training does not compute in it. <code>Bf16</code> is a kernel input only on the matmul-class ops (<code>linear_*</code>, <code>causal_sdpa_*</code>, <code>attention_*</code>, <code>conv2d_forward</code>; the tied embedding table and fused-CE weight are the exception); any other op refuses it with <code>OjasError::Dtype</code>. A <code>Bf16</code> operand is widened (<code>bits &lt;&lt; 16</code>) and accumulates in f32 unless Metal bf16 accumulation is on. An <code>AutocastMode::Bf16</code> region (<code>ojas-core/src/autocast.rs:57</code>) rounds copies of operands in f32 storage; the optimizer, the loss sum and <code>accumulate_grad</code> stay outside it. Token ids are <code>u32</code>; <code>ignore_index</code> is <code>Option&lt;u32&gt;</code> (<code>ojas-core/src/backend.rs:2755</code>). Every bf16 conversion keeps a NaN&#39;s sign and top payload bits and sets the quiet bit (<code>ojas_core::f32_to_bf16</code>, <code>ojas-core/src/autocast.rs:89</code>).</p>
+<p>Three epsilons are never interchangeable: <code>RMS_NORM_EPS = 1e-6</code> (<code>ojas-core/src/backend.rs:125</code>), <code>CLIP_GRAD_NORM_EPS = 1e-6</code> (<code>ojas-core/src/backend.rs:132</code>), <code>ADAMW_EPS = 1e-8</code> (an <code>f64</code>, <code>ojas-core/src/backend.rs:173</code>). Muon&#39;s Newton-Schulz precision is <code>Ns5Precision</code> (<code>ojas-core/src/backend.rs:569</code>), f32 by default.</p>
+<p>Metal bf16 accumulation is opt-in: <code>MetalBackend::with_bf16_accumulation(true)</code> (<code>ojas-metal/src/backend.rs:350</code>), <code>set_bf16_accumulation</code> (<code>ojas-metal/src/backend.rs:356</code>), <code>bf16_accumulation</code> (<code>ojas-metal/src/backend.rs:361</code>). Every backend accumulates in f32 by default.</p>
+<p><strong>Enforced by:</strong> <code>ojas-metal/tests/bf16_accumulation.rs</code> (step-by-step round-to-nearest-even reference models); <code>ojas-oracle/src/bf16_operands.rs</code> (a bf16-exact operand gives the bits of its f32 twin on every backend that reports <code>bf16_operands()</code>, <code>ojas-core/src/backend.rs:1111</code>); the autocast policy test in section 1.</p>
+<p><strong>Canonical doc:</strong> <a href="dtype-policy.html">dtype-policy.md</a>. Its tables are long and carry dated decisions; use it for the per-op bf16 list rather than copying it.</p>
+<hr>
+<h2 id="5-shape-contract">5. Shape contract <a class="anchor" href="#5-shape-contract" aria-label="Link to this section">#</a></h2>
+<p><strong>Normative statement.</strong> Every <code>Backend</code> op has one pure validator <code>*_dims(...)</code> in <code>ojas-core/src/shapes.rs</code> (81 <code>pub fn …_dims</code> there when counted on 2026-11-22; the spatial ones are in <code>ojas_core::spatial</code>). A validator reads only dtype and shape metadata and returns a dims struct. A backend calls it before it reserves budget, copies an input, checks placement or dispatches. So a malformed call returns the same variant, op name and detail on every backend, whatever the budget holds, and a malformed call charges nothing.</p>
+<p>Check order inside each validator: each operand in argument order (dtype else <code>Dtype</code>; a zero axis else <code>Shape &#34;empty tensor&#34;</code>; counts that overflow <code>usize</code> else <code>OutOfRange</code>), then scalars the layout depends on (RMSNorm <code>eps</code>, else <code>NonFinite</code>), then ranks and cross-operand equalities else <code>Shape</code>, then derived output sizes. Not in the validators and left to each backend afterwards: placement and contiguity, NaN scans, token-id range and the all-ignored check, optimizer and clip scalars, device limits. Example: <code>linear_forward_dims</code> (<code>ojas-core/src/shapes.rs:631-635</code>) runs <code>matmul_operands</code> then <code>linear_dims</code>; <code>CpuBackend::linear_forward</code> calls it first (<code>ojas-cpu/src/backend.rs:915</code>).</p>
+<p><strong>Enforced by (the &#34;shape first&#34; gates, each run under <code>Budget::new(0)</code>, under a cap that holds the inputs but not the output, and with a NaN operand):</strong></p>
+<div class="table-wrap"><table>
+<thead><tr><th>Backend</th><th>Gate</th></tr></thead>
+<tbody>
+<tr><td>CPU</td><td><code>ojas-cpu/tests/shape_first.rs</code>, <code>ojas-cpu/tests/shape_first_heavy.rs</code></td></tr>
+<tr><td>Metal</td><td><code>ojas-metal/tests/shape_first.rs</code>; classification parity <code>ojas-metal/tests/backend_contract.rs:383</code></td></tr>
+<tr><td>wgpu</td><td><code>ojas-wgpu/tests/shape_first.rs</code></td></tr>
+</tbody></table></div>
+<p><strong>Canonical doc:</strong> <a href="shape-contract.html">shape-contract.md</a> (decisions D1-D17 and the operand-order table). Its per-backend line references are labelled approximate by the doc itself.</p>
+<hr>
+<h2 id="6-memory-budget">6. Memory Budget <a class="anchor" href="#6-memory-budget" aria-label="Link to this section">#</a></h2>
+<p><strong>Normative statement.</strong> Outputs and scratch are charged to a <code>Budget</code> before they are allocated. A request that would pass the cap is <code>OjasError::CapacityExceeded { requested, cap, live }</code>; the request is never shrunk to fit and the cap is never raised (&#34;refuse, don&#39;t clamp&#34;). <code>Budget::try_reserve</code> (<code>ojas-core/src/budget.rs:289</code>) returns a <code>Reservation</code> that releases on drop; a request of 0 returns a reservation and charges nothing; the call does not touch the allocator. Adding past <code>u64::MAX</code> is <code>OutOfRange</code> and never wraps the counter (<code>ojas-core/src/budget.rs:5-16</code>).</p>
+<p>Details a caller may rely on:</p>
+<ul>
+<li><strong>Hierarchy.</strong> <code>Budget::child(cap)</code> (<code>ojas-core/src/budget.rs:100</code>) charges itself and then each ancestor; a read-only check of the whole chain happens first, so a refusal moves no counter and raises no peak, and an ancestor that refuses late rolls back the levels already charged (<code>ojas-core/src/budget.rs:289-345</code> and the struct doc).
+</li>
+<li><strong>Preflight.</strong> <code>check_room</code> (<code>ojas-core/src/budget.rs:257</code>) answers like <code>try_reserve</code> and charges nothing; it reads one moment, so a later charge can still be refused.
+</li>
+<li><strong>Trim before refusing.</strong> On a <code>CapacityExceeded</code>, if the request could ever fit (<code>can_ever_fit</code>), <code>try_reserve</code> calls the registered <code>BudgetTrimHandler</code>s (idle pool memory) and retries once per handler; a request larger than a cap on any level is refused without trimming (<code>ojas-core/src/budget.rs:289-317</code>). This is the one place a refusal is retried; the cap itself never moves.
+</li>
+<li><strong>Peaks and readbacks.</strong> <code>peak_bytes</code>, <code>reset_peak</code>, <code>device_readbacks</code> (<code>ojas-core/src/budget.rs:201-240</code>).
+</li>
+<li><strong>Charged containers.</strong> <code>Scratch&lt;T&gt;</code> keeps a <code>Vec</code> charged for its lifetime and <code>try_alloc</code>/<code>try_extend</code> release on a short append.
+</li>
+</ul>
+<p><strong>Enforced by (unit tests in the same file):</strong> <code>cap_is_exact_and_refusal_does_not_charge</code> (<code>ojas-core/src/budget.rs:652</code>), <code>zero_cap_and_u64_edges</code> (<code>ojas-core/src/budget.rs:824</code>), <code>concurrent_reserve_release_never_exceeds_cap_or_leaks</code> (<code>ojas-core/src/budget.rs:867</code>), <code>child_charges_child_first_and_a_refusal_leaves_nothing</code> (<code>ojas-core/src/budget.rs:922</code>), <code>a_refused_charge_raises_no_peak_on_any_level</code> (<code>ojas-core/src/budget.rs:1163</code>), <code>a_three_level_tree_never_overcommits_and_drains_to_zero</code> (<code>ojas-core/src/budget.rs:1225</code>), <code>trim_handler_recovers_headroom_on_capacity_exceeded</code> (<code>ojas-core/src/budget.rs:1293</code>). Backend-level: the shape-first sweeps in section 5 check that a refused call charges nothing; <code>ojas-cpu/tests/redteam_linear_budget.rs</code> and <code>ojas-cpu/tests/governor.rs</code> exist for CPU budget behaviour (names only, contents not read).</p>
+<p><strong>Process level.</strong> The C ABI draws every session&#39;s budget from one process-wide root: <code>DEFAULT_MEMORY_CEILING_BYTES</code> is 1 GiB (<code>ojas-capi/src/session.rs:24</code>) unless the machine&#39;s hard limit is smaller, <code>DEFAULT_BUDGET_BYTES</code> per session is 1 GiB (<code>ojas-capi/src/load.rs:64</code>), and <code>SESSION_CAP</code> is 64 (<code>ojas-capi/src/session.rs:15</code>). <code>OP_SET_MEMORY_CEILING</code> is refused for 0 and while any model is open (<code>ojas-capi/src/engine.rs:67-70</code> doc). The Rust heap ceiling for tests, <code>ojas_set_heap_ceiling</code>, is separate: it makes a single allocation of at least <code>HEAP_CEILING_MIN_REQUEST</code> (1 MiB) fail so that infallible allocations on engine paths show up as aborts (<code>ojas-gusset-engine/src/lib.rs:36-44,105</code>).</p>
+<p><strong>Canonical doc:</strong> the doc comments in <code>budget.rs</code>. <a href="adaptive-resources.html">adaptive-resources.md</a> is a dated audit log of host probing and <code>ResourcePlan</code> with decisions (&#34;defaults are unchanged&#34;); it is evidence, not the contract. Its fixed-size inventory (finding A8) is a snapshot.</p>
+<hr>
+<h2 id="7-checkpoint-format-v1-and-the-adapter-checkpoint">7. Checkpoint format v1 and the adapter checkpoint <a class="anchor" href="#7-checkpoint-format-v1-and-the-adapter-checkpoint" aria-label="Link to this section">#</a></h2>
+<h3 id="7a-checkpoint-v1-nanolab-trainer">7a. Checkpoint v1 (nanolab trainer) <a class="anchor" href="#7a-checkpoint-v1-nanolab-trainer" aria-label="Link to this section">#</a></h3>
+<p><strong>Normative statement.</strong> A little-endian file whose first 12 bytes are the magic <code>OJAS0001</code> (<code>CHECKPOINT_MAGIC</code>, <code>ojas-core/src/checkpoint.rs:11</code>) and the u32 version 1 (<code>CHECKPOINT_VERSION</code>, <code>ojas-core/src/checkpoint.rs:13</code>). A short prefix, wrong magic or other version is <code>OjasError::OutOfRange { op: &#34;read_prefix&#34;, .. }</code> (<code>ojas-core/src/checkpoint.rs:31-56</code>). The body, in order: length-prefixed config bytes, 32-byte tokenizer hash, 20-byte git sha, <code>step</code> u64, data cursor (<code>shard</code> = epoch, <code>token_index</code> = ordinal of the next window within that epoch), length-prefixed <code>rng_state</code>, then four named-tensor sections (weights, Muon momentum, AdamW first and second moments), each a length-prefixed array of records (name, dtype tag, rank, shape, byte offset, payload length, payload; tags 0=F32, 1=Bf16, 2=F16, 3=U32, <code>DType::tag</code> at <code>ojas-core/src/dtype.rs:21-27</code>). The reader refuses truncation at any field boundary (<code>ojas_io::IoError</code> &#34;truncated checkpoint&#34;, <code>ojas-io/src/checkpoint.rs:329,338,365,410</code>; there is no <code>OjasError</code> variant for it) and bytes after the last section (<code>ojas-io/src/checkpoint.rs:214-215</code>).</p>
+<p>The trainer&#39;s <code>rng_state</code> is 16 bytes: version u32 = 1, generator u32 = 1 (4-round Feistel over SplitMix64), seed u64 (<code>ojas-data/src/sampler.rs:44,51,70</code>). Resume decodes it exactly and refuses a different length, an unknown version or generator, a seed different from the caller&#39;s <code>data_seed</code>, or an empty state. <code>next_step</code> refuses <code>u64::MAX</code> so the step cannot wrap (<code>ojas-core/src/backend.rs:264</code>). The reader accepts any u64 step (<code>ojas-io/src/checkpoint.rs:204</code>).</p>
+<p>A trainer checkpoint directory is written to a staging sibling and swapped in whole (<code>ojas_io::replace_dir_with_if</code>, <code>ojas-io/src/replace.rs:320</code>) and <code>Trainer::save</code> (<code>ojas-model/src/checkpoint.rs:529</code>) checks free space first. Device tensors are read back one whole tensor at a time (no ranged readback exists in <code>Backend</code>); <code>save_fits_in_one_tensor_plus_one_readback_piece_of_host_headroom</code> pins the host bound (<code>ojas-model/tests/checkpoint.rs:432</code>).</p>
+<p><strong>Enforced by:</strong> <code>ojas-core/src/checkpoint.rs:133</code> (<code>every_truncation_and_corruption_is_refused</code>), <code>ojas-io/src/checkpoint.rs:487</code> (<code>checkpoint_round_trip_and_truncated_file</code>), <code>ojas-io/tests/read_checkpoint_open.rs</code>, <code>ojas-io/tests/replace_dir*.rs</code>. API: <code>write_checkpoint</code> (<code>ojas-io/src/checkpoint.rs:18</code>), <code>read_checkpoint</code> (<code>ojas-io/src/checkpoint.rs:55</code>), <code>checkpoint_file_len</code> (<code>ojas-io/src/checkpoint.rs:37</code>).</p>
+<p><strong>Canonical doc:</strong> <a href="checkpoint-v1.html">checkpoint-v1.md</a>.</p>
+<h3 id="7b-adapter-checkpoint-qwen35-tape-lora-track">7b. Adapter checkpoint (Qwen3.5 Tape LoRA track) <a class="anchor" href="#7b-adapter-checkpoint-qwen35-tape-lora-track" aria-label="Link to this section">#</a></h3>
+<p><strong>Normative statement.</strong> Layout version 1 (<code>ADAPTER_LAYOUT_VERSION</code>, <code>ojas-model/src/qwen35/adapters.rs:71</code>) is a directory of exactly two files, <code>adapters.safetensors</code> and <code>moments.safetensors</code> (<code>ojas-model/src/qwen35/adapters.rs:73-75</code>), written to a staging sibling and swapped in whole. Entries are f32, named <code>&lt;module&gt;.lora_A.weight</code> / <code>&lt;module&gt;.lora_B.weight</code> or one of five fixed host-entry names; any other name is <code>AdapterError::UnknownEntryName</code> on save and on read (<code>ojas-model/src/qwen35/adapters.rs:173,691,1208</code>). All scalars are safetensors metadata strings under <code>ojas.adapter.*</code> (layout, step, payload FNV-1a 64 hash, pair hash binding the moments file to its adapters file, rng state, consumed digest, base sha256 and file name, LoRA rank and alpha, optional quantizer record). A non-zero LoRA dropout refuses to save (<code>AdapterError::Dropout</code>, <code>ojas-model/src/qwen35/adapters.rs:811</code>). Read refuses, before interpreting anything else, an unreadable or truncated file and any layout version other than 1; it then checks metadata and compares base identity, rank, alpha, entry names and shapes against what the resume expects. A change to a name, shape, dtype, metadata key or its meaning or to the hash is a new layout version; the optional <code>ojas.adapter.quant.storage</code> and <code>.bits</code> keys are the one extension, and absence means what layout 1 always meant.</p>
+<p><strong>Enforced by:</strong> <code>ojas-model/tests/qwen35_adapters.rs</code> (for example <code>resume_refuses_a_different_frozen_base</code> <code>ojas-model/tests/qwen35_adapters.rs:372</code>, <code>resume_refuses_a_different_lora_rank_or_alpha</code> <code>ojas-model/tests/qwen35_adapters.rs:533</code>, <code>resume_refuses_missing_extra_and_misshapen_entries</code> <code>ojas-model/tests/qwen35_adapters.rs:550</code>, <code>resume_refuses_an_extra_entry_in_the_moments_file</code> <code>ojas-model/tests/qwen35_adapters.rs:598</code>), <code>qwen35_adapters_adversarial.rs</code>, and <code>ojas-model/tests/qwen35_q8_refusals.rs:618</code> (<code>a_fake_quant_checkpoint_writes_exactly_the_legacy_keys</code>). Writer and reader: <code>write_adapter_checkpoint</code> (<code>ojas-model/src/qwen35/adapters.rs:809</code>), <code>read_adapter_checkpoint</code> (<code>ojas-model/src/qwen35/adapters.rs:1059</code>). It is not Checkpoint v1; a LoRA training run&#39;s directory also holds the loop&#39;s own <code>trainer.json</code> and <code>host.f32</code> (<code>ojas-train/src/lappi/trainer.rs</code>, per the doc; format name <code>qd-train-checkpoint-v2</code> not re-checked).</p>
+<p><strong>Canonical doc:</strong> <a href="adapter-checkpoint.html">adapter-checkpoint.md</a>; the doc says &#34;where this page and the code disagree, the code wins.&#34;</p>
+<hr>
+<h2 id="8-data-formats">8. Data formats <a class="anchor" href="#8-data-formats" aria-label="Link to this section">#</a></h2>
+<p><strong>Normative statement.</strong></p>
+<ul>
+<li><em>Image sets</em> (<code>ojas-data/src/image.rs</code>): MNIST idx (big-endian; images magic <code>0x00000803</code>, <code>MNIST_IMAGES_MAGIC</code> at <code>ojas-data/src/image.rs:22</code>) and CIFAR-10 binary (3073-byte records, <code>CIFAR10_RECORD_BYTES</code> at <code>ojas-data/src/image.rs:26</code>). Std-only code; PNG and JPEG are not supported. Every malformed input is a typed <code>ImageError</code> (<code>BadMagic</code>, <code>BadDtype</code>, <code>DimensionOverflow</code>, <code>Truncated</code>, <code>TrailingBytes</code>, <code>CountMismatch</code>, <code>Empty</code>, <code>LabelOutOfRange</code>, <code>OverBudget</code>; enum near <code>ojas-data/src/image.rs:45-59</code>) and none panics. Sizes are checked against the stream length and then the budget before any payload is read.
+</li>
+<li><em>Token bins</em> (<code>ojas-data/src/tokens.rs</code>, not covered by data-formats.md): headerless little-endian <code>u16</code> or <code>u32</code> streams (a length that is not a whole number of tokens is an error, the prefix is not returned) or FineWeb files with a 256 x i32 header (<code>FINEWEB_HEADER_BYTES</code>, <code>ojas-data/src/tokens.rs:18</code>), magic 20240520 version 1 for <code>u16</code> and 20240801 version 7 or 1 for <code>u32</code> (<code>ojas-data/src/tokens.rs:14-17</code>); any other magic, a negative count, an overflow or a file length that is not exactly header plus tokens is an error. Reads are positioned; a path that is not a regular file is refused before opening (<code>TokenBin::open</code>, <code>from_file</code>).
+</li>
+<li><em>Sampler and cursor</em>: <code>DataCursor { shard, token_index }</code> is shared by the checkpoint and the sampler; resume from a cursor is bit-identical, across epoch boundaries too (the image sampler claim is from data-formats.md, not re-run).
+</li>
+</ul>
+<p><strong>Enforced by:</strong> <code>ojas-data/tests/image.rs</code>, <code>ojas-data/tests/u32_tokens.rs</code>, <code>ojas-data/tests/sampler.rs</code>, <code>ojas-data/tests/sampler_alloc_count.rs</code> (file names; a spot check of contents was not done).</p>
+<p><strong>Canonical doc:</strong> <a href="data-formats.html">data-formats.md</a> for images; for token bins and the BPE tokenizer see <a href="crate-ojas-data.html">ojas-data/README.md</a> and <a href="framework-design.html">framework-design.md</a>.</p>
+<hr>
+<h2 id="9-io-ownership">9. IO ownership <a class="anchor" href="#9-io-ownership" aria-label="Link to this section">#</a></h2>
+<p><strong>Normative statement.</strong> ojas owns safetensors, JSON and NPY IO and checkpoints. <code>ojas_io::safetensors</code>, <code>ojas_io::json</code> and <code>ojas_io::npy</code> are the canonical implementations; tessl re-exports them (<code>pub use ojas_io::npy;</code> at <code>../tessl/src/lib.rs:272</code>, <code>pub use ojas_io::safetensors;</code> at <code>../tessl/src/lib.rs:285</code>) and keeps no duplicate parser. Three differences are deliberate and live in tessl, not ojas-io: a <code>None</code> payload limit is unbounded in ojas-io but means physical memory in tessl; ojas-io supports the sub-byte float dtypes on a checked path and tessl refuses them at open; ojas-io budgets the JSON tree as it builds it (8 tree bytes per input byte plus a 64 KiB floor, <code>ojas-io/src/json.rs:43,46</code>), which is stricter than tessl&#39;s old reader and stays. Files are opened once, without following a final symlink, and re-checked against the identity the path named (<code>ojas-io/src/open.rs</code>, <code>posread.rs</code>; <code>ojas-capi/README.md</code> &#34;Security invariants&#34; 1-3). <code>ojas-io</code> is <code>#![forbid(unsafe_code)]</code> (<code>ojas-io/src/lib.rs:30</code>).</p>
+<p><strong>Enforced by:</strong> <code>ojas-io/tests/tessl_rejection_corpus.rs</code> (tessl&#39;s rejection corpus against the shared reader), <code>header_amplification.rs</code>, <code>stream_writer.rs</code>, <code>replace_dir*.rs</code>, <code>safetensors_chunks_adversarial.rs</code>.</p>
+<p><strong>Canonical doc:</strong> <a href="io-ownership.html">io-ownership.md</a> and the tessl side <code>../tessl/docs/io-ownership.md</code> (not read for this page).</p>
+<hr>
+<h2 id="10-c-abi-and-go-api">10. C ABI and Go API <a class="anchor" href="#10-c-abi-and-go-api" aria-label="Link to this section">#</a></h2>
+<p><strong>Layers.</strong> Go (<code>go/</code>, package <code>ojas</code>) -&gt; gusset (<code>../../devtools/gusset</code>, handle, jobs, ABI check) -&gt; <code>ojas-gusset-engine</code> (the only <code>staticlib</code>; archive <code>libgusset.a</code>, <code>ojas-gusset-engine/src/lib.rs:1-4</code>) -&gt; <code>ojas-capi</code> (rlib, <code>#![forbid(unsafe_code)]</code>, <code>ojas-capi/src/lib.rs:13</code>, the opcode layer).</p>
+<p><strong>ABI version constants.</strong> ojas does not define a version of its own: the version is gusset&#39;s. <code>GUSSET_ABI_VERSION = 2</code> (<code>../../devtools/gusset/crates/gusset/src/ffi/mod.rs:50</code>); Go&#39;s <code>init()</code> compares it with <code>ExpectedAbiVersion = 2</code> plus the size and alignment of the four <code>#[repr(C)]</code> types (header 40, status 48, layout 36, stats 24 bytes; <code>../../devtools/gusset/gusset.go:164-184</code>) and panics on drift. The ojas-specific versions are the payload one, <code>PROFILE_VERSION = 1</code> for opcode 16 (<code>ojas-capi/src/profile.rs:36</code>) and the opcode numbers themselves: opcode 2 is retired and never reused (<code>ojas-capi/src/engine.rs:47</code>), 0 is not registered, 5 (<code>PANIC</code>) is a test hook that stays in the default engine (<code>ojas-capi/src/engine.rs:50-57</code>). Go repeats the opcode numbers in <code>go/ffi.go:45-59</code>; there is no generated shared header (unverified that a test compares the two tables; <code>OPCODES</code> is asserted installed by <code>engine_init_installs_once_and_a_second_call_changes_nothing</code>, <code>ojas-gusset-engine/src/lib.rs:393</code>).</p>
+<p><strong>Opcode table</strong> (op, payload, result): see <code>ojas-capi/src/engine.rs:3-26</code>, which is the code-side copy and matches <code>ojas-capi/README.md</code> &#34;Opcodes&#34;. Payload codec (<code>ojas-capi/src/wire.rs:1-20</code>): fixed fields little-endian; option records are <code>count: u32</code> then <code>tag: u32, len: u32, value</code>; at most 64 fields (<code>MAX_FIELDS</code>); an unknown tag, a repeated tag, a wrong-length value, a non-UTF-8 or NUL string, and a payload with bytes left over are refused; every length is checked against the remaining bytes before anything is allocated.</p>
+<p><strong>Exported C symbols</strong> (<code>ojas-gusset-engine/src/lib.rs</code>): <code>ojas_set_heap_ceiling</code> (<code>ojas-gusset-engine/src/lib.rs:105</code>), <code>ojas_set_model_root</code> (<code>ojas-gusset-engine/src/lib.rs:113</code>), <code>ojas_engine_init</code> (<code>ojas-gusset-engine/src/lib.rs:160</code>), <code>ojas_engine_reset</code> (<code>ojas-gusset-engine/src/lib.rs:185</code>), <code>ojas_last_error_len</code> (<code>ojas-gusset-engine/src/lib.rs:197</code>), <code>ojas_copy_last_error</code> (<code>ojas-gusset-engine/src/lib.rs:208</code>), <code>ojas_take_last_error</code> (<code>ojas-gusset-engine/src/lib.rs:233</code>). Go&#39;s cgo block declares five of them (<code>go/ffi.go:3-20</code>).</p>
+<p><strong>Return codes and ownership.</strong></p>
+<div class="table-wrap"><table>
+<thead><tr><th>Rule</th><th>Statement</th><th>Evidence</th></tr></thead>
+<tbody>
+<tr><td>Return codes</td><td><code>ojas_set_model_root</code> and <code>ojas_engine_init</code> return 0 on success, -1 on a refused argument or failed install (the message goes to the last-error slot), -2 for a caught panic</td><td><code>ojas-gusset-engine/src/lib.rs:113-150,160-182</code></td></tr>
+<tr><td>Input pointers</td><td><code>ojas_set_model_root</code>: <code>ptr</code> readable for <code>len</code> bytes for the call (null only when <code>len</code> is 0); bytes are copied before return</td><td><code>ojas-gusset-engine/src/lib.rs:108-112</code> doc</td></tr>
+<tr><td>Output buffers</td><td>The caller owns <code>dst</code>; the engine copies and never stores the pointer. <code>ojas_take_last_error</code> returns the full message length even when <code>cap</code> is shorter, copies the prefix, and clears the slot only on a whole copy; it stages only the message size (reserved fallibly), 0 if that is refused</td><td><code>ojas-gusset-engine/src/lib.rs:224-268</code></td></tr>
+<tr><td>Init</td><td>The first <code>ojas_engine_init</code> clears gusset&#39;s registry then installs the ojas opcodes; later calls change nothing, from any number of threads</td><td><code>ojas-gusset-engine/src/lib.rs:152-159</code>; <code>install_engine</code>, <code>ojas-capi/src/engine.rs:93-107</code></td></tr>
+<tr><td>Reset</td><td><code>ojas_engine_reset</code> drops every session; hooks stay registered</td><td><code>ojas-gusset-engine/src/lib.rs:184-193</code></td></tr>
+<tr><td>Panics</td><td>Caught on the worker thread and poison the gusset handle until <code>Close()</code>; <code>catch_unwind</code> cannot catch aborts, OOM from infallible allocations or stack overflow</td><td><code>ojas-capi/README.md</code> &#34;Security invariants&#34; 6</td></tr>
+<tr><td>Sessions</td><td>A model id is a <code>u64</code>; two calls on one id never overlap (<code>ErrBusy</code>); 64 sessions; <code>Free</code> of an unknown id is an error; <code>Close</code> joins workers (30 s join budget) and drops every model</td><td><code>go/api.go:21-34,749-767</code>; <code>ojas-capi/src/session.rs:15</code></td></tr>
+<tr><td>Paths</td><td>Every path is relative to the root set by <code>SetModelRoot</code>: no <code>..</code>, no absolute path, canonical form stays under the root; 4 KiB path cap (<code>INLINE_PATH_MAX</code>)</td><td><code>ojas-capi/README.md</code> &#34;Security invariants&#34; 1; <code>ojas-capi/src/load.rs:25</code></td></tr>
+<tr><td>Cancellation</td><td>A cancelled step before the optimizer commits nothing; a cancel after the optimizer started does not stop it, and the next result&#39;s <code>Step</code> says which happened</td><td><code>go/api.go:19-47</code> doc</td></tr>
+</tbody></table></div>
+<p><strong>Error codes.</strong> Errors cross as strings with an in-band prefix; Go maps a prefix, only at the start of the message, to a sentinel (<code>go/ffi.go:92-103</code>, <code>go/api.go:136-177</code>):</p>
+<div class="table-wrap"><table>
+<thead><tr><th>Prefix (<code>ojas-capi/src/lib.rs:54-90</code>)</th><th>Go sentinel</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><code>ojas:E_CAPACITY:</code></td><td><code>ErrCapacity</code></td><td>byte budget, process ceiling, the 64-model table, or context length</td></tr>
+<tr><td><code>ojas:E_DEVICE_LOST:</code></td><td><code>ErrDeviceLost</code></td><td>device lost; also still reported when it leaves the trainer poisoned</td></tr>
+<tr><td><code>ojas:E_TIMEOUT:</code></td><td><code>ErrTimeout</code></td><td>a device wait ran out; model usable, retry safe</td></tr>
+<tr><td><code>ojas:E_NONFINITE:</code></td><td><code>ErrNonFinite</code></td><td>NaN or infinity before the optimizer; nothing committed</td></tr>
+<tr><td><code>ojas:E_BUSY:</code></td><td><code>ErrBusy</code></td><td>another call holds this id</td></tr>
+<tr><td><code>ojas:E_POISONED:</code></td><td><code>ErrPoisoned</code></td><td>trainer left partly updated; resume from a checkpoint</td></tr>
+<tr><td><code>ojas:E_PRESSURE:</code></td><td><code>ErrPressure</code></td><td>kernel reports critical memory pressure; refused before starting, retry later (<code>ojas-capi/src/engine.rs:153-170</code>)</td></tr>
+<tr><td><code>ojas:E_TARGET:</code></td><td><code>ErrTarget</code></td><td>SAVE named a directory that is neither empty nor an earlier checkpoint; left untouched</td></tr>
+<tr><td>(gusset)</td><td><code>context.Canceled</code></td><td>the call&#39;s context ended</td></tr>
+</tbody></table></div>
+<p><strong>Device rules.</strong> Metal or wgpu that cannot open is the load&#39;s error; no CPU session stands in. Device 5 (CUDA) is refused at decode (<code>DEVICE_CUDA</code>, <code>ojas-capi/src/load.rs:51,294</code>; pinned at <code>ojas-capi/src/tests.rs:1273</code>). <code>numerics</code> is CPU-only (section 3).</p>
+<p><strong>Enforced by:</strong> <code>ojas-capi/src/tests.rs</code>, <code>adversarial_tests.rs</code>, <code>ops_tests.rs</code>, <code>gate_adversarial.rs</code>, <code>gate_w11_adversarial.rs</code>; <code>ojas-gusset-engine/src/lib.rs:285</code> (<code>the_heap_ceiling_refuses_only_large_requests_and_take_last_error_survives_it</code>); Go: <code>go/api_test.go</code>, <code>model_test.go</code>, <code>heap_ceiling_test.go</code>, <code>wait_timeout_test.go</code>, <code>adversarial_oom_test.go</code>.</p>
+<p><strong>Canonical docs:</strong> <a href="crate-ojas-capi.html">ojas-capi/README.md</a>, <a href="https://github.com/bharathvbcr/ojas/blob/main/go/README.md" rel="noopener">go/README.md</a>, <a href="framework-design.html">framework-design.md</a> section 7, and gusset&#39;s own docs for the ABI.</p>
+<hr>
+<h2 id="11-unsafe-code-policy">11. Unsafe-code policy <a class="anchor" href="#11-unsafe-code-policy" aria-label="Link to this section">#</a></h2>
+<p><strong>Normative statement.</strong> Library code is safe Rust. <code>unsafe</code> lives only in the crates below, and new code stays safe.</p>
+<div class="table-wrap"><table>
+<thead><tr><th>Crate</th><th>Lint line</th><th>Evidence</th></tr></thead>
+<tbody>
+<tr><td><code>ojas-core</code>, <code>ojas-cpu</code>, <code>ojas-autograd</code>, <code>ojas-oracle</code>, <code>ojas-data</code>, <code>ojas-io</code>, <code>ojas-infer</code>, <code>ojas-metal</code>, <code>ojas-kernels</code>, <code>ojas-wgpu</code>, <code>ojas-capi</code>, <code>ojas-model</code>, <code>ojas-train</code>, <code>ojas-cluster</code></td><td><code>#![forbid(unsafe_code)]</code></td><td>first lines of each <code>src/lib.rs</code> (for example <code>ojas-core/src/lib.rs:9</code>, <code>ojas-capi/src/lib.rs:13</code>)</td></tr>
+<tr><td><code>ojas-hip</code></td><td><code>forbid</code> unless the device feature is on (<code>cfg_attr(not(feature = &#34;hip&#34;), forbid(unsafe_code))</code>)</td><td><code>ojas-hip/src/lib.rs:16</code></td></tr>
+<tr><td><code>ojas-simd</code>, <code>ojas-device</code>, <code>ojas-test-support</code></td><td><code>#![deny(unsafe_code)]</code> with <code>unsafe</code> blocks allowed where needed</td><td><code>ojas-simd/src/lib.rs:69</code>, <code>ojas-device/src/lib.rs:10</code>, <code>ojas-test-support/src/lib.rs:16</code></td></tr>
+<tr><td><code>ojas-gusset-engine</code></td><td>no lint; contains <code>unsafe</code> (the C ABI and the <code>GlobalAlloc</code> wrapper, each with a <code>// SAFETY:</code> comment)</td><td><code>ojas-gusset-engine/src/lib.rs:68-99,108-113</code></td></tr>
+<tr><td><code>ojas-qwen35</code></td><td>no lint, and no <code>unsafe</code> token in <code>src/</code> (<code>rg -c</code> returned no match)</td><td><code>ojas-qwen35/src</code></td></tr>
+</tbody></table></div>
+<p>Both profiles set <code>panic = &#34;unwind&#34;</code>, and the release profile also sets <code>overflow-checks = true</code> (<code>Cargo.toml:40-45</code>), so size arithmetic should be checked and refuse, not panic. The sanctioned <code>unsafe</code> outside this workspace is tessl&#39;s <code>SharedBuf</code> (<code>../tessl/src/shared_buf.rs</code>, an audited <code>unsafe impl Send + Sync</code> over a shared Metal buffer; described in AGENTS.md, sibling file not read here: unverified). <code>ojas-core</code> and <code>ojas-metal</code> must not add their own <code>unsafe impl Send</code> or <code>Sync</code> for a device buffer.</p>
+<p><strong>Enforced by:</strong> the compiler (the lint lines). There is no CI check that a new crate sets a lint (inferred: no such step in <code>.github/workflows/test.yml</code> was found by reading its step names).</p>
+<p><strong>Canonical doc:</strong> <a href="https://github.com/bharathvbcr/ojas/blob/main/AGENTS.md" rel="noopener">AGENTS.md</a> &#34;Safe Rust&#34;.</p>
+<hr>
+<h2 id="12-msrv-and-toolchain-policy">12. MSRV and toolchain policy <a class="anchor" href="#12-msrv-and-toolchain-policy" aria-label="Link to this section">#</a></h2>
+<p><strong>Normative statement.</strong> The MSRV is <code>rust-version = &#34;1.100&#34;</code> in the workspace <code>Cargo.toml</code> (<code>Cargo.toml:35</code>; set by the owner on 2026-11-12, was 1.97). Do not lower it below gusset&#39;s floor; tessl path-depends on <code>ojas-core</code> and <code>ojas-io</code>, so its floor must not sit below this one. All members inherit <code>rust-version.workspace</code>; the workspace edition is 2021 (<code>Cargo.toml:28</code>). CI&#39;s <code>msrv</code> job reads the field with <code>sed</code> and installs exactly that toolchain, then builds every target (<code>.github/workflows/test.yml:270-299</code>); <code>ci_local.sh</code> reads it the same way (<code>msrv_gate</code>, <code>scripts/ci_local.sh:197-216</code>) and a missing MSRV, nightly or gotip toolchain ends the run <code>ci:local INCOMPLETE</code> (exit 3), not pass. Other CI jobs use <code>rustup toolchain install stable</code>. Go: <code>go/go.mod</code> says <code>go 1.27</code>; CI sets <code>GO_VERSION: &#34;1.27.x&#34;</code> (<code>.github/workflows/test.yml:42</code>). Rust 1.100 changed Cargo&#39;s build-dir layout (no <code>deps/</code>); find test binaries with <code>--message-format=json</code>, never a <code>deps/</code> glob (AGENTS.md).</p>
+<p>Dependency policy: <code>cargo deny check</code> against <code>deny.toml</code> (yanked and advisories denied; allowed licenses Apache-2.0, BSD-2-Clause, ISC, MIT, Unicode-3.0, Zlib; duplicates warn; all features on). Format with <code>./scripts/fmt_check.sh</code>, not <code>cargo fmt --all</code>, which would also format the tessl and gusset path dependencies. Sibling checkouts (<code>../tessl</code>, <code>../../devtools/gusset</code>) are required on every OS and <code>./scripts/check_siblings.sh</code> checks them; ojas cannot build from a git worktree.</p>
+<p><strong>Enforced by:</strong> <code>.github/workflows/test.yml</code> <code>msrv</code> job; <code>scripts/ci_local.sh</code>; <code>scripts/check_siblings.sh</code>; <code>scripts/fmt_check.sh</code>; <code>deny.toml</code>.</p>
+<p><strong>Canonical doc:</strong> <a href="https://github.com/bharathvbcr/ojas/blob/main/AGENTS.md" rel="noopener">AGENTS.md</a> &#34;Commands&#34;.</p>
+<hr>
+<h2 id="doc-drift-noticed">Doc drift noticed <a class="anchor" href="#doc-drift-noticed" aria-label="Link to this section">#</a></h2>
+<div class="table-wrap"><table>
+<thead><tr><th>#</th><th>Doc says</th><th>Code says</th></tr></thead>
+<tbody>
+<tr><td>3</td><td><code>AGENTS.md</code> &#34;Adding a <code>Backend</code> method&#34; step 1: add it &#34;to the <code>Backend</code> trait&#34;</td><td><code>Backend</code> is an empty aggregate; methods go in <code>BackendCore</code>, <code>BackendFloat</code>, <code>BackendInt</code> or <code>BackendModule</code> (<code>ojas-core/src/backend.rs:2935</code>)</td></tr>
+<tr><td>4</td><td><code>AGENTS.md</code> step 4: &#34;an override [in <code>autocast.rs</code>] that states its bf16 policy&#34;</td><td>The enforced mechanism is the <code>SAM_AUTOCAST_POLICY</code> table plus <code>autocast_sam_policy.rs:592</code>, which fails on a method without a class (see section 1)</td></tr>
+<tr><td>5</td><td><code>README.md:128</code>: under Exact &#34;identical seeds give identical bits across thread counts and machines&#34;</td><td>True for ops except cross-entropy&#39;s loss, whose <code>ln</code> is platform libm (<code>ojas-core/src/backend.rs:31-35</code>); and Metal&#39;s <code>Exact</code> covers only the GEMM set above while still reporting <code>Exact</code></td></tr>
+<tr><td>6</td><td><code>AGENTS.md</code> &#34;Safe Rust&#34; lists the lint exceptions</td><td>It omits <code>ojas-test-support</code> (<code>deny</code>, <code>ojas-test-support/src/lib.rs:16</code>).</td></tr>
+<tr><td>7</td><td><code>docs/checkpoint-v1.md</code> cites <code>ojas-io/src/checkpoint.rs:200</code> for the step read</td><td>The step read is at <code>ojas-io/src/checkpoint.rs:204</code> in the working tree (line drift from edits; behaviour as documented)</td></tr>
+<tr><td>8</td><td><code>docs/data-formats.md</code> is titled &#34;Image data formats&#34;</td><td>It specifies only MNIST and CIFAR-10; the token-bin and FineWeb formats are specified only in <code>ojas-data/src/tokens.rs</code> and <code>ojas-data/README.md</code></td></tr>
+<tr><td>9</td><td><code>docs/adaptive-resources.md</code> reads as a resource-budget spec</td><td>It is a dated audit and decision log; the normative text for the Budget is the doc comments in <code>budget.rs</code></td></tr>
+<tr><td>11</td><td>Workspace <code>edition = &#34;2021&#34;</code> (<code>Cargo.toml:28</code>)</td><td><code>ojas-train/Cargo.toml:7</code> sets <code>edition = &#34;2024&#34;</code> (not a doc claim; flagged because the toolchain policy page above would otherwise imply one edition)</td></tr>
+</tbody></table></div>
+<h2 id="not-verified">Not verified <a class="anchor" href="#not-verified" aria-label="Link to this section">#</a></h2>
+<ul>
+<li>Test results: no test was run. &#34;Pinned by&#34; means the named test exists and asserts it.
+</li>
+<li>The sibling <code>../tessl</code> internals (<code>SharedBuf</code>, tessl-side <code>io-ownership.md</code>) and sparsl were not read.
+</li>
+<li>That every Go opcode constant equals its Rust twin (no comparing test found).
+</li>
+<li>Image sampler determinism (data-formats.md) and the contents of the <code>ojas-data</code> and <code>ojas-cpu</code> budget tests named by file only.
+</li>
+<li>The <code>qd-train-checkpoint-v2</code> directory format of the LoRA trainer (<code>ojas-train/src/lappi/trainer.rs</code>).
+</li>
+<li>DevMap was not used: the repository was read with <code>rg</code> and <code>sed</code> directly, so absence claims (for example no <code>unsafe</code> in <code>ojas-qwen35</code>) rest on a default-config <code>rg -c</code>, not on <code>-uu</code>.
+</li>
+</ul>
+      </article>
+      <p class="ref-source">Rendered from <a href="https://github.com/bharathvbcr/ojas/blob/main/docs/handbook/specifications.md" rel="noopener"><code>docs/handbook/specifications.md</code></a>. If this page and the repository disagree, the repository wins.</p>
+      <nav class="ref-pager" aria-label="Previous and next">
+        <a href="handbook-limitations-and-known-issues.html" rel="prev"><span>Previous</span>Limitations and known issues</a>
+        <a href="handbook-using-ojas.html" rel="next" class="next"><span>Next</span>Using ojas: a feature guide</a>
+      </nav>
+    </main>
+    <nav class="ref-toc" aria-label="On this page"><p>On this page</p><ol>
+<li><a href="#contract-index">Contract index</a></li>
+<li><a href="#1-backend-trait">1. Backend trait</a></li>
+<li><a href="#2-error-model">2. Error model</a></li>
+<li><a href="#3-numerics">3. Numerics</a></li>
+<li><a href="#4-dtype-policy">4. Dtype policy</a></li>
+<li><a href="#5-shape-contract">5. Shape contract</a></li>
+<li><a href="#6-memory-budget">6. Memory Budget</a></li>
+<li><a href="#7-checkpoint-format-v1-and-the-adapter-checkpoint">7. Checkpoint format v1 and the adapter checkpoint</a></li>
+<li class="sub"><a href="#7a-checkpoint-v1-nanolab-trainer">7a. Checkpoint v1 (nanolab trainer)</a></li>
+<li class="sub"><a href="#7b-adapter-checkpoint-qwen35-tape-lora-track">7b. Adapter checkpoint (Qwen3.5 Tape LoRA track)</a></li>
+<li><a href="#8-data-formats">8. Data formats</a></li>
+<li><a href="#9-io-ownership">9. IO ownership</a></li>
+<li><a href="#10-c-abi-and-go-api">10. C ABI and Go API</a></li>
+<li><a href="#11-unsafe-code-policy">11. Unsafe-code policy</a></li>
+<li><a href="#12-msrv-and-toolchain-policy">12. MSRV and toolchain policy</a></li>
+<li><a href="#doc-drift-noticed">Doc drift noticed</a></li>
+<li><a href="#not-verified">Not verified</a></li>
+</ol></nav>
+  </div>
+  <footer class="border-t border-white/10 bg-black py-8 mt-16 text-muted text-xs">
+    <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex flex-col sm:flex-row items-center justify-between gap-3">
+      <span class="font-mono">ojas · dual licensed MIT OR Apache-2.0</span>
+      <span>Pages are rendered from the repository's markdown; <a class="underline hover:text-white" href="https://github.com/bharathvbcr/ojas/tree/main/docs" rel="noopener">the markdown is the source</a>.</span>
+    </div>
+  </footer>
+  <script src="../assets/reference.js"></script>
+</body>
+</html>

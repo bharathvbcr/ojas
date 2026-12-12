@@ -419,3 +419,90 @@ fn concurrent_adamw_steps_on_one_backend_do_not_deadlock() {
         }
     }
 }
+
+#[test]
+fn adamw_step_scaled_matches_scale_grad_then_adamw_bit_for_bit() {
+    use ojas_core::{BackendFloat, OjasError};
+
+    let n = 4099;
+    let [p, g, m, v] = inputs(n, 0x5ca1ed);
+    let config = AdamWConfig::nanolab(1e-3, 0.1);
+    let budget = Budget::new(u64::MAX);
+
+    for numerics in [Numerics::Exact, Numerics::Fast] {
+        let be1 = CpuBackend::with_threads(budget.clone(), 1)
+            .expect("1 thread")
+            .with_numerics(numerics);
+        let be4 = CpuBackend::with_threads(budget.clone(), 4)
+            .expect("4 threads")
+            .with_numerics(numerics);
+
+        for scale in [1.0f32, 0.25, 0.375, 0.0] {
+            let mut p_ref = Tensor::from_f32(&p, &[n], &budget).expect("p");
+            let mut g_ref = Tensor::from_f32(&g, &[n], &budget).expect("g");
+            let mut m_ref = Tensor::from_f32(&m, &[n], &budget).expect("m");
+            let mut v_ref = Tensor::from_f32(&v, &[n], &budget).expect("v");
+            if scale != 1.0 {
+                be1.scale_grad(&mut g_ref, scale).expect("scale_grad");
+            }
+            be1.adamw_step(&mut p_ref, &g_ref, &mut m_ref, &mut v_ref, STEP, config)
+                .expect("ref adamw_step");
+
+            for (label, be) in [("1t", &be1), ("4t", &be4)] {
+                let mut p_got = Tensor::from_f32(&p, &[n], &budget).expect("p");
+                let g_got = Tensor::from_f32(&g, &[n], &budget).expect("g");
+                let mut m_got = Tensor::from_f32(&m, &[n], &budget).expect("m");
+                let mut v_got = Tensor::from_f32(&v, &[n], &budget).expect("v");
+                be.adamw_step_scaled(
+                    &mut p_got, &g_got, &mut m_got, &mut v_got, STEP, config, scale,
+                )
+                .expect("adamw_step_scaled");
+                assert_bits(
+                    &format!("{numerics:?}/{label}/scale={scale} p"),
+                    &p_got.to_f32_vec().expect("p"),
+                    &p_ref.to_f32_vec().expect("p_ref"),
+                );
+                assert_bits(
+                    &format!("{numerics:?}/{label}/scale={scale} m"),
+                    &m_got.to_f32_vec().expect("m"),
+                    &m_ref.to_f32_vec().expect("m_ref"),
+                );
+                assert_bits(
+                    &format!("{numerics:?}/{label}/scale={scale} v"),
+                    &v_got.to_f32_vec().expect("v"),
+                    &v_ref.to_f32_vec().expect("v_ref"),
+                );
+                assert_bits(
+                    &format!("{numerics:?}/{label}/scale={scale} grad untouched"),
+                    &g_got.to_f32_vec().expect("g"),
+                    &g,
+                );
+            }
+        }
+
+        // Non-finite grad_scale must be refused before any mutation.
+        for bad_scale in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut p_bad = Tensor::from_f32(&p, &[n], &budget).expect("p");
+            let g_bad = Tensor::from_f32(&g, &[n], &budget).expect("g");
+            let mut m_bad = Tensor::from_f32(&m, &[n], &budget).expect("m");
+            let mut v_bad = Tensor::from_f32(&v, &[n], &budget).expect("v");
+            let err = be1
+                .adamw_step_scaled(
+                    &mut p_bad, &g_bad, &mut m_bad, &mut v_bad, STEP, config, bad_scale,
+                )
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    OjasError::NonFinite {
+                        op: "adamw_step_scaled"
+                    }
+                ),
+                "unexpected error for {bad_scale}: {err:?}"
+            );
+            assert_bits("p untouched", &p_bad.to_f32_vec().expect("p"), &p);
+            assert_bits("m untouched", &m_bad.to_f32_vec().expect("m"), &m);
+            assert_bits("v untouched", &v_bad.to_f32_vec().expect("v"), &v);
+        }
+    }
+}

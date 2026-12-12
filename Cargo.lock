@@ -553,6 +553,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "ojas"
+version = "0.1.0"
+dependencies = [
+ "ojas-autograd",
+ "ojas-core",
+ "ojas-cpu",
+ "ojas-data",
+ "ojas-hip",
+ "ojas-io",
+ "ojas-metal",
+ "ojas-model",
+ "ojas-train",
+ "ojas-wgpu",
+]
+
+[[package]]
 name = "ojas-autograd"
 version = "0.1.0"
 dependencies = [
@@ -648,6 +664,7 @@ version = "0.1.0"
 dependencies = [
  "ojas-core",
  "ojas-cpu",
+ "ojas-io",
  "ojas-kernels",
  "ojas-metal",
  "ojas-model",
@@ -660,6 +677,7 @@ name = "ojas-io"
 version = "0.1.0"
 dependencies = [
  "ojas-core",
+ "ojas-simd",
  "ojas-test-support",
 ]
 
@@ -703,6 +721,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "ojas-nn"
+version = "0.1.0"
+dependencies = [
+ "ojas-autograd",
+ "ojas-core",
+ "ojas-cpu",
+ "ojas-io",
+]
+
+[[package]]
 name = "ojas-oracle"
 version = "0.1.0"
 dependencies = [
@@ -738,6 +766,12 @@ dependencies = [
 [[package]]
 name = "ojas-test-support"
 version = "0.1.0"
+dependencies = [
+ "ojas-core",
+ "ojas-cpu",
+ "ojas-metal",
+ "ojas-wgpu",
+]
 
 [[package]]
 name = "ojas-train"
@@ -1462,6 +1496,15 @@ name = "xml-rs"
 version = "0.8.29"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
+
+[[package]]
+name = "xtask"
+version = "0.1.0"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+]
 
 [[package]]
 name = "zerocopy"

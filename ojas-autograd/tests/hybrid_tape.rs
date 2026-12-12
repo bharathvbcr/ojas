@@ -91,8 +91,10 @@ fn tape_grads(checkpoint: bool) -> [Vec<u32>; 4] {
         hybrid(&mut t, v, &i).unwrap()
     };
     let loss = t.mul(y, r).unwrap();
-    t.backward(loss).unwrap();
-    v.map(|v| bits(t.grad(v).unwrap()))
+    let ones =
+        Tensor::from_f32(&[1.0; B * T * H * D], &[B, T, H, D], t.backend().budget()).unwrap();
+    t.backward_with_grad(loss, ones).unwrap();
+    v.map(|v| bits(t.grad(v).unwrap().present().unwrap()))
 }
 
 #[test]
@@ -154,8 +156,9 @@ fn gate_grads(checkpoint: bool) -> [Vec<u32>; 4] {
         body(&mut t).unwrap()[0]
     };
     let loss = t.mul(y, r).unwrap();
-    t.backward(loss).unwrap();
-    v.map(|v| bits(t.grad(v).unwrap()))
+    let ones = Tensor::from_f32(&[1.0; B * T * H], &shape, &bud).unwrap();
+    t.backward_with_grad(loss, ones).unwrap();
+    v.map(|v| bits(t.grad(v).unwrap().present().unwrap()))
 }
 
 #[test]

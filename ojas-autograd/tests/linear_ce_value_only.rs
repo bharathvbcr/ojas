@@ -5,7 +5,7 @@
 mod common;
 
 use common::{bits, data};
-use ojas_autograd::{Tape, Var};
+use ojas_autograd::Tape;
 use ojas_core::{Budget, CeChunk, Tensor};
 use ojas_cpu::CpuBackend;
 
@@ -82,10 +82,13 @@ fn nothing_is_recorded_and_backward_on_other_losses_is_unaffected() {
         }
         let after = tp.leaf(t(&budget, 9, &[1, 1])).unwrap();
         // The tape grew by exactly the one leaf: no node was pushed.
-        assert_eq!(after, Var(before.0 + 1), "with_value={with_value}");
+        assert_eq!(after.index(), before.index() + 1, "with_value={with_value}");
         let loss = tp.linear_cross_entropy(x, w, tg, None, CHUNK).unwrap();
         tp.backward(loss).unwrap();
-        (bits(tp.grad(x).unwrap()), bits(tp.grad(w).unwrap()))
+        (
+            bits(tp.grad(x).unwrap().present().unwrap()),
+            bits(tp.grad(w).unwrap().present().unwrap()),
+        )
     };
     assert_eq!(run(false), run(true));
 }
@@ -143,8 +146,10 @@ fn a_variable_off_the_tape_and_a_bad_target_are_refused() {
     let x = tp.leaf(t(&budget, 3, &[n, d])).unwrap();
     let w = tp.frozen_leaf(t(&budget, 2, &[v, d])).unwrap();
     let tg = targets(&budget, n, v);
+    let mut other = tape(&budget);
+    let ghost = other.leaf(t(&budget, 3, &[n, d])).unwrap();
     assert!(tp
-        .linear_cross_entropy_value(Var(99), w, &tg, None, CHUNK)
+        .linear_cross_entropy_value(ghost, w, &tg, None, CHUNK)
         .is_err());
     let out_of_range = Tensor::from_u32(&[0, 1, v as u32], &[n], &budget).unwrap();
     assert!(tp
@@ -171,7 +176,7 @@ fn refusals_match_the_recording_path_and_leak_nothing() {
     ];
     for (i, (tg, ignore)) in cases.into_iter().enumerate() {
         let live = budget.live_bytes().unwrap();
-        let len = tp.leaf(t(&budget, 9, &[1, 1])).unwrap().0;
+        let len = tp.leaf(t(&budget, 9, &[1, 1])).unwrap().index();
         let value_err = tp
             .linear_cross_entropy_value(x, w, tg, ignore, CHUNK)
             .expect_err("value path must refuse");
@@ -185,7 +190,7 @@ fn refusals_match_the_recording_path_and_leak_nothing() {
         );
         // Nothing was pushed by either refusal.
         assert_eq!(
-            tp.leaf(t(&budget, 9, &[1, 1])).unwrap().0,
+            tp.leaf(t(&budget, 9, &[1, 1])).unwrap().index(),
             len + 1,
             "case {i}"
         );
@@ -237,7 +242,10 @@ fn chunk_extremes_and_a_call_inside_a_checkpoint_agree() {
             tp.linear_cross_entropy(x, w, tg, None, CHUNK).unwrap()
         };
         tp.backward(loss).unwrap();
-        (bits(tp.grad(x).unwrap()), bits(tp.grad(w).unwrap()))
+        (
+            bits(tp.grad(x).unwrap().present().unwrap()),
+            bits(tp.grad(w).unwrap().present().unwrap()),
+        )
     };
     assert_eq!(run(false), run(true));
 }
