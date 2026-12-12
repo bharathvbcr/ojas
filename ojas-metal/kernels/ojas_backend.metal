@@ -1783,20 +1783,42 @@ kernel void ojas_ce_mean(
 
 // --------------------------------------------------------------- AdamW ---
 //
-// The element arithmetic is tessl's `qwen35_adamw_update` from
-// `qwen35_adamw_math.h` (torch.optim.AdamW's single-tensor step: decoupled
-// decay, torch's lerp for the first moment, `sqrt(v) / sqrt(bc2) + eps`, then
-// `p += -step_size * m / denom`), so the f32 update has one owner. The host
-// forms the scalars in f64 from `ojas_core::check_adamw` and binds tessl's
-// `Qwen35AdamW` with `grad_scale` 1: the gradient is not rescaled here
-// (`clip_grad_norm` scales it before the step).
+// Local `ojas_adamw_elem` over tessl's `Qwen35AdamW` scalar layout (from
+// `qwen35_adamw_math.h`) matching `ojas-cpu`'s `AdamCoeffs32::elem` order:
+// decoupled decay, torch's lerp for the first moment, `sqrt(v) / sqrt(bc2) + eps`,
+// `delta = ((-step_size) * m) / denom`, preserving `-0.0` when `decay_mul == 1.0f`
+// and `delta == 0.0f`. The host forms the scalars in f64 from
+// `ojas_core::check_adamw` and binds `Qwen35AdamW` with `grad_scale` 1.
 //
 // Transactional without copies: `ojas_adamw_check` computes every element
 // and only flags status (ST_IN for a non-finite input, ST_OUT for a
-// non-finite p, m or v); `ojas_adamw_apply`, dispatched after it in the same
-// command buffer, recomputes and writes in place only if no status word is
-// set. The two kernels run the same header function on the same inputs,
+// non-finite p, m, v, denom, or delta); `ojas_adamw_apply`, dispatched after
+// it in the same command buffer, recomputes and writes in place only if no
+// status word is set. Both kernels call `ojas_adamw_elem` on the same inputs,
 // so what is written is what was checked.
+
+static inline float ojas_adamw_elem(
+    constant Qwen35AdamW &a,
+    float w,
+    float g,
+    thread float &m,
+    thread float &v,
+    thread float &denom_out,
+    thread float &delta_out)
+{
+    const float gi = g * a.grad_scale;
+    const float diff = gi - m;
+    m = a.lerp_w < 0.5f ? m + a.lerp_w * diff : gi - diff * (1.0f - a.lerp_w);
+    v = v * a.beta2 + (a.one_minus_beta2 * gi) * gi;
+    const float denom = metal::precise::divide(metal::precise::sqrt(v), a.bc2_sqrt) + a.eps;
+    const float delta = metal::precise::divide((-a.step_size) * m, denom);
+    denom_out = denom;
+    delta_out = delta;
+    if (a.decay_mul == 1.0f && delta == 0.0f) {
+        return w;
+    }
+    return w * a.decay_mul + delta;
+}
 
 kernel void ojas_adamw_check(
     device const float *p [[buffer(0)]],
@@ -1815,8 +1837,9 @@ kernel void ojas_adamw_check(
         atomic_store_explicit(&st[ST_IN], 1u, memory_order_relaxed);
         return;
     }
-    const float po = qwen35_adamw_update(a, pi, gi, mo, vo);
-    if (!(isfinite(po) && isfinite(mo) && isfinite(vo))) {
+    float denom, delta;
+    const float po = ojas_adamw_elem(a, pi, gi, mo, vo, denom, delta);
+    if (!(isfinite(po) && isfinite(mo) && isfinite(vo) && isfinite(denom) && isfinite(delta))) {
         atomic_store_explicit(&st[ST_OUT], 1u, memory_order_relaxed);
     }
 }
@@ -1835,8 +1858,8 @@ kernel void ojas_adamw_apply(
     if (st[ST_IN] != 0u || st[ST_OUT] != 0u) {
         return;
     }
-    float mo = m[i], vo = v[i];
-    p[i] = qwen35_adamw_update(a, p[i], g[i], mo, vo);
+    float mo = m[i], vo = v[i], denom, delta;
+    p[i] = ojas_adamw_elem(a, p[i], g[i], mo, vo, denom, delta);
     m[i] = mo;
     v[i] = vo;
 }
