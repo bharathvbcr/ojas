@@ -32,9 +32,10 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Fira+Code:wght@400;500;600&family=Plus+Jakarta+Sans:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
   <script src="https://cdn.tailwindcss.com"></script>
-  <script>tailwind.config={darkMode:'class',theme:{extend:{colors:{brand:{50:'#fff1f2',100:'#ffe4e6',200:'#fecdd3',300:'#fda4af',400:'#fb7185',500:'#f43f5e',600:'#e11d48',700:'#be123c',800:'#9f1239',900:'#881337',950:'#4c0519',crimson:'#ff2d55',ruby:'#d90429',flame:'#ff4b2b',glow:'#ff3366'}},fontFamily:{sans:['"Plus Jakarta Sans"','system-ui','-apple-system','sans-serif'],mono:['"Fira Code"','ui-monospace','monospace']},boxShadow:{'glow-red':'0 0 35px -5px rgba(255,45,85,0.35)','glow-subtle':'0 0 20px -5px rgba(255,45,85,0.15)'}}}}</script>
+  <script>tailwind.config={darkMode:'class',theme:{extend:{colors:{brand:{50:'#fff1f2',100:'#ffe4e6',200:'#fecdd3',300:'#fda4af',400:'#fb7185',500:'#f43f5e',600:'#e11d48',700:'#be123c',800:'#9f1239',900:'#881337',950:'#4c0519',crimson:'#ff2d55',ruby:'#d90429',flame:'#ff4b2b',glow:'#ff3366'},muted:'var(--ojas-text-muted)',accent:{fill:'var(--ojas-accent-fill)',hover:'var(--ojas-accent-fill-hover)',ink:'var(--ojas-accent-ink)'}},fontFamily:{sans:['"Plus Jakarta Sans"','system-ui','-apple-system','sans-serif'],mono:['"Fira Code"','ui-monospace','monospace']},boxShadow:{'glow-red':'0 0 35px -5px rgba(255,45,85,0.35)','glow-subtle':'0 0 20px -5px rgba(255,45,85,0.15)'}}}}</script>
   <link rel="stylesheet" href="../assets/ojas.css">
   <link rel="stylesheet" href="../assets/reference.css">
+  <noscript><style>@media (max-width: 639px) { #mobileNav { display: block !important; } #menuBtn { display: none !important; } }</style></noscript>
   <script type="application/ld+json">
   {
     "@context": "https://schema.org",
@@ -64,20 +65,43 @@
         <img src="../assets/ojas-tile-512.png" alt="ojas" class="w-9 h-9" width="36" height="36">
         <span class="text-xl font-extrabold tracking-wider font-mono text-gradient-red">ojas</span>
       </a>
-      <nav class="flex flex-wrap items-center gap-1 text-sm min-w-0" aria-label="Site">
-        <a href="../#labs" class="hidden sm:inline px-2.5 py-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/5 transition">Labs</a>
-        <a href="../#benchmarks" class="hidden sm:inline px-2.5 py-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/5 transition">Benchmarks</a>
+      <nav class="hidden sm:flex flex-wrap items-center gap-1 text-sm min-w-0" aria-label="Site">
+        <a href="../#labs" class="px-2.5 py-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/5 transition">Labs</a>
+        <a href="../#benchmarks" class="px-2.5 py-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/5 transition">Benchmarks</a>
         <a href="../#guide" class="px-2.5 py-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/5 transition">Guide</a>
         <a href="./" class="px-2.5 py-1.5 rounded-lg text-white bg-white/10 transition" aria-current="page">Reference</a>
         <a href="https://github.com/bharathvbcr/ojas" rel="noopener" class="px-2.5 py-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/5 transition">GitHub</a>
       </nav>
+      <button type="button" id="menuBtn" class="ojas-control sm:hidden p-2 rounded-lg bg-white/5 hover:bg-white/10 text-slate-300 hover:text-white transition" aria-expanded="false" aria-controls="mobileNav" aria-label="Open menu">
+        <svg id="menuIconOpen" class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"></path></svg>
+        <svg id="menuIconClose" class="w-5 h-5 hidden" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path></svg>
+      </button>
     </div>
+    <nav id="mobileNav" class="sm:hidden hidden border-t border-white/10" aria-label="Site">
+      <div class="max-w-7xl mx-auto px-4 py-3 grid grid-cols-2 gap-1">
+        <a href="../#labs" class="px-3 py-2.5 rounded-lg text-sm text-slate-300 hover:text-white hover:bg-white/5">Labs</a>
+        <a href="../#benchmarks" class="px-3 py-2.5 rounded-lg text-sm text-slate-300 hover:text-white hover:bg-white/5">Benchmarks</a>
+        <a href="../#guide" class="px-3 py-2.5 rounded-lg text-sm text-slate-300 hover:text-white hover:bg-white/5">Guide</a>
+        <a href="./" class="px-3 py-2.5 rounded-lg text-sm text-white bg-white/10" aria-current="page">Reference</a>
+        <a href="https://github.com/bharathvbcr/ojas" rel="noopener" class="px-3 py-2.5 rounded-lg text-sm text-slate-300 hover:text-white hover:bg-white/5">GitHub</a>
+      </div>
+    </nav>
   </header>
   <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 grid lg:grid-cols-[16rem_minmax(0,1fr)] xl:grid-cols-[16rem_minmax(0,1fr)_13rem] gap-8">
     <aside class="ref-side"><details class="lg:open-always" open>
 <summary class="lg:hidden">Reference pages</summary>
 <nav class="ref-nav" aria-label="Reference">
 <a href="./" class="ref-nav-home">All reference pages</a>
+<p class="ref-nav-cat">Handbook</p>
+<ul>
+<li><a href="handbook.html">ojas guide</a></li>
+<li><a href="handbook-for-ai-agents.html">Field guide for AI coding agents</a></li>
+<li><a href="handbook-getting-started.html">Getting started with ojas</a></li>
+<li><a href="handbook-limitations-and-known-issues.html">Limitations and known issues</a></li>
+<li><a href="handbook-specifications.html">ojas specifications: the contracts in one place</a></li>
+<li><a href="handbook-using-ojas.html">Using ojas: a feature guide</a></li>
+<li><a href="handbook-why-ojas.html">Why ojas</a></li>
+</ul>
 <p class="ref-nav-cat">Design and contracts</p>
 <ul>
 <li><a href="adapter-checkpoint.html">Adapter checkpoint, layout version 1</a></li>
@@ -152,7 +176,9 @@
 <p><strong>Verified</strong> at <code>nanolab/config.py</code> (<code>n_layer=12</code>, <code>d_model=768</code>, <code>n_head=12</code>, <code>head_dim=64</code>, <code>vocab_size=50304</code>, <code>optimizer=&#34;muon_ns5_adamw&#34;</code>, <code>gated_attention=True</code>, <code>value_residual=True</code>).</p>
 <hr>
 <h2 id="transformer-block-execution-flow">Transformer Block Execution Flow <a class="anchor" href="#transformer-block-execution-flow" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" aria-labelledby="diagram-1-title"><pre class="mermaid">flowchart TD
+    accTitle: nanolab GPT transformer layer operator execution flow
+    accDescr: Traces activations through pre-RMSNorm, QKV projections, QK-norm, half-split RoPE, value residual blending, causal SDPA, per-head sigmoid gating, output projection, residual addition, post-RMSNorm, SwiGLU MLP, and final residual addition.
     subgraph TransformerBlock[&#34;nanolab GPT Layer Execution&#34;]
         X[&#34;Input Activations x [B, T, D]&#34;] --&gt; Norm1[&#34;Pre-RMSNorm (eps = 1e-6)&#34;]
         
@@ -195,10 +221,12 @@
         Res1 --&gt; Res2
         
         Res2 --&gt; NextX[&#34;Next Layer Activations [B, T, D]&#34;]
-    end</pre></figure>
+    end</pre><figcaption id="diagram-1-title">nanolab GPT transformer layer operator execution flow</figcaption></figure>
 <hr>
 <h2 id="dual-optimizer-partitioning">Dual Optimizer Partitioning <a class="anchor" href="#dual-optimizer-partitioning" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" aria-labelledby="diagram-2-title"><pre class="mermaid">flowchart TD
+    accTitle: Dual optimizer parameter partitioning between Muon and AdamW
+    accDescr: Routes rank-2 and higher hidden weight matrices to the Muon NS5 optimizer with Newton-Schulz orthogonalization and routes rank-1 parameters, embeddings, norms, biases, and value residual lambdas to AdamW.
     subgraph ModelWeights[&#34;Model Parameters&#34;]
         HiddenMat[&#34;Hidden 2D Weight Matrices (Rank &gt;= 2)\n- Q, K, V Projections\n- Attention Out Projection\n- SwiGLU Gate, Up, Down Projections\n- Attention Gate Weight&#34;]
         OneD[&#34;1D Parameters &amp; Embeddings (Rank &lt; 2)\n- Token / LM Head Embedding\n- RMSNorm Scale Weights\n- Attention Gate Biases\n- Value Residual Lambdas (vr_lambda)&#34;]
@@ -210,7 +238,7 @@
     end
 
     HiddenMat --&gt; Muon
-    OneD --&gt; AdamW</pre></figure>
+    OneD --&gt; AdamW</pre><figcaption id="diagram-2-title">Dual optimizer parameter partitioning between Muon and AdamW</figcaption></figure>
 <aside class="alert alert-note"><p class="alert-title">Note</p><ul>
 <li><strong>Muon NS5:</strong> nanolab runs the quintic Newton-Schulz iteration in <code>bf16</code> (<code>X = G.bfloat16()</code>). ojas runs it in <code>f32</code> by default on CPU, Metal and wgpu. With <code>MuonNs5Config.ns5 = Ns5Precision::Bf16</code> (<code>TrainConfig.muon_ns5</code>), CPU, Metal and wgpu run stock nanolab&#39;s bf16 iteration, rounding every intermediate as torch&#39;s eager bf16 ops do (wgpu since 2026-10-10, held to the same fixture at <code>TRACE_BF16_PARAM_NORMWISE_REL_TOL</code>). The CPU path is checked against one stock nanolab <code>Muon.step</code> per case (<code>ojas-oracle</code> <code>muon_step_bf16</code>) and against the stock bf16 training trace.
 </li>
@@ -276,10 +304,10 @@
 <aside class="alert alert-warning"><p class="alert-title">Warning</p><p><strong>Zero-copy UMA tensor sharing is not in any production path (checked 2026-11-01 at <code>dac0b5b</code>).</strong> Where this repository&#39;s notes describe tensors shared with the GPU without a copy, the op table above still describes what runs. The pieces exist: <code>Payload::Mapped(Arc&lt;dyn MappedBuffer&gt;)</code> (<code>ojas-core/src/tensor.rs:204</code>), the <code>MappedBuffer</code>/<code>HostLease</code>/<code>Timeline</code> HAL traits (<code>ojas-core/src/hal.rs</code>), and the constructors <code>Tensor::from_mapped</code> / <code>from_mapped_reserved</code> (<code>tensor.rs:1055</code>, <code>:1067</code>). What is missing is a caller. Three signals, all pointing the same way: every call of either constructor outside tests is <strong>absent</strong> — the only callers are <code>ojas-core/src/tensor.rs</code>&#39;s own unit tests (<code>:3461</code>, <code>:3490</code>, <code>:3534</code>), <code>ojas-metal/tests/adversarial_tier5_metal.rs</code> (<code>:298</code>, <code>:363</code>, <code>:369</code>, <code>:652</code>, <code>:779</code>), the other test files under <code>ojas-core/tests/zero_copy_uma.rs</code>, <code>ojas-metal/tests/{adversarial_m3_zero_copy,mapped_upload_window,to_host_raw_read_adv}.rs</code> and <code>ojas-cluster/tests/{cpu_and_lloyd,metal_and_session}.rs</code> (<code>rg -uu from_mapped</code> at 2026-11-16, ignoring <code>target*</code>, <code>backups</code> and <code>tmp</code>; every hit outside <code>ojas-core/src</code> is under <code>tests/</code>) and, in the sibling repository, tessl&#39;s own <code>tests/shared_runtime.rs</code> (<code>:171</code>, <code>:204</code>, on <code>origin/main</code>); the only non-test <code>MappedBuffer</code> implementer anywhere is tessl&#39;s <code>SharedBuf</code> (<code>tessl/src/shared_buf.rs:658</code> on tessl <code>origin/main</code>, <code>a00521f</code>), and nothing in production constructs one into a <code>Tensor</code> (the other implementers — <code>FakeMapped</code>, <code>Plain</code>, <code>Buf</code> — are test types); and <code>ojas-metal/src</code> contains <strong>no</strong> <code>from_mapped</code> call at all (<code>rg -uu from_mapped ojas-metal/src/</code> returns nothing), while every device tensor <code>MetalBackend</code> hands back is built by <code>Tensor::from_device_reserved</code> (<code>ojas-metal/src/backend.rs</code> <code>:945</code>, <code>:2174</code>, <code>:2246</code>, <code>:2300-2301</code>, <code>:3267</code>, <code>:3432</code>), whose readback copies through the device thread. <code>MetalBackend</code> does also call <code>Tensor::from_f32</code> outside its test module (<code>:2582</code>, <code>:2590</code>, <code>:2595</code>, <code>:4017</code>), but each of those builds a <strong>host</strong> staging tensor (<code>host_ones</code>, <code>host</code>) that is immediately passed to <code>self.upload(…)</code> — and <code>upload</code> itself ends in <code>from_device_reserved</code> (<code>backend.rs:2125-2177</code>, the call at <code>:2174</code>), so it is not a sharing path either. So SpikeTrack <code>PROJECT.md</code> feature 9 (&#34;Zero-Copy UMA Buffer Sharing — <code>Payload::Mapped</code> on <code>Tensor</code>; timeline-fenced zero-copy <code>to_host</code> and <code>upload</code>&#34;) is <strong>not landed</strong>: it is reachable from a test, not from the framework. Treat any &#34;zero-copy UMA&#34; or &#34;<code>Payload::Mapped</code> integrated&#34; wording elsewhere in <code>docs/</code> as describing the HAL surface, not a path a model takes.</p>
 <p><strong>Update (2026-11-02, when this note was merged into <code>main</code>):</strong> one half of this has moved. <code>Worker::upload</code> (<code>ojas-metal/src/device.rs:2458-2477</code>) now adopts a tensor whose payload is a tessl <code>SharedBuf</code> without copying (<code>SharedBuf::to_gpu_buffer</code>, then <code>adopt</code>, at <code>:2325</code>), and refuses any other mapped buffer. <code>ojas-metal/tests/adversarial_m3_zero_copy.rs</code> exercises that path (it asserts <code>mem_after == mem_before</code>); <code>ojas-core/tests/zero_copy_uma.rs</code> covers the <code>Payload::Mapped</code> surface with a mock buffer and does not reach <code>Worker::upload</code>. The other half has not moved: outside tests, nothing constructs a mapped <code>Tensor</code> (<code>from_mapped</code> / <code>from_mapped_reserved</code> still have no non-test caller), so a model run never takes this path, and feature 9 is still not landed for the framework.</p>
 </aside>
-<aside class="alert alert-warning"><p class="alert-title">Warning</p><p><code>WgpuBackend</code> attention refuses $d_{\text{head}} &gt; 256$ (<code>ATTENTION_MAX_HEAD_DIM</code> in <code>ojas-kernels/src/geometry.rs</code>), and <code>MetalBackend</code> refuses $d_{\text{head}} &gt; 512$ in <code>causal_sdpa_forward</code> (<code>METAL_MAX_HEAD_DIM</code>, kernel <code>ojas_attn_fwd_d512</code>) and $d_{\text{head}} &gt; 256$ in the other attention kernels ojas builds (<code>METAL_MAX_GENERAL_HEAD_DIM</code>: the backward, the general forward kernels, cached attention), all with <code>OjasError::UnsupportedHeadDim</code>; a non-causal <code>attention_forward</code> routed to tessl&#39;s <code>encoder_attn</code> runs 512 on that kernel&#39;s own limit. Nothing is truncated. Causal SDPA accepts grouped-query head counts.</p>
+<aside class="alert alert-warning"><p class="alert-title">Warning</p><p><code>WgpuBackend</code> attention refuses $d_{\text{head}} &gt;$ 256 (<code>ATTENTION_MAX_HEAD_DIM</code> in <code>ojas-kernels/src/geometry.rs</code>), and <code>MetalBackend</code> refuses $d_{\text{head}} &gt;$ 512 in <code>causal_sdpa_forward</code> (<code>METAL_MAX_HEAD_DIM</code>, kernel <code>ojas_attn_fwd_d512</code>) and $d_{\text{head}} &gt;$ 256 in the other attention kernels ojas builds (<code>METAL_MAX_GENERAL_HEAD_DIM</code>: the backward, the general forward kernels, cached attention), all with <code>OjasError::UnsupportedHeadDim</code>; a non-causal <code>attention_forward</code> routed to tessl&#39;s <code>encoder_attn</code> runs 512 on that kernel&#39;s own limit. Nothing is truncated. Training and eval both support grouped-query attention (n_head a multiple of n_kv_head); nanolab&#39;s default is multi-head.</p>
 </aside>
 <h2 id="per-method-status">Per-method status <a class="anchor" href="#per-method-status" aria-label="Link to this section">#</a></h2>
-<p>One row for each of the 119 <code>Backend</code> methods, in trait order (the order of the <code>fn</code> declarations in <code>BackendCore</code> <code>ojas-core/src/backend.rs:933</code>, <code>BackendFloat</code> <code>:1196</code>, <code>BackendInt</code> <code>:1670</code> and <code>BackendModule</code> <code>:1766</code>; <code>dequant_affine_bf16</code> is the last method of <code>BackendModule</code>, <code>:2885</code>). The row names, their order and the counts in this paragraph were re-checked at the 2026-11-23 land (401310c), when they were 118; the cells were not. <code>linear_accumulate</code> (<code>BackendFloat</code>, after <code>accumulate_grad</code>) made it 119 on 2026-12-07. The count is <code>awk &#39;/macro_rules! with_backend_methods/,/^\/\/\/ Every name in/&#39; ojas-core/src/backend.rs | rg -c &#39;^\s+(op|pure) fn &#39;</code>, which prints 119 (the method list <code>with_backend_methods!</code>, <code>ojas-core/src/backend.rs:2956</code>, which also yields <code>BACKEND_METHODS</code>); <code>awk &#39;NR&gt;=933 &amp;&amp; NR&lt;=2935 &amp;&amp; /^    fn [a-z_0-9]+/&#39; ojas-core/src/backend.rs | wc -l</code> over the four sub-trait blocks also prints 119, and the row names equal those declarations in order. The cell contents of the 107 rows that predate the land were read at c172510; on 2026-11-16 three things were re-checked for those 107 rows against the working tree (branch <code>main</code> at b7ecc97 plus uncommitted changes): the row names equal the trait&#39;s 107 method names in trait order; each backend&#39;s Default versus override split matches its <code>impl Backend*</code> blocks (a script over the <code>fn</code> declarations inside those blocks); and every Partial cell, and every Implemented cell for a refusal it should name, was re-traced from each <code>Unsupported</code>/<code>UnsupportedHeadDim</code> site to the trait methods that reach it (the method below), with each cited line re-read. That re-trace does not cover the 11 rows the land added (<code>linear_backward_weight</code>, <code>avg_pool2d_forward</code>, <code>avg_pool2d_backward</code>, <code>batch_norm_forward</code>, <code>batch_norm_backward</code>, <code>tanh_forward</code>, <code>tanh_backward</code>, <code>reduce_sum</code>, <code>reduce_sum_backward</code>, <code>reduce_mean</code>, <code>reduce_mean_backward</code>) or the cells the land changed. Overrides were counted inside each backend&#39;s <code>impl Backend*</code> blocks with <code>awk -v ty=&lt;Backend&gt; &#39;$0 ~ &#34;^impl Backend(Core|Float|Int|Module) for &#34; ty {f=1} /^}/{f=0} f &amp;&amp; /^    fn [a-z_0-9]+/&#39; &lt;crate&gt;/src/backend.rs | wc -l</code> (<code>&lt;Backend&gt;</code> is <code>CpuBackend</code>, <code>MetalBackend</code> or <code>WgpuBackend</code>), re-run at 401310c: CPU 108, Metal 116, wgpu 48 (each backend&#39;s remaining methods are trait defaults). Since that land, two <code>BackendCore</code> methods have been added: <code>lend_host</code> and <code>upload_from</code> (2026-11-30, the lend-host design plan, kept outside this repository). The count command above now prints 120. Their two rows, after <code>download</code>, were read from the code on that date. CPU and Metal override both; wgpu keeps the trait defaults. The override counts above predate them; re-run on 2026-11-30 with the same command, CPU 110, Metal 118, wgpu 60. Cells:</p>
+<p>One row for each of the 123 <code>Backend</code> methods, in trait order (the order of the <code>fn</code> declarations in <code>BackendCore</code> <code>ojas-core/src/backend.rs:933</code>, <code>BackendFloat</code> <code>:1196</code>, <code>BackendInt</code> <code>:1670</code> and <code>BackendModule</code> <code>:1766</code>; <code>dequant_affine_bf16</code> is the last method of <code>BackendModule</code>, <code>:2885</code>). Method totals and per-backend override counts in this section are generated from <code>docs/data/capabilities.json</code> (<code>cargo run -p xtask -- doc-parity</code>): 123 total <code>Backend</code> methods; CPU overrides 111, Metal overrides 118 (refusing trait default: <code>group_norm_backward</code>; trait defaults: <code>adamw_step_scaled</code>, <code>autocast_region</code>, <code>group_norm_backward</code>, <code>linear_accumulate</code>, and <code>scan_f32_grads</code>), and wgpu overrides 112 (each backend&#39;s remaining methods are trait defaults). The cell contents of the 107 rows that predate the 2026-11-23 land were read at c172510 and re-traced at b7ecc97; the 11 vision/encoder rows added in the 2026-11-23 land (<code>linear_backward_weight</code>, <code>avg_pool2d_forward</code>, <code>avg_pool2d_backward</code>, <code>batch_norm_forward</code>, <code>batch_norm_backward</code>, <code>tanh_forward</code>, <code>tanh_backward</code>, <code>reduce_sum</code>, <code>reduce_sum_backward</code>, <code>reduce_mean</code>, <code>reduce_mean_backward</code>) and the 2 <code>BackendCore</code> rows added on 2026-11-30 (<code>lend_host</code> and <code>upload_from</code>) follow the same definitions. Cells:</p>
 <ul>
 <li><strong>Implemented</strong>: the backend overrides the method and the override computes. It does not mean every input is accepted. Method used: every <code>Unsupported</code> and <code>UnsupportedHeadDim</code> return was searched (<code>rg -n &#34;Unsupported&#34;</code> over all of <code>ojas-{cpu,metal,wgpu}/src</code>, <code>ojas-kernels/src</code> and <code>ojas-core/src</code>, re-run with <code>-uu</code>) and traced to the trait methods that reach it, including the shared helpers in <code>ojas-core/src/backend.rs</code> that a backend calls (<code>refuse_unsupported_metal_gdn</code>, <code>refuse_unsupported_metal_head_dim</code>, <code>refuse_bf16_table</code>; <code>refuse_bf16_operands</code> has no caller); data-dependent refusals found that way are marked Partial. The CPU column has none: <code>ojas-cpu/src/backend.rs</code> has no <code>Unsupported</code>, and the only others under <code>ojas-cpu/src</code> are in <code>gemm.rs</code> (a SIMD fallback and test code). Kernel bodies were not read line by line, and an error that is not <code>Unsupported</code> (a <code>Dtype</code>, <code>Shape</code>, <code>OutOfRange</code> or device error) does not make a cell Partial.
 </li>
@@ -434,10 +462,12 @@
 </tbody></table></div>
 <hr>
 <h2 id="memory-footprint-at-default-micro-batch">Memory Footprint at Default Micro-batch <a class="anchor" href="#memory-footprint-at-default-micro-batch" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">flowchart LR
+<figure class="diagram" aria-labelledby="diagram-3-title"><pre class="mermaid">flowchart LR
+    accTitle: Chunked cross-entropy memory footprint reduction
+    accDescr: Illustrates how 16,384 tokens would require roughly 9.89 GB for three f32 logit tensors, and how chunked cross-entropy with 16-row tiles keeps memory bounded within budget without clamping.
     Tokens[&#34;16,384 Tokens\nBatch=16, Seq=1024&#34;] --&gt; Logits[&#34;3x Logit Tensors [16384, 50304]\n~9.89 GB (f32)&#34;]
     Logits --&gt; Chunking[&#34;Chunked Cross-Entropy\nTile Size = 16 Rows&#34;]
-    Chunking --&gt; BoundedMem[&#34;Memory Fits Within Budget\nZero Clamping&#34;]</pre></figure>
+    Chunking --&gt; BoundedMem[&#34;Memory Fits Within Budget\nZero Clamping&#34;]</pre><figcaption id="diagram-3-title">Chunked cross-entropy memory footprint reduction</figcaption></figure>
 <ul>
 <li><strong>Micro-batch Shape:</strong> Batch size 16, sequence length 1024 = 16,384 tokens.
 </li>
@@ -474,7 +504,7 @@
 <li><a href="#cpu-numerical-invariants--quantized--sparse-slow-weight-extensions-ojas-cpuquant-sparse">CPU Numerical Invariants &amp; Quantized / Sparse Slow-Weight Extensions (ojas-cpu::quant_sparse)</a></li>
 </ol></nav>
   </div>
-  <footer class="border-t border-white/10 bg-black py-8 mt-16 text-slate-500 text-xs">
+  <footer class="border-t border-white/10 bg-black py-8 mt-16 text-muted text-xs">
     <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex flex-col sm:flex-row items-center justify-between gap-3">
       <span class="font-mono">ojas · dual licensed MIT OR Apache-2.0</span>
       <span>Pages are rendered from the repository's markdown; <a class="underline hover:text-white" href="https://github.com/bharathvbcr/ojas/tree/main/docs" rel="noopener">the markdown is the source</a>.</span>

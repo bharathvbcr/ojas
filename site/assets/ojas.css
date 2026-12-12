@@ -1,5 +1,15 @@
     :root {
       color-scheme: dark;
+      --ojas-text-muted: #94a3b8;
+      --ojas-accent-fill: #e11d48;
+      --ojas-accent-fill-hover: #be123c;
+      --ojas-accent-ink: #ffffff;
+      --ojas-diagram-edge-bg: #1e1e26;
+      --ojas-diagram-edge-text: #f1f5f9;
+      --control-border: #64748b;
+      --control-border-hover: #94a3b8;
+      --control-border-active: #f43f5e;
+      --focus-ring: #fb7185;
     }
 
     html {
@@ -53,6 +63,26 @@
     .overflow-x-auto[tabindex="0"]:focus-visible {
       outline: 2px solid #fda4af;
       outline-offset: 2px;
+    }
+
+    input:focus-visible,
+    textarea:focus-visible,
+    select:focus-visible,
+    button:focus-visible,
+    a:focus-visible,
+    summary:focus-visible,
+    [tabindex]:focus-visible {
+      outline: 2px solid #ffe4e6;
+      outline-offset: 2px;
+    }
+
+    .cmd-item {
+      border-left: 3px solid transparent;
+    }
+    .cmd-item[aria-selected="true"] {
+      background-color: rgba(76, 22, 34, 0.75);
+      border-left-color: #f43f5e;
+      color: #ffffff;
     }
 
     [data-doc-spy][aria-current="true"] {
@@ -123,16 +153,49 @@
       -webkit-text-fill-color: transparent;
     }
 
+    .btn-primary {
+      background-color: var(--ojas-accent-fill);
+      color: var(--ojas-accent-ink);
+    }
+    .btn-primary:hover {
+      background-color: var(--ojas-accent-fill-hover);
+    }
+
+    /* Interactive control and input primitives */
+    .ojas-control,
+    .ojas-input,
+    .lab-tab,
+    .seg-btn {
+      border: 1px solid var(--control-border);
+    }
+    .ojas-control:hover,
+    .ojas-input:hover,
+    .lab-tab:hover,
+    .seg-btn:hover {
+      border-color: var(--control-border-hover);
+    }
+    .ojas-input:focus {
+      border-color: var(--control-border-active);
+    }
+
     /* Lab tabs */
     .lab-tab[aria-selected="true"] {
       background: rgba(244, 63, 94, 0.18);
-      border-color: rgba(244, 63, 94, 0.45);
+      border-color: var(--control-border-active);
       color: #fda4af;
     }
     .seg-btn[aria-pressed="true"] {
       background: rgba(244, 63, 94, 0.2);
-      border-color: rgba(244, 63, 94, 0.45);
+      border-color: var(--control-border-active);
       color: #fff;
+    }
+
+    .ojas-control:focus-visible,
+    .ojas-input:focus-visible,
+    .lab-tab:focus-visible,
+    .seg-btn:focus-visible {
+      outline: 2px solid var(--focus-ring);
+      outline-offset: 2px;
     }
 
     .term {
@@ -144,7 +207,7 @@
     }
     .ok { color: #34d399; }
     .err { color: #fb7185; }
-    .dim { color: #64748b; }
+    .dim { color: var(--ojas-text-muted); }
 
     .view-cell {
       transition: background-color 0.12s ease-out, border-color 0.12s ease-out;
