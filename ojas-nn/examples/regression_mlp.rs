@@ -5,11 +5,13 @@ use ojas_core::{AdamWConfig, Budget, Tensor};
 use ojas_cpu::CpuBackend;
 use ojas_nn::{
     AdamW, Eval, Gelu, LayerNorm, Linear, LrSchedule, ParamStore, RmsNorm, Sequential, Silu,
-    Trainer, TrainerConfig,
+    TensorBatcher, Trainer, TrainerConfig,
 };
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    const BATCH: usize = 32;
+    const NUM_SAMPLES: usize = 64;
+    const BATCH_SIZE: usize = 16;
+    const EPOCHS: u64 = 15;
     const IN_DIM: usize = 6;
     const OUT_DIM: usize = 2;
     let budget = Budget::new(32 * 1024 * 1024);
@@ -29,14 +31,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "out", 16, OUT_DIM, true, 12, &budget, &mut store,
         )?);
 
-    let x = Tensor::randn_seeded(&[BATCH, IN_DIM], 123, 0, &budget)?;
+    let x = Tensor::randn_seeded(&[NUM_SAMPLES, IN_DIM], 123, 0, &budget)?;
     let x_vals = x.to_f32_vec()?;
-    let mut y_vals = Vec::with_capacity(BATCH * OUT_DIM);
+    let mut y_vals = Vec::with_capacity(NUM_SAMPLES * OUT_DIM);
     for row in x_vals.as_chunks::<IN_DIM>().0 {
         y_vals.push(0.5 * row[0] - 0.3 * row[1] + 0.2 * row[2] * row[2]);
         y_vals.push(-0.4 * row[3] + 0.6 * row[4] - 0.1 * row[5]);
     }
-    let y = Tensor::from_f32(&y_vals, &[BATCH, OUT_DIM], &budget)?;
+    let y = Tensor::from_f32(&y_vals, &[NUM_SAMPLES, OUT_DIM], &budget)?;
+
+    let batcher = TensorBatcher::new(x.clone(), y, BATCH_SIZE, 7, false, budget.clone())?;
+    let total_steps = EPOCHS * batcher.num_batches() as u64;
 
     let opt = AdamW::new(
         &backend,
@@ -51,29 +56,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             base_lr: 5e-2,
             min_lr: 5e-3,
             warmup_steps: 5,
-            total_steps: 50,
+            total_steps,
         },
     };
     let mut trainer = Trainer::new(backend, opt, cfg)?;
 
     let mut first_loss = 0.0f32;
     let mut last_loss = 0.0f32;
-    for step in 0..50 {
-        let report = trainer.step(&[(&x, &y)], |tape, (bx, by)| {
-            let x_var = tape.frozen_leaf((*bx).clone())?;
-            let y_var = tape.frozen_leaf((*by).clone())?;
-            let pred = model.forward_tape(tape, x_var)?;
-            tape.mse_loss(pred, y_var)
-        })?;
-        if step == 0 {
-            first_loss = report.loss;
+    for epoch in 0..EPOCHS {
+        let mut epoch_loss = 0.0f64;
+        let mut batches = 0usize;
+        for batch in batcher.epoch(epoch) {
+            let (bx, by) = batch?;
+            let report = trainer.step(&[(&bx, &by)], |tape, (x, y)| {
+                let x_var = tape.frozen_leaf((*x).clone())?;
+                let y_var = tape.frozen_leaf((*y).clone())?;
+                let pred = model.forward_tape(tape, x_var)?;
+                tape.mse_loss(pred, y_var)
+            })?;
+            epoch_loss += f64::from(report.loss);
+            batches += 1;
         }
-        last_loss = report.loss;
+        let mean_loss = (epoch_loss / batches as f64) as f32;
+        if epoch == 0 {
+            first_loss = mean_loss;
+        }
+        last_loss = mean_loss;
     }
 
     let mut eval = Eval::new(trainer.backend().clone());
     let preds = model.forward_eval(&mut eval, x)?;
-    assert_eq!(preds.shape(), &[BATCH, OUT_DIM]);
+    assert_eq!(preds.shape(), &[NUM_SAMPLES, OUT_DIM]);
     assert!(
         last_loss < first_loss * 0.25,
         "expected MSE loss to drop significantly: start={first_loss:.4}, end={last_loss:.4}"

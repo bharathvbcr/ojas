@@ -5,12 +5,14 @@ use ojas_core::{AdamWConfig, Budget, Conv2dParams, Tensor};
 use ojas_cpu::CpuBackend;
 use ojas_nn::{
     AdamW, BatchNorm2d, Conv2d, Eval, Flatten, GroupNorm, Linear, LrSchedule, ParamStore, Relu,
-    Sequential, Trainer, TrainerConfig,
+    Sequential, TensorBatcher, Trainer, TrainerConfig,
 };
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     const NUM_CLASSES: usize = 300;
-    const BATCH: usize = 8;
+    const NUM_SAMPLES: usize = 16;
+    const BATCH_SIZE: usize = 4;
+    const EPOCHS: u64 = 10;
     let b = Budget::new(128 * 1024 * 1024);
     let backend = CpuBackend::new(b.clone());
     let mut s = ParamStore::new();
@@ -39,8 +41,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .push(Relu)
         .push(head);
 
-    let images = Tensor::randn_seeded(&[BATCH, 3, 8, 8], 42, 0, &b)?;
-    let targets = Tensor::from_u32(&[0, 37, 99, 145, 201, 256, 277, 299], &[BATCH], &b)?;
+    let images = Tensor::randn_seeded(&[NUM_SAMPLES, 3, 8, 8], 42, 0, &b)?;
+    let targets = Tensor::from_u32(
+        &[
+            0, 19, 37, 64, 99, 121, 145, 173, 201, 224, 240, 256, 268, 277, 289, 299,
+        ],
+        &[NUM_SAMPLES],
+        &b,
+    )?;
+    let batcher = TensorBatcher::new(images.clone(), targets, BATCH_SIZE, 99, false, b.clone())?;
 
     let opt = AdamW::new(&backend, s.trainable(), AdamWConfig::nanolab(5e-2, 0.0), &b)?;
     let cfg = TrainerConfig {
@@ -51,21 +60,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut trainer = Trainer::new(backend, opt, cfg)?;
 
     let (mut first_loss, mut last_loss) = (0.0f32, 0.0f32);
-    for step in 0..25 {
-        let report = trainer.step(&[(&images, &targets)], |tape, (x, y)| {
-            let x_var = tape.frozen_leaf((*x).clone())?;
-            let logits = model.forward_tape(tape, x_var)?;
-            tape.cross_entropy(logits, (*y).clone(), None)
-        })?;
-        if step == 0 {
-            first_loss = report.loss;
+    for epoch in 0..EPOCHS {
+        let mut epoch_loss = 0.0f64;
+        let mut batches = 0usize;
+        for batch in batcher.epoch(epoch) {
+            let (bx, by) = batch?;
+            let report = trainer.step(&[(&bx, &by)], |tape, (x, y)| {
+                let x_var = tape.frozen_leaf((*x).clone())?;
+                let logits = model.forward_tape(tape, x_var)?;
+                tape.cross_entropy(logits, (*y).clone(), None)
+            })?;
+            epoch_loss += f64::from(report.loss);
+            batches += 1;
         }
-        last_loss = report.loss;
+        let mean_loss = (epoch_loss / batches as f64) as f32;
+        if epoch == 0 {
+            first_loss = mean_loss;
+        }
+        last_loss = mean_loss;
     }
 
     let mut eval = Eval::new(trainer.backend().clone());
     let logits = model.forward_eval(&mut eval, images)?;
-    assert_eq!(logits.shape(), &[BATCH, NUM_CLASSES]);
+    assert_eq!(logits.shape(), &[NUM_SAMPLES, NUM_CLASSES]);
     assert!(last_loss < first_loss * 0.5);
     println!("image_classifier ({NUM_CLASSES} classes): loss {first_loss:.4} -> {last_loss:.4}");
     Ok(())
