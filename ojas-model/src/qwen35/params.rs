@@ -33,8 +33,8 @@ use ojas_core::{
 use ojas_data::CounterRng;
 use ojas_io::sha256::HashedFile;
 use ojas_io::{
-    affine_spec_from_config, bf16_to_f32, f16_to_f32, read_affine_quantized, JsonValue,
-    CheckpointView, SafeTensors, StDtype, TensorSource,
+    affine_spec_from_config, bf16_to_f32, f16_to_f32, read_affine_quantized, CheckpointView,
+    JsonValue, SafeTensors, StDtype, TensorSource,
 };
 
 use crate::init::fnv1a;

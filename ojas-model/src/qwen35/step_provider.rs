@@ -160,8 +160,8 @@ use crate::qwen35::optim::{apply_all, check_all, AdamWEntry, GradKnown, OptimErr
 use crate::qwen35::params::is_wrapped_tensor;
 use crate::qwen35::{
     bind_frozen_base, forward_hidden_lora_base, fuse_grads, hf_tensors, load_hf_affine_pinned,
-    place_hf_hashed, place_hf_pinned, FrozenWeight, HfKind, LoraForward, LoraTarget, Qwen35Lora, Qwen35Mixer,
-    Qwen35Params, Qwen35Spec, Qwen35Tables,
+    place_hf_hashed, place_hf_pinned, FrozenWeight, HfKind, LoraForward, LoraTarget, Qwen35Lora,
+    Qwen35Mixer, Qwen35Params, Qwen35Spec, Qwen35Tables,
 };
 use ojas_io::JsonValue;
 
