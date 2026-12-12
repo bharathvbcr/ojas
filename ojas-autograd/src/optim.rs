@@ -2,29 +2,37 @@
 //! non-finite gradient checks.
 //!
 //! Tracks `moment1`, `moment2`, and `step` per parameter tensor on any
-//! [`Backend`], delegating each parameter update to
-//! [`ojas_core::BackendModule::adamw_step`].
+//! [`Backend`], delegating parameter updates to
+//! [`ojas_core::BackendModule::adamw_step_batch`].
 //!
 //! [`AdamW::step`] runs in two passes, matching the safety model of
 //! `ojas-model/src/qwen35/optim.rs`:
 //!
-//! 1. **Pass 1 (validate, mutate nothing)**: synchronizes the backend, checks
-//!    slice lengths, `AdamWConfig`, `step`, `F32` dtypes, matching shapes,
-//!    unique writability of every parameter and existing moment buffer, and
-//!    scans every provided gradient on the host to verify `(g * g).is_finite()`
-//!    (catching NaN, ±inf, and magnitudes that overflow when squared). Any
+//! 1. **Pass 1 (validate, mutate nothing)**: checks slice lengths,
+//!    `AdamWConfig`, `step`, `F32` dtypes, matching shapes, unique writability
+//!    of every parameter and existing moment buffer, and verifies gradient
+//!    finiteness on device via [`ojas_core::BackendFloat::clip_grad_norm`] with
+//!    `max_norm = f32::INFINITY`. When the returned global L2 norm is at or
+//!    below `GRAD_ABS_LIMIT`, every gradient element is finite and its square
+//!    is finite in `f32` without any host readback; only when the norm exceeds
+//!    `GRAD_ABS_LIMIT` are individual tensors inspected on the host. Any
 //!    missing moment buffers are allocated and placed on the backend before
 //!    Pass 2; if any check or budget reservation fails, nothing is mutated and
 //!    no new state is committed.
 //! 2. **Pass 2 (apply)**: commits any newly created moment buffers, calls
-//!    `backend.adamw_step` for each parameter with a gradient, advances its
-//!    `step` counter, and synchronizes the backend.
+//!    `backend.adamw_step_batch` for the active parameters, advances each
+//!    active parameter's `step` counter, and synchronizes the backend.
+
+use std::collections::BTreeMap;
 
 use ojas_core::{
-    adamw_step_dims, check_adamw, next_step, AdamWConfig, Backend, BackendId, DType, OjasError,
-    Tensor,
+    adamw_step_dims, check_adamw, next_step, AdamWBatchEntry, AdamWConfig, Backend, BackendId,
+    DType, OjasError, Tensor,
 };
 use ojas_cpu::CpuBackend;
+
+/// Largest f32 whose square is finite (`2^64 - 2^40`).
+const GRAD_ABS_LIMIT: f32 = 1.844_674_3e19;
 
 /// A gradient entry accepted by [`AdamW::step`].
 ///
@@ -160,8 +168,8 @@ impl<B: Backend> AdamW<B> {
         }
 
         // Pass 1: validate every entry before mutating any parameter or state.
-        self.backend.sync()?;
         let mut needed_states: Vec<usize> = Vec::new();
+        let mut present_grads: Vec<Tensor> = Vec::new();
         for (i, (param, grad_in)) in params.iter_mut().zip(grads.iter()).enumerate() {
             let Some(grad) = grad_in.as_grad() else {
                 continue;
@@ -204,12 +212,27 @@ impl<B: Backend> AdamW<B> {
                 updatable(OP, param)?;
                 needed_states.push(i);
             }
-            let host = grad.to_host(self.backend.budget())?;
-            let values = host.f32_slice()?;
-            if values.iter().any(|&g| !(g * g).is_finite()) {
+            present_grads.push(grad.clone());
+        }
+
+        if !present_grads.is_empty() {
+            let norm = self
+                .backend
+                .clip_grad_norm(&mut present_grads, f32::INFINITY)?;
+            if !norm.is_finite() {
                 return Err(OjasError::NonFinite { op: OP });
             }
+            if norm > GRAD_ABS_LIMIT {
+                for grad in &present_grads {
+                    let host = self.backend.download(grad)?;
+                    let values = host.f32_slice()?;
+                    if values.iter().any(|&g| !(g * g).is_finite()) {
+                        return Err(OjasError::NonFinite { op: OP });
+                    }
+                }
+            }
         }
+        drop(present_grads);
 
         // Pre-allocate any missing moment buffers so a CapacityExceeded error
         // leaves existing states and all parameters completely untouched.
@@ -228,30 +251,49 @@ impl<B: Backend> AdamW<B> {
             ));
         }
 
-        // Pass 2: commit new states and apply updates.
+        // Pass 2: commit new states and apply updates via adamw_step_batch.
         if self.states.is_empty() && !params.is_empty() {
             self.states.resize_with(params.len(), || None);
         }
         for (i, state) in fresh_states {
             self.states[i] = Some(state);
         }
-        for (i, (param, grad_in)) in params.iter_mut().zip(grads.iter()).enumerate() {
-            let Some(grad) = grad_in.as_grad() else {
-                continue;
-            };
-            let state = self.states[i].as_mut().ok_or_else(|| OjasError::Backend {
-                id: self.backend.id(),
-                detail: format!("{OP}: missing optimizer state for parameter {i}"),
-            })?;
-            self.backend.adamw_step(
-                param,
-                grad,
-                &mut state.moment1,
-                &mut state.moment2,
-                state.step,
-                self.config,
-            )?;
-            state.step = next_step(state.step)?;
+        let mut active_indices: Vec<usize> = Vec::new();
+        {
+            let mut batches: BTreeMap<u64, Vec<AdamWBatchEntry<'_>>> = BTreeMap::new();
+            for (i, ((param, grad_in), state_slot)) in params
+                .iter_mut()
+                .zip(grads.iter())
+                .zip(self.states.iter_mut())
+                .enumerate()
+            {
+                let Some(grad) = grad_in.as_grad() else {
+                    continue;
+                };
+                let state = state_slot.as_mut().ok_or_else(|| OjasError::Backend {
+                    id: self.backend.id(),
+                    detail: format!("{OP}: missing optimizer state for parameter {i}"),
+                })?;
+                active_indices.push(i);
+                batches
+                    .entry(state.step)
+                    .or_default()
+                    .push(AdamWBatchEntry {
+                        param,
+                        grad,
+                        moment1: &mut state.moment1,
+                        moment2: &mut state.moment2,
+                        config: self.config,
+                    });
+            }
+            for (step, mut entries) in batches {
+                self.backend.adamw_step_batch(&mut entries, step, 1.0)?;
+            }
+        }
+        for i in active_indices {
+            if let Some(state) = self.states[i].as_mut() {
+                state.step = next_step(state.step)?;
+            }
         }
         self.backend.sync()
     }
