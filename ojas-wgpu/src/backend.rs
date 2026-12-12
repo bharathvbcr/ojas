@@ -2414,12 +2414,14 @@ fn check_ids(op: Op, ids: &[u32], vocab: usize) -> Result<(), OjasError> {
 /// view that sits at a byte offset (`bind`, `b`). Then:
 /// - AdamW: a 16-byte status word, nothing else (`adam_check` decides,
 ///   `adam_apply` writes in place): `16`.
-/// - Muon: two 16-byte words; six `b`-byte planes (momentum buffer, update,
-///   X, X', BX, new parameter); three `r × r` f32 matrices; the global
-///   norm over one tensor ([`norm_scratch`]: 8 bytes per [`CHUNK`] values
-///   and an 8-byte slot table); and for a tall matrix (`rows > cols`) two
+/// - Muon: its local fault word ([`HOLD_SLOT_BYTES`]: four mask words, the
+///   first-op word and three spare) and a 16-byte norm word; six `b`-byte
+///   planes (momentum buffer, update, X, X', BX, new parameter); three
+///   `r × r` f32 matrices; the global norm over one tensor
+///   ([`norm_scratch`]: 8 bytes per [`CHUNK`] values and an 8-byte slot
+///   table); and for a tall matrix (`rows > cols`) two
 ///   `b`-byte transposes, each with a 16-byte geometry upload:
-///   `32 + 6b + 12 r² + 8 ceil(n / CHUNK) + 8 [+ 2b + 32]`.
+///   `48 + 6b + 12 r² + 8 ceil(n / CHUNK) + 8 [+ 2b + 32]`.
 ///
 /// `adamw_step` and `muon_ns5_step` reserve exactly these pieces; the test
 /// `reported_optimizer_scratch_bounds_the_measured_peak` compares them.
@@ -2450,7 +2452,7 @@ fn optimizer_scratch(kind: OptimizerKind, rows: usize, cols: usize) -> Result<u6
             };
             sum(&[
                 Some(b),
-                Some(32),
+                HOLD_SLOT_BYTES.checked_add(16),
                 b.checked_mul(6),
                 r.checked_mul(r).and_then(|rr| rr.checked_mul(12)),
                 norm,

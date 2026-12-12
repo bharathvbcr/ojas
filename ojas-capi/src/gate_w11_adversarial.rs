@@ -92,10 +92,17 @@ fn the_call_table_covers_every_op() {
     // polled, as `upload` is. It makes a tensor and never finishes the
     // trainer, so `refused` rises by one. 116 since `linear_accumulate`: a
     // compute op named nowhere in this file, so it is polled and `refused`
-    // rises by one.
+    // rises by one. 118 since `scan_f32_grads` and `adamw_step_scaled`.
+    // `scan_f32_grads` reads gradients (a finiteness and norm scan, by
+    // default through `lend_host`) and writes nothing, so it is polled as
+    // `lend_host` is. `adamw_step_scaled` writes a parameter and its moments,
+    // but the commit contract is `Trainer::step`'s, and its optimizer phase
+    // calls `adamw_step`, never `adamw_step_scaled` (only the qwen35
+    // `apply_all` does, and no session runs it); so it is not a commit op of
+    // any gated trainer and is polled by default. `refused` rises by two.
     assert_eq!(
         ops.len(),
-        116,
+        118,
         "op count changed: pin the new op's admission"
     );
 }
@@ -200,8 +207,10 @@ fn a_tripped_gate_refuses_polling_ops_without_repolling_and_keeps_commit_ops_ope
     // the four CNN ops (113 ops less the same four); 110 since `lend_host`
     // (114 ops less the same four), polled and not in NEVER_POLL; 111 since
     // `upload_from` (115 ops less the same four), polled as `upload` is;
-    // 112 since `linear_accumulate` (116 ops less the same four).
-    assert_eq!(refused, 112);
+    // 112 since `linear_accumulate` (116 ops less the same four); 114 since
+    // `scan_f32_grads` and `adamw_step_scaled` (118 ops less the same four),
+    // both polled and not in NEVER_POLL.
+    assert_eq!(refused, 114);
     assert_eq!(
         polls.load(Ordering::SeqCst),
         1,
