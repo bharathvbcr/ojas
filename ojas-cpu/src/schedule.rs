@@ -21,7 +21,7 @@
 //! multiplier at `t = 0` is 1.0 (ft-9c13f472 D3a). A step that does not fit
 //! in an exact `f64` integer, including `u64::MAX`, is refused.
 
-use ojas_core::OjasError;
+use ojas_core::{cos_f64, OjasError};
 
 /// Floor as a fraction of the peak. Nanolab `lr_floor_frac` default.
 pub const COSINE_FLOOR_FRAC: f64 = 0.1;
@@ -82,7 +82,7 @@ impl CosineSchedule {
         let denom = if span < 1.0 { 1.0 } else { span };
         let t = ((step_f - warmup) / denom).clamp(0.0, 1.0);
         let floor = COSINE_FLOOR_FRAC;
-        let multiplier = floor + (1.0 - floor) * 0.5 * (1.0 + (std::f64::consts::PI * t).cos());
+        let multiplier = floor + (1.0 - floor) * 0.5 * (1.0 + cos_f64(std::f64::consts::PI * t));
         if !multiplier.is_finite() {
             return Err(OjasError::NonFinite { op: OP });
         }

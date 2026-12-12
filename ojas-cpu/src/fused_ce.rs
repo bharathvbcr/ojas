@@ -70,7 +70,7 @@
 use std::ops::Range;
 
 use ojas_core::{
-    exp_exact, linear_ce_dims, log1p_exact, Budget, CeChunk, CeGrads, DType, LinearCe,
+    exp_exact, linear_ce_dims, ln_exact, log1p_exact, Budget, CeChunk, CeGrads, DType, LinearCe,
     LinearCeDims, Numerics, OjasError, Tensor,
 };
 
@@ -408,7 +408,7 @@ fn fused(
             total += if others[i] > 0.0 {
                 log1p_exact(others[i])
             } else {
-                maxes[i] + sum.ln() - picked[i]
+                maxes[i] + ln_exact(sum) - picked[i]
             };
         }
 

@@ -845,6 +845,31 @@ impl WgpuBackend {
         Self { ctx, budget }
     }
 
+    /// Validate and select the arithmetic contract for this backend.
+    ///
+    /// `WgpuBackend` supports only [`Numerics::Fast`]; requesting
+    /// [`Numerics::Exact`] fails closed with [`OjasError::Unsupported`].
+    pub fn with_numerics(self, numerics: Numerics) -> Result<Self, OjasError> {
+        Self::check_numerics(numerics)?;
+        Ok(self)
+    }
+
+    /// Check whether `numerics` is supported by [`WgpuBackend`].
+    ///
+    /// Returns `Ok(())` for [`Numerics::Fast`] and [`OjasError::Unsupported`]
+    /// for [`Numerics::Exact`].
+    pub fn check_numerics(numerics: Numerics) -> Result<(), OjasError> {
+        match numerics {
+            Numerics::Fast => Ok(()),
+            Numerics::Exact => Err(OjasError::Unsupported {
+                op: "WgpuBackend::with_numerics",
+                detail: "WgpuBackend supports only Numerics::Fast; \
+                         use Numerics::Fast or the CPU backend for Numerics::Exact"
+                    .to_string(),
+            }),
+        }
+    }
+
     pub fn context(&self) -> &WgpuContext {
         &self.ctx
     }
@@ -5994,6 +6019,20 @@ mod tests {
             let dy = gpu.linear_forward(&dx, &dw).unwrap();
             let y = gpu.download(&dy).unwrap().to_f32_vec().unwrap();
             assert!((y[0] - 8.0).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn numerics_check_rejects_exact_and_accepts_fast() {
+        assert!(WgpuBackend::check_numerics(Numerics::Fast).is_ok());
+        let err = WgpuBackend::check_numerics(Numerics::Exact).unwrap_err();
+        match err {
+            OjasError::Unsupported { op, detail } => {
+                assert_eq!(op, "WgpuBackend::with_numerics");
+                assert!(detail.contains("Numerics::Fast"), "{detail}");
+                assert!(detail.contains("CPU"), "{detail}");
+            }
+            other => panic!("expected Unsupported, got {other:?}"),
         }
     }
 }
