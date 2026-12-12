@@ -546,9 +546,26 @@ fn metal_capabilities_reflect_partial_exact_contract() {
     assert!(exact_im2col.supports_exact("linear_backward_weight"));
     assert!(exact_im2col.supports_exact("linear_bias_forward"));
     assert!(exact_im2col.supports_exact("conv2d_forward"));
-    assert!(!exact_im2col.supports_exact("rms_norm_forward"));
-    assert!(!exact_im2col.supports_exact("causal_sdpa_forward"));
+    assert!(exact_im2col.supports_exact("rms_norm_forward"));
+    assert!(exact_im2col.supports_exact("rms_norm_backward"));
+    assert!(exact_im2col.supports_exact("layer_norm_forward"));
+    assert!(exact_im2col.supports_exact("layer_norm_backward"));
+    assert!(exact_im2col.supports_exact("group_norm_forward"));
+    assert!(exact_im2col.supports_exact("softmax_forward"));
+    assert!(exact_im2col.supports_exact("softmax_backward"));
+    assert!(exact_im2col.supports_exact("reduce_sum"));
+    assert!(exact_im2col.supports_exact("reduce_mean"));
+    assert!(exact_im2col.supports_exact("causal_sdpa_forward"));
+    assert!(exact_im2col.supports_exact("attention_forward"));
+    assert!(exact_im2col.supports_exact("cross_entropy_mean_forward"));
+    assert!(exact_im2col.supports_exact("linear_cross_entropy_mean"));
+    // Fail-closed under Numerics::Exact: uncovered ops are neither exact nor supported.
     assert!(!exact_im2col.supports_exact("adamw_step"));
+    assert!(!exact_im2col.supports("adamw_step"));
+    assert!(!exact_im2col.supports("silu_forward"));
+    // Transfer ops remain supported under Exact.
+    assert!(exact_im2col.supports("upload"));
+    assert!(exact_im2col.supports("download"));
 
     let exact_tops = MetalBackend::capabilities_for(Numerics::Exact, Conv2dTensorOps::F32);
     assert_capabilities_valid(
@@ -558,16 +575,22 @@ fn metal_capabilities_reflect_partial_exact_contract() {
     );
     assert!(exact_tops.supports_exact("linear_forward"));
     assert!(!exact_tops.supports_exact("conv2d_forward"));
+    assert!(!exact_tops.supports("conv2d_forward"));
 
     // Preflight helper check.
-    let required = ["linear_forward", "rms_norm_forward", "group_norm_backward"];
+    let required = [
+        "linear_forward",
+        "rms_norm_forward",
+        "adamw_step",
+        "group_norm_backward",
+    ];
     assert_eq!(
         exact_im2col.unsupported_ops(&required),
-        vec!["group_norm_backward"]
+        vec!["adamw_step", "group_norm_backward"]
     );
     assert_eq!(
         exact_im2col.non_exact_ops(&required),
-        vec!["rms_norm_forward", "group_norm_backward"]
+        vec!["adamw_step", "group_norm_backward"]
     );
 }
 
@@ -579,6 +602,11 @@ fn wgpu_capabilities_conform() {
         WgpuBackend::CAPABILITIES,
     );
     assert!(WgpuBackend::CAPABILITIES.exact_ops.is_empty());
+    assert!(WgpuBackend::validate_numerics(Numerics::Fast).is_ok());
+    assert!(matches!(
+        WgpuBackend::validate_numerics(Numerics::Exact),
+        Err(OjasError::Unsupported { .. })
+    ));
 
     let budget = Budget::new(1 << 24);
     let Some(gpu) = open_or_skip(

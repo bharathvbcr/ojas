@@ -2737,6 +2737,33 @@ impl WgpuBackend {
         supported_ops: WGPU_SUPPORTED_OPS,
         exact_ops: &[],
     };
+
+    /// Validate a requested [`Numerics`] contract for [`WgpuBackend`].
+    ///
+    /// [`WgpuBackend`] only implements [`Numerics::Fast`]; deterministic
+    /// fixed-order WGSL shaders are out of scope, so [`Numerics::Exact`] is
+    /// rejected fail-closed with [`OjasError::Unsupported`].
+    pub fn validate_numerics(numerics: Numerics) -> Result<(), OjasError> {
+        match numerics {
+            Numerics::Fast => Ok(()),
+            Numerics::Exact => Err(OjasError::Unsupported {
+                op: "WgpuBackend::with_numerics",
+                detail: "WgpuBackend does not support Numerics::Exact (deterministic fixed-order \
+                         WGSL shaders are not implemented); use Numerics::Fast, CpuBackend, \
+                         MetalBackend, or CudaBackend"
+                    .to_string(),
+            }),
+        }
+    }
+
+    /// Configure the arithmetic contract on this handle.
+    ///
+    /// Returns `Ok(self)` for [`Numerics::Fast`] and fails closed with
+    /// [`OjasError::Unsupported`] for [`Numerics::Exact`].
+    pub fn with_numerics(self, numerics: Numerics) -> Result<Self, OjasError> {
+        Self::validate_numerics(numerics)?;
+        Ok(self)
+    }
 }
 
 impl BackendCore for WgpuBackend {

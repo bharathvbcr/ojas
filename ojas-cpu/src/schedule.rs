@@ -82,7 +82,8 @@ impl CosineSchedule {
         let denom = if span < 1.0 { 1.0 } else { span };
         let t = ((step_f - warmup) / denom).clamp(0.0, 1.0);
         let floor = COSINE_FLOOR_FRAC;
-        let multiplier = floor + (1.0 - floor) * 0.5 * (1.0 + (std::f64::consts::PI * t).cos());
+        let multiplier =
+            floor + (1.0 - floor) * 0.5 * (1.0 + ojas_core::cos_f64(std::f64::consts::PI * t));
         if !multiplier.is_finite() {
             return Err(OjasError::NonFinite { op: OP });
         }
