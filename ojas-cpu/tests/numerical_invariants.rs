@@ -341,6 +341,7 @@ fn t6_chunked_gdn_fp32_scan_state_stability_under_bf16_autocast() {
             g: &g,
             beta: &beta,
             initial_state: Some(&s0),
+            cu_seqlens: None,
         })
         .unwrap();
 
@@ -353,6 +354,7 @@ fn t6_chunked_gdn_fp32_scan_state_stability_under_bf16_autocast() {
             g: &g,
             beta: &beta,
             initial_state: Some(&s0),
+            cu_seqlens: None,
         };
         let fwd = ac_bf16.chunked_gdn_forward(inputs).unwrap();
         let bwd = ac_bf16

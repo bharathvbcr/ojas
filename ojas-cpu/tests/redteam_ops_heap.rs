@@ -409,6 +409,7 @@ fn cases() -> Vec<Case> {
                 g: &gg,
                 beta: &gbeta,
                 initial_state: Some(&gs0),
+                cu_seqlens: None,
             })
             .unwrap()
             .checkpoints
@@ -429,6 +430,7 @@ fn cases() -> Vec<Case> {
             g: &gg,
             beta: &gbeta,
             initial_state: Some(&gs0),
+            cu_seqlens: None,
         })
         .map(|f| vec![f.output, f.final_state, f.checkpoints])
     }));
@@ -441,6 +443,7 @@ fn cases() -> Vec<Case> {
                 g: &gg2,
                 beta: &gbeta2,
                 initial_state: Some(&gs02),
+                cu_seqlens: None,
             },
             &ckpt,
             &gdy,

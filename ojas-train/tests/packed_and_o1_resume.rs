@@ -1,0 +1,332 @@
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use ojas_train::lappi::lm::{PackedNextToken, PackedWindowBatch, WindowBatch};
+use ojas_train::lappi::recipe::OptimizerRecipe;
+use ojas_train::lappi::run_control::{Clock, ConsumedPrefix, WallClockCap};
+use ojas_train::lappi::schedule::LrSchedule;
+use ojas_train::lappi::step::{
+    AdamWHyper, BankMode, HiddenGrad, PackedSequenceJob, ParamSpec, SequenceJob, StepError,
+    StepProvider,
+};
+use ojas_train::lappi::trainer::{
+    CheckpointPolicy, Hooks, ResumeState, TrainConfig, TrainError, train,
+};
+
+struct FixedClock;
+impl Clock for FixedClock {
+    fn now_s(&self) -> f64 {
+        0.0
+    }
+}
+
+struct CountingProvider {
+    packed_supported: bool,
+    step: u64,
+    weight: f32,
+    grad: f32,
+    packed_calls: usize,
+    seq_calls: usize,
+}
+
+impl CountingProvider {
+    fn new(packed_supported: bool) -> Self {
+        Self {
+            packed_supported,
+            step: 0,
+            weight: 1.0,
+            grad: 0.0,
+            packed_calls: 0,
+            seq_calls: 0,
+        }
+    }
+}
+
+impl StepProvider for CountingProvider {
+    fn describe(&self) -> String {
+        "counting-mock".to_string()
+    }
+
+    fn parameters(&self) -> &[ParamSpec] {
+        static SPECS: std::sync::OnceLock<Vec<ParamSpec>> = std::sync::OnceLock::new();
+        SPECS.get_or_init(|| vec![ParamSpec::new("w", &[1])])
+    }
+
+    fn hidden_size(&self) -> usize {
+        4
+    }
+
+    fn vocab_size(&self) -> usize {
+        16
+    }
+
+    fn step_count(&self) -> u64 {
+        self.step
+    }
+
+    fn supports_lr_scale(&self) -> bool {
+        true
+    }
+
+    fn supports_packed(&self) -> bool {
+        self.packed_supported
+    }
+
+    fn accumulate(
+        &mut self,
+        job: &SequenceJob<'_>,
+        mode: BankMode,
+        _ext_grad: Option<&mut HiddenGrad<'_>>,
+    ) -> Result<f64, StepError> {
+        self.seq_calls += 1;
+        let loss_sum: f64 = job
+            .rows
+            .targets
+            .iter()
+            .map(|&t| f64::from(t % 7 + 1) * f64::from(self.weight))
+            .sum();
+        let g = (loss_sum as f32) * job.rows.scale;
+        match mode {
+            BankMode::Overwrite => self.grad = g,
+            BankMode::Add => self.grad += g,
+        }
+        Ok(loss_sum)
+    }
+
+    fn accumulate_packed(
+        &mut self,
+        job: &PackedSequenceJob<'_>,
+        mode: BankMode,
+        _ext_grad: Option<&mut HiddenGrad<'_>>,
+    ) -> Result<f64, StepError> {
+        self.packed_calls += 1;
+        let loss_sum: f64 = job
+            .rows
+            .targets
+            .iter()
+            .map(|&t| f64::from(t % 7 + 1) * f64::from(self.weight))
+            .sum();
+        let g = (loss_sum as f32) * job.rows.scale;
+        match mode {
+            BankMode::Overwrite => self.grad = g,
+            BankMode::Add => self.grad += g,
+        }
+        Ok(loss_sum)
+    }
+
+    fn grad_sq_norm(&mut self) -> Result<f64, StepError> {
+        Ok(f64::from(self.grad) * f64::from(self.grad))
+    }
+
+    fn adamw_step(
+        &mut self,
+        hyper: &AdamWHyper,
+        step: u64,
+        _lr_scale: &[f64],
+        _weight_decay: &[f64],
+    ) -> Result<(), StepError> {
+        self.weight -= (hyper.lr * hyper.grad_scale * f64::from(self.grad)) as f32;
+        self.step = step;
+        Ok(())
+    }
+
+    fn read_parameters(&mut self) -> Result<Vec<Vec<f32>>, StepError> {
+        Ok(vec![vec![self.weight]])
+    }
+
+    fn save_state(&mut self, dir: &Path) -> Result<Vec<PathBuf>, StepError> {
+        let p = dir.join("state.bin");
+        let mut bytes = Vec::with_capacity(12);
+        bytes.extend_from_slice(&self.step.to_le_bytes());
+        bytes.extend_from_slice(&self.weight.to_le_bytes());
+        fs::write(&p, bytes).map_err(|e| StepError::Backend(e.to_string()))?;
+        Ok(vec![p])
+    }
+
+    fn load_state(&mut self, dir: &Path) -> Result<(), StepError> {
+        let bytes =
+            fs::read(dir.join("state.bin")).map_err(|e| StepError::Backend(e.to_string()))?;
+        self.step = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
+        self.weight = f32::from_le_bytes(bytes[8..12].try_into().unwrap());
+        Ok(())
+    }
+}
+
+fn temp_dir(tag: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "ojas-train-packed-{tag}-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn make_packed_batches(count: u64) -> Vec<PackedWindowBatch> {
+    (0..count)
+        .map(|i| PackedWindowBatch {
+            index: i,
+            tokens: vec![1 + i as u32, 2, 3, 4, 5, 6],
+            targets: vec![2, 3, 4, 5, 6, 7 + i as u32],
+            cu_seqlens: vec![0, 2, 6],
+        })
+        .collect()
+}
+
+fn make_cfg(total_steps: u64, ckpt_dir: Option<PathBuf>) -> TrainConfig {
+    let recipe = OptimizerRecipe {
+        lr: 1e-2,
+        beta2: 0.999,
+        lower_layers: None,
+    };
+    TrainConfig {
+        schedule: LrSchedule::new(1e-2, total_steps, 1, 1e-4).unwrap(),
+        cap: WallClockCap::new(60.0).unwrap(),
+        grad_accum: 1,
+        optimizer: recipe,
+        max_grad_norm: 1.0,
+        epoch: 0,
+        epochs: 1,
+        seed: 123,
+        checkpoint: ckpt_dir.map(|dir| CheckpointPolicy { dir, every: 2 }),
+        eta: None,
+    }
+}
+
+#[test]
+fn window_batch_zero_alloc_fold_matches_legacy_fold() {
+    use ojas_train::lappi::trainer::ConsumedBatch;
+    let b = WindowBatch {
+        index: 7,
+        tokens: (0..200).collect(),
+        targets: (1..201).collect(),
+    };
+    let mut p_new = ConsumedPrefix::new();
+    b.fold_into(&mut p_new).unwrap();
+
+    let mut p_old = ConsumedPrefix::new();
+    let tok_bytes: Vec<u8> = b.tokens.iter().flat_map(|x| x.to_le_bytes()).collect();
+    let tgt_bytes: Vec<u8> = b.targets.iter().flat_map(|x| x.to_le_bytes()).collect();
+    p_old.fold(&[&b.index.to_be_bytes(), &tok_bytes, &tgt_bytes]);
+
+    assert_eq!(p_new.hexdigest(), p_old.hexdigest());
+    assert_eq!(p_new.n_folded(), p_old.n_folded());
+}
+
+#[test]
+fn packed_dispatch_uses_single_call_and_falls_back_when_unsupported() {
+    let batches = make_packed_batches(3);
+    let cfg = make_cfg(3, None);
+
+    let mut packed_prov = CountingProvider::new(true);
+    let mut packed_obj = PackedNextToken::new(1).unwrap();
+    let r_packed = train(
+        &mut packed_prov,
+        &mut packed_obj,
+        batches.clone().into_iter().map(Ok),
+        &cfg,
+        &FixedClock,
+        None,
+        &mut Hooks::default(),
+    )
+    .unwrap();
+    assert_eq!(packed_prov.packed_calls, 3);
+    assert_eq!(packed_prov.seq_calls, 0);
+
+    let mut seq_prov = CountingProvider::new(false);
+    let mut seq_obj = PackedNextToken::new(1).unwrap();
+    let r_seq = train(
+        &mut seq_prov,
+        &mut seq_obj,
+        batches.into_iter().map(Ok),
+        &cfg,
+        &FixedClock,
+        None,
+        &mut Hooks::default(),
+    )
+    .unwrap();
+    assert_eq!(seq_prov.packed_calls, 0);
+    assert_eq!(seq_prov.seq_calls, 6); // 3 batches * 2 segments
+
+    assert_eq!(r_packed.consumed_digest, r_seq.consumed_digest);
+    assert_eq!(r_packed.loss_log, r_seq.loss_log);
+}
+
+#[test]
+fn o1_checkpoint_resume_skips_prefix_scan_and_matches_uninterrupted_run() {
+    let dir = temp_dir("o1-resume");
+    let batches = make_packed_batches(5);
+
+    // Full uninterrupted 5-step run
+    let cfg_full = make_cfg(5, None);
+    let mut prov_full = CountingProvider::new(true);
+    let mut obj_full = PackedNextToken::new(1).unwrap();
+    let full = train(
+        &mut prov_full,
+        &mut obj_full,
+        batches.clone().into_iter().map(Ok),
+        &cfg_full,
+        &FixedClock,
+        None,
+        &mut Hooks::default(),
+    )
+    .unwrap();
+
+    // Part 1: train first 2 batches and save checkpoint at step 2
+    let ckpt_dir = dir.join("ckpts");
+    let cfg_part1 = make_cfg(5, Some(ckpt_dir.clone()));
+    let mut prov_p1 = CountingProvider::new(true);
+    let mut obj_p1 = PackedNextToken::new(1).unwrap();
+    let p1 = train(
+        &mut prov_p1,
+        &mut obj_p1,
+        batches[..2].iter().cloned().map(Ok),
+        &cfg_part1,
+        &FixedClock,
+        None,
+        &mut Hooks::default(),
+    )
+    .unwrap();
+    let ckpt_path = p1.final_checkpoint.unwrap();
+
+    // Part 2: resume with an iterator starting DIRECTLY at index 2 (O(1), never yields 0 or 1!)
+    let resume = ResumeState::read(&ckpt_path).unwrap();
+    assert!(resume.consumed_prefix_state.is_some());
+    assert_eq!(resume.next_index, 2);
+
+    let mut prov_p2 = CountingProvider::new(true);
+    let mut obj_p2 = PackedNextToken::new(1).unwrap();
+    let p2 = train(
+        &mut prov_p2,
+        &mut obj_p2,
+        batches[2..].iter().cloned().map(Ok),
+        &cfg_full,
+        &FixedClock,
+        Some(resume),
+        &mut Hooks::default(),
+    )
+    .unwrap();
+
+    assert_eq!(p2.consumed_digest, full.consumed_digest);
+    assert_eq!(p2.consumed_n, full.consumed_n);
+    assert_eq!(p2.loss_log, full.loss_log);
+    assert_eq!(p2.steps, full.steps);
+
+    // Tampering with consumed_prefix_state must be refused on ResumeState::read
+    let json_path = ckpt_path.join("trainer.json");
+    let text = fs::read_to_string(&json_path).unwrap();
+    let key = "\"consumed_prefix_state\":\"";
+    let pos = text.find(key).unwrap() + key.len();
+    let mut bytes = text.into_bytes();
+    bytes[pos] = if bytes[pos] == b'0' { b'1' } else { b'0' };
+    fs::write(&json_path, bytes).unwrap();
+    assert!(matches!(
+        ResumeState::read(&ckpt_path),
+        Err(TrainError::Refused(_))
+    ));
+
+    let _ = fs::remove_dir_all(&dir);
+}

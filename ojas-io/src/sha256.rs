@@ -95,6 +95,65 @@ fn compress(state: &mut [u32; 8], block: &[u8; BLOCK]) {
     }
 }
 
+/// Serializable snapshot of a streaming [`Sha256`] state, for `O(1)` resume
+/// of a consumed-batch prefix digest without re-hashing prior batches.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Sha256State {
+    pub state: [u32; 8],
+    pub buf: [u8; BLOCK],
+    pub buf_len: usize,
+    pub total_bytes: u64,
+}
+
+impl Sha256State {
+    /// Encode as a fixed 108-byte big-endian binary record:
+    /// `[state: 8*4][total_bytes: 8][buf_len: 4][buf: 64]`.
+    pub fn to_bytes(&self) -> [u8; 108] {
+        let mut out = [0u8; 108];
+        for (i, &w) in self.state.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&w.to_be_bytes());
+        }
+        out[32..40].copy_from_slice(&self.total_bytes.to_be_bytes());
+        out[40..44].copy_from_slice(&(self.buf_len as u32).to_be_bytes());
+        out[44..108].copy_from_slice(&self.buf);
+        out
+    }
+
+    /// Decode from the 108-byte record produced by [`Self::to_bytes`].
+    pub fn from_bytes(bytes: &[u8]) -> Result<Self, IoError> {
+        let bytes: &[u8; 108] = bytes.try_into().map_err(|_| {
+            IoError::new(format!(
+                "sha256 state: expected 108 bytes, got {}",
+                bytes.len()
+            ))
+        })?;
+        let mut state = [0u32; 8];
+        for (i, w) in state.iter_mut().enumerate() {
+            *w = u32::from_be_bytes([
+                bytes[i * 4],
+                bytes[i * 4 + 1],
+                bytes[i * 4 + 2],
+                bytes[i * 4 + 3],
+            ]);
+        }
+        let total_bytes = u64::from_be_bytes(bytes[32..40].try_into().unwrap());
+        let buf_len = u32::from_be_bytes(bytes[40..44].try_into().unwrap()) as usize;
+        if buf_len >= BLOCK {
+            return Err(IoError::new(format!(
+                "sha256 state: buf_len {buf_len} >= {BLOCK}"
+            )));
+        }
+        let mut buf = [0u8; BLOCK];
+        buf.copy_from_slice(&bytes[44..108]);
+        Ok(Self {
+            state,
+            buf,
+            buf_len,
+            total_bytes,
+        })
+    }
+}
+
 /// What the once-per-process check of the CPU's SHA-256 unit found.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum UnitCheck {
@@ -212,6 +271,33 @@ impl Sha256 {
             hardware: false,
             ..Self::new()
         }
+    }
+
+    /// Capture the internal streaming state for checkpointing.
+    pub fn snapshot(&self) -> Sha256State {
+        Sha256State {
+            state: self.state,
+            buf: self.buf,
+            buf_len: self.buf_len,
+            total_bytes: self.total_bytes,
+        }
+    }
+
+    /// Restore a streaming hasher from [`Self::snapshot`].
+    pub fn from_snapshot(s: Sha256State) -> Result<Self, IoError> {
+        if s.buf_len >= BLOCK {
+            return Err(IoError::new(format!(
+                "sha256 state: buf_len {} >= {BLOCK}",
+                s.buf_len
+            )));
+        }
+        Ok(Self {
+            state: s.state,
+            buf: s.buf,
+            buf_len: s.buf_len,
+            total_bytes: s.total_bytes,
+            hardware: hardware(),
+        })
     }
 
     /// Absorbs `data`. Any split of a message across calls gives the same

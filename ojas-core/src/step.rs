@@ -238,6 +238,77 @@ impl SequenceJob<'_> {
     }
 }
 
+/// One packed multi-sequence batch: `S` unpadded sequences concatenated into
+/// `tokens` (total length `T`), with segment boundaries `cu_seqlens` of length
+/// `S + 1` (`cu_seqlens[0] == 0`, strictly increasing, `cu_seqlens[S] == T`).
+/// Segment `s` occupies token positions `cu_seqlens[s]..cu_seqlens[s + 1]`.
+///
+/// Cross-entropy `rows` and optional `hidden_at` positions index into `0..T`
+/// across the concatenated buffer and must each be distinct.
+#[derive(Debug, Clone, Copy)]
+pub struct PackedSequenceJob<'a> {
+    /// Concatenated unpadded token sequences, total length `T`.
+    pub tokens: &'a [u32],
+    /// Cumulative segment lengths `[0, T_0, T_0 + T_1, ..., T]`, length `S + 1`.
+    pub cu_seqlens: &'a [u32],
+    /// Row cross-entropy targets across the packed buffer.
+    pub rows: RowTargets<'a>,
+    /// Distinct positions in `0..T` whose final hidden state an outside loss reads.
+    pub hidden_at: &'a [u32],
+}
+
+impl PackedSequenceJob<'_> {
+    /// Validate segment boundaries, token vocabulary bounds, and distinct row/hidden positions.
+    pub fn validate(&self, vocab: usize) -> Result<(), StepError> {
+        if self.cu_seqlens.len() < 2 {
+            return Err(StepError::Contract(
+                "packed job needs at least one segment (cu_seqlens.len() >= 2)".into(),
+            ));
+        }
+        if self.cu_seqlens[0] != 0 {
+            return Err(StepError::Contract(format!(
+                "packed job cu_seqlens[0] is {}, expected 0",
+                self.cu_seqlens[0]
+            )));
+        }
+        for (i, w) in self.cu_seqlens.windows(2).enumerate() {
+            if w[1] <= w[0] {
+                return Err(StepError::Contract(format!(
+                    "packed job segment {i} is empty or non-increasing ({} -> {})",
+                    w[0], w[1]
+                )));
+            }
+        }
+        let last = *self.cu_seqlens.last().unwrap() as usize;
+        if last != self.tokens.len() {
+            return Err(StepError::Contract(format!(
+                "packed job cu_seqlens ends at {last}, but tokens has length {}",
+                self.tokens.len()
+            )));
+        }
+        SequenceJob {
+            tokens: self.tokens,
+            rows: self.rows,
+            hidden_at: self.hidden_at,
+        }
+        .validate(vocab)
+    }
+
+    /// Number of packed segments `S`.
+    pub fn num_segments(&self) -> usize {
+        self.cu_seqlens.len().saturating_sub(1)
+    }
+
+    /// Length of the longest constituent segment.
+    pub fn max_segment_len(&self) -> usize {
+        self.cu_seqlens
+            .windows(2)
+            .map(|w| (w[1] - w[0]) as usize)
+            .max()
+            .unwrap_or(0)
+    }
+}
+
 /// AdamW's scalars other than the per-entry vectors, as torch names them, plus the step's
 /// gradient scale (`clip_grad_norm_`'s coefficient, or 1). The scale is applied to the
 /// gradients [`StepProvider::adamw_step`] consumes, never to the bank (the module docs' item 5).
@@ -446,6 +517,25 @@ pub trait StepProvider {
         mode: BankMode,
         external: Option<&mut HiddenGrad<'_>>,
     ) -> Result<f64, StepError>;
+
+    /// Whether [`Self::accumulate_packed`] is supported on this provider.
+    fn supports_packed(&self) -> bool {
+        false
+    }
+
+    /// Forward and backward a packed multi-sequence batch on a single tape with exact
+    /// segment isolation at every boundary in `job.cu_seqlens`. Returns the unscaled sum
+    /// of the row cross-entropies across all packed segments.
+    fn accumulate_packed(
+        &mut self,
+        _job: &PackedSequenceJob<'_>,
+        _mode: BankMode,
+        _external: Option<&mut HiddenGrad<'_>>,
+    ) -> Result<f64, StepError> {
+        Err(StepError::Unsupported(
+            "this provider does not support packed multi-sequence execution".into(),
+        ))
+    }
 
     /// The most sequences of `width` tokens this provider runs in one pass of
     /// [`StepProvider::accumulate_batch`], between 1 and `want`. The default is 1: every

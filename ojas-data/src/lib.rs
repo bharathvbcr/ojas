@@ -57,10 +57,12 @@ pub use image::{
     ImageSet, Normalization, CIFAR10_CHANNELS, CIFAR10_RECORD_BYTES, CIFAR10_SIDE, MAX_CHANNELS,
     MNIST_IMAGES_MAGIC, MNIST_LABELS_MAGIC, NUM_CLASSES,
 };
+pub use ojas_core::DataCursor;
 pub use rng::CounterRng;
 pub use sampler::{
-    Batch, BatchSampler, SamplerConfig, SamplerRngState, RNG_GENERATOR_FEISTEL4_SPLITMIX64,
-    RNG_STATE_BYTES, RNG_STATE_VERSION,
+    Batch, BatchSampler, MultiShardPacker, PackedBatch, PackedSamplerConfig, PackedSamplerState,
+    PrefetchSampler, SamplerConfig, SamplerRngState, PACKED_STATE_BYTES, PACKED_STATE_VERSION,
+    RNG_GENERATOR_FEISTEL4_SPLITMIX64, RNG_STATE_BYTES, RNG_STATE_VERSION,
 };
 pub use tokens::{
     write_fineweb_u16, write_fineweb_u32, write_headerless_u16, write_headerless_u32, BinLayout,

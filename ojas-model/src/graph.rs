@@ -7,7 +7,9 @@
 //! op, so under `Numerics::Exact` their forward values are equal bit for bit.
 
 use ojas_autograd::{Tape, Var};
-use ojas_core::{Backend, BackendId, CeChunk, CeGrads, GdnInputs, OjasError, PlacedAffine, Tensor};
+use ojas_core::{
+    AttentionOpts, Backend, BackendId, CeChunk, CeGrads, GdnInputs, OjasError, PlacedAffine, Tensor,
+};
 
 use crate::spec::ModelSpec;
 
@@ -130,6 +132,13 @@ pub trait Graph {
     ) -> Result<Self::V, OjasError>;
     /// [`ojas_core::BackendModule::causal_conv1d_silu_forward`]: `x` `[B, T, C]`, `w` `[C, K]`.
     fn conv1d_silu(&mut self, x: &Self::V, w: &Self::V) -> Result<Self::V, OjasError>;
+    /// Packed [`ojas_core::BackendModule::causal_conv1d_silu_packed_forward`].
+    fn conv1d_silu_packed(
+        &mut self,
+        x: &Self::V,
+        w: &Self::V,
+        cu_seqlens: &[u32],
+    ) -> Result<Self::V, OjasError>;
     /// The gated delta rule from a zero state
     /// ([`ojas_core::BackendModule::chunked_gdn_forward`]): `q`, `k` `[B, T, H, Dk]`, `v`
     /// `[B, T, H, Dv]`, `g` and `beta` `[B, T, H]`. Returns `[B, T, H, Dv]`.
@@ -141,6 +150,31 @@ pub trait Graph {
         g: &Self::V,
         beta: &Self::V,
     ) -> Result<Self::V, OjasError>;
+    /// Packed multi-sequence gated delta rule resetting state at `cu_seqlens`.
+    fn gdn_packed(
+        &mut self,
+        q: &Self::V,
+        k: &Self::V,
+        v: &Self::V,
+        g: &Self::V,
+        beta: &Self::V,
+        cu_seqlens: &[u32],
+    ) -> Result<Self::V, OjasError>;
+    /// Packed multi-sequence attention over `[1, H, T_total, D]` with `cu_seqlens`.
+    #[allow(clippy::too_many_arguments)]
+    fn attention_packed(
+        &mut self,
+        q: &Self::V,
+        k: &Self::V,
+        v: &Self::V,
+        causal: bool,
+        window: Option<usize>,
+        scale: Option<f32>,
+        cu_seqlens: &[u32],
+    ) -> Result<Self::V, OjasError>;
+    /// Concatenate constant tensors (such as RoPE table slices) along `axis` on
+    /// this graph's backend, placing host inputs if needed.
+    fn concat_tensors(&mut self, inputs: &[&Tensor], axis: usize) -> Result<Tensor, OjasError>;
     /// [`ojas_core::BackendModule::gated_rms_norm_forward`].
     fn gated_rms_norm(
         &mut self,
@@ -315,8 +349,58 @@ impl<B: Backend> Graph for Tape<B> {
         Tape::causal_conv1d_silu(self, *x, *w)
     }
 
+    fn conv1d_silu_packed(
+        &mut self,
+        x: &Var,
+        w: &Var,
+        cu_seqlens: &[u32],
+    ) -> Result<Var, OjasError> {
+        Tape::causal_conv1d_silu_packed(self, *x, *w, cu_seqlens.to_vec())
+    }
+
     fn gdn(&mut self, q: &Var, k: &Var, v: &Var, g: &Var, beta: &Var) -> Result<Var, OjasError> {
         Tape::chunked_gdn(self, *q, *k, *v, *g, *beta)
+    }
+
+    fn gdn_packed(
+        &mut self,
+        q: &Var,
+        k: &Var,
+        v: &Var,
+        g: &Var,
+        beta: &Var,
+        cu_seqlens: &[u32],
+    ) -> Result<Var, OjasError> {
+        Tape::chunked_gdn_packed(self, *q, *k, *v, *g, *beta, cu_seqlens.to_vec())
+    }
+
+    fn attention_packed(
+        &mut self,
+        q: &Var,
+        k: &Var,
+        v: &Var,
+        causal: bool,
+        window: Option<usize>,
+        scale: Option<f32>,
+        cu_seqlens: &[u32],
+    ) -> Result<Var, OjasError> {
+        Tape::attention_packed(self, *q, *k, *v, causal, window, scale, cu_seqlens.to_vec())
+    }
+
+    fn concat_tensors(&mut self, inputs: &[&Tensor], axis: usize) -> Result<Tensor, OjasError> {
+        let be = self.backend();
+        let placed: Vec<Tensor> = inputs
+            .iter()
+            .map(|t| {
+                if be.id() == BackendId::Cpu && t.device().is_none() {
+                    Ok((*t).clone())
+                } else {
+                    be.upload(t)
+                }
+            })
+            .collect::<Result<_, _>>()?;
+        let refs: Vec<&Tensor> = placed.iter().collect();
+        be.concat(&refs, axis)
     }
 
     fn gated_rms_norm(&mut self, x: &Var, z: &Var, w: &Var, eps: f32) -> Result<Var, OjasError> {
@@ -548,6 +632,16 @@ impl<B: Backend> Graph for Eval<B> {
         self.backend.causal_conv1d_silu_forward(x, w)
     }
 
+    fn conv1d_silu_packed(
+        &mut self,
+        x: &Tensor,
+        w: &Tensor,
+        cu_seqlens: &[u32],
+    ) -> Result<Tensor, OjasError> {
+        self.backend
+            .causal_conv1d_silu_packed_forward(x, w, cu_seqlens)
+    }
+
     fn gdn(
         &mut self,
         q: &Tensor,
@@ -563,8 +657,63 @@ impl<B: Backend> Graph for Eval<B> {
             g,
             beta,
             initial_state: None,
+            cu_seqlens: None,
         })?;
         Ok(out.output)
+    }
+
+    fn gdn_packed(
+        &mut self,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        g: &Tensor,
+        beta: &Tensor,
+        cu_seqlens: &[u32],
+    ) -> Result<Tensor, OjasError> {
+        let out = self.backend.chunked_gdn_forward(GdnInputs {
+            q,
+            k,
+            v,
+            g,
+            beta,
+            initial_state: None,
+            cu_seqlens: Some(cu_seqlens),
+        })?;
+        Ok(out.output)
+    }
+
+    fn attention_packed(
+        &mut self,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        causal: bool,
+        window: Option<usize>,
+        scale: Option<f32>,
+        cu_seqlens: &[u32],
+    ) -> Result<Tensor, OjasError> {
+        self.backend.attention_forward(
+            q,
+            k,
+            v,
+            AttentionOpts {
+                causal,
+                window,
+                scale,
+                cu_seqlens: Some(cu_seqlens),
+                ..AttentionOpts::default()
+            },
+        )
+    }
+
+    fn concat_tensors(&mut self, inputs: &[&Tensor], axis: usize) -> Result<Tensor, OjasError> {
+        let placed: Vec<Tensor> = inputs
+            .iter()
+            .map(|t| self.place(t))
+            .collect::<Result<_, _>>()?;
+        let refs: Vec<&Tensor> = placed.iter().collect();
+        self.backend.concat(&refs, axis)
     }
 
     fn gated_rms_norm(

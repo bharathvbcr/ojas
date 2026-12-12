@@ -773,6 +773,12 @@ pub struct AttentionOpts<'a> {
     pub scale: Option<f32>,
     /// The half-width of a non-causal sliding band; `None` is every key.
     pub radius: Option<usize>,
+    /// Cumulative segment lengths `[0, T_0, T_0 + T_1, ..., T]` for packed
+    /// multi-sequence causal attention (`B == 1`, `Tq == Tk == T`, `causal == true`,
+    /// no `key_lens`, `radius`, or `bias`). When `Some`, query `i` in segment `s`
+    /// (`cu_seqlens[s] <= i < cu_seqlens[s + 1]`) attends only to keys in
+    /// `cu_seqlens[s]..=i`, isolating segments completely.
+    pub cu_seqlens: Option<&'a [u32]>,
 }
 
 /// Gradients of [`crate::BackendModule::attention_backward`].
@@ -828,6 +834,10 @@ pub struct GdnInputs<'a> {
     pub g: &'a Tensor,
     pub beta: &'a Tensor,
     pub initial_state: Option<&'a Tensor>,
+    /// Cumulative segment lengths `[0, T_0, T_0 + T_1, ..., T]` for packed
+    /// multi-sequence GDN scans (`B == 1`, `initial_state == None`). When `Some`,
+    /// the recurrent state resets to zero at every segment boundary in `cu_seqlens`.
+    pub cu_seqlens: Option<&'a [u32]>,
 }
 
 /// What [`crate::BackendModule::chunked_gdn_forward`] produces.
@@ -2507,6 +2517,39 @@ pub trait BackendModule: BackendCore {
         Err(unsupported_op(self.id(), "causal_conv1d_silu_backward"))
     }
 
+    /// Segment-isolated [`Self::causal_conv1d_silu_forward`] over packed sequences
+    /// `[1, T, C]` with cumulative segment offsets `cu_seqlens` (`[0, T_0, ..., T]`):
+    /// taps before a segment's start read zero instead of the previous segment.
+    /// [`crate::causal_conv1d_silu_packed_forward_dims`] validates the shapes and offsets.
+    fn causal_conv1d_silu_packed_forward(
+        &self,
+        input: &Tensor,
+        weight: &Tensor,
+        cu_seqlens: &[u32],
+    ) -> Result<Tensor, OjasError> {
+        let _ = (input, weight, cu_seqlens);
+        Err(unsupported_op(
+            self.id(),
+            "causal_conv1d_silu_packed_forward",
+        ))
+    }
+
+    /// `(grad_input, grad_weight)` of [`Self::causal_conv1d_silu_packed_forward`]
+    /// for `grad_output` shaped like `input`, isolating gradients at segment boundaries.
+    fn causal_conv1d_silu_packed_backward(
+        &self,
+        input: &Tensor,
+        weight: &Tensor,
+        cu_seqlens: &[u32],
+        grad_output: &Tensor,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        let _ = (input, weight, cu_seqlens, grad_output);
+        Err(unsupported_op(
+            self.id(),
+            "causal_conv1d_silu_packed_backward",
+        ))
+    }
+
     /// Gated RMSNorm (`Qwen3_5RMSNormGated`), elementwise in the gate:
     ///
     /// ```text
@@ -3448,6 +3491,8 @@ macro_rules! with_backend_methods {
             op fn chunked_gdn_backward(&self, inputs: $crate::GdnInputs<'_>, checkpoints: &$crate::Tensor, grad_output: &$crate::Tensor, grad_final_state: Option<&$crate::Tensor>) -> Result<$crate::GdnGrad, $crate::OjasError>;
             op fn causal_conv1d_silu_forward(&self, input: &$crate::Tensor, weight: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn causal_conv1d_silu_backward(&self, input: &$crate::Tensor, weight: &$crate::Tensor, grad_output: &$crate::Tensor) -> Result<($crate::Tensor, $crate::Tensor), $crate::OjasError>;
+            op fn causal_conv1d_silu_packed_forward(&self, input: &$crate::Tensor, weight: &$crate::Tensor, cu_seqlens: &[u32]) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn causal_conv1d_silu_packed_backward(&self, input: &$crate::Tensor, weight: &$crate::Tensor, cu_seqlens: &[u32], grad_output: &$crate::Tensor) -> Result<($crate::Tensor, $crate::Tensor), $crate::OjasError>;
             op fn gated_rms_norm_forward(&self, input: &$crate::Tensor, gate: &$crate::Tensor, weight: &$crate::Tensor, eps: f32) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn gated_rms_norm_backward(&self, input: &$crate::Tensor, gate: &$crate::Tensor, weight: &$crate::Tensor, grad_output: &$crate::Tensor, eps: f32) -> Result<$crate::GatedRmsGrad, $crate::OjasError>;
             op fn rope_partial_forward(&self, x: &$crate::Tensor, cos: &$crate::Tensor, sin: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
@@ -3746,6 +3791,8 @@ macro_rules! emit_in_group {
     (module, chunked_gdn_backward, $($then:tt)*) => { $($then)* };
     (module, causal_conv1d_silu_forward, $($then:tt)*) => { $($then)* };
     (module, causal_conv1d_silu_backward, $($then:tt)*) => { $($then)* };
+    (module, causal_conv1d_silu_packed_forward, $($then:tt)*) => { $($then)* };
+    (module, causal_conv1d_silu_packed_backward, $($then:tt)*) => { $($then)* };
     (module, gated_rms_norm_forward, $($then:tt)*) => { $($then)* };
     (module, gated_rms_norm_backward, $($then:tt)*) => { $($then)* };
     (module, rope_partial_forward, $($then:tt)*) => { $($then)* };
@@ -4748,6 +4795,7 @@ pub(crate) mod tests {
             g: &t,
             beta: &t,
             initial_state: None,
+            cu_seqlens: None,
         };
         /// The marker the call reached, or `"-"` when it did not.
         fn op<T: std::fmt::Debug>(result: Result<T, OjasError>) -> String {
@@ -4804,6 +4852,8 @@ pub(crate) mod tests {
             op(backend.chunked_gdn_backward(gdn, &t, &t, None).map(drop)),
             op(backend.causal_conv1d_silu_forward(&t, &t)),
             op(backend.causal_conv1d_silu_backward(&t, &t, &t)),
+            op(backend.causal_conv1d_silu_packed_forward(&t, &t, &[0, 1])),
+            op(backend.causal_conv1d_silu_packed_backward(&t, &t, &[0, 1], &t)),
             op(backend.gated_rms_norm_forward(&t, &t, &t, 1e-6)),
             op(backend.gated_rms_norm_backward(&t, &t, &t, &t, 1e-6)),
             op(backend.rope_partial_forward(&t, &t, &t)),
@@ -4961,6 +5011,8 @@ pub(crate) mod tests {
             "chunked_gdn_backward",
             "causal_conv1d_silu_forward",
             "causal_conv1d_silu_backward",
+            "causal_conv1d_silu_packed_forward",
+            "causal_conv1d_silu_packed_backward",
             "gated_rms_norm_forward",
             "gated_rms_norm_backward",
             "rope_partial_forward",
@@ -5241,6 +5293,8 @@ pub(crate) mod tests {
                     "chunked_gdn_backward",
                     "causal_conv1d_silu_forward",
                     "causal_conv1d_silu_backward",
+                    "causal_conv1d_silu_packed_forward",
+                    "causal_conv1d_silu_packed_backward",
                     "gated_rms_norm_forward",
                     "gated_rms_norm_backward",
                     "rope_partial_forward",
@@ -5500,6 +5554,7 @@ pub(crate) mod tests {
             g: &gates,
             beta: &gates,
             initial_state: None,
+            cu_seqlens: None,
         };
         refused(
             backend.chunked_gdn_forward(gdn).map(drop),
@@ -5516,6 +5571,18 @@ pub(crate) mod tests {
         refused(
             backend.causal_conv1d_silu_backward(&x, &x, &x).map(drop),
             "causal_conv1d_silu_backward",
+        );
+        refused(
+            backend
+                .causal_conv1d_silu_packed_forward(&x, &x, &[0, 1])
+                .map(drop),
+            "causal_conv1d_silu_packed_forward",
+        );
+        refused(
+            backend
+                .causal_conv1d_silu_packed_backward(&x, &x, &[0, 1], &x)
+                .map(drop),
+            "causal_conv1d_silu_packed_backward",
         );
         refused(
             backend.gated_rms_norm_forward(&x, &x, &x, 1e-6).map(drop),

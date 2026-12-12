@@ -547,6 +547,7 @@ impl Gdn {
             g: &self.g,
             beta: &self.beta,
             initial_state: Some(&self.s0),
+            cu_seqlens: None,
         }
     }
 }
@@ -619,6 +620,7 @@ fn gdn_chunked_wy_charges_its_documented_scratch_only() {
         g: &g,
         beta: &beta,
         initial_state: Some(&s0),
+        cu_seqlens: None,
     };
     let max_len = GDN_CHECKPOINT_TOKENS;
     // Fast GEMM packing scratch for (m=64, k=64, n=64): the larger of the
