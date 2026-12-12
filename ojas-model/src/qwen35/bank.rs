@@ -225,31 +225,6 @@ fn scan_values(values: &[f32], running: Option<f64>) -> GradScan {
     }
 }
 
-/// [`AdapterBank::scan`]'s fold: each lent gradient summarised by
-/// [`scan_values`], the running sum carried from one to the next in lend
-/// order, which is entry order.
-struct ScanFold {
-    running: Option<f64>,
-    scans: Vec<GradScan>,
-}
-
-impl ojas_core::HostFold for ScanFold {
-    fn fold(&mut self, _: usize, window: ojas_core::HostSlice<'_>) -> Result<(), OjasError> {
-        let ojas_core::HostSlice::F32(values) = window else {
-            // `scan` checked every dtype before lending.
-            return Err(OjasError::Dtype {
-                op: "AdapterBank::scan",
-                expected: DType::F32,
-                got: window.dtype(),
-            });
-        };
-        let one = scan_values(values, self.running);
-        self.running = one.running_sq;
-        self.scans.push(one);
-        Ok(())
-    }
-}
-
 /// The per-step gradient sums, keyed by entry index (the order of the
 /// entries given to [`AdapterBank::new`]).
 #[derive(Debug)]
@@ -494,16 +469,8 @@ impl AdapterBank {
                     stored.push(t);
                 }
             }
-            let (fold, _) = ojas_core::lend_at(
-                backend,
-                &stored,
-                ScanFold {
-                    running: norm.then_some(0.0f64),
-                    scans: Vec::new(),
-                },
-            )
-            .map_err(|(index, source)| {
-                let entry = stored_entries.get(index).copied().unwrap_or(0);
+            let summaries = backend.scan_f32_grads(&stored, norm).map_err(|source| {
+                let entry = stored_entries.first().copied().unwrap_or(0);
                 BankError::Core {
                     entry,
                     name: self.entries[entry].name.clone(),
@@ -518,19 +485,27 @@ impl AdapterBank {
             }
             // Markers between the stored gradients carry the running sum
             // through unchanged, as reading zeros would.
-            let mut lent = fold.scans.into_iter();
+            let mut lent = summaries.into_iter();
             let mut out = Vec::with_capacity(self.slots.len());
             let mut running = norm.then_some(0.0f64);
             for slot in &self.slots {
                 let one = match slot {
-                    Slot::Filled(_) => lent.next().ok_or_else(|| BankError::Core {
-                        entry: out.len(),
-                        name: self.entries[out.len()].name.clone(),
-                        source: OjasError::Backend {
-                            id: backend.id(),
-                            detail: "the lend folded fewer gradients than it was given".to_string(),
-                        },
-                    })?,
+                    Slot::Filled(_) => {
+                        let s = lent.next().ok_or_else(|| BankError::Core {
+                            entry: out.len(),
+                            name: self.entries[out.len()].name.clone(),
+                            source: OjasError::Backend {
+                                id: backend.id(),
+                                detail: "scan_f32_grads returned fewer summaries than tensors"
+                                    .to_string(),
+                            },
+                        })?;
+                        GradScan {
+                            running_sq: s.running_sq,
+                            max_abs: s.max_abs,
+                            non_finite: s.non_finite,
+                        }
+                    }
                     _ => scan_values(&[], running),
                 };
                 running = one.running_sq;

@@ -859,3 +859,55 @@ fn windowed_ring_decode_matches_the_cpu_backend() {
     assert_eq!(bits(&g, &kg), host_bits(&kc));
     assert_eq!(bits(&g, &vg), host_bits(&vc));
 }
+
+/// Finite cached-attention scores equal to or below the former `-3.0e38`
+/// sentinel must evaluate cleanly across partial-lane splits (`< 64` keys)
+/// and multi-split merges with empty splits.
+#[test]
+fn cached_attention_handles_finite_scores_at_and_below_former_sentinel() {
+    let g = fresh();
+    let c = cpu();
+
+    for score in [-3.0e38f32, -3.4e38f32] {
+        // 1) kv_len < LANES (64): inactive lanes in wg_max must not clamp peak.
+        // 2) multi-split with tq > split length: some splits are empty for
+        //    earlier queries, exercising cattn_merge's empty-split skipping.
+        for (tq, kv_len, window) in [
+            (1usize, 17usize, None),
+            (130, 200, Some(70)),
+            (1, 200, None),
+        ] {
+            let cap = kv_len;
+            let q_host = tensor(&vec![1.0f32; tq], &[1, tq, 1, 1]);
+            let k_host = tensor(&vec![score; cap], &[1, cap, 1, 1]);
+            let v_host = tensor(&data(9900, cap), &[1, cap, 1, 1]);
+
+            let want = c
+                .cached_attention_forward(&q_host, &k_host, &v_host, kv_len, window)
+                .unwrap();
+            let got = g
+                .cached_attention_forward(
+                    &g.upload(&q_host).unwrap(),
+                    &g.upload(&k_host).unwrap(),
+                    &g.upload(&v_host).unwrap(),
+                    kv_len,
+                    window,
+                )
+                .unwrap();
+            g.sync().unwrap_or_else(|e| {
+                panic!("score={score:e} tq={tq} kv_len={kv_len} window={window:?}: {e:?}")
+            });
+            let got_v = g.download(&got).unwrap().to_f32_vec().unwrap();
+            assert!(
+                got_v.iter().all(|x| x.is_finite()),
+                "score={score:e} tq={tq} kv_len={kv_len} window={window:?}: non-finite output"
+            );
+            within(
+                &format!("cattn score={score:e} tq={tq} kv_len={kv_len} window={window:?}"),
+                &got_v,
+                &want.to_f32_vec().unwrap(),
+                1e-5,
+            );
+        }
+    }
+}

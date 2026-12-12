@@ -45,7 +45,7 @@ fn adam_elem(i: u32) -> AdamOut {
     v = pf(6u) * v + pf(7u) * g * g;
     let denom = sqrt(v) / pf(2u) + pf(3u);
     let delta = (-pf(1u)) * m / denom;
-    var bad = nonfinite(g) || nonfinite(m) || nonfinite(v) || nonfinite(denom) || nonfinite(delta);
+    var bad = nonfinite(p0) || nonfinite(g) || nonfinite(m) || nonfinite(v) || nonfinite(denom) || nonfinite(delta);
     if (!decays && delta == 0.0) {
         p = p0;
     } else {
@@ -195,8 +195,8 @@ fn muon_apply(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg
 fn muon_commit(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let i = flat_group(wg, nwg) * 256u + lid.x;
     if (i >= pw(0u)) { return; }
-    // Both mask words: the op's bit is in word 1 when its index is 32 or more.
-    if ((status_in[0] | status_in[1]) != 0u) {
+    // All four mask words: the op's bit is in word `index >> 5`.
+    if ((status_in[0] | status_in[1] | status_in[2] | status_in[3]) != 0u) {
         if (i == 0u) { raise(); }
         return;
     }

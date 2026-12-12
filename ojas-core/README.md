@@ -10,6 +10,8 @@ It depends exclusively on the Rust standard library (`#![forbid(unsafe_code)]`).
 
 ```mermaid
 classDiagram
+    accTitle: ojas-core class diagram for Tensor, Budget, Reservation, DType, and OjasError
+    accDescr: Shows fields and methods of Tensor, Budget, Reservation, DType, and OjasError, with Tensor referencing DType and returning OjasError on invalid views and Budget creating Reservation guards.
     class Tensor {
         +Arc~Storage~ storage (host Vec, DeviceBuffer or MappedBuffer)
         +usize byte_offset
@@ -84,6 +86,8 @@ Tensors track memory via an explicit `byte_offset` into an underlying shared `St
 
 ```mermaid
 flowchart TD
+    accTitle: Zero-copy tensor slicing over shared Arc storage
+    accDescr: Illustrates two tensor views sharing one underlying physical allocation by indexing into the active region with different byte offsets and shapes.
     subgraph Storage["Physical Allocation (Arc<Storage>)"]
         Padding["Leading Offset [0 .. byte_offset)"]
         Active["Active Tensor Elements [byte_offset .. byte_offset + active_bytes)"]
@@ -115,6 +119,8 @@ All tensor allocations in `ojas` must secure permits from an explicit `Budget`. 
 
 ```mermaid
 stateDiagram-v2
+    accTitle: Budget reservation and capacity refusal state machine
+    accDescr: Shows transitions from Initialized to Active upon successful try_reserve calls, back to Initialized when a Reservation drops, and to Rejected returning CapacityExceeded when a request exceeds remaining capacity.
     [*] --> Initialized: Budget#58;#58;new(max_bytes)
     
     Initialized --> Active: try_reserve(req) [req <= remaining]
@@ -162,6 +168,8 @@ The `Backend` trait defines the uniform operator interface implemented by comput
 
 ```mermaid
 flowchart TD
+    accTitle: Unified HAL and zero-copy UMA tensor access invariants
+    accDescr: Connects the root Budget ledger and trim handler to Payload Mapped tensors backed by MappedBuffer and Timeline synchronization, allowing safe host read and write leases while failing closed on direct host_data access.
     subgraph RootBudget["Authoritative Root Ledger (ojas_core::Budget)"]
         Ledger["live_bytes / peak_bytes / cap_bytes"]
         Trim["BudgetTrimHandler (freelist cache trimming)"]
@@ -205,6 +213,8 @@ flowchart TD
 
 ```mermaid
 flowchart LR
+    accTitle: Device tensor upload, download, and readback audit flow
+    accDescr: Traces explicit tensor upload from host memory to a device buffer and explicit to_host download back to host memory, which increments the Budget device_readbacks audit counter.
     HostMem["Host Tensor (HostData)"] -->|"Backend::upload()"| DeviceMem["Device Tensor (DeviceBuffer)"]
     DeviceMem -->|"Tensor::to_host()"| HostCopy["Host Tensor Copy (HostData)"]
     DeviceMem -.->|"Budget::device_readbacks counter increments"| Counter["Readback Audit Counter"]

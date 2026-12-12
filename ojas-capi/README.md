@@ -39,6 +39,8 @@ Preflight validation: `preflight` verifies that the model spec's `head_dim` is s
 
 ```mermaid
 sequenceDiagram
+    accTitle: ojas-capi TRAIN_STEP locking, cancellation gate, and sync sequence
+    accDescr: Traces a Go TRAIN_STEP call through dispatch and session lookup to try_lock on ModelState, returning E_BUSY if locked or arming the cancel gate, stepping the Trainer, synchronizing the backend, and returning StepResult.
     autonumber
     participant Go as go/api.go
     participant Dispatch as engine.rs dispatch

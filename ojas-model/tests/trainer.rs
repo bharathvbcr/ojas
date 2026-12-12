@@ -14,7 +14,7 @@ use ojas_core::{
 use ojas_cpu::{
     CosineSchedule, CpuBackend, HybridOptimizer, HybridParam, LrSchedule, OptimGroup, WsdSchedule,
 };
-use ojas_data::{Batch, TokenBin};
+use ojas_data::Batch;
 use ojas_model::{
     init_params, param_table, ModelSpec, MomentsRef, NonFinitePolicy, TrainConfig, TrainState,
     Trainer, MODEL_FILE, NANOLAB_ADAM_LR, NANOLAB_MATRIX_LR, OPTIM_FILE, STATE_FILE,
@@ -322,15 +322,19 @@ fn an_optimizer_or_sync_fault_poisons_and_later_steps_refuse() {
         ("download", 0),
     ] {
         let (_tmp, mut t) = trainer(Probe::new(exact(1 << 30)), config(1));
+        assert_eq!(t.poison_cause(), None, "{op}");
         t.step().unwrap();
         let cursor = t.cursor();
         t.backend().fail(op, nth, Fault::Backend);
-        t.step().unwrap_err();
+        let err = t.step().unwrap_err();
         assert_eq!(t.state(), TrainState::Poisoned, "{op}");
+        assert_eq!(t.poison_cause(), Some(err.to_string().as_str()), "{op}");
         assert_eq!(t.step_count(), 1, "{op}");
         assert_eq!(t.cursor(), cursor, "{op}");
         t.backend().clear_fault();
         assert!(matches!(t.step(), Err(OjasError::Poisoned)), "{op}");
+        // The first poisoning cause is preserved across subsequent refused calls.
+        assert_eq!(t.poison_cause(), Some(err.to_string().as_str()), "{op}");
         assert!(
             matches!(t.step_tokens(&[batch(1)]), Err(OjasError::Poisoned)),
             "{op}"
@@ -599,8 +603,8 @@ fn autocast_off_matches_a_raw_backend_bit_for_bit() {
     let params = host_params(5);
     let cfg = config(1);
     let batches = one_batch();
-    let (tmp_raw, bin_raw) = token_bin(20_000, 256);
-    let (tmp_wrap, bin_wrap) = token_bin(20_000, 256);
+    let (_tmp_raw, bin_raw) = token_bin(20_000, 256);
+    let (_tmp_wrap, bin_wrap) = token_bin(20_000, 256);
     let mut raw = Trainer::new(exact(1 << 30), ModelSpec::tiny(), &params, bin_raw, cfg).unwrap();
     let mut wrapped = Trainer::new(
         Autocast::new(exact(1 << 30)),
@@ -619,7 +623,6 @@ fn autocast_off_matches_a_raw_backend_bit_for_bit() {
         assert_eq!(a.grad_norm.to_bits(), b.grad_norm.to_bits());
     }
     assert_eq!(snapshot(&raw), snapshot(&wrapped));
-    drop((tmp_raw, tmp_wrap));
 }
 
 /// A bf16 region changes at least one parameter and keeps a finite loss.
@@ -633,8 +636,8 @@ fn autocast_bf16_is_finite_and_moves_a_parameter() {
         ..off
     };
     assert_ne!(off.to_json(), bf16.to_json());
-    let (tmp_off, bin_off) = token_bin(20_000, 256);
-    let (tmp_bf, bin_bf) = token_bin(20_000, 256);
+    let (_tmp_off, bin_off) = token_bin(20_000, 256);
+    let (_tmp_bf, bin_bf) = token_bin(20_000, 256);
     let mut plain = Trainer::new(
         Autocast::new(exact(1 << 30)),
         ModelSpec::tiny(),
@@ -661,7 +664,6 @@ fn autocast_bf16_is_finite_and_moves_a_parameter() {
             a.loss, b.loss
         );
     }
-    drop((tmp_off, tmp_bf));
 }
 
 /// A raw backend has no region. The step refuses and the trainer stays Ready.
@@ -713,11 +715,31 @@ fn host_state<B: Backend>(t: &Trainer<B>) -> (Vec<Vec<u32>>, Vec<Vec<Vec<u32>>>,
     (params, moments, t.step_count(), t.cursor())
 }
 
-/// A poisoned wrapper fails the step and the next one. The trainer stays Ready.
+/// A poisoned autocast wrapper fails the step and the next one. The trainer stays Ready.
 #[test]
 fn a_poisoned_autocast_leaves_the_trainer_ready() {
-    let (_tmp, mut t) = trainer(Autocast::new(exact(1 << 30)), config(1));
+    let cfg = TrainConfig {
+        autocast: AutocastMode::Bf16,
+        ..config(1)
+    };
+    let (_tmp, mut t) = trainer(Probe::new(Autocast::new(exact(1 << 30))), cfg);
     let before = host_state(&t);
+    t.backend().fail("autocast_region", 0, Fault::Poisoned);
+    let err = t.step_tokens(&one_batch()).unwrap_err();
+    assert!(matches!(err, OjasError::Poisoned), "{err:?}");
+    assert_eq!(host_state(&t), before, "state changed after {err:?}");
+    assert_eq!(t.state(), TrainState::Ready, "poisoned by {err:?}");
+    t.backend().fail("autocast_region", 0, Fault::Poisoned);
+    let again = t.step_tokens(&one_batch()).unwrap_err();
+    assert!(matches!(again, OjasError::Poisoned), "{again:?}");
+    assert_eq!(t.state(), TrainState::Ready);
+    assert_eq!(host_state(&t), before);
+}
+
+/// Out-of-order autocast guard drops remove only their own frame and leave the trainer usable.
+#[test]
+fn out_of_order_autocast_drop_keeps_the_trainer_usable() {
+    let (_tmp, mut t) = trainer(Autocast::new(exact(1 << 30)), config(1));
     {
         let backend = t.backend();
         let outer = backend.autocast_region(AutocastMode::Bf16).unwrap();
@@ -725,14 +747,12 @@ fn a_poisoned_autocast_leaves_the_trainer_ready() {
         drop(outer);
         drop(inner);
     }
-    let err = t.step_tokens(&one_batch()).unwrap_err();
-    assert!(matches!(err, OjasError::Poisoned), "{err:?}");
-    assert_eq!(host_state(&t), before, "state changed after {err:?}");
-    assert_eq!(t.state(), TrainState::Ready, "poisoned by {err:?}");
-    let again = t.step_tokens(&one_batch()).unwrap_err();
-    assert!(matches!(again, OjasError::Poisoned), "{again:?}");
+    let report = t.step_tokens(&one_batch()).unwrap();
+    assert!(
+        report.loss.is_finite() && report.grad_norm.is_finite(),
+        "{report:?}"
+    );
     assert_eq!(t.state(), TrainState::Ready);
-    assert_eq!(host_state(&t), before);
 }
 
 // ------------------------------- ft-9c13f472: token-weighted accumulation
@@ -1254,6 +1274,7 @@ fn only_a_timeout_is_held_and_any_other_settle_error_poisons() {
             let ctx = format!("{settle:?} via_save={via_save}: {err:?}");
             assert!(!matches!(err, OjasError::WaitTimeout { .. }), "{ctx}");
             assert_eq!(t.state(), TrainState::Poisoned, "{ctx}");
+            assert_eq!(t.poison_cause(), Some(err.to_string().as_str()), "{ctx}");
             assert_eq!(t.step_count(), 1, "{ctx}");
             t.backend().clear_fault();
             assert!(matches!(t.step(), Err(OjasError::Poisoned)), "{ctx}");
@@ -1405,13 +1426,8 @@ fn a_save_after_a_held_timeout_is_the_clean_checkpoint_and_the_run_resumes_exact
     let cdir = TempDir::new();
     clean.save(&cdir.ckpt()).unwrap();
     assert_eq!(ckpt_files(&dirs.ckpt()), ckpt_files(&cdir.ckpt()));
-    let mut resumed = Trainer::resume_from(
-        exact(1 << 30),
-        &dirs.ckpt(),
-        TokenBin::open_headerless(&tmp.path).unwrap(),
-        config(2),
-    )
-    .unwrap();
+    let mut resumed =
+        Trainer::resume_from(exact(1 << 30), &dirs.ckpt(), tmp.reopen(), config(2)).unwrap();
     assert_eq!(snapshot(&resumed), snapshot(&clean));
     for _ in 0..3 {
         resumed.step().unwrap();

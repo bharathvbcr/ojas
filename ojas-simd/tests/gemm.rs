@@ -59,7 +59,7 @@ fn detected_backend_is_available_and_named() {
 fn x86_64_detects_the_avx2_fma_backend_unless_opted_out() {
     const OPT_OUT: &str = "OJAS_SIMD_ALLOW_PORTABLE";
     let name = ojas_simd::backend_name();
-    if name == "avx2-fma" {
+    if name == "avx2-fma" || name == "avx512f" {
         return;
     }
     if std::env::var(OPT_OUT).as_deref() == Ok("1") {

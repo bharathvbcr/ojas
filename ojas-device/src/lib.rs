@@ -85,9 +85,25 @@ pub enum DeviceError {
 impl fmt::Display for DeviceError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            DeviceError::NotCompiled { kind } => {
-                write!(f, "{kind:?} runtime is not compiled into this build")
-            }
+            DeviceError::NotCompiled { kind } => match kind {
+                Device::Cuda => write!(
+                    f,
+                    "{kind:?} runtime is not compiled into this build (rebuild with --features cuda)"
+                ),
+                Device::Metal => write!(
+                    f,
+                    "{kind:?} runtime is not compiled into this build (rebuild with --features metal on macOS)"
+                ),
+                Device::Hip => write!(
+                    f,
+                    "{kind:?} runtime is not compiled into this build (rebuild with --features hip)"
+                ),
+                Device::Vulkan => write!(
+                    f,
+                    "{kind:?} runtime is not compiled into this build (enable the ojas-wgpu backend)"
+                ),
+                Device::Cpu => write!(f, "{kind:?} runtime is not compiled into this build"),
+            },
             DeviceError::NoDevice { kind, detail } => {
                 write!(f, "no {kind:?} device: {detail}")
             }
@@ -176,8 +192,18 @@ mod tests {
     fn not_compiled_displays() {
         let err = DeviceError::NotCompiled { kind: Device::Cuda };
         let text = err.to_string();
-        assert!(text.contains("Cuda"));
-        assert!(text.contains("not compiled"));
+        assert!(text.contains("Cuda"), "{text}");
+        assert!(text.contains("not compiled"), "{text}");
+        assert!(text.contains("--features cuda"), "{text}");
+
+        let hip = DeviceError::NotCompiled { kind: Device::Hip }.to_string();
+        assert!(hip.contains("--features hip"), "{hip}");
+
+        let metal = DeviceError::NotCompiled {
+            kind: Device::Metal,
+        }
+        .to_string();
+        assert!(metal.contains("--features metal"), "{metal}");
     }
 
     const ALL: [Device; 5] = [

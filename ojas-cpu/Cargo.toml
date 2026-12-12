@@ -7,6 +7,11 @@ rust-version.workspace = true
 publish.workspace = true
 description = "CPU reference backend. Lane A."
 
+[features]
+# Non-macOS vendor CBLAS (`cblas_sgemm`, `cblas_ssyrk`) for Fast-tier f32 GEMM
+# and Gram products. Links OpenBLAS by default (`OJAS_CBLAS_LIB` to override).
+cblas = ["ojas-core/cblas", "ojas-simd/cblas"]
+
 [dependencies]
 ojas-core = { path = "../ojas-core" }
 
