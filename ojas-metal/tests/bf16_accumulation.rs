@@ -618,7 +618,10 @@ fn cached_attention_and_per_head_gate_accumulate_in_bf16() {
 
 #[test]
 fn reductions_embedding_accumulate_grad_linear_ce_and_muon_accumulate_in_bf16() {
-    let m = metal().with_bf16_accumulation(true);
+    // The link flag, not a handle override: the f32 comparisons below turn it
+    // off with set_bf16_accumulation(false), which an override would outrank.
+    let m = metal();
+    m.set_bf16_accumulation(true);
 
     // 1. embedding_backward: 32 identical token ids summing absorbing_row(32).
     let k = 32usize;
