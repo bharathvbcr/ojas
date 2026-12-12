@@ -5,7 +5,7 @@
 
 #![cfg(target_os = "macos")]
 
-use ojas_autograd::Tape;
+use ojas_autograd::{Grad, Tape};
 use ojas_core::{BackendCore, Budget, OjasError, Tensor};
 use ojas_metal::MetalBackend;
 use ojas_test_support::skip::{open_or_skip, Gpu};
@@ -107,7 +107,7 @@ fn the_forward_records_the_backward_names_256_and_the_tape_survives_clear() {
                 other => panic!("d{d} window {window:?}: backward must be UnsupportedHeadDim naming 256, got {other:?}"),
             }
             assert!(
-                tape.grad(q).is_none(),
+                matches!(tape.grad(q), Ok(Grad::NotComputed)),
                 "d{d}: a failed backward left a gradient"
             );
             m.sync().expect("sync after the refused backward");
@@ -118,7 +118,11 @@ fn the_forward_records_the_backward_names_256_and_the_tape_survives_clear() {
     let (q, out) = record(&mut tape, (2, 1, 17, 64), None);
     tape.backward(out).expect("backward at 64 after clear");
     m.sync().expect("sync");
-    let g = tape.grad(q).expect("q gradient at 64");
+    let g = tape
+        .grad(q)
+        .expect("q is on the tape")
+        .present()
+        .expect("q gradient at 64");
     assert_eq!(g.shape(), &[1, 2, 17, 64]);
     assert!(
         bits(g).iter().all(|b| f32::from_bits(*b).is_finite()),
