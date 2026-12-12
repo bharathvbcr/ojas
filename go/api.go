@@ -93,9 +93,11 @@ func SetModelRoot(ctx context.Context, dir string) error {
 // call synchronizes before it returns, so it never comes from an earlier
 // call.
 //
-// DeviceCUDA is reserved and refused: LoadModel, NewModel and Resume return
-// an error naming CUDA and create nothing. The CUDA backend is the separate
-// ojas-cuda extension, which this engine does not link.
+// DeviceCUDA selects CUDA when an external CUDA provider (such as ojas-cuda's
+// capi feature) has been registered in this process, with the same budget,
+// cancellation and synchronization rules as DeviceMetal and DeviceWgpu. In
+// default builds without a registered CUDA provider, LoadModel, NewModel and
+// Resume refuse DeviceCUDA with an error naming CUDA and create nothing.
 const (
 	DeviceCPU         uint32 = deviceCPU
 	DeviceCPUParallel uint32 = deviceCPUParallel

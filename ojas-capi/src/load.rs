@@ -38,12 +38,14 @@ pub const DEVICE_WGPU: u32 = 3;
 /// opt-in adaptivity. `threads` is not read. Memory budgets are unchanged:
 /// they stay the caller's, under the process ceiling.
 pub const DEVICE_CPU_AUTO: u32 = 4;
-/// CUDA: reserved and refused ([`CUDA_REFUSED`]) at decode, before a file is
-/// read or a device opened, for load, new and resume alike. CUDA is a separate
-/// extension outside this repository, and this crate does not link it.
+/// CUDA: routed to the [`crate::ExternalDeviceProvider`] registered for
+/// `DEVICE_CUDA` (for example via `ojas-cuda`'s `capi` feature). When no
+/// provider is registered — the default build, which does not link the
+/// separate CUDA extension — it is refused ([`CUDA_REFUSED`]) at decode,
+/// before a file is read or a device opened, for load, new and resume alike.
 pub const DEVICE_CUDA: u32 = 5;
 
-/// The error for [`DEVICE_CUDA`].
+/// The refusal error for [`DEVICE_CUDA`] when no provider is registered.
 pub const CUDA_REFUSED: &str = "load: device 5 (CUDA) is refused: this build has no CUDA \
      backend, and the C ABI does not link the separate CUDA extension";
 
@@ -260,11 +262,13 @@ pub(crate) const PLACEMENT_FIELDS: [(u32, &str, Kind); 4] = [
 ];
 
 /// Device 0 CPU, 1 CPU parallel (`threads` 1..=256), 2 Metal, 3 wgpu,
-/// 4 CPU auto ([`auto_threads`]); default CPU. 5 CUDA is refused
-/// ([`DEVICE_CUDA`]). `threads` is read only for CPU parallel. `budget` (bytes,
-/// non-zero) defaults to [`DEFAULT_BUDGET_BYTES`]; one above the process
-/// ceiling is refused when the device opens. `numerics` 1 Exact or
-/// 2 Fast is CPU only; absent keeps the backend's default.
+/// 4 CPU auto ([`auto_threads`]), 5 CUDA ([`DEVICE_CUDA`], routed to a
+/// registered [`crate::ExternalDeviceProvider`] or refused with
+/// [`CUDA_REFUSED`] when none is installed); default CPU. `threads` is read
+/// only for CPU parallel. `budget` (bytes, non-zero) defaults to
+/// [`DEFAULT_BUDGET_BYTES`]; one above the process ceiling is refused when the
+/// device opens. `numerics` 1 Exact or 2 Fast is CPU only; absent keeps the
+/// backend's default.
 pub(crate) fn placement(f: &Fields<'_>) -> Result<Placement, String> {
     let device = match f.u32(tag::DEVICE).unwrap_or(DEVICE_CPU) {
         DEVICE_CPU => DeviceKind::Cpu { threads: 1 },
