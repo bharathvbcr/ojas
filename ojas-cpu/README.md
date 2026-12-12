@@ -10,6 +10,8 @@ It supports both the bit-identical **Exact tier** and the hardware-accelerated *
 
 ```mermaid
 flowchart TD
+    accTitle: ojas-cpu execution modes, thread pool, and operator dispatch
+    accDescr: Routes incoming CPU operations through either Numerics Exact bit-identical packed GEMM or Numerics Fast FMA and Accelerate BLAS paths, dispatching through a persistent scoped thread pool to core compute kernels.
     subgraph Client["Execution Request"]
         Op["Matrix Multiplication / Transformer Step"]
     end
@@ -49,6 +51,8 @@ flowchart TD
 
 ```mermaid
 flowchart TD
+    accTitle: ojas-cpu transformer forward, loss, backward, and optimizer pipeline
+    accDescr: Traces a transformer forward pass through RMSNorm, QKV projections, RoPE, QK-norm, causal SDPA, per-head gating, value residual blending, SwiGLU MLP, chunked cross-entropy, gradient clipping, and rank-based Muon or AdamW updates.
     subgraph LayerFlow["Transformer Forward Pass"]
         X["Input Tensors [B, T, D]"] --> Norm1["RMSNorm (eps = 1e-6)"]
         Norm1 --> Proj["Q, K, V Projections (Packed GEMM)"]

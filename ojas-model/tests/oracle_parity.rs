@@ -311,7 +311,7 @@ impl<B: Backend> ParityModel for Device<B> {
         let mut out = Vec::new();
         for (info, var) in param_table(&spec)?.into_iter().zip(p.into_flat()) {
             // Layer 0's vr_lambda has no gradient, as in torch.
-            if let Some(g) = tape.take_grad(var) {
+            if let ojas_autograd::Grad::Present(g) = tape.take_grad(var)? {
                 out.push(HostTensor {
                     name: info.name,
                     shape: info.shape,

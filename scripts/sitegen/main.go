@@ -47,6 +47,7 @@ type category struct {
 }
 
 var categories = []category{
+	{"handbook", "Handbook", "Guides to getting started, using ojas, specifications, known issues, and working as a coding agent."},
 	{"design", "Design and contracts", "How the engine is put together and the rules every backend follows."},
 	{"status", "Status and plans", "What passes today, what is planned, and the limits that remain."},
 	{"bench", "Benchmarks", "Raw tables and commands behind the numbers on the home page."},
@@ -124,6 +125,10 @@ func run(check bool) error {
 	if err != nil {
 		return err
 	}
+	caps, err := loadCapabilities(capabilitiesPath)
+	if err != nil {
+		return err
+	}
 	docs, err := collect(tracked, members)
 	if err != nil {
 		return err
@@ -133,8 +138,9 @@ func run(check bool) error {
 		bySrc[d.Src] = d
 	}
 	files := map[string][]byte{}
-	// Count-bearing sources are regenerated first; the pages render the
-	// regenerated text, so a page can never show a number its source does not.
+	// Count-bearing and capability-bearing sources are regenerated first; the
+	// pages render the regenerated text, so a page can never show a number or
+	// capability summary its source does not.
 	sources := map[string]string{}
 	for _, p := range countFiles {
 		raw, err := os.ReadFile(p)
@@ -158,7 +164,33 @@ func run(check bool) error {
 		sources[p] = gen
 		files[p] = []byte(gen)
 	}
-	unresolved, ragged := 0, 0
+	for _, p := range capFiles {
+		text, ok := sources[p]
+		if !ok {
+			raw, err := os.ReadFile(p)
+			if err != nil {
+				return err
+			}
+			text = string(raw)
+		}
+		esc := func(v string) string { return v }
+		if strings.HasSuffix(p, ".html") {
+			esc = html.EscapeString
+		}
+		gen, n, err := applyCapsWith(text, caps, esc)
+		if err != nil {
+			return fmt.Errorf("%s: %w", p, err)
+		}
+		if n == 0 {
+			return fmt.Errorf("%s has no capability markers; wrap capability values in <!--cap:KEY-->...<!--/cap-->", p)
+		}
+		if hits := unmarkedCaps(gen); len(hits) > 0 {
+			return fmt.Errorf("%s: backend method count outside a <!--cap:KEY--> span (%s); derive it from docs/data/capabilities.json through a span, or drop it", p, strings.Join(hits, "; "))
+		}
+		sources[p] = gen
+		files[p] = []byte(gen)
+	}
+	unresolved, ragged, unlabeledDiagrams := 0, 0, 0
 	for _, d := range docs {
 		text, ok := sources[d.Src]
 		if !ok {
@@ -180,12 +212,16 @@ func run(check bool) error {
 		d.Desc = r.desc
 		unresolved += r.unresolved
 		ragged += r.ragged
+		unlabeledDiagrams += r.unlabeledDiagrams
 	}
 	if ragged > 0 {
 		return fmt.Errorf("%d table rows have a different number of cells than their header; escape a | inside a cell as \\| or write it another way", ragged)
 	}
 	if unresolved > 0 {
 		return fmt.Errorf("%d links in the markdown point at nothing; fix the source", unresolved)
+	}
+	if unlabeledDiagrams > 0 {
+		return fmt.Errorf("%d mermaid diagrams are missing accTitle or accDescr directives; add both to every mermaid block", unlabeledDiagrams)
 	}
 	for i, d := range docs {
 		var prev, next *doc
@@ -307,6 +343,22 @@ func collect(tracked trackedSet, members []string) ([]*doc, error) {
 		}
 		out = append(out, &doc{Slug: slug, Src: filepath.ToSlash(p), Cat: cat})
 	}
+	handbookMds, err := filepath.Glob("docs/handbook/*.md")
+	if err != nil {
+		return nil, err
+	}
+	for _, p := range handbookMds {
+		slash := filepath.ToSlash(p)
+		if _, ok := tracked[slash]; !ok {
+			continue
+		}
+		stem := strings.TrimSuffix(filepath.Base(p), ".md")
+		slug := "handbook-" + stem
+		if stem == "README" {
+			slug = "handbook"
+		}
+		out = append(out, &doc{Slug: slug, Src: slash, Cat: "handbook"})
+	}
 	for _, dir := range members {
 		p := dir + "/README.md"
 		if _, ok := tracked[p]; !ok {
@@ -323,6 +375,9 @@ func collect(tracked trackedSet, members []string) ([]*doc, error) {
 		a, b := out[i], out[j]
 		if a.Cat != b.Cat {
 			return order[a.Cat] < order[b.Cat]
+		}
+		if (a.Slug == "handbook") != (b.Slug == "handbook") {
+			return a.Slug == "handbook"
 		}
 		if (a.Slug == "readme") != (b.Slug == "readme") {
 			return a.Slug == "readme"
@@ -530,6 +585,11 @@ type renderer struct {
 	// an unescaped | in a cell splits it, and the renderer would otherwise
 	// drop the cells past the header's width without a word.
 	ragged int
+	// diagrams counts mermaid blocks in the current document (1-based for IDs
+	// and error messages); unlabeledDiagrams counts those missing accTitle or
+	// accDescr directives.
+	diagrams          int
+	unlabeledDiagrams int
 }
 
 var (
@@ -636,7 +696,7 @@ func (r *renderer) blocks(lines []string) string {
 				i++
 			}
 			i++
-			out.WriteString(codeBlock(lang, strings.Join(code, "\n")))
+			out.WriteString(r.codeBlock(lang, strings.Join(code, "\n")))
 			continue
 		}
 		if m := reHeading.FindStringSubmatch(l); m != nil {
@@ -861,11 +921,86 @@ func (r *renderer) table(rows []string) string {
 	return b.String()
 }
 
-func codeBlock(lang, code string) string {
+// parseMermaidA11y extracts Mermaid's accTitle and accDescr directives from a
+// diagram source block. It supports both single-line `accDescr: ...` and
+// multi-line `accDescr { ... }` forms.
+func parseMermaidA11y(code string) (title, descr string) {
+	lines := strings.Split(code, "\n")
+	for i := 0; i < len(lines); i++ {
+		trimmed := strings.TrimSpace(lines[i])
+		if rest, ok := strings.CutPrefix(trimmed, "accTitle:"); ok {
+			if t := strings.TrimSpace(rest); t != "" {
+				title = t
+			}
+			continue
+		}
+		if rest, ok := strings.CutPrefix(trimmed, "accDescr:"); ok {
+			if d := strings.TrimSpace(rest); d != "" {
+				descr = d
+			}
+			continue
+		}
+		if rest, ok := strings.CutPrefix(trimmed, "accDescr"); ok {
+			rest = strings.TrimSpace(rest)
+			if body, ok := strings.CutPrefix(rest, "{"); ok {
+				if before, _, closed := strings.Cut(body, "}"); closed {
+					if d := strings.TrimSpace(before); d != "" {
+						descr = d
+					}
+					continue
+				}
+				var parts []string
+				if t := strings.TrimSpace(body); t != "" {
+					parts = append(parts, t)
+				}
+				for j := i + 1; j < len(lines); j++ {
+					if before, _, closed := strings.Cut(lines[j], "}"); closed {
+						if t := strings.TrimSpace(before); t != "" {
+							parts = append(parts, t)
+						}
+						if d := strings.TrimSpace(strings.Join(parts, " ")); d != "" {
+							descr = d
+						}
+						i = j
+						break
+					}
+					if t := strings.TrimSpace(lines[j]); t != "" {
+						parts = append(parts, t)
+					}
+				}
+			}
+		}
+	}
+	return title, descr
+}
+
+func (r *renderer) codeBlock(lang, code string) string {
 	esc := html.EscapeString(code)
 	if lang == "mermaid" {
+		r.diagrams++
+		title, descr := parseMermaidA11y(code)
+		if title == "" || descr == "" {
+			var missing []string
+			if title == "" {
+				missing = append(missing, "accTitle")
+			}
+			if descr == "" {
+				missing = append(missing, "accDescr")
+			}
+			src := ""
+			if r.doc != nil {
+				src = r.doc.Src
+			}
+			fmt.Fprintf(os.Stderr, "sitegen: %s mermaid diagram #%d is missing %s\n", src, r.diagrams, strings.Join(missing, " and "))
+			r.unlabeledDiagrams++
+		}
 		// reference.js loads Mermaid from cdnjs and replaces this element with the
 		// drawn SVG; if the script cannot load, the source stays readable.
+		if title != "" {
+			capID := fmt.Sprintf("diagram-%d-title", r.diagrams)
+			return fmt.Sprintf("<figure class=\"diagram\" aria-labelledby=\"%s\"><pre class=\"mermaid\">%s</pre><figcaption id=\"%s\">%s</figcaption></figure>\n",
+				capID, esc, capID, html.EscapeString(title))
+		}
 		return "<figure class=\"diagram\"><pre class=\"mermaid\">" + esc + "</pre></figure>\n"
 	}
 	label := ""
@@ -1432,6 +1567,409 @@ func applyCountsWith(text string, t *testRuns, esc func(string) string) (string,
 	return out, n, firstErr
 }
 
+// ---------------------------------------------------------------- capabilities
+
+// capabilitiesPath is the generated JSON file produced by `cargo run -p xtask -- doc-parity`.
+const capabilitiesPath = "docs/data/capabilities.json"
+
+// capFiles are the sources that carry capability markers (<!--cap:KEY-->...<!--/cap-->).
+var capFiles = []string{
+	"site/index.html",
+	"README.md",
+	"docs/backends.md",
+	"docs/op-coverage.md",
+	"docs/modular-extensions.md",
+	"docs/handbook/limitations-and-known-issues.md",
+}
+
+type attentionCaps struct {
+	GqaTrainingSupported   bool `json:"gqa_training_supported"`
+	MetalCausalMaxHeadDim  int  `json:"metal_causal_max_head_dim"`
+	MetalGeneralMaxHeadDim int  `json:"metal_general_max_head_dim"`
+	WgpuMaxHeadDim         int  `json:"wgpu_max_head_dim"`
+}
+
+type backendImplCaps struct {
+	Crate            string   `json:"crate"`
+	Implemented      int      `json:"implemented"`
+	RefusingDefaults []string `json:"refusing_defaults"`
+	TraitDefaults    []string `json:"trait_defaults"`
+}
+
+type backendsCaps struct {
+	Implementations       map[string]backendImplCaps `json:"implementations"`
+	RefusingTraitDefaults []string                   `json:"refusing_trait_defaults"`
+	TotalMethods          int                        `json:"total_methods"`
+}
+
+type extensionCaps struct {
+	CheckoutPath     string   `json:"checkout_path"`
+	DeclaredBy       []string `json:"declared_by"`
+	Name             string   `json:"name"`
+	Repo             string   `json:"repo"`
+	WiredInWorkspace bool     `json:"wired_in_workspace"`
+}
+
+type siblingCaps struct {
+	CheckoutPath string   `json:"checkout_path"`
+	DeclaredBy   []string `json:"declared_by"`
+	Name         string   `json:"name"`
+	Repo         string   `json:"repo"`
+	Required     bool     `json:"required"`
+}
+
+type capabilitiesData struct {
+	Attention     attentionCaps   `json:"attention"`
+	Backends      backendsCaps    `json:"backends"`
+	Extensions    []extensionCaps `json:"extensions"`
+	SchemaVersion int             `json:"schema_version"`
+	Siblings      []siblingCaps   `json:"siblings"`
+}
+
+var requiredCapKeys = map[string][]string{
+	"":                               {"attention", "backends", "extensions", "schema_version", "siblings"},
+	"attention":                      {"gqa_training_supported", "metal_causal_max_head_dim", "metal_general_max_head_dim", "wgpu_max_head_dim"},
+	"backends":                       {"implementations", "refusing_trait_defaults", "total_methods"},
+	"backends.implementations":       {"cpu", "metal", "wgpu"},
+	"backends.implementations.cpu":   {"crate", "implemented", "refusing_defaults", "trait_defaults"},
+	"backends.implementations.metal": {"crate", "implemented", "refusing_defaults", "trait_defaults"},
+	"backends.implementations.wgpu":  {"crate", "implemented", "refusing_defaults", "trait_defaults"},
+	"extensions[]":                   {"checkout_path", "declared_by", "name", "repo", "wired_in_workspace"},
+	"siblings[]":                     {"checkout_path", "declared_by", "name", "repo", "required"},
+}
+
+func loadCapabilities(p string) (*capabilitiesData, error) {
+	b, err := os.ReadFile(p)
+	if err != nil {
+		return nil, err
+	}
+	return parseCapabilities(b, p)
+}
+
+func checkCapShape(b []byte) error {
+	dec := json.NewDecoder(bytes.NewReader(b))
+	return walkCapObject(dec, "")
+}
+
+func walkCapValue(dec *json.Decoder, path string) error {
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	switch d := tok.(type) {
+	case json.Delim:
+		if d == '{' {
+			return walkCapMembers(dec, path)
+		}
+		for dec.More() {
+			if err := walkCapValue(dec, path+"[]"); err != nil {
+				return err
+			}
+		}
+		_, err := dec.Token()
+		return err
+	}
+	return nil
+}
+
+func walkCapObject(dec *json.Decoder, path string) error {
+	tok, err := dec.Token()
+	if err != nil {
+		return err
+	}
+	if d, ok := tok.(json.Delim); !ok || d != '{' {
+		return fmt.Errorf("the capabilities file must be a JSON object")
+	}
+	return walkCapMembers(dec, path)
+}
+
+func walkCapMembers(dec *json.Decoder, path string) error {
+	seen := map[string]bool{}
+	for dec.More() {
+		tok, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		key, _ := tok.(string)
+		if seen[key] {
+			return fmt.Errorf("duplicate key %q in %q", key, path)
+		}
+		seen[key] = true
+		child := key
+		if path != "" {
+			child = path + "." + key
+		}
+		if err := walkCapValue(dec, child); err != nil {
+			return err
+		}
+	}
+	if _, err := dec.Token(); err != nil {
+		return err
+	}
+	for _, k := range requiredCapKeys[path] {
+		if !seen[k] {
+			return fmt.Errorf("missing required key %q in %q", k, path)
+		}
+	}
+	return nil
+}
+
+func parseCapabilities(b []byte, name string) (*capabilitiesData, error) {
+	if err := checkCapShape(b); err != nil {
+		return nil, fmt.Errorf("%s: %w", name, err)
+	}
+	dec := json.NewDecoder(bytes.NewReader(b))
+	dec.DisallowUnknownFields()
+	var c capabilitiesData
+	if err := dec.Decode(&c); err != nil {
+		return nil, fmt.Errorf("%s: %w", name, err)
+	}
+	if dec.More() {
+		return nil, fmt.Errorf("%s: trailing data after the capabilities object", name)
+	}
+	if c.SchemaVersion != 1 {
+		return nil, fmt.Errorf("%s: unsupported schema_version %d (want 1)", name, c.SchemaVersion)
+	}
+	if c.Backends.TotalMethods <= 0 {
+		return nil, fmt.Errorf("%s: backends.total_methods must be positive", name)
+	}
+	for _, bname := range []string{"cpu", "metal", "wgpu"} {
+		impl, ok := c.Backends.Implementations[bname]
+		if !ok {
+			return nil, fmt.Errorf("%s: missing backend implementation %q", name, bname)
+		}
+		if impl.Crate == "" || impl.Implemented < 0 {
+			return nil, fmt.Errorf("%s: backend %q has invalid crate or implemented count", name, bname)
+		}
+		if impl.Implemented+len(impl.TraitDefaults) != c.Backends.TotalMethods {
+			return nil, fmt.Errorf("%s: backend %q implemented (%d) + trait_defaults (%d) != total_methods (%d)",
+				name, bname, impl.Implemented, len(impl.TraitDefaults), c.Backends.TotalMethods)
+		}
+	}
+	if c.Attention.MetalCausalMaxHeadDim <= 0 || c.Attention.MetalGeneralMaxHeadDim <= 0 || c.Attention.WgpuMaxHeadDim <= 0 {
+		return nil, fmt.Errorf("%s: attention max head dims must be positive", name)
+	}
+	if len(c.Siblings) == 0 {
+		return nil, fmt.Errorf("%s: siblings must list required workspace path dependencies", name)
+	}
+	for _, s := range c.Siblings {
+		if s.Name == "" || s.CheckoutPath == "" || s.Repo == "" {
+			return nil, fmt.Errorf("%s: sibling entry has empty name, checkout_path, or repo", name)
+		}
+	}
+	for _, e := range c.Extensions {
+		if e.Name == "" || e.CheckoutPath == "" || e.Repo == "" {
+			return nil, fmt.Errorf("%s: extension entry has empty name, checkout_path, or repo", name)
+		}
+	}
+	return &c, nil
+}
+
+func formatCodeList(items []string) string {
+	if len(items) == 0 {
+		return "none"
+	}
+	quoted := make([]string, len(items))
+	for i, s := range items {
+		quoted[i] = "`" + s + "`"
+	}
+	if len(quoted) == 1 {
+		return quoted[0]
+	}
+	if len(quoted) == 2 {
+		return quoted[0] + " and " + quoted[1]
+	}
+	return strings.Join(quoted[:len(quoted)-1], ", ") + ", and " + quoted[len(quoted)-1]
+}
+
+func (c *capabilitiesData) findExtension(name string) (*extensionCaps, bool) {
+	for i := range c.Extensions {
+		if c.Extensions[i].Name == name {
+			return &c.Extensions[i], true
+		}
+	}
+	return nil, false
+}
+
+func (c *capabilitiesData) orderedRequiredSiblings() []siblingCaps {
+	var req []siblingCaps
+	for _, s := range c.Siblings {
+		if s.Required {
+			req = append(req, s)
+		}
+	}
+	sort.SliceStable(req, func(i, j int) bool {
+		ri := strings.HasPrefix(req[i].CheckoutPath, "code/research/")
+		rj := strings.HasPrefix(req[j].CheckoutPath, "code/research/")
+		if ri != rj {
+			return ri
+		}
+		return req[i].Name < req[j].Name
+	})
+	return req
+}
+
+func (c *capabilitiesData) value(key string) (string, error) {
+	cpu := c.Backends.Implementations["cpu"]
+	metal := c.Backends.Implementations["metal"]
+	wgpu := c.Backends.Implementations["wgpu"]
+	switch key {
+	case "backend.total":
+		return fmt.Sprint(c.Backends.TotalMethods), nil
+	case "backend.cpu.implemented":
+		return fmt.Sprint(cpu.Implemented), nil
+	case "backend.cpu.defaults":
+		return fmt.Sprint(len(cpu.TraitDefaults)), nil
+	case "backend.metal.implemented":
+		return fmt.Sprint(metal.Implemented), nil
+	case "backend.metal.defaults":
+		return fmt.Sprint(len(metal.TraitDefaults)), nil
+	case "backend.metal.refusing_count":
+		return fmt.Sprint(len(metal.RefusingDefaults)), nil
+	case "backend.metal.refusing_list":
+		if len(metal.RefusingDefaults) == 0 {
+			return "none", nil
+		}
+		return strings.Join(metal.RefusingDefaults, ", "), nil
+	case "backend.metal.refusing_code_list":
+		return formatCodeList(metal.RefusingDefaults), nil
+	case "backend.metal.defaults_list":
+		if len(metal.TraitDefaults) == 0 {
+			return "none", nil
+		}
+		return strings.Join(metal.TraitDefaults, ", "), nil
+	case "backend.metal.defaults_code_list":
+		return formatCodeList(metal.TraitDefaults), nil
+	case "backend.wgpu.implemented":
+		return fmt.Sprint(wgpu.Implemented), nil
+	case "backend.wgpu.defaults":
+		return fmt.Sprint(len(wgpu.TraitDefaults)), nil
+	case "attention.metal_causal_max_head_dim":
+		return fmt.Sprint(c.Attention.MetalCausalMaxHeadDim), nil
+	case "attention.metal_general_max_head_dim":
+		return fmt.Sprint(c.Attention.MetalGeneralMaxHeadDim), nil
+	case "attention.wgpu_max_head_dim":
+		return fmt.Sprint(c.Attention.WgpuMaxHeadDim), nil
+	case "attention.gqa_training":
+		if c.Attention.GqaTrainingSupported {
+			return "Training and eval both support grouped-query attention (n_head a multiple of n_kv_head); nanolab's default is multi-head.", nil
+		}
+		return "Training v1 refuses grouped-query attention; nanolab's default is multi-head.", nil
+	case "siblings.required_names":
+		req := c.orderedRequiredSiblings()
+		names := make([]string, 0, len(req)+1)
+		names = append(names, "ojas")
+		for _, s := range req {
+			names = append(names, s.Name)
+		}
+		if len(names) == 1 {
+			return names[0], nil
+		}
+		if len(names) == 2 {
+			return names[0] + " and " + names[1], nil
+		}
+		return strings.Join(names[:len(names)-1], ", ") + ", and " + names[len(names)-1], nil
+	case "siblings.quickstart_layout":
+		req := c.orderedRequiredSiblings()
+		var lines []string
+		lines = append(lines, fmt.Sprintf("%-24s# this repository", "code/research/ojas"))
+		for _, s := range req {
+			lines = append(lines, fmt.Sprintf("%-24s# %s (required on every OS)", s.CheckoutPath, s.Repo))
+		}
+		return strings.Join(lines, "\n"), nil
+	case "extensions.sparsl.status":
+		ext, ok := c.findExtension("sparsl")
+		if !ok {
+			return "", fmt.Errorf("cap key %q: sparsl not present in %s", key, capabilitiesPath)
+		}
+		if !ext.WiredInWorkspace {
+			return "optional; not wired into any ojas workspace manifest", nil
+		}
+		return "wired in workspace manifests (" + strings.Join(ext.DeclaredBy, ", ") + ")", nil
+	case "extensions.sparsl.interop_note":
+		ext, ok := c.findExtension("sparsl")
+		if !ok {
+			return "", fmt.Errorf("cap key %q: sparsl not present in %s", key, capabilitiesPath)
+		}
+		if !ext.WiredInWorkspace {
+			return "Status: `sparsl` is currently optional and not wired into any `ojas` workspace manifest; the interop points below describe the planned extension boundary rather than an in-tree dependency.", nil
+		}
+		return "Status: `sparsl` is wired into workspace manifests (" + strings.Join(ext.DeclaredBy, ", ") + ").", nil
+	}
+	return "", fmt.Errorf("unknown capability key %q", key)
+}
+
+var (
+	capRe      = regexp.MustCompile(`(?s)<!--cap:([A-Za-z0-9._-]+)-->(.*?)<!--/cap-->`)
+	capTokenRe = regexp.MustCompile(`(?s)<!--\s*/?\s*cap\b.*?-->`)
+	capOpenRe  = regexp.MustCompile(`^<!--cap:([A-Za-z0-9._-]+)-->$`)
+	capCloseTk = "<!--/cap-->"
+)
+
+func validateCapSpans(text string) error {
+	open := ""
+	for _, tok := range capTokenRe.FindAllString(text, -1) {
+		switch {
+		case capOpenRe.MatchString(tok):
+			if open != "" {
+				return fmt.Errorf("capability span %q is opened inside the unclosed span %q", tok, open)
+			}
+			open = tok
+		case tok == capCloseTk:
+			if open == "" {
+				return fmt.Errorf("stray %s with no open marker", capCloseTk)
+			}
+			open = ""
+		default:
+			return fmt.Errorf("malformed capability marker %q: write <!--cap:KEY--> ... %s", tok, capCloseTk)
+		}
+	}
+	if open != "" {
+		return fmt.Errorf("capability span %q is never closed", open)
+	}
+	return nil
+}
+
+// unmarkedCapRe matches prose that hardcodes a Backend method total or a
+// per-backend override ratio outside a <!--cap:KEY--> span, which is how such
+// a number drifts from the source.
+var unmarkedCapRe = regexp.MustCompile(`\b\d+\s+(?:of\s+(?:the\s+)?)?(?:\d+\s+)?(?:` + "`?" + `Backend` + "`?" + `|trait)\s+methods?\b|\b\d+\s+of\s+(?:the\s+)?\d+\s+methods?\b|\b(?:CPU|Metal|wgpu)\s+overrides?\s+\d+(?:\s+of\s+(?:the\s+)?\d+)?\b`)
+
+// unmarkedCaps lists, as "line N: text", every hardcoded Backend method count
+// in text that sits outside a <!--cap:KEY--> span.
+func unmarkedCaps(text string) []string {
+	bare := capRe.ReplaceAllStringFunc(text, func(m string) string {
+		return strings.Repeat("\n", strings.Count(m, "\n"))
+	})
+	var hits []string
+	for _, loc := range unmarkedCapRe.FindAllStringIndex(bare, -1) {
+		line := strings.Count(bare[:loc[0]], "\n") + 1
+		hits = append(hits, fmt.Sprintf("line %d: %q", line, bare[loc[0]:loc[1]]))
+	}
+	return hits
+}
+
+func applyCapsWith(text string, c *capabilitiesData, esc func(string) string) (string, int, error) {
+	if err := validateCapSpans(text); err != nil {
+		return "", 0, err
+	}
+	n := 0
+	var firstErr error
+	out := capRe.ReplaceAllStringFunc(text, func(m string) string {
+		key := capRe.FindStringSubmatch(m)[1]
+		v, err := c.value(key)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			return m
+		}
+		n++
+		return "<!--cap:" + key + "-->" + esc(v) + "<!--/cap-->"
+	})
+	return out, n, firstErr
+}
+
 // ---------------------------------------------------------------- pages
 
 func catTitle(key string) string {
@@ -1443,7 +1981,7 @@ func catTitle(key string) string {
 	return key
 }
 
-const tailwindConfig = `tailwind.config={darkMode:'class',theme:{extend:{colors:{brand:{50:'#fff1f2',100:'#ffe4e6',200:'#fecdd3',300:'#fda4af',400:'#fb7185',500:'#f43f5e',600:'#e11d48',700:'#be123c',800:'#9f1239',900:'#881337',950:'#4c0519',crimson:'#ff2d55',ruby:'#d90429',flame:'#ff4b2b',glow:'#ff3366'}},fontFamily:{sans:['"Plus Jakarta Sans"','system-ui','-apple-system','sans-serif'],mono:['"Fira Code"','ui-monospace','monospace']},boxShadow:{'glow-red':'0 0 35px -5px rgba(255,45,85,0.35)','glow-subtle':'0 0 20px -5px rgba(255,45,85,0.15)'}}}}`
+const tailwindConfig = `tailwind.config={darkMode:'class',theme:{extend:{colors:{brand:{50:'#fff1f2',100:'#ffe4e6',200:'#fecdd3',300:'#fda4af',400:'#fb7185',500:'#f43f5e',600:'#e11d48',700:'#be123c',800:'#9f1239',900:'#881337',950:'#4c0519',crimson:'#ff2d55',ruby:'#d90429',flame:'#ff4b2b',glow:'#ff3366'},muted:'var(--ojas-text-muted)',accent:{fill:'var(--ojas-accent-fill)',hover:'var(--ojas-accent-fill-hover)',ink:'var(--ojas-accent-ink)'}},fontFamily:{sans:['"Plus Jakarta Sans"','system-ui','-apple-system','sans-serif'],mono:['"Fira Code"','ui-monospace','monospace']},boxShadow:{'glow-red':'0 0 35px -5px rgba(255,45,85,0.35)','glow-subtle':'0 0 20px -5px rgba(255,45,85,0.15)'}}}}`
 
 func jsonQuote(s string) string {
 	b, _ := json.Marshal(s)
@@ -1514,6 +2052,7 @@ func headHTML(title, desc, slug string) string {
   <script>` + tailwindConfig + `</script>
   <link rel="stylesheet" href="../assets/ojas.css">
   <link rel="stylesheet" href="../assets/reference.css">
+  <noscript><style>@media (max-width: 639px) { #mobileNav { display: block !important; } #menuBtn { display: none !important; } }</style></noscript>
   <script type="application/ld+json">
   ` + ldSafe + `
   </script>
@@ -1525,24 +2064,37 @@ func topBar() string {
 	return `<body class="font-sans antialiased bg-[#08080a] text-slate-100 min-h-screen relative bg-grid">
   <a class="skip-link" href="#main">Skip to content</a>
   <header class="sticky top-0 z-50 glass-nav">
-    <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-3">
+    <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 min-h-16 py-2 sm:py-0 flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
       <a href="../" class="flex items-center gap-3 shrink-0">
         <img src="../assets/ojas-tile-512.png" alt="ojas" class="w-9 h-9" width="36" height="36">
         <span class="text-xl font-extrabold tracking-wider font-mono text-gradient-red">ojas</span>
       </a>
-      <nav class="flex items-center gap-1 text-sm" aria-label="Site">
-        <a href="../#labs" class="hidden sm:inline px-2.5 py-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/5 transition">Labs</a>
-        <a href="../#benchmarks" class="hidden sm:inline px-2.5 py-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/5 transition">Benchmarks</a>
+      <nav class="hidden sm:flex flex-wrap items-center gap-1 text-sm min-w-0" aria-label="Site">
+        <a href="../#labs" class="px-2.5 py-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/5 transition">Labs</a>
+        <a href="../#benchmarks" class="px-2.5 py-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/5 transition">Benchmarks</a>
         <a href="../#guide" class="px-2.5 py-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/5 transition">Guide</a>
         <a href="./" class="px-2.5 py-1.5 rounded-lg text-white bg-white/10 transition" aria-current="page">Reference</a>
         <a href="https://github.com/bharathvbcr/ojas" rel="noopener" class="px-2.5 py-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/5 transition">GitHub</a>
       </nav>
+      <button type="button" id="menuBtn" class="ojas-control sm:hidden p-2 rounded-lg bg-white/5 hover:bg-white/10 text-slate-300 hover:text-white transition" aria-expanded="false" aria-controls="mobileNav" aria-label="Open menu">
+        <svg id="menuIconOpen" class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"></path></svg>
+        <svg id="menuIconClose" class="w-5 h-5 hidden" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path></svg>
+      </button>
     </div>
+    <nav id="mobileNav" class="sm:hidden hidden border-t border-white/10" aria-label="Site">
+      <div class="max-w-7xl mx-auto px-4 py-3 grid grid-cols-2 gap-1">
+        <a href="../#labs" class="px-3 py-2.5 rounded-lg text-sm text-slate-300 hover:text-white hover:bg-white/5">Labs</a>
+        <a href="../#benchmarks" class="px-3 py-2.5 rounded-lg text-sm text-slate-300 hover:text-white hover:bg-white/5">Benchmarks</a>
+        <a href="../#guide" class="px-3 py-2.5 rounded-lg text-sm text-slate-300 hover:text-white hover:bg-white/5">Guide</a>
+        <a href="./" class="px-3 py-2.5 rounded-lg text-sm text-white bg-white/10" aria-current="page">Reference</a>
+        <a href="https://github.com/bharathvbcr/ojas" rel="noopener" class="px-3 py-2.5 rounded-lg text-sm text-slate-300 hover:text-white hover:bg-white/5">GitHub</a>
+      </div>
+    </nav>
   </header>
 `
 }
 
-const footer = `  <footer class="border-t border-white/10 bg-black py-8 mt-16 text-slate-500 text-xs">
+const footer = `  <footer class="border-t border-white/10 bg-black py-8 mt-16 text-muted text-xs">
     <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex flex-col sm:flex-row items-center justify-between gap-3">
       <span class="font-mono">ojas · dual licensed MIT OR Apache-2.0</span>
       <span>Pages are rendered from the repository's markdown; <a class="underline hover:text-white" href="https://github.com/bharathvbcr/ojas/tree/main/docs" rel="noopener">the markdown is the source</a>.</span>
@@ -1648,8 +2200,8 @@ func indexHTML(docs []*doc) string {
 	b.WriteString("  <main id=\"main\" class=\"max-w-5xl mx-auto px-4 sm:px-6 lg:px-8 py-12\">\n")
 	b.WriteString("    <p class=\"ref-crumb\">Reference</p>\n    <h1 class=\"text-3xl sm:text-4xl font-extrabold text-white mb-3\">ojas reference</h1>\n")
 	fmt.Fprintf(&b, "    <p class=\"text-slate-400 leading-relaxed max-w-3xl mb-6\">%d pages rendered from the repository's own markdown: the contracts every backend follows, what passes today, the raw benchmark tables, the audits, and a guide for each crate. Each page links to its source; where a page and the repository disagree, the repository wins.</p>\n", len(docs))
-	b.WriteString("    <label for=\"refFilter\" class=\"sr-only\">Filter reference pages</label>\n    <input id=\"refFilter\" type=\"search\" placeholder=\"Filter by title or section, e.g. budget, Metal, shape\" class=\"w-full mb-2 px-4 py-3 rounded-xl bg-white/5 border border-white/10 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-brand-500/60\" autocomplete=\"off\">\n")
-	b.WriteString("    <p id=\"refCount\" class=\"text-xs font-mono text-slate-500 mb-8\" aria-live=\"polite\"></p>\n")
+	b.WriteString("    <label for=\"refFilter\" class=\"sr-only\">Filter reference pages</label>\n    <input id=\"refFilter\" type=\"search\" placeholder=\"Filter by title or section, e.g. budget, Metal, shape\" class=\"ojas-input w-full mb-2 px-4 py-3 rounded-xl bg-white/5 text-sm text-white placeholder-muted\" autocomplete=\"off\">\n")
+	b.WriteString("    <p id=\"refCount\" class=\"text-xs font-mono text-muted mb-8\" aria-live=\"polite\"></p>\n")
 	for _, c := range categories {
 		var items []*doc
 		for _, d := range docs {
@@ -1660,7 +2212,7 @@ func indexHTML(docs []*doc) string {
 		if len(items) == 0 {
 			continue
 		}
-		fmt.Fprintf(&b, "    <section class=\"ref-cat\" data-cat=\"%s\">\n      <h2 class=\"text-xl font-bold text-white mb-1\">%s</h2>\n      <p class=\"text-sm text-slate-500 mb-4\">%s</p>\n      <ul class=\"grid sm:grid-cols-2 gap-3\">\n",
+		fmt.Fprintf(&b, "    <section class=\"ref-cat\" data-cat=\"%s\">\n      <h2 class=\"text-xl font-bold text-white mb-1\">%s</h2>\n      <p class=\"text-sm text-muted mb-4\">%s</p>\n      <ul class=\"grid sm:grid-cols-2 gap-3\">\n",
 			c.Key, html.EscapeString(c.Title), html.EscapeString(c.Blurb))
 		for _, d := range items {
 			fmt.Fprintf(&b, "        <li data-slug=\"%s\"><a href=\"%s.html\" class=\"ref-card\"><span class=\"ref-card-title\">%s</span><span class=\"ref-card-desc\">%s</span><span class=\"ref-card-meta\">%d sections</span></a></li>\n",

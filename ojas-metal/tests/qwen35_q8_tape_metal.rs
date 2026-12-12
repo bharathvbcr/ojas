@@ -234,7 +234,7 @@ fn parts_from_another_metal_device_are_refused() {
         }
         other => panic!("{other:?}"),
     }
-    assert!(tape.value(ojas_autograd::Var(1)).is_err());
+    assert_eq!(tape.len(), 1);
 }
 
 /// `place` checks the room for all three parts before the first upload: a budget that cannot hold

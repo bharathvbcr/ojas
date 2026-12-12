@@ -9,16 +9,55 @@
 //! backward walk recomputes them from those records (activation
 //! checkpointing).
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use ojas_core::{
-    checked_product, inverse_permutation, permute_output_shape, AffineGrad, AttentionOpts, Backend,
-    BackendId, CeChunk, CeGrads, Conv2dParams, ConvGrad, ConvTranspose2dParams, GdnInputs,
-    OjasError, PlacedAffine, RunningStats, Tensor,
+    checked_product, inverse_permutation, permute_output_shape, AffineGrad, AttentionOpts,
+    AutocastMode, Backend, BackendId, CeChunk, CeGrads, Conv2dParams, ConvGrad,
+    ConvTranspose2dParams, GdnInputs, OjasError, PlacedAffine, RunningStats, Tensor,
 };
 use ojas_cpu::CpuBackend;
 
-/// Index of a value on a [`Tape`].
+static NEXT_TAPE_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Generational handle to a value on a [`Tape`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Var(pub usize);
+pub struct Var {
+    index: usize,
+    tape_id: u64,
+    generation: u64,
+}
+
+impl Var {
+    /// Raw slot index of this variable on its tape.
+    pub fn index(self) -> usize {
+        self.index
+    }
+}
+
+/// Outcome of querying a variable's gradient on a [`Tape`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Grad<T> {
+    /// A gradient was computed and is present.
+    Present(T),
+    /// The variable is a frozen leaf (or view of one) and never receives a gradient.
+    Frozen,
+    /// The gradient was already moved out via [`Tape::take_grad`].
+    Taken,
+    /// No gradient has been computed for this variable (backward has not run, failed,
+    /// gradients were cleared, or the variable is not a leaf reached by the backward pass).
+    NotComputed,
+}
+
+impl<T> Grad<T> {
+    /// Returns `Some(grad)` if `self` is [`Grad::Present`], or `None` otherwise.
+    pub fn present(self) -> Option<T> {
+        match self {
+            Self::Present(grad) => Some(grad),
+            Self::Frozen | Self::Taken | Self::NotComputed => None,
+        }
+    }
+}
 
 /// A fused cross-entropy's seed-1 `(input, weight)` gradients, each `None`
 /// when it was not asked for.
@@ -41,6 +80,14 @@ enum Rec {
         ids: Tensor,
     },
     Linear {
+        x: usize,
+        w: usize,
+    },
+    /// `base + x @ w^T` ([`Tape::linear_acc`]): the value [`Rec::Linear`] of `x` and `w` followed
+    /// by [`Rec::Add`] of `base` and that product gives, and the backward those two records make,
+    /// with no product node between them.
+    LinearAcc {
+        base: usize,
         x: usize,
         w: usize,
     },
@@ -288,6 +335,49 @@ enum Rec {
         seg: usize,
         part: usize,
     },
+    Sub {
+        a: usize,
+        b: usize,
+    },
+    Div {
+        a: usize,
+        b: usize,
+    },
+    Pow {
+        x: usize,
+        exponent: f32,
+    },
+    Sqrt {
+        x: usize,
+        out: usize,
+    },
+    Exp {
+        x: usize,
+        out: usize,
+    },
+    Log {
+        x: usize,
+    },
+    Dropout {
+        x: usize,
+        p: f32,
+        seed: u64,
+        stream: u64,
+        mask: Option<Tensor>,
+    },
+    MseLoss {
+        pred: usize,
+        target: usize,
+    },
+    L1Loss {
+        pred: usize,
+        target: usize,
+    },
+    HuberLoss {
+        pred: usize,
+        target: usize,
+        delta: f32,
+    },
     /// GroupNorm of `x` `[N, C, H, W]` into `groups` channel groups, with
     /// weight `w` and bias `b` `[C]`.
     GroupNorm {
@@ -376,7 +466,24 @@ impl Rec {
     /// The same record with every node index `i >= from` moved to
     /// `i - from + to`: a segment recorded from `from`, replayed from `to`.
     fn moved(self, from: usize, to: usize) -> Self {
-        let m = |i: usize| if i >= from { i - from + to } else { i };
+        self.map_nodes(&|i: usize| if i >= from { i - from + to } else { i })
+    }
+
+    /// Whether this record names node `node` (an input, or the record's own
+    /// output index where it keeps one).
+    fn names(&self, node: usize) -> bool {
+        let hit = std::cell::Cell::new(false);
+        drop(self.clone().map_nodes(&|i: usize| {
+            if i == node {
+                hit.set(true);
+            }
+            i
+        }));
+        hit.get()
+    }
+
+    /// The same record with every node index `i` replaced by `m(i)`.
+    fn map_nodes(self, m: &dyn Fn(usize) -> usize) -> Self {
         match self {
             Rec::Leaf => Rec::Leaf,
             Rec::Frozen => Rec::Frozen,
@@ -385,6 +492,11 @@ impl Rec {
                 ids,
             },
             Rec::Linear { x, w } => Rec::Linear { x: m(x), w: m(w) },
+            Rec::LinearAcc { base, x, w } => Rec::LinearAcc {
+                base: m(base),
+                x: m(x),
+                w: m(w),
+            },
             Rec::LinearQ { x, q } => Rec::LinearQ { x: m(x), q },
             Rec::Rms { x, w, eps } => Rec::Rms {
                 x: m(x),
@@ -650,6 +762,48 @@ impl Rec {
             Rec::SeqMean { x, key_lens } => Rec::SeqMean { x: m(x), key_lens },
             Rec::L2Norm { x, eps } => Rec::L2Norm { x: m(x), eps },
             Rec::RmsOnes { x, ones, eps } => Rec::RmsOnes { x: m(x), ones, eps },
+            Rec::Sub { a, b } => Rec::Sub { a: m(a), b: m(b) },
+            Rec::Div { a, b } => Rec::Div { a: m(a), b: m(b) },
+            Rec::Pow { x, exponent } => Rec::Pow { x: m(x), exponent },
+            Rec::Sqrt { x, out } => Rec::Sqrt {
+                x: m(x),
+                out: m(out),
+            },
+            Rec::Exp { x, out } => Rec::Exp {
+                x: m(x),
+                out: m(out),
+            },
+            Rec::Log { x } => Rec::Log { x: m(x) },
+            Rec::Dropout {
+                x,
+                p,
+                seed,
+                stream,
+                mask,
+            } => Rec::Dropout {
+                x: m(x),
+                p,
+                seed,
+                stream,
+                mask,
+            },
+            Rec::MseLoss { pred, target } => Rec::MseLoss {
+                pred: m(pred),
+                target: m(target),
+            },
+            Rec::L1Loss { pred, target } => Rec::L1Loss {
+                pred: m(pred),
+                target: m(target),
+            },
+            Rec::HuberLoss {
+                pred,
+                target,
+                delta,
+            } => Rec::HuberLoss {
+                pred: m(pred),
+                target: m(target),
+                delta,
+            },
         }
     }
 
@@ -661,6 +815,7 @@ impl Rec {
             Rec::Gate { scales, .. } => *scales = None,
             Rec::Gdn { checkpoints, .. } => *checkpoints = None,
             Rec::LinearCe { grads, .. } => *grads = None,
+            Rec::Dropout { mask, .. } => *mask = None,
             Rec::BatchNorm2d { saved, updated, .. } => {
                 *saved = None;
                 *updated = None;
@@ -681,6 +836,8 @@ struct Segment {
     outputs: Vec<usize>,
     /// One slot per output.
     pending: Vec<Option<Tensor>>,
+    /// The backend's autocast mode when the segment was recorded.
+    autocast: AutocastMode,
 }
 
 /// Records ops and backpropagates into leaf gradients.
@@ -689,24 +846,46 @@ struct Segment {
 /// instead. Gradients are whatever that backend returns.
 pub struct Tape<B: Backend = CpuBackend> {
     backend: B,
+    tape_id: u64,
+    generation: u64,
     values: Vec<Tensor>,
     grads: Vec<Option<Tensor>>,
+    taken: Vec<bool>,
     ops: Vec<Rec>,
     segments: Vec<Segment>,
     /// Set while [`Tape::checkpoint`] records a segment, where a nested
     /// checkpoint is refused.
     in_segment: bool,
+    /// Per node: consumed by [`Tape::linear_acc`], so no later record or
+    /// [`Tape::value`] may read it.
+    consumed: Vec<bool>,
+    /// The lowest node whose value [`Tape::linear_acc`] may take: the start of
+    /// the segment being recorded or replayed, 0 outside one. A value below it
+    /// is an input that a replay reads again.
+    floor: usize,
+    /// Dequantisations this tape has issued ([`Tape::dequants`]).
+    dequants: u64,
+    /// Set after a successful backward pass until [`Tape::clear_grads`] or
+    /// [`Tape::clear`] is called.
+    backward_ran: bool,
 }
 
 impl<B: Backend> Tape<B> {
     pub fn new(backend: B) -> Self {
         Self {
             backend,
+            tape_id: NEXT_TAPE_ID.fetch_add(1, Ordering::Relaxed),
+            generation: 0,
             values: Vec::new(),
             grads: Vec::new(),
+            taken: Vec::new(),
             ops: Vec::new(),
             segments: Vec::new(),
             in_segment: false,
+            consumed: Vec::new(),
+            floor: 0,
+            dequants: 0,
+            backward_ran: false,
         }
     }
 
@@ -714,17 +893,59 @@ impl<B: Backend> Tape<B> {
         &self.backend
     }
 
+    /// How many times this tape has dequantised a packed weight (one
+    /// `linear_q_forward` or `linear_q_backward_input` dispatch, whose
+    /// default composes `dequant_affine_bf16`) since it was made or last
+    /// cleared: once per
+    /// [`Tape::linear_q`] forward, once more per backward through it, and
+    /// once per forward a checkpointed segment replays. Counted where the
+    /// dispatch succeeds, so it is what the backend was asked to do.
+    pub fn dequants(&self) -> u64 {
+        self.dequants
+    }
+
+    /// Number of recorded nodes on this tape.
+    pub fn len(&self) -> usize {
+        self.values.len()
+    }
+
+    /// Whether no nodes are currently recorded on this tape.
+    pub fn is_empty(&self) -> bool {
+        self.values.is_empty()
+    }
+
+    /// Recorded forward values on this tape, in recording order.
+    pub fn values(&self) -> &[Tensor] {
+        &self.values
+    }
+
     /// Drop recorded values, gradients, ops and checkpointed segments so the
-    /// tape can be reused. The backend stays.
+    /// tape can be reused, and zero [`Tape::dequants`]. The backend stays.
+    /// Any [`Var`] handles recorded before this call are invalidated.
     pub fn clear(&mut self) {
+        self.dequants = 0;
         self.values.clear();
         self.grads.clear();
+        self.taken.clear();
         self.ops.clear();
         self.segments.clear();
+        self.consumed.clear();
         self.values.shrink_to_fit();
         self.grads.shrink_to_fit();
+        self.taken.shrink_to_fit();
         self.ops.shrink_to_fit();
         self.segments.shrink_to_fit();
+        self.consumed.shrink_to_fit();
+        self.backward_ran = false;
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    /// Drop stored gradients and reset the backward state so another backward
+    /// pass can run on the same recorded graph.
+    pub fn clear_grads(&mut self) {
+        self.grads.iter_mut().for_each(|slot| *slot = None);
+        self.taken.iter_mut().for_each(|t| *t = false);
+        self.backward_ran = false;
     }
 
     /// Record a leaf. A host tensor on a device backend is uploaded first.
@@ -785,15 +1006,24 @@ impl<B: Backend> Tape<B> {
         self.place(host)
     }
 
+    /// `var`'s value. A variable consumed by [`Tape::linear_acc`] is refused.
     pub fn value(&self, var: Var) -> Result<&Tensor, OjasError> {
-        self.values.get(var.0).ok_or_else(|| OjasError::OutOfRange {
-            op: "Tape::value",
-            detail: "variable is not on this tape".to_string(),
-        })
+        let index = self.index(var, "Tape::value")?;
+        Ok(&self.values[index])
     }
 
-    pub fn grad(&self, var: Var) -> Option<&Tensor> {
-        self.grads.get(var.0).and_then(|slot| slot.as_ref())
+    pub fn grad(&self, var: Var) -> Result<Grad<&Tensor>, OjasError> {
+        let idx = self.index(var, "Tape::grad")?;
+        if self.is_frozen(idx) {
+            return Ok(Grad::Frozen);
+        }
+        if let Some(grad) = self.grads[idx].as_ref() {
+            return Ok(Grad::Present(grad));
+        }
+        if self.taken[idx] {
+            return Ok(Grad::Taken);
+        }
+        Ok(Grad::NotComputed)
     }
 
     /// Move `var`'s gradient out of the tape without copying it.
@@ -804,15 +1034,43 @@ impl<B: Backend> Tape<B> {
     /// backend returned a separate allocation for each gradient output, as
     /// `CpuBackend` does: the one gradient the tape itself shares between
     /// two inputs (an add's) is copied for a leaf that would otherwise
-    /// share it when the walk ends. A second call, a call after a failed
-    /// backward, and a variable that is not on this tape all return `None`.
-    pub fn take_grad(&mut self, var: Var) -> Option<Tensor> {
-        self.grads.get_mut(var.0).and_then(Option::take)
+    /// share it when the walk ends.
+    pub fn take_grad(&mut self, var: Var) -> Result<Grad<Tensor>, OjasError> {
+        let idx = self.index(var, "Tape::take_grad")?;
+        if self.is_frozen(idx) {
+            return Ok(Grad::Frozen);
+        }
+        if let Some(grad) = self.grads[idx].take() {
+            self.taken[idx] = true;
+            return Ok(Grad::Present(grad));
+        }
+        if self.taken[idx] {
+            return Ok(Grad::Taken);
+        }
+        Ok(Grad::NotComputed)
     }
 
     fn index(&self, var: Var, op: &'static str) -> Result<usize, OjasError> {
-        if var.0 < self.values.len() {
-            Ok(var.0)
+        if var.tape_id != self.tape_id {
+            return Err(OjasError::OutOfRange {
+                op,
+                detail: "variable belongs to a different tape".to_string(),
+            });
+        }
+        if var.generation != self.generation {
+            return Err(OjasError::OutOfRange {
+                op,
+                detail: "variable was invalidated by Tape::clear".to_string(),
+            });
+        }
+        if var.index < self.values.len() {
+            if self.consumed[var.index] {
+                return Err(OjasError::Shape {
+                    op,
+                    detail: format!("variable {} was consumed by Tape::linear_acc", var.index),
+                });
+            }
+            Ok(var.index)
         } else {
             Err(OjasError::OutOfRange {
                 op,
@@ -831,6 +1089,28 @@ impl<B: Backend> Tape<B> {
         let x = self.index(x, "Tape::linear")?;
         let w = self.index(w, "Tape::linear")?;
         self.record(Rec::Linear { x, w })
+    }
+
+    /// `base + x @ w^T`, consuming `base`: the value and the gradients of [`Tape::linear`] of
+    /// `x` and `w` followed by [`Tape::add`] of `base` and that product, bit for bit on any
+    /// backend whose [`ojas_core::BackendFloat::linear_accumulate`] keeps its contract, with no
+    /// product node on the tape. The forward is that one backend call; the backward hands the
+    /// incoming gradient to `base` and then runs the linear's backward, the calls and order of
+    /// the unfused pair's.
+    ///
+    /// After this returns, `base` is consumed: a later record that reads it, or
+    /// [`Tape::value`] of it, is refused. When no record will read `base`'s value again (it is
+    /// not a leaf or a checkpoint output, not `x` or `w`, not an input of the checkpointed
+    /// segment being recorded, and no record from its own on names it, so the record that
+    /// produced it does not read its own output in its backward) the backend is handed that value itself, so it can add into
+    /// it in place; otherwise it gets a copy of the handle. `base` must be `F32` and shaped like
+    /// the product ([`ojas_core::linear_accumulate_dims`]).
+    pub fn linear_acc(&mut self, base: Var, x: Var, w: Var) -> Result<Var, OjasError> {
+        const OP: &str = "Tape::linear_acc";
+        let base = self.index(base, OP)?;
+        let x = self.index(x, OP)?;
+        let w = self.index(w, OP)?;
+        self.record(Rec::LinearAcc { base, x, w })
     }
 
     /// `x @ W^T` where `W` is the dequantisation of the frozen, resident affine-quantised
@@ -1349,6 +1629,81 @@ impl<B: Backend> Tape<B> {
         })
     }
 
+    /// Elementwise `a - b` ([`ojas_core::BackendFloat::sub_forward`]).
+    pub fn sub(&mut self, a: Var, b: Var) -> Result<Var, OjasError> {
+        let a = self.index(a, "Tape::sub")?;
+        let b = self.index(b, "Tape::sub")?;
+        self.record(Rec::Sub { a, b })
+    }
+
+    /// Elementwise `a / b` ([`ojas_core::BackendFloat::div_forward`]).
+    pub fn div(&mut self, a: Var, b: Var) -> Result<Var, OjasError> {
+        let a = self.index(a, "Tape::div")?;
+        let b = self.index(b, "Tape::div")?;
+        self.record(Rec::Div { a, b })
+    }
+
+    /// Elementwise `x^exponent` ([`ojas_core::BackendFloat::pow_forward`]).
+    pub fn pow(&mut self, x: Var, exponent: f32) -> Result<Var, OjasError> {
+        let x = self.index(x, "Tape::pow")?;
+        self.record(Rec::Pow { x, exponent })
+    }
+
+    /// Elementwise `sqrt(x)` ([`ojas_core::BackendFloat::sqrt_forward`]).
+    pub fn sqrt(&mut self, x: Var) -> Result<Var, OjasError> {
+        let x = self.index(x, "Tape::sqrt")?;
+        self.record(Rec::Sqrt { x, out: 0 })
+    }
+
+    /// Elementwise `exp(x)` ([`ojas_core::BackendFloat::exp_forward`]).
+    pub fn exp(&mut self, x: Var) -> Result<Var, OjasError> {
+        let x = self.index(x, "Tape::exp")?;
+        self.record(Rec::Exp { x, out: 0 })
+    }
+
+    /// Elementwise `ln(x)` ([`ojas_core::BackendFloat::log_forward`]).
+    pub fn log(&mut self, x: Var) -> Result<Var, OjasError> {
+        let x = self.index(x, "Tape::log")?;
+        self.record(Rec::Log { x })
+    }
+
+    /// Deterministic seeded inverted dropout ([`ojas_core::BackendFloat::dropout_forward`]).
+    pub fn dropout(&mut self, x: Var, p: f32, seed: u64, stream: u64) -> Result<Var, OjasError> {
+        let x = self.index(x, "Tape::dropout")?;
+        self.record(Rec::Dropout {
+            x,
+            p,
+            seed,
+            stream,
+            mask: None,
+        })
+    }
+
+    /// Scalar `[1]` mean squared error ([`ojas_core::BackendModule::mse_loss_forward`]).
+    pub fn mse_loss(&mut self, pred: Var, target: Var) -> Result<Var, OjasError> {
+        let pred = self.index(pred, "Tape::mse_loss")?;
+        let target = self.index(target, "Tape::mse_loss")?;
+        self.record(Rec::MseLoss { pred, target })
+    }
+
+    /// Scalar `[1]` mean absolute error ([`ojas_core::BackendModule::l1_loss_forward`]).
+    pub fn l1_loss(&mut self, pred: Var, target: Var) -> Result<Var, OjasError> {
+        let pred = self.index(pred, "Tape::l1_loss")?;
+        let target = self.index(target, "Tape::l1_loss")?;
+        self.record(Rec::L1Loss { pred, target })
+    }
+
+    /// Scalar `[1]` Huber loss ([`ojas_core::BackendModule::huber_loss_forward`]).
+    pub fn huber_loss(&mut self, pred: Var, target: Var, delta: f32) -> Result<Var, OjasError> {
+        let pred = self.index(pred, "Tape::huber_loss")?;
+        let target = self.index(target, "Tape::huber_loss")?;
+        self.record(Rec::HuberLoss {
+            pred,
+            target,
+            delta,
+        })
+    }
+
     /// The masked mean over time ([`ojas_core::BackendFloat::seq_mean_forward`]): `x`
     /// `[B, T, D]` and `U32` `key_lens` `[B]`, giving `[B, D]`. The lengths
     /// are a constant, placed on the backend like [`Tape::rope`]'s tables,
@@ -1608,10 +1963,13 @@ impl<B: Backend> Tape<B> {
                 detail: "a checkpoint inside a checkpointed segment".to_string(),
             });
         }
+        let autocast = self.backend.autocast_mode()?;
         let start = self.values.len();
         self.in_segment = true;
+        self.floor = start;
         let recorded = body(self);
         self.in_segment = false;
+        self.floor = 0;
         let outputs = match recorded.and_then(|outs| self.segment_outputs(OP, start, &outs)) {
             Ok(outputs) => outputs,
             Err(err) => {
@@ -1628,6 +1986,7 @@ impl<B: Backend> Tape<B> {
             ops,
             outputs: outputs.iter().map(|&o| o - start).collect(),
             pending: vec![None; kept.len()],
+            autocast,
         });
         Ok(kept
             .into_iter()
@@ -1677,8 +2036,66 @@ impl<B: Backend> Tape<B> {
     /// Run `rec`'s forward on the backend and push the value with the
     /// completed record. Nothing is pushed on an error.
     fn record(&mut self, rec: Rec) -> Result<Var, OjasError> {
+        if let Rec::LinearAcc { base, x, w } = rec {
+            return self.record_linear_acc(base, x, w);
+        }
         let (value, rec) = self.run_op(rec)?;
+        if matches!(rec, Rec::LinearQ { .. }) {
+            self.dequants += 1;
+        }
         Ok(self.push(value, rec))
+    }
+
+    /// [`Tape::record`] for a [`Rec::LinearAcc`]: the forward
+    /// ([`ojas_core::BackendFloat::linear_accumulate`]) is handed `base`'s own value when
+    /// nothing will read that value again, so a backend can add into it in place, and a copy of
+    /// the handle otherwise. Either way `base` is consumed once the record is pushed; it is also
+    /// consumed when the backend returns an error after taking the value, whose contents are
+    /// then unspecified. A call [`ojas_core::linear_accumulate_dims`] refuses consumes nothing.
+    ///
+    /// The value is taken only when `base` is at or above [`Tape::floor`] (a replay reads
+    /// what is below again), is neither a leaf (a caller's tensor) nor a checkpoint output (its
+    /// handle is the segment's returned value, and a replay does not recompute it), is neither
+    /// `x` nor `w` (this record reads them in its backward), and no record from `base` on names
+    /// it. The walk starts AT `base`, not after it: a record that reads its own output in its
+    /// backward (tanh, softmax, both attentions) keeps that output's index in the record
+    /// ([`Rec::names`] sees every index a record holds through the one `map_nodes`), so the
+    /// producing record is found too; a handover would otherwise let it read the sum. On a LoRA
+    /// site the walk covers the few records between the base product and the add.
+    fn record_linear_acc(&mut self, base: usize, x: usize, w: usize) -> Result<Var, OjasError> {
+        // Refused before `base` is consumed, so a malformed call leaves the tape as it was.
+        ojas_core::linear_accumulate_dims(&self.values[base], &self.values[x], &self.values[w])?;
+        let rec = Rec::LinearAcc { base, x, w };
+        let takeable = base >= self.floor
+            && base != x
+            && base != w
+            && !matches!(
+                self.ops[base],
+                Rec::Leaf | Rec::Frozen | Rec::Checkpoint { .. }
+            )
+            && !self.ops[base..].iter().any(|r| r.names(base));
+        if !takeable {
+            let (value, rec) = self.run_op(rec)?;
+            self.consumed[base] = true;
+            return Ok(self.push(value, rec));
+        }
+        // `x`'s handle holds the slot while `base`'s value is out, and the
+        // product's own handle replaces it before this returns: a consumed
+        // node keeps its shape (`acc` compares it) and nothing reads it.
+        let held = self.values[x].clone();
+        let value = std::mem::replace(&mut self.values[base], held);
+        let summed = linear_acc_forward(&self.backend, value, &self.values[x], &self.values[w]);
+        self.consumed[base] = true;
+        match summed {
+            Ok(sum) => {
+                self.values[base] = sum.clone();
+                Ok(self.push(sum, rec))
+            }
+            Err((left, err)) => {
+                self.values[base] = left;
+                Err(err)
+            }
+        }
     }
 
     /// The forward of one record, whose inputs are already on the tape:
@@ -1700,11 +2117,15 @@ impl<B: Backend> Tape<B> {
                 (y, Rec::Embed { table, ids })
             }
             Rec::Linear { x, w } => (be.linear_forward(&v[x], &v[w])?, rec),
-            Rec::LinearQ { x, ref q } => {
-                // The dequantised weight lives for this arm only: it is never pushed.
-                let w = be.dequant_affine_bf16(q.packed(), q.scales(), q.biases(), q.spec())?;
-                (be.linear_forward(&v[x], &w)?, rec)
+            Rec::LinearAcc { base, x, w } => {
+                let sum = linear_acc_forward(be, v[base].clone(), &v[x], &v[w])
+                    .map_err(|(_, err)| err)?;
+                (sum, rec)
             }
+            Rec::LinearQ { x, ref q } => (
+                be.linear_q_forward(&v[x], q.packed(), q.scales(), q.biases(), q.spec())?,
+                rec,
+            ),
             Rec::Rms { x, w, eps } => (be.rms_norm_forward(&v[x], &v[w], eps)?, rec),
             Rec::Rope { x, cos, sin } => {
                 let y = be.rope_half_split_forward(&v[x], &cos, &sin)?;
@@ -1930,6 +2351,40 @@ impl<B: Backend> Tape<B> {
                 let y = be.tanh_forward(&v[x])?;
                 (y, Rec::Tanh { x, out: v.len() })
             }
+            Rec::Sub { a, b } => (be.sub_forward(&v[a], &v[b])?, rec),
+            Rec::Div { a, b } => (be.div_forward(&v[a], &v[b])?, rec),
+            Rec::Pow { x, exponent } => (be.pow_forward(&v[x], exponent)?, rec),
+            Rec::Sqrt { x, .. } => {
+                let y = be.sqrt_forward(&v[x])?;
+                (y, Rec::Sqrt { x, out: v.len() })
+            }
+            Rec::Exp { x, .. } => {
+                let y = be.exp_forward(&v[x])?;
+                (y, Rec::Exp { x, out: v.len() })
+            }
+            Rec::Log { x } => (be.log_forward(&v[x])?, rec),
+            Rec::Dropout {
+                x, p, seed, stream, ..
+            } => {
+                let (y, mask) = be.dropout_forward(&v[x], p, seed, stream)?;
+                (
+                    y,
+                    Rec::Dropout {
+                        x,
+                        p,
+                        seed,
+                        stream,
+                        mask: Some(mask),
+                    },
+                )
+            }
+            Rec::MseLoss { pred, target } => (be.mse_loss_forward(&v[pred], &v[target])?, rec),
+            Rec::L1Loss { pred, target } => (be.l1_loss_forward(&v[pred], &v[target])?, rec),
+            Rec::HuberLoss {
+                pred,
+                target,
+                delta,
+            } => (be.huber_loss_forward(&v[pred], &v[target], delta)?, rec),
             Rec::ReduceSum { x, axis, .. } => {
                 let y = be.reduce_sum(&v[x], axis)?;
                 let in_shape = v[x].shape().to_vec();
@@ -2072,16 +2527,51 @@ impl<B: Backend> Tape<B> {
         Ok((out.loss, (out.grad_input, out.grad_weight)))
     }
 
-    /// [`Tape::backward_seeded`] with seed 1: the gradient of the sum of
-    /// `var`'s elements.
+    /// [`Tape::backward_seeded`] with seed 1 on a scalar `var`.
     pub fn backward(&mut self, var: Var) -> Result<(), OjasError> {
         self.backward_seeded(var, 1.0)
     }
 
-    /// Seed `var` with `seed` in every element and walk backward, so each
-    /// leaf gradient is `seed` times the gradient of the sum of `var`'s
-    /// elements. A training loop that averages K micro-batches passes
-    /// `1 / K` (§3 of `docs/framework-design.md`).
+    /// Run [`Tape::backward`], move the requested leaf gradients out of the
+    /// tape, and call [`Tape::clear`] atomically. Each entry is the
+    /// [`Grad::present`] gradient of the matching `vars` entry: `None` for a
+    /// frozen leaf or a variable the walk did not reach.
+    ///
+    /// Clearing the tape drops its `Arc` handles to every recorded leaf
+    /// parameter so the caller's parameter tensors regain unique ownership
+    /// before an in-place optimizer step (e.g. [`crate::AdamW::step`]).
+    /// On an error from `backward` or from a `vars` handle, the tape is
+    /// cleared as well so no stale handles remain.
+    pub fn backward_and_take_grads(
+        &mut self,
+        loss: Var,
+        vars: &[Var],
+    ) -> Result<Vec<Option<Tensor>>, OjasError> {
+        self.backward_seeded_and_take_grads(loss, 1.0, vars)
+    }
+
+    /// [`Tape::backward_and_take_grads`] with an explicit backward seed.
+    pub fn backward_seeded_and_take_grads(
+        &mut self,
+        loss: Var,
+        seed: f32,
+        vars: &[Var],
+    ) -> Result<Vec<Option<Tensor>>, OjasError> {
+        let res = self.backward_seeded(loss, seed).and_then(|()| {
+            vars.iter()
+                .map(|&v| self.take_grad(v).map(Grad::present))
+                .collect::<Result<Vec<_>, _>>()
+        });
+        self.clear();
+        res
+    }
+
+    /// Seed scalar `var` with `seed` and walk backward, so each leaf gradient
+    /// is `seed` times the gradient of `var`. A training loop that averages K
+    /// micro-batches passes `1 / K` (§3 of `docs/framework-design.md`).
+    ///
+    /// `var` must be a scalar (`num_elements() == 1`); for non-scalar roots,
+    /// use [`Tape::backward_with_grad`].
     ///
     /// `seed` must be a positive normal `f32`. A NaN or infinite seed is
     /// [`OjasError::NonFinite`]. Zero, a negative value and a subnormal are
@@ -2089,39 +2579,98 @@ impl<B: Backend> Tape<B> {
     /// is the usual sign of an integer `1 / K`, and a subnormal seed would
     /// flush gradients toward zero rather than scale them.
     ///
-    /// Every call starts from empty gradients, so a repeated call or a call
-    /// on an earlier node does not reuse gradients left by a previous walk.
-    /// Any error, including a refused seed or a variable that is not on
-    /// this tape, leaves no gradients rather than a partial or stale set.
-    /// A checkpointed segment ([`Tape::checkpoint`]) is recomputed when the
-    /// walk reaches it and dropped once its inputs have their gradients,
-    /// also on an error.
+    /// Calling backward a second time on the same tape without first calling
+    /// [`Tape::clear_grads`] or [`Tape::clear`] is refused with
+    /// [`OjasError::Unsupported`]. If a backward walk fails mid-pass, partial
+    /// gradients are cleared and `backward_ran` is reset to `false`.
     pub fn backward_seeded(&mut self, var: Var, seed: f32) -> Result<(), OjasError> {
-        self.grads.iter_mut().for_each(|slot| *slot = None);
-        check_seed(seed)?;
-        if var.0 >= self.ops.len() {
-            return Err(OjasError::OutOfRange {
-                op: "Tape::backward",
-                detail: "variable is not on this tape".to_string(),
+        if self.backward_ran {
+            return Err(OjasError::Unsupported {
+                op: "Tape::backward_seeded",
+                detail: "backward already ran; call Tape::clear_grads or Tape::clear first"
+                    .to_string(),
             });
         }
+        check_seed(seed)?;
+        let root = self.index(var, "Tape::backward")?;
+        if self.values[root].num_elements()? != 1 {
+            return Err(OjasError::Shape {
+                op: "Tape::backward",
+                detail: format!(
+                    "backward root shape {:?} is not a scalar; use Tape::backward_with_grad",
+                    self.values[root].shape()
+                ),
+            });
+        }
+        self.grads.iter_mut().for_each(|slot| *slot = None);
+        self.taken.iter_mut().for_each(|t| *t = false);
         // No trainable leaf and no checkpointed segment (whose inputs are
         // opaque here): no gradient would be kept, so none is computed.
-        if !self.ops[..=var.0]
+        if !self.ops[..=root]
             .iter()
             .any(|r| matches!(r, Rec::Leaf | Rec::Checkpoint { .. }))
         {
+            self.backward_ran = true;
             return Ok(());
         }
-        let shape = self.values[var.0].shape().to_vec();
-        self.grads[var.0] = Some(self.fill(&shape, seed)?);
+        let shape = self.values[root].shape().to_vec();
+        let grad = self.fill(&shape, seed)?;
+        self.run_backward(root, grad, Some(seed))
+    }
+
+    /// Walk backward from `var` seeded with an explicit upstream gradient
+    /// `grad` whose shape matches `var`'s value (vector-Jacobian product).
+    ///
+    /// Calling backward a second time on the same tape without first calling
+    /// [`Tape::clear_grads`] or [`Tape::clear`] is refused with
+    /// [`OjasError::Unsupported`].
+    pub fn backward_with_grad(&mut self, var: Var, grad: Tensor) -> Result<(), OjasError> {
+        const OP: &str = "Tape::backward_with_grad";
+        if self.backward_ran {
+            return Err(OjasError::Unsupported {
+                op: OP,
+                detail: "backward already ran; call Tape::clear_grads or Tape::clear first"
+                    .to_string(),
+            });
+        }
+        let root = self.index(var, OP)?;
+        if grad.shape() != self.values[root].shape() {
+            return Err(OjasError::Shape {
+                op: OP,
+                detail: format!(
+                    "seed gradient shape {:?} does not match root shape {:?}",
+                    grad.shape(),
+                    self.values[root].shape()
+                ),
+            });
+        }
+        self.grads.iter_mut().for_each(|slot| *slot = None);
+        self.taken.iter_mut().for_each(|t| *t = false);
+        if !self.ops[..=root]
+            .iter()
+            .any(|r| matches!(r, Rec::Leaf | Rec::Checkpoint { .. }))
+        {
+            self.backward_ran = true;
+            return Ok(());
+        }
+        let grad = self.place(grad)?;
+        self.run_backward(root, grad, None)
+    }
+
+    fn run_backward(
+        &mut self,
+        root: usize,
+        grad: Tensor,
+        seed: Option<f32>,
+    ) -> Result<(), OjasError> {
+        self.grads[root] = Some(grad);
         let len = self.values.len();
         // Nothing recorded after the root feeds it, so its gradient is
         // still the seed, known here on the host: a loss at the root scales
         // by it without reading its gradient back, and a seed of exactly 1
         // hands the loss's unscaled gradient straight through.
         let walked = self
-            .walk(0, var.0, Some((var.0, seed)))
+            .walk(0, root, seed.map(|s| (root, s)))
             .and_then(|()| self.unshare_leaf_grads());
         // A replay that failed part way leaves its nodes past `len`, and
         // gradients pending in segments the walk did not reach.
@@ -2130,7 +2679,9 @@ impl<B: Backend> Tape<B> {
             s.pending.iter_mut().for_each(|g| *g = None);
         }
         if walked.is_err() {
-            self.grads.iter_mut().for_each(|slot| *slot = None);
+            self.clear_grads();
+        } else {
+            self.backward_ran = true;
         }
         walked
     }
@@ -2208,10 +2759,17 @@ impl<B: Backend> Tape<B> {
         }
         let base = self.values.len();
         let start = self.segments[seg].start;
-        for i in 0..self.segments[seg].ops.len() {
+        let mode = self.segments[seg].autocast;
+        // The segment replays under the autocast mode it was recorded in.
+        let guard = self.backend.autocast_region(mode)?;
+        self.floor = base;
+        let recorded = (0..self.segments[seg].ops.len()).try_for_each(|i| {
             let rec = self.segments[seg].ops[i].clone().moved(start, base);
-            self.record(rec)?;
-        }
+            self.record(rec).map(drop)
+        });
+        self.floor = 0;
+        drop(guard);
+        recorded?;
         for (k, grad) in pending.into_iter().enumerate() {
             let out = base + self.segments[seg].outputs[k];
             self.grads[out] = grad;
@@ -2226,7 +2784,9 @@ impl<B: Backend> Tape<B> {
     fn truncate(&mut self, len: usize) {
         self.values.truncate(len);
         self.grads.truncate(len);
+        self.taken.truncate(len);
         self.ops.truncate(len);
+        self.consumed.truncate(len);
     }
 
     /// The record at `index`, for one backward step. A fused cross-entropy's
@@ -2256,40 +2816,25 @@ impl<B: Backend> Tape<B> {
                     .embedding_backward(&self.values[table], &ids, grad)?;
                 self.acc(table, gx)
             }
-            Rec::Linear { x, w } if self.is_frozen(w) => {
-                let xv = self.values[x].clone();
-                let wv = self.values[w].clone();
-                let gx = self.backend.linear_backward_input(&xv, &wv, grad)?;
-                self.acc(x, gx)
+            Rec::Linear { x, w } => self.linear_grads(x, w, grad),
+            // `Rec::Add`'s backward into `base`, then `Rec::Linear`'s with the
+            // same gradient: the unfused pair's calls in the walk's order.
+            Rec::LinearAcc { base, x, w } => {
+                self.acc(base, grad.clone())?;
+                self.linear_grads(x, w, grad)
             }
             Rec::LinearQ { x, q } => {
                 let xv = self.values[x].clone();
-                let wv = self.backend.dequant_affine_bf16(
+                let gx = self.backend.linear_q_backward_input(
+                    &xv,
                     q.packed(),
                     q.scales(),
                     q.biases(),
                     q.spec(),
+                    grad,
                 )?;
-                let gx = self.backend.linear_backward_input(&xv, &wv, grad)?;
+                self.dequants += 1;
                 self.acc(x, gx)
-            }
-            // A frozen input with a trainable weight: no input gradient is
-            // formed, as for a frozen weight above. The weight gradient is
-            // `linear_backward_weight`'s, the full path's `grad_weight` bit
-            // for bit. (Both frozen is the arm above, which keeps the dX-only
-            // call; a frozen `x` then drops its gradient in `acc`.)
-            Rec::Linear { x, w } if self.is_frozen(x) => {
-                let xv = self.values[x].clone();
-                let wv = self.values[w].clone();
-                let gw = self.backend.linear_backward_weight(&xv, &wv, grad)?;
-                self.acc(w, gw)
-            }
-            Rec::Linear { x, w } => {
-                let xv = self.values[x].clone();
-                let wv = self.values[w].clone();
-                let (gx, gw) = self.backend.linear_backward(&xv, &wv, grad)?;
-                self.acc(x, gx)?;
-                self.acc(w, gw)
             }
             Rec::Rms { x, w, eps } => {
                 let xv = self.values[x].clone();
@@ -2610,6 +3155,98 @@ impl<B: Backend> Tape<B> {
                 let gx = self.backend.tanh_backward(&yv, grad)?;
                 self.acc(x, gx)
             }
+            Rec::Sub { a, b } => {
+                let (av, bv) = (self.values[a].clone(), self.values[b].clone());
+                let (ga, gb) = self.backend.sub_backward(&av, &bv, grad)?;
+                self.acc(a, ga)?;
+                self.acc(b, gb)
+            }
+            Rec::Div { a, b } => {
+                let (av, bv) = (self.values[a].clone(), self.values[b].clone());
+                let (ga, gb) = self.backend.div_backward(&av, &bv, grad)?;
+                self.acc(a, ga)?;
+                self.acc(b, gb)
+            }
+            Rec::Pow { x, exponent } => {
+                let xv = self.values[x].clone();
+                let gx = self.backend.pow_backward(&xv, grad, exponent)?;
+                self.acc(x, gx)
+            }
+            Rec::Sqrt { x, out } => {
+                let yv = self.values[out].clone();
+                let gx = self.backend.sqrt_backward(&yv, grad)?;
+                self.acc(x, gx)
+            }
+            Rec::Exp { x, out } => {
+                let yv = self.values[out].clone();
+                let gx = self.backend.exp_backward(&yv, grad)?;
+                self.acc(x, gx)
+            }
+            Rec::Log { x } => {
+                let xv = self.values[x].clone();
+                let gx = self.backend.log_backward(&xv, grad)?;
+                self.acc(x, gx)
+            }
+            Rec::Dropout {
+                x,
+                p,
+                seed,
+                stream,
+                mask,
+            } => {
+                let mask = match mask {
+                    Some(m) => m,
+                    None => {
+                        self.backend
+                            .dropout_forward(&self.values[x], p, seed, stream)?
+                            .1
+                    }
+                };
+                let gx = self.backend.dropout_backward(&mask, grad)?;
+                self.acc(x, gx)
+            }
+            Rec::MseLoss { pred, target } => {
+                require_scalar(grad)?;
+                let raw = self
+                    .backend
+                    .mse_loss_backward(&self.values[pred], &self.values[target])?;
+                let scaled = self.scale_loss_grad(raw, grad, seed)?;
+                if !self.is_frozen(target) {
+                    let g_target = self.backend.scale_forward(&scaled, -1.0)?;
+                    self.acc(target, g_target)?;
+                }
+                self.acc(pred, scaled)
+            }
+            Rec::L1Loss { pred, target } => {
+                require_scalar(grad)?;
+                let raw = self
+                    .backend
+                    .l1_loss_backward(&self.values[pred], &self.values[target])?;
+                let scaled = self.scale_loss_grad(raw, grad, seed)?;
+                if !self.is_frozen(target) {
+                    let g_target = self.backend.scale_forward(&scaled, -1.0)?;
+                    self.acc(target, g_target)?;
+                }
+                self.acc(pred, scaled)
+            }
+            Rec::HuberLoss {
+                pred,
+                target,
+                delta,
+            } => {
+                require_scalar(grad)?;
+                let raw = self.backend.huber_loss_backward(
+                    &self.values[pred],
+                    &self.values[target],
+                    delta,
+                )?;
+                let scaled = self.scale_loss_grad(raw, grad, seed)?;
+                if !self.is_frozen(target) {
+                    let g_target = self.backend.scale_forward(&scaled, -1.0)?;
+                    self.acc(target, g_target)?;
+                }
+                self.acc(pred, scaled)
+            }
             Rec::ReduceSum {
                 x,
                 axis,
@@ -2730,17 +3367,28 @@ impl<B: Backend> Tape<B> {
             }
             Rec::Add { x, y } => {
                 // Both gradients of `x + y` are `grad` itself, so both inputs
-                // share its allocation: no copy and no charge (before
-                // 2026-10-07 `residual_add_backward` wrote two copies). That
-                // op's checks would add nothing here: the forward's
-                // `residual_add_forward` refused a non-finite `x` or `y`, the
-                // tape's handles keep them unchanged, and `grad` came from
-                // an op that refused a non-finite output. A shared gradient
-                // is never written: `acc` adds into an unshared side or into
-                // a new tensor, and `unshare_leaf_grads` gives each leaf its
-                // own before `backward_seeded` returns.
-                self.acc(x, grad.clone())?;
-                self.acc(y, grad.clone())
+                // share its allocation whenever the compute tag matches
+                // `Autocast::residual_add_backward`: no copy and no charge
+                // (before 2026-10-07 `residual_add_backward` wrote two copies).
+                // When `grad` is bf16-tagged outside a bf16 region or with an
+                // untagged addend, delegate to `residual_add_backward` so the
+                // resulting gradients carry `COMPUTE_F32` consistently.
+                let keep_shared = !grad.bf16_exact()
+                    || (self.backend.autocast_mode()? == AutocastMode::Bf16
+                        && self.values[x].bf16_exact()
+                        && self.values[y].bf16_exact());
+                if keep_shared {
+                    self.acc(x, grad.clone())?;
+                    self.acc(y, grad.clone())
+                } else {
+                    let (gx, gy) = self.backend.residual_add_backward(
+                        &self.values[x],
+                        &self.values[y],
+                        grad,
+                    )?;
+                    self.acc(x, gx)?;
+                    self.acc(y, gy)
+                }
             }
             Rec::Reshape { src, src_shape, .. } => {
                 let gx = grad.reshape(&src_shape)?;
@@ -2820,6 +3468,7 @@ impl<B: Backend> Tape<B> {
             Some(seed) => seed,
             None if self.backend.id() == BackendId::Cpu => scalar_seed(grad)?,
             None => {
+                let _guard = self.backend.autocast_region(AutocastMode::Off)?;
                 let full = ojas_core::broadcast_scalar(&self.backend, grad, raw.shape())?;
                 return self.backend.mul_forward(&raw, &full);
             }
@@ -2834,8 +3483,37 @@ impl<B: Backend> Tape<B> {
         let id = self.values.len();
         self.values.push(value);
         self.grads.push(None);
+        self.taken.push(false);
         self.ops.push(op);
-        Var(id)
+        self.consumed.push(false);
+        Var {
+            index: id,
+            tape_id: self.tape_id,
+            generation: self.generation,
+        }
+    }
+
+    /// The backward of `x @ w^T` into `x` and `w`, for [`Rec::Linear`] and
+    /// [`Rec::LinearAcc`].
+    fn linear_grads(&mut self, x: usize, w: usize, grad: &Tensor) -> Result<(), OjasError> {
+        let xv = self.values[x].clone();
+        let wv = self.values[w].clone();
+        if self.is_frozen(w) {
+            let gx = self.backend.linear_backward_input(&xv, &wv, grad)?;
+            return self.acc(x, gx);
+        }
+        // A frozen input with a trainable weight: no input gradient is
+        // formed, as for a frozen weight above. The weight gradient is
+        // `linear_backward_weight`'s, the full path's `grad_weight` bit
+        // for bit. (Both frozen is the branch above, which keeps the dX-only
+        // call; a frozen `x` then drops its gradient in `acc`.)
+        if self.is_frozen(x) {
+            let gw = self.backend.linear_backward_weight(&xv, &wv, grad)?;
+            return self.acc(w, gw);
+        }
+        let (gx, gw) = self.backend.linear_backward(&xv, &wv, grad)?;
+        self.acc(x, gx)?;
+        self.acc(w, gw)
     }
 
     /// An input, weight and bias gradient into their nodes.
@@ -2913,6 +3591,20 @@ impl<B: Backend> Tape<B> {
             self.grads[id] = Some(grad);
         }
         Ok(())
+    }
+}
+
+/// [`ojas_core::BackendFloat::linear_accumulate`] into `acc`: the sum, or the error with what
+/// is left of `acc` (its contents unspecified once the backend has taken it).
+fn linear_acc_forward<B: Backend>(
+    be: &B,
+    mut acc: Tensor,
+    x: &Tensor,
+    w: &Tensor,
+) -> Result<Tensor, (Tensor, OjasError)> {
+    match be.linear_accumulate(&mut acc, x, w) {
+        Ok(()) => Ok(acc),
+        Err(err) => Err((acc, err)),
     }
 }
 

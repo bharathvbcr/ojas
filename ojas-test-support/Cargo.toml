@@ -8,3 +8,8 @@ publish.workspace = true
 description = "Dev-only helpers shared by ojas test binaries: counting allocators, seeded value generators, the NaN-refusing comparator, the refusal helpers and the counted device-skip mechanism. A leaf: depends on no ojas crate."
 
 [dependencies]
+
+[dev-dependencies]
+ojas-core = { path = "../ojas-core" }
+ojas-cpu = { path = "../ojas-cpu" }
+ojas-wgpu = { path = "../ojas-wgpu" }

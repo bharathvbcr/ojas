@@ -335,9 +335,11 @@ pub fn scale_constant<G: Graph>(
     g.frozen(&Tensor::from_f32(&vec![scale; n], shape, budget)?)
 }
 
-/// `h B_eff^T` for the already scaled `b_eff` and `h = x A^T`.
-pub fn lora_up<G: Graph>(g: &mut G, h: &G::V, b_eff: &G::V) -> Result<G::V, OjasError> {
-    g.linear(h, b_eff)
+/// `base + h B_eff^T` for the already scaled `b_eff` and `h = x A^T`, consuming `base`: the
+/// up-projection accumulated into the base output ([`Graph::linear_acc`]), the value and
+/// gradients of `h B_eff^T` added to `base` with no product value between them.
+pub fn lora_up<G: Graph>(g: &mut G, base: G::V, h: &G::V, b_eff: &G::V) -> Result<G::V, OjasError> {
+    g.linear_acc(base, h, b_eff)
 }
 
 /// The whole LoRA linear `x W^T + (x A^T) B_eff^T` for a plain site.
@@ -351,8 +353,7 @@ pub fn lora_linear<G: Graph>(
 ) -> Result<G::V, OjasError> {
     let base = g.linear(x, w)?;
     let h = lora_down(g, x, a, mask)?;
-    let delta = lora_up(g, &h, b_eff)?;
-    g.add(&base, &delta)
+    lora_up(g, base, &h, b_eff)
 }
 
 /// `[out, in]` of `weight`, after checking `a` (`[r, in]`) and `b`

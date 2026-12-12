@@ -110,17 +110,26 @@ impl<V> BlockParams<V> {
     }
 }
 
-/// Every parameter of the model. `tok_emb` is also the tied head.
+/// Every parameter of the model. When [`ModelSpec::tie_embeddings`] is true,
+/// `lm_head` is `None` and `tok_emb` is also the tied head; when false,
+/// `lm_head` holds the separate `[vocab, n_embd]` output projection.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ModelParams<V> {
     pub tok_emb: V,
     pub blocks: Vec<BlockParams<V>>,
     pub norm_f: V,
+    pub lm_head: Option<V>,
 }
 
 impl<V> ModelParams<V> {
+    /// The output head weight: `lm_head` when untied, otherwise `tok_emb`.
+    pub fn head(&self) -> &V {
+        self.lm_head.as_ref().unwrap_or(&self.tok_emb)
+    }
+
     /// Build from values in [`param_table`] order. The count must be
-    /// exactly `2 + BLOCK_PARAMS * n_layer`.
+    /// `param_count(spec)` (`2 + BLOCK_PARAMS * n_layer` when tied, plus 1
+    /// for `lm_head.weight` when untied).
     pub fn from_flat(spec: &ModelSpec, flat: Vec<V>) -> Result<Self, OjasError> {
         let want = param_count(spec)?;
         if flat.len() != want {
@@ -140,30 +149,41 @@ impl<V> ModelParams<V> {
             blocks.push(BlockParams::from_iter(&mut items).ok_or_else(missing)?);
         }
         let norm_f = items.next().ok_or_else(missing)?;
+        let lm_head = if spec.tie_embeddings {
+            None
+        } else {
+            Some(items.next().ok_or_else(missing)?)
+        };
         Ok(Self {
             tok_emb,
             blocks,
             norm_f,
+            lm_head,
         })
     }
 
     /// Values in [`param_table`] order.
     pub fn into_flat(self) -> Vec<V> {
-        let mut out = Vec::with_capacity(2 + BLOCK_PARAMS * self.blocks.len());
+        let extra = usize::from(self.lm_head.is_some());
+        let mut out = Vec::with_capacity(2 + extra + BLOCK_PARAMS * self.blocks.len());
         out.push(self.tok_emb);
         for block in self.blocks {
             block.push_into(&mut out);
         }
         out.push(self.norm_f);
+        if let Some(lm_head) = self.lm_head {
+            out.push(lm_head);
+        }
         out
     }
 }
 
-/// `2 + 14 * n_layer`.
+/// `2 + 14 * n_layer` when `tie_embeddings` is true, or `3 + 14 * n_layer` when untied.
 pub fn param_count(spec: &ModelSpec) -> Result<usize, OjasError> {
+    let base = if spec.tie_embeddings { 2 } else { 3 };
     spec.n_layer
         .checked_mul(BLOCK_PARAMS)
-        .and_then(|n| n.checked_add(2))
+        .and_then(|n| n.checked_add(base))
         .ok_or_else(|| OjasError::OutOfRange {
             op: "param_count",
             detail: "parameter count overflows".to_string(),
@@ -296,6 +316,9 @@ pub fn param_table(spec: &ModelSpec) -> Result<Vec<ParamInfo>, OjasError> {
         );
     }
     push("norm_f.weight".into(), vec![d], Init::Ones, false, true);
+    if !spec.tie_embeddings {
+        push("lm_head.weight".into(), vec![v, d], normal, true, true);
+    }
     Ok(rows)
 }
 

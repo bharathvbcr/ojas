@@ -15,7 +15,6 @@ use std::sync::{Mutex, MutexGuard};
 use common::{bits, token_bin, TempDir};
 use ojas_core::{Backend, Budget, Numerics};
 use ojas_cpu::{CosineSchedule, CpuBackend, LrSchedule};
-use ojas_data::TokenBin;
 use ojas_model::{init_params, ModelSpec, MomentsRef, TrainConfig, Trainer};
 use ojas_test_support::skip::{open_or_skip, Gpu};
 
@@ -97,7 +96,7 @@ fn g9<B: Backend>(name: &str, open: impl Fn() -> B) {
     let spec = ModelSpec::tiny();
     let params = init_params(&spec, 5, &Budget::new(1 << 30)).unwrap();
     let (tmp, bin) = token_bin(20_000, 256);
-    let reopen = || TokenBin::open_headerless(&tmp.path).unwrap();
+    let reopen = || tmp.reopen();
     let mut straight = Trainer::new(open(), spec, &params, bin, config()).unwrap();
     let want: Vec<f32> = (0..40).map(|_| straight.step().unwrap().loss).collect();
 
