@@ -7,7 +7,8 @@ use std::f64::consts::PI;
 use std::path::Path;
 
 use ojas_autograd::{Tape, Var};
-use ojas_core::{Backend, OjasError, Tensor};
+use ojas_core::{Backend, Budget, OjasError, Tensor};
+use ojas_io::SafeTensors;
 
 use crate::optim::{extract_grads_and_clear, Optimizer};
 use crate::param::ParamStore;
@@ -242,5 +243,79 @@ impl<B: Backend, O: Optimizer<B>> Trainer<B, O> {
         meta.insert("format".to_string(), "ojas-nn".to_string());
         meta.insert("step".to_string(), self.optimizer.step_count().to_string());
         store.save_safetensors(self.tape.backend(), path, &meta)
+    }
+
+    /// Save model weights (`model.safetensors`) and optimizer state
+    /// (`optim.safetensors`) into `dir`, creating `dir` if needed.
+    ///
+    /// Both files carry matching `step` metadata. Callers should write to
+    /// versioned step directories rather than overwriting a live checkpoint.
+    pub fn save_checkpoint_dir(&self, store: &ParamStore, dir: &Path) -> Result<(), OjasError> {
+        std::fs::create_dir_all(dir).map_err(|e| OjasError::Backend {
+            id: self.tape.backend().id(),
+            detail: format!("Trainer::save_checkpoint_dir {}: {e}", dir.display()),
+        })?;
+        self.save_checkpoint(store, &dir.join("model.safetensors"))?;
+        self.optimizer
+            .save_state(self.tape.backend(), &dir.join("optim.safetensors"))
+    }
+
+    /// Restore model weights (`model.safetensors`) and optimizer state
+    /// (`optim.safetensors`) from `dir`, verifying matching `step` metadata
+    /// across both files before mutating any in-memory state.
+    ///
+    /// Returns the restored step count.
+    pub fn load_checkpoint_dir(
+        &mut self,
+        store: &ParamStore,
+        dir: &Path,
+        budget: &Budget,
+    ) -> Result<u64, OjasError> {
+        const OP: &str = "Trainer::load_checkpoint_dir";
+        let backend_id = self.tape.backend().id();
+        let model_path = dir.join("model.safetensors");
+        let optim_path = dir.join("optim.safetensors");
+
+        let model_st = SafeTensors::open(&model_path).map_err(|e| OjasError::Backend {
+            id: backend_id,
+            detail: format!("{OP} {}: {e}", model_path.display()),
+        })?;
+        let optim_st = SafeTensors::open(&optim_path).map_err(|e| OjasError::Backend {
+            id: backend_id,
+            detail: format!("{OP} {}: {e}", optim_path.display()),
+        })?;
+
+        let model_step = model_st
+            .metadata()
+            .get("step")
+            .and_then(|s| s.parse::<u64>().ok())
+            .ok_or_else(|| OjasError::OutOfRange {
+                op: OP,
+                detail: "missing or invalid 'step' metadata in model.safetensors".to_string(),
+            })?;
+        let optim_step = optim_st
+            .metadata()
+            .get("step")
+            .and_then(|s| s.parse::<u64>().ok())
+            .ok_or_else(|| OjasError::OutOfRange {
+                op: OP,
+                detail: "missing or invalid 'step' metadata in optim.safetensors".to_string(),
+            })?;
+        if model_step != optim_step {
+            return Err(OjasError::OutOfRange {
+                op: OP,
+                detail: format!(
+                    "step mismatch: model.safetensors has step {model_step}, optim.safetensors has step {optim_step}"
+                ),
+            });
+        }
+
+        // Stage parameters first without mutating `store`, then load optimizer
+        // state (which mutates only after full validation), then commit params.
+        let staged = store.stage_safetensors(self.tape.backend(), &model_path, budget)?;
+        self.optimizer
+            .load_state(self.tape.backend(), &optim_path, budget)?;
+        store.apply_staged(staged);
+        Ok(model_step)
     }
 }

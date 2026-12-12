@@ -26,7 +26,7 @@ pub const GRAD_ABS_LIMIT: f32 = 1.844_674_3e19;
 /// call [`Tape::clear`] so all tape clones of parameters are released.
 ///
 /// If a parameter was bound multiple times during the forward pass (e.g. tied
-/// weights), its gradients are summed via [`Backend::accumulate_grad`].
+/// weights), its gradients are summed via [`ojas_core::BackendFloat::accumulate_grad`].
 pub fn extract_grads_and_clear<B: Backend>(
     tape: &mut Tape<B>,
     params: &[Parameter],
@@ -96,6 +96,65 @@ pub trait Optimizer<B: Backend> {
 
     /// Completed optimizer step count.
     fn step_count(&self) -> u64;
+
+    /// Save optimizer state tensors and step metadata to a safetensors file.
+    fn save_state(&self, backend: &B, path: &Path) -> Result<(), OjasError>;
+
+    /// Load optimizer state tensors and step count from a safetensors file,
+    /// validating shapes and finiteness before mutating state.
+    fn load_state(&mut self, backend: &B, path: &Path, budget: &Budget) -> Result<(), OjasError>;
+}
+
+fn check_optimizer_metadata(
+    st: &SafeTensors<'_>,
+    expected_kind: &str,
+    op: &'static str,
+) -> Result<u64, OjasError> {
+    if let Some(kind) = st.metadata().get("optimizer") {
+        if kind != expected_kind {
+            return Err(OjasError::OutOfRange {
+                op,
+                detail: format!("expected optimizer '{expected_kind}', got '{kind}'"),
+            });
+        }
+    }
+    st.metadata()
+        .get("step")
+        .and_then(|s| s.parse::<u64>().ok())
+        .ok_or_else(|| OjasError::OutOfRange {
+            op,
+            detail: "missing or invalid 'step' metadata".to_string(),
+        })
+}
+
+fn load_state_tensor<B: Backend>(
+    st: &SafeTensors<'_>,
+    backend: &B,
+    key: &str,
+    expected_shape: &[usize],
+    budget: &Budget,
+    op: &'static str,
+) -> Result<Tensor, OjasError> {
+    let expected_u64: Vec<u64> = expected_shape.iter().map(|&d| d as u64).collect();
+    let info = st.tensor_info(key).map_err(|e| OjasError::Shape {
+        op,
+        detail: format!("missing state tensor '{key}': {e}"),
+    })?;
+    if info.shape != expected_u64 {
+        return Err(OjasError::Shape {
+            op,
+            detail: format!("'{key}': expected {expected_shape:?}, got {:?}", info.shape),
+        });
+    }
+    let (_shape, vals) = st.read_f32(key).map_err(|e| OjasError::Backend {
+        id: backend.id(),
+        detail: format!("{op} '{key}': {e}"),
+    })?;
+    if !vals.iter().all(|v| v.is_finite()) {
+        return Err(OjasError::NonFinite { op });
+    }
+    let host = Tensor::from_f32(&vals, expected_shape, budget)?;
+    backend.upload(&host)
 }
 
 /// Stateful device-resident AdamW optimizer wrapping [`ojas_core::BackendModule::adamw_step`].
@@ -139,37 +198,7 @@ impl<B: Backend> AdamW<B> {
 
     /// Save optimizer moments and step metadata to a safetensors file.
     pub fn save_state(&self, backend: &B, path: &Path) -> Result<(), OjasError> {
-        let mut owned: Vec<(String, Vec<u64>, Vec<u8>)> = Vec::with_capacity(self.params.len() * 2);
-        for ((p, m1), m2) in self.params.iter().zip(&self.moment1).zip(&self.moment2) {
-            let name = p.name();
-            for (suffix, t) in [("adam_m", m1), ("adam_v", m2)] {
-                let host = backend.download(t)?;
-                let shape: Vec<u64> = host.shape().iter().map(|&d| d as u64).collect();
-                let key = format!("{name}.{suffix}");
-                let bytes = encode_f32_as(StDtype::F32, &host.to_f32_vec()?).map_err(|e| {
-                    OjasError::Backend {
-                        id: backend.id(),
-                        detail: format!("AdamW::save_state encode '{key}': {e}"),
-                    }
-                })?;
-                owned.push((key, shape, bytes));
-            }
-        }
-        let entries: Vec<TensorOut<'_>> = owned
-            .iter()
-            .map(|(name, shape, bytes)| TensorOut {
-                name: name.as_str(),
-                dtype: StDtype::F32,
-                shape: shape.as_slice(),
-                data: bytes.as_slice(),
-            })
-            .collect();
-        let step_str = self.step.to_string();
-        let meta = [("optimizer", "adamw"), ("step", step_str.as_str())];
-        write_safetensors(path, &entries, &meta).map_err(|e| OjasError::Backend {
-            id: backend.id(),
-            detail: format!("AdamW::save_state {}: {e}", path.display()),
-        })
+        <Self as Optimizer<B>>::save_state(self, backend, path)
     }
 
     /// Load optimizer moments and step count from a safetensors file,
@@ -180,53 +209,7 @@ impl<B: Backend> AdamW<B> {
         path: &Path,
         budget: &Budget,
     ) -> Result<(), OjasError> {
-        let st = SafeTensors::open(path).map_err(|e| OjasError::Backend {
-            id: backend.id(),
-            detail: format!("AdamW::load_state {}: {e}", path.display()),
-        })?;
-        let step = st
-            .metadata()
-            .get("step")
-            .and_then(|s| s.parse::<u64>().ok())
-            .ok_or_else(|| OjasError::OutOfRange {
-                op: "AdamW::load_state",
-                detail: "missing or invalid 'step' metadata".to_string(),
-            })?;
-        let mut new_m1 = Vec::with_capacity(self.params.len());
-        let mut new_m2 = Vec::with_capacity(self.params.len());
-        for p in &self.params {
-            let name = p.name();
-            let shape = p.shape();
-            let expected_u64: Vec<u64> = shape.iter().map(|&d| d as u64).collect();
-            for (suffix, dst) in [("adam_m", &mut new_m1), ("adam_v", &mut new_m2)] {
-                let key = format!("{name}.{suffix}");
-                let info = st.tensor_info(&key).map_err(|e| OjasError::Shape {
-                    op: "AdamW::load_state",
-                    detail: format!("missing moment tensor '{key}': {e}"),
-                })?;
-                if info.shape != expected_u64 {
-                    return Err(OjasError::Shape {
-                        op: "AdamW::load_state",
-                        detail: format!("'{key}': expected {shape:?}, got {:?}", info.shape),
-                    });
-                }
-                let (_shape, vals) = st.read_f32(&key).map_err(|e| OjasError::Backend {
-                    id: backend.id(),
-                    detail: format!("AdamW::load_state '{key}': {e}"),
-                })?;
-                if !vals.iter().all(|v| v.is_finite()) {
-                    return Err(OjasError::NonFinite {
-                        op: "AdamW::load_state",
-                    });
-                }
-                let host = Tensor::from_f32(&vals, &shape, budget)?;
-                dst.push(backend.upload(&host)?);
-            }
-        }
-        self.moment1 = new_m1;
-        self.moment2 = new_m2;
-        self.step = step;
-        Ok(())
+        <Self as Optimizer<B>>::load_state(self, backend, path, budget)
     }
 }
 
@@ -304,6 +287,63 @@ impl<B: Backend> Optimizer<B> for AdamW<B> {
 
     fn step_count(&self) -> u64 {
         self.step
+    }
+
+    fn save_state(&self, backend: &B, path: &Path) -> Result<(), OjasError> {
+        let mut owned: Vec<(String, Vec<u64>, Vec<u8>)> = Vec::with_capacity(self.params.len() * 2);
+        for ((p, m1), m2) in self.params.iter().zip(&self.moment1).zip(&self.moment2) {
+            let name = p.name();
+            for (suffix, t) in [("adam_m", m1), ("adam_v", m2)] {
+                let host = backend.download(t)?;
+                let shape: Vec<u64> = host.shape().iter().map(|&d| d as u64).collect();
+                let key = format!("{name}.{suffix}");
+                let bytes = encode_f32_as(StDtype::F32, &host.to_f32_vec()?).map_err(|e| {
+                    OjasError::Backend {
+                        id: backend.id(),
+                        detail: format!("AdamW::save_state encode '{key}': {e}"),
+                    }
+                })?;
+                owned.push((key, shape, bytes));
+            }
+        }
+        let entries: Vec<TensorOut<'_>> = owned
+            .iter()
+            .map(|(name, shape, bytes)| TensorOut {
+                name: name.as_str(),
+                dtype: StDtype::F32,
+                shape: shape.as_slice(),
+                data: bytes.as_slice(),
+            })
+            .collect();
+        let step_str = self.step.to_string();
+        let meta = [("optimizer", "adamw"), ("step", step_str.as_str())];
+        write_safetensors(path, &entries, &meta).map_err(|e| OjasError::Backend {
+            id: backend.id(),
+            detail: format!("AdamW::save_state {}: {e}", path.display()),
+        })
+    }
+
+    fn load_state(&mut self, backend: &B, path: &Path, budget: &Budget) -> Result<(), OjasError> {
+        const OP: &str = "AdamW::load_state";
+        let st = SafeTensors::open(path).map_err(|e| OjasError::Backend {
+            id: backend.id(),
+            detail: format!("{OP} {}: {e}", path.display()),
+        })?;
+        let step = check_optimizer_metadata(&st, "adamw", OP)?;
+        let mut new_m1 = Vec::with_capacity(self.params.len());
+        let mut new_m2 = Vec::with_capacity(self.params.len());
+        for p in &self.params {
+            let name = p.name();
+            let shape = p.shape();
+            for (suffix, dst) in [("adam_m", &mut new_m1), ("adam_v", &mut new_m2)] {
+                let key = format!("{name}.{suffix}");
+                dst.push(load_state_tensor(&st, backend, &key, &shape, budget, OP)?);
+            }
+        }
+        self.moment1 = new_m1;
+        self.moment2 = new_m2;
+        self.step = step;
+        Ok(())
     }
 }
 
@@ -462,6 +502,63 @@ impl<B: Backend> Optimizer<B> for Sgd<B> {
     fn step_count(&self) -> u64 {
         self.step
     }
+
+    fn save_state(&self, backend: &B, path: &Path) -> Result<(), OjasError> {
+        let mut owned: Vec<(String, Vec<u64>, Vec<u8>)> = Vec::new();
+        for (p, v_opt) in self.params.iter().zip(&self.velocities) {
+            let Some(v) = v_opt else { continue };
+            let name = p.name();
+            let host = backend.download(v)?;
+            let shape: Vec<u64> = host.shape().iter().map(|&d| d as u64).collect();
+            let key = format!("{name}.sgd_v");
+            let bytes = encode_f32_as(StDtype::F32, &host.to_f32_vec()?).map_err(|e| {
+                OjasError::Backend {
+                    id: backend.id(),
+                    detail: format!("Sgd::save_state encode '{key}': {e}"),
+                }
+            })?;
+            owned.push((key, shape, bytes));
+        }
+        let entries: Vec<TensorOut<'_>> = owned
+            .iter()
+            .map(|(name, shape, bytes)| TensorOut {
+                name: name.as_str(),
+                dtype: StDtype::F32,
+                shape: shape.as_slice(),
+                data: bytes.as_slice(),
+            })
+            .collect();
+        let step_str = self.step.to_string();
+        let meta = [("optimizer", "sgd"), ("step", step_str.as_str())];
+        write_safetensors(path, &entries, &meta).map_err(|e| OjasError::Backend {
+            id: backend.id(),
+            detail: format!("Sgd::save_state {}: {e}", path.display()),
+        })
+    }
+
+    fn load_state(&mut self, backend: &B, path: &Path, budget: &Budget) -> Result<(), OjasError> {
+        const OP: &str = "Sgd::load_state";
+        let st = SafeTensors::open(path).map_err(|e| OjasError::Backend {
+            id: backend.id(),
+            detail: format!("{OP} {}: {e}", path.display()),
+        })?;
+        let step = check_optimizer_metadata(&st, "sgd", OP)?;
+        let mut new_velocities = Vec::with_capacity(self.params.len());
+        for (p, v_opt) in self.params.iter().zip(&self.velocities) {
+            if v_opt.is_some() {
+                let key = format!("{}.sgd_v", p.name());
+                let shape = p.shape();
+                new_velocities.push(Some(load_state_tensor(
+                    &st, backend, &key, &shape, budget, OP,
+                )?));
+            } else {
+                new_velocities.push(None);
+            }
+        }
+        self.velocities = new_velocities;
+        self.step = step;
+        Ok(())
+    }
 }
 
 /// Stateful device-resident Muon optimizer wrapping
@@ -565,5 +662,55 @@ impl<B: Backend> Optimizer<B> for Muon<B> {
 
     fn step_count(&self) -> u64 {
         self.step
+    }
+
+    fn save_state(&self, backend: &B, path: &Path) -> Result<(), OjasError> {
+        let mut owned: Vec<(String, Vec<u64>, Vec<u8>)> = Vec::with_capacity(self.params.len());
+        for (p, m) in self.params.iter().zip(&self.momentum) {
+            let name = p.name();
+            let host = backend.download(m)?;
+            let shape: Vec<u64> = host.shape().iter().map(|&d| d as u64).collect();
+            let key = format!("{name}.muon_m");
+            let bytes = encode_f32_as(StDtype::F32, &host.to_f32_vec()?).map_err(|e| {
+                OjasError::Backend {
+                    id: backend.id(),
+                    detail: format!("Muon::save_state encode '{key}': {e}"),
+                }
+            })?;
+            owned.push((key, shape, bytes));
+        }
+        let entries: Vec<TensorOut<'_>> = owned
+            .iter()
+            .map(|(name, shape, bytes)| TensorOut {
+                name: name.as_str(),
+                dtype: StDtype::F32,
+                shape: shape.as_slice(),
+                data: bytes.as_slice(),
+            })
+            .collect();
+        let step_str = self.step.to_string();
+        let meta = [("optimizer", "muon"), ("step", step_str.as_str())];
+        write_safetensors(path, &entries, &meta).map_err(|e| OjasError::Backend {
+            id: backend.id(),
+            detail: format!("Muon::save_state {}: {e}", path.display()),
+        })
+    }
+
+    fn load_state(&mut self, backend: &B, path: &Path, budget: &Budget) -> Result<(), OjasError> {
+        const OP: &str = "Muon::load_state";
+        let st = SafeTensors::open(path).map_err(|e| OjasError::Backend {
+            id: backend.id(),
+            detail: format!("{OP} {}: {e}", path.display()),
+        })?;
+        let step = check_optimizer_metadata(&st, "muon", OP)?;
+        let mut new_momentum = Vec::with_capacity(self.params.len());
+        for p in &self.params {
+            let key = format!("{}.muon_m", p.name());
+            let shape = p.shape();
+            new_momentum.push(load_state_tensor(&st, backend, &key, &shape, budget, OP)?);
+        }
+        self.momentum = new_momentum;
+        self.step = step;
+        Ok(())
     }
 }
