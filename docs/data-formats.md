@@ -1,16 +1,26 @@
 # Image data formats
 
-`ojas-data` reads two image datasets with std-only code. No decoder crate was
-added (decision E4); PNG and JPEG are not supported. Code:
-`ojas-data/src/image.rs`. Tests: `ojas-data/tests/image.rs` and
-`ojas-metal/tests/mnist_step.rs`.
+`ojas-data` reads MNIST idx, CIFAR-10 binary, directory-structured images
+(`ImageFolderDataset`), streaming `.npy` arrays (`NpyDataset`, `NpyPairDataset`),
+and streaming CSV tables (`CsvDataset`) with std-only `#![forbid(unsafe_code)]`
+code. No external decoder crate was added (decision E4); built-in image decoders
+support MNIST idx, CIFAR-10 binary, PPM (`P6`), PGM (`P5`), and uncompressed BMP
+(8/24/32-bit), while PNG and JPEG remain unsupported unless a caller supplies a
+custom `ImageDecoderFn`. Code: `ojas-data/src/image.rs`,
+`ojas-data/src/image_folder.rs`, `ojas-data/src/npy_dataset.rs`,
+`ojas-data/src/csv_dataset.rs`, `ojas-data/src/dataloader.rs`. Tests:
+`ojas-data/tests/image.rs`, `ojas-data/tests/dataloader.rs`,
+`ojas-nn/tests/dataloader_training.rs`, and `ojas-metal/tests/mnist_step.rs`.
 
 ## Supported formats
 
-| Format | Files | Layout |
+| Format | Reader | Layout |
 | :--- | :--- | :--- |
-| MNIST idx | image file, label file | Big-endian. Images: magic `0x00000803` (two zero bytes, dtype `0x08` = `u8`, 3 dimensions), then `count`, `rows`, `cols` as `u32`, then `count*rows*cols` bytes. Labels: magic `0x00000801`, `count`, then `count` bytes. |
-| CIFAR-10 binary | one `data_batch_*.bin` or `test_batch.bin` | No header. Records of 3073 bytes: one label byte, then 3 x 32 x 32 `u8` in CHW order. The count is `file_len / 3073`; a remainder is an error. |
+| MNIST idx | `ImageSet::from_mnist` | Big-endian. Images: magic `0x00000803` (two zero bytes, dtype `0x08` = `u8`, 3 dimensions), then `count`, `rows`, `cols` as `u32`, then `count*rows*cols` bytes. Labels: magic `0x00000801`, `count`, then `count` bytes. |
+| CIFAR-10 binary | `ImageSet::from_cifar10` | No header. Records of 3073 bytes: one label byte, then 3 x 32 x 32 `u8` in CHW order. The count is `file_len / 3073`; a remainder is an error. |
+| Image folder (PPM/PGM/BMP) | `ImageFolderDataset::open` | `root/<class_name>/<image_file>`. Class subdirectories and files are sorted lexicographically; pixel payloads are decoded on demand per sample (`P6` RGB, `P5` grayscale, or uncompressed `BI_RGB` 8/24/32-bit BMP). |
+| Streaming `.npy` | `NpyDataset::open`, `NpyPairDataset::open` | C-order `.npy` v1/v2/v3 (`<f4`, `<f8`, `<i8`, `<u4`, `<i4`, `\|u1`). Only the header is validated at open time; rows along axis 0 are streamed via positioned reads (`read_exact_at`). |
+| Streaming CSV | `CsvDataset::open` | Delimited tabular text streamed line-by-line via `BufReader<File>` (`IterableDataset`), with configurable header skipping, delimiter, and classification/regression target columns. |
 
 Labels are `0..10` in both. `ImageSet::from_mnist` and `ImageSet::from_cifar10`
 take any `Read + Seek` (a `File` or a `Cursor`) and a `ojas_core::Budget`.

@@ -12,7 +12,7 @@ pub use ojas_kernels::SplitMix64 as CounterRng;
 /// The stream addressed by `(seed, epoch, index)`: each coordinate is
 /// absorbed through one SplitMix64 step, so a stream depends on its three
 /// coordinates alone and not on how many streams were drawn before it.
-pub(crate) fn counter_stream(seed: u64, epoch: u64, index: u64) -> CounterRng {
+pub fn counter_stream(seed: u64, epoch: u64, index: u64) -> CounterRng {
     let mut h = CounterRng::new(seed).next_u64();
     h = CounterRng::new(h ^ epoch).next_u64();
     h = CounterRng::new(h ^ index).next_u64();

@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Image data formats · ojas reference</title>
-  <meta name="description" content="ojas-data reads two image datasets with std-only code. No decoder crate was added (decision E4); PNG and JPEG are not supported. Code: ojas-data/src/image.rs. Tests: ojas-data/tests/image.rs and ojas…">
+  <meta name="description" content="ojas-data reads MNIST idx, CIFAR-10 binary, directory-structured images (ImageFolderDataset), streaming .npy arrays (NpyDataset, NpyPairDataset), and streaming CSV tables (CsvDataset) with std-only #…">
   <meta name="keywords" content="ojas, image data formats, rust deep learning, machine learning, pytorch alternative, neural network, autograd, tensors, metal, wgpu">
   <meta name="author" content="Bharath Chandra Vaddaram">
   <meta name="robots" content="index, follow">
@@ -14,7 +14,7 @@
   <meta property="og:site_name" content="ojas">
   <meta property="og:url" content="https://ojas.vbcr.dev/reference/data-formats.html">
   <meta property="og:title" content="Image data formats · ojas reference">
-  <meta property="og:description" content="ojas-data reads two image datasets with std-only code. No decoder crate was added (decision E4); PNG and JPEG are not supported. Code: ojas-data/src/image.rs. Tests: ojas-data/tests/image.rs and ojas…">
+  <meta property="og:description" content="ojas-data reads MNIST idx, CIFAR-10 binary, directory-structured images (ImageFolderDataset), streaming .npy arrays (NpyDataset, NpyPairDataset), and streaming CSV tables (CsvDataset) with std-only #…">
   <meta property="og:image" content="https://ojas.vbcr.dev/assets/ojas-og.png">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
@@ -22,7 +22,7 @@
   <meta property="og:locale" content="en_US">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="Image data formats · ojas reference">
-  <meta name="twitter:description" content="ojas-data reads two image datasets with std-only code. No decoder crate was added (decision E4); PNG and JPEG are not supported. Code: ojas-data/src/image.rs. Tests: ojas-data/tests/image.rs and ojas…">
+  <meta name="twitter:description" content="ojas-data reads MNIST idx, CIFAR-10 binary, directory-structured images (ImageFolderDataset), streaming .npy arrays (NpyDataset, NpyPairDataset), and streaming CSV tables (CsvDataset) with std-only #…">
   <meta name="twitter:image" content="https://ojas.vbcr.dev/assets/ojas-og.png">
   <meta name="twitter:image:alt" content="Image data formats · ojas reference">
   <link rel="icon" href="../assets/favicon-32.png" type="image/png" sizes="32x32">
@@ -41,7 +41,7 @@
     "@context": "https://schema.org",
     "@type": "TechArticle",
     "headline": "Image data formats · ojas reference",
-    "description": "ojas-data reads two image datasets with std-only code. No decoder crate was added (decision E4); PNG and JPEG are not supported. Code: ojas-data/src/image.rs. Tests: ojas-data/tests/image.rs and ojas…",
+    "description": "ojas-data reads MNIST idx, CIFAR-10 binary, directory-structured images (ImageFolderDataset), streaming .npy arrays (NpyDataset, NpyPairDataset), and streaming CSV tables (CsvDataset) with std-only #…",
     "url": "https://ojas.vbcr.dev/reference/data-formats.html",
     "image": "https://ojas.vbcr.dev/assets/ojas-og.png",
     "author": {
@@ -172,13 +172,16 @@
       <p class="ref-crumb"><a href="./">Reference</a> / Design and contracts</p>
       <article class="prose-ojas">
 <h1 id="image-data-formats">Image data formats <a class="anchor" href="#image-data-formats" aria-label="Link to this section">#</a></h1>
-<p><code>ojas-data</code> reads two image datasets with std-only code. No decoder crate was added (decision E4); PNG and JPEG are not supported. Code: <code>ojas-data/src/image.rs</code>. Tests: <code>ojas-data/tests/image.rs</code> and <code>ojas-metal/tests/mnist_step.rs</code>.</p>
+<p><code>ojas-data</code> reads MNIST idx, CIFAR-10 binary, directory-structured images (<code>ImageFolderDataset</code>), streaming <code>.npy</code> arrays (<code>NpyDataset</code>, <code>NpyPairDataset</code>), and streaming CSV tables (<code>CsvDataset</code>) with std-only <code>#![forbid(unsafe_code)]</code> code. No external decoder crate was added (decision E4); built-in image decoders support MNIST idx, CIFAR-10 binary, PPM (<code>P6</code>), PGM (<code>P5</code>), and uncompressed BMP (8/24/32-bit), while PNG and JPEG remain unsupported unless a caller supplies a custom <code>ImageDecoderFn</code>. Code: <code>ojas-data/src/image.rs</code>, <code>ojas-data/src/image_folder.rs</code>, <code>ojas-data/src/npy_dataset.rs</code>, <code>ojas-data/src/csv_dataset.rs</code>, <code>ojas-data/src/dataloader.rs</code>. Tests: <code>ojas-data/tests/image.rs</code>, <code>ojas-data/tests/dataloader.rs</code>, <code>ojas-nn/tests/dataloader_training.rs</code>, and <code>ojas-metal/tests/mnist_step.rs</code>.</p>
 <h2 id="supported-formats">Supported formats <a class="anchor" href="#supported-formats" aria-label="Link to this section">#</a></h2>
 <div class="table-wrap"><table>
-<thead><tr><th>Format</th><th>Files</th><th>Layout</th></tr></thead>
+<thead><tr><th>Format</th><th>Reader</th><th>Layout</th></tr></thead>
 <tbody>
-<tr><td>MNIST idx</td><td>image file, label file</td><td>Big-endian. Images: magic <code>0x00000803</code> (two zero bytes, dtype <code>0x08</code> = <code>u8</code>, 3 dimensions), then <code>count</code>, <code>rows</code>, <code>cols</code> as <code>u32</code>, then <code>count*rows*cols</code> bytes. Labels: magic <code>0x00000801</code>, <code>count</code>, then <code>count</code> bytes.</td></tr>
-<tr><td>CIFAR-10 binary</td><td>one <code>data_batch_*.bin</code> or <code>test_batch.bin</code></td><td>No header. Records of 3073 bytes: one label byte, then 3 x 32 x 32 <code>u8</code> in CHW order. The count is <code>file_len / 3073</code>; a remainder is an error.</td></tr>
+<tr><td>MNIST idx</td><td><code>ImageSet::from_mnist</code></td><td>Big-endian. Images: magic <code>0x00000803</code> (two zero bytes, dtype <code>0x08</code> = <code>u8</code>, 3 dimensions), then <code>count</code>, <code>rows</code>, <code>cols</code> as <code>u32</code>, then <code>count*rows*cols</code> bytes. Labels: magic <code>0x00000801</code>, <code>count</code>, then <code>count</code> bytes.</td></tr>
+<tr><td>CIFAR-10 binary</td><td><code>ImageSet::from_cifar10</code></td><td>No header. Records of 3073 bytes: one label byte, then 3 x 32 x 32 <code>u8</code> in CHW order. The count is <code>file_len / 3073</code>; a remainder is an error.</td></tr>
+<tr><td>Image folder (PPM/PGM/BMP)</td><td><code>ImageFolderDataset::open</code></td><td><code>root/&lt;class_name&gt;/&lt;image_file&gt;</code>. Class subdirectories and files are sorted lexicographically; pixel payloads are decoded on demand per sample (<code>P6</code> RGB, <code>P5</code> grayscale, or uncompressed <code>BI_RGB</code> 8/24/32-bit BMP).</td></tr>
+<tr><td>Streaming <code>.npy</code></td><td><code>NpyDataset::open</code>, <code>NpyPairDataset::open</code></td><td>C-order <code>.npy</code> v1/v2/v3 (<code>&lt;f4</code>, <code>&lt;f8</code>, <code>&lt;i8</code>, <code>&lt;u4</code>, <code>&lt;i4</code>, <code>|u1</code>). Only the header is validated at open time; rows along axis 0 are streamed via positioned reads (<code>read_exact_at</code>).</td></tr>
+<tr><td>Streaming CSV</td><td><code>CsvDataset::open</code></td><td>Delimited tabular text streamed line-by-line via <code>BufReader&lt;File&gt;</code> (<code>IterableDataset</code>), with configurable header skipping, delimiter, and classification/regression target columns.</td></tr>
 </tbody></table></div>
 <p>Labels are <code>0..10</code> in both. <code>ImageSet::from_mnist</code> and <code>ImageSet::from_cifar10</code> take any <code>Read + Seek</code> (a <code>File</code> or a <code>Cursor</code>) and a <code>ojas_core::Budget</code>.</p>
 <h2 id="what-is-refused">What is refused <a class="anchor" href="#what-is-refused" aria-label="Link to this section">#</a></h2>
