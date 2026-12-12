@@ -318,6 +318,10 @@ const KERNELS: &[&str] = &[
     "ojas_xattn_combine_d16",
     "ojas_xattn_part_d32",
     "ojas_xattn_combine_d32",
+    "ojas_xattn_part_d16_bf16",
+    "ojas_xattn_combine_d16_bf16",
+    "ojas_xattn_part_d32_bf16",
+    "ojas_xattn_combine_d32_bf16",
     "ojas_conv_nchw",
     "ojas_bilinear",
     "ojas_max_pool2d_fwd",
@@ -3809,13 +3813,22 @@ impl Worker {
                 })?;
             }
         } else if let (true, Some(part)) = (qv.n > 0, part.as_ref()) {
-            let flags =
-                (u32::from(g.bias.is_some()) << 1) | (u32::from(g.has_lens) << 2) | bf16_flag;
+            let flags = (u32::from(g.bias.is_some()) << 1) | (u32::from(g.has_lens) << 2);
             let [bias_b, bias_h, bias_q] = g.bias.unwrap_or([1, 1, 1]);
             let (bias_buf, lens_buf) = (bv.as_ref().unwrap_or(&qv), lv.as_ref().unwrap_or(&qv));
             let rows = u32_of(planes * q_len)?;
+            let part_kernel = if self.bf16_accum() {
+                format!("ojas_xattn_part_d{}_bf16", g.d)
+            } else {
+                format!("ojas_xattn_part_d{}", g.d)
+            };
+            let combine_kernel = if self.bf16_accum() {
+                format!("ojas_xattn_combine_d{}_bf16", g.d)
+            } else {
+                format!("ojas_xattn_combine_d{}", g.d)
+            };
             self.ktg(
-                &format!("ojas_xattn_part_d{}", g.d),
+                &part_kernel,
                 q_len.div_ceil(XA_ROWS),
                 planes * g.splits as usize,
                 XA_ROWS,
@@ -3841,18 +3854,13 @@ impl Worker {
                     set_f32(b, scale, 18);
                 },
             )?;
-            let splits_flag = g.splits | if self.bf16_accum() { 0x8000_0000 } else { 0 };
-            self.k1(
-                &format!("ojas_xattn_combine_d{}", g.d),
-                rows as usize,
-                |b| {
-                    bind(b, part, 0);
-                    bind(b, &o, 1);
-                    bind(b, &lse, 2);
-                    set_u32(b, rows, 3);
-                    set_u32(b, splits_flag, 4);
-                },
-            )?;
+            self.k1(&combine_kernel, rows as usize, |b| {
+                bind(b, part, 0);
+                bind(b, &o, 1);
+                bind(b, &lse, 2);
+                set_u32(b, rows, 3);
+                set_u32(b, g.splits, 4);
+            })?;
         } else if qv.n > 0 {
             let flags = u32::from(g.causal)
                 | (u32::from(g.bias.is_some()) << 1)

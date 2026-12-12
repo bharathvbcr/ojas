@@ -2382,8 +2382,8 @@ enum AttnKernel {
 /// split-K: it covers a non-causal call with no window or key lengths at
 /// these head dims, with or without an additive bias (a biased call is routed
 /// from [`FLASH_MIN_GROUPS_WITH_BIAS`] threadgroups), and split-K keeps
-/// everything else it ran (key lengths, head dim 16, a short Q).
-const FLASH_CROSS_HEAD_DIMS: [u32; 4] = [32, 64, 128, 256];
+/// everything else it ran (key lengths and a short Q).
+const FLASH_CROSS_HEAD_DIMS: [u32; 5] = [16, 32, 64, 128, 256];
 
 /// Query rows of one flash threadgroup (`ATT_BQ` in the Metal source).
 const FLASH_ROWS_PER_GROUP: u32 = 32;
@@ -2393,11 +2393,11 @@ const FLASH_ROWS_PER_GROUP: u32 = 32;
 /// block of its KV plane alone, so a short Q over a long K (one row of 8
 /// planes is 8 threadgroups each walking 81 blocks) leaves most of the GPU
 /// idle, where split-K cuts the keys into ranges to launch about
-/// [`XATTN_TARGET_GROUPS`]. Until the short-Q rows of
-/// `bench/results/2026-10-27-attention-mpp` set it by measurement (the
-/// smallest group count from which flash is not slower than split-K, ties to
-/// split-K), it is split-K's own target.
-const FLASH_MIN_GROUPS: u64 = XATTN_TARGET_GROUPS;
+/// [`XATTN_TARGET_GROUPS`]. Calibrated to 56 from the short-Q sweep in
+/// `bench/results/2026-10-27-attention-mpp/a-at3g/attempt-{3,4}.txt` (where
+/// flash beats split-K from 56 groups / `tq = 201` upward, matching
+/// [`FLASH_MIN_GROUPS_WITH_BIAS`]).
+const FLASH_MIN_GROUPS: u64 = 56;
 
 /// The fewest threadgroups a call with an additive bias must launch for the
 /// flash route to take it; below it the call stays on split-K.

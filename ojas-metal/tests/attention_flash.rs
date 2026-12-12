@@ -30,11 +30,21 @@ use common::*;
 use ojas_core::{AttentionOpts, BackendCore, BackendModule, Budget, OjasError, Tensor};
 use ojas_metal::MetalBackend;
 
-const FLASH: &str = "ojas_attn_fwd_d32";
+const FLASH: [&str; 2] = ["ojas_attn_fwd_d32", "ojas_attn_fwd_d16"];
 const SCALAR: &str = "ojas_attn_gen_fwd";
-/// Split-K's pipelines, one per head dim it covers.
-const PART: [&str; 2] = ["ojas_xattn_part_d32", "ojas_xattn_part_d16"];
-const COMBINE: [&str; 2] = ["ojas_xattn_combine_d32", "ojas_xattn_combine_d16"];
+/// Split-K's pipelines, one per head dim it covers (f32 and bf16 entries).
+const PART: [&str; 4] = [
+    "ojas_xattn_part_d32",
+    "ojas_xattn_part_d16",
+    "ojas_xattn_part_d32_bf16",
+    "ojas_xattn_part_d16_bf16",
+];
+const COMBINE: [&str; 4] = [
+    "ojas_xattn_combine_d32",
+    "ojas_xattn_combine_d16",
+    "ojas_xattn_combine_d32_bf16",
+    "ojas_xattn_combine_d16_bf16",
+];
 
 /// The attention kernels one call encoded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,7 +78,7 @@ impl Ran {
 
 fn snapshot(m: &MetalBackend) -> Ran {
     Ran {
-        flash: m.kernel_dispatches(FLASH),
+        flash: FLASH.iter().map(|n| m.kernel_dispatches(n)).sum(),
         scalar: m.kernel_dispatches(SCALAR),
         part: PART.iter().map(|n| m.kernel_dispatches(n)).sum(),
         combine: COMBINE.iter().map(|n| m.kernel_dispatches(n)).sum(),
@@ -703,8 +713,15 @@ fn the_calls_the_route_does_not_cover_are_planned_and_run_elsewhere() {
         k: up(&m, &rand(&[1, 8, 64, 16], 973, 1.0)),
         v: up(&m, &rand(&[1, 8, 64, 16], 974, 1.0)),
     };
-    assert_eq!(kernel(&d16, opts()), "splitk");
-    assert_eq!(observed(&d16, opts()), Ran::SPLITK, "head dim 16: observed");
+    assert_eq!(
+        kernel(&d16, opts()),
+        if m.has_tensorops() { "flash" } else { "splitk" }
+    );
+    assert_eq!(
+        observed(&d16, opts()),
+        expected(m.has_tensorops()),
+        "head dim 16: observed"
+    );
     let d48 = Operands {
         q: up(&m, &rand(&[1, 8, rows, 48], 975, 1.0)),
         k: up(&m, &rand(&[1, 8, 90, 48], 976, 1.0)),
