@@ -1,0 +1,487 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Field guide for AI coding agents · ojas reference</title>
+  <meta name="description" content="_Read at ojas d405669 plus the uncommitted working tree, 2026-11-22. Claims carry file:line evidence; where code and this page disagree, the code wins._">
+  <meta name="keywords" content="ojas, field guide for ai coding agents, rust deep learning, machine learning, pytorch alternative, neural network, autograd, tensors, metal, wgpu">
+  <meta name="author" content="Bharath Chandra Vaddaram">
+  <meta name="robots" content="index, follow">
+  <meta name="theme-color" content="#08080a">
+  <link rel="canonical" href="https://ojas.vbcr.dev/reference/handbook-for-ai-agents.html">
+  <meta property="og:type" content="article">
+  <meta property="og:site_name" content="ojas">
+  <meta property="og:url" content="https://ojas.vbcr.dev/reference/handbook-for-ai-agents.html">
+  <meta property="og:title" content="Field guide for AI coding agents · ojas reference">
+  <meta property="og:description" content="_Read at ojas d405669 plus the uncommitted working tree, 2026-11-22. Claims carry file:line evidence; where code and this page disagree, the code wins._">
+  <meta property="og:image" content="https://ojas.vbcr.dev/assets/ojas-og.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="Field guide for AI coding agents · ojas reference">
+  <meta property="og:locale" content="en_US">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Field guide for AI coding agents · ojas reference">
+  <meta name="twitter:description" content="_Read at ojas d405669 plus the uncommitted working tree, 2026-11-22. Claims carry file:line evidence; where code and this page disagree, the code wins._">
+  <meta name="twitter:image" content="https://ojas.vbcr.dev/assets/ojas-og.png">
+  <meta name="twitter:image:alt" content="Field guide for AI coding agents · ojas reference">
+  <link rel="icon" href="../assets/favicon-32.png" type="image/png" sizes="32x32">
+  <link rel="apple-touch-icon" href="../assets/apple-touch-icon.png" sizes="180x180">
+  <link rel="manifest" href="../site.webmanifest">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Fira+Code:wght@400;500;600&family=Plus+Jakarta+Sans:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>tailwind.config={darkMode:'class',theme:{extend:{colors:{brand:{50:'#fff1f2',100:'#ffe4e6',200:'#fecdd3',300:'#fda4af',400:'#fb7185',500:'#f43f5e',600:'#e11d48',700:'#be123c',800:'#9f1239',900:'#881337',950:'#4c0519',crimson:'#ff2d55',ruby:'#d90429',flame:'#ff4b2b',glow:'#ff3366'},muted:'var(--ojas-text-muted)',accent:{fill:'var(--ojas-accent-fill)',hover:'var(--ojas-accent-fill-hover)',ink:'var(--ojas-accent-ink)'}},fontFamily:{sans:['"Plus Jakarta Sans"','system-ui','-apple-system','sans-serif'],mono:['"Fira Code"','ui-monospace','monospace']},boxShadow:{'glow-red':'0 0 35px -5px rgba(255,45,85,0.35)','glow-subtle':'0 0 20px -5px rgba(255,45,85,0.15)'}}}}</script>
+  <link rel="stylesheet" href="../assets/ojas.css">
+  <link rel="stylesheet" href="../assets/reference.css">
+  <noscript><style>@media (max-width: 639px) { #mobileNav { display: block !important; } #menuBtn { display: none !important; } }</style></noscript>
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "TechArticle",
+    "headline": "Field guide for AI coding agents · ojas reference",
+    "description": "_Read at ojas d405669 plus the uncommitted working tree, 2026-11-22. Claims carry file:line evidence; where code and this page disagree, the code wins._",
+    "url": "https://ojas.vbcr.dev/reference/handbook-for-ai-agents.html",
+    "image": "https://ojas.vbcr.dev/assets/ojas-og.png",
+    "author": {
+      "@type": "Person",
+      "name": "Bharath Chandra Vaddaram",
+      "url": "https://bharath.vbcr.dev/"
+    },
+    "publisher": {
+      "@type": "Organization",
+      "name": "ojas",
+      "url": "https://ojas.vbcr.dev"
+    }
+  }
+  </script>
+</head>
+<body class="font-sans antialiased bg-[#08080a] text-slate-100 min-h-screen relative bg-grid">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="sticky top-0 z-50 glass-nav">
+    <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 min-h-16 py-2 sm:py-0 flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
+      <a href="../" class="flex items-center gap-3 shrink-0">
+        <img src="../assets/ojas-tile-512.png" alt="ojas" class="w-9 h-9" width="36" height="36">
+        <span class="text-xl font-extrabold tracking-wider font-mono text-gradient-red">ojas</span>
+      </a>
+      <nav class="hidden sm:flex flex-wrap items-center gap-1 text-sm min-w-0" aria-label="Site">
+        <a href="../#labs" class="px-2.5 py-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/5 transition">Labs</a>
+        <a href="../#benchmarks" class="px-2.5 py-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/5 transition">Benchmarks</a>
+        <a href="../#guide" class="px-2.5 py-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/5 transition">Guide</a>
+        <a href="./" class="px-2.5 py-1.5 rounded-lg text-white bg-white/10 transition" aria-current="page">Reference</a>
+        <a href="https://github.com/bharathvbcr/ojas" rel="noopener" class="px-2.5 py-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/5 transition">GitHub</a>
+      </nav>
+      <button type="button" id="menuBtn" class="ojas-control sm:hidden p-2 rounded-lg bg-white/5 hover:bg-white/10 text-slate-300 hover:text-white transition" aria-expanded="false" aria-controls="mobileNav" aria-label="Open menu">
+        <svg id="menuIconOpen" class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"></path></svg>
+        <svg id="menuIconClose" class="w-5 h-5 hidden" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path></svg>
+      </button>
+    </div>
+    <nav id="mobileNav" class="sm:hidden hidden border-t border-white/10" aria-label="Site">
+      <div class="max-w-7xl mx-auto px-4 py-3 grid grid-cols-2 gap-1">
+        <a href="../#labs" class="px-3 py-2.5 rounded-lg text-sm text-slate-300 hover:text-white hover:bg-white/5">Labs</a>
+        <a href="../#benchmarks" class="px-3 py-2.5 rounded-lg text-sm text-slate-300 hover:text-white hover:bg-white/5">Benchmarks</a>
+        <a href="../#guide" class="px-3 py-2.5 rounded-lg text-sm text-slate-300 hover:text-white hover:bg-white/5">Guide</a>
+        <a href="./" class="px-3 py-2.5 rounded-lg text-sm text-white bg-white/10" aria-current="page">Reference</a>
+        <a href="https://github.com/bharathvbcr/ojas" rel="noopener" class="px-3 py-2.5 rounded-lg text-sm text-slate-300 hover:text-white hover:bg-white/5">GitHub</a>
+      </div>
+    </nav>
+  </header>
+  <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 grid lg:grid-cols-[16rem_minmax(0,1fr)] xl:grid-cols-[16rem_minmax(0,1fr)_13rem] gap-8">
+    <aside class="ref-side"><details class="lg:open-always" open>
+<summary class="lg:hidden">Reference pages</summary>
+<nav class="ref-nav" aria-label="Reference">
+<a href="./" class="ref-nav-home">All reference pages</a>
+<p class="ref-nav-cat">Handbook</p>
+<ul>
+<li><a href="handbook.html">ojas guide</a></li>
+<li><a href="handbook-for-ai-agents.html" class="current" aria-current="page">Field guide for AI coding agents</a></li>
+<li><a href="handbook-getting-started.html">Getting started with ojas</a></li>
+<li><a href="handbook-limitations-and-known-issues.html">Limitations and known issues</a></li>
+<li><a href="handbook-specifications.html">ojas specifications: the contracts in one place</a></li>
+<li><a href="handbook-using-ojas.html">Using ojas: a feature guide</a></li>
+<li><a href="handbook-why-ojas.html">Why ojas</a></li>
+</ul>
+<p class="ref-nav-cat">Design and contracts</p>
+<ul>
+<li><a href="adapter-checkpoint.html">Adapter checkpoint, layout version 1</a></li>
+<li><a href="adaptive-resources.html">Adaptive resources audit</a></li>
+<li><a href="architecture.html">ojas Architecture &amp; System Design</a></li>
+<li><a href="backends.html">Hardware Backends &amp; Device Architecture</a></li>
+<li><a href="checkpoint-v1.html">Checkpoint v1 Specification</a></li>
+<li><a href="data-formats.html">Image data formats</a></li>
+<li><a href="dtype-policy.html">Dtype Policy (v1)</a></li>
+<li><a href="framework-design.html">Framework layer design (approved; items 1–13 landed)</a></li>
+<li><a href="io-ownership.html">Decision: ojas owns safetensors IO and checkpoints</a></li>
+<li><a href="modular-extensions.html">Modular Compute Extensions Architecture</a></li>
+<li><a href="op-coverage.html">Op Coverage — nanolab Default GPT</a></li>
+<li><a href="shape-contract.html">Shape contract: ojas_core::shapes</a></li>
+</ul>
+<p class="ref-nav-cat">Status and plans</p>
+<ul>
+<li><a href="baseline.html">p0-env Baseline</a></li>
+<li><a href="lappi-lora-mac-runbook.html">Runbook: Lappi decision-model LoRA on the M5 Pro, bf16 then quantised (2026-10-17)</a></li>
+<li><a href="metal-deferred-faults.html">Metal deferred-fault contract</a></li>
+<li><a href="pytorch-parity-plan.html">PyTorch parity plan</a></li>
+<li><a href="status.html">ojas Status &amp; Verification Matrix</a></li>
+<li><a href="status-archive-2026-10-05.html">ojas Status Archive: test runs through 2026-10-05</a></li>
+<li><a href="typed-storage-plan.html">Typed Host Storage: Plan</a></li>
+<li><a href="unification-plan.html">Unification Plan: ojas as the Training Framework, tessl as the Metal Extension</a></li>
+</ul>
+<p class="ref-nav-cat">Benchmarks</p>
+<ul>
+<li><a href="bench-cpu-vs-torch.html">CPU Reference versus PyTorch CPU Benchmarks</a></li>
+<li><a href="bench-gpu-vs-torch.html">GPU Backends versus PyTorch MPS</a></li>
+<li><a href="bench-plots.html">Benchmark Plots, Every Result Folder</a></li>
+</ul>
+<p class="ref-nav-cat">Audits</p>
+<ul>
+<li><a href="audit.html">Audit Notes &amp; Structural Defect Countermeasures</a></li>
+<li><a href="audit-close.html">Audit Close &amp; Liveness Verification</a></li>
+<li><a href="audit-cpu-hot.html">CPU hot path for one step</a></li>
+<li><a href="audit-larger-step.html">Larger-step section times</a></li>
+<li><a href="audit-phase2.html">Phase 2 audit</a></li>
+<li><a href="audit-phase3.html">Phase 3 audit</a></li>
+<li><a href="audit-resources.html">Resource governor audit</a></li>
+</ul>
+<p class="ref-nav-cat">Crates</p>
+<ul>
+<li><a href="readme.html">Project README</a></li>
+<li><a href="crate-ojas-autograd.html">ojas-autograd</a></li>
+<li><a href="crate-ojas-capi.html">ojas-capi</a></li>
+<li><a href="crate-ojas-cluster.html">ojas-cluster</a></li>
+<li><a href="crate-ojas-core.html">ojas-core</a></li>
+<li><a href="crate-ojas-cpu.html">ojas-cpu</a></li>
+<li><a href="crate-ojas-data.html">ojas-data</a></li>
+<li><a href="crate-ojas-device.html">ojas-device</a></li>
+<li><a href="crate-ojas-gusset-engine.html">ojas-gusset-engine</a></li>
+<li><a href="crate-ojas-hip.html">ojas-hip</a></li>
+<li><a href="crate-ojas-infer.html">ojas-infer</a></li>
+<li><a href="crate-ojas-io.html">ojas-io</a></li>
+<li><a href="crate-ojas-kernels.html">ojas-kernels</a></li>
+<li><a href="crate-ojas-model.html">ojas-model</a></li>
+<li><a href="crate-ojas-oracle.html">ojas-oracle</a></li>
+<li><a href="crate-ojas-qwen35.html">ojas-qwen35</a></li>
+<li><a href="crate-ojas-simd.html">ojas-simd</a></li>
+<li><a href="crate-ojas-wgpu.html">ojas-wgpu</a></li>
+</ul>
+</nav>
+</details></aside>
+    <main id="main" class="min-w-0">
+      <p class="ref-crumb"><a href="./">Reference</a> / Handbook</p>
+      <article class="prose-ojas">
+<h1 id="field-guide-for-ai-coding-agents">Field guide for AI coding agents <a class="anchor" href="#field-guide-for-ai-coding-agents" aria-label="Link to this section">#</a></h1>
+<p>_Read at ojas d405669 plus the uncommitted working tree, 2026-11-22. Claims carry file:line evidence; where code and this page disagree, the code wins._</p>
+<p>This page is for an AI coding agent that has been asked to change ojas, and for the person briefing it. It does not replace <a href="https://github.com/bharathvbcr/ojas/blob/main/AGENTS.md" rel="noopener"><code>AGENTS.md</code></a>, which is the binding rule file: read that first, and read it again when it changes. This page adds the working detail that file leaves out (which seams a change must touch, which gates run in what order, which mistakes recur) and corrects the places where <code>AGENTS.md</code> has fallen behind the code. For the product, start with the <a href="handbook.html">guide index</a> and <a href="handbook-why-ojas.html">why ojas</a>; the contracts are in <a href="handbook-specifications.html">specifications</a> and the open problems in <a href="handbook-limitations-and-known-issues.html">limitations and known issues</a>.</p>
+<p>Sibling repositories are covered in a short section near the end: tessl (<code>../tessl</code>, read at fba6fc0) and sparsl (<code>../sparsl</code>, read at 27f0500, always spelled &#34;sparsl&#34;).</p>
+<h2 id="1-ground-rules-in-one-screen">1. Ground rules in one screen <a class="anchor" href="#1-ground-rules-in-one-screen" aria-label="Link to this section">#</a></h2>
+<div class="table-wrap"><table>
+<thead><tr><th>Rule</th><th>Where it is binding</th></tr></thead>
+<tbody>
+<tr><td>A GPU backend that cannot run an op returns <code>OjasError::Unsupported</code>; it never computes on the host.</td><td><code>AGENTS.md:47</code></td></tr>
+<tr><td>Under <code>Numerics::Exact</code> the bits do not depend on thread count or tiling: no atomics, no scatters.</td><td><code>AGENTS.md:50</code></td></tr>
+<tr><td>Budgets refuse (<code>OjasError::CapacityExceeded</code>), they never clamp.</td><td><code>AGENTS.md:55</code></td></tr>
+<tr><td>Shape and dtype validation is the pure <code>ojas_core::*_dims</code> functions, called before any backend reserves memory.</td><td><code>AGENTS.md:58</code></td></tr>
+<tr><td>Generic logic lives once in <code>ojas-core</code> and the crates above it. Extensions only map a <code>Backend</code> op onto a device.</td><td><code>AGENTS.md:63</code></td></tr>
+<tr><td>Safe Rust. <code>unsafe</code> stays in <code>ojas-simd</code>, <code>ojas-device</code>, <code>ojas-gusset-engine</code> and the <code>ojas-hip</code> device feature.</td><td><code>AGENTS.md:74</code></td></tr>
+<tr><td>A correctness claim needs a test that fails without the change; a performance claim needs a committed benchmark under <code>bench/results/</code>.</td><td><code>AGENTS.md:177-180</code></td></tr>
+<tr><td>Docs follow code. If they disagree, fix the doc.</td><td><code>AGENTS.md:181</code></td></tr>
+</tbody></table></div>
+<p>Three rules from the wider engineering defaults that bite in this repo (these are the owner&#39;s defaults, not repo files, so the repo does not enforce them): do not add a dependency without asking; do not delete or weaken a test to make a change pass; do not commit unless asked. A commit message that says <code>UNVERIFIED</code> must name the tracking task id (<code>CONTRIBUTING.md:3-9</code>).</p>
+<h2 id="2-repo-map">2. Repo map <a class="anchor" href="#2-repo-map" aria-label="Link to this section">#</a></h2>
+<p>ojas is a Cargo workspace plus a Go module in <code>go/</code>. <code>Cargo.toml:3</code> lists 20 members. The table groups them by what they own; the role text comes from <code>AGENTS.md:11-27</code> and was checked against the crate sources where noted.</p>
+<div class="table-wrap"><table>
+<thead><tr><th>Crate</th><th>Owns</th><th>Notes</th></tr></thead>
+<tbody>
+<tr><td><code>ojas-core</code></td><td><code>Tensor</code>, <code>OjasError</code>, <code>Budget</code>, the <code>Backend</code> trait family, the <code>*_dims</code> validators (<code>ojas-core/src/shapes.rs</code>), autocast (<code>ojas-core/src/autocast.rs</code>), the <code>StepProvider</code> contract (<code>ojas-core/src/step.rs:292</code>), checkpoint schema</td><td>The one place for shared logic</td></tr>
+<tr><td><code>ojas-cpu</code></td><td>CPU reference backend; the <code>Numerics::Exact</code> contract</td><td>The oracle every other backend is compared with</td></tr>
+<tr><td><code>ojas-simd</code></td><td>Fast-tier f32 GEMM micro-kernels</td><td>Contains audited <code>unsafe</code></td></tr>
+<tr><td><code>ojas-autograd</code></td><td>The reverse-mode <code>Tape</code> (<code>ojas-autograd/src/tape.rs:596</code>), <code>central_diff</code> (<code>src/lib.rs:22</code>) and <code>gradients_match</code> (<code>src/lib.rs:55</code>)</td><td></td></tr>
+<tr><td><code>ojas-metal</code></td><td>Adapter from <code>Backend</code> ops to tessl&#39;s runtime and kernels (macOS only; a stub elsewhere)</td><td>Own <code>.metal</code> files in <code>ojas-metal/kernels/</code>; <code>ojas-metal/build.rs:46</code> reads <code>DEP_TESSL_KERNELS</code></td></tr>
+<tr><td><code>ojas-wgpu</code></td><td>Portable GPU backend (WGSL)</td><td>Kernel text and grid geometry come from <code>ojas-kernels</code></td></tr>
+<tr><td><code>ojas-hip</code></td><td>A copy probe, not a <code>Backend</code></td><td>Device feature off by default. CUDA is out of tree (section 10)</td></tr>
+<tr><td><code>ojas-device</code></td><td>Explicit device selection, never a silent CPU fallback</td><td></td></tr>
+<tr><td><code>ojas-kernels</code></td><td>Shared launch geometry, kernel sources, a parity harness</td><td>Depends only on <code>ojas-core</code> (<code>ojas-kernels/README.md</code>)</td></tr>
+<tr><td><code>ojas-oracle</code></td><td>Reference fixtures (f64 rows, torch goldens) and parity gates</td><td></td></tr>
+<tr><td><code>ojas-io</code>, <code>ojas-data</code></td><td>Safetensors and checkpoint IO; token loaders and the BPE tokenizer</td><td></td></tr>
+<tr><td><code>ojas-model</code>, <code>ojas-train</code>, <code>ojas-infer</code></td><td>The nanolab GPT, its trainer and recipes, decoding. <code>TapeStepProvider</code> is defined in <code>ojas-model/src/qwen35/step_provider.rs:627</code></td><td></td></tr>
+<tr><td><code>ojas-capi</code>, <code>ojas-gusset-engine</code></td><td>The in-process C and Go surface; the static library cgo links</td><td><code>go/</code> is the Go module</td></tr>
+<tr><td><code>ojas-qwen35</code></td><td>Host-neutral Qwen3.5 route: config reader, tensor names, optimizer groups, state directory</td><td>No step of its own; training is the <code>Tape</code> via <code>TapeStepProvider</code></td></tr>
+<tr><td><code>ojas-cluster</code></td><td>Scaling-law e-means and Lloyd&#39;s k-means on CPU SIMD, and on Metal through tessl</td><td></td></tr>
+<tr><td><code>ojas-test-support</code></td><td>Dev-only helpers for test binaries: counting allocators, splitmix64, seeded generators, a comparator that refuses NaN (<code>ojas-test-support/src/lib.rs:1-12</code>)</td><td>Missing from the <code>AGENTS.md</code> table; use it as a <code>[dev-dependencies]</code> path dependency only</td></tr>
+</tbody></table></div>
+<p>Directories that are not workspace members: <code>backups/</code>, <code>tmp/</code>, <code>tools/</code>, <code>site/</code> (generated). Treat <code>backups/</code> as scratch from other sessions: it holds copies of older files, and a search that lands there is reading stale code.</p>
+<p>Where tests and docs live: each crate&#39;s <code>tests/</code> for integration tests; <code>docs/</code> for design, status and benchmark pages; <code>bench/</code> for the paired benchmark harness and <code>bench/results/&lt;date&gt;-&lt;label&gt;/</code> for committed measurements.</p>
+<h2 id="3-navigating-the-code">3. Navigating the code <a class="anchor" href="#3-navigating-the-code" aria-label="Link to this section">#</a></h2>
+<h3 id="31-devmap-first">3.1 DevMap first <a class="anchor" href="#31-devmap-first" aria-label="Link to this section">#</a></h3>
+<p>The repo carries a DevMap index. Ask the graph before opening files. The CLI, version 0.2.5 here (<code>devmap --version</code>), takes <code>--root</code> as a global option:</p>
+<div class="code"><span class="code-lang">sh</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>devmap --root &#34;$PWD&#34; status
+devmap --root &#34;$PWD&#34; search l2_normalize
+devmap --root &#34;$PWD&#34; explore l2_normalize_forward
+devmap --root &#34;$PWD&#34; affected &lt;symbol-or-file&gt;
+devmap --root &#34;$PWD&#34; doc-drift docs/handbook</code></pre></div>
+<p>All of these subcommands exist (<code>devmap --help</code>): <code>search</code>, <code>ask</code>, <code>explore</code>, <code>neighbors</code>, <code>deps</code>, <code>impact</code>, <code>trace</code>, <code>dead</code>, <code>clones</code>, <code>affected</code>, <code>preview</code>, <code>blast</code>, <code>skeleton</code>, <code>doc-drift</code>, <code>status</code>, <code>build</code>. The MCP tools of the same names are <code>devmap_search</code>, <code>devmap_explore</code>, <code>devmap_neighbors</code>, <code>devmap_dependencies</code>, <code>devmap_impact</code>, <code>devmap_trace</code>, <code>devmap_affected_tests</code>, <code>devmap_dead_symbols</code>, <code>devmap_clones</code>, <code>devmap_preview</code>, <code>devmap_doc_drift</code>, <code>devmap_ask_evidence</code> and <code>devmap_status</code>. Pass the absolute <code>repo_path</code> on every MCP call and check <code>repository.root</code> in the answer.</p>
+<p>Limits you must read before trusting an answer:</p>
+<ul>
+<li><strong>Truncation.</strong> <code>devmap search l2_normalize</code> printed <code>shown 14 of 50 (36 hidden)</code> when this page was written. A short list is not the whole list. Check <code>truncated</code> and <code>walk_incomplete</code> in MCP envelopes and the &#34;shown N of M&#34; line in the CLI.
+</li>
+<li><strong>Stale artifacts.</strong> <code>devmap status</code> can report <code>artifacts.current: false</code> (seen on 2026-11-22: written from generation 7676, store at 7693). The graph answers from the store, but the <code>repo_map.json</code> artifacts lag; <code>devmap build --manifest</code> rewrites them. Rebuild before asking about files with uncommitted edits.
+</li>
+<li><strong>Empty is not absent.</strong> On a degraded index every question can answer &#34;nothing&#34;. <code>docs/WORKFLOWS.md:67-74</code> records the same lesson: a missing test target was confirmed with four independent signals, not one.
+</li>
+<li><strong>Macro-generated code.</strong> The <code>Backend</code> forwarding wrappers are generated by <code>with_backend_methods!</code> (<code>ojas-core/src/backend.rs:2956</code>), so a graph query for callers of a method will not see the generated forwards (inferred; confirm with <code>rg</code>).
+</li>
+</ul>
+<h3 id="32-ripgrep-and-what-it-hides">3.2 Ripgrep, and what it hides <a class="anchor" href="#32-ripgrep-and-what-it-hides" aria-label="Link to this section">#</a></h3>
+<p><code>rg</code> honours <code>.gitignore</code>, so an empty result is evidence about tracked source only. Before you write &#34;X does not exist&#34; or &#34;nothing calls X&#34;, re-run with <code>-uu</code> and say which you ran. On this machine an unrestricted <code>-uu</code> over the repo root reads <code>target*/</code>, <code>backups/</code> and <code>site/</code> and can exhaust memory, so exclude them:</p>
+<div class="code"><span class="code-lang">sh</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>RIPGREP_CONFIG_PATH= rg -uu -n --max-filesize 1M -g &#39;!target*&#39; -g &#39;!backups&#39; -g &#39;!site&#39; &#39;Symbol&#39; .</code></pre></div>
+<h3 id="33-other-orientation-points">3.3 Other orientation points <a class="anchor" href="#33-other-orientation-points" aria-label="Link to this section">#</a></h3>
+<ul>
+<li><code>docs/status.md</code> is the status page, <code>docs/op-coverage.md</code> the op-by-backend table, <code>docs/backends.md</code> the backend notes, <code>docs/shape-contract.md</code> and <code>docs/dtype-policy.md</code> the contracts. Link to them rather than copying numbers (they drift).
+</li>
+<li><code>docs/WORKFLOWS.md</code> is the existing tiered-testing page. Its Tier 3 row was corrected on 2026-11-01 after naming a test target that never existed (<code>docs/WORKFLOWS.md:67-83</code>): confirm any test name with <code>cargo metadata --no-deps</code> or <code>rg</code> before you run it.
+</li>
+<li>Before editing a shared interface (<code>ojas-core/src/backend.rs</code>, tessl&#39;s <code>src/runtime.rs</code>), look for other sessions&#39; in-flight edits to the same file. <code>docs/WORKFLOWS.md:180-181</code> asks for GitPulse collision checks across the three repos; <code>git status</code> here showed 142 uncommitted owner edits when this page was read, so assume the tree is shared.
+</li>
+</ul>
+<h2 id="4-invariants-with-what-they-mean-in-practice">4. Invariants, with what they mean in practice <a class="anchor" href="#4-invariants-with-what-they-mean-in-practice" aria-label="Link to this section">#</a></h2>
+<p><code>AGENTS.md:45-92</code> is authoritative. The practical readings:</p>
+<ul>
+<li><strong>No silent fallback.</strong> A new trait method&#39;s default must be <code>Err(unsupported_op(self.id(), &#34;name&#34;))</code> (the helper is <code>ojas-core/src/backend.rs:836</code>; the pattern is at <code>:1213-1216</code>). Do not make a GPU backend compute on the host to &#34;make a test pass&#34;.
+</li>
+<li><strong>Exact means bit-identical.</strong> A new CPU op must give the same bits at one thread and at several. The reference test pattern builds the backend with <code>CpuBackend::with_threads(Budget::new(1 &lt;&lt; 24), 2)</code> and <code>.with_numerics(Numerics::Exact)</code> (<code>ojas-autograd/tests/l2_normalize_tape.rs:42-46</code>) and compares <code>f32::to_bits</code> (<code>:48-53</code>).
+</li>
+<li><strong>Budgets refuse.</strong> Charge outputs and scratch to the <code>Budget</code> before allocating.
+</li>
+<li><strong>Validate at the boundary.</strong> Add the <code>*_dims</code> function and its <code>*_dims_rules</code> table in <code>ojas-core/src/shapes.rs</code> (for example <code>l2_normalize_dims</code> at <code>:1761</code> with rules at <code>:5423</code>). The CPU backend refuses non-finite operands with <code>OjasError::NonFinite</code>; new ops follow it.
+</li>
+<li><strong>Extensions stay thin.</strong> Do not add an ojas <code>.metal</code> kernel where tessl has one (see section 6.3). Mac inference engines (prefill, decode, ICB, quantization, KV caches) are tessl&#39;s; ojas does sampling and eval only (<code>AGENTS.md:63-73</code>).
+</li>
+<li><strong>Overflow checks stay on.</strong> <code>Cargo.toml:45</code> sets <code>overflow-checks = true</code> for release, so size arithmetic should be checked and refuse rather than panic.
+</li>
+<li><strong>Never edit generated output.</strong> <code>site/</code> is generated from markdown (<code>AGENTS.md:161-163</code>).
+</li>
+</ul>
+<h2 id="5-gates-and-the-verification-ladder">5. Gates and the verification ladder <a class="anchor" href="#5-gates-and-the-verification-ladder" aria-label="Link to this section">#</a></h2>
+<p>Work up the ladder from the cheapest gate. Do not run the next rung until the one below it is clean (<code>docs/WORKFLOWS.md:85-86</code>).</p>
+<div class="table-wrap"><table>
+<thead><tr><th>Rung</th><th>Command</th><th>Source</th><th>Cost and caveats</th></tr></thead>
+<tbody>
+<tr><td>1. Inner loop</td><td><code>./scripts/dev_fast_check.sh [crate...]</code> (default <code>ojas-core</code>; flags <code>--all</code>, <code>--check-only</code>, <code>--skip-clippy</code>, <code>--skip-tests</code>)</td><td><code>scripts/dev_fast_check.sh:7-47</code></td><td>Runs <code>cargo check</code>, <code>cargo clippy -p &lt;crate&gt; -- -D warnings</code>, <code>cargo test -p &lt;crate&gt; --lib</code> (<code>docs/WORKFLOWS.md:48-51</code>)</td></tr>
+<tr><td>2. Format</td><td><code>./scripts/fmt_check.sh</code> (<code>--fix</code> applies)</td><td><code>scripts/fmt_check.sh:6,21-25</code></td><td>Formats ojas packages only, with the package list taken from <code>cargo metadata</code></td></tr>
+<tr><td>3. Repo hygiene</td><td><code>./scripts/check_tracked_targets.sh</code>, <code>./scripts/check_ignore_reasons.sh</code></td><td>the scripts, and <code>.github/workflows/test.yml:73-83</code></td><td>First fails when a Cargo target source is untracked; second fails on a bare <code>#[ignore]</code> (write <code>#[ignore = &#34;why, and how to run it&#34;]</code>)</td></tr>
+<tr><td>4. Lint</td><td><code>cargo clippy --workspace --all-targets -- -D warnings</code></td><td><code>AGENTS.md:152</code>, <code>test.yml:105</code></td><td></td></tr>
+<tr><td>5. Targeted tests</td><td><code>cargo test -p &lt;crate&gt; --release -- --test-threads=1</code></td><td><code>AGENTS.md:153</code>, <code>docs/WORKFLOWS.md:159-160</code></td><td>GPU tests must be serialized (section 8)</td></tr>
+<tr><td>6. Docs generated output</td><td><code>go run scripts/sitegen/main.go -check</code>; <code>go run scripts/benchreport/main.go plots -check</code></td><td><code>test.yml:236,240</code>, <code>ci_local.sh:318,321</code></td><td>Read-only; see section 7.4</td></tr>
+<tr><td>7. Everything</td><td><code>./scripts/ci_local.sh</code></td><td><code>scripts/ci_local.sh:1-40</code></td><td>Heavy; on macOS it takes the machine-wide lock</td></tr>
+</tbody></table></div>
+<h3 id="51-what-ci-localsh-can-say">5.1 What ci_local.sh can say <a class="anchor" href="#51-what-ci-localsh-can-say" aria-label="Link to this section">#</a></h3>
+<p><code>./scripts/ci_local.sh</code> is a local approximation of CI, not a copy (<code>AGENTS.md:115-116</code>). <code>AGENTS.md:115-146</code> lists which gates each side runs and the other does not; do not restate that list from memory. Its exit codes (<code>scripts/ci_local.sh:6-17</code>):</p>
+<div class="table-wrap"><table>
+<thead><tr><th>Exit</th><th>Last line</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td>0</td><td><code>ci:local OK</code> or <code>ci:local OK WITH WAIVED SKIPS (...)</code></td><td>Every gate ran and passed, or each one that could not run is named in <code>OJAS_CI_LOCAL_ALLOW_NOT_RUN</code></td></tr>
+<tr><td>3</td><td><code>ci:local INCOMPLETE (...)</code></td><td>Everything that ran passed, but a gate could not run because <code>gotip</code>, the dated nightly or the MSRV toolchain is missing. <strong>Not a pass.</strong></td></tr>
+<tr><td>64</td><td></td><td>Bad usage: an unknown waiver name, or an <code>OJAS_MAC_HEAVY</code> that is not an absolute executable path</td></tr>
+<tr><td>75, 76, ...</td><td>none</td><td>The lock wrapper&#39;s own codes pass through with no <code>ci:local</code> line (76 is its wait limit)</td></tr>
+<tr><td>other</td><td><code>ci:local FAILED (...)</code></td><td>A failed gate: a hard gate that returns 3 is reported as 1, never as INCOMPLETE (<code>ci_local.sh:18-20</code>)</td></tr>
+</tbody></table></div>
+<p>Report the exit code and the last line, not &#34;CI passed&#34;. An INCOMPLETE run names what was not run; carry that name into your report.</p>
+<p>On macOS the whole run takes the machine-wide <code>mac_heavy</code> lock and fails closed when no wrapper exists (<code>ci_local.sh:32-40</code>). Set <code>OJAS_MAC_HEAVY</code> to an absolute path, and <code>MAC_HEAVY_MAX_LOAD</code> on a busy host. Heavy GPU tests and benchmarks go under that lock too (<code>docs/WORKFLOWS.md:152-158</code>). If your session cannot reach the lock wrapper, hand the commands to the owner instead of working around the lock.</p>
+<h3 id="52-what-done-means">5.2 What &#34;done&#34; means <a class="anchor" href="#52-what-done-means" aria-label="Link to this section">#</a></h3>
+<p>A change is done when all of these hold, and the report says which were run:</p>
+<ol>
+<li>A test that fails on the pre-change code and passes now (<code>AGENTS.md:180</code>). Run it against the unmodified code first and quote the failure.
+</li>
+<li>Rungs 1 to 5 pass for every crate the change touches, plus the crates that depend on it. Use <code>devmap affected</code> to find candidate tests, then confirm with <code>rg</code>.
+</li>
+<li>For a change to <code>ojas-core</code>&#39;s trait surface, the rung-6 and <code>ci_local.sh</code> runs that cover the whole workspace. A single-crate green says nothing about the wrappers.
+</li>
+<li>Cross-target lints for code behind a <code>cfg</code>: the CI log shows only the first failing target, so run the clippy variants <code>ci_local.sh</code> runs (<code>ci_local.sh:259-276,339</code>) rather than one.
+</li>
+<li>Docs and counts updated with the code (section 7). <code>sitegen -check</code> exits 0.
+</li>
+<li>Anything that could not run (no GPU, no sibling, no toolchain) is named as not run. A check that could not run must not read as a check that passed; the <code>OJAS_ALLOW_NO_GPU=1</code> skip path exists for hosts without a GPU, and <code>scripts/parity_check.sh</code> then exits 0 but ends with an INCOMPLETE line (<code>docs/WORKFLOWS.md:161-162</code>).
+</li>
+</ol>
+<h2 id="6-recipes">6. Recipes <a class="anchor" href="#6-recipes" aria-label="Link to this section">#</a></h2>
+<h3 id="61-add-a-backend-method">6.1 Add a <code>Backend</code> method <a class="anchor" href="#61-add-a-backend-method" aria-label="Link to this section">#</a></h3>
+<p><code>AGENTS.md:94-111</code> has six steps. The code has moved on since it was written: the trait is now split into capability traits, and two more lists must agree. Verified against the current code, the steps for a method <code>foo_forward</code> are:</p>
+<ol>
+<li><strong>Declare it on one capability trait</strong> in <code>ojas-core/src/backend.rs</code>, with a default of <code>Err(unsupported_op(self.id(), &#34;foo_forward&#34;))</code>. The traits are <code>BackendCore</code> (residency, numerics, casts; <code>:889</code>), <code>BackendFloat</code> (elementwise and reductions; <code>:1114</code>), <code>BackendInt</code> (row reductions to ids; <code>:1513</code>) and <code>BackendModule</code> (layers and optimizers; <code>:1609</code>). <code>Backend</code> is their aggregate with a blanket impl (<code>:2634-2638</code>). A worked example is <code>l2_normalize_forward</code> on <code>BackendFloat</code> (<code>:1433-1436</code>).
+</li>
+<li><strong>List it in <code>with_backend_methods!</code></strong> (<code>:2655</code>), as <code>op fn ...</code> for a computation an admission hook may gate, or <code>pure fn ...</code> for an accessor. Every forwarding wrapper (<code>&amp;B</code>, <code>Arc&lt;B&gt;</code>, <code>Gated</code>, the test <code>Probe</code>) is generated from this list (doc comment <code>:2640-2644</code>); example entries at <code>:2743-2744</code>. <code>BACKEND_METHODS</code> (<code>:2771</code>) is derived from it.
+</li>
+<li><strong>Add a row to <code>emit_in_group!</code></strong> (<code>:2807</code>) naming the capability group, for example <code>(float, l2_normalize_forward, ...)</code> at <code>:2848</code>. The doc comment says a listed method with no row would run the trait default on every wrapper (doc comment <code>:2800-2804</code>). <code>AGENTS.md</code> does not mention this step.
+</li>
+<li><strong>Update the harness lists</strong> in the same file: the call table that <code>every_call_reaches</code> drives (the <code>op(backend.l2_normalize_forward(...))</code> rows at <code>:3882-3883</code>), and the name lists (<code>:3987-3988</code> and the per-trait source check at <code>:4095-4096</code>). The tests that fail if you forget are <code>the_method_list_names_every_trait_method</code> (<code>:4044</code>) and <code>default_framework_ops_refuse_and_sync_succeeds</code> (<code>:4308</code>, relevant when the default refuses). <code>every_call_reaches</code> asserts <code>checked == BACKEND_METHODS.len()</code> (<code>:4304</code>).
+</li>
+<li><strong>Add it to the call table in <code>ojas-model/tests/reach/mod.rs</code></strong> (rows at <code>:250-251</code>).
+</li>
+<li><strong>Give <code>Autocast</code> an override</strong> in <code>ojas-core/src/autocast.rs</code> that states the bf16 policy (the <code>l2_normalize_*</code> pair at <code>:929-946</code> keeps f32 because it is a reduction). The <code>SAM_AUTOCAST_POLICY</code> table (<code>:162</code>) is the specification for the SAM and EmbeddingGemma 2 encoder ops, and <code>ojas-cpu/tests/autocast_sam_policy.rs</code> checks it (doc comment <code>ojas-core/src/autocast.rs:158-160</code>). Whether a new op outside that family needs a table row is (unverified); <code>ojas-core/src/autocast.rs:3270-3280</code> shows a separate test that every method but the region reaches the inner backend.
+</li>
+<li><strong>Put the validator in <code>ojas-core</code></strong> (<code>shapes.rs</code>) and <strong>the CPU implementation in <code>ojas-cpu</code></strong> (for example <code>ojas-cpu/src/backend.rs:846-872</code>). Check it against an independent f64 reference or a torch fixture, and check that the thread count does not change a bit.
+</li>
+<li><strong>If the op has a gradient</strong>, add the Tape op (next recipe).
+</li>
+<li><strong>Tell the other backends the truth.</strong> A backend that does not implement the method keeps the refusing default; <code>ojas-metal</code> and <code>ojas-wgpu</code> each need their own implementation or an explicit refusal, and <code>docs/op-coverage.md</code> is where coverage is recorded (do not paste its counts elsewhere). CUDA is out of tree (section 10).
+</li>
+</ol>
+<p>To find every place that names an existing method, use it as a template: <code>RIPGREP_CONFIG_PATH= rg -uu -n -g &#39;!target*&#39; -g &#39;!backups&#39; &#39;l2_normalize_forward&#39; .</code>.</p>
+<h3 id="62-add-a-tape-op">6.2 Add a <code>Tape</code> op <a class="anchor" href="#62-add-a-tape-op" aria-label="Link to this section">#</a></h3>
+<p><code>Tape&lt;B: Backend = CpuBackend&gt;</code> (<code>ojas-autograd/src/tape.rs:596</code>) records ops into a private <code>Rec</code> enum (<code>:35</code>). Taking <code>l2_normalize</code> as the worked example, a new op touches five places in <code>tape.rs</code>:</p>
+<ol>
+<li>A variant in <code>enum Rec</code> (<code>L2Norm</code> at <code>:312</code>).
+</li>
+<li>The public method, which resolves each <code>Var</code> with <code>self.index(x, &#34;Tape::name&#34;)</code> so a variable not on the tape is refused and pushes nothing, then calls <code>self.record(Rec::...)</code> (<code>l2_normalize</code> at <code>:1212-1215</code>).
+</li>
+<li>The tensor-remapping arm used when a checkpointed segment is rebuilt (<code>:561</code>). If the record carries tensors its forward returned beside the value (a saved log-sum-exp, say), also strip them in <code>stripped</code> (<code>:568-577</code>).
+</li>
+<li>The forward replay arm (<code>:1708</code>).
+</li>
+<li>The backward arm, which calls the backend&#39;s backward method and accumulates with <code>self.acc</code> (<code>:2342-2346</code>).
+</li>
+</ol>
+<p>The test that goes with it checks three things, per <code>ojas-autograd/tests/l2_normalize_tape.rs:1-17</code>: the tape&#39;s gradients equal the backend backward calls chained by hand, bit for bit, both recorded directly and inside a checkpointed segment; they match central differences of an f64 forward (<code>central_diff</code> and <code>gradients_match</code>, imported at <code>:18</code>), including on both sides of any clamp; and an off-tape <code>Var</code> is refused. The same file is the template for the edge-case rows (a branch that a finite difference cannot cross is pinned exactly).</p>
+<h3 id="63-add-a-kernel-and-when-to-call-tessls-instead">6.3 Add a kernel, and when to call tessl&#39;s instead <a class="anchor" href="#63-add-a-kernel-and-when-to-call-tessls-instead" aria-label="Link to this section">#</a></h3>
+<p>First decide whose kernel it is. <code>AGENTS.md:63-73</code>: ojas does not add a <code>.metal</code> kernel where tessl already has one; where both already carry an op, converging them is a numerics decision (math mode, reduction order, fault word) that needs its own parity gate.</p>
+<div class="table-wrap"><table>
+<thead><tr><th>Target</th><th>Where the kernel goes</th><th>Evidence</th></tr></thead>
+<tbody>
+<tr><td>Metal (Mac)</td><td>tessl first. Look in <code>../tessl/kernels/</code>. ojas-metal compiles only its own overlay (<code>ojas-metal/build.rs</code> lists seven sources in <code>SOURCES</code>, <code>:13-21</code>) and includes tessl&#39;s shared headers through <code>DEP_TESSL_KERNELS</code> (<code>ojas-metal/kernels/ojas_backend.metal:30-31</code>)</td><td>tessl owns GEMM, RMSNorm, AdamW and residual add (<code>ojas-metal/build.rs:3</code>)</td></tr>
+<tr><td>wgpu</td><td>WGSL text and grid geometry in <code>ojas-kernels</code> (<code>ojas-kernels/README.md</code>), dispatched from <code>ojas-wgpu</code></td><td></td></tr>
+<tr><td>CUDA</td><td>Out of tree (section 10)</td><td></td></tr>
+<tr><td>Sparse or scan</td><td>sparsl, not ojas</td><td><code>AGENTS.md:29-34</code></td></tr>
+<tr><td>CPU</td><td><code>ojas-cpu</code> (reference, exact) or <code>ojas-simd</code> (fast-tier f32 GEMM only)</td><td></td></tr>
+</tbody></table></div>
+<p>Whatever the target, a kernel ships with a reference oracle (an independent f64 computation or a torch golden in <code>ojas-oracle</code>), a parity test that proves the new path ran (a dispatch count or a labelled profile entry, not just matching numbers), and, if it is a speed claim, a committed benchmark (section 9). A fast kernel without a parity gate is not accepted.</p>
+<h3 id="64-add-a-doc">6.4 Add a doc <a class="anchor" href="#64-add-a-doc" aria-label="Link to this section">#</a></h3>
+<ol>
+<li>Write the page under <code>docs/</code> (or a crate <code>README.md</code>). <code>scripts/sitegen</code> collects <code>docs/*.md</code> only (<code>scripts/sitegen/main.go:273</code>), tracked files only, plus each member&#39;s <code>README.md</code>.
+</li>
+<li><strong>Register it.</strong> Add the slug to <code>docCategory</code> in <code>scripts/sitegen/main.go</code> (the map starts at <code>:59</code>; categories are <code>design</code>, <code>status</code>, <code>bench</code>, <code>audit</code>, <code>crates</code>, from <code>:49</code>). A tracked <code>docs/&lt;slug&gt;.md</code> with no entry makes sitegen fail with &#34;has no category: add it to docCategory&#34; (<code>:285-287</code>). Pages that describe the site rather than the library go in <code>docSkip</code> instead (<code>:72</code>).
+</li>
+<li>Regenerate in write mode (this rewrites tracked files under <code>site/</code>, so run it only when the task is a docs change): <code>go run scripts/sitegen/main.go</code>. Then run <code>go run scripts/sitegen/main.go -check</code>; CI runs the check on Linux (<code>test.yml:211-218</code>).
+</li>
+<li><code>docs/handbook/</code> (these pages) is not collected: the glob is <code>docs/*.md</code>, so they live only in the repo and need no category. <code>docs/guide/</code> is gitignored (<code>.gitignore:175</code>), so nothing written there is committed.
+</li>
+<li>Relative links must resolve against a clean checkout; sitegen validates links against <code>git ls-files</code>, not the working tree (<code>scripts/sitegen/main.go:464-472</code>). A new file must be tracked before <code>-check</code> can see it.
+</li>
+<li>For any page that cites code, run <code>devmap --root &lt;root&gt; doc-drift &lt;path&gt;</code> to find references to symbols that have moved or vanished (it reports and exits 0 even with findings, so read the output).
+</li>
+</ol>
+<h3 id="65-update-test-counts">6.5 Update test counts <a class="anchor" href="#65-update-test-counts" aria-label="Link to this section">#</a></h3>
+<p>Counts in <code>README.md</code> and <code>docs/status.md</code> come from <code>docs/data/test-runs.json</code> (<code>AGENTS.md:164-165</code>). Edit the data, not the prose, then run <code>go run scripts/sitegen/main.go</code> and <code>-check</code>. The JSON carries a <code>recorded</code> date, <code>commit</code>, <code>host</code>, <code>command</code> and a <code>source</code> provenance string per block. At the time of writing both blocks were recorded 2026-12-05 at <code>a9c807b</code> by one run of <code>scripts/rerecord.sh</code>, whose logs are kept outside the repository (<code>docs/data/test-runs.json:2-18</code>). Quote a number with its date, and prefer a fresh run&#39;s own output when you have one. Do not hand-edit a count into prose.</p>
+<h2 id="7-evidence-and-claims">7. Evidence and claims <a class="anchor" href="#7-evidence-and-claims" aria-label="Link to this section">#</a></h2>
+<ul>
+<li><strong>Performance.</strong> A committed benchmark under <code>bench/results/&lt;date&gt;-&lt;label&gt;/</code>, against the strongest baseline (torch MPS or Accelerate), with the spread across repeated runs. The paired harness is <code>bench/run_paired.sh</code> (usage in <code>bench/README.md</code>; it builds the release examples first and records the toolchain). Summaries and charts come from <code>go run scripts/benchreport/main.go aggregate OUT_DIR</code> and <code>... plots</code>; after adding results, run <code>go run scripts/benchreport/main.go plots -check</code> (<code>test.yml:218</code>). Use a new output directory per run.
+</li>
+<li><strong>Correctness.</strong> A test that fails without the change. Show the failing output from the unmodified code.
+</li>
+<li><strong>Citations.</strong> Cite <code>path:line</code> and re-read the line before you cite it. Mark each claim verified, inferred or unverified; &#34;could not verify&#34; is an acceptable answer.
+</li>
+<li><strong>Docs are claims.</strong> READMEs, <code>docs/*.md</code>, commit messages and prior reports go stale. When a doc and the code disagree, the code wins, and you fix the doc in the same change.
+</li>
+<li><strong>Newest report wins.</strong> A dated report supersedes older prose on the same subject.
+</li>
+</ul>
+<h2 id="8-pitfalls">8. Pitfalls <a class="anchor" href="#8-pitfalls" aria-label="Link to this section">#</a></h2>
+<div class="table-wrap"><table>
+<thead><tr><th>Pitfall</th><th>What happens</th><th>Evidence</th></tr></thead>
+<tbody>
+<tr><td><code>cargo fmt --all</code></td><td>Also formats the tessl and gusset path dependencies, so a sibling&#39;s formatting changes land in your diff. Use <code>./scripts/fmt_check.sh --fix</code>.</td><td><code>AGENTS.md:159-160</code>, <code>scripts/fmt_check.sh:2-5</code></td></tr>
+<tr><td>Searching for <code>target/&lt;profile&gt;/deps/</code></td><td>Since Rust 1.100 test binaries are <code>target/&lt;profile&gt;/build/&lt;pkg&gt;/&lt;hash&gt;/out/&lt;name&gt;-&lt;hash&gt;</code>. Find them with <code>--message-format=json</code> or the <code>Executable ... (path)</code> lines, never a <code>deps/</code> glob.</td><td><code>AGENTS.md:170-173</code></td></tr>
+<tr><td>Assuming an older toolchain</td><td>MSRV is <code>rust-version = &#34;1.100&#34;</code> (owner override 2026-11-12).</td><td><code>Cargo.toml:35</code></td></tr>
+<tr><td>Parallel GPU tests</td><td>Tests that read the process-wide device allocation gauge or the shared buffer pool fail under concurrent threads. Always pass <code>--test-threads=1</code>; CI does for the workspace run.</td><td><code>docs/WORKFLOWS.md:159-160</code>, <code>test.yml:116</code></td></tr>
+<tr><td>No GPU on the host</td><td><code>OJAS_ALLOW_NO_GPU=1</code> allows clean skips, and the run is then incomplete, not a pass. On Apple Silicon leave it unset.</td><td><code>docs/WORKFLOWS.md:161-162</code></td></tr>
+<tr><td>Siblings missing</td><td><code>ojas-metal</code>, <code>ojas-qwen35</code> and <code>ojas-cluster</code> path-depend on <code>../../tessl</code>; <code>ojas-capi</code> and <code>ojas-gusset-engine</code> on gusset. Cargo resolves them on every OS before building anything, so a missing sibling fails first with a manifest error. Run <code>./scripts/check_siblings.sh</code> from the primary checkout.</td><td><code>AGENTS.md:36-43</code>, <code>scripts/check_siblings.sh:1-12</code></td></tr>
+<tr><td>Building from a git worktree</td><td>Impossible at any path: <code>ojas-metal</code> needs <code>../../tessl</code> while tessl needs <code>../ojas/ojas-core</code>, so a worktree either misses tessl or makes cargo see two <code>ojas-core</code> packages. The error says &#34;missing manifest&#34;, which tells you nothing about MSRV or your change. <code>check_siblings.sh</code> stops with this explanation when <code>.git</code> is a file. Work in the primary checkout.</td><td><code>scripts/check_siblings.sh:46-53</code></td></tr>
+<tr><td>Sharing a <code>CARGO_TARGET_DIR</code> between worktrees or lanes</td><td>Stale binaries and baked-in paths. Use one target directory per lane, preferably outside the repo (the root session reports use per-lane or out-of-repo target dirs). This is a team convention seen in reports, not enforced by a script (inferred).</td><td><code>BUILD_REPORT-kw-2026-11-22.md:34</code>, <code>BUILD_REPORT-bl-2026-11-20.md:68</code> (local session reports at the repo root; gitignored, <code>.gitignore:166-170</code>, so not in a clone)</td></tr>
+<tr><td>An in-repo <code>target*</code> disappearing mid-run</td><td>Another process may remove it during a long test run; put long verifies on an out-of-repo target dir (inferred from owner notes, not a repo file).</td><td>unverified in the repo</td></tr>
+<tr><td>Overwriting <code>BUILD_REPORT.md</code></td><td>Peer runs overwrite it. The repo root holds one report per run, named <code>BUILD_REPORT-&lt;lane&gt;[-&lt;date&gt;].md</code> and <code>BRANCH_REPORT-&lt;date&gt;.md</code>; <code>ls</code> first, rename an old one, write yours under a new name.</td><td><code>ls</code> of the repo root</td></tr>
+<tr><td>Running sitegen in write mode by accident</td><td>It rewrites tracked <code>docs/</code> and <code>site/</code> files. Use <code>-check</code> unless regenerating is the task.</td><td><code>scripts/sitegen/main.go:87</code></td></tr>
+<tr><td>Unreported dirty tree</td><td>The working tree carried 142 owner edits when read. Do not <code>git checkout --</code>, stash or reformat files you were not asked to touch; copy a file aside before an experiment on it.</td><td><code>git status</code></td></tr>
+<tr><td>Doc and code numbers</td><td>Copying a count or benchmark number from a doc into a new doc spreads drift. Link to the source, with its date.</td><td>section 6.5</td></tr>
+</tbody></table></div>
+<h2 id="9-task-cards-and-handoff">9. Task cards and handoff <a class="anchor" href="#9-task-cards-and-handoff" aria-label="Link to this section">#</a></h2>
+<ul>
+<li><code>tasks/</code> holds one brief per file, named <code>gp-&lt;topic&gt;.md</code> (65 files when read). Each starts with YAML frontmatter (<code>id</code>, <code>title</code>, <code>status</code>, <code>priority</code>, <code>severity</code>, <code>type</code>, <code>owner</code>, <code>due</code>, <code>labels</code>, <code>repositories</code>, <code>planned_files</code>, <code>acceptance_criteria</code>) followed by a &#34;Task brief&#34; body; see <code>tasks/gp-ci-main-green.md:1-40</code>. Read the card&#39;s acceptance criteria before you start, and check them against the code, because a brief records the state on the day it was written.
+</li>
+<li>The live task board is a separate tool (GitPulse); this page does not document it. When the board is not loaded in your session, say so rather than guessing a card&#39;s status (inferred: cards are referred to in commits as <code>gp-...</code> and <code>ft-...</code> ids, <code>CONTRIBUTING.md:3-5</code>).
+</li>
+<li>Reports for a run go in a new file per run (section 8).
+</li>
+<li>An unverified commit names its tracking task id in the body and is fixed forward, not by rewriting history (<code>CONTRIBUTING.md:3-9</code>).
+</li>
+</ul>
+<h2 id="10-tessl-sparsl-and-cuda-in-brief">10. tessl, sparsl and CUDA in brief <a class="anchor" href="#10-tessl-sparsl-and-cuda-in-brief" aria-label="Link to this section">#</a></h2>
+<div class="table-wrap"><table>
+<thead><tr><th></th><th>tessl (read at fba6fc0)</th><th>sparsl (read at 27f0500)</th></tr></thead>
+<tbody>
+<tr><td>Role</td><td>Apple Silicon Metal 4 extension and Mac inference engine (<code>../tessl/AGENTS.md:5-10</code>)</td><td>Sparse computing extension: CSR/CSC, SpMV, affine prefix scans, event-driven simulation (<code>../sparsl/AGENTS.md:5-9</code>)</td></tr>
+<tr><td>Siblings required</td><td><code>../ojas</code> (for <code>ojas-core</code> and <code>ojas-io</code>); <code>./scripts/check_siblings.sh</code> (<code>../tessl/AGENTS.md:12-13</code>)</td><td>None of ojas&#39;s manifests depend on it (<code>AGENTS.md:39</code>)</td></tr>
+<tr><td>Key invariants</td><td>Metal 4 only; <code>SharedBuf</code> leases over GPU completion stamps; no generic training or IO logic; entry points validate before encoding (<code>../tessl/AGENTS.md:25-29</code>)</td><td>The reported device is the one that executed (no silent fallback); bit-identical within a backend and a tolerance across backends; no dense framework duplication (<code>../sparsl/AGENTS.md:11-30</code>)</td></tr>
+<tr><td>Fast check</td><td><code>./scripts/dev_fast_check.sh</code>; <code>cargo test --release -- --test-threads=1</code> (<code>../tessl/AGENTS.md:34-35</code>)</td><td>See <code>../sparsl/AGENTS.md</code> (not read in full here)</td></tr>
+<tr><td>Rule of thumb</td><td>New Mac kernel or inference path: do it in tessl, then map it in <code>ojas-metal</code></td><td>New sparse or scan kernel: do it in sparsl; never compare a GPU result to a CPU one with <code>==</code></td></tr>
+</tbody></table></div>
+<p>Editing tessl changes what ojas builds against: tessl path-depends on <code>ojas-core</code> and <code>ojas-io</code>, and <code>ojas-metal</code> depends on tessl, so a signature change in one repo breaks the other&#39;s build. Test both sides before reporting a cross-repo change done.</p>
+<p><strong>CUDA.</strong> A private CUDA extension outside this repository depends on the public crates, so keep public signatures stable; nothing here depends on it.</p>
+<h2 id="doc-drift-noticed">Doc drift noticed <a class="anchor" href="#doc-drift-noticed" aria-label="Link to this section">#</a></h2>
+<div class="table-wrap"><table>
+<thead><tr><th>Doc</th><th>Says</th><th>The code says</th></tr></thead>
+<tbody>
+<tr><td><code>AGENTS.md:96-111</code> &#34;Adding a <code>Backend</code> method&#34;</td><td>Add to &#34;the <code>Backend</code> trait&#34;, then <code>with_backend_methods!</code>, harness lists and autocast</td><td>The trait is split into <code>BackendCore</code>/<code>BackendFloat</code>/<code>BackendInt</code>/<code>BackendModule</code>; a new method also needs an <code>emit_in_group!</code> row (<code>ojas-core/src/backend.rs:3121</code>). Section 6.1 has the current steps.</td></tr>
+<tr><td><code>AGENTS.md:11-27</code> crate table</td><td>Lists the crates</td><td>Omits <code>ojas-test-support</code>, which is a workspace member (<code>Cargo.toml:3-25</code>)</td></tr>
+</tbody></table></div>
+<h2 id="what-this-page-did-not-verify">What this page did not verify <a class="anchor" href="#what-this-page-did-not-verify" aria-label="Link to this section">#</a></h2>
+<ul>
+<li>No command here was executed except <code>devmap --version</code>, <code>devmap status</code>, <code>devmap search</code>, <code>devmap --help</code> and read-only <code>rg</code>/<code>sed</code>/<code>ls</code>. The gates in section 5 were read from their scripts, not run (the task forbade builds and tests).
+</li>
+<li>Whether a new op outside the SAM and EmbeddingGemma 2 family needs a <code>SAM_AUTOCAST_POLICY</code> row (section 6.1, step 6).
+</li>
+<li>The cargo-deny, MSRV and gotip steps of <code>ci_local.sh</code> were not read in detail; <code>AGENTS.md:115-146</code> is the only source cited for them.
+</li>
+<li>Team conventions drawn from owner notes rather than repo files (per-lane <code>CARGO_TARGET_DIR</code>, in-repo <code>target</code> deletion, the <code>mac_heavy</code> wrapper path) are labelled (inferred) or (unverified) where they appear.
+</li>
+</ul>
+      </article>
+      <p class="ref-source">Rendered from <a href="https://github.com/bharathvbcr/ojas/blob/main/docs/handbook/for-ai-agents.md" rel="noopener"><code>docs/handbook/for-ai-agents.md</code></a>. If this page and the repository disagree, the repository wins.</p>
+      <nav class="ref-pager" aria-label="Previous and next">
+        <a href="handbook.html" rel="prev"><span>Previous</span>ojas guide</a>
+        <a href="handbook-getting-started.html" rel="next" class="next"><span>Next</span>Getting started with ojas</a>
+      </nav>
+    </main>
+    <nav class="ref-toc" aria-label="On this page"><p>On this page</p><ol>
+<li><a href="#1-ground-rules-in-one-screen">1. Ground rules in one screen</a></li>
+<li><a href="#2-repo-map">2. Repo map</a></li>
+<li><a href="#3-navigating-the-code">3. Navigating the code</a></li>
+<li class="sub"><a href="#31-devmap-first">3.1 DevMap first</a></li>
+<li class="sub"><a href="#32-ripgrep-and-what-it-hides">3.2 Ripgrep, and what it hides</a></li>
+<li class="sub"><a href="#33-other-orientation-points">3.3 Other orientation points</a></li>
+<li><a href="#4-invariants-with-what-they-mean-in-practice">4. Invariants, with what they mean in practice</a></li>
+<li><a href="#5-gates-and-the-verification-ladder">5. Gates and the verification ladder</a></li>
+<li class="sub"><a href="#51-what-ci-localsh-can-say">5.1 What ci_local.sh can say</a></li>
+<li class="sub"><a href="#52-what-done-means">5.2 What &#34;done&#34; means</a></li>
+<li><a href="#6-recipes">6. Recipes</a></li>
+<li class="sub"><a href="#61-add-a-backend-method">6.1 Add a Backend method</a></li>
+<li class="sub"><a href="#62-add-a-tape-op">6.2 Add a Tape op</a></li>
+<li class="sub"><a href="#63-add-a-kernel-and-when-to-call-tessls-instead">6.3 Add a kernel, and when to call tessl&#39;s instead</a></li>
+<li class="sub"><a href="#64-add-a-doc">6.4 Add a doc</a></li>
+<li class="sub"><a href="#65-update-test-counts">6.5 Update test counts</a></li>
+<li><a href="#7-evidence-and-claims">7. Evidence and claims</a></li>
+<li><a href="#8-pitfalls">8. Pitfalls</a></li>
+<li><a href="#9-task-cards-and-handoff">9. Task cards and handoff</a></li>
+<li><a href="#10-tessl-sparsl-and-cuda-in-brief">10. tessl, sparsl and CUDA in brief</a></li>
+<li><a href="#doc-drift-noticed">Doc drift noticed</a></li>
+<li><a href="#what-this-page-did-not-verify">What this page did not verify</a></li>
+</ol></nav>
+  </div>
+  <footer class="border-t border-white/10 bg-black py-8 mt-16 text-muted text-xs">
+    <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex flex-col sm:flex-row items-center justify-between gap-3">
+      <span class="font-mono">ojas · dual licensed MIT OR Apache-2.0</span>
+      <span>Pages are rendered from the repository's markdown; <a class="underline hover:text-white" href="https://github.com/bharathvbcr/ojas/tree/main/docs" rel="noopener">the markdown is the source</a>.</span>
+    </div>
+  </footer>
+  <script src="../assets/reference.js"></script>
+</body>
+</html>

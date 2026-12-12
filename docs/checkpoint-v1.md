@@ -10,6 +10,8 @@ The in-memory types are [`CheckpointV1`](../ojas-core/src/checkpoint.rs) and its
 
 ```mermaid
 flowchart TD
+    accTitle: Checkpoint v1 little-endian binary file layout
+    accDescr: Orders the sequential binary file format from the 12-byte OJAS0001 magic and version prefix through config, tokenizer hash, git SHA, step, data cursor, and RNG state headers into weights, Muon momentum, and AdamW moment tensor sections.
     subgraph FileFrame["Checkpoint v1 Binary File Layout (Little-Endian)"]
         direction TB
         Prefix["1. Prefix (12 Bytes)\n- Magic: 'OJAS0001' (8 bytes ASCII)\n- Version: 1 (u32, 4 bytes)"]
@@ -54,6 +56,8 @@ Each parameter or optimizer tensor is serialized as a self-contained, offset-awa
 
 ```mermaid
 flowchart LR
+    accTitle: NamedBlob binary record field layout
+    accDescr: Shows the sequential fields of a NamedBlob record, consisting of name length, UTF-8 name bytes, dtype tag, rank, shape dimensions, byte offset, payload length, and raw payload bytes.
     subgraph Record["NamedBlob Record Layout"]
         direction TB
         NL["name_length: u64"] --> Name["name: UTF-8 bytes"]

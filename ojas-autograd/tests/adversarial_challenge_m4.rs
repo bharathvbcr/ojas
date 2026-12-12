@@ -291,16 +291,30 @@ fn challenge_2_sliding_window_attention_boundary_and_autograd() {
         )
         .unwrap();
 
-    // Loss is sum of outputs
     let ones = f32t(&cpu, &vec![1.0; b * h * t * d], &[b, h, t, d]);
-    let var_ones = tape.leaf(ones).unwrap();
-    let var_prod = tape.mul(var_attn, var_ones).unwrap();
+    tape.backward_with_grad(var_attn, ones).unwrap();
 
-    tape.backward(var_prod).unwrap();
-
-    let grad_q = tape.grad(var_q).unwrap().to_f32_vec().unwrap();
-    let grad_k = tape.grad(var_k).unwrap().to_f32_vec().unwrap();
-    let grad_v = tape.grad(var_v).unwrap().to_f32_vec().unwrap();
+    let grad_q = tape
+        .grad(var_q)
+        .unwrap()
+        .present()
+        .unwrap()
+        .to_f32_vec()
+        .unwrap();
+    let grad_k = tape
+        .grad(var_k)
+        .unwrap()
+        .present()
+        .unwrap()
+        .to_f32_vec()
+        .unwrap();
+    let grad_v = tape
+        .grad(var_v)
+        .unwrap()
+        .present()
+        .unwrap()
+        .to_f32_vec()
+        .unwrap();
 
     // Check padding gradients are identically zero
     // Batch 0 padding queries (rows >= 3)

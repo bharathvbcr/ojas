@@ -8,6 +8,8 @@ This document catalogs structural defects, undefined behaviors, and numerical ha
 
 ```mermaid
 flowchart TD
+    accTitle: Upstream defect taxonomy mapped to ojas structural defenses
+    accDescr: Maps six defects observed in peer engines—offset corruption, silent head-dim clamping, step counter overflow, missing FFI catch_unwind, NaN logit collapse, and all-ignored cross-entropy returning zero—to six explicit structural defenses in ojas.
     subgraph Defects["Upstream & Peer Defects"]
         D1["tessl: CE writes dh via Cols::dense (Forces offset 0)\nCorrupts leading memory when dh is offset"]
         D2["metal-native: flash_attn_bwd clamps d_lim = min(D, 64u)\nSilently truncates dimensions above 64"]
@@ -78,6 +80,8 @@ flowchart TD
 
 ```mermaid
 flowchart LR
+    accTitle: Six immutable API invariants in ojas
+    accDescr: Lists six frozen API guarantees covering preserved tensor byte offsets, head dimension refusal, non-clamping budget reservations, checked step increments, non-finite value rejection, and explicit device selection without silent CPU fallback.
     F1["1. Tensor byte_offset is explicit and preserved by narrow()"]
     F2["2. Head dim > 256 returns UnsupportedHeadDim (Never Clamped; cap was 64 when written, METAL_MAX_HEAD_DIM)"]
     F3["3. Budget::try_reserve returns CapacityExceeded (Never Shrinks)"]

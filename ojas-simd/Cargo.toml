@@ -5,11 +5,16 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
-description = "Fast-tier f32 GEMM: NEON and AVX2+FMA micro-kernels, portable mul_add fallback, optional Accelerate."
+description = "Fast-tier f32 GEMM: NEON and AVX2+FMA micro-kernels, portable mul_add fallback, optional Accelerate or CBLAS."
 
 [features]
 # macOS only: exposes `sgemm_accelerate`, which links the Accelerate framework.
 accelerate = []
+# Vendor CBLAS (`cblas_sgemm`, `cblas_ssyrk`): exposes `sgemm_cblas` and
+# `ssyrk_cblas`. Off macOS, links `openblas` by default (override via
+# `OJAS_CBLAS_LIB` and optional `OJAS_CBLAS_LIB_DIR`). On macOS, links
+# Apple's Accelerate framework.
+cblas = []
 
 [dependencies]
 

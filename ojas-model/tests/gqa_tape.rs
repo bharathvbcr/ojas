@@ -183,7 +183,6 @@ fn tape_grads<Bk: Backend>(
     let wq = tape.leaf(host(&i.wq, &[H * D, C]))?;
     let wk = tape.leaf(host(&i.wk, &[HKV * D, C]))?;
     let wv = tape.leaf(host(&i.wv, &[HKV * D, C]))?;
-    let r = tape.leaf(host(&i.r, &[B, H, T, D]))?;
     let q = tape.linear(x, wq)?;
     let q = heads(&mut tape, q, H)?;
     let k = tape.linear(x, wk)?;
@@ -191,11 +190,11 @@ fn tape_grads<Bk: Backend>(
     let v = tape.linear(x, wv)?;
     let v = heads(&mut tape, v, HKV)?;
     let y = tape.causal_sdpa(q, k, v, window)?;
-    let loss = tape.mul(y, r)?;
-    tape.backward(loss)?;
+    let r = host(&i.r, &[B, H, T, D]);
+    tape.backward_with_grad(y, r)?;
     let mut out: Vec<Vec<f32>> = Vec::new();
     for var in [x, wq, wk, wv] {
-        let g = tape.grad(var).ok_or(OjasError::OutOfRange {
+        let g = tape.grad(var)?.present().ok_or(OjasError::OutOfRange {
             op: "gqa_tape",
             detail: "leaf has no gradient".to_string(),
         })?;

@@ -31,6 +31,25 @@ pub fn open_wgpu(
     )
 }
 
+/// Open the backend of a registered external provider charging `budget`,
+/// polling `check` as [`open_metal`] does, so a cancelled load returns
+/// without waiting for the provider's device to initialize.
+pub fn open_external(
+    provider: std::sync::Arc<dyn crate::external::ExternalDeviceProvider>,
+    budget: Budget,
+    check: impl FnMut() -> Result<(), String>,
+) -> Result<std::sync::Arc<dyn ojas_core::Backend + Send + Sync>, String> {
+    open_on_thread(
+        "external",
+        move || {
+            provider
+                .open(budget)
+                .map_err(|err| crate::device_error("load", &err))
+        },
+        check,
+    )
+}
+
 fn open_on_thread<T: Send + 'static>(
     device: &'static str,
     open: impl FnOnce() -> Result<T, String> + Send + 'static,
@@ -99,5 +118,70 @@ mod tests {
         let err =
             open_on_thread::<()>("wgpu", || panic!("ojas test: open"), || Ok(())).unwrap_err();
         assert_eq!(err, "wgpu open panicked");
+    }
+    #[test]
+    fn a_cancel_returns_while_an_external_provider_is_still_opening() {
+        use std::sync::{Arc, Mutex};
+
+        // Blocks in `open` until its sender is dropped.
+        struct Blocking(Mutex<Receiver<()>>);
+        impl crate::external::ExternalDeviceProvider for Blocking {
+            fn open(
+                &self,
+                budget: Budget,
+            ) -> Result<Arc<dyn ojas_core::Backend + Send + Sync>, ojas_device::DeviceError>
+            {
+                let _ = self.0.lock().unwrap_or_else(|e| e.into_inner()).recv();
+                Ok(Arc::new(ojas_cpu::CpuBackend::new(budget)))
+            }
+        }
+
+        let (release, gate) = mpsc::channel::<()>();
+        let mut calls = 0u32;
+        let err = open_external(
+            Arc::new(Blocking(Mutex::new(gate))),
+            Budget::new(1 << 20),
+            || {
+                calls += 1;
+                if calls > 2 {
+                    Err("cancelled: Explicit".to_string())
+                } else {
+                    Ok(())
+                }
+            },
+        )
+        .err()
+        .expect("a cancelled external open must not wait for the provider");
+        assert_eq!(err, "cancelled: Explicit");
+        assert_eq!(calls, 3);
+        drop(release);
+    }
+
+    #[test]
+    fn an_external_provider_error_is_the_load_error() {
+        use std::sync::Arc;
+
+        struct NoDevice;
+        impl crate::external::ExternalDeviceProvider for NoDevice {
+            fn open(
+                &self,
+                _budget: Budget,
+            ) -> Result<Arc<dyn ojas_core::Backend + Send + Sync>, ojas_device::DeviceError>
+            {
+                Err(ojas_device::DeviceError::NoDevice {
+                    kind: ojas_device::Device::Cuda,
+                    detail: "0 devices".to_string(),
+                })
+            }
+        }
+
+        let err = open_external(Arc::new(NoDevice), Budget::new(1 << 20), || Ok(()))
+            .err()
+            .expect("a provider error must surface");
+        let no_device = ojas_device::DeviceError::NoDevice {
+            kind: ojas_device::Device::Cuda,
+            detail: "0 devices".to_string(),
+        };
+        assert_eq!(err, crate::device_error("load", &no_device));
     }
 }

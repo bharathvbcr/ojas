@@ -7,6 +7,11 @@ rust-version.workspace = true
 repository.workspace = true
 description = "The nanolab GPT written once: spec, names, init, the block over Tape and Eval, and the device trainer."
 
+# Make or verify a quantised base and its twin (`qwen35::quant_base`).
+[[bin]]
+name = "ojas-quant-base"
+path = "src/bin/ojas_quant_base.rs"
+
 [dependencies]
 ojas-core = { version = "0.1.0", path = "../ojas-core" }
 ojas-cpu = { version = "0.1.0", path = "../ojas-cpu" }

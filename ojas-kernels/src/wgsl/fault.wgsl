@@ -1,8 +1,8 @@
 // Fault hand-off to the host: a module of its own so the first read on a
 // context compiles one one-lane kernel, not a whole op family.
 //
-// `held` is an array of hold slots of four words each: 0 and 1 the 64-bit op
-// mask, 2 the first-op entry, 3 unused. Every read owns one slot for the
+// `held` is an array of hold slots of eight words each: 0..3 the 128-bit op
+// mask, 4 the first-op entry, 5..7 unused. Every read owns one slot for the
 // span between its hold and the host seeing the copy (ft-84e2b74e), so no two
 // reads ever hold the same words: the hold writes its slot (a store, not a
 // merge), the read copies exactly that slot out, and nothing needs clearing
@@ -26,24 +26,34 @@ const HOLD_ORPHANS: u32 = 13u;
 
 @compute @workgroup_size(1, 1, 1)
 fn fault_hold() {
-    var lo = 0u;
-    var hi = 0u;
+    var m0 = 0u;
+    var m1 = 0u;
+    var m2 = 0u;
+    var m3 = 0u;
     var first = 0u;
     let n = min(pw(1u), HOLD_ORPHANS);
     for (var i = 0u; i < n; i = i + 1u) {
-        let o = pw(2u + i) * 4u;
-        lo = lo | atomicExchange(&held[o], 0u);
-        hi = hi | atomicExchange(&held[o + 1u], 0u);
-        let f = atomicExchange(&held[o + 2u], 0u);
+        let o = pw(2u + i) * 8u;
+        m0 = m0 | atomicExchange(&held[o], 0u);
+        m1 = m1 | atomicExchange(&held[o + 1u], 0u);
+        m2 = m2 | atomicExchange(&held[o + 2u], 0u);
+        m3 = m3 | atomicExchange(&held[o + 3u], 0u);
+        let f = atomicExchange(&held[o + 4u], 0u);
         if (first == 0u) { first = f; }
     }
-    lo = lo | atomicExchange(&fault[0], 0u);
-    hi = hi | atomicExchange(&fault[1], 0u);
-    let live_first = atomicExchange(&fault[2], 0u);
+    m0 = m0 | atomicExchange(&fault[0], 0u);
+    m1 = m1 | atomicExchange(&fault[1], 0u);
+    m2 = m2 | atomicExchange(&fault[2], 0u);
+    m3 = m3 | atomicExchange(&fault[3], 0u);
+    let live_first = atomicExchange(&fault[4], 0u);
     if (first == 0u) { first = live_first; }
-    let s = pw(0u) * 4u;
-    atomicStore(&held[s], lo);
-    atomicStore(&held[s + 1u], hi);
-    atomicStore(&held[s + 2u], first);
-    atomicStore(&held[s + 3u], 0u);
+    let s = pw(0u) * 8u;
+    atomicStore(&held[s], m0);
+    atomicStore(&held[s + 1u], m1);
+    atomicStore(&held[s + 2u], m2);
+    atomicStore(&held[s + 3u], m3);
+    atomicStore(&held[s + 4u], first);
+    atomicStore(&held[s + 5u], 0u);
+    atomicStore(&held[s + 6u], 0u);
+    atomicStore(&held[s + 7u], 0u);
 }

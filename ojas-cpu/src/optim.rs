@@ -41,7 +41,10 @@ use ojas_core::{
 
 use std::sync::Mutex;
 
-use crate::gemm::{gemm_out, gram_out, scratch as gemm_scratch, whole_call, Mat};
+use crate::gemm::{
+    bf16_gemm_out, bf16_gram_out, bf16_scratch, gemm_out, gram_out, scratch as gemm_scratch,
+    whole_call, Mat,
+};
 use crate::linalg::transpose;
 use crate::pool::Exec;
 use crate::pool::{self, scoped};
@@ -418,11 +421,17 @@ fn adam_check<C: AdamMath, const DECAYS: bool, const LOW: bool>(
     g: &[f32],
     m: &[f32],
     v: &[f32],
+    grad_scale: f32,
 ) -> bool {
     let n = block_len(p, g, m, v);
     let mut ok = true;
     for i in 0..n {
-        ok &= c.elem::<DECAYS, LOW>(p[i], g[i], m[i], v[i]).3;
+        let gi = if grad_scale == 1.0 {
+            g[i]
+        } else {
+            g[i] * grad_scale
+        };
+        ok &= c.elem::<DECAYS, LOW>(p[i], gi, m[i], v[i]).3;
     }
     ok
 }
@@ -435,10 +444,16 @@ fn adam_store<C: AdamMath, const DECAYS: bool, const LOW: bool>(
     g: &[f32],
     m: &mut [f32],
     v: &mut [f32],
+    grad_scale: f32,
 ) {
     let n = block_len(p, g, m, v);
     for i in 0..n {
-        let (np, nm, nv, _) = c.elem::<DECAYS, LOW>(p[i], g[i], m[i], v[i]);
+        let gi = if grad_scale == 1.0 {
+            g[i]
+        } else {
+            g[i] * grad_scale
+        };
+        let (np, nm, nv, _) = c.elem::<DECAYS, LOW>(p[i], gi, m[i], v[i]);
         p[i] = np;
         m[i] = nm;
         v[i] = nv;
@@ -510,6 +525,7 @@ pub(crate) fn adamw(
 /// The element arithmetic is f64 under [`Numerics::Exact`] and f32 under
 /// [`Numerics::Fast`] ([`AdamMath`]). Each element is computed alone, so the
 /// bits do not depend on the thread count under either.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn adamw_in_place(
     op: &'static str,
     exec: Exec<'_>,
@@ -518,6 +534,7 @@ pub(crate) fn adamw_in_place(
     moment1: &mut Tensor,
     moment2: &mut Tensor,
     coeffs: AdamCoeffs,
+    grad_scale: f32,
 ) -> Result<(), OjasError> {
     let len = param.num_elements()?;
     let claimed = param
@@ -534,7 +551,9 @@ pub(crate) fn adamw_in_place(
     }
     let flags = (coeffs.decays, coeffs.low(exec.numerics));
     match exec.numerics {
-        Numerics::Exact => adam_passes(op, exec, param, grad, moment1, moment2, &coeffs, flags),
+        Numerics::Exact => adam_passes(
+            op, exec, param, grad, moment1, moment2, &coeffs, flags, grad_scale,
+        ),
         Numerics::Fast => adam_passes(
             op,
             exec,
@@ -544,6 +563,7 @@ pub(crate) fn adamw_in_place(
             moment2,
             &coeffs.fast(),
             flags,
+            grad_scale,
         ),
     }
 }
@@ -564,6 +584,7 @@ fn adam_passes<C: AdamMath>(
     moment2: &mut Tensor,
     c: &C,
     flags: (bool, bool),
+    grad_scale: f32,
 ) -> Result<(), OjasError> {
     let g = f32_values(op, grad)?;
     {
@@ -581,10 +602,10 @@ fn adam_passes<C: AdamMath>(
                 elem_block(op, v, b, n)?,
             );
             Ok(match flags {
-                (true, true) => adam_check::<C, true, true>(c, p, g, m, v),
-                (true, false) => adam_check::<C, true, false>(c, p, g, m, v),
-                (false, true) => adam_check::<C, false, true>(c, p, g, m, v),
-                (false, false) => adam_check::<C, false, false>(c, p, g, m, v),
+                (true, true) => adam_check::<C, true, true>(c, p, g, m, v, grad_scale),
+                (true, false) => adam_check::<C, true, false>(c, p, g, m, v, grad_scale),
+                (false, true) => adam_check::<C, false, true>(c, p, g, m, v, grad_scale),
+                (false, false) => adam_check::<C, false, false>(c, p, g, m, v, grad_scale),
             })
         })?;
         if !finite.into_iter().all(|ok| ok) {
@@ -610,10 +631,10 @@ fn adam_passes<C: AdamMath>(
             .ok_or_else(|| shape(op, "adamw block claimed twice"))?;
         let g = elem_block(op, g, b, p.len())?;
         match flags {
-            (true, true) => adam_store::<C, true, true>(c, p, g, m, v),
-            (true, false) => adam_store::<C, true, false>(c, p, g, m, v),
-            (false, true) => adam_store::<C, false, true>(c, p, g, m, v),
-            (false, false) => adam_store::<C, false, false>(c, p, g, m, v),
+            (true, true) => adam_store::<C, true, true>(c, p, g, m, v, grad_scale),
+            (true, false) => adam_store::<C, true, false>(c, p, g, m, v, grad_scale),
+            (false, true) => adam_store::<C, false, true>(c, p, g, m, v, grad_scale),
+            (false, false) => adam_store::<C, false, false>(c, p, g, m, v, grad_scale),
         }
         Ok(())
     })?;
@@ -769,12 +790,14 @@ const MUON_ROW_BANDS: usize = 6;
 /// kernel is a different result. A product Accelerate would not take for a
 /// single row stays one call.
 ///
-/// Off macOS a whole call is `ojas_simd::sgemm_tile` over the plan's tiles,
-/// which already spreads one product over the pool's threads, and its bits
-/// do not depend on the tiling. Bands there would nest a second set of
-/// spawned threads, each packing into its own buffer that
-/// [`crate::gemm::scratch`] (and so [`muon_scratch`]) does not count, so
-/// every product stays one [`crate::gemm::gemm`] call.
+/// Off macOS a whole call is either vendor CBLAS (`--features cblas`, which
+/// already threads internally, so row bands would oversubscribe the cores) or
+/// `ojas_simd::sgemm_tile` over the plan's tiles (which already spreads one
+/// product over the pool's threads, and its bits do not depend on the tiling).
+/// Bands there would also nest a second set of spawned threads on fallback,
+/// each packing into its own buffer that [`crate::gemm::scratch`] (and so
+/// [`muon_scratch`]) does not count, so every product stays one
+/// [`crate::gemm::gemm`] call.
 fn ns_gemm_out(exec: Exec<'_>, a: Mat<'_>, b: Mat<'_>, c: &mut [f32]) -> Result<(), OjasError> {
     const OP: &str = "muon_ns5_step";
     let (m, k, n) = (a.rows, a.cols, b.cols);
@@ -924,18 +947,25 @@ fn newton_schulz(
     let mut am = vec![0.0f32; sq];
     let mut a2 = vec![0.0f32; sq];
     let mut bx = vec![0.0f32; x.len()];
+    let use_bf16_simd = bf16 && exec.numerics == Numerics::Fast && ojas_simd::bf16_gemm_available();
     for _ in 0..5 {
         let xm = if view {
             Mat::row_major(&x, c, r).t()
         } else {
             Mat::row_major(&x, r, c)
         };
-        gram_out(OP, exec, &xm, &mut am)?;
+        if use_bf16_simd && whole_call(exec.numerics, r, c, r) {
+            bf16_gram_out(OP, exec, &xm, &mut am)?;
+        } else {
+            gram_out(OP, exec, &xm, &mut am)?;
+        }
         if bf16 {
             round_bf16_in_place(exec, &mut am)?;
         }
         let a_mat = Mat::row_major(&am, r, r);
-        if one_cblas {
+        if use_bf16_simd && whole_call(exec.numerics, r, r, r) {
+            bf16_gemm_out(OP, exec, &a_mat, &a_mat, &mut a2)?;
+        } else if one_cblas {
             gemm_out(OP, exec, &a_mat, &a_mat, &mut a2)?;
         } else {
             ns_gemm_out(exec, a_mat, a_mat, &mut a2)?;
@@ -956,7 +986,14 @@ fn newton_schulz(
         if view {
             let sm = Mat::row_major(&x, c, r);
             let bt = Mat::row_major(b_mat, r, r).t();
-            gemm_out(OP, exec, &sm, &bt, &mut bx)?;
+            if use_bf16_simd && whole_call(exec.numerics, c, r, r) {
+                bf16_gemm_out(OP, exec, &sm, &bt, &mut bx)?;
+            } else {
+                gemm_out(OP, exec, &sm, &bt, &mut bx)?;
+            }
+        } else if use_bf16_simd && whole_call(exec.numerics, r, r, c) {
+            let bm = Mat::row_major(b_mat, r, r);
+            bf16_gemm_out(OP, exec, &bm, &xm, &mut bx)?;
         } else if one_cblas {
             let bm = Mat::row_major(b_mat, r, r);
             gemm_out(OP, exec, &bm, &xm, &mut bx)?;
@@ -1020,11 +1057,19 @@ pub(crate) fn muon_scratch(
             .ok_or_else(|| scratch_overflow(op))
     };
     let (l3, l4) = (times(l, 3)?, times(l, 4)?);
+    let prod_scratch = |m: usize, k: usize, n: usize| -> Result<usize, OjasError> {
+        let f32_s = gemm_scratch(op, exec, m, k, n)?;
+        if ojas_simd::bf16_gemm_available() {
+            Ok(f32_s.max(bf16_scratch(op, exec, m, k, n)?))
+        } else {
+            Ok(f32_s)
+        }
+    };
     let phases = [
         l3,
-        sum(&[l3, times(sq, 2)?, gemm_scratch(op, exec, r, c, r)?])?,
-        sum(&[l3, times(sq, 2)?, gemm_scratch(op, exec, r, r, r)?])?,
-        sum(&[l3, times(sq, 2)?, gemm_scratch(op, exec, r, r, c)?])?,
+        sum(&[l3, times(sq, 2)?, prod_scratch(r, c, r)?])?,
+        sum(&[l3, times(sq, 2)?, prod_scratch(r, r, r)?])?,
+        sum(&[l3, times(sq, 2)?, prod_scratch(r, r, c)?])?,
         l4,
     ];
     Ok(phases.into_iter().max().unwrap_or(0))

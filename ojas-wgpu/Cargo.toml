@@ -7,6 +7,11 @@ rust-version.workspace = true
 repository.workspace = true
 description = "Portable GPU path. One WGSL compute shader, launched through wgpu."
 
+[features]
+# Opt-in cooperative-matrix GEMM (8x8x8 f32) behind wgpu's experimental feature
+# gate. Off by default; default builds stay on the portable scalar/vec4 kernels.
+coop-matrix = []
+
 [dependencies]
 ojas-device = { version = "0.1.0", path = "../ojas-device" }
 ojas-kernels = { version = "0.1.0", path = "../ojas-kernels" }

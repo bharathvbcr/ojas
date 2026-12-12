@@ -31,15 +31,19 @@ use ojas_core::{
     LE_READ_CHUNK_BYTES,
 };
 use ojas_data::CounterRng;
+use ojas_io::sha256::HashedFile;
 use ojas_io::{
-    affine_spec_from_config, bf16_to_f32, f16_to_f32, read_affine_quantized, JsonValue,
-    SafeTensors, StDtype,
+    affine_spec_from_config, bf16_to_f32, f16_to_f32, read_affine_quantized, CheckpointView,
+    JsonValue, SafeTensors, StDtype, TensorSource,
 };
 
 use crate::init::fnv1a;
 use crate::lora::{LoraConfig, LoraSite};
 
-use crate::qwen35::adapters::{verify_base_file, AdapterError, BaseIdentity, QuantStorage};
+use crate::qwen35::adapters::{
+    verify_base_checkpoint, verify_base_file, verify_hashed_base, AdapterError, BaseIdentity,
+    QuantStorage,
+};
 use crate::qwen35::spec::{Qwen35Mixer, Qwen35Spec};
 
 /// A frozen linear weight of the base: held dense (`Dense`, a tensor or a graph value) or, for a
@@ -638,8 +642,8 @@ type Run = (usize, usize);
 /// element count of `shape`, or this refuses before anything is charged or
 /// read. A failed read returns its own error, and the half-decoded output is
 /// dropped with its charge.
-fn load_runs(
-    file: &SafeTensors<'_>,
+fn load_runs<S: TensorSource + ?Sized>(
+    file: &S,
     name: &str,
     storage: DType,
     shape: &[usize],
@@ -701,15 +705,15 @@ fn covered_runs(name: &str, shape: &[usize], runs: &[Run]) -> Result<usize, Ojas
 /// by [`ojas_core::upload_from`] into the new tensor's storage on `backend`
 /// instead of a host tensor ([`place_hf`]). The run list is checked, and the
 /// stored dtype read, before the backend is called.
-fn place_runs<B: BackendCore + ?Sized>(
+fn place_runs<B: BackendCore + ?Sized, S: TensorSource + Send + Sync + 'static>(
     backend: &B,
-    file: &Arc<SafeTensors<'static>>,
+    file: &Arc<S>,
     name: &str,
     storage: DType,
     shape: &[usize],
     runs: &[Run],
 ) -> Result<Tensor, OjasError> {
-    let stored = stored_float(file, name)?;
+    let stored = stored_float(file.as_ref(), name)?;
     covered_runs(name, shape, runs)?;
     if !matches!(storage, DType::F32 | DType::Bf16) {
         return Err(OjasError::Dtype {
@@ -735,19 +739,21 @@ fn place_runs<B: BackendCore + ?Sized>(
 /// One tensor's runs of a checkpoint, decoded by [`decode_runs_f32`] or
 /// [`decode_runs_bf16`] into whatever storage the backend hands over: the
 /// source behind [`place_runs`].
-struct RunsSource {
-    file: Arc<SafeTensors<'static>>,
+struct RunsSource<S> {
+    file: Arc<S>,
     name: String,
     stored: StDtype,
     runs: Vec<Run>,
 }
 
-impl HostSource for RunsSource {
+impl<S: TensorSource + Send + Sync + 'static> HostSource for RunsSource<S> {
     fn write(&mut self, sink: &mut HostSink<'_>) -> Result<(), OjasError> {
         match sink {
-            HostSink::F32(s) => decode_runs_f32(&self.file, &self.name, self.stored, &self.runs, s),
+            HostSink::F32(s) => {
+                decode_runs_f32(self.file.as_ref(), &self.name, self.stored, &self.runs, s)
+            }
             HostSink::Bf16(s) => {
-                decode_runs_bf16(&self.file, &self.name, self.stored, &self.runs, s)
+                decode_runs_bf16(self.file.as_ref(), &self.name, self.stored, &self.runs, s)
             }
             HostSink::F16(_) => Err(OjasError::Dtype {
                 op: LOAD_OP,
@@ -759,9 +765,9 @@ impl HostSource for RunsSource {
 }
 
 /// The stored dtype of `name`, refused unless it is one this crate decodes.
-fn stored_float(file: &SafeTensors<'_>, name: &str) -> Result<StDtype, OjasError> {
+fn stored_float<S: TensorSource + ?Sized>(file: &S, name: &str) -> Result<StDtype, OjasError> {
     let stored = file
-        .info(name)
+        .tensor_info(name)
         .map_err(|e| refuse(LOAD_OP, format!("{name}: {e}")))?
         .dtype;
     match stored {
@@ -775,8 +781,8 @@ fn stored_float(file: &SafeTensors<'_>, name: &str) -> Result<StDtype, OjasError
 
 /// `runs` of `name` decoded to f32 and appended to `out`: f32 as stored,
 /// bf16 and f16 widened exactly.
-fn decode_runs_f32(
-    file: &SafeTensors<'_>,
+fn decode_runs_f32<S: TensorSource + ?Sized>(
+    file: &S,
     name: &str,
     stored: StDtype,
     runs: &[Run],
@@ -797,8 +803,8 @@ fn decode_runs_f32(
 
 /// `runs` of `name` as bf16 bits appended to `out`: bf16 as stored, f32
 /// rounded once to nearest even, f16 widened exactly and then rounded once.
-fn decode_runs_bf16(
-    file: &SafeTensors<'_>,
+fn decode_runs_bf16<S: TensorSource + ?Sized>(
+    file: &S,
     name: &str,
     stored: StDtype,
     runs: &[Run],
@@ -821,8 +827,8 @@ fn decode_runs_bf16(
 /// bytes per element, read `READ_CHUNK_BYTES` at a time and appended to
 /// `out` in order, one `decode` per element. The destination is any
 /// [`Extend`], so the same loop can fill other storage than a host vector.
-fn decode_runs<T>(
-    file: &SafeTensors<'_>,
+fn decode_runs<T, S: TensorSource + ?Sized>(
+    file: &S,
     name: &str,
     width: usize,
     runs: &[Run],
@@ -885,9 +891,9 @@ fn decode_runs<T>(
 /// Every name and shape of [`hf_tensors`] is checked from the header before
 /// any tensor is read; a missing tensor or another shape is refused by name.
 /// Tensors outside the tower (the vision tower, the MTP block) are not read.
-pub fn load_hf(
+pub fn load_hf<S: TensorSource + ?Sized>(
     spec: &Qwen35Spec,
-    file: &SafeTensors<'_>,
+    file: &S,
     prefix: &str,
     linears: DType,
     table: DType,
@@ -927,10 +933,10 @@ pub fn load_hf(
 /// The file is shared with each tensor's source, which a backend may run on a thread of its own:
 /// hence the `Arc` of a reader that owns its file ([`SafeTensors::open`] and
 /// [`SafeTensors::from_file`] give one).
-pub fn place_hf<B: BackendCore + ?Sized>(
+pub fn place_hf<B: BackendCore + ?Sized, S: TensorSource + Send + Sync + 'static>(
     backend: &B,
     spec: &Qwen35Spec,
-    file: &Arc<SafeTensors<'static>>,
+    file: &Arc<S>,
     prefix: &str,
     linears: DType,
     table: DType,
@@ -942,7 +948,7 @@ pub fn place_hf<B: BackendCore + ?Sized>(
     };
     load_tower(
         spec,
-        file,
+        file.as_ref(),
         prefix,
         linears,
         table,
@@ -995,7 +1001,7 @@ enum Part {
 
 /// Whether the Hugging Face tensor `name` is one of the ten adapted kinds' `.weight`: the weights
 /// a quantised base holds packed. `in_proj_a`, `in_proj_b` and the tied table are not.
-fn is_wrapped_tensor(name: &str) -> bool {
+pub(crate) fn is_wrapped_tensor(name: &str) -> bool {
     LORA_KINDS
         .iter()
         .any(|k| name.ends_with(&format!(".{}.weight", k.suffix())))
@@ -1014,9 +1020,9 @@ type ReadRuns<'a> = dyn Fn(&str, DType, &[usize], &[Run]) -> Result<Tensor, Ojas
 /// tensor for [`load_hf`], [`place_runs`] straight onto a backend for [`place_hf`]. `budget` is the
 /// one the tensors are charged to, checked for the whole tower before any is read.
 #[allow(clippy::too_many_arguments)]
-fn load_tower<W, E: From<OjasError>>(
+fn load_tower<S: TensorSource + ?Sized, W, E: From<OjasError>>(
     spec: &Qwen35Spec,
-    file: &SafeTensors<'_>,
+    file: &S,
     prefix: &str,
     linears: DType,
     table: DType,
@@ -1038,7 +1044,7 @@ fn load_tower<W, E: From<OjasError>>(
             continue;
         }
         let info = file
-            .info(&want.name)
+            .tensor_info(&want.name)
             .map_err(|e| refuse(OP, format!("{}: {e}", want.name)))?;
         let got: Vec<usize> = info.shape.iter().map(|&n| n as usize).collect();
         if got != want.shape {
@@ -1181,9 +1187,12 @@ fn load_tower<W, E: From<OjasError>>(
 /// base: `expected` is the [`BaseIdentity`] the adapter checkpoint records.
 ///
 /// A mismatch is refused before any tensor is allocated and before the
-/// budget is charged or even checked. The cost is one extra read of the whole
-/// file, in bounded chunks, before the load's own reads: about 4.5 GB at 2B,
-/// on the order of 10 to 20 s at the bench's SHA-256 throughput (inferred).
+/// budget is charged or even checked. The cost is one read of the whole
+/// file into memory, in bounded chunks, hashed as it is read, before the load's
+/// own reads (which then come from that buffer): about 4.5 GB at 2B.
+/// On a CPU with a SHA-256 unit that is about 2 s (2.5 GB/s on an M5 Pro);
+/// on the portable compression it is 12 s there and about 24 s on an x86_64
+/// host (`place_runs_open_path_seconds` measures it).
 /// The hashed handle is the one parsed, so the bytes loaded are the bytes
 /// hashed. The quantizer record is checked for shape only: the file holds no
 /// record to compare it with.
@@ -1201,12 +1210,8 @@ pub fn load_hf_pinned(
     table: DType,
     budget: &Budget,
 ) -> Result<Qwen35Params<Tensor>, AdapterError> {
-    let file = verify_base_file(path, expected)?;
-    let st = SafeTensors::from_file(file).map_err(|e| AdapterError::Unreadable {
-        file: expected.file_name.clone(),
-        detail: e.detail().to_string(),
-    })?;
-    Ok(load_hf(spec, &st, prefix, linears, table, budget)?)
+    let view = verify_base_checkpoint(path, expected)?;
+    Ok(load_hf(spec, &view, prefix, linears, table, budget)?)
 }
 
 /// [`load_hf_pinned`] straight onto `backend` ([`place_hf`]): the same pin,
@@ -1223,15 +1228,45 @@ pub fn place_hf_pinned<B: BackendCore + ?Sized>(
     linears: DType,
     table: DType,
 ) -> Result<Qwen35Params<Tensor>, AdapterError> {
-    let file = verify_base_file(path, expected)?;
-    let st = SafeTensors::from_file(file).map_err(|e| AdapterError::Unreadable {
-        file: expected.file_name.clone(),
-        detail: e.detail().to_string(),
-    })?;
+    let view = verify_base_checkpoint(path, expected)?;
+    place_verified(backend, spec, view, prefix, linears, table)
+}
+
+/// [`place_hf_pinned`] of a base the caller has already opened and hashed
+/// ([`ojas_io::sha256::HashedFile::open`]): the pin is checked against the
+/// handle's path and the digest taken when it was read
+/// ([`verify_hashed_base`]), so the file is not read a second time to hash
+/// it, and the bytes placed are the buffer that was hashed. Errors as for
+/// [`place_hf_pinned`], and [`AdapterError::Unreadable`] when the handle was
+/// released.
+pub fn place_hf_hashed<B: BackendCore + ?Sized>(
+    backend: &B,
+    spec: &Qwen35Spec,
+    base: &HashedFile,
+    expected: &BaseIdentity,
+    prefix: &str,
+    linears: DType,
+    table: DType,
+) -> Result<Qwen35Params<Tensor>, AdapterError> {
+    let st = verify_hashed_base(base, expected)?;
+    let view = CheckpointView::from_single(expected.file_name.clone(), st);
+    place_verified(backend, spec, view, prefix, linears, table)
+}
+
+/// The tail both pinned placements share: the verified checkpoint (one file or every shard),
+/// then [`place_hf`].
+fn place_verified<B: BackendCore + ?Sized>(
+    backend: &B,
+    spec: &Qwen35Spec,
+    view: CheckpointView,
+    prefix: &str,
+    linears: DType,
+    table: DType,
+) -> Result<Qwen35Params<Tensor>, AdapterError> {
     Ok(place_hf(
         backend,
         spec,
-        &Arc::new(st),
+        &Arc::new(view),
         prefix,
         linears,
         table,
@@ -1251,7 +1286,8 @@ pub fn place_hf_pinned<B: BackendCore + ?Sized>(
 /// 2. `expected.quantizer` must say [`QuantStorage::ResidentPacked`]
 ///    ([`AdapterError::NotResidentRecord`]), `config` (the base's `config.json`) must name an
 ///    affine quantisation ([`AdapterError::ResidentQuantizerDisagrees`] when it names none), q4
-///    is [`AdapterError::UnsupportedResidentBits`] (it has goldens but no resident path), and
+///    is [`AdapterError::UnsupportedResidentBits`] (this default path stays q8;
+///    [`load_hf_affine_pinned`] is the explicit q4 opt-in), and
 ///    the record's `bits` and `group_size` must equal the config's
 ///    ([`AdapterError::ResidentQuantizerDisagrees`]);
 /// 3. a quantised tensor outside the ten adapted kinds is
@@ -1278,11 +1314,67 @@ pub fn load_hf_q8_pinned<B: Backend + ?Sized>(
     budget: &Budget,
     backend: &B,
 ) -> Result<Qwen35Params<Tensor, FrozenWeight<Tensor>>, AdapterError> {
-    let file = verify_base_file(path, expected)?;
-    let st = SafeTensors::from_file(file).map_err(|e| AdapterError::Unreadable {
-        file: expected.file_name.clone(),
-        detail: e.detail().to_string(),
-    })?;
+    load_resident(
+        spec,
+        path,
+        expected,
+        config,
+        prefix,
+        linears,
+        table,
+        budget,
+        backend,
+        &[AffineBits::Q8],
+    )
+}
+
+/// [`load_hf_q8_pinned`] that also accepts a 4-bit base: the explicit opt-in to a resident q4 base
+/// (the default loader accepts 8 bits only). Every step, refusal and memory bound is [`load_hf_q8_pinned`]'s except the
+/// width check of step 2, which accepts 4 and 8 bits (no other width is an [`AffineBits`]). Each
+/// placed part carries its spec, so the tape dequantises it at its own width. The default loader
+/// keeps refusing q4: a caller reaches a q4 base only by naming this function.
+#[allow(clippy::too_many_arguments)]
+pub fn load_hf_affine_pinned<B: Backend + ?Sized>(
+    spec: &Qwen35Spec,
+    path: &Path,
+    expected: &BaseIdentity,
+    config: &JsonValue,
+    prefix: &str,
+    linears: DType,
+    table: DType,
+    budget: &Budget,
+    backend: &B,
+) -> Result<Qwen35Params<Tensor, FrozenWeight<Tensor>>, AdapterError> {
+    load_resident(
+        spec,
+        path,
+        expected,
+        config,
+        prefix,
+        linears,
+        table,
+        budget,
+        backend,
+        &[AffineBits::Q4, AffineBits::Q8],
+    )
+}
+
+/// The one implementation of the resident loaders; `widths` are the code widths the caller
+/// accepts, any other is [`AdapterError::UnsupportedResidentBits`].
+#[allow(clippy::too_many_arguments)]
+fn load_resident<B: Backend + ?Sized>(
+    spec: &Qwen35Spec,
+    path: &Path,
+    expected: &BaseIdentity,
+    config: &JsonValue,
+    prefix: &str,
+    linears: DType,
+    table: DType,
+    budget: &Budget,
+    backend: &B,
+    widths: &[AffineBits],
+) -> Result<Qwen35Params<Tensor, FrozenWeight<Tensor>>, AdapterError> {
+    let st = verify_base_file(path, expected)?;
     check_storages(linears, table)?;
     let record = match &expected.quantizer {
         Some(q) if q.storage == QuantStorage::ResidentPacked => q,
@@ -1299,7 +1391,7 @@ pub fn load_hf_q8_pinned<B: Backend + ?Sized>(
             config: "no quantization block".to_string(),
         }
     })?;
-    if affine.bits() != AffineBits::Q8 {
+    if !widths.contains(&affine.bits()) {
         return Err(AdapterError::UnsupportedResidentBits {
             bits: affine.bits().bits(),
         });
@@ -1688,12 +1780,12 @@ impl LoraTarget {
     /// bf16 weight is `dequant(Q(W))`). That tensor and the fused `B` are
     /// freed before this returns. The host copies of the `B` parts are
     /// `out * r` f32, uncharged, and gone before the base is read.
-    pub fn merged_bf16<B: Backend>(
+    pub fn merged_bf16<B: Backend, S: TensorSource + ?Sized>(
         &self,
         spec: &Qwen35Spec,
         site: &LoraSite<Tensor>,
         config: &LoraConfig,
-        file: &SafeTensors<'_>,
+        file: &S,
         backend: &B,
     ) -> Result<Tensor, OjasError> {
         const OP: &str = "qwen35::merged_bf16";
@@ -1733,7 +1825,7 @@ impl LoraTarget {
             ));
         }
         let info = file
-            .info(&self.name)
+            .tensor_info(&self.name)
             .map_err(|e| refuse(OP, format!("{}: {e}", self.name)))?;
         // A packed q8 weight is not merged (W3-D4): the shape check below would refuse it for
         // its `[out, in/4]` words, which names the wrong problem.
@@ -1791,9 +1883,9 @@ impl LoraTarget {
 /// each name must be present with the shape the spec gives. A selected
 /// target the index lacks, or has with another shape, is refused by name;
 /// nothing is read from tensor data.
-pub fn lora_targets(
+pub fn lora_targets<S: TensorSource + ?Sized>(
     spec: &Qwen35Spec,
-    file: &SafeTensors<'_>,
+    file: &S,
     prefix: &str,
     kinds: &[LoraKind],
 ) -> Result<Vec<LoraTarget>, OjasError> {
@@ -1823,7 +1915,7 @@ pub fn lora_targets(
                 LoraKind::MlpDown => (f, vec![d]),
             };
             let name = format!("{prefix}layers.{layer}.{}.weight", kind.suffix());
-            let info = file.info(&name).map_err(|e| {
+            let info = file.tensor_info(&name).map_err(|e| {
                 refuse(
                     OP,
                     format!("LoRA target {name} is not in the checkpoint: {e}"),
@@ -2037,12 +2129,12 @@ impl Qwen35Lora<LoraSite<Tensor>> {
     /// slot no target names (it would be silently left out of the export). A
     /// failure, or an error from `sink`, stops the run; tensors already
     /// handed to `sink` stay with it.
-    pub fn merge_bf16<B: Backend>(
+    pub fn merge_bf16<B: Backend, S: TensorSource + ?Sized>(
         &self,
         spec: &Qwen35Spec,
         targets: &[LoraTarget],
         config: &LoraConfig,
-        file: &SafeTensors<'_>,
+        file: &S,
         backend: &B,
         sink: &mut impl FnMut(&str, Tensor) -> Result<(), OjasError>,
     ) -> Result<(), OjasError> {
@@ -2285,5 +2377,157 @@ mod tests {
             drop(got);
         }
         assert_eq!(budget.live_bytes().unwrap(), 0);
+    }
+    /// The default `upload_from` route (`upload_by_staging`): every value is
+    /// written into a charged host scratch that `upload` then hands back as the
+    /// tensor. It is the host side of the staging route a device backend
+    /// without a direct route takes, with the device copy left out.
+    struct Staging(Budget);
+    impl BackendCore for Staging {
+        fn id(&self) -> ojas_core::BackendId {
+            ojas_core::BackendId::Cpu
+        }
+        fn budget(&self) -> &Budget {
+            &self.0
+        }
+        fn upload(&self, t: &Tensor) -> Result<Tensor, OjasError> {
+            Ok(t.clone())
+        }
+    }
+
+    /// A synthetic checkpoint of about `mb` MiB at `path`: rank-2 BF16
+    /// tensors of 2048 columns (the bulk of a frozen base) and, after each, a
+    /// rank-1 F32 tensor (a norm weight). The values are a fixed finite pattern.
+    fn write_bench_file(path: &Path, mb: usize) {
+        const COLS: usize = 2048;
+        const ROWS: usize = 2048;
+        let count = (mb << 20).div_ceil(ROWS * COLS * 2).max(1);
+        let wide: Vec<u8> = (0..ROWS * COLS)
+            .flat_map(|i| f32_to_bf16(((i % 977) as f32 - 488.0) / 4096.0).to_le_bytes())
+            .collect();
+        let narrow: Vec<u8> = (0..COLS)
+            .flat_map(|i| (1.0 + i as f32 / 8192.0).to_le_bytes())
+            .collect();
+        let names: Vec<(String, String)> = (0..count)
+            .map(|i| (format!("w.{i}.weight"), format!("n.{i}.weight")))
+            .collect();
+        let (wide_shape, narrow_shape) = ([ROWS as u64, COLS as u64], [COLS as u64]);
+        let items: Vec<ojas_io::TensorOut<'_>> = names
+            .iter()
+            .flat_map(|(w, n)| {
+                [
+                    ojas_io::TensorOut {
+                        name: w,
+                        dtype: StDtype::BF16,
+                        shape: &wide_shape,
+                        data: &wide,
+                    },
+                    ojas_io::TensorOut {
+                        name: n,
+                        dtype: StDtype::F32,
+                        shape: &narrow_shape,
+                        data: &narrow,
+                    },
+                ]
+            })
+            .collect();
+        ojas_io::write_safetensors(path, &items, &[]).unwrap();
+    }
+
+    /// Open-path timing of the base load's host work: the file's sha256
+    /// (`HashedFile::open`, the pin's one hash), then every floating-point
+    /// tensor of a checkpoint read whole as `place_hf` reads it
+    /// (`place_runs`, rank-2 tensors into `Bf16` storage and the rest into
+    /// `F32`), each dropped once made so only one tensor is resident, beside the
+    /// same tensors read by `load_runs` into host tensors. The file is a
+    /// synthetic one of `OJAS_LOAD_BENCH_MB` MiB (default 512), or the
+    /// checkpoint at `OJAS_LOAD_BENCH_FILE`; `OJAS_LOAD_BENCH_REPS` passes
+    /// (default 3) alternate them, and the minimum of each is printed.
+    ///
+    /// It fails when the hash runs under 1 GB/s on a CPU with a SHA-256 unit
+    /// (the unit runs at 2.5 GB/s on an M5 Pro, the portable compression at
+    /// 0.37 GB/s), and when `place_runs` takes over three times what
+    /// `load_runs` takes: they read the same bytes with the same decode, and a
+    /// value-at-a-time sink made it four times.
+    #[test]
+    #[ignore = "timing bench: cargo test -p ojas-model --release --lib place_runs_open_path_seconds -- --ignored --nocapture (OJAS_LOAD_BENCH_MB, OJAS_LOAD_BENCH_FILE, OJAS_LOAD_BENCH_REPS)"]
+    fn place_runs_open_path_seconds() {
+        use std::time::Instant;
+        let env_usize = |key: &str, default: usize| {
+            std::env::var(key).map_or(default, |v| v.parse().expect(key))
+        };
+        let reps = env_usize("OJAS_LOAD_BENCH_REPS", 3).max(1);
+        let scratch = std::env::temp_dir().join(format!("ojas-load-bench-{}", std::process::id()));
+        let path = match std::env::var("OJAS_LOAD_BENCH_FILE") {
+            Ok(p) => std::path::PathBuf::from(p),
+            Err(_) => {
+                std::fs::create_dir_all(&scratch).unwrap();
+                let p = scratch.join("bench.safetensors");
+                write_bench_file(&p, env_usize("OJAS_LOAD_BENCH_MB", 512));
+                p
+            }
+        };
+        let file = Arc::new(SafeTensors::open(&path).unwrap());
+        let tensors: Vec<(String, DType, Vec<usize>, usize)> = file
+            .names()
+            .filter_map(|name| {
+                let info = file.info(name).unwrap();
+                let shape: Vec<usize> = info.shape.iter().map(|&n| n as usize).collect();
+                let n: usize = shape.iter().product();
+                let storage = if shape.len() == 2 {
+                    DType::Bf16
+                } else {
+                    DType::F32
+                };
+                matches!(info.dtype, StDtype::F32 | StDtype::BF16 | StDtype::F16)
+                    .then(|| (name.to_string(), storage, shape, n))
+            })
+            .collect();
+        let bytes: u64 = tensors.iter().map(|t| t.3 as u64 * t.1.size() as u64).sum();
+        let budget = Budget::new(u64::MAX / 2);
+        let backend = Staging(budget.clone());
+        let file_len = std::fs::metadata(&path).unwrap().len();
+        let (mut hash, mut place, mut load) = (f64::INFINITY, f64::INFINITY, f64::INFINITY);
+        for _ in 0..reps {
+            let t = Instant::now();
+            let hashed = HashedFile::open(&path).unwrap();
+            hash = hash.min(t.elapsed().as_secs_f64());
+            assert_eq!(hashed.sha256().len(), 64);
+            drop(hashed);
+            let t = Instant::now();
+            for (name, storage, shape, n) in &tensors {
+                drop(place_runs(&backend, &file, name, *storage, shape, &[(0, *n)]).unwrap());
+            }
+            place = place.min(t.elapsed().as_secs_f64());
+            let t = Instant::now();
+            for (name, storage, shape, n) in &tensors {
+                drop(load_runs(file.as_ref(), name, *storage, shape, &[(0, *n)], &budget).unwrap());
+            }
+            load = load.min(t.elapsed().as_secs_f64());
+        }
+        assert_eq!(budget.live_bytes().unwrap(), 0);
+        let gbs = |s: f64| bytes as f64 / s / 1e9;
+        println!(
+            "open path: {} tensors, {bytes} bytes stored from {} ({file_len} bytes): sha256 {hash:.3} s ({:.2} GB/s), place_runs {place:.3} s ({:.2} GB/s), load_runs {load:.3} s ({:.2} GB/s), min of {reps}",
+            tensors.len(),
+            path.display(),
+            file_len as f64 / hash / 1e9,
+            gbs(place),
+            gbs(load)
+        );
+        let _ = std::fs::remove_dir_all(&scratch);
+        let unit = ojas_io::sha256::hash_unit();
+        println!("sha256 unit: {unit}");
+        if !unit.starts_with("portable") {
+            assert!(
+                file_len as f64 / hash >= 1e9,
+                "sha256 on {unit} ran at {:.2} GB/s, under 1 GB/s",
+                file_len as f64 / hash / 1e9
+            );
+        }
+        assert!(
+            place <= 3.0 * load,
+            "place_runs took {place:.3} s, more than three times load_runs' {load:.3} s over the same bytes"
+        );
     }
 }

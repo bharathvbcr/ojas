@@ -579,6 +579,8 @@ pub enum Fault {
     WaitTimeout,
     /// A lost device ([`OjasError::DeviceLost`]), the third timeout in a row.
     DeviceLost,
+    /// A poisoned wrapper or backend ([`OjasError::Poisoned`]).
+    Poisoned,
 }
 
 impl Fault {
@@ -597,6 +599,7 @@ impl Fault {
                 backend: BackendId::Cpu,
                 detail: format!("injected device loss in {op}"),
             },
+            Fault::Poisoned => OjasError::Poisoned,
             Fault::Backend => OjasError::Backend {
                 id: BackendId::Cpu,
                 detail: format!("injected fault in {op}"),
@@ -1161,57 +1164,52 @@ impl<B: Backend> BackendModule for Probe<B> {
 
 // ----------------------------------------------------------------- helpers
 
-/// A headerless u16 token file that is deleted on drop.
+/// Handle to a deterministic in-memory token stream that can be reopened for
+/// resume tests without touching the filesystem.
 pub struct TempBin {
-    pub path: PathBuf,
+    len: usize,
+    vocab: u32,
 }
 
-impl Drop for TempBin {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+impl TempBin {
+    pub fn reopen(&self) -> TokenBin {
+        make_token_bin(self.len, self.vocab)
     }
 }
 
-static BIN_COUNTER: AtomicU64 = AtomicU64::new(0);
+fn make_token_bin(len: usize, vocab: u32) -> TokenBin {
+    if vocab <= 65536 {
+        let mut tokens = Vec::with_capacity(len);
+        let mut x = 1u32;
+        for i in 0..len {
+            if i % 97 == 0 {
+                x = (i as u32 / 97 * 31 + 7) % vocab;
+            } else {
+                x = (5 * x + 3) % vocab;
+            }
+            tokens.push(x as u16);
+        }
+        TokenBin::from_u16(tokens)
+    } else {
+        let mut tokens = Vec::with_capacity(len);
+        let mut x = 1u32;
+        for i in 0..len {
+            if i % 97 == 0 {
+                x = (i as u32 / 97 * 31 + 7) % vocab;
+            } else {
+                x = (5 * x + 3) % vocab;
+            }
+            tokens.push(x);
+        }
+        TokenBin::from_u32(tokens)
+    }
+}
 
 /// `len` tokens below `vocab` with a learnable next-token rule
 /// (`x' = (5x + 3) mod vocab`, restarted from a varying seed every 97
-/// tokens), written to a temp file.
+/// tokens), backed in memory.
 pub fn token_bin(len: usize, vocab: u32) -> (TempBin, TokenBin) {
-    let (bytes, is_u32) = if vocab <= 65536 {
-        let mut bytes = Vec::with_capacity(len * 2);
-        let mut x = 1u32;
-        for i in 0..len {
-            if i % 97 == 0 {
-                x = (i as u32 / 97 * 31 + 7) % vocab;
-            } else {
-                x = (5 * x + 3) % vocab;
-            }
-            bytes.extend_from_slice(&(x as u16).to_le_bytes());
-        }
-        (bytes, false)
-    } else {
-        let mut bytes = Vec::with_capacity(len * 4);
-        let mut x = 1u32;
-        for i in 0..len {
-            if i % 97 == 0 {
-                x = (i as u32 / 97 * 31 + 7) % vocab;
-            } else {
-                x = (5 * x + 3) % vocab;
-            }
-            bytes.extend_from_slice(&x.to_le_bytes());
-        }
-        (bytes, true)
-    };
-    let n = BIN_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let path = std::env::temp_dir().join(format!("ojas-model-test-{}-{n}.bin", std::process::id()));
-    std::fs::write(&path, &bytes).unwrap();
-    let bin = if is_u32 {
-        TokenBin::open_headerless_u32(&path).unwrap()
-    } else {
-        TokenBin::open_headerless(&path).unwrap()
-    };
-    (TempBin { path }, bin)
+    (TempBin { len, vocab }, make_token_bin(len, vocab))
 }
 
 /// Bits of an `F32` tensor, read back through `backend` if it is resident.

@@ -15,7 +15,7 @@ ojas is a training-first Rust framework with an in-process Go API: tensors, a re
 | [limitations-and-known-issues.md](limitations-and-known-issues.md) | What does not work, what is unverified, known red gates |
 | [for-ai-agents.md](for-ai-agents.md) | How a coding agent should navigate, change and verify this repo |
 
-`docs/handbook/` is not collected by `scripts/sitegen`, which globs only `docs/*.md` (`scripts/sitegen/main.go:269-298`), so these pages exist in the repository only, not on the published site. (`docs/guide/` is gitignored, `.gitignore:175`; the Apple silicon survey `docs/guide/apple-ml-stack.md` lives there as a local, untracked page.)
+`docs/handbook/` is collected by `scripts/sitegen` under the `handbook` category and published under `site/reference/`. (`docs/guide/` is gitignored, `.gitignore:175`; the Apple silicon survey `docs/guide/apple-ml-stack.md` lives there as a local, untracked page.)
 
 ## Reading paths
 
@@ -118,7 +118,7 @@ Sitegen's "crates" category is one README per workspace member plus the project 
 | [ojas-cpu](../../ojas-cpu/README.md) | CPU reference backend, both the Exact and Fast tiers |
 | [ojas-simd](../../ojas-simd/README.md) | Fast-tier f32 GEMM (NEON, AVX2+FMA, optional Accelerate) |
 | [ojas-autograd](../../ojas-autograd/README.md) | The reverse-mode tape and the f64 gradient-check oracle |
-| [ojas-metal](../../ojas-metal/README.md) | Metal 4 backend adapter over tessl |
+| [ojas-metal](https://github.com/bharathvbcr/tessl) | Metal 4 backend adapter in tessl |
 | [ojas-wgpu](../../ojas-wgpu/README.md) | Portable WGSL backend through wgpu (Metal HAL on macOS, Vulkan elsewhere) |
 | [ojas-hip](../../ojas-hip/README.md) | Optional ROCm/HIP memory and execution probe, feature-gated, not a `Backend` |
 | [ojas-device](../../ojas-device/README.md) | Device kinds, host probing, memory planning, no silent CPU fallback |

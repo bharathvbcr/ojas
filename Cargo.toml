@@ -1,9 +1,11 @@
 [workspace]
 resolver = "2"
 members = [
+    "ojas",
     "ojas-core",
     "ojas-cpu",
     "ojas-autograd",
+    "ojas-nn",
     "ojas-oracle",
     "ojas-data",
     "ojas-io",
@@ -20,6 +22,7 @@ members = [
     "ojas-train",
     "ojas-cluster",
     "ojas-test-support",
+    "xtask",
 ]
 
 [workspace.package]

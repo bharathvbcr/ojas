@@ -10,6 +10,7 @@ description = "Nanolab GPT inference. Lane C."
 [dependencies]
 ojas-core = { version = "0.1.0", path = "../ojas-core" }
 ojas-cpu = { version = "0.1.0", path = "../ojas-cpu" }
+ojas-io = { version = "0.1.0", path = "../ojas-io" }
 ojas-kernels = { version = "0.1.0", path = "../ojas-kernels" }
 ojas-model = { version = "0.1.0", path = "../ojas-model" }
 

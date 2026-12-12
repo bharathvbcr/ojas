@@ -10,6 +10,8 @@ It also holds the workspace's and `tessl`'s shared format code (`tessl` re-expor
 
 ```mermaid
 flowchart TD
+    accTitle: ojas-io Safetensors and Checkpoint v1 hardened parsing pipeline
+    accDescr: Routes .safetensors files through header-cap, overlap, and strict JSON depth validation to produce Tensor values, and routes .ckpt files through little-endian and offset validation to produce CheckpointV1 structs.
     subgraph StorageFormats["Persistent Storage Formats"]
         ST[".safetensors File\n- Strict JSON header\n- Positioned reads, no mmap\n- F32, BF16, F16, I64, U16 dtypes\n- BF16/F16: exact decode, RNE encode"]
         CKPT[".ckpt File (Checkpoint v1)\n- 12-byte prefix (OJAS0001)\n- Weights & optimizer moments\n- Training cursor & RNG state"]
@@ -51,6 +53,8 @@ The bytes land as stored, little-endian, and are bit-equal to `read_bytes` of th
 
 ```mermaid
 flowchart LR
+    accTitle: Checkpoint v1 sequential binary envelope
+    accDescr: Shows the five sequential segments of a Checkpoint v1 file, moving from the OJAS0001 magic and version prefix through config, tokenizer and git hashes, training state, and named tensor record sections.
     subgraph Frame["Checkpoint v1 Binary Envelope"]
         Prefix["Magic: 'OJAS0001' (8B) + Version: 1 (4B)"]
         Config["Config Blob"]

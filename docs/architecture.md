@@ -39,6 +39,8 @@ Today, ojas connects to its modular extensions via clean path dependencies:
 
 ```mermaid
 flowchart TD
+    accTitle: ojas universal framework and modular extension layers
+    accDescr: Shows how ojas-core anchors training, CPU reference, portable GPU backends, and the ojas-metal adapter, while ojas-metal connects via HAL traits and kernels to the tessl Apple Silicon Metal 4 extension and ojas-core connects optionally to the sparsl sparse computing extension.
     subgraph OjasUniversal["ojas: Universal Framework"]
         GCore["ojas-core: Tensor, DType, OjasError, Budget, Backend, validators, autocast"]
         GTrain["ojas-autograd, ojas-model, ojas-train, ojas-io, ojas-data, ojas-infer, ojas-qwen35, ojas-cluster"]
@@ -97,6 +99,8 @@ ojas is architected from first principles to overcome fundamental design flaws c
 
 ```mermaid
 flowchart TD
+    accTitle: The five architectural pillars of ojas
+    accDescr: Lists the five foundational principles of ojas, namely deterministic bit-identicality, zero silent fallbacks, strict memory budgets, an in-process multi-language runtime, and zero-copy tensor views.
     subgraph CorePillars["The Five Pillars of ojas"]
         P1["1. Deterministic Bit-Identicality\n(Reproducible scientific results without hidden seed drift)"]
         P2["2. Zero Silent Fallbacks\n(Hardware unavailability fails loud and early; no secret CPU throttling)"]
@@ -119,6 +123,8 @@ ojas separates concerns into decoupled layers with unidirectional dependencies:
 
 ```mermaid
 flowchart TD
+    accTitle: Five-layer ojas framework decomposition
+    accDescr: Depicts five stacked layers from top to bottom, flowing from Go, Rust, and C client applications through the gusset and ojas-capi FFI bridge, high-level model, autograd, training, and inference crates, hardware compute backends, and down to core tensor, device, IO, data, and oracle substrates.
     subgraph Layer5["5. Language Bindings & Client Applications"]
         GoPkg["Go API (github.com/bharathvbcr/ojas/go)"]
         RustApps["Rust Client Applications"]
@@ -178,6 +184,8 @@ $$\text{Element Index}(\mathbf{i}) = \text{byte\_offset} + \sum_{k=0}^{\text{ran
 
 ```mermaid
 flowchart LR
+    accTitle: Zero-copy tensor view model over physical memory
+    accDescr: Illustrates a physical buffer divided into leading offset padding, an active tensor slice, and trailing capacity, with two tensor views referencing overlapping active regions via different byte offsets and shapes without copying.
     subgraph PhysicalBuffer["Underlying Physical Memory (typed host Vec, or a device buffer)"]
         Prefix["Leading Offset Padding\n[0 .. byte_offset)"]
         Active["Active Tensor Slice\n[byte_offset .. byte_offset + active_bytes)"]
@@ -208,6 +216,8 @@ All tensor allocations in `ojas` must request permits from a `Budget`. Memory ca
 
 ```mermaid
 stateDiagram-v2
+    accTitle: Memory budget reservation state machine
+    accDescr: Shows budget lifecycle transitions from Initialized to Active when try_reserve fits within remaining capacity, back to Initialized when a Reservation drops, and to Rejected returning CapacityExceeded when a request exceeds remaining bytes.
     [*] --> Initialized: Budget#58;#58;new(max_bytes)
     
     Initialized --> Active: try_reserve(req) [req <= remaining]
@@ -249,6 +259,8 @@ The tape records transformer, vision/encoder, and embedding operational adjoints
 
 ```mermaid
 flowchart TD
+    accTitle: Dynamic reverse-mode autograd tape forward and backward passes
+    accDescr: Compares forward graph construction from input and weight variables through linear, activation, and loss nodes against the reverse adjoint sweep starting from a unit loss seed and accumulating gradients for weights and inputs.
     subgraph GraphBuilding["Dynamic Graph Construction (Forward Pass)"]
         X["Input Var x"] --> L1["Linear Node"]
         W1["Weight Var W1"] --> L1
@@ -286,6 +298,8 @@ Rather than relying on Python runtimes with global interpreter locks (GIL), `oja
 
 ```mermaid
 sequenceDiagram
+    accTitle: In-process Go and C FFI call sequence through gusset and ojas-capi
+    accDescr: Traces a TrainStep call from the host application through the CGO wrapper, gusset worker pool, and ojas-capi dispatcher to the session backend, returning a serialized StepResult on success or catching a Rust panic and poisoning the handle on failure.
     autonumber
     participant App as Host Application (Go / C)
     participant CGO as CGO Wrapper (go/ffi.go)
@@ -324,6 +338,8 @@ To validate full-stack training, `ojas` targets the 124M nanolab default GPT (12
 
 ```mermaid
 flowchart TD
+    accTitle: nanolab default GPT transformer block data flow
+    accDescr: Follows an input tensor through pre-RMSNorm, QKV projections, QK-norm, half-split RoPE, value residual blending, causal scaled dot-product attention multiplied by a per-head sigmoid gate, output projection, first residual add, post-RMSNorm, SwiGLU MLP, and second residual add.
     subgraph TransformerBlock["Transformer Block with Gated Attention & Value Residual"]
         In["Input x [B, T, D]"] --> PreNorm["RMSNorm (eps=1e-6)"]
         
@@ -353,6 +369,8 @@ flowchart TD
 
 ```mermaid
 flowchart TD
+    accTitle: Dual optimizer parameter routing topology
+    accDescr: Splits model parameters into two groups, routing hidden 2D weight matrices to the Muon NS5 optimizer with Newton-Schulz orthogonalization and routing 1D parameters, embeddings, norms, biases, and value residual lambdas to AdamW.
     subgraph ModelWeights["Model Parameters"]
         HiddenMat["Hidden 2D Weight Matrices (Rank >= 2)\n- Q, K, V Projections\n- Attention Out Projection\n- SwiGLU Gate, Up, Down Projections\n- Attention Gate Weight"]
         OneD["1D Parameters & Embeddings\n- Token / LM Head Embedding\n- RMSNorm Scale Weights\n- Attention Gate Biases\n- Value Residual Lambdas (vr_lambda)"]

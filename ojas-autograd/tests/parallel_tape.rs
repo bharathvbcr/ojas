@@ -43,9 +43,20 @@ fn grad(
         .leaf(Tensor::from_f32(w, &[nout, kin], cpu.budget()).unwrap())
         .unwrap();
     let y = tape.linear(xv, wv).unwrap();
-    tape.backward(y).unwrap();
+    let ones = Tensor::from_f32(&vec![1.0; rows * nout], &[rows, nout], cpu.budget()).unwrap();
+    tape.backward_with_grad(y, ones).unwrap();
     (
-        tape.grad(xv).unwrap().to_f32_vec().unwrap(),
-        tape.grad(wv).unwrap().to_f32_vec().unwrap(),
+        tape.grad(xv)
+            .unwrap()
+            .present()
+            .unwrap()
+            .to_f32_vec()
+            .unwrap(),
+        tape.grad(wv)
+            .unwrap()
+            .present()
+            .unwrap()
+            .to_f32_vec()
+            .unwrap(),
     )
 }

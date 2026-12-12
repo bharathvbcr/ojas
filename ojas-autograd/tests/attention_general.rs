@@ -256,25 +256,56 @@ fn gradcheck_attention_q_k_v_and_bias() {
         let lens = lens_for(s);
         let mut tape = Tape::new(cpu(Numerics::Exact));
         let ([q, k, v, bias, _], z) = record(&mut tape, s, &p, false).unwrap();
-        tape.backward(z).unwrap();
+        let zv = tape.value(z).unwrap();
+        let ones = Tensor::from_f32(
+            &vec![1.0; zv.num_elements().unwrap()],
+            zv.shape(),
+            tape.backend().budget(),
+        )
+        .unwrap();
+        tape.backward_with_grad(z, ones).unwrap();
         let l = |q: &[f64], k: &[f64], v: &[f64], b: &[f64]| loss(s, &lens, q, k, v, b, &p.w);
         check(
-            &tape.grad(q).unwrap().to_f32_vec().unwrap(),
+            &tape
+                .grad(q)
+                .unwrap()
+                .present()
+                .unwrap()
+                .to_f32_vec()
+                .unwrap(),
             &central_diff(&p.q, H, |x| Ok(l(x, &p.k, &p.v, &p.bias))).unwrap(),
             &format!("case {n} q"),
         );
         check(
-            &tape.grad(k).unwrap().to_f32_vec().unwrap(),
+            &tape
+                .grad(k)
+                .unwrap()
+                .present()
+                .unwrap()
+                .to_f32_vec()
+                .unwrap(),
             &central_diff(&p.k, H, |x| Ok(l(&p.q, x, &p.v, &p.bias))).unwrap(),
             &format!("case {n} k"),
         );
         check(
-            &tape.grad(v).unwrap().to_f32_vec().unwrap(),
+            &tape
+                .grad(v)
+                .unwrap()
+                .present()
+                .unwrap()
+                .to_f32_vec()
+                .unwrap(),
             &central_diff(&p.v, H, |x| Ok(l(&p.q, &p.k, x, &p.bias))).unwrap(),
             &format!("case {n} v"),
         );
         check(
-            &tape.grad(bias).unwrap().to_f32_vec().unwrap(),
+            &tape
+                .grad(bias)
+                .unwrap()
+                .present()
+                .unwrap()
+                .to_f32_vec()
+                .unwrap(),
             &central_diff(&p.bias, H, |x| Ok(l(&p.q, &p.k, &p.v, x))).unwrap(),
             &format!("case {n} bias"),
         );
@@ -287,17 +318,43 @@ fn a_frozen_bias_takes_no_gradient_and_the_others_are_unchanged() {
         let p = parts(s, 20 + n as u64);
         let mut live = Tape::new(cpu(Numerics::Exact));
         let (vars, z) = record(&mut live, s, &p, false).unwrap();
-        live.backward(z).unwrap();
+        let zv = live.value(z).unwrap();
+        let ones = Tensor::from_f32(
+            &vec![1.0; zv.num_elements().unwrap()],
+            zv.shape(),
+            live.backend().budget(),
+        )
+        .unwrap();
+        live.backward_with_grad(z, ones).unwrap();
         let mut frozen = Tape::new(cpu(Numerics::Exact));
         let (fvars, fz) = record(&mut frozen, s, &p, true).unwrap();
-        frozen.backward(fz).unwrap();
+        let fzv = frozen.value(fz).unwrap();
+        let fones = Tensor::from_f32(
+            &vec![1.0; fzv.num_elements().unwrap()],
+            fzv.shape(),
+            frozen.backend().budget(),
+        )
+        .unwrap();
+        frozen.backward_with_grad(fz, fones).unwrap();
         assert!(
-            frozen.grad(fvars[3]).is_none(),
+            matches!(frozen.grad(fvars[3]), Ok(ojas_autograd::Grad::Frozen)),
             "case {n}: frozen bias grad"
         );
         for (i, name) in ["q", "k", "v"].iter().enumerate() {
-            let a = live.grad(vars[i]).unwrap().to_f32_vec().unwrap();
-            let b = frozen.grad(fvars[i]).unwrap().to_f32_vec().unwrap();
+            let a = live
+                .grad(vars[i])
+                .unwrap()
+                .present()
+                .unwrap()
+                .to_f32_vec()
+                .unwrap();
+            let b = frozen
+                .grad(fvars[i])
+                .unwrap()
+                .present()
+                .unwrap()
+                .to_f32_vec()
+                .unwrap();
             assert_eq!(a, b, "case {n}: {name}");
         }
     }
@@ -336,8 +393,12 @@ fn a_checkpointed_segment_replays_attention_bit_for_bit() {
                 body(&mut t).unwrap()
             };
             let root = t.mul(out[0], out[0]).unwrap();
-            t.backward(root).unwrap();
-            [q, k, v, bias].map(|x| t.grad(x).unwrap().to_f32_vec().unwrap())
+            let rv = t.value(root).unwrap();
+            let ones =
+                Tensor::from_f32(&vec![1.0; rv.num_elements().unwrap()], rv.shape(), &budget)
+                    .unwrap();
+            t.backward_with_grad(root, ones).unwrap();
+            [q, k, v, bias].map(|x| t.grad(x).unwrap().present().unwrap().to_f32_vec().unwrap())
         };
         assert_eq!(run(true), run(false), "{numerics:?}");
     }

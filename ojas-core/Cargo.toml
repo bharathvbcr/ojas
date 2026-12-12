@@ -7,6 +7,10 @@ rust-version.workspace = true
 repository.workspace = true
 description = "Frozen ojas API: tensors, errors, backend trait, checkpoint schema."
 
+[features]
+# Non-macOS vendor CBLAS provider selection in `GemmProvider::select`.
+cblas = []
+
 [dependencies]
 
 [dev-dependencies]

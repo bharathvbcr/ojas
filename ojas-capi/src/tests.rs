@@ -2377,3 +2377,67 @@ fn device_open_errors_are_kinded_by_variant() {
         assert_eq!(err, format!("cuda: {other}"));
     }
 }
+
+/// Registering an `ExternalDeviceProvider` for `DEVICE_CUDA` lets C/Go
+/// sessions open, train, and free device 5 with zero leaked budget bytes,
+/// and unregistering restores `CUDA_REFUSED`.
+#[test]
+fn external_provider_handles_device_cuda_and_reverts_when_unregistered() {
+    use ojas_core::{Backend, Budget};
+    use ojas_device::DeviceError;
+    use std::sync::Arc;
+
+    struct CpuExternalProvider;
+    impl crate::ExternalDeviceProvider for CpuExternalProvider {
+        fn open(&self, budget: Budget) -> Result<Arc<dyn Backend + Send + Sync>, DeviceError> {
+            Ok(Arc::new(ojas_cpu::CpuBackend::new(budget)))
+        }
+    }
+
+    struct UnregisterGuard(u32);
+    impl Drop for UnregisterGuard {
+        fn drop(&mut self) {
+            let _ = crate::unregister_external_device_provider(self.0);
+        }
+    }
+
+    let _g = guard();
+    let dir = std::env::temp_dir().join(format!("ojas-capi-ext-provider-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("model.safetensors"), model_bytes(None)).unwrap();
+    write_bin(&dir, "tokens.bin");
+    session::set_model_root(dir.to_str().unwrap()).unwrap();
+
+    // Without a provider, DEVICE_CUDA is refused.
+    assert_eq!(
+        load_device(load::DEVICE_CUDA, 1, "model.safetensors").unwrap_err(),
+        load::CUDA_REFUSED
+    );
+
+    crate::register_external_device_provider(load::DEVICE_CUDA, Arc::new(CpuExternalProvider))
+        .unwrap();
+    let _unregister = UnregisterGuard(load::DEVICE_CUDA);
+
+    let ext = load_device(load::DEVICE_CUDA, 1, "model.safetensors").unwrap();
+    assert_eq!(ext.device, DeviceKind::External(load::DEVICE_CUDA));
+
+    train_open(ext.id, "tokens.bin").unwrap();
+    let step_bytes = call(crate::OP_TRAIN_STEP, &sampled_payload(ext.id)).unwrap();
+    let res = step_out(&step_bytes);
+    assert!(res.loss.is_finite(), "loss must be finite: {}", res.loss);
+    assert_eq!(res.step, 1);
+
+    let id = ext.id;
+    drop(ext);
+    session::try_free(id).unwrap();
+    assert_eq!(session::session_count(), 0);
+    assert_eq!(crate::memory_ceiling().unwrap().1, 0, "leaked budget bytes");
+
+    drop(_unregister);
+    assert_eq!(
+        load_device(load::DEVICE_CUDA, 1, "model.safetensors").unwrap_err(),
+        load::CUDA_REFUSED
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
