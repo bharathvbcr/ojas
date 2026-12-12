@@ -31,6 +31,12 @@ use ojas_core::{AttentionOpts, BackendCore, BackendModule, Budget, OjasError, Te
 use ojas_metal::MetalBackend;
 
 const FLASH: [&str; 2] = ["ojas_attn_fwd_d32", "ojas_attn_fwd_d16"];
+
+/// Dispatches of either specialised flash kernel so far.
+fn flash_dispatches(m: &MetalBackend) -> u64 {
+    FLASH.iter().map(|n| m.kernel_dispatches(n)).sum()
+}
+
 const SCALAR: &str = "ojas_attn_gen_fwd";
 /// Split-K's pipelines, one per head dim it covers (f32 and bf16 entries).
 const PART: [&str; 4] = [
@@ -765,7 +771,7 @@ fn flash_cross_attention_with_additive_bias_matches_cpu() {
         );
         let (dq, dk, dv, dbias) = (up(&m, &q), up(&m, &k), up(&m, &v), up(&m, &bias));
         ok("sync", m.sync());
-        let before_flash = m.kernel_dispatches(FLASH);
+        let before_flash = flash_dispatches(&m);
         let before_scalar = m.kernel_dispatches(SCALAR);
         let got = ok(
             "metal",
@@ -782,7 +788,7 @@ fn flash_cross_attention_with_additive_bias_matches_cpu() {
         ok("sync", m.sync());
         if m.has_tensorops() && (tq.div_ceil(32) * h * b) >= 56 {
             assert!(
-                m.kernel_dispatches(FLASH) > before_flash,
+                flash_dispatches(&m) > before_flash,
                 "expected flash kernel to run for [{b},{h},{tq}x{tk},{d}] with bias"
             );
             assert_eq!(
@@ -835,7 +841,7 @@ fn flash_cross_attention_adversarial_additive_bias_stress() {
         ),
     );
     let (dq, dk, dv, dbias_masked) = (up(&m, &q), up(&m, &k), up(&m, &v), up(&m, &bias_masked));
-    let before_flash = m.kernel_dispatches(FLASH);
+    let before_flash = flash_dispatches(&m);
     let got_masked = ok(
         "metal masked",
         m.attention_forward(
@@ -849,7 +855,7 @@ fn flash_cross_attention_adversarial_additive_bias_stress() {
         ),
     );
     assert!(
-        m.kernel_dispatches(FLASH) > before_flash,
+        flash_dispatches(&m) > before_flash,
         "flash kernel must run for extreme negative bias"
     );
     same_tensor(
