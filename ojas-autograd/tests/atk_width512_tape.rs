@@ -65,6 +65,17 @@ fn record(
     (q, out)
 }
 
+/// A ones seed for the non-scalar attention output `v`: #61 made
+/// `Tape::backward` take only a scalar root.
+fn ones_for(tape: &Tape<MetalBackend>, v: ojas_autograd::Var) -> Result<Tensor, OjasError> {
+    let val = tape.value(v)?;
+    Tensor::from_f32(
+        &vec![1.0; val.num_elements()?],
+        val.shape(),
+        tape.backend().budget(),
+    )
+}
+
 /// At 512 and 257 the forward records on the Metal tape and its value equals
 /// the backend's own forward bit for bit; backward refuses naming 256 and
 /// leaves no gradient; after clear() the tape records and differentiates a
@@ -100,7 +111,8 @@ fn the_forward_records_the_backward_names_256_and_the_tape_survives_clear() {
                 bits(&direct),
                 "d{d} window {window:?}: tape value differs"
             );
-            match tape.backward(out) {
+            let ones = ones_for(&tape, out).expect("seed");
+            match tape.backward_with_grad(out, ones) {
                 Err(OjasError::UnsupportedHeadDim { head_dim, limit }) => {
                     assert_eq!((head_dim, limit), (d as u32, 256), "d{d}: wrong refusal")
                 }
@@ -116,7 +128,9 @@ fn the_forward_records_the_backward_names_256_and_the_tape_survives_clear() {
     // clear() leaves the tape usable: a trainable 64-wide attention differentiates.
     tape.clear();
     let (q, out) = record(&mut tape, (2, 1, 17, 64), None);
-    tape.backward(out).expect("backward at 64 after clear");
+    let ones = ones_for(&tape, out).expect("seed at 64");
+    tape.backward_with_grad(out, ones)
+        .expect("backward at 64 after clear");
     m.sync().expect("sync");
     let g = tape
         .grad(q)

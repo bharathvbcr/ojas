@@ -456,14 +456,15 @@ mod metal {
             .unwrap()
     }
 
-    fn ones_for(t: &Tape<MetalBackend>, v: Var) -> Tensor {
-        let val = t.value(v).unwrap();
+    /// A ones seed for `v`, charged to the backend's budget; a budget with
+    /// no room for it refuses, as the seed `Tape::backward` filled did.
+    fn ones_for(t: &Tape<MetalBackend>, v: Var) -> Result<Tensor, OjasError> {
+        let val = t.value(v)?;
         Tensor::from_f32(
-            &vec![1.0; val.num_elements().unwrap()],
+            &vec![1.0; val.num_elements()?],
             val.shape(),
             t.backend().budget(),
         )
-        .unwrap()
     }
 
     /// Gradients of q, k, v and the bias on Metal against f64 central
@@ -478,7 +479,7 @@ mod metal {
             let lens = lens_for(s);
             let mut tape = Tape::new(gpu);
             let ([q, k, v, bias, _], z) = record(&mut tape, s, &p, false).unwrap();
-            let ones = ones_for(&tape, z);
+            let ones = ones_for(&tape, z).unwrap();
             tape.backward_with_grad(z, ones).unwrap();
             let l = |q: &[f64], k: &[f64], v: &[f64], b: &[f64]| loss(s, &lens, q, k, v, b, &p.w);
             check(
@@ -542,9 +543,9 @@ mod metal {
                 let words = usize::try_from((CAP - live - h) / 4).unwrap();
                 t.backend().fill(&[words], DType::F32, 0.0).unwrap()
             });
-            let ones = ones_for(&t, root);
             Some(
-                t.backward_with_grad(root, ones)
+                ones_for(&t, root)
+                    .and_then(|ones| t.backward_with_grad(root, ones))
                     .map(|()| [qv, kv, vv].map(|x| host_vals(&t, x))),
             )
         };
@@ -585,11 +586,11 @@ mod metal {
             let p = parts(s, 20 + n as u64);
             let mut live = Tape::new(live_gpu);
             let (vars, z) = record(&mut live, s, &p, false).unwrap();
-            let ones = ones_for(&live, z);
+            let ones = ones_for(&live, z).unwrap();
             live.backward_with_grad(z, ones).unwrap();
             let mut frozen = Tape::new(frozen_gpu);
             let (fvars, fz) = record(&mut frozen, s, &p, true).unwrap();
-            let fones = ones_for(&frozen, fz);
+            let fones = ones_for(&frozen, fz).unwrap();
             frozen.backward_with_grad(fz, fones).unwrap();
             assert!(
                 matches!(frozen.grad(fvars[3]), Ok(ojas_autograd::Grad::Frozen)),
