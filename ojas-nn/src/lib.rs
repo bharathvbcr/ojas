@@ -8,6 +8,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod batch;
 pub mod exec;
 pub mod layers;
 pub mod module;
@@ -15,6 +16,7 @@ pub mod optim;
 pub mod param;
 pub mod train;
 
+pub use batch::{load_npy_tensor, npy_array_to_tensor, TensorBatchIter, TensorBatcher};
 pub use exec::{Eval, Executor};
 pub use layers::{
     BatchNorm2d, Conv2d, Dropout, Embedding, Flatten, Gelu, GroupNorm, LayerNorm, Linear, Relu,
