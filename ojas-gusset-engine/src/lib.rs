@@ -267,6 +267,61 @@ pub unsafe extern "C" fn ojas_take_last_error(dst: *mut u8, cap: usize) -> usize
     .unwrap_or(0)
 }
 
+/// C-ABI snapshot of worker memory telemetry (`gusset::Counting`, `MetalMemory`,
+/// `WgpuMemory`, and `ojas_wgpu::DropStats`) for supervised `gusset/ipc`
+/// control-channel streaming.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OjasMemoryTelemetry {
+    pub host_heap_live_bytes: u64,
+    pub host_heap_peak_bytes: u64,
+    pub metal_allocated_bytes: u64,
+    pub metal_peak_allocated_bytes: u64,
+    pub metal_recommended_working_set_bytes: u64,
+    pub metal_pool_cache_bytes: u64,
+    pub wgpu_reserved_bytes: u64,
+    pub wgpu_pool_cache_bytes: u64,
+    pub wgpu_drops_parked: u64,
+    pub wgpu_drops_timed_out: u64,
+    pub active_sessions: u32,
+    pub _reserved: u32,
+}
+
+/// Fills `*out` with live host heap and GPU memory telemetry without opening a
+/// new GPU context or blocking on busy sessions.
+///
+/// # Safety
+/// `out` must be a valid, aligned, writable pointer to [`OjasMemoryTelemetry`].
+#[no_mangle]
+pub unsafe extern "C" fn ojas_memory_telemetry(out: *mut OjasMemoryTelemetry) -> i32 {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        if out.is_null() {
+            return -1;
+        }
+        let t = ojas_capi::memory_telemetry();
+        let snap = OjasMemoryTelemetry {
+            host_heap_live_bytes: t.host_heap_live_bytes,
+            host_heap_peak_bytes: t.host_heap_peak_bytes,
+            metal_allocated_bytes: t.metal_allocated_bytes,
+            metal_peak_allocated_bytes: t.metal_peak_allocated_bytes,
+            metal_recommended_working_set_bytes: t.metal_recommended_working_set_bytes,
+            metal_pool_cache_bytes: t.metal_pool_cache_bytes,
+            wgpu_reserved_bytes: t.wgpu_reserved_bytes,
+            wgpu_pool_cache_bytes: t.wgpu_pool_cache_bytes,
+            wgpu_drops_parked: t.wgpu_drops_parked,
+            wgpu_drops_timed_out: t.wgpu_drops_timed_out,
+            active_sessions: t.active_sessions,
+            _reserved: 0,
+        };
+        // SAFETY: caller guarantees `out` is valid and writable.
+        unsafe {
+            std::ptr::write(out, snap);
+        }
+        0
+    }));
+    result.unwrap_or(-2)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

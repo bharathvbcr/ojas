@@ -43,9 +43,9 @@ pub use load::{
     inspect, resolve_dir_under_root, resolve_under_root, CUDA_REFUSED, DEVICE_CUDA, INLINE_PATH_MAX,
 };
 pub use session::{
-    clear_last_error, clear_sessions, last_error, memory_ceiling, reset_sessions, session_count,
-    set_last_error, set_memory_ceiling, set_model_root, take_last_error, try_free, DeviceKind,
-    Session, DEFAULT_MEMORY_CEILING_BYTES,
+    clear_last_error, clear_sessions, last_error, memory_ceiling, memory_telemetry, reset_sessions,
+    session_count, set_last_error, set_memory_ceiling, set_model_root, take_last_error, try_free,
+    DeviceKind, MemoryTelemetry, Session, DEFAULT_MEMORY_CEILING_BYTES,
 };
 
 /// The in-band kinds the Go side maps to sentinel errors (`go/ffi.go`).
