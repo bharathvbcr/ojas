@@ -86,10 +86,13 @@ fn the_tape_chains_the_seq_mean_backward() {
     let v = leaves(&mut tape, &k);
     let z = net(&mut tape, &v, lens(&be));
     assert_eq!(tape.value(z).unwrap().shape(), &[BATCH, DIM]);
-    tape.backward(z).unwrap();
+    let ones = Tensor::from_f32(&[1.0; BATCH * DIM], &[BATCH, DIM], be.budget()).unwrap();
+    tape.backward_with_grad(z, ones).unwrap();
     for ((var, want), name) in v.iter().zip(&want).zip(NAMES) {
         let got = tape
             .grad(*var)
+            .unwrap()
+            .present()
             .unwrap_or_else(|| panic!("{name} takes a gradient"));
         assert_eq!(got.shape(), want.shape(), "{name}");
         assert_eq!(bits(got), bits(want), "{name}");
@@ -107,9 +110,14 @@ fn a_checkpointed_seq_mean_segment_gives_the_same_bits() {
     let out = tape
         .checkpoint(|t| Ok(vec![net(t, &v, key_lens.clone())]))
         .unwrap();
-    tape.backward(out[0]).unwrap();
+    let ones = Tensor::from_f32(&[1.0; BATCH * DIM], &[BATCH, DIM], be.budget()).unwrap();
+    tape.backward_with_grad(out[0], ones).unwrap();
     for ((var, want), name) in v.iter().zip(&want).zip(NAMES) {
-        assert_eq!(bits(tape.grad(*var).unwrap()), bits(want), "{name}");
+        assert_eq!(
+            bits(tape.grad(*var).unwrap().present().unwrap()),
+            bits(want),
+            "{name}"
+        );
     }
 }
 
@@ -137,7 +145,8 @@ fn the_tapes_seq_mean_gradients_match_central_differences() {
     let mut tape = Tape::new(be.clone());
     let v = leaves(&mut tape, &k);
     let z = net(&mut tape, &v, lens(&be));
-    tape.backward(z).unwrap();
+    let ones = Tensor::from_f32(&[1.0; BATCH * DIM], &[BATCH, DIM], be.budget()).unwrap();
+    tape.backward_with_grad(z, ones).unwrap();
     let flat: Vec<f64> = k
         .iter()
         .flat_map(|t| t.to_f32_vec().unwrap())
@@ -146,7 +155,13 @@ fn the_tapes_seq_mean_gradients_match_central_differences() {
     let numeric = central_diff(&flat, 1e-4, |p| Ok(net_f64(p))).unwrap();
     let mut at = 0;
     for (var, name) in v.iter().zip(NAMES) {
-        let got = tape.grad(*var).unwrap().to_f32_vec().unwrap();
+        let got = tape
+            .grad(*var)
+            .unwrap()
+            .present()
+            .unwrap()
+            .to_f32_vec()
+            .unwrap();
         gradients_match(&got, &numeric[at..at + got.len()], 2e-6, 2e-4)
             .unwrap_or_else(|e| panic!("{name}: {e}"));
         at += got.len();
@@ -163,8 +178,15 @@ fn the_seq_mean_gradient_is_zero_on_the_padding_rows() {
     let mut tape = Tape::new(be.clone());
     let v = leaves(&mut tape, &k);
     let z = net(&mut tape, &v, lens(&be));
-    tape.backward(z).unwrap();
-    let gx = tape.grad(v[0]).unwrap().to_f32_vec().unwrap();
+    let ones = Tensor::from_f32(&[1.0; BATCH * DIM], &[BATCH, DIM], be.budget()).unwrap();
+    tape.backward_with_grad(z, ones).unwrap();
+    let gx = tape
+        .grad(v[0])
+        .unwrap()
+        .present()
+        .unwrap()
+        .to_f32_vec()
+        .unwrap();
     let r = k[1].to_f32_vec().unwrap();
     for (b, &len) in LENS.iter().enumerate() {
         let rows = (len as usize).min(SEQ);
@@ -191,14 +213,15 @@ fn a_variable_off_the_tape_is_refused_and_pushes_nothing() {
     let be = cpu();
     let mut tape = Tape::new(be.clone());
     let a = tape.leaf(tensor(&be, 41, &[BATCH, SEQ, DIM], 1.0)).unwrap();
-    match tape.seq_mean(Var(99), lens(&be)) {
+    let mut other = Tape::new(be.clone());
+    let ghost = other
+        .leaf(tensor(&be, 99, &[BATCH, SEQ, DIM], 1.0))
+        .unwrap();
+    match tape.seq_mean(ghost, lens(&be)) {
         Err(OjasError::OutOfRange { op, .. }) => assert_eq!(op, "Tape::seq_mean"),
         other => panic!("expected OutOfRange, got {other:?}"),
     }
-    assert!(
-        tape.value(Var(1)).is_err(),
-        "a refused record pushed a node"
-    );
+    assert_eq!(tape.len(), 1, "a refused record pushed a node");
     // The next record still lands where it should.
-    assert_eq!(tape.seq_mean(a, lens(&be)).unwrap(), Var(1));
+    assert_eq!(tape.seq_mean(a, lens(&be)).unwrap().index(), 1);
 }

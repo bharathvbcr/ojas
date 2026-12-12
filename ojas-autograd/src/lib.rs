@@ -22,7 +22,7 @@
 //! let y = tape.linear(x, w)?;
 //! tape.backward(y)?;
 //!
-//! let dw = tape.grad(w).expect("weight gradient recorded").to_f32_vec()?;
+//! let dw = tape.grad(w)?.present().expect("weight gradient recorded").to_f32_vec()?;
 //! assert_eq!(dw, vec![1.0, 2.0, 3.0]);
 //! # Ok::<(), ojas_core::OjasError>(())
 //! ```
@@ -32,7 +32,7 @@
 mod tape;
 mod tiny;
 
-pub use tape::{Tape, Var};
+pub use tape::{Grad, Tape, Var};
 pub use tiny::{reduce_micrograds, TinyTrain, TokenBatch};
 
 /// Curated user-facing types and gradcheck helpers for `ojas-autograd`.

@@ -4,8 +4,8 @@
 
 mod common;
 
-use common::{bits, data};
-use ojas_autograd::Tape;
+use common::{bits, data, fill_like, ones_like};
+use ojas_autograd::{Grad, Tape};
 use ojas_core::{BackendModule, Budget, CeChunk, Numerics, OjasError, Tensor};
 use ojas_cpu::CpuBackend;
 use ojas_test_support::refusal::{expect_refusal, refuses_and_leaves_live_unchanged};
@@ -206,18 +206,24 @@ fn backward_twice_is_stable_and_frozen_stays_absent() {
     let w2 = tp.leaf(t(&budget, 3, &[4, 8])).unwrap();
     let h = tp.linear(x, w).unwrap();
     let y = tp.linear(h, w2).unwrap();
-    tp.backward(y).unwrap();
-    let (gx, g2) = (bits(tp.grad(x).unwrap()), bits(tp.grad(w2).unwrap()));
-    tp.backward(y).unwrap();
-    assert_eq!(bits(tp.grad(x).unwrap()), gx);
-    assert_eq!(bits(tp.grad(w2).unwrap()), g2);
-    assert!(tp.grad(w).is_none());
+    let ones = ones_like(&tp, y);
+    tp.backward_with_grad(y, ones.clone()).unwrap();
+    let (gx, g2) = (
+        bits(tp.grad(x).unwrap().present().unwrap()),
+        bits(tp.grad(w2).unwrap().present().unwrap()),
+    );
+    tp.clear_grads();
+    tp.backward_with_grad(y, ones.clone()).unwrap();
+    assert_eq!(bits(tp.grad(x).unwrap().present().unwrap()), gx);
+    assert_eq!(bits(tp.grad(w2).unwrap().present().unwrap()), g2);
+    assert!(matches!(tp.grad(w).unwrap(), Grad::Frozen));
     // take_grad empties; a third backward refills only the trainable ones.
-    assert!(tp.take_grad(w).is_none());
-    assert!(tp.take_grad(x).is_some());
-    assert!(tp.take_grad(x).is_none());
-    tp.backward(y).unwrap();
-    assert!(tp.grad(x).is_some() && tp.grad(w).is_none());
+    assert!(matches!(tp.take_grad(w).unwrap(), Grad::Frozen));
+    assert!(tp.take_grad(x).unwrap().present().is_some());
+    assert!(matches!(tp.take_grad(x).unwrap(), Grad::Taken));
+    tp.clear_grads();
+    tp.backward_with_grad(y, ones).unwrap();
+    assert!(tp.grad(x).unwrap().present().is_some() && matches!(tp.grad(w).unwrap(), Grad::Frozen));
 }
 
 /// backward on a frozen node itself, with a trainable leaf elsewhere on the
@@ -228,9 +234,10 @@ fn backward_from_a_frozen_root_leaves_no_gradient() {
     let mut tp = tape(&budget);
     let live = tp.leaf(t(&budget, 1, &[2, 2])).unwrap();
     let f = tp.frozen_leaf(t(&budget, 2, &[2, 2])).unwrap();
-    tp.backward(f).unwrap();
-    assert!(tp.grad(f).is_none());
-    assert!(tp.grad(live).is_none());
+    let ones = ones_like(&tp, f);
+    tp.backward_with_grad(f, ones).unwrap();
+    assert!(matches!(tp.grad(f).unwrap(), Grad::Frozen));
+    assert!(matches!(tp.grad(live).unwrap(), Grad::NotComputed));
 }
 
 /// A frozen leaf through reshape and permute into mul/add/rms with a
@@ -259,11 +266,12 @@ fn trainable_gradients_ignore_whether_the_partner_is_frozen() {
         let n = tp.rms_norm(a, nw, 1e-6).unwrap();
         let w = tp.leaf(t(&budget, 4, &[5, 6])).unwrap();
         let y = tp.linear(n, w).unwrap();
-        tp.backward(y).unwrap();
+        let ones = ones_like(&tp, y);
+        tp.backward_with_grad(y, ones).unwrap();
         (
-            bits(tp.grad(x).unwrap()),
-            bits(tp.grad(w).unwrap()),
-            [f, p, r, nw].map(|v| tp.grad(v).is_some()),
+            bits(tp.grad(x).unwrap().present().unwrap()),
+            bits(tp.grad(w).unwrap().present().unwrap()),
+            [f, p, r, nw].map(|v| tp.grad(v).unwrap().present().is_some()),
         )
     };
     let (gx_t, gw_t, has_t) = run(false);
@@ -312,9 +320,9 @@ fn frozen_embedding_and_fused_head_leave_the_trainable_gradient_unchanged() {
             .unwrap();
         tp.backward(loss).unwrap();
         (
-            bits(tp.grad(adapter).unwrap()),
-            tp.grad(table).is_some(),
-            tp.grad(head).is_some(),
+            bits(tp.grad(adapter).unwrap().present().unwrap()),
+            tp.grad(table).unwrap().present().is_some(),
+            tp.grad(head).unwrap().present().is_some(),
         )
     };
     let (a_t, table_t, head_t) = run(false);
@@ -386,8 +394,8 @@ fn frozen_input_to_fused_ce_keeps_the_head_gradient() {
         )
         .unwrap();
     tp.backward(loss).unwrap();
-    assert!(tp.grad(head).is_some());
-    assert!(tp.grad(x).is_none());
+    assert!(tp.grad(head).unwrap().present().is_some());
+    assert!(matches!(tp.grad(x).unwrap(), Grad::Frozen));
 }
 
 /// Trainable AND frozen views of the very same tensor allocation: freezing
@@ -402,12 +410,17 @@ fn frozen_and_trainable_records_of_one_allocation_stay_separate() {
     let lv = tp.leaf(shared.clone()).unwrap();
     let a = tp.linear(x, fz).unwrap();
     let b = tp.linear(a, lv).unwrap();
-    tp.backward(b).unwrap();
-    let g_live = tp.take_grad(lv).expect("trainable twin has a gradient");
+    let ones = ones_like(&tp, b);
+    tp.backward_with_grad(b, ones).unwrap();
+    let g_live = tp
+        .take_grad(lv)
+        .unwrap()
+        .present()
+        .expect("trainable twin has a gradient");
     // A gradient taken from the twin must not have written through the
     // shared allocation.
     assert_eq!(bits(&shared), bits(&t(&budget, 2, &[6, 6])));
-    assert!(tp.take_grad(fz).is_none());
+    assert!(matches!(tp.take_grad(fz).unwrap(), Grad::Frozen));
     assert_eq!(g_live.shape(), &[6, 6]);
 }
 
@@ -421,11 +434,12 @@ fn add_of_frozen_and_trainable_hands_out_an_owned_gradient() {
     let a = tp.leaf(t(&budget, 1, &[3, 3])).unwrap();
     let f = tp.frozen_leaf(t(&budget, 2, &[3, 3])).unwrap();
     let s = tp.add(a, f).unwrap();
-    tp.backward(s).unwrap();
-    let ga = tp.take_grad(a).unwrap();
+    let ones = ones_like(&tp, s);
+    tp.backward_with_grad(s, ones).unwrap();
+    let ga = tp.take_grad(a).unwrap().present().unwrap();
     assert!(!ga.shares_allocation());
     assert!(bits(&ga).iter().all(|&b| b == 1.0f32.to_bits()));
-    assert!(tp.take_grad(f).is_none());
+    assert!(matches!(tp.take_grad(f).unwrap(), Grad::Frozen));
 }
 
 /// A graph whose only leaves are frozen, with a checkpoint segment: not
@@ -438,33 +452,26 @@ fn frozen_only_graph_with_a_checkpoint_does_not_error() {
     let x = tp.frozen_leaf(t(&budget, 1, &[2, 4])).unwrap();
     let w = tp.frozen_leaf(t(&budget, 2, &[4, 4])).unwrap();
     let y = tp.checkpoint(|b| Ok(vec![b.linear(x, w)?])).unwrap()[0];
-    tp.backward(y).unwrap();
-    assert!(tp.grad(x).is_none() && tp.grad(w).is_none());
+    let ones = ones_like(&tp, y);
+    tp.backward_with_grad(y, ones).unwrap();
+    assert!(
+        matches!(tp.grad(x).unwrap(), Grad::Frozen) && matches!(tp.grad(w).unwrap(), Grad::Frozen)
+    );
 }
 
-/// Out-of-range and stale vars on grad/take_grad/backward are not panics.
+/// Out-of-range and stale vars on grad/take_grad/backward are refused with OutOfRange, not panics.
 #[test]
 fn grads_on_unknown_vars_are_none_not_panics() {
     let budget = Budget::new(BIG);
     let mut tp = tape(&budget);
     let f = tp.frozen_leaf(t(&budget, 1, &[2, 2])).unwrap();
     tp.clear();
-    assert!(tp.grad(f).is_none());
-    assert!(tp.take_grad(f).is_none());
-    // A variable past the tape's end: OutOfRange from the walk's own bounds
-    // check (ojas-autograd/src/tape.rs:1861-1865, op "Tape::backward").
+    assert!(matches!(tp.grad(f), Err(OjasError::OutOfRange { .. })));
+    assert!(matches!(tp.take_grad(f), Err(OjasError::OutOfRange { .. })));
     expect_refusal(
         "backward on a var from a cleared tape",
         tp.backward(f),
-        |e| {
-            matches!(
-                e,
-                OjasError::OutOfRange {
-                    op: "Tape::backward",
-                    ..
-                }
-            )
-        },
+        |e| matches!(e, OjasError::OutOfRange { op, .. } if op.starts_with("Tape::backward")),
     );
 }
 
@@ -478,9 +485,10 @@ fn seeded_backward_with_a_frozen_weight_scales_exactly() {
         let x = tp.leaf(t(&budget, 1, &[3, 8])).unwrap();
         let w = tp.frozen_leaf(t(&budget, 2, &[8, 8])).unwrap();
         let y = tp.linear(x, w).unwrap();
-        tp.backward_seeded(y, seed).unwrap();
-        assert!(tp.grad(w).is_none());
-        tp.grad(x).unwrap().to_f32_vec().unwrap()
+        let g = fill_like(&tp, y, seed);
+        tp.backward_with_grad(y, g).unwrap();
+        assert!(matches!(tp.grad(w).unwrap(), Grad::Frozen));
+        tp.grad(x).unwrap().present().unwrap().to_f32_vec().unwrap()
     };
     let one = run(1.0);
     let quarter = run(0.25);
@@ -513,9 +521,16 @@ fn a_backend_without_the_override_runs_the_trait_default_correctly() {
                 tp.leaf(wv).unwrap()
             };
             let y = tp.linear(x, w).unwrap();
-            tp.backward(y).unwrap();
-            let dx = tp.grad(x).unwrap().to_host(&budget).unwrap();
-            (bits(&dx), tp.grad(w).is_some())
+            let ones = ones_like(&tp, y);
+            tp.backward_with_grad(y, ones).unwrap();
+            let dx = tp
+                .grad(x)
+                .unwrap()
+                .present()
+                .unwrap()
+                .to_host(&budget)
+                .unwrap();
+            (bits(&dx), tp.grad(w).unwrap().present().is_some())
         };
         let (live, live_has) = run(false);
         let (frozen, frozen_has) = run(true);

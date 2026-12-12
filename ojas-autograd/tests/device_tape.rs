@@ -19,7 +19,9 @@ fn reference(doubled: bool) -> (Vec<u32>, [Vec<u32>; 3]) {
     let mut tape = Tape::new(CpuBackend::new(Budget::new(1 << 26)).with_numerics(Numerics::Exact));
     let g = record(&mut tape, doubled).unwrap();
     tape.backward(g.root).unwrap();
-    let grads = g.params.map(|v| bits(tape.grad(v).unwrap()));
+    let grads = g
+        .params
+        .map(|v| bits(tape.grad(v).unwrap().present().unwrap()));
     (bits(tape.value(g.loss).unwrap()), grads)
 }
 
@@ -40,7 +42,7 @@ fn run_on_device(doubled: bool) {
         ("w1", g.params[1], &want_grads[1]),
         ("w2", g.params[2], &want_grads[2]),
     ] {
-        let grad = tape.grad(var).expect("leaf gradient");
+        let grad = tape.grad(var).unwrap().present().expect("leaf gradient");
         assert_eq!(
             grad.device(),
             Some(BackendId::Wgpu),

@@ -701,11 +701,12 @@ fn run_pass<K: Backend>(
         leaf_vars
             .iter()
             .map(|v| {
-                tape.take_grad(*v)
+                tape.take_grad(*v)?
+                    .present()
                     .map(LeafGrad::Dense)
                     .ok_or_else(|| OjasError::OutOfRange {
                         op: "TapeStepProvider",
-                        detail: format!("leaf {} has no gradient after the backward", v.0),
+                        detail: format!("leaf {} has no gradient after the backward", v.index()),
                     })
             })
             .collect::<Result<Vec<_>, _>>()?

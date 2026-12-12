@@ -108,6 +108,15 @@ fn bits(t: &Tensor) -> Vec<u32> {
         .collect()
 }
 
+/// Seed every element of `y` with 1 (the gradient of the sum of its elements), which is what
+/// `Tape::backward` did on a non-scalar root before it became scalar-only.
+fn backward_ones<B: Backend>(t: &mut Tape<B>, y: Var) {
+    let shape = t.value(y).unwrap().shape().to_vec();
+    let n = shape.iter().product();
+    let ones = Tensor::from_f32(&vec![1.0; n], &shape, &Budget::new(1 << 20)).unwrap();
+    t.backward_with_grad(y, ones).unwrap();
+}
+
 fn host(seed: u64, shape: &[usize], lo: f32, hi: f32) -> Tensor {
     let n = shape.iter().product();
     Tensor::from_f32(&vals(seed, n, lo, hi), shape, &Budget::new(1 << 20)).unwrap()
@@ -148,7 +157,14 @@ impl Leaves {
     fn grads<B: Backend>(&self, t: &Tape<B>) -> Vec<Vec<u32>> {
         [self.x, self.a1, self.a2, self.b1, self.b2]
             .iter()
-            .map(|v| bits(t.grad(*v).expect("a trainable leaf has a gradient")))
+            .map(|v| {
+                bits(
+                    t.grad(*v)
+                        .unwrap()
+                        .present()
+                        .expect("a trainable leaf has a gradient"),
+                )
+            })
             .collect()
     }
 }
@@ -195,7 +211,7 @@ fn run(numerics: Numerics, fused: bool, segment: bool) -> (Vec<u32>, Vec<Vec<u32
         sites(&mut t, &p, fused).unwrap()
     };
     let out = bits(t.value(y).unwrap());
-    t.backward(y).unwrap();
+    backward_ones(&mut t, y);
     (out, p.grads(&t), t.backend().sole())
 }
 
@@ -226,7 +242,7 @@ fn linear_acc_hands_over_base_and_records_no_product_or_add() {
     assert_eq!(t.backend().linears.load(Ordering::Relaxed), 4);
     assert_eq!(t.backend().adds.load(Ordering::Relaxed), 0);
     assert_eq!(t.backend().sole(), [true, true]);
-    t.backward(y).unwrap();
+    backward_ones(&mut t, y);
 
     let mut u = Tape::new(Probe::new(Numerics::Exact));
     let q = Leaves::new(&mut u);
@@ -296,7 +312,7 @@ fn a_base_that_is_read_again_is_not_handed_over() {
         let out = graph(&mut t, &p, true);
         assert_eq!(t.backend().sole(), [false, false, false]);
         let value = bits(t.value(out).unwrap());
-        t.backward(out).unwrap();
+        backward_ones(&mut t, out);
         // The replay of the segment again leaves the outer base alone.
         assert_eq!(t.backend().sole(), [false, false, false, false]);
         (value, p.grads(&t))
@@ -306,7 +322,7 @@ fn a_base_that_is_read_again_is_not_handed_over() {
         let p = Leaves::new(&mut t);
         let out = graph(&mut t, &p, false);
         let value = bits(t.value(out).unwrap());
-        t.backward(out).unwrap();
+        backward_ones(&mut t, out);
         (value, p.grads(&t))
     };
     assert_eq!(fused, unfused);
@@ -416,10 +432,17 @@ fn a_base_whose_producer_reads_its_own_output_is_not_handed_over() {
             let mut t = Tape::new(Probe::new(Numerics::Exact));
             let (y, leaves) = own_output_graph(&mut t, producer, fused);
             let value = bits(t.value(y).unwrap());
-            t.backward(y).unwrap();
+            backward_ones(&mut t, y);
             let grads: Vec<Vec<u32>> = leaves
                 .iter()
-                .map(|v| bits(t.grad(*v).expect("a trainable leaf has a gradient")))
+                .map(|v| {
+                    bits(
+                        t.grad(*v)
+                            .unwrap()
+                            .present()
+                            .expect("a trainable leaf has a gradient"),
+                    )
+                })
                 .collect();
             (value, grads, t.backend().sole())
         };
