@@ -105,6 +105,22 @@ func run(check bool) error {
 	if err != nil {
 		return err
 	}
+	if _, statErr := os.Stat("siblings/Cargo.toml"); statErr == nil {
+		sibMembers, err := workspaceMembersFile("siblings/Cargo.toml")
+		if err != nil {
+			return err
+		}
+		seen := map[string]bool{}
+		for _, m := range members {
+			seen[m] = true
+		}
+		for _, m := range sibMembers {
+			if !seen[m] {
+				members = append(members, m)
+				seen[m] = true
+			}
+		}
+	}
 	runs, err := loadTestRuns(testRunsPath)
 	if err != nil {
 		return err
@@ -508,6 +524,15 @@ func workspaceMembersFile(p string) ([]string, error) {
 	excl, err := tomlStrings(string(b), "exclude")
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", p, err)
+	}
+	dir := path.Dir(filepath.ToSlash(p))
+	if dir != "." {
+		for i, pat := range pats {
+			pats[i] = path.Clean(path.Join(dir, pat))
+		}
+		for i, e := range excl {
+			excl[i] = path.Clean(path.Join(dir, e))
+		}
 	}
 	return expandMembers(pats, excl)
 }

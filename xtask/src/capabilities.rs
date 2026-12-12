@@ -196,8 +196,18 @@ pub fn collect(repo_root: &Path) -> Result<Capabilities, String> {
     let canonical_root = fs::canonicalize(repo_root)
         .map_err(|e| format!("failed to canonicalize {}: {e}", repo_root.display()))?;
 
-    let metadata_json = run_cargo_metadata(&canonical_root)?;
-    let (siblings, extensions) = parse_workspace_metadata(&metadata_json, &canonical_root)?;
+    let metadata_json = run_cargo_metadata(&canonical_root, None)?;
+    let (mut siblings, mut extensions) = parse_workspace_metadata(&metadata_json, &canonical_root)?;
+    let siblings_manifest = canonical_root.join("siblings/Cargo.toml");
+    if siblings_manifest.is_file() {
+        let (sib_deps, sib_exts) =
+            match run_cargo_metadata(&canonical_root, Some(&siblings_manifest)) {
+                Ok(sib_json) => parse_workspace_metadata(&sib_json, &canonical_root)?,
+                Err(_) => parse_sibling_manifests_fallback(&siblings_manifest, &canonical_root)?,
+            };
+        merge_sibling_deps(&mut siblings, sib_deps);
+        merge_extensions(&mut extensions, sib_exts);
+    }
 
     let core_backend_path = canonical_root.join("ojas-core/src/backend.rs");
     let core_backend_src = fs::read_to_string(&core_backend_path)
@@ -306,10 +316,14 @@ pub fn collect(repo_root: &Path) -> Result<Capabilities, String> {
     })
 }
 
-fn run_cargo_metadata(repo_root: &Path) -> Result<String, String> {
+fn run_cargo_metadata(repo_root: &Path, manifest_path: Option<&Path>) -> Result<String, String> {
     let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string());
-    let output = Command::new(cargo)
-        .args(["metadata", "--no-deps", "--format-version", "1"])
+    let mut cmd = Command::new(cargo);
+    cmd.args(["metadata", "--no-deps", "--format-version", "1"]);
+    if let Some(manifest) = manifest_path {
+        cmd.arg("--manifest-path").arg(manifest);
+    }
+    let output = cmd
         .current_dir(repo_root)
         .output()
         .map_err(|e| format!("failed to invoke `cargo metadata`: {e}"))?;
@@ -322,6 +336,158 @@ fn run_cargo_metadata(repo_root: &Path) -> Result<String, String> {
     }
     String::from_utf8(output.stdout)
         .map_err(|e| format!("`cargo metadata` output was not valid UTF-8: {e}"))
+}
+
+fn parse_sibling_manifests_fallback(
+    siblings_manifest: &Path,
+    repo_root: &Path,
+) -> Result<(Vec<SiblingDep>, Vec<ExtensionInfo>), String> {
+    let content = fs::read_to_string(siblings_manifest)
+        .map_err(|e| format!("failed to read {}: {e}", siblings_manifest.display()))?;
+    let sib_dir = siblings_manifest.parent().unwrap_or(repo_root);
+    let norm_root = normalize_path(repo_root);
+
+    let mut members = Vec::new();
+    let mut in_members = false;
+    for line in content.lines() {
+        let trimmed = line.split('#').next().unwrap_or("").trim();
+        if trimmed.starts_with("members") && trimmed.contains('[') {
+            in_members = true;
+        }
+        if in_members {
+            let mut rest = trimmed;
+            while let Some(start) = rest.find('"') {
+                let after = &rest[start + 1..];
+                if let Some(end) = after.find('"') {
+                    members.push(after[..end].to_string());
+                    rest = &after[end + 1..];
+                } else {
+                    break;
+                }
+            }
+            if trimmed.contains(']') {
+                in_members = false;
+            }
+        }
+    }
+
+    let mut external_deps: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut sparsl_declarers: BTreeSet<String> = BTreeSet::new();
+
+    for member in members {
+        let member_dir = normalize_path(&sib_dir.join(&member));
+        let manifest_path = member_dir.join("Cargo.toml");
+        let manifest = fs::read_to_string(&manifest_path)
+            .map_err(|e| format!("failed to read {}: {e}", manifest_path.display()))?;
+
+        let mut pkg_name = String::new();
+        let mut in_package = false;
+        let mut in_deps = false;
+        for line in manifest.lines() {
+            let trimmed = line.split('#').next().unwrap_or("").trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed.starts_with('[') && trimmed.ends_with(']') {
+                in_package = trimmed == "[package]";
+                in_deps = trimmed.contains("dependencies");
+                continue;
+            }
+            if in_package && pkg_name.is_empty() {
+                if let Some(rest) = trimmed.strip_prefix("name") {
+                    let rest = rest.trim();
+                    if let Some(rest) = rest.strip_prefix('=') {
+                        let val = rest.trim().trim_matches('"').trim_matches('\'');
+                        pkg_name = val.to_string();
+                    }
+                }
+            } else if in_deps && !pkg_name.is_empty() {
+                if let Some((lhs, rhs)) = trimmed.split_once('=') {
+                    let dep_name = lhs.trim().trim_matches('"').trim_matches('\'');
+                    if dep_name == "sparsl" {
+                        sparsl_declarers.insert(pkg_name.clone());
+                    }
+                    if let Some(idx) = rhs.find("path") {
+                        let after_path = rhs[idx + 4..].trim_start();
+                        if let Some(after_eq) = after_path.strip_prefix('=') {
+                            let after_eq = after_eq.trim_start();
+                            let quote = after_eq.chars().next();
+                            if quote == Some('"') || quote == Some('\'') {
+                                let q = quote.unwrap();
+                                if let Some(end) = after_eq[1..].find(q) {
+                                    let rel = &after_eq[1..1 + end];
+                                    let dep_path = normalize_path(&member_dir.join(rel));
+                                    if !dep_path.starts_with(&norm_root) {
+                                        external_deps
+                                            .entry(dep_name.to_string())
+                                            .or_default()
+                                            .insert(pkg_name.clone());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut siblings = Vec::new();
+    for (dep_name, declarers) in external_deps {
+        let (checkout_path, repo) = known_sibling_metadata(&dep_name);
+        siblings.push(SiblingDep {
+            name: dep_name,
+            checkout_path,
+            repo,
+            required: true,
+            declared_by: declarers.into_iter().collect(),
+        });
+    }
+
+    let extensions = vec![ExtensionInfo {
+        name: "sparsl".to_string(),
+        checkout_path: "code/research/sparsl".to_string(),
+        repo: "github.com/bharathvbcr/sparsl".to_string(),
+        wired_in_workspace: !sparsl_declarers.is_empty(),
+        declared_by: sparsl_declarers.into_iter().collect(),
+    }];
+
+    Ok((siblings, extensions))
+}
+
+fn merge_sibling_deps(base: &mut Vec<SiblingDep>, extra: Vec<SiblingDep>) {
+    let mut by_name: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for s in base.drain(..).chain(extra) {
+        by_name.entry(s.name).or_default().extend(s.declared_by);
+    }
+    for (name, declarers) in by_name {
+        let (checkout_path, repo) = known_sibling_metadata(&name);
+        base.push(SiblingDep {
+            name,
+            checkout_path,
+            repo,
+            required: true,
+            declared_by: declarers.into_iter().collect(),
+        });
+    }
+}
+
+fn merge_extensions(base: &mut Vec<ExtensionInfo>, extra: Vec<ExtensionInfo>) {
+    let mut by_name: BTreeMap<String, ExtensionInfo> = BTreeMap::new();
+    for ext in base.drain(..).chain(extra) {
+        let entry = by_name.entry(ext.name.clone()).or_insert(ExtensionInfo {
+            name: ext.name,
+            checkout_path: ext.checkout_path,
+            repo: ext.repo,
+            wired_in_workspace: false,
+            declared_by: Vec::new(),
+        });
+        let mut set: BTreeSet<String> = entry.declared_by.iter().cloned().collect();
+        set.extend(ext.declared_by);
+        entry.declared_by = set.into_iter().collect();
+        entry.wired_in_workspace = !entry.declared_by.is_empty();
+    }
+    base.extend(by_name.into_values());
 }
 
 pub fn parse_workspace_metadata(

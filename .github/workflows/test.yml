@@ -42,6 +42,42 @@ env:
   GO_VERSION: "1.27.x"
 
 jobs:
+  standalone-core:
+    name: standalone core (${{ matrix.os }}, no siblings)
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component clippy,rustfmt
+          rustup default stable
+      - name: Software Vulkan for the wgpu tests
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends mesa-vulkan-drivers libvulkan1
+      - name: Standalone core layout and resolution guard
+        run: ./scripts/check_siblings.sh --core
+      - name: fmt (standalone core workspace)
+        run: ./scripts/fmt_check.sh
+      - name: clippy (standalone core workspace)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: test (standalone core workspace, release, serialized)
+        shell: bash
+        env:
+          OJAS_WGPU_ALLOW_CPU_ADAPTER: ${{ runner.os == 'Linux' && '1' || '' }}
+        run: |
+          set -o pipefail
+          cargo test --workspace --release --no-fail-fast -- --test-threads=1 2>&1 | tee "$RUNNER_TEMP/test.log"
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            ./scripts/check_skips.sh count linux "$RUNNER_TEMP/test.log"
+          else
+            ./scripts/check_skips.sh count macos-core "$RUNNER_TEMP/test.log"
+          fi
+
   linux:
     name: linux (fmt, clippy, test)
     runs-on: ubuntu-24.04
@@ -76,6 +112,7 @@ jobs:
           ./scripts/check_tracked_targets_test.sh
           ./scripts/check_tracked_targets_adversarial_test.sh
           ./scripts/check_tracked_targets.sh
+          ./scripts/check_tracked_targets.sh --siblings
       - name: Every #[ignore] carries a reason
         working-directory: ${{ env.OJAS }}
         run: |
@@ -86,7 +123,7 @@ jobs:
         run: |
           ./scripts/check_skips_test.sh
           ./scripts/check_skips.sh guard
-      - name: Sibling layout guard self-tests
+      - name: Sibling layout guard and bootstrap self-tests
         working-directory: ${{ env.OJAS }}
         # The self-test, not check_siblings.sh itself: the guard runs first in
         # ci_local.sh, and on a hosted runner the sibling checkouts are what
@@ -96,13 +133,19 @@ jobs:
         # than it claimed, a counter that made the zero-dependency guard unable
         # to fire, and word splitting that skipped a manifest path containing a
         # space).
-        run: ./scripts/check_siblings_test.sh
+        run: |
+          ./scripts/check_siblings_test.sh
+          ./scripts/bootstrap_siblings_test.sh
       - name: fmt (ojas packages only, not the tessl/gusset path deps)
         working-directory: ${{ env.OJAS }}
-        run: ./scripts/fmt_check.sh
+        run: |
+          ./scripts/fmt_check.sh
+          ./scripts/fmt_check.sh --siblings
       - name: clippy
         working-directory: ${{ env.OJAS }}
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy --manifest-path siblings/Cargo.toml --workspace --all-targets -- -D warnings
       - name: doctests
         working-directory: ${{ env.OJAS }}
         run: cargo test --workspace --doc --no-fail-fast
@@ -136,6 +179,7 @@ jobs:
         run: |
           set -o pipefail
           cargo test --workspace --release --no-fail-fast -- --test-threads=1 2>&1 | tee "$RUNNER_TEMP/test.log"
+          cargo test --manifest-path siblings/Cargo.toml --workspace --release --no-fail-fast -- --test-threads=1 2>&1 | tee -a "$RUNNER_TEMP/test.log"
           ./scripts/check_skips.sh count linux "$RUNNER_TEMP/test.log"
       - name: Operator coverage and numerics matrix
         working-directory: ${{ env.OJAS }}
@@ -183,34 +227,30 @@ jobs:
           rustup default stable
       - name: clippy
         working-directory: ${{ env.OJAS }}
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: |
+          cargo clippy --workspace --all-targets -- -D warnings
+          cargo clippy --manifest-path siblings/Cargo.toml --workspace --all-targets -- -D warnings
       - name: test (release, serialized, without ojas-metal)
         # The hosted runner's paravirtual GPU has no Metal 4 command queue
         # (newMTL4CommandQueue returns nil), so every ojas-metal test fails
         # there. They run on a Mac with a Metal 4 GPU; here they only build.
-        # The Metal tests in other crates (ojas-model, ojas-infer) open the
+        # The Metal tests in sibling crates (ojas-cluster, ojas-capi) open the
         # same runtime. OJAS_ALLOW_NO_GPU=1 makes a backend that fails to open
         # print one "OJAS-SKIP:" line and return; without it they fail. The log is
         # teed (2>&1: the token is on stderr) and check_skips.sh holds the count
-        # to the macos-hosted row of scripts/skip_counts.txt, as on Linux; that row
-        # was predicted with OJAS_FORCE_NO_GPU=metal on a Mac with a Metal 4 GPU.
-        #
-        # --no-fail-fast for the reason given on the Linux job: without it the
-        # first failing binary ends the run and the crates after it are never
-        # reported. That matters more here, where OJAS_ALLOW_NO_GPU turns some
-        # backends into SKIPs — a run that stops early leaves you unable to
-        # tell a crate that skipped from one that was never reached.
+        # to the macos-hosted row of scripts/skip_counts.txt, as on Linux.
         working-directory: ${{ env.OJAS }}
         shell: bash
         env:
           OJAS_ALLOW_NO_GPU: "1"
         run: |
           set -o pipefail
-          cargo test --workspace --release --exclude ojas-metal --no-fail-fast -- --test-threads=1 2>&1 | tee "$RUNNER_TEMP/test.log"
+          cargo test --workspace --release --no-fail-fast -- --test-threads=1 2>&1 | tee "$RUNNER_TEMP/test.log"
+          cargo test --manifest-path siblings/Cargo.toml --workspace --release --exclude ojas-metal --no-fail-fast -- --test-threads=1 2>&1 | tee -a "$RUNNER_TEMP/test.log"
           ./scripts/check_skips.sh count macos-hosted "$RUNNER_TEMP/test.log"
       - name: ojas-metal tests (build only)
         working-directory: ${{ env.OJAS }}
-        run: cargo test -p ojas-metal --release --no-run
+        run: cargo test --manifest-path siblings/Cargo.toml -p ojas-metal --release --no-run
 
   go:
     name: go (${{ matrix.os }})
@@ -264,7 +304,7 @@ jobs:
         run: go run scripts/benchreport/main.go plots -check
       - name: Build libgusset.a (debug, the profile go/*.pc link)
         working-directory: ${{ env.OJAS }}
-        run: cargo build -p ojas-gusset-engine
+        run: cargo build --manifest-path siblings/Cargo.toml -p ojas-gusset-engine
       - name: go test
         working-directory: ${{ env.OJAS }}/go
         # -a: Go's build cache does not track libgusset.a, so without it a
@@ -332,7 +372,9 @@ jobs:
           rustc --version
       - name: check (every target)
         working-directory: ${{ env.OJAS }}
-        run: cargo check --workspace --all-targets
+        run: |
+          cargo check --workspace --all-targets
+          cargo check --manifest-path siblings/Cargo.toml --workspace --all-targets
 
   deny:
     name: cargo-deny (licenses, advisories, bans, sources)
@@ -358,3 +400,7 @@ jobs:
         with:
           manifest-path: code/research/ojas/Cargo.toml
           command: check
+      - uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
+        with:
+          manifest-path: code/research/ojas/siblings/Cargo.toml
+          command: check -c code/research/ojas/deny.toml

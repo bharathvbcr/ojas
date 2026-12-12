@@ -12,6 +12,7 @@
 //! A missing device fails the test.
 #![cfg(target_os = "macos")]
 
+#[path = "../../ojas-autograd/tests/atk_cnn_net/mod.rs"]
 mod atk_cnn_net;
 
 use atk_cnn_net::{train, Trace};

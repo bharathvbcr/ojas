@@ -1,0 +1,30 @@
+[workspace]
+resolver = "2"
+members = [
+    "../ojas-metal",
+    "../ojas-qwen35",
+    "../ojas-cluster",
+    "../ojas-capi",
+    "../ojas-gusset-engine",
+]
+
+[workspace.package]
+edition = "2021"
+license = "MIT OR Apache-2.0"
+# Keep identical to root Cargo.toml.
+rust-version = "1.100"
+publish = false
+
+# tessl main names ojas-core and ojas-io as versioned crates.io dependencies.
+# Neither crate is published, so point both at the in-repo path crates.
+[patch.crates-io]
+ojas-core = { path = "../ojas-core" }
+ojas-io = { path = "../ojas-io" }
+
+# panic = "unwind" is Cargo's default. Keep identical to root Cargo.toml.
+[profile.dev]
+panic = "unwind"
+
+[profile.release]
+panic = "unwind"
+overflow-checks = true

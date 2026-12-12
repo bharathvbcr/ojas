@@ -48,6 +48,16 @@ pub fn metal() -> MetalBackend {
     }
 }
 
+/// A Metal backend with `budget`, or `None` (one counted `OJAS-SKIP:` line) when there
+/// is no device and `OJAS_ALLOW_NO_GPU=1`. The rule lives in `ojas_test_support::skip`.
+pub fn metal_or_skip(budget: Budget) -> Option<MetalBackend> {
+    ojas_test_support::skip::open_or_skip(
+        ojas_test_support::skip::Gpu::Metal,
+        "Metal device",
+        MetalBackend::new(budget),
+    )
+}
+
 /// The CPU reference under its reference contract. `CpuBackend::new`
 /// defaults to `Numerics::Fast`; parity is judged against `Exact`.
 pub fn cpu() -> CpuBackend {

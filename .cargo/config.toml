@@ -1,3 +1,8 @@
+# Share target/ between the standalone core workspace (Cargo.toml) and the
+# sibling workspace (siblings/Cargo.toml) so go/*.pc finds target/debug/libgusset.a.
+[build]
+target-dir = "target"
+
 # Hold back crate versions published less than 3 days ago: a freshly published
 # (possibly compromised) release is not resolved until it has aged.
 [registry]

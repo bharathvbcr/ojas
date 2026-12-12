@@ -10,7 +10,6 @@ description = "Curated umbrella facade over the ojas training framework."
 [features]
 default = []
 wgpu = ["dep:ojas-wgpu"]
-metal = ["dep:ojas-metal"]
 hip = ["dep:ojas-hip"]
 
 [dependencies]
@@ -23,5 +22,4 @@ ojas-model = { path = "../ojas-model" }
 ojas-train = { path = "../ojas-train" }
 
 ojas-wgpu = { path = "../ojas-wgpu", optional = true }
-ojas-metal = { path = "../ojas-metal", optional = true }
 ojas-hip = { path = "../ojas-hip", optional = true }

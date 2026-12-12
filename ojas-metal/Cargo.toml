@@ -1,6 +1,7 @@
 [package]
 name = "ojas-metal"
 version = "0.1.0"
+workspace = "../siblings"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
@@ -22,13 +23,18 @@ ojas-device = { path = "../ojas-device" }
 tessl = { path = "../../tessl", optional = true }
 
 [dev-dependencies]
+ojas-autograd = { path = "../ojas-autograd" }
 ojas-cpu = { path = "../ojas-cpu" }
 ojas-data = { path = "../ojas-data" }
+ojas-infer = { path = "../ojas-infer" }
+ojas-io = { path = "../ojas-io" }
+ojas-kernels = { path = "../ojas-kernels" }
 # The trainer-level held-timeout test (`backend/wait_timeout_tests.rs`). ojas-model
 # reaches ojas-metal only as a dev-dependency, so this is not a normal-dependency cycle.
 ojas-model = { path = "../ojas-model" }
 ojas-oracle = { path = "../ojas-oracle" }
 ojas-test-support = { path = "../ojas-test-support" }
+ojas-train = { path = "../ojas-train" }
 
 [[example]]
 name = "metal_bench"

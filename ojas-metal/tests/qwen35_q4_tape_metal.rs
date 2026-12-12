@@ -8,7 +8,9 @@
 #![cfg(target_os = "macos")]
 
 mod common;
+#[path = "../../ojas-model/tests/qwen35_common/mod.rs"]
 mod qwen35_common;
+#[path = "../../ojas-model/tests/qwen35_q8_common/mod.rs"]
 mod qwen35_q8_common;
 
 use ojas_core::{AffineSpec, Autocast, BackendId, Budget};

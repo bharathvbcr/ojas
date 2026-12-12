@@ -956,48 +956,6 @@ fn entries_move_to_and_from_tensors_exactly() {
         Err(AdapterError::InvalidEntry { .. })
     ));
 }
-
-#[cfg(target_os = "macos")]
-mod metal {
-    use super::*;
-    use ojas_core::BackendCore;
-    use ojas_metal::MetalBackend;
-
-    /// Device tensors are read back to host entries bit for bit, and the
-    /// entries upload again to the same bits.
-    #[test]
-    fn metal_twin_device_tensors_round_trip_through_an_entry() {
-        let Some(m) = ojas_test_support::skip::open_or_skip(
-            ojas_test_support::skip::Gpu::Metal,
-            "MetalBackend::new",
-            MetalBackend::new(Budget::new(1 << 28)),
-        ) else {
-            return;
-        };
-        let b = Budget::new(1 << 24);
-        let e = entry("x.weight".to_string(), &[3, 4], 6);
-        let (p, m1, m2) = e.to_tensors(&b).unwrap();
-        let (dp, dm1, dm2) = (
-            m.upload(&p).unwrap(),
-            m.upload(&m1).unwrap(),
-            m.upload(&m2).unwrap(),
-        );
-        let back = AdapterEntry::from_tensors("x.weight", &dp, &dm1, &dm2, &b).unwrap();
-        assert_eq!(bits(&back.values), bits(&e.values));
-        assert_eq!(bits(&back.moment1), bits(&e.moment1));
-        assert_eq!(bits(&back.moment2), bits(&e.moment2));
-
-        let t = Tmp::new();
-        let mut c = checkpoint(3);
-        c.entries[2] = back;
-        c.entries[2].name = "d17.delta".to_string();
-        c.entries[2].shape = vec![3, 4];
-        let dir = t.ckpt();
-        write_adapter_checkpoint(&dir, &c).unwrap();
-        assert_same_bits(&c, &read_adapter_checkpoint(&dir, &expected(&c)).unwrap());
-    }
-}
-
 #[test]
 fn write_adapter_checkpoint_with_digests_matches_file_sha256_and_bytes() {
     use ojas_io::sha256::file_sha256_hex;

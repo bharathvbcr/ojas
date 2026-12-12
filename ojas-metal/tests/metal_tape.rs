@@ -8,6 +8,7 @@
 
 #![cfg(target_os = "macos")]
 
+#[path = "../../ojas-autograd/tests/common/mod.rs"]
 mod common;
 
 use common::{bits, gate_g6, grads, record, serial};

@@ -24,6 +24,7 @@
 #![cfg(all(target_os = "macos", target_arch = "aarch64"))]
 
 mod common;
+#[path = "../../ojas-model/tests/qwen35_common/mod.rs"]
 mod qwen35_common;
 
 use std::fmt::Write as _;
