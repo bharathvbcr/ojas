@@ -14,7 +14,7 @@ use ojas_core::{
     adamw_step_dims, check_adamw, muon_ns5_step_dims, AdamWConfig, Backend, Budget, DType,
     MuonNs5Config, OjasError, Tensor,
 };
-use ojas_io::{encode_f32_as, write_safetensors, SafeTensors, StDtype, TensorOut, TensorSource};
+use ojas_io::{open_nofollow, write_safetensors, SafeTensors, StDtype, TensorOut, TensorSource};
 
 use crate::param::Parameter;
 
@@ -26,7 +26,7 @@ pub const GRAD_ABS_LIMIT: f32 = 1.844_674_3e19;
 /// call [`Tape::clear`] so all tape clones of parameters are released.
 ///
 /// If a parameter was bound multiple times during the forward pass (e.g. tied
-/// weights), its gradients are summed via [`Backend::accumulate_grad`].
+/// weights), its gradients are summed via [`ojas_core::BackendFloat::accumulate_grad`].
 pub fn extract_grads_and_clear<B: Backend>(
     tape: &mut Tape<B>,
     params: &[Parameter],
@@ -96,6 +96,148 @@ pub trait Optimizer<B: Backend> {
 
     /// Completed optimizer step count.
     fn step_count(&self) -> u64;
+
+    /// Save optimizer state tensors, optimizer kind, and step count to a
+    /// safetensors file.
+    fn save_state(&self, backend: &B, path: &Path) -> Result<(), OjasError>;
+
+    /// Load optimizer state tensors and step count from a safetensors file,
+    /// validating optimizer kind, keys, shapes, and finiteness all-or-nothing
+    /// before mutating any in-memory tensor or step counter.
+    fn load_state(&mut self, backend: &B, path: &Path, budget: &Budget) -> Result<(), OjasError>;
+}
+
+/// Write optimizer state tensors to `path`, charging temporary host staging
+/// buffers to `backend.budget()`.
+fn save_optim_tensors<B: Backend>(
+    backend: &B,
+    path: &Path,
+    tensors: &[(String, &Tensor)],
+    metadata: &[(&str, &str)],
+    op: &'static str,
+) -> Result<(), OjasError> {
+    let mut owned: Vec<(String, Vec<u64>, Vec<u8>)> = Vec::with_capacity(tensors.len());
+    let mut reservations = Vec::with_capacity(tensors.len());
+    for (key, t) in tensors {
+        let host = backend.download(t)?;
+        let shape: Vec<u64> = host.shape().iter().map(|&d| d as u64).collect();
+        let values = host.f32_slice()?;
+        let byte_len = values
+            .len()
+            .checked_mul(4)
+            .ok_or_else(|| OjasError::OutOfRange {
+                op,
+                detail: format!("tensor '{key}' byte size overflows usize"),
+            })?;
+        let res = backend.budget().try_reserve(byte_len as u64)?;
+        let mut bytes = Vec::with_capacity(byte_len);
+        for &v in values {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        reservations.push(res);
+        owned.push((key.clone(), shape, bytes));
+    }
+    let entries: Vec<TensorOut<'_>> = owned
+        .iter()
+        .map(|(name, shape, bytes)| TensorOut {
+            name: name.as_str(),
+            dtype: StDtype::F32,
+            shape: shape.as_slice(),
+            data: bytes.as_slice(),
+        })
+        .collect();
+    let result = write_safetensors(path, &entries, metadata).map_err(|e| OjasError::Backend {
+        id: backend.id(),
+        detail: format!("{op} {}: {e}", path.display()),
+    });
+    drop(owned);
+    drop(reservations);
+    result
+}
+
+/// Open an optimizer state safetensors file without following symlinks and
+/// validate the `"optimizer"` kind and `"step"` metadata.
+fn open_optim_state<B: Backend>(
+    backend: &B,
+    path: &Path,
+    expected_kind: &str,
+    op: &'static str,
+) -> Result<(SafeTensors<'static>, u64), OjasError> {
+    let file = open_nofollow(path).map_err(|e| OjasError::Backend {
+        id: backend.id(),
+        detail: format!("{op} {}: {e}", path.display()),
+    })?;
+    let st = SafeTensors::from_file(file).map_err(|e| OjasError::Backend {
+        id: backend.id(),
+        detail: format!("{op} {}: {e}", path.display()),
+    })?;
+    match st.metadata().get("optimizer").map(String::as_str) {
+        Some(kind) if kind == expected_kind => {}
+        Some(other) => {
+            return Err(OjasError::OutOfRange {
+                op,
+                detail: format!(
+                    "optimizer kind mismatch: expected '{expected_kind}', got '{other}'"
+                ),
+            });
+        }
+        None => {
+            return Err(OjasError::OutOfRange {
+                op,
+                detail: format!("missing 'optimizer' metadata (expected '{expected_kind}')"),
+            });
+        }
+    }
+    let step = st
+        .metadata()
+        .get("step")
+        .and_then(|s| s.parse::<u64>().ok())
+        .ok_or_else(|| OjasError::OutOfRange {
+            op,
+            detail: "missing or invalid 'step' metadata".to_string(),
+        })?;
+    Ok((st, step))
+}
+
+/// Read one `F32` optimizer state tensor from `st` directly into a
+/// `budget`-charged [`Tensor`], validating dtype, shape, and finiteness before
+/// uploading to `backend`.
+fn read_optim_f32_tensor<B: Backend>(
+    backend: &B,
+    st: &SafeTensors<'_>,
+    key: &str,
+    expected_shape: &[usize],
+    budget: &Budget,
+    op: &'static str,
+) -> Result<Tensor, OjasError> {
+    let expected_u64: Vec<u64> = expected_shape.iter().map(|&d| d as u64).collect();
+    let info = st.tensor_info(key).map_err(|e| OjasError::Shape {
+        op,
+        detail: format!("missing optimizer state tensor '{key}': {e}"),
+    })?;
+    if info.dtype != StDtype::F32 {
+        return Err(OjasError::Shape {
+            op,
+            detail: format!("'{key}': expected F32, got {:?}", info.dtype),
+        });
+    }
+    if info.shape != expected_u64 {
+        return Err(OjasError::Shape {
+            op,
+            detail: format!("'{key}': expected {expected_shape:?}, got {:?}", info.shape),
+        });
+    }
+    let host = Tensor::from_le_reader(expected_shape, DType::F32, budget, |offset, chunk| {
+        st.read_into(key, offset, chunk)
+            .map_err(|e| OjasError::Backend {
+                id: backend.id(),
+                detail: format!("{op} '{key}': {e}"),
+            })
+    })?;
+    if !host.f32_slice()?.iter().all(|v| v.is_finite()) {
+        return Err(OjasError::NonFinite { op });
+    }
+    backend.upload(&host)
 }
 
 /// Stateful device-resident AdamW optimizer wrapping [`ojas_core::BackendModule::adamw_step`].
@@ -139,94 +281,18 @@ impl<B: Backend> AdamW<B> {
 
     /// Save optimizer moments and step metadata to a safetensors file.
     pub fn save_state(&self, backend: &B, path: &Path) -> Result<(), OjasError> {
-        let mut owned: Vec<(String, Vec<u64>, Vec<u8>)> = Vec::with_capacity(self.params.len() * 2);
-        for ((p, m1), m2) in self.params.iter().zip(&self.moment1).zip(&self.moment2) {
-            let name = p.name();
-            for (suffix, t) in [("adam_m", m1), ("adam_v", m2)] {
-                let host = backend.download(t)?;
-                let shape: Vec<u64> = host.shape().iter().map(|&d| d as u64).collect();
-                let key = format!("{name}.{suffix}");
-                let bytes = encode_f32_as(StDtype::F32, &host.to_f32_vec()?).map_err(|e| {
-                    OjasError::Backend {
-                        id: backend.id(),
-                        detail: format!("AdamW::save_state encode '{key}': {e}"),
-                    }
-                })?;
-                owned.push((key, shape, bytes));
-            }
-        }
-        let entries: Vec<TensorOut<'_>> = owned
-            .iter()
-            .map(|(name, shape, bytes)| TensorOut {
-                name: name.as_str(),
-                dtype: StDtype::F32,
-                shape: shape.as_slice(),
-                data: bytes.as_slice(),
-            })
-            .collect();
-        let step_str = self.step.to_string();
-        let meta = [("optimizer", "adamw"), ("step", step_str.as_str())];
-        write_safetensors(path, &entries, &meta).map_err(|e| OjasError::Backend {
-            id: backend.id(),
-            detail: format!("AdamW::save_state {}: {e}", path.display()),
-        })
+        <Self as Optimizer<B>>::save_state(self, backend, path)
     }
 
     /// Load optimizer moments and step count from a safetensors file,
-    /// validating shapes and finiteness before mutating state.
+    /// validating optimizer kind, keys, shapes, and finiteness before mutating state.
     pub fn load_state(
         &mut self,
         backend: &B,
         path: &Path,
         budget: &Budget,
     ) -> Result<(), OjasError> {
-        let st = SafeTensors::open(path).map_err(|e| OjasError::Backend {
-            id: backend.id(),
-            detail: format!("AdamW::load_state {}: {e}", path.display()),
-        })?;
-        let step = st
-            .metadata()
-            .get("step")
-            .and_then(|s| s.parse::<u64>().ok())
-            .ok_or_else(|| OjasError::OutOfRange {
-                op: "AdamW::load_state",
-                detail: "missing or invalid 'step' metadata".to_string(),
-            })?;
-        let mut new_m1 = Vec::with_capacity(self.params.len());
-        let mut new_m2 = Vec::with_capacity(self.params.len());
-        for p in &self.params {
-            let name = p.name();
-            let shape = p.shape();
-            let expected_u64: Vec<u64> = shape.iter().map(|&d| d as u64).collect();
-            for (suffix, dst) in [("adam_m", &mut new_m1), ("adam_v", &mut new_m2)] {
-                let key = format!("{name}.{suffix}");
-                let info = st.tensor_info(&key).map_err(|e| OjasError::Shape {
-                    op: "AdamW::load_state",
-                    detail: format!("missing moment tensor '{key}': {e}"),
-                })?;
-                if info.shape != expected_u64 {
-                    return Err(OjasError::Shape {
-                        op: "AdamW::load_state",
-                        detail: format!("'{key}': expected {shape:?}, got {:?}", info.shape),
-                    });
-                }
-                let (_shape, vals) = st.read_f32(&key).map_err(|e| OjasError::Backend {
-                    id: backend.id(),
-                    detail: format!("AdamW::load_state '{key}': {e}"),
-                })?;
-                if !vals.iter().all(|v| v.is_finite()) {
-                    return Err(OjasError::NonFinite {
-                        op: "AdamW::load_state",
-                    });
-                }
-                let host = Tensor::from_f32(&vals, &shape, budget)?;
-                dst.push(backend.upload(&host)?);
-            }
-        }
-        self.moment1 = new_m1;
-        self.moment2 = new_m2;
-        self.step = step;
-        Ok(())
+        <Self as Optimizer<B>>::load_state(self, backend, path, budget)
     }
 }
 
@@ -304,6 +370,47 @@ impl<B: Backend> Optimizer<B> for AdamW<B> {
 
     fn step_count(&self) -> u64 {
         self.step
+    }
+
+    fn save_state(&self, backend: &B, path: &Path) -> Result<(), OjasError> {
+        let mut tensors: Vec<(String, &Tensor)> = Vec::with_capacity(self.params.len() * 2);
+        for ((p, m1), m2) in self.params.iter().zip(&self.moment1).zip(&self.moment2) {
+            let name = p.name();
+            tensors.push((format!("{name}.adam_m"), m1));
+            tensors.push((format!("{name}.adam_v"), m2));
+        }
+        let step_str = self.step.to_string();
+        let meta = [("optimizer", "adamw"), ("step", step_str.as_str())];
+        save_optim_tensors(backend, path, &tensors, &meta, "AdamW::save_state")
+    }
+
+    fn load_state(&mut self, backend: &B, path: &Path, budget: &Budget) -> Result<(), OjasError> {
+        const OP: &str = "AdamW::load_state";
+        let (st, step) = open_optim_state(backend, path, "adamw", OP)?;
+        let expected_count = self.params.len() * 2;
+        let actual_count = st.names().count();
+        if actual_count != expected_count {
+            return Err(OjasError::Shape {
+                op: OP,
+                detail: format!("expected {expected_count} moment tensors, got {actual_count}"),
+            });
+        }
+        let mut new_m1 = Vec::with_capacity(self.params.len());
+        let mut new_m2 = Vec::with_capacity(self.params.len());
+        for p in &self.params {
+            let name = p.name();
+            let shape = p.shape();
+            let m1 =
+                read_optim_f32_tensor(backend, &st, &format!("{name}.adam_m"), &shape, budget, OP)?;
+            let m2 =
+                read_optim_f32_tensor(backend, &st, &format!("{name}.adam_v"), &shape, budget, OP)?;
+            new_m1.push(m1);
+            new_m2.push(m2);
+        }
+        self.moment1 = new_m1;
+        self.moment2 = new_m2;
+        self.step = step;
+        Ok(())
     }
 }
 
@@ -462,6 +569,90 @@ impl<B: Backend> Optimizer<B> for Sgd<B> {
     fn step_count(&self) -> u64 {
         self.step
     }
+
+    fn save_state(&self, backend: &B, path: &Path) -> Result<(), OjasError> {
+        let has_momentum = self.config.momentum > 0.0;
+        let mut tensors: Vec<(String, &Tensor)> = Vec::new();
+        if has_momentum {
+            tensors.reserve(self.params.len());
+            for (p, v_opt) in self.params.iter().zip(&self.velocities) {
+                let Some(v) = v_opt.as_ref() else {
+                    return Err(OjasError::OutOfRange {
+                        op: "Sgd::save_state",
+                        detail: format!(
+                            "parameter '{}' missing momentum velocity buffer",
+                            p.name()
+                        ),
+                    });
+                };
+                tensors.push((format!("{}.sgd_v", p.name()), v));
+            }
+        }
+        let step_str = self.step.to_string();
+        let mom_str = if has_momentum { "true" } else { "false" };
+        let meta = [
+            ("optimizer", "sgd"),
+            ("step", step_str.as_str()),
+            ("has_momentum", mom_str),
+        ];
+        save_optim_tensors(backend, path, &tensors, &meta, "Sgd::save_state")
+    }
+
+    fn load_state(&mut self, backend: &B, path: &Path, budget: &Budget) -> Result<(), OjasError> {
+        const OP: &str = "Sgd::load_state";
+        let (st, step) = open_optim_state(backend, path, "sgd", OP)?;
+        let expected_momentum = self.config.momentum > 0.0;
+        let saved_momentum = match st.metadata().get("has_momentum").map(String::as_str) {
+            Some("true") => true,
+            Some("false") => false,
+            Some(other) => {
+                return Err(OjasError::OutOfRange {
+                    op: OP,
+                    detail: format!("invalid 'has_momentum' metadata '{other}'"),
+                });
+            }
+            None => {
+                return Err(OjasError::OutOfRange {
+                    op: OP,
+                    detail: "missing 'has_momentum' metadata".to_string(),
+                });
+            }
+        };
+        if saved_momentum != expected_momentum {
+            return Err(OjasError::OutOfRange {
+                op: OP,
+                detail: format!(
+                    "momentum mode mismatch: checkpoint has_momentum={saved_momentum}, optimizer expects {expected_momentum}"
+                ),
+            });
+        }
+        let expected_count = if expected_momentum {
+            self.params.len()
+        } else {
+            0
+        };
+        let actual_count = st.names().count();
+        if actual_count != expected_count {
+            return Err(OjasError::Shape {
+                op: OP,
+                detail: format!("expected {expected_count} velocity tensors, got {actual_count}"),
+            });
+        }
+        let mut new_velocities = Vec::with_capacity(self.params.len());
+        if expected_momentum {
+            for p in &self.params {
+                let key = format!("{}.sgd_v", p.name());
+                let shape = p.shape();
+                let v = read_optim_f32_tensor(backend, &st, &key, &shape, budget, OP)?;
+                new_velocities.push(Some(v));
+            }
+        } else {
+            new_velocities.resize(self.params.len(), None);
+        }
+        self.velocities = new_velocities;
+        self.step = step;
+        Ok(())
+    }
 }
 
 /// Stateful device-resident Muon optimizer wrapping
@@ -565,5 +756,38 @@ impl<B: Backend> Optimizer<B> for Muon<B> {
 
     fn step_count(&self) -> u64 {
         self.step
+    }
+
+    fn save_state(&self, backend: &B, path: &Path) -> Result<(), OjasError> {
+        let mut tensors: Vec<(String, &Tensor)> = Vec::with_capacity(self.params.len());
+        for (p, m) in self.params.iter().zip(&self.momentum) {
+            tensors.push((format!("{}.muon_m", p.name()), m));
+        }
+        let step_str = self.step.to_string();
+        let meta = [("optimizer", "muon"), ("step", step_str.as_str())];
+        save_optim_tensors(backend, path, &tensors, &meta, "Muon::save_state")
+    }
+
+    fn load_state(&mut self, backend: &B, path: &Path, budget: &Budget) -> Result<(), OjasError> {
+        const OP: &str = "Muon::load_state";
+        let (st, step) = open_optim_state(backend, path, "muon", OP)?;
+        let expected_count = self.params.len();
+        let actual_count = st.names().count();
+        if actual_count != expected_count {
+            return Err(OjasError::Shape {
+                op: OP,
+                detail: format!("expected {expected_count} momentum tensors, got {actual_count}"),
+            });
+        }
+        let mut new_momentum = Vec::with_capacity(self.params.len());
+        for p in &self.params {
+            let key = format!("{}.muon_m", p.name());
+            let shape = p.shape();
+            let m = read_optim_f32_tensor(backend, &st, &key, &shape, budget, OP)?;
+            new_momentum.push(m);
+        }
+        self.momentum = new_momentum;
+        self.step = step;
+        Ok(())
     }
 }
