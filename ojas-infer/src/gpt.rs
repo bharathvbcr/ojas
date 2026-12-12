@@ -5,8 +5,9 @@ use crate::decode::{self, check_token, Forward};
 use crate::sample::GenerateConfig;
 use ojas_core::{BackendCore, Budget, DType, Numerics, OjasError, Tensor};
 use ojas_cpu::CpuBackend;
-use ojas_io::SafeTensors;
-use ojas_model::{load_params, param_table, BlockParams, Eval, ModelParams, ModelSpec, Rope};
+use ojas_model::{
+    load_model_from_path, param_table, BlockParams, Eval, ModelParams, ModelSpec, Rope,
+};
 
 /// The decoder's shape: `ojas_model`'s [`ModelSpec`], the one definition
 /// the trainer, the checkpoint and both decoders share.
@@ -75,8 +76,24 @@ pub(crate) fn check_params(
             ),
         });
     }
+    if params.lm_head.is_some() != !spec.tie_embeddings {
+        return Err(OjasError::Shape {
+            op,
+            detail: if spec.tie_embeddings {
+                "tied model does not take an lm_head weight".into()
+            } else {
+                "untied model requires an lm_head weight".into()
+            },
+        });
+    }
     let table = param_table(spec)?;
     let flat = params.clone().into_flat();
+    if flat.len() != table.len() {
+        return Err(OjasError::Shape {
+            op,
+            detail: format!("parameter count {} != {}", flat.len(), table.len()),
+        });
+    }
     for (info, tensor) in table.iter().zip(&flat) {
         if tensor.dtype() != DType::F32 {
             return Err(OjasError::Dtype {
@@ -254,29 +271,6 @@ impl CpuGpt {
         Self::with_backend(cfg, weights, cpu)
     }
 
-    /// Load a nanolab GPT safetensors checkpoint at `path` under `cfg` into a
-    /// [`CpuGpt`], widening `BF16` and `F16` tensors to `F32` as needed.
-    ///
-    /// All loaded weights are charged to `budget`, which is checked upfront
-    /// before any tensor data is read. `__metadata__["ojas.spec"]` is not
-    /// required; `cfg` governs the expected parameter table.
-    pub fn from_checkpoint(
-        path: impl AsRef<Path>,
-        cfg: &GptConfig,
-        budget: &Budget,
-    ) -> Result<Self, OjasError> {
-        const OP: &str = "CpuGpt::from_checkpoint";
-        cfg.validate()?;
-        let path = path.as_ref();
-        let file = SafeTensors::open(path).map_err(|e| OjasError::Shape {
-            op: OP,
-            detail: format!("{}: {}", path.display(), e.detail()),
-        })?;
-        let flat = load_params(cfg, &file, budget)?;
-        let weights = ModelParams::from_flat(cfg, flat)?;
-        Self::new(cfg, &weights)
-    }
-
     /// [`Self::new`] on `cpu`: its threads, numerics and budget (which
     /// holds the RoPE table and the activations) are this model's.
     pub fn with_backend(
@@ -296,6 +290,30 @@ impl CpuGpt {
             params: weights.clone(),
             rope,
         })
+    }
+
+    /// Load a single-file or sharded safetensors checkpoint at `path` via
+    /// [`load_model_from_path`] and construct a [`CpuGpt`]. When `spec` is
+    /// `None`, the spec is read from `__metadata__["ojas.spec"]` or an
+    /// adjacent `config.json`.
+    pub fn from_checkpoint(
+        path: &Path,
+        spec: Option<&ModelSpec>,
+        budget: &Budget,
+    ) -> Result<Self, OjasError> {
+        let (spec, weights) = load_model_from_path(path, spec, budget)?;
+        Self::new(&spec, &weights)
+    }
+
+    /// [`Self::from_checkpoint`] on a caller-supplied [`CpuBackend`].
+    pub fn from_checkpoint_with_backend(
+        path: &Path,
+        spec: Option<&ModelSpec>,
+        budget: &Budget,
+        cpu: CpuBackend,
+    ) -> Result<Self, OjasError> {
+        let (spec, weights) = load_model_from_path(path, spec, budget)?;
+        Self::with_backend(&spec, &weights, cpu)
     }
 
     /// Same model, with every [`CpuBackend`] op it runs under `numerics`.
@@ -562,6 +580,7 @@ mod tests {
         GptWeights {
             tok_emb: tensor(emb, &[2, 2], budget),
             norm_f: tensor(&[1.0, 1.0], &[2], budget),
+            lm_head: None,
             blocks: vec![BlockWeights {
                 norm1: tensor(&[1.0, 1.0], &[2], budget),
                 q_proj: tensor(&eye, &[2, 2], budget),
@@ -734,6 +753,7 @@ mod tests {
             tok_emb,
             blocks,
             norm_f,
+            lm_head: None,
         };
         (CpuGpt::new(&cfg, &w).unwrap(), cfg)
     }

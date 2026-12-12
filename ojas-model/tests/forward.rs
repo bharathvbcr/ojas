@@ -230,7 +230,7 @@ fn a_tape_refuses_cached_attention_and_records_nothing() {
     }
     // Only the two leaves are on the tape.
     let next = Graph::param(&mut tape, &q).unwrap();
-    assert_eq!(next.0, 2);
+    assert_eq!(next.index(), 2);
 }
 
 #[test]
@@ -573,7 +573,10 @@ fn check_block_gradients(window: Option<usize>) {
     };
     let out = block(&mut tape, &spec, &p, &vars[0], Some(&vars[1]), &rope, B).unwrap();
     let loss = tape.mul(out.x, vars[16]).unwrap();
-    tape.backward(loss).unwrap();
+    let loss_shape = tape.value(loss).unwrap().shape().to_vec();
+    let loss_n = tape.value(loss).unwrap().num_elements().unwrap();
+    let ones = Tensor::from_f32(&vec![1.0; loss_n], &loss_shape, tape.backend().budget()).unwrap();
+    tape.backward_with_grad(loss, ones).unwrap();
 
     // The f64 reference agrees with the f32 forward.
     let got: f64 = tape
@@ -619,7 +622,13 @@ fn check_block_gradients(window: Option<usize>) {
             Ok(block_ref(&all, &cos, &sin, window))
         })
         .unwrap();
-        let analytic = tape.grad(vars[i]).unwrap().to_f32_vec().unwrap();
+        let analytic = tape
+            .grad(vars[i])
+            .unwrap()
+            .present()
+            .unwrap()
+            .to_f32_vec()
+            .unwrap();
         gradients_match(&analytic, &numeric, 2e-3, 2e-2).unwrap_or_else(|e| panic!("{name}: {e}"));
     }
 }
@@ -950,8 +959,11 @@ fn eval_and_tape_run_grouped_query_attention() {
     let tape_logits = tape.value(y).unwrap().to_f32_vec().unwrap();
     assert_eq!(tape_logits, got);
     let k_proj = p.blocks[0].k_proj;
-    tape.backward(y).unwrap();
-    let gk = tape.grad(k_proj).unwrap();
+    let y_shape = tape.value(y).unwrap().shape().to_vec();
+    let y_n = tape.value(y).unwrap().num_elements().unwrap();
+    let ones = Tensor::from_f32(&vec![1.0; y_n], &y_shape, tape.backend().budget()).unwrap();
+    tape.backward_with_grad(y, ones).unwrap();
+    let gk = tape.grad(k_proj).unwrap().present().unwrap();
     assert_eq!(gk.shape(), tape.value(k_proj).unwrap().shape());
     assert!(gk.to_f32_vec().unwrap().iter().any(|v| *v != 0.0));
 }
@@ -1084,19 +1096,10 @@ fn loader_widens_bf16_and_f16_and_accepts_caller_spec_without_metadata() {
         let file = SafeTensors::parse(&encoded).unwrap();
 
         assert!(load_spec(&file).is_err());
-        assert_eq!(ojas_model::load_spec_or(&file, &spec).unwrap(), spec);
 
-        let (got_spec, loaded) = ojas_model::load_model_with_spec(
-            &file,
-            &spec,
-            ojas_model::LoadOptions::default(),
-            &budget,
-        )
-        .unwrap();
-        assert_eq!(got_spec, spec);
-        assert!(loaded.lm_head.is_none());
-        assert_eq!(loaded.params.len(), expected_bits.len());
-        for (t, want) in loaded.params.iter().zip(&expected_bits) {
+        let loaded = load_params(&spec, &file, &budget).unwrap();
+        assert_eq!(loaded.len(), expected_bits.len());
+        for (t, want) in loaded.iter().zip(&expected_bits) {
             assert_eq!(tensor_bits(t), *want, "dtype={dtype:?}");
         }
     }
@@ -1146,15 +1149,17 @@ fn loader_allows_untied_head_when_configured_and_enforces_budget() {
     let encoded = encode_safetensors(&outs, &[]).unwrap();
     let file = SafeTensors::parse(&encoded).unwrap();
 
-    // Refused by default when untied head is not configured.
+    // Refused by default when `tie_embeddings` is true.
     assert!(load_params(&spec, &file, &budget).is_err());
 
-    // Accepted when `allow_untied_head` is true, with exact widened head bits.
-    let opts = ojas_model::LoadOptions {
-        allow_untied_head: true,
+    // Accepted when `tie_embeddings` is false, with exact widened head bits.
+    let untied_spec = ModelSpec {
+        tie_embeddings: false,
+        ..spec
     };
-    let loaded = ojas_model::load_params_with_options(&spec, &file, opts, &budget).unwrap();
-    let head = loaded.lm_head.expect("untied lm_head returned");
+    let loaded = load_params(&untied_spec, &file, &budget).unwrap();
+    let model_params = ojas_model::ModelParams::from_flat(&untied_spec, loaded).unwrap();
+    let head = model_params.lm_head.expect("untied lm_head returned");
     assert_eq!(head.shape(), &[spec.vocab, spec.n_embd]);
     let want_head: Vec<u32> = head_vals
         .iter()
@@ -1169,7 +1174,7 @@ fn loader_allows_untied_head_when_configured_and_enforces_budget() {
         .sum::<u64>()
         + (spec.vocab * spec.n_embd) as u64 * 4;
     let short = Budget::new(total_bytes - 1);
-    let err = ojas_model::load_params_with_options(&spec, &file, opts, &short).unwrap_err();
+    let err = load_params(&untied_spec, &file, &short).unwrap_err();
     assert!(matches!(err, OjasError::CapacityExceeded { .. }), "{err:?}");
     assert_eq!(short.peak_bytes(), 0);
 }

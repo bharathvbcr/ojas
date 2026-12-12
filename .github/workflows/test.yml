@@ -103,6 +103,14 @@ jobs:
       - name: clippy
         working-directory: ${{ env.OJAS }}
         run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: doctests
+        working-directory: ${{ env.OJAS }}
+        run: cargo test --workspace --doc --no-fail-fast
+      - name: starter examples (CPU)
+        working-directory: ${{ env.OJAS }}
+        run: |
+          cargo run --release -p ojas-cpu --example hello_tensor
+          cargo run --release -p ojas-model --example first_training_step
       - name: test (release, serialized)
         working-directory: ${{ env.OJAS }}
         # ojas-metal builds as a stub off macOS (tessl is a macOS-only
@@ -129,6 +137,19 @@ jobs:
           set -o pipefail
           cargo test --workspace --release --no-fail-fast -- --test-threads=1 2>&1 | tee "$RUNNER_TEMP/test.log"
           ./scripts/check_skips.sh count linux "$RUNNER_TEMP/test.log"
+      - name: Operator coverage and numerics matrix
+        working-directory: ${{ env.OJAS }}
+        shell: bash
+        env:
+          OJAS_WGPU_ALLOW_CPU_ADAPTER: "1"
+        run: |
+          set -o pipefail
+          {
+            echo "## Backend Operator Coverage & Numerics Matrix"
+            echo ""
+            cargo test -p ojas-test-support --test backend_capabilities --release coverage_summary_matrix -- --nocapture --exact \
+              | grep '^|'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
 
   macos:
     name: macos (workspace incl. wgpu; ojas-metal tests build only)
@@ -230,6 +251,9 @@ jobs:
         with:
           go-version: ${{ env.GO_VERSION }}
           cache: false
+      - name: capabilities.json matches Cargo metadata and Rust source
+        working-directory: ${{ env.OJAS }}
+        run: cargo run -p xtask -- doc-parity --check
       - name: site is generated from the markdown
         if: runner.os == 'Linux'
         working-directory: ${{ env.OJAS }}

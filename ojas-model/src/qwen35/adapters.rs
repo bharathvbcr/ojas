@@ -53,14 +53,14 @@
 use std::cell::RefCell;
 use std::fmt;
 use std::fs::{File, OpenOptions};
-use std::io::{BufWriter, Read};
-use std::path::Path;
+use std::io::{BufWriter, Read, Write};
+use std::path::{Path, PathBuf};
 
 use ojas_core::{Budget, OjasError, Tensor};
-use ojas_io::sha256::open_sha256_hex;
+use ojas_io::sha256::{open_sha256_hex, sha256_hex, to_hex, HashedFile, Sha256};
 use ojas_io::{
-    parse_index_shards, parse_json, recover_replaced_dir, replace_dir_with_if, AffineLoadError,
-    CheckpointView, IoError, JsonValue, SafeTensors, SafeTensorsWriter, StDtype, TensorSpec,
+    parse_json, recover_replaced_dir, replace_dir_with_if, AffineLoadError, CheckpointView,
+    IoError, JsonObj, JsonValue, SafeTensors, SafeTensorsWriter, StDtype, TensorSpec,
     INDEX_FILE_NAME,
 };
 
@@ -89,15 +89,14 @@ pub const KEY_PAIR: &str = "ojas.adapter.pair";
 pub const KEY_RNG: &str = "ojas.adapter.rng_state";
 /// Consumed-data digest, the caller's lowercase hex string.
 pub const KEY_DIGEST: &str = "ojas.adapter.consumed_digest";
-/// sha256 of the frozen base file (or `model.safetensors.index.json` for a
-/// sharded base), 64 lowercase hex digits.
+/// sha256 of the frozen base file (or index file for a sharded base), 64 lowercase hex digits.
 pub const KEY_BASE: &str = "ojas.adapter.base_sha256";
-/// Name of the base file (or `model.safetensors.index.json` for a sharded base)
-/// `KEY_BASE` is the sha256 of.
+/// Name of the base file (or `model.safetensors.index.json` for a sharded base).
 pub const KEY_BASE_FILE: &str = "ojas.adapter.base_file";
-/// Ordered shard `(file_name, sha256)` pairs as a JSON array of 2-element
-/// string arrays, present only when the base is a sharded checkpoint pinned by
-/// `model.safetensors.index.json`. Absent for a single-file base.
+/// Ordered shard manifest for a sharded base checkpoint (JSON array of
+/// `{"file_name":...,"sha256":...}` sorted by `file_name`). Written only when
+/// [`BaseIdentity::shards`] is non-empty, keeping single-file checkpoints
+/// byte-identical to layout v1.
 pub const KEY_BASE_SHARDS: &str = "ojas.adapter.base_shards";
 /// LoRA rank, decimal.
 pub const KEY_RANK: &str = "ojas.adapter.lora_rank";
@@ -125,6 +124,40 @@ const MAX_FIELD_BYTES: usize = 4096;
 const MAX_RNG_BYTES: usize = 4096;
 /// Values written per `write` call.
 const WRITE_PIECE: usize = 16 * 1024;
+/// `BufWriter` capacity for writing adapter and moment safetensors files (256 KiB).
+const WRITE_BUF_BYTES: usize = 256 * 1024;
+
+/// A `Write` wrapper that feeds every written byte into a streaming SHA-256
+/// hasher while forwarding writes to the inner writer.
+struct HashingWriter<W> {
+    inner: W,
+    hasher: Sha256,
+}
+
+impl<W> HashingWriter<W> {
+    fn new(inner: W) -> Self {
+        Self {
+            inner,
+            hasher: Sha256::new(),
+        }
+    }
+
+    fn finish_hex(self) -> String {
+        to_hex(&self.hasher.finalize())
+    }
+}
+
+impl<W: Write> Write for HashingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.hasher.update(&buf[..n]);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
 
 /// The host entries layout 1 may hold, by their names in Lappi's own
 /// checkpoint (read from Lappi: `qd-export/src/layout.rs` `D17_PREFIX` +
@@ -204,8 +237,8 @@ pub enum AdapterError {
         record: String,
         config: String,
     },
-    /// A resident base of this width is not supported (only 8 bits: 4 bits has goldens but no
-    /// resident path).
+    /// A resident base of this width is not accepted by the loader asked: `load_hf_q8_pinned`
+    /// takes 8 bits only, and a 4-bit base is opted into with `load_hf_affine_pinned`.
     UnsupportedResidentBits { bits: u32 },
     /// A quantised tensor the tower does not wrap (`in_proj_a`, `in_proj_b`, the tied table or
     /// any other). Only the ten adapted kinds are packed; `name` is the tensor.
@@ -296,7 +329,8 @@ impl fmt::Display for AdapterError {
             ),
             Self::UnsupportedResidentBits { bits } => write!(
                 f,
-                "resident base: {bits}-bit weights are not supported (8 only)"
+                "resident base: {bits}-bit weights are not accepted here (8 only; a 4-bit base \
+                 needs load_hf_affine_pinned)"
             ),
             Self::UnexpectedQuantised { name } => write!(
                 f,
@@ -389,39 +423,37 @@ pub struct QuantizerRecord {
     pub bits: Option<u32>,
 }
 
-/// One shard of a sharded Hugging Face base checkpoint: its plain file name
-/// (as listed in `model.safetensors.index.json`) and its SHA-256 digest
-/// (64 lowercase hex digits).
+/// One shard in a sharded Hugging Face base checkpoint: its plain file name
+/// and its sha256 (64 lowercase hex digits).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ShardDigest {
     pub file_name: String,
     pub sha256: String,
 }
 
-/// The frozen base the adapters were trained against: either a single
-/// safetensors file (`file_name`, `sha256`, `shards` empty) or a sharded
-/// Hugging Face checkpoint pinned by `model.safetensors.index.json`
-/// (`file_name == "model.safetensors.index.json"`, `sha256` of the index, and
-/// non-empty `shards` in ascending `file_name` order), plus optional quantizer
-/// record.
+/// The frozen base the adapters were trained against: either a single file's
+/// name and sha256 (`shards` empty), or a `model.safetensors.index.json`
+/// file's name and sha256 together with an ordered manifest of every shard's
+/// file name and sha256 (`shards` non-empty, sorted by `file_name`), plus the
+/// optional quantizer record.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BaseIdentity {
     /// The base file's own name (no directory), recorded beside its hash.
-    /// For a single-file base (`shards.is_empty()`), a shard name
+    /// For a single-file base (`shards` empty), a shard name
     /// (`...-00001-of-00004.safetensors`) or an index
-    /// (`...safetensors.index.json`) is refused with
-    /// [`AdapterError::ShardedBase`], since one sha256 would then name an
-    /// ambiguous set of files. For a sharded base (`!shards.is_empty()`),
-    /// `file_name` must be `"model.safetensors.index.json"`.
+    /// (`...safetensors.index.json`) without a shard manifest is refused with
+    /// [`AdapterError::ShardedBase`]. For a sharded base (`shards` non-empty),
+    /// this must be the `.index.json` file name.
     pub file_name: String,
     pub sha256: String,
-    /// Ordered shard digests for a sharded checkpoint; empty for a single-file base.
+    /// Ordered shard manifest for a sharded base (`model.safetensors.index.json`),
+    /// sorted strictly by `file_name`. Empty for a single-file base.
     pub shards: Vec<ShardDigest>,
     pub quantizer: Option<QuantizerRecord>,
 }
 
 impl BaseIdentity {
-    /// Construct a single-file base identity.
+    /// Convenience constructor for a single-file base checkpoint.
     pub fn single(
         file_name: impl Into<String>,
         sha256: impl Into<String>,
@@ -435,77 +467,103 @@ impl BaseIdentity {
         }
     }
 
-    /// Construct a sharded base identity pinned by `model.safetensors.index.json`
-    /// and ordered shard SHA-256 digests.
-    pub fn sharded(
-        index_sha256: impl Into<String>,
-        shards: Vec<ShardDigest>,
-        quantizer: Option<QuantizerRecord>,
-    ) -> Self {
-        Self {
-            file_name: INDEX_FILE_NAME.to_string(),
-            sha256: index_sha256.into(),
-            shards,
-            quantizer,
-        }
-    }
-
     /// Compute the [`BaseIdentity`] of a single `.safetensors` file, a
     /// `model.safetensors.index.json`, or a snapshot directory containing
-    /// `model.safetensors.index.json` or a single `model.safetensors` file.
+    /// either.
     pub fn from_path(
         path: &Path,
         quantizer: Option<QuantizerRecord>,
     ) -> Result<Self, AdapterError> {
-        let resolved = if path.is_dir() {
+        let target = if path.is_dir() {
             let idx = path.join(INDEX_FILE_NAME);
-            if idx.exists() {
+            if idx.is_file() {
                 idx
             } else {
-                path.join("model.safetensors")
+                let single = path.join("model.safetensors");
+                if single.is_file() {
+                    single
+                } else {
+                    let mut st_files: Vec<_> = std::fs::read_dir(path)
+                        .map_err(|e| AdapterError::Unreadable {
+                            file: path.display().to_string(),
+                            detail: e.to_string(),
+                        })?
+                        .filter_map(Result::ok)
+                        .map(|d| d.path())
+                        .filter(|p| p.extension().is_some_and(|x| x == "safetensors"))
+                        .collect();
+                    st_files.sort();
+                    if st_files.len() == 1 {
+                        st_files.remove(0)
+                    } else {
+                        return Err(AdapterError::Unreadable {
+                            file: path.display().to_string(),
+                            detail: format!(
+                                "no {INDEX_FILE_NAME} and {} .safetensors files in directory",
+                                st_files.len()
+                            ),
+                        });
+                    }
+                }
             }
         } else {
             path.to_path_buf()
         };
-        let file_name = resolved
+        let file_name = target
             .file_name()
             .and_then(|n| n.to_str())
             .ok_or_else(|| invalid_field("base path", "has no UTF-8 file name"))?
             .to_string();
-        let (mut file, sha256) =
-            open_sha256_hex(&resolved).map_err(|e| AdapterError::Unreadable {
-                file: file_name.clone(),
-                detail: e.detail().to_string(),
-            })?;
-        if file_name == INDEX_FILE_NAME {
-            let index_text = read_index_from_file(&mut file, &file_name)?;
-            let shard_names =
-                parse_index_shards(&index_text).map_err(|e| AdapterError::Unreadable {
+        if file_name.ends_with(".index.json") {
+            let (mut idx_file, sha256) =
+                open_sha256_hex(&target).map_err(|e| AdapterError::Unreadable {
                     file: file_name.clone(),
                     detail: e.detail().to_string(),
                 })?;
-            let dir = match resolved.parent() {
-                Some(d) if !d.as_os_str().is_empty() => d,
-                _ => Path::new("."),
-            };
-            let mut shards = Vec::with_capacity(shard_names.len());
-            for shard_name in shard_names {
-                let (_, shard_sha) = open_sha256_hex(&dir.join(&shard_name)).map_err(|e| {
-                    AdapterError::Unreadable {
-                        file: shard_name.clone(),
-                        detail: e.detail().to_string(),
-                    }
+            let mut text = String::new();
+            idx_file
+                .read_to_string(&mut text)
+                .map_err(|e| AdapterError::Unreadable {
+                    file: file_name.clone(),
+                    detail: e.to_string(),
                 })?;
+            let shard_names =
+                CheckpointView::index_shard_names(&text).map_err(|e| AdapterError::Unreadable {
+                    file: file_name.clone(),
+                    detail: e.detail().to_string(),
+                })?;
+            let dir = target.parent().unwrap_or_else(|| Path::new("."));
+            let mut shards = Vec::with_capacity(shard_names.len());
+            for sname in shard_names {
+                let (_, shard_sha) =
+                    open_sha256_hex(&dir.join(&sname)).map_err(|e| AdapterError::Unreadable {
+                        file: sname.clone(),
+                        detail: e.detail().to_string(),
+                    })?;
                 shards.push(ShardDigest {
-                    file_name: shard_name,
+                    file_name: sname,
                     sha256: shard_sha,
                 });
             }
-            let id = Self::sharded(sha256, shards, quantizer);
+            let id = Self {
+                file_name,
+                sha256,
+                shards,
+                quantizer,
+            };
             check_base(&id)?;
             Ok(id)
         } else {
-            let id = Self::single(file_name, sha256, quantizer);
+            let (_, sha256) = open_sha256_hex(&target).map_err(|e| AdapterError::Unreadable {
+                file: file_name.clone(),
+                detail: e.detail().to_string(),
+            })?;
+            let id = Self {
+                file_name,
+                sha256,
+                shards: Vec::new(),
+                quantizer,
+            };
             check_base(&id)?;
             Ok(id)
         }
@@ -686,7 +744,7 @@ fn is_known_entry_name(name: &str) -> bool {
             .any(|suffix| name.strip_suffix(suffix).is_some_and(|m| !m.is_empty()))
 }
 
-fn check_plain_file_name(field: &'static str, file: &str) -> Result<(), AdapterError> {
+fn check_plain_name(field: &'static str, file: &str) -> Result<(), AdapterError> {
     if file.is_empty()
         || file.len() > 255
         || file == "."
@@ -702,24 +760,23 @@ fn check_plain_file_name(field: &'static str, file: &str) -> Result<(), AdapterE
 }
 
 fn check_base(base: &BaseIdentity) -> Result<(), AdapterError> {
-    let file = &base.file_name;
-    check_plain_file_name("base file_name", file)?;
+    check_plain_name("base file_name", &base.file_name)?;
     if base.shards.is_empty() {
-        if is_sharded(file) {
+        if is_sharded(&base.file_name) {
             return Err(AdapterError::ShardedBase {
-                file_name: file.clone(),
+                file_name: base.file_name.clone(),
             });
         }
     } else {
-        if file != INDEX_FILE_NAME {
+        if !base.file_name.ends_with(".index.json") {
             return Err(invalid_field(
                 "base file_name",
-                format!("sharded base must name {INDEX_FILE_NAME:?}, got {file:?}"),
+                "a sharded base with a shard manifest must name an .index.json file",
             ));
         }
         let mut prev: Option<&str> = None;
         for shard in &base.shards {
-            check_plain_file_name("base shard file_name", &shard.file_name)?;
+            check_plain_name("base shard file_name", &shard.file_name)?;
             if shard.sha256.len() != 64 || !is_lower_hex(&shard.sha256) {
                 return Err(invalid_field(
                     "base shard sha256",
@@ -730,10 +787,7 @@ fn check_base(base: &BaseIdentity) -> Result<(), AdapterError> {
                 if shard.file_name.as_str() <= p {
                     return Err(invalid_field(
                         "base shards",
-                        format!(
-                            "shards must be strictly sorted by file_name without duplicates ({p:?} then {:?})",
-                            shard.file_name
-                        ),
+                        "shard manifest must be strictly sorted by file_name without duplicates",
                     ));
                 }
             }
@@ -770,89 +824,41 @@ fn check_base(base: &BaseIdentity) -> Result<(), AdapterError> {
     Ok(())
 }
 
-/// Read an index file's UTF-8 text from an already-opened, already-hashed
-/// `File` handle, enforcing the same 16 MiB cap as `ojas_io::CheckpointView`.
-fn read_index_from_file(file: &mut File, file_name: &str) -> Result<String, AdapterError> {
-    const MAX_INDEX_BYTES: u64 = 16 << 20;
-    let mut buf = Vec::new();
-    let read = file
-        .take(MAX_INDEX_BYTES + 1)
-        .read_to_end(&mut buf)
-        .map_err(|e| AdapterError::Unreadable {
-            file: file_name.to_string(),
-            detail: e.to_string(),
-        })?;
-    if (read as u64) > MAX_INDEX_BYTES {
-        return Err(AdapterError::Unreadable {
-            file: file_name.to_string(),
-            detail: format!("index exceeds {MAX_INDEX_BYTES} byte cap"),
-        });
-    }
-    String::from_utf8(buf).map_err(|e| AdapterError::Unreadable {
-        file: file_name.to_string(),
-        detail: format!("index is not valid UTF-8: {e}"),
-    })
-}
-
 fn encode_shards(shards: &[ShardDigest]) -> String {
-    let items: Vec<JsonValue> = shards
+    let arr: Vec<JsonValue> = shards
         .iter()
         .map(|s| {
-            JsonValue::Array(vec![
-                JsonValue::String(s.file_name.clone()),
-                JsonValue::String(s.sha256.clone()),
-            ])
+            JsonValue::from(
+                JsonObj::new()
+                    .with("file_name", s.file_name.as_str())
+                    .with("sha256", s.sha256.as_str()),
+            )
         })
         .collect();
-    JsonValue::Array(items).render()
+    JsonValue::Array(arr).render()
 }
 
 fn decode_shards(text: &str) -> Result<Vec<ShardDigest>, String> {
-    let val = parse_json(text).map_err(|e| e.detail().to_string())?;
+    let val = parse_json(text).map_err(|e| format!("{KEY_BASE_SHARDS}: {}", e.detail()))?;
     let JsonValue::Array(items) = val else {
-        return Err(format!("{KEY_BASE_SHARDS} is not a JSON array"));
+        return Err(format!("{KEY_BASE_SHARDS}: expected JSON array"));
     };
     if items.is_empty() {
-        return Err(format!("{KEY_BASE_SHARDS} is empty"));
+        return Err(format!("{KEY_BASE_SHARDS}: shard manifest is empty"));
     }
-    let mut shards = Vec::with_capacity(items.len());
-    let mut prev: Option<String> = None;
+    let mut out = Vec::with_capacity(items.len());
     for item in items {
-        let JsonValue::Array(pair) = item else {
-            return Err(format!(
-                "{KEY_BASE_SHARDS} entry is not a [name, sha256] pair"
-            ));
-        };
-        if pair.len() != 2 {
-            return Err(format!("{KEY_BASE_SHARDS} entry must have 2 elements"));
-        }
-        let (JsonValue::String(file_name), JsonValue::String(sha256)) = (&pair[0], &pair[1]) else {
-            return Err(format!("{KEY_BASE_SHARDS} entry elements must be strings"));
-        };
-        if check_plain_file_name("base shard file_name", file_name).is_err() {
-            return Err(format!(
-                "{KEY_BASE_SHARDS} has invalid shard name {file_name:?}"
-            ));
-        }
-        if sha256.len() != 64 || !is_lower_hex(sha256) {
-            return Err(format!(
-                "{KEY_BASE_SHARDS} shard {file_name:?} has invalid sha256"
-            ));
-        }
-        if let Some(p) = &prev {
-            if file_name.as_str() <= p.as_str() {
-                return Err(format!(
-                    "{KEY_BASE_SHARDS} shards are not strictly sorted ({p:?} then {file_name:?})"
-                ));
-            }
-        }
-        prev = Some(file_name.clone());
-        shards.push(ShardDigest {
-            file_name: file_name.clone(),
-            sha256: sha256.clone(),
-        });
+        let file_name = item
+            .get_str("file_name")
+            .map_err(|e| format!("{KEY_BASE_SHARDS}: {}", e.detail()))?
+            .to_string();
+        let sha256 = item
+            .get_str("sha256")
+            .map_err(|e| format!("{KEY_BASE_SHARDS}: {}", e.detail()))?
+            .to_string();
+        out.push(ShardDigest { file_name, sha256 });
     }
-    Ok(shards)
+    Ok(out)
 }
 
 /// Opens the base file at `path` and returns the handle only if it is
@@ -864,15 +870,61 @@ fn decode_shards(text: &str) -> Result<Vec<ShardDigest>, String> {
 /// shard or index name is [`AdapterError::ShardedBase`], so a pin never names
 /// more than one file, and one-of-one (`-00001-of-00001`) is fine. The name is
 /// compared before any byte is read. The file is then read once, start to
-/// end, in bounded chunks, through the returned handle, so the caller parses
-/// the bytes that were hashed. At the bench's SHA-256 throughput a 2B base
-/// (about 4.5 GB) is on the order of 10 to 20 s (inferred, not measured here).
+/// end, in bounded chunks into memory, hashing each chunk as it is kept, so
+/// the caller parses the bytes that were hashed. At the bench's SHA-256
+/// throughput a 2B base (about 4.5 GB) is on the order of 10 to 20 s
+/// (inferred, not measured here).
 ///
 /// The quantizer record is checked for shape only (non-empty, bounded
 /// strings). The base file carries no quantizer record to compare it with;
 /// the sha256 is what binds the record to the bytes.
-pub fn verify_base_file(path: &Path, expected: &BaseIdentity) -> Result<File, AdapterError> {
+///
+/// The file is read once, into memory, as it is hashed ([`HashedFile::open`]);
+/// the reader returned parses that buffer, so the bytes read from it are
+/// the bytes whose digest was compared with the pin, and nothing the file does
+/// after that read can change them. The cost is the file's size in memory
+/// until the reader is dropped.
+pub fn verify_base_file(
+    path: &Path,
+    expected: &BaseIdentity,
+) -> Result<SafeTensors<'static>, AdapterError> {
+    let found_name = check_base_name(path, expected)?;
+    let hashed = HashedFile::open(path).map_err(|e| AdapterError::Unreadable {
+        file: found_name.to_string(),
+        detail: e.detail().to_string(),
+    })?;
+    verify_hashed_base(&hashed, expected)
+}
+
+/// [`verify_base_file`] of a file the caller has already read and hashed
+/// ([`HashedFile::open`]): the same name and sha256 checks, against the path
+/// the handle was opened from and the digest taken then, with no second read.
+/// The reader returned parses the handle's own buffer, so the bytes it reads
+/// are the bytes that were hashed ([`AdapterError::Unreadable`] when the handle
+/// was released or the buffer is not a valid safetensors file).
+pub fn verify_hashed_base(
+    base: &HashedFile,
+    expected: &BaseIdentity,
+) -> Result<SafeTensors<'static>, AdapterError> {
+    let found_name = check_base_name(base.path(), expected)?;
+    check_base_digest(base, expected)?;
+    base.safetensors().map_err(|e| AdapterError::Unreadable {
+        file: found_name.to_string(),
+        detail: e.detail().to_string(),
+    })
+}
+
+/// `expected` held to the layout's rules (`check_base`), then the last
+/// component of `path` compared with `expected.file_name`; the name found.
+fn check_base_name<'p>(path: &'p Path, expected: &BaseIdentity) -> Result<&'p str, AdapterError> {
     check_base(expected)?;
+    // A single-file read of a sharded identity would hash its index as the base: refused here,
+    // the sharded form is read by `verify_base_checkpoint`.
+    if !expected.shards.is_empty() {
+        return Err(AdapterError::ShardedBase {
+            file_name: expected.file_name.clone(),
+        });
+    }
     let found_name = path
         .file_name()
         .and_then(|n| n.to_str())
@@ -883,45 +935,44 @@ pub fn verify_base_file(path: &Path, expected: &BaseIdentity) -> Result<File, Ad
             found: found_name.to_string(),
         });
     }
-    let (file, found) = open_sha256_hex(path).map_err(|e| AdapterError::Unreadable {
-        file: found_name.to_string(),
-        detail: e.detail().to_string(),
-    })?;
-    if found != expected.sha256 {
+    Ok(found_name)
+}
+
+fn check_base_digest(base: &HashedFile, expected: &BaseIdentity) -> Result<(), AdapterError> {
+    if base.sha256() != expected.sha256 {
         return Err(AdapterError::BaseMismatch {
             expected: expected.sha256.clone(),
-            found,
+            found: base.sha256().to_string(),
         });
     }
-    Ok(file)
+    Ok(())
 }
 
 /// Opens the base checkpoint at `path` (a single `.safetensors` file, a
-/// `model.safetensors.index.json`, or a snapshot directory containing
-/// `model.safetensors.index.json`) and returns a [`CheckpointView`] only if it
-/// matches `expected`.
-///
-/// For a single-file base (`expected.shards.is_empty()`), this runs
-/// [`verify_base_file`] and wraps the verified handle without re-opening.
-/// For a sharded base (`!expected.shards.is_empty()`), this verifies the index
-/// file name and SHA-256, checks that `weight_map` references the exact ordered
-/// shard list in `expected.shards`, opens and hashes each shard in order, and
-/// builds the [`CheckpointView`] directly from the verified handles.
+/// `model.safetensors.index.json`, or a directory containing either) and
+/// returns a [`CheckpointView`] only if every file matches `expected`'s name
+/// and sha256 (for a sharded base, the index file and every shard in
+/// `expected.shards`). Each file is parsed from the exact handle that was
+/// hashed.
+/// The most bytes a sharded base's index is read to (the cap `CheckpointView` reads an index to).
+const MAX_BASE_INDEX_BYTES: u64 = 16 << 20;
+
 pub fn verify_base_checkpoint(
     path: &Path,
     expected: &BaseIdentity,
 ) -> Result<CheckpointView, AdapterError> {
     check_base(expected)?;
     if expected.shards.is_empty() {
-        let file = verify_base_file(path, expected)?;
-        let st = SafeTensors::from_file(file).map_err(|e| AdapterError::Unreadable {
-            file: expected.file_name.clone(),
-            detail: e.detail().to_string(),
-        })?;
+        let target = if path.is_dir() {
+            path.join(&expected.file_name)
+        } else {
+            path.to_path_buf()
+        };
+        let st = verify_base_file(&target, expected)?;
         return Ok(CheckpointView::from_single(expected.file_name.clone(), st));
     }
     let index_path = if path.is_dir() {
-        path.join(INDEX_FILE_NAME)
+        path.join(&expected.file_name)
     } else {
         path.to_path_buf()
     };
@@ -935,68 +986,73 @@ pub fn verify_base_checkpoint(
             found: found_name.to_string(),
         });
     }
-    let (mut index_file, found_index_sha) =
-        open_sha256_hex(&index_path).map_err(|e| AdapterError::Unreadable {
+    // The index is read once, within a cap, and the bytes hashed are the bytes parsed.
+    let unreadable = |detail: String| AdapterError::Unreadable {
+        file: found_name.to_string(),
+        detail,
+    };
+    let mut index_bytes = Vec::new();
+    File::open(&index_path)
+        .map_err(|e| unreadable(e.to_string()))?
+        .take(MAX_BASE_INDEX_BYTES + 1)
+        .read_to_end(&mut index_bytes)
+        .map_err(|e| unreadable(e.to_string()))?;
+    if index_bytes.len() as u64 > MAX_BASE_INDEX_BYTES {
+        return Err(unreadable(format!(
+            "the index is above the {MAX_BASE_INDEX_BYTES}-byte cap"
+        )));
+    }
+    let found_idx_sha = sha256_hex(&index_bytes);
+    if found_idx_sha != expected.sha256 {
+        return Err(AdapterError::BaseMismatch {
+            expected: expected.sha256.clone(),
+            found: found_idx_sha,
+        });
+    }
+    let index_text =
+        String::from_utf8(index_bytes).map_err(|e| unreadable(format!("index: {e}")))?;
+    let index_shards =
+        CheckpointView::index_shard_names(&index_text).map_err(|e| AdapterError::Unreadable {
             file: found_name.to_string(),
             detail: e.detail().to_string(),
         })?;
-    if found_index_sha != expected.sha256 {
-        return Err(AdapterError::BaseMismatch {
-            expected: expected.sha256.clone(),
-            found: found_index_sha,
-        });
-    }
-    let index_text = read_index_from_file(&mut index_file, found_name)?;
-    let index_shards = parse_index_shards(&index_text).map_err(|e| AdapterError::Unreadable {
-        file: found_name.to_string(),
-        detail: e.detail().to_string(),
-    })?;
     let expected_names: Vec<&str> = expected
         .shards
         .iter()
         .map(|s| s.file_name.as_str())
         .collect();
-    let found_names: Vec<&str> = index_shards.iter().map(String::as_str).collect();
-    if found_names != expected_names {
+    if index_shards.iter().map(String::as_str).collect::<Vec<_>>() != expected_names {
         return Err(AdapterError::BaseFileMismatch {
-            expected: expected_names.join(", "),
-            found: found_names.join(", "),
+            expected: expected_names.join(","),
+            found: index_shards.join(","),
         });
     }
-    let dir = match index_path.parent() {
-        Some(d) if !d.as_os_str().is_empty() => d,
-        _ => Path::new("."),
-    };
-    let mut opened_shards = Vec::with_capacity(expected.shards.len());
+    let dir = index_path.parent().unwrap_or_else(|| Path::new("."));
+    let mut verified_shards = Vec::with_capacity(expected.shards.len());
     for shard in &expected.shards {
         let shard_path = dir.join(&shard.file_name);
-        let (file, found_sha) =
-            open_sha256_hex(&shard_path).map_err(|e| AdapterError::Unreadable {
-                file: shard.file_name.clone(),
-                detail: e.detail().to_string(),
-            })?;
-        if found_sha != shard.sha256 {
-            return Err(AdapterError::BaseMismatch {
-                expected: shard.sha256.clone(),
-                found: found_sha,
-            });
-        }
-        let st = SafeTensors::from_file(file).map_err(|e| AdapterError::Unreadable {
+        // Each shard is read once as it is hashed, and parsed from that same buffer.
+        let hashed = HashedFile::open(&shard_path).map_err(|e| AdapterError::Unreadable {
             file: shard.file_name.clone(),
             detail: e.detail().to_string(),
         })?;
-        opened_shards.push((shard.file_name.clone(), st));
+        if hashed.sha256() != shard.sha256 {
+            return Err(AdapterError::BaseMismatch {
+                expected: shard.sha256.clone(),
+                found: hashed.sha256().to_string(),
+            });
+        }
+        let st = hashed.safetensors().map_err(|e| AdapterError::Unreadable {
+            file: shard.file_name.clone(),
+            detail: e.detail().to_string(),
+        })?;
+        verified_shards.push((shard.file_name.clone(), st));
     }
-    CheckpointView::from_verified_index(
-        index_path.display().to_string(),
-        &index_text,
-        opened_shards,
-        None,
-    )
-    .map_err(|e| AdapterError::Unreadable {
-        file: found_name.to_string(),
-        detail: e.detail().to_string(),
-    })
+    CheckpointView::from_verified_index(expected.file_name.clone(), &index_text, verified_shards)
+        .map_err(|e| AdapterError::Unreadable {
+            file: expected.file_name.clone(),
+            detail: e.detail().to_string(),
+        })
 }
 
 fn numel(name: &str, shape: &[usize]) -> Result<usize, AdapterError> {
@@ -1092,7 +1148,7 @@ fn write_file(
     path: &Path,
     mut tensors: Vec<Staged<'_>>,
     metadata: &mut Vec<(String, String)>,
-) -> Result<String, IoError> {
+) -> Result<(String, String), IoError> {
     tensors.sort_by(|a, b| a.name.cmp(&b.name));
     let hash = format!(
         "{:016x}",
@@ -1120,7 +1176,8 @@ fn write_file(
         .create_new(true)
         .open(path)
         .map_err(|e| IoError::new(format!("{what}: {e}")))?;
-    let mut writer = SafeTensorsWriter::new(BufWriter::new(file), &specs, &meta)
+    let buffered = BufWriter::with_capacity(WRITE_BUF_BYTES, HashingWriter::new(file));
+    let mut writer = SafeTensorsWriter::new(buffered, &specs, &meta)
         .map_err(|e| IoError::new(format!("{what}: {}", e.detail())))?;
     let mut le = Vec::with_capacity(WRITE_PIECE * 4);
     for t in &tensors {
@@ -1134,10 +1191,13 @@ fn write_file(
                 .map_err(|e| IoError::new(format!("{what}: {}", e.detail())))?;
         }
     }
-    writer
+    let buffered = writer
         .finish()
         .map_err(|e| IoError::new(format!("{what}: {}", e.detail())))?;
-    Ok(hash)
+    let hashing = buffered
+        .into_inner()
+        .map_err(|e| IoError::new(format!("{what}: {}", e.error())))?;
+    Ok((hash, hashing.finish_hex()))
 }
 
 /// Write `ckpt` to the directory `dir`, replacing an earlier adapter
@@ -1145,6 +1205,15 @@ fn write_file(
 /// the module docs happens before the directory is touched except a
 /// filesystem failure, which leaves the old directory in place.
 pub fn write_adapter_checkpoint(dir: &Path, ckpt: &AdapterCheckpoint) -> Result<(), AdapterError> {
+    write_adapter_checkpoint_with_digests(dir, ckpt).map(drop)
+}
+
+/// [`write_adapter_checkpoint`], also returning `(path, sha256_hex)` for each
+/// written safetensors file computed during the single write pass.
+pub fn write_adapter_checkpoint_with_digests(
+    dir: &Path,
+    ckpt: &AdapterCheckpoint,
+) -> Result<Vec<(PathBuf, String)>, AdapterError> {
     if ckpt.lora.dropout() != 0.0 {
         return Err(AdapterError::Dropout(ckpt.lora.dropout()));
     }
@@ -1241,6 +1310,7 @@ pub fn write_adapter_checkpoint(dir: &Path, ckpt: &AdapterCheckpoint) -> Result<
     }
 
     let refused: RefCell<Option<String>> = RefCell::new(None);
+    let digests: RefCell<Option<(String, String)>> = RefCell::new(None);
     let swapped = replace_dir_with_if(
         dir,
         |existing| {
@@ -1250,13 +1320,30 @@ pub fn write_adapter_checkpoint(dir: &Path, ckpt: &AdapterCheckpoint) -> Result<
             })
         },
         |stage| {
-            let pair = write_file(&stage.join(ADAPTERS_FILE), adapters, &mut adapter_meta)?;
+            let (pair, adapters_sha) =
+                write_file(&stage.join(ADAPTERS_FILE), adapters, &mut adapter_meta)?;
             moment_meta.push((KEY_PAIR.to_string(), pair));
-            write_file(&stage.join(MOMENTS_FILE), moments, &mut moment_meta).map(drop)
+            let (_, moments_sha) =
+                write_file(&stage.join(MOMENTS_FILE), moments, &mut moment_meta)?;
+            *digests.borrow_mut() = Some((adapters_sha, moments_sha));
+            Ok(())
         },
     );
     match (swapped, refused.into_inner()) {
-        (Ok(()), _) => Ok(()),
+        (Ok(()), _) => {
+            let (adapters_sha, moments_sha) =
+                digests
+                    .into_inner()
+                    .ok_or_else(|| AdapterError::Unreadable {
+                        file: dir.display().to_string(),
+                        detail: "adapter checkpoint completed without computing digests"
+                            .to_string(),
+                    })?;
+            Ok(vec![
+                (dir.join(ADAPTERS_FILE), adapters_sha),
+                (dir.join(MOMENTS_FILE), moments_sha),
+            ])
+        }
         (Err(_), Some(detail)) => Err(AdapterError::TargetRefused(detail)),
         (Err(e), None) => Err(AdapterError::Unreadable {
             file: dir.display().to_string(),
@@ -1415,7 +1502,7 @@ pub fn read_adapter_checkpoint(
 
     let sha256 = adapters.meta(KEY_BASE)?.to_string();
     let base_file = adapters.meta(KEY_BASE_FILE)?.to_string();
-    let found_shards = match adapters.optional(KEY_BASE_SHARDS) {
+    let base_shards = match adapters.optional(KEY_BASE_SHARDS) {
         None => Vec::new(),
         Some(text) => decode_shards(text).map_err(|d| adapters.corrupt(d))?,
     };
@@ -1495,32 +1582,36 @@ pub fn read_adapter_checkpoint(
             found: base_file,
         });
     }
-    if found_shards != expected.base.shards {
-        let exp_names: Vec<&str> = expected
-            .base
-            .shards
-            .iter()
-            .map(|s| s.file_name.as_str())
-            .collect();
-        let fnd_names: Vec<&str> = found_shards.iter().map(|s| s.file_name.as_str()).collect();
-        if exp_names != fnd_names {
+    if base_shards != expected.base.shards {
+        if base_shards.len() != expected.base.shards.len()
+            || base_shards
+                .iter()
+                .zip(&expected.base.shards)
+                .any(|(a, b)| a.file_name != b.file_name)
+        {
             return Err(AdapterError::BaseFileMismatch {
-                expected: exp_names.join(", "),
-                found: fnd_names.join(", "),
+                expected: expected
+                    .base
+                    .shards
+                    .iter()
+                    .map(|s| s.file_name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(","),
+                found: base_shards
+                    .iter()
+                    .map(|s| s.file_name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(","),
             });
         }
-        let (exp_sha, fnd_sha) = expected
-            .base
-            .shards
-            .iter()
-            .zip(&found_shards)
-            .find(|(e, f)| e.sha256 != f.sha256)
-            .map(|(e, f)| (e.sha256.clone(), f.sha256.clone()))
-            .unwrap_or_default();
-        return Err(AdapterError::BaseMismatch {
-            expected: exp_sha,
-            found: fnd_sha,
-        });
+        for (found_s, exp_s) in base_shards.iter().zip(&expected.base.shards) {
+            if found_s.sha256 != exp_s.sha256 {
+                return Err(AdapterError::BaseMismatch {
+                    expected: exp_s.sha256.clone(),
+                    found: found_s.sha256.clone(),
+                });
+            }
+        }
     }
     if quantizer != expected.base.quantizer {
         return Err(AdapterError::QuantizerMismatch {
@@ -1661,5 +1752,141 @@ mod tests {
             "model.layers.0.self_attn.q_proj.lora_A.weight"
         );
         assert_eq!(lora_b_name("m"), "m.lora_B.weight");
+    }
+
+    #[test]
+    fn sharded_base_identity_round_trips_and_refuses_tampered_shard() {
+        use ojas_io::{encode_f32_as, write_safetensors, StDtype, TensorOut, TensorSource};
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "ojas-adapter-sharded-test-{}-{id}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let shard1 = "model-00001-of-00002.safetensors";
+        let shard2 = "model-00002-of-00002.safetensors";
+        let d1 = encode_f32_as(StDtype::F32, &[1.0, 2.0, 3.0, 4.0]).unwrap();
+        let d2 = encode_f32_as(StDtype::F32, &[5.0, 6.0, 7.0, 8.0]).unwrap();
+        write_safetensors(
+            &dir.join(shard1),
+            &[TensorOut {
+                name: "w1",
+                dtype: StDtype::F32,
+                shape: &[2, 2],
+                data: &d1,
+            }],
+            &[],
+        )
+        .unwrap();
+        write_safetensors(
+            &dir.join(shard2),
+            &[TensorOut {
+                name: "w2",
+                dtype: StDtype::F32,
+                shape: &[2, 2],
+                data: &d2,
+            }],
+            &[],
+        )
+        .unwrap();
+        let index_path = dir.join("model.safetensors.index.json");
+        std::fs::write(
+            &index_path,
+            format!(
+                "{{\"metadata\":{{}},\"weight_map\":{{\"w1\":\"{shard1}\",\"w2\":\"{shard2}\"}}}}"
+            ),
+        )
+        .unwrap();
+
+        let base_id = BaseIdentity::from_path(&index_path, None).unwrap();
+        assert_eq!(base_id.file_name, "model.safetensors.index.json");
+        assert_eq!(base_id.shards.len(), 2);
+        assert_eq!(base_id.shards[0].file_name, shard1);
+        assert_eq!(base_id.shards[1].file_name, shard2);
+
+        // verify_base_checkpoint opens all shards cleanly.
+        let view = verify_base_checkpoint(&index_path, &base_id).unwrap();
+        assert_eq!(view.shard_count(), 2);
+        assert_eq!(view.read_f32("w1").unwrap().1, vec![1.0, 2.0, 3.0, 4.0]);
+        assert_eq!(view.read_f32("w2").unwrap().1, vec![5.0, 6.0, 7.0, 8.0]);
+
+        // Adapter checkpoint round-trips with sharded BaseIdentity.
+        let ckpt_dir = dir.join("ckpt");
+        let ckpt = AdapterCheckpoint {
+            lora: LoraConfig::new(2, 4.0, 0.0).unwrap(),
+            step: 3,
+            data: DataState {
+                rng_state: vec![1, 2, 3, 4],
+                consumed_digest: "aa".repeat(16),
+            },
+            base: base_id.clone(),
+            entries: vec![
+                AdapterEntry {
+                    name: lora_a_name("m"),
+                    shape: vec![2, 2],
+                    values: vec![0.1, 0.2, 0.3, 0.4],
+                    moment1: vec![0.0; 4],
+                    moment2: vec![0.0; 4],
+                },
+                AdapterEntry {
+                    name: lora_b_name("m"),
+                    shape: vec![2, 2],
+                    values: vec![0.0; 4],
+                    moment1: vec![0.0; 4],
+                    moment2: vec![0.0; 4],
+                },
+            ],
+        };
+        write_adapter_checkpoint(&ckpt_dir, &ckpt).unwrap();
+
+        let expected = Expected {
+            base: base_id.clone(),
+            lora: ckpt.lora,
+            entries: ckpt
+                .entries
+                .iter()
+                .map(|e| ExpectedEntry {
+                    name: e.name.clone(),
+                    shape: e.shape.clone(),
+                })
+                .collect(),
+        };
+        let back = read_adapter_checkpoint(&ckpt_dir, &expected).unwrap();
+        assert_eq!(back.base, base_id);
+
+        // Index without shard manifest is still refused as ShardedBase.
+        let no_manifest = BaseIdentity {
+            shards: Vec::new(),
+            ..base_id.clone()
+        };
+        assert!(matches!(
+            verify_base_checkpoint(&index_path, &no_manifest),
+            Err(AdapterError::ShardedBase { .. })
+        ));
+
+        // Tampering with shard 2 causes BaseMismatch.
+        let d2_bad = encode_f32_as(StDtype::F32, &[9.0, 6.0, 7.0, 8.0]).unwrap();
+        write_safetensors(
+            &dir.join(shard2),
+            &[TensorOut {
+                name: "w2",
+                dtype: StDtype::F32,
+                shape: &[2, 2],
+                data: &d2_bad,
+            }],
+            &[],
+        )
+        .unwrap();
+        assert!(matches!(
+            verify_base_checkpoint(&index_path, &base_id),
+            Err(AdapterError::BaseMismatch { .. })
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

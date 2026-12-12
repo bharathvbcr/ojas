@@ -46,7 +46,9 @@ fn ignored(tgt: u32) -> bool { return pw(2u) == 1u && tgt == pw(3u); }
 fn row_peak(lane: u32, base: u32, vocab: u32) -> f32 {
     var peak = -3.40282347e+38;
     for (var c = lane; c < vocab; c = c + 256u) {
-        peak = max(peak, x0[base + c]);
+        let v = x0[base + c];
+        report(v);
+        peak = max(peak, v);
     }
     return tree_max(lane, peak);
 }

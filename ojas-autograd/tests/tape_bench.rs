@@ -18,7 +18,7 @@ mod common;
 
 use std::time::Instant;
 
-use common::data;
+use common::{data, fill_like};
 use ojas_autograd::Tape;
 use ojas_core::{Budget, CeChunk, Tensor};
 use ojas_cpu::CpuBackend;
@@ -79,10 +79,13 @@ fn tape_bench() {
             let m = tape.mul(h, wv).unwrap();
             h = tape.add(h, m).unwrap();
         }
+        let seed_grad = fill_like(&tape, h, 0.25);
         let start = Instant::now();
-        fanin_peak = walk_peak(&budget, || tape.backward_seeded(h, 0.25).unwrap());
+        fanin_peak = walk_peak(&budget, || tape.backward_with_grad(h, seed_grad).unwrap());
         let dt = start.elapsed().as_secs_f64() * 1e3;
-        assert!(tape.grad(x).is_some() && tape.grad(wv).is_some());
+        assert!(
+            tape.grad(x).unwrap().present().is_some() && tape.grad(wv).unwrap().present().is_some()
+        );
         if i >= 2 {
             fanin.push(dt);
         }
@@ -115,7 +118,7 @@ fn tape_bench() {
             let start = Instant::now();
             peak = walk_peak(&budget, || tape.backward_seeded(loss, seed).unwrap());
             let dt = start.elapsed().as_secs_f64() * 1e3;
-            assert!(tape.grad(wv).is_some());
+            assert!(tape.grad(wv).unwrap().present().is_some());
             if i >= 2 {
                 ms.push(dt);
             }

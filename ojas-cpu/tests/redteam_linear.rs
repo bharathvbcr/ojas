@@ -617,7 +617,7 @@ fn fast_whole_call(threads: &[usize]) {
         let case = Case::new(rows, kin, nout, &mut rng, Gen::Uniform);
         assert!(case.macs() >= WHOLE_CALL_MACS);
         let [ry, rgx, rgw] = case.reference_f64();
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", feature = "cblas")))]
         let fma = case.reference(Chain::Fma);
         for &n in threads {
             let be = cpu(n, Numerics::Fast);
@@ -629,8 +629,8 @@ fn fast_whole_call(threads: &[usize]) {
             for _ in 0..2 {
                 assert_products(&case.run2d(&be), &first, &format!("{what} repeat"));
             }
-            // Off macOS a whole call is sgemm_tile: the FMA chain exactly.
-            #[cfg(not(target_os = "macos"))]
+            // Without vendor BLAS a whole call is sgemm_tile: the FMA chain exactly.
+            #[cfg(not(any(target_os = "macos", feature = "cblas")))]
             assert_products(&first, &fma, &format!("{what} fma chain"));
         }
     }

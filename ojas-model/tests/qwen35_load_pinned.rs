@@ -446,3 +446,21 @@ fn sharded_pin_refuses_tampered_shard_or_index_with_nothing_charged() {
     assert!(matches!(err, AdapterError::BaseMismatch { .. }), "{err:?}");
     nothing_was_charged(&b);
 }
+
+/// The single-file readers (`verify_base_file`, and the hashed and resident loads over it) refuse
+/// a sharded identity before any byte is read, rather than hashing the file they are given as if
+/// it were the identity's index.
+#[test]
+fn a_single_file_read_of_a_sharded_identity_is_refused() {
+    use ojas_model::qwen35::adapters::{verify_base_file, ShardDigest};
+    let mut id = identity(
+        "model.safetensors.index.json",
+        file_sha256_hex(&model_path()).unwrap(),
+    );
+    id.shards = vec![ShardDigest {
+        file_name: "model-00001-of-00001.safetensors".to_string(),
+        sha256: "0".repeat(64),
+    }];
+    let err = verify_base_file(&model_path(), &id).unwrap_err();
+    assert!(matches!(err, AdapterError::ShardedBase { .. }), "{err:?}");
+}

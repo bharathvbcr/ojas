@@ -192,6 +192,8 @@ On 2026-10-01, `cargo test --workspace --release -- --test-threads=1` finished i
 
 ```mermaid
 flowchart TD
+    accTitle: Archived workspace test suite results by subsystem
+    accDescr: Groups the October 2026 workspace test results into hardware compute backends, core and data subsystems, and FFI and probe crates.
     subgraph SuiteSummary["Workspace Test Execution (2026-10-01)"]
         Total["449 Passed | 0 Failed | 4 Ignored"]
     end

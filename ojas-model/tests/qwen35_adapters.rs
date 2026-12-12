@@ -971,7 +971,12 @@ fn sharded_base_identity_round_trips_and_refuses_tampering() {
         sha256: "22".repeat(32),
     };
     let mut c = checkpoint(42);
-    c.base = BaseIdentity::sharded(BASE, vec![shard1.clone(), shard2.clone()], Some(quant()));
+    c.base = BaseIdentity {
+        file_name: ojas_io::INDEX_FILE_NAME.to_string(),
+        sha256: BASE.to_string(),
+        shards: vec![shard1.clone(), shard2.clone()],
+        quantizer: Some(quant()),
+    };
 
     let dir = t.ckpt();
     write_adapter_checkpoint(&dir, &c).unwrap();
@@ -1063,5 +1068,33 @@ mod metal {
         let dir = t.ckpt();
         write_adapter_checkpoint(&dir, &c).unwrap();
         assert_same_bits(&c, &read_adapter_checkpoint(&dir, &expected(&c)).unwrap());
+    }
+}
+
+#[test]
+fn write_adapter_checkpoint_with_digests_matches_file_sha256_and_bytes() {
+    use ojas_io::sha256::file_sha256_hex;
+    use ojas_model::qwen35::adapters::write_adapter_checkpoint_with_digests;
+
+    let t = Tmp::new();
+    let c = checkpoint(5);
+    let dir_a = t.0.join("with_digests");
+    let dir_b = t.0.join("plain");
+
+    let written = write_adapter_checkpoint_with_digests(&dir_a, &c).unwrap();
+    write_adapter_checkpoint(&dir_b, &c).unwrap();
+
+    assert_eq!(written.len(), 2);
+    assert_eq!(written[0].0, dir_a.join(ADAPTERS_FILE));
+    assert_eq!(written[1].0, dir_a.join(MOMENTS_FILE));
+    for (path, digest) in &written {
+        assert_eq!(digest, &file_sha256_hex(path).unwrap());
+    }
+    for name in [ADAPTERS_FILE, MOMENTS_FILE] {
+        assert_eq!(
+            std::fs::read(dir_a.join(name)).unwrap(),
+            std::fs::read(dir_b.join(name)).unwrap(),
+            "{name} bytes must match",
+        );
     }
 }

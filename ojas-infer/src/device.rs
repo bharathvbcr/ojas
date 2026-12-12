@@ -22,8 +22,7 @@
 use std::path::Path;
 
 use ojas_core::{Backend, DType, OjasError, Tensor};
-use ojas_io::SafeTensors;
-use ojas_model::{bind, load_params, Eval, ModelParams, ModelSpec, Rope};
+use ojas_model::{bind, load_model_from_path, Eval, ModelParams, ModelSpec, Rope};
 
 use crate::cache::{append, run_pieces, Kv, Ring};
 use crate::decode::{self, check_token, Forward};
@@ -186,33 +185,19 @@ impl<B: Backend> DeviceDecoder<B> {
         })
     }
 
-    /// Load a nanolab GPT safetensors checkpoint at `path` under `spec`,
-    /// upload every parameter to `backend`, and allocate a KV cache of
-    /// `capacity` positions (`1..=spec.max_seq`). `BF16` and `F16` weights
-    /// are widened to `F32` as needed. Every temporary host tensor and
-    /// device-resident allocation is charged to `backend`'s budget.
+    /// Load a single-file or sharded safetensors checkpoint at `path` via
+    /// [`load_model_from_path`], upload its weights to `backend`, and allocate
+    /// a device-resident KV cache of `capacity` positions.
     pub fn from_checkpoint(
         backend: B,
-        path: impl AsRef<Path>,
-        spec: &ModelSpec,
+        path: &Path,
+        spec: Option<&ModelSpec>,
         capacity: usize,
     ) -> Result<Self, OjasError> {
-        const OP: &str = "DeviceDecoder::from_checkpoint";
-        spec.validate()?;
-        if capacity == 0 || capacity > spec.max_seq {
-            return Err(OjasError::Shape {
-                op: OP,
-                detail: format!("capacity {capacity} outside 1..={}", spec.max_seq),
-            });
-        }
-        let path = path.as_ref();
-        let file = SafeTensors::open(path).map_err(|e| OjasError::Shape {
-            op: OP,
-            detail: format!("{}: {}", path.display(), e.detail()),
-        })?;
-        let flat = load_params(spec, &file, backend.budget())?;
-        let params = ModelParams::from_flat(spec, flat)?;
-        Self::new(backend, spec, &params, capacity)
+        let (spec, weights) = load_model_from_path(path, spec, backend.budget())?;
+        let decoder = Self::new(backend, &spec, &weights, capacity)?;
+        drop(weights);
+        Ok(decoder)
     }
 
     /// Transfers made by forwards so far, failed calls included.

@@ -60,6 +60,7 @@ fn bench_one_step() {
         spec: spec(),
         prefix: PREFIX.to_string(),
         base_path: base.clone(),
+        base_file: None,
         base_id: identity(&base),
         linears: DType::F32,
         table: DType::F32,

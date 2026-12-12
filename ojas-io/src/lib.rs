@@ -26,6 +26,26 @@
 //!
 //! [`sha256`] is the workspace's one SHA-256 (streaming, one-shot, and
 //! [`sha256::file_sha256_hex`], a digest of a file read in bounded chunks).
+//!
+//! # Example
+//!
+//! ```
+//! use ojas_io::{encode_safetensors, SafeTensors, StDtype, TensorOut};
+//!
+//! let mut raw = Vec::with_capacity(8);
+//! for v in [1.5f32, -2.25] {
+//!     raw.extend_from_slice(&v.to_le_bytes());
+//! }
+//! let encoded = encode_safetensors(
+//!     &[TensorOut { name: "w", dtype: StDtype::F32, shape: &[2], data: &raw }],
+//!     &[],
+//! )?;
+//! let st = SafeTensors::parse(&encoded)?;
+//! let (shape, values) = st.read_f32("w")?;
+//! assert_eq!(shape, vec![2]);
+//! assert_eq!(values, vec![1.5, -2.25]);
+//! # Ok::<(), ojas_io::IoError>(())
+//! ```
 
 #![forbid(unsafe_code)]
 
@@ -57,12 +77,21 @@ pub use json_write::{quote, JsonObj};
 pub use open::{open_nofollow, open_regular_file, read_regular_text};
 pub use replace::{recover_replaced_dir, replace_dir_with, replace_dir_with_if};
 pub use safetensors::{
-    encode_f32_as, encode_safetensors, parse_index_shards, safetensors_file_len, write_safetensors,
-    CheckpointView, Dtype, SafeTensors, SafeTensorsWriter, StDtype, TensorInfo, TensorOut,
-    TensorSource, TensorSpec, INDEX_FILE_NAME, MAX_HEADER_BYTES,
+    encode_f32_as, encode_safetensors, safetensors_file_len, write_safetensors, CheckpointView,
+    Dtype, SafeTensors, SafeTensorsWriter, StDtype, TensorInfo, TensorOut, TensorSource,
+    TensorSpec, INDEX_FILE_NAME, MAX_HEADER_BYTES,
 };
 
 pub use slab::{OwnedSlab, SlabEntry, SlabSink, TensorSink, MAX_SLAB_ALIGN};
 
 #[doc(hidden)]
 pub use ojas_core::CheckpointV1;
+
+/// Curated user-facing checkpoint, safetensors, and JSON IO types for `ojas-io`.
+pub mod prelude {
+    pub use crate::{
+        encode_safetensors, parse_json, read_checkpoint, write_checkpoint, write_safetensors,
+        CheckpointView, Dtype, IoError, JsonLimits, JsonObj, JsonValue, OwnedSlab, SafeTensors,
+        SafeTensorsWriter, StDtype, TensorInfo, TensorOut, TensorSource, TensorSpec,
+    };
+}

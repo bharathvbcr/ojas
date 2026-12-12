@@ -98,6 +98,11 @@ impl StDtype {
         }
     }
 
+    /// The dtype as a safetensors header spells it (`F32`, `BF16`, `F6_E2M3`).
+    pub fn as_str(self) -> &'static str {
+        self.tag()
+    }
+
     fn tag(self) -> &'static str {
         match self {
             StDtype::F32 => "F32",
@@ -329,7 +334,10 @@ enum Source<'a> {
     /// The whole serialization, header included, owned by the reader. Used by
     /// [`SafeTensors::from_bytes`] for a checkpoint built on the host, which
     /// has no file to borrow from and no caller buffer to outlive.
-    Owned { data: Vec<u8>, data_start: u64 },
+    Owned {
+        data: std::sync::Arc<Vec<u8>>,
+        data_start: u64,
+    },
 }
 
 /// A validated safetensors header, plus a handle for positioned data reads.
@@ -390,10 +398,30 @@ impl<'a> SafeTensors<'a> {
         check_payload_budget("declared tensor bytes", data_len, limit)?;
         Ok(SafeTensors {
             source: Source::Owned {
-                data: bytes,
+                data: std::sync::Arc::new(bytes),
                 data_start,
             },
             limit,
+            tensors,
+            metadata,
+        })
+    }
+
+    /// [`Self::from_bytes`] over a buffer several readers share
+    /// ([`crate::sha256::HashedFile::safetensors`]): the same validation, and
+    /// no copy of the bytes.
+    pub(crate) fn from_shared(
+        bytes: std::sync::Arc<Vec<u8>>,
+    ) -> Result<SafeTensors<'static>, IoError> {
+        let total = bytes.len() as u64;
+        let (header, data_start, data_len) = split_header(&bytes, total)?;
+        let (tensors, metadata) = parse_header(&header, data_len)?;
+        Ok(SafeTensors {
+            source: Source::Owned {
+                data: bytes,
+                data_start,
+            },
+            limit: None,
             tensors,
             metadata,
         })
@@ -910,6 +938,8 @@ pub trait TensorSource {
     ) -> Result<(), IoError>;
     fn tensor_info(&self, name: &str) -> Result<TensorInfo, IoError>;
     fn read_u32_into(&self, name: &str, shape: &[usize], dst: &mut [u32]) -> Result<(), IoError>;
+    /// Read raw tensor bytes starting at `offset` into `dst`.
+    fn read_into(&self, name: &str, offset: u64, dst: &mut [u8]) -> Result<(), IoError>;
 }
 
 impl<'a> TensorSource for SafeTensors<'a> {
@@ -948,6 +978,9 @@ impl<'a> TensorSource for SafeTensors<'a> {
     }
     fn read_u32_into(&self, name: &str, shape: &[usize], dst: &mut [u32]) -> Result<(), IoError> {
         SafeTensors::read_u32_into(self, name, shape, dst)
+    }
+    fn read_into(&self, name: &str, offset: u64, dst: &mut [u8]) -> Result<(), IoError> {
+        SafeTensors::read_into(self, name, offset, dst)
     }
 }
 
@@ -1070,8 +1103,32 @@ impl CheckpointView {
         })
     }
 
-    /// Wrap an already-opened single-file [`SafeTensors`] reader as a one-shard
-    /// [`CheckpointView`] without re-opening the file on disk.
+    pub fn tensor_info(&self, name: &str) -> Option<&TensorInfo> {
+        self.shard(name).ok()?.info(name).ok()
+    }
+
+    pub fn shard(&self, name: &str) -> Result<&SafeTensors<'static>, IoError> {
+        match self.owner.get(name) {
+            Some(&i) => Ok(&self.shards[i]),
+            None => Err(IoError::new(format!("{}: no tensor {name:?}", self.what))),
+        }
+    }
+
+    /// Read raw bytes of tensor `name` starting at `offset` into `dst`.
+    pub fn read_into(&self, name: &str, offset: u64, dst: &mut [u8]) -> Result<(), IoError> {
+        self.shard(name)?.read_into(name, offset, dst)
+    }
+
+    /// File-level `__metadata__` when this view wraps a single `.safetensors` shard.
+    pub fn metadata(&self) -> Option<&BTreeMap<String, String>> {
+        if self.shards.len() == 1 {
+            Some(self.shards[0].metadata())
+        } else {
+            None
+        }
+    }
+
+    /// Wrap an already-opened single `.safetensors` file (e.g., after SHA-256 verification).
     pub fn from_single(what: impl Into<String>, st: SafeTensors<'static>) -> Self {
         let owner = st.names().map(|n| (n.to_string(), 0)).collect();
         Self {
@@ -1081,43 +1138,47 @@ impl CheckpointView {
         }
     }
 
-    /// Build a [`CheckpointView`] from an already-read `model.safetensors.index.json`
-    /// text and pre-opened shard readers (`(file_name, SafeTensors)` in sorted
-    /// filename order), enforcing the same `weight_map` coverage, duplicate, and
-    /// budget checks as [`Self::open_with_limit`].
+    /// Sorted unique shard file names referenced by a `model.safetensors.index.json` document.
+    pub fn index_shard_names(index_text: &str) -> Result<Vec<String>, IoError> {
+        let by_file = parse_index(index_text)?;
+        Ok(by_file.into_keys().collect())
+    }
+
+    /// Build a `CheckpointView` from an already-read index JSON and already-opened, verified
+    /// `(file_name, SafeTensors)` shards without re-opening files from disk.
     pub fn from_verified_index(
         what: impl Into<String>,
         index_text: &str,
-        opened_shards: Vec<(String, SafeTensors<'static>)>,
-        limit: Option<u64>,
+        verified_shards: Vec<(String, SafeTensors<'static>)>,
     ) -> Result<Self, IoError> {
         let what = what.into();
         let by_file = parse_index(index_text)
             .map_err(|e| IoError::wrap(format!("{what}: {}", e.detail()), e))?;
-        if opened_shards.len() != by_file.len() {
+        let mut by_name: BTreeMap<String, SafeTensors<'static>> = BTreeMap::new();
+        for (name, st) in verified_shards {
+            if by_name.insert(name.clone(), st).is_some() {
+                return Err(IoError::new(format!(
+                    "{what}: duplicate verified shard {name:?}"
+                )));
+            }
+        }
+        if by_name.len() != by_file.len() {
             return Err(IoError::new(format!(
-                "{what}: opened {} shards, index lists {}",
-                opened_shards.len(),
+                "{what}: {} verified shards for {} shards in weight_map",
+                by_name.len(),
                 by_file.len()
             )));
         }
-        let mut shards = Vec::with_capacity(opened_shards.len());
+        let mut shards = Vec::with_capacity(by_file.len());
         let mut owner = BTreeMap::new();
-        let mut declared = 0u64;
-        for (i, ((got_file, st), (want_file, names))) in
-            opened_shards.into_iter().zip(by_file.iter()).enumerate()
-        {
-            if got_file != *want_file {
-                return Err(IoError::new(format!(
-                    "{what}: shard {i} is {got_file:?}, index lists {want_file:?}"
-                )));
-            }
-            declared = declared.saturating_add(declared_bytes(&st));
-            check_payload_budget(&what, declared, limit)?;
+        for (i, (file, names)) in by_file.iter().enumerate() {
+            let st = by_name
+                .remove(file)
+                .ok_or_else(|| IoError::new(format!("{what}: missing verified shard {file:?}")))?;
             for n in names {
                 if st.info(n).is_err() {
                     return Err(IoError::new(format!(
-                        "{what}: weight_map puts {n:?} in {want_file:?}, which has no such tensor"
+                        "{what}: weight_map puts {n:?} in {file:?}, which has no such tensor"
                     )));
                 }
             }
@@ -1125,11 +1186,11 @@ impl CheckpointView {
                 if names.binary_search_by(|m| m.as_str().cmp(n)).is_err() {
                     let elsewhere = by_file.iter().find(|(_, ns)| ns.iter().any(|m| m == n));
                     return Err(IoError::new(match elsewhere {
-                        Some((other, _)) => format!(
-                            "{what}: tensor {n:?} is in both {want_file:?} and {other:?}"
-                        ),
+                        Some((other, _)) => {
+                            format!("{what}: tensor {n:?} is in both {file:?} and {other:?}")
+                        }
                         None => format!(
-                            "{what}: {want_file:?} holds tensor {n:?}, which the weight_map does not list"
+                            "{what}: {file:?} holds tensor {n:?}, which the weight_map does not list"
                         ),
                     }));
                 }
@@ -1143,24 +1204,6 @@ impl CheckpointView {
             owner,
         })
     }
-
-    pub fn tensor_info(&self, name: &str) -> Option<&TensorInfo> {
-        self.shard(name).ok()?.info(name).ok()
-    }
-
-    pub fn shard(&self, name: &str) -> Result<&SafeTensors<'static>, IoError> {
-        match self.owner.get(name) {
-            Some(&i) => Ok(&self.shards[i]),
-            None => Err(IoError::new(format!("{}: no tensor {name:?}", self.what))),
-        }
-    }
-}
-
-/// Parse a `model.safetensors.index.json` body and return the unique shard
-/// file names referenced by its `weight_map`, sorted in ascending order.
-pub fn parse_index_shards(text: &str) -> Result<Vec<String>, IoError> {
-    let by_file = parse_index(text)?;
-    Ok(by_file.into_keys().collect())
 }
 
 impl TensorSource for CheckpointView {
@@ -1191,6 +1234,9 @@ impl TensorSource for CheckpointView {
     }
     fn read_u32_into(&self, name: &str, shape: &[usize], dst: &mut [u32]) -> Result<(), IoError> {
         self.shard(name)?.read_u32_into(name, shape, dst)
+    }
+    fn read_into(&self, name: &str, offset: u64, dst: &mut [u8]) -> Result<(), IoError> {
+        self.shard(name)?.read_into(name, offset, dst)
     }
 }
 

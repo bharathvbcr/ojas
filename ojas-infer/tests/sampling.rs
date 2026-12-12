@@ -272,6 +272,7 @@ fn weights(budget: &Budget) -> (GptConfig, GptWeights) {
     let w = GptWeights {
         tok_emb: t(fill(cfg.vocab * d, 1.0), &[cfg.vocab, d]),
         norm_f: t(vec![1.0; d], &[d]),
+        lm_head: None,
         blocks: (0..cfg.n_layer)
             .map(|_| BlockWeights {
                 norm1: t(vec![1.0; d], &[d]),

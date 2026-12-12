@@ -10,6 +10,8 @@ It depends on `ojas-core`, `ojas-cpu`, `ojas-autograd`, `ojas-io`, `ojas-data`, 
 
 ```mermaid
 flowchart TD
+    accTitle: ojas-model specification, Graph execution modes, and Trainer architecture
+    accDescr: Connects ModelSpec, parameter tables, and deterministic initialization into the shared Graph trait executed by either Tape for training or Eval for decoding, feeding Trainer dual optimizers and atomic checkpoint persistence.
     subgraph ModelDefinition["Model Specification & Names"]
         Spec["ModelSpec\n(nanolab_124m: 12 layers, d=768, 12x64 heads, V=50304)\n(tiny: 2 layers, d=64, 4x16 heads, V=256)"]
         Names["param_table / ModelParams\n(Nanolab state_dict keys, shapes, init rules, optim groups)"]
