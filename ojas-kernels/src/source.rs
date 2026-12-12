@@ -33,6 +33,7 @@ fn main(
 const COMMON: &str = include_str!("wgsl/common.wgsl");
 const TREE: &str = include_str!("wgsl/tree.wgsl");
 const GEMM: &str = include_str!("wgsl/gemm.wgsl");
+const GEMM_COOP: &str = include_str!("wgsl/gemm_coop.wgsl");
 const POINTWISE: &str = include_str!("wgsl/pointwise.wgsl");
 const REDUCE: &str = include_str!("wgsl/reduce.wgsl");
 const NORM: &str = include_str!("wgsl/norm.wgsl");
@@ -45,6 +46,8 @@ const FAULT: &str = include_str!("wgsl/fault.wgsl");
 const CLIP: &str = include_str!("wgsl/clip.wgsl");
 const HYBRID: &str = include_str!("wgsl/hybrid.wgsl");
 const GDN: &str = include_str!("wgsl/gdn.wgsl");
+const GENERAL_ATTENTION: &str = include_str!("wgsl/general_attention.wgsl");
+const SPATIAL: &str = include_str!("wgsl/spatial.wgsl");
 
 /// Most gradients one multi-tensor norm or scale dispatch binds.
 pub const CLIP_MAX_SLOTS: u32 = 16;
@@ -84,6 +87,8 @@ pub const CLIP_SCALE_BASE: u32 = CLIP_NORM_BASE + CLIP_MAX_SLOTS;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum WgslModule {
     Gemm,
+    /// Cooperative-matrix f32 GEMM (`wgpu_cooperative_matrix`, 8x8x8 f32).
+    GemmCoop,
     /// Tiled GEMM reading packed `u32` storage buffers with per-operand BF16
     /// inline unpacking (`pw(11u)` bits 0..1) and non-finite fault raising.
     GemmBf16,
@@ -114,6 +119,11 @@ pub enum WgslModule {
     /// The gated delta rule's forward and backward stages, each entry within
     /// seven data bindings.
     Gdn,
+    /// General scaled dot-product attention (bidirectional/causal, Tq != Tk,
+    /// window/radius, broadcast bias, per-batch key_lens, GQA, D <= 256).
+    GeneralAttention,
+    /// Spatial (2D vision + interleaved RoPE) kernels, gather-only backwards.
+    Spatial,
 }
 
 /// The multi-tensor clip template with `k` gradient bindings of each kind.
@@ -284,7 +294,7 @@ fn attention_source(tiles: AttentionTiles, bf16: bool) -> Result<String, OjasErr
     fwd_dots.push_str("            }\n        }\n");
     for c in 0..fkpt {
         fwd_dots.push_str(&format!(
-            "        {{\n            let jj = part * FKPT + {c}u;\n            var sv = NEG;\n            if (live_row && live_key(qi, kb + jj)) {{\n                sv = hsum(fdot{c}) * scale;\n                if (nonfinite(sv)) {{\n                    raise();\n                    sv = NEG;\n                }}\n            }}\n            f_p[r * FKP + jj] = sv;\n            bmax = max(bmax, sv);\n        }}\n"
+            "        {{\n            let jj = part * FKPT + {c}u;\n            var sv = 0.0;\n            if (live_row && live_key(qi, kb + jj)) {{\n                let sc = hsum(fdot{c}) * scale;\n                if (nonfinite(sc)) {{\n                    raise();\n                }} else {{\n                    sv = sc;\n                    live_mask = live_mask | (1u << {c}u);\n                    if (has_bmax) {{\n                        bmax = max(bmax, sc);\n                    }} else {{\n                        bmax = sc;\n                        has_bmax = true;\n                    }}\n                }}\n            }}\n            f_p[r * FKP + jj] = sv;\n        }}\n"
         ));
     }
 
@@ -437,9 +447,14 @@ fn attention_source(tiles: AttentionTiles, bf16: bool) -> Result<String, OjasErr
 /// Full source for `module`. The attention template is checked against the
 /// head-dimension cap and its own tile rule; it is never truncated to fit.
 pub fn wgsl_module(module: WgslModule) -> Result<String, OjasError> {
-    let mut src = String::from(COMMON);
+    let mut src = String::new();
+    if matches!(module, WgslModule::GemmCoop) {
+        src.push_str("enable wgpu_cooperative_matrix;\n\n");
+    }
+    src.push_str(COMMON);
     match module {
         WgslModule::Gemm => src.push_str(&gemm_source(false)),
+        WgslModule::GemmCoop => src.push_str(GEMM_COOP),
         WgslModule::GemmBf16 => src.push_str(&gemm_source(true)),
         WgslModule::Pointwise => src.push_str(POINTWISE),
         WgslModule::Reduce => {
@@ -475,6 +490,14 @@ pub fn wgsl_module(module: WgslModule) -> Result<String, OjasError> {
             src.push_str(TREE);
             src.push_str(GDN);
         }
+        WgslModule::GeneralAttention => {
+            src.push_str(TREE);
+            src.push_str(GENERAL_ATTENTION);
+        }
+        WgslModule::Spatial => {
+            src.push_str(TREE);
+            src.push_str(SPATIAL);
+        }
     }
     Ok(src)
 }
@@ -489,6 +512,7 @@ mod tests {
         let tiles = attention_tiles(64, 32 * 1024).unwrap();
         for module in [
             WgslModule::Gemm,
+            WgslModule::GemmCoop,
             WgslModule::GemmBf16,
             WgslModule::Pointwise,
             WgslModule::Reduce,
@@ -504,6 +528,8 @@ mod tests {
             WgslModule::Clip(CLIP_MAX_SLOTS),
             WgslModule::Hybrid,
             WgslModule::Gdn,
+            WgslModule::GeneralAttention,
+            WgslModule::Spatial,
         ] {
             let src = wgsl_module(module).unwrap();
             assert!(

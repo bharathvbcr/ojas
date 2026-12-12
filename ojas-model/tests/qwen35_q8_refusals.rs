@@ -393,12 +393,15 @@ fn a_wrong_width_input_is_refused_before_any_dequantisation() {
         }
         other => panic!("{other:?}"),
     }
-    assert_eq!(probe.count(DEQUANT), 0);
+    // The tape's forward is the fused `linear_q_forward` (whose default dequantises inside the
+    // inner backend), so a dequantisation is any of the calls `dequant_dispatches` counts.
+    let dequants = || dequant_dispatches(&probe);
+    assert_eq!(dequants(), 0);
     let right = tape
         .leaf(Tensor::from_f32(&[0.5f32; 64], &[1, 64], &budget()).unwrap())
         .unwrap();
     tape.linear_q(right, q).unwrap();
-    assert_eq!(probe.count(DEQUANT), 1);
+    assert_eq!(dequants(), 1);
 }
 
 /// W3-D9 both ways, on the double that reports another backend id: host parts on that tape and

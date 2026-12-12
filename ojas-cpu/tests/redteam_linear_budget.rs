@@ -124,11 +124,12 @@ fn scratch(threads: usize, fast: bool, m: usize, k: usize, n: usize) -> usize {
     let b = n.div_ceil(NR) * NR * k;
     let (count, tm, tn) = plan(threads, fast, m, n, k);
     let mut packing = a + b;
-    if whole_call(fast, m, k, n) {
+    let is_whole = whole_call(fast, m, k, n);
+    if is_whole {
         let per_thread = ojas_simd::sgemm_tile_scratch(tm, tn, k);
         packing = packing.max(threads.clamp(1, count) * per_thread);
     }
-    let tiles = if count > 1 { m * n } else { 0 };
+    let tiles = if count > 1 && !is_whole { m * n } else { 0 };
     packing + tiles
 }
 

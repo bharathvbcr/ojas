@@ -97,14 +97,20 @@ fn run(gpu: WgpuBackend, doubled: bool) {
     assert!(rel <= TOL, "loss: wgpu {got} cpu {want} rel {rel:.3e}");
 
     for (i, (var, cvar)) in g.params.iter().zip(&cg.params).enumerate() {
-        let grad = tape.grad(*var).expect("leaf gradient");
+        let grad = tape.grad(*var).unwrap().present().expect("leaf gradient");
         assert_eq!(
             grad.device(),
             Some(BackendId::Wgpu),
             "param {i} grad left the device"
         );
         let got = tape.backend().download(grad).unwrap().to_f32_vec().unwrap();
-        let want = cpu_tape.grad(*cvar).unwrap().to_f32_vec().unwrap();
+        let want = cpu_tape
+            .grad(*cvar)
+            .unwrap()
+            .present()
+            .unwrap()
+            .to_f32_vec()
+            .unwrap();
         close(&format!("param {i} grad"), &got, &want);
     }
 }
@@ -170,7 +176,11 @@ fn seeded_grads(gpu: &WgpuBackend, doubled: bool, seed: f32) -> Vec<Vec<u32>> {
     g.params
         .iter()
         .map(|p| {
-            let mut grad = tape.take_grad(*p).expect("leaf gradient");
+            let mut grad = tape
+                .take_grad(*p)
+                .unwrap()
+                .present()
+                .expect("leaf gradient");
             assert_eq!(grad.device(), Some(BackendId::Wgpu));
             if let Err(e) = grad.device_buffer_mut() {
                 panic!("the taken wgpu gradient is not uniquely owned: {e}");

@@ -141,9 +141,17 @@ inline float ojas_bf16(float v)
     return as_type<float>(outb);
 }
 
+#define BF16_GEMM_TILE 16u
+
 /// Step-by-step bf16-accumulating GEMM: each operand element, product,
 /// running sum and optional bias addition is rounded to nearest-even bf16.
 /// `flags`: bit 0 trans_a, bit 1 trans_b, bit 2 has_bias.
+///
+/// 2D threadgroup-tiled (`BF16_GEMM_TILE x BF16_GEMM_TILE` output tile,
+/// `256` threads per threadgroup): stages rounded `A` and `B` slices into
+/// padded threadgroup memory with coalesced loads across NN, TN, and NT, and
+/// accumulates in strictly ascending `k` order (`0 .. min(tile, k - k0)`) so
+/// every output bit matches the scalar ascending-`k` reference.
 kernel void ojas_gemm_bf16_accum(
     device const float *a [[buffer(0)]],
     device const float *b [[buffer(1)]],
@@ -153,24 +161,69 @@ kernel void ojas_gemm_bf16_accum(
     constant uint &n [[buffer(5)]],
     constant uint &k [[buffer(6)]],
     constant uint &flags [[buffer(7)]],
-    uint2 gid [[thread_position_in_grid]])
+    uint2 tgpig [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
 {
-    const uint col = gid.x;
-    const uint row = gid.y;
-    if (col >= n || row >= m) return;
+    threadgroup float ta[BF16_GEMM_TILE][BF16_GEMM_TILE + 1u];
+    threadgroup float tb[BF16_GEMM_TILE][BF16_GEMM_TILE + 1u];
+
+    const uint local_col = tid % BF16_GEMM_TILE;
+    const uint local_row = tid / BF16_GEMM_TILE;
+    const uint tile_row0 = tgpig.y * BF16_GEMM_TILE;
+    const uint tile_col0 = tgpig.x * BF16_GEMM_TILE;
+    const uint row = tile_row0 + local_row;
+    const uint col = tile_col0 + local_col;
+
     const bool trans_a = (flags & 1u) != 0u;
     const bool trans_b = (flags & 2u) != 0u;
     const bool has_bias = (flags & 4u) != 0u;
+
     float acc = 0.0f;
-    for (uint p = 0u; p < k; ++p) {
-        const float av = ojas_bf16(trans_a ? a[(ulong)p * m + row] : a[(ulong)row * k + p]);
-        const float bv = ojas_bf16(trans_b ? b[(ulong)col * k + p] : b[(ulong)p * n + col]);
-        acc = ojas_bf16(acc + ojas_bf16(av * bv));
+    for (uint k0 = 0u; k0 < k; k0 += BF16_GEMM_TILE) {
+        if (trans_a) {
+            // A is [K, M] row-major: consecutive local_col reads consecutive rows.
+            const uint a_row = tile_row0 + local_col;
+            const uint a_k = k0 + local_row;
+            ta[local_col][local_row] =
+                (a_row < m && a_k < k) ? ojas_bf16(a[(ulong)a_k * m + a_row]) : 0.0f;
+        } else {
+            // A is [M, K] row-major: consecutive local_col reads consecutive k.
+            const uint a_k = k0 + local_col;
+            ta[local_row][local_col] =
+                (row < m && a_k < k) ? ojas_bf16(a[(ulong)row * k + a_k]) : 0.0f;
+        }
+
+        if (trans_b) {
+            // B is [N, K] row-major: consecutive local_col reads consecutive k.
+            const uint b_col = tile_col0 + local_row;
+            const uint b_k = k0 + local_col;
+            tb[local_col][local_row] =
+                (b_col < n && b_k < k) ? ojas_bf16(b[(ulong)b_col * k + b_k]) : 0.0f;
+        } else {
+            // B is [K, N] row-major: consecutive local_col reads consecutive cols.
+            const uint b_k = k0 + local_row;
+            tb[local_row][local_col] =
+                (b_k < k && col < n) ? ojas_bf16(b[(ulong)b_k * n + col]) : 0.0f;
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        const uint k_end = min(BF16_GEMM_TILE, k - k0);
+        if (row < m && col < n) {
+            for (uint s = 0u; s < k_end; ++s) {
+                acc = ojas_bf16(acc + ojas_bf16(ta[local_row][s] * tb[s][local_col]));
+            }
+        }
+
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    if (has_bias) {
-        acc = ojas_bf16(acc + ojas_bf16(bias[col]));
+
+    if (row < m && col < n) {
+        if (has_bias) {
+            acc = ojas_bf16(acc + ojas_bf16(bias[col]));
+        }
+        c[(ulong)row * n + col] = acc;
     }
-    c[(ulong)row * n + col] = acc;
 }
 
 // Round each f32 to bf16 and widen it back. This kernel takes no status word:
@@ -1350,11 +1403,14 @@ inline float3 ce_merge3(float3 a, float3 b)
         a.z * precise::exp(a.x - m) + b.z * precise::exp(b.x - m));
 }
 
-/// ln(1 + x) for the small x >= 0 of a collapsed row's target-excluded sum,
-/// as 2 atanh(x / (2 + x)): the odd series to z^15, exact to f32 rounding for
-/// z <= 1/3. Metal has no log1p, and log(1 + x) for x below 2^-23 is 0.
+/// ln(1 + x) for x >= 0 of a collapsed row's target-excluded sum. For x <= 1
+/// (z = x / (2 + x) <= 1/3), evaluates 2 atanh(z) via the odd series to z^15,
+/// exact to f32 rounding (Metal has no log1p, and log(1 + x) for x below 2^-23
+/// is 0). For x > 1 (possible under bf16 collapse on large vocabularies), falls
+/// back to precise::log(1.0f + x) where 1 + x has no cancellation.
 inline float ce_log1p(float x)
 {
+    if (x > 1.0f) return precise::log(1.0f + x);
     const float z = precise::divide(x, 2.0f + x);
     const float z2 = z * z;
     float p = 1.0f / 15.0f;
@@ -1469,7 +1525,7 @@ kernel void ojas_ce_fused(
     // row's one target, one address a row): only a row whose target is the
     // maximum with a sum of exactly 1.0 can collapse.
     float other = 0.0f;
-    if (bf16_acc == 0u && logits[base + t] == mx && sum == 1.0f) {
+    if (logits[base + t] == mx && sum == 1.0f) {
         // Every lane has read sh[0]; the second pass reuses sh[].y.
         threadgroup_barrier(mem_flags::mem_threadgroup);
         float acc = 0.0f;
@@ -1582,21 +1638,26 @@ kernel void ojas_lce_stats(
         if (lane != 0u) return;
         float m_run = (first != 0u) ? -INFINITY : stats[4u * r];
         float s_run = (first != 0u) ? 0.0f : stats[4u * r + 1u];
+        float so_run = (first != 0u) ? 0.0f : stats[4u * r + 3u];
         for (uint c = 0u; c < cc; ++c) {
             const float x = tile[base + c];
             if (!isfinite(x)) continue;
+            const bool is_target = col0 + c == t;
             if (x > m_run) {
-                const float k = (m_run == -INFINITY) ? 0.0f : ojas_bf16(precise::exp(m_run - x));
-                s_run = ojas_bf16(ojas_bf16(s_run * k) + 1.0f);
+                const float k_f32 = (m_run == -INFINITY) ? 0.0f : precise::exp(m_run - x);
+                const float k_bf16 = ojas_bf16(k_f32);
+                s_run = ojas_bf16(ojas_bf16(s_run * k_bf16) + 1.0f);
+                so_run = so_run * k_f32 + (is_target ? 0.0f : 1.0f);
                 m_run = x;
             } else {
-                const float e = ojas_bf16(precise::exp(x - m_run));
-                s_run = ojas_bf16(s_run + e);
+                const float e_f32 = precise::exp(x - m_run);
+                s_run = ojas_bf16(s_run + ojas_bf16(e_f32));
+                if (!is_target) so_run += e_f32;
             }
         }
         stats[4u * r] = m_run;
         stats[4u * r + 1u] = s_run;
-        stats[4u * r + 3u] = 0.0f;
+        stats[4u * r + 3u] = so_run;
         if (t >= col0 && t - col0 < cc) stats[4u * r + 2u] = tile[base + (t - col0)];
         return;
     }
@@ -3660,7 +3721,7 @@ kernel void ojas_attn_gen_fwd(
 #define XA_ROWS 128u
 #define XA_TILE 64u
 
-#define OJAS_XATTN(DD)                                                          \
+#define OJAS_XATTN_F32(DD)                                                      \
 kernel void ojas_xattn_part_d##DD(                                              \
     device const float *q [[buffer(0)]],                                        \
     device const float *k [[buffer(1)]],                                        \
@@ -3692,7 +3753,6 @@ kernel void ojas_xattn_part_d##DD(                                              
     const uint h = bh - b * H;                                                  \
     const uint row = tg.x * XA_ROWS + tid;                                      \
     const bool live = row < Tq;                                                 \
-    const bool bf16_acc = (flags & 32u) != 0u;                                  \
     const ulong kv_base = ((ulong)b * (H / rep) + h / rep) * Tk * DD;           \
     uint hi = Tk;                                                               \
     if ((flags & 4u) != 0u) hi = min(hi, lens[b]);                              \
@@ -3701,8 +3761,7 @@ kernel void ojas_xattn_part_d##DD(                                              
     float qv[DD];                                                               \
     float acc[DD];                                                              \
     for (uint c = 0u; c < DD; ++c) {                                            \
-        const float qx = live ? q[((ulong)bh * Tq + row) * DD + c] : 0.0f;      \
-        qv[c] = bf16_acc ? ojas_bf16(qx) : qx;                                  \
+        qv[c] = live ? q[((ulong)bh * Tq + row) * DD + c] : 0.0f;               \
         acc[c] = 0.0f;                                                          \
     }                                                                           \
     ulong bias_at = 0;                                                          \
@@ -3714,49 +3773,31 @@ kernel void ojas_xattn_part_d##DD(                                              
     float m = -INFINITY;                                                        \
     float l = 0.0f;                                                             \
     bool bad = false;                                                           \
-    const float scale_bf = ojas_bf16(scale);                                    \
     for (uint base = lo; base < end; base += XA_TILE) {                         \
         const uint n = min(XA_TILE, end - base);                                \
         threadgroup_barrier(mem_flags::mem_threadgroup);                        \
         for (uint e = tid; e < n * DD; e += XA_ROWS) {                          \
-            const float kx = k[kv_base + (ulong)base * DD + e];                 \
-            const float vx = v[kv_base + (ulong)base * DD + e];                 \
-            ks[e] = bf16_acc ? ojas_bf16(kx) : kx;                              \
-            vs[e] = bf16_acc ? ojas_bf16(vx) : vx;                              \
+            ks[e] = k[kv_base + (ulong)base * DD + e];                          \
+            vs[e] = v[kv_base + (ulong)base * DD + e];                          \
         }                                                                       \
         threadgroup_barrier(mem_flags::mem_threadgroup);                        \
         if (live) {                                                             \
             for (uint j = 0u; j < n; ++j) {                                     \
                 float dot = 0.0f;                                               \
-                float sc;                                                       \
-                if (bf16_acc) {                                                 \
-                    for (uint c = 0u; c < DD; ++c)                              \
-                        dot = ojas_bf16(dot + ojas_bf16(qv[c] * ks[j * DD + c])); \
-                    sc = ojas_bf16(dot * scale_bf);                             \
-                    if ((flags & 2u) != 0u)                                     \
-                        sc = ojas_bf16(sc + ojas_bf16(bias[bias_at + base + j])); \
-                } else {                                                        \
-                    for (uint c = 0u; c < DD; ++c) dot += qv[c] * ks[j * DD + c]; \
-                    sc = dot * scale;                                           \
-                    if ((flags & 2u) != 0u) sc += bias[bias_at + base + j];     \
-                }                                                               \
+                for (uint c = 0u; c < DD; ++c) dot += qv[c] * ks[j * DD + c];   \
+                float sc = dot * scale;                                         \
+                if ((flags & 2u) != 0u) sc += bias[bias_at + base + j];         \
                 if (!isfinite(sc)) {                                            \
                     bad = true;                                                 \
                     continue;                                                   \
                 }                                                               \
                 const float m_new = max(m, sc);                                 \
                 const float alpha = (m == -INFINITY) ? 0.0f                     \
-                    : (bf16_acc ? ojas_bf16(precise::exp(m - m_new)) : precise::exp(m - m_new)); \
-                const float p = bf16_acc ? ojas_bf16(precise::exp(sc - m_new))  \
-                                         : precise::exp(sc - m_new);            \
-                l = bf16_acc ? ojas_bf16(ojas_bf16(l * alpha) + p)              \
-                             : (l * alpha + p);                                 \
+                    : precise::exp(m - m_new);                                  \
+                const float p = precise::exp(sc - m_new);                       \
+                l = l * alpha + p;                                              \
                 for (uint c = 0u; c < DD; ++c) {                                \
-                    if (bf16_acc) {                                             \
-                        acc[c] = ojas_bf16(ojas_bf16(acc[c] * alpha) + ojas_bf16(p * vs[j * DD + c])); \
-                    } else {                                                    \
-                        acc[c] = acc[c] * alpha + p * vs[j * DD + c];           \
-                    }                                                           \
+                    acc[c] = acc[c] * alpha + p * vs[j * DD + c];               \
                 }                                                               \
                 m = m_new;                                                      \
             }                                                                   \
@@ -3775,12 +3816,10 @@ kernel void ojas_xattn_combine_d##DD(                                           
     device float *o [[buffer(1)]],                                              \
     device float *lse [[buffer(2)]],                                            \
     constant uint &rows [[buffer(3)]],                                          \
-    constant uint &splits_raw [[buffer(4)]],                                    \
+    constant uint &splits [[buffer(4)]],                                        \
     uint r [[thread_position_in_grid]])                                         \
 {                                                                               \
     if (r >= rows) return;                                                      \
-    const bool bf16_acc = (splits_raw & 0x80000000u) != 0u;                     \
-    const uint splits = splits_raw & 0x7fffffffu;                               \
     float top = -INFINITY;                                                      \
     for (uint s = 0u; s < splits; ++s)                                          \
         top = max(top, part[((ulong)s * rows + r) * (DD + 2u)]);                \
@@ -3792,28 +3831,154 @@ kernel void ojas_xattn_combine_d##DD(                                           
             const ulong at = ((ulong)s * rows + r) * (DD + 2u);                 \
             const float ms = part[at];                                          \
             if (ms == -INFINITY) continue;                                      \
-            const float w = bf16_acc ? ojas_bf16(precise::exp(ms - top))        \
-                                     : precise::exp(ms - top);                  \
-            total = bf16_acc ? ojas_bf16(total + ojas_bf16(part[at + 1u] * w))  \
-                             : (total + part[at + 1u] * w);                     \
+            const float w = precise::exp(ms - top);                             \
+            total += part[at + 1u] * w;                                         \
             for (uint c = 0u; c < DD; ++c) {                                    \
-                acc[c] = bf16_acc ? ojas_bf16(acc[c] + ojas_bf16(part[at + 2u + c] * w)) \
-                                  : (acc[c] + part[at + 2u + c] * w);           \
+                acc[c] += part[at + 2u + c] * w;                                \
+            }                                                                   \
+        }                                                                       \
+    }                                                                           \
+    const float inv = (total > 0.0f) ? precise::divide(1.0f, total) : 0.0f;     \
+    for (uint c = 0u; c < DD; ++c) o[(ulong)r * DD + c] = acc[c] * inv;         \
+    lse[r] = (total > 0.0f) ? (top + precise::log(total)) : 0.0f;               \
+}
+
+#define OJAS_XATTN_BF16(DD)                                                     \
+kernel void ojas_xattn_part_d##DD##_bf16(                                       \
+    device const float *q [[buffer(0)]],                                        \
+    device const float *k [[buffer(1)]],                                        \
+    device const float *v [[buffer(2)]],                                        \
+    device float *part [[buffer(3)]],                                           \
+    device const float *bias [[buffer(4)]],                                     \
+    device const uint *lens [[buffer(5)]],                                      \
+    device atomic_uint *st [[buffer(6)]],                                       \
+    constant uint &Tq [[buffer(7)]],                                            \
+    constant uint &Tk [[buffer(8)]],                                            \
+    constant uint &H [[buffer(9)]],                                             \
+    constant uint &rep [[buffer(10)]],                                          \
+    constant uint &flags [[buffer(11)]],                                        \
+    constant uint &bias_b [[buffer(12)]],                                       \
+    constant uint &bias_h [[buffer(13)]],                                       \
+    constant uint &bias_q [[buffer(14)]],                                       \
+    constant uint &splits [[buffer(15)]],                                       \
+    constant uint &per_split [[buffer(16)]],                                    \
+    constant uint &planes [[buffer(17)]],                                       \
+    constant float &scale [[buffer(18)]],                                       \
+    uint2 tg [[threadgroup_position_in_grid]],                                  \
+    uint tid [[thread_index_in_threadgroup]])                                   \
+{                                                                               \
+    threadgroup float ks[XA_TILE * DD];                                         \
+    threadgroup float vs[XA_TILE * DD];                                         \
+    const uint bh = tg.y / splits;                                              \
+    const uint split = tg.y - bh * splits;                                      \
+    const uint b = bh / H;                                                      \
+    const uint h = bh - b * H;                                                  \
+    const uint row = tg.x * XA_ROWS + tid;                                      \
+    const bool live = row < Tq;                                                 \
+    const ulong kv_base = ((ulong)b * (H / rep) + h / rep) * Tk * DD;           \
+    uint hi = Tk;                                                               \
+    if ((flags & 4u) != 0u) hi = min(hi, lens[b]);                              \
+    const uint lo = min(hi, split * per_split);                                 \
+    const uint end = min(hi, lo + per_split);                                   \
+    float qv[DD];                                                               \
+    float acc[DD];                                                              \
+    for (uint c = 0u; c < DD; ++c) {                                            \
+        const float qx = live ? q[((ulong)bh * Tq + row) * DD + c] : 0.0f;      \
+        qv[c] = ojas_bf16(qx);                                                  \
+        acc[c] = 0.0f;                                                          \
+    }                                                                           \
+    ulong bias_at = 0;                                                          \
+    if ((flags & 2u) != 0u && live) {                                           \
+        const ulong plane = (ulong)(bias_b == 1u ? 0u : b) * bias_h             \
+            + (bias_h == 1u ? 0u : h);                                          \
+        bias_at = (plane * bias_q + (bias_q == 1u ? 0u : row)) * Tk;            \
+    }                                                                           \
+    float m = -INFINITY;                                                        \
+    float l = 0.0f;                                                             \
+    bool bad = false;                                                           \
+    const float scale_bf = ojas_bf16(scale);                                    \
+    for (uint base = lo; base < end; base += XA_TILE) {                         \
+        const uint n = min(XA_TILE, end - base);                                \
+        threadgroup_barrier(mem_flags::mem_threadgroup);                        \
+        for (uint e = tid; e < n * DD; e += XA_ROWS) {                          \
+            ks[e] = ojas_bf16(k[kv_base + (ulong)base * DD + e]);               \
+            vs[e] = ojas_bf16(v[kv_base + (ulong)base * DD + e]);               \
+        }                                                                       \
+        threadgroup_barrier(mem_flags::mem_threadgroup);                        \
+        if (live) {                                                             \
+            for (uint j = 0u; j < n; ++j) {                                     \
+                float dot = 0.0f;                                               \
+                for (uint c = 0u; c < DD; ++c)                                  \
+                    dot = ojas_bf16(dot + ojas_bf16(qv[c] * ks[j * DD + c]));   \
+                float sc = ojas_bf16(dot * scale_bf);                           \
+                if ((flags & 2u) != 0u)                                         \
+                    sc = ojas_bf16(sc + ojas_bf16(bias[bias_at + base + j]));   \
+                if (!isfinite(sc)) {                                            \
+                    bad = true;                                                 \
+                    continue;                                                   \
+                }                                                               \
+                const float m_new = max(m, sc);                                 \
+                const float alpha = (m == -INFINITY) ? 0.0f                     \
+                    : ojas_bf16(precise::exp(m - m_new));                       \
+                const float p = ojas_bf16(precise::exp(sc - m_new));            \
+                l = ojas_bf16(ojas_bf16(l * alpha) + p);                        \
+                for (uint c = 0u; c < DD; ++c) {                                \
+                    acc[c] = ojas_bf16(ojas_bf16(acc[c] * alpha)                \
+                        + ojas_bf16(p * vs[j * DD + c]));                       \
+                }                                                               \
+                m = m_new;                                                      \
+            }                                                                   \
+        }                                                                       \
+    }                                                                           \
+    if (bad) atomic_store_explicit(&st[ST_OUT], 1u, memory_order_relaxed);      \
+    if (live) {                                                                 \
+        const ulong at = (((ulong)split * planes + bh) * Tq + row) * (DD + 2u); \
+        part[at] = m;                                                           \
+        part[at + 1u] = l;                                                      \
+        for (uint c = 0u; c < DD; ++c) part[at + 2u + c] = acc[c];              \
+    }                                                                           \
+}                                                                               \
+kernel void ojas_xattn_combine_d##DD##_bf16(                                    \
+    device const float *part [[buffer(0)]],                                     \
+    device float *o [[buffer(1)]],                                              \
+    device float *lse [[buffer(2)]],                                            \
+    constant uint &rows [[buffer(3)]],                                          \
+    constant uint &splits [[buffer(4)]],                                        \
+    uint r [[thread_position_in_grid]])                                         \
+{                                                                               \
+    if (r >= rows) return;                                                      \
+    float top = -INFINITY;                                                      \
+    for (uint s = 0u; s < splits; ++s)                                          \
+        top = max(top, part[((ulong)s * rows + r) * (DD + 2u)]);                \
+    float total = 0.0f;                                                         \
+    float acc[DD];                                                              \
+    for (uint c = 0u; c < DD; ++c) acc[c] = 0.0f;                               \
+    if (top != -INFINITY) {                                                     \
+        for (uint s = 0u; s < splits; ++s) {                                    \
+            const ulong at = ((ulong)s * rows + r) * (DD + 2u);                 \
+            const float ms = part[at];                                          \
+            if (ms == -INFINITY) continue;                                      \
+            const float w = ojas_bf16(precise::exp(ms - top));                  \
+            total = ojas_bf16(total + ojas_bf16(part[at + 1u] * w));            \
+            for (uint c = 0u; c < DD; ++c) {                                    \
+                acc[c] = ojas_bf16(acc[c] + ojas_bf16(part[at + 2u + c] * w));  \
             }                                                                   \
         }                                                                       \
     }                                                                           \
     const float inv = (total > 0.0f)                                            \
-        ? (bf16_acc ? ojas_bf16(precise::divide(1.0f, total)) : precise::divide(1.0f, total)) \
+        ? ojas_bf16(precise::divide(1.0f, total))                               \
         : 0.0f;                                                                 \
     for (uint c = 0u; c < DD; ++c)                                              \
-        o[(ulong)r * DD + c] = bf16_acc ? ojas_bf16(acc[c] * inv) : (acc[c] * inv); \
+        o[(ulong)r * DD + c] = ojas_bf16(acc[c] * inv);                         \
     lse[r] = (total > 0.0f)                                                     \
-        ? (bf16_acc ? ojas_bf16(top + ojas_bf16(precise::log(total))) : (top + precise::log(total))) \
+        ? ojas_bf16(top + ojas_bf16(precise::log(total)))                       \
         : 0.0f;                                                                 \
 }
 
-OJAS_XATTN(16)
-OJAS_XATTN(32)
+OJAS_XATTN_F32(16)
+OJAS_XATTN_F32(32)
+OJAS_XATTN_BF16(16)
+OJAS_XATTN_BF16(32)
 
 // ------------------------------------ bf16 accumulation adapter kernels ---
 
@@ -3842,9 +4007,49 @@ kernel void ojas_ln_fwd(
         sq = ojas_bf16(sq + ojas_bf16(d * d));
     }
     const float var = precise::divide(sq, fd);
-    const float inv = precise::divide(1.0f, precise::sqrt(var + eps));
+    if (isfinite(mean) && isfinite(var)) {
+        const float inv = precise::divide(1.0f, precise::sqrt(var + eps));
+        for (uint c = 0u; c < dim; ++c) {
+            y[base + c] = (x[base + c] - mean) * inv * w[c] + b[c];
+        }
+        return;
+    }
+    float m = 0.0f;
     for (uint c = 0u; c < dim; ++c) {
-        y[base + c] = (x[base + c] - mean) * inv * w[c] + b[c];
+        m = max(m, fabs(x[base + c]));
+    }
+    if (!isfinite(m) || !(m > 0.0f)) {
+        device uint *yb = (device uint *)y;
+        for (uint c = 0u; c < dim; ++c) {
+            yb[base + c] = 0x7fc00000u;
+        }
+        return;
+    }
+    float sum_u = 0.0f;
+    for (uint c = 0u; c < dim; ++c) {
+        sum_u = ojas_bf16(sum_u + ojas_bf16(precise::divide(x[base + c], m)));
+    }
+    const float mean_u = precise::divide(sum_u, fd);
+    const float mean_ub = ojas_bf16(mean_u);
+    float sq_u = 0.0f;
+    for (uint c = 0u; c < dim; ++c) {
+        const float u = ojas_bf16(precise::divide(x[base + c], m));
+        const float d = ojas_bf16(u - mean_ub);
+        sq_u = ojas_bf16(sq_u + ojas_bf16(d * d));
+    }
+    const float var_u = precise::divide(sq_u, fd);
+    if (!isfinite(mean_u) || !isfinite(var_u)) {
+        device uint *yb = (device uint *)y;
+        for (uint c = 0u; c < dim; ++c) {
+            yb[base + c] = 0x7fc00000u;
+        }
+        return;
+    }
+    const float eps_u = precise::divide(precise::divide(eps, m), m);
+    const float denom_u = var_u + eps_u;
+    const float inv_u = (denom_u > 0.0f) ? precise::divide(1.0f, precise::sqrt(denom_u)) : 0.0f;
+    for (uint c = 0u; c < dim; ++c) {
+        y[base + c] = (precise::divide(x[base + c], m) - mean_u) * inv_u * w[c] + b[c];
     }
 }
 
@@ -3865,11 +4070,44 @@ kernel void ojas_gated_rms_fwd(
         const float v = ojas_bf16(x[base + c]);
         ss = ojas_bf16(ss + ojas_bf16(v * v));
     }
-    const float inv = precise::divide(1.0f, precise::sqrt(precise::divide(ss, (float)dim) + eps));
+    if (isfinite(ss)) {
+        const float inv = precise::divide(1.0f, precise::sqrt(precise::divide(ss, (float)dim) + eps));
+        for (uint c = 0u; c < dim; ++c) {
+            const float zv = z[base + c];
+            const float silu_z = precise::divide(zv, 1.0f + precise::exp(-zv));
+            y[base + c] = (x[base + c] * inv * w[c]) * silu_z;
+        }
+        return;
+    }
+    float m = 0.0f;
+    for (uint c = 0u; c < dim; ++c) {
+        m = max(m, fabs(x[base + c]));
+    }
+    if (!isfinite(m) || !(m > 0.0f)) {
+        device uint *yb = (device uint *)y;
+        for (uint c = 0u; c < dim; ++c) {
+            yb[base + c] = 0x7fc00000u;
+        }
+        return;
+    }
+    float ss_u = 0.0f;
+    for (uint c = 0u; c < dim; ++c) {
+        const float u = ojas_bf16(precise::divide(x[base + c], m));
+        ss_u = ojas_bf16(ss_u + ojas_bf16(u * u));
+    }
+    if (!isfinite(ss_u)) {
+        device uint *yb = (device uint *)y;
+        for (uint c = 0u; c < dim; ++c) {
+            yb[base + c] = 0x7fc00000u;
+        }
+        return;
+    }
+    const float eps_u = precise::divide(precise::divide(eps, m), m);
+    const float inv_u = precise::divide(1.0f, precise::sqrt(precise::divide(ss_u, (float)dim) + eps_u));
     for (uint c = 0u; c < dim; ++c) {
         const float zv = z[base + c];
         const float silu_z = precise::divide(zv, 1.0f + precise::exp(-zv));
-        y[base + c] = (x[base + c] * inv * w[c]) * silu_z;
+        y[base + c] = (precise::divide(x[base + c], m) * inv_u * w[c]) * silu_z;
     }
 }
 
@@ -3890,7 +4128,8 @@ kernel void ojas_gated_rms_bwd_part(
     uint part [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]])
 {
-    threadgroup float shared_stats[2];
+    threadgroup float shared_stats[3];
+    threadgroup uint shared_mode;
     const uint r0 = part * GATED_RMS_BWD_ROWS;
     const uint r1 = min(r0 + GATED_RMS_BWD_ROWS, rows);
     const ulong part_base = (ulong)part * dim;
@@ -3905,35 +4144,106 @@ kernel void ojas_gated_rms_bwd_part(
                 const float v = ojas_bf16(x[base + c]);
                 ss = ojas_bf16(ss + ojas_bf16(v * v));
             }
-            const float inv = precise::divide(1.0f, precise::sqrt(precise::divide(ss, (float)dim) + eps));
-            float dot = 0.0f;
-            for (uint c = 0u; c < dim; ++c) {
-                const float zv = z[base + c];
-                const float sig = precise::divide(1.0f, 1.0f + precise::exp(-zv));
-                const float silu_z = zv * sig;
-                const float a = ojas_bf16(ojas_bf16(gy[base + c]) * ojas_bf16(w[c]) * ojas_bf16(silu_z));
-                dot = ojas_bf16(dot + ojas_bf16(a * ojas_bf16(x[base + c])));
+            if (isfinite(ss)) {
+                const float inv = precise::divide(1.0f, precise::sqrt(precise::divide(ss, (float)dim) + eps));
+                float dot = 0.0f;
+                for (uint c = 0u; c < dim; ++c) {
+                    const float zv = z[base + c];
+                    const float sig = precise::divide(1.0f, 1.0f + precise::exp(-zv));
+                    const float silu_z = zv * sig;
+                    const float a = ojas_bf16(ojas_bf16(gy[base + c]) * ojas_bf16(w[c]) * ojas_bf16(silu_z));
+                    dot = ojas_bf16(dot + ojas_bf16(a * ojas_bf16(x[base + c])));
+                }
+                shared_stats[0] = inv;
+                shared_stats[1] = precise::divide(dot * inv * inv, (float)dim);
+                shared_stats[2] = 1.0f;
+                shared_mode = 0u;
+            } else {
+                float m = 0.0f;
+                for (uint c = 0u; c < dim; ++c) {
+                    m = max(m, fabs(x[base + c]));
+                }
+                if (!isfinite(m) || !(m > 0.0f)) {
+                    shared_mode = 2u;
+                } else {
+                    float ss_u = 0.0f;
+                    for (uint c = 0u; c < dim; ++c) {
+                        const float u = ojas_bf16(precise::divide(x[base + c], m));
+                        ss_u = ojas_bf16(ss_u + ojas_bf16(u * u));
+                    }
+                    if (!isfinite(ss_u)) {
+                        shared_mode = 2u;
+                    } else {
+                        const float eps_u = precise::divide(precise::divide(eps, m), m);
+                        const float inv_u = precise::divide(
+                            1.0f,
+                            precise::sqrt(precise::divide(ss_u, (float)dim) + eps_u));
+                        float dot_u = 0.0f;
+                        for (uint c = 0u; c < dim; ++c) {
+                            const float zv = z[base + c];
+                            const float sig = precise::divide(1.0f, 1.0f + precise::exp(-zv));
+                            const float silu_z = zv * sig;
+                            const float a = ojas_bf16(ojas_bf16(gy[base + c]) * ojas_bf16(w[c]) * ojas_bf16(silu_z));
+                            const float u = ojas_bf16(precise::divide(x[base + c], m));
+                            dot_u = ojas_bf16(dot_u + ojas_bf16(a * u));
+                        }
+                        shared_stats[0] = inv_u;
+                        shared_stats[1] = precise::divide(dot_u * inv_u * inv_u, (float)dim);
+                        shared_stats[2] = m;
+                        shared_mode = 1u;
+                    }
+                }
             }
-            shared_stats[0] = inv;
-            shared_stats[1] = precise::divide(dot * inv * inv, (float)dim);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        const float inv = shared_stats[0];
-        const float c_mean = shared_stats[1];
-        for (uint c = tid; c < dim; c += 256u) {
-            const float xv = x[base + c];
-            const float zv = z[base + c];
-            const float dy = gy[base + c];
-            const float wv = w[c];
-            const float sig = precise::divide(1.0f, 1.0f + precise::exp(-zv));
-            const float silu_z = zv * sig;
-            const float dsilu = sig * (1.0f + zv * (1.0f - sig));
-            const float norm = xv * inv;
-            dz[base + c] = dy * (norm * wv) * dsilu;
-            const float a = dy * wv * silu_z;
-            dx[base + c] = inv * (a - xv * c_mean);
-            const float term = ojas_bf16(ojas_bf16(dy) * ojas_bf16(norm) * ojas_bf16(silu_z));
-            dw_part[part_base + c] = ojas_bf16(dw_part[part_base + c] + term);
+        const uint mode = shared_mode;
+        if (mode == 2u) {
+            device uint *dxb = (device uint *)dx;
+            device uint *dzb = (device uint *)dz;
+            device uint *dwb = (device uint *)dw_part;
+            for (uint c = tid; c < dim; c += 256u) {
+                dxb[base + c] = 0x7fc00000u;
+                dzb[base + c] = 0x7fc00000u;
+                dwb[part_base + c] = 0x7fc00000u;
+            }
+        } else if (mode == 1u) {
+            const float inv_u = shared_stats[0];
+            const float c_mean_u = shared_stats[1];
+            const float m = shared_stats[2];
+            for (uint c = tid; c < dim; c += 256u) {
+                const float xv = x[base + c];
+                const float zv = z[base + c];
+                const float dy = gy[base + c];
+                const float wv = w[c];
+                const float sig = precise::divide(1.0f, 1.0f + precise::exp(-zv));
+                const float silu_z = zv * sig;
+                const float dsilu = sig * (1.0f + zv * (1.0f - sig));
+                const float u = precise::divide(xv, m);
+                const float norm = u * inv_u;
+                dz[base + c] = dy * (norm * wv) * dsilu;
+                const float a = dy * wv * silu_z;
+                dx[base + c] = precise::divide(inv_u * (a - u * c_mean_u), m);
+                const float term = ojas_bf16(ojas_bf16(dy) * ojas_bf16(norm) * ojas_bf16(silu_z));
+                dw_part[part_base + c] = ojas_bf16(dw_part[part_base + c] + term);
+            }
+        } else {
+            const float inv = shared_stats[0];
+            const float c_mean = shared_stats[1];
+            for (uint c = tid; c < dim; c += 256u) {
+                const float xv = x[base + c];
+                const float zv = z[base + c];
+                const float dy = gy[base + c];
+                const float wv = w[c];
+                const float sig = precise::divide(1.0f, 1.0f + precise::exp(-zv));
+                const float silu_z = zv * sig;
+                const float dsilu = sig * (1.0f + zv * (1.0f - sig));
+                const float norm = xv * inv;
+                dz[base + c] = dy * (norm * wv) * dsilu;
+                const float a = dy * wv * silu_z;
+                dx[base + c] = inv * (a - xv * c_mean);
+                const float term = ojas_bf16(ojas_bf16(dy) * ojas_bf16(norm) * ojas_bf16(silu_z));
+                dw_part[part_base + c] = ojas_bf16(dw_part[part_base + c] + term);
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }

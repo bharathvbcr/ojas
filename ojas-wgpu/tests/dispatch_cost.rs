@@ -391,46 +391,53 @@ fn a_nan_in_a_late_slot_group_is_found_and_scales_nothing() {
 }
 
 /// Scratch is held until its commands are submitted, so a run of ops whose
-/// unaligned-offset copies sum past the budget needs a submit before the
+/// widened bf16 operands sum past the budget needs a submit before the
 /// budget is exhausted, not only after [`ojas_wgpu::FLUSH_AT`] dispatches.
 /// A call the budget cannot carry beside the pending scratch submits it and
 /// goes on; the submit count rises with the bytes. Before: the third call
 /// returned `CapacityExceeded`.
 ///
-/// The cap is the original one, with `scratch / 4` of slack over one call's
-/// scratch: two scratches can then sit in the recorder, and a later call's
+/// The op is `linear_bias_forward`, which widens its bf16 operands into
+/// job scratch (its bias is `F32`) and holds its matmul result there before
+/// the bias add. The bf16 `linear_forward` once used here unpacks its
+/// operands inline in the GEMM (#104) and allocates no scratch.
+///
+/// The cap is the original one, with `widen / 4` of slack over one call's
+/// scratch: two scratches can then sit in the recorder, and the next call's
 /// *output* is what the budget refuses. Both the scratch and the output
 /// reservation submit and retry (`WgpuContext::reserve`); the cap was once
 /// tightened by that slack so only the scratch refusal was reached, which
 /// hid the output case, and is restored here.
 #[test]
 fn pending_scratch_that_outgrows_the_budget_triggers_a_submit() {
-    use ojas_core::Budget;
+    use ojas_core::{Budget, DType};
     let (rows, k, n) = (256usize, 1024usize, 1024usize);
     const CALLS: usize = 8;
-    let scratch = ((rows * k + n * k) * 4) as u64;
     let out = (rows * n * 4) as u64;
-    // Unaligned F32 offset views (1 element past byte 0) trigger a compaction
-    // copy into job scratch on every call; every output is kept, with room for
-    // one call's scratch and a little over so two calls' scratch does not fit.
-    let operands = ((rows * k + 1 + n * k + 1) * 4) as u64;
-    let cap = operands + CALLS as u64 * out + scratch + scratch / 4;
+    // One call's scratch: the widened x and w, and the matmul result.
+    let widen = ((rows * k + n * k) * 4) as u64 + out;
+    // Bf16 operands, every output kept, and room for one call's widened
+    // scratch and a little over: two calls' scratch does not fit.
+    let operands = ((rows * k + n * k) * 2 + n * 4) as u64;
+    let cap = operands + CALLS as u64 * out + widen + widen / 4;
     let g = ojas_wgpu::WgpuBackend::open(Budget::new(cap)).expect("wgpu adapter");
-    assert!(
-        g.context().limits().min_storage_buffer_offset_alignment > 4,
-        "offset 4 must be unaligned to trigger compaction scratch"
-    );
-    let offset_view = |seed: u64, r: usize, c: usize| {
-        let backing = g.upload(&host(seed, &[r * c + 1])).unwrap();
-        backing.narrow(4, &[r, c], &[c, 1]).unwrap()
+    let bits = |seed: u64, shape: &[usize]| {
+        let v = data(seed, shape.iter().product());
+        let b: Vec<u16> = v.iter().map(|x| (x.to_bits() >> 16) as u16).collect();
+        let t = Tensor::from_bf16_bits(&b, shape, host_budget()).unwrap();
+        assert_eq!(t.dtype(), DType::Bf16);
+        g.upload(&t).unwrap()
     };
-    let x = offset_view(1, rows, k);
-    let w = offset_view(2, n, k);
+    let x = bits(1, &[rows, k]);
+    let w = bits(2, &[n, k]);
+    let bias = g
+        .upload(&Tensor::from_f32(&data(3, n), &[n], host_budget()).unwrap())
+        .unwrap();
     let before = g.context().stats();
     let mut ys = Vec::new();
     for i in 0..CALLS {
         ys.push(
-            g.linear_forward(&x, &w)
+            g.linear_bias_forward(&x, &w, &bias)
                 .unwrap_or_else(|e| panic!("call {i} of {CALLS}: {e}")),
         );
     }
@@ -438,12 +445,12 @@ fn pending_scratch_that_outgrows_the_budget_triggers_a_submit() {
     let after = g.context().stats();
     let submits = after.submits - before.submits;
     eprintln!(
-        "{CALLS} unaligned linear_forward: {submits} submits, {} dispatches",
+        "{CALLS} bf16 linear_bias_forward: {submits} submits, {} dispatches",
         after.dispatches - before.dispatches
     );
     assert!(
         submits >= 2,
-        "{CALLS} calls of {scratch} scratch bytes under {cap}: {submits} submits"
+        "{CALLS} calls of {widen} scratch bytes under {cap}: {submits} submits"
     );
     assert!(
         after.dispatches - before.dispatches < ojas_wgpu::FLUSH_AT as u64,

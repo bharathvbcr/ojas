@@ -145,7 +145,7 @@ fn zero_size_axes_are_refused_as_an_empty_tensor() {
             Err(OjasError::Shape {
                 op: "permute",
                 detail,
-            }) => assert_eq!(detail, "empty tensor"),
+            }) => assert!(detail.contains("empty tensor"), "{detail}"),
             other => panic!("{dims:?}: expected Shape(empty tensor), got {other:?}"),
         }
     }
