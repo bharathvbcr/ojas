@@ -189,7 +189,7 @@ One row for each of the <!--cap:backend.total-->149<!--/cap--> `Backend` methods
 - **Partial**: the override computes for some inputs and returns `Unsupported` (or `UnsupportedHeadDim`) for others; the cell names the refusal and cites its line.
 - **Default: refuses**: the trait default returns `Unsupported` under the method's own name (for example `sigmoid_forward`, `ojas-core/src/backend.rs:1222-1225`).
 - **Default: via `<op>`**: the trait default composes other methods (for example `linear_backward_input` from `linear_backward`, `ojas-core/src/backend.rs:1805-1813`).
-- **Default (host)**: the trait default does host work: `upload` and `download` copy, `argmax_rows` and `topk_rows` scan on the host after a readback and `sync`. For `cast_bf16`, `to_bf16` and `to_f32` the default converts a host tensor and refuses a device tensor.
+- **Default (host)**: the trait default does host work: `upload` and `download` copy; for `argmax_rows`, `topk_rows`, `cast_bf16`, `to_bf16` and `to_f32` the default computes on a host tensor and refuses a device tensor (`argmax_rows` and `topk_rows` also refuse non-CPU backends).
 - **Default: constant**: `numerics` is `Exact`, `bf16_operands` is `false`, `optimizer_scratch_bytes` is `Ok(None)`, `sync` is `Ok(())`.
 - **CUDA**: not in this repository; the private CUDA extension keeps its own coverage record.
 
@@ -251,8 +251,8 @@ Three limits are not repeated per row, so a row that hits only these is still Im
 | `accumulate_grad` | `BackendFloat` | Implemented | Implemented | Implemented |
 | `linear_accumulate` | `BackendFloat` | Default: via `linear_forward` and `residual_add_forward` | Default: via `linear_forward` and `residual_add_forward` | Default: via `linear_forward` and `residual_add_forward` |
 | `scale_grad` | `BackendFloat` | Implemented | Implemented | Implemented |
-| `argmax_rows` | `BackendInt` | Default (host) | Implemented | Implemented |
-| `topk_rows` | `BackendInt` | Default (host) | Partial: `k` past `METAL_TOPK_MAX_K` is `Unsupported` (`ojas-metal/src/backend.rs:3429`) | Partial: `k` past `WGPU_TOPK_MAX_K` is `Unsupported` (`ojas-wgpu/src/backend.rs:2291`) |
+| `argmax_rows` | `BackendInt` | Default (host tensors on CPU; refuses a device tensor or non-CPU backend) | Implemented | Implemented |
+| `topk_rows` | `BackendInt` | Default (host tensors on CPU; refuses a device tensor or non-CPU backend) | Partial: `k` past `METAL_TOPK_MAX_K` is `Unsupported` (`ojas-metal/src/backend.rs:3429`) | Partial: `k` past `WGPU_TOPK_MAX_K` is `Unsupported` (`ojas-wgpu/src/backend.rs:2291`) |
 | `embedding_forward` | `BackendModule` | Implemented | Implemented | Partial: a U32 tensor with neither an upload's host copy nor a device bound is `Unsupported`; ids from `argmax_rows`/`topk_rows` carry a bound and are only range-checked against it (`check_ids_in`, `ojas-wgpu/src/backend.rs:758-772`, refusal `:744`) |
 | `embedding_backward` | `BackendModule` | Implemented | Partial: ids produced on the device are `Unsupported` (`host_ids`, `ojas-metal/src/backend.rs:1123-1138`, called at `:3518`) | Partial: a U32 tensor not created by `WgpuBackend::upload` (device-bounded ids included) is `Unsupported` (`ojas-wgpu/src/backend.rs:744`, via `:2479`) |
 | `linear_forward` | `BackendModule` | Implemented | Implemented | Implemented |
