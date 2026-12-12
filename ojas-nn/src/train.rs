@@ -2,15 +2,36 @@
 //! gradient accumulation, gradient clipping, LR schedules, and safetensors
 //! checkpoint export.
 
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::f64::consts::PI;
+use std::ffi::OsStr;
+use std::fs;
 use std::path::Path;
 
 use ojas_autograd::{Tape, Var};
-use ojas_core::{Backend, OjasError, Tensor};
+use ojas_core::{
+    Backend, Budget, CheckpointV1, DataCursor, OjasError, OptimizerCheckpoint, Tensor,
+};
+use ojas_io::{
+    open_nofollow, parse_json, quote, read_checkpoint_from, recover_replaced_dir,
+    replace_dir_with_if, write_checkpoint, IoError, JsonValue, SafeTensors,
+};
 
 use crate::optim::{extract_grads_and_clear, Optimizer};
 use crate::param::ParamStore;
+
+/// Weights file inside an atomic checkpoint directory.
+pub const MODEL_FILE: &str = "model.safetensors";
+/// Optimizer state file inside an atomic checkpoint directory.
+pub const OPTIM_FILE: &str = "optim.safetensors";
+/// Checkpoint metadata file inside an atomic checkpoint directory.
+pub const STATE_FILE: &str = "state.ojck";
+/// Format identifier recorded in `state.ojck` and `model.safetensors` for `ojas-nn` checkpoints.
+pub const STATE_FORMAT: &str = "ojas-nn-v1";
+
+const FINDER_FILE: &str = ".DS_Store";
+const MAX_STATE_BYTES: u64 = 1 << 20;
 
 /// Learning-rate schedule evaluated at each optimizer step (0-indexed).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -243,4 +264,281 @@ impl<B: Backend, O: Optimizer<B>> Trainer<B, O> {
         meta.insert("step".to_string(), self.optimizer.step_count().to_string());
         store.save_safetensors(self.tape.backend(), path, &meta)
     }
+
+    /// Atomically write a 3-file checkpoint directory (`model.safetensors`,
+    /// `optim.safetensors`, `state.ojck`) via a staging directory and atomic
+    /// swap ([`ojas_io::replace_dir_with_if`]).
+    ///
+    /// Refuses to overwrite an existing non-empty directory unless it is a
+    /// prior `ojas-nn` checkpoint directory, leaving unrelated directories
+    /// untouched.
+    pub fn save_checkpoint_dir(&self, store: &ParamStore, dir: &Path) -> Result<(), OjasError> {
+        const OP: &str = "Trainer::save_checkpoint_dir";
+        let backend = self.tape.backend();
+        let step = self.optimizer.step_count();
+        let mut model_meta = BTreeMap::new();
+        model_meta.insert("format".to_string(), STATE_FORMAT.to_string());
+        model_meta.insert("step".to_string(), step.to_string());
+
+        let state = CheckpointV1 {
+            config: format!("{{\"format\":{}}}", quote(STATE_FORMAT)).into_bytes(),
+            tokenizer_hash: [0; 32],
+            git_sha: [0; 20],
+            weights: Vec::new(),
+            optimizer: OptimizerCheckpoint::default(),
+            step,
+            rng_state: Vec::new(),
+            data_cursor: DataCursor::default(),
+        };
+
+        let failed: RefCell<Option<OjasError>> = RefCell::new(None);
+        let keep = |e: OjasError| {
+            let detail = e.to_string();
+            *failed.borrow_mut() = Some(e);
+            IoError::new(detail)
+        };
+
+        let swapped = replace_dir_with_if(
+            dir,
+            |existing| {
+                check_save_target(existing)
+                    .map_err(|detail| keep(OjasError::OutOfRange { op: OP, detail }))
+            },
+            |stage| {
+                store
+                    .save_safetensors(backend, &stage.join(MODEL_FILE), &model_meta)
+                    .and_then(|()| self.optimizer.save_state(backend, &stage.join(OPTIM_FILE)))
+                    .and_then(|()| {
+                        write_checkpoint(&stage.join(STATE_FILE), &state).map_err(|e| {
+                            OjasError::OutOfRange {
+                                op: OP,
+                                detail: format!("{STATE_FILE}: {}", e.detail()),
+                            }
+                        })
+                    })
+                    .map_err(keep)
+            },
+        );
+
+        match (swapped, failed.into_inner()) {
+            (Ok(()), _) => Ok(()),
+            (Err(_), Some(err)) => Err(err),
+            (Err(e), None) => Err(OjasError::OutOfRange {
+                op: OP,
+                detail: e.detail().to_string(),
+            }),
+        }
+    }
+
+    /// Recover any interrupted directory swap at `dir`, validate all three
+    /// checkpoint files (`state.ojck`, `model.safetensors`, `optim.safetensors`),
+    /// and restore parameters, optimizer state, step count, and learning rate
+    /// all-or-nothing.
+    ///
+    /// On any error, existing parameters in `store` and optimizer state remain
+    /// untouched.
+    pub fn resume_checkpoint_dir(
+        &mut self,
+        store: &ParamStore,
+        dir: &Path,
+        budget: &Budget,
+    ) -> Result<(), OjasError> {
+        const OP: &str = "Trainer::resume_checkpoint_dir";
+        recover_replaced_dir(dir).map_err(|e| OjasError::OutOfRange {
+            op: OP,
+            detail: e.detail().to_string(),
+        })?;
+
+        let state = read_nn_state(&dir.join(STATE_FILE), OP)?;
+        let expected_step = state.step;
+        let step_str = expected_step.to_string();
+
+        let model_path = dir.join(MODEL_FILE);
+        let model_file = open_nofollow(&model_path).map_err(|e| OjasError::OutOfRange {
+            op: OP,
+            detail: format!("{}: {}", model_path.display(), e.detail()),
+        })?;
+        let model_st = SafeTensors::from_file(model_file).map_err(|e| OjasError::OutOfRange {
+            op: OP,
+            detail: format!("{}: {}", model_path.display(), e.detail()),
+        })?;
+        match model_st.metadata().get("format").map(String::as_str) {
+            Some(fmt) if fmt == STATE_FORMAT => {}
+            other => {
+                return Err(OjasError::OutOfRange {
+                    op: OP,
+                    detail: format!(
+                        "{MODEL_FILE}: format metadata is {other:?}, expected {STATE_FORMAT:?}"
+                    ),
+                });
+            }
+        }
+        match model_st.metadata().get("step").map(String::as_str) {
+            Some(s) if s == step_str => {}
+            other => {
+                return Err(OjasError::OutOfRange {
+                    op: OP,
+                    detail: format!(
+                        "{MODEL_FILE}: step metadata is {other:?}, expected {step_str:?}"
+                    ),
+                });
+            }
+        }
+
+        let optim_path = dir.join(OPTIM_FILE);
+        let optim_file = open_nofollow(&optim_path).map_err(|e| OjasError::OutOfRange {
+            op: OP,
+            detail: format!("{}: {}", optim_path.display(), e.detail()),
+        })?;
+        let optim_st = SafeTensors::from_file(optim_file).map_err(|e| OjasError::OutOfRange {
+            op: OP,
+            detail: format!("{}: {}", optim_path.display(), e.detail()),
+        })?;
+        match optim_st.metadata().get("step").map(String::as_str) {
+            Some(s) if s == step_str => {}
+            other => {
+                return Err(OjasError::OutOfRange {
+                    op: OP,
+                    detail: format!(
+                        "{OPTIM_FILE}: step metadata is {other:?}, expected {step_str:?}"
+                    ),
+                });
+            }
+        }
+        drop(optim_st);
+
+        // Stage parameter loads without mutating `store`, then load optimizer
+        // state (which is itself all-or-nothing). Only after both succeed do we
+        // commit parameters into `store` and sync the learning rate.
+        let staged_params = store.prepare_load_safetensors_from(
+            self.tape.backend(),
+            &model_st,
+            &model_path,
+            budget,
+            OP,
+        )?;
+        self.optimizer
+            .load_state(self.tape.backend(), &optim_path, budget)?;
+        store.apply_loaded(staged_params);
+        let next_lr = self.config.lr_schedule.lr_at(expected_step);
+        self.optimizer.set_lr(next_lr);
+        Ok(())
+    }
+}
+
+/// Check whether an existing directory may be atomically replaced by an
+/// `ojas-nn` checkpoint. Only an empty directory (modulo a regular `.DS_Store`)
+/// or a prior `ojas-nn-v1` checkpoint holding `state.ojck` and no unrelated
+/// files is allowed.
+fn check_save_target(dir: &Path) -> Result<(), String> {
+    let what = dir.display();
+    let files = [MODEL_FILE, OPTIM_FILE, STATE_FILE];
+    let listed = files.join(", ");
+    let refuse = |why: String| {
+        Err(format!(
+            "{what}: {why}; save_checkpoint_dir replaces only an absent path, an empty directory, \
+             or a prior ojas-nn checkpoint ({listed}) and left it untouched"
+        ))
+    };
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) => return refuse(format!("the directory cannot be listed ({e})")),
+    };
+    let mut held = 0usize;
+    let mut has_state = false;
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => return refuse(format!("the directory cannot be listed ({e})")),
+        };
+        let name = entry.file_name();
+        if name == OsStr::new(FINDER_FILE) {
+            match entry.file_type() {
+                Ok(kind) if kind.is_file() => continue,
+                _ => return refuse(format!("{FINDER_FILE} is not a regular file")),
+            }
+        }
+        if !files.iter().any(|f| name == OsStr::new(f)) {
+            return refuse(format!(
+                "not a checkpoint directory: contains {:?}",
+                name.to_string_lossy()
+            ));
+        }
+        match entry.file_type() {
+            Ok(kind) if kind.is_file() => {}
+            Ok(_) => {
+                return refuse(format!(
+                    "{:?} is not a regular file",
+                    name.to_string_lossy()
+                ));
+            }
+            Err(e) => return refuse(format!("{:?} cannot be inspected ({e})", name)),
+        }
+        has_state |= name == OsStr::new(STATE_FILE);
+        held += 1;
+    }
+    if held > 0 {
+        if !has_state {
+            return refuse(format!("not a checkpoint directory: missing {STATE_FILE}"));
+        }
+        if let Err(e) = read_nn_state(&dir.join(STATE_FILE), "Trainer::save_checkpoint_dir") {
+            return refuse(format!(
+                "existing {STATE_FILE} is not an ojas-nn checkpoint ({e})"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Read and validate `state.ojck` for an `ojas-nn-v1` checkpoint directory.
+fn read_nn_state(path: &Path, op: &'static str) -> Result<CheckpointV1, OjasError> {
+    let what = path.display();
+    let refuse = |detail: String| OjasError::OutOfRange { op, detail };
+    let file = open_nofollow(path).map_err(|e| refuse(format!("{what}: {}", e.detail())))?;
+    let len = file
+        .metadata()
+        .map_err(|e| refuse(format!("{what}: {e}")))?
+        .len();
+    if len > MAX_STATE_BYTES {
+        return Err(refuse(format!(
+            "{what}: larger than the {MAX_STATE_BYTES}-byte state cap"
+        )));
+    }
+    let state =
+        read_checkpoint_from(file).map_err(|e| refuse(format!("{what}: {}", e.detail())))?;
+    let opt = &state.optimizer;
+    let sections = [
+        ("weights", state.weights.len()),
+        ("muon_momentum", opt.muon_momentum.len()),
+        ("adamw_first_moment", opt.adamw_first_moment.len()),
+        ("adamw_second_moment", opt.adamw_second_moment.len()),
+    ];
+    if let Some((name, n)) = sections.iter().find(|(_, n)| *n != 0) {
+        return Err(refuse(format!(
+            "{what}: {name} has {n} entries; directory checkpoints keep tensor sections empty"
+        )));
+    }
+    let text = std::str::from_utf8(&state.config)
+        .map_err(|e| refuse(format!("{what}: state config is not UTF-8: {e}")))?;
+    let parsed = parse_json(text)
+        .map_err(|e| refuse(format!("{what}: invalid state config JSON: {}", e.detail())))?;
+    let obj = parsed.as_object().map_err(|e| {
+        refuse(format!(
+            "{what}: state config must be a JSON object: {}",
+            e.detail()
+        ))
+    })?;
+    let format = obj
+        .iter()
+        .find(|(k, _)| k == "format")
+        .and_then(|(_, v)| match v {
+            JsonValue::String(s) => Some(s.as_str()),
+            _ => None,
+        });
+    if format != Some(STATE_FORMAT) {
+        return Err(refuse(format!(
+            "{what}: state format is {format:?}, expected {STATE_FORMAT:?}"
+        )));
+    }
+    Ok(state)
 }

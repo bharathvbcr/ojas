@@ -2,7 +2,9 @@
 //! [`Eval`] (inference).
 
 use ojas_autograd::{Tape, Var};
-use ojas_core::{Backend, BackendId, Conv2dParams, OjasError, Tensor};
+use ojas_core::{
+    AttentionOpts, Backend, BackendId, Conv2dParams, ConvTranspose2dParams, OjasError, Tensor,
+};
 
 use crate::layers::Sequential;
 use crate::param::Parameter;
@@ -131,6 +133,75 @@ pub trait Executor {
     fn exp(&mut self, x: &Self::Value) -> Result<Self::Value, OjasError>;
     fn log(&mut self, x: &Self::Value) -> Result<Self::Value, OjasError>;
     fn reshape(&mut self, x: &Self::Value, shape: &[usize]) -> Result<Self::Value, OjasError>;
+    fn permute(&mut self, x: &Self::Value, dims: &[usize]) -> Result<Self::Value, OjasError>;
+    fn concat(&mut self, inputs: &[&Self::Value], axis: usize) -> Result<Self::Value, OjasError>;
+    fn slice(
+        &mut self,
+        x: &Self::Value,
+        axis: usize,
+        start: usize,
+        len: usize,
+    ) -> Result<Self::Value, OjasError>;
+    fn reduce_sum(&mut self, x: &Self::Value, axis: usize) -> Result<Self::Value, OjasError>;
+    fn reduce_mean(&mut self, x: &Self::Value, axis: usize) -> Result<Self::Value, OjasError>;
+    fn broadcast_add(&mut self, a: &Self::Value, b: &Self::Value)
+        -> Result<Self::Value, OjasError>;
+    fn broadcast_mul(&mut self, a: &Self::Value, b: &Self::Value)
+        -> Result<Self::Value, OjasError>;
+    fn scale(&mut self, x: &Self::Value, scale: f32) -> Result<Self::Value, OjasError>;
+    fn softmax(&mut self, x: &Self::Value) -> Result<Self::Value, OjasError>;
+
+    fn rope(
+        &mut self,
+        x: &Self::Value,
+        cos: &Tensor,
+        sin: &Tensor,
+    ) -> Result<Self::Value, OjasError>;
+    fn causal_sdpa(
+        &mut self,
+        q: &Self::Value,
+        k: &Self::Value,
+        v: &Self::Value,
+        window: Option<usize>,
+    ) -> Result<Self::Value, OjasError>;
+    #[allow(clippy::too_many_arguments)]
+    fn attention(
+        &mut self,
+        q: &Self::Value,
+        k: &Self::Value,
+        v: &Self::Value,
+        bias: Option<&Self::Value>,
+        key_lens: Option<&Tensor>,
+        causal: bool,
+        window: Option<usize>,
+    ) -> Result<Self::Value, OjasError>;
+
+    fn conv_transpose2d(
+        &mut self,
+        x: &Self::Value,
+        weight: &Self::Value,
+        bias: Option<&Self::Value>,
+        params: ConvTranspose2dParams,
+    ) -> Result<Self::Value, OjasError>;
+    fn max_pool2d(
+        &mut self,
+        x: &Self::Value,
+        kernel: [usize; 2],
+        stride: [usize; 2],
+    ) -> Result<Self::Value, OjasError>;
+    fn avg_pool2d(
+        &mut self,
+        x: &Self::Value,
+        kernel: [usize; 2],
+        stride: [usize; 2],
+    ) -> Result<Self::Value, OjasError>;
+    fn interpolate_bilinear(
+        &mut self,
+        x: &Self::Value,
+        out_size: [usize; 2],
+        align_corners: bool,
+    ) -> Result<Self::Value, OjasError>;
+
     fn shape_of(&self, x: &Self::Value) -> Result<Vec<usize>, OjasError>;
 }
 
@@ -291,6 +362,116 @@ impl<B: Backend> Executor for Tape<B> {
 
     fn reshape(&mut self, x: &Var, shape: &[usize]) -> Result<Var, OjasError> {
         Tape::reshape(self, *x, shape)
+    }
+
+    fn permute(&mut self, x: &Var, dims: &[usize]) -> Result<Var, OjasError> {
+        Tape::permute(self, *x, dims)
+    }
+
+    fn concat(&mut self, inputs: &[&Var], axis: usize) -> Result<Var, OjasError> {
+        let vars: Vec<Var> = inputs.iter().map(|v| **v).collect();
+        Tape::concat(self, &vars, axis)
+    }
+
+    fn slice(&mut self, x: &Var, axis: usize, start: usize, len: usize) -> Result<Var, OjasError> {
+        Tape::slice(self, *x, axis, start, len)
+    }
+
+    fn reduce_sum(&mut self, x: &Var, axis: usize) -> Result<Var, OjasError> {
+        Tape::reduce_sum(self, *x, axis)
+    }
+
+    fn reduce_mean(&mut self, x: &Var, axis: usize) -> Result<Var, OjasError> {
+        Tape::reduce_mean(self, *x, axis)
+    }
+
+    fn broadcast_add(&mut self, a: &Var, b: &Var) -> Result<Var, OjasError> {
+        Tape::broadcast_add(self, *a, *b)
+    }
+
+    fn broadcast_mul(&mut self, a: &Var, b: &Var) -> Result<Var, OjasError> {
+        Tape::broadcast_mul(self, *a, *b)
+    }
+
+    fn scale(&mut self, x: &Var, scale: f32) -> Result<Var, OjasError> {
+        Tape::scale(self, *x, scale)
+    }
+
+    fn softmax(&mut self, x: &Var) -> Result<Var, OjasError> {
+        Tape::softmax(self, *x)
+    }
+
+    fn rope(&mut self, x: &Var, cos: &Tensor, sin: &Tensor) -> Result<Var, OjasError> {
+        Tape::rope(self, *x, cos.clone(), sin.clone())
+    }
+
+    fn causal_sdpa(
+        &mut self,
+        q: &Var,
+        k: &Var,
+        v: &Var,
+        window: Option<usize>,
+    ) -> Result<Var, OjasError> {
+        Tape::causal_sdpa(self, *q, *k, *v, window)
+    }
+
+    fn attention(
+        &mut self,
+        q: &Var,
+        k: &Var,
+        v: &Var,
+        bias: Option<&Var>,
+        key_lens: Option<&Tensor>,
+        causal: bool,
+        window: Option<usize>,
+    ) -> Result<Var, OjasError> {
+        Tape::attention(
+            self,
+            *q,
+            *k,
+            *v,
+            bias.copied(),
+            key_lens.cloned(),
+            causal,
+            window,
+        )
+    }
+
+    fn conv_transpose2d(
+        &mut self,
+        x: &Var,
+        weight: &Var,
+        bias: Option<&Var>,
+        params: ConvTranspose2dParams,
+    ) -> Result<Var, OjasError> {
+        Tape::conv_transpose2d(self, *x, *weight, bias.copied(), params)
+    }
+
+    fn max_pool2d(
+        &mut self,
+        x: &Var,
+        kernel: [usize; 2],
+        stride: [usize; 2],
+    ) -> Result<Var, OjasError> {
+        Tape::max_pool2d(self, *x, kernel, stride)
+    }
+
+    fn avg_pool2d(
+        &mut self,
+        x: &Var,
+        kernel: [usize; 2],
+        stride: [usize; 2],
+    ) -> Result<Var, OjasError> {
+        Tape::avg_pool2d(self, *x, kernel, stride)
+    }
+
+    fn interpolate_bilinear(
+        &mut self,
+        x: &Var,
+        out_size: [usize; 2],
+        align_corners: bool,
+    ) -> Result<Var, OjasError> {
+        Tape::interpolate_bilinear(self, *x, out_size, align_corners)
     }
 
     fn shape_of(&self, x: &Var) -> Result<Vec<usize>, OjasError> {
@@ -463,6 +644,129 @@ impl<B: Backend> Executor for Eval<B> {
 
     fn reshape(&mut self, x: &Tensor, shape: &[usize]) -> Result<Tensor, OjasError> {
         x.reshape(shape)
+    }
+
+    fn permute(&mut self, x: &Tensor, dims: &[usize]) -> Result<Tensor, OjasError> {
+        self.backend.permute(x, dims)
+    }
+
+    fn concat(&mut self, inputs: &[&Tensor], axis: usize) -> Result<Tensor, OjasError> {
+        self.backend.concat(inputs, axis)
+    }
+
+    fn slice(
+        &mut self,
+        x: &Tensor,
+        axis: usize,
+        start: usize,
+        len: usize,
+    ) -> Result<Tensor, OjasError> {
+        self.backend.slice(x, axis, start, len)
+    }
+
+    fn reduce_sum(&mut self, x: &Tensor, axis: usize) -> Result<Tensor, OjasError> {
+        self.backend.reduce_sum(x, axis)
+    }
+
+    fn reduce_mean(&mut self, x: &Tensor, axis: usize) -> Result<Tensor, OjasError> {
+        self.backend.reduce_mean(x, axis)
+    }
+
+    fn broadcast_add(&mut self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
+        self.backend.broadcast_add_forward(a, b)
+    }
+
+    fn broadcast_mul(&mut self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
+        self.backend.broadcast_mul_forward(a, b)
+    }
+
+    fn scale(&mut self, x: &Tensor, scale: f32) -> Result<Tensor, OjasError> {
+        self.backend.scale_forward(x, scale)
+    }
+
+    fn softmax(&mut self, x: &Tensor) -> Result<Tensor, OjasError> {
+        self.backend.softmax_forward(x)
+    }
+
+    fn rope(&mut self, x: &Tensor, cos: &Tensor, sin: &Tensor) -> Result<Tensor, OjasError> {
+        let cos = self.place(cos)?;
+        let sin = self.place(sin)?;
+        self.backend.rope_half_split_forward(x, &cos, &sin)
+    }
+
+    fn causal_sdpa(
+        &mut self,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        window: Option<usize>,
+    ) -> Result<Tensor, OjasError> {
+        Ok(self.backend.causal_sdpa_forward(q, k, v, window)?.0)
+    }
+
+    fn attention(
+        &mut self,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        bias: Option<&Tensor>,
+        key_lens: Option<&Tensor>,
+        causal: bool,
+        window: Option<usize>,
+    ) -> Result<Tensor, OjasError> {
+        let key_lens = key_lens.map(|t| self.place(t)).transpose()?;
+        self.backend.attention_forward(
+            q,
+            k,
+            v,
+            AttentionOpts {
+                causal,
+                window,
+                bias,
+                key_lens: key_lens.as_ref(),
+                scale: None,
+                radius: None,
+            },
+        )
+    }
+
+    fn conv_transpose2d(
+        &mut self,
+        x: &Tensor,
+        weight: &Tensor,
+        bias: Option<&Tensor>,
+        params: ConvTranspose2dParams,
+    ) -> Result<Tensor, OjasError> {
+        self.backend
+            .conv_transpose2d_forward(x, weight, bias, params)
+    }
+
+    fn max_pool2d(
+        &mut self,
+        x: &Tensor,
+        kernel: [usize; 2],
+        stride: [usize; 2],
+    ) -> Result<Tensor, OjasError> {
+        self.backend.max_pool2d_forward(x, kernel, stride)
+    }
+
+    fn avg_pool2d(
+        &mut self,
+        x: &Tensor,
+        kernel: [usize; 2],
+        stride: [usize; 2],
+    ) -> Result<Tensor, OjasError> {
+        self.backend.avg_pool2d_forward(x, kernel, stride)
+    }
+
+    fn interpolate_bilinear(
+        &mut self,
+        x: &Tensor,
+        out_size: [usize; 2],
+        align_corners: bool,
+    ) -> Result<Tensor, OjasError> {
+        self.backend
+            .interpolate_bilinear_forward(x, out_size, align_corners)
     }
 
     fn shape_of(&self, x: &Tensor) -> Result<Vec<usize>, OjasError> {

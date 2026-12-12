@@ -13,7 +13,16 @@ use std::sync::{Arc, Mutex};
 
 use ojas_autograd::Var;
 use ojas_core::{Backend, Budget, DType, OjasError, Tensor};
-use ojas_io::{encode_f32_as, write_safetensors, SafeTensors, StDtype, TensorOut, TensorSource};
+use ojas_io::{open_nofollow, write_safetensors, SafeTensors, StDtype, TensorOut, TensorSource};
+
+/// Report returned by [`ParamStore::load_safetensors_non_strict`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct LoadReport {
+    /// Registered parameter names in the [`ParamStore`] that were absent from the file.
+    pub missing_keys: Vec<String>,
+    /// Tensor names present in the file that are not registered in the [`ParamStore`].
+    pub unexpected_keys: Vec<String>,
+}
 
 #[derive(Debug)]
 struct ParamInner {
@@ -245,15 +254,25 @@ impl ParamStore {
         metadata: &BTreeMap<String, String>,
     ) -> Result<(), OjasError> {
         let mut owned: Vec<(String, Vec<u64>, Vec<u8>)> = Vec::with_capacity(self.params.len());
+        let mut reservations = Vec::with_capacity(self.params.len());
         for p in &self.params {
             let name = p.name();
             let host = p.with_tensor(|t| backend.download(t))?;
             let shape: Vec<u64> = host.shape().iter().map(|&d| d as u64).collect();
-            let values = host.to_f32_vec()?;
-            let bytes = encode_f32_as(StDtype::F32, &values).map_err(|e| OjasError::Backend {
-                id: backend.id(),
-                detail: format!("save_safetensors encode '{name}': {e}"),
-            })?;
+            let values = host.f32_slice()?;
+            let byte_len = values
+                .len()
+                .checked_mul(4)
+                .ok_or_else(|| OjasError::OutOfRange {
+                    op: "ParamStore::save_safetensors",
+                    detail: format!("tensor '{name}' byte size overflows usize"),
+                })?;
+            let res = backend.budget().try_reserve(byte_len as u64)?;
+            let mut bytes = Vec::with_capacity(byte_len);
+            for &v in values {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            reservations.push(res);
             owned.push((name, shape, bytes));
         }
         let entries: Vec<TensorOut<'_>> = owned
@@ -269,58 +288,200 @@ impl ParamStore {
             .iter()
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
-        write_safetensors(path, &entries, &meta_refs).map_err(|e| OjasError::Backend {
-            id: backend.id(),
-            detail: format!("save_safetensors {}: {e}", path.display()),
-        })
+        let result =
+            write_safetensors(path, &entries, &meta_refs).map_err(|e| OjasError::Backend {
+                id: backend.id(),
+                detail: format!("save_safetensors {}: {e}", path.display()),
+            });
+        drop(owned);
+        drop(reservations);
+        result
     }
 
     /// Load all registered parameters and buffers from a safetensors file,
-    /// validating shapes and finiteness before mutating any parameter.
+    /// widening `BF16` and `F16` tensors to `F32` and validating shapes and
+    /// finiteness all-or-nothing before mutating any parameter.
     pub fn load_safetensors<B: Backend>(
         &self,
         backend: &B,
         path: &Path,
         budget: &Budget,
     ) -> Result<(), OjasError> {
-        let st = SafeTensors::open(path).map_err(|e| OjasError::Backend {
+        let file = open_nofollow(path).map_err(|e| OjasError::Backend {
             id: backend.id(),
             detail: format!("load_safetensors {}: {e}", path.display()),
         })?;
+        let st = SafeTensors::from_file(file).map_err(|e| OjasError::Backend {
+            id: backend.id(),
+            detail: format!("load_safetensors {}: {e}", path.display()),
+        })?;
+        let loaded = self.prepare_load_safetensors_from(
+            backend,
+            &st,
+            path,
+            budget,
+            "ParamStore::load_safetensors",
+        )?;
+        self.apply_loaded(loaded);
+        Ok(())
+    }
+
+    /// Load matching registered parameters and buffers from a safetensors file,
+    /// widening `BF16` and `F16` tensors to `F32` and validating shapes and
+    /// finiteness all-or-nothing before mutating any parameter.
+    ///
+    /// Unlike [`Self::load_safetensors`], missing keys and unexpected keys are
+    /// reported in the returned [`LoadReport`] instead of returning an error.
+    pub fn load_safetensors_non_strict<B: Backend>(
+        &self,
+        backend: &B,
+        path: &Path,
+        budget: &Budget,
+    ) -> Result<LoadReport, OjasError> {
+        const OP: &str = "ParamStore::load_safetensors_non_strict";
+        let file = open_nofollow(path).map_err(|e| OjasError::Backend {
+            id: backend.id(),
+            detail: format!("{OP} {}: {e}", path.display()),
+        })?;
+        let st = SafeTensors::from_file(file).map_err(|e| OjasError::Backend {
+            id: backend.id(),
+            detail: format!("{OP} {}: {e}", path.display()),
+        })?;
+        let mut missing_keys = Vec::new();
+        let mut loaded: Vec<(usize, Tensor)> = Vec::new();
+        for (i, p) in self.params.iter().enumerate() {
+            let name = p.name();
+            if st.tensor_info(&name).is_err() {
+                missing_keys.push(name);
+                continue;
+            }
+            let expected_shape = p.shape();
+            let placed = read_widened_tensor(backend, &st, &name, &expected_shape, budget, OP)?;
+            loaded.push((i, placed));
+        }
+        let mut unexpected_keys: Vec<String> = st
+            .names()
+            .filter(|name| !self.index.contains_key(*name))
+            .map(str::to_string)
+            .collect();
+        unexpected_keys.sort();
+        self.apply_loaded(loaded);
+        Ok(LoadReport {
+            missing_keys,
+            unexpected_keys,
+        })
+    }
+
+    /// Validate and stage all registered parameters from an already-opened
+    /// safetensors archive without mutating any parameter in place.
+    pub(crate) fn prepare_load_safetensors_from<B: Backend>(
+        &self,
+        backend: &B,
+        st: &SafeTensors<'_>,
+        path: &Path,
+        budget: &Budget,
+        op: &'static str,
+    ) -> Result<Vec<(usize, Tensor)>, OjasError> {
         let mut loaded: Vec<(usize, Tensor)> = Vec::with_capacity(self.params.len());
         for (i, p) in self.params.iter().enumerate() {
             let name = p.name();
             let expected_shape = p.shape();
-            let expected_u64: Vec<u64> = expected_shape.iter().map(|&d| d as u64).collect();
-            let info = st.tensor_info(&name).map_err(|e| OjasError::Shape {
-                op: "ParamStore::load_safetensors",
-                detail: format!("missing tensor '{name}' in {}: {e}", path.display()),
-            })?;
-            if info.shape != expected_u64 {
+            if st.tensor_info(&name).is_err() {
                 return Err(OjasError::Shape {
-                    op: "ParamStore::load_safetensors",
-                    detail: format!(
-                        "tensor '{name}': expected shape {expected_shape:?}, got {:?}",
-                        info.shape
-                    ),
+                    op,
+                    detail: format!("missing tensor '{name}' in {}", path.display()),
                 });
             }
-            let (_shape, values) = st.read_f32(&name).map_err(|e| OjasError::Backend {
-                id: backend.id(),
-                detail: format!("load_safetensors '{name}': {e}"),
-            })?;
-            if !values.iter().all(|v| v.is_finite()) {
-                return Err(OjasError::NonFinite {
-                    op: "ParamStore::load_safetensors",
-                });
-            }
-            let host = Tensor::from_f32(&values, &expected_shape, budget)?;
-            let placed = backend.upload(&host)?;
+            let placed = read_widened_tensor(backend, st, &name, &expected_shape, budget, op)?;
             loaded.push((i, placed));
         }
+        Ok(loaded)
+    }
+
+    /// Commit staged tensors produced by [`Self::prepare_load_safetensors_from`].
+    pub(crate) fn apply_loaded(&self, loaded: Vec<(usize, Tensor)>) {
         for (i, tensor) in loaded {
             self.params[i].set_tensor(tensor);
         }
-        Ok(())
     }
+}
+
+/// Read one tensor from `st`, widening `BF16`/`F16` to `F32`, validating shape
+/// and finiteness, charging all host staging memory to `budget`, and uploading
+/// to `backend`.
+fn read_widened_tensor<B: Backend>(
+    backend: &B,
+    st: &SafeTensors<'_>,
+    name: &str,
+    expected_shape: &[usize],
+    budget: &Budget,
+    op: &'static str,
+) -> Result<Tensor, OjasError> {
+    let expected_u64: Vec<u64> = expected_shape.iter().map(|&d| d as u64).collect();
+    let info = st.tensor_info(name).map_err(|e| OjasError::Shape {
+        op,
+        detail: format!("missing tensor '{name}': {e}"),
+    })?;
+    if info.shape != expected_u64 {
+        return Err(OjasError::Shape {
+            op,
+            detail: format!(
+                "tensor '{name}': expected shape {expected_shape:?}, got {:?}",
+                info.shape
+            ),
+        });
+    }
+    let host = match info.dtype {
+        StDtype::F32 => {
+            let tensor =
+                Tensor::from_le_reader(expected_shape, DType::F32, budget, |offset, chunk| {
+                    st.read_into(name, offset, chunk)
+                        .map_err(|e| OjasError::Backend {
+                            id: backend.id(),
+                            detail: format!("{op} '{name}': {e}"),
+                        })
+                })?;
+            if !tensor.f32_slice()?.iter().all(|v| v.is_finite()) {
+                return Err(OjasError::NonFinite { op });
+            }
+            tensor
+        }
+        StDtype::BF16 | StDtype::F16 => {
+            let num_elems: u64 = expected_shape
+                .iter()
+                .try_fold(1u64, |acc, &d| acc.checked_mul(d as u64))
+                .ok_or_else(|| OjasError::OutOfRange {
+                    op,
+                    detail: format!("tensor '{name}' element count overflows u64"),
+                })?;
+            // Charge temporary host staging memory (raw half-width buffer + decoded Vec<f32>).
+            let staging_bytes = num_elems
+                .checked_mul(6)
+                .ok_or_else(|| OjasError::OutOfRange {
+                    op,
+                    detail: format!("tensor '{name}' staging size overflows u64"),
+                })?;
+            let _staging = budget.try_reserve(staging_bytes)?;
+            let (_shape, values) = st.read_f32_widened(name).map_err(|e| OjasError::Backend {
+                id: backend.id(),
+                detail: format!("{op} '{name}': {e}"),
+            })?;
+            if !values.iter().all(|v| v.is_finite()) {
+                return Err(OjasError::NonFinite { op });
+            }
+            let tensor = Tensor::from_f32(&values, expected_shape, budget)?;
+            drop(values);
+            drop(_staging);
+            tensor
+        }
+        other => {
+            return Err(OjasError::Backend {
+                id: backend.id(),
+                detail: format!(
+                    "{op} '{name}': unsupported dtype {other:?} (expected F32, BF16, or F16)"
+                ),
+            });
+        }
+    };
+    backend.upload(&host)
 }

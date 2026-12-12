@@ -22,5 +22,8 @@ pub use layers::{
 };
 pub use module::{AnyModule, Module};
 pub use optim::{extract_grads_and_clear, AdamW, Muon, Optimizer, Sgd, SgdConfig, GRAD_ABS_LIMIT};
-pub use param::{ParamStore, Parameter};
-pub use train::{LrSchedule, StepReport, Trainer, TrainerConfig};
+pub use param::{LoadReport, ParamStore, Parameter};
+pub use train::{
+    LrSchedule, StepReport, Trainer, TrainerConfig, MODEL_FILE, OPTIM_FILE, STATE_FILE,
+    STATE_FORMAT,
+};
