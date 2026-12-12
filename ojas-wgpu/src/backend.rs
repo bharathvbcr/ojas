@@ -108,8 +108,9 @@ use ojas_core::{
     rope_partial_backward_dims, rope_partial_forward_dims, scale_grad_dims, sdpa_scale,
     sigmoid_backward_dims, sigmoid_forward_dims, silu_backward_dims, silu_forward_dims,
     topk_rows_dims, value_residual_blend_backward_dims, value_residual_blend_forward_dims,
-    AdamWConfig, AdamWScalars, BackendCore, BackendFloat, BackendId, BackendInt, BackendModule,
-    Budget, CeChunk, CeGrads, DType, GatedRmsGrad, GdnDecayGrad, LinearCe, MuonNs5Config,
+    AdamWConfig, AdamWScalars, AffineGrad, AttentionGrad, AttentionOpts, BackendCore, BackendFloat,
+    BackendId, BackendInt, BackendModule, BatchNormOut, Budget, CeChunk, CeGrads, Conv2dParams,
+    ConvGrad, ConvTranspose2dParams, DType, GatedRmsGrad, GdnDecayGrad, LinearCe, MuonNs5Config,
     Ns5Precision, Numerics, OjasError, OptimizerKind, PartialRopeDims, PerHeadGateGrad, RmsDims,
     RopeDims, RopeLayout, SdpaDims, Tensor, ValueResidualGrad, MUON_NS5_A, MUON_NS5_B, MUON_NS5_C,
     MUON_NS_EPS,
@@ -127,17 +128,19 @@ use ojas_kernels::{
     GEMM_BIG_TILE,
 };
 
-use crate::context::{Binding, Job, Kernel, Slot, View, WgpuBuffer, WgpuContext, FAULT_OPS};
+use crate::context::{
+    Binding, Job, Kernel, Slot, View, WgpuBuffer, WgpuContext, FAULT_OPS, HOLD_SLOT_BYTES,
+};
 
 /// Largest `k` the `topk_rows` kernel takes. It walks the whole row once per
 /// leader, so its cost grows as `k * cols`; sampling's top-k sits far below
 /// this, and a larger `k` belongs to a sort, not `k` selection rounds.
 pub const WGPU_TOPK_MAX_K: usize = 1024;
 
-/// One fault bit per op, by index. The fault words hold a 64-bit mask
+/// One fault bit per op, by index. The fault words hold a 128-bit mask
 /// ([`FAULT_OPS`]); `OP_NAMES` may grow to that many, and the build refuses
 /// more.
-const OP_NAMES: [&str; 50] = [
+const OP_NAMES: [&str; 102] = [
     "embedding_forward",
     "embedding_backward",
     "linear_forward",
@@ -188,6 +191,58 @@ const OP_NAMES: [&str; 50] = [
     "rope_partial_backward",
     "chunked_gdn_forward",
     "chunked_gdn_backward",
+    "relu_forward",
+    "relu_backward",
+    "gelu_erf_forward",
+    "gelu_erf_backward",
+    "gelu_tanh_forward",
+    "gelu_tanh_backward",
+    "tanh_forward",
+    "tanh_backward",
+    "scale_forward",
+    "fill",
+    "broadcast_add_forward",
+    "broadcast_add_backward",
+    "broadcast_mul_forward",
+    "broadcast_mul_backward",
+    "linear_bias_forward",
+    "linear_bias_backward",
+    "concat",
+    "slice",
+    "slice_backward",
+    "reduce_sum",
+    "reduce_sum_backward",
+    "reduce_mean",
+    "reduce_mean_backward",
+    "seq_mean_forward",
+    "seq_mean_backward",
+    "layer_norm_forward",
+    "layer_norm_backward",
+    "softmax_forward",
+    "softmax_backward",
+    "l2_normalize_forward",
+    "l2_normalize_backward",
+    "attention_forward",
+    "attention_forward_saving",
+    "attention_backward",
+    "batch_norm_forward",
+    "batch_norm_backward",
+    "group_norm_forward",
+    "group_norm_backward",
+    "channel_layer_norm_forward",
+    "channel_layer_norm_backward",
+    "conv2d_forward",
+    "conv2d_backward",
+    "conv_transpose2d_forward",
+    "conv_transpose2d_backward",
+    "max_pool2d_forward",
+    "max_pool2d_backward",
+    "avg_pool2d_forward",
+    "avg_pool2d_backward",
+    "interpolate_bilinear_forward",
+    "interpolate_bilinear_backward",
+    "rope_interleaved_forward",
+    "rope_interleaved_backward",
 ];
 
 const _: () = assert!(
@@ -258,6 +313,58 @@ const ROPEP_F: Op = Op(46);
 const ROPEP_B: Op = Op(47);
 const GDN_F: Op = Op(48);
 const GDN_B: Op = Op(49);
+const RELU_F: Op = Op(50);
+const RELU_B: Op = Op(51);
+const GELU_ERF_F: Op = Op(52);
+const GELU_ERF_B: Op = Op(53);
+const GELU_TANH_F: Op = Op(54);
+const GELU_TANH_B: Op = Op(55);
+const TANH_F: Op = Op(56);
+const TANH_B: Op = Op(57);
+const SCALE_F: Op = Op(58);
+const FILL_OP: Op = Op(59);
+const BCAST_ADD_F: Op = Op(60);
+const BCAST_ADD_B: Op = Op(61);
+const BCAST_MUL_F: Op = Op(62);
+const BCAST_MUL_B: Op = Op(63);
+const LINEAR_BIAS_F: Op = Op(64);
+const LINEAR_BIAS_B: Op = Op(65);
+const CONCAT_OP: Op = Op(66);
+const SLICE_OP: Op = Op(67);
+const SLICE_B: Op = Op(68);
+const REDUCE_SUM: Op = Op(69);
+const REDUCE_SUM_B: Op = Op(70);
+const REDUCE_MEAN: Op = Op(71);
+const REDUCE_MEAN_B: Op = Op(72);
+const SEQ_MEAN_F: Op = Op(73);
+const SEQ_MEAN_B: Op = Op(74);
+const LN_F: Op = Op(75);
+const LN_B: Op = Op(76);
+const SOFTMAX_F: Op = Op(77);
+const SOFTMAX_B: Op = Op(78);
+const L2_NORM_F: Op = Op(79);
+const L2_NORM_B: Op = Op(80);
+const ATTN_F: Op = Op(81);
+const ATTN_FS: Op = Op(82);
+const ATTN_B: Op = Op(83);
+const BN_F: Op = Op(84);
+const BN_B: Op = Op(85);
+const GN_F: Op = Op(86);
+const GN_B: Op = Op(87);
+const CLN_F: Op = Op(88);
+const CLN_B: Op = Op(89);
+const CONV2D_F: Op = Op(90);
+const CONV2D_B: Op = Op(91);
+const CONVT2D_F: Op = Op(92);
+const CONVT2D_B: Op = Op(93);
+const MAXPOOL2D_F: Op = Op(94);
+const MAXPOOL2D_B: Op = Op(95);
+const AVGPOOL2D_F: Op = Op(96);
+const AVGPOOL2D_B: Op = Op(97);
+const BILINEAR_F: Op = Op(98);
+const BILINEAR_B: Op = Op(99);
+const ROPE_INT_F: Op = Op(100);
+const ROPE_INT_B: Op = Op(101);
 
 const fn k(module: WgslModule, entry: &'static str, slots: &'static [Slot]) -> Kernel {
     Kernel {
@@ -721,7 +828,7 @@ impl WgpuBackend {
     /// the caller itself made ([`WgpuContext::read_observing`]): `Ok` when
     /// both are empty, otherwise [`OjasError::NonFinite`] naming the first
     /// op. The pair's first op, observed earlier, wins over `own`'s.
-    fn fault_error(&self, own: (u64, u32)) -> Result<(), OjasError> {
+    fn fault_error(&self, own: (u128, u32)) -> Result<(), OjasError> {
         let (pending_bits, pending_first) = self.ctx.take_faults();
         let bits = own.0 | pending_bits;
         let first = if pending_first != 0 {
@@ -2530,7 +2637,7 @@ impl BackendCore for WgpuBackend {
         };
         let owner = buf.owner();
         let raw = buf.raw()?;
-        let mut seen = (0u64, 0u32);
+        let mut seen = (0u128, 0u32);
         let read = tensor.to_host_via(&self.budget, |offset, len| {
             let (bytes, bits, first) = owner.read_observing(raw, offset as u64, len as u64)?;
             seen.0 |= bits;
@@ -2869,6 +2976,160 @@ impl BackendFloat for WgpuBackend {
             }
             Err(other) => Err(other),
         }
+    }
+
+    fn relu_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        self.relu_forward_impl(input)
+    }
+
+    fn relu_backward(&self, input: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
+        self.relu_backward_impl(input, grad_output)
+    }
+
+    fn tanh_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        self.tanh_forward_impl(input)
+    }
+
+    fn tanh_backward(&self, output: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
+        self.tanh_backward_impl(output, grad_output)
+    }
+
+    fn gelu_erf_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        self.gelu_erf_forward_impl(input)
+    }
+
+    fn gelu_erf_backward(&self, input: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
+        self.gelu_erf_backward_impl(input, grad_output)
+    }
+
+    fn gelu_tanh_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        self.gelu_tanh_forward_impl(input)
+    }
+
+    fn gelu_tanh_backward(
+        &self,
+        input: &Tensor,
+        grad_output: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        self.gelu_tanh_backward_impl(input, grad_output)
+    }
+
+    fn scale_forward(&self, input: &Tensor, scale: f32) -> Result<Tensor, OjasError> {
+        self.scale_forward_impl(input, scale)
+    }
+
+    fn fill(&self, shape: &[usize], dtype: DType, value: f32) -> Result<Tensor, OjasError> {
+        self.fill_impl(shape, dtype, value)
+    }
+
+    fn broadcast_add_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
+        self.broadcast_add_forward_impl(a, b)
+    }
+
+    fn broadcast_add_backward(
+        &self,
+        a: &Tensor,
+        b: &Tensor,
+        grad_output: &Tensor,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        self.broadcast_add_backward_impl(a, b, grad_output)
+    }
+
+    fn broadcast_mul_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
+        self.broadcast_mul_forward_impl(a, b)
+    }
+
+    fn broadcast_mul_backward(
+        &self,
+        a: &Tensor,
+        b: &Tensor,
+        grad_output: &Tensor,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        self.broadcast_mul_backward_impl(a, b, grad_output)
+    }
+
+    fn concat(&self, inputs: &[&Tensor], axis: usize) -> Result<Tensor, OjasError> {
+        self.concat_impl(inputs, axis)
+    }
+
+    fn slice(
+        &self,
+        input: &Tensor,
+        axis: usize,
+        start: usize,
+        len: usize,
+    ) -> Result<Tensor, OjasError> {
+        self.slice_impl(input, axis, start, len)
+    }
+
+    fn slice_backward(
+        &self,
+        grad_output: &Tensor,
+        in_shape: &[usize],
+        axis: usize,
+        start: usize,
+    ) -> Result<Tensor, OjasError> {
+        self.slice_backward_impl(grad_output, in_shape, axis, start)
+    }
+
+    fn reduce_sum(&self, input: &Tensor, axis: usize) -> Result<Tensor, OjasError> {
+        self.reduce_sum_impl(input, axis)
+    }
+
+    fn reduce_sum_backward(
+        &self,
+        grad_output: &Tensor,
+        in_shape: &[usize],
+        axis: usize,
+    ) -> Result<Tensor, OjasError> {
+        self.reduce_sum_backward_impl(grad_output, in_shape, axis)
+    }
+
+    fn reduce_mean(&self, input: &Tensor, axis: usize) -> Result<Tensor, OjasError> {
+        self.reduce_mean_impl(input, axis)
+    }
+
+    fn reduce_mean_backward(
+        &self,
+        grad_output: &Tensor,
+        in_shape: &[usize],
+        axis: usize,
+    ) -> Result<Tensor, OjasError> {
+        self.reduce_mean_backward_impl(grad_output, in_shape, axis)
+    }
+
+    fn seq_mean_forward(&self, x: &Tensor, key_lens: &Tensor) -> Result<Tensor, OjasError> {
+        self.seq_mean_forward_impl(x, key_lens)
+    }
+
+    fn seq_mean_backward(
+        &self,
+        x: &Tensor,
+        key_lens: &Tensor,
+        grad_output: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        self.seq_mean_backward_impl(x, key_lens, grad_output)
+    }
+
+    fn softmax_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        self.softmax_forward_impl(input)
+    }
+
+    fn softmax_backward(&self, output: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
+        self.softmax_backward_impl(output, grad_output)
+    }
+
+    fn l2_normalize_forward(&self, x: &Tensor, eps: f32) -> Result<Tensor, OjasError> {
+        self.l2_normalize_forward_impl(x, eps)
+    }
+
+    fn l2_normalize_backward(
+        &self,
+        x: &Tensor,
+        grad_output: &Tensor,
+        eps: f32,
+    ) -> Result<Tensor, OjasError> {
+        self.l2_normalize_backward_impl(x, grad_output, eps)
     }
 }
 
@@ -3761,7 +4022,7 @@ impl BackendModule for WgpuBackend {
         let bytes = (n as u64) * 4;
         let mut job = self.job(op);
         let gb = bind(op, &mut job, &gv)?;
-        let local = job.scratch(16)?;
+        let local = job.scratch(HOLD_SLOT_BYTES)?;
         let norm = job.scratch(16)?;
         let buf = job.scratch(bytes)?;
         let upd = job.scratch(bytes)?;
@@ -3887,7 +4148,7 @@ impl BackendModule for WgpuBackend {
         let cb = exclusive(op, cache)?;
         let mut job = self.job(op);
         let sb = bind(op, &mut job, &sv)?;
-        let status = job.scratch(16)?;
+        let status = job.scratch(HOLD_SLOT_BYTES)?;
         job.local_fault(&status);
         self.check_finite(op, &mut job, &sb, n)?;
         job.global_fault();
@@ -4157,6 +4418,282 @@ impl BackendModule for WgpuBackend {
         job.commit()?;
         Ok(y)
     }
+
+    fn linear_bias_forward(
+        &self,
+        input: &Tensor,
+        weight: &Tensor,
+        bias: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        self.linear_bias_forward_impl(input, weight, bias)
+    }
+
+    fn linear_bias_backward(
+        &self,
+        input: &Tensor,
+        weight: &Tensor,
+        bias: &Tensor,
+        grad_output: &Tensor,
+    ) -> Result<AffineGrad, OjasError> {
+        self.linear_bias_backward_impl(input, weight, bias, grad_output)
+    }
+
+    fn layer_norm_forward(
+        &self,
+        input: &Tensor,
+        weight: &Tensor,
+        bias: &Tensor,
+        eps: f32,
+    ) -> Result<Tensor, OjasError> {
+        self.layer_norm_forward_impl(input, weight, bias, eps)
+    }
+
+    fn layer_norm_backward(
+        &self,
+        input: &Tensor,
+        weight: &Tensor,
+        bias: &Tensor,
+        grad_output: &Tensor,
+        eps: f32,
+    ) -> Result<AffineGrad, OjasError> {
+        self.layer_norm_backward_impl(input, weight, bias, grad_output, eps)
+    }
+
+    fn channel_layer_norm_forward(
+        &self,
+        input: &Tensor,
+        weight: &Tensor,
+        bias: &Tensor,
+        eps: f32,
+    ) -> Result<Tensor, OjasError> {
+        self.channel_layer_norm_forward_impl(input, weight, bias, eps)
+    }
+
+    fn channel_layer_norm_backward(
+        &self,
+        input: &Tensor,
+        weight: &Tensor,
+        bias: &Tensor,
+        grad_output: &Tensor,
+        eps: f32,
+    ) -> Result<AffineGrad, OjasError> {
+        self.channel_layer_norm_backward_impl(input, weight, bias, grad_output, eps)
+    }
+
+    fn group_norm_forward(
+        &self,
+        input: &Tensor,
+        weight: &Tensor,
+        bias: &Tensor,
+        groups: usize,
+        eps: f32,
+    ) -> Result<Tensor, OjasError> {
+        self.group_norm_forward_impl(input, weight, bias, groups, eps)
+    }
+
+    fn group_norm_backward(
+        &self,
+        input: &Tensor,
+        weight: &Tensor,
+        bias: &Tensor,
+        grad_output: &Tensor,
+        groups: usize,
+        eps: f32,
+    ) -> Result<AffineGrad, OjasError> {
+        self.group_norm_backward_impl(input, weight, bias, grad_output, groups, eps)
+    }
+
+    fn batch_norm_forward(
+        &self,
+        input: &Tensor,
+        weight: &Tensor,
+        bias: &Tensor,
+        running_mean: &Tensor,
+        running_var: &Tensor,
+        training: bool,
+        momentum: f32,
+        eps: f32,
+    ) -> Result<BatchNormOut, OjasError> {
+        self.batch_norm_forward_impl(
+            input,
+            weight,
+            bias,
+            running_mean,
+            running_var,
+            training,
+            momentum,
+            eps,
+        )
+    }
+
+    fn batch_norm_backward(
+        &self,
+        input: &Tensor,
+        weight: &Tensor,
+        saved_mean: &Tensor,
+        saved_invstd: &Tensor,
+        grad_output: &Tensor,
+        training: bool,
+    ) -> Result<AffineGrad, OjasError> {
+        self.batch_norm_backward_impl(
+            input,
+            weight,
+            saved_mean,
+            saved_invstd,
+            grad_output,
+            training,
+        )
+    }
+
+    fn attention_forward(
+        &self,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        opts: AttentionOpts<'_>,
+    ) -> Result<Tensor, OjasError> {
+        self.attention_forward_impl(q, k, v, opts)
+    }
+
+    fn attention_forward_saving(
+        &self,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        opts: AttentionOpts<'_>,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        self.attention_forward_saving_impl(q, k, v, opts)
+    }
+
+    fn attention_backward(
+        &self,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        output: &Tensor,
+        lse: &Tensor,
+        grad_output: &Tensor,
+        opts: AttentionOpts<'_>,
+        bias_grad: bool,
+    ) -> Result<AttentionGrad, OjasError> {
+        self.attention_backward_impl(q, k, v, output, lse, grad_output, opts, bias_grad)
+    }
+
+    fn conv2d_forward(
+        &self,
+        input: &Tensor,
+        weight: &Tensor,
+        bias: Option<&Tensor>,
+        params: Conv2dParams,
+    ) -> Result<Tensor, OjasError> {
+        self.conv2d_forward_impl(input, weight, bias, params)
+    }
+
+    fn conv2d_backward(
+        &self,
+        input: &Tensor,
+        weight: &Tensor,
+        bias: Option<&Tensor>,
+        grad_output: &Tensor,
+        params: Conv2dParams,
+    ) -> Result<ConvGrad, OjasError> {
+        self.conv2d_backward_impl(input, weight, bias, grad_output, params)
+    }
+
+    fn conv_transpose2d_forward(
+        &self,
+        input: &Tensor,
+        weight: &Tensor,
+        bias: Option<&Tensor>,
+        params: ConvTranspose2dParams,
+    ) -> Result<Tensor, OjasError> {
+        self.conv_transpose2d_forward_impl(input, weight, bias, params)
+    }
+
+    fn conv_transpose2d_backward(
+        &self,
+        input: &Tensor,
+        weight: &Tensor,
+        bias: Option<&Tensor>,
+        grad_output: &Tensor,
+        params: ConvTranspose2dParams,
+    ) -> Result<ConvGrad, OjasError> {
+        self.conv_transpose2d_backward_impl(input, weight, bias, grad_output, params)
+    }
+
+    fn max_pool2d_forward(
+        &self,
+        input: &Tensor,
+        kernel: [usize; 2],
+        stride: [usize; 2],
+    ) -> Result<Tensor, OjasError> {
+        self.max_pool2d_forward_impl(input, kernel, stride)
+    }
+
+    fn max_pool2d_backward(
+        &self,
+        input: &Tensor,
+        grad_output: &Tensor,
+        kernel: [usize; 2],
+        stride: [usize; 2],
+    ) -> Result<Tensor, OjasError> {
+        self.max_pool2d_backward_impl(input, grad_output, kernel, stride)
+    }
+
+    fn avg_pool2d_forward(
+        &self,
+        input: &Tensor,
+        kernel: [usize; 2],
+        stride: [usize; 2],
+    ) -> Result<Tensor, OjasError> {
+        self.avg_pool2d_forward_impl(input, kernel, stride)
+    }
+
+    fn avg_pool2d_backward(
+        &self,
+        input: &Tensor,
+        grad_output: &Tensor,
+        kernel: [usize; 2],
+        stride: [usize; 2],
+    ) -> Result<Tensor, OjasError> {
+        self.avg_pool2d_backward_impl(input, grad_output, kernel, stride)
+    }
+
+    fn interpolate_bilinear_forward(
+        &self,
+        input: &Tensor,
+        out_size: [usize; 2],
+        align_corners: bool,
+    ) -> Result<Tensor, OjasError> {
+        self.interpolate_bilinear_forward_impl(input, out_size, align_corners)
+    }
+
+    fn interpolate_bilinear_backward(
+        &self,
+        input: &Tensor,
+        grad_output: &Tensor,
+        align_corners: bool,
+    ) -> Result<Tensor, OjasError> {
+        self.interpolate_bilinear_backward_impl(input, grad_output, align_corners)
+    }
+
+    fn rope_interleaved_forward(
+        &self,
+        x: &Tensor,
+        cos: &Tensor,
+        sin: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        self.rope_interleaved_forward_impl(x, cos, sin)
+    }
+
+    fn rope_interleaved_backward(
+        &self,
+        grad_output: &Tensor,
+        cos: &Tensor,
+        sin: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        self.rope_interleaved_backward_impl(grad_output, cos, sin)
+    }
 }
 
 #[cfg(test)]
@@ -4318,11 +4855,11 @@ mod tests {
             .upload(&Tensor::from_f32(&[1.0, f32::NAN], &[2], &budget).unwrap())
             .unwrap();
         let buf = raw_of(&bad);
-        for id in [1, 31, 32, 33, 63, FAULT_OPS] {
+        for id in [1, 31, 32, 33, 63, 64, 65, 95, 96, 97, 127, FAULT_OPS] {
             raise_as(&gpu, id, &buf, 2);
             gpu.ctx.sync().unwrap();
             let (bits, first) = gpu.ctx.take_faults();
-            assert_eq!(bits, 1u64 << (id - 1), "id {id}: mask {bits:#x}");
+            assert_eq!(bits, 1u128 << (id - 1), "id {id}: mask {bits:#x}");
             assert_eq!(first, id, "id {id}");
         }
         // Every read released exactly what it saw: nothing is held over.
@@ -4345,7 +4882,7 @@ mod tests {
         raise_as(&a, id, &raw_of(&bad), 2);
         // A's read observes the fault and hands it to A.
         let seen = a.ctx.sync_observed().unwrap();
-        assert_eq!(seen, (1u64 << (id - 1), id));
+        assert_eq!(seen, (1u128 << (id - 1), id));
         // Another clone syncs before A reports: the observation is A's, not
         // shared, so B is not told it and the pair holds nothing to take.
         let other = std::thread::scope(|s| s.spawn(|| b.sync()).join().unwrap());
@@ -4457,9 +4994,9 @@ mod tests {
             .upload(&Tensor::from_f32(&[1.0, f32::NAN], &[2], &budget).unwrap())
             .unwrap();
         let buf = raw_of(&bad);
-        let ids = [1u32, 9, 33, 64];
+        let ids = [1u32, 9, 33, 64, 65, 97, 128];
         let done = AtomicBool::new(false);
-        let mut reports: Vec<(u64, u32)> = Vec::new();
+        let mut reports: Vec<(u128, u32)> = Vec::new();
         std::thread::scope(|s| {
             let syncers: Vec<_> = (0..3)
                 .map(|_| {
@@ -4495,12 +5032,12 @@ mod tests {
         });
         gpu.ctx.sync().unwrap();
         reports.push(gpu.ctx.take_faults());
-        let raised: u64 = ids.iter().fold(0, |m, id| m | 1u64 << (id - 1));
-        let mut union = 0u64;
+        let raised: u128 = ids.iter().fold(0, |m, id| m | 1u128 << (id - 1));
+        let mut union = 0u128;
         for (bits, first) in reports {
             assert_eq!(bits == 0, first == 0, "torn pair ({bits:#x}, {first})");
             if first != 0 {
-                assert_ne!(bits & (1u64 << (first - 1)), 0, "{first} not in {bits:#x}");
+                assert_ne!(bits & (1u128 << (first - 1)), 0, "{first} not in {bits:#x}");
             }
             assert_eq!(bits & !raised, 0, "a fault nobody raised: {bits:#x}");
             union |= bits;
@@ -4633,7 +5170,7 @@ mod tests {
             .upload(&Tensor::from_f32(&[0.0; 8], &[8], &budget).unwrap())
             .unwrap();
         let mut job = gpu.ctx.job(&gpu.budget, CAST.fault_id());
-        let status = job.scratch(16).unwrap();
+        let status = job.scratch(HOLD_SLOT_BYTES).unwrap();
         job.local_fault(&status);
         job.dispatch(&CHECK_FINITE, &[4], &[&raw_of(&src)], (1, 1, 1))
             .unwrap();
@@ -4669,7 +5206,7 @@ mod tests {
         let p = up(&[1.0, 2.0]);
         let m = up(&[3.0, 4.0]);
         let mut job = gpu.ctx.job(&gpu.budget, CAST.fault_id());
-        let status = job.scratch(16).unwrap();
+        let status = job.scratch(HOLD_SLOT_BYTES).unwrap();
         job.local_fault(&status);
         job.dispatch(&CHECK_FINITE, &[2], &[&raw_of(&new_p)], (1, 1, 1))
             .unwrap();
@@ -5144,6 +5681,11 @@ fn select_gemm_path(
         GemmPath::PortableSmall
     }
 }
+
+mod general_attn;
+mod sam;
+mod spatial;
+mod spatial_norm;
 
 #[cfg(test)]
 mod adv757b;
