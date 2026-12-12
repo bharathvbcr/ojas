@@ -804,6 +804,31 @@ fn stress_cuda_and_every_unknown_device_are_refused_on_every_entry_point() {
             .expect_err("a session was created");
             if device == load::DEVICE_CUDA {
                 assert_eq!(err, load::CUDA_REFUSED, "{op}");
+            } else if device == load::DEVICE_HIP {
+                assert!(
+                    err.contains("HIP")
+                        || err.contains("hip")
+                        || err.contains("Hip")
+                        || (op == "resume" && cfg!(feature = "hip") && err.contains("numerics")),
+                    "{op}: expected HIP refusal, got {err}"
+                );
+            } else if device == load::DEVICE_TPU {
+                assert!(
+                    err.contains("TPU")
+                        || err.contains("tpu")
+                        || err.contains("Tpu")
+                        || (op == "resume" && cfg!(feature = "tpu") && err.contains("numerics")),
+                    "{op}: expected TPU refusal, got {err}"
+                );
+            } else if device == load::DEVICE_TRAINIUM {
+                assert!(
+                    err.contains("Trainium")
+                        || err.contains("trainium")
+                        || (op == "resume"
+                            && cfg!(feature = "trainium")
+                            && err.contains("numerics")),
+                    "{op}: expected Trainium refusal, got {err}"
+                );
             } else {
                 assert_eq!(err, format!("load: unknown device {device}"), "{op}");
             }

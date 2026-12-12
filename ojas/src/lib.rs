@@ -113,9 +113,17 @@ pub use ojas_wgpu as wgpu;
 #[cfg(feature = "metal")]
 pub use ojas_metal as metal;
 
-/// Optional HIP probe (`hip` feature).
+/// Optional AMD ROCm/HIP backend (`hip` feature).
 #[cfg(feature = "hip")]
 pub use ojas_hip as hip;
+
+/// Optional Google TPU backend (`tpu` feature).
+#[cfg(feature = "tpu")]
+pub use ojas_tpu as tpu;
+
+/// Optional AWS Trainium backend (`trainium` feature).
+#[cfg(feature = "trainium")]
+pub use ojas_trainium as trainium;
 
 /// Unified prelude for researchers and application code.
 ///

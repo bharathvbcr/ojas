@@ -52,6 +52,51 @@ pub fn open_wgpu(
     )
 }
 
+/// Open a [`ojas_hip::HipBackend`] charging `budget`, polling `check` as
+/// [`open_metal`] does.
+#[cfg(feature = "hip")]
+pub fn open_hip(
+    budget: Budget,
+    check: impl FnMut() -> Result<(), String>,
+) -> Result<ojas_hip::HipBackend, String> {
+    open_on_thread(
+        "hip",
+        move || ojas_hip::HipBackend::open(budget).map_err(|err| crate::device_error("hip", &err)),
+        check,
+    )
+}
+
+/// Open a [`ojas_tpu::TpuBackend`] charging `budget`, polling `check` as
+/// [`open_metal`] does.
+#[cfg(feature = "tpu")]
+pub fn open_tpu(
+    budget: Budget,
+    check: impl FnMut() -> Result<(), String>,
+) -> Result<ojas_tpu::TpuBackend, String> {
+    open_on_thread(
+        "tpu",
+        move || ojas_tpu::TpuBackend::open(budget).map_err(|err| crate::device_error("tpu", &err)),
+        check,
+    )
+}
+
+/// Open a [`ojas_trainium::TrainiumBackend`] charging `budget`, polling `check` as
+/// [`open_metal`] does.
+#[cfg(feature = "trainium")]
+pub fn open_trainium(
+    budget: Budget,
+    check: impl FnMut() -> Result<(), String>,
+) -> Result<ojas_trainium::TrainiumBackend, String> {
+    open_on_thread(
+        "trainium",
+        move || {
+            ojas_trainium::TrainiumBackend::open(budget)
+                .map_err(|err| crate::device_error("trainium", &err))
+        },
+        check,
+    )
+}
+
 /// Open the backend of a registered external provider charging `budget`,
 /// polling `check` as [`open_metal`] does, so a cancelled load returns
 /// without waiting for the provider's device to initialize.

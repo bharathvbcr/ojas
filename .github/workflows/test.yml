@@ -24,6 +24,18 @@ on:
       tessl_ref:
         description: tessl ref
         default: main
+      run_rocm_parity:
+        description: Run ROCm/HIP hardware parity tests on a self-hosted ROCm runner
+        type: boolean
+        default: false
+      run_tpu_parity:
+        description: Run Cloud TPU hardware parity tests on a self-hosted TPU runner
+        type: boolean
+        default: false
+      run_trainium_parity:
+        description: Run AWS Trainium hardware parity tests on a self-hosted Trainium runner
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -272,7 +284,7 @@ jobs:
         run: PKG_CONFIG_PATH="$PWD/${{ matrix.pc }}" go test -a -tags gusset_pkgconfig -count=1 -timeout 20m ./...
 
   gpu-compile:
-    name: HIP compile-only
+    name: HIP / TPU / Trainium compile & unit tests
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -293,11 +305,106 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal --component clippy
           rustup default stable
-      - name: ojas-hip, default features
-        # hip-runtime-sys 0.1.2 panics in its build script when
-        # hip/hip_runtime_api.h is absent, so the hip feature is not built.
+      - name: ojas-hip, default and hip features
+        # ojas-hip dynamically loads libamdhip64.so/libhiprtc.so/librocblas.so at
+        # runtime, so both default and `--features hip` build and unit-test on
+        # GPU-less runners without ROCm headers.
         working-directory: ${{ env.OJAS }}
-        run: cargo check -p ojas-hip --all-targets
+        run: |
+          cargo clippy -p ojas-hip --all-targets -- -D warnings
+          cargo clippy -p ojas-hip --features hip --all-targets -- -D warnings
+          cargo test -p ojas-hip
+          cargo test -p ojas-hip --features hip --test parity
+      - name: ojas-tpu, default and tpu features
+        # ojas-tpu dynamically loads libtpu.so via PJRT C API at runtime.
+        working-directory: ${{ env.OJAS }}
+        run: |
+          cargo clippy -p ojas-tpu --all-targets -- -D warnings
+          cargo clippy -p ojas-tpu --features tpu --all-targets -- -D warnings
+          cargo test -p ojas-tpu
+          cargo test -p ojas-tpu --features tpu
+      - name: ojas-trainium, default and trainium features
+        # ojas-trainium dynamically loads libnrt.so via AWS Neuron Runtime at runtime.
+        working-directory: ${{ env.OJAS }}
+        run: |
+          cargo clippy -p ojas-trainium --all-targets -- -D warnings
+          cargo clippy -p ojas-trainium --features trainium --all-targets -- -D warnings
+          cargo test -p ojas-trainium
+          cargo test -p ojas-trainium --features trainium
+      - name: ojas-capi and ojas with hip, tpu, trainium features
+        working-directory: ${{ env.OJAS }}
+        run: |
+          cargo clippy -p ojas-capi --features "hip tpu trainium" --all-targets -- -D warnings
+          cargo clippy -p ojas --features "hip tpu trainium" --all-targets -- -D warnings
+
+  rocm-parity:
+    name: ROCm/HIP hardware parity (self-hosted)
+    if: github.event_name == 'workflow_dispatch' && inputs.run_rocm_parity
+    runs-on: [self-hosted, linux, rocm]
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          path: code/research/ojas
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: bharathvbcr/gusset
+          ref: ${{ env.GUSSET_REF }}
+          path: code/devtools/gusset
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: bharathvbcr/tessl
+          ref: ${{ env.TESSL_REF }}
+          path: code/research/tessl
+      - name: HIP CPU-parity suite
+        working-directory: ${{ env.OJAS }}
+        run: cargo test -p ojas-hip --features hip --release -- --ignored --test-threads=1
+
+  tpu-parity:
+    name: Cloud TPU hardware parity (self-hosted)
+    if: github.event_name == 'workflow_dispatch' && inputs.run_tpu_parity
+    runs-on: [self-hosted, linux, tpu]
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          path: code/research/ojas
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: bharathvbcr/gusset
+          ref: ${{ env.GUSSET_REF }}
+          path: code/devtools/gusset
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: bharathvbcr/tessl
+          ref: ${{ env.TESSL_REF }}
+          path: code/research/tessl
+      - name: TPU CPU-parity suite
+        working-directory: ${{ env.OJAS }}
+        run: cargo test -p ojas-tpu --features tpu --release -- --ignored --test-threads=1
+
+  trainium-parity:
+    name: AWS Trainium hardware parity (self-hosted)
+    if: github.event_name == 'workflow_dispatch' && inputs.run_trainium_parity
+    runs-on: [self-hosted, linux, trainium]
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          path: code/research/ojas
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: bharathvbcr/gusset
+          ref: ${{ env.GUSSET_REF }}
+          path: code/devtools/gusset
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: bharathvbcr/tessl
+          ref: ${{ env.TESSL_REF }}
+          path: code/research/tessl
+      - name: Trainium CPU-parity suite
+        working-directory: ${{ env.OJAS }}
+        run: cargo test -p ojas-trainium --features trainium --release -- --ignored --test-threads=1
 
   msrv:
     name: MSRV (the rust-version Cargo.toml declares)

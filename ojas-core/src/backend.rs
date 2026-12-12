@@ -22,6 +22,8 @@ pub enum BackendId {
     Wgpu,
     Cuda,
     Hip,
+    Tpu,
+    Trainium,
 }
 
 /// Arithmetic contract a backend promises.
@@ -178,13 +180,23 @@ impl GemmProvider {
             (Numerics::Exact, BackendId::Metal) => Self::TesslFixedOrder,
             (
                 Numerics::Exact,
-                BackendId::Cpu | BackendId::Wgpu | BackendId::Cuda | BackendId::Hip,
+                BackendId::Cpu
+                | BackendId::Wgpu
+                | BackendId::Cuda
+                | BackendId::Hip
+                | BackendId::Tpu
+                | BackendId::Trainium,
             ) => Self::CpuReference,
             (Numerics::Fast, BackendId::Metal) => Self::TesslTensorOps,
             (Numerics::Fast, BackendId::Cpu) => Self::cpu_fast(),
-            (Numerics::Fast, BackendId::Wgpu | BackendId::Cuda | BackendId::Hip) => {
-                Self::PortableFast
-            }
+            (
+                Numerics::Fast,
+                BackendId::Wgpu
+                | BackendId::Cuda
+                | BackendId::Hip
+                | BackendId::Tpu
+                | BackendId::Trainium,
+            ) => Self::PortableFast,
         }
     }
 
@@ -5386,6 +5398,8 @@ pub(crate) mod tests {
             BackendId::Wgpu,
             BackendId::Cuda,
             BackendId::Hip,
+            BackendId::Tpu,
+            BackendId::Trainium,
         ];
         for id in ids {
             let exact = GemmProvider::select(Numerics::Exact, id);

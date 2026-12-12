@@ -276,15 +276,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "hip-runtime-sys"
-version = "0.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9e427145324f4d6f206459dc0d8fa36873a4a820ebc529406f19843343f50a0b"
-dependencies = [
- "libc",
-]
-
-[[package]]
 name = "indexmap"
 version = "2.14.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -552,7 +543,9 @@ dependencies = [
  "ojas-io",
  "ojas-metal",
  "ojas-model",
+ "ojas-tpu",
  "ojas-train",
+ "ojas-trainium",
  "ojas-wgpu",
 ]
 
@@ -577,11 +570,14 @@ dependencies = [
  "ojas-cpu",
  "ojas-data",
  "ojas-device",
+ "ojas-hip",
  "ojas-infer",
  "ojas-io",
  "ojas-metal",
  "ojas-model",
  "ojas-test-support",
+ "ojas-tpu",
+ "ojas-trainium",
  "ojas-wgpu",
 ]
 
@@ -642,7 +638,9 @@ dependencies = [
 name = "ojas-hip"
 version = "0.1.0"
 dependencies = [
- "hip-runtime-sys",
+ "libc",
+ "ojas-core",
+ "ojas-cpu",
  "ojas-device",
 ]
 
@@ -762,11 +760,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "ojas-tpu"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "ojas-core",
+ "ojas-cpu",
+ "ojas-device",
+]
+
+[[package]]
 name = "ojas-train"
 version = "0.1.0"
 dependencies = [
  "ojas-core",
  "ojas-io",
+]
+
+[[package]]
+name = "ojas-trainium"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "ojas-core",
+ "ojas-cpu",
+ "ojas-device",
 ]
 
 [[package]]
