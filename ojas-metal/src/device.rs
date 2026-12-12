@@ -2123,7 +2123,10 @@ impl Worker {
             } => {
                 if pointwise {
                     self.conv2d_pointwise(op, [x, w], bias, geom, lane)
-                } else if let Some(precision) = tops_precision(tops, &geom) {
+                } else if let Some(precision) = (lane != Lane::FixedOrder)
+                    .then(|| tops_precision(tops, &geom))
+                    .flatten()
+                {
                     self.conv2d_tops(op, [x, w], bias, geom, precision)
                 } else {
                     self.conv2d(op, [x, w], bias, geom, lane)

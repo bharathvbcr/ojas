@@ -221,6 +221,7 @@ pub struct MetalBackend {
     link: Arc<Link>,
     budget: Budget,
     numerics: Numerics,
+    bf16_accum_override: Option<bool>,
 }
 
 impl fmt::Debug for MetalBackend {
@@ -299,6 +300,7 @@ impl MetalBackend {
             link,
             budget,
             numerics: Numerics::Fast,
+            bf16_accum_override: None,
         })
     }
 
@@ -342,14 +344,17 @@ impl MetalBackend {
         self
     }
 
-    /// Configure this backend's device to run matmul, linear, convolution,
+    /// Return a cloned handle configured to run matmul, linear, convolution,
     /// attention forward, per-head gate and gradient/bias reductions with true
     /// bf16 accumulation (`enabled == true`) or f32 accumulation
-    /// (`enabled == false`), and return a cloned handle. Attention backward is
-    /// not among them: it refuses under this mode with `OjasError::Unsupported`.
+    /// (`enabled == false`), without mutating sibling handles or the shared
+    /// device link. Under [`Numerics::Exact`], [`Self::bf16_accumulation`]
+    /// always returns `false`. Attention backward is not among them: it refuses
+    /// under this mode with `OjasError::Unsupported`.
     pub fn with_bf16_accumulation(&self, enabled: bool) -> Self {
-        self.link.set_bf16_accumulation(enabled);
-        self.clone()
+        let mut handle = self.clone();
+        handle.bf16_accum_override = Some(enabled);
+        handle
     }
 
     /// Enable or disable true bf16 accumulation on this backend's device link.
@@ -358,8 +363,16 @@ impl MetalBackend {
     }
 
     /// Whether this backend runs with true bf16 accumulation.
+    ///
+    /// Always `false` under [`Numerics::Exact`]; otherwise uses this handle's
+    /// [`Self::with_bf16_accumulation`] override if set, falling back to the
+    /// shared device link setting.
     pub fn bf16_accumulation(&self) -> bool {
-        self.link.bf16_accumulation()
+        if self.numerics == Numerics::Exact {
+            return false;
+        }
+        self.bf16_accum_override
+            .unwrap_or_else(|| self.link.bf16_accumulation())
     }
 
     /// Send the convolutions tessl's matrix-unit op covers to it, in the
@@ -647,8 +660,14 @@ impl MetalBackend {
         let dims = conv2d_forward_dims(input, weight, bias, params)?;
         refuse_unsupported_conv2d(OP, &dims)?;
         let geom = conv_geom(OP, &dims)?;
+        let lane = self.lane_of(input, weight);
         // One read of the mode: the route and its charge must agree.
-        let mode = self.conv2d_tensorops();
+        // Fixed-order exact convolutions never take the TensorOps route.
+        let mode = if lane == Lane::FixedOrder {
+            Conv2dTensorOps::Off
+        } else {
+            self.conv2d_tensorops()
+        };
         let tops_elems = if dims.params.groups > 1 {
             None
         } else {
@@ -676,7 +695,6 @@ impl MetalBackend {
             };
             conv2d_fits(OP, &dims, route)?;
         }
-        let lane = self.lane_of(input, weight);
         let (input, weight) = (self.widened(input)?, self.widened(weight)?);
         let bias = bias.map(|b| self.widened(b)).transpose()?;
         let (x, w) = (self.f32(OP, &input)?, self.f32(OP, &weight)?);
@@ -839,13 +857,18 @@ impl MetalBackend {
             }
         }
         let bias = opts.bias.map(|b| self.widened(b)).transpose()?;
+        let no_room = if self.numerics == Numerics::Exact {
+            NoRoom::Refuse
+        } else {
+            NoRoom::Scalar
+        };
         self.attn_forward(
             OP,
             &dims,
             [&q, &k, &v],
             bias.as_ref(),
             (opts.key_lens, opts.scale),
-            NoRoom::Scalar,
+            no_room,
         )
         .map(|(output, _)| output)
     }
@@ -1039,6 +1062,7 @@ impl MetalBackend {
             link: Arc::clone(&self.link),
             budget,
             numerics: self.numerics,
+            bf16_accum_override: self.bf16_accum_override,
         }
     }
 
@@ -1478,7 +1502,8 @@ impl MetalBackend {
         let _scratch = match self.reserve(op, scratch) {
             Ok(held) => held,
             Err(OjasError::CapacityExceeded { .. })
-                if dims.head_dim <= METAL_MAX_GENERAL_HEAD_DIM as usize =>
+                if self.numerics != Numerics::Exact
+                    && dims.head_dim <= METAL_MAX_GENERAL_HEAD_DIM as usize =>
             {
                 return Ok(None)
             }
@@ -3948,13 +3973,18 @@ impl BackendModule for MetalBackend {
             }
         }
         let bias = opts.bias.map(|b| self.widened(b)).transpose()?;
+        let no_room = if self.numerics == Numerics::Exact {
+            NoRoom::Refuse
+        } else {
+            NoRoom::Scalar
+        };
         self.attn_forward(
             OP,
             &dims,
             [&q, &k, &v],
             bias.as_ref(),
             (opts.key_lens, opts.scale),
-            NoRoom::Scalar,
+            no_room,
         )
         .map(|(output, _)| output)
     }
@@ -5465,8 +5495,8 @@ mod tests {
         assert_eq!(
             named,
             [
-                ("backend.rs".to_string(), 1),
-                ("device.rs".to_string(), 8),
+                ("backend.rs".to_string(), 2),
+                ("device.rs".to_string(), 9),
                 ("link.rs".to_string(), 2),
             ],
             "FixedOrder is named in new places: is it a new route? update the docs"
