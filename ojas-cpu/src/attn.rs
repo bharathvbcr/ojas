@@ -33,9 +33,6 @@ pub(crate) mod general;
 /// Work units ([`Dims::work`]) per pool task. A pass with fewer than two
 /// tasks' worth stays on the calling thread.
 pub(crate) const TASK_WORK: usize = 1 << 20;
-/// The blocked fast path runs above this sequence length (measured break-even
-/// on CPU: above 64 positions, blocked GEMM wins combined fwd+bwd).
-const FLASH_MIN_TIME: usize = 64;
 /// Target task count for per-row backward chunking when work reaches the pool
 /// threshold. Fixed by shape alone (never by `exec.pool.threads()`), so
 /// `Numerics::Exact` is bit-identical across every thread count.
@@ -85,8 +82,20 @@ pub(crate) fn causal_sdpa_forward(
     if dims.time == 0 || dims.dim == 0 || q_len == 0 {
         return Ok(());
     }
-    if exec.numerics == Numerics::Fast && dims.time > FLASH_MIN_TIME {
-        return flash::forward(op, budget, exec, [q, k, v], dims, [out, lse]);
+    if exec.numerics == Numerics::Fast {
+        let extras = general::Extras {
+            bias: None,
+            key_lens: None,
+        };
+        return flash::forward(
+            op,
+            budget,
+            exec,
+            [q, k, v],
+            extras,
+            general::Geom::from_sdpa(dims),
+            [out, lse],
+        );
     }
     let heads = dims.batch * dims.heads;
     let work = dims.work();
@@ -523,8 +532,20 @@ pub(crate) fn causal_sdpa_backward(
     if dims.time == 0 || dims.dim == 0 || q_len == 0 {
         return Ok(());
     }
-    if exec.numerics == Numerics::Fast && dims.time > FLASH_MIN_TIME {
-        return flash::backward(op, budget, exec, [q, k, v, lse, grad_y], dims, [gq, gk, gv]);
+    if exec.numerics == Numerics::Fast {
+        let extras = general::Extras {
+            bias: None,
+            key_lens: None,
+        };
+        return flash::backward(
+            op,
+            budget,
+            exec,
+            [q, k, v, lse, grad_y],
+            extras,
+            general::Geom::from_sdpa(dims),
+            [gq, gk, gv],
+        );
     }
     let d = dims;
     let work = d.work();

@@ -14,14 +14,16 @@
 
 /* MPP's type matching rejects const element types; nothing here writes Q,
    K, V or dO. */
-#define AGB_INPUTS                                                            \
-    const_cast<device float *>(q), const_cast<device float *>(k),             \
-    const_cast<device float *>(v), const_cast<device float *>(dout)
+#define AGB_INPUTS(T)                                                         \
+    const_cast<device T *>((device const T *)q),                              \
+    const_cast<device T *>((device const T *)k),                              \
+    const_cast<device T *>((device const T *)v),                              \
+    const_cast<device T *>((device const T *)dout)
 
 #define OJAS_ATTN_GEN_BWD(DM)                                                 \
 kernel void ojas_attn_gen_bwd_dq_d##DM(                                       \
-    device const float *q [[buffer(0)]], device const float *k [[buffer(1)]], \
-    device const float *v [[buffer(2)]], device const float *dout [[buffer(3)]], \
+    device const void *q [[buffer(0)]], device const void *k [[buffer(1)]],   \
+    device const void *v [[buffer(2)]], device const void *dout [[buffer(3)]], \
     device const float *lse [[buffer(4)]], device const float *dvec [[buffer(5)]], \
     device const float *bias [[buffer(6)]], device const uint *lens [[buffer(7)]], \
     device float *dq [[buffer(8)]],                                           \
@@ -36,16 +38,24 @@ kernel void ojas_attn_gen_bwd_dq_d##DM(                                       \
 {                                                                             \
     threadgroup float S[ATT_BQ * ATT_BK];                                     \
     threadgroup float dP[ATT_BQ * ATT_BK];                                    \
+    threadgroup bfloat dS_bf[ATT_BQ * ATT_BK];                                \
     threadgroup float r0[ATT_BQ];                                             \
     threadgroup float r1[ATT_BQ];                                             \
-    agb_dq_body<DM>(AGB_INPUTS, lse, dvec, bias, lens, dq,                    \
-                    AgbMask{Tq, Tk, W, R, flags}, D, H, rep,                  \
-                    AgbBias{bias_b, bias_h, bias_q}, scale, tgpig, tid,       \
-                    S, dP, r0, r1);                                           \
+    if (ATTN_BWD_FC_INPUT_DTYPE == 1u) {                                      \
+        agb_dq_body<DM, bfloat>(AGB_INPUTS(bfloat), lse, dvec, bias, lens, dq, \
+                                AgbMask{Tq, Tk, W, R, flags}, D, H, rep,      \
+                                AgbBias{bias_b, bias_h, bias_q}, scale,       \
+                                tgpig, tid, S, dP, dS_bf, r0, r1);            \
+    } else {                                                                  \
+        agb_dq_body<DM, float>(AGB_INPUTS(float), lse, dvec, bias, lens, dq,  \
+                               AgbMask{Tq, Tk, W, R, flags}, D, H, rep,       \
+                               AgbBias{bias_b, bias_h, bias_q}, scale,        \
+                               tgpig, tid, S, dP, S, r0, r1);                 \
+    }                                                                         \
 }                                                                             \
 kernel void ojas_attn_gen_bwd_dkv_d##DM(                                      \
-    device const float *q [[buffer(0)]], device const float *k [[buffer(1)]], \
-    device const float *v [[buffer(2)]], device const float *dout [[buffer(3)]], \
+    device const void *q [[buffer(0)]], device const void *k [[buffer(1)]],   \
+    device const void *v [[buffer(2)]], device const void *dout [[buffer(3)]], \
     device const float *lse [[buffer(4)]], device const float *dvec [[buffer(5)]], \
     device const float *bias [[buffer(6)]], device const uint *lens [[buffer(7)]], \
     device float *dk [[buffer(8)]], device float *dv [[buffer(9)]],           \
@@ -60,16 +70,25 @@ kernel void ojas_attn_gen_bwd_dkv_d##DM(                                      \
 {                                                                             \
     threadgroup float Pt[ATT_BQ * ATT_BK];                                    \
     threadgroup float dSt[ATT_BQ * ATT_BK];                                   \
+    threadgroup bfloat Pt_bf[ATT_BQ * ATT_BK];                                \
+    threadgroup bfloat dSt_bf[ATT_BQ * ATT_BK];                               \
     threadgroup float c0[ATT_BQ];                                             \
     threadgroup float c1[ATT_BQ];                                             \
-    agb_dkv_body<DM>(AGB_INPUTS, lse, dvec, bias, lens, dk, dv,               \
-                     AgbMask{Tq, Tk, W, R, flags}, D, H, rep,                 \
-                     AgbBias{bias_b, bias_h, bias_q}, scale, tgpig, tid,      \
-                     Pt, dSt, c0, c1);                                        \
+    if (ATTN_BWD_FC_INPUT_DTYPE == 1u) {                                      \
+        agb_dkv_body<DM, bfloat>(AGB_INPUTS(bfloat), lse, dvec, bias, lens,   \
+                                 dk, dv, AgbMask{Tq, Tk, W, R, flags}, D, H,  \
+                                 rep, AgbBias{bias_b, bias_h, bias_q}, scale, \
+                                 tgpig, tid, Pt, dSt, Pt_bf, dSt_bf, c0, c1); \
+    } else {                                                                  \
+        agb_dkv_body<DM, float>(AGB_INPUTS(float), lse, dvec, bias, lens,     \
+                                dk, dv, AgbMask{Tq, Tk, W, R, flags}, D, H,   \
+                                rep, AgbBias{bias_b, bias_h, bias_q}, scale,  \
+                                tgpig, tid, Pt, dSt, Pt, dSt, c0, c1);        \
+    }                                                                         \
 }                                                                             \
 kernel void ojas_attn_gen_bwd_dbias_d##DM(                                    \
-    device const float *q [[buffer(0)]], device const float *k [[buffer(1)]], \
-    device const float *v [[buffer(2)]], device const float *dout [[buffer(3)]], \
+    device const void *q [[buffer(0)]], device const void *k [[buffer(1)]],   \
+    device const void *v [[buffer(2)]], device const void *dout [[buffer(3)]], \
     device const float *lse [[buffer(4)]], device const float *dvec [[buffer(5)]], \
     device const float *bias [[buffer(6)]], device const uint *lens [[buffer(7)]], \
     device float *dbias [[buffer(8)]],                                        \
@@ -87,10 +106,17 @@ kernel void ojas_attn_gen_bwd_dbias_d##DM(                                    \
     threadgroup float dP[ATT_BQ * ATT_BK];                                    \
     threadgroup float r0[ATT_BQ];                                             \
     threadgroup float r1[ATT_BQ];                                             \
-    agb_dbias_body<DM>(AGB_INPUTS, lse, dvec, bias, lens, dbias,              \
-                       AgbMask{Tq, Tk, W, R, flags}, D, B, H, rep,            \
-                       AgbBias{bias_b, bias_h, bias_q}, scale, tgpig, tid,    \
-                       S, dP, r0, r1);                                        \
+    if (ATTN_BWD_FC_INPUT_DTYPE == 1u) {                                      \
+        agb_dbias_body<DM, bfloat>(AGB_INPUTS(bfloat), lse, dvec, bias, lens, \
+                                   dbias, AgbMask{Tq, Tk, W, R, flags}, D, B, \
+                                   H, rep, AgbBias{bias_b, bias_h, bias_q},   \
+                                   scale, tgpig, tid, S, dP, r0, r1);         \
+    } else {                                                                  \
+        agb_dbias_body<DM, float>(AGB_INPUTS(float), lse, dvec, bias, lens,   \
+                                  dbias, AgbMask{Tq, Tk, W, R, flags}, D, B,  \
+                                  H, rep, AgbBias{bias_b, bias_h, bias_q},    \
+                                  scale, tgpig, tid, S, dP, r0, r1);          \
+    }                                                                         \
 }
 
 OJAS_ATTN_GEN_BWD(16)

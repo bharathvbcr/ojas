@@ -73,8 +73,16 @@ impl Worker {
         attn_plane_fits(op, g.q_len, g.d)?;
         attn_plane_fits(op, g.kv_len, g.d)?;
 
-        let (qv, kv, vv) = (self.view(q)?, self.view(k)?, self.view(v)?);
-        let (ov, lv, gv) = (self.view(o)?, self.view(lse)?, self.view(gy)?);
+        let (qv, kv, vv) = (
+            self.attn_in_view(q, g.bf16_native)?,
+            self.attn_in_view(k, g.bf16_native)?,
+            self.attn_in_view(v, g.bf16_native)?,
+        );
+        let (ov, lv, gv) = (
+            self.view(o)?,
+            self.view(lse)?,
+            self.attn_in_view(gy, g.bf16_native)?,
+        );
         let bv = bias.map(|a| self.view(a)).transpose()?;
         let nv = lens.map(|a| self.view(a)).transpose()?;
         let (q_len, kv_len, d) = (g.q_len as usize, g.kv_len as usize, g.d as usize);
@@ -112,12 +120,12 @@ impl Worker {
         };
         let st = self.status(op)?;
         for (a, x) in [(q, &qv), (k, &kv), (v, &vv)] {
-            self.check_operand(&st, a, x, ST_IN)?;
+            self.check_attn_operand(&st, a, x, g.bf16_native, ST_IN)?;
         }
         if q_n == 0 {
-            for (a, x) in [(o, &ov), (lse, &lv), (gy, &gv)] {
-                self.check_operand(&st, a, x, ST_IN)?;
-            }
+            self.check_operand(&st, o, &ov, ST_IN)?;
+            self.check_operand(&st, lse, &lv, ST_IN)?;
+            self.check_attn_operand(&st, gy, &gv, g.bf16_native, ST_IN)?;
         }
         if let (Some(a), Some(x)) = (bias, bv.as_ref()) {
             self.check_operand(&st, a, x, ST_IN)?;
@@ -125,8 +133,10 @@ impl Worker {
 
         let rows = u32_of(rows_n)?;
         let d_flag = g.d | if self.bf16_accum() { 0x8000_0000 } else { 0 };
-        self.ktg(
+        let bwd_fc = [(4, u32::from(g.bf16_native))];
+        self.ktg_fc(
             "ojas_attn_bwd_dr",
+            &bwd_fc,
             (rows as usize).div_ceil(ATTN_THREADS / 32),
             1,
             ATTN_THREADS,
@@ -180,8 +190,9 @@ impl Worker {
             set_u32(b, bias_q, at + 10);
             set_f32(b, geom.scale, at + 11);
         };
-        self.ktg(
+        self.ktg_fc(
             &format!("ojas_attn_gen_bwd_dq_d{width}"),
+            &bwd_fc,
             q_len.div_ceil(TILE_Q),
             planes,
             ATTN_THREADS,
@@ -191,8 +202,9 @@ impl Worker {
                 mask(b, 9);
             },
         )?;
-        self.ktg(
+        self.ktg_fc(
             &format!("ojas_attn_gen_bwd_dkv_d{width}"),
+            &bwd_fc,
             kv_len.div_ceil(TILE_K),
             planes / g.rep as usize,
             ATTN_THREADS,
@@ -213,8 +225,9 @@ impl Worker {
             } else {
                 bias_planes * q_len.div_ceil(TILE_Q)
             };
-            self.ktg(
+            self.ktg_fc(
                 &format!("ojas_attn_gen_bwd_dbias_d{width}"),
+                &bwd_fc,
                 kv_len.div_ceil(TILE_K),
                 y,
                 ATTN_THREADS,

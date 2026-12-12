@@ -5,9 +5,8 @@
 //! 2. `conv2d_forward` on a `Numerics::Exact` handle always dispatches the
 //!    fixed-order im2col GEMM route even when `Conv2dTensorOps::F16` or
 //!    `Conv2dTensorOps::F32` is active on the link.
-//! 3. `attention_forward` on a `Numerics::Exact` handle fails closed with
-//!    `OjasError::CapacityExceeded` instead of falling back from
-//!    `encoder_attn_forward` or split-K tiled attention to the scalar kernel.
+//! 3. `attention_forward` fails closed with `OjasError::CapacityExceeded`
+//!    instead of falling back from split-K tiled attention to the scalar kernel.
 
 #![cfg(target_os = "macos")]
 
@@ -136,57 +135,28 @@ fn exact_attention_forward_refuses_instead_of_falling_back_under_budget_pressure
     let m = metal();
     let f32s = |n: usize| (n * 4) as u64;
 
-    // Case 1: encoder_attn_forward route (non-causal self-attention, D=64, Tq==Tk).
-    // Budget fits output + lse (general kernel) but not encoder_attn's 4 permuted planes.
-    {
-        let (b, h, t, d) = (1usize, 4usize, 64usize, 64usize);
-        let q = up(&m, &rand(&[b, h, t, d], 301, 1.0));
-        let k = up(&m, &rand(&[b, h, t, d], 302, 1.0));
-        let v = up(&m, &rand(&[b, h, t, d], 303, 1.0));
-        let out_elems = b * h * t * d;
-        let lse_elems = b * h * t;
-        let tight = Budget::new(f32s(out_elems + lse_elems));
-
-        let fast_tight = m.with_budget(tight.clone());
-        let exact_tight = m.with_budget(tight).with_numerics(Numerics::Exact);
-
-        assert!(
-            fast_tight
-                .attention_forward(&q, &k, &v, AttentionOpts::default())
-                .is_ok(),
-            "Fast attention_forward should fall back under tight encoder_attn budget"
-        );
-        let err = exact_tight.attention_forward(&q, &k, &v, AttentionOpts::default());
-        assert!(
-            matches!(err, Err(OjasError::CapacityExceeded { .. })),
-            "Exact attention_forward must return CapacityExceeded instead of falling back from encoder_attn: {err:?}"
-        );
-    }
-
-    // Case 2: split-K tiled route (non-causal, D=16, Tk=256 so xattn_splits > 0).
+    // Unified TensorOps split-K route (non-causal, D=16, Tk=256 so splits > 0).
     // Budget fits output + lse (scalar kernel) but not the split-K partials buffer.
-    {
-        let (b, h, tq, tk, d) = (1usize, 2usize, 8usize, 256usize, 16usize);
-        let q = up(&m, &rand(&[b, h, tq, d], 311, 1.0));
-        let k = up(&m, &rand(&[b, h, tk, d], 312, 1.0));
-        let v = up(&m, &rand(&[b, h, tk, d], 313, 1.0));
-        let out_elems = b * h * tq * d;
-        let lse_elems = b * h * tq;
-        let tight = Budget::new(f32s(out_elems + lse_elems));
+    // Neither Fast nor Exact silently falls back to the scalar kernel.
+    let (b, h, tq, tk, d) = (1usize, 2usize, 8usize, 256usize, 16usize);
+    let q = up(&m, &rand(&[b, h, tq, d], 311, 1.0));
+    let k = up(&m, &rand(&[b, h, tk, d], 312, 1.0));
+    let v = up(&m, &rand(&[b, h, tk, d], 313, 1.0));
+    let out_elems = b * h * tq * d;
+    let lse_elems = b * h * tq;
+    let tight = Budget::new(f32s(out_elems + lse_elems));
 
-        let fast_tight = m.with_budget(tight.clone());
-        let exact_tight = m.with_budget(tight).with_numerics(Numerics::Exact);
+    let fast_tight = m.with_budget(tight.clone());
+    let exact_tight = m.with_budget(tight).with_numerics(Numerics::Exact);
 
-        assert!(
-            fast_tight
-                .attention_forward(&q, &k, &v, AttentionOpts::default())
-                .is_ok(),
-            "Fast attention_forward should fall back to scalar kernel under tight split-K budget"
-        );
-        let err = exact_tight.attention_forward(&q, &k, &v, AttentionOpts::default());
-        assert!(
-            matches!(err, Err(OjasError::CapacityExceeded { .. })),
-            "Exact attention_forward must return CapacityExceeded instead of falling back from split-K: {err:?}"
-        );
-    }
+    let fast_err = fast_tight.attention_forward(&q, &k, &v, AttentionOpts::default());
+    assert!(
+        matches!(fast_err, Err(OjasError::CapacityExceeded { .. })),
+        "Fast attention_forward must return CapacityExceeded instead of falling back from split-K: {fast_err:?}"
+    );
+    let exact_err = exact_tight.attention_forward(&q, &k, &v, AttentionOpts::default());
+    assert!(
+        matches!(exact_err, Err(OjasError::CapacityExceeded { .. })),
+        "Exact attention_forward must return CapacityExceeded instead of falling back from split-K: {exact_err:?}"
+    );
 }
