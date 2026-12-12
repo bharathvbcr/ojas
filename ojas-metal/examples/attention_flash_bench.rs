@@ -593,9 +593,8 @@ mod bench {
                 if r.bf16 {
                     metal.sync().expect("sync");
                     let before = snapshot(&metal);
-                    metal.set_bf16_accumulation(true);
-                    let got = metal.attention_forward_saving_flash(&q, &k, &v, opts());
-                    metal.set_bf16_accumulation(false);
+                    let metal_bf16 = metal.with_bf16_accumulation(true);
+                    let got = metal_bf16.attention_forward_saving_flash(&q, &k, &v, opts());
                     let (bo, bl) = got.expect("bf16 flash");
                     metal.sync().expect("sync");
                     let now = snapshot(&metal);
@@ -855,12 +854,12 @@ mod bench {
                 ));
             }
             if r.bf16 {
+                let metal_bf16 = metal.with_bf16_accumulation(true);
+                let (q, k, v, opts) = (&q, &k, &v, &opts);
                 arms.push((
                     "flash bf16-accum (forced)",
-                    Box::new(|| {
-                        metal.set_bf16_accumulation(true);
-                        let out = metal.attention_forward_saving_flash(&q, &k, &v, opts());
-                        metal.set_bf16_accumulation(false);
+                    Box::new(move || {
+                        let out = metal_bf16.attention_forward_saving_flash(q, k, v, opts());
                         drop(out.expect("bf16 flash"));
                     }),
                 ));

@@ -13,7 +13,7 @@
 
 use std::any::Any;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc};
 
 use ojas_core::{
@@ -701,22 +701,6 @@ pub enum Conv2dTensorOps {
 }
 
 impl Conv2dTensorOps {
-    const fn bits(self) -> u8 {
-        match self {
-            Self::Off => 0,
-            Self::F32 => 1,
-            Self::F16 => 2,
-        }
-    }
-
-    const fn from_bits(b: u8) -> Self {
-        match b {
-            1 => Self::F32,
-            2 => Self::F16,
-            _ => Self::Off,
-        }
-    }
-
     /// `OJAS_METAL_CONV2D_TENSOROPS`: unset or `off` is `Off`; any other value
     /// than `f32` or `f16` is refused, so a typo cannot silently run the old route.
     pub(crate) fn from_env() -> Res<Self> {
@@ -1816,8 +1800,6 @@ pub(crate) struct Link {
     /// ([`check_mem_cap`]). Fixed when the device opens, so it is read
     /// here, on the host, without a command.
     budget_cap: u64,
-    bf16_accum: AtomicBool,
-    conv_tops: AtomicU8,
 }
 
 /// Whether `bytes` may be the memory cap of a device opened with a budget of
@@ -1892,32 +1874,13 @@ impl Link {
         device: DeviceInfo,
         waits: Arc<Waits>,
         budget_cap: u64,
-        conv_tops: Conv2dTensorOps,
     ) -> Self {
         Self {
             tx,
             device,
             waits,
             budget_cap,
-            bf16_accum: AtomicBool::new(false),
-            conv_tops: AtomicU8::new(conv_tops.bits()),
         }
-    }
-
-    pub(crate) fn set_conv2d_tensorops(&self, mode: Conv2dTensorOps) {
-        self.conv_tops.store(mode.bits(), Ordering::Relaxed);
-    }
-
-    pub(crate) fn conv2d_tensorops(&self) -> Conv2dTensorOps {
-        Conv2dTensorOps::from_bits(self.conv_tops.load(Ordering::Relaxed))
-    }
-
-    pub(crate) fn set_bf16_accumulation(&self, on: bool) {
-        self.bf16_accum.store(on, Ordering::Relaxed);
-    }
-
-    pub(crate) fn bf16_accumulation(&self) -> bool {
-        self.bf16_accum.load(Ordering::Relaxed)
     }
 
     /// The budget the device opened with, the bound of a memory cap.
@@ -1970,9 +1933,9 @@ impl Link {
         self.waits.kernel_count(name)
     }
 
-    /// Run `cmd` on the device thread and wait for its result.
+    /// Run `cmd` on the device thread and wait for its result (with `bf16_accum = false`).
     pub(crate) fn call(&self, cmd: Cmd) -> Res<Reply> {
-        self.call_with(cmd, self.bf16_accumulation())
+        self.call_with(cmd, false)
     }
 
     /// Run `cmd` on the device thread with an explicit `bf16_accum` flag.

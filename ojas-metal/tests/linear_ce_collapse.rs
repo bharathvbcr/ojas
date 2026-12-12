@@ -409,8 +409,7 @@ fn ordinary_rows_are_bit_identical_to_the_commit_before() {
 /// and target gradient instead of silently collapsing to 0.0.
 #[test]
 fn bf16_accumulation_recovers_collapse_above_margin_5_55() {
-    let m = metal();
-    m.set_bf16_accumulation(true);
+    let m = metal().with_bf16_accumulation(true);
 
     let vocab = 64usize;
     // Target 0 sets m_run = 0.0 first, so every subsequent exp(-margin) for margin >= 5.55
@@ -494,8 +493,6 @@ fn bf16_accumulation_recovers_collapse_above_margin_5_55() {
     let (loss_1, grad_1) = lce(&m, &[5.0, -3.0, 0.0], 1, &[0, 0, 0], None, (3, 1));
     assert_eq!(loss_1.to_bits(), 0);
     assert!(grad_1.iter().all(|g| g.to_bits() == 0), "{grad_1:?}");
-
-    m.set_bf16_accumulation(false);
 }
 
 /// On large vocabularies under bf16 accumulation, every non-target term `exp(-6.0)`
@@ -505,8 +502,7 @@ fn bf16_accumulation_recovers_collapse_above_margin_5_55() {
 /// and gradients.
 #[test]
 fn bf16_accumulation_large_vocab_collapse_with_other_gt_one() {
-    let m = metal();
-    m.set_bf16_accumulation(true);
+    let m = metal().with_bf16_accumulation(true);
 
     // Case 1: vocab = 8192, target = 0 at margin 6.0: bf16(1.0 + bf16(exp(-6.0))) == 1.0,
     // while f32 `other = 8191 * exp(-6.0) ~ 20.303 > 1.0`.
@@ -566,6 +562,4 @@ fn bf16_accumulation_large_vocab_collapse_with_other_gt_one() {
             lce_grad[target]
         );
     }
-
-    m.set_bf16_accumulation(false);
 }

@@ -10,8 +10,8 @@
 //! forward's validation, the bf16 refusal and the backward's head-dim limit before its forward
 //! (`docs/op-coverage.md`, per-method table). By default every op accumulates in `f32`; callers can
 //! opt into step-by-step IEEE-754 RNE `bf16` accumulation across all GPU
-//! reductions and dot products via [`MetalBackend::with_bf16_accumulation`] or
-//! [`MetalBackend::set_bf16_accumulation`], except attention backward, which
+//! reductions and dot products via [`MetalBackend::with_bf16_accumulation`],
+//! except attention backward, which
 //! refuses under that mode with `OjasError::Unsupported`. Its kernels live in
 //! `kernels/ojas_backend.metal`, `kernels/encoder_bwd.metal`,
 //! `kernels/gemma_ops.metal`, `kernels/max_pool.metal`,
@@ -39,7 +39,8 @@ mod memory;
 mod permute;
 
 pub use backend::{
-    MetalBackend, MetalBuffer, METAL_EXACT_OPS, METAL_SUPPORTED_OPS, METAL_TOPK_MAX_K,
+    ExecutionPolicy, MetalBackend, MetalBuffer, METAL_EXACT_OPS, METAL_SUPPORTED_OPS,
+    METAL_TOPK_MAX_K,
 };
 pub use link::{Conv2dTensorOps, UploadCounts, WaitCounts};
 pub use memory::MetalMemory;
