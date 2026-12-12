@@ -178,14 +178,42 @@ fn wgpu_adam_and_rmsprop_match_cpu_fast() {
         "rmsprop",
     );
 
-    // Non-finite refusal is transactional
+    // Non-finite refusal is transactional and reported on sync (wgpu deferred fault contract)
     let bad_g = gpu
         .upload(&Tensor::from_f32(&[0.1, f32::NAN, 0.2, 0.3], &[4], gpu.budget()).unwrap())
         .unwrap();
     let before = gpu.download(&gp).unwrap().to_f32_vec().unwrap();
-    let err = gpu
-        .sgd_step(&mut gp, &bad_g, None, 1, SgdConfig::new(0.1))
-        .unwrap_err();
-    assert!(matches!(err, OjasError::NonFinite { .. }), "got {err:?}");
+    gpu.sgd_step(&mut gp, &bad_g, None, 1, SgdConfig::new(0.1))
+        .expect("wgpu reports non-finite faults on sync");
+    let err = gpu.sync().unwrap_err();
+    assert!(
+        matches!(err, OjasError::NonFinite { op: "sgd_step" }),
+        "got {err:?}"
+    );
+    assert_eq!(gpu.download(&gp).unwrap().to_f32_vec().unwrap(), before);
+
+    gpu.adam_step(&mut gp, &bad_g, &mut gm1, &mut gm2, 1, acfg)
+        .expect("wgpu reports non-finite faults on sync");
+    let err = gpu.sync().unwrap_err();
+    assert!(
+        matches!(err, OjasError::NonFinite { op: "adam_step" }),
+        "got {err:?}"
+    );
+    assert_eq!(gpu.download(&gp).unwrap().to_f32_vec().unwrap(), before);
+
+    gpu.rmsprop_step(
+        &mut gp,
+        &bad_g,
+        &mut gsq,
+        Some(&mut gmom),
+        Some(&mut ggavg),
+        rcfg,
+    )
+    .expect("wgpu reports non-finite faults on sync");
+    let err = gpu.sync().unwrap_err();
+    assert!(
+        matches!(err, OjasError::NonFinite { op: "rmsprop_step" }),
+        "got {err:?}"
+    );
     assert_eq!(gpu.download(&gp).unwrap().to_f32_vec().unwrap(), before);
 }
