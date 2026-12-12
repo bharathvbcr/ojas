@@ -9,7 +9,7 @@
 ```mermaid
 flowchart TD
     subgraph Storage["On-Disk Dataset Sources"]
-        FineWeb["FineWeb Binary Files (.bin)\n- 256-byte header with magic\n- Stream of u16 or u32 token IDs"]
+        FineWeb["FineWeb Binary Files (.bin)\n- 1,024-byte header (256 little-endian i32 words) with magic\n- Stream of u16 or u32 token IDs"]
         RawWindows["Headerless Token Windows (u16 or u32)"]
         Images["Image Datasets\n- MNIST IDX (u8 pixel matrices)\n- CIFAR-10 Binary (3x32x32 CHW u8)"]
     end

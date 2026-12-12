@@ -14,7 +14,7 @@ use ojas_core::{
 use ojas_cpu::{
     CosineSchedule, CpuBackend, HybridOptimizer, HybridParam, LrSchedule, OptimGroup, WsdSchedule,
 };
-use ojas_data::{Batch, TokenBin};
+use ojas_data::Batch;
 use ojas_model::{
     init_params, param_table, ModelSpec, MomentsRef, NonFinitePolicy, TrainConfig, TrainState,
     Trainer, MODEL_FILE, NANOLAB_ADAM_LR, NANOLAB_MATRIX_LR, OPTIM_FILE, STATE_FILE,
@@ -599,8 +599,8 @@ fn autocast_off_matches_a_raw_backend_bit_for_bit() {
     let params = host_params(5);
     let cfg = config(1);
     let batches = one_batch();
-    let (tmp_raw, bin_raw) = token_bin(20_000, 256);
-    let (tmp_wrap, bin_wrap) = token_bin(20_000, 256);
+    let (_tmp_raw, bin_raw) = token_bin(20_000, 256);
+    let (_tmp_wrap, bin_wrap) = token_bin(20_000, 256);
     let mut raw = Trainer::new(exact(1 << 30), ModelSpec::tiny(), &params, bin_raw, cfg).unwrap();
     let mut wrapped = Trainer::new(
         Autocast::new(exact(1 << 30)),
@@ -619,7 +619,6 @@ fn autocast_off_matches_a_raw_backend_bit_for_bit() {
         assert_eq!(a.grad_norm.to_bits(), b.grad_norm.to_bits());
     }
     assert_eq!(snapshot(&raw), snapshot(&wrapped));
-    drop((tmp_raw, tmp_wrap));
 }
 
 /// A bf16 region changes at least one parameter and keeps a finite loss.
@@ -633,8 +632,8 @@ fn autocast_bf16_is_finite_and_moves_a_parameter() {
         ..off
     };
     assert_ne!(off.to_json(), bf16.to_json());
-    let (tmp_off, bin_off) = token_bin(20_000, 256);
-    let (tmp_bf, bin_bf) = token_bin(20_000, 256);
+    let (_tmp_off, bin_off) = token_bin(20_000, 256);
+    let (_tmp_bf, bin_bf) = token_bin(20_000, 256);
     let mut plain = Trainer::new(
         Autocast::new(exact(1 << 30)),
         ModelSpec::tiny(),
@@ -661,7 +660,6 @@ fn autocast_bf16_is_finite_and_moves_a_parameter() {
             a.loss, b.loss
         );
     }
-    drop((tmp_off, tmp_bf));
 }
 
 /// A raw backend has no region. The step refuses and the trainer stays Ready.
@@ -1405,13 +1403,8 @@ fn a_save_after_a_held_timeout_is_the_clean_checkpoint_and_the_run_resumes_exact
     let cdir = TempDir::new();
     clean.save(&cdir.ckpt()).unwrap();
     assert_eq!(ckpt_files(&dirs.ckpt()), ckpt_files(&cdir.ckpt()));
-    let mut resumed = Trainer::resume_from(
-        exact(1 << 30),
-        &dirs.ckpt(),
-        TokenBin::open_headerless(&tmp.path).unwrap(),
-        config(2),
-    )
-    .unwrap();
+    let mut resumed =
+        Trainer::resume_from(exact(1 << 30), &dirs.ckpt(), tmp.reopen(), config(2)).unwrap();
     assert_eq!(snapshot(&resumed), snapshot(&clean));
     for _ in 0..3 {
         resumed.step().unwrap();
