@@ -41,8 +41,7 @@ impl<B: Backend> Qwen35Decoder<B> {
         check_max_seq("Qwen35Decoder::new", spec, max_seq)?;
         let mut eval = Eval::new(backend);
         let params = bind(&mut eval, params)?;
-        let tables =
-            Qwen35Tables::new(spec, max_seq, eval.backend().budget())?.upload(eval.backend())?;
+        let tables = Qwen35Tables::new_on(spec, max_seq, eval.backend())?;
         Ok(Self {
             eval,
             spec: spec.clone(),
@@ -72,7 +71,7 @@ impl<B: Backend> Qwen35Decoder<B> {
             detail: format!("open checkpoint {}: {}", path.display(), e.detail()),
         })?;
         let params = place_hf(&backend, spec, &Arc::new(view), prefix, linears, table)?;
-        let tables = Qwen35Tables::new(spec, max_seq, backend.budget())?.upload(&backend)?;
+        let tables = Qwen35Tables::new_on(spec, max_seq, &backend)?;
         Ok(Self {
             eval: Eval::new(backend),
             spec: spec.clone(),

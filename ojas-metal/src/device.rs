@@ -115,13 +115,13 @@ const NORM_SLOTS: usize = 24;
 const SLAB_SLOTS: usize = 4096;
 /// Fault words in the dequant ring: one 4-byte internal buffer each, because tessl binds its fault
 /// operand at offset 0 and so cannot be handed a slot of the slab. A pending dequant holds its
-/// word until a scan reads it, so the 65th dequant between two waited commits forces one
-/// ([`Wait::FaultRing`]). The ring is 64 against `SLAB_SLOTS` 4096: a step that dequantises more
-/// than 64 matrices between syncs pays one extra waited commit per 64. A caller that runs a whole
-/// step on the dequant (the W3 loader) must count those waits (`WaitCounts::fault_ring`) over the
-/// 2B step. The ring retires when tessl takes an offset-taking fault binding, which would let a
-/// slab slot be passed.
-const DEQUANT_FAULT_WORDS: usize = 64;
+/// word until a scan reads it, so the 513th dequant between two waited commits forces one
+/// ([`Wait::FaultRing`]). The ring is 512 against `SLAB_SLOTS` 4096 (2 KiB of internal buffers):
+/// typical multi-layer dequantisation steps complete between syncs without a mid-step
+/// [`Wait::FaultRing`]. The ring retires when tessl takes an offset-taking fault binding, which
+/// would let a slab slot be passed.
+const DEQUANT_FAULT_WORDS: usize = 512;
+const _: () = assert!(DEQUANT_FAULT_WORDS <= SLAB_SLOTS);
 /// Dispatches between unwaited commits.
 const OVERLAP_DISPATCHES: usize = 256;
 /// Largest upload carried inline (in tessl's constant arena) while work is

@@ -646,6 +646,23 @@ impl ojas_core::HostFold for FirstEach {
     }
 }
 
+/// Writes an owned `Vec<f32>` straight into backend storage via [`ojas_core::upload_from`].
+struct VecF32Source(Vec<f32>);
+
+impl ojas_core::HostSource for VecF32Source {
+    fn write(&mut self, sink: &mut ojas_core::HostSink<'_>) -> Result<(), OjasError> {
+        let ojas_core::HostSink::F32(s) = sink else {
+            return Err(OjasError::Dtype {
+                op: "TapeStepProvider",
+                expected: DType::F32,
+                got: sink.dtype(),
+            });
+        };
+        s.extend(self.0.iter().copied());
+        Ok(())
+    }
+}
+
 /// Collects every lent `F32` window into its own `Vec<f32>`, in argument order.
 struct CollectF32(Vec<Vec<f32>>);
 
@@ -820,7 +837,14 @@ fn run_pass<K: Backend>(
         let m = hidden_flat.len();
         let hv = gather(&mut tape, table, &hidden_flat, &budget)?;
         backend.sync()?;
-        let host = backend.download(tape.value(hv)?)?.to_f32_vec()?;
+        let (mut collected, _) = ojas_core::lend(
+            backend,
+            &[tape.value(hv)?],
+            CollectF32(Vec::with_capacity(1)),
+        )?;
+        let host = collected.0.pop().ok_or_else(|| {
+            contract("lend returned no hidden window for external gradient callback")
+        })?;
         let dh = callback(&hidden_flat, &host)?;
         if dh.len() != m * d {
             return Err(contract(format!(
@@ -1157,7 +1181,7 @@ impl<B: Backend> TapeStepProvider<B> {
             trainable_specs.push(ParamSpec::new(b_name.clone(), &[out_total, rank]));
 
             let start = leaves.len();
-            leaves.push(backend.upload(&site.a).map_err(core_err)?);
+            leaves.push(crate::upload_host_tensor(&backend, &site.a).map_err(core_err)?);
             leaf_names.push(a_name);
             leaf_entry.push(entries.len());
             entries.push(EntryMap {
@@ -1166,7 +1190,7 @@ impl<B: Backend> TapeStepProvider<B> {
             });
             let b_start = leaves.len();
             for (part, b) in site.b.iter().enumerate() {
-                leaves.push(backend.upload(b).map_err(core_err)?);
+                leaves.push(crate::upload_host_tensor(&backend, b).map_err(core_err)?);
                 leaf_names.push(if site.b.len() == 1 {
                     b_name.clone()
                 } else {
@@ -1192,7 +1216,9 @@ impl<B: Backend> TapeStepProvider<B> {
                 // dropped as soon as its upload returns.
                 let host = load_resident_base(&backend, &cfg, config)?;
                 let placed = host
-                    .try_map_base(&mut |t| backend.upload(t), &mut |q| Ok(q.clone()))
+                    .try_map_base(&mut |t| crate::upload_host_tensor(&backend, t), &mut |q| {
+                        Ok(q.clone())
+                    })
                     .map_err(core_err)?;
                 drop(host);
                 (placed, true)
@@ -1325,9 +1351,7 @@ impl<B: Backend> TapeStepProvider<B> {
         if cfg.widest == 0 {
             return Err(contract("the widest sequence is 0 tokens"));
         }
-        let tables = Qwen35Tables::new(&cfg.spec, cfg.widest, backend.budget())
-            .and_then(|t| t.upload(&backend))
-            .map_err(core_err)?;
+        let tables = Qwen35Tables::new_on(&cfg.spec, cfg.widest, &backend).map_err(core_err)?;
         // Each moment is made on the backend (`fill`): no host buffer is
         // zeroed, charged and uploaded beside it, so the open holds one copy
         // of every moment, not two. A backend without `fill` refuses here.
@@ -1765,15 +1789,24 @@ impl<B: Backend> TapeStepProvider<B> {
     }
 
     fn host(&self, t: &Tensor) -> Result<Vec<f32>, StepError> {
-        self.backend
-            .download(t)
-            .and_then(|h| h.to_f32_vec())
-            .map_err(core_err)
+        let (mut collected, _) =
+            ojas_core::lend(&self.backend, &[t], CollectF32(Vec::with_capacity(1)))
+                .map_err(core_err)?;
+        collected
+            .0
+            .pop()
+            .ok_or_else(|| contract("lend returned no tensor window"))
     }
 
     fn device_tensor(&self, values: &[f32], shape: &[usize]) -> Result<Tensor, StepError> {
-        let host = Tensor::from_f32(values, shape, self.backend.budget()).map_err(core_err)?;
-        self.backend.upload(&host).map_err(core_err)
+        ojas_core::upload_from(
+            &self.backend,
+            shape,
+            DType::F32,
+            VecF32Source(values.to_vec()),
+        )
+        .map(|(t, _)| t)
+        .map_err(core_err)
     }
 
     /// One entry's values (or moments) from its leaves' host copies: a fused
