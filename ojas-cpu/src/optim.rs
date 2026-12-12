@@ -769,12 +769,14 @@ const MUON_ROW_BANDS: usize = 6;
 /// kernel is a different result. A product Accelerate would not take for a
 /// single row stays one call.
 ///
-/// Off macOS a whole call is `ojas_simd::sgemm_tile` over the plan's tiles,
-/// which already spreads one product over the pool's threads, and its bits
-/// do not depend on the tiling. Bands there would nest a second set of
-/// spawned threads, each packing into its own buffer that
-/// [`crate::gemm::scratch`] (and so [`muon_scratch`]) does not count, so
-/// every product stays one [`crate::gemm::gemm`] call.
+/// Off macOS a whole call is either vendor CBLAS (`--features cblas`, which
+/// already threads internally, so row bands would oversubscribe the cores) or
+/// `ojas_simd::sgemm_tile` over the plan's tiles (which already spreads one
+/// product over the pool's threads, and its bits do not depend on the tiling).
+/// Bands there would also nest a second set of spawned threads on fallback,
+/// each packing into its own buffer that [`crate::gemm::scratch`] (and so
+/// [`muon_scratch`]) does not count, so every product stays one
+/// [`crate::gemm::gemm`] call.
 fn ns_gemm_out(exec: Exec<'_>, a: Mat<'_>, b: Mat<'_>, c: &mut [f32]) -> Result<(), OjasError> {
     const OP: &str = "muon_ns5_step";
     let (m, k, n) = (a.rows, a.cols, b.cols);

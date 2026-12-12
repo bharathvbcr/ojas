@@ -122,27 +122,35 @@ const PACK_PAR_MIN: usize = 1 << 18;
 /// Multiply-adds at which a Fast product leaves the packed kernel for one
 /// whole `ojas-simd` call.
 ///
-/// On macOS that call is Accelerate. `bench_packed_against_accelerate`
-/// (2026-10-01, M5 Pro, loaded) put the crossover between 4K and 8K
-/// multiply-adds: the two paths tie at 16x16x32, Accelerate is 1.6x faster at
-/// 24x24x24, 5x at 64x64x128 and 27-41x at 1x768x768, where the packed path
-/// re-packs the whole weight for one row. Elsewhere the call is
-/// `sgemm_tile`, which has not been measured against the packed kernel at
-/// small sizes, so the cutoff stays where the packed path starts splitting
-/// tiles across threads (two `TASK_MACS`).
-#[cfg(target_os = "macos")]
+/// On macOS (Accelerate) and on non-macOS builds with `--features cblas`
+/// (OpenBLAS/BLIS/MKL), that call is vendor CBLAS.
+/// `bench_packed_against_accelerate` (2026-10-01, M5 Pro, loaded) put the
+/// crossover between 4K and 8K multiply-adds: the two paths tie at 16x16x32,
+/// Accelerate is 1.6x faster at 24x24x24, 5x at 64x64x128 and 27-41x at
+/// 1x768x768, where the packed path re-packs the whole weight for one row.
+/// Without vendor BLAS the call is `sgemm_tile`, which has not been measured
+/// against the packed kernel at small sizes, so the cutoff stays where the
+/// packed path starts splitting tiles across threads (two `TASK_MACS`).
+#[cfg(any(target_os = "macos", feature = "cblas"))]
 pub const FAST_WHOLE_CALL_MACS: usize = 1 << 13;
-/// See the macOS definition.
-#[cfg(not(target_os = "macos"))]
+/// See the vendor-BLAS definition.
+#[cfg(not(any(target_os = "macos", feature = "cblas")))]
 pub const FAST_WHOLE_CALL_MACS: usize = 2 * TASK_MACS;
+
+/// Minimum multiply-adds per thread before [`simd_tiles_into`] spawns scoped
+/// workers. Each spawned worker pays the `std::thread::scope` spawn cost
+/// (34-70 µs) and allocates a fresh thread-local packing buffer inside
+/// `ojas-simd`, plus output tile windows. Below this per-thread floor,
+/// [`simd_tiles_into`] runs inline on the calling thread.
+const SIMD_TILES_MIN_MACS_PER_THREAD: usize = 2 * TASK_MACS;
 
 #[cfg(test)]
 thread_local! {
-    /// Whole calls entered on this thread: (Accelerate, `sgemm_tile`).
+    /// Whole calls entered on this thread: (vendor BLAS, `sgemm_tile`).
     static WHOLE_CALLS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
 }
 
-/// Whole calls entered on this thread so far: (Accelerate, `sgemm_tile`).
+/// Whole calls entered on this thread so far: (vendor BLAS, `sgemm_tile`).
 #[cfg(test)]
 pub(crate) fn whole_calls() -> (usize, usize) {
     WHOLE_CALLS.with(std::cell::Cell::get)
@@ -150,13 +158,16 @@ pub(crate) fn whole_calls() -> (usize, usize) {
 
 /// `a [m, k] · b [k, n]` under `numerics` bypasses the packed kernel.
 ///
-/// Only a fast CPU provider (Accelerate on macOS, the portable tile elsewhere)
-/// takes that path. Exact selects [`ojas_core::GemmProvider::CpuReference`].
+/// Only a fast CPU provider (Accelerate on macOS, CBLAS when enabled off
+/// macOS, or the portable tile elsewhere) takes that path. Exact selects
+/// [`ojas_core::GemmProvider::CpuReference`].
 pub(crate) fn whole_call(numerics: Numerics, m: usize, k: usize, n: usize) -> bool {
     let provider = ojas_core::GemmProvider::select(numerics, BackendId::Cpu);
     let fast_cpu = matches!(
         provider,
-        ojas_core::GemmProvider::Accelerate | ojas_core::GemmProvider::PortableFast
+        ojas_core::GemmProvider::Accelerate
+            | ojas_core::GemmProvider::Cblas
+            | ojas_core::GemmProvider::PortableFast
     );
     fast_cpu && m.saturating_mul(n).saturating_mul(k) >= FAST_WHOLE_CALL_MACS
 }
@@ -345,11 +356,15 @@ pub(crate) fn gram_out(
             format!("gram output length {} != {len}", c.len()),
         ));
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", feature = "cblas"))]
     if !c.is_empty() && a.cols > 0 && whole_call(exec.numerics, a.rows, a.cols, a.rows) {
         use ojas_simd::SimdError;
         exec.pool.cancel_hook()()?;
-        match ojas_simd::ssyrk_accelerate(a.rows, a.cols, a.data, a.rs, a.cs, c, a.rows) {
+        #[cfg(target_os = "macos")]
+        let res = ojas_simd::ssyrk_accelerate(a.rows, a.cols, a.data, a.rs, a.cs, c, a.rows);
+        #[cfg(all(not(target_os = "macos"), feature = "cblas"))]
+        let res = ojas_simd::ssyrk_cblas(a.rows, a.cols, a.data, a.rs, a.cs, c, a.rows);
+        match res {
             Ok(()) => {
                 #[cfg(test)]
                 WHOLE_CALLS.with(|calls| calls.set((calls.get().0 + 1, calls.get().1)));
@@ -427,12 +442,12 @@ fn gemm_into(
         return Ok(());
     }
     if whole_call(exec.numerics, m, k, n) {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", feature = "cblas"))]
         {
-            // Accelerate cannot be interrupted, so the hook is consulted
+            // Vendor BLAS cannot be interrupted, so the hook is consulted
             // once before the call and not while it runs.
             exec.pool.cancel_hook()()?;
-            if accelerate_into(op, a, b, c, accumulate)? {
+            if vendor_blas_into(op, a, b, c, accumulate)? {
                 return Ok(());
             }
         }
@@ -617,23 +632,23 @@ fn window(init: Option<&[f32]>, n: usize, rows: &Range<usize>, cols: &Range<usiz
     }
 }
 
-/// [`accelerate_into`] over a fresh output. `None` when Accelerate refused.
-#[cfg(all(test, target_os = "macos"))]
-fn accelerate(
+/// [`vendor_blas_into`] over a fresh output. `None` when vendor BLAS refused.
+#[cfg(all(test, any(target_os = "macos", feature = "cblas")))]
+fn vendor_blas(
     op: &'static str,
     a: &Mat,
     b: &Mat,
     len: usize,
 ) -> Result<Option<Vec<f32>>, OjasError> {
     let mut c = vec![0.0f32; len];
-    Ok(accelerate_into(op, a, b, &mut c, false)?.then_some(c))
+    Ok(vendor_blas_into(op, a, b, &mut c, false)?.then_some(c))
 }
 
 /// One `cblas_sgemm` over the whole product, on the calling thread. `false`
-/// (with `c` untouched) when Accelerate cannot address a view, so the caller
+/// (with `c` untouched) when vendor BLAS cannot address a view, so the caller
 /// falls back.
-#[cfg(target_os = "macos")]
-fn accelerate_into(
+#[cfg(any(target_os = "macos", feature = "cblas"))]
+fn vendor_blas_into(
     op: &'static str,
     a: &Mat,
     b: &Mat,
@@ -642,9 +657,15 @@ fn accelerate_into(
 ) -> Result<bool, OjasError> {
     use ojas_simd::SimdError;
     let (m, k, n) = (a.rows, a.cols, b.cols);
-    match ojas_simd::sgemm_accelerate(
+    #[cfg(target_os = "macos")]
+    let res = ojas_simd::sgemm_accelerate(
         m, n, k, a.data, a.rs, a.cs, b.data, b.rs, b.cs, c, n, accumulate,
-    ) {
+    );
+    #[cfg(all(not(target_os = "macos"), feature = "cblas"))]
+    let res = ojas_simd::sgemm_cblas(
+        m, n, k, a.data, a.rs, a.cs, b.data, b.rs, b.cs, c, n, accumulate,
+    );
+    match res {
         Ok(()) => {
             #[cfg(test)]
             WHOLE_CALLS.with(|calls| calls.set((calls.get().0 + 1, calls.get().1)));
@@ -699,7 +720,12 @@ fn simd_tiles_into(
             accumulate,
         )
     };
-    if tiles.count() == 1 {
+    let macs = m.saturating_mul(n).saturating_mul(k);
+    let inline_floor = exec
+        .pool
+        .threads()
+        .saturating_mul(SIMD_TILES_MIN_MACS_PER_THREAD);
+    if tiles.count() == 1 || macs < inline_floor {
         cancel()?;
         return tile(0..m, 0..n, c).map_err(|err| simd_error(op, err));
     }
@@ -1432,7 +1458,7 @@ mod tests {
             for &(m, k, n) in &above {
                 with_layouts(m, k, n, |a, b, label| {
                     let got = gemm("test", exec, a, b).unwrap();
-                    if cfg!(target_os = "macos") {
+                    if cfg!(any(target_os = "macos", feature = "cblas")) {
                         assert_close(
                             &got,
                             &vec![0.0; m * n],
@@ -1450,9 +1476,9 @@ mod tests {
 
     #[test]
     fn whole_call_cutoff_is_fast_only_and_shape_only() {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", feature = "cblas"))]
         assert_eq!(FAST_WHOLE_CALL_MACS, 1 << 13);
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", feature = "cblas")))]
         assert_eq!(FAST_WHOLE_CALL_MACS, 2 * TASK_MACS);
         let c = FAST_WHOLE_CALL_MACS;
         assert!(whole_call(Numerics::Fast, c, 1, 1));
@@ -1522,14 +1548,14 @@ mod tests {
                     } else {
                         0
                     };
-                    let want = if cfg!(target_os = "macos") {
+                    let want = if cfg!(any(target_os = "macos", feature = "cblas")) {
                         (calls, 0)
                     } else {
                         (0, calls)
                     };
                     assert_eq!(
                         made, want,
-                        "{numerics:?} {rows}x{kin}x{nout} threads {threads}: (accelerate, sgemm_tile)"
+                        "{numerics:?} {rows}x{kin}x{nout} threads {threads}: (vendor_blas, sgemm_tile)"
                     );
                 }
             }
@@ -1576,7 +1602,7 @@ mod tests {
                 if !whole_call(Numerics::Fast, r, c, r) {
                     assert_eq!(made, (0, 0), "{what}");
                     assert_eq!(bits(&got), bits(&fast_gemm), "{what}");
-                } else if cfg!(target_os = "macos") {
+                } else if cfg!(any(target_os = "macos", feature = "cblas")) {
                     assert_eq!(made, (1, 0), "{what}");
                     for i in 0..r {
                         for j in 0..r {
@@ -1655,14 +1681,14 @@ mod tests {
             );
             let after = whole_calls();
             let made = (after.0 - before.0, after.1 - before.1);
-            let want_calls = if cfg!(target_os = "macos") {
+            let want_calls = if cfg!(any(target_os = "macos", feature = "cblas")) {
                 (1, 0)
             } else {
                 (0, 1)
             };
             assert_eq!(
                 made, want_calls,
-                "threads {threads}: (accelerate, sgemm_tile)"
+                "threads {threads}: (vendor_blas, sgemm_tile)"
             );
             assert_eq!(bits(&gw), bits(&want_w), "grad_w threads {threads}");
             assert!(gx.iter().all(|v| v.is_finite()), "grad_x threads {threads}");
@@ -1763,8 +1789,8 @@ mod tests {
             "{err:?}"
         );
         let made = calls.load(Ordering::SeqCst);
-        if cfg!(target_os = "macos") {
-            assert_eq!(made, 2, "one check before each Accelerate call");
+        if cfg!(any(target_os = "macos", feature = "cblas")) {
+            assert_eq!(made, 2, "one check before each vendor BLAS call");
         } else {
             assert!(made >= 2, "{made}");
         }
@@ -1800,11 +1826,12 @@ mod tests {
         }
     }
 
-    /// Views Accelerate cannot address (no unit stride on either axis) fall
-    /// back to `sgemm_tile`, which gives the FMA chain.
-    #[cfg(target_os = "macos")]
+    /// Views vendor BLAS cannot address (no unit stride on either axis) fall
+    /// back to `sgemm_tile`, which gives the FMA chain, for both `gemm` and
+    /// `gram_out`.
+    #[cfg(any(target_os = "macos", feature = "cblas"))]
     #[test]
-    fn accelerate_refusal_falls_back_to_sgemm_tile() {
+    fn vendor_blas_refusal_falls_back_to_sgemm_tile() {
         let (m, k, n) = (128usize, 128usize, 128usize);
         assert!(whole_call(Numerics::Fast, m, k, n));
         let (ad, bd) = (random(2 * m * k, 6), random(k * n, 7));
@@ -1816,7 +1843,7 @@ mod tests {
             cs: 2,
         };
         let b = Mat::row_major(&bd, k, n);
-        assert!(accelerate("test", &a, &b, m * n).unwrap().is_none());
+        assert!(vendor_blas("test", &a, &b, m * n).unwrap().is_none());
         let pool = Arc::new(Pool::new(3).unwrap());
         let exec = Exec {
             pool: &pool,
@@ -1827,6 +1854,13 @@ mod tests {
         let after = whole_calls();
         assert_eq!((after.0 - before.0, after.1 - before.1), (0, 1));
         assert_eq!(bits(&got), bits(&naive_fma(&a, &b)));
+
+        let before = whole_calls();
+        let mut gram = vec![f32::NAN; m * m];
+        gram_out("test", exec, &a, &mut gram).unwrap();
+        let after = whole_calls();
+        assert_eq!((after.0 - before.0, after.1 - before.1), (0, 1));
+        assert_eq!(bits(&gram), bits(&naive_fma(&a, &a.t())));
     }
 
     /// A strided copy of a matrix, owned so a [`Mat`] can borrow it.
@@ -2032,8 +2066,8 @@ mod tests {
                         let mut chain = true;
                         for piece in bounds.windows(2) {
                             let (p0, p1) = (piece[0], piece[1]);
-                            chain &=
-                                !(cfg!(target_os = "macos") && whole_call(numerics, m, p1 - p0, n));
+                            chain &= !(cfg!(any(target_os = "macos", feature = "cblas"))
+                                && whole_call(numerics, m, p1 - p0, n));
                             let ap = Mat {
                                 data: &a.data[p0 * a.cs..],
                                 rows: m,
@@ -2251,7 +2285,7 @@ mod tests {
         // products are held to the f64 bound instead, so they count there.
         let fast = if fused { seen[1] } else { seen[1] + seen[2] };
         assert!(seen[0] >= 60 && fast >= 30, "{seen:?}");
-        if cfg!(target_os = "macos") {
+        if cfg!(any(target_os = "macos", feature = "cblas")) {
             assert!(seen[2] >= 15, "{seen:?}");
         }
     }
@@ -2338,7 +2372,7 @@ mod tests {
     /// 6-thread pool and on one thread (the attention blocks' pool-free
     /// `Exec`). Each cell is the minimum over interleaved rounds of the mean
     /// of a batch of calls, so small shapes are not timer-bound.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", feature = "cblas"))]
     #[test]
     #[ignore = "timing sweep; run with --ignored --nocapture --test-threads=1"]
     fn bench_packed_against_accelerate() {
@@ -2405,7 +2439,7 @@ mod tests {
                     let t0 = Instant::now();
                     for _ in 0..iters {
                         c.fill(0.0);
-                        assert!(accelerate_into("bench", &a, &b, &mut c, false).unwrap());
+                        assert!(vendor_blas_into("bench", &a, &b, &mut c, false).unwrap());
                     }
                     accel = accel.min(t0.elapsed().as_secs_f64() / iters as f64);
                     std::hint::black_box(&c);

@@ -28,8 +28,8 @@
 //! This differs from `ojas-cpu`: an FMA chain rounds once per step, and the
 //! Exact tier rounds the product and the sum separately.
 //!
-//! `sgemm_accelerate` and `ssyrk_accelerate` do not follow this
-//! contract. See their docs.
+//! `sgemm_accelerate`, `ssyrk_accelerate`, `sgemm_cblas`, and `ssyrk_cblas`
+//! do not follow this contract. See their docs.
 //!
 //! With the `accelerate` feature on macOS, `vdsp_vmul`, `vdsp_vadd`,
 //! and their append forms call the stride-1 vDSP kernels. Each output is
@@ -134,15 +134,15 @@ pub enum SimdError {
         /// The backend that was requested.
         backend: Backend,
     },
-    /// `sgemm_accelerate` and `ssyrk_accelerate` only: BLAS needs a unit
-    /// stride on one axis and a
+    /// `sgemm_accelerate`, `ssyrk_accelerate`, `sgemm_cblas`, and
+    /// `ssyrk_cblas` only: BLAS needs a unit stride on one axis and a
     /// leading dimension at least the length of the other axis.
     UnsupportedLayout {
         /// The operand BLAS cannot address.
         operand: Operand,
     },
-    /// `sgemm_accelerate` and `ssyrk_accelerate` only: a dimension or
-    /// leading dimension exceeds
+    /// `sgemm_accelerate`, `ssyrk_accelerate`, `sgemm_cblas`, and
+    /// `ssyrk_cblas` only: a dimension or leading dimension exceeds
     /// `i32::MAX`, the largest value CBLAS `int` can hold.
     DimensionTooLarge {
         /// The value that does not fit.
@@ -485,6 +485,61 @@ pub fn sgemm_tile_with(
     }
 }
 
+#[cfg(any(all(feature = "accelerate", target_os = "macos"), feature = "cblas"))]
+#[allow(clippy::too_many_arguments)]
+fn sgemm_blas_impl(
+    m: usize,
+    n: usize,
+    k: usize,
+    a: &[f32],
+    a_rs: usize,
+    a_cs: usize,
+    b: &[f32],
+    b_rs: usize,
+    b_cs: usize,
+    c: &mut [f32],
+    c_rs: usize,
+    accumulate: bool,
+) -> Result<(), SimdError> {
+    let p = layout::Problem::validate(m, n, k, a, a_rs, a_cs, b, b_rs, b_cs, c, c_rs, accumulate)?;
+    if m == 0 || n == 0 {
+        return Ok(());
+    }
+    if k == 0 {
+        gemm::zero_unless_accumulate(&p, c);
+        return Ok(());
+    }
+    let call = layout::BlasCall::from_problem(&p)?;
+    arch::cblas_sgemm(&call, a, b, c);
+    Ok(())
+}
+
+#[cfg(any(all(feature = "accelerate", target_os = "macos"), feature = "cblas"))]
+fn ssyrk_blas_impl(
+    n: usize,
+    k: usize,
+    a: &[f32],
+    a_rs: usize,
+    a_cs: usize,
+    c: &mut [f32],
+    c_rs: usize,
+) -> Result<(), SimdError> {
+    // `Aᵀ` is `a` with the strides swapped, so this is the GEMM
+    // `cblas_sgemm` would run for `A · Aᵀ`, validated the same way.
+    let p = layout::Problem::validate(n, n, k, a, a_rs, a_cs, a, a_cs, a_rs, c, c_rs, false)?;
+    if n == 0 {
+        return Ok(());
+    }
+    if k == 0 {
+        gemm::zero_unless_accumulate(&p, c);
+        return Ok(());
+    }
+    let call = layout::BlasCall::from_problem(&p)?;
+    arch::cblas_ssyrk_upper(&call, a, c);
+    mirror_upper_to_lower(c, n, p.c_rs);
+    Ok(())
+}
+
 /// `C[m×n] (+)= A[m×k] · B[k×n]` through Accelerate's `cblas_sgemm`.
 ///
 /// The arguments and addressing are those of [`sgemm_tile`]. Each operand
@@ -529,17 +584,7 @@ pub fn sgemm_accelerate(
     c_rs: usize,
     accumulate: bool,
 ) -> Result<(), SimdError> {
-    let p = layout::Problem::validate(m, n, k, a, a_rs, a_cs, b, b_rs, b_cs, c, c_rs, accumulate)?;
-    if m == 0 || n == 0 {
-        return Ok(());
-    }
-    if k == 0 {
-        gemm::zero_unless_accumulate(&p, c);
-        return Ok(());
-    }
-    let call = layout::BlasCall::from_problem(&p)?;
-    arch::accelerate_sgemm(&call, a, b, c);
-    Ok(())
+    sgemm_blas_impl(m, n, k, a, a_rs, a_cs, b, b_rs, b_cs, c, c_rs, accumulate)
 }
 
 /// `C[n×n] = A[n×k] · Aᵀ` through Accelerate's `cblas_ssyrk`, every element
@@ -570,20 +615,64 @@ pub fn ssyrk_accelerate(
     c: &mut [f32],
     c_rs: usize,
 ) -> Result<(), SimdError> {
-    // `Aᵀ` is `a` with the strides swapped, so this is the GEMM
-    // `sgemm_accelerate` would run for `A · Aᵀ`, validated the same way.
-    let p = layout::Problem::validate(n, n, k, a, a_rs, a_cs, a, a_cs, a_rs, c, c_rs, false)?;
-    if n == 0 {
-        return Ok(());
-    }
-    if k == 0 {
-        gemm::zero_unless_accumulate(&p, c);
-        return Ok(());
-    }
-    let call = layout::BlasCall::from_problem(&p)?;
-    arch::accelerate_ssyrk_upper(&call, a, c);
-    mirror_upper_to_lower(c, n, p.c_rs);
-    Ok(())
+    ssyrk_blas_impl(n, k, a, a_rs, a_cs, c, c_rs)
+}
+
+/// `C[m×n] (+)= A[m×k] · B[k×n]` through the linked vendor CBLAS `cblas_sgemm`
+/// (OpenBLAS, BLIS, MKL, or Accelerate on macOS).
+///
+/// The arguments, BLAS-addressable layout requirements, non-exact determinism
+/// contract, and error behavior match `sgemm_accelerate`. Call it once per
+/// whole problem, not from inside a parallel tile loop, because vendor CBLAS
+/// libraries thread internally.
+///
+/// # Errors
+///
+/// The [`sgemm_tile`] shape errors, [`SimdError::UnsupportedLayout`], and
+/// [`SimdError::DimensionTooLarge`] when a dimension or leading dimension
+/// exceeds `i32::MAX`. `C` is unmodified on error.
+#[cfg(feature = "cblas")]
+#[allow(clippy::too_many_arguments)]
+pub fn sgemm_cblas(
+    m: usize,
+    n: usize,
+    k: usize,
+    a: &[f32],
+    a_rs: usize,
+    a_cs: usize,
+    b: &[f32],
+    b_rs: usize,
+    b_cs: usize,
+    c: &mut [f32],
+    c_rs: usize,
+    accumulate: bool,
+) -> Result<(), SimdError> {
+    sgemm_blas_impl(m, n, k, a, a_rs, a_cs, b, b_rs, b_cs, c, c_rs, accumulate)
+}
+
+/// `C[n×n] = A[n×k] · Aᵀ` through the linked vendor CBLAS `cblas_ssyrk`,
+/// every element written.
+///
+/// `A` is addressed as in [`sgemm_cblas`], and `C` is row-major with row
+/// stride `c_rs >= n`. What `C` held is never read. `cblas_ssyrk` computes the
+/// upper triangle (`j >= i`), about half the multiply-adds of `A · Aᵀ`, and
+/// each value below the diagonal is copied from its mirror so `C` is exactly
+/// symmetric.
+///
+/// # Errors
+///
+/// [`sgemm_cblas`]'s, for the product `A · Aᵀ`. `C` is unmodified on error.
+#[cfg(feature = "cblas")]
+pub fn ssyrk_cblas(
+    n: usize,
+    k: usize,
+    a: &[f32],
+    a_rs: usize,
+    a_cs: usize,
+    c: &mut [f32],
+    c_rs: usize,
+) -> Result<(), SimdError> {
+    ssyrk_blas_impl(n, k, a, a_rs, a_cs, c, c_rs)
 }
 
 /// `c[i, j] = c[j, i]` for every `j < i` of the `n × n` matrix with row
@@ -594,7 +683,7 @@ pub fn ssyrk_accelerate(
 /// collide in cache (M5 Pro, 2026-10-08,
 /// `bench/results/2026-10-08-cpu-hot-paths/probes/mirror.txt`). Only copies,
 /// so the tiling changes no bit.
-#[cfg(all(feature = "accelerate", target_os = "macos"))]
+#[cfg(any(all(feature = "accelerate", target_os = "macos"), feature = "cblas"))]
 fn mirror_upper_to_lower(c: &mut [f32], n: usize, ldc: usize) {
     const TILE: usize = 16;
     for ib in (0..n).step_by(TILE) {
