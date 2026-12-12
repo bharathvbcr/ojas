@@ -134,7 +134,7 @@ A backend is a value implementing `ojas_core::Backend`. You choose by constructi
 
 The "needs" and "stands as" columns come from the cited doc comments; no backend was run for this page.
 
-**CUDA.** A private CUDA extension exists outside this repository and is not part of it; ojas never depends on it. CUDA is **not** reachable from Go: `DeviceCUDA` exists but every load refuses it by name (`go/ffi.go:73`, `go/api.go:96-100`, test `go/model_test.go:121`).
+**CUDA.** A private CUDA extension exists outside this repository and is not part of it; ojas never depends on it. CUDA is **not** reachable from Go: no `DeviceCUDA` constant is exported, and wire ID 5 remains internally reserved and refused by name (`go/ffi.go`, `go/api.go`, test `go/model_test.go`).
 
 ### Go device selectors
 
@@ -308,7 +308,7 @@ Each row names where the message or behavior comes from. Rows marked (inferred) 
 | `DeviceError::NotCompiled` from `HipDevice::open`, or a build panic with `--features hip` | The `hip` feature is off; with it on, `hip-runtime-sys`'s build script panics without HIP headers | Leave it off unless ROCm and its headers are installed | `ojas-hip/src/lib.rs:3-12` |
 | Go: stale behavior after a Rust change | cgo links `target/debug/libgusset.a` and the build cache does not see it change | `cargo build -p ojas-gusset-engine` then `go test -a` | `README.md:584`; `go/gusset.pc` |
 | Go: pkg-config cannot find `gusset` | `PKG_CONFIG_PATH` does not name the directory with the `.pc` file | `PKG_CONFIG_PATH="$PWD"` from `go/` (macOS), `"$PWD/linux"` (Linux) | `README.md:580`, `:584` |
-| Go: `LoadModel` error naming CUDA | `DeviceCUDA` is refused by name | Use CPU, CPUParallel, Metal or wgpu | `go/api.go:96-100`; `go/model_test.go:121` |
+| Go: `LoadModel` error naming CUDA | Wire device ID 5 is internally reserved for CUDA and refused by name | Use `DeviceCPU`, `DeviceCPUParallel`, `DeviceCPUAuto`, `DeviceMetal` or `DeviceWgpu` | `go/ffi.go`; `go/model_test.go` |
 | Go: `ErrCapacity` at load | `BudgetBytes` is above the process memory ceiling (1 GiB default) | `SetMemoryCeiling` before any model is open | `go/api.go:198-203` |
 | Go: `ErrTimeout` | A device wait ran out of its budget; the model is usable | Retry the call, but do not re-issue work the device already accepted | `go/api.go:140-151` |
 | `ci:local INCOMPLETE`, exit 3 | gotip, the dated nightly or the MSRV toolchain is missing | Install it, or name it in `OJAS_CI_LOCAL_ALLOW_NOT_RUN` if you accept the gap | `scripts/ci_local.sh:10-13`, `:26-28` |

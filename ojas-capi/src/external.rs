@@ -83,7 +83,7 @@ fn is_external_device_code(device_code: u32) -> bool {
 }
 
 /// Register an [`ExternalDeviceProvider`] for a reserved external device code
-/// (currently [`DEVICE_CUDA`]).
+/// (currently wire ID `5`, reserved for CUDA).
 ///
 /// Refuses built-in device codes and refuses overwriting an already registered
 /// provider (call [`unregister_external_device_provider`] first to replace it).

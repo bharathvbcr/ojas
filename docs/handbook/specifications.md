@@ -255,7 +255,7 @@ A trainer checkpoint directory is written to a staging sibling and swapped in wh
 | `ojas:E_TARGET:` | `ErrTarget` | SAVE named a directory that is neither empty nor an earlier checkpoint; left untouched |
 | (gusset) | `context.Canceled` | the call's context ended |
 
-**Device rules.** Metal or wgpu that cannot open is the load's error; no CPU session stands in. Device 5 (CUDA) is refused at decode (`DEVICE_CUDA`, `ojas-capi/src/load.rs:51,294`; pinned at `ojas-capi/src/tests.rs:1273`). `numerics` is CPU-only (section 3).
+**Device rules.** Metal or wgpu that cannot open is the load's error; no CPU session stands in. Wire ID 5 (CUDA) is internally reserved and refused at decode (`ojas-capi/src/load.rs`; pinned at `ojas-capi/src/tests.rs:1273`). `numerics` is CPU-only (section 3).
 
 **Enforced by:** `ojas-capi/src/tests.rs`, `adversarial_tests.rs`, `ops_tests.rs`, `gate_adversarial.rs`, `gate_w11_adversarial.rs`; `ojas-gusset-engine/src/lib.rs:285` (`the_heap_ceiling_refuses_only_large_requests_and_take_last_error_survives_it`); Go: `go/api_test.go`, `model_test.go`, `heap_ceiling_test.go`, `wait_timeout_test.go`, `adversarial_oom_test.go`.
 

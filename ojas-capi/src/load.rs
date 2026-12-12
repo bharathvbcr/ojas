@@ -38,13 +38,14 @@ pub const DEVICE_WGPU: u32 = 3;
 /// opt-in adaptivity. `threads` is not read. Memory budgets are unchanged:
 /// they stay the caller's, under the process ceiling.
 pub const DEVICE_CPU_AUTO: u32 = 4;
-/// CUDA: reserved and refused ([`CUDA_REFUSED`]) at decode, before a file is
-/// read or a device opened, for load, new and resume alike. CUDA is a separate
-/// extension outside this repository, and this crate does not link it.
-pub const DEVICE_CUDA: u32 = 5;
+/// Wire ID 5 is internally reserved for CUDA and refused ([`CUDA_REFUSED`]) at
+/// decode, before a file is read or a device opened, for load, new and resume
+/// alike. It is kept private so callers are not advertised an unsupported
+/// selector while preventing wire tag 5 from being reused for another device.
+pub(crate) const DEVICE_CUDA: u32 = 5;
 
-/// The error for [`DEVICE_CUDA`].
-pub const CUDA_REFUSED: &str = "load: device 5 (CUDA) is refused: this build has no CUDA \
+/// The error for reserved wire ID 5 ([`DEVICE_CUDA`]).
+pub(crate) const CUDA_REFUSED: &str = "load: device 5 (CUDA) is refused: this build has no CUDA \
      backend, and the C ABI does not link the separate CUDA extension";
 
 /// A session's byte budget when the caller names none: 1 GiB. Every

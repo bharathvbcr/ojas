@@ -379,7 +379,7 @@
 <tr><td><code>ojas:E_TARGET:</code></td><td><code>ErrTarget</code></td><td>SAVE named a directory that is neither empty nor an earlier checkpoint; left untouched</td></tr>
 <tr><td>(gusset)</td><td><code>context.Canceled</code></td><td>the call&#39;s context ended</td></tr>
 </tbody></table></div>
-<p><strong>Device rules.</strong> Metal or wgpu that cannot open is the load&#39;s error; no CPU session stands in. Device 5 (CUDA) is refused at decode (<code>DEVICE_CUDA</code>, <code>ojas-capi/src/load.rs:51,294</code>; pinned at <code>ojas-capi/src/tests.rs:1273</code>). <code>numerics</code> is CPU-only (section 3).</p>
+<p><strong>Device rules.</strong> Metal or wgpu that cannot open is the load&#39;s error; no CPU session stands in. Wire ID 5 (CUDA) is internally reserved and refused at decode (<code>ojas-capi/src/load.rs</code>; pinned at <code>ojas-capi/src/tests.rs:1273</code>). <code>numerics</code> is CPU-only (section 3).</p>
 <p><strong>Enforced by:</strong> <code>ojas-capi/src/tests.rs</code>, <code>adversarial_tests.rs</code>, <code>ops_tests.rs</code>, <code>gate_adversarial.rs</code>, <code>gate_w11_adversarial.rs</code>; <code>ojas-gusset-engine/src/lib.rs:285</code> (<code>the_heap_ceiling_refuses_only_large_requests_and_take_last_error_survives_it</code>); Go: <code>go/api_test.go</code>, <code>model_test.go</code>, <code>heap_ceiling_test.go</code>, <code>wait_timeout_test.go</code>, <code>adversarial_oom_test.go</code>.</p>
 <p><strong>Canonical docs:</strong> <a href="crate-ojas-capi.html">ojas-capi/README.md</a>, <a href="https://github.com/bharathvbcr/ojas/blob/main/go/README.md" rel="noopener">go/README.md</a>, <a href="framework-design.html">framework-design.md</a> section 7, and gusset&#39;s own docs for the ABI.</p>
 <hr>

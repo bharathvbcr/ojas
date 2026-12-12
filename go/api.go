@@ -93,16 +93,15 @@ func SetModelRoot(ctx context.Context, dir string) error {
 // call synchronizes before it returns, so it never comes from an earlier
 // call.
 //
-// DeviceCUDA is reserved and refused: LoadModel, NewModel and Resume return
-// an error naming CUDA and create nothing. The CUDA backend is the separate
-// ojas-cuda extension, which this engine does not link.
+// Wire device ID 5 is internally reserved for CUDA (which lives in the
+// separate ojas-cuda extension and is not linked into this engine) and is
+// refused at decode if passed directly.
 const (
 	DeviceCPU         uint32 = deviceCPU
 	DeviceCPUParallel uint32 = deviceCPUParallel
 	DeviceMetal       uint32 = deviceMetal
 	DeviceWgpu        uint32 = deviceWgpu
 	DeviceCPUAuto     uint32 = deviceCPUAuto
-	DeviceCUDA        uint32 = deviceCUDA
 )
 
 // MaxCPUThreads is the largest Threads DeviceCPUParallel accepts. Larger

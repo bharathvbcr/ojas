@@ -497,6 +497,15 @@ impl<B: Backend> Trainer<B> {
     /// into a new allocation on `backend`, so the trainer owns every
     /// parameter and moment alone and the caller's tensors are never
     /// written. Moments start at zero. The run id is fixed here.
+    ///
+    /// Before uploading weights, [`Trainer::new`] probes required backend
+    /// operations (`clip_grad_norm`, `rms_qk_norm_forward`,
+    /// `rope_half_split_forward`, `per_head_sigmoid_gate_forward`, and
+    /// `value_residual_blend_forward` when `spec.n_layers > 1`) so an
+    /// incomplete backend fails at construction with
+    /// [`OjasError::Unsupported`] instead of wasting forward and backward
+    /// compute mid-step. Note that [`Trainer::step`] also requires the
+    /// corresponding backward ops and `muon_ns5_step` / `adamw_step`.
     pub fn new(
         backend: B,
         spec: ModelSpec,
@@ -534,6 +543,7 @@ impl<B: Backend> Trainer<B> {
         backend
             .budget()
             .check_room(state_bytes(&table, &spec, cfg.seq_len)?)?;
+        Self::preflight_backend(&backend, &spec)?;
         let mut slots = Vec::with_capacity(table.len());
         for (info, host) in table.into_iter().zip(params) {
             let value = fresh(&backend, host)?;
@@ -580,6 +590,35 @@ impl<B: Backend> Trainer<B> {
         };
         BatchSampler::resume(bin, sampler.clone(), cursor).map_err(data_error)?;
         Ok(sampler)
+    }
+
+    /// Lightweight capability probe run at construction / resume so backends
+    /// missing required trainer ops fail with [`OjasError::Unsupported`]
+    /// before allocating weights or wasting a forward/backward pass.
+    ///
+    /// Deliberately avoids invoking `embedding_forward`, `adamw_step`, or
+    /// `muon_ns5_step` so call-recording probes see only real step invocations.
+    pub(crate) fn preflight_backend(backend: &B, spec: &ModelSpec) -> Result<(), OjasError> {
+        let budget = backend.budget();
+        let mut g = [backend.upload(&Tensor::from_f32(&[1.0], &[1], budget)?)?];
+        let _ = backend.clip_grad_norm(&mut g, 2.0)?;
+        drop(g);
+
+        let x = backend.upload(&Tensor::from_f32(&[1.0, 1.0], &[1, 1, 1, 2], budget)?)?;
+        let w = backend.upload(&Tensor::from_f32(&[1.0, 1.0], &[2], budget)?)?;
+        let _ = backend.rms_qk_norm_forward(&x, &x, &w, &w, spec.eps())?;
+        let cos = backend.upload(&Tensor::from_f32(&[1.0, 1.0], &[1, 2], budget)?)?;
+        let sin = backend.upload(&Tensor::from_f32(&[0.0, 0.0], &[1, 2], budget)?)?;
+        let _ = backend.rope_half_split_forward(&x, &cos, &sin)?;
+        let h = backend.upload(&Tensor::from_f32(&[1.0, 1.0], &[1, 1, 2], budget)?)?;
+        let gw = backend.upload(&Tensor::from_f32(&[1.0, 1.0], &[1, 2], budget)?)?;
+        let gb = backend.upload(&Tensor::from_f32(&[0.0], &[1], budget)?)?;
+        let _ = backend.per_head_sigmoid_gate_forward(&h, &gw, &gb, &x)?;
+        if spec.n_layer > 1 {
+            let lambda = backend.upload(&Tensor::from_f32(&[0.5], &[], budget)?)?;
+            let _ = backend.value_residual_blend_forward(&x, &x, &lambda)?;
+        }
+        Ok(())
     }
 
     /// The one constructor: `slots` follow [`param_table`] and are owned by

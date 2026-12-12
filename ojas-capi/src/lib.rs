@@ -39,9 +39,7 @@ pub use external::{
     ExternalMemory,
 };
 pub use generate::{argmax, generate_argmax, GEN_LOGITS};
-pub use load::{
-    inspect, resolve_dir_under_root, resolve_under_root, CUDA_REFUSED, DEVICE_CUDA, INLINE_PATH_MAX,
-};
+pub use load::{inspect, resolve_dir_under_root, resolve_under_root, INLINE_PATH_MAX};
 pub use session::{
     clear_last_error, clear_sessions, last_error, memory_ceiling, reset_sessions, session_count,
     set_last_error, set_memory_ceiling, set_model_root, take_last_error, try_free, DeviceKind,

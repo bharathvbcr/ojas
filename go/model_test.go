@@ -116,12 +116,13 @@ func TestTrainSaveResumeGenerateRoundTripWgpu(t *testing.T) {
 	roundTrip(t, LoadOptions{Device: DeviceWgpu})
 }
 
-// DeviceCUDA is refused by name, not as an unknown device, by every call
-// that places a model (LoadModel, NewModel, Resume), and no model is created.
+// Wire ID 5 (deviceCUDA) is reserved and refused by name, not as an unknown
+// device, by every call that places a model (LoadModel, NewModel, Resume), and
+// no model is created.
 func TestDeviceCUDAIsRefusedUntilItsProviderLands(t *testing.T) {
 	harness(t)
 	ctx := context.Background()
-	opts := LoadOptions{Device: DeviceCUDA}
+	opts := LoadOptions{Device: deviceCUDA}
 	calls := map[string]func() (uint64, error){
 		"LoadModel": func() (uint64, error) { return LoadModel(ctx, "model.safetensors", opts) },
 		"NewModel":  func() (uint64, error) { return NewModel(ctx, nanoSpec(), 1, opts) },

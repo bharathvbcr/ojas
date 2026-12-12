@@ -758,6 +758,7 @@ impl<B: Backend> Trainer<B> {
         // Every tensor below is charged as it is read; refuse before the
         // first read when the whole state cannot fit.
         budget.check_room(crate::trainer::state_bytes(&table, &spec, cfg.seq_len)?)?;
+        Self::preflight_backend(&backend, &spec)?;
         // One host tensor per parameter: the file is read in bounded chunks
         // and decoded straight into its typed storage (dtype and shape were
         // checked above, so the byte lengths agree), then it is uploaded and
