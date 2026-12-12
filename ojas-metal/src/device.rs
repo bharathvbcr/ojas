@@ -45,8 +45,8 @@ use crate::link::{
     cached_attn_origin, cached_attn_part, cached_attn_splits, copied_at, device_lost, metal_err,
     norm_chunks, reduce_groups, rms_w_chunks, Arg, AttnExtra, AttnGeom, BilinearGeom, Cmd,
     Conv1dGeom, ConvGeom, DeviceInfo, EmbedRows, EncAttnGeom, FoldBox, GdnArgs, GroupNormGeom,
-    Lane, LceGeom, LendArg, LendOutcome, Msg, NewBuf, ReadAs, Reply, Res, RmsSide, RopeMode,
-    RunBox, SdpaGeom, SourceBox, SourceOutcome, UploadRoute, Wait, Waits, SQ_OUT_WORDS,
+    Lane, LceGeom, LendArg, LendOutcome, MatArg, Msg, NewBuf, ReadAs, Reply, Res, RmsSide,
+    RopeMode, RunBox, SdpaGeom, SourceBox, SourceOutcome, UploadRoute, Wait, Waits, SQ_OUT_WORDS,
 };
 use crate::permute::{self, Plan};
 
@@ -113,15 +113,6 @@ const NORM_SLOTS: usize = 24;
 
 /// Status slots in the slab. A full slab forces a waited commit.
 const SLAB_SLOTS: usize = 4096;
-/// Fault words in the dequant ring: one 4-byte internal buffer each, because tessl binds its fault
-/// operand at offset 0 and so cannot be handed a slot of the slab. A pending dequant holds its
-/// word until a scan reads it, so the 65th dequant between two waited commits forces one
-/// ([`Wait::FaultRing`]). The ring is 64 against `SLAB_SLOTS` 4096: a step that dequantises more
-/// than 64 matrices between syncs pays one extra waited commit per 64. A caller that runs a whole
-/// step on the dequant (the W3 loader) must count those waits (`WaitCounts::fault_ring`) over the
-/// 2B step. The ring retires when tessl takes an offset-taking fault binding, which would let a
-/// slab slot be passed.
-const DEQUANT_FAULT_WORDS: usize = 64;
 /// Dispatches between unwaited commits.
 const OVERLAP_DISPATCHES: usize = 256;
 /// Largest upload carried inline (in tessl's constant arena) while work is
@@ -569,17 +560,14 @@ struct Entry {
     /// composition's first op, which would have returned `Ok`).
     sealed: bool,
     /// The buffer whose [`Book::clean`] mark this entry earned: a `Worker::freeze` scan's, or
-    /// `dequant_affine`'s output, finite once its ring word is read. A fault in the entry
+    /// `dequant_affine`'s output, finite once its status slot is read. A fault in the entry
     /// withdraws the mark (and, for a derived one, its direct copies').
     clean_of: Option<u64>,
-    /// The dequant ring word (`Worker::fault_words`) this entry's kernel raises, held until a scan
-    /// of the entry reads and zeroes it, or until the command that took it fails.
-    fault_word: Option<usize>,
 }
 
 /// A buffer known finite and never written: a frozen parameter after
 /// [`Worker::freeze`], or an exact widening of one; or the output of
-/// `dequant_affine`, finite once its ring word is read. Ops skip their finite
+/// `dequant_affine`, finite once its status slot is read. Ops skip their finite
 /// scan of an operand window inside `windows`, and every in-place op refuses
 /// a frozen buffer (and withdraws a derived one's mark), so the mark cannot go
 /// stale.
@@ -597,12 +585,6 @@ struct Book {
     /// Slots taken since the slab was last cleared.
     used: usize,
     pending: Vec<Entry>,
-    /// Ring words no pending entry holds, all zero. A word leaves this list when a dequant takes it
-    /// and returns to it only after its entry is scanned (read, then zeroed) or dropped before its
-    /// kernel was encoded.
-    free_words: Vec<usize>,
-    /// Drained ring words that could not be zeroed yet: held out of `free_words` and retried.
-    quarantine: Vec<usize>,
     /// The command being run.
     cmd: u64,
     /// The first fault found and not yet reported.
@@ -719,8 +701,6 @@ struct Worker {
     /// Waited commits, shared with every handle (`MetalBackend::waits`).
     waits: Arc<Waits>,
     slab: GpuBuffer,
-    /// The dequant ring, `DEQUANT_FAULT_WORDS` one-word buffers.
-    fault_words: Vec<GpuBuffer>,
     /// One word per `ojas_scale_multi` slot, at offset `4 * slot`, bound in
     /// the slots a short last group leaves unused. The kernel never touches
     /// them; binding these, not a repeat of a gradient, keeps every
@@ -786,12 +766,6 @@ impl Worker {
             .alloc_internal_buffer(SLAB_SLOTS * ST_BYTES)
             .map_err(metal_err)?;
         slab.try_contents_u32().map_err(metal_err)?.fill(0);
-        let mut fault_words = Vec::with_capacity(DEQUANT_FAULT_WORDS);
-        for _ in 0..DEQUANT_FAULT_WORDS {
-            let word = rt.alloc_internal_buffer(4).map_err(metal_err)?;
-            word.try_contents_u32().map_err(metal_err)?.fill(0);
-            fault_words.push(word);
-        }
         let spare = rt
             .alloc_internal_buffer(NORM_SLOTS * 4)
             .map_err(metal_err)?;
@@ -799,8 +773,6 @@ impl Worker {
         let book = Book {
             used: 0,
             pending: Vec::new(),
-            free_words: (0..DEQUANT_FAULT_WORDS).rev().collect(),
-            quarantine: Vec::new(),
             cmd: 0,
             fault: None,
             dirty: false,
@@ -835,7 +807,6 @@ impl Worker {
             poisoned: false,
             waits,
             slab,
-            fault_words,
             spare,
             book: RefCell::new(book),
             #[cfg(test)]
@@ -1047,17 +1018,7 @@ impl Worker {
         self.note_dispatches();
         if out.is_err() {
             let mut book = self.book.borrow_mut();
-            let mut dropped = Vec::new();
-            book.pending.retain(|e| {
-                let keep = e.cmd != id || e.sealed;
-                if !keep {
-                    dropped.extend(e.fault_word);
-                }
-                keep
-            });
-            // A dequant that failed never encoded its kernel (tessl validates before it encodes,
-            // and the dispatch is the last step), so its word is still zero and free again.
-            book.free_words.extend(dropped);
+            book.pending.retain(|e| e.cmd != id || e.sealed);
             return out;
         }
         if let Err(err) = self.after_command() {
@@ -1225,34 +1186,10 @@ impl Worker {
 
     fn scan(&self, scan: Scan) -> Res<()> {
         let mut book = self.book.borrow_mut();
-        self.retry_quarantine(&mut book);
         if book.used == 0 {
             return Ok(());
         }
         let current = book.cmd;
-        #[cfg(test)]
-        let inject_unzero = book
-            .fail_dequant
-            .take_if(|at| *at == DequantFail::Unzero)
-            .is_some();
-        #[cfg(not(test))]
-        let inject_unzero = false;
-        // Ring words of the entries this scan drains. A mapping is an exclusive host lease on the
-        // runtime, so each word is mapped alone, and before the slab is: a mapping that fails
-        // here leaves the pending list and every word as they were. With no dequant among the
-        // drained entries nothing in the ring is touched.
-        let drained_words: Vec<usize> = book
-            .pending
-            .iter()
-            .filter(|e| scan == Scan::All || e.cmd != current)
-            .filter_map(|e| e.fault_word)
-            .collect();
-        let mut raised = HashSet::new();
-        for &w in &drained_words {
-            if self.fault_words[w].try_contents_u32().map_err(metal_err)?[0] != 0 {
-                raised.insert(w);
-            }
-        }
         let mut words = self.slab.try_contents_u32().map_err(metal_err)?;
         let mut kept = Vec::new();
         let mut fault = book.fault;
@@ -1263,10 +1200,7 @@ impl Worker {
                 continue;
             }
             let w = &words[e.slot * ST_WORDS..(e.slot + 1) * ST_WORDS];
-            if w[ST_IN as usize] != 0
-                || w[ST_OUT as usize] != 0
-                || e.fault_word.is_some_and(|w| raised.contains(&w))
-            {
+            if w[ST_IN as usize] != 0 || w[ST_OUT as usize] != 0 {
                 withdrawn.extend(e.clean_of);
                 if fault.is_none() {
                     fault = Some(e.op);
@@ -1292,40 +1226,7 @@ impl Worker {
                 !withdrawn.contains(id) && !c.from.is_some_and(|from| withdrawn.contains(&from))
             });
         }
-        // The drained words are zeroed, then free for the next dequant. A word that cannot be
-        // zeroed (a stale flag would be a false fault) goes to `quarantine`, and every scan and
-        // `take_fault_word` retries it, so it is never lost and no error is returned after the
-        // bookkeeping above has landed.
-        for (i, w) in drained_words.into_iter().enumerate() {
-            if self.zero_word(w, inject_unzero && i == 0).is_ok() {
-                book.free_words.push(w);
-            } else {
-                book.quarantine.push(w);
-            }
-        }
         Ok(())
-    }
-
-    /// Zero ring word `w`. `inject` fails it, for `DequantFail::Unzero`.
-    fn zero_word(&self, w: usize, inject: bool) -> Res<()> {
-        if inject {
-            return Err(metal_err("injected dequant failure at Unzero"));
-        }
-        let mut word = self.fault_words[w].try_contents_u32().map_err(metal_err)?;
-        word[0] = 0;
-        Ok(())
-    }
-
-    /// Retry the zeroing of every quarantined word; the ones that now zero return to the ring.
-    fn retry_quarantine(&self, book: &mut Book) {
-        let words = std::mem::take(&mut book.quarantine);
-        for w in words {
-            if self.zero_word(w, false).is_ok() {
-                book.free_words.push(w);
-            } else {
-                book.quarantine.push(w);
-            }
-        }
     }
 
     /// Hand the pending fault to the caller, once.
@@ -1589,6 +1490,68 @@ impl Worker {
         self.tt(&dst, &[r, c])
     }
 
+    /// `a` (a bf16 window) as an `[r, c]` `DType::BF16` matrix for tessl's
+    /// native bf16 GEMMs, copied into a fresh bf16 buffer only when its byte
+    /// offset is not 16-byte aligned ([`ReadAs::Matrix`]).
+    fn mat_bf16(&self, a: Arg, r: usize, c: usize) -> Res<TT> {
+        let h = self.half_view(a)?;
+        if !copied_at(a.off, ReadAs::Matrix) {
+            return TT::from_buffer(&self.rt, h.buf, &[r, c], DType::BF16, a.off)
+                .map_err(metal_err);
+        }
+        let bytes =
+            a.n.checked_mul(2)
+                .ok_or_else(|| metal_err("bf16 matrix size overflows"))?;
+        let dst = self.alloc(bytes.next_multiple_of(4))?;
+        let src_t =
+            TT::from_buffer(&self.rt, h.buf, &[a.n], DType::BF16, a.off).map_err(metal_err)?;
+        let dst_t =
+            TT::from_buffer(&self.rt, dst.clone(), &[a.n], DType::BF16, 0).map_err(metal_err)?;
+        gpu_copy(&src_t, &dst_t).map_err(metal_err)?;
+        TT::from_buffer(&self.rt, dst, &[r, c], DType::BF16, 0).map_err(metal_err)
+    }
+
+    /// `m` as an `[r, c]` matrix for tessl's GEMMs: `DType::BF16` when
+    /// `m.bf16`, `DType::F32` otherwise.
+    pub(super) fn mat_of(&self, m: MatArg, r: usize, c: usize) -> Res<TT> {
+        if m.bf16 {
+            self.mat_bf16(m.arg, r, c)
+        } else {
+            let v = self.view(m.arg)?;
+            self.mat(&v, r, c)
+        }
+    }
+
+    /// `m` as an F32 view; rejects native bf16 arguments on non-bf16 lanes.
+    pub(super) fn view_f32_mat(&self, m: MatArg) -> Res<V> {
+        if m.bf16 {
+            return Err(metal_err(
+                "unexpected native bf16 matrix operand on a non-bf16 GEMM lane",
+            ));
+        }
+        self.view(m.arg)
+    }
+
+    /// Finite-check a [`MatArg`] operand into `st` (`ST_IN` / `ST_OUT`),
+    /// honouring [`Self::known_clean`] when `check_clean` is `true`.
+    pub(super) fn check_mat(&self, st: &St, m: MatArg, word: u32, check_clean: bool) -> Res<()> {
+        if m.bf16 {
+            let h = self.half_view(m.arg)?;
+            if check_clean {
+                self.check_half_operand(st, m.arg, &h, word)
+            } else {
+                self.check_half(st, &h, word)
+            }
+        } else {
+            let v = self.view(m.arg)?;
+            if check_clean {
+                self.check_operand(st, m.arg, &v, word)
+            } else {
+                self.check(st, &v, word)
+            }
+        }
+    }
+
     /// `v` as a 1D `[len]` vector for tessl's fused-bias GEMMs, copied first
     /// when its offset is not 16-byte aligned ([`ReadAs::Matrix`]), into
     /// memory the backend charged as scratch.
@@ -1637,16 +1600,9 @@ impl Worker {
     /// forces a waited commit first; at this point every slot already taken
     /// belongs to fully encoded work.
     fn status(&self, op: &'static str) -> Res<St> {
-        self.status_entry(op, None)
-    }
-
-    /// [`Self::status`] for an entry that also holds ring word `fault_word`: the scan that drains
-    /// the entry reads and frees the word. The word is held by the caller across this call, which
-    /// may settle, and so is in neither the free list nor a pending entry while it does.
-    fn status_entry(&self, op: &'static str, fault_word: Option<usize>) -> Res<St> {
         #[cfg(test)]
         {
-            if fault_word.is_some() {
+            if op == "dequant_affine_bf16" {
                 self.injected_dequant_failure(DequantFail::Status)?;
             }
         }
@@ -1667,7 +1623,6 @@ impl Worker {
             cmd,
             sealed: false,
             clean_of: None,
-            fault_word,
         });
         Ok(St {
             buf: self.slab.clone(),
@@ -2008,6 +1963,8 @@ impl Worker {
             }
             Cmd::Flush => self.flush(),
             Cmd::Read { id, off, len } => self.read(id, off, len),
+            Cmd::MapDownload { id, bytes } => self.map_download(id, bytes),
+            Cmd::AllocMapped { bytes } => self.alloc_mapped(bytes),
             Cmd::Lend { args, fold } => self.lend(args, fold),
             Cmd::Permute {
                 x,
@@ -2485,9 +2442,20 @@ impl Worker {
             }
             #[cfg(feature = "metal")]
             if let Some(shared) = mbuf.as_any().downcast_ref::<tessl::shared_buf::SharedBuf>() {
+                let off = src.byte_offset();
+                let end = off
+                    .checked_add(len)
+                    .ok_or_else(|| metal_err("Worker::upload: mapped view range overflows"))?;
                 let gpu = shared.to_gpu_buffer().ok_or_else(|| {
                     metal_err("Worker::upload: SharedBuf is not backed by a pooled buffer")
                 })?;
+                if end > mbuf.byte_len() || mbuf.byte_len() > gpu.nbytes() {
+                    return Err(metal_err(format!(
+                        "Worker::upload: mapped window [{off}, {end}) exceeds buffer of {} bytes (gpu {} bytes)",
+                        mbuf.byte_len(),
+                        gpu.nbytes()
+                    )));
+                }
                 self.waits.note_upload(UploadRoute::Adopted, len);
                 return Ok(self.adopt(gpu, len));
             }
@@ -2654,6 +2622,52 @@ impl Worker {
         }
         let map = buf.try_contents_u8().map_err(metal_err)?;
         Ok(Reply::Bytes(map[off..end].to_vec()))
+    }
+
+    /// Wrap device buffer `id` (covering `0..bytes`) in a timeline-fenced
+    /// [`tessl::shared_buf::SharedBuf`] for zero-copy unified-memory download.
+    ///
+    /// If unchecked finite-check slots are pending, settles and scans the
+    /// status slab once so deferred `NonFinite` faults are reported on
+    /// download. Otherwise commits any open command buffer asynchronously
+    /// (without waiting) so the returned `SharedBuf`'s timeline fence is
+    /// already submitted and never fails with `NotSubmitted`.
+    fn map_download(&mut self, id: u64, bytes: usize) -> Res<Reply> {
+        let buf = self
+            .bufs
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| metal_err(format!("unknown device buffer {id}")))?;
+        if bytes > buf.nbytes() {
+            return Err(metal_err(format!(
+                "map_download: requested {bytes} bytes exceeds device buffer {id} of {} bytes",
+                buf.nbytes()
+            )));
+        }
+        let (has_pending, has_fault, dirty) = {
+            let b = self.book.borrow();
+            (!b.pending.is_empty(), b.fault.is_some(), b.dirty)
+        };
+        if has_pending {
+            self.settle(Scan::All, Wait::Read)?;
+            self.report()?;
+        } else if has_fault {
+            self.report()?;
+        } else if dirty {
+            self.rt.commit(false).map_err(|e| self.rt_err(e))?;
+        }
+        let shared = tessl::shared_buf::SharedBuf::from_gpu_buffer(&self.rt, &buf, bytes)
+            .map_err(metal_err)?;
+        Ok(Reply::Mapped(Arc::new(shared)))
+    }
+
+    /// Allocate a unified-memory [`tessl::shared_buf::SharedBuf`] of `bytes`
+    /// bytes from this worker's pool, wrapped as a [`ojas_core::MappedBuffer`].
+    fn alloc_mapped(&mut self, bytes: usize) -> Res<Reply> {
+        let buf = self.alloc(bytes.max(4))?;
+        let shared = tessl::shared_buf::SharedBuf::from_gpu_buffer(&self.rt, &buf, bytes)
+            .map_err(metal_err)?;
+        Ok(Reply::Mapped(Arc::new(shared)))
     }
 
     /// A lend (`ojas_core::lend`): every window checked as `view` and
@@ -3218,21 +3232,28 @@ impl Worker {
 
     fn linear(
         &mut self,
-        x: Arg,
-        w: Arg,
+        x: MatArg,
+        w: MatArg,
         rows: usize,
         kin: usize,
         nout: usize,
         lane: Lane,
     ) -> Res<Reply> {
         const OP: &str = "linear_forward";
-        let xv = self.view(x)?;
-        let wv = self.view(w)?;
         let y = self.fresh(rows * nout)?;
         let st = self.status(OP)?;
-        self.check(&st, &xv, ST_IN)?;
-        self.check_operand(&st, w, &wv, ST_IN)?;
-        self.gemm_nt(lane, &xv, &wv, &y, rows, kin, nout)?;
+        self.check_mat(&st, x, ST_IN, false)?;
+        self.check_mat(&st, w, ST_IN, true)?;
+        if lane == Lane::Bf16 && self.rt.has_tensorops() && !self.bf16_accum() {
+            let a = self.mat_of(x, rows, kin)?;
+            let b = self.mat_of(w, nout, kin)?;
+            let c = self.tt(&y, &[rows, nout])?;
+            tessl::gemm::gemm_nt_bf16(&a, &b, &c).map_err(metal_err)?;
+        } else {
+            let xv = self.view_f32_mat(x)?;
+            let wv = self.view_f32_mat(w)?;
+            self.gemm_nt(lane, &xv, &wv, &y, rows, kin, nout)?;
+        }
         self.check(&st, &y, ST_OUT)?;
         Ok(self.keep(vec![y]))
     }
@@ -3240,8 +3261,8 @@ impl Worker {
     #[allow(clippy::too_many_arguments)]
     fn linear_bias(
         &mut self,
-        x: Arg,
-        w: Arg,
+        x: MatArg,
+        w: MatArg,
         bias: Arg,
         rows: usize,
         kin: usize,
@@ -3249,23 +3270,25 @@ impl Worker {
         lane: Lane,
     ) -> Res<Reply> {
         const OP: &str = "linear_bias_forward";
-        let xv = self.view(x)?;
-        let wv = self.view(w)?;
         let bv = self.view(bias)?;
         let y = self.fresh(rows * nout)?;
         let st = self.status(OP)?;
-        self.check(&st, &xv, ST_IN)?;
-        self.check_operand(&st, w, &wv, ST_IN)?;
+        self.check_mat(&st, x, ST_IN, false)?;
+        self.check_mat(&st, w, ST_IN, true)?;
         self.check_operand(&st, bias, &bv, ST_IN)?;
         if lane != Lane::FixedOrder && (lane == Lane::Bf16Accum || self.bf16_accum()) {
+            let xv = self.view_f32_mat(x)?;
+            let wv = self.view_f32_mat(w)?;
             self.gemm_bf16_accum(&xv, &wv, Some(&bv), &y, rows, nout, kin, 2)?;
         } else if lane == Lane::Bf16 && self.rt.has_tensorops() {
-            let a = self.mat(&xv, rows, kin)?;
-            let b = self.mat(&wv, nout, kin)?;
+            let a = self.mat_of(x, rows, kin)?;
+            let b = self.mat_of(w, nout, kin)?;
             let c = self.tt(&y, &[rows, nout])?;
             let bias_t = self.aligned_vec(&bv, nout)?;
             tessl::gemm::gemm_nt_bf16_bias(&a, &b, &c, &bias_t, false).map_err(metal_err)?;
         } else if lane == Lane::ExactF32 && self.rt.has_tensorops() {
+            let xv = self.view_f32_mat(x)?;
+            let wv = self.view_f32_mat(w)?;
             let a = self.mat(&xv, rows, kin)?;
             let b = self.mat(&wv, nout, kin)?;
             let c = self.tt(&y, &[rows, nout])?;
@@ -3276,6 +3299,8 @@ impl Worker {
             // place (`ojas_bias_rows`), which checks each sum so no output scan
             // and no second buffer are needed. Bit for bit `linear_forward`
             // followed by `broadcast_add_forward`.
+            let xv = self.view_f32_mat(x)?;
+            let wv = self.view_f32_mat(w)?;
             self.gemm_nt(lane, &xv, &wv, &y, rows, kin, nout)?;
             let (r, c) = (u32_of(rows)?, u32_of(nout)?);
             self.k2("ojas_bias_rows", nout, rows, |b| {
@@ -3294,44 +3319,55 @@ impl Worker {
     #[allow(clippy::too_many_arguments)]
     fn linear_bwd(
         &mut self,
-        x: Arg,
-        w: Arg,
-        gy: Arg,
+        x: MatArg,
+        w: MatArg,
+        gy: MatArg,
         rows: usize,
         kin: usize,
         nout: usize,
         [gx_lane, gw_lane]: [Lane; 2],
     ) -> Res<Reply> {
         const OP: &str = "linear_backward";
-        let xv = self.view(x)?;
-        let wv = self.view(w)?;
-        let gv = self.view(gy)?;
         let gx = self.fresh(rows * kin)?;
         let gw = self.fresh(nout * kin)?;
         let st = self.status(OP)?;
-        self.check(&st, &xv, ST_IN)?;
-        self.check_operand(&st, w, &wv, ST_IN)?;
-        self.check(&st, &gv, ST_IN)?;
-        // FixedOrder is checked inside gemm_nn / gemm_tn, ahead of the
-        // bf16-accumulation flag, so an Exact handle does not take TensorOps.
-        if gx_lane == Lane::FixedOrder
-            || gw_lane == Lane::FixedOrder
-            || gx_lane == Lane::Bf16Accum
-            || gw_lane == Lane::Bf16Accum
-            || self.bf16_accum()
-        {
-            self.gemm_nn(gx_lane, &gv, &wv, &gx, rows, nout, kin)?;
-            self.gemm_tn(gw_lane, &gv, &xv, &gw, nout, rows, kin)?;
+        self.check_mat(&st, x, ST_IN, false)?;
+        self.check_mat(&st, w, ST_IN, true)?;
+        self.check_mat(&st, gy, ST_IN, false)?;
+        let has_tops = self.rt.has_tensorops();
+        let bf16_accum = self.bf16_accum();
+        let gx_bf16 = gx_lane == Lane::Bf16 && has_tops && !bf16_accum;
+        let gw_bf16 = gw_lane == Lane::Bf16 && has_tops && !bf16_accum;
+        let g_t = if gx_bf16 || gw_bf16 {
+            Some(self.mat_of(gy, rows, nout)?)
         } else {
-            let x_t = self.mat(&xv, rows, kin)?;
-            let w_t = self.mat(&wv, nout, kin)?;
-            let g_t = self.mat(&gv, rows, nout)?;
-            self.gemm_lane(gx_lane)
-                .nn(&g_t, &w_t, &self.tt(&gx, &[rows, kin])?)
-                .map_err(metal_err)?;
-            self.gemm_lane(gw_lane)
-                .tn(&g_t, &x_t, &self.tt(&gw, &[nout, kin])?)
-                .map_err(metal_err)?;
+            None
+        };
+        if gx_bf16 {
+            let w_t = self.mat_of(w, nout, kin)?;
+            tessl::gemm::gemm_bf16(
+                g_t.as_ref().expect("g_t built for gx_bf16"),
+                &w_t,
+                &self.tt(&gx, &[rows, kin])?,
+            )
+            .map_err(metal_err)?;
+        } else {
+            let gv = self.view_f32_mat(gy)?;
+            let wv = self.view_f32_mat(w)?;
+            self.gemm_nn(gx_lane, &gv, &wv, &gx, rows, nout, kin)?;
+        }
+        if gw_bf16 {
+            let x_t = self.mat_of(x, rows, kin)?;
+            tessl::gemm::gemm_tn_bf16(
+                g_t.as_ref().expect("g_t built for gw_bf16"),
+                &x_t,
+                &self.tt(&gw, &[nout, kin])?,
+            )
+            .map_err(metal_err)?;
+        } else {
+            let gv = self.view_f32_mat(gy)?;
+            let xv = self.view_f32_mat(x)?;
+            self.gemm_tn(gw_lane, &gv, &xv, &gw, nout, rows, kin)?;
         }
         self.check(&st, &gx, ST_OUT)?;
         self.check(&st, &gw, ST_OUT)?;
@@ -3341,27 +3377,32 @@ impl Worker {
     #[allow(clippy::too_many_arguments)]
     fn linear_bwd_input(
         &mut self,
-        x: Arg,
-        w: Arg,
-        gy: Arg,
+        x: MatArg,
+        w: MatArg,
+        gy: MatArg,
         rows: usize,
         kin: usize,
         nout: usize,
         lane: Lane,
     ) -> Res<Reply> {
         const OP: &str = "linear_backward_input";
-        let xv = self.view(x)?;
-        let wv = self.view(w)?;
-        let gv = self.view(gy)?;
         let gx = self.fresh(rows * kin)?;
         let st = self.status(OP)?;
         // `x` is not an operand of the product; it is checked as the full
         // path checks it, so a poisoned activation is refused here too. The
         // weight is the one operand a frozen mark answers for.
-        self.check(&st, &xv, ST_IN)?;
-        self.check_operand(&st, w, &wv, ST_IN)?;
-        self.check(&st, &gv, ST_IN)?;
-        self.gemm_nn(lane, &gv, &wv, &gx, rows, nout, kin)?;
+        self.check_mat(&st, x, ST_IN, false)?;
+        self.check_mat(&st, w, ST_IN, true)?;
+        self.check_mat(&st, gy, ST_IN, false)?;
+        if lane == Lane::Bf16 && self.rt.has_tensorops() && !self.bf16_accum() {
+            let g_t = self.mat_of(gy, rows, nout)?;
+            let w_t = self.mat_of(w, nout, kin)?;
+            tessl::gemm::gemm_bf16(&g_t, &w_t, &self.tt(&gx, &[rows, kin])?).map_err(metal_err)?;
+        } else {
+            let wv = self.view_f32_mat(w)?;
+            let gv = self.view_f32_mat(gy)?;
+            self.gemm_nn(lane, &gv, &wv, &gx, rows, nout, kin)?;
+        }
         self.check(&st, &gx, ST_OUT)?;
         Ok(self.keep(vec![gx]))
     }
@@ -5440,34 +5481,9 @@ impl Worker {
         Ok(())
     }
 
-    /// A free ring word, for a dequant about to take its status slot. With none free, the pending
-    /// dequants are settled first (`Scan::All` reads and frees every word whose entry it drains,
-    /// the current command's included, which has taken no entry yet), counted as
-    /// [`Wait::FaultRing`]. A failed settle leaves the ring as it was.
-    fn take_fault_word(&self) -> Res<usize> {
-        if self.book.borrow().free_words.is_empty() {
-            #[cfg(test)]
-            {
-                self.injected_dequant_failure(DequantFail::RingSettle)?;
-            }
-            self.note_dispatches();
-            self.settle(Scan::All, Wait::FaultRing)?;
-        }
-        self.book
-            .borrow_mut()
-            .free_words
-            .pop()
-            .ok_or_else(|| metal_err("the dequant fault ring is still full after a waited commit"))
-    }
-
     /// `dequant_affine_bf16`: tessl's kernel over whole buffers at offset 0, into a new bf16
-    /// buffer, its kernel's non-finite flag going to a ring word instead of a status slot.
-    ///
-    /// Order, which matters: the output is allocated (its retries settle only before the current
-    /// command), then a ring word is taken (a full ring settles `Scan::All`, so no entry of this
-    /// command may exist yet or its word would be scanned before its kernel was encoded), then the
-    /// status entry that holds the word, then the one dispatch. A refusal after the word is taken
-    /// returns it: here, or by `command` for an entry already pushed.
+    /// buffer, binding its non-finite fault word directly into the op's `ST_OUT` word of the
+    /// status slab (`SLAB_SLOTS` entries, no separate fault ring).
     fn dequant_affine(
         &mut self,
         [packed, scales, biases]: [Arg; 3],
@@ -5521,19 +5537,15 @@ impl Worker {
             .checked_mul(2)
             .ok_or_else(|| metal_err(format!("{OP}: size overflows")))?;
         let out = self.alloc(out_bytes.next_multiple_of(4))?;
-        let word = self.take_fault_word()?;
-        if let Err(e) = self.status_entry(OP, Some(word)) {
-            self.book.borrow_mut().free_words.push(word);
-            return Err(e);
-        }
-        // The kernel flags a non-finite output in the ring word this entry holds, so the output
-        // is known finite once that word is read, and a later use need not scan it again: the
-        // mark is the one `freeze` earns from its scan, withdrawn by the same `scan` when the
-        // word is raised (`clean_of`). The link is made here, on the entry just pushed, so the
-        // dispatch below stays the last step that can fail; the mark itself is inserted only after
-        // it. It is derived (`from`), not frozen: a write to the output withdraws it in
+        let st = self.status(OP)?;
+        // The kernel flags a non-finite output in `ST_OUT` of this entry's slab slot, so the
+        // output is known finite once that slot is scanned, and a later use need not scan it
+        // again: the mark is the one `freeze` earns from its scan, withdrawn by the same `scan`
+        // when the word is raised (`clean_of`). The link is made here, on the entry just pushed,
+        // so the dispatch below stays the last step that can fail; the mark itself is inserted
+        // only after it. It is derived (`from`), not frozen: a write to the output withdraws it in
         // `writable` instead of being refused, and a direct widened copy inherits it
-        // (`widen_bf16`) and loses it with this one. Until the scan reads the word, a use of the
+        // (`widen_bf16`) and loses it with this one. Until the scan reads the slot, a use of the
         // output runs unscanned, and a fault is still reported at the next sync under this op:
         // the entry precedes every entry a use records, so no later op's name can win.
         let id = self.next_id;
@@ -5542,13 +5554,13 @@ impl Worker {
             .borrow_mut()
             .pending
             .last_mut()
-            .expect("status_entry just pushed this dequant's entry")
+            .expect("status just pushed this dequant's entry")
             .clean_of = Some(id);
         #[cfg(test)]
         {
             self.injected_dequant_failure(DequantFail::Dispatch)?;
         }
-        tessl::dequant::dequant_affine_bf16(
+        tessl::dequant::dequant_affine_bf16_at_offset(
             &self.rt,
             tessl_bits,
             tessl::dequant::DequantAffineBank {
@@ -5557,7 +5569,8 @@ impl Worker {
                 biases: &bufs[2],
             },
             &out,
-            &self.fault_words[word],
+            &st.buf,
+            st.off + (ST_OUT as usize) * 4,
             tessl::nn::QuantShape {
                 rows,
                 cols,

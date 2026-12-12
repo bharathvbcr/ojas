@@ -53,15 +53,21 @@ impl HostFold for Bits {
 fn downloaded(m: &MetalBackend, t: &Tensor) -> (DType, Vec<u32>) {
     let h = ok("download", m.download(t));
     let bits = match t.dtype() {
-        DType::F32 => ok("f32", h.f32_slice())
-            .iter()
-            .map(|x| x.to_bits())
+        DType::F32 => ok("f32", h.to_f32_vec())
+            .into_iter()
+            .map(f32::to_bits)
             .collect(),
-        DType::U32 => ok("u32", h.u32_slice()).to_vec(),
-        _ => ok("bf16", h.bf16_slice())
-            .iter()
-            .map(|&b| u32::from(b))
-            .collect(),
+        DType::U32 => ok("u32", h.to_u32_vec()),
+        _ => {
+            let lease = ok("host_view", h.host_view_window());
+            lease
+                .as_bytes()
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u32::from(u16::from_ne_bytes(*c)))
+                .collect()
+        }
     };
     (t.dtype(), bits)
 }

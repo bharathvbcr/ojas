@@ -102,7 +102,7 @@ fn check(m: &MetalBackend, x: &[f32], cols: usize, ks: &[usize]) -> Vec<(Tensor,
         let got_v = ok("download", m.download(&values)).to_f32_vec().unwrap();
         let got_i = ok("download", m.download(&ids));
         ok("sync", m.sync());
-        let got_i = got_i.u32_slice().unwrap();
+        let got_i = got_i.to_u32_vec().unwrap();
         for (r, order) in order.iter().enumerate() {
             let want_i = &order[..k];
             let want_v: Vec<f32> = want_i.iter().map(|&c| x[r * cols + c as usize]).collect();
@@ -130,7 +130,7 @@ fn topk_rows_matches_a_full_sort_at_qwen_vocab() {
     let values = m.download(values).unwrap().to_f32_vec().unwrap();
     let ids = m.download(ids).unwrap();
     m.sync().unwrap();
-    let ids = ids.u32_slice().unwrap();
+    let ids = ids.to_u32_vec().unwrap();
     assert_eq!(ids[50..58], [5, 6, 99, 100, 7_000, 7_001, 200_000, 248_000]);
     assert_eq!(
         bits(&values[50..58]),
@@ -196,7 +196,7 @@ fn topk_rows_ids_feed_embedding_from_the_device() {
     let rows = m.download(&rows).unwrap().to_f32_vec().unwrap();
     let want = m.download(&ids).unwrap();
     m.sync().unwrap();
-    for (i, &id) in want.u32_slice().unwrap().iter().enumerate() {
+    for (i, &id) in want.to_u32_vec().unwrap().iter().enumerate() {
         assert_eq!(rows[i * DIM..(i + 1) * DIM], [id as f32; DIM], "slot {i}");
     }
     let small = up(&m, &host(&table[..(COLS - 1) * DIM], &[COLS - 1, DIM]));
@@ -267,6 +267,6 @@ fn topk_rows_refusals() {
     let values = m.download(&values).unwrap().to_f32_vec().unwrap();
     m.sync().unwrap();
     let want: Vec<u32> = (0..METAL_TOPK_MAX_K as u32).collect();
-    assert_eq!(got.u32_slice().unwrap(), want.as_slice());
+    assert_eq!(got.to_u32_vec().unwrap(), want);
     assert!(values.iter().all(|&v| v == 1.0));
 }

@@ -232,3 +232,84 @@ fn budget_capacity_exhaustion_is_intercepted_and_recycles_cleanly() {
         .unwrap();
     assert_eq!(back[0], 42.0);
 }
+
+#[test]
+fn download_returns_mapped_view_and_cow_isolates_mutations() {
+    let budget = Budget::new(64 << 20);
+    let backend = ojas_metal::MetalBackend::new(budget.clone()).expect("Metal device");
+
+    let vals: Vec<f32> = (0..1024).map(|i| (i as f32) * 0.5 - 10.0).collect();
+    let host = Tensor::from_f32(&vals, &[32, 32], &budget).unwrap();
+    let dev = backend.upload(&host).unwrap();
+    backend.sync().unwrap();
+
+    // 1. Download returns a timeline-fenced Payload::Mapped tensor (zero host copy).
+    let mut mapped = backend.download(&dev).expect("mapped download");
+    assert!(
+        mapped.is_mapped(),
+        "MetalBackend::download must return a Payload::Mapped unified-memory view"
+    );
+    assert_eq!(mapped.to_f32_vec().unwrap(), vals);
+
+    // 2. Re-uploading the mapped view adopts it with zero copy.
+    let c0 = backend.upload_counts();
+    let reuploaded = backend.upload(&mapped).expect("re-upload mapped download");
+    assert_eq!(backend.upload_counts().since(&c0).adopted, (1, 1024 * 4));
+    assert_eq!(
+        backend.download(&reuploaded).unwrap().to_f32_vec().unwrap(),
+        vals
+    );
+
+    // 3. Mutating an aliased mapped download triggers CoW and leaves the GPU
+    //    buffer (and alias) untouched.
+    let alias = mapped.clone();
+    let replacement = vec![99.0f32; 1024];
+    mapped
+        .write_f32_cow(&replacement, &budget)
+        .expect("CoW write on aliased mapped tensor");
+    assert!(
+        !mapped.is_mapped(),
+        "CoW write must isolate into host buffer"
+    );
+    assert_eq!(mapped.to_f32_vec().unwrap(), replacement);
+    assert_eq!(alias.to_f32_vec().unwrap(), vals);
+    assert_eq!(backend.download(&dev).unwrap().to_f32_vec().unwrap(), vals);
+}
+
+#[test]
+fn native_bf16_linear_avoids_temporary_f32_widening_and_matches_f32_parity() {
+    use ojas_core::BackendModule;
+
+    let budget = Budget::new(128 << 20);
+    let backend = ojas_metal::MetalBackend::new(budget.clone()).expect("Metal device");
+    let (rows, kin, nout) = (64, 128, 64);
+    let x_f32: Vec<f32> = (0..rows * kin)
+        .map(|i| ((i % 29) as f32 - 14.0) * 0.125)
+        .collect();
+    let w_f32: Vec<f32> = (0..nout * kin)
+        .map(|i| ((i % 23) as f32 - 11.0) * 0.125)
+        .collect();
+    let x_dev_f32 = backend
+        .upload(&Tensor::from_f32(&x_f32, &[rows, kin], &budget).unwrap())
+        .unwrap();
+    let w_dev_f32 = backend
+        .upload(&Tensor::from_f32(&w_f32, &[nout, kin], &budget).unwrap())
+        .unwrap();
+    let x_bf16 = backend.to_bf16(&x_dev_f32).unwrap();
+    let w_bf16 = backend.to_bf16(&w_dev_f32).unwrap();
+    backend.sync().unwrap();
+
+    let y_ref = backend.linear_forward(&x_dev_f32, &w_dev_f32).unwrap();
+    backend.sync().unwrap();
+    let y_bf16 = backend.linear_forward(&x_bf16, &w_bf16).unwrap();
+    backend.sync().unwrap();
+
+    let got = backend.download(&y_bf16).unwrap().to_f32_vec().unwrap();
+    let want = backend.download(&y_ref).unwrap().to_f32_vec().unwrap();
+    for (i, (&g, &w)) in got.iter().zip(want.iter()).enumerate() {
+        assert!(
+            (g - w).abs() <= 1e-2,
+            "bf16 linear_forward mismatch at {i}: got {g}, ref {w}"
+        );
+    }
+}

@@ -84,7 +84,8 @@ fn a0(src: &[f32]) -> (f64, u32) {
 
 fn a1(m: &MetalBackend, dev: &Tensor) -> (f64, u32) {
     let host = ok("download", m.download(dev));
-    consume(ok("f32_slice", host.f32_slice()))
+    let lease = ok("host_view", host.host_view_window());
+    consume(ok("as_f32", lease.as_f32()))
 }
 
 fn median(sorted: &[u128]) -> u128 {

@@ -492,13 +492,15 @@ fn write_tensors<B: Backend + ?Sized>(
             .into());
         }
         let host = backend.download(tensor)?;
-        for piece in host.f32_slice()?.chunks(LE_CHUNK / 4) {
+        let view = host.host_view_window()?;
+        for piece in view.as_f32()?.chunks(LE_CHUNK / 4) {
             le.clear();
             for x in piece {
                 le.extend_from_slice(&x.to_le_bytes());
             }
             writer.write(name, &le).map_err(io)?;
         }
+        drop(view);
         drop(host);
     }
     writer

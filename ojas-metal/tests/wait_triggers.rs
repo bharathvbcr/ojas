@@ -108,7 +108,7 @@ fn a_small_upload_while_work_is_recorded_rides_inline_and_does_not_wait() {
     let want_bits: Vec<u32> = floats.iter().map(|v| v.to_bits()).collect();
     assert_eq!(got_bits, want_bits);
     let got_ids = ok("download", m.download(&u));
-    assert_eq!(ok("u32", got_ids.u32_slice()), ids.as_slice());
+    assert_eq!(ok("u32", got_ids.to_u32_vec()), ids);
 }
 
 #[test]
@@ -149,7 +149,7 @@ fn a_large_id_upload_while_work_is_recorded_does_not_wait() {
         "a 1 MiB id upload behind recorded work waited"
     );
     let got = ok("download", m.download(&d));
-    assert_eq!(ok("u32", got.u32_slice()), want.as_slice());
+    assert_eq!(ok("u32", got.to_u32_vec()), want);
 
     // The off switch restores the wait, for before/after counts.
     ok("inline off", m.set_inline_uploads(false));
@@ -164,7 +164,7 @@ fn a_large_id_upload_while_work_is_recorded_does_not_wait() {
         }
     );
     let got = ok("download", m.download(&d));
-    assert_eq!(ok("u32", got.u32_slice()), want.as_slice());
+    assert_eq!(ok("u32", got.to_u32_vec()), want);
     ok("inline on", m.set_inline_uploads(true));
 
     // A budget with no room for the ids refuses them before the device
@@ -214,7 +214,7 @@ fn an_id_upload_never_takes_a_buffer_that_recorded_work_still_reads() {
         assert!(down(y) == *want, "round {round}: a gather read later ids");
     }
     let got = ok("download", m.download(&dev));
-    assert_eq!(ok("u32", got.u32_slice()), cur.as_slice());
+    assert_eq!(ok("u32", got.to_u32_vec()), cur);
 }
 
 #[test]

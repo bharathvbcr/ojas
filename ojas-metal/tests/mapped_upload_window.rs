@@ -1,13 +1,13 @@
-//! A mapped view must never upload anything other than its own window.
+//! A mapped view must upload its own window (byte offset and length) with
+//! zero-copy adoption, never reading bytes outside its narrowed range.
 //!
-//! `Worker::upload` adopts a mapped `SharedBuf`'s whole GPU buffer and applies
-//! no view offset, so `MetalBackend::upload` refuses a mapped view that is not
-//! the entire allocation (a non-zero byte offset or a shorter length) instead
-//! of uploading the base's bytes. These tests use a real tessl `SharedBuf`.
+//! `MetalBackend::upload` and `Worker::upload` preserve `byte_offset` and
+//! window length when adopting a `tessl::shared_buf::SharedBuf` sub-buffer
+//! view. These tests use a real tessl `SharedBuf`.
 
 #![cfg(all(target_os = "macos", feature = "metal"))]
 
-use ojas_core::{BackendCore, BackendId, Budget, DType, OjasError, Tensor};
+use ojas_core::{BackendCore, BackendId, BackendModule, Budget, DType, OjasError, Tensor};
 use std::sync::Arc;
 use tessl::shared_buf::{SharedAlloc, SharedBuf};
 
@@ -36,57 +36,82 @@ fn fill_f32(s: &SharedBuf, v: &[f32]) {
     w.as_f32_mut().unwrap().copy_from_slice(v);
 }
 
-fn assert_refused(r: Result<Tensor, OjasError>, what: &str) {
-    match r {
-        Err(OjasError::Unsupported { op, detail }) => {
-            assert_eq!(op, "MetalBackend::upload", "{what}");
-            assert!(detail.contains("mapped view"), "{what}: {detail}");
-        }
-        Err(other) => panic!("{what}: wrong error {other:?}"),
-        Ok(_) => panic!("{what}: a mapped view was uploaded; the device reads the base buffer"),
-    }
-}
-
-/// Ids [0..8) with a view on the second half: the old path uploaded 0..4.
+/// Ids [0..8) with a view on the second half: upload adopts the sub-buffer
+/// window at offset 16 and reads [4, 5, 6, 7], never 0..4.
 #[test]
-fn a_narrowed_mapped_ids_view_is_refused_not_uploaded_from_the_base() {
+fn a_narrowed_mapped_ids_view_uploads_its_own_window_by_adoption() {
     let budget = Budget::new(64 << 20);
     let be = ojas_metal::MetalBackend::new(budget.clone()).expect("Metal");
     let s = shared(&be, 32);
     fill_u32(&s, &(0..8).collect::<Vec<u32>>());
     let t = Tensor::from_mapped(Arc::new(s), &[8], DType::U32, &budget).unwrap();
     let view = t.narrow(16, &[4], &[1]).unwrap();
-    assert_refused(be.upload(&view), "narrowed ids view");
+    let c0 = be.upload_counts();
+    let up = be.upload(&view).expect("narrowed ids view adopts");
+    let c = be.upload_counts().since(&c0);
+    assert_eq!(c.adopted, (1, 16), "narrowed ids view must be adopted");
+    assert_eq!(
+        be.download(&up).unwrap().to_u32_vec().unwrap(),
+        vec![4, 5, 6, 7]
+    );
 }
 
-/// A row view of a [4, 8] f32 mapped tensor: the old path uploaded row 0.
+/// A row view of a [4, 8] f32 mapped tensor: upload preserves both non-zero
+/// offsets and shorter lengths at offset 0.
 #[test]
-fn a_mapped_row_view_is_refused_not_uploaded_from_the_base() {
+fn a_mapped_row_view_uploads_its_own_window_by_adoption() {
     let budget = Budget::new(64 << 20);
     let be = ojas_metal::MetalBackend::new(budget.clone()).expect("Metal");
     let vals: Vec<f32> = (0..32).map(|i| i as f32).collect();
     let s = shared(&be, 128);
     fill_f32(&s, &vals);
     let t = Tensor::from_mapped(Arc::new(s), &[4, 8], DType::F32, &budget).unwrap();
+
     let row = t.narrow(64, &[8], &[1]).unwrap();
-    assert_refused(be.upload(&row), "row view");
-    // A shorter view at offset 0 is the same hazard: only part of the buffer.
+    let c0 = be.upload_counts();
+    let up_row = be.upload(&row).expect("row view adopts");
+    assert_eq!(be.upload_counts().since(&c0).adopted, (1, 32));
+    assert_eq!(
+        be.download(&up_row).unwrap().to_f32_vec().unwrap(),
+        vals[16..24].to_vec()
+    );
+
+    // A shorter view at offset 0 adopts only the first row.
     let head = t.narrow(0, &[8], &[1]).unwrap();
-    assert_refused(be.upload(&head), "short view at offset 0");
+    let c1 = be.upload_counts();
+    let up_head = be.upload(&head).expect("short view at offset 0 adopts");
+    assert_eq!(be.upload_counts().since(&c1).adopted, (1, 32));
+    assert_eq!(
+        be.download(&up_head).unwrap().to_f32_vec().unwrap(),
+        vals[0..8].to_vec()
+    );
 }
 
-/// Ids [99, 99, 99, 99, 4, 5, 6, 7], view on the valid half. The host range
-/// check reads the window (valid ids) while the device would gather from the
-/// base (the 99s): the upload must be refused so the two cannot disagree.
+/// Ids [99, 99, 99, 99, 4, 5, 6, 7], view on the valid half: both host range
+/// check and device gather see [4, 5, 6, 7] and never touch the out-of-range
+/// 99s at offset 0.
 #[test]
-fn an_ids_view_over_the_valid_half_cannot_reach_the_out_of_range_half() {
+fn an_ids_view_over_the_valid_half_gathers_only_from_its_window() {
     let budget = Budget::new(64 << 20);
     let be = ojas_metal::MetalBackend::new(budget.clone()).expect("Metal");
     let s = shared(&be, 32);
     fill_u32(&s, &[99, 99, 99, 99, 4, 5, 6, 7]);
     let t = Tensor::from_mapped(Arc::new(s), &[8], DType::U32, &budget).unwrap();
     let valid = t.narrow(16, &[4], &[1]).unwrap();
-    assert_refused(be.upload(&valid), "valid-half ids view");
+    let up = be.upload(&valid).expect("valid-half ids view adopts");
+
+    let table_data: Vec<f32> = (0..16).map(|i| i as f32).collect();
+    let table = be
+        .upload(&Tensor::from_f32(&table_data, &[8, 2], &budget).unwrap())
+        .unwrap();
+    let rows = be
+        .embedding_forward(&table, &up)
+        .expect("gather from valid half");
+    be.sync().unwrap();
+    assert_eq!(
+        be.download(&rows).unwrap().to_f32_vec().unwrap(),
+        vec![8.0, 9.0, 10.0, 11.0, 12.0, 13.0, 14.0, 15.0]
+    );
 }
 
 /// The whole allocation still uploads, byte for byte.
@@ -109,7 +134,6 @@ fn a_whole_mapped_buffer_still_uploads_its_own_data() {
 /// commits first, then snapshots.
 #[test]
 fn a_second_upload_of_mapped_ids_behind_recorded_work_commits_first() {
-    use ojas_core::BackendModule;
     let budget = Budget::new(64 << 20);
     let be = ojas_metal::MetalBackend::new(budget.clone()).expect("Metal");
     let s = shared(&be, 16);
