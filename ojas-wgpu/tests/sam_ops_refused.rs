@@ -50,6 +50,8 @@ fn every_sam_op_is_the_refusing_default_on_wgpu() {
     let lse = dev(9, &[1, 2, 4]);
     let tab = dev(10, &[4, 4]);
     let rope_x = dev(11, &[1, 4, 2, 8]);
+    let pos_vals: Vec<f32> = data(50, 16).into_iter().map(|v| v.abs() + 0.5).collect();
+    let x_pos = up(&Tensor::from_f32(&pos_vals, &[2, 8], host_budget()).unwrap());
     let opts = AttentionOpts::default();
 
     let mut seen: Vec<(&'static str, String)> = vec![
@@ -262,6 +264,35 @@ fn every_sam_op_is_the_refusing_default_on_wgpu() {
             g.reduce_mean_backward(&w8, &[2, 8], 0).map(drop),
         ),
         refusal("fill", g.fill(&[2, 2], DType::F32, 1.0).map(drop)),
+        refusal("sub_forward", g.sub_forward(&x, &x).map(drop)),
+        refusal("sub_backward", g.sub_backward(&x, &x, &x).map(drop)),
+        refusal("div_forward", g.div_forward(&x, &x_pos).map(drop)),
+        refusal("div_backward", g.div_backward(&x, &x_pos, &x).map(drop)),
+        refusal("pow_forward", g.pow_forward(&x_pos, 1.7).map(drop)),
+        refusal("pow_backward", g.pow_backward(&x_pos, &x, 1.7).map(drop)),
+        refusal("sqrt_forward", g.sqrt_forward(&x_pos).map(drop)),
+        refusal("sqrt_backward", g.sqrt_backward(&x_pos, &x).map(drop)),
+        refusal("exp_forward", g.exp_forward(&x).map(drop)),
+        refusal("exp_backward", g.exp_backward(&x_pos, &x).map(drop)),
+        refusal("log_forward", g.log_forward(&x_pos).map(drop)),
+        refusal("log_backward", g.log_backward(&x_pos, &x).map(drop)),
+        refusal("dropout_forward", g.dropout_forward(&x, 0.25, 7).map(drop)),
+        refusal(
+            "dropout_backward",
+            g.dropout_backward(&x, 0.25, 7).map(drop),
+        ),
+        refusal("mse_loss_forward", g.mse_loss_forward(&x, &x).map(drop)),
+        refusal("mse_loss_backward", g.mse_loss_backward(&x, &x).map(drop)),
+        refusal("l1_loss_forward", g.l1_loss_forward(&x, &x).map(drop)),
+        refusal("l1_loss_backward", g.l1_loss_backward(&x, &x).map(drop)),
+        refusal(
+            "huber_loss_forward",
+            g.huber_loss_forward(&x, &x, 1.0).map(drop),
+        ),
+        refusal(
+            "huber_loss_backward",
+            g.huber_loss_backward(&x, &x, 1.0).map(drop),
+        ),
     ];
 
     // The list above is the policy's list: a SAM op added to the policy
