@@ -3182,6 +3182,34 @@ pub(crate) fn rank4(
 /// the ring: the span from the oldest visible position to `kv_len - 1`,
 /// `kv_len` without a window and `min(kv_len, Tq + window - 1)` with one,
 /// is at most `Tcap`.
+/// Check a KV cache tensor's dtype: `F32`, `Bf16`, or `Fp8E4m3`.
+fn kv_cache_operand(op: &'static str, t: &Tensor) -> Result<DType, OjasError> {
+    let dt = t.dtype();
+    if matches!(dt, DType::F32 | DType::Bf16 | DType::Fp8E4m3) {
+        Ok(dt)
+    } else {
+        Err(OjasError::Dtype {
+            op,
+            expected: DType::F32,
+            got: dt,
+        })
+    }
+}
+
+/// Check a KV write source tensor's dtype: `F32` or matching `cache_dtype`.
+fn kv_src_operand(op: &'static str, src: &Tensor, cache_dtype: DType) -> Result<(), OjasError> {
+    let dt = src.dtype();
+    if dt == DType::F32 || dt == cache_dtype {
+        Ok(())
+    } else {
+        Err(OjasError::Dtype {
+            op,
+            expected: DType::F32,
+            got: dt,
+        })
+    }
+}
+
 pub fn cached_attention_dims(
     q: &Tensor,
     k_cache: &Tensor,
@@ -3192,9 +3220,16 @@ pub fn cached_attention_dims(
     const OP: &str = "cached_attention_forward";
     f32_operand(OP, q)?;
     let [batch, tq, heads, head_dim] = rank4(OP, "q", q)?;
-    f32_operand(OP, k_cache)?;
+    let k_dt = kv_cache_operand(OP, k_cache)?;
     let k = rank4(OP, "k_cache", k_cache)?;
-    f32_operand(OP, v_cache)?;
+    let v_dt = kv_cache_operand(OP, v_cache)?;
+    if v_dt != k_dt {
+        return Err(OjasError::Dtype {
+            op: OP,
+            expected: k_dt,
+            got: v_dt,
+        });
+    }
     let v = rank4(OP, "v_cache", v_cache)?;
     if k != v {
         return Err(refuse(OP, format!("k_cache {k:?} != v_cache {v:?}")));
@@ -3260,9 +3295,9 @@ pub fn cached_attention_dims(
 /// past `Tcap` is a plain prefix.
 pub fn kv_cache_write_dims(cache: &Tensor, src: &Tensor, at: usize) -> Result<KvDims, OjasError> {
     const OP: &str = "kv_cache_write";
-    f32_operand(OP, cache)?;
+    let cache_dt = kv_cache_operand(OP, cache)?;
     let [batch, capacity, kv_heads, head_dim] = rank4(OP, "cache", cache)?;
-    f32_operand(OP, src)?;
+    kv_src_operand(OP, src, cache_dt)?;
     let [sb, tn, sh, sd] = rank4(OP, "src", src)?;
     if [sb, sh, sd] != [batch, kv_heads, head_dim] {
         return Err(refuse(
@@ -3400,6 +3435,273 @@ fn dequant_affine_bf16_dims_op(
         cols,
         groups,
         words,
+    })
+}
+
+/// Dimensions of a checked [`crate::BackendModule::dequant_fp8_bf16`] call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Fp8Dims {
+    pub rows: usize,
+    pub cols: usize,
+    pub groups: usize,
+}
+
+/// Check the operands of [`crate::BackendModule::dequant_fp8_bf16`]: `data` is `Fp8E4m3 [rows, cols]`,
+/// `scales` is `Bf16 [rows, groups]`, with `cols == groups * spec.group_size()`.
+pub fn dequant_fp8_bf16_dims(
+    data: &Tensor,
+    scales: &Tensor,
+    spec: crate::Fp8Spec,
+) -> Result<Fp8Dims, OjasError> {
+    const OP: &str = "dequant_fp8_bf16";
+    operand(OP, data, DType::Fp8E4m3)?;
+    operand(OP, scales, DType::Bf16)?;
+    let (rows, cols) = rank2(OP, "data", data)?;
+    let (srows, groups) = rank2(OP, "scales", scales)?;
+    if srows != rows {
+        return Err(refuse(
+            OP,
+            format!(
+                "rows disagree: data {:?}, scales {:?}",
+                data.shape(),
+                scales.shape()
+            ),
+        ));
+    }
+    let geometry = spec.geometry(OP, rows, cols)?;
+    if groups != geometry.groups {
+        return Err(refuse(
+            OP,
+            format!(
+                "scales has {groups} groups per row for cols {cols}; group size {} needs {}",
+                spec.group_size(),
+                geometry.groups
+            ),
+        ));
+    }
+    Ok(Fp8Dims { rows, cols, groups })
+}
+
+/// Validated dimensions of [`crate::BackendModule::paged_kv_cache_write`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PagedKvWriteDims {
+    pub num_blocks: usize,
+    pub block_size: usize,
+    pub num_tokens: usize,
+    pub kv_heads: usize,
+    pub head_dim: usize,
+    pub cache_dtype: DType,
+}
+
+/// Check the operands of [`crate::BackendModule::paged_kv_cache_write`]:
+/// `cache_pool` `[num_blocks, block_size, Hkv, D]` (`F32 | Bf16 | Fp8E4m3`),
+/// `src` `[N, Hkv, D]` (`F32` or matching `cache_pool.dtype()`),
+/// `slot_mapping` `[N]` (`U32`).
+pub fn paged_kv_cache_write_dims(
+    cache_pool: &Tensor,
+    src: &Tensor,
+    slot_mapping: &Tensor,
+) -> Result<PagedKvWriteDims, OjasError> {
+    const OP: &str = "paged_kv_cache_write";
+    let cache_dtype = kv_cache_operand(OP, cache_pool)?;
+    let [num_blocks, block_size, kv_heads, head_dim] = rank4(OP, "cache_pool", cache_pool)?;
+    kv_src_operand(OP, src, cache_dtype)?;
+    let [num_tokens, sh, sd] = match src.shape() {
+        &[n, h, d] => [n, h, d],
+        other => {
+            return Err(refuse(
+                OP,
+                format!("src rank {} != 3 [N, Hkv, D] ({other:?})", other.len()),
+            ))
+        }
+    };
+    operand(OP, slot_mapping, DType::U32)?;
+    let &[sm_n] = slot_mapping.shape() else {
+        return Err(refuse(
+            OP,
+            format!(
+                "slot_mapping rank {} != 1 [N] ({:?})",
+                slot_mapping.shape().len(),
+                slot_mapping.shape()
+            ),
+        ));
+    };
+    if [num_blocks, block_size, kv_heads, head_dim, num_tokens, sm_n].contains(&0) {
+        return Err(refuse(
+            OP,
+            format!(
+                "zero dimension in cache_pool {:?}, src {:?}, or slot_mapping {:?}",
+                cache_pool.shape(),
+                src.shape(),
+                slot_mapping.shape()
+            ),
+        ));
+    }
+    if [sh, sd] != [kv_heads, head_dim] {
+        return Err(refuse(
+            OP,
+            format!(
+                "src {:?} does not match cache_pool {:?}",
+                src.shape(),
+                cache_pool.shape()
+            ),
+        ));
+    }
+    if sm_n != num_tokens {
+        return Err(refuse(
+            OP,
+            format!("slot_mapping length {sm_n} != src token count {num_tokens}"),
+        ));
+    }
+    num_blocks
+        .checked_mul(block_size)
+        .ok_or_else(|| too_large(OP, "num_blocks * block_size overflows"))?;
+    Ok(PagedKvWriteDims {
+        num_blocks,
+        block_size,
+        num_tokens,
+        kv_heads,
+        head_dim,
+        cache_dtype,
+    })
+}
+
+/// Validated dimensions of [`crate::BackendModule::paged_attention_forward`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PagedAttentionDims {
+    pub total_q: usize,
+    pub num_seqs: usize,
+    pub max_blocks_per_seq: usize,
+    pub num_blocks: usize,
+    pub block_size: usize,
+    pub heads: usize,
+    pub kv_heads: usize,
+    pub head_dim: usize,
+    pub cache_dtype: DType,
+    pub window: Option<usize>,
+}
+
+/// Check the operands of [`crate::BackendModule::paged_attention_forward`]:
+/// `q` `[total_q, H, D]` (`F32`),
+/// `k_pool`, `v_pool` `[num_blocks, block_size, Hkv, D]` (same dtype in `F32 | Bf16 | Fp8E4m3`),
+/// `block_tables` `[num_seqs, max_blocks_per_seq]` (`U32`),
+/// `context_lens` `[num_seqs]` (`U32`),
+/// `query_offsets` `[num_seqs + 1]` (`U32`),
+/// `window` optional sliding window (`>= 1`).
+pub fn paged_attention_dims(
+    q: &Tensor,
+    k_pool: &Tensor,
+    v_pool: &Tensor,
+    block_tables: &Tensor,
+    context_lens: &Tensor,
+    query_offsets: &Tensor,
+    window: Option<usize>,
+) -> Result<PagedAttentionDims, OjasError> {
+    const OP: &str = "paged_attention_forward";
+    f32_operand(OP, q)?;
+    let [total_q, heads, head_dim] = match q.shape() {
+        &[tq, h, d] => [tq, h, d],
+        other => {
+            return Err(refuse(
+                OP,
+                format!("q rank {} != 3 [total_q, H, D] ({other:?})", other.len()),
+            ))
+        }
+    };
+    let cache_dtype = kv_cache_operand(OP, k_pool)?;
+    let k = rank4(OP, "k_pool", k_pool)?;
+    let v_dt = kv_cache_operand(OP, v_pool)?;
+    if v_dt != cache_dtype {
+        return Err(OjasError::Dtype {
+            op: OP,
+            expected: cache_dtype,
+            got: v_dt,
+        });
+    }
+    let v = rank4(OP, "v_pool", v_pool)?;
+    if k != v {
+        return Err(refuse(OP, format!("k_pool {k:?} != v_pool {v:?}")));
+    }
+    let [num_blocks, block_size, kv_heads, kd] = k;
+    operand(OP, block_tables, DType::U32)?;
+    let (num_seqs, max_blocks_per_seq) = rank2(OP, "block_tables", block_tables)?;
+    operand(OP, context_lens, DType::U32)?;
+    let &[cl_seqs] = context_lens.shape() else {
+        return Err(refuse(
+            OP,
+            format!(
+                "context_lens rank {} != 1 [num_seqs] ({:?})",
+                context_lens.shape().len(),
+                context_lens.shape()
+            ),
+        ));
+    };
+    operand(OP, query_offsets, DType::U32)?;
+    let &[qo_len] = query_offsets.shape() else {
+        return Err(refuse(
+            OP,
+            format!(
+                "query_offsets rank {} != 1 [num_seqs + 1] ({:?})",
+                query_offsets.shape().len(),
+                query_offsets.shape()
+            ),
+        ));
+    };
+    if [
+        total_q,
+        heads,
+        head_dim,
+        num_blocks,
+        block_size,
+        kv_heads,
+        num_seqs,
+        max_blocks_per_seq,
+    ]
+    .contains(&0)
+    {
+        return Err(refuse(OP, "zero dimension in paged_attention_forward"));
+    }
+    if kd != head_dim {
+        return Err(refuse(
+            OP,
+            format!("q head_dim {head_dim} != pool head_dim {kd}"),
+        ));
+    }
+    if heads % kv_heads != 0 {
+        return Err(refuse(
+            OP,
+            format!("{heads} query heads over {kv_heads} kv heads"),
+        ));
+    }
+    if cl_seqs != num_seqs {
+        return Err(refuse(
+            OP,
+            format!("context_lens len {cl_seqs} != block_tables num_seqs {num_seqs}"),
+        ));
+    }
+    if qo_len != num_seqs + 1 {
+        return Err(refuse(
+            OP,
+            format!(
+                "query_offsets len {qo_len} != num_seqs + 1 ({})",
+                num_seqs + 1
+            ),
+        ));
+    }
+    if window == Some(0) {
+        return Err(refuse(OP, "attention window must be at least 1"));
+    }
+    Ok(PagedAttentionDims {
+        total_q,
+        num_seqs,
+        max_blocks_per_seq,
+        num_blocks,
+        block_size,
+        heads,
+        kv_heads,
+        head_dim,
+        cache_dtype,
+        window,
     })
 }
 

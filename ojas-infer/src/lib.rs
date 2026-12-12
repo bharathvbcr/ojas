@@ -23,14 +23,22 @@ mod cache;
 mod decode;
 mod device;
 mod gpt;
+mod paged;
 mod qwen35;
 mod sample;
+mod scheduler;
 
+pub use cache::KvCacheDType;
 pub use device::{DeviceDecoder, HostTraffic};
 pub use gpt::{argmax_token, BlockWeights, CpuGpt, GptConfig, GptWeights, KvCache};
 pub use ojas_model::{BlockParams, ModelParams, ModelSpec};
+pub use paged::{BlockTable, PagedKvConfig, PagedKvPool};
 pub use qwen35::Qwen35Decoder;
 pub use sample::{sample_token, GenerateConfig, SamplingConfig, SplitMix64};
+pub use scheduler::{
+    ContinuousBatchScheduler, SchedulerConfig, SequenceId, SequenceOutput, SequenceRequest,
+    StepReport,
+};
 
 #[doc(hidden)]
 pub use ojas_core::OjasError;

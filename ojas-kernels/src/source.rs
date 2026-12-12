@@ -48,6 +48,8 @@ const HYBRID: &str = include_str!("wgsl/hybrid.wgsl");
 const GDN: &str = include_str!("wgsl/gdn.wgsl");
 const GENERAL_ATTENTION: &str = include_str!("wgsl/general_attention.wgsl");
 const SPATIAL: &str = include_str!("wgsl/spatial.wgsl");
+const QUANT: &str = include_str!("wgsl/quant.wgsl");
+const PAGED_KV: &str = include_str!("wgsl/paged_kv.wgsl");
 
 /// Most gradients one multi-tensor norm or scale dispatch binds.
 pub const CLIP_MAX_SLOTS: u32 = 16;
@@ -124,6 +126,10 @@ pub enum WgslModule {
     GeneralAttention,
     /// Spatial (2D vision + interleaved RoPE) kernels, gather-only backwards.
     Spatial,
+    /// Affine Q4/Q8 and OCP FP8 E4M3FN weight dequantisation into BF16.
+    Quant,
+    /// Typed (F32/BF16/FP8) and paged KV-cache write and attention kernels.
+    PagedKv,
 }
 
 /// The multi-tensor clip template with `k` gradient bindings of each kind.
@@ -498,6 +504,8 @@ pub fn wgsl_module(module: WgslModule) -> Result<String, OjasError> {
             src.push_str(TREE);
             src.push_str(SPATIAL);
         }
+        WgslModule::Quant => src.push_str(QUANT),
+        WgslModule::PagedKv => src.push_str(PAGED_KV),
     }
     Ok(src)
 }
@@ -530,6 +538,8 @@ mod tests {
             WgslModule::Gdn,
             WgslModule::GeneralAttention,
             WgslModule::Spatial,
+            WgslModule::Quant,
+            WgslModule::PagedKv,
         ] {
             let src = wgsl_module(module).unwrap();
             assert!(

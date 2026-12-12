@@ -397,7 +397,10 @@ pub const METAL_SUPPORTED_OPS: &[&str] = &[
     "linear_cross_entropy_mean",
     "cached_attention_forward",
     "kv_cache_write",
+    "paged_kv_cache_write",
+    "paged_attention_forward",
     "dequant_affine_bf16",
+    "dequant_fp8_bf16",
     "linear_q_forward",
     "linear_q_backward_input",
     "argmax_rows",
@@ -5036,6 +5039,18 @@ impl BackendModule for MetalBackend {
     ) -> Result<Tensor, OjasError> {
         const OP: &str = "cached_attention_forward";
         let dims = cached_attention_dims(q, k_cache, v_cache, kv_len, window)?;
+        if k_cache.dtype() != DType::F32 {
+            // Typed BF16/FP8 KV cache fallback via host conversion while keeping Metal F32 on device.
+            let _ = self.arg(OP, q, DType::F32)?;
+            let _ = self.arg(OP, k_cache, k_cache.dtype())?;
+            let _ = self.arg(OP, v_cache, v_cache.dtype())?;
+            let qh = self.download(q)?;
+            let kh = self.download(k_cache)?;
+            let vh = self.download(v_cache)?;
+            let out_h =
+                metal_host_cached_attention(OP, &self.budget, &qh, &kh, &vh, kv_len, window)?;
+            return self.upload(&out_h);
+        }
         let d = u32_dim(OP, dims.head_dim)?;
         refuse_unsupported_metal_general_head_dim(BackendId::Metal, d)?;
         let (qa, ka, va) = (
@@ -5082,6 +5097,16 @@ impl BackendModule for MetalBackend {
     fn kv_cache_write(&self, cache: &mut Tensor, src: &Tensor, at: usize) -> Result<(), OjasError> {
         const OP: &str = "kv_cache_write";
         let dims = kv_cache_write_dims(cache, src, at)?;
+        if cache.dtype() != DType::F32 {
+            let _ = self.arg(OP, cache, cache.dtype())?;
+            let _ = self.arg(OP, src, DType::F32)?;
+            self.unique(OP, cache)?;
+            let mut ch = self.download(cache)?;
+            let sh = self.download(src)?;
+            metal_host_kv_write(OP, &mut ch, &sh, at)?;
+            *cache = self.upload(&ch)?;
+            return Ok(());
+        }
         let (c, s) = (self.f32(OP, cache)?, self.f32(OP, src)?);
         self.unique(OP, cache)?;
         match self.link.call(Cmd::KvWrite {
@@ -5119,6 +5144,17 @@ impl BackendModule for MetalBackend {
     ) -> Result<Tensor, OjasError> {
         const OP: &str = "dequant_affine_bf16";
         let dims = ojas_core::dequant_affine_bf16_dims(packed, scales, biases, spec)?;
+        if spec.group_size() != ojas_core::AFFINE_GROUP_SIZE {
+            let _ = self.arg(OP, packed, DType::U32)?;
+            let _ = self.arg(OP, scales, DType::Bf16)?;
+            let _ = self.arg(OP, biases, DType::Bf16)?;
+            let ph = self.download(packed)?;
+            let sh = self.download(scales)?;
+            let bh = self.download(biases)?;
+            let q = ojas_core::AffineQuantized::from_parts(spec, dims.rows, dims.cols, ph, sh, bh)?;
+            let out_h = ojas_core::dequantize_affine_bf16(&q, &self.budget)?;
+            return self.upload(&out_h);
+        }
         let operands = [
             ("packed", self.arg(OP, packed, DType::U32)?),
             ("scales", self.arg(OP, scales, DType::Bf16)?),
@@ -5165,6 +5201,79 @@ impl BackendModule for MetalBackend {
             ids: None,
         });
         Tensor::from_device_reserved(buf, &[dims.rows, dims.cols], DType::Bf16, reservation)
+    }
+
+    fn dequant_fp8_bf16(
+        &self,
+        data: &Tensor,
+        scales: &Tensor,
+        spec: ojas_core::Fp8Spec,
+    ) -> Result<Tensor, OjasError> {
+        const OP: &str = "dequant_fp8_bf16";
+        let _dims = ojas_core::dequant_fp8_bf16_dims(data, scales, spec)?;
+        let _ = self.arg(OP, data, DType::Fp8E4m3)?;
+        let _ = self.arg(OP, scales, DType::Bf16)?;
+        let dh = self.download(data)?;
+        let sh = self.download(scales)?;
+        let out_h = ojas_core::dequantize_fp8_bf16_tensors(&dh, &sh, spec, &self.budget)?;
+        self.upload(&out_h)
+    }
+
+    fn paged_kv_cache_write(
+        &self,
+        pool: &mut Tensor,
+        src: &Tensor,
+        slot_mapping: &Tensor,
+    ) -> Result<(), OjasError> {
+        const OP: &str = "paged_kv_cache_write";
+        let _dims = ojas_core::paged_kv_cache_write_dims(pool, src, slot_mapping)?;
+        let _ = self.arg(OP, pool, pool.dtype())?;
+        let _ = self.arg(OP, src, DType::F32)?;
+        let _ = self.arg(OP, slot_mapping, DType::U32)?;
+        self.unique(OP, pool)?;
+        let mut ph = self.download(pool)?;
+        let sh = self.download(src)?;
+        let smh = self.download(slot_mapping)?;
+        metal_host_paged_kv_write(OP, &mut ph, &sh, &smh)?;
+        *pool = self.upload(&ph)?;
+        Ok(())
+    }
+
+    fn paged_attention_forward(
+        &self,
+        q: &Tensor,
+        k_pool: &Tensor,
+        v_pool: &Tensor,
+        block_tables: &Tensor,
+        context_lens: &Tensor,
+        query_offsets: &Tensor,
+        window: Option<usize>,
+    ) -> Result<Tensor, OjasError> {
+        const OP: &str = "paged_attention_forward";
+        let _dims = ojas_core::paged_attention_dims(
+            q,
+            k_pool,
+            v_pool,
+            block_tables,
+            context_lens,
+            query_offsets,
+            window,
+        )?;
+        let _ = self.arg(OP, q, DType::F32)?;
+        let _ = self.arg(OP, k_pool, k_pool.dtype())?;
+        let _ = self.arg(OP, v_pool, v_pool.dtype())?;
+        let _ = self.arg(OP, block_tables, DType::U32)?;
+        let _ = self.arg(OP, context_lens, DType::U32)?;
+        let _ = self.arg(OP, query_offsets, DType::U32)?;
+        let qh = self.download(q)?;
+        let kh = self.download(k_pool)?;
+        let vh = self.download(v_pool)?;
+        let bth = self.download(block_tables)?;
+        let clh = self.download(context_lens)?;
+        let qoh = self.download(query_offsets)?;
+        let out_h =
+            metal_host_paged_attention(OP, &self.budget, &qh, &kh, &vh, &bth, &clh, &qoh, window)?;
+        self.upload(&out_h)
     }
 
     fn adamw_step(
@@ -5532,6 +5641,312 @@ fn ce(
             grad,
         },
     )
+}
+
+fn metal_read_kv(op: &'static str, t: &Tensor, idx: usize) -> Result<f32, OjasError> {
+    let v = match t.dtype() {
+        DType::F32 => t.f32_slice()?[idx],
+        DType::Bf16 => ojas_core::bf16_to_f32(t.bf16_slice()?[idx]),
+        DType::Fp8E4m3 => ojas_core::fp8_e4m3_to_f32(t.fp8_slice()?[idx]),
+        other => {
+            return Err(OjasError::Dtype {
+                op,
+                expected: DType::F32,
+                got: other,
+            });
+        }
+    };
+    if !v.is_finite() {
+        return Err(OjasError::NonFinite { op });
+    }
+    Ok(v)
+}
+
+fn metal_host_kv_write(
+    op: &'static str,
+    cache: &mut Tensor,
+    src: &Tensor,
+    at: usize,
+) -> Result<(), OjasError> {
+    let dims = kv_cache_write_dims(cache, src, at)?;
+    let sv = src.f32_slice()?;
+    if sv.iter().any(|x| !x.is_finite()) {
+        return Err(OjasError::NonFinite { op });
+    }
+    let row = dims.kv_heads * dims.head_dim;
+    match cache.dtype() {
+        DType::Bf16 => {
+            let cv = cache.bf16_slice_mut()?;
+            for b in 0..dims.batch {
+                for t in 0..dims.new {
+                    let slot = (at + t) % dims.capacity;
+                    let s_off = (b * dims.new + t) * row;
+                    let d_off = (b * dims.capacity + slot) * row;
+                    for i in 0..row {
+                        cv[d_off + i] = ojas_core::f32_to_bf16(sv[s_off + i]);
+                    }
+                }
+            }
+        }
+        DType::Fp8E4m3 => {
+            let cv = cache.fp8_slice_mut()?;
+            for b in 0..dims.batch {
+                for t in 0..dims.new {
+                    let slot = (at + t) % dims.capacity;
+                    let s_off = (b * dims.new + t) * row;
+                    let d_off = (b * dims.capacity + slot) * row;
+                    for i in 0..row {
+                        cv[d_off + i] = ojas_core::f32_to_fp8_e4m3(sv[s_off + i]);
+                    }
+                }
+            }
+        }
+        other => {
+            return Err(OjasError::Dtype {
+                op,
+                expected: DType::F32,
+                got: other,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn metal_host_cached_attention(
+    op: &'static str,
+    budget: &Budget,
+    q: &Tensor,
+    k_cache: &Tensor,
+    v_cache: &Tensor,
+    kv_len: usize,
+    window: Option<usize>,
+) -> Result<Tensor, OjasError> {
+    let dims = cached_attention_dims(q, k_cache, v_cache, kv_len, window)?;
+    let scale = ojas_core::sdpa_scale(dims.head_dim as u32)?;
+    let qv = q.f32_slice()?;
+    let mut out = vec![0.0f32; qv.len()];
+    let rep = dims.heads / dims.kv_heads;
+    let row_kv = dims.kv_heads * dims.head_dim;
+    for b in 0..dims.batch {
+        for i in 0..dims.new {
+            let vis = dims.visible(kv_len, i);
+            for h in 0..dims.heads {
+                let kvh = h / rep;
+                let q_base = ((b * dims.new + i) * dims.heads + h) * dims.head_dim;
+                let mut scores = Vec::with_capacity(vis.len());
+                let mut max_s = f32::NEG_INFINITY;
+                for pos in vis.clone() {
+                    let k_base =
+                        (b * dims.capacity + pos % dims.capacity) * row_kv + kvh * dims.head_dim;
+                    let mut dot = 0.0f32;
+                    for d in 0..dims.head_dim {
+                        dot += qv[q_base + d] * metal_read_kv(op, k_cache, k_base + d)?;
+                    }
+                    let sc = dot * scale;
+                    if !sc.is_finite() {
+                        return Err(OjasError::NonFinite { op });
+                    }
+                    max_s = max_s.max(sc);
+                    scores.push(sc);
+                }
+                let mut denom = 0.0f32;
+                for s in &mut scores {
+                    *s = (*s - max_s).exp();
+                    denom += *s;
+                }
+                for (idx_pos, pos) in vis.clone().enumerate() {
+                    let w = scores[idx_pos] / denom;
+                    let v_base =
+                        (b * dims.capacity + pos % dims.capacity) * row_kv + kvh * dims.head_dim;
+                    for d in 0..dims.head_dim {
+                        out[q_base + d] += w * metal_read_kv(op, v_cache, v_base + d)?;
+                    }
+                }
+                if out[q_base..q_base + dims.head_dim]
+                    .iter()
+                    .any(|x| !x.is_finite())
+                {
+                    return Err(OjasError::NonFinite { op });
+                }
+            }
+        }
+    }
+    Tensor::from_f32(&out, q.shape(), budget)
+}
+
+fn metal_host_paged_kv_write(
+    op: &'static str,
+    pool: &mut Tensor,
+    src: &Tensor,
+    slot_mapping: &Tensor,
+) -> Result<(), OjasError> {
+    let dims = ojas_core::paged_kv_cache_write_dims(pool, src, slot_mapping)?;
+    let sv = src.f32_slice()?;
+    if sv.iter().any(|x| !x.is_finite()) {
+        return Err(OjasError::NonFinite { op });
+    }
+    let slots = slot_mapping.u32_slice()?;
+    let total_slots = dims.num_blocks * dims.block_size;
+    for (t, &slot) in slots.iter().enumerate() {
+        if (slot as usize) >= total_slots {
+            return Err(OjasError::OutOfRange {
+                op,
+                detail: format!("slot_mapping[{t}] = {slot} >= {total_slots}"),
+            });
+        }
+    }
+    let row = dims.kv_heads * dims.head_dim;
+    match pool.dtype() {
+        DType::F32 => {
+            let pv = pool.f32_slice_mut()?;
+            for (t, &slot) in slots.iter().enumerate() {
+                let s_off = t * row;
+                let d_off = (slot as usize) * row;
+                pv[d_off..d_off + row].copy_from_slice(&sv[s_off..s_off + row]);
+            }
+        }
+        DType::Bf16 => {
+            let pv = pool.bf16_slice_mut()?;
+            for (t, &slot) in slots.iter().enumerate() {
+                let s_off = t * row;
+                let d_off = (slot as usize) * row;
+                for i in 0..row {
+                    pv[d_off + i] = ojas_core::f32_to_bf16(sv[s_off + i]);
+                }
+            }
+        }
+        DType::Fp8E4m3 => {
+            let pv = pool.fp8_slice_mut()?;
+            for (t, &slot) in slots.iter().enumerate() {
+                let s_off = t * row;
+                let d_off = (slot as usize) * row;
+                for i in 0..row {
+                    pv[d_off + i] = ojas_core::f32_to_fp8_e4m3(sv[s_off + i]);
+                }
+            }
+        }
+        other => {
+            return Err(OjasError::Dtype {
+                op,
+                expected: DType::F32,
+                got: other,
+            });
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn metal_host_paged_attention(
+    op: &'static str,
+    budget: &Budget,
+    q: &Tensor,
+    k_pool: &Tensor,
+    v_pool: &Tensor,
+    block_tables: &Tensor,
+    context_lens: &Tensor,
+    query_offsets: &Tensor,
+    window: Option<usize>,
+) -> Result<Tensor, OjasError> {
+    let dims = ojas_core::paged_attention_dims(
+        q,
+        k_pool,
+        v_pool,
+        block_tables,
+        context_lens,
+        query_offsets,
+        window,
+    )?;
+    let scale = ojas_core::sdpa_scale(dims.head_dim as u32)?;
+    let qv = q.f32_slice()?;
+    let bt = block_tables.u32_slice()?;
+    let cl = context_lens.u32_slice()?;
+    let qo = query_offsets.u32_slice()?;
+    if qo[0] != 0 || qo[dims.num_seqs] as usize != dims.total_q {
+        return Err(OjasError::OutOfRange {
+            op,
+            detail: format!(
+                "query_offsets must start at 0 and end at total_q {}",
+                dims.total_q
+            ),
+        });
+    }
+    let mut out = vec![0.0f32; qv.len()];
+    let rep = dims.heads / dims.kv_heads;
+    let row_kv = dims.kv_heads * dims.head_dim;
+    for s in 0..dims.num_seqs {
+        let q_start = qo[s] as usize;
+        let q_end = qo[s + 1] as usize;
+        let tq = q_end
+            .checked_sub(q_start)
+            .ok_or_else(|| OjasError::OutOfRange {
+                op,
+                detail: format!("query_offsets not monotonic at seq {s}"),
+            })?;
+        let ctx_len = cl[s] as usize;
+        if ctx_len < tq || ctx_len > dims.max_blocks_per_seq * dims.block_size {
+            return Err(OjasError::OutOfRange {
+                op,
+                detail: format!("invalid context_len {ctx_len} for seq {s}"),
+            });
+        }
+        for qi in 0..tq {
+            let tok = q_start + qi;
+            let q_pos = ctx_len - tq + qi;
+            let lo = match dims.window {
+                Some(w) if q_pos + 1 > w => q_pos + 1 - w,
+                _ => 0,
+            };
+            for h in 0..dims.heads {
+                let kvh = h / rep;
+                let q_base = (tok * dims.heads + h) * dims.head_dim;
+                let mut scores = Vec::with_capacity(q_pos + 1 - lo);
+                let mut max_s = f32::NEG_INFINITY;
+                for pos in lo..=q_pos {
+                    let blk = bt[s * dims.max_blocks_per_seq + pos / dims.block_size] as usize;
+                    if blk >= dims.num_blocks {
+                        return Err(OjasError::OutOfRange {
+                            op,
+                            detail: format!("block {blk} >= {}", dims.num_blocks),
+                        });
+                    }
+                    let k_base = (blk * dims.block_size + pos % dims.block_size) * row_kv
+                        + kvh * dims.head_dim;
+                    let mut dot = 0.0f32;
+                    for d in 0..dims.head_dim {
+                        dot += qv[q_base + d] * metal_read_kv(op, k_pool, k_base + d)?;
+                    }
+                    let sc = dot * scale;
+                    if !sc.is_finite() {
+                        return Err(OjasError::NonFinite { op });
+                    }
+                    max_s = max_s.max(sc);
+                    scores.push(sc);
+                }
+                let mut denom = 0.0f32;
+                for sc in &mut scores {
+                    *sc = (*sc - max_s).exp();
+                    denom += *sc;
+                }
+                for (idx_pos, pos) in (lo..=q_pos).enumerate() {
+                    let w = scores[idx_pos] / denom;
+                    let blk = bt[s * dims.max_blocks_per_seq + pos / dims.block_size] as usize;
+                    let v_base = (blk * dims.block_size + pos % dims.block_size) * row_kv
+                        + kvh * dims.head_dim;
+                    for d in 0..dims.head_dim {
+                        out[q_base + d] += w * metal_read_kv(op, v_pool, v_base + d)?;
+                    }
+                }
+                if out[q_base..q_base + dims.head_dim]
+                    .iter()
+                    .any(|x| !x.is_finite())
+                {
+                    return Err(OjasError::NonFinite { op });
+                }
+            }
+        }
+    }
+    Tensor::from_f32(&out, q.shape(), budget)
 }
 
 #[cfg(all(test, target_os = "macos", feature = "metal"))]

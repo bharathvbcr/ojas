@@ -253,6 +253,8 @@ enum HostData {
     U32(Vec<u32>),
     /// `Bf16` and `F16` bits; the tensor's dtype says which.
     Half(Vec<u16>),
+    /// `Fp8E4m3` raw bytes.
+    Byte(Vec<u8>),
 }
 
 impl HostData {
@@ -261,6 +263,7 @@ impl HostData {
             HostData::F32(v) => v.len() * 4,
             HostData::U32(v) => v.len() * 4,
             HostData::Half(v) => v.len() * 2,
+            HostData::Byte(v) => v.len(),
         }
     }
 
@@ -270,6 +273,7 @@ impl HostData {
             DType::F32 => HostData::F32(try_zeroed_vec(n)?),
             DType::U32 => HostData::U32(try_zeroed_vec(n)?),
             DType::Bf16 | DType::F16 => HostData::Half(try_zeroed_vec(n)?),
+            DType::Fp8E4m3 => HostData::Byte(try_zeroed_vec(n)?),
         })
     }
 
@@ -281,6 +285,7 @@ impl HostData {
             DType::F32 => HostData::F32(try_empty_vec(n)?),
             DType::U32 => HostData::U32(try_empty_vec(n)?),
             DType::Bf16 | DType::F16 => HostData::Half(try_empty_vec(n)?),
+            DType::Fp8E4m3 => HostData::Byte(try_empty_vec(n)?),
         })
     }
 
@@ -300,6 +305,9 @@ impl HostData {
             HostData::Half(v) => {
                 let (halves, _) = bytes.as_chunks::<2>();
                 v.extend(halves.iter().map(|h| endian.u16(*h)));
+            }
+            HostData::Byte(v) => {
+                v.extend_from_slice(bytes);
             }
         }
     }
@@ -505,6 +513,7 @@ impl Tensor {
                 };
                 v.fill(bits);
             }
+            HostData::Byte(v) => v.fill(crate::fp8::FP8_E4M3_ONE),
         }
         Ok(tensor)
     }
@@ -728,6 +737,45 @@ impl Tensor {
         }
     }
 
+    /// Build a contiguous `Fp8E4m3` host tensor from raw E4M3FN bytes, charged to `budget`.
+    pub fn from_fp8_bits(bits: &[u8], shape: &[usize], budget: &Budget) -> Result<Self, OjasError> {
+        const OP: &str = "Tensor::from_fp8_bits";
+        let n = num_elements(shape)?;
+        if bits.len() != n {
+            return Err(OjasError::Shape {
+                op: OP,
+                detail: format!("data len {} != shape product {n}", bits.len()),
+            });
+        }
+        let mut tensor = Self::zeros(shape, DType::Fp8E4m3, budget)?;
+        tensor.fp8_slice_mut()?.copy_from_slice(bits);
+        Ok(tensor)
+    }
+
+    /// The contiguous `Fp8E4m3` window as raw E4M3FN bytes, borrowed.
+    pub fn fp8_slice(&self) -> Result<&[u8], OjasError> {
+        const OP: &str = "Tensor::fp8_slice";
+        self.expect_dtype(OP, DType::Fp8E4m3)?;
+        let w = self.host_window(OP)?;
+        match self.host_data(OP)? {
+            HostData::Byte(v) => Ok(&v[w.start..w.start + w.len]),
+            _ => Err(storage_mismatch(OP, self.dtype)),
+        }
+    }
+
+    /// The contiguous `Fp8E4m3` window as raw E4M3FN bytes, mutable.
+    /// The allocation must be uniquely owned.
+    pub fn fp8_slice_mut(&mut self) -> Result<&mut [u8], OjasError> {
+        const OP: &str = "Tensor::fp8_slice_mut";
+        self.expect_dtype(OP, DType::Fp8E4m3)?;
+        let w = self.host_window(OP)?;
+        let dtype = self.dtype;
+        match self.host_data_mut(OP)? {
+            HostData::Byte(v) => Ok(&mut v[w.start..w.start + w.len]),
+            _ => Err(storage_mismatch(OP, dtype)),
+        }
+    }
+
     /// Whether the contiguous `F32` window holds no NaN or infinity, with
     /// the answer for the whole allocation cached on its storage.
     ///
@@ -822,6 +870,7 @@ impl Tensor {
             (HostData::U32(v), DType::U32) => HostSlice::U32(&v[range]),
             (HostData::Half(v), DType::Bf16) => HostSlice::Bf16(&v[range]),
             (HostData::Half(v), DType::F16) => HostSlice::F16(&v[range]),
+            (HostData::Byte(v), DType::Fp8E4m3) => HostSlice::Fp8E4m3(&v[range]),
             _ => return Err(storage_mismatch(OP, self.dtype)),
         })
     }
@@ -860,6 +909,9 @@ impl Tensor {
                 for (slot, x) in slots.iter_mut().zip(&v[w.start..w.start + w.len]) {
                     *slot = x.to_ne_bytes();
                 }
+            }
+            HostData::Byte(v) => {
+                dst.copy_from_slice(&v[w.start..w.start + w.len]);
             }
         }
         Ok(())
@@ -934,6 +986,7 @@ impl Tensor {
             HostData::F32(v) => walk(&v[range], per, &mut buf, f32::to_ne_bytes, &mut sink),
             HostData::U32(v) => walk(&v[range], per, &mut buf, u32::to_ne_bytes, &mut sink),
             HostData::Half(v) => walk(&v[range], per, &mut buf, u16::to_ne_bytes, &mut sink),
+            HostData::Byte(v) => walk(&v[range], per, &mut buf, |b| [b], &mut sink),
         }
     }
 

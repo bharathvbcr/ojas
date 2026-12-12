@@ -24,7 +24,7 @@ use std::path::Path;
 use ojas_core::{Backend, DType, OjasError, Tensor};
 use ojas_model::{bind, load_model_from_path, Eval, ModelParams, ModelSpec, Rope};
 
-use crate::cache::{append, run_pieces, Kv, Ring};
+use crate::cache::{append, run_pieces, Kv, KvCacheDType, Ring};
 use crate::decode::{self, check_token, Forward};
 use crate::gpt::check_params;
 use crate::sample::{leading_candidates, ranked_candidates, GenerateConfig};
@@ -93,6 +93,7 @@ pub struct DeviceDecoder<B: Backend> {
     spec: ModelSpec,
     params: ModelParams<Tensor>,
     kv: Kv,
+    kv_dtype: KvCacheDType,
     /// RoPE rows for positions `0..capacity`, resident on `B` since `new`;
     /// each forward takes a view of its positions.
     rope: Rope,
@@ -148,6 +149,18 @@ impl<B: Backend> DeviceDecoder<B> {
         params: &ModelParams<Tensor>,
         capacity: usize,
     ) -> Result<Self, OjasError> {
+        Self::new_with_kv_dtype(backend, spec, params, capacity, KvCacheDType::F32)
+    }
+
+    /// Like [`Self::new`], storing the per-layer KV cache in `kv_dtype`
+    /// (`F32`, `Bf16`, or `Fp8E4m3`).
+    pub fn new_with_kv_dtype(
+        backend: B,
+        spec: &ModelSpec,
+        params: &ModelParams<Tensor>,
+        capacity: usize,
+        kv_dtype: KvCacheDType,
+    ) -> Result<Self, OjasError> {
         const NEW: &str = "DeviceDecoder::new";
         check_params(NEW, spec, params)?;
         if capacity == 0 || capacity > spec.max_seq {
@@ -159,12 +172,13 @@ impl<B: Backend> DeviceDecoder<B> {
         let mut eval = Eval::new(backend);
         let params = bind(&mut eval, spec, &params.clone().into_flat())?;
         let ring = Ring::new(spec.attention_window(), capacity);
+        let dtype = kv_dtype.dtype();
         let kv = Kv::new(
             [spec.n_layer, spec.n_kv_head, spec.head_dim],
             ring,
             |shape| {
                 let backend = eval.backend();
-                let host = Tensor::zeros(shape, DType::F32, backend.budget())?;
+                let host = Tensor::zeros(shape, dtype, backend.budget())?;
                 let resident = backend.upload(&host)?;
                 drop(host);
                 Ok(resident)
@@ -179,10 +193,25 @@ impl<B: Backend> DeviceDecoder<B> {
             spec: *spec,
             params,
             kv,
+            kv_dtype,
             rope,
             traffic: HostTraffic::default(),
             pending: None,
         })
+    }
+
+    /// Storage precision of the device-resident KV cache.
+    pub fn kv_dtype(&self) -> KvCacheDType {
+        self.kv_dtype
+    }
+
+    /// Total logical element bytes occupied by the device-resident KV cache.
+    pub fn kv_bytes(&self) -> usize {
+        2 * self.spec.n_layer
+            * self.kv.ring.slots()
+            * self.spec.n_kv_head
+            * self.spec.head_dim
+            * self.kv_dtype.bytes_per_element()
     }
 
     /// Load a single-file or sharded safetensors checkpoint at `path` via

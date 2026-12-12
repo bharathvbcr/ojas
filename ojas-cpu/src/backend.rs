@@ -2379,6 +2379,47 @@ impl BackendModule for CpuBackend {
         ojas_core::dequantize_affine_bf16_tensors(packed, scales, biases, spec, &self.budget)
     }
 
+    fn dequant_fp8_bf16(
+        &self,
+        data: &Tensor,
+        scales: &Tensor,
+        spec: ojas_core::Fp8Spec,
+    ) -> Result<Tensor, OjasError> {
+        ojas_core::dequantize_fp8_bf16_tensors(data, scales, spec, &self.budget)
+    }
+
+    fn paged_kv_cache_write(
+        &self,
+        cache_pool: &mut Tensor,
+        src: &Tensor,
+        slot_mapping: &Tensor,
+    ) -> Result<(), OjasError> {
+        crate::kv::paged_kv_cache_write("paged_kv_cache_write", cache_pool, src, slot_mapping)
+    }
+
+    fn paged_attention_forward(
+        &self,
+        q: &Tensor,
+        k_pool: &Tensor,
+        v_pool: &Tensor,
+        block_tables: &Tensor,
+        context_lens: &Tensor,
+        query_offsets: &Tensor,
+        window: Option<usize>,
+    ) -> Result<Tensor, OjasError> {
+        crate::kv::paged_attention_forward(
+            "paged_attention_forward",
+            &self.budget,
+            q,
+            k_pool,
+            v_pool,
+            block_tables,
+            context_lens,
+            query_offsets,
+            window,
+        )
+    }
+
     fn mse_loss_forward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "mse_loss_forward";
         ojas_core::mse_loss_forward_dims(pred, target)?;

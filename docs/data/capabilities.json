@@ -9,7 +9,7 @@
     "implementations": {
       "cpu": {
         "crate": "ojas-cpu",
-        "implemented": 133,
+        "implemented": 136,
         "refusing_defaults": [],
         "trait_defaults": [
           "argmax_rows",
@@ -32,7 +32,7 @@
       },
       "metal": {
         "crate": "ojas-metal",
-        "implemented": 120,
+        "implemented": 123,
         "refusing_defaults": [
           "div_backward",
           "div_forward",
@@ -90,9 +90,8 @@
       },
       "wgpu": {
         "crate": "ojas-wgpu",
-        "implemented": 114,
+        "implemented": 118,
         "refusing_defaults": [
-          "dequant_affine_bf16",
           "div_backward",
           "div_forward",
           "dropout_backward",
@@ -120,7 +119,6 @@
           "autocast_mode",
           "autocast_region",
           "causal_sdpa_backward_recompute",
-          "dequant_affine_bf16",
           "div_backward",
           "div_forward",
           "dropout_backward",
@@ -179,6 +177,7 @@
       "conv_transpose2d_backward",
       "conv_transpose2d_forward",
       "dequant_affine_bf16",
+      "dequant_fp8_bf16",
       "div_backward",
       "div_forward",
       "dropout_backward",
@@ -216,6 +215,8 @@
       "max_pool2d_forward",
       "mse_loss_backward",
       "mse_loss_forward",
+      "paged_attention_forward",
+      "paged_kv_cache_write",
       "permute",
       "pow_backward",
       "pow_forward",
@@ -246,7 +247,7 @@
       "tanh_backward",
       "tanh_forward"
     ],
-    "total_methods": 149
+    "total_methods": 152
   },
   "extensions": [
     {

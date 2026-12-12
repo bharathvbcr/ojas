@@ -3253,6 +3253,60 @@ pub trait BackendModule: BackendCore {
         Err(unsupported_op(self.id(), "dequant_affine_bf16"))
     }
 
+    /// Dequantise an OCP FP8 E4M3FN block-scaled weight `[rows, cols]` (`Fp8E4m3` + `Bf16` scales)
+    /// to a new `Bf16 [rows, cols]` tensor. Validated by [`crate::dequant_fp8_bf16_dims`].
+    fn dequant_fp8_bf16(
+        &self,
+        data: &Tensor,
+        scales: &Tensor,
+        spec: crate::Fp8Spec,
+    ) -> Result<Tensor, OjasError> {
+        let _ = (data, scales, spec);
+        Err(unsupported_op(self.id(), "dequant_fp8_bf16"))
+    }
+
+    /// Write `src` (`[N, Hkv, D]`) into a paged KV cache pool (`[num_blocks, block_size, Hkv, D]`)
+    /// at the flat physical slots given by `slot_mapping` (`[N]` `U32`, where slot `s` maps to
+    /// block `s / block_size`, offset `s % block_size`). `cache_pool` must be uniquely owned.
+    /// Validated by [`crate::paged_kv_cache_write_dims`].
+    fn paged_kv_cache_write(
+        &self,
+        cache_pool: &mut Tensor,
+        src: &Tensor,
+        slot_mapping: &Tensor,
+    ) -> Result<(), OjasError> {
+        let _ = (cache_pool, src, slot_mapping);
+        Err(unsupported_op(self.id(), "paged_kv_cache_write"))
+    }
+
+    /// Causal paged attention over ragged query batches `q` (`[total_q, H, D]`, `F32`) reading
+    /// physical KV block pools `k_pool`, `v_pool` (`[num_blocks, block_size, Hkv, D]`,
+    /// `F32 | Bf16 | Fp8E4m3`) indexed by `block_tables` (`[num_seqs, max_blocks_per_seq]`),
+    /// `context_lens` (`[num_seqs]`), and `query_offsets` (`[num_seqs + 1]`).
+    /// Returns `F32 [total_q, H, D]`. Validated by [`crate::paged_attention_dims`].
+    #[allow(clippy::too_many_arguments)]
+    fn paged_attention_forward(
+        &self,
+        q: &Tensor,
+        k_pool: &Tensor,
+        v_pool: &Tensor,
+        block_tables: &Tensor,
+        context_lens: &Tensor,
+        query_offsets: &Tensor,
+        window: Option<usize>,
+    ) -> Result<Tensor, OjasError> {
+        let _ = (
+            q,
+            k_pool,
+            v_pool,
+            block_tables,
+            context_lens,
+            query_offsets,
+            window,
+        );
+        Err(unsupported_op(self.id(), "paged_attention_forward"))
+    }
+
     /// Fused quantised linear forward: `y = input @ dequant(packed, scales, biases)^T`.
     ///
     /// Validated at the boundary by [`linear_q_forward_dims`](crate::linear_q_forward_dims).
@@ -3547,6 +3601,9 @@ macro_rules! with_backend_methods {
             op fn cached_attention_forward(&self, q: &$crate::Tensor, k_cache: &$crate::Tensor, v_cache: &$crate::Tensor, kv_len: usize, window: Option<usize>) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn kv_cache_write(&self, cache: &mut $crate::Tensor, src: &$crate::Tensor, at: usize) -> Result<(), $crate::OjasError>;
             op fn dequant_affine_bf16(&self, packed: &$crate::Tensor, scales: &$crate::Tensor, biases: &$crate::Tensor, spec: $crate::AffineSpec) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn dequant_fp8_bf16(&self, data: &$crate::Tensor, scales: &$crate::Tensor, spec: $crate::Fp8Spec) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn paged_kv_cache_write(&self, cache_pool: &mut $crate::Tensor, src: &$crate::Tensor, slot_mapping: &$crate::Tensor) -> Result<(), $crate::OjasError>;
+            op fn paged_attention_forward(&self, q: &$crate::Tensor, k_pool: &$crate::Tensor, v_pool: &$crate::Tensor, block_tables: &$crate::Tensor, context_lens: &$crate::Tensor, query_offsets: &$crate::Tensor, window: Option<usize>) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn linear_q_forward(&self, input: &$crate::Tensor, packed: &$crate::Tensor, scales: &$crate::Tensor, biases: &$crate::Tensor, spec: $crate::AffineSpec) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn linear_q_backward_input(&self, input: &$crate::Tensor, packed: &$crate::Tensor, scales: &$crate::Tensor, biases: &$crate::Tensor, spec: $crate::AffineSpec, grad_output: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn argmax_rows(&self, x: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
@@ -3783,6 +3840,9 @@ macro_rules! emit_in_group {
     (module, cached_attention_forward, $($then:tt)*) => { $($then)* };
     (module, kv_cache_write, $($then:tt)*) => { $($then)* };
     (module, dequant_affine_bf16, $($then:tt)*) => { $($then)* };
+    (module, dequant_fp8_bf16, $($then:tt)*) => { $($then)* };
+    (module, paged_kv_cache_write, $($then:tt)*) => { $($then)* };
+    (module, paged_attention_forward, $($then:tt)*) => { $($then)* };
     (module, linear_q_forward, $($then:tt)*) => { $($then)* };
     (module, linear_q_backward_input, $($then:tt)*) => { $($then)* };
     (module, mse_loss_forward, $($then:tt)*) => { $($then)* };
@@ -4914,6 +4974,9 @@ pub(crate) mod tests {
             op(backend.cached_attention_forward(&t, &t, &t, 1, None)),
             op(backend.kv_cache_write(&mut m, &t, 0)),
             op(backend.dequant_affine_bf16(&t, &t, &t, crate::AffineSpec::q8())),
+            op(backend.dequant_fp8_bf16(&t, &t, crate::Fp8Spec::g64())),
+            op(backend.paged_kv_cache_write(&mut m, &t, &t)),
+            op(backend.paged_attention_forward(&t, &t, &t, &t, &t, &t, None)),
             op(backend.linear_q_forward(&t, &t, &t, &t, crate::AffineSpec::q8())),
             op(backend.linear_q_backward_input(&t, &t, &t, &t, crate::AffineSpec::q8(), &t)),
             op(backend.argmax_rows(&t)),
@@ -5059,6 +5122,9 @@ pub(crate) mod tests {
             "cached_attention_forward",
             "kv_cache_write",
             "dequant_affine_bf16",
+            "dequant_fp8_bf16",
+            "paged_kv_cache_write",
+            "paged_attention_forward",
             "linear_q_forward",
             "linear_q_backward_input",
             "argmax_rows",
@@ -5278,6 +5344,9 @@ pub(crate) mod tests {
                     "cached_attention_forward",
                     "kv_cache_write",
                     "dequant_affine_bf16",
+                    "dequant_fp8_bf16",
+                    "paged_kv_cache_write",
+                    "paged_attention_forward",
                     "linear_q_forward",
                     "linear_q_backward_input",
                     "mse_loss_forward",
@@ -5486,6 +5555,29 @@ pub(crate) mod tests {
                 .dequant_affine_bf16(&codes, &params, &params, crate::AffineSpec::q8())
                 .map(drop),
             "dequant_affine_bf16",
+        );
+        let fp8 = Tensor::from_fp8_bits(&[0u8; 64], &[1, 64], &budget).unwrap();
+        refused(
+            backend
+                .dequant_fp8_bf16(&fp8, &params, crate::Fp8Spec::g64())
+                .map(drop),
+            "dequant_fp8_bf16",
+        );
+        let mut pool = Tensor::from_f32(&[7.0; 8], &[1, 2, 1, 4], &budget).unwrap();
+        let src_p = Tensor::from_f32(&[1.0; 4], &[1, 1, 4], &budget).unwrap();
+        let slots = Tensor::from_u32(&[0], &[1], &budget).unwrap();
+        refused(
+            backend.paged_kv_cache_write(&mut pool, &src_p, &slots),
+            "paged_kv_cache_write",
+        );
+        let bt = Tensor::from_u32(&[0], &[1, 1], &budget).unwrap();
+        let cl = Tensor::from_u32(&[1], &[1], &budget).unwrap();
+        let qo = Tensor::from_u32(&[0, 1], &[2], &budget).unwrap();
+        refused(
+            backend
+                .paged_attention_forward(&src_p, &pool, &pool, &bt, &cl, &qo, None)
+                .map(drop),
+            "paged_attention_forward",
         );
         assert_eq!(
             cache.to_f32_vec().unwrap(),
