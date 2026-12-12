@@ -322,15 +322,19 @@ fn an_optimizer_or_sync_fault_poisons_and_later_steps_refuse() {
         ("download", 0),
     ] {
         let (_tmp, mut t) = trainer(Probe::new(exact(1 << 30)), config(1));
+        assert_eq!(t.poison_cause(), None, "{op}");
         t.step().unwrap();
         let cursor = t.cursor();
         t.backend().fail(op, nth, Fault::Backend);
-        t.step().unwrap_err();
+        let err = t.step().unwrap_err();
         assert_eq!(t.state(), TrainState::Poisoned, "{op}");
+        assert_eq!(t.poison_cause(), Some(err.to_string().as_str()), "{op}");
         assert_eq!(t.step_count(), 1, "{op}");
         assert_eq!(t.cursor(), cursor, "{op}");
         t.backend().clear_fault();
         assert!(matches!(t.step(), Err(OjasError::Poisoned)), "{op}");
+        // The first poisoning cause is preserved across subsequent refused calls.
+        assert_eq!(t.poison_cause(), Some(err.to_string().as_str()), "{op}");
         assert!(
             matches!(t.step_tokens(&[batch(1)]), Err(OjasError::Poisoned)),
             "{op}"
@@ -1252,6 +1256,7 @@ fn only_a_timeout_is_held_and_any_other_settle_error_poisons() {
             let ctx = format!("{settle:?} via_save={via_save}: {err:?}");
             assert!(!matches!(err, OjasError::WaitTimeout { .. }), "{ctx}");
             assert_eq!(t.state(), TrainState::Poisoned, "{ctx}");
+            assert_eq!(t.poison_cause(), Some(err.to_string().as_str()), "{ctx}");
             assert_eq!(t.step_count(), 1, "{ctx}");
             t.backend().clear_fault();
             assert!(matches!(t.step(), Err(OjasError::Poisoned)), "{ctx}");

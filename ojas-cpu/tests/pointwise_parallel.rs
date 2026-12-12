@@ -908,7 +908,8 @@ fn permute_accepts_rank_zero_and_refuses_empty_axes() {
     let empty = Tensor::zeros(&[2, 0, 3], ojas_core::DType::F32, &Budget::new(u64::MAX)).unwrap();
     match cpu.permute(&empty, &[1, 2, 0]) {
         Err(OjasError::Shape { op, detail }) => {
-            assert_eq!((op, detail.as_str()), ("permute", "empty tensor"))
+            assert_eq!(op, "permute");
+            assert!(detail.contains("empty tensor"), "{detail}");
         }
         other => panic!("expected Shape(empty tensor), got {other:?}"),
     }
