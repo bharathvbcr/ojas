@@ -7,7 +7,6 @@
 use std::sync::Arc;
 
 use ojas_core::{Autocast, Backend, Budget, Numerics, OjasError, Tensor};
-use ojas_cpu::CpuBackend;
 use ojas_data::Bpe;
 use ojas_device::{
     Device, MemoryArchitecture, MemoryProbe, MemoryReport, ResourcePlan, ResourcePolicy,
@@ -15,8 +14,8 @@ use ojas_device::{
 };
 use ojas_model::{ModelSpec, TrainState, Trainer};
 
-use crate::external::{ExternalDeviceProvider, ExternalMemory};
 use crate::gate::{CancelSlot, Check, Gated};
+use crate::registry::{BackendOpenOpts, OpenedBackend};
 use crate::session::{self, DeviceKind, Lease};
 
 /// The model's parameters: resident on the device, or owned by the trainer
@@ -110,24 +109,15 @@ impl<B: Backend + Clone> Model<B> {
     }
 }
 
-pub enum Engine {
-    Cpu(Model<Gated<CpuBackend>>),
-    #[cfg(target_os = "macos")]
-    Metal(Model<Gated<ojas_metal::MetalBackend>>),
-    Wgpu(Model<Gated<Arc<ojas_wgpu::WgpuBackend>>>),
-    External(Model<Gated<Arc<dyn Backend + Send + Sync>>>),
-}
+/// The session's live model backed by any registered [`Backend`] (built-in or
+/// external), gated by the session's [`CancelSlot`].
+pub struct Engine(pub Model<Gated<Arc<dyn Backend + Send + Sync>>>);
 
-/// Run `$body` with `$m` bound to the engine's `Model<_>`, whatever its
-/// backend type.
+/// Run `$body` with `$m` bound to the engine's `Model<_>`.
 macro_rules! on_model {
     ($engine:expr, $m:ident => $body:expr) => {
         match $engine {
-            $crate::model::Engine::Cpu($m) => $body,
-            #[cfg(target_os = "macos")]
-            $crate::model::Engine::Metal($m) => $body,
-            $crate::model::Engine::Wgpu($m) => $body,
-            $crate::model::Engine::External($m) => $body,
+            $crate::model::Engine($m) => $body,
         }
     };
 }
@@ -162,73 +152,38 @@ pub struct Placement {
     pub numerics: Option<Numerics>,
 }
 
-/// A backend opened for a new session, before it is wrapped.
-pub enum Opened {
-    Cpu(CpuBackend),
-    #[cfg(target_os = "macos")]
-    Metal(ojas_metal::MetalBackend),
-    Wgpu(Arc<ojas_wgpu::WgpuBackend>),
-    External {
-        backend: Arc<dyn Backend + Send + Sync>,
-        provider: Arc<dyn ExternalDeviceProvider>,
-    },
-}
+/// A backend opened for a new session through the accelerator registry, before
+/// it is wrapped in [`Gated`].
+pub struct Opened(pub OpenedBackend);
 
-/// The memory probe of a GPU session's device, for [`ResourcePlan::derive`].
-/// A CPU session plans with none: its memory is the host's, which the
-/// system profile already reads.
-#[derive(Clone, Copy, Debug)]
-pub enum DeviceProbe {
-    #[cfg(target_os = "macos")]
-    Metal(ojas_metal::MetalMemory),
-    Wgpu(ojas_wgpu::WgpuMemory),
-    External(ExternalMemory),
-}
-
-/// Forwards every reading to the backend's own probe.
-macro_rules! on_probe {
-    ($probe:expr, $p:ident => $body:expr) => {
-        match $probe {
-            #[cfg(target_os = "macos")]
-            DeviceProbe::Metal($p) => $body,
-            DeviceProbe::Wgpu($p) => $body,
-            DeviceProbe::External($p) => $body,
-        }
-    };
-}
+/// The memory probe of an accelerator session's device, for
+/// [`ResourcePlan::derive`]. A CPU session plans with none: its memory is the
+/// host's, which the system profile already reads.
+#[derive(Clone)]
+pub struct DeviceProbe(pub Arc<dyn MemoryProbe + Send + Sync>);
 
 impl MemoryProbe for DeviceProbe {
     fn kind(&self) -> Device {
-        on_probe!(self, p => p.kind())
+        self.0.kind()
     }
     fn memory_bytes(&self) -> MemoryReport {
-        on_probe!(self, p => p.memory_bytes())
+        self.0.memory_bytes()
     }
     fn resident_bytes(&self) -> MemoryReport {
-        on_probe!(self, p => p.resident_bytes())
+        self.0.resident_bytes()
     }
     fn pool_cache_bytes(&self) -> MemoryReport {
-        on_probe!(self, p => p.pool_cache_bytes())
+        self.0.pool_cache_bytes()
     }
     fn architecture(&self) -> MemoryArchitecture {
-        on_probe!(self, p => p.architecture())
+        self.0.architecture()
     }
 }
 
-/// What `opened`'s device reports about its memory; `None` for the CPU.
+/// What `opened`'s device reports about its memory; `None` for the CPU or an
+/// accelerator without a memory probe.
 pub fn device_probe(opened: &Opened) -> Result<Option<DeviceProbe>, String> {
-    match opened {
-        Opened::Cpu(_) => Ok(None),
-        #[cfg(target_os = "macos")]
-        Opened::Metal(b) => b
-            .memory()
-            .map(|m| Some(DeviceProbe::Metal(m)))
-            .map_err(|e| crate::ojas_error("metal", &e)),
-        Opened::Wgpu(b) => Ok(Some(DeviceProbe::Wgpu(b.context().memory()))),
-        Opened::External { backend, provider } => Ok(provider
-            .memory_probe(backend.as_ref())
-            .map(DeviceProbe::External)),
-    }
+    Ok(opened.0.probe.as_ref().map(|p| DeviceProbe(Arc::clone(p))))
 }
 
 /// The plan for a session of `caller` bytes on `probe`'s device: the device
@@ -293,66 +248,39 @@ pub fn device_label(device: Device) -> &'static str {
         Device::Cpu => "CPU",
         Device::Cuda => "CUDA",
         Device::Hip => "HIP",
+        Device::Tpu => "TPU",
+        Device::Trainium => "Trainium",
     }
 }
 
 /// `opened` charging `budget` instead, on the same device.
 fn rebudget(opened: Opened, budget: Budget) -> Opened {
-    match opened {
-        Opened::Cpu(b) => Opened::Cpu(b),
-        #[cfg(target_os = "macos")]
-        Opened::Metal(b) => Opened::Metal(b.with_budget(budget)),
-        Opened::Wgpu(b) => Opened::Wgpu(Arc::new(ojas_wgpu::WgpuBackend::with_context(
-            b.context().clone(),
-            budget,
-        ))),
-        Opened::External { backend, provider } => {
-            let backend = provider.rebudget(backend, budget);
-            Opened::External { backend, provider }
-        }
-    }
+    Opened(opened.0.rebudget(budget))
 }
 
 fn open_on(
     placement: &Placement,
     budget: Budget,
-    mut check: impl FnMut() -> Result<(), String>,
+    check: impl FnMut() -> Result<(), String>,
 ) -> Result<Opened, String> {
-    match placement.device {
-        DeviceKind::Cpu { threads } => {
-            let cpu = if threads <= 1 {
-                CpuBackend::new(budget)
-            } else {
-                let cpu = CpuBackend::with_threads(budget, threads)
-                    .map_err(|e| crate::ojas_error("load", &e))?;
-                // Every worker exists before the session does: a spawn
-                // failure refuses the load, not a later step.
-                cpu.start_workers()
-                    .map_err(|e| crate::ojas_error("load", &e))?;
-                cpu
-            };
-            Ok(Opened::Cpu(match placement.numerics {
-                Some(n) => cpu.with_numerics(n),
-                None => cpu,
-            }))
-        }
-        #[cfg(target_os = "macos")]
-        DeviceKind::Metal => crate::owner::open_metal(budget, check).map(Opened::Metal),
-        #[cfg(not(target_os = "macos"))]
-        DeviceKind::Metal => {
-            crate::owner::open_metal(check).and(Err("metal: Metal requires macOS".to_string()))
-        }
-        DeviceKind::Wgpu => {
-            crate::owner::open_wgpu(budget, check).map(|w| Opened::Wgpu(Arc::new(w)))
-        }
+    let (device, opts) = match placement.device {
+        DeviceKind::Cpu { threads } => (
+            Device::Cpu,
+            BackendOpenOpts {
+                budget,
+                threads,
+                numerics: placement.numerics,
+            },
+        ),
+        DeviceKind::Metal => (Device::Metal, BackendOpenOpts::with_budget(budget)),
+        DeviceKind::Wgpu => (Device::Vulkan, BackendOpenOpts::with_budget(budget)),
         DeviceKind::External(code) => {
-            check()?;
-            let provider = crate::external::external_provider(code)
-                .ok_or_else(|| crate::load::CUDA_REFUSED.to_string())?;
-            let backend = crate::owner::open_external(Arc::clone(&provider), budget, check)?;
-            Ok(Opened::External { backend, provider })
+            let device = crate::external::external_device_for_code(code)
+                .ok_or_else(|| format!("load: unknown device {code}"))?;
+            (device, BackendOpenOpts::with_budget(budget))
         }
-    }
+    };
+    crate::registry::open_device(device, opts, check).map(Opened)
 }
 
 /// Builds a session's model on whatever backend it was given.
@@ -377,30 +305,13 @@ pub fn state_on(
 ) -> Result<ModelState, String> {
     let slot = Arc::new(CancelSlot::default());
     let armed = slot.arm(check);
-    let engine = match opened {
-        // The CPU reports every fault from the op that caused it.
-        Opened::Cpu(b) => build
-            .build(Gated::new(b, Arc::clone(&slot)))
-            .map(Engine::Cpu),
-        #[cfg(target_os = "macos")]
-        Opened::Metal(b) => {
-            let backend = Gated::new(b, Arc::clone(&slot));
-            let sync = backend.clone();
-            let built = build.build(backend).map(Engine::Metal);
-            settle_build(&sync, built)
-        }
-        Opened::Wgpu(b) => {
-            let backend = Gated::new(b, Arc::clone(&slot));
-            let sync = backend.clone();
-            let built = build.build(backend).map(Engine::Wgpu);
-            settle_build(&sync, built)
-        }
-        Opened::External { backend, .. } => {
-            let backend = Gated::new(backend, Arc::clone(&slot));
-            let sync = backend.clone();
-            let built = build.build(backend).map(Engine::External);
-            settle_build(&sync, built)
-        }
+    let backend = Gated::new(opened.0.backend, Arc::clone(&slot));
+    let sync = backend.clone();
+    let built = build.build(backend).map(Engine);
+    let engine = if opened.0.defers_faults {
+        settle_build(&sync, built)
+    } else {
+        built
     };
     let engine = engine.map_err(|e| armed.report("load", &e))?;
     drop(armed);

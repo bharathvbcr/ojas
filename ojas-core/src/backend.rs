@@ -22,6 +22,8 @@ pub enum BackendId {
     Wgpu,
     Cuda,
     Hip,
+    Tpu,
+    Trainium,
 }
 
 /// Arithmetic contract a backend promises.
@@ -178,13 +180,23 @@ impl GemmProvider {
             (Numerics::Exact, BackendId::Metal) => Self::TesslFixedOrder,
             (
                 Numerics::Exact,
-                BackendId::Cpu | BackendId::Wgpu | BackendId::Cuda | BackendId::Hip,
+                BackendId::Cpu
+                | BackendId::Wgpu
+                | BackendId::Cuda
+                | BackendId::Hip
+                | BackendId::Tpu
+                | BackendId::Trainium,
             ) => Self::CpuReference,
             (Numerics::Fast, BackendId::Metal) => Self::TesslTensorOps,
             (Numerics::Fast, BackendId::Cpu) => Self::cpu_fast(),
-            (Numerics::Fast, BackendId::Wgpu | BackendId::Cuda | BackendId::Hip) => {
-                Self::PortableFast
-            }
+            (
+                Numerics::Fast,
+                BackendId::Wgpu
+                | BackendId::Cuda
+                | BackendId::Hip
+                | BackendId::Tpu
+                | BackendId::Trainium,
+            ) => Self::PortableFast,
         }
     }
 
@@ -4464,7 +4476,13 @@ pub(crate) mod tests {
     fn default_attention_forward_refuses_under_its_own_name() {
         let budget = Budget::new(1 << 10);
         let t = Tensor::from_f32(&[1.0], &[1, 1, 1, 1], &budget).unwrap();
-        for id in [BackendId::Wgpu, BackendId::Cuda, BackendId::Hip] {
+        for id in [
+            BackendId::Wgpu,
+            BackendId::Cuda,
+            BackendId::Hip,
+            BackendId::Tpu,
+            BackendId::Trainium,
+        ] {
             let backend = NoUpload {
                 id,
                 budget: budget.clone(),
@@ -5386,6 +5404,8 @@ pub(crate) mod tests {
             BackendId::Wgpu,
             BackendId::Cuda,
             BackendId::Hip,
+            BackendId::Tpu,
+            BackendId::Trainium,
         ];
         for id in ids {
             let exact = GemmProvider::select(Numerics::Exact, id);

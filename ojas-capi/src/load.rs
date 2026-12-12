@@ -38,14 +38,34 @@ pub const DEVICE_WGPU: u32 = 3;
 /// opt-in adaptivity. `threads` is not read. Memory budgets are unchanged:
 /// they stay the caller's, under the process ceiling.
 pub const DEVICE_CPU_AUTO: u32 = 4;
-/// CUDA: reserved and refused ([`CUDA_REFUSED`]) at decode, before a file is
-/// read or a device opened, for load, new and resume alike. CUDA is a separate
-/// extension outside this repository, and this crate does not link it.
+/// CUDA: reserved and refused ([`CUDA_REFUSED`]) at decode when no CUDA
+/// backend factory is registered, before a file is read or a device opened,
+/// for load, new and resume alike.
 pub const DEVICE_CUDA: u32 = 5;
+/// AMD ROCm HIP: refused ([`HIP_REFUSED`]) at decode when no HIP backend is
+/// compiled or registered.
+pub const DEVICE_HIP: u32 = 6;
+/// Google Cloud TPU: refused ([`TPU_REFUSED`]) at decode when no external TPU
+/// backend factory is registered.
+pub const DEVICE_TPU: u32 = 7;
+/// AWS Trainium: refused ([`TRAINIUM_REFUSED`]) at decode when no external
+/// Trainium backend factory is registered.
+pub const DEVICE_TRAINIUM: u32 = 8;
 
 /// The error for [`DEVICE_CUDA`].
 pub const CUDA_REFUSED: &str = "load: device 5 (CUDA) is refused: this build has no CUDA \
      backend, and the C ABI does not link the separate CUDA extension";
+
+/// The error for [`DEVICE_HIP`] when no HIP backend is compiled or registered.
+pub const HIP_REFUSED: &str = "load: device 6 (HIP) is refused: this build has no HIP \
+     backend registered";
+
+/// The error for [`DEVICE_TPU`] when no TPU backend is registered.
+pub const TPU_REFUSED: &str = "load: device 7 (TPU) is refused: no TPU backend is registered";
+
+/// The error for [`DEVICE_TRAINIUM`] when no Trainium backend is registered.
+pub const TRAINIUM_REFUSED: &str = "load: device 8 (Trainium) is refused: no Trainium backend \
+     is registered";
 
 /// A session's byte budget when the caller names none: 1 GiB. Every
 /// session budget is drawn from the process ceiling
@@ -284,10 +304,31 @@ pub(crate) fn placement(f: &Fields<'_>) -> Result<Placement, String> {
         DEVICE_METAL => DeviceKind::Metal,
         DEVICE_WGPU => DeviceKind::Wgpu,
         DEVICE_CUDA => {
-            if crate::external::has_external_provider(DEVICE_CUDA) {
+            if crate::registry::has_backend_factory(ojas_device::Device::Cuda) {
                 DeviceKind::External(DEVICE_CUDA)
             } else {
                 return Err(CUDA_REFUSED.to_string());
+            }
+        }
+        DEVICE_HIP => {
+            if crate::registry::has_backend_factory(ojas_device::Device::Hip) {
+                DeviceKind::External(DEVICE_HIP)
+            } else {
+                return Err(HIP_REFUSED.to_string());
+            }
+        }
+        DEVICE_TPU => {
+            if crate::registry::has_backend_factory(ojas_device::Device::Tpu) {
+                DeviceKind::External(DEVICE_TPU)
+            } else {
+                return Err(TPU_REFUSED.to_string());
+            }
+        }
+        DEVICE_TRAINIUM => {
+            if crate::registry::has_backend_factory(ojas_device::Device::Trainium) {
+                DeviceKind::External(DEVICE_TRAINIUM)
+            } else {
+                return Err(TRAINIUM_REFUSED.to_string());
             }
         }
         DEVICE_CPU_AUTO => {

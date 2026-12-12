@@ -24,6 +24,7 @@ mod load;
 mod model;
 mod owner;
 mod profile;
+mod registry;
 mod session;
 mod tokenize;
 mod train;
@@ -40,7 +41,12 @@ pub use external::{
 };
 pub use generate::{argmax, generate_argmax, GEN_LOGITS};
 pub use load::{
-    inspect, resolve_dir_under_root, resolve_under_root, CUDA_REFUSED, DEVICE_CUDA, INLINE_PATH_MAX,
+    inspect, resolve_dir_under_root, resolve_under_root, CUDA_REFUSED, DEVICE_CUDA, DEVICE_HIP,
+    DEVICE_TPU, DEVICE_TRAINIUM, HIP_REFUSED, INLINE_PATH_MAX, TPU_REFUSED, TRAINIUM_REFUSED,
+};
+pub use registry::{
+    has_backend_factory, has_backend_id, register_backend_factory, unregister_backend_factory,
+    BackendFactory, BackendOpenOpts, OpenedBackend,
 };
 pub use session::{
     clear_last_error, clear_sessions, last_error, memory_ceiling, reset_sessions, session_count,
