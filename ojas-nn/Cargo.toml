@@ -14,3 +14,4 @@ ojas-io = { path = "../ojas-io" }
 
 [dev-dependencies]
 ojas-cpu = { path = "../ojas-cpu" }
+ojas-data = { path = "../ojas-data" }

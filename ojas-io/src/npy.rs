@@ -51,6 +51,171 @@ impl NpyArray {
 
 pub const MAX_NPY_HEADER_BYTES: usize = 1 << 20;
 
+/// Element dtype supported by [`read_npy_header`] for streaming `.npy` readers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum NpyDtype {
+    F32,
+    F64,
+    I64,
+    U32,
+    I32,
+    U8,
+}
+
+impl NpyDtype {
+    /// Byte size of one element.
+    #[inline]
+    pub const fn item_size(self) -> usize {
+        match self {
+            Self::U8 => 1,
+            Self::F32 | Self::U32 | Self::I32 => 4,
+            Self::F64 | Self::I64 => 8,
+        }
+    }
+
+    /// NumPy dtype descriptor string (little-endian).
+    #[inline]
+    pub const fn descr(self) -> &'static str {
+        match self {
+            Self::F32 => "<f4",
+            Self::F64 => "<f8",
+            Self::I64 => "<i8",
+            Self::U32 => "<u4",
+            Self::I32 => "<i4",
+            Self::U8 => "|u1",
+        }
+    }
+}
+
+/// Validated `.npy` header metadata without loading the payload into memory.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NpyHeader {
+    pub shape: Vec<usize>,
+    pub dtype: NpyDtype,
+    /// Byte offset where the C-order payload begins.
+    pub data_offset: u64,
+    /// Exact payload byte length (`numel * dtype.item_size()`).
+    pub payload_bytes: u64,
+}
+
+/// Validate and parse only the header of a C-order `.npy` file, returning the
+/// open [`File`] handle and [`NpyHeader`] without reading any payload bytes.
+pub fn read_npy_header(path: &Path) -> Result<(File, NpyHeader), String> {
+    use std::io::Read;
+
+    let what = path.display();
+    let (mut f, file_len) = crate::open::open_regular_file(path).map_err(String::from)?;
+
+    let mut magic_ver = [0u8; 8];
+    f.read_exact(&mut magic_ver)
+        .map_err(|e| format!("{what}: read header: {e}"))?;
+    const MAGIC: &[u8] = b"\x93NUMPY";
+    if &magic_ver[..6] != MAGIC {
+        return Err(format!("{what}: not an .npy file (bad magic)"));
+    }
+    let ver_major = magic_ver[6];
+    let ver_minor = magic_ver[7];
+    let (header_len, prefix) = match ver_major {
+        1 => {
+            let mut hl = [0u8; 2];
+            f.read_exact(&mut hl)
+                .map_err(|e| format!("{what}: read header length: {e}"))?;
+            (usize::from(u16::from_le_bytes(hl)), 10u64)
+        }
+        2 | 3 => {
+            let mut hl = [0u8; 4];
+            f.read_exact(&mut hl)
+                .map_err(|e| format!("{what}: read header length: {e}"))?;
+            (u32::from_le_bytes(hl) as usize, 12u64)
+        }
+        v => {
+            return Err(format!(
+                "{what}: unsupported npy format version {v}.{ver_minor}"
+            ))
+        }
+    };
+    if header_len > MAX_NPY_HEADER_BYTES || header_len as u64 > file_len.saturating_sub(prefix) {
+        return Err(format!(
+            "{what}: header length {header_len} exceeds the cap {MAX_NPY_HEADER_BYTES} or the file"
+        ));
+    }
+    let mut header_bytes = vec![0u8; header_len];
+    f.read_exact(&mut header_bytes)
+        .map_err(|e| format!("{what}: read header: {e}"))?;
+    let header = std::str::from_utf8(&header_bytes)
+        .map_err(|e| format!("{what}: header is not UTF-8: {e}"))?;
+
+    let data_offset = prefix + header_len as u64;
+    if !data_offset.is_multiple_of(16) {
+        return Err(format!(
+            "{what}: header is not padded to a multiple of 16 bytes ({data_offset} bytes before the data)"
+        ));
+    }
+    let Some(body) = header.strip_suffix('\n') else {
+        return Err(format!("{what}: header does not end with a newline"));
+    };
+    if !body.trim_end_matches(' ').ends_with('}') {
+        return Err(format!(
+            "{what}: header dict is not closed by '}}' followed only by space padding and a newline"
+        ));
+    }
+    if ver_major != 3 && !header.is_ascii() {
+        return Err(format!(
+            "{what}: a version {ver_major} header must be ASCII"
+        ));
+    }
+
+    let descr = dict_value(header, "descr").map_err(|e| format!("{what}: {e}"))?;
+    let fortran = dict_value(header, "fortran_order").map_err(|e| format!("{what}: {e}"))?;
+    let shape_src = dict_value(header, "shape").map_err(|e| format!("{what}: {e}"))?;
+    if fortran == "False" {
+        // C order accepted
+    } else if fortran == "True" {
+        return Err(format!("{what}: fortran-order npy not supported"));
+    } else {
+        return Err(format!(
+            "{what}: fortran_order is neither True nor False: {fortran}"
+        ));
+    }
+    let shape = parse_shape(shape_src).map_err(|e| format!("{what}: {e}"))?;
+    let numel = shape
+        .iter()
+        .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+        .ok_or_else(|| format!("{what}: shape overflows usize"))?;
+    let dtype = match descr {
+        "'<f4'" | "'|f4'" => NpyDtype::F32,
+        "'<f8'" | "'|f8'" => NpyDtype::F64,
+        "'<i8'" | "'|i8'" => NpyDtype::I64,
+        "'<u4'" | "'|u4'" => NpyDtype::U32,
+        "'<i4'" | "'|i4'" => NpyDtype::I32,
+        "'|u1'" | "'<u1'" | "'>u1'" => NpyDtype::U8,
+        other => return Err(format!("{what}: unsupported dtype {other}")),
+    };
+    let payload_bytes = (numel as u64)
+        .checked_mul(dtype.item_size() as u64)
+        .ok_or_else(|| format!("{what}: payload size overflows"))?;
+    let rest = file_len - data_offset;
+    if payload_bytes != rest {
+        return Err(format!(
+            "{what}: shape {shape:?} needs {payload_bytes} bytes, but {rest} follow the header"
+        ));
+    }
+    Ok((
+        f,
+        NpyHeader {
+            shape,
+            dtype,
+            data_offset,
+            payload_bytes,
+        },
+    ))
+}
+
+/// Positioned exact read of `buf.len()` bytes starting at byte offset `at`.
+pub fn read_exact_at(file: &File, buf: &mut [u8], at: u64) -> std::io::Result<()> {
+    crate::posread::read_exact_at(file, buf, at)
+}
+
 pub fn read_npy(path: &Path) -> Result<NpyArray, String> {
     read_npy_with_limit(path, None)
 }
@@ -297,6 +462,88 @@ pub fn write_npy_f32(path: &Path, shape: &[usize], data: &[f32]) -> Result<(), S
         f.write_all(&buf).map_err(|e| format!("payload: {e}"))?;
     }
     Ok(())
+}
+
+/// Write a C-order uint32 `.npy` (v1.0).
+pub fn write_npy_u32(path: &Path, shape: &[usize], data: &[u32]) -> Result<(), String> {
+    write_npy_typed(path, "<u4", shape, data.len(), |f| {
+        let mut buf = Vec::with_capacity(data.len().min(4096) * 4);
+        for chunk in data.chunks(4096) {
+            buf.clear();
+            for &x in chunk {
+                buf.extend_from_slice(&x.to_le_bytes());
+            }
+            f.write_all(&buf).map_err(|e| format!("payload: {e}"))?;
+        }
+        Ok(())
+    })
+}
+
+/// Write a C-order int64 `.npy` (v1.0).
+pub fn write_npy_i64(path: &Path, shape: &[usize], data: &[i64]) -> Result<(), String> {
+    write_npy_typed(path, "<i8", shape, data.len(), |f| {
+        let mut buf = Vec::with_capacity(data.len().min(4096) * 8);
+        for chunk in data.chunks(4096) {
+            buf.clear();
+            for &x in chunk {
+                buf.extend_from_slice(&x.to_le_bytes());
+            }
+            f.write_all(&buf).map_err(|e| format!("payload: {e}"))?;
+        }
+        Ok(())
+    })
+}
+
+fn write_npy_typed(
+    path: &Path,
+    descr: &str,
+    shape: &[usize],
+    data_len: usize,
+    write_payload: impl FnOnce(&mut File) -> Result<(), String>,
+) -> Result<(), String> {
+    let numel: usize = shape.iter().product();
+    if data_len != numel {
+        return Err(format!(
+            "write_npy shape {shape:?} expects {numel} elems, got {data_len}"
+        ));
+    }
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("mkdir {}: {e}", parent.display()))?;
+    }
+    let shape_str = if shape.is_empty() {
+        "()".to_string()
+    } else if shape.len() == 1 {
+        format!("({},)", shape[0])
+    } else {
+        format!(
+            "({})",
+            shape
+                .iter()
+                .map(|d| d.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
+    let mut header =
+        format!("{{'descr': '{descr}', 'fortran_order': False, 'shape': {shape_str}, }}");
+    let mut total = 10 + header.len() + 1;
+    let pad = (64 - (total % 64)) % 64;
+    header.push_str(&" ".repeat(pad));
+    header.push('\n');
+    total = 10 + header.len();
+    debug_assert_eq!(total % 64, 0);
+
+    let mut f = File::create(path).map_err(|e| format!("create {}: {e}", path.display()))?;
+    f.write_all(b"\x93NUMPY")
+        .map_err(|e| format!("magic: {e}"))?;
+    f.write_all(&[1u8, 0]).map_err(|e| format!("ver: {e}"))?;
+    let hlen = u16::try_from(header.len())
+        .map_err(|_| format!("write_npy: a {}-byte header needs npy v2", header.len()))?;
+    f.write_all(&hlen.to_le_bytes())
+        .map_err(|e| format!("hlen: {e}"))?;
+    f.write_all(header.as_bytes())
+        .map_err(|e| format!("header: {e}"))?;
+    write_payload(&mut f)
 }
 
 #[allow(dead_code)]

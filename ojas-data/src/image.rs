@@ -388,8 +388,8 @@ fn check_labels(labels: &[u8]) -> Result<(), ImageError> {
 /// Per-channel `(p / 255 - mean) / std`.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Normalization {
-    mean: [f32; MAX_CHANNELS],
-    std: [f32; MAX_CHANNELS],
+    pub(crate) mean: [f32; MAX_CHANNELS],
+    pub(crate) std: [f32; MAX_CHANNELS],
     channels: usize,
 }
 
@@ -459,7 +459,7 @@ impl Augment {
         flip: true,
     };
 
-    fn is_off(&self) -> bool {
+    pub(crate) fn is_off(&self) -> bool {
         self.crop_pad == 0 && !self.flip
     }
 }
