@@ -1125,6 +1125,19 @@
         <li><a href="#doc-contributing" class="glass-card rounded-2xl p-5 flex gap-4 items-start hover:border-brand-500/40 transition"><span class="font-mono text-brand-400 text-sm w-6 shrink-0">7.</span><span><span class="text-white font-semibold">Contributing</span><span class="block text-sm text-slate-400 mt-1">The six frozen behaviours and the local CI script.</span></span></a></li>
       </ol>
       <p class="text-xs text-muted mt-8 leading-relaxed">Claims on these pages are checked against the source. Where a document and the code disagreed, the page follows the code. The plan for what comes after is the <a href="#roadmap" class="text-brand-300 hover:text-white underline underline-offset-2">roadmap</a>.</p>
+      <div class="glass-card rounded-2xl p-5 mt-6">
+        <p class="text-white font-semibold text-sm mb-2">Handbook</p>
+        <p class="text-xs text-slate-400 mb-3">The full repository handbook is published in the reference library:</p>
+        <div class="flex flex-wrap gap-2 text-xs font-mono">
+          <a href="reference/handbook.html" class="px-2.5 py-1 rounded-lg bg-white/5 border border-white/10 text-brand-300 hover:text-white hover:border-brand-500/40 transition">Guide index</a>
+          <a href="reference/handbook-why-ojas.html" class="px-2.5 py-1 rounded-lg bg-white/5 border border-white/10 text-slate-300 hover:text-white hover:border-brand-500/40 transition">Why ojas</a>
+          <a href="reference/handbook-getting-started.html" class="px-2.5 py-1 rounded-lg bg-white/5 border border-white/10 text-slate-300 hover:text-white hover:border-brand-500/40 transition">Getting started</a>
+          <a href="reference/handbook-using-ojas.html" class="px-2.5 py-1 rounded-lg bg-white/5 border border-white/10 text-slate-300 hover:text-white hover:border-brand-500/40 transition">Using ojas</a>
+          <a href="reference/handbook-specifications.html" class="px-2.5 py-1 rounded-lg bg-white/5 border border-white/10 text-slate-300 hover:text-white hover:border-brand-500/40 transition">Specifications</a>
+          <a href="reference/handbook-limitations-and-known-issues.html" class="px-2.5 py-1 rounded-lg bg-white/5 border border-white/10 text-slate-300 hover:text-white hover:border-brand-500/40 transition">Limitations &amp; known issues</a>
+          <a href="reference/handbook-for-ai-agents.html" class="px-2.5 py-1 rounded-lg bg-white/5 border border-white/10 text-slate-300 hover:text-white hover:border-brand-500/40 transition">For AI agents</a>
+        </div>
+      </div>
 
 </div>
 <article id="doc-quickstart" class="doc-article">
@@ -1133,10 +1146,11 @@
 
             <ol class="space-y-5 mb-8">
               <li class="glass-card rounded-2xl p-5">
-                <p class="text-white font-semibold text-sm mb-1">1. Get a checkout of ojas and gusset</p>
-                <p class="text-xs text-slate-400 mb-3">The Rust workspace sets <span class="font-mono">publish = false</span>; there is no crates.io crate named ojas. <span class="font-mono">go/go.mod</span> points gusset at a sibling checkout (<span class="font-mono">replace … =&gt; ../../../devtools/gusset</span>), so keep that layout or edit the replace.</p>
-                <pre class="term rounded-xl bg-black/70 border border-white/10 p-3 text-slate-200">code/research/ojas      # this repository
-code/devtools/gusset    # github.com/bharathvbcr/gusset</pre>
+                <p class="text-white font-semibold text-sm mb-1">1. Get a checkout of <!--cap:siblings.required_names-->ojas, tessl, and gusset<!--/cap--></p>
+                <p class="text-xs text-slate-400 mb-3">The Rust workspace sets <span class="font-mono">publish = false</span>; there is no crates.io crate named ojas. Cargo reads every path dependency's manifest on every OS (including <span class="font-mono">tessl</span>, even off macOS), and <span class="font-mono">go/go.mod</span> points <span class="font-mono">gusset</span> at <span class="font-mono">../../../devtools/gusset</span>, so keep this sibling layout:</p>
+                <pre class="term rounded-xl bg-black/70 border border-white/10 p-3 text-slate-200"><!--cap:siblings.quickstart_layout-->code/research/ojas      # this repository
+code/research/tessl     # github.com/bharathvbcr/tessl (required on every OS)
+code/devtools/gusset    # github.com/bharathvbcr/gusset (required on every OS)<!--/cap--></pre>
               </li>
               <li class="glass-card rounded-2xl p-5">
                 <p class="text-white font-semibold text-sm mb-1">2. Run the Rust suite</p>
@@ -1232,7 +1246,7 @@ cd go &amp;&amp; PKG_CONFIG_PATH="$PWD" go test -a -tags gusset_pkgconfig -count
                     <tr><td class="py-2 pr-4 font-mono text-brand-300">Dtype</td><td class="py-2">The tensor's dtype is not the one the op expects.</td></tr>
                     <tr><td class="py-2 pr-4 font-mono text-brand-300">OutOfRange</td><td class="py-2">Checked arithmetic overflowed, an index or view ran past its storage, or a step counter reached <span class="font-mono">u64::MAX</span>.</td></tr>
                     <tr><td class="py-2 pr-4 font-mono text-brand-300">NonFinite</td><td class="py-2">A NaN or infinity reached a value that would be applied or returned: logits, gradient norm, optimizer update.</td></tr>
-                    <tr><td class="py-2 pr-4 font-mono text-brand-300">UnsupportedHeadDim</td><td class="py-2">The backend's attention kernel cannot run that head dim (Metal and wgpu above 256).</td></tr>
+                    <tr><td class="py-2 pr-4 font-mono text-brand-300">UnsupportedHeadDim</td><td class="py-2">The backend's attention kernel cannot run that head dim (Metal causal forward above <!--cap:attention.metal_causal_max_head_dim-->512<!--/cap-->, Metal general/backward above <!--cap:attention.metal_general_max_head_dim-->256<!--/cap-->, wgpu above <!--cap:attention.wgpu_max_head_dim-->256<!--/cap-->).</td></tr>
                     <tr><td class="py-2 pr-4 font-mono text-brand-300">CapacityExceeded</td><td class="py-2">A reservation would pass the budget cap, or the allocator refused.</td></tr>
                     <tr><td class="py-2 pr-4 font-mono text-brand-300">Unsupported</td><td class="py-2">This backend cannot run this op. There is no CPU fallback.</td></tr>
                     <tr><td class="py-2 pr-4 font-mono text-brand-300">Placement</td><td class="py-2">The tensor is on a different device than the call needs. Nothing is copied implicitly.</td></tr>
@@ -1269,7 +1283,7 @@ cd go &amp;&amp; PKG_CONFIG_PATH="$PWD" go test -a -tags gusset_pkgconfig -count
                   <li><span class="font-mono text-brand-300">ojas-model</span> holds the nanolab GPT once: <span class="font-mono">ModelSpec</span> (the 124M default and a tiny CI spec), nanolab <span class="font-mono">state_dict</span> names, and an init where each parameter has its own counter RNG, so order never matters.</li>
                   <li>One block over a <span class="font-mono">Graph</span> trait, run by the tape to train and by <span class="font-mono">Eval</span> to decode.</li>
                   <li><span class="font-mono">Trainer</span> splits parameters by rule: hidden matrices to Muon, the embedding and vectors to AdamW. Its checkpoint directory is written beside the old one and swapped in whole.</li>
-                  <li>Training v1 refuses grouped-query attention; nanolab's default is multi-head.</li>
+                  <li><!--cap:attention.gqa_training-->Training and eval both support grouped-query attention (n_head a multiple of n_kv_head); nanolab&#39;s default is multi-head.<!--/cap--></li>
                 </ul>
               </div>
               <div class="glass-card rounded-2xl p-5">
@@ -1293,9 +1307,9 @@ cd go &amp;&amp; PKG_CONFIG_PATH="$PWD" go test -a -tags gusset_pkgconfig -count
                 <h3 class="text-white font-semibold mb-2">Backends</h3>
                 <ul class="text-xs text-slate-300 space-y-1.5 leading-relaxed">
                   <li><span class="font-mono text-brand-300">CPU</span>: 1 to 1024 threads (<span class="font-mono">CPU_THREAD_CEILING</span>; the Go and C API caps a CPU session at 256), Exact or Fast. NEON and AVX2+FMA kernels in <span class="font-mono">ojas-simd</span>.</li>
-                  <li><span class="font-mono text-brand-300">Metal</span>: 101 of the 107 Backend methods, device-resident, through tessl, with tiled causal attention (relu, slice, bilinear and group-norm backward are refused trait defaults). Head dim at most 256.</li>
-                  <li><span class="font-mono text-brand-300">wgpu</span>: WGSL compute, device-resident, within 1e-4 relative of CPU. Head dim at most 256.</li>
-                  <li><span class="font-mono text-slate-400">HIP</span>: HIP is a copy probe that is not a backend; it sits behind a feature.</li>
+                  <li><span class="font-mono text-brand-300">Metal</span>: <!--cap:backend.metal.implemented-->118<!--/cap--> of the <!--cap:backend.total-->123<!--/cap--> Backend methods, device-resident, through tessl, with tiled causal attention (refusing trait default: <span class="font-mono"><!--cap:backend.metal.refusing_list-->group_norm_backward<!--/cap--></span>). Causal forward head dim up to <!--cap:attention.metal_causal_max_head_dim-->512<!--/cap-->; general/backward at most <!--cap:attention.metal_general_max_head_dim-->256<!--/cap-->.</li>
+                  <li><span class="font-mono text-brand-300">wgpu</span>: <!--cap:backend.wgpu.implemented-->112<!--/cap--> of the <!--cap:backend.total-->123<!--/cap--> Backend methods, WGSL compute, device-resident, within 1e-4 relative of CPU. Head dim at most <!--cap:attention.wgpu_max_head_dim-->256<!--/cap-->.</li>
+                  <li><span class="font-mono text-slate-400">HIP / sparsl</span>: HIP is a copy probe that is not a backend; it sits behind a feature. <span class="font-mono">sparsl</span> is <!--cap:extensions.sparsl.status-->optional; not wired into any ojas workspace manifest<!--/cap-->.</li>
                 </ul>
               </div>
               <div class="glass-card rounded-2xl p-5">
@@ -1414,7 +1428,7 @@ cd go &amp;&amp; PKG_CONFIG_PATH="$PWD" go test -a -tags gusset_pkgconfig -count
               <div class="rounded-2xl border border-emerald-500/20 bg-emerald-500/5 p-5">
                 <h3 class="text-white font-semibold mb-3">Works and is tested</h3>
                 <ul class="space-y-2 text-xs text-slate-300 leading-relaxed">
-                  <li class="flex gap-2"><span class="ok shrink-0" aria-hidden="true">✓</span><span class="min-w-0">The Backend ops per backend are tabulated in docs/op-coverage.md (CPU overrides 97 of 107 methods, Metal 101, wgpu the nanolab GPT op set), with parity tests against the CPU and one shared shape contract.</span></li>
+                  <li class="flex gap-2"><span class="ok shrink-0" aria-hidden="true">✓</span><span class="min-w-0">The Backend ops per backend are tabulated in docs/op-coverage.md (CPU overrides <!--cap:backend.cpu.implemented-->111<!--/cap--> of <!--cap:backend.total-->123<!--/cap--> methods, Metal <!--cap:backend.metal.implemented-->118<!--/cap-->, wgpu <!--cap:backend.wgpu.implemented-->112<!--/cap-->), with parity tests against the CPU and one shared shape contract.</span></li>
                   <li class="flex gap-2"><span class="ok shrink-0" aria-hidden="true">✓</span><span class="min-w-0">Multi-head attention on <span class="font-mono">Tape</span> through <span class="font-mono">permute</span>, gradchecked against an f64 forward.</span></li>
                   <li class="flex gap-2"><span class="ok shrink-0" aria-hidden="true">✓</span><span class="min-w-0">The nanolab GPT in <span class="font-mono">ojas-model</span>: spec, init, the block on the tape and eagerly, a <span class="font-mono">Trainer</span> with Muon and AdamW, and checkpoint save and resume.</span></li>
                   <li class="flex gap-2"><span class="ok shrink-0" aria-hidden="true">✓</span><span class="min-w-0">The Go API on real weights: <span class="font-mono">LoadModel</span>, <span class="font-mono">OpenTrainer</span>, <span class="font-mono">TrainStep</span>, <span class="font-mono">SaveCheckpoint</span>, <span class="font-mono">Resume</span>, tokenizer and <span class="font-mono">GenerateIDs</span>, tested against a checked-in 40 KB fixture.</span></li>
