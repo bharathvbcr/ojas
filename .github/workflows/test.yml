@@ -403,4 +403,5 @@ jobs:
       - uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
         with:
           manifest-path: code/research/ojas/siblings/Cargo.toml
-          command: check -c code/research/ojas/deny.toml
+          arguments: --all-features --config code/research/ojas/deny.toml
+          command: check

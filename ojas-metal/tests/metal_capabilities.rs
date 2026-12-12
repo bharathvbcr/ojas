@@ -30,7 +30,10 @@ fn assert_capabilities_valid(label: &str, numerics: Numerics, caps: BackendCapab
             supported.contains(op),
             "{label}: exact op `{op}` is not in supported_ops"
         );
-        assert!(exact.insert(op), "{label}: duplicate op `{op}` in exact_ops");
+        assert!(
+            exact.insert(op),
+            "{label}: duplicate op `{op}` in exact_ops"
+        );
     }
     if numerics == Numerics::Fast {
         assert!(

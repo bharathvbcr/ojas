@@ -150,10 +150,15 @@ EOF_MANIFESTS
   [ "$external" -eq 0 ] || fail "$external of $checked core path dependencies leave this repository (see above)"
   echo "$checked core path dependencies resolve inside this repository"
 
-  echo "==> cargo resolves the standalone core workspace (--locked --offline)"
+  echo "==> cargo resolves the standalone core workspace (--locked)"
   if ! err="$(cargo metadata --locked --offline --format-version 1 2>&1 >/dev/null)"; then
-    echo "$err" >&2
-    fail "cargo cannot resolve the standalone core workspace."
+    # On a fresh machine or CI runner with an empty CARGO_HOME, --offline cannot
+    # read the crates.io index even when Cargo.lock is valid. Retry with --locked
+    # (still refusing any lockfile drift or missing path dependency).
+    if ! err="$(cargo metadata --locked --format-version 1 2>&1 >/dev/null)"; then
+      echo "$err" >&2
+      fail "cargo cannot resolve the standalone core workspace."
+    fi
   fi
   echo "resolved"
   echo "==> standalone core workspace ok"

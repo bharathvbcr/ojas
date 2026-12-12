@@ -611,6 +611,7 @@ version = "0.1.0"
 dependencies = [
  "ojas-core",
  "ojas-cpu",
+ "ojas-io",
  "ojas-kernels",
  "ojas-model",
 ]
@@ -620,6 +621,7 @@ name = "ojas-io"
 version = "0.1.0"
 dependencies = [
  "ojas-core",
+ "ojas-simd",
 ]
 
 [[package]]

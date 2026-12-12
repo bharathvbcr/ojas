@@ -336,7 +336,7 @@ if ! command -v cargo-deny >/dev/null 2>&1; then
 fi
 cargo deny check
 if [ "$CORE_ONLY" -eq 0 ]; then
-  cargo deny --manifest-path siblings/Cargo.toml check -c deny.toml
+  cargo deny --manifest-path siblings/Cargo.toml --config deny.toml check
 fi
 
 echo "==> ojas-simd (plain; Accelerate on macOS)"
