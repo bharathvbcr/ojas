@@ -1337,6 +1337,31 @@ pub trait BackendCore {
     fn autocast_mode(&self) -> Result<AutocastMode, OjasError> {
         Ok(AutocastMode::Off)
     }
+
+    /// Cast `input` elementwise to `dtype`. [`crate::cast_dims`] validates.
+    fn cast(&self, input: &Tensor, dtype: DType) -> Result<Tensor, OjasError> {
+        let _ = (input, dtype);
+        Err(unsupported_op(self.id(), "cast"))
+    }
+
+    /// Materialize a contiguous row-major copy of `input` (strided copy).
+    /// [`crate::contiguous_dims`] validates.
+    fn contiguous(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        let _ = input;
+        Err(unsupported_op(self.id(), "contiguous"))
+    }
+
+    /// Elementwise comparison of `a` and `b` with NumPy-style broadcasting,
+    /// returning a [`DType::Bool`] tensor. [`crate::compare_op_dims`] validates.
+    fn compare_op(
+        &self,
+        a: &Tensor,
+        b: &Tensor,
+        op: crate::CompareOp,
+    ) -> Result<Tensor, OjasError> {
+        let _ = (a, b, op);
+        Err(unsupported_op(self.id(), "compare_op"))
+    }
 }
 /// Activations, elementwise ops, reductions, and gradient utilities.
 ///
@@ -1983,6 +2008,39 @@ pub trait BackendFloat: BackendModule {
     fn dropout_backward(&self, mask: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
         let _ = (mask, grad_output);
         Err(unsupported_op(self.id(), "dropout_backward"))
+    }
+
+    /// Elementwise unary primitive op. [`crate::unary_op_dims`] validates.
+    fn unary_op(&self, input: &Tensor, op: crate::UnaryOp) -> Result<Tensor, OjasError> {
+        let _ = (input, op);
+        Err(unsupported_op(self.id(), "unary_op"))
+    }
+
+    /// Elementwise binary primitive op with NumPy-style broadcasting.
+    /// [`crate::binary_op_dims`] validates.
+    fn binary_op(&self, a: &Tensor, b: &Tensor, op: crate::BinaryOp) -> Result<Tensor, OjasError> {
+        let _ = (a, b, op);
+        Err(unsupported_op(self.id(), "binary_op"))
+    }
+
+    /// General multi-axis reduction (`Sum`, `Mean`, `Max`). Empty `axes`
+    /// reduces over all axes. [`crate::reduce_op_dims`] validates.
+    fn reduce_op(
+        &self,
+        input: &Tensor,
+        axes: &[usize],
+        op: crate::ReduceOp,
+        keepdim: bool,
+    ) -> Result<Tensor, OjasError> {
+        let _ = (input, axes, op, keepdim);
+        Err(unsupported_op(self.id(), "reduce_op"))
+    }
+
+    /// General batched matrix multiplication `[..., M, K] @ [..., K, N]` with
+    /// NumPy-style batch broadcasting. [`crate::matmul_dims`] validates.
+    fn matmul(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
+        let _ = (a, b);
+        Err(unsupported_op(self.id(), "matmul"))
     }
 }
 /// Row reductions that return integer ids.
@@ -3537,6 +3595,10 @@ macro_rules! with_backend_methods {
             op fn log_backward(&self, input: &$crate::Tensor, grad_output: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn dropout_forward(&self, input: &$crate::Tensor, p: f32, seed: u64, stream: u64) -> Result<($crate::Tensor, $crate::Tensor), $crate::OjasError>;
             op fn dropout_backward(&self, mask: &$crate::Tensor, grad_output: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn unary_op(&self, input: &$crate::Tensor, op: $crate::UnaryOp) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn binary_op(&self, a: &$crate::Tensor, b: &$crate::Tensor, op: $crate::BinaryOp) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn reduce_op(&self, input: &$crate::Tensor, axes: &[usize], op: $crate::ReduceOp, keepdim: bool) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn matmul(&self, a: &$crate::Tensor, b: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn mse_loss_forward(&self, pred: &$crate::Tensor, target: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn mse_loss_backward(&self, pred: &$crate::Tensor, target: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn l1_loss_forward(&self, pred: &$crate::Tensor, target: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
@@ -3558,6 +3620,9 @@ macro_rules! with_backend_methods {
             op fn to_f32(&self, tensor: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn autocast_region(&self, mode: $crate::AutocastMode) -> Result<$crate::AutocastGuard, $crate::OjasError>;
             pure fn autocast_mode(&self) -> Result<$crate::AutocastMode, $crate::OjasError>;
+            op fn cast(&self, input: &$crate::Tensor, dtype: $crate::DType) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn contiguous(&self, input: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn compare_op(&self, a: &$crate::Tensor, b: &$crate::Tensor, op: $crate::CompareOp) -> Result<$crate::Tensor, $crate::OjasError>;
         }
     };
 }
@@ -3660,6 +3725,9 @@ macro_rules! emit_in_group {
     (core, to_f32, $($then:tt)*) => { $($then)* };
     (core, cast_bf16, $($then:tt)*) => { $($then)* };
     (core, optimizer_scratch_bytes, $($then:tt)*) => { $($then)* };
+    (core, cast, $($then:tt)*) => { $($then)* };
+    (core, contiguous, $($then:tt)*) => { $($then)* };
+    (core, compare_op, $($then:tt)*) => { $($then)* };
     (float, permute, $($then:tt)*) => { $($then)* };
     (float, sigmoid_forward, $($then:tt)*) => { $($then)* };
     (float, sigmoid_backward, $($then:tt)*) => { $($then)* };
@@ -3715,6 +3783,10 @@ macro_rules! emit_in_group {
     (float, log_backward, $($then:tt)*) => { $($then)* };
     (float, dropout_forward, $($then:tt)*) => { $($then)* };
     (float, dropout_backward, $($then:tt)*) => { $($then)* };
+    (float, unary_op, $($then:tt)*) => { $($then)* };
+    (float, binary_op, $($then:tt)*) => { $($then)* };
+    (float, reduce_op, $($then:tt)*) => { $($then)* };
+    (float, matmul, $($then:tt)*) => { $($then)* };
     (int, argmax_rows, $($then:tt)*) => { $($then)* };
     (int, topk_rows, $($then:tt)*) => { $($then)* };
     (module, embedding_forward, $($then:tt)*) => { $($then)* };
@@ -4904,6 +4976,10 @@ pub(crate) mod tests {
             op(backend.log_backward(&t, &t)),
             op(backend.dropout_forward(&t, 0.1, 1, 2)),
             op(backend.dropout_backward(&t, &t)),
+            op(backend.unary_op(&t, crate::UnaryOp::Neg)),
+            op(backend.binary_op(&t, &t, crate::BinaryOp::Add)),
+            op(backend.reduce_op(&t, &[0], crate::ReduceOp::Sum, false)),
+            op(backend.matmul(&t, &t)),
             op(backend.mse_loss_forward(&t, &t)),
             op(backend.mse_loss_backward(&t, &t)),
             op(backend.l1_loss_forward(&t, &t)),
@@ -4923,6 +4999,9 @@ pub(crate) mod tests {
             op(backend.to_f32(&t)),
             op(backend.autocast_region(AutocastMode::Off).map(drop)),
             op(backend.autocast_mode().map(drop)),
+            op(backend.cast(&t, DType::F32)),
+            op(backend.contiguous(&t)),
+            op(backend.compare_op(&t, &t, crate::CompareOp::Eq)),
         ];
         let expected = [
             "upload",
@@ -5049,6 +5128,10 @@ pub(crate) mod tests {
             "log_backward",
             "dropout_forward",
             "dropout_backward",
+            "unary_op",
+            "binary_op",
+            "reduce_op",
+            "matmul",
             "mse_loss_forward",
             "mse_loss_backward",
             "l1_loss_forward",
@@ -5068,6 +5151,9 @@ pub(crate) mod tests {
             "to_f32",
             "autocast_region",
             "autocast_mode",
+            "cast",
+            "contiguous",
+            "compare_op",
         ];
         // The harness calls every method in the generated list: a method
         // added to the trait and the list but not called here fails.
@@ -5146,6 +5232,9 @@ pub(crate) mod tests {
                     "to_f32",
                     "cast_bf16",
                     "optimizer_scratch_bytes",
+                    "cast",
+                    "contiguous",
+                    "compare_op",
                 ],
             ),
             (
@@ -5206,6 +5295,10 @@ pub(crate) mod tests {
                     "log_backward",
                     "dropout_forward",
                     "dropout_backward",
+                    "unary_op",
+                    "binary_op",
+                    "reduce_op",
+                    "matmul",
                 ],
             ),
             ("BackendInt", &["argmax_rows", "topk_rows"]),
@@ -5745,6 +5838,27 @@ pub(crate) mod tests {
             backend.huber_loss_backward(&x, &x, 1.0).map(drop),
             "huber_loss_backward",
         );
+        refused(backend.cast(&x, DType::F16).map(drop), "cast");
+        refused(backend.contiguous(&x).map(drop), "contiguous");
+        refused(
+            backend.compare_op(&x, &x, crate::CompareOp::Eq).map(drop),
+            "compare_op",
+        );
+        refused(
+            backend.unary_op(&x, crate::UnaryOp::Neg).map(drop),
+            "unary_op",
+        );
+        refused(
+            backend.binary_op(&x, &x, crate::BinaryOp::Add).map(drop),
+            "binary_op",
+        );
+        refused(
+            backend
+                .reduce_op(&x, &[0], crate::ReduceOp::Sum, false)
+                .map(drop),
+            "reduce_op",
+        );
+        refused(backend.matmul(&x, &x).map(drop), "matmul");
     }
 
     #[test]

@@ -228,7 +228,7 @@ fn narrow_and_view_select_the_window_at_byte_offset() {
 fn not_contiguous(err: &OjasError) -> bool {
     matches!(
         err,
-        OjasError::Shape { op: "Tensor::to_f32_vec" | "Tensor::to_u32_vec", detail } if detail == "view is not contiguous"
+        OjasError::Shape { op: "Tensor::f32_slice" | "Tensor::u32_slice", detail } if detail == "view is not contiguous"
     )
 }
 
@@ -240,16 +240,23 @@ fn non_contiguous_views_are_refused_not_gathered() {
     let col = t.view(&[2], &[3], 4).unwrap();
     let transposed = t.view(&[3, 2], &[1, 3], 0).unwrap();
     let broadcast = t.view(&[4, 3], &[0, 1], 0).unwrap();
+    assert_eq!(col.to_f32_vec().unwrap(), vec![1.0, 4.0]);
+    assert_eq!(
+        transposed.to_f32_vec().unwrap(),
+        vec![0.0, 3.0, 1.0, 4.0, 2.0, 5.0]
+    );
+    assert_eq!(
+        broadcast.to_f32_vec().unwrap(),
+        vec![0.0, 1.0, 2.0, 0.0, 1.0, 2.0, 0.0, 1.0, 2.0, 0.0, 1.0, 2.0]
+    );
     for v in [&col, &transposed, &broadcast] {
-        let err = v.to_f32_vec().unwrap_err();
+        let err = v.f32_slice().unwrap_err();
         assert!(not_contiguous(&err), "{err}");
-        assert_eq!(
-            err.to_string(),
-            "Tensor::to_f32_vec: shape: view is not contiguous"
-        );
     }
     let ids = Tensor::from_u32(&[1, 2, 3, 4], &[2, 2], &budget).unwrap();
-    let err = ids.view(&[2], &[2], 0).unwrap().to_u32_vec().unwrap_err();
+    let strided_ids = ids.view(&[2], &[2], 0).unwrap();
+    assert_eq!(strided_ids.to_u32_vec().unwrap(), vec![1, 3]);
+    let err = strided_ids.u32_slice().unwrap_err();
     assert!(not_contiguous(&err), "{err}");
 }
 

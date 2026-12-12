@@ -393,6 +393,16 @@ pub const SAM_AUTOCAST_POLICY: &[(&str, AutocastClass)] = &[
     ("l1_loss_backward", AutocastClass::Reduction),
     ("huber_loss_forward", AutocastClass::Reduction),
     ("huber_loss_backward", AutocastClass::Reduction),
+    ("unary_op", AutocastClass::Pointwise { tag_from: &[0] }),
+    ("binary_op", AutocastClass::Pointwise { tag_from: &[0, 1] }),
+    ("reduce_op", AutocastClass::Reduction),
+    (
+        "matmul",
+        AutocastClass::Matmul {
+            f32_operands: &[],
+            f32_outputs: &[],
+        },
+    ),
 ];
 
 struct Frame {
@@ -776,6 +786,26 @@ impl<B: Backend> BackendCore for Autocast<B> {
             out.set_compute_tag(COMPUTE_BF16);
         }
         Ok(out)
+    }
+
+    fn cast(&self, input: &Tensor, dtype: DType) -> Result<Tensor, OjasError> {
+        self.pass()?;
+        self.inner.cast(input, dtype)
+    }
+
+    fn contiguous(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        self.pass()?;
+        self.inner.contiguous(input)
+    }
+
+    fn compare_op(
+        &self,
+        a: &Tensor,
+        b: &Tensor,
+        op: crate::CompareOp,
+    ) -> Result<Tensor, OjasError> {
+        self.pass()?;
+        self.inner.compare_op(a, b, op)
     }
 
     fn autocast_region(&self, mode: AutocastMode) -> Result<AutocastGuard, OjasError> {
@@ -1452,6 +1482,42 @@ impl<B: Backend> BackendFloat for Autocast<B> {
             mask.compute_tag() == COMPUTE_BF16 && grad_output.compute_tag() == COMPUTE_BF16;
         let out = self.inner.dropout_backward(mask, grad_output)?;
         self.promote(on, tagged, out)
+    }
+
+    fn unary_op(&self, input: &Tensor, op: crate::UnaryOp) -> Result<Tensor, OjasError> {
+        let on = self.region()?;
+        let tagged = input.compute_tag() == COMPUTE_BF16;
+        let out = self.inner.unary_op(input, op)?;
+        self.promote(on, tagged, out)
+    }
+
+    fn binary_op(&self, a: &Tensor, b: &Tensor, op: crate::BinaryOp) -> Result<Tensor, OjasError> {
+        let on = self.region()?;
+        let tagged = a.compute_tag() == COMPUTE_BF16 && b.compute_tag() == COMPUTE_BF16;
+        let out = self.inner.binary_op(a, b, op)?;
+        self.promote(on, tagged, out)
+    }
+
+    fn reduce_op(
+        &self,
+        input: &Tensor,
+        axes: &[usize],
+        op: crate::ReduceOp,
+        keepdim: bool,
+    ) -> Result<Tensor, OjasError> {
+        self.pass()?;
+        self.inner.reduce_op(input, axes, op, keepdim)
+    }
+
+    fn matmul(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
+        let on = self.region()?;
+        if on && a.dtype() == DType::F32 && b.dtype() == DType::F32 {
+            let a = self.round_new(a)?;
+            let b = self.round_new(b)?;
+            let out = self.inner.matmul(&a, &b)?;
+            return self.promote(true, true, out);
+        }
+        self.inner.matmul(a, b)
     }
 }
 

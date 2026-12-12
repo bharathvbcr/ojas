@@ -273,6 +273,15 @@ pub fn call<B: Backend + ?Sized>(b: &B, name: &str) -> Option<Result<(), OjasErr
         "reduce_sum_backward" => b.reduce_sum_backward(&t, &[1], 0).map(|_| ()),
         "reduce_mean" => b.reduce_mean(&t, 0).map(|_| ()),
         "reduce_mean_backward" => b.reduce_mean_backward(&t, &[1], 0).map(|_| ()),
+        "cast" => b.cast(&t, DType::F32).map(|_| ()),
+        "contiguous" => b.contiguous(&t).map(|_| ()),
+        "compare_op" => b.compare_op(&t, &t, ojas_core::CompareOp::Eq).map(|_| ()),
+        "unary_op" => b.unary_op(&t, ojas_core::UnaryOp::Neg).map(|_| ()),
+        "binary_op" => b.binary_op(&t, &t, ojas_core::BinaryOp::Add).map(|_| ()),
+        "reduce_op" => b
+            .reduce_op(&t, &[0], ojas_core::ReduceOp::Sum, false)
+            .map(|_| ()),
+        "matmul" => b.matmul(&t, &t).map(|_| ()),
         "concat" => b.concat(&[&t, &t], 0).map(|_| ()),
         "slice" => b.slice(&t, 0, 0, 1).map(|_| ()),
         "slice_backward" => b.slice_backward(&t, &[1], 0, 0).map(|_| ()),

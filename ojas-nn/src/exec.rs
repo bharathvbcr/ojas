@@ -2,7 +2,10 @@
 //! [`Eval`] (inference).
 
 use ojas_autograd::{Tape, Var};
-use ojas_core::{Backend, BackendId, Conv2dParams, OjasError, Tensor};
+use ojas_core::{
+    Backend, BackendId, BinaryOp, CompareOp, Conv2dParams, DType, OjasError, ReduceOp, Tensor,
+    UnaryOp,
+};
 
 use crate::layers::Sequential;
 use crate::param::Parameter;
@@ -132,6 +135,42 @@ pub trait Executor {
     fn log(&mut self, x: &Self::Value) -> Result<Self::Value, OjasError>;
     fn reshape(&mut self, x: &Self::Value, shape: &[usize]) -> Result<Self::Value, OjasError>;
     fn shape_of(&self, x: &Self::Value) -> Result<Vec<usize>, OjasError>;
+
+    fn dtype_of(&self, x: &Self::Value) -> Result<DType, OjasError>;
+    fn fill(&mut self, shape: &[usize], dtype: DType, value: f32)
+        -> Result<Self::Value, OjasError>;
+    fn cast(&mut self, x: &Self::Value, dtype: DType) -> Result<Self::Value, OjasError>;
+    fn contiguous(&mut self, x: &Self::Value) -> Result<Self::Value, OjasError>;
+    fn compare_op(
+        &mut self,
+        a: &Self::Value,
+        b: &Self::Value,
+        op: CompareOp,
+    ) -> Result<Self::Value, OjasError>;
+    fn unary_op(&mut self, x: &Self::Value, op: UnaryOp) -> Result<Self::Value, OjasError>;
+    fn binary_op(
+        &mut self,
+        a: &Self::Value,
+        b: &Self::Value,
+        op: BinaryOp,
+    ) -> Result<Self::Value, OjasError>;
+    fn reduce_op(
+        &mut self,
+        x: &Self::Value,
+        axes: &[usize],
+        op: ReduceOp,
+        keep_dims: bool,
+    ) -> Result<Self::Value, OjasError>;
+    fn matmul(&mut self, a: &Self::Value, b: &Self::Value) -> Result<Self::Value, OjasError>;
+    fn slice(
+        &mut self,
+        x: &Self::Value,
+        axis: usize,
+        start: usize,
+        len: usize,
+    ) -> Result<Self::Value, OjasError>;
+    fn concat(&mut self, inputs: &[&Self::Value], axis: usize) -> Result<Self::Value, OjasError>;
+    fn permute(&mut self, x: &Self::Value, order: &[usize]) -> Result<Self::Value, OjasError>;
 }
 
 impl<B: Backend> Executor for Tape<B> {
@@ -295,6 +334,62 @@ impl<B: Backend> Executor for Tape<B> {
 
     fn shape_of(&self, x: &Var) -> Result<Vec<usize>, OjasError> {
         Ok(self.value(*x)?.shape().to_vec())
+    }
+
+    fn dtype_of(&self, x: &Var) -> Result<DType, OjasError> {
+        Ok(self.value(*x)?.dtype())
+    }
+
+    fn fill(&mut self, shape: &[usize], dtype: DType, value: f32) -> Result<Var, OjasError> {
+        let t = self.backend().fill(shape, dtype, value)?;
+        self.frozen_leaf(t)
+    }
+
+    fn cast(&mut self, x: &Var, dtype: DType) -> Result<Var, OjasError> {
+        Tape::cast(self, *x, dtype)
+    }
+
+    fn contiguous(&mut self, x: &Var) -> Result<Var, OjasError> {
+        Tape::contiguous(self, *x)
+    }
+
+    fn compare_op(&mut self, a: &Var, b: &Var, op: CompareOp) -> Result<Var, OjasError> {
+        Tape::compare_op(self, *a, *b, op)
+    }
+
+    fn unary_op(&mut self, x: &Var, op: UnaryOp) -> Result<Var, OjasError> {
+        Tape::unary_op(self, *x, op)
+    }
+
+    fn binary_op(&mut self, a: &Var, b: &Var, op: BinaryOp) -> Result<Var, OjasError> {
+        Tape::binary_op(self, *a, *b, op)
+    }
+
+    fn reduce_op(
+        &mut self,
+        x: &Var,
+        axes: &[usize],
+        op: ReduceOp,
+        keep_dims: bool,
+    ) -> Result<Var, OjasError> {
+        Tape::reduce_op(self, *x, axes, op, keep_dims)
+    }
+
+    fn matmul(&mut self, a: &Var, b: &Var) -> Result<Var, OjasError> {
+        Tape::matmul(self, *a, *b)
+    }
+
+    fn slice(&mut self, x: &Var, axis: usize, start: usize, len: usize) -> Result<Var, OjasError> {
+        Tape::slice(self, *x, axis, start, len)
+    }
+
+    fn concat(&mut self, inputs: &[&Var], axis: usize) -> Result<Var, OjasError> {
+        let vars: Vec<Var> = inputs.iter().map(|&&v| v).collect();
+        Tape::concat(self, &vars, axis)
+    }
+
+    fn permute(&mut self, x: &Var, order: &[usize]) -> Result<Var, OjasError> {
+        Tape::permute(self, *x, order)
     }
 }
 
@@ -467,5 +562,65 @@ impl<B: Backend> Executor for Eval<B> {
 
     fn shape_of(&self, x: &Tensor) -> Result<Vec<usize>, OjasError> {
         Ok(x.shape().to_vec())
+    }
+
+    fn dtype_of(&self, x: &Tensor) -> Result<DType, OjasError> {
+        Ok(x.dtype())
+    }
+
+    fn fill(&mut self, shape: &[usize], dtype: DType, value: f32) -> Result<Tensor, OjasError> {
+        self.backend.fill(shape, dtype, value)
+    }
+
+    fn cast(&mut self, x: &Tensor, dtype: DType) -> Result<Tensor, OjasError> {
+        self.backend.cast(x, dtype)
+    }
+
+    fn contiguous(&mut self, x: &Tensor) -> Result<Tensor, OjasError> {
+        self.backend.contiguous(x)
+    }
+
+    fn compare_op(&mut self, a: &Tensor, b: &Tensor, op: CompareOp) -> Result<Tensor, OjasError> {
+        self.backend.compare_op(a, b, op)
+    }
+
+    fn unary_op(&mut self, x: &Tensor, op: UnaryOp) -> Result<Tensor, OjasError> {
+        self.backend.unary_op(x, op)
+    }
+
+    fn binary_op(&mut self, a: &Tensor, b: &Tensor, op: BinaryOp) -> Result<Tensor, OjasError> {
+        self.backend.binary_op(a, b, op)
+    }
+
+    fn reduce_op(
+        &mut self,
+        x: &Tensor,
+        axes: &[usize],
+        op: ReduceOp,
+        keep_dims: bool,
+    ) -> Result<Tensor, OjasError> {
+        self.backend.reduce_op(x, axes, op, keep_dims)
+    }
+
+    fn matmul(&mut self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
+        self.backend.matmul(a, b)
+    }
+
+    fn slice(
+        &mut self,
+        x: &Tensor,
+        axis: usize,
+        start: usize,
+        len: usize,
+    ) -> Result<Tensor, OjasError> {
+        self.backend.slice(x, axis, start, len)
+    }
+
+    fn concat(&mut self, inputs: &[&Tensor], axis: usize) -> Result<Tensor, OjasError> {
+        self.backend.concat(inputs, axis)
+    }
+
+    fn permute(&mut self, x: &Tensor, order: &[usize]) -> Result<Tensor, OjasError> {
+        self.backend.permute(x, order)
     }
 }
