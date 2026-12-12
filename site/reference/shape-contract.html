@@ -286,6 +286,13 @@
 <li><code>sigmoid_*_dims</code> (one <code>F32</code> shape) and <code>gdn_log_decay_*_dims</code> (<code>a</code> <code>[..., H]</code> of rank 1 or more, <code>a_log</code> and <code>dt_bias</code> <code>[H]</code>, <code>GdnDecayDims</code>; 2026-10-08) validate the attention output gate and the delta rule&#39;s gates. Unit cases in <code>ojas-core/src/shapes.rs</code>; CPU and Metal refusals in <code>ojas-{cpu,metal}/tests/hybrid.rs</code>.
 </li>
 </ul>
+<h2 id="linear-accumulate-2026-12-07"><code>linear_accumulate</code> (2026-12-07) <a class="anchor" href="#linear-accumulate-2026-12-07" aria-label="Link to this section">#</a></h2>
+<ul>
+<li><code>linear_accumulate_dims</code>: <code>linear_forward</code>&#39;s operand and shape rules for <code>input</code> and <code>weight</code>, then <code>acc</code> must be an <code>F32</code> operand of exactly the product&#39;s shape. The trait default and every override call it first, so a malformed call is refused under the name <code>linear_accumulate</code> with <code>acc</code> unchanged; <code>Tape::linear_acc</code> calls it before it records anything.
+</li>
+<li>Gates: <code>default_linear_accumulate_is_the_product_then_the_add</code> (<code>ojas-core/src/backend.rs</code>) and <code>a_malformed_accumulate_is_refused_before_anything_is_recorded</code> (<code>ojas-autograd/tests/linear_acc.rs</code>).
+</li>
+</ul>
 <h2 id="vision-encoder-and-tensor-utility-validators-session-ojas-78-2026-10-26-to-2026-10-27">Vision, encoder and tensor utility validators (session ojas-78, 2026-10-26 to 2026-10-27) <a class="anchor" href="#vision-encoder-and-tensor-utility-validators-session-ojas-78-2026-10-26-to-2026-10-27" aria-label="Link to this section">#</a></h2>
 <ul>
 <li><code>layer_norm_forward_dims</code> &amp; <code>channel_layer_norm_forward_dims</code>: validate operand finiteness, last-axis width matching weight/bias $[D]$ (or channel count $[C]$ for channel norm $[N, C, \dots]$), and $eps &gt; 0$.
@@ -339,6 +346,7 @@
 <li><a href="#where-the-backends-disagree-today-resolved-by-adopting-the-validators">Where the backends disagree today (resolved by adopting the validators)</a></li>
 <li><a href="#adoption-gate-every-backend">Adoption gate (every backend)</a></li>
 <li><a href="#accumulate-grad-permute-and-the-hybrid-layer-ops-2026-10-07">accumulate_grad, permute and the hybrid-layer ops (2026-10-07)</a></li>
+<li><a href="#linear-accumulate-2026-12-07">linear_accumulate (2026-12-07)</a></li>
 <li><a href="#vision-encoder-and-tensor-utility-validators-session-ojas-78-2026-10-26-to-2026-10-27">Vision, encoder and tensor utility validators (session ojas-78, 2026-10-26 to 2026-10-27)</a></li>
 </ol></nav>
   </div>
