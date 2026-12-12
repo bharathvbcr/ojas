@@ -190,6 +190,40 @@ const NON_FINITE: u32 = 0x7f80_0000;
 /// unsigned max per four values; a block with a bad value ends the scan.
 const SCAN_BLOCK: usize = 1024;
 
+/// 64-bit FNV-1a hash of a parameter or op name, used as a deterministic
+/// stream key for [`Tensor::rand_seeded`], [`Tensor::randn_seeded`], and
+/// seeded dropout.
+pub fn stream_key(name: &str) -> u64 {
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+    name.as_bytes().iter().fold(FNV_OFFSET, |hash, &byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(FNV_PRIME)
+    })
+}
+
+/// Pure SplitMix64 mixing function (Steele, Lea, Flood 2014).
+#[inline]
+fn splitmix64_mix(mut z: u64) -> u64 {
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
+/// Derive a base state from an explicit `(seed, stream)` pair.
+#[inline]
+pub fn mix_seed_stream(seed: u64, stream: u64) -> u64 {
+    let s0 = splitmix64_mix(seed.wrapping_add(0x9e37_79b9_7f4a_7c15));
+    let s1 = splitmix64_mix(stream.wrapping_add(0xbf58_476d_1ce4_e5b9));
+    s0 ^ s1.rotate_left(31)
+}
+
+/// Counter-based SplitMix64 output at element `counter` for a `base` key.
+#[inline]
+pub fn splitmix64_counter(base: u64, counter: u64) -> u64 {
+    let state = base.wrapping_add(counter.wrapping_add(1).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    splitmix64_mix(state)
+}
+
 /// No NaN or infinity in `data`, scanned serially in blocks of 1024 values.
 ///
 /// This is the finiteness test a scan passed to
@@ -450,6 +484,102 @@ impl Tensor {
             byte_offset: 0,
         };
         tensor.check_window()?;
+        Ok(tensor)
+    }
+
+    /// One-filled contiguous allocation. `byte_offset` is 0.
+    ///
+    /// Writes `1.0` for `F32`, `0x3f80` (`1.0`) for `Bf16`, `0x3c00` (`1.0`)
+    /// for `F16`, and `1` for `U32`.
+    pub fn ones(shape: &[usize], dtype: DType, budget: &Budget) -> Result<Self, OjasError> {
+        const OP: &str = "Tensor::ones";
+        let mut tensor = Self::zeros(shape, dtype, budget)?;
+        match tensor.host_data_mut(OP)? {
+            HostData::F32(v) => v.fill(1.0),
+            HostData::U32(v) => v.fill(1),
+            HostData::Half(v) => {
+                let bits = match dtype {
+                    DType::Bf16 => 0x3f80u16,
+                    DType::F16 => 0x3c00u16,
+                    _ => return Err(storage_mismatch(OP, dtype)),
+                };
+                v.fill(bits);
+            }
+        }
+        Ok(tensor)
+    }
+
+    /// Deterministic uniform `[0, 1)` `F32` host tensor charged to `budget`.
+    ///
+    /// Uses a counter-based SplitMix64 PRNG keyed by `(seed, stream)` with
+    /// explicit element counters, so values depend solely on `(seed, stream,
+    /// index)` and are bit-identical across runs and platforms.
+    pub fn rand_seeded(
+        shape: &[usize],
+        seed: u64,
+        stream: u64,
+        budget: &Budget,
+    ) -> Result<Self, OjasError> {
+        const OP: &str = "Tensor::rand_seeded";
+        let mut tensor = Self::zeros(shape, DType::F32, budget)?;
+        let base = mix_seed_stream(seed, stream);
+        match tensor.host_data_mut(OP)? {
+            HostData::F32(v) => {
+                for (i, slot) in v.iter_mut().enumerate() {
+                    let word = splitmix64_counter(base, i as u64);
+                    // Top 24 bits are exact in f32 and strictly in [0, 1).
+                    *slot = (word >> 40) as f32 / (1u64 << 24) as f32;
+                }
+            }
+            _ => return Err(storage_mismatch(OP, DType::F32)),
+        }
+        Ok(tensor)
+    }
+
+    /// Deterministic standard normal `N(0, 1)` `F32` host tensor charged to
+    /// `budget`.
+    ///
+    /// Uses a counter-based SplitMix64 PRNG keyed by `(seed, stream)` and the
+    /// Marsaglia polar method in `f64` with [`crate::exp_exact::ln_wide`] (no
+    /// libm calls), producing bit-identical values across runs and platforms.
+    pub fn randn_seeded(
+        shape: &[usize],
+        seed: u64,
+        stream: u64,
+        budget: &Budget,
+    ) -> Result<Self, OjasError> {
+        const OP: &str = "Tensor::randn_seeded";
+        const ULP53: f64 = 1.0 / (1u64 << 53) as f64;
+        let mut tensor = Self::zeros(shape, DType::F32, budget)?;
+        let base = mix_seed_stream(seed, stream);
+        let mut counter = 0u64;
+        match tensor.host_data_mut(OP)? {
+            HostData::F32(v) => {
+                let mut i = 0;
+                while i < v.len() {
+                    let (z0, z1) = loop {
+                        let w1 = splitmix64_counter(base, counter);
+                        counter = counter.wrapping_add(1);
+                        let w2 = splitmix64_counter(base, counter);
+                        counter = counter.wrapping_add(1);
+                        let u = 2.0 * ((w1 >> 11) as f64 * ULP53) - 1.0;
+                        let v_coord = 2.0 * ((w2 >> 11) as f64 * ULP53) - 1.0;
+                        let s = u * u + v_coord * v_coord;
+                        if s > 0.0 && s < 1.0 {
+                            let scale = (-2.0 * crate::exp_exact::ln_wide(s) / s).sqrt();
+                            break ((u * scale) as f32, (v_coord * scale) as f32);
+                        }
+                    };
+                    v[i] = z0;
+                    i += 1;
+                    if i < v.len() {
+                        v[i] = z1;
+                        i += 1;
+                    }
+                }
+            }
+            _ => return Err(storage_mismatch(OP, DType::F32)),
+        }
         Ok(tensor)
     }
 
