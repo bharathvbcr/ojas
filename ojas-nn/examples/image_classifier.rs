@@ -1,7 +1,7 @@
 //! Multi-layer CNN image classifier with >256 classes (300 classes) trained on
 //! `CpuBackend` using `ojas-nn` modules, `AdamW`, and `Trainer`.
 
-use ojas_core::{AdamWConfig, Budget, Conv2dParams, Tensor};
+use ojas_core::{AdamWConfig, BackendCore, Budget, Conv2dParams, Tensor};
 use ojas_cpu::CpuBackend;
 use ojas_nn::{
     AdamW, BatchNorm2d, Conv2d, Eval, Flatten, GroupNorm, Linear, LrSchedule, ParamStore, Relu,
@@ -38,9 +38,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .push(fc1)
         .push(Relu)
         .push(head);
+    s.to_device(&backend)?;
 
-    let images = Tensor::randn_seeded(&[BATCH, 3, 8, 8], 42, 0, &b)?;
-    let targets = Tensor::from_u32(&[0, 37, 99, 145, 201, 256, 277, 299], &[BATCH], &b)?;
+    let images = backend.upload(&Tensor::randn_seeded(&[BATCH, 3, 8, 8], 42, 0, &b)?)?;
+    let targets = backend.upload(&Tensor::from_u32(
+        &[0, 37, 99, 145, 201, 256, 277, 299],
+        &[BATCH],
+        &b,
+    )?)?;
 
     let opt = AdamW::new(&backend, s.trainable(), AdamWConfig::nanolab(5e-2, 0.0), &b)?;
     let cfg = TrainerConfig {

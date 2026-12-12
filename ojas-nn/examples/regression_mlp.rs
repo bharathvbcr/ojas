@@ -1,7 +1,7 @@
 //! Continuous regression MLP trained with `mse_loss`, `AdamW`, and `Trainer`
 //! on `CpuBackend`.
 
-use ojas_core::{AdamWConfig, Budget, Tensor};
+use ojas_core::{AdamWConfig, BackendCore, Budget, Tensor};
 use ojas_cpu::CpuBackend;
 use ojas_nn::{
     AdamW, Eval, Gelu, LayerNorm, Linear, LrSchedule, ParamStore, RmsNorm, Sequential, Silu,
@@ -28,15 +28,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .push(Linear::new(
             "out", 16, OUT_DIM, true, 12, &budget, &mut store,
         )?);
+    store.to_device(&backend)?;
 
-    let x = Tensor::randn_seeded(&[BATCH, IN_DIM], 123, 0, &budget)?;
-    let x_vals = x.to_f32_vec()?;
+    let x_host = Tensor::randn_seeded(&[BATCH, IN_DIM], 123, 0, &budget)?;
+    let x_vals = x_host.to_f32_vec()?;
     let mut y_vals = Vec::with_capacity(BATCH * OUT_DIM);
     for row in x_vals.as_chunks::<IN_DIM>().0 {
         y_vals.push(0.5 * row[0] - 0.3 * row[1] + 0.2 * row[2] * row[2]);
         y_vals.push(-0.4 * row[3] + 0.6 * row[4] - 0.1 * row[5]);
     }
-    let y = Tensor::from_f32(&y_vals, &[BATCH, OUT_DIM], &budget)?;
+    let y_host = Tensor::from_f32(&y_vals, &[BATCH, OUT_DIM], &budget)?;
+    let x = backend.upload(&x_host)?;
+    let y = backend.upload(&y_host)?;
 
     let opt = AdamW::new(
         &backend,

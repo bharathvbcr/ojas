@@ -52,8 +52,8 @@ fn record<B: Backend>(
     doubled: bool,
 ) -> Result<Head, OjasError> {
     let budget = Budget::new(1 << 20);
-    let w = tape.leaf(Tensor::from_f32(&data(5, V * D), &[V, D], &budget)?)?;
-    let w1 = tape.leaf(Tensor::from_f32(&data(6, D * D), &[D, D], &budget)?)?;
+    let w = common::place_leaf(tape, Tensor::from_f32(&data(5, V * D), &[V, D], &budget)?)?;
+    let w1 = common::place_leaf(tape, Tensor::from_f32(&data(6, D * D), &[D, D], &budget)?)?;
     let ids: Vec<u32> = (0..N).map(|i| ((i * 2 + 3) % V) as u32).collect();
     let e = tape.embedding(w, Tensor::from_u32(&ids, &[N], &budget)?)?;
     let x = tape.linear(e, w1)?;
@@ -210,12 +210,16 @@ fn a_fused_head_weight_gradient_is_uniquely_owned() {
 
         // Device path.
         let mut tape = Tape::new(Resident::new());
-        let x = tape
-            .leaf(Tensor::from_f32(&data(1, N * D), &[N, D], &budget).unwrap())
-            .unwrap();
-        let w = tape
-            .leaf(Tensor::from_f32(&data(2, V * D), &[V, D], &budget).unwrap())
-            .unwrap();
+        let x = common::place_leaf(
+            &mut tape,
+            Tensor::from_f32(&data(1, N * D), &[N, D], &budget).unwrap(),
+        )
+        .unwrap();
+        let w = common::place_leaf(
+            &mut tape,
+            Tensor::from_f32(&data(2, V * D), &[V, D], &budget).unwrap(),
+        )
+        .unwrap();
         let t = Tensor::from_u32(&targets(None), &[N], &budget).unwrap();
         let loss = tape.linear_cross_entropy(x, w, t, None, CHUNK).unwrap();
         tape.backward_seeded(loss, seed).unwrap();
@@ -309,11 +313,12 @@ fn ignored_rows_contribute_nothing() {
     let w0 = data(2, V * D);
     for make in [Resident::host, Resident::new] {
         let mut full = Tape::new(make());
-        let x = full
-            .leaf(Tensor::from_f32(&x_all, &[N, D], &budget).unwrap())
-            .unwrap();
-        let w = full
-            .leaf(Tensor::from_f32(&w0, &[V, D], &budget).unwrap())
+        let x = common::place_leaf(
+            &mut full,
+            Tensor::from_f32(&x_all, &[N, D], &budget).unwrap(),
+        )
+        .unwrap();
+        let w = common::place_leaf(&mut full, Tensor::from_f32(&w0, &[V, D], &budget).unwrap())
             .unwrap();
         let t = Tensor::from_u32(&all, &[N], &budget).unwrap();
         let loss = full.linear_cross_entropy(x, w, t, Some(99), CHUNK).unwrap();
@@ -321,11 +326,12 @@ fn ignored_rows_contribute_nothing() {
 
         let mut kept = Tape::new(make());
         let n = keep.len();
-        let kx = kept
-            .leaf(Tensor::from_f32(&x_kept, &[n, D], &budget).unwrap())
-            .unwrap();
-        let kw = kept
-            .leaf(Tensor::from_f32(&w0, &[V, D], &budget).unwrap())
+        let kx = common::place_leaf(
+            &mut kept,
+            Tensor::from_f32(&x_kept, &[n, D], &budget).unwrap(),
+        )
+        .unwrap();
+        let kw = common::place_leaf(&mut kept, Tensor::from_f32(&w0, &[V, D], &budget).unwrap())
             .unwrap();
         let kt = Tensor::from_u32(&t_kept, &[n], &budget).unwrap();
         let kloss = kept.linear_cross_entropy(kx, kw, kt, None, CHUNK).unwrap();
@@ -377,19 +383,22 @@ fn an_all_ignored_batch_is_nonfinite_and_records_nothing() {
     let budget = Budget::new(1 << 20);
     for make in [Resident::host, Resident::new] {
         let mut tape = Tape::new(make());
-        let x = tape
-            .leaf(Tensor::from_f32(&data(1, N * D), &[N, D], &budget).unwrap())
-            .unwrap();
-        let w = tape
-            .leaf(Tensor::from_f32(&data(2, V * D), &[V, D], &budget).unwrap())
-            .unwrap();
+        let x = common::place_leaf(
+            &mut tape,
+            Tensor::from_f32(&data(1, N * D), &[N, D], &budget).unwrap(),
+        )
+        .unwrap();
+        let w = common::place_leaf(
+            &mut tape,
+            Tensor::from_f32(&data(2, V * D), &[V, D], &budget).unwrap(),
+        )
+        .unwrap();
         let t = Tensor::from_u32(&[7; N], &[N], &budget).unwrap();
         match tape.linear_cross_entropy(x, w, t, Some(7), CHUNK) {
             Err(OjasError::NonFinite { .. }) => {}
             other => panic!("expected NonFinite, got {other:?}"),
         }
-        let next = tape
-            .leaf(Tensor::from_f32(&[1.0], &[1], &budget).unwrap())
+        let next = common::place_leaf(&mut tape, Tensor::from_f32(&[1.0], &[1], &budget).unwrap())
             .unwrap();
         assert_eq!(next.index(), 2, "a failed fused call was recorded");
     }
@@ -403,12 +412,16 @@ fn unsupported_propagates_with_no_fallback() {
     let budget = Budget::new(1 << 20);
     for make in [Resident::host, Resident::new] {
         let mut tape = Tape::new(make().without_fused());
-        let x = tape
-            .leaf(Tensor::from_f32(&data(1, N * D), &[N, D], &budget).unwrap())
-            .unwrap();
-        let w = tape
-            .leaf(Tensor::from_f32(&data(2, V * D), &[V, D], &budget).unwrap())
-            .unwrap();
+        let x = common::place_leaf(
+            &mut tape,
+            Tensor::from_f32(&data(1, N * D), &[N, D], &budget).unwrap(),
+        )
+        .unwrap();
+        let w = common::place_leaf(
+            &mut tape,
+            Tensor::from_f32(&data(2, V * D), &[V, D], &budget).unwrap(),
+        )
+        .unwrap();
         let t = Tensor::from_u32(&targets(None), &[N], &budget).unwrap();
         match tape.linear_cross_entropy(x, w, t, None, CHUNK) {
             Err(OjasError::Unsupported { op, .. }) => {
@@ -417,8 +430,7 @@ fn unsupported_propagates_with_no_fallback() {
             other => panic!("expected Unsupported, got {other:?}"),
         }
         assert_eq!(tape.backend().fused_calls(), 1);
-        let next = tape
-            .leaf(Tensor::from_f32(&[1.0], &[1], &budget).unwrap())
+        let next = common::place_leaf(&mut tape, Tensor::from_f32(&[1.0], &[1], &budget).unwrap())
             .unwrap();
         assert_eq!(next.index(), 2, "the refused call recorded a node");
     }
@@ -440,14 +452,16 @@ fn a_backend_breaking_the_fused_contract_is_refused() {
     for (mode, frozen_head) in cases {
         for make in [Resident::host, Resident::new] {
             let mut tape = Tape::new(make().with_fused(mode));
-            let x = tape
-                .leaf(Tensor::from_f32(&data(1, N * D), &[N, D], &budget).unwrap())
-                .unwrap();
+            let x = common::place_leaf(
+                &mut tape,
+                Tensor::from_f32(&data(1, N * D), &[N, D], &budget).unwrap(),
+            )
+            .unwrap();
             let head = Tensor::from_f32(&data(2, V * D), &[V, D], &budget).unwrap();
             let w = if frozen_head {
-                tape.frozen_leaf(head).unwrap()
+                common::place_frozen_leaf(&mut tape, head).unwrap()
             } else {
-                tape.leaf(head).unwrap()
+                common::place_leaf(&mut tape, head).unwrap()
             };
             let t = Tensor::from_u32(&targets(None), &[N], &budget).unwrap();
             match tape.linear_cross_entropy(x, w, t, None, CHUNK) {
@@ -456,9 +470,9 @@ fn a_backend_breaking_the_fused_contract_is_refused() {
                 }
                 other => panic!("{mode:?}: expected Backend, got {other:?}"),
             }
-            let next = tape
-                .leaf(Tensor::from_f32(&[1.0], &[1], &budget).unwrap())
-                .unwrap();
+            let next =
+                common::place_leaf(&mut tape, Tensor::from_f32(&[1.0], &[1], &budget).unwrap())
+                    .unwrap();
             assert_eq!(next.index(), 2, "{mode:?}: a refused call recorded a node");
         }
     }

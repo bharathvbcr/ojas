@@ -9,16 +9,16 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use ojas_autograd::Var;
-use ojas_core::{Backend, Budget, DType, OjasError, Tensor};
+use ojas_core::{Backend, BackendId, Budget, DType, OjasError, Tensor};
 use ojas_io::{encode_f32_as, write_safetensors, SafeTensors, StDtype, TensorOut, TensorSource};
 
 #[derive(Debug)]
-struct ParamInner {
+pub(crate) struct ParamInner {
     name: String,
-    tensor: Tensor,
+    pub(crate) tensor: Tensor,
     requires_grad: bool,
     /// Tape `Var`s bound to this parameter during the current forward pass.
     /// Drained by `extract_grads_and_clear` before `Tape::clear()`.
@@ -99,6 +99,25 @@ impl Parameter {
             .unwrap_or_else(|e| e.into_inner())
             .tensor
             .dtype()
+    }
+
+    /// Backend device holding this parameter's tensor, or `None` if on the host.
+    pub fn device(&self) -> Option<BackendId> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .tensor
+            .device()
+    }
+
+    /// Lock the inner parameter state for batched in-place optimizer updates.
+    pub(crate) fn lock_inner(&self) -> MutexGuard<'_, ParamInner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Stable identity of the underlying `Arc` for duplicate-handle detection.
+    pub(crate) fn ptr_id(&self) -> usize {
+        Arc::as_ptr(&self.inner) as usize
     }
 
     /// Borrow the underlying tensor without cloning its storage handle.
@@ -195,6 +214,45 @@ impl ParamStore {
         Ok(param)
     }
 
+    /// Register a trainable parameter, placing `tensor` onto `backend` before
+    /// storing it (no-op on `CpuBackend` or if already resident on `backend`).
+    pub fn register_on<B: Backend>(
+        &mut self,
+        backend: &B,
+        name: impl Into<String>,
+        tensor: Tensor,
+    ) -> Result<Parameter, OjasError> {
+        let name = name.into();
+        if self.index.contains_key(&name) {
+            return Err(OjasError::OutOfRange {
+                op: "ParamStore::register_on",
+                detail: format!("duplicate parameter name '{name}'"),
+            });
+        }
+        let placed = place_for_backend("ParamStore::register_on", backend, tensor)?;
+        self.register(name, placed)
+    }
+
+    /// Register a non-trainable buffer (`requires_grad = false`), placing
+    /// `tensor` onto `backend` before storing it (no-op on `CpuBackend` or if
+    /// already resident on `backend`).
+    pub fn register_buffer_on<B: Backend>(
+        &mut self,
+        backend: &B,
+        name: impl Into<String>,
+        tensor: Tensor,
+    ) -> Result<Parameter, OjasError> {
+        let name = name.into();
+        if self.index.contains_key(&name) {
+            return Err(OjasError::OutOfRange {
+                op: "ParamStore::register_buffer_on",
+                detail: format!("duplicate parameter name '{name}'"),
+            });
+        }
+        let placed = place_for_backend("ParamStore::register_buffer_on", backend, tensor)?;
+        self.register_buffer(name, placed)
+    }
+
     /// Look up a parameter or buffer by name.
     pub fn get(&self, name: &str) -> Option<&Parameter> {
         self.index.get(name).map(|&i| &self.params[i])
@@ -224,12 +282,53 @@ impl ParamStore {
         self.params.is_empty()
     }
 
-    /// Upload every parameter and buffer in this store onto `backend`.
+    /// Upload every parameter and non-trainable buffer (such as `BatchNorm2d`
+    /// running statistics) in this store onto `backend` all-or-nothing.
+    ///
     /// On `CpuBackend`, tensors already on the host are kept without copying.
+    /// On device backends, tensors already resident on `backend` are skipped
+    /// without redundant uploads.
     pub fn to_device<B: Backend>(&self, backend: &B) -> Result<(), OjasError> {
+        let expected = (backend.id() != BackendId::Cpu).then_some(backend.id());
+        let mut staged: Vec<(usize, Tensor)> = Vec::new();
+        for (i, p) in self.params.iter().enumerate() {
+            let uploaded = p.with_tensor(|t| -> Result<Option<Tensor>, OjasError> {
+                if t.device() == expected {
+                    return Ok(None);
+                }
+                if expected.is_none() {
+                    return Err(OjasError::Placement {
+                        op: "ParamStore::to_device",
+                        expected: None,
+                        found: t.device(),
+                    });
+                }
+                Ok(Some(backend.upload(t)?))
+            })?;
+            if let Some(tensor) = uploaded {
+                staged.push((i, tensor));
+            }
+        }
+        for (i, tensor) in staged {
+            self.params[i].set_tensor(tensor);
+        }
+        Ok(())
+    }
+
+    /// Verify that every registered parameter and buffer in this store is
+    /// resident on `backend` (host for `CpuBackend`, `Some(backend.id())` for
+    /// device backends).
+    pub fn verify_on_device<B: Backend>(&self, backend: &B) -> Result<(), OjasError> {
+        let expected = (backend.id() != BackendId::Cpu).then_some(backend.id());
         for p in &self.params {
-            let uploaded = p.with_tensor(|t| backend.upload(t))?;
-            p.set_tensor(uploaded);
+            let found = p.device();
+            if found != expected {
+                return Err(OjasError::Placement {
+                    op: "ParamStore::verify_on_device",
+                    expected,
+                    found,
+                });
+            }
         }
         Ok(())
     }
@@ -323,4 +422,23 @@ impl ParamStore {
         }
         Ok(())
     }
+}
+
+fn place_for_backend<B: Backend>(
+    op: &'static str,
+    backend: &B,
+    tensor: Tensor,
+) -> Result<Tensor, OjasError> {
+    let expected = (backend.id() != BackendId::Cpu).then_some(backend.id());
+    if tensor.device() == expected {
+        return Ok(tensor);
+    }
+    if expected.is_none() {
+        return Err(OjasError::Placement {
+            op,
+            expected: None,
+            found: tensor.device(),
+        });
+    }
+    backend.upload(&tensor)
 }

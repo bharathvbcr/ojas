@@ -25,12 +25,17 @@ impl<B: Backend> Eval<B> {
         self.backend
     }
 
-    fn place(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
-        if self.backend.id() == BackendId::Cpu {
-            Ok(tensor.clone())
-        } else {
-            self.backend.upload(tensor)
+    fn check_placed(&self, op: &'static str, tensor: &Tensor) -> Result<(), OjasError> {
+        let expected = (self.backend.id() != BackendId::Cpu).then_some(self.backend.id());
+        let found = tensor.device();
+        if found != expected {
+            return Err(OjasError::Placement {
+                op,
+                expected,
+                found,
+            });
         }
+        Ok(())
     }
 }
 
@@ -311,11 +316,15 @@ impl<B: Backend> Executor for Eval<B> {
     }
 
     fn param(&mut self, param: &Parameter) -> Result<Tensor, OjasError> {
-        param.with_tensor(|t| self.place(t))
+        param.with_tensor(|t| {
+            self.check_placed("Eval::param", t)?;
+            Ok(t.clone())
+        })
     }
 
     fn constant(&mut self, tensor: Tensor) -> Result<Tensor, OjasError> {
-        self.place(&tensor)
+        self.check_placed("Eval::constant", &tensor)?;
+        Ok(tensor)
     }
 
     fn forward_sequential(
@@ -340,8 +349,8 @@ impl<B: Backend> Executor for Eval<B> {
     }
 
     fn embedding(&mut self, table: &Tensor, ids: &Tensor) -> Result<Tensor, OjasError> {
-        let ids = self.place(ids)?;
-        self.backend.embedding_forward(table, &ids)
+        self.check_placed("Eval::embedding", ids)?;
+        self.backend.embedding_forward(table, ids)
     }
 
     fn layer_norm(
@@ -378,8 +387,14 @@ impl<B: Backend> Executor for Eval<B> {
         _momentum: f32,
         eps: f32,
     ) -> Result<Tensor, OjasError> {
-        let rm = running_mean.with_tensor(|t| self.place(t))?;
-        let rv = running_var.with_tensor(|t| self.place(t))?;
+        let rm = running_mean.with_tensor(|t| -> Result<Tensor, OjasError> {
+            self.check_placed("Eval::batch_norm2d", t)?;
+            Ok(t.clone())
+        })?;
+        let rv = running_var.with_tensor(|t| -> Result<Tensor, OjasError> {
+            self.check_placed("Eval::batch_norm2d", t)?;
+            Ok(t.clone())
+        })?;
         let out = self
             .backend
             .batch_norm_forward(x, weight, bias, &rm, &rv, false, 0.0, eps)?;
@@ -425,6 +440,7 @@ impl<B: Backend> Executor for Eval<B> {
         _seed: u64,
         _stream: u64,
     ) -> Result<Tensor, OjasError> {
+        self.check_placed("Eval::dropout", x)?;
         // Dropout is identity in eval mode.
         Ok(x.clone())
     }
@@ -462,6 +478,7 @@ impl<B: Backend> Executor for Eval<B> {
     }
 
     fn reshape(&mut self, x: &Tensor, shape: &[usize]) -> Result<Tensor, OjasError> {
+        self.check_placed("Eval::reshape", x)?;
         x.reshape(shape)
     }
 

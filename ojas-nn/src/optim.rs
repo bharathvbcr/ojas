@@ -7,12 +7,13 @@
 //! 3. Applies an all-or-nothing finite check across all gradients before any
 //!    parameter or moment tensor is mutated.
 
+use std::collections::HashSet;
 use std::path::Path;
 
 use ojas_autograd::{Grad, Tape};
 use ojas_core::{
-    adamw_step_dims, check_adamw, muon_ns5_step_dims, AdamWConfig, Backend, Budget, DType,
-    MuonNs5Config, OjasError, Tensor,
+    adamw_step_dims, check_adamw, muon_ns5_step_dims, AdamWBatchEntry, AdamWConfig, Backend,
+    BackendId, Budget, DType, MuonNs5Config, OjasError, Tensor,
 };
 use ojas_io::{encode_f32_as, write_safetensors, SafeTensors, StDtype, TensorOut, TensorSource};
 
@@ -49,27 +50,59 @@ pub fn extract_grads_and_clear<B: Backend>(
     Ok(grads)
 }
 
-/// Check that every present gradient is finite (and bounded by `max_abs` if
-/// specified) without mutating any parameter or moment.
+/// Verify that every parameter in `params` is already resident on `backend`
+/// (host for `CpuBackend`, `Some(backend.id())` for device backends).
+fn check_param_placement<B: Backend>(
+    op: &'static str,
+    backend: &B,
+    params: &[Parameter],
+) -> Result<(), OjasError> {
+    let expected = (backend.id() != BackendId::Cpu).then_some(backend.id());
+    for p in params {
+        let found = p.device();
+        if found != expected {
+            return Err(OjasError::Placement {
+                op,
+                expected,
+                found,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Check that every present gradient is resident on `backend` and finite (and
+/// bounded by `max_abs` if specified) on-device via [`Backend::clip_grad_norm`]
+/// with `max_norm = f32::INFINITY`, without downloading full gradients to host.
 fn check_grads_finite<B: Backend>(
     op: &'static str,
     backend: &B,
     grads: &[Option<Tensor>],
     max_abs: Option<f32>,
 ) -> Result<(), OjasError> {
-    backend.sync()?;
+    let expected = (backend.id() != BackendId::Cpu).then_some(backend.id());
+    let mut present: Vec<Tensor> = Vec::with_capacity(grads.len());
     for g in grads.iter().flatten() {
-        let host = backend.download(g)?;
-        let vals = host.to_f32_vec()?;
-        for &v in &vals {
-            if !v.is_finite() {
-                return Err(OjasError::NonFinite { op });
-            }
-            if let Some(limit) = max_abs {
-                if v.abs() > limit {
-                    return Err(OjasError::NonFinite { op });
-                }
-            }
+        let found = g.device();
+        if found != expected {
+            return Err(OjasError::Placement {
+                op,
+                expected,
+                found,
+            });
+        }
+        present.push(g.clone());
+    }
+    if present.is_empty() {
+        return Ok(());
+    }
+    let norm = backend.clip_grad_norm(&mut present, f32::INFINITY)?;
+    if !norm.is_finite() {
+        return Err(OjasError::NonFinite { op });
+    }
+    if let Some(limit) = max_abs {
+        if norm > limit {
+            return Err(OjasError::NonFinite { op });
         }
     }
     Ok(())
@@ -118,14 +151,20 @@ impl<B: Backend> AdamW<B> {
         budget: &Budget,
     ) -> Result<Self, OjasError> {
         check_adamw(config, 0)?;
+        check_param_placement("AdamW::new", backend, &params)?;
         let mut moment1 = Vec::with_capacity(params.len());
         let mut moment2 = Vec::with_capacity(params.len());
         for p in &params {
             let shape = p.shape();
             let m1_host = Tensor::zeros(&shape, DType::F32, budget)?;
             let m2_host = Tensor::zeros(&shape, DType::F32, budget)?;
-            moment1.push(backend.upload(&m1_host)?);
-            moment2.push(backend.upload(&m2_host)?);
+            if backend.id() == BackendId::Cpu {
+                moment1.push(m1_host);
+                moment2.push(m2_host);
+            } else {
+                moment1.push(backend.upload(&m1_host)?);
+                moment2.push(backend.upload(&m2_host)?);
+            }
         }
         Ok(Self {
             params,
@@ -249,8 +288,9 @@ impl<B: Backend> Optimizer<B> for AdamW<B> {
                 ),
             });
         }
-        // Pass 1: validate config, shapes, and all-or-nothing gradient finiteness.
+        // Pass 1: validate config, placement, shapes, and all-or-nothing gradient finiteness.
         check_adamw(self.config, self.step)?;
+        check_param_placement(OP, backend, &self.params)?;
         for (((p, g_opt), m1), m2) in self
             .params
             .iter()
@@ -264,19 +304,71 @@ impl<B: Backend> Optimizer<B> for AdamW<B> {
         }
         check_grads_finite(OP, backend, grads, Some(GRAD_ABS_LIMIT))?;
 
-        // Pass 2: mutate parameters and moments in place.
+        // Pass 2: mutate parameters and moments in place via adamw_step_batch.
         let step_before = self.step;
-        for (((p, g_opt), m1), m2) in self
-            .params
-            .iter()
-            .zip(grads)
-            .zip(&mut self.moment1)
-            .zip(&mut self.moment2)
-        {
-            if let Some(g) = g_opt {
-                p.with_tensor_mut(|pt| {
-                    backend.adamw_step(pt, g, m1, m2, step_before, self.config)
-                })?;
+        let mut seen = HashSet::with_capacity(self.params.len());
+        let mut has_duplicate = false;
+        for (p, g_opt) in self.params.iter().zip(grads) {
+            if g_opt.is_some() && !seen.insert(p.ptr_id()) {
+                has_duplicate = true;
+                break;
+            }
+        }
+        if !has_duplicate {
+            let mut active_guards = Vec::with_capacity(self.params.len());
+            let mut active_grads = Vec::with_capacity(self.params.len());
+            let mut active_m1 = Vec::with_capacity(self.params.len());
+            let mut active_m2 = Vec::with_capacity(self.params.len());
+            for (((p, g_opt), m1), m2) in self
+                .params
+                .iter()
+                .zip(grads)
+                .zip(&mut self.moment1)
+                .zip(&mut self.moment2)
+            {
+                if let Some(g) = g_opt {
+                    active_guards.push(p.lock_inner());
+                    active_grads.push(g);
+                    active_m1.push(m1);
+                    active_m2.push(m2);
+                }
+            }
+            if !active_guards.is_empty() {
+                let mut entries: Vec<AdamWBatchEntry<'_>> = active_guards
+                    .iter_mut()
+                    .zip(active_grads)
+                    .zip(active_m1)
+                    .zip(active_m2)
+                    .map(|(((guard, grad), moment1), moment2)| AdamWBatchEntry {
+                        param: &mut guard.tensor,
+                        grad,
+                        moment1,
+                        moment2,
+                        config: self.config,
+                    })
+                    .collect();
+                backend.adamw_step_batch(&mut entries, step_before, 1.0)?;
+            }
+        } else {
+            for (((p, g_opt), m1), m2) in self
+                .params
+                .iter()
+                .zip(grads)
+                .zip(&mut self.moment1)
+                .zip(&mut self.moment2)
+            {
+                if let Some(g) = g_opt {
+                    p.with_tensor_mut(|pt| {
+                        let mut entry = [AdamWBatchEntry {
+                            param: pt,
+                            grad: g,
+                            moment1: m1,
+                            moment2: m2,
+                            config: self.config,
+                        }];
+                        backend.adamw_step_batch(&mut entry, step_before, 1.0)
+                    })?;
+                }
             }
         }
         backend.sync()?;
@@ -365,11 +457,16 @@ impl<B: Backend> Sgd<B> {
         budget: &Budget,
     ) -> Result<Self, OjasError> {
         config.validate()?;
+        check_param_placement("Sgd::new", backend, &params)?;
         let mut velocities = Vec::with_capacity(params.len());
         for p in &params {
             if config.momentum > 0.0 {
                 let v_host = Tensor::zeros(&p.shape(), DType::F32, budget)?;
-                velocities.push(Some(backend.upload(&v_host)?));
+                if backend.id() == BackendId::Cpu {
+                    velocities.push(Some(v_host));
+                } else {
+                    velocities.push(Some(backend.upload(&v_host)?));
+                }
             } else {
                 velocities.push(None);
             }
@@ -403,8 +500,9 @@ impl<B: Backend> Optimizer<B> for Sgd<B> {
                 ),
             });
         }
-        // Pass 1: validate config and all-or-nothing gradient finiteness.
+        // Pass 1: validate config, placement, and all-or-nothing gradient finiteness.
         self.config.validate()?;
+        check_param_placement(OP, backend, &self.params)?;
         check_grads_finite(OP, backend, grads, None)?;
 
         // Pass 2: device-resident parameter updates.
@@ -481,6 +579,7 @@ impl<B: Backend> Muon<B> {
         config: MuonNs5Config,
         budget: &Budget,
     ) -> Result<Self, OjasError> {
+        check_param_placement("Muon::new", backend, &params)?;
         let mut momentum = Vec::with_capacity(params.len());
         for p in &params {
             let shape = p.shape();
@@ -495,7 +594,11 @@ impl<B: Backend> Muon<B> {
                 });
             }
             let m_host = Tensor::zeros(&shape, DType::F32, budget)?;
-            momentum.push(backend.upload(&m_host)?);
+            if backend.id() == BackendId::Cpu {
+                momentum.push(m_host);
+            } else {
+                momentum.push(backend.upload(&m_host)?);
+            }
         }
         Ok(Self {
             params,
@@ -526,7 +629,8 @@ impl<B: Backend> Optimizer<B> for Muon<B> {
                 ),
             });
         }
-        // Pass 1: validate shapes and all-or-nothing gradient finiteness.
+        // Pass 1: validate placement, shapes, and all-or-nothing gradient finiteness.
+        check_param_placement(OP, backend, &self.params)?;
         for ((p, g_opt), m) in self.params.iter().zip(grads).zip(&self.momentum) {
             if let Some(g) = g_opt {
                 p.with_tensor(|pt| muon_ns5_step_dims(pt, g, m))?;

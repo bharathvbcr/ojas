@@ -65,11 +65,11 @@ fn record<B: Backend>(
 ) -> Result<(Var, [Var; 5], usize), OjasError> {
     let budget = tape.backend().budget().clone();
     let rows = 1 + rng.below(4);
-    let x = tape.leaf(host_f32(rng, rows * D, &budget, &[rows, D]))?;
-    let wa = tape.leaf(host_f32(rng, D * D, &budget, &[D, D]))?;
-    let wb = tape.leaf(host_f32(rng, D * D, &budget, &[D, D]))?;
-    let norm = tape.leaf(host_f32(rng, D, &budget, &[D]))?;
-    let head = tape.leaf(host_f32(rng, V * D, &budget, &[V, D]))?;
+    let x = common::place_leaf(tape, host_f32(rng, rows * D, &budget, &[rows, D]))?;
+    let wa = common::place_leaf(tape, host_f32(rng, D * D, &budget, &[D, D]))?;
+    let wb = common::place_leaf(tape, host_f32(rng, D * D, &budget, &[D, D]))?;
+    let norm = common::place_leaf(tape, host_f32(rng, D, &budget, &[D]))?;
+    let head = common::place_leaf(tape, host_f32(rng, V * D, &budget, &[V, D]))?;
     let mut live = vec![x];
     let mut h = x;
     for _ in 0..1 + rng.below(6) {

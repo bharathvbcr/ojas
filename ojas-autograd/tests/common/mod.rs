@@ -591,27 +591,56 @@ pub struct Graph {
     pub root: Var,
 }
 
+/// Upload `value` onto `tape.backend()` when non-CPU, then record it as a leaf.
+pub fn place_leaf<B: Backend>(tape: &mut Tape<B>, value: Tensor) -> Result<Var, OjasError> {
+    let value = if tape.backend().id() == BackendId::Cpu {
+        value
+    } else {
+        tape.backend().upload(&value)?
+    };
+    tape.leaf(value)
+}
+
+/// Upload `value` onto `tape.backend()` when non-CPU, then record it as a frozen leaf.
+pub fn place_frozen_leaf<B: Backend>(tape: &mut Tape<B>, value: Tensor) -> Result<Var, OjasError> {
+    let value = if tape.backend().id() == BackendId::Cpu {
+        value
+    } else {
+        tape.backend().upload(&value)?
+    };
+    tape.frozen_leaf(value)
+}
+
 /// Embedding, two linears with a residual, silu, two reshapes, cross-entropy.
 /// `h` feeds both the second linear and the add, so its gradient is
 /// accumulated. With `doubled`, the root is `loss + loss`, so the
 /// cross-entropy is not the root and its gradient is 2, not the seed.
 pub fn record<B: Backend>(tape: &mut Tape<B>, doubled: bool) -> Result<Graph, OjasError> {
     let budget = Budget::new(1 << 20);
-    let table = tape.leaf(Tensor::from_f32(
-        &data(1, GRAPH_VOCAB * GRAPH_DIM),
-        &[GRAPH_VOCAB, GRAPH_DIM],
-        &budget,
-    )?)?;
-    let w1 = tape.leaf(Tensor::from_f32(
-        &data(2, GRAPH_DIM * GRAPH_DIM),
-        &[GRAPH_DIM, GRAPH_DIM],
-        &budget,
-    )?)?;
-    let w2 = tape.leaf(Tensor::from_f32(
-        &data(3, GRAPH_VOCAB * GRAPH_DIM),
-        &[GRAPH_VOCAB, GRAPH_DIM],
-        &budget,
-    )?)?;
+    let table = place_leaf(
+        tape,
+        Tensor::from_f32(
+            &data(1, GRAPH_VOCAB * GRAPH_DIM),
+            &[GRAPH_VOCAB, GRAPH_DIM],
+            &budget,
+        )?,
+    )?;
+    let w1 = place_leaf(
+        tape,
+        Tensor::from_f32(
+            &data(2, GRAPH_DIM * GRAPH_DIM),
+            &[GRAPH_DIM, GRAPH_DIM],
+            &budget,
+        )?,
+    )?;
+    let w2 = place_leaf(
+        tape,
+        Tensor::from_f32(
+            &data(3, GRAPH_VOCAB * GRAPH_DIM),
+            &[GRAPH_VOCAB, GRAPH_DIM],
+            &budget,
+        )?,
+    )?;
     let ids = Tensor::from_u32(&[1, 4, 6], &[GRAPH_ROWS], &budget)?;
     let targets = Tensor::from_u32(&[2, 0, 5], &[GRAPH_ROWS], &budget)?;
     let e = tape.embedding(table, ids)?;

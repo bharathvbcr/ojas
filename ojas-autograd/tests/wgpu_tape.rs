@@ -27,17 +27,18 @@ struct Graph {
 /// cross-entropy. With `doubled` the root is `loss + loss`.
 fn record<B: Backend>(tape: &mut Tape<B>, doubled: bool) -> Result<Graph, OjasError> {
     let budget = Budget::new(1 << 20);
-    let table = tape.leaf(Tensor::from_f32(
-        &data(1, VOCAB * DIM),
-        &[VOCAB, DIM],
-        &budget,
-    )?)?;
-    let w1 = tape.leaf(Tensor::from_f32(&data(2, DIM * DIM), &[DIM, DIM], &budget)?)?;
-    let w2 = tape.leaf(Tensor::from_f32(
-        &data(3, VOCAB * DIM),
-        &[VOCAB, DIM],
-        &budget,
-    )?)?;
+    let table = common::place_leaf(
+        tape,
+        Tensor::from_f32(&data(1, VOCAB * DIM), &[VOCAB, DIM], &budget)?,
+    )?;
+    let w1 = common::place_leaf(
+        tape,
+        Tensor::from_f32(&data(2, DIM * DIM), &[DIM, DIM], &budget)?,
+    )?;
+    let w2 = common::place_leaf(
+        tape,
+        Tensor::from_f32(&data(3, VOCAB * DIM), &[VOCAB, DIM], &budget)?,
+    )?;
     let ids: Vec<u32> = (0..ROWS).map(|i| ((i * 5 + 1) % VOCAB) as u32).collect();
     let tgt: Vec<u32> = (0..ROWS).map(|i| ((i * 3) % VOCAB) as u32).collect();
     let e = tape.embedding(table, Tensor::from_u32(&ids, &[ROWS], &budget)?)?;
