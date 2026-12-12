@@ -44,8 +44,8 @@
 //!
 //! Every mode reads `sysctl -n vm.loadavg` before and after the timed loop.
 
-// Off macOS only the refusal in `run` is reachable.
-#![cfg_attr(not(target_os = "macos"), allow(dead_code, unused_imports))]
+// Only the refusal in `run` is reachable here; Metal lives in tessl's ojas-metal crate.
+#![allow(dead_code, unused_imports)]
 
 use std::time::Instant;
 

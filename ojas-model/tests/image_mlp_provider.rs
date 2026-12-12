@@ -41,10 +41,6 @@ const HIDDEN: usize = 32;
 const CLASSES: usize = 10;
 const SEED: u64 = 7;
 const LR: f64 = 2e-3;
-/// Metal's `Numerics::Fast` against the CPU reference on a loss that has passed through
-/// backward and an optimizer update: the figure `mnist_step.rs` and `training_step.rs` use.
-#[cfg(target_os = "macos")]
-const LOSS_RTOL: f64 = 1e-4;
 
 static DIRS: AtomicU64 = AtomicU64::new(0);
 

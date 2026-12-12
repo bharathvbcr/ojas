@@ -1654,11 +1654,6 @@ fn a_zero_sequence_then_a_real_one_sums_to_the_real_one() {
     assert!(grads_of(&mut q).iter().flatten().all(|x| *x == 0.0));
 }
 
-#[cfg(target_os = "macos")]
-fn n_trainable_any<B: ojas_core::Backend>(p: &TapeStepProvider<B>) -> usize {
-    p.parameters().iter().filter(|s| s.trainable).count()
-}
-
 type Seen = std::rc::Rc<std::cell::RefCell<Vec<ojas_core::Budget>>>;
 
 fn recording_hooks(seen: &Seen, honour: bool) -> DeviceHooks<DeviceLike> {

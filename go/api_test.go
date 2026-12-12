@@ -907,7 +907,7 @@ func skipWithoutMetal4(t *testing.T) {
 	probe, err := LoadModel(ctx, "model.safetensors", LoadOptions{Device: DeviceMetal})
 	if err != nil {
 		msg := engineMessage(err)
-		if strings.HasPrefix(msg, "metal:") && strings.Contains(msg, "requires Metal 4") {
+		if strings.HasPrefix(msg, "metal:") && (strings.Contains(msg, "requires Metal 4") || strings.Contains(msg, "tessl/ojas-metal")) {
 			t.Skipf("no Metal 4 device: %v", err)
 		}
 		t.Fatalf("metal load: %v", err)

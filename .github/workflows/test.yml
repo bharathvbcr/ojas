@@ -49,7 +49,7 @@ jobs:
       - name: Patch unpublished gusset 0.0.3 from checkout
         run: |
           mkdir -p "$GITHUB_WORKSPACE/.cargo"
-          printf '[patch.crates-io]\ngusset = { path = "%s/code/devtools/gusset/crates/gusset" }\n' "$GITHUB_WORKSPACE" > "$GITHUB_WORKSPACE/.cargo/config.toml"
+          printf '[patch.crates-io]\ngusset = { path = "code/devtools/gusset/crates/gusset" }\n' > "$GITHUB_WORKSPACE/.cargo/config.toml"
       - name: Rust toolchain
         run: |
           rustup toolchain install stable --profile minimal --component clippy,rustfmt
@@ -136,7 +136,7 @@ jobs:
       - name: Patch unpublished gusset 0.0.3 from checkout
         run: |
           mkdir -p "$GITHUB_WORKSPACE/.cargo"
-          printf '[patch.crates-io]\ngusset = { path = "%s/code/devtools/gusset/crates/gusset" }\n' "$GITHUB_WORKSPACE" > "$GITHUB_WORKSPACE/.cargo/config.toml"
+          printf '[patch.crates-io]\ngusset = { path = "code/devtools/gusset/crates/gusset" }\n' > "$GITHUB_WORKSPACE/.cargo/config.toml"
       - name: Rust toolchain
         run: |
           rustup toolchain install stable --profile minimal --component clippy
@@ -178,7 +178,7 @@ jobs:
       - name: Patch unpublished gusset 0.0.3 from checkout
         run: |
           mkdir -p "$GITHUB_WORKSPACE/.cargo"
-          printf '[patch.crates-io]\ngusset = { path = "%s/code/devtools/gusset/crates/gusset" }\n' "$GITHUB_WORKSPACE" > "$GITHUB_WORKSPACE/.cargo/config.toml"
+          printf '[patch.crates-io]\ngusset = { path = "code/devtools/gusset/crates/gusset" }\n' > "$GITHUB_WORKSPACE/.cargo/config.toml"
       - name: Rust toolchain
         run: |
           rustup toolchain install stable --profile minimal
@@ -220,7 +220,7 @@ jobs:
       - name: Patch unpublished gusset 0.0.3 from checkout
         run: |
           mkdir -p "$GITHUB_WORKSPACE/.cargo"
-          printf '[patch.crates-io]\ngusset = { path = "%s/code/devtools/gusset/crates/gusset" }\n' "$GITHUB_WORKSPACE" > "$GITHUB_WORKSPACE/.cargo/config.toml"
+          printf '[patch.crates-io]\ngusset = { path = "code/devtools/gusset/crates/gusset" }\n' > "$GITHUB_WORKSPACE/.cargo/config.toml"
       - name: Rust toolchain
         run: |
           rustup toolchain install stable --profile minimal --component clippy
@@ -252,7 +252,7 @@ jobs:
       - name: Patch unpublished gusset 0.0.3 from checkout
         run: |
           mkdir -p "$GITHUB_WORKSPACE/.cargo"
-          printf '[patch.crates-io]\ngusset = { path = "%s/code/devtools/gusset/crates/gusset" }\n' "$GITHUB_WORKSPACE" > "$GITHUB_WORKSPACE/.cargo/config.toml"
+          printf '[patch.crates-io]\ngusset = { path = "code/devtools/gusset/crates/gusset" }\n' > "$GITHUB_WORKSPACE/.cargo/config.toml"
       - name: Rust toolchain at the declared rust-version
         working-directory: ${{ env.OJAS }}
         run: |
@@ -282,7 +282,7 @@ jobs:
       - name: Patch unpublished gusset 0.0.3 from checkout
         run: |
           mkdir -p "$GITHUB_WORKSPACE/.cargo"
-          printf '[patch.crates-io]\ngusset = { path = "%s/code/devtools/gusset/crates/gusset" }\n' "$GITHUB_WORKSPACE" > "$GITHUB_WORKSPACE/.cargo/config.toml"
+          printf '[patch.crates-io]\ngusset = { path = "code/devtools/gusset/crates/gusset" }\n' > "$GITHUB_WORKSPACE/.cargo/config.toml"
       - uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
         with:
           manifest-path: code/research/ojas/Cargo.toml
