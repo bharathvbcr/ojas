@@ -228,7 +228,14 @@ fn block(inp: &Inputs) -> Block {
 }
 
 fn grad(block: &Block, var: Var) -> Vec<f32> {
-    block.tape.grad(var).unwrap().to_f32_vec().unwrap()
+    block
+        .tape
+        .grad(var)
+        .unwrap()
+        .present()
+        .unwrap()
+        .to_f32_vec()
+        .unwrap()
 }
 
 #[test]
@@ -253,7 +260,9 @@ fn multi_head_block_gradients_match_central_differences() {
     let inp = inputs();
     let mut blk = block(&inp);
     let loss = blk.loss;
-    blk.tape.backward(loss).unwrap();
+    let ones =
+        Tensor::from_f32(&[1.0; B * T * NH * D], &BTHD, blk.tape.backend().budget()).unwrap();
+    blk.tape.backward_with_grad(loss, ones).unwrap();
     let nq = central_diff(&inp.q, H_STEP, |p| {
         Ok(loss_ref(p, &inp.k, &inp.v, &inp.x, &inp.w, &inp.bias, &inp))
     })
@@ -303,8 +312,9 @@ fn permute_gradient_is_the_upstream_gradient_permuted_back() {
     let y = tape.permute(x, &dims).unwrap();
     assert_eq!(tape.value(y).unwrap().shape(), &out_shape);
     let z = tape.mul(y, r).unwrap();
-    tape.backward(z).unwrap();
-    let gx = tape.grad(x).unwrap();
+    let ones = Tensor::from_f32(&[1.0; 24], &out_shape, cpu.budget()).unwrap();
+    tape.backward_with_grad(z, ones).unwrap();
+    let gx = tape.grad(x).unwrap().present().unwrap();
     assert_eq!(gx.shape(), &shape);
     // Output element (a, b, c) is input element (b, c, a).
     let sum_ref = |p: &[f64]| {
@@ -348,6 +358,8 @@ fn permute_on_the_tape_refuses_bad_axes_and_records_nothing() {
     }
     // Only the leaf is on the tape: the next var is index 1.
     let y = tape.permute(x, &[1, 0]).unwrap();
-    assert_eq!(y, Var(1));
-    assert!(tape.permute(Var(9), &[1, 0]).is_err());
+    assert_eq!(y.index(), 1);
+    let mut other = Tape::new(cpu.clone());
+    let ghost = other.leaf(tensor(&cpu, &[0.5; 6], &[2, 3])).unwrap();
+    assert!(tape.permute(ghost, &[1, 0]).is_err());
 }

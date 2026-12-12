@@ -134,13 +134,13 @@ impl Operands {
     }
 }
 
-/// Whether the dispatcher runs the flash kernel for `c`: head dim 32, no
-/// key lengths, on a TensorOps device, with at least `flash_min_groups`
+/// Whether the dispatcher runs the flash kernel for `c`: head dim 16 or 32,
+/// no key lengths, on a TensorOps device, with at least `flash_min_groups`
 /// threadgroups of 32 query rows (or at least 56 threadgroups for bias).
 fn flash_dispatched(m: &MetalBackend, c: &Case) -> bool {
     let groups = (c.tq.div_ceil(32) * c.b * c.h) as u64;
     m.has_tensorops()
-        && c.d == 32
+        && matches!(c.d, 16 | 32)
         && c.lens.is_none()
         && (if c.bias.is_some() {
             groups >= 56
@@ -157,10 +157,10 @@ fn flash_dispatched(m: &MetalBackend, c: &Case) -> bool {
 fn observed_of(m: &MetalBackend, o: &Operands, causal: bool) -> (u64, u64, u64) {
     ok("sync", m.sync());
     let before = m.dispatches();
-    let kernels = (
-        m.kernel_dispatches("ojas_attn_fwd_d32"),
-        m.kernel_dispatches("ojas_attn_gen_fwd"),
-    );
+    let flash_count = |m: &MetalBackend| {
+        m.kernel_dispatches("ojas_attn_fwd_d32") + m.kernel_dispatches("ojas_attn_fwd_d16")
+    };
+    let kernels = (flash_count(m), m.kernel_dispatches("ojas_attn_gen_fwd"));
     let out = ok(
         "saving",
         m.attention_forward_saving(&o.q, &o.k, &o.v, o.opts(causal)),
@@ -169,7 +169,7 @@ fn observed_of(m: &MetalBackend, o: &Operands, causal: bool) -> (u64, u64, u64) 
     drop(out);
     (
         m.dispatches() - before,
-        m.kernel_dispatches("ojas_attn_fwd_d32") - kernels.0,
+        flash_count(m) - kernels.0,
         m.kernel_dispatches("ojas_attn_gen_fwd") - kernels.1,
     )
 }

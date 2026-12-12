@@ -48,7 +48,7 @@ fn stress(raisers: usize, syncers: usize, rounds: usize) {
     let mut note: Option<String> = None;
     for round in 0..rounds {
         let recorded = AtomicUsize::new(0);
-        let mut reports: Vec<(u64, u32)> = Vec::new();
+        let mut reports: Vec<(u128, u32)> = Vec::new();
         std::thread::scope(|s| {
             let watchers: Vec<_> = (0..syncers)
                 .map(|_| {
@@ -84,9 +84,9 @@ fn stress(raisers: usize, syncers: usize, rounds: usize) {
                 .filter(|&p| p != (0, 0)),
         );
         total_reports += reports.len();
-        let mut count = [0u32; 64];
+        let mut count = [0u32; 128];
         for &(bits, first) in &reports {
-            let consistent = (1..=64).contains(&first) && bits & (1u64 << (first - 1)) != 0;
+            let consistent = (1..=FAULT_OPS).contains(&first) && bits & (1u128 << (first - 1)) != 0;
             if !consistent {
                 inconsistent += 1;
                 note.get_or_insert_with(|| {
@@ -215,7 +215,7 @@ fn a_read_with_every_hold_slot_leased_waits_and_never_shares_or_drops() {
         leases.pop();
         reader.join().unwrap().unwrap()
     });
-    assert_eq!(seen, (1u64 << (id - 1), id));
+    assert_eq!(seen, (1u128 << (id - 1), id));
     drop(leases);
     assert_eq!(gpu.ctx.sync_observed().unwrap(), (0, 0), "reported once");
     assert_eq!(gpu.ctx.take_faults(), (0, 0));
@@ -235,7 +235,7 @@ fn an_orphaned_fault_is_reported_once_by_the_next_read_on_another_thread() {
     gpu.ctx.sync().expect_err("the injected read failure");
     assert_eq!(gpu.ctx.take_faults(), (0, 0), "the failed read saw nothing");
     let seen = std::thread::scope(|s| s.spawn(|| gpu.ctx.sync_observed()).join().unwrap()).unwrap();
-    assert_eq!(seen, (1u64 << (id - 1), id));
+    assert_eq!(seen, (1u128 << (id - 1), id));
     assert_eq!(gpu.ctx.sync_observed().unwrap(), (0, 0), "reported once");
     assert_eq!(gpu.ctx.take_faults(), (0, 0));
 }
@@ -252,25 +252,25 @@ fn many_orphans_are_folded_oldest_first_each_reported_once() {
         // Orphan slots a hold never folded (a failed read folds the earlier
         // ones into its own slot, so only a seam leaves this many).
         for id in 1..=orphans {
-            gpu.ctx.adv_set_held(1u64 << (id - 1), id);
+            gpu.ctx.adv_set_held(1u128 << (id - 1), id);
         }
-        let mut union = 0u64;
+        let mut union = 0u128;
         let mut firsts = Vec::new();
         loop {
             let (bits, first) = gpu.ctx.sync_observed().unwrap();
             if (bits, first) == (0, 0) {
                 break;
             }
-            assert_ne!(bits & (1u64 << (first - 1)), 0, "torn ({bits:#x}, {first})");
+            assert_ne!(
+                bits & (1u128 << (first - 1)),
+                0,
+                "torn ({bits:#x}, {first})"
+            );
             assert_eq!(union & bits, 0, "{orphans}: bits {bits:#x} reported twice");
             union |= bits;
             firsts.push(first);
         }
-        let want = if orphans == 64 {
-            u64::MAX
-        } else {
-            (1u64 << orphans) - 1
-        };
+        let want = (1u128 << orphans) - 1;
         assert_eq!(union, want, "{orphans} orphans: a fault was lost");
         assert_eq!(firsts[0], 1, "the oldest orphan leads");
         assert!(firsts.windows(2).all(|w| w[0] < w[1]), "{firsts:?}");
@@ -308,9 +308,9 @@ fn folded_orphan_slots_return_to_the_pool() {
         let gpu = WgpuBackend::open(budget).expect("wgpu adapter");
         gpu.sync().unwrap();
         for id in 1..=orphans {
-            gpu.ctx.adv_set_held(1u64 << (id - 1), id);
+            gpu.ctx.adv_set_held(1u128 << (id - 1), id);
         }
-        let mut union = 0u64;
+        let mut union = 0u128;
         loop {
             let (bits, first) = gpu.ctx.sync_observed().unwrap();
             if (bits, first) == (0, 0) {
@@ -319,11 +319,7 @@ fn folded_orphan_slots_return_to_the_pool() {
             assert_eq!(union & bits, 0, "{orphans}: bits {bits:#x} reported twice");
             union |= bits;
         }
-        let want = if orphans == 64 {
-            u64::MAX
-        } else {
-            (1u64 << orphans) - 1
-        };
+        let want = (1u128 << orphans) - 1;
         assert_eq!(union, want, "{orphans} orphans: a fault was lost");
         assert_every_hold_slot_is_free(&gpu, &format!("{orphans} orphans"));
     }
@@ -338,10 +334,10 @@ fn failed_reads_do_not_leak_hold_slots() {
     let gpu = WgpuBackend::open(budget.clone()).expect("wgpu adapter");
     gpu.sync().unwrap();
     let buf = bad_buffer(&gpu, &budget);
-    let mut want = 0u64;
+    let mut want = 0u128;
     for id in 1..=10u32 {
         raise_as(&gpu, id, &buf, 2);
-        want |= 1u64 << (id - 1);
+        want |= 1u128 << (id - 1);
         gpu.ctx.fail_next_read();
         gpu.ctx.sync().expect_err("the injected read failure");
     }

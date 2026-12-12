@@ -402,3 +402,164 @@ fn ordinary_rows_are_bit_identical_to_the_commit_before() {
         eprintln!("ordinary-rows digests not asserted: recorded on {RECORDED_DEVICE:?}, running on {name:?}");
     }
 }
+
+/// Under bf16 accumulation, `1.0 + exp(-d)` rounds to `1.0` at margins >= 5.55.
+/// Both `cross_entropy_mean` (`ojas_ce_fused`) and `linear_cross_entropy_mean`
+/// (`ojas_lce_stats`/`ojas_lce_loss`/`ojas_lce_grad`) must recover accurate loss
+/// and target gradient instead of silently collapsing to 0.0.
+#[test]
+fn bf16_accumulation_recovers_collapse_above_margin_5_55() {
+    let m = metal().with_bf16_accumulation(true);
+
+    let vocab = 64usize;
+    // Target 0 sets m_run = 0.0 first, so every subsequent exp(-margin) for margin >= 5.55
+    // is absorbed into 1.0 in bf16. At margins >= 12.0, even 63 prior classes scale below
+    // bf16 half-ULP (63 * exp(-12) ~ 3.9e-4 < 2^-8), so targets in later tiles also collapse.
+    let cases: &[(f32, &[usize])] = &[
+        (6.0, &[0]),
+        (6.25, &[0]),
+        (8.0, &[0]),
+        (12.0, &[0, 15, 31, 63]),
+        (20.0, &[0, 15, 31, 63]),
+    ];
+    for &(margin, targets_list) in cases {
+        for &target in targets_list {
+            let mut row = vec![-margin; vocab];
+            row[target] = 0.0;
+            let (want_loss, want_grad, s) = oracle(&row, target, 1.0);
+            assert!(s > 0.0);
+
+            // 1. Fused cross-entropy (`ojas_ce_fused`): gradient is written in f32
+            //    so every element and the row sum hold to f32 ULPs; scalar loss goes
+            //    through bf16 reduction so it holds to bf16 precision (~1%).
+            let logits = up(&m, &host(&row, &[1, vocab]));
+            let targets = up(&m, &host_u32(&[target as u32], &[1]));
+            let ce_loss = down(&ok(
+                "ce fwd bf16",
+                m.cross_entropy_mean_forward(&logits, &targets, None),
+            ))[0];
+            let ce_grad = down(&ok(
+                "ce bwd bf16",
+                m.cross_entropy_mean_backward(&logits, &targets, None),
+            ));
+            assert!(
+                ce_loss > 0.0 && (f64::from(ce_loss) - want_loss).abs() <= 0.01 * want_loss,
+                "ce margin {margin} target {target}: loss {ce_loss:e} vs {want_loss:e}"
+            );
+            assert!(
+                ce_grad[target] < 0.0,
+                "ce margin {margin} target {target}: target grad collapsed to {}",
+                ce_grad[target]
+            );
+            assert_row(
+                &format!("ce bf16 margin {margin} target {target}"),
+                &ce_grad,
+                &want_grad,
+                16.0,
+            );
+
+            // 2. Linear cross-entropy (`ojas_lce_stats` + `ojas_lce_loss` + `ojas_lce_grad`),
+            //    both multi-tile (cols = 16) and single-tile (cols = vocab).
+            //    `grad_weight` goes through bf16 GEMM (`G^T @ I`), so elements hold to bf16 precision.
+            for cols in [16usize, vocab] {
+                let (lce_loss, lce_grad) = lce(&m, &row, vocab, &[target as u32], None, (1, cols));
+                assert!(
+                    lce_loss > 0.0 && (f64::from(lce_loss) - want_loss).abs() <= 0.01 * want_loss,
+                    "lce cols {cols} margin {margin} target {target}: loss {lce_loss:e} vs {want_loss:e}"
+                );
+                assert!(
+                    lce_grad[target] < 0.0,
+                    "lce cols {cols} margin {margin} target {target}: target grad collapsed to {}",
+                    lce_grad[target]
+                );
+                assert!(
+                    (f64::from(lce_grad[target]) - want_grad[target]).abs()
+                        <= 0.01 * want_grad[target].abs(),
+                    "lce cols {cols} margin {margin} target {target}: target grad {:e} vs {:e}",
+                    lce_grad[target],
+                    want_grad[target]
+                );
+                let row_sum: f64 = lce_grad.iter().map(|&g| f64::from(g)).sum();
+                assert!(
+                    row_sum.abs() <= 0.01 * f64::from(lce_grad[target].abs()),
+                    "lce cols {cols} margin {margin} target {target}: row sum {row_sum:e} vs peak {:e}",
+                    lce_grad[target]
+                );
+            }
+        }
+    }
+
+    // One-class row (`vocab == 1`) has `other == 0.0f` and must keep `+0.0f` loss and gradient.
+    let (loss_1, grad_1) = lce(&m, &[5.0, -3.0, 0.0], 1, &[0, 0, 0], None, (3, 1));
+    assert_eq!(loss_1.to_bits(), 0);
+    assert!(grad_1.iter().all(|g| g.to_bits() == 0), "{grad_1:?}");
+}
+
+/// On large vocabularies under bf16 accumulation, every non-target term `exp(-6.0)`
+/// can be absorbed into `1.0` (`sum == 1.0f`) while their f32 sum `other` exceeds `1.0f`.
+/// `ce_log1p` must fall back to `precise::log(1.0f + x)` for `x > 1.0f` rather than
+/// truncating the `atanh` series, and both CE and tiled LCE must recover accurate loss
+/// and gradients.
+#[test]
+fn bf16_accumulation_large_vocab_collapse_with_other_gt_one() {
+    let m = metal().with_bf16_accumulation(true);
+
+    // Case 1: vocab = 8192, target = 0 at margin 6.0: bf16(1.0 + bf16(exp(-6.0))) == 1.0,
+    // while f32 `other = 8191 * exp(-6.0) ~ 20.303 > 1.0`.
+    // The unguarded `atanh` series up to z^15 underestimates ln(1 + 20.303) = 3.059 by ~3.2%.
+    // Case 2: target = 1024 (tile 1 boundary) with prior logits at -100.0 (absorbed on rescaling)
+    // and trailing logits at -6.0 (`other = 7167 * exp(-6.0) ~ 17.765 > 1.0`).
+    let vocab = 8192usize;
+    for target in [0usize, 1024usize] {
+        let mut row = vec![-6.0f32; vocab];
+        for v in &mut row[..target] {
+            *v = -100.0;
+        }
+        row[target] = 0.0;
+        let (want_loss, want_grad, s) = oracle(&row, target, 1.0);
+        assert!(s > 10.0, "target {target}: expected other >> 1.0, got {s}");
+
+        // 1. Fused cross-entropy (`ojas_ce_fused`).
+        let logits = up(&m, &host(&row, &[1, vocab]));
+        let targets = up(&m, &host_u32(&[target as u32], &[1]));
+        let ce_loss = down(&ok(
+            "ce large vocab bf16",
+            m.cross_entropy_mean_forward(&logits, &targets, None),
+        ))[0];
+        let ce_grad = down(&ok(
+            "ce_bwd large vocab bf16",
+            m.cross_entropy_mean_backward(&logits, &targets, None),
+        ));
+        assert!(
+            (f64::from(ce_loss) - want_loss).abs() <= 0.01 * want_loss,
+            "ce large vocab target {target}: loss {ce_loss:e} vs {want_loss:e} (S = {s:e})"
+        );
+        assert_row(
+            &format!("ce bf16 large vocab target {target}"),
+            &ce_grad,
+            &want_grad,
+            16.0,
+        );
+
+        // 2. Multi-tile linear cross-entropy (`ojas_lce_stats` across 8 tiles of 1024).
+        let (lce_loss, lce_grad) = lce(&m, &row, vocab, &[target as u32], None, (1, 1024));
+        assert!(
+            (f64::from(lce_loss) - want_loss).abs() <= 0.01 * want_loss,
+            "lce large vocab target {target}: loss {lce_loss:e} vs {want_loss:e} (S = {s:e})"
+        );
+        assert!(
+            lce_grad[target] < 0.0
+                && (f64::from(lce_grad[target]) - want_grad[target]).abs()
+                    <= 0.01 * want_grad[target].abs(),
+            "lce large vocab target {target}: target grad {:e} vs {:e}",
+            lce_grad[target],
+            want_grad[target]
+        );
+        let row_sum: f64 = lce_grad.iter().map(|&g| f64::from(g)).sum();
+        assert!(
+            row_sum.abs() <= 0.01 * f64::from(lce_grad[target].abs()),
+            "lce large vocab target {target}: row sum {row_sum:e} vs target grad {:e}",
+            lce_grad[target]
+        );
+    }
+}

@@ -37,7 +37,7 @@ use tessl::sq_norm::{decode_sq_norm, SqNormPlan, SqWindow};
 use tessl::tensor::{gpu_copy, GpuBuffer, Tensor as TT};
 use tessl::DType;
 
-use crate::layout::{CONV1D_BWD_ROWS, GATED_RMS_BWD_ROWS};
+use crate::layout::{BF16_GEMM_TILE, CONV1D_BWD_ROWS, GATED_RMS_BWD_ROWS};
 use crate::link::Conv2dTensorOps;
 #[cfg(test)]
 use crate::link::DequantFail;
@@ -318,6 +318,10 @@ const KERNELS: &[&str] = &[
     "ojas_xattn_combine_d16",
     "ojas_xattn_part_d32",
     "ojas_xattn_combine_d32",
+    "ojas_xattn_part_d16_bf16",
+    "ojas_xattn_combine_d16_bf16",
+    "ojas_xattn_part_d32_bf16",
+    "ojas_xattn_combine_d32_bf16",
     "ojas_conv_nchw",
     "ojas_bilinear",
     "ojas_max_pool2d_fwd",
@@ -1583,6 +1587,18 @@ impl Worker {
         let dst = self.fresh(v.n)?;
         self.copy(v, &dst)?;
         self.tt(&dst, &[r, c])
+    }
+
+    /// `v` as a 1D `[len]` vector for tessl's fused-bias GEMMs, copied first
+    /// when its offset is not 16-byte aligned ([`ReadAs::Matrix`]), into
+    /// memory the backend charged as scratch.
+    fn aligned_vec(&self, v: &V, len: usize) -> Res<TT> {
+        if !copied_at(v.off, ReadAs::Matrix) {
+            return self.tt(v, &[len]);
+        }
+        let dst = self.fresh(v.n)?;
+        self.copy(v, &dst)?;
+        self.tt(&dst, &[len])
     }
 
     fn copy(&self, src: &V, dst: &V) -> Res<()> {
@@ -3068,16 +3084,22 @@ impl Worker {
         let (m_u, n_u, k_u) = (u32_of(m)?, u32_of(n)?, u32_of(k)?);
         let mode_flags = mode | if bias.is_some() { 4 } else { 0 };
         let bias_buf = bias.unwrap_or(c);
-        self.k2("ojas_gemm_bf16_accum", n, m, |bd| {
-            bind(bd, a, 0);
-            bind(bd, b, 1);
-            bind(bd, bias_buf, 2);
-            bind(bd, c, 3);
-            set_u32(bd, m_u, 4);
-            set_u32(bd, n_u, 5);
-            set_u32(bd, k_u, 6);
-            set_u32(bd, mode_flags, 7);
-        })
+        self.ktg(
+            "ojas_gemm_bf16_accum",
+            n.div_ceil(BF16_GEMM_TILE),
+            m.div_ceil(BF16_GEMM_TILE),
+            BF16_GEMM_TILE * BF16_GEMM_TILE,
+            |bd| {
+                bind(bd, a, 0);
+                bind(bd, b, 1);
+                bind(bd, bias_buf, 2);
+                bind(bd, c, 3);
+                set_u32(bd, m_u, 4);
+                set_u32(bd, n_u, 5);
+                set_u32(bd, k_u, 6);
+                set_u32(bd, mode_flags, 7);
+            },
+        )
     }
 
     /// `C [m, n] = A [m, k] @ B [n, k]^T`.
@@ -3241,13 +3263,19 @@ impl Worker {
             let a = self.mat(&xv, rows, kin)?;
             let b = self.mat(&wv, nout, kin)?;
             let c = self.tt(&y, &[rows, nout])?;
-            let bias_t = self.tt(&bv, &[nout])?;
+            let bias_t = self.aligned_vec(&bv, nout)?;
             tessl::gemm::gemm_nt_bf16_bias(&a, &b, &c, &bias_t, false).map_err(metal_err)?;
+        } else if lane == Lane::ExactF32 && self.rt.has_tensorops() {
+            let a = self.mat(&xv, rows, kin)?;
+            let b = self.mat(&wv, nout, kin)?;
+            let c = self.tt(&y, &[rows, nout])?;
+            let bias_t = self.aligned_vec(&bv, nout)?;
+            tessl::gemm::gemm_nt_f32_bias(&a, &b, &c, &bias_t).map_err(metal_err)?;
         } else {
-            // f32: the exact-f32 GEMM, then the bias added in place by a pass
-            // that checks each sum (`ojas_bias_rows`), so no output scan and
-            // no second buffer. Bit for bit `linear_forward` followed by
-            // `broadcast_add_forward`.
+            // FixedOrder or non-TensorOps f32: run the GEMM, then add bias in
+            // place (`ojas_bias_rows`), which checks each sum so no output scan
+            // and no second buffer are needed. Bit for bit `linear_forward`
+            // followed by `broadcast_add_forward`.
             self.gemm_nt(lane, &xv, &wv, &y, rows, kin, nout)?;
             let (r, c) = (u32_of(rows)?, u32_of(nout)?);
             self.k2("ojas_bias_rows", nout, rows, |b| {
@@ -3711,19 +3739,20 @@ impl Worker {
             )));
         }
         // The flash kernel runs the same call split-K or scalar would, but only
-        // where the TensorOps body covers it: head dim 32, non-causal, no
-        // window, bias or key lengths, and planes the matrix-unit views address.
+        // where the TensorOps body covers it: a head dim in
+        // `FLASH_CROSS_HEAD_DIMS` (the dispatcher's own list), non-causal, no
+        // window or key lengths, and planes the matrix-unit views address.
         if g.flash {
             if tiled
                 || g.causal
                 || g.window != 0
                 || extra.scalar_only()
-                || !matches!(g.d, 32 | 64 | 128 | 256)
+                || !crate::backend::FLASH_CROSS_HEAD_DIMS.contains(&g.d)
                 || g.has_lens
                 || g.kv_len == 0
             {
                 return Err(metal_err(format!(
-                    "{op}: the flash kernel runs non-causal head dims 32, 64, 128, 256 with no window or key lengths, not causal {} window {} d {} bias {} lens {} splits {}",
+                    "{op}: the flash kernel runs non-causal head dims 16, 32, 64, 128, 256 with no window or key lengths, not causal {} window {} d {} bias {} lens {} splits {}",
                     g.causal,
                     g.window,
                     g.d,
@@ -3788,13 +3817,22 @@ impl Worker {
                 })?;
             }
         } else if let (true, Some(part)) = (qv.n > 0, part.as_ref()) {
-            let flags =
-                (u32::from(g.bias.is_some()) << 1) | (u32::from(g.has_lens) << 2) | bf16_flag;
+            let flags = (u32::from(g.bias.is_some()) << 1) | (u32::from(g.has_lens) << 2);
             let [bias_b, bias_h, bias_q] = g.bias.unwrap_or([1, 1, 1]);
             let (bias_buf, lens_buf) = (bv.as_ref().unwrap_or(&qv), lv.as_ref().unwrap_or(&qv));
             let rows = u32_of(planes * q_len)?;
+            let part_kernel = if self.bf16_accum() {
+                format!("ojas_xattn_part_d{}_bf16", g.d)
+            } else {
+                format!("ojas_xattn_part_d{}", g.d)
+            };
+            let combine_kernel = if self.bf16_accum() {
+                format!("ojas_xattn_combine_d{}_bf16", g.d)
+            } else {
+                format!("ojas_xattn_combine_d{}", g.d)
+            };
             self.ktg(
-                &format!("ojas_xattn_part_d{}", g.d),
+                &part_kernel,
                 q_len.div_ceil(XA_ROWS),
                 planes * g.splits as usize,
                 XA_ROWS,
@@ -3820,18 +3858,13 @@ impl Worker {
                     set_f32(b, scale, 18);
                 },
             )?;
-            let splits_flag = g.splits | if self.bf16_accum() { 0x8000_0000 } else { 0 };
-            self.k1(
-                &format!("ojas_xattn_combine_d{}", g.d),
-                rows as usize,
-                |b| {
-                    bind(b, part, 0);
-                    bind(b, &o, 1);
-                    bind(b, &lse, 2);
-                    set_u32(b, rows, 3);
-                    set_u32(b, splits_flag, 4);
-                },
-            )?;
+            self.k1(&combine_kernel, rows as usize, |b| {
+                bind(b, part, 0);
+                bind(b, &o, 1);
+                bind(b, &lse, 2);
+                set_u32(b, rows, 3);
+                set_u32(b, g.splits, 4);
+            })?;
         } else if qv.n > 0 {
             let flags = u32::from(g.causal)
                 | (u32::from(g.bias.is_some()) << 1)
