@@ -90,6 +90,17 @@ unsafe impl<A: GlobalAlloc> GlobalAlloc for Ceiling<A> {
     }
 }
 
+/// Returns the compiled C-ABI and wire protocol version
+/// ([`ojas_capi::OJAS_ABI_VERSION`]).
+///
+/// Called by Go during package initialization to fail fast when Go and Rust
+/// builds disagree on the `ojas_*` exports, opcode table, or TLV layout.
+/// Does not touch `LAST_ERROR`.
+#[no_mangle]
+pub extern "C" fn ojas_abi_version() -> u32 {
+    ojas_capi::OJAS_ABI_VERSION
+}
+
 /// Sets the Rust heap ceiling and returns the previous one.
 /// [`NO_HEAP_CEILING`] (`u64::MAX`) removes it.
 ///
@@ -150,12 +161,13 @@ pub unsafe extern "C" fn ojas_set_model_root(ptr: *const u8, len: usize) -> i32 
     }
 }
 
-/// Registers opcode handlers on the first successful call.
+/// Registers ojas's opcode handlers on the first successful call.
 ///
-/// A later call is a no-op: it does not clear or reinstall handlers.
-/// The first call runs gusset's `clear_engine_handlers` before installing
-/// ojas opcodes, which removes handlers already registered in the process.
-/// That clear is left as gusset defines it. Later calls do not clear again.
+/// Registers only ojas's opcodes via `gusset::register_engine`, leaving
+/// unrelated handlers already registered in the process intact. If another
+/// component already registered one of ojas's opcodes, initialization fails
+/// and leaves the existing handler in place. A later call after a successful
+/// install is a no-op: it does not clear or reinstall handlers.
 #[no_mangle]
 pub extern "C" fn ojas_engine_init() -> i32 {
     let result =
@@ -385,19 +397,43 @@ mod tests {
         }
     }
 
+    #[test]
+    fn abi_version_matches_capi_and_leaves_last_error_untouched() {
+        let _serial = serial();
+        ojas_capi::set_last_error("keep me");
+        assert_eq!(ojas_abi_version(), ojas_capi::OJAS_ABI_VERSION);
+        assert_eq!(ojas_capi::last_error(), "keep me");
+        ojas_capi::clear_last_error();
+    }
+
     /// `ojas_engine_init` may be called again, and from many threads at once.
-    /// Every call reports success. The first installs the ojas opcodes, and a
-    /// later call neither clears the registry (which would drop a handler
-    /// another component registered after the install) nor registers again.
+    /// Every call reports success. The first installs the ojas opcodes without
+    /// clearing handlers registered before startup, and a later call neither
+    /// clears the registry (which would drop a handler another component
+    /// registered before or after the install) nor registers again.
     #[test]
     fn engine_init_installs_once_and_a_second_call_changes_nothing() {
         let _serial = serial();
+
+        // A handler registered before the first init, on an opcode ojas does
+        // not use, must survive startup.
+        const PRE_EXISTING_COMPONENT: u32 = 9_998;
+        assert!(!OPCODES.contains(&PRE_EXISTING_COMPONENT));
+        assert!(
+            !is_registered(PRE_EXISTING_COMPONENT),
+            "the probe registers it before first init"
+        );
+
         let codes: Vec<i32> = std::thread::scope(|scope| {
             let racers: Vec<_> = (0..8).map(|_| scope.spawn(|| ojas_engine_init())).collect();
             racers.into_iter().map(|r| r.join().unwrap()).collect()
         });
         assert_eq!(codes, [0; 8], "racing first calls");
         assert_eq!(ojas_capi::last_error(), "");
+        assert!(
+            is_registered(PRE_EXISTING_COMPONENT),
+            "first init cleared a handler registered before startup"
+        );
         for op in OPCODES {
             assert!(is_registered(op), "opcode {op} is not installed");
         }
@@ -410,6 +446,10 @@ mod tests {
         ojas_capi::set_last_error("stale");
         assert_eq!(ojas_engine_init(), 0, "a second call");
         assert_eq!(ojas_capi::last_error(), "", "success clears the error");
+        assert!(
+            is_registered(PRE_EXISTING_COMPONENT),
+            "a second init cleared a pre-existing component's handler"
+        );
         assert!(
             is_registered(OTHER_COMPONENT),
             "a second init cleared another component's handler"
