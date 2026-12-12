@@ -17,10 +17,10 @@ use ojas_core::{
     causal_conv1d_silu_backward_dims, causal_conv1d_silu_forward_dims, clip_scale,
     gated_rms_norm_backward_dims, gated_rms_norm_forward_dims, gdn_log_decay_backward_dims,
     gdn_log_decay_forward_dims, rope_partial_backward_dims, rope_partial_forward_dims,
-    sigmoid_backward_dims, sigmoid_forward_dims, AdamWConfig, BackendCore, BackendFloat, BackendId,
-    BackendInt, BackendModule, Budget, DType, GatedRmsGrad, GdnDecayGrad, GdnForward, GdnGrad,
-    GdnInputs, MuonNs5Config, Numerics, OjasError, OptimizerKind, PerHeadGateGrad, Tensor,
-    ValueResidualGrad,
+    sigmoid_backward_dims, sigmoid_forward_dims, AdamWConfig, BackendCapabilities, BackendCore,
+    BackendFloat, BackendId, BackendInt, BackendModule, Budget, DType, GatedRmsGrad, GdnDecayGrad,
+    GdnForward, GdnGrad, GdnInputs, MuonNs5Config, Numerics, OjasError, OptimizerKind,
+    PerHeadGateGrad, Tensor, ValueResidualGrad, BACKEND_OP_METHODS,
 };
 // Every op below runs its `ojas_core::shapes` validator before it checks
 // values, copies an input or charges the budget (docs/shape-contract.md).
@@ -123,6 +123,20 @@ pub struct CpuBackend {
 }
 
 impl CpuBackend {
+    /// Capability descriptor for a `CpuBackend` configured with `numerics`.
+    ///
+    /// All [`BACKEND_OP_METHODS`] are supported. Under [`Numerics::Exact`],
+    /// every op honors `Exact`; under [`Numerics::Fast`], `exact_ops` is empty.
+    pub const fn capabilities_for(numerics: Numerics) -> BackendCapabilities {
+        BackendCapabilities {
+            supported_ops: BACKEND_OP_METHODS,
+            exact_ops: match numerics {
+                Numerics::Exact => BACKEND_OP_METHODS,
+                Numerics::Fast => &[],
+            },
+        }
+    }
+
     pub fn new(budget: Budget) -> Self {
         Self {
             budget,
@@ -535,6 +549,10 @@ impl BackendCore for CpuBackend {
 
     fn numerics(&self) -> Numerics {
         self.numerics
+    }
+
+    fn capabilities(&self) -> BackendCapabilities {
+        Self::capabilities_for(self.numerics)
     }
 
     /// A `Bf16` operand is widened into charged `f32` scratch for the

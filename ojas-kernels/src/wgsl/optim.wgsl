@@ -45,7 +45,7 @@ fn adam_elem(i: u32) -> AdamOut {
     v = pf(6u) * v + pf(7u) * g * g;
     let denom = sqrt(v) / pf(2u) + pf(3u);
     let delta = (-pf(1u)) * m / denom;
-    var bad = nonfinite(g) || nonfinite(m) || nonfinite(v) || nonfinite(denom) || nonfinite(delta);
+    var bad = nonfinite(p0) || nonfinite(g) || nonfinite(m) || nonfinite(v) || nonfinite(denom) || nonfinite(delta);
     if (!decays && delta == 0.0) {
         p = p0;
     } else {

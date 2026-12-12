@@ -638,6 +638,10 @@ impl<B: Backend> BackendCore for Autocast<B> {
         self.inner.numerics()
     }
 
+    fn capabilities(&self) -> crate::backend::BackendCapabilities {
+        self.inner.capabilities()
+    }
+
     fn cast_bf16(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
         self.pass()?;
         if tensor.dtype() == DType::F32 && tensor.compute_tag() == COMPUTE_BF16 {

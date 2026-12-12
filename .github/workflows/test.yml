@@ -129,6 +129,19 @@ jobs:
           set -o pipefail
           cargo test --workspace --release --no-fail-fast -- --test-threads=1 2>&1 | tee "$RUNNER_TEMP/test.log"
           ./scripts/check_skips.sh count linux "$RUNNER_TEMP/test.log"
+      - name: Operator coverage and numerics matrix
+        working-directory: ${{ env.OJAS }}
+        shell: bash
+        env:
+          OJAS_WGPU_ALLOW_CPU_ADAPTER: "1"
+        run: |
+          set -o pipefail
+          {
+            echo "## Backend Operator Coverage & Numerics Matrix"
+            echo ""
+            cargo test -p ojas-test-support --test backend_capabilities --release coverage_summary_matrix -- --nocapture --exact \
+              | grep '^|'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
 
   macos:
     name: macos (workspace incl. wgpu; ojas-metal tests build only)

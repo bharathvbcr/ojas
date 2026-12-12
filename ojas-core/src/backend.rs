@@ -26,22 +26,110 @@ pub enum BackendId {
 
 /// Arithmetic contract a backend promises.
 ///
-/// `Exact` is the reference: reductions run in ascending index order in
-/// `f32`, there is no fused multiply-add, and the bits do not depend on the
-/// thread count. On the CPU its `exp` is correctly rounded and the same on
-/// every platform, but `ln` (cross-entropy's loss) still comes from the
-/// platform libm, which does not round alike everywhere (glibc and Apple
-/// differ), so a loss's bits match across thread counts, not across
-/// platforms. `Fast` may
-/// fuse multiply-adds, use SIMD intrinsics or a
-/// vendor BLAS, and reorder within a reduction; the bits still must not
-/// depend on the thread count, and results are compared to `Exact` at a
-/// stated tolerance rather than bitwise.
+/// `Exact` is the reference: reductions run in ascending index order without
+/// fused multiply-add, and the bits do not depend on the thread count.
+///
+/// **Precision (`f32` vs `f64` accumulation) on `ojas-cpu`**: GEMM,
+/// attention, softmax, RMSNorm, and pointwise ops accumulate in `f32`, while
+/// the following `ojas-cpu` reference ops accumulate in `f64` (still in fixed
+/// ascending order, rounded once to `f32` at the store) to preserve accuracy
+/// and avoid intermediate overflow:
+/// - Optimizers (`ojas-cpu/src/optim.rs`): `adamw_step` (under `Exact`, every
+///   element op is `f64` rounded once to `f32`; step scalars are always
+///   `f64`), `clip_grad_norm` (`f64` sum of squares), `muon_ns5_step` (`f64`
+///   Frobenius norm and step scalars).
+/// - Encoder norms & broadcast reductions (`ojas-cpu/src/encoder_ops.rs`):
+///   `layer_norm_forward`, `layer_norm_backward`,
+///   `channel_layer_norm_forward`, `channel_layer_norm_backward`,
+///   `group_norm_forward`, `group_norm_backward`, `linear_bias_backward`
+///   (bias sum), `broadcast_add_backward`, `broadcast_mul_backward`.
+/// - CNN ops (`ojas-cpu/src/cnn_ops.rs`): `avg_pool2d_forward`,
+///   `avg_pool2d_backward`, `batch_norm_forward`, `batch_norm_backward`.
+/// - GDN (`ojas-cpu/src/gdn.rs`): `chunked_gdn_forward`,
+///   `chunked_gdn_backward` (`l2norm` sum of squares and scale in `f64`).
+/// - Gemma / vision / spatial / pointwise (`ojas-cpu/src/gemma_ops.rs`,
+///   `vision_ops.rs`, `spatial.rs`, `pointwise.rs`): `seq_mean_forward`,
+///   `seq_mean_backward`, `l2_normalize_forward`, `l2_normalize_backward`,
+///   `reduce_sum`, `reduce_mean`, `tanh_forward`, `tanh_backward`,
+///   `interpolate_bilinear_forward`, `interpolate_bilinear_backward`,
+///   `value_residual_blend_backward`, and `gelu_erf_forward` /
+///   `gelu_erf_backward` (`f64` erf series).
+///
+/// On the CPU `exp` is correctly rounded (`exp_exact`, `f64` polynomial) and
+/// the same on every platform, but `ln` (cross-entropy's loss) still comes
+/// from the platform libm, which does not round alike everywhere (glibc and
+/// Apple differ), so a loss's bits match across thread counts, not across
+/// platforms.
+///
+/// `Fast` may fuse multiply-adds, use SIMD intrinsics or a vendor BLAS, and
+/// reorder within a reduction; the bits still must not depend on the thread
+/// count, and results are compared to `Exact` at a stated tolerance rather
+/// than bitwise.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Numerics {
     #[default]
     Exact,
     Fast,
+}
+
+/// Machine-readable per-op support and [`Numerics::Exact`] coverage for a
+/// backend.
+///
+/// Returned by [`BackendCore::capabilities`]. Every op name is an `op` method
+/// name from [`BACKEND_OP_METHODS`].
+///
+/// Defaults fail-closed to empty slices (no ops supported, no ops exact), so a
+/// backend that omits [`BackendCore::capabilities`] cannot falsely advertise
+/// op support or [`Numerics::Exact`] semantics.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct BackendCapabilities {
+    /// Trait `op` methods supported by this backend (excluding ops that
+    /// unconditionally return [`OjasError::Unsupported`]).
+    pub supported_ops: &'static [&'static str],
+    /// Subset of `supported_ops` that honor [`Numerics::Exact`] under this
+    /// backend handle's active configuration. Always empty when
+    /// [`BackendCore::numerics`] returns [`Numerics::Fast`].
+    pub exact_ops: &'static [&'static str],
+}
+
+impl BackendCapabilities {
+    /// An empty, fail-closed capability descriptor (no supported or exact ops).
+    pub const fn empty() -> Self {
+        Self {
+            supported_ops: &[],
+            exact_ops: &[],
+        }
+    }
+
+    /// `true` if `op` is listed in [`Self::supported_ops`].
+    pub fn supports(&self, op: &str) -> bool {
+        self.supported_ops.contains(&op)
+    }
+
+    /// `true` if `op` is listed in [`Self::exact_ops`].
+    pub fn supports_exact(&self, op: &str) -> bool {
+        self.exact_ops.contains(&op)
+    }
+
+    /// Return the subset of `required` ops that are not in
+    /// [`Self::supported_ops`], preserving input order.
+    pub fn unsupported_ops<'a>(&self, required: &[&'a str]) -> Vec<&'a str> {
+        required
+            .iter()
+            .copied()
+            .filter(|op| !self.supports(op))
+            .collect()
+    }
+
+    /// Return the subset of `required` ops that are not in
+    /// [`Self::exact_ops`], preserving input order.
+    pub fn non_exact_ops<'a>(&self, required: &[&'a str]) -> Vec<&'a str> {
+        required
+            .iter()
+            .copied()
+            .filter(|op| !self.supports_exact(op))
+            .collect()
+    }
 }
 
 /// Which GEMM implementation a backend may run.
@@ -947,15 +1035,25 @@ pub trait BackendCore {
 
     /// Arithmetic contract this backend reports.
     ///
-    /// The default is [`Numerics::Exact`]. A GPU backend whose reductions
-    /// are not ascending-index `f32` without fused multiply-add must
-    /// override this to return [`Numerics::Fast`]. A backend may report
-    /// `Exact` for fewer ops than the whole trait: the Metal backend's
-    /// `Exact` covers its linear products and `conv2d_forward` GEMMs only
-    /// (see `MetalBackend::with_numerics`), and every other op still runs
-    /// its fast kernel. Read the backend's own documentation for the set.
+    /// Defaults fail-closed to [`Numerics::Fast`] so a backend cannot falsely
+    /// advertise [`Numerics::Exact`] by omitting this override. A backend that
+    /// implements [`Numerics::Exact`] must override this explicitly. A backend
+    /// may honor `Exact` for a subset of ops (for example, `MetalBackend`'s
+    /// `Exact` covers its `linear_*` GEMMs and non-TensorOps `conv2d_forward`
+    /// only); inspect [`BackendCore::capabilities`] for per-op `Exact`
+    /// coverage.
     fn numerics(&self) -> Numerics {
-        Numerics::Exact
+        Numerics::Fast
+    }
+
+    /// Machine-readable op support and per-op [`Numerics::Exact`] coverage.
+    ///
+    /// Defaults fail-closed to [`BackendCapabilities::empty`] (no ops
+    /// supported, no ops exact). Backends override this to publish their
+    /// verified supported and exact-mode op sets for preflight validation and
+    /// CI conformance checks.
+    fn capabilities(&self) -> BackendCapabilities {
+        BackendCapabilities::empty()
     }
 
     /// Make `tensor` resident where this backend computes.
@@ -3040,6 +3138,7 @@ macro_rules! with_backend_methods {
             pure fn id(&self) -> $crate::BackendId;
             pure fn budget(&self) -> &$crate::Budget;
             pure fn numerics(&self) -> $crate::Numerics;
+            pure fn capabilities(&self) -> $crate::BackendCapabilities;
             op fn upload(&self, tensor: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn download(&self, tensor: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn lend_host(&self, tensors: &[&$crate::Tensor], fold: Box<dyn $crate::HostFold>) -> Result<$crate::Lent, $crate::OjasError>;
@@ -3168,6 +3267,10 @@ macro_rules! with_backend_methods {
 #[doc(hidden)]
 pub use backend_method_names::BACKEND_METHODS;
 
+/// Every `op` method name in [`with_backend_methods!`], in trait order
+/// (excluding `pure` metadata accessors).
+pub use backend_method_names::BACKEND_OP_METHODS;
+
 mod backend_method_names {
     macro_rules! names {
         ({} $($kind:ident fn $name:ident(&self $(, $arg:ident : $ty:ty)*) -> $ret:ty;)*) => {
@@ -3175,6 +3278,43 @@ mod backend_method_names {
         };
     }
     with_backend_methods!(names, {});
+
+    // Filter out the `pure` sentinels at compile time into a compact const slice.
+    const RAW_OP_NAMES: &[&str] = {
+        macro_rules! collect_ops {
+            ({} $($kind:ident fn $name:ident(&self $(, $arg:ident : $ty:ty)*) -> $ret:ty;)*) => {
+                &[$(collect_ops!(@one $kind, $name)),*]
+            };
+            (@one op, $name:ident) => { stringify!($name) };
+            (@one pure, $name:ident) => { "" };
+        }
+        with_backend_methods!(collect_ops, {})
+    };
+    const OP_COUNT: usize = {
+        let mut n = 0;
+        let mut i = 0;
+        while i < RAW_OP_NAMES.len() {
+            if !RAW_OP_NAMES[i].is_empty() {
+                n += 1;
+            }
+            i += 1;
+        }
+        n
+    };
+    const OP_ARRAY: [&str; OP_COUNT] = {
+        let mut out = [""; OP_COUNT];
+        let mut i = 0;
+        let mut j = 0;
+        while i < RAW_OP_NAMES.len() {
+            if !RAW_OP_NAMES[i].is_empty() {
+                out[j] = RAW_OP_NAMES[i];
+                j += 1;
+            }
+            i += 1;
+        }
+        out
+    };
+    pub const BACKEND_OP_METHODS: &[&str] = &OP_ARRAY;
 }
 
 /// Emit `$then` when `$name` belongs to the capability `$group`
@@ -3206,6 +3346,7 @@ macro_rules! emit_in_group {
     (core, id, $($then:tt)*) => { $($then)* };
     (core, budget, $($then:tt)*) => { $($then)* };
     (core, numerics, $($then:tt)*) => { $($then)* };
+    (core, capabilities, $($then:tt)*) => { $($then)* };
     (core, upload, $($then:tt)*) => { $($then)* };
     (core, download, $($then:tt)*) => { $($then)* };
     (core, lend_host, $($then:tt)*) => { $($then)* };
@@ -3929,7 +4070,8 @@ pub(crate) mod tests {
         assert_eq!(same.device(), None);
         assert_eq!(budget.live_bytes().unwrap(), live, "host on Cpu is a clone");
         assert_eq!(same.to_f32_vec().unwrap(), [1.0, 2.0]);
-        assert_eq!(cpu.numerics(), Numerics::Exact);
+        assert_eq!(cpu.numerics(), Numerics::Fast);
+        assert_eq!(cpu.capabilities(), BackendCapabilities::empty());
     }
 
     #[test]
@@ -4173,6 +4315,12 @@ pub(crate) mod tests {
         }
         fn numerics(&self) -> Numerics {
             Numerics::Fast
+        }
+        fn capabilities(&self) -> BackendCapabilities {
+            BackendCapabilities {
+                supported_ops: &["linear_forward"],
+                exact_ops: &[],
+            }
         }
         fn bf16_operands(&self) -> bool {
             true
@@ -4505,7 +4653,7 @@ pub(crate) mod tests {
         ];
         // The harness calls every method in the generated list: a method
         // added to the trait and the list but not called here fails.
-        let accessors = ["id", "budget", "numerics", "bf16_operands"];
+        let accessors = ["id", "budget", "numerics", "capabilities", "bf16_operands"];
         let mut called: Vec<&str> = expected.iter().chain(&accessors).copied().collect();
         let mut listed: Vec<&str> = crate::BACKEND_METHODS.to_vec();
         called.sort_unstable();
@@ -4527,6 +4675,13 @@ pub(crate) mod tests {
         assert_eq!(reached.len(), expected.len());
         assert_eq!(backend.id(), BackendId::Wgpu);
         assert_eq!(backend.numerics(), Numerics::Fast);
+        assert_eq!(
+            backend.capabilities(),
+            BackendCapabilities {
+                supported_ops: &["linear_forward"],
+                exact_ops: &[],
+            }
+        );
         assert!(backend.bf16_operands(), "bf16_operands did not reach inner");
         assert!(std::ptr::eq(backend.budget(), budget));
         // The four accessors plus every op above.
@@ -4547,6 +4702,7 @@ pub(crate) mod tests {
                     "id",
                     "budget",
                     "numerics",
+                    "capabilities",
                     "upload",
                     "download",
                     "lend_host",

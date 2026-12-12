@@ -7,7 +7,9 @@
 mod common;
 
 use common::*;
-use ojas_core::{AdamWConfig, BackendCore, BackendFloat, BackendModule, DType, OjasError, Tensor};
+use ojas_core::{
+    AdamWConfig, BackendCore, BackendFloat, BackendModule, DType, MuonNs5Config, OjasError, Tensor,
+};
 use ojas_wgpu::WgpuBackend;
 
 fn nonfinite_op(r: Result<impl std::fmt::Debug, OjasError>) -> &'static str {
@@ -176,5 +178,80 @@ fn value_residual_infinite_lambda_faults_in_forward_and_backward() {
         let _ = g.value_residual_blend_backward(&v, &v0, &lam, &gy).unwrap();
         assert_eq!(nonfinite_op(g.sync()), "value_residual_blend_backward");
     }
+    g.sync().unwrap();
+}
+
+#[test]
+fn adamw_zero_step_without_decay_flags_nonfinite_param() {
+    let g = &fresh();
+    let cfg = AdamWConfig::nanolab(1e-3, 0.0);
+    let zeros = g
+        .upload(&Tensor::zeros(&[8], DType::F32, host_budget()).unwrap())
+        .unwrap();
+    for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let mut p_data = vec![1.0f32; 8];
+        p_data[3] = bad;
+        let mut p = g
+            .upload(&Tensor::from_f32(&p_data, &[8], host_budget()).unwrap())
+            .unwrap();
+        let mut m = g
+            .upload(&Tensor::zeros(&[8], DType::F32, host_budget()).unwrap())
+            .unwrap();
+        let mut v = g
+            .upload(&Tensor::zeros(&[8], DType::F32, host_budget()).unwrap())
+            .unwrap();
+        g.adamw_step(&mut p, &zeros, &mut m, &mut v, 1, cfg)
+            .expect("deferred: the step itself returns Ok");
+        assert_eq!(
+            nonfinite_op(g.sync()),
+            "adamw_step",
+            "zero-delta step without decay must flag non-finite param {bad:?}"
+        );
+        g.sync().expect("fault reported once");
+    }
+}
+
+#[test]
+fn muon_ns5_step_refuses_when_fault_is_pending() {
+    let g = &fresh();
+    g.sync().unwrap();
+    let bad = with_nan(g, 4200, &[4, 8]);
+    let clean = g.upload(&host(4201, &[4, 8])).unwrap();
+    // Queue a deferred fault, then hit a boundary (`to_host`) so the device
+    // fault is deferred into the context's pending fault pair.
+    let _ = g.mul_forward(&bad, &clean).unwrap();
+    let _ = clean.to_host(host_budget()).unwrap();
+
+    let p0 = host(4202, &[8, 8]);
+    let m0 = host(4203, &[8, 8]);
+    let grad = g.upload(&host(4204, &[8, 8])).unwrap();
+    let mut p = g.upload(&p0).unwrap();
+    let mut m = g.upload(&m0).unwrap();
+    let cfg = MuonNs5Config::nanolab_default();
+
+    assert_eq!(
+        nonfinite_op(g.muon_ns5_step(&mut p, &grad, &mut m, cfg)),
+        "mul_forward",
+        "muon_ns5_step must refuse immediately when a fault is pending"
+    );
+    // Neither param nor momentum was modified.
+    let p_now = g.download(&p).unwrap().to_f32_vec().unwrap();
+    let m_now = g.download(&m).unwrap().to_f32_vec().unwrap();
+    assert_eq!(
+        p_now.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+        p0.to_f32_vec()
+            .unwrap()
+            .iter()
+            .map(|x| x.to_bits())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        m_now.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+        m0.to_f32_vec()
+            .unwrap()
+            .iter()
+            .map(|x| x.to_bits())
+            .collect::<Vec<_>>()
+    );
     g.sync().unwrap();
 }

@@ -120,13 +120,14 @@ use ojas_core::{
     scale_forward_dims, sigmoid_backward_dims, sigmoid_forward_dims, silu_backward_dims,
     silu_forward_dims, slice_dims, softmax_forward_dims, topk_rows_dims,
     value_residual_blend_backward_dims, value_residual_blend_forward_dims, AdamWConfig,
-    AdamWScalars, AttentionDims, AttentionOpts, BackendCore, BackendFloat, BackendId, BackendInt,
-    BackendModule, BroadcastDims, Budget, BudgetTrimHandler, CeChunk, CeGrads, Conv1dDims,
-    Conv2dDims, Conv2dParams, ConvGrad, ConvTranspose2dDims, ConvTranspose2dParams, DType,
-    DeviceBuffer, GateDims, GatedRmsGrad, GdnDecayGrad, GdnDims, GdnForward, GdnGrad, GdnInputs,
-    InterleavedRopeDims, LinearCe, MuonNs5Config, Ns5Precision, Numerics, OjasError, OptimizerKind,
-    PartialRopeDims, PerHeadGateGrad, Reservation, RmsDims, RopeDims, RopeLayout, SdpaDims, Tensor,
-    ValueResidualGrad, MAX_PERMUTE_RANK, METAL_MAX_GENERAL_HEAD_DIM,
+    AdamWScalars, AttentionDims, AttentionOpts, BackendCapabilities, BackendCore, BackendFloat,
+    BackendId, BackendInt, BackendModule, BroadcastDims, Budget, BudgetTrimHandler, CeChunk,
+    CeGrads, Conv1dDims, Conv2dDims, Conv2dParams, ConvGrad, ConvTranspose2dDims,
+    ConvTranspose2dParams, DType, DeviceBuffer, GateDims, GatedRmsGrad, GdnDecayGrad, GdnDims,
+    GdnForward, GdnGrad, GdnInputs, InterleavedRopeDims, LinearCe, MuonNs5Config, Ns5Precision,
+    Numerics, OjasError, OptimizerKind, PartialRopeDims, PerHeadGateGrad, Reservation, RmsDims,
+    RopeDims, RopeLayout, SdpaDims, Tensor, ValueResidualGrad, MAX_PERMUTE_RANK,
+    METAL_MAX_GENERAL_HEAD_DIM,
 };
 
 use crate::layout::{CONV1D_BWD_ROWS, CONV1D_WIDTHS, GATED_RMS_BWD_MAX_DIM, GATED_RMS_BWD_ROWS};
@@ -278,7 +279,173 @@ impl BudgetTrimHandler for MetalTrimHandler {
     }
 }
 
+/// Every trait `op` method supported by [`MetalBackend`] (all ops except
+/// `group_norm_backward`, which uses the refusing trait default).
+pub const METAL_SUPPORTED_OPS: &[&str] = &[
+    "upload",
+    "download",
+    "lend_host",
+    "scan_f32_grads",
+    "upload_from",
+    "permute",
+    "embedding_forward",
+    "embedding_backward",
+    "linear_forward",
+    "linear_backward",
+    "linear_backward_input",
+    "linear_backward_weight",
+    "rms_norm_forward",
+    "rms_norm_backward",
+    "rope_half_split_forward",
+    "rope_half_split_backward",
+    "rms_qk_norm_forward",
+    "rms_qk_norm_backward",
+    "rms_qkv_norm_forward",
+    "causal_sdpa_forward",
+    "causal_sdpa_backward",
+    "causal_sdpa_backward_recompute",
+    "attention_forward",
+    "attention_forward_saving",
+    "attention_backward",
+    "per_head_sigmoid_gate_forward",
+    "per_head_sigmoid_gate_backward",
+    "per_head_sigmoid_gate_forward_saving",
+    "per_head_sigmoid_gate_backward_saved",
+    "value_residual_blend_forward",
+    "value_residual_blend_backward",
+    "chunked_gdn_forward",
+    "chunked_gdn_backward",
+    "causal_conv1d_silu_forward",
+    "causal_conv1d_silu_backward",
+    "gated_rms_norm_forward",
+    "gated_rms_norm_backward",
+    "rope_partial_forward",
+    "rope_partial_backward",
+    "sigmoid_forward",
+    "sigmoid_backward",
+    "gdn_log_decay_forward",
+    "gdn_log_decay_backward",
+    "conv2d_forward",
+    "conv_transpose2d_forward",
+    "max_pool2d_forward",
+    "conv2d_backward",
+    "conv_transpose2d_backward",
+    "max_pool2d_backward",
+    "avg_pool2d_forward",
+    "avg_pool2d_backward",
+    "batch_norm_forward",
+    "batch_norm_backward",
+    "interpolate_bilinear_forward",
+    "interpolate_bilinear_backward",
+    "rope_interleaved_forward",
+    "rope_interleaved_backward",
+    "silu_forward",
+    "silu_backward",
+    "mul_forward",
+    "mul_backward",
+    "residual_add_forward",
+    "residual_add_backward",
+    "layer_norm_forward",
+    "layer_norm_backward",
+    "channel_layer_norm_forward",
+    "channel_layer_norm_backward",
+    "group_norm_forward",
+    "gelu_erf_forward",
+    "gelu_erf_backward",
+    "gelu_tanh_forward",
+    "gelu_tanh_backward",
+    "relu_forward",
+    "relu_backward",
+    "tanh_forward",
+    "tanh_backward",
+    "reduce_sum",
+    "reduce_sum_backward",
+    "reduce_mean",
+    "reduce_mean_backward",
+    "concat",
+    "slice",
+    "slice_backward",
+    "fill",
+    "linear_bias_forward",
+    "linear_bias_backward",
+    "broadcast_add_forward",
+    "broadcast_add_backward",
+    "broadcast_mul_forward",
+    "broadcast_mul_backward",
+    "scale_forward",
+    "softmax_forward",
+    "softmax_backward",
+    "seq_mean_forward",
+    "seq_mean_backward",
+    "l2_normalize_forward",
+    "l2_normalize_backward",
+    "cross_entropy_mean_forward",
+    "cross_entropy_mean_backward",
+    "clip_grad_norm",
+    "adamw_step",
+    "muon_ns5_step",
+    "sync",
+    "accumulate_grad",
+    "linear_accumulate",
+    "scale_grad",
+    "adamw_step_scaled",
+    "linear_cross_entropy_mean",
+    "cached_attention_forward",
+    "kv_cache_write",
+    "dequant_affine_bf16",
+    "argmax_rows",
+    "topk_rows",
+    "cast_bf16",
+    "to_bf16",
+    "to_f32",
+    "autocast_region",
+];
+
+/// Ops on [`MetalBackend`] that dispatch fixed-order GEMMs under
+/// [`Numerics::Exact`] when [`Conv2dTensorOps::Off`] is active.
+pub const METAL_EXACT_OPS: &[&str] = &[
+    "linear_forward",
+    "linear_backward",
+    "linear_backward_input",
+    "linear_backward_weight",
+    "linear_bias_forward",
+    "conv2d_forward",
+];
+
+/// Ops on [`MetalBackend`] that dispatch fixed-order GEMMs under
+/// [`Numerics::Exact`] when `conv2d_forward` TensorOps routing is enabled.
+const METAL_EXACT_OPS_TENSOROPS_CONV: &[&str] = &[
+    "linear_forward",
+    "linear_backward",
+    "linear_backward_input",
+    "linear_backward_weight",
+    "linear_bias_forward",
+];
+
 impl MetalBackend {
+    /// Capability descriptor for a [`MetalBackend`] configured with `numerics`
+    /// and `conv2d_tensorops`.
+    ///
+    /// Under [`Numerics::Exact`], only `linear_*` and non-TensorOps
+    /// `conv2d_forward` run fixed-order kernels; every other op runs its fast
+    /// kernel. Under [`Numerics::Fast`], `exact_ops` is empty.
+    pub const fn capabilities_for(
+        numerics: Numerics,
+        conv2d_tensorops: Conv2dTensorOps,
+    ) -> BackendCapabilities {
+        let exact_ops = match (numerics, conv2d_tensorops) {
+            (Numerics::Exact, Conv2dTensorOps::Off) => METAL_EXACT_OPS,
+            (Numerics::Exact, Conv2dTensorOps::F32 | Conv2dTensorOps::F16) => {
+                METAL_EXACT_OPS_TENSOROPS_CONV
+            }
+            (Numerics::Fast, _) => &[],
+        };
+        BackendCapabilities {
+            supported_ops: METAL_SUPPORTED_OPS,
+            exact_ops,
+        }
+    }
+
     /// Open the default Metal device on its own thread. Off macOS, or without
     /// the `metal` feature, this is [`OjasError::Unsupported`].
     pub fn new(budget: Budget) -> Result<Self, OjasError> {
@@ -2662,6 +2829,10 @@ impl BackendCore for MetalBackend {
 
     fn numerics(&self) -> Numerics {
         self.numerics
+    }
+
+    fn capabilities(&self) -> BackendCapabilities {
+        Self::capabilities_for(self.numerics, self.conv2d_tensorops())
     }
 
     /// Wait for every op recorded on this backend (by any clone, on any
