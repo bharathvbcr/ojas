@@ -442,7 +442,7 @@ fn operands_at_nonzero_byte_offsets_give_the_same_bits() {
 fn spare_workgroups_stay_inert_under_a_capped_grid() {
     // 64-token WY chunks pad T to 64, so [1, 1, 3, 2, 150] needs up to 111
     // workgroups, which folds into (12, 10) with 9 spare workgroups under cap 12.
-    let g = capped(12);
+    let g = capped(15);
     let c = cpu();
     for (i, &(b, t, h, dk, dv)) in [
         (1, 1, 2, 2, 129),

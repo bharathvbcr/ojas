@@ -8,6 +8,8 @@
 
 ```mermaid
 flowchart TD
+    accTitle: Hardware device kinds and strict DeviceError taxonomy
+    accDescr: Lists the five device kinds—CPU, Metal, Vulkan, CUDA, and HIP—alongside explicit DeviceError variants that refuse unavailable or mismatched hardware without falling back to CPU.
     subgraph Enumeration["Hardware Device Kinds"]
         CPU["Device::Cpu"]
         Metal["Device::Metal"]
@@ -50,6 +52,8 @@ Copy bandwidth is **not** measured at startup. `measure_bandwidth(&BandwidthConf
 
 ```mermaid
 flowchart LR
+    accTitle: System probing and ResourcePlan derivation flow
+    accDescr: Feeds probe_system host memory, CPU topology, and memory pressure metrics together with optional bandwidth measurement and GPU memory probes into ResourcePlan derive to compute budgets, thread ceilings, device room, and GEMM cache blocks.
     subgraph Probe["probe_system()"]
         Mem["HostMemory\n(RAM, cgroup limit and room)"]
         Cpu["CpuTopology\n(clusters, caches, quota)"]

@@ -36,11 +36,13 @@ fn run_case(c: &Case, base: &Base<'_>, act: ActivationCheckpoint) -> Step {
 
 /// Loss bits and an FNV-1a hash of every gradient's bits of `forward_loss` on
 /// the `qwen35_tiny` batch, recorded by `qwen35_loss_bench` (its `PIN cpu`
-/// line) on the tree before `forward_loss` was split onto `forward_hidden`,
-/// with `PIN_GRADS` re-pinned after `chunked_gdn_backward` moved to the shared
-/// 64-token WY decomposition (`PIN_LOSS` stayed bit-identical).
+/// line) on the tree before `forward_loss` was split onto `forward_hidden`.
+///
+/// `PIN_GRADS` was re-recorded after `causal_sdpa_backward` gained fixed
+/// query-row chunking and `chunked_gdn_backward` moved to the shared 64-token
+/// WY decomposition (`PIN_LOSS` stayed bit-identical).
 const PIN_LOSS: u32 = 0x412d_d22b;
-const PIN_GRADS: u64 = 0xb6bb_5172_3c6b_4bc5;
+const PIN_GRADS: u64 = 0xaa17_1a24_3230_6002;
 
 fn fnv(grads: &Qwen35Params<Tensor>) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325u64;

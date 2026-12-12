@@ -8,14 +8,14 @@
 use std::path::PathBuf;
 
 use ojas_autograd::Tape;
-use ojas_core::{AdamWConfig, Backend, BackendModule, Tensor};
+use ojas_core::{AdamWConfig, Backend, Tensor};
 use ojas_data::CounterRng;
 use ojas_io::SafeTensors;
 use ojas_model::lora::{LoraConfig, LoraSite};
 use ojas_model::qwen35::{
-    bind, bind_frozen, bind_frozen_base, forward_loss, forward_loss_lora, forward_loss_lora_base,
-    load_hf, lora_targets, FrozenWeight, LoraForward, LoraTarget, MixerLora, Qwen35Lora,
-    Qwen35Params, Qwen35Spec, Qwen35Tables, LORA_KINDS,
+    bind, bind_frozen_base, forward_loss, forward_loss_lora_base, load_hf, lora_targets,
+    FrozenWeight, LoraForward, LoraTarget, MixerLora, Qwen35Lora, Qwen35Params, Qwen35Spec,
+    Qwen35Tables, LORA_KINDS,
 };
 use ojas_model::{ActivationCheckpoint, DEFAULT_CE_CHUNK};
 
@@ -66,6 +66,16 @@ pub const FQ8: Fixture = Fixture {
     dir: "qwen35_tiny_lora_fq8",
     alpha: ALPHA,
     base: "qwen35_tiny_fq8",
+};
+
+/// [`FQ8`] over the fake-quant q4 base (`qwen35_tiny_fq4`, mlx q4 g64): the same clauses and
+/// bounds, except that the (b') final-adapter clause is not met and not asserted (see
+/// `qwen35_lora_fq8.rs`). Its torch references were written by torch 2.14 (`FQ8`'s by 2.13; the file's
+/// metadata records the version).
+pub const FQ4: Fixture = Fixture {
+    dir: "qwen35_tiny_lora_fq4",
+    alpha: ALPHA,
+    base: "qwen35_tiny_fq4",
 };
 
 impl Fixture {
@@ -279,7 +289,10 @@ pub fn lora_step_base<B: Backend>(
     params
         .try_map_base(
             &mut |v| {
-                assert!(tape.grad(*v).is_none(), "a frozen leaf has a gradient");
+                assert!(
+                    matches!(tape.grad(*v).unwrap(), ojas_autograd::Grad::Frozen),
+                    "a frozen leaf has a gradient"
+                );
                 Ok::<_, ()>(())
             },
             &mut |q| Ok(q.clone()),
@@ -290,11 +303,16 @@ pub fn lora_step_base<B: Backend>(
         .iter()
         .zip(fwd.sites().sites())
         .map(|(t, site)| {
-            let a = to_vec(tape.grad(site.a).expect("A has a gradient"));
+            let a = to_vec(
+                tape.grad(site.a)
+                    .unwrap()
+                    .present()
+                    .expect("A has a gradient"),
+            );
             let parts: Vec<Vec<f32>> = site
                 .b
                 .iter()
-                .map(|v| to_vec(tape.grad(*v).expect("B has a gradient")))
+                .map(|v| to_vec(tape.grad(*v).unwrap().present().expect("B has a gradient")))
                 .collect();
             (t.module().to_string(), a, t.fuse_b(&s, &parts, RANK))
         })
@@ -355,14 +373,29 @@ pub struct Trajectory {
     pub losses: Vec<f32>,
     /// `(module, A, fused B)` after the last update.
     pub finals: Vec<(String, Vec<f32>, Vec<f32>)>,
+    /// Dequantisations the tapes issued over the whole run (0 over a dense base).
+    pub dequants: u64,
 }
 
 /// (b') `STEPS` AdamW steps from `fx`'s init (A random, B = 0) on the same
 /// batch every step, under `lora` and `cfg` (the fixture's own, or a
-/// deliberately wrong one for the sensitivity tests).
+/// deliberately wrong one for the sensitivity tests), over `fx`'s base on the CPU.
 pub fn trajectory(fx: Fixture, lora: &LoraConfig, cfg: AdamWConfig) -> Trajectory {
-    let (s, tg, d, host) = (spec(), targets(), fx.data(), fx.host_params());
-    let backend = cpu();
+    trajectory_over(fx, cpu(), &fx.host_params().frozen_view(), lora, cfg)
+}
+
+/// [`trajectory`] over `base` on `backend`: a base that may hold its wrapped weights packed
+/// (`FrozenWeight::Quant`, already placed on `backend`). The one implementation; the dense form
+/// calls it over `frozen_view`.
+pub fn trajectory_over<B: Backend + Clone>(
+    fx: Fixture,
+    backend: B,
+    base: &Qwen35Params<Tensor, FrozenWeight<Tensor>>,
+    lora: &LoraConfig,
+    cfg: AdamWConfig,
+) -> Trajectory {
+    let (s, tg, d) = (spec(), targets(), fx.data());
+    let mut dequants = 0;
     let mut sites = fixture_sites(&fx.file(), false);
     // Moments follow the leaves: A, then each B part, per site.
     let zero = |t: &Tensor| {
@@ -378,14 +411,14 @@ pub fn trajectory(fx: Fixture, lora: &LoraConfig, cfg: AdamWConfig) -> Trajector
     for step in 0..STEPS {
         let grads: Vec<Tensor> = {
             let mut tape = Tape::new(backend.clone());
-            let params = bind_frozen(&mut tape, &host).unwrap();
+            let params = bind_frozen_base(&mut tape, base).unwrap();
             let bound = sites
                 .try_map(&mut |site| site.try_map(&mut |t| tape.leaf(t.clone())))
                 .unwrap();
             let mut rng = CounterRng::new(0);
             let [b, t] = [d.ids.shape()[0], d.ids.shape()[1]];
             let fwd = LoraForward::new(&mut tape, bound, lora, b, t, &mut rng, &budget()).unwrap();
-            let loss = forward_loss_lora(
+            let loss = forward_loss_lora_base(
                 &mut tape,
                 &s,
                 &params,
@@ -400,11 +433,17 @@ pub fn trajectory(fx: Fixture, lora: &LoraConfig, cfg: AdamWConfig) -> Trajector
             .unwrap();
             tape.backward(loss).unwrap();
             losses.push(to_vec(tape.value(loss).unwrap())[0]);
+            dequants += tape.dequants();
             fwd.sites()
                 .sites()
                 .iter()
                 .flat_map(|site| std::iter::once(&site.a).chain(&site.b))
-                .map(|v| tape.take_grad(*v).expect("an adapter leaf has a gradient"))
+                .map(|v| {
+                    tape.take_grad(*v)
+                        .unwrap()
+                        .present()
+                        .expect("an adapter leaf has a gradient")
+                })
                 .collect()
         };
         // The tape is gone, so each parameter is uniquely owned again.
@@ -444,7 +483,11 @@ pub fn trajectory(fx: Fixture, lora: &LoraConfig, cfg: AdamWConfig) -> Trajector
             )
         })
         .collect();
-    Trajectory { losses, finals }
+    Trajectory {
+        losses,
+        finals,
+        dequants,
+    }
 }
 
 /// The card's bound on a final adapter: within 1e-5 of the tensor's peak.
@@ -623,12 +666,93 @@ pub fn check_b_prime_finals(fx: Fixture) {
     );
 }
 
+/// Per adapter tensor of the teacher-forced step 2: `(name, ojas vs fp64, torch fp32 vs
+/// fp64)`, each of the fp64 gradient's peak, and at the element where the fp64 gradient is
+/// smallest in magnitude, `(index, |fp64|, ojas error, torch error)`.
+pub struct TeacherForced {
+    pub name: String,
+    pub ojas: f32,
+    pub torch: f32,
+    pub smallest: (usize, f32, f32, f32),
+}
+
+/// Teacher-forced step 2: the adapters set to the fp64 trajectory's parameters after its first
+/// AdamW step (`tf.param.*`, rounded once to f32), one forward and backward, and every adapter
+/// gradient against the fp64 gradient at those same parameters (`tf.grad64.*`). torch fp32 runs
+/// the same step from the same parameters (`tf.grad.*`), so neither arm carries an error from
+/// step 1 and the two errors are comparable element for element.
+pub fn teacher_forced_step2(fx: Fixture) -> Vec<TeacherForced> {
+    let file = fx.file();
+    let (s, t) = (spec(), targets());
+    let param = |m: &str, w: &str| read(&file, &format!("tf.param.{m}.lora_{w}.weight"));
+    for x in &t {
+        assert!(
+            param(x.module(), "B").iter().any(|v| *v != 0.0),
+            "{}: B is zero after the first step, so dA checks nothing",
+            x.module()
+        );
+    }
+    let sites = sites_from(&s, &t, |m| param(m, "A"), |m| param(m, "B"));
+    let run = lora_step(cpu(), &fx.host_params(), &sites, &fx.data(), &fx.opts());
+    run.grads
+        .iter()
+        .flat_map(|(module, a, b)| [("A", a), ("B", b)].map(|(w, v)| (module, w, v)))
+        .map(|(module, w, got)| {
+            let name = format!("{module}.lora_{w}.weight");
+            let exact = read(&file, &format!("tf.grad64.{name}"));
+            let torch = read(&file, &format!("tf.grad.{name}"));
+            let i = (0..exact.len())
+                .min_by(|&i, &j| exact[i].abs().total_cmp(&exact[j].abs()))
+                .unwrap();
+            TeacherForced {
+                ojas: peak_ratio(got, &exact, &name),
+                torch: peak_ratio(&torch, &exact, &name),
+                smallest: (
+                    i,
+                    exact[i].abs(),
+                    (got[i] - exact[i]).abs(),
+                    (torch[i] - exact[i]).abs(),
+                ),
+                name,
+            }
+        })
+        .collect()
+}
+
+/// Every adapter gradient of the teacher-forced step 2 is within [`LORA_GRAD_BOUND`] of the
+/// fp64 gradient's peak; torch fp32's error on the same step is printed beside it.
+pub fn check_teacher_forced_step2(fx: Fixture) {
+    let rows = teacher_forced_step2(fx);
+    assert_eq!(rows.len(), 2 * targets().len());
+    let mut worst = 0.0f32;
+    for r in &rows {
+        let (i, g, eo, et) = r.smallest;
+        eprintln!(
+            "{}: ojas {:.2e} torch {:.2e} of peak; smallest |g64| {g:.3e} at {i}: ojas err {eo:.3e}, torch err {et:.3e}",
+            r.name, r.ojas, r.torch
+        );
+        worst = worst.max(r.ojas);
+    }
+    eprintln!(
+        "{}: worst teacher-forced step-2 gradient {worst:.3e} of peak",
+        fx.dir
+    );
+    for r in &rows {
+        assert!(
+            r.ojas <= LORA_GRAD_BOUND,
+            "{}: ojas {:.3e} of peak (torch fp32 {:.3e})",
+            r.name,
+            r.ojas,
+            r.torch
+        );
+    }
+}
+
 /// A plain LoRA linear: y, dX, dA, dB against torch, and the frozen weight
 /// has no gradient. The scale constant is built only at a scaling other than
 /// 1, as `LoraForward` does.
 pub fn check_lora_linear(fx: Fixture) {
     use ojas_model::lora::{lora_linear, scale_constant, scaled_b};
-    use ojas_model::Graph;
     let file = fx.file();
     let bud = budget();
     let (rows, inn, out) = (12, 40, 24);
@@ -643,16 +767,15 @@ pub fn check_lora_linear(fx: Fixture) {
     let c = (scale != 1.0).then(|| scale_constant(&mut tape, &[out, RANK], scale, &bud).unwrap());
     let b_eff = scaled_b(&mut tape, &b, scale, c.as_ref()).unwrap();
     let y = lora_linear(&mut tape, &x, &w, &a, &b_eff, None).unwrap();
-    let gy = tape.frozen(&t("lin.gy", &[rows, out])).unwrap();
-    let weighted = Graph::mul(&mut tape, &y, &gy).unwrap();
-    tape.backward(weighted).unwrap();
+    let gy = t("lin.gy", &[rows, out]);
+    tape.backward_with_grad(y, gy).unwrap();
     let yv = to_vec(tape.value(y).unwrap());
     assert!(peak_ratio(&yv, &read(&file, "lin.y"), "y") <= LORA_GRAD_BOUND);
     for (var, name) in [(x, "lin.dx"), (a, "lin.da"), (b, "lin.db")] {
-        let got = to_vec(tape.grad(var).unwrap());
+        let got = to_vec(tape.grad(var).unwrap().present().unwrap());
         let r = peak_ratio(&got, &read(&file, name), name);
         eprintln!("{name}: {r:.2e} of peak");
         assert!(r <= LORA_GRAD_BOUND, "{name}: {r:.3e}");
     }
-    assert!(tape.grad(w).is_none() && tape.grad(gy).is_none());
+    assert!(matches!(tape.grad(w).unwrap(), ojas_autograd::Grad::Frozen));
 }

@@ -13,6 +13,8 @@ It depends exclusively on `ojas-core` (`#![forbid(unsafe_code)]`) and does not l
 
 ```mermaid
 flowchart TD
+    accTitle: ojas-kernels architectural role and crate dependencies
+    accDescr: Shows ojas-wgpu and RNG consumer crates depending on ojas-kernels for launch geometry, WGSL shader sources, parity test helpers, and SplitMix64, while ojas-kernels builds on ojas-core.
     subgraph Consumers["Crates that depend on it (Cargo.toml)"]
         WGPU["ojas-wgpu (WgpuBackend)"]
         Rng2["ojas-autograd, ojas-infer, ojas-data, ojas-model (SplitMix64)"]
@@ -42,6 +44,8 @@ Execution grid dimensions are computed dynamically based on hardware limits and 
 
 ```mermaid
 flowchart LR
+    accTitle: GEMM matrix tiling and GPU workgroup grid calculation
+    accDescr: Maps output matrix dimensions M and N through gemm_grid tile sizing of 64 or 128 into 3D workgroup dispatch counts for x, y, and z.
     subgraph MatrixInput["Matrix C[M, N]"]
         Dims["M rows, N cols"]
     end
@@ -71,6 +75,8 @@ flowchart LR
 
 ```mermaid
 flowchart TD
+    accTitle: WGSL shader catalog and module assembly pipeline
+    accDescr: Feeds common, affine, GEMM, attention, and cached attention WGSL sources into wgsl_module, which injects shared declarations, concatenates kernel code, and returns a module ready for naga validation.
     subgraph Shaders["Shader Distribution Pipeline"]
         direction TB
         Common["common.wgsl\nParameter words, fault word, first-fault record"]

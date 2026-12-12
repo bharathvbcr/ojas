@@ -10,6 +10,8 @@ It implements full device-resident tensor operations (`WgpuBackend`), running th
 
 ```mermaid
 flowchart TD
+    accTitle: WgpuBackend device-resident WGSL compute pipeline
+    accDescr: Shows host tensor upload entering a device-resident sequence of RMSNorm, tiled GEMM, RoPE, causal SDPA, SwiGLU, cross-entropy, and optimizer WGSL passes backed by WgpuBuffer with only a 4-byte loss or logit readback.
     subgraph Host["Host Application"]
         Upload["Tensor Upload"]
         Readback["Loss / Greedy Logit Readback"]
@@ -41,6 +43,8 @@ flowchart TD
 
 ```mermaid
 flowchart LR
+    accTitle: WGSL kernel portability across Metal and Vulkan HALs
+    accDescr: Shows the wgpu runtime requesting an adapter over Apple Metal on macOS or Vulkan on Linux to execute shared WGSL shaders from ojas-kernels.
     subgraph WgpuInstance["wgpu Runtime Instance"]
         Adapter["request_adapter()"]
     end

@@ -1,9 +1,11 @@
 [workspace]
 resolver = "2"
 members = [
+    "ojas",
     "ojas-core",
     "ojas-cpu",
     "ojas-autograd",
+    "ojas-nn",
     "ojas-oracle",
     "ojas-data",
     "ojas-io",
@@ -21,6 +23,7 @@ members = [
     "ojas-train",
     "ojas-cluster",
     "ojas-test-support",
+    "xtask",
 ]
 
 [workspace.package]
@@ -34,6 +37,15 @@ license = "MIT OR Apache-2.0"
 rust-version = "1.100"
 publish = false
 
+# tessl main names ojas-core and ojas-io as versioned crates.io dependencies
+# (ojas-metal path-depends on ../../tessl, and cargo reads that manifest on every
+# platform). Neither crate is published, and inside this workspace the one true
+# copy is the path crate, so point both at it. An older tessl that path-depends
+# on them simply leaves this patch unused.
+[patch.crates-io]
+ojas-core = { path = "ojas-core" }
+ojas-io = { path = "ojas-io" }
+
 # panic = "unwind" is Cargo's default. It is set here so a profile cannot
 # switch the libraries to abort.
 [profile.dev]
@@ -42,10 +54,3 @@ panic = "unwind"
 [profile.release]
 panic = "unwind"
 overflow-checks = true
-
-# tessl main declares versioned `ojas-core = "0.1.0"` and `ojas-io = "0.1.0"`
-# dependencies (not yet published to crates.io). Patch them to the local
-# workspace members so Cargo resolves the sibling tessl checkout.
-[patch.crates-io]
-ojas-core = { path = "ojas-core" }
-ojas-io = { path = "ojas-io" }

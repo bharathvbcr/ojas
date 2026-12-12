@@ -21,7 +21,7 @@
 
 use std::time::Instant;
 
-use ojas_core::{Backend, Budget, OjasError, Tensor};
+use ojas_core::prelude::*;
 
 type R<T> = Result<T, OjasError>;
 

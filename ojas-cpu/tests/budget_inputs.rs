@@ -600,6 +600,52 @@ fn gdn_backward_charges_its_six_gradients_and_the_documented_scratch_only() {
     });
 }
 
+/// Multi-chunk (`T = 257, B = 1, H = 1, Dk = Dv = 64, NC = 5`) forward and
+/// backward through the shared 64-token WY orchestrator charge every
+/// intermediate to `Budget` and release all scratch on return or OOM.
+#[test]
+fn gdn_chunked_wy_charges_its_documented_scratch_only() {
+    let inputs = Budget::new(16 << 20);
+    let (t, dk, dv) = (257usize, 64usize, 64usize);
+    let nc = t.div_ceil(GDN_CHECKPOINT_TOKENS);
+    let q = f32t(&inputs, t * dk, &[1, t, 1, dk]);
+    let k = f32t(&inputs, t * dk, &[1, t, 1, dk]);
+    let v = f32t(&inputs, t * dv, &[1, t, 1, dv]);
+    let g = f32t(&inputs, t, &[1, t, 1]);
+    let beta = f32t(&inputs, t, &[1, t, 1]);
+    let s0 = f32t(&inputs, dk * dv, &[1, 1, dk, dv]);
+    let gdn_in = GdnInputs {
+        q: &q,
+        k: &k,
+        v: &v,
+        g: &g,
+        beta: &beta,
+        initial_state: Some(&s0),
+    };
+    let fwd_outputs = ((t * dv) + (dk * dv) + (nc * dk * dv)) as u64 * F32;
+    let fwd_probe = CpuBackend::new(Budget::new(16 << 20));
+    let _ = fwd_probe.chunked_gdn_forward(gdn_in).unwrap();
+    let fwd_peak = fwd_probe.budget().peak_bytes();
+    assert!(fwd_peak > fwd_outputs);
+    exact_peak("chunked_gdn_forward", fwd_peak, fwd_outputs, |cpu| {
+        cpu.chunked_gdn_forward(gdn_in)
+    });
+    let fwd = CpuBackend::new(inputs.clone())
+        .chunked_gdn_forward(gdn_in)
+        .unwrap();
+    let gy = f32t(&inputs, t * dv, &[1, t, 1, dv]);
+    let bwd_outputs = (2 * t * dk + t * dv + 2 * t + dk * dv) as u64 * F32;
+    let bwd_probe = CpuBackend::new(Budget::new(16 << 20));
+    let _ = bwd_probe
+        .chunked_gdn_backward(gdn_in, &fwd.checkpoints, &gy, None)
+        .unwrap();
+    let bwd_peak = bwd_probe.budget().peak_bytes();
+    assert!(bwd_peak > bwd_outputs);
+    exact_peak("chunked_gdn_backward", bwd_peak, bwd_outputs, |cpu| {
+        cpu.chunked_gdn_backward(gdn_in, &fwd.checkpoints, &gy, None)
+    });
+}
+
 /// `run` succeeds with exactly `peak` bytes of room and leaves `outputs`
 /// charged while its result lives, then nothing; one f32 less refuses with
 /// `CapacityExceeded` and leaves nothing charged.
