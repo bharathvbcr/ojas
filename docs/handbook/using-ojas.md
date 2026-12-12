@@ -7,17 +7,18 @@ Conventions. Paths are relative to the ojas repo root. Line numbers were read at
 
 ## Map of the workspace
 
-The workspace members are listed in `Cargo.toml:3-24` (20 crates). The ones this page covers:
+The workspace members are listed in `Cargo.toml:3-27` (23 crates). The ones this page covers:
 
 | Layer | Crates |
 | :--- | :--- |
+| Umbrella facade | `ojas` (`ojas::prelude::*`, opt-in GPU features) |
 | Frozen API, no kernels | `ojas-core` (`#![forbid(unsafe_code)]`, std only: `ojas-core/src/lib.rs:1-9`) |
 | Backends | `ojas-cpu` (Exact reference), `ojas-simd` (Fast GEMM), `ojas-metal`, `ojas-wgpu`, `ojas-hip` |
-| Autograd, models, training | `ojas-autograd`, `ojas-model`, `ojas-train`, `ojas-qwen35` |
+| Autograd, neural modules, models, training | `ojas-autograd`, `ojas-nn`, `ojas-model`, `ojas-train`, `ojas-qwen35` |
 | Serving | `ojas-infer` |
 | Data and IO | `ojas-data`, `ojas-io` |
 | Host boundary | `ojas-capi`, `ojas-gusset-engine`, `go/` |
-| Extras | `ojas-cluster`, `ojas-oracle`, `ojas-device`, `ojas-kernels`, `ojas-test-support` |
+| Extras | `ojas-cluster`, `ojas-oracle`, `ojas-device`, `ojas-kernels`, `ojas-test-support`, `xtask` |
 
 Running things (commands that exist in the repo): the per-crate form is `cargo test -p <crate> --release --no-fail-fast -- --test-threads=1` (`README.md:417`); the lint gate is `cargo clippy --workspace --all-targets -- -D warnings` (`README.md:482`); Go is `go test -a -tags gusset_pkgconfig ./...` with `PKG_CONFIG_PATH` pointing at the `.pc` directory (`.github/workflows/test.yml:226`). On a machine without a Metal 4 GPU, `README.md:485` documents `OJAS_ALLOW_NO_GPU=1`, which turns a GPU backend that cannot open into a printed SKIP; never set it when reporting GPU results. For test counts and run provenance see [status.md](../status.md) and [docs/data/test-runs.json](../data/test-runs.json); this page quotes none of them.
 
@@ -113,37 +114,75 @@ Depth: [dtype-policy.md](../dtype-policy.md), [bench-gpu-vs-torch.md](../bench-g
 | `backward`, `backward_seeded` | `ojas-autograd/src/tape.rs:1836`, `:1858` |
 | `TinyTrain` (a one-layer train loop used by tests) | `ojas-autograd/src/tiny.rs` (exported from `lib.rs`) |
 
-Self-contained two-layer tape forward/backward (see `ojas-autograd/tests/frozen.rs:146-162` for the frozen-leaf comparison):
+Self-contained two-layer tape forward/backward (compiled and run in CI as `ojas-autograd/examples/handbook_autograd.rs`; see `ojas-autograd/tests/frozen.rs:146-162` for the frozen-leaf comparison):
 
+<!--snippet:handbook_autograd-->
 ```rust
-use ojas_autograd::Tape;
-use ojas_core::{Budget, Tensor};
+use ojas_autograd::{Grad, Tape};
+use ojas_core::{Budget, OjasError, Tensor};
 use ojas_cpu::CpuBackend;
 
-let budget = Budget::new(1 << 20);
-let mut tape = Tape::new(CpuBackend::new(budget.clone()));
-let x = tape.leaf(Tensor::from_f32(&[1.0, 2.0, 3.0], &[1, 3], &budget).unwrap()).unwrap();
-let w1 = tape.leaf(Tensor::from_f32(&[0.5, -1.0, 2.0, 1.0, 0.5, -0.5], &[2, 3], &budget).unwrap()).unwrap();
-// Use tape.frozen_leaf(...) instead of tape.leaf(...) to skip computing a weight's gradient.
-let w2 = tape.leaf(Tensor::from_f32(&[1.0, -1.0], &[1, 2], &budget).unwrap()).unwrap();
-let h = tape.linear(x, w1).unwrap();
-let y = tape.linear(h, w2).unwrap();
-tape.backward(y).unwrap();
-let grads: Vec<Option<Vec<u32>>> = [x, w1, w2]
-    .iter()
-    .map(|&v| {
-        tape.grad(v)
-            .map(|g| g.to_f32_vec().unwrap().into_iter().map(f32::to_bits).collect())
-    })
-    .collect();
+fn main() -> Result<(), OjasError> {
+    let budget = Budget::new(1 << 20);
+    let mut tape = Tape::new(CpuBackend::new(budget.clone()));
+    let x = tape.leaf(Tensor::from_f32(&[1.0, 2.0, 3.0], &[1, 3], &budget)?)?;
+    let w1 = tape.leaf(Tensor::from_f32(
+        &[0.5, -1.0, 2.0, 1.0, 0.5, -0.5],
+        &[2, 3],
+        &budget,
+    )?)?;
+    // Use tape.frozen_leaf(...) instead of tape.leaf(...) to skip computing a weight's gradient.
+    let w2 = tape.frozen_leaf(Tensor::from_f32(&[1.0, -1.0], &[1, 2], &budget)?)?;
+    let h = tape.linear(x, w1)?;
+    let y = tape.linear(h, w2)?; // shape [1, 1] (scalar root)
+    tape.backward(y)?;
+
+    let grads: Vec<Option<Vec<u32>>> = [x, w1, w2]
+        .iter()
+        .map(|&v| -> Result<Option<Vec<u32>>, OjasError> {
+            match tape.grad(v)? {
+                Grad::Present(g) => Ok(Some(
+                    g.to_f32_vec()?.into_iter().map(f32::to_bits).collect(),
+                )),
+                Grad::Frozen | Grad::Taken | Grad::NotComputed => Ok(None),
+            }
+        })
+        .collect::<Result<_, _>>()?;
+    assert!(grads[0].is_some());
+    assert!(grads[1].is_some());
+    assert!(grads[2].is_none());
+    Ok(())
+}
 ```
+<!--/snippet-->
 
 **Gotchas.**
 
-- `grad` returns `Option`: a frozen leaf's gradient is absent, not zero (`ojas-autograd/tests/frozen.rs:1-6`). The dX-only backward is bit-equal to the full path and allocates no weight gradient (same file, `dx_only_equals_the_full_path_bit_for_bit_and_allocates_no_dw`).
+- `grad` returns `Result<Grad<&Tensor>, OjasError>` (`ojas-autograd/src/tape.rs:1015-1027`), distinguishing `Grad::Present(g)`, `Grad::Frozen`, `Grad::Taken`, and `Grad::NotComputed`. A frozen leaf returns `Ok(Grad::Frozen)` rather than a zero tensor (`ojas-autograd/tests/frozen.rs:1-6`); `Grad::present()` converts it to `Option<&Tensor>`. The dX-only backward is bit-equal to the full path and allocates no weight gradient (same file, `dx_only_equals_the_full_path_bit_for_bit_and_allocates_no_dw`).
+- `Tape::backward` requires a scalar root (`num_elements() == 1`); non-scalar roots return `OjasError::Shape` (reduce to a scalar first, or use `Tape::backward_with_grad`).
 - `backward_seeded` scales the root seed; the Qwen3.5 provider uses it to turn a mean cross-entropy into a scaled sum (`ojas-model/src/qwen35/step_provider.rs:1-40` module docs). A subnormal or otherwise unsafe seed is refused.
 - On a device backend the forward and backward are meant to do zero intermediate readbacks; the loss download is the audited exception (`ojas-autograd/tests/device_tape.rs:26-37` asserts `device_readbacks` is unchanged across forward and backward on a resident test double).
 - A tape holds every recorded value until dropped or cleared; for deep models use activation checkpointing (section 5, `ActivationCheckpoint`) instead of a bigger budget.
+
+## 3b. Composable neural modules and optimizers: `ojas-nn`
+
+**For.** Writing PyTorch-style models (`Module`, `Sequential`), registering named parameters (`ParamStore`), stepping stateful device-resident optimizers (`AdamW`, `Sgd`, `Muon`), and running a generic training loop (`Trainer`) without duplicating forward logic between training (`Tape`) and inference (`Eval`). See [ojas-nn README](../../ojas-nn/README.md).
+
+| What | Where |
+| :--- | :--- |
+| `Module`, `AnyModule` | `ojas-nn/src/module.rs` |
+| `Executor`, `Eval` (dual-mode execution over `Tape` and `Eval`) | `ojas-nn/src/exec.rs` |
+| `Linear`, `Conv2d`, `Embedding`, `LayerNorm`, `RmsNorm`, `GroupNorm`, `BatchNorm2d`, `Dropout`, `Flatten`, `Sequential`, activations (`Relu`, `Gelu`, `Silu`, `Sigmoid`, `Tanh`) | `ojas-nn/src/layers.rs` |
+| `Parameter`, `ParamStore` (named tensors, buffers, safetensors save/load) | `ojas-nn/src/param.rs` |
+| `Optimizer`, `AdamW`, `Sgd`, `Muon`, `extract_grads_and_clear` | `ojas-nn/src/optim.rs` |
+| `Trainer`, `TrainerConfig`, `LrSchedule`, `StepReport` | `ojas-nn/src/train.rs` |
+
+Runnable CPU examples verified in CI:
+
+- [`ojas-nn/examples/regression_mlp.rs`](../../ojas-nn/examples/regression_mlp.rs): `cargo run --release -p ojas-nn --example regression_mlp`
+- [`ojas-nn/examples/image_classifier.rs`](../../ojas-nn/examples/image_classifier.rs): `cargo run --release -p ojas-nn --example image_classifier`
+
+Depth: [ojas-nn README](../../ojas-nn/README.md), `cargo doc -p ojas-nn --no-deps`.
 
 ## 4. The nanolab GPT and its Trainer
 

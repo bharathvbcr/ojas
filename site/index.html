@@ -1085,7 +1085,7 @@
           <h2 class="text-2xl font-bold text-white mt-1 mb-3">Breadth</h2>
           <ul class="space-y-2 text-sm text-slate-300">
             <li class="flex gap-2"><span class="text-muted shrink-0">·</span><span class="min-w-0">bf16 accumulation on CPU and wgpu. Weights can be stored as BF16 and F16, linear and attention take <span class="font-mono">Bf16</span> operands, and an optional autocast region rounds to bf16; CPU and wgpu still accumulate in f32. Metal has opt-in true bf16 accumulation (<span class="font-mono">MetalBackend::with_bf16_accumulation</span>).</span></li>
-            <li class="flex gap-2"><span class="text-muted shrink-0">·</span><span>ReLU backward on Metal, GELU and ReLU on wgpu, and ReLU². SiLU and sigmoid run forward and backward on CPU and Metal and have <span class="font-mono">Tape</span> ops. Erf-GELU and tanh-GELU run forward and backward on CPU and Metal, and ReLU runs forward on both but backward on CPU only (Metal's refuses); <span class="font-mono">Tape</span> has ops for all three. wgpu refuses them. ReLU² and a standalone tanh exist on no backend. Training v1 refuses grouped-query attention; nanolab's default is multi-head.</span></li>
+            <li class="flex gap-2"><span class="text-muted shrink-0">·</span><span>ReLU² and broader activation parity. SiLU and sigmoid run forward and backward on CPU and Metal and have <span class="font-mono">Tape</span> ops. Erf-GELU and tanh-GELU run forward and backward on CPU and Metal, and <!--cap:backend.metal.relu_backward_status-->ReLU runs forward and backward on CPU and Metal<!--/cap-->; <span class="font-mono">Tape</span> has ops for all three. ReLU² exists on no backend. <!--cap:attention.gqa_training-->Training and eval both support grouped-query attention (n_head a multiple of n_kv_head); nanolab&#39;s default is multi-head.<!--/cap--></span></li>
             <li class="flex gap-2"><span class="text-muted shrink-0">·</span><span>A HIP backend. HIP is a copy probe and returns <span class="font-mono">NotCompiled</span> when the feature is off.</span></li>
             <li class="flex gap-2"><span class="text-muted shrink-0">·</span><span>A tokenizer check past the twenty reference strings against tiktoken.</span></li>
           </ul>
@@ -1442,7 +1442,7 @@ cd go &amp;&amp; PKG_CONFIG_PATH="$PWD" go test -a -tags gusset_pkgconfig -count
                 <h3 class="text-white font-semibold mb-3">Not built, or not yet measured</h3>
                 <ul class="space-y-2 text-xs text-slate-300 leading-relaxed">
                   <li class="flex gap-2"><span class="text-amber-400 shrink-0" aria-hidden="true">–</span><span class="min-w-0">A recorded full 124M nanolab training run. CI trains the tiny spec; <span class="font-mono">docs/status.md</span> records no larger run.</span></li>
-                  <li class="flex gap-2"><span class="text-amber-400 shrink-0" aria-hidden="true">–</span><span class="min-w-0">bf16 accumulation on CPU and wgpu, ReLU backward on Metal, GELU and ReLU on wgpu, and ReLU². CPU and wgpu accumulate in f32 (bf16 is an optional autocast region and <span class="font-mono">Bf16</span> operands; Metal has opt-in true bf16 accumulation). SiLU and sigmoid run forward and backward on CPU and Metal; erf-GELU and tanh-GELU run forward and backward on CPU and Metal; ReLU runs forward on both and backward on CPU only.</span></li>
+                  <li class="flex gap-2"><span class="text-amber-400 shrink-0" aria-hidden="true">–</span><span class="min-w-0">bf16 accumulation on CPU and wgpu, and ReLU². CPU and wgpu accumulate in f32 (bf16 is an optional autocast region and <span class="font-mono">Bf16</span> operands; Metal has opt-in true bf16 accumulation). SiLU and sigmoid run forward and backward on CPU and Metal; erf-GELU and tanh-GELU run forward and backward on CPU and Metal; <!--cap:backend.metal.relu_backward_status-->ReLU runs forward and backward on CPU and Metal<!--/cap-->.</span></li>
                   <li class="flex gap-2"><span class="text-amber-400 shrink-0" aria-hidden="true">–</span><span class="min-w-0">Running on AMD hardware. HIP is a copy probe, not a backend. Nothing has been run on Windows: CI has no Windows job (a compile check is planned), the only local check is an x86_64 Windows cargo check and clippy of ojas-device alone, and gusset refuses it.</span></li>
                   <li class="flex gap-2"><span class="text-amber-400 shrink-0" aria-hidden="true">–</span><span class="min-w-0">Qwen3.5 on wgpu. The Tape trains it on the CPU and on Metal (<span class="font-mono">TapeStepProvider</span>); wgpu refuses the GDN, conv1d and gated-norm ops (trait defaults).</span></li>
                 </ul>
@@ -1975,7 +1975,7 @@ func main() {
     text, _ := ojas.Detokenize(ctx, id, out)
     fmt.Println(text)
 }`,
-      rust: `use ojas_autograd::Tape;
+      rust: /*snippet:landing_rust*/`use ojas_autograd::{Grad, Tape};
 use ojas_core::{Budget, OjasError, Tensor};
 use ojas_cpu::CpuBackend;
 
@@ -1994,9 +1994,13 @@ fn main() -> Result<(), OjasError> {
     let w = tape.leaf(w)?;
     let y = tape.linear(x, w)?;
     let y = tape.silu(y)?;
-    tape.backward(y)?; // seeds y with ones
+    let flat = tape.reshape(y, &[2 * 32 * 64])?;
+    let loss = tape.reduce_mean(flat, 0)?;
+    tape.backward(loss)?;
 
-    let dw = tape.grad(w).expect("w has a gradient");
+    let Grad::Present(dw) = tape.grad(w)? else {
+        panic!("w has a gradient");
+    };
     println!("dW shape {:?}", dw.shape());
 
     // 16 KiB of input against a 1 KiB budget is refused, not clamped.
@@ -2004,7 +2008,7 @@ fn main() -> Result<(), OjasError> {
     let err = Tensor::from_f32(&input, &[2, 32, 64], &small).unwrap_err();
     println!("{err}");
     Ok(())
-}`,
+}`/*/snippet*/,
       capi: `/* Hosts use the Go package (LoadModel, NewModel, OpenTrainer, TrainStep,
    SaveCheckpoint, Resume, GenerateIDs, Free, Close).
    There is no ojas.h. libgusset.a, built from ojas-gusset-engine,
@@ -2013,7 +2017,7 @@ fn main() -> Result<(), OjasError> {
    catch_unwind on a gusset worker catches panics, not aborts. */`,
     };
     const codeOutputs = {
-      rust: 'dW shape [64, 64]\ncapacity exceeded: requested 16384 bytes, cap 1024, live 0',
+      rust: 'dW shape [64, 64]\ncapacity exceeded: requested 16384 bytes, cap 1024 bytes, live 0 bytes (hint: lower batch size or raise the budget cap)',
     };
     let activeLang = 'rust';
     function showSnippet(lang) {

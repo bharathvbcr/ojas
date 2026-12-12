@@ -270,14 +270,17 @@ func baseFiles() map[string]string {
 		"Cargo.toml":                                    "[workspace]\nmembers = [\"ojas-a\"]\n",
 		"docs/data/test-runs.json":                      fixtureRuns,
 		"docs/data/capabilities.json":                   fixtureCaps,
-		"README.md":                                     "# Project\n\nTests: <!--count:ws.passed-->0<!--/count-->. Ops: <!--cap:backend.total-->0<!--/cap-->.\n",
+		"README.md":                                     "# Project\n\nTests: <!--count:ws.passed-->0<!--/count-->. Ops: <!--cap:backend.total-->0<!--/cap-->.\n\n| [`ojas-a`](ojas-a) | sample crate |\n| :--- | :--- |\n",
 		"docs/status.md":                                "# Status\n\n<!--count:ws.line-->0<!--/count-->\n",
 		"docs/backends.md":                              "# Backends\n\n| a | <!--count:crate.ojas-a-->0<!--/count--> | <!--cap:backend.metal.implemented-->0<!--/cap--> |\n| - | - | - |\n",
 		"docs/op-coverage.md":                           "# Op Coverage\n\nTotal: <!--cap:backend.total-->0<!--/cap-->.\n",
 		"docs/modular-extensions.md":                    "# Extensions\n\n<!--cap:extensions.sparsl.interop_note-->old<!--/cap-->\n",
 		"docs/handbook/README.md":                       "# Handbook\n\nGuide index.\n",
 		"docs/handbook/limitations-and-known-issues.md": "# Limitations\n\nMetal: <!--cap:backend.metal.implemented-->0<!--/cap--> / <!--cap:backend.total-->0<!--/cap-->.\n",
-		"site/index.html":                               "<p><!--count:ws.passed-->0<!--/count--> and <!--count:go.passed-->0<!--/count--> and <!--cap:siblings.required_names-->old<!--/cap--></p>\n",
+		"docs/handbook/using-ojas.md":                   "# Using ojas\n\n<!--snippet:handbook_autograd-->\n```rust\nold\n```\n<!--/snippet-->\n",
+		"ojas-autograd/examples/landing_quickstart.rs":  "fn main() { println!(\"landing\"); }\n",
+		"ojas-autograd/examples/handbook_autograd.rs":   "fn main() { println!(\"handbook\"); }\n",
+		"site/index.html":                               "<p><!--count:ws.passed-->0<!--/count--> and <!--count:go.passed-->3<!--/count--> and <!--cap:siblings.required_names-->old<!--/cap--></p>\n<script>const s = /*snippet:landing_rust*/`old`/*/snippet*/;</script>\n",
 		"ojas-a/README.md":                              "# ojas-a\n\nA workspace crate with a long enough description to become the page summary.\n",
 		"ojas-wgpu/README.md":                           "# ojas-wgpu\n\nCounts: <!--count:crate.ojas-a-->0<!--/count-->.\n",
 		"bench/README.md":                               "# bench\n\nNot a workspace member, so it gets no crate page of its own here.\n",
@@ -338,7 +341,7 @@ func TestRunWritesThenChecks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := "<p><!--count:ws.passed-->100<!--/count--> and <!--count:go.passed-->3<!--/count--> and <!--cap:siblings.required_names-->ojas, tessl, and gusset<!--/cap--></p>\n"; string(b) != want {
+	if want := "<p><!--count:ws.passed-->100<!--/count--> and <!--count:go.passed-->3<!--/count--> and <!--cap:siblings.required_names-->ojas, tessl, and gusset<!--/cap--></p>\n<script>const s = /*snippet:landing_rust*/`fn main() { println!(\"landing\"); }`/*/snippet*/;</script>\n"; string(b) != want {
 		t.Fatalf("site/index.html = %q, want %q", b, want)
 	}
 }
@@ -648,6 +651,7 @@ func TestAdvGlobMemberMatchingNothingFailsLoudly(t *testing.T) {
 func TestAdvNestedMemberSlugIsAFileName(t *testing.T) {
 	files := baseFiles()
 	files["Cargo.toml"] = "[workspace]\nmembers = [\"crates/a\"]\n"
+	files["README.md"] += "| [`crates/a`](crates/a) | nested crate |\n"
 	files["crates/a/README.md"] = "# a\n\nNested workspace member with a long enough description for a summary.\n"
 	scratchRepo(t, files)
 	if err := run(false); err != nil {
@@ -913,7 +917,7 @@ func TestHandbookPagesAreCollected(t *testing.T) {
 			handbookSlugs = append(handbookSlugs, d.Slug)
 		}
 	}
-	want := "handbook,handbook-limitations-and-known-issues,handbook-why-ojas"
+	want := "handbook,handbook-limitations-and-known-issues,handbook-using-ojas,handbook-why-ojas"
 	if strings.Join(handbookSlugs, ",") != want {
 		t.Fatalf("handbook slugs = %q, want %q", strings.Join(handbookSlugs, ","), want)
 	}
@@ -928,5 +932,109 @@ func TestUnmarkedCapsFlagsHardcodedBackendCounts(t *testing.T) {
 	}
 	if hits := unmarkedCaps("Metal <!--cap:backend.metal.implemented-->118<!--/cap--> of <!--cap:backend.total-->123<!--/cap--> Backend methods"); len(hits) != 0 {
 		t.Fatalf("marked counts flagged: %q", hits)
+	}
+}
+
+func TestCheckFailsOnStaleSnippets(t *testing.T) {
+	scratchRepo(t, baseFiles())
+	if err := run(false); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(true); err != nil {
+		t.Fatalf("-check failed right after generating: %v", err)
+	}
+
+	// Drift the landing-page JS snippet.
+	b, _ := os.ReadFile("site/index.html")
+	if err := os.WriteFile("site/index.html", []byte(strings.Replace(string(b), `println!("landing")`, `println!("stale-landing")`, 1)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(true); err == nil || !strings.Contains(err.Error(), "site/index.html") {
+		t.Fatalf("stale landing snippet must fail -check, got %v", err)
+	}
+	if err := run(false); err != nil {
+		t.Fatal(err)
+	}
+
+	// Drift the handbook markdown snippet.
+	hb, _ := os.ReadFile("docs/handbook/using-ojas.md")
+	if err := os.WriteFile("docs/handbook/using-ojas.md", []byte(strings.Replace(string(hb), `println!("handbook")`, `println!("stale-handbook")`, 1)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(true); err == nil || !strings.Contains(err.Error(), "docs/handbook/using-ojas.md") {
+		t.Fatalf("stale handbook snippet must fail -check, got %v", err)
+	}
+	if err := run(false); err != nil {
+		t.Fatal(err)
+	}
+	if err := run(true); err != nil {
+		t.Fatalf("-check failed after regenerating snippets: %v", err)
+	}
+}
+
+func TestCheckFailsOnMissingCrateReadmeOrCatalog(t *testing.T) {
+	t.Run("missing crate README fails", func(t *testing.T) {
+		files := baseFiles()
+		files["Cargo.toml"] = "[workspace]\nmembers = [\"ojas-a\", \"ojas-b\"]\n"
+		files["README.md"] += "| [`ojas-b`](ojas-b) | second crate |\n"
+		scratchRepo(t, files)
+		for _, check := range []bool{true, false} {
+			err := run(check)
+			if err == nil || !strings.Contains(err.Error(), "ojas-b/README.md") {
+				t.Errorf("check=%v: expected missing README error for ojas-b, got %v", check, err)
+			}
+		}
+	})
+
+	t.Run("missing root catalog row fails", func(t *testing.T) {
+		files := baseFiles()
+		files["Cargo.toml"] = "[workspace]\nmembers = [\"ojas-a\", \"ojas-b\"]\n"
+		files["ojas-b/README.md"] = "# ojas-b\n\nSecond crate.\n"
+		scratchRepo(t, files)
+		for _, check := range []bool{true, false} {
+			err := run(check)
+			if err == nil || !strings.Contains(err.Error(), "missing from README.md catalog") {
+				t.Errorf("check=%v: expected missing catalog error for ojas-b, got %v", check, err)
+			}
+		}
+	})
+
+	t.Run("internal crates are exempt", func(t *testing.T) {
+		files := baseFiles()
+		files["Cargo.toml"] = "[workspace]\nmembers = [\"ojas-a\", \"ojas-test-support\", \"xtask\"]\n"
+		scratchRepo(t, files)
+		if err := run(false); err != nil {
+			t.Fatalf("internal crates should be exempt, got %v", err)
+		}
+		if err := run(true); err != nil {
+			t.Fatalf("-check failed with internal crates: %v", err)
+		}
+	})
+}
+
+func TestMetalReluBackwardCapKey(t *testing.T) {
+	caps, err := parseCapabilities([]byte(fixtureCaps), "fixture")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := caps.value("backend.metal.relu_backward_status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(got, "forward and backward on CPU and Metal") {
+		t.Fatalf("expected Metal relu_backward supported status, got %q", got)
+	}
+
+	refusing := strings.Replace(fixtureCaps, `"refusing_defaults": ["group_norm_backward"]`, `"refusing_defaults": ["group_norm_backward", "relu_backward"]`, 1)
+	capsRefusing, err := parseCapabilities([]byte(refusing), "fixture-refusing")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotRefusing, err := capsRefusing.value("backend.metal.relu_backward_status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(gotRefusing, "Metal refuses") {
+		t.Fatalf("expected Metal relu_backward refusing status, got %q", gotRefusing)
 	}
 }

@@ -174,6 +174,28 @@ func run(check bool) error {
 		sources[p] = gen
 		files[p] = []byte(gen)
 	}
+	if err := checkCrateDocs(tracked, members, sources["README.md"]); err != nil {
+		return err
+	}
+	for _, p := range snippetFiles {
+		text, ok := sources[p]
+		if !ok {
+			raw, err := os.ReadFile(p)
+			if err != nil {
+				return err
+			}
+			text = string(raw)
+		}
+		gen, n, err := applySnippets(text, snippetSources, strings.HasSuffix(p, ".html"))
+		if err != nil {
+			return fmt.Errorf("%s: %w", p, err)
+		}
+		if n == 0 {
+			return fmt.Errorf("%s has no snippet markers; wrap compiled examples in snippet markers", p)
+		}
+		sources[p] = gen
+		files[p] = []byte(gen)
+	}
 	unresolved, ragged, unlabeledDiagrams := 0, 0, 0
 	for _, d := range docs {
 		text, ok := sources[d.Src]
@@ -1815,6 +1837,11 @@ func (c *capabilitiesData) value(key string) (string, error) {
 		return strings.Join(metal.TraitDefaults, ", "), nil
 	case "backend.metal.defaults_code_list":
 		return formatCodeList(metal.TraitDefaults), nil
+	case "backend.metal.relu_backward_status":
+		if containsString(metal.RefusingDefaults, "relu_backward") {
+			return "ReLU runs forward on CPU and Metal and backward on CPU only (Metal refuses)", nil
+		}
+		return "ReLU runs forward and backward on CPU and Metal", nil
 	case "backend.wgpu.implemented":
 		return fmt.Sprint(wgpu.Implemented), nil
 	case "backend.wgpu.defaults":
@@ -1941,6 +1968,156 @@ func applyCapsWith(text string, c *capabilitiesData, esc func(string) string) (s
 		}
 		n++
 		return "<!--cap:" + key + "-->" + esc(v) + "<!--/cap-->"
+	})
+	return out, n, firstErr
+}
+
+func containsString(items []string, target string) bool {
+	for _, item := range items {
+		if item == target {
+			return true
+		}
+	}
+	return false
+}
+
+// ---------------------------------------------------------------- crate docs
+
+// internalWorkspaceCrates are workspace members that are internal tooling or
+// test harnesses and are not required to carry a public README or root catalog
+// row.
+var internalWorkspaceCrates = map[string]bool{
+	"ojas-test-support": true,
+	"xtask":             true,
+}
+
+// checkCrateDocs verifies that every non-internal workspace member in
+// Cargo.toml carries a tracked README.md and appears in README.md's crate
+// catalog.
+func checkCrateDocs(tracked trackedSet, members []string, readmeText string) error {
+	var missingReadme, missingCatalog []string
+	for _, dir := range members {
+		if internalWorkspaceCrates[dir] {
+			continue
+		}
+		p := dir + "/README.md"
+		if _, ok := tracked[p]; !ok {
+			missingReadme = append(missingReadme, p)
+		}
+		linkA := "[`" + dir + "`](" + dir + ")"
+		linkB := "[`" + dir + "`](" + dir + "/)"
+		if !strings.Contains(readmeText, linkA) && !strings.Contains(readmeText, linkB) {
+			missingCatalog = append(missingCatalog, dir)
+		}
+	}
+	var errs []string
+	if len(missingReadme) > 0 {
+		sort.Strings(missingReadme)
+		errs = append(errs, fmt.Sprintf("missing tracked crate README.md (%s)", strings.Join(missingReadme, ", ")))
+	}
+	if len(missingCatalog) > 0 {
+		sort.Strings(missingCatalog)
+		errs = append(errs, fmt.Sprintf("workspace crates missing from README.md catalog (%s)", strings.Join(missingCatalog, ", ")))
+	}
+	if len(errs) > 0 {
+		return fmt.Errorf("crate documentation coverage failed: %s", strings.Join(errs, "; "))
+	}
+	return nil
+}
+
+// ---------------------------------------------------------------- snippets
+
+// snippetSources maps snippet marker keys to compiled Rust example files.
+var snippetSources = map[string]string{
+	"landing_rust":      "ojas-autograd/examples/landing_quickstart.rs",
+	"handbook_autograd": "ojas-autograd/examples/handbook_autograd.rs",
+}
+
+// snippetFiles are the sources that carry compiled snippet markers.
+var snippetFiles = []string{
+	"site/index.html",
+	"docs/handbook/using-ojas.md",
+}
+
+var (
+	mdSnippetRe      = regexp.MustCompile(`(?s)<!--snippet:([A-Za-z0-9._-]+)-->(.*?)<!--/snippet-->`)
+	mdSnippetTokenRe = regexp.MustCompile(`(?s)<!--\s*/?\s*snippet\b.*?-->`)
+	mdSnippetOpenRe  = regexp.MustCompile(`^<!--snippet:([A-Za-z0-9._-]+)-->$`)
+	mdSnippetCloseTk = "<!--/snippet-->"
+
+	jsSnippetRe      = regexp.MustCompile(`(?s)/\*snippet:([A-Za-z0-9._-]+)\*/(.*?)/\*/snippet\*/`)
+	jsSnippetTokenRe = regexp.MustCompile(`(?s)/\*\s*/?\s*snippet\b.*?\*/`)
+	jsSnippetOpenRe  = regexp.MustCompile(`^/\*snippet:([A-Za-z0-9._-]+)\*/$`)
+	jsSnippetCloseTk = "/*/snippet*/"
+)
+
+func validateSnippetSpans(text string, isHTML bool) error {
+	tokenRe, openRe, closeTk, hint := mdSnippetTokenRe, mdSnippetOpenRe, mdSnippetCloseTk, "<!--snippet:KEY--> ... <!--/snippet-->"
+	if isHTML {
+		tokenRe, openRe, closeTk, hint = jsSnippetTokenRe, jsSnippetOpenRe, jsSnippetCloseTk, "/*snippet:KEY*/ ... /*/snippet*/"
+	}
+	open := ""
+	for _, tok := range tokenRe.FindAllString(text, -1) {
+		switch {
+		case openRe.MatchString(tok):
+			if open != "" {
+				return fmt.Errorf("snippet span %q is opened inside the unclosed span %q", tok, open)
+			}
+			open = tok
+		case tok == closeTk:
+			if open == "" {
+				return fmt.Errorf("stray %s with no open marker", closeTk)
+			}
+			open = ""
+		default:
+			return fmt.Errorf("malformed snippet marker %q: write %s", tok, hint)
+		}
+	}
+	if open != "" {
+		return fmt.Errorf("snippet span %q is never closed", open)
+	}
+	return nil
+}
+
+func jsTemplateLiteral(s string) string {
+	s = strings.ReplaceAll(s, `\`, `\\`)
+	s = strings.ReplaceAll(s, "`", "\\`")
+	s = strings.ReplaceAll(s, "${", `\${`)
+	return "`" + s + "`"
+}
+
+func applySnippets(text string, sources map[string]string, isHTML bool) (string, int, error) {
+	if err := validateSnippetSpans(text, isHTML); err != nil {
+		return "", 0, err
+	}
+	re := mdSnippetRe
+	if isHTML {
+		re = jsSnippetRe
+	}
+	n := 0
+	var firstErr error
+	out := re.ReplaceAllStringFunc(text, func(m string) string {
+		key := re.FindStringSubmatch(m)[1]
+		srcPath, ok := sources[key]
+		if !ok {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("unknown snippet key %q", key)
+			}
+			return m
+		}
+		raw, err := os.ReadFile(srcPath)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = fmt.Errorf("snippet %q (%s): %w", key, srcPath, err)
+			}
+			return m
+		}
+		code := strings.TrimRight(strings.ReplaceAll(string(raw), "\r\n", "\n"), "\n")
+		n++
+		if isHTML {
+			return "/*snippet:" + key + "*/" + jsTemplateLiteral(code) + "/*/snippet*/"
+		}
+		return "<!--snippet:" + key + "-->\n```rust\n" + code + "\n```\n<!--/snippet-->"
 	})
 	return out, n, firstErr
 }

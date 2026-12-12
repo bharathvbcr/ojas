@@ -6,7 +6,7 @@ This page takes a developer from an empty directory to a built workspace, a firs
 
 Sibling repositories were read at tessl fba6fc0 (4 dirty files) and sparsl 27f0500 (clean). gusset is the local checkout at ../../devtools/gusset; its HEAD was not recorded.
 
-The starter Rust and Go examples on this page are compiled and executed in CI (`ojas-cpu/examples/hello_tensor.rs`, `ojas-model/examples/first_training_step.rs`, and `go/example_test.go`).
+The starter Rust and Go examples on this page are compiled and executed in CI (`ojas-cpu/examples/hello_tensor.rs`, `ojas-autograd/examples/landing_quickstart.rs`, `ojas-autograd/examples/handbook_autograd.rs`, `ojas-nn/examples/regression_mlp.rs`, `ojas-nn/examples/image_classifier.rs`, `ojas-model/examples/first_training_step.rs`, and `go/example_test.go`).
 
 ## 1. Prerequisites
 
@@ -234,7 +234,20 @@ assert!(report.loss.is_finite());
 - Run it directly with `cargo run --release -p ojas-model --example first_training_step` (or run the checkpoint suite with `cargo test -p ojas-model --release --test checkpoint -- --test-threads=1`).
 - Save, drop and resume bit for bit is the subject of `ojas-model/tests/checkpoint.rs:1-4` and [../checkpoint-v1.md](../checkpoint-v1.md).
 
-What trains on which backend is in the README's "Model coverage by backend" table (`README.md:59-66`, read at bfc24e5 per the README, tests not re-run there). CNN and ViT are listed there as not yet running.
+What trains on which backend is in the README's "Model coverage by backend" table (`README.md:59-66`, read at bfc24e5 per the README, tests not re-run there).
+
+### Composable models with `ojas-nn`
+
+For custom PyTorch-style architectures (MLPs, CNNs, or any `Module` written once for both `Tape` training and `Eval` inference), use [`ojas-nn`](../../ojas-nn/README.md). `ojas-nn` ships composable layers (`Linear`, `Conv2d`, `LayerNorm`, `RmsNorm`, `GroupNorm`, `BatchNorm2d`, `Sequential`), named parameter storage (`ParamStore`), stateful optimizers (`AdamW`, `Sgd`, `Muon`), and a generic `Trainer`.
+
+Run the two CPU examples directly (both run in CI):
+
+```bash
+cargo run --release -p ojas-nn --example regression_mlp
+cargo run --release -p ojas-nn --example image_classifier
+```
+
+See [`ojas-nn/examples/regression_mlp.rs`](../../ojas-nn/examples/regression_mlp.rs), [`ojas-nn/examples/image_classifier.rs`](../../ojas-nn/examples/image_classifier.rs), and [using-ojas.md](using-ojas.md) for the full `ojas-nn` API tour.
 
 ## 7. Go: build libgusset.a, then train
 
