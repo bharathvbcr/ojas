@@ -10,8 +10,8 @@ mod common;
 
 use common::*;
 use ojas_core::{
-    AttentionOpts, BackendFloat, BackendModule, Conv2dParams, ConvTranspose2dParams, DType,
-    OjasError, Tensor, SAM_AUTOCAST_POLICY,
+    AttentionOpts, BackendFloat, BackendModule, BinaryOp, Conv2dParams, ConvTranspose2dParams,
+    DType, OjasError, ReduceOp, Tensor, UnaryOp, SAM_AUTOCAST_POLICY,
 };
 
 /// `SAM_AUTOCAST_POLICY` entries `WgpuBackend` does not implement yet: the
@@ -38,6 +38,10 @@ const REFUSED_ON_WGPU_UNTIL_IMPLEMENTED: &[&str] = &[
     "l1_loss_backward",
     "huber_loss_forward",
     "huber_loss_backward",
+    "unary_op",
+    "binary_op",
+    "reduce_op",
+    "matmul",
 ];
 
 fn dev(seed: u64, shape: &[usize]) -> Tensor {
@@ -578,6 +582,14 @@ fn every_sam_op_matches_cpu_on_wgpu() {
             "huber_loss_backward",
             g.huber_loss_backward(&x, &p, 1.0).map(drop),
         );
+        unit("unary_op", g.unary_op(&x, UnaryOp::Neg).map(drop));
+        unit("binary_op", g.binary_op(&x, &p, BinaryOp::Add).map(drop));
+        unit(
+            "reduce_op",
+            g.reduce_op(&x, &[1], ReduceOp::Sum, false).map(drop),
+        );
+        let hm = dev(37, &[8, 2]);
+        unit("matmul", g.matmul(&x, &hm).map(drop));
     }
 
     let mut want: Vec<&str> = SAM_AUTOCAST_POLICY

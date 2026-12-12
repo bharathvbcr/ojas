@@ -261,7 +261,8 @@ fn from_f32_and_from_u32_roundtrip_is_bit_identity() {
 fn noncontiguous_and_wrong_dtype_are_errors() {
     let words: Vec<u32> = (0..64).collect();
     let bytes = words_to_bytes(&words);
-    let cases: &[(&[usize], &[usize], usize, Vec<u32>)] = &[
+    type DecodeCase<'a> = (&'a [usize], &'a [usize], usize, Vec<u32>);
+    let cases: &[DecodeCase<'_>] = &[
         (
             &[4, 3],
             &[1, 4],

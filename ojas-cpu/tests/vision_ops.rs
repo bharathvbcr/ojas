@@ -379,7 +379,12 @@ fn reduce_refuses_a_bad_axis_an_empty_extent_a_bad_gradient_and_non_finite_value
         other => panic!("expected Dtype, got {other:?}"),
     }
     let base = t(&(0..12).map(|i| i as f32).collect::<Vec<_>>(), &[3, 4]);
-    assert_shape(cpu.reduce_sum(&base.view(&[4, 3], &[1, 4], 0).unwrap(), 0));
+    assert_eq!(
+        v(&cpu
+            .reduce_sum(&base.view(&[4, 3], &[1, 4], 0).unwrap(), 0)
+            .unwrap()),
+        [6.0, 22.0, 38.0]
+    );
     let tight = CpuBackend::with_threads(Budget::new(64), 1).unwrap();
     assert_capacity(tight.reduce_sum_backward(&t(&[1.0; 2], &[2]), &[2, 32], 1));
 }

@@ -14,7 +14,7 @@
 
 use ojas_core::{
     Autocast, AutocastMode, BackendCore, BackendFloat, BackendModule, Budget, DType, Numerics,
-    OjasError, Tensor,
+    Tensor,
 };
 use ojas_cpu::CpuBackend;
 
@@ -190,13 +190,11 @@ fn shapes_dtypes_and_budgets_are_refused_with_the_neighbours_variants() {
     assert_capacity(cpu.fill(&[1 << 62], DType::Bf16, 1.0));
     // A zero extent is a shape error for every dtype, F16 included.
     assert_shape(cpu.fill(&[2, 0], DType::F16, 1.0));
-    // F16 has no host storage here.
-    match cpu.fill(&[2], DType::F16, 1.0) {
-        Err(OjasError::Dtype { op, expected, got }) => {
-            assert_eq!((op, expected, got), ("fill", DType::F32, DType::F16))
-        }
-        other => panic!("expected Dtype, got {other:?}"),
-    }
+    // F16 is supported on host storage.
+    let f16_filled = cpu.fill(&[2], DType::F16, 1.0).unwrap();
+    assert_eq!(f16_filled.dtype(), DType::F16);
+    assert_eq!(f16_filled.to_f16_bits_vec().unwrap(), vec![0x3c00, 0x3c00]);
+    drop(f16_filled);
     // Over budget: the charge is refused and nothing stays charged.
     let tight = CpuBackend::with_threads(Budget::new(64), 1).unwrap();
     for dtype in [DType::F32, DType::U32, DType::Bf16] {

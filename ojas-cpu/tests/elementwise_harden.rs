@@ -418,14 +418,16 @@ fn empty_and_strided_inputs_are_refused() {
     ));
     let base = f32t(&be, &[1.0, 2.0, 3.0, 4.0], &[4]);
     let strided = base.view(&[2], &[2], 0).unwrap();
-    assert!(matches!(
-        be.mul_forward(&strided, &row),
-        Err(OjasError::Shape { .. })
-    ));
-    assert!(matches!(
-        be.residual_add_backward(&strided, &row, &row),
-        Err(OjasError::Shape { .. })
-    ));
+    assert_eq!(
+        be.mul_forward(&strided, &row)
+            .unwrap()
+            .to_f32_vec()
+            .unwrap(),
+        vec![1.0, 6.0]
+    );
+    let (ga, gb) = be.residual_add_backward(&strided, &row, &row).unwrap();
+    assert_eq!(ga.to_f32_vec().unwrap(), vec![1.0, 2.0]);
+    assert_eq!(gb.to_f32_vec().unwrap(), vec![1.0, 2.0]);
 }
 
 #[test]
