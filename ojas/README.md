@@ -1,0 +1,24 @@
+# ojas
+
+`ojas` is the curated umbrella facade crate for the **ojas** deep learning framework.
+
+Import `ojas::prelude::*` to bring backend traits, tensors, budgets, CPU execution, autograd, model training, data loading, IO, and disambiguated config/schedule aliases (`NanolabTrainConfig`, `LappiTrainConfig`, `NanolabLrSchedule`, `LappiLrSchedule`) into scope in one line.
+
+Heavy GPU backends are opt-in via Cargo features (`wgpu`, `metal`, `hip`) so lightweight callers do not pull in GPU dependencies by default.
+
+## Quick Example
+
+Run the facade quickstart example on CPU:
+
+```bash
+cargo run -p ojas --example quickstart
+```
+
+Source: [`examples/quickstart.rs`](examples/quickstart.rs).
+
+## Tests
+
+```bash
+cargo test -p ojas --release
+cargo test -p ojas --doc
+```

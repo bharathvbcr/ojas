@@ -110,6 +110,10 @@ jobs:
         working-directory: ${{ env.OJAS }}
         run: |
           cargo run --release -p ojas-cpu --example hello_tensor
+          cargo run --release -p ojas-autograd --example landing_quickstart
+          cargo run --release -p ojas-autograd --example handbook_autograd
+          cargo run --release -p ojas-nn --example regression_mlp
+          cargo run --release -p ojas-nn --example image_classifier
           cargo run --release -p ojas-model --example first_training_step
       - name: test (release, serialized)
         working-directory: ${{ env.OJAS }}
