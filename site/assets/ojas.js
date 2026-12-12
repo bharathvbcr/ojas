@@ -228,6 +228,7 @@ function showToast(msg) {
       $('menuIconClose').classList.toggle('hidden', !open);
       if (open && !was) beginTrap([menuBtn, mobileNav], mobileNav.querySelector('a'));
       if (!open && was) endTrap(restore);
+      syncNavbarHeight();
     }
     menuBtn.addEventListener('click', () => setMenuOpen(menuBtn.getAttribute('aria-expanded') !== 'true'));
     mobileNav.querySelectorAll('a').forEach((link) => link.addEventListener('click', () => setMenuOpen(false)));
@@ -263,8 +264,26 @@ function showToast(msg) {
     } else {
       $('dismissAnnounce').addEventListener('click', () => {
         announcement.remove();
+        syncNavbarHeight();
         try { sessionStorage.setItem('ojas-announce-dismissed', '1'); } catch (err) { /* private mode */ }
       });
+    }
+
+    const navbar = $('navbar');
+    function syncNavbarHeight() {
+      if (!navbar) return;
+      const height = Math.ceil(navbar.getBoundingClientRect().height);
+      if (height > 0) {
+        document.documentElement.style.setProperty('--navbar-height', `${height}px`);
+      }
+    }
+    if (navbar) {
+      syncNavbarHeight();
+      if (typeof ResizeObserver === 'function') {
+        new ResizeObserver(syncNavbarHeight).observe(navbar);
+      } else {
+        window.addEventListener('resize', syncNavbarHeight, { passive: true });
+      }
     }
 
     function updateScrollSpy() {
