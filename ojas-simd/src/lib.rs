@@ -28,8 +28,8 @@
 //! This differs from `ojas-cpu`: an FMA chain rounds once per step, and the
 //! Exact tier rounds the product and the sum separately.
 //!
-//! `sgemm_accelerate` and `ssyrk_accelerate` do not follow this
-//! contract. See their docs.
+//! `sgemm_accelerate`, `ssyrk_accelerate`, `sgemm_cblas`, and `ssyrk_cblas`
+//! do not follow this contract. See their docs.
 //!
 //! With the `accelerate` feature on macOS, `vdsp_vmul`, `vdsp_vadd`,
 //! and their append forms call the stride-1 vDSP kernels. Each output is
@@ -134,15 +134,15 @@ pub enum SimdError {
         /// The backend that was requested.
         backend: Backend,
     },
-    /// `sgemm_accelerate` and `ssyrk_accelerate` only: BLAS needs a unit
-    /// stride on one axis and a
+    /// `sgemm_accelerate`, `ssyrk_accelerate`, `sgemm_cblas`, and
+    /// `ssyrk_cblas` only: BLAS needs a unit stride on one axis and a
     /// leading dimension at least the length of the other axis.
     UnsupportedLayout {
         /// The operand BLAS cannot address.
         operand: Operand,
     },
-    /// `sgemm_accelerate` and `ssyrk_accelerate` only: a dimension or
-    /// leading dimension exceeds
+    /// `sgemm_accelerate`, `ssyrk_accelerate`, `sgemm_cblas`, and
+    /// `ssyrk_cblas` only: a dimension or leading dimension exceeds
     /// `i32::MAX`, the largest value CBLAS `int` can hold.
     DimensionTooLarge {
         /// The value that does not fit.
@@ -196,6 +196,13 @@ pub enum SimdError {
         /// The row width that was asked for.
         row: usize,
     },
+    /// The requested BF16 backend is not compiled in or not supported by this CPU.
+    Bf16BackendUnavailable {
+        /// The BF16 backend that was requested.
+        backend: Bf16Backend,
+    },
+    /// A scoped tile grid was given a zero tile dimension (`tm == 0` or `tn == 0`).
+    ZeroTileSize,
 }
 
 impl fmt::Display for SimdError {
@@ -248,18 +255,29 @@ impl fmt::Display for SimdError {
             SimdError::RowWidth { row } => {
                 write!(f, "row width {row} is not a positive multiple of 64")
             }
+            SimdError::Bf16BackendUnavailable { backend } => {
+                write!(
+                    f,
+                    "bf16 backend {} is not available on this CPU",
+                    backend.name()
+                )
+            }
+            SimdError::ZeroTileSize => write!(f, "tile dimension must be positive"),
         }
     }
 }
 
 impl std::error::Error for SimdError {}
 
-/// A micro-kernel family for [`sgemm_tile_with`].
+/// A micro-kernel family for [`sgemm_tile_with`] and [`ssyrk_tile_with`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum Backend {
     /// aarch64 NEON 8×12 register tile (`vfmaq_laneq_f32`).
     Neon,
+    /// x86_64 AVX-512F 12×32 register tile (`_mm512_fmadd_ps`), chosen by
+    /// runtime detection.
+    Avx512F,
     /// x86_64 AVX2 + FMA 6×16 register tile, chosen by runtime detection.
     Avx2Fma,
     /// Safe Rust 8×8 tile using `f32::mul_add`. Available on every target.
@@ -270,7 +288,12 @@ pub enum Backend {
 
 impl Backend {
     /// Every backend, available or not.
-    pub const ALL: [Backend; 3] = [Backend::Neon, Backend::Avx2Fma, Backend::Portable];
+    pub const ALL: [Backend; 4] = [
+        Backend::Neon,
+        Backend::Avx512F,
+        Backend::Avx2Fma,
+        Backend::Portable,
+    ];
 
     /// The `(MR, NR)` register tile of this backend's micro-kernel. The
     /// kernels take their tile from here, so [`sgemm_tile_scratch`] cannot
@@ -278,15 +301,17 @@ impl Backend {
     pub(crate) const fn tile(self) -> (usize, usize) {
         match self {
             Backend::Neon => (8, 12),
+            Backend::Avx512F => (12, 32),
             Backend::Avx2Fma => (6, 16),
             Backend::Portable => (8, 8),
         }
     }
 
-    /// Stable name: `"neon"`, `"avx2-fma"` or `"portable-fma"`.
+    /// Stable name: `"neon"`, `"avx512f"`, `"avx2-fma"` or `"portable-fma"`.
     pub fn name(self) -> &'static str {
         match self {
             Backend::Neon => "neon",
+            Backend::Avx512F => "avx512f",
             Backend::Avx2Fma => "avx2-fma",
             Backend::Portable => "portable-fma",
         }
@@ -296,16 +321,19 @@ impl Backend {
     pub fn is_available(self) -> bool {
         match self {
             Backend::Neon => arch::neon_available(),
+            Backend::Avx512F => arch::avx512f_available(),
             Backend::Avx2Fma => arch::avx2_fma_available(),
             Backend::Portable => true,
         }
     }
 
-    /// The backend [`sgemm_tile`] uses: NEON on aarch64, AVX2+FMA when the
-    /// CPU reports both features, otherwise portable.
+    /// The backend [`sgemm_tile`] uses: NEON on aarch64, AVX-512F when
+    /// available on x86_64, else AVX2+FMA, otherwise portable.
     pub fn detect() -> Backend {
         if arch::neon_available() {
             Backend::Neon
+        } else if arch::avx512f_available() {
+            Backend::Avx512F
         } else if arch::avx2_fma_available() {
             Backend::Avx2Fma
         } else {
@@ -315,12 +343,135 @@ impl Backend {
 }
 
 /// Name of the backend [`sgemm_tile`] dispatches to in this process:
-/// `"neon"`, `"avx2-fma"` or `"portable-fma"`.
+/// `"neon"`, `"avx512f"`, `"avx2-fma"` or `"portable-fma"`.
 ///
 /// `sgemm_accelerate` is never chosen implicitly, so its name
 /// (`"accelerate"`) is not returned here.
 pub fn backend_name() -> &'static str {
     Backend::detect().name()
+}
+
+/// The SHA-256 instructions a CPU offers, as [`sha256_unit`] detects them at
+/// run time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Sha256Unit {
+    /// No SHA-256 instructions this crate drives: [`sha256_compress_blocks`]
+    /// declines and the caller compresses in portable code.
+    None,
+    /// x86_64 SHA extensions (`SHA256RNDS2`, `SHA256MSG1`, `SHA256MSG2`)
+    /// with SSSE3 and SSE4.1.
+    ShaNi,
+    /// The Armv8 SHA-256 instructions (`FEAT_SHA256`: `SHA256H`,
+    /// `SHA256H2`, `SHA256SU0`, `SHA256SU1`).
+    ArmSha2,
+}
+
+impl Sha256Unit {
+    /// `"none"`, `"x86_64 sha-ni"` or `"aarch64 sha2"`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Sha256Unit::None => "none",
+            Sha256Unit::ShaNi => "x86_64 sha-ni",
+            Sha256Unit::ArmSha2 => "aarch64 sha2",
+        }
+    }
+}
+
+/// A micro-kernel family for [`bf16_gemm_tile_with`] and [`bf16_syrk_tile_with`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum Bf16Backend {
+    /// x86_64 AVX-512BF16 12×32 register tile (`_mm512_dpbf16_ps`), runtime detected.
+    Avx512Bf16,
+    /// aarch64 NEON + BF16 8×12 register tile (`bfmmla`), runtime detected.
+    NeonBfmmla,
+    /// Safe Rust 8×8 BF16 tile accumulating into `f32`. Available on every target.
+    Portable,
+}
+
+impl Bf16Backend {
+    /// Every BF16 backend, available or not.
+    pub const ALL: [Bf16Backend; 3] = [
+        Bf16Backend::Avx512Bf16,
+        Bf16Backend::NeonBfmmla,
+        Bf16Backend::Portable,
+    ];
+
+    /// Register tile `(MR, NR)` of this BF16 micro-kernel.
+    pub(crate) const fn tile(self) -> (usize, usize) {
+        match self {
+            Bf16Backend::Avx512Bf16 => (12, 32),
+            Bf16Backend::NeonBfmmla => (8, 12),
+            Bf16Backend::Portable => (8, 8),
+        }
+    }
+
+    /// Inner `k` step size (`2` for `vdpbf16ps` / portable, `4` for `bfmmla`).
+    pub(crate) const fn k_step(self) -> usize {
+        match self {
+            Bf16Backend::Avx512Bf16 | Bf16Backend::Portable => 2,
+            Bf16Backend::NeonBfmmla => 4,
+        }
+    }
+
+    /// Stable name: `"avx512bf16"`, `"neon-bfmmla"`, or `"portable-bf16"`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Bf16Backend::Avx512Bf16 => "avx512bf16",
+            Bf16Backend::NeonBfmmla => "neon-bfmmla",
+            Bf16Backend::Portable => "portable-bf16",
+        }
+    }
+
+    /// Whether this BF16 backend can run in this process.
+    pub fn is_available(self) -> bool {
+        match self {
+            Bf16Backend::Avx512Bf16 => arch::avx512bf16_available(),
+            Bf16Backend::NeonBfmmla => arch::neon_bfmmla_available(),
+            Bf16Backend::Portable => true,
+        }
+    }
+
+    /// The best BF16 backend available on this CPU.
+    pub fn detect() -> Bf16Backend {
+        if arch::neon_bfmmla_available() {
+            Bf16Backend::NeonBfmmla
+        } else if arch::avx512bf16_available() {
+            Bf16Backend::Avx512Bf16
+        } else {
+            Bf16Backend::Portable
+        }
+    }
+}
+
+/// The SHA-256 unit [`sha256_compress_blocks`] runs on in this process.
+pub fn sha256_unit() -> Sha256Unit {
+    arch::sha256_unit()
+}
+
+/// The SHA-256 compression function (FIPS 180-4, 6.2.2) applied to each of
+/// `blocks` in order, updating `state` (`H0..H7`), on the CPU's SHA-256
+/// instructions ([`sha256_unit`]). Returns `false` and leaves `state`
+/// untouched on a CPU without them, so the caller runs its own portable
+/// compression instead.
+///
+/// SHA-256 is exact integer arithmetic: the state after a block is a function
+/// of the state before and the block alone, so every unit gives the same bits
+/// as a portable implementation. Padding and length encoding are the caller's;
+/// this is only the block function.
+pub fn sha256_compress_blocks(state: &mut [u32; 8], blocks: &[[u8; 64]]) -> bool {
+    arch::sha256_compress(state, blocks)
+}
+
+/// Returns `true` when this CPU supports a hardware BF16 GEMM kernel
+/// (`avx512bf16` on x86_64 or `bfmmla` on aarch64).
+pub fn bf16_gemm_available() -> bool {
+    arch::avx512bf16_available() || arch::neon_bfmmla_available()
+}
+
+/// Name of the BF16 backend [`bf16_gemm_tile`] dispatches to in this process.
+pub fn bf16_backend_name() -> &'static str {
+    Bf16Backend::detect().name()
 }
 
 /// `C[m×n] (+)= A[m×k] · B[k×n]` on the [`Backend::detect`] backend.
@@ -430,14 +581,598 @@ pub fn sgemm_tile_with(
     accumulate: bool,
 ) -> Result<(), SimdError> {
     let p = layout::Problem::validate(m, n, k, a, a_rs, a_cs, b, b_rs, b_cs, c, c_rs, accumulate)?;
+    let mut c_out = arch::COut::from_slice(c, m, n, c_rs);
     match backend {
         Backend::Portable => {
-            gemm::gemm(gemm::Portable, &p, a, b, c);
+            gemm::gemm(gemm::Portable, &p, a, b, &mut c_out);
             Ok(())
         }
-        Backend::Neon => arch::run_neon(&p, a, b, c),
-        Backend::Avx2Fma => arch::run_avx2_fma(&p, a, b, c),
+        Backend::Neon => arch::run_neon(&p, a, b, &mut c_out),
+        Backend::Avx512F => arch::run_avx512f(&p, a, b, &mut c_out),
+        Backend::Avx2Fma => arch::run_avx2_fma(&p, a, b, &mut c_out),
     }
+}
+
+/// `C[n×n] = A[n×k] · Aᵀ` on the [`Backend::detect`] backend, computing only
+/// the upper-triangle blocks and mirroring them to the lower triangle.
+///
+/// Every upper-triangle element (`j >= i`) runs the exact ascending-`k` FMA
+/// chain of [`sgemm_tile`], so `C` is exactly symmetric and matches
+/// `sgemm_tile(A, Aᵀ)` bit-for-bit on the upper triangle (and on the full
+/// matrix for finite inputs). What `C` held is never read.
+///
+/// # Errors
+///
+/// Same shape/stride errors as [`sgemm_tile`] for `A · Aᵀ`.
+pub fn ssyrk_tile(
+    n: usize,
+    k: usize,
+    a: &[f32],
+    a_rs: usize,
+    a_cs: usize,
+    c: &mut [f32],
+    c_rs: usize,
+) -> Result<(), SimdError> {
+    ssyrk_tile_with(Backend::detect(), n, k, a, a_rs, a_cs, c, c_rs)
+}
+
+/// [`ssyrk_tile`] on an explicit [`Backend`].
+///
+/// # Errors
+///
+/// As for [`ssyrk_tile`], plus [`SimdError::BackendUnavailable`] when
+/// `!backend.is_available()`.
+#[allow(clippy::too_many_arguments)]
+pub fn ssyrk_tile_with(
+    backend: Backend,
+    n: usize,
+    k: usize,
+    a: &[f32],
+    a_rs: usize,
+    a_cs: usize,
+    c: &mut [f32],
+    c_rs: usize,
+) -> Result<(), SimdError> {
+    let p = layout::Problem::validate(n, n, k, a, a_rs, a_cs, a, a_cs, a_rs, c, c_rs, false)?;
+    {
+        let mut c_out = arch::COut::from_slice(c, n, n, c_rs);
+        match backend {
+            Backend::Portable => gemm::syrk_upper(gemm::Portable, &p, a, &mut c_out),
+            Backend::Neon => arch::run_syrk_neon(&p, a, &mut c_out)?,
+            Backend::Avx512F => arch::run_syrk_avx512f(&p, a, &mut c_out)?,
+            Backend::Avx2Fma => arch::run_syrk_avx2_fma(&p, a, &mut c_out)?,
+        }
+    }
+    if n > 1 && k > 0 {
+        mirror_upper_to_lower(c, n, p.c_rs);
+    }
+    Ok(())
+}
+
+pub use arch::{Bf16GemmTileSet, Bf16SyrkTileSet, SgemmTileSet, SsyrkTileSet};
+
+/// Run `body` with a `'static` [`SgemmTileSet`] of disjoint `tm × tn` output
+/// tiles over `C[m×n] (+)= A[m×k] · B[k×n]` on [`Backend::detect`].
+///
+/// `tile_set` is `Clone + Send + Sync + 'static`, so `body` can dispatch tile
+/// indices to persistent worker pool threads without `std::thread::scope`,
+/// temporary window allocations, or assembly copies. On both normal return and
+/// unwind, this function closes the scope gate and waits for any active worker
+/// to exit before releasing `&a`, `&b`, and `&mut c`.
+///
+/// # Errors
+///
+/// Returns `Err(SimdError)` before running `body` if shape/stride validation
+/// fails, `tm == 0 || tn == 0` ([`SimdError::ZeroTileSize`]), or the backend
+/// is unavailable. Otherwise returns `Ok(body(tile_set))`.
+#[allow(clippy::too_many_arguments)]
+pub fn with_sgemm_tiles<R, E>(
+    m: usize,
+    n: usize,
+    k: usize,
+    a: &[f32],
+    a_rs: usize,
+    a_cs: usize,
+    b: &[f32],
+    b_rs: usize,
+    b_cs: usize,
+    c: &mut [f32],
+    c_rs: usize,
+    accumulate: bool,
+    tm: usize,
+    tn: usize,
+    body: impl FnOnce(SgemmTileSet) -> Result<R, E>,
+) -> Result<Result<R, E>, SimdError> {
+    with_sgemm_tiles_with(
+        Backend::detect(),
+        m,
+        n,
+        k,
+        a,
+        a_rs,
+        a_cs,
+        b,
+        b_rs,
+        b_cs,
+        c,
+        c_rs,
+        accumulate,
+        tm,
+        tn,
+        body,
+    )
+}
+
+/// [`with_sgemm_tiles`] on an explicit [`Backend`].
+///
+/// # Errors
+///
+/// As for [`with_sgemm_tiles`], plus [`SimdError::BackendUnavailable`] when
+/// `!backend.is_available()`.
+#[allow(clippy::too_many_arguments)]
+pub fn with_sgemm_tiles_with<R, E>(
+    backend: Backend,
+    m: usize,
+    n: usize,
+    k: usize,
+    a: &[f32],
+    a_rs: usize,
+    a_cs: usize,
+    b: &[f32],
+    b_rs: usize,
+    b_cs: usize,
+    c: &mut [f32],
+    c_rs: usize,
+    accumulate: bool,
+    tm: usize,
+    tn: usize,
+    body: impl FnOnce(SgemmTileSet) -> Result<R, E>,
+) -> Result<Result<R, E>, SimdError> {
+    let p = layout::Problem::validate(m, n, k, a, a_rs, a_cs, b, b_rs, b_cs, c, c_rs, accumulate)?;
+    if tm == 0 || tn == 0 {
+        return Err(SimdError::ZeroTileSize);
+    }
+    if !backend.is_available() {
+        return Err(SimdError::BackendUnavailable { backend });
+    }
+    let gate = std::sync::Arc::new(arch::ScopeGate::new());
+    let _guard = arch::ScopeGuard(std::sync::Arc::clone(&gate));
+    let tiles = SgemmTileSet::new(backend, p, a, b, c, tm, tn, gate);
+    let outcome = body(tiles);
+    drop(_guard);
+    Ok(outcome)
+}
+
+/// Run `body` with a `'static` [`SsyrkTileSet`] of disjoint upper-triangle
+/// `t_dim × t_dim` tiles over `C[n×n] = A[n×k] · Aᵀ` on [`Backend::detect`].
+///
+/// When `body` returns `Ok(v)` and every tile completed, the upper triangle is
+/// mirrored to the lower triangle so `C` is exactly symmetric. If `body`
+/// returns `Ok(_)` without having completed every tile, returns
+/// `Err(SimdError::Incomplete { .. })`. If `body` returns `Err(e)`, returns
+/// `Ok(Err(e))` without mirroring.
+///
+/// # Errors
+///
+/// Shape/stride errors, [`SimdError::ZeroTileSize`],
+/// [`SimdError::BackendUnavailable`], or [`SimdError::Incomplete`].
+#[allow(clippy::too_many_arguments)]
+pub fn with_ssyrk_tiles<R, E>(
+    n: usize,
+    k: usize,
+    a: &[f32],
+    a_rs: usize,
+    a_cs: usize,
+    c: &mut [f32],
+    c_rs: usize,
+    t_dim: usize,
+    body: impl FnOnce(SsyrkTileSet) -> Result<R, E>,
+) -> Result<Result<R, E>, SimdError> {
+    with_ssyrk_tiles_with(Backend::detect(), n, k, a, a_rs, a_cs, c, c_rs, t_dim, body)
+}
+
+/// [`with_ssyrk_tiles`] on an explicit [`Backend`].
+///
+/// # Errors
+///
+/// As for [`with_ssyrk_tiles`].
+#[allow(clippy::too_many_arguments)]
+pub fn with_ssyrk_tiles_with<R, E>(
+    backend: Backend,
+    n: usize,
+    k: usize,
+    a: &[f32],
+    a_rs: usize,
+    a_cs: usize,
+    c: &mut [f32],
+    c_rs: usize,
+    t_dim: usize,
+    body: impl FnOnce(SsyrkTileSet) -> Result<R, E>,
+) -> Result<Result<R, E>, SimdError> {
+    let p = layout::Problem::validate(n, n, k, a, a_rs, a_cs, a, a_cs, a_rs, c, c_rs, false)?;
+    if t_dim == 0 {
+        return Err(SimdError::ZeroTileSize);
+    }
+    if !backend.is_available() {
+        return Err(SimdError::BackendUnavailable { backend });
+    }
+    let gate = std::sync::Arc::new(arch::ScopeGate::new());
+    let guard = arch::ScopeGuard(std::sync::Arc::clone(&gate));
+    let tiles = SsyrkTileSet::new(backend, p, a, c, t_dim, gate);
+    let expected = tiles.count();
+    let tracker = tiles.clone();
+    let outcome = body(tiles);
+    drop(guard);
+    match outcome {
+        Ok(val) => {
+            let done = tracker.completed();
+            if done < expected {
+                return Err(SimdError::Incomplete { done, expected });
+            }
+            if n > 1 && k > 0 {
+                mirror_upper_to_lower(c, n, p.c_rs);
+            }
+            Ok(Ok(val))
+        }
+        Err(err) => Ok(Err(err)),
+    }
+}
+
+/// `f32`-equivalent floats (4 bytes each) of the thread-local BF16 packing
+/// buffer one [`bf16_gemm_tile`] call of `m × n × k` needs on
+/// [`Bf16Backend::detect`]. 0 when any dimension is 0.
+pub fn bf16_gemm_tile_scratch(m: usize, n: usize, k: usize) -> usize {
+    if m == 0 || n == 0 || k == 0 {
+        return 0;
+    }
+    let bk = Bf16Backend::detect();
+    let (mr, nr) = bk.tile();
+    let blocks = gemm::Bf16Blocks::new(mr, nr, bk.k_step(), m, n, k);
+    (blocks.a_len + blocks.b_len).div_ceil(2)
+}
+
+/// `C[m×n] (+)= bf16(A[m×k]) · bf16(B[k×n])` accumulated in `f32` on
+/// [`Bf16Backend::detect`].
+///
+/// Inputs are `&[f32]` and converted to BF16 (round-to-nearest-even) during
+/// panel packing; already-BF16-rounded `f32` inputs are preserved exactly.
+///
+/// # Errors
+///
+/// Same shape/stride errors as [`sgemm_tile`].
+#[allow(clippy::too_many_arguments)]
+pub fn bf16_gemm_tile(
+    m: usize,
+    n: usize,
+    k: usize,
+    a: &[f32],
+    a_rs: usize,
+    a_cs: usize,
+    b: &[f32],
+    b_rs: usize,
+    b_cs: usize,
+    c: &mut [f32],
+    c_rs: usize,
+    accumulate: bool,
+) -> Result<(), SimdError> {
+    bf16_gemm_tile_with(
+        Bf16Backend::detect(),
+        m,
+        n,
+        k,
+        a,
+        a_rs,
+        a_cs,
+        b,
+        b_rs,
+        b_cs,
+        c,
+        c_rs,
+        accumulate,
+    )
+}
+
+/// [`bf16_gemm_tile`] on an explicit [`Bf16Backend`].
+///
+/// # Errors
+///
+/// As for [`bf16_gemm_tile`], plus [`SimdError::Bf16BackendUnavailable`] when
+/// `!backend.is_available()`.
+#[allow(clippy::too_many_arguments)]
+pub fn bf16_gemm_tile_with(
+    backend: Bf16Backend,
+    m: usize,
+    n: usize,
+    k: usize,
+    a: &[f32],
+    a_rs: usize,
+    a_cs: usize,
+    b: &[f32],
+    b_rs: usize,
+    b_cs: usize,
+    c: &mut [f32],
+    c_rs: usize,
+    accumulate: bool,
+) -> Result<(), SimdError> {
+    let p = layout::Problem::validate(m, n, k, a, a_rs, a_cs, b, b_rs, b_cs, c, c_rs, accumulate)?;
+    let mut c_out = arch::COut::from_slice(c, m, n, c_rs);
+    match backend {
+        Bf16Backend::Portable => {
+            gemm::bf16_gemm(gemm::PortableBf16, &p, a, b, &mut c_out);
+            Ok(())
+        }
+        Bf16Backend::Avx512Bf16 => arch::run_bf16_avx512(&p, a, b, &mut c_out),
+        Bf16Backend::NeonBfmmla => arch::run_bf16_neon_bfmmla(&p, a, b, &mut c_out),
+    }
+}
+
+/// `C[n×n] = bf16(A[n×k]) · bf16(Aᵀ)` accumulated in `f32` on
+/// [`Bf16Backend::detect`], computing only the upper triangle and mirroring it.
+///
+/// # Errors
+///
+/// Same shape/stride errors as [`ssyrk_tile`].
+pub fn bf16_syrk_tile(
+    n: usize,
+    k: usize,
+    a: &[f32],
+    a_rs: usize,
+    a_cs: usize,
+    c: &mut [f32],
+    c_rs: usize,
+) -> Result<(), SimdError> {
+    bf16_syrk_tile_with(Bf16Backend::detect(), n, k, a, a_rs, a_cs, c, c_rs)
+}
+
+/// [`bf16_syrk_tile`] on an explicit [`Bf16Backend`].
+///
+/// # Errors
+///
+/// As for [`bf16_syrk_tile`], plus [`SimdError::Bf16BackendUnavailable`] when
+/// `!backend.is_available()`.
+#[allow(clippy::too_many_arguments)]
+pub fn bf16_syrk_tile_with(
+    backend: Bf16Backend,
+    n: usize,
+    k: usize,
+    a: &[f32],
+    a_rs: usize,
+    a_cs: usize,
+    c: &mut [f32],
+    c_rs: usize,
+) -> Result<(), SimdError> {
+    let p = layout::Problem::validate(n, n, k, a, a_rs, a_cs, a, a_cs, a_rs, c, c_rs, false)?;
+    {
+        let mut c_out = arch::COut::from_slice(c, n, n, c_rs);
+        match backend {
+            Bf16Backend::Portable => gemm::bf16_syrk_upper(gemm::PortableBf16, &p, a, &mut c_out),
+            Bf16Backend::Avx512Bf16 => arch::run_bf16_syrk_avx512(&p, a, &mut c_out)?,
+            Bf16Backend::NeonBfmmla => arch::run_bf16_syrk_neon_bfmmla(&p, a, &mut c_out)?,
+        }
+    }
+    if n > 1 && k > 0 {
+        mirror_upper_to_lower(c, n, p.c_rs);
+    }
+    Ok(())
+}
+
+/// Scoped persistent-worker BF16 GEMM over disjoint `tm × tn` tiles on
+/// [`Bf16Backend::detect`].
+///
+/// # Errors
+///
+/// Shape/stride errors, [`SimdError::ZeroTileSize`], or
+/// [`SimdError::Bf16BackendUnavailable`].
+#[allow(clippy::too_many_arguments)]
+pub fn with_bf16_gemm_tiles<R, E>(
+    m: usize,
+    n: usize,
+    k: usize,
+    a: &[f32],
+    a_rs: usize,
+    a_cs: usize,
+    b: &[f32],
+    b_rs: usize,
+    b_cs: usize,
+    c: &mut [f32],
+    c_rs: usize,
+    accumulate: bool,
+    tm: usize,
+    tn: usize,
+    body: impl FnOnce(Bf16GemmTileSet) -> Result<R, E>,
+) -> Result<Result<R, E>, SimdError> {
+    with_bf16_gemm_tiles_with(
+        Bf16Backend::detect(),
+        m,
+        n,
+        k,
+        a,
+        a_rs,
+        a_cs,
+        b,
+        b_rs,
+        b_cs,
+        c,
+        c_rs,
+        accumulate,
+        tm,
+        tn,
+        body,
+    )
+}
+
+/// [`with_bf16_gemm_tiles`] on an explicit [`Bf16Backend`].
+///
+/// # Errors
+///
+/// As for [`with_bf16_gemm_tiles`].
+#[allow(clippy::too_many_arguments)]
+pub fn with_bf16_gemm_tiles_with<R, E>(
+    backend: Bf16Backend,
+    m: usize,
+    n: usize,
+    k: usize,
+    a: &[f32],
+    a_rs: usize,
+    a_cs: usize,
+    b: &[f32],
+    b_rs: usize,
+    b_cs: usize,
+    c: &mut [f32],
+    c_rs: usize,
+    accumulate: bool,
+    tm: usize,
+    tn: usize,
+    body: impl FnOnce(Bf16GemmTileSet) -> Result<R, E>,
+) -> Result<Result<R, E>, SimdError> {
+    let p = layout::Problem::validate(m, n, k, a, a_rs, a_cs, b, b_rs, b_cs, c, c_rs, accumulate)?;
+    if tm == 0 || tn == 0 {
+        return Err(SimdError::ZeroTileSize);
+    }
+    if !backend.is_available() {
+        return Err(SimdError::Bf16BackendUnavailable { backend });
+    }
+    let gate = std::sync::Arc::new(arch::ScopeGate::new());
+    let _guard = arch::ScopeGuard(std::sync::Arc::clone(&gate));
+    let tiles = Bf16GemmTileSet::new(backend, p, a, b, c, tm, tn, gate);
+    let outcome = body(tiles);
+    drop(_guard);
+    Ok(outcome)
+}
+
+/// Scoped persistent-worker BF16 Gram (`A · Aᵀ`) over disjoint upper-triangle
+/// `t_dim × t_dim` tiles on [`Bf16Backend::detect`].
+///
+/// # Errors
+///
+/// Shape/stride errors, [`SimdError::ZeroTileSize`],
+/// [`SimdError::Bf16BackendUnavailable`], or [`SimdError::Incomplete`].
+#[allow(clippy::too_many_arguments)]
+pub fn with_bf16_syrk_tiles<R, E>(
+    n: usize,
+    k: usize,
+    a: &[f32],
+    a_rs: usize,
+    a_cs: usize,
+    c: &mut [f32],
+    c_rs: usize,
+    t_dim: usize,
+    body: impl FnOnce(Bf16SyrkTileSet) -> Result<R, E>,
+) -> Result<Result<R, E>, SimdError> {
+    with_bf16_syrk_tiles_with(
+        Bf16Backend::detect(),
+        n,
+        k,
+        a,
+        a_rs,
+        a_cs,
+        c,
+        c_rs,
+        t_dim,
+        body,
+    )
+}
+
+/// [`with_bf16_syrk_tiles`] on an explicit [`Bf16Backend`].
+///
+/// # Errors
+///
+/// As for [`with_bf16_syrk_tiles`].
+#[allow(clippy::too_many_arguments)]
+pub fn with_bf16_syrk_tiles_with<R, E>(
+    backend: Bf16Backend,
+    n: usize,
+    k: usize,
+    a: &[f32],
+    a_rs: usize,
+    a_cs: usize,
+    c: &mut [f32],
+    c_rs: usize,
+    t_dim: usize,
+    body: impl FnOnce(Bf16SyrkTileSet) -> Result<R, E>,
+) -> Result<Result<R, E>, SimdError> {
+    let p = layout::Problem::validate(n, n, k, a, a_rs, a_cs, a, a_cs, a_rs, c, c_rs, false)?;
+    if t_dim == 0 {
+        return Err(SimdError::ZeroTileSize);
+    }
+    if !backend.is_available() {
+        return Err(SimdError::Bf16BackendUnavailable { backend });
+    }
+    let gate = std::sync::Arc::new(arch::ScopeGate::new());
+    let guard = arch::ScopeGuard(std::sync::Arc::clone(&gate));
+    let tiles = Bf16SyrkTileSet::new(backend, p, a, c, t_dim, gate);
+    let expected = tiles.count();
+    let tracker = tiles.clone();
+    let outcome = body(tiles);
+    drop(guard);
+    match outcome {
+        Ok(val) => {
+            let done = tracker.completed();
+            if done < expected {
+                return Err(SimdError::Incomplete { done, expected });
+            }
+            if n > 1 && k > 0 {
+                mirror_upper_to_lower(c, n, p.c_rs);
+            }
+            Ok(Ok(val))
+        }
+        Err(err) => Ok(Err(err)),
+    }
+}
+
+#[cfg(any(all(feature = "accelerate", target_os = "macos"), feature = "cblas"))]
+#[allow(clippy::too_many_arguments)]
+fn sgemm_blas_impl(
+    m: usize,
+    n: usize,
+    k: usize,
+    a: &[f32],
+    a_rs: usize,
+    a_cs: usize,
+    b: &[f32],
+    b_rs: usize,
+    b_cs: usize,
+    c: &mut [f32],
+    c_rs: usize,
+    accumulate: bool,
+) -> Result<(), SimdError> {
+    let p = layout::Problem::validate(m, n, k, a, a_rs, a_cs, b, b_rs, b_cs, c, c_rs, accumulate)?;
+    if m == 0 || n == 0 {
+        return Ok(());
+    }
+    if k == 0 {
+        gemm::zero_unless_accumulate(&p, c);
+        return Ok(());
+    }
+    let call = layout::BlasCall::from_problem(&p)?;
+    arch::cblas_sgemm(&call, a, b, c);
+    Ok(())
+}
+
+#[cfg(any(all(feature = "accelerate", target_os = "macos"), feature = "cblas"))]
+fn ssyrk_blas_impl(
+    n: usize,
+    k: usize,
+    a: &[f32],
+    a_rs: usize,
+    a_cs: usize,
+    c: &mut [f32],
+    c_rs: usize,
+) -> Result<(), SimdError> {
+    // `Aᵀ` is `a` with the strides swapped, so this is the GEMM
+    // `cblas_sgemm` would run for `A · Aᵀ`, validated the same way.
+    let p = layout::Problem::validate(n, n, k, a, a_rs, a_cs, a, a_cs, a_rs, c, c_rs, false)?;
+    if n == 0 {
+        return Ok(());
+    }
+    if k == 0 {
+        gemm::zero_unless_accumulate(&p, c);
+        return Ok(());
+    }
+    let call = layout::BlasCall::from_problem(&p)?;
+    arch::cblas_ssyrk_upper(&call, a, c);
+    mirror_upper_to_lower(c, n, p.c_rs);
+    Ok(())
 }
 
 /// `C[m×n] (+)= A[m×k] · B[k×n]` through Accelerate's `cblas_sgemm`.
@@ -484,17 +1219,7 @@ pub fn sgemm_accelerate(
     c_rs: usize,
     accumulate: bool,
 ) -> Result<(), SimdError> {
-    let p = layout::Problem::validate(m, n, k, a, a_rs, a_cs, b, b_rs, b_cs, c, c_rs, accumulate)?;
-    if m == 0 || n == 0 {
-        return Ok(());
-    }
-    if k == 0 {
-        gemm::zero_unless_accumulate(&p, c);
-        return Ok(());
-    }
-    let call = layout::BlasCall::from_problem(&p)?;
-    arch::accelerate_sgemm(&call, a, b, c);
-    Ok(())
+    sgemm_blas_impl(m, n, k, a, a_rs, a_cs, b, b_rs, b_cs, c, c_rs, accumulate)
 }
 
 /// `C[n×n] = A[n×k] · Aᵀ` through Accelerate's `cblas_ssyrk`, every element
@@ -525,20 +1250,64 @@ pub fn ssyrk_accelerate(
     c: &mut [f32],
     c_rs: usize,
 ) -> Result<(), SimdError> {
-    // `Aᵀ` is `a` with the strides swapped, so this is the GEMM
-    // `sgemm_accelerate` would run for `A · Aᵀ`, validated the same way.
-    let p = layout::Problem::validate(n, n, k, a, a_rs, a_cs, a, a_cs, a_rs, c, c_rs, false)?;
-    if n == 0 {
-        return Ok(());
-    }
-    if k == 0 {
-        gemm::zero_unless_accumulate(&p, c);
-        return Ok(());
-    }
-    let call = layout::BlasCall::from_problem(&p)?;
-    arch::accelerate_ssyrk_upper(&call, a, c);
-    mirror_upper_to_lower(c, n, p.c_rs);
-    Ok(())
+    ssyrk_blas_impl(n, k, a, a_rs, a_cs, c, c_rs)
+}
+
+/// `C[m×n] (+)= A[m×k] · B[k×n]` through the linked vendor CBLAS `cblas_sgemm`
+/// (OpenBLAS, BLIS, MKL, or Accelerate on macOS).
+///
+/// The arguments, BLAS-addressable layout requirements, non-exact determinism
+/// contract, and error behavior match `sgemm_accelerate`. Call it once per
+/// whole problem, not from inside a parallel tile loop, because vendor CBLAS
+/// libraries thread internally.
+///
+/// # Errors
+///
+/// The [`sgemm_tile`] shape errors, [`SimdError::UnsupportedLayout`], and
+/// [`SimdError::DimensionTooLarge`] when a dimension or leading dimension
+/// exceeds `i32::MAX`. `C` is unmodified on error.
+#[cfg(feature = "cblas")]
+#[allow(clippy::too_many_arguments)]
+pub fn sgemm_cblas(
+    m: usize,
+    n: usize,
+    k: usize,
+    a: &[f32],
+    a_rs: usize,
+    a_cs: usize,
+    b: &[f32],
+    b_rs: usize,
+    b_cs: usize,
+    c: &mut [f32],
+    c_rs: usize,
+    accumulate: bool,
+) -> Result<(), SimdError> {
+    sgemm_blas_impl(m, n, k, a, a_rs, a_cs, b, b_rs, b_cs, c, c_rs, accumulate)
+}
+
+/// `C[n×n] = A[n×k] · Aᵀ` through the linked vendor CBLAS `cblas_ssyrk`,
+/// every element written.
+///
+/// `A` is addressed as in [`sgemm_cblas`], and `C` is row-major with row
+/// stride `c_rs >= n`. What `C` held is never read. `cblas_ssyrk` computes the
+/// upper triangle (`j >= i`), about half the multiply-adds of `A · Aᵀ`, and
+/// each value below the diagonal is copied from its mirror so `C` is exactly
+/// symmetric.
+///
+/// # Errors
+///
+/// [`sgemm_cblas`]'s, for the product `A · Aᵀ`. `C` is unmodified on error.
+#[cfg(feature = "cblas")]
+pub fn ssyrk_cblas(
+    n: usize,
+    k: usize,
+    a: &[f32],
+    a_rs: usize,
+    a_cs: usize,
+    c: &mut [f32],
+    c_rs: usize,
+) -> Result<(), SimdError> {
+    ssyrk_blas_impl(n, k, a, a_rs, a_cs, c, c_rs)
 }
 
 /// `c[i, j] = c[j, i]` for every `j < i` of the `n × n` matrix with row
@@ -549,7 +1318,6 @@ pub fn ssyrk_accelerate(
 /// collide in cache (M5 Pro, 2026-10-08,
 /// `bench/results/2026-10-08-cpu-hot-paths/probes/mirror.txt`). Only copies,
 /// so the tiling changes no bit.
-#[cfg(all(feature = "accelerate", target_os = "macos"))]
 fn mirror_upper_to_lower(c: &mut [f32], n: usize, ldc: usize) {
     const TILE: usize = 16;
     for ib in (0..n).step_by(TILE) {
@@ -1277,4 +2045,83 @@ pub fn scale_heads_append(
     }
     arch::scale_heads_append(attn, gates, head_dim, dst);
     Ok(())
+}
+
+#[cfg(test)]
+mod sha256_tests {
+    use super::{sha256_compress_blocks, sha256_unit, Sha256Unit};
+
+    const INITIAL: [u32; 8] = [
+        0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+        0x5be0cd19,
+    ];
+
+    /// `message` padded to whole blocks (FIPS 180-4, 5.1.1).
+    fn padded(message: &[u8]) -> Vec<[u8; 64]> {
+        let mut bytes = message.to_vec();
+        bytes.push(0x80);
+        while bytes.len() % 64 != 56 {
+            bytes.push(0);
+        }
+        bytes.extend_from_slice(&((message.len() as u64) * 8).to_be_bytes());
+        bytes.as_chunks::<64>().0.to_vec()
+    }
+
+    /// The FIPS 180-2 appendix B one- and two-block messages, through the
+    /// hardware unit when there is one, all blocks at once and one at a time.
+    #[test]
+    fn the_hardware_unit_gives_the_fips_digests() {
+        let cases: [(&[u8], [u32; 8]); 2] = [
+            (
+                b"abc",
+                [
+                    0xba7816bf, 0x8f01cfea, 0x414140de, 0x5dae2223, 0xb00361a3, 0x96177a9c,
+                    0xb410ff61, 0xf20015ad,
+                ],
+            ),
+            (
+                b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq",
+                [
+                    0x248d6a61, 0xd20638b8, 0xe5c02693, 0x0c3e6039, 0xa33ce459, 0x64ff2167,
+                    0xf6ecedd4, 0x19db06c1,
+                ],
+            ),
+        ];
+        for (message, digest) in cases {
+            let blocks = padded(message);
+            let mut whole = INITIAL;
+            let ran = sha256_compress_blocks(&mut whole, &blocks);
+            assert_eq!(ran, sha256_unit() != Sha256Unit::None);
+            if !ran {
+                assert_eq!(whole, INITIAL, "a declined call touched the state");
+                continue;
+            }
+            assert_eq!(whole, digest, "{:?}", std::str::from_utf8(message));
+            let mut stepped = INITIAL;
+            for block in &blocks {
+                assert!(sha256_compress_blocks(
+                    &mut stepped,
+                    std::slice::from_ref(block)
+                ));
+            }
+            assert_eq!(stepped, digest);
+        }
+    }
+
+    /// No blocks leave the state as it was on every unit.
+    #[test]
+    fn no_blocks_change_nothing() {
+        let mut state = INITIAL;
+        sha256_compress_blocks(&mut state, &[]);
+        assert_eq!(state, INITIAL);
+    }
+
+    /// Every Apple silicon Mac has `FEAT_SHA256`, so there the hardware path is
+    /// the one that runs, not a decline.
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    #[test]
+    fn apple_silicon_runs_the_arm_unit() {
+        assert_eq!(sha256_unit(), Sha256Unit::ArmSha2);
+        assert_eq!(sha256_unit().name(), "aarch64 sha2");
+    }
 }

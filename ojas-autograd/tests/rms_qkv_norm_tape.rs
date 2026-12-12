@@ -13,7 +13,7 @@
 //!   gradient and no caller has to discard one.
 //! - A variable that is not on the tape is refused and pushes nothing.
 
-use ojas_autograd::{central_diff, gradients_match, Tape, Var};
+use ojas_autograd::{central_diff, gradients_match, Grad, Tape, Var};
 use ojas_core::{Backend, BackendFloat, BackendModule, Budget, Numerics, OjasError, Tensor};
 use ojas_cpu::CpuBackend;
 use ojas_test_support::vals::vals;
@@ -149,19 +149,23 @@ fn the_tape_chains_the_rms_norm_backward_on_every_leg() {
         let mut tape = Tape::new(be.clone());
         let v = leaves(&mut tape, &k);
         let z = net(&mut tape, &v, weighted);
-        tape.backward(z).unwrap();
+        let seed =
+            Tensor::from_f32(&[1.0; RN], tape.value(z).unwrap().shape(), be.budget()).unwrap();
+        tape.backward_with_grad(z, seed).unwrap();
         let names = ["q", "k", "v", "q_weight", "k_weight", "r"];
         for (i, name) in names.iter().enumerate() {
             // A weightless call leaves the Q and K weight leaves untouched.
             if !weighted && (i == 3 || i == 4) {
                 assert!(
-                    tape.grad(v[i]).is_none(),
+                    matches!(tape.grad(v[i]).unwrap(), Grad::NotComputed),
                     "{name} took a gradient from a weightless call"
                 );
                 continue;
             }
             let got = tape
                 .grad(v[i])
+                .unwrap()
+                .present()
                 .unwrap_or_else(|| panic!("{name} takes a gradient"));
             assert_eq!(got.shape(), want[i].shape(), "{name} weighted {weighted}");
             assert_eq!(bits(got), bits(&want[i]), "{name} weighted {weighted}");
@@ -206,7 +210,8 @@ fn the_tapes_rms_qkv_gradients_match_central_differences() {
     let mut tape = Tape::new(be.clone());
     let v = leaves(&mut tape, &k);
     let z = net(&mut tape, &v, true);
-    tape.backward(z).unwrap();
+    let seed = Tensor::from_f32(&[1.0; RN], tape.value(z).unwrap().shape(), be.budget()).unwrap();
+    tape.backward_with_grad(z, seed).unwrap();
     let flat: Vec<f64> = k
         .iter()
         .flat_map(|t| t.to_f32_vec().unwrap())
@@ -217,7 +222,13 @@ fn the_tapes_rms_qkv_gradients_match_central_differences() {
     let mut at = 0;
     let names = ["q", "k", "v", "q_weight", "k_weight", "r"];
     for (var, name) in v.iter().zip(names) {
-        let got = tape.grad(*var).unwrap().to_f32_vec().unwrap();
+        let got = tape
+            .grad(*var)
+            .unwrap()
+            .present()
+            .unwrap()
+            .to_f32_vec()
+            .unwrap();
         // The RMSNorm's reciprocal square root is an `f32` computation, so
         // these are the tolerances `tests/gradcheck.rs` holds it to.
         gradients_match(&got, &numeric[at..at + got.len()], 2e-3, 2e-2)
@@ -233,19 +244,18 @@ fn a_variable_off_the_tape_is_refused_and_pushes_nothing() {
     let mut tape = Tape::new(be.clone());
     let v = leaves(&mut tape, &k);
     let before = tape.value(v[5]).unwrap().shape().to_vec();
-    match tape.rms_qkv_norm(Var(99), v[1], v[2], None, None, EPS) {
+    let mut other = Tape::new(be.clone());
+    let ghost = other.leaf(k[0].clone()).unwrap();
+    match tape.rms_qkv_norm(ghost, v[1], v[2], None, None, EPS) {
         Err(OjasError::OutOfRange { op, .. }) => assert_eq!(op, "Tape::rms_qkv_norm"),
         other => panic!("expected OutOfRange, got {other:?}"),
     }
     // A weight that is not on the tape is refused the same way, and neither
     // refusal leaves a node behind.
-    match tape.rms_qkv_norm(v[0], v[1], v[2], Some(Var(99)), None, EPS) {
+    match tape.rms_qkv_norm(v[0], v[1], v[2], Some(ghost), None, EPS) {
         Err(OjasError::OutOfRange { op, .. }) => assert_eq!(op, "Tape::rms_qkv_norm"),
         other => panic!("expected OutOfRange, got {other:?}"),
     }
-    assert!(
-        tape.value(Var(6)).is_err(),
-        "a refused record pushed a node"
-    );
+    assert_eq!(tape.len(), 6, "a refused record pushed a node");
     assert_eq!(tape.value(v[5]).unwrap().shape(), before);
 }

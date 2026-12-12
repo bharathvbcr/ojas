@@ -368,7 +368,11 @@ fn adv2_a1_read_failing_after_observation_defers_exactly_once() {
     let r = a.sync();
     assert!(matches!(r, Err(OjasError::Backend { .. })), "{r:?}");
     let id = CAST.fault_id();
-    assert_eq!(a.ctx.take_faults(), (1u64 << (id - 1), id), "deferred once");
+    assert_eq!(
+        a.ctx.take_faults(),
+        (1u128 << (id - 1), id),
+        "deferred once"
+    );
     assert_eq!(a.ctx.take_faults(), (0, 0));
 }
 
@@ -383,7 +387,7 @@ fn adv2_a4_refusal_consumes_exactly_the_entry_and_records_nothing() {
     let before = bits_of(&gpu, &o.p);
     let id = CAST.fault_id();
 
-    gpu.ctx.defer_faults(1u64 << (id - 1), id);
+    gpu.ctx.defer_faults(1u128 << (id - 1), id);
     let (s0, live0, rb0) = (
         gpu.ctx.stats(),
         budget.live_bytes().unwrap(),
@@ -464,20 +468,20 @@ fn adv2_a4_sticky_error_leaves_the_deferred_entry() {
 fn adv2_a5_fault_error_survives_garbage_pairs() {
     let budget = Budget::new(1 << 22);
     let gpu = WgpuBackend::open(budget.clone()).expect("wgpu adapter");
-    let pairs: &[(u64, u32)] = &[
+    let pairs: &[(u128, u32)] = &[
         (0, 1),
         // The last name in the op table, then the first id past it.
         (0, OP_NAMES.len() as u32),
         (0, OP_NAMES.len() as u32 + 1),
-        (0, 64),
-        (0, 65),
+        (0, 128),
+        (0, 129),
         (0, u32::MAX),
         (1, 0),
-        (u64::MAX, 0),
-        (1 << 63, 0),
-        (u64::MAX, 1),
-        (u64::MAX, 65),
-        (u64::MAX, u32::MAX),
+        (u128::MAX, 0),
+        (1 << 127, 0),
+        (u128::MAX, 1),
+        (u128::MAX, 129),
+        (u128::MAX, u32::MAX),
         (1 << 2, 9),
     ];
     for &(bits, first) in pairs {

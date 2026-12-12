@@ -230,7 +230,7 @@ fn a_tape_refuses_cached_attention_and_records_nothing() {
     }
     // Only the two leaves are on the tape.
     let next = Graph::param(&mut tape, &q).unwrap();
-    assert_eq!(next.0, 2);
+    assert_eq!(next.index(), 2);
 }
 
 #[test]
@@ -573,7 +573,10 @@ fn check_block_gradients(window: Option<usize>) {
     };
     let out = block(&mut tape, &spec, &p, &vars[0], Some(&vars[1]), &rope, B).unwrap();
     let loss = tape.mul(out.x, vars[16]).unwrap();
-    tape.backward(loss).unwrap();
+    let loss_shape = tape.value(loss).unwrap().shape().to_vec();
+    let loss_n = tape.value(loss).unwrap().num_elements().unwrap();
+    let ones = Tensor::from_f32(&vec![1.0; loss_n], &loss_shape, tape.backend().budget()).unwrap();
+    tape.backward_with_grad(loss, ones).unwrap();
 
     // The f64 reference agrees with the f32 forward.
     let got: f64 = tape
@@ -619,7 +622,13 @@ fn check_block_gradients(window: Option<usize>) {
             Ok(block_ref(&all, &cos, &sin, window))
         })
         .unwrap();
-        let analytic = tape.grad(vars[i]).unwrap().to_f32_vec().unwrap();
+        let analytic = tape
+            .grad(vars[i])
+            .unwrap()
+            .present()
+            .unwrap()
+            .to_f32_vec()
+            .unwrap();
         gradients_match(&analytic, &numeric, 2e-3, 2e-2).unwrap_or_else(|e| panic!("{name}: {e}"));
     }
 }
@@ -950,8 +959,11 @@ fn eval_and_tape_run_grouped_query_attention() {
     let tape_logits = tape.value(y).unwrap().to_f32_vec().unwrap();
     assert_eq!(tape_logits, got);
     let k_proj = p.blocks[0].k_proj;
-    tape.backward(y).unwrap();
-    let gk = tape.grad(k_proj).unwrap();
+    let y_shape = tape.value(y).unwrap().shape().to_vec();
+    let y_n = tape.value(y).unwrap().num_elements().unwrap();
+    let ones = Tensor::from_f32(&vec![1.0; y_n], &y_shape, tape.backend().budget()).unwrap();
+    tape.backward_with_grad(y, ones).unwrap();
+    let gk = tape.grad(k_proj).unwrap().present().unwrap();
     assert_eq!(gk.shape(), tape.value(k_proj).unwrap().shape());
     assert!(gk.to_f32_vec().unwrap().iter().any(|v| *v != 0.0));
 }

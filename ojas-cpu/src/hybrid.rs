@@ -170,17 +170,35 @@ pub(crate) fn conv1d_silu_backward(
 }
 
 /// `1 / sqrt(sum_sq / dim + eps)` of one row, refusing a non-finite one
-/// (the RMSNorm rule).
+/// (the RMSNorm rule). Accumulates in `f32` on the normal fast path so
+/// finite rows keep bit-identical results, and falls back to `f64`
+/// accumulation when `f32` sum-of-squares overflows on large finite rows.
 fn rstd(op: &'static str, row: &[f32], eps: f32) -> Result<f32, OjasError> {
     let mut sum_sq = 0.0f32;
     for &v in row {
         sum_sq += v * v;
     }
     let denom = sum_sq / row.len() as f32 + eps;
-    if !(denom.is_finite() && denom > 0.0) {
+    if denom.is_finite() {
+        if denom <= 0.0 {
+            return Err(nonfinite(op));
+        }
+        let r = 1.0 / denom.sqrt();
+        if !r.is_finite() {
+            return Err(nonfinite(op));
+        }
+        return Ok(r);
+    }
+    let mut sum_sq64 = 0.0f64;
+    for &v in row {
+        let v = f64::from(v);
+        sum_sq64 += v * v;
+    }
+    let denom64 = sum_sq64 / row.len() as f64 + f64::from(eps);
+    if !(denom64.is_finite() && denom64 > 0.0) {
         return Err(nonfinite(op));
     }
-    let r = 1.0 / denom.sqrt();
+    let r = (1.0 / denom64.sqrt()) as f32;
     if !r.is_finite() {
         return Err(nonfinite(op));
     }
@@ -482,4 +500,69 @@ pub(crate) fn gdn_log_decay_backward(
         Ok(())
     })?;
     Ok((da, dlog, ddt))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::CpuBackend;
+    use ojas_core::{BackendModule, Budget, OjasError, Tensor};
+
+    #[test]
+    fn gated_rms_handles_large_finite_magnitudes_and_refuses_nonfinite() {
+        let budget = Budget::new(1 << 22);
+        let cpu = CpuBackend::new(budget.clone());
+        let dim = 16usize;
+        let rows = 2usize;
+        let base_x: Vec<f32> = (0..rows * dim)
+            .map(|i| ((i as f32 * 0.37).sin()) + 0.1)
+            .collect();
+        let z_data: Vec<f32> = (0..rows * dim).map(|i| (i as f32 * 0.23).cos()).collect();
+        let w_data: Vec<f32> = (0..dim).map(|i| 0.5 + 0.05 * i as f32).collect();
+        let gy_data: Vec<f32> = (0..rows * dim).map(|i| (i as f32 * 0.41).sin()).collect();
+        let z = Tensor::from_f32(&z_data, &[rows, dim], &budget).unwrap();
+        let w = Tensor::from_f32(&w_data, &[dim], &budget).unwrap();
+        let gy = Tensor::from_f32(&gy_data, &[rows, dim], &budget).unwrap();
+
+        for &mag in &[1e19f32, 1e25f32, 1e37f32] {
+            let x_data: Vec<f32> = base_x.iter().map(|&v| v * mag).collect();
+            let x = Tensor::from_f32(&x_data, &[rows, dim], &budget).unwrap();
+            let y = cpu.gated_rms_norm_forward(&x, &z, &w, 1e-6).unwrap();
+            let y_slice = y.f32_slice().unwrap();
+            assert!(
+                y_slice.iter().all(|v| v.is_finite()) && y_slice.iter().any(|v| v.abs() > 1e-3),
+                "mag {mag}: unexpected forward output"
+            );
+            let grads = cpu.gated_rms_norm_backward(&x, &z, &w, &gy, 1e-6).unwrap();
+            assert!(grads
+                .input
+                .f32_slice()
+                .unwrap()
+                .iter()
+                .all(|v| v.is_finite()));
+            assert!(grads
+                .gate
+                .f32_slice()
+                .unwrap()
+                .iter()
+                .all(|v| v.is_finite()));
+            assert!(grads
+                .weight
+                .f32_slice()
+                .unwrap()
+                .iter()
+                .all(|v| v.is_finite()));
+        }
+
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut x_data = base_x.clone();
+            x_data[3] = bad;
+            let x = Tensor::from_f32(&x_data, &[rows, dim], &budget).unwrap();
+            let err = cpu.gated_rms_norm_forward(&x, &z, &w, 1e-6).unwrap_err();
+            assert!(matches!(err, OjasError::NonFinite { .. }), "{err:?}");
+            let err = cpu
+                .gated_rms_norm_backward(&x, &z, &w, &gy, 1e-6)
+                .unwrap_err();
+            assert!(matches!(err, OjasError::NonFinite { .. }), "{err:?}");
+        }
+    }
 }

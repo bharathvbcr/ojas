@@ -11,7 +11,9 @@ use ojas_io::sha256::open_sha256_hex;
 use ojas_model::qwen35::adapters::BaseIdentity;
 use ojas_model::qwen35::{DeviceHooks, LoraInit, OpenConfig, TapeStepProvider};
 use ojas_model::{ActivationCheckpoint, DEFAULT_CE_CHUNK};
-use ojas_train::lappi::step::{BankMode, RowTargets, SequenceJob, StepError, StepProvider};
+use ojas_train::lappi::step::{
+    BankMode, RowBatch, RowTargets, SequenceJob, StepError, StepProvider,
+};
 use qwen35_common::lora::*;
 use qwen35_common::*;
 
@@ -28,6 +30,7 @@ fn base_identity() -> BaseIdentity {
         file_name: BASE_FILE.to_string(),
         sha256: sha,
         quantizer: None,
+        shards: Vec::new(),
     }
 }
 
@@ -36,6 +39,7 @@ fn open(widest: usize, nonzero_b: bool) -> P {
         spec: spec(),
         prefix: PREFIX.to_string(),
         base_path: dir().join(BASE_FILE),
+        base_file: None,
         base_id: base_identity(),
         linears: DType::F32,
         table: DType::F32,
@@ -48,13 +52,15 @@ fn open(widest: usize, nonzero_b: bool) -> P {
         targets: targets(),
         adapters: fixture_sites(&lora_file(), nonzero_b),
     };
-    TapeStepProvider::open_lora(
+    let mut provider = TapeStepProvider::open_lora(
         CpuBackend::new(Budget::new(u64::MAX)),
         DeviceHooks::default(),
         cfg,
         lora,
     )
-    .unwrap()
+    .unwrap();
+    provider.set_row_batch(RowBatch::Auto);
+    provider
 }
 
 fn make_tokens(seed: u32, len: usize, vocab: usize) -> Vec<u32> {
@@ -93,7 +99,11 @@ fn accumulate_batch_b1_is_bit_identical_to_accumulate() {
     let grads_seq = p_seq.read_gradients().unwrap();
 
     let mut p_bat = open(seq_len, true);
-    let loss_bat = p_bat.accumulate_batch(&[job], BankMode::Overwrite).unwrap();
+    let losses_bat = p_bat
+        .accumulate_batch(&[job], BankMode::Overwrite, None)
+        .unwrap();
+    assert_eq!(losses_bat.len(), 1);
+    let loss_bat = losses_bat[0];
     let grads_bat = p_bat.read_gradients().unwrap();
 
     assert_eq!(loss_seq.to_bits(), loss_bat.to_bits());
@@ -144,7 +154,11 @@ fn accumulate_batch_b2_and_b4_match_sequential_accumulate() {
         let grads_seq = p_seq.read_gradients().unwrap();
 
         let mut p_bat = open(seq_len, true);
-        let loss_bat = p_bat.accumulate_batch(&jobs, BankMode::Overwrite).unwrap();
+        let losses_bat = p_bat
+            .accumulate_batch(&jobs, BankMode::Overwrite, None)
+            .unwrap();
+        assert_eq!(losses_bat.len(), batch_size);
+        let loss_bat: f64 = losses_bat.iter().sum();
         let grads_bat = p_bat.read_gradients().unwrap();
 
         let loss_diff = (loss_seq - loss_bat).abs();
@@ -181,7 +195,7 @@ fn accumulate_batch_refuses_invalid_batches() {
 
     // Empty slice refused.
     assert!(matches!(
-        p.accumulate_batch(&[], BankMode::Overwrite),
+        p.accumulate_batch(&[], BankMode::Overwrite, None),
         Err(StepError::Contract(_))
     ));
 
@@ -205,11 +219,11 @@ fn accumulate_batch_refuses_invalid_batches() {
         hidden_at: &[],
     };
     assert!(matches!(
-        p.accumulate_batch(&[j1, j2], BankMode::Overwrite),
+        p.accumulate_batch(&[j1, j2], BankMode::Overwrite, None),
         Err(StepError::Contract(_))
     ));
 
-    // Non-empty hidden_at refused.
+    // Non-empty hidden_at without external callback is refused.
     let j_hidden = SequenceJob {
         tokens: &t4,
         rows: RowTargets {
@@ -220,22 +234,7 @@ fn accumulate_batch_refuses_invalid_batches() {
         hidden_at: &[0],
     };
     assert!(matches!(
-        p.accumulate_batch(&[j_hidden], BankMode::Overwrite),
-        Err(StepError::Contract(_))
-    ));
-
-    // Heterogeneous scale refused.
-    let j_scale2 = SequenceJob {
-        tokens: &t4,
-        rows: RowTargets {
-            positions: &pos4,
-            targets: &y4,
-            scale: 0.5,
-        },
-        hidden_at: &[],
-    };
-    assert!(matches!(
-        p.accumulate_batch(&[j1, j_scale2], BankMode::Overwrite),
+        p.accumulate_batch(&[j_hidden], BankMode::Overwrite, None),
         Err(StepError::Contract(_))
     ));
 }

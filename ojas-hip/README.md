@@ -10,6 +10,8 @@ It is feature-gated under `--features hip` and is disabled in the default worksp
 
 ```mermaid
 flowchart TD
+    accTitle: ojas-hip compilation gate and memory copy probe lifecycle
+    accDescr: Checks whether the hip feature is enabled, immediately returning DeviceError NotCompiled when disabled, or initializing HIP, allocating buffers, running an async host-device copy probe with a 30-second timeout, and freeing or leaking resources on timeout.
     Init["HipDevice::open()"] --> CheckFeature{"Is 'hip' feature flag enabled?"}
     
     CheckFeature -->|"No (Default Build)"| NotCompiled["Return Err(DeviceError::NotCompiled)\n(Strict refusal; never CPU fallback)"]

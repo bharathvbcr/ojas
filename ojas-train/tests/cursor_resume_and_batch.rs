@@ -126,13 +126,18 @@ impl StepProvider for CountingBatchProvider {
         self.single_calls.fetch_add(1, Ordering::Relaxed);
         self.inner.accumulate(job, mode, external)
     }
+    fn batch_rows(&mut self, width: usize, want: usize) -> Result<usize, StepError> {
+        let _ = width;
+        Ok(want)
+    }
     fn accumulate_batch(
         &mut self,
         jobs: &[SequenceJob<'_>],
         mode: BankMode,
-    ) -> Result<f64, StepError> {
+        external: Option<&mut HiddenGrad<'_>>,
+    ) -> Result<Vec<f64>, StepError> {
         self.batch_calls.fetch_add(1, Ordering::Relaxed);
-        self.inner.accumulate_batch(jobs, mode)
+        self.inner.accumulate_batch(jobs, mode, external)
     }
     fn grad_sq_norm(&mut self) -> Result<f64, StepError> {
         self.inner.grad_sq_norm()
