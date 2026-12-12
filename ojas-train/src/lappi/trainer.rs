@@ -651,6 +651,11 @@ pub struct ResumeState {
     pub steps: Vec<StepRecord>,
     pub channel_log: Vec<(String, Vec<f64>)>,
     pub consumed_digest: String,
+    /// The context the checkpoint's provider directory was written under: its own step, seed,
+    /// epoch and consumed digest, as `trainer.json` records them. [`ResumeState::advance_to_epoch`]
+    /// moves the position (epoch, index, digest) and never this, so a resume hands the provider
+    /// the context its files record, not the next epoch's.
+    pub provider_context: CheckpointContext,
     pub host_entries: Vec<ParamSpec>,
     pub host_values: Vec<Vec<f32>>,
     /// Each host entry's moments and its own AdamW step count.
@@ -1074,15 +1079,8 @@ where
                 "the checkpoint's host parameters describe a different head".into(),
             ));
         }
-        provider.load_state_with(
-            &r.dir.join("provider"),
-            &CheckpointContext {
-                optimizer_step: r.optimizer_step,
-                seed: r.seed,
-                epoch: r.epoch,
-                consumed_digest: r.consumed_digest.clone(),
-            },
-        )?;
+        r.check_provider_context()?;
+        provider.load_state_with(&r.dir.join("provider"), &r.provider_context)?;
         if provider.step_count() != r.optimizer_step {
             return Err(TrainError::Refused(format!(
                 "the provider's restored step count is {} but the checkpoint is at step {}",
@@ -1551,7 +1549,9 @@ pub struct EpochSource<I> {
 /// last. Epoch `e`'s data is `source(e)`, drawn by the caller from (seed, `e`); between epochs the
 /// epoch-end checkpoint is read back and moved on with [`ResumeState::advance_to_epoch`], so the
 /// step count, the moments, the loss log and the consumed digest continue and the schedule (whose
-/// `total_steps` covers all epochs) is one cosine over the run, never restarted. A resume
+/// `total_steps` covers all epochs) is one cosine over the run, never restarted. The provider
+/// loads that checkpoint under the context it was written in
+/// ([`ResumeState::provider_context`]: the finished epoch and its digest), not the next epoch's. A resume
 /// checkpoint from the middle of epoch `k` continues into epoch `k` and on to the end; one cut at
 /// the very end of an epoch moves straight on to the next.
 ///
@@ -2031,8 +2031,9 @@ fn read_decay(sched: &Value, path: &Path) -> Result<Decay, TrainError> {
 impl ResumeState {
     /// Move a checkpoint taken at the end of epoch `self.epoch` to the start of `epoch`, the
     /// next one: position 0, the consumed digest chained onto the finished epoch's. Everything
-    /// else (step count, loss log, host moments, the provider directory) is carried as it is, so
-    /// the schedule and the optimizer continue where the last epoch stopped.
+    /// else (step count, loss log, host moments, the provider directory and the context it was
+    /// written under, [`ResumeState::provider_context`]) is carried as it is, so the schedule and
+    /// the optimizer continue where the last epoch stopped.
     ///
     /// `epoch_batches` is how many batches epoch `self.epoch` has, from the caller's plan; the
     /// loop cannot know it (a truncated source also ends with `DataExhausted`). It is refused
@@ -2081,6 +2082,47 @@ impl ResumeState {
         self.epoch = epoch;
         self.next_index = 0;
         Ok(self)
+    }
+
+    /// Refuse a resume whose provider context is not one this position can stand on. Two shapes
+    /// are accepted: the checkpoint's own (the same epoch and consumed digest), and, after
+    /// [`ResumeState::advance_to_epoch`], the epoch-end checkpoint's of the epoch just before,
+    /// at position 0 of this one, with this epoch's digest chained onto it. Anything else (a
+    /// position moved by hand, a context of another step or seed) is refused before the provider
+    /// is touched; the provider then checks its own record against the context.
+    fn check_provider_context(&self) -> Result<(), TrainError> {
+        let c = &self.provider_context;
+        if c.optimizer_step != self.optimizer_step || c.seed != self.seed {
+            return Err(TrainError::Refused(format!(
+                "the checkpoint's provider files were written at step {} under seed {}, but the \
+                 resume is at step {} under seed {}",
+                c.optimizer_step, c.seed, self.optimizer_step, self.seed
+            )));
+        }
+        if c.epoch == self.epoch {
+            if c.consumed_digest == self.consumed_digest {
+                return Ok(());
+            }
+            return Err(TrainError::Refused(format!(
+                "the checkpoint's provider files were written in epoch {} under another consumed \
+                 digest than the resume position's",
+                c.epoch
+            )));
+        }
+        let advanced = c.epoch.checked_add(1) == Some(self.epoch)
+            && self.next_index == 0
+            && self.epoch_link.as_ref().is_some_and(|l| {
+                l.digest == c.consumed_digest && l.prefix().hexdigest() == self.consumed_digest
+            });
+        if advanced {
+            return Ok(());
+        }
+        Err(TrainError::Refused(format!(
+            "the resume is at epoch {} index {} but the checkpoint's provider files were written \
+             in epoch {}; a checkpoint crosses into the next epoch only from that epoch's end, \
+             through ResumeState::advance_to_epoch",
+            self.epoch, self.next_index, c.epoch
+        )))
     }
 
     /// Read `ckpt_dir` (one `ckpt-<step>` directory), checking every recorded digest.
@@ -2291,23 +2333,33 @@ impl ResumeState {
                 p.display()
             )));
         }
+        let optimizer_step = as_u64(&v, "optimizer_step", p)?;
+        let seed = as_u64(&v, "seed", p)?;
+        let consumed_digest = field(&v, "consumed_digest", p)?
+            .as_str()
+            .map_err(|_| TrainError::Refused("consumed_digest".into()))?
+            .to_string();
         let state = Self {
             dir: ckpt_dir.to_path_buf(),
             epoch,
             epochs,
             epoch_link,
             next_index: as_u64(&v, "next_index", p)?,
-            optimizer_step: as_u64(&v, "optimizer_step", p)?,
-            seed: as_u64(&v, "seed", p)?,
+            optimizer_step,
+            seed,
             schedule,
             grad_accum,
             loss_log,
             steps,
             channel_log,
-            consumed_digest: field(&v, "consumed_digest", p)?
-                .as_str()
-                .map_err(|_| TrainError::Refused("consumed_digest".into()))?
-                .to_string(),
+            // The provider files were written by this same checkpoint, under its own position.
+            provider_context: CheckpointContext {
+                optimizer_step,
+                seed,
+                epoch,
+                consumed_digest: consumed_digest.clone(),
+            },
+            consumed_digest,
             host_entries,
             host_values,
             host_state,
