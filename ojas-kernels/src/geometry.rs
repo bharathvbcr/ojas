@@ -491,6 +491,19 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
         "gemm_tn_big",
         GridKind::Exact("gemm_grid axes are the real tile counts"),
     ),
+    // gemm_coop.wgsl: 64x64 cooperative-matrix tiles; grid is ceil(N/64) x ceil(M/64).
+    (
+        "gemm_nt_coop",
+        GridKind::Exact("gemm_coop_grid axes are the real tile counts"),
+    ),
+    (
+        "gemm_nn_coop",
+        GridKind::Exact("gemm_coop_grid axes are the real tile counts"),
+    ),
+    (
+        "gemm_tn_coop",
+        GridKind::Exact("gemm_coop_grid axes are the real tile counts"),
+    ),
     // fault.wgsl.
     ("fault_hold", GridKind::Single("one workgroup, (1, 1, 1)")),
 ];
@@ -501,6 +514,47 @@ pub const GEMM_TILE: u32 = 64;
 /// Edge of the register-blocked tile (`gemm_*_big`), used when both output
 /// sides are at least this long; below that most of its lanes would idle.
 pub const GEMM_BIG_TILE: u32 = 128;
+
+/// Edge of the square output tile one cooperative-matrix GEMM workgroup owns.
+pub const GEMM_COOP_TILE: u32 = 64;
+
+/// Minimum `K` dimension for cooperative-matrix GEMM dispatch.
+pub const GEMM_COOP_MIN_K: usize = 16;
+
+/// Workgroup storage bytes required by `gemm_coop.wgsl` (`4096 * sizeof(f32)`).
+pub const GEMM_COOP_SHARED_BYTES: u32 = 4096 * 4;
+
+/// Workgroup invocation count of `gemm_coop.wgsl` (4 subgroups of 32 lanes).
+pub const GEMM_COOP_THREADS: u32 = 128;
+
+/// Whether `(m, n, k)` is eligible for the cooperative-matrix GEMM path under
+/// `max_per_dim`: all three dimensions meet the tile minimums and the 64x64
+/// tile grid fits within `max_per_dim` per axis.
+pub fn gemm_coop_eligible(m: usize, n: usize, k: usize, max_per_dim: u32) -> bool {
+    let tile = GEMM_COOP_TILE as usize;
+    if m < tile || n < tile || k < GEMM_COOP_MIN_K || max_per_dim == 0 {
+        return false;
+    }
+    let gx = n.div_ceil(tile);
+    let gy = m.div_ceil(tile);
+    gx <= max_per_dim as usize && gy <= max_per_dim as usize
+}
+
+/// `(x, y)` workgroups for an `m x n` output in tiles of [`GEMM_COOP_TILE`].
+pub fn gemm_coop_grid(m: usize, n: usize, max_per_dim: u32) -> Result<(u32, u32), OjasError> {
+    let tile = GEMM_COOP_TILE as usize;
+    let gx = n.div_ceil(tile);
+    let gy = m.div_ceil(tile);
+    if gx == 0 || gy == 0 || gx > max_per_dim as usize || gy > max_per_dim as usize {
+        return Err(OjasError::OutOfRange {
+            op: "gemm_coop_grid",
+            detail: format!(
+                "gemm_coop {m}x{n} needs a {gx}x{gy} grid; limit {max_per_dim} per axis"
+            ),
+        });
+    }
+    Ok((gx as u32, gy as u32))
+}
 
 /// The output tile for an `m x n` product: [`GEMM_BIG_TILE`] when both sides
 /// reach it, else [`GEMM_TILE`].
@@ -836,6 +890,7 @@ mod tests {
         let tiles = attention_tiles(64, 32 * 1024).unwrap();
         [
             WgslModule::Gemm,
+            WgslModule::GemmCoop,
             WgslModule::Pointwise,
             WgslModule::Reduce,
             WgslModule::Norm,

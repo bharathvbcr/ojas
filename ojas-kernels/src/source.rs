@@ -33,6 +33,7 @@ fn main(
 const COMMON: &str = include_str!("wgsl/common.wgsl");
 const TREE: &str = include_str!("wgsl/tree.wgsl");
 const GEMM: &str = include_str!("wgsl/gemm.wgsl");
+const GEMM_COOP: &str = include_str!("wgsl/gemm_coop.wgsl");
 const POINTWISE: &str = include_str!("wgsl/pointwise.wgsl");
 const REDUCE: &str = include_str!("wgsl/reduce.wgsl");
 const NORM: &str = include_str!("wgsl/norm.wgsl");
@@ -84,6 +85,8 @@ pub const CLIP_SCALE_BASE: u32 = CLIP_NORM_BASE + CLIP_MAX_SLOTS;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum WgslModule {
     Gemm,
+    /// Cooperative-matrix f32 GEMM (`wgpu_cooperative_matrix`, 8x8x8 f32).
+    GemmCoop,
     Pointwise,
     Reduce,
     Norm,
@@ -357,9 +360,14 @@ fn attention_source(tiles: AttentionTiles) -> Result<String, OjasError> {
 /// Full source for `module`. The attention template is checked against the
 /// head-dimension cap and its own tile rule; it is never truncated to fit.
 pub fn wgsl_module(module: WgslModule) -> Result<String, OjasError> {
-    let mut src = String::from(COMMON);
+    let mut src = String::new();
+    if matches!(module, WgslModule::GemmCoop) {
+        src.push_str("enable wgpu_cooperative_matrix;\n\n");
+    }
+    src.push_str(COMMON);
     match module {
         WgslModule::Gemm => src.push_str(GEMM),
+        WgslModule::GemmCoop => src.push_str(GEMM_COOP),
         WgslModule::Pointwise => src.push_str(POINTWISE),
         WgslModule::Reduce => {
             src.push_str(TREE);
@@ -407,6 +415,7 @@ mod tests {
         let tiles = attention_tiles(64, 32 * 1024).unwrap();
         for module in [
             WgslModule::Gemm,
+            WgslModule::GemmCoop,
             WgslModule::Pointwise,
             WgslModule::Reduce,
             WgslModule::Norm,

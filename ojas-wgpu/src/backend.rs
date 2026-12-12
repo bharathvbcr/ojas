@@ -119,9 +119,11 @@ use ojas_core::{
     GDN_CHECKPOINT_TOKENS,
 };
 use ojas_device::DeviceError;
+#[cfg(feature = "coop-matrix")]
+use ojas_kernels::gemm_coop_grid;
 use ojas_kernels::{
-    attention_tiles, cached_attention_splits, clip_slots, fold_grid, gemm_grid, gemm_tile,
-    WgslModule, ATTENTION_MAX_HEAD_DIM, CLIP_MAX_SLOTS, CLIP_NORM_BASE, CLIP_SCALE_BASE,
+    attention_tiles, cached_attention_splits, clip_slots, fold_grid, gemm_coop_eligible, gemm_grid,
+    gemm_tile, WgslModule, ATTENTION_MAX_HEAD_DIM, CLIP_MAX_SLOTS, CLIP_NORM_BASE, CLIP_SCALE_BASE,
     GEMM_BIG_TILE,
 };
 
@@ -283,6 +285,12 @@ const GEMM_TN: Kernel = k(Gemm, "gemm_tn", &[R(2), R(3), W(4)]);
 const GEMM_NT_BIG: Kernel = k(Gemm, "gemm_nt_big", &[R(2), R(3), W(4)]);
 const GEMM_NN_BIG: Kernel = k(Gemm, "gemm_nn_big", &[R(2), R(3), W(4)]);
 const GEMM_TN_BIG: Kernel = k(Gemm, "gemm_tn_big", &[R(2), R(3), W(4)]);
+#[cfg(feature = "coop-matrix")]
+const GEMM_NT_COOP: Kernel = k(WgslModule::GemmCoop, "gemm_nt_coop", &[R(2), R(3), W(4)]);
+#[cfg(feature = "coop-matrix")]
+const GEMM_NN_COOP: Kernel = k(WgslModule::GemmCoop, "gemm_nn_coop", &[R(2), R(3), W(4)]);
+#[cfg(feature = "coop-matrix")]
+const GEMM_TN_COOP: Kernel = k(WgslModule::GemmCoop, "gemm_tn_coop", &[R(2), R(3), W(4)]);
 const ROUND_BF16: Kernel = k(Pointwise, "round_bf16", &[R(2), W(6)]);
 const SILU_FWD: Kernel = k(Pointwise, "silu_fwd", &[R(2), W(6)]);
 const SILU_BWD: Kernel = k(Pointwise, "silu_bwd", &[R(2), R(3), W(6)]);
@@ -1077,15 +1085,33 @@ impl WgpuBackend {
         place: Place,
     ) -> Result<(), OjasError> {
         let max = self.ctx.limits().max_compute_workgroups_per_dimension;
-        let big = gemm_tile(m, n) == GEMM_BIG_TILE;
-        let (gx, gy) = gemm_grid(m, n, max)?;
-        let kernel = match (kind, big) {
-            (Mm::Nt, false) => &GEMM_NT,
-            (Mm::Nn, false) => &GEMM_NN,
-            (Mm::Tn, false) => &GEMM_TN,
-            (Mm::Nt, true) => &GEMM_NT_BIG,
-            (Mm::Nn, true) => &GEMM_NN_BIG,
-            (Mm::Tn, true) => &GEMM_TN_BIG,
+        let path = select_gemm_path(self.ctx.has_coop_matrix_f32_8x8(), m, n, kk, max);
+        let (kernel, gx, gy) = match path {
+            #[cfg(feature = "coop-matrix")]
+            GemmPath::Coop => {
+                let (gx, gy) = gemm_coop_grid(m, n, max)?;
+                let kernel = match kind {
+                    Mm::Nt => &GEMM_NT_COOP,
+                    Mm::Nn => &GEMM_NN_COOP,
+                    Mm::Tn => &GEMM_TN_COOP,
+                };
+                (kernel, gx, gy)
+            }
+            #[cfg(not(feature = "coop-matrix"))]
+            GemmPath::Coop => unreachable!("coop-matrix feature is disabled"),
+            GemmPath::PortableSmall | GemmPath::PortableBig => {
+                let big = path == GemmPath::PortableBig;
+                let (gx, gy) = gemm_grid(m, n, max)?;
+                let kernel = match (kind, big) {
+                    (Mm::Nt, false) => &GEMM_NT,
+                    (Mm::Nn, false) => &GEMM_NN,
+                    (Mm::Tn, false) => &GEMM_TN,
+                    (Mm::Nt, true) => &GEMM_NT_BIG,
+                    (Mm::Nn, true) => &GEMM_NN_BIG,
+                    (Mm::Tn, true) => &GEMM_TN_BIG,
+                };
+                (kernel, gx, gy)
+            }
         };
         let words = [
             u(op, m)?,
@@ -5040,6 +5066,82 @@ mod tests {
             );
             assert!(worst_sum <= 1, "cap {cap}: sum {worst_sum} ulp from f64");
         }
+    }
+
+    #[test]
+    fn gemm_path_falls_back_to_portable_when_coop_unavailable_or_small() {
+        let max = 65_535;
+        // Without adapter support, always portable regardless of feature flag.
+        assert_eq!(
+            select_gemm_path(false, 2048, 2048, 2048, max),
+            GemmPath::PortableBig
+        );
+        assert_eq!(
+            select_gemm_path(false, 64, 64, 64, max),
+            GemmPath::PortableSmall
+        );
+        // Too small for cooperative-matrix tile even when adapter supports it.
+        assert_eq!(
+            select_gemm_path(true, 32, 256, 256, max),
+            GemmPath::PortableSmall
+        );
+        assert_eq!(
+            select_gemm_path(true, 256, 32, 256, max),
+            GemmPath::PortableSmall
+        );
+        assert_eq!(
+            select_gemm_path(true, 256, 256, 8, max),
+            GemmPath::PortableBig
+        );
+        // Eligible shape: Coop only when the `coop-matrix` feature is compiled in.
+        let want = if cfg!(feature = "coop-matrix") {
+            GemmPath::Coop
+        } else {
+            GemmPath::PortableBig
+        };
+        assert_eq!(select_gemm_path(true, 2048, 2048, 2048, max), want);
+        assert_eq!(select_gemm_path(true, 512, 768, 768, max), want);
+        // On an adapter without EXPERIMENTAL_COOPERATIVE_MATRIX, a live backend
+        // opens cleanly and executes GEMM on the portable path.
+        let gpu = WgpuBackend::open(Budget::new(1 << 28)).expect("wgpu adapter");
+        if !gpu.ctx.has_coop_matrix_f32_8x8() {
+            assert_eq!(
+                select_gemm_path(gpu.ctx.has_coop_matrix_f32_8x8(), 256, 256, 256, max),
+                GemmPath::PortableBig
+            );
+            let x = Tensor::from_f32(&vec![0.25; 64 * 64], &[64, 64], gpu.budget()).unwrap();
+            let w = Tensor::from_f32(&vec![0.5; 64 * 64], &[64, 64], gpu.budget()).unwrap();
+            let dx = gpu.upload(&x).unwrap();
+            let dw = gpu.upload(&w).unwrap();
+            let dy = gpu.linear_forward(&dx, &dw).unwrap();
+            let y = gpu.download(&dy).unwrap().to_f32_vec().unwrap();
+            assert!((y[0] - 8.0).abs() < 1e-4);
+        }
+    }
+}
+
+/// Which GEMM kernel family [`WgpuBackend::gemm_at`] dispatches.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GemmPath {
+    PortableSmall,
+    PortableBig,
+    Coop,
+}
+
+fn select_gemm_path(
+    coop_enabled: bool,
+    m: usize,
+    n: usize,
+    k: usize,
+    max_per_dim: u32,
+) -> GemmPath {
+    if cfg!(feature = "coop-matrix") && coop_enabled && gemm_coop_eligible(m, n, k, max_per_dim) {
+        return GemmPath::Coop;
+    }
+    if gemm_tile(m, n) == GEMM_BIG_TILE {
+        GemmPath::PortableBig
+    } else {
+        GemmPath::PortableSmall
     }
 }
 
