@@ -90,6 +90,7 @@ pub fn identity_of(path: &Path, record: Option<QuantizerRecord>) -> BaseIdentity
     BaseIdentity {
         file_name: path.file_name().unwrap().to_str().unwrap().to_string(),
         sha256: file_sha256_hex(path).unwrap(),
+        shards: Vec::new(),
         quantizer: record,
     }
 }

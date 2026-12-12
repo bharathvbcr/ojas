@@ -77,6 +77,7 @@ fn open() -> P {
                 file_name: BASE_FILE.to_string(),
                 sha256: sha,
                 quantizer: None,
+                shards: Vec::new(),
             },
             linears: DType::F32,
             table: DType::F32,

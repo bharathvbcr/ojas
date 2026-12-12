@@ -61,6 +61,7 @@ fn identity(path: &Path, quantizer: Option<QuantizerRecord>) -> BaseIdentity {
         file_name: path.file_name().unwrap().to_str().unwrap().to_string(),
         sha256: open_sha256_hex(path).unwrap().1,
         quantizer,
+        shards: Vec::new(),
     }
 }
 

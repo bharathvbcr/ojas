@@ -132,6 +132,7 @@ impl Made {
             file_name: self.manifest.packed.file_name.clone(),
             sha256: self.manifest.packed.sha256.clone(),
             quantizer: Some(self.record(QuantStorage::ResidentPacked, Some(self.manifest.bits))),
+            shards: Vec::new(),
         }
     }
 
@@ -145,6 +146,7 @@ impl Made {
             file_name: self.manifest.twin.file_name.clone(),
             sha256: self.manifest.twin.sha256.clone(),
             quantizer: Some(self.record(QuantStorage::FakeQuantBf16, None)),
+            shards: Vec::new(),
         }
     }
 }
