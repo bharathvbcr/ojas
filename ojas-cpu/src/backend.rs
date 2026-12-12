@@ -2284,6 +2284,79 @@ impl BackendModule for CpuBackend {
         ojas_core::adamw_step_batch_via_scale_grad(self, entries, step, grad_scale)
     }
 
+    fn sgd_step(
+        &self,
+        param: &mut Tensor,
+        grad: &Tensor,
+        momentum_buf: Option<&mut Tensor>,
+        step: u64,
+        config: ojas_core::SgdConfig,
+    ) -> Result<(), OjasError> {
+        const OP: &str = "sgd_step";
+        ojas_core::sgd_step_dims(param, grad, momentum_buf.as_deref())?;
+        let exec = self.exec();
+        if let Some(buf) = momentum_buf.as_deref() {
+            f32_layouts(OP, exec, &[&*param, grad, buf])?;
+        } else {
+            f32_layouts(OP, exec, &[&*param, grad])?;
+        }
+        crate::optim::sgd_in_place(OP, exec, param, grad, momentum_buf, step, config)
+    }
+
+    fn adam_step(
+        &self,
+        param: &mut Tensor,
+        grad: &Tensor,
+        moment1: &mut Tensor,
+        moment2: &mut Tensor,
+        step: u64,
+        config: ojas_core::AdamConfig,
+    ) -> Result<(), OjasError> {
+        const OP: &str = "adam_step";
+        ojas_core::adam_step_dims(param, grad, moment1, moment2)?;
+        let exec = self.exec();
+        f32_layouts(OP, exec, &[&*param, grad, &*moment1, &*moment2])?;
+        crate::optim::adam_in_place(OP, exec, param, grad, moment1, moment2, step, config)
+    }
+
+    fn rmsprop_step(
+        &self,
+        param: &mut Tensor,
+        grad: &Tensor,
+        square_avg: &mut Tensor,
+        momentum_buf: Option<&mut Tensor>,
+        grad_avg: Option<&mut Tensor>,
+        config: ojas_core::RmspropConfig,
+    ) -> Result<(), OjasError> {
+        const OP: &str = "rmsprop_step";
+        ojas_core::rmsprop_step_dims(
+            param,
+            grad,
+            square_avg,
+            momentum_buf.as_deref(),
+            grad_avg.as_deref(),
+        )?;
+        let exec = self.exec();
+        let mut inputs: Vec<&Tensor> = vec![&*param, grad, &*square_avg];
+        if let Some(buf) = momentum_buf.as_deref() {
+            inputs.push(buf);
+        }
+        if let Some(ga) = grad_avg.as_deref() {
+            inputs.push(ga);
+        }
+        f32_layouts(OP, exec, &inputs)?;
+        crate::optim::rmsprop_in_place(
+            OP,
+            exec,
+            param,
+            grad,
+            square_avg,
+            momentum_buf,
+            grad_avg,
+            config,
+        )
+    }
+
     fn muon_ns5_step(
         &self,
         param: &mut Tensor,

@@ -49,23 +49,24 @@ pub mod step;
 mod tensor;
 
 pub use autocast::{
-    bf16_to_f32, f32_to_bf16, round_f32_to_bf16, Autocast, AutocastGuard, AutocastMode,
+    bf16_to_f32, f16_to_f32, f32_to_bf16, f32_to_f16, round_f32_to_bf16, round_f32_to_f16,
+    Autocast, AutocastGuard, AutocastMode, GradScaler, GradScalerConfig,
 };
 #[doc(hidden)]
 pub use autocast::{AutocastClass, SAM_AUTOCAST_POLICY};
 pub use backend::{
-    adamw_step_batch_via_scale_grad, attention_scale, broadcast_scalar, check_adamw, clip_scale,
-    next_step, pow_u64, rank_logits, refuse_bf16_operands, refuse_bf16_table,
-    refuse_unsupported_metal_gdn, refuse_unsupported_metal_general_head_dim,
-    refuse_unsupported_metal_head_dim, require_ns5, sdpa_scale, AdamWBatchEntry, AdamWConfig,
-    AdamWScalars, AffineGrad, AttentionGrad, AttentionOpts, Backend, BackendCapabilities,
-    BackendCore, BackendFloat, BackendId, BackendInt, BackendModule, CeChunk, CeGrads,
-    GatedRmsGrad, GdnDecayGrad, GdnForward, GdnGrad, GdnInputs, GemmProvider, LinearCe,
-    MuonNs5Config, Ns5Precision, Numerics, OptimizerKind, PerHeadGateGrad, ValueResidualGrad,
-    ADAMW_BETA1, ADAMW_BETA2, ADAMW_EPS, BACKEND_METHODS, BACKEND_OP_METHODS, CLIP_GRAD_NORM_EPS,
-    GDN_CHECKPOINT_TOKENS, GDN_L2NORM_EPS, METAL_GDN_KEY_DIM, METAL_GDN_VALUE_BLOCK,
-    METAL_MAX_GENERAL_HEAD_DIM, METAL_MAX_HEAD_DIM, MUON_NS5_A, MUON_NS5_B, MUON_NS5_C,
-    MUON_NS_EPS, RMS_NORM_EPS,
+    adamw_step_batch_via_scale_grad, attention_scale, broadcast_scalar, check_adam, check_adamw,
+    check_rmsprop, check_sgd, clip_scale, next_step, pow_u64, rank_logits, refuse_bf16_operands,
+    refuse_bf16_table, refuse_unsupported_metal_gdn, refuse_unsupported_metal_general_head_dim,
+    refuse_unsupported_metal_head_dim, require_ns5, sdpa_scale, AdamConfig, AdamWBatchEntry,
+    AdamWConfig, AdamWScalars, AffineGrad, AttentionGrad, AttentionOpts, Backend,
+    BackendCapabilities, BackendCore, BackendFloat, BackendId, BackendInt, BackendModule, CeChunk,
+    CeGrads, GatedRmsGrad, GdnDecayGrad, GdnForward, GdnGrad, GdnInputs, GemmProvider, LinearCe,
+    MuonNs5Config, Ns5Precision, Numerics, OptimizerKind, PerHeadGateGrad, RmspropConfig,
+    SgdConfig, ValueResidualGrad, ADAMW_BETA1, ADAMW_BETA2, ADAMW_EPS, BACKEND_METHODS,
+    BACKEND_OP_METHODS, CLIP_GRAD_NORM_EPS, GDN_CHECKPOINT_TOKENS, GDN_L2NORM_EPS,
+    METAL_GDN_KEY_DIM, METAL_GDN_VALUE_BLOCK, METAL_MAX_GENERAL_HEAD_DIM, METAL_MAX_HEAD_DIM,
+    MUON_NS5_A, MUON_NS5_B, MUON_NS5_C, MUON_NS_EPS, RMS_NORM_EPS,
 };
 pub use batch_norm::{
     batch_norm_backward_dims, batch_norm_forward_dims, BatchNormDims, BatchNormOut, RunningStats,
@@ -97,7 +98,7 @@ pub use quant::{
 };
 pub use rope::{mrope_tables, mrope_text_tables, MropeSection};
 pub use shapes::{
-    accumulate_grad_dims, adamw_step_batch_dims, adamw_step_dims, argmax_rows_dims,
+    accumulate_grad_dims, adam_step_dims, adamw_step_batch_dims, adamw_step_dims, argmax_rows_dims,
     attention_backward_dims, attention_forward_dims, attention_forward_saving_dims,
     broadcast_add_backward_dims, broadcast_add_forward_dims, broadcast_mul_backward_dims,
     broadcast_mul_forward_dims, broadcast_shapes, cached_attention_dims,
@@ -123,18 +124,18 @@ pub use shapes::{
     reduce_mean_dims, reduce_sum_backward_dims, reduce_sum_dims, relu_backward_dims,
     relu_forward_dims, residual_add_backward_dims, residual_add_forward_dims,
     rms_norm_backward_dims, rms_norm_forward_dims, rms_qk_norm_backward_dims,
-    rms_qk_norm_forward_dims, rms_qkv_norm_forward_dims, rope_half_split_backward_dims,
-    rope_half_split_forward_dims, rope_partial_backward_dims, rope_partial_forward_dims,
-    scale_forward_dims, scale_grad_dims, seq_mean_backward_dims, seq_mean_forward_dims,
-    sigmoid_backward_dims, sigmoid_forward_dims, silu_backward_dims, silu_forward_dims,
-    slice_backward_dims, slice_dims, softmax_backward_dims, softmax_forward_dims,
-    sqrt_backward_dims, sqrt_forward_dims, sub_backward_dims, sub_forward_dims, tanh_backward_dims,
-    tanh_forward_dims, topk_rows_dims, value_residual_blend_backward_dims,
-    value_residual_blend_forward_dims, AffineDims, AttentionBias, AttentionDims, BroadcastDims,
-    CeDims, ChannelNormDims, ConcatDims, Conv1dDims, EmbeddingDims, GateDims, GdnDecayDims,
-    GdnDims, GroupNormDims, KvDims, LinearCeDims, LinearDims, LinearQDims, MuonDims,
-    PartialRopeDims, ReduceDims, RmsDims, RopeDims, RopeLayout, SdpaDims, SeqMeanDims, SliceDims,
-    MAX_BROADCAST_RANK, MAX_PERMUTE_RANK,
+    rms_qk_norm_forward_dims, rms_qkv_norm_forward_dims, rmsprop_step_dims,
+    rope_half_split_backward_dims, rope_half_split_forward_dims, rope_partial_backward_dims,
+    rope_partial_forward_dims, scale_forward_dims, scale_grad_dims, seq_mean_backward_dims,
+    seq_mean_forward_dims, sgd_step_dims, sigmoid_backward_dims, sigmoid_forward_dims,
+    silu_backward_dims, silu_forward_dims, slice_backward_dims, slice_dims, softmax_backward_dims,
+    softmax_forward_dims, sqrt_backward_dims, sqrt_forward_dims, sub_backward_dims,
+    sub_forward_dims, tanh_backward_dims, tanh_forward_dims, topk_rows_dims,
+    value_residual_blend_backward_dims, value_residual_blend_forward_dims, AffineDims,
+    AttentionBias, AttentionDims, BroadcastDims, CeDims, ChannelNormDims, ConcatDims, Conv1dDims,
+    EmbeddingDims, GateDims, GdnDecayDims, GdnDims, GroupNormDims, KvDims, LinearCeDims,
+    LinearDims, LinearQDims, MuonDims, PartialRopeDims, ReduceDims, RmsDims, RopeDims, RopeLayout,
+    SdpaDims, SeqMeanDims, SliceDims, MAX_BROADCAST_RANK, MAX_PERMUTE_RANK,
 };
 pub use source::{
     fill_f32, fill_half, source_dims, upload_by_staging, upload_from, upload_from_in_place,

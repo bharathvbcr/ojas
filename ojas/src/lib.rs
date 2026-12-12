@@ -44,12 +44,13 @@ pub type StepAdamWHyper = ojas_core::step::AdamWHyper;
 /// Excludes internal `*_dims` shape validators and backend hardware constants.
 pub mod core {
     pub use ojas_core::{
-        step, AdamWConfig, AffineBits, AffineQuantized, AffineSpec, AttentionBias, AttentionOpts,
-        Autocast, AutocastGuard, AutocastMode, Backend, BackendCore, BackendFloat, BackendId,
-        BackendInt, BackendModule, Budget, BudgetTrimHandler, CeChunk, CheckpointPrefix,
-        CheckpointV1, DType, DataCursor, DeviceBuffer, HostElement, MuonNs5Config, NamedBlob,
-        Ns5Precision, Numerics, OjasError, OptimizerCheckpoint, OptimizerKind, PlacedAffine,
-        Reservation, RopeLayout, Scratch, Tensor,
+        step, AdamConfig, AdamWConfig, AffineBits, AffineQuantized, AffineSpec, AttentionBias,
+        AttentionOpts, Autocast, AutocastGuard, AutocastMode, Backend, BackendCore, BackendFloat,
+        BackendId, BackendInt, BackendModule, Budget, BudgetTrimHandler, CeChunk, CheckpointPrefix,
+        CheckpointV1, DType, DataCursor, DeviceBuffer, GradScaler, GradScalerConfig, HostElement,
+        MuonNs5Config, NamedBlob, Ns5Precision, Numerics, OjasError, OptimizerCheckpoint,
+        OptimizerKind, PlacedAffine, Reservation, RmspropConfig, RopeLayout, Scratch, SgdConfig,
+        Tensor,
     };
 }
 

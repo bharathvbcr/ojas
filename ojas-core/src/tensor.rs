@@ -179,6 +179,8 @@ const FINITE_NO: u8 = 2;
 pub(crate) const COMPUTE_F32: u8 = 0;
 /// Bits are bf16-rounded. Set only by the autocast wrapper after a cast.
 pub(crate) const COMPUTE_BF16: u8 = 1;
+/// Bits are f16-rounded. Set only by the autocast wrapper after a cast.
+pub(crate) const COMPUTE_F16: u8 = 2;
 
 /// Magnitude bits of an f32 (the sign cleared).
 const MAGNITUDE: u32 = 0x7fff_ffff;

@@ -85,6 +85,9 @@ const L1_LOSS_FORWARD: &str = "l1_loss_forward";
 const L1_LOSS_BACKWARD: &str = "l1_loss_backward";
 const HUBER_LOSS_FORWARD: &str = "huber_loss_forward";
 const HUBER_LOSS_BACKWARD: &str = "huber_loss_backward";
+const SGD: &str = "sgd_step";
+const ADAM: &str = "adam_step";
+const RMSPROP: &str = "rmsprop_step";
 const ACCUMULATE_GRAD: &str = "accumulate_grad";
 const SCALE_GRAD: &str = "scale_grad";
 const PERMUTE: &str = "permute";
@@ -2768,6 +2771,49 @@ pub fn adamw_step_dims(
     moment2: &Tensor,
 ) -> Result<usize, OjasError> {
     same_shape(ADAMW, &[param, grad, moment1, moment2])
+}
+
+/// [`crate::BackendModule::sgd_step`]: `param`, `grad`, and optional
+/// `momentum_buf` `F32`, each shaped like `param`. Returns the element count.
+pub fn sgd_step_dims(
+    param: &Tensor,
+    grad: &Tensor,
+    momentum_buf: Option<&Tensor>,
+) -> Result<usize, OjasError> {
+    match momentum_buf {
+        Some(buf) => same_shape(SGD, &[param, grad, buf]),
+        None => same_shape(SGD, &[param, grad]),
+    }
+}
+
+/// [`crate::BackendModule::adam_step`]: `param`, `grad`, `moment1` and `moment2`
+/// `F32`, each later one shaped like `param`. Returns the element count.
+/// The config and step are checked by [`crate::check_adam`].
+pub fn adam_step_dims(
+    param: &Tensor,
+    grad: &Tensor,
+    moment1: &Tensor,
+    moment2: &Tensor,
+) -> Result<usize, OjasError> {
+    same_shape(ADAM, &[param, grad, moment1, moment2])
+}
+
+/// [`crate::BackendModule::rmsprop_step`]: `param`, `grad`, `square_avg`, and
+/// optional `momentum_buf` / `grad_avg` `F32`, each shaped like `param`.
+/// Returns the element count.
+pub fn rmsprop_step_dims(
+    param: &Tensor,
+    grad: &Tensor,
+    square_avg: &Tensor,
+    momentum_buf: Option<&Tensor>,
+    grad_avg: Option<&Tensor>,
+) -> Result<usize, OjasError> {
+    match (momentum_buf, grad_avg) {
+        (Some(m), Some(g)) => same_shape(RMSPROP, &[param, grad, square_avg, m, g]),
+        (Some(m), None) => same_shape(RMSPROP, &[param, grad, square_avg, m]),
+        (None, Some(g)) => same_shape(RMSPROP, &[param, grad, square_avg, g]),
+        (None, None) => same_shape(RMSPROP, &[param, grad, square_avg]),
+    }
 }
 
 /// [`crate::BackendModule::adamw_step_batch`]: `grad_scale` finite and `>= 0`,
