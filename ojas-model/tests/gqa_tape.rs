@@ -179,10 +179,21 @@ fn tape_grads<Bk: Backend>(
     window: Option<usize>,
 ) -> Result<[Vec<f32>; 4], OjasError> {
     let mut tape = Tape::new(backend);
-    let x = tape.leaf(host(&i.x, &[B, T, C]))?;
-    let wq = tape.leaf(host(&i.wq, &[H * D, C]))?;
-    let wk = tape.leaf(host(&i.wk, &[HKV * D, C]))?;
-    let wv = tape.leaf(host(&i.wv, &[HKV * D, C]))?;
+    let place = |be: &Bk, t: Tensor| -> Result<Tensor, OjasError> {
+        if be.id() == BackendId::Cpu {
+            Ok(t)
+        } else {
+            be.upload(&t)
+        }
+    };
+    let x_t = place(tape.backend(), host(&i.x, &[B, T, C]))?;
+    let wq_t = place(tape.backend(), host(&i.wq, &[H * D, C]))?;
+    let wk_t = place(tape.backend(), host(&i.wk, &[HKV * D, C]))?;
+    let wv_t = place(tape.backend(), host(&i.wv, &[HKV * D, C]))?;
+    let x = tape.leaf(x_t)?;
+    let wq = tape.leaf(wq_t)?;
+    let wk = tape.leaf(wk_t)?;
+    let wv = tape.leaf(wv_t)?;
     let q = tape.linear(x, wq)?;
     let q = heads(&mut tape, q, H)?;
     let k = tape.linear(x, wk)?;

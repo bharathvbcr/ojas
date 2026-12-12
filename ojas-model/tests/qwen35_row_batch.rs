@@ -16,10 +16,8 @@ mod qwen35_common;
 use std::num::NonZeroUsize;
 use std::sync::OnceLock;
 
-use ojas_core::{
-    forward_backend_methods, BackendCore, BackendFloat, BackendId, BackendInt, BackendModule,
-    Budget, DType, Numerics, Tensor,
-};
+use common::Resident;
+use ojas_core::{BackendCore, BackendId, Budget, DType, Tensor};
 use ojas_cpu::CpuBackend;
 use ojas_io::sha256::open_sha256_hex;
 use ojas_model::preflight::{Calibration, Point};
@@ -313,35 +311,9 @@ fn a_pass_is_one_width_inside_the_tables_and_a_bad_one_touches_nothing() {
 
 // ---- the measure, on a backend that is not the CPU ---------------------------------------
 
-/// The CPU backend behind a device's id, so the provider needs (and measures with) a pre-flight.
-struct DeviceLike(CpuBackend);
-
-macro_rules! all_but_id {
-    (id, { $($item:tt)* }) => {};
-    ($name:ident, { $($item:tt)* }) => {
-        $($item)*
-    };
-}
-
-impl BackendCore for DeviceLike {
-    ojas_core::with_backend_methods!(forward_backend_methods, { self, self.0, none, all_but_id, core});
-
-    fn id(&self) -> BackendId {
-        BackendId::Metal
-    }
-}
-
-impl BackendFloat for DeviceLike {
-    ojas_core::with_backend_methods!(forward_backend_methods, { self, self.0, none, all_but_id, float});
-}
-
-impl BackendInt for DeviceLike {
-    ojas_core::with_backend_methods!(forward_backend_methods, { self, self.0, none, all_but_id, int});
-}
-
-impl BackendModule for DeviceLike {
-    ojas_core::with_backend_methods!(forward_backend_methods, { self, self.0, none, all_but_id, module});
-}
+/// Placement-enforcing device double behind `BackendId::Metal`, so the provider needs (and
+/// measures with) a pre-flight while keeping uploaded tensors resident on device.
+type DeviceLike = Resident;
 
 fn device() -> TapeStepProvider<DeviceLike> {
     let hooks = DeviceHooks {
@@ -349,10 +321,10 @@ fn device() -> TapeStepProvider<DeviceLike> {
             |_: &DeviceLike, _: &Tensor| -> Result<(), ojas_core::OjasError> { Ok(()) },
         )),
         rebind: Some(Box::new(|_: &DeviceLike, budget: Budget| {
-            DeviceLike(CpuBackend::new(budget).with_numerics(Numerics::Exact))
+            Resident::with_budget(budget, BackendId::Metal)
         })),
     };
-    let be = DeviceLike(CpuBackend::new(Budget::new(4 << 30)).with_numerics(Numerics::Exact));
+    let be = Resident::with_budget(Budget::new(4 << 30), BackendId::Metal);
     TapeStepProvider::open_lora(be, hooks, open_config(), lora_init()).unwrap()
 }
 

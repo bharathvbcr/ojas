@@ -23,9 +23,9 @@ use std::sync::{Arc, Mutex};
 use ojas_core::{forward_backend_methods, DataCursor};
 use ojas_core::{
     AdamWConfig, AutocastGuard, AutocastMode, Backend, BackendCore, BackendFloat, BackendId,
-    BackendInt, BackendModule, Budget, CeChunk, CeGrads, DType, DeviceBuffer, LinearCe,
-    MuonNs5Config, Numerics, OjasError, OptimizerKind, PerHeadGateGrad, Reservation, Tensor,
-    ValueResidualGrad,
+    BackendInt, BackendModule, Budget, CeChunk, CeGrads, DType, DeviceBuffer, GatedRmsGrad,
+    GdnDecayGrad, GdnForward, GdnGrad, GdnInputs, LinearCe, MuonNs5Config, Numerics, OjasError,
+    OptimizerKind, PerHeadGateGrad, Reservation, Tensor, ValueResidualGrad,
 };
 use ojas_cpu::CpuBackend;
 use ojas_data::TokenBin;
@@ -75,9 +75,13 @@ pub struct Resident {
 
 impl Resident {
     pub fn new(cap: u64) -> Self {
+        Self::with_budget(Budget::new(cap), BackendId::Wgpu)
+    }
+
+    pub fn with_budget(budget: Budget, id: BackendId) -> Self {
         Self {
-            cpu: CpuBackend::new(Budget::new(cap)).with_numerics(Numerics::Exact),
-            id: BackendId::Wgpu,
+            cpu: CpuBackend::new(budget).with_numerics(Numerics::Exact),
+            id,
         }
     }
 
@@ -101,15 +105,38 @@ impl Resident {
             });
         }
         let start = t.byte_offset();
-        let window = &buf.bytes[start..start + t.num_elements()? * 4];
-        let words = window.as_chunks::<4>().0.iter().copied();
         match t.dtype() {
             DType::F32 => {
-                let data: Vec<f32> = words.map(f32::from_ne_bytes).collect();
+                let window = &buf.bytes[start..start + t.num_elements()? * 4];
+                let data: Vec<f32> = window
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(f32::from_ne_bytes)
+                    .collect();
                 Tensor::from_f32(&data, t.shape(), self.cpu.budget())
             }
+            DType::Bf16 => {
+                let window = &buf.bytes[start..start + t.num_elements()? * 2];
+                let data: Vec<u16> = window
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(u16::from_ne_bytes)
+                    .collect();
+                Tensor::from_bf16_bits(&data, t.shape(), self.cpu.budget())
+            }
             DType::U32 => {
-                let data: Vec<u32> = words.map(u32::from_ne_bytes).collect();
+                let window = &buf.bytes[start..start + t.num_elements()? * 4];
+                let data: Vec<u32> = window
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .copied()
+                    .map(u32::from_ne_bytes)
+                    .collect();
                 Tensor::from_u32(&data, t.shape(), self.cpu.budget())
             }
             other => Err(OjasError::Dtype {
@@ -179,6 +206,23 @@ impl BackendFloat for Resident {
     fn silu_backward(&self, x: &Tensor, g: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "silu_backward";
         self.d(self.cpu.silu_backward(&self.h(OP, x)?, &self.h(OP, g)?)?)
+    }
+    fn sigmoid_forward(&self, x: &Tensor) -> Result<Tensor, OjasError> {
+        self.d(self.cpu.sigmoid_forward(&self.h("sigmoid_forward", x)?)?)
+    }
+    fn sigmoid_backward(&self, x: &Tensor, g: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "sigmoid_backward";
+        self.d(self
+            .cpu
+            .sigmoid_backward(&self.h(OP, x)?, &self.h(OP, g)?)?)
+    }
+    fn scale_forward(&self, x: &Tensor, scale: f32) -> Result<Tensor, OjasError> {
+        self.d(self
+            .cpu
+            .scale_forward(&self.h("scale_forward", x)?, scale)?)
+    }
+    fn fill(&self, shape: &[usize], dtype: DType, value: f32) -> Result<Tensor, OjasError> {
+        self.d(self.cpu.fill(shape, dtype, value)?)
     }
     fn mul_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "mul_forward";
@@ -574,6 +618,187 @@ impl BackendModule for Resident {
         self.cpu.kv_cache_write(&mut h, &self.h(OP, src)?, at)?;
         *cache = self.d(h)?;
         Ok(())
+    }
+    fn causal_conv1d_silu_forward(
+        &self,
+        input: &Tensor,
+        weight: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        const OP: &str = "causal_conv1d_silu_forward";
+        self.d(self
+            .cpu
+            .causal_conv1d_silu_forward(&self.h(OP, input)?, &self.h(OP, weight)?)?)
+    }
+    fn causal_conv1d_silu_backward(
+        &self,
+        input: &Tensor,
+        weight: &Tensor,
+        grad_output: &Tensor,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        const OP: &str = "causal_conv1d_silu_backward";
+        let (dx, dw) = self.cpu.causal_conv1d_silu_backward(
+            &self.h(OP, input)?,
+            &self.h(OP, weight)?,
+            &self.h(OP, grad_output)?,
+        )?;
+        Ok((self.d(dx)?, self.d(dw)?))
+    }
+    fn gated_rms_norm_forward(
+        &self,
+        input: &Tensor,
+        gate: &Tensor,
+        weight: &Tensor,
+        eps: f32,
+    ) -> Result<Tensor, OjasError> {
+        const OP: &str = "gated_rms_norm_forward";
+        self.d(self.cpu.gated_rms_norm_forward(
+            &self.h(OP, input)?,
+            &self.h(OP, gate)?,
+            &self.h(OP, weight)?,
+            eps,
+        )?)
+    }
+    fn gated_rms_norm_backward(
+        &self,
+        input: &Tensor,
+        gate: &Tensor,
+        weight: &Tensor,
+        grad_output: &Tensor,
+        eps: f32,
+    ) -> Result<GatedRmsGrad, OjasError> {
+        const OP: &str = "gated_rms_norm_backward";
+        let r = self.cpu.gated_rms_norm_backward(
+            &self.h(OP, input)?,
+            &self.h(OP, gate)?,
+            &self.h(OP, weight)?,
+            &self.h(OP, grad_output)?,
+            eps,
+        )?;
+        Ok(GatedRmsGrad {
+            input: self.d(r.input)?,
+            gate: self.d(r.gate)?,
+            weight: self.d(r.weight)?,
+        })
+    }
+    fn chunked_gdn_forward(&self, inputs: GdnInputs<'_>) -> Result<GdnForward, OjasError> {
+        const OP: &str = "chunked_gdn_forward";
+        let q = self.h(OP, inputs.q)?;
+        let k = self.h(OP, inputs.k)?;
+        let v = self.h(OP, inputs.v)?;
+        let g = self.h(OP, inputs.g)?;
+        let beta = self.h(OP, inputs.beta)?;
+        let init = inputs.initial_state.map(|s| self.h(OP, s)).transpose()?;
+        let r = self.cpu.chunked_gdn_forward(GdnInputs {
+            q: &q,
+            k: &k,
+            v: &v,
+            g: &g,
+            beta: &beta,
+            initial_state: init.as_ref(),
+        })?;
+        Ok(GdnForward {
+            output: self.d(r.output)?,
+            final_state: self.d(r.final_state)?,
+            checkpoints: self.d(r.checkpoints)?,
+        })
+    }
+    fn chunked_gdn_backward(
+        &self,
+        inputs: GdnInputs<'_>,
+        checkpoints: &Tensor,
+        grad_output: &Tensor,
+        grad_final_state: Option<&Tensor>,
+    ) -> Result<GdnGrad, OjasError> {
+        const OP: &str = "chunked_gdn_backward";
+        let q = self.h(OP, inputs.q)?;
+        let k = self.h(OP, inputs.k)?;
+        let v = self.h(OP, inputs.v)?;
+        let g = self.h(OP, inputs.g)?;
+        let beta = self.h(OP, inputs.beta)?;
+        let init = inputs.initial_state.map(|s| self.h(OP, s)).transpose()?;
+        let ckpt = self.h(OP, checkpoints)?;
+        let go = self.h(OP, grad_output)?;
+        let gfs = grad_final_state.map(|s| self.h(OP, s)).transpose()?;
+        let r = self.cpu.chunked_gdn_backward(
+            GdnInputs {
+                q: &q,
+                k: &k,
+                v: &v,
+                g: &g,
+                beta: &beta,
+                initial_state: init.as_ref(),
+            },
+            &ckpt,
+            &go,
+            gfs.as_ref(),
+        )?;
+        Ok(GdnGrad {
+            q: self.d(r.q)?,
+            k: self.d(r.k)?,
+            v: self.d(r.v)?,
+            g: self.d(r.g)?,
+            beta: self.d(r.beta)?,
+            initial_state: r.initial_state.map(|s| self.d(s)).transpose()?,
+        })
+    }
+    fn gdn_log_decay_forward(
+        &self,
+        a: &Tensor,
+        a_log: &Tensor,
+        dt_bias: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        const OP: &str = "gdn_log_decay_forward";
+        self.d(self.cpu.gdn_log_decay_forward(
+            &self.h(OP, a)?,
+            &self.h(OP, a_log)?,
+            &self.h(OP, dt_bias)?,
+        )?)
+    }
+    fn gdn_log_decay_backward(
+        &self,
+        a: &Tensor,
+        a_log: &Tensor,
+        dt_bias: &Tensor,
+        grad_output: &Tensor,
+    ) -> Result<GdnDecayGrad, OjasError> {
+        const OP: &str = "gdn_log_decay_backward";
+        let r = self.cpu.gdn_log_decay_backward(
+            &self.h(OP, a)?,
+            &self.h(OP, a_log)?,
+            &self.h(OP, dt_bias)?,
+            &self.h(OP, grad_output)?,
+        )?;
+        Ok(GdnDecayGrad {
+            input: self.d(r.input)?,
+            a_log: self.d(r.a_log)?,
+            dt_bias: self.d(r.dt_bias)?,
+        })
+    }
+    fn rope_partial_forward(
+        &self,
+        x: &Tensor,
+        cos: &Tensor,
+        sin: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        const OP: &str = "rope_partial_forward";
+        self.d(self.cpu.rope_partial_forward(
+            &self.h(OP, x)?,
+            &self.h(OP, cos)?,
+            &self.h(OP, sin)?,
+        )?)
+    }
+    fn rope_partial_backward(
+        &self,
+        grad_output: &Tensor,
+        cos: &Tensor,
+        sin: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        const OP: &str = "rope_partial_backward";
+        self.d(self.cpu.rope_partial_backward(
+            &self.h(OP, grad_output)?,
+            &self.h(OP, cos)?,
+            &self.h(OP, sin)?,
+        )?)
     }
 }
 

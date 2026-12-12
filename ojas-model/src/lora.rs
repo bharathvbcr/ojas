@@ -332,7 +332,7 @@ pub fn scale_constant<G: Graph>(
     budget: &Budget,
 ) -> Result<G::V, OjasError> {
     let n: usize = shape.iter().product();
-    g.frozen(&Tensor::from_f32(&vec![scale; n], shape, budget)?)
+    g.upload_frozen(&Tensor::from_f32(&vec![scale; n], shape, budget)?)
 }
 
 /// `base + h B_eff^T` for the already scaled `b_eff` and `h = x A^T`, consuming `base`: the

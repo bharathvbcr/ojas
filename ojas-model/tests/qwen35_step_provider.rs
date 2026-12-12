@@ -32,10 +32,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
-use ojas_core::{
-    forward_backend_methods, BackendCore, BackendFloat, BackendId, BackendInt, BackendModule,
-    DType, Numerics, Tensor,
-};
+use common::Resident;
+use ojas_core::{BackendId, DType, Tensor};
 use ojas_cpu::CpuBackend;
 use ojas_io::sha256::{open_sha256_hex, HashedFile};
 use ojas_io::SafeTensors;
@@ -763,39 +761,13 @@ fn the_full_provider_trains_every_hugging_face_tensor() {
     ));
 }
 
-/// The CPU backend behind a device's id: every op is the CPU's, the id is
-/// not, so the provider sees a backend that is not the CPU.
-struct DeviceLike(CpuBackend);
-
-macro_rules! all_but_id {
-    (id, { $($item:tt)* }) => {};
-    ($name:ident, { $($item:tt)* }) => {
-        $($item)*
-    };
-}
-
-impl BackendCore for DeviceLike {
-    ojas_core::with_backend_methods!(forward_backend_methods, { self, self.0, none, all_but_id, core});
-
-    fn id(&self) -> BackendId {
-        BackendId::Metal
-    }
-}
-
-impl BackendFloat for DeviceLike {
-    ojas_core::with_backend_methods!(forward_backend_methods, { self, self.0, none, all_but_id, float});
-}
-
-impl BackendInt for DeviceLike {
-    ojas_core::with_backend_methods!(forward_backend_methods, { self, self.0, none, all_but_id, int});
-}
-
-impl BackendModule for DeviceLike {
-    ojas_core::with_backend_methods!(forward_backend_methods, { self, self.0, none, all_but_id, module});
-}
+/// Placement-enforcing device double behind `BackendId::Metal`: every op runs
+/// on CPU kernels over fake Metal device buffers, so the provider sees a real
+/// non-CPU backend with device-resident tensors.
+type DeviceLike = Resident;
 
 fn device_like() -> DeviceLike {
-    DeviceLike(CpuBackend::new(ojas_core::Budget::new(4 << 30)).with_numerics(Numerics::Exact))
+    Resident::with_budget(ojas_core::Budget::new(4 << 30), BackendId::Metal)
 }
 
 fn device_provider(hooks: DeviceHooks<DeviceLike>) -> TapeStepProvider<DeviceLike> {
@@ -808,7 +780,7 @@ fn with_rebind() -> DeviceHooks<DeviceLike> {
             |_: &DeviceLike, _: &Tensor| -> Result<(), ojas_core::OjasError> { Ok(()) },
         )),
         rebind: Some(Box::new(|_: &DeviceLike, budget: ojas_core::Budget| {
-            DeviceLike(CpuBackend::new(budget).with_numerics(Numerics::Exact))
+            Resident::with_budget(budget, BackendId::Metal)
         })),
     }
 }
@@ -1740,7 +1712,7 @@ fn recording_hooks(seen: &Seen, honour: bool) -> DeviceHooks<DeviceLike> {
                 } else {
                     ojas_core::Budget::new(4 << 30)
                 };
-                DeviceLike(CpuBackend::new(charged).with_numerics(Numerics::Exact))
+                Resident::with_budget(charged, BackendId::Metal)
             },
         )),
     }

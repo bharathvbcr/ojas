@@ -39,6 +39,13 @@ pub trait Graph {
     /// [`Graph::param`].
     fn frozen(&mut self, value: &Tensor) -> Result<Self::V, OjasError>;
 
+    /// Upload a freshly synthesized host constant (such as a LoRA scale
+    /// tensor or dropout mask) onto this executor's backend and bring it in
+    /// as a frozen value.
+    fn upload_frozen(&mut self, value: &Tensor) -> Result<Self::V, OjasError> {
+        self.frozen(value)
+    }
+
     /// The tensor behind `v`.
     fn tensor<'a>(&'a self, v: &'a Self::V) -> Result<&'a Tensor, OjasError>;
 
@@ -205,6 +212,15 @@ impl<B: Backend> Graph for Tape<B> {
 
     fn frozen(&mut self, value: &Tensor) -> Result<Var, OjasError> {
         self.frozen_leaf(value.clone())
+    }
+
+    fn upload_frozen(&mut self, value: &Tensor) -> Result<Var, OjasError> {
+        let placed = if self.backend().id() == BackendId::Cpu {
+            value.clone()
+        } else {
+            self.backend().upload(value)?
+        };
+        self.frozen_leaf(placed)
     }
 
     fn tensor<'a>(&'a self, v: &'a Var) -> Result<&'a Tensor, OjasError> {

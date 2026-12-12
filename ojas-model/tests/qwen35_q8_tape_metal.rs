@@ -201,9 +201,8 @@ fn host_placed_parts_on_a_metal_tape_are_a_placement_refusal() {
     let FrozenWeight::Quant(q) = wrapped_fields(&host_base)[0].1 else {
         panic!("not packed");
     };
-    let x = tape
-        .leaf(ojas_core::Tensor::from_f32(&[0.5f32; 64], &[1, 64], &budget()).unwrap())
-        .unwrap();
+    let x_host = ojas_core::Tensor::from_f32(&[0.5f32; 64], &[1, 64], &budget()).unwrap();
+    let x = tape.leaf(m.upload(&x_host).unwrap()).unwrap();
     match tape.linear_q(x, q) {
         Err(OjasError::Placement { op, .. }) => assert_eq!(op, "Tape::linear_q"),
         other => panic!("{other:?}"),

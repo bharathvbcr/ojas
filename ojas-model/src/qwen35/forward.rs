@@ -122,10 +122,23 @@ pub fn bind_frozen_base<G: Graph>(
     params: &Qwen35Params<Tensor, FrozenWeight<Tensor>>,
 ) -> Result<Qwen35Params<G::V, FrozenWeight<G::V>>, OjasError> {
     let on = g.backend_id();
-    params.try_map_base(&mut |t| g.frozen(t), &mut |q| {
-        q.require_on("qwen35::bind_frozen_base", on)?;
-        Ok(q.clone())
-    })
+    let expected = (on != ojas_core::BackendId::Cpu).then_some(on);
+    params.try_map_base(
+        &mut |t| {
+            if t.device() != expected {
+                return Err(OjasError::Placement {
+                    op: "qwen35::bind_frozen_base",
+                    expected,
+                    found: t.device(),
+                });
+            }
+            g.frozen(t)
+        },
+        &mut |q| {
+            q.require_on("qwen35::bind_frozen_base", on)?;
+            Ok(q.clone())
+        },
+    )
 }
 
 /// What the forward needs to add the LoRA branches: the bound sites, the
@@ -175,7 +188,7 @@ impl<V: Clone> LoraForward<V> {
             let mut one = |site: &LoraSite<V>| -> Result<V, OjasError> {
                 let inn = g.tensor(&site.a)?.shape()[1];
                 let m = dropout_mask(config.dropout(), &[batch, seq, inn], rng, budget)?;
-                g.frozen(&m)
+                g.upload_frozen(&m)
             };
             Some(sites.try_map(&mut one)?)
         } else {

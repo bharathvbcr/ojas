@@ -56,9 +56,21 @@ fn record(
     (h, hkv, t, d): (usize, usize, usize, usize),
     window: Option<usize>,
 ) -> (ojas_autograd::Var, ojas_autograd::Var) {
-    let q = tape.leaf(tensor(&[1, h, t, d], 1)).expect("q leaf");
-    let k = tape.leaf(tensor(&[1, hkv, t, d], 2)).expect("k leaf");
-    let v = tape.leaf(tensor(&[1, hkv, t, d], 3)).expect("v leaf");
+    let qt = tape
+        .backend()
+        .upload(&tensor(&[1, h, t, d], 1))
+        .expect("q upload");
+    let kt = tape
+        .backend()
+        .upload(&tensor(&[1, hkv, t, d], 2))
+        .expect("k upload");
+    let vt = tape
+        .backend()
+        .upload(&tensor(&[1, hkv, t, d], 3))
+        .expect("v upload");
+    let q = tape.leaf(qt).expect("q leaf");
+    let k = tape.leaf(kt).expect("k leaf");
+    let v = tape.leaf(vt).expect("v leaf");
     let out = tape
         .causal_sdpa(q, k, v, window)
         .unwrap_or_else(|e| panic!("causal_sdpa {d}: the forward must record: {e:?}"));
@@ -157,7 +169,8 @@ fn width_513_does_not_record_and_the_tape_stays_usable() {
         return;
     };
     let mut tape = Tape::new(m.clone());
-    let q = tape.leaf(tensor(&[1, 1, 4, 513], 1)).expect("leaf");
+    let qt = m.upload(&tensor(&[1, 1, 4, 513], 1)).expect("upload");
+    let q = tape.leaf(qt).expect("leaf");
     let r = tape.causal_sdpa(q, q, q, None);
     match r {
         Err(OjasError::UnsupportedHeadDim {
