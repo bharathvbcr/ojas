@@ -79,6 +79,7 @@ pub use limits::{
 pub use quant::{
     dequantize_affine_bf16, dequantize_affine_bf16_tensors, quantize_affine, AffineBits,
     AffineGeometry, AffineQuantized, AffineSpec, PlacedAffine, AFFINE_GROUP_SIZE,
+    AFFINE_ORACLE_MLX_VERSION, AFFINE_QUANTISER_ID,
 };
 pub use rope::{mrope_tables, mrope_text_tables, MropeSection};
 pub use shapes::{

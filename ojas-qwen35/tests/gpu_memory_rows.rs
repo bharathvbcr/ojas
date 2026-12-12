@@ -1139,6 +1139,7 @@ fn provider_base_identity(path: &std::path::Path) -> BaseIdentity {
     BaseIdentity {
         file_name: path.file_name().unwrap().to_string_lossy().into_owned(),
         sha256,
+        shards: Vec::new(),
         quantizer: None,
     }
 }

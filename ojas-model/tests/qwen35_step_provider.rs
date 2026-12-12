@@ -90,6 +90,7 @@ fn base_identity() -> BaseIdentity {
     BaseIdentity {
         file_name: BASE_FILE.to_string(),
         sha256: sha,
+        shards: Vec::new(),
         quantizer: None,
     }
 }
@@ -1970,4 +1971,34 @@ fn a_same_length_rewrite_between_hash_and_open_cannot_change_what_is_placed() {
     hashed.release();
     let released = expect_err(open_hashed(path, Some(hashed)));
     assert!(released.to_string().contains("released"), "{released}");
+}
+
+#[test]
+fn save_state_with_digests_uses_batched_lend_and_returns_exact_sha256() {
+    use ojas_io::sha256::file_sha256_hex;
+
+    let tmp = Tmp::new();
+    let mut p = open(16, true);
+    let ctx = CheckpointContext {
+        optimizer_step: 0,
+        seed: 7,
+        epoch: 0,
+        consumed_digest: "ef".repeat(32),
+    };
+    let (lends_before, _) = p.backend().budget().host_lends();
+    let written = p.save_state_with_digests(&tmp.0, &ctx).unwrap();
+    let (lends_after, _) = p.backend().budget().host_lends();
+    assert!(
+        lends_after > lends_before,
+        "expected host_entries to use batched ojas_core::lend, got {lends_before} -> {lends_after}"
+    );
+    assert_eq!(written.len(), 2);
+    assert_eq!(written[0].0, tmp.0.join("adapters.safetensors"));
+    assert_eq!(written[1].0, tmp.0.join("moments.safetensors"));
+    for (path, digest) in &written {
+        let digest = digest
+            .as_deref()
+            .expect("TapeStepProvider must supply precomputed sha256 digests");
+        assert_eq!(digest, file_sha256_hex(path).unwrap());
+    }
 }

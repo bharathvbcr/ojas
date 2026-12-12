@@ -16,7 +16,112 @@
 
 use crate::gemm::MicroKernel;
 use crate::layout::Problem;
-use crate::{Backend, SimdError};
+use crate::{Backend, Bf16Backend, SimdError};
+
+/// Per-row raw-pointer view into a rectangular `rows × cols` output region of
+/// `C` with row stride `c_rs`.
+///
+/// Using raw pointers per row instead of a flat `&mut [f32]` avoids creating
+/// overlapping mutable slices across inter-row gaps when multiple worker
+/// threads write disjoint 2D tiles concurrently.
+pub(crate) struct COut<'a> {
+    ptr: *mut f32,
+    c_rs: usize,
+    rows: usize,
+    cols: usize,
+    _marker: core::marker::PhantomData<&'a mut f32>,
+}
+
+impl<'a> COut<'a> {
+    /// Wraps a whole validated output slice `c` of `rows × cols` with row stride `c_rs`.
+    pub(crate) fn from_slice(c: &'a mut [f32], rows: usize, cols: usize, c_rs: usize) -> Self {
+        if rows > 0 && cols > 0 {
+            let need = (rows - 1)
+                .checked_mul(c_rs)
+                .and_then(|r| r.checked_add(cols))
+                .expect("COut span overflows");
+            assert!(c.len() >= need, "COut slice shorter than required span");
+        }
+        Self {
+            ptr: c.as_mut_ptr(),
+            c_rs,
+            rows,
+            cols,
+            _marker: core::marker::PhantomData,
+        }
+    }
+
+    /// # Safety
+    ///
+    /// `ptr` must point to the `(0, 0)` element of a disjoint `rows × cols`
+    /// tile with row stride `c_rs`, valid for reads and writes for the
+    /// lifetime `'a` without aliasing any other live access to those rows and
+    /// columns.
+    unsafe fn from_raw_tile(ptr: *mut f32, rows: usize, cols: usize, c_rs: usize) -> Self {
+        Self {
+            ptr,
+            c_rs,
+            rows,
+            cols,
+            _marker: core::marker::PhantomData,
+        }
+    }
+
+    /// Copies `dst.len()` elements from `(row, col..col + dst.len())` into `dst`.
+    #[inline]
+    pub(crate) fn load_row(&self, row: usize, col: usize, dst: &mut [f32]) {
+        assert!(row < self.rows, "COut load_row out of row bounds");
+        assert!(
+            col.checked_add(dst.len()).is_some_and(|e| e <= self.cols),
+            "COut load_row out of col bounds"
+        );
+        if dst.is_empty() {
+            return;
+        }
+        // SAFETY: `row < self.rows` and `col + dst.len() <= self.cols`, so the
+        // row slice is within this tile's exclusive region. `dst` is a distinct
+        // local buffer.
+        unsafe {
+            let src = self.ptr.add(row * self.c_rs + col);
+            core::ptr::copy_nonoverlapping(src, dst.as_mut_ptr(), dst.len());
+        }
+    }
+
+    /// Copies `src` into `(row, col..col + src.len())`.
+    #[inline]
+    pub(crate) fn store_row(&mut self, row: usize, col: usize, src: &[f32]) {
+        assert!(row < self.rows, "COut store_row out of row bounds");
+        assert!(
+            col.checked_add(src.len()).is_some_and(|e| e <= self.cols),
+            "COut store_row out of col bounds"
+        );
+        if src.is_empty() {
+            return;
+        }
+        // SAFETY: `row < self.rows` and `col + src.len() <= self.cols`, so the
+        // row slice is within this tile's exclusive region. `src` is a distinct
+        // local buffer.
+        unsafe {
+            let dst = self.ptr.add(row * self.c_rs + col);
+            core::ptr::copy_nonoverlapping(src.as_ptr(), dst, src.len());
+        }
+    }
+
+    /// Zeroes every element of this tile.
+    pub(crate) fn zero_all(&mut self) {
+        if self.rows == 0 || self.cols == 0 {
+            return;
+        }
+        for r in 0..self.rows {
+            // SAFETY: `r < self.rows` and `self.cols` contiguous elements
+            // starting at `r * self.c_rs` belong exclusively to this tile.
+            unsafe {
+                let row = core::slice::from_raw_parts_mut(self.ptr.add(r * self.c_rs), self.cols);
+                row.fill(0.0);
+            }
+        }
+    }
+}
 
 /// Asserts that `kc` packed steps of an `mr × nr` tile fit in the slices.
 #[cfg_attr(
@@ -114,7 +219,12 @@ mod neon {
     }
 }
 
-pub(crate) fn run_neon(p: &Problem, a: &[f32], b: &[f32], c: &mut [f32]) -> Result<(), SimdError> {
+pub(crate) fn run_neon(
+    p: &Problem,
+    a: &[f32],
+    b: &[f32],
+    c: &mut COut<'_>,
+) -> Result<(), SimdError> {
     #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
     {
         crate::gemm::gemm(neon::Neon, p, a, b, c);
@@ -123,6 +233,21 @@ pub(crate) fn run_neon(p: &Problem, a: &[f32], b: &[f32], c: &mut [f32]) -> Resu
     #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
     {
         let _ = (p, a, b, c);
+        Err(SimdError::BackendUnavailable {
+            backend: Backend::Neon,
+        })
+    }
+}
+
+pub(crate) fn run_syrk_neon(p: &Problem, a: &[f32], c: &mut COut<'_>) -> Result<(), SimdError> {
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        crate::gemm::syrk_upper(neon::Neon, p, a, c);
+        Ok(())
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    {
+        let _ = (p, a, c);
         Err(SimdError::BackendUnavailable {
             backend: Backend::Neon,
         })
@@ -213,22 +338,593 @@ mod avx2 {
             }
         }
     }
+    /// # Safety
+    ///
+    /// AVX2 and FMA must be available. `a` must cover `k` steps with stride
+    /// `a_cs`, `b` must cover `k × n` with strides `(b_rs, b_cs)` where
+    /// `b_cs == 1 || b_rs == 1`.
+    #[target_feature(enable = "avx2,fma")]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn gemv_avx2_fma(
+        n: usize,
+        k: usize,
+        a: &[f32],
+        a_cs: usize,
+        b: &[f32],
+        b_rs: usize,
+        b_cs: usize,
+        c: &mut super::COut<'_>,
+        accumulate: bool,
+    ) {
+        use core::arch::x86_64::{
+            _mm256_fmadd_ps, _mm256_loadu_ps, _mm256_set1_ps, _mm256_storeu_ps,
+        };
+        const BLOCK: usize = 256;
+        let mut buf = [0.0f32; BLOCK];
+        if b_cs == 1 {
+            let mut j0 = 0;
+            while j0 < n {
+                let len = BLOCK.min(n - j0);
+                let out = &mut buf[..len];
+                if accumulate {
+                    c.load_row(0, j0, out);
+                } else {
+                    out.fill(0.0);
+                }
+                let chunks = len / 8;
+                for p in 0..k {
+                    let av = a[p * a_cs];
+                    let av_v = _mm256_set1_ps(av);
+                    let row = &b[p * b_rs + j0..p * b_rs + j0 + len];
+                    for q in 0..chunks {
+                        let off = q * 8;
+                        // SAFETY: `off + 8 <= len` for both `out` and `row`.
+                        unsafe {
+                            let bv = _mm256_loadu_ps(row.as_ptr().add(off));
+                            let cv = _mm256_loadu_ps(out.as_ptr().add(off));
+                            _mm256_storeu_ps(
+                                out.as_mut_ptr().add(off),
+                                _mm256_fmadd_ps(av_v, bv, cv),
+                            );
+                        }
+                    }
+                    for j in chunks * 8..len {
+                        out[j] = av.mul_add(row[j], out[j]);
+                    }
+                }
+                c.store_row(0, j0, out);
+                j0 += len;
+            }
+        } else {
+            debug_assert_eq!(b_rs, 1);
+            let mut j0 = 0;
+            while j0 < n {
+                let len = BLOCK.min(n - j0);
+                let out = &mut buf[..len];
+                if accumulate {
+                    c.load_row(0, j0, out);
+                } else {
+                    out.fill(0.0);
+                }
+                let mut j = 0;
+                while j + 8 <= len {
+                    let cols: [&[f32]; 8] = core::array::from_fn(|l| {
+                        let base = (j0 + j + l) * b_cs;
+                        &b[base..base + k]
+                    });
+                    let mut acc = [
+                        out[j],
+                        out[j + 1],
+                        out[j + 2],
+                        out[j + 3],
+                        out[j + 4],
+                        out[j + 5],
+                        out[j + 6],
+                        out[j + 7],
+                    ];
+                    if a_cs == 1 {
+                        let xs = &a[..k];
+                        for p in 0..k {
+                            let xv = xs[p];
+                            for l in 0..8 {
+                                acc[l] = xv.mul_add(cols[l][p], acc[l]);
+                            }
+                        }
+                    } else {
+                        for p in 0..k {
+                            let xv = a[p * a_cs];
+                            for l in 0..8 {
+                                acc[l] = xv.mul_add(cols[l][p], acc[l]);
+                            }
+                        }
+                    }
+                    out[j..j + 8].copy_from_slice(&acc);
+                    j += 8;
+                }
+                while j < len {
+                    let col = &b[(j0 + j) * b_cs..(j0 + j) * b_cs + k];
+                    let mut acc = out[j];
+                    for p in 0..k {
+                        acc = a[p * a_cs].mul_add(col[p], acc);
+                    }
+                    out[j] = acc;
+                    j += 1;
+                }
+                c.store_row(0, j0, out);
+                j0 += len;
+            }
+        }
+    }
 }
 
 pub(crate) fn run_avx2_fma(
     p: &Problem,
     a: &[f32],
     b: &[f32],
-    c: &mut [f32],
+    c: &mut COut<'_>,
 ) -> Result<(), SimdError> {
     #[cfg(target_arch = "x86_64")]
     if let Some(kern) = avx2::Avx2Fma::detect() {
+        if p.m == 1 && p.n >= 16 && p.k >= 16 && (p.b_cs == 1 || p.b_rs == 1) {
+            // SAFETY: `Avx2Fma::detect()` verified AVX2 + FMA; `p` was
+            // validated by `Problem::validate`.
+            unsafe {
+                avx2::gemv_avx2_fma(p.n, p.k, a, p.a_cs, b, p.b_rs, p.b_cs, c, p.accumulate);
+            }
+            return Ok(());
+        }
         crate::gemm::gemm(kern, p, a, b, c);
         return Ok(());
     }
     let _ = (p, a, b, c);
     Err(SimdError::BackendUnavailable {
         backend: Backend::Avx2Fma,
+    })
+}
+
+pub(crate) fn run_syrk_avx2_fma(p: &Problem, a: &[f32], c: &mut COut<'_>) -> Result<(), SimdError> {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(kern) = avx2::Avx2Fma::detect() {
+        crate::gemm::syrk_upper(kern, p, a, c);
+        return Ok(());
+    }
+    let _ = (p, a, c);
+    Err(SimdError::BackendUnavailable {
+        backend: Backend::Avx2Fma,
+    })
+}
+
+// -------------------------------------------------------------- AVX-512F ----
+
+pub(crate) fn avx512f_available() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::is_x86_feature_detected!("avx512f")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+mod avx512f {
+    use super::{assert_panels, MicroKernel};
+    use core::arch::x86_64::{
+        __m512, _mm512_fmadd_ps, _mm512_loadu_ps, _mm512_set1_ps, _mm512_storeu_ps,
+    };
+
+    /// 12×32 tile: 24 accumulator ZMM registers, 2 for B, 1 broadcast of A.
+    ///
+    /// Only [`Avx512F::detect`] constructs one, so holding a value proves the
+    /// CPU supports AVX-512F.
+    #[derive(Clone, Copy)]
+    pub(crate) struct Avx512F {
+        _detected: (),
+    }
+
+    impl Avx512F {
+        pub(crate) fn detect() -> Option<Avx512F> {
+            super::avx512f_available().then_some(Avx512F { _detected: () })
+        }
+    }
+
+    impl MicroKernel for Avx512F {
+        const MR: usize = crate::Backend::Avx512F.tile().0;
+        const NR: usize = crate::Backend::Avx512F.tile().1;
+
+        fn run(self, kc: usize, a: &[f32], b: &[f32], acc: &mut [f32]) {
+            assert_panels(kc, 12, 32, a, b, acc);
+            // SAFETY: `self` exists only if `detect` saw AVX-512F at runtime.
+            // `assert_panels` checked `a.len() >= kc*12`, `b.len() >= kc*32`,
+            // and `acc.len() == 384`.
+            unsafe { kernel_12x32(kc, a.as_ptr(), b.as_ptr(), acc.as_mut_ptr()) }
+        }
+    }
+
+    /// # Safety
+    ///
+    /// AVX-512F must be available. `a` must be readable for `kc*12` floats,
+    /// `b` for `kc*32`, and `c` readable and writable for 384.
+    #[target_feature(enable = "avx512f")]
+    unsafe fn kernel_12x32(kc: usize, a: *const f32, b: *const f32, c: *mut f32) {
+        let mut acc: [[__m512; 2]; 12];
+        // SAFETY: `c` is valid for 384 floats; row `r` reads `c[r*32 .. r*32+32]`.
+        unsafe {
+            acc = core::array::from_fn(|r| {
+                core::array::from_fn(|q| _mm512_loadu_ps(c.add(r * 32 + q * 16)))
+            });
+        }
+        for p in 0..kc {
+            // SAFETY: `p < kc`, so `b[p*32 .. p*32+32]` and `a[p*12 .. p*12+12]`
+            // are in bounds.
+            let (b0, b1) = unsafe {
+                (
+                    _mm512_loadu_ps(b.add(p * 32)),
+                    _mm512_loadu_ps(b.add(p * 32 + 16)),
+                )
+            };
+            for (r, row) in acc.iter_mut().enumerate() {
+                // SAFETY: `p * 12 + r < kc * 12`.
+                let a_val = unsafe { *a.add(p * 12 + r) };
+                let av = _mm512_set1_ps(a_val);
+                row[0] = _mm512_fmadd_ps(av, b0, row[0]);
+                row[1] = _mm512_fmadd_ps(av, b1, row[1]);
+            }
+        }
+        // SAFETY: `c` is writable for 384 floats.
+        unsafe {
+            for (r, row) in acc.iter().enumerate() {
+                for (q, v) in row.iter().enumerate() {
+                    _mm512_storeu_ps(c.add(r * 32 + q * 16), *v);
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn run_avx512f(
+    p: &Problem,
+    a: &[f32],
+    b: &[f32],
+    c: &mut COut<'_>,
+) -> Result<(), SimdError> {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(kern) = avx512f::Avx512F::detect() {
+        if p.m == 1
+            && p.n >= 16
+            && p.k >= 16
+            && (p.b_cs == 1 || p.b_rs == 1)
+            && avx2_fma_available()
+        {
+            // SAFETY: `avx2_fma_available()` just confirmed AVX2+FMA; `p` was
+            // validated by `Problem::check`.
+            unsafe {
+                avx2::gemv_avx2_fma(p.n, p.k, a, p.a_cs, b, p.b_rs, p.b_cs, c, p.accumulate);
+            }
+            return Ok(());
+        }
+        crate::gemm::gemm(kern, p, a, b, c);
+        return Ok(());
+    }
+    let _ = (p, a, b, c);
+    Err(SimdError::BackendUnavailable {
+        backend: Backend::Avx512F,
+    })
+}
+
+pub(crate) fn run_syrk_avx512f(p: &Problem, a: &[f32], c: &mut COut<'_>) -> Result<(), SimdError> {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(kern) = avx512f::Avx512F::detect() {
+        crate::gemm::syrk_upper(kern, p, a, c);
+        return Ok(());
+    }
+    let _ = (p, a, c);
+    Err(SimdError::BackendUnavailable {
+        backend: Backend::Avx512F,
+    })
+}
+
+// ------------------------------------------------------------- BF16 SIMD ----
+
+pub(crate) fn avx512bf16_available() -> bool {
+    #[cfg(target_arch = "x86_64")]
+    {
+        std::is_x86_feature_detected!("avx512bf16") && std::is_x86_feature_detected!("avx512f")
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        false
+    }
+}
+
+pub(crate) fn neon_bfmmla_available() -> bool {
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    {
+        std::arch::is_aarch64_feature_detected!("bf16")
+    }
+    #[cfg(not(all(target_arch = "aarch64", target_feature = "neon")))]
+    {
+        false
+    }
+}
+
+#[cfg_attr(
+    not(any(
+        all(target_arch = "aarch64", target_feature = "neon"),
+        target_arch = "x86_64"
+    )),
+    allow(dead_code)
+)]
+fn assert_bf16_panels(
+    k_groups: usize,
+    mr: usize,
+    nr: usize,
+    k_step: usize,
+    a: &[u16],
+    b: &[u16],
+    acc: &[f32],
+) {
+    let a_need = k_groups
+        .checked_mul(mr)
+        .and_then(|v| v.checked_mul(k_step))
+        .expect("k_groups*MR*K_STEP overflows");
+    let b_need = k_groups
+        .checked_mul(nr)
+        .and_then(|v| v.checked_mul(k_step))
+        .expect("k_groups*NR*K_STEP overflows");
+    assert!(a.len() >= a_need, "packed BF16 A panel too short");
+    assert!(b.len() >= b_need, "packed BF16 B panel too short");
+    assert_eq!(acc.len(), mr * nr, "BF16 accumulator tile has wrong size");
+}
+
+#[cfg(target_arch = "x86_64")]
+mod avx512bf16 {
+    use super::assert_bf16_panels;
+    use crate::gemm::Bf16MicroKernel;
+    use core::arch::x86_64::{
+        __m512, __m512bh, __m512i, _mm512_dpbf16_ps, _mm512_loadu_ps, _mm512_loadu_si512,
+        _mm512_set1_epi32, _mm512_storeu_ps,
+    };
+
+    /// 12×32 BF16 tile (`K_STEP = 2`): 24 F32 ZMM accumulators, 2 ZMM for B, 1 for A.
+    #[derive(Clone, Copy)]
+    pub(crate) struct Avx512Bf16 {
+        _detected: (),
+    }
+
+    impl Avx512Bf16 {
+        pub(crate) fn detect() -> Option<Self> {
+            super::avx512bf16_available().then_some(Self { _detected: () })
+        }
+    }
+
+    impl Bf16MicroKernel for Avx512Bf16 {
+        const MR: usize = crate::Bf16Backend::Avx512Bf16.tile().0;
+        const NR: usize = crate::Bf16Backend::Avx512Bf16.tile().1;
+        const K_STEP: usize = crate::Bf16Backend::Avx512Bf16.k_step();
+
+        fn run(self, k_groups: usize, a: &[u16], b: &[u16], acc: &mut [f32]) {
+            assert_bf16_panels(k_groups, 12, 32, 2, a, b, acc);
+            // SAFETY: `self` exists only if `detect` saw AVX-512BF16 + AVX-512F.
+            // `assert_bf16_panels` checked `a.len() >= k_groups * 24`,
+            // `b.len() >= k_groups * 64`, and `acc.len() == 384`.
+            unsafe { kernel_bf16_12x32(k_groups, a.as_ptr(), b.as_ptr(), acc.as_mut_ptr()) }
+        }
+    }
+
+    /// # Safety
+    ///
+    /// AVX-512BF16 and AVX-512F must be available. `a` must be readable for
+    /// `k_groups * 24` `u16`s, `b` for `k_groups * 64` `u16`s, and `c` readable
+    /// and writable for 384 `f32`s.
+    #[target_feature(enable = "avx512bf16,avx512f")]
+    unsafe fn kernel_bf16_12x32(k_groups: usize, a: *const u16, b: *const u16, c: *mut f32) {
+        let mut acc: [[__m512; 2]; 12];
+        // SAFETY: `c` is valid for 384 floats.
+        unsafe {
+            acc = core::array::from_fn(|r| {
+                core::array::from_fn(|q| _mm512_loadu_ps(c.add(r * 32 + q * 16)))
+            });
+        }
+        for p2 in 0..k_groups {
+            // SAFETY: `p2 < k_groups`, so `b[p2*64 .. p2*64+64]` (128 bytes)
+            // and `a[p2*24 .. p2*24+24]` (48 bytes) are in bounds.
+            let (b0, b1): (__m512bh, __m512bh) = unsafe {
+                let raw0 = _mm512_loadu_si512(b.add(p2 * 64).cast());
+                let raw1 = _mm512_loadu_si512(b.add(p2 * 64 + 32).cast());
+                (
+                    core::mem::transmute::<__m512i, __m512bh>(raw0),
+                    core::mem::transmute::<__m512i, __m512bh>(raw1),
+                )
+            };
+            for (r, row) in acc.iter_mut().enumerate() {
+                // SAFETY: `p2 * 24 + r * 2 + 1 < k_groups * 24`.
+                let pair: i32 =
+                    unsafe { core::ptr::read_unaligned(a.add(p2 * 24 + r * 2).cast::<i32>()) };
+                // SAFETY: `__m512i` and `__m512bh` are both 512-bit SIMD vectors.
+                let av: __m512bh =
+                    unsafe { core::mem::transmute::<__m512i, __m512bh>(_mm512_set1_epi32(pair)) };
+                row[0] = _mm512_dpbf16_ps(row[0], av, b0);
+                row[1] = _mm512_dpbf16_ps(row[1], av, b1);
+            }
+        }
+        // SAFETY: `c` is writable for 384 floats.
+        unsafe {
+            for (r, row) in acc.iter().enumerate() {
+                for (q, v) in row.iter().enumerate() {
+                    _mm512_storeu_ps(c.add(r * 32 + q * 16), *v);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+mod neon_bfmmla {
+    use super::assert_bf16_panels;
+    use crate::gemm::Bf16MicroKernel;
+    use core::arch::aarch64::{
+        float32x4_t, uint16x8_t, vcombine_f32, vget_high_f32, vget_low_f32, vld1_f32, vld1q_u16,
+        vst1_f32,
+    };
+
+    /// 8×12 BF16 tile (`K_STEP = 4`) using ARMv8.6-A `bfmmla`:
+    /// 24 F32 accumulators (4 row-pairs × 6 col-pairs of 2×2 blocks).
+    #[derive(Clone, Copy)]
+    pub(crate) struct NeonBfmmla {
+        _detected: (),
+    }
+
+    impl NeonBfmmla {
+        pub(crate) fn detect() -> Option<Self> {
+            super::neon_bfmmla_available().then_some(Self { _detected: () })
+        }
+    }
+
+    impl Bf16MicroKernel for NeonBfmmla {
+        const MR: usize = crate::Bf16Backend::NeonBfmmla.tile().0;
+        const NR: usize = crate::Bf16Backend::NeonBfmmla.tile().1;
+        const K_STEP: usize = crate::Bf16Backend::NeonBfmmla.k_step();
+
+        fn run(self, k_groups: usize, a: &[u16], b: &[u16], acc: &mut [f32]) {
+            assert_bf16_panels(k_groups, 8, 12, 4, a, b, acc);
+            // SAFETY: `self` exists only if `detect` saw NEON + BF16.
+            // `assert_bf16_panels` checked `a.len() >= k_groups * 32`,
+            // `b.len() >= k_groups * 48`, and `acc.len() == 96`.
+            unsafe { kernel_bf16_8x12(k_groups, a.as_ptr(), b.as_ptr(), acc.as_mut_ptr()) }
+        }
+    }
+
+    /// # Safety
+    ///
+    /// NEON and BF16 (`bfmmla`) must be available.
+    #[target_feature(enable = "neon,bf16")]
+    #[inline]
+    unsafe fn bfmmla(mut acc: float32x4_t, a: uint16x8_t, b: uint16x8_t) -> float32x4_t {
+        // SAFETY: `bf16` is enabled on this function; `bfmmla` only reads `a`,
+        // `b`, `acc` and writes `acc` with no memory access.
+        unsafe {
+            core::arch::asm!(
+                "bfmmla {d:v}.4s, {a:v}.8h, {b:v}.8h",
+                d = inout(vreg) acc,
+                a = in(vreg) a,
+                b = in(vreg) b,
+                options(pure, nomem, nostack),
+            );
+        }
+        acc
+    }
+
+    /// # Safety
+    ///
+    /// NEON and BF16 must be available. `a` must be readable for `k_groups * 32`
+    /// `u16`s, `b` for `k_groups * 48` `u16`s, and `c` readable and writable for 96 `f32`s.
+    #[target_feature(enable = "neon,bf16")]
+    unsafe fn kernel_bf16_8x12(k_groups: usize, a: *const u16, b: *const u16, c: *mut f32) {
+        let mut acc: [[float32x4_t; 6]; 4];
+        // SAFETY: `c` is valid for 96 floats (8 rows × 12 cols).
+        unsafe {
+            acc = core::array::from_fn(|rp| {
+                core::array::from_fn(|cp| {
+                    let lo = vld1_f32(c.add((rp * 2) * 12 + cp * 2));
+                    let hi = vld1_f32(c.add((rp * 2 + 1) * 12 + cp * 2));
+                    vcombine_f32(lo, hi)
+                })
+            });
+        }
+        for p4 in 0..k_groups {
+            // SAFETY: `p4 < k_groups`, so `a[p4*32..p4*32+32]` and
+            // `b[p4*48..p4*48+48]` are in bounds.
+            unsafe {
+                let a0 = vld1q_u16(a.add(p4 * 32));
+                let a1 = vld1q_u16(a.add(p4 * 32 + 8));
+                let a2 = vld1q_u16(a.add(p4 * 32 + 16));
+                let a3 = vld1q_u16(a.add(p4 * 32 + 24));
+                for cp in 0..6 {
+                    let bv = vld1q_u16(b.add(p4 * 48 + cp * 8));
+                    acc[0][cp] = bfmmla(acc[0][cp], a0, bv);
+                    acc[1][cp] = bfmmla(acc[1][cp], a1, bv);
+                    acc[2][cp] = bfmmla(acc[2][cp], a2, bv);
+                    acc[3][cp] = bfmmla(acc[3][cp], a3, bv);
+                }
+            }
+        }
+        // SAFETY: `c` is writable for 96 floats.
+        unsafe {
+            for (rp, row_pair) in acc.iter().enumerate() {
+                for (cp, &v) in row_pair.iter().enumerate() {
+                    vst1_f32(c.add((rp * 2) * 12 + cp * 2), vget_low_f32(v));
+                    vst1_f32(c.add((rp * 2 + 1) * 12 + cp * 2), vget_high_f32(v));
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn run_bf16_avx512(
+    p: &Problem,
+    a: &[f32],
+    b: &[f32],
+    c: &mut COut<'_>,
+) -> Result<(), SimdError> {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(kern) = avx512bf16::Avx512Bf16::detect() {
+        crate::gemm::bf16_gemm(kern, p, a, b, c);
+        return Ok(());
+    }
+    let _ = (p, a, b, c);
+    Err(SimdError::Bf16BackendUnavailable {
+        backend: Bf16Backend::Avx512Bf16,
+    })
+}
+
+pub(crate) fn run_bf16_syrk_avx512(
+    p: &Problem,
+    a: &[f32],
+    c: &mut COut<'_>,
+) -> Result<(), SimdError> {
+    #[cfg(target_arch = "x86_64")]
+    if let Some(kern) = avx512bf16::Avx512Bf16::detect() {
+        crate::gemm::bf16_syrk_upper(kern, p, a, c);
+        return Ok(());
+    }
+    let _ = (p, a, c);
+    Err(SimdError::Bf16BackendUnavailable {
+        backend: Bf16Backend::Avx512Bf16,
+    })
+}
+
+pub(crate) fn run_bf16_neon_bfmmla(
+    p: &Problem,
+    a: &[f32],
+    b: &[f32],
+    c: &mut COut<'_>,
+) -> Result<(), SimdError> {
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    if let Some(kern) = neon_bfmmla::NeonBfmmla::detect() {
+        crate::gemm::bf16_gemm(kern, p, a, b, c);
+        return Ok(());
+    }
+    let _ = (p, a, b, c);
+    Err(SimdError::Bf16BackendUnavailable {
+        backend: Bf16Backend::NeonBfmmla,
+    })
+}
+
+pub(crate) fn run_bf16_syrk_neon_bfmmla(
+    p: &Problem,
+    a: &[f32],
+    c: &mut COut<'_>,
+) -> Result<(), SimdError> {
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    if let Some(kern) = neon_bfmmla::NeonBfmmla::detect() {
+        crate::gemm::bf16_syrk_upper(kern, p, a, c);
+        return Ok(());
+    }
+    let _ = (p, a, c);
+    Err(SimdError::Bf16BackendUnavailable {
+        backend: Bf16Backend::NeonBfmmla,
     })
 }
 
@@ -2082,5 +2778,764 @@ mod sha_ni {
             _mm_extract_epi32::<1>(cdgh) as u32,
             _mm_extract_epi32::<0>(cdgh) as u32,
         ];
+    }
+}
+
+// ------------------------------------------------------- Scoped Tile Sets ----
+
+struct GateState {
+    closed: bool,
+    active: usize,
+}
+
+/// Multi-worker scope fence generalizing [`BandCell`] to `N` concurrent workers.
+///
+/// While open, any number of workers may [`ScopeGate::enter`] and run a tile.
+/// [`ScopeGate::close`] marks the gate closed and blocks until every active
+/// worker has exited (whether normally or by unwind), guaranteeing that no
+/// worker can dereference borrowed slice pointers after the enclosing scope
+/// returns or unwinds.
+pub(crate) struct ScopeGate {
+    state: std::sync::Mutex<GateState>,
+    idle: std::sync::Condvar,
+}
+
+impl ScopeGate {
+    pub(crate) fn new() -> Self {
+        Self {
+            state: std::sync::Mutex::new(GateState {
+                closed: false,
+                active: 0,
+            }),
+            idle: std::sync::Condvar::new(),
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, GateState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn enter(&self) -> bool {
+        let mut st = self.lock();
+        if st.closed {
+            return false;
+        }
+        st.active += 1;
+        true
+    }
+
+    fn leave(&self) {
+        let mut st = self.lock();
+        st.active -= 1;
+        if st.closed && st.active == 0 {
+            self.idle.notify_all();
+        }
+    }
+
+    /// Run `f` while holding an active gate slot. Returns `None` if the scope
+    /// has already closed; otherwise returns `Some(f())` (leaving the gate even
+    /// if `f` unwinds).
+    pub(crate) fn run<R>(&self, f: impl FnOnce() -> R) -> Option<R> {
+        if !self.enter() {
+            return None;
+        }
+        struct Leave<'a>(&'a ScopeGate);
+        impl Drop for Leave<'_> {
+            fn drop(&mut self) {
+                self.0.leave();
+            }
+        }
+        let _leave = Leave(self);
+        Some(f())
+    }
+
+    /// Close the gate and wait for all active workers to finish.
+    pub(crate) fn close(&self) {
+        let mut st = self.lock();
+        st.closed = true;
+        while st.active > 0 {
+            st = self
+                .idle
+                .wait(st)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+    }
+}
+
+/// Closes a [`ScopeGate`] on both normal return and unwind.
+pub(crate) struct ScopeGuard(pub(crate) std::sync::Arc<ScopeGate>);
+
+impl Drop for ScopeGuard {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
+fn dispatch_gemm_backend(
+    backend: Backend,
+    p: &Problem,
+    a: &[f32],
+    b: &[f32],
+    c: &mut COut<'_>,
+) -> Result<(), SimdError> {
+    match backend {
+        Backend::Portable => {
+            crate::gemm::gemm(crate::gemm::Portable, p, a, b, c);
+            Ok(())
+        }
+        Backend::Neon => run_neon(p, a, b, c),
+        Backend::Avx512F => run_avx512f(p, a, b, c),
+        Backend::Avx2Fma => run_avx2_fma(p, a, b, c),
+    }
+}
+
+fn dispatch_syrk_backend(
+    backend: Backend,
+    p: &Problem,
+    a: &[f32],
+    c: &mut COut<'_>,
+) -> Result<(), SimdError> {
+    match backend {
+        Backend::Portable => {
+            crate::gemm::syrk_upper(crate::gemm::Portable, p, a, c);
+            Ok(())
+        }
+        Backend::Neon => run_syrk_neon(p, a, c),
+        Backend::Avx512F => run_syrk_avx512f(p, a, c),
+        Backend::Avx2Fma => run_syrk_avx2_fma(p, a, c),
+    }
+}
+
+fn dispatch_bf16_gemm_backend(
+    backend: Bf16Backend,
+    p: &Problem,
+    a: &[f32],
+    b: &[f32],
+    c: &mut COut<'_>,
+) -> Result<(), SimdError> {
+    match backend {
+        Bf16Backend::Portable => {
+            crate::gemm::bf16_gemm(crate::gemm::PortableBf16, p, a, b, c);
+            Ok(())
+        }
+        Bf16Backend::Avx512Bf16 => run_bf16_avx512(p, a, b, c),
+        Bf16Backend::NeonBfmmla => run_bf16_neon_bfmmla(p, a, b, c),
+    }
+}
+
+fn dispatch_bf16_syrk_backend(
+    backend: Bf16Backend,
+    p: &Problem,
+    a: &[f32],
+    c: &mut COut<'_>,
+) -> Result<(), SimdError> {
+    match backend {
+        Bf16Backend::Portable => {
+            crate::gemm::bf16_syrk_upper(crate::gemm::PortableBf16, p, a, c);
+            Ok(())
+        }
+        Bf16Backend::Avx512Bf16 => run_bf16_syrk_avx512(p, a, c),
+        Bf16Backend::NeonBfmmla => run_bf16_syrk_neon_bfmmla(p, a, c),
+    }
+}
+
+struct SgemmTileInner {
+    a_ptr: *const f32,
+    a_len: usize,
+    b_ptr: *const f32,
+    b_len: usize,
+    c_ptr: *mut f32,
+    p: Problem,
+    tm: usize,
+    tn: usize,
+    col_tiles: usize,
+    backend: Backend,
+    claimed: Box<[std::sync::atomic::AtomicBool]>,
+    gate: std::sync::Arc<ScopeGate>,
+}
+
+// SAFETY: `a_ptr`, `b_ptr`, and `c_ptr` are only dereferenced inside
+// `gate.run(...)`, which `ScopeGuard` outwaits on both normal return and
+// unwind. `a_ptr` and `b_ptr` are read-only; each tile index `t` is claimed at
+// most once via `claimed[t].swap(true, AcqRel)` and accesses a disjoint
+// rectangular subset of `C` via per-row raw pointers (`COut`).
+unsafe impl Send for SgemmTileInner {}
+// SAFETY: same invariant as `Send` above.
+unsafe impl Sync for SgemmTileInner {}
+
+/// Handle to disjoint 2D output tiles of one [`crate::with_sgemm_tiles`] call.
+///
+/// `SgemmTileSet` is `Clone + Send + Sync + 'static`, so it can be moved into
+/// persistent worker pool closures without spawning scoped OS threads. Calling
+/// [`Self::run`] after the enclosing scope has ended is a safe no-op returning
+/// `Ok(false)`.
+#[derive(Clone)]
+pub struct SgemmTileSet {
+    inner: std::sync::Arc<SgemmTileInner>,
+}
+
+impl SgemmTileSet {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        backend: Backend,
+        p: Problem,
+        a: &[f32],
+        b: &[f32],
+        c: &mut [f32],
+        tm: usize,
+        tn: usize,
+        gate: std::sync::Arc<ScopeGate>,
+    ) -> Self {
+        let row_tiles = p.m.div_ceil(tm);
+        let col_tiles = p.n.div_ceil(tn);
+        let count = row_tiles * col_tiles;
+        let claimed = (0..count)
+            .map(|_| std::sync::atomic::AtomicBool::new(false))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Self {
+            inner: std::sync::Arc::new(SgemmTileInner {
+                a_ptr: a.as_ptr(),
+                a_len: a.len(),
+                b_ptr: b.as_ptr(),
+                b_len: b.len(),
+                c_ptr: c.as_mut_ptr(),
+                p,
+                tm,
+                tn,
+                col_tiles,
+                backend,
+                claimed,
+                gate,
+            }),
+        }
+    }
+
+    /// Number of disjoint tiles in this grid.
+    pub fn count(&self) -> usize {
+        self.inner.claimed.len()
+    }
+
+    /// Computes tile `index` directly into `C` if the scope is still open and
+    /// `index` has not already been claimed.
+    ///
+    /// Returns `Ok(true)` if the tile ran, `Ok(false)` if `index >= count()`,
+    /// the tile was already claimed, or the scope has closed.
+    pub fn run(&self, index: usize) -> Result<bool, SimdError> {
+        let inner = &self.inner;
+        let Some(flag) = inner.claimed.get(index) else {
+            return Ok(false);
+        };
+        let Some(res) = inner.gate.run(|| {
+            if flag.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                return Ok(false);
+            }
+            let tr = index / inner.col_tiles;
+            let tc = index % inner.col_tiles;
+            let row0 = tr * inner.tm;
+            let col0 = tc * inner.tn;
+            let rows = inner.tm.min(inner.p.m - row0);
+            let cols = inner.tn.min(inner.p.n - col0);
+            let tile_p = Problem {
+                m: rows,
+                n: cols,
+                k: inner.p.k,
+                a_rs: inner.p.a_rs,
+                a_cs: inner.p.a_cs,
+                b_rs: inner.p.b_rs,
+                b_cs: inner.p.b_cs,
+                c_rs: inner.p.c_rs,
+                accumulate: inner.p.accumulate,
+            };
+            // SAFETY: `gate` is active so `a_ptr`, `b_ptr`, `c_ptr` are live.
+            // `Problem::validate` checked the full `(m, n, k)` extents, so
+            // offsetting `a` by `row0 * a_rs` and `b` by `col0 * b_cs` stays
+            // in bounds. Tile `(tr, tc)` is claimed once and disjoint in `C`.
+            let (a_slice, b_slice, mut c_out) = unsafe {
+                let a_off = if inner.p.k == 0 {
+                    0
+                } else {
+                    row0 * inner.p.a_rs
+                };
+                let b_off = if inner.p.k == 0 {
+                    0
+                } else {
+                    col0 * inner.p.b_cs
+                };
+                let a_slice =
+                    core::slice::from_raw_parts(inner.a_ptr.add(a_off), inner.a_len - a_off);
+                let b_slice =
+                    core::slice::from_raw_parts(inner.b_ptr.add(b_off), inner.b_len - b_off);
+                let c_tile_ptr = inner.c_ptr.add(row0 * inner.p.c_rs + col0);
+                let c_out = COut::from_raw_tile(c_tile_ptr, rows, cols, inner.p.c_rs);
+                (a_slice, b_slice, c_out)
+            };
+            dispatch_gemm_backend(inner.backend, &tile_p, a_slice, b_slice, &mut c_out)?;
+            Ok(true)
+        }) else {
+            return Ok(false);
+        };
+        res
+    }
+}
+
+struct SsyrkTileInner {
+    a_ptr: *const f32,
+    a_len: usize,
+    c_ptr: *mut f32,
+    p: Problem,
+    t_dim: usize,
+    coords: Box<[(usize, usize)]>,
+    backend: Backend,
+    claimed: Box<[std::sync::atomic::AtomicBool]>,
+    completed: std::sync::atomic::AtomicUsize,
+    gate: std::sync::Arc<ScopeGate>,
+}
+
+// SAFETY: same scope-gate and disjoint-tile invariants as `SgemmTileInner`.
+// Upper-triangle tiles `(tr, tc)` with `tr <= tc` cover disjoint rectangles of `C`.
+unsafe impl Send for SsyrkTileInner {}
+// SAFETY: same invariant as `Send` above.
+unsafe impl Sync for SsyrkTileInner {}
+
+/// Handle to disjoint upper-triangle tiles of one [`crate::with_ssyrk_tiles`] call.
+#[derive(Clone)]
+pub struct SsyrkTileSet {
+    inner: std::sync::Arc<SsyrkTileInner>,
+}
+
+impl SsyrkTileSet {
+    pub(crate) fn new(
+        backend: Backend,
+        p: Problem,
+        a: &[f32],
+        c: &mut [f32],
+        t_dim: usize,
+        gate: std::sync::Arc<ScopeGate>,
+    ) -> Self {
+        let grid = p.n.div_ceil(t_dim);
+        let mut coords = Vec::with_capacity(grid * (grid + 1) / 2);
+        for tr in 0..grid {
+            for tc in tr..grid {
+                coords.push((tr, tc));
+            }
+        }
+        let count = coords.len();
+        let claimed = (0..count)
+            .map(|_| std::sync::atomic::AtomicBool::new(false))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Self {
+            inner: std::sync::Arc::new(SsyrkTileInner {
+                a_ptr: a.as_ptr(),
+                a_len: a.len(),
+                c_ptr: c.as_mut_ptr(),
+                p,
+                t_dim,
+                coords: coords.into_boxed_slice(),
+                backend,
+                claimed,
+                completed: std::sync::atomic::AtomicUsize::new(0),
+                gate,
+            }),
+        }
+    }
+
+    /// Number of upper-triangle tiles in this grid.
+    pub fn count(&self) -> usize {
+        self.inner.coords.len()
+    }
+
+    pub(crate) fn completed(&self) -> usize {
+        self.inner
+            .completed
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Computes upper-triangle tile `index` directly into `C`.
+    pub fn run(&self, index: usize) -> Result<bool, SimdError> {
+        let inner = &self.inner;
+        let Some(flag) = inner.claimed.get(index) else {
+            return Ok(false);
+        };
+        let Some(res) = inner.gate.run(|| {
+            if flag.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                return Ok(false);
+            }
+            let (tr, tc) = inner.coords[index];
+            let row0 = tr * inner.t_dim;
+            let col0 = tc * inner.t_dim;
+            let rows = inner.t_dim.min(inner.p.n - row0);
+            let cols = inner.t_dim.min(inner.p.n - col0);
+            let tile_p = Problem {
+                m: rows,
+                n: cols,
+                k: inner.p.k,
+                a_rs: inner.p.a_rs,
+                a_cs: inner.p.a_cs,
+                b_rs: inner.p.b_rs,
+                b_cs: inner.p.b_cs,
+                c_rs: inner.p.c_rs,
+                accumulate: false,
+            };
+            // SAFETY: `gate` is active; `a_ptr` and `c_ptr` are live and
+            // validated for `(n, k)` and `(n, n, c_rs)`. Tile `(tr, tc)` is
+            // claimed once and disjoint in `C`.
+            unsafe {
+                let a_off = if inner.p.k == 0 {
+                    0
+                } else {
+                    row0 * inner.p.a_rs
+                };
+                let a_slice =
+                    core::slice::from_raw_parts(inner.a_ptr.add(a_off), inner.a_len - a_off);
+                let c_tile_ptr = inner.c_ptr.add(row0 * inner.p.c_rs + col0);
+                let mut c_out = COut::from_raw_tile(c_tile_ptr, rows, cols, inner.p.c_rs);
+                if tr == tc {
+                    dispatch_syrk_backend(inner.backend, &tile_p, a_slice, &mut c_out)?;
+                } else {
+                    let b_off = if inner.p.k == 0 {
+                        0
+                    } else {
+                        col0 * inner.p.b_cs
+                    };
+                    let b_slice =
+                        core::slice::from_raw_parts(inner.a_ptr.add(b_off), inner.a_len - b_off);
+                    dispatch_gemm_backend(inner.backend, &tile_p, a_slice, b_slice, &mut c_out)?;
+                }
+            }
+            inner
+                .completed
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
+            Ok(true)
+        }) else {
+            return Ok(false);
+        };
+        res
+    }
+}
+
+struct Bf16GemmTileInner {
+    a_ptr: *const f32,
+    a_len: usize,
+    b_ptr: *const f32,
+    b_len: usize,
+    c_ptr: *mut f32,
+    p: Problem,
+    tm: usize,
+    tn: usize,
+    col_tiles: usize,
+    backend: Bf16Backend,
+    claimed: Box<[std::sync::atomic::AtomicBool]>,
+    gate: std::sync::Arc<ScopeGate>,
+}
+
+// SAFETY: same scope-gate and disjoint-tile invariants as `SgemmTileInner`.
+unsafe impl Send for Bf16GemmTileInner {}
+// SAFETY: same invariant as `Send` above.
+unsafe impl Sync for Bf16GemmTileInner {}
+
+/// Handle to disjoint 2D output tiles of one [`crate::with_bf16_gemm_tiles`] call.
+#[derive(Clone)]
+pub struct Bf16GemmTileSet {
+    inner: std::sync::Arc<Bf16GemmTileInner>,
+}
+
+impl Bf16GemmTileSet {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        backend: Bf16Backend,
+        p: Problem,
+        a: &[f32],
+        b: &[f32],
+        c: &mut [f32],
+        tm: usize,
+        tn: usize,
+        gate: std::sync::Arc<ScopeGate>,
+    ) -> Self {
+        let row_tiles = p.m.div_ceil(tm);
+        let col_tiles = p.n.div_ceil(tn);
+        let count = row_tiles * col_tiles;
+        let claimed = (0..count)
+            .map(|_| std::sync::atomic::AtomicBool::new(false))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Self {
+            inner: std::sync::Arc::new(Bf16GemmTileInner {
+                a_ptr: a.as_ptr(),
+                a_len: a.len(),
+                b_ptr: b.as_ptr(),
+                b_len: b.len(),
+                c_ptr: c.as_mut_ptr(),
+                p,
+                tm,
+                tn,
+                col_tiles,
+                backend,
+                claimed,
+                gate,
+            }),
+        }
+    }
+
+    /// Number of disjoint tiles in this grid.
+    pub fn count(&self) -> usize {
+        self.inner.claimed.len()
+    }
+
+    /// Computes BF16 tile `index` directly into `C`.
+    pub fn run(&self, index: usize) -> Result<bool, SimdError> {
+        let inner = &self.inner;
+        let Some(flag) = inner.claimed.get(index) else {
+            return Ok(false);
+        };
+        let Some(res) = inner.gate.run(|| {
+            if flag.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                return Ok(false);
+            }
+            let tr = index / inner.col_tiles;
+            let tc = index % inner.col_tiles;
+            let row0 = tr * inner.tm;
+            let col0 = tc * inner.tn;
+            let rows = inner.tm.min(inner.p.m - row0);
+            let cols = inner.tn.min(inner.p.n - col0);
+            let tile_p = Problem {
+                m: rows,
+                n: cols,
+                k: inner.p.k,
+                a_rs: inner.p.a_rs,
+                a_cs: inner.p.a_cs,
+                b_rs: inner.p.b_rs,
+                b_cs: inner.p.b_cs,
+                c_rs: inner.p.c_rs,
+                accumulate: inner.p.accumulate,
+            };
+            // SAFETY: `gate` is active; pointers are live and validated; tile
+            // `(tr, tc)` is claimed once and disjoint in `C`.
+            let (a_slice, b_slice, mut c_out) = unsafe {
+                let a_off = if inner.p.k == 0 {
+                    0
+                } else {
+                    row0 * inner.p.a_rs
+                };
+                let b_off = if inner.p.k == 0 {
+                    0
+                } else {
+                    col0 * inner.p.b_cs
+                };
+                let a_slice =
+                    core::slice::from_raw_parts(inner.a_ptr.add(a_off), inner.a_len - a_off);
+                let b_slice =
+                    core::slice::from_raw_parts(inner.b_ptr.add(b_off), inner.b_len - b_off);
+                let c_tile_ptr = inner.c_ptr.add(row0 * inner.p.c_rs + col0);
+                let c_out = COut::from_raw_tile(c_tile_ptr, rows, cols, inner.p.c_rs);
+                (a_slice, b_slice, c_out)
+            };
+            dispatch_bf16_gemm_backend(inner.backend, &tile_p, a_slice, b_slice, &mut c_out)?;
+            Ok(true)
+        }) else {
+            return Ok(false);
+        };
+        res
+    }
+}
+
+struct Bf16SyrkTileInner {
+    a_ptr: *const f32,
+    a_len: usize,
+    c_ptr: *mut f32,
+    p: Problem,
+    t_dim: usize,
+    coords: Box<[(usize, usize)]>,
+    backend: Bf16Backend,
+    claimed: Box<[std::sync::atomic::AtomicBool]>,
+    completed: std::sync::atomic::AtomicUsize,
+    gate: std::sync::Arc<ScopeGate>,
+}
+
+// SAFETY: same scope-gate and disjoint-tile invariants as `SsyrkTileInner`.
+unsafe impl Send for Bf16SyrkTileInner {}
+// SAFETY: same invariant as `Send` above.
+unsafe impl Sync for Bf16SyrkTileInner {}
+
+/// Handle to disjoint upper-triangle tiles of one [`crate::with_bf16_syrk_tiles`] call.
+#[derive(Clone)]
+pub struct Bf16SyrkTileSet {
+    inner: std::sync::Arc<Bf16SyrkTileInner>,
+}
+
+impl Bf16SyrkTileSet {
+    pub(crate) fn new(
+        backend: Bf16Backend,
+        p: Problem,
+        a: &[f32],
+        c: &mut [f32],
+        t_dim: usize,
+        gate: std::sync::Arc<ScopeGate>,
+    ) -> Self {
+        let grid = p.n.div_ceil(t_dim);
+        let mut coords = Vec::with_capacity(grid * (grid + 1) / 2);
+        for tr in 0..grid {
+            for tc in tr..grid {
+                coords.push((tr, tc));
+            }
+        }
+        let count = coords.len();
+        let claimed = (0..count)
+            .map(|_| std::sync::atomic::AtomicBool::new(false))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Self {
+            inner: std::sync::Arc::new(Bf16SyrkTileInner {
+                a_ptr: a.as_ptr(),
+                a_len: a.len(),
+                c_ptr: c.as_mut_ptr(),
+                p,
+                t_dim,
+                coords: coords.into_boxed_slice(),
+                backend,
+                claimed,
+                completed: std::sync::atomic::AtomicUsize::new(0),
+                gate,
+            }),
+        }
+    }
+
+    /// Number of upper-triangle tiles in this grid.
+    pub fn count(&self) -> usize {
+        self.inner.coords.len()
+    }
+
+    pub(crate) fn completed(&self) -> usize {
+        self.inner
+            .completed
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Computes upper-triangle BF16 tile `index` directly into `C`.
+    pub fn run(&self, index: usize) -> Result<bool, SimdError> {
+        let inner = &self.inner;
+        let Some(flag) = inner.claimed.get(index) else {
+            return Ok(false);
+        };
+        let Some(res) = inner.gate.run(|| {
+            if flag.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                return Ok(false);
+            }
+            let (tr, tc) = inner.coords[index];
+            let row0 = tr * inner.t_dim;
+            let col0 = tc * inner.t_dim;
+            let rows = inner.t_dim.min(inner.p.n - row0);
+            let cols = inner.t_dim.min(inner.p.n - col0);
+            let tile_p = Problem {
+                m: rows,
+                n: cols,
+                k: inner.p.k,
+                a_rs: inner.p.a_rs,
+                a_cs: inner.p.a_cs,
+                b_rs: inner.p.b_rs,
+                b_cs: inner.p.b_cs,
+                c_rs: inner.p.c_rs,
+                accumulate: false,
+            };
+            // SAFETY: `gate` is active; pointers are live and validated; tile
+            // `(tr, tc)` is claimed once and disjoint in `C`.
+            unsafe {
+                let a_off = if inner.p.k == 0 {
+                    0
+                } else {
+                    row0 * inner.p.a_rs
+                };
+                let a_slice =
+                    core::slice::from_raw_parts(inner.a_ptr.add(a_off), inner.a_len - a_off);
+                let c_tile_ptr = inner.c_ptr.add(row0 * inner.p.c_rs + col0);
+                let mut c_out = COut::from_raw_tile(c_tile_ptr, rows, cols, inner.p.c_rs);
+                if tr == tc {
+                    dispatch_bf16_syrk_backend(inner.backend, &tile_p, a_slice, &mut c_out)?;
+                } else {
+                    let b_off = if inner.p.k == 0 {
+                        0
+                    } else {
+                        col0 * inner.p.b_cs
+                    };
+                    let b_slice =
+                        core::slice::from_raw_parts(inner.a_ptr.add(b_off), inner.a_len - b_off);
+                    dispatch_bf16_gemm_backend(
+                        inner.backend,
+                        &tile_p,
+                        a_slice,
+                        b_slice,
+                        &mut c_out,
+                    )?;
+                }
+            }
+            inner
+                .completed
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
+            Ok(true)
+        }) else {
+            return Ok(false);
+        };
+        res
+    }
+}
+
+#[cfg(test)]
+mod scope_gate_tests {
+    use super::{ScopeGate, ScopeGuard};
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+    use std::sync::{mpsc, Arc};
+
+    #[test]
+    fn scope_gate_rejects_after_close() {
+        let gate = ScopeGate::new();
+        gate.close();
+        assert!(gate
+            .run(|| unreachable!("closed gate must not run"))
+            .is_none());
+    }
+
+    #[test]
+    fn scope_gate_waits_for_active_workers_on_close() {
+        let gate = Arc::new(ScopeGate::new());
+        let (started_tx, started) = mpsc::channel();
+        let (release_tx, release) = mpsc::channel::<()>();
+        let worker = {
+            let gate = Arc::clone(&gate);
+            std::thread::spawn(move || {
+                gate.run(|| {
+                    started_tx.send(()).unwrap();
+                    release.recv().unwrap();
+                    42usize
+                })
+            })
+        };
+        started.recv().unwrap();
+        let closer = {
+            let gate = Arc::clone(&gate);
+            std::thread::spawn(move || gate.close())
+        };
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert!(!closer.is_finished());
+        release_tx.send(()).unwrap();
+        assert_eq!(worker.join().unwrap(), Some(42));
+        closer.join().unwrap();
+    }
+
+    #[test]
+    fn scope_guard_closes_on_unwind_and_unwinding_worker_leaves_gate() {
+        let gate = Arc::new(ScopeGate::new());
+        let worker_res = catch_unwind(AssertUnwindSafe(|| {
+            gate.run(|| panic!("worker unwind"));
+        }));
+        assert!(worker_res.is_err());
+        let body_res = catch_unwind(AssertUnwindSafe(|| {
+            let _guard = ScopeGuard(Arc::clone(&gate));
+            panic!("body unwind");
+        }));
+        assert!(body_res.is_err());
+        assert!(gate.run(|| unreachable!("closed after unwind")).is_none());
     }
 }
