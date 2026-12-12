@@ -20,11 +20,16 @@
 //!    `backend.adamw_step` for each parameter with a gradient, advances its
 //!    `step` counter, and synchronizes the backend.
 
+use std::collections::BTreeSet;
+
 use ojas_core::{
-    adamw_step_dims, check_adamw, next_step, AdamWConfig, Backend, BackendId, DType, OjasError,
-    Tensor,
+    adamw_step_dims, check_adamw, next_step, AdamWBatchEntry, AdamWConfig, Backend, BackendId,
+    DType, OjasError, Tensor,
 };
 use ojas_cpu::CpuBackend;
+
+/// Largest f32 whose square is finite (`2^64 - 2^40`).
+const GRAD_ABS_LIMIT: f32 = 1.844_674_3e19;
 
 /// A gradient entry accepted by [`AdamW::step`].
 ///
@@ -160,8 +165,8 @@ impl<B: Backend> AdamW<B> {
         }
 
         // Pass 1: validate every entry before mutating any parameter or state.
-        self.backend.sync()?;
         let mut needed_states: Vec<usize> = Vec::new();
+        let mut present_grads: Vec<&Tensor> = Vec::new();
         for (i, (param, grad_in)) in params.iter_mut().zip(grads.iter()).enumerate() {
             let Some(grad) = grad_in.as_grad() else {
                 continue;
@@ -204,11 +209,11 @@ impl<B: Backend> AdamW<B> {
                 updatable(OP, param)?;
                 needed_states.push(i);
             }
-            let host = grad.to_host(self.backend.budget())?;
-            let values = host.f32_slice()?;
-            if values.iter().any(|&g| !(g * g).is_finite()) {
-                return Err(OjasError::NonFinite { op: OP });
-            }
+            present_grads.push(grad);
+        }
+        if !present_grads.is_empty() {
+            self.backend
+                .check_grads_finite(&present_grads, Some(GRAD_ABS_LIMIT))?;
         }
 
         // Pre-allocate any missing moment buffers so a CapacityExceeded error
@@ -228,32 +233,60 @@ impl<B: Backend> AdamW<B> {
             ));
         }
 
-        // Pass 2: commit new states and apply updates.
+        // Pass 2: commit new states and apply updates in batched calls grouped by step count.
         if self.states.is_empty() && !params.is_empty() {
             self.states.resize_with(params.len(), || None);
         }
         for (i, state) in fresh_states {
             self.states[i] = Some(state);
         }
-        for (i, (param, grad_in)) in params.iter_mut().zip(grads.iter()).enumerate() {
-            let Some(grad) = grad_in.as_grad() else {
-                continue;
-            };
-            let state = self.states[i].as_mut().ok_or_else(|| OjasError::Backend {
-                id: self.backend.id(),
-                detail: format!("{OP}: missing optimizer state for parameter {i}"),
-            })?;
-            self.backend.adamw_step(
-                param,
-                grad,
-                &mut state.moment1,
-                &mut state.moment2,
-                state.step,
-                self.config,
-            )?;
-            state.step = next_step(state.step)?;
+        let mut distinct_steps = BTreeSet::new();
+        for (i, grad_in) in grads.iter().enumerate() {
+            if grad_in.as_grad().is_some() {
+                let state = self.states[i].as_ref().ok_or_else(|| OjasError::Backend {
+                    id: self.backend.id(),
+                    detail: format!("{OP}: missing optimizer state for parameter {i}"),
+                })?;
+                distinct_steps.insert(state.step);
+            }
         }
-        self.backend.sync()
+        for target_step in distinct_steps {
+            let mut entries = Vec::new();
+            for ((param, grad_in), state_opt) in params
+                .iter_mut()
+                .zip(grads.iter())
+                .zip(self.states.iter_mut())
+            {
+                let Some(grad) = grad_in.as_grad() else {
+                    continue;
+                };
+                let Some(state) = state_opt.as_mut() else {
+                    continue;
+                };
+                if state.step != target_step {
+                    continue;
+                }
+                entries.push(AdamWBatchEntry {
+                    param,
+                    grad,
+                    moment1: &mut state.moment1,
+                    moment2: &mut state.moment2,
+                    config: self.config,
+                });
+            }
+            if !entries.is_empty() {
+                self.backend
+                    .adamw_step_batch(&mut entries, target_step, 1.0)?;
+            }
+        }
+        for (grad_in, state_opt) in grads.iter().zip(self.states.iter_mut()) {
+            if grad_in.as_grad().is_some() {
+                if let Some(state) = state_opt.as_mut() {
+                    state.step = next_step(state.step)?;
+                }
+            }
+        }
+        Ok(())
     }
 }
 

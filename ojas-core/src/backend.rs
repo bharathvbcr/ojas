@@ -3136,6 +3136,19 @@ pub trait BackendModule: BackendCore {
         Ok(())
     }
 
+    /// Check that every element of every gradient tensor in `grads` is finite
+    /// and, when `max_abs` is `Some(limit)`, satisfies `|v| <= limit`.
+    ///
+    /// Executes on-device without downloading gradients to the host. Returns
+    /// `Ok(())` when all elements pass, or `Err(OjasError::NonFinite { op: "check_grads_finite" })`
+    /// if any element fails (or if a prior deferred device fault is pending).
+    /// Validate at the boundary with [`crate::check_grads_finite_dims`].
+    /// The default refuses with [`OjasError::Unsupported`].
+    fn check_grads_finite(&self, grads: &[&Tensor], max_abs: Option<f32>) -> Result<(), OjasError> {
+        let _ = (grads, max_abs);
+        Err(unsupported_op(self.id(), "check_grads_finite"))
+    }
+
     /// One matrix. Newton-Schulz runs at `config.ns5` ([`Ns5Precision`]). A
     /// backend without a [`Ns5Precision::Bf16`] path refuses it with
     /// [`OjasError::Unsupported`] before it charges or writes anything. `step`
@@ -3516,6 +3529,7 @@ macro_rules! with_backend_methods {
             op fn clip_grad_norm(&self, grads: &mut [$crate::Tensor], max_norm: f32) -> Result<f32, $crate::OjasError>;
             op fn adamw_step(&self, param: &mut $crate::Tensor, grad: &$crate::Tensor, moment1: &mut $crate::Tensor, moment2: &mut $crate::Tensor, step: u64, config: $crate::AdamWConfig) -> Result<(), $crate::OjasError>;
             op fn adamw_step_batch(&self, entries: &mut [$crate::AdamWBatchEntry<'_>], step: u64, grad_scale: f32) -> Result<(), $crate::OjasError>;
+            op fn check_grads_finite(&self, grads: &[&$crate::Tensor], max_abs: Option<f32>) -> Result<(), $crate::OjasError>;
             op fn muon_ns5_step(&self, param: &mut $crate::Tensor, grad: &$crate::Tensor, momentum: &mut $crate::Tensor, config: $crate::MuonNs5Config) -> Result<(), $crate::OjasError>;
             pure fn optimizer_scratch_bytes(&self, kind: $crate::OptimizerKind, rows: usize, cols: usize) -> Result<Option<u64>, $crate::OjasError>;
             op fn sync(&self) -> Result<(), $crate::OjasError>;
@@ -3778,6 +3792,7 @@ macro_rules! emit_in_group {
     (module, cross_entropy_mean_backward, $($then:tt)*) => { $($then)* };
     (module, adamw_step, $($then:tt)*) => { $($then)* };
     (module, adamw_step_batch, $($then:tt)*) => { $($then)* };
+    (module, check_grads_finite, $($then:tt)*) => { $($then)* };
     (module, muon_ns5_step, $($then:tt)*) => { $($then)* };
     (module, linear_cross_entropy_mean, $($then:tt)*) => { $($then)* };
     (module, cached_attention_forward, $($then:tt)*) => { $($then)* };
@@ -4884,6 +4899,7 @@ pub(crate) mod tests {
             op(backend.clip_grad_norm(std::slice::from_mut(&mut m), 1.0)),
             op(backend.adamw_step(&mut m, &t, &mut m2, &mut m3, 0, adamw)),
             op(backend.adamw_step_batch(&mut [], 0, 1.0)),
+            op(backend.check_grads_finite(&[], None)),
             op(backend.muon_ns5_step(&mut m, &t, &mut m2, muon)),
             op(backend.optimizer_scratch_bytes(OptimizerKind::MuonNs5, 1, 1)),
             op(backend.sync()),
@@ -5029,6 +5045,7 @@ pub(crate) mod tests {
             "clip_grad_norm",
             "adamw_step",
             "adamw_step_batch",
+            "check_grads_finite",
             "muon_ns5_step",
             "optimizer_scratch_bytes",
             "sync",
@@ -5273,6 +5290,7 @@ pub(crate) mod tests {
                     "cross_entropy_mean_backward",
                     "adamw_step",
                     "adamw_step_batch",
+                    "check_grads_finite",
                     "muon_ns5_step",
                     "linear_cross_entropy_mean",
                     "cached_attention_forward",
@@ -5464,6 +5482,10 @@ pub(crate) mod tests {
             }
             other => panic!("{want}: expected Unsupported, got {other:?}"),
         };
+        refused(
+            backend.check_grads_finite(&[&x], None),
+            "check_grads_finite",
+        );
         refused(
             backend
                 .linear_cross_entropy_mean(&x, &x, &ids, None, chunk, CeGrads::BOTH)

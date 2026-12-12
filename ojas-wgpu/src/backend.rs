@@ -93,27 +93,28 @@
 use std::sync::Arc;
 
 use ojas_core::{
-    accumulate_grad_dims, adamw_step_dims, argmax_rows_dims, cached_attention_dims,
-    cached_attention_partial_elems, causal_conv1d_silu_backward_dims,
+    accumulate_grad_dims, adamw_step_batch_dims, adamw_step_dims, argmax_rows_dims,
+    cached_attention_dims, cached_attention_partial_elems, causal_conv1d_silu_backward_dims,
     causal_conv1d_silu_forward_dims, causal_sdpa_backward_dims, causal_sdpa_forward_dims,
-    checked_product, clip_grad_norm_dims, clip_scale, cross_entropy_mean_backward_dims,
-    cross_entropy_mean_forward_dims, embedding_backward_dims, embedding_forward_dims,
-    gated_rms_norm_backward_dims, gated_rms_norm_forward_dims, gdn_log_decay_backward_dims,
-    gdn_log_decay_forward_dims, kv_cache_write_dims, linear_backward_dims, linear_ce_dims,
-    linear_forward_dims, mul_backward_dims, mul_forward_dims, muon_ns5_step_dims,
-    per_head_sigmoid_gate_backward_dims, per_head_sigmoid_gate_forward_dims, permute_dims,
-    refuse_bf16_table, require_ns5, residual_add_backward_dims, residual_add_forward_dims,
-    rms_norm_backward_dims, rms_norm_forward_dims, rms_qk_norm_backward_dims,
-    rms_qk_norm_forward_dims, rope_half_split_backward_dims, rope_half_split_forward_dims,
-    rope_partial_backward_dims, rope_partial_forward_dims, scale_grad_dims, sdpa_scale,
-    sigmoid_backward_dims, sigmoid_forward_dims, silu_backward_dims, silu_forward_dims,
-    topk_rows_dims, value_residual_blend_backward_dims, value_residual_blend_forward_dims,
-    AdamWConfig, AdamWScalars, AffineGrad, AttentionGrad, AttentionOpts, BackendCapabilities,
-    BackendCore, BackendFloat, BackendId, BackendInt, BackendModule, BatchNormOut, Budget, CeChunk,
-    CeGrads, Conv2dParams, ConvGrad, ConvTranspose2dParams, DType, GatedRmsGrad, GdnDecayGrad,
-    LinearCe, MuonNs5Config, Ns5Precision, Numerics, OjasError, OptimizerKind, PartialRopeDims,
-    PerHeadGateGrad, RmsDims, RopeDims, RopeLayout, SdpaDims, Tensor, ValueResidualGrad,
-    MUON_NS5_A, MUON_NS5_B, MUON_NS5_C, MUON_NS_EPS,
+    check_grads_finite_dims, checked_product, clip_grad_norm_dims, clip_scale,
+    cross_entropy_mean_backward_dims, cross_entropy_mean_forward_dims, embedding_backward_dims,
+    embedding_forward_dims, gated_rms_norm_backward_dims, gated_rms_norm_forward_dims,
+    gdn_log_decay_backward_dims, gdn_log_decay_forward_dims, kv_cache_write_dims,
+    linear_backward_dims, linear_ce_dims, linear_forward_dims, mul_backward_dims, mul_forward_dims,
+    muon_ns5_step_dims, per_head_sigmoid_gate_backward_dims, per_head_sigmoid_gate_forward_dims,
+    permute_dims, refuse_bf16_table, require_ns5, residual_add_backward_dims,
+    residual_add_forward_dims, rms_norm_backward_dims, rms_norm_forward_dims,
+    rms_qk_norm_backward_dims, rms_qk_norm_forward_dims, rope_half_split_backward_dims,
+    rope_half_split_forward_dims, rope_partial_backward_dims, rope_partial_forward_dims,
+    scale_grad_dims, sdpa_scale, sigmoid_backward_dims, sigmoid_forward_dims, silu_backward_dims,
+    silu_forward_dims, topk_rows_dims, value_residual_blend_backward_dims,
+    value_residual_blend_forward_dims, AdamWConfig, AdamWScalars, AffineGrad, AttentionGrad,
+    AttentionOpts, BackendCapabilities, BackendCore, BackendFloat, BackendId, BackendInt,
+    BackendModule, BatchNormOut, Budget, CeChunk, CeGrads, Conv2dParams, ConvGrad,
+    ConvTranspose2dParams, DType, GatedRmsGrad, GdnDecayGrad, LinearCe, MuonNs5Config,
+    Ns5Precision, Numerics, OjasError, OptimizerKind, PartialRopeDims, PerHeadGateGrad, RmsDims,
+    RopeDims, RopeLayout, SdpaDims, Tensor, ValueResidualGrad, MUON_NS5_A, MUON_NS5_B, MUON_NS5_C,
+    MUON_NS_EPS,
 };
 use ojas_core::{
     chunked_gdn_backward_dims, chunked_gdn_forward_dims, GdnDims, GdnForward, GdnGrad, GdnInputs,
@@ -140,7 +141,7 @@ pub const WGPU_TOPK_MAX_K: usize = 1024;
 /// One fault bit per op, by index. The fault words hold a 128-bit mask
 /// ([`FAULT_OPS`]); `OP_NAMES` may grow to that many, and the build refuses
 /// more.
-const OP_NAMES: [&str; 102] = [
+const OP_NAMES: [&str; 104] = [
     "embedding_forward",
     "embedding_backward",
     "linear_forward",
@@ -243,6 +244,8 @@ const OP_NAMES: [&str; 102] = [
     "interpolate_bilinear_backward",
     "rope_interleaved_forward",
     "rope_interleaved_backward",
+    "adamw_step_batch",
+    "check_grads_finite",
 ];
 
 const _: () = assert!(
@@ -365,6 +368,8 @@ const BILINEAR_F: Op = Op(98);
 const BILINEAR_B: Op = Op(99);
 const ROPE_INT_F: Op = Op(100);
 const ROPE_INT_B: Op = Op(101);
+const ADAM_BATCH: Op = Op(102);
+const CHECK_GRADS_FINITE_OP: Op = Op(103);
 
 const fn k(module: WgslModule, entry: &'static str, slots: &'static [Slot]) -> Kernel {
     Kernel {
@@ -561,6 +566,7 @@ const _: () = assert!(
 );
 const ADAM_CHECK: Kernel = k(Optim, "adam_check", &[R(2), W(5), W(6), W(7), W(8)]);
 const ADAM_APPLY: Kernel = k(Optim, "adam_apply", &[R(2), W(5), W(6), W(7), R(9)]);
+const CHECK_GRADS_FINITE: Kernel = k(Optim, "check_grads_finite", &[R(2), W(8)]);
 const MUON_MOMENTUM: Kernel = k(Optim, "muon_momentum", &[R(2), R(3), W(5), W(6)]);
 const MUON_NORMALIZE: Kernel = k(Optim, "muon_normalize", &[R(2), W(5), R(9)]);
 const MUON_LINCOMB: Kernel = k(Optim, "muon_lincomb", &[R(2), R(3), W(5)]);
@@ -2714,6 +2720,7 @@ pub const WGPU_SUPPORTED_OPS: &[&str] = &[
     "clip_grad_norm",
     "adamw_step",
     "adamw_step_batch",
+    "check_grads_finite",
     "muon_ns5_step",
     "sync",
     "accumulate_grad",
@@ -4222,6 +4229,7 @@ impl BackendModule for WgpuBackend {
             (s.one_minus_b2 as f32).to_bits(),
             (s.decay as f32).to_bits(),
             flags,
+            1.0f32.to_bits(),
         ];
         let pb = exclusive(op, param)?;
         let mb = exclusive(op, moment1)?;
@@ -4243,7 +4251,107 @@ impl BackendModule for WgpuBackend {
         step: u64,
         grad_scale: f32,
     ) -> Result<(), OjasError> {
-        ojas_core::adamw_step_batch_via_scale_grad(self, entries, step, grad_scale)
+        let op = ADAM_BATCH;
+        let lens = adamw_step_batch_dims(entries, grad_scale)?;
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let mut prepared = Vec::with_capacity(entries.len());
+        for (e, &n) in entries.iter().zip(lens.iter()) {
+            self.placed(op, e.param)?;
+            self.placed(op, e.grad)?;
+            self.placed(op, e.moment1)?;
+            self.placed(op, e.moment2)?;
+            let s = AdamWScalars::new(e.config, step)?;
+            let grid = self.lanes(n)?;
+            let flags = u32::from(s.decays) | (u32::from(s.lerp_low_f32()) << 1);
+            let words = [
+                u(op, n)?,
+                (s.step_size as f32).to_bits(),
+                (s.bc2_sqrt as f32).to_bits(),
+                (s.eps as f32).to_bits(),
+                s.lerp_high_f32().to_bits(),
+                s.lerp_weight_f32().to_bits(),
+                (s.beta2 as f32).to_bits(),
+                (s.one_minus_b2 as f32).to_bits(),
+                (s.decay as f32).to_bits(),
+                flags,
+                grad_scale.to_bits(),
+            ];
+            prepared.push((words, grid));
+        }
+        let mut bufs = Vec::with_capacity(entries.len());
+        for e in entries.iter_mut() {
+            let pb = exclusive(op, e.param)?;
+            let mb = exclusive(op, e.moment1)?;
+            let vb = exclusive(op, e.moment2)?;
+            bufs.push((pb, mb, vb));
+        }
+        self.refuse_if_pending()?;
+        let mut job = self.job(op);
+        let mut gbs = Vec::with_capacity(entries.len());
+        for e in entries.iter() {
+            let gv = self.placed(op, e.grad)?;
+            gbs.push(bind(op, &mut job, &gv)?);
+        }
+        let status = job.scratch(16)?;
+        job.clear(&status);
+        // Pass 1: check every entry into one shared status word before writing anything.
+        for (((words, grid), (pb, mb, vb)), gb) in prepared.iter().zip(bufs.iter()).zip(gbs.iter())
+        {
+            job.dispatch(&ADAM_CHECK, words, &[gb, pb, mb, vb, &status], *grid)?;
+        }
+        // Pass 2: apply all entries in place only if status[0] == 0.
+        for (((words, grid), (pb, mb, vb)), gb) in prepared.iter().zip(bufs.iter()).zip(gbs.iter())
+        {
+            job.dispatch(&ADAM_APPLY, words, &[gb, pb, mb, vb, &status], *grid)?;
+        }
+        job.commit()
+    }
+
+    fn check_grads_finite(&self, grads: &[&Tensor], max_abs: Option<f32>) -> Result<(), OjasError> {
+        let op = CHECK_GRADS_FINITE_OP;
+        let lens = check_grads_finite_dims(grads, max_abs)?;
+        if grads.is_empty() {
+            return Ok(());
+        }
+        let mut grids = Vec::with_capacity(grads.len());
+        for (&g, &n) in grads.iter().zip(lens.iter()) {
+            self.placed(op, g)?;
+            grids.push((u(op, n)?, self.lanes(n)?));
+        }
+        let (has_limit, limit_bits) = match max_abs {
+            Some(limit) => (1u32, limit.to_bits()),
+            None => (0u32, 0u32),
+        };
+        let (_held, status) = self.out(op, &[4])?;
+        {
+            let mut job = self.job(op);
+            job.clear(&status);
+            for (&g, &(n_u, grid)) in grads.iter().zip(grids.iter()) {
+                let gv = self.placed(op, g)?;
+                let gb = bind(op, &mut job, &gv)?;
+                job.dispatch(
+                    &CHECK_GRADS_FINITE,
+                    &[n_u, has_limit, limit_bits],
+                    &[&gb, &status],
+                    grid,
+                )?;
+            }
+            job.commit()?;
+        }
+        let (words, bits, first) = self.ctx.read_observing(&status, 0, 4)?;
+        self.fault_error((bits, first))?;
+        let mut raw = [0u8; 4];
+        raw.copy_from_slice(
+            words
+                .get(0..4)
+                .ok_or_else(|| shape(op, "short status read"))?,
+        );
+        if u32::from_le_bytes(raw) != 0 {
+            return Err(OjasError::NonFinite { op: op.name() });
+        }
+        Ok(())
     }
 
     /// Newton-Schulz with the CPU reference's semantics: Nesterov
@@ -5995,6 +6103,233 @@ mod tests {
             let y = gpu.download(&dy).unwrap().to_f32_vec().unwrap();
             assert!((y[0] - 8.0).abs() < 1e-4);
         }
+    }
+
+    #[test]
+    fn check_grads_finite_boundary_and_single_submit() {
+        let budget = Budget::new(1 << 26);
+        let gpu = WgpuBackend::open(budget.clone()).expect("wgpu adapter");
+        let limit = 1e15f32;
+
+        let ok1 = gpu
+            .upload(&Tensor::from_f32(&[0.0, limit, -limit, 1.0], &[4], &budget).unwrap())
+            .unwrap();
+        let ok2 = gpu
+            .upload(&Tensor::from_f32(&[-42.0, 3.5, 0.0, limit], &[2, 2], &budget).unwrap())
+            .unwrap();
+        let submits_before = gpu.ctx.stats().submits;
+        gpu.check_grads_finite(&[&ok1, &ok2], Some(limit)).unwrap();
+        assert_eq!(
+            gpu.ctx.stats().submits - submits_before,
+            1,
+            "check_grads_finite across multiple tensors must use a single submit"
+        );
+
+        // Strictly above limit fails when bounded, passes when unbounded.
+        let over = gpu
+            .upload(&Tensor::from_f32(&[0.0, -limit * 1.001], &[2], &budget).unwrap())
+            .unwrap();
+        assert!(matches!(
+            gpu.check_grads_finite(&[&ok1, &over], Some(limit)),
+            Err(OjasError::NonFinite {
+                op: "check_grads_finite"
+            })
+        ));
+        gpu.check_grads_finite(&[&ok1, &over], None).unwrap();
+
+        // Non-finite fails both bounded and unbounded.
+        let nan_g = gpu
+            .upload(&Tensor::from_f32(&[1.0, f32::NAN], &[2], &budget).unwrap())
+            .unwrap();
+        assert!(matches!(
+            gpu.check_grads_finite(&[&ok1, &nan_g], Some(limit)),
+            Err(OjasError::NonFinite {
+                op: "check_grads_finite"
+            })
+        ));
+        assert!(matches!(
+            gpu.check_grads_finite(&[&ok1, &nan_g], None),
+            Err(OjasError::NonFinite {
+                op: "check_grads_finite"
+            })
+        ));
+    }
+
+    #[test]
+    fn adamw_step_batch_fused_parity_single_submit_and_rollback() {
+        use ojas_core::AdamWBatchEntry;
+        let budget = Budget::new(1 << 26);
+        let gpu = WgpuBackend::open(budget.clone()).expect("wgpu adapter");
+        let cpu = ojas_cpu::CpuBackend::with_threads(budget.clone(), 1).unwrap();
+
+        let shapes: [&[usize]; 3] = [&[4], &[2, 3], &[5]];
+        let configs = [
+            AdamWConfig::nanolab(1e-2, 0.0),
+            AdamWConfig::nanolab(5e-3, 1e-2),
+            AdamWConfig {
+                lr: 1e-3,
+                beta1: 0.9,
+                beta2: 0.95,
+                eps: 1e-8,
+                weight_decay: 0.05,
+            },
+        ];
+
+        for grad_scale in [1.0f32, 0.25f32] {
+            let mut gp = Vec::new();
+            let mut gm1 = Vec::new();
+            let mut gm2 = Vec::new();
+            let mut gg = Vec::new();
+            let mut cp = Vec::new();
+            let mut cm1 = Vec::new();
+            let mut cm2 = Vec::new();
+            let mut cg = Vec::new();
+
+            for (i, shape) in shapes.iter().enumerate() {
+                let n: usize = shape.iter().product();
+                let pv: Vec<f32> = (0..n).map(|k| ((k + i * 3) as f32 - 2.0) * 0.1).collect();
+                let gv: Vec<f32> = (0..n).map(|k| ((k * 5 + i) as f32 - 3.0) * 0.2).collect();
+                let m1v: Vec<f32> = (0..n).map(|k| (k as f32) * 0.01).collect();
+                let m2v: Vec<f32> = (0..n).map(|k| ((k + 1) as f32) * 0.001).collect();
+
+                let tp = Tensor::from_f32(&pv, shape, &budget).unwrap();
+                let tm1 = Tensor::from_f32(&m1v, shape, &budget).unwrap();
+                let tm2 = Tensor::from_f32(&m2v, shape, &budget).unwrap();
+                let tg = Tensor::from_f32(&gv, shape, &budget).unwrap();
+
+                gp.push(gpu.upload(&tp).unwrap());
+                gm1.push(gpu.upload(&tm1).unwrap());
+                gm2.push(gpu.upload(&tm2).unwrap());
+                gg.push(gpu.upload(&tg).unwrap());
+
+                cp.push(tp);
+                cm1.push(tm1);
+                cm2.push(tm2);
+                cg.push(tg);
+            }
+
+            let submits_before = gpu.ctx.stats().submits;
+            {
+                let mut entries: Vec<AdamWBatchEntry<'_>> = gp
+                    .iter_mut()
+                    .zip(gm1.iter_mut())
+                    .zip(gm2.iter_mut())
+                    .zip(gg.iter())
+                    .zip(configs.iter())
+                    .map(|((((p, m1), m2), g), &cfg)| AdamWBatchEntry {
+                        param: p,
+                        grad: g,
+                        moment1: m1,
+                        moment2: m2,
+                        config: cfg,
+                    })
+                    .collect();
+                gpu.adamw_step_batch(&mut entries, 2, grad_scale).unwrap();
+            }
+            assert_eq!(
+                gpu.ctx.stats().submits - submits_before,
+                0,
+                "adamw_step_batch must not force a device sync/submit"
+            );
+            gpu.sync().unwrap();
+            assert_eq!(
+                gpu.ctx.stats().submits - submits_before,
+                1,
+                "adamw_step_batch across {} tensors must flush in a single submit",
+                shapes.len()
+            );
+
+            {
+                let mut cpu_entries: Vec<AdamWBatchEntry<'_>> = cp
+                    .iter_mut()
+                    .zip(cm1.iter_mut())
+                    .zip(cm2.iter_mut())
+                    .zip(cg.iter())
+                    .zip(configs.iter())
+                    .map(|((((p, m1), m2), g), &cfg)| AdamWBatchEntry {
+                        param: p,
+                        grad: g,
+                        moment1: m1,
+                        moment2: m2,
+                        config: cfg,
+                    })
+                    .collect();
+                cpu.adamw_step_batch(&mut cpu_entries, 2, grad_scale)
+                    .unwrap();
+            }
+
+            for i in 0..shapes.len() {
+                let got_p = gpu.download(&gp[i]).unwrap().to_f32_vec().unwrap();
+                let want_p = cp[i].to_f32_vec().unwrap();
+                for (a, b) in got_p.iter().zip(&want_p) {
+                    assert!(
+                        (a - b).abs() < 1e-5,
+                        "param {i} scale {grad_scale}: gpu={a} cpu={b}"
+                    );
+                }
+            }
+        }
+
+        // All-or-nothing rollback when a later entry has NaN.
+        let mut p0 = gpu
+            .upload(&Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0], &[4], &budget).unwrap())
+            .unwrap();
+        let mut m1_0 = gpu
+            .upload(&Tensor::zeros(&[4], DType::F32, &budget).unwrap())
+            .unwrap();
+        let mut m2_0 = gpu
+            .upload(&Tensor::zeros(&[4], DType::F32, &budget).unwrap())
+            .unwrap();
+        let g0 = gpu
+            .upload(&Tensor::from_f32(&[0.5, 0.5, 0.5, 0.5], &[4], &budget).unwrap())
+            .unwrap();
+
+        let mut p1 = gpu
+            .upload(&Tensor::from_f32(&[-1.0, -2.0], &[2], &budget).unwrap())
+            .unwrap();
+        let mut m1_1 = gpu
+            .upload(&Tensor::zeros(&[2], DType::F32, &budget).unwrap())
+            .unwrap();
+        let mut m2_1 = gpu
+            .upload(&Tensor::zeros(&[2], DType::F32, &budget).unwrap())
+            .unwrap();
+        let bad_g1 = gpu
+            .upload(&Tensor::from_f32(&[0.1, f32::NAN], &[2], &budget).unwrap())
+            .unwrap();
+
+        let mut entries = [
+            AdamWBatchEntry {
+                param: &mut p0,
+                grad: &g0,
+                moment1: &mut m1_0,
+                moment2: &mut m2_0,
+                config: configs[0],
+            },
+            AdamWBatchEntry {
+                param: &mut p1,
+                grad: &bad_g1,
+                moment1: &mut m1_1,
+                moment2: &mut m2_1,
+                config: configs[0],
+            },
+        ];
+        gpu.adamw_step_batch(&mut entries, 1, 1.0).unwrap();
+        assert!(matches!(
+            gpu.sync(),
+            Err(OjasError::NonFinite {
+                op: "adamw_step_batch"
+            })
+        ));
+        assert_eq!(
+            gpu.download(&p0).unwrap().to_f32_vec().unwrap(),
+            vec![1.0, 2.0, 3.0, 4.0],
+            "p0 must be rolled back untouched on batch fault"
+        );
+        assert_eq!(
+            gpu.download(&p1).unwrap().to_f32_vec().unwrap(),
+            vec![-1.0, -2.0],
+            "p1 must be rolled back untouched on batch fault"
+        );
     }
 }
 

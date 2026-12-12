@@ -129,6 +129,7 @@ const CE_BACKWARD: &str = "cross_entropy_mean_backward";
 const CLIP: &str = "clip_grad_norm";
 const ADAMW: &str = "adamw_step";
 const ADAMW_BATCH: &str = "adamw_step_batch";
+const CHECK_GRADS_FINITE: &str = "check_grads_finite";
 const MUON: &str = "muon_ns5_step";
 
 /// Dimensions of an embedding lookup or its gradient.
@@ -2793,6 +2794,33 @@ pub fn adamw_step_batch_dims(
             ADAMW_BATCH,
             &[e.param, e.grad, e.moment1, e.moment2],
         )?);
+    }
+    Ok(lens)
+}
+
+/// [`crate::BackendModule::check_grads_finite`]: `max_abs` (when `Some`) finite
+/// and `>= 0`, and every gradient tensor `F32` with non-empty shape. Returns
+/// each gradient's element count in order.
+pub fn check_grads_finite_dims(
+    grads: &[&Tensor],
+    max_abs: Option<f32>,
+) -> Result<Vec<usize>, OjasError> {
+    if let Some(limit) = max_abs {
+        if !limit.is_finite() {
+            return Err(OjasError::NonFinite {
+                op: CHECK_GRADS_FINITE,
+            });
+        }
+        if limit < 0.0 {
+            return Err(OjasError::OutOfRange {
+                op: CHECK_GRADS_FINITE,
+                detail: format!("max_abs {limit} is negative"),
+            });
+        }
+    }
+    let mut lens = Vec::with_capacity(grads.len());
+    for g in grads {
+        lens.push(f32_operand(CHECK_GRADS_FINITE, g)?);
     }
     Ok(lens)
 }
@@ -6653,5 +6681,54 @@ mod tests {
             "muon_ns5_step",
             "[2, 3, 4]",
         );
+    }
+
+    #[test]
+    fn check_grads_finite_dims_validates_dtype_and_max_abs() {
+        let budget = Budget::new(1 << 20);
+        let g1 = Tensor::zeros(&[2, 3], DType::F32, &budget).unwrap();
+        let g2 = Tensor::zeros(&[5], DType::F32, &budget).unwrap();
+        let u = Tensor::zeros(&[4], DType::U32, &budget).unwrap();
+
+        assert_eq!(
+            check_grads_finite_dims(&[], None).unwrap(),
+            Vec::<usize>::new()
+        );
+        assert_eq!(
+            check_grads_finite_dims(&[&g1, &g2], None).unwrap(),
+            vec![6, 5]
+        );
+        assert_eq!(
+            check_grads_finite_dims(&[&g1], Some(1e15)).unwrap(),
+            vec![6]
+        );
+        assert_eq!(check_grads_finite_dims(&[&g1], Some(0.0)).unwrap(), vec![6]);
+
+        assert!(matches!(
+            check_grads_finite_dims(&[&g1, &u], None),
+            Err(OjasError::Dtype {
+                op: "check_grads_finite",
+                expected: DType::F32,
+                got: DType::U32,
+            })
+        ));
+        assert!(matches!(
+            check_grads_finite_dims(&[&g1], Some(-1.0)),
+            Err(OjasError::OutOfRange {
+                op: "check_grads_finite",
+                ..
+            })
+        ));
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert!(
+                matches!(
+                    check_grads_finite_dims(&[&g1], Some(bad)),
+                    Err(OjasError::NonFinite {
+                        op: "check_grads_finite"
+                    })
+                ),
+                "expected NonFinite for max_abs={bad}"
+            );
+        }
     }
 }

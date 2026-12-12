@@ -49,6 +49,7 @@ const OUTSIDE_THE_SAM_SET: &[&str] = &[
     "causal_sdpa_backward",
     "causal_sdpa_backward_recompute",
     "causal_sdpa_forward",
+    "check_grads_finite",
     "chunked_gdn_backward",
     "chunked_gdn_forward",
     "clip_grad_norm",

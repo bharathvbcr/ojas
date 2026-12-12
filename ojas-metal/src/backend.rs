@@ -97,12 +97,13 @@ use std::fmt;
 use std::sync::{Arc, Weak};
 
 use ojas_core::{
-    accumulate_grad_dims, adamw_step_dims, argmax_rows_dims, attention_forward_dims,
-    attention_forward_saving_dims, attention_scale, broadcast_add_forward_dims,
-    broadcast_mul_forward_dims, cached_attention_dims, causal_conv1d_silu_backward_dims,
-    causal_conv1d_silu_forward_dims, causal_sdpa_backward_dims, causal_sdpa_forward_dims,
-    causal_sdpa_grad_shape, channel_layer_norm_forward_dims, chunked_gdn_backward_dims,
-    chunked_gdn_forward_dims, clip_grad_norm_dims, clip_scale, concat_dims, conv2d_forward_dims,
+    accumulate_grad_dims, adamw_step_batch_dims, adamw_step_dims, argmax_rows_dims,
+    attention_forward_dims, attention_forward_saving_dims, attention_scale,
+    broadcast_add_forward_dims, broadcast_mul_forward_dims, cached_attention_dims,
+    causal_conv1d_silu_backward_dims, causal_conv1d_silu_forward_dims, causal_sdpa_backward_dims,
+    causal_sdpa_forward_dims, causal_sdpa_grad_shape, channel_layer_norm_forward_dims,
+    check_grads_finite_dims, chunked_gdn_backward_dims, chunked_gdn_forward_dims,
+    clip_grad_norm_dims, clip_scale, concat_dims, conv2d_forward_dims,
     conv_transpose2d_forward_dims, cross_entropy_mean_backward_dims,
     cross_entropy_mean_forward_dims, embedding_backward_dims, embedding_forward_dims, fill_dims,
     gated_rms_norm_backward_dims, gated_rms_norm_forward_dims, gdn_log_decay_backward_dims,
@@ -388,6 +389,7 @@ pub const METAL_SUPPORTED_OPS: &[&str] = &[
     "clip_grad_norm",
     "adamw_step",
     "adamw_step_batch",
+    "check_grads_finite",
     "muon_ns5_step",
     "sync",
     "accumulate_grad",
@@ -5210,7 +5212,55 @@ impl BackendModule for MetalBackend {
         step: u64,
         grad_scale: f32,
     ) -> Result<(), OjasError> {
-        ojas_core::adamw_step_batch_via_scale_grad(self, entries, step, grad_scale)
+        const OP: &str = "adamw_step_batch";
+        adamw_step_batch_dims(entries, grad_scale)?;
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let mut args = Vec::with_capacity(entries.len());
+        for e in entries.iter_mut() {
+            let (p, g, m, v) = (
+                self.f32(OP, e.param)?,
+                self.f32(OP, e.grad)?,
+                self.f32(OP, e.moment1)?,
+                self.f32(OP, e.moment2)?,
+            );
+            let w = AdamWScalars::new(e.config, step)?.f32_words(OP)?;
+            let scalars = [w[0], w[1], w[2], w[3], w[4], w[5], w[6], grad_scale];
+            self.unique(OP, e.param)?;
+            self.unique(OP, e.moment1)?;
+            self.unique(OP, e.moment2)?;
+            args.push(crate::link::AdamWBatchArgs {
+                p,
+                g,
+                m,
+                v,
+                scalars,
+            });
+        }
+        match self.link.call(Cmd::AdamWBatch { entries: args })? {
+            Reply::Done => Ok(()),
+            other => Err(metal_err(format!("{OP}: device returned {other:?}"))),
+        }
+    }
+
+    fn check_grads_finite(&self, grads: &[&Tensor], max_abs: Option<f32>) -> Result<(), OjasError> {
+        const OP: &str = "check_grads_finite";
+        check_grads_finite_dims(grads, max_abs)?;
+        if grads.is_empty() {
+            return Ok(());
+        }
+        let args = grads
+            .iter()
+            .map(|g| self.f32(OP, g))
+            .collect::<Res<Vec<_>>>()?;
+        match self.link.call(Cmd::CheckGradsFinite {
+            grads: args,
+            max_abs,
+        })? {
+            Reply::Done => Ok(()),
+            other => Err(metal_err(format!("{OP}: device returned {other:?}"))),
+        }
     }
 
     fn muon_ns5_step(

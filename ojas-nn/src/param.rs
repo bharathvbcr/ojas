@@ -16,9 +16,9 @@ use ojas_core::{Backend, Budget, DType, OjasError, Tensor};
 use ojas_io::{encode_f32_as, write_safetensors, SafeTensors, StDtype, TensorOut, TensorSource};
 
 #[derive(Debug)]
-struct ParamInner {
+pub(crate) struct ParamInner {
     name: String,
-    tensor: Tensor,
+    pub(crate) tensor: Tensor,
     requires_grad: bool,
     /// Tape `Var`s bound to this parameter during the current forward pass.
     /// Drained by `extract_grads_and_clear` before `Tape::clear()`.
@@ -111,6 +111,22 @@ impl Parameter {
     pub fn with_tensor_mut<R>(&self, f: impl FnOnce(&mut Tensor) -> R) -> R {
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         f(&mut guard.tensor)
+    }
+
+    /// Lock the inner parameter state without blocking if already locked
+    /// (prevents deadlock when locking multiple parameters for a batched step).
+    pub(crate) fn try_lock_inner(
+        &self,
+        op: &'static str,
+    ) -> Result<std::sync::MutexGuard<'_, ParamInner>, OjasError> {
+        match self.inner.try_lock() {
+            Ok(guard) => Ok(guard),
+            Err(std::sync::TryLockError::Poisoned(e)) => Ok(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => Err(OjasError::OutOfRange {
+                op,
+                detail: "duplicate or concurrently locked parameter".to_string(),
+            }),
+        }
     }
 
     /// Clone the underlying [`Tensor`] handle. Drop the returned handle before

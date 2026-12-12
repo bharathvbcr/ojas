@@ -447,7 +447,8 @@ impl<B: Backend> Sequential<B> {
         Ok(input)
     }
 
-    pub fn forward_eval(&self, eval: &mut Eval<B>, mut input: Tensor) -> Result<Tensor, OjasError> {
+    pub fn forward_eval(&self, eval: &mut Eval<B>, input: Tensor) -> Result<Tensor, OjasError> {
+        let mut input = eval.place(&input)?;
         for layer in &self.layers {
             input = layer.forward_eval(eval, input)?;
         }
