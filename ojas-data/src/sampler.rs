@@ -31,7 +31,7 @@ use crate::rng::CounterRng;
 use crate::tokens::TokenBin;
 use ojas_core::{Budget, DataCursor, Reservation};
 use std::borrow::Cow;
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::thread::{self, JoinHandle};
 
 /// Feistel rounds. Four rounds of a keyed bijection give a pseudorandom
@@ -390,6 +390,7 @@ type PrefetchRx = Receiver<Result<PrefetchedBatch, DataError>>;
 
 pub struct PrefetchSampler {
     rx: Option<PrefetchRx>,
+    permit_tx: Option<SyncSender<()>>,
     worker: Option<JoinHandle<()>>,
     bin: TokenBin,
     cfg: SamplerConfig,
@@ -434,9 +435,11 @@ impl PrefetchSampler {
                 budget.cap_bytes()
             )));
         }
-        let (rx, worker) = Self::spawn_worker(sampler, depth, budget.clone(), batch_bytes)?;
+        let (rx, permit_tx, worker) =
+            Self::spawn_worker(sampler, depth, budget.clone(), batch_bytes)?;
         Ok(Self {
             rx: Some(rx),
+            permit_tx: Some(permit_tx),
             worker: Some(worker),
             bin,
             cfg,
@@ -467,13 +470,21 @@ impl PrefetchSampler {
         depth: usize,
         budget: Budget,
         batch_bytes: u64,
-    ) -> Result<(PrefetchRx, JoinHandle<()>), DataError> {
-        // Capacity `depth - 1` plus at most 1 item blocked in `tx.send` keeps total
-        // in-flight batches and active reservations strictly <= `depth`.
-        let (tx, rx) = mpsc::sync_channel::<Result<PrefetchedBatch, DataError>>(depth - 1);
+    ) -> Result<(PrefetchRx, SyncSender<()>, JoinHandle<()>), DataError> {
+        // Explicit slot permits guarantee at most `depth` active reservations exist at any
+        // instant: the worker acquires a permit before calling `budget.try_reserve`, and
+        // `next_batch` returns that permit only after dropping the received `Reservation`.
+        let (permit_tx, permit_rx) = mpsc::sync_channel::<()>(depth);
+        for _ in 0..depth {
+            let _ = permit_tx.send(());
+        }
+        let (tx, rx) = mpsc::sync_channel::<Result<PrefetchedBatch, DataError>>(depth);
         let worker = thread::Builder::new()
             .name("ojas-prefetch".to_string())
             .spawn(move || loop {
+                if permit_rx.recv().is_err() {
+                    break;
+                }
                 let reservation = match budget.try_reserve(batch_bytes) {
                     Ok(r) => r,
                     Err(err) => {
@@ -500,12 +511,14 @@ impl PrefetchSampler {
                 }
             })
             .map_err(|e| DataError::new(format!("prefetch: failed to spawn worker: {e}")))?;
-        Ok((rx, worker))
+        Ok((rx, permit_tx, worker))
     }
 
     fn stop_worker(&mut self) {
-        // Drop the receiver first so any blocked `tx.send` fails immediately and releases
-        // its reservation, then join the worker so no reservation survives past this call.
+        // Drop both channel ends first so any blocked `permit_rx.recv` or `tx.send` fails
+        // immediately and releases queued reservations, then join the worker so no
+        // reservation survives past this call.
+        drop(self.permit_tx.take());
         drop(self.rx.take());
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
@@ -544,8 +557,12 @@ impl PrefetchSampler {
             next_cursor,
             _reservation,
         } = item;
-        // Release the prefetch queue's reservation now that the consumer owns the batch.
+        // Release the prefetch queue's reservation before returning the slot permit to the
+        // worker so active reservations never exceed `depth`.
         drop(_reservation);
+        if let Some(permit_tx) = self.permit_tx.as_ref() {
+            let _ = permit_tx.send(());
+        }
         self.cursor = next_cursor;
         Ok((batch, next_cursor))
     }
@@ -557,9 +574,10 @@ impl PrefetchSampler {
     pub fn reposition(&mut self, cursor: DataCursor) -> Result<(), DataError> {
         let sampler = BatchSampler::resume_owned(self.bin.clone(), self.cfg.clone(), cursor)?;
         self.stop_worker();
-        let (rx, worker) =
+        let (rx, permit_tx, worker) =
             Self::spawn_worker(sampler, self.depth, self.budget.clone(), self.batch_bytes)?;
         self.rx = Some(rx);
+        self.permit_tx = Some(permit_tx);
         self.worker = Some(worker);
         self.cursor = cursor;
         Ok(())
