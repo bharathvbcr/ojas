@@ -16,7 +16,7 @@ use ojas_device::{
 use ojas_model::{ModelSpec, TrainState, Trainer};
 
 use crate::external::{ExternalDeviceProvider, ExternalMemory};
-use crate::gate::{CancelSlot, Check, Gated};
+use crate::gate::{Armed, BackendCancelHooks, CancelSlot, Check, Gated};
 use crate::session::{self, DeviceKind, Lease};
 
 /// The model's parameters: resident on the device, or owned by the trainer
@@ -64,15 +64,49 @@ impl<B: Backend + Clone> Model<B> {
     /// `E_TIMEOUT` and `E_NONFINITE` never come from a poisoning call. A cancel
     /// cannot poison (it lands only before the optimizer), so its report is
     /// never rewritten.
+    /// Settle a held step timeout from a previous call uninterruptibly before
+    /// starting a new call on this model, so a cancel on the new call never
+    /// aborts the previous step's closing sync and poisons the trainer.
+    pub(crate) fn settle_pending(&self, armed: &Armed) -> Result<(), OjasError> {
+        if let Some(t) = self.trainer() {
+            if t.pending_settle() {
+                armed.with_commit_phase(|| t.settle())?;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn finished<T>(
         &self,
         context: &str,
+        armed: &Armed,
         result: Result<T, String>,
     ) -> Result<T, String> {
         let closed = if self.trainer().is_some_and(Trainer::pending_settle) {
             result
+        } else if result.is_err() && armed.tripped().is_some() {
+            // Cancelled before commit: attempt a bounded drain to surface any
+            // already-recorded deferred fault (e.g. NonFinite) without hanging
+            // on slow GPU work, then discard uncommitted commands.
+            let sync_res = armed.with_bounded_drain(|| self.backend.sync());
+            armed.discard_pending();
+            match sync_res {
+                Ok(()) => result,
+                Err(fault) if crate::kind_of(&fault).is_some() => {
+                    Err(crate::ojas_error(context, &fault))
+                }
+                Err(_) => result,
+            }
+        } else if result.is_ok() {
+            // The operation already completed (e.g., checkpoint written on
+            // disk or step committed); drain deferred faults without letting a
+            // late cancel turn a committed result into an error.
+            armed.with_commit_phase(|| crate::settled(context, &self.backend, result))
         } else {
-            crate::settled(context, &self.backend, result)
+            match self.backend.sync() {
+                Ok(()) => result,
+                Err(fault) => Err(armed.report(context, &fault)),
+            }
         };
         match closed {
             Err(msg)
@@ -376,6 +410,29 @@ pub fn state_on(
     build: impl Build,
 ) -> Result<ModelState, String> {
     let slot = Arc::new(CancelSlot::default());
+    match &opened {
+        #[cfg(target_os = "macos")]
+        Opened::Metal(b) => {
+            let m_poll = b.clone();
+            let m_commit = b.clone();
+            slot.attach_backend_hooks(BackendCancelHooks {
+                set_cancel_poll: Box::new(move |poll| m_poll.set_cancel_poll(poll)),
+                set_commit_phase: Box::new(move |in_commit| m_commit.set_commit_phase(in_commit)),
+                discard_pending: Box::new(|| {}),
+            });
+        }
+        Opened::Wgpu(b) => {
+            let ctx_poll = b.context().clone();
+            let ctx_commit = b.context().clone();
+            let ctx_discard = b.context().clone();
+            slot.attach_backend_hooks(BackendCancelHooks {
+                set_cancel_poll: Box::new(move |poll| ctx_poll.set_cancel_poll(poll)),
+                set_commit_phase: Box::new(move |in_commit| ctx_commit.set_commit_phase(in_commit)),
+                discard_pending: Box::new(move || ctx_discard.discard_pending()),
+            });
+        }
+        Opened::Cpu(_) | Opened::External { .. } => {}
+    }
     let armed = slot.arm(check);
     let engine = match opened {
         // The CPU reports every fault from the op that caused it.
@@ -387,19 +444,19 @@ pub fn state_on(
             let backend = Gated::new(b, Arc::clone(&slot));
             let sync = backend.clone();
             let built = build.build(backend).map(Engine::Metal);
-            settle_build(&sync, built)
+            settle_build(&sync, &armed, built)
         }
         Opened::Wgpu(b) => {
             let backend = Gated::new(b, Arc::clone(&slot));
             let sync = backend.clone();
             let built = build.build(backend).map(Engine::Wgpu);
-            settle_build(&sync, built)
+            settle_build(&sync, &armed, built)
         }
         Opened::External { backend, .. } => {
             let backend = Gated::new(backend, Arc::clone(&slot));
             let sync = backend.clone();
             let built = build.build(backend).map(Engine::External);
-            settle_build(&sync, built)
+            settle_build(&sync, &armed, built)
         }
     };
     let engine = engine.map_err(|e| armed.report("load", &e))?;
@@ -414,10 +471,16 @@ pub fn state_on(
 
 /// A device build ends with the backend's deferred faults drained, so a
 /// fault from an upload is this call's error, not the session's next.
+/// When cancelled, pending GPU work is discarded without blocking in `sync`.
 fn settle_build<B: Backend>(
     backend: &B,
+    armed: &Armed,
     built: Result<Engine, OjasError>,
 ) -> Result<Engine, OjasError> {
+    if built.is_err() && armed.tripped().is_some() {
+        armed.discard_pending();
+        return built;
+    }
     match backend.sync() {
         Ok(()) => built,
         Err(fault) => Err(fault),

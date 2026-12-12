@@ -43,10 +43,11 @@ use crate::link::Conv2dTensorOps;
 use crate::link::DequantFail;
 use crate::link::{
     cached_attn_origin, cached_attn_part, cached_attn_splits, copied_at, device_lost, metal_err,
-    norm_chunks, reduce_groups, rms_w_chunks, Arg, AttnExtra, AttnGeom, BilinearGeom, Cmd,
-    Conv1dGeom, ConvGeom, DeviceInfo, EmbedRows, EncAttnGeom, FoldBox, GdnArgs, GroupNormGeom,
-    Lane, LceGeom, LendArg, LendOutcome, Msg, NewBuf, ReadAs, Reply, Res, RmsSide, RopeMode,
-    RunBox, SdpaGeom, SourceBox, SourceOutcome, UploadRoute, Wait, Waits, SQ_OUT_WORDS,
+    norm_chunks, record_process_memory, reduce_groups, rms_w_chunks, Arg, AttnExtra, AttnGeom,
+    BilinearGeom, CancelState, Cmd, Conv1dGeom, ConvGeom, DeviceInfo, EmbedRows, EncAttnGeom,
+    FoldBox, GdnArgs, GroupNormGeom, Lane, LceGeom, LendArg, LendOutcome, MetalDeviceLease, Msg,
+    NewBuf, ReadAs, Reply, Res, RmsSide, RopeMode, RunBox, SdpaGeom, SourceBox, SourceOutcome,
+    UploadRoute, Wait, Waits, SQ_OUT_WORDS,
 };
 use crate::permute::{self, Plan};
 
@@ -415,8 +416,12 @@ pub(crate) fn gdn_forward_transient_elems(
 }
 
 /// Start the device thread and wait until its runtime is up.
-pub(crate) fn spawn(waits: Arc<Waits>, budget: Budget) -> Res<(mpsc::Sender<Msg>, DeviceInfo)> {
-    spawn_with(move || Worker::open(waits, budget))
+pub(crate) fn spawn(
+    waits: Arc<Waits>,
+    budget: Budget,
+    cancel: Arc<CancelState>,
+) -> Res<(mpsc::Sender<Msg>, DeviceInfo)> {
+    spawn_with(move || Worker::open(waits, budget, cancel))
 }
 
 /// As [`spawn`], with the opener the tests can fail. A failed or panicked
@@ -718,6 +723,9 @@ struct Worker {
     poisoned: bool,
     /// Waited commits, shared with every handle (`MetalBackend::waits`).
     waits: Arc<Waits>,
+    cancel: Arc<CancelState>,
+    has_unified_memory: bool,
+    _device_lease: MetalDeviceLease,
     slab: GpuBuffer,
     /// The dequant ring, `DEQUANT_FAULT_WORDS` one-word buffers.
     fault_words: Vec<GpuBuffer>,
@@ -746,13 +754,18 @@ fn device_ledger_cap(ws: u64) -> u64 {
 }
 
 impl Worker {
-    fn open(waits: Arc<Waits>, budget: Budget) -> Res<Self> {
-        Self::open_reporting(waits, budget, |ws| ws)
+    fn open(waits: Arc<Waits>, budget: Budget, cancel: Arc<CancelState>) -> Res<Self> {
+        Self::open_reporting(waits, budget, cancel, |ws| ws)
     }
 
     /// [`Self::open`], reading the device's `recommended_working_set`
     /// through `report`: a test hook for a device that reports none (`0`).
-    fn open_reporting(waits: Arc<Waits>, budget: Budget, report: impl Fn(u64) -> u64) -> Res<Self> {
+    fn open_reporting(
+        waits: Arc<Waits>,
+        budget: Budget,
+        cancel: Arc<CancelState>,
+        report: impl Fn(u64) -> u64,
+    ) -> Res<Self> {
         #[cfg(test)]
         let lease = crate::gauge::lease();
         let rt = GpuRuntime::new().map_err(metal_err)?;
@@ -827,6 +840,9 @@ impl Worker {
             #[cfg(test)]
             force_at: None,
         };
+        let has_unified_memory = rt.memory_info().has_unified_memory;
+        let device_lease = MetalDeviceLease::acquire();
+        record_process_memory(rt.current_allocated_bytes(), has_unified_memory);
         Ok(Self {
             rt,
             ledger,
@@ -834,6 +850,9 @@ impl Worker {
             next_id: 1,
             poisoned: false,
             waits,
+            cancel,
+            has_unified_memory,
+            _device_lease: device_lease,
             slab,
             fault_words,
             spare,
@@ -1022,9 +1041,11 @@ impl Worker {
 
     fn memory(&self) -> crate::MetalMemory {
         let info = self.rt.memory_info();
+        let allocated = self.rt.current_allocated_bytes();
+        record_process_memory(allocated, info.has_unified_memory);
         crate::MetalMemory {
             recommended_working_set: info.recommended_working_set,
-            allocated: self.rt.current_allocated_bytes(),
+            allocated,
             peak_allocated: self.rt.peak_allocated_bytes(),
             has_unified_memory: info.has_unified_memory,
             pool_cache_cap: info.pool_cache_cap as u64,
@@ -1161,10 +1182,17 @@ impl Worker {
         if alloc > cap {
             return self.settle(Scan::All, Wait::MemCap);
         }
-        if alloc > WS_GROWTH && limit.is_some_and(|l| self.rt.current_allocated_bytes() > l) {
+        let allocated = self.rt.current_allocated_bytes();
+        record_process_memory(allocated, self.has_unified_memory);
+        if alloc > WS_GROWTH && limit.is_some_and(|l| allocated > l) {
             return self.settle(Scan::All, Wait::WorkingSet);
         }
-        if since >= overlap {
+        let effective_overlap = if self.cancel.is_armed() && !self.cancel.in_commit_phase() {
+            overlap.min(self.cancel.chunk_dispatches())
+        } else {
+            overlap
+        };
+        if since >= effective_overlap {
             self.rt.commit(false).map_err(|e| self.rt_err(e))?;
             self.book.borrow_mut().since_overlap = 0;
         }
@@ -7801,8 +7829,13 @@ mod adv_ws {
         assert_eq!(device_ledger_cap(0), u64::MAX);
         assert_eq!(device_ledger_cap(48 << 30), 48 << 30);
         assert_eq!(device_ledger_cap(1), 1);
-        let w = Worker::open_reporting(Arc::new(Waits::default()), Budget::new(1 << 30), |_| 0)
-            .expect("Metal device");
+        let w = Worker::open_reporting(
+            Arc::new(Waits::default()),
+            Budget::new(1 << 30),
+            Arc::new(CancelState::default()),
+            |_| 0,
+        )
+        .expect("Metal device");
         assert_eq!(w.book.borrow().ws_limit, None);
         w.alloc(1 << 20)
             .expect("an allocation on a device that reports no working set");

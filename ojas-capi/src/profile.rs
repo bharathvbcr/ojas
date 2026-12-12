@@ -469,9 +469,9 @@ mod tests {
         }
     }
 
-    /// The wgpu flag records that wgpu reports no memory size: the room is
-    /// unknown, not a default, and the session budget is the caller's cut
-    /// only by what is known.
+    /// The wgpu flag records native VRAM capacity and room on backends that
+    /// expose it (Vulkan/DX12), and `None` (`Unknown`) elsewhere; the session
+    /// budget is always bounded by the caller's request.
     #[test]
     fn the_wgpu_flag_records_an_unknown_room() {
         // Only an adapter that did not open may skip; any other error is a failure.
@@ -486,8 +486,14 @@ mod tests {
             got[Field::ProbeDevice as usize],
             Some(u64::from(crate::load::DEVICE_WGPU))
         );
-        assert_eq!(got[Field::DeviceMemoryBytes as usize], None);
-        assert_eq!(got[Field::DeviceRoomBytes as usize], None);
+        if let Some(mem) = got[Field::DeviceMemoryBytes as usize] {
+            assert!(mem > 0);
+            let room = got[Field::DeviceRoomBytes as usize]
+                .expect("known device memory must produce a known room");
+            assert!(room <= mem);
+        } else {
+            assert_eq!(got[Field::DeviceRoomBytes as usize], None);
+        }
         assert_eq!(
             got[Field::DevicePoolCacheBytes as usize],
             Some(ojas_wgpu::POOL_CAP_BYTES + ojas_wgpu::STAGING_CACHE_BYTES)

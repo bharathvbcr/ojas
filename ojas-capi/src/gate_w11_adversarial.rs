@@ -26,7 +26,11 @@ use crate::gate::{CancelSlot, Gated};
 mod reach;
 use reach::{call, op_names, Reach};
 
-/// The ops 040e1ed's `Gated` never polled (`enter(op, false)`).
+/// The optimizer commit ops that never poll and latch the commit phase.
+const COMMIT_ONLY: [&str; 2] = ["adamw_step", "muon_ns5_step"];
+
+/// The ops that never poll once the trainer commit phase is latched (optimizer
+/// steps plus the closing `sync` and `download`).
 const OLD_NEVER_POLLED: [&str; 4] = ["download", "adamw_step", "muon_ns5_step", "sync"];
 
 const CANCEL: &str = "cancelled: Explicit";
@@ -115,7 +119,7 @@ fn the_call_table_covers_every_op() {
 #[test]
 fn per_op_admission_matches_the_pre_change_gate() {
     for name in op_names() {
-        let never = OLD_NEVER_POLLED.contains(&name);
+        let never = COMMIT_ONLY.contains(&name);
 
         // No check armed: every op reaches the inner backend once.
         let slot = Arc::new(CancelSlot::default());
@@ -185,32 +189,25 @@ fn a_tripped_gate_refuses_polling_ops_without_repolling_and_keeps_commit_ops_ope
     let polls = Arc::new(AtomicUsize::new(0));
     let armed = slot.arm(cancelling(&polls));
     let mut refused = 0;
+    let mut in_commit = false;
     for name in op_names() {
+        if COMMIT_ONLY.contains(&name) {
+            in_commit = true;
+        }
         let r = call(&g, name).unwrap().unwrap_err();
         let was_refused = r.to_string().contains("refused after");
-        assert_eq!(
-            was_refused,
-            !OLD_NEVER_POLLED.contains(&name),
-            "{name}: {r}"
-        );
+        let uninterruptible = if in_commit {
+            OLD_NEVER_POLLED.contains(&name)
+        } else {
+            COMMIT_ONLY.contains(&name)
+        };
+        assert_eq!(was_refused, !uninterruptible, "{name}: {r}");
         refused += usize::from(was_refused);
     }
-    // 90 ops less the four commit ops; 79 since the three spatial backwards,
-    // 86 since the seven encoder backwards, 92 since the six
-    // EmbeddingGemma 2 and SAM-training ops, 94 since the two vision backwards
-    // (relu_backward, slice_backward: 98 ops less the four commit ops; 95 since rms_qkv_norm_forward);
-    // 97 since seq_mean_backward and l2_normalize_backward (101 ops less the
-    // same four commit ops in OLD_NEVER_POLLED). Both new ops being refused is
-    // the assertion that they are gated as compute ops: a commit op would have
-    // left this at 95. 98 since dequant_affine_bf16 (102 ops less the same four):
-    // it is generated through `Gated::admit` and is not in NEVER_POLL.
-    // 105 since the seven vision ops (109 ops less the same four); 109 since
-    // the four CNN ops (113 ops less the same four); 110 since `lend_host`
-    // (114 ops less the same four), polled and not in NEVER_POLL; 111 since
-    // `upload_from` (115 ops less the same four), polled as `upload` is;
-    // 112 since `linear_accumulate` (116 ops less the same four); 137 since
-    // the 25 ops above (141 ops less the same four), none in NEVER_POLL.
-    assert_eq!(refused, 137);
+    // 141 ops: outside commit phase `download` polls before `adamw_step`
+    // latches commit phase, while `sync` runs after `adamw_step` so it stays
+    // uninterruptible -> 141 - 3 = 138 refused in this sweep order.
+    assert_eq!(refused, 138);
     assert_eq!(
         polls.load(Ordering::SeqCst),
         1,
@@ -400,11 +397,19 @@ fn a_cancel_under_either_order_refuses_exactly_the_polling_ops() {
         problems: &mut Vec<String>,
     ) {
         let _armed = slot.arm(cancelling(&Arc::new(AtomicUsize::new(0))));
+        let mut in_commit = false;
         for name in op_names() {
+            if COMMIT_ONLY.contains(&name) {
+                in_commit = true;
+            }
             let before = reach.count(name);
             let result = call(stack, name).unwrap();
             let reached = reach.count(name) - before;
-            let never = OLD_NEVER_POLLED.contains(&name);
+            let never = if in_commit {
+                OLD_NEVER_POLLED.contains(&name)
+            } else {
+                COMMIT_ONLY.contains(&name)
+            };
             if reached != usize::from(never) || (result.is_ok() && name != "autocast_region") {
                 problems.push(format!(
                     "{label}/{name}: reached={reached} never_polls={never} ok={}",

@@ -198,6 +198,46 @@ pub(crate) fn device_error(context: &str, err: &ojas_device::DeviceError) -> Str
 
 pub const SESSION_CAP: usize = session::SESSION_CAP;
 
+/// Process-wide GPU device memory telemetry aggregated across active GPU
+/// backends (Metal on macOS and wgpu) for external memory reporting in
+/// `ojas-gusset-engine`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DeviceMemoryStats {
+    /// Total live device memory in bytes (including pool caches, excluding host
+    /// staging allocations).
+    pub device_live_bytes: u64,
+    /// Unified-memory portion of `device_live_bytes` sharing system RAM with
+    /// the host process (`0` for discrete VRAM).
+    pub unified_device_bytes: u64,
+    /// Currently parked wgpu teardown drops awaiting device idle.
+    pub parked_drops: usize,
+}
+
+/// Returns the process-wide GPU device memory telemetry without blocking or
+/// double-counting host staging or overlapping Metal allocations.
+pub fn device_memory_stats() -> DeviceMemoryStats {
+    let wgpu = ojas_wgpu::process_memory_stats();
+    #[cfg(target_os = "macos")]
+    {
+        let metal = ojas_metal::process_memory_stats();
+        // On macOS, `MTLDevice.currentAllocatedSize` is process-wide across all
+        // Metal allocations (including wgpu's Metal HAL if active), so prefer
+        // Metal's process-wide reading when active to avoid double-counting.
+        if metal.device_live_bytes > 0 {
+            return DeviceMemoryStats {
+                device_live_bytes: metal.device_live_bytes,
+                unified_device_bytes: metal.unified_device_bytes,
+                parked_drops: wgpu.parked_drops,
+            };
+        }
+    }
+    DeviceMemoryStats {
+        device_live_bytes: wgpu.device_live_bytes,
+        unified_device_bytes: wgpu.unified_device_bytes,
+        parked_drops: wgpu.parked_drops,
+    }
+}
+
 #[cfg(test)]
 mod adversarial_tests;
 #[cfg(test)]

@@ -13,8 +13,9 @@
 
 use std::any::Any;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::Duration;
 
 use ojas_core::{
     cached_attention_partial_elems, window_start, BackendId, CeChunk, CeGrads, OjasError,
@@ -1806,6 +1807,146 @@ pub(crate) struct Msg {
     pub reply: Option<mpsc::SyncSender<Res<Reply>>>,
 }
 
+/// Per-call cancellation predicate polled between bounded GPU batches and
+/// wait slices. Returning `Err(msg)` aborts non-commit operations promptly.
+pub type CancelPoll = Arc<dyn Fn() -> Result<(), String> + Send + Sync>;
+
+/// Default wait slice between cancellation polls on blocking Metal waits.
+pub const DEFAULT_CHUNK_WAIT: Duration = Duration::from_millis(25);
+
+/// Default maximum compute dispatches encoded before committing a chunk when
+/// cancellation is armed.
+pub const DEFAULT_CHUNK_DISPATCHES: usize = 32;
+
+/// Process-wide Metal device memory telemetry reported to external allocators
+/// (`gusset::set_external_memory_hook`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MetalProcessMemory {
+    /// Process-wide `MTLDevice.currentAllocatedSize` across all active Metal
+    /// backends and tessl pool caches (excludes Rust host staging buffers).
+    pub device_live_bytes: u64,
+    /// Unified-memory portion of `device_live_bytes` (equal to
+    /// `device_live_bytes` on Apple Silicon / unified memory, `0` on discrete).
+    pub unified_device_bytes: u64,
+}
+
+static METAL_LIVE_BYTES: AtomicU64 = AtomicU64::new(0);
+static METAL_UNIFIED_BYTES: AtomicU64 = AtomicU64::new(0);
+static METAL_ACTIVE_DEVICES: AtomicUsize = AtomicUsize::new(0);
+
+/// Returns the latest process-wide Metal device residency snapshot.
+///
+/// Safe to call from any thread without taking locks or allocating.
+pub fn process_memory_stats() -> MetalProcessMemory {
+    if METAL_ACTIVE_DEVICES.load(Ordering::Acquire) == 0 {
+        return MetalProcessMemory::default();
+    }
+    MetalProcessMemory {
+        device_live_bytes: METAL_LIVE_BYTES.load(Ordering::Relaxed),
+        unified_device_bytes: METAL_UNIFIED_BYTES.load(Ordering::Relaxed),
+    }
+}
+
+pub(crate) fn record_process_memory(allocated: u64, has_unified_memory: bool) {
+    METAL_LIVE_BYTES.store(allocated, Ordering::Relaxed);
+    METAL_UNIFIED_BYTES.store(
+        if has_unified_memory { allocated } else { 0 },
+        Ordering::Relaxed,
+    );
+}
+
+pub(crate) struct MetalDeviceLease;
+
+impl MetalDeviceLease {
+    pub(crate) fn acquire() -> Self {
+        METAL_ACTIVE_DEVICES.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+
+impl Drop for MetalDeviceLease {
+    fn drop(&mut self) {
+        if METAL_ACTIVE_DEVICES.fetch_sub(1, Ordering::AcqRel) == 1 {
+            METAL_LIVE_BYTES.store(0, Ordering::Relaxed);
+            METAL_UNIFIED_BYTES.store(0, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Shared cancellation and chunking configuration between [`Link`] and the
+/// Metal device thread.
+pub(crate) struct CancelState {
+    poll: Mutex<Option<CancelPoll>>,
+    in_commit_phase: AtomicBool,
+    chunk_wait_ns: AtomicU64,
+    chunk_dispatches: AtomicUsize,
+}
+
+impl Default for CancelState {
+    fn default() -> Self {
+        Self {
+            poll: Mutex::new(None),
+            in_commit_phase: AtomicBool::new(false),
+            chunk_wait_ns: AtomicU64::new(DEFAULT_CHUNK_WAIT.as_nanos() as u64),
+            chunk_dispatches: AtomicUsize::new(DEFAULT_CHUNK_DISPATCHES),
+        }
+    }
+}
+
+impl CancelState {
+    pub(crate) fn set_poll(&self, poll: Option<CancelPoll>) {
+        *self
+            .poll
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = poll;
+    }
+
+    pub(crate) fn is_armed(&self) -> bool {
+        self.poll
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+    }
+
+    pub(crate) fn check_cancel(&self) -> Result<(), String> {
+        let poll = self
+            .poll
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        match poll {
+            Some(f) => f(),
+            None => Ok(()),
+        }
+    }
+
+    pub(crate) fn set_commit_phase(&self, in_commit: bool) {
+        self.in_commit_phase.store(in_commit, Ordering::Release);
+    }
+
+    pub(crate) fn in_commit_phase(&self) -> bool {
+        self.in_commit_phase.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn set_chunk_wait(&self, wait: Duration) {
+        let ns = wait.as_nanos().clamp(1, u64::MAX as u128) as u64;
+        self.chunk_wait_ns.store(ns, Ordering::Relaxed);
+    }
+
+    pub(crate) fn chunk_wait(&self) -> Duration {
+        Duration::from_nanos(self.chunk_wait_ns.load(Ordering::Relaxed).max(1))
+    }
+
+    pub(crate) fn set_chunk_dispatches(&self, dispatches: usize) {
+        self.chunk_dispatches
+            .store(dispatches.max(1), Ordering::Relaxed);
+    }
+
+    pub(crate) fn chunk_dispatches(&self) -> usize {
+        self.chunk_dispatches.load(Ordering::Relaxed).max(1)
+    }
+}
+
 /// The sending end. Shared by a backend, its clones, and every buffer it
 /// made; the device thread exits when the last one drops.
 pub(crate) struct Link {
@@ -1818,6 +1959,7 @@ pub(crate) struct Link {
     budget_cap: u64,
     bf16_accum: AtomicBool,
     conv_tops: AtomicU8,
+    cancel: Arc<CancelState>,
 }
 
 /// Whether `bytes` may be the memory cap of a device opened with a budget of
@@ -1893,6 +2035,7 @@ impl Link {
         waits: Arc<Waits>,
         budget_cap: u64,
         conv_tops: Conv2dTensorOps,
+        cancel: Arc<CancelState>,
     ) -> Self {
         Self {
             tx,
@@ -1901,7 +2044,28 @@ impl Link {
             budget_cap,
             bf16_accum: AtomicBool::new(false),
             conv_tops: AtomicU8::new(conv_tops.bits()),
+            cancel,
         }
+    }
+
+    pub(crate) fn set_cancel_poll(&self, poll: Option<CancelPoll>) {
+        self.cancel.set_poll(poll);
+    }
+
+    pub(crate) fn set_commit_phase(&self, in_commit: bool) {
+        self.cancel.set_commit_phase(in_commit);
+    }
+
+    pub(crate) fn set_chunk_wait(&self, wait: Duration) {
+        self.cancel.set_chunk_wait(wait);
+    }
+
+    pub(crate) fn chunk_wait(&self) -> Duration {
+        self.cancel.chunk_wait()
+    }
+
+    pub(crate) fn set_chunk_dispatches(&self, dispatches: usize) {
+        self.cancel.set_chunk_dispatches(dispatches);
     }
 
     pub(crate) fn set_conv2d_tensorops(&self, mode: Conv2dTensorOps) {
@@ -1985,6 +2149,20 @@ impl Link {
     /// ends only if that thread is not itself waiting back on this one, and
     /// two closures that each call the other's backend are exactly that
     /// cycle. [`Link::post`] never waits and stays allowed.
+    fn cmd_abortable(&self, cmd: &Cmd) -> bool {
+        if self.cancel.in_commit_phase() {
+            return false;
+        }
+        !matches!(
+            cmd,
+            Cmd::AdamW { .. }
+                | Cmd::Muon { .. }
+                | Cmd::Free { .. }
+                | Cmd::Memory { .. }
+                | Cmd::TrimPool
+        )
+    }
+
     pub(crate) fn call_with(&self, cmd: Cmd, bf16_accum: bool) -> Res<Reply> {
         if on_device_thread() {
             return Err(metal_err(
@@ -1992,6 +2170,12 @@ impl Link {
                  made a blocking call into a Metal backend from a device thread; calls into the \
                  backend it runs on, and cross-backend waits, are refused",
             ));
+        }
+        let abortable = self.cmd_abortable(&cmd);
+        if abortable {
+            if let Err(msg) = self.cancel.check_cancel() {
+                return Err(metal_err(msg));
+            }
         }
         let (reply, rx) = mpsc::sync_channel(1);
         self.tx
@@ -2001,7 +2185,21 @@ impl Link {
                 reply: Some(reply),
             })
             .map_err(|_| gone())?;
-        rx.recv().map_err(|_| gone())?
+        if !abortable {
+            return rx.recv().map_err(|_| gone())?;
+        }
+        let chunk_wait = self.cancel.chunk_wait();
+        loop {
+            match rx.recv_timeout(chunk_wait) {
+                Ok(res) => return res,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if let Err(msg) = self.cancel.check_cancel() {
+                        return Err(metal_err(msg));
+                    }
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Err(gone()),
+            }
+        }
     }
 
     /// Queue `cmd` without waiting. Used for frees, which cannot fail in a
@@ -2184,5 +2382,108 @@ pub(crate) fn device_lost(detail: impl Into<String>) -> OjasError {
     OjasError::DeviceLost {
         backend: BackendId::Metal,
         detail: detail.into(),
+    }
+}
+
+#[cfg(test)]
+mod cancel_tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn link_call_aborts_on_cancel_outside_commit_phase_and_completes_in_commit_phase() {
+        let (tx, rx) = mpsc::channel::<Msg>();
+        let cancel = Arc::new(CancelState::default());
+        let link = Link::new(
+            tx,
+            DeviceInfo {
+                name: "mock-metal".to_string(),
+                tensorops: false,
+            },
+            Arc::new(Waits::default()),
+            1 << 20,
+            Conv2dTensorOps::Off,
+            cancel,
+        );
+        link.set_chunk_wait(Duration::from_millis(10));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&cancelled);
+        link.set_cancel_poll(Some(Arc::new(move || {
+            if flag.load(Ordering::Acquire) {
+                Err("cancelled: Deadline".to_string())
+            } else {
+                Ok(())
+            }
+        })));
+
+        // Worker thread that delays reply by 150ms for the first command, then replies immediately.
+        let worker = std::thread::spawn(move || {
+            if let Ok(msg) = rx.recv() {
+                std::thread::sleep(Duration::from_millis(150));
+                if let Some(reply) = msg.reply {
+                    let _ = reply.send(Ok(Reply::Done));
+                }
+            }
+            if let Ok(msg) = rx.recv() {
+                if let Some(reply) = msg.reply {
+                    let _ = reply.send(Ok(Reply::Done));
+                }
+            }
+        });
+
+        // Trigger cancel after 25ms while Sync is waiting outside commit phase.
+        let flag_bg = Arc::clone(&cancelled);
+        let cancel_thread = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(25));
+            flag_bg.store(true, Ordering::Release);
+        });
+
+        let t0 = Instant::now();
+        let err = link
+            .call(Cmd::Sync)
+            .expect_err("sync outside commit phase must abort promptly on cancel");
+        assert!(
+            matches!(err, OjasError::Backend { ref detail, .. } if detail.contains("cancelled")),
+            "unexpected error: {err:?}"
+        );
+        assert!(
+            t0.elapsed() < Duration::from_millis(140),
+            "abortable wait took too long: {:?}",
+            t0.elapsed()
+        );
+        cancel_thread.join().unwrap();
+
+        // Now enter commit phase: Sync must NOT abort even though cancel is tripped.
+        link.set_commit_phase(true);
+        let reply = link
+            .call(Cmd::Sync)
+            .expect("sync inside commit phase must stay uninterruptible");
+        assert!(matches!(reply, Reply::Done));
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn process_memory_stats_tracks_unified_and_clears_on_last_device_drop() {
+        assert_eq!(process_memory_stats(), MetalProcessMemory::default());
+        {
+            let _lease = MetalDeviceLease::acquire();
+            record_process_memory(128 << 20, true);
+            assert_eq!(
+                process_memory_stats(),
+                MetalProcessMemory {
+                    device_live_bytes: 128 << 20,
+                    unified_device_bytes: 128 << 20,
+                }
+            );
+            record_process_memory(64 << 20, false);
+            assert_eq!(
+                process_memory_stats(),
+                MetalProcessMemory {
+                    device_live_bytes: 64 << 20,
+                    unified_device_bytes: 0,
+                }
+            );
+        }
+        assert_eq!(process_memory_stats(), MetalProcessMemory::default());
     }
 }

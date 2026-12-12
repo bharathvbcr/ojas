@@ -157,7 +157,7 @@ pub fn open_request(bytes: &[u8], mut check: Check) -> Result<(), String> {
     let armed = state.slot.arm(check);
     on_model!(&mut state.engine, m => {
         let opened = open_on(m, setup).map_err(|e| armed.report("train_open", &e));
-        m.finished("train_open", opened)
+        m.finished("train_open", &armed, opened)
     })
 }
 
@@ -234,8 +234,11 @@ pub fn step_request(bytes: &[u8], mut check: Check) -> Result<StepOut, String> {
     let state = &mut *guard;
     let armed = state.slot.arm(check);
     on_model!(&mut state.engine, m => {
-        let stepped = step_on(m, batches.as_deref()).map_err(|e| armed.report("train_step", &e));
-        m.finished("train_step", stepped)
+        let stepped = m
+            .settle_pending(&armed)
+            .and_then(|()| step_on(m, batches.as_deref()))
+            .map_err(|e| armed.report("train_step", &e));
+        m.finished("train_step", &armed, stepped)
     })
 }
 
@@ -317,8 +320,10 @@ pub fn save_request(bytes: &[u8], mut check: Check) -> Result<(), String> {
     });
     let mut poll = move || (check.lock().unwrap_or_else(|e| e.into_inner()))();
     on_model!(&mut state.engine, m => {
-        let saved = trainer_mut(m)
+        let saved = m
+            .settle_pending(&armed)
             .map_err(SaveError::from)
+            .and_then(|()| trainer_mut(m).map_err(SaveError::from))
             .and_then(|t| t.save_polled(&dir, &mut poll))
             .map_err(|e| match e {
                 SaveError::Cancelled(msg) => msg,
@@ -327,7 +332,7 @@ pub fn save_request(bytes: &[u8], mut check: Check) -> Result<(), String> {
                 }
                 SaveError::Failed(e) => armed.report("save", &e),
             });
-        m.finished("save", saved)
+        m.finished("save", &armed, saved)
     })
 }
 

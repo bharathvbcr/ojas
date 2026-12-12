@@ -51,8 +51,8 @@ fn over_ceiling(request: usize, added: usize) -> bool {
     if ceiling == NO_HEAP_CEILING {
         return false;
     }
-    // Atomic loads only: this allocates nothing.
-    let live = gusset::get_alloc_stats().live_bytes as u64;
+    // Atomic load only: this allocates nothing and never calls external hooks.
+    let live = gusset::host_live_bytes() as u64;
     live.saturating_add(added as u64) > ceiling
 }
 
@@ -150,6 +150,15 @@ pub unsafe extern "C" fn ojas_set_model_root(ptr: *const u8, len: usize) -> i32 
     }
 }
 
+fn external_memory_stats() -> gusset::ExternalMemoryStats {
+    let stats = ojas_capi::device_memory_stats();
+    gusset::ExternalMemoryStats {
+        device_live_bytes: usize::try_from(stats.device_live_bytes).unwrap_or(usize::MAX),
+        unified_device_bytes: usize::try_from(stats.unified_device_bytes).unwrap_or(usize::MAX),
+        parked_drops: stats.parked_drops,
+    }
+}
+
 /// Registers opcode handlers on the first successful call.
 ///
 /// A later call is a no-op: it does not clear or reinstall handlers.
@@ -162,6 +171,7 @@ pub extern "C" fn ojas_engine_init() -> i32 {
         std::panic::catch_unwind(std::panic::AssertUnwindSafe(
             || match ojas_capi::install_engine() {
                 Ok(()) => {
+                    gusset::set_external_memory_hook(Some(external_memory_stats));
                     ojas_capi::clear_last_error();
                     0
                 }
@@ -417,5 +427,26 @@ mod tests {
         for op in OPCODES {
             assert!(is_registered(op), "opcode {op} was lost by a second init");
         }
+    }
+
+    #[test]
+    fn external_memory_hook_surfaces_device_stats_without_affecting_heap_ceiling() {
+        let _serial = serial();
+        assert_eq!(ojas_engine_init(), 0);
+        // `get_alloc_stats()` invokes the registered external memory hook
+        // cleanly without panicking or recursing into the allocator.
+        let stats = gusset::get_alloc_stats();
+        let dev = ojas_capi::device_memory_stats();
+        assert_eq!(
+            stats.device_live_bytes,
+            usize::try_from(dev.device_live_bytes).unwrap_or(usize::MAX)
+        );
+        assert_eq!(
+            stats.unified_device_bytes,
+            usize::try_from(dev.unified_device_bytes).unwrap_or(usize::MAX)
+        );
+        assert_eq!(stats.parked_drops, dev.parked_drops);
+        // `host_live_bytes()` reads only the host heap atomic counter.
+        assert!(gusset::host_live_bytes() <= stats.peak_bytes);
     }
 }

@@ -773,6 +773,7 @@ dependencies = [
 name = "ojas-wgpu"
 version = "0.1.0"
 dependencies = [
+ "ash",
  "ojas-core",
  "ojas-cpu",
  "ojas-device",
@@ -781,6 +782,7 @@ dependencies = [
  "ojas-test-support",
  "pollster",
  "wgpu",
+ "windows",
 ]
 
 [[package]]

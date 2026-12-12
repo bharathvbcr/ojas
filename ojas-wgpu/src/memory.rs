@@ -1,22 +1,41 @@
 //! What a wgpu device reports about its memory, as an
 //! [`ojas_device::MemoryProbe`] for [`ojas_device::ResourcePlan`].
 //!
-//! wgpu 30.0.1 reports no device memory size: `AdapterInfo` names the
-//! adapter and its type, and `Limits` bound one buffer or binding
-//! (`max_buffer_size` is a per-buffer cap, not memory). So
-//! [`WgpuMemory::memory_bytes`] is always [`MemoryReport::Unknown`], the
-//! plan's room for a wgpu device stays unknown, and no number is stood in
-//! for it. What wgpu does report is used: the adapter type gives the memory
-//! architecture, and the allocator report (`Device::generate_allocator_report`,
-//! kept by the Vulkan and DX12 HALs, `None` on Metal and GL) gives residency.
+//! wgpu 30.0.1's portable API does not expose device memory size directly, so
+//! [`crate::WgpuContext::open`] probes the underlying HAL adapter when
+//! available: Vulkan `VK_EXT_memory_budget` (falling back to `DEVICE_LOCAL`
+//! memory heap sizes) and DXGI `IDXGIAdapter3::QueryVideoMemoryInfo` /
+//! `GetDesc1` on Windows. Platforms without a supported budget probe (such as
+//! wgpu's Metal or GL HALs) leave [`WgpuMemory::capacity_bytes`] as `None`, and
+//! [`WgpuMemory::memory_bytes`] falls back safely to [`MemoryReport::Unknown`].
+//! Residency comes from `Device::generate_allocator_report` (kept by the Vulkan
+//! and DX12 HALs, `None` on Metal and GL).
 
 use ojas_device::{Device, MemoryArchitecture, MemoryProbe, MemoryReport};
+
+/// Process-wide wgpu device memory and drop telemetry for `gusset.Stats`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct WgpuProcessMemory {
+    /// Total live reserved/resident device memory bytes across all open
+    /// `WgpuContext` instances (both discrete and unified).
+    pub device_live_bytes: u64,
+    /// Portion of `device_live_bytes` on unified-memory adapters
+    /// (`IntegratedGpu` or `Cpu`), excluding host staging buffers already
+    /// tracked by Rust's global allocator.
+    pub unified_device_bytes: u64,
+    /// Currently parked `ojas-wgpu-queue-drop` threads holding GPU devices.
+    pub parked_drops: usize,
+}
 
 /// One reading of a context's device, from [`crate::WgpuContext::memory`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct WgpuMemory {
     /// `AdapterInfo::device_type` of the opened adapter.
     pub device_type: wgpu::DeviceType,
+    /// Probed device memory capacity/budget in bytes (Vulkan
+    /// `VK_EXT_memory_budget` / `DEVICE_LOCAL` heaps or DXGI video memory
+    /// budget). `None` when the HAL does not report a budget.
+    pub capacity_bytes: Option<u64>,
     /// `AllocatorReport::total_reserved_bytes`: the memory blocks wgpu's
     /// allocator holds on the device, live allocations and their free
     /// space. `None` when the HAL keeps no report.
@@ -35,7 +54,10 @@ impl MemoryProbe for WgpuMemory {
     }
 
     fn memory_bytes(&self) -> MemoryReport {
-        MemoryReport::Unknown
+        match self.capacity_bytes {
+            Some(n) if n > 0 => MemoryReport::Known(n),
+            _ => MemoryReport::Unknown,
+        }
     }
 
     fn resident_bytes(&self) -> MemoryReport {
@@ -64,10 +86,9 @@ mod tests {
     use super::*;
     use ojas_device::{HostMemory, ResourcePlan, ResourcePolicy, SystemProfile};
 
-    /// No adapter type yields a device memory figure, so the plan's room
-    /// stays unknown; the type alone decides whether the device shares the
-    /// host budget, and the session budget is then the host-cut or the
-    /// caller's number, never a default.
+    /// When capacity is unknown, the plan's room stays unknown; the adapter
+    /// type decides whether the device shares the host budget, and the session
+    /// budget is then the host-cut or the caller's number, never a default.
     #[test]
     fn the_plan_records_an_unknown_room_and_takes_the_adapter_type() {
         for (device_type, shares) in [
@@ -80,6 +101,7 @@ mod tests {
             for reserved_bytes in [None, Some(0), Some(7 << 20)] {
                 let m = WgpuMemory {
                     device_type,
+                    capacity_bytes: None,
                     reserved_bytes,
                     pool_cache_cap: crate::POOL_CAP_BYTES,
                 };
@@ -120,11 +142,52 @@ mod tests {
         policy.devices = vec![Device::Vulkan, Device::Cpu];
         let other = WgpuMemory {
             device_type: wgpu::DeviceType::Other,
+            capacity_bytes: None,
             reserved_bytes: None,
             pool_cache_cap: crate::POOL_CAP_BYTES,
         };
         let plan = ResourcePlan::derive(&policy, &profile, &[other]);
         assert!(plan.shared_budget);
         assert_eq!(plan.device_budget(Device::Vulkan), Some(1 << 30));
+    }
+
+    #[test]
+    fn known_capacity_enforces_vram_headroom_in_resource_plan() {
+        let mut host = HostMemory::all_unknown();
+        host.available_bytes = MemoryReport::Known(64 << 30);
+        let mut profile = SystemProfile::from_memory(host);
+        profile.architecture = MemoryArchitecture::Discrete;
+        let mut policy = ResourcePolicy::new(16 << 30);
+        policy.devices = vec![Device::Vulkan, Device::Cpu];
+
+        let m = WgpuMemory {
+            device_type: wgpu::DeviceType::DiscreteGpu,
+            capacity_bytes: Some(8 << 30),
+            reserved_bytes: Some(1 << 30),
+            pool_cache_cap: 512 << 20,
+        };
+        assert_eq!(m.memory_bytes(), MemoryReport::Known(8 << 30));
+        let plan = ResourcePlan::derive(&policy, &profile, &[m]);
+        assert_eq!(plan.device_memory[0], MemoryReport::Known(8 << 30));
+        let room = match plan.device_room[0] {
+            MemoryReport::Known(r) => r,
+            MemoryReport::Unknown => panic!("known capacity must produce known device room"),
+        };
+        assert!(
+            room <= (8 << 30) - (1 << 30) - (512 << 20),
+            "device room {room} must respect reserved and pool cache bytes"
+        );
+        let budget = plan.device_budget(Device::Vulkan).unwrap();
+        assert!(
+            budget <= room,
+            "session budget {budget} must be capped to VRAM headroom {room}"
+        );
+
+        // Zero capacity falls back safely to Unknown.
+        let zero = WgpuMemory {
+            capacity_bytes: Some(0),
+            ..m
+        };
+        assert_eq!(zero.memory_bytes(), MemoryReport::Unknown);
     }
 }
