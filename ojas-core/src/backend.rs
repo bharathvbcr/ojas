@@ -1714,6 +1714,38 @@ pub trait BackendFloat: BackendModule {
         *grad = self.mul_forward(grad, &full)?;
         Ok(())
     }
+
+    /// One AdamW parameter step with a fused gradient scale (for example the
+    /// clip coefficient from `clip_grad_norm`).
+    ///
+    /// `grad` is never mutated. A non-finite `grad_scale` is refused with
+    /// [`OjasError::NonFinite`] before any buffer is touched. When
+    /// `grad_scale == 1.0`, the default delegates directly to
+    /// [`BackendModule::adamw_step`]; otherwise it scales a local clone of
+    /// `grad` via [`Self::scale_grad`] and calls [`BackendModule::adamw_step`].
+    #[allow(clippy::too_many_arguments)]
+    fn adamw_step_scaled(
+        &self,
+        param: &mut Tensor,
+        grad: &Tensor,
+        moment1: &mut Tensor,
+        moment2: &mut Tensor,
+        step: u64,
+        config: AdamWConfig,
+        grad_scale: f32,
+    ) -> Result<(), OjasError> {
+        if !grad_scale.is_finite() {
+            return Err(OjasError::NonFinite {
+                op: "adamw_step_scaled",
+            });
+        }
+        if grad_scale == 1.0 {
+            return self.adamw_step(param, grad, moment1, moment2, step, config);
+        }
+        let mut scaled = grad.clone();
+        self.scale_grad(&mut scaled, grad_scale)?;
+        self.adamw_step(param, &scaled, moment1, moment2, step, config)
+    }
 }
 /// Row reductions that return integer ids.
 pub trait BackendInt: BackendCore {
@@ -3116,6 +3148,7 @@ macro_rules! with_backend_methods {
             op fn accumulate_grad(&self, acc: &mut $crate::Tensor, grad: &$crate::Tensor) -> Result<(), $crate::OjasError>;
             op fn linear_accumulate(&self, acc: &mut $crate::Tensor, input: &$crate::Tensor, weight: &$crate::Tensor) -> Result<(), $crate::OjasError>;
             op fn scale_grad(&self, grad: &mut $crate::Tensor, scale: f32) -> Result<(), $crate::OjasError>;
+            op fn adamw_step_scaled(&self, param: &mut $crate::Tensor, grad: &$crate::Tensor, moment1: &mut $crate::Tensor, moment2: &mut $crate::Tensor, step: u64, config: $crate::AdamWConfig, grad_scale: f32) -> Result<(), $crate::OjasError>;
             op fn linear_cross_entropy_mean(&self, input: &$crate::Tensor, weight: &$crate::Tensor, targets: &$crate::Tensor, ignore_index: Option<u32>, chunk: $crate::CeChunk, grads: $crate::CeGrads) -> Result<$crate::LinearCe, $crate::OjasError>;
             op fn cached_attention_forward(&self, q: &$crate::Tensor, k_cache: &$crate::Tensor, v_cache: &$crate::Tensor, kv_len: usize, window: Option<usize>) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn kv_cache_write(&self, cache: &mut $crate::Tensor, src: &$crate::Tensor, at: usize) -> Result<(), $crate::OjasError>;
@@ -3225,6 +3258,7 @@ macro_rules! emit_in_group {
     (float, accumulate_grad, $($then:tt)*) => { $($then)* };
     (float, linear_accumulate, $($then:tt)*) => { $($then)* };
     (float, scale_grad, $($then:tt)*) => { $($then)* };
+    (float, adamw_step_scaled, $($then:tt)*) => { $($then)* };
     (int, argmax_rows, $($then:tt)*) => { $($then)* };
     (int, topk_rows, $($then:tt)*) => { $($then)* };
     (module, embedding_forward, $($then:tt)*) => { $($then)* };
@@ -4336,6 +4370,7 @@ pub(crate) mod tests {
             op(backend.sync()),
             op(backend.accumulate_grad(&mut m, &t)),
             op(backend.scale_grad(&mut m, 0.5)),
+            op(backend.adamw_step_scaled(&mut m, &t, &mut m2, &mut m3, 0, adamw, 0.5)),
             op(backend.linear_cross_entropy_mean(&t, &t, &t, None, chunk, CeGrads::BOTH)),
             op(backend.cached_attention_forward(&t, &t, &t, 1, None)),
             op(backend.kv_cache_write(&mut m, &t, 0)),
@@ -4456,6 +4491,7 @@ pub(crate) mod tests {
             "sync",
             "accumulate_grad",
             "scale_grad",
+            "adamw_step_scaled",
             "linear_cross_entropy_mean",
             "cached_attention_forward",
             "kv_cache_write",
@@ -4568,6 +4604,7 @@ pub(crate) mod tests {
                     "accumulate_grad",
                     "linear_accumulate",
                     "scale_grad",
+                    "adamw_step_scaled",
                 ],
             ),
             ("BackendInt", &["argmax_rows", "topk_rows"]),
