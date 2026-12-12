@@ -113,6 +113,9 @@ impl BackendCore for Reach {
     fn bf16_operands(&self) -> bool {
         false
     }
+    fn native_bf16_compute(&self) -> bool {
+        false
+    }
 }
 
 impl BackendFloat for Reach {
