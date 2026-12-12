@@ -289,7 +289,10 @@ pub fn lora_step_base<B: Backend>(
     params
         .try_map_base(
             &mut |v| {
-                assert!(tape.grad(*v).is_none(), "a frozen leaf has a gradient");
+                assert!(
+                    matches!(tape.grad(*v).unwrap(), ojas_autograd::Grad::Frozen),
+                    "a frozen leaf has a gradient"
+                );
                 Ok::<_, ()>(())
             },
             &mut |q| Ok(q.clone()),
@@ -300,11 +303,16 @@ pub fn lora_step_base<B: Backend>(
         .iter()
         .zip(fwd.sites().sites())
         .map(|(t, site)| {
-            let a = to_vec(tape.grad(site.a).expect("A has a gradient"));
+            let a = to_vec(
+                tape.grad(site.a)
+                    .unwrap()
+                    .present()
+                    .expect("A has a gradient"),
+            );
             let parts: Vec<Vec<f32>> = site
                 .b
                 .iter()
-                .map(|v| to_vec(tape.grad(*v).expect("B has a gradient")))
+                .map(|v| to_vec(tape.grad(*v).unwrap().present().expect("B has a gradient")))
                 .collect();
             (t.module().to_string(), a, t.fuse_b(&s, &parts, RANK))
         })
@@ -430,7 +438,12 @@ pub fn trajectory_over<B: Backend + Clone>(
                 .sites()
                 .iter()
                 .flat_map(|site| std::iter::once(&site.a).chain(&site.b))
-                .map(|v| tape.take_grad(*v).expect("an adapter leaf has a gradient"))
+                .map(|v| {
+                    tape.take_grad(*v)
+                        .unwrap()
+                        .present()
+                        .expect("an adapter leaf has a gradient")
+                })
                 .collect()
         };
         // The tape is gone, so each parameter is uniquely owned again.
@@ -749,7 +762,6 @@ pub fn check_teacher_forced_step2(fx: Fixture) {
 /// 1, as `LoraForward` does.
 pub fn check_lora_linear(fx: Fixture) {
     use ojas_model::lora::{lora_linear, scale_constant, scaled_b};
-    use ojas_model::Graph;
     let file = fx.file();
     let bud = budget();
     let (rows, inn, out) = (12, 40, 24);
@@ -764,16 +776,15 @@ pub fn check_lora_linear(fx: Fixture) {
     let c = (scale != 1.0).then(|| scale_constant(&mut tape, &[out, RANK], scale, &bud).unwrap());
     let b_eff = scaled_b(&mut tape, &b, scale, c.as_ref()).unwrap();
     let y = lora_linear(&mut tape, &x, &w, &a, &b_eff, None).unwrap();
-    let gy = tape.frozen(&t("lin.gy", &[rows, out])).unwrap();
-    let weighted = Graph::mul(&mut tape, &y, &gy).unwrap();
-    tape.backward(weighted).unwrap();
+    let gy = t("lin.gy", &[rows, out]);
+    tape.backward_with_grad(y, gy).unwrap();
     let yv = to_vec(tape.value(y).unwrap());
     assert!(peak_ratio(&yv, &read(&file, "lin.y"), "y") <= LORA_GRAD_BOUND);
     for (var, name) in [(x, "lin.dx"), (a, "lin.da"), (b, "lin.db")] {
-        let got = to_vec(tape.grad(var).unwrap());
+        let got = to_vec(tape.grad(var).unwrap().present().unwrap());
         let r = peak_ratio(&got, &read(&file, name), name);
         eprintln!("{name}: {r:.2e} of peak");
         assert!(r <= LORA_GRAD_BOUND, "{name}: {r:.3e}");
     }
-    assert!(tape.grad(w).is_none() && tape.grad(gy).is_none());
+    assert!(matches!(tape.grad(w).unwrap(), ojas_autograd::Grad::Frozen));
 }

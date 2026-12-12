@@ -117,8 +117,9 @@ pub fn log1p_exact(x: f32) -> f32 {
     (2.0 * sum) as f32
 }
 
-/// `ln(x)` for positive finite `x`, rounded once to `f32`, with no libm call.
-/// Values `<= 0` or non-finite return NaN.
+/// `ln x` for a positive finite `f32`, rounded once to `f32` with no libm
+/// call, so the bits are the same on every platform. Non-positive or
+/// non-finite `x` returns `f32::NAN`.
 #[inline]
 pub fn ln_exact(x: f32) -> f32 {
     if !(x.is_finite() && x > 0.0) {
@@ -127,89 +128,62 @@ pub fn ln_exact(x: f32) -> f32 {
     ln_wide(f64::from(x)) as f32
 }
 
-/// `e^xd` for `f64` `xd`, saturating outside `[EXACT_LO, EXACT_HI]` so
-/// `exp_in_range_f64`'s range contract is always upheld.
+/// `x^p` for finite `f32` operands, computed in `f64` with no libm call so
+/// the bits are the same on every platform.
+///
+/// Handles special cases deterministically:
+/// - `p == 0.0`: `1.0` (for finite `x`)
+/// - `p == 1.0`: `x`
+/// - `p == 2.0`: `(x as f64 * x as f64) as f32`
+/// - `x == 0.0`: `0.0` if `p > 0.0`, `+inf` if `p < 0.0`
+/// - `x < 0.0`: exact integer exponents are supported (`|x|^p` with sign
+///   for odd integers); non-integer exponents return `f32::NAN`.
+/// - `x > 0.0`: `exp_in_range_f64(p * ln_wide(x))` clamped to `+inf` / `0.0`
+///   outside `[EXACT_LO, EXACT_HI]`.
 #[inline]
-fn exp_wide_checked(xd: f64) -> f64 {
-    if xd.is_nan() {
-        return xd;
-    }
-    if xd > f64::from(EXACT_HI) {
-        return f64::INFINITY;
-    }
-    if xd < f64::from(EXACT_LO) {
-        return 0.0;
-    }
-    exp_in_range_f64(xd)
-}
-
-/// `base^exponent` in `f64` using exact `ln_wide` + `exp_wide_checked` (no libm
-/// call, so bits are identical across platforms). Returns `NaN` or `±inf` on
-/// domain/overflow errors so the caller can refuse with `OjasError::NonFinite`.
-#[inline]
-fn pow_wide(base: f64, exponent: f64) -> f64 {
-    if !base.is_finite() || !exponent.is_finite() {
-        return f64::NAN;
-    }
-    if exponent == 0.0 {
-        return 1.0;
-    }
-    if exponent == 1.0 {
-        return base;
-    }
-    if exponent == 2.0 {
-        return base * base;
-    }
-    if exponent == 0.5 {
-        return if base < 0.0 { f64::NAN } else { base.sqrt() };
-    }
-    if base > 0.0 {
-        return exp_wide_checked(exponent * ln_wide(base));
-    }
-    if base == 0.0 {
-        return if exponent > 0.0 { 0.0 } else { f64::INFINITY };
-    }
-    // Negative base: only defined for integer exponents.
-    if exponent.fract() != 0.0 {
-        return f64::NAN;
-    }
-    let mag = exp_wide_checked(exponent * ln_wide(-base));
-    // All finite f64 integers with |e| >= 2^53 are even.
-    let odd = exponent.abs() < 9_007_199_254_740_992.0 && ((exponent as i64) & 1) != 0;
-    if odd {
-        -mag
-    } else {
-        mag
-    }
-}
-
-/// `x^exponent` rounded once to `f32`, with no libm call so bits are
-/// platform-independent. Domain errors (negative base with non-integer
-/// exponent, `0` to a negative power) and overflow produce non-finite results.
-#[inline]
-pub fn pow_exact(x: f32, exponent: f32) -> f32 {
-    pow_wide(f64::from(x), f64::from(exponent)) as f32
-}
-
-/// `grad * exponent * x^(exponent - 1)` rounded once to `f32`, with no libm
-/// call. When `exponent == 0`, returns `0.0` (for finite `x` and `grad`).
-#[inline]
-pub fn pow_backward_exact(x: f32, grad: f32, exponent: f32) -> f32 {
-    if !(x.is_finite() && grad.is_finite() && exponent.is_finite()) {
+pub fn pow_exact(x: f32, p: f32) -> f32 {
+    if !x.is_finite() || !p.is_finite() {
         return f32::NAN;
     }
-    if exponent == 0.0 {
-        return 0.0;
+    if p == 0.0 {
+        return 1.0;
     }
-    if exponent == 1.0 {
-        return grad;
+    if p == 1.0 {
+        return x;
     }
-    if exponent == 2.0 {
-        return (f64::from(grad) * 2.0 * f64::from(x)) as f32;
+    if p == 2.0 {
+        let xd = f64::from(x);
+        return (xd * xd) as f32;
     }
-    let e = f64::from(exponent);
-    let p = pow_wide(f64::from(x), e - 1.0);
-    (f64::from(grad) * e * p) as f32
+    if x == 0.0 {
+        return if p > 0.0 { 0.0 } else { f32::INFINITY };
+    }
+    let neg = x < 0.0;
+    let abs_x = if neg { -f64::from(x) } else { f64::from(x) };
+    let sign = if neg {
+        let pd = f64::from(p);
+        let trunc = pd.trunc();
+        if pd != trunc {
+            return f32::NAN;
+        }
+        // Check parity of integer exponent; all |p| >= 2^24 in f32 are even.
+        if pd.abs() < 16_777_216.0 && (trunc as i64).rem_euclid(2) == 1 {
+            -1.0f64
+        } else {
+            1.0f64
+        }
+    } else {
+        1.0f64
+    };
+    let y = f64::from(p) * ln_wide(abs_x);
+    let mag = if y > f64::from(EXACT_HI) {
+        f64::INFINITY
+    } else if y < f64::from(EXACT_LO) {
+        0.0
+    } else {
+        exp_in_range_f64(y)
+    };
+    (sign * mag) as f32
 }
 
 /// `ln x` for a positive normal `f64` (every positive finite `f32` is one):

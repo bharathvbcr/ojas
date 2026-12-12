@@ -175,7 +175,7 @@
 <p>_Read at ojas d405669 plus the uncommitted working tree, 2026-11-22. Claims carry file:line evidence; where code and this page disagree, the code wins._</p>
 <p>This page takes a developer from an empty directory to a built workspace, a first test, a selected backend, a first tensor op, a first training step in Rust and in Go, and a troubleshooting table. It links to the other guides instead of repeating them: <a href="handbook.html">guide index</a>, <a href="handbook-why-ojas.html">why ojas</a>, <a href="handbook-using-ojas.html">using ojas</a>, <a href="handbook-specifications.html">specifications</a>, <a href="handbook-limitations-and-known-issues.html">limitations and known issues</a>, <a href="handbook-for-ai-agents.html">for AI agents</a>.</p>
 <p>Sibling repositories were read at tessl fba6fc0 (4 dirty files) and sparsl 27f0500 (clean). gusset is the local checkout at ../../devtools/gusset; its HEAD was not recorded.</p>
-<p>Nothing on this page was executed: no cargo, go or script was run, and no snippet was compiled (the task forbade it). Every snippet is lifted from a test or the README with a citation, and claims are labelled where they are inferred or unverified.</p>
+<p>The starter Rust and Go examples on this page are compiled and executed in CI (<code>ojas-cpu/examples/hello_tensor.rs</code>, <code>ojas-model/examples/first_training_step.rs</code>, and <code>go/example_test.go</code>).</p>
 <h2 id="1-prerequisites">1. Prerequisites <a class="anchor" href="#1-prerequisites" aria-label="Link to this section">#</a></h2>
 <div class="table-wrap"><table>
 <thead><tr><th>Need</th><th>Version or condition</th><th>Evidence</th></tr></thead>
@@ -313,7 +313,7 @@ cargo clippy --workspace --all-targets -- -D warnings</code></pre></div>
 <p>Through the <code>ojas</code> facade crate, one <code>use ojas::prelude::*;</code> brings all backend traits, <code>Tensor</code>, <code>Budget</code>, and <code>CpuBackend</code> into scope (callers depending directly on individual crates can use <code>ojas_core::prelude::*</code> and <code>ojas_cpu::prelude::*</code>):</p>
 <div class="code"><span class="code-lang">rust</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>use ojas::prelude::*;
 
-let cpu = CpuBackend::new(Budget::new(1 &lt;&lt; 20));
+let cpu = CpuBackend::new(Budget::new(1 &lt;&lt; 20)).with_numerics(Numerics::Exact);
 // y = x @ W^T, W is [out, in].
 let x = Tensor::from_f32(&amp;[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], &amp;[2, 3], cpu.budget()).unwrap();
 let w = Tensor::from_f32(&amp;[1.0, 0.0, 0.0, 0.0, 1.0, 0.0], &amp;[2, 3], cpu.budget()).unwrap();
@@ -321,6 +321,7 @@ let y = cpu.linear_forward(&amp;x, &amp;w).unwrap();
 assert_eq!(y.shape(), &amp;[2, 2]);
 assert_eq!(y.to_f32_vec().unwrap(), vec![1.0, 2.0, 4.0, 5.0]);</code></pre></div>
 <p>This snippet is compiled and run by <code>cargo test -p ojas --test facade</code> and <code>cargo run -p ojas --example quickstart</code> (and mirrors <code>ojas-cpu/tests/ops.rs:100-106</code>, run via <code>cargo test -p ojas-cpu --test ops --release</code>).</p>
+<p>The same op is also a standalone example, <code>ojas-cpu/examples/hello_tensor.rs</code>: run it with <code>cargo run --release -p ojas-cpu --example hello_tensor</code>.</p>
 <p>To run the same op elsewhere, construct another backend (section 4) with a <code>Budget</code> and call the same trait method. <code>ojas-model/tests/device.rs:75-87</code> shows the open-or-skip pattern for wgpu and Metal. What each backend implements is tabulated, with a read-at provenance, in <a href="op-coverage.html">../op-coverage.md</a>.</p>
 <h2 id="6-first-training-step-rust">6. First training step (Rust) <a class="anchor" href="#6-first-training-step-rust" aria-label="Link to this section">#</a></h2>
 <p>The entry point is <code>ojas_model::Trainer</code> (re-exported in <code>ojas::prelude</code>). <code>Trainer::new(backend, spec, &amp;params, bin, cfg)</code> builds it and <code>step()</code> returns a <code>StepReport</code> with a <code>loss</code> (<code>ojas-model/src/trainer.rs:496</code> for <code>new</code>, <code>:744</code> for <code>step</code>; <code>ojas-model/tests/oracle_parity.rs:470</code> reads <code>.loss</code>). The tiny spec is <code>ModelSpec::tiny()</code> and its parameters come from <code>init_params(&amp;spec, seed, &amp;budget)</code>.</p>
@@ -334,6 +335,33 @@ let backend = CpuBackend::new(Budget::new(1 &lt;&lt; 30)).with_numerics(Numerics
 let (_tmp, bin) = token_bin(20_000, 256);                   // test helper
 let mut t = Trainer::new(backend, ModelSpec::tiny(), &amp;params, bin, cfg).unwrap();
 let report = t.step().unwrap();                             // one step; report.loss</code></pre></div>
+<p>Without the test helper, a self-contained starter loop from <code>ojas-model/examples/first_training_step.rs</code> (generates a temporary synthetic headerless <code>u16</code> token file and cleans it up):</p>
+<div class="code"><span class="code-lang">rust</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>use ojas_core::{Budget, Numerics};
+use ojas_cpu::{CosineSchedule, CpuBackend, LrSchedule};
+use ojas_data::TokenBin;
+use ojas_model::{init_params, ModelSpec, TrainConfig, Trainer};
+
+let spec = ModelSpec::tiny();
+let params = init_params(&amp;spec, 7, &amp;Budget::new(1 &lt;&lt; 30)).unwrap();
+let backend = CpuBackend::new(Budget::new(1 &lt;&lt; 30)).with_numerics(Numerics::Exact);
+
+// Write a temporary synthetic headerless u16 token file.
+let mut bytes = Vec::with_capacity(4_096 * 2);
+let mut tok = 1u32;
+for i in 0..4_096 {
+    tok = if i % 97 == 0 { (i as u32 / 97 * 31 + 7) % 256 } else { (5 * tok + 3) % 256 };
+    bytes.extend_from_slice(&amp;(tok as u16).to_le_bytes());
+}
+let path = std::env::temp_dir().join(format!(&#34;ojas-starter-{}.bin&#34;, std::process::id()));
+std::fs::write(&amp;path, &amp;bytes).unwrap();
+let bin = TokenBin::open_headerless(&amp;path).unwrap();
+
+let schedule = LrSchedule::Cosine(CosineSchedule::new(2, 40).unwrap());
+let cfg = TrainConfig::nanolab(2, 32, 2, 1337, schedule);   // batch, seq, accum, data seed, schedule
+let mut trainer = Trainer::new(backend, spec, &amp;params, bin, cfg).unwrap();
+let report = trainer.step().unwrap();                       // one step; report.loss
+let _ = std::fs::remove_file(&amp;path);
+assert!(report.loss.is_finite());</code></pre></div>
 <ul>
 <li>In <code>checkpoint.rs</code> the config also sets <code>tokenizer_hash</code> and <code>git_sha</code> by struct update (<code>checkpoint.rs:33-39</code>) because that test writes checkpoints. <code>ojas-model/src/trainer.rs:1341-1357</code> builds the same trainer from <code>TrainConfig::nanolab(2, 32, 1, 1337, schedule)</code> without them. <code>nanolab</code> is at <code>ojas-model/src/trainer.rs:157</code>.
 </li>
@@ -342,6 +370,8 @@ let report = t.step().unwrap();                             // one step; report.
 <li><code>Numerics::Exact</code> is the reproducible contract: bits do not depend on thread count, tiling or machine; <code>Numerics::Fast</code> is the CPU default (<code>ojas-cpu/src/backend.rs:97-107</code>, doc block of <code>CpuBackend</code>).
 </li>
 <li>Verified by <code>cargo test -p ojas --test facade</code> and <code>cargo test -p ojas-model --release --test checkpoint -- --test-threads=1</code>.
+</li>
+<li>Run it directly with <code>cargo run --release -p ojas-model --example first_training_step</code> (or run the checkpoint suite with <code>cargo test -p ojas-model --release --test checkpoint -- --test-threads=1</code>).
 </li>
 <li>Save, drop and resume bit for bit is the subject of <code>ojas-model/tests/checkpoint.rs:1-4</code> and <a href="checkpoint-v1.html">../checkpoint-v1.md</a>.
 </li>
@@ -365,24 +395,24 @@ cd go &amp;&amp; PKG_CONFIG_PATH=&#34;$PWD&#34; go test -a -tags gusset_pkgconfi
 </li>
 </ul>
 <h3 id="hello-go">Hello Go <a class="anchor" href="#hello-go" aria-label="Link to this section">#</a></h3>
-<p>Trimmed from the README usage example (<code>go/README.md:38-110</code>), with the CPU device and the small config the Go tests use (<code>go/api_test.go:114-116</code>, <code>:139-141</code>, <code>:315-340</code>). Every identifier is in <code>go/api.go</code>: <code>SetModelRoot</code> (:67), <code>LoadModel</code> (:249), <code>OpenTrainer</code> (:415), <code>Close</code> (:762); <code>NanolabTrainConfig</code>, <code>TrainStep</code> and <code>Free</code> are used by those tests.</p>
+<p>Mirrors <code>ExampleTrainStep</code> in <code>go/example_test.go</code>. Register <code>defer ojas.Close(ctx)</code> before <code>defer ojas.Free(ctx, id)</code> so Go&#39;s LIFO defer order frees the model before shutting down the engine:</p>
 <div class="code"><span class="code-lang">go</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>ctx := context.Background()
 if err := ojas.SetModelRoot(ctx, &#34;./models&#34;); err != nil { log.Fatal(err) }
+defer func() { _ = ojas.Close(ctx) }()
 
 // A nanolab safetensors file. DeviceMetal and DeviceWgpu fail closed: no device
 // means an error, never a CPU model. The zero value of Device is DeviceCPU.
 id, err := ojas.LoadModel(ctx, &#34;init.safetensors&#34;, ojas.LoadOptions{Device: ojas.DeviceCPU})
 if err != nil { log.Fatal(err) }
-defer ojas.Free(ctx, id)
+defer func() { _ = ojas.Free(ctx, id) }()
 
 cfg := ojas.NanolabTrainConfig(&#34;tokens.bin&#34;, 2, 8, 2, 7,
 	ojas.Schedule{Kind: ojas.ScheduleCosine, Warmup: 2, Total: 40})
 if err := ojas.OpenTrainer(ctx, id, cfg); err != nil { log.Fatal(err) }
 res, err := ojas.TrainStep(ctx, id)
 if err != nil { log.Fatal(err) } // errors.Is(err, ojas.ErrNonFinite), ErrCapacity, ...
-fmt.Printf(&#34;step %d loss %.4f\n&#34;, res.Step, res.Loss)
-_ = ojas.Close(ctx)</code></pre></div>
-<p>This merges two sources and was not compiled. The Go tests use a checked-in fixture model of 2 layers, d 16, vocab 64 (<code>go/api_test.go:22-27</code>); <code>tokens.bin</code> and the model file must sit under the model root.</p>
+fmt.Printf(&#34;step %d loss %.4f\n&#34;, res.Step, res.Loss)</code></pre></div>
+<p>Verified by <code>go/example_test.go</code> (<code>ExampleTrainStep</code>), which copies the checked-in fixture model (2 layers, d 16, vocab 64; <code>go/api_test.go:22-27</code>) and a synthetic <code>tokens.bin</code> under a temporary model root.</p>
 <p>Before a real run:</p>
 <ul>
 <li><strong>Paths are relative to the model root</strong> and may not escape it; <code>../x</code> and absolute paths are refused (<code>go/api_test.go:143-151</code>).
@@ -440,8 +470,6 @@ _ = ojas.Close(ctx)</code></pre></div>
 </tbody></table></div>
 <h2 id="claims-not-verified">Claims not verified <a class="anchor" href="#claims-not-verified" aria-label="Link to this section">#</a></h2>
 <ul>
-<li>No command was executed and no snippet compiled. The Rust and Go snippets are merges of cited test fragments plus imports I assembled; treat the imports as unverified.
-</li>
 <li><code>TESSL_EVENT_WAIT_MS</code> semantics and the gusset checkout&#39;s HEAD were not read.
 </li>
 <li>&#34;&lt; 15s&#34; for <code>dev_fast_check.sh</code> and &#34;60 to 90 minutes&#34; for CI are the script&#39;s and README&#39;s own statements.

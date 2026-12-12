@@ -21,7 +21,9 @@ fn reference(doubled: bool) -> (Vec<u32>, [Vec<u32>; 3]) {
     let mut tape = Tape::new(CpuBackend::new(Budget::new(1 << 26)).with_numerics(Numerics::Exact));
     let g = record(&mut tape, doubled).unwrap();
     tape.backward(g.root).unwrap();
-    let grads = g.params.map(|v| bits(tape.grad(v).unwrap()));
+    let grads = g
+        .params
+        .map(|v| bits(tape.grad(v).unwrap().present().unwrap()));
     (bits(tape.value(g.loss).unwrap()), grads)
 }
 
@@ -42,7 +44,7 @@ fn run_on_device(doubled: bool) {
         ("w1", g.params[1], &want_grads[1]),
         ("w2", g.params[2], &want_grads[2]),
     ] {
-        let grad = tape.grad(var).expect("leaf gradient");
+        let grad = tape.grad(var).unwrap().present().expect("leaf gradient");
         assert_eq!(
             grad.device(),
             Some(BackendId::Wgpu),
@@ -112,7 +114,9 @@ fn autocast_bf16_non_root_weighted_cross_entropy_matches_cpu_with_zero_readbacks
         let g = record(&mut tape, false).unwrap();
         let weighted = tape.scale(g.loss, weight).unwrap();
         tape.backward(weighted).unwrap();
-        let grads = g.params.map(|v| bits(tape.grad(v).unwrap()));
+        let grads = g
+            .params
+            .map(|v| bits(tape.grad(v).unwrap().present().unwrap()));
         (bits(tape.value(weighted).unwrap()), grads)
     };
 
@@ -142,7 +146,11 @@ fn autocast_bf16_non_root_weighted_cross_entropy_matches_cpu_with_zero_readbacks
         ("w1", g.params[1], &want_grads[1]),
         ("w2", g.params[2], &want_grads[2]),
     ] {
-        let grad = tape.grad(var).expect("leaf gradient");
+        let grad = tape
+            .grad(var)
+            .expect("leaf gradient")
+            .present()
+            .expect("leaf gradient computed");
         assert_eq!(
             grad.device(),
             Some(BackendId::Wgpu),

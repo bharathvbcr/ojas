@@ -9,6 +9,8 @@
 //! backward walk recomputes them from those records (activation
 //! checkpointing).
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 use ojas_core::{
     checked_product, inverse_permutation, permute_output_shape, AffineGrad, AttentionOpts,
     AutocastMode, Backend, BackendId, CeChunk, CeGrads, Conv2dParams, ConvGrad,
@@ -16,9 +18,46 @@ use ojas_core::{
 };
 use ojas_cpu::CpuBackend;
 
-/// Index of a value on a [`Tape`].
+static NEXT_TAPE_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Generational handle to a value on a [`Tape`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Var(pub usize);
+pub struct Var {
+    index: usize,
+    tape_id: u64,
+    generation: u64,
+}
+
+impl Var {
+    /// Raw slot index of this variable on its tape.
+    pub fn index(self) -> usize {
+        self.index
+    }
+}
+
+/// Outcome of querying a variable's gradient on a [`Tape`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Grad<T> {
+    /// A gradient was computed and is present.
+    Present(T),
+    /// The variable is a frozen leaf (or view of one) and never receives a gradient.
+    Frozen,
+    /// The gradient was already moved out via [`Tape::take_grad`].
+    Taken,
+    /// No gradient has been computed for this variable (backward has not run, failed,
+    /// gradients were cleared, or the variable is not a leaf reached by the backward pass).
+    NotComputed,
+}
+
+impl<T> Grad<T> {
+    /// Returns `Some(grad)` if `self` is [`Grad::Present`], or `None` otherwise.
+    pub fn present(self) -> Option<T> {
+        match self {
+            Self::Present(grad) => Some(grad),
+            Self::Frozen | Self::Taken | Self::NotComputed => None,
+        }
+    }
+}
 
 /// A fused cross-entropy's seed-1 `(input, weight)` gradients, each `None`
 /// when it was not asked for.
@@ -296,6 +335,49 @@ enum Rec {
         seg: usize,
         part: usize,
     },
+    Sub {
+        a: usize,
+        b: usize,
+    },
+    Div {
+        a: usize,
+        b: usize,
+    },
+    Pow {
+        x: usize,
+        exponent: f32,
+    },
+    Sqrt {
+        x: usize,
+        out: usize,
+    },
+    Exp {
+        x: usize,
+        out: usize,
+    },
+    Log {
+        x: usize,
+    },
+    Dropout {
+        x: usize,
+        p: f32,
+        seed: u64,
+        stream: u64,
+        mask: Option<Tensor>,
+    },
+    MseLoss {
+        pred: usize,
+        target: usize,
+    },
+    L1Loss {
+        pred: usize,
+        target: usize,
+    },
+    HuberLoss {
+        pred: usize,
+        target: usize,
+        delta: f32,
+    },
     /// GroupNorm of `x` `[N, C, H, W]` into `groups` channel groups, with
     /// weight `w` and bias `b` `[C]`.
     GroupNorm {
@@ -337,57 +419,6 @@ enum Rec {
     Tanh {
         x: usize,
         out: usize,
-    },
-    /// Elementwise `a - b` ([`ojas_core::BackendFloat::sub_forward`]).
-    Sub {
-        a: usize,
-        b: usize,
-    },
-    /// Elementwise `a / b` ([`ojas_core::BackendFloat::div_forward`]).
-    Div {
-        a: usize,
-        b: usize,
-    },
-    /// Elementwise `x^exponent` ([`ojas_core::BackendFloat::pow_forward`]).
-    Pow {
-        x: usize,
-        exponent: f32,
-    },
-    /// Elementwise `sqrt(x)` ([`ojas_core::BackendFloat::sqrt_forward`]).
-    Sqrt {
-        x: usize,
-        out: usize,
-    },
-    /// Elementwise `exp(x)` ([`ojas_core::BackendFloat::exp_forward`]).
-    Exp {
-        x: usize,
-        out: usize,
-    },
-    /// Elementwise `ln(x)` ([`ojas_core::BackendFloat::log_forward`]).
-    Log {
-        x: usize,
-    },
-    /// Seeded inverted dropout ([`ojas_core::BackendFloat::dropout_forward`]).
-    Dropout {
-        x: usize,
-        p: f32,
-        seed: u64,
-    },
-    /// Scalar mean squared error ([`ojas_core::BackendModule::mse_loss_forward`]).
-    MseLoss {
-        pred: usize,
-        target: usize,
-    },
-    /// Scalar mean absolute error ([`ojas_core::BackendModule::l1_loss_forward`]).
-    L1Loss {
-        pred: usize,
-        target: usize,
-    },
-    /// Scalar mean Huber loss ([`ojas_core::BackendModule::huber_loss_forward`]).
-    HuberLoss {
-        pred: usize,
-        target: usize,
-        delta: f32,
     },
     /// The sum of `x` over `axis` ([`ojas_core::BackendFloat::reduce_sum`]).
     /// `in_shape` is `x`'s shape, which the backward spreads the gradient
@@ -717,6 +748,20 @@ impl Rec {
                 x: m(x),
                 out: m(out),
             },
+            Rec::ReduceSum { x, axis, in_shape } => Rec::ReduceSum {
+                x: m(x),
+                axis,
+                in_shape,
+            },
+            Rec::ReduceMean { x, axis, in_shape } => Rec::ReduceMean {
+                x: m(x),
+                axis,
+                in_shape,
+            },
+            Rec::GeluTanh { x } => Rec::GeluTanh { x: m(x) },
+            Rec::SeqMean { x, key_lens } => Rec::SeqMean { x: m(x), key_lens },
+            Rec::L2Norm { x, eps } => Rec::L2Norm { x: m(x), eps },
+            Rec::RmsOnes { x, ones, eps } => Rec::RmsOnes { x: m(x), ones, eps },
             Rec::Sub { a, b } => Rec::Sub { a: m(a), b: m(b) },
             Rec::Div { a, b } => Rec::Div { a: m(a), b: m(b) },
             Rec::Pow { x, exponent } => Rec::Pow { x: m(x), exponent },
@@ -729,7 +774,19 @@ impl Rec {
                 out: m(out),
             },
             Rec::Log { x } => Rec::Log { x: m(x) },
-            Rec::Dropout { x, p, seed } => Rec::Dropout { x: m(x), p, seed },
+            Rec::Dropout {
+                x,
+                p,
+                seed,
+                stream,
+                mask,
+            } => Rec::Dropout {
+                x: m(x),
+                p,
+                seed,
+                stream,
+                mask,
+            },
             Rec::MseLoss { pred, target } => Rec::MseLoss {
                 pred: m(pred),
                 target: m(target),
@@ -747,20 +804,6 @@ impl Rec {
                 target: m(target),
                 delta,
             },
-            Rec::ReduceSum { x, axis, in_shape } => Rec::ReduceSum {
-                x: m(x),
-                axis,
-                in_shape,
-            },
-            Rec::ReduceMean { x, axis, in_shape } => Rec::ReduceMean {
-                x: m(x),
-                axis,
-                in_shape,
-            },
-            Rec::GeluTanh { x } => Rec::GeluTanh { x: m(x) },
-            Rec::SeqMean { x, key_lens } => Rec::SeqMean { x: m(x), key_lens },
-            Rec::L2Norm { x, eps } => Rec::L2Norm { x: m(x), eps },
-            Rec::RmsOnes { x, ones, eps } => Rec::RmsOnes { x: m(x), ones, eps },
         }
     }
 
@@ -772,6 +815,7 @@ impl Rec {
             Rec::Gate { scales, .. } => *scales = None,
             Rec::Gdn { checkpoints, .. } => *checkpoints = None,
             Rec::LinearCe { grads, .. } => *grads = None,
+            Rec::Dropout { mask, .. } => *mask = None,
             Rec::BatchNorm2d { saved, updated, .. } => {
                 *saved = None;
                 *updated = None;
@@ -802,8 +846,11 @@ struct Segment {
 /// instead. Gradients are whatever that backend returns.
 pub struct Tape<B: Backend = CpuBackend> {
     backend: B,
+    tape_id: u64,
+    generation: u64,
     values: Vec<Tensor>,
     grads: Vec<Option<Tensor>>,
+    taken: Vec<bool>,
     ops: Vec<Rec>,
     segments: Vec<Segment>,
     /// Set while [`Tape::checkpoint`] records a segment, where a nested
@@ -818,20 +865,27 @@ pub struct Tape<B: Backend = CpuBackend> {
     floor: usize,
     /// Dequantisations this tape has issued ([`Tape::dequants`]).
     dequants: u64,
+    /// Set after a successful backward pass until [`Tape::clear_grads`] or
+    /// [`Tape::clear`] is called.
+    backward_ran: bool,
 }
 
 impl<B: Backend> Tape<B> {
     pub fn new(backend: B) -> Self {
         Self {
             backend,
+            tape_id: NEXT_TAPE_ID.fetch_add(1, Ordering::Relaxed),
+            generation: 0,
             values: Vec::new(),
             grads: Vec::new(),
+            taken: Vec::new(),
             ops: Vec::new(),
             segments: Vec::new(),
             in_segment: false,
             consumed: Vec::new(),
             floor: 0,
             dequants: 0,
+            backward_ran: false,
         }
     }
 
@@ -850,20 +904,48 @@ impl<B: Backend> Tape<B> {
         self.dequants
     }
 
+    /// Number of recorded nodes on this tape.
+    pub fn len(&self) -> usize {
+        self.values.len()
+    }
+
+    /// Whether no nodes are currently recorded on this tape.
+    pub fn is_empty(&self) -> bool {
+        self.values.is_empty()
+    }
+
+    /// Recorded forward values on this tape, in recording order.
+    pub fn values(&self) -> &[Tensor] {
+        &self.values
+    }
+
     /// Drop recorded values, gradients, ops and checkpointed segments so the
     /// tape can be reused, and zero [`Tape::dequants`]. The backend stays.
+    /// Any [`Var`] handles recorded before this call are invalidated.
     pub fn clear(&mut self) {
         self.dequants = 0;
         self.values.clear();
         self.grads.clear();
+        self.taken.clear();
         self.ops.clear();
         self.segments.clear();
         self.consumed.clear();
         self.values.shrink_to_fit();
         self.grads.shrink_to_fit();
+        self.taken.shrink_to_fit();
         self.ops.shrink_to_fit();
         self.segments.shrink_to_fit();
         self.consumed.shrink_to_fit();
+        self.backward_ran = false;
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    /// Drop stored gradients and reset the backward state so another backward
+    /// pass can run on the same recorded graph.
+    pub fn clear_grads(&mut self) {
+        self.grads.iter_mut().for_each(|slot| *slot = None);
+        self.taken.iter_mut().for_each(|t| *t = false);
+        self.backward_ran = false;
     }
 
     /// Record a leaf. A host tensor on a device backend is uploaded first.
@@ -930,8 +1012,18 @@ impl<B: Backend> Tape<B> {
         Ok(&self.values[index])
     }
 
-    pub fn grad(&self, var: Var) -> Option<&Tensor> {
-        self.grads.get(var.0).and_then(|slot| slot.as_ref())
+    pub fn grad(&self, var: Var) -> Result<Grad<&Tensor>, OjasError> {
+        let idx = self.index(var, "Tape::grad")?;
+        if self.is_frozen(idx) {
+            return Ok(Grad::Frozen);
+        }
+        if let Some(grad) = self.grads[idx].as_ref() {
+            return Ok(Grad::Present(grad));
+        }
+        if self.taken[idx] {
+            return Ok(Grad::Taken);
+        }
+        Ok(Grad::NotComputed)
     }
 
     /// Move `var`'s gradient out of the tape without copying it.
@@ -942,21 +1034,43 @@ impl<B: Backend> Tape<B> {
     /// backend returned a separate allocation for each gradient output, as
     /// `CpuBackend` does: the one gradient the tape itself shares between
     /// two inputs (an add's) is copied for a leaf that would otherwise
-    /// share it when the walk ends. A second call, a call after a failed
-    /// backward, and a variable that is not on this tape all return `None`.
-    pub fn take_grad(&mut self, var: Var) -> Option<Tensor> {
-        self.grads.get_mut(var.0).and_then(Option::take)
+    /// share it when the walk ends.
+    pub fn take_grad(&mut self, var: Var) -> Result<Grad<Tensor>, OjasError> {
+        let idx = self.index(var, "Tape::take_grad")?;
+        if self.is_frozen(idx) {
+            return Ok(Grad::Frozen);
+        }
+        if let Some(grad) = self.grads[idx].take() {
+            self.taken[idx] = true;
+            return Ok(Grad::Present(grad));
+        }
+        if self.taken[idx] {
+            return Ok(Grad::Taken);
+        }
+        Ok(Grad::NotComputed)
     }
 
     fn index(&self, var: Var, op: &'static str) -> Result<usize, OjasError> {
-        if var.0 < self.values.len() {
-            if self.consumed[var.0] {
+        if var.tape_id != self.tape_id {
+            return Err(OjasError::OutOfRange {
+                op,
+                detail: "variable belongs to a different tape".to_string(),
+            });
+        }
+        if var.generation != self.generation {
+            return Err(OjasError::OutOfRange {
+                op,
+                detail: "variable was invalidated by Tape::clear".to_string(),
+            });
+        }
+        if var.index < self.values.len() {
+            if self.consumed[var.index] {
                 return Err(OjasError::Shape {
                     op,
-                    detail: format!("variable {} was consumed by Tape::linear_acc", var.0),
+                    detail: format!("variable {} was consumed by Tape::linear_acc", var.index),
                 });
             }
-            Ok(var.0)
+            Ok(var.index)
         } else {
             Err(OjasError::OutOfRange {
                 op,
@@ -1515,6 +1629,81 @@ impl<B: Backend> Tape<B> {
         })
     }
 
+    /// Elementwise `a - b` ([`ojas_core::BackendFloat::sub_forward`]).
+    pub fn sub(&mut self, a: Var, b: Var) -> Result<Var, OjasError> {
+        let a = self.index(a, "Tape::sub")?;
+        let b = self.index(b, "Tape::sub")?;
+        self.record(Rec::Sub { a, b })
+    }
+
+    /// Elementwise `a / b` ([`ojas_core::BackendFloat::div_forward`]).
+    pub fn div(&mut self, a: Var, b: Var) -> Result<Var, OjasError> {
+        let a = self.index(a, "Tape::div")?;
+        let b = self.index(b, "Tape::div")?;
+        self.record(Rec::Div { a, b })
+    }
+
+    /// Elementwise `x^exponent` ([`ojas_core::BackendFloat::pow_forward`]).
+    pub fn pow(&mut self, x: Var, exponent: f32) -> Result<Var, OjasError> {
+        let x = self.index(x, "Tape::pow")?;
+        self.record(Rec::Pow { x, exponent })
+    }
+
+    /// Elementwise `sqrt(x)` ([`ojas_core::BackendFloat::sqrt_forward`]).
+    pub fn sqrt(&mut self, x: Var) -> Result<Var, OjasError> {
+        let x = self.index(x, "Tape::sqrt")?;
+        self.record(Rec::Sqrt { x, out: 0 })
+    }
+
+    /// Elementwise `exp(x)` ([`ojas_core::BackendFloat::exp_forward`]).
+    pub fn exp(&mut self, x: Var) -> Result<Var, OjasError> {
+        let x = self.index(x, "Tape::exp")?;
+        self.record(Rec::Exp { x, out: 0 })
+    }
+
+    /// Elementwise `ln(x)` ([`ojas_core::BackendFloat::log_forward`]).
+    pub fn log(&mut self, x: Var) -> Result<Var, OjasError> {
+        let x = self.index(x, "Tape::log")?;
+        self.record(Rec::Log { x })
+    }
+
+    /// Deterministic seeded inverted dropout ([`ojas_core::BackendFloat::dropout_forward`]).
+    pub fn dropout(&mut self, x: Var, p: f32, seed: u64, stream: u64) -> Result<Var, OjasError> {
+        let x = self.index(x, "Tape::dropout")?;
+        self.record(Rec::Dropout {
+            x,
+            p,
+            seed,
+            stream,
+            mask: None,
+        })
+    }
+
+    /// Scalar `[1]` mean squared error ([`ojas_core::BackendModule::mse_loss_forward`]).
+    pub fn mse_loss(&mut self, pred: Var, target: Var) -> Result<Var, OjasError> {
+        let pred = self.index(pred, "Tape::mse_loss")?;
+        let target = self.index(target, "Tape::mse_loss")?;
+        self.record(Rec::MseLoss { pred, target })
+    }
+
+    /// Scalar `[1]` mean absolute error ([`ojas_core::BackendModule::l1_loss_forward`]).
+    pub fn l1_loss(&mut self, pred: Var, target: Var) -> Result<Var, OjasError> {
+        let pred = self.index(pred, "Tape::l1_loss")?;
+        let target = self.index(target, "Tape::l1_loss")?;
+        self.record(Rec::L1Loss { pred, target })
+    }
+
+    /// Scalar `[1]` Huber loss ([`ojas_core::BackendModule::huber_loss_forward`]).
+    pub fn huber_loss(&mut self, pred: Var, target: Var, delta: f32) -> Result<Var, OjasError> {
+        let pred = self.index(pred, "Tape::huber_loss")?;
+        let target = self.index(target, "Tape::huber_loss")?;
+        self.record(Rec::HuberLoss {
+            pred,
+            target,
+            delta,
+        })
+    }
+
     /// The masked mean over time ([`ojas_core::BackendFloat::seq_mean_forward`]): `x`
     /// `[B, T, D]` and `U32` `key_lens` `[B]`, giving `[B, D]`. The lengths
     /// are a constant, placed on the backend like [`Tape::rope`]'s tables,
@@ -1549,75 +1738,6 @@ impl<B: Backend> Tape<B> {
     pub fn tanh(&mut self, x: Var) -> Result<Var, OjasError> {
         let x = self.index(x, "Tape::tanh")?;
         self.record(Rec::Tanh { x, out: 0 })
-    }
-
-    /// Elementwise `a - b` (same shape, no broadcast).
-    pub fn sub(&mut self, a: Var, b: Var) -> Result<Var, OjasError> {
-        let a = self.index(a, "Tape::sub")?;
-        let b = self.index(b, "Tape::sub")?;
-        self.record(Rec::Sub { a, b })
-    }
-
-    /// Elementwise `a / b` (same shape, no broadcast).
-    pub fn div(&mut self, a: Var, b: Var) -> Result<Var, OjasError> {
-        let a = self.index(a, "Tape::div")?;
-        let b = self.index(b, "Tape::div")?;
-        self.record(Rec::Div { a, b })
-    }
-
-    /// Elementwise `x^exponent`.
-    pub fn pow(&mut self, x: Var, exponent: f32) -> Result<Var, OjasError> {
-        let x = self.index(x, "Tape::pow")?;
-        self.record(Rec::Pow { x, exponent })
-    }
-
-    /// Elementwise `sqrt(x)`.
-    pub fn sqrt(&mut self, x: Var) -> Result<Var, OjasError> {
-        let x = self.index(x, "Tape::sqrt")?;
-        self.record(Rec::Sqrt { x, out: 0 })
-    }
-
-    /// Elementwise `exp(x)`.
-    pub fn exp(&mut self, x: Var) -> Result<Var, OjasError> {
-        let x = self.index(x, "Tape::exp")?;
-        self.record(Rec::Exp { x, out: 0 })
-    }
-
-    /// Elementwise natural logarithm `ln(x)`.
-    pub fn log(&mut self, x: Var) -> Result<Var, OjasError> {
-        let x = self.index(x, "Tape::log")?;
-        self.record(Rec::Log { x })
-    }
-
-    /// Deterministic seeded inverted dropout with drop probability `p` in `[0, 1)`.
-    pub fn dropout(&mut self, x: Var, p: f32, seed: u64) -> Result<Var, OjasError> {
-        let x = self.index(x, "Tape::dropout")?;
-        self.record(Rec::Dropout { x, p, seed })
-    }
-
-    /// Scalar mean squared error `(1/N) * sum((pred - target)^2)`.
-    pub fn mse_loss(&mut self, pred: Var, target: Var) -> Result<Var, OjasError> {
-        let pred = self.index(pred, "Tape::mse_loss")?;
-        let target = self.index(target, "Tape::mse_loss")?;
-        self.record(Rec::MseLoss { pred, target })
-    }
-
-    /// Scalar mean absolute error `(1/N) * sum(|pred - target|)`.
-    pub fn l1_loss(&mut self, pred: Var, target: Var) -> Result<Var, OjasError> {
-        let pred = self.index(pred, "Tape::l1_loss")?;
-        let target = self.index(target, "Tape::l1_loss")?;
-        self.record(Rec::L1Loss { pred, target })
-    }
-
-    /// Scalar mean Huber loss with threshold `delta > 0`.
-    pub fn huber_loss(&mut self, pred: Var, target: Var, delta: f32) -> Result<Var, OjasError> {
-        let pred = self.index(pred, "Tape::huber_loss")?;
-        let target = self.index(target, "Tape::huber_loss")?;
-        self.record(Rec::HuberLoss {
-            pred,
-            target,
-            delta,
-        })
     }
 
     /// The sum of `x` over `axis`, removing it
@@ -2243,7 +2363,21 @@ impl<B: Backend> Tape<B> {
                 (y, Rec::Exp { x, out: v.len() })
             }
             Rec::Log { x } => (be.log_forward(&v[x])?, rec),
-            Rec::Dropout { x, p, seed } => (be.dropout_forward(&v[x], p, seed)?, rec),
+            Rec::Dropout {
+                x, p, seed, stream, ..
+            } => {
+                let (y, mask) = be.dropout_forward(&v[x], p, seed, stream)?;
+                (
+                    y,
+                    Rec::Dropout {
+                        x,
+                        p,
+                        seed,
+                        stream,
+                        mask: Some(mask),
+                    },
+                )
+            }
             Rec::MseLoss { pred, target } => (be.mse_loss_forward(&v[pred], &v[target])?, rec),
             Rec::L1Loss { pred, target } => (be.l1_loss_forward(&v[pred], &v[target])?, rec),
             Rec::HuberLoss {
@@ -2393,20 +2527,21 @@ impl<B: Backend> Tape<B> {
         Ok((out.loss, (out.grad_input, out.grad_weight)))
     }
 
-    /// [`Tape::backward_seeded`] with seed 1: the gradient of the sum of
-    /// `var`'s elements.
+    /// [`Tape::backward_seeded`] with seed 1 on a scalar `var`.
     pub fn backward(&mut self, var: Var) -> Result<(), OjasError> {
         self.backward_seeded(var, 1.0)
     }
 
     /// Run [`Tape::backward`], move the requested leaf gradients out of the
-    /// tape, and call [`Tape::clear`] atomically.
+    /// tape, and call [`Tape::clear`] atomically. Each entry is the
+    /// [`Grad::present`] gradient of the matching `vars` entry: `None` for a
+    /// frozen leaf or a variable the walk did not reach.
     ///
     /// Clearing the tape drops its `Arc` handles to every recorded leaf
     /// parameter so the caller's parameter tensors regain unique ownership
     /// before an in-place optimizer step (e.g. [`crate::AdamW::step`]).
-    /// On an error from `backward`, the tape is cleared as well so no stale
-    /// handles remain.
+    /// On an error from `backward` or from a `vars` handle, the tape is
+    /// cleared as well so no stale handles remain.
     pub fn backward_and_take_grads(
         &mut self,
         loss: Var,
@@ -2422,20 +2557,21 @@ impl<B: Backend> Tape<B> {
         seed: f32,
         vars: &[Var],
     ) -> Result<Vec<Option<Tensor>>, OjasError> {
-        let res = self.backward_seeded(loss, seed);
-        if let Err(err) = res {
-            self.clear();
-            return Err(err);
-        }
-        let grads = vars.iter().map(|&v| self.take_grad(v)).collect();
+        let res = self.backward_seeded(loss, seed).and_then(|()| {
+            vars.iter()
+                .map(|&v| self.take_grad(v).map(Grad::present))
+                .collect::<Result<Vec<_>, _>>()
+        });
         self.clear();
-        Ok(grads)
+        res
     }
 
-    /// Seed `var` with `seed` in every element and walk backward, so each
-    /// leaf gradient is `seed` times the gradient of the sum of `var`'s
-    /// elements. A training loop that averages K micro-batches passes
-    /// `1 / K` (§3 of `docs/framework-design.md`).
+    /// Seed scalar `var` with `seed` and walk backward, so each leaf gradient
+    /// is `seed` times the gradient of `var`. A training loop that averages K
+    /// micro-batches passes `1 / K` (§3 of `docs/framework-design.md`).
+    ///
+    /// `var` must be a scalar (`num_elements() == 1`); for non-scalar roots,
+    /// use [`Tape::backward_with_grad`].
     ///
     /// `seed` must be a positive normal `f32`. A NaN or infinite seed is
     /// [`OjasError::NonFinite`]. Zero, a negative value and a subnormal are
@@ -2443,39 +2579,98 @@ impl<B: Backend> Tape<B> {
     /// is the usual sign of an integer `1 / K`, and a subnormal seed would
     /// flush gradients toward zero rather than scale them.
     ///
-    /// Every call starts from empty gradients, so a repeated call or a call
-    /// on an earlier node does not reuse gradients left by a previous walk.
-    /// Any error, including a refused seed or a variable that is not on
-    /// this tape, leaves no gradients rather than a partial or stale set.
-    /// A checkpointed segment ([`Tape::checkpoint`]) is recomputed when the
-    /// walk reaches it and dropped once its inputs have their gradients,
-    /// also on an error.
+    /// Calling backward a second time on the same tape without first calling
+    /// [`Tape::clear_grads`] or [`Tape::clear`] is refused with
+    /// [`OjasError::Unsupported`]. If a backward walk fails mid-pass, partial
+    /// gradients are cleared and `backward_ran` is reset to `false`.
     pub fn backward_seeded(&mut self, var: Var, seed: f32) -> Result<(), OjasError> {
-        self.grads.iter_mut().for_each(|slot| *slot = None);
-        check_seed(seed)?;
-        if var.0 >= self.ops.len() {
-            return Err(OjasError::OutOfRange {
-                op: "Tape::backward",
-                detail: "variable is not on this tape".to_string(),
+        if self.backward_ran {
+            return Err(OjasError::Unsupported {
+                op: "Tape::backward_seeded",
+                detail: "backward already ran; call Tape::clear_grads or Tape::clear first"
+                    .to_string(),
             });
         }
+        check_seed(seed)?;
+        let root = self.index(var, "Tape::backward")?;
+        if self.values[root].num_elements()? != 1 {
+            return Err(OjasError::Shape {
+                op: "Tape::backward",
+                detail: format!(
+                    "backward root shape {:?} is not a scalar; use Tape::backward_with_grad",
+                    self.values[root].shape()
+                ),
+            });
+        }
+        self.grads.iter_mut().for_each(|slot| *slot = None);
+        self.taken.iter_mut().for_each(|t| *t = false);
         // No trainable leaf and no checkpointed segment (whose inputs are
         // opaque here): no gradient would be kept, so none is computed.
-        if !self.ops[..=var.0]
+        if !self.ops[..=root]
             .iter()
             .any(|r| matches!(r, Rec::Leaf | Rec::Checkpoint { .. }))
         {
+            self.backward_ran = true;
             return Ok(());
         }
-        let shape = self.values[var.0].shape().to_vec();
-        self.grads[var.0] = Some(self.fill(&shape, seed)?);
+        let shape = self.values[root].shape().to_vec();
+        let grad = self.fill(&shape, seed)?;
+        self.run_backward(root, grad, Some(seed))
+    }
+
+    /// Walk backward from `var` seeded with an explicit upstream gradient
+    /// `grad` whose shape matches `var`'s value (vector-Jacobian product).
+    ///
+    /// Calling backward a second time on the same tape without first calling
+    /// [`Tape::clear_grads`] or [`Tape::clear`] is refused with
+    /// [`OjasError::Unsupported`].
+    pub fn backward_with_grad(&mut self, var: Var, grad: Tensor) -> Result<(), OjasError> {
+        const OP: &str = "Tape::backward_with_grad";
+        if self.backward_ran {
+            return Err(OjasError::Unsupported {
+                op: OP,
+                detail: "backward already ran; call Tape::clear_grads or Tape::clear first"
+                    .to_string(),
+            });
+        }
+        let root = self.index(var, OP)?;
+        if grad.shape() != self.values[root].shape() {
+            return Err(OjasError::Shape {
+                op: OP,
+                detail: format!(
+                    "seed gradient shape {:?} does not match root shape {:?}",
+                    grad.shape(),
+                    self.values[root].shape()
+                ),
+            });
+        }
+        self.grads.iter_mut().for_each(|slot| *slot = None);
+        self.taken.iter_mut().for_each(|t| *t = false);
+        if !self.ops[..=root]
+            .iter()
+            .any(|r| matches!(r, Rec::Leaf | Rec::Checkpoint { .. }))
+        {
+            self.backward_ran = true;
+            return Ok(());
+        }
+        let grad = self.place(grad)?;
+        self.run_backward(root, grad, None)
+    }
+
+    fn run_backward(
+        &mut self,
+        root: usize,
+        grad: Tensor,
+        seed: Option<f32>,
+    ) -> Result<(), OjasError> {
+        self.grads[root] = Some(grad);
         let len = self.values.len();
         // Nothing recorded after the root feeds it, so its gradient is
         // still the seed, known here on the host: a loss at the root scales
         // by it without reading its gradient back, and a seed of exactly 1
         // hands the loss's unscaled gradient straight through.
         let walked = self
-            .walk(0, var.0, Some((var.0, seed)))
+            .walk(0, root, seed.map(|s| (root, s)))
             .and_then(|()| self.unshare_leaf_grads());
         // A replay that failed part way leaves its nodes past `len`, and
         // gradients pending in segments the walk did not reach.
@@ -2484,7 +2679,9 @@ impl<B: Backend> Tape<B> {
             s.pending.iter_mut().for_each(|g| *g = None);
         }
         if walked.is_err() {
-            self.grads.iter_mut().for_each(|slot| *slot = None);
+            self.clear_grads();
+        } else {
+            self.backward_ran = true;
         }
         walked
     }
@@ -2587,6 +2784,7 @@ impl<B: Backend> Tape<B> {
     fn truncate(&mut self, len: usize) {
         self.values.truncate(len);
         self.grads.truncate(len);
+        self.taken.truncate(len);
         self.ops.truncate(len);
         self.consumed.truncate(len);
     }
@@ -2958,15 +3156,13 @@ impl<B: Backend> Tape<B> {
                 self.acc(x, gx)
             }
             Rec::Sub { a, b } => {
-                let av = self.values[a].clone();
-                let bv = self.values[b].clone();
+                let (av, bv) = (self.values[a].clone(), self.values[b].clone());
                 let (ga, gb) = self.backend.sub_backward(&av, &bv, grad)?;
                 self.acc(a, ga)?;
                 self.acc(b, gb)
             }
             Rec::Div { a, b } => {
-                let av = self.values[a].clone();
-                let bv = self.values[b].clone();
+                let (av, bv) = (self.values[a].clone(), self.values[b].clone());
                 let (ga, gb) = self.backend.div_backward(&av, &bv, grad)?;
                 self.acc(a, ga)?;
                 self.acc(b, gb)
@@ -2991,49 +3187,47 @@ impl<B: Backend> Tape<B> {
                 let gx = self.backend.log_backward(&xv, grad)?;
                 self.acc(x, gx)
             }
-            Rec::Dropout { x, p, seed } => {
-                let gx = self.backend.dropout_backward(grad, p, seed)?;
+            Rec::Dropout {
+                x,
+                p,
+                seed,
+                stream,
+                mask,
+            } => {
+                let mask = match mask {
+                    Some(m) => m,
+                    None => {
+                        self.backend
+                            .dropout_forward(&self.values[x], p, seed, stream)?
+                            .1
+                    }
+                };
+                let gx = self.backend.dropout_backward(&mask, grad)?;
                 self.acc(x, gx)
             }
             Rec::MseLoss { pred, target } => {
                 require_scalar(grad)?;
-                let need_pred = !self.is_frozen(pred);
-                let need_target = !self.is_frozen(target);
-                if !need_pred && !need_target {
-                    return Ok(());
-                }
                 let raw = self
                     .backend
                     .mse_loss_backward(&self.values[pred], &self.values[target])?;
                 let scaled = self.scale_loss_grad(raw, grad, seed)?;
-                if need_target {
-                    let gtarget = self.backend.scale_forward(&scaled, -1.0)?;
-                    self.acc(target, gtarget)?;
+                if !self.is_frozen(target) {
+                    let g_target = self.backend.scale_forward(&scaled, -1.0)?;
+                    self.acc(target, g_target)?;
                 }
-                if need_pred {
-                    self.acc(pred, scaled)?;
-                }
-                Ok(())
+                self.acc(pred, scaled)
             }
             Rec::L1Loss { pred, target } => {
                 require_scalar(grad)?;
-                let need_pred = !self.is_frozen(pred);
-                let need_target = !self.is_frozen(target);
-                if !need_pred && !need_target {
-                    return Ok(());
-                }
                 let raw = self
                     .backend
                     .l1_loss_backward(&self.values[pred], &self.values[target])?;
                 let scaled = self.scale_loss_grad(raw, grad, seed)?;
-                if need_target {
-                    let gtarget = self.backend.scale_forward(&scaled, -1.0)?;
-                    self.acc(target, gtarget)?;
+                if !self.is_frozen(target) {
+                    let g_target = self.backend.scale_forward(&scaled, -1.0)?;
+                    self.acc(target, g_target)?;
                 }
-                if need_pred {
-                    self.acc(pred, scaled)?;
-                }
-                Ok(())
+                self.acc(pred, scaled)
             }
             Rec::HuberLoss {
                 pred,
@@ -3041,25 +3235,17 @@ impl<B: Backend> Tape<B> {
                 delta,
             } => {
                 require_scalar(grad)?;
-                let need_pred = !self.is_frozen(pred);
-                let need_target = !self.is_frozen(target);
-                if !need_pred && !need_target {
-                    return Ok(());
-                }
                 let raw = self.backend.huber_loss_backward(
                     &self.values[pred],
                     &self.values[target],
                     delta,
                 )?;
                 let scaled = self.scale_loss_grad(raw, grad, seed)?;
-                if need_target {
-                    let gtarget = self.backend.scale_forward(&scaled, -1.0)?;
-                    self.acc(target, gtarget)?;
+                if !self.is_frozen(target) {
+                    let g_target = self.backend.scale_forward(&scaled, -1.0)?;
+                    self.acc(target, g_target)?;
                 }
-                if need_pred {
-                    self.acc(pred, scaled)?;
-                }
-                Ok(())
+                self.acc(pred, scaled)
             }
             Rec::ReduceSum {
                 x,
@@ -3297,9 +3483,14 @@ impl<B: Backend> Tape<B> {
         let id = self.values.len();
         self.values.push(value);
         self.grads.push(None);
+        self.taken.push(false);
         self.ops.push(op);
         self.consumed.push(false);
-        Var(id)
+        Var {
+            index: id,
+            tape_id: self.tape_id,
+            generation: self.generation,
+        }
     }
 
     /// The backward of `x @ w^T` into `x` and `w`, for [`Rec::Linear`] and

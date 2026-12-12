@@ -349,9 +349,7 @@ fn open_on(
             check()?;
             let provider = crate::external::external_provider(code)
                 .ok_or_else(|| crate::load::CUDA_REFUSED.to_string())?;
-            let backend = provider
-                .open(budget)
-                .map_err(|e| crate::device_error("load", &e))?;
+            let backend = crate::owner::open_external(Arc::clone(&provider), budget, check)?;
             Ok(Opened::External { backend, provider })
         }
     }

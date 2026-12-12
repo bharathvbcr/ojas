@@ -12,7 +12,7 @@ mod common;
 mod qwen35_common;
 mod qwen35_q8_common;
 
-use ojas_autograd::{Tape, Var};
+use ojas_autograd::Tape;
 use ojas_core::{Autocast, DType, Tensor};
 use ojas_data::CounterRng;
 use ojas_model::qwen35::{
@@ -320,15 +320,12 @@ fn the_o1_control_dequantises_at_bind_and_never_again() {
 /// tiny fixture's wrapped shapes collide with no other value (checked by the control below), a
 /// fixture where they did would turn the control red.
 fn dense_weight_values(tape: &Tape, shapes: &[[usize; 2]]) -> usize {
-    let mut found = 0;
-    let mut i = 0;
-    while let Ok(v) = tape.value(Var(i)) {
-        if matches!(v.dtype(), DType::Bf16 | DType::F32) && shapes.iter().any(|s| v.shape() == s) {
-            found += 1;
-        }
-        i += 1;
-    }
-    found
+    tape.values()
+        .iter()
+        .filter(|v| {
+            matches!(v.dtype(), DType::Bf16 | DType::F32) && shapes.iter().any(|s| v.shape() == s)
+        })
+        .count()
 }
 
 fn part_shapes(base: &Qwen35Params<Tensor, FrozenWeight<Tensor>>) -> Vec<[usize; 2]> {

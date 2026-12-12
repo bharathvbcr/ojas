@@ -98,8 +98,9 @@ fn the_call_table_covers_every_op() {
     // any entry moves, so a cancel refuses the whole batch) and the 20 core
     // elementwise math and regression loss ops (`sub`, `div`, `pow`,
     // `sqrt`, `exp`, `log`, `dropout`, `mse_loss`, `l1_loss`,
-    // `huber_loss`, forward and backward): compute ops named nowhere in
-    // this file, so they are polled and `refused` rises by 25 in all.
+    // `huber_loss`, forward and backward; #55 and #67 both add these twenty,
+    // one set of trait methods): compute ops named nowhere in this file, so
+    // they are polled and `refused` rises by 25 in all.
     assert_eq!(
         ops.len(),
         141,

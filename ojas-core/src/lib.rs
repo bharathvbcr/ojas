@@ -5,6 +5,19 @@
 //! depends only on the standard library.
 //!
 //! [`Backend`]: backend::Backend
+//!
+//! # Example
+//!
+//! ```
+//! use ojas_core::{Budget, Tensor};
+//!
+//! let budget = Budget::new(1 << 20);
+//! let t = Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0], &[2, 2], &budget)?;
+//! assert_eq!(t.shape(), &[2, 2]);
+//! assert_eq!(t.to_f32_vec()?, vec![1.0, 2.0, 3.0, 4.0]);
+//! assert!(budget.live_bytes()? >= 16);
+//! # Ok::<(), ojas_core::OjasError>(())
+//! ```
 
 #![forbid(unsafe_code)]
 
@@ -65,9 +78,7 @@ pub use checkpoint::{
 pub use dtype::DType;
 pub use erf_exact::{erf_exact, erf_f64, gelu_erf_backward_exact, gelu_erf_exact};
 pub use error::OjasError;
-pub use exp_exact::{
-    exp_exact, ln_exact, log1p_exact, log_sum_exp_exact, pow_backward_exact, pow_exact,
-};
+pub use exp_exact::{exp_exact, ln_exact, log1p_exact, log_sum_exp_exact, pow_exact};
 pub use gelu_tanh::{gelu_tanh_backward_exact, gelu_tanh_exact};
 pub use hal::{
     AllocError, FenceError, HostLease, HostLeaseMut, MappedBuffer, Provenance, Timeline,
@@ -143,7 +154,8 @@ pub use spatial::{
     ConvTranspose2dParams, InterleavedRopeDims, MaxPool2dDims,
 };
 pub use tensor::{
-    f32_all_finite, DeviceBuffer, HostElement, Tensor, LE_READ_CHUNK_BYTES, READBACK_CHUNK_BYTES,
+    f32_all_finite, mix_seed_stream, splitmix64_counter, stream_key, DeviceBuffer, HostElement,
+    Tensor, LE_READ_CHUNK_BYTES, READBACK_CHUNK_BYTES,
 };
 
 /// Curated user-facing traits and types for `ojas-core`.

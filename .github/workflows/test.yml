@@ -103,6 +103,14 @@ jobs:
       - name: clippy
         working-directory: ${{ env.OJAS }}
         run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: doctests
+        working-directory: ${{ env.OJAS }}
+        run: cargo test --workspace --doc --no-fail-fast
+      - name: starter examples (CPU)
+        working-directory: ${{ env.OJAS }}
+        run: |
+          cargo run --release -p ojas-cpu --example hello_tensor
+          cargo run --release -p ojas-model --example first_training_step
       - name: test (release, serialized)
         working-directory: ${{ env.OJAS }}
         # ojas-metal builds as a stub off macOS (tessl is a macOS-only

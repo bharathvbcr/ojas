@@ -561,8 +561,11 @@ fn every_sam_op_matches_cpu_on_wgpu() {
         unit("exp_backward", g.exp_backward(&x, &p).map(drop));
         unit("log_forward", g.log_forward(&x).map(drop));
         unit("log_backward", g.log_backward(&x, &p).map(drop));
-        unit("dropout_forward", g.dropout_forward(&x, 0.5, 7).map(drop));
-        unit("dropout_backward", g.dropout_backward(&x, 0.5, 7).map(drop));
+        unit(
+            "dropout_forward",
+            g.dropout_forward(&x, 0.5, 7, 11).map(drop),
+        );
+        unit("dropout_backward", g.dropout_backward(&x, &p).map(drop));
         unit("mse_loss_forward", g.mse_loss_forward(&x, &p).map(drop));
         unit("mse_loss_backward", g.mse_loss_backward(&x, &p).map(drop));
         unit("l1_loss_forward", g.l1_loss_forward(&x, &p).map(drop));

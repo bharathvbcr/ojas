@@ -385,7 +385,7 @@ pub const SAM_AUTOCAST_POLICY: &[(&str, AutocastClass)] = &[
     ),
     (
         "dropout_backward",
-        AutocastClass::Pointwise { tag_from: &[0] },
+        AutocastClass::Pointwise { tag_from: &[0, 1] },
     ),
     ("mse_loss_forward", AutocastClass::Reduction),
     ("mse_loss_backward", AutocastClass::Reduction),
@@ -1051,132 +1051,6 @@ impl<B: Backend> BackendFloat for Autocast<B> {
         self.promote(on, tagged, out)
     }
 
-    fn sub_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
-        let on = self.region()?;
-        let tagged = a.compute_tag() == COMPUTE_BF16 && b.compute_tag() == COMPUTE_BF16;
-        let out = self.inner.sub_forward(a, b)?;
-        self.promote(on, tagged, out)
-    }
-
-    fn sub_backward(
-        &self,
-        a: &Tensor,
-        b: &Tensor,
-        grad_output: &Tensor,
-    ) -> Result<(Tensor, Tensor), OjasError> {
-        let on = self.region()?;
-        let tagged = a.compute_tag() == COMPUTE_BF16
-            && b.compute_tag() == COMPUTE_BF16
-            && grad_output.compute_tag() == COMPUTE_BF16;
-        let (ga, gb) = self.inner.sub_backward(a, b, grad_output)?;
-        Ok((self.promote(on, tagged, ga)?, self.promote(on, tagged, gb)?))
-    }
-
-    fn div_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
-        let on = self.region()?;
-        let tagged = a.compute_tag() == COMPUTE_BF16 && b.compute_tag() == COMPUTE_BF16;
-        let out = self.inner.div_forward(a, b)?;
-        self.promote(on, tagged, out)
-    }
-
-    fn div_backward(
-        &self,
-        a: &Tensor,
-        b: &Tensor,
-        grad_output: &Tensor,
-    ) -> Result<(Tensor, Tensor), OjasError> {
-        let on = self.region()?;
-        let tagged = a.compute_tag() == COMPUTE_BF16
-            && b.compute_tag() == COMPUTE_BF16
-            && grad_output.compute_tag() == COMPUTE_BF16;
-        let (ga, gb) = self.inner.div_backward(a, b, grad_output)?;
-        Ok((self.promote(on, tagged, ga)?, self.promote(on, tagged, gb)?))
-    }
-
-    fn pow_forward(&self, input: &Tensor, exponent: f32) -> Result<Tensor, OjasError> {
-        let on = self.region()?;
-        let tagged = input.compute_tag() == COMPUTE_BF16;
-        let out = self.inner.pow_forward(input, exponent)?;
-        self.promote(on, tagged, out)
-    }
-
-    fn pow_backward(
-        &self,
-        input: &Tensor,
-        grad_output: &Tensor,
-        exponent: f32,
-    ) -> Result<Tensor, OjasError> {
-        let on = self.region()?;
-        let tagged =
-            input.compute_tag() == COMPUTE_BF16 && grad_output.compute_tag() == COMPUTE_BF16;
-        let out = self.inner.pow_backward(input, grad_output, exponent)?;
-        self.promote(on, tagged, out)
-    }
-
-    fn sqrt_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
-        let on = self.region()?;
-        let tagged = input.compute_tag() == COMPUTE_BF16;
-        let out = self.inner.sqrt_forward(input)?;
-        self.promote(on, tagged, out)
-    }
-
-    fn sqrt_backward(&self, output: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
-        let on = self.region()?;
-        let tagged =
-            output.compute_tag() == COMPUTE_BF16 && grad_output.compute_tag() == COMPUTE_BF16;
-        let out = self.inner.sqrt_backward(output, grad_output)?;
-        self.promote(on, tagged, out)
-    }
-
-    fn exp_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
-        let on = self.region()?;
-        let tagged = input.compute_tag() == COMPUTE_BF16;
-        let out = self.inner.exp_forward(input)?;
-        self.promote(on, tagged, out)
-    }
-
-    fn exp_backward(&self, output: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
-        let on = self.region()?;
-        let tagged =
-            output.compute_tag() == COMPUTE_BF16 && grad_output.compute_tag() == COMPUTE_BF16;
-        let out = self.inner.exp_backward(output, grad_output)?;
-        self.promote(on, tagged, out)
-    }
-
-    fn log_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
-        let on = self.region()?;
-        let tagged = input.compute_tag() == COMPUTE_BF16;
-        let out = self.inner.log_forward(input)?;
-        self.promote(on, tagged, out)
-    }
-
-    fn log_backward(&self, input: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
-        let on = self.region()?;
-        let tagged =
-            input.compute_tag() == COMPUTE_BF16 && grad_output.compute_tag() == COMPUTE_BF16;
-        let out = self.inner.log_backward(input, grad_output)?;
-        self.promote(on, tagged, out)
-    }
-
-    fn dropout_forward(&self, input: &Tensor, p: f32, seed: u64) -> Result<Tensor, OjasError> {
-        let on = self.region()?;
-        let tagged = input.compute_tag() == COMPUTE_BF16;
-        let out = self.inner.dropout_forward(input, p, seed)?;
-        self.promote(on, tagged, out)
-    }
-
-    fn dropout_backward(
-        &self,
-        grad_output: &Tensor,
-        p: f32,
-        seed: u64,
-    ) -> Result<Tensor, OjasError> {
-        let on = self.region()?;
-        let tagged = grad_output.compute_tag() == COMPUTE_BF16;
-        let out = self.inner.dropout_backward(grad_output, p, seed)?;
-        self.promote(on, tagged, out)
-    }
-
     /// A reduction: the `f64` sum stays `f32` whatever the tags of the
     /// operand, like [`crate::BackendFloat::softmax_forward`].
     fn reduce_sum(&self, input: &Tensor, axis: usize) -> Result<Tensor, OjasError> {
@@ -1447,6 +1321,137 @@ impl<B: Backend> BackendFloat for Autocast<B> {
         self.wrote(moment1);
         self.wrote(moment2);
         Ok(())
+    }
+
+    fn sub_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
+        let on = self.region()?;
+        let tagged = a.compute_tag() == COMPUTE_BF16 && b.compute_tag() == COMPUTE_BF16;
+        let out = self.inner.sub_forward(a, b)?;
+        self.promote(on, tagged, out)
+    }
+
+    fn sub_backward(
+        &self,
+        a: &Tensor,
+        b: &Tensor,
+        grad_output: &Tensor,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        let on = self.region()?;
+        let tagged = a.compute_tag() == COMPUTE_BF16
+            && b.compute_tag() == COMPUTE_BF16
+            && grad_output.compute_tag() == COMPUTE_BF16;
+        let (ga, gb) = self.inner.sub_backward(a, b, grad_output)?;
+        Ok((self.promote(on, tagged, ga)?, self.promote(on, tagged, gb)?))
+    }
+
+    fn div_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
+        let on = self.region()?;
+        let tagged = a.compute_tag() == COMPUTE_BF16 && b.compute_tag() == COMPUTE_BF16;
+        let out = self.inner.div_forward(a, b)?;
+        self.promote(on, tagged, out)
+    }
+
+    fn div_backward(
+        &self,
+        a: &Tensor,
+        b: &Tensor,
+        grad_output: &Tensor,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        let on = self.region()?;
+        let tagged = a.compute_tag() == COMPUTE_BF16
+            && b.compute_tag() == COMPUTE_BF16
+            && grad_output.compute_tag() == COMPUTE_BF16;
+        let (ga, gb) = self.inner.div_backward(a, b, grad_output)?;
+        Ok((self.promote(on, tagged, ga)?, self.promote(on, tagged, gb)?))
+    }
+
+    fn pow_forward(&self, input: &Tensor, exponent: f32) -> Result<Tensor, OjasError> {
+        let on = self.region()?;
+        let tagged = input.compute_tag() == COMPUTE_BF16;
+        let out = self.inner.pow_forward(input, exponent)?;
+        self.promote(on, tagged, out)
+    }
+
+    fn pow_backward(
+        &self,
+        input: &Tensor,
+        grad_output: &Tensor,
+        exponent: f32,
+    ) -> Result<Tensor, OjasError> {
+        let on = self.region()?;
+        let tagged =
+            input.compute_tag() == COMPUTE_BF16 && grad_output.compute_tag() == COMPUTE_BF16;
+        let out = self.inner.pow_backward(input, grad_output, exponent)?;
+        self.promote(on, tagged, out)
+    }
+
+    fn sqrt_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        let on = self.region()?;
+        let tagged = input.compute_tag() == COMPUTE_BF16;
+        let out = self.inner.sqrt_forward(input)?;
+        self.promote(on, tagged, out)
+    }
+
+    fn sqrt_backward(&self, output: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
+        let on = self.region()?;
+        let tagged =
+            output.compute_tag() == COMPUTE_BF16 && grad_output.compute_tag() == COMPUTE_BF16;
+        let out = self.inner.sqrt_backward(output, grad_output)?;
+        self.promote(on, tagged, out)
+    }
+
+    fn exp_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        let on = self.region()?;
+        let tagged = input.compute_tag() == COMPUTE_BF16;
+        let out = self.inner.exp_forward(input)?;
+        self.promote(on, tagged, out)
+    }
+
+    fn exp_backward(&self, output: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
+        let on = self.region()?;
+        let tagged =
+            output.compute_tag() == COMPUTE_BF16 && grad_output.compute_tag() == COMPUTE_BF16;
+        let out = self.inner.exp_backward(output, grad_output)?;
+        self.promote(on, tagged, out)
+    }
+
+    fn log_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        let on = self.region()?;
+        let tagged = input.compute_tag() == COMPUTE_BF16;
+        let out = self.inner.log_forward(input)?;
+        self.promote(on, tagged, out)
+    }
+
+    fn log_backward(&self, input: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
+        let on = self.region()?;
+        let tagged =
+            input.compute_tag() == COMPUTE_BF16 && grad_output.compute_tag() == COMPUTE_BF16;
+        let out = self.inner.log_backward(input, grad_output)?;
+        self.promote(on, tagged, out)
+    }
+
+    fn dropout_forward(
+        &self,
+        input: &Tensor,
+        p: f32,
+        seed: u64,
+        stream: u64,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        let on = self.region()?;
+        let tagged = input.compute_tag() == COMPUTE_BF16;
+        let (out, mask) = self.inner.dropout_forward(input, p, seed, stream)?;
+        Ok((
+            self.promote(on, tagged, out)?,
+            self.promote(on, tagged, mask)?,
+        ))
+    }
+
+    fn dropout_backward(&self, mask: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
+        let on = self.region()?;
+        let tagged =
+            mask.compute_tag() == COMPUTE_BF16 && grad_output.compute_tag() == COMPUTE_BF16;
+        let out = self.inner.dropout_backward(mask, grad_output)?;
+        self.promote(on, tagged, out)
     }
 }
 
@@ -2497,52 +2502,6 @@ impl<B: Backend> BackendModule for Autocast<B> {
             .cross_entropy_mean_backward(logits, targets, ignore_index)
     }
 
-    fn mse_loss_forward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
-        self.pass()?;
-        let out = self.inner.mse_loss_forward(pred, target)?;
-        Ok(self.keep_f32(out))
-    }
-
-    fn mse_loss_backward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
-        self.pass()?;
-        let out = self.inner.mse_loss_backward(pred, target)?;
-        Ok(self.keep_f32(out))
-    }
-
-    fn l1_loss_forward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
-        self.pass()?;
-        let out = self.inner.l1_loss_forward(pred, target)?;
-        Ok(self.keep_f32(out))
-    }
-
-    fn l1_loss_backward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
-        self.pass()?;
-        let out = self.inner.l1_loss_backward(pred, target)?;
-        Ok(self.keep_f32(out))
-    }
-
-    fn huber_loss_forward(
-        &self,
-        pred: &Tensor,
-        target: &Tensor,
-        delta: f32,
-    ) -> Result<Tensor, OjasError> {
-        self.pass()?;
-        let out = self.inner.huber_loss_forward(pred, target, delta)?;
-        Ok(self.keep_f32(out))
-    }
-
-    fn huber_loss_backward(
-        &self,
-        pred: &Tensor,
-        target: &Tensor,
-        delta: f32,
-    ) -> Result<Tensor, OjasError> {
-        self.pass()?;
-        let out = self.inner.huber_loss_backward(pred, target, delta)?;
-        Ok(self.keep_f32(out))
-    }
-
     fn adamw_step(
         &self,
         param: &mut Tensor,
@@ -2698,6 +2657,52 @@ impl<B: Backend> BackendModule for Autocast<B> {
             &grad_output,
         )?;
         self.emit(grad_input)
+    }
+
+    fn mse_loss_forward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
+        self.pass()?;
+        let out = self.inner.mse_loss_forward(pred, target)?;
+        Ok(self.keep_f32(out))
+    }
+
+    fn mse_loss_backward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
+        self.pass()?;
+        let out = self.inner.mse_loss_backward(pred, target)?;
+        Ok(self.keep_f32(out))
+    }
+
+    fn l1_loss_forward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
+        self.pass()?;
+        let out = self.inner.l1_loss_forward(pred, target)?;
+        Ok(self.keep_f32(out))
+    }
+
+    fn l1_loss_backward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
+        self.pass()?;
+        let out = self.inner.l1_loss_backward(pred, target)?;
+        Ok(self.keep_f32(out))
+    }
+
+    fn huber_loss_forward(
+        &self,
+        pred: &Tensor,
+        target: &Tensor,
+        delta: f32,
+    ) -> Result<Tensor, OjasError> {
+        self.pass()?;
+        let out = self.inner.huber_loss_forward(pred, target, delta)?;
+        Ok(self.keep_f32(out))
+    }
+
+    fn huber_loss_backward(
+        &self,
+        pred: &Tensor,
+        target: &Tensor,
+        delta: f32,
+    ) -> Result<Tensor, OjasError> {
+        self.pass()?;
+        let out = self.inner.huber_loss_backward(pred, target, delta)?;
+        Ok(self.keep_f32(out))
     }
 }
 

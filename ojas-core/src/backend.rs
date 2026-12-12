@@ -1490,139 +1490,6 @@ pub trait BackendFloat: BackendModule {
         Err(unsupported_op(self.id(), "tanh_backward"))
     }
 
-    /// Elementwise `a - b` of same-shaped `F32` tensors, no broadcast.
-    /// [`crate::sub_forward_dims`] validates. The default refuses with
-    /// [`OjasError::Unsupported`].
-    fn sub_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
-        let _ = (a, b);
-        Err(unsupported_op(self.id(), "sub_forward"))
-    }
-
-    /// Gradients of [`Self::sub_forward`]: `(grad_output, -grad_output)`.
-    /// [`crate::sub_backward_dims`] validates. The default refuses with
-    /// [`OjasError::Unsupported`].
-    fn sub_backward(
-        &self,
-        a: &Tensor,
-        b: &Tensor,
-        grad_output: &Tensor,
-    ) -> Result<(Tensor, Tensor), OjasError> {
-        let _ = (a, b, grad_output);
-        Err(unsupported_op(self.id(), "sub_backward"))
-    }
-
-    /// Elementwise `a / b` of same-shaped `F32` tensors, no broadcast. Division
-    /// by zero or overflow returns [`OjasError::NonFinite`].
-    /// [`crate::div_forward_dims`] validates. The default refuses with
-    /// [`OjasError::Unsupported`].
-    fn div_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
-        let _ = (a, b);
-        Err(unsupported_op(self.id(), "div_forward"))
-    }
-
-    /// Gradients of [`Self::div_forward`]: `(grad_output / b, -grad_output * a / b^2)`.
-    /// [`crate::div_backward_dims`] validates. The default refuses with
-    /// [`OjasError::Unsupported`].
-    fn div_backward(
-        &self,
-        a: &Tensor,
-        b: &Tensor,
-        grad_output: &Tensor,
-    ) -> Result<(Tensor, Tensor), OjasError> {
-        let _ = (a, b, grad_output);
-        Err(unsupported_op(self.id(), "div_backward"))
-    }
-
-    /// Elementwise `input^exponent` for a finite `f32` `exponent`.
-    /// [`crate::pow_forward_dims`] validates. The default refuses with
-    /// [`OjasError::Unsupported`].
-    fn pow_forward(&self, input: &Tensor, exponent: f32) -> Result<Tensor, OjasError> {
-        let _ = (input, exponent);
-        Err(unsupported_op(self.id(), "pow_forward"))
-    }
-
-    /// Gradient of [`Self::pow_forward`]: `grad_output * exponent * input^(exponent - 1)`.
-    /// [`crate::pow_backward_dims`] validates. The default refuses with
-    /// [`OjasError::Unsupported`].
-    fn pow_backward(
-        &self,
-        input: &Tensor,
-        grad_output: &Tensor,
-        exponent: f32,
-    ) -> Result<Tensor, OjasError> {
-        let _ = (input, grad_output, exponent);
-        Err(unsupported_op(self.id(), "pow_backward"))
-    }
-
-    /// Elementwise `sqrt(input)`. Negative elements return [`OjasError::NonFinite`].
-    /// [`crate::sqrt_forward_dims`] validates. The default refuses with
-    /// [`OjasError::Unsupported`].
-    fn sqrt_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
-        let _ = input;
-        Err(unsupported_op(self.id(), "sqrt_forward"))
-    }
-
-    /// Gradient of [`Self::sqrt_forward`] from its forward `output = sqrt(x)`:
-    /// `grad_output / (2 * output)`. [`crate::sqrt_backward_dims`] validates.
-    /// The default refuses with [`OjasError::Unsupported`].
-    fn sqrt_backward(&self, output: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
-        let _ = (output, grad_output);
-        Err(unsupported_op(self.id(), "sqrt_backward"))
-    }
-
-    /// Elementwise `exp(input)`. Overflow returns [`OjasError::NonFinite`].
-    /// [`crate::exp_forward_dims`] validates. The default refuses with
-    /// [`OjasError::Unsupported`].
-    fn exp_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
-        let _ = input;
-        Err(unsupported_op(self.id(), "exp_forward"))
-    }
-
-    /// Gradient of [`Self::exp_forward`] from its forward `output = exp(x)`:
-    /// `grad_output * output`. [`crate::exp_backward_dims`] validates. The
-    /// default refuses with [`OjasError::Unsupported`].
-    fn exp_backward(&self, output: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
-        let _ = (output, grad_output);
-        Err(unsupported_op(self.id(), "exp_backward"))
-    }
-
-    /// Elementwise natural logarithm `ln(input)`. Non-positive elements return
-    /// [`OjasError::NonFinite`]. [`crate::log_forward_dims`] validates. The
-    /// default refuses with [`OjasError::Unsupported`].
-    fn log_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
-        let _ = input;
-        Err(unsupported_op(self.id(), "log_forward"))
-    }
-
-    /// Gradient of [`Self::log_forward`]: `grad_output / input`.
-    /// [`crate::log_backward_dims`] validates. The default refuses with
-    /// [`OjasError::Unsupported`].
-    fn log_backward(&self, input: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
-        let _ = (input, grad_output);
-        Err(unsupported_op(self.id(), "log_backward"))
-    }
-
-    /// Deterministic seeded inverted dropout with drop probability `p` in `[0, 1)`.
-    /// [`crate::dropout_forward_dims`] validates. The default refuses with
-    /// [`OjasError::Unsupported`].
-    fn dropout_forward(&self, input: &Tensor, p: f32, seed: u64) -> Result<Tensor, OjasError> {
-        let _ = (input, p, seed);
-        Err(unsupported_op(self.id(), "dropout_forward"))
-    }
-
-    /// Gradient of [`Self::dropout_forward`] using the same `(p, seed)` mask.
-    /// [`crate::dropout_backward_dims`] validates. The default refuses with
-    /// [`OjasError::Unsupported`].
-    fn dropout_backward(
-        &self,
-        grad_output: &Tensor,
-        p: f32,
-        seed: u64,
-    ) -> Result<Tensor, OjasError> {
-        let _ = (grad_output, p, seed);
-        Err(unsupported_op(self.id(), "dropout_backward"))
-    }
-
     /// The sum of `input` over `axis`, removing that axis, torch's
     /// `input.sum(axis)` (a rank-1 input gives a rank-0 output). On the CPU
     /// each output is one `f64` sum, ascending in the axis, rounded once. An
@@ -2001,6 +1868,121 @@ pub trait BackendFloat: BackendModule {
         let mut scaled = grad.clone();
         self.scale_grad(&mut scaled, grad_scale)?;
         self.adamw_step(param, &scaled, moment1, moment2, step, config)
+    }
+
+    /// Elementwise `a - b` of one shape. [`crate::sub_forward_dims`] validates.
+    fn sub_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
+        let _ = (a, b);
+        Err(unsupported_op(self.id(), "sub_forward"))
+    }
+
+    /// `(grad_a, grad_b) = (grad_output, -grad_output)`. [`crate::sub_backward_dims`] validates.
+    fn sub_backward(
+        &self,
+        a: &Tensor,
+        b: &Tensor,
+        grad_output: &Tensor,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        let _ = (a, b, grad_output);
+        Err(unsupported_op(self.id(), "sub_backward"))
+    }
+
+    /// Elementwise `a / b` of one shape. Zero or non-finite quotients are
+    /// [`OjasError::NonFinite`]. [`crate::div_forward_dims`] validates.
+    fn div_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
+        let _ = (a, b);
+        Err(unsupported_op(self.id(), "div_forward"))
+    }
+
+    /// `(grad_a, grad_b) = (grad_output / b, -grad_output * a / (b * b))`.
+    /// [`crate::div_backward_dims`] validates.
+    fn div_backward(
+        &self,
+        a: &Tensor,
+        b: &Tensor,
+        grad_output: &Tensor,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        let _ = (a, b, grad_output);
+        Err(unsupported_op(self.id(), "div_backward"))
+    }
+
+    /// Elementwise `input^exponent`. [`crate::pow_forward_dims`] validates.
+    fn pow_forward(&self, input: &Tensor, exponent: f32) -> Result<Tensor, OjasError> {
+        let _ = (input, exponent);
+        Err(unsupported_op(self.id(), "pow_forward"))
+    }
+
+    /// `grad_output * exponent * input^(exponent - 1)`. [`crate::pow_backward_dims`] validates.
+    fn pow_backward(
+        &self,
+        input: &Tensor,
+        grad_output: &Tensor,
+        exponent: f32,
+    ) -> Result<Tensor, OjasError> {
+        let _ = (input, grad_output, exponent);
+        Err(unsupported_op(self.id(), "pow_backward"))
+    }
+
+    /// Elementwise `sqrt(input)`. Negative inputs are [`OjasError::NonFinite`].
+    /// [`crate::sqrt_forward_dims`] validates.
+    fn sqrt_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        let _ = input;
+        Err(unsupported_op(self.id(), "sqrt_forward"))
+    }
+
+    /// `grad_output / (2 * output)` where `output = sqrt(input)`.
+    /// [`crate::sqrt_backward_dims`] validates.
+    fn sqrt_backward(&self, output: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
+        let _ = (output, grad_output);
+        Err(unsupported_op(self.id(), "sqrt_backward"))
+    }
+
+    /// Elementwise `exp(input)`. Overflow is [`OjasError::NonFinite`].
+    /// [`crate::exp_forward_dims`] validates.
+    fn exp_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        let _ = input;
+        Err(unsupported_op(self.id(), "exp_forward"))
+    }
+
+    /// `grad_output * output` where `output = exp(input)`.
+    /// [`crate::exp_backward_dims`] validates.
+    fn exp_backward(&self, output: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
+        let _ = (output, grad_output);
+        Err(unsupported_op(self.id(), "exp_backward"))
+    }
+
+    /// Elementwise natural logarithm `ln(input)`. Non-positive inputs are
+    /// [`OjasError::NonFinite`]. [`crate::log_forward_dims`] validates.
+    fn log_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        let _ = input;
+        Err(unsupported_op(self.id(), "log_forward"))
+    }
+
+    /// `grad_output / input`. [`crate::log_backward_dims`] validates.
+    fn log_backward(&self, input: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
+        let _ = (input, grad_output);
+        Err(unsupported_op(self.id(), "log_backward"))
+    }
+
+    /// Deterministic inverted dropout with drop probability `p` in `[0, 1)`
+    /// keyed by `(seed, stream)`. Returns `(output, mask)` where `mask` holds
+    /// `0.0` for dropped elements and `1.0 / (1.0 - p)` for kept elements.
+    /// [`crate::dropout_forward_dims`] validates.
+    fn dropout_forward(
+        &self,
+        input: &Tensor,
+        p: f32,
+        seed: u64,
+        stream: u64,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        let _ = (input, p, seed, stream);
+        Err(unsupported_op(self.id(), "dropout_forward"))
+    }
+
+    /// `grad_output * mask`. [`crate::dropout_backward_dims`] validates.
+    fn dropout_backward(&self, mask: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
+        let _ = (mask, grad_output);
+        Err(unsupported_op(self.id(), "dropout_backward"))
     }
 }
 /// Row reductions that return integer ids.
@@ -3101,64 +3083,6 @@ pub trait BackendModule: BackendCore {
         ignore_index: Option<u32>,
     ) -> Result<Tensor, OjasError>;
 
-    /// Scalar mean squared error `(1/N) * sum((pred - target)^2)`.
-    /// [`crate::mse_loss_forward_dims`] validates. The default refuses with
-    /// [`OjasError::Unsupported`].
-    fn mse_loss_forward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
-        let _ = (pred, target);
-        Err(unsupported_op(self.id(), "mse_loss_forward"))
-    }
-
-    /// Gradient of [`Self::mse_loss_forward`] w.r.t. `pred`: `2 * (pred - target) / N`.
-    /// [`crate::mse_loss_backward_dims`] validates. The default refuses with
-    /// [`OjasError::Unsupported`].
-    fn mse_loss_backward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
-        let _ = (pred, target);
-        Err(unsupported_op(self.id(), "mse_loss_backward"))
-    }
-
-    /// Scalar mean absolute error `(1/N) * sum(|pred - target|)`.
-    /// [`crate::l1_loss_forward_dims`] validates. The default refuses with
-    /// [`OjasError::Unsupported`].
-    fn l1_loss_forward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
-        let _ = (pred, target);
-        Err(unsupported_op(self.id(), "l1_loss_forward"))
-    }
-
-    /// Gradient of [`Self::l1_loss_forward`] w.r.t. `pred`: `sign(pred - target) / N`.
-    /// [`crate::l1_loss_backward_dims`] validates. The default refuses with
-    /// [`OjasError::Unsupported`].
-    fn l1_loss_backward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
-        let _ = (pred, target);
-        Err(unsupported_op(self.id(), "l1_loss_backward"))
-    }
-
-    /// Scalar mean Huber loss with threshold `delta > 0`.
-    /// [`crate::huber_loss_forward_dims`] validates. The default refuses with
-    /// [`OjasError::Unsupported`].
-    fn huber_loss_forward(
-        &self,
-        pred: &Tensor,
-        target: &Tensor,
-        delta: f32,
-    ) -> Result<Tensor, OjasError> {
-        let _ = (pred, target, delta);
-        Err(unsupported_op(self.id(), "huber_loss_forward"))
-    }
-
-    /// Gradient of [`Self::huber_loss_forward`] w.r.t. `pred`.
-    /// [`crate::huber_loss_backward_dims`] validates. The default refuses with
-    /// [`OjasError::Unsupported`].
-    fn huber_loss_backward(
-        &self,
-        pred: &Tensor,
-        target: &Tensor,
-        delta: f32,
-    ) -> Result<Tensor, OjasError> {
-        let _ = (pred, target, delta);
-        Err(unsupported_op(self.id(), "huber_loss_backward"))
-    }
-
     /// One parameter. `step` is the count before this update; the body calls
     /// [`next_step`]. Gradient is already clipped. This method does not clip again.
     fn adamw_step(
@@ -3368,6 +3292,59 @@ pub trait BackendModule: BackendCore {
         let w = self.dequant_affine_bf16(packed, scales, biases, spec)?;
         self.linear_backward_input(input, &w, grad_output)
     }
+
+    /// Scalar `[1]` mean squared error `mean((pred - target)^2)`.
+    /// [`crate::mse_loss_forward_dims`] validates.
+    fn mse_loss_forward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
+        let _ = (pred, target);
+        Err(unsupported_op(self.id(), "mse_loss_forward"))
+    }
+
+    /// Gradient of MSE loss w.r.t. `pred`: `2 * (pred - target) / N`.
+    /// [`crate::mse_loss_backward_dims`] validates.
+    fn mse_loss_backward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
+        let _ = (pred, target);
+        Err(unsupported_op(self.id(), "mse_loss_backward"))
+    }
+
+    /// Scalar `[1]` mean absolute error `mean(|pred - target|)`.
+    /// [`crate::l1_loss_forward_dims`] validates.
+    fn l1_loss_forward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
+        let _ = (pred, target);
+        Err(unsupported_op(self.id(), "l1_loss_forward"))
+    }
+
+    /// Gradient of L1 loss w.r.t. `pred`: `sign(pred - target) / N`.
+    /// [`crate::l1_loss_backward_dims`] validates.
+    fn l1_loss_backward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
+        let _ = (pred, target);
+        Err(unsupported_op(self.id(), "l1_loss_backward"))
+    }
+
+    /// Scalar `[1]` Huber loss with threshold `delta > 0`:
+    /// `0.5 * d^2` if `|d| <= delta` else `delta * (|d| - 0.5 * delta)`.
+    /// [`crate::huber_loss_forward_dims`] validates.
+    fn huber_loss_forward(
+        &self,
+        pred: &Tensor,
+        target: &Tensor,
+        delta: f32,
+    ) -> Result<Tensor, OjasError> {
+        let _ = (pred, target, delta);
+        Err(unsupported_op(self.id(), "huber_loss_forward"))
+    }
+
+    /// Gradient of Huber loss w.r.t. `pred`.
+    /// [`crate::huber_loss_backward_dims`] validates.
+    fn huber_loss_backward(
+        &self,
+        pred: &Tensor,
+        target: &Tensor,
+        delta: f32,
+    ) -> Result<Tensor, OjasError> {
+        let _ = (pred, target, delta);
+        Err(unsupported_op(self.id(), "huber_loss_backward"))
+    }
 }
 
 /// Nanolab-default training ops.
@@ -3513,20 +3490,6 @@ macro_rules! with_backend_methods {
             op fn relu_backward(&self, input: &$crate::Tensor, grad_output: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn tanh_forward(&self, input: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn tanh_backward(&self, output: &$crate::Tensor, grad_output: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
-            op fn sub_forward(&self, a: &$crate::Tensor, b: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
-            op fn sub_backward(&self, a: &$crate::Tensor, b: &$crate::Tensor, grad_output: &$crate::Tensor) -> Result<($crate::Tensor, $crate::Tensor), $crate::OjasError>;
-            op fn div_forward(&self, a: &$crate::Tensor, b: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
-            op fn div_backward(&self, a: &$crate::Tensor, b: &$crate::Tensor, grad_output: &$crate::Tensor) -> Result<($crate::Tensor, $crate::Tensor), $crate::OjasError>;
-            op fn pow_forward(&self, input: &$crate::Tensor, exponent: f32) -> Result<$crate::Tensor, $crate::OjasError>;
-            op fn pow_backward(&self, input: &$crate::Tensor, grad_output: &$crate::Tensor, exponent: f32) -> Result<$crate::Tensor, $crate::OjasError>;
-            op fn sqrt_forward(&self, input: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
-            op fn sqrt_backward(&self, output: &$crate::Tensor, grad_output: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
-            op fn exp_forward(&self, input: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
-            op fn exp_backward(&self, output: &$crate::Tensor, grad_output: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
-            op fn log_forward(&self, input: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
-            op fn log_backward(&self, input: &$crate::Tensor, grad_output: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
-            op fn dropout_forward(&self, input: &$crate::Tensor, p: f32, seed: u64) -> Result<$crate::Tensor, $crate::OjasError>;
-            op fn dropout_backward(&self, grad_output: &$crate::Tensor, p: f32, seed: u64) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn reduce_sum(&self, input: &$crate::Tensor, axis: usize) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn reduce_sum_backward(&self, grad_output: &$crate::Tensor, in_shape: &[usize], axis: usize) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn reduce_mean(&self, input: &$crate::Tensor, axis: usize) -> Result<$crate::Tensor, $crate::OjasError>;
@@ -3550,12 +3513,6 @@ macro_rules! with_backend_methods {
             op fn l2_normalize_backward(&self, x: &$crate::Tensor, grad_output: &$crate::Tensor, eps: f32) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn cross_entropy_mean_forward(&self, logits: &$crate::Tensor, targets: &$crate::Tensor, ignore_index: Option<u32>) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn cross_entropy_mean_backward(&self, logits: &$crate::Tensor, targets: &$crate::Tensor, ignore_index: Option<u32>) -> Result<$crate::Tensor, $crate::OjasError>;
-            op fn mse_loss_forward(&self, pred: &$crate::Tensor, target: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
-            op fn mse_loss_backward(&self, pred: &$crate::Tensor, target: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
-            op fn l1_loss_forward(&self, pred: &$crate::Tensor, target: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
-            op fn l1_loss_backward(&self, pred: &$crate::Tensor, target: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
-            op fn huber_loss_forward(&self, pred: &$crate::Tensor, target: &$crate::Tensor, delta: f32) -> Result<$crate::Tensor, $crate::OjasError>;
-            op fn huber_loss_backward(&self, pred: &$crate::Tensor, target: &$crate::Tensor, delta: f32) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn clip_grad_norm(&self, grads: &mut [$crate::Tensor], max_norm: f32) -> Result<f32, $crate::OjasError>;
             op fn adamw_step(&self, param: &mut $crate::Tensor, grad: &$crate::Tensor, moment1: &mut $crate::Tensor, moment2: &mut $crate::Tensor, step: u64, config: $crate::AdamWConfig) -> Result<(), $crate::OjasError>;
             op fn adamw_step_batch(&self, entries: &mut [$crate::AdamWBatchEntry<'_>], step: u64, grad_scale: f32) -> Result<(), $crate::OjasError>;
@@ -3566,6 +3523,26 @@ macro_rules! with_backend_methods {
             op fn linear_accumulate(&self, acc: &mut $crate::Tensor, input: &$crate::Tensor, weight: &$crate::Tensor) -> Result<(), $crate::OjasError>;
             op fn scale_grad(&self, grad: &mut $crate::Tensor, scale: f32) -> Result<(), $crate::OjasError>;
             op fn adamw_step_scaled(&self, param: &mut $crate::Tensor, grad: &$crate::Tensor, moment1: &mut $crate::Tensor, moment2: &mut $crate::Tensor, step: u64, config: $crate::AdamWConfig, grad_scale: f32) -> Result<(), $crate::OjasError>;
+            op fn sub_forward(&self, a: &$crate::Tensor, b: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn sub_backward(&self, a: &$crate::Tensor, b: &$crate::Tensor, grad_output: &$crate::Tensor) -> Result<($crate::Tensor, $crate::Tensor), $crate::OjasError>;
+            op fn div_forward(&self, a: &$crate::Tensor, b: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn div_backward(&self, a: &$crate::Tensor, b: &$crate::Tensor, grad_output: &$crate::Tensor) -> Result<($crate::Tensor, $crate::Tensor), $crate::OjasError>;
+            op fn pow_forward(&self, input: &$crate::Tensor, exponent: f32) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn pow_backward(&self, input: &$crate::Tensor, grad_output: &$crate::Tensor, exponent: f32) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn sqrt_forward(&self, input: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn sqrt_backward(&self, output: &$crate::Tensor, grad_output: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn exp_forward(&self, input: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn exp_backward(&self, output: &$crate::Tensor, grad_output: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn log_forward(&self, input: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn log_backward(&self, input: &$crate::Tensor, grad_output: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn dropout_forward(&self, input: &$crate::Tensor, p: f32, seed: u64, stream: u64) -> Result<($crate::Tensor, $crate::Tensor), $crate::OjasError>;
+            op fn dropout_backward(&self, mask: &$crate::Tensor, grad_output: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn mse_loss_forward(&self, pred: &$crate::Tensor, target: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn mse_loss_backward(&self, pred: &$crate::Tensor, target: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn l1_loss_forward(&self, pred: &$crate::Tensor, target: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn l1_loss_backward(&self, pred: &$crate::Tensor, target: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn huber_loss_forward(&self, pred: &$crate::Tensor, target: &$crate::Tensor, delta: f32) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn huber_loss_backward(&self, pred: &$crate::Tensor, target: &$crate::Tensor, delta: f32) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn linear_cross_entropy_mean(&self, input: &$crate::Tensor, weight: &$crate::Tensor, targets: &$crate::Tensor, ignore_index: Option<u32>, chunk: $crate::CeChunk, grads: $crate::CeGrads) -> Result<$crate::LinearCe, $crate::OjasError>;
             op fn cached_attention_forward(&self, q: &$crate::Tensor, k_cache: &$crate::Tensor, v_cache: &$crate::Tensor, kv_len: usize, window: Option<usize>) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn kv_cache_write(&self, cache: &mut $crate::Tensor, src: &$crate::Tensor, at: usize) -> Result<(), $crate::OjasError>;
@@ -3700,20 +3677,6 @@ macro_rules! emit_in_group {
     (float, relu_backward, $($then:tt)*) => { $($then)* };
     (float, tanh_forward, $($then:tt)*) => { $($then)* };
     (float, tanh_backward, $($then:tt)*) => { $($then)* };
-    (float, sub_forward, $($then:tt)*) => { $($then)* };
-    (float, sub_backward, $($then:tt)*) => { $($then)* };
-    (float, div_forward, $($then:tt)*) => { $($then)* };
-    (float, div_backward, $($then:tt)*) => { $($then)* };
-    (float, pow_forward, $($then:tt)*) => { $($then)* };
-    (float, pow_backward, $($then:tt)*) => { $($then)* };
-    (float, sqrt_forward, $($then:tt)*) => { $($then)* };
-    (float, sqrt_backward, $($then:tt)*) => { $($then)* };
-    (float, exp_forward, $($then:tt)*) => { $($then)* };
-    (float, exp_backward, $($then:tt)*) => { $($then)* };
-    (float, log_forward, $($then:tt)*) => { $($then)* };
-    (float, log_backward, $($then:tt)*) => { $($then)* };
-    (float, dropout_forward, $($then:tt)*) => { $($then)* };
-    (float, dropout_backward, $($then:tt)*) => { $($then)* };
     (float, reduce_sum, $($then:tt)*) => { $($then)* };
     (float, reduce_sum_backward, $($then:tt)*) => { $($then)* };
     (float, reduce_mean, $($then:tt)*) => { $($then)* };
@@ -3738,6 +3701,20 @@ macro_rules! emit_in_group {
     (float, linear_accumulate, $($then:tt)*) => { $($then)* };
     (float, scale_grad, $($then:tt)*) => { $($then)* };
     (float, adamw_step_scaled, $($then:tt)*) => { $($then)* };
+    (float, sub_forward, $($then:tt)*) => { $($then)* };
+    (float, sub_backward, $($then:tt)*) => { $($then)* };
+    (float, div_forward, $($then:tt)*) => { $($then)* };
+    (float, div_backward, $($then:tt)*) => { $($then)* };
+    (float, pow_forward, $($then:tt)*) => { $($then)* };
+    (float, pow_backward, $($then:tt)*) => { $($then)* };
+    (float, sqrt_forward, $($then:tt)*) => { $($then)* };
+    (float, sqrt_backward, $($then:tt)*) => { $($then)* };
+    (float, exp_forward, $($then:tt)*) => { $($then)* };
+    (float, exp_backward, $($then:tt)*) => { $($then)* };
+    (float, log_forward, $($then:tt)*) => { $($then)* };
+    (float, log_backward, $($then:tt)*) => { $($then)* };
+    (float, dropout_forward, $($then:tt)*) => { $($then)* };
+    (float, dropout_backward, $($then:tt)*) => { $($then)* };
     (int, argmax_rows, $($then:tt)*) => { $($then)* };
     (int, topk_rows, $($then:tt)*) => { $($then)* };
     (module, embedding_forward, $($then:tt)*) => { $($then)* };
@@ -3799,12 +3776,6 @@ macro_rules! emit_in_group {
     (module, linear_bias_backward, $($then:tt)*) => { $($then)* };
     (module, cross_entropy_mean_forward, $($then:tt)*) => { $($then)* };
     (module, cross_entropy_mean_backward, $($then:tt)*) => { $($then)* };
-    (module, mse_loss_forward, $($then:tt)*) => { $($then)* };
-    (module, mse_loss_backward, $($then:tt)*) => { $($then)* };
-    (module, l1_loss_forward, $($then:tt)*) => { $($then)* };
-    (module, l1_loss_backward, $($then:tt)*) => { $($then)* };
-    (module, huber_loss_forward, $($then:tt)*) => { $($then)* };
-    (module, huber_loss_backward, $($then:tt)*) => { $($then)* };
     (module, adamw_step, $($then:tt)*) => { $($then)* };
     (module, adamw_step_batch, $($then:tt)*) => { $($then)* };
     (module, muon_ns5_step, $($then:tt)*) => { $($then)* };
@@ -3814,6 +3785,12 @@ macro_rules! emit_in_group {
     (module, dequant_affine_bf16, $($then:tt)*) => { $($then)* };
     (module, linear_q_forward, $($then:tt)*) => { $($then)* };
     (module, linear_q_backward_input, $($then:tt)*) => { $($then)* };
+    (module, mse_loss_forward, $($then:tt)*) => { $($then)* };
+    (module, mse_loss_backward, $($then:tt)*) => { $($then)* };
+    (module, l1_loss_forward, $($then:tt)*) => { $($then)* };
+    (module, l1_loss_backward, $($then:tt)*) => { $($then)* };
+    (module, huber_loss_forward, $($then:tt)*) => { $($then)* };
+    (module, huber_loss_backward, $($then:tt)*) => { $($then)* };
     // A method of another group emits nothing. One arm per known group, so
     // a misspelled target group falls through to the `compile_error!` below
     // instead of silently emitting nothing for every method.
@@ -4881,20 +4858,6 @@ pub(crate) mod tests {
             op(backend.relu_backward(&t, &t)),
             op(backend.tanh_forward(&t)),
             op(backend.tanh_backward(&t, &t)),
-            op(backend.sub_forward(&t, &t)),
-            op(backend.sub_backward(&t, &t, &t).map(drop)),
-            op(backend.div_forward(&t, &t)),
-            op(backend.div_backward(&t, &t, &t).map(drop)),
-            op(backend.pow_forward(&t, 2.0)),
-            op(backend.pow_backward(&t, &t, 2.0)),
-            op(backend.sqrt_forward(&t)),
-            op(backend.sqrt_backward(&t, &t)),
-            op(backend.exp_forward(&t)),
-            op(backend.exp_backward(&t, &t)),
-            op(backend.log_forward(&t)),
-            op(backend.log_backward(&t, &t)),
-            op(backend.dropout_forward(&t, 0.5, 1)),
-            op(backend.dropout_backward(&t, 0.5, 1)),
             op(backend.reduce_sum(&t, 0)),
             op(backend.reduce_sum_backward(&t, &[1], 0)),
             op(backend.reduce_mean(&t, 0)),
@@ -4918,12 +4881,6 @@ pub(crate) mod tests {
             op(backend.l2_normalize_backward(&t, &t, 1e-12)),
             op(backend.cross_entropy_mean_forward(&t, &t, None)),
             op(backend.cross_entropy_mean_backward(&t, &t, None)),
-            op(backend.mse_loss_forward(&t, &t)),
-            op(backend.mse_loss_backward(&t, &t)),
-            op(backend.l1_loss_forward(&t, &t)),
-            op(backend.l1_loss_backward(&t, &t)),
-            op(backend.huber_loss_forward(&t, &t, 1.0)),
-            op(backend.huber_loss_backward(&t, &t, 1.0)),
             op(backend.clip_grad_norm(std::slice::from_mut(&mut m), 1.0)),
             op(backend.adamw_step(&mut m, &t, &mut m2, &mut m3, 0, adamw)),
             op(backend.adamw_step_batch(&mut [], 0, 1.0)),
@@ -4933,6 +4890,26 @@ pub(crate) mod tests {
             op(backend.accumulate_grad(&mut m, &t)),
             op(backend.scale_grad(&mut m, 0.5)),
             op(backend.adamw_step_scaled(&mut m, &t, &mut m2, &mut m3, 0, adamw, 0.5)),
+            op(backend.sub_forward(&t, &t)),
+            op(backend.sub_backward(&t, &t, &t)),
+            op(backend.div_forward(&t, &t)),
+            op(backend.div_backward(&t, &t, &t)),
+            op(backend.pow_forward(&t, 2.0)),
+            op(backend.pow_backward(&t, &t, 2.0)),
+            op(backend.sqrt_forward(&t)),
+            op(backend.sqrt_backward(&t, &t)),
+            op(backend.exp_forward(&t)),
+            op(backend.exp_backward(&t, &t)),
+            op(backend.log_forward(&t)),
+            op(backend.log_backward(&t, &t)),
+            op(backend.dropout_forward(&t, 0.1, 1, 2)),
+            op(backend.dropout_backward(&t, &t)),
+            op(backend.mse_loss_forward(&t, &t)),
+            op(backend.mse_loss_backward(&t, &t)),
+            op(backend.l1_loss_forward(&t, &t)),
+            op(backend.l1_loss_backward(&t, &t)),
+            op(backend.huber_loss_forward(&t, &t, 1.0)),
+            op(backend.huber_loss_backward(&t, &t, 1.0)),
             op(backend.linear_cross_entropy_mean(&t, &t, &t, None, chunk, CeGrads::BOTH)),
             op(backend.cached_attention_forward(&t, &t, &t, 1, None)),
             op(backend.kv_cache_write(&mut m, &t, 0)),
@@ -5026,20 +5003,6 @@ pub(crate) mod tests {
             "relu_backward",
             "tanh_forward",
             "tanh_backward",
-            "sub_forward",
-            "sub_backward",
-            "div_forward",
-            "div_backward",
-            "pow_forward",
-            "pow_backward",
-            "sqrt_forward",
-            "sqrt_backward",
-            "exp_forward",
-            "exp_backward",
-            "log_forward",
-            "log_backward",
-            "dropout_forward",
-            "dropout_backward",
             "reduce_sum",
             "reduce_sum_backward",
             "reduce_mean",
@@ -5063,12 +5026,6 @@ pub(crate) mod tests {
             "l2_normalize_backward",
             "cross_entropy_mean_forward",
             "cross_entropy_mean_backward",
-            "mse_loss_forward",
-            "mse_loss_backward",
-            "l1_loss_forward",
-            "l1_loss_backward",
-            "huber_loss_forward",
-            "huber_loss_backward",
             "clip_grad_norm",
             "adamw_step",
             "adamw_step_batch",
@@ -5078,6 +5035,26 @@ pub(crate) mod tests {
             "accumulate_grad",
             "scale_grad",
             "adamw_step_scaled",
+            "sub_forward",
+            "sub_backward",
+            "div_forward",
+            "div_backward",
+            "pow_forward",
+            "pow_backward",
+            "sqrt_forward",
+            "sqrt_backward",
+            "exp_forward",
+            "exp_backward",
+            "log_forward",
+            "log_backward",
+            "dropout_forward",
+            "dropout_backward",
+            "mse_loss_forward",
+            "mse_loss_backward",
+            "l1_loss_forward",
+            "l1_loss_backward",
+            "huber_loss_forward",
+            "huber_loss_backward",
             "linear_cross_entropy_mean",
             "cached_attention_forward",
             "kv_cache_write",
@@ -5191,20 +5168,6 @@ pub(crate) mod tests {
                     "relu_backward",
                     "tanh_forward",
                     "tanh_backward",
-                    "sub_forward",
-                    "sub_backward",
-                    "div_forward",
-                    "div_backward",
-                    "pow_forward",
-                    "pow_backward",
-                    "sqrt_forward",
-                    "sqrt_backward",
-                    "exp_forward",
-                    "exp_backward",
-                    "log_forward",
-                    "log_backward",
-                    "dropout_forward",
-                    "dropout_backward",
                     "reduce_sum",
                     "reduce_sum_backward",
                     "reduce_mean",
@@ -5229,6 +5192,20 @@ pub(crate) mod tests {
                     "linear_accumulate",
                     "scale_grad",
                     "adamw_step_scaled",
+                    "sub_forward",
+                    "sub_backward",
+                    "div_forward",
+                    "div_backward",
+                    "pow_forward",
+                    "pow_backward",
+                    "sqrt_forward",
+                    "sqrt_backward",
+                    "exp_forward",
+                    "exp_backward",
+                    "log_forward",
+                    "log_backward",
+                    "dropout_forward",
+                    "dropout_backward",
                 ],
             ),
             ("BackendInt", &["argmax_rows", "topk_rows"]),
@@ -5294,12 +5271,6 @@ pub(crate) mod tests {
                     "linear_bias_backward",
                     "cross_entropy_mean_forward",
                     "cross_entropy_mean_backward",
-                    "mse_loss_forward",
-                    "mse_loss_backward",
-                    "l1_loss_forward",
-                    "l1_loss_backward",
-                    "huber_loss_forward",
-                    "huber_loss_backward",
                     "adamw_step",
                     "adamw_step_batch",
                     "muon_ns5_step",
@@ -5309,6 +5280,12 @@ pub(crate) mod tests {
                     "dequant_affine_bf16",
                     "linear_q_forward",
                     "linear_q_backward_input",
+                    "mse_loss_forward",
+                    "mse_loss_backward",
+                    "l1_loss_forward",
+                    "l1_loss_backward",
+                    "huber_loss_forward",
+                    "huber_loss_backward",
                 ],
             ),
         ];
@@ -5740,11 +5717,11 @@ pub(crate) mod tests {
         refused(backend.log_forward(&x).map(drop), "log_forward");
         refused(backend.log_backward(&x, &x).map(drop), "log_backward");
         refused(
-            backend.dropout_forward(&x, 0.5, 1).map(drop),
+            backend.dropout_forward(&x, 0.1, 1, 2).map(drop),
             "dropout_forward",
         );
         refused(
-            backend.dropout_backward(&x, 0.5, 1).map(drop),
+            backend.dropout_backward(&x, &x).map(drop),
             "dropout_backward",
         );
         refused(

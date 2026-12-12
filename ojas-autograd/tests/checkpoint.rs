@@ -102,14 +102,28 @@ impl Model {
     }
 }
 
+fn fill_for<B: Backend>(t: &Tape<B>, var: Var, value: f32) -> Result<Tensor, OjasError> {
+    let v = t.value(var)?;
+    let n = v.num_elements()?;
+    Tensor::from_f32(&vec![value; n], v.shape(), t.backend().budget())
+}
+
 fn grads(backend: CpuBackend, checkpoint: bool, seed: f32) -> Vec<Vec<u32>> {
     let mut t = Tape::new(backend);
     let m = Model::new(&mut t);
     let root = m.forward(&mut t, checkpoint);
-    t.backward_seeded(root, seed).unwrap();
+    let grad = fill_for(&t, root, seed).unwrap();
+    t.backward_with_grad(root, grad).unwrap();
     m.leaves()
         .into_iter()
-        .map(|v| bits(t.grad(v).expect("every leaf gets a gradient")))
+        .map(|v| {
+            bits(
+                t.grad(v)
+                    .unwrap()
+                    .present()
+                    .expect("every leaf gets a gradient"),
+            )
+        })
         .collect()
 }
 
@@ -135,12 +149,15 @@ fn a_second_backward_gives_the_same_bits() {
     let read = |t: &Tape| -> Vec<Vec<u32>> {
         m.leaves()
             .iter()
-            .map(|&v| bits(t.grad(v).unwrap()))
+            .map(|&v| bits(t.grad(v).unwrap().present().unwrap()))
             .collect()
     };
-    t.backward(root).unwrap();
+    let g1 = fill_for(&t, root, 1.0).unwrap();
+    t.backward_with_grad(root, g1).unwrap();
     let first = read(&t);
-    t.backward(root).unwrap();
+    t.clear_grads();
+    let g2 = fill_for(&t, root, 1.0).unwrap();
+    t.backward_with_grad(root, g2).unwrap();
     assert_eq!(first, read(&t));
 }
 
@@ -157,7 +174,8 @@ fn the_forward_releases_the_segment_and_the_peak_drops() {
         budget.reset_peak();
         let root = m.forward(&mut t, checkpoint);
         let after_forward = budget.live_bytes().unwrap() - before;
-        t.backward(root).unwrap();
+        let grad = fill_for(&t, root, 1.0).unwrap();
+        t.backward_with_grad(root, grad).unwrap();
         (after_forward, budget.peak_bytes() - before)
     };
     let (direct_live, direct_peak) = measure(false);
@@ -197,18 +215,19 @@ fn unused_outputs_and_unused_segments_match_the_direct_recording() {
         seg(&mut t, q);
         // Only the second output (the gate projection) reaches the root.
         let root = t.silu(used[1]).unwrap();
-        t.backward(root).unwrap();
+        let grad = fill_for(&t, root, 1.0).unwrap();
+        t.backward_with_grad(root, grad).unwrap();
         for v in q {
             assert!(
-                t.grad(v).is_none(),
+                matches!(t.grad(v), Ok(ojas_autograd::Grad::NotComputed)),
                 "an unused segment's input got a gradient"
             );
         }
         assert!(
-            t.grad(p[3]).is_none(),
+            matches!(t.grad(p[3]), Ok(ojas_autograd::Grad::NotComputed)),
             "the down projection does not reach the gate"
         );
-        [m.x, p[0], p[1]].map(|v| bits(t.grad(v).unwrap()))
+        [m.x, p[0], p[1]].map(|v| bits(t.grad(v).unwrap().present().unwrap()))
     };
     assert_eq!(run(true), run(false));
 }
@@ -247,7 +266,7 @@ fn gdn_and_the_fused_loss_inside_a_segment_match_the_direct_recording() {
             body(&mut t).unwrap()[0]
         };
         t.backward_seeded(loss, 0.5).unwrap();
-        [q, k, v, g, beta, w].map(|x| bits(t.grad(x).unwrap()))
+        [q, k, v, g, beta, w].map(|x| bits(t.grad(x).unwrap().present().unwrap()))
     };
     assert_eq!(run(true), run(false));
 }
@@ -296,8 +315,9 @@ fn attention_ops_inside_a_segment_match_the_direct_recording() {
         let root = t.mul(outs[0], outs[0]).unwrap();
         let other = t.reshape(outs[1], &[B, T, H, D]).unwrap();
         let root = t.mul(root, other).unwrap();
-        t.backward(root).unwrap();
-        [q, k, v, v0, lambda, x, gw, gb].map(|x| bits(t.grad(x).unwrap()))
+        let grad = fill_for(&t, root, 1.0).unwrap();
+        t.backward_with_grad(root, grad).unwrap();
+        [q, k, v, v0, lambda, x, gw, gb].map(|x| bits(t.grad(x).unwrap().present().unwrap()))
     };
     for numerics in [Numerics::Exact, Numerics::Fast] {
         assert_eq!(run(true, numerics), run(false, numerics), "{numerics:?}");
@@ -311,7 +331,9 @@ fn refusals_leave_the_tape_as_it_was() {
     let m = Model::new(&mut t);
     let (x, p) = (m.x, m.params[0]);
     let live = budget.live_bytes().unwrap();
-    let next = Var(1 + 4 * LAYERS);
+    let next_index = 1 + 4 * LAYERS;
+    let mut other_tape = Tape::new(CpuBackend::new(Budget::new(1 << 20)));
+    let foreign = leaf(&mut other_tape, 77, &[1], 0.0, 1.0);
 
     type Body = Box<dyn FnOnce(&mut Tape) -> Result<Vec<Var>, OjasError>>;
     let cases: Vec<(&str, Body)> = vec![
@@ -349,16 +371,18 @@ fn refusals_leave_the_tape_as_it_was() {
                 Ok(vec![t.silu(inner[0])?])
             }),
         ),
-        ("a var off the tape", Box::new(|_| Ok(vec![Var(10_000)]))),
+        ("a var off the tape", Box::new(move |_| Ok(vec![foreign]))),
     ];
     for (name, body) in cases {
         let r = t.checkpoint(body);
         assert!(r.is_err(), "{name}: accepted");
         assert_eq!(budget.live_bytes().unwrap(), live, "{name}: values kept");
         let probe = leaf(&mut t, 0, &[1], 0.0, 1.0);
-        assert_eq!(probe, next, "{name}: nodes kept");
+        assert_eq!(probe.index(), next_index, "{name}: nodes kept");
         t.clear();
-        assert_eq!(Model::new(&mut t).x, x);
+        let m2 = Model::new(&mut t);
+        assert_eq!(m2.x.index(), x.index());
+        assert_ne!(m2.x, x);
     }
 }
 
@@ -381,7 +405,7 @@ fn a_failed_backward_replay_leaves_no_nodes_no_bytes_and_no_gradients() {
     fn next_var<B: Backend>(t: &mut Tape<B>, x: Var) -> usize {
         // A reshape to the same shape shares the value and records one node:
         // its index is the number of nodes the tape held before it.
-        t.reshape(x, &[ROWS, DIM]).unwrap().0
+        t.reshape(x, &[ROWS, DIM]).unwrap().index()
     }
 
     let roomy = Budget::new(1 << 26);
@@ -394,12 +418,13 @@ fn a_failed_backward_replay_leaves_no_nodes_no_bytes_and_no_gradients() {
     let nodes = next_var(&mut t, m.x);
     assert_eq!(roomy.live_bytes().unwrap(), fwd_live, "the probe allocated");
     roomy.reset_peak();
-    t.backward(root).unwrap();
+    let grad = fill_for(&t, root, 1.0).unwrap();
+    t.backward_with_grad(root, grad).unwrap();
     let bwd_peak = roomy.peak_bytes();
     let want: Vec<Vec<u32>> = m
         .leaves()
         .into_iter()
-        .map(|v| bits(t.grad(v).unwrap()))
+        .map(|v| bits(t.grad(v).unwrap().present().unwrap()))
         .collect();
     assert!(
         bwd_peak > fwd_peak + 1024,
@@ -421,8 +446,8 @@ fn a_failed_backward_replay_leaves_no_nodes_no_bytes_and_no_gradients() {
             "cap {cap}: forward bytes"
         );
         for attempt in ["first", "second"] {
-            let err = t
-                .backward(root)
+            let err = fill_for(&t, root, 1.0)
+                .and_then(|g| t.backward_with_grad(root, g))
                 .expect_err("a cap below the backward's peak accepted it");
             assert!(
                 matches!(err, OjasError::CapacityExceeded { cap: c, .. } if c == cap),
@@ -433,10 +458,10 @@ fn a_failed_backward_replay_leaves_no_nodes_no_bytes_and_no_gradients() {
                 fwd_live,
                 "cap {cap} {attempt}: the failed backward kept bytes"
             );
-            for i in 0..nodes {
+            for v in m.leaves().into_iter().chain(std::iter::once(root)) {
                 assert!(
-                    t.grad(Var(i)).is_none(),
-                    "cap {cap} {attempt}: node {i} kept a gradient"
+                    matches!(t.grad(v), Ok(ojas_autograd::Grad::NotComputed)),
+                    "cap {cap} {attempt}: {v:?} kept a gradient"
                 );
             }
         }
@@ -456,12 +481,13 @@ fn a_failed_backward_replay_leaves_no_nodes_no_bytes_and_no_gradients() {
     let mut t = Tape::new(CpuBackend::new(budget.clone()));
     let m = Model::new(&mut t);
     let root = m.forward(&mut t, true);
-    t.backward(root)
+    let grad = fill_for(&t, root, 1.0).unwrap();
+    t.backward_with_grad(root, grad)
         .expect("a cap equal to the backward's peak refused it");
     let got: Vec<Vec<u32>> = m
         .leaves()
         .into_iter()
-        .map(|v| bits(t.grad(v).unwrap()))
+        .map(|v| bits(t.grad(v).unwrap().present().unwrap()))
         .collect();
     assert_eq!(
         got, want,
@@ -481,15 +507,17 @@ fn checkpointed_bf16_forward_with_off_backward_matches_direct_bit_for_bit() {
         assert_eq!(t.backend().autocast_mode().unwrap(), AutocastMode::Off);
         if backward_bf16 {
             let _region = t.backend().autocast_region(AutocastMode::Bf16).unwrap();
-            t.backward(root).unwrap();
+            let grad = fill_for(&t, root, 1.0).unwrap();
+            t.backward_with_grad(root, grad).unwrap();
             assert_eq!(t.backend().autocast_mode().unwrap(), AutocastMode::Bf16);
         } else {
-            t.backward(root).unwrap();
+            let grad = fill_for(&t, root, 1.0).unwrap();
+            t.backward_with_grad(root, grad).unwrap();
             assert_eq!(t.backend().autocast_mode().unwrap(), AutocastMode::Off);
         }
         m.leaves()
             .into_iter()
-            .map(|v| bits(t.grad(v).unwrap()))
+            .map(|v| bits(t.grad(v).unwrap().present().unwrap()))
             .collect()
     };
 
@@ -530,7 +558,8 @@ fn rec_add_aligns_tags_with_residual_add_backward_and_keeps_sharing() {
     let h = t.linear(x, w).unwrap();
     let y = t.add(x, h).unwrap();
     let out = t.linear(y, w2).unwrap();
-    t.backward(out).unwrap();
+    let grad = fill_for(&t, out, 1.0).unwrap();
+    t.backward_with_grad(out, grad).unwrap();
 
     // Manual reference using Autocast::residual_add_backward directly.
     let ac = Autocast::new(cpu(Numerics::Exact));
@@ -549,7 +578,7 @@ fn rec_add_aligns_tags_with_residual_add_backward_and_keeps_sharing() {
     let (gx_lin, _) = ac.linear_backward(&x_t, &w_t, &gh_ref).unwrap();
     ac.accumulate_grad(&mut gx_ref, &gx_lin).unwrap();
 
-    let gx_tape = t.grad(x).unwrap();
+    let gx_tape = t.grad(x).unwrap().present().unwrap();
     assert_eq!(
         bits(gx_tape),
         bits(&gx_ref),

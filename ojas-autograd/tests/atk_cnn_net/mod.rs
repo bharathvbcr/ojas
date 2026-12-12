@@ -112,7 +112,11 @@ pub fn train<B: Backend>(mut tape: Tape<B>, steps: usize, checkpointed: bool, to
         };
         let flat = tape.reshape(pooled, &[BATCH, CHANNELS]).unwrap();
         let out = tape.linear(flat, lw).unwrap();
-        tape.backward(out).unwrap();
+        let out_shape = tape.value(out).unwrap().shape().to_vec();
+        let out_n = tape.value(out).unwrap().num_elements().unwrap();
+        let ones =
+            Tensor::from_f32(&vec![1.0; out_n], &out_shape, tape.backend().budget()).unwrap();
+        tape.backward_with_grad(out, ones).unwrap();
         tape.backend().sync().unwrap();
 
         // The statistics moved by one momentum step of this batch.
@@ -167,7 +171,10 @@ pub fn train<B: Backend>(mut tape: Tape<B>, steps: usize, checkpointed: bool, to
         trace.running_mean.push(bits(&rm));
         trace.running_var.push(bits(&rv));
 
-        assert!(tape.grad(x).is_none(), "the frozen input has no gradient");
+        assert!(
+            matches!(tape.grad(x).unwrap(), ojas_autograd::Grad::Frozen),
+            "the frozen input has no gradient"
+        );
         for (var, param) in [
             (cw, &mut conv_w),
             (cb, &mut conv_b),
@@ -175,7 +182,12 @@ pub fn train<B: Backend>(mut tape: Tape<B>, steps: usize, checkpointed: bool, to
             (bb, &mut bn_b),
             (lw, &mut lin_w),
         ] {
-            let grad = host(tape.grad(var).expect("a trainable leaf has a gradient"));
+            let grad = host(
+                tape.grad(var)
+                    .unwrap()
+                    .present()
+                    .expect("a trainable leaf has a gradient"),
+            );
             assert!(grad.iter().all(|e| e.is_finite()), "step {step}: gradient");
             for (p, g) in param.iter_mut().zip(&grad) {
                 *p -= 0.05 * g;
