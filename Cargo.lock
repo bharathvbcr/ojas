@@ -743,6 +743,12 @@ dependencies = [
 [[package]]
 name = "ojas-test-support"
 version = "0.1.0"
+dependencies = [
+ "ojas-core",
+ "ojas-cpu",
+ "ojas-metal",
+ "ojas-wgpu",
+]
 
 [[package]]
 name = "ojas-train"

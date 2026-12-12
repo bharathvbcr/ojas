@@ -39,6 +39,7 @@ const OUTSIDE_THE_SAM_SET: &[&str] = &[
     "bf16_operands",
     "budget",
     "cached_attention_forward",
+    "capabilities",
     "cast_bf16",
     "causal_conv1d_silu_backward",
     "causal_conv1d_silu_forward",
