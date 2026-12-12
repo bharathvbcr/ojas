@@ -721,6 +721,18 @@ impl<B: Backend> BackendCore for Autocast<B> {
     }
 
     /// Passed through after the region check, so a poisoned wrapper does not
+    /// scan gradients. Gradients are `F32` and read-only, so no compute tag is
+    /// copied or cleared.
+    fn scan_f32_grads(
+        &self,
+        tensors: &[&Tensor],
+        norm: bool,
+    ) -> Result<Vec<crate::GradScanSummary>, OjasError> {
+        self.pass()?;
+        self.inner.scan_f32_grads(tensors, norm)
+    }
+
+    /// Passed through after the region check, so a poisoned wrapper does not
     /// upload. The source writes the dtype the caller asked for, as an
     /// `upload` keeps its tensor's dtype, so nothing is rounded and the new
     /// tensor carries no compute tag.

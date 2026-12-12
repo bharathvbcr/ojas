@@ -70,7 +70,8 @@ pub use hal::{
     AllocError, FenceError, HostLease, HostLeaseMut, MappedBuffer, Provenance, Timeline,
 };
 pub use lend::{
-    lend, lend_at, lend_by_download, lend_host_in_place, HostFold, HostSlice, LendRoute, Lent,
+    lend, lend_at, lend_by_download, lend_host_in_place, scan_f32_grads_by_lend, GradScanSummary,
+    HostFold, HostSlice, LendRoute, Lent,
 };
 pub use limits::{
     checked_product, shape_product, CPU_THREAD_CEILING, GIBIBYTE, KIBIBYTE, MEBIBYTE,
