@@ -47,7 +47,8 @@ impl fmt::Display for ScheduleError {
 impl std::error::Error for ScheduleError {}
 
 /// How the rate falls from the peak to `min_lr` once the warmup ends. The warmup is the same
-/// linear ramp for every kind.
+/// linear ramp for every kind (except [`Decay::OneCycle`], which manages its own cosine rise
+/// and cosine decay across `total_steps`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Decay {
     /// Lappi's schedule: `0.5 * (1 + cos(pi * x))`. What [`LrSchedule::new`] builds.
@@ -60,12 +61,23 @@ pub enum Decay {
     /// `gamma` every `every` steps. Evaluated with `f64::powi`, not with a Python `**` oracle;
     /// the two may differ in the last bit.
     Step { every: u64, gamma: f64 },
+    /// `gamma^(step - warmup)`: smooth per-step exponential decay after warmup.
+    Exponential { gamma: f64 },
+    /// Two-phase cosine 1cycle schedule (Smith & Topin, 2019; PyTorch `OneCycleLR`):
+    /// cosine rise from `peak_lr / div_factor` to `peak_lr` over the first `pct_start`
+    /// fraction of `total_steps`, followed by cosine decay to
+    /// `(peak_lr / div_factor / final_div_factor).max(min_lr)`.
+    OneCycle {
+        pct_start: f64,
+        div_factor: f64,
+        final_div_factor: f64,
+    },
 }
 
 impl Decay {
     /// The decay a schedule object records: the inverse of [`LrSchedule::to_json`]'s `"decay"`
     /// member. Absent is cosine (what Python's four-key form means); an unknown kind, a
-    /// missing or ill-typed field, a member the kind does not have, or a step decay that
+    /// missing or ill-typed field, a member the kind does not have, or a decay that
     /// [`Decay::validate`] refuses is an error. A `"decay"` that is not an object (a string, a
     /// number, an array, `null`) reports "decay is not an object", not a missing member.
     ///
@@ -103,9 +115,31 @@ impl Decay {
                 },
                 &["kind", "every", "gamma"],
             ),
+            "exponential" => (
+                Self::Exponential {
+                    gamma: member("gamma")?
+                        .as_f64()
+                        .map_err(|_| bad("decay gamma is not a number".into()))?,
+                },
+                &["kind", "gamma"],
+            ),
+            "one_cycle" => (
+                Self::OneCycle {
+                    pct_start: member("pct_start")?
+                        .as_f64()
+                        .map_err(|_| bad("decay pct_start is not a number".into()))?,
+                    div_factor: member("div_factor")?
+                        .as_f64()
+                        .map_err(|_| bad("decay div_factor is not a number".into()))?,
+                    final_div_factor: member("final_div_factor")?
+                        .as_f64()
+                        .map_err(|_| bad("decay final_div_factor is not a number".into()))?,
+                },
+                &["kind", "pct_start", "div_factor", "final_div_factor"],
+            ),
             other => {
                 return Err(bad(format!(
-                    "decay kind {other:?} is not constant, linear or step"
+                    "decay kind {other:?} is not constant, linear, step, exponential or one_cycle"
                 )));
             }
         };
@@ -116,19 +150,53 @@ impl Decay {
     }
 
     /// The one owner of the decay's own rule, called by [`LrSchedule::with_decay`] and by
-    /// [`Decay::from_json`]: a step decay needs `every > 0` and a `gamma` that is finite and
-    /// in `(0, 1]` (so `-0.0`, and a literal that underflows to `0.0`, are refused).
+    /// [`Decay::from_json`]:
+    /// - `Step`: `every > 0` and `gamma` finite in `(0, 1]`.
+    /// - `Exponential`: `gamma` finite in `(0, 1]`.
+    /// - `OneCycle`: `pct_start` finite in `(0, 1)`, `div_factor` finite `>= 1.0`,
+    ///   `final_div_factor` finite `>= 1.0`.
     pub fn validate(&self) -> Result<(), ScheduleError> {
-        if let Self::Step { every, gamma } = *self {
-            if every == 0 {
-                return Err(ScheduleError::Invalid(
-                    "step decay: every must be positive, got 0".into(),
-                ));
+        match *self {
+            Self::Cosine | Self::Constant | Self::Linear => {}
+            Self::Step { every, gamma } => {
+                if every == 0 {
+                    return Err(ScheduleError::Invalid(
+                        "step decay: every must be positive, got 0".into(),
+                    ));
+                }
+                if !(gamma.is_finite() && gamma > 0.0 && gamma <= 1.0) {
+                    return Err(ScheduleError::Invalid(format!(
+                        "step decay: gamma must be finite and in (0, 1], got {gamma}"
+                    )));
+                }
             }
-            if !(gamma.is_finite() && gamma > 0.0 && gamma <= 1.0) {
-                return Err(ScheduleError::Invalid(format!(
-                    "step decay: gamma must be finite and in (0, 1], got {gamma}"
-                )));
+            Self::Exponential { gamma } => {
+                if !(gamma.is_finite() && gamma > 0.0 && gamma <= 1.0) {
+                    return Err(ScheduleError::Invalid(format!(
+                        "exponential decay: gamma must be finite and in (0, 1], got {gamma}"
+                    )));
+                }
+            }
+            Self::OneCycle {
+                pct_start,
+                div_factor,
+                final_div_factor,
+            } => {
+                if !(pct_start.is_finite() && pct_start > 0.0 && pct_start < 1.0) {
+                    return Err(ScheduleError::Invalid(format!(
+                        "one_cycle decay: pct_start must be finite and in (0, 1), got {pct_start}"
+                    )));
+                }
+                if !(div_factor.is_finite() && div_factor >= 1.0) {
+                    return Err(ScheduleError::Invalid(format!(
+                        "one_cycle decay: div_factor must be finite and >= 1, got {div_factor}"
+                    )));
+                }
+                if !(final_div_factor.is_finite() && final_div_factor >= 1.0) {
+                    return Err(ScheduleError::Invalid(format!(
+                        "one_cycle decay: final_div_factor must be finite and >= 1, got {final_div_factor}"
+                    )));
+                }
             }
         }
         Ok(())
@@ -144,6 +212,20 @@ impl Decay {
                 ("kind", Value::from("step")),
                 ("every", Value::from(every)),
                 ("gamma", float(gamma)?),
+            ])?),
+            Self::Exponential { gamma } => Some(obj([
+                ("kind", Value::from("exponential")),
+                ("gamma", float(gamma)?),
+            ])?),
+            Self::OneCycle {
+                pct_start,
+                div_factor,
+                final_div_factor,
+            } => Some(obj([
+                ("kind", Value::from("one_cycle")),
+                ("pct_start", float(pct_start)?),
+                ("div_factor", float(div_factor)?),
+                ("final_div_factor", float(final_div_factor)?),
             ])?),
         })
     }
@@ -242,6 +324,28 @@ impl LrSchedule {
         Self::new(lr, steps, (steps / 20).max(1), min_lr)
     }
 
+    /// Two-phase cosine 1cycle schedule (`Decay::OneCycle`) with `warmup_steps = 0` and
+    /// `min_lr = 0.0`.
+    pub fn one_cycle(
+        peak_lr: f64,
+        total_steps: u64,
+        pct_start: f64,
+        div_factor: f64,
+        final_div_factor: f64,
+    ) -> Result<Self, ScheduleError> {
+        Self::with_decay(
+            peak_lr,
+            total_steps,
+            0,
+            0.0,
+            Decay::OneCycle {
+                pct_start,
+                div_factor,
+                final_div_factor,
+            },
+        )
+    }
+
     pub fn peak_lr(&self) -> f64 {
         self.peak_lr
     }
@@ -266,6 +370,29 @@ impl LrSchedule {
                 total: self.total_steps,
             });
         }
+        if let Decay::OneCycle {
+            pct_start,
+            div_factor,
+            final_div_factor,
+        } = self.decay
+        {
+            if self.total_steps == 1 {
+                return Ok(self.peak_lr);
+            }
+            let initial_lr = self.peak_lr / div_factor;
+            let final_lr = (initial_lr / final_div_factor).max(self.min_lr);
+            let up_end = (((self.total_steps as f64) * pct_start).floor() as u64)
+                .clamp(1, self.total_steps - 1);
+            if step <= up_end {
+                let pct = step as f64 / up_end as f64;
+                let cos_val = 0.5 * (1.0 + (std::f64::consts::PI * pct).cos());
+                return Ok(self.peak_lr + (initial_lr - self.peak_lr) * cos_val);
+            }
+            let down_span = (self.total_steps - 1) - up_end;
+            let pct = (step - up_end) as f64 / down_span as f64;
+            let cos_val = 0.5 * (1.0 + (std::f64::consts::PI * pct).cos());
+            return Ok(final_lr + (self.peak_lr - final_lr) * cos_val);
+        }
         // u64 -> f64 is exact for every value MAX_LOSS_POINTS admits.
         if step < self.warmup_steps {
             return Ok(self.peak_lr * (step + 1) as f64 / self.warmup_steps as f64);
@@ -284,6 +411,15 @@ impl LrSchedule {
                 })?;
                 gamma.powi(k)
             }
+            Decay::Exponential { gamma } => {
+                let k = i32::try_from(step - self.warmup_steps).map_err(|_| {
+                    ScheduleError::Invalid(format!(
+                        "exponential decay exponent for step {step} does not fit an i32"
+                    ))
+                })?;
+                gamma.powi(k)
+            }
+            Decay::OneCycle { .. } => unreachable!("handled above"),
         };
         Ok(self.min_lr + (self.peak_lr - self.min_lr) * decay)
     }
@@ -302,6 +438,231 @@ impl LrSchedule {
             pairs.push(("decay", d));
         }
         obj(pairs)
+    }
+}
+
+/// Whether [`ReduceOnPlateau`] tracks a metric that should decrease (loss) or increase (accuracy).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlateauMode {
+    /// Metric improves when it decreases (e.g. validation loss).
+    Min,
+    /// Metric improves when it increases (e.g. validation accuracy).
+    Max,
+}
+
+/// How [`ReduceOnPlateau`] compares a new metric against the best seen so far.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThresholdMode {
+    /// Relative threshold: `best * (1 - threshold)` in `Min`, `best * (1 + threshold)` in `Max`.
+    Rel,
+    /// Absolute threshold: `best - threshold` in `Min`, `best + threshold` in `Max`.
+    Abs,
+}
+
+/// Configuration for [`ReduceOnPlateau`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ReduceOnPlateauConfig {
+    pub initial_lr: f64,
+    pub mode: PlateauMode,
+    pub factor: f64,
+    pub patience: u64,
+    pub threshold: f64,
+    pub threshold_mode: ThresholdMode,
+    pub cooldown: u64,
+    pub min_lr: f64,
+    pub eps: f64,
+}
+
+impl ReduceOnPlateauConfig {
+    /// Default configuration matching PyTorch's `ReduceLROnPlateau`:
+    /// `mode = Min`, `factor = 0.1`, `patience = 10`, `threshold = 1e-4`,
+    /// `threshold_mode = Rel`, `cooldown = 0`, `min_lr = 0.0`, `eps = 1e-8`.
+    pub fn new(initial_lr: f64) -> Self {
+        Self {
+            initial_lr,
+            mode: PlateauMode::Min,
+            factor: 0.1,
+            patience: 10,
+            threshold: 1e-4,
+            threshold_mode: ThresholdMode::Rel,
+            cooldown: 0,
+            min_lr: 0.0,
+            eps: 1e-8,
+        }
+    }
+
+    pub fn with_mode(mut self, mode: PlateauMode) -> Self {
+        self.mode = mode;
+        self
+    }
+
+    pub fn with_factor(mut self, factor: f64) -> Self {
+        self.factor = factor;
+        self
+    }
+
+    pub fn with_patience(mut self, patience: u64) -> Self {
+        self.patience = patience;
+        self
+    }
+
+    pub fn with_threshold(mut self, threshold: f64) -> Self {
+        self.threshold = threshold;
+        self
+    }
+
+    pub fn with_threshold_mode(mut self, threshold_mode: ThresholdMode) -> Self {
+        self.threshold_mode = threshold_mode;
+        self
+    }
+
+    pub fn with_cooldown(mut self, cooldown: u64) -> Self {
+        self.cooldown = cooldown;
+        self
+    }
+
+    pub fn with_min_lr(mut self, min_lr: f64) -> Self {
+        self.min_lr = min_lr;
+        self
+    }
+
+    pub fn with_eps(mut self, eps: f64) -> Self {
+        self.eps = eps;
+        self
+    }
+}
+
+/// Metric-driven learning-rate scheduler that reduces the rate by `factor` when a monitored
+/// metric stops improving for `patience + 1` consecutive observations.
+///
+/// Mirrors PyTorch's `torch.optim.lr_scheduler.ReduceLROnPlateau`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ReduceOnPlateau {
+    config: ReduceOnPlateauConfig,
+    lr: f64,
+    best: Option<f64>,
+    num_bad_epochs: u64,
+    cooldown_counter: u64,
+}
+
+impl ReduceOnPlateau {
+    /// Validate `config` and construct a new [`ReduceOnPlateau`] scheduler.
+    pub fn new(config: ReduceOnPlateauConfig) -> Result<Self, ScheduleError> {
+        let bad = |m: String| Err(ScheduleError::Invalid(m));
+        if !(config.initial_lr.is_finite() && config.initial_lr > 0.0) {
+            return bad(format!(
+                "reduce_on_plateau: initial_lr must be finite and positive, got {}",
+                config.initial_lr
+            ));
+        }
+        if !(config.factor.is_finite() && config.factor > 0.0 && config.factor < 1.0) {
+            return bad(format!(
+                "reduce_on_plateau: factor must be finite and in (0, 1), got {}",
+                config.factor
+            ));
+        }
+        if !(config.threshold.is_finite() && config.threshold >= 0.0) {
+            return bad(format!(
+                "reduce_on_plateau: threshold must be finite and non-negative, got {}",
+                config.threshold
+            ));
+        }
+        if !(config.min_lr.is_finite()
+            && config.min_lr >= 0.0
+            && config.min_lr <= config.initial_lr)
+        {
+            return bad(format!(
+                "reduce_on_plateau: min_lr must be finite and in [0, initial_lr], got {}",
+                config.min_lr
+            ));
+        }
+        if !(config.eps.is_finite() && config.eps >= 0.0) {
+            return bad(format!(
+                "reduce_on_plateau: eps must be finite and non-negative, got {}",
+                config.eps
+            ));
+        }
+        Ok(Self {
+            lr: config.initial_lr,
+            config,
+            best: None,
+            num_bad_epochs: 0,
+            cooldown_counter: 0,
+        })
+    }
+
+    /// The current learning rate.
+    pub fn current_lr(&self) -> f64 {
+        self.lr
+    }
+
+    /// The best metric value observed so far, or `None` before the first [`Self::step`].
+    pub fn best(&self) -> Option<f64> {
+        self.best
+    }
+
+    /// Number of consecutive non-improving observations since the last improvement or reduction.
+    pub fn num_bad_epochs(&self) -> u64 {
+        self.num_bad_epochs
+    }
+
+    /// Remaining cooldown steps before normal patience counting resumes.
+    pub fn cooldown_counter(&self) -> u64 {
+        self.cooldown_counter
+    }
+
+    /// Configuration this scheduler was created with.
+    pub fn config(&self) -> ReduceOnPlateauConfig {
+        self.config
+    }
+
+    fn is_better(&self, metric: f64, best: f64) -> bool {
+        match (self.config.mode, self.config.threshold_mode) {
+            (PlateauMode::Min, ThresholdMode::Rel) => metric < best * (1.0 - self.config.threshold),
+            (PlateauMode::Min, ThresholdMode::Abs) => metric < best - self.config.threshold,
+            (PlateauMode::Max, ThresholdMode::Rel) => metric > best * (1.0 + self.config.threshold),
+            (PlateauMode::Max, ThresholdMode::Abs) => metric > best + self.config.threshold,
+        }
+    }
+
+    /// Record a new scalar metric observation and return the resulting learning rate.
+    ///
+    /// Refuses non-finite metrics (`NaN` or `±Inf`) without mutating state.
+    pub fn step(&mut self, metric: f64) -> Result<f64, ScheduleError> {
+        if !metric.is_finite() {
+            return Err(ScheduleError::Invalid(format!(
+                "reduce_on_plateau: metric must be finite, got {metric}"
+            )));
+        }
+        match self.best {
+            None => {
+                self.best = Some(metric);
+                self.num_bad_epochs = 0;
+            }
+            Some(best) if self.is_better(metric, best) => {
+                self.best = Some(metric);
+                self.num_bad_epochs = 0;
+            }
+            Some(_) => {
+                self.num_bad_epochs += 1;
+            }
+        }
+
+        if self.cooldown_counter > 0 {
+            self.cooldown_counter -= 1;
+            self.num_bad_epochs = 0;
+        }
+
+        if self.num_bad_epochs > self.config.patience {
+            let new_lr = (self.lr * self.config.factor).max(self.config.min_lr);
+            if self.lr - new_lr > self.config.eps {
+                self.lr = new_lr;
+            }
+            self.cooldown_counter = self.config.cooldown;
+            self.num_bad_epochs = 0;
+        }
+
+        Ok(self.lr)
     }
 }
 

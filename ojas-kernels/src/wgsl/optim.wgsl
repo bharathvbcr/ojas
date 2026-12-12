@@ -16,6 +16,7 @@
 @group(0) @binding(7) var<storage, read_write> y2: array<f32>;
 @group(0) @binding(8) var<storage, read_write> status: array<atomic<u32>>;
 @group(0) @binding(9) var<storage, read> status_in: array<u32>;
+@group(0) @binding(10) var<storage, read_write> y3: array<f32>;
 
 // Words: 0 n, 1 step_size, 2 sqrt(bias_correction2), 3 eps, 4 the lerp
 // high-weight coefficient 1f - f32(1 - beta1) (torch's `1 - weight` in f32,
@@ -202,4 +203,201 @@ fn muon_commit(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw
     }
     y0[i] = x0[i];
     y1[i] = x1[i];
+}
+
+// SGD: words 0 n, 1 lr, 2 momentum, 3 one_minus_dampening, 4 weight_decay,
+// 5 flags (bit 0 has_wd, bit 1 use_mom, bit 2 init_mom, bit 3 nesterov).
+// x0 = grad, y0 = param, y1 = momentum_buf (or dummy when !use_mom).
+struct SgdOut { p: f32, b: f32, bad: bool, }
+
+fn sgd_elem(i: u32) -> SgdOut {
+    let flags = pw(5u);
+    let has_wd = (flags & 1u) != 0u;
+    let use_mom = (flags & 2u) != 0u;
+    let init_mom = (flags & 4u) != 0u;
+    let nesterov = (flags & 8u) != 0u;
+    let g = x0[i];
+    let p0 = y0[i];
+    var dp = g;
+    if (has_wd) {
+        dp = g + pf(4u) * p0;
+    }
+    var b = 0.0;
+    var bad = nonfinite(p0) || nonfinite(g) || nonfinite(dp);
+    if (use_mom) {
+        let b0 = y1[i];
+        bad = bad || nonfinite(b0);
+        if (init_mom) {
+            b = dp;
+        } else {
+            b = pf(2u) * b0 + pf(3u) * dp;
+        }
+        bad = bad || nonfinite(b);
+        if (nesterov) {
+            dp = dp + pf(2u) * b;
+        } else {
+            dp = b;
+        }
+        bad = bad || nonfinite(dp);
+    }
+    let p = p0 - pf(1u) * dp;
+    bad = bad || nonfinite(p);
+    return SgdOut(p, b, bad);
+}
+
+@compute @workgroup_size(256, 1, 1)
+fn sgd_check(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = flat_group(wg, nwg) * 256u + lid.x;
+    if (i >= pw(0u)) { return; }
+    if (sgd_elem(i).bad) {
+        atomicOr(&status[0], 1u);
+    }
+}
+
+@compute @workgroup_size(256, 1, 1)
+fn sgd_apply(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = flat_group(wg, nwg) * 256u + lid.x;
+    if (i >= pw(0u)) { return; }
+    if (status_in[0] != 0u) {
+        if (i == 0u) { raise(); }
+        return;
+    }
+    let o = sgd_elem(i);
+    y0[i] = o.p;
+    if ((pw(5u) & 2u) != 0u) {
+        y1[i] = o.b;
+    }
+}
+
+// Adam (coupled L2 weight decay): words 0 n, 1 step_size, 2 bc2_sqrt, 3 eps,
+// 4 lerp_high, 5 lerp_weight, 6 beta2, 7 one_minus_b2, 8 weight_decay,
+// 9 flags (bit 0 has_wd, bit 1 lerp_low).
+// x0 = grad, y0 = param, y1 = moment1, y2 = moment2.
+fn adam_l2_elem(i: u32) -> AdamOut {
+    let flags = pw(9u);
+    let has_wd = (flags & 1u) != 0u;
+    let g0 = x0[i];
+    let p0 = y0[i];
+    let m0 = y1[i];
+    let v0 = y2[i];
+    var g = g0;
+    if (has_wd) {
+        g = g0 + pf(8u) * p0;
+    }
+    var m: f32;
+    if ((flags & 2u) != 0u) {
+        m = m0 + pf(5u) * (g - m0);
+    } else {
+        m = g - (g - m0) * pf(4u);
+    }
+    let v = pf(6u) * v0 + pf(7u) * g * g;
+    let denom = sqrt(v) / pf(2u) + pf(3u);
+    let delta = (-pf(1u)) * m / denom;
+    var bad = nonfinite(p0) || nonfinite(g0) || nonfinite(m0) || nonfinite(v0)
+        || nonfinite(g) || nonfinite(m) || nonfinite(v) || nonfinite(denom) || nonfinite(delta);
+    var p = p0;
+    if (delta != 0.0) {
+        p = p0 + delta;
+        bad = bad || nonfinite(p);
+    }
+    return AdamOut(p, m, v, bad);
+}
+
+@compute @workgroup_size(256, 1, 1)
+fn adam_l2_check(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = flat_group(wg, nwg) * 256u + lid.x;
+    if (i >= pw(0u)) { return; }
+    if (adam_l2_elem(i).bad) {
+        atomicOr(&status[0], 1u);
+    }
+}
+
+@compute @workgroup_size(256, 1, 1)
+fn adam_l2_apply(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = flat_group(wg, nwg) * 256u + lid.x;
+    if (i >= pw(0u)) { return; }
+    if (status_in[0] != 0u) {
+        if (i == 0u) { raise(); }
+        return;
+    }
+    let o = adam_l2_elem(i);
+    y0[i] = o.p;
+    y1[i] = o.m;
+    y2[i] = o.v;
+}
+
+// RMSprop: words 0 n, 1 lr, 2 alpha, 3 one_minus_alpha, 4 eps, 5 weight_decay,
+// 6 momentum, 7 flags (bit 0 has_wd, bit 1 use_mom, bit 2 centered).
+// x0 = grad, y0 = param, y1 = square_avg, y2 = momentum_buf (or dummy), y3 = grad_avg (or dummy).
+struct RmspropOut { p: f32, v: f32, b: f32, ga: f32, bad: bool, }
+
+fn rmsprop_elem(i: u32) -> RmspropOut {
+    let flags = pw(7u);
+    let has_wd = (flags & 1u) != 0u;
+    let use_mom = (flags & 2u) != 0u;
+    let centered = (flags & 4u) != 0u;
+    let p0 = y0[i];
+    let g0 = x0[i];
+    let v0 = y1[i];
+    var ge = g0;
+    if (has_wd) {
+        ge = g0 + pf(5u) * p0;
+    }
+    let v = pf(2u) * v0 + pf(3u) * ge * ge;
+    var bad = nonfinite(p0) || nonfinite(g0) || nonfinite(v0) || nonfinite(ge) || nonfinite(v);
+    var ga = 0.0;
+    var avg: f32;
+    if (centered) {
+        let ga0 = y3[i];
+        bad = bad || nonfinite(ga0);
+        ga = pf(2u) * ga0 + pf(3u) * ge;
+        let diff = v - ga * ga;
+        let vari = select(diff, 0.0, diff < 0.0);
+        avg = sqrt(vari) + pf(4u);
+        bad = bad || nonfinite(ga) || nonfinite(avg);
+    } else {
+        avg = sqrt(v) + pf(4u);
+        bad = bad || nonfinite(avg);
+    }
+    var b = 0.0;
+    var p: f32;
+    if (use_mom) {
+        let b0 = y2[i];
+        bad = bad || nonfinite(b0);
+        b = pf(6u) * b0 + ge / avg;
+        p = p0 - pf(1u) * b;
+        bad = bad || nonfinite(b) || nonfinite(p);
+    } else {
+        p = p0 - pf(1u) * ge / avg;
+        bad = bad || nonfinite(p);
+    }
+    return RmspropOut(p, v, b, ga, bad);
+}
+
+@compute @workgroup_size(256, 1, 1)
+fn rmsprop_check(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = flat_group(wg, nwg) * 256u + lid.x;
+    if (i >= pw(0u)) { return; }
+    if (rmsprop_elem(i).bad) {
+        atomicOr(&status[0], 1u);
+    }
+}
+
+@compute @workgroup_size(256, 1, 1)
+fn rmsprop_apply(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = flat_group(wg, nwg) * 256u + lid.x;
+    if (i >= pw(0u)) { return; }
+    if (status_in[0] != 0u) {
+        if (i == 0u) { raise(); }
+        return;
+    }
+    let o = rmsprop_elem(i);
+    y0[i] = o.p;
+    y1[i] = o.v;
+    if ((pw(7u) & 2u) != 0u) {
+        y2[i] = o.b;
+    }
+    if ((pw(7u) & 4u) != 0u) {
+        y3[i] = o.ga;
+    }
 }

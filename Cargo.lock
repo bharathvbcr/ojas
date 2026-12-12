@@ -766,6 +766,8 @@ name = "ojas-train"
 version = "0.1.0"
 dependencies = [
  "ojas-core",
+ "ojas-cpu",
+ "ojas-device",
  "ojas-io",
 ]
 

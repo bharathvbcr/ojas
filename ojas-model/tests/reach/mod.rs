@@ -9,10 +9,10 @@
 use std::sync::Mutex;
 
 use ojas_core::{
-    with_backend_methods, AdamWConfig, AffineSpec, AttentionOpts, AutocastMode, Backend,
-    BackendCore, BackendFloat, BackendId, BackendInt, BackendModule, Budget, CeChunk, CeGrads,
-    Conv2dParams, ConvTranspose2dParams, DType, GdnInputs, MuonNs5Config, Numerics, OjasError,
-    OptimizerKind, Tensor,
+    with_backend_methods, AdamConfig, AdamWConfig, AffineSpec, AttentionOpts, AutocastMode,
+    Backend, BackendCore, BackendFloat, BackendId, BackendInt, BackendModule, Budget, CeChunk,
+    CeGrads, Conv2dParams, ConvTranspose2dParams, DType, GdnInputs, MuonNs5Config, Numerics,
+    OjasError, OptimizerKind, RmspropConfig, SgdConfig, Tensor,
 };
 
 /// A fold that keeps nothing: the call table only asks where `lend_host` went.
@@ -304,6 +304,15 @@ pub fn call<B: Backend + ?Sized>(b: &B, name: &str) -> Option<Result<(), OjasErr
             )
             .map(|_| ()),
         "adamw_step_batch" => b.adamw_step_batch(&mut [], 1, 1.0).map(|_| ()),
+        "sgd_step" => b
+            .sgd_step(&mut m, &t, None, 1, SgdConfig::new(1e-3))
+            .map(|_| ()),
+        "adam_step" => b
+            .adam_step(&mut m, &t, &mut m2, &mut m3, 1, AdamConfig::new(1e-3))
+            .map(|_| ()),
+        "rmsprop_step" => b
+            .rmsprop_step(&mut m, &t, &mut m2, None, None, RmspropConfig::new(1e-3))
+            .map(|_| ()),
         "muon_ns5_step" => b
             .muon_ns5_step(&mut m, &t, &mut m2, MuonNs5Config::nanolab_default())
             .map(|_| ()),

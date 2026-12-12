@@ -33,6 +33,7 @@ const REFUSED_ON_CPU_UNTIL_IMPLEMENTED: &[&str] = &[];
 /// not classified here.
 const OUTSIDE_THE_SAM_SET: &[&str] = &[
     "accumulate_grad",
+    "adam_step",
     "adamw_step",
     "adamw_step_scaled",
     "adamw_step_batch",
@@ -91,12 +92,14 @@ const OUTSIDE_THE_SAM_SET: &[&str] = &[
     "rms_qk_norm_backward",
     "rms_qk_norm_forward",
     "rms_qkv_norm_forward",
+    "rmsprop_step",
     "rope_half_split_backward",
     "rope_half_split_forward",
     "rope_partial_backward",
     "rope_partial_forward",
     "scale_grad",
     "scan_f32_grads",
+    "sgd_step",
     "sigmoid_backward",
     "sigmoid_forward",
     "silu_backward",

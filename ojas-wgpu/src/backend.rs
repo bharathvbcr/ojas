@@ -140,7 +140,7 @@ pub const WGPU_TOPK_MAX_K: usize = 1024;
 /// One fault bit per op, by index. The fault words hold a 128-bit mask
 /// ([`FAULT_OPS`]); `OP_NAMES` may grow to that many, and the build refuses
 /// more.
-const OP_NAMES: [&str; 102] = [
+const OP_NAMES: [&str; 105] = [
     "embedding_forward",
     "embedding_backward",
     "linear_forward",
@@ -243,6 +243,9 @@ const OP_NAMES: [&str; 102] = [
     "interpolate_bilinear_backward",
     "rope_interleaved_forward",
     "rope_interleaved_backward",
+    "sgd_step",
+    "adam_step",
+    "rmsprop_step",
 ];
 
 const _: () = assert!(
@@ -365,6 +368,9 @@ const BILINEAR_F: Op = Op(98);
 const BILINEAR_B: Op = Op(99);
 const ROPE_INT_F: Op = Op(100);
 const ROPE_INT_B: Op = Op(101);
+const SGD_OP: Op = Op(102);
+const ADAM_L2_OP: Op = Op(103);
+const RMSPROP_OP: Op = Op(104);
 
 const fn k(module: WgslModule, entry: &'static str, slots: &'static [Slot]) -> Kernel {
     Kernel {
@@ -561,6 +567,20 @@ const _: () = assert!(
 );
 const ADAM_CHECK: Kernel = k(Optim, "adam_check", &[R(2), W(5), W(6), W(7), W(8)]);
 const ADAM_APPLY: Kernel = k(Optim, "adam_apply", &[R(2), W(5), W(6), W(7), R(9)]);
+const SGD_CHECK: Kernel = k(Optim, "sgd_check", &[R(2), W(5), W(6), W(8)]);
+const SGD_APPLY: Kernel = k(Optim, "sgd_apply", &[R(2), W(5), W(6), R(9)]);
+const ADAM_L2_CHECK: Kernel = k(Optim, "adam_l2_check", &[R(2), W(5), W(6), W(7), W(8)]);
+const ADAM_L2_APPLY: Kernel = k(Optim, "adam_l2_apply", &[R(2), W(5), W(6), W(7), R(9)]);
+const RMSPROP_CHECK: Kernel = k(
+    Optim,
+    "rmsprop_check",
+    &[R(2), W(5), W(6), W(7), W(8), W(10)],
+);
+const RMSPROP_APPLY: Kernel = k(
+    Optim,
+    "rmsprop_apply",
+    &[R(2), W(5), W(6), W(7), R(9), W(10)],
+);
 const MUON_MOMENTUM: Kernel = k(Optim, "muon_momentum", &[R(2), R(3), W(5), W(6)]);
 const MUON_NORMALIZE: Kernel = k(Optim, "muon_normalize", &[R(2), W(5), R(9)]);
 const MUON_LINCOMB: Kernel = k(Optim, "muon_lincomb", &[R(2), R(3), W(5)]);
@@ -2715,6 +2735,9 @@ pub const WGPU_SUPPORTED_OPS: &[&str] = &[
     "adamw_step",
     "adamw_step_batch",
     "muon_ns5_step",
+    "sgd_step",
+    "adam_step",
+    "rmsprop_step",
     "sync",
     "accumulate_grad",
     "linear_accumulate",
@@ -4244,6 +4267,187 @@ impl BackendModule for WgpuBackend {
         grad_scale: f32,
     ) -> Result<(), OjasError> {
         ojas_core::adamw_step_batch_via_scale_grad(self, entries, step, grad_scale)
+    }
+
+    fn sgd_step(
+        &self,
+        param: &mut Tensor,
+        grad: &Tensor,
+        momentum_buf: Option<&mut Tensor>,
+        step: u64,
+        config: ojas_core::SgdConfig,
+    ) -> Result<(), OjasError> {
+        let op = SGD_OP;
+        let n = ojas_core::sgd_step_dims(param, grad, momentum_buf.as_deref())?;
+        self.placed(op, param)?;
+        let gv = self.placed(op, grad)?;
+        if let Some(buf) = momentum_buf.as_deref() {
+            self.placed(op, buf)?;
+        }
+        ojas_core::check_sgd(config, momentum_buf.is_some())?;
+        let grid = self.lanes(n)?;
+        let use_mom = config.momentum != 0.0;
+        let flags = u32::from(config.weight_decay != 0.0)
+            | (u32::from(use_mom) << 1)
+            | (u32::from(step == 0) << 2)
+            | (u32::from(config.nesterov) << 3);
+        let words = [
+            u(op, n)?,
+            (config.lr as f32).to_bits(),
+            (config.momentum as f32).to_bits(),
+            ((1.0 - config.dampening) as f32).to_bits(),
+            (config.weight_decay as f32).to_bits(),
+            flags,
+        ];
+        let pb = exclusive(op, param)?;
+        let mb = if use_mom {
+            Some(exclusive(op, momentum_buf.expect("checked"))?)
+        } else {
+            None
+        };
+        self.refuse_if_pending()?;
+        let mut job = self.job(op);
+        let gb = bind(op, &mut job, &gv)?;
+        let status = job.scratch(16)?;
+        job.clear(&status);
+        let dummy = if mb.is_none() {
+            Some(job.scratch(4)?)
+        } else {
+            None
+        };
+        let mb_ref = mb.as_ref().or(dummy.as_ref()).expect("bound");
+        job.dispatch(&SGD_CHECK, &words, &[&gb, &pb, mb_ref, &status], grid)?;
+        job.dispatch(&SGD_APPLY, &words, &[&gb, &pb, mb_ref, &status], grid)?;
+        job.commit()
+    }
+
+    fn adam_step(
+        &self,
+        param: &mut Tensor,
+        grad: &Tensor,
+        moment1: &mut Tensor,
+        moment2: &mut Tensor,
+        step: u64,
+        config: ojas_core::AdamConfig,
+    ) -> Result<(), OjasError> {
+        let op = ADAM_L2_OP;
+        let n = ojas_core::adam_step_dims(param, grad, moment1, moment2)?;
+        self.placed(op, param)?;
+        let gv = self.placed(op, grad)?;
+        self.placed(op, moment1)?;
+        self.placed(op, moment2)?;
+        let s = AdamWScalars::from_adam(config, step)?;
+        let grid = self.lanes(n)?;
+        let flags = u32::from(config.weight_decay != 0.0) | (u32::from(s.lerp_low_f32()) << 1);
+        let words = [
+            u(op, n)?,
+            (s.step_size as f32).to_bits(),
+            (s.bc2_sqrt as f32).to_bits(),
+            (s.eps as f32).to_bits(),
+            s.lerp_high_f32().to_bits(),
+            s.lerp_weight_f32().to_bits(),
+            (s.beta2 as f32).to_bits(),
+            (s.one_minus_b2 as f32).to_bits(),
+            (config.weight_decay as f32).to_bits(),
+            flags,
+        ];
+        let pb = exclusive(op, param)?;
+        let mb = exclusive(op, moment1)?;
+        let vb = exclusive(op, moment2)?;
+        self.refuse_if_pending()?;
+        let mut job = self.job(op);
+        let gb = bind(op, &mut job, &gv)?;
+        let status = job.scratch(16)?;
+        job.clear(&status);
+        job.dispatch(&ADAM_L2_CHECK, &words, &[&gb, &pb, &mb, &vb, &status], grid)?;
+        job.dispatch(&ADAM_L2_APPLY, &words, &[&gb, &pb, &mb, &vb, &status], grid)?;
+        job.commit()
+    }
+
+    fn rmsprop_step(
+        &self,
+        param: &mut Tensor,
+        grad: &Tensor,
+        square_avg: &mut Tensor,
+        momentum_buf: Option<&mut Tensor>,
+        grad_avg: Option<&mut Tensor>,
+        config: ojas_core::RmspropConfig,
+    ) -> Result<(), OjasError> {
+        let op = RMSPROP_OP;
+        let n = ojas_core::rmsprop_step_dims(
+            param,
+            grad,
+            square_avg,
+            momentum_buf.as_deref(),
+            grad_avg.as_deref(),
+        )?;
+        self.placed(op, param)?;
+        let gv = self.placed(op, grad)?;
+        self.placed(op, square_avg)?;
+        if let Some(buf) = momentum_buf.as_deref() {
+            self.placed(op, buf)?;
+        }
+        if let Some(ga) = grad_avg.as_deref() {
+            self.placed(op, ga)?;
+        }
+        ojas_core::check_rmsprop(config, momentum_buf.is_some(), grad_avg.is_some())?;
+        let grid = self.lanes(n)?;
+        let use_mom = config.momentum > 0.0;
+        let flags = u32::from(config.weight_decay != 0.0)
+            | (u32::from(use_mom) << 1)
+            | (u32::from(config.centered) << 2);
+        let words = [
+            u(op, n)?,
+            (config.lr as f32).to_bits(),
+            (config.alpha as f32).to_bits(),
+            ((1.0 - config.alpha) as f32).to_bits(),
+            (config.eps as f32).to_bits(),
+            (config.weight_decay as f32).to_bits(),
+            (config.momentum as f32).to_bits(),
+            flags,
+        ];
+        let pb = exclusive(op, param)?;
+        let vb = exclusive(op, square_avg)?;
+        let mb = if use_mom {
+            Some(exclusive(op, momentum_buf.expect("checked"))?)
+        } else {
+            None
+        };
+        let gab = if config.centered {
+            Some(exclusive(op, grad_avg.expect("checked"))?)
+        } else {
+            None
+        };
+        self.refuse_if_pending()?;
+        let mut job = self.job(op);
+        let gb = bind(op, &mut job, &gv)?;
+        let status = job.scratch(16)?;
+        job.clear(&status);
+        let dummy_m = if mb.is_none() {
+            Some(job.scratch(4)?)
+        } else {
+            None
+        };
+        let dummy_g = if gab.is_none() {
+            Some(job.scratch(4)?)
+        } else {
+            None
+        };
+        let mb_ref = mb.as_ref().or(dummy_m.as_ref()).expect("bound");
+        let gab_ref = gab.as_ref().or(dummy_g.as_ref()).expect("bound");
+        job.dispatch(
+            &RMSPROP_CHECK,
+            &words,
+            &[&gb, &pb, &vb, mb_ref, &status, gab_ref],
+            grid,
+        )?;
+        job.dispatch(
+            &RMSPROP_APPLY,
+            &words,
+            &[&gb, &pb, &vb, mb_ref, &status, gab_ref],
+            grid,
+        )?;
+        job.commit()
     }
 
     /// Newton-Schulz with the CPU reference's semantics: Nesterov
