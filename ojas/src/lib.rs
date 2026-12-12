@@ -68,12 +68,14 @@ pub mod cpu {
     };
 }
 
-/// Curated token bin, image dataset, sampler, RNG, and BPE tokenizer APIs.
+/// Curated token bin, dataset, dataloader, image dataset, sampler, RNG, and BPE tokenizer APIs.
 pub mod data {
     pub use ojas_data::{
-        load_hf_gpt2, load_hf_gpt2_dir, Augment, AugmentDraw, Batch, BatchSampler, BinLayout, Bpe,
-        BpeBuilder, CounterRng, DataError, ImageBatchSampler, ImageError, ImageSamplerConfig,
-        ImageSet, Normalization, SamplerConfig, SamplerRngState, TokenBin, TokenWidth,
+        load_hf_gpt2, load_hf_gpt2_dir, load_npy_tensor, stack_tensors, Augment, AugmentDraw,
+        Batch, BatchSampler, BinLayout, Bpe, BpeBuilder, Collate, CounterRng, DataError,
+        DataLoader, DataLoaderConfig, Dataset, DatasetError, DefaultCollate, ImageBatchSampler,
+        ImageDataset, ImageError, ImageSamplerConfig, ImageSet, Normalization, SamplerConfig,
+        SamplerRngState, TensorDataset, TokenBin, TokenWidth,
     };
 }
 
@@ -133,7 +135,11 @@ pub mod prelude {
         CosineSchedule, CpuBackend, GradAccumulator, HybridOptimizer, HybridParam, OptimGroup,
         WsdSchedule,
     };
-    pub use ojas_data::{Batch, BatchSampler, Bpe, CounterRng, DataError, SamplerConfig, TokenBin};
+    pub use ojas_data::{
+        load_npy_tensor, stack_tensors, Batch, BatchSampler, Bpe, Collate, CounterRng, DataError,
+        DataLoader, DataLoaderConfig, Dataset, DatasetError, DefaultCollate, ImageDataset,
+        SamplerConfig, TensorDataset, TokenBin,
+    };
     pub use ojas_io::{
         read_checkpoint, write_checkpoint, CheckpointView, IoError, SafeTensorsWriter,
     };
