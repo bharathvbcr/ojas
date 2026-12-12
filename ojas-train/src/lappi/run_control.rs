@@ -319,6 +319,15 @@ impl Default for ConsumedPrefix {
     }
 }
 
+/// One part folded into [`ConsumedPrefix::fold_parts`], without intermediate byte buffers.
+#[derive(Clone, Copy, Debug)]
+pub enum FoldPart<'a> {
+    /// Raw bytes, hashed as-is with their byte length prefix.
+    Bytes(&'a [u8]),
+    /// `u32` words streamed directly as little-endian bytes into SHA-256 with byte length `words.len() * 4`.
+    U32Le(&'a [u32]),
+}
+
 impl ConsumedPrefix {
     /// An empty prefix, seeded with the domain string.
     pub fn new() -> Self {
@@ -344,12 +353,40 @@ impl ConsumedPrefix {
 
     /// `ConsumedPrefix.fold(*parts)`: every part length-prefixed, the count first.
     pub fn fold(&mut self, parts: &[&[u8]]) {
-        let mut head = vec![0u8];
-        head.extend_from_slice(&(parts.len() as u32).to_be_bytes());
+        let mut head = [0u8; 5];
+        head[1..5].copy_from_slice(&(parts.len() as u32).to_be_bytes());
         self.hasher.update(&head);
         for p in parts {
             self.hasher.update(&(p.len() as u64).to_be_bytes());
             self.hasher.update(p);
+        }
+        self.n += 1;
+    }
+
+    /// Like [`Self::fold`], streaming [`FoldPart::U32Le`] words directly into SHA-256 through a
+    /// fixed stack buffer so callers do not allocate a temporary byte vector per batch.
+    pub fn fold_parts(&mut self, parts: &[FoldPart<'_>]) {
+        let mut head = [0u8; 5];
+        head[1..5].copy_from_slice(&(parts.len() as u32).to_be_bytes());
+        self.hasher.update(&head);
+        for part in parts {
+            match part {
+                FoldPart::Bytes(p) => {
+                    self.hasher.update(&(p.len() as u64).to_be_bytes());
+                    self.hasher.update(p);
+                }
+                FoldPart::U32Le(words) => {
+                    let byte_len = (words.len() as u64) * 4;
+                    self.hasher.update(&byte_len.to_be_bytes());
+                    let mut buf = [0u8; 1024];
+                    for chunk in words.chunks(256) {
+                        for (dst, &w) in buf.as_chunks_mut::<4>().0.iter_mut().zip(chunk) {
+                            *dst = w.to_le_bytes();
+                        }
+                        self.hasher.update(&buf[..chunk.len() * 4]);
+                    }
+                }
+            }
         }
         self.n += 1;
     }

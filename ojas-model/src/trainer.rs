@@ -343,8 +343,7 @@ pub struct Trainer<B: Backend> {
     pub(crate) slots: Vec<Slot>,
     pub(crate) rope: Rope,
     pub(crate) step: u64,
-    pub(crate) bin: TokenBin,
-    pub(crate) sampler: SamplerConfig,
+    pub(crate) batch_sampler: BatchSampler<'static>,
     pub(crate) cursor: DataCursor,
     /// Set once an optimizer, sync or settle error left the parameters
     /// partly updated; read through [`Trainer::state`]. Atomic so a `&self`
@@ -598,6 +597,7 @@ impl<B: Backend> Trainer<B> {
     ) -> Result<Self, OjasError> {
         let rope = Rope::new(&spec, cfg.seq_len, backend.budget())?.upload(&backend)?;
         let optimizer_scratch = optimizer_scratch(&backend, slots.iter().map(|s| &s.info))?;
+        let batch_sampler = BatchSampler::resume_owned(bin, sampler, cursor).map_err(data_error)?;
         Ok(Self {
             spec,
             cfg,
@@ -605,8 +605,7 @@ impl<B: Backend> Trainer<B> {
             slots,
             rope,
             step,
-            bin,
-            sampler,
+            batch_sampler,
             cursor,
             poisoned: AtomicBool::new(false),
             poison_cause: OnceLock::new(),
@@ -760,13 +759,22 @@ impl<B: Backend> Trainer<B> {
     pub fn step(&mut self) -> Result<StepReport, OjasError> {
         self.ready_settled()?;
         let before = self.step;
-        let mut sampler = BatchSampler::resume(&self.bin, self.sampler.clone(), self.cursor)
-            .map_err(data_error)?;
+        if self.batch_sampler.cursor() != self.cursor {
+            self.batch_sampler
+                .reposition(self.cursor)
+                .map_err(data_error)?;
+        }
         let mut batches = Vec::with_capacity(self.cfg.accum);
         for _ in 0..self.cfg.accum {
-            batches.push(sampler.next_batch().map_err(data_error)?);
+            match self.batch_sampler.next_batch() {
+                Ok(batch) => batches.push(batch),
+                Err(err) => {
+                    let _ = self.batch_sampler.reposition(self.cursor);
+                    return Err(data_error(err));
+                }
+            }
         }
-        let after = sampler.cursor();
+        let after = self.batch_sampler.cursor();
         match self.run(&batches) {
             Ok(report) => {
                 self.cursor = after;
@@ -783,11 +791,13 @@ impl<B: Backend> Trainer<B> {
                     && self.cfg.on_nonfinite == NonFinitePolicy::SkipBatch
                     && matches!(err, OjasError::NonFinite { .. });
                 if !skippable {
+                    let _ = self.batch_sampler.reposition(self.cursor);
                     return Err(err);
                 }
                 if self.consecutive_skips >= MAX_CONSECUTIVE_SKIPS {
                     // Skipping forever would hide a run that no longer
                     // trains: stop, keep the cursor, and say why.
+                    let _ = self.batch_sampler.reposition(self.cursor);
                     return Err(OjasError::OutOfRange {
                         op: "Trainer::step",
                         detail: format!(

@@ -29,7 +29,10 @@
 use crate::error::DataError;
 use crate::rng::CounterRng;
 use crate::tokens::TokenBin;
-use ojas_core::DataCursor;
+use ojas_core::{Budget, DataCursor, Reservation};
+use std::borrow::Cow;
+use std::sync::mpsc::{self, Receiver};
+use std::thread::{self, JoinHandle};
 
 /// Feistel rounds. Four rounds of a keyed bijection give a pseudorandom
 /// permutation (Luby-Rackoff); the round function is SplitMix64.
@@ -134,7 +137,7 @@ pub struct Batch {
 
 #[derive(Debug)]
 pub struct BatchSampler<'a> {
-    bin: &'a TokenBin,
+    bin: Cow<'a, TokenBin>,
     cfg: SamplerConfig,
     windows: u64,
     /// Bits per Feistel half.
@@ -158,6 +161,14 @@ impl<'a> BatchSampler<'a> {
     /// [`Self::windows_per_epoch`].
     pub fn resume(
         bin: &'a TokenBin,
+        cfg: SamplerConfig,
+        cursor: DataCursor,
+    ) -> Result<Self, DataError> {
+        Self::build(Cow::Borrowed(bin), cfg, cursor)
+    }
+
+    fn build(
+        bin: Cow<'a, TokenBin>,
         cfg: SamplerConfig,
         cursor: DataCursor,
     ) -> Result<Self, DataError> {
@@ -223,6 +234,25 @@ impl<'a> BatchSampler<'a> {
             shard: self.epoch,
             token_index: self.ordinal,
         }
+    }
+
+    /// Move the cursor to `cursor` in O(1) without reallocating the scratch buffers.
+    /// Refuses `cursor.token_index >= windows_per_epoch`.
+    pub fn reposition(&mut self, cursor: DataCursor) -> Result<(), DataError> {
+        if cursor.token_index >= self.windows {
+            return Err(DataError::new(format!(
+                "sampler: cursor window {} is past the {} windows of an epoch",
+                cursor.token_index, self.windows
+            )));
+        }
+        self.epoch = cursor.shard;
+        self.ordinal = cursor.token_index;
+        Ok(())
+    }
+
+    /// The underlying token bin.
+    pub fn bin(&self) -> &TokenBin {
+        self.bin.as_ref()
     }
 
     /// Token offset of the `ordinal`-th window of `epoch`.
@@ -315,5 +345,229 @@ impl<'a> BatchSampler<'a> {
             right = next;
         }
         (left << h) | right
+    }
+}
+
+impl BatchSampler<'static> {
+    /// Start at epoch 0, window 0, owning a [`TokenBin`] handle.
+    pub fn new_owned(bin: TokenBin, cfg: SamplerConfig) -> Result<Self, DataError> {
+        Self::resume_owned(bin, cfg, DataCursor::default())
+    }
+
+    /// Continue from `cursor`, owning a [`TokenBin`] handle so the sampler can be stored
+    /// in a long-lived struct or moved onto a worker thread.
+    pub fn resume_owned(
+        bin: TokenBin,
+        cfg: SamplerConfig,
+        cursor: DataCursor,
+    ) -> Result<Self, DataError> {
+        Self::build(Cow::Owned(bin), cfg, cursor)
+    }
+}
+
+/// One prefetched batch paired with its post-batch cursor and the [`Budget`] reservation
+/// covering its `x` and `y` buffers while queued.
+///
+/// `batch` is declared before `_reservation` so the `Vec`s drop before the charge is released.
+struct PrefetchedBatch {
+    batch: Batch,
+    next_cursor: DataCursor,
+    _reservation: Reservation,
+}
+
+/// Background prefetching wrapper around [`BatchSampler`].
+///
+/// A single safe-Rust worker thread runs [`BatchSampler::next_batch`] ahead of the training
+/// thread into a bounded [`std::sync::mpsc::sync_channel`]. Every queued batch is charged to
+/// `budget` via [`Reservation`] before allocation so host prefetch memory is strictly bounded
+/// and reflected in [`Budget::peak_bytes`].
+///
+/// [`Self::next_batch`] delivers `(Batch, DataCursor)` pairs in exact [`BatchSampler`] order
+/// so cursor advancement stays transactional on the training thread. Dropping the sampler
+/// closes the channel and joins the worker thread so every reservation is released before
+/// `drop` returns.
+type PrefetchRx = Receiver<Result<PrefetchedBatch, DataError>>;
+
+pub struct PrefetchSampler {
+    rx: Option<PrefetchRx>,
+    worker: Option<JoinHandle<()>>,
+    bin: TokenBin,
+    cfg: SamplerConfig,
+    cursor: DataCursor,
+    depth: usize,
+    budget: Budget,
+    batch_bytes: u64,
+    windows: u64,
+}
+
+impl PrefetchSampler {
+    /// Start prefetching from epoch 0, window 0 with at most `depth` batches in flight.
+    pub fn new(
+        bin: TokenBin,
+        cfg: SamplerConfig,
+        depth: usize,
+        budget: Budget,
+    ) -> Result<Self, DataError> {
+        Self::resume(bin, cfg, DataCursor::default(), depth, budget)
+    }
+
+    /// Start prefetching from `cursor` with at most `depth` batches in flight.
+    ///
+    /// Refuses `depth == 0`, invalid sampler configs or cursors, and a `budget` whose cap
+    /// cannot hold even one batch.
+    pub fn resume(
+        bin: TokenBin,
+        cfg: SamplerConfig,
+        cursor: DataCursor,
+        depth: usize,
+        budget: Budget,
+    ) -> Result<Self, DataError> {
+        if depth == 0 {
+            return Err(DataError::new("prefetch: depth must be at least 1"));
+        }
+        let sampler = BatchSampler::resume_owned(bin.clone(), cfg.clone(), cursor)?;
+        let windows = sampler.windows_per_epoch();
+        let batch_bytes = Self::batch_bytes(&cfg)?;
+        if batch_bytes > budget.cap_bytes() {
+            return Err(DataError::new(format!(
+                "prefetch: one batch needs {batch_bytes} bytes, above budget cap {}",
+                budget.cap_bytes()
+            )));
+        }
+        let (rx, worker) = Self::spawn_worker(sampler, depth, budget.clone(), batch_bytes)?;
+        Ok(Self {
+            rx: Some(rx),
+            worker: Some(worker),
+            bin,
+            cfg,
+            cursor,
+            depth,
+            budget,
+            batch_bytes,
+            windows,
+        })
+    }
+
+    fn batch_bytes(cfg: &SamplerConfig) -> Result<u64, DataError> {
+        let elems = u64::try_from(cfg.batch)
+            .ok()
+            .and_then(|b| {
+                u64::try_from(cfg.seq_len)
+                    .ok()
+                    .and_then(|t| b.checked_mul(t))
+            })
+            .ok_or_else(|| DataError::new("prefetch: batch * seq_len overflows u64"))?;
+        elems
+            .checked_mul(2 * std::mem::size_of::<u32>() as u64)
+            .ok_or_else(|| DataError::new("prefetch: batch byte size overflows u64"))
+    }
+
+    fn spawn_worker(
+        mut sampler: BatchSampler<'static>,
+        depth: usize,
+        budget: Budget,
+        batch_bytes: u64,
+    ) -> Result<(PrefetchRx, JoinHandle<()>), DataError> {
+        // Capacity `depth - 1` plus at most 1 item blocked in `tx.send` keeps total
+        // in-flight batches and active reservations strictly <= `depth`.
+        let (tx, rx) = mpsc::sync_channel::<Result<PrefetchedBatch, DataError>>(depth - 1);
+        let worker = thread::Builder::new()
+            .name("ojas-prefetch".to_string())
+            .spawn(move || loop {
+                let reservation = match budget.try_reserve(batch_bytes) {
+                    Ok(r) => r,
+                    Err(err) => {
+                        let _ = tx.send(Err(DataError::new(format!("prefetch budget: {err}"))));
+                        break;
+                    }
+                };
+                match sampler.next_batch() {
+                    Ok(batch) => {
+                        let item = PrefetchedBatch {
+                            batch,
+                            next_cursor: sampler.cursor(),
+                            _reservation: reservation,
+                        };
+                        if tx.send(Ok(item)).is_err() {
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        drop(reservation);
+                        let _ = tx.send(Err(err));
+                        break;
+                    }
+                }
+            })
+            .map_err(|e| DataError::new(format!("prefetch: failed to spawn worker: {e}")))?;
+        Ok((rx, worker))
+    }
+
+    fn stop_worker(&mut self) {
+        // Drop the receiver first so any blocked `tx.send` fails immediately and releases
+        // its reservation, then join the worker so no reservation survives past this call.
+        drop(self.rx.take());
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+
+    /// `W`, the windows in one epoch.
+    pub fn windows_per_epoch(&self) -> u64 {
+        self.windows
+    }
+
+    /// Cursor after the last batch delivered by [`Self::next_batch`], or the initial/repositioned
+    /// cursor if no batch has been delivered since.
+    pub fn cursor(&self) -> DataCursor {
+        self.cursor
+    }
+
+    /// Bytes charged to the [`Budget`] per queued batch.
+    pub fn batch_bytes_per_item(&self) -> u64 {
+        self.batch_bytes
+    }
+
+    /// Deliver the next `(Batch, DataCursor)` pair in exact [`BatchSampler`] order.
+    ///
+    /// On error the cursor does not move.
+    pub fn next_batch(&mut self) -> Result<(Batch, DataCursor), DataError> {
+        let rx = self
+            .rx
+            .as_ref()
+            .ok_or_else(|| DataError::new("prefetch: worker is stopped"))?;
+        let item = rx
+            .recv()
+            .map_err(|_| DataError::new("prefetch: worker channel closed unexpectedly"))??;
+        let PrefetchedBatch {
+            batch,
+            next_cursor,
+            _reservation,
+        } = item;
+        // Release the prefetch queue's reservation now that the consumer owns the batch.
+        drop(_reservation);
+        self.cursor = next_cursor;
+        Ok((batch, next_cursor))
+    }
+
+    /// Discard any queued batches and restart prefetching from `cursor`.
+    ///
+    /// Stops and joins the previous worker before spawning the new one so all prior
+    /// [`Budget`] reservations are released first.
+    pub fn reposition(&mut self, cursor: DataCursor) -> Result<(), DataError> {
+        let sampler = BatchSampler::resume_owned(self.bin.clone(), self.cfg.clone(), cursor)?;
+        self.stop_worker();
+        let (rx, worker) =
+            Self::spawn_worker(sampler, self.depth, self.budget.clone(), self.batch_bytes)?;
+        self.rx = Some(rx);
+        self.worker = Some(worker);
+        self.cursor = cursor;
+        Ok(())
+    }
+}
+
+impl Drop for PrefetchSampler {
+    fn drop(&mut self) {
+        self.stop_worker();
     }
 }

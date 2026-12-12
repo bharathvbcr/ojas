@@ -12,6 +12,7 @@ use crate::error::DataError;
 use std::fs::File;
 use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::Path;
+use std::sync::Arc;
 
 pub const FINEWEB_MAGIC: i32 = 20240520;
 pub const FINEWEB_VERSION: i32 = 1;
@@ -36,13 +37,13 @@ impl TokenWidth {
     }
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 enum TokenBacking {
-    File(File),
-    Memory(Vec<u8>),
+    File(Arc<File>),
+    Memory(Arc<[u8]>),
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct TokenBin {
     backing: TokenBacking,
     /// Byte offset of token 0.
@@ -76,7 +77,7 @@ impl TokenBin {
             bytes.extend_from_slice(&t.to_le_bytes());
         }
         Self {
-            backing: TokenBacking::Memory(bytes),
+            backing: TokenBacking::Memory(Arc::from(bytes)),
             data_offset: 0,
             len_tokens: tokens.len() as u64,
             width: TokenWidth::U16,
@@ -91,7 +92,7 @@ impl TokenBin {
             bytes.extend_from_slice(&t.to_le_bytes());
         }
         Self {
-            backing: TokenBacking::Memory(bytes),
+            backing: TokenBacking::Memory(Arc::from(bytes)),
             data_offset: 0,
             len_tokens: tokens.len() as u64,
             width: TokenWidth::U32,
@@ -168,7 +169,7 @@ impl TokenBin {
                     )));
                 }
                 Ok(Self {
-                    backing: TokenBacking::File(file),
+                    backing: TokenBacking::File(Arc::new(file)),
                     data_offset: 0,
                     len_tokens: len / bpt,
                     width,
@@ -237,7 +238,7 @@ impl TokenBin {
             )));
         }
         Ok(Self {
-            backing: TokenBacking::File(file),
+            backing: TokenBacking::File(Arc::new(file)),
             data_offset: FINEWEB_HEADER_BYTES,
             len_tokens: count_u,
             width,
@@ -258,6 +259,12 @@ impl TokenBin {
 
     pub fn bytes_per_token(&self) -> usize {
         self.width.bytes_per_token()
+    }
+
+    /// Byte offset of token 0 inside the underlying file (`0` for headerless bins,
+    /// [`FINEWEB_HEADER_BYTES`] for FineWeb bins).
+    pub fn data_offset(&self) -> u64 {
+        self.data_offset
     }
 
     /// Tokens starting at `index`, into `dst`.
@@ -287,7 +294,7 @@ impl TokenBin {
     /// [`TokenBin::read_into_u32`] reading through the caller's `raw` scratch, which is
     /// cleared and grown to the window's byte length and keeps its capacity for the next
     /// call, so a loop of reads allocates once.
-    pub(crate) fn read_into_u32_with(
+    pub fn read_into_u32_with(
         &self,
         index: u64,
         dst: &mut [u32],

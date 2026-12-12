@@ -9,7 +9,7 @@
 //! (`sum / rows`), so the group's loss (the plain mean of its micro-batches') is the per-token mean
 //! over the group and does not shrink with `accum`.
 
-use super::run_control::ConsumedPrefix;
+use super::run_control::{ConsumedPrefix, FoldPart};
 use super::trainer::{
     BatchCounts, ConsumedBatch, HostParams, MicroBatchPlan, MicroLoss, Objective, SequenceWork,
     TrainError,
@@ -56,10 +56,40 @@ impl WindowBatch {
             targets: ids[1..].to_vec(),
         })
     }
-}
 
-fn le_bytes(v: &[u32]) -> Vec<u8> {
-    v.iter().flat_map(|t| t.to_le_bytes()).collect()
+    /// Like [`Self::full`], reusing the caller's owned `ids` buffer for `tokens` so only
+    /// `targets` is allocated.
+    pub fn from_owned_full(index: u64, mut ids: Vec<u32>) -> Result<Self, TrainError> {
+        if ids.len() < 2 {
+            return Err(TrainError::Refused(format!(
+                "a window needs at least 2 ids (one fed, one target), got {}",
+                ids.len()
+            )));
+        }
+        let targets = ids[1..].to_vec();
+        ids.pop();
+        Ok(Self {
+            index,
+            tokens: ids,
+            targets,
+        })
+    }
+
+    /// Construct a batch directly from pre-built `tokens` and `targets` without cloning either.
+    pub fn from_parts(index: u64, tokens: Vec<u32>, targets: Vec<u32>) -> Result<Self, TrainError> {
+        if targets.is_empty() || targets.len() > tokens.len() {
+            return Err(TrainError::Refused(format!(
+                "batch {index}: {} targets for {} fed ids",
+                targets.len(),
+                tokens.len()
+            )));
+        }
+        Ok(Self {
+            index,
+            tokens,
+            targets,
+        })
+    }
 }
 
 impl ConsumedBatch for WindowBatch {
@@ -68,10 +98,10 @@ impl ConsumedBatch for WindowBatch {
     }
 
     fn fold_into(&self, prefix: &mut ConsumedPrefix) -> Result<(), TrainError> {
-        prefix.fold(&[
-            &self.index.to_be_bytes(),
-            &le_bytes(&self.tokens),
-            &le_bytes(&self.targets),
+        prefix.fold_parts(&[
+            FoldPart::Bytes(&self.index.to_be_bytes()),
+            FoldPart::U32Le(&self.tokens),
+            FoldPart::U32Le(&self.targets),
         ]);
         Ok(())
     }
@@ -94,6 +124,34 @@ impl NextToken {
         }
         Ok(Self { accum, rows: 0 })
     }
+
+    fn plan_parts(
+        &mut self,
+        index: u64,
+        tokens: Vec<u32>,
+        targets: Vec<u32>,
+    ) -> Result<MicroBatchPlan, TrainError> {
+        let rows = targets.len();
+        if rows == 0 || rows > tokens.len() {
+            return Err(TrainError::Refused(format!(
+                "batch {index}: {rows} targets for {} fed ids",
+                tokens.len()
+            )));
+        }
+        let rows_u32 = u32::try_from(rows)
+            .map_err(|_| TrainError::Refused(format!("batch {index}: {rows} rows")))?;
+        self.rows = rows;
+        Ok(MicroBatchPlan {
+            sequences: vec![SequenceWork {
+                tokens,
+                positions: (0..rows_u32).collect(),
+                targets,
+                hidden_at: Vec::new(),
+            }],
+            row_scale: 1.0 / (rows as f32 * self.accum as f32),
+            counts: BatchCounts::default(),
+        })
+    }
 }
 
 impl Objective for NextToken {
@@ -104,27 +162,11 @@ impl Objective for NextToken {
     }
 
     fn plan(&mut self, batch: &WindowBatch) -> Result<MicroBatchPlan, TrainError> {
-        let rows = batch.targets.len();
-        if rows == 0 || rows > batch.tokens.len() {
-            return Err(TrainError::Refused(format!(
-                "batch {}: {rows} targets for {} fed ids",
-                batch.index,
-                batch.tokens.len()
-            )));
-        }
-        let rows_u32 = u32::try_from(rows)
-            .map_err(|_| TrainError::Refused(format!("batch {}: {rows} rows", batch.index)))?;
-        self.rows = rows;
-        Ok(MicroBatchPlan {
-            sequences: vec![SequenceWork {
-                tokens: batch.tokens.clone(),
-                positions: (0..rows_u32).collect(),
-                targets: batch.targets.clone(),
-                hidden_at: Vec::new(),
-            }],
-            row_scale: 1.0 / (rows as f32 * self.accum as f32),
-            counts: BatchCounts::default(),
-        })
+        self.plan_parts(batch.index, batch.tokens.clone(), batch.targets.clone())
+    }
+
+    fn plan_owned(&mut self, batch: WindowBatch) -> Result<MicroBatchPlan, TrainError> {
+        self.plan_parts(batch.index, batch.tokens, batch.targets)
     }
 
     fn hidden_grad(
@@ -220,5 +262,34 @@ mod tests {
         a.fold_into(&mut pa).unwrap();
         b.fold_into(&mut pb).unwrap();
         assert_ne!(pa.hexdigest(), pb.hexdigest());
+    }
+
+    #[test]
+    fn from_owned_full_plan_owned_and_streaming_fold_match_reference() {
+        let ids: Vec<u32> = (0..600).map(|i| i * 3 + 7).collect();
+        let by_ref = WindowBatch::full(42, &ids).unwrap();
+        let owned = WindowBatch::from_owned_full(42, ids.clone()).unwrap();
+        assert_eq!(by_ref, owned);
+
+        // ConsumedPrefix::fold_parts must match ConsumedPrefix::fold bit-for-bit.
+        let mut via_parts = ConsumedPrefix::new();
+        owned.fold_into(&mut via_parts).unwrap();
+        let tok_bytes: Vec<u8> = by_ref.tokens.iter().flat_map(|t| t.to_le_bytes()).collect();
+        let tgt_bytes: Vec<u8> = by_ref
+            .targets
+            .iter()
+            .flat_map(|t| t.to_le_bytes())
+            .collect();
+        let mut via_bytes = ConsumedPrefix::new();
+        via_bytes.fold(&[&42u64.to_be_bytes(), &tok_bytes, &tgt_bytes]);
+        assert_eq!(via_parts.hexdigest(), via_bytes.hexdigest());
+        assert_eq!(via_parts.n_folded(), via_bytes.n_folded());
+
+        // NextToken::plan_owned must match NextToken::plan identically.
+        let mut o_ref = NextToken::new(4).unwrap();
+        let mut o_own = NextToken::new(4).unwrap();
+        let p_ref = o_ref.plan(&by_ref).unwrap();
+        let p_own = o_own.plan_owned(owned).unwrap();
+        assert_eq!(p_ref, p_own);
     }
 }
