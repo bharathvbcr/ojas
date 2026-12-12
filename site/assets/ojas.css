@@ -37,6 +37,11 @@
       outline-offset: 2px;
     }
 
+    .overflow-x-auto[tabindex="0"]:focus-visible {
+      outline: 2px solid #fda4af;
+      outline-offset: 2px;
+    }
+
     [data-doc-spy][aria-current="true"] {
       color: #fda4af;
       border-left: 2px solid #f43f5e;

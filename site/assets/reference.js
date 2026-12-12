@@ -69,6 +69,154 @@
     });
   }
 
+  // Keyboard focusability for horizontally overflowing regions.
+  var overflowSelector = '.prose-ojas .table-wrap, .prose-ojas .code pre, .prose-ojas details pre, .prose-ojas figure.diagram';
+  var overflowCandidates = Array.prototype.slice.call(document.querySelectorAll(overflowSelector));
+  var overflowManaged = typeof WeakMap === 'function' ? new WeakMap() : null;
+
+  function cleanText(s) {
+    return String(s || '').replace(/\s+/g, ' ').trim();
+  }
+
+  function headingText(h) {
+    if (!h) return '';
+    var clone = h.cloneNode(true);
+    var anchors = clone.querySelectorAll('.anchor');
+    for (var i = 0; i < anchors.length; i++) {
+      if (anchors[i].parentNode) anchors[i].parentNode.removeChild(anchors[i]);
+    }
+    return cleanText(clone.textContent);
+  }
+
+  function deriveOverflowLabel(el) {
+    var caption = el.querySelector('caption');
+    if (caption) {
+      var capText = cleanText(caption.textContent);
+      if (capText) return capText;
+    }
+    var parent = el.parentElement;
+    if (parent) {
+      var codeLang = parent.querySelector('.code-lang');
+      if (codeLang && codeLang.parentElement === parent) {
+        var lang = cleanText(codeLang.textContent);
+        if (lang) return lang + ' code';
+      }
+    }
+    var ownHeading = el.querySelector('h1, h2, h3, h4, h5, h6');
+    if (ownHeading) {
+      var ownText = headingText(ownHeading);
+      if (ownText) return ownText;
+    }
+    var cur = el;
+    while (cur && cur !== document.body) {
+      var prev = cur.previousElementSibling;
+      while (prev) {
+        if (/^H[1-6]$/.test(prev.tagName)) {
+          var prevText = headingText(prev);
+          if (prevText) return prevText;
+        }
+        var nested = prev.querySelectorAll('h1, h2, h3, h4, h5, h6');
+        if (nested.length) {
+          var nestedText = headingText(nested[nested.length - 1]);
+          if (nestedText) return nestedText;
+        }
+        prev = prev.previousElementSibling;
+      }
+      if (/^(MAIN|ARTICLE|SECTION)$/.test(cur.tagName)) break;
+      cur = cur.parentElement;
+    }
+    if (el.classList && el.classList.contains('diagram')) return 'Scrollable diagram';
+    if (el.tagName === 'PRE' || el.querySelector('pre')) return 'Scrollable code';
+    if ((el.classList && el.classList.contains('table-wrap')) || el.querySelector('table')) return 'Scrollable table';
+    return 'Scrollable content';
+  }
+
+  function getOverflowState(el) {
+    if (overflowManaged) {
+      var st = overflowManaged.get(el);
+      if (!st) {
+        st = { addedTabindex: false, addedRole: false, addedLabel: false, blurBound: false };
+        overflowManaged.set(el, st);
+      }
+      return st;
+    }
+    if (!el._ojasOverflowState) {
+      el._ojasOverflowState = { addedTabindex: false, addedRole: false, addedLabel: false, blurBound: false };
+    }
+    return el._ojasOverflowState;
+  }
+
+  function syncOverflowElement(el, fromBlur) {
+    var st = getOverflowState(el);
+    var hiddenInDetails = typeof el.closest === 'function' && !!el.closest('details:not([open])');
+    var overflowing = !hiddenInDetails && el.clientWidth > 0 && el.scrollWidth > el.clientWidth + 1;
+    if (overflowing) {
+      if (!el.hasAttribute('tabindex')) {
+        el.setAttribute('tabindex', '0');
+        st.addedTabindex = true;
+      }
+      if (!el.hasAttribute('role')) {
+        el.setAttribute('role', 'region');
+        st.addedRole = true;
+      }
+      if (!el.hasAttribute('aria-label') && !el.hasAttribute('aria-labelledby')) {
+        el.setAttribute('aria-label', deriveOverflowLabel(el));
+        st.addedLabel = true;
+      }
+      if (!st.blurBound) {
+        st.blurBound = true;
+        el.addEventListener('blur', function () { syncOverflowElement(el, true); });
+      }
+      return;
+    }
+    if (!fromBlur && document.activeElement === el) {
+      return;
+    }
+    if (st.addedTabindex) {
+      el.removeAttribute('tabindex');
+      st.addedTabindex = false;
+    }
+    if (st.addedRole) {
+      el.removeAttribute('role');
+      st.addedRole = false;
+    }
+    if (st.addedLabel) {
+      el.removeAttribute('aria-label');
+      st.addedLabel = false;
+    }
+  }
+
+  var overflowRaf = 0;
+  function syncAllOverflow() {
+    overflowRaf = 0;
+    overflowCandidates.forEach(function (el) { syncOverflowElement(el, false); });
+  }
+  function scheduleOverflowSync() {
+    if (typeof window.requestAnimationFrame === 'function') {
+      if (!overflowRaf) overflowRaf = window.requestAnimationFrame(syncAllOverflow);
+    } else {
+      syncAllOverflow();
+    }
+  }
+
+  if (overflowCandidates.length) {
+    syncAllOverflow();
+    if ('ResizeObserver' in window) {
+      var overflowRO = new ResizeObserver(function (entries) {
+        entries.forEach(function (entry) { syncOverflowElement(entry.target, false); });
+      });
+      overflowCandidates.forEach(function (el) { overflowRO.observe(el); });
+    }
+    window.addEventListener('resize', scheduleOverflowSync, { passive: true });
+    window.addEventListener('load', syncAllOverflow);
+    if (document.fonts && document.fonts.ready) {
+      document.fonts.ready.then(syncAllOverflow, function () {});
+    }
+    document.querySelectorAll('.prose-ojas details').forEach(function (det) {
+      det.addEventListener('toggle', scheduleOverflowSync);
+    });
+  }
+
   // Mermaid diagrams: loaded from cdnjs only on pages that have one. The pinned
   // version carries its SRI hash; if the script fails, the source text stays visible.
   var diagrams = document.querySelectorAll('pre.mermaid');
@@ -83,6 +231,8 @@
       window.mermaid.initialize({ startOnLoad: false, theme: 'dark', securityLevel: 'strict', fontFamily: 'Plus Jakarta Sans, system-ui, sans-serif' });
       window.mermaid.run({ nodes: Array.prototype.slice.call(diagrams) }).then(function () {
         document.querySelectorAll('figure.diagram').forEach(function (f) { f.classList.add('drawn'); });
+        syncAllOverflow();
+        scheduleOverflowSync();
       }).catch(function () {});
     };
     document.head.appendChild(s);
