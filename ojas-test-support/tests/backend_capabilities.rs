@@ -325,6 +325,7 @@ fn invoke_op<B: Backend + ?Sized>(
             }];
             b.adamw_step_batch(&mut entries, 1, 0.5)
         }
+        "check_grads_finite" => b.check_grads_finite(&[dev_t], Some(1.0e19)),
         "muon_ns5_step" => b
             .muon_ns5_step(&mut m, dev_t, &mut m2, MuonNs5Config::nanolab_default())
             .map(|_| ()),

@@ -276,3 +276,423 @@ fn backward_and_take_grads_avoids_shared_ownership_refusal() {
     // Verify backend budget is still healthy.
     assert!(backend.budget().live_bytes().unwrap() > 0);
 }
+
+#[derive(Debug)]
+struct MockDevBuf {
+    host: Tensor,
+    reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl ojas_core::DeviceBuffer for MockDevBuf {
+    fn backend(&self) -> ojas_core::BackendId {
+        ojas_core::BackendId::Wgpu
+    }
+    fn byte_len(&self) -> usize {
+        self.host.to_ne_bytes().unwrap().len()
+    }
+    fn read_bytes(&self, offset: usize, len: usize) -> Result<Vec<u8>, OjasError> {
+        self.reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let bytes = self.host.to_ne_bytes()?;
+        Ok(bytes[offset..offset + len].to_vec())
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+#[derive(Clone)]
+struct MockDeviceBackend {
+    cpu: CpuBackend,
+    budget: Budget,
+    reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    downloads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    syncs: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    finite_checks: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    adamw_batches: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl MockDeviceBackend {
+    fn new(budget: Budget) -> Self {
+        Self {
+            cpu: CpuBackend::with_threads(budget.clone(), 1).unwrap(),
+            budget,
+            reads: Default::default(),
+            downloads: Default::default(),
+            syncs: Default::default(),
+            finite_checks: Default::default(),
+            adamw_batches: Default::default(),
+        }
+    }
+
+    fn require_dev(&self, op: &'static str, t: &Tensor) -> Result<Tensor, OjasError> {
+        let Some(buf) = t.device_buffer() else {
+            return Err(OjasError::Placement {
+                op,
+                expected: Some(ojas_core::BackendId::Wgpu),
+                found: t.device(),
+            });
+        };
+        let Some(mb) = buf.as_any().downcast_ref::<MockDevBuf>() else {
+            return Err(OjasError::Placement {
+                op,
+                expected: Some(ojas_core::BackendId::Wgpu),
+                found: Some(buf.backend()),
+            });
+        };
+        if mb.host.dtype() == DType::F32 {
+            Tensor::from_f32(&mb.host.to_f32_vec()?, mb.host.shape(), &self.budget)
+        } else {
+            Ok(mb.host.clone())
+        }
+    }
+
+    fn wrap(&self, host: Tensor) -> Result<Tensor, OjasError> {
+        let shape = host.shape().to_vec();
+        let dtype = host.dtype();
+        Tensor::from_device(
+            std::sync::Arc::new(MockDevBuf {
+                host,
+                reads: std::sync::Arc::clone(&self.reads),
+            }),
+            &shape,
+            dtype,
+            &self.budget,
+        )
+    }
+}
+
+impl ojas_core::BackendCore for MockDeviceBackend {
+    fn id(&self) -> ojas_core::BackendId {
+        ojas_core::BackendId::Wgpu
+    }
+    fn budget(&self) -> &Budget {
+        &self.budget
+    }
+    fn upload(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
+        if tensor.device() == Some(ojas_core::BackendId::Wgpu) {
+            return Ok(tensor.clone());
+        }
+        self.wrap(tensor.clone())
+    }
+    fn download(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
+        self.downloads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.require_dev("download", tensor)
+    }
+    fn sync(&self) -> Result<(), OjasError> {
+        self.syncs
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+impl ojas_core::BackendFloat for MockDeviceBackend {
+    fn silu_forward(&self, _: &Tensor) -> Result<Tensor, OjasError> {
+        unreachable!()
+    }
+    fn silu_backward(&self, _: &Tensor, _: &Tensor) -> Result<Tensor, OjasError> {
+        unreachable!()
+    }
+    fn mul_forward(&self, _: &Tensor, _: &Tensor) -> Result<Tensor, OjasError> {
+        unreachable!()
+    }
+    fn mul_backward(
+        &self,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        unreachable!()
+    }
+    fn residual_add_forward(&self, _: &Tensor, _: &Tensor) -> Result<Tensor, OjasError> {
+        unreachable!()
+    }
+    fn residual_add_backward(
+        &self,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        unreachable!()
+    }
+    fn clip_grad_norm(&self, _: &mut [Tensor], _: f32) -> Result<f32, OjasError> {
+        unreachable!()
+    }
+}
+impl ojas_core::BackendInt for MockDeviceBackend {}
+
+impl ojas_core::BackendModule for MockDeviceBackend {
+    fn embedding_forward(&self, _: &Tensor, _: &Tensor) -> Result<Tensor, OjasError> {
+        unreachable!()
+    }
+    fn embedding_backward(&self, _: &Tensor, _: &Tensor, _: &Tensor) -> Result<Tensor, OjasError> {
+        unreachable!()
+    }
+    fn linear_forward(&self, _: &Tensor, _: &Tensor) -> Result<Tensor, OjasError> {
+        unreachable!()
+    }
+    fn linear_backward(
+        &self,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        unreachable!()
+    }
+    fn rms_norm_forward(&self, _: &Tensor, _: &Tensor, _: f32) -> Result<Tensor, OjasError> {
+        unreachable!()
+    }
+    fn rms_norm_backward(
+        &self,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+        _: f32,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        unreachable!()
+    }
+    fn rope_half_split_forward(
+        &self,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        unreachable!()
+    }
+    fn rope_half_split_backward(
+        &self,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        unreachable!()
+    }
+    fn rms_qk_norm_forward(
+        &self,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+        _: f32,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        unreachable!()
+    }
+    fn rms_qk_norm_backward(
+        &self,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+        _: f32,
+    ) -> Result<(Tensor, Tensor, Tensor, Tensor), OjasError> {
+        unreachable!()
+    }
+    fn causal_sdpa_forward(
+        &self,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+        _: Option<usize>,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        unreachable!()
+    }
+    fn causal_sdpa_backward(
+        &self,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+        _: Option<usize>,
+    ) -> Result<(Tensor, Tensor, Tensor), OjasError> {
+        unreachable!()
+    }
+    fn per_head_sigmoid_gate_forward(
+        &self,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        unreachable!()
+    }
+    fn per_head_sigmoid_gate_backward(
+        &self,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+    ) -> Result<ojas_core::PerHeadGateGrad, OjasError> {
+        unreachable!()
+    }
+    fn value_residual_blend_forward(
+        &self,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        unreachable!()
+    }
+    fn value_residual_blend_backward(
+        &self,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+    ) -> Result<ojas_core::ValueResidualGrad, OjasError> {
+        unreachable!()
+    }
+    fn cross_entropy_mean_forward(
+        &self,
+        _: &Tensor,
+        _: &Tensor,
+        _: Option<u32>,
+    ) -> Result<Tensor, OjasError> {
+        unreachable!()
+    }
+    fn cross_entropy_mean_backward(
+        &self,
+        _: &Tensor,
+        _: &Tensor,
+        _: Option<u32>,
+    ) -> Result<Tensor, OjasError> {
+        unreachable!()
+    }
+    fn muon_ns5_step(
+        &self,
+        _: &mut Tensor,
+        _: &Tensor,
+        _: &mut Tensor,
+        _: ojas_core::MuonNs5Config,
+    ) -> Result<(), OjasError> {
+        unreachable!()
+    }
+    fn adamw_step(
+        &self,
+        param: &mut Tensor,
+        grad: &Tensor,
+        moment1: &mut Tensor,
+        moment2: &mut Tensor,
+        step: u64,
+        config: AdamWConfig,
+    ) -> Result<(), OjasError> {
+        let mut p = self.require_dev("adamw_step", param)?;
+        let g = self.require_dev("adamw_step", grad)?;
+        let mut m1 = self.require_dev("adamw_step", moment1)?;
+        let mut m2 = self.require_dev("adamw_step", moment2)?;
+        self.cpu
+            .adamw_step(&mut p, &g, &mut m1, &mut m2, step, config)?;
+        *param = self.wrap(p)?;
+        *moment1 = self.wrap(m1)?;
+        *moment2 = self.wrap(m2)?;
+        Ok(())
+    }
+
+    fn adamw_step_batch(
+        &self,
+        entries: &mut [ojas_core::AdamWBatchEntry<'_>],
+        step: u64,
+        grad_scale: f32,
+    ) -> Result<(), OjasError> {
+        self.adamw_batches
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut ps = Vec::with_capacity(entries.len());
+        let mut gs = Vec::with_capacity(entries.len());
+        let mut m1s = Vec::with_capacity(entries.len());
+        let mut m2s = Vec::with_capacity(entries.len());
+        let mut cfgs = Vec::with_capacity(entries.len());
+        for e in entries.iter() {
+            ps.push(self.require_dev("adamw_step_batch", e.param)?);
+            gs.push(self.require_dev("adamw_step_batch", e.grad)?);
+            m1s.push(self.require_dev("adamw_step_batch", e.moment1)?);
+            m2s.push(self.require_dev("adamw_step_batch", e.moment2)?);
+            cfgs.push(e.config);
+        }
+        {
+            let mut cpu_entries: Vec<ojas_core::AdamWBatchEntry<'_>> = ps
+                .iter_mut()
+                .zip(m1s.iter_mut())
+                .zip(m2s.iter_mut())
+                .zip(gs.iter())
+                .zip(cfgs.iter())
+                .map(|((((p, m1), m2), g), &config)| ojas_core::AdamWBatchEntry {
+                    param: p,
+                    grad: g,
+                    moment1: m1,
+                    moment2: m2,
+                    config,
+                })
+                .collect();
+            self.cpu
+                .adamw_step_batch(&mut cpu_entries, step, grad_scale)?;
+        }
+        for (((e, p), m1), m2) in entries.iter_mut().zip(ps).zip(m1s).zip(m2s) {
+            *e.param = self.wrap(p)?;
+            *e.moment1 = self.wrap(m1)?;
+            *e.moment2 = self.wrap(m2)?;
+        }
+        Ok(())
+    }
+
+    fn check_grads_finite(&self, grads: &[&Tensor], max_abs: Option<f32>) -> Result<(), OjasError> {
+        self.finite_checks
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let host_grads: Vec<Tensor> = grads
+            .iter()
+            .map(|g| self.require_dev("check_grads_finite", g))
+            .collect::<Result<_, _>>()?;
+        let refs: Vec<&Tensor> = host_grads.iter().collect();
+        self.cpu.check_grads_finite(&refs, max_abs)
+    }
+}
+
+#[test]
+fn autograd_adamw_uses_device_finite_check_and_batched_step_with_zero_downloads() {
+    use ojas_core::BackendCore;
+    use std::sync::atomic::Ordering::Relaxed;
+
+    let budget = Budget::new(1 << 22);
+    let backend = MockDeviceBackend::new(budget.clone());
+
+    let mut p0 = backend
+        .upload(&Tensor::from_f32(&[1.0, -2.0, 0.5, 3.0], &[2, 2], &budget).unwrap())
+        .unwrap();
+    let mut p1 = backend
+        .upload(&Tensor::from_f32(&[-0.5, 1.5], &[2], &budget).unwrap())
+        .unwrap();
+    let g0 = backend
+        .upload(&Tensor::from_f32(&[0.1, -0.2, 0.3, -0.4], &[2, 2], &budget).unwrap())
+        .unwrap();
+    let g1 = backend
+        .upload(&Tensor::from_f32(&[-0.3, 0.2], &[2], &budget).unwrap())
+        .unwrap();
+
+    let mut optim = AdamW::new(backend.clone(), AdamWConfig::nanolab(1e-2, 1e-2));
+    optim.step(&mut [&mut p0, &mut p1], &[&g0, &g1]).unwrap();
+
+    assert_eq!(backend.downloads.load(Relaxed), 0);
+    assert_eq!(backend.reads.load(Relaxed), 0);
+    assert_eq!(backend.syncs.load(Relaxed), 0);
+    assert_eq!(backend.finite_checks.load(Relaxed), 1);
+    assert_eq!(backend.adamw_batches.load(Relaxed), 1);
+    assert_eq!(optim.step_count(0), Some(1));
+    assert_eq!(optim.step_count(1), Some(1));
+
+    // Non-finite / > GRAD_ABS_LIMIT leaves params untouched on device.
+    let snap0 = bits(&backend.download(&p0).unwrap());
+    let snap1 = bits(&backend.download(&p1).unwrap());
+    let bad_g1 = backend
+        .upload(&Tensor::from_f32(&[0.1, 1e20], &[2], &budget).unwrap())
+        .unwrap();
+    let err = optim.step(&mut [&mut p0, &mut p1], &[&g0, &bad_g1]);
+    assert!(matches!(err, Err(OjasError::NonFinite { .. })));
+    assert_eq!(bits(&backend.download(&p0).unwrap()), snap0);
+    assert_eq!(bits(&backend.download(&p1).unwrap()), snap1);
+    assert_eq!(optim.step_count(0), Some(1));
+    assert_eq!(optim.step_count(1), Some(1));
+}

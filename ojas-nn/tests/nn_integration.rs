@@ -695,3 +695,701 @@ fn seeded_host_constructors_deterministic_and_stream_independent() {
         Err(OjasError::CapacityExceeded { .. })
     ));
 }
+
+#[derive(Debug)]
+struct MockDevBuf {
+    host: Tensor,
+    reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl ojas_core::DeviceBuffer for MockDevBuf {
+    fn backend(&self) -> BackendId {
+        BackendId::Wgpu
+    }
+    fn byte_len(&self) -> usize {
+        self.host.to_ne_bytes().unwrap().len()
+    }
+    fn read_bytes(&self, offset: usize, len: usize) -> Result<Vec<u8>, OjasError> {
+        self.reads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let bytes = self.host.to_ne_bytes()?;
+        Ok(bytes[offset..offset + len].to_vec())
+    }
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+#[derive(Clone)]
+struct PlacementEnforcingBackend {
+    cpu: CpuBackend,
+    budget: Budget,
+    reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    downloads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    syncs: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    finite_checks: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    adamw_batches: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl PlacementEnforcingBackend {
+    fn new(budget: Budget) -> Self {
+        let cpu = CpuBackend::with_threads(budget.clone(), 1).unwrap();
+        Self {
+            cpu,
+            budget,
+            reads: Default::default(),
+            downloads: Default::default(),
+            syncs: Default::default(),
+            finite_checks: Default::default(),
+            adamw_batches: Default::default(),
+        }
+    }
+
+    fn require_dev(&self, op: &'static str, t: &Tensor) -> Result<Tensor, OjasError> {
+        let Some(buf) = t.device_buffer() else {
+            return Err(OjasError::Placement {
+                op,
+                expected: Some(BackendId::Wgpu),
+                found: t.device(),
+            });
+        };
+        let Some(mb) = buf.as_any().downcast_ref::<MockDevBuf>() else {
+            return Err(OjasError::Placement {
+                op,
+                expected: Some(BackendId::Wgpu),
+                found: Some(buf.backend()),
+            });
+        };
+        if mb.host.dtype() == DType::F32 {
+            Tensor::from_f32(&mb.host.to_f32_vec()?, mb.host.shape(), &self.budget)
+        } else {
+            Ok(mb.host.clone())
+        }
+    }
+
+    fn wrap(&self, host: Tensor) -> Result<Tensor, OjasError> {
+        let shape = host.shape().to_vec();
+        let dtype = host.dtype();
+        Tensor::from_device(
+            std::sync::Arc::new(MockDevBuf {
+                host,
+                reads: std::sync::Arc::clone(&self.reads),
+            }),
+            &shape,
+            dtype,
+            &self.budget,
+        )
+    }
+
+    fn reset_counts(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        self.reads.store(0, Relaxed);
+        self.downloads.store(0, Relaxed);
+        self.syncs.store(0, Relaxed);
+        self.finite_checks.store(0, Relaxed);
+        self.adamw_batches.store(0, Relaxed);
+    }
+}
+
+impl BackendCore for PlacementEnforcingBackend {
+    fn id(&self) -> BackendId {
+        BackendId::Wgpu
+    }
+    fn budget(&self) -> &Budget {
+        &self.budget
+    }
+    fn upload(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
+        if tensor.device() == Some(BackendId::Wgpu) {
+            return Ok(tensor.clone());
+        }
+        self.wrap(tensor.clone())
+    }
+    fn download(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
+        self.downloads
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.require_dev("download", tensor)
+    }
+    fn sync(&self) -> Result<(), OjasError> {
+        self.syncs
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(())
+    }
+}
+
+impl BackendFloat for PlacementEnforcingBackend {
+    fn mul_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
+        self.wrap(self.cpu.mul_forward(
+            &self.require_dev("mul_forward", a)?,
+            &self.require_dev("mul_forward", b)?,
+        )?)
+    }
+    fn mul_backward(
+        &self,
+        a: &Tensor,
+        b: &Tensor,
+        g: &Tensor,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        let (da, db) = self.cpu.mul_backward(
+            &self.require_dev("mul_backward", a)?,
+            &self.require_dev("mul_backward", b)?,
+            &self.require_dev("mul_backward", g)?,
+        )?;
+        Ok((self.wrap(da)?, self.wrap(db)?))
+    }
+    fn residual_add_forward(&self, x: &Tensor, y: &Tensor) -> Result<Tensor, OjasError> {
+        self.wrap(self.cpu.residual_add_forward(
+            &self.require_dev("residual_add_forward", x)?,
+            &self.require_dev("residual_add_forward", y)?,
+        )?)
+    }
+    fn residual_add_backward(
+        &self,
+        x: &Tensor,
+        y: &Tensor,
+        g: &Tensor,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        let (dx, dy) = self.cpu.residual_add_backward(
+            &self.require_dev("residual_add_backward", x)?,
+            &self.require_dev("residual_add_backward", y)?,
+            &self.require_dev("residual_add_backward", g)?,
+        )?;
+        Ok((self.wrap(dx)?, self.wrap(dy)?))
+    }
+    fn relu_forward(&self, x: &Tensor) -> Result<Tensor, OjasError> {
+        self.wrap(
+            self.cpu
+                .relu_forward(&self.require_dev("relu_forward", x)?)?,
+        )
+    }
+    fn relu_backward(&self, x: &Tensor, g: &Tensor) -> Result<Tensor, OjasError> {
+        self.wrap(self.cpu.relu_backward(
+            &self.require_dev("relu_backward", x)?,
+            &self.require_dev("relu_backward", g)?,
+        )?)
+    }
+    fn fill(&self, shape: &[usize], dtype: DType, value: f32) -> Result<Tensor, OjasError> {
+        self.wrap(self.cpu.fill(shape, dtype, value)?)
+    }
+    fn scale_forward(&self, x: &Tensor, scale: f32) -> Result<Tensor, OjasError> {
+        self.wrap(
+            self.cpu
+                .scale_forward(&self.require_dev("scale_forward", x)?, scale)?,
+        )
+    }
+    fn accumulate_grad(&self, acc: &mut Tensor, grad: &Tensor) -> Result<(), OjasError> {
+        let mut a = self.require_dev("accumulate_grad", acc)?;
+        let g = self.require_dev("accumulate_grad", grad)?;
+        self.cpu.accumulate_grad(&mut a, &g)?;
+        *acc = self.wrap(a)?;
+        Ok(())
+    }
+    fn scale_grad(&self, grad: &mut Tensor, scale: f32) -> Result<(), OjasError> {
+        let mut g = self.require_dev("scale_grad", grad)?;
+        self.cpu.scale_grad(&mut g, scale)?;
+        *grad = self.wrap(g)?;
+        Ok(())
+    }
+    fn sub_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
+        self.wrap(self.cpu.sub_forward(
+            &self.require_dev("sub_forward", a)?,
+            &self.require_dev("sub_forward", b)?,
+        )?)
+    }
+    fn sub_backward(
+        &self,
+        a: &Tensor,
+        b: &Tensor,
+        g: &Tensor,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        let (da, db) = self.cpu.sub_backward(
+            &self.require_dev("sub_backward", a)?,
+            &self.require_dev("sub_backward", b)?,
+            &self.require_dev("sub_backward", g)?,
+        )?;
+        Ok((self.wrap(da)?, self.wrap(db)?))
+    }
+    fn broadcast_add_forward(&self, x: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
+        self.wrap(self.cpu.broadcast_add_forward(
+            &self.require_dev("broadcast_add_forward", x)?,
+            &self.require_dev("broadcast_add_forward", b)?,
+        )?)
+    }
+    fn broadcast_add_backward(
+        &self,
+        x: &Tensor,
+        b: &Tensor,
+        g: &Tensor,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        let (dx, db) = self.cpu.broadcast_add_backward(
+            &self.require_dev("broadcast_add_backward", x)?,
+            &self.require_dev("broadcast_add_backward", b)?,
+            &self.require_dev("broadcast_add_backward", g)?,
+        )?;
+        Ok((self.wrap(dx)?, self.wrap(db)?))
+    }
+    fn silu_forward(&self, _: &Tensor) -> Result<Tensor, OjasError> {
+        unreachable!()
+    }
+    fn silu_backward(&self, _: &Tensor, _: &Tensor) -> Result<Tensor, OjasError> {
+        unreachable!()
+    }
+    fn clip_grad_norm(&self, _: &mut [Tensor], _: f32) -> Result<f32, OjasError> {
+        unreachable!()
+    }
+}
+
+impl ojas_core::BackendInt for PlacementEnforcingBackend {}
+
+impl BackendModule for PlacementEnforcingBackend {
+    fn linear_forward(&self, x: &Tensor, w: &Tensor) -> Result<Tensor, OjasError> {
+        self.wrap(self.cpu.linear_forward(
+            &self.require_dev("linear_forward", x)?,
+            &self.require_dev("linear_forward", w)?,
+        )?)
+    }
+    fn linear_backward(
+        &self,
+        x: &Tensor,
+        w: &Tensor,
+        g: &Tensor,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        let (dx, dw) = self.cpu.linear_backward(
+            &self.require_dev("linear_backward", x)?,
+            &self.require_dev("linear_backward", w)?,
+            &self.require_dev("linear_backward", g)?,
+        )?;
+        Ok((self.wrap(dx)?, self.wrap(dw)?))
+    }
+    fn linear_bias_forward(&self, x: &Tensor, w: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
+        self.wrap(self.cpu.linear_bias_forward(
+            &self.require_dev("linear_bias_forward", x)?,
+            &self.require_dev("linear_bias_forward", w)?,
+            &self.require_dev("linear_bias_forward", b)?,
+        )?)
+    }
+    fn linear_bias_backward(
+        &self,
+        x: &Tensor,
+        w: &Tensor,
+        b: &Tensor,
+        g: &Tensor,
+    ) -> Result<ojas_core::AffineGrad, OjasError> {
+        let ag = self.cpu.linear_bias_backward(
+            &self.require_dev("linear_bias_backward", x)?,
+            &self.require_dev("linear_bias_backward", w)?,
+            &self.require_dev("linear_bias_backward", b)?,
+            &self.require_dev("linear_bias_backward", g)?,
+        )?;
+        Ok(ojas_core::AffineGrad {
+            input: self.wrap(ag.input)?,
+            weight: self.wrap(ag.weight)?,
+            bias: self.wrap(ag.bias)?,
+        })
+    }
+    fn embedding_forward(&self, _: &Tensor, _: &Tensor) -> Result<Tensor, OjasError> {
+        unreachable!()
+    }
+    fn embedding_backward(&self, _: &Tensor, _: &Tensor, _: &Tensor) -> Result<Tensor, OjasError> {
+        unreachable!()
+    }
+    fn rms_norm_forward(&self, _: &Tensor, _: &Tensor, _: f32) -> Result<Tensor, OjasError> {
+        unreachable!()
+    }
+    fn rms_norm_backward(
+        &self,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+        _: f32,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        unreachable!()
+    }
+    fn rope_half_split_forward(
+        &self,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        unreachable!()
+    }
+    fn rope_half_split_backward(
+        &self,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        unreachable!()
+    }
+    fn rms_qk_norm_forward(
+        &self,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+        _: f32,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        unreachable!()
+    }
+    fn rms_qk_norm_backward(
+        &self,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+        _: f32,
+    ) -> Result<(Tensor, Tensor, Tensor, Tensor), OjasError> {
+        unreachable!()
+    }
+    fn causal_sdpa_forward(
+        &self,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+        _: Option<usize>,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        unreachable!()
+    }
+    fn causal_sdpa_backward(
+        &self,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+        _: Option<usize>,
+    ) -> Result<(Tensor, Tensor, Tensor), OjasError> {
+        unreachable!()
+    }
+    fn per_head_sigmoid_gate_forward(
+        &self,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        unreachable!()
+    }
+    fn per_head_sigmoid_gate_backward(
+        &self,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+    ) -> Result<PerHeadGateGrad, OjasError> {
+        unreachable!()
+    }
+    fn value_residual_blend_forward(
+        &self,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        unreachable!()
+    }
+    fn value_residual_blend_backward(
+        &self,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+    ) -> Result<ValueResidualGrad, OjasError> {
+        unreachable!()
+    }
+    fn cross_entropy_mean_forward(
+        &self,
+        _: &Tensor,
+        _: &Tensor,
+        _: Option<u32>,
+    ) -> Result<Tensor, OjasError> {
+        unreachable!()
+    }
+    fn cross_entropy_mean_backward(
+        &self,
+        _: &Tensor,
+        _: &Tensor,
+        _: Option<u32>,
+    ) -> Result<Tensor, OjasError> {
+        unreachable!()
+    }
+    fn mse_loss_forward(&self, p: &Tensor, t: &Tensor) -> Result<Tensor, OjasError> {
+        self.wrap(self.cpu.mse_loss_forward(
+            &self.require_dev("mse_loss_forward", p)?,
+            &self.require_dev("mse_loss_forward", t)?,
+        )?)
+    }
+    fn mse_loss_backward(&self, p: &Tensor, t: &Tensor) -> Result<Tensor, OjasError> {
+        self.wrap(self.cpu.mse_loss_backward(
+            &self.require_dev("mse_loss_backward", p)?,
+            &self.require_dev("mse_loss_backward", t)?,
+        )?)
+    }
+    fn adamw_step(
+        &self,
+        param: &mut Tensor,
+        grad: &Tensor,
+        moment1: &mut Tensor,
+        moment2: &mut Tensor,
+        step: u64,
+        config: AdamWConfig,
+    ) -> Result<(), OjasError> {
+        let mut p = self.require_dev("adamw_step", param)?;
+        let g = self.require_dev("adamw_step", grad)?;
+        let mut m1 = self.require_dev("adamw_step", moment1)?;
+        let mut m2 = self.require_dev("adamw_step", moment2)?;
+        self.cpu
+            .adamw_step(&mut p, &g, &mut m1, &mut m2, step, config)?;
+        *param = self.wrap(p)?;
+        *moment1 = self.wrap(m1)?;
+        *moment2 = self.wrap(m2)?;
+        Ok(())
+    }
+    fn adamw_step_batch(
+        &self,
+        entries: &mut [ojas_core::AdamWBatchEntry<'_>],
+        step: u64,
+        grad_scale: f32,
+    ) -> Result<(), OjasError> {
+        self.adamw_batches
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut ps = Vec::with_capacity(entries.len());
+        let mut gs = Vec::with_capacity(entries.len());
+        let mut m1s = Vec::with_capacity(entries.len());
+        let mut m2s = Vec::with_capacity(entries.len());
+        let mut cfgs = Vec::with_capacity(entries.len());
+        for e in entries.iter() {
+            ps.push(self.require_dev("adamw_step_batch", e.param)?);
+            gs.push(self.require_dev("adamw_step_batch", e.grad)?);
+            m1s.push(self.require_dev("adamw_step_batch", e.moment1)?);
+            m2s.push(self.require_dev("adamw_step_batch", e.moment2)?);
+            cfgs.push(e.config);
+        }
+        {
+            let mut cpu_entries: Vec<ojas_core::AdamWBatchEntry<'_>> = ps
+                .iter_mut()
+                .zip(m1s.iter_mut())
+                .zip(m2s.iter_mut())
+                .zip(gs.iter())
+                .zip(cfgs.iter())
+                .map(|((((p, m1), m2), g), &config)| ojas_core::AdamWBatchEntry {
+                    param: p,
+                    grad: g,
+                    moment1: m1,
+                    moment2: m2,
+                    config,
+                })
+                .collect();
+            self.cpu
+                .adamw_step_batch(&mut cpu_entries, step, grad_scale)?;
+        }
+        for (((e, p), m1), m2) in entries.iter_mut().zip(ps).zip(m1s).zip(m2s) {
+            *e.param = self.wrap(p)?;
+            *e.moment1 = self.wrap(m1)?;
+            *e.moment2 = self.wrap(m2)?;
+        }
+        Ok(())
+    }
+    fn check_grads_finite(&self, grads: &[&Tensor], max_abs: Option<f32>) -> Result<(), OjasError> {
+        self.finite_checks
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let host_grads: Vec<Tensor> = grads
+            .iter()
+            .map(|g| self.require_dev("check_grads_finite", g))
+            .collect::<Result<_, _>>()?;
+        let refs: Vec<&Tensor> = host_grads.iter().collect();
+        self.cpu.check_grads_finite(&refs, max_abs)
+    }
+    fn muon_ns5_step(
+        &self,
+        param: &mut Tensor,
+        grad: &Tensor,
+        momentum: &mut Tensor,
+        config: MuonNs5Config,
+    ) -> Result<(), OjasError> {
+        let mut p = self.require_dev("muon_ns5_step", param)?;
+        let g = self.require_dev("muon_ns5_step", grad)?;
+        let mut m = self.require_dev("muon_ns5_step", momentum)?;
+        self.cpu.muon_ns5_step(&mut p, &g, &mut m, config)?;
+        *param = self.wrap(p)?;
+        *momentum = self.wrap(m)?;
+        Ok(())
+    }
+}
+
+#[test]
+fn non_cpu_auto_placement_eval_and_zero_download_optimizers() {
+    use std::sync::atomic::Ordering::Relaxed;
+
+    let budget = Budget::new(64 * 1024 * 1024);
+    let backend = PlacementEnforcingBackend::new(budget.clone());
+
+    // 1. AdamW training WITHOUT ParamStore::to_device: zero Placement errors,
+    //    zero gradient downloads, one check_grads_finite, one adamw_step_batch, zero extra syncs.
+    let mut store = ParamStore::new();
+    let seq = Sequential::<PlacementEnforcingBackend>::new()
+        .push(Linear::new("l1", 4, 4, true, 1, &budget, &mut store).unwrap())
+        .push(Relu)
+        .push(Linear::new("l2", 4, 2, true, 2, &budget, &mut store).unwrap());
+
+    // Host parameters before AdamW::new
+    assert!(store
+        .trainable()
+        .iter()
+        .all(|p| p.tensor().device().is_none()));
+    let mut adamw = AdamW::new(
+        &backend,
+        store.trainable(),
+        AdamWConfig::nanolab(1e-2, 0.0),
+        &budget,
+    )
+    .unwrap();
+    // Auto-placed onto BackendId::Wgpu
+    assert!(store
+        .trainable()
+        .iter()
+        .all(|p| p.tensor().device() == Some(BackendId::Wgpu)));
+
+    let x_host = Tensor::randn_seeded(&[3, 4], 10, 0, &budget).unwrap();
+    let y_host = Tensor::randn_seeded(&[3, 2], 10, 1, &budget).unwrap();
+    let x_dev = backend.upload(&x_host).unwrap();
+    let y_dev = backend.upload(&y_host).unwrap();
+
+    let mut tape = Tape::new(backend.clone());
+    let xv = tape.frozen_leaf(x_dev).unwrap();
+    let yv = tape.frozen_leaf(y_dev).unwrap();
+    let pred = seq.forward_tape(&mut tape, xv).unwrap();
+    let loss = tape.mse_loss(pred, yv).unwrap();
+    tape.backward(loss).unwrap();
+
+    backend.reset_counts();
+    adamw.step(&mut tape).unwrap();
+    assert_eq!(
+        backend.downloads.load(Relaxed),
+        0,
+        "no backend.download in AdamW::step"
+    );
+    assert_eq!(
+        backend.reads.load(Relaxed),
+        0,
+        "no host grad readback in AdamW::step"
+    );
+    assert_eq!(
+        backend.syncs.load(Relaxed),
+        0,
+        "no trailing backend.sync in AdamW::step"
+    );
+    assert_eq!(
+        backend.finite_checks.load(Relaxed),
+        1,
+        "one device check_grads_finite"
+    );
+    assert_eq!(
+        backend.adamw_batches.load(Relaxed),
+        1,
+        "one batched adamw_step_batch"
+    );
+    assert_eq!(adamw.step_count(), 1);
+
+    // 2. Eval inference on host input WITHOUT manual upload: zero Placement errors.
+    let mut eval = Eval::new(backend.clone());
+    let out = seq.forward_eval(&mut eval, x_host.clone()).unwrap();
+    assert_eq!(out.device(), Some(BackendId::Wgpu));
+    assert_eq!(out.shape(), &[3, 2]);
+
+    // 3. Sgd & Muon auto-place host params and perform zero gradient downloads.
+    {
+        let mut sgd_store = ParamStore::new();
+        let l = Linear::new("sgd_l", 4, 2, true, 3, &budget, &mut sgd_store).unwrap();
+        let mut sgd = Sgd::new(
+            &backend,
+            sgd_store.trainable(),
+            SgdConfig::new(1e-2),
+            &budget,
+        )
+        .unwrap();
+        assert!(sgd_store
+            .trainable()
+            .iter()
+            .all(|p| p.tensor().device() == Some(BackendId::Wgpu)));
+        let mut t = Tape::new(backend.clone());
+        let xv = t.frozen_leaf(backend.upload(&x_host).unwrap()).unwrap();
+        let yv = t.frozen_leaf(backend.upload(&y_host).unwrap()).unwrap();
+        let pred = l.forward(&mut t, xv).unwrap();
+        let loss = t.mse_loss(pred, yv).unwrap();
+        t.backward(loss).unwrap();
+        backend.reset_counts();
+        sgd.step(&mut t).unwrap();
+        assert_eq!(backend.downloads.load(Relaxed), 0);
+        assert_eq!(backend.reads.load(Relaxed), 0);
+        assert_eq!(backend.syncs.load(Relaxed), 0);
+        assert_eq!(backend.finite_checks.load(Relaxed), 1);
+    }
+
+    {
+        let mut muon_store = ParamStore::new();
+        let l = Linear::new("muon_l", 4, 4, false, 4, &budget, &mut muon_store).unwrap();
+        let mut cfg = MuonNs5Config::nanolab_default();
+        cfg.lr = 1e-2;
+        let mut muon = Muon::new(&backend, muon_store.trainable(), cfg, &budget).unwrap();
+        assert!(muon_store
+            .trainable()
+            .iter()
+            .all(|p| p.tensor().device() == Some(BackendId::Wgpu)));
+        let mut t = Tape::new(backend.clone());
+        let xv = t.frozen_leaf(backend.upload(&x_host).unwrap()).unwrap();
+        let yv = t.frozen_leaf(backend.upload(&x_host).unwrap()).unwrap();
+        let pred = l.forward(&mut t, xv).unwrap();
+        let loss = t.mse_loss(pred, yv).unwrap();
+        t.backward(loss).unwrap();
+        backend.reset_counts();
+        muon.step(&mut t).unwrap();
+        assert_eq!(backend.downloads.load(Relaxed), 0);
+        assert_eq!(backend.reads.load(Relaxed), 0);
+        assert_eq!(backend.syncs.load(Relaxed), 0);
+        assert_eq!(backend.finite_checks.load(Relaxed), 1);
+    }
+
+    // 4. Non-finite / > GRAD_ABS_LIMIT rollback on non-CPU backend leaves all params untouched.
+    let params = store.trainable();
+    let snap: Vec<Vec<u32>> = params
+        .iter()
+        .map(|p| {
+            backend
+                .download(&p.tensor())
+                .unwrap()
+                .to_f32_vec()
+                .unwrap()
+                .into_iter()
+                .map(f32::to_bits)
+                .collect()
+        })
+        .collect();
+    for poison in [f32::NAN, f32::INFINITY, GRAD_ABS_LIMIT * 2.0] {
+        let mut grads: Vec<Option<Tensor>> = params
+            .iter()
+            .map(|p| {
+                let g = Tensor::ones(&p.shape(), DType::F32, &budget).unwrap();
+                Some(backend.upload(&g).unwrap())
+            })
+            .collect();
+        let last_shape = params.last().unwrap().shape();
+        let bad = Tensor::from_f32(&vec![poison; last_shape[0]], &last_shape, &budget).unwrap();
+        grads[params.len() - 1] = Some(backend.upload(&bad).unwrap());
+        let err = adamw.step_with_grads(&backend, &grads).unwrap_err();
+        assert!(matches!(err, OjasError::NonFinite { .. }));
+        for (p, want) in params.iter().zip(&snap) {
+            let got: Vec<u32> = backend
+                .download(&p.tensor())
+                .unwrap()
+                .to_f32_vec()
+                .unwrap()
+                .into_iter()
+                .map(f32::to_bits)
+                .collect();
+            assert_eq!(&got, want);
+        }
+    }
+}

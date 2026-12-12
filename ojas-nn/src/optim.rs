@@ -11,8 +11,8 @@ use std::path::Path;
 
 use ojas_autograd::{Grad, Tape};
 use ojas_core::{
-    adamw_step_dims, check_adamw, muon_ns5_step_dims, AdamWConfig, Backend, Budget, DType,
-    MuonNs5Config, OjasError, Tensor,
+    adamw_step_dims, check_adamw, muon_ns5_step_dims, AdamWBatchEntry, AdamWConfig, Backend,
+    BackendId, Budget, DType, MuonNs5Config, OjasError, Tensor,
 };
 use ojas_io::{encode_f32_as, write_safetensors, SafeTensors, StDtype, TensorOut, TensorSource};
 
@@ -49,30 +49,34 @@ pub fn extract_grads_and_clear<B: Backend>(
     Ok(grads)
 }
 
+/// Upload any host-resident parameters onto non-CPU backends so optimizer
+/// kernels never fail with `OjasError::Placement`.
+fn place_params<B: Backend>(backend: &B, params: &[Parameter]) -> Result<(), OjasError> {
+    if backend.id() == BackendId::Cpu {
+        return Ok(());
+    }
+    for p in params {
+        let on_host = p.with_tensor(|t| t.device().is_none());
+        if on_host {
+            let uploaded = p.with_tensor(|t| backend.upload(t))?;
+            p.set_tensor(uploaded);
+        }
+    }
+    Ok(())
+}
+
 /// Check that every present gradient is finite (and bounded by `max_abs` if
-/// specified) without mutating any parameter or moment.
+/// specified) on device without mutating any parameter or moment.
 fn check_grads_finite<B: Backend>(
-    op: &'static str,
     backend: &B,
     grads: &[Option<Tensor>],
     max_abs: Option<f32>,
 ) -> Result<(), OjasError> {
-    backend.sync()?;
-    for g in grads.iter().flatten() {
-        let host = backend.download(g)?;
-        let vals = host.to_f32_vec()?;
-        for &v in &vals {
-            if !v.is_finite() {
-                return Err(OjasError::NonFinite { op });
-            }
-            if let Some(limit) = max_abs {
-                if v.abs() > limit {
-                    return Err(OjasError::NonFinite { op });
-                }
-            }
-        }
+    let present: Vec<&Tensor> = grads.iter().flatten().collect();
+    if present.is_empty() {
+        return Ok(());
     }
-    Ok(())
+    backend.check_grads_finite(&present, max_abs)
 }
 
 /// Common optimizer interface used by [`crate::Trainer`].
@@ -118,6 +122,7 @@ impl<B: Backend> AdamW<B> {
         budget: &Budget,
     ) -> Result<Self, OjasError> {
         check_adamw(config, 0)?;
+        place_params(backend, &params)?;
         let mut moment1 = Vec::with_capacity(params.len());
         let mut moment2 = Vec::with_capacity(params.len());
         for p in &params {
@@ -262,24 +267,41 @@ impl<B: Backend> Optimizer<B> for AdamW<B> {
                 p.with_tensor(|pt| adamw_step_dims(pt, g, m1, m2))?;
             }
         }
-        check_grads_finite(OP, backend, grads, Some(GRAD_ABS_LIMIT))?;
+        check_grads_finite(backend, grads, Some(GRAD_ABS_LIMIT))?;
 
-        // Pass 2: mutate parameters and moments in place.
+        // Pass 2: mutate parameters and moments in place in a single batched pass.
         let step_before = self.step;
-        for (((p, g_opt), m1), m2) in self
-            .params
-            .iter()
-            .zip(grads)
-            .zip(&mut self.moment1)
-            .zip(&mut self.moment2)
-        {
-            if let Some(g) = g_opt {
-                p.with_tensor_mut(|pt| {
-                    backend.adamw_step(pt, g, m1, m2, step_before, self.config)
-                })?;
+        let mut active_indices = Vec::new();
+        let mut guards = Vec::new();
+        for (i, (p, g_opt)) in self.params.iter().zip(grads).enumerate() {
+            if g_opt.is_some() {
+                guards.push(p.try_lock_inner(OP)?);
+                active_indices.push(i);
             }
         }
-        backend.sync()?;
+        if !active_indices.is_empty() {
+            let mut m1_iter = self.moment1.iter_mut().enumerate();
+            let mut m2_iter = self.moment2.iter_mut().enumerate();
+            let mut entries = Vec::with_capacity(active_indices.len());
+            for (&idx, guard) in active_indices.iter().zip(guards.iter_mut()) {
+                let g = grads[idx].as_ref().expect("checked present");
+                let (_, m1) = m1_iter
+                    .find(|(j, _)| *j == idx)
+                    .expect("moment1 length matches params");
+                let (_, m2) = m2_iter
+                    .find(|(j, _)| *j == idx)
+                    .expect("moment2 length matches params");
+                entries.push(AdamWBatchEntry {
+                    param: &mut guard.tensor,
+                    grad: g,
+                    moment1: m1,
+                    moment2: m2,
+                    config: self.config,
+                });
+            }
+            backend.adamw_step_batch(&mut entries, step_before, 1.0)?;
+        }
+        drop(guards);
         self.step = self
             .step
             .checked_add(1)
@@ -365,6 +387,7 @@ impl<B: Backend> Sgd<B> {
         budget: &Budget,
     ) -> Result<Self, OjasError> {
         config.validate()?;
+        place_params(backend, &params)?;
         let mut velocities = Vec::with_capacity(params.len());
         for p in &params {
             if config.momentum > 0.0 {
@@ -405,7 +428,7 @@ impl<B: Backend> Optimizer<B> for Sgd<B> {
         }
         // Pass 1: validate config and all-or-nothing gradient finiteness.
         self.config.validate()?;
-        check_grads_finite(OP, backend, grads, None)?;
+        check_grads_finite(backend, grads, None)?;
 
         // Pass 2: device-resident parameter updates.
         for ((p, g_opt), v_opt) in self.params.iter().zip(grads).zip(&mut self.velocities) {
@@ -436,7 +459,6 @@ impl<B: Backend> Optimizer<B> for Sgd<B> {
                 Ok(())
             })?;
         }
-        backend.sync()?;
         self.step = self
             .step
             .checked_add(1)
@@ -494,6 +516,10 @@ impl<B: Backend> Muon<B> {
                     ),
                 });
             }
+        }
+        place_params(backend, &params)?;
+        for p in &params {
+            let shape = p.shape();
             let m_host = Tensor::zeros(&shape, DType::F32, budget)?;
             momentum.push(backend.upload(&m_host)?);
         }
@@ -532,7 +558,7 @@ impl<B: Backend> Optimizer<B> for Muon<B> {
                 p.with_tensor(|pt| muon_ns5_step_dims(pt, g, m))?;
             }
         }
-        check_grads_finite(OP, backend, grads, None)?;
+        check_grads_finite(backend, grads, None)?;
 
         // Pass 2: apply muon_ns5_step in place.
         for ((p, g_opt), m) in self.params.iter().zip(grads).zip(&mut self.momentum) {
@@ -540,7 +566,6 @@ impl<B: Backend> Optimizer<B> for Muon<B> {
                 p.with_tensor_mut(|pt| backend.muon_ns5_step(pt, g, m, self.config))?;
             }
         }
-        backend.sync()?;
         self.step = self
             .step
             .checked_add(1)

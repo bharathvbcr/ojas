@@ -2536,6 +2536,11 @@ impl<B: Backend> BackendModule for Autocast<B> {
         Ok(())
     }
 
+    fn check_grads_finite(&self, grads: &[&Tensor], max_abs: Option<f32>) -> Result<(), OjasError> {
+        self.pass()?;
+        self.inner.check_grads_finite(grads, max_abs)
+    }
+
     fn muon_ns5_step(
         &self,
         param: &mut Tensor,
@@ -3500,6 +3505,19 @@ mod tests {
             for e in entries.iter() {
                 finite("adamw_step_batch", e.grad)?;
                 note(&self.grad_bits, e.grad);
+            }
+            Ok(())
+        }
+
+        fn check_grads_finite(
+            &self,
+            grads: &[&Tensor],
+            max_abs: Option<f32>,
+        ) -> Result<(), OjasError> {
+            crate::check_grads_finite_dims(grads, max_abs)?;
+            for g in grads {
+                finite("check_grads_finite", g)?;
+                note(&self.grad_bits, g);
             }
             Ok(())
         }

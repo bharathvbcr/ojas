@@ -21,7 +21,8 @@
 // high-weight coefficient 1f - f32(1 - beta1) (torch's `1 - weight` in f32,
 // as Metal's `1.0f - lerp_w`; not f32(beta1)), 5 1 - beta1, 6 beta2,
 // 7 1 - beta2, 8 decay (1 - lr * wd), 9 flags (bit 0 weight decay is
-// non-zero, bit 1 lerp uses the low-weight form, chosen on the f32 word 5).
+// non-zero, bit 1 lerp uses the low-weight form, chosen on the f32 word 5),
+// 10 grad_scale.
 // x0 = grad. y0, y1, y2 = param, moment1, moment2.
 struct AdamOut { p: f32, m: f32, v: f32, bad: bool, }
 
@@ -29,7 +30,8 @@ struct AdamOut { p: f32, m: f32, v: f32, bad: bool, }
 fn adam_elem(i: u32) -> AdamOut {
     let flags = pw(9u);
     let decays = (flags & 1u) == 1u;
-    let g = x0[i];
+    let g0 = x0[i];
+    let g = g0 * pf(10u);
     let p0 = y0[i];
     var p = p0;
     var m = y1[i];
@@ -45,7 +47,7 @@ fn adam_elem(i: u32) -> AdamOut {
     v = pf(6u) * v + pf(7u) * g * g;
     let denom = sqrt(v) / pf(2u) + pf(3u);
     let delta = (-pf(1u)) * m / denom;
-    var bad = nonfinite(p0) || nonfinite(g) || nonfinite(m) || nonfinite(v) || nonfinite(denom) || nonfinite(delta);
+    var bad = nonfinite(p0) || nonfinite(g0) || nonfinite(g) || nonfinite(m) || nonfinite(v) || nonfinite(denom) || nonfinite(delta);
     if (!decays && delta == 0.0) {
         p = p0;
     } else {
@@ -79,6 +81,18 @@ fn adam_apply(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg
     y0[i] = o.p;
     y1[i] = o.m;
     y2[i] = o.v;
+}
+
+// Words: 0 n, 1 has_limit (0 or 1), 2 max_abs.
+// x0 = grad, status[0] |= 1 if any element is non-finite or |v| > max_abs.
+@compute @workgroup_size(256, 1, 1)
+fn check_grads_finite(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = flat_group(wg, nwg) * 256u + lid.x;
+    if (i >= pw(0u)) { return; }
+    let v = x0[i];
+    if (nonfinite(v) || (pw(1u) != 0u && abs(v) > pf(2u))) {
+        atomicOr(&status[0], 1u);
+    }
 }
 
 // Muon NS5 in f32, the CPU reference's order of operations. The host runs

@@ -890,6 +890,16 @@ impl fmt::Debug for RunBox {
 /// backward workspace charge equal to tessl's bytes (`device.rs:4707`), and
 /// weight-gradient scratch charged equal to the scratch needed (`part()`,
 /// `device.rs:4786`), and the dequant operands (whole parts at offset 0, `device.rs:5105`).
+/// One entry of [`Cmd::AdamWBatch`].
+#[derive(Debug)]
+pub(crate) struct AdamWBatchArgs {
+    pub(crate) p: Arg,
+    pub(crate) g: Arg,
+    pub(crate) m: Arg,
+    pub(crate) v: Arg,
+    pub(crate) scalars: [f32; 8],
+}
+
 #[derive(Debug)]
 pub(crate) enum Cmd {
     /// A host tensor's contiguous window, encoded by the device thread
@@ -1605,6 +1615,17 @@ pub(crate) enum Cmd {
         v: Arg,
         /// tessl's `Qwen35AdamW` (`qwen35_adamw_math.h`), in field order.
         scalars: [f32; 8],
+    },
+    /// Batched multi-tensor AdamW step: checks all entries into one shared
+    /// status slot before applying any update, all in one command buffer.
+    AdamWBatch {
+        entries: Vec<AdamWBatchArgs>,
+    },
+    /// Checks all gradient buffers for finiteness and optional `|v| <= max_abs`
+    /// on device and settles synchronously.
+    CheckGradsFinite {
+        grads: Vec<Arg>,
+        max_abs: Option<f32>,
     },
     /// Writes `p` and `m` only if the whole step is finite.
     Muon {

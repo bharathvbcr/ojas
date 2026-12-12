@@ -514,6 +514,10 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
         GridKind::Folded("lane i >= word 0 (elements)"),
     ),
     (
+        "check_grads_finite",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
         "muon_momentum",
         GridKind::Folded("lane i >= word 0 (elements)"),
     ),

@@ -25,11 +25,21 @@ impl<B: Backend> Eval<B> {
         self.backend
     }
 
-    fn place(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
-        if self.backend.id() == BackendId::Cpu {
+    /// Place `tensor` onto `self.backend` if it currently resides on the host
+    /// and `self.backend` is non-CPU; otherwise return a cheap handle clone.
+    pub fn place(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
+        if self.backend.id() == BackendId::Cpu || tensor.device() == Some(self.backend.id()) {
             Ok(tensor.clone())
         } else {
             self.backend.upload(tensor)
+        }
+    }
+
+    fn place_ref<'a>(&self, tensor: &'a Tensor) -> Result<std::borrow::Cow<'a, Tensor>, OjasError> {
+        if self.backend.id() == BackendId::Cpu || tensor.device() == Some(self.backend.id()) {
+            Ok(std::borrow::Cow::Borrowed(tensor))
+        } else {
+            Ok(std::borrow::Cow::Owned(self.backend.upload(tensor)?))
         }
     }
 }
@@ -327,7 +337,8 @@ impl<B: Backend> Executor for Eval<B> {
     }
 
     fn linear(&mut self, x: &Tensor, weight: &Tensor) -> Result<Tensor, OjasError> {
-        self.backend.linear_forward(x, weight)
+        let x = self.place_ref(x)?;
+        self.backend.linear_forward(&x, weight)
     }
 
     fn linear_bias(
@@ -336,11 +347,12 @@ impl<B: Backend> Executor for Eval<B> {
         weight: &Tensor,
         bias: &Tensor,
     ) -> Result<Tensor, OjasError> {
-        self.backend.linear_bias_forward(x, weight, bias)
+        let x = self.place_ref(x)?;
+        self.backend.linear_bias_forward(&x, weight, bias)
     }
 
     fn embedding(&mut self, table: &Tensor, ids: &Tensor) -> Result<Tensor, OjasError> {
-        let ids = self.place(ids)?;
+        let ids = self.place_ref(ids)?;
         self.backend.embedding_forward(table, &ids)
     }
 
@@ -351,11 +363,13 @@ impl<B: Backend> Executor for Eval<B> {
         bias: &Tensor,
         eps: f32,
     ) -> Result<Tensor, OjasError> {
-        self.backend.layer_norm_forward(x, weight, bias, eps)
+        let x = self.place_ref(x)?;
+        self.backend.layer_norm_forward(&x, weight, bias, eps)
     }
 
     fn rms_norm(&mut self, x: &Tensor, weight: &Tensor, eps: f32) -> Result<Tensor, OjasError> {
-        self.backend.rms_norm_forward(x, weight, eps)
+        let x = self.place_ref(x)?;
+        self.backend.rms_norm_forward(&x, weight, eps)
     }
 
     fn conv2d(
@@ -365,7 +379,8 @@ impl<B: Backend> Executor for Eval<B> {
         bias: Option<&Tensor>,
         params: Conv2dParams,
     ) -> Result<Tensor, OjasError> {
-        self.backend.conv2d_forward(x, weight, bias, params)
+        let x = self.place_ref(x)?;
+        self.backend.conv2d_forward(&x, weight, bias, params)
     }
 
     fn batch_norm2d(
@@ -378,11 +393,12 @@ impl<B: Backend> Executor for Eval<B> {
         _momentum: f32,
         eps: f32,
     ) -> Result<Tensor, OjasError> {
+        let x = self.place_ref(x)?;
         let rm = running_mean.with_tensor(|t| self.place(t))?;
         let rv = running_var.with_tensor(|t| self.place(t))?;
         let out = self
             .backend
-            .batch_norm_forward(x, weight, bias, &rm, &rv, false, 0.0, eps)?;
+            .batch_norm_forward(&x, weight, bias, &rm, &rv, false, 0.0, eps)?;
         Ok(out.output)
     }
 
@@ -394,28 +410,34 @@ impl<B: Backend> Executor for Eval<B> {
         groups: usize,
         eps: f32,
     ) -> Result<Tensor, OjasError> {
+        let x = self.place_ref(x)?;
         self.backend
-            .group_norm_forward(x, weight, bias, groups, eps)
+            .group_norm_forward(&x, weight, bias, groups, eps)
     }
 
     fn relu(&mut self, x: &Tensor) -> Result<Tensor, OjasError> {
-        self.backend.relu_forward(x)
+        let x = self.place_ref(x)?;
+        self.backend.relu_forward(&x)
     }
 
     fn silu(&mut self, x: &Tensor) -> Result<Tensor, OjasError> {
-        self.backend.silu_forward(x)
+        let x = self.place_ref(x)?;
+        self.backend.silu_forward(&x)
     }
 
     fn gelu(&mut self, x: &Tensor) -> Result<Tensor, OjasError> {
-        self.backend.gelu_erf_forward(x)
+        let x = self.place_ref(x)?;
+        self.backend.gelu_erf_forward(&x)
     }
 
     fn sigmoid(&mut self, x: &Tensor) -> Result<Tensor, OjasError> {
-        self.backend.sigmoid_forward(x)
+        let x = self.place_ref(x)?;
+        self.backend.sigmoid_forward(&x)
     }
 
     fn tanh(&mut self, x: &Tensor) -> Result<Tensor, OjasError> {
-        self.backend.tanh_forward(x)
+        let x = self.place_ref(x)?;
+        self.backend.tanh_forward(&x)
     }
 
     fn dropout(
@@ -426,42 +448,55 @@ impl<B: Backend> Executor for Eval<B> {
         _stream: u64,
     ) -> Result<Tensor, OjasError> {
         // Dropout is identity in eval mode.
-        Ok(x.clone())
+        self.place(x)
     }
 
     fn add(&mut self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
-        self.backend.residual_add_forward(a, b)
+        let a = self.place_ref(a)?;
+        let b = self.place_ref(b)?;
+        self.backend.residual_add_forward(&a, &b)
     }
 
     fn sub(&mut self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
-        self.backend.sub_forward(a, b)
+        let a = self.place_ref(a)?;
+        let b = self.place_ref(b)?;
+        self.backend.sub_forward(&a, &b)
     }
 
     fn mul(&mut self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
-        self.backend.mul_forward(a, b)
+        let a = self.place_ref(a)?;
+        let b = self.place_ref(b)?;
+        self.backend.mul_forward(&a, &b)
     }
 
     fn div(&mut self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
-        self.backend.div_forward(a, b)
+        let a = self.place_ref(a)?;
+        let b = self.place_ref(b)?;
+        self.backend.div_forward(&a, &b)
     }
 
     fn pow(&mut self, x: &Tensor, exponent: f32) -> Result<Tensor, OjasError> {
-        self.backend.pow_forward(x, exponent)
+        let x = self.place_ref(x)?;
+        self.backend.pow_forward(&x, exponent)
     }
 
     fn sqrt(&mut self, x: &Tensor) -> Result<Tensor, OjasError> {
-        self.backend.sqrt_forward(x)
+        let x = self.place_ref(x)?;
+        self.backend.sqrt_forward(&x)
     }
 
     fn exp(&mut self, x: &Tensor) -> Result<Tensor, OjasError> {
-        self.backend.exp_forward(x)
+        let x = self.place_ref(x)?;
+        self.backend.exp_forward(&x)
     }
 
     fn log(&mut self, x: &Tensor) -> Result<Tensor, OjasError> {
-        self.backend.log_forward(x)
+        let x = self.place_ref(x)?;
+        self.backend.log_forward(&x)
     }
 
     fn reshape(&mut self, x: &Tensor, shape: &[usize]) -> Result<Tensor, OjasError> {
+        let x = self.place_ref(x)?;
         x.reshape(shape)
     }
 

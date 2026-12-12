@@ -641,6 +641,205 @@ fn adam_passes<C: AdamMath>(
     Ok(())
 }
 
+/// Check that every element of every gradient slice is finite and (when
+/// `max_abs` is `Some(limit)`) satisfies `|v| <= limit`.
+pub(crate) fn check_grads_finite_host(
+    op: &'static str,
+    exec: Exec<'_>,
+    grads: &[&Tensor],
+    max_abs: Option<f32>,
+) -> Result<(), OjasError> {
+    for &g in grads {
+        let vals = f32_values(op, g)?;
+        let ok = scoped::map(exec, vals.len().div_ceil(ELEM_BLOCK), |b| {
+            let n = ELEM_BLOCK.min(vals.len() - b * ELEM_BLOCK);
+            let chunk = elem_block(op, vals, b, n)?;
+            let mut finite = true;
+            match max_abs {
+                Some(limit) => {
+                    for &v in chunk {
+                        finite &= f32_finite(v) & (v.abs() <= limit);
+                    }
+                }
+                None => {
+                    for &v in chunk {
+                        finite &= f32_finite(v);
+                    }
+                }
+            }
+            Ok(finite)
+        })?;
+        if !ok.into_iter().all(|v| v) {
+            return Err(nonfinite(op));
+        }
+    }
+    Ok(())
+}
+
+/// All-or-nothing batched AdamW step across `entries`: Pass 1 validates
+/// writability and checks finiteness of every input, intermediate, and output
+/// across ALL entries; Pass 2 applies all updates in place.
+pub(crate) fn adamw_batch_in_place(
+    op: &'static str,
+    exec: Exec<'_>,
+    entries: &mut [ojas_core::AdamWBatchEntry<'_>],
+    coeffs: &[AdamCoeffs],
+    grad_scale: f32,
+) -> Result<(), OjasError> {
+    for entry in entries.iter_mut() {
+        let len = entry.param.num_elements()?;
+        let claimed = entry
+            .param
+            .ensure_writable_f32(len)
+            .and_then(|()| entry.moment1.ensure_writable_f32(len))
+            .and_then(|()| entry.moment2.ensure_writable_f32(len));
+        if let Err(err) = claimed {
+            return Err(nonfinite_first(
+                op,
+                exec,
+                &[entry.param, entry.grad, entry.moment1, entry.moment2],
+                err,
+            ));
+        }
+    }
+
+    // Pass 1: check every element of every entry before writing anything.
+    for (entry, coeff) in entries.iter().zip(coeffs.iter()) {
+        let flags = (coeff.decays, coeff.low(exec.numerics));
+        let (p, g, m, v) = (
+            f32_values(op, entry.param)?,
+            f32_values(op, entry.grad)?,
+            f32_values(op, entry.moment1)?,
+            f32_values(op, entry.moment2)?,
+        );
+        let finite = match exec.numerics {
+            Numerics::Exact => scoped::map(exec, p.len().div_ceil(ELEM_BLOCK), |b| {
+                let n = ELEM_BLOCK.min(p.len() - b * ELEM_BLOCK);
+                let (p, g, m, v) = (
+                    elem_block(op, p, b, n)?,
+                    elem_block(op, g, b, n)?,
+                    elem_block(op, m, b, n)?,
+                    elem_block(op, v, b, n)?,
+                );
+                Ok(match flags {
+                    (true, true) => {
+                        adam_check::<AdamCoeffs, true, true>(coeff, p, g, m, v, grad_scale)
+                    }
+                    (true, false) => {
+                        adam_check::<AdamCoeffs, true, false>(coeff, p, g, m, v, grad_scale)
+                    }
+                    (false, true) => {
+                        adam_check::<AdamCoeffs, false, true>(coeff, p, g, m, v, grad_scale)
+                    }
+                    (false, false) => {
+                        adam_check::<AdamCoeffs, false, false>(coeff, p, g, m, v, grad_scale)
+                    }
+                })
+            })?,
+            Numerics::Fast => {
+                let fast = coeff.fast();
+                scoped::map(exec, p.len().div_ceil(ELEM_BLOCK), |b| {
+                    let n = ELEM_BLOCK.min(p.len() - b * ELEM_BLOCK);
+                    let (p, g, m, v) = (
+                        elem_block(op, p, b, n)?,
+                        elem_block(op, g, b, n)?,
+                        elem_block(op, m, b, n)?,
+                        elem_block(op, v, b, n)?,
+                    );
+                    Ok(match flags {
+                        (true, true) => {
+                            adam_check::<AdamCoeffs32, true, true>(&fast, p, g, m, v, grad_scale)
+                        }
+                        (true, false) => {
+                            adam_check::<AdamCoeffs32, true, false>(&fast, p, g, m, v, grad_scale)
+                        }
+                        (false, true) => {
+                            adam_check::<AdamCoeffs32, false, true>(&fast, p, g, m, v, grad_scale)
+                        }
+                        (false, false) => {
+                            adam_check::<AdamCoeffs32, false, false>(&fast, p, g, m, v, grad_scale)
+                        }
+                    })
+                })?
+            }
+        };
+        if !finite.into_iter().all(|ok| ok) {
+            return Err(nonfinite(op));
+        }
+    }
+
+    // Pass 2: store all entries in place.
+    for (entry, coeff) in entries.iter_mut().zip(coeffs.iter()) {
+        let flags = (coeff.decays, coeff.low(exec.numerics));
+        let g = f32_values(op, entry.grad)?;
+        let (p, m, v) = (
+            entry.param.f32_slice_mut()?,
+            entry.moment1.f32_slice_mut()?,
+            entry.moment2.f32_slice_mut()?,
+        );
+        let blocks: Vec<AdamBlock<'_>> = p
+            .chunks_mut(ELEM_BLOCK)
+            .zip(m.chunks_mut(ELEM_BLOCK))
+            .zip(v.chunks_mut(ELEM_BLOCK))
+            .map(|((p, m), v)| Mutex::new(Some((p, m, v))))
+            .collect();
+        match exec.numerics {
+            Numerics::Exact => {
+                scoped::map(exec, blocks.len(), |b| {
+                    let (p, m, v) = blocks[b]
+                        .lock()
+                        .map_err(|_| shape(op, "adamw block lock poisoned"))?
+                        .take()
+                        .ok_or_else(|| shape(op, "adamw block claimed twice"))?;
+                    let g = elem_block(op, g, b, p.len())?;
+                    match flags {
+                        (true, true) => {
+                            adam_store::<AdamCoeffs, true, true>(coeff, p, g, m, v, grad_scale)
+                        }
+                        (true, false) => {
+                            adam_store::<AdamCoeffs, true, false>(coeff, p, g, m, v, grad_scale)
+                        }
+                        (false, true) => {
+                            adam_store::<AdamCoeffs, false, true>(coeff, p, g, m, v, grad_scale)
+                        }
+                        (false, false) => {
+                            adam_store::<AdamCoeffs, false, false>(coeff, p, g, m, v, grad_scale)
+                        }
+                    }
+                    Ok(())
+                })?;
+            }
+            Numerics::Fast => {
+                let fast = coeff.fast();
+                scoped::map(exec, blocks.len(), |b| {
+                    let (p, m, v) = blocks[b]
+                        .lock()
+                        .map_err(|_| shape(op, "adamw block lock poisoned"))?
+                        .take()
+                        .ok_or_else(|| shape(op, "adamw block claimed twice"))?;
+                    let g = elem_block(op, g, b, p.len())?;
+                    match flags {
+                        (true, true) => {
+                            adam_store::<AdamCoeffs32, true, true>(&fast, p, g, m, v, grad_scale)
+                        }
+                        (true, false) => {
+                            adam_store::<AdamCoeffs32, true, false>(&fast, p, g, m, v, grad_scale)
+                        }
+                        (false, true) => {
+                            adam_store::<AdamCoeffs32, false, true>(&fast, p, g, m, v, grad_scale)
+                        }
+                        (false, false) => {
+                            adam_store::<AdamCoeffs32, false, false>(&fast, p, g, m, v, grad_scale)
+                        }
+                    }
+                    Ok(())
+                })?;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// `f(a[i], b[i])` for every `i`, in row chunks on scoped threads, into one
 /// new vector.
 fn zip_map<F>(exec: Exec<'_>, a: &[f32], b: &[f32], f: F) -> Result<Vec<f32>, OjasError>

@@ -232,6 +232,7 @@ const CA_THREADS: usize = 1024;
 /// fails if one is missing, not the first op that needs it.
 const KERNELS: &[&str] = &[
     "ojas_check_finite",
+    "ojas_check_finite_bound",
     "ojas_upload_words",
     "ojas_adamw_check",
     "ojas_adamw_apply",
@@ -2366,6 +2367,8 @@ impl Worker {
                 v,
                 scalars,
             } => self.adamw(p, g, m, v, &scalars),
+            Cmd::AdamWBatch { entries } => self.adamw_batch(&entries),
+            Cmd::CheckGradsFinite { grads, max_abs } => self.check_grads_finite(&grads, max_abs),
             Cmd::Muon {
                 p,
                 g,
@@ -6452,6 +6455,92 @@ impl Worker {
                 b.bind_bytes(&bytes, 6);
             })?;
         }
+        Ok(Reply::Done)
+    }
+
+    /// Fused multi-tensor AdamW step: every entry runs `ojas_adamw_check` into
+    /// one shared status slot before any entry runs `ojas_adamw_apply`, all in
+    /// one command buffer with zero host wait and all-or-nothing rollback.
+    fn adamw_batch(&mut self, entries: &[crate::link::AdamWBatchArgs]) -> Res<Reply> {
+        const OP: &str = "adamw_step_batch";
+        if entries.is_empty() {
+            return Ok(Reply::Done);
+        }
+        let mut prepared = Vec::with_capacity(entries.len());
+        for e in entries {
+            for written in [e.p, e.m, e.v] {
+                self.writable(OP, written)?;
+            }
+            let (pv, gv, mv, vv) = (
+                self.view(e.p)?,
+                self.view(e.g)?,
+                self.view(e.m)?,
+                self.view(e.v)?,
+            );
+            let n = pv.n;
+            let n_u = u32_of(n)?;
+            let bytes: Vec<u8> = e.scalars.iter().flat_map(|x| x.to_ne_bytes()).collect();
+            prepared.push((pv, gv, mv, vv, n, n_u, bytes));
+        }
+        let st = self.status(OP)?;
+        for (pv, gv, mv, vv, n, n_u, bytes) in &prepared {
+            self.k1("ojas_adamw_check", *n, |b| {
+                bind(b, pv, 0);
+                bind(b, gv, 1);
+                bind(b, mv, 2);
+                bind(b, vv, 3);
+                bind_st(b, &st, 4);
+                set_u32(b, *n_u, 5);
+                b.bind_bytes(bytes, 6);
+            })?;
+        }
+        for (pv, gv, mv, vv, n, n_u, bytes) in &prepared {
+            self.k1("ojas_adamw_apply", *n, |b| {
+                bind(b, pv, 0);
+                bind(b, gv, 1);
+                bind(b, mv, 2);
+                bind(b, vv, 3);
+                bind_st(b, &st, 4);
+                set_u32(b, *n_u, 5);
+                b.bind_bytes(bytes, 6);
+            })?;
+        }
+        Ok(Reply::Done)
+    }
+
+    /// Check all gradients on device for finiteness and optional `|v| <= max_abs`
+    /// using one shared status slot, then settle once.
+    fn check_grads_finite(&mut self, grads: &[Arg], max_abs: Option<f32>) -> Res<Reply> {
+        const OP: &str = "check_grads_finite";
+        if grads.is_empty() {
+            return Ok(Reply::Done);
+        }
+        let mut views = Vec::with_capacity(grads.len());
+        for &g in grads {
+            let v = self.view(g)?;
+            let n_u = u32_of(v.n)?;
+            views.push((v, n_u));
+        }
+        let (has_limit, limit) = match max_abs {
+            Some(l) => (1u32, l),
+            None => (0u32, 0.0f32),
+        };
+        let st = self.status(OP)?;
+        for (v, n_u) in &views {
+            self.k1(
+                "ojas_check_finite_bound",
+                v.n.div_ceil(CHECK_PER_THREAD),
+                |b| {
+                    bind(b, v, 0);
+                    bind_st(b, &st, 1);
+                    set_u32(b, *n_u, 2);
+                    set_u32(b, ST_IN, 3);
+                    set_u32(b, has_limit, 4);
+                    set_f32(b, limit, 5);
+                },
+            )?;
+        }
+        self.settle(Scan::All, Wait::Sync)?;
         Ok(Reply::Done)
     }
 

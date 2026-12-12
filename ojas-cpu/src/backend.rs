@@ -74,7 +74,8 @@ use crate::linalg::{
 };
 use crate::norm::{rms_backward, rms_forward, rope_backward, rope_forward};
 use crate::optim::{
-    adamw_in_place, check_muon, grad_norm, muon_ns5, muon_scratch, scale_in_place, AdamCoeffs,
+    adamw_batch_in_place, adamw_in_place, check_grads_finite_host, check_muon, grad_norm, muon_ns5,
+    muon_scratch, scale_in_place, AdamCoeffs,
 };
 use crate::pointwise::{
     add_backward, add_forward, ce_input, cross_entropy_grad, embedding_backward, embedding_forward,
@@ -94,9 +95,9 @@ use crate::validate::{
 };
 use crate::vision_ops;
 use ojas_core::{
-    adamw_step_dims, clip_grad_norm_dims, cross_entropy_mean_backward_dims,
-    cross_entropy_mean_forward_dims, embedding_backward_dims, embedding_forward_dims,
-    muon_ns5_step_dims, MuonDims, Scratch,
+    adamw_step_batch_dims, adamw_step_dims, check_grads_finite_dims, clip_grad_norm_dims,
+    cross_entropy_mean_backward_dims, cross_entropy_mean_forward_dims, embedding_backward_dims,
+    embedding_forward_dims, muon_ns5_step_dims, MuonDims, Scratch,
 };
 
 /// CPU backend. [`CpuBackend::new`] uses one thread.
@@ -2281,7 +2282,32 @@ impl BackendModule for CpuBackend {
         step: u64,
         grad_scale: f32,
     ) -> Result<(), OjasError> {
-        ojas_core::adamw_step_batch_via_scale_grad(self, entries, step, grad_scale)
+        const OP: &str = "adamw_step_batch";
+        adamw_step_batch_dims(entries, grad_scale)?;
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let exec = self.exec();
+        let mut coeffs = Vec::with_capacity(entries.len());
+        for entry in entries.iter() {
+            let inputs = [&*entry.param, entry.grad, &*entry.moment1, &*entry.moment2];
+            f32_layouts(OP, exec, &inputs)?;
+            let c = AdamCoeffs::new(entry.config, step)
+                .map_err(|err| nonfinite_first(OP, exec, &inputs, err))?;
+            coeffs.push(c);
+        }
+        adamw_batch_in_place(OP, exec, entries, &coeffs, grad_scale)
+    }
+
+    fn check_grads_finite(&self, grads: &[&Tensor], max_abs: Option<f32>) -> Result<(), OjasError> {
+        const OP: &str = "check_grads_finite";
+        check_grads_finite_dims(grads, max_abs)?;
+        if grads.is_empty() {
+            return Ok(());
+        }
+        let exec = self.exec();
+        f32_layouts(OP, exec, grads)?;
+        check_grads_finite_host(OP, exec, grads, max_abs)
     }
 
     fn muon_ns5_step(
@@ -2525,6 +2551,117 @@ mod adamw_batch_tests {
                     "grad {i} must not be mutated"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn check_grads_finite_enforces_finiteness_and_max_abs_boundary() {
+        let budget = Budget::new(1 << 20);
+        let cpu = CpuBackend::with_threads(budget.clone(), 1).unwrap();
+        let limit = 1e15f32;
+
+        // Empty slice succeeds.
+        cpu.check_grads_finite(&[], Some(limit)).unwrap();
+
+        // Exactly at +limit and -limit passes (|v| <= max_abs).
+        let at_limit = Tensor::from_f32(&[0.0, limit, -limit, 1.0], &[4], &budget).unwrap();
+        cpu.check_grads_finite(&[&at_limit], Some(limit)).unwrap();
+        cpu.check_grads_finite(&[&at_limit], None).unwrap();
+
+        // Strictly above limit (both positive and negative) fails when max_abs is Some, passes when None.
+        let over_pos = Tensor::from_f32(&[0.0, limit * 1.001], &[2], &budget).unwrap();
+        let over_neg = Tensor::from_f32(&[0.0, -limit * 1.001], &[2], &budget).unwrap();
+        assert!(matches!(
+            cpu.check_grads_finite(&[&at_limit, &over_pos], Some(limit)),
+            Err(OjasError::NonFinite {
+                op: "check_grads_finite"
+            })
+        ));
+        assert!(matches!(
+            cpu.check_grads_finite(&[&at_limit, &over_neg], Some(limit)),
+            Err(OjasError::NonFinite {
+                op: "check_grads_finite"
+            })
+        ));
+        cpu.check_grads_finite(&[&over_pos, &over_neg], None)
+            .unwrap();
+
+        // Non-finite values always fail regardless of max_abs.
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let poisoned = Tensor::from_f32(&[1.0, bad], &[2], &budget).unwrap();
+            for bound in [None, Some(limit)] {
+                assert!(matches!(
+                    cpu.check_grads_finite(&[&at_limit, &poisoned], bound),
+                    Err(OjasError::NonFinite {
+                        op: "check_grads_finite"
+                    })
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn adamw_step_batch_rolls_back_all_entries_on_non_finite_later_entry() {
+        let budget = Budget::new(1 << 20);
+        let cpu = CpuBackend::with_threads(budget.clone(), 1)
+            .unwrap()
+            .with_numerics(Numerics::Exact);
+        let bits = |t: &Tensor| -> Vec<u32> {
+            t.to_f32_vec()
+                .unwrap()
+                .into_iter()
+                .map(f32::to_bits)
+                .collect()
+        };
+
+        let mut p0 = Tensor::from_f32(&[1.0, -2.0, 0.5, 3.0], &[2, 2], &budget).unwrap();
+        let mut m1_0 = Tensor::from_f32(&[0.1, 0.2, 0.3, 0.4], &[2, 2], &budget).unwrap();
+        let mut m2_0 = Tensor::from_f32(&[0.01, 0.02, 0.03, 0.04], &[2, 2], &budget).unwrap();
+        let g0 = Tensor::from_f32(&[0.25, -0.5, 0.75, -1.0], &[2, 2], &budget).unwrap();
+
+        let mut p1 = Tensor::from_f32(&[-1.0, 2.0, -0.5, 4.0], &[4], &budget).unwrap();
+        let mut m1_1 = Tensor::from_f32(&[0.05, 0.1, 0.15, 0.2], &[4], &budget).unwrap();
+        let mut m2_1 = Tensor::from_f32(&[0.005, 0.01, 0.015, 0.02], &[4], &budget).unwrap();
+
+        let snap = (
+            bits(&p0),
+            bits(&m1_0),
+            bits(&m2_0),
+            bits(&p1),
+            bits(&m1_1),
+            bits(&m2_1),
+        );
+
+        let cfg = AdamWConfig::nanolab(1e-2, 1e-2);
+        for bad in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let bad_g1 = Tensor::from_f32(&[0.1, 0.2, bad, 0.4], &[4], &budget).unwrap();
+            let mut entries = [
+                AdamWBatchEntry {
+                    param: &mut p0,
+                    grad: &g0,
+                    moment1: &mut m1_0,
+                    moment2: &mut m2_0,
+                    config: cfg,
+                },
+                AdamWBatchEntry {
+                    param: &mut p1,
+                    grad: &bad_g1,
+                    moment1: &mut m1_1,
+                    moment2: &mut m2_1,
+                    config: cfg,
+                },
+            ];
+            let err = cpu.adamw_step_batch(&mut entries, 1, 1.0).unwrap_err();
+            assert!(
+                matches!(err, OjasError::NonFinite { .. }),
+                "expected NonFinite for bad={bad}, got {err:?}"
+            );
+            assert_eq!(bits(&p0), snap.0, "p0 mutated on bad={bad}");
+            assert_eq!(bits(&m1_0), snap.1, "m1_0 mutated on bad={bad}");
+            assert_eq!(bits(&m2_0), snap.2, "m2_0 mutated on bad={bad}");
+            assert_eq!(bits(&p1), snap.3, "p1 mutated on bad={bad}");
+            assert_eq!(bits(&m1_1), snap.4, "m1_1 mutated on bad={bad}");
+            assert_eq!(bits(&m2_1), snap.5, "m2_1 mutated on bad={bad}");
         }
     }
 }
