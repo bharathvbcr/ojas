@@ -3842,9 +3842,49 @@ kernel void ojas_ln_fwd(
         sq = ojas_bf16(sq + ojas_bf16(d * d));
     }
     const float var = precise::divide(sq, fd);
-    const float inv = precise::divide(1.0f, precise::sqrt(var + eps));
+    if (isfinite(mean) && isfinite(var)) {
+        const float inv = precise::divide(1.0f, precise::sqrt(var + eps));
+        for (uint c = 0u; c < dim; ++c) {
+            y[base + c] = (x[base + c] - mean) * inv * w[c] + b[c];
+        }
+        return;
+    }
+    float m = 0.0f;
     for (uint c = 0u; c < dim; ++c) {
-        y[base + c] = (x[base + c] - mean) * inv * w[c] + b[c];
+        m = max(m, fabs(x[base + c]));
+    }
+    if (!isfinite(m) || !(m > 0.0f)) {
+        device uint *yb = (device uint *)y;
+        for (uint c = 0u; c < dim; ++c) {
+            yb[base + c] = 0x7fc00000u;
+        }
+        return;
+    }
+    float sum_u = 0.0f;
+    for (uint c = 0u; c < dim; ++c) {
+        sum_u = ojas_bf16(sum_u + ojas_bf16(precise::divide(x[base + c], m)));
+    }
+    const float mean_u = precise::divide(sum_u, fd);
+    const float mean_ub = ojas_bf16(mean_u);
+    float sq_u = 0.0f;
+    for (uint c = 0u; c < dim; ++c) {
+        const float u = ojas_bf16(precise::divide(x[base + c], m));
+        const float d = ojas_bf16(u - mean_ub);
+        sq_u = ojas_bf16(sq_u + ojas_bf16(d * d));
+    }
+    const float var_u = precise::divide(sq_u, fd);
+    if (!isfinite(mean_u) || !isfinite(var_u)) {
+        device uint *yb = (device uint *)y;
+        for (uint c = 0u; c < dim; ++c) {
+            yb[base + c] = 0x7fc00000u;
+        }
+        return;
+    }
+    const float eps_u = precise::divide(precise::divide(eps, m), m);
+    const float denom_u = var_u + eps_u;
+    const float inv_u = (denom_u > 0.0f) ? precise::divide(1.0f, precise::sqrt(denom_u)) : 0.0f;
+    for (uint c = 0u; c < dim; ++c) {
+        y[base + c] = (precise::divide(x[base + c], m) - mean_u) * inv_u * w[c] + b[c];
     }
 }
 
@@ -3865,11 +3905,44 @@ kernel void ojas_gated_rms_fwd(
         const float v = ojas_bf16(x[base + c]);
         ss = ojas_bf16(ss + ojas_bf16(v * v));
     }
-    const float inv = precise::divide(1.0f, precise::sqrt(precise::divide(ss, (float)dim) + eps));
+    if (isfinite(ss)) {
+        const float inv = precise::divide(1.0f, precise::sqrt(precise::divide(ss, (float)dim) + eps));
+        for (uint c = 0u; c < dim; ++c) {
+            const float zv = z[base + c];
+            const float silu_z = precise::divide(zv, 1.0f + precise::exp(-zv));
+            y[base + c] = (x[base + c] * inv * w[c]) * silu_z;
+        }
+        return;
+    }
+    float m = 0.0f;
+    for (uint c = 0u; c < dim; ++c) {
+        m = max(m, fabs(x[base + c]));
+    }
+    if (!isfinite(m) || !(m > 0.0f)) {
+        device uint *yb = (device uint *)y;
+        for (uint c = 0u; c < dim; ++c) {
+            yb[base + c] = 0x7fc00000u;
+        }
+        return;
+    }
+    float ss_u = 0.0f;
+    for (uint c = 0u; c < dim; ++c) {
+        const float u = ojas_bf16(precise::divide(x[base + c], m));
+        ss_u = ojas_bf16(ss_u + ojas_bf16(u * u));
+    }
+    if (!isfinite(ss_u)) {
+        device uint *yb = (device uint *)y;
+        for (uint c = 0u; c < dim; ++c) {
+            yb[base + c] = 0x7fc00000u;
+        }
+        return;
+    }
+    const float eps_u = precise::divide(precise::divide(eps, m), m);
+    const float inv_u = precise::divide(1.0f, precise::sqrt(precise::divide(ss_u, (float)dim) + eps_u));
     for (uint c = 0u; c < dim; ++c) {
         const float zv = z[base + c];
         const float silu_z = precise::divide(zv, 1.0f + precise::exp(-zv));
-        y[base + c] = (x[base + c] * inv * w[c]) * silu_z;
+        y[base + c] = (precise::divide(x[base + c], m) * inv_u * w[c]) * silu_z;
     }
 }
 
@@ -3890,7 +3963,8 @@ kernel void ojas_gated_rms_bwd_part(
     uint part [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]])
 {
-    threadgroup float shared_stats[2];
+    threadgroup float shared_stats[3];
+    threadgroup uint shared_mode;
     const uint r0 = part * GATED_RMS_BWD_ROWS;
     const uint r1 = min(r0 + GATED_RMS_BWD_ROWS, rows);
     const ulong part_base = (ulong)part * dim;
@@ -3905,35 +3979,106 @@ kernel void ojas_gated_rms_bwd_part(
                 const float v = ojas_bf16(x[base + c]);
                 ss = ojas_bf16(ss + ojas_bf16(v * v));
             }
-            const float inv = precise::divide(1.0f, precise::sqrt(precise::divide(ss, (float)dim) + eps));
-            float dot = 0.0f;
-            for (uint c = 0u; c < dim; ++c) {
-                const float zv = z[base + c];
-                const float sig = precise::divide(1.0f, 1.0f + precise::exp(-zv));
-                const float silu_z = zv * sig;
-                const float a = ojas_bf16(ojas_bf16(gy[base + c]) * ojas_bf16(w[c]) * ojas_bf16(silu_z));
-                dot = ojas_bf16(dot + ojas_bf16(a * ojas_bf16(x[base + c])));
+            if (isfinite(ss)) {
+                const float inv = precise::divide(1.0f, precise::sqrt(precise::divide(ss, (float)dim) + eps));
+                float dot = 0.0f;
+                for (uint c = 0u; c < dim; ++c) {
+                    const float zv = z[base + c];
+                    const float sig = precise::divide(1.0f, 1.0f + precise::exp(-zv));
+                    const float silu_z = zv * sig;
+                    const float a = ojas_bf16(ojas_bf16(gy[base + c]) * ojas_bf16(w[c]) * ojas_bf16(silu_z));
+                    dot = ojas_bf16(dot + ojas_bf16(a * ojas_bf16(x[base + c])));
+                }
+                shared_stats[0] = inv;
+                shared_stats[1] = precise::divide(dot * inv * inv, (float)dim);
+                shared_stats[2] = 1.0f;
+                shared_mode = 0u;
+            } else {
+                float m = 0.0f;
+                for (uint c = 0u; c < dim; ++c) {
+                    m = max(m, fabs(x[base + c]));
+                }
+                if (!isfinite(m) || !(m > 0.0f)) {
+                    shared_mode = 2u;
+                } else {
+                    float ss_u = 0.0f;
+                    for (uint c = 0u; c < dim; ++c) {
+                        const float u = ojas_bf16(precise::divide(x[base + c], m));
+                        ss_u = ojas_bf16(ss_u + ojas_bf16(u * u));
+                    }
+                    if (!isfinite(ss_u)) {
+                        shared_mode = 2u;
+                    } else {
+                        const float eps_u = precise::divide(precise::divide(eps, m), m);
+                        const float inv_u = precise::divide(
+                            1.0f,
+                            precise::sqrt(precise::divide(ss_u, (float)dim) + eps_u));
+                        float dot_u = 0.0f;
+                        for (uint c = 0u; c < dim; ++c) {
+                            const float zv = z[base + c];
+                            const float sig = precise::divide(1.0f, 1.0f + precise::exp(-zv));
+                            const float silu_z = zv * sig;
+                            const float a = ojas_bf16(ojas_bf16(gy[base + c]) * ojas_bf16(w[c]) * ojas_bf16(silu_z));
+                            const float u = ojas_bf16(precise::divide(x[base + c], m));
+                            dot_u = ojas_bf16(dot_u + ojas_bf16(a * u));
+                        }
+                        shared_stats[0] = inv_u;
+                        shared_stats[1] = precise::divide(dot_u * inv_u * inv_u, (float)dim);
+                        shared_stats[2] = m;
+                        shared_mode = 1u;
+                    }
+                }
             }
-            shared_stats[0] = inv;
-            shared_stats[1] = precise::divide(dot * inv * inv, (float)dim);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        const float inv = shared_stats[0];
-        const float c_mean = shared_stats[1];
-        for (uint c = tid; c < dim; c += 256u) {
-            const float xv = x[base + c];
-            const float zv = z[base + c];
-            const float dy = gy[base + c];
-            const float wv = w[c];
-            const float sig = precise::divide(1.0f, 1.0f + precise::exp(-zv));
-            const float silu_z = zv * sig;
-            const float dsilu = sig * (1.0f + zv * (1.0f - sig));
-            const float norm = xv * inv;
-            dz[base + c] = dy * (norm * wv) * dsilu;
-            const float a = dy * wv * silu_z;
-            dx[base + c] = inv * (a - xv * c_mean);
-            const float term = ojas_bf16(ojas_bf16(dy) * ojas_bf16(norm) * ojas_bf16(silu_z));
-            dw_part[part_base + c] = ojas_bf16(dw_part[part_base + c] + term);
+        const uint mode = shared_mode;
+        if (mode == 2u) {
+            device uint *dxb = (device uint *)dx;
+            device uint *dzb = (device uint *)dz;
+            device uint *dwb = (device uint *)dw_part;
+            for (uint c = tid; c < dim; c += 256u) {
+                dxb[base + c] = 0x7fc00000u;
+                dzb[base + c] = 0x7fc00000u;
+                dwb[part_base + c] = 0x7fc00000u;
+            }
+        } else if (mode == 1u) {
+            const float inv_u = shared_stats[0];
+            const float c_mean_u = shared_stats[1];
+            const float m = shared_stats[2];
+            for (uint c = tid; c < dim; c += 256u) {
+                const float xv = x[base + c];
+                const float zv = z[base + c];
+                const float dy = gy[base + c];
+                const float wv = w[c];
+                const float sig = precise::divide(1.0f, 1.0f + precise::exp(-zv));
+                const float silu_z = zv * sig;
+                const float dsilu = sig * (1.0f + zv * (1.0f - sig));
+                const float u = precise::divide(xv, m);
+                const float norm = u * inv_u;
+                dz[base + c] = dy * (norm * wv) * dsilu;
+                const float a = dy * wv * silu_z;
+                dx[base + c] = precise::divide(inv_u * (a - u * c_mean_u), m);
+                const float term = ojas_bf16(ojas_bf16(dy) * ojas_bf16(norm) * ojas_bf16(silu_z));
+                dw_part[part_base + c] = ojas_bf16(dw_part[part_base + c] + term);
+            }
+        } else {
+            const float inv = shared_stats[0];
+            const float c_mean = shared_stats[1];
+            for (uint c = tid; c < dim; c += 256u) {
+                const float xv = x[base + c];
+                const float zv = z[base + c];
+                const float dy = gy[base + c];
+                const float wv = w[c];
+                const float sig = precise::divide(1.0f, 1.0f + precise::exp(-zv));
+                const float silu_z = zv * sig;
+                const float dsilu = sig * (1.0f + zv * (1.0f - sig));
+                const float norm = xv * inv;
+                dz[base + c] = dy * (norm * wv) * dsilu;
+                const float a = dy * wv * silu_z;
+                dx[base + c] = inv * (a - xv * c_mean);
+                const float term = ojas_bf16(ojas_bf16(dy) * ojas_bf16(norm) * ojas_bf16(silu_z));
+                dw_part[part_base + c] = ojas_bf16(dw_part[part_base + c] + term);
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
