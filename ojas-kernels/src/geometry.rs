@@ -228,8 +228,14 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
         GridKind::Folded("lane i >= word 0 (elements)"),
     ),
     // hybrid.wgsl: one lane per element, or one workgroup per row.
-    ("conv1d_fwd", GridKind::Folded("lane i >= word 0 (elements)")),
-    ("conv1d_dpre", GridKind::Folded("lane i >= word 0 (elements)")),
+    (
+        "conv1d_fwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "conv1d_dpre",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
     ("conv1d_dx", GridKind::Folded("lane i >= word 0 (elements)")),
     (
         "conv1d_dw",
@@ -616,8 +622,14 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
     // spatial.wgsl.
     ("im2col", GridKind::Folded("lane idx >= total")),
     ("col2im", GridKind::Folded("lane idx >= total")),
-    ("nchw_from_npc", GridKind::Folded("lane idx >= batch * ch * p")),
-    ("npc_from_nchw", GridKind::Folded("lane idx >= batch * ch * p")),
+    (
+        "nchw_from_npc",
+        GridKind::Folded("lane idx >= batch * ch * p"),
+    ),
+    (
+        "npc_from_nchw",
+        GridKind::Folded("lane idx >= batch * ch * p"),
+    ),
     (
         "chan_sum_partial",
         GridKind::Exact("grid (chunks, channels) are exact; bounds checked"),
