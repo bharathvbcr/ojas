@@ -7,15 +7,12 @@
 //! against the snapshot. Every refusal below mutates that text and first
 //! asserts the mutation happened, so no case passes vacuously.
 
-#![cfg(target_os = "macos")]
-
 use ojas_qwen35::{LayerKind, Qwen35Error, Qwen35TextConfig};
 
 const REAL: &str = include_str!("fixtures/qwen35_2b_base_config.json");
 
 fn tiny_config_path() -> std::path::PathBuf {
-    std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tessl/tests/fixtures/qwen35_train/config.json")
+    std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/qwen35_train/config.json")
 }
 
 fn mutate(from: &str, to: &str) -> String {

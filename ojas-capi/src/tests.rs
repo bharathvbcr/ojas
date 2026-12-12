@@ -2256,99 +2256,12 @@ fn an_early_return_never_leaks_a_deferred_fault_into_the_next_call() {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
 #[test]
-fn metal_without_macos_is_an_error_not_a_cpu_session() {
+fn metal_is_an_error_not_a_cpu_session() {
     let (_g, _dir) = fresh();
     let err = load_device(load::DEVICE_METAL, 1, "model.safetensors").unwrap_err();
     assert!(err.starts_with("metal:"), "{err}");
     assert_eq!(session::session_count(), 0);
-}
-
-/// Load a Metal session. When the device does not open, the load must be
-/// the open's "metal:" error and leave no session, so no CPU session stands
-/// in for Metal; then `open_or_skip` decides: a counted skip under
-/// `OJAS_ALLOW_NO_GPU=1`, a failure otherwise. CI sets it on the hosted macOS
-/// runner, whose GPU has no Metal 4 command queue.
-#[cfg(target_os = "macos")]
-fn load_metal_or_skip(path: &str) -> Option<session::Session> {
-    let loaded = match load_device(load::DEVICE_METAL, 1, path) {
-        Ok(metal) => {
-            assert_eq!(metal.device, DeviceKind::Metal, "{metal:?}");
-            Ok(metal)
-        }
-        Err(err) => {
-            assert!(err.starts_with("metal:"), "{err}");
-            assert_eq!(session::session_count(), 0);
-            Err(err)
-        }
-    };
-    open_or_skip(Gpu::Metal, "Metal load", loaded)
-}
-
-#[cfg(target_os = "macos")]
-#[test]
-fn metal_session_trains_on_the_device_and_matches_a_cpu_session() {
-    let (_g, dir) = fresh();
-    if let Some(metal) = load_metal_or_skip("model.safetensors") {
-        assert_device_steps_match_cpu(metal, &dir);
-    }
-}
-
-#[cfg(target_os = "macos")]
-#[test]
-fn metal_session_samples_on_the_device_and_matches_cpu() {
-    let (_g, _dir) = fresh();
-    if let Some(metal) = load_metal_or_skip("model.safetensors") {
-        assert_device_samples_match_cpu(metal);
-    }
-}
-
-/// A Metal session whose caller budget is past the device's recommended
-/// working set is planned down to the room the device reports, not run on
-/// the caller's number. Before the plan consulted the device, the session's
-/// budget was the caller's whatever the device could hold.
-#[cfg(target_os = "macos")]
-#[test]
-fn a_metal_budget_past_the_device_working_set_is_planned_down() {
-    let (_g, _dir) = fresh();
-    let _restore = DefaultCeiling;
-    let opened = crate::owner::open_metal(Budget::new(1 << 20), || Ok(()))
-        .map(|backend| backend.memory().unwrap());
-    let Some(probe) = open_or_skip(Gpu::Metal, "open_metal", opened) else {
-        return;
-    };
-    let ws = probe.recommended_working_set;
-    assert!(ws > 0, "{probe:?}");
-    let limit = session::hard_memory_limit().expect("this Mac reports its RAM");
-    let caller = ws + (1 << 30);
-    assert!(
-        caller <= limit,
-        "the working set {ws} leaves no room under the RAM {limit} to ask past it"
-    );
-    set_ceiling(caller).unwrap();
-    let reply = call(
-        crate::OP_LOAD,
-        &Writer::default()
-            .str(tag::PATH, "model.safetensors")
-            .u32(tag::DEVICE, load::DEVICE_METAL)
-            .u64(tag::BUDGET, caller)
-            .finish(),
-    )
-    .unwrap();
-    let (id, planned) = session_reply(&reply);
-    let s = session::require(id).unwrap();
-    let state = s.lock_state().unwrap();
-    let cap = match &state.engine {
-        crate::model::Engine::Metal(m) => m.backend.budget().cap_bytes(),
-        _ => panic!("a Metal load built another engine"),
-    };
-    assert!(
-        cap <= ws,
-        "the session budget {cap} is past the device's working set {ws} (caller {caller})"
-    );
-    // The caller learns the cut from the reply, not by a failure later.
-    assert_eq!(planned, cap, "the LOAD reply names the planned budget");
 }
 
 /// LOAD, NEW and RESUME's reply: `(id, budget)` from `id: u64, tensors: u32,
@@ -2380,25 +2293,6 @@ fn the_load_reply_names_the_session_budget() {
     };
     assert_eq!(open(Some(64 << 20)), 64 << 20);
     assert_eq!(open(None), load::DEFAULT_BUDGET_BYTES);
-}
-
-#[cfg(target_os = "macos")]
-#[test]
-fn metal_load_refuses_a_bad_file_and_honors_cancel() {
-    let (_g, _dir) = fresh();
-    assert_device_load_refuses_a_bad_file_and_honors_cancel(load::DEVICE_METAL);
-}
-
-/// The same on Metal, which defers non-finite faults as wgpu does
-/// (`docs/metal-deferred-faults.md`).
-#[cfg(target_os = "macos")]
-#[test]
-fn an_early_return_never_leaks_a_deferred_metal_fault_into_the_next_call() {
-    let (_g, dir) = fresh();
-    if load_metal_or_skip("model.safetensors").is_some() {
-        session::clear_sessions();
-        assert_an_early_return_does_not_leak(load::DEVICE_METAL, &dir);
-    }
 }
 
 /// A flag the test keeps: cancelling through the job's own context reaches

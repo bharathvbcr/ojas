@@ -415,17 +415,6 @@ fn test_rng_permutations_gumbel_and_spherical_prescale() {
             let g_hi = gumbel_key(4.0, 0xfeed_face_cafe_babe, step, cid);
             assert!(g_lo.is_finite() && g_hi.is_finite());
             assert!((g_hi - g_lo - std::f32::consts::LN_2).abs() < 1e-6);
-
-            #[cfg(all(target_os = "macos", feature = "metal"))]
-            {
-                let gpu_g =
-                    tessl::emeans::revival_gumbel_key(2.0, 0xfeed_face_cafe_babe, step, cid);
-                assert_eq!(
-                    g_lo.to_bits(),
-                    gpu_g.to_bits(),
-                    "CPU gumbel_key must match tessl::emeans::revival_gumbel_key bit-for-bit"
-                );
-            }
         }
     }
 

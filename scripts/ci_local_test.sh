@@ -147,9 +147,11 @@ run "$HEAVY" MAC_HEAVY_LABEL=x -- "${BASE[@]}" gotip
 [[ "$rc" -eq 0 ]] && [[ "$(cnt mac_heavy)" -eq 0 ]]; check "2 MAC_HEAVY_LABEL set: wrapper not invoked, rc 0" $?
 has "already under mac_heavy (x)"; check "2 MAC_HEAVY_LABEL set: says so" $?
 
-# 3. No wrapper anywhere: fail closed before any cargo.
+# 3. No wrapper anywhere (e.g. external contributor without Lappi-decision):
+#    prints a clear unlocked-run notice and runs the gates; explicit OJAS_MAC_HEAVY
+#    is still validated (exit 64 if missing or non-executable).
 run -- "${BASE[@]}" gotip
-[[ "$rc" -eq 1 ]] && has "OJAS_MAC_HEAVY" && log_lacks "cargo"; check "3 no wrapper: rc 1, names OJAS_MAC_HEAVY, no cargo (got $rc)" $?
+[[ "$rc" -eq 0 ]] && has "unlocked run" && has "OJAS_MAC_HEAVY" && [[ "$(cnt mac_heavy)" -eq 0 ]] && log_has "cargo clippy"; check "3 no wrapper: unlocked run notice, gates ran, rc 0 (got $rc)" $?
 run OJAS_MAC_HEAVY="$tmp/nonexistent" -- "${BASE[@]}" gotip
 [[ "$rc" -eq 64 ]] && log_lacks "cargo"; check "3b OJAS_MAC_HEAVY not a file: rc 64 (got $rc)" $?
 

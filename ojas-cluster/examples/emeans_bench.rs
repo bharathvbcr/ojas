@@ -134,15 +134,9 @@ fn try_open_metal(
     precision: MetalPrecision,
     budget: &Budget,
 ) -> Result<Option<EmeansEngine>, OjasError> {
-    let compiled_with_metal = cfg!(all(target_os = "macos", feature = "metal"));
-    let allow_no_gpu = std::env::var("OJAS_ALLOW_NO_GPU").ok().as_deref() == Some("1");
     match EmeansEngine::new(ClusterDevice::Metal { precision }, budget) {
         Ok(engine) => Ok(Some(engine)),
-        Err(OjasError::Unsupported { .. }) if !compiled_with_metal => Ok(None),
-        Err(err) if allow_no_gpu => {
-            eprintln!("SKIP (OJAS_ALLOW_NO_GPU=1): Metal {precision:?} unavailable: {err}");
-            Ok(None)
-        }
+        Err(OjasError::Unsupported { .. }) => Ok(None),
         Err(err) => Err(err),
     }
 }

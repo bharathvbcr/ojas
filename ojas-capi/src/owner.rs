@@ -1,8 +1,7 @@
 //! Device opens on a short-lived thread, so a cancelled load does not wait
-//! for the device. The Metal thread calls [`ojas_metal::MetalBackend::new`],
-//! whose own device thread is the only owner of tessl's `GpuRuntime` (which is
-//! not `Send`); this crate never opens a second one. The wgpu thread calls
-//! [`ojas_wgpu::WgpuBackend::open`].
+//! for the device. The wgpu thread calls [`ojas_wgpu::WgpuBackend::open`].
+//! The Metal backend lives in `tessl`'s `ojas-metal` extension crate, so
+//! requesting Metal through `ojas-capi` fails closed with an explicit error.
 
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
@@ -10,31 +9,11 @@ use std::time::Duration;
 
 use ojas_core::Budget;
 
-/// Open a [`ojas_metal::MetalBackend`] charging `budget`.
-///
-/// `check` is polled while the device opens, so a cancelled job returns
-/// without waiting for it. A backend that finishes opening after that is
-/// dropped by the abandoned thread, because its reply receiver is gone, and
-/// its device thread exits with it.
-#[cfg(target_os = "macos")]
-pub fn open_metal(
-    budget: Budget,
-    check: impl FnMut() -> Result<(), String>,
-) -> Result<ojas_metal::MetalBackend, String> {
-    open_on_thread(
-        "metal",
-        move || {
-            ojas_metal::MetalBackend::new(budget).map_err(|err| crate::ojas_error("metal", &err))
-        },
-        check,
-    )
-}
-
-/// Without macOS there is no Metal backend to open.
-#[cfg(not(target_os = "macos"))]
+/// Metal is provided by the external `tessl`/`ojas-metal` extension crate;
+/// `ojas-capi` fails closed rather than falling back to CPU.
 pub fn open_metal(mut check: impl FnMut() -> Result<(), String>) -> Result<(), String> {
     check()?;
-    Err("metal: Metal requires macOS".to_string())
+    Err("metal: Metal backend is provided by the tessl/ojas-metal extension crate".to_string())
 }
 
 /// Open a [`ojas_wgpu::WgpuBackend`] charging `budget`, polling `check` as
@@ -140,7 +119,6 @@ mod tests {
             open_on_thread::<()>("wgpu", || panic!("ojas test: open"), || Ok(())).unwrap_err();
         assert_eq!(err, "wgpu open panicked");
     }
-
     #[test]
     fn a_cancel_returns_while_an_external_provider_is_still_opening() {
         use std::sync::{Arc, Mutex};
@@ -205,18 +183,5 @@ mod tests {
             detail: "0 devices".to_string(),
         };
         assert_eq!(err, crate::device_error("load", &no_device));
-    }
-
-    #[cfg(target_os = "macos")]
-    #[test]
-    fn open_reports_the_metal_device_name() {
-        let opened = open_metal(Budget::new(1 << 20), || Ok(()));
-        if let Some(backend) = ojas_test_support::skip::open_or_skip(
-            ojas_test_support::skip::Gpu::Metal,
-            "open_metal",
-            opened,
-        ) {
-            assert!(!backend.device_name().is_empty());
-        }
     }
 }

@@ -111,10 +111,8 @@ printf '%s\n' '[package]' 'name = "a"' '[dependencies]' \
 check "$quoted" 'MISSING  a/Cargo.toml -> ../../nowhere-quoted' \
   "single-quoted TOML is parsed, not skipped"
 
-# 4. The be9e31a guard, tested on its own terms rather than through a parser
-#    weakness: a tree whose only `..` dependencies stay inside the repository.
-#    `checked` is non-zero, so a guard on it could not fire; `external` is zero,
-#    which here means this script is blind to the dependencies it exists for.
+# 4. Standalone workspace with in-tree path dependencies only: allowed now
+#    that ojas has zero out-of-repo path dependencies.
 blind="$tmp/blind"
 fixture "$blind"
 printf '%s\n' '[workspace]' 'members = ["a","b"]' > "$blind/Cargo.toml"
@@ -122,7 +120,7 @@ mkdir -p "$blind/a" "$blind/b"
 printf '%s\n' '[package]' 'name = "a"' '[dependencies]' \
   'loc = { path = "../b" }' > "$blind/a/Cargo.toml"
 printf '%s\n' '[package]' 'name = "b"' > "$blind/b/Cargo.toml"
-check "$blind" 'NONE of them leaves' "in-tree deps only cannot satisfy the guard"
+check "$blind" ok "standalone workspace with in-tree deps only passes"
 
 # 4. The 6577c1a hole: a manifest below the first level must be read. The old
 #    glob (Cargo.toml */Cargo.toml) could not see this one.
@@ -140,17 +138,18 @@ fixture "$empty"
 printf '%s\n' 'placeholder' > "$empty/README"
 check "$empty" 'returned nothing' "no tracked manifest fails closed"
 
-# 6. A linked worktree must refuse, because this workspace cannot build from
-#    one at any path (ojas-metal -> tessl -> ojas-core pins it to one location).
+# 6. A linked worktree is allowed now that the circular path dependency is gone.
 wt_base="$tmp/wtbase"
 fixture "$wt_base"
-printf '%s\n' '[workspace]' > "$wt_base/Cargo.toml"
+printf '%s\n' '[workspace]' 'members = ["a"]' > "$wt_base/Cargo.toml"
+mkdir -p "$wt_base/a"
+printf '%s\n' '[package]' 'name = "a"' > "$wt_base/a/Cargo.toml"
 git -C "$wt_base" add -A >/dev/null 2>&1
 git -C "$wt_base" commit -qm init
 git -C "$wt_base" worktree add -q --detach "$tmp/wt" >/dev/null 2>&1
 mkdir -p "$tmp/wt/scripts"
 cp "$HERE/check_siblings.sh" "$tmp/wt/scripts/"
-check "$tmp/wt" 'linked git worktree' "a linked worktree refuses"
+check "$tmp/wt" ok "a linked worktree passes layout check"
 git -C "$wt_base" worktree remove --force "$tmp/wt" >/dev/null 2>&1 || true
 
 # 7. A manifest whose path INSIDE the repository contains a space. Case 1's

@@ -4,7 +4,7 @@ version = "0.1.0"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-publish.workspace = true
+publish = false
 description = "Dev-only helpers shared by ojas test binaries: counting allocators, seeded value generators, the NaN-refusing comparator, the refusal helpers and the counted device-skip mechanism. A leaf: depends on no ojas crate."
 
 [dependencies]
@@ -12,5 +12,4 @@ description = "Dev-only helpers shared by ojas test binaries: counting allocator
 [dev-dependencies]
 ojas-core = { path = "../ojas-core" }
 ojas-cpu = { path = "../ojas-cpu" }
-ojas-metal = { path = "../ojas-metal" }
 ojas-wgpu = { path = "../ojas-wgpu" }

@@ -1,0 +1,15 @@
+// Local Go workspace template for maintainers co-developing ojas/go and gusset.
+//
+// Usage:
+//   cp go.work.example go.work
+//   # Adjust the relative path to your local gusset checkout if needed.
+//   cd go && PKG_CONFIG_PATH="$PWD/linux" go test -a -tags gusset_pkgconfig ./...
+//
+// go.work and go.work.sum are gitignored; never commit them.
+
+go 1.27
+
+use (
+	./go
+	../../devtools/gusset
+)

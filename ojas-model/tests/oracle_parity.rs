@@ -635,11 +635,6 @@ fn the_variant_goldens_fail_a_model_without_the_window_or_with_the_wrong_kv_head
 // The device trainers against torch
 // ---------------------------------------------------------------------------
 
-#[cfg(target_os = "macos")]
-fn open_metal() -> Result<ojas_metal::MetalBackend, OjasError> {
-    ojas_metal::MetalBackend::new(Budget::new(1 << 30))
-}
-
 fn open_wgpu() -> Result<ojas_wgpu::WgpuBackend, OjasError> {
     ojas_wgpu::WgpuBackend::open(Budget::new(1 << 30))
         .map_err(|e| refuse(format!("WgpuBackend::open: {e}")))
@@ -687,22 +682,6 @@ fn device_suite<B: Backend>(name: &str, m: &mut Device<B>, gates: &Gates, grad_n
             c.worst, c.tolerance
         );
     }
-}
-
-#[cfg(target_os = "macos")]
-#[test]
-fn metal_trainer_matches_torch_on_the_tiny_fixtures() {
-    on_device(Gpu::Metal, "MetalBackend::new", open_metal, |m| {
-        device_suite("metal", m, &GPU_GATES, GPU_GRAD_NORM_REL);
-    });
-}
-
-#[cfg(target_os = "macos")]
-#[test]
-fn metal_matches_torch_on_gqa_and_sliding_window_forward_and_backward() {
-    on_device(Gpu::Metal, "MetalBackend::new", open_metal, |m| {
-        variant_suite("metal", m, &GPU_GATES);
-    });
 }
 
 #[test]

@@ -22,9 +22,8 @@
 //! - [`state`]: the masters and AdamW-moment directory format on disk through
 //!   ojas-io (shard planner, streaming writer, checked reader).
 //!
-//! Off macOS the crate is empty: tessl builds only there.
-
-#![cfg(target_os = "macos")]
+//! Host-neutral across all platforms; the tessl Metal cross-check and GPU
+//! tests live in `tessl`'s `ojas-qwen35-metal` crate.
 
 pub mod config;
 pub mod error;

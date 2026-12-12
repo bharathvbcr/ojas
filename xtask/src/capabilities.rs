@@ -239,6 +239,16 @@ pub fn collect(repo_root: &Path) -> Result<Capabilities, String> {
     let mut backends = Vec::new();
     for (name, crate_name, rel_path, ty_name) in backend_specs {
         let path = canonical_root.join(rel_path);
+        if !path.is_file() && name == "metal" {
+            // ojas-metal lives out-of-tree in tessl; preserve its recorded
+            // coverage entry from docs/data/capabilities.json.
+            backends.push(load_recorded_backend_coverage(
+                &canonical_root.join("docs/data/capabilities.json"),
+                name,
+                crate_name,
+            )?);
+            continue;
+        }
         let src = fs::read_to_string(&path)
             .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
         let ast = syn::parse_file(&src)
@@ -303,6 +313,59 @@ pub fn collect(repo_root: &Path) -> Result<Capabilities, String> {
             wgpu_max_head_dim,
             gqa_training_supported,
         },
+    })
+}
+
+fn load_recorded_backend_coverage(
+    caps_path: &Path,
+    name: &str,
+    crate_name: &str,
+) -> Result<BackendCoverage, String> {
+    let raw = fs::read_to_string(caps_path)
+        .map_err(|e| format!("failed to read {}: {e}", caps_path.display()))?;
+    let root = json::parse(&raw)?;
+    let entry = root
+        .get("backends")
+        .and_then(|v| v.get("implementations"))
+        .and_then(|v| v.get(name))
+        .ok_or_else(|| {
+            format!(
+                "{} missing backends.implementations.{name}",
+                caps_path.display()
+            )
+        })?;
+    let implemented = match entry.get("implemented") {
+        Some(Value::Int(n)) if *n >= 0 => *n as usize,
+        _ => {
+            return Err(format!(
+                "{} missing non-negative integer backends.implementations.{name}.implemented",
+                caps_path.display()
+            ));
+        }
+    };
+    let read_str_list = |field: &str| -> Result<Vec<String>, String> {
+        let arr = entry
+            .get(field)
+            .and_then(Value::as_array)
+            .ok_or_else(|| format!("{} missing {name}.{field} array", caps_path.display()))?;
+        arr.iter()
+            .map(|v| {
+                v.as_str()
+                    .map(ToString::to_string)
+                    .ok_or_else(|| format!("{} non-string in {name}.{field}", caps_path.display()))
+            })
+            .collect()
+    };
+    Ok(BackendCoverage {
+        name: name.to_string(),
+        crate_name: entry
+            .get("crate")
+            .and_then(Value::as_str)
+            .unwrap_or(crate_name)
+            .to_string(),
+        implemented,
+        trait_defaults: read_str_list("trait_defaults")?,
+        refusing_defaults: read_str_list("refusing_defaults")?,
     })
 }
 

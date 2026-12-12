@@ -43,42 +43,17 @@ fail() {
 }
 
 # ---------------------------------------------------------------------------
-# 1. Are we in a linked worktree? If so, stop: this workspace cannot build
-#    from one, and the error cargo would give names the wrong cause.
+# 1. Report checkout kind (primary checkout or linked git worktree).
 #
-# A linked worktree's `.git` is a regular file holding a gitdir pointer; a
-# primary checkout's is a directory.
+# Linked git worktrees are supported now that the circular path dependency with
+# tessl has been eliminated and ojas builds standalone against versioned crates.
 # ---------------------------------------------------------------------------
 echo "==> checkout kind"
 if [ -f .git ]; then
-  echo "This is a linked git worktree: $ROOT" >&2
-  echo >&2
-  echo "ojas cannot be built from a worktree, at any path, and the reason is a" >&2
-  echo "dependency cycle between fixed on-disk locations rather than anything" >&2
-  echo "about this worktree:" >&2
-  echo >&2
-  echo "  ojas-metal/Cargo.toml  ->  tessl = { path = \"../../tessl\" }" >&2
-  echo "  tessl/Cargo.toml       ->  ojas-core, ojas-io (path ../ojas/... in older tessl; versioned, patched to this workspace, in tessl main)" >&2
-  echo >&2
-  echo "Under .claude/worktrees/<lane>/ the first path resolves to nothing, and" >&2
-  echo "cargo reports a missing tessl manifest on every toolchain — which says" >&2
-  echo "nothing about MSRV, features or your changes. Moved to a sibling depth" >&2
-  echo "where it does resolve, tessl then pulls the PRIMARY checkout's" >&2
-  echo "ojas-core while this worktree's own ojas-core is a workspace member," >&2
-  echo "and cargo refuses two different packages of one name:" >&2
-  echo >&2
-  echo "  error: package collision in the lockfile: packages ojas-core v0.1.0" >&2
-  echo "  (<worktree>/ojas-core) and ojas-core v0.1.0 (<primary>/ojas-core)" >&2
-  echo "  are different, but only one can be written to lockfile unambiguously" >&2
-  echo >&2
-  echo "Symlinking does not help; cargo canonicalises paths first." >&2
-  echo >&2
-  echo "Build and test from the primary checkout, one writer at a time. A" >&2
-  echo "docs-only lane is fine in a worktree — it just must not run this gate," >&2
-  echo "or cargo." >&2
-  exit 1
+  echo "linked git worktree: $ROOT"
+else
+  echo "primary checkout: $ROOT"
 fi
-echo "primary checkout: $ROOT"
 
 # ---------------------------------------------------------------------------
 # 2. Every path dependency in every member manifest resolves to a real crate.
@@ -170,16 +145,11 @@ EOF_MANIFESTS
 # parser now accepts both quote forms (tessl's mirror reached the same fix), so
 # that particular blinding is closed; the guard stays, because it is the general
 # backstop for any future parser change, not a patch for one syntax.
-if [ "$external" -eq 0 ]; then
-  fail "parsed $checked path dependencies but NONE of them leaves this
-       repository. ojas path-depends on tessl (../../tessl) and gusset
-       (../../../devtools/gusset/crates/gusset), so zero is impossible and the
-       parser has stopped matching them — note it requires double-quoted TOML.
-       This check is now blind to exactly what it exists to check. Fix the
-       parser; do not ignore this."
-fi
 [ "$missing" -eq 0 ] || fail "$missing of $checked path dependencies do not resolve (see above)"
 echo "$checked path dependencies resolve, $external of them leaving this repository"
+if [ "$external" -eq 0 ]; then
+  echo "  standalone workspace: zero out-of-repo path dependencies"
+fi
 
 # ---------------------------------------------------------------------------
 # 3. What state are those siblings in?
@@ -217,7 +187,11 @@ done
 # failure cannot be read as a layout failure.
 # ---------------------------------------------------------------------------
 echo "==> cargo resolves the workspace (--locked --offline)"
-if ! err="$(cargo metadata --locked --offline --format-version 1 2>&1 >/dev/null)"; then
+CONFIG_ARGS=()
+if [ -f .cargo/config.local.toml ]; then
+  CONFIG_ARGS=(--config .cargo/config.local.toml)
+fi
+if ! err="$(cargo metadata --locked --offline "${CONFIG_ARGS[@]}" --format-version 1 2>&1 >/dev/null)"; then
   echo "$err" >&2
   fail "cargo cannot resolve this workspace. The layout checks above passed, so
        this is a manifest or lockfile problem, not a missing sibling."

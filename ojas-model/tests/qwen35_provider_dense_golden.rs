@@ -230,49 +230,13 @@ fn cpu_arms(scratch: &Path) -> Vec<String> {
     ]
 }
 
-fn metal_arms(scratch: &Path) -> Vec<String> {
-    use ojas_core::Tensor;
-    use ojas_metal::MetalBackend;
-    use ojas_model::preflight::{Calibration, Point};
-    let Some(backend) = crate::common::metal_or_skip(ojas_core::Budget::new(2 << 30)) else {
-        return Vec::new();
-    };
-    let hooks = DeviceHooks {
-        freeze: Some(Box::new(|m: &MetalBackend, t: &Tensor| m.freeze_checked(t))),
-        rebind: Some(Box::new(|m: &MetalBackend, b: ojas_core::Budget| {
-            m.with_budget(b)
-        })),
-    };
-    let base = dir().join("model.safetensors");
-    let c = open_config(&base, None, DType::Bf16, ActivationCheckpoint::Off);
-    let mut p = TapeStepProvider::open_lora(backend, hooks, c, init()).unwrap();
-    let calibration = Calibration::from_points(
-        "tiny",
-        1,
-        &[
-            Point {
-                tokens: 8,
-                peak_bytes: 1 << 20,
-            },
-            Point {
-                tokens: 16,
-                peak_bytes: 2 << 20,
-            },
-        ],
-    )
-    .unwrap();
-    p.preflight(&calibration, 16, &[16], 1 << 30, 0).unwrap();
-    vec![arm_line("metal-bf16-off", p, scratch)]
-}
-
 #[test]
 #[ignore = "bit golden of Accelerate GEMM, which repeats only on the machine class and macOS build that wrote it (Apple M5 Pro, macOS 27.2.1 26B131); run with --ignored on such a Mac"]
 fn the_dense_arms_are_byte_identical_to_the_base_commit() {
     let scratch = std::env::temp_dir().join(format!("ojas-dense-golden-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&scratch);
     std::fs::create_dir_all(&scratch).unwrap();
-    let mut lines = cpu_arms(&scratch);
-    lines.extend(metal_arms(&scratch));
+    let lines = cpu_arms(&scratch);
     let _ = std::fs::remove_dir_all(&scratch);
     let got = lines.join("\n") + "\n";
     if let Some(out) = std::env::var_os("OJAS_WRITE_DENSE_GOLDEN") {

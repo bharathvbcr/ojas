@@ -102,12 +102,3 @@ fn frozen_linear_backward_cpu() {
     cpu.start_workers().unwrap();
     rows("cpu_fast", &cpu, Tensor::clone);
 }
-
-#[cfg(target_os = "macos")]
-#[test]
-#[ignore = "benchmark; run with --release -- --ignored --nocapture --test-threads=1"]
-fn frozen_linear_backward_metal() {
-    use ojas_core::BackendCore;
-    let m = ojas_metal::MetalBackend::new(Budget::new(24 << 30)).unwrap();
-    rows("metal", &m, |t| m.upload(t).unwrap());
-}

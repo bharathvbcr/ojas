@@ -4,7 +4,7 @@ version = "0.1.0"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
-publish.workspace = true
+repository.workspace = true
 description = "Portable GPU path. One WGSL compute shader, launched through wgpu."
 
 [features]
@@ -13,9 +13,9 @@ description = "Portable GPU path. One WGSL compute shader, launched through wgpu
 coop-matrix = []
 
 [dependencies]
-ojas-device = { path = "../ojas-device" }
-ojas-kernels = { path = "../ojas-kernels" }
-ojas-core = { path = "../ojas-core" }
+ojas-device = { version = "0.1.0", path = "../ojas-device" }
+ojas-kernels = { version = "0.1.0", path = "../ojas-kernels" }
+ojas-core = { version = "0.1.0", path = "../ojas-core" }
 # crates.io wgpu 30.0.1, published 2026-08-22. Default features include metal,
 # vulkan, dx12, gles, and wgsl. This crate selects the HAL at runtime.
 wgpu = "=30.0.1"
@@ -24,6 +24,6 @@ wgpu = "=30.0.1"
 pollster = "=1.0.1"
 
 [dev-dependencies]
-ojas-cpu = { path = "../ojas-cpu" }
-ojas-oracle = { path = "../ojas-oracle" }
+ojas-cpu = { version = "0.1.0", path = "../ojas-cpu" }
+ojas-oracle = { version = "0.1.0", path = "../ojas-oracle" }
 ojas-test-support = { path = "../ojas-test-support" }
