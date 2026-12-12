@@ -51,16 +51,16 @@
 
 use ojas_autograd::Tape;
 use ojas_core::{
-    next_step, AdamWConfig, AutocastGuard, AutocastMode, Backend, BackendId, CeChunk, DType,
-    DataCursor, MuonNs5Config, Ns5Precision, OjasError, OptimizerKind, Tensor,
+    next_step, AdamWConfig, AutocastGuard, AutocastMode, Backend, BackendId, Budget, CeChunk,
+    DType, DataCursor, MuonNs5Config, Ns5Precision, OjasError, OptimizerKind, Tensor,
 };
 use ojas_cpu::{
     scaled_lr, LrSchedule, OptimGroup, ADAM_HYBRID_WEIGHT_DECAY, MUON_MOMENTUM, MUON_WEIGHT_DECAY,
 };
-use ojas_data::{Batch, BatchSampler, DataError, SamplerConfig, TokenBin};
+use ojas_data::{Batch, BatchSampler, DataError, PrefetchSampler, SamplerConfig, TokenBin};
 use ojas_io::quote;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use crate::block::{bind, forward_loss, ActivationCheckpoint, Rope};
 use crate::init::{fnv1a, fnv1a_extend};
@@ -343,9 +343,13 @@ pub struct Trainer<B: Backend> {
     pub(crate) slots: Vec<Slot>,
     pub(crate) rope: Rope,
     pub(crate) step: u64,
-    pub(crate) bin: TokenBin,
+    pub(crate) bin: Arc<TokenBin>,
     pub(crate) sampler: SamplerConfig,
     pub(crate) cursor: DataCursor,
+    /// Bounded background prefetcher persisting across committed steps; lazily
+    /// spawned on the first [`Trainer::step`] and dropped on rollback or error
+    /// so it always re-syncs from `self.cursor`.
+    pub(crate) prefetch: Option<PrefetchSampler>,
     /// Set once an optimizer, sync or settle error left the parameters
     /// partly updated; read through [`Trainer::state`]. Atomic so a `&self`
     /// path ([`Trainer::save`]) can poison.
@@ -605,9 +609,10 @@ impl<B: Backend> Trainer<B> {
             slots,
             rope,
             step,
-            bin,
+            bin: Arc::new(bin),
             sampler,
             cursor,
+            prefetch: None,
             poisoned: AtomicBool::new(false),
             poison_cause: OnceLock::new(),
             pending_settle: AtomicBool::new(false),
@@ -757,16 +762,51 @@ impl<B: Backend> Trainer<B> {
     /// capacity never poisons. To measure each step, this resets
     /// `backend().budget()`'s [`ojas_core::Budget::peak_bytes`] at its
     /// start; a caller watching that peak reads it per step, not per run.
+    /// Ensure the background prefetcher is running from `self.cursor`.
+    fn ensure_prefetch(&mut self) -> Result<&mut PrefetchSampler, OjasError> {
+        if self.prefetch.is_none() {
+            let depth = self.cfg.accum.clamp(2, 8);
+            let scratch = PrefetchSampler::scratch_buffer_bytes(&self.bin, &self.sampler)?;
+            let one_batch = PrefetchSampler::batch_buffer_bytes(&self.sampler)?;
+            let slots = (depth as u64).saturating_add(2);
+            let cap = scratch
+                .saturating_add(one_batch.saturating_mul(slots))
+                .max(1);
+            let host_budget = Budget::new(cap);
+            let pf = PrefetchSampler::resume(
+                Arc::clone(&self.bin),
+                self.sampler.clone(),
+                self.cursor,
+                depth,
+                host_budget,
+            )?;
+            self.prefetch = Some(pf);
+        }
+        Ok(self.prefetch.as_mut().expect("prefetch just initialized"))
+    }
+
     pub fn step(&mut self) -> Result<StepReport, OjasError> {
         self.ready_settled()?;
         let before = self.step;
-        let mut sampler = BatchSampler::resume(&self.bin, self.sampler.clone(), self.cursor)
-            .map_err(data_error)?;
-        let mut batches = Vec::with_capacity(self.cfg.accum);
-        for _ in 0..self.cfg.accum {
-            batches.push(sampler.next_batch().map_err(data_error)?);
+        let accum = self.cfg.accum;
+        let mut batches = Vec::with_capacity(accum);
+        let mut after = self.cursor;
+        {
+            let prefetch = self.ensure_prefetch()?;
+            for _ in 0..accum {
+                match prefetch.next_batch() {
+                    Ok(pb) => {
+                        let (batch, cursor) = pb.into_parts();
+                        after = cursor;
+                        batches.push(batch);
+                    }
+                    Err(e) => {
+                        self.prefetch = None;
+                        return Err(e);
+                    }
+                }
+            }
         }
-        let after = sampler.cursor();
         match self.run(&batches) {
             Ok(report) => {
                 self.cursor = after;
@@ -779,6 +819,9 @@ impl<B: Backend> Trainer<B> {
                 Err(err)
             }
             Err(err) => {
+                // Any non-committed failure (rollback or SkipBatch) resets the
+                // prefetcher so the next step starts cleanly at `self.cursor`.
+                self.prefetch = None;
                 let skippable = self.state() == TrainState::Ready
                     && self.cfg.on_nonfinite == NonFinitePolicy::SkipBatch
                     && matches!(err, OjasError::NonFinite { .. });

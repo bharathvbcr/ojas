@@ -954,7 +954,6 @@ pub struct RowFit {
 /// The most passes of [`TapeStepProvider::batch_rows`]'s search at one width: a bisection
 /// over 1..=count takes at most `log2(count) + 1`, so 40 covers any `usize`.
 const MAX_FIT_TRIES: usize = 40;
-
 /// The Qwen3.5 Tape tower, driven one sequence at a time. See the module docs.
 pub struct TapeStepProvider<B: Backend> {
     backend: B,

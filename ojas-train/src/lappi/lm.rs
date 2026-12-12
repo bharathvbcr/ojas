@@ -9,7 +9,9 @@
 //! (`sum / rows`), so the group's loss (the plain mean of its micro-batches') is the per-token mean
 //! over the group and does not shrink with `accum`.
 
-use super::run_control::ConsumedPrefix;
+use ojas_core::DataCursor;
+
+use super::run_control::{ConsumedPrefix, FoldPart};
 use super::trainer::{
     BatchCounts, ConsumedBatch, HostParams, MicroBatchPlan, MicroLoss, Objective, SequenceWork,
     TrainError,
@@ -24,6 +26,22 @@ pub struct WindowBatch {
 }
 
 impl WindowBatch {
+    /// Construct from owned `tokens` and `targets` vectors without cloning.
+    pub fn from_vecs(index: u64, tokens: Vec<u32>, targets: Vec<u32>) -> Result<Self, TrainError> {
+        if tokens.is_empty() || targets.is_empty() || targets.len() > tokens.len() {
+            return Err(TrainError::Refused(format!(
+                "window {index}: {} targets for {} fed ids",
+                targets.len(),
+                tokens.len()
+            )));
+        }
+        Ok(Self {
+            index,
+            tokens,
+            targets,
+        })
+    }
+
     /// A window of `ids` (at least 2): every id is fed and every id but the first is a target, so
     /// the last fed position has no target (`t` ids fed, `t - 1` rows scored).
     pub fn shifted(index: u64, ids: &[u32]) -> Result<Self, TrainError> {
@@ -58,20 +76,16 @@ impl WindowBatch {
     }
 }
 
-fn le_bytes(v: &[u32]) -> Vec<u8> {
-    v.iter().flat_map(|t| t.to_le_bytes()).collect()
-}
-
 impl ConsumedBatch for WindowBatch {
     fn index(&self) -> u64 {
         self.index
     }
 
     fn fold_into(&self, prefix: &mut ConsumedPrefix) -> Result<(), TrainError> {
-        prefix.fold(&[
-            &self.index.to_be_bytes(),
-            &le_bytes(&self.tokens),
-            &le_bytes(&self.targets),
+        prefix.fold_stream(&[
+            FoldPart::Bytes(&self.index.to_be_bytes()),
+            FoldPart::U32Le(&self.tokens),
+            FoldPart::U32Le(&self.targets),
         ]);
         Ok(())
     }
@@ -94,6 +108,34 @@ impl NextToken {
         }
         Ok(Self { accum, rows: 0 })
     }
+
+    fn plan_parts(
+        &mut self,
+        index: u64,
+        tokens: Vec<u32>,
+        targets: Vec<u32>,
+    ) -> Result<MicroBatchPlan, TrainError> {
+        let rows = targets.len();
+        if rows == 0 || rows > tokens.len() {
+            return Err(TrainError::Refused(format!(
+                "batch {index}: {rows} targets for {} fed ids",
+                tokens.len()
+            )));
+        }
+        let rows_u32 = u32::try_from(rows)
+            .map_err(|_| TrainError::Refused(format!("batch {index}: {rows} rows")))?;
+        self.rows = rows;
+        Ok(MicroBatchPlan {
+            sequences: vec![SequenceWork {
+                tokens,
+                positions: (0..rows_u32).collect(),
+                targets,
+                hidden_at: Vec::new(),
+            }],
+            row_scale: 1.0 / (rows as f32 * self.accum as f32),
+            counts: BatchCounts::default(),
+        })
+    }
 }
 
 impl Objective for NextToken {
@@ -104,27 +146,154 @@ impl Objective for NextToken {
     }
 
     fn plan(&mut self, batch: &WindowBatch) -> Result<MicroBatchPlan, TrainError> {
-        let rows = batch.targets.len();
-        if rows == 0 || rows > batch.tokens.len() {
+        self.plan_parts(batch.index, batch.tokens.clone(), batch.targets.clone())
+    }
+
+    fn plan_owned(&mut self, batch: WindowBatch) -> Result<MicroBatchPlan, TrainError> {
+        self.plan_parts(batch.index, batch.tokens, batch.targets)
+    }
+
+    fn hidden_grad(
+        &mut self,
+        _seq: usize,
+        _positions: &[u32],
+        _hidden: &[f32],
+        _width: usize,
+    ) -> Result<Vec<f32>, TrainError> {
+        Err(TrainError::Refused(
+            "this objective has no outside loss".into(),
+        ))
+    }
+
+    fn close(&mut self, row_loss_sums: &[f64]) -> Result<MicroLoss, TrainError> {
+        if self.rows == 0 {
+            return Err(TrainError::Refused("close before plan".into()));
+        }
+        Ok(MicroLoss {
+            total: row_loss_sums.iter().sum::<f64>() / self.rows as f64,
+            channels: Vec::new(),
+        })
+    }
+
+    fn host(&mut self) -> Option<&mut dyn HostParams> {
+        None
+    }
+
+    fn host_ref(&self) -> Option<&dyn HostParams> {
+        None
+    }
+}
+
+/// A multi-sequence micro-batch of equal-length [`WindowBatch`]es executed on one batched tape
+/// via [`crate::lappi::step::StepProvider::accumulate_batch`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchedWindowBatch {
+    pub index: u64,
+    pub windows: Vec<WindowBatch>,
+    pub cursor: Option<DataCursor>,
+}
+
+impl ConsumedBatch for BatchedWindowBatch {
+    fn index(&self) -> u64 {
+        self.index
+    }
+
+    fn fold_into(&self, prefix: &mut ConsumedPrefix) -> Result<(), TrainError> {
+        let mut parts: Vec<FoldPart<'_>> = Vec::with_capacity(1 + 2 * self.windows.len());
+        let idx_bytes = self.index.to_be_bytes();
+        parts.push(FoldPart::Bytes(&idx_bytes));
+        for w in &self.windows {
+            parts.push(FoldPart::U32Le(&w.tokens));
+            parts.push(FoldPart::U32Le(&w.targets));
+        }
+        prefix.fold_stream(&parts);
+        Ok(())
+    }
+
+    fn data_cursor(&self) -> Option<DataCursor> {
+        self.cursor
+    }
+}
+
+/// Next-token cross entropy over a [`BatchedWindowBatch`] (`B >= 1` equal-length sequences per
+/// micro-batch, `accum` micro-batches per optimizer step).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct BatchedNextToken {
+    accum: u32,
+    rows: usize,
+}
+
+impl BatchedNextToken {
+    pub fn new(accum: u32) -> Result<Self, TrainError> {
+        if accum == 0 {
+            return Err(TrainError::Refused(
+                "an accumulation group holds at least one micro-batch".into(),
+            ));
+        }
+        Ok(Self { accum, rows: 0 })
+    }
+
+    fn plan_windows(
+        &mut self,
+        index: u64,
+        windows: Vec<WindowBatch>,
+    ) -> Result<MicroBatchPlan, TrainError> {
+        if windows.is_empty() {
             return Err(TrainError::Refused(format!(
-                "batch {}: {rows} targets for {} fed ids",
-                batch.index,
-                batch.tokens.len()
+                "batch {index}: batched micro-batch has no sequences"
             )));
         }
-        let rows_u32 = u32::try_from(rows)
-            .map_err(|_| TrainError::Refused(format!("batch {}: {rows} rows", batch.index)))?;
-        self.rows = rows;
-        Ok(MicroBatchPlan {
-            sequences: vec![SequenceWork {
-                tokens: batch.tokens.clone(),
+        let seq_len = windows[0].tokens.len();
+        let mut total_rows = 0usize;
+        let mut sequences = Vec::with_capacity(windows.len());
+        for (i, w) in windows.into_iter().enumerate() {
+            let rows = w.targets.len();
+            if rows == 0 || rows > w.tokens.len() {
+                return Err(TrainError::Refused(format!(
+                    "batch {index} seq {i}: {rows} targets for {} fed ids",
+                    w.tokens.len()
+                )));
+            }
+            if w.tokens.len() != seq_len {
+                return Err(TrainError::Refused(format!(
+                    "batch {index} seq {i}: length {} != {seq_len}",
+                    w.tokens.len()
+                )));
+            }
+            let rows_u32 = u32::try_from(rows)
+                .map_err(|_| TrainError::Refused(format!("batch {index} seq {i}: {rows} rows")))?;
+            total_rows = total_rows.checked_add(rows).ok_or_else(|| {
+                TrainError::Refused(format!("batch {index}: total rows overflow"))
+            })?;
+            sequences.push(SequenceWork {
+                tokens: w.tokens,
                 positions: (0..rows_u32).collect(),
-                targets: batch.targets.clone(),
+                targets: w.targets,
                 hidden_at: Vec::new(),
-            }],
-            row_scale: 1.0 / (rows as f32 * self.accum as f32),
+            });
+        }
+        self.rows = total_rows;
+        Ok(MicroBatchPlan {
+            sequences,
+            row_scale: 1.0 / (total_rows as f32 * self.accum as f32),
             counts: BatchCounts::default(),
         })
+    }
+}
+
+impl Objective for BatchedNextToken {
+    type Batch = BatchedWindowBatch;
+
+    fn run_kind(&self) -> &'static str {
+        "ft"
+    }
+
+    fn plan(&mut self, batch: &BatchedWindowBatch) -> Result<MicroBatchPlan, TrainError> {
+        self.plan_windows(batch.index, batch.windows.clone())
+    }
+
+    fn plan_owned(&mut self, batch: BatchedWindowBatch) -> Result<MicroBatchPlan, TrainError> {
+        self.plan_windows(batch.index, batch.windows)
     }
 
     fn hidden_grad(

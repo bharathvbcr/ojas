@@ -38,6 +38,7 @@ use std::fs;
 use std::io::{Read as _, Write as _};
 use std::path::{Component, Path, PathBuf};
 
+use ojas_core::DataCursor;
 use ojas_io::json::{DEFAULT_MAX_INPUT_BYTES, JsonValue as Value, parse_json};
 use ojas_io::sha256::{Sha256, handle_sha256_hex, sha256};
 use ojas_io::{IoError, open_nofollow, read_regular_text};
@@ -360,6 +361,13 @@ pub trait ConsumedBatch {
     /// target_index, span_target, line_starts]`, each array as its numpy buffer's bytes (C
     /// order, its own dtype) and an absent optional array as no bytes.
     fn fold_into(&self, prefix: &mut ConsumedPrefix) -> Result<(), TrainError>;
+
+    /// Optional post-batch [`DataCursor`] for deterministic `TokenBin` streams.
+    /// When present alongside [`CursorSource`], checkpoints record it so resume
+    /// runs in O(1) without re-hashing skipped batches.
+    fn data_cursor(&self) -> Option<DataCursor> {
+        None
+    }
 }
 
 /// Parameters trained on the host beside the provider's (Lappi's span head).
@@ -435,6 +443,12 @@ pub trait Objective {
 
     /// Plan one micro-batch. Called once per batch, before any of its sequences runs.
     fn plan(&mut self, batch: &Self::Batch) -> Result<MicroBatchPlan, TrainError>;
+
+    /// Plan one micro-batch taking ownership of `batch` so objectives can move token/target
+    /// buffers into [`SequenceWork`] without cloning. Defaults to [`Self::plan`].
+    fn plan_owned(&mut self, batch: Self::Batch) -> Result<MicroBatchPlan, TrainError> {
+        self.plan(&batch)
+    }
 
     /// The outside loss's gradient at sequence `seq` of the batch last planned: `hidden` is
     /// `[positions.len(), width]`, row-major; returns the same shape. Accumulates the host
@@ -633,6 +647,23 @@ impl EpochLink {
     }
 }
 
+/// Identity of a deterministic `TokenBin` source for O(1) cursor-verified resume.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CursorSource {
+    /// 64 lowercase hex digits: SHA-256 of the underlying token shard file.
+    pub shard_sha256: String,
+    /// Encoded `SamplerRngState` (16 bytes: version, generator, seed).
+    pub rng_state: [u8; 16],
+}
+
+/// Deterministic `TokenBin` cursor metadata persisted in `trainer.json` under `"cursor_resume"`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CursorCheckpoint {
+    pub shard_sha256: String,
+    pub rng_state: [u8; 16],
+    pub cursor: DataCursor,
+}
+
 /// A checkpoint read back: where the run was and what it had done.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResumeState {
@@ -660,6 +691,8 @@ pub struct ResumeState {
     pub host_values: Vec<Vec<f32>>,
     /// Each host entry's moments and its own AdamW step count.
     pub host_state: Vec<EntryState>,
+    /// Present when the checkpoint was written with [`CursorSource`] for O(1) resume.
+    pub cursor_checkpoint: Option<CursorCheckpoint>,
 }
 
 /// Optional callbacks.
@@ -876,7 +909,7 @@ where
     I: IntoIterator<Item = Result<O::Batch, TrainError>>,
 {
     train_core(
-        provider, objective, batches, cfg, rule, clock, resume, hooks, None,
+        provider, objective, batches, cfg, rule, clock, resume, hooks, None, None,
     )
 }
 
@@ -919,6 +952,46 @@ where
         resume,
         hooks,
         Some(after_step),
+        None,
+    )
+}
+
+/// [`train_with_after_step`] with O(1) cursor-verified resume for deterministic `TokenBin`
+/// sources.
+///
+/// Checkpoints written during the run record `cursor_source`'s shard SHA-256, `SamplerRngState`,
+/// and the post-batch [`DataCursor`]. When resuming from such a checkpoint, the trainer verifies
+/// shard SHA-256 and `SamplerRngState` and starts directly at `resume.next_index` in O(1) time
+/// instead of scanning and re-hashing `O(start_index)` skipped batches.
+#[allow(clippy::too_many_arguments)]
+pub fn train_with_after_step_and_cursor<P, O, I>(
+    provider: &mut P,
+    objective: &mut O,
+    batches: I,
+    cfg: &TrainConfig,
+    rule: TableRule<'_>,
+    clock: &dyn Clock,
+    resume: Option<ResumeState>,
+    hooks: &mut Hooks<'_>,
+    after_step: Option<&mut AfterStep<'_, P>>,
+    cursor_source: &CursorSource,
+) -> Result<TrainResult, TrainError>
+where
+    P: StepProvider,
+    O: Objective,
+    I: IntoIterator<Item = Result<O::Batch, TrainError>>,
+{
+    train_core(
+        provider,
+        objective,
+        batches,
+        cfg,
+        rule,
+        clock,
+        resume,
+        hooks,
+        after_step,
+        Some(cursor_source),
     )
 }
 
@@ -933,6 +1006,7 @@ fn train_core<P, O, I>(
     resume: Option<ResumeState>,
     hooks: &mut Hooks<'_>,
     mut after_step: Option<&mut AfterStep<'_, P>>,
+    cursor_source: Option<&CursorSource>,
 ) -> Result<TrainResult, TrainError>
 where
     P: StepProvider,
@@ -1044,6 +1118,7 @@ where
     let mut resume_digest: Option<String> = None;
     let mut epoch_link: Option<EpochLink> = None;
     let mut resumed_from: Option<PathBuf> = None;
+    let mut resumed_cursor_ckpt: Option<CursorCheckpoint> = None;
     if let Some(r) = resume {
         if r.seed != cfg.seed {
             return Err(TrainError::Refused(format!(
@@ -1113,6 +1188,7 @@ where
         start_index = r.next_index;
         resume_digest = Some(r.consumed_digest);
         epoch_link = r.epoch_link;
+        resumed_cursor_ckpt = r.cursor_checkpoint;
     } else if provider.step_count() != 0 {
         return Err(TrainError::Refused(format!(
             "a fresh run was handed a provider that has already taken {} step(s)",
@@ -1133,44 +1209,81 @@ where
     let mut pending: Option<O::Batch> = None;
 
     // ---- a resume rebuilds the data side and proves it is the same data ------------------
-    if start_index > 0 {
-        let mut skipped = 0u64;
-        loop {
-            let Some(b) = source.next() else {
-                return Err(TrainError::Refused(format!(
-                    "resume wanted batch index {start_index} but the source ended first; this is not \
-                     the source the checkpoint was taken from"
-                )));
-            };
-            let b = b?;
-            if skipped >= max_micro {
-                return Err(TrainError::Refused(format!(
-                    "skipped {skipped} batches without reaching index {start_index}"
-                )));
-            }
-            if b.index() < start_index {
-                b.fold_into(&mut consumed)?;
-                skipped += 1;
-                continue;
-            }
+    let mut last_cursor: Option<DataCursor> = resumed_cursor_ckpt.as_ref().map(|c| c.cursor);
+    if let (Some(src), Some(want)) = (cursor_source, &resume_digest) {
+        // O(1) cursor-verified resume for deterministic TokenBin sources: verify shard SHA-256
+        // and SamplerRngState against the checkpoint instead of re-hashing O(start_index) batches.
+        let Some(cc) = &resumed_cursor_ckpt else {
+            return Err(TrainError::Refused(
+                "cursor-verified resume requested, but the checkpoint carries no cursor_resume metadata"
+                    .into(),
+            ));
+        };
+        if cc.shard_sha256 != src.shard_sha256 {
+            return Err(TrainError::Refused(format!(
+                "cursor-verified resume shard sha256 {} does not match checkpoint {}",
+                src.shard_sha256, cc.shard_sha256
+            )));
+        }
+        if cc.rng_state != src.rng_state {
+            return Err(TrainError::Refused(
+                "cursor-verified resume SamplerRngState does not match checkpoint".into(),
+            ));
+        }
+        consumed = ConsumedPrefix::continuing(want, start_index);
+        if start_index > 0
+            && optimizer_step < total_steps
+            && let Some(first) = source.next()
+        {
+            let b = first?;
             if b.index() != start_index {
                 return Err(TrainError::Refused(format!(
-                    "resume wanted batch index {start_index} but the source jumped to {}",
+                    "cursor-verified resume expected first batch index {start_index}, got {}",
                     b.index()
                 )));
             }
             pending = Some(b);
-            break;
         }
-    }
-    if let Some(want) = &resume_digest
-        && &consumed.hexdigest() != want
-    {
-        return Err(TrainError::Refused(format!(
-            "the {start_index} batch(es) before the resume point hash to {} but the checkpoint \
-             recorded {want}: same seed and epoch, different batches",
-            consumed.hexdigest()
-        )));
+    } else {
+        if start_index > 0 {
+            let mut skipped = 0u64;
+            loop {
+                let Some(b) = source.next() else {
+                    return Err(TrainError::Refused(format!(
+                        "resume wanted batch index {start_index} but the source ended first; this is not \
+                         the source the checkpoint was taken from"
+                    )));
+                };
+                let b = b?;
+                if skipped >= max_micro {
+                    return Err(TrainError::Refused(format!(
+                        "skipped {skipped} batches without reaching index {start_index}"
+                    )));
+                }
+                if b.index() < start_index {
+                    b.fold_into(&mut consumed)?;
+                    skipped += 1;
+                    continue;
+                }
+                if b.index() != start_index {
+                    return Err(TrainError::Refused(format!(
+                        "resume wanted batch index {start_index} but the source jumped to {}",
+                        b.index()
+                    )));
+                }
+                pending = Some(b);
+                break;
+            }
+        }
+        if let Some(want) = &resume_digest
+            && &consumed.hexdigest() != want
+        {
+            return Err(TrainError::Refused(format!(
+                "the {start_index} batch(es) before the resume point hash to {} but the checkpoint \
+                 recorded {want}: same seed and epoch, different batches",
+                consumed.hexdigest()
+            )));
+        }
     }
 
     let mut group = Group {
@@ -1227,9 +1340,12 @@ where
             )));
         }
         last_index = Some(index);
+        if let Some(c) = batch.data_cursor() {
+            last_cursor = Some(c);
+        }
         batch.fold_into(&mut consumed)?;
 
-        let plan = objective.plan(&batch)?;
+        let plan = objective.plan_owned(batch)?;
         if plan.sequences.is_empty() {
             return Err(TrainError::Refused(format!(
                 "batch {index} planned no sequence"
@@ -1432,6 +1548,14 @@ where
         if let Some(policy) = &cfg.checkpoint {
             let done = optimizer_step - first_step;
             if policy.every > 0 && done.is_multiple_of(policy.every) {
+                let cursor_ckpt = cursor_source.map(|src| CursorCheckpoint {
+                    shard_sha256: src.shard_sha256.clone(),
+                    rng_state: src.rng_state,
+                    cursor: last_cursor.unwrap_or(DataCursor {
+                        shard: cfg.epoch,
+                        token_index: index + 1,
+                    }),
+                });
                 let state = CheckpointBody {
                     epoch: cfg.epoch,
                     epochs: cfg.epochs,
@@ -1445,6 +1569,7 @@ where
                     channel_log: &channel_log,
                     consumed: &consumed,
                     epoch_link: epoch_link.as_ref(),
+                    cursor_checkpoint: cursor_ckpt.as_ref(),
                 };
                 last_checkpoint = Some(write_checkpoint(
                     &policy.dir,
@@ -1492,6 +1617,14 @@ where
             p.file_name().and_then(|n| n.to_str()) == Some(checkpoint_name(optimizer_step).as_str())
         });
         if !already {
+            let cursor_ckpt = cursor_source.map(|src| CursorCheckpoint {
+                shard_sha256: src.shard_sha256.clone(),
+                rng_state: src.rng_state,
+                cursor: last_cursor.unwrap_or(DataCursor {
+                    shard: cfg.epoch,
+                    token_index: next_index,
+                }),
+            });
             let state = CheckpointBody {
                 epoch: cfg.epoch,
                 epochs: cfg.epochs,
@@ -1505,6 +1638,7 @@ where
                 channel_log: &channel_log,
                 consumed: &consumed,
                 epoch_link: epoch_link.as_ref(),
+                cursor_checkpoint: cursor_ckpt.as_ref(),
             };
             last_checkpoint = Some(write_checkpoint(
                 &policy.dir,
@@ -1768,6 +1902,7 @@ struct CheckpointBody<'a> {
     channel_log: &'a [(String, Vec<f64>)],
     consumed: &'a ConsumedPrefix,
     epoch_link: Option<&'a EpochLink>,
+    cursor_checkpoint: Option<&'a CursorCheckpoint>,
 }
 
 fn checkpoint_name(step: u64) -> String {
@@ -1925,6 +2060,20 @@ fn write_checkpoint<P: StepProvider, O: Objective>(
     // Only a run of several epochs records its count: a one-epoch body is byte-for-byte what it
     // was before epochs existed.
     let epochs_json = (body.epochs > 1).then(|| ("epochs", Value::from(body.epochs)));
+    let cursor_resume_json = body
+        .cursor_checkpoint
+        .map(|cc| {
+            Ok::<_, PyJsonError>((
+                "cursor_resume",
+                obj([
+                    ("shard_sha256", Value::from(cc.shard_sha256.clone())),
+                    ("rng_state_hex", Value::from(hex(&cc.rng_state))),
+                    ("cursor_shard", Value::from(cc.cursor.shard)),
+                    ("cursor_token_index", Value::from(cc.cursor.token_index)),
+                ])?,
+            ))
+        })
+        .transpose()?;
     let body_json = obj([
         ("format", Value::from(CHECKPOINT_FORMAT)),
         ("epoch", Value::from(body.epoch)),
@@ -1982,7 +2131,8 @@ fn write_checkpoint<P: StepProvider, O: Objective>(
     ]
     .into_iter()
     .chain(epoch_link_json)
-    .chain(epochs_json))?;
+    .chain(epochs_json)
+    .chain(cursor_resume_json))?;
     write_synced(
         &staging.join("trainer.json"),
         dumps(&body_json, CANONICAL)?.as_bytes(),
@@ -2346,6 +2496,43 @@ impl ResumeState {
                 p.display()
             )));
         }
+        let cursor_checkpoint = match v.field_opt("cursor_resume").map_err(|e| io(p, e))? {
+            None => None,
+            Some(c) => {
+                let shard_sha256 = field(c, "shard_sha256", p)?
+                    .as_str()
+                    .ok()
+                    .filter(|d| d.len() == 64 && d.bytes().all(|b| b.is_ascii_hexdigit()))
+                    .ok_or_else(|| {
+                        TrainError::Refused(format!(
+                            "{}: cursor_resume.shard_sha256 is not a sha256 hex digest",
+                            p.display()
+                        ))
+                    })?
+                    .to_string();
+                let rng_hex = field(c, "rng_state_hex", p)?.as_str().map_err(|_| {
+                    TrainError::Refused(format!(
+                        "{}: cursor_resume.rng_state_hex is not a string",
+                        p.display()
+                    ))
+                })?;
+                let rng_state = decode_hex16(rng_hex).ok_or_else(|| {
+                    TrainError::Refused(format!(
+                        "{}: cursor_resume.rng_state_hex is not 32 hex digits",
+                        p.display()
+                    ))
+                })?;
+                let cursor = DataCursor {
+                    shard: as_u64(c, "cursor_shard", p)?,
+                    token_index: as_u64(c, "cursor_token_index", p)?,
+                };
+                Some(CursorCheckpoint {
+                    shard_sha256,
+                    rng_state,
+                    cursor,
+                })
+            }
+        };
         let optimizer_step = as_u64(&v, "optimizer_step", p)?;
         let seed = as_u64(&v, "seed", p)?;
         let consumed_digest = field(&v, "consumed_digest", p)?
@@ -2376,6 +2563,7 @@ impl ResumeState {
             host_entries,
             host_values,
             host_state,
+            cursor_checkpoint,
         };
         if state.loss_log.len() as u64 != state.optimizer_step
             || state.steps.len() as u64 != state.optimizer_step
@@ -2389,5 +2577,28 @@ impl ResumeState {
             )));
         }
         Ok(state)
+    }
+}
+
+fn decode_hex16(s: &str) -> Option<[u8; 16]> {
+    if s.len() != 32 {
+        return None;
+    }
+    let bytes = s.as_bytes();
+    let mut out = [0u8; 16];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let hi = hex_nibble(bytes[2 * i])?;
+        let lo = hex_nibble(bytes[2 * i + 1])?;
+        *slot = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     }
 }

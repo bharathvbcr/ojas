@@ -29,7 +29,11 @@
 use crate::error::DataError;
 use crate::rng::CounterRng;
 use crate::tokens::TokenBin;
-use ojas_core::DataCursor;
+use ojas_core::{Budget, DataCursor, OjasError, Reservation};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver};
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
 
 /// Feistel rounds. Four rounds of a keyed bijection give a pseudorandom
 /// permutation (Luby-Rackoff); the round function is SplitMix64.
@@ -315,5 +319,409 @@ impl<'a> BatchSampler<'a> {
             right = next;
         }
         (left << h) | right
+    }
+}
+
+fn prefetch_data_err(err: DataError) -> OjasError {
+    OjasError::OutOfRange {
+        op: "PrefetchSampler",
+        detail: err.detail().to_string(),
+    }
+}
+
+/// A prefetched [`Batch`] paired with its post-batch [`DataCursor`] and
+/// [`Budget`] [`Reservation`].
+///
+/// `batch` is declared before `_reservation` so dropping a `PrefetchedBatch`
+/// frees the token vectors before releasing the budget charge.
+#[derive(Debug)]
+pub struct PrefetchedBatch {
+    batch: Batch,
+    cursor: DataCursor,
+    _reservation: Reservation,
+}
+
+impl PrefetchedBatch {
+    pub fn batch(&self) -> &Batch {
+        &self.batch
+    }
+
+    pub fn cursor(&self) -> DataCursor {
+        self.cursor
+    }
+
+    /// Consume the wrapper, releasing the budget reservation as the batch is
+    /// moved out.
+    pub fn into_parts(self) -> (Batch, DataCursor) {
+        let Self {
+            batch,
+            cursor,
+            _reservation,
+        } = self;
+        drop(_reservation);
+        (batch, cursor)
+    }
+}
+
+/// Bounded, budget-accounted background prefetcher over [`BatchSampler`].
+///
+/// Runs a safe-Rust worker thread reading windows into a bounded
+/// `std::sync::mpsc::sync_channel`. Every queued batch buffer and worker
+/// scratch buffer is charged to the caller's [`Budget`] via [`Reservation`].
+/// The worker never mutates any external [`DataCursor`]; each yielded
+/// [`PrefetchedBatch`] carries its post-batch cursor so the training thread
+/// commits cursor updates only when a step succeeds.
+///
+/// Dropping `PrefetchSampler` signals the worker to stop, closes the channel
+/// receiver so any blocked send wakes immediately, and joins the worker thread
+/// so no threads or reservations leak.
+#[derive(Debug)]
+pub struct PrefetchSampler {
+    rx: Option<Receiver<Result<PrefetchedBatch, OjasError>>>,
+    stop: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl PrefetchSampler {
+    /// Bytes charged for one prefetched [`Batch`] (`x` and `y` `u32` buffers).
+    pub fn batch_buffer_bytes(cfg: &SamplerConfig) -> Result<u64, OjasError> {
+        let b = u64::try_from(cfg.batch).map_err(|_| OjasError::OutOfRange {
+            op: "PrefetchSampler::batch_buffer_bytes",
+            detail: "batch exceeds u64".into(),
+        })?;
+        let t = u64::try_from(cfg.seq_len).map_err(|_| OjasError::OutOfRange {
+            op: "PrefetchSampler::batch_buffer_bytes",
+            detail: "seq_len exceeds u64".into(),
+        })?;
+        b.checked_mul(t)
+            .and_then(|n| n.checked_mul(2 * std::mem::size_of::<u32>() as u64))
+            .ok_or_else(|| OjasError::OutOfRange {
+                op: "PrefetchSampler::batch_buffer_bytes",
+                detail: "batch buffer bytes overflow u64".into(),
+            })
+    }
+
+    /// Bytes charged for the worker's reusable scratch buffers (`row`, `raw`,
+    /// and window `starts`).
+    pub fn scratch_buffer_bytes(bin: &TokenBin, cfg: &SamplerConfig) -> Result<u64, OjasError> {
+        let row_elems = u64::try_from(cfg.seq_len)
+            .ok()
+            .and_then(|t| t.checked_add(1))
+            .ok_or_else(|| OjasError::OutOfRange {
+                op: "PrefetchSampler::scratch_buffer_bytes",
+                detail: "seq_len + 1 overflows u64".into(),
+            })?;
+        let row_bytes = row_elems
+            .checked_mul(std::mem::size_of::<u32>() as u64)
+            .ok_or_else(|| OjasError::OutOfRange {
+                op: "PrefetchSampler::scratch_buffer_bytes",
+                detail: "row buffer bytes overflow u64".into(),
+            })?;
+        let raw_bytes = row_elems
+            .checked_mul(bin.bytes_per_token() as u64)
+            .ok_or_else(|| OjasError::OutOfRange {
+                op: "PrefetchSampler::scratch_buffer_bytes",
+                detail: "raw buffer bytes overflow u64".into(),
+            })?;
+        let starts_bytes = u64::try_from(cfg.batch)
+            .ok()
+            .and_then(|b| b.checked_mul(std::mem::size_of::<u64>() as u64))
+            .ok_or_else(|| OjasError::OutOfRange {
+                op: "PrefetchSampler::scratch_buffer_bytes",
+                detail: "starts buffer bytes overflow u64".into(),
+            })?;
+        row_bytes
+            .checked_add(raw_bytes)
+            .and_then(|s| s.checked_add(starts_bytes))
+            .ok_or_else(|| OjasError::OutOfRange {
+                op: "PrefetchSampler::scratch_buffer_bytes",
+                detail: "scratch buffer bytes overflow u64".into(),
+            })
+    }
+
+    /// Start prefetching from epoch 0, window 0.
+    pub fn new(
+        bin: Arc<TokenBin>,
+        cfg: SamplerConfig,
+        queue_depth: usize,
+        budget: Budget,
+    ) -> Result<Self, OjasError> {
+        Self::resume(bin, cfg, DataCursor::default(), queue_depth, budget)
+    }
+
+    /// Start prefetching from `cursor` with a bounded channel of `queue_depth`
+    /// items charged against `budget`.
+    ///
+    /// Refuses `queue_depth == 0`, invalid sampler configs or cursors, and a
+    /// budget that cannot hold the worker's scratch plus at least one batch.
+    pub fn resume(
+        bin: Arc<TokenBin>,
+        cfg: SamplerConfig,
+        cursor: DataCursor,
+        queue_depth: usize,
+        budget: Budget,
+    ) -> Result<Self, OjasError> {
+        if queue_depth == 0 {
+            return Err(OjasError::OutOfRange {
+                op: "PrefetchSampler::resume",
+                detail: "queue_depth must be non-zero".into(),
+            });
+        }
+        // Validate config and cursor synchronously before reserving or spawning.
+        let _ = BatchSampler::resume(&bin, cfg.clone(), cursor).map_err(prefetch_data_err)?;
+        let scratch_bytes = Self::scratch_buffer_bytes(&bin, &cfg)?;
+        let batch_bytes = Self::batch_buffer_bytes(&cfg)?;
+        let scratch_res = budget.try_reserve(scratch_bytes)?;
+        if let Err(err) = budget.check_room(batch_bytes) {
+            drop(scratch_res);
+            return Err(err);
+        }
+
+        let (tx, rx) = mpsc::sync_channel::<Result<PrefetchedBatch, OjasError>>(queue_depth);
+        let stop = Arc::new(AtomicBool::new(false));
+        let worker_stop = Arc::clone(&stop);
+
+        let worker = thread::Builder::new()
+            .name("ojas-prefetch-sampler".into())
+            .spawn(move || {
+                // Keep `_scratch_res` alive for the full lifetime of `sampler`,
+                // declared before `sampler` so `sampler` drops first (freeing
+                // its buffers) and `_scratch_res` releases the budget second.
+                let _scratch_res = scratch_res;
+                let mut sampler = match BatchSampler::resume(&bin, cfg, cursor) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        let _ = tx.send(Err(prefetch_data_err(e)));
+                        return;
+                    }
+                };
+                while !worker_stop.load(Ordering::Acquire) {
+                    let res = match budget.try_reserve(batch_bytes) {
+                        Ok(r) => r,
+                        Err(err) => {
+                            let _ = tx.send(Err(err));
+                            break;
+                        }
+                    };
+                    match sampler.next_batch() {
+                        Ok(batch) => {
+                            let next_cursor = sampler.cursor();
+                            let item = PrefetchedBatch {
+                                batch,
+                                cursor: next_cursor,
+                                _reservation: res,
+                            };
+                            if tx.send(Ok(item)).is_err() {
+                                break;
+                            }
+                        }
+                        Err(err) => {
+                            drop(res);
+                            let _ = tx.send(Err(prefetch_data_err(err)));
+                            break;
+                        }
+                    }
+                }
+            })
+            .map_err(|e| OjasError::OutOfRange {
+                op: "PrefetchSampler::resume",
+                detail: format!("failed to spawn prefetch worker: {e}"),
+            })?;
+
+        Ok(Self {
+            rx: Some(rx),
+            stop,
+            worker: Some(worker),
+        })
+    }
+
+    /// Receive the next prefetched batch and its post-batch [`DataCursor`].
+    pub fn next_batch(&mut self) -> Result<PrefetchedBatch, OjasError> {
+        let Some(rx) = &self.rx else {
+            return Err(OjasError::OutOfRange {
+                op: "PrefetchSampler::next_batch",
+                detail: "prefetch sampler is closed".into(),
+            });
+        };
+        match rx.recv() {
+            Ok(item) => item,
+            Err(_) => Err(OjasError::OutOfRange {
+                op: "PrefetchSampler::next_batch",
+                detail: "prefetch worker terminated unexpectedly".into(),
+            }),
+        }
+    }
+}
+
+impl Drop for PrefetchSampler {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        // Drop the receiver first so any worker blocked in `tx.send(...)`
+        // wakes immediately with `SendError` and exits cleanly.
+        drop(self.rx.take());
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+#[cfg(test)]
+mod prefetch_tests {
+    use super::*;
+    use std::fs::{File, OpenOptions};
+    use std::io::Write;
+    use std::sync::atomic::AtomicU64;
+
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    struct TmpFile(std::path::PathBuf);
+    impl Drop for TmpFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+
+    fn write_u32_bin(tag: &str, tokens: &[u32]) -> TmpFile {
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "ojas-prefetch-{}-{tag}-{n}.bin",
+            std::process::id()
+        ));
+        let mut f = File::create(&path).unwrap();
+        for &t in tokens {
+            f.write_all(&t.to_le_bytes()).unwrap();
+        }
+        TmpFile(path)
+    }
+
+    #[test]
+    fn prefetch_matches_batch_sampler_across_epochs_resume_and_error_injection() {
+        // 33 tokens with T=4 gives W = (33 - 1) / 4 = 8 windows per epoch.
+        // With B=3, batches cross epoch boundaries at steps 3, 6, 8, ...
+        let tokens: Vec<u32> = (100..133).collect();
+        let tmp = write_u32_bin("parity", &tokens);
+        let bin = Arc::new(TokenBin::open_headerless_u32(&tmp.0).unwrap());
+        let cfg = SamplerConfig {
+            seq_len: 4,
+            batch: 3,
+            seed: 0xDEAD_BEEF,
+        };
+
+        let mut sync_sampler = BatchSampler::new(&bin, cfg.clone()).unwrap();
+        let budget = Budget::new(1 << 20);
+        let mut prefetch =
+            PrefetchSampler::new(Arc::clone(&bin), cfg.clone(), 4, budget.clone()).unwrap();
+
+        let mut checkpoint_cursor = DataCursor::default();
+        for step in 0..12 {
+            let expected = sync_sampler.next_batch().unwrap();
+            let expected_cursor = sync_sampler.cursor();
+            let got = prefetch.next_batch().unwrap();
+            assert_eq!(got.batch(), &expected, "batch mismatch at step {step}");
+            assert_eq!(
+                got.cursor(),
+                expected_cursor,
+                "cursor mismatch at step {step}"
+            );
+            if step == 5 {
+                checkpoint_cursor = expected_cursor;
+            }
+        }
+        drop(prefetch);
+        assert_eq!(budget.live_bytes().unwrap(), 0);
+
+        // Resume from mid-epoch cursor and verify exact parity across another epoch boundary.
+        let mut sync_resumed = BatchSampler::resume(&bin, cfg.clone(), checkpoint_cursor).unwrap();
+        let mut prefetch_resumed = PrefetchSampler::resume(
+            Arc::clone(&bin),
+            cfg.clone(),
+            checkpoint_cursor,
+            3,
+            budget.clone(),
+        )
+        .unwrap();
+        for step in 0..8 {
+            let expected = sync_resumed.next_batch().unwrap();
+            let expected_cursor = sync_resumed.cursor();
+            let got = prefetch_resumed.next_batch().unwrap();
+            assert_eq!(got.batch(), &expected, "resumed batch mismatch at {step}");
+            assert_eq!(
+                got.cursor(),
+                expected_cursor,
+                "resumed cursor mismatch at {step}"
+            );
+        }
+        drop(prefetch_resumed);
+        assert_eq!(budget.live_bytes().unwrap(), 0);
+
+        // Error injection: truncate the underlying file after opening so reads fail with EOF.
+        let trunc_tmp = write_u32_bin("trunc", &tokens);
+        let trunc_bin = Arc::new(TokenBin::open_headerless_u32(&trunc_tmp.0).unwrap());
+        OpenOptions::new()
+            .write(true)
+            .open(&trunc_tmp.0)
+            .unwrap()
+            .set_len(4)
+            .unwrap();
+        let mut sync_err = BatchSampler::new(&trunc_bin, cfg.clone()).unwrap();
+        assert!(sync_err.next_batch().is_err());
+        assert_eq!(sync_err.cursor(), DataCursor::default());
+
+        let mut prefetch_err =
+            PrefetchSampler::new(Arc::clone(&trunc_bin), cfg, 2, budget.clone()).unwrap();
+        assert!(prefetch_err.next_batch().is_err());
+        drop(prefetch_err);
+        assert_eq!(budget.live_bytes().unwrap(), 0);
+    }
+
+    #[test]
+    fn prefetch_charges_budget_refuses_small_cap_and_releases_on_drop() {
+        let tokens: Vec<u32> = (0..65).collect();
+        let tmp = write_u32_bin("budget", &tokens);
+        let bin = Arc::new(TokenBin::open_headerless_u32(&tmp.0).unwrap());
+        let cfg = SamplerConfig {
+            seq_len: 8,
+            batch: 4,
+            seed: 42,
+        };
+        let scratch = PrefetchSampler::scratch_buffer_bytes(&bin, &cfg).unwrap();
+        let one_batch = PrefetchSampler::batch_buffer_bytes(&cfg).unwrap();
+        assert_eq!(one_batch, (2 * 4 * 8 * 4) as u64);
+
+        // Cap too small for scratch + 1 batch is refused cleanly with CapacityExceeded.
+        let tiny = Budget::new(scratch + one_batch - 1);
+        let err = PrefetchSampler::new(Arc::clone(&bin), cfg.clone(), 2, tiny.clone()).unwrap_err();
+        assert!(
+            matches!(err, OjasError::CapacityExceeded { .. }),
+            "expected CapacityExceeded, got {err:?}"
+        );
+        assert_eq!(tiny.live_bytes().unwrap(), 0);
+
+        // Cap fits scratch + 1 batch, but queue_depth=3 requires more: first batch succeeds,
+        // queued prefetch hits CapacityExceeded cleanly.
+        let tight = Budget::new(scratch + one_batch);
+        let mut tight_pf =
+            PrefetchSampler::new(Arc::clone(&bin), cfg.clone(), 3, tight.clone()).unwrap();
+        let first = tight_pf.next_batch().unwrap();
+        assert_eq!(tight.peak_bytes(), scratch + one_batch);
+        assert!(tight.live_bytes().unwrap() >= one_batch);
+        let second = tight_pf.next_batch();
+        assert!(
+            matches!(second, Err(OjasError::CapacityExceeded { .. })),
+            "expected CapacityExceeded when queue exceeds cap, got {second:?}"
+        );
+        drop(first);
+        drop(tight_pf);
+        assert_eq!(tight.live_bytes().unwrap(), 0);
+
+        // Generous budget: queued batches are charged while live and return to 0 on drop.
+        let generous = Budget::new(scratch + 5 * one_batch);
+        let mut pf = PrefetchSampler::new(Arc::clone(&bin), cfg, 2, generous.clone()).unwrap();
+        let held = pf.next_batch().unwrap();
+        assert!(generous.live_bytes().unwrap() >= scratch + one_batch);
+        assert!(generous.peak_bytes() >= scratch + one_batch);
+        drop(held);
+        drop(pf);
+        assert_eq!(generous.live_bytes().unwrap(), 0);
     }
 }
