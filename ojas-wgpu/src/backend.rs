@@ -2756,11 +2756,14 @@ impl BackendCore for WgpuBackend {
         Self::CAPABILITIES
     }
 
-    /// A `Bf16` operand is widened into charged job scratch for the op
-    /// (`WgpuBackend::operand`); the kernels and their bits are the `F32`
-    /// ones. The tied-table lane is not built here: a `Bf16` embedding
-    /// table or fused cross-entropy weight is [`OjasError::Dtype`]
-    /// ([`refuse_bf16_table`]).
+    /// For GEMM (`linear_forward`, `linear_backward`) and SDPA
+    /// (`sdpa_forward`, `sdpa_backward`), a `Bf16` operand is bound directly as
+    /// packed `u32` words and unpacked inline inside the shader with no
+    /// widening dispatch or F32 scratch allocation (`WgpuBackend::operand_raw`).
+    /// Other ops widen `Bf16` operands into charged job scratch
+    /// (`WgpuBackend::operand`). The tied-table lane is not built here: a
+    /// `Bf16` embedding table or fused cross-entropy weight is
+    /// [`OjasError::Dtype`] ([`refuse_bf16_table`]).
     fn bf16_operands(&self) -> bool {
         true
     }
