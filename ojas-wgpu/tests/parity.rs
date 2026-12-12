@@ -1348,10 +1348,38 @@ fn adamw_rounding_order_and_negative_zero_match_cpu_fast() {
     let got_p = down(&dp);
     let want_p = hp.to_f32_vec().unwrap();
     assert_eq!(got_p[0].to_bits(), (-0.0f32).to_bits(), "-0.0 preserved");
-    assert_eq!(
-        got_p.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
-        want_p.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
-    );
+    // Bit parity with CPU Fast holds on a software adapter (lavapipe, Linux
+    // CI). A real GPU's f32 divide and sqrt need not round like the host's
+    // (the Apple GPU lands 1-3 ulp off on these rounding-boundary inputs), so
+    // there the update is held to the Fast-tier wgpu-vs-CPU bound the other
+    // AdamW parity checks here use (`close_vec`), and the sign of every
+    // element must still match exactly.
+    let kind = gpu().context().memory().device_type;
+    if kind == wgpu::DeviceType::Cpu {
+        assert_eq!(
+            got_p.iter().map(|x| x.to_bits()).collect::<Vec<_>>(),
+            want_p.iter().map(|x| x.to_bits()).collect::<Vec<_>>()
+        );
+    } else {
+        close_vec("adamw rounding-order p", &got_p, &want_p);
+        for (i, (g, w)) in got_p.iter().zip(&want_p).enumerate() {
+            assert_eq!(
+                g.is_sign_negative(),
+                w.is_sign_negative(),
+                "element {i}: sign differs from CPU Fast ({g:e} vs {w:e})"
+            );
+        }
+        let max_gap = got_p
+            .iter()
+            .zip(&want_p)
+            .map(|(g, w)| ulp_gap(*g, *w))
+            .max()
+            .unwrap_or(0);
+        eprintln!(
+            "WGPU-ADAMW-ORDER {kind:?} {}: max gap to CPU Fast {max_gap} ulp over {n} elements",
+            gpu().context().adapter_name()
+        );
+    }
 }
 
 #[derive(Debug)]
