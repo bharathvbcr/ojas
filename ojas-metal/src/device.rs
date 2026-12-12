@@ -2747,6 +2747,10 @@ impl Worker {
                     };
                     catch_unwind(AssertUnwindSafe(|| fold.fold(index, window)))
                 }
+                other => Ok(Err(OjasError::Unsupported {
+                    op: "lend_host",
+                    detail: format!("Metal lend_host does not support dtype {other:?}"),
+                })),
             };
             match folded {
                 Ok(Ok(())) => {}

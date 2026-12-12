@@ -84,6 +84,7 @@ fn downloaded(m: &MetalBackend, t: &Tensor) -> Vec<u32> {
         HostSlice::F32(v) => v.iter().map(|x| x.to_bits()).collect(),
         HostSlice::U32(v) => v.to_vec(),
         HostSlice::Bf16(v) | HostSlice::F16(v) => v.iter().map(|&h| u32::from(h)).collect(),
+        other => panic!("unexpected dtype {:?}", other.dtype()),
     }
 }
 

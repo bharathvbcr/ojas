@@ -2974,9 +2974,6 @@ impl BackendCore for MetalBackend {
                 });
             }
         }
-        if !tensor.is_contiguous()? {
-            return Err(shape(OP, "view is not contiguous"));
-        }
         let len = tensor
             .num_elements()?
             .checked_mul(tensor.dtype().size())
@@ -2984,6 +2981,20 @@ impl BackendCore for MetalBackend {
         if len == 0 {
             return Err(shape(OP, "empty tensor"));
         }
+        let upload_tensor = if !tensor.is_contiguous()? {
+            if tensor.mapped_buffer().is_some() {
+                return Err(OjasError::Unsupported {
+                    op: OP,
+                    detail: "a non-contiguous mapped view cannot be adopted in place; \
+                             materialize to host first"
+                        .to_string(),
+                });
+            }
+            tensor.materialize_contiguous(&self.budget)?
+        } else {
+            tensor.clone()
+        };
+        let tensor = &upload_tensor;
         if let Some(mbuf) = tensor.mapped_buffer() {
             if mbuf.backend() != BackendId::Metal {
                 return Err(OjasError::Placement {
@@ -3200,6 +3211,10 @@ impl BackendFloat for MetalBackend {
             // The value is exactly a bf16: its high half is the pattern.
             DType::Bf16 => {
                 let half = value.to_bits() >> 16;
+                half | (half << 16)
+            }
+            DType::F16 => {
+                let half = u32::from(ojas_core::f32_to_f16(value));
                 half | (half << 16)
             }
             // An integer in 0..2^32 (fill_dims), so the cast is exact.

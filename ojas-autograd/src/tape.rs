@@ -10,13 +10,134 @@
 //! checkpointing).
 
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use ojas_core::{
     checked_product, inverse_permutation, permute_output_shape, AffineGrad, AttentionOpts,
-    AutocastMode, Backend, BackendId, CeChunk, CeGrads, Conv2dParams, ConvGrad,
-    ConvTranspose2dParams, GdnInputs, OjasError, PlacedAffine, RunningStats, Tensor,
+    AutocastMode, Backend, BackendId, Budget, CeChunk, CeGrads, Conv2dParams, ConvGrad,
+    ConvTranspose2dParams, GdnInputs, OjasError, OpRegistry, OpSpec, PlacedAffine, RunningStats,
+    Tensor,
 };
 use ojas_cpu::CpuBackend;
+
+/// User-defined or bridged differentiable operation recorded onto a [`Tape`].
+///
+/// Both user custom autograd functions and bridged vendor [`OpRegistry`] ops
+/// implement this trait so they participate uniformly in forward recording,
+/// activation checkpoint replay, and reverse-mode VJP propagation (including
+/// tensor-seeded [`Tape::backward_with_grad`]).
+pub trait CustomOp: Send + Sync {
+    /// Human-readable operation name reported in errors and diagnostics.
+    fn name(&self) -> &'static str;
+
+    /// Compute the forward output tensor and any saved tensors required by
+    /// [`CustomOp::backward`].
+    fn forward(&self, inputs: &[Tensor]) -> Result<(Tensor, Vec<Tensor>), OjasError>;
+
+    /// Compute the vector-Jacobian product for each input given `saved` (from
+    /// [`CustomOp::forward`]) and upstream `grad_output`.
+    ///
+    /// The returned vector must have the same length as the `inputs` slice
+    /// passed to `forward`; entries may be `None` for non-differentiable or
+    /// unused inputs.
+    fn backward(
+        &self,
+        saved: &[Tensor],
+        grad_output: &Tensor,
+    ) -> Result<Vec<Option<Tensor>>, OjasError>;
+}
+
+/// Backward callback signature for [`BridgedOp`].
+pub type BridgedBackwardFn = dyn Fn(
+        &OpRegistry,
+        BackendId,
+        &Budget,
+        &[Tensor],
+        &Tensor,
+    ) -> Result<Vec<Option<Tensor>>, OjasError>
+    + Send
+    + Sync;
+
+/// Differentiable [`CustomOp`] adapter that dispatches its forward pass through
+/// an [`OpRegistry`] vendor bridge and computes its VJP with a caller-provided
+/// backward function.
+pub struct BridgedOp {
+    registry: Arc<OpRegistry>,
+    backend_id: BackendId,
+    budget: Budget,
+    spec: OpSpec,
+    backward_fn: Box<BridgedBackwardFn>,
+}
+
+impl BridgedOp {
+    /// Create a differentiable bridged op executing `spec` on `backend_id` via `registry`.
+    pub fn new<F>(
+        registry: Arc<OpRegistry>,
+        backend_id: BackendId,
+        budget: Budget,
+        spec: OpSpec,
+        backward_fn: F,
+    ) -> Self
+    where
+        F: Fn(
+                &OpRegistry,
+                BackendId,
+                &Budget,
+                &[Tensor],
+                &Tensor,
+            ) -> Result<Vec<Option<Tensor>>, OjasError>
+            + Send
+            + Sync
+            + 'static,
+    {
+        Self {
+            registry,
+            backend_id,
+            budget,
+            spec,
+            backward_fn: Box::new(backward_fn),
+        }
+    }
+}
+
+impl CustomOp for BridgedOp {
+    fn name(&self) -> &'static str {
+        self.spec.name()
+    }
+
+    fn forward(&self, inputs: &[Tensor]) -> Result<(Tensor, Vec<Tensor>), OjasError> {
+        let out = self
+            .registry
+            .dispatch(self.backend_id, &self.budget, &self.spec, inputs)?;
+        let primary = out
+            .outputs
+            .first()
+            .cloned()
+            .ok_or_else(|| OjasError::Backend {
+                id: self.backend_id,
+                detail: format!("{}: vendor bridge returned no outputs", self.spec.name()),
+            })?;
+        // Save inputs followed by all bridge outputs so backward can inspect either.
+        let mut saved = Vec::with_capacity(inputs.len() + out.outputs.len());
+        saved.extend_from_slice(inputs);
+        saved.extend(out.outputs);
+        Ok((primary, saved))
+    }
+
+    fn backward(
+        &self,
+        saved: &[Tensor],
+        grad_output: &Tensor,
+    ) -> Result<Vec<Option<Tensor>>, OjasError> {
+        (self.backward_fn)(
+            &self.registry,
+            self.backend_id,
+            &self.budget,
+            saved,
+            grad_output,
+        )
+    }
+}
 
 static NEXT_TAPE_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -460,6 +581,12 @@ enum Rec {
         ones: Tensor,
         eps: f32,
     },
+    /// User-defined or bridged [`CustomOp`] node.
+    Custom {
+        inputs: Vec<usize>,
+        op: Arc<dyn CustomOp>,
+        saved: Option<Vec<Tensor>>,
+    },
 }
 
 impl Rec {
@@ -762,6 +889,11 @@ impl Rec {
             Rec::SeqMean { x, key_lens } => Rec::SeqMean { x: m(x), key_lens },
             Rec::L2Norm { x, eps } => Rec::L2Norm { x: m(x), eps },
             Rec::RmsOnes { x, ones, eps } => Rec::RmsOnes { x: m(x), ones, eps },
+            Rec::Custom { inputs, op, saved } => Rec::Custom {
+                inputs: inputs.into_iter().map(m).collect(),
+                op,
+                saved,
+            },
             Rec::Sub { a, b } => Rec::Sub { a: m(a), b: m(b) },
             Rec::Div { a, b } => Rec::Div { a: m(a), b: m(b) },
             Rec::Pow { x, exponent } => Rec::Pow { x: m(x), exponent },
@@ -2406,6 +2538,18 @@ impl<B: Backend> Tape<B> {
                 let y = be.rms_norm_forward(&v[x], &ones, eps)?;
                 (y, Rec::RmsOnes { x, ones, eps })
             }
+            Rec::Custom { inputs, op, .. } => {
+                let in_tensors: Vec<Tensor> = inputs.iter().map(|&i| v[i].clone()).collect();
+                let (y, saved) = op.forward(&in_tensors)?;
+                (
+                    y,
+                    Rec::Custom {
+                        inputs,
+                        op,
+                        saved: Some(saved),
+                    },
+                )
+            }
             Rec::LinearBias { x, w, b } => (be.linear_bias_forward(&v[x], &v[w], &v[b])?, rec),
             Rec::BroadcastAdd { a, b } => (be.broadcast_add_forward(&v[a], &v[b])?, rec),
             Rec::BroadcastMul { a, b } => (be.broadcast_mul_forward(&v[a], &v[b])?, rec),
@@ -2530,6 +2674,61 @@ impl<B: Backend> Tape<B> {
     /// [`Tape::backward_seeded`] with seed 1 on a scalar `var`.
     pub fn backward(&mut self, var: Var) -> Result<(), OjasError> {
         self.backward_seeded(var, 1.0)
+    }
+
+    /// Record a user-defined or bridged [`CustomOp`] node over `inputs`.
+    ///
+    /// Runs [`CustomOp::forward`] immediately, saves its context tensors on the
+    /// tape, and propagates gradients through [`CustomOp::backward`] during
+    /// [`Tape::backward`], [`Tape::backward_seeded`], or
+    /// [`Tape::backward_with_grad`].
+    pub fn apply_custom(
+        &mut self,
+        op: Arc<dyn CustomOp>,
+        inputs: &[Var],
+    ) -> Result<Var, OjasError> {
+        let op_name = op.name();
+        let mut indices = Vec::with_capacity(inputs.len());
+        for &var in inputs {
+            indices.push(self.index(var, op_name)?);
+        }
+        self.record(Rec::Custom {
+            inputs: indices,
+            op,
+            saved: None,
+        })
+    }
+
+    /// Record a bridged vendor operator from [`OpRegistry`] onto the tape as a
+    /// [`CustomOp`] node using `backward_fn` for its VJP.
+    pub fn bridged_op<F>(
+        &mut self,
+        registry: Arc<OpRegistry>,
+        budget: Budget,
+        spec: OpSpec,
+        inputs: &[Var],
+        backward_fn: F,
+    ) -> Result<Var, OjasError>
+    where
+        F: Fn(
+                &OpRegistry,
+                BackendId,
+                &Budget,
+                &[Tensor],
+                &Tensor,
+            ) -> Result<Vec<Option<Tensor>>, OjasError>
+            + Send
+            + Sync
+            + 'static,
+    {
+        let op = Arc::new(BridgedOp::new(
+            registry,
+            self.backend.id(),
+            budget,
+            spec,
+            backward_fn,
+        ));
+        self.apply_custom(op, inputs)
     }
 
     /// Run [`Tape::backward`], move the requested leaf gradients out of the
@@ -3289,6 +3488,36 @@ impl<B: Backend> Tape<B> {
                 let xv = self.values[x].clone();
                 let (gx, _) = self.backend.rms_norm_backward(&xv, &ones, grad, eps)?;
                 self.acc(x, gx)
+            }
+            Rec::Custom { inputs, op, saved } => {
+                let saved_tensors = match saved {
+                    Some(s) => s,
+                    None => {
+                        let in_tensors: Vec<Tensor> =
+                            inputs.iter().map(|&i| self.values[i].clone()).collect();
+                        op.forward(&in_tensors)?.1
+                    }
+                };
+                let grads = op.backward(&saved_tensors, grad)?;
+                if grads.len() != inputs.len() {
+                    return Err(OjasError::Shape {
+                        op: op.name(),
+                        detail: format!(
+                            "CustomOp::backward returned {} gradients for {} inputs",
+                            grads.len(),
+                            inputs.len()
+                        ),
+                    });
+                }
+                for (node, maybe_g) in inputs.into_iter().zip(grads) {
+                    if let Some(g) = maybe_g {
+                        if !self.is_frozen(node) {
+                            let placed = self.place(g)?;
+                            self.acc(node, placed)?;
+                        }
+                    }
+                }
+                Ok(())
             }
             // A frozen weight: no weight gradient is formed, as for
             // `Rec::Linear`. The input gradient is `linear_backward_input`'s
