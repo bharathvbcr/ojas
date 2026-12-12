@@ -8,6 +8,8 @@ Recorded 2026-09-30 evening, CDT. All metrics originate from commands executed d
 
 ```mermaid
 flowchart TD
+    accTitle: Baseline host machine and compiler toolchain profile
+    accDescr: Details the Apple M5 Pro baseline host hardware with 18 CPU cores, 64 GB unified RAM, and 20 Metal 4 GPU cores paired with the Rust, Metal, Go, and Python toolchains used for baseline measurements.
     subgraph Host["Host Machine: Apple M5 Pro"]
         OS["macOS 27.0.1 (Darwin 27.0.0 arm64)"]
         CPU["18 Cores, 64 GB Unified RAM"]
@@ -43,6 +45,8 @@ flowchart TD
 
 ```mermaid
 flowchart LR
+    accTitle: Peer repository test suite execution summary
+    accDescr: Displays baseline test outcomes and wall-clock durations across tessl, gemma-metal, BINN, sparsl, Lappi, and gusset, alongside a compile failure recorded for metal-native.
     tessl["tessl: 503 Passed\nWall: 171.6s"]
     gemma["gemma-metal: 196 Passed\nWall: 99.9s"]
     binn["BINN: 795 Passed\nWall: 185.8s"]
@@ -83,6 +87,8 @@ $$\text{GFLOP/s} = \frac{2 \cdot n^3}{\text{best\_seconds} \cdot 10^9}$$
 
 ```mermaid
 flowchart TD
+    accTitle: Apple Accelerate BLAS CPU matrix multiplication throughput
+    accDescr: Lists measured GFLOP/s and millisecond timings for f32 and f64 square matrix multiplications from N=512 through N=4096 on Apple Accelerate BLAS.
     subgraph AccelerateBLAS["Apple Accelerate BLAS GFLOP/s"]
         F32_512["f32 N=512: 1112.5 GFLOP/s (0.24 ms)"]
         F32_1024["f32 N=1024: 772.0 GFLOP/s (2.78 ms)"]

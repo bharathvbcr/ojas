@@ -1,0 +1,741 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Using ojas: a feature guide · ojas reference</title>
+  <meta name="description" content="_Read at ojas d405669 plus the uncommitted working tree, 2026-11-22. Claims carry file:line evidence; where code and this page disagree, the code wins._">
+  <meta name="keywords" content="ojas, using ojas: a feature guide, rust deep learning, machine learning, pytorch alternative, neural network, autograd, tensors, metal, wgpu">
+  <meta name="author" content="Bharath Chandra Vaddaram">
+  <meta name="robots" content="index, follow">
+  <meta name="theme-color" content="#08080a">
+  <link rel="canonical" href="https://ojas.vbcr.dev/reference/handbook-using-ojas.html">
+  <meta property="og:type" content="article">
+  <meta property="og:site_name" content="ojas">
+  <meta property="og:url" content="https://ojas.vbcr.dev/reference/handbook-using-ojas.html">
+  <meta property="og:title" content="Using ojas: a feature guide · ojas reference">
+  <meta property="og:description" content="_Read at ojas d405669 plus the uncommitted working tree, 2026-11-22. Claims carry file:line evidence; where code and this page disagree, the code wins._">
+  <meta property="og:image" content="https://ojas.vbcr.dev/assets/ojas-og.png">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="Using ojas: a feature guide · ojas reference">
+  <meta property="og:locale" content="en_US">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Using ojas: a feature guide · ojas reference">
+  <meta name="twitter:description" content="_Read at ojas d405669 plus the uncommitted working tree, 2026-11-22. Claims carry file:line evidence; where code and this page disagree, the code wins._">
+  <meta name="twitter:image" content="https://ojas.vbcr.dev/assets/ojas-og.png">
+  <meta name="twitter:image:alt" content="Using ojas: a feature guide · ojas reference">
+  <link rel="icon" href="../assets/favicon-32.png" type="image/png" sizes="32x32">
+  <link rel="apple-touch-icon" href="../assets/apple-touch-icon.png" sizes="180x180">
+  <link rel="manifest" href="../site.webmanifest">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Fira+Code:wght@400;500;600&family=Plus+Jakarta+Sans:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>tailwind.config={darkMode:'class',theme:{extend:{colors:{brand:{50:'#fff1f2',100:'#ffe4e6',200:'#fecdd3',300:'#fda4af',400:'#fb7185',500:'#f43f5e',600:'#e11d48',700:'#be123c',800:'#9f1239',900:'#881337',950:'#4c0519',crimson:'#ff2d55',ruby:'#d90429',flame:'#ff4b2b',glow:'#ff3366'},muted:'var(--ojas-text-muted)',accent:{fill:'var(--ojas-accent-fill)',hover:'var(--ojas-accent-fill-hover)',ink:'var(--ojas-accent-ink)'}},fontFamily:{sans:['"Plus Jakarta Sans"','system-ui','-apple-system','sans-serif'],mono:['"Fira Code"','ui-monospace','monospace']},boxShadow:{'glow-red':'0 0 35px -5px rgba(255,45,85,0.35)','glow-subtle':'0 0 20px -5px rgba(255,45,85,0.15)'}}}}</script>
+  <link rel="stylesheet" href="../assets/ojas.css">
+  <link rel="stylesheet" href="../assets/reference.css">
+  <noscript><style>@media (max-width: 639px) { #mobileNav { display: block !important; } #menuBtn { display: none !important; } }</style></noscript>
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "TechArticle",
+    "headline": "Using ojas: a feature guide · ojas reference",
+    "description": "_Read at ojas d405669 plus the uncommitted working tree, 2026-11-22. Claims carry file:line evidence; where code and this page disagree, the code wins._",
+    "url": "https://ojas.vbcr.dev/reference/handbook-using-ojas.html",
+    "image": "https://ojas.vbcr.dev/assets/ojas-og.png",
+    "author": {
+      "@type": "Person",
+      "name": "Bharath Chandra Vaddaram",
+      "url": "https://bharath.vbcr.dev/"
+    },
+    "publisher": {
+      "@type": "Organization",
+      "name": "ojas",
+      "url": "https://ojas.vbcr.dev"
+    }
+  }
+  </script>
+</head>
+<body class="font-sans antialiased bg-[#08080a] text-slate-100 min-h-screen relative bg-grid">
+  <a class="skip-link" href="#main">Skip to content</a>
+  <header class="sticky top-0 z-50 glass-nav">
+    <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 min-h-16 py-2 sm:py-0 flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
+      <a href="../" class="flex items-center gap-3 shrink-0">
+        <img src="../assets/ojas-tile-512.png" alt="ojas" class="w-9 h-9" width="36" height="36">
+        <span class="text-xl font-extrabold tracking-wider font-mono text-gradient-red">ojas</span>
+      </a>
+      <nav class="hidden sm:flex flex-wrap items-center gap-1 text-sm min-w-0" aria-label="Site">
+        <a href="../#labs" class="px-2.5 py-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/5 transition">Labs</a>
+        <a href="../#benchmarks" class="px-2.5 py-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/5 transition">Benchmarks</a>
+        <a href="../#guide" class="px-2.5 py-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/5 transition">Guide</a>
+        <a href="./" class="px-2.5 py-1.5 rounded-lg text-white bg-white/10 transition" aria-current="page">Reference</a>
+        <a href="https://github.com/bharathvbcr/ojas" rel="noopener" class="px-2.5 py-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/5 transition">GitHub</a>
+      </nav>
+      <button type="button" id="menuBtn" class="ojas-control sm:hidden p-2 rounded-lg bg-white/5 hover:bg-white/10 text-slate-300 hover:text-white transition" aria-expanded="false" aria-controls="mobileNav" aria-label="Open menu">
+        <svg id="menuIconOpen" class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"></path></svg>
+        <svg id="menuIconClose" class="w-5 h-5 hidden" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path></svg>
+      </button>
+    </div>
+    <nav id="mobileNav" class="sm:hidden hidden border-t border-white/10" aria-label="Site">
+      <div class="max-w-7xl mx-auto px-4 py-3 grid grid-cols-2 gap-1">
+        <a href="../#labs" class="px-3 py-2.5 rounded-lg text-sm text-slate-300 hover:text-white hover:bg-white/5">Labs</a>
+        <a href="../#benchmarks" class="px-3 py-2.5 rounded-lg text-sm text-slate-300 hover:text-white hover:bg-white/5">Benchmarks</a>
+        <a href="../#guide" class="px-3 py-2.5 rounded-lg text-sm text-slate-300 hover:text-white hover:bg-white/5">Guide</a>
+        <a href="./" class="px-3 py-2.5 rounded-lg text-sm text-white bg-white/10" aria-current="page">Reference</a>
+        <a href="https://github.com/bharathvbcr/ojas" rel="noopener" class="px-3 py-2.5 rounded-lg text-sm text-slate-300 hover:text-white hover:bg-white/5">GitHub</a>
+      </div>
+    </nav>
+  </header>
+  <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 grid lg:grid-cols-[16rem_minmax(0,1fr)] xl:grid-cols-[16rem_minmax(0,1fr)_13rem] gap-8">
+    <aside class="ref-side"><details class="lg:open-always" open>
+<summary class="lg:hidden">Reference pages</summary>
+<nav class="ref-nav" aria-label="Reference">
+<a href="./" class="ref-nav-home">All reference pages</a>
+<p class="ref-nav-cat">Handbook</p>
+<ul>
+<li><a href="handbook.html">ojas guide</a></li>
+<li><a href="handbook-for-ai-agents.html">Field guide for AI coding agents</a></li>
+<li><a href="handbook-getting-started.html">Getting started with ojas</a></li>
+<li><a href="handbook-limitations-and-known-issues.html">Limitations and known issues</a></li>
+<li><a href="handbook-specifications.html">ojas specifications: the contracts in one place</a></li>
+<li><a href="handbook-using-ojas.html" class="current" aria-current="page">Using ojas: a feature guide</a></li>
+<li><a href="handbook-why-ojas.html">Why ojas</a></li>
+</ul>
+<p class="ref-nav-cat">Design and contracts</p>
+<ul>
+<li><a href="adapter-checkpoint.html">Adapter checkpoint, layout version 1</a></li>
+<li><a href="adaptive-resources.html">Adaptive resources audit</a></li>
+<li><a href="architecture.html">ojas Architecture &amp; System Design</a></li>
+<li><a href="backends.html">Hardware Backends &amp; Device Architecture</a></li>
+<li><a href="checkpoint-v1.html">Checkpoint v1 Specification</a></li>
+<li><a href="data-formats.html">Image data formats</a></li>
+<li><a href="dtype-policy.html">Dtype Policy (v1)</a></li>
+<li><a href="framework-design.html">Framework layer design (approved; items 1–13 landed)</a></li>
+<li><a href="io-ownership.html">Decision: ojas owns safetensors IO and checkpoints</a></li>
+<li><a href="modular-extensions.html">Modular Compute Extensions Architecture</a></li>
+<li><a href="op-coverage.html">Op Coverage — nanolab Default GPT</a></li>
+<li><a href="shape-contract.html">Shape contract: ojas_core::shapes</a></li>
+</ul>
+<p class="ref-nav-cat">Status and plans</p>
+<ul>
+<li><a href="baseline.html">p0-env Baseline</a></li>
+<li><a href="lappi-lora-mac-runbook.html">Runbook: Lappi decision-model LoRA on the M5 Pro, bf16 then quantised (2026-10-17)</a></li>
+<li><a href="metal-deferred-faults.html">Metal deferred-fault contract</a></li>
+<li><a href="pytorch-parity-plan.html">PyTorch parity plan</a></li>
+<li><a href="status.html">ojas Status &amp; Verification Matrix</a></li>
+<li><a href="status-archive-2026-10-05.html">ojas Status Archive: test runs through 2026-10-05</a></li>
+<li><a href="typed-storage-plan.html">Typed Host Storage: Plan</a></li>
+<li><a href="unification-plan.html">Unification Plan: ojas as the Training Framework, tessl as the Metal Extension</a></li>
+</ul>
+<p class="ref-nav-cat">Benchmarks</p>
+<ul>
+<li><a href="bench-cpu-vs-torch.html">CPU Reference versus PyTorch CPU Benchmarks</a></li>
+<li><a href="bench-gpu-vs-torch.html">GPU Backends versus PyTorch MPS</a></li>
+<li><a href="bench-plots.html">Benchmark Plots, Every Result Folder</a></li>
+</ul>
+<p class="ref-nav-cat">Audits</p>
+<ul>
+<li><a href="audit.html">Audit Notes &amp; Structural Defect Countermeasures</a></li>
+<li><a href="audit-close.html">Audit Close &amp; Liveness Verification</a></li>
+<li><a href="audit-cpu-hot.html">CPU hot path for one step</a></li>
+<li><a href="audit-larger-step.html">Larger-step section times</a></li>
+<li><a href="audit-phase2.html">Phase 2 audit</a></li>
+<li><a href="audit-phase3.html">Phase 3 audit</a></li>
+<li><a href="audit-resources.html">Resource governor audit</a></li>
+</ul>
+<p class="ref-nav-cat">Crates</p>
+<ul>
+<li><a href="readme.html">Project README</a></li>
+<li><a href="crate-ojas-autograd.html">ojas-autograd</a></li>
+<li><a href="crate-ojas-capi.html">ojas-capi</a></li>
+<li><a href="crate-ojas-cluster.html">ojas-cluster</a></li>
+<li><a href="crate-ojas-core.html">ojas-core</a></li>
+<li><a href="crate-ojas-cpu.html">ojas-cpu</a></li>
+<li><a href="crate-ojas-data.html">ojas-data</a></li>
+<li><a href="crate-ojas-device.html">ojas-device</a></li>
+<li><a href="crate-ojas-gusset-engine.html">ojas-gusset-engine</a></li>
+<li><a href="crate-ojas-hip.html">ojas-hip</a></li>
+<li><a href="crate-ojas-infer.html">ojas-infer</a></li>
+<li><a href="crate-ojas-io.html">ojas-io</a></li>
+<li><a href="crate-ojas-kernels.html">ojas-kernels</a></li>
+<li><a href="crate-ojas-metal.html">ojas-metal</a></li>
+<li><a href="crate-ojas-model.html">ojas-model</a></li>
+<li><a href="crate-ojas-oracle.html">ojas-oracle</a></li>
+<li><a href="crate-ojas-qwen35.html">ojas-qwen35</a></li>
+<li><a href="crate-ojas-simd.html">ojas-simd</a></li>
+<li><a href="crate-ojas-wgpu.html">ojas-wgpu</a></li>
+</ul>
+</nav>
+</details></aside>
+    <main id="main" class="min-w-0">
+      <p class="ref-crumb"><a href="./">Reference</a> / Handbook</p>
+      <article class="prose-ojas">
+<h1 id="using-ojas-a-feature-guide">Using ojas: a feature guide <a class="anchor" href="#using-ojas-a-feature-guide" aria-label="Link to this section">#</a></h1>
+<p>_Read at ojas d405669 plus the uncommitted working tree, 2026-11-22. Claims carry file:line evidence; where code and this page disagree, the code wins._</p>
+<p>This page tours the subsystems of the ojas workspace one by one: what each is for, where its entry points are, a snippet lifted from a real test, and the traps. It follows the main path of each crate and links to the crate README for depth. Sibling pages: <a href="handbook.html">index</a>, <a href="handbook-why-ojas.html">why ojas</a>, <a href="handbook-getting-started.html">getting started</a>, <a href="handbook-specifications.html">specifications</a>, <a href="handbook-limitations-and-known-issues.html">limitations and known issues</a>, <a href="handbook-for-ai-agents.html">notes for AI agents</a>. Conventions. Paths are relative to the ojas repo root. Line numbers were read at the stamp above and will drift; the symbol name is the stable handle. Snippets are trimmed from the cited test, never written fresh. &#34;(inferred)&#34; marks a claim I derived but did not see stated or run; &#34;(unverified)&#34; marks one I could not check. I did not build or run anything for this page, so every behavioural claim is from reading code or a dated report, not from a run.</p>
+<h2 id="map-of-the-workspace">Map of the workspace <a class="anchor" href="#map-of-the-workspace" aria-label="Link to this section">#</a></h2>
+<p>The workspace members are listed in <code>Cargo.toml:3-24</code> (20 crates). The ones this page covers:</p>
+<div class="table-wrap"><table>
+<thead><tr><th>Layer</th><th>Crates</th></tr></thead>
+<tbody>
+<tr><td>Frozen API, no kernels</td><td><code>ojas-core</code> (<code>#![forbid(unsafe_code)]</code>, std only: <code>ojas-core/src/lib.rs:1-9</code>)</td></tr>
+<tr><td>Backends</td><td><code>ojas-cpu</code> (Exact reference), <code>ojas-simd</code> (Fast GEMM), <code>ojas-metal</code>, <code>ojas-wgpu</code>, <code>ojas-hip</code></td></tr>
+<tr><td>Autograd, models, training</td><td><code>ojas-autograd</code>, <code>ojas-model</code>, <code>ojas-train</code>, <code>ojas-qwen35</code></td></tr>
+<tr><td>Serving</td><td><code>ojas-infer</code></td></tr>
+<tr><td>Data and IO</td><td><code>ojas-data</code>, <code>ojas-io</code></td></tr>
+<tr><td>Host boundary</td><td><code>ojas-capi</code>, <code>ojas-gusset-engine</code>, <code>go/</code></td></tr>
+<tr><td>Extras</td><td><code>ojas-cluster</code>, <code>ojas-oracle</code>, <code>ojas-device</code>, <code>ojas-kernels</code>, <code>ojas-test-support</code></td></tr>
+</tbody></table></div>
+<p>Running things (commands that exist in the repo): the per-crate form is <code>cargo test -p &lt;crate&gt; --release --no-fail-fast -- --test-threads=1</code> (<code>README.md:417</code>); the lint gate is <code>cargo clippy --workspace --all-targets -- -D warnings</code> (<code>README.md:482</code>); Go is <code>go test -a -tags gusset_pkgconfig ./...</code> with <code>PKG_CONFIG_PATH</code> pointing at the <code>.pc</code> directory (<code>.github/workflows/test.yml:226</code>). On a machine without a Metal 4 GPU, <code>README.md:485</code> documents <code>OJAS_ALLOW_NO_GPU=1</code>, which turns a GPU backend that cannot open into a printed SKIP; never set it when reporting GPU results. For test counts and run provenance see <a href="status.html">status.md</a> and <a href="https://github.com/bharathvbcr/ojas/blob/main/docs/data/test-runs.json" rel="noopener">docs/data/test-runs.json</a>; this page quotes none of them.</p>
+<h2 id="1-the-tensor-engine-and-the-backend-trait">1. The tensor engine and the Backend trait <a class="anchor" href="#1-the-tensor-engine-and-the-backend-trait" aria-label="Link to this section">#</a></h2>
+<p><strong>For.</strong> One host-visible tensor type and one trait, <a href="crate-ojas-core.html">ojas-core</a>, that every device implements. Callers pick the device explicitly; nothing falls back (<code>ojas-core/src/backend.rs:17</code> &#34;Callers choose one. Nothing here picks for them&#34;).</p>
+<div class="table-wrap"><table>
+<thead><tr><th>What</th><th>Where</th></tr></thead>
+<tbody>
+<tr><td><code>BackendId</code> (Cpu, Metal, Wgpu, Cuda, Hip)</td><td><code>ojas-core/src/backend.rs:19</code></td></tr>
+<tr><td><code>BackendCore</code>, <code>BackendFloat</code>, <code>BackendInt</code>, <code>BackendModule</code></td><td><code>ojas-core/src/backend.rs:933</code>, <code>:1196</code>, <code>:1670</code>, <code>:1766</code></td></tr>
+<tr><td><code>Backend</code> (the union of the three op traits)</td><td><code>ojas-core/src/backend.rs:2935</code></td></tr>
+<tr><td><code>BACKEND_METHODS</code> (the op-name list a unit test keeps in step with the trait)</td><td><code>ojas-core/src/backend.rs:3090</code>, test at <code>:4436</code></td></tr>
+<tr><td><code>Tensor</code>, <code>Tensor::zeros</code>, <code>Tensor::from_f32</code>, <code>Tensor::reshape</code></td><td><code>ojas-core/src/tensor.rs:116</code>, <code>:423</code>, <code>:506</code>, <code>:1646</code></td></tr>
+<tr><td><code>Budget</code>, <code>Budget::new</code> (byte cap; every allocation is charged)</td><td><code>ojas-core/src/budget.rs:19</code>, <code>:81</code></td></tr>
+<tr><td><code>DType</code> (F32, Bf16, F16, U32)</td><td><code>ojas-core/src/dtype.rs:5</code></td></tr>
+<tr><td><code>CpuBackend</code>, <code>CpuBackend::with_threads</code>, <code>with_numerics</code></td><td><code>ojas-cpu/src/backend.rs:109</code>, <code>:126</code>, <code>:135</code></td></tr>
+<tr><td><code>MetalBackend::new</code> (macOS with the <code>metal</code> feature only)</td><td><code>ojas-metal/src/backend.rs:283</code>, gate at <code>ojas-metal/src/lib.rs:45-46</code></td></tr>
+</tbody></table></div>
+<p>Minimal use (<code>ojas-cpu/examples/hello_tensor.rs</code>):</p>
+<div class="code"><span class="code-lang">rust</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>use ojas_core::{BackendModule, Budget, Numerics, Tensor};
+use ojas_cpu::CpuBackend;
+
+let exact = CpuBackend::new(Budget::new(1 &lt;&lt; 20)).with_numerics(Numerics::Exact);
+let x = Tensor::from_f32(&amp;[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], &amp;[2, 3], exact.budget()).unwrap();
+let w = Tensor::from_f32(&amp;[1.0, 0.0, 0.0, 0.0, 1.0, 0.0], &amp;[2, 3], exact.budget()).unwrap();
+let raw = exact.linear_forward(&amp;x, &amp;w).unwrap();</code></pre></div>
+<p><strong>Gotchas.</strong></p>
+<ul>
+<li>A tensor lives on one backend. The default <code>upload</code> on a non-CPU backend refuses a host tensor with <code>OjasError::Unsupported</code> and another device&#39;s tensor with <code>OjasError::Placement</code>; the default <code>download</code> on a host backend copies back and counts in <code>Budget::device_readbacks</code> (<code>ojas-core/src/backend.rs:952-985</code>). Tests use that counter to prove &#34;no hidden readback&#34; (<code>ojas-autograd/tests/device_tape.rs:26-37</code>).
+</li>
+<li>Allocation is charged to a <code>Budget</code>, and a tensor that does not fit is an error (<code>ojas-core/src/budget.rs:19</code>; the type&#39;s docs describe refusal). Tests build one <code>Budget</code> and clone it into the backend and the tensors, e.g. <code>ojas-autograd/tests/frozen.rs:146</code> (<code>CpuBackend::new(budget.clone())</code>).
+</li>
+<li>The trait has many methods with refusing defaults; whether a backend implements a given op is per-backend and per-method. Read <a href="op-coverage.html">op-coverage.md</a> (the per-method table) and <a href="backends.html">backends.md</a> rather than assuming.
+</li>
+<li><code>MetalBackend::new</code> off macOS, or without the <code>metal</code> feature, returns <code>OjasError::Unsupported</code> (<code>ojas-metal/src/backend.rs:281-283</code> doc; the real device module is gated at <code>ojas-metal/src/lib.rs:45-46</code>, with a stub in the other configuration).
+</li>
+</ul>
+<p>Depth: <a href="crate-ojas-core.html">ojas-core README</a>, <a href="dtype-policy.html">dtype-policy.md</a>, <a href="framework-design.html">framework-design.md</a>.</p>
+<h2 id="2-numerics-tiers-autocast-and-bf16">2. Numerics tiers, autocast and bf16 <a class="anchor" href="#2-numerics-tiers-autocast-and-bf16" aria-label="Link to this section">#</a></h2>
+<p><strong>For.</strong> Choosing between a bit-reproducible reference and faster kernels, and lowering matmul-class ops to bf16 for a region of code.</p>
+<div class="table-wrap"><table>
+<thead><tr><th>Tier</th><th>Contract</th><th>Source</th></tr></thead>
+<tbody>
+<tr><td><code>Numerics::Exact</code> (the enum and trait default, not the backends&#39; starting tier; opt in with <code>CpuBackend::with_numerics(Numerics::Exact)</code>, <code>ojas-cpu/src/backend.rs:135</code>)</td><td>Reductions in ascending index order in f32, no fused multiply-add, bits independent of thread count. <code>ln</code> still comes from the platform libm, so a loss matches across thread counts, not across platforms.</td><td><code>ojas-core/src/backend.rs:27-45</code></td></tr>
+<tr><td><code>Numerics::Fast</code></td><td>May fuse, use SIMD or a vendor BLAS, reorder inside a reduction; bits still independent of thread count; compared to Exact at a stated tolerance.</td><td><code>ojas-core/src/backend.rs:27-45</code></td></tr>
+</tbody></table></div>
+<p><code>GemmProvider::select(numerics, backend)</code> (<code>ojas-core/src/backend.rs:56</code>, <code>:83</code>) maps the pair to an implementation: Exact picks the CPU reference or tessl&#39;s fixed-order Metal GEMM; Fast picks Accelerate on macOS CPU, tessl TensorOps on Metal, a portable tile elsewhere. Accelerate, MPS and MLX never serve Exact. <code>BackendCore::numerics</code> (<code>ojas-core/src/backend.rs:948</code>) reports a backend&#39;s tier: the trait default is Exact (and so is <code>Numerics::default()</code>, <code>ojas-core/src/backend.rs:40-45</code>), but the concrete backends start at Fast: <code>CpuBackend::new</code> and <code>with_threads</code> (<code>ojas-cpu/src/backend.rs:116-131</code>) and <code>MetalBackend</code> (<code>ojas-metal/src/backend.rs:301</code>). Opt in to the reference tier with <code>.with_numerics(Numerics::Exact)</code> (<code>ojas-cpu/src/backend.rs:135</code>).</p>
+<p><strong>Native bf16 and f16 autocast.</strong> Every concrete backend (<code>CpuBackend</code>, <code>MetalBackend</code>, <code>WgpuBackend</code>, and <code>CudaBackend</code>) embeds a cloneable, non-poisoning <code>AutocastState</code> (<code>ojas-core/src/autocast.rs</code>) and supports <code>autocast_region(AutocastMode::Bf16)</code> and <code>autocast_region(AutocastMode::F16)</code> directly—no <code>Autocast&lt;B&gt;</code> wrapper is required. While the returned <code>AutocastGuard</code> is alive on the calling thread, matmul-class ops lower operands to 2-byte <code>DType::Bf16</code> or <code>DType::F16</code> and emit 2-byte activation outputs (halving activation storage), while norms, softmax, reductions, and optimizer states stay <code>F32</code>. Conversion methods (<code>to_bf16</code>, <code>cast_bf16</code>, <code>to_f16</code>, <code>cast_f16</code>, <code>to_f32</code>) run on-device on every GPU backend. <code>Autocast&lt;B&gt;</code> remains as a cloneable, non-poisoning compatibility shim for callers migrating off explicit wrapping (allocating 2-byte <code>DType::Bf16</code> copies when <code>BackendCore::native_bf16_compute()</code> is <code>true</code> and rounded <code>F32</code> copies otherwise).</p>
+<div class="code"><span class="code-lang">rust</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>use ojas_core::{AutocastMode, BackendCore, BackendModule, Budget, Numerics, Tensor};
+use ojas_cpu::CpuBackend;
+
+let backend = CpuBackend::new(Budget::new(1 &lt;&lt; 20)).with_numerics(Numerics::Exact);
+let x = Tensor::from_f32(&amp;[1.0, 2.0, 3.0], &amp;[1, 3], backend.budget()).unwrap();
+let w = Tensor::from_f32(&amp;[0.5, -1.0, 2.0], &amp;[1, 3], backend.budget()).unwrap();
+let region = backend.autocast_region(AutocastMode::Bf16).unwrap();
+let y = backend.linear_forward(&amp;x, &amp;w).unwrap(); // 2-byte DType::Bf16 activation
+drop(region);</code></pre></div>
+<p>The trainer applies the same switch from config: <code>TrainConfig::autocast</code> (<code>ojas-model/src/trainer.rs:142</code>) enters a native region for both <code>AutocastMode::Bf16</code> and <code>AutocastMode::F16</code>. Under <code>AutocastMode::F16</code>, <code>Trainer</code> automatically enables deterministic dynamic loss scaling via <code>GradScaler</code> (<code>ojas-model/src/grad_scaler.rs</code>), which scales backward seeds, unscales gradients and synchronizes deferred GPU non-finite faults before <code>clip_grad_norm</code>, and skips the optimizer step with deterministic backoff on <code>OjasError::NonFinite</code>. <code>muon_ns5: Ns5Precision</code> independently selects the precision of Muon&#39;s Newton-Schulz iterate (<code>ojas-model/src/trainer.rs:146</code>).</p>
+<p><strong>Gotchas.</strong></p>
+<ul>
+<li>The guard is not <code>Send</code>, and a region is a per-thread stack shared across a backend (or <code>Autocast</code> wrapper) and its clones, not a process global (<code>ojas-core/src/autocast.rs</code>). Bind the guard (<code>#[must_use]</code>); dropping guards out of order removes only the dropped guard&#39;s frame by ID without poisoning.
+</li>
+<li>Norms, embeddings, softmax, reductions, the loss, the optimizer and the gated delta rule stay f32 inside a region (<code>ojas-core/src/autocast.rs:11-13</code>). An autocast region does not rewrite master weights.
+</li>
+<li><code>AutocastMode::F16</code> relies on <code>GradScaler</code> inside <code>Trainer</code> to avoid FP16 underflow/overflow; if you run a manual tape loop in <code>F16</code>, use <code>ojas_model::GradScaler</code> directly and call <code>unscale_grads</code> before <code>clip_grad_norm</code>.
+</li>
+<li>Exact is not exact everywhere: on Metal only the linear products and <code>conv2d_forward</code> GEMMs honour it (<code>ojas-core/src/backend.rs:944-947</code>), and the Apple GPU flushes subnormals to zero, so CPU-Exact bit identity holds only when no value is subnormal (<code>ojas-core/src/backend.rs:59-65</code>).
+</li>
+</ul>
+<p>Depth: <a href="dtype-policy.html">dtype-policy.md</a>, <a href="bench-gpu-vs-torch.html">bench-gpu-vs-torch.md</a>, <a href="crate-ojas-simd.html">ojas-simd README</a> (the Fast tier).</p>
+<h2 id="3-autograd-the-tape">3. Autograd: the Tape <a class="anchor" href="#3-autograd-the-tape" aria-label="Link to this section">#</a></h2>
+<p><strong>For.</strong> Dynamic reverse-mode autodiff over any <code>Backend</code>, with device-resident gradients. <a href="crate-ojas-autograd.html">ojas-autograd README</a> lists the supported ops and the f64 central-difference oracle.</p>
+<div class="table-wrap"><table>
+<thead><tr><th>What</th><th>Where</th></tr></thead>
+<tbody>
+<tr><td><code>Tape&lt;B: Backend = CpuBackend&gt;</code>, <code>Tape::new</code></td><td><code>ojas-autograd/src/tape.rs:596</code>, <code>:608</code></td></tr>
+<tr><td><code>Var</code> (handle), <code>leaf</code>, <code>frozen_leaf</code>, <code>value</code>, <code>grad</code>, <code>take_grad</code></td><td><code>ojas-autograd/src/tape.rs:21</code>, <code>:637</code>, <code>:657</code>, <code>:692</code>, <code>:699</code>, <code>:713</code></td></tr>
+<tr><td><code>linear</code>, <code>rms_norm</code>, <code>attention</code>, <code>cross_entropy</code>, <code>linear_cross_entropy</code></td><td><code>ojas-autograd/src/tape.rs:734</code>, <code>:765</code>, <code>:879</code>, <code>:1310</code>, <code>:1338</code></td></tr>
+<tr><td><code>backward</code>, <code>backward_seeded</code></td><td><code>ojas-autograd/src/tape.rs:1836</code>, <code>:1858</code></td></tr>
+<tr><td><code>TinyTrain</code> (a one-layer train loop used by tests)</td><td><code>ojas-autograd/src/tiny.rs</code> (exported from <code>lib.rs</code>)</td></tr>
+</tbody></table></div>
+<p>Self-contained two-layer tape forward/backward (see <code>ojas-autograd/tests/frozen.rs:146-162</code> for the frozen-leaf comparison):</p>
+<div class="code"><span class="code-lang">rust</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>use ojas_autograd::Tape;
+use ojas_core::{Budget, Tensor};
+use ojas_cpu::CpuBackend;
+
+let budget = Budget::new(1 &lt;&lt; 20);
+let mut tape = Tape::new(CpuBackend::new(budget.clone()));
+let x = tape.leaf(Tensor::from_f32(&amp;[1.0, 2.0, 3.0], &amp;[1, 3], &amp;budget).unwrap()).unwrap();
+let w1 = tape.leaf(Tensor::from_f32(&amp;[0.5, -1.0, 2.0, 1.0, 0.5, -0.5], &amp;[2, 3], &amp;budget).unwrap()).unwrap();
+// Use tape.frozen_leaf(...) instead of tape.leaf(...) to skip computing a weight&#39;s gradient.
+let w2 = tape.leaf(Tensor::from_f32(&amp;[1.0, -1.0], &amp;[1, 2], &amp;budget).unwrap()).unwrap();
+let h = tape.linear(x, w1).unwrap();
+let y = tape.linear(h, w2).unwrap();
+tape.backward(y).unwrap();
+let grads: Vec&lt;Option&lt;Vec&lt;u32&gt;&gt;&gt; = [x, w1, w2]
+    .iter()
+    .map(|&amp;v| {
+        tape.grad(v)
+            .map(|g| g.to_f32_vec().unwrap().into_iter().map(f32::to_bits).collect())
+    })
+    .collect();</code></pre></div>
+<p><strong>Gotchas.</strong></p>
+<ul>
+<li><code>grad</code> returns <code>Option</code>: a frozen leaf&#39;s gradient is absent, not zero (<code>ojas-autograd/tests/frozen.rs:1-6</code>). The dX-only backward is bit-equal to the full path and allocates no weight gradient (same file, <code>dx_only_equals_the_full_path_bit_for_bit_and_allocates_no_dw</code>).
+</li>
+<li><code>backward_seeded</code> scales the root seed; the Qwen3.5 provider uses it to turn a mean cross-entropy into a scaled sum (<code>ojas-model/src/qwen35/step_provider.rs:1-40</code> module docs). A subnormal or otherwise unsafe seed is refused.
+</li>
+<li>On a device backend the forward and backward are meant to do zero intermediate readbacks; the loss download is the audited exception (<code>ojas-autograd/tests/device_tape.rs:26-37</code> asserts <code>device_readbacks</code> is unchanged across forward and backward on a resident test double).
+</li>
+<li>A tape holds every recorded value until dropped or cleared; for deep models use activation checkpointing (section 5, <code>ActivationCheckpoint</code>) instead of a bigger budget.
+</li>
+</ul>
+<h2 id="4-the-nanolab-gpt-and-its-trainer">4. The nanolab GPT and its Trainer <a class="anchor" href="#4-the-nanolab-gpt-and-its-trainer" aria-label="Link to this section">#</a></h2>
+<p><strong>For.</strong> Training nanolab&#39;s default GPT from scratch with Muon on hidden matrices and AdamW on the embedding and vectors, with atomic checkpoints and bit-for-bit resume. <a href="crate-ojas-model.html">ojas-model README</a>.</p>
+<div class="table-wrap"><table>
+<thead><tr><th>What</th><th>Where</th></tr></thead>
+<tbody>
+<tr><td><code>ModelSpec</code>, <code>nanolab_124m</code>, <code>tiny</code></td><td><code>ojas-model/src/spec.rs:45</code>, <code>:76</code>, <code>:96</code></td></tr>
+<tr><td><code>init_params</code> (order-independent, seeded per parameter name)</td><td><code>ojas-model/src/init.rs:114</code></td></tr>
+<tr><td><code>Graph</code> trait, <code>Eval&lt;B&gt;</code> (eager forward)</td><td><code>ojas-model/src/graph.rs:20</code>, <code>:292</code></td></tr>
+<tr><td><code>Trainer&lt;B&gt;</code>, <code>Trainer::new</code>, <code>step</code>, <code>step_tokens</code></td><td><code>ojas-model/src/trainer.rs:338</code>, <code>:496</code>, <code>:744</code>, <code>:795</code></td></tr>
+<tr><td><code>TrainConfig</code>, <code>TrainConfig::nanolab</code>, <code>validate</code></td><td><code>ojas-model/src/trainer.rs:111</code>, <code>:157</code>, <code>:233</code></td></tr>
+<tr><td><code>NonFinitePolicy</code> (Abort, SkipBatch), <code>TrainState</code> (Ready, Poisoned)</td><td><code>ojas-model/src/trainer.rs:95</code>, <code>:103</code></td></tr>
+<tr><td><code>Trainer::save</code>, <code>save_polled</code>, <code>resume_from</code></td><td><code>ojas-model/src/checkpoint.rs:529</code>, <code>:538</code>, <code>:695</code></td></tr>
+<tr><td><code>MODEL_FILE</code>, <code>OPTIM_FILE</code>, <code>STATE_FILE</code></td><td><code>ojas-model/src/checkpoint.rs:52</code>, <code>:54</code>, <code>:56</code></td></tr>
+<tr><td><code>load_model</code>, <code>load_spec</code></td><td><code>ojas-model/src/load.rs:57</code>, <code>:48</code></td></tr>
+<tr><td>Muon NS5 constants, AdamW constants</td><td><code>ojas-core/src/backend.rs:161-173</code></td></tr>
+<tr><td><code>CosineSchedule</code>, <code>LrSchedule</code> (enum), <code>HybridOptimizer</code>, <code>OptimGroup</code></td><td><code>ojas-cpu/src/schedule.rs:34</code>, <code>:205</code>; the last two are imported in <code>ojas-model/tests/trainer.rs:15-17</code></td></tr>
+</tbody></table></div>
+<p>Save, drop, and resume bit for bit (see <code>ojas-model/tests/checkpoint.rs:178-222</code>):</p>
+<div class="code"><span class="code-lang">rust</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>use std::path::Path;
+use ojas_core::{Budget, Numerics};
+use ojas_cpu::{CosineSchedule, CpuBackend, LrSchedule};
+use ojas_data::TokenBin;
+use ojas_model::{init_params, ModelSpec, TrainConfig, Trainer};
+
+let spec = ModelSpec::tiny();
+let params = init_params(&amp;spec, 5, &amp;Budget::new(1 &lt;&lt; 30)).unwrap();
+let schedule = LrSchedule::Cosine(CosineSchedule::new(2, 40).unwrap());
+let cfg = TrainConfig::nanolab(2, 32, 2, 1337, schedule);
+let bin_path = Path::new(&#34;tokens.bin&#34;);
+let ckpt_dir = Path::new(&#34;ckpt&#34;);
+
+let backend = CpuBackend::new(Budget::new(1 &lt;&lt; 30)).with_numerics(Numerics::Exact);
+let mut first = Trainer::new(backend, spec, &amp;params, TokenBin::open_headerless(bin_path).unwrap(), cfg.clone()).unwrap();
+let losses: Vec&lt;f32&gt; = (0..20).map(|_| first.step().unwrap().loss).collect();
+first.save(ckpt_dir).unwrap();
+drop(first);
+
+let resume_backend = CpuBackend::new(Budget::new(1 &lt;&lt; 30)).with_numerics(Numerics::Exact);
+let mut resumed = Trainer::resume_from(resume_backend, ckpt_dir, TokenBin::open_headerless(bin_path).unwrap(), cfg).unwrap();</code></pre></div>
+<p><code>TokenBin::open_headerless</code> opens a headerless <code>u16</code> token file (see <code>ojas-model/examples/first_training_step.rs</code> for synthetic generation).</p>
+<p><strong>Gotchas.</strong></p>
+<ul>
+<li><strong>Name collisions.</strong> <code>ojas_model::TrainConfig</code> (<code>ojas-model/src/trainer.rs:111</code>) is the nanolab trainer&#39;s config. <code>ojas_train::lappi::trainer::TrainConfig</code> (<code>ojas-train/src/lappi/trainer.rs:553</code>) is a different struct used by the Qwen3.5 loop (section 5). Likewise <code>ojas_cpu::LrSchedule</code> (an enum, <code>ojas-cpu/src/schedule.rs:205</code>) is not <code>ojas_train::lappi::schedule::LrSchedule</code> (a struct, <code>ojas-train/src/lappi/schedule.rs:154</code>). <code>Trainer&lt;B&gt;</code> is a struct; <code>train(...)</code> is the free function of the other trainer.
+</li>
+<li><code>save</code> and <code>resume_from</code> are in <code>checkpoint.rs</code>, not <code>trainer.rs</code>. A checkpoint is three files: weights, optimizer moments and a v1 state file (<code>ojas-model/src/checkpoint.rs:1-8</code>).
+</li>
+<li>Resume is strict: the saved config text (<code>TrainConfig::to_json</code>) must equal the caller&#39;s, <code>data_seed</code> must agree, and a different <code>tokenizer_hash</code> is refused; <code>git_sha</code> may differ (<code>ojas-model/src/checkpoint.rs:690-725</code>). Every check runs before the first tensor is read.
+</li>
+<li><code>Poisoned</code>: an optimizer or sync error leaves parameters partly updated; further steps and saves are refused until a resume (<code>ojas-model/src/trainer.rs:103-105</code> and the refusal at <code>:830</code>; module docs <code>:26-27</code>).
+</li>
+<li><code>NonFinitePolicy::Abort</code> keeps the data cursor so the next step retries the same batches; <code>SkipBatch</code> advances it. The consecutive-skip counter lives in memory and restarts at 0 on resume (<code>ojas-model/src/trainer.rs:88-101</code>).
+</li>
+<li><code>grad_clip</code> must be finite and positive; 0 is refused because torch&#39;s clip with 0 zeroes every gradient (<code>ojas-model/src/trainer.rs:125-128</code>).
+</li>
+<li>Save replaces an existing target only if it is empty or an earlier checkpoint (test <code>save_replaces_only_empty_or_checkpoint_directories</code>, <code>ojas-model/src/checkpoint.rs:1190</code>).
+</li>
+<li>The sampler is not nanolab&#39;s (with-replacement) batcher, so a loss curve will not match nanolab step for step; see section 7.
+</li>
+</ul>
+<h2 id="5-qwen35-training-tapestepprovider-and-lora">5. Qwen3.5 training: TapeStepProvider and LoRA <a class="anchor" href="#5-qwen35-training-tapestepprovider-and-lora" aria-label="Link to this section">#</a></h2>
+<p><strong>For.</strong> LoRA (and full) fine-tuning of the Qwen3.5 hybrid tower (gated delta net plus gated attention) on the CPU and Metal, through one provider over the Tape. There is no second training path: <code>ojas-qwen35</code> keeps only the config reader, tensor names, optimizer groups and state format, and says so (<code>ojas-qwen35/README.md:1-6</code>).</p>
+<div class="table-wrap"><table>
+<thead><tr><th>What</th><th>Where</th></tr></thead>
+<tbody>
+<tr><td><code>StepProvider</code> contract (one definition, below every backend)</td><td><code>ojas-core/src/step.rs:292</code>; contract text <code>ojas-core/src/step.rs:1-50</code></td></tr>
+<tr><td><code>TapeStepProvider&lt;B&gt;</code></td><td><code>ojas-model/src/qwen35/step_provider.rs:627</code></td></tr>
+<tr><td><code>open_lora</code>, <code>open_full</code></td><td><code>ojas-model/src/qwen35/step_provider.rs:677</code>, <code>:820</code></td></tr>
+<tr><td><code>OpenConfig</code>, <code>LoraInit</code>, <code>DeviceHooks</code></td><td><code>ojas-model/src/qwen35/step_provider.rs:177</code>, <code>:197</code>, <code>:158</code></td></tr>
+<tr><td><code>Qwen35TextConfig::tape_spec</code> (spec from a Hugging Face <code>config.json</code>)</td><td><code>ojas-qwen35/src/config.rs:844</code></td></tr>
+<tr><td><code>load_hf_pinned</code> (base pinned by sha256, onto the host), <code>place_hf_pinned</code> (the same pin, placed straight onto a backend: what <code>open_lora</code> and <code>open_full</code> use), <code>lora_targets</code></td><td><code>ojas-model/src/qwen35/params.rs:1195</code>, <code>:1217</code>, <code>:1794</code></td></tr>
+<tr><td><code>LoraConfig::new</code> (rank, alpha, dropout)</td><td><code>ojas-model/src/lora.rs:101</code> (struct), <code>:111</code> (constructor)</td></tr>
+<tr><td><code>ActivationCheckpoint</code> (Off, Blocks)</td><td><code>ojas-model/src/block.rs:324</code></td></tr>
+<tr><td>The loop: <code>train</code>, <code>train_with_after_step</code>, <code>train_epochs</code></td><td><code>ojas-train/src/lappi/trainer.rs:694</code>, <code>:760</code>, <code>:1408</code></td></tr>
+<tr><td><code>CheckpointPolicy</code>, <code>ResumeState</code>, <code>Hooks</code>, <code>TableRule</code></td><td><code>ojas-train/src/lappi/trainer.rs:546</code>, <code>:635</code>, <code>:659</code>, <code>:676</code></td></tr>
+<tr><td><code>NextToken</code>, <code>WindowBatch</code> (window objective)</td><td>re-exported at <code>ojas-model/src/qwen35/lm_objective.rs:8</code> from <code>ojas_train::lappi::lm</code></td></tr>
+<tr><td>Adapter checkpoint: <code>write_adapter_checkpoint</code>, <code>read_adapter_checkpoint</code></td><td><code>ojas-model/src/qwen35/adapters.rs:809</code>, <code>:1059</code></td></tr>
+<tr><td><code>ADAPTERS_FILE</code>, <code>MOMENTS_FILE</code>, <code>ADAPTER_LAYOUT_VERSION</code></td><td><code>ojas-model/src/qwen35/adapters.rs:73</code>, <code>:75</code>, <code>:71</code></td></tr>
+</tbody></table></div>
+<p><strong>CPU path.</strong> Open a LoRA provider and hand it to <code>train</code> (see <code>ojas-model/tests/lm_trainer_resume.rs</code> for the full fixture setup):</p>
+<div class="code"><span class="code-lang">rust</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>use std::path::PathBuf;
+use ojas_core::{Budget, DType, Numerics};
+use ojas_cpu::CpuBackend;
+use ojas_model::lora::LoraConfig;
+use ojas_model::qwen35::adapters::BaseIdentity;
+use ojas_model::qwen35::{
+    lora_targets, DeviceHooks, LoraInit, OpenConfig, Qwen35Spec, TapeStepProvider, LORA_KINDS,
+};
+use ojas_model::{ActivationCheckpoint, DEFAULT_CE_CHUNK};
+use ojas_train::lappi::lm::{NextToken, WindowBatch};
+use ojas_train::lappi::run_control::MonotonicClock;
+use ojas_train::lappi::trainer::{train, Hooks, ResumeState, TrainConfig};
+
+fn run_lora(
+    spec: Qwen35Spec,
+    base_path: PathBuf,
+    base_id: BaseIdentity,
+    adapters: ojas_model::qwen35::Qwen35Lora&lt;ojas_model::lora::LoraSite&lt;ojas_core::Tensor&gt;&gt;,
+    batches: Vec&lt;WindowBatch&gt;,
+    train_cfg: &amp;TrainConfig,
+) {
+    let backend = CpuBackend::new(Budget::new(1 &lt;&lt; 30)).with_numerics(Numerics::Exact);
+    let lora_cfg = LoraConfig::new(4, 8.0, 0.0).unwrap();
+    let targets = lora_targets(&amp;spec, LORA_KINDS);
+    let mut provider = TapeStepProvider::open_lora(
+        backend,
+        DeviceHooks::default(),
+        OpenConfig {
+            spec,
+            prefix: &#34;model.&#34;.to_string(),
+            base_path,
+            base_id,
+            linears: DType::F32,
+            table: DType::F32,
+            widest: 16,
+            chunk: DEFAULT_CE_CHUNK,
+            activations: ActivationCheckpoint::Off,
+        },
+        LoraInit { config: lora_cfg, targets, adapters },
+    )
+    .unwrap();
+    let _ = train(
+        &amp;mut provider,
+        &amp;mut NextToken::new(1).unwrap(),
+        batches,
+        train_cfg,
+        &amp;MonotonicClock::new(),
+        ResumeState::Fresh,
+        &amp;mut Hooks::default(),
+    )
+    .unwrap();
+}</code></pre></div>
+<p><strong>Metal path.</strong> Same provider, with two hooks that make the backend honour a frozen base and a child budget. The Metal hooks, from <code>ojas-qwen35/tests/gpu_tape_provider.rs:287-292</code>:</p>
+<div class="code"><span class="code-lang">rust</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>DeviceHooks {
+    freeze: Some(Box::new(|m: &amp;MetalBackend, t: &amp;Tensor| m.freeze_checked(t))),
+    rebind: Some(Box::new(|m: &amp;MetalBackend, b: Budget| m.with_budget(b))),
+}</code></pre></div>
+<p><strong>CUDA.</strong> A private CUDA extension exists outside this repository and is not part of it; ojas never depends on it.</p>
+<p><strong>LoRA and the adapter checkpoint.</strong> An adapter entry is <code>&lt;module&gt;.lora_A.weight</code> (<code>[r, in]</code>) and <code>&lt;module&gt;.lora_B.weight</code> (<code>[out, r]</code>), PEFT-style (<code>ojas-model/src/qwen35/adapters.rs:20-30</code>). A checkpoint is a directory of two safetensors files, <code>adapters.safetensors</code> and <code>moments.safetensors</code>, swapped in whole through <code>ojas_io::replace_dir_with_if</code> (<code>ojas-model/src/qwen35/adapters.rs:5-16</code>). The layout contract is <a href="adapter-checkpoint.html">adapter-checkpoint.md</a>; the code module is its writer and reader.</p>
+<p><strong>Gotchas.</strong></p>
+<ul>
+<li>LoRA dropout must be 0: no dropout stream is checkpointed, so a run could not resume (<code>ojas-model/src/qwen35/step_provider.rs:686-693</code>; the adapter writer also refuses it, <code>ojas-model/src/qwen35/adapters.rs:37-41</code>).
+</li>
+<li>The base is one file, pinned by name and sha256 (<code>BaseIdentity</code>, <code>ojas-model/src/qwen35/adapters.rs:389</code>); a sharded base is refused (<code>ojas-model/src/qwen35/adapters.rs:30-34</code>), and a resume against a different base, rank or alpha is refused with its own error (<code>ojas-model/src/qwen35/adapters.rs:42-58</code>).
+</li>
+<li><code>open_full</code> trains every base parameter, needs an F32 base, and has no checkpoint (the adapter layout names LoRA entries) (<code>ojas-model/src/qwen35/step_provider.rs:815-830</code>).
+</li>
+<li><code>ActivationCheckpoint::Blocks</code> trades compute for memory and leaves values unchanged (<code>ojas-model/src/block.rs:324-335</code>).
+</li>
+<li>The Metal route has a calibrated pre-flight (<code>Calibration</code>, <code>dry_run</code> in <code>ojas-model/src/preflight.rs:158</code>, <code>:480</code>); see <a href="lappi-lora-mac-runbook.html">lappi-lora-mac-runbook.md</a> for the Mac workflow.
+</li>
+</ul>
+<p>Depth: <a href="crate-ojas-model.html">ojas-model README</a> (its test index), <a href="crate-ojas-qwen35.html">ojas-qwen35 README</a>, <a href="adaptive-resources.html">adaptive-resources.md</a>.</p>
+<h2 id="6-inference">6. Inference <a class="anchor" href="#6-inference" aria-label="Link to this section">#</a></h2>
+<p><strong>For.</strong> KV-cached decoding of the nanolab attention block on the CPU or on any <code>Backend</code>, with greedy and seeded temperature / top-k / top-p sampling. The model is defined once, in ojas-model; <code>GptConfig</code> is <code>ModelSpec</code> and <code>GptWeights</code> is <code>ModelParams&lt;Tensor&gt;</code> (<a href="crate-ojas-infer.html">ojas-infer README</a>).</p>
+<div class="table-wrap"><table>
+<thead><tr><th>What</th><th>Where</th></tr></thead>
+<tbody>
+<tr><td><code>CpuGpt</code>, <code>CpuGpt::new</code>, <code>with_numerics</code></td><td><code>ojas-infer/src/gpt.rs:46</code>, <code>:233</code>, <code>:277</code></td></tr>
+<tr><td><code>forward_token</code>, <code>forward_tokens</code>, <code>greedy_decode</code>, <code>generate</code></td><td><code>ojas-infer/src/gpt.rs:353</code>, <code>:368</code>, <code>:411</code>, <code>:439</code></td></tr>
+<tr><td><code>KvCache</code>, <code>KvCache::new</code>, <code>for_model</code>, <code>reset</code>, <code>truncate</code></td><td><code>ojas-infer/src/gpt.rs:113</code>, <code>:122</code>, <code>:141</code>, <code>:207</code>, <code>:216</code></td></tr>
+<tr><td><code>DeviceDecoder&lt;B&gt;</code>, <code>new</code>, <code>forward</code>, <code>forward_greedy</code>, <code>forward_top</code></td><td><code>ojas-infer/src/device.rs:42</code>, <code>:96</code>, <code>:204</code>, <code>:227</code>, <code>:263</code></td></tr>
+<tr><td><code>DeviceDecoder::greedy_decode</code>, <code>generate</code></td><td><code>ojas-infer/src/device.rs:343</code>, <code>:370</code></td></tr>
+<tr><td><code>SamplingConfig</code>, <code>GenerateConfig</code>, <code>sample_token</code></td><td><code>ojas-infer/src/sample.rs:37</code>, <code>:79</code>, <code>:89</code></td></tr>
+</tbody></table></div>
+<p>Self-contained decoding and sampling (see <code>ojas-infer/tests/sampling.rs:307-323</code>):</p>
+<div class="code"><span class="code-lang">rust</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>use ojas_core::Budget;
+use ojas_infer::{CpuGpt, GenerateConfig, KvCache, SamplingConfig};
+use ojas_model::{init_params, ModelSpec};
+
+let budget = Budget::new(1 &lt;&lt; 28);
+let spec = ModelSpec::tiny();
+let params = init_params(&amp;spec, 7, &amp;budget).unwrap();
+let model = CpuGpt::new(spec.clone(), params, budget.clone()).unwrap();
+let mut cache = KvCache::for_model(&amp;model, spec.max_seq, &amp;budget).unwrap();
+let prompt = [1u32, 2, 3, 4];
+let cfg = GenerateConfig {
+    sampling: SamplingConfig::greedy(),
+    seed: 77,
+    max_new_tokens: 8,
+    stop_tokens: Vec::new(),
+};
+let greedy = model.generate(&amp;prompt, &amp;mut cache, &amp;cfg).unwrap();
+cache.reset();
+assert_eq!(greedy, model.greedy_decode(&amp;prompt, &amp;mut cache, 8).unwrap());</code></pre></div>
+<p><strong>Gotchas.</strong></p>
+<ul>
+<li>Temperature 0 is greedy; top-k is strict (ranked by logit descending then index ascending), so <code>top_k = 1</code> equals greedy; top-p exists (nanolab has none). <code>SamplingConfig::validate</code> refuses negative or non-finite temperature, <code>top_k == 0</code> and <code>top_p</code> outside (0, 1] (<code>ojas-infer/src/sample.rs:50-72</code>).
+</li>
+<li>The last token returned by <code>generate</code> is not in the cache, and <code>N</code> new tokens need <code>prompt + N - 1</code> free positions, checked before any forward (ojas-infer README &#34;Decoding&#34;; test <code>generate_stops_at_a_stop_token_and_never_forwards_the_last_token</code>, <code>ojas-infer/tests/sampling.rs:329</code>).
+</li>
+<li>On a device, only greedy (and <code>top_k = 1</code>) selects on the device; any other sampling reads the <code>[vocab]</code> logit row back and ranks on the host (README table &#34;What a decode step reads back&#34;; <code>forward_top</code> at <code>ojas-infer/src/device.rs:263</code>).
+</li>
+<li>These decoders run the attention block only. I found no gated-delta-net code in <code>ojas-infer/src</code> (<code>rg -uu -i &#34;gdn|delta&#34; ojas-infer/src</code> returned nothing, with build dirs excluded), so Qwen3.5 hybrid layers are not decoded here (inferred; README &#34;Scope&#34; says the same). The batch is one request; paged KV is out of scope (README &#34;Scope&#34;).
+</li>
+</ul>
+<h2 id="7-data-token-shards-the-sampler-the-bpe-tokenizer">7. Data: token shards, the sampler, the BPE tokenizer <a class="anchor" href="#7-data-token-shards-the-sampler-the-bpe-tokenizer" aria-label="Link to this section">#</a></h2>
+<p><strong>For.</strong> Reading pre-tokenized corpora, drawing deterministic resumable batches, and GPT-2-style tokenization. <a href="crate-ojas-data.html">ojas-data README</a>.</p>
+<div class="table-wrap"><table>
+<thead><tr><th>What</th><th>Where</th></tr></thead>
+<tbody>
+<tr><td><code>TokenBin</code>, <code>BinLayout</code> (Headerless, FineWeb), <code>TokenWidth</code> (U16, U32)</td><td><code>ojas-data/src/tokens.rs:38</code>, <code>:49</code>, <code>:22</code></td></tr>
+<tr><td><code>open_headerless</code>, <code>open_fineweb</code>, <code>open</code></td><td><code>ojas-data/src/tokens.rs:65</code>, <code>:86</code>, <code>:104</code></td></tr>
+<tr><td><code>BatchSampler</code>, <code>new</code>, <code>resume</code>, <code>cursor</code>, <code>next_batch</code>, <code>windows_per_epoch</code></td><td><code>ojas-data/src/sampler.rs:136</code>, <code>:153</code>, <code>:159</code>, <code>:221</code>, <code>:241</code>, <code>:216</code></td></tr>
+<tr><td><code>SamplerConfig</code>, <code>Batch</code></td><td><code>ojas-data/src/sampler.rs:117</code>, <code>:128</code></td></tr>
+<tr><td><code>Bpe</code>, <code>BpeBuilder</code>, <code>load_hf_gpt2</code>, <code>load_hf_gpt2_dir</code></td><td><code>ojas-data/src/bpe.rs:44</code>, <code>:103</code>, <code>:588</code>, <code>:610</code></td></tr>
+<tr><td><code>encode</code> (one scalar per piece), <code>encode_ordinary</code> (GPT-2 regex split), <code>decode</code>, <code>decode_ordinary</code></td><td><code>ojas-data/src/bpe.rs:236</code>, <code>:367</code>, <code>:331</code>, <code>:436</code></td></tr>
+<tr><td><code>check_gpt2_pre_tokenizer</code></td><td><code>ojas-data/src/bpe.rs:655</code></td></tr>
+</tbody></table></div>
+<p>From the sampler test (<code>ojas-data/tests/sampler.rs:66-76</code>): 103 tokens with T = 8 give 12 windows, each visited once per epoch.</p>
+<div class="code"><span class="code-lang">rust</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>use ojas_data::{BatchSampler, SamplerConfig, TokenBin};
+
+let tokens = TokenBin::open_headerless(&#34;tokens.bin&#34;).unwrap();
+let mut s = BatchSampler::new(&amp;tokens, SamplerConfig { seq_len: 8, batch: 5, seed: 7 }).unwrap();
+let before = s.cursor();                                          // DataCursor { shard: epoch, token_index: ordinal }
+let b = s.next_batch().unwrap();                                  // b.x, b.y: [batch, seq_len] u32</code></pre></div>
+<p><strong>Gotchas.</strong></p>
+<ul>
+<li><code>y</code> is <code>x</code> shifted by one; a batch that runs past an epoch end continues into the next epoch (<code>ojas-data/src/sampler.rs:126-132</code> for <code>y</code>, <code>:8</code> for the epoch rollover; README). The order is a Feistel permutation keyed by (seed, epoch), so there is no per-epoch table.
+</li>
+<li>Resume uses <code>DataCursor</code> from the checkpoint schema: <code>shard</code> holds the epoch and <code>token_index</code> the next window ordinal (<code>ojas-data/src/sampler.rs:15</code>, <code>:221</code>). The trainer saves it for you (section 4).
+</li>
+<li>A FineWeb file must be exactly header plus whole tokens, and a headerless file with a partial trailing token is an error, never a truncated prefix (<code>ojas-data/src/tokens.rs:49-62</code>).
+</li>
+<li><code>encode</code> is not GPT-2 tokenization; use <code>encode_ordinary</code> (<code>ojas-data/src/bpe.rs:230-236</code>). Text over the HF text cap is refused. Run <code>check_gpt2_pre_tokenizer</code> on a Hugging Face <code>tokenizer.json</code> before trusting a vocab pair.
+</li>
+</ul>
+<h2 id="8-io-safetensors-json-npy-and-checkpoint-v1">8. IO: safetensors, JSON, NPY and checkpoint v1 <a class="anchor" href="#8-io-safetensors-json-npy-and-checkpoint-v1" aria-label="Link to this section">#</a></h2>
+<p><strong>For.</strong> Hardened readers and writers shared by ojas and tessl (<a href="crate-ojas-io.html">ojas-io README</a>; ownership in <a href="io-ownership.html">io-ownership.md</a>).</p>
+<div class="table-wrap"><table>
+<thead><tr><th>What</th><th>Where</th></tr></thead>
+<tbody>
+<tr><td><code>SafeTensors</code>, <code>open</code>, <code>parse</code>, <code>names</code>, <code>metadata</code>, <code>info</code>, <code>read_bytes</code>, <code>read_f32</code></td><td><code>ojas-io/src/safetensors.rs:340</code>, <code>:408</code>, <code>:352</code>, <code>:504</code>, <code>:508</code>, <code>:512</code>, <code>:600</code>, <code>:620</code></td></tr>
+<tr><td><code>write_safetensors</code>, <code>encode_safetensors</code>, <code>SafeTensorsWriter</code> (streaming)</td><td><code>ojas-io/src/safetensors.rs:1224</code>, <code>:1241</code>, <code>:1420</code></td></tr>
+<tr><td><code>StDtype</code>, <code>TensorOut</code>, <code>MAX_HEADER_BYTES</code></td><td><code>ojas-io/src/safetensors.rs:43</code>, <code>:226</code>, <code>:26</code></td></tr>
+<tr><td><code>read_npy</code>, <code>write_npy_f32</code></td><td><code>ojas-io/src/npy.rs:54</code>, <code>:246</code></td></tr>
+<tr><td><code>parse_json</code>, <code>JsonLimits</code>, <code>JsonValue</code></td><td><code>ojas-io/src/json.rs:105</code>, <code>:51</code>, <code>:95</code></td></tr>
+<tr><td><code>write_checkpoint</code>, <code>read_checkpoint</code> (checkpoint v1)</td><td><code>ojas-io/src/checkpoint.rs:18</code>, <code>:55</code></td></tr>
+<tr><td><code>CHECKPOINT_MAGIC</code> (<code>OJAS0001</code>), <code>CHECKPOINT_VERSION</code></td><td><code>ojas-core/src/checkpoint.rs:11</code>, <code>:13</code></td></tr>
+<tr><td><code>open_nofollow</code></td><td><code>ojas-io/src/open.rs:245</code></td></tr>
+</tbody></table></div>
+<p>From <code>ojas-io/tests/half_float.rs</code> and the crate-root doctest:</p>
+<div class="code"><span class="code-lang">rust</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>use ojas_io::{encode_safetensors, SafeTensors, StDtype, TensorOut};
+
+let bf = [0u8; 8]; // 4 bf16 values (2 bytes each)
+let file = encode_safetensors(
+    &amp;[TensorOut { name: &#34;b&#34;, dtype: StDtype::BF16, shape: &amp;[2, 2], data: &amp;bf }],
+    &amp;[],   // no metadata
+).unwrap();
+let st = SafeTensors::parse(&amp;file).unwrap();</code></pre></div>
+<p><strong>Gotchas.</strong></p>
+<ul>
+<li>Headers are capped (<code>MAX_HEADER_BYTES</code> is 100,000,000, <code>ojas-io/src/safetensors.rs:26</code>), duplicate keys and overlapping spans are refused, and JSON has a depth limit (README &#34;Safety Invariants&#34;).
+</li>
+<li>Writers replace by rename, so a failed write leaves the previous file intact (<code>ojas-io/src/safetensors.rs:1218-1222</code>).
+</li>
+<li>bf16 and f16 decode exactly and encode with round-to-nearest-even; a quiet NaN round-trips bit for bit (<code>ojas-io/tests/half_float.rs:1-7</code>).
+</li>
+<li><code>ojas-oracle</code> has its own, different <code>SafeTensors</code> type (<code>ojas-oracle/src/safetensors.rs:44</code>). Import from <code>ojas_io</code> unless you are writing a fixture loader.
+</li>
+<li>Checkpoint v1 is the on-disk schema for weights, moments, cursor and RNG; its field layout is in <a href="checkpoint-v1.html">checkpoint-v1.md</a>. The schema is shared with other repos; for what that means for a change, see <a href="handbook-specifications.html">specifications.md</a> and <a href="handbook-for-ai-agents.html">for-ai-agents.md</a> (I did not verify their wording).
+</li>
+</ul>
+<h2 id="9-the-c-abi-and-the-go-api">9. The C ABI and the Go API <a class="anchor" href="#9-the-c-abi-and-the-go-api" aria-label="Link to this section">#</a></h2>
+<p><strong>For.</strong> Running the nanolab GPT from a Go process, in process: Go sends paths, ids and option records; the Rust engine holds each model on its device (<a href="https://github.com/bharathvbcr/ojas/blob/main/go/README.md" rel="noopener">go/README.md</a>, <a href="crate-ojas-capi.html">ojas-capi README</a>, <a href="crate-ojas-gusset-engine.html">ojas-gusset-engine README</a>).</p>
+<p>Shape of the boundary (verified): the Go package does not call a C function per operation. It submits <strong>opcodes</strong> with option records through gusset; <code>ojas-capi</code> decodes and dispatches them (<code>ojas-capi/src/engine.rs:44-73</code> defines <code>OP_LOAD</code> = 1 through <code>OP_SYSTEM_PROFILE</code> = 16, with op 2 retired as <code>OP_STEP_RETIRED</code>, and <code>OPCODES</code> at <code>:75</code> lists the 15 registered ones). The only <code>extern &#34;C&#34;</code> exports are in the staticlib crate: <code>ojas_set_heap_ceiling</code>, <code>ojas_set_model_root</code>, <code>ojas_engine_init</code>, <code>ojas_engine_reset</code>, <code>ojas_last_error_len</code>, <code>ojas_copy_last_error</code> (<code>ojas-gusset-engine/src/lib.rs:105</code>, <code>:113</code>, <code>:160</code>, <code>:185</code>, <code>:197</code>, <code>:208</code>; <code>rg</code> over <code>ojas-capi/src</code> and <code>ojas-gusset-engine/src</code> found no others). <code>ojas-gusset-engine</code> builds the <code>libgusset.a</code> archive (<code>ojas-gusset-engine/src/lib.rs:1-4</code>).</p>
+<div class="table-wrap"><table>
+<thead><tr><th>Go entry point (<code>go/api.go</code>)</th><th>Line</th></tr></thead>
+<tbody>
+<tr><td><code>SetModelRoot</code>, <code>SetMemoryCeiling</code>, <code>SetHeapCeiling</code></td><td><code>:67</code>, <code>:726</code>, <code>:745</code></td></tr>
+<tr><td><code>LoadModel</code>, <code>NewModel</code>, <code>Inspect</code>, <code>Free</code>, <code>Close</code></td><td><code>:249</code>, <code>:290</code>, <code>:267</code>, <code>:751</code>, <code>:762</code></td></tr>
+<tr><td><code>NanolabTrainConfig</code>, <code>OpenTrainer</code>, <code>TrainStep</code>, <code>TrainStepTokens</code></td><td><code>:386</code>, <code>:415</code>, <code>:449</code>, <code>:458</code></td></tr>
+<tr><td><code>SaveCheckpoint</code>, <code>Resume</code></td><td><code>:535</code>, <code>:549</code></td></tr>
+<tr><td><code>LoadTokenizer</code>, <code>Tokenize</code>, <code>Detokenize</code>, <code>TokenID</code></td><td><code>:565</code>, <code>:573</code>, <code>:585</code>, <code>:618</code></td></tr>
+<tr><td><code>GenerateIDs</code>, <code>GenerateGreedy</code>, <code>Generate</code></td><td><code>:649</code>, <code>:670</code>, <code>:683</code></td></tr>
+<tr><td><code>SystemProfile</code></td><td><code>go/profile.go:157</code></td></tr>
+</tbody></table></div>
+<p>From <code>go/example_test.go</code> (<code>ExampleTrainStep</code>):</p>
+<div class="code"><span class="code-lang">go</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>cfg := ojas.NanolabTrainConfig(&#34;tokens.bin&#34;, 2, 8, 2, 7, ojas.Schedule{Kind: ojas.ScheduleCosine, Warmup: 2, Total: 40})
+defer func() { _ = ojas.Close(ctx) }()
+id, err := ojas.LoadModel(ctx, &#34;init.safetensors&#34;, ojas.LoadOptions{Device: ojas.DeviceCPU})
+if err != nil { log.Fatal(err) }
+defer func() { _ = ojas.Free(ctx, id) }()
+if err := ojas.OpenTrainer(ctx, id, cfg); err != nil { log.Fatal(err) }
+got, err := ojas.TrainStep(ctx, id)   // StepResult{Loss, GradNorm, MatrixLR, AdamLR, Step, Tokens}</code></pre></div>
+<p><strong>Gotchas.</strong></p>
+<ul>
+<li>Every path is relative to the directory given to <code>SetModelRoot</code>; <code>..</code>, absolute paths and a symlinked final component are refused (ojas-capi README &#34;Security invariants&#34;).
+</li>
+<li>Memory: each session draws from one process-wide ceiling (1 GiB unless <code>SetMemoryCeiling</code> raises it while no model is open); a <code>BudgetBytes</code> above it is <code>ErrCapacity</code>. <code>SystemProfile</code> (<code>go/profile.go:157</code>) suggests a figure from host RAM and cgroup limits.
+</li>
+<li>Metal and wgpu fail closed: a device that cannot open is the load&#39;s error, never a silent CPU session. CUDA (device 5) is refused (<code>go/api.go:96-107</code>, <code>ojas-capi/src/load.rs:54</code>).
+</li>
+<li>Errors are sentinels (<code>ErrCapacity</code>, <code>ErrNonFinite</code>, <code>ErrDeviceLost</code>, <code>ErrBusy</code>, <code>ErrPoisoned</code>, ...); a <code>ErrPoisoned</code> model needs <code>Resume</code> (go/README &#34;Errors&#34;).
+</li>
+<li>The module pins Go 1.27 and gusset v0.0.2 (<code>go/go.mod:3</code>, <code>:5</code>). The Go tests need the Rust staticlib built first and <code>PKG_CONFIG_PATH</code> set (<code>.github/workflows/test.yml:226</code>).
+</li>
+<li><code>catch_unwind</code> cannot catch aborts from infallible allocations or stack overflows (ojas-capi README &#34;Security invariants&#34;), so keep inputs bounded.
+</li>
+</ul>
+<h2 id="10-clustering">10. Clustering <a class="anchor" href="#10-clustering" aria-label="Link to this section">#</a></h2>
+<p><strong>For.</strong> Scaling-law e-means (<code>canonical_v1</code>) and a full-pass Lloyd k-means baseline on CPU SIMD/BLAS or Metal (<a href="crate-ojas-cluster.html">ojas-cluster README</a>; the generic policy lives here per <a href="modular-extensions.html">modular-extensions.md</a>).</p>
+<div class="table-wrap"><table>
+<thead><tr><th>What</th><th>Where</th></tr></thead>
+<tbody>
+<tr><td><code>emeans_fit</code>, <code>emeans_assign</code> (one-shot wrappers)</td><td><code>ojas-cluster/src/session.rs:635</code>, <code>:647</code></td></tr>
+<tr><td><code>EmeansEngine</code>, <code>EmeansSession</code> (streaming)</td><td><code>ojas-cluster/src/session.rs:43</code>, <code>:183</code></td></tr>
+<tr><td><code>EmeansConfig</code>, <code>ClusterDevice</code>, <code>CpuMath</code>, <code>BatchLaw</code></td><td><code>ojas-cluster/src/lib.rs:86</code>, <code>:65</code>, <code>:41</code>, <code>:53</code></td></tr>
+<tr><td><code>lloyd_fit</code>, <code>LloydConfig</code></td><td><code>ojas-cluster/src/lloyd.rs:75</code>, <code>:15</code></td></tr>
+<tr><td><code>fit_cpu</code>, <code>CpuPool</code></td><td><code>ojas-cluster/src/cpu.rs:2638</code>, <code>:616</code></td></tr>
+</tbody></table></div>
+<p>From <code>ojas-cluster/tests/cpu_and_lloyd.rs:400-403</code>:</p>
+<div class="code"><span class="code-lang">rust</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>use ojas_cluster::{fit_cpu, CpuMath, CpuPool, EmeansConfig};
+use ojas_core::{Budget, Tensor};
+
+let budget = Budget::new(1 &lt;&lt; 20);
+let x_f32 = Tensor::from_f32(&amp;[0.0, 0.0, 0.1, 0.1, 5.0, 5.0, 5.1, 5.1], &amp;[4, 2], &amp;budget).unwrap();
+let cfg = EmeansConfig::new(2);
+let pool_pinned = CpuPool::new(Some(2)).expect(&#34;pool_pinned&#34;);
+let fit = fit_cpu(&amp;pool_pinned, &amp;x_f32, None, &amp;cfg, CpuMath::Fast, &amp;budget).expect(&#34;fast pinned&#34;);</code></pre></div>
+<p><strong>Gotchas.</strong></p>
+<ul>
+<li><code>ClusterDevice</code> never falls back across devices (<code>ojas-cluster/src/lib.rs:63-64</code>). The default is CPU with <code>CpuMath::Fast</code> (<code>ojas-cluster/src/lib.rs:76-83</code>).
+</li>
+<li>With an explicit thread count, <code>CpuMath::Fast</code> bypasses Accelerate and matches <code>CpuMath::DeterministicFma</code> bit for bit; unpinned Fast may use Accelerate on macOS (test comment at <code>ojas-cluster/tests/cpu_and_lloyd.rs:398-399</code>, which states only the pinned case; the unpinned-Accelerate half is inferred).
+</li>
+<li><code>EmeansConfig::new(k)</code> defaults to 2.6 epochs, seed 42 and captured assignments (<code>ojas-cluster/src/lib.rs:107-124</code>). Pass an explicit <code>Budget</code>; clustering allocates from it.
+</li>
+<li>The Metal path needs macOS with the <code>metal</code> feature; its tests are in <code>ojas-cluster/tests/metal_and_session.rs</code>, which also checks that a streaming session equals <code>emeans_fit</code> (DevMap: line 469).
+</li>
+</ul>
+<h2 id="11-the-oracle-and-parity-fixtures">11. The oracle and parity fixtures <a class="anchor" href="#11-the-oracle-and-parity-fixtures" aria-label="Link to this section">#</a></h2>
+<p><strong>For.</strong> Golden numbers ojas is checked against with no Python or PyTorch at test time. Fixtures were exported from torch once and are committed; the generator scripts live in <code>ojas-oracle/python/</code> (<a href="crate-ojas-oracle.html">ojas-oracle README</a>).</p>
+<div class="table-wrap"><table>
+<thead><tr><th>What</th><th>Where</th></tr></thead>
+<tbody>
+<tr><td><code>ParityModel</code> trait (<code>configure</code>, <code>forward</code>, <code>grads</code>, <code>train</code>)</td><td><code>ojas-oracle/src/parity.rs:254-298</code></td></tr>
+<tr><td><code>check_tensors</code>, <code>check_curve</code>, <code>check_curve_with</code>, <code>check_autocast_divergence</code></td><td><code>ojas-oracle/src/parity.rs:204</code>, <code>:574</code>, <code>:579</code>, <code>:665</code></td></tr>
+<tr><td><code>tiny_init</code>, <code>tiny_forward</code>, <code>tiny_grads</code></td><td><code>ojas-oracle/src/golden.rs:371</code>, <code>:443</code>, <code>:512</code></td></tr>
+<tr><td>Fixtures: tiny GPT, GQA/sliding-window variants, sampler goldens, encoder backward, SAM and Gemma ops</td><td><code>ojas-oracle/fixtures/</code>, <code>ojas-oracle/src/variants.rs</code>, <code>sam_fixtures.rs</code>, <code>gemma_golden.rs</code></td></tr>
+</tbody></table></div>
+<p>To run a model against the gates you implement <code>ParityModel</code> and pass it to the gate functions in <code>parity.rs</code> (the exact runner entry point I did not trace, inferred); the real adapter is <code>impl&lt;B: Backend&gt; ParityModel for Device&lt;B&gt;</code> in <code>ojas-model/tests/oracle_parity.rs:252</code>, and the oracle&#39;s own tests use replay doubles (<code>ojas-oracle/tests/parity_gates.rs:116</code>, <code>ojas-oracle/tests/variants.rs:146</code>). A new adapter must override <code>configure</code> for any spec other than the tiny one: the default refuses it (<code>ojas-oracle/src/parity.rs:260-269</code>).</p>
+<p><strong>Gotchas.</strong></p>
+<ul>
+<li>A fixture is evidence only for the shape and settings it was exported at. The tiny fixtures are MHA with full causal attention, which is why the GQA and sliding-window variants exist (README).
+</li>
+<li>Several suites read optional large fixtures through environment variables (<code>OJAS_SAM_FIXTURES</code>, <code>OJAS_SAM_WEIGHTS</code>, README); a missing fixture is a skip or a refusal depending on the test, so read the output, not just the exit code.
+</li>
+<li>The golden tests use pinned tolerances, not bit equality, for cross-framework comparisons; the tolerance and measured error belong to the test and its dated report (<a href="status.html">status.md</a>).
+</li>
+</ul>
+<h2 id="12-simd-and-device-crates">12. SIMD and device crates <a class="anchor" href="#12-simd-and-device-crates" aria-label="Link to this section">#</a></h2>
+<p><strong>ojas-simd</strong> is the Fast-tier f32 GEMM (NEON, AVX2+FMA, a portable fallback, and Accelerate on macOS). <code>ojas-cpu</code> is the Exact tier and the reference (<a href="crate-ojas-simd.html">README</a>).</p>
+<div class="table-wrap"><table>
+<thead><tr><th>What</th><th>Where</th></tr></thead>
+<tbody>
+<tr><td><code>sgemm_tile</code> (strided tile GEMM), <code>sgemm_tile_with</code>, <code>sgemm_tile_scratch</code></td><td><code>ojas-simd/src/lib.rs:361</code>, <code>:417</code>, <code>:400</code></td></tr>
+<tr><td><code>sgemm_accelerate</code>, <code>ssyrk_accelerate</code></td><td><code>ojas-simd/src/lib.rs:473</code>, <code>:519</code></td></tr>
+<tr><td><code>Backend</code> (detected kernel), <code>backend_name</code></td><td><code>ojas-simd/src/lib.rs:260</code>, <code>:322</code></td></tr>
+<tr><td><code>SimdError</code></td><td><code>ojas-simd/src/lib.rs:109</code></td></tr>
+</tbody></table></div>
+<p>From <code>ojas-simd/tests/gemm.rs:57-65</code> (C = 10 + 3 x 4 accumulates; without accumulate it overwrites):</p>
+<div class="code"><span class="code-lang">rust</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>use ojas_simd::sgemm_tile;
+
+let mut c = [10.0f32];
+sgemm_tile(1, 1, 1, &amp;[3.0], 1, 1, &amp;[4.0], 1, 1, &amp;mut c, 1, true).unwrap();   // c == [22.0]
+sgemm_tile(1, 1, 1, &amp;[3.0], 1, 1, &amp;[4.0], 1, 1, &amp;mut c, 1, false).unwrap();  // c == [12.0]</code></pre></div>
+<p>The bits of an output element depend only on that element&#39;s inputs and <code>k</code>, so splitting M and N across threads does not change results provided every tile passes the full <code>k</code> (<code>ojas-simd/src/lib.rs:345-348</code>). The scratch buffer is per thread and sized to the largest call that thread made (<code>ojas-simd/src/lib.rs:350-355</code>).</p>
+<p><strong>ojas-device</strong> enumerates devices, probes the host, and plans memory (<a href="crate-ojas-device.html">README</a>).</p>
+<div class="table-wrap"><table>
+<thead><tr><th>What</th><th>Where</th></tr></thead>
+<tbody>
+<tr><td><code>Device</code>, <code>DeviceInfo</code>, <code>DeviceError</code>, <code>probe</code></td><td><code>ojas-device/src/lib.rs:46</code>, <code>:56</code>, <code>:64</code>, <code>:140</code></td></tr>
+<tr><td><code>probe_system</code>, <code>SystemProfile</code>, <code>probe_pressure</code></td><td><code>ojas-device/src/system.rs:58</code>, <code>:36</code>, <code>:197</code></td></tr>
+<tr><td><code>ResourcePolicy</code>, <code>ResourcePlan::derive</code></td><td><code>ojas-device/src/plan.rs:17</code>, <code>:65</code>, test usage at <code>:432-436</code></td></tr>
+<tr><td><code>available_disk_bytes</code>, <code>measure_bandwidth</code></td><td>re-exported at <code>ojas-device/src/lib.rs:27-32</code></td></tr>
+</tbody></table></div>
+<div class="code"><span class="code-lang">rust</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>use ojas_device::{probe_system, Device, MemoryProbe, MemoryReport, ResourcePlan, ResourcePolicy};
+
+struct NoGpu;
+impl MemoryProbe for NoGpu {
+    fn kind(&amp;self) -&gt; Device { Device::Cpu }
+    fn memory_bytes(&amp;self) -&gt; MemoryReport { MemoryReport::Unknown }
+}
+
+let profile = probe_system();
+let plan = ResourcePlan::derive(&amp;ResourcePolicy::new(1 &lt;&lt; 30), &amp;profile, &amp;[] as &amp;[NoGpu]);</code></pre></div>
+<p><strong>Gotchas.</strong></p>
+<ul>
+<li>A probe returns <code>Known(n)</code> or <code>Unknown</code>; nothing is filled from a table (ojas-device README). Treat <code>Unknown</code> as unknown, not zero.
+</li>
+<li><code>DeviceError</code> distinguishes &#34;feature not compiled&#34;, &#34;no device&#34; and &#34;device present but a step failed&#34;; there is no silent fallback (README; <code>ojas-device/src/lib.rs:64</code>).
+</li>
+<li>The plan&#39;s thread counts are advice, not spawn caps (<code>ojas-device/src/plan.rs:63</code>). Critical memory pressure plans a budget of 0 (<code>ojas-device/src/plan.rs:66-70</code>).
+</li>
+<li>Fast-tier results are compared to Exact at a stated tolerance, never bitwise (section 2).
+</li>
+</ul>
+<h2 id="where-to-go-next">Where to go next <a class="anchor" href="#where-to-go-next" aria-label="Link to this section">#</a></h2>
+<ul>
+<li>Something fails or looks unsupported: <a href="handbook-limitations-and-known-issues.html">limitations-and-known-issues.md</a>.
+</li>
+<li>The contracts behind these APIs (checkpoint v1, adapter layout, error kinds, determinism): <a href="handbook-specifications.html">specifications.md</a>.
+</li>
+<li>Working in the repo as an agent (navigation, gates, what not to touch): <a href="handbook-for-ai-agents.html">for-ai-agents.md</a>.
+</li>
+<li>Why the pieces are shaped this way: <a href="handbook-why-ojas.html">why-ojas.md</a>.
+</li>
+</ul>
+      </article>
+      <p class="ref-source">Rendered from <a href="https://github.com/bharathvbcr/ojas/blob/main/docs/handbook/using-ojas.md" rel="noopener"><code>docs/handbook/using-ojas.md</code></a>. If this page and the repository disagree, the repository wins.</p>
+      <nav class="ref-pager" aria-label="Previous and next">
+        <a href="handbook-specifications.html" rel="prev"><span>Previous</span>ojas specifications: the contracts in one place</a>
+        <a href="handbook-why-ojas.html" rel="next" class="next"><span>Next</span>Why ojas</a>
+      </nav>
+    </main>
+    <nav class="ref-toc" aria-label="On this page"><p>On this page</p><ol>
+<li><a href="#map-of-the-workspace">Map of the workspace</a></li>
+<li><a href="#1-the-tensor-engine-and-the-backend-trait">1. The tensor engine and the Backend trait</a></li>
+<li><a href="#2-numerics-tiers-autocast-and-bf16">2. Numerics tiers, autocast and bf16</a></li>
+<li><a href="#3-autograd-the-tape">3. Autograd: the Tape</a></li>
+<li><a href="#4-the-nanolab-gpt-and-its-trainer">4. The nanolab GPT and its Trainer</a></li>
+<li><a href="#5-qwen35-training-tapestepprovider-and-lora">5. Qwen3.5 training: TapeStepProvider and LoRA</a></li>
+<li><a href="#6-inference">6. Inference</a></li>
+<li><a href="#7-data-token-shards-the-sampler-the-bpe-tokenizer">7. Data: token shards, the sampler, the BPE tokenizer</a></li>
+<li><a href="#8-io-safetensors-json-npy-and-checkpoint-v1">8. IO: safetensors, JSON, NPY and checkpoint v1</a></li>
+<li><a href="#9-the-c-abi-and-the-go-api">9. The C ABI and the Go API</a></li>
+<li><a href="#10-clustering">10. Clustering</a></li>
+<li><a href="#11-the-oracle-and-parity-fixtures">11. The oracle and parity fixtures</a></li>
+<li><a href="#12-simd-and-device-crates">12. SIMD and device crates</a></li>
+<li><a href="#where-to-go-next">Where to go next</a></li>
+</ol></nav>
+  </div>
+  <footer class="border-t border-white/10 bg-black py-8 mt-16 text-muted text-xs">
+    <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex flex-col sm:flex-row items-center justify-between gap-3">
+      <span class="font-mono">ojas · dual licensed MIT OR Apache-2.0</span>
+      <span>Pages are rendered from the repository's markdown; <a class="underline hover:text-white" href="https://github.com/bharathvbcr/ojas/tree/main/docs" rel="noopener">the markdown is the source</a>.</span>
+    </div>
+  </footer>
+  <script src="../assets/reference.js"></script>
+</body>
+</html>

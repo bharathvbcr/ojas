@@ -1,0 +1,471 @@
+//! Dual-mode execution: [`Executor`] implemented by [`Tape`] (training) and
+//! [`Eval`] (inference).
+
+use ojas_autograd::{Tape, Var};
+use ojas_core::{Backend, BackendId, Conv2dParams, OjasError, Tensor};
+
+use crate::layers::Sequential;
+use crate::param::Parameter;
+
+/// Eager inference executor over any [`Backend`]. Never records gradients.
+pub struct Eval<B: Backend> {
+    backend: B,
+}
+
+impl<B: Backend> Eval<B> {
+    pub fn new(backend: B) -> Self {
+        Self { backend }
+    }
+
+    pub fn backend(&self) -> &B {
+        &self.backend
+    }
+
+    pub fn into_backend(self) -> B {
+        self.backend
+    }
+
+    fn place(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
+        if self.backend.id() == BackendId::Cpu {
+            Ok(tensor.clone())
+        } else {
+            self.backend.upload(tensor)
+        }
+    }
+}
+
+/// Op vocabulary shared between [`Tape`] (training) and [`Eval`] (inference).
+///
+/// Any [`crate::Module`] written against `Executor` runs identically in both
+/// modes; under `Numerics::Exact`, forward outputs are bit-identical.
+pub trait Executor {
+    type Value: Clone;
+    type Backend: Backend;
+
+    /// `true` on [`Tape`] (training), `false` on [`Eval`] (inference).
+    fn is_training(&self) -> bool;
+
+    /// Reference to the underlying compute backend.
+    fn backend(&self) -> &Self::Backend;
+
+    /// Bind a [`Parameter`] into the computation graph.
+    fn param(&mut self, param: &Parameter) -> Result<Self::Value, OjasError>;
+
+    /// Bind an input or constant tensor into the computation graph (no gradient).
+    fn constant(&mut self, tensor: Tensor) -> Result<Self::Value, OjasError>;
+
+    /// Dispatch a [`Sequential`] container on this executor.
+    fn forward_sequential(
+        &mut self,
+        seq: &Sequential<Self::Backend>,
+        input: Self::Value,
+    ) -> Result<Self::Value, OjasError>;
+
+    fn linear(&mut self, x: &Self::Value, weight: &Self::Value) -> Result<Self::Value, OjasError>;
+    fn linear_bias(
+        &mut self,
+        x: &Self::Value,
+        weight: &Self::Value,
+        bias: &Self::Value,
+    ) -> Result<Self::Value, OjasError>;
+    fn embedding(&mut self, table: &Self::Value, ids: &Tensor) -> Result<Self::Value, OjasError>;
+    fn layer_norm(
+        &mut self,
+        x: &Self::Value,
+        weight: &Self::Value,
+        bias: &Self::Value,
+        eps: f32,
+    ) -> Result<Self::Value, OjasError>;
+    fn rms_norm(
+        &mut self,
+        x: &Self::Value,
+        weight: &Self::Value,
+        eps: f32,
+    ) -> Result<Self::Value, OjasError>;
+    fn conv2d(
+        &mut self,
+        x: &Self::Value,
+        weight: &Self::Value,
+        bias: Option<&Self::Value>,
+        params: Conv2dParams,
+    ) -> Result<Self::Value, OjasError>;
+    #[allow(clippy::too_many_arguments)]
+    fn batch_norm2d(
+        &mut self,
+        x: &Self::Value,
+        weight: &Self::Value,
+        bias: &Self::Value,
+        running_mean: &Parameter,
+        running_var: &Parameter,
+        momentum: f32,
+        eps: f32,
+    ) -> Result<Self::Value, OjasError>;
+    fn group_norm(
+        &mut self,
+        x: &Self::Value,
+        weight: &Self::Value,
+        bias: &Self::Value,
+        groups: usize,
+        eps: f32,
+    ) -> Result<Self::Value, OjasError>;
+
+    fn relu(&mut self, x: &Self::Value) -> Result<Self::Value, OjasError>;
+    fn silu(&mut self, x: &Self::Value) -> Result<Self::Value, OjasError>;
+    fn gelu(&mut self, x: &Self::Value) -> Result<Self::Value, OjasError>;
+    fn sigmoid(&mut self, x: &Self::Value) -> Result<Self::Value, OjasError>;
+    fn tanh(&mut self, x: &Self::Value) -> Result<Self::Value, OjasError>;
+    fn dropout(
+        &mut self,
+        x: &Self::Value,
+        p: f32,
+        seed: u64,
+        stream: u64,
+    ) -> Result<Self::Value, OjasError>;
+
+    fn add(&mut self, a: &Self::Value, b: &Self::Value) -> Result<Self::Value, OjasError>;
+    fn sub(&mut self, a: &Self::Value, b: &Self::Value) -> Result<Self::Value, OjasError>;
+    fn mul(&mut self, a: &Self::Value, b: &Self::Value) -> Result<Self::Value, OjasError>;
+    fn div(&mut self, a: &Self::Value, b: &Self::Value) -> Result<Self::Value, OjasError>;
+    fn pow(&mut self, x: &Self::Value, exponent: f32) -> Result<Self::Value, OjasError>;
+    fn sqrt(&mut self, x: &Self::Value) -> Result<Self::Value, OjasError>;
+    fn exp(&mut self, x: &Self::Value) -> Result<Self::Value, OjasError>;
+    fn log(&mut self, x: &Self::Value) -> Result<Self::Value, OjasError>;
+    fn reshape(&mut self, x: &Self::Value, shape: &[usize]) -> Result<Self::Value, OjasError>;
+    fn shape_of(&self, x: &Self::Value) -> Result<Vec<usize>, OjasError>;
+}
+
+impl<B: Backend> Executor for Tape<B> {
+    type Value = Var;
+    type Backend = B;
+
+    fn is_training(&self) -> bool {
+        true
+    }
+
+    fn backend(&self) -> &B {
+        Tape::backend(self)
+    }
+
+    fn param(&mut self, param: &Parameter) -> Result<Var, OjasError> {
+        let tensor = param.tensor();
+        if param.requires_grad() {
+            let var = self.leaf(tensor)?;
+            param.record_var(var);
+            Ok(var)
+        } else {
+            self.frozen_leaf(tensor)
+        }
+    }
+
+    fn constant(&mut self, tensor: Tensor) -> Result<Var, OjasError> {
+        self.frozen_leaf(tensor)
+    }
+
+    fn forward_sequential(&mut self, seq: &Sequential<B>, input: Var) -> Result<Var, OjasError> {
+        seq.forward_tape(self, input)
+    }
+
+    fn linear(&mut self, x: &Var, weight: &Var) -> Result<Var, OjasError> {
+        Tape::linear(self, *x, *weight)
+    }
+
+    fn linear_bias(&mut self, x: &Var, weight: &Var, bias: &Var) -> Result<Var, OjasError> {
+        Tape::linear_bias(self, *x, *weight, *bias)
+    }
+
+    fn embedding(&mut self, table: &Var, ids: &Tensor) -> Result<Var, OjasError> {
+        Tape::embedding(self, *table, ids.clone())
+    }
+
+    fn layer_norm(
+        &mut self,
+        x: &Var,
+        weight: &Var,
+        bias: &Var,
+        eps: f32,
+    ) -> Result<Var, OjasError> {
+        Tape::layer_norm(self, *x, *weight, *bias, eps)
+    }
+
+    fn rms_norm(&mut self, x: &Var, weight: &Var, eps: f32) -> Result<Var, OjasError> {
+        Tape::rms_norm(self, *x, *weight, eps)
+    }
+
+    fn conv2d(
+        &mut self,
+        x: &Var,
+        weight: &Var,
+        bias: Option<&Var>,
+        params: Conv2dParams,
+    ) -> Result<Var, OjasError> {
+        Tape::conv2d(self, *x, *weight, bias.copied(), params)
+    }
+
+    fn batch_norm2d(
+        &mut self,
+        x: &Var,
+        weight: &Var,
+        bias: &Var,
+        running_mean: &Parameter,
+        running_var: &Parameter,
+        momentum: f32,
+        eps: f32,
+    ) -> Result<Var, OjasError> {
+        let rm = running_mean.tensor();
+        let rv = running_var.tensor();
+        let (out, updated) =
+            Tape::batch_norm2d(self, *x, *weight, *bias, &rm, &rv, true, momentum, eps)?;
+        if let Some(stats) = updated {
+            running_mean.set_tensor(stats.mean);
+            running_var.set_tensor(stats.var);
+        }
+        Ok(out)
+    }
+
+    fn group_norm(
+        &mut self,
+        x: &Var,
+        weight: &Var,
+        bias: &Var,
+        groups: usize,
+        eps: f32,
+    ) -> Result<Var, OjasError> {
+        Tape::group_norm(self, *x, *weight, *bias, groups, eps)
+    }
+
+    fn relu(&mut self, x: &Var) -> Result<Var, OjasError> {
+        Tape::relu(self, *x)
+    }
+
+    fn silu(&mut self, x: &Var) -> Result<Var, OjasError> {
+        Tape::silu(self, *x)
+    }
+
+    fn gelu(&mut self, x: &Var) -> Result<Var, OjasError> {
+        Tape::gelu_erf(self, *x)
+    }
+
+    fn sigmoid(&mut self, x: &Var) -> Result<Var, OjasError> {
+        Tape::sigmoid(self, *x)
+    }
+
+    fn tanh(&mut self, x: &Var) -> Result<Var, OjasError> {
+        Tape::tanh(self, *x)
+    }
+
+    fn dropout(&mut self, x: &Var, p: f32, seed: u64, stream: u64) -> Result<Var, OjasError> {
+        Tape::dropout(self, *x, p, seed, stream)
+    }
+
+    fn add(&mut self, a: &Var, b: &Var) -> Result<Var, OjasError> {
+        Tape::add(self, *a, *b)
+    }
+
+    fn sub(&mut self, a: &Var, b: &Var) -> Result<Var, OjasError> {
+        Tape::sub(self, *a, *b)
+    }
+
+    fn mul(&mut self, a: &Var, b: &Var) -> Result<Var, OjasError> {
+        Tape::mul(self, *a, *b)
+    }
+
+    fn div(&mut self, a: &Var, b: &Var) -> Result<Var, OjasError> {
+        Tape::div(self, *a, *b)
+    }
+
+    fn pow(&mut self, x: &Var, exponent: f32) -> Result<Var, OjasError> {
+        Tape::pow(self, *x, exponent)
+    }
+
+    fn sqrt(&mut self, x: &Var) -> Result<Var, OjasError> {
+        Tape::sqrt(self, *x)
+    }
+
+    fn exp(&mut self, x: &Var) -> Result<Var, OjasError> {
+        Tape::exp(self, *x)
+    }
+
+    fn log(&mut self, x: &Var) -> Result<Var, OjasError> {
+        Tape::log(self, *x)
+    }
+
+    fn reshape(&mut self, x: &Var, shape: &[usize]) -> Result<Var, OjasError> {
+        Tape::reshape(self, *x, shape)
+    }
+
+    fn shape_of(&self, x: &Var) -> Result<Vec<usize>, OjasError> {
+        Ok(self.value(*x)?.shape().to_vec())
+    }
+}
+
+impl<B: Backend> Executor for Eval<B> {
+    type Value = Tensor;
+    type Backend = B;
+
+    fn is_training(&self) -> bool {
+        false
+    }
+
+    fn backend(&self) -> &B {
+        &self.backend
+    }
+
+    fn param(&mut self, param: &Parameter) -> Result<Tensor, OjasError> {
+        param.with_tensor(|t| self.place(t))
+    }
+
+    fn constant(&mut self, tensor: Tensor) -> Result<Tensor, OjasError> {
+        self.place(&tensor)
+    }
+
+    fn forward_sequential(
+        &mut self,
+        seq: &Sequential<B>,
+        input: Tensor,
+    ) -> Result<Tensor, OjasError> {
+        seq.forward_eval(self, input)
+    }
+
+    fn linear(&mut self, x: &Tensor, weight: &Tensor) -> Result<Tensor, OjasError> {
+        self.backend.linear_forward(x, weight)
+    }
+
+    fn linear_bias(
+        &mut self,
+        x: &Tensor,
+        weight: &Tensor,
+        bias: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        self.backend.linear_bias_forward(x, weight, bias)
+    }
+
+    fn embedding(&mut self, table: &Tensor, ids: &Tensor) -> Result<Tensor, OjasError> {
+        let ids = self.place(ids)?;
+        self.backend.embedding_forward(table, &ids)
+    }
+
+    fn layer_norm(
+        &mut self,
+        x: &Tensor,
+        weight: &Tensor,
+        bias: &Tensor,
+        eps: f32,
+    ) -> Result<Tensor, OjasError> {
+        self.backend.layer_norm_forward(x, weight, bias, eps)
+    }
+
+    fn rms_norm(&mut self, x: &Tensor, weight: &Tensor, eps: f32) -> Result<Tensor, OjasError> {
+        self.backend.rms_norm_forward(x, weight, eps)
+    }
+
+    fn conv2d(
+        &mut self,
+        x: &Tensor,
+        weight: &Tensor,
+        bias: Option<&Tensor>,
+        params: Conv2dParams,
+    ) -> Result<Tensor, OjasError> {
+        self.backend.conv2d_forward(x, weight, bias, params)
+    }
+
+    fn batch_norm2d(
+        &mut self,
+        x: &Tensor,
+        weight: &Tensor,
+        bias: &Tensor,
+        running_mean: &Parameter,
+        running_var: &Parameter,
+        _momentum: f32,
+        eps: f32,
+    ) -> Result<Tensor, OjasError> {
+        let rm = running_mean.with_tensor(|t| self.place(t))?;
+        let rv = running_var.with_tensor(|t| self.place(t))?;
+        let out = self
+            .backend
+            .batch_norm_forward(x, weight, bias, &rm, &rv, false, 0.0, eps)?;
+        Ok(out.output)
+    }
+
+    fn group_norm(
+        &mut self,
+        x: &Tensor,
+        weight: &Tensor,
+        bias: &Tensor,
+        groups: usize,
+        eps: f32,
+    ) -> Result<Tensor, OjasError> {
+        self.backend
+            .group_norm_forward(x, weight, bias, groups, eps)
+    }
+
+    fn relu(&mut self, x: &Tensor) -> Result<Tensor, OjasError> {
+        self.backend.relu_forward(x)
+    }
+
+    fn silu(&mut self, x: &Tensor) -> Result<Tensor, OjasError> {
+        self.backend.silu_forward(x)
+    }
+
+    fn gelu(&mut self, x: &Tensor) -> Result<Tensor, OjasError> {
+        self.backend.gelu_erf_forward(x)
+    }
+
+    fn sigmoid(&mut self, x: &Tensor) -> Result<Tensor, OjasError> {
+        self.backend.sigmoid_forward(x)
+    }
+
+    fn tanh(&mut self, x: &Tensor) -> Result<Tensor, OjasError> {
+        self.backend.tanh_forward(x)
+    }
+
+    fn dropout(
+        &mut self,
+        x: &Tensor,
+        _p: f32,
+        _seed: u64,
+        _stream: u64,
+    ) -> Result<Tensor, OjasError> {
+        // Dropout is identity in eval mode.
+        Ok(x.clone())
+    }
+
+    fn add(&mut self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
+        self.backend.residual_add_forward(a, b)
+    }
+
+    fn sub(&mut self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
+        self.backend.sub_forward(a, b)
+    }
+
+    fn mul(&mut self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
+        self.backend.mul_forward(a, b)
+    }
+
+    fn div(&mut self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
+        self.backend.div_forward(a, b)
+    }
+
+    fn pow(&mut self, x: &Tensor, exponent: f32) -> Result<Tensor, OjasError> {
+        self.backend.pow_forward(x, exponent)
+    }
+
+    fn sqrt(&mut self, x: &Tensor) -> Result<Tensor, OjasError> {
+        self.backend.sqrt_forward(x)
+    }
+
+    fn exp(&mut self, x: &Tensor) -> Result<Tensor, OjasError> {
+        self.backend.exp_forward(x)
+    }
+
+    fn log(&mut self, x: &Tensor) -> Result<Tensor, OjasError> {
+        self.backend.log_forward(x)
+    }
+
+    fn reshape(&mut self, x: &Tensor, shape: &[usize]) -> Result<Tensor, OjasError> {
+        x.reshape(shape)
+    }
+
+    fn shape_of(&self, x: &Tensor) -> Result<Vec<usize>, OjasError> {
+        Ok(x.shape().to_vec())
+    }
+}

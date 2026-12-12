@@ -10,6 +10,8 @@ Recorded 2026-10-01. Read-only apart from this file. No `devmap build`, no `carg
 
 ```mermaid
 flowchart LR
+    accTitle: Code intelligence store freshness across ojas, tessl, and gusset
+    accDescr: Summarizes fresh code intelligence generation numbers alongside gross and net scores for the ojas, tessl, and gusset repositories.
     subgraph CodeIntel["Code Intelligence Stores"]
         Ojas["ojas: Gen 885 (Fresh)\nGross: 235/1000 | Net: 286/1000"]
         Tessl["tessl: Gen 846 (Fresh)\nGross: 236/1000 | Net: 318/1000"]
@@ -45,6 +47,8 @@ Tessl’s single 0.90 row, `qwen35_residual_add_f32` in `kernels/qwen35_mlp.meta
 
 ```mermaid
 flowchart TD
+    accTitle: Open architectural and implementation audit items
+    accDescr: Lists five remaining audit items covering CPU larger-step latency parity with PyTorch, exact Metal attention backward bounds, the 12-layer nanolab GPT architectural spec, disabled-by-default HIP compilation, and tokenizer verification against tiktoken.
     subgraph Items["Open Audit Items"]
         I1["CPU Larger Step: ~0.46 ms vs Torch ~0.46 ms\n(Loss is finite, within noise)"]
         I2["Metal Attention Backward: Exact GEMM (Seq <= 16, H <= 2, d = 64)"]

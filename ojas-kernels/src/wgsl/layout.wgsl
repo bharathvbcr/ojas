@@ -41,8 +41,8 @@ fn permute(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: v
 fn kv_write(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let i = flat_group(wg, nwg) * 256u + lid.x;
     if (i >= pw(0u)) { return; }
-    // Both mask words: the op's bit is in word 1 when its index is 32 or more.
-    if ((status_in[0] | status_in[1]) != 0u) {
+    // All four mask words: the op's bit is in word `index >> 5`.
+    if ((status_in[0] | status_in[1] | status_in[2] | status_in[3]) != 0u) {
         if (i == 0u) { raise(); }
         return;
     }
@@ -111,4 +111,79 @@ fn narrow_f16(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg
     var hi = 0u;
     if (e + 1u < n) { hi = f16_bits(src[e + 1u]); }
     dst[j] = f16_bits(src[e]) | (hi << 16u);
+}
+
+// concat_part: copies one input [outer, in_axis, inner] into
+// dst [outer, out_axis, inner] at axis_offset.
+// Words: 0 elems, 1 in_axis, 2 out_axis, 3 axis_offset, 4 inner.
+@compute @workgroup_size(256, 1, 1)
+fn concat_part(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = flat_group(wg, nwg) * 256u + lid.x;
+    if (i >= pw(0u)) { return; }
+    let in_axis = pw(1u);
+    let out_axis = pw(2u);
+    let offset = pw(3u);
+    let inner = pw(4u);
+    let stride = in_axis * inner;
+    let o = i / stride;
+    let rem = i % stride;
+    let a = rem / inner;
+    let inn = rem % inner;
+    let w = src[i];
+    if ((w & 0x7f800000u) == 0x7f800000u) { raise(); }
+    dst[(o * out_axis + offset + a) * inner + inn] = w;
+}
+
+// slice_fwd: gathers [outer, len, inner] from src [outer, in_axis, inner] at start.
+// Words: 0 elems, 1 in_axis, 2 len, 3 start, 4 inner.
+@compute @workgroup_size(256, 1, 1)
+fn slice_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = flat_group(wg, nwg) * 256u + lid.x;
+    if (i >= pw(0u)) { return; }
+    let in_axis = pw(1u);
+    let len = pw(2u);
+    let start = pw(3u);
+    let inner = pw(4u);
+    let stride = len * inner;
+    let o = i / stride;
+    let rem = i % stride;
+    let a = rem / inner;
+    let inn = rem % inner;
+    let w = src[(o * in_axis + start + a) * inner + inn];
+    if ((w & 0x7f800000u) == 0x7f800000u) { raise(); }
+    dst[i] = w;
+}
+
+// slice_bwd: gather-only write of [outer, in_axis, inner] from src [outer, len, inner].
+// Words: 0 elems, 1 in_axis, 2 len, 3 start, 4 inner.
+@compute @workgroup_size(256, 1, 1)
+fn slice_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = flat_group(wg, nwg) * 256u + lid.x;
+    if (i >= pw(0u)) { return; }
+    let in_axis = pw(1u);
+    let len = pw(2u);
+    let start = pw(3u);
+    let inner = pw(4u);
+    let stride = in_axis * inner;
+    let o = i / stride;
+    let rem = i % stride;
+    let a = rem / inner;
+    let inn = rem % inner;
+    if (a >= start && a < start + len) {
+        let w = src[(o * len + (a - start)) * inner + inn];
+        if ((w & 0x7f800000u) == 0x7f800000u) { raise(); }
+        dst[i] = w;
+    } else {
+        dst[i] = 0u;
+    }
+}
+
+// fill_words: fills dst[0..word_count] with value_word (and last_word at word_count - 1).
+// Words: 0 word_count, 1 value_word, 2 last_word.
+@compute @workgroup_size(256, 1, 1)
+fn fill_words(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = flat_group(wg, nwg) * 256u + lid.x;
+    let n = pw(0u);
+    if (i >= n) { return; }
+    dst[i] = select(pw(1u), pw(2u), i + 1u == n);
 }

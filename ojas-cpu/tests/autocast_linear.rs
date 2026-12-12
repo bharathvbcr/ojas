@@ -113,14 +113,23 @@ fn bf16_region_rounds_non_matmul_operands_in_f32_storage() {
     assert_eq!(bits(&got.expect("gate forward")), bits(&want));
 
     let got = ac.per_head_sigmoid_gate_backward(&input, &weight, &bias, &attn, &gy);
-    let want = ac
-        .per_head_sigmoid_gate_backward(&ri, &weight, &bias, &ra, &rg)
+    let raw = CpuBackend::new(Budget::new(1 << 26)).with_numerics(Numerics::Exact);
+    let want = raw
+        .per_head_sigmoid_gate_backward(&ri, &rw, &bias, &ra, &rg)
         .unwrap();
     let got = got.expect("gate backward");
-    assert_eq!(bits(&got.input), bits(&want.input), "gate grad input");
+    assert_eq!(
+        bits(&got.input),
+        bits(&rounded(&want.input, &budget)),
+        "gate grad input"
+    );
     assert_eq!(bits(&got.weight), bits(&want.weight), "gate grad weight");
     assert_eq!(bits(&got.bias), bits(&want.bias), "gate grad bias");
-    assert_eq!(bits(&got.attn_out), bits(&want.attn_out), "gate grad attn");
+    assert_eq!(
+        bits(&got.attn_out),
+        bits(&rounded(&want.attn_out, &budget)),
+        "gate grad attn"
+    );
 
     let got = ac.per_head_sigmoid_gate_forward_saving(&input, &weight, &bias, &attn);
     let (y, scales) = got.expect("gate forward saving");
@@ -164,7 +173,7 @@ fn bf16_region_rounds_non_matmul_operands_in_f32_storage() {
 }
 
 /// Fast keeps the per-head scale, so `per_head_sigmoid_gate_backward_saved` runs:
-/// under a bf16 region it rounds the input, attention output and output
+/// under a bf16 region it rounds the input, weight, attention output and output
 /// gradient it is given, as the unsaved backward does. Each gradient has the
 /// bits of the same call on operands rounded beforehand.
 #[test]
@@ -193,11 +202,111 @@ fn bf16_region_rounds_saved_gate_backward_operands_in_f32_storage() {
     let got = ac
         .per_head_sigmoid_gate_backward_saved(&input, &weight, &bias, &attn, &gy, &scales)
         .expect("gate backward saved");
-    let want = ac
-        .per_head_sigmoid_gate_backward_saved(&ri, &weight, &bias, &ra, &rg, &scales)
+    let raw = CpuBackend::new(Budget::new(1 << 26));
+    let want = raw
+        .per_head_sigmoid_gate_backward_saved(&ri, &rw, &bias, &ra, &rg, &scales)
         .unwrap();
-    assert_eq!(bits(&got.input), bits(&want.input), "saved grad input");
-    assert_eq!(bits(&got.attn_out), bits(&want.attn_out), "saved grad attn");
+    assert_eq!(
+        bits(&got.input),
+        bits(&rounded(&want.input, &budget)),
+        "saved grad input"
+    );
+    assert_eq!(bits(&got.weight), bits(&want.weight), "saved grad weight");
+    assert_eq!(bits(&got.bias), bits(&want.bias), "saved grad bias");
+    assert_eq!(
+        bits(&got.attn_out),
+        bits(&rounded(&want.attn_out, &budget)),
+        "saved grad attn"
+    );
+}
+
+/// Under a bf16 region, `Numerics::Exact` (which recomputes scales in backward)
+/// and `Numerics::Fast` (which reuses the scales saved by forward) must both
+/// compute with the same bf16-rounded weight, so their gate backward gradients
+/// agree tightly.
+#[test]
+fn bf16_region_gate_backward_exact_matches_fast() {
+    let budget = Budget::new(1 << 24);
+    let exact = Autocast::new(CpuBackend::new(Budget::new(1 << 26)).with_numerics(Numerics::Exact));
+    let fast = Autocast::new(CpuBackend::new(Budget::new(1 << 26)).with_numerics(Numerics::Fast));
+    let _exact_region = exact.autocast_region(AutocastMode::Bf16).unwrap();
+    let _fast_region = fast.autocast_region(AutocastMode::Bf16).unwrap();
+
+    let (n, dm, heads, hd) = (3usize, 8usize, 2usize, 4usize);
+    let input = dirty(n * dm, 11, &budget, &[n, dm]);
+    let weight = dirty(heads * dm, 12, &budget, &[heads, dm]);
+    let bias = dirty(heads, 13, &budget, &[heads]);
+    let attn = dirty(n * heads * hd, 14, &budget, &[n, heads, hd]);
+    let gy = dirty(n * heads * hd, 15, &budget, &[n, heads, hd]);
+
+    let (ey, exact_scales) = exact
+        .per_head_sigmoid_gate_forward_saving(&input, &weight, &bias, &attn)
+        .unwrap();
+    assert!(exact_scales.is_none());
+    let (fy, fast_scales) = fast
+        .per_head_sigmoid_gate_forward_saving(&input, &weight, &bias, &attn)
+        .unwrap();
+    let fast_scales = fast_scales.expect("Fast saves scales");
+
+    let exact_grad = exact
+        .per_head_sigmoid_gate_backward(&input, &weight, &bias, &attn, &gy)
+        .unwrap();
+    let fast_grad = fast
+        .per_head_sigmoid_gate_backward_saved(&input, &weight, &bias, &attn, &gy, &fast_scales)
+        .unwrap();
+    let exact_saved_grad = exact
+        .per_head_sigmoid_gate_backward_saved(&input, &weight, &bias, &attn, &gy, &fast_scales)
+        .unwrap();
+
+    assert_eq!(bits(&ey), bits(&fy), "forward output");
+    assert_eq!(
+        bits(&exact_grad.input),
+        bits(&exact_saved_grad.input),
+        "exact unsaved vs saved grad input"
+    );
+    assert_eq!(
+        bits(&exact_grad.weight),
+        bits(&exact_saved_grad.weight),
+        "exact unsaved vs saved grad weight"
+    );
+    assert_eq!(
+        bits(&exact_grad.bias),
+        bits(&exact_saved_grad.bias),
+        "exact unsaved vs saved grad bias"
+    );
+    assert_eq!(
+        bits(&exact_grad.attn_out),
+        bits(&exact_saved_grad.attn_out),
+        "exact unsaved vs saved grad attn"
+    );
+
+    for (name, e, f, tol) in [
+        ("grad_input", &exact_grad.input, &fast_grad.input, 1e-5f32),
+        (
+            "grad_weight",
+            &exact_grad.weight,
+            &fast_grad.weight,
+            1e-5f32,
+        ),
+        ("grad_bias", &exact_grad.bias, &fast_grad.bias, 1e-5f32),
+        (
+            "grad_attn_out",
+            &exact_grad.attn_out,
+            &fast_grad.attn_out,
+            1e-5f32,
+        ),
+    ] {
+        let ev = e.f32_slice().unwrap();
+        let fv = f.f32_slice().unwrap();
+        assert_eq!(ev.len(), fv.len(), "{name} length");
+        for (i, (a, b)) in ev.iter().zip(fv.iter()).enumerate() {
+            let diff = (a - b).abs();
+            assert!(
+                diff <= tol,
+                "{name}[{i}]: Exact {a} vs Fast {b} (diff {diff} > {tol})"
+            );
+        }
+    }
 }
 
 /// Under a bf16 region `causal_sdpa_backward_recompute` is the forward then

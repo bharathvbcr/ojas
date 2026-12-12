@@ -1047,7 +1047,7 @@ fn permute_refuses_an_empty_device_view() {
         Err(OjasError::Shape {
             op: "permute",
             detail,
-        }) => assert_eq!(detail, "empty tensor"),
+        }) => assert!(detail.contains("empty tensor"), "{detail}"),
         other => panic!("expected Shape(empty tensor), got {other:?}"),
     }
     g.sync().unwrap();

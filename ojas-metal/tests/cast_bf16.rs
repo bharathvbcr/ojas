@@ -68,7 +68,7 @@ fn cast_bf16_matches_the_host_round_and_a_nan_is_not_a_fault() {
     match err {
         OjasError::Shape { op, detail } => {
             assert_eq!(op, "cast_bf16");
-            assert_eq!(detail, "empty tensor");
+            assert!(detail.contains("empty tensor"), "{detail}");
         }
         other => panic!("expected Shape, got {other:?}"),
     }

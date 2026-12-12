@@ -82,7 +82,12 @@ fn run<B: Backend>(backend: B, path: Path, ignore: Option<u32>, doubled: bool, s
     let mut tape = Tape::new(backend);
     let h = record(&mut tape, path, ignore, doubled).unwrap();
     tape.backward_seeded(h.root, seed).unwrap();
-    let grads = [h.w, h.w1].map(|v| host_bits(&tape, tape.grad(v).expect("leaf gradient")));
+    let grads = [h.w, h.w1].map(|v| {
+        host_bits(
+            &tape,
+            tape.grad(v).unwrap().present().expect("leaf gradient"),
+        )
+    });
     Run {
         loss: host_bits(&tape, tape.value(h.loss).unwrap()),
         grads,
@@ -140,13 +145,16 @@ fn backward_scales_the_stored_gradients_and_a_repeat_recomputes() {
         assert_eq!(tape.backend().fused_calls(), 1);
         tape.backward_seeded(h.root, 0.5).unwrap();
         assert_eq!(tape.backend().fused_calls(), 1, "backward called the op");
-        let first = [h.w, h.w1].map(|v| host_bits(&tape, tape.grad(v).unwrap()));
+        let first = [h.w, h.w1].map(|v| host_bits(&tape, tape.grad(v).unwrap().present().unwrap()));
+        tape.clear_grads();
         tape.backward_seeded(h.root, 0.5).unwrap();
         assert_eq!(tape.backend().fused_calls(), 2, "repeat did not recompute");
-        let second = [h.w, h.w1].map(|v| host_bits(&tape, tape.grad(v).unwrap()));
+        let second =
+            [h.w, h.w1].map(|v| host_bits(&tape, tape.grad(v).unwrap().present().unwrap()));
         assert_eq!(first, second, "repeat backward changed the gradients");
+        tape.clear_grads();
         tape.backward(h.root).unwrap();
-        let unit = [h.w, h.w1].map(|v| host_bits(&tape, tape.grad(v).unwrap()));
+        let unit = [h.w, h.w1].map(|v| host_bits(&tape, tape.grad(v).unwrap().present().unwrap()));
         for (s, u) in second.iter().zip(&unit) {
             let want: Vec<u32> = u
                 .iter()
@@ -168,7 +176,10 @@ fn fused_on_the_device_reads_nothing_back() {
         tape.backward_seeded(h.root, seed).unwrap();
         assert_eq!(tape.backend().budget().device_readbacks(), before);
         for v in [h.w, h.w1] {
-            assert_eq!(tape.grad(v).unwrap().device(), Some(BackendId::Wgpu));
+            assert_eq!(
+                tape.grad(v).unwrap().present().unwrap().device(),
+                Some(BackendId::Wgpu)
+            );
         }
     }
 }
@@ -192,7 +203,7 @@ fn a_fused_head_weight_gradient_is_uniquely_owned() {
         let loss = tape.linear_cross_entropy(x, w, t, None, CHUNK).unwrap();
         tape.backward_seeded(loss, seed).unwrap();
         for (v, n) in [(x, N * D), (w, V * D)] {
-            let mut g = tape.take_grad(v).unwrap();
+            let mut g = tape.take_grad(v).unwrap().present().unwrap();
             g.ensure_writable_f32(n)
                 .unwrap_or_else(|e| panic!("seed {seed}: host gradient is shared: {e}"));
         }
@@ -209,7 +220,7 @@ fn a_fused_head_weight_gradient_is_uniquely_owned() {
         let loss = tape.linear_cross_entropy(x, w, t, None, CHUNK).unwrap();
         tape.backward_seeded(loss, seed).unwrap();
         for v in [x, w] {
-            let mut g = tape.take_grad(v).unwrap();
+            let mut g = tape.take_grad(v).unwrap().present().unwrap();
             g.device_buffer_mut()
                 .unwrap_or_else(|e| panic!("seed {seed}: device gradient is shared: {e}"));
         }
@@ -268,7 +279,13 @@ fn fused_gradcheck_random_shapes() {
         let nx = central_diff(&x0, H, |p| Ok(s * ce(&lin(p, &w0, d, v), &tg, v, ignore))).unwrap();
         let nw = central_diff(&w0, H, |p| Ok(s * ce(&lin(&x0, p, d, v), &tg, v, ignore))).unwrap();
         for (name, var, numeric) in [("x", x, nx), ("w", w, nw)] {
-            let analytic = tape.grad(var).unwrap().to_f32_vec().unwrap();
+            let analytic = tape
+                .grad(var)
+                .unwrap()
+                .present()
+                .unwrap()
+                .to_f32_vec()
+                .unwrap();
             gradients_match(&analytic, &numeric, ATOL, RTOL)
                 .unwrap_or_else(|e| panic!("case {case} n{n} d{d} v{v} {name}: {e}"));
         }
@@ -332,12 +349,12 @@ fn ignored_rows_contribute_nothing() {
             "loss",
         );
         close(
-            &down(&full, full.grad(w).unwrap()),
-            &down(&kept, kept.grad(kw).unwrap()),
+            &down(&full, full.grad(w).unwrap().present().unwrap()),
+            &down(&kept, kept.grad(kw).unwrap().present().unwrap()),
             "weight gradient",
         );
-        let gx = down(&full, full.grad(x).unwrap());
-        let gk = down(&kept, kept.grad(kx).unwrap());
+        let gx = down(&full, full.grad(x).unwrap().present().unwrap());
+        let gk = down(&kept, kept.grad(kx).unwrap().present().unwrap());
         for row in 0..N {
             let r = &gx[row * D..(row + 1) * D];
             if all[row] == 99 {
@@ -374,7 +391,7 @@ fn an_all_ignored_batch_is_nonfinite_and_records_nothing() {
         let next = tape
             .leaf(Tensor::from_f32(&[1.0], &[1], &budget).unwrap())
             .unwrap();
-        assert_eq!(next, Var(2), "a failed fused call was recorded");
+        assert_eq!(next.index(), 2, "a failed fused call was recorded");
     }
 }
 
@@ -403,7 +420,7 @@ fn unsupported_propagates_with_no_fallback() {
         let next = tape
             .leaf(Tensor::from_f32(&[1.0], &[1], &budget).unwrap())
             .unwrap();
-        assert_eq!(next, Var(2), "the refused call recorded a node");
+        assert_eq!(next.index(), 2, "the refused call recorded a node");
     }
 }
 
@@ -442,7 +459,7 @@ fn a_backend_breaking_the_fused_contract_is_refused() {
             let next = tape
                 .leaf(Tensor::from_f32(&[1.0], &[1], &budget).unwrap())
                 .unwrap();
-            assert_eq!(next, Var(2), "{mode:?}: a refused call recorded a node");
+            assert_eq!(next.index(), 2, "{mode:?}: a refused call recorded a node");
         }
     }
 }
@@ -455,8 +472,12 @@ fn off_tape_operands_are_refused_before_the_backend_is_called() {
         .leaf(Tensor::from_f32(&data(1, N * D), &[N, D], &budget).unwrap())
         .unwrap();
     let t = Tensor::from_u32(&targets(None), &[N], &budget).unwrap();
+    let mut other = Tape::new(Resident::host());
+    let ghost = other
+        .leaf(Tensor::from_f32(&data(2, V * D), &[V, D], &budget).unwrap())
+        .unwrap();
     assert!(matches!(
-        tape.linear_cross_entropy(x, Var(9), t, None, CHUNK),
+        tape.linear_cross_entropy(x, ghost, t, None, CHUNK),
         Err(OjasError::OutOfRange { .. })
     ));
     assert_eq!(tape.backend().fused_calls(), 0);

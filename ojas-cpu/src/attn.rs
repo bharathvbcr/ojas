@@ -5,15 +5,15 @@
 //! `1/sqrt(head_dim)`. Query `t` attends to keys `0..=t` only. This function
 //! does not apply the Metal head-dimension cap.
 //!
-//! Under `Numerics::Exact`, and under `Numerics::Fast` up to 256 positions,
+//! Under `Numerics::Exact`, and under `Numerics::Fast` up to 64 positions,
 //! the per-row kernels below run: the forward pass splits query heads and
-//! query-row blocks, the backward pass splits KV heads. Query head `h` reads
-//! KV head `h / (H / Hkv)`. The `rep` query heads that share one KV head are
-//! contiguous, and `grad_k` / `grad_v` accumulate them in increasing
-//! query-head order, so a KV group is never split across tasks. Under
-//! `Numerics::Fast` with more than 256 positions the blocked GEMM kernel in
-//! [`flash`] runs instead; it splits query heads and query blocks in both
-//! passes and its bits do not depend on the thread count (see that module).
+//! query-row blocks, and the backward pass splits query heads and query-row
+//! chunks when the work reaches the pool threshold, reducing `grad_k` /
+//! `grad_v` partials in fixed ascending `(query_head_in_group, chunk)` order.
+//! Query head `h` reads KV head `h / (H / Hkv)`. Under `Numerics::Fast` with
+//! more than 64 positions the blocked GEMM kernel in [`flash`] runs instead;
+//! it splits query heads and query blocks in both passes and its bits do not
+//! depend on the thread count (see that module).
 //!
 //! Both passes write into the output tensors the caller charged: each task
 //! fills its own slice on [`scoped`] threads (on the calling thread when the
@@ -33,8 +33,17 @@ pub(crate) mod general;
 /// Work units ([`Dims::work`]) per pool task. A pass with fewer than two
 /// tasks' worth stays on the calling thread.
 pub(crate) const TASK_WORK: usize = 1 << 20;
-/// The blocked fast path runs above this sequence length.
-const FLASH_MIN_TIME: usize = 256;
+/// The blocked fast path runs above this sequence length (measured break-even
+/// on CPU: above 64 positions, blocked GEMM wins combined fwd+bwd).
+const FLASH_MIN_TIME: usize = 64;
+/// Target task count for per-row backward chunking when work reaches the pool
+/// threshold. Fixed by shape alone (never by `exec.pool.threads()`), so
+/// `Numerics::Exact` is bit-identical across every thread count.
+const BWD_TARGET_TASKS: usize = 16;
+/// Maximum query-row chunks per query head in the per-row backward.
+const BWD_MAX_CHUNKS: usize = 8;
+/// Minimum query rows per backward chunk.
+const BWD_MIN_CHUNK_ROWS: usize = 16;
 
 /// `[output, lse]`: `[B, H, T, D]` and `[B, H, T]` zeroed values the caller
 /// charged.
@@ -147,6 +156,48 @@ where
                 .map(|(i, part)| task(i, part))
                 .collect()
         })
+    }
+}
+
+/// Row boundaries for one query head in the per-row backward. Depends only on
+/// shape and `work`, never on `exec.pool.threads()`, so reduction order is
+/// bit-identical across thread counts.
+pub(crate) fn bwd_chunk_cuts(q_len: usize, heads: usize, work: usize, causal: bool) -> Vec<usize> {
+    if work < 2 * TASK_WORK || q_len < 2 * BWD_MIN_CHUNK_ROWS || heads == 0 {
+        return vec![0, q_len];
+    }
+    let max_by_rows = (q_len / BWD_MIN_CHUNK_ROWS).clamp(1, BWD_MAX_CHUNKS);
+    let chunks = BWD_TARGET_TASKS.div_ceil(heads).clamp(1, max_by_rows);
+    if chunks <= 1 {
+        return vec![0, q_len];
+    }
+    let raw = if causal {
+        causal_cuts(q_len, chunks)
+    } else {
+        let mut cuts = Vec::with_capacity(chunks + 1);
+        cuts.push(0);
+        for c in 1..chunks {
+            cuts.push(q_len * c / chunks);
+        }
+        cuts.push(q_len);
+        cuts
+    };
+    let mut cuts = Vec::with_capacity(raw.len());
+    cuts.push(0);
+    for &c in &raw[1..] {
+        if c > *cuts.last().unwrap_or(&0) {
+            cuts.push(c);
+        }
+    }
+    if *cuts.last().unwrap_or(&0) != q_len {
+        cuts.push(q_len);
+    }
+    cuts
+}
+
+pub(crate) fn add_into_exact(dst: &mut [f32], src: &[f32]) {
+    for (d, &s) in dst.iter_mut().zip(src) {
+        *d += s;
     }
 }
 
@@ -475,73 +526,145 @@ pub(crate) fn causal_sdpa_backward(
     if exec.numerics == Numerics::Fast && dims.time > FLASH_MIN_TIME {
         return flash::backward(op, budget, exec, [q, k, v, lse, grad_y], dims, [gq, gk, gv]);
     }
-    // One KV group is an independent reduction. The `rep` query heads that
-    // share it are contiguous and accumulate into the same grad_k / grad_v
-    // in increasing query-head order, so a group is never split. `rep == 1`
-    // is one head and one call, the multi-head cut.
-    let groups = dims.batch * dims.kv_heads;
+    let d = dims;
+    let work = d.work();
+    let heads = d.batch * d.heads;
+    let rep = d.rep();
+    let stride = d.stride_h();
+    let cuts = bwd_chunk_cuts(d.time, heads, work, true);
+    let chunks = cuts.len() - 1;
+    let split = work >= 2 * TASK_WORK && (rep > 1 || chunks > 1);
+    let cancel = exec.pool.cancel_hook();
+    if !split {
+        // Serial pass or already enough single-head groups: one task per KV
+        // group writes straight into `gk` and `gv` with no partial buffers.
+        let groups = d.batch * d.kv_heads;
+        let inflight = if work < 2 * TASK_WORK || exec.pool.threads() <= 1 {
+            1
+        } else {
+            groups.min(exec.pool.threads()).max(1)
+        };
+        let _hold = room_for(op, budget, backward_scratch(op, &d, inflight)?)?;
+        let q_lens = vec![stride * rep; groups];
+        let kv_lens = vec![stride; groups];
+        let parts: Vec<SdpaGrads<'_>> = scoped::cut(gq, &q_lens)?
+            .into_iter()
+            .zip(scoped::cut(gk, &kv_lens)?)
+            .zip(scoped::cut(gv, &kv_lens)?)
+            .map(|((q, k), v)| [q, k, v])
+            .collect();
+        fill_parts(exec, work, parts, |group, part| {
+            cancel()?;
+            let [mut gq_rest, gk, gv] = part;
+            let kv_span = group * stride..(group + 1) * stride;
+            let q0 = group * rep;
+            for r in 0..rep {
+                let (gq_r, rest) = gq_rest.split_at_mut(stride);
+                gq_rest = rest;
+                let head = q0 + r;
+                let span = head * stride..(head + 1) * stride;
+                let heads_in = [
+                    &q[span.clone()],
+                    &k[kv_span.clone()],
+                    &v[kv_span.clone()],
+                    &out[span.clone()],
+                    &lse[head * d.time..(head + 1) * d.time],
+                    &grad_y[span],
+                ];
+                backward_rows(
+                    op,
+                    heads_in,
+                    0..d.time,
+                    0,
+                    &d,
+                    cancel.as_ref(),
+                    [gq_r, &mut gk[..], &mut gv[..]],
+                )?;
+            }
+            Ok(())
+        })?;
+        return Ok(());
+    }
+    // Split across query heads and fixed query-row chunks. Each task writes
+    // its disjoint `grad_q` slice directly and accumulates its own `dK`/`dV`
+    // partials over the keys its chunk sees; after the pool returns, partials
+    // are reduced in fixed ascending `(query_head_in_group, chunk)` order.
+    let tasks = heads * chunks;
+    let key_spans: Vec<(usize, usize)> = (0..chunks)
+        .map(|c| (d.first_key(cuts[c]), cuts[c + 1]))
+        .collect();
+    let partial_rows = key_spans
+        .iter()
+        .try_fold(0usize, |acc, &(lo, end)| acc.checked_add(end - lo))
+        .ok_or_else(|| scratch_overflow(op))?;
+    let partial_elems = heads
+        .checked_mul(partial_rows)
+        .and_then(|n| n.checked_mul(2))
+        .and_then(|n| n.checked_mul(d.dim))
+        .ok_or_else(|| scratch_overflow(op))?;
     let inflight = if exec.pool.threads() <= 1 {
         1
     } else {
-        groups.min(exec.pool.threads()).max(1)
+        tasks.min(exec.pool.threads()).max(1)
     };
-    let _hold = room_for(op, budget, backward_scratch(op, &dims, inflight)?)?;
-    let cancel = exec.pool.cancel_hook();
-    let d = dims;
-    let rep = d.rep();
-    let stride = d.stride_h();
-    let q_lens = vec![stride * rep; groups];
-    let kv_lens = vec![stride; groups];
-    let parts: Vec<SdpaGrads<'_>> = scoped::cut(gq, &q_lens)?
-        .into_iter()
-        .zip(scoped::cut(gk, &kv_lens)?)
-        .zip(scoped::cut(gv, &kv_lens)?)
-        .map(|((q, k), v)| [q, k, v])
+    let row_scratch = backward_scratch(op, &d, inflight)?;
+    let total_scratch = partial_elems
+        .checked_add(row_scratch)
+        .ok_or_else(|| scratch_overflow(op))?;
+    let _hold = room_for(op, budget, total_scratch)?;
+    let dq_lens: Vec<usize> = (0..tasks)
+        .map(|task| {
+            let c = task % chunks;
+            (cuts[c + 1] - cuts[c]) * d.dim
+        })
         .collect();
-    fill_parts(exec, dims.work(), parts, |group, part| {
+    let partials = fill_parts(exec, work, scoped::cut(gq, &dq_lens)?, |task, gq_part| {
         cancel()?;
-        let [mut gq_rest, gk, gv] = part;
-        let kv_span = group * stride..(group + 1) * stride;
-        let q0 = group * rep;
-        for r in 0..rep {
-            let (gq_r, rest) = gq_rest.split_at_mut(stride);
-            gq_rest = rest;
-            let head = q0 + r;
-            let span = head * stride..(head + 1) * stride;
-            let heads_in = [
-                &q[span.clone()],
-                &k[kv_span.clone()],
-                &v[kv_span.clone()],
-                &out[span.clone()],
-                &lse[head * d.time..(head + 1) * d.time],
-                &grad_y[span],
-            ];
-            // Reborrow the KV grads: every query head in the group
-            // accumulates into the same slices, in increasing `r`.
-            backward_head(
-                op,
-                heads_in,
-                &d,
-                cancel.as_ref(),
-                [gq_r, &mut gk[..], &mut gv[..]],
-            )?;
-        }
-        Ok(())
+        let (head, c) = (task / chunks, task % chunks);
+        let rows = cuts[c]..cuts[c + 1];
+        let (klo, kend) = key_spans[c];
+        let span = head * stride..(head + 1) * stride;
+        let kv = d.kv_plane(head) * stride;
+        let kv_span = kv..kv + stride;
+        let heads_in = [
+            &q[span.clone()],
+            &k[kv_span.clone()],
+            &v[kv_span],
+            &out[span.clone()],
+            &lse[head * d.time..(head + 1) * d.time],
+            &grad_y[span],
+        ];
+        let mut dk = vec![0.0f32; (kend - klo) * d.dim];
+        let mut dv = vec![0.0f32; (kend - klo) * d.dim];
+        backward_rows(
+            op,
+            heads_in,
+            rows,
+            klo,
+            &d,
+            cancel.as_ref(),
+            [gq_part, &mut dk, &mut dv],
+        )?;
+        Ok::<(Vec<f32>, Vec<f32>), OjasError>((dk, dv))
     })?;
+    for (task, (dk, dv)) in partials.into_iter().enumerate() {
+        let (head, c) = (task / chunks, task % chunks);
+        let (klo, _) = key_spans[c];
+        let base = d.kv_plane(head) * stride + klo * d.dim;
+        add_into_exact(&mut gk[base..base + dk.len()], &dk);
+        add_into_exact(&mut gv[base..base + dv.len()], &dv);
+    }
     Ok(())
 }
 
-/// Causal backward for one `[time, dim]` head, accumulated into `grads`
-/// (three zeroed `[time, dim]` slices), from the forward's output rows and
-/// log-sum-exp (`time` values): `P = e^(S - lse)` and `Dr = dO · O`, so no
-/// row maximum or sum is formed again.
-///
-/// Each row is contiguous. Dots walk the contracted index upward from 0,
-/// and keys run in increasing order, the same order as the per-element
-/// index loop.
-fn backward_head(
+/// Causal backward for query rows `rows` of one `[time, dim]` head, writing
+/// `grad_q` (`rows.len() * dim`) and accumulating `grad_k`/`grad_v` for keys
+/// starting at `klo`, from the forward's output rows and log-sum-exp.
+fn backward_rows(
     op: &'static str,
     [q, k, v, out, lse, grad_y]: [&[f32]; 6],
+    rows: Range<usize>,
+    klo: usize,
     d: &Dims,
     cancel: &dyn Fn() -> Result<(), OjasError>,
     [grad_q, grad_k, grad_v]: SdpaGrads<'_>,
@@ -552,18 +675,18 @@ fn backward_head(
         detail: "sdpa head length overflows".to_string(),
     })?;
     let lens = [q.len(), k.len(), v.len(), out.len(), grad_y.len()];
-    if lens != [width; 5] || lse.len() != time {
+    if lens != [width; 5] || lse.len() != time || rows.end > time {
         return Err(shape(op, "sdpa head length does not match time*dim"));
     }
-    if [grad_q.len(), grad_k.len(), grad_v.len()] != [width; 3] {
+    if grad_q.len() != rows.len() * dim || grad_k.len() != grad_v.len() {
         return Err(shape(op, "sdpa gradient part does not match time*dim"));
     }
-    if time == 0 || dim == 0 {
+    if rows.is_empty() || dim == 0 {
         return Ok(());
     }
     let mut probs = vec![0.0f32; time];
     let mut dprobs = vec![0.0f32; time];
-    for t in 0..time {
+    for t in rows.clone() {
         cancel()?;
         let q_row = row(q, t, dim);
         let gy_row = row(grad_y, t, dim);
@@ -585,12 +708,18 @@ fn backward_head(
             probs[j] = p;
             dprobs[j] = dot_up(gy_row, row(v, j, dim));
         }
+        let local_t = t - rows.start;
         for j in keys {
             let p = probs[j];
             let coef = scale * (p * (dprobs[j] - expected));
-            saxpy_up(&mut grad_q[t * dim..(t + 1) * dim], row(k, j, dim), coef);
-            saxpy_up(&mut grad_k[j * dim..(j + 1) * dim], q_row, coef);
-            saxpy_up(&mut grad_v[j * dim..(j + 1) * dim], gy_row, p);
+            let local_j = j - klo;
+            saxpy_up(
+                &mut grad_q[local_t * dim..(local_t + 1) * dim],
+                row(k, j, dim),
+                coef,
+            );
+            saxpy_up(&mut grad_k[local_j * dim..(local_j + 1) * dim], q_row, coef);
+            saxpy_up(&mut grad_v[local_j * dim..(local_j + 1) * dim], gy_row, p);
         }
     }
     Ok(())

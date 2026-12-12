@@ -98,18 +98,38 @@ fn check_refused_then_reusable(record: fn(&mut Tape<MetalBackend>) -> Graph, op:
     let live0 = m.budget().live_bytes().expect("live bytes");
     let mut tape = Tape::new(m.clone());
 
+    let ones = |t: &Tape<MetalBackend>, var: Var| {
+        let v = t.value(var).unwrap();
+        Tensor::from_f32(
+            &vec![1.0; v.num_elements().unwrap()],
+            v.shape(),
+            t.backend().budget(),
+        )
+        .unwrap()
+    };
+
     // Forward under the flag, backward under the flag: refused, no gradient kept.
     m.set_bf16_accumulation(true);
     let g = record(&mut tape);
-    refused("tape backward under bf16", tape.backward(g.out), op);
+    let seed = ones(&tape, g.out);
+    refused(
+        "tape backward under bf16",
+        tape.backward_with_grad(g.out, seed),
+        op,
+    );
     for (i, leaf) in g.leaves.iter().enumerate() {
         assert!(
-            tape.grad(*leaf).is_none(),
+            matches!(tape.grad(*leaf).unwrap(), ojas_autograd::Grad::NotComputed),
             "leaf {i} kept a gradient across a refused backward"
         );
     }
     // A second backward on the same recorded tape refuses the same way.
-    refused("tape backward again", tape.backward(g.out), op);
+    let seed = ones(&tape, g.out);
+    refused(
+        "tape backward again",
+        tape.backward_with_grad(g.out, seed),
+        op,
+    );
 
     // clear() releases everything the refused backward touched.
     tape.clear();
@@ -124,11 +144,14 @@ fn check_refused_then_reusable(record: fn(&mut Tape<MetalBackend>) -> Graph, op:
     m.set_bf16_accumulation(false);
     if m.has_tensorops() {
         let g = record(&mut tape);
-        tape.backward(g.out)
+        let seed = ones(&tape, g.out);
+        tape.backward_with_grad(g.out, seed)
             .expect("f32 backward on the reused tape");
         for (i, leaf) in g.leaves.iter().enumerate() {
             let grad = tape
                 .grad(*leaf)
+                .unwrap()
+                .present()
                 .unwrap_or_else(|| panic!("leaf {i}: no gradient"));
             let v = values(grad);
             assert!(
@@ -144,7 +167,12 @@ fn check_refused_then_reusable(record: fn(&mut Tape<MetalBackend>) -> Graph, op:
     // And back on again: the refusal returns on the same tape.
     m.set_bf16_accumulation(true);
     let g = record(&mut tape);
-    refused("tape backward on again", tape.backward(g.out), op);
+    let seed = ones(&tape, g.out);
+    refused(
+        "tape backward on again",
+        tape.backward_with_grad(g.out, seed),
+        op,
+    );
     tape.clear();
     m.set_bf16_accumulation(false);
 }
@@ -179,11 +207,22 @@ fn tape_bf16_forward_then_f32_backward_runs_the_documented_gap() {
         m.set_bf16_accumulation(true);
         let g = record(&mut tape);
         m.set_bf16_accumulation(false);
-        tape.backward(g.out)
+        let seed = {
+            let v = tape.value(g.out).unwrap();
+            Tensor::from_f32(
+                &vec![1.0; v.num_elements().unwrap()],
+                v.shape(),
+                tape.backend().budget(),
+            )
+            .unwrap()
+        };
+        tape.backward_with_grad(g.out, seed)
             .expect("documented gap: the backward runs");
         for (i, leaf) in g.leaves.iter().enumerate() {
             let grad = tape
                 .grad(*leaf)
+                .unwrap()
+                .present()
                 .unwrap_or_else(|| panic!("leaf {i}: no gradient"));
             let v = values(grad);
             assert!(

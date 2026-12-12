@@ -113,6 +113,9 @@ impl BackendCore for Reach {
     fn bf16_operands(&self) -> bool {
         false
     }
+    fn native_bf16_compute(&self) -> bool {
+        false
+    }
 }
 
 impl BackendFloat for Reach {
@@ -149,6 +152,7 @@ pub fn call<B: Backend + ?Sized>(b: &B, name: &str) -> Option<Result<(), OjasErr
         "upload" => b.upload(&t).map(|_| ()),
         "download" => b.download(&t).map(|_| ()),
         "lend_host" => b.lend_host(&[&t], Box::new(NoFold)).map(|_| ()),
+        "scan_f32_grads" => b.scan_f32_grads(&[&t], true).map(|_| ()),
         "upload_from" => b
             .upload_from(&[1], DType::F32, Box::new(NoSource))
             .map(|_| ()),
@@ -156,6 +160,7 @@ pub fn call<B: Backend + ?Sized>(b: &B, name: &str) -> Option<Result<(), OjasErr
         "embedding_forward" => b.embedding_forward(&t, &t).map(|_| ()),
         "embedding_backward" => b.embedding_backward(&t, &t, &t).map(|_| ()),
         "linear_forward" => b.linear_forward(&t, &t).map(|_| ()),
+        "linear_accumulate" => b.linear_accumulate(&mut m, &t, &t).map(|_| ()),
         "linear_backward" => b.linear_backward(&t, &t, &t).map(|_| ()),
         "linear_backward_input" => b.linear_backward_input(&t, &t, &t).map(|_| ()),
         "linear_backward_weight" => b.linear_backward_weight(&t, &t, &t).map(|_| ()),
@@ -298,12 +303,44 @@ pub fn call<B: Backend + ?Sized>(b: &B, name: &str) -> Option<Result<(), OjasErr
                 AdamWConfig::nanolab(1e-3, 0.0),
             )
             .map(|_| ()),
+        "adamw_step_batch" => b.adamw_step_batch(&mut [], 1, 1.0).map(|_| ()),
         "muon_ns5_step" => b
             .muon_ns5_step(&mut m, &t, &mut m2, MuonNs5Config::nanolab_default())
             .map(|_| ()),
         "sync" => b.sync().map(|_| ()),
         "accumulate_grad" => b.accumulate_grad(&mut m, &t).map(|_| ()),
         "scale_grad" => b.scale_grad(&mut m, 1.0).map(|_| ()),
+        "adamw_step_scaled" => b
+            .adamw_step_scaled(
+                &mut m,
+                &t,
+                &mut m2,
+                &mut m3,
+                1,
+                AdamWConfig::nanolab(1e-3, 0.0),
+                0.5,
+            )
+            .map(|_| ()),
+        "sub_forward" => b.sub_forward(&t, &t).map(|_| ()),
+        "sub_backward" => b.sub_backward(&t, &t, &t).map(|_| ()),
+        "div_forward" => b.div_forward(&t, &t).map(|_| ()),
+        "div_backward" => b.div_backward(&t, &t, &t).map(|_| ()),
+        "pow_forward" => b.pow_forward(&t, 2.0).map(|_| ()),
+        "pow_backward" => b.pow_backward(&t, &t, 2.0).map(|_| ()),
+        "sqrt_forward" => b.sqrt_forward(&t).map(|_| ()),
+        "sqrt_backward" => b.sqrt_backward(&t, &t).map(|_| ()),
+        "exp_forward" => b.exp_forward(&t).map(|_| ()),
+        "exp_backward" => b.exp_backward(&t, &t).map(|_| ()),
+        "log_forward" => b.log_forward(&t).map(|_| ()),
+        "log_backward" => b.log_backward(&t, &t).map(|_| ()),
+        "dropout_forward" => b.dropout_forward(&t, 0.1, 1, 2).map(|_| ()),
+        "dropout_backward" => b.dropout_backward(&t, &t).map(|_| ()),
+        "mse_loss_forward" => b.mse_loss_forward(&t, &t).map(|_| ()),
+        "mse_loss_backward" => b.mse_loss_backward(&t, &t).map(|_| ()),
+        "l1_loss_forward" => b.l1_loss_forward(&t, &t).map(|_| ()),
+        "l1_loss_backward" => b.l1_loss_backward(&t, &t).map(|_| ()),
+        "huber_loss_forward" => b.huber_loss_forward(&t, &t, 1.0).map(|_| ()),
+        "huber_loss_backward" => b.huber_loss_backward(&t, &t, 1.0).map(|_| ()),
         "linear_cross_entropy_mean" => b
             .linear_cross_entropy_mean(
                 &t,
@@ -318,6 +355,12 @@ pub fn call<B: Backend + ?Sized>(b: &B, name: &str) -> Option<Result<(), OjasErr
         "kv_cache_write" => b.kv_cache_write(&mut m, &t, 1).map(|_| ()),
         "dequant_affine_bf16" => b
             .dequant_affine_bf16(&t, &t, &t, AffineSpec::q8())
+            .map(|_| ()),
+        "linear_q_forward" => b
+            .linear_q_forward(&t, &t, &t, &t, AffineSpec::q8())
+            .map(|_| ()),
+        "linear_q_backward_input" => b
+            .linear_q_backward_input(&t, &t, &t, &t, AffineSpec::q8(), &t)
             .map(|_| ()),
         "argmax_rows" => b.argmax_rows(&t).map(|_| ()),
         "topk_rows" => b.topk_rows(&t, 1).map(|_| ()),
