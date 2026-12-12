@@ -1,11 +1,15 @@
 #![forbid(unsafe_code)]
 
+use std::any::Any;
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use ojas_autograd::Tape;
 use ojas_core::{
-    AdamWConfig, BackendCore, BackendFloat, BackendId, BackendModule, Budget, Conv2dParams, DType,
-    MuonNs5Config, OjasError, PerHeadGateGrad, Tensor, ValueResidualGrad,
+    AdamWBatchEntry, AdamWConfig, AffineGrad, BackendCore, BackendFloat, BackendId, BackendInt,
+    BackendModule, Budget, Conv2dParams, DType, DeviceBuffer, MuonNs5Config, Numerics, OjasError,
+    PerHeadGateGrad, Tensor, ValueResidualGrad,
 };
 use ojas_cpu::CpuBackend;
 use ojas_nn::{
@@ -694,4 +698,906 @@ fn seeded_host_constructors_deterministic_and_stream_independent() {
         Tensor::randn_seeded(&[64], 1, 0, &tiny),
         Err(OjasError::CapacityExceeded { .. })
     ));
+}
+
+#[derive(Debug)]
+struct MockGpuBuffer {
+    id: BackendId,
+    bytes: Vec<u8>,
+}
+
+impl DeviceBuffer for MockGpuBuffer {
+    fn backend(&self) -> BackendId {
+        self.id
+    }
+    fn byte_len(&self) -> usize {
+        self.bytes.len()
+    }
+    fn read_bytes(&self, offset: usize, len: usize) -> Result<Vec<u8>, OjasError> {
+        Ok(self.bytes[offset..offset + len].to_vec())
+    }
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+#[derive(Default, Debug)]
+struct MockGpuCounters {
+    upload_calls: AtomicUsize,
+    download_calls: AtomicUsize,
+    clip_grad_norm_calls: AtomicUsize,
+    adamw_step_batch_calls: AtomicUsize,
+    sync_calls: AtomicUsize,
+}
+
+#[derive(Clone, Debug)]
+struct MockGpuBackend {
+    cpu: CpuBackend,
+    id: BackendId,
+    counters: Arc<MockGpuCounters>,
+}
+
+impl MockGpuBackend {
+    fn new(budget: Budget) -> Self {
+        Self {
+            cpu: CpuBackend::with_threads(budget, 1)
+                .unwrap()
+                .with_numerics(Numerics::Exact),
+            id: BackendId::Wgpu,
+            counters: Arc::new(MockGpuCounters::default()),
+        }
+    }
+
+    fn counters(&self) -> &MockGpuCounters {
+        &self.counters
+    }
+
+    fn host_of(&self, op: &'static str, t: &Tensor) -> Result<Tensor, OjasError> {
+        let placement = OjasError::Placement {
+            op,
+            expected: Some(self.id),
+            found: t.device(),
+        };
+        if t.device() != Some(self.id) {
+            return Err(placement);
+        }
+        let buf = t
+            .device_buffer()
+            .and_then(|b| b.as_any().downcast_ref::<MockGpuBuffer>())
+            .ok_or(placement)?;
+        if !t.is_contiguous()? {
+            return Err(OjasError::Shape {
+                op,
+                detail: "non-contiguous".to_string(),
+            });
+        }
+        let start = t.byte_offset();
+        let window = &buf.bytes[start..start + t.num_elements()? * 4];
+        let words = window.as_chunks::<4>().0.iter().copied();
+        match t.dtype() {
+            DType::F32 => {
+                let data: Vec<f32> = words.map(f32::from_ne_bytes).collect();
+                Tensor::from_f32(&data, t.shape(), self.cpu.budget())
+            }
+            DType::U32 => {
+                let data: Vec<u32> = words.map(u32::from_ne_bytes).collect();
+                Tensor::from_u32(&data, t.shape(), self.cpu.budget())
+            }
+            other => Err(OjasError::Dtype {
+                op,
+                expected: DType::F32,
+                got: other,
+            }),
+        }
+    }
+
+    fn dev(&self, host: Tensor) -> Result<Tensor, OjasError> {
+        let bytes = host.to_ne_bytes()?;
+        Tensor::from_device(
+            Arc::new(MockGpuBuffer { id: self.id, bytes }),
+            host.shape(),
+            host.dtype(),
+            self.cpu.budget(),
+        )
+    }
+
+    fn write_back(
+        &self,
+        op: &'static str,
+        dst: &mut Tensor,
+        host: Tensor,
+    ) -> Result<(), OjasError> {
+        if dst.device() != Some(self.id) {
+            return Err(OjasError::Placement {
+                op,
+                expected: Some(self.id),
+                found: dst.device(),
+            });
+        }
+        let _ = dst.device_buffer_mut()?;
+        *dst = self.dev(host)?;
+        Ok(())
+    }
+}
+
+impl BackendCore for MockGpuBackend {
+    fn id(&self) -> BackendId {
+        self.id
+    }
+    fn budget(&self) -> &Budget {
+        self.cpu.budget()
+    }
+    fn sync(&self) -> Result<(), OjasError> {
+        self.counters.sync_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+    fn upload(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
+        self.counters.upload_calls.fetch_add(1, Ordering::SeqCst);
+        match tensor.device() {
+            None => self.dev(tensor.clone()),
+            Some(found) if found == self.id => Ok(tensor.clone()),
+            found => Err(OjasError::Placement {
+                op: "MockGpuBackend::upload",
+                expected: Some(self.id),
+                found,
+            }),
+        }
+    }
+    fn download(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
+        self.counters.download_calls.fetch_add(1, Ordering::SeqCst);
+        tensor.to_host(self.cpu.budget())
+    }
+}
+
+impl BackendFloat for MockGpuBackend {
+    fn scale_forward(&self, x: &Tensor, scale: f32) -> Result<Tensor, OjasError> {
+        let y = self
+            .cpu
+            .scale_forward(&self.host_of("scale_forward", x)?, scale)?;
+        self.dev(y)
+    }
+    fn silu_forward(&self, x: &Tensor) -> Result<Tensor, OjasError> {
+        let y = self.cpu.silu_forward(&self.host_of("silu_forward", x)?)?;
+        self.dev(y)
+    }
+    fn silu_backward(&self, x: &Tensor, grad: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "silu_backward";
+        let g = self
+            .cpu
+            .silu_backward(&self.host_of(OP, x)?, &self.host_of(OP, grad)?)?;
+        self.dev(g)
+    }
+    fn relu_forward(&self, x: &Tensor) -> Result<Tensor, OjasError> {
+        let y = self.cpu.relu_forward(&self.host_of("relu_forward", x)?)?;
+        self.dev(y)
+    }
+    fn relu_backward(&self, x: &Tensor, grad: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "relu_backward";
+        let g = self
+            .cpu
+            .relu_backward(&self.host_of(OP, x)?, &self.host_of(OP, grad)?)?;
+        self.dev(g)
+    }
+    fn mul_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "mul_forward";
+        let y = self
+            .cpu
+            .mul_forward(&self.host_of(OP, a)?, &self.host_of(OP, b)?)?;
+        self.dev(y)
+    }
+    fn mul_backward(
+        &self,
+        a: &Tensor,
+        b: &Tensor,
+        grad: &Tensor,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        const OP: &str = "mul_backward";
+        let (ga, gb) = self.cpu.mul_backward(
+            &self.host_of(OP, a)?,
+            &self.host_of(OP, b)?,
+            &self.host_of(OP, grad)?,
+        )?;
+        Ok((self.dev(ga)?, self.dev(gb)?))
+    }
+    fn residual_add_forward(&self, x: &Tensor, y: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "residual_add_forward";
+        let z = self
+            .cpu
+            .residual_add_forward(&self.host_of(OP, x)?, &self.host_of(OP, y)?)?;
+        self.dev(z)
+    }
+    fn residual_add_backward(
+        &self,
+        x: &Tensor,
+        y: &Tensor,
+        grad: &Tensor,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        const OP: &str = "residual_add_backward";
+        let (gx, gy) = self.cpu.residual_add_backward(
+            &self.host_of(OP, x)?,
+            &self.host_of(OP, y)?,
+            &self.host_of(OP, grad)?,
+        )?;
+        Ok((self.dev(gx)?, self.dev(gy)?))
+    }
+    fn broadcast_add_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "broadcast_add_forward";
+        let z = self
+            .cpu
+            .broadcast_add_forward(&self.host_of(OP, a)?, &self.host_of(OP, b)?)?;
+        self.dev(z)
+    }
+    fn broadcast_add_backward(
+        &self,
+        a: &Tensor,
+        b: &Tensor,
+        grad: &Tensor,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        const OP: &str = "broadcast_add_backward";
+        let (ga, gb) = self.cpu.broadcast_add_backward(
+            &self.host_of(OP, a)?,
+            &self.host_of(OP, b)?,
+            &self.host_of(OP, grad)?,
+        )?;
+        Ok((self.dev(ga)?, self.dev(gb)?))
+    }
+    fn clip_grad_norm(&self, grads: &mut [Tensor], max_norm: f32) -> Result<f32, OjasError> {
+        const OP: &str = "clip_grad_norm";
+        self.counters
+            .clip_grad_norm_calls
+            .fetch_add(1, Ordering::SeqCst);
+        let mut host_grads = Vec::with_capacity(grads.len());
+        for g in grads.iter() {
+            host_grads.push(self.host_of(OP, g)?);
+        }
+        let norm = self.cpu.clip_grad_norm(&mut host_grads, max_norm)?;
+        let scale = ojas_core::clip_scale(max_norm, norm)?;
+        if scale < 1.0 {
+            for (dst, host) in grads.iter_mut().zip(host_grads) {
+                self.write_back(OP, dst, host)?;
+            }
+        }
+        Ok(norm)
+    }
+    fn accumulate_grad(&self, acc: &mut Tensor, grad: &Tensor) -> Result<(), OjasError> {
+        const OP: &str = "accumulate_grad";
+        let mut acc_h = self.host_of(OP, acc)?;
+        let grad_h = self.host_of(OP, grad)?;
+        self.cpu.accumulate_grad(&mut acc_h, &grad_h)?;
+        self.write_back(OP, acc, acc_h)
+    }
+    fn scale_grad(&self, grad: &mut Tensor, scale: f32) -> Result<(), OjasError> {
+        const OP: &str = "scale_grad";
+        let mut grad_h = self.host_of(OP, grad)?;
+        self.cpu.scale_grad(&mut grad_h, scale)?;
+        self.write_back(OP, grad, grad_h)
+    }
+}
+
+impl BackendInt for MockGpuBackend {}
+
+impl BackendModule for MockGpuBackend {
+    fn mse_loss_forward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "mse_loss_forward";
+        let y = self
+            .cpu
+            .mse_loss_forward(&self.host_of(OP, pred)?, &self.host_of(OP, target)?)?;
+        self.dev(y)
+    }
+    fn mse_loss_backward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "mse_loss_backward";
+        let g = self
+            .cpu
+            .mse_loss_backward(&self.host_of(OP, pred)?, &self.host_of(OP, target)?)?;
+        self.dev(g)
+    }
+    fn embedding_forward(&self, table: &Tensor, ids: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "embedding_forward";
+        let y = self
+            .cpu
+            .embedding_forward(&self.host_of(OP, table)?, &self.host_of(OP, ids)?)?;
+        self.dev(y)
+    }
+    fn embedding_backward(
+        &self,
+        table: &Tensor,
+        ids: &Tensor,
+        grad: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        const OP: &str = "embedding_backward";
+        let g = self.cpu.embedding_backward(
+            &self.host_of(OP, table)?,
+            &self.host_of(OP, ids)?,
+            &self.host_of(OP, grad)?,
+        )?;
+        self.dev(g)
+    }
+    fn linear_forward(&self, x: &Tensor, w: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "linear_forward";
+        let y = self
+            .cpu
+            .linear_forward(&self.host_of(OP, x)?, &self.host_of(OP, w)?)?;
+        self.dev(y)
+    }
+    fn linear_backward(
+        &self,
+        x: &Tensor,
+        w: &Tensor,
+        grad: &Tensor,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        const OP: &str = "linear_backward";
+        let (gx, gw) = self.cpu.linear_backward(
+            &self.host_of(OP, x)?,
+            &self.host_of(OP, w)?,
+            &self.host_of(OP, grad)?,
+        )?;
+        Ok((self.dev(gx)?, self.dev(gw)?))
+    }
+    fn linear_bias_forward(&self, x: &Tensor, w: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "linear_bias_forward";
+        let y = self.cpu.linear_bias_forward(
+            &self.host_of(OP, x)?,
+            &self.host_of(OP, w)?,
+            &self.host_of(OP, b)?,
+        )?;
+        self.dev(y)
+    }
+    fn linear_bias_backward(
+        &self,
+        x: &Tensor,
+        w: &Tensor,
+        b: &Tensor,
+        grad: &Tensor,
+    ) -> Result<AffineGrad, OjasError> {
+        const OP: &str = "linear_bias_backward";
+        let g = self.cpu.linear_bias_backward(
+            &self.host_of(OP, x)?,
+            &self.host_of(OP, w)?,
+            &self.host_of(OP, b)?,
+            &self.host_of(OP, grad)?,
+        )?;
+        Ok(AffineGrad {
+            input: self.dev(g.input)?,
+            weight: self.dev(g.weight)?,
+            bias: self.dev(g.bias)?,
+        })
+    }
+    fn layer_norm_forward(
+        &self,
+        x: &Tensor,
+        w: &Tensor,
+        b: &Tensor,
+        eps: f32,
+    ) -> Result<Tensor, OjasError> {
+        const OP: &str = "layer_norm_forward";
+        let y = self.cpu.layer_norm_forward(
+            &self.host_of(OP, x)?,
+            &self.host_of(OP, w)?,
+            &self.host_of(OP, b)?,
+            eps,
+        )?;
+        self.dev(y)
+    }
+    fn rms_norm_forward(&self, x: &Tensor, w: &Tensor, eps: f32) -> Result<Tensor, OjasError> {
+        const OP: &str = "rms_norm_forward";
+        let y = self
+            .cpu
+            .rms_norm_forward(&self.host_of(OP, x)?, &self.host_of(OP, w)?, eps)?;
+        self.dev(y)
+    }
+    fn rms_norm_backward(
+        &self,
+        x: &Tensor,
+        w: &Tensor,
+        grad: &Tensor,
+        eps: f32,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        const OP: &str = "rms_norm_backward";
+        let (gx, gw) = self.cpu.rms_norm_backward(
+            &self.host_of(OP, x)?,
+            &self.host_of(OP, w)?,
+            &self.host_of(OP, grad)?,
+            eps,
+        )?;
+        Ok((self.dev(gx)?, self.dev(gw)?))
+    }
+    fn rope_half_split_forward(
+        &self,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        unreachable!()
+    }
+    fn rope_half_split_backward(
+        &self,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        unreachable!()
+    }
+    fn rms_qk_norm_forward(
+        &self,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+        _: f32,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        unreachable!()
+    }
+    fn rms_qk_norm_backward(
+        &self,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+        _: f32,
+    ) -> Result<(Tensor, Tensor, Tensor, Tensor), OjasError> {
+        unreachable!()
+    }
+    fn causal_sdpa_forward(
+        &self,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+        _: Option<usize>,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        unreachable!()
+    }
+    fn causal_sdpa_backward(
+        &self,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+        _: Option<usize>,
+    ) -> Result<(Tensor, Tensor, Tensor), OjasError> {
+        unreachable!()
+    }
+    fn per_head_sigmoid_gate_forward(
+        &self,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        unreachable!()
+    }
+    fn per_head_sigmoid_gate_backward(
+        &self,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+    ) -> Result<PerHeadGateGrad, OjasError> {
+        unreachable!()
+    }
+    fn value_residual_blend_forward(
+        &self,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        unreachable!()
+    }
+    fn value_residual_blend_backward(
+        &self,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+        _: &Tensor,
+    ) -> Result<ValueResidualGrad, OjasError> {
+        unreachable!()
+    }
+    fn cross_entropy_mean_forward(
+        &self,
+        logits: &Tensor,
+        targets: &Tensor,
+        ignore: Option<u32>,
+    ) -> Result<Tensor, OjasError> {
+        const OP: &str = "cross_entropy_mean_forward";
+        let y = self.cpu.cross_entropy_mean_forward(
+            &self.host_of(OP, logits)?,
+            &self.host_of(OP, targets)?,
+            ignore,
+        )?;
+        self.dev(y)
+    }
+    fn cross_entropy_mean_backward(
+        &self,
+        logits: &Tensor,
+        targets: &Tensor,
+        ignore: Option<u32>,
+    ) -> Result<Tensor, OjasError> {
+        const OP: &str = "cross_entropy_mean_backward";
+        let g = self.cpu.cross_entropy_mean_backward(
+            &self.host_of(OP, logits)?,
+            &self.host_of(OP, targets)?,
+            ignore,
+        )?;
+        self.dev(g)
+    }
+    fn adamw_step(
+        &self,
+        param: &mut Tensor,
+        grad: &Tensor,
+        moment1: &mut Tensor,
+        moment2: &mut Tensor,
+        step: u64,
+        config: AdamWConfig,
+    ) -> Result<(), OjasError> {
+        const OP: &str = "adamw_step";
+        let mut p_h = self.host_of(OP, param)?;
+        let g_h = self.host_of(OP, grad)?;
+        let mut m1_h = self.host_of(OP, moment1)?;
+        let mut m2_h = self.host_of(OP, moment2)?;
+        self.cpu
+            .adamw_step(&mut p_h, &g_h, &mut m1_h, &mut m2_h, step, config)?;
+        self.write_back(OP, param, p_h)?;
+        self.write_back(OP, moment1, m1_h)?;
+        self.write_back(OP, moment2, m2_h)?;
+        Ok(())
+    }
+    fn adamw_step_batch(
+        &self,
+        entries: &mut [AdamWBatchEntry<'_>],
+        step: u64,
+        grad_scale: f32,
+    ) -> Result<(), OjasError> {
+        self.counters
+            .adamw_step_batch_calls
+            .fetch_add(1, Ordering::SeqCst);
+        ojas_core::adamw_step_batch_via_scale_grad(self, entries, step, grad_scale)
+    }
+    fn muon_ns5_step(
+        &self,
+        param: &mut Tensor,
+        grad: &Tensor,
+        momentum: &mut Tensor,
+        config: MuonNs5Config,
+    ) -> Result<(), OjasError> {
+        const OP: &str = "muon_ns5_step";
+        let mut p_h = self.host_of(OP, param)?;
+        let g_h = self.host_of(OP, grad)?;
+        let mut m_h = self.host_of(OP, momentum)?;
+        self.cpu.muon_ns5_step(&mut p_h, &g_h, &mut m_h, config)?;
+        self.write_back(OP, param, p_h)?;
+        self.write_back(OP, momentum, m_h)?;
+        Ok(())
+    }
+}
+
+#[test]
+fn mock_gpu_adamw_sgd_muon_auto_place_and_zero_grad_readbacks() {
+    let budget = Budget::new(64 * 1024 * 1024);
+    let gpu = MockGpuBackend::new(budget.clone());
+    let x = Tensor::randn_seeded(&[3, 4], 10, 0, &budget).unwrap();
+    let y = Tensor::randn_seeded(&[3, 2], 10, 1, &budget).unwrap();
+
+    // 1. AdamW without manual ParamStore::to_device
+    {
+        let mut store = ParamStore::new();
+        let l1 = Linear::new("l1", 4, 4, true, 1, &budget, &mut store).unwrap();
+        let l2 = Linear::new("l2", 4, 2, true, 2, &budget, &mut store).unwrap();
+        assert!(store.all().iter().all(|p| p.tensor().device().is_none()));
+
+        let mut opt = AdamW::new(
+            &gpu,
+            store.trainable(),
+            AdamWConfig::nanolab(1e-2, 0.0),
+            &budget,
+        )
+        .unwrap();
+        // Auto-placed onto MockGpuBackend before allocating moments.
+        assert!(store
+            .trainable()
+            .iter()
+            .all(|p| p.with_tensor(|t| t.device() == Some(BackendId::Wgpu))));
+
+        let mut tape = Tape::new(gpu.clone());
+        let readbacks_before = budget.device_readbacks();
+        let downloads_before = gpu.counters().download_calls.load(Ordering::SeqCst);
+        let batch_before = gpu.counters().adamw_step_batch_calls.load(Ordering::SeqCst);
+        let syncs_before = gpu.counters().sync_calls.load(Ordering::SeqCst);
+
+        for _ in 0..2 {
+            let xv = tape.frozen_leaf(x.clone()).unwrap();
+            let yv = tape.frozen_leaf(y.clone()).unwrap();
+            let h = l1.forward(&mut tape, xv).unwrap();
+            let pred = l2.forward(&mut tape, h).unwrap();
+            let loss = tape.mse_loss(pred, yv).unwrap();
+            tape.backward(loss).unwrap();
+            opt.step(&mut tape).unwrap();
+        }
+
+        assert_eq!(opt.step_count(), 2);
+        assert_eq!(
+            budget.device_readbacks(),
+            readbacks_before,
+            "AdamW steps must perform zero full-gradient host readbacks"
+        );
+        assert_eq!(
+            gpu.counters().download_calls.load(Ordering::SeqCst),
+            downloads_before
+        );
+        assert_eq!(
+            gpu.counters().adamw_step_batch_calls.load(Ordering::SeqCst),
+            batch_before + 2,
+            "AdamW must dispatch updates through adamw_step_batch"
+        );
+        assert_eq!(
+            gpu.counters().sync_calls.load(Ordering::SeqCst),
+            syncs_before + 2,
+            "AdamW must not perform redundant pre-step syncs"
+        );
+
+        // ParamStore::to_device on already-resident params must not re-upload.
+        let uploads_before = gpu.counters().upload_calls.load(Ordering::SeqCst);
+        store.to_device(&gpu).unwrap();
+        assert_eq!(
+            gpu.counters().upload_calls.load(Ordering::SeqCst),
+            uploads_before,
+            "ParamStore::to_device must skip already-resident tensors"
+        );
+    }
+
+    // 2. Calling ParamStore::to_device before AdamW::new must not double-upload
+    //    or break unique tensor ownership.
+    {
+        let mut store = ParamStore::new();
+        let l = Linear::new("l", 4, 2, true, 5, &budget, &mut store).unwrap();
+        store.to_device(&gpu).unwrap();
+        let uploads_after_store = gpu.counters().upload_calls.load(Ordering::SeqCst);
+        let mut opt = AdamW::new(
+            &gpu,
+            store.trainable(),
+            AdamWConfig::nanolab(1e-2, 0.0),
+            &budget,
+        )
+        .unwrap();
+        // Only the 2*2=4 moment tensors should be uploaded, not the 2 parameters.
+        assert_eq!(
+            gpu.counters().upload_calls.load(Ordering::SeqCst),
+            uploads_after_store + 4
+        );
+        let mut tape = Tape::new(gpu.clone());
+        let xv = tape.frozen_leaf(x.clone()).unwrap();
+        let yv = tape.frozen_leaf(y.clone()).unwrap();
+        let pred = l.forward(&mut tape, xv).unwrap();
+        let loss = tape.mse_loss(pred, yv).unwrap();
+        tape.backward(loss).unwrap();
+        opt.step(&mut tape).unwrap();
+        assert_eq!(opt.step_count(), 1);
+    }
+
+    // 3. Sgd without manual ParamStore::to_device
+    {
+        let mut store = ParamStore::new();
+        let l = Linear::new("sgd_l", 4, 2, true, 3, &budget, &mut store).unwrap();
+        let cfg = SgdConfig {
+            lr: 1e-2,
+            momentum: 0.9,
+            weight_decay: 1e-3,
+            nesterov: true,
+        };
+        let mut opt = Sgd::new(&gpu, store.trainable(), cfg, &budget).unwrap();
+        let mut tape = Tape::new(gpu.clone());
+        let readbacks_before = budget.device_readbacks();
+        for _ in 0..2 {
+            let xv = tape.frozen_leaf(x.clone()).unwrap();
+            let yv = tape.frozen_leaf(y.clone()).unwrap();
+            let pred = l.forward(&mut tape, xv).unwrap();
+            let loss = tape.mse_loss(pred, yv).unwrap();
+            tape.backward(loss).unwrap();
+            opt.step(&mut tape).unwrap();
+        }
+        assert_eq!(opt.step_count(), 2);
+        assert_eq!(budget.device_readbacks(), readbacks_before);
+    }
+
+    // 4. Muon without manual ParamStore::to_device
+    {
+        let mut store = ParamStore::new();
+        let l = Linear::new("muon_l", 4, 4, false, 4, &budget, &mut store).unwrap();
+        let mut muon_cfg = MuonNs5Config::nanolab_default();
+        muon_cfg.lr = 1e-2;
+        let mut opt = Muon::new(&gpu, store.trainable(), muon_cfg, &budget).unwrap();
+        let y4 = Tensor::randn_seeded(&[3, 4], 10, 2, &budget).unwrap();
+        let mut tape = Tape::new(gpu.clone());
+        let readbacks_before = budget.device_readbacks();
+        for _ in 0..2 {
+            let xv = tape.frozen_leaf(x.clone()).unwrap();
+            let yv = tape.frozen_leaf(y4.clone()).unwrap();
+            let pred = l.forward(&mut tape, xv).unwrap();
+            let loss = tape.mse_loss(pred, yv).unwrap();
+            tape.backward(loss).unwrap();
+            opt.step(&mut tape).unwrap();
+        }
+        assert_eq!(opt.step_count(), 2);
+        assert_eq!(budget.device_readbacks(), readbacks_before);
+    }
+}
+
+#[test]
+fn mock_gpu_eval_auto_places_host_inputs() {
+    let budget = Budget::new(32 * 1024 * 1024);
+    let cpu = CpuBackend::with_threads(budget.clone(), 1)
+        .unwrap()
+        .with_numerics(Numerics::Exact);
+    let gpu = MockGpuBackend::new(budget.clone());
+
+    let mut store_cpu = ParamStore::new();
+    let seq_cpu = Sequential::<CpuBackend>::new()
+        .push(Linear::new("fc1", 4, 6, true, 1, &budget, &mut store_cpu).unwrap())
+        .push(Relu)
+        .push(LayerNorm::new("ln", 6, 1e-5, &budget, &mut store_cpu).unwrap())
+        .push(Linear::new("fc2", 6, 2, true, 2, &budget, &mut store_cpu).unwrap());
+
+    let mut store_gpu = ParamStore::new();
+    let seq_gpu = Sequential::<MockGpuBackend>::new()
+        .push(Linear::new("fc1", 4, 6, true, 1, &budget, &mut store_gpu).unwrap())
+        .push(Relu)
+        .push(LayerNorm::new("ln", 6, 1e-5, &budget, &mut store_gpu).unwrap())
+        .push(Linear::new("fc2", 6, 2, true, 2, &budget, &mut store_gpu).unwrap());
+
+    let host_x = Tensor::randn_seeded(&[3, 4], 77, 0, &budget).unwrap();
+    assert!(host_x.device().is_none());
+
+    let mut eval_cpu = Eval::new(cpu);
+    let out_cpu = seq_cpu.forward_eval(&mut eval_cpu, host_x.clone()).unwrap();
+
+    let mut eval_gpu = Eval::new(gpu.clone());
+    let out_gpu = seq_gpu.forward_eval(&mut eval_gpu, host_x.clone()).unwrap();
+    assert_eq!(out_gpu.device(), Some(BackendId::Wgpu));
+    assert_eq!(
+        gpu.download(&out_gpu).unwrap().to_f32_vec().unwrap(),
+        out_cpu.to_f32_vec().unwrap()
+    );
+
+    // Direct single-module Eval entry point with host input also succeeds.
+    let mut single_store = ParamStore::new();
+    let single_lin = Linear::new("single", 4, 2, true, 9, &budget, &mut single_store).unwrap();
+    let direct_out = single_lin.forward(&mut eval_gpu, host_x).unwrap();
+    assert_eq!(direct_out.device(), Some(BackendId::Wgpu));
+}
+
+#[test]
+fn mock_gpu_trainer_skips_duplicate_finiteness_pass_and_zero_grad_downloads() {
+    let budget = Budget::new(32 * 1024 * 1024);
+    let gpu = MockGpuBackend::new(budget.clone());
+    let mut store = ParamStore::new();
+    let model = Sequential::<MockGpuBackend>::new()
+        .push(Linear::new("fc1", 4, 6, true, 1, &budget, &mut store).unwrap())
+        .push(Relu)
+        .push(Linear::new("fc2", 6, 2, true, 2, &budget, &mut store).unwrap());
+
+    let opt = AdamW::new(
+        &gpu,
+        store.trainable(),
+        AdamWConfig::nanolab(1e-2, 0.0),
+        &budget,
+    )
+    .unwrap();
+    let cfg = TrainerConfig {
+        grad_accum_steps: 1,
+        max_grad_norm: Some(1.0),
+        lr_schedule: LrSchedule::Constant(1e-2),
+    };
+    let mut trainer = Trainer::new(gpu.clone(), opt, cfg).unwrap();
+
+    let x = Tensor::randn_seeded(&[2, 4], 1, 0, &budget).unwrap();
+    let y = Tensor::randn_seeded(&[2, 2], 1, 1, &budget).unwrap();
+
+    let clips_before = gpu.counters().clip_grad_norm_calls.load(Ordering::SeqCst);
+    let batch_before = gpu.counters().adamw_step_batch_calls.load(Ordering::SeqCst);
+    let readbacks_before = budget.device_readbacks();
+
+    let report = trainer
+        .step(&[(&x, &y)], |tape, (bx, by)| {
+            let xv = tape.frozen_leaf((*bx).clone())?;
+            let yv = tape.frozen_leaf((*by).clone())?;
+            let pred = model.forward_tape(tape, xv)?;
+            tape.mse_loss(pred, yv)
+        })
+        .unwrap();
+
+    assert_eq!(report.step, 1);
+    assert!(report.grad_norm.unwrap() > 0.0);
+    assert_eq!(
+        gpu.counters().clip_grad_norm_calls.load(Ordering::SeqCst),
+        clips_before + 1,
+        "Trainer::step with max_grad_norm <= GRAD_ABS_LIMIT must not run duplicate clip_grad_norm"
+    );
+    assert_eq!(
+        gpu.counters().adamw_step_batch_calls.load(Ordering::SeqCst),
+        batch_before + 1
+    );
+    // Only the 4-byte scalar loss readback should have occurred.
+    assert_eq!(
+        budget.device_readbacks(),
+        (readbacks_before.0 + 1, readbacks_before.1 + 4)
+    );
+}
+
+#[test]
+fn mock_gpu_non_finite_gradient_leaves_all_params_untouched() {
+    let budget = Budget::new(32 * 1024 * 1024);
+    let gpu = MockGpuBackend::new(budget.clone());
+    let mut store = ParamStore::new();
+    let _l1 = Linear::new("l1", 4, 4, true, 1, &budget, &mut store).unwrap();
+    let _l2 = Linear::new("l2", 4, 2, true, 2, &budget, &mut store).unwrap();
+    let params = store.trainable();
+
+    let mut adamw = AdamW::new(
+        &gpu,
+        params.clone(),
+        AdamWConfig::nanolab(1e-2, 0.0),
+        &budget,
+    )
+    .unwrap();
+    let mut sgd = Sgd::new(&gpu, params.clone(), SgdConfig::new(1e-2), &budget).unwrap();
+
+    let snapshot: Vec<Vec<u32>> = params
+        .iter()
+        .map(|p| {
+            gpu.download(&p.tensor())
+                .unwrap()
+                .to_f32_vec()
+                .unwrap()
+                .into_iter()
+                .map(f32::to_bits)
+                .collect()
+        })
+        .collect();
+
+    for poison in [
+        f32::NAN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+        GRAD_ABS_LIMIT * 2.0,
+    ] {
+        let mut grads: Vec<Option<Tensor>> = params
+            .iter()
+            .map(|p| {
+                let g_host = Tensor::ones(&p.shape(), DType::F32, &budget).unwrap();
+                Some(gpu.upload(&g_host).unwrap())
+            })
+            .collect();
+        let last_shape = params.last().unwrap().shape();
+        let bad_host =
+            Tensor::from_f32(&vec![poison; last_shape[0]], &last_shape, &budget).unwrap();
+        grads[params.len() - 1] = Some(gpu.upload(&bad_host).unwrap());
+
+        let err = adamw.step_with_grads(&gpu, &grads).unwrap_err();
+        assert!(
+            matches!(err, OjasError::NonFinite { .. }),
+            "expected NonFinite for poison={poison}, got {err:?}"
+        );
+        assert_eq!(adamw.step_count(), 0);
+
+        if !poison.is_finite() {
+            let err_sgd = sgd.step_with_grads(&gpu, &grads).unwrap_err();
+            assert!(matches!(err_sgd, OjasError::NonFinite { .. }));
+            assert_eq!(sgd.step_count(), 0);
+        }
+
+        for (p, expected_bits) in params.iter().zip(&snapshot) {
+            let cur_bits: Vec<u32> = gpu
+                .download(&p.tensor())
+                .unwrap()
+                .to_f32_vec()
+                .unwrap()
+                .into_iter()
+                .map(f32::to_bits)
+                .collect();
+            assert_eq!(&cur_bits, expected_bits);
+        }
+    }
 }

@@ -7,16 +7,18 @@
 //! 3. Applies an all-or-nothing finite check across all gradients before any
 //!    parameter or moment tensor is mutated.
 
+use std::collections::HashSet;
 use std::path::Path;
+use std::sync::MutexGuard;
 
 use ojas_autograd::{Grad, Tape};
 use ojas_core::{
-    adamw_step_dims, check_adamw, muon_ns5_step_dims, AdamWConfig, Backend, Budget, DType,
-    MuonNs5Config, OjasError, Tensor,
+    adamw_step_dims, check_adamw, muon_ns5_step_dims, AdamWBatchEntry, AdamWConfig, Backend,
+    BackendId, Budget, DType, MuonNs5Config, OjasError, Tensor,
 };
 use ojas_io::{encode_f32_as, write_safetensors, SafeTensors, StDtype, TensorOut, TensorSource};
 
-use crate::param::Parameter;
+use crate::param::{ParamInner, Parameter};
 
 /// Largest f32 whose square is finite (`2^64 - 2^40`), matching `ojas-model`'s
 /// all-or-nothing AdamW finite guard.
@@ -26,7 +28,7 @@ pub const GRAD_ABS_LIMIT: f32 = 1.844_674_3e19;
 /// call [`Tape::clear`] so all tape clones of parameters are released.
 ///
 /// If a parameter was bound multiple times during the forward pass (e.g. tied
-/// weights), its gradients are summed via [`Backend::accumulate_grad`].
+/// weights), its gradients are summed via [`ojas_core::BackendFloat::accumulate_grad`].
 pub fn extract_grads_and_clear<B: Backend>(
     tape: &mut Tape<B>,
     params: &[Parameter],
@@ -51,25 +53,45 @@ pub fn extract_grads_and_clear<B: Backend>(
 
 /// Check that every present gradient is finite (and bounded by `max_abs` if
 /// specified) without mutating any parameter or moment.
+///
+/// Runs a device-side global L2 norm check via
+/// [`ojas_core::BackendFloat::clip_grad_norm`] with `max_norm = f32::INFINITY` (which never mutates gradients). When `max_abs`
+/// is `Some(limit)` and `norm <= limit`, every element satisfies `|v| <= limit`
+/// with zero full-gradient host readbacks; only when `norm > limit` are
+/// individual tensors inspected on the host.
 fn check_grads_finite<B: Backend>(
     op: &'static str,
     backend: &B,
     grads: &[Option<Tensor>],
     max_abs: Option<f32>,
 ) -> Result<(), OjasError> {
-    backend.sync()?;
-    for g in grads.iter().flatten() {
-        let host = backend.download(g)?;
-        let vals = host.to_f32_vec()?;
-        for &v in &vals {
-            if !v.is_finite() {
-                return Err(OjasError::NonFinite { op });
-            }
-            if let Some(limit) = max_abs {
-                if v.abs() > limit {
+    let mut present: Vec<Tensor> = grads.iter().flatten().cloned().collect();
+    if present.is_empty() {
+        return Ok(());
+    }
+    let norm = backend.clip_grad_norm(&mut present, f32::INFINITY)?;
+    if !norm.is_finite() {
+        return Err(OjasError::NonFinite { op });
+    }
+    if let Some(limit) = max_abs {
+        if norm > limit {
+            for g in &present {
+                let host = backend.download(g)?;
+                let vals = host.to_f32_vec()?;
+                if vals.iter().any(|&v| !v.is_finite() || v.abs() > limit) {
                     return Err(OjasError::NonFinite { op });
                 }
             }
+        }
+    }
+    Ok(())
+}
+
+/// Upload any parameter whose device does not match a non-CPU `backend.id()`.
+fn auto_place_params<B: Backend>(backend: &B, params: &[Parameter]) -> Result<(), OjasError> {
+    if backend.id() != BackendId::Cpu {
+        for p in params {
+            p.to_device(backend)?;
         }
     }
     Ok(())
@@ -84,6 +106,21 @@ pub trait Optimizer<B: Backend> {
     /// Step all tracked parameters using pre-extracted (or accumulated)
     /// gradients, validating finiteness all-or-nothing before mutating.
     fn step_with_grads(&mut self, backend: &B, grads: &[Option<Tensor>]) -> Result<(), OjasError>;
+
+    /// Step all tracked parameters using pre-extracted gradients whose global
+    /// L2 norm has already been validated (and, if needed, clipped) on device
+    /// to at most `checked_norm_bound`.
+    ///
+    /// Built-in optimizers override this to skip the duplicate finiteness pass
+    /// when `checked_norm_bound` is finite and at or below [`GRAD_ABS_LIMIT`].
+    fn step_with_checked_grads(
+        &mut self,
+        backend: &B,
+        grads: &[Option<Tensor>],
+        _checked_norm_bound: f32,
+    ) -> Result<(), OjasError> {
+        self.step_with_grads(backend, grads)
+    }
 
     /// Tracked parameters in optimizer order.
     fn params(&self) -> &[Parameter];
@@ -109,7 +146,8 @@ pub struct AdamW<B: Backend> {
 }
 
 impl<B: Backend> AdamW<B> {
-    /// Allocate device-resident `moment1` and `moment2` tensors for each
+    /// Upload any host-resident parameters onto a non-CPU `backend` and
+    /// allocate device-resident `moment1` and `moment2` tensors for each
     /// parameter against `budget`.
     pub fn new(
         backend: &B,
@@ -118,6 +156,7 @@ impl<B: Backend> AdamW<B> {
         budget: &Budget,
     ) -> Result<Self, OjasError> {
         check_adamw(config, 0)?;
+        auto_place_params(backend, &params)?;
         let mut moment1 = Vec::with_capacity(params.len());
         let mut moment2 = Vec::with_capacity(params.len());
         for p in &params {
@@ -230,14 +269,13 @@ impl<B: Backend> AdamW<B> {
     }
 }
 
-impl<B: Backend> Optimizer<B> for AdamW<B> {
-    fn step(&mut self, tape: &mut Tape<B>) -> Result<(), OjasError> {
-        let grads = extract_grads_and_clear(tape, &self.params)?;
-        let backend = tape.backend();
-        self.step_with_grads(backend, &grads)
-    }
-
-    fn step_with_grads(&mut self, backend: &B, grads: &[Option<Tensor>]) -> Result<(), OjasError> {
+impl<B: Backend> AdamW<B> {
+    fn step_with_grads_inner(
+        &mut self,
+        backend: &B,
+        grads: &[Option<Tensor>],
+        skip_finite_check: bool,
+    ) -> Result<(), OjasError> {
         const OP: &str = "AdamW::step";
         if grads.len() != self.params.len() {
             return Err(OjasError::Shape {
@@ -262,23 +300,50 @@ impl<B: Backend> Optimizer<B> for AdamW<B> {
                 p.with_tensor(|pt| adamw_step_dims(pt, g, m1, m2))?;
             }
         }
-        check_grads_finite(OP, backend, grads, Some(GRAD_ABS_LIMIT))?;
+        if !skip_finite_check {
+            check_grads_finite(OP, backend, grads, Some(GRAD_ABS_LIMIT))?;
+        }
 
-        // Pass 2: mutate parameters and moments in place.
+        // Pass 2: mutate parameters and moments in place via batched AdamW.
         let step_before = self.step;
-        for (((p, g_opt), m1), m2) in self
-            .params
-            .iter()
+        let mut seen_ptrs = HashSet::with_capacity(self.params.len());
+        let mut guards: Vec<Option<MutexGuard<'_, ParamInner>>> =
+            Vec::with_capacity(self.params.len());
+        for (p, g_opt) in self.params.iter().zip(grads) {
+            if g_opt.is_some() {
+                if !seen_ptrs.insert(p.identity_ptr()) {
+                    return Err(OjasError::OutOfRange {
+                        op: OP,
+                        detail: format!("duplicate Parameter handle '{}' in AdamW batch", p.name()),
+                    });
+                }
+                guards.push(Some(p.lock_inner()));
+            } else {
+                guards.push(None);
+            }
+        }
+        let mut entries: Vec<AdamWBatchEntry<'_>> = Vec::with_capacity(seen_ptrs.len());
+        for (((guard_opt, g_opt), m1), m2) in guards
+            .iter_mut()
             .zip(grads)
             .zip(&mut self.moment1)
             .zip(&mut self.moment2)
         {
-            if let Some(g) = g_opt {
-                p.with_tensor_mut(|pt| {
-                    backend.adamw_step(pt, g, m1, m2, step_before, self.config)
-                })?;
+            if let (Some(guard), Some(g)) = (guard_opt.as_mut(), g_opt.as_ref()) {
+                entries.push(AdamWBatchEntry {
+                    param: guard.tensor_mut(),
+                    grad: g,
+                    moment1: m1,
+                    moment2: m2,
+                    config: self.config,
+                });
             }
         }
+        if !entries.is_empty() {
+            backend.adamw_step_batch(&mut entries, step_before, 1.0)?;
+        }
+        drop(entries);
+        drop(guards);
         backend.sync()?;
         self.step = self
             .step
@@ -288,6 +353,28 @@ impl<B: Backend> Optimizer<B> for AdamW<B> {
                 detail: "step counter overflow".to_string(),
             })?;
         Ok(())
+    }
+}
+
+impl<B: Backend> Optimizer<B> for AdamW<B> {
+    fn step(&mut self, tape: &mut Tape<B>) -> Result<(), OjasError> {
+        let grads = extract_grads_and_clear(tape, &self.params)?;
+        let backend = tape.backend();
+        self.step_with_grads(backend, &grads)
+    }
+
+    fn step_with_grads(&mut self, backend: &B, grads: &[Option<Tensor>]) -> Result<(), OjasError> {
+        self.step_with_grads_inner(backend, grads, false)
+    }
+
+    fn step_with_checked_grads(
+        &mut self,
+        backend: &B,
+        grads: &[Option<Tensor>],
+        checked_norm_bound: f32,
+    ) -> Result<(), OjasError> {
+        let skip = checked_norm_bound.is_finite() && checked_norm_bound <= GRAD_ABS_LIMIT;
+        self.step_with_grads_inner(backend, grads, skip)
     }
 
     fn params(&self) -> &[Parameter] {
@@ -365,6 +452,7 @@ impl<B: Backend> Sgd<B> {
         budget: &Budget,
     ) -> Result<Self, OjasError> {
         config.validate()?;
+        auto_place_params(backend, &params)?;
         let mut velocities = Vec::with_capacity(params.len());
         for p in &params {
             if config.momentum > 0.0 {
@@ -382,16 +470,13 @@ impl<B: Backend> Sgd<B> {
             _backend: std::marker::PhantomData,
         })
     }
-}
 
-impl<B: Backend> Optimizer<B> for Sgd<B> {
-    fn step(&mut self, tape: &mut Tape<B>) -> Result<(), OjasError> {
-        let grads = extract_grads_and_clear(tape, &self.params)?;
-        let backend = tape.backend();
-        self.step_with_grads(backend, &grads)
-    }
-
-    fn step_with_grads(&mut self, backend: &B, grads: &[Option<Tensor>]) -> Result<(), OjasError> {
+    fn step_with_grads_inner(
+        &mut self,
+        backend: &B,
+        grads: &[Option<Tensor>],
+        skip_finite_check: bool,
+    ) -> Result<(), OjasError> {
         const OP: &str = "Sgd::step";
         if grads.len() != self.params.len() {
             return Err(OjasError::Shape {
@@ -405,7 +490,9 @@ impl<B: Backend> Optimizer<B> for Sgd<B> {
         }
         // Pass 1: validate config and all-or-nothing gradient finiteness.
         self.config.validate()?;
-        check_grads_finite(OP, backend, grads, None)?;
+        if !skip_finite_check {
+            check_grads_finite(OP, backend, grads, None)?;
+        }
 
         // Pass 2: device-resident parameter updates.
         for ((p, g_opt), v_opt) in self.params.iter().zip(grads).zip(&mut self.velocities) {
@@ -446,6 +533,28 @@ impl<B: Backend> Optimizer<B> for Sgd<B> {
             })?;
         Ok(())
     }
+}
+
+impl<B: Backend> Optimizer<B> for Sgd<B> {
+    fn step(&mut self, tape: &mut Tape<B>) -> Result<(), OjasError> {
+        let grads = extract_grads_and_clear(tape, &self.params)?;
+        let backend = tape.backend();
+        self.step_with_grads(backend, &grads)
+    }
+
+    fn step_with_grads(&mut self, backend: &B, grads: &[Option<Tensor>]) -> Result<(), OjasError> {
+        self.step_with_grads_inner(backend, grads, false)
+    }
+
+    fn step_with_checked_grads(
+        &mut self,
+        backend: &B,
+        grads: &[Option<Tensor>],
+        checked_norm_bound: f32,
+    ) -> Result<(), OjasError> {
+        let skip = checked_norm_bound.is_finite() && checked_norm_bound <= GRAD_ABS_LIMIT;
+        self.step_with_grads_inner(backend, grads, skip)
+    }
 
     fn params(&self) -> &[Parameter] {
         &self.params
@@ -481,7 +590,6 @@ impl<B: Backend> Muon<B> {
         config: MuonNs5Config,
         budget: &Budget,
     ) -> Result<Self, OjasError> {
-        let mut momentum = Vec::with_capacity(params.len());
         for p in &params {
             let shape = p.shape();
             if shape.len() != 2 {
@@ -494,7 +602,11 @@ impl<B: Backend> Muon<B> {
                     ),
                 });
             }
-            let m_host = Tensor::zeros(&shape, DType::F32, budget)?;
+        }
+        auto_place_params(backend, &params)?;
+        let mut momentum = Vec::with_capacity(params.len());
+        for p in &params {
+            let m_host = Tensor::zeros(&p.shape(), DType::F32, budget)?;
             momentum.push(backend.upload(&m_host)?);
         }
         Ok(Self {
@@ -505,16 +617,13 @@ impl<B: Backend> Muon<B> {
             _backend: std::marker::PhantomData,
         })
     }
-}
 
-impl<B: Backend> Optimizer<B> for Muon<B> {
-    fn step(&mut self, tape: &mut Tape<B>) -> Result<(), OjasError> {
-        let grads = extract_grads_and_clear(tape, &self.params)?;
-        let backend = tape.backend();
-        self.step_with_grads(backend, &grads)
-    }
-
-    fn step_with_grads(&mut self, backend: &B, grads: &[Option<Tensor>]) -> Result<(), OjasError> {
+    fn step_with_grads_inner(
+        &mut self,
+        backend: &B,
+        grads: &[Option<Tensor>],
+        skip_finite_check: bool,
+    ) -> Result<(), OjasError> {
         const OP: &str = "Muon::step";
         if grads.len() != self.params.len() {
             return Err(OjasError::Shape {
@@ -532,7 +641,9 @@ impl<B: Backend> Optimizer<B> for Muon<B> {
                 p.with_tensor(|pt| muon_ns5_step_dims(pt, g, m))?;
             }
         }
-        check_grads_finite(OP, backend, grads, None)?;
+        if !skip_finite_check {
+            check_grads_finite(OP, backend, grads, None)?;
+        }
 
         // Pass 2: apply muon_ns5_step in place.
         for ((p, g_opt), m) in self.params.iter().zip(grads).zip(&mut self.momentum) {
@@ -549,6 +660,28 @@ impl<B: Backend> Optimizer<B> for Muon<B> {
                 detail: "step counter overflow".to_string(),
             })?;
         Ok(())
+    }
+}
+
+impl<B: Backend> Optimizer<B> for Muon<B> {
+    fn step(&mut self, tape: &mut Tape<B>) -> Result<(), OjasError> {
+        let grads = extract_grads_and_clear(tape, &self.params)?;
+        let backend = tape.backend();
+        self.step_with_grads(backend, &grads)
+    }
+
+    fn step_with_grads(&mut self, backend: &B, grads: &[Option<Tensor>]) -> Result<(), OjasError> {
+        self.step_with_grads_inner(backend, grads, false)
+    }
+
+    fn step_with_checked_grads(
+        &mut self,
+        backend: &B,
+        grads: &[Option<Tensor>],
+        checked_norm_bound: f32,
+    ) -> Result<(), OjasError> {
+        let skip = checked_norm_bound.is_finite() && checked_norm_bound <= GRAD_ABS_LIMIT;
+        self.step_with_grads_inner(backend, grads, skip)
     }
 
     fn params(&self) -> &[Parameter] {
