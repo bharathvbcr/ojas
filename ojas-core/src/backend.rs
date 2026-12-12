@@ -1995,21 +1995,31 @@ pub trait BackendInt: BackendCore {
     /// least `cols` rows without reading the ids back. Validate with
     /// [`crate::argmax_rows_dims`].
     ///
-    /// The default reads `x` to the host (for a device tensor, a readback
-    /// and a [`crate::BackendCore::sync`]), scans it there, and returns a host tensor
-    /// charged to this backend's budget.
+    /// The default runs on the host for [`BackendId::Cpu`] with host tensors
+    /// and returns a host tensor charged to this backend's budget. For any
+    /// device tensor or non-CPU backend it fails closed with
+    /// [`OjasError::Unsupported`] without reading the tensor back.
     fn argmax_rows(&self, x: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "argmax_rows";
         let (rows, cols) = crate::argmax_rows_dims(x)?;
-        let host = match x.device() {
-            None => x.clone(),
-            Some(_) => {
-                let host = self.download(x)?;
-                self.sync()?;
-                host
-            }
-        };
-        let values = host.to_f32_vec()?;
+        if let Some(found) = x.device() {
+            return Err(OjasError::Unsupported {
+                op: OP,
+                detail: format!(
+                    "{found:?} tensor is not downloaded for {OP}; there is no CPU fallback"
+                ),
+            });
+        }
+        if self.id() != BackendId::Cpu {
+            return Err(OjasError::Unsupported {
+                op: OP,
+                detail: format!(
+                    "{:?} backend does not implement {OP}; there is no CPU fallback",
+                    self.id()
+                ),
+            });
+        }
+        let values = x.to_f32_vec()?;
         let mut ids = Vec::with_capacity(rows);
         for row in values.chunks_exact(cols) {
             let mut best = 0usize;
@@ -2034,28 +2044,38 @@ pub trait BackendInt: BackendCore {
     /// `(values, ids)`: `F32` `[rows, k]` and `U32` `[rows, k]`, every id
     /// `< cols`. Any NaN or `+inf` in a row is
     /// `OjasError::NonFinite` (a device backend may report it at the next sync);
-    /// `-inf` is a value (a masked logit). Validate with `topk_rows_dims`. The default
-    /// downloads `x` and selects on the host.
+    /// `-inf` is a value (a masked logit). Validate with `topk_rows_dims`.
     ///
     /// As with [`crate::BackendInt::argmax_rows`], a backend may let the ids index an
     /// `embedding_forward` table of at least `cols` rows without reading them
     /// back. A device kernel may refuse a large `k` as
-    /// [`OjasError::Unsupported`] (Metal and wgpu take `k <= 1024`). The
-    /// default's host scan is `O(cols + k log k)` per row (a
-    /// selection, then a sort of the `k` leaders), and its two results are
-    /// host tensors charged to this backend's budget.
+    /// [`OjasError::Unsupported`] (CUDA, Metal and wgpu take `k <= 1024`). The
+    /// default runs on the host for [`BackendId::Cpu`] with host tensors
+    /// (`O(cols + k log k)` per row: a selection, then a sort of the `k`
+    /// leaders, returning two host tensors charged to this backend's budget),
+    /// and fails closed with [`OjasError::Unsupported`] for any device tensor
+    /// or non-CPU backend without reading the tensor back.
     fn topk_rows(&self, x: &Tensor, k: usize) -> Result<(Tensor, Tensor), OjasError> {
         const OP: &str = "topk_rows";
         let (rows, cols) = crate::topk_rows_dims(x, k)?;
-        let host = match x.device() {
-            None => x.clone(),
-            Some(_) => {
-                let host = self.download(x)?;
-                self.sync()?;
-                host
-            }
-        };
-        let values = host.to_f32_vec()?;
+        if let Some(found) = x.device() {
+            return Err(OjasError::Unsupported {
+                op: OP,
+                detail: format!(
+                    "{found:?} tensor is not downloaded for {OP}; there is no CPU fallback"
+                ),
+            });
+        }
+        if self.id() != BackendId::Cpu {
+            return Err(OjasError::Unsupported {
+                op: OP,
+                detail: format!(
+                    "{:?} backend does not implement {OP}; there is no CPU fallback",
+                    self.id()
+                ),
+            });
+        }
+        let values = x.to_f32_vec()?;
         // `rows * k <= rows * cols`, the element count of `x`.
         let mut top_values = Vec::with_capacity(rows * k);
         let mut top_ids = Vec::with_capacity(rows * k);
@@ -5932,5 +5952,102 @@ pub(crate) mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn default_backend_int_fails_closed_on_device_tensors_and_non_cpu_backends() {
+        use std::sync::atomic::Ordering;
+
+        let budget = Budget::new(1 << 12);
+        let cpu = NoUpload {
+            id: BackendId::Cpu,
+            budget: budget.clone(),
+        };
+        let cuda = NoUpload {
+            id: BackendId::Cuda,
+            budget: budget.clone(),
+        };
+        let metal = NoUpload {
+            id: BackendId::Metal,
+            budget: budget.clone(),
+        };
+
+        // Host path on BackendId::Cpu continues to work with exact tie-breaking and -inf rules.
+        let host =
+            Tensor::from_f32(&[-0.0, 0.0, -1.0, f32::NEG_INFINITY], &[2, 2], &budget).unwrap();
+        let argmax_host = Tensor::from_f32(&[-0.0, 0.0, 2.0, 2.0], &[2, 2], &budget).unwrap();
+        assert_eq!(
+            cpu.argmax_rows(&argmax_host).unwrap().u32_slice().unwrap(),
+            &[0, 0]
+        );
+        let (top_v, top_i) = cpu.topk_rows(&host, 2).unwrap();
+        assert_eq!(top_i.u32_slice().unwrap(), &[0, 1, 0, 1]);
+        assert_eq!(
+            top_v.to_f32_vec().unwrap()[0].to_bits(),
+            (-0.0f32).to_bits()
+        );
+        assert_eq!(top_v.to_f32_vec().unwrap()[1].to_bits(), 0.0f32.to_bits());
+        assert_eq!(top_v.to_f32_vec().unwrap()[2], -1.0);
+        assert_eq!(top_v.to_f32_vec().unwrap()[3], f32::NEG_INFINITY);
+
+        // Device tensor must be refused without any readback on both CPU and non-CPU backends.
+        let device = Arc::new(CountingDev {
+            reads: std::sync::atomic::AtomicU64::new(0),
+        });
+        let device_tensor =
+            Tensor::from_device(device.clone(), &[1, 1], DType::F32, &budget).unwrap();
+        for b in [&cpu, &cuda, &metal] {
+            assert!(matches!(
+                b.argmax_rows(&device_tensor),
+                Err(OjasError::Unsupported {
+                    op: "argmax_rows",
+                    ..
+                })
+            ));
+            assert!(matches!(
+                b.topk_rows(&device_tensor, 1),
+                Err(OjasError::Unsupported {
+                    op: "topk_rows",
+                    ..
+                })
+            ));
+        }
+        assert_eq!(device.reads.load(Ordering::Relaxed), 0);
+
+        // Non-CPU backends must also refuse host tensors instead of falling back to CPU.
+        for b in [&cuda, &metal] {
+            assert!(matches!(
+                b.argmax_rows(&argmax_host),
+                Err(OjasError::Unsupported {
+                    op: "argmax_rows",
+                    ..
+                })
+            ));
+            assert!(matches!(
+                b.topk_rows(&host, 1),
+                Err(OjasError::Unsupported {
+                    op: "topk_rows",
+                    ..
+                })
+            ));
+        }
+
+        // Shape and range validation still runs before the fail-closed Unsupported refusal.
+        let rank1 = Tensor::from_f32(&[1.0], &[1], &budget).unwrap();
+        assert!(matches!(
+            cuda.argmax_rows(&rank1),
+            Err(OjasError::Shape {
+                op: "argmax_rows",
+                ..
+            })
+        ));
+        assert!(matches!(
+            cuda.topk_rows(&host, 0),
+            Err(OjasError::OutOfRange {
+                op: "topk_rows",
+                ..
+            })
+        ));
+        assert_eq!(device.reads.load(Ordering::Relaxed), 0);
     }
 }
