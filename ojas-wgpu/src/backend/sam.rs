@@ -418,6 +418,12 @@ impl WgpuBackend {
         let (gb, gbb) = self.out(op, bv.shape())?;
         let mut job = self.job(op);
         let dy = bind(op, &mut job, &gv)?;
+        // The operands' values are not read, but a non-finite one is refused
+        // as the CPU's operand scan refuses it.
+        let ab = bind(op, &mut job, &av)?;
+        self.check_finite(op, &mut job, &ab, av.elems)?;
+        let bb = bind(op, &mut job, &bv)?;
+        self.check_finite(op, &mut job, &bb, bv.elems)?;
         self.bcast_reduce_grad(
             op,
             &mut job,
