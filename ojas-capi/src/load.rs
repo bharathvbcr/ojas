@@ -42,6 +42,15 @@ pub const DEVICE_CPU_AUTO: u32 = 4;
 /// read or a device opened, for load, new and resume alike. CUDA is a separate
 /// extension outside this repository, and this crate does not link it.
 pub const DEVICE_CUDA: u32 = 5;
+/// AMD ROCm HIP GPU (`ojas-hip`). Fails closed when the `hip` feature is
+/// disabled or no ROCm GPU is present; never substitutes CPU.
+pub const DEVICE_HIP: u32 = 6;
+/// Google TPU via PJRT StableHLO (`ojas-pjrt` / `libtpu.so`). Fails closed
+/// when the plugin or TPU device is absent; never substitutes CPU.
+pub const DEVICE_TPU: u32 = 7;
+/// AWS Trainium via PJRT StableHLO (`ojas-pjrt` / `libneuronpjrt.so`). Fails
+/// closed when the plugin or Trainium device is absent; never substitutes CPU.
+pub const DEVICE_TRAINIUM: u32 = 8;
 
 /// The error for [`DEVICE_CUDA`].
 pub const CUDA_REFUSED: &str = "load: device 5 (CUDA) is refused: this build has no CUDA \
@@ -283,6 +292,9 @@ pub(crate) fn placement(f: &Fields<'_>) -> Result<Placement, String> {
         }
         DEVICE_METAL => DeviceKind::Metal,
         DEVICE_WGPU => DeviceKind::Wgpu,
+        DEVICE_HIP => DeviceKind::Hip,
+        DEVICE_TPU => DeviceKind::Tpu,
+        DEVICE_TRAINIUM => DeviceKind::Trainium,
         DEVICE_CUDA => {
             if crate::external::has_external_provider(DEVICE_CUDA) {
                 DeviceKind::External(DEVICE_CUDA)
@@ -315,7 +327,7 @@ pub(crate) fn placement(f: &Fields<'_>) -> Result<Placement, String> {
         Some(other) => return Err(format!("load: unknown numerics {other}")),
     };
     if numerics.is_some() && !matches!(device, DeviceKind::Cpu { .. }) {
-        return Err("load: numerics is fixed by the Metal and wgpu backends".to_string());
+        return Err("load: numerics is fixed by non-CPU backends".to_string());
     }
     Ok(Placement {
         device,

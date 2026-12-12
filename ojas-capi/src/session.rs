@@ -172,6 +172,12 @@ pub enum DeviceKind {
     /// The session's own `WgpuBackend`, opened at load. Its non-finite fault
     /// word is per backend, so one session never reports another's fault.
     Wgpu,
+    /// The session's own [`ojas_hip::HipBackend`], opened at load.
+    Hip,
+    /// The session's own [`ojas_pjrt::PjrtBackend`] targeting Google TPU.
+    Tpu,
+    /// The session's own [`ojas_pjrt::PjrtBackend`] targeting AWS Trainium.
+    Trainium,
     /// An externally registered backend for a reserved device code (such as
     /// `DEVICE_CUDA`).
     External(u32),

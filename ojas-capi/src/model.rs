@@ -115,6 +115,8 @@ pub enum Engine {
     #[cfg(target_os = "macos")]
     Metal(Model<Gated<ojas_metal::MetalBackend>>),
     Wgpu(Model<Gated<Arc<ojas_wgpu::WgpuBackend>>>),
+    Hip(Model<Gated<Arc<ojas_hip::HipBackend>>>),
+    Pjrt(Model<Gated<Arc<ojas_pjrt::PjrtBackend>>>),
     External(Model<Gated<Arc<dyn Backend + Send + Sync>>>),
 }
 
@@ -127,6 +129,8 @@ macro_rules! on_model {
             #[cfg(target_os = "macos")]
             $crate::model::Engine::Metal($m) => $body,
             $crate::model::Engine::Wgpu($m) => $body,
+            $crate::model::Engine::Hip($m) => $body,
+            $crate::model::Engine::Pjrt($m) => $body,
             $crate::model::Engine::External($m) => $body,
         }
     };
@@ -168,6 +172,8 @@ pub enum Opened {
     #[cfg(target_os = "macos")]
     Metal(ojas_metal::MetalBackend),
     Wgpu(Arc<ojas_wgpu::WgpuBackend>),
+    Hip(Arc<ojas_hip::HipBackend>),
+    Pjrt(Arc<ojas_pjrt::PjrtBackend>),
     External {
         backend: Arc<dyn Backend + Send + Sync>,
         provider: Arc<dyn ExternalDeviceProvider>,
@@ -177,11 +183,13 @@ pub enum Opened {
 /// The memory probe of a GPU session's device, for [`ResourcePlan::derive`].
 /// A CPU session plans with none: its memory is the host's, which the
 /// system profile already reads.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub enum DeviceProbe {
     #[cfg(target_os = "macos")]
     Metal(ojas_metal::MetalMemory),
     Wgpu(ojas_wgpu::WgpuMemory),
+    Hip(ojas_hip::HipMemory),
+    Pjrt(ojas_pjrt::PjrtMemory),
     External(ExternalMemory),
 }
 
@@ -192,6 +200,8 @@ macro_rules! on_probe {
             #[cfg(target_os = "macos")]
             DeviceProbe::Metal($p) => $body,
             DeviceProbe::Wgpu($p) => $body,
+            DeviceProbe::Hip($p) => $body,
+            DeviceProbe::Pjrt($p) => $body,
             DeviceProbe::External($p) => $body,
         }
     };
@@ -225,6 +235,8 @@ pub fn device_probe(opened: &Opened) -> Result<Option<DeviceProbe>, String> {
             .map(|m| Some(DeviceProbe::Metal(m)))
             .map_err(|e| crate::ojas_error("metal", &e)),
         Opened::Wgpu(b) => Ok(Some(DeviceProbe::Wgpu(b.context().memory()))),
+        Opened::Hip(b) => Ok(Some(DeviceProbe::Hip(b.memory()))),
+        Opened::Pjrt(b) => Ok(Some(DeviceProbe::Pjrt(b.memory()))),
         Opened::External { backend, provider } => Ok(provider
             .memory_probe(backend.as_ref())
             .map(DeviceProbe::External)),
@@ -293,6 +305,8 @@ pub fn device_label(device: Device) -> &'static str {
         Device::Cpu => "CPU",
         Device::Cuda => "CUDA",
         Device::Hip => "HIP",
+        Device::Tpu => "TPU",
+        Device::Trainium => "Trainium",
     }
 }
 
@@ -306,6 +320,8 @@ fn rebudget(opened: Opened, budget: Budget) -> Opened {
             b.context().clone(),
             budget,
         ))),
+        Opened::Hip(b) => Opened::Hip(Arc::new(b.with_budget(budget))),
+        Opened::Pjrt(b) => Opened::Pjrt(Arc::new(b.with_budget(budget))),
         Opened::External { backend, provider } => {
             let backend = provider.rebudget(backend, budget);
             Opened::External { backend, provider }
@@ -344,6 +360,11 @@ fn open_on(
         }
         DeviceKind::Wgpu => {
             crate::owner::open_wgpu(budget, check).map(|w| Opened::Wgpu(Arc::new(w)))
+        }
+        DeviceKind::Hip => crate::owner::open_hip(budget, check).map(|h| Opened::Hip(Arc::new(h))),
+        DeviceKind::Tpu => crate::owner::open_tpu(budget, check).map(|p| Opened::Pjrt(Arc::new(p))),
+        DeviceKind::Trainium => {
+            crate::owner::open_trainium(budget, check).map(|p| Opened::Pjrt(Arc::new(p)))
         }
         DeviceKind::External(code) => {
             check()?;
@@ -393,6 +414,18 @@ pub fn state_on(
             let backend = Gated::new(b, Arc::clone(&slot));
             let sync = backend.clone();
             let built = build.build(backend).map(Engine::Wgpu);
+            settle_build(&sync, built)
+        }
+        Opened::Hip(b) => {
+            let backend = Gated::new(b, Arc::clone(&slot));
+            let sync = backend.clone();
+            let built = build.build(backend).map(Engine::Hip);
+            settle_build(&sync, built)
+        }
+        Opened::Pjrt(b) => {
+            let backend = Gated::new(b, Arc::clone(&slot));
+            let sync = backend.clone();
+            let built = build.build(backend).map(Engine::Pjrt);
             settle_build(&sync, built)
         }
         Opened::External { backend, .. } => {

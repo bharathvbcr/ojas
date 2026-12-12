@@ -272,7 +272,7 @@ jobs:
         run: PKG_CONFIG_PATH="$PWD/${{ matrix.pc }}" go test -a -tags gusset_pkgconfig -count=1 -timeout 20m ./...
 
   gpu-compile:
-    name: HIP compile-only
+    name: HIP & PJRT build and unit tests
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
@@ -293,11 +293,21 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal --component clippy
           rustup default stable
-      - name: ojas-hip, default features
-        # hip-runtime-sys 0.1.2 panics in its build script when
-        # hip/hip_runtime_api.h is absent, so the hip feature is not built.
+      - name: ojas-hip (default features)
         working-directory: ${{ env.OJAS }}
-        run: cargo check -p ojas-hip --all-targets
+        run: |
+          cargo check -p ojas-hip --all-targets
+          cargo test -p ojas-hip
+      - name: ojas-hip (hip feature, dynamic ROCm loader, no SDK headers required)
+        working-directory: ${{ env.OJAS }}
+        run: |
+          cargo clippy -p ojas-hip --features hip --all-targets -- -D warnings
+          cargo test -p ojas-hip --features hip
+      - name: ojas-pjrt (TPU & Trainium StableHLO backend + mock PJRT plugin tests)
+        working-directory: ${{ env.OJAS }}
+        run: |
+          cargo clippy -p ojas-pjrt --all-targets -- -D warnings
+          cargo test -p ojas-pjrt
 
   msrv:
     name: MSRV (the rust-version Cargo.toml declares)

@@ -771,7 +771,9 @@ fn train_step_refuses_a_free_trainer_session_and_reports_the_policy() {
 fn stress_cuda_and_every_unknown_device_are_refused_on_every_entry_point() {
     let (_g, _dir) = fresh();
     let before = session::session_count();
-    let codes = (load::DEVICE_CUDA..=300).chain([1 << 16, u32::MAX - 1, u32::MAX]);
+    let codes = std::iter::once(load::DEVICE_CUDA)
+        .chain((load::DEVICE_TRAINIUM + 1)..=300)
+        .chain([1 << 16, u32::MAX - 1, u32::MAX]);
     for device in codes {
         let payloads = [
             (
@@ -810,6 +812,82 @@ fn stress_cuda_and_every_unknown_device_are_refused_on_every_entry_point() {
         }
     }
     assert_eq!(session::session_count(), before);
+}
+
+#[test]
+fn hip_tpu_and_trainium_fail_closed_without_hardware_and_leave_session_count_unchanged() {
+    let (_g, _dir) = fresh();
+    let before = session::session_count();
+    for (device, label) in [
+        (load::DEVICE_HIP, "hip"),
+        (load::DEVICE_TPU, "tpu"),
+        (load::DEVICE_TRAINIUM, "trainium"),
+    ] {
+        let payload = spec_fields(Writer::default().u32(tag::DEVICE, device))
+            .u64(tag::SEED, NANO_SEED)
+            .finish();
+        let err = load::new_request(&payload, never())
+            .map(|s| s.id)
+            .expect_err("new_request must fail closed without hardware/plugin");
+        assert!(err.contains(label), "expected {label} error, got: {err}");
+    }
+    assert_eq!(session::session_count(), before);
+}
+
+#[test]
+fn hip_tpu_and_trainium_typed_errors_map_to_in_band_prefixes() {
+    for backend in [
+        ojas_core::BackendId::Hip,
+        ojas_core::BackendId::Tpu,
+        ojas_core::BackendId::Trainium,
+    ] {
+        let cap = crate::ojas_error(
+            "train",
+            &ojas_core::OjasError::CapacityExceeded {
+                requested: 1024,
+                live: 0,
+                cap: 512,
+            },
+        );
+        assert!(cap.starts_with("ojas:E_CAPACITY: "), "{backend:?}: {cap}");
+
+        let lost = crate::ojas_error(
+            "train",
+            &ojas_core::OjasError::DeviceLost {
+                backend,
+                detail: "reset".into(),
+            },
+        );
+        assert!(
+            lost.starts_with("ojas:E_DEVICE_LOST: "),
+            "{backend:?}: {lost}"
+        );
+
+        let timeout = crate::ojas_error(
+            "train",
+            &ojas_core::OjasError::WaitTimeout {
+                backend,
+                waited_ms: 1000,
+                detail: "timed out".into(),
+            },
+        );
+        assert!(
+            timeout.starts_with("ojas:E_TIMEOUT: "),
+            "{backend:?}: {timeout}"
+        );
+
+        let nonfinite = crate::ojas_error("train", &ojas_core::OjasError::NonFinite { op: "sync" });
+        assert!(
+            nonfinite.starts_with("ojas:E_NONFINITE: "),
+            "{backend:?}: {nonfinite}"
+        );
+
+        let poisoned = crate::ojas_error("train", &ojas_core::OjasError::Poisoned);
+        assert!(
+            poisoned.starts_with("ojas:E_POISONED: "),
+            "{backend:?}: {poisoned}"
+        );
+    }
 }
 
 /// Every file under `root` by relative path with its bytes; a directory is
