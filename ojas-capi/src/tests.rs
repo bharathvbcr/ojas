@@ -2547,3 +2547,141 @@ fn external_provider_handles_device_cuda_and_reverts_when_unregistered() {
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// An external `DEVICE_CUDA` provider's `memory_probe` feeds
+/// `ResourcePlan::derive`: tight headroom cuts the session budget via
+/// `rebudget`, zero available headroom refuses with `E_CAPACITY`, and `open`
+/// errors surface without leaking leased budget bytes.
+#[test]
+fn external_provider_memory_probe_rebudget_and_open_errors() {
+    use ojas_core::{Backend, Budget};
+    use ojas_device::{Device, DeviceError, MemoryArchitecture, MemoryReport};
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Arc;
+
+    struct ProbedProvider {
+        memory: Option<crate::ExternalMemory>,
+        open_err: Option<fn() -> DeviceError>,
+        rebudgeted: Arc<AtomicU64>,
+    }
+
+    impl crate::ExternalDeviceProvider for ProbedProvider {
+        fn open(&self, budget: Budget) -> Result<Arc<dyn Backend + Send + Sync>, DeviceError> {
+            if let Some(err) = self.open_err {
+                return Err(err());
+            }
+            Ok(Arc::new(ojas_cpu::CpuBackend::new(budget)))
+        }
+
+        fn memory_probe(
+            &self,
+            _backend: &(dyn Backend + Send + Sync),
+        ) -> Option<crate::ExternalMemory> {
+            self.memory
+        }
+
+        fn rebudget(
+            &self,
+            backend: Arc<dyn Backend + Send + Sync>,
+            budget: Budget,
+        ) -> Arc<dyn Backend + Send + Sync> {
+            self.rebudgeted.store(budget.cap_bytes(), Ordering::SeqCst);
+            backend
+        }
+    }
+
+    struct UnregisterGuard(u32);
+    impl Drop for UnregisterGuard {
+        fn drop(&mut self) {
+            let _ = crate::unregister_external_device_provider(self.0);
+        }
+    }
+
+    let _g = guard();
+    let dir = std::env::temp_dir().join(format!("ojas-capi-ext-probe-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("model.safetensors"), model_bytes(None)).unwrap();
+    session::set_model_root(dir.to_str().unwrap()).unwrap();
+
+    // 1. Tight memory probe: ResourcePlan::derive cuts the 1 GiB default budget
+    //    to the probed headroom and invokes `rebudget` with the smaller cap.
+    let rebudgeted = Arc::new(AtomicU64::new(0));
+    let tight = crate::ExternalMemory {
+        kind: Device::Cuda,
+        memory_bytes: MemoryReport::Known(64 << 20),
+        resident_bytes: MemoryReport::Known(0),
+        pool_cache_bytes: MemoryReport::Known(0),
+        architecture: MemoryArchitecture::Discrete,
+    };
+    crate::register_external_device_provider(
+        load::DEVICE_CUDA,
+        Arc::new(ProbedProvider {
+            memory: Some(tight),
+            open_err: None,
+            rebudgeted: Arc::clone(&rebudgeted),
+        }),
+    )
+    .unwrap();
+    {
+        let _unreg = UnregisterGuard(load::DEVICE_CUDA);
+        let ext = load_device(load::DEVICE_CUDA, 1, "model.safetensors").unwrap();
+        let cut = rebudgeted.load(Ordering::SeqCst);
+        assert!(
+            cut > 0 && cut < load::DEFAULT_BUDGET_BYTES,
+            "expected rebudget below default 1 GiB, got {cut}"
+        );
+        let id = ext.id;
+        drop(ext);
+        session::try_free(id).unwrap();
+        assert_eq!(crate::memory_ceiling().unwrap().1, 0, "leaked budget bytes");
+    }
+
+    // 2. Zero available headroom (resident == total): refused with E_CAPACITY, no leaked lease.
+    crate::register_external_device_provider(
+        load::DEVICE_CUDA,
+        Arc::new(ProbedProvider {
+            memory: Some(crate::ExternalMemory {
+                kind: Device::Cuda,
+                memory_bytes: MemoryReport::Known(64 << 20),
+                resident_bytes: MemoryReport::Known(64 << 20),
+                pool_cache_bytes: MemoryReport::Known(0),
+                architecture: MemoryArchitecture::Discrete,
+            }),
+            open_err: None,
+            rebudgeted: Arc::new(AtomicU64::new(0)),
+        }),
+    )
+    .unwrap();
+    {
+        let _unreg = UnregisterGuard(load::DEVICE_CUDA);
+        let err = load_device(load::DEVICE_CUDA, 1, "model.safetensors").unwrap_err();
+        assert!(
+            err.starts_with("ojas:E_CAPACITY:"),
+            "expected E_CAPACITY on 0 available bytes, got {err}"
+        );
+        assert_eq!(crate::memory_ceiling().unwrap().1, 0, "leaked budget bytes");
+    }
+
+    // 3. DeviceError::NoDevice surfaces cleanly and leaks no budget bytes.
+    crate::register_external_device_provider(
+        load::DEVICE_CUDA,
+        Arc::new(ProbedProvider {
+            memory: None,
+            open_err: Some(|| DeviceError::NoDevice {
+                kind: Device::Cuda,
+                detail: "no CUDA GPU present".to_string(),
+            }),
+            rebudgeted: Arc::new(AtomicU64::new(0)),
+        }),
+    )
+    .unwrap();
+    {
+        let _unreg = UnregisterGuard(load::DEVICE_CUDA);
+        let err = load_device(load::DEVICE_CUDA, 1, "model.safetensors").unwrap_err();
+        assert!(err.contains("no CUDA GPU present"), "{err}");
+        assert_eq!(crate::memory_ceiling().unwrap().1, 0, "leaked budget bytes");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
