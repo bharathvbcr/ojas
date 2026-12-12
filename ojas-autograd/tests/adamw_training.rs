@@ -33,8 +33,8 @@ impl TwoLayerMlp {
     fn new(in_dim: usize, hidden: usize, out_dim: usize, seed: u64, budget: &Budget) -> Self {
         let scale1 = (2.0 / in_dim as f32).sqrt();
         let scale2 = (2.0 / hidden as f32).sqrt();
-        let w1_raw = Tensor::randn_seeded(&[hidden, in_dim], seed, budget).unwrap();
-        let w2_raw = Tensor::randn_seeded(&[out_dim, hidden], seed + 1, budget).unwrap();
+        let w1_raw = Tensor::randn_seeded(&[hidden, in_dim], seed, 0, budget).unwrap();
+        let w2_raw = Tensor::randn_seeded(&[out_dim, hidden], seed + 1, 0, budget).unwrap();
         let w1_vals: Vec<f32> = w1_raw
             .to_f32_vec()
             .unwrap()
@@ -66,7 +66,7 @@ fn trains_regression_mlp_with_mse_loss_and_adamw() {
     // Synthetic regression dataset: y = sin(x0) + 0.5 * x1 - 0.25 * x2
     let batch = 16;
     let in_dim = 4;
-    let x = Tensor::randn_seeded(&[batch, in_dim], 10, &budget).unwrap();
+    let x = Tensor::randn_seeded(&[batch, in_dim], 10, 0, &budget).unwrap();
     let xv = x.to_f32_vec().unwrap();
     let y_vals: Vec<f32> = xv
         .chunks_exact(in_dim)
@@ -129,7 +129,7 @@ fn trains_multiclass_classifier_with_over_256_classes() {
     let hidden = 32;
     let num_classes = 300; // Strictly > 256 classes.
 
-    let x = Tensor::randn_seeded(&[batch, in_dim], 20, &budget).unwrap();
+    let x = Tensor::randn_seeded(&[batch, in_dim], 20, 0, &budget).unwrap();
     // Spread target classes across the full 0..300 range including >= 256.
     let targets_vec: Vec<u32> = (0..batch as u32)
         .map(|i| (i * 27 + 13) % num_classes as u32)
@@ -249,7 +249,7 @@ fn adamw_refuses_when_budget_cannot_fit_moments_and_leaves_params_unchanged() {
 fn backward_and_take_grads_avoids_shared_ownership_refusal() {
     let budget = Budget::new(1 << 20);
     let backend = CpuBackend::with_threads(budget.clone(), 1).unwrap();
-    let mut w = Tensor::randn_seeded(&[2, 2], 7, &budget).unwrap();
+    let mut w = Tensor::randn_seeded(&[2, 2], 7, 0, &budget).unwrap();
     let target = Tensor::zeros(&[2, 2], DType::F32, &budget).unwrap();
 
     // Without clearing the tape, w is still shared with Tape and AdamW refuses.
@@ -258,7 +258,7 @@ fn backward_and_take_grads_avoids_shared_ownership_refusal() {
     let vt = tape.frozen_leaf(target.clone()).unwrap();
     let loss = tape.mse_loss(vw, vt).unwrap();
     tape.backward(loss).unwrap();
-    let grad = tape.take_grad(vw).unwrap();
+    let grad = tape.take_grad(vw).unwrap().present().unwrap();
     let mut optim = AdamW::new(backend.clone(), AdamWConfig::nanolab(1e-2, 0.0));
     assert!(
         optim.step(&mut [&mut w], &[&grad]).is_err(),

@@ -5,7 +5,7 @@
 //! checkpointed segment. The values of those backwards are checked against
 //! f64 adjoints in `ojas-cpu/tests/spatial.rs`.
 
-use ojas_autograd::{Tape, Var};
+use ojas_autograd::{Grad, Tape, Var};
 use ojas_core::{BackendModule, Budget, Conv2dParams, ConvTranspose2dParams, Numerics, Tensor};
 use ojas_cpu::CpuBackend;
 use ojas_test_support::vals::vals_unit as vals;
@@ -105,9 +105,14 @@ fn the_tape_chains_the_spatial_backwards() {
     let v = leaves(&mut tape, &p);
     let y = net(&mut tape, v);
     assert_eq!(tape.value(y).unwrap().shape(), &[N, OUT, HW, HW]);
-    tape.backward(y).unwrap();
+    let ones = Tensor::from_f32(&[1.0; N * OUT * HW * HW], &[N, OUT, HW, HW], be.budget()).unwrap();
+    tape.backward_with_grad(y, ones).unwrap();
     for (var, want) in v.iter().zip(&want) {
-        let got = tape.grad(*var).expect("every leaf takes a gradient");
+        let got = tape
+            .grad(*var)
+            .unwrap()
+            .present()
+            .expect("every leaf takes a gradient");
         assert_eq!(got.shape(), want.shape());
         assert_eq!(bits(got), bits(want));
     }
@@ -121,9 +126,13 @@ fn a_checkpointed_spatial_segment_gives_the_same_bits() {
     let mut tape = Tape::new(be.clone());
     let v = leaves(&mut tape, &p);
     let out = tape.checkpoint(|t| Ok(vec![net(t, v)])).unwrap();
-    tape.backward(out[0]).unwrap();
+    let ones = Tensor::from_f32(&[1.0; N * OUT * HW * HW], &[N, OUT, HW, HW], be.budget()).unwrap();
+    tape.backward_with_grad(out[0], ones).unwrap();
     for (var, want) in v.iter().zip(&want) {
-        assert_eq!(bits(tape.grad(*var).unwrap()), bits(want));
+        assert_eq!(
+            bits(tape.grad(*var).unwrap().present().unwrap()),
+            bits(want)
+        );
     }
 }
 
@@ -136,9 +145,13 @@ fn a_frozen_image_takes_no_gradient_and_the_weights_still_do() {
     let x = tape.frozen_leaf(p.x.clone()).unwrap();
     let [w1, b1, w2] = [&p.w1, &p.b1, &p.w2].map(|t| tape.leaf(t.clone()).unwrap());
     let y = net(&mut tape, [x, w1, b1, w2]);
-    tape.backward(y).unwrap();
-    assert!(tape.grad(x).is_none());
+    let ones = Tensor::from_f32(&[1.0; N * OUT * HW * HW], &[N, OUT, HW, HW], be.budget()).unwrap();
+    tape.backward_with_grad(y, ones).unwrap();
+    assert!(matches!(tape.grad(x).unwrap(), Grad::Frozen));
     for (var, want) in [w1, b1, w2].iter().zip(&want[1..]) {
-        assert_eq!(bits(tape.grad(*var).unwrap()), bits(want));
+        assert_eq!(
+            bits(tape.grad(*var).unwrap().present().unwrap()),
+            bits(want)
+        );
     }
 }

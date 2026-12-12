@@ -3,7 +3,7 @@
 //! (`sub`, `div`, `pow`, `sqrt`, `exp`, `log`, seeded `dropout`) and
 //! regression losses (`mse_loss`, `l1_loss`, `huber_loss`).
 
-use ojas_autograd::{central_diff, gradients_match, Tape};
+use ojas_autograd::{central_diff, gradients_match, Grad, Tape, Var};
 use ojas_core::{BackendFloat, BackendModule, Budget, Numerics, OjasError, Tensor};
 use ojas_cpu::CpuBackend;
 
@@ -19,6 +19,22 @@ fn bits(t: &Tensor) -> Vec<u32> {
         .iter()
         .map(|v| v.to_bits())
         .collect()
+}
+
+/// `var`'s gradient, which the backward walk must have computed.
+fn grad<B: ojas_core::Backend>(tape: &Tape<B>, var: Var) -> &Tensor {
+    tape.grad(var)
+        .unwrap()
+        .present()
+        .expect("the backward walk computed this gradient")
+}
+
+/// Walk backward from the non-scalar `root` seeded with ones, the gradient of
+/// the sum of its elements.
+fn backward_ones<B: ojas_core::Backend>(tape: &mut Tape<B>, root: Var) {
+    let shape = tape.value(root).unwrap().shape().to_vec();
+    let ones = Tensor::ones(&shape, ojas_core::DType::F32, tape.backend().budget()).unwrap();
+    tape.backward_with_grad(root, ones).unwrap();
 }
 
 fn check_grad_f64<F>(analytical: &[f32], x: &[f32], f: F, atol: f64, rtol: f64, label: &str)
@@ -51,9 +67,9 @@ fn sub_tape_gradcheck_checkpoint_and_threads() {
     let vw = tape.frozen_leaf(w.clone()).unwrap();
     let vy = tape.sub(va, vb).unwrap();
     let vz = tape.mul(vy, vw).unwrap();
-    tape.backward(vz).unwrap();
-    assert_eq!(bits(tape.grad(va).unwrap()), bits(&want_a));
-    assert_eq!(bits(tape.grad(vb).unwrap()), bits(&want_b));
+    backward_ones(&mut tape, vz);
+    assert_eq!(bits(grad(&tape, va)), bits(&want_a));
+    assert_eq!(bits(grad(&tape, vb)), bits(&want_b));
 
     // Checkpointed tape.
     let mut ckpt = Tape::new(be.clone());
@@ -66,9 +82,9 @@ fn sub_tape_gradcheck_checkpoint_and_threads() {
             Ok(vec![t.mul(s, cw)?])
         })
         .unwrap();
-    ckpt.backward(out[0]).unwrap();
-    assert_eq!(bits(ckpt.grad(ca).unwrap()), bits(&want_a));
-    assert_eq!(bits(ckpt.grad(cb).unwrap()), bits(&want_b));
+    backward_ones(&mut ckpt, out[0]);
+    assert_eq!(bits(grad(&ckpt, ca)), bits(&want_a));
+    assert_eq!(bits(grad(&ckpt, cb)), bits(&want_b));
 
     // f64 central_diff gradcheck.
     let av = a.to_f32_vec().unwrap();
@@ -76,8 +92,8 @@ fn sub_tape_gradcheck_checkpoint_and_threads() {
     let wv = w.to_f32_vec().unwrap();
     let mut packed = av.clone();
     packed.extend_from_slice(&bv);
-    let mut analytic = tape.grad(va).unwrap().to_f32_vec().unwrap();
-    analytic.extend_from_slice(&tape.grad(vb).unwrap().to_f32_vec().unwrap());
+    let mut analytic = grad(&tape, va).to_f32_vec().unwrap();
+    analytic.extend_from_slice(&grad(&tape, vb).to_f32_vec().unwrap());
     check_grad_f64(
         &analytic,
         &packed,
@@ -96,9 +112,9 @@ fn sub_tape_gradcheck_checkpoint_and_threads() {
     );
 
     // Thread-count bit-equality on larger tensor.
-    let big_a = Tensor::randn_seeded(&[64, 64], 101, be.budget()).unwrap();
-    let big_b = Tensor::randn_seeded(&[64, 64], 102, be.budget()).unwrap();
-    let big_g = Tensor::randn_seeded(&[64, 64], 103, be.budget()).unwrap();
+    let big_a = Tensor::randn_seeded(&[64, 64], 101, 0, be.budget()).unwrap();
+    let big_b = Tensor::randn_seeded(&[64, 64], 102, 0, be.budget()).unwrap();
+    let big_g = Tensor::randn_seeded(&[64, 64], 103, 0, be.budget()).unwrap();
     let b1 = cpu(1);
     let b4 = cpu(4);
     assert_eq!(
@@ -129,17 +145,17 @@ fn div_tape_gradcheck_checkpoint_and_threads() {
     let vw = tape.frozen_leaf(w.clone()).unwrap();
     let vy = tape.div(va, vb).unwrap();
     let vz = tape.mul(vy, vw).unwrap();
-    tape.backward(vz).unwrap();
-    assert_eq!(bits(tape.grad(va).unwrap()), bits(&want_a));
-    assert_eq!(bits(tape.grad(vb).unwrap()), bits(&want_b));
+    backward_ones(&mut tape, vz);
+    assert_eq!(bits(grad(&tape, va)), bits(&want_a));
+    assert_eq!(bits(grad(&tape, vb)), bits(&want_b));
 
     let av = a.to_f32_vec().unwrap();
     let bv = b.to_f32_vec().unwrap();
     let wv = w.to_f32_vec().unwrap();
     let mut packed = av.clone();
     packed.extend_from_slice(&bv);
-    let mut analytic = tape.grad(va).unwrap().to_f32_vec().unwrap();
-    analytic.extend_from_slice(&tape.grad(vb).unwrap().to_f32_vec().unwrap());
+    let mut analytic = grad(&tape, va).to_f32_vec().unwrap();
+    analytic.extend_from_slice(&grad(&tape, vb).to_f32_vec().unwrap());
     check_grad_f64(
         &analytic,
         &packed,
@@ -165,8 +181,8 @@ fn div_tape_gradcheck_checkpoint_and_threads() {
     ));
 
     // Thread-count bit-equality.
-    let big_a = Tensor::randn_seeded(&[64, 64], 201, be.budget()).unwrap();
-    let big_b_data: Vec<f32> = Tensor::rand_seeded(&[64, 64], 202, be.budget())
+    let big_a = Tensor::randn_seeded(&[64, 64], 201, 0, be.budget()).unwrap();
+    let big_b_data: Vec<f32> = Tensor::rand_seeded(&[64, 64], 202, 0, be.budget())
         .unwrap()
         .to_f32_vec()
         .unwrap()
@@ -174,7 +190,7 @@ fn div_tape_gradcheck_checkpoint_and_threads() {
         .map(|u| 0.5 + u)
         .collect();
     let big_b = Tensor::from_f32(&big_b_data, &[64, 64], be.budget()).unwrap();
-    let big_g = Tensor::randn_seeded(&[64, 64], 203, be.budget()).unwrap();
+    let big_g = Tensor::randn_seeded(&[64, 64], 203, 0, be.budget()).unwrap();
     let b1 = cpu(1);
     let b4 = cpu(4);
     assert_eq!(
@@ -202,8 +218,8 @@ fn unary_math_ops_tape_gradcheck_checkpoint_and_threads() {
         let vw = tape.frozen_leaf(w.clone()).unwrap();
         let vy = tape.pow(vx, exp_val).unwrap();
         let vz = tape.mul(vy, vw).unwrap();
-        tape.backward(vz).unwrap();
-        let g = tape.grad(vx).unwrap().to_f32_vec().unwrap();
+        backward_ones(&mut tape, vz);
+        let g = grad(&tape, vx).to_f32_vec().unwrap();
         check_grad_f64(
             &g,
             &xv,
@@ -230,8 +246,8 @@ fn unary_math_ops_tape_gradcheck_checkpoint_and_threads() {
                 Ok(vec![t.mul(s, vw)?])
             })
             .unwrap();
-        tape.backward(out[0]).unwrap();
-        let g = tape.grad(vx).unwrap().to_f32_vec().unwrap();
+        backward_ones(&mut tape, out[0]);
+        let g = grad(&tape, vx).to_f32_vec().unwrap();
         check_grad_f64(
             &g,
             &xv,
@@ -258,8 +274,8 @@ fn unary_math_ops_tape_gradcheck_checkpoint_and_threads() {
                 Ok(vec![t.mul(e, vw)?])
             })
             .unwrap();
-        tape.backward(out[0]).unwrap();
-        let g = tape.grad(vx).unwrap().to_f32_vec().unwrap();
+        backward_ones(&mut tape, out[0]);
+        let g = grad(&tape, vx).to_f32_vec().unwrap();
         check_grad_f64(
             &g,
             &xv,
@@ -286,8 +302,8 @@ fn unary_math_ops_tape_gradcheck_checkpoint_and_threads() {
                 Ok(vec![t.mul(l, vw)?])
             })
             .unwrap();
-        tape.backward(out[0]).unwrap();
-        let g = tape.grad(vx).unwrap().to_f32_vec().unwrap();
+        backward_ones(&mut tape, out[0]);
+        let g = grad(&tape, vx).to_f32_vec().unwrap();
         check_grad_f64(
             &g,
             &xv,
@@ -311,17 +327,18 @@ fn unary_math_ops_tape_gradcheck_checkpoint_and_threads() {
         let vw = tape.frozen_leaf(w.clone()).unwrap();
         let out = tape
             .checkpoint(|t| {
-                let d = t.dropout(vx, p_drop, seed)?;
+                let d = t.dropout(vx, p_drop, seed, 7)?;
                 Ok(vec![t.mul(d, vw)?])
             })
             .unwrap();
-        tape.backward(out[0]).unwrap();
-        let g = tape.grad(vx).unwrap().to_f32_vec().unwrap();
+        backward_ones(&mut tape, out[0]);
+        let g = grad(&tape, vx).to_f32_vec().unwrap();
         // Verify against finite difference using the backend's deterministic dropout.
         let mask_scale: Vec<f64> = {
             let ones = Tensor::ones(&[2, 3], ojas_core::DType::F32, be.budget()).unwrap();
-            be.dropout_forward(&ones, p_drop, seed)
+            be.dropout_forward(&ones, p_drop, seed, 7)
                 .unwrap()
+                .0
                 .to_f32_vec()
                 .unwrap()
                 .into_iter()
@@ -360,16 +377,16 @@ fn unary_math_ops_tape_gradcheck_checkpoint_and_threads() {
         Err(OjasError::NonFinite { .. })
     ));
     assert!(matches!(
-        be.dropout_forward(&x, 1.0, 1),
+        be.dropout_forward(&x, 1.0, 1, 0),
         Err(OjasError::OutOfRange { .. })
     ));
     assert!(matches!(
-        be.dropout_forward(&x, -0.1, 1),
+        be.dropout_forward(&x, -0.1, 1, 0),
         Err(OjasError::OutOfRange { .. })
     ));
 
     // Thread-count bit-equality on 4096 elements.
-    let pos_data: Vec<f32> = Tensor::rand_seeded(&[64, 64], 301, be.budget())
+    let pos_data: Vec<f32> = Tensor::rand_seeded(&[64, 64], 301, 0, be.budget())
         .unwrap()
         .to_f32_vec()
         .unwrap()
@@ -377,7 +394,7 @@ fn unary_math_ops_tape_gradcheck_checkpoint_and_threads() {
         .map(|u| 0.25 + u * 2.0)
         .collect();
     let big_x = Tensor::from_f32(&pos_data, &[64, 64], be.budget()).unwrap();
-    let big_g = Tensor::randn_seeded(&[64, 64], 302, be.budget()).unwrap();
+    let big_g = Tensor::randn_seeded(&[64, 64], 302, 0, be.budget()).unwrap();
     let b1 = cpu(1);
     let b4 = cpu(4);
 
@@ -411,13 +428,13 @@ fn unary_math_ops_tape_gradcheck_checkpoint_and_threads() {
         bits(&b1.log_backward(&big_x, &big_g).unwrap()),
         bits(&b4.log_backward(&big_x, &big_g).unwrap())
     );
+    let (dr1, mask1) = b1.dropout_forward(&big_x, 0.3, 99, 0).unwrap();
+    let (dr4, mask4) = b4.dropout_forward(&big_x, 0.3, 99, 0).unwrap();
+    assert_eq!(bits(&dr1), bits(&dr4));
+    assert_eq!(bits(&mask1), bits(&mask4));
     assert_eq!(
-        bits(&b1.dropout_forward(&big_x, 0.3, 99).unwrap()),
-        bits(&b4.dropout_forward(&big_x, 0.3, 99).unwrap())
-    );
-    assert_eq!(
-        bits(&b1.dropout_backward(&big_g, 0.3, 99).unwrap()),
-        bits(&b4.dropout_backward(&big_g, 0.3, 99).unwrap())
+        bits(&b1.dropout_backward(&mask1, &big_g).unwrap()),
+        bits(&b4.dropout_backward(&mask4, &big_g).unwrap())
     );
 }
 
@@ -439,11 +456,11 @@ fn regression_losses_tape_gradcheck_checkpoint_and_threads() {
         let vp = tape.leaf(pred.clone()).unwrap();
         let vt = tape.leaf(target.clone()).unwrap();
         let loss = tape.mse_loss(vp, vt).unwrap();
-        assert_eq!(tape.value(loss).unwrap().shape(), &[]);
+        assert_eq!(tape.value(loss).unwrap().shape(), &[1]);
         tape.backward(loss).unwrap();
 
-        let mut analytic = tape.grad(vp).unwrap().to_f32_vec().unwrap();
-        analytic.extend_from_slice(&tape.grad(vt).unwrap().to_f32_vec().unwrap());
+        let mut analytic = grad(&tape, vp).to_f32_vec().unwrap();
+        analytic.extend_from_slice(&grad(&tape, vt).to_f32_vec().unwrap());
         check_grad_f64(
             &analytic,
             &packed,
@@ -463,8 +480,8 @@ fn regression_losses_tape_gradcheck_checkpoint_and_threads() {
         let vt2 = tape2.frozen_leaf(target.clone()).unwrap();
         let loss2 = tape2.mse_loss(vp2, vt2).unwrap();
         tape2.backward(loss2).unwrap();
-        assert!(tape2.grad(vt2).is_none());
-        assert_eq!(bits(tape2.grad(vp2).unwrap()), bits(tape.grad(vp).unwrap()));
+        assert!(matches!(tape2.grad(vt2).unwrap(), Grad::Frozen));
+        assert_eq!(bits(grad(&tape2, vp2)), bits(grad(&tape, vp)));
     }
 
     // L1 loss
@@ -473,9 +490,9 @@ fn regression_losses_tape_gradcheck_checkpoint_and_threads() {
         let vp = tape.leaf(pred.clone()).unwrap();
         let vt = tape.leaf(target.clone()).unwrap();
         let out = tape.checkpoint(|t| Ok(vec![t.l1_loss(vp, vt)?])).unwrap();
-        tape.backward(out[0]).unwrap();
-        let mut analytic = tape.grad(vp).unwrap().to_f32_vec().unwrap();
-        analytic.extend_from_slice(&tape.grad(vt).unwrap().to_f32_vec().unwrap());
+        backward_ones(&mut tape, out[0]);
+        let mut analytic = grad(&tape, vp).to_f32_vec().unwrap();
+        analytic.extend_from_slice(&grad(&tape, vt).to_f32_vec().unwrap());
         check_grad_f64(
             &analytic,
             &packed,
@@ -499,9 +516,9 @@ fn regression_losses_tape_gradcheck_checkpoint_and_threads() {
         let out = tape
             .checkpoint(|t| Ok(vec![t.huber_loss(vp, vt, delta)?]))
             .unwrap();
-        tape.backward(out[0]).unwrap();
-        let mut analytic = tape.grad(vp).unwrap().to_f32_vec().unwrap();
-        analytic.extend_from_slice(&tape.grad(vt).unwrap().to_f32_vec().unwrap());
+        backward_ones(&mut tape, out[0]);
+        let mut analytic = grad(&tape, vp).to_f32_vec().unwrap();
+        analytic.extend_from_slice(&grad(&tape, vt).to_f32_vec().unwrap());
         check_grad_f64(
             &analytic,
             &packed,
@@ -539,8 +556,8 @@ fn regression_losses_tape_gradcheck_checkpoint_and_threads() {
     }
 
     // Thread-count bit-equality for all three losses.
-    let big_p = Tensor::randn_seeded(&[64, 64], 401, be.budget()).unwrap();
-    let big_t = Tensor::randn_seeded(&[64, 64], 402, be.budget()).unwrap();
+    let big_p = Tensor::randn_seeded(&[64, 64], 401, 0, be.budget()).unwrap();
+    let big_t = Tensor::randn_seeded(&[64, 64], 402, 0, be.budget()).unwrap();
     let b1 = cpu(1);
     let b4 = cpu(4);
     assert_eq!(

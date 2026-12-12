@@ -323,6 +323,111 @@ pub fn lend_at<B: BackendCore + ?Sized, F: HostFold>(
     Ok((checked.inner, lent.route))
 }
 
+/// Bits of `|x|` at and above which an `f32` is infinite or NaN.
+const NON_FINITE_BITS: u32 = 0x7f80_0000;
+
+/// Per-tensor summary of a contiguous `F32` gradient tensor returned by
+/// [`BackendCore::scan_f32_grads`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GradScanSummary {
+    /// Squared L2 norm of this tensor alone in `f64`, or `None` when `norm` is `false`.
+    pub sq_norm: Option<f64>,
+    /// Running squared L2 norm of every tensor up to and including this one in `f64`,
+    /// or `None` when `norm` is `false`. On the default host lend route
+    /// ([`scan_f32_grads_by_lend`]), this is the exact sequential `f64` fold across all
+    /// elements in row-major order; on a device reduction route, this is the prefix sum of
+    /// per-tensor `sq_norm`s.
+    pub running_sq: Option<f64>,
+    /// Largest `|x|` in the tensor (`f32::from_bits(max(x.to_bits() & 0x7fff_ffff))`);
+    /// meaningless when `non_finite` is `true`.
+    pub max_abs: f32,
+    /// Whether any element was NaN or infinite (`max_bits >= 0x7f80_0000`).
+    pub non_finite: bool,
+}
+
+struct GradScanFold {
+    running: Option<f64>,
+    summaries: Vec<GradScanSummary>,
+}
+
+impl HostFold for GradScanFold {
+    fn fold(&mut self, _: usize, window: HostSlice<'_>) -> Result<(), OjasError> {
+        let HostSlice::F32(values) = window else {
+            return Err(OjasError::Dtype {
+                op: "Tensor::f32_slice",
+                expected: DType::F32,
+                got: window.dtype(),
+            });
+        };
+        let mut max_bits = 0u32;
+        let (sq_norm, running_sq) = match self.running {
+            Some(mut running) => {
+                let mut local = 0.0f64;
+                for &x in values {
+                    let w = f64::from(x);
+                    let sq = w * w;
+                    local += sq;
+                    running += sq;
+                    max_bits = max_bits.max(x.to_bits() & 0x7fff_ffff);
+                }
+                (Some(local), Some(running))
+            }
+            None => {
+                for &x in values {
+                    max_bits = max_bits.max(x.to_bits() & 0x7fff_ffff);
+                }
+                (None, None)
+            }
+        };
+        self.running = running_sq;
+        self.summaries.push(GradScanSummary {
+            sq_norm,
+            running_sq,
+            max_abs: f32::from_bits(max_bits),
+            non_finite: max_bits >= NON_FINITE_BITS,
+        });
+        Ok(())
+    }
+}
+
+/// The default [`BackendCore::scan_f32_grads`]: validates that every tensor is a
+/// contiguous `F32` view and folds them in order through [`lend_at`].
+pub fn scan_f32_grads_by_lend<B: BackendCore + ?Sized>(
+    b: &B,
+    tensors: &[&Tensor],
+    norm: bool,
+) -> Result<Vec<GradScanSummary>, OjasError> {
+    const SLICE_OP: &str = "Tensor::f32_slice";
+    for t in tensors {
+        if t.dtype() != DType::F32 {
+            return Err(OjasError::Dtype {
+                op: SLICE_OP,
+                expected: DType::F32,
+                got: t.dtype(),
+            });
+        }
+        if !t.is_contiguous()? {
+            return Err(OjasError::Shape {
+                op: SLICE_OP,
+                detail: "view is not contiguous".to_string(),
+            });
+        }
+    }
+    if tensors.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (fold, _) = lend_at(
+        b,
+        tensors,
+        GradScanFold {
+            running: norm.then_some(0.0f64),
+            summaries: Vec::with_capacity(tensors.len()),
+        },
+    )
+    .map_err(|(_, err)| err)?;
+    Ok(fold.summaries)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -687,5 +792,85 @@ mod tests {
             );
         }
         assert_eq!(budget.host_lends(), (0, 0));
+    }
+
+    #[test]
+    fn default_scan_f32_grads_matches_sequential_f64_fold_bit_for_bit() {
+        let budget = Budget::new(1 << 16);
+        let b = Plain(budget.clone());
+        let a = Tensor::from_f32(&[1.5, -2.25, 0.125, -0.0], &[4], &budget).unwrap();
+        let c = Tensor::from_f32(&[1e-20, 3.75, -4.5], &[3], &budget).unwrap();
+        let refs = [&a, &c];
+
+        // Reference sequential f64 fold across both tensors.
+        let mut ref_running = 0.0f64;
+        let mut ref_local = Vec::new();
+        let mut ref_run = Vec::new();
+        for vals in [
+            &[1.5f32, -2.25, 0.125, -0.0][..],
+            &[1e-20f32, 3.75, -4.5][..],
+        ] {
+            let mut local = 0.0f64;
+            for &x in vals {
+                let w = f64::from(x);
+                local += w * w;
+                ref_running += w * w;
+            }
+            ref_local.push(local);
+            ref_run.push(ref_running);
+        }
+
+        let got = b.scan_f32_grads(&refs, true).unwrap();
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].sq_norm.unwrap().to_bits(), ref_local[0].to_bits());
+        assert_eq!(got[1].sq_norm.unwrap().to_bits(), ref_local[1].to_bits());
+        assert_eq!(got[0].running_sq.unwrap().to_bits(), ref_run[0].to_bits());
+        assert_eq!(got[1].running_sq.unwrap().to_bits(), ref_run[1].to_bits());
+        assert_eq!(got[0].max_abs.to_bits(), 2.25f32.to_bits());
+        assert_eq!(got[1].max_abs.to_bits(), 4.5f32.to_bits());
+        assert!(!got[0].non_finite && !got[1].non_finite);
+
+        // norm = false omits squared norms but keeps exact max_abs and finiteness.
+        let no_norm = b.scan_f32_grads(&refs, false).unwrap();
+        assert_eq!(no_norm[0].sq_norm, None);
+        assert_eq!(no_norm[0].running_sq, None);
+        assert_eq!(no_norm[0].max_abs.to_bits(), 2.25f32.to_bits());
+        assert_eq!(no_norm[1].max_abs.to_bits(), 4.5f32.to_bits());
+
+        // Non-finite detection (NaN and -inf).
+        let bad_nan = Tensor::from_f32(&[1.0, f32::NAN], &[2], &budget).unwrap();
+        let bad_inf = Tensor::from_f32(&[f32::NEG_INFINITY, 1.0], &[2], &budget).unwrap();
+        let bad = b.scan_f32_grads(&[&bad_nan, &bad_inf], true).unwrap();
+        assert!(bad[0].non_finite);
+        assert!(bad[1].non_finite);
+
+        // Empty slice returns empty without lending.
+        let lends_before = budget.host_lends();
+        assert!(b.scan_f32_grads(&[], true).unwrap().is_empty());
+        assert_eq!(budget.host_lends(), lends_before);
+    }
+
+    #[test]
+    fn default_scan_f32_grads_refuses_non_f32_and_strided_views() {
+        let budget = Budget::new(1 << 16);
+        let b = Plain(budget.clone());
+        let u32_t = Tensor::from_u32(&[1, 2], &[2], &budget).unwrap();
+        assert!(matches!(
+            b.scan_f32_grads(&[&u32_t], true),
+            Err(OjasError::Dtype {
+                op: "Tensor::f32_slice",
+                expected: DType::F32,
+                got: DType::U32,
+            })
+        ));
+        let mat = Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0], &[2, 2], &budget).unwrap();
+        let strided = mat.narrow(0, &[2], &[2]).unwrap();
+        assert!(matches!(
+            b.scan_f32_grads(&[&strided], true),
+            Err(OjasError::Shape {
+                op: "Tensor::f32_slice",
+                ..
+            })
+        ));
     }
 }

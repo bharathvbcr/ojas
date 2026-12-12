@@ -1,30 +1,49 @@
-//! `WgpuBackend` implements none of the SAM and encoder ops in
-//! `SAM_AUTOCAST_POLICY`: each is the trait's refusing default, and
-//! `docs/op-coverage.md` says "Unsupported" in the wgpu column for every one.
-//! This pins that, so a device that starts answering one of them (or a wrong
-//! answer taking the place of the refusal) is a test failure and not a doc
-//! drift. Every operand is well formed, so a backend that implemented the op
-//! would return `Ok` and fail the assertion; a refusal for a malformed
-//! argument cannot pass for the default.
+//! Every op in `SAM_AUTOCAST_POLICY` (52 ops) is implemented on `WgpuBackend`
+//! and matches `CpuBackend` (`Numerics::Exact`) within `TOL`, except the
+//! elementwise math and regression-loss ops in
+//! `REFUSED_ON_WGPU_UNTIL_IMPLEMENTED`, which must still refuse.
 //!
-//! Like the rest of this crate's tests it opens a real adapter and fails,
-//! never skips, when there is none.
+//! `rms_qkv_norm_forward` and `dequant_affine_bf16` remain outside the SAM set
+//! and stay pinned as the trait's refusing default on `WgpuBackend`.
 
 mod common;
 
 use common::*;
 use ojas_core::{
-    AttentionOpts, BackendFloat, BackendId, BackendModule, Conv2dParams, ConvTranspose2dParams,
-    DType, OjasError, Tensor, SAM_AUTOCAST_POLICY,
+    AttentionOpts, BackendFloat, BackendModule, Conv2dParams, ConvTranspose2dParams, DType,
+    OjasError, Tensor, SAM_AUTOCAST_POLICY,
 };
 
-/// A device tensor of `shape` filled from `seed`.
+/// `SAM_AUTOCAST_POLICY` entries `WgpuBackend` does not implement yet: the
+/// trait default refuses them. The parity test pins the refusal of each, and
+/// a wgpu implementation moves the name from here into the parity checks.
+const REFUSED_ON_WGPU_UNTIL_IMPLEMENTED: &[&str] = &[
+    "sub_forward",
+    "sub_backward",
+    "div_forward",
+    "div_backward",
+    "pow_forward",
+    "pow_backward",
+    "sqrt_forward",
+    "sqrt_backward",
+    "exp_forward",
+    "exp_backward",
+    "log_forward",
+    "log_backward",
+    "dropout_forward",
+    "dropout_backward",
+    "mse_loss_forward",
+    "mse_loss_backward",
+    "l1_loss_forward",
+    "l1_loss_backward",
+    "huber_loss_forward",
+    "huber_loss_backward",
+];
+
 fn dev(seed: u64, shape: &[usize]) -> Tensor {
     up(&host(seed, shape))
 }
 
-/// The refusal an op gave, as `(op, detail)`; any other outcome is a failure
-/// naming `label`.
 fn refusal<T>(label: &str, got: Result<T, OjasError>) -> (&'static str, String) {
     match got {
         Err(OjasError::Unsupported { op, detail }) => {
@@ -37,296 +56,551 @@ fn refusal<T>(label: &str, got: Result<T, OjasError>) -> (&'static str, String) 
 }
 
 #[test]
-fn every_sam_op_is_the_refusing_default_on_wgpu() {
+fn every_sam_op_matches_cpu_on_wgpu() {
     let g = gpu();
-    let x = dev(1, &[2, 8]);
-    let img = dev(2, &[1, 4, 4, 4]);
-    let w4 = dev(3, &[4]);
-    let b4 = dev(4, &[4]);
-    let w8 = dev(5, &[8]);
-    let b8 = dev(6, &[8]);
-    let q = dev(7, &[1, 2, 4, 8]);
-    let o = dev(8, &[1, 2, 4, 8]);
-    let lse = dev(9, &[1, 2, 4]);
-    let tab = dev(10, &[4, 4]);
-    let rope_x = dev(11, &[1, 4, 2, 8]);
-    let pos_vals: Vec<f32> = data(50, 16).into_iter().map(|v| v.abs() + 0.5).collect();
-    let x_pos = up(&Tensor::from_f32(&pos_vals, &[2, 8], host_budget()).unwrap());
+    let c = cpu();
+
+    let hx = host(1, &[2, 8]);
+    let himg = host(2, &[2, 4, 4, 4]);
+    let hw4 = host(3, &[4]);
+    let hb4 = host(4, &[4]);
+    let hw8 = host(5, &[8]);
+    let hb8 = host(6, &[8]);
+    let hq = host(7, &[1, 2, 4, 8]);
+    let hk = host(71, &[1, 2, 4, 8]);
+    let hv = host(72, &[1, 2, 4, 8]);
+    let hdo = host(8, &[1, 2, 4, 8]);
+    let htab_c = host(10, &[4, 4]);
+    let htab_s = host(101, &[4, 4]);
+    let hrope_x = host(11, &[1, 4, 2, 8]);
+
+    let x = up(&hx);
+    let img = up(&himg);
+    let w4 = up(&hw4);
+    let b4 = up(&hb4);
+    let w8 = up(&hw8);
+    let b8 = up(&hb8);
+    let q = up(&hq);
+    let k = up(&hk);
+    let v = up(&hv);
+    let do_t = up(&hdo);
+    let tab_c = up(&htab_c);
+    let tab_s = up(&htab_s);
+    let rope_x = up(&hrope_x);
     let opts = AttentionOpts::default();
 
-    let mut seen: Vec<(&'static str, String)> = vec![
-        refusal(
-            "attention_forward",
-            g.attention_forward(&q, &q, &q, opts).map(drop),
-        ),
-        refusal(
-            "attention_forward_saving",
-            g.attention_forward_saving(&q, &q, &q, opts).map(drop),
-        ),
-        refusal(
-            "attention_backward",
-            g.attention_backward(&q, &q, &q, &o, &lse, &o, opts, false)
-                .map(drop),
-        ),
-        refusal(
+    let mut seen: Vec<&'static str> = Vec::new();
+    let mut record = |name: &'static str| seen.push(name);
+
+    // Attention
+    {
+        let cy = c.attention_forward(&hq, &hk, &hv, opts).unwrap();
+        let gy = g.attention_forward(&q, &k, &v, opts).unwrap();
+        close("attention_forward", &gy, &cy);
+        record("attention_forward");
+
+        let (cy, clse) = c.attention_forward_saving(&hq, &hk, &hv, opts).unwrap();
+        let (gy, glse) = g.attention_forward_saving(&q, &k, &v, opts).unwrap();
+        close("attention_forward_saving.out", &gy, &cy);
+        close("attention_forward_saving.lse", &glse, &clse);
+        record("attention_forward_saving");
+
+        let cg = c
+            .attention_backward(&hq, &hk, &hv, &cy, &clse, &hdo, opts, false)
+            .unwrap();
+        let gg = g
+            .attention_backward(&q, &k, &v, &gy, &glse, &do_t, opts, false)
+            .unwrap();
+        close("attention_backward.q", &gg.q, &cg.q);
+        close("attention_backward.k", &gg.k, &cg.k);
+        close("attention_backward.v", &gg.v, &cg.v);
+        record("attention_backward");
+    }
+
+    // Linear bias
+    {
+        let hlx = host(12, &[3, 4]);
+        let hlw = host(13, &[5, 4]);
+        let hlb = host(14, &[5]);
+        let hlg = host(31, &[3, 5]);
+        let (lx, lw, lb, lg) = (up(&hlx), up(&hlw), up(&hlb), up(&hlg));
+        close(
             "linear_bias_forward",
-            g.linear_bias_forward(&dev(12, &[3, 4]), &dev(13, &[5, 4]), &dev(14, &[5]))
-                .map(drop),
-        ),
-        refusal(
+            &g.linear_bias_forward(&lx, &lw, &lb).unwrap(),
+            &c.linear_bias_forward(&hlx, &hlw, &hlb).unwrap(),
+        );
+        record("linear_bias_forward");
+        let cg = c.linear_bias_backward(&hlx, &hlw, &hlb, &hlg).unwrap();
+        let gg = g.linear_bias_backward(&lx, &lw, &lb, &lg).unwrap();
+        close("linear_bias_backward.input", &gg.input, &cg.input);
+        close("linear_bias_backward.weight", &gg.weight, &cg.weight);
+        close("linear_bias_backward.bias", &gg.bias, &cg.bias);
+        record("linear_bias_backward");
+    }
+
+    // Conv2d & ConvTranspose2d
+    {
+        let hcx = host(15, &[1, 2, 6, 6]);
+        let hcw = host(16, &[4, 2, 3, 3]);
+        let hcb = host(161, &[4]);
+        let hcdy = host(23, &[1, 4, 4, 4]);
+        let (cx, cw, cb, cdy) = (up(&hcx), up(&hcw), up(&hcb), up(&hcdy));
+        close(
             "conv2d_forward",
-            g.conv2d_forward(
-                &dev(15, &[1, 2, 6, 6]),
-                &dev(16, &[4, 2, 3, 3]),
-                None,
-                Conv2dParams::new(),
-            )
-            .map(drop),
-        ),
-        refusal(
+            &g.conv2d_forward(&cx, &cw, Some(&cb), Conv2dParams::new())
+                .unwrap(),
+            &c.conv2d_forward(&hcx, &hcw, Some(&hcb), Conv2dParams::new())
+                .unwrap(),
+        );
+        record("conv2d_forward");
+        let cg = c
+            .conv2d_backward(&hcx, &hcw, Some(&hcb), &hcdy, Conv2dParams::new())
+            .unwrap();
+        let gg = g
+            .conv2d_backward(&cx, &cw, Some(&cb), &cdy, Conv2dParams::new())
+            .unwrap();
+        close("conv2d_backward.input", &gg.input, &cg.input);
+        close("conv2d_backward.weight", &gg.weight, &cg.weight);
+        close(
+            "conv2d_backward.bias",
+            gg.bias.as_ref().unwrap(),
+            cg.bias.as_ref().unwrap(),
+        );
+        record("conv2d_backward");
+
+        let htx = host(17, &[1, 2, 3, 3]);
+        let htw = host(18, &[2, 4, 2, 2]);
+        let htdy = host(26, &[1, 4, 4, 4]);
+        let (tx, tw, tdy) = (up(&htx), up(&htw), up(&htdy));
+        close(
             "conv_transpose2d_forward",
-            g.conv_transpose2d_forward(
-                &dev(17, &[1, 2, 3, 3]),
-                &dev(18, &[2, 4, 2, 2]),
-                None,
-                ConvTranspose2dParams::new(),
-            )
-            .map(drop),
-        ),
-        refusal(
-            "conv2d_backward",
-            g.conv2d_backward(
-                &dev(21, &[1, 2, 6, 6]),
-                &dev(22, &[4, 2, 3, 3]),
-                None,
-                &dev(23, &[1, 4, 4, 4]),
-                Conv2dParams::new(),
-            )
-            .map(drop),
-        ),
-        refusal(
-            "conv_transpose2d_backward",
-            g.conv_transpose2d_backward(
-                &dev(24, &[1, 2, 3, 3]),
-                &dev(25, &[2, 4, 2, 2]),
-                None,
-                &dev(26, &[1, 4, 4, 4]),
-                ConvTranspose2dParams::new(),
-            )
-            .map(drop),
-        ),
-        refusal(
-            "max_pool2d_backward",
-            g.max_pool2d_backward(&img, &dev(27, &[1, 4, 2, 2]), [2, 2], [2, 2])
-                .map(drop),
-        ),
-        refusal(
-            "linear_bias_backward",
-            g.linear_bias_backward(
-                &dev(28, &[3, 4]),
-                &dev(29, &[5, 4]),
-                &dev(30, &[5]),
-                &dev(31, &[3, 5]),
-            )
-            .map(drop),
-        ),
-        refusal(
-            "layer_norm_backward",
-            g.layer_norm_backward(&x, &w8, &b8, &x, 1e-5).map(drop),
-        ),
-        refusal(
-            "channel_layer_norm_backward",
-            g.channel_layer_norm_backward(&img, &w4, &b4, &img, 1e-5)
-                .map(drop),
-        ),
-        refusal("gelu_erf_backward", g.gelu_erf_backward(&x, &x).map(drop)),
-        refusal(
-            "broadcast_add_backward",
-            g.broadcast_add_backward(&x, &w8, &x).map(drop),
-        ),
-        refusal(
-            "broadcast_mul_backward",
-            g.broadcast_mul_backward(&x, &w8, &x).map(drop),
-        ),
-        refusal("softmax_backward", g.softmax_backward(&x, &x).map(drop)),
-        refusal("gelu_erf_forward", g.gelu_erf_forward(&x).map(drop)),
-        refusal("relu_forward", g.relu_forward(&x).map(drop)),
-        refusal("scale_forward", g.scale_forward(&x, 2.0).map(drop)),
-        refusal(
-            "broadcast_add_forward",
-            g.broadcast_add_forward(&x, &w8).map(drop),
-        ),
-        refusal(
-            "broadcast_mul_forward",
-            g.broadcast_mul_forward(&x, &w8).map(drop),
-        ),
-        refusal(
+            &g.conv_transpose2d_forward(&tx, &tw, Some(&cb), ConvTranspose2dParams::new())
+                .unwrap(),
+            &c.conv_transpose2d_forward(&htx, &htw, Some(&hcb), ConvTranspose2dParams::new())
+                .unwrap(),
+        );
+        record("conv_transpose2d_forward");
+        let cg = c
+            .conv_transpose2d_backward(&htx, &htw, Some(&hcb), &htdy, ConvTranspose2dParams::new())
+            .unwrap();
+        let gg = g
+            .conv_transpose2d_backward(&tx, &tw, Some(&cb), &tdy, ConvTranspose2dParams::new())
+            .unwrap();
+        close("conv_transpose2d_backward.input", &gg.input, &cg.input);
+        close("conv_transpose2d_backward.weight", &gg.weight, &cg.weight);
+        close(
+            "conv_transpose2d_backward.bias",
+            gg.bias.as_ref().unwrap(),
+            cg.bias.as_ref().unwrap(),
+        );
+        record("conv_transpose2d_backward");
+    }
+
+    // Pooling, BatchNorm, Interpolate, Interleaved RoPE
+    {
+        let hdy_p = host(27, &[2, 4, 2, 2]);
+        let dy_p = up(&hdy_p);
+        close(
             "max_pool2d_forward",
-            g.max_pool2d_forward(&img, [2, 2], [2, 2]).map(drop),
-        ),
-        refusal(
+            &g.max_pool2d_forward(&img, [2, 2], [2, 2]).unwrap(),
+            &c.max_pool2d_forward(&himg, [2, 2], [2, 2]).unwrap(),
+        );
+        record("max_pool2d_forward");
+        close(
+            "max_pool2d_backward",
+            &g.max_pool2d_backward(&img, &dy_p, [2, 2], [2, 2]).unwrap(),
+            &c.max_pool2d_backward(&himg, &hdy_p, [2, 2], [2, 2])
+                .unwrap(),
+        );
+        record("max_pool2d_backward");
+
+        close(
             "avg_pool2d_forward",
-            g.avg_pool2d_forward(&img, [2, 2], [2, 2]).map(drop),
-        ),
-        refusal(
+            &g.avg_pool2d_forward(&img, [2, 2], [2, 2]).unwrap(),
+            &c.avg_pool2d_forward(&himg, [2, 2], [2, 2]).unwrap(),
+        );
+        record("avg_pool2d_forward");
+        close(
             "avg_pool2d_backward",
-            g.avg_pool2d_backward(&img, &dev(40, &[1, 4, 2, 2]), [2, 2], [2, 2])
-                .map(drop),
-        ),
-        refusal(
-            "batch_norm_forward",
-            g.batch_norm_forward(&img, &w4, &b4, &w4, &w4, true, 0.1, 1e-5)
-                .map(drop),
-        ),
-        refusal(
-            "batch_norm_backward",
-            g.batch_norm_backward(&img, &w4, &w4, &w4, &img, true)
-                .map(drop),
-        ),
-        refusal(
-            "interpolate_bilinear_forward",
-            g.interpolate_bilinear_forward(&img, [8, 8], false)
-                .map(drop),
-        ),
-        refusal(
-            "rope_interleaved_forward",
-            g.rope_interleaved_forward(&rope_x, &tab, &tab).map(drop),
-        ),
-        refusal(
-            "rope_interleaved_backward",
-            g.rope_interleaved_backward(&rope_x, &tab, &tab).map(drop),
-        ),
-        refusal(
-            "layer_norm_forward",
-            g.layer_norm_forward(&x, &w8, &b8, 1e-5).map(drop),
-        ),
-        refusal(
-            "channel_layer_norm_forward",
-            g.channel_layer_norm_forward(&img, &w4, &b4, 1e-5).map(drop),
-        ),
-        refusal(
-            "group_norm_forward",
-            g.group_norm_forward(&img, &w4, &b4, 2, 1e-5).map(drop),
-        ),
-        refusal("softmax_forward", g.softmax_forward(&x).map(drop)),
-        refusal(
-            "group_norm_backward",
-            g.group_norm_backward(&img, &w4, &b4, &img, 2, 1e-5)
-                .map(drop),
-        ),
-        refusal("gelu_tanh_forward", g.gelu_tanh_forward(&x).map(drop)),
-        refusal("gelu_tanh_backward", g.gelu_tanh_backward(&x, &x).map(drop)),
-        refusal(
-            "interpolate_bilinear_backward",
-            g.interpolate_bilinear_backward(&img, &dev(32, &[1, 4, 8, 8]), false)
-                .map(drop),
-        ),
-        refusal(
-            "seq_mean_forward",
-            g.seq_mean_forward(&dev(33, &[2, 3, 8]), &up(&host_u32(&[3, 2], &[2])))
-                .map(drop),
-        ),
-        refusal(
-            "seq_mean_backward",
-            g.seq_mean_backward(
-                &dev(34, &[2, 3, 8]),
-                &up(&host_u32(&[3, 2], &[2])),
-                &dev(35, &[2, 8]),
+            &g.avg_pool2d_backward(&img, &dy_p, [2, 2], [2, 2]).unwrap(),
+            &c.avg_pool2d_backward(&himg, &hdy_p, [2, 2], [2, 2])
+                .unwrap(),
+        );
+        record("avg_pool2d_backward");
+
+        let hrm = host(41, &[4]);
+        let hrv = Tensor::from_f32(&[0.5, 1.0, 1.5, 2.0], &[4], host_budget()).unwrap();
+        let (rm, rv) = (up(&hrm), up(&hrv));
+        let cbn = c
+            .batch_norm_forward(&himg, &hw4, &hb4, &hrm, &hrv, true, 0.1, 1e-5)
+            .unwrap();
+        let gbn = g
+            .batch_norm_forward(&img, &w4, &b4, &rm, &rv, true, 0.1, 1e-5)
+            .unwrap();
+        close("batch_norm_forward.out", &gbn.output, &cbn.output);
+        close("batch_norm_forward.mean", &gbn.saved_mean, &cbn.saved_mean);
+        close(
+            "batch_norm_forward.invstd",
+            &gbn.saved_invstd,
+            &cbn.saved_invstd,
+        );
+        record("batch_norm_forward");
+
+        let hdy_bn = host(42, &[2, 4, 4, 4]);
+        let dy_bn = up(&hdy_bn);
+        let cg = c
+            .batch_norm_backward(
+                &himg,
+                &hw4,
+                &cbn.saved_mean,
+                &cbn.saved_invstd,
+                &hdy_bn,
+                true,
             )
-            .map(drop),
-        ),
-        refusal(
+            .unwrap();
+        let gg = g
+            .batch_norm_backward(&img, &w4, &gbn.saved_mean, &gbn.saved_invstd, &dy_bn, true)
+            .unwrap();
+        close("batch_norm_backward.input", &gg.input, &cg.input);
+        close("batch_norm_backward.weight", &gg.weight, &cg.weight);
+        close("batch_norm_backward.bias", &gg.bias, &cg.bias);
+        record("batch_norm_backward");
+
+        let hdy_b = host(32, &[2, 4, 8, 8]);
+        let dy_b = up(&hdy_b);
+        close(
+            "interpolate_bilinear_forward",
+            &g.interpolate_bilinear_forward(&img, [8, 8], false).unwrap(),
+            &c.interpolate_bilinear_forward(&himg, [8, 8], false)
+                .unwrap(),
+        );
+        record("interpolate_bilinear_forward");
+        close(
+            "interpolate_bilinear_backward",
+            &g.interpolate_bilinear_backward(&img, &dy_b, false).unwrap(),
+            &c.interpolate_bilinear_backward(&himg, &hdy_b, false)
+                .unwrap(),
+        );
+        record("interpolate_bilinear_backward");
+
+        close(
+            "rope_interleaved_forward",
+            &g.rope_interleaved_forward(&rope_x, &tab_c, &tab_s).unwrap(),
+            &c.rope_interleaved_forward(&hrope_x, &htab_c, &htab_s)
+                .unwrap(),
+        );
+        record("rope_interleaved_forward");
+        close(
+            "rope_interleaved_backward",
+            &g.rope_interleaved_backward(&rope_x, &tab_c, &tab_s)
+                .unwrap(),
+            &c.rope_interleaved_backward(&hrope_x, &htab_c, &htab_s)
+                .unwrap(),
+        );
+        record("rope_interleaved_backward");
+    }
+
+    // Norms, Softmax, L2
+    {
+        let hdy_x = host(51, &[2, 8]);
+        let hdy_img = host(52, &[2, 4, 4, 4]);
+        let (dy_x, dy_img) = (up(&hdy_x), up(&hdy_img));
+
+        close(
+            "layer_norm_forward",
+            &g.layer_norm_forward(&x, &w8, &b8, 1e-5).unwrap(),
+            &c.layer_norm_forward(&hx, &hw8, &hb8, 1e-5).unwrap(),
+        );
+        record("layer_norm_forward");
+        let cg = c
+            .layer_norm_backward(&hx, &hw8, &hb8, &hdy_x, 1e-5)
+            .unwrap();
+        let gg = g.layer_norm_backward(&x, &w8, &b8, &dy_x, 1e-5).unwrap();
+        close("layer_norm_backward.input", &gg.input, &cg.input);
+        close("layer_norm_backward.weight", &gg.weight, &cg.weight);
+        close("layer_norm_backward.bias", &gg.bias, &cg.bias);
+        record("layer_norm_backward");
+
+        close(
+            "channel_layer_norm_forward",
+            &g.channel_layer_norm_forward(&img, &w4, &b4, 1e-5).unwrap(),
+            &c.channel_layer_norm_forward(&himg, &hw4, &hb4, 1e-5)
+                .unwrap(),
+        );
+        record("channel_layer_norm_forward");
+        let cg = c
+            .channel_layer_norm_backward(&himg, &hw4, &hb4, &hdy_img, 1e-5)
+            .unwrap();
+        let gg = g
+            .channel_layer_norm_backward(&img, &w4, &b4, &dy_img, 1e-5)
+            .unwrap();
+        close("channel_layer_norm_backward.input", &gg.input, &cg.input);
+        close("channel_layer_norm_backward.weight", &gg.weight, &cg.weight);
+        close("channel_layer_norm_backward.bias", &gg.bias, &cg.bias);
+        record("channel_layer_norm_backward");
+
+        close(
+            "group_norm_forward",
+            &g.group_norm_forward(&img, &w4, &b4, 2, 1e-5).unwrap(),
+            &c.group_norm_forward(&himg, &hw4, &hb4, 2, 1e-5).unwrap(),
+        );
+        record("group_norm_forward");
+        let cg = c
+            .group_norm_backward(&himg, &hw4, &hb4, &hdy_img, 2, 1e-5)
+            .unwrap();
+        let gg = g
+            .group_norm_backward(&img, &w4, &b4, &dy_img, 2, 1e-5)
+            .unwrap();
+        close("group_norm_backward.input", &gg.input, &cg.input);
+        close("group_norm_backward.weight", &gg.weight, &cg.weight);
+        close("group_norm_backward.bias", &gg.bias, &cg.bias);
+        record("group_norm_backward");
+
+        let csm = c.softmax_forward(&hx).unwrap();
+        let gsm = g.softmax_forward(&x).unwrap();
+        close("softmax_forward", &gsm, &csm);
+        record("softmax_forward");
+        close(
+            "softmax_backward",
+            &g.softmax_backward(&gsm, &dy_x).unwrap(),
+            &c.softmax_backward(&csm, &hdy_x).unwrap(),
+        );
+        record("softmax_backward");
+
+        close(
             "l2_normalize_forward",
-            g.l2_normalize_forward(&x, 1e-12).map(drop),
-        ),
-        refusal(
+            &g.l2_normalize_forward(&x, 1e-12).unwrap(),
+            &c.l2_normalize_forward(&hx, 1e-12).unwrap(),
+        );
+        record("l2_normalize_forward");
+        let hdy_l2 = host(36, &[2, 8]);
+        let dy_l2 = up(&hdy_l2);
+        close(
             "l2_normalize_backward",
-            g.l2_normalize_backward(&x, &dev(36, &[2, 8]), 1e-12)
-                .map(drop),
-        ),
-        refusal("concat", g.concat(&[&x, &x], 0).map(drop)),
-        refusal("slice", g.slice(&x, 0, 0, 1).map(drop)),
-        refusal(
+            &g.l2_normalize_backward(&x, &dy_l2, 1e-12).unwrap(),
+            &c.l2_normalize_backward(&hx, &hdy_l2, 1e-12).unwrap(),
+        );
+        record("l2_normalize_backward");
+    }
+
+    // Activations, Scale, Broadcast, Concat/Slice, Reduce, SeqMean, Fill
+    {
+        close(
+            "relu_forward",
+            &g.relu_forward(&x).unwrap(),
+            &c.relu_forward(&hx).unwrap(),
+        );
+        record("relu_forward");
+        close(
+            "relu_backward",
+            &g.relu_backward(&x, &x).unwrap(),
+            &c.relu_backward(&hx, &hx).unwrap(),
+        );
+        record("relu_backward");
+
+        close(
+            "gelu_erf_forward",
+            &g.gelu_erf_forward(&x).unwrap(),
+            &c.gelu_erf_forward(&hx).unwrap(),
+        );
+        record("gelu_erf_forward");
+        close(
+            "gelu_erf_backward",
+            &g.gelu_erf_backward(&x, &x).unwrap(),
+            &c.gelu_erf_backward(&hx, &hx).unwrap(),
+        );
+        record("gelu_erf_backward");
+
+        close(
+            "gelu_tanh_forward",
+            &g.gelu_tanh_forward(&x).unwrap(),
+            &c.gelu_tanh_forward(&hx).unwrap(),
+        );
+        record("gelu_tanh_forward");
+        close(
+            "gelu_tanh_backward",
+            &g.gelu_tanh_backward(&x, &x).unwrap(),
+            &c.gelu_tanh_backward(&hx, &hx).unwrap(),
+        );
+        record("gelu_tanh_backward");
+
+        let cth = c.tanh_forward(&hx).unwrap();
+        let gth = g.tanh_forward(&x).unwrap();
+        close("tanh_forward", &gth, &cth);
+        record("tanh_forward");
+        close(
+            "tanh_backward",
+            &g.tanh_backward(&gth, &x).unwrap(),
+            &c.tanh_backward(&cth, &hx).unwrap(),
+        );
+        record("tanh_backward");
+
+        close(
+            "scale_forward",
+            &g.scale_forward(&x, 2.0).unwrap(),
+            &c.scale_forward(&hx, 2.0).unwrap(),
+        );
+        record("scale_forward");
+
+        close(
+            "broadcast_add_forward",
+            &g.broadcast_add_forward(&x, &w8).unwrap(),
+            &c.broadcast_add_forward(&hx, &hw8).unwrap(),
+        );
+        record("broadcast_add_forward");
+        let (ca, cb) = c.broadcast_add_backward(&hx, &hw8, &hx).unwrap();
+        let (ga, gb) = g.broadcast_add_backward(&x, &w8, &x).unwrap();
+        close("broadcast_add_backward.a", &ga, &ca);
+        close("broadcast_add_backward.b", &gb, &cb);
+        record("broadcast_add_backward");
+
+        close(
+            "broadcast_mul_forward",
+            &g.broadcast_mul_forward(&x, &w8).unwrap(),
+            &c.broadcast_mul_forward(&hx, &hw8).unwrap(),
+        );
+        record("broadcast_mul_forward");
+        let (ca, cb) = c.broadcast_mul_backward(&hx, &hw8, &hx).unwrap();
+        let (ga, gb) = g.broadcast_mul_backward(&x, &w8, &x).unwrap();
+        close("broadcast_mul_backward.a", &ga, &ca);
+        close("broadcast_mul_backward.b", &gb, &cb);
+        record("broadcast_mul_backward");
+
+        close(
+            "concat",
+            &g.concat(&[&x, &x], 0).unwrap(),
+            &c.concat(&[&hx, &hx], 0).unwrap(),
+        );
+        record("concat");
+        close(
+            "slice",
+            &g.slice(&x, 0, 0, 1).unwrap(),
+            &c.slice(&hx, 0, 0, 1).unwrap(),
+        );
+        record("slice");
+        let hs = host(34, &[1, 8]);
+        let ds = up(&hs);
+        close(
             "slice_backward",
-            g.slice_backward(&dev(34, &[1, 8]), &[2, 8], 0, 0).map(drop),
-        ),
-        refusal("relu_backward", g.relu_backward(&x, &x).map(drop)),
-        refusal("tanh_forward", g.tanh_forward(&x).map(drop)),
-        refusal("tanh_backward", g.tanh_backward(&x, &x).map(drop)),
-        refusal("reduce_sum", g.reduce_sum(&x, 1).map(drop)),
-        refusal(
+            &g.slice_backward(&ds, &[2, 8], 0, 0).unwrap(),
+            &c.slice_backward(&hs, &[2, 8], 0, 0).unwrap(),
+        );
+        record("slice_backward");
+
+        close(
+            "reduce_sum",
+            &g.reduce_sum(&x, 1).unwrap(),
+            &c.reduce_sum(&hx, 1).unwrap(),
+        );
+        record("reduce_sum");
+        let hrs = host(37, &[2]);
+        let drs = up(&hrs);
+        close(
             "reduce_sum_backward",
-            g.reduce_sum_backward(&dev(37, &[2]), &[2, 8], 1).map(drop),
-        ),
-        refusal("reduce_mean", g.reduce_mean(&x, 0).map(drop)),
-        refusal(
+            &g.reduce_sum_backward(&drs, &[2, 8], 1).unwrap(),
+            &c.reduce_sum_backward(&hrs, &[2, 8], 1).unwrap(),
+        );
+        record("reduce_sum_backward");
+
+        close(
+            "reduce_mean",
+            &g.reduce_mean(&x, 0).unwrap(),
+            &c.reduce_mean(&hx, 0).unwrap(),
+        );
+        record("reduce_mean");
+        close(
             "reduce_mean_backward",
-            g.reduce_mean_backward(&w8, &[2, 8], 0).map(drop),
-        ),
-        refusal("fill", g.fill(&[2, 2], DType::F32, 1.0).map(drop)),
-        refusal("sub_forward", g.sub_forward(&x, &x).map(drop)),
-        refusal("sub_backward", g.sub_backward(&x, &x, &x).map(drop)),
-        refusal("div_forward", g.div_forward(&x, &x_pos).map(drop)),
-        refusal("div_backward", g.div_backward(&x, &x_pos, &x).map(drop)),
-        refusal("pow_forward", g.pow_forward(&x_pos, 1.7).map(drop)),
-        refusal("pow_backward", g.pow_backward(&x_pos, &x, 1.7).map(drop)),
-        refusal("sqrt_forward", g.sqrt_forward(&x_pos).map(drop)),
-        refusal("sqrt_backward", g.sqrt_backward(&x_pos, &x).map(drop)),
-        refusal("exp_forward", g.exp_forward(&x).map(drop)),
-        refusal("exp_backward", g.exp_backward(&x_pos, &x).map(drop)),
-        refusal("log_forward", g.log_forward(&x_pos).map(drop)),
-        refusal("log_backward", g.log_backward(&x_pos, &x).map(drop)),
-        refusal("dropout_forward", g.dropout_forward(&x, 0.25, 7).map(drop)),
-        refusal(
-            "dropout_backward",
-            g.dropout_backward(&x, 0.25, 7).map(drop),
-        ),
-        refusal("mse_loss_forward", g.mse_loss_forward(&x, &x).map(drop)),
-        refusal("mse_loss_backward", g.mse_loss_backward(&x, &x).map(drop)),
-        refusal("l1_loss_forward", g.l1_loss_forward(&x, &x).map(drop)),
-        refusal("l1_loss_backward", g.l1_loss_backward(&x, &x).map(drop)),
-        refusal(
+            &g.reduce_mean_backward(&w8, &[2, 8], 0).unwrap(),
+            &c.reduce_mean_backward(&hw8, &[2, 8], 0).unwrap(),
+        );
+        record("reduce_mean_backward");
+
+        let hsmx = host(33, &[2, 3, 8]);
+        let hsml = host_u32(&[3, 2], &[2]);
+        let hsmg = host(35, &[2, 8]);
+        let (smx, sml, smg) = (up(&hsmx), up(&hsml), up(&hsmg));
+        close(
+            "seq_mean_forward",
+            &g.seq_mean_forward(&smx, &sml).unwrap(),
+            &c.seq_mean_forward(&hsmx, &hsml).unwrap(),
+        );
+        record("seq_mean_forward");
+        close(
+            "seq_mean_backward",
+            &g.seq_mean_backward(&smx, &sml, &smg).unwrap(),
+            &c.seq_mean_backward(&hsmx, &hsml, &hsmg).unwrap(),
+        );
+        record("seq_mean_backward");
+
+        close(
+            "fill",
+            &g.fill(&[2, 2], DType::F32, 1.5).unwrap(),
+            &c.fill(&[2, 2], DType::F32, 1.5).unwrap(),
+        );
+        record("fill");
+    }
+
+    // The policy entries wgpu does not implement yet refuse under their own
+    // name (no silent fallback); each must still refuse, so the list cannot
+    // outlive an implementation.
+    {
+        let hp = host(36, &[2, 8]);
+        let p = up(&hp);
+        let unit = |op: &'static str, got: Result<(), OjasError>| {
+            refusal(op, got);
+        };
+        unit("sub_forward", g.sub_forward(&x, &p).map(drop));
+        unit("sub_backward", g.sub_backward(&x, &p, &x).map(drop));
+        unit("div_forward", g.div_forward(&x, &p).map(drop));
+        unit("div_backward", g.div_backward(&x, &p, &x).map(drop));
+        unit("pow_forward", g.pow_forward(&x, 2.0).map(drop));
+        unit("pow_backward", g.pow_backward(&x, &p, 2.0).map(drop));
+        unit("sqrt_forward", g.sqrt_forward(&x).map(drop));
+        unit("sqrt_backward", g.sqrt_backward(&x, &p).map(drop));
+        unit("exp_forward", g.exp_forward(&x).map(drop));
+        unit("exp_backward", g.exp_backward(&x, &p).map(drop));
+        unit("log_forward", g.log_forward(&x).map(drop));
+        unit("log_backward", g.log_backward(&x, &p).map(drop));
+        unit(
+            "dropout_forward",
+            g.dropout_forward(&x, 0.5, 7, 11).map(drop),
+        );
+        unit("dropout_backward", g.dropout_backward(&x, &p).map(drop));
+        unit("mse_loss_forward", g.mse_loss_forward(&x, &p).map(drop));
+        unit("mse_loss_backward", g.mse_loss_backward(&x, &p).map(drop));
+        unit("l1_loss_forward", g.l1_loss_forward(&x, &p).map(drop));
+        unit("l1_loss_backward", g.l1_loss_backward(&x, &p).map(drop));
+        unit(
             "huber_loss_forward",
-            g.huber_loss_forward(&x, &x, 1.0).map(drop),
-        ),
-        refusal(
+            g.huber_loss_forward(&x, &p, 1.0).map(drop),
+        );
+        unit(
             "huber_loss_backward",
-            g.huber_loss_backward(&x, &x, 1.0).map(drop),
-        ),
-    ];
-
-    // The list above is the policy's list: a SAM op added to the policy
-    // without a case here fails this assertion.
-    let mut want: Vec<&str> = SAM_AUTOCAST_POLICY.iter().map(|(name, _)| *name).collect();
-    let mut got: Vec<&str> = seen.iter().map(|(op, _)| *op).collect();
-    want.sort_unstable();
-    got.sort_unstable();
-    assert_eq!(got, want, "the refusals cover exactly SAM_AUTOCAST_POLICY");
-
-    // Each refusal is the default's, under the op's own name, from this
-    // backend.
-    for (op, detail) in seen.drain(..) {
-        assert!(
-            detail.contains(&format!("{:?}", BackendId::Wgpu)) && detail.contains(op),
-            "{op}: detail {detail:?} is not the default's refusal"
+            g.huber_loss_backward(&x, &p, 1.0).map(drop),
         );
     }
 
-    // Control: the harness distinguishes an implemented op from a refusal.
-    let y = g
-        .linear_forward(&dev(19, &[3, 4]), &dev(20, &[5, 4]))
-        .expect("linear_forward is implemented on wgpu");
-    assert_eq!(y.shape(), &[3, 5]);
+    let mut want: Vec<&str> = SAM_AUTOCAST_POLICY
+        .iter()
+        .map(|(name, _)| *name)
+        .filter(|name| !REFUSED_ON_WGPU_UNTIL_IMPLEMENTED.contains(name))
+        .collect();
+    for name in REFUSED_ON_WGPU_UNTIL_IMPLEMENTED {
+        assert!(
+            SAM_AUTOCAST_POLICY.iter().any(|(op, _)| op == name),
+            "{name} is listed as refused on wgpu but is not in SAM_AUTOCAST_POLICY"
+        );
+    }
+    seen.sort_unstable();
+    want.sort_unstable();
+    assert_eq!(
+        seen, want,
+        "parity checks cover exactly SAM_AUTOCAST_POLICY"
+    );
 }
 
 /// EmbeddingGemma 2's per-head Q/K/V RMSNorm is classified outside
-/// `SAM_AUTOCAST_POLICY` (it is `OUTSIDE_THE_SAM_SET` in
-/// `ojas-cpu/tests/autocast_sam_policy.rs`), so the exact-match assertion
-/// above cannot carry it. It is still the refusing default here, with and
-/// without the optional Q/K weights, and this pins that: a wgpu device that
-/// starts answering it, or answers it under another op's name, fails here.
-/// Its gradient is `Tape::rms_qkv_norm`'s three `rms_norm` records, so there
-/// is no `rms_qkv_norm_backward` to pin.
+/// `SAM_AUTOCAST_POLICY` and remains the trait's refusing default on wgpu.
 #[test]
 fn the_per_head_qkv_rms_norm_is_the_refusing_default_on_wgpu() {
     let g = gpu();

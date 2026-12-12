@@ -17,17 +17,10 @@ use ojas_core::{
     causal_conv1d_silu_backward_dims, causal_conv1d_silu_forward_dims, clip_scale,
     gated_rms_norm_backward_dims, gated_rms_norm_forward_dims, gdn_log_decay_backward_dims,
     gdn_log_decay_forward_dims, rope_partial_backward_dims, rope_partial_forward_dims,
-    sigmoid_backward_dims, sigmoid_forward_dims, AdamWConfig, BackendCore, BackendFloat, BackendId,
-    BackendInt, BackendModule, Budget, DType, GatedRmsGrad, GdnDecayGrad, GdnForward, GdnGrad,
-    GdnInputs, MuonNs5Config, Numerics, OjasError, OptimizerKind, PerHeadGateGrad, Tensor,
-    ValueResidualGrad,
-};
-use ojas_core::{
-    div_backward_dims, div_forward_dims, dropout_backward_dims, dropout_forward_dims,
-    exp_backward_dims, exp_forward_dims, huber_loss_backward_dims, huber_loss_forward_dims,
-    l1_loss_backward_dims, l1_loss_forward_dims, log_backward_dims, log_forward_dims,
-    mse_loss_backward_dims, mse_loss_forward_dims, pow_backward_dims, pow_forward_dims,
-    sqrt_backward_dims, sqrt_forward_dims, sub_backward_dims, sub_forward_dims,
+    sigmoid_backward_dims, sigmoid_forward_dims, AdamWConfig, BackendCapabilities, BackendCore,
+    BackendFloat, BackendId, BackendInt, BackendModule, Budget, DType, GatedRmsGrad, GdnDecayGrad,
+    GdnForward, GdnGrad, GdnInputs, MuonNs5Config, Numerics, OjasError, OptimizerKind,
+    PerHeadGateGrad, Tensor, ValueResidualGrad, BACKEND_OP_METHODS,
 };
 // Every op below runs its `ojas_core::shapes` validator before it checks
 // values, copies an input or charges the budget (docs/shape-contract.md).
@@ -130,6 +123,20 @@ pub struct CpuBackend {
 }
 
 impl CpuBackend {
+    /// Capability descriptor for a `CpuBackend` configured with `numerics`.
+    ///
+    /// All [`BACKEND_OP_METHODS`] are supported. Under [`Numerics::Exact`],
+    /// every op honors `Exact`; under [`Numerics::Fast`], `exact_ops` is empty.
+    pub const fn capabilities_for(numerics: Numerics) -> BackendCapabilities {
+        BackendCapabilities {
+            supported_ops: BACKEND_OP_METHODS,
+            exact_ops: match numerics {
+                Numerics::Exact => BACKEND_OP_METHODS,
+                Numerics::Fast => &[],
+            },
+        }
+    }
+
     pub fn new(budget: Budget) -> Self {
         Self {
             budget,
@@ -544,6 +551,10 @@ impl BackendCore for CpuBackend {
         self.numerics
     }
 
+    fn capabilities(&self) -> BackendCapabilities {
+        Self::capabilities_for(self.numerics)
+    }
+
     /// A `Bf16` operand is widened into charged `f32` scratch for the
     /// duration of the op (`crate::validate::matmul_operands`); the kernels
     /// and their bits are the `F32` ones. The tied table is read in place:
@@ -723,132 +734,6 @@ impl BackendFloat for CpuBackend {
         vision_ops::tanh_backward(OP, &self.budget, self.exec(), y, gy, output.shape())
     }
 
-    fn sub_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
-        const OP: &str = "sub_forward";
-        sub_forward_dims(a, b)?;
-        let [av, bv] = f32_operands(OP, self.exec(), [a, b])?;
-        crate::math_ops::sub_forward(OP, &self.budget, self.exec(), av, bv, a.shape())
-    }
-
-    fn sub_backward(
-        &self,
-        a: &Tensor,
-        b: &Tensor,
-        grad_output: &Tensor,
-    ) -> Result<(Tensor, Tensor), OjasError> {
-        const OP: &str = "sub_backward";
-        sub_backward_dims(a, b, grad_output)?;
-        let [_av, _bv, gv] = f32_operands(OP, self.exec(), [a, b, grad_output])?;
-        crate::math_ops::sub_backward(OP, &self.budget, self.exec(), gv, a.shape())
-    }
-
-    fn div_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
-        const OP: &str = "div_forward";
-        div_forward_dims(a, b)?;
-        let [av, bv] = f32_operands(OP, self.exec(), [a, b])?;
-        crate::math_ops::div_forward(OP, &self.budget, self.exec(), av, bv, a.shape())
-    }
-
-    fn div_backward(
-        &self,
-        a: &Tensor,
-        b: &Tensor,
-        grad_output: &Tensor,
-    ) -> Result<(Tensor, Tensor), OjasError> {
-        const OP: &str = "div_backward";
-        div_backward_dims(a, b, grad_output)?;
-        let [av, bv, gv] = f32_operands(OP, self.exec(), [a, b, grad_output])?;
-        crate::math_ops::div_backward(OP, &self.budget, self.exec(), av, bv, gv, a.shape())
-    }
-
-    fn pow_forward(&self, input: &Tensor, exponent: f32) -> Result<Tensor, OjasError> {
-        const OP: &str = "pow_forward";
-        pow_forward_dims(input, exponent)?;
-        let [x] = f32_operands(OP, self.exec(), [input])?;
-        crate::math_ops::pow_forward(OP, &self.budget, self.exec(), x, exponent, input.shape())
-    }
-
-    fn pow_backward(
-        &self,
-        input: &Tensor,
-        grad_output: &Tensor,
-        exponent: f32,
-    ) -> Result<Tensor, OjasError> {
-        const OP: &str = "pow_backward";
-        pow_backward_dims(input, grad_output, exponent)?;
-        let [x, g] = f32_operands(OP, self.exec(), [input, grad_output])?;
-        crate::math_ops::pow_backward(OP, &self.budget, self.exec(), x, g, exponent, input.shape())
-    }
-
-    fn sqrt_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
-        const OP: &str = "sqrt_forward";
-        sqrt_forward_dims(input)?;
-        let [x] = f32_operands(OP, self.exec(), [input])?;
-        crate::math_ops::sqrt_forward(OP, &self.budget, self.exec(), x, input.shape())
-    }
-
-    fn sqrt_backward(&self, output: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
-        const OP: &str = "sqrt_backward";
-        sqrt_backward_dims(output, grad_output)?;
-        let [y, g] = f32_operands(OP, self.exec(), [output, grad_output])?;
-        crate::math_ops::sqrt_backward(OP, &self.budget, self.exec(), y, g, output.shape())
-    }
-
-    fn exp_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
-        const OP: &str = "exp_forward";
-        exp_forward_dims(input)?;
-        let [x] = f32_operands(OP, self.exec(), [input])?;
-        crate::math_ops::exp_forward(OP, &self.budget, self.exec(), x, input.shape())
-    }
-
-    fn exp_backward(&self, output: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
-        const OP: &str = "exp_backward";
-        exp_backward_dims(output, grad_output)?;
-        let [y, g] = f32_operands(OP, self.exec(), [output, grad_output])?;
-        crate::math_ops::exp_backward(OP, &self.budget, self.exec(), y, g, output.shape())
-    }
-
-    fn log_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
-        const OP: &str = "log_forward";
-        log_forward_dims(input)?;
-        let [x] = f32_operands(OP, self.exec(), [input])?;
-        crate::math_ops::log_forward(OP, &self.budget, self.exec(), x, input.shape())
-    }
-
-    fn log_backward(&self, input: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
-        const OP: &str = "log_backward";
-        log_backward_dims(input, grad_output)?;
-        let [x, g] = f32_operands(OP, self.exec(), [input, grad_output])?;
-        crate::math_ops::log_backward(OP, &self.budget, self.exec(), x, g, input.shape())
-    }
-
-    fn dropout_forward(&self, input: &Tensor, p: f32, seed: u64) -> Result<Tensor, OjasError> {
-        const OP: &str = "dropout_forward";
-        dropout_forward_dims(input, p)?;
-        let [x] = f32_operands(OP, self.exec(), [input])?;
-        crate::math_ops::dropout(OP, &self.budget, self.exec(), x, p, seed, input.shape())
-    }
-
-    fn dropout_backward(
-        &self,
-        grad_output: &Tensor,
-        p: f32,
-        seed: u64,
-    ) -> Result<Tensor, OjasError> {
-        const OP: &str = "dropout_backward";
-        dropout_backward_dims(grad_output, p)?;
-        let [g] = f32_operands(OP, self.exec(), [grad_output])?;
-        crate::math_ops::dropout(
-            OP,
-            &self.budget,
-            self.exec(),
-            g,
-            p,
-            seed,
-            grad_output.shape(),
-        )
-    }
-
     fn reduce_sum(&self, input: &Tensor, axis: usize) -> Result<Tensor, OjasError> {
         const OP: &str = "reduce_sum";
         let dims = reduce_sum_dims(input, axis)?;
@@ -1022,6 +907,165 @@ impl BackendFloat for CpuBackend {
 
     fn scale_grad(&self, grad: &mut Tensor, scale: f32) -> Result<(), OjasError> {
         crate::accum::scale_grad("scale_grad", &self.budget, self.exec(), grad, scale)
+    }
+
+    fn adamw_step_scaled(
+        &self,
+        param: &mut Tensor,
+        grad: &Tensor,
+        moment1: &mut Tensor,
+        moment2: &mut Tensor,
+        step: u64,
+        config: AdamWConfig,
+        grad_scale: f32,
+    ) -> Result<(), OjasError> {
+        const OP: &str = "adamw_step_scaled";
+        adamw_step_dims(param, grad, moment1, moment2)?;
+        let exec = self.exec();
+        let inputs = [&*param, grad, &*moment1, &*moment2];
+        f32_layouts(OP, exec, &inputs)?;
+        if !grad_scale.is_finite() {
+            return Err(OjasError::NonFinite { op: OP });
+        }
+        let coeffs =
+            AdamCoeffs::new(config, step).map_err(|err| nonfinite_first(OP, exec, &inputs, err))?;
+        adamw_in_place(OP, exec, param, grad, moment1, moment2, coeffs, grad_scale)
+    }
+
+    fn sub_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "sub_forward";
+        ojas_core::sub_forward_dims(a, b)?;
+        let [av, bv] = f32_operands(OP, self.exec(), [a, b])?;
+        crate::math_ops::sub_forward(OP, &self.budget, self.exec(), a.shape(), av, bv)
+    }
+
+    fn sub_backward(
+        &self,
+        a: &Tensor,
+        b: &Tensor,
+        grad_output: &Tensor,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        const OP: &str = "sub_backward";
+        ojas_core::sub_backward_dims(a, b, grad_output)?;
+        let [_, _, gv] = f32_operands(OP, self.exec(), [a, b, grad_output])?;
+        crate::math_ops::sub_backward(OP, &self.budget, self.exec(), a.shape(), gv)
+    }
+
+    fn div_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "div_forward";
+        ojas_core::div_forward_dims(a, b)?;
+        let [av, bv] = f32_operands(OP, self.exec(), [a, b])?;
+        crate::math_ops::div_forward(OP, &self.budget, self.exec(), a.shape(), av, bv)
+    }
+
+    fn div_backward(
+        &self,
+        a: &Tensor,
+        b: &Tensor,
+        grad_output: &Tensor,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        const OP: &str = "div_backward";
+        ojas_core::div_backward_dims(a, b, grad_output)?;
+        let [av, bv, gv] = f32_operands(OP, self.exec(), [a, b, grad_output])?;
+        crate::math_ops::div_backward(OP, &self.budget, self.exec(), a.shape(), av, bv, gv)
+    }
+
+    fn pow_forward(&self, input: &Tensor, exponent: f32) -> Result<Tensor, OjasError> {
+        const OP: &str = "pow_forward";
+        ojas_core::pow_forward_dims(input, exponent)?;
+        let [x] = f32_operands(OP, self.exec(), [input])?;
+        crate::math_ops::pow_forward(OP, &self.budget, self.exec(), input.shape(), x, exponent)
+    }
+
+    fn pow_backward(
+        &self,
+        input: &Tensor,
+        grad_output: &Tensor,
+        exponent: f32,
+    ) -> Result<Tensor, OjasError> {
+        const OP: &str = "pow_backward";
+        ojas_core::pow_backward_dims(input, grad_output, exponent)?;
+        let [x, gy] = f32_operands(OP, self.exec(), [input, grad_output])?;
+        crate::math_ops::pow_backward(
+            OP,
+            &self.budget,
+            self.exec(),
+            input.shape(),
+            x,
+            gy,
+            exponent,
+        )
+    }
+
+    fn sqrt_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "sqrt_forward";
+        ojas_core::sqrt_forward_dims(input)?;
+        let [x] = f32_operands(OP, self.exec(), [input])?;
+        crate::math_ops::sqrt_forward(OP, &self.budget, self.exec(), input.shape(), x)
+    }
+
+    fn sqrt_backward(&self, output: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "sqrt_backward";
+        ojas_core::sqrt_backward_dims(output, grad_output)?;
+        let [y, gy] = f32_operands(OP, self.exec(), [output, grad_output])?;
+        crate::math_ops::sqrt_backward(OP, &self.budget, self.exec(), output.shape(), y, gy)
+    }
+
+    fn exp_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "exp_forward";
+        ojas_core::exp_forward_dims(input)?;
+        let [x] = f32_operands(OP, self.exec(), [input])?;
+        crate::math_ops::exp_forward(OP, &self.budget, self.exec(), input.shape(), x)
+    }
+
+    fn exp_backward(&self, output: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "exp_backward";
+        ojas_core::exp_backward_dims(output, grad_output)?;
+        let [y, gy] = f32_operands(OP, self.exec(), [output, grad_output])?;
+        crate::math_ops::exp_backward(OP, &self.budget, self.exec(), output.shape(), y, gy)
+    }
+
+    fn log_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "log_forward";
+        ojas_core::log_forward_dims(input)?;
+        let [x] = f32_operands(OP, self.exec(), [input])?;
+        crate::math_ops::log_forward(OP, &self.budget, self.exec(), input.shape(), x)
+    }
+
+    fn log_backward(&self, input: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "log_backward";
+        ojas_core::log_backward_dims(input, grad_output)?;
+        let [x, gy] = f32_operands(OP, self.exec(), [input, grad_output])?;
+        crate::math_ops::log_backward(OP, &self.budget, self.exec(), input.shape(), x, gy)
+    }
+
+    fn dropout_forward(
+        &self,
+        input: &Tensor,
+        p: f32,
+        seed: u64,
+        stream: u64,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        const OP: &str = "dropout_forward";
+        ojas_core::dropout_forward_dims(input, p)?;
+        let [x] = f32_operands(OP, self.exec(), [input])?;
+        crate::math_ops::dropout_forward(
+            OP,
+            &self.budget,
+            self.exec(),
+            input.shape(),
+            x,
+            p,
+            seed,
+            stream,
+        )
+    }
+
+    fn dropout_backward(&self, mask: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "dropout_backward";
+        ojas_core::dropout_backward_dims(mask, grad_output)?;
+        let [m, gy] = f32_operands(OP, self.exec(), [mask, grad_output])?;
+        crate::math_ops::dropout_backward(OP, &self.budget, self.exec(), mask.shape(), m, gy)
     }
 
     fn gelu_tanh_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
@@ -2190,66 +2234,6 @@ impl BackendModule for CpuBackend {
         alloc_f32(OP, &self.budget, &[loss], &[])
     }
 
-    fn mse_loss_forward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
-        const OP: &str = "mse_loss_forward";
-        mse_loss_forward_dims(pred, target)?;
-        let [p, t] = f32_operands(OP, self.exec(), [pred, target])?;
-        crate::math_ops::mse_loss_forward(OP, &self.budget, p, t)
-    }
-
-    fn mse_loss_backward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
-        const OP: &str = "mse_loss_backward";
-        mse_loss_backward_dims(pred, target)?;
-        let [p, t] = f32_operands(OP, self.exec(), [pred, target])?;
-        crate::math_ops::mse_loss_backward(OP, &self.budget, self.exec(), p, t, pred.shape())
-    }
-
-    fn l1_loss_forward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
-        const OP: &str = "l1_loss_forward";
-        l1_loss_forward_dims(pred, target)?;
-        let [p, t] = f32_operands(OP, self.exec(), [pred, target])?;
-        crate::math_ops::l1_loss_forward(OP, &self.budget, p, t)
-    }
-
-    fn l1_loss_backward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
-        const OP: &str = "l1_loss_backward";
-        l1_loss_backward_dims(pred, target)?;
-        let [p, t] = f32_operands(OP, self.exec(), [pred, target])?;
-        crate::math_ops::l1_loss_backward(OP, &self.budget, self.exec(), p, t, pred.shape())
-    }
-
-    fn huber_loss_forward(
-        &self,
-        pred: &Tensor,
-        target: &Tensor,
-        delta: f32,
-    ) -> Result<Tensor, OjasError> {
-        const OP: &str = "huber_loss_forward";
-        huber_loss_forward_dims(pred, target, delta)?;
-        let [p, t] = f32_operands(OP, self.exec(), [pred, target])?;
-        crate::math_ops::huber_loss_forward(OP, &self.budget, p, t, delta)
-    }
-
-    fn huber_loss_backward(
-        &self,
-        pred: &Tensor,
-        target: &Tensor,
-        delta: f32,
-    ) -> Result<Tensor, OjasError> {
-        const OP: &str = "huber_loss_backward";
-        huber_loss_backward_dims(pred, target, delta)?;
-        let [p, t] = f32_operands(OP, self.exec(), [pred, target])?;
-        crate::math_ops::huber_loss_backward(
-            OP,
-            &self.budget,
-            self.exec(),
-            p,
-            t,
-            delta,
-            pred.shape(),
-        )
-    }
-
     fn cross_entropy_mean_backward(
         &self,
         logits: &Tensor,
@@ -2288,7 +2272,16 @@ impl BackendModule for CpuBackend {
         f32_layouts(OP, exec, &inputs)?;
         let coeffs =
             AdamCoeffs::new(config, step).map_err(|err| nonfinite_first(OP, exec, &inputs, err))?;
-        adamw_in_place(OP, exec, param, grad, moment1, moment2, coeffs)
+        adamw_in_place(OP, exec, param, grad, moment1, moment2, coeffs, 1.0)
+    }
+
+    fn adamw_step_batch(
+        &self,
+        entries: &mut [ojas_core::AdamWBatchEntry<'_>],
+        step: u64,
+        grad_scale: f32,
+    ) -> Result<(), OjasError> {
+        ojas_core::adamw_step_batch_via_scale_grad(self, entries, step, grad_scale)
     }
 
     fn muon_ns5_step(
@@ -2384,5 +2377,154 @@ impl BackendModule for CpuBackend {
         spec: ojas_core::AffineSpec,
     ) -> Result<Tensor, OjasError> {
         ojas_core::dequantize_affine_bf16_tensors(packed, scales, biases, spec, &self.budget)
+    }
+
+    fn mse_loss_forward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "mse_loss_forward";
+        ojas_core::mse_loss_forward_dims(pred, target)?;
+        let [p, t] = f32_operands(OP, self.exec(), [pred, target])?;
+        crate::math_ops::mse_loss_forward(OP, &self.budget, p, t)
+    }
+
+    fn mse_loss_backward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "mse_loss_backward";
+        ojas_core::mse_loss_backward_dims(pred, target)?;
+        let [p, t] = f32_operands(OP, self.exec(), [pred, target])?;
+        crate::math_ops::mse_loss_backward(OP, &self.budget, self.exec(), pred.shape(), p, t)
+    }
+
+    fn l1_loss_forward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "l1_loss_forward";
+        ojas_core::l1_loss_forward_dims(pred, target)?;
+        let [p, t] = f32_operands(OP, self.exec(), [pred, target])?;
+        crate::math_ops::l1_loss_forward(OP, &self.budget, p, t)
+    }
+
+    fn l1_loss_backward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "l1_loss_backward";
+        ojas_core::l1_loss_backward_dims(pred, target)?;
+        let [p, t] = f32_operands(OP, self.exec(), [pred, target])?;
+        crate::math_ops::l1_loss_backward(OP, &self.budget, self.exec(), pred.shape(), p, t)
+    }
+
+    fn huber_loss_forward(
+        &self,
+        pred: &Tensor,
+        target: &Tensor,
+        delta: f32,
+    ) -> Result<Tensor, OjasError> {
+        const OP: &str = "huber_loss_forward";
+        ojas_core::huber_loss_forward_dims(pred, target, delta)?;
+        let [p, t] = f32_operands(OP, self.exec(), [pred, target])?;
+        crate::math_ops::huber_loss_forward(OP, &self.budget, p, t, delta)
+    }
+
+    fn huber_loss_backward(
+        &self,
+        pred: &Tensor,
+        target: &Tensor,
+        delta: f32,
+    ) -> Result<Tensor, OjasError> {
+        const OP: &str = "huber_loss_backward";
+        ojas_core::huber_loss_backward_dims(pred, target, delta)?;
+        let [p, t] = f32_operands(OP, self.exec(), [pred, target])?;
+        crate::math_ops::huber_loss_backward(
+            OP,
+            &self.budget,
+            self.exec(),
+            pred.shape(),
+            p,
+            t,
+            delta,
+        )
+    }
+}
+
+#[cfg(test)]
+mod adamw_batch_tests {
+    use super::*;
+    use ojas_core::{AdamWBatchEntry, BackendFloat, BackendModule};
+
+    fn bits(t: &Tensor) -> Vec<u32> {
+        t.to_f32_vec()
+            .unwrap()
+            .iter()
+            .map(|x| x.to_bits())
+            .collect()
+    }
+
+    #[test]
+    fn adamw_step_batch_matches_single_tensor_bit_for_bit() {
+        let budget = Budget::new(1 << 24);
+        let cpu = CpuBackend::new(budget.clone());
+        let shapes: [&[usize]; 3] = [&[3, 4], &[7], &[2, 2, 3]];
+        let configs = [
+            AdamWConfig::nanolab(1e-2, 0.01),
+            AdamWConfig::nanolab(5e-3, 0.0),
+            AdamWConfig {
+                lr: 2e-3,
+                beta1: 0.85,
+                beta2: 0.99,
+                eps: 1e-6,
+                weight_decay: 0.05,
+            },
+        ];
+        for grad_scale in [1.0f32, 0.375f32] {
+            let mut bp = Vec::new();
+            let mut bm1 = Vec::new();
+            let mut bm2 = Vec::new();
+            let mut sp = Vec::new();
+            let mut sm1 = Vec::new();
+            let mut sm2 = Vec::new();
+            let mut grads = Vec::new();
+            for (i, shape) in shapes.iter().enumerate() {
+                let n: usize = shape.iter().product();
+                let pv: Vec<f32> = (0..n).map(|k| ((k + i * 3) as f32 - 4.0) * 0.1).collect();
+                let gv: Vec<f32> = (0..n).map(|k| ((k * 5 + i) as f32 - 3.0) * 0.25).collect();
+                let m1v: Vec<f32> = (0..n).map(|k| (k as f32) * 0.01).collect();
+                let m2v: Vec<f32> = (0..n).map(|k| ((k + 1) as f32) * 0.001).collect();
+                bp.push(Tensor::from_f32(&pv, shape, &budget).unwrap());
+                bm1.push(Tensor::from_f32(&m1v, shape, &budget).unwrap());
+                bm2.push(Tensor::from_f32(&m2v, shape, &budget).unwrap());
+                sp.push(Tensor::from_f32(&pv, shape, &budget).unwrap());
+                sm1.push(Tensor::from_f32(&m1v, shape, &budget).unwrap());
+                sm2.push(Tensor::from_f32(&m2v, shape, &budget).unwrap());
+                grads.push(Tensor::from_f32(&gv, shape, &budget).unwrap());
+            }
+            let grads_before: Vec<Vec<u32>> = grads.iter().map(bits).collect();
+
+            let mut entries: Vec<AdamWBatchEntry<'_>> = bp
+                .iter_mut()
+                .zip(bm1.iter_mut())
+                .zip(bm2.iter_mut())
+                .zip(grads.iter())
+                .zip(configs.iter())
+                .map(|((((p, m1), m2), g), &cfg)| AdamWBatchEntry {
+                    param: p,
+                    grad: g,
+                    moment1: m1,
+                    moment2: m2,
+                    config: cfg,
+                })
+                .collect();
+            cpu.adamw_step_batch(&mut entries, 2, grad_scale).unwrap();
+
+            for i in 0..shapes.len() {
+                let mut g = grads[i].clone();
+                if grad_scale != 1.0 {
+                    cpu.scale_grad(&mut g, grad_scale).unwrap();
+                }
+                cpu.adamw_step(&mut sp[i], &g, &mut sm1[i], &mut sm2[i], 2, configs[i])
+                    .unwrap();
+                assert_eq!(bits(&bp[i]), bits(&sp[i]), "param {i} scale {grad_scale}");
+                assert_eq!(bits(&bm1[i]), bits(&sm1[i]), "m1 {i} scale {grad_scale}");
+                assert_eq!(bits(&bm2[i]), bits(&sm2[i]), "m2 {i} scale {grad_scale}");
+                assert_eq!(
+                    bits(&grads[i]),
+                    grads_before[i],
+                    "grad {i} must not be mutated"
+                );
+            }
+        }
     }
 }

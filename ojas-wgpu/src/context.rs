@@ -234,9 +234,9 @@ pub(crate) fn storage_usage() -> wgpu::BufferUsages {
     wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST
 }
 
-/// Ops the fault words can name: a 64-bit mask across words 0 and 1. A fault
+/// Ops the fault words can name: a 128-bit mask across words 0..=3. A fault
 /// id is an op index + 1, so ids run 1..=`FAULT_OPS`; 0 reports nothing.
-pub(crate) const FAULT_OPS: u32 = 64;
+pub(crate) const FAULT_OPS: u32 = 128;
 
 const FAULT_HOLD: Kernel = Kernel {
     module: WgslModule::Fault,
@@ -251,8 +251,8 @@ pub(crate) const HOLD_SLOTS: u32 = 64;
 /// How long a read waits for a hold slot when all [`HOLD_SLOTS`] are leased.
 const HOLD_WAIT: std::time::Duration = std::time::Duration::from_secs(120);
 
-/// Bytes of one hold slot: the mask words, the first-op word and one spare.
-const HOLD_SLOT_BYTES: u64 = 16;
+/// Bytes of one hold slot: four mask words, the first-op word and three spare.
+pub(crate) const HOLD_SLOT_BYTES: u64 = 32;
 
 /// Orphan slots one `fault_hold` folds in: the parameter words 2..=14
 /// (`HOLD_ORPHANS` in `fault.wgsl`).
@@ -538,6 +538,10 @@ pub(crate) struct Inner {
     adapter_name: String,
     hal: String,
     vendor: String,
+    /// True only when the `coop-matrix` feature is enabled and the adapter
+    /// opened with `Features::EXPERIMENTAL_COOPERATIVE_MATRIX` and an 8x8x8 f32
+    /// configuration.
+    coop_matrix_f32_8x8: bool,
     modules: Mutex<HashMap<WgslModule, wgpu::ShaderModule>>,
     pipelines: Mutex<HashMap<(WgslModule, &'static str), Arc<Pipe>>>,
     pool: Mutex<Pool>,
@@ -767,11 +771,11 @@ impl ErrorQueue {
 /// does. Fails closed: anything non-zero stays reported. A first op past
 /// the mask (a corrupted word) is kept as it is, for the caller to refuse.
 /// The words released to the device are the raw ones, not these.
-fn normalize_fault_words(bits: u64, first: u32) -> (u64, u32) {
+fn normalize_fault_words(bits: u128, first: u32) -> (u128, u32) {
     match first {
         0 if bits == 0 => (0, 0),
         0 => (bits, bits.trailing_zeros() + 1),
-        1..=64 => (bits | (1u64 << (first - 1)), first),
+        1..=FAULT_OPS => (bits | (1u128 << (first - 1)), first),
         _ => (bits, first),
     }
 }
@@ -784,11 +788,11 @@ fn normalize_fault_words(bits: u64, first: u32) -> (u64, u32) {
 /// never sees half of a record.
 #[derive(Default)]
 struct Faults {
-    pending: Mutex<(u64, u32)>,
+    pending: Mutex<(u128, u32)>,
 }
 
 impl Faults {
-    fn record(&self, bits: u64, first: u32) {
+    fn record(&self, bits: u128, first: u32) {
         let mut pending = lock(&self.pending);
         pending.0 |= bits;
         if pending.1 == 0 {
@@ -796,7 +800,7 @@ impl Faults {
         }
     }
 
-    fn take(&self) -> (u64, u32) {
+    fn take(&self) -> (u128, u32) {
         std::mem::take(&mut *lock(&self.pending))
     }
 }
@@ -804,10 +808,10 @@ impl Faults {
 /// A raw device pair whose halves disagree: a first op with no bit in the
 /// mask, a mask with no first op, or a first op past the mask.
 #[cfg(test)]
-fn raw_pair_is_torn(bits: u64, first: u32) -> bool {
+fn raw_pair_is_torn(bits: u128, first: u32) -> bool {
     match first {
         0 => bits != 0,
-        1..=64 => bits & (1u64 << (first - 1)) == 0,
+        1..=FAULT_OPS => bits & (1u128 << (first - 1)) == 0,
         _ => true,
     }
 }
@@ -1060,6 +1064,66 @@ fn device_lost(detail: impl Into<String>) -> OjasError {
     }
 }
 
+/// Whether an adapter's features and cooperative-matrix properties support
+/// the 8x8x8 f32 non-saturating configuration used by `gemm_coop.wgsl`.
+#[cfg(any(feature = "coop-matrix", test))]
+pub(crate) fn has_coop_matrix_f32_8x8(
+    features: wgpu::Features,
+    props: &[wgpu::CooperativeMatrixProperties],
+) -> bool {
+    features.contains(wgpu::Features::EXPERIMENTAL_COOPERATIVE_MATRIX)
+        && props.iter().any(|p| {
+            p.m_size == 8
+                && p.n_size == 8
+                && p.k_size == 8
+                && p.ab_type == wgpu::CooperativeScalarType::F32
+                && p.cr_type == wgpu::CooperativeScalarType::F32
+                && !p.saturating_accumulation
+        })
+}
+
+#[cfg(feature = "coop-matrix")]
+fn coop_matrix_request(
+    adapter: &wgpu::Adapter,
+    info: &wgpu::AdapterInfo,
+    limits: &wgpu::Limits,
+) -> (bool, wgpu::Features, wgpu::ExperimentalFeatures) {
+    let supported =
+        has_coop_matrix_f32_8x8(adapter.features(), &adapter.cooperative_matrix_properties())
+            && limits.max_compute_workgroup_storage_size >= ojas_kernels::GEMM_COOP_SHARED_BYTES
+            && limits.max_compute_invocations_per_workgroup >= ojas_kernels::GEMM_COOP_THREADS
+            && info.subgroup_min_size <= 32
+            && info.subgroup_max_size >= 32;
+    if supported {
+        // SAFETY: `ExperimentalFeatures::enabled()` opts into wgpu's
+        // experimental cooperative-matrix API surface only when the opt-in
+        // `coop-matrix` Cargo feature is enabled and the adapter reports an
+        // 8x8x8 f32 configuration. No unsafe memory access is performed.
+        #[allow(unsafe_code)]
+        let exp = unsafe { wgpu::ExperimentalFeatures::enabled() };
+        (true, wgpu::Features::EXPERIMENTAL_COOPERATIVE_MATRIX, exp)
+    } else {
+        (
+            false,
+            wgpu::Features::empty(),
+            wgpu::ExperimentalFeatures::disabled(),
+        )
+    }
+}
+
+#[cfg(not(feature = "coop-matrix"))]
+fn coop_matrix_request(
+    _adapter: &wgpu::Adapter,
+    _info: &wgpu::AdapterInfo,
+    _limits: &wgpu::Limits,
+) -> (bool, wgpu::Features, wgpu::ExperimentalFeatures) {
+    (
+        false,
+        wgpu::Features::empty(),
+        wgpu::ExperimentalFeatures::disabled(),
+    )
+}
+
 impl WgpuContext {
     /// Open the adapter with every limit it reports.
     pub fn open() -> Result<Self, DeviceError> {
@@ -1097,11 +1161,13 @@ impl WgpuContext {
         if let Some(cap) = cap {
             limits = cap_limits(&limits, cap);
         }
+        let (coop_matrix_f32_8x8, required_features, experimental_features) =
+            coop_matrix_request(&adapter, &info, &limits);
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("ojas-wgpu"),
-            required_features: wgpu::Features::empty(),
+            required_features,
             required_limits: limits.clone(),
-            experimental_features: wgpu::ExperimentalFeatures::disabled(),
+            experimental_features,
             memory_hints: wgpu::MemoryHints::Performance,
             trace: wgpu::Trace::Off,
         }))
@@ -1143,6 +1209,7 @@ impl WgpuContext {
                 adapter_name,
                 hal,
                 vendor,
+                coop_matrix_f32_8x8,
                 modules: Mutex::new(HashMap::new()),
                 pipelines: Mutex::new(HashMap::new()),
                 pool: Mutex::new(Pool::default()),
@@ -1205,6 +1272,12 @@ impl WgpuContext {
 
     pub fn limits(&self) -> &wgpu::Limits {
         &self.inner.limits
+    }
+
+    /// Whether this context opened with `Features::EXPERIMENTAL_COOPERATIVE_MATRIX`
+    /// and a matching 8x8x8 f32 configuration (requires the `coop-matrix` feature).
+    pub fn has_coop_matrix_f32_8x8(&self) -> bool {
+        self.inner.coop_matrix_f32_8x8
     }
 
     pub fn stats(&self) -> CacheStats {
@@ -1937,7 +2010,7 @@ impl WgpuContext {
         buf: &wgpu::Buffer,
         offset: u64,
         len: u64,
-    ) -> Result<(Vec<u8>, u64, u32), OjasError> {
+    ) -> Result<(Vec<u8>, u128, u32), OjasError> {
         let piece = read_piece(self.inner.limits.max_buffer_size);
         let end = offset
             .checked_add(len)
@@ -1954,7 +2027,7 @@ impl WgpuContext {
                 cap: 0,
                 live: 0,
             })?;
-        let (mut bits, mut first) = (0u64, 0u32);
+        let (mut bits, mut first) = (0u128, 0u32);
         let mut at = offset;
         while at < end {
             // Each piece starts on a word at or before `at` and spans at most
@@ -1990,11 +2063,11 @@ impl WgpuContext {
         buf: &wgpu::Buffer,
         offset: u64,
         len: u64,
-    ) -> Result<(Vec<u8>, u64, u32), OjasError> {
+    ) -> Result<(Vec<u8>, u128, u32), OjasError> {
         let start = offset & !3;
         let end = (offset + len).div_ceil(4) * 4;
         let span = end - start;
-        let stage_bytes = span + 16;
+        let stage_bytes = span + HOLD_SLOT_BYTES;
         let staging = self.staging(stage_bytes)?;
         let (hold_pipe, hold_group) = self.hold()?;
         let mut lease = self.inner.slots.lease()?;
@@ -2026,7 +2099,13 @@ impl WgpuContext {
                 pass.set_bind_group(0, &hold_group, &[at]);
                 pass.dispatch_workgroups(1, 1, 1);
             }
-            encoder.copy_buffer_to_buffer(&self.inner.held, lease.offset(), &staging, span, 16);
+            encoder.copy_buffer_to_buffer(
+                &self.inner.held,
+                lease.offset(),
+                &staging,
+                span,
+                HOLD_SLOT_BYTES,
+            );
             let index = self.submit_locked(&mut rec);
             if index.is_some() {
                 lease.submitted();
@@ -2089,8 +2168,11 @@ impl WgpuContext {
                 u32::from_le_bytes(w)
             };
             let lo = (offset - start) as usize;
-            let bits = u64::from(word(0)) | (u64::from(word(1)) << 32);
-            (view[lo..lo + len as usize].to_vec(), bits, word(2))
+            let bits = u128::from(word(0))
+                | (u128::from(word(1)) << 32)
+                | (u128::from(word(2)) << 64)
+                | (u128::from(word(3)) << 96);
+            (view[lo..lo + len as usize].to_vec(), bits, word(4))
         };
         staging.unmap();
         // The host has the pair: only now is the slot free to hand out again.
@@ -2125,7 +2207,7 @@ impl WgpuContext {
 
     /// [`Self::sync`] handing the fault mask and first op (+ 1) it observed
     /// to the caller, who reports them; nothing is recorded.
-    pub(crate) fn sync_observed(&self) -> Result<(u64, u32), OjasError> {
+    pub(crate) fn sync_observed(&self) -> Result<(u128, u32), OjasError> {
         let (_, bits, first) = self.read_observing(&self.inner.fault, 0, 0)?;
         Ok((bits, first))
     }
@@ -2185,13 +2267,13 @@ impl WgpuContext {
     /// fault id (index plus one) of the first of them, 0 when none. Only
     /// the boundaries that return no mask (and failed reads) put anything
     /// here; a read that hands its mask to its caller does not.
-    pub(crate) fn take_faults(&self) -> (u64, u32) {
+    pub(crate) fn take_faults(&self) -> (u128, u32) {
         self.inner.faults.take()
     }
 
     /// Defer a mask a caller observed through [`Self::read_observing`] but
     /// cannot report (its own read failed afterwards) to the shared pair.
-    pub(crate) fn defer_faults(&self, bits: u64, first: u32) {
+    pub(crate) fn defer_faults(&self, bits: u128, first: u32) {
         self.inner.faults.record(bits, first);
     }
 
@@ -2311,7 +2393,7 @@ fn read_piece(max_buffer_size: u64) -> u64 {
     } else {
         cap.next_power_of_two() / 2
     };
-    stage.max(STAGING_MIN_BYTES) - 16
+    stage.max(STAGING_MIN_BYTES) - HOLD_SLOT_BYTES
 }
 
 /// Slots of `stride` bytes the parameter ring has on a device whose buffers
@@ -3013,7 +3095,7 @@ mod tests {
             ..wgpu::Limits::default()
         };
         let ctx = WgpuContext::open_capped(&cap).expect("wgpu adapter");
-        assert_eq!(read_piece(MAX), MAX - 16);
+        assert_eq!(read_piece(MAX), MAX - HOLD_SLOT_BYTES);
         let bytes: Vec<u8> = (0..MAX as usize)
             .map(|i| (i * 31 + i / 251) as u8)
             .collect();
@@ -3046,16 +3128,16 @@ mod tests {
     /// [`READ_STAGING_BYTES`], less the 16 fault bytes.
     #[test]
     fn a_read_piece_fits_the_limit_and_the_staging_cap() {
-        assert_eq!(read_piece(u64::MAX), READ_STAGING_BYTES - 16);
-        assert_eq!(read_piece(1 << 30), READ_STAGING_BYTES - 16);
-        assert_eq!(read_piece((1 << 20) + 5), (1 << 20) - 16);
-        assert_eq!(read_piece(3 << 10), (2 << 10) - 16);
+        assert_eq!(read_piece(u64::MAX), READ_STAGING_BYTES - HOLD_SLOT_BYTES);
+        assert_eq!(read_piece(1 << 30), READ_STAGING_BYTES - HOLD_SLOT_BYTES);
+        assert_eq!(read_piece((1 << 20) + 5), (1 << 20) - HOLD_SLOT_BYTES);
+        assert_eq!(read_piece(3 << 10), (2 << 10) - HOLD_SLOT_BYTES);
         const { assert!(READ_STAGING_BYTES <= STAGING_CACHE_BYTES) };
         for max in [1u64 << 10, 3 << 10, 1 << 20, (1 << 28) + 12, u64::MAX] {
             let piece = read_piece(max);
             assert_eq!(piece % 4, 0, "{max}");
             assert!(
-                staging_size(piece + 16) <= max.min(READ_STAGING_BYTES),
+                staging_size(piece + HOLD_SLOT_BYTES) <= max.min(READ_STAGING_BYTES),
                 "{max}"
             );
         }
@@ -3150,8 +3232,8 @@ mod tests {
     fn a_single_thread_reports_a_fault_once_and_edge_ids_survive() {
         let faults = Faults::default();
         assert_eq!(faults.take(), (0, 0));
-        faults.record(1 << 63, 64);
-        assert_eq!(faults.take(), (1 << 63, 64));
+        faults.record(1 << 127, 128);
+        assert_eq!(faults.take(), (1 << 127, 128));
         assert_eq!(faults.take(), (0, 0), "reported once");
         faults.record(0b101, 3);
         faults.record(0b010, 2);
@@ -3167,10 +3249,11 @@ mod tests {
         assert_eq!(normalize_fault_words(0, 5), (1 << 4, 5));
         assert_eq!(normalize_fault_words(1 << 2, 5), ((1 << 2) | (1 << 4), 5));
         assert_eq!(normalize_fault_words(0, 64), (1 << 63, 64));
+        assert_eq!(normalize_fault_words(0, 128), (1 << 127, 128));
         assert_eq!(normalize_fault_words(0b1100, 0), (0b1100, 3));
         // A first op past the mask is a corrupted word: kept for the caller.
-        assert_eq!(normalize_fault_words(0, 65), (0, 65));
-        assert_eq!(normalize_fault_words(1, 65), (1, 65));
+        assert_eq!(normalize_fault_words(0, 129), (0, 129));
+        assert_eq!(normalize_fault_words(1, 129), (1, 129));
     }
 
     #[test]
@@ -3194,26 +3277,26 @@ mod tests {
             let raisers: Vec<_> = (0..8u32)
                 .map(|i| {
                     let f = Arc::clone(&faults);
-                    std::thread::spawn(move || f.record(1u64 << (i * 8), i * 8 + 1))
+                    std::thread::spawn(move || f.record(1u128 << (i * 16), i * 16 + 1))
                 })
                 .collect();
             for r in raisers {
                 r.join().unwrap();
             }
             done.store(true, Ordering::Release);
-            let mut reports: Vec<(u64, u32)> =
+            let mut reports: Vec<(u128, u32)> =
                 takers.into_iter().flat_map(|t| t.join().unwrap()).collect();
             reports.push(faults.take());
-            let mut union = 0u64;
+            let mut union = 0u128;
             for (bits, first) in reports {
                 assert_eq!(bits == 0, first == 0, "torn pair ({bits:#x}, {first})");
                 if first != 0 {
-                    assert_ne!(bits & (1u64 << (first - 1)), 0, "{first} not in {bits:#x}");
+                    assert_ne!(bits & (1u128 << (first - 1)), 0, "{first} not in {bits:#x}");
                 }
                 assert_eq!(union & bits, 0, "bits {bits:#x} reported twice");
                 union |= bits;
             }
-            let want: u64 = (0..8u32).fold(0, |m, i| m | 1u64 << (i * 8));
+            let want: u128 = (0..8u32).fold(0, |m, i| m | 1u128 << (i * 16));
             assert_eq!(union, want, "a raised fault was never reported");
         }
     }
@@ -3392,6 +3475,39 @@ mod tests {
                 "round {round}: {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn coop_matrix_config_selection_requires_feature_and_8x8x8_f32() {
+        let f32_8 = wgpu::CooperativeMatrixProperties {
+            m_size: 8,
+            n_size: 8,
+            k_size: 8,
+            ab_type: wgpu::CooperativeScalarType::F32,
+            cr_type: wgpu::CooperativeScalarType::F32,
+            saturating_accumulation: false,
+        };
+        let f16_8 = wgpu::CooperativeMatrixProperties {
+            ab_type: wgpu::CooperativeScalarType::F16,
+            cr_type: wgpu::CooperativeScalarType::F32,
+            ..f32_8
+        };
+        let f32_16 = wgpu::CooperativeMatrixProperties {
+            m_size: 16,
+            n_size: 16,
+            k_size: 16,
+            ..f32_8
+        };
+        let f32_sat = wgpu::CooperativeMatrixProperties {
+            saturating_accumulation: true,
+            ..f32_8
+        };
+        let feat = wgpu::Features::EXPERIMENTAL_COOPERATIVE_MATRIX;
+
+        assert!(!has_coop_matrix_f32_8x8(wgpu::Features::empty(), &[f32_8]));
+        assert!(!has_coop_matrix_f32_8x8(feat, &[]));
+        assert!(!has_coop_matrix_f32_8x8(feat, &[f16_8, f32_16, f32_sat]));
+        assert!(has_coop_matrix_f32_8x8(feat, &[f16_8, f32_8]));
     }
 }
 

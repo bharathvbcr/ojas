@@ -179,7 +179,8 @@ fn run(be: &CpuBackend, ops: &Operands) -> Products {
 }
 
 /// The chain a Fast product of `macs` multiply-adds runs, where the order is
-/// fixed: `None` for a macOS whole call, which is Accelerate's.
+/// fixed: `None` for a vendor-BLAS whole call (Accelerate on macOS, CBLAS
+/// with `--features cblas`).
 fn expected_chain(macs: usize) -> Option<Chain> {
     if macs < FAST_WHOLE_CALL_MACS {
         Some(if FMA_COMPILED {
@@ -187,7 +188,7 @@ fn expected_chain(macs: usize) -> Option<Chain> {
         } else {
             Chain::Plain
         })
-    } else if cfg!(target_os = "macos") {
+    } else if cfg!(any(target_os = "macos", feature = "cblas")) {
         None
     } else {
         Some(Chain::Fma)
