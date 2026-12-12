@@ -70,10 +70,12 @@ fn long_sequences_match_cpu() {
 
 #[test]
 fn every_head_dim_up_to_the_limit_matches_cpu() {
-    // Supported widths 16/32/64/128 and dims padded up to them.
-    for (i, &d) in [1usize, 3, 13, 16, 24, 32, 48, 63, 64, 80, 100, 127, 128]
-        .iter()
-        .enumerate()
+    // Supported widths 16/32/64/128/256 and dims padded up to them.
+    for (i, &d) in [
+        1usize, 3, 13, 16, 24, 32, 48, 63, 64, 80, 100, 127, 128, 192, 256,
+    ]
+    .iter()
+    .enumerate()
     {
         parity("dim", [1, 2, 33, d], 6200 + 10 * i as u64);
     }
