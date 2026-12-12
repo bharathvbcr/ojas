@@ -348,7 +348,7 @@ where
         tape.backward(loss_var).map_err(core_err)?;
         let mut extracted: Vec<Option<Tensor>> = Vec::with_capacity(self.trainable_indices.len());
         for &idx in &self.trainable_indices {
-            extracted.push(tape.take_grad(param_vars[idx]));
+            extracted.push(tape.take_grad(param_vars[idx]).map_err(core_err)?.present());
         }
         // Release every handle the tape holds on `self.params` before returning.
         tape.clear();

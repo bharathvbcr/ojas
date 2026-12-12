@@ -47,7 +47,7 @@ fn sample_batch(budget: &Budget, b: usize, pixels: usize, label: u32) -> ImageTe
     ImageTensorBatch {
         index: 0,
         sample_indices: (0..b as u32).collect(),
-        images: Tensor::randn_seeded(&[b, pixels], 1, budget).unwrap(),
+        images: Tensor::randn_seeded(&[b, pixels], 1, 0, budget).unwrap(),
         labels: Tensor::from_u32(&vec![label; b], &[b], budget).unwrap(),
     }
 }

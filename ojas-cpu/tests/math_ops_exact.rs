@@ -25,18 +25,18 @@ fn tensor_constructors_are_deterministic_and_budgeted() {
     assert_eq!(ones.shape(), &[3, 4]);
     assert!(ones.f32_slice().expect("f32").iter().all(|&v| v == 1.0));
 
-    let u1 = Tensor::rand_seeded(&[64], 42, &budget).expect("rand_seeded");
-    let u2 = Tensor::rand_seeded(&[64], 42, &budget).expect("rand_seeded");
-    let u3 = Tensor::rand_seeded(&[64], 43, &budget).expect("rand_seeded");
+    let u1 = Tensor::rand_seeded(&[64], 42, 0, &budget).expect("rand_seeded");
+    let u2 = Tensor::rand_seeded(&[64], 42, 0, &budget).expect("rand_seeded");
+    let u3 = Tensor::rand_seeded(&[64], 43, 0, &budget).expect("rand_seeded");
     assert_eq!(bits(&u1), bits(&u2));
     assert_ne!(bits(&u1), bits(&u3));
     for &v in u1.f32_slice().expect("f32") {
         assert!((0.0..1.0).contains(&v), "rand_seeded out of [0,1): {v}");
     }
 
-    let n1 = Tensor::randn_seeded(&[512], 7, &budget).expect("randn_seeded");
-    let n2 = Tensor::randn_seeded(&[512], 7, &budget).expect("randn_seeded");
-    let n3 = Tensor::randn_seeded(&[512], 8, &budget).expect("randn_seeded");
+    let n1 = Tensor::randn_seeded(&[512], 7, 0, &budget).expect("randn_seeded");
+    let n2 = Tensor::randn_seeded(&[512], 7, 0, &budget).expect("randn_seeded");
+    let n3 = Tensor::randn_seeded(&[512], 8, 0, &budget).expect("randn_seeded");
     assert_eq!(bits(&n1), bits(&n2));
     assert_ne!(bits(&n1), bits(&n3));
     let vals = n1.f32_slice().expect("f32");
@@ -59,11 +59,11 @@ fn tensor_constructors_are_deterministic_and_budgeted() {
         Err(OjasError::CapacityExceeded { .. })
     ));
     assert!(matches!(
-        Tensor::rand_seeded(&[8], 1, &tiny),
+        Tensor::rand_seeded(&[8], 1, 0, &tiny),
         Err(OjasError::CapacityExceeded { .. })
     ));
     assert!(matches!(
-        Tensor::randn_seeded(&[8], 1, &tiny),
+        Tensor::randn_seeded(&[8], 1, 0, &tiny),
         Err(OjasError::CapacityExceeded { .. })
     ));
 }
@@ -74,7 +74,7 @@ fn new_cpu_ops_are_bit_identical_across_thread_counts() {
     let b4 = backend(4);
 
     let shape = &[17, 23];
-    let a = Tensor::randn_seeded(shape, 101, b1.budget()).expect("a");
+    let a = Tensor::randn_seeded(shape, 101, 0, b1.budget()).expect("a");
     let pos_a = Tensor::from_f32(
         &a.f32_slice()
             .expect("f32")
@@ -86,7 +86,7 @@ fn new_cpu_ops_are_bit_identical_across_thread_counts() {
     )
     .expect("pos_a");
     let b = Tensor::from_f32(
-        &Tensor::randn_seeded(shape, 202, b1.budget())
+        &Tensor::randn_seeded(shape, 202, 0, b1.budget())
             .expect("b")
             .f32_slice()
             .expect("f32")
@@ -97,14 +97,14 @@ fn new_cpu_ops_are_bit_identical_across_thread_counts() {
         b1.budget(),
     )
     .expect("b");
-    let gy = Tensor::randn_seeded(shape, 303, b1.budget()).expect("gy");
+    let gy = Tensor::randn_seeded(shape, 303, 0, b1.budget()).expect("gy");
 
     assert_eq!(
         bits(&b1.sub_forward(&a, &b).expect("sub1")),
         bits(&b4.sub_forward(&a, &b).expect("sub4"))
     );
-    let (da1, db1) = b1.sub_backward(&gy).expect("sub_b1");
-    let (da4, db4) = b4.sub_backward(&gy).expect("sub_b4");
+    let (da1, db1) = b1.sub_backward(&a, &b, &gy).expect("sub_b1");
+    let (da4, db4) = b4.sub_backward(&a, &b, &gy).expect("sub_b4");
     assert_eq!(bits(&da1), bits(&da4));
     assert_eq!(bits(&db1), bits(&db4));
 
@@ -153,13 +153,13 @@ fn new_cpu_ops_are_bit_identical_across_thread_counts() {
         bits(&b4.log_backward(&pos_a, &gy).expect("log_b4"))
     );
 
+    let (drop1, mask1) = b1.dropout_forward(&a, 0.3, 999, 0).expect("drop1");
+    let (drop4, mask4) = b4.dropout_forward(&a, 0.3, 999, 0).expect("drop4");
+    assert_eq!(bits(&drop1), bits(&drop4));
+    assert_eq!(bits(&mask1), bits(&mask4));
     assert_eq!(
-        bits(&b1.dropout_forward(&a, 0.3, 999).expect("drop1")),
-        bits(&b4.dropout_forward(&a, 0.3, 999).expect("drop4"))
-    );
-    assert_eq!(
-        bits(&b1.dropout_backward(&gy, 0.3, 999).expect("drop_b1")),
-        bits(&b4.dropout_backward(&gy, 0.3, 999).expect("drop_b4"))
+        bits(&b1.dropout_backward(&mask1, &gy).expect("drop_b1")),
+        bits(&b4.dropout_backward(&mask4, &gy).expect("drop_b4"))
     );
 
     assert_eq!(
@@ -205,11 +205,11 @@ fn new_cpu_ops_refuse_invalid_domains_and_params() {
         Err(OjasError::NonFinite { .. })
     ));
     assert!(matches!(
-        b.dropout_forward(&ones, 1.0, 0),
+        b.dropout_forward(&ones, 1.0, 0, 0),
         Err(OjasError::OutOfRange { .. })
     ));
     assert!(matches!(
-        b.dropout_forward(&ones, -0.1, 0),
+        b.dropout_forward(&ones, -0.1, 0, 0),
         Err(OjasError::OutOfRange { .. })
     ));
     assert!(matches!(

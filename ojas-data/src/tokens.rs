@@ -7,8 +7,10 @@
 //! [`TokenBin::open`] and the `open_*` helpers open a path. Both refuse
 //! anything but a regular file.
 
+use crate::bpe::{Bpe, ENDOFTEXT};
 use crate::error::DataError;
 use std::fs::File;
+use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::Path;
 
 pub const FINEWEB_MAGIC: i32 = 20240520;
@@ -35,8 +37,14 @@ impl TokenWidth {
 }
 
 #[derive(Debug)]
+enum TokenBacking {
+    File(File),
+    Memory(Vec<u8>),
+}
+
+#[derive(Debug)]
 pub struct TokenBin {
-    file: File,
+    backing: TokenBacking,
     /// Byte offset of token 0.
     data_offset: u64,
     len_tokens: u64,
@@ -60,6 +68,36 @@ pub enum BinLayout {
 }
 
 impl TokenBin {
+    /// Construct an in-memory `u16` token bin without disk I/O.
+    pub fn from_u16(tokens: impl AsRef<[u16]>) -> Self {
+        let tokens = tokens.as_ref();
+        let mut bytes = Vec::with_capacity(tokens.len() * 2);
+        for &t in tokens {
+            bytes.extend_from_slice(&t.to_le_bytes());
+        }
+        Self {
+            backing: TokenBacking::Memory(bytes),
+            data_offset: 0,
+            len_tokens: tokens.len() as u64,
+            width: TokenWidth::U16,
+        }
+    }
+
+    /// Construct an in-memory `u32` token bin without disk I/O.
+    pub fn from_u32(tokens: impl AsRef<[u32]>) -> Self {
+        let tokens = tokens.as_ref();
+        let mut bytes = Vec::with_capacity(tokens.len() * 4);
+        for &t in tokens {
+            bytes.extend_from_slice(&t.to_le_bytes());
+        }
+        Self {
+            backing: TokenBacking::Memory(bytes),
+            data_offset: 0,
+            len_tokens: tokens.len() as u64,
+            width: TokenWidth::U32,
+        }
+    }
+
     /// Headerless `u16` little-endian stream. An odd file length is an error.
     /// The first even prefix is not returned.
     pub fn open_headerless(path: &Path) -> Result<Self, DataError> {
@@ -130,7 +168,7 @@ impl TokenBin {
                     )));
                 }
                 Ok(Self {
-                    file,
+                    backing: TokenBacking::File(file),
                     data_offset: 0,
                     len_tokens: len / bpt,
                     width,
@@ -199,7 +237,7 @@ impl TokenBin {
             )));
         }
         Ok(Self {
-            file,
+            backing: TokenBacking::File(file),
             data_offset: FINEWEB_HEADER_BYTES,
             len_tokens: count_u,
             width,
@@ -292,14 +330,28 @@ impl TokenBin {
             .len()
             .checked_mul(bpt)
             .ok_or_else(|| DataError::new("window byte length overflows"))?;
-        raw.clear();
-        raw.try_reserve_exact(nbytes)
-            .map_err(|_| DataError::new(format!("allocation of {nbytes} bytes refused")))?;
-        raw.resize(nbytes, 0);
-        read_exact_at(&self.file, raw, byte_off)
-            .map_err(|e| DataError::new(format!("token read: {e}")))?;
+        let slice: &[u8] = match &self.backing {
+            TokenBacking::File(file) => {
+                raw.clear();
+                raw.try_reserve_exact(nbytes)
+                    .map_err(|_| DataError::new(format!("allocation of {nbytes} bytes refused")))?;
+                raw.resize(nbytes, 0);
+                read_exact_at(file, raw, byte_off)
+                    .map_err(|e| DataError::new(format!("token read: {e}")))?;
+                raw.as_slice()
+            }
+            TokenBacking::Memory(buf) => {
+                let start = usize::try_from(byte_off)
+                    .map_err(|_| DataError::new("token byte offset overflows"))?;
+                let end = start
+                    .checked_add(nbytes)
+                    .ok_or_else(|| DataError::new("window byte length overflows"))?;
+                buf.get(start..end)
+                    .ok_or_else(|| DataError::new("token read: unexpected eof"))?
+            }
+        };
 
-        for (i, (word, slot)) in raw.chunks_exact(bpt).zip(dst.iter_mut()).enumerate() {
+        for (i, (word, slot)) in slice.chunks_exact(bpt).zip(dst.iter_mut()).enumerate() {
             let val = match self.width {
                 TokenWidth::U16 => u32::from(u16::from_le_bytes([word[0], word[1]])),
                 TokenWidth::U32 => u32::from_le_bytes([word[0], word[1], word[2], word[3]]),
@@ -308,6 +360,266 @@ impl TokenBin {
         }
         Ok(())
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WriterFormat {
+    Headerless,
+    FineWeb,
+}
+
+/// Streaming writer for headerless and FineWeb token shards.
+///
+/// For FineWeb shards, a 1,024-byte (`FINEWEB_HEADER_BYTES`) placeholder header
+/// is written on creation and finalized with the matching magic, version, and
+/// final `i32` token count on [`TokenBinWriter::finish`].
+#[derive(Debug)]
+pub struct TokenBinWriter {
+    writer: BufWriter<File>,
+    format: WriterFormat,
+    width: TokenWidth,
+    len_tokens: u64,
+}
+
+impl TokenBinWriter {
+    /// Create a headerless little-endian `u16` token shard writer.
+    pub fn create_headerless_u16(path: &Path) -> Result<Self, DataError> {
+        Self::create_headerless(path, TokenWidth::U16)
+    }
+
+    /// Create a headerless little-endian `u32` token shard writer.
+    pub fn create_headerless_u32(path: &Path) -> Result<Self, DataError> {
+        Self::create_headerless(path, TokenWidth::U32)
+    }
+
+    /// Create a headerless little-endian token shard writer with the given [`TokenWidth`].
+    pub fn create_headerless(path: &Path, width: TokenWidth) -> Result<Self, DataError> {
+        Self::create_inner(path, WriterFormat::Headerless, width)
+    }
+
+    /// Create a FineWeb `u16` token shard writer (magic [`FINEWEB_MAGIC`], version 1).
+    pub fn create_fineweb_u16(path: &Path) -> Result<Self, DataError> {
+        Self::create_fineweb(path, TokenWidth::U16)
+    }
+
+    /// Create a FineWeb `u32` token shard writer (magic [`FINEWEB_U32_MAGIC`], version 7).
+    pub fn create_fineweb_u32(path: &Path) -> Result<Self, DataError> {
+        Self::create_fineweb(path, TokenWidth::U32)
+    }
+
+    /// Create a FineWeb token shard writer with the given [`TokenWidth`].
+    pub fn create_fineweb(path: &Path, width: TokenWidth) -> Result<Self, DataError> {
+        Self::create_inner(path, WriterFormat::FineWeb, width)
+    }
+
+    fn create_inner(
+        path: &Path,
+        format: WriterFormat,
+        width: TokenWidth,
+    ) -> Result<Self, DataError> {
+        let what = path.display();
+        let file = File::create(path).map_err(|e| DataError::new(format!("{what}: {e}")))?;
+        let mut writer = BufWriter::new(file);
+        if format == WriterFormat::FineWeb {
+            let placeholder = [0u8; FINEWEB_HEADER_BYTES as usize];
+            writer
+                .write_all(&placeholder)
+                .map_err(|e| DataError::new(format!("{what}: header: {e}")))?;
+        }
+        Ok(Self {
+            writer,
+            format,
+            width,
+            len_tokens: 0,
+        })
+    }
+
+    /// Number of tokens written so far.
+    pub fn len(&self) -> u64 {
+        self.len_tokens
+    }
+
+    /// Returns `true` if no tokens have been written yet.
+    pub fn is_empty(&self) -> bool {
+        self.len_tokens == 0
+    }
+
+    /// Token width of this shard.
+    pub fn token_width(&self) -> TokenWidth {
+        self.width
+    }
+
+    fn check_count_add(&self, add: usize) -> Result<u64, DataError> {
+        let add_u64 =
+            u64::try_from(add).map_err(|_| DataError::new("token count exceeds u64::MAX"))?;
+        let next = self
+            .len_tokens
+            .checked_add(add_u64)
+            .ok_or_else(|| DataError::new("token count overflows u64"))?;
+        if self.format == WriterFormat::FineWeb && next > i32::MAX as u64 {
+            return Err(DataError::new(format!(
+                "FineWeb token count {next} exceeds i32::MAX ({})",
+                i32::MAX
+            )));
+        }
+        Ok(next)
+    }
+
+    /// Write a slice of `u16` tokens into the shard.
+    ///
+    /// When writing to a [`TokenWidth::U32`] shard, tokens are losslessly widened.
+    pub fn write_u16(&mut self, tokens: &[u16]) -> Result<(), DataError> {
+        let next = self.check_count_add(tokens.len())?;
+        match self.width {
+            TokenWidth::U16 => {
+                for &t in tokens {
+                    self.writer
+                        .write_all(&t.to_le_bytes())
+                        .map_err(|e| DataError::new(format!("token write: {e}")))?;
+                }
+            }
+            TokenWidth::U32 => {
+                for &t in tokens {
+                    self.writer
+                        .write_all(&u32::from(t).to_le_bytes())
+                        .map_err(|e| DataError::new(format!("token write: {e}")))?;
+                }
+            }
+        }
+        self.len_tokens = next;
+        Ok(())
+    }
+
+    /// Write a slice of `u32` tokens into the shard.
+    ///
+    /// When writing to a [`TokenWidth::U16`] shard, any token exceeding `u16::MAX`
+    /// (`65,535`) is rejected before any bytes are written so values never silently truncate.
+    pub fn write_u32(&mut self, tokens: &[u32]) -> Result<(), DataError> {
+        let next = self.check_count_add(tokens.len())?;
+        match self.width {
+            TokenWidth::U16 => {
+                for (i, &t) in tokens.iter().enumerate() {
+                    if u16::try_from(t).is_err() {
+                        let at = self.len_tokens + i as u64;
+                        return Err(DataError::new(format!(
+                            "token {t} at index {at} exceeds u16::MAX (65535)"
+                        )));
+                    }
+                }
+                for &t in tokens {
+                    self.writer
+                        .write_all(&(t as u16).to_le_bytes())
+                        .map_err(|e| DataError::new(format!("token write: {e}")))?;
+                }
+            }
+            TokenWidth::U32 => {
+                for &t in tokens {
+                    self.writer
+                        .write_all(&t.to_le_bytes())
+                        .map_err(|e| DataError::new(format!("token write: {e}")))?;
+                }
+            }
+        }
+        self.len_tokens = next;
+        Ok(())
+    }
+
+    /// Encode `text` with [`Bpe::encode_ordinary`], optionally append [`ENDOFTEXT`],
+    /// and write the resulting token IDs into the shard.
+    ///
+    /// Returns the number of tokens written.
+    pub fn write_text(
+        &mut self,
+        bpe: &Bpe,
+        text: &str,
+        append_eot: bool,
+    ) -> Result<usize, DataError> {
+        let mut ids = bpe.encode_ordinary(text)?;
+        if append_eot {
+            let eot = bpe
+                .piece_id(ENDOFTEXT)
+                .ok_or_else(|| DataError::new(format!("vocabulary has no {ENDOFTEXT} piece")))?;
+            ids.push(eot);
+        }
+        self.write_u32(&ids)?;
+        Ok(ids.len())
+    }
+
+    /// Flush all buffered bytes and finalize the shard header (for FineWeb shards).
+    ///
+    /// Returns the total number of tokens written.
+    pub fn finish(mut self) -> Result<u64, DataError> {
+        self.writer
+            .flush()
+            .map_err(|e| DataError::new(format!("token flush: {e}")))?;
+        if self.format == WriterFormat::FineWeb {
+            let header = build_fineweb_header(self.width, self.len_tokens)?;
+            let mut file = self
+                .writer
+                .into_inner()
+                .map_err(|e| DataError::new(format!("token flush: {}", e.error())))?;
+            file.seek(SeekFrom::Start(0))
+                .map_err(|e| DataError::new(format!("header seek: {e}")))?;
+            file.write_all(&header)
+                .map_err(|e| DataError::new(format!("header write: {e}")))?;
+            file.flush()
+                .map_err(|e| DataError::new(format!("header flush: {e}")))?;
+        }
+        Ok(self.len_tokens)
+    }
+}
+
+fn build_fineweb_header(
+    width: TokenWidth,
+    count: u64,
+) -> Result<[u8; FINEWEB_HEADER_BYTES as usize], DataError> {
+    let count_i32 = i32::try_from(count).map_err(|_| {
+        DataError::new(format!(
+            "FineWeb token count {count} exceeds i32::MAX ({})",
+            i32::MAX
+        ))
+    })?;
+    let (magic, version) = match width {
+        TokenWidth::U16 => (FINEWEB_MAGIC, FINEWEB_VERSION),
+        TokenWidth::U32 => (FINEWEB_U32_MAGIC, FINEWEB_U32_VERSION),
+    };
+    let mut header = [0u8; FINEWEB_HEADER_BYTES as usize];
+    header[0..4].copy_from_slice(&magic.to_le_bytes());
+    header[4..8].copy_from_slice(&version.to_le_bytes());
+    header[8..12].copy_from_slice(&count_i32.to_le_bytes());
+    Ok(header)
+}
+
+/// Write a headerless little-endian `u16` token shard to `path`.
+pub fn write_headerless_u16(path: &Path, tokens: &[u16]) -> Result<(), DataError> {
+    let mut w = TokenBinWriter::create_headerless_u16(path)?;
+    w.write_u16(tokens)?;
+    w.finish()?;
+    Ok(())
+}
+
+/// Write a headerless little-endian `u32` token shard to `path`.
+pub fn write_headerless_u32(path: &Path, tokens: &[u32]) -> Result<(), DataError> {
+    let mut w = TokenBinWriter::create_headerless_u32(path)?;
+    w.write_u32(tokens)?;
+    w.finish()?;
+    Ok(())
+}
+
+/// Write a FineWeb `u16` token shard (1,024-byte header + tokens) to `path`.
+pub fn write_fineweb_u16(path: &Path, tokens: &[u16]) -> Result<(), DataError> {
+    let mut w = TokenBinWriter::create_fineweb_u16(path)?;
+    w.write_u16(tokens)?;
+    w.finish()?;
+    Ok(())
+}
+
+/// Write a FineWeb `u32` token shard (1,024-byte header + tokens) to `path`.
+pub fn write_fineweb_u32(path: &Path, tokens: &[u32]) -> Result<(), DataError> {
+    let mut w = TokenBinWriter::create_fineweb_u32(path)?;
+    w.write_u32(tokens)?;
+    w.finish()?;
+    Ok(())
 }
 
 fn read_i32(header: &[u8], index: usize) -> i32 {
@@ -824,5 +1136,203 @@ mod tests {
         )
         .unwrap();
         assert_eq!(bin.len(), 2);
+    }
+
+    #[test]
+    fn in_memory_from_u16_and_from_u32_window_reads() {
+        let mut rng = CounterRng::new(0xBEEF);
+        let u16_tokens: Vec<u16> = vec![0, 1, 42, 50_256, u16::MAX];
+        let bin16 = TokenBin::from_u16(&u16_tokens);
+        assert_eq!(bin16.token_width(), TokenWidth::U16);
+        assert_eq!(bin16.bytes_per_token(), 2);
+        check_windows(&bin16, &u16_tokens, &mut rng);
+
+        let mut widened = [0u32; 5];
+        bin16.read_into_u32(0, &mut widened).unwrap();
+        assert_eq!(widened, [0, 1, 42, 50_256, 65_535]);
+
+        let empty16 = TokenBin::from_u16([]);
+        assert!(empty16.is_empty());
+        assert_eq!(empty16.len(), 0);
+        empty16.read_into(0, &mut []).unwrap();
+        assert!(empty16.read_into(0, &mut [0u16]).is_err());
+
+        let u32_tokens: [u32; 5] = [0, 65_535, 65_536, 128_256, 248_320];
+        let bin32 = TokenBin::from_u32(u32_tokens);
+        assert_eq!(bin32.token_width(), TokenWidth::U32);
+        assert_eq!(bin32.bytes_per_token(), 4);
+        assert_eq!(bin32.len(), 5);
+
+        let mut got32 = [0u32; 3];
+        bin32.read_into_u32(2, &mut got32).unwrap();
+        assert_eq!(got32, [65_536, 128_256, 248_320]);
+
+        let mut got16 = [0u16; 2];
+        bin32.read_into(0, &mut got16).unwrap();
+        assert_eq!(got16, [0, 65_535]);
+
+        let err = bin32.read_into(2, &mut [0u16; 1]).unwrap_err();
+        assert!(err.detail().contains("65536"), "{err}");
+        assert!(err.detail().contains("exceeds u16::MAX"), "{err}");
+        assert!(bin32.read_into_u32(4, &mut [0u32; 2]).is_err());
+    }
+
+    #[test]
+    fn write_headerless_and_fineweb_roundtrips() {
+        let u16_tokens = [1u16, 2, 300, 50_256, u16::MAX];
+        let u32_tokens = [0u32, 65_535, 65_536, 128_256, 248_320];
+
+        let h16 = tmp("w-h16");
+        write_headerless_u16(&h16.0, &u16_tokens).unwrap();
+        let bin = TokenBin::open_headerless_u16(&h16.0).unwrap();
+        assert_eq!(bin.len(), u16_tokens.len() as u64);
+        let mut got16 = [0u16; 5];
+        bin.read_into(0, &mut got16).unwrap();
+        assert_eq!(got16, u16_tokens);
+
+        let h32 = tmp("w-h32");
+        write_headerless_u32(&h32.0, &u32_tokens).unwrap();
+        let bin = TokenBin::open_headerless_u32(&h32.0).unwrap();
+        assert_eq!(bin.len(), u32_tokens.len() as u64);
+        let mut got32 = [0u32; 5];
+        bin.read_into_u32(0, &mut got32).unwrap();
+        assert_eq!(got32, u32_tokens);
+
+        let fw16 = tmp("w-fw16");
+        write_fineweb_u16(&fw16.0, &u16_tokens).unwrap();
+        let meta = std::fs::metadata(&fw16.0).unwrap();
+        assert_eq!(
+            meta.len(),
+            FINEWEB_HEADER_BYTES + (u16_tokens.len() as u64) * 2
+        );
+        let bin = TokenBin::open_fineweb_u16(&fw16.0).unwrap();
+        assert_eq!(bin.len(), u16_tokens.len() as u64);
+        bin.read_into(0, &mut got16).unwrap();
+        assert_eq!(got16, u16_tokens);
+
+        let fw32 = tmp("w-fw32");
+        write_fineweb_u32(&fw32.0, &u32_tokens).unwrap();
+        let meta = std::fs::metadata(&fw32.0).unwrap();
+        assert_eq!(
+            meta.len(),
+            FINEWEB_HEADER_BYTES + (u32_tokens.len() as u64) * 4
+        );
+        let bin = TokenBin::open_fineweb_u32(&fw32.0).unwrap();
+        assert_eq!(bin.len(), u32_tokens.len() as u64);
+        bin.read_into_u32(0, &mut got32).unwrap();
+        assert_eq!(got32, u32_tokens);
+
+        // Streaming writer with multiple chunks and empty FineWeb shard
+        let fw_stream = tmp("w-fw-stream");
+        let mut w = TokenBinWriter::create_fineweb_u32(&fw_stream.0).unwrap();
+        assert!(w.is_empty());
+        assert_eq!(w.token_width(), TokenWidth::U32);
+        w.write_u16(&[10, 20]).unwrap();
+        w.write_u32(&[128_256]).unwrap();
+        assert_eq!(w.len(), 3);
+        assert_eq!(w.finish().unwrap(), 3);
+        let bin = TokenBin::open_fineweb(&fw_stream.0).unwrap();
+        assert_eq!(bin.token_width(), TokenWidth::U32);
+        let mut got_stream = [0u32; 3];
+        bin.read_into_u32(0, &mut got_stream).unwrap();
+        assert_eq!(got_stream, [10, 20, 128_256]);
+
+        let fw_empty = tmp("w-fw-empty");
+        write_fineweb_u16(&fw_empty.0, &[]).unwrap();
+        let bin = TokenBin::open_fineweb_u16(&fw_empty.0).unwrap();
+        assert!(bin.is_empty());
+    }
+
+    #[test]
+    fn writer_write_text_with_fixture_bpe_and_eot() {
+        let bpe = crate::bpe::fixture_bpe();
+        let path = tmp("w-bpe");
+        let mut w = TokenBinWriter::create_fineweb_u16(&path.0).unwrap();
+        let n1 = w.write_text(&bpe, "abc", false).unwrap();
+        let n2 = w.write_text(&bpe, "bc", false).unwrap();
+        assert_eq!(n1, 1);
+        assert_eq!(n2, 1);
+
+        // fixture_bpe has no <|endoftext|> piece, so append_eot=true must error cleanly
+        let err = w.write_text(&bpe, "a", true).unwrap_err();
+        assert!(err.detail().contains(ENDOFTEXT), "{err}");
+        assert_eq!(w.len(), 2);
+        assert_eq!(w.finish().unwrap(), 2);
+
+        let bin = TokenBin::open_fineweb_u16(&path.0).unwrap();
+        let mut got = [0u16; 2];
+        bin.read_into(0, &mut got).unwrap();
+        assert_eq!(got, [4, 5]);
+
+        // BPE with ENDOFTEXT appends its piece ID when append_eot=true
+        let bpe_eot = crate::bpe::BpeBuilder::new()
+            .token(0, "a")
+            .and_then(|b| b.token(1, "b"))
+            .and_then(|b| b.token(2, "c"))
+            .and_then(|b| b.token(3, "ab"))
+            .and_then(|b| b.token(4, "abc"))
+            .and_then(|b| b.token(5, ENDOFTEXT))
+            .and_then(|b| b.merge(0, 1, 0, 3))
+            .and_then(|b| b.merge(3, 2, 1, 4))
+            .unwrap()
+            .build()
+            .unwrap();
+        let path_eot = tmp("w-bpe-eot");
+        let mut w = TokenBinWriter::create_headerless_u16(&path_eot.0).unwrap();
+        let n = w.write_text(&bpe_eot, "abc", true).unwrap();
+        assert_eq!(n, 2);
+        w.finish().unwrap();
+
+        let bin = TokenBin::open_headerless_u16(&path_eot.0).unwrap();
+        let mut got_eot = [0u16; 2];
+        bin.read_into(0, &mut got_eot).unwrap();
+        assert_eq!(got_eot, [4, 5]);
+    }
+
+    #[test]
+    fn writer_rejects_u16_overflow_without_partial_write() {
+        let path = tmp("w-u16-ovf");
+        let mut w = TokenBinWriter::create_headerless_u16(&path.0).unwrap();
+        w.write_u32(&[1, 65_535]).unwrap();
+        let err = w.write_u32(&[42, 65_536, 99]).unwrap_err();
+        assert!(err.detail().contains("65536"), "{err}");
+        assert!(err.detail().contains("index 3"), "{err}");
+        assert!(err.detail().contains("exceeds u16::MAX"), "{err}");
+        // Previous valid tokens remain intact and rejected batch wrote nothing
+        assert_eq!(w.len(), 2);
+        assert_eq!(w.finish().unwrap(), 2);
+
+        let bin = TokenBin::open_headerless_u16(&path.0).unwrap();
+        let mut got = [0u16; 2];
+        bin.read_into(0, &mut got).unwrap();
+        assert_eq!(got, [1, 65_535]);
+    }
+
+    #[test]
+    fn writer_rejects_fineweb_count_over_i32_max() {
+        // Direct header builder boundary: i32::MAX succeeds, i32::MAX + 1 fails
+        let ok = build_fineweb_header(TokenWidth::U16, i32::MAX as u64).unwrap();
+        assert_eq!(read_i32(&ok, 0), FINEWEB_MAGIC);
+        assert_eq!(read_i32(&ok, 1), FINEWEB_VERSION);
+        assert_eq!(read_i32(&ok, 2), i32::MAX);
+
+        let err = build_fineweb_header(TokenWidth::U32, i32::MAX as u64 + 1).unwrap_err();
+        assert!(err.detail().contains("i32::MAX"), "{err}");
+
+        // Streaming writer refuses crossing i32::MAX on write_u16 and write_u32
+        let path = tmp("w-fw-max");
+        let mut w = TokenBinWriter::create_fineweb_u16(&path.0).unwrap();
+        w.len_tokens = i32::MAX as u64;
+        let err = w.write_u16(&[1]).unwrap_err();
+        assert!(err.detail().contains("i32::MAX"), "{err}");
+        let err = w.write_u32(&[1]).unwrap_err();
+        assert!(err.detail().contains("i32::MAX"), "{err}");
+
+        // Headerless writer is not bounded by i32::MAX
+        let hpath = tmp("w-h-over-i32");
+        let mut hw = TokenBinWriter::create_headerless_u16(&hpath.0).unwrap();
+        hw.len_tokens = i32::MAX as u64;
+        hw.write_u16(&[7]).unwrap();
+        assert_eq!(hw.len(), i32::MAX as u64 + 1);
     }
 }

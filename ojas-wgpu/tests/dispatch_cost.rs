@@ -397,6 +397,11 @@ fn a_nan_in_a_late_slot_group_is_found_and_scales_nothing() {
 /// goes on; the submit count rises with the bytes. Before: the third call
 /// returned `CapacityExceeded`.
 ///
+/// The op is `linear_bias_forward`, which widens its bf16 operands into
+/// job scratch (its bias is `F32`) and holds its matmul result there before
+/// the bias add. The bf16 `linear_forward` once used here unpacks its
+/// operands inline in the GEMM (#104) and allocates no scratch.
+///
 /// The cap is the original one, with `widen / 4` of slack over one call's
 /// scratch: two scratches can then sit in the recorder, and the next call's
 /// *output* is what the budget refuses. Both the scratch and the output
@@ -408,11 +413,12 @@ fn pending_scratch_that_outgrows_the_budget_triggers_a_submit() {
     use ojas_core::{Budget, DType};
     let (rows, k, n) = (256usize, 1024usize, 1024usize);
     const CALLS: usize = 8;
-    let widen = ((rows * k + n * k) * 4) as u64;
     let out = (rows * n * 4) as u64;
+    // One call's scratch: the widened x and w, and the matmul result.
+    let widen = ((rows * k + n * k) * 4) as u64 + out;
     // Bf16 operands, every output kept, and room for one call's widened
     // scratch and a little over: two calls' scratch does not fit.
-    let operands = ((rows * k + n * k) * 2) as u64;
+    let operands = ((rows * k + n * k) * 2 + n * 4) as u64;
     let cap = operands + CALLS as u64 * out + widen + widen / 4;
     let g = ojas_wgpu::WgpuBackend::open(Budget::new(cap)).expect("wgpu adapter");
     let bits = |seed: u64, shape: &[usize]| {
@@ -424,11 +430,14 @@ fn pending_scratch_that_outgrows_the_budget_triggers_a_submit() {
     };
     let x = bits(1, &[rows, k]);
     let w = bits(2, &[n, k]);
+    let bias = g
+        .upload(&Tensor::from_f32(&data(3, n), &[n], host_budget()).unwrap())
+        .unwrap();
     let before = g.context().stats();
     let mut ys = Vec::new();
     for i in 0..CALLS {
         ys.push(
-            g.linear_forward(&x, &w)
+            g.linear_bias_forward(&x, &w, &bias)
                 .unwrap_or_else(|e| panic!("call {i} of {CALLS}: {e}")),
         );
     }
@@ -436,7 +445,7 @@ fn pending_scratch_that_outgrows_the_budget_triggers_a_submit() {
     let after = g.context().stats();
     let submits = after.submits - before.submits;
     eprintln!(
-        "{CALLS} bf16 linear_forward: {submits} submits, {} dispatches",
+        "{CALLS} bf16 linear_bias_forward: {submits} submits, {} dispatches",
         after.dispatches - before.dispatches
     );
     assert!(

@@ -4,6 +4,6 @@
 //! implementation used across `ojas-train` and `ojas-model`.
 
 pub use ojas_train::optim::{
-    adamw_all_or_nothing, apply_all, check_all, AdamWEntry, DeviceAdamW, GradKnown, OptimError,
-    GRAD_ABS_LIMIT,
+    adamw_all_or_nothing, apply_all, apply_all_no_sync, check_all, check_all_metadata, AdamWEntry,
+    DeviceAdamW, GradKnown, OptimError, GRAD_ABS_LIMIT,
 };

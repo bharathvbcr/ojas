@@ -18,8 +18,10 @@ use ojas_train::lappi::recipe::OptimizerRecipe;
 use ojas_train::lappi::run_control::{MonotonicClock, WallClockCap};
 use ojas_train::lappi::schedule::LrSchedule;
 use ojas_train::lappi::step::BatchStepProvider;
-use ojas_train::lappi::trainer::{CheckpointPolicy, Hooks, ResumeState, TrainConfig, TrainResult};
-use ojas_train::{parameters_digest, train};
+use ojas_train::lappi::trainer::{
+    CheckpointPolicy, EpochSource, Hooks, ResumeState, TrainConfig, TrainResult,
+};
+use ojas_train::{parameters_digest, train, train_epochs};
 
 const N: usize = 96;
 const BATCH: usize = 8;
@@ -245,7 +247,8 @@ fn image_mlp_trains_with_more_than_256_classes_without_u8_cap() {
     let batches: Vec<Result<ImageTensorBatch, _>> = (0..4u64)
         .map(|idx| {
             let images =
-                Tensor::randn_seeded(&[BATCH_SZ, SMALL_PIXELS], 100 + idx, &batch_budget).unwrap();
+                Tensor::randn_seeded(&[BATCH_SZ, SMALL_PIXELS], 100 + idx, 0, &batch_budget)
+                    .unwrap();
             let labels_vec: Vec<u32> = (0..BATCH_SZ)
                 .map(|k| ((260 + idx as usize * BATCH_SZ + k) % BIG_CLASSES) as u32)
                 .collect();
@@ -270,4 +273,42 @@ fn image_mlp_trains_with_more_than_256_classes_without_u8_cap() {
     .unwrap();
     assert_eq!(res.optimizer_steps, 4);
     assert!(res.steps.iter().all(|s| s.loss.is_finite()));
+}
+
+/// The classifier's checkpoint records the seed, epoch and consumed digest it was cut at and its
+/// resume refuses any other, so a run of more than one epoch crosses each boundary only if the
+/// loop hands it the context the epoch-end checkpoint was written in (not the next epoch's).
+#[test]
+fn two_epochs_checkpointing_every_step_cross_the_boundary() {
+    let set = image_set();
+    let batch_budget = Budget::new(1 << 24);
+    let count = EpochBatches::new(&set, sampler_config(), 0, &batch_budget)
+        .unwrap()
+        .count() as u64;
+    let tmp = Tmp::new();
+    let mut cfg = config(
+        2 * count,
+        Some(CheckpointPolicy {
+            dir: tmp.0.join("checkpoints"),
+            every: 1,
+        }),
+    );
+    cfg.epochs = 2;
+    let mut p = ImageMlpModel::open(cpu(), spec()).unwrap();
+    let r = train_epochs(
+        &mut p,
+        |epoch| {
+            Ok(EpochSource {
+                batches: EpochBatches::new(&set, sampler_config(), epoch, &batch_budget)?,
+                count,
+            })
+        },
+        &cfg,
+        &MonotonicClock::new(),
+        None,
+        &mut Hooks::default(),
+    )
+    .unwrap_or_else(|e| panic!("train_epochs: {e}"));
+    assert_eq!(r.optimizer_steps, 2 * count);
+    assert_eq!(p.step_count(), 2 * count);
 }

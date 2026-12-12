@@ -1,84 +1,115 @@
 //! Elementwise math ops (`sub`, `div`, `pow`, `sqrt`, `exp`, `log`, seeded
-//! `dropout`) and regression losses (`mse_loss`, `huber_loss`) on the CPU.
+//! `dropout`) and regression losses (`mse_loss`, `l1_loss`, `huber_loss`).
 //!
-//! Every op computes intermediate arithmetic in `f64` and rounds once to `f32`,
-//! refusing any non-finite output via [`fill_rows`] / [`OjasError::NonFinite`].
-//! Reductions (`mse_loss_forward`, `huber_loss_forward`) accumulate in
-//! ascending index order in `f64`, and `dropout` uses a counter-based
-//! SplitMix64 keyed by `(seed, element_index)`, so every op is bit-identical
-//! across thread counts under [`ojas_core::Numerics::Exact`].
+//! Every op validates shapes and scalars through `ojas_core::*_dims`, refuses
+//! non-finite inputs or outputs with [`OjasError::NonFinite`], charges all
+//! buffers to `budget`, and produces bit-identical results across thread
+//! counts under [`ojas_core::Numerics::Exact`].
 
-use ojas_core::{Budget, OjasError, Tensor};
+use ojas_core::{
+    exp_exact, ln_exact, mix_seed_stream, pow_exact, splitmix64_counter, Budget, OjasError,
+    Scratch, Tensor,
+};
 
+use crate::pool::scoped;
 use crate::pool::Exec;
-use crate::validate::{alloc_f32, fill_rows};
+use crate::validate::{nonfinite, scanned_f32};
 
-/// Counter-based SplitMix64 uniform `[0, 1)` for `(seed, index)`.
-#[inline]
-fn dropout_u01(seed: u64, index: u64) -> f32 {
-    let mut z = seed
-        .wrapping_add(index.wrapping_mul(0x9e37_79b9_7f4a_7c15))
-        .wrapping_add(0x9e37_79b9_7f4a_7c15);
-    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    z ^= z >> 31;
-    const INV_2_24: f32 = 1.0 / ((1u32 << 24) as f32);
-    ((z >> 40) as u32 as f32) * INV_2_24
+const CHUNK: usize = 1 << 14;
+
+/// Run a per-element unary function across chunks, checking output finiteness.
+fn unary_map(
+    op: &'static str,
+    budget: &Budget,
+    exec: Exec<'_>,
+    shape: &[usize],
+    input: &[f32],
+    f: impl Fn(f32) -> f32 + Sync,
+) -> Result<Tensor, OjasError> {
+    let mut out = Scratch::<f32>::try_alloc(input.len(), budget)?;
+    scoped::chunks_into_n(
+        exec,
+        [out.as_mut_slice()],
+        input.len(),
+        [1],
+        CHUNK,
+        |range, [dst]| {
+            let src = &input[range];
+            for (d, &x) in dst.iter_mut().zip(src) {
+                *d = f(x);
+            }
+            Ok(())
+        },
+    )?;
+    scanned_f32(op, exec, out, shape)
+}
+
+/// Run a per-element binary function across chunks, checking output finiteness.
+fn binary_map(
+    op: &'static str,
+    budget: &Budget,
+    exec: Exec<'_>,
+    shape: &[usize],
+    a: &[f32],
+    b: &[f32],
+    f: impl Fn(f32, f32) -> f32 + Sync,
+) -> Result<Tensor, OjasError> {
+    let mut out = Scratch::<f32>::try_alloc(a.len(), budget)?;
+    scoped::chunks_into_n(
+        exec,
+        [out.as_mut_slice()],
+        a.len(),
+        [1],
+        CHUNK,
+        |range, [dst]| {
+            let sa = &a[range.clone()];
+            let sb = &b[range];
+            for ((d, &x), &y) in dst.iter_mut().zip(sa).zip(sb) {
+                *d = f(x, y);
+            }
+            Ok(())
+        },
+    )?;
+    scanned_f32(op, exec, out, shape)
 }
 
 pub(crate) fn sub_forward(
     op: &'static str,
     budget: &Budget,
     exec: Exec<'_>,
+    shape: &[usize],
     a: &[f32],
     b: &[f32],
-    out_shape: &[usize],
 ) -> Result<Tensor, OjasError> {
-    fill_rows(op, budget, exec, out_shape, a.len(), 1, |range, y| {
-        for (o, (&va, &vb)) in y.iter_mut().zip(a[range.clone()].iter().zip(&b[range])) {
-            *o = (f64::from(va) - f64::from(vb)) as f32;
-        }
-        Ok(())
-    })
+    binary_map(op, budget, exec, shape, a, b, |x, y| x - y)
 }
 
 pub(crate) fn sub_backward(
     op: &'static str,
     budget: &Budget,
     exec: Exec<'_>,
-    gy: &[f32],
-    out_shape: &[usize],
+    shape: &[usize],
+    grad_output: &[f32],
 ) -> Result<(Tensor, Tensor), OjasError> {
-    let da = fill_rows(op, budget, exec, out_shape, gy.len(), 1, |range, y| {
-        y.copy_from_slice(&gy[range]);
-        Ok(())
-    })?;
-    let db = fill_rows(op, budget, exec, out_shape, gy.len(), 1, |range, y| {
-        for (o, &g) in y.iter_mut().zip(&gy[range]) {
-            *o = -g;
-        }
-        Ok(())
-    })?;
-    Ok((da, db))
+    let ga = unary_map(op, budget, exec, shape, grad_output, |g| g)?;
+    let gb = unary_map(op, budget, exec, shape, grad_output, |g| -g)?;
+    Ok((ga, gb))
 }
 
 pub(crate) fn div_forward(
     op: &'static str,
     budget: &Budget,
     exec: Exec<'_>,
+    shape: &[usize],
     a: &[f32],
     b: &[f32],
-    out_shape: &[usize],
 ) -> Result<Tensor, OjasError> {
-    fill_rows(op, budget, exec, out_shape, a.len(), 1, |range, y| {
-        for (o, (&va, &vb)) in y.iter_mut().zip(a[range.clone()].iter().zip(&b[range])) {
-            let v = (f64::from(va) / f64::from(vb)) as f32;
-            if !v.is_finite() {
-                return Err(OjasError::NonFinite { op });
-            }
-            *o = v;
+    binary_map(op, budget, exec, shape, a, b, |x, y| {
+        if y == 0.0 {
+            f32::NAN
+        } else {
+            x / y
         }
-        Ok(())
     })
 }
 
@@ -86,84 +117,79 @@ pub(crate) fn div_backward(
     op: &'static str,
     budget: &Budget,
     exec: Exec<'_>,
+    shape: &[usize],
     a: &[f32],
     b: &[f32],
-    gy: &[f32],
-    out_shape: &[usize],
+    grad_output: &[f32],
 ) -> Result<(Tensor, Tensor), OjasError> {
-    let da = fill_rows(op, budget, exec, out_shape, a.len(), 1, |range, y| {
-        for (o, (&vb, &g)) in y.iter_mut().zip(b[range.clone()].iter().zip(&gy[range])) {
-            let v = (f64::from(g) / f64::from(vb)) as f32;
-            if !v.is_finite() {
-                return Err(OjasError::NonFinite { op });
+    let n = a.len();
+    let mut ga = Scratch::<f32>::try_alloc(n, budget)?;
+    let mut gb = Scratch::<f32>::try_alloc(n, budget)?;
+    scoped::chunks_into_n(
+        exec,
+        [ga.as_mut_slice(), gb.as_mut_slice()],
+        n,
+        [1, 1],
+        CHUNK,
+        |range, [dst_a, dst_b]| {
+            let sa = &a[range.clone()];
+            let sb = &b[range.clone()];
+            let sg = &grad_output[range];
+            for ((((da, db), &x), &y), &g) in dst_a
+                .iter_mut()
+                .zip(dst_b.iter_mut())
+                .zip(sa)
+                .zip(sb)
+                .zip(sg)
+            {
+                if y == 0.0 {
+                    *da = f32::NAN;
+                    *db = f32::NAN;
+                } else {
+                    let yd = f64::from(y);
+                    *da = (f64::from(g) / yd) as f32;
+                    *db = (-f64::from(g) * f64::from(x) / (yd * yd)) as f32;
+                }
             }
-            *o = v;
-        }
-        Ok(())
-    })?;
-    let db = fill_rows(op, budget, exec, out_shape, a.len(), 1, |range, y| {
-        for (o, ((&va, &vb), &g)) in y.iter_mut().zip(
-            a[range.clone()]
-                .iter()
-                .zip(&b[range.clone()])
-                .zip(&gy[range]),
-        ) {
-            let bf = f64::from(vb);
-            let v = (-f64::from(g) * f64::from(va) / (bf * bf)) as f32;
-            if !v.is_finite() {
-                return Err(OjasError::NonFinite { op });
-            }
-            *o = v;
-        }
-        Ok(())
-    })?;
-    Ok((da, db))
+            Ok(())
+        },
+    )?;
+    let ga = scanned_f32(op, exec, ga, shape)?;
+    let gb = scanned_f32(op, exec, gb, shape)?;
+    Ok((ga, gb))
 }
 
 pub(crate) fn pow_forward(
     op: &'static str,
     budget: &Budget,
     exec: Exec<'_>,
-    x: &[f32],
+    shape: &[usize],
+    input: &[f32],
     exponent: f32,
-    out_shape: &[usize],
 ) -> Result<Tensor, OjasError> {
-    let p = f64::from(exponent);
-    fill_rows(op, budget, exec, out_shape, x.len(), 1, |range, y| {
-        for (o, &vx) in y.iter_mut().zip(&x[range]) {
-            let v = f64::from(vx).powf(p) as f32;
-            if !v.is_finite() {
-                return Err(OjasError::NonFinite { op });
-            }
-            *o = v;
-        }
-        Ok(())
-    })
+    unary_map(op, budget, exec, shape, input, |x| pow_exact(x, exponent))
 }
 
 pub(crate) fn pow_backward(
     op: &'static str,
     budget: &Budget,
     exec: Exec<'_>,
-    x: &[f32],
-    gy: &[f32],
+    shape: &[usize],
+    input: &[f32],
+    grad_output: &[f32],
     exponent: f32,
-    out_shape: &[usize],
 ) -> Result<Tensor, OjasError> {
-    let p = f64::from(exponent);
-    fill_rows(op, budget, exec, out_shape, x.len(), 1, |range, y| {
-        for (o, (&vx, &g)) in y.iter_mut().zip(x[range.clone()].iter().zip(&gy[range])) {
-            let v = if p == 0.0 {
-                0.0f32
-            } else {
-                (f64::from(g) * p * f64::from(vx).powf(p - 1.0)) as f32
-            };
-            if !v.is_finite() {
-                return Err(OjasError::NonFinite { op });
-            }
-            *o = v;
+    binary_map(op, budget, exec, shape, input, grad_output, |x, g| {
+        if exponent == 0.0 {
+            0.0
+        } else if exponent == 1.0 {
+            g
+        } else if exponent == 2.0 {
+            (2.0 * f64::from(x) * f64::from(g)) as f32
+        } else {
+            let base = pow_exact(x, exponent - 1.0);
+            (f64::from(g) * f64::from(exponent) * f64::from(base)) as f32
         }
-        Ok(())
     })
 }
 
@@ -171,21 +197,15 @@ pub(crate) fn sqrt_forward(
     op: &'static str,
     budget: &Budget,
     exec: Exec<'_>,
-    x: &[f32],
-    out_shape: &[usize],
+    shape: &[usize],
+    input: &[f32],
 ) -> Result<Tensor, OjasError> {
-    fill_rows(op, budget, exec, out_shape, x.len(), 1, |range, y| {
-        for (o, &vx) in y.iter_mut().zip(&x[range]) {
-            if vx < 0.0 {
-                return Err(OjasError::NonFinite { op });
-            }
-            let v = f64::from(vx).sqrt() as f32;
-            if !v.is_finite() {
-                return Err(OjasError::NonFinite { op });
-            }
-            *o = v;
+    unary_map(op, budget, exec, shape, input, |x| {
+        if x < 0.0 {
+            f32::NAN
+        } else {
+            f64::from(x).sqrt() as f32
         }
-        Ok(())
     })
 }
 
@@ -193,22 +213,16 @@ pub(crate) fn sqrt_backward(
     op: &'static str,
     budget: &Budget,
     exec: Exec<'_>,
-    x: &[f32],
-    gy: &[f32],
-    out_shape: &[usize],
+    shape: &[usize],
+    output: &[f32],
+    grad_output: &[f32],
 ) -> Result<Tensor, OjasError> {
-    fill_rows(op, budget, exec, out_shape, x.len(), 1, |range, y| {
-        for (o, (&vx, &g)) in y.iter_mut().zip(x[range.clone()].iter().zip(&gy[range])) {
-            if vx <= 0.0 {
-                return Err(OjasError::NonFinite { op });
-            }
-            let v = (f64::from(g) / (2.0 * f64::from(vx).sqrt())) as f32;
-            if !v.is_finite() {
-                return Err(OjasError::NonFinite { op });
-            }
-            *o = v;
+    binary_map(op, budget, exec, shape, output, grad_output, |y, g| {
+        if y <= 0.0 {
+            f32::NAN
+        } else {
+            (f64::from(g) / (2.0 * f64::from(y))) as f32
         }
-        Ok(())
     })
 }
 
@@ -216,38 +230,22 @@ pub(crate) fn exp_forward(
     op: &'static str,
     budget: &Budget,
     exec: Exec<'_>,
-    x: &[f32],
-    out_shape: &[usize],
+    shape: &[usize],
+    input: &[f32],
 ) -> Result<Tensor, OjasError> {
-    fill_rows(op, budget, exec, out_shape, x.len(), 1, |range, y| {
-        for (o, &vx) in y.iter_mut().zip(&x[range]) {
-            let v = f64::from(vx).exp() as f32;
-            if !v.is_finite() {
-                return Err(OjasError::NonFinite { op });
-            }
-            *o = v;
-        }
-        Ok(())
-    })
+    unary_map(op, budget, exec, shape, input, exp_exact)
 }
 
 pub(crate) fn exp_backward(
     op: &'static str,
     budget: &Budget,
     exec: Exec<'_>,
-    x: &[f32],
-    gy: &[f32],
-    out_shape: &[usize],
+    shape: &[usize],
+    output: &[f32],
+    grad_output: &[f32],
 ) -> Result<Tensor, OjasError> {
-    fill_rows(op, budget, exec, out_shape, x.len(), 1, |range, y| {
-        for (o, (&vx, &g)) in y.iter_mut().zip(x[range.clone()].iter().zip(&gy[range])) {
-            let v = (f64::from(g) * f64::from(vx).exp()) as f32;
-            if !v.is_finite() {
-                return Err(OjasError::NonFinite { op });
-            }
-            *o = v;
-        }
-        Ok(())
+    binary_map(op, budget, exec, shape, output, grad_output, |y, g| {
+        (f64::from(g) * f64::from(y)) as f32
     })
 }
 
@@ -255,100 +253,105 @@ pub(crate) fn log_forward(
     op: &'static str,
     budget: &Budget,
     exec: Exec<'_>,
-    x: &[f32],
-    out_shape: &[usize],
+    shape: &[usize],
+    input: &[f32],
 ) -> Result<Tensor, OjasError> {
-    fill_rows(op, budget, exec, out_shape, x.len(), 1, |range, y| {
-        for (o, &vx) in y.iter_mut().zip(&x[range]) {
-            if vx <= 0.0 {
-                return Err(OjasError::NonFinite { op });
-            }
-            let v = f64::from(vx).ln() as f32;
-            if !v.is_finite() {
-                return Err(OjasError::NonFinite { op });
-            }
-            *o = v;
-        }
-        Ok(())
-    })
+    unary_map(op, budget, exec, shape, input, ln_exact)
 }
 
 pub(crate) fn log_backward(
     op: &'static str,
     budget: &Budget,
     exec: Exec<'_>,
-    x: &[f32],
-    gy: &[f32],
-    out_shape: &[usize],
+    shape: &[usize],
+    input: &[f32],
+    grad_output: &[f32],
 ) -> Result<Tensor, OjasError> {
-    fill_rows(op, budget, exec, out_shape, x.len(), 1, |range, y| {
-        for (o, (&vx, &g)) in y.iter_mut().zip(x[range.clone()].iter().zip(&gy[range])) {
-            if vx <= 0.0 {
-                return Err(OjasError::NonFinite { op });
-            }
-            let v = (f64::from(g) / f64::from(vx)) as f32;
-            if !v.is_finite() {
-                return Err(OjasError::NonFinite { op });
-            }
-            *o = v;
+    binary_map(op, budget, exec, shape, input, grad_output, |x, g| {
+        if x <= 0.0 {
+            f32::NAN
+        } else {
+            (f64::from(g) / f64::from(x)) as f32
         }
-        Ok(())
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn dropout_forward(
     op: &'static str,
     budget: &Budget,
     exec: Exec<'_>,
-    x: &[f32],
+    shape: &[usize],
+    input: &[f32],
     p: f32,
     seed: u64,
-    out_shape: &[usize],
-) -> Result<Tensor, OjasError> {
-    let keep = 1.0 - f64::from(p);
-    fill_rows(op, budget, exec, out_shape, x.len(), 1, |range, y| {
-        for (idx, (o, &vx)) in range.clone().zip(y.iter_mut().zip(&x[range])) {
-            if p == 0.0 {
-                *o = vx;
-            } else if dropout_u01(seed, idx as u64) < p {
-                *o = 0.0;
-            } else {
-                let v = (f64::from(vx) / keep) as f32;
-                if !v.is_finite() {
-                    return Err(OjasError::NonFinite { op });
+    stream: u64,
+) -> Result<(Tensor, Tensor), OjasError> {
+    let n = input.len();
+    let mut out = Scratch::<f32>::try_alloc(n, budget)?;
+    let mut mask = Scratch::<f32>::try_alloc(n, budget)?;
+    let base = mix_seed_stream(seed, stream);
+    let scale = if p == 0.0 {
+        1.0f64
+    } else {
+        1.0f64 / (1.0f64 - f64::from(p))
+    };
+    let scale_f32 = scale as f32;
+    if !scale_f32.is_finite() {
+        return Err(nonfinite(op));
+    }
+    scoped::chunks_into_n(
+        exec,
+        [out.as_mut_slice(), mask.as_mut_slice()],
+        n,
+        [1, 1],
+        CHUNK,
+        |range, [dst_out, dst_mask]| {
+            let offset = range.start;
+            let src = &input[range];
+            for (j, ((do_slot, dm_slot), &x)) in dst_out
+                .iter_mut()
+                .zip(dst_mask.iter_mut())
+                .zip(src)
+                .enumerate()
+            {
+                if p == 0.0 {
+                    *dm_slot = 1.0;
+                    *do_slot = x;
+                } else {
+                    let word = splitmix64_counter(base, (offset + j) as u64);
+                    let u = (word >> 40) as f32 / (1u64 << 24) as f32;
+                    if u >= p {
+                        *dm_slot = scale_f32;
+                        *do_slot = (f64::from(x) * scale) as f32;
+                    } else {
+                        *dm_slot = 0.0;
+                        *do_slot = 0.0;
+                    }
                 }
-                *o = v;
             }
-        }
-        Ok(())
-    })
+            Ok(())
+        },
+    )?;
+    let out = scanned_f32(op, exec, out, shape)?;
+    let mask = scanned_f32(op, exec, mask, shape)?;
+    Ok((out, mask))
 }
 
 pub(crate) fn dropout_backward(
     op: &'static str,
     budget: &Budget,
     exec: Exec<'_>,
-    gy: &[f32],
-    p: f32,
-    seed: u64,
-    out_shape: &[usize],
+    shape: &[usize],
+    mask: &[f32],
+    grad_output: &[f32],
 ) -> Result<Tensor, OjasError> {
-    let keep = 1.0 - f64::from(p);
-    fill_rows(op, budget, exec, out_shape, gy.len(), 1, |range, y| {
-        for (idx, (o, &g)) in range.clone().zip(y.iter_mut().zip(&gy[range])) {
-            if p == 0.0 {
-                *o = g;
-            } else if dropout_u01(seed, idx as u64) < p {
-                *o = 0.0;
-            } else {
-                let v = (f64::from(g) / keep) as f32;
-                if !v.is_finite() {
-                    return Err(OjasError::NonFinite { op });
-                }
-                *o = v;
-            }
+    binary_map(op, budget, exec, shape, mask, grad_output, |m, g| {
+        if m == 0.0 {
+            0.0
+        } else {
+            (f64::from(g) * f64::from(m)) as f32
         }
-        Ok(())
     })
 }
 
@@ -363,34 +366,64 @@ pub(crate) fn mse_loss_forward(
         let d = f64::from(p) - f64::from(t);
         sum += d * d;
     }
-    let loss = (sum / pred.len() as f64) as f32;
-    if !loss.is_finite() {
-        return Err(OjasError::NonFinite { op });
+    let mean = (sum / pred.len() as f64) as f32;
+    if !mean.is_finite() {
+        return Err(nonfinite(op));
     }
-    alloc_f32(op, budget, &[loss], &[])
+    Tensor::from_f32(&[mean], &[1], budget)
 }
 
 pub(crate) fn mse_loss_backward(
     op: &'static str,
     budget: &Budget,
     exec: Exec<'_>,
+    shape: &[usize],
     pred: &[f32],
     target: &[f32],
-    out_shape: &[usize],
 ) -> Result<Tensor, OjasError> {
-    let scale = 2.0 / pred.len() as f64;
-    fill_rows(op, budget, exec, out_shape, pred.len(), 1, |range, y| {
-        for (o, (&p, &t)) in y
-            .iter_mut()
-            .zip(pred[range.clone()].iter().zip(&target[range]))
-        {
-            let v = ((f64::from(p) - f64::from(t)) * scale) as f32;
-            if !v.is_finite() {
-                return Err(OjasError::NonFinite { op });
-            }
-            *o = v;
+    let scale = 2.0f64 / pred.len() as f64;
+    binary_map(op, budget, exec, shape, pred, target, |p, t| {
+        (scale * (f64::from(p) - f64::from(t))) as f32
+    })
+}
+
+pub(crate) fn l1_loss_forward(
+    op: &'static str,
+    budget: &Budget,
+    pred: &[f32],
+    target: &[f32],
+) -> Result<Tensor, OjasError> {
+    let mut sum = 0.0f64;
+    for (&p, &t) in pred.iter().zip(target) {
+        sum += (f64::from(p) - f64::from(t)).abs();
+    }
+    let mean = (sum / pred.len() as f64) as f32;
+    if !mean.is_finite() {
+        return Err(nonfinite(op));
+    }
+    Tensor::from_f32(&[mean], &[1], budget)
+}
+
+pub(crate) fn l1_loss_backward(
+    op: &'static str,
+    budget: &Budget,
+    exec: Exec<'_>,
+    shape: &[usize],
+    pred: &[f32],
+    target: &[f32],
+) -> Result<Tensor, OjasError> {
+    let inv_n = 1.0f64 / pred.len() as f64;
+    let pos = inv_n as f32;
+    let neg = (-inv_n) as f32;
+    binary_map(op, budget, exec, shape, pred, target, |p, t| {
+        let d = f64::from(p) - f64::from(t);
+        if d > 0.0 {
+            pos
+        } else if d < 0.0 {
+            neg
+        } else {
+            0.0
         }
-        Ok(())
     })
 }
 
@@ -401,53 +434,43 @@ pub(crate) fn huber_loss_forward(
     target: &[f32],
     delta: f32,
 ) -> Result<Tensor, OjasError> {
-    let d_lim = f64::from(delta);
+    let dd = f64::from(delta);
     let mut sum = 0.0f64;
     for (&p, &t) in pred.iter().zip(target) {
-        let diff = f64::from(p) - f64::from(t);
-        let abs = diff.abs();
-        sum += if abs <= d_lim {
-            0.5 * diff * diff
+        let a = (f64::from(p) - f64::from(t)).abs();
+        sum += if a <= dd {
+            0.5 * a * a
         } else {
-            d_lim * (abs - 0.5 * d_lim)
+            dd * (a - 0.5 * dd)
         };
     }
-    let loss = (sum / pred.len() as f64) as f32;
-    if !loss.is_finite() {
-        return Err(OjasError::NonFinite { op });
+    let mean = (sum / pred.len() as f64) as f32;
+    if !mean.is_finite() {
+        return Err(nonfinite(op));
     }
-    alloc_f32(op, budget, &[loss], &[])
+    Tensor::from_f32(&[mean], &[1], budget)
 }
 
 pub(crate) fn huber_loss_backward(
     op: &'static str,
     budget: &Budget,
     exec: Exec<'_>,
+    shape: &[usize],
     pred: &[f32],
     target: &[f32],
     delta: f32,
-    out_shape: &[usize],
 ) -> Result<Tensor, OjasError> {
-    let d_lim = f64::from(delta);
-    let inv_n = 1.0 / pred.len() as f64;
-    fill_rows(op, budget, exec, out_shape, pred.len(), 1, |range, y| {
-        for (o, (&p, &t)) in y
-            .iter_mut()
-            .zip(pred[range.clone()].iter().zip(&target[range]))
-        {
-            let diff = f64::from(p) - f64::from(t);
-            let abs = diff.abs();
-            let g = if abs <= d_lim {
-                diff * inv_n
-            } else {
-                d_lim * diff.signum() * inv_n
-            };
-            let v = g as f32;
-            if !v.is_finite() {
-                return Err(OjasError::NonFinite { op });
-            }
-            *o = v;
-        }
-        Ok(())
+    let dd = f64::from(delta);
+    let inv_n = 1.0f64 / pred.len() as f64;
+    binary_map(op, budget, exec, shape, pred, target, |p, t| {
+        let d = f64::from(p) - f64::from(t);
+        let g = if d.abs() <= dd {
+            d
+        } else if d > 0.0 {
+            dd
+        } else {
+            -dd
+        };
+        (g * inv_n) as f32
     })
 }

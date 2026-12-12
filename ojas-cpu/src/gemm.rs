@@ -122,27 +122,36 @@ const PACK_PAR_MIN: usize = 1 << 18;
 /// Multiply-adds at which a Fast product leaves the packed kernel for one
 /// whole `ojas-simd` call.
 ///
-/// On macOS that call is Accelerate. `bench_packed_against_accelerate`
-/// (2026-10-01, M5 Pro, loaded) put the crossover between 4K and 8K
-/// multiply-adds: the two paths tie at 16x16x32, Accelerate is 1.6x faster at
-/// 24x24x24, 5x at 64x64x128 and 27-41x at 1x768x768, where the packed path
-/// re-packs the whole weight for one row. Elsewhere the call is
-/// `sgemm_tile`, which has not been measured against the packed kernel at
-/// small sizes, so the cutoff stays where the packed path starts splitting
-/// tiles across threads (two `TASK_MACS`).
-#[cfg(target_os = "macos")]
+/// On macOS (Accelerate) and on non-macOS builds with `--features cblas`
+/// (OpenBLAS/BLIS/MKL), that call is vendor CBLAS.
+/// `bench_packed_against_accelerate` (2026-10-01, M5 Pro, loaded) put the
+/// crossover between 4K and 8K multiply-adds: the two paths tie at 16x16x32,
+/// Accelerate is 1.6x faster at 24x24x24, 5x at 64x64x128 and 27-41x at
+/// 1x768x768, where the packed path re-packs the whole weight for one row.
+/// Without vendor BLAS the call is `sgemm_tile`, which has not been measured
+/// against the packed kernel at small sizes, so the cutoff stays where the
+/// packed path starts splitting tiles across threads (two `TASK_MACS`).
+#[cfg(any(target_os = "macos", feature = "cblas"))]
 pub const FAST_WHOLE_CALL_MACS: usize = 1 << 13;
-/// See the macOS definition.
-#[cfg(not(target_os = "macos"))]
+/// See the vendor-BLAS definition.
+#[cfg(not(any(target_os = "macos", feature = "cblas")))]
 pub const FAST_WHOLE_CALL_MACS: usize = 2 * TASK_MACS;
+
+/// Minimum multiply-adds per thread before [`simd_tiles_into`] hands tiles to
+/// the pool's workers. It was set when the tiles ran on scoped threads (a
+/// 34-70 µs spawn and a fresh packing buffer per worker, plus output tile
+/// windows); the tiles now run on the persistent pool, and the floor has not
+/// been re-measured there. Below it, [`simd_tiles_into`] runs one call inline
+/// on the calling thread.
+const SIMD_TILES_MIN_MACS_PER_THREAD: usize = 2 * TASK_MACS;
 
 #[cfg(test)]
 thread_local! {
-    /// Whole calls entered on this thread: (Accelerate, `sgemm_tile`).
+    /// Whole calls entered on this thread: (vendor BLAS, `sgemm_tile`).
     static WHOLE_CALLS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
 }
 
-/// Whole calls entered on this thread so far: (Accelerate, `sgemm_tile`).
+/// Whole calls entered on this thread so far: (vendor BLAS, `sgemm_tile`).
 #[cfg(test)]
 pub(crate) fn whole_calls() -> (usize, usize) {
     WHOLE_CALLS.with(std::cell::Cell::get)
@@ -150,13 +159,16 @@ pub(crate) fn whole_calls() -> (usize, usize) {
 
 /// `a [m, k] · b [k, n]` under `numerics` bypasses the packed kernel.
 ///
-/// Only a fast CPU provider (Accelerate on macOS, the portable tile elsewhere)
-/// takes that path. Exact selects [`ojas_core::GemmProvider::CpuReference`].
+/// Only a fast CPU provider (Accelerate on macOS, CBLAS when enabled off
+/// macOS, or the portable tile elsewhere) takes that path. Exact selects
+/// [`ojas_core::GemmProvider::CpuReference`].
 pub(crate) fn whole_call(numerics: Numerics, m: usize, k: usize, n: usize) -> bool {
     let provider = ojas_core::GemmProvider::select(numerics, BackendId::Cpu);
     let fast_cpu = matches!(
         provider,
-        ojas_core::GemmProvider::Accelerate | ojas_core::GemmProvider::PortableFast
+        ojas_core::GemmProvider::Accelerate
+            | ojas_core::GemmProvider::Cblas
+            | ojas_core::GemmProvider::PortableFast
     );
     fast_cpu && m.saturating_mul(n).saturating_mul(k) >= FAST_WHOLE_CALL_MACS
 }
@@ -242,20 +254,15 @@ impl<const W: usize> Packed<W> {
 
 /// Floats [`gemm`] allocates besides its `m * n` output.
 ///
-/// The packed kernel packs both operands whole (`a + b`). A Fast whole call
-/// instead runs `ojas_simd::sgemm_tile` on each [`plan`] tile, and each
-/// thread that runs a tile packs into its own thread-local buffer
-/// ([`ojas_simd::sgemm_tile_scratch`] floats for the largest tile). The
-/// threads beyond the caller are spawned for the call
-/// ([`crate::pool::scoped::map`]), so their buffers are new every time.
-/// The charge for a whole call is the larger of `a + b` and one such buffer
-/// per thread that runs tiles: `a + b` stands in for Accelerate's own
-/// allocations on macOS, and the per-thread figure is what the
-/// `sgemm_tile` path allocates there (when Accelerate refuses a view) and
-/// on every other platform. The caller's buffer is counted too, although it
-/// may already be large enough and then allocates nothing, so the charge
-/// can exceed the heap growth but not fall below it. A tiled product adds
-/// its `m * n` of per-tile windows on either path.
+/// The packed kernel packs both operands whole (`a + b`) and adds `m * n`
+/// per-tile windows when [`plan`] cuts more than one tile. A Fast whole call
+/// writes directly into `c` on persistent pool workers via
+/// `ojas_simd::with_sgemm_tiles` (or Accelerate on macOS), so it allocates no
+/// `m * n` tile windows; each participating worker keeps its thread-local
+/// packing buffer (`ojas_simd::sgemm_tile_scratch` floats for the largest
+/// tile). The charge for a whole call is the larger of `a + b` (standing in
+/// for Accelerate's own allocations on macOS) and one packing buffer per
+/// participating thread.
 pub(crate) fn scratch(
     op: &'static str,
     exec: Exec<'_>,
@@ -274,17 +281,36 @@ pub(crate) fn scratch(
     let b = product(op, &[n.div_ceil(NR), NR, k])?;
     let mut packing = a.checked_add(b).ok_or_else(overflow)?;
     let tiles = plan(exec, m, n, k);
-    if whole_call(exec.numerics, m, k, n) {
+    let is_whole = whole_call(exec.numerics, m, k, n);
+    if is_whole {
         let threads = exec.pool.threads().clamp(1, tiles.count());
         let per_thread = ojas_simd::sgemm_tile_scratch(tiles.tm, tiles.tn, k);
         packing = packing.max(product(op, &[threads, per_thread])?);
     }
-    let windows = if tiles.count() > 1 {
+    let windows = if tiles.count() > 1 && !is_whole {
         product(op, &[m, n])?
     } else {
         0
     };
     packing.checked_add(windows).ok_or_else(overflow)
+}
+
+/// Floats (4-byte equivalents) of thread-local BF16 packing buffers needed for
+/// a BF16 GEMM or Gram call of shape `(m, k, n)` under `exec`.
+pub(crate) fn bf16_scratch(
+    op: &'static str,
+    exec: Exec<'_>,
+    m: usize,
+    k: usize,
+    n: usize,
+) -> Result<usize, OjasError> {
+    if m == 0 || n == 0 || k == 0 || !whole_call(exec.numerics, m, k, n) {
+        return Ok(0);
+    }
+    let tiles = plan(exec, m, n, k);
+    let threads = exec.pool.threads().clamp(1, tiles.count());
+    let per_thread = ojas_simd::bf16_gemm_tile_scratch(tiles.tm, tiles.tn, k);
+    product(op, &[threads, per_thread])
 }
 
 /// `A · B` as a row-major `[a.rows, b.cols]` vector.
@@ -345,11 +371,15 @@ pub(crate) fn gram_out(
             format!("gram output length {} != {len}", c.len()),
         ));
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", feature = "cblas"))]
     if !c.is_empty() && a.cols > 0 && whole_call(exec.numerics, a.rows, a.cols, a.rows) {
         use ojas_simd::SimdError;
         exec.pool.cancel_hook()()?;
-        match ojas_simd::ssyrk_accelerate(a.rows, a.cols, a.data, a.rs, a.cs, c, a.rows) {
+        #[cfg(target_os = "macos")]
+        let res = ojas_simd::ssyrk_accelerate(a.rows, a.cols, a.data, a.rs, a.cs, c, a.rows);
+        #[cfg(all(not(target_os = "macos"), feature = "cblas"))]
+        let res = ojas_simd::ssyrk_cblas(a.rows, a.cols, a.data, a.rs, a.cs, c, a.rows);
+        match res {
             Ok(()) => {
                 #[cfg(test)]
                 WHOLE_CALLS.with(|calls| calls.set((calls.get().0 + 1, calls.get().1)));
@@ -359,7 +389,122 @@ pub(crate) fn gram_out(
             Err(err) => return Err(simd_error(op, err)),
         }
     }
+    #[cfg(not(target_os = "macos"))]
+    if !c.is_empty() && a.cols > 0 && whole_call(exec.numerics, a.rows, a.cols, a.rows) {
+        return simd_syrk_tiles_into(op, exec, a, c);
+    }
     gemm_into(op, exec, a, &at, c, false)
+}
+
+/// `c = bf16(A) · bf16(B)` accumulated in `f32`, using `ojas_simd`'s native
+/// BF16 GEMM on persistent pool workers.
+pub(crate) fn bf16_gemm_out(
+    op: &'static str,
+    exec: Exec<'_>,
+    a: &Mat,
+    b: &Mat,
+    c: &mut [f32],
+) -> Result<(), OjasError> {
+    let len = operands(op, a, b)?;
+    if c.len() != len {
+        return Err(shape(
+            op,
+            format!("bf16 gemm output length {} != {len}", c.len()),
+        ));
+    }
+    let (m, k, n) = (a.rows, a.cols, b.cols);
+    if c.is_empty() {
+        return Ok(());
+    }
+    if k == 0 {
+        c.fill(0.0);
+        return Ok(());
+    }
+    let tiles = plan(exec, m, n, k);
+    let cancel = exec.pool.cancel_hook();
+    if tiles.count() == 1 {
+        cancel()?;
+        return ojas_simd::bf16_gemm_tile(
+            m, n, k, a.data, a.rs, a.cs, b.data, b.rs, b.cs, c, n, false,
+        )
+        .map_err(|err| simd_error(op, err));
+    }
+    ojas_simd::with_bf16_gemm_tiles(
+        m,
+        n,
+        k,
+        a.data,
+        a.rs,
+        a.cs,
+        b.data,
+        b.rs,
+        b.cs,
+        c,
+        n,
+        false,
+        tiles.tm,
+        tiles.tn,
+        |tile_set| {
+            let cancel = Arc::clone(&cancel);
+            let results = exec.pool.run(tile_set.count(), move |t| {
+                cancel()?;
+                tile_ran(op, t, tile_set.run(t))?;
+                Ok::<(), OjasError>(())
+            })?;
+            for r in results {
+                r?;
+            }
+            Ok(())
+        },
+    )
+    .map_err(|err| simd_error(op, err))?
+}
+
+/// `c = bf16(A) · bf16(Aᵀ)` accumulated in `f32`, computing only upper-triangle
+/// tiles on persistent pool workers and mirroring to the lower triangle.
+pub(crate) fn bf16_gram_out(
+    op: &'static str,
+    exec: Exec<'_>,
+    a: &Mat,
+    c: &mut [f32],
+) -> Result<(), OjasError> {
+    let at = a.t();
+    let len = operands(op, a, &at)?;
+    if c.len() != len {
+        return Err(shape(
+            op,
+            format!("bf16 gram output length {} != {len}", c.len()),
+        ));
+    }
+    let (n, k) = (a.rows, a.cols);
+    if c.is_empty() {
+        return Ok(());
+    }
+    if k == 0 {
+        c.fill(0.0);
+        return Ok(());
+    }
+    let tiles = plan(exec, n, n, k);
+    let cancel = exec.pool.cancel_hook();
+    if tiles.count() == 1 {
+        cancel()?;
+        return ojas_simd::bf16_syrk_tile(n, k, a.data, a.rs, a.cs, c, n)
+            .map_err(|err| simd_error(op, err));
+    }
+    let t_dim = tiles.tm.min(tiles.tn).max(1);
+    ojas_simd::with_bf16_syrk_tiles(n, k, a.data, a.rs, a.cs, c, n, t_dim, |tile_set| {
+        let cancel = Arc::clone(&cancel);
+        let results = exec.pool.run(tile_set.count(), move |t| {
+            cancel()?;
+            tile_ran(op, t, tile_set.run(t))?;
+            Ok::<(), OjasError>(())
+        })?;
+        for r in results {
+            r?;
+        }
+        Ok(())
+    })
+    .map_err(|err| simd_error(op, err))?
 }
 
 /// `c += A · B`, `c` row-major `[a.rows, b.cols]`.
@@ -427,12 +572,12 @@ fn gemm_into(
         return Ok(());
     }
     if whole_call(exec.numerics, m, k, n) {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", feature = "cblas"))]
         {
-            // Accelerate cannot be interrupted, so the hook is consulted
+            // Vendor BLAS cannot be interrupted, so the hook is consulted
             // once before the call and not while it runs.
             exec.pool.cancel_hook()()?;
-            if accelerate_into(op, a, b, c, accumulate)? {
+            if vendor_blas_into(op, a, b, c, accumulate)? {
                 return Ok(());
             }
         }
@@ -617,23 +762,23 @@ fn window(init: Option<&[f32]>, n: usize, rows: &Range<usize>, cols: &Range<usiz
     }
 }
 
-/// [`accelerate_into`] over a fresh output. `None` when Accelerate refused.
-#[cfg(all(test, target_os = "macos"))]
-fn accelerate(
+/// [`vendor_blas_into`] over a fresh output. `None` when vendor BLAS refused.
+#[cfg(all(test, any(target_os = "macos", feature = "cblas")))]
+fn vendor_blas(
     op: &'static str,
     a: &Mat,
     b: &Mat,
     len: usize,
 ) -> Result<Option<Vec<f32>>, OjasError> {
     let mut c = vec![0.0f32; len];
-    Ok(accelerate_into(op, a, b, &mut c, false)?.then_some(c))
+    Ok(vendor_blas_into(op, a, b, &mut c, false)?.then_some(c))
 }
 
 /// One `cblas_sgemm` over the whole product, on the calling thread. `false`
-/// (with `c` untouched) when Accelerate cannot address a view, so the caller
+/// (with `c` untouched) when vendor BLAS cannot address a view, so the caller
 /// falls back.
-#[cfg(target_os = "macos")]
-fn accelerate_into(
+#[cfg(any(target_os = "macos", feature = "cblas"))]
+fn vendor_blas_into(
     op: &'static str,
     a: &Mat,
     b: &Mat,
@@ -642,9 +787,15 @@ fn accelerate_into(
 ) -> Result<bool, OjasError> {
     use ojas_simd::SimdError;
     let (m, k, n) = (a.rows, a.cols, b.cols);
-    match ojas_simd::sgemm_accelerate(
+    #[cfg(target_os = "macos")]
+    let res = ojas_simd::sgemm_accelerate(
         m, n, k, a.data, a.rs, a.cs, b.data, b.rs, b.cs, c, n, accumulate,
-    ) {
+    );
+    #[cfg(all(not(target_os = "macos"), feature = "cblas"))]
+    let res = ojas_simd::sgemm_cblas(
+        m, n, k, a.data, a.rs, a.cs, b.data, b.rs, b.cs, c, n, accumulate,
+    );
+    match res {
         Ok(()) => {
             #[cfg(test)]
             WHOLE_CALLS.with(|calls| calls.set((calls.get().0 + 1, calls.get().1)));
@@ -669,7 +820,9 @@ fn simd_tiles(
     Ok(c)
 }
 
-/// `ojas_simd::sgemm_tile` on the [`plan`] tiles, each with the full `k`.
+/// `ojas_simd::sgemm_tile` on the [`plan`] tiles, each with the full `k`,
+/// running directly on persistent [`crate::pool::Pool`] workers without
+/// `std::thread::scope`, temporary tile windows, or assembly copies.
 fn simd_tiles_into(
     op: &'static str,
     exec: Exec<'_>,
@@ -681,42 +834,112 @@ fn simd_tiles_into(
     #[cfg(test)]
     WHOLE_CALLS.with(|calls| calls.set((calls.get().0, calls.get().1 + 1)));
     let (m, k, n) = (a.rows, a.cols, b.cols);
-    let tiles = plan(exec, m, n, k);
+    let mut tiles = plan(exec, m, n, k);
+    if tiles.count() == 1
+        && m == 1
+        && exec.pool.threads() > 1
+        && n >= 64
+        && n.saturating_mul(k) >= TASK_MACS
+    {
+        let tn = n.div_ceil(exec.pool.threads()).max(32);
+        tiles = Tiles { m, n, tm: 1, tn };
+    }
     let cancel = exec.pool.cancel_hook();
-    let tile = |rows: Range<usize>, cols: Range<usize>, c: &mut [f32]| {
-        ojas_simd::sgemm_tile(
-            rows.len(),
-            cols.len(),
-            k,
-            &a.data[rows.start * a.rs..],
-            a.rs,
-            a.cs,
-            &b.data[cols.start * b.cs..],
-            b.rs,
-            b.cs,
-            c,
-            cols.len(),
-            accumulate,
+    let macs = m.saturating_mul(n).saturating_mul(k);
+    let inline_floor = exec
+        .pool
+        .threads()
+        .saturating_mul(SIMD_TILES_MIN_MACS_PER_THREAD);
+    if tiles.count() == 1 || macs < inline_floor {
+        cancel()?;
+        return ojas_simd::sgemm_tile(
+            m, n, k, a.data, a.rs, a.cs, b.data, b.rs, b.cs, c, n, accumulate,
         )
-    };
+        .map_err(|err| simd_error(op, err));
+    }
+    ojas_simd::with_sgemm_tiles(
+        m,
+        n,
+        k,
+        a.data,
+        a.rs,
+        a.cs,
+        b.data,
+        b.rs,
+        b.cs,
+        c,
+        n,
+        accumulate,
+        tiles.tm,
+        tiles.tn,
+        |tile_set| {
+            let cancel = Arc::clone(&cancel);
+            let results = exec.pool.run(tile_set.count(), move |t| {
+                cancel()?;
+                tile_ran(op, t, tile_set.run(t))?;
+                Ok::<(), OjasError>(())
+            })?;
+            for r in results {
+                r?;
+            }
+            Ok(())
+        },
+    )
+    .map_err(|err| simd_error(op, err))?
+}
+
+/// Symmetric `ojas_simd::ssyrk_tile` on upper-triangle tiles over persistent
+/// [`crate::pool::Pool`] workers, mirroring the upper triangle to the lower
+/// triangle on completion.
+#[cfg(not(target_os = "macos"))]
+fn simd_syrk_tiles_into(
+    op: &'static str,
+    exec: Exec<'_>,
+    a: &Mat,
+    c: &mut [f32],
+) -> Result<(), OjasError> {
+    #[cfg(test)]
+    WHOLE_CALLS.with(|calls| calls.set((calls.get().0, calls.get().1 + 1)));
+    let (n, k) = (a.rows, a.cols);
+    let tiles = plan(exec, n, n, k);
+    let cancel = exec.pool.cancel_hook();
     if tiles.count() == 1 {
         cancel()?;
-        return tile(0..m, 0..n, c).map_err(|err| simd_error(op, err));
+        return ojas_simd::ssyrk_tile(n, k, a.data, a.rs, a.cs, c, n)
+            .map_err(|err| simd_error(op, err));
     }
-    // The tiles run on scoped threads, so they read the operands and, to
-    // accumulate, the current `c` where they are.
-    let parts = {
-        let init = accumulate.then_some(&*c);
-        scoped::map(exec, tiles.count(), |t| {
+    let t_dim = tiles.tm.min(tiles.tn).max(1);
+    ojas_simd::with_ssyrk_tiles(n, k, a.data, a.rs, a.cs, c, n, t_dim, |tile_set| {
+        let cancel = Arc::clone(&cancel);
+        let results = exec.pool.run(tile_set.count(), move |t| {
             cancel()?;
-            let (rows, cols) = tiles.tile(t);
-            let mut w = window(init, n, &rows, &cols);
-            tile(rows, cols, &mut w).map_err(|err| simd_error(op, err))?;
-            Ok(w)
-        })?
-    };
-    assemble(tiles, &parts, c);
-    Ok(())
+            tile_ran(op, t, tile_set.run(t))?;
+            Ok::<(), OjasError>(())
+        })?;
+        for r in results {
+            r?;
+        }
+        Ok(())
+    })
+    .map_err(|err| simd_error(op, err))?
+}
+
+/// A tile the pool was handed must have run: `Ok(false)` (the index already claimed, or the
+/// tile set's scope closed) would leave part of the output unwritten, so it is an error, never
+/// a silent skip.
+fn tile_ran(
+    op: &'static str,
+    t: usize,
+    ran: Result<bool, ojas_simd::SimdError>,
+) -> Result<(), OjasError> {
+    if ran.map_err(|err| simd_error(op, err))? {
+        Ok(())
+    } else {
+        Err(OjasError::Backend {
+            id: BackendId::Cpu,
+            detail: format!("{op}: tile {t} did not run (already claimed, or its scope closed)"),
+        })
+    }
 }
 
 fn simd_error(op: &'static str, err: ojas_simd::SimdError) -> OjasError {
@@ -1432,7 +1655,7 @@ mod tests {
             for &(m, k, n) in &above {
                 with_layouts(m, k, n, |a, b, label| {
                     let got = gemm("test", exec, a, b).unwrap();
-                    if cfg!(target_os = "macos") {
+                    if cfg!(any(target_os = "macos", feature = "cblas")) {
                         assert_close(
                             &got,
                             &vec![0.0; m * n],
@@ -1450,9 +1673,9 @@ mod tests {
 
     #[test]
     fn whole_call_cutoff_is_fast_only_and_shape_only() {
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", feature = "cblas"))]
         assert_eq!(FAST_WHOLE_CALL_MACS, 1 << 13);
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", feature = "cblas")))]
         assert_eq!(FAST_WHOLE_CALL_MACS, 2 * TASK_MACS);
         let c = FAST_WHOLE_CALL_MACS;
         assert!(whole_call(Numerics::Fast, c, 1, 1));
@@ -1522,14 +1745,14 @@ mod tests {
                     } else {
                         0
                     };
-                    let want = if cfg!(target_os = "macos") {
+                    let want = if cfg!(any(target_os = "macos", feature = "cblas")) {
                         (calls, 0)
                     } else {
                         (0, calls)
                     };
                     assert_eq!(
                         made, want,
-                        "{numerics:?} {rows}x{kin}x{nout} threads {threads}: (accelerate, sgemm_tile)"
+                        "{numerics:?} {rows}x{kin}x{nout} threads {threads}: (vendor_blas, sgemm_tile)"
                     );
                 }
             }
@@ -1576,7 +1799,7 @@ mod tests {
                 if !whole_call(Numerics::Fast, r, c, r) {
                     assert_eq!(made, (0, 0), "{what}");
                     assert_eq!(bits(&got), bits(&fast_gemm), "{what}");
-                } else if cfg!(target_os = "macos") {
+                } else if cfg!(any(target_os = "macos", feature = "cblas")) {
                     assert_eq!(made, (1, 0), "{what}");
                     for i in 0..r {
                         for j in 0..r {
@@ -1655,14 +1878,14 @@ mod tests {
             );
             let after = whole_calls();
             let made = (after.0 - before.0, after.1 - before.1);
-            let want_calls = if cfg!(target_os = "macos") {
+            let want_calls = if cfg!(any(target_os = "macos", feature = "cblas")) {
                 (1, 0)
             } else {
                 (0, 1)
             };
             assert_eq!(
                 made, want_calls,
-                "threads {threads}: (accelerate, sgemm_tile)"
+                "threads {threads}: (vendor_blas, sgemm_tile)"
             );
             assert_eq!(bits(&gw), bits(&want_w), "grad_w threads {threads}");
             assert!(gx.iter().all(|v| v.is_finite()), "grad_x threads {threads}");
@@ -1763,8 +1986,8 @@ mod tests {
             "{err:?}"
         );
         let made = calls.load(Ordering::SeqCst);
-        if cfg!(target_os = "macos") {
-            assert_eq!(made, 2, "one check before each Accelerate call");
+        if cfg!(any(target_os = "macos", feature = "cblas")) {
+            assert_eq!(made, 2, "one check before each vendor BLAS call");
         } else {
             assert!(made >= 2, "{made}");
         }
@@ -1800,11 +2023,12 @@ mod tests {
         }
     }
 
-    /// Views Accelerate cannot address (no unit stride on either axis) fall
-    /// back to `sgemm_tile`, which gives the FMA chain.
-    #[cfg(target_os = "macos")]
+    /// Views vendor BLAS cannot address (no unit stride on either axis) fall
+    /// back to `sgemm_tile`, which gives the FMA chain, for both `gemm` and
+    /// `gram_out`.
+    #[cfg(any(target_os = "macos", feature = "cblas"))]
     #[test]
-    fn accelerate_refusal_falls_back_to_sgemm_tile() {
+    fn vendor_blas_refusal_falls_back_to_sgemm_tile() {
         let (m, k, n) = (128usize, 128usize, 128usize);
         assert!(whole_call(Numerics::Fast, m, k, n));
         let (ad, bd) = (random(2 * m * k, 6), random(k * n, 7));
@@ -1816,7 +2040,7 @@ mod tests {
             cs: 2,
         };
         let b = Mat::row_major(&bd, k, n);
-        assert!(accelerate("test", &a, &b, m * n).unwrap().is_none());
+        assert!(vendor_blas("test", &a, &b, m * n).unwrap().is_none());
         let pool = Arc::new(Pool::new(3).unwrap());
         let exec = Exec {
             pool: &pool,
@@ -1827,6 +2051,13 @@ mod tests {
         let after = whole_calls();
         assert_eq!((after.0 - before.0, after.1 - before.1), (0, 1));
         assert_eq!(bits(&got), bits(&naive_fma(&a, &b)));
+
+        let before = whole_calls();
+        let mut gram = vec![f32::NAN; m * m];
+        gram_out("test", exec, &a, &mut gram).unwrap();
+        let after = whole_calls();
+        assert_eq!((after.0 - before.0, after.1 - before.1), (0, 1));
+        assert_eq!(bits(&gram), bits(&naive_fma(&a, &a.t())));
     }
 
     /// A strided copy of a matrix, owned so a [`Mat`] can borrow it.
@@ -2032,8 +2263,8 @@ mod tests {
                         let mut chain = true;
                         for piece in bounds.windows(2) {
                             let (p0, p1) = (piece[0], piece[1]);
-                            chain &=
-                                !(cfg!(target_os = "macos") && whole_call(numerics, m, p1 - p0, n));
+                            chain &= !(cfg!(any(target_os = "macos", feature = "cblas"))
+                                && whole_call(numerics, m, p1 - p0, n));
                             let ap = Mat {
                                 data: &a.data[p0 * a.cs..],
                                 rows: m,
@@ -2251,7 +2482,7 @@ mod tests {
         // products are held to the f64 bound instead, so they count there.
         let fast = if fused { seen[1] } else { seen[1] + seen[2] };
         assert!(seen[0] >= 60 && fast >= 30, "{seen:?}");
-        if cfg!(target_os = "macos") {
+        if cfg!(any(target_os = "macos", feature = "cblas")) {
             assert!(seen[2] >= 15, "{seen:?}");
         }
     }
@@ -2338,7 +2569,7 @@ mod tests {
     /// 6-thread pool and on one thread (the attention blocks' pool-free
     /// `Exec`). Each cell is the minimum over interleaved rounds of the mean
     /// of a batch of calls, so small shapes are not timer-bound.
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", feature = "cblas"))]
     #[test]
     #[ignore = "timing sweep; run with --ignored --nocapture --test-threads=1"]
     fn bench_packed_against_accelerate() {
@@ -2405,7 +2636,7 @@ mod tests {
                     let t0 = Instant::now();
                     for _ in 0..iters {
                         c.fill(0.0);
-                        assert!(accelerate_into("bench", &a, &b, &mut c, false).unwrap());
+                        assert!(vendor_blas_into("bench", &a, &b, &mut c, false).unwrap());
                     }
                     accel = accel.min(t0.elapsed().as_secs_f64() / iters as f64);
                     std::hint::black_box(&c);
@@ -2415,6 +2646,220 @@ mod tests {
                     packed * 1e6,
                     accel * 1e6,
                     packed / accel
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn simd_tiles_runs_on_persistent_pool_and_matches_single_thread() {
+        let (m, k, n) = (128, 256, 128);
+        let a_data: Vec<f32> = (0..m * k)
+            .map(|i| ((i * 37) % 101) as f32 * 0.01 - 0.5)
+            .collect();
+        let b_data: Vec<f32> = (0..k * n)
+            .map(|i| ((i * 53) % 97) as f32 * 0.01 - 0.5)
+            .collect();
+        let a = Mat::row_major(&a_data, m, k);
+        let b = Mat::row_major(&b_data, k, n);
+
+        let p1 = Arc::new(Pool::new(1).unwrap());
+        let e1 = Exec {
+            pool: &p1,
+            numerics: Numerics::Fast,
+        };
+        let mut ref_out = vec![0.0f32; m * n];
+        simd_tiles_into("test", e1, &a, &b, &mut ref_out, false).unwrap();
+
+        let p4 = Arc::new(Pool::new(4).unwrap());
+        let e4 = Exec {
+            pool: &p4,
+            numerics: Numerics::Fast,
+        };
+        assert!(plan(e4, m, n, k).count() > 1);
+
+        // Dispatch a scoped tile set directly on the pool and verify every tile
+        // runs on either the caller or a persistent `ojas-cpu-w*` pool worker.
+        let caller = std::thread::current().id();
+        let tiles = plan(e4, m, n, k);
+        let mut out = vec![0.0f32; m * n];
+        let tile_threads: Vec<(std::thread::ThreadId, String)> = ojas_simd::with_sgemm_tiles(
+            m,
+            n,
+            k,
+            a.data,
+            a.rs,
+            a.cs,
+            b.data,
+            b.rs,
+            b.cs,
+            &mut out,
+            n,
+            false,
+            tiles.tm,
+            tiles.tn,
+            |tile_set| {
+                Ok::<_, OjasError>(
+                    p4.run(tile_set.count(), move |t| {
+                        tile_set.run(t).unwrap();
+                        let cur = std::thread::current();
+                        (cur.id(), cur.name().unwrap_or("").to_string())
+                    })
+                    .unwrap(),
+                )
+            },
+        )
+        .unwrap()
+        .unwrap();
+        let mut saw_worker = false;
+        for (tid, name) in tile_threads {
+            if name.starts_with("ojas-cpu-w") {
+                saw_worker = true;
+            } else {
+                assert_eq!(
+                    tid, caller,
+                    "tile ran on unexpected thread {tid:?} ({name:?}) outside persistent pool"
+                );
+            }
+        }
+        assert!(saw_worker, "expected at least one tile on a pool worker");
+        for (i, (&got, &want)) in out.iter().zip(&ref_out).enumerate() {
+            assert_eq!(got.to_bits(), want.to_bits(), "mismatch at {i}");
+        }
+
+        // Also verify `simd_tiles_into` with `accumulate = true`.
+        let mut acc_ref: Vec<f32> = (0..m * n).map(|i| (i % 19) as f32 * 0.25).collect();
+        let mut acc_got = acc_ref.clone();
+        simd_tiles_into("test", e1, &a, &b, &mut acc_ref, true).unwrap();
+        simd_tiles_into("test", e4, &a, &b, &mut acc_got, true).unwrap();
+        for (i, (&got, &want)) in acc_got.iter().zip(&acc_ref).enumerate() {
+            assert_eq!(got.to_bits(), want.to_bits(), "acc mismatch at {i}");
+        }
+    }
+
+    #[test]
+    fn gram_out_is_symmetric_and_bit_identical_across_threads() {
+        let (n, k) = (129, 257);
+        let a_data: Vec<f32> = (0..n * k)
+            .map(|i| ((i * 29 + 7) % 89) as f32 * 0.02 - 0.8)
+            .collect();
+        let a = Mat::row_major(&a_data, n, k);
+        let at = a.t();
+
+        let p1 = Arc::new(Pool::new(1).unwrap());
+        let e1 = Exec {
+            pool: &p1,
+            numerics: Numerics::Fast,
+        };
+        let mut baseline = vec![0.0f32; n * n];
+        gram_out("test_gram", e1, &a, &mut baseline).unwrap();
+
+        for i in 0..n {
+            for j in 0..n {
+                assert_eq!(
+                    baseline[i * n + j].to_bits(),
+                    baseline[j * n + i].to_bits(),
+                    "not symmetric at ({i}, {j})"
+                );
+            }
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        {
+            let mut gemm_ref = vec![0.0f32; n * n];
+            gemm_out("test_gemm", e1, &a, &at, &mut gemm_ref).unwrap();
+            for (i, (&g, &r)) in baseline.iter().zip(&gemm_ref).enumerate() {
+                assert_eq!(g.to_bits(), r.to_bits(), "gram != gemm at {i}");
+            }
+        }
+        #[cfg(target_os = "macos")]
+        let _ = at;
+
+        for threads in 2..=6 {
+            let pool = Arc::new(Pool::new(threads).unwrap());
+            let exec = Exec {
+                pool: &pool,
+                numerics: Numerics::Fast,
+            };
+            let mut out = vec![0.0f32; n * n];
+            gram_out("test_gram", exec, &a, &mut out).unwrap();
+            for (i, (&got, &want)) in out.iter().zip(&baseline).enumerate() {
+                assert_eq!(
+                    got.to_bits(),
+                    want.to_bits(),
+                    "threads={threads} mismatch at {i}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bf16_gemm_and_gram_are_thread_invariant_and_accurate() {
+        let (m, k, n) = (129, 257, 131);
+        let a_data: Vec<f32> = (0..m * k)
+            .map(|i| ((i * 31 + 3) % 73) as f32 * 0.02 - 0.7)
+            .collect();
+        let b_data: Vec<f32> = (0..k * n)
+            .map(|i| ((i * 41 + 5) % 79) as f32 * 0.02 - 0.7)
+            .collect();
+        let a = Mat::row_major(&a_data, m, k);
+        let b = Mat::row_major(&b_data, k, n);
+
+        let p1 = Arc::new(Pool::new(1).unwrap());
+        let e1 = Exec {
+            pool: &p1,
+            numerics: Numerics::Fast,
+        };
+        let mut base_gemm = vec![0.0f32; m * n];
+        bf16_gemm_out("test_bf16_gemm", e1, &a, &b, &mut base_gemm).unwrap();
+        let mut base_gram = vec![0.0f32; m * m];
+        bf16_gram_out("test_bf16_gram", e1, &a, &mut base_gram).unwrap();
+
+        for i in 0..m {
+            for j in 0..m {
+                assert_eq!(
+                    base_gram[i * m + j].to_bits(),
+                    base_gram[j * m + i].to_bits(),
+                    "bf16 gram not symmetric at ({i}, {j})"
+                );
+            }
+        }
+
+        // Check against f64 reference of rounded-to-bf16 inputs.
+        let rbf16 = |x: f32| f32::from_bits(u32::from(ojas_core::f32_to_bf16(x)) << 16) as f64;
+        for i in (0..m).step_by(17) {
+            for j in (0..n).step_by(19) {
+                let mut ref_v = 0.0f64;
+                for p in 0..k {
+                    ref_v += rbf16(a_data[i * k + p]) * rbf16(b_data[p * n + j]);
+                }
+                let diff = (base_gemm[i * n + j] as f64 - ref_v).abs();
+                assert!(diff < 1e-4, "bf16 gemm ({i},{j}) diff={diff}");
+            }
+        }
+
+        for threads in 2..=6 {
+            let pool = Arc::new(Pool::new(threads).unwrap());
+            let exec = Exec {
+                pool: &pool,
+                numerics: Numerics::Fast,
+            };
+            let mut g_out = vec![0.0f32; m * n];
+            bf16_gemm_out("test_bf16_gemm", exec, &a, &b, &mut g_out).unwrap();
+            for (i, (&got, &want)) in g_out.iter().zip(&base_gemm).enumerate() {
+                assert_eq!(
+                    got.to_bits(),
+                    want.to_bits(),
+                    "bf16 gemm threads={threads} mismatch at {i}"
+                );
+            }
+            let mut s_out = vec![0.0f32; m * m];
+            bf16_gram_out("test_bf16_gram", exec, &a, &mut s_out).unwrap();
+            for (i, (&got, &want)) in s_out.iter().zip(&base_gram).enumerate() {
+                assert_eq!(
+                    got.to_bits(),
+                    want.to_bits(),
+                    "bf16 gram threads={threads} mismatch at {i}"
                 );
             }
         }

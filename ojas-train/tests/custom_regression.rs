@@ -94,7 +94,7 @@ impl ModelStep<RegressionBatch> for MlpRegressor {
         let h = tape.linear_bias(x, params[0], params[1])?;
         let h = tape.relu(h)?;
         let h = if self.dropout_p > 0.0 {
-            tape.dropout(h, self.dropout_p, batch.index + 17)?
+            tape.dropout(h, self.dropout_p, batch.index + 17, 0)?
         } else {
             h
         };
@@ -123,7 +123,7 @@ fn make_adapter(
     let mut reg = ParamRegistry::new();
     reg.add(
         "fc1.weight",
-        Tensor::randn_seeded(&[16, 4], seed, b.budget()).unwrap(),
+        Tensor::randn_seeded(&[16, 4], seed, 0, b.budget()).unwrap(),
     )
     .unwrap();
     reg.add(
@@ -133,7 +133,7 @@ fn make_adapter(
     .unwrap();
     reg.add(
         "fc2.weight",
-        Tensor::randn_seeded(&[2, 16], seed + 1, b.budget()).unwrap(),
+        Tensor::randn_seeded(&[2, 16], seed + 1, 0, b.budget()).unwrap(),
     )
     .unwrap();
     reg.add(
@@ -148,7 +148,7 @@ fn make_batches(count: u64, budget: &Budget) -> Vec<Result<RegressionBatch, Trai
     // Ground-truth linear target y = [2*x0 - x1 + 0.5, -x2 + 3*x3 - 0.25]
     (0..count)
         .map(|idx| {
-            let x = Tensor::randn_seeded(&[8, 4], 1000 + idx, budget).unwrap();
+            let x = Tensor::randn_seeded(&[8, 4], 1000 + (idx % 2), 0, budget).unwrap();
             let xs = x.f32_slice().unwrap();
             let mut ys = Vec::with_capacity(16);
             for row in xs.as_chunks::<4>().0 {

@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
 use ojas_autograd::Tape;
-use ojas_core::{Budget, Numerics, Tensor};
+use ojas_core::{Budget, DType, Numerics, Tensor};
 use ojas_cpu::CpuBackend;
 
 fn backend() -> CpuBackend {
@@ -69,12 +69,25 @@ fn gradcheck_all_new_math_and_loss_ops() {
             let out = tape.sub(va, vb).unwrap();
             let prod = tape.mul(out, vw).unwrap();
             let loss = weighted_sum(tape.value(out).unwrap(), &w);
-            tape.backward(prod).unwrap();
+            tape.backward_with_grad(prod, Tensor::ones(&shape, DType::F32, b.budget()).unwrap())
+                .unwrap();
             (
                 loss,
                 vec![
-                    tape.grad(va).unwrap().f32_slice().unwrap().to_vec(),
-                    tape.grad(vb).unwrap().f32_slice().unwrap().to_vec(),
+                    tape.grad(va)
+                        .unwrap()
+                        .present()
+                        .unwrap()
+                        .f32_slice()
+                        .unwrap()
+                        .to_vec(),
+                    tape.grad(vb)
+                        .unwrap()
+                        .present()
+                        .unwrap()
+                        .f32_slice()
+                        .unwrap()
+                        .to_vec(),
                 ],
             )
         },
@@ -99,12 +112,25 @@ fn gradcheck_all_new_math_and_loss_ops() {
             let out = tape.div(va, vb).unwrap();
             let prod = tape.mul(out, vw).unwrap();
             let loss = weighted_sum(tape.value(out).unwrap(), &w);
-            tape.backward(prod).unwrap();
+            tape.backward_with_grad(prod, Tensor::ones(&shape, DType::F32, b.budget()).unwrap())
+                .unwrap();
             (
                 loss,
                 vec![
-                    tape.grad(va).unwrap().f32_slice().unwrap().to_vec(),
-                    tape.grad(vb).unwrap().f32_slice().unwrap().to_vec(),
+                    tape.grad(va)
+                        .unwrap()
+                        .present()
+                        .unwrap()
+                        .f32_slice()
+                        .unwrap()
+                        .to_vec(),
+                    tape.grad(vb)
+                        .unwrap()
+                        .present()
+                        .unwrap()
+                        .f32_slice()
+                        .unwrap()
+                        .to_vec(),
                 ],
             )
         },
@@ -126,10 +152,18 @@ fn gradcheck_all_new_math_and_loss_ops() {
             let out = tape.pow(va, 1.75).unwrap();
             let prod = tape.mul(out, vw).unwrap();
             let loss = weighted_sum(tape.value(out).unwrap(), &w);
-            tape.backward(prod).unwrap();
+            tape.backward_with_grad(prod, Tensor::ones(&shape, DType::F32, b.budget()).unwrap())
+                .unwrap();
             (
                 loss,
-                vec![tape.grad(va).unwrap().f32_slice().unwrap().to_vec()],
+                vec![tape
+                    .grad(va)
+                    .unwrap()
+                    .present()
+                    .unwrap()
+                    .f32_slice()
+                    .unwrap()
+                    .to_vec()],
             )
         },
         1e-2,
@@ -150,10 +184,18 @@ fn gradcheck_all_new_math_and_loss_ops() {
             let out = tape.sqrt(va).unwrap();
             let prod = tape.mul(out, vw).unwrap();
             let loss = weighted_sum(tape.value(out).unwrap(), &w);
-            tape.backward(prod).unwrap();
+            tape.backward_with_grad(prod, Tensor::ones(&shape, DType::F32, b.budget()).unwrap())
+                .unwrap();
             (
                 loss,
-                vec![tape.grad(va).unwrap().f32_slice().unwrap().to_vec()],
+                vec![tape
+                    .grad(va)
+                    .unwrap()
+                    .present()
+                    .unwrap()
+                    .f32_slice()
+                    .unwrap()
+                    .to_vec()],
             )
         },
         1e-2,
@@ -174,10 +216,18 @@ fn gradcheck_all_new_math_and_loss_ops() {
             let out = tape.exp(va).unwrap();
             let prod = tape.mul(out, vw).unwrap();
             let loss = weighted_sum(tape.value(out).unwrap(), &w);
-            tape.backward(prod).unwrap();
+            tape.backward_with_grad(prod, Tensor::ones(&shape, DType::F32, b.budget()).unwrap())
+                .unwrap();
             (
                 loss,
-                vec![tape.grad(va).unwrap().f32_slice().unwrap().to_vec()],
+                vec![tape
+                    .grad(va)
+                    .unwrap()
+                    .present()
+                    .unwrap()
+                    .f32_slice()
+                    .unwrap()
+                    .to_vec()],
             )
         },
         2e-2,
@@ -198,10 +248,18 @@ fn gradcheck_all_new_math_and_loss_ops() {
             let out = tape.log(va).unwrap();
             let prod = tape.mul(out, vw).unwrap();
             let loss = weighted_sum(tape.value(out).unwrap(), &w);
-            tape.backward(prod).unwrap();
+            tape.backward_with_grad(prod, Tensor::ones(&shape, DType::F32, b.budget()).unwrap())
+                .unwrap();
             (
                 loss,
-                vec![tape.grad(va).unwrap().f32_slice().unwrap().to_vec()],
+                vec![tape
+                    .grad(va)
+                    .unwrap()
+                    .present()
+                    .unwrap()
+                    .f32_slice()
+                    .unwrap()
+                    .to_vec()],
             )
         },
         1e-2,
@@ -219,13 +277,21 @@ fn gradcheck_all_new_math_and_loss_ops() {
             let vw = tape
                 .frozen_leaf(Tensor::from_f32(&w, &shape, b.budget()).unwrap())
                 .unwrap();
-            let out = tape.dropout(va, 0.4, 777).unwrap();
+            let out = tape.dropout(va, 0.4, 777, 0).unwrap();
             let prod = tape.mul(out, vw).unwrap();
             let loss = weighted_sum(tape.value(out).unwrap(), &w);
-            tape.backward(prod).unwrap();
+            tape.backward_with_grad(prod, Tensor::ones(&shape, DType::F32, b.budget()).unwrap())
+                .unwrap();
             (
                 loss,
-                vec![tape.grad(va).unwrap().f32_slice().unwrap().to_vec()],
+                vec![tape
+                    .grad(va)
+                    .unwrap()
+                    .present()
+                    .unwrap()
+                    .f32_slice()
+                    .unwrap()
+                    .to_vec()],
             )
         },
         1e-2,
@@ -249,8 +315,20 @@ fn gradcheck_all_new_math_and_loss_ops() {
             (
                 loss,
                 vec![
-                    tape.grad(vp).unwrap().f32_slice().unwrap().to_vec(),
-                    tape.grad(vt).unwrap().f32_slice().unwrap().to_vec(),
+                    tape.grad(vp)
+                        .unwrap()
+                        .present()
+                        .unwrap()
+                        .f32_slice()
+                        .unwrap()
+                        .to_vec(),
+                    tape.grad(vt)
+                        .unwrap()
+                        .present()
+                        .unwrap()
+                        .f32_slice()
+                        .unwrap()
+                        .to_vec(),
                 ],
             )
         },
@@ -275,8 +353,20 @@ fn gradcheck_all_new_math_and_loss_ops() {
             (
                 loss,
                 vec![
-                    tape.grad(vp).unwrap().f32_slice().unwrap().to_vec(),
-                    tape.grad(vt).unwrap().f32_slice().unwrap().to_vec(),
+                    tape.grad(vp)
+                        .unwrap()
+                        .present()
+                        .unwrap()
+                        .f32_slice()
+                        .unwrap()
+                        .to_vec(),
+                    tape.grad(vt)
+                        .unwrap()
+                        .present()
+                        .unwrap()
+                        .f32_slice()
+                        .unwrap()
+                        .to_vec(),
                 ],
             )
         },
@@ -295,8 +385,14 @@ fn loss_ops_respect_frozen_target_and_backward_seeded() {
     let vt = tape.frozen_leaf(target.clone()).unwrap();
     let loss = tape.mse_loss(vp, vt).unwrap();
     tape.backward_seeded(loss, 0.25).unwrap();
-    assert!(tape.grad(vt).is_none());
-    let gp = tape.grad(vp).unwrap().f32_slice().unwrap();
+    assert!(tape.grad(vt).unwrap().present().is_none());
+    let gp = tape
+        .grad(vp)
+        .unwrap()
+        .present()
+        .unwrap()
+        .f32_slice()
+        .unwrap();
     // raw grad = 2/4 * (pred - target) = 0.5 * [0.5, -0.5, 2.0, 0.0], times 0.25
     let expected = [0.0625_f32, -0.0625, 0.25, 0.0];
     assert_eq!(gp, &expected);
@@ -306,8 +402,14 @@ fn loss_ops_respect_frozen_target_and_backward_seeded() {
     let vt2 = tape2.frozen_leaf(target).unwrap();
     let loss2 = tape2.huber_loss(vp2, vt2, 1.0).unwrap();
     tape2.backward_seeded(loss2, 0.5).unwrap();
-    assert!(tape2.grad(vt2).is_none());
-    let gp2 = tape2.grad(vp2).unwrap().f32_slice().unwrap();
+    assert!(tape2.grad(vt2).unwrap().present().is_none());
+    let gp2 = tape2
+        .grad(vp2)
+        .unwrap()
+        .present()
+        .unwrap()
+        .f32_slice()
+        .unwrap();
     // diffs = [0.5, -0.5, 2.0, 0.0]; huber grad = [0.5, -0.5, 1.0, 0.0]/4 * 0.5
     let expected2 = [0.0625_f32, -0.0625, 0.125, 0.0];
     assert_eq!(gp2, &expected2);

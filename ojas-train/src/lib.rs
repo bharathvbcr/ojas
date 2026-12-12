@@ -13,6 +13,21 @@
 //!
 //! This crate does not depend on `ojas-qwen35` or `tessl`, and builds on every
 //! platform.
+//!
+//! # Example
+//!
+//! ```
+//! use ojas_train::lappi::schedule::LrSchedule;
+//!
+//! let schedule = LrSchedule::new(1e-3, 100, 10, 1e-4)?;
+//! let lr_start = schedule.lr_at(0)?;
+//! let lr_peak = schedule.lr_at(10)?;
+//! let lr_end = schedule.lr_at(99)?;
+//! assert!(lr_start < lr_peak);
+//! assert!((lr_peak - 1e-3).abs() < 1e-12);
+//! assert!(lr_end >= 1e-4 && lr_end < lr_peak);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
 
 #![forbid(unsafe_code)]
 
@@ -26,3 +41,17 @@ pub use lappi::trainer::{
     train_batches_epochs as train_epochs,
 };
 pub use ojas_io::sha256;
+
+/// Curated user-facing training loop, schedule, recipe, and step-provider types for `ojas-train`.
+pub mod prelude {
+    pub use crate::lappi::recipe::{EntryHyper, OptimizerRecipe};
+    pub use crate::lappi::schedule::{Decay, LrSchedule, ScheduleError};
+    pub use crate::lappi::step::{
+        AdamWHyper, BankMode, ParamSpec, SequenceJob, StepError, StepProvider, StorageDtype,
+    };
+    pub use crate::lappi::trainer::{
+        CheckpointPolicy, EtaRule, Hooks, Objective, Progress, ResumeState, StepRecord,
+        Termination, TrainConfig, TrainError, TrainResult, train,
+    };
+    pub use crate::sha256;
+}

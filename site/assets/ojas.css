@@ -1,15 +1,44 @@
     :root {
       color-scheme: dark;
+      --ojas-text-muted: #94a3b8;
+      --ojas-accent-fill: #e11d48;
+      --ojas-accent-fill-hover: #be123c;
+      --ojas-accent-ink: #ffffff;
+      --ojas-diagram-edge-bg: #1e1e26;
+      --ojas-diagram-edge-text: #f1f5f9;
+      --control-border: #64748b;
+      --control-border-hover: #94a3b8;
+      --control-border-active: #f43f5e;
+      --focus-ring: #fb7185;
     }
 
     html {
-      scroll-padding-top: 7.5rem;
+      scroll-padding-top: calc(var(--navbar-height, 7.5rem) + 1rem);
+    }
+
+    @media (max-width: 1023px) {
+      html {
+        scroll-padding-top: calc(var(--navbar-height, 12.5rem) + 1rem);
+      }
     }
 
     body {
       background-color: #08080a;
       color: #e2e2ec;
-      overflow-x: clip;
+    }
+
+    /* WCAG 2.2 SC 1.4.10 Reflow (C33): wrap long inline monospace tokens outside <pre>
+       and allow flex list text children to shrink below min-content width. */
+    code,
+    .font-mono:not(pre) {
+      overflow-wrap: anywhere;
+    }
+    pre code,
+    pre .font-mono {
+      overflow-wrap: normal;
+    }
+    li.flex > :not(.shrink-0) {
+      min-width: 0;
     }
 
     .skip-link {
@@ -29,6 +58,31 @@
       transform: translateY(0.75rem);
       outline: 2px solid #fff;
       outline-offset: 2px;
+    }
+
+    .overflow-x-auto[tabindex="0"]:focus-visible {
+      outline: 2px solid #fda4af;
+      outline-offset: 2px;
+    }
+
+    input:focus-visible,
+    textarea:focus-visible,
+    select:focus-visible,
+    button:focus-visible,
+    a:focus-visible,
+    summary:focus-visible,
+    [tabindex]:focus-visible {
+      outline: 2px solid #ffe4e6;
+      outline-offset: 2px;
+    }
+
+    .cmd-item {
+      border-left: 3px solid transparent;
+    }
+    .cmd-item[aria-selected="true"] {
+      background-color: rgba(76, 22, 34, 0.75);
+      border-left-color: #f43f5e;
+      color: #ffffff;
     }
 
     [data-doc-spy][aria-current="true"] {
@@ -85,22 +139,63 @@
       border-bottom: 1px solid rgba(255, 255, 255, 0.08);
     }
 
+    /* WCAG 2.2 SC 1.4.10 Reflow (C34): un-fix sticky header on narrow/short viewports
+       so a wrapped header does not obscure reading space at 400% zoom. */
+    @media (max-width: 639px) and (max-height: 600px), (max-height: 480px) {
+      header.glass-nav {
+        position: static;
+      }
+    }
+
     .text-gradient-red {
       background: linear-gradient(135deg, #ffffff 10%, #ff4b2b 60%, #ff2d55 100%);
       -webkit-background-clip: text;
       -webkit-text-fill-color: transparent;
     }
 
+    .btn-primary {
+      background-color: var(--ojas-accent-fill);
+      color: var(--ojas-accent-ink);
+    }
+    .btn-primary:hover {
+      background-color: var(--ojas-accent-fill-hover);
+    }
+
+    /* Interactive control and input primitives */
+    .ojas-control,
+    .ojas-input,
+    .lab-tab,
+    .seg-btn {
+      border: 1px solid var(--control-border);
+    }
+    .ojas-control:hover,
+    .ojas-input:hover,
+    .lab-tab:hover,
+    .seg-btn:hover {
+      border-color: var(--control-border-hover);
+    }
+    .ojas-input:focus {
+      border-color: var(--control-border-active);
+    }
+
     /* Lab tabs */
     .lab-tab[aria-selected="true"] {
       background: rgba(244, 63, 94, 0.18);
-      border-color: rgba(244, 63, 94, 0.45);
+      border-color: var(--control-border-active);
       color: #fda4af;
     }
     .seg-btn[aria-pressed="true"] {
       background: rgba(244, 63, 94, 0.2);
-      border-color: rgba(244, 63, 94, 0.45);
+      border-color: var(--control-border-active);
       color: #fff;
+    }
+
+    .ojas-control:focus-visible,
+    .ojas-input:focus-visible,
+    .lab-tab:focus-visible,
+    .seg-btn:focus-visible {
+      outline: 2px solid var(--focus-ring);
+      outline-offset: 2px;
     }
 
     .term {
@@ -112,7 +207,7 @@
     }
     .ok { color: #34d399; }
     .err { color: #fb7185; }
-    .dim { color: #64748b; }
+    .dim { color: var(--ojas-text-muted); }
 
     .view-cell {
       transition: background-color 0.12s ease-out, border-color 0.12s ease-out;

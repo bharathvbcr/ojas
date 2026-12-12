@@ -52,8 +52,19 @@
 //!    `adamw_step`. It never folds the scale into a single rate or runs two updates.
 //! 7. Every method fails closed: a refusal is an `Err`, and nothing moves after an `Err` from
 //!    `adamw_step` is returned before its first write.
+//! 8. **Several sequences in one pass is opt-in.** [`StepProvider::batch_rows`] says how many
+//!    sequences of one width the provider runs in one forward and backward
+//!    ([`StepProvider::accumulate_batch`]); its default is 1, and a loop that is told 1 for every
+//!    width runs item 1 exactly, one `accumulate` per sequence in the plan's order. A provider
+//!    that answers more for a width does so only under a [`RowBatch`] its caller selected, because
+//!    a pass over several rows sums each weight gradient over all of them at once, which is not the
+//!    sum of the per-row gradients added one after another: the values agree to rounding, the bits
+//!    need not. Such a pass still adds into the bank under one [`BankMode`] (the first pass of a
+//!    step overwrites), and a provider that cannot run the rows it was asked for refuses, it never
+//!    runs fewer.
 
 use std::fmt;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
 /// One parameter-table entry: its name and its shape, as the model's reference implementation
@@ -128,7 +139,8 @@ pub struct CheckpointContext {
     pub optimizer_step: u64,
     /// The run's seed (the batch order is a function of it).
     pub seed: u64,
-    /// The epoch the checkpoint is in.
+    /// The epoch the checkpoint is in: at a save, the epoch being trained; at a resume, the
+    /// epoch the checkpoint was written in (an epoch advance moves the loop, not this).
     pub epoch: u64,
     /// The consumed-batch digest at the checkpoint, lowercase hex.
     pub consumed_digest: String,
@@ -263,6 +275,129 @@ impl AdamWHyper {
 /// returns a block of the same shape.
 pub type HiddenGrad<'a> = dyn FnMut(&[u32], &[f32]) -> Result<Vec<f32>, StepError> + 'a;
 
+/// How many sequences of one width a provider may run in one forward and backward
+/// ([`StepProvider::accumulate_batch`]). Selected by the caller, never by the provider: anything
+/// but [`RowBatch::Off`] sums a pass's weight gradients over all its rows at once, so its bits
+/// are not the per-row path's (contract item 8).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RowBatch {
+    /// One sequence per pass: the per-row path, bit for bit. The default.
+    #[default]
+    Off,
+    /// As many sequences of a width as the provider measures to fit, up to the width's count.
+    Auto,
+    /// At most this many per pass (2 or more); a provider that cannot fit them refuses.
+    Rows(NonZeroUsize),
+}
+
+impl RowBatch {
+    /// `off`, `auto`, or a row count of 2 or more. One row per pass is `off`, so `1` is
+    /// refused rather than given a second spelling.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw {
+            "off" => Ok(Self::Off),
+            "auto" => Ok(Self::Auto),
+            n => match n.parse::<usize>() {
+                Ok(0 | 1) => Err(format!(
+                    "row batch {n}: one sequence per pass is \"off\"; a count is 2 or more"
+                )),
+                Ok(n) => NonZeroUsize::new(n)
+                    .map(Self::Rows)
+                    .ok_or_else(|| format!("row batch {n} is not a count")),
+                Err(_) => Err(format!(
+                    "row batch {n:?} is not off, auto or a row count of 2 or more"
+                )),
+            },
+        }
+    }
+
+    /// The spelling [`RowBatch::parse`] takes.
+    pub fn as_string(self) -> String {
+        match self {
+            Self::Off => "off".to_owned(),
+            Self::Auto => "auto".to_owned(),
+            Self::Rows(n) => n.to_string(),
+        }
+    }
+}
+
+/// The checks every [`StepProvider::accumulate_batch`] makes before it runs anything: at least
+/// one sequence, every sequence of the first one's width (no padding), and `rows * width` within
+/// the `u32` flat position a pass's outside loss reads. Returns the width. Each sequence's own
+/// checks ([`SequenceJob::validate`]) are the provider's, as for `accumulate`.
+pub fn check_batch(jobs: &[SequenceJob<'_>]) -> Result<usize, StepError> {
+    let Some(first) = jobs.first() else {
+        return Err(StepError::Contract(
+            "a pass needs at least one sequence".into(),
+        ));
+    };
+    let width = first.tokens.len();
+    if let Some((i, j)) = jobs
+        .iter()
+        .enumerate()
+        .find(|(_, j)| j.tokens.len() != width)
+    {
+        return Err(StepError::Contract(format!(
+            "sequence {i} of a pass has {} tokens and sequence 0 has {width}: a pass is one width, \
+             unpadded",
+            j.tokens.len()
+        )));
+    }
+    let flat = (jobs.len() as u64).checked_mul(width as u64);
+    if flat.is_none_or(|n| n > u64::from(u32::MAX)) {
+        return Err(StepError::Contract(format!(
+            "{} sequences of {width} tokens exceed the u32 flat positions of a pass",
+            jobs.len()
+        )));
+    }
+    Ok(width)
+}
+
+/// [`StepProvider::accumulate_batch`]'s default, for a provider that overrides it and still runs
+/// some passes row by row: `jobs` ([`check_batch`]) one at a time through
+/// [`StepProvider::accumulate`], the first under `mode` and the rest under [`BankMode::Add`],
+/// with `external` called once per row that has outside positions, at that row's flat indices.
+pub fn accumulate_rows<P: StepProvider + ?Sized>(
+    provider: &mut P,
+    jobs: &[SequenceJob<'_>],
+    mode: BankMode,
+    mut external: Option<&mut HiddenGrad<'_>>,
+) -> Result<Vec<f64>, StepError> {
+    let width = check_batch(jobs)?;
+    let mut sums = Vec::with_capacity(jobs.len());
+    for (r, job) in jobs.iter().enumerate() {
+        let row_mode = if r == 0 { mode } else { BankMode::Add };
+        let sum = if job.hidden_at.is_empty() {
+            provider.accumulate(job, row_mode, None)?
+        } else {
+            let outside = external.as_deref_mut().ok_or_else(|| {
+                StepError::Contract(
+                    "hidden positions were requested without a gradient callback".into(),
+                )
+            })?;
+            // In range: `check_batch` bounds rows * width by u32.
+            let base = (r * width) as u32;
+            let mut row = |pos: &[u32], hidden: &[f32]| {
+                let flat: Vec<u32> = pos.iter().map(|&p| base + p).collect();
+                outside(&flat, hidden)
+            };
+            provider.accumulate(job, row_mode, Some(&mut row))?
+        };
+        sums.push(sum);
+    }
+    Ok(sums)
+}
+
+/// The checks of a [`StepProvider::batch_rows`] question: a width and a count of at least 1.
+pub fn check_batch_request(width: usize, want: usize) -> Result<(), StepError> {
+    if width == 0 || want == 0 {
+        return Err(StepError::Contract(format!(
+            "a pass of {want} sequences of {width} tokens: both are at least 1"
+        )));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum StepError {
     /// The caller asked for something the contract above does not allow.
@@ -311,6 +446,35 @@ pub trait StepProvider {
         mode: BankMode,
         external: Option<&mut HiddenGrad<'_>>,
     ) -> Result<f64, StepError>;
+
+    /// The most sequences of `width` tokens this provider runs in one pass of
+    /// [`StepProvider::accumulate_batch`], between 1 and `want`. The default is 1: every
+    /// sequence is its own pass, and a loop told 1 for every width runs the per-row path
+    /// (contract item 8). A provider answering more does so only under a [`RowBatch`] its caller
+    /// selected, and measures what it answers (a device provider by a dry run under its budget).
+    fn batch_rows(&mut self, width: usize, want: usize) -> Result<usize, StepError> {
+        check_batch_request(width, want)?;
+        Ok(1)
+    }
+
+    /// Forward and backward `jobs` (one width, [`check_batch`]) into the bank as one pass, the
+    /// bank under `mode` for the pass. Returns each sequence's unscaled row cross-entropy sum, in
+    /// `jobs` order. `external` is called with the pass's outside-loss positions as flat indices
+    /// `row * width + position`, rows ascending and each row's positions in its job's order, and
+    /// a row-major block of their hidden states; it returns the block's gradient. It must be
+    /// `Some` when any job has `hidden_at`.
+    ///
+    /// The default runs the jobs one at a time through [`StepProvider::accumulate`], the first
+    /// under `mode` and the rest under [`BankMode::Add`], each its own pass: exactly the per-row
+    /// path, with `external` called once per row that has outside positions.
+    fn accumulate_batch(
+        &mut self,
+        jobs: &[SequenceJob<'_>],
+        mode: BankMode,
+        external: Option<&mut HiddenGrad<'_>>,
+    ) -> Result<Vec<f64>, StepError> {
+        accumulate_rows(self, jobs, mode, external)
+    }
 
     /// Sum of squares of every gradient in the bank.
     fn grad_sq_norm(&mut self) -> Result<f64, StepError>;
@@ -364,8 +528,25 @@ pub trait StepProvider {
         self.save_state(dir)
     }
 
-    /// [`StepProvider::load_state`] with the loop's checkpoint context (the resumed
-    /// checkpoint's). The loop calls this form.
+    /// [`StepProvider::save_state_with`], returning each written file paired with an optional
+    /// precomputed lowercase-hex SHA-256 digest of its on-disk bytes. The loop calls this form
+    /// and skips re-reading any file whose digest is supplied; providers that do not compute
+    /// digests while writing keep the default.
+    fn save_state_with_digests(
+        &mut self,
+        dir: &Path,
+        context: &CheckpointContext,
+    ) -> Result<Vec<(PathBuf, Option<String>)>, StepError> {
+        Ok(self
+            .save_state_with(dir, context)?
+            .into_iter()
+            .map(|p| (p, None))
+            .collect())
+    }
+
+    /// [`StepProvider::load_state`] with the loop's checkpoint context: the one the resumed
+    /// checkpoint was written under, also when the loop resumes it at the start of the next
+    /// epoch. The loop calls this form.
     fn load_state_with(
         &mut self,
         dir: &Path,
@@ -443,6 +624,20 @@ pub trait BatchStepProvider<B: ?Sized> {
         _context: &CheckpointContext,
     ) -> Result<Vec<PathBuf>, StepError> {
         self.save_state(dir)
+    }
+
+    /// [`BatchStepProvider::save_state_with`], returning each written file paired with an optional
+    /// precomputed lowercase-hex SHA-256 digest of its on-disk bytes.
+    fn save_state_with_digests(
+        &mut self,
+        dir: &Path,
+        context: &CheckpointContext,
+    ) -> Result<Vec<(PathBuf, Option<String>)>, StepError> {
+        Ok(self
+            .save_state_with(dir, context)?
+            .into_iter()
+            .map(|p| (p, None))
+            .collect())
     }
 
     /// [`BatchStepProvider::load_state`] with the loop's [`CheckpointContext`].
@@ -649,6 +844,154 @@ mod tests {
         let mut nan = job(&toks, &[1], &[3], &[]);
         nan.rows.scale = f32::NAN;
         assert!(nan.validate(8).is_err());
+    }
+
+    #[test]
+    fn a_row_batch_is_off_auto_or_two_rows_and_more() {
+        assert_eq!(RowBatch::default(), RowBatch::Off);
+        assert_eq!(RowBatch::parse("off"), Ok(RowBatch::Off));
+        assert_eq!(RowBatch::parse("auto"), Ok(RowBatch::Auto));
+        let four = RowBatch::parse("4").unwrap();
+        assert_eq!(four, RowBatch::Rows(NonZeroUsize::new(4).unwrap()));
+        for (spelling, rb) in [
+            ("off", RowBatch::Off),
+            ("auto", RowBatch::Auto),
+            ("4", four),
+        ] {
+            assert_eq!(rb.as_string(), spelling);
+        }
+        for bad in ["0", "1", "-2", "two", "", "auto "] {
+            assert!(RowBatch::parse(bad).is_err(), "{bad:?} is refused");
+        }
+    }
+
+    #[test]
+    fn a_pass_is_one_width_and_not_empty() {
+        let (a, b, c) = ([1u32, 2, 3], [4u32, 5, 6], [7u32, 8]);
+        let jobs = [job(&a, &[1], &[3], &[]), job(&b, &[], &[], &[0])];
+        assert_eq!(check_batch(&jobs), Ok(3));
+        assert!(check_batch(&[]).is_err(), "no sequence");
+        let mixed = [job(&a, &[], &[], &[]), job(&c, &[], &[], &[])];
+        assert!(check_batch(&mixed).is_err(), "two widths in one pass");
+        assert!(check_batch_request(3, 2).is_ok());
+        assert!(check_batch_request(0, 2).is_err());
+        assert!(check_batch_request(3, 0).is_err());
+    }
+
+    /// Records every call, so the default `accumulate_batch` can be compared with the per-row
+    /// calls it stands for.
+    #[derive(Default)]
+    struct Calls {
+        log: Vec<(Vec<u32>, BankMode, Vec<u32>)>,
+        outside: Vec<Vec<u32>>,
+    }
+
+    impl StepProvider for Calls {
+        fn parameters(&self) -> &[ParamSpec] {
+            &[]
+        }
+        fn hidden_size(&self) -> usize {
+            1
+        }
+        fn vocab_size(&self) -> usize {
+            16
+        }
+        fn accumulate(
+            &mut self,
+            job: &SequenceJob<'_>,
+            mode: BankMode,
+            external: Option<&mut HiddenGrad<'_>>,
+        ) -> Result<f64, StepError> {
+            let mut seen = Vec::new();
+            if !job.hidden_at.is_empty() {
+                let cb = external.ok_or_else(|| StepError::Contract("no callback".into()))?;
+                let hidden: Vec<f32> = job.hidden_at.iter().map(|&p| p as f32).collect();
+                let back = cb(job.hidden_at, &hidden)?;
+                seen = back.iter().map(|&x| x as u32).collect();
+            }
+            self.log.push((job.tokens.to_vec(), mode, seen));
+            Ok(job.tokens[0] as f64)
+        }
+        fn grad_sq_norm(&mut self) -> Result<f64, StepError> {
+            Ok(0.0)
+        }
+        fn supports_lr_scale(&self) -> bool {
+            false
+        }
+        fn adamw_step(
+            &mut self,
+            _: &AdamWHyper,
+            _: u64,
+            _: &[f64],
+            _: &[f64],
+        ) -> Result<(), StepError> {
+            Ok(())
+        }
+        fn step_count(&self) -> u64 {
+            0
+        }
+        fn read_parameters(&mut self) -> Result<Vec<Vec<f32>>, StepError> {
+            Ok(Vec::new())
+        }
+        fn describe(&self) -> String {
+            "calls".into()
+        }
+        fn save_state(&mut self, _: &Path) -> Result<Vec<PathBuf>, StepError> {
+            Ok(Vec::new())
+        }
+        fn load_state(&mut self, _: &Path) -> Result<(), StepError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn the_default_pass_is_the_per_row_calls_in_order() {
+        let (a, b, c) = ([1u32, 2, 3], [4u32, 5, 6], [7u32, 8, 9]);
+        let jobs = [
+            job(&a, &[], &[], &[2]),
+            job(&b, &[], &[], &[]),
+            job(&c, &[], &[], &[0, 1]),
+        ];
+        let mut p = Calls::default();
+        assert_eq!(
+            p.batch_rows(3, 3),
+            Ok(1),
+            "the default runs one row per pass"
+        );
+        assert!(p.batch_rows(0, 3).is_err());
+        let mut outside_calls: Vec<Vec<u32>> = Vec::new();
+        let mut cb = |flat: &[u32], hidden: &[f32]| -> Result<Vec<f32>, StepError> {
+            outside_calls.push(flat.to_vec());
+            // Hand back the flat index, to show which one the row's callback saw.
+            assert_eq!(flat.len(), hidden.len());
+            Ok(flat.iter().map(|&f| f as f32).collect())
+        };
+        let sums = p
+            .accumulate_batch(&jobs, BankMode::Overwrite, Some(&mut cb))
+            .unwrap();
+        p.outside = outside_calls;
+        assert_eq!(sums, vec![1.0, 4.0, 7.0]);
+        let modes: Vec<BankMode> = p.log.iter().map(|(_, m, _)| *m).collect();
+        assert_eq!(
+            modes,
+            vec![BankMode::Overwrite, BankMode::Add, BankMode::Add],
+            "the first row under the pass's mode, the rest added"
+        );
+        assert_eq!(p.log[0].0, a.to_vec());
+        assert_eq!(p.log[2].0, c.to_vec());
+        // Row 0's position 2 is flat 2; row 2's positions 0 and 1 are flat 6 and 7.
+        assert_eq!(p.outside, vec![vec![2], vec![6, 7]]);
+        assert_eq!(p.log[2].2, vec![6, 7]);
+
+        let mut q = Calls::default();
+        assert!(
+            q.accumulate_batch(&jobs, BankMode::Add, None).is_err(),
+            "outside positions without a callback are refused"
+        );
+        let mixed = [job(&a, &[], &[], &[]), job(&[1, 2], &[], &[], &[])];
+        let mut m = Calls::default();
+        assert!(m.accumulate_batch(&mixed, BankMode::Add, None).is_err());
+        assert!(m.log.is_empty(), "nothing ran before the width check");
     }
 
     #[test]
