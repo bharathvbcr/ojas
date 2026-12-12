@@ -15,8 +15,8 @@
 
 use ojas_core::{
     round_f32_to_bf16, AffineGrad, AttentionOpts, Autocast, AutocastClass, AutocastMode, Backend,
-    BackendCore, BackendModule, Budget, Conv2dParams, ConvTranspose2dParams, DType, Numerics,
-    OjasError, Tensor, BACKEND_METHODS, SAM_AUTOCAST_POLICY,
+    BackendCore, BackendModule, Budget, Conv2dParams, Conv3dParams, ConvTranspose2dParams, DType,
+    Numerics, OjasError, Tensor, BACKEND_METHODS, SAM_AUTOCAST_POLICY,
 };
 use ojas_cpu::CpuBackend;
 
@@ -143,6 +143,13 @@ fn tensor(shape: &[usize], seed: u64, amp: f32) -> Tensor {
 fn positive(shape: &[usize], seed: u64) -> Tensor {
     let n = shape.iter().product();
     let v: Vec<f32> = values(n, seed, 0.4).iter().map(|x| 1.0 + x).collect();
+    Tensor::from_f32(&v, shape, &budget()).unwrap()
+}
+
+/// Values in `(0.15, 0.85)`, for probabilities in binary cross-entropy.
+fn unit_open(shape: &[usize], seed: u64) -> Tensor {
+    let n = shape.iter().product();
+    let v: Vec<f32> = values(n, seed, 0.35).iter().map(|x| 0.5 + x).collect();
     Tensor::from_f32(&v, shape, &budget()).unwrap()
 }
 
@@ -339,6 +346,28 @@ fn arguments(op: &str) -> Vec<Tensor> {
         "exp_forward" | "dropout_forward" => vec![tensor(&[3, 8], 68, 1.0)],
         "exp_backward" => vec![positive(&[3, 8], 68), tensor(&[3, 8], 69, 1.0)],
         "dropout_backward" => vec![positive(&[3, 8], 70), tensor(&[3, 8], 71, 1.0)],
+        "matmul_forward" => vec![tensor(&[2, 3, 4], 72, 1.0), tensor(&[2, 4, 5], 73, 1.0)],
+        "matmul_backward" => vec![
+            tensor(&[2, 3, 4], 72, 1.0),
+            tensor(&[2, 4, 5], 73, 1.0),
+            tensor(&[2, 3, 5], 74, 1.0),
+        ],
+        "conv3d_forward" => vec![
+            tensor(&[1, 2, 3, 3, 3], 75, 1.0),
+            tensor(&[2, 2, 2, 2, 2], 76, 1.0),
+            tensor(&[2], 77, 1.0),
+        ],
+        "conv3d_backward" => vec![
+            tensor(&[1, 2, 3, 3, 3], 75, 1.0),
+            tensor(&[2, 2, 2, 2, 2], 76, 1.0),
+            tensor(&[1, 2, 2, 2, 2], 78, 1.0),
+        ],
+        "bce_loss_forward" | "bce_loss_backward" => {
+            vec![unit_open(&[3, 8], 79), unit_open(&[3, 8], 80)]
+        }
+        "kl_div_loss_forward" | "kl_div_loss_backward" => {
+            vec![tensor(&[3, 8], 81, 1.0), positive(&[3, 8], 82)]
+        }
         "attention_forward" | "attention_forward_saving" => {
             let [q, k, v] = attn();
             vec![q, k, v, tensor(&[1, 2, 3, 5], 4, 2.0)]
@@ -510,6 +539,20 @@ fn try_call<B: Backend>(op: &str, backend: &B, a: &[Tensor]) -> Result<Vec<Tenso
         "l1_loss_backward" => one(backend.l1_loss_backward(&a[0], &a[1])),
         "huber_loss_forward" => one(backend.huber_loss_forward(&a[0], &a[1], 1.0)),
         "huber_loss_backward" => one(backend.huber_loss_backward(&a[0], &a[1], 1.0)),
+        "matmul_forward" => one(backend.matmul_forward(&a[0], &a[1])),
+        "matmul_backward" => backend
+            .matmul_backward(&a[0], &a[1], &a[2])
+            .map(|(ga, gb)| vec![ga, gb]),
+        "conv3d_forward" => {
+            one(backend.conv3d_forward(&a[0], &a[1], Some(&a[2]), Conv3dParams::new()))
+        }
+        "conv3d_backward" => backend
+            .conv3d_backward(&a[0], &a[1], true, &a[2], Conv3dParams::new())
+            .map(|g| vec![g.input, g.weight, g.bias.unwrap()]),
+        "bce_loss_forward" => one(backend.bce_loss_forward(&a[0], &a[1])),
+        "bce_loss_backward" => one(backend.bce_loss_backward(&a[0], &a[1])),
+        "kl_div_loss_forward" => one(backend.kl_div_loss_forward(&a[0], &a[1])),
+        "kl_div_loss_backward" => one(backend.kl_div_loss_backward(&a[0], &a[1])),
         "attention_forward" => {
             one(backend.attention_forward(&a[0], &a[1], &a[2], opts(Some(&a[3]))))
         }

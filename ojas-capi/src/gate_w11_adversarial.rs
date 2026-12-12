@@ -100,10 +100,12 @@ fn the_call_table_covers_every_op() {
     // `sqrt`, `exp`, `log`, `dropout`, `mse_loss`, `l1_loss`,
     // `huber_loss`, forward and backward; #55 and #67 both add these twenty,
     // one set of trait methods): compute ops named nowhere in this file, so
-    // they are polled and `refused` rises by 25 in all.
+    // they are polled and `refused` rises by 25 in all. 149 since `matmul`,
+    // `conv3d`, `bce_loss`, and `kl_div_loss` (forward and backward, 8 compute
+    // ops): polled, so `refused` rises by 8.
     assert_eq!(
         ops.len(),
-        141,
+        149,
         "op count changed: pin the new op's admission"
     );
 }
@@ -209,8 +211,10 @@ fn a_tripped_gate_refuses_polling_ops_without_repolling_and_keeps_commit_ops_ope
     // (114 ops less the same four), polled and not in NEVER_POLL; 111 since
     // `upload_from` (115 ops less the same four), polled as `upload` is;
     // 112 since `linear_accumulate` (116 ops less the same four); 137 since
-    // the 25 ops above (141 ops less the same four), none in NEVER_POLL.
-    assert_eq!(refused, 137);
+    // the 25 ops above (141 ops less the same four), none in NEVER_POLL;
+    // 145 since the 8 ops above (`matmul`, `conv3d`, `bce_loss`, `kl_div_loss`,
+    // forward and backward; 149 ops less the same four), none in NEVER_POLL.
+    assert_eq!(refused, 145);
     assert_eq!(
         polls.load(Ordering::SeqCst),
         1,

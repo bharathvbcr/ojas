@@ -12,8 +12,8 @@ use std::collections::BTreeSet;
 use ojas_core::{
     AdamWBatchEntry, AdamWConfig, AffineSpec, AttentionOpts, AutocastMode, Backend,
     BackendCapabilities, BackendCore, BackendId, Budget, CeChunk, CeGrads, Conv2dParams,
-    ConvTranspose2dParams, DType, GdnInputs, HostFold, HostSink, HostSlice, HostSource,
-    MuonNs5Config, Numerics, OjasError, Tensor, BACKEND_OP_METHODS,
+    Conv3dParams, ConvTranspose2dParams, DType, GdnInputs, HostFold, HostSink, HostSlice,
+    HostSource, MuonNs5Config, Numerics, OjasError, Tensor, BACKEND_OP_METHODS,
 };
 use ojas_cpu::CpuBackend;
 use ojas_metal::{Conv2dTensorOps, MetalBackend, METAL_EXACT_OPS, METAL_SUPPORTED_OPS};
@@ -269,12 +269,24 @@ fn invoke_op<B: Backend + ?Sized>(
         "log_backward" => b.log_backward(dev_t, dev_t).map(|_| ()),
         "dropout_forward" => b.dropout_forward(dev_t, 0.5, 7, 11).map(|_| ()),
         "dropout_backward" => b.dropout_backward(dev_t, dev_t).map(|_| ()),
+        "matmul_forward" => b.matmul_forward(dev_t, dev_t).map(|_| ()),
+        "matmul_backward" => b.matmul_backward(dev_t, dev_t, dev_t).map(|_| ()),
         "mse_loss_forward" => b.mse_loss_forward(dev_t, dev_t).map(|_| ()),
         "mse_loss_backward" => b.mse_loss_backward(dev_t, dev_t).map(|_| ()),
         "l1_loss_forward" => b.l1_loss_forward(dev_t, dev_t).map(|_| ()),
         "l1_loss_backward" => b.l1_loss_backward(dev_t, dev_t).map(|_| ()),
         "huber_loss_forward" => b.huber_loss_forward(dev_t, dev_t, 1.0).map(|_| ()),
         "huber_loss_backward" => b.huber_loss_backward(dev_t, dev_t, 1.0).map(|_| ()),
+        "conv3d_forward" => b
+            .conv3d_forward(dev_t, dev_t, None, Conv3dParams::new())
+            .map(|_| ()),
+        "conv3d_backward" => b
+            .conv3d_backward(dev_t, dev_t, false, dev_t, Conv3dParams::new())
+            .map(|_| ()),
+        "bce_loss_forward" => b.bce_loss_forward(dev_t, dev_t).map(|_| ()),
+        "bce_loss_backward" => b.bce_loss_backward(dev_t, dev_t).map(|_| ()),
+        "kl_div_loss_forward" => b.kl_div_loss_forward(dev_t, dev_t).map(|_| ()),
+        "kl_div_loss_backward" => b.kl_div_loss_backward(dev_t, dev_t).map(|_| ()),
         "reduce_sum" => b.reduce_sum(dev_t, 0).map(|_| ()),
         "reduce_sum_backward" => b.reduce_sum_backward(dev_t, &[1], 0).map(|_| ()),
         "reduce_mean" => b.reduce_mean(dev_t, 0).map(|_| ()),
@@ -506,12 +518,20 @@ const METAL_REFUSED_OPS: &[&str] = &[
     "log_backward",
     "dropout_forward",
     "dropout_backward",
+    "matmul_forward",
+    "matmul_backward",
     "mse_loss_forward",
     "mse_loss_backward",
     "l1_loss_forward",
     "l1_loss_backward",
     "huber_loss_forward",
     "huber_loss_backward",
+    "conv3d_forward",
+    "conv3d_backward",
+    "bce_loss_forward",
+    "bce_loss_backward",
+    "kl_div_loss_forward",
+    "kl_div_loss_backward",
 ];
 
 #[test]

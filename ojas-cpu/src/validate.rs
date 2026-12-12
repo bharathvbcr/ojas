@@ -169,56 +169,42 @@ const WIDEN_BLOCK: usize = 1 << 17;
 
 /// The operands of a matmul-class op, each `F32`, `Bf16`, or `F16`.
 ///
-/// With all-`F32` contiguous operands this is [`f32_operands`] (zero copy).
-/// Otherwise every operand's layout is checked in argument order (materializing
-/// non-contiguous host views charged to `budget`), then each one's NaN and
-/// infinity scan in argument order, then each `Bf16` or `F16` operand is
-/// widened into scratch charged to `budget`.
+/// With no `Bf16` or `F16` operand this is [`f32_operands`] (zero copy).
+/// Otherwise every operand's layout is checked in argument order, then each
+/// one's NaN and infinity scan in argument order (a `Bf16` or `F16` operand's
+/// on its bits, before anything is charged), then each `Bf16` or `F16` operand
+/// is widened into scratch charged to `budget`.
 pub(crate) fn matmul_operands<'t, const N: usize>(
     op: &'static str,
     exec: Exec<'_>,
     budget: &Budget,
     ts: [&'t Tensor; N],
 ) -> Result<[Wide<'t>; N], OjasError> {
-    let all_f32_contig = ts
+    if ts
         .iter()
-        .all(|t| t.dtype() == DType::F32 && t.is_contiguous().unwrap_or(false));
-    if all_f32_contig {
+        .all(|t| !matches!(t.dtype(), DType::Bf16 | DType::F16))
+    {
         return Ok(f32_operands(op, exec, ts)?.map(Wide::Read));
     }
-    let mut materialized: Vec<Option<Tensor>> = Vec::with_capacity(N);
     for t in ts {
-        if t.device().is_some() {
-            check_layout(op, t, matmul_dtype(t))?;
-        }
-        if !t.is_contiguous()? {
-            materialized.push(Some(t.contiguous(budget)?));
-        } else {
-            check_layout(op, t, matmul_dtype(t))?;
-            materialized.push(None);
-        }
+        check_layout(op, t, matmul_dtype(t))?;
     }
-    for (i, t) in ts.iter().enumerate() {
-        let cur = materialized[i].as_ref().unwrap_or(t);
-        let finite = match cur.dtype() {
-            DType::Bf16 => bf16_window_finite(exec, cur.bf16_slice()?)?,
-            DType::F16 => f16_window_finite(exec, cur.f16_slice()?)?,
-            _ => cur.all_finite_cached(|w| window_finite(exec, w))?,
+    for t in ts {
+        let finite = match t.dtype() {
+            DType::Bf16 => bf16_window_finite(exec, t.bf16_slice()?)?,
+            DType::F16 => f16_window_finite(exec, t.f16_slice()?)?,
+            _ => t.all_finite_cached(|w| window_finite(exec, w))?,
         };
         if !finite {
             return Err(nonfinite(op));
         }
     }
     let mut out = Vec::with_capacity(N);
-    for (i, t) in ts.iter().enumerate() {
-        let cur = materialized[i].as_ref().unwrap_or(t);
-        out.push(match cur.dtype() {
-            DType::Bf16 => Wide::Widened(widen_bf16(exec, budget, cur.bf16_slice()?)?),
-            DType::F16 => Wide::Widened(widen_f16(exec, budget, cur.f16_slice()?)?),
-            _ => match materialized[i].as_ref() {
-                Some(m) => Wide::Owned(m.f32_slice()?.to_vec()),
-                None => Wide::Read(t.f32_slice()?),
-            },
+    for t in ts {
+        out.push(match t.dtype() {
+            DType::Bf16 => Wide::Widened(widen_bf16(exec, budget, t.bf16_slice()?)?),
+            DType::F16 => Wide::Widened(widen_f16(exec, budget, t.f16_slice()?)?),
+            _ => Wide::Read(t.f32_slice()?),
         });
     }
     out.try_into()

@@ -648,20 +648,6 @@ impl BackendFloat for CpuBackend {
     fn mul_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "mul_forward";
         mul_forward_dims(a, b)?;
-        let a_mat;
-        let a = if a.device().is_none() && !a.is_contiguous()? {
-            a_mat = a.contiguous(&self.budget)?;
-            &a_mat
-        } else {
-            a
-        };
-        let b_mat;
-        let b = if b.device().is_none() && !b.is_contiguous()? {
-            b_mat = b.contiguous(&self.budget)?;
-            &b_mat
-        } else {
-            b
-        };
         if a.shape() != b.shape() {
             return self.broadcast_mul_forward(a, b);
         }
@@ -677,27 +663,6 @@ impl BackendFloat for CpuBackend {
     ) -> Result<(Tensor, Tensor), OjasError> {
         const OP: &str = "mul_backward";
         mul_backward_dims(a, b, grad_output)?;
-        let a_mat;
-        let a = if a.device().is_none() && !a.is_contiguous()? {
-            a_mat = a.contiguous(&self.budget)?;
-            &a_mat
-        } else {
-            a
-        };
-        let b_mat;
-        let b = if b.device().is_none() && !b.is_contiguous()? {
-            b_mat = b.contiguous(&self.budget)?;
-            &b_mat
-        } else {
-            b
-        };
-        let gy_mat;
-        let grad_output = if grad_output.device().is_none() && !grad_output.is_contiguous()? {
-            gy_mat = grad_output.contiguous(&self.budget)?;
-            &gy_mat
-        } else {
-            grad_output
-        };
         if a.shape() != b.shape() {
             return self.broadcast_mul_backward(a, b, grad_output);
         }
@@ -717,20 +682,6 @@ impl BackendFloat for CpuBackend {
     fn residual_add_forward(&self, x: &Tensor, y: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "residual_add_forward";
         residual_add_forward_dims(x, y)?;
-        let x_mat;
-        let x = if x.device().is_none() && !x.is_contiguous()? {
-            x_mat = x.contiguous(&self.budget)?;
-            &x_mat
-        } else {
-            x
-        };
-        let y_mat;
-        let y = if y.device().is_none() && !y.is_contiguous()? {
-            y_mat = y.contiguous(&self.budget)?;
-            &y_mat
-        } else {
-            y
-        };
         if x.shape() != y.shape() {
             return self.broadcast_add_forward(x, y);
         }
@@ -747,27 +698,6 @@ impl BackendFloat for CpuBackend {
         // Checked in place and copied byte for byte into two charged
         // tensors (pointwise.rs `add_backward`); nothing is decoded.
         residual_add_backward_dims(x, y, grad_output)?;
-        let x_mat;
-        let x = if x.device().is_none() && !x.is_contiguous()? {
-            x_mat = x.contiguous(&self.budget)?;
-            &x_mat
-        } else {
-            x
-        };
-        let y_mat;
-        let y = if y.device().is_none() && !y.is_contiguous()? {
-            y_mat = y.contiguous(&self.budget)?;
-            &y_mat
-        } else {
-            y
-        };
-        let gy_mat;
-        let grad_output = if grad_output.device().is_none() && !grad_output.is_contiguous()? {
-            gy_mat = grad_output.contiguous(&self.budget)?;
-            &gy_mat
-        } else {
-            grad_output
-        };
         if x.shape() != y.shape() {
             return self.broadcast_add_backward(x, y, grad_output);
         }
@@ -1222,7 +1152,9 @@ impl BackendFloat for CpuBackend {
     fn matmul_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "matmul_forward";
         let dims = ojas_core::matmul_forward_dims(a, b)?;
-        let [av, bv] = matmul_operands(OP, self.exec(), &self.budget, [a, b])?;
+        let a_c = a.host_window_or_contiguous(&self.budget)?;
+        let b_c = b.host_window_or_contiguous(&self.budget)?;
+        let [av, bv] = matmul_operands(OP, self.exec(), &self.budget, [&a_c, &b_c])?;
         crate::linalg::matmul_forward(
             OP,
             &self.budget,
@@ -1241,7 +1173,10 @@ impl BackendFloat for CpuBackend {
     ) -> Result<(Tensor, Tensor), OjasError> {
         const OP: &str = "matmul_backward";
         let dims = ojas_core::matmul_backward_dims(a, b, grad_output)?;
-        let [av, bv, dyv] = matmul_operands(OP, self.exec(), &self.budget, [a, b, grad_output])?;
+        let a_c = a.host_window_or_contiguous(&self.budget)?;
+        let b_c = b.host_window_or_contiguous(&self.budget)?;
+        let dy_c = grad_output.host_window_or_contiguous(&self.budget)?;
+        let [av, bv, dyv] = matmul_operands(OP, self.exec(), &self.budget, [&a_c, &b_c, &dy_c])?;
         crate::linalg::matmul_backward(
             OP,
             &self.budget,

@@ -99,9 +99,15 @@ fn contiguous_materializes_strided_views_and_charges_budget() -> Result<(), Ojas
         Err(OjasError::CapacityExceeded { .. })
     ));
 
-    // Non-contiguous view works directly in CpuBackend binary ops and matmul.
+    // Existing binary ops still refuse strided views until materialized via `.contiguous()`,
+    // while `matmul_forward` materializes strided host views directly.
     let be = cpu(1 << 20);
-    let y = be.residual_add_forward(&t_view, &packed)?;
+    assert!(matches!(
+        be.residual_add_forward(&t_view, &packed),
+        Err(OjasError::Shape { .. })
+    ));
+    let t_contig = t_view.contiguous(be.budget())?;
+    let y = be.residual_add_forward(&t_contig, &packed)?;
     assert_eq!(y.to_f32_vec()?, vec![2.0, 8.0, 4.0, 10.0, 6.0, 12.0]);
 
     let rhs = Tensor::from_f32(&[1.0, 0.0, 0.0, 1.0], &[2, 2], be.budget())?;
