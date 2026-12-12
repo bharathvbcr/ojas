@@ -55,11 +55,11 @@ pub enum BackendId {
 ///   `value_residual_blend_backward`, and `gelu_erf_forward` /
 ///   `gelu_erf_backward` (`f64` erf series).
 ///
-/// On the CPU `exp` is correctly rounded (`exp_exact`, `f64` polynomial) and
-/// the same on every platform, but `ln` (cross-entropy's loss) still comes
-/// from the platform libm, which does not round alike everywhere (glibc and
-/// Apple differ), so a loss's bits match across thread counts, not across
-/// platforms.
+/// On the CPU `exp` (`exp_exact`), `ln` (`ln_exact` / `ln_f64`), `log1p`
+/// (`log1p_exact` / `log1p_f64`), `cos` / `sin_cos` (`cos_f64` / `sin_cos_f64`),
+/// and `pow` (`pow_exact` / `pow_f64`) are pure-Rust `f64` implementations
+/// with no platform libm calls, so `Exact` bits match across both thread
+/// counts and host operating systems.
 ///
 /// `Fast` may fuse multiply-adds, use SIMD intrinsics or a vendor BLAS, and
 /// reorder within a reduction; the bits still must not depend on the thread

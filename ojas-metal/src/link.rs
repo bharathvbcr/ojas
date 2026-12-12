@@ -1803,6 +1803,7 @@ pub(crate) enum Reply {
 pub(crate) struct Msg {
     pub cmd: Cmd,
     pub bf16_accum: bool,
+    pub exact: bool,
     pub reply: Option<mpsc::SyncSender<Res<Reply>>>,
 }
 
@@ -1986,6 +1987,11 @@ impl Link {
     /// two closures that each call the other's backend are exactly that
     /// cycle. [`Link::post`] never waits and stays allowed.
     pub(crate) fn call_with(&self, cmd: Cmd, bf16_accum: bool) -> Res<Reply> {
+        self.call_with_exact(cmd, bf16_accum, false)
+    }
+
+    /// Run `cmd` on the device thread with explicit `bf16_accum` and `exact` flags.
+    pub(crate) fn call_with_exact(&self, cmd: Cmd, bf16_accum: bool, exact: bool) -> Res<Reply> {
         if on_device_thread() {
             return Err(metal_err(
                 "device-thread re-entry refused: a with_runtime closure (or a budget trim it triggered) \
@@ -1998,6 +2004,7 @@ impl Link {
             .send(Msg {
                 cmd,
                 bf16_accum,
+                exact,
                 reply: Some(reply),
             })
             .map_err(|_| gone())?;
@@ -2012,6 +2019,7 @@ impl Link {
         let _ = self.tx.send(Msg {
             cmd,
             bf16_accum: false,
+            exact: false,
             reply: None,
         });
     }

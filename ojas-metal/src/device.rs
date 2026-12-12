@@ -90,6 +90,7 @@ pub(crate) fn conv2d_tops_scratch_elems(mode: Conv2dTensorOps, g: &ConvGeom) -> 
 }
 
 mod attn_bwd;
+mod exact_dev;
 mod pool;
 mod spatial_bwd;
 
@@ -631,6 +632,7 @@ struct Book {
     /// no threshold to be over.
     ws_limit: Option<u64>,
     bf16_accum: bool,
+    exact: bool,
     #[cfg(test)]
     /// Allocations to let through, then allocations to fail.
     fail_allocs: (u32, u32),
@@ -776,6 +778,7 @@ impl Worker {
             .iter()
             .chain(crate::encoder_bwd::KERNELS)
             .chain(crate::gemma_ops::KERNELS)
+            .chain(crate::exact::EXACT_KERNELS)
         {
             rt.pipeline(name).map_err(metal_err)?;
         }
@@ -814,6 +817,7 @@ impl Worker {
             mem_cap: MEM_CAP_CEILING.min(budget.cap_bytes() / 4),
             ws_limit: ws_limit_of(ws),
             bf16_accum: false,
+            exact: false,
             #[cfg(test)]
             fail_allocs: (0, 0),
             #[cfg(test)]
@@ -884,7 +888,11 @@ impl Worker {
                     "the tessl runtime is poisoned by an earlier faulted command buffer or by its third consecutive event-wait timeout",
                 ))
             } else {
-                self.book.borrow_mut().bf16_accum = msg.bf16_accum;
+                {
+                    let mut book = self.book.borrow_mut();
+                    book.bf16_accum = msg.bf16_accum;
+                    book.exact = msg.exact;
+                }
                 match catch_unwind(AssertUnwindSafe(|| self.command(msg.cmd))) {
                     Ok(out) => out.map_err(|err| self.lost_if_poisoned(err)),
                     Err(_) => {
@@ -2023,7 +2031,13 @@ impl Worker {
                 rows,
                 dim,
                 eps,
-            } => self.layer_norm([x, w, b], [rows, dim], eps),
+            } => {
+                if self.exact() {
+                    self.exact_layer_norm([x, w, b], [rows, dim], eps)
+                } else {
+                    self.layer_norm([x, w, b], [rows, dim], eps)
+                }
+            }
             Cmd::GeluErf { x } => self.gelu_erf(x),
             Cmd::Bcast {
                 x,
@@ -2035,7 +2049,13 @@ impl Worker {
                 ystride,
             } => self.bcast([x, y], mul, rank, &oshape, &xstride, &ystride),
             Cmd::ScaleFwd { x, scale } => self.scale_fwd(x, scale),
-            Cmd::Softmax { x, rows, dim } => self.softmax(x, rows, dim),
+            Cmd::Softmax { x, rows, dim } => {
+                if self.exact() {
+                    self.exact_softmax(x, rows, dim)
+                } else {
+                    self.softmax(x, rows, dim)
+                }
+            }
             Cmd::Embed {
                 table,
                 half,
@@ -2088,7 +2108,13 @@ impl Worker {
                 nout,
                 lane,
             } => self.linear_bwd_input(x, w, gy, rows, kin, nout, lane),
-            Cmd::Rms { sides, eps } => self.rms_sides(&sides, eps),
+            Cmd::Rms { sides, eps } => {
+                if self.exact() {
+                    self.exact_rms_sides(&sides, eps)
+                } else {
+                    self.rms_sides(&sides, eps)
+                }
+            }
             Cmd::Rope {
                 op,
                 x,
@@ -2100,7 +2126,13 @@ impl Worker {
                 mode,
                 backward,
             } => self.rope(op, [x, cos, sin], [rows, dim, rotary], mode, backward),
-            Cmd::Sdpa { q, k, v, geom } => self.sdpa(q, k, v, geom),
+            Cmd::Sdpa { q, k, v, geom } => {
+                if self.exact() {
+                    self.exact_sdpa(q, k, v, geom)
+                } else {
+                    self.sdpa(q, k, v, geom)
+                }
+            }
             Cmd::Attn {
                 op,
                 q,
@@ -2110,7 +2142,13 @@ impl Worker {
                 lens,
                 geom,
                 extra,
-            } => self.attn_gen(op, [q, k, v], bias, lens, geom, extra),
+            } => {
+                if self.exact() {
+                    self.exact_attn(op, [q, k, v], bias, lens, geom, extra)
+                } else {
+                    self.attn_gen(op, [q, k, v], bias, lens, geom, extra)
+                }
+            }
             Cmd::Conv2d {
                 op,
                 x,
@@ -2198,15 +2236,33 @@ impl Worker {
                 len,
             } => self.slice([x], [outer, inner, axis_len, start, len]),
             Cmd::Fill { bytes, word } => self.fill(bytes, word),
-            Cmd::GroupNorm { x, w, b, geom, eps } => self.group_norm([x, w, b], geom, eps),
-            Cmd::SdpaBwd { args, geom } => self.sdpa_bwd(args, geom),
+            Cmd::GroupNorm { x, w, b, geom, eps } => {
+                if self.exact() {
+                    self.exact_group_norm([x, w, b], geom, eps)
+                } else {
+                    self.group_norm([x, w, b], geom, eps)
+                }
+            }
+            Cmd::SdpaBwd { args, geom } => {
+                if self.exact() {
+                    self.exact_sdpa_bwd(args, geom)
+                } else {
+                    self.sdpa_bwd(args, geom)
+                }
+            }
             Cmd::AttnBwd {
                 op,
                 args,
                 bias,
                 lens,
                 geom,
-            } => self.attn_gen_bwd(op, args, bias, lens, geom),
+            } => {
+                if self.exact() {
+                    self.exact_attn_bwd(op, args, bias, lens, geom)
+                } else {
+                    self.attn_gen_bwd(op, args, bias, lens, geom)
+                }
+            }
             Cmd::Gate {
                 x,
                 w,
@@ -2320,7 +2376,13 @@ impl Worker {
                 ignore,
                 valid,
                 grad,
-            } => self.ce(logits, targets, rows, vocab, ignore, valid, grad),
+            } => {
+                if self.exact() {
+                    self.exact_ce(logits, targets, rows, vocab, ignore, valid, grad)
+                } else {
+                    self.ce(logits, targets, rows, vocab, ignore, valid, grad)
+                }
+            }
             Cmd::ClipNorm { grads } => self.clip_norm(&grads),
             Cmd::Scale { op, grads, scale } => self.scale(op, &grads, scale),
             Cmd::Accumulate { acc, g, in_place } => self.accumulate(acc, g, in_place),
@@ -2409,7 +2471,13 @@ impl Worker {
                 gy,
                 geom,
                 eps,
-            } => self.ln_bwd([x, w, b, gy], geom, eps),
+            } => {
+                if self.exact() {
+                    self.exact_ln_bwd([x, w, b, gy], geom, eps)
+                } else {
+                    self.ln_bwd([x, w, b, gy], geom, eps)
+                }
+            }
             Cmd::ClnBwd {
                 x,
                 w,
@@ -2419,7 +2487,13 @@ impl Worker {
                 eps,
             } => self.cln_bwd([x, w, b, gy], geom, eps),
             Cmd::GeluErfBwd { x, gy } => self.gelu_erf_bwd(x, gy),
-            Cmd::SoftmaxBwd { y, gy, rows, dim } => self.softmax_bwd(y, gy, rows, dim),
+            Cmd::SoftmaxBwd { y, gy, rows, dim } => {
+                if self.exact() {
+                    self.exact_softmax_bwd(y, gy, rows, dim)
+                } else {
+                    self.softmax_bwd(y, gy, rows, dim)
+                }
+            }
             Cmd::BcastGrad {
                 op,
                 g,
@@ -2430,8 +2504,20 @@ impl Worker {
             Cmd::GeluTanh { x } => self.gelu_tanh(x, None),
             Cmd::GeluTanhBwd { x, gy } => self.gelu_tanh(x, Some(gy)),
             Cmd::Tanh { x, gy } => self.tanh(x, gy),
-            Cmd::ReduceAxis { x, dims, mean } => self.reduce_axis(x, dims, mean),
-            Cmd::ReduceAxisBwd { g, dims, mean } => self.reduce_axis_bwd(g, dims, mean),
+            Cmd::ReduceAxis { x, dims, mean } => {
+                if self.exact() {
+                    self.exact_reduce_axis(x, dims, mean)
+                } else {
+                    self.reduce_axis(x, dims, mean)
+                }
+            }
+            Cmd::ReduceAxisBwd { g, dims, mean } => {
+                if self.exact() {
+                    self.exact_reduce_axis_bwd(g, dims, mean)
+                } else {
+                    self.reduce_axis_bwd(g, dims, mean)
+                }
+            }
             Cmd::LinearBwdWeight {
                 x,
                 gy,
@@ -3021,6 +3107,10 @@ impl Worker {
 
     pub(super) fn bf16_accum(&self) -> bool {
         self.book.borrow().bf16_accum
+    }
+
+    pub(super) fn exact(&self) -> bool {
+        self.book.borrow().exact
     }
 
     /// tessl's operands for `lane` on this device: [`Lane::Bf16`] needs
@@ -6180,7 +6270,9 @@ impl Worker {
                     // logits in `tile` (the stats kernel only reads it), so
                     // pass 2 starts from them instead of a second GEMM.
                     if pass == 0 || !one_col_tile {
-                        if self.bf16_accum() {
+                        if self.exact() {
+                            self.gemm_nt(Lane::FixedOrder, &x_v, &w_v, &tile_v, rr, d, cc)?;
+                        } else if self.bf16_accum() {
                             self.gemm_nt(Lane::Bf16Accum, &x_v, &w_v, &tile_v, rr, d, cc)?;
                         } else {
                             GemmOperands::ExactF32
@@ -6189,18 +6281,31 @@ impl Worker {
                         }
                     }
                     if pass == 0 {
-                        let bf16 = u32::from(self.bf16_accum());
-                        self.ktg("ojas_lce_stats", rr, 1, 256, |b| {
-                            bind(b, &tile, 0);
-                            bind(b, &t_rows, 1);
-                            bind_st(b, &st, 2);
-                            bind(b, &stats, 3);
-                            set_u32(b, rr_u, 4);
-                            set_u32(b, cc_u, 5);
-                            set_u32(b, col0_u, 6);
-                            set_u32(b, u32::from(ci == 0), 7);
-                            set_u32(b, bf16, 8);
-                        })?;
+                        if self.exact() {
+                            self.k1("ojas_exact_lce_stats_f32", rr, |b| {
+                                bind(b, &tile, 0);
+                                bind(b, &t_rows, 1);
+                                bind_st(b, &st, 2);
+                                bind(b, &stats, 3);
+                                set_u32(b, rr_u, 4);
+                                set_u32(b, cc_u, 5);
+                                set_u32(b, col0_u, 6);
+                                set_u32(b, u32::from(ci == 0), 7);
+                            })?;
+                        } else {
+                            let bf16 = u32::from(self.bf16_accum());
+                            self.ktg("ojas_lce_stats", rr, 1, 256, |b| {
+                                bind(b, &tile, 0);
+                                bind(b, &t_rows, 1);
+                                bind_st(b, &st, 2);
+                                bind(b, &stats, 3);
+                                set_u32(b, rr_u, 4);
+                                set_u32(b, cc_u, 5);
+                                set_u32(b, col0_u, 6);
+                                set_u32(b, u32::from(ci == 0), 7);
+                                set_u32(b, bf16, 8);
+                            })?;
+                        }
                         continue;
                     }
                     self.k2("ojas_lce_grad", cc, rr, |b| {
@@ -6218,7 +6323,9 @@ impl Worker {
                     })?;
                     if let (Some(gx), Some(gx_tmp)) = (&gx, &gx_tmp) {
                         let gx_rows = sub(gx_tmp, 0, rr * d);
-                        if self.bf16_accum() {
+                        if self.exact() {
+                            self.gemm_nn(Lane::FixedOrder, &tile_v, &w_v, &gx_rows, rr, cc, d)?;
+                        } else if self.bf16_accum() {
                             self.gemm_nn(Lane::Bf16Accum, &tile_v, &w_v, &gx_rows, rr, cc, d)?;
                         } else {
                             GemmOperands::ExactF32
@@ -6229,7 +6336,9 @@ impl Worker {
                     }
                     if let (Some(gw), Some(gw_tmp)) = (&gw, &gw_tmp) {
                         let gw_rows = sub(gw_tmp, 0, cc * d);
-                        if self.bf16_accum() {
+                        if self.exact() {
+                            self.gemm_tn(Lane::FixedOrder, &tile_v, &x_v, &gw_rows, cc, rr, d)?;
+                        } else if self.bf16_accum() {
                             self.gemm_tn(Lane::Bf16Accum, &tile_v, &x_v, &gw_rows, cc, rr, d)?;
                         } else {
                             GemmOperands::ExactF32
@@ -6253,12 +6362,26 @@ impl Worker {
                 }
             }
         }
-        self.reduce(&loss_rows, 0, None, &sum.buf, 0)?;
-        self.k1("ojas_ce_mean", 1, |b| {
-            bind(b, &sum, 0);
-            set_u32(b, valid, 1);
-            bind(b, &loss, 2);
-        })?;
+        if self.exact() {
+            let n_u = u32_of(n)?;
+            let ignore_u = ignore.unwrap_or(u32::MAX);
+            self.k1("ojas_exact_ce_fwd_mean_f32", 1, |b| {
+                bind(b, &loss_rows, 0);
+                bind(b, &tv, 1);
+                bind(b, &loss, 2);
+                set_u32(b, n_u, 3);
+                set_u32(b, ignore_u, 4);
+                set_u32(b, valid, 5);
+                bind_st(b, &st, 6);
+            })?;
+        } else {
+            self.reduce(&loss_rows, 0, None, &sum.buf, 0)?;
+            self.k1("ojas_ce_mean", 1, |b| {
+                bind(b, &sum, 0);
+                set_u32(b, valid, 1);
+                bind(b, &loss, 2);
+            })?;
+        }
         self.check(&st, &loss, ST_OUT)?;
         // The order `MetalBackend::linear_cross_entropy_mean` unpacks: the
         // loss, then each gradient asked for, the input's first.

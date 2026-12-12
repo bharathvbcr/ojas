@@ -416,7 +416,7 @@ fn softplus(x: f32) -> f32 {
     if x > 20.0 {
         x
     } else {
-        f64::from(exp_exact(x)).ln_1p() as f32
+        ojas_core::log1p_f64(f64::from(exp_exact(x))) as f32
     }
 }
 

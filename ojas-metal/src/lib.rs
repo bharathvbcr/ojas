@@ -30,6 +30,7 @@ pub use ojas_core::BackendId;
 mod affine;
 mod backend;
 mod encoder_bwd;
+mod exact;
 #[cfg(all(test, target_os = "macos", feature = "metal"))]
 mod gauge;
 mod gemma_ops;
@@ -40,6 +41,10 @@ mod permute;
 
 pub use backend::{
     MetalBackend, MetalBuffer, METAL_EXACT_OPS, METAL_SUPPORTED_OPS, METAL_TOPK_MAX_K,
+};
+pub use exact::{
+    classify_metal_exact_parity, flush_subnormal_f32, MetalExactParityTally,
+    MetalSubnormalBehavior, EXACT_KERNELS,
 };
 pub use link::{Conv2dTensorOps, UploadCounts, WaitCounts};
 pub use memory::MetalMemory;

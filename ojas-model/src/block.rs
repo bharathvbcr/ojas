@@ -76,8 +76,8 @@ impl Rope {
             for row in 0..len {
                 let pos = (start + row) as f64;
                 for i in 0..half {
-                    let inv = spec.rope_base.powf(-((2 * i) as f64) / dim as f64);
-                    let (s, c) = (pos * inv).sin_cos();
+                    let inv = ojas_core::pow_f64(spec.rope_base, -((2 * i) as f64) / dim as f64);
+                    let (s, c) = ojas_core::sin_cos_f64(pos * inv);
                     let at = row * dim;
                     cos[at + i] = c as f32;
                     cos[at + half + i] = c as f32;
