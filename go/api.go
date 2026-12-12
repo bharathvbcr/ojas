@@ -71,6 +71,40 @@ func SetModelRoot(ctx context.Context, dir string) error {
 	return setRoot(dir)
 }
 
+// SetPluginRoot configures the trusted root directory from which dynamic
+// backend plugins (such as libojas_cuda.so / libojas_cuda.dylib) may be
+// loaded. Relative plugin paths passed to SetCUDAPlugin are resolved strictly
+// under this directory with O_NOFOLLOW identity checks; absolute paths,
+// parent traversals (..), and symlinks are refused.
+func SetPluginRoot(ctx context.Context, dir string) error {
+	if ctx == nil {
+		return errors.New("ojas: nil context")
+	}
+	return setPluginRoot(dir)
+}
+
+// SetCUDAPlugin resolves relPath under SetPluginRoot's directory, verifies its
+// file identity without following symlinks, loads the shared library once via
+// dlopen, validates the versioned Gusset plugin ABI handshake (ABI version,
+// struct layout, device code, and contract hash), caches the handle, and
+// activates it for DeviceCUDA sessions. On any path, loader, or ABI mismatch
+// error, no plugin is activated and existing state is left unchanged.
+func SetCUDAPlugin(ctx context.Context, relPath string) error {
+	if ctx == nil {
+		return errors.New("ojas: nil context")
+	}
+	return setCUDAPlugin(relPath)
+}
+
+// ClearCUDAPlugin deactivates the currently active CUDA plugin so subsequent
+// DeviceCUDA sessions fail closed until a compatible plugin is configured.
+func ClearCUDAPlugin(ctx context.Context) error {
+	if ctx == nil {
+		return errors.New("ojas: nil context")
+	}
+	return clearCUDAPlugin()
+}
+
 // Device selectors for LoadOptions.Device.
 //
 // DeviceCPU and DeviceCPUParallel compute on the CPU. DeviceCPUParallel
@@ -93,9 +127,14 @@ func SetModelRoot(ctx context.Context, dir string) error {
 // call synchronizes before it returns, so it never comes from an earlier
 // call.
 //
-// DeviceCUDA is reserved and refused: LoadModel, NewModel and Resume return
-// an error naming CUDA and create nothing. The CUDA backend is the separate
-// ojas-cuda extension, which this engine does not link.
+// DeviceCUDA runs on NVIDIA CUDA through a dynamically loaded ojas-cuda
+// shared library configured via SetPluginRoot and SetCUDAPlugin. Because
+// ojas-cuda is maintained outside the public ojas repository, libgusset.a
+// does not link CUDA at compile time. When no compatible CUDA plugin is
+// loaded, LoadModel, NewModel and Resume fail closed with an error naming
+// CUDA and never fall back to CPU; when a plugin fails ABI version or
+// contract hash verification, SetCUDAPlugin returns a version mismatch error
+// before any session is created.
 const (
 	DeviceCPU         uint32 = deviceCPU
 	DeviceCPUParallel uint32 = deviceCPUParallel

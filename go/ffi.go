@@ -11,11 +11,20 @@ package ojas
 #cgo nocallback ojas_take_last_error
 #cgo noescape ojas_set_heap_ceiling
 #cgo nocallback ojas_set_heap_ceiling
+#cgo noescape ojas_set_plugin_root
+#cgo nocallback ojas_set_plugin_root
+#cgo noescape ojas_set_cuda_plugin
+#cgo nocallback ojas_set_cuda_plugin
+#cgo noescape ojas_clear_cuda_plugin
+#cgo nocallback ojas_clear_cuda_plugin
 #include <stddef.h>
 #include <stdint.h>
 int ojas_engine_init(void);
 void ojas_engine_reset(void);
 int ojas_set_model_root(const unsigned char *ptr, size_t len);
+int ojas_set_plugin_root(const unsigned char *ptr, size_t len);
+int ojas_set_cuda_plugin(const unsigned char *ptr, size_t len);
+int ojas_clear_cuda_plugin(void);
 size_t ojas_take_last_error(unsigned char *dst, size_t cap);
 uint64_t ojas_set_heap_ceiling(uint64_t bytes);
 */
@@ -454,6 +463,43 @@ func setRoot(dir string) error {
 	}
 	runtime.KeepAlive(b)
 	if rc == 0 {
+		return nil
+	}
+	return annotateEngineError(errors.New(lastCError()))
+}
+
+func setPluginRoot(dir string) error {
+	b := []byte(dir)
+	var rc C.int
+	if len(b) > 0 {
+		rc = C.ojas_set_plugin_root((*C.uchar)(unsafe.Pointer(&b[0])), C.size_t(len(b)))
+	} else {
+		rc = C.ojas_set_plugin_root(nil, 0)
+	}
+	runtime.KeepAlive(b)
+	if rc == 0 {
+		return nil
+	}
+	return annotateEngineError(errors.New(lastCError()))
+}
+
+func setCUDAPlugin(relPath string) error {
+	b := []byte(relPath)
+	var rc C.int
+	if len(b) > 0 {
+		rc = C.ojas_set_cuda_plugin((*C.uchar)(unsafe.Pointer(&b[0])), C.size_t(len(b)))
+	} else {
+		rc = C.ojas_set_cuda_plugin(nil, 0)
+	}
+	runtime.KeepAlive(b)
+	if rc == 0 {
+		return nil
+	}
+	return annotateEngineError(errors.New(lastCError()))
+}
+
+func clearCUDAPlugin() error {
+	if C.ojas_clear_cuda_plugin() == 0 {
 		return nil
 	}
 	return annotateEngineError(errors.New(lastCError()))
