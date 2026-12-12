@@ -1155,3 +1155,32 @@ func TestCancelledSaveCheckpointThenCloseIsNotStuck(t *testing.T) {
 		}
 	}
 }
+
+func TestInit_VerifiedOjasABIVersionAgainstLiveLibrary(t *testing.T) {
+	if abiVersionAtInit != ojasABIVersion {
+		t.Fatalf("init did not verify ojas ABI version: got %d, want %d", abiVersionAtInit, ojasABIVersion)
+	}
+	if live := abiVersion(); live != abiVersionAtInit {
+		t.Fatalf("init verified ABI version %d, but live library reports %d", abiVersionAtInit, live)
+	}
+}
+
+func TestMustCheckABIVersion_PanicsOnMismatch(t *testing.T) {
+	if got := mustCheckABIVersion(ojasABIVersion); got != ojasABIVersion {
+		t.Fatalf("mustCheckABIVersion(%d) = %d, want %d", ojasABIVersion, got, ojasABIVersion)
+	}
+
+	for _, drifted := range []uint32{0, ojasABIVersion + 1, ^uint32(0)} {
+		t.Run(fmt.Sprintf("version_%d", drifted), func(t *testing.T) {
+			defer func() {
+				v := recover()
+				msg, _ := v.(string)
+				if !strings.Contains(msg, "ABI version mismatch") {
+					t.Fatalf("want panic naming ABI version mismatch, got %v", v)
+				}
+			}()
+			mustCheckABIVersion(drifted)
+			t.Fatalf("mustCheckABIVersion(%d) did not panic", drifted)
+		})
+	}
+}
