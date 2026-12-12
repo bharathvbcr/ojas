@@ -10,14 +10,22 @@ mod common;
 
 use common::*;
 use ojas_core::{
-    AttentionOpts, BackendFloat, BackendModule, Conv2dParams, ConvTranspose2dParams, DType,
-    OjasError, Tensor, SAM_AUTOCAST_POLICY,
+    AttentionOpts, BackendFloat, BackendModule, Conv2dParams, Conv3dParams, ConvTranspose2dParams,
+    DType, OjasError, Tensor, SAM_AUTOCAST_POLICY,
 };
 
 /// `SAM_AUTOCAST_POLICY` entries `WgpuBackend` does not implement yet: the
 /// trait default refuses them. The parity test pins the refusal of each, and
 /// a wgpu implementation moves the name from here into the parity checks.
 const REFUSED_ON_WGPU_UNTIL_IMPLEMENTED: &[&str] = &[
+    "matmul_forward",
+    "matmul_backward",
+    "conv3d_forward",
+    "conv3d_backward",
+    "bce_loss_forward",
+    "bce_loss_backward",
+    "kl_div_loss_forward",
+    "kl_div_loss_backward",
     "sub_forward",
     "sub_backward",
     "div_forward",
@@ -577,6 +585,37 @@ fn every_sam_op_matches_cpu_on_wgpu() {
         unit(
             "huber_loss_backward",
             g.huber_loss_backward(&x, &p, 1.0).map(drop),
+        );
+        let mm_a = dev(50, &[2, 4]);
+        let mm_b = dev(51, &[4, 3]);
+        let mm_dy = dev(52, &[2, 3]);
+        unit("matmul_forward", g.matmul_forward(&mm_a, &mm_b).map(drop));
+        unit(
+            "matmul_backward",
+            g.matmul_backward(&mm_a, &mm_b, &mm_dy).map(drop),
+        );
+        let c3_x = dev(53, &[1, 1, 3, 3, 3]);
+        let c3_w = dev(54, &[1, 1, 2, 2, 2]);
+        let c3_dy = dev(55, &[1, 1, 2, 2, 2]);
+        unit(
+            "conv3d_forward",
+            g.conv3d_forward(&c3_x, &c3_w, None, Conv3dParams::new())
+                .map(drop),
+        );
+        unit(
+            "conv3d_backward",
+            g.conv3d_backward(&c3_x, &c3_w, false, &c3_dy, Conv3dParams::new())
+                .map(drop),
+        );
+        unit("bce_loss_forward", g.bce_loss_forward(&x, &p).map(drop));
+        unit("bce_loss_backward", g.bce_loss_backward(&x, &p).map(drop));
+        unit(
+            "kl_div_loss_forward",
+            g.kl_div_loss_forward(&x, &p).map(drop),
+        );
+        unit(
+            "kl_div_loss_backward",
+            g.kl_div_loss_backward(&x, &p).map(drop),
         );
     }
 
