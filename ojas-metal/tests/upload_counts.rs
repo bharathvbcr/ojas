@@ -74,7 +74,7 @@ fn ids_behind_recorded_work_are_a_fresh_buffer_plus_a_host_snapshot() {
     // The snapshot is not a device copy.
     assert_eq!(m.upload_counts().since(&c0).copied(), (1, 4000));
     let got = ok("download", m.download(&u));
-    assert_eq!(ok("u32", got.u32_slice()), ids.as_slice());
+    assert_eq!(ok("u32", got.to_u32_vec()), ids);
 }
 
 #[test]

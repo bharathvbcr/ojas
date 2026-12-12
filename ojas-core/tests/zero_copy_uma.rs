@@ -431,10 +431,10 @@ fn test_fail_closed_placement_on_uma_tensor() {
     let raw_bytes: Vec<u8> = values.iter().flat_map(|v| v.to_ne_bytes()).collect();
 
     let uma_buf = Arc::new(UmaMappedBuffer::new(raw_bytes));
-    let tensor = Tensor::from_mapped(uma_buf, &[4], DType::F32, &budget).unwrap();
+    let tensor = Tensor::from_mapped(uma_buf.clone(), &[4], DType::F32, &budget).unwrap();
 
-    // Even though physically resident in unified DRAM, direct host CPU methods
-    // must fail closed to prevent unsynchronized concurrent access.
+    // Even though physically resident in unified DRAM, direct unfenced slice/write
+    // methods must fail closed to prevent unsynchronized concurrent access.
     assert!(matches!(
         tensor.f32_slice(),
         Err(OjasError::Placement {
@@ -444,14 +444,9 @@ fn test_fail_closed_placement_on_uma_tensor() {
         })
     ));
 
-    assert!(matches!(
-        tensor.to_f32_vec(),
-        Err(OjasError::Placement {
-            expected: None,
-            found: Some(BackendId::Metal),
-            ..
-        })
-    ));
+    // Owned reads (`to_f32_vec`) synchronize through a timeline-fenced `HostLease`.
+    assert_eq!(tensor.to_f32_vec().unwrap(), values);
+    assert_eq!(uma_buf.host_read_leases.load(Ordering::SeqCst), 1);
 
     let mut mut_tensor = tensor.clone();
     assert!(matches!(
@@ -859,4 +854,54 @@ fn host_view_window_on_a_host_view_is_the_window() {
     let t = Tensor::from_f32(&values, &[8], &budget).unwrap();
     let w = t.narrow(8, &[2], &[1]).unwrap();
     assert_eq!(w.host_view_window().unwrap().as_f32().unwrap(), &[2.0, 3.0]);
+}
+
+/// Unaliased mapped tensor writes in place through a timeline-fenced write lease
+/// without allocating a host copy; aliased mapped tensors trigger copy-on-write
+/// isolation so the original mapped buffer is untouched.
+#[test]
+fn cow_write_in_place_when_unique_and_isolates_when_aliased() {
+    let budget = Budget::new(4096);
+    let initial = [1.0f32, 2.0, 3.0, 4.0];
+    let raw_bytes: Vec<u8> = initial.iter().flat_map(|v| v.to_ne_bytes()).collect();
+    let uma_buf = Arc::new(UmaMappedBuffer::new(raw_bytes));
+
+    // 1. Uniquely owned mapped tensor (drop our extra Arc so strong_count == 1).
+    let mut unique = Tensor::from_mapped(uma_buf, &[4], DType::F32, &budget).unwrap();
+    assert_eq!(budget.live_bytes().unwrap(), 16);
+    unique
+        .write_f32_cow(&[10.0, 20.0, 30.0, 40.0], &budget)
+        .expect("in-place write");
+    // Still mapped (no CoW host copy allocated).
+    assert!(unique.mapped_buffer().is_some());
+    assert_eq!(budget.live_bytes().unwrap(), 16);
+    assert_eq!(unique.to_f32_vec().unwrap(), &[10.0, 20.0, 30.0, 40.0]);
+
+    // 2. Clone creates an alias: write_f32_cow must trigger CoW isolation.
+    let mut alias = unique.clone();
+    assert!(
+        alias.host_view_mut().is_err(),
+        "aliased host_view_mut refuses"
+    );
+    alias
+        .write_f32_cow(&[99.0, 98.0, 97.0, 96.0], &budget)
+        .expect("CoW write");
+    assert!(
+        alias.mapped_buffer().is_none(),
+        "alias materialized to host"
+    );
+    assert_eq!(alias.device(), None);
+    assert_eq!(alias.f32_slice().unwrap(), &[99.0, 98.0, 97.0, 96.0]);
+    // Original mapped buffer is untouched.
+    assert_eq!(unique.to_f32_vec().unwrap(), &[10.0, 20.0, 30.0, 40.0]);
+
+    // 3. Narrowed mapped slice also isolates via make_host_mut / write_f32_cow.
+    let mut slice = unique.narrow(4, &[2], &[1]).unwrap();
+    slice.make_host_mut(&budget).expect("make_host_mut");
+    slice
+        .f32_slice_mut()
+        .unwrap()
+        .copy_from_slice(&[-1.0, -2.0]);
+    assert_eq!(slice.to_f32_vec().unwrap(), &[-1.0, -2.0]);
+    assert_eq!(unique.to_f32_vec().unwrap(), &[10.0, 20.0, 30.0, 40.0]);
 }

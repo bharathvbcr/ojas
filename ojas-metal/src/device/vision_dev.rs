@@ -9,7 +9,7 @@
 use tessl::dispatch::set_u32;
 
 use super::{bind, bind_st, u32_of, Worker, ST_IN, ST_OUT};
-use crate::link::{metal_err, Arg, Lane, Reply, Res};
+use crate::link::{metal_err, Arg, Lane, MatArg, Reply, Res};
 
 /// Threads of one `ojas_reduce_axis` threadgroup (`VISION_REDUCE_THREADS` in
 /// the Metal source): a power of two, since the kernel's tree halves the
@@ -137,21 +137,28 @@ impl Worker {
     /// the only product: no input gradient is allocated or computed.
     pub(super) fn linear_bwd_weight(
         &mut self,
-        x: Arg,
-        gy: Arg,
+        x: MatArg,
+        gy: MatArg,
         rows: usize,
         kin: usize,
         nout: usize,
         lane: Lane,
     ) -> Res<Reply> {
         const OP: &str = "linear_backward_weight";
-        let xv = self.view(x)?;
-        let gv = self.view(gy)?;
         let gw = self.fresh(nout * kin)?;
         let st = self.status(OP)?;
-        self.check(&st, &xv, ST_IN)?;
-        self.check(&st, &gv, ST_IN)?;
-        self.gemm_tn(lane, &gv, &xv, &gw, nout, rows, kin)?;
+        self.check_mat(&st, x, ST_IN, false)?;
+        self.check_mat(&st, gy, ST_IN, false)?;
+        if lane == Lane::Bf16 && self.rt.has_tensorops() && !self.bf16_accum() {
+            let g_t = self.mat_of(gy, rows, nout)?;
+            let x_t = self.mat_of(x, rows, kin)?;
+            tessl::gemm::gemm_tn_bf16(&g_t, &x_t, &self.tt(&gw, &[nout, kin])?)
+                .map_err(metal_err)?;
+        } else {
+            let xv = self.view_f32_mat(x)?;
+            let gv = self.view_f32_mat(gy)?;
+            self.gemm_tn(lane, &gv, &xv, &gw, nout, rows, kin)?;
+        }
         self.check(&st, &gw, ST_OUT)?;
         Ok(self.keep(vec![gw]))
     }

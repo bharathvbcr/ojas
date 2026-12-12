@@ -27,14 +27,10 @@ pub(crate) type Res<T> = Result<T, OjasError>;
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DequantFail {
-    /// The waited commit that frees ring words, with every word in use.
-    RingSettle,
-    /// The status entry, after a ring word was taken.
+    /// The status entry allocation on the slab.
     Status,
-    /// After the status entry holds the word, where tessl's refusal would come.
+    /// After the status entry is pushed, where tessl's refusal would come.
     Dispatch,
-    /// The zeroing of the first word a scan drains.
-    Unzero,
 }
 
 /// Why the device thread made a waited commit: the trigger that called it.
@@ -396,6 +392,13 @@ impl Arg {
     pub(crate) fn copied(&self, how: ReadAs) -> bool {
         copied_at(self.off, how)
     }
+}
+
+/// A matrix operand for a linear GEMM: either `F32` or native `Bf16`.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MatArg {
+    pub arg: Arg,
+    pub bf16: bool,
 }
 
 /// Threadgroups `ojas_cached_attn` splits the cache walk toward: below it a
@@ -1128,8 +1131,8 @@ pub(crate) enum Cmd {
         dim: u32,
     },
     Linear {
-        x: Arg,
-        w: Arg,
+        x: MatArg,
+        w: MatArg,
         rows: usize,
         kin: usize,
         nout: usize,
@@ -1137,8 +1140,8 @@ pub(crate) enum Cmd {
     },
     /// Fused `C = A @ B^T + bias` with bias addition in registers.
     LinearBias {
-        x: Arg,
-        w: Arg,
+        x: MatArg,
+        w: MatArg,
         bias: Arg,
         rows: usize,
         kin: usize,
@@ -1147,9 +1150,9 @@ pub(crate) enum Cmd {
     },
     /// `gx = gy @ w` on `gx_lane`, `gw = gyᵀ @ x` on `gw_lane`.
     LinearBwd {
-        x: Arg,
-        w: Arg,
-        gy: Arg,
+        x: MatArg,
+        w: MatArg,
+        gy: MatArg,
         rows: usize,
         kin: usize,
         nout: usize,
@@ -1158,9 +1161,9 @@ pub(crate) enum Cmd {
     },
     /// `LinearBwd`'s `grad_x` alone: no weight gradient is allocated.
     LinearBwdInput {
-        x: Arg,
-        w: Arg,
-        gy: Arg,
+        x: MatArg,
+        w: MatArg,
+        gy: MatArg,
         rows: usize,
         kin: usize,
         nout: usize,
@@ -1169,8 +1172,8 @@ pub(crate) enum Cmd {
     /// `LinearBwd`'s `grad_w` alone: no input gradient is computed and no
     /// weight is read, `x` and `gy` feed the one GEMM.
     LinearBwdWeight {
-        x: Arg,
-        gy: Arg,
+        x: MatArg,
+        gy: MatArg,
         rows: usize,
         kin: usize,
         nout: usize,
@@ -1769,13 +1772,24 @@ pub(crate) enum Cmd {
         dim: u32,
         eps: f32,
     },
+    /// Wrap an existing device buffer as a timeline-fenced unified-memory
+    /// [`ojas_core::MappedBuffer`] without copying bytes.
+    MapDownload {
+        id: u64,
+        bytes: usize,
+    },
+    /// Allocate a new unified-memory [`ojas_core::MappedBuffer`] of `bytes`
+    /// logical bytes from the device pool.
+    AllocMapped {
+        bytes: usize,
+    },
     /// `dequant_affine_bf16`: the packed codes, scales and biases (whole
     /// buffers, byte offset 0: tessl binds them there) expanded into a new
     /// `Bf16` buffer of `rows * cols` elements. `bits` is the **ojas**
     /// width, because this file also builds without tessl; the device
     /// thread maps it (`affine.rs`). The kernel's non-finite flag goes to
-    /// one word of the fault ring, which the next scan turns into
-    /// `NonFinite { op: "dequant_affine_bf16" }`.
+    /// the op's status slot in the slab (`SLAB_SLOTS`), which the next scan
+    /// turns into `NonFinite { op: "dequant_affine_bf16" }`.
     DequantAffine {
         packed: Arg,
         scales: Arg,
@@ -1790,6 +1804,7 @@ pub(crate) enum Cmd {
 pub(crate) enum Reply {
     Bufs(Vec<NewBuf>),
     Bytes(Vec<u8>),
+    Mapped(Arc<dyn ojas_core::MappedBuffer>),
     Lent(LendOutcome),
     Sourced(SourceOutcome),
     Norm(f32),

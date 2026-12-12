@@ -121,6 +121,27 @@ fn fold_host(fold: &mut dyn HostFold, index: usize, t: &Tensor) -> Result<(), Oj
             detail: format!("tensor {index} is a strided view; a lend is of contiguous windows"),
         });
     }
+    if t.mapped_buffer().is_some() {
+        let lease = t.host_view_window()?;
+        return match t.dtype() {
+            DType::F32 => fold.fold(index, HostSlice::F32(lease.as_f32()?)),
+            DType::U32 => fold.fold(index, HostSlice::U32(lease.as_u32()?)),
+            DType::Bf16 | DType::F16 => {
+                let bytes = lease.as_bytes();
+                let mut words = Vec::with_capacity(bytes.len() / 2);
+                let (chunks, _) = bytes.as_chunks::<2>();
+                for chunk in chunks {
+                    words.push(u16::from_ne_bytes(*chunk));
+                }
+                let slice = if t.dtype() == DType::Bf16 {
+                    HostSlice::Bf16(&words)
+                } else {
+                    HostSlice::F16(&words)
+                };
+                fold.fold(index, slice)
+            }
+        };
+    }
     fold.fold(index, t.host_slice()?)
 }
 

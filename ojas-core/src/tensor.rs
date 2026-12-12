@@ -799,14 +799,33 @@ impl Tensor {
     /// Contiguous `F32` elements in row-major order. The copy is not charged
     /// to a budget, and an allocation the heap refuses is
     /// `CapacityExceeded`, never an abort, as for [`Tensor::to_ne_bytes`].
+    ///
+    /// On a `Payload::Mapped` tensor this acquires a timeline-fenced
+    /// [`HostLease`] over the view window ([`Tensor::host_view_window`]) so
+    /// CPU threads never observe uncommitted GPU writes.
     pub fn to_f32_vec(&self) -> Result<Vec<f32>, OjasError> {
-        try_copy(self.f32_window("Tensor::to_f32_vec")?)
+        const OP: &str = "Tensor::to_f32_vec";
+        if self.mapped_buffer().is_some() {
+            self.expect_dtype(OP, DType::F32)?;
+            let lease = self.host_view_window()?;
+            return try_copy(lease.as_f32()?);
+        }
+        try_copy(self.f32_window(OP)?)
     }
 
     /// Contiguous `U32` elements in row-major order. Fallible as
     /// [`Tensor::to_f32_vec`].
+    ///
+    /// On a `Payload::Mapped` tensor this acquires a timeline-fenced
+    /// [`HostLease`] over the view window ([`Tensor::host_view_window`]).
     pub fn to_u32_vec(&self) -> Result<Vec<u32>, OjasError> {
-        try_copy(self.u32_window("Tensor::to_u32_vec")?)
+        const OP: &str = "Tensor::to_u32_vec";
+        if self.mapped_buffer().is_some() {
+            self.expect_dtype(OP, DType::U32)?;
+            let lease = self.host_view_window()?;
+            return try_copy(lease.as_u32()?);
+        }
+        try_copy(self.u32_window(OP)?)
     }
 
     /// The contiguous host window, borrowed read-only, tagged with its
@@ -1447,6 +1466,172 @@ impl Tensor {
                 }),
             },
         }
+    }
+
+    /// Materialize a uniquely owned host copy when this tensor is a
+    /// `Payload::Mapped` view or shares a `Payload::Host` allocation with
+    /// another handle (copy-on-write isolation).
+    ///
+    /// - On `Payload::Mapped`: synchronizes through [`MappedBuffer::host_read`]
+    ///   (waiting on the device timeline) via [`Tensor::to_host`] and replaces
+    ///   `self` with the isolated host snapshot so subsequent mutations
+    ///   ([`Tensor::f32_slice_mut`], [`Tensor::bf16_slice_mut`],
+    ///   [`Tensor::write_f32`]) never corrupt live GPU or host aliases.
+    /// - On `Payload::Host`: if another handle shares the storage, clones the
+    ///   contiguous window into a new host allocation charged to `budget`; if
+    ///   uniquely owned, resets cached finiteness/compute tags in place with no
+    ///   allocation.
+    /// - On `Payload::Device`: refuses with [`OjasError::Placement`].
+    pub fn make_host_mut(&mut self, budget: &Budget) -> Result<(), OjasError> {
+        const OP: &str = "Tensor::make_host_mut";
+        match &self.storage.payload {
+            Payload::Mapped(_) => {
+                let isolated = self.to_host(budget)?;
+                *self = isolated;
+                Ok(())
+            }
+            Payload::Host(_) => {
+                if let Some(storage) = Arc::get_mut(&mut self.storage) {
+                    *storage.finite.get_mut() = FINITE_UNKNOWN;
+                    *storage.compute.get_mut() = COMPUTE_F32;
+                    return Ok(());
+                }
+                let isolated = match self.dtype {
+                    DType::F32 => Tensor::from_f32(self.f32_window(OP)?, &self.shape, budget)?,
+                    DType::U32 => Tensor::from_u32(self.u32_window(OP)?, &self.shape, budget)?,
+                    DType::Bf16 => {
+                        let w = self.host_window(OP)?;
+                        match self.host_data(OP)? {
+                            HostData::Half(v) => Tensor::from_bf16_bits(
+                                &v[w.start..w.start + w.len],
+                                &self.shape,
+                                budget,
+                            )?,
+                            _ => return Err(storage_mismatch(OP, self.dtype)),
+                        }
+                    }
+                    DType::F16 => {
+                        let w = self.host_window(OP)?;
+                        let mut out = Tensor::zeros(&self.shape, DType::F16, budget)?;
+                        let src = match self.host_data(OP)? {
+                            HostData::Half(v) => &v[w.start..w.start + w.len],
+                            _ => return Err(storage_mismatch(OP, self.dtype)),
+                        };
+                        match out.host_data_mut(OP)? {
+                            HostData::Half(dst) => dst.copy_from_slice(src),
+                            _ => return Err(storage_mismatch(OP, DType::F16)),
+                        }
+                        out
+                    }
+                };
+                *self = isolated;
+                Ok(())
+            }
+            Payload::Device(buf) => Err(OjasError::Placement {
+                op: OP,
+                expected: None,
+                found: Some(buf.backend()),
+            }),
+        }
+    }
+
+    /// Acquire an exclusive, timeline-fenced writable lease over a uniquely
+    /// owned `Payload::Mapped` buffer.
+    ///
+    /// Refuses shared storage (`Arc::strong_count(&self.storage) > 1` or
+    /// `Arc::strong_count(mbuf) > 1`) with [`OjasError::Shape`] so callers
+    /// cannot mutate memory aliased by another tensor or live GPU buffer
+    /// without first isolating via [`Tensor::make_host_mut`] or
+    /// [`Tensor::write_f32_cow`]. Resets cached finiteness and compute tags
+    /// before returning the lease.
+    pub fn host_view_mut(&mut self) -> Result<Box<dyn crate::hal::HostLeaseMut>, OjasError> {
+        const OP: &str = "Tensor::host_view_mut";
+        let storage = Arc::get_mut(&mut self.storage).ok_or_else(|| OjasError::Shape {
+            op: OP,
+            detail: "mutable mapped lease requires a uniquely owned tensor allocation".to_string(),
+        })?;
+        match &mut storage.payload {
+            Payload::Mapped(mbuf) => {
+                if Arc::strong_count(mbuf) > 1 {
+                    return Err(OjasError::Shape {
+                        op: OP,
+                        detail:
+                            "mapped buffer is aliased; isolate with make_host_mut before writing"
+                                .to_string(),
+                    });
+                }
+                let lease = mbuf.host_write().map_err(|e| e.into_ojas(mbuf.backend()))?;
+                *storage.finite.get_mut() = FINITE_UNKNOWN;
+                *storage.compute.get_mut() = COMPUTE_F32;
+                Ok(lease)
+            }
+            Payload::Host(_) => Err(OjasError::Placement {
+                op: OP,
+                expected: Some(BackendId::Metal),
+                found: None,
+            }),
+            Payload::Device(buf) => Err(OjasError::Placement {
+                op: OP,
+                expected: None,
+                found: Some(buf.backend()),
+            }),
+        }
+    }
+
+    /// Replace contiguous `F32` elements with copy-on-write isolation.
+    ///
+    /// - If `self` is a uniquely owned, whole-buffer `Payload::Mapped` tensor,
+    ///   attempts an in-place timeline-fenced write through
+    ///   [`MappedBuffer::host_write`]. If the buffer is busy (a live GPU bind
+    ///   or host lease), triggers copy-on-write allocation via
+    ///   [`Tensor::make_host_mut`] before writing. Other fence errors
+    ///   (`NotSubmitted`, `Poisoned`, `TimedOut`) fail closed.
+    /// - If `self` is an aliased `Payload::Mapped` view, a partial mapped
+    ///   slice, or a shared `Payload::Host` tensor, triggers copy-on-write
+    ///   allocation via [`Tensor::make_host_mut`] so existing GPU/host aliases
+    ///   are never mutated.
+    pub fn write_f32_cow(&mut self, values: &[f32], budget: &Budget) -> Result<(), OjasError> {
+        const OP: &str = "Tensor::write_f32_cow";
+        self.expect_dtype(OP, DType::F32)?;
+        let n = self.num_elements()?;
+        if values.len() != n {
+            return Err(OjasError::Shape {
+                op: OP,
+                detail: format!("data len {} != shape product {n}", values.len()),
+            });
+        }
+        if !self.is_contiguous()? {
+            return Err(OjasError::Shape {
+                op: OP,
+                detail: "view is not contiguous".to_string(),
+            });
+        }
+        let len_bytes = contiguous_nbytes(&self.shape, DType::F32)?;
+        let try_in_place = self.byte_offset == 0
+            && Arc::strong_count(&self.storage) == 1
+            && matches!(
+                &self.storage.payload,
+                Payload::Mapped(mbuf) if Arc::strong_count(mbuf) == 1 && mbuf.byte_len() == len_bytes
+            );
+        if try_in_place {
+            let storage = Arc::get_mut(&mut self.storage).expect("strong_count == 1");
+            if let Payload::Mapped(mbuf) = &mut storage.payload {
+                match mbuf.host_write() {
+                    Ok(mut lease) => {
+                        lease.as_f32_mut()?.copy_from_slice(values);
+                        *storage.finite.get_mut() = FINITE_UNKNOWN;
+                        *storage.compute.get_mut() = COMPUTE_F32;
+                        return Ok(());
+                    }
+                    Err(crate::hal::FenceError::Busy { .. }) => {
+                        // Fall through to CoW isolation below.
+                    }
+                    Err(e) => return Err(e.into_ojas(mbuf.backend())),
+                }
+            }
+        }
+        self.make_host_mut(budget)?;
+        self.write_f32(values)
     }
 
     /// Acquire a shared read lease over mapped or host memory.
@@ -3759,7 +3944,7 @@ mod tests {
         assert!(t.mapped_buffer().is_some());
         assert_eq!(budget.live_bytes().unwrap(), 16);
 
-        // Fail-closed placement checks on CPU accessors
+        // Fail-closed placement checks on unfenced CPU slice/write accessors
         assert!(matches!(
             t.f32_slice().unwrap_err(),
             OjasError::Placement {
@@ -3767,13 +3952,8 @@ mod tests {
                 ..
             }
         ));
-        assert!(matches!(
-            t.to_f32_vec().unwrap_err(),
-            OjasError::Placement {
-                found: Some(BackendId::Metal),
-                ..
-            }
-        ));
+        // Owned reads synchronize through a timeline-fenced HostLease.
+        assert_eq!(t.to_f32_vec().unwrap(), values);
         let mut t_mut = t.clone();
         assert!(matches!(
             t_mut.write_f32(&values).unwrap_err(),

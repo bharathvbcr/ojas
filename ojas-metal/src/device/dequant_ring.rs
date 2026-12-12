@@ -1,11 +1,10 @@
-//! The dequant fault ring (`DEQUANT_FAULT_WORDS`): its exhaustion is a named wait, a word is held by
-//! exactly one pending dequant, and it returns to the ring, zeroed, on every path that ends the
-//! dequant: a scan, and each failure after the word was taken.
+//! Slab-backed dequant fault slots (`SLAB_SLOTS`): dequant binds its fault
+//! word directly into `ST_OUT` of its status slab slot via
+//! `tessl::dequant::dequant_affine_bf16_at_offset`, retiring the 64-word
+//! fault ring so >64 consecutive dequants incur zero `Wait::FaultRing` waits
+//! and only settle on `Wait::SlabFull` at `SLAB_SLOTS`.
 //!
-//! These tests drive the device thread's own `Worker`, so they read the ring's state directly. The
-//! invariant behind every one of them ([`assert_ring_whole`]): each of the 64 words is either free
-//! or held by exactly one pending entry, never both and never neither, and every free word reads
-//! zero. The error paths that cannot be reached from outside are armed with `Cmd::FailNextDequant`.
+//! These tests drive the device thread's own `Worker` directly.
 
 use super::*;
 use ojas_core::{AffineBits, Tensor};
@@ -83,45 +82,8 @@ fn fault_ring_waits(w: &Worker) -> u64 {
     w.waits.snapshot().fault_ring
 }
 
-/// Words held by pending entries.
-fn held(w: &Worker) -> Vec<usize> {
-    w.book
-        .borrow()
-        .pending
-        .iter()
-        .filter_map(|e| e.fault_word)
-        .collect()
-}
-
-fn free(w: &Worker) -> usize {
-    w.book.borrow().free_words.len()
-}
-
-/// Every word is free, held by one pending entry or quarantined, exactly once, and every free
-/// word is zero.
-#[track_caller]
-fn assert_ring_whole(w: &Worker, tag: &str) {
-    let book = w.book.borrow();
-    let mut seen = [0u8; DEQUANT_FAULT_WORDS];
-    for &i in &book.free_words {
-        seen[i] += 1;
-        let word = w.fault_words[i].try_contents_u32().unwrap();
-        assert_eq!(word[0], 0, "{tag}: free word {i} is not zero");
-    }
-    for e in &book.pending {
-        if let Some(i) = e.fault_word {
-            seen[i] += 1;
-        }
-    }
-    for &i in &book.quarantine {
-        seen[i] += 1;
-    }
-    for (i, &n) in seen.iter().enumerate() {
-        assert_eq!(
-            n, 1,
-            "{tag}: ring word {i} is held {n} times (want exactly once)"
-        );
-    }
+fn slab_full_waits(w: &Worker) -> u64 {
+    w.waits.snapshot().slab_full
 }
 
 fn values_of(w: &mut Worker, reply: Reply) -> Vec<u16> {
@@ -153,135 +115,90 @@ fn assert_reports_once(w: &mut Worker, tag: &str) {
 }
 
 #[test]
-fn ring_exhaustion_is_a_named_wait_and_a_sync_frees_every_word() {
+fn more_than_64_dequants_use_slab_slots_with_zero_fault_ring_waits() {
     let mut w = worker();
     let t = good(&mut w);
     sync(&mut w).unwrap();
-    assert_eq!(free(&w), DEQUANT_FAULT_WORDS);
-    let before = fault_ring_waits(&w);
-    for i in 0..DEQUANT_FAULT_WORDS {
-        dequant(&mut w, &t).unwrap_or_else(|e| panic!("dequant {i}: {e:?}"));
+    let before_ring = fault_ring_waits(&w);
+    let before_slab = slab_full_waits(&w);
+    let mut last = None;
+    for i in 0..128 {
+        last = Some(dequant(&mut w, &t).unwrap_or_else(|e| panic!("dequant {i}: {e:?}")));
     }
-    assert_eq!(fault_ring_waits(&w), before, "64 dequants fit the ring");
-    assert_eq!((free(&w), held(&w).len()), (0, DEQUANT_FAULT_WORDS));
-    assert_ring_whole(&w, "full");
-
-    let last = dequant(&mut w, &t).unwrap();
-    assert_eq!(fault_ring_waits(&w), before + 1, "the 65th forces one wait");
-    assert_eq!((free(&w), held(&w).len()), (DEQUANT_FAULT_WORDS - 1, 1));
-    assert_ring_whole(&w, "after the forced settle");
+    assert_eq!(
+        fault_ring_waits(&w),
+        before_ring,
+        "slab-backed dequant must incur zero Wait::FaultRing waits"
+    );
+    assert_eq!(
+        slab_full_waits(&w),
+        before_slab,
+        "128 dequants fit easily in SLAB_SLOTS (4096)"
+    );
+    assert_eq!(w.book.borrow().pending.len(), 128);
     sync(&mut w).unwrap();
-    assert_eq!(free(&w), DEQUANT_FAULT_WORDS, "a sync scans every entry");
-    assert_ring_whole(&w, "after sync");
-    assert!(values_of(&mut w, last).iter().all(|&v| v == 0x3F00));
+    assert_eq!(w.book.borrow().used, 0);
+    assert!(values_of(&mut w, last.unwrap())
+        .iter()
+        .all(|&v| v == 0x3F00));
 }
 
 #[test]
-fn a_word_comes_back_when_the_ring_settle_fails() {
+fn a_failed_status_or_dispatch_leaves_no_pending_entry_and_reports_nothing() {
     let mut w = worker();
     let t = good(&mut w);
     sync(&mut w).unwrap();
-    for _ in 0..DEQUANT_FAULT_WORDS {
-        dequant(&mut w, &t).unwrap();
-    }
-    arm(&mut w, DequantFail::RingSettle);
-    let err = dequant(&mut w, &t).expect_err("the ring settle was armed to fail");
-    assert!(format!("{err:?}").contains("injected"), "{err:?}");
-    // It took no word and settled nothing.
-    assert_eq!((free(&w), held(&w).len()), (0, DEQUANT_FAULT_WORDS));
-    assert_ring_whole(&w, "after a failed ring settle");
-    // Unarmed, the same call forces the settle and succeeds.
-    dequant(&mut w, &t).unwrap();
-    assert_eq!(held(&w).len(), 1);
-    assert_ring_whole(&w, "retried");
-    sync(&mut w).unwrap();
-    assert_eq!(free(&w), DEQUANT_FAULT_WORDS);
-}
 
-#[test]
-fn a_word_comes_back_when_the_status_entry_fails() {
-    let mut w = worker();
-    let t = good(&mut w);
-    sync(&mut w).unwrap();
     arm(&mut w, DequantFail::Status);
     let err = dequant(&mut w, &t).expect_err("the status entry was armed to fail");
     assert!(format!("{err:?}").contains("injected"), "{err:?}");
-    assert_eq!((free(&w), held(&w).len()), (DEQUANT_FAULT_WORDS, 0));
-    assert_ring_whole(&w, "after a failed status entry");
-    // And the ring serves a full 64 afterwards.
-    for _ in 0..DEQUANT_FAULT_WORDS {
-        dequant(&mut w, &t).unwrap();
-    }
-    assert_eq!(fault_ring_waits(&w), 0);
-}
+    assert!(w.book.borrow().pending.is_empty());
 
-#[test]
-fn a_word_comes_back_when_the_dispatch_fails_and_nothing_is_reported() {
-    let mut w = worker();
-    let t = good(&mut w);
-    sync(&mut w).unwrap();
     arm(&mut w, DequantFail::Dispatch);
     let err = dequant(&mut w, &t).expect_err("the dispatch was armed to fail");
     assert!(format!("{err:?}").contains("injected"), "{err:?}");
-    // `command` dropped the failed command's entry and gave its word back.
-    assert_eq!((free(&w), held(&w).len()), (DEQUANT_FAULT_WORDS, 0));
-    assert_ring_whole(&w, "after a failed dispatch");
-    sync(&mut w).expect("the word was never raised, so nothing is reported");
+    assert!(w.book.borrow().pending.is_empty());
+    sync(&mut w).expect("nothing was raised, so nothing is reported");
 }
 
 #[test]
-fn a_raised_word_is_reported_zeroed_and_freed() {
+fn a_raised_slab_word_at_nonzero_offset_is_reported_and_cleared() {
     let mut w = worker();
     let (ok, bad) = (good(&mut w), overflowing(&mut w));
     sync(&mut w).unwrap();
     dequant(&mut w, &ok).unwrap();
     dequant(&mut w, &bad).unwrap();
     dequant(&mut w, &ok).unwrap();
-    assert_reports_once(&mut w, "one bad dequant of three");
-    assert_eq!(free(&w), DEQUANT_FAULT_WORDS);
-    assert_ring_whole(&w, "after the report");
-    // The raised word was zeroed on the way back: every later dequant of 64 reports nothing.
-    for _ in 0..DEQUANT_FAULT_WORDS {
+    assert_reports_once(&mut w, "one bad dequant at slot 1 of three");
+    assert_eq!(w.book.borrow().used, 0);
+    // The raised slab slot was zeroed on scan: later clean dequants report nothing.
+    for _ in 0..80 {
         dequant(&mut w, &ok).unwrap();
     }
+    assert_eq!(fault_ring_waits(&w), 0);
     sync(&mut w).expect("a stale fault word reported a clean dequant");
 }
 
 #[test]
-fn the_dequant_that_forces_the_settle_can_itself_fault() {
+fn a_full_slab_forces_slab_full_wait_and_preserves_new_dequant_fault() {
     let mut w = worker();
     let (ok, bad) = (good(&mut w), overflowing(&mut w));
     sync(&mut w).unwrap();
-    for _ in 0..DEQUANT_FAULT_WORDS {
-        dequant(&mut w, &ok).unwrap();
-    }
+    dequant(&mut w, &ok).unwrap();
+    // Simulate a full slab (as `Cmd::FillSlab` does).
+    w.book.borrow_mut().used = SLAB_SLOTS;
+    let before = slab_full_waits(&w);
     dequant(&mut w, &bad).unwrap();
-    assert_eq!(fault_ring_waits(&w), 1);
-    assert_eq!(held(&w).len(), 1, "the settle drained the 64, not the 65th");
-    assert_reports_once(&mut w, "the 65th of 65");
-}
-
-#[test]
-fn a_failed_dequant_on_a_full_ring_neither_leaks_nor_hides_an_earlier_fault() {
-    let mut w = worker();
-    let (ok, bad) = (good(&mut w), overflowing(&mut w));
-    sync(&mut w).unwrap();
-    dequant(&mut w, &bad).unwrap();
-    for _ in 1..DEQUANT_FAULT_WORDS {
-        dequant(&mut w, &ok).unwrap();
-    }
-    arm(&mut w, DequantFail::Dispatch);
-    dequant(&mut w, &ok).expect_err("the dispatch was armed to fail");
-    // Its forced settle drained the 64 first: the fault is held, the ring is whole and empty.
-    assert_eq!((free(&w), held(&w).len()), (DEQUANT_FAULT_WORDS, 0));
-    assert_ring_whole(&w, "after the failure");
-    assert_reports_once(&mut w, "the earlier fault");
+    assert_eq!(slab_full_waits(&w), before + 1);
+    assert_eq!(fault_ring_waits(&w), 0);
+    assert_eq!(w.book.borrow().pending.len(), 1);
+    assert_reports_once(&mut w, "the new entry's own fault survived the slab settle");
 }
 
 /// A recycle (`retrying` after a refused allocation) scans only entries before the current command;
-/// a dequant whose output allocation is refused once still completes and leaves the ring whole.
+/// a dequant whose output allocation is refused once still completes cleanly.
 #[test]
-fn a_refused_output_allocation_recycles_without_losing_a_word() {
+fn a_refused_output_allocation_recycles_cleanly() {
     let mut w = worker();
     let t = good(&mut w);
     sync(&mut w).unwrap();
@@ -297,128 +214,9 @@ fn a_refused_output_allocation_recycles_without_losing_a_word() {
         Ok(Reply::Done)
     ));
     let out = dequant(&mut w, &t).expect("the retry after the recycle succeeds");
-    assert_ring_whole(&w, "after a recycled allocation");
     sync(&mut w).unwrap();
-    assert_eq!(free(&w), DEQUANT_FAULT_WORDS);
-    assert!(values_of(&mut w, out).iter().all(|&v| v == 0x3F00));
-}
-
-/// T2: `status_entry` settles `Scan::All` on a full slab while `dequant_affine` holds a word that
-/// is in neither `free_words` nor a pending entry. The new entry's own fault must survive that
-/// settle, the earlier clean dequant's word must come back, and the ring must stay whole.
-#[test]
-fn a_full_slab_settle_with_a_word_in_hand_keeps_the_ring_whole_and_the_new_entry_armed() {
-    let mut w = worker();
-    let (ok, bad) = (good(&mut w), overflowing(&mut w));
-    sync(&mut w).unwrap();
-    dequant(&mut w, &ok).unwrap();
-    // Every status slot taken, as `Cmd::FillSlab` does (served outside `command`).
-    w.book.borrow_mut().used = SLAB_SLOTS;
-    dequant(&mut w, &bad).unwrap();
-    assert_eq!(
-        held(&w).len(),
-        1,
-        "only the new entry is pending; the first was drained"
-    );
-    assert_eq!(free(&w), DEQUANT_FAULT_WORDS - 1);
-    assert_ring_whole(&w, "after a slab settle with a word in hand");
-    assert_reports_once(&mut w, "the new entry's own fault survived the slab settle");
-    assert_eq!(free(&w), DEQUANT_FAULT_WORDS);
-}
-
-/// W1: a drained word that cannot be zeroed is quarantined and retried, never lost, and nothing
-/// is reported for it.
-#[test]
-fn a_word_that_could_not_be_zeroed_is_retried_not_lost() {
-    let mut w = worker();
-    let t = good(&mut w);
-    sync(&mut w).unwrap();
-    dequant(&mut w, &t).unwrap();
-    arm(&mut w, DequantFail::Unzero);
-    sync(&mut w).expect("a failed zeroing is not a fault of the op");
-    assert_eq!(
-        (free(&w), w.book.borrow().quarantine.len()),
-        (DEQUANT_FAULT_WORDS - 1, 1)
-    );
-    assert_ring_whole(&w, "while quarantined");
-    sync(&mut w).unwrap();
-    assert_eq!(
-        free(&w),
-        DEQUANT_FAULT_WORDS,
-        "a word was lost to a failed zeroing"
-    );
-    assert!(w.book.borrow().quarantine.is_empty());
-    assert_ring_whole(&w, "after the retry");
-}
-
-/// W1 under pressure: with every other word pending, the quarantined word comes back through the
-/// ring settle, so the ring never reports itself full while a word can be recovered.
-#[test]
-fn a_quarantined_word_is_recovered_by_the_ring_settle() {
-    let mut w = worker();
-    let t = good(&mut w);
-    sync(&mut w).unwrap();
-    dequant(&mut w, &t).unwrap();
-    arm(&mut w, DequantFail::Unzero);
-    sync(&mut w).unwrap();
-    for i in 0..DEQUANT_FAULT_WORDS - 1 {
-        dequant(&mut w, &t).unwrap_or_else(|e| panic!("dequant {i}: {e:?}"));
-    }
     assert_eq!(fault_ring_waits(&w), 0);
-    // 63 pending, one quarantined: the next dequant must settle and then find the word.
-    dequant(&mut w, &t).expect("the ring is not lost");
-    assert_ring_whole(&w, "after the settle");
-}
-
-/// T6: a ring settle that times out fails the dequant cleanly and the ring survives. Driven by
-/// `Cmd::FailNextSettle`, so it does not depend on how fast the GPU is, and pinned to the exact
-/// `Wait::FaultRing` trigger: a settle for another reason does not consume it.
-#[test]
-fn a_ring_settle_that_times_out_fails_the_dequant_and_keeps_the_ring_whole() {
-    let mut w = worker();
-    let t = good(&mut w);
-    sync(&mut w).unwrap();
-    for _ in 0..DEQUANT_FAULT_WORDS {
-        dequant(&mut w, &t).unwrap();
-    }
-    assert!(matches!(
-        w.command(Cmd::FailNextSettle {
-            why: Wait::FaultRing
-        }),
-        Ok(Reply::Done)
-    ));
-    assert_eq!(held(&w).len(), DEQUANT_FAULT_WORDS);
-    let err = dequant(&mut w, &t).expect_err("the ring settle was armed to time out");
-    assert!(
-        matches!(&err, OjasError::WaitTimeout { detail, .. } if detail.contains("FaultRing")),
-        "{err:?}"
-    );
-    assert_eq!(fault_ring_waits(&w), 0, "it failed before it waited");
-    assert_eq!((free(&w), held(&w).len()), (0, DEQUANT_FAULT_WORDS));
-    assert_ring_whole(&w, "after a timed-out ring settle");
-    // The hook was spent by the FaultRing settle; the retry waits and succeeds.
-    dequant(&mut w, &t).expect("the retry settles and succeeds");
-    assert_eq!(fault_ring_waits(&w), 1);
-    assert_ring_whole(&w, "after the retry");
-    sync(&mut w).unwrap();
-    assert_eq!(free(&w), DEQUANT_FAULT_WORDS);
-}
-
-/// The hook is per reason: a settle for another trigger leaves it armed for the ring.
-#[test]
-fn a_settle_timeout_armed_for_the_ring_is_not_consumed_by_a_sync() {
-    let mut w = worker();
-    let t = good(&mut w);
-    sync(&mut w).unwrap();
-    assert!(matches!(
-        w.command(Cmd::FailNextSettle {
-            why: Wait::FaultRing
-        }),
-        Ok(Reply::Done)
-    ));
-    dequant(&mut w, &t).unwrap();
-    sync(&mut w).expect("a Sync settle is not the ring's");
-    assert_eq!(w.book.borrow().fail_settle, Some(Wait::FaultRing));
+    assert!(values_of(&mut w, out).iter().all(|&v| v == 0x3F00));
 }
 
 // --- the output's clean mark (card ft-bea6ef14) ---------------------------------------------------
@@ -456,12 +254,11 @@ fn a_dequant_marks_its_output_clean_on_its_own_entry_and_a_clean_scan_keeps_it()
     assert_eq!(entry_clears, 1, "the mark rests on the dequant's own entry");
     assert_eq!(w.book.borrow().clean[&out.id].from, Some(t.packed.id));
     sync(&mut w).unwrap();
-    assert!(w.known_clean(out, 2), "a clear ring word keeps the mark");
-    assert_ring_whole(&w, "after a clean scan");
+    assert!(w.known_clean(out, 2), "a clear slab slot keeps the mark");
 }
 
 #[test]
-fn a_raised_ring_word_withdraws_the_output_mark_and_its_widened_copy() {
+fn a_raised_slab_word_withdraws_the_output_mark_and_its_widened_copy() {
     let mut w = worker();
     let (ok, bad) = (good(&mut w), overflowing(&mut w));
     sync(&mut w).unwrap();
@@ -480,7 +277,7 @@ fn a_raised_ring_word_withdraws_the_output_mark_and_its_widened_copy() {
     let (good_copy, bad_copy) = (widen(&mut w, good_out), widen(&mut w, bad_out));
     assert!(
         marked(&w, bad_out) && w.known_clean(bad_copy, 4),
-        "marked until the scan reads the word"
+        "marked until the scan reads the slot"
     );
     assert_reports_once(&mut w, "the overflowing dequant");
     assert!(
@@ -493,7 +290,6 @@ fn a_raised_ring_word_withdraws_the_output_mark_and_its_widened_copy() {
         "the other dequant in the same scan keeps its mark"
     );
     assert!(w.known_clean(good_copy, 4));
-    assert_ring_whole(&w, "after the withdrawal");
 }
 
 /// Nothing public writes a bf16 buffer (every in-place op takes f32), but the worker's own
@@ -509,7 +305,6 @@ fn a_write_to_the_output_withdraws_its_mark_and_is_not_refused() {
         .expect("a derived mark is withdrawn, not refused");
     assert!(!w.known_clean(out, 2));
     sync(&mut w).unwrap();
-    assert_ring_whole(&w, "after the write");
 }
 
 #[test]

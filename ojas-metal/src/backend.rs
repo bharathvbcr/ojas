@@ -135,8 +135,8 @@ use crate::link::Conv2dTensorOps;
 use crate::link::{
     cached_attn_origin, cached_attn_part, check_mem_cap, check_overlap_dispatches, copied_at,
     metal_err, norm_chunks, rms_w_chunks, Arg, AttnExtra, AttnGeom, BilinearGeom, Cmd, Conv1dGeom,
-    ConvGeom, EmbedRows, EncAttnGeom, GdnArgs, GroupNormGeom, Lane, LceGeom, Link, ReadAs, Reply,
-    Res, RmsSide, RopeMode, SdpaGeom, UploadCounts, WaitCounts, Waits, SQ_OUT_WORDS,
+    ConvGeom, EmbedRows, EncAttnGeom, GdnArgs, GroupNormGeom, Lane, LceGeom, Link, MatArg, ReadAs,
+    Reply, Res, RmsSide, RopeMode, SdpaGeom, UploadCounts, WaitCounts, Waits, SQ_OUT_WORDS,
 };
 use crate::permute;
 
@@ -157,6 +157,9 @@ mod wait_timeout_tests;
 pub struct MetalBuffer {
     id: u64,
     len: usize,
+    /// Byte offset into the device buffer for adopted mapped sub-buffer views
+    /// (`0` for buffers owned from byte 0).
+    base_offset: usize,
     link: Arc<Link>,
     /// What the host knows of a U32 buffer's values, so token ids are
     /// range-checked, and cross-entropy's valid rows counted, here rather
@@ -199,9 +202,13 @@ impl DeviceBuffer for MetalBuffer {
     }
 
     fn read_bytes(&self, offset: usize, len: usize) -> Result<Vec<u8>, OjasError> {
+        let off = self
+            .base_offset
+            .checked_add(offset)
+            .ok_or_else(|| metal_err("read offset overflows"))?;
         match self.link.call(Cmd::Read {
             id: self.id,
-            off: offset,
+            off,
             len,
         })? {
             Reply::Bytes(bytes) => Ok(bytes),
@@ -598,6 +605,27 @@ impl MetalBackend {
         } else {
             self.link.lane(a.bf16_exact(), b.bf16_exact())
         }
+    }
+
+    /// Allocate a unified-memory `Payload::Mapped` tensor backed by a pooled
+    /// Metal `StorageModeShared` buffer, charged to this backend's budget.
+    ///
+    /// Host reads and writes synchronize through [`ojas_core::HostLease`] and
+    /// `Timeline` fences; passing this tensor to [`BackendCore::upload`] adopts
+    /// the buffer with zero host-device byte copies (`UploadRoute::Adopted`).
+    pub fn alloc_mapped(&self, shape: &[usize], dtype: DType) -> Result<Tensor, OjasError> {
+        const OP: &str = "MetalBackend::alloc_mapped";
+        let n = product(OP, shape)?;
+        let len = n.checked_mul(dtype.size()).ok_or_else(|| overflow(OP))?;
+        if len == 0 {
+            return Err(self::shape(OP, "empty tensor"));
+        }
+        let reservation = self.budget.try_reserve(len as u64)?;
+        let mapped = match self.link.call(Cmd::AllocMapped { bytes: len })? {
+            Reply::Mapped(m) => m,
+            other => return Err(metal_err(format!("{OP}: device returned {other:?}"))),
+        };
+        Tensor::from_mapped_reserved(mapped, shape, dtype, reservation)
     }
 
     pub fn device_name(&self) -> &str {
@@ -1258,9 +1286,13 @@ impl MetalBackend {
         if n == 0 {
             return Ok(None);
         }
+        let off = mb
+            .base_offset
+            .checked_add(t.byte_offset())
+            .ok_or_else(|| metal_err("lend_arg: byte offset overflows"))?;
         Ok(Some(crate::link::LendArg {
             id: mb.id,
-            off: t.byte_offset(),
+            off,
             n,
             dtype: t.dtype(),
         }))
@@ -1308,11 +1340,11 @@ impl MetalBackend {
                 detail: format!("{n} elements exceed the kernels' 32-bit indexing"),
             });
         }
-        Ok(Arg {
-            id: mb.id,
-            off: t.byte_offset(),
-            n,
-        })
+        let off = mb
+            .base_offset
+            .checked_add(t.byte_offset())
+            .ok_or_else(|| overflow(op))?;
+        Ok(Arg { id: mb.id, off, n })
     }
 
     /// The host copy of `t`'s ids window `a` (an upload's values), or
@@ -1324,9 +1356,11 @@ impl MetalBackend {
             .and_then(|b| b.as_any().downcast_ref::<MetalBuffer>())
             .and_then(|mb| mb.ids.as_ref());
         match known {
-            Some(Ids::Host(host)) => host
-                .get(a.off / 4..a.off / 4 + a.n)
-                .ok_or_else(|| metal_err(format!("{op}: id window is outside its buffer"))),
+            Some(Ids::Host(host)) => {
+                let start = t.byte_offset() / 4;
+                host.get(start..start + a.n)
+                    .ok_or_else(|| metal_err(format!("{op}: id window is outside its buffer")))
+            }
             _ => Err(OjasError::Unsupported {
                 op,
                 detail: "the gradient's rows are grouped from the ids on the host; these were \
@@ -1338,6 +1372,25 @@ impl MetalBackend {
 
     fn f32(&self, op: &'static str, t: &Tensor) -> Res<Arg> {
         self.arg(op, t, DType::F32)
+    }
+
+    /// A matmul-class operand: when `native_bf16` is true (`Lane::Bf16` on a
+    /// TensorOps device) and `t` is already `DType::Bf16`, passes the `Bf16`
+    /// buffer directly to tessl's native bf16 GEMM without allocating a
+    /// temporary `F32` copy. Otherwise widens `Bf16` via [`Self::widened`].
+    fn mat_arg(
+        &self,
+        op: &'static str,
+        t: &Tensor,
+        native_bf16: bool,
+    ) -> Res<(MatArg, Option<Tensor>)> {
+        if native_bf16 && !self.bf16_accumulation() && t.dtype() == DType::Bf16 {
+            let arg = self.arg(op, t, DType::Bf16)?;
+            return Ok((MatArg { arg, bf16: true }, None));
+        }
+        let widened = self.widened(t)?;
+        let arg = self.f32(op, &widened)?;
+        Ok((MatArg { arg, bf16: false }, Some(widened)))
     }
 
     /// An operand of a matmul-class op ([`ojas_core::BackendCore::bf16_operands`]): a
@@ -1391,7 +1444,7 @@ impl MetalBackend {
                 return Ok((a, u32_dim(op, a.n)?));
             }
         };
-        let start = a.off / 4;
+        let start = t.byte_offset() / 4;
         let window = host
             .get(start..start + a.n)
             .ok_or_else(|| metal_err(format!("{op}: id window is outside its buffer")))?;
@@ -1478,6 +1531,7 @@ impl MetalBackend {
                 Arc::new(MetalBuffer {
                     id: b.id,
                     len: b.bytes,
+                    base_offset: 0,
                     link: Arc::clone(&self.link),
                     ids: None,
                 })
@@ -2852,13 +2906,67 @@ impl BackendCore for MetalBackend {
         }
     }
 
-    /// A sync point: the read is charged to this backend's budget, then a
-    /// pending fault is reported and the host copy dropped. The read's wait
-    /// leaves nothing for the report to wait for.
+    /// Return a timeline-fenced unified-memory view (`Payload::Mapped`) for
+    /// buffers on this Metal device without copying bytes to a separate host
+    /// allocation or eagerly calling `self.sync()` when no deferred fault is
+    /// pending.
+    ///
+    /// Pending deferred faults are still checked and reported before returning
+    /// the mapped view. Host reads synchronize through [`ojas_core::HostLease`]
+    /// and `Timeline` fences, and mutations isolate via copy-on-write
+    /// ([`Tensor::make_host_mut`], [`Tensor::write_f32_cow`]).
     fn download(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
-        // A mapped tensor is read through its host lease, which waits only on
-        // submitted work: commit what this device recorded first.
-        if tensor.mapped_buffer().is_some() {
+        const OP: &str = "MetalBackend::download";
+        if let Some(buf) = tensor.device_buffer() {
+            if let Some(mb) = buf.as_any().downcast_ref::<MetalBuffer>() {
+                if Arc::ptr_eq(&mb.link, &self.link) {
+                    let total_bytes = mb
+                        .base_offset
+                        .checked_add(mb.len)
+                        .ok_or_else(|| overflow(OP))?;
+                    let base_offset = mb
+                        .base_offset
+                        .checked_add(tensor.byte_offset())
+                        .ok_or_else(|| overflow(OP))?;
+                    let reservation = self.budget.try_reserve(total_bytes as u64)?;
+                    let mapped = match self.link.call(Cmd::MapDownload {
+                        id: mb.id,
+                        bytes: total_bytes,
+                    })? {
+                        Reply::Mapped(m) => m,
+                        other => {
+                            return Err(metal_err(format!("{OP}: device returned {other:?}")));
+                        }
+                    };
+                    let elem_size = tensor.dtype().size();
+                    let len = tensor
+                        .num_elements()?
+                        .checked_mul(elem_size)
+                        .ok_or_else(|| overflow(OP))?;
+                    if base_offset == 0 && tensor.is_contiguous()? && len == total_bytes {
+                        return Tensor::from_mapped_reserved(
+                            mapped,
+                            tensor.shape(),
+                            tensor.dtype(),
+                            reservation,
+                        );
+                    }
+                    let base_elems = total_bytes / elem_size;
+                    let base = Tensor::from_mapped_reserved(
+                        mapped,
+                        &[base_elems],
+                        tensor.dtype(),
+                        reservation,
+                    )?;
+                    return base.narrow(base_offset, tensor.shape(), tensor.strides());
+                }
+            }
+        }
+        if let Some(mbuf) = tensor.mapped_buffer() {
+            if mbuf.backend() == BackendId::Metal {
+                self.flush()?;
+                return Ok(tensor.clone());
+            }
             self.flush()?;
         }
         let host = tensor.to_host(self.budget())?;
@@ -2944,6 +3052,7 @@ impl BackendCore for MetalBackend {
         let buf: Arc<dyn DeviceBuffer> = Arc::new(MetalBuffer {
             id: nb.id,
             len: nb.bytes,
+            base_offset: 0,
             link: Arc::clone(&self.link),
             ids: None,
         });
@@ -2984,6 +3093,7 @@ impl BackendCore for MetalBackend {
         if len == 0 {
             return Err(shape(OP, "empty tensor"));
         }
+        let mut base_offset = 0usize;
         if let Some(mbuf) = tensor.mapped_buffer() {
             if mbuf.backend() != BackendId::Metal {
                 return Err(OjasError::Placement {
@@ -2992,21 +3102,18 @@ impl BackendCore for MetalBackend {
                     found: Some(mbuf.backend()),
                 });
             }
-            // The device adopts the buffer as a whole and applies no view
-            // offset, so a mapped view that is not the entire allocation
-            // would upload the base's bytes instead of its own window.
-            if tensor.byte_offset() != 0 || len != mbuf.byte_len() {
-                return Err(OjasError::Unsupported {
+            let off = tensor.byte_offset();
+            let end = off.checked_add(len).ok_or_else(|| overflow(OP))?;
+            if !off.is_multiple_of(tensor.dtype().size()) || end > mbuf.byte_len() {
+                return Err(OjasError::OutOfRange {
                     op: OP,
                     detail: format!(
-                        "a mapped view ({len} bytes at byte offset {}) of a {}-byte buffer \
-                         cannot be uploaded: the device adopts the whole buffer and ignores \
-                         the view's window; upload a host snapshot (Tensor::to_host) instead",
-                        tensor.byte_offset(),
+                        "mapped view [{off}..{end}) does not fit {}-byte mapped buffer",
                         mbuf.byte_len()
                     ),
                 });
             }
+            base_offset = off;
         }
         let reservation = self.budget.try_reserve(len as u64)?;
         let ids = match tensor.dtype() {
@@ -3036,6 +3143,7 @@ impl BackendCore for MetalBackend {
         let buf: Arc<dyn DeviceBuffer> = Arc::new(MetalBuffer {
             id: nb.id,
             len: nb.bytes,
+            base_offset,
             link: Arc::clone(&self.link),
             ids,
         });
@@ -3083,6 +3191,7 @@ impl BackendCore for MetalBackend {
         let buf: Arc<dyn DeviceBuffer> = Arc::new(MetalBuffer {
             id: nb.id,
             len: nb.bytes,
+            base_offset: 0,
             link: Arc::clone(&self.link),
             ids: None,
         });
@@ -3225,6 +3334,7 @@ impl BackendFloat for MetalBackend {
         let buf: Arc<dyn DeviceBuffer> = Arc::new(MetalBuffer {
             id: nb.id,
             len: nb.bytes,
+            base_offset: 0,
             link: Arc::clone(&self.link),
             ids,
         });
@@ -3608,6 +3718,7 @@ impl BackendInt for MetalBackend {
                 Arc::new(MetalBuffer {
                     id: b.id,
                     len: b.bytes,
+                    base_offset: 0,
                     link: Arc::clone(&self.link),
                     ids: Some(Ids::Below(c)),
                 })
@@ -3658,6 +3769,7 @@ impl BackendInt for MetalBackend {
                 Arc::new(MetalBuffer {
                     id: b.id,
                     len: b.bytes,
+                    base_offset: 0,
                     link: Arc::clone(&self.link),
                     ids: (i == 1).then_some(Ids::Below(c)),
                 })
@@ -3740,14 +3852,19 @@ impl BackendModule for MetalBackend {
         let dims = linear_forward_dims(input, weight)?;
         gemm_operands_fit(OP, dims.rows, dims.in_features, dims.out_features)?;
         let lane = self.lane_of(input, weight);
-        let (input, weight) = (self.widened(input)?, self.widened(weight)?);
-        let x = self.f32(OP, &input)?;
-        let w = self.f32(OP, &weight)?;
+        let native_bf16 = lane == Lane::Bf16 && self.link.has_tensorops();
+        let (x, _xg) = self.mat_arg(OP, input, native_bf16)?;
+        let (w, _wg) = self.mat_arg(OP, weight, native_bf16)?;
         u32_dim(OP, product(OP, &dims.out_shape)?)?;
         let scratch = plus(
             OP,
-            copied_elems(OP, ReadAs::Matrix, &[x, w])?,
-            lane_copies(OP, lane, x.n, w.n)?,
+            copied_elems(OP, ReadAs::Matrix, &[x.arg, w.arg])?,
+            lane_copies(
+                OP,
+                lane,
+                if x.bf16 { 0 } else { x.arg.n },
+                if w.bf16 { 0 } else { w.arg.n },
+            )?,
         )?;
         self.one(
             OP,
@@ -3775,12 +3892,12 @@ impl BackendModule for MetalBackend {
         gemm_operands_fit(OP, dims.rows, dims.in_features, dims.out_features)?;
         let gx_lane = self.lane_of(grad_output, weight);
         let gw_lane = self.lane_of(grad_output, input);
-        let input = self.widened(input)?;
-        let weight = self.widened(weight)?;
-        let grad_output = self.widened(grad_output)?;
-        let x = self.f32(OP, &input)?;
-        let w = self.f32(OP, &weight)?;
-        let gy = self.f32(OP, &grad_output)?;
+        let has_tops = self.link.has_tensorops();
+        let gx_native = gx_lane == Lane::Bf16 && has_tops;
+        let gw_native = gw_lane == Lane::Bf16 && has_tops;
+        let (x, _xg) = self.mat_arg(OP, input, gw_native)?;
+        let (w, _wg) = self.mat_arg(OP, weight, gx_native)?;
+        let (gy, _gyg) = self.mat_arg(OP, grad_output, gx_native && gw_native)?;
         let cmd = Cmd::LinearBwd {
             x,
             w,
@@ -3792,14 +3909,24 @@ impl BackendModule for MetalBackend {
             gw_lane,
         };
         // Each GEMM's bf16 copies live until the command's commit, so both
-        // are charged.
+        // are charged (native bf16 operands need no narrowing copy).
         let copies = plus(
             OP,
-            copied_elems(OP, ReadAs::Matrix, &[x, w, gy])?,
+            copied_elems(OP, ReadAs::Matrix, &[x.arg, w.arg, gy.arg])?,
             plus(
                 OP,
-                lane_copies(OP, gx_lane, gy.n, w.n)?,
-                lane_copies(OP, gw_lane, gy.n, x.n)?,
+                lane_copies(
+                    OP,
+                    gx_lane,
+                    if gy.bf16 { 0 } else { gy.arg.n },
+                    if w.bf16 { 0 } else { w.arg.n },
+                )?,
+                lane_copies(
+                    OP,
+                    gw_lane,
+                    if gy.bf16 { 0 } else { gy.arg.n },
+                    if x.bf16 { 0 } else { x.arg.n },
+                )?,
             )?,
         )?;
         let mut out = self
@@ -3821,16 +3948,19 @@ impl BackendModule for MetalBackend {
         let dims = linear_backward_dims(input, weight, grad_output)?;
         gemm_operands_fit(OP, dims.rows, dims.in_features, dims.out_features)?;
         let lane = self.lane_of(grad_output, weight);
-        let input = self.widened(input)?;
-        let weight = self.widened(weight)?;
-        let grad_output = self.widened(grad_output)?;
-        let x = self.f32(OP, &input)?;
-        let w = self.f32(OP, &weight)?;
-        let gy = self.f32(OP, &grad_output)?;
+        let native_bf16 = lane == Lane::Bf16 && self.link.has_tensorops();
+        let (x, _xg) = self.mat_arg(OP, input, input.dtype() == DType::Bf16)?;
+        let (w, _wg) = self.mat_arg(OP, weight, native_bf16)?;
+        let (gy, _gyg) = self.mat_arg(OP, grad_output, native_bf16)?;
         let scratch = plus(
             OP,
-            copied_elems(OP, ReadAs::Matrix, &[x, w, gy])?,
-            lane_copies(OP, lane, gy.n, w.n)?,
+            copied_elems(OP, ReadAs::Matrix, &[w.arg, gy.arg])?,
+            lane_copies(
+                OP,
+                lane,
+                if gy.bf16 { 0 } else { gy.arg.n },
+                if w.bf16 { 0 } else { w.arg.n },
+            )?,
         )?;
         self.one(
             OP,
@@ -3858,15 +3988,19 @@ impl BackendModule for MetalBackend {
         let dims = linear_backward_weight_dims(input, weight, grad_output)?;
         gemm_operands_fit(OP, dims.rows, dims.in_features, dims.out_features)?;
         let lane = self.lane_of(grad_output, input);
+        let native_bf16 = lane == Lane::Bf16 && self.link.has_tensorops();
         // `weight` is not bound: only its shape and dtype were checked above.
-        let input = self.widened(input)?;
-        let grad_output = self.widened(grad_output)?;
-        let x = self.f32(OP, &input)?;
-        let gy = self.f32(OP, &grad_output)?;
+        let (x, _xg) = self.mat_arg(OP, input, native_bf16)?;
+        let (gy, _gyg) = self.mat_arg(OP, grad_output, native_bf16)?;
         let scratch = plus(
             OP,
-            copied_elems(OP, ReadAs::Matrix, &[x, gy])?,
-            lane_copies(OP, lane, gy.n, x.n)?,
+            copied_elems(OP, ReadAs::Matrix, &[x.arg, gy.arg])?,
+            lane_copies(
+                OP,
+                lane,
+                if gy.bf16 { 0 } else { gy.arg.n },
+                if x.bf16 { 0 } else { x.arg.n },
+            )?,
         )?;
         self.one(
             OP,
@@ -4882,15 +5016,20 @@ impl BackendModule for MetalBackend {
         let lane = self.lane_of(input, weight);
         if (lane != Lane::Bf16 || self.link.has_tensorops()) && bias.shape() == [dims.out_features]
         {
-            let (input, weight) = (self.widened(input)?, self.widened(weight)?);
-            let x = self.f32(OP, &input)?;
-            let w = self.f32(OP, &weight)?;
+            let native_bf16 = lane == Lane::Bf16 && self.link.has_tensorops();
+            let (x, _xg) = self.mat_arg(OP, input, native_bf16)?;
+            let (w, _wg) = self.mat_arg(OP, weight, native_bf16)?;
             let b = self.f32(OP, bias)?;
             u32_dim(OP, product(OP, &dims.out_shape)?)?;
             let scratch = plus(
                 OP,
-                copied_elems(OP, ReadAs::Matrix, &[x, w, b])?,
-                lane_copies(OP, lane, x.n, w.n)?,
+                copied_elems(OP, ReadAs::Matrix, &[x.arg, w.arg, b])?,
+                lane_copies(
+                    OP,
+                    lane,
+                    if x.bf16 { 0 } else { x.arg.n },
+                    if w.bf16 { 0 } else { w.arg.n },
+                )?,
             )?;
             return self.one(
                 OP,
@@ -5161,6 +5300,7 @@ impl BackendModule for MetalBackend {
         let buf: Arc<dyn DeviceBuffer> = Arc::new(MetalBuffer {
             id: nb.id,
             len: nb.bytes,
+            base_offset: 0,
             link: Arc::clone(&self.link),
             ids: None,
         });
