@@ -161,6 +161,7 @@
 <li><a href="crate-ojas-kernels.html">ojas-kernels</a></li>
 <li><a href="crate-ojas-metal.html">ojas-metal</a></li>
 <li><a href="crate-ojas-model.html">ojas-model</a></li>
+<li><a href="crate-ojas-nn.html">ojas-nn</a></li>
 <li><a href="crate-ojas-oracle.html">ojas-oracle</a></li>
 <li><a href="crate-ojas-qwen35.html">ojas-qwen35</a></li>
 <li><a href="crate-ojas-simd.html">ojas-simd</a></li>
@@ -626,7 +627,8 @@ License:         MIT OR Apache-2.0</code></pre></div>
 <tr><td><a href="crate-ojas-metal.html"><code>ojas-metal</code></a></td><td>Apple Silicon Metal backend</td><td><code>MetalBackend</code> (120 of 149 <code>Backend</code> methods; tiled attention, D ≤ 512 causal forward and D ≤ 256 otherwise, grouped-query; opt-in <code>with_bf16_accumulation</code>; deferred faults; training step)</td><td>855 passed, 24 ignored</td></tr>
 <tr><td><a href="crate-ojas-wgpu.html"><code>ojas-wgpu</code></a></td><td>Portable WGSL backend</td><td><code>WgpuBackend</code> (device-resident WGSL compute; Muon NS5; named first fault; linear CE)</td><td>351 passed, 7 ignored</td></tr>
 <tr><td><a href="crate-ojas-kernels.html"><code>ojas-kernels</code></a></td><td>Shared kernel geometry &amp; sources</td><td>Launch geometry, kernel source, NaN-safe parity harness</td><td>18 passed</td></tr>
-<tr><td><a href="crate-ojas-autograd.html"><code>ojas-autograd</code></a></td><td>Reverse-mode tape &amp; gradcheck</td><td><code>Tape</code>, <code>Var</code>, <code>backward_seeded</code>, <code>take_grad</code>, fused head, <code>central_diff</code> (f64 oracle)</td><td>228 passed, 1 ignored</td></tr>
+<tr><td><a href="crate-ojas-autograd.html"><code>ojas-autograd</code></a></td><td>Reverse-mode tape &amp; gradcheck</td><td><code>Tape</code>, <code>Var</code>, <code>Grad</code>, <code>backward_seeded</code>, <code>take_grad</code>, fused head, <code>central_diff</code> (f64 oracle)</td><td>228 passed, 1 ignored</td></tr>
+<tr><td><a href="crate-ojas-nn.html"><code>ojas-nn</code></a></td><td>Composable neural network layers, stateful optimizers &amp; generic trainer</td><td><code>Module</code>, <code>Sequential</code>, <code>Linear</code>, <code>Conv2d</code>, <code>LayerNorm</code>, <code>RmsNorm</code>, <code>BatchNorm2d</code>, <code>GroupNorm</code>, <code>ParamStore</code>, <code>AdamW</code>, <code>Sgd</code>, <code>Muon</code>, <code>Trainer</code>, <code>Eval</code></td><td>see <a href="crate-ojas-nn.html"><code>ojas-nn/README.md</code></a></td></tr>
 <tr><td><a href="crate-ojas-model.html"><code>ojas-model</code></a></td><td>The nanolab GPT, written once</td><td><code>ModelSpec</code>, <code>param_table</code>, <code>init_params</code>, <code>Graph</code>, <code>Eval</code>, <code>block</code>, <code>Trainer</code> (<code>save</code>, <code>resume_from</code>, preflight room checks, step peak tracking)</td><td>595 passed, 8 ignored</td></tr>
 <tr><td><a href="crate-ojas-io.html"><code>ojas-io</code></a></td><td>Formats &amp; serialization</td><td>Streaming safetensors (F32/BF16/F16/I64/U16), Checkpoint v1, <code>replace_dir_with</code></td><td>231 passed</td></tr>
 <tr><td><a href="crate-ojas-data.html"><code>ojas-data</code></a></td><td>Dataset ingestion &amp; tokenization</td><td>Token bins (u16/u32), seeded resumable batch sampler, GPT-2 BPE, counter-based RNG</td><td>92 passed, 4 ignored</td></tr>
@@ -641,7 +643,7 @@ License:         MIT OR Apache-2.0</code></pre></div>
 <tr><td><a href="crate-ojas-oracle.html"><code>ojas-oracle</code></a></td><td>Mathematical fixtures</td><td>IEEE-754 f64 oracle data fixtures</td><td>258 passed, 14 ignored</td></tr>
 <tr><td><a href="crate-ojas-hip.html"><code>ojas-hip</code></a></td><td>HIP probe</td><td>Copy probe behind feature <code>hip</code>; no kernel; not a <code>Backend</code></td><td>13 passed (feature off)</td></tr>
 </tbody></table></div>
-<p>The dropped scaffold crates <code>ojas-nn</code>, <code>ojas-optim</code> and <code>ojas-engine</code> are gone; the model layer lives in <code>ojas-model</code>.</p>
+<p>The dropped scaffold crates <code>ojas-optim</code> and <code>ojas-engine</code> are gone; composable layers, optimizers, and generic training helpers live in <code>ojas-nn</code>, while the nanolab GPT model lives in <code>ojas-model</code>.</p>
 <hr>
 <h2 id="quick-start">Quick start <a class="anchor" href="#quick-start" aria-label="Link to this section">#</a></h2>
 <h3 id="checkout-layout">Checkout layout <a class="anchor" href="#checkout-layout" aria-label="Link to this section">#</a></h3>

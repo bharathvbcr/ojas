@@ -236,6 +236,22 @@ assert!(report.loss.is_finite());
 
 What trains on which backend is in the README's "Model coverage by backend" table (`README.md:59-66`, read at bfc24e5 per the README, tests not re-run there). CNN and ViT are listed there as not yet running.
 
+### Composable neural networks with `ojas-nn`
+
+For custom architectures beyond the built-in nanolab GPT, `ojas-nn` ([../../ojas-nn/README.md](../../ojas-nn/README.md)) provides composable layers (`Linear`, `Conv2d`, `Embedding`, `LayerNorm`, `RmsNorm`, `BatchNorm2d`, `GroupNorm`, `Dropout`, `Flatten`, `Relu`, `Gelu`, `Silu`, `Sigmoid`, `Tanh`), `Sequential` containers, named parameter storage (`ParamStore`), stateful device-resident optimizers (`AdamW`, `Sgd`, `Muon`), and a generic `Trainer`. Every `Module` runs identically on `ojas_autograd::Tape` (training) and `ojas_nn::Eval` (inference), with all parameters and optimizer moments charged to an explicit `Budget`.
+
+Two runnable CPU examples ship with the crate:
+
+- `ojas-nn/examples/regression_mlp.rs`: builds a `Sequential` MLP (`Linear`, `LayerNorm`, `Gelu`, `RmsNorm`, `Silu`), trains it with `mse_loss`, `AdamW`, `LrSchedule::LinearWarmupCosine`, and `Trainer`, and evaluates with `Eval`.
+- `ojas-nn/examples/image_classifier.rs`: builds a 300-class CNN (`Conv2d`, `BatchNorm2d`, `GroupNorm`, `Relu`, `Flatten`, `Linear`) and trains it with `cross_entropy`, `AdamW`, and `Trainer`.
+
+Run them with:
+
+```bash
+cargo run --release -p ojas-nn --example regression_mlp
+cargo run --release -p ojas-nn --example image_classifier
+```
+
 ## 7. Go: build libgusset.a, then train
 
 The Go package `github.com/bharathvbcr/ojas/go` links the Rust engine in process. `ojas-gusset-engine` builds a static library named `gusset` (`ojas-gusset-engine/Cargo.toml:10-14`), and cgo links `-lgusset` through pkg-config (`go/gusset.pc`).
