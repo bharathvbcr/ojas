@@ -31,8 +31,15 @@ fn digest(run: &LoraRun) -> u64 {
 }
 
 /// Recorded at 8850840 (the linear and the add), with checkpointing off and per block.
+///
+/// `PINNED_DIGEST` was re-recorded (it was `0x8827_3d27_8cfb_8c6c`) when `ojas-cpu`'s
+/// `causal_sdpa_backward` gained fixed, thread-count-independent query-row chunking and
+/// ascending `(query_head_in_group, chunk)` partial reduction for passes above
+/// `2 * TASK_WORK` (the change that re-recorded `qwen35_readout`'s `PIN_GRADS` and
+/// `exact_golden.rs`). The new digest is the same with the change alone on this test's
+/// previous tree and on one CPU (`taskset -c 0`); `PINNED_LOSS_BITS` did not move.
 const PINNED_LOSS_BITS: u32 = 0x412f_7b22;
-const PINNED_DIGEST: u64 = 0x8827_3d27_8cfb_8c6c;
+const PINNED_DIGEST: u64 = 0x300d_97a1_b703_1b42;
 
 fn step(activations: ActivationCheckpoint) -> (u32, u64) {
     let (d, host, sites) = (data(), host_params(), fixture_sites(&lora_file(), true));
