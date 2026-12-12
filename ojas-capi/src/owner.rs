@@ -8,6 +8,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::Duration;
 
+#[cfg(test)]
 use ojas_core::Budget;
 
 /// Open a [`ojas_metal::MetalBackend`] charging `budget`.
@@ -16,7 +17,7 @@ use ojas_core::Budget;
 /// without waiting for it. A backend that finishes opening after that is
 /// dropped by the abandoned thread, because its reply receiver is gone, and
 /// its device thread exits with it.
-#[cfg(target_os = "macos")]
+#[cfg(all(test, target_os = "macos"))]
 pub fn open_metal(
     budget: Budget,
     check: impl FnMut() -> Result<(), String>,
@@ -30,31 +31,10 @@ pub fn open_metal(
     )
 }
 
-/// Without macOS there is no Metal backend to open.
-#[cfg(not(target_os = "macos"))]
-pub fn open_metal(mut check: impl FnMut() -> Result<(), String>) -> Result<(), String> {
-    check()?;
-    Err("metal: Metal requires macOS".to_string())
-}
-
-/// Open a [`ojas_wgpu::WgpuBackend`] charging `budget`, polling `check` as
-/// [`open_metal`] does. No adapter is the error `wgpu: ...`.
-pub fn open_wgpu(
-    budget: Budget,
-    check: impl FnMut() -> Result<(), String>,
-) -> Result<ojas_wgpu::WgpuBackend, String> {
-    open_on_thread(
-        "wgpu",
-        move || {
-            ojas_wgpu::WgpuBackend::open(budget).map_err(|err| crate::device_error("wgpu", &err))
-        },
-        check,
-    )
-}
-
 /// Open the backend of a registered external provider charging `budget`,
-/// polling `check` as [`open_metal`] does, so a cancelled load returns
+/// polling `check` as [`open_on_thread`] does, so a cancelled load returns
 /// without waiting for the provider's device to initialize.
+#[cfg(test)]
 pub fn open_external(
     provider: std::sync::Arc<dyn crate::external::ExternalDeviceProvider>,
     budget: Budget,
@@ -71,7 +51,7 @@ pub fn open_external(
     )
 }
 
-fn open_on_thread<T: Send + 'static>(
+pub(crate) fn open_on_thread<T: Send + 'static>(
     device: &'static str,
     open: impl FnOnce() -> Result<T, String> + Send + 'static,
     mut check: impl FnMut() -> Result<(), String>,

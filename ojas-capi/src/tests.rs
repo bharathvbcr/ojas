@@ -2339,10 +2339,12 @@ fn a_metal_budget_past_the_device_working_set_is_planned_down() {
     let (id, planned) = session_reply(&reply);
     let s = session::require(id).unwrap();
     let state = s.lock_state().unwrap();
-    let cap = match &state.engine {
-        crate::model::Engine::Metal(m) => m.backend.budget().cap_bytes(),
-        _ => panic!("a Metal load built another engine"),
-    };
+    assert_eq!(
+        state.engine.0.backend.id(),
+        ojas_core::BackendId::Metal,
+        "a Metal load built another engine"
+    );
+    let cap = state.engine.0.backend.budget().cap_bytes();
     assert!(
         cap <= ws,
         "the session budget {cap} is past the device's working set {ws} (caller {caller})"
@@ -2545,5 +2547,163 @@ fn external_provider_handles_device_cuda_and_reverts_when_unregistered() {
         load_device(load::DEVICE_CUDA, 1, "model.safetensors").unwrap_err(),
         load::CUDA_REFUSED
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Registering mock `BackendFactory` implementations for `Device::Tpu` and
+/// `Device::Trainium` (with native `BackendInt` and `MemoryProbe`) runs the
+/// full C-ABI lifecycle (`OP_NEW`, `OP_TRAIN_OPEN`, `OP_TRAIN_STEP`, `OP_SAVE`,
+/// `OP_GENERATE`, `OP_FREE`), respects memory-probe budget planning, and
+/// reverts to fail-closed refusal upon unregister.
+#[test]
+fn registry_mock_tpu_and_trainium_end_to_end() {
+    use ojas_core::{Backend, Budget};
+    use ojas_device::{Device, DeviceError, MemoryArchitecture, MemoryProbe, MemoryReport};
+    use std::sync::Arc;
+
+    struct MockAccelFactory {
+        device: Device,
+        device_mem_bytes: u64,
+    }
+
+    impl crate::BackendFactory for MockAccelFactory {
+        fn device(&self) -> Device {
+            self.device
+        }
+
+        fn open(&self, budget: Budget) -> Result<Arc<dyn Backend + Send + Sync>, DeviceError> {
+            Ok(Arc::new(ojas_cpu::CpuBackend::new(budget)))
+        }
+
+        fn memory_probe(
+            &self,
+            _backend: &(dyn Backend + Send + Sync),
+        ) -> Result<Option<Box<dyn MemoryProbe + Send + Sync>>, String> {
+            Ok(Some(Box::new(crate::ExternalMemory {
+                kind: self.device,
+                memory_bytes: MemoryReport::Known(self.device_mem_bytes),
+                resident_bytes: MemoryReport::Known(0),
+                pool_cache_bytes: MemoryReport::Known(0),
+                architecture: MemoryArchitecture::Discrete,
+            })))
+        }
+
+        fn rebudget(
+            &self,
+            _backend: Arc<dyn Backend + Send + Sync>,
+            budget: Budget,
+        ) -> Arc<dyn Backend + Send + Sync> {
+            Arc::new(ojas_cpu::CpuBackend::new(budget))
+        }
+    }
+
+    struct RegistryGuard(Device);
+    impl Drop for RegistryGuard {
+        fn drop(&mut self) {
+            let _ = crate::unregister_backend_factory(self.0);
+        }
+    }
+
+    let _g = guard();
+    let dir =
+        std::env::temp_dir().join(format!("ojas-capi-registry-tpu-trn-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    write_bin(&dir, "tokens.bin");
+    session::set_model_root(dir.to_str().unwrap()).unwrap();
+
+    let add_spec = |w: Writer| {
+        let s = nano_spec();
+        w.u32(tag::VOCAB, s.vocab as u32)
+            .u32(tag::N_EMBD, s.n_embd as u32)
+            .u32(tag::N_LAYER, s.n_layer as u32)
+            .u32(tag::N_HEAD, s.n_head as u32)
+            .u32(tag::N_KV_HEAD, s.n_kv_head as u32)
+            .u32(tag::HEAD_DIM, s.head_dim as u32)
+            .u32(tag::HIDDEN, s.hidden as u32)
+            .u32(tag::MAX_SEQ, s.max_seq as u32)
+            .f64(tag::ROPE_BASE, s.rope_base)
+            .f64(tag::RMS_EPS, s.rms_eps)
+    };
+
+    for (device, code, refused, ckpt_name) in [
+        (Device::Tpu, load::DEVICE_TPU, load::TPU_REFUSED, "ckpt_tpu"),
+        (
+            Device::Trainium,
+            load::DEVICE_TRAINIUM,
+            load::TRAINIUM_REFUSED,
+            "ckpt_trainium",
+        ),
+    ] {
+        let _ = crate::unregister_backend_factory(device);
+
+        // Fail-closed before registration.
+        let new_payload = add_spec(Writer::default().u32(tag::DEVICE, code))
+            .u64(tag::SEED, 7)
+            .finish();
+        assert_eq!(call(crate::OP_NEW, &new_payload).unwrap_err(), refused);
+
+        // Register mock factory with a 128 MiB discrete memory probe.
+        let device_mem = 128u64 << 20;
+        crate::register_backend_factory(Arc::new(MockAccelFactory {
+            device,
+            device_mem_bytes: device_mem,
+        }))
+        .unwrap();
+        let _guard = RegistryGuard(device);
+        assert!(crate::has_backend_factory(device));
+        assert!(crate::has_backend_id(device.backend_id()));
+
+        // OP_NEW with a budget larger than the device's 128 MiB probe cuts
+        // the planned budget to <= 128 MiB.
+        let caller_budget = 256u64 << 20;
+        let new_payload = add_spec(
+            Writer::default()
+                .u32(tag::DEVICE, code)
+                .u64(tag::BUDGET, caller_budget),
+        )
+        .u64(tag::SEED, 7)
+        .finish();
+        let reply = call(crate::OP_NEW, &new_payload).unwrap();
+        let (id, planned) = session_reply(&reply);
+        assert!(
+            planned <= device_mem,
+            "planned budget {planned} exceeded mock {device:?} memory {device_mem}"
+        );
+
+        // OP_TRAIN_OPEN + OP_TRAIN_STEP.
+        train_open(id, "tokens.bin").unwrap();
+        let step_bytes = call(crate::OP_TRAIN_STEP, &sampled_payload(id)).unwrap();
+        let res = step_out(&step_bytes);
+        assert!(res.loss.is_finite(), "{device:?} loss must be finite");
+        assert_eq!(res.step, 1);
+
+        // OP_SAVE checkpoint.
+        let mut save_payload = id.to_le_bytes().to_vec();
+        save_payload.extend_from_slice(ckpt_name.as_bytes());
+        call(crate::OP_SAVE, &save_payload).unwrap();
+        assert!(dir.join(ckpt_name).join(ojas_model::MODEL_FILE).is_file());
+
+        // OP_GENERATE with caller logits.
+        let gen_out = call(
+            crate::OP_GENERATE,
+            &argmax_payload(id, &[0.1, 2.5, -1.0, 0.3]),
+        )
+        .unwrap();
+        assert_eq!(gen_out, 1u32.to_le_bytes());
+
+        // OP_FREE and verify zero leaked budget bytes.
+        session::try_free(id).unwrap();
+        assert_eq!(session::session_count(), 0);
+        assert_eq!(crate::memory_ceiling().unwrap().1, 0, "leaked budget bytes");
+
+        // Unregister restores fail-closed refusal.
+        drop(_guard);
+        let new_payload = add_spec(Writer::default().u32(tag::DEVICE, code))
+            .u64(tag::SEED, 7)
+            .finish();
+        assert_eq!(call(crate::OP_NEW, &new_payload).unwrap_err(), refused);
+    }
+
     let _ = std::fs::remove_dir_all(&dir);
 }

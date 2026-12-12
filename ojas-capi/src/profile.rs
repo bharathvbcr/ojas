@@ -164,26 +164,23 @@ fn probe_device(
     caller: u64,
     check: Check,
 ) -> Result<Option<(DeviceProbe, u32)>, String> {
-    let budget = || ojas_core::Budget::new(caller);
+    let opts = crate::registry::BackendOpenOpts::with_budget(ojas_core::Budget::new(caller));
     match flags & (FLAG_DEVICE_METAL | FLAG_DEVICE_WGPU) {
         0 => Ok(None),
         FLAG_DEVICE_METAL => {
-            #[cfg(target_os = "macos")]
-            {
-                let opened = model::Opened::Metal(crate::owner::open_metal(budget(), check)?);
-                Ok(model::device_probe(&opened)?.map(|p| (p, crate::load::DEVICE_METAL)))
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                let _ = budget;
-                crate::owner::open_metal(check).and(Err("metal: Metal requires macOS".to_string()))
-            }
+            let opened = model::Opened(crate::registry::open_device(
+                ojas_device::Device::Metal,
+                opts,
+                check,
+            )?);
+            Ok(model::device_probe(&opened)?.map(|p| (p, crate::load::DEVICE_METAL)))
         }
         FLAG_DEVICE_WGPU => {
-            let opened = model::Opened::Wgpu(std::sync::Arc::new(crate::owner::open_wgpu(
-                budget(),
+            let opened = model::Opened(crate::registry::open_device(
+                ojas_device::Device::Vulkan,
+                opts,
                 check,
-            )?));
+            )?);
             Ok(model::device_probe(&opened)?.map(|p| (p, crate::load::DEVICE_WGPU)))
         }
         _ => Err("system profile: at most one device flag".to_string()),

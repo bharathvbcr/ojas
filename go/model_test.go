@@ -140,6 +140,42 @@ func TestDeviceCUDAIsRefusedUntilItsProviderLands(t *testing.T) {
 	}
 }
 
+// Unregistered DeviceHIP, DeviceTPU, and DeviceTrainium are refused fail-closed
+// by name (never falling back to CPU and never creating a model) on LoadModel,
+// NewModel, and Resume.
+func TestUnregisteredAcceleratorsAreRefusedFailClosed(t *testing.T) {
+	harness(t)
+	ctx := context.Background()
+	cases := []struct {
+		label  string
+		device uint32
+		prefix string
+	}{
+		{"HIP", DeviceHIP, "load: device 6 (HIP) is refused"},
+		{"TPU", DeviceTPU, "load: device 7 (TPU) is refused"},
+		{"Trainium", DeviceTrainium, "load: device 8 (Trainium) is refused"},
+	}
+	for _, tc := range cases {
+		opts := LoadOptions{Device: tc.device}
+		calls := map[string]func() (uint64, error){
+			"LoadModel": func() (uint64, error) { return LoadModel(ctx, "model.safetensors", opts) },
+			"NewModel":  func() (uint64, error) { return NewModel(ctx, nanoSpec(), 1, opts) },
+			"Resume":    func() (uint64, error) { return Resume(ctx, "ckpt", opts, testConfig()) },
+		}
+		for name, call := range calls {
+			id, err := call()
+			if err == nil {
+				_ = Free(ctx, id)
+				t.Fatalf("%s on %s succeeded", name, tc.label)
+			}
+			msg := engineMessage(err)
+			if !strings.HasPrefix(msg, tc.prefix) {
+				t.Fatalf("%s on %s: got %q, want prefix %q", name, tc.label, msg, tc.prefix)
+			}
+		}
+	}
+}
+
 // With two workers, two goroutines stepping one id either both succeed (one
 // waited for the pool) or exactly one gets ErrBusy; never both. Every
 // success is committed once: the step count is the successes plus one.

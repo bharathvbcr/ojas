@@ -7,12 +7,17 @@ rust-version.workspace = true
 publish.workspace = true
 description = "In-process training and inference opcodes for the Go API."
 
+[features]
+default = []
+hip = ["dep:ojas-hip", "ojas-hip/hip"]
+
 [dependencies]
 gusset = { package = "gusset", path = "../../../devtools/gusset/crates/gusset" }
 ojas-core = { path = "../ojas-core" }
 ojas-cpu = { path = "../ojas-cpu" }
 ojas-data = { path = "../ojas-data" }
 ojas-device = { path = "../ojas-device" }
+ojas-hip = { path = "../ojas-hip", optional = true }
 ojas-infer = { path = "../ojas-infer" }
 ojas-io = { path = "../ojas-io" }
 ojas-model = { path = "../ojas-model" }
