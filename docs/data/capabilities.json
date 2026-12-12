@@ -9,7 +9,7 @@
     "implementations": {
       "cpu": {
         "crate": "ojas-cpu",
-        "implemented": 111,
+        "implemented": 112,
         "refusing_defaults": [],
         "trait_defaults": [
           "argmax_rows",
@@ -28,7 +28,7 @@
       },
       "metal": {
         "crate": "ojas-metal",
-        "implemented": 118,
+        "implemented": 119,
         "refusing_defaults": [
           "group_norm_backward"
         ],
@@ -42,7 +42,7 @@
       },
       "wgpu": {
         "crate": "ojas-wgpu",
-        "implemented": 112,
+        "implemented": 113,
         "refusing_defaults": [
           "dequant_affine_bf16",
           "rms_qkv_norm_forward"
@@ -134,7 +134,7 @@
       "tanh_backward",
       "tanh_forward"
     ],
-    "total_methods": 123
+    "total_methods": 124
   },
   "extensions": [
     {
