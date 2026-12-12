@@ -14,7 +14,7 @@
 
 use ojas_core::{
     Autocast, AutocastMode, BackendCore, BackendFloat, BackendModule, Budget, DType, Numerics,
-    OjasError, Tensor,
+    Tensor,
 };
 use ojas_cpu::CpuBackend;
 
