@@ -54,3 +54,10 @@ panic = "unwind"
 [profile.release]
 panic = "unwind"
 overflow-checks = true
+
+# Sibling tessl declares versioned `ojas-core = "0.1.0"` and `ojas-io = "0.1.0"`
+# dependencies instead of relative paths. Patch them back to this workspace so
+# Cargo and cargo-deny resolve them locally while the crates remain unpublished.
+[patch.crates-io]
+ojas-core = { path = "ojas-core" }
+ojas-io = { path = "ojas-io" }
