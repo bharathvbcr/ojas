@@ -24,8 +24,8 @@ use std::path::Path;
 use ojas_core::{Backend, DType, OjasError, Tensor};
 use ojas_model::{bind, load_model_from_path, Eval, ModelParams, ModelSpec, Rope};
 
-use crate::cache::{append, run_pieces, Kv, Ring};
-use crate::decode::{self, check_token, Forward};
+use crate::cache::{append, run_pieces, run_pieces_batch, Kv, Ring};
+use crate::decode::{self, check_batch_tokens, check_token, Forward, ForwardBatch};
 use crate::gpt::check_params;
 use crate::sample::{leading_candidates, ranked_candidates, GenerateConfig};
 
@@ -101,6 +101,11 @@ pub struct DeviceDecoder<B: Backend> {
     /// leader of the last [`DeviceDecoder::forward_top`], and its `[1, 1]`
     /// U32 tensor on `B`, for the next call to feed back.
     pending: Option<(u32, Tensor)>,
+    /// The ids the last [`DeviceDecoder::forward_greedy_batch`] returned and
+    /// their `[batch_size, 1]` U32 tensor on `B`.
+    pending_batch: Option<(Vec<u32>, Tensor)>,
+    /// Per-sequence finish mask (length `batch_size`).
+    finished: Vec<bool>,
 }
 
 /// Host tensors a [`DeviceDecoder`]'s forwards hand to the backend, and the
@@ -140,16 +145,35 @@ const DECODE_OP: &str = "DeviceDecoder::decode";
 impl<B: Backend> DeviceDecoder<B> {
     /// Check `params` against `spec` (as [`crate::CpuGpt::new`] does),
     /// upload every parameter to `backend` and allocate a cache of
-    /// `capacity` positions, `1..=spec.max_seq`. Grouped-query attention is
-    /// supported. Everything is charged to `backend`'s budget.
+    /// `capacity` positions, `1..=spec.max_seq`, for batch size 1.
+    /// Grouped-query attention is supported. Everything is charged to
+    /// `backend`'s budget.
     pub fn new(
         backend: B,
         spec: &ModelSpec,
         params: &ModelParams<Tensor>,
         capacity: usize,
     ) -> Result<Self, OjasError> {
+        Self::new_batched(backend, spec, params, 1, capacity)
+    }
+
+    /// [`Self::new`] for `batch_size >= 1` concurrent sequences sharing a
+    /// static `[batch_size, slots, n_kv_head, head_dim]` KV cache.
+    pub fn new_batched(
+        backend: B,
+        spec: &ModelSpec,
+        params: &ModelParams<Tensor>,
+        batch_size: usize,
+        capacity: usize,
+    ) -> Result<Self, OjasError> {
         const NEW: &str = "DeviceDecoder::new";
         check_params(NEW, spec, params)?;
+        if batch_size == 0 {
+            return Err(OjasError::Shape {
+                op: NEW,
+                detail: "batch_size must be at least 1".into(),
+            });
+        }
         if capacity == 0 || capacity > spec.max_seq {
             return Err(OjasError::Shape {
                 op: NEW,
@@ -160,7 +184,7 @@ impl<B: Backend> DeviceDecoder<B> {
         let params = bind(&mut eval, spec, &params.clone().into_flat())?;
         let ring = Ring::new(spec.attention_window(), capacity);
         let kv = Kv::new(
-            [spec.n_layer, spec.n_kv_head, spec.head_dim],
+            [batch_size, spec.n_layer, spec.n_kv_head, spec.head_dim],
             ring,
             |shape| {
                 let backend = eval.backend();
@@ -182,22 +206,60 @@ impl<B: Backend> DeviceDecoder<B> {
             rope,
             traffic: HostTraffic::default(),
             pending: None,
+            pending_batch: None,
+            finished: vec![false; batch_size],
         })
     }
 
     /// Load a single-file or sharded safetensors checkpoint at `path` via
     /// [`load_model_from_path`], upload its weights to `backend`, and allocate
-    /// a device-resident KV cache of `capacity` positions.
+    /// a device-resident KV cache of `capacity` positions for batch size 1.
     pub fn from_checkpoint(
         backend: B,
         path: &Path,
         spec: Option<&ModelSpec>,
         capacity: usize,
     ) -> Result<Self, OjasError> {
+        Self::from_checkpoint_batched(backend, path, spec, 1, capacity)
+    }
+
+    /// [`Self::from_checkpoint`] for `batch_size >= 1` concurrent sequences.
+    pub fn from_checkpoint_batched(
+        backend: B,
+        path: &Path,
+        spec: Option<&ModelSpec>,
+        batch_size: usize,
+        capacity: usize,
+    ) -> Result<Self, OjasError> {
         let (spec, weights) = load_model_from_path(path, spec, backend.budget())?;
-        let decoder = Self::new(backend, &spec, &weights, capacity)?;
+        let decoder = Self::new_batched(backend, &spec, &weights, batch_size, capacity)?;
         drop(weights);
         Ok(decoder)
+    }
+
+    /// Number of sequences in the static KV cache (`>= 1`).
+    pub fn batch_size(&self) -> usize {
+        self.kv.batch_size
+    }
+
+    /// Per-sequence finish mask (length [`Self::batch_size`]).
+    pub fn finished(&self) -> &[bool] {
+        &self.finished
+    }
+
+    /// Set the finish state for sequence `index`.
+    pub fn set_finished(&mut self, index: usize, finished: bool) -> Result<(), OjasError> {
+        let Some(slot) = self.finished.get_mut(index) else {
+            return Err(OjasError::OutOfRange {
+                op: "DeviceDecoder::set_finished",
+                detail: format!(
+                    "sequence index {index} >= batch_size {}",
+                    self.kv.batch_size
+                ),
+            });
+        };
+        *slot = finished;
+        Ok(())
     }
 
     /// Transfers made by forwards so far, failed calls included.
@@ -242,6 +304,8 @@ impl<B: Backend> DeviceDecoder<B> {
     pub fn reset(&mut self) {
         self.kv.ring.reset();
         self.pending = None;
+        self.pending_batch = None;
+        self.finished.fill(false);
     }
 
     /// Keep positions `0..len` and forget the rest, as
@@ -252,11 +316,16 @@ impl<B: Backend> DeviceDecoder<B> {
     pub fn truncate(&mut self, len: usize) -> Result<(), OjasError> {
         self.kv.ring.truncate(len, "DeviceDecoder::truncate")?;
         self.pending = None;
+        self.pending_batch = None;
+        self.finished.fill(false);
         Ok(())
     }
 
     fn refusal(&self, needed: usize) -> OjasError {
-        self.kv.ring.refusal(self.spec.kv_width(), needed)
+        self.kv.ring.refusal(
+            self.kv.batch_size.saturating_mul(self.spec.kv_width()),
+            needed,
+        )
     }
 
     /// Forward `tokens` at positions `len..len + tokens.len()` (a prefill
@@ -384,6 +453,16 @@ impl<B: Backend> DeviceDecoder<B> {
         // A device id from the last greedy step serves only the very next
         // call, and only if it forwards exactly that id.
         let mut pending = self.pending.take();
+        self.pending_batch = None;
+        if self.kv.batch_size != 1 {
+            return Err(OjasError::Shape {
+                op: OP,
+                detail: format!(
+                    "single-sequence forward requires batch_size 1, got {}",
+                    self.kv.batch_size
+                ),
+            });
+        }
         if tokens.is_empty() {
             return Err(OjasError::Shape {
                 op: OP,
@@ -414,6 +493,116 @@ impl<B: Backend> DeviceDecoder<B> {
                 }
             },
         )
+    }
+
+    /// Batched [`Self::run`]: validates `batch_size` equal-length slices and
+    /// returns the last position's `[batch_size, vocab]` logits on the device.
+    fn run_batch(&mut self, tokens: &[&[u32]]) -> Result<(Tensor, usize), OjasError> {
+        let mut pending = self.pending_batch.take();
+        self.pending = None;
+        let batch = self.kv.batch_size;
+        let seq_len = check_batch_tokens(OP, tokens, batch, self.spec.vocab)?;
+        if seq_len > self.remaining() {
+            return Err(self.refusal(seq_len));
+        }
+        let traffic = &mut self.traffic;
+        run_pieces_batch(
+            &mut self.eval,
+            &self.spec,
+            &self.params,
+            &mut self.kv,
+            &self.rope,
+            tokens,
+            |eval, flat, b, tn| match pending.take() {
+                Some((ref prev, resident)) if tn == 1 && flat == prev.as_slice() => Ok(resident),
+                _ => {
+                    let budget = eval.backend().budget().clone();
+                    let ids = Tensor::from_u32(flat, &[b, tn], &budget)?;
+                    traffic.upload(&ids)?;
+                    Ok(ids)
+                }
+            },
+        )
+    }
+
+    /// Batched [`Self::forward`]: forwards `batch_size` equal-length token
+    /// slices and returns each sequence's last-position `[vocab]` logits.
+    pub fn forward_batch(&mut self, tokens: &[&[u32]]) -> Result<Vec<Vec<f32>>, OjasError> {
+        let (logits, last) = self.run_batch(tokens)?;
+        self.traffic.readback(&logits)?;
+        let total = self.kv.batch_size * self.spec.vocab;
+        let mut flat = Vec::new();
+        flat.try_reserve_exact(total)
+            .map_err(|_| OjasError::CapacityExceeded {
+                requested: (total * 4) as u64,
+                cap: 0,
+                live: 0,
+            })?;
+        let (CopyOut(flat), _) = ojas_core::lend(self.eval.backend(), &[&logits], CopyOut(flat))?;
+        self.eval.backend().sync()?;
+        if flat.len() != total {
+            return Err(OjasError::Shape {
+                op: OP,
+                detail: format!(
+                    "{} logits for [{}, {}]",
+                    flat.len(),
+                    self.kv.batch_size,
+                    self.spec.vocab
+                ),
+            });
+        }
+        append(&mut self.kv, last);
+        Ok(flat
+            .chunks_exact(self.spec.vocab)
+            .map(|row| row.to_vec())
+            .collect())
+    }
+
+    /// Batched [`Self::forward_greedy`]: takes `argmax_rows` on the device
+    /// over `[batch_size, vocab]` and caches the `[batch_size, 1]` device id
+    /// tensor for the next step.
+    pub fn forward_greedy_batch(&mut self, tokens: &[&[u32]]) -> Result<Vec<u32>, OjasError> {
+        let (logits, last) = self.run_batch(tokens)?;
+        let next = self.eval.backend().argmax_rows(&logits)?;
+        let host = self.read_back(&next)?;
+        self.eval.backend().sync()?;
+        let ids = host.u32_slice()?;
+        if ids.len() != self.kv.batch_size {
+            return Err(OjasError::Shape {
+                op: OP,
+                detail: format!(
+                    "argmax_rows returned {} ids for batch_size {}",
+                    ids.len(),
+                    self.kv.batch_size
+                ),
+            });
+        }
+        for &id in ids {
+            check_token(OP, id, self.spec.vocab)?;
+        }
+        let ids = ids.to_vec();
+        append(&mut self.kv, last);
+        self.pending_batch = Some((ids.clone(), next.reshape(&[self.kv.batch_size, 1])?));
+        Ok(ids)
+    }
+
+    /// Batched greedy continuation for `batch_size` equal-length prompts.
+    pub fn greedy_decode_batch(
+        &mut self,
+        prompts: &[&[u32]],
+        new_tokens: usize,
+    ) -> Result<Vec<Vec<u32>>, OjasError> {
+        decode::greedy_decode_batch(self, DECODE_OP, prompts, new_tokens)
+    }
+
+    /// Batched sampled continuation for `batch_size` equal-length prompts,
+    /// updating [`Self::finished`] as sequences emit stop tokens.
+    pub fn generate_batch(
+        &mut self,
+        prompts: &[&[u32]],
+        cfg: &GenerateConfig,
+    ) -> Result<Vec<Vec<u32>>, OjasError> {
+        decode::generate_batch(self, DECODE_OP, prompts, cfg)
     }
 
     /// Greedy continuation. The prompt is one prefill call; every emitted
@@ -481,5 +670,45 @@ impl<B: Backend> Forward for DeviceDecoder<B> {
 
     fn forward_top(&mut self, tokens: &[u32], k: usize) -> Result<Vec<(u32, f32)>, OjasError> {
         DeviceDecoder::forward_top(self, tokens, k)
+    }
+}
+
+impl<B: Backend> ForwardBatch for DeviceDecoder<B> {
+    fn batch_size(&self) -> usize {
+        self.kv.batch_size
+    }
+
+    fn room(&self) -> usize {
+        self.remaining()
+    }
+
+    fn refusal(&self, needed: usize) -> OjasError {
+        DeviceDecoder::refusal(self, needed)
+    }
+
+    fn vocab(&self) -> usize {
+        self.spec.vocab
+    }
+
+    fn finished(&self) -> &[bool] {
+        &self.finished
+    }
+
+    fn reset_finished(&mut self) {
+        self.finished.fill(false);
+    }
+
+    fn mark_finished(&mut self, index: usize) {
+        if let Some(slot) = self.finished.get_mut(index) {
+            *slot = true;
+        }
+    }
+
+    fn forward_batch(&mut self, tokens: &[&[u32]]) -> Result<Vec<Vec<f32>>, OjasError> {
+        DeviceDecoder::forward_batch(self, tokens)
+    }
+
+    fn forward_greedy_batch(&mut self, tokens: &[&[u32]]) -> Result<Vec<u32>, OjasError> {
+        DeviceDecoder::forward_greedy_batch(self, tokens)
     }
 }

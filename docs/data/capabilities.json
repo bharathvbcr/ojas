@@ -90,9 +90,8 @@
       },
       "wgpu": {
         "crate": "ojas-wgpu",
-        "implemented": 114,
+        "implemented": 115,
         "refusing_defaults": [
-          "dequant_affine_bf16",
           "div_backward",
           "div_forward",
           "dropout_backward",
@@ -120,7 +119,6 @@
           "autocast_mode",
           "autocast_region",
           "causal_sdpa_backward_recompute",
-          "dequant_affine_bf16",
           "div_backward",
           "div_forward",
           "dropout_backward",

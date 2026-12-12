@@ -108,6 +108,9 @@ pub fn sampling() -> GenerateConfig {
             temperature: 1.0,
             top_k: Some(GEN_TOP_K),
             top_p: None,
+            repetition_penalty: None,
+            frequency_penalty: None,
+            presence_penalty: None,
         },
         seed: SAMPLE_SEED,
         max_new_tokens: GEN_NEW,
@@ -123,6 +126,9 @@ pub fn temp0() -> GenerateConfig {
             temperature: 0.0,
             top_k: None,
             top_p: None,
+            repetition_penalty: None,
+            frequency_penalty: None,
+            presence_penalty: None,
         },
         ..sampling()
     }
