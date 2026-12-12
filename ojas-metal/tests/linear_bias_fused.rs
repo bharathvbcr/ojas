@@ -1,8 +1,8 @@
-//! `linear_bias_forward` under the f32 lane with a `[out]` bias runs the
-//! exact-f32 GEMM and then adds the bias in place (`ojas_bias_rows`), where
-//! it used to run `linear_forward` and then `broadcast_add_forward`. That
-//! saves the output scan and a second output buffer, and it must not move a
-//! bit: SpikeTrack's memory attention runs its projections
+//! `linear_bias_forward` under the f32 lane with a `[out]` bias fuses the
+//! bias into `matmul2d_tensorops_nt_f32_exact_bias` on TensorOps devices
+//! (zero `ojas_bias_rows` dispatches), and falls back to the GEMM plus
+//! in-place `ojas_bias_rows` on non-TensorOps devices or `Numerics::Exact`.
+//! It must not move a bit: SpikeTrack's memory attention runs its projections
 //! through this op, and its parity gates compare outputs byte for byte.
 //!
 //! So every case holds the fused op to the two composed ops, bit for bit, on
@@ -40,12 +40,13 @@ fn case(m: &MetalBackend, x_shape: &[usize], out: usize, seed: u64) {
     let (fused0, bcast0) = (m.kernel_dispatches(FUSED), m.kernel_dispatches(BCAST));
     let got = ok("fused", m.linear_bias_forward(&x, &w, &b));
     ok("sync", m.sync());
+    let want_bias_rows = u64::from(!m.has_tensorops());
     assert_eq!(
         (
             m.kernel_dispatches(FUSED) - fused0,
             m.kernel_dispatches(BCAST) - bcast0
         ),
-        (1, 0),
+        (want_bias_rows, 0),
         "{x_shape:?} x [{out},{kin}]: ({FUSED}, {BCAST}) dispatches"
     );
     let product = ok("linear", m.linear_forward(&x, &w));
