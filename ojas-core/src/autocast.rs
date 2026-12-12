@@ -2307,6 +2307,49 @@ impl<B: Backend> BackendModule for Autocast<B> {
         self.pass()?;
         self.inner.dequant_affine_bf16(packed, scales, biases, spec)
     }
+
+    /// Quantised linear forward: `input` rounds in a bf16 region as for [`Self::linear_forward`];
+    /// integer codes and bf16 scale/bias parameters pass through unchanged; the output rounds and
+    /// is bf16-tagged.
+    fn linear_q_forward(
+        &self,
+        input: &Tensor,
+        packed: &Tensor,
+        scales: &Tensor,
+        biases: &Tensor,
+        spec: crate::AffineSpec,
+    ) -> Result<Tensor, OjasError> {
+        let input = self.prep(input)?;
+        let out = self
+            .inner
+            .linear_q_forward(&input, packed, scales, biases, spec)?;
+        self.emit(out)
+    }
+
+    /// Quantised linear backward-input: `input` and `grad_output` round in a bf16 region as for
+    /// [`Self::linear_backward_input`]; integer codes and bf16 scale/bias parameters pass through
+    /// unchanged; the gradient rounds and is bf16-tagged.
+    fn linear_q_backward_input(
+        &self,
+        input: &Tensor,
+        packed: &Tensor,
+        scales: &Tensor,
+        biases: &Tensor,
+        spec: crate::AffineSpec,
+        grad_output: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        let input = self.prep(input)?;
+        let grad_output = self.prep(grad_output)?;
+        let grad_input = self.inner.linear_q_backward_input(
+            &input,
+            packed,
+            scales,
+            biases,
+            spec,
+            &grad_output,
+        )?;
+        self.emit(grad_input)
+    }
 }
 
 #[cfg(test)]

@@ -435,11 +435,8 @@ impl<B: Backend> Graph for Eval<B> {
         const OP: &str = "Graph::linear_q";
         q.require_on(OP, self.backend.id())?;
         q.check_input(OP, x.shape())?;
-        // The transient dies at the end of this call, as on a tape.
-        let w = self
-            .backend
-            .dequant_affine_bf16(q.packed(), q.scales(), q.biases(), q.spec())?;
-        self.backend.linear_forward(x, &w)
+        self.backend
+            .linear_q_forward(x, q.packed(), q.scales(), q.biases(), q.spec())
     }
 
     fn rms_norm(&mut self, x: &Tensor, w: &Tensor, eps: f32) -> Result<Tensor, OjasError> {

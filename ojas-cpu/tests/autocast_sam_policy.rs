@@ -67,6 +67,8 @@ const OUTSIDE_THE_SAM_SET: &[&str] = &[
     "linear_backward_weight",
     "linear_cross_entropy_mean",
     "linear_forward",
+    "linear_q_backward_input",
+    "linear_q_forward",
     "mul_backward",
     "mul_forward",
     "muon_ns5_step",

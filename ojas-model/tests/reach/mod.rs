@@ -332,6 +332,12 @@ pub fn call<B: Backend + ?Sized>(b: &B, name: &str) -> Option<Result<(), OjasErr
         "dequant_affine_bf16" => b
             .dequant_affine_bf16(&t, &t, &t, AffineSpec::q8())
             .map(|_| ()),
+        "linear_q_forward" => b
+            .linear_q_forward(&t, &t, &t, &t, AffineSpec::q8())
+            .map(|_| ()),
+        "linear_q_backward_input" => b
+            .linear_q_backward_input(&t, &t, &t, &t, AffineSpec::q8(), &t)
+            .map(|_| ()),
         "argmax_rows" => b.argmax_rows(&t).map(|_| ()),
         "topk_rows" => b.topk_rows(&t, 1).map(|_| ()),
         "cast_bf16" => b.cast_bf16(&t).map(|_| ()),

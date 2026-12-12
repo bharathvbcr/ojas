@@ -620,6 +620,15 @@ fn linear_dims(op: &'static str, input: &Tensor, weight: &Tensor) -> Result<Line
             ),
         ));
     };
+    linear_dims_with_weight(op, input, out_features, w_in)
+}
+
+fn linear_dims_with_weight(
+    op: &'static str,
+    input: &Tensor,
+    out_features: usize,
+    w_in: usize,
+) -> Result<LinearDims, OjasError> {
     let (lead, in_features) = split_last(op, input.shape(), "input rank 0 has no in-features")?;
     if in_features != w_in {
         return Err(refuse(
@@ -627,7 +636,7 @@ fn linear_dims(op: &'static str, input: &Tensor, weight: &Tensor) -> Result<Line
             format!(
                 "input in-features {in_features} != weight in-features {w_in} (input {:?}, weight {:?})",
                 input.shape(),
-                weight.shape()
+                [out_features, w_in]
             ),
         ));
     }
@@ -3117,16 +3126,25 @@ pub fn dequant_affine_bf16_dims(
     biases: &Tensor,
     spec: crate::AffineSpec,
 ) -> Result<AffineDims, OjasError> {
-    const OP: &str = "dequant_affine_bf16";
-    operand(OP, packed, DType::U32)?;
-    operand(OP, scales, DType::Bf16)?;
-    operand(OP, biases, DType::Bf16)?;
-    let (rows, words) = rank2(OP, "packed", packed)?;
-    let (srows, groups) = rank2(OP, "scales", scales)?;
-    let (brows, bgroups) = rank2(OP, "biases", biases)?;
+    dequant_affine_bf16_dims_op("dequant_affine_bf16", packed, scales, biases, spec)
+}
+
+fn dequant_affine_bf16_dims_op(
+    op: &'static str,
+    packed: &Tensor,
+    scales: &Tensor,
+    biases: &Tensor,
+    spec: crate::AffineSpec,
+) -> Result<AffineDims, OjasError> {
+    operand(op, packed, DType::U32)?;
+    operand(op, scales, DType::Bf16)?;
+    operand(op, biases, DType::Bf16)?;
+    let (rows, words) = rank2(op, "packed", packed)?;
+    let (srows, groups) = rank2(op, "scales", scales)?;
+    let (brows, bgroups) = rank2(op, "biases", biases)?;
     if srows != rows || brows != rows {
         return Err(refuse(
-            OP,
+            op,
             format!(
                 "rows disagree: packed {:?}, scales {:?}, biases {:?}",
                 packed.shape(),
@@ -3137,7 +3155,7 @@ pub fn dequant_affine_bf16_dims(
     }
     if bgroups != groups {
         return Err(refuse(
-            OP,
+            op,
             format!(
                 "scales {:?} and biases {:?} differ",
                 scales.shape(),
@@ -3147,8 +3165,8 @@ pub fn dequant_affine_bf16_dims(
     }
     let cols = groups
         .checked_mul(spec.group_size())
-        .ok_or_else(|| too_large(OP, format!("{groups} groups * group size overflows")))?;
-    let geometry = spec.geometry(OP, rows, cols)?;
+        .ok_or_else(|| too_large(op, format!("{groups} groups * group size overflows")))?;
+    let geometry = spec.geometry(op, rows, cols)?;
     if words != geometry.words {
         // Words per group are `bits * group_size / 32`, so the stored words imply
         // `words_per_group * 32 / group_size` bits when that is a whole number.
@@ -3163,7 +3181,7 @@ pub fn dequant_affine_bf16_dims(
             |bits| format!("{bits}-bit codes"),
         );
         return Err(refuse(
-            OP,
+            op,
             format!(
                 "packed has {words} words per row for {groups} groups, which implies {implied_note}; \
                  {}-bit codes at group size {} need {}",
@@ -3179,6 +3197,60 @@ pub fn dequant_affine_bf16_dims(
         groups,
         words,
     })
+}
+
+/// Dimensions of a checked [`crate::BackendModule::linear_q_forward`] or
+/// [`crate::BackendModule::linear_q_backward_input`] call.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinearQDims {
+    pub linear: LinearDims,
+    pub affine: AffineDims,
+}
+
+/// [`crate::BackendModule::linear_q_forward`]: composes [`dequant_affine_bf16_dims`]
+/// for the quantised `[out, in]` weight and [`linear_forward_dims`] for `input` `[..., in]`
+/// (`F32` or `Bf16`). The output is `F32` `[..., out]`.
+pub fn linear_q_forward_dims(
+    input: &Tensor,
+    packed: &Tensor,
+    scales: &Tensor,
+    biases: &Tensor,
+    spec: crate::AffineSpec,
+) -> Result<LinearQDims, OjasError> {
+    const OP: &str = "linear_q_forward";
+    matmul_operand(OP, input)?;
+    let affine = dequant_affine_bf16_dims_op(OP, packed, scales, biases, spec)?;
+    let linear = linear_dims_with_weight(OP, input, affine.rows, affine.cols)?;
+    Ok(LinearQDims { linear, affine })
+}
+
+/// [`crate::BackendModule::linear_q_backward_input`]: composes [`dequant_affine_bf16_dims`]
+/// for the quantised `[out, in]` weight and [`linear_backward_dims`] for `input` `[..., in]`
+/// and `grad_output` `[..., out]` (each `F32` or `Bf16`). The returned gradient is `F32`
+/// shaped like `input`.
+pub fn linear_q_backward_input_dims(
+    input: &Tensor,
+    packed: &Tensor,
+    scales: &Tensor,
+    biases: &Tensor,
+    spec: crate::AffineSpec,
+    grad_output: &Tensor,
+) -> Result<LinearQDims, OjasError> {
+    const OP: &str = "linear_q_backward_input";
+    matmul_operands(OP, &[input, grad_output])?;
+    let affine = dequant_affine_bf16_dims_op(OP, packed, scales, biases, spec)?;
+    let linear = linear_dims_with_weight(OP, input, affine.rows, affine.cols)?;
+    if grad_output.shape() != linear.out_shape.as_slice() {
+        return Err(refuse(
+            OP,
+            format!(
+                "grad shape {:?} != forward shape {:?}",
+                grad_output.shape(),
+                linear.out_shape
+            ),
+        ));
+    }
+    Ok(LinearQDims { linear, affine })
 }
 
 fn rank2(op: &'static str, what: &str, tensor: &Tensor) -> Result<(usize, usize), OjasError> {
