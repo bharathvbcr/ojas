@@ -208,6 +208,260 @@ pub(crate) fn ln_wide(x: f64) -> f64 {
     ef * LN2_HI + (ef * LN2_LO + 2.0 * z * series)
 }
 
+/// `ln x` for any `f64`, with plain `f64` arithmetic and no libm call so the
+/// bits are the same on every platform.
+///
+/// Handles special values deterministically:
+/// - `x.is_nan()` or `x < 0.0`: `f64::NAN`
+/// - `x == 0.0`: `f64::NEG_INFINITY`
+/// - `x == f64::INFINITY`: `f64::INFINITY`
+/// - subnormal positive `x`: scaled into the normal range before reduction.
+#[inline]
+pub fn ln_f64(x: f64) -> f64 {
+    if x.is_nan() || x < 0.0 {
+        return f64::NAN;
+    }
+    if x == 0.0 {
+        return f64::NEG_INFINITY;
+    }
+    if x == f64::INFINITY {
+        return f64::INFINITY;
+    }
+    if x < f64::MIN_POSITIVE {
+        // Scale subnormal f64 by 2^54 into the normal range.
+        const TWO_54: f64 = f64::from_bits((1023u64 + 54) << 52);
+        let scaled = x * TWO_54;
+        return ln_wide(scaled) - 54.0 * LN2_HI - 54.0 * LN2_LO;
+    }
+    ln_wide(x)
+}
+
+/// Unbounded `ln(1 + x)` for any `f64`, with plain `f64` arithmetic and no
+/// libm call so the bits are the same on every platform.
+///
+/// Handles the full domain `x >= -1.0`:
+/// - `x.is_nan()` or `x < -1.0`: `f64::NAN`
+/// - `x == -1.0`: `f64::NEG_INFINITY`
+/// - `x == f64::INFINITY`: `f64::INFINITY`
+/// - `x == 0.0`: `x`
+/// - `|x| <= 0.5`: `2 · atanh(x / (2 + x))` by its 24-term odd series
+///   (avoids cancellation near `0` and leaves out `< 2^-77` relative)
+/// - `-1.0 < x < -0.5`: `1 + x` is exact by Sterbenz's lemma, so `ln_f64(1 + x)`
+/// - `x > 0.5`: Dekker-compensated `s = 1 + x`, `c = (1 + x) - s`,
+///   `ln_f64(s) + c / s` (for `x >= 2^54`, `ln_f64(x)`).
+#[inline]
+pub fn log1p_f64(x: f64) -> f64 {
+    if x.is_nan() || x < -1.0 {
+        return f64::NAN;
+    }
+    if x == -1.0 {
+        return f64::NEG_INFINITY;
+    }
+    if x == f64::INFINITY {
+        return f64::INFINITY;
+    }
+    if x == 0.0 {
+        return x;
+    }
+    if (-0.5..=0.5).contains(&x) {
+        let z = x / (2.0 + x);
+        let z2 = z * z;
+        let (mut term, mut sum) = (z, 0.0f64);
+        for k in 0..24 {
+            sum += term / f64::from(2 * k + 1);
+            term *= z2;
+        }
+        return 2.0 * sum;
+    }
+    if x < 0.0 {
+        return ln_f64(1.0 + x);
+    }
+    // For x >= 2^54, 1.0 + x == x and 1 / x < 2^-54.
+    const LARGE: f64 = f64::from_bits((1023u64 + 54) << 52);
+    if x >= LARGE {
+        return ln_f64(x);
+    }
+    let s = 1.0 + x;
+    let c = if x >= 1.0 {
+        1.0 - (s - x)
+    } else {
+        x - (s - 1.0)
+    };
+    ln_f64(s) + c / s
+}
+
+/// `e^x` for any `f64`, with plain `f64` arithmetic and no libm call so the
+/// bits are the same on every platform.
+#[inline]
+pub fn exp_f64(x: f64) -> f64 {
+    const EXP_F64_HI: f64 = 709.782_712_893_384;
+    const EXP_F64_LO: f64 = -745.133_219_101_941_2;
+    if x.is_nan() {
+        return f64::NAN;
+    }
+    if x > EXP_F64_HI {
+        return f64::INFINITY;
+    }
+    if x < EXP_F64_LO {
+        return 0.0;
+    }
+    // Split k = (e << 8) + j so e * LN2_HI and j * LN2_256_HI are both exact
+    // across the full f64 exponent range (|e| <= 1075, 0 <= j < 256).
+    let kf = (x * INV_LN2_256 + ROUND_F64) - ROUND_F64;
+    let k = kf as i64;
+    let e = k >> 8;
+    let j = (k & 255) as usize;
+    let ef = e as f64;
+    let jf = j as f64;
+    let r = (((x - ef * LN2_HI) - jf * LN2_256_HI) - ef * LN2_LO) - jf * LN2_256_LO;
+    let (t_hi, t_lo) = EXP2_J256[j];
+    let p = r + r * r * (C2 + r * (C3 + r * C4));
+    let y = t_hi + (t_hi * p + t_lo);
+    if e > 1023 {
+        const TWO_512: f64 = f64::from_bits((1023u64 + 512) << 52);
+        let scale = f64::from_bits((((e - 512) + 1023) as u64) << 52);
+        (y * TWO_512) * scale
+    } else if e < -1022 {
+        const TWO_M512: f64 = f64::from_bits((1023u64 - 512) << 52);
+        let scale = f64::from_bits((((e + 512) + 1023) as u64) << 52);
+        (y * TWO_M512) * scale
+    } else {
+        y * f64::from_bits(((e + 1023) as u64) << 52)
+    }
+}
+
+/// `2 / pi` for nearest-quadrant selection.
+const INV_PIO2: f64 = f64::from_bits(0x3fe4_5f30_6dc9_c883);
+/// `pi / 2` split into four parts: the first three each have at most 24
+/// significant bits, so `k * PIO2_i` is exact in `f64` for all `|k| < 2^29`
+/// (`|x| < 8.4e8`), and their sum matches `pi / 2` to 125+ bits.
+const PIO2_1: f64 = f64::from_bits(0x3ff9_21fb_4000_0000);
+const PIO2_2: f64 = f64::from_bits(0x3e74_442d_0000_0000);
+const PIO2_3: f64 = f64::from_bits(0x3cf8_4698_8000_0000);
+const PIO2_4: f64 = f64::from_bits(0x3b78_cc51_701b_839a);
+
+/// `(sin(x), cos(x))` in `f64` with plain `f64` arithmetic and no libm call,
+/// so the bits are the same on every platform.
+///
+/// Uses 4-part Cody-Waite range reduction modulo `pi / 2` (exact for
+/// `|x| < 2^28 * pi / 2 ≈ 4.2e8`, with iterative reduction for larger finite
+/// magnitudes) followed by 8-term Taylor polynomials on `[-pi/4, pi/4]`.
+/// Non-finite inputs return `(f64::NAN, f64::NAN)`.
+#[inline]
+pub fn sin_cos_f64(x: f64) -> (f64, f64) {
+    if !x.is_finite() {
+        return (f64::NAN, f64::NAN);
+    }
+    // Keep |k| < 2^28 so k * PIO2_{1,2,3} are exact in f64.
+    const MAX_DIRECT_X: f64 = 4.0e8;
+    let mut xr = x;
+    if xr.abs() > MAX_DIRECT_X {
+        // Reduce by multiples of 2*pi = 4 * (pi/2) in chunks of at most 2^26 * 2*pi.
+        const TWO_PI_1: f64 = 4.0 * PIO2_1;
+        const TWO_PI_2: f64 = 4.0 * PIO2_2;
+        const TWO_PI_3: f64 = 4.0 * PIO2_3;
+        const TWO_PI_4: f64 = 4.0 * PIO2_4;
+        const INV_TWO_PI: f64 = INV_PIO2 * 0.25;
+        let q = (xr * INV_TWO_PI).trunc();
+        xr = (((xr - q * TWO_PI_1) - q * TWO_PI_2) - q * TWO_PI_3) - q * TWO_PI_4;
+    }
+    let kf = (xr * INV_PIO2 + ROUND_F64) - ROUND_F64;
+    let k = kf as i64;
+    let r = (((xr - kf * PIO2_1) - kf * PIO2_2) - kf * PIO2_3) - kf * PIO2_4;
+    let r2 = r * r;
+    // Exact Taylor coefficients on [-pi/4, pi/4]:
+    // sin(r) truncation error <= (pi/4)^17 / 17! < 2^-54
+    // cos(r) truncation error <= (pi/4)^18 / 18! < 2^-58
+    const S1: f64 = -1.0 / 6.0;
+    const S2: f64 = 1.0 / 120.0;
+    const S3: f64 = -1.0 / 5_040.0;
+    const S4: f64 = 1.0 / 362_880.0;
+    const S5: f64 = -1.0 / 39_916_800.0;
+    const S6: f64 = 1.0 / 6_227_020_800.0;
+    const S7: f64 = -1.0 / 1_307_674_368_000.0;
+
+    const K1: f64 = -1.0 / 2.0;
+    const K2: f64 = 1.0 / 24.0;
+    const K3: f64 = -1.0 / 720.0;
+    const K4: f64 = 1.0 / 40_320.0;
+    const K5: f64 = -1.0 / 3_628_800.0;
+    const K6: f64 = 1.0 / 479_001_600.0;
+    const K7: f64 = -1.0 / 87_178_291_200.0;
+    const K8: f64 = 1.0 / 20_922_789_888_000.0;
+
+    let s =
+        r * (1.0 + r2 * (S1 + r2 * (S2 + r2 * (S3 + r2 * (S4 + r2 * (S5 + r2 * (S6 + r2 * S7)))))));
+    let c = 1.0
+        + r2 * (K1
+            + r2 * (K2 + r2 * (K3 + r2 * (K4 + r2 * (K5 + r2 * (K6 + r2 * (K7 + r2 * K8)))))));
+
+    match k.rem_euclid(4) {
+        0 => (s, c),
+        1 => (c, -s),
+        2 => (-s, -c),
+        _ => (-c, s),
+    }
+}
+
+/// `cos(x)` in `f64` with plain `f64` arithmetic and no libm call, so the bits
+/// are the same on every platform.
+#[inline]
+pub fn cos_f64(x: f64) -> f64 {
+    sin_cos_f64(x).1
+}
+
+/// `x^p` in `f64` with plain `f64` arithmetic and no libm call, so the bits
+/// are the same on every platform.
+///
+/// Handles special cases deterministically:
+/// - `p == 0.0`: `1.0` (for finite `x`)
+/// - `p == 1.0`: `x`
+/// - `p == 2.0`: `x * x`
+/// - `x == 1.0`: `1.0` (for finite `p`)
+/// - `x == 0.0`: `0.0` if `p > 0.0`, `+inf` if `p < 0.0`
+/// - `x < 0.0`: exact integer exponents are supported (`|x|^p` with sign for
+///   odd integers); non-integer exponents return `f64::NAN`.
+/// - `x > 0.0`: `exp_f64(p * ln_f64(x))`.
+#[inline]
+pub fn pow_f64(x: f64, p: f64) -> f64 {
+    if !x.is_finite() || !p.is_finite() {
+        return f64::NAN;
+    }
+    if p == 0.0 {
+        return 1.0;
+    }
+    if p == 1.0 {
+        return x;
+    }
+    if p == 2.0 {
+        return x * x;
+    }
+    if x == 1.0 {
+        return 1.0;
+    }
+    if x == 0.0 {
+        return if p > 0.0 { 0.0 } else { f64::INFINITY };
+    }
+    let neg = x < 0.0;
+    let abs_x = if neg { -x } else { x };
+    let sign = if neg {
+        let trunc = p.trunc();
+        if p != trunc {
+            return f64::NAN;
+        }
+        // All finite |p| >= 2^53 in f64 are even integers.
+        const TWO_53: f64 = f64::from_bits((1023u64 + 53) << 52);
+        if p.abs() < TWO_53 && (trunc as i64).rem_euclid(2) == 1 {
+            -1.0f64
+        } else {
+            1.0f64
+        }
+    } else {
+        1.0f64
+    };
+    sign * exp_f64(p * ln_f64(abs_x))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -483,5 +737,198 @@ mod tests {
         ] {
             assert!(log_sum_exp_exact(max, sum).is_nan(), "{max} {sum}");
         }
+    }
+
+    #[test]
+    fn ln_f64_handles_full_domain_and_special_values() {
+        assert!(ln_f64(f64::NAN).is_nan());
+        assert!(ln_f64(-1.0).is_nan());
+        assert!(ln_f64(f64::NEG_INFINITY).is_nan());
+        assert_eq!(ln_f64(0.0), f64::NEG_INFINITY);
+        assert_eq!(ln_f64(-0.0), f64::NEG_INFINITY);
+        assert_eq!(ln_f64(f64::INFINITY), f64::INFINITY);
+        assert_eq!(ln_f64(1.0), 0.0);
+
+        // Subnormals, tiny, normal, and huge values.
+        let samples = [
+            f64::from_bits(1),
+            f64::from_bits(0x0008_0000_0000_0000),
+            f64::MIN_POSITIVE,
+            1e-100,
+            0.25,
+            0.5,
+            0.999_999_9,
+            1.0,
+            1.000_000_1,
+            2.0,
+            std::f64::consts::E,
+            10.0,
+            10_000.0,
+            1e100,
+            f64::MAX,
+        ];
+        for x in samples {
+            let got = ln_f64(x);
+            let want = x.ln();
+            if want == 0.0 {
+                assert_eq!(got, 0.0);
+            } else {
+                let rel = (got - want).abs() / want.abs();
+                assert!(
+                    rel < 1e-14,
+                    "ln_f64({x:e}) = {got:e}, want {want:e}, rel {rel:e}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn log1p_f64_unbounded_matches_reference_across_domain() {
+        assert!(log1p_f64(f64::NAN).is_nan());
+        assert!(log1p_f64(-1.5).is_nan());
+        assert!(log1p_f64(f64::NEG_INFINITY).is_nan());
+        assert_eq!(log1p_f64(-1.0), f64::NEG_INFINITY);
+        assert_eq!(log1p_f64(f64::INFINITY), f64::INFINITY);
+        assert_eq!(log1p_f64(0.0).to_bits(), 0.0f64.to_bits());
+
+        // Tiny values preserve precision without cancellation.
+        for x in [1e-30f64, 1e-16, 1e-12, -1e-16, -1e-12] {
+            let got = log1p_f64(x);
+            let want = x.ln_1p();
+            let rel = (got - want).abs() / want.abs();
+            assert!(rel < 1e-14, "log1p_f64({x:e}) = {got:e}, want {want:e}");
+        }
+
+        // Full unbounded range including GDN softplus values up to exp(20) ~ 4.85e8 and beyond.
+        let samples = [
+            -0.999_999,
+            -0.75,
+            -0.5,
+            -0.25,
+            -1e-6,
+            1e-6,
+            0.25,
+            0.5,
+            0.500_001,
+            1.0,
+            2.0,
+            10.0,
+            1000.0,
+            4.851_651_95e8,
+            1e15,
+            1e20,
+            1e100,
+        ];
+        for x in samples {
+            let got = log1p_f64(x);
+            let want = x.ln_1p();
+            let rel = (got - want).abs() / want.abs();
+            assert!(
+                rel < 1e-14,
+                "log1p_f64({x:e}) = {got:e}, want {want:e}, rel {rel:e}"
+            );
+        }
+    }
+
+    #[test]
+    fn exp_f64_matches_reference_across_full_range() {
+        assert!(exp_f64(f64::NAN).is_nan());
+        assert_eq!(exp_f64(f64::INFINITY), f64::INFINITY);
+        assert_eq!(exp_f64(f64::NEG_INFINITY), 0.0);
+        assert_eq!(exp_f64(800.0), f64::INFINITY);
+        assert_eq!(exp_f64(-800.0), 0.0);
+        assert_eq!(exp_f64(0.0), 1.0);
+
+        let samples = [
+            -740.0, -708.0, -500.0, -100.0, -10.0, -1.0, -1e-8, 0.0, 1e-8, 1.0, 10.0, 100.0, 500.0,
+            709.0,
+        ];
+        for x in samples {
+            let got = exp_f64(x);
+            let want = x.exp();
+            let rel = (got - want).abs() / want.abs().max(f64::MIN_POSITIVE);
+            assert!(
+                rel < 1e-14,
+                "exp_f64({x:e}) = {got:e}, want {want:e}, rel {rel:e}"
+            );
+        }
+    }
+
+    #[test]
+    fn sin_cos_f64_and_cos_f64_match_reference() {
+        let (sn, cn) = sin_cos_f64(f64::NAN);
+        assert!(sn.is_nan() && cn.is_nan());
+        let (si, ci) = sin_cos_f64(f64::INFINITY);
+        assert!(si.is_nan() && ci.is_nan());
+        assert!(cos_f64(f64::NAN).is_nan());
+        assert_eq!(sin_cos_f64(0.0), (0.0, 1.0));
+        assert_eq!(cos_f64(0.0), 1.0);
+
+        // Cosine schedule grid in [0, pi] and RoPE angles up to 1e7.
+        let mut xs: Vec<f64> = (0..=1000)
+            .map(|i| std::f64::consts::PI * (i as f64) / 1000.0)
+            .collect();
+        xs.extend([
+            -1e7, -131_072.0, -1000.0, -10.0, -1.0, -1e-6, 1e-6, 1.0, 10.0, 1000.0, 131_072.0, 1e7,
+            5e8,
+        ]);
+        for x in xs {
+            let (gs, gc) = sin_cos_f64(x);
+            let (ws, wc) = x.sin_cos();
+            assert!(
+                (gs - ws).abs() < 1e-13,
+                "sin_f64({x:e}) = {gs:e}, want {ws:e}"
+            );
+            assert!(
+                (gc - wc).abs() < 1e-13,
+                "cos_f64({x:e}) = {gc:e}, want {wc:e}"
+            );
+            assert_eq!(cos_f64(x).to_bits(), gc.to_bits());
+        }
+    }
+
+    #[test]
+    fn pow_f64_matches_reference_and_handles_special_cases() {
+        assert!(pow_f64(f64::NAN, 2.0).is_nan());
+        assert!(pow_f64(2.0, f64::NAN).is_nan());
+        assert!(pow_f64(f64::INFINITY, 2.0).is_nan());
+        assert_eq!(pow_f64(5.0, 0.0), 1.0);
+        assert_eq!(pow_f64(5.0, 1.0), 5.0);
+        assert_eq!(pow_f64(5.0, 2.0), 25.0);
+        assert_eq!(pow_f64(1.0, 123.456), 1.0);
+        assert_eq!(pow_f64(0.0, 2.5), 0.0);
+        assert_eq!(pow_f64(0.0, -2.5), f64::INFINITY);
+        assert!((pow_f64(-2.0, 3.0) - (-8.0)).abs() < 1e-13);
+        assert!((pow_f64(-2.0, 4.0) - 16.0).abs() < 1e-13);
+        assert!(pow_f64(-2.0, 0.5).is_nan());
+
+        // RoPE inverse frequencies: rope_base^(-2i / head_dim).
+        for base in [10_000.0f64, 500_000.0, 1_000_000.0] {
+            for dim in [64usize, 128] {
+                for i in 0..(dim / 2) {
+                    let exp = -((2 * i) as f64) / (dim as f64);
+                    let got = pow_f64(base, exp);
+                    let want = base.powf(exp);
+                    let rel = (got - want).abs() / want.abs();
+                    assert!(
+                        rel < 1e-14,
+                        "pow_f64({base}, {exp}) = {got:e}, want {want:e}, rel {rel:e}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pinned_f64_helpers_are_bit_exact() {
+        // Golden bit patterns for cross-platform determinism (independent of libm).
+        assert_eq!(ln_f64(1.0).to_bits(), 0x0000_0000_0000_0000);
+        assert_eq!(ln_f64(2.0).to_bits(), std::f64::consts::LN_2.to_bits());
+        assert_eq!(log1p_f64(0.0).to_bits(), 0x0000_0000_0000_0000);
+        assert_eq!(cos_f64(0.0).to_bits(), 0x3ff0_0000_0000_0000);
+        assert_eq!(sin_cos_f64(0.0).0.to_bits(), 0x0000_0000_0000_0000);
+        assert_eq!(pow_f64(10_000.0, 0.0).to_bits(), 0x3ff0_0000_0000_0000);
+        assert_eq!(pow_f64(10_000.0, -0.5).to_bits(), 0x3f84_7ae1_47ae_1478);
+        assert!((pow_f64(10_000.0, -0.5) - 0.01).abs() < 1e-15);
     }
 }

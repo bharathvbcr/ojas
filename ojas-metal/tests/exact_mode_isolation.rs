@@ -6,8 +6,7 @@
 //!    fixed-order im2col GEMM route even when `Conv2dTensorOps::F16` or
 //!    `Conv2dTensorOps::F32` is active on the link.
 //! 3. `attention_forward` on a `Numerics::Exact` handle fails closed with
-//!    `OjasError::CapacityExceeded` instead of falling back from
-//!    `encoder_attn_forward` or split-K tiled attention to the scalar kernel.
+//!    `OjasError::Unsupported` rather than silently running a fast kernel.
 
 #![cfg(target_os = "macos")]
 
@@ -158,8 +157,14 @@ fn exact_attention_forward_refuses_instead_of_falling_back_under_budget_pressure
         );
         let err = exact_tight.attention_forward(&q, &k, &v, AttentionOpts::default());
         assert!(
-            matches!(err, Err(OjasError::CapacityExceeded { .. })),
-            "Exact attention_forward must return CapacityExceeded instead of falling back from encoder_attn: {err:?}"
+            matches!(
+                err,
+                Err(OjasError::Unsupported {
+                    op: "attention_forward",
+                    ..
+                })
+            ),
+            "Exact attention_forward must return Unsupported rather than running a fast kernel: {err:?}"
         );
     }
 
@@ -185,8 +190,14 @@ fn exact_attention_forward_refuses_instead_of_falling_back_under_budget_pressure
         );
         let err = exact_tight.attention_forward(&q, &k, &v, AttentionOpts::default());
         assert!(
-            matches!(err, Err(OjasError::CapacityExceeded { .. })),
-            "Exact attention_forward must return CapacityExceeded instead of falling back from split-K: {err:?}"
+            matches!(
+                err,
+                Err(OjasError::Unsupported {
+                    op: "attention_forward",
+                    ..
+                })
+            ),
+            "Exact attention_forward must return Unsupported rather than running a fast kernel: {err:?}"
         );
     }
 }

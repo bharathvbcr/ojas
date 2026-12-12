@@ -55,11 +55,26 @@ pub enum BackendId {
 ///   `value_residual_blend_backward`, and `gelu_erf_forward` /
 ///   `gelu_erf_backward` (`f64` erf series).
 ///
-/// On the CPU `exp` is correctly rounded (`exp_exact`, `f64` polynomial) and
-/// the same on every platform, but `ln` (cross-entropy's loss) still comes
-/// from the platform libm, which does not round alike everywhere (glibc and
-/// Apple differ), so a loss's bits match across thread counts, not across
-/// platforms.
+/// On the CPU, every transcendental in `Exact` mode (`exp`, `ln`, unbounded
+/// `log1p`, `cos`, `sin_cos`, `pow`, `erf`, `tanh`) uses pure-Rust, no-libm
+/// `f64` helpers (`exp_exact`, `ln_exact`, `ln_f64`, `log1p_f64`, `cos_f64`,
+/// `sin_cos_f64`, `pow_f64`, `erf_exact`, `tanh_exact`) rather than platform
+/// `libm`, so CPU `Exact` outputs — including cross-entropy, fused
+/// cross-entropy, GDN log-decay softplus, cosine schedules, and RoPE tables —
+/// are bit-identical across platforms (macOS and Linux) as well as across
+/// thread counts.
+///
+/// **GPU backends under `Numerics::Exact`**:
+/// - `MetalBackend` routes only the 6 fixed-order GEMM ops (`linear_forward`,
+///   `linear_backward`, `linear_backward_input`, `linear_backward_weight`,
+///   `linear_bias_forward`, and non-depthwise `conv2d_forward`) to
+///   [`GemmProvider::TesslFixedOrder`] and fails closed with
+///   [`OjasError::Unsupported`] on every other compute op rather than silently
+///   running fast kernels. Apple GPU fixed-order GEMMs flush subnormal values
+///   (operands, products, partial sums, and results) to zero, so Metal `Exact`
+///   matches CPU `Exact` bit-for-bit only on normal values.
+/// - `CudaBackend` and `WgpuBackend` support only `Numerics::Fast` and reject
+///   `Numerics::Exact` with [`OjasError::Unsupported`].
 ///
 /// `Fast` may fuse multiply-adds, use SIMD intrinsics or a vendor BLAS, and
 /// reorder within a reduction; the bits still must not depend on the thread
