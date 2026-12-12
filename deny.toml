@@ -29,22 +29,21 @@ allow = [
 confidence-threshold = 0.8
 
 [licenses.private]
-# The ojas crates are publish = false; their own license is checked by
-# review, not here.
+# Internal workspace crates with publish = false (test support, fixtures, examples)
+# have their licenses checked by review.
 ignore = true
 
 [bans]
 # hashbrown, libloading and syn come in two versions each today; duplicates
 # are reported, not refused.
 multiple-versions = "warn"
-# A crates.io dependency must name a version. Path dependencies between
-# workspace crates and to the sibling tessl and gusset checkouts are allowed,
-# since none of these crates is published.
+# A crates.io dependency must name a version. Intra-workspace path dependencies
+# are allowed.
 wildcards = "deny"
 allow-wildcard-paths = true
 
 [sources]
-# crates.io only. tessl and gusset are path dependencies, not git sources.
+# crates.io only. All ojas, tessl, and gusset crates live in this workspace.
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]

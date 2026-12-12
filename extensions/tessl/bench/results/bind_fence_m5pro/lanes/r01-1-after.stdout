@@ -1,0 +1,4 @@
+METRIC bind_plain_ns 3.550
+METRIC bind_fenced_ns 7.874
+METRIC map_plain_ns 44.758
+METRIC map_fenced_ns 48.992

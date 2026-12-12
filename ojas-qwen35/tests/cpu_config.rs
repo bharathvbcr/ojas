@@ -15,7 +15,7 @@ const REAL: &str = include_str!("fixtures/qwen35_2b_base_config.json");
 
 fn tiny_config_path() -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tessl/tests/fixtures/qwen35_train/config.json")
+        .join("../extensions/tessl/tests/fixtures/qwen35_train/config.json")
 }
 
 fn mutate(from: &str, to: &str) -> String {

@@ -23,8 +23,8 @@ mkdir -p "$ROOT/scripts" "$ROOT/bench" "$ROOT/go" "$STUBS" "$BIN" "$tmp/home" "$
 printf '[workspace.package]\nrust-version = "1.97"\n' >"$ROOT/Cargo.toml"
 for s in ci_local.sh gotip.sh simd_bench.sh; do cp "$SRC/$s" "$ROOT/scripts/$s"; done
 # Every other script ci_local calls: log its name and succeed.
-for s in check_siblings.sh check_tracked_targets_test.sh check_tracked_targets_adversarial_test.sh \
-  check_ignore_reasons_test.sh check_siblings_test.sh parity_check_test.sh gotip_simd_test.sh \
+for s in check_tracked_targets_test.sh check_tracked_targets_adversarial_test.sh \
+  check_ignore_reasons_test.sh parity_check_test.sh gotip_simd_test.sh \
   ci_local_test.sh fmt_check.sh check_tracked_targets.sh check_ignore_reasons.sh \
   check_skips_test.sh check_skips.sh; do
   printf '#!/usr/bin/env bash\necho "script %s $*" >>"$STUB_LOG"\n[ "${STUB_RC3_SCRIPT:-}" = "%s" ] && exit 3\nexit 0\n' "$s" "$s" >"$ROOT/scripts/$s"
@@ -147,9 +147,9 @@ run "$HEAVY" MAC_HEAVY_LABEL=x -- "${BASE[@]}" gotip
 [[ "$rc" -eq 0 ]] && [[ "$(cnt mac_heavy)" -eq 0 ]]; check "2 MAC_HEAVY_LABEL set: wrapper not invoked, rc 0" $?
 has "already under mac_heavy (x)"; check "2 MAC_HEAVY_LABEL set: says so" $?
 
-# 3. No wrapper anywhere: fail closed before any cargo.
+# 3. No wrapper configured (OJAS_MAC_HEAVY unset): runs directly without failing closed.
 run -- "${BASE[@]}" gotip
-[[ "$rc" -eq 1 ]] && has "OJAS_MAC_HEAVY" && log_lacks "cargo"; check "3 no wrapper: rc 1, names OJAS_MAC_HEAVY, no cargo (got $rc)" $?
+[[ "$rc" -eq 0 ]] && [[ "$(cnt mac_heavy)" -eq 0 ]] && log_has "cargo clippy" && has "OJAS_MAC_HEAVY unset"; check "3 no wrapper: runs unlocked, rc 0 (got $rc)" $?
 run OJAS_MAC_HEAVY="$tmp/nonexistent" -- "${BASE[@]}" gotip
 [[ "$rc" -eq 64 ]] && log_lacks "cargo"; check "3b OJAS_MAC_HEAVY not a file: rc 64 (got $rc)" $?
 

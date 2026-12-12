@@ -11,14 +11,14 @@ description = "Host-neutral Qwen3.5 training route: config, tensor names, optimi
 ojas-core = { path = "../ojas-core" }
 ojas-io = { path = "../ojas-io" }
 
-# Path dependencies only. tessl resolves to the canonical crate
-# (~/Code/research/tessl), the same package ojas-metal and Lappi's qd-metal /
-# qd-export depend on; tessl declares `links = "tessl"`, so every crate in one
-# build must point at this one path. tessl builds only on macOS (Apple silicon,
-# Metal 4), so off macOS this crate is empty (`#![cfg(target_os = "macos")]` in
-# lib.rs and every test file) and the ojas workspace's Linux CI still builds.
+# Path dependencies only. tessl resolves to the in-repo workspace crate
+# (`extensions/tessl`), the same package ojas-metal and ojas-cluster depend on;
+# tessl declares `links = "tessl"`, so every crate in one build points at this
+# one path. tessl builds only on macOS (Apple silicon, Metal 4), so off macOS
+# this crate is empty (`#![cfg(target_os = "macos")]` in lib.rs and every test
+# file) and the ojas workspace's Linux CI still builds.
 [target.'cfg(target_os = "macos")'.dependencies]
-tessl = { path = "../../tessl" }
+tessl = { version = "0.2.0", path = "../extensions/tessl" }
 # The hybrid tower over ojas's Tape (`Qwen35TextConfig::tape_spec`).
 ojas-model = { path = "../ojas-model" }
 

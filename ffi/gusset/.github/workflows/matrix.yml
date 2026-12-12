@@ -1,0 +1,1075 @@
+name: Gusset Matrix CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  # Run by hand on a branch, so a fix is verified before its PR exists.
+  workflow_dispatch:
+    inputs:
+      allow_no_base:
+        description: 'Let the bench job go green when no base revision exists (a manual run on main). Off by default: a comparison that did not run is a failure.'
+        required: false
+        default: false
+        type: boolean
+
+# Read-only token for every job; none of them writes to the repository.
+permissions:
+  contents: read
+
+# A new push to a PR supersedes the run in flight, so its runners stop burning
+# minutes on a commit nobody will merge. Only pull_request runs are cancelled:
+# a push to main is never cancelled, because the bench job compares against
+# github.event.before, the commit that push replaced, and a cancelled run
+# would leave that commit unmeasured. github.event_name is the only context
+# used here; head_ref and other event fields are attacker-controlled names.
+# Every other event gets its own group (run_id): a shared group would let a
+# newer pending run replace an older pending one even without
+# cancel-in-progress, silently skipping CI for a main commit.
+concurrency:
+  group: matrix-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+# Pinned by date per AGENTS.md; bump together with RUST_NIGHTLY in nightly.yml.
+env:
+  RUST_NIGHTLY: nightly-2026-10-05
+  # Every job: a host-load skip (internal/hostprobe.Skip) fails instead of
+  # skipping, so a probe that did not run cannot read as a pass. Set here and
+  # nowhere else; tests/ci/workflow_supplychain_test.go enforces both.
+  GUSSET_REQUIRE_PROBES: '1'
+
+jobs:
+  unit:
+    name: Unit & Pitfalls (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        # aarch64-unknown-linux-gnu is in the supported set, and `cross` only
+        # type-checks it. It differs where it matters to an FFI crate: c_char
+        # is unsigned there, which once made four `as *const u8` casts no-ops
+        # that clippy -D warnings rejects on ARM Linux and nowhere else.
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
+        with:
+          toolchain: stable
+          components: clippy, rustfmt, llvm-tools
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: '1.27.x'
+          cache: false
+
+      # The lint job runs clippy on x86_64 Linux only, so cfg(target_os =
+      # "macos") code and anything that depends on c_char's signedness was
+      # never linted. Each platform lints the code it compiles.
+      - name: Clippy on this platform
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Build Rust static library
+        run: cargo build --locked --release
+
+      - name: Generate Go archive hash
+        run: go generate ./internal/ffi
+
+      # Covers the export check (R1), the runtime hardening suite, the shutdown
+      # drain, and the adopter-engine test in crates/gusset-example.
+      - name: Run Rust tests
+        run: cargo test --locked --workspace
+
+      # AGENTS.md: the suite runs in both profiles. dev has overflow checks and
+      # debug_assertions; release is what adopters link. Only the nightly
+      # allocator-api job ran --release before; this job now covers the release
+      # path on every platform.
+      - name: Run Rust tests (release)
+        run: cargo test --locked --workspace --release
+
+      # examples/uniffi_bindgen_go/rust declares its own [workspace], so the
+      # `--workspace` runs above never build it. Without this step a change that
+      # stopped lib.rs compiling against gusset, or altered the wire bytes in
+      # examples/uniffi_bindgen_go/testdata/golden.txt, left every check green.
+      # The Go tests read the same golden file under `go test ./...` below.
+      - name: Build and test the uniffi example engine
+        if: success() || failure()
+        run: |
+          cargo clippy --locked --manifest-path examples/uniffi_bindgen_go/rust/Cargo.toml --target-dir examples/uniffi_bindgen_go/rust/target --all-targets -- -D warnings
+          cargo test --locked --manifest-path examples/uniffi_bindgen_go/rust/Cargo.toml --target-dir examples/uniffi_bindgen_go/rust/target
+
+      # The golden bytes above tie each half to a file, not to each other. This
+      # links the typed Go client to the compiled engine: the example crate's
+      # umbrella libgusset.a (Gusset plus the engine) goes first in CGO_LDFLAGS,
+      # and TestCompiledEngine_TypedClientMatchesGolden replays the golden
+      # vectors through a real handle. It never builds target/ or regenerates
+      # internal/ffi's archive hash, so the default link is untouched.
+      - name: Link the typed Go client to the compiled uniffi engine
+        if: success() || failure()
+        run: make test-uniffi-link
+
+      # 1.27 has the goroutineleak profile, so the leak gate must run here,
+      # never skip.
+      - name: Run Go test suite (Panic Zoo & Pitfalls)
+        env:
+          GUSSET_REQUIRE_LEAK_PROFILE: '1'
+        run: go test -v -timeout 10m ./...
+
+      # Adopters may build with Go 1.27's SIMD experiment for their own
+      # kernels; Gusset must keep working under it. Also checks that the SIMD
+      # benchmark kernel agrees with the scalar Go and the Rust kernels.
+      # Independent of the step above, so a red there must not skip it
+      # (320c56c never ran this suite on Linux for that reason).
+      - name: Go suite under GOEXPERIMENT=simd
+        if: success() || failure()
+        env:
+          GOEXPERIMENT: simd
+        run: |
+          go vet ./...
+          go test -timeout 10m ./...
+          go test -run SIMD -count=1 ./bench
+
+      # bench/record.sh is the one way a benchmark figure is recorded, and its
+      # guards (the lock and its takeover, signal cleanup, the zero-row and COUNT
+      # refusals, the cargo arm, the idle sampling) were code nothing ran: no
+      # workflow or make target invoked its test. It needs only sh, python3 and
+      # the stubs it writes, so it runs on every leg here. On the Linux legs the
+      # /proc/stat branch of cpu_idle executes for real, as the test's idle case
+      # reads it unstubbed; the macOS leg takes the top branch.
+      - name: Benchmark recorder self-test
+        if: success() || failure()
+        run: sh bench/record_test.sh
+
+  # go.mod declares Go 1.27 (owner override of latest-minus-one, 2026-11-16,
+  # DECISIONS). Every other lane floats on the newest 1.27.x patch; this one
+  # pins the floor patch, 1.27.0, so behaviour that changed in a later patch
+  # (a runtime fix, a new go command check such as the LTO-section refusal of
+  # 1.27.4) is not mistaken for something the floor has.
+  go-floor:
+    name: Go 1.27 floor
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
+        with:
+          toolchain: stable
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: '1.27.0'
+          cache: false
+
+      - name: Build Rust static library
+        run: cargo build --locked --release
+
+      - name: Generate Go archive hash
+        run: go generate ./internal/ffi
+
+      - name: Vet and test on the floor
+        env:
+          GOTOOLCHAIN: local
+        run: |
+          go vet ./...
+          go test -timeout 10m ./...
+
+  # The Rust half of the same promise. rust-version in Cargo.toml (1.100, an
+  # owner decision of 2026-11-12 that overrides the latest-minus-one floor in
+  # DECISIONS.md) is the supported floor, and it is pinned here to the manifest
+  # rather than to `stable`: once stable moves past 1.100 this lane keeps
+  # checking the floor itself (clippy's incompatible_msrv lint knows only the
+  # std items that carry a stability version, not language features, Cargo
+  # behaviour or changed lints). Build what adopters on the floor link and run
+  # both suites against it.
+  rust-floor:
+    name: Rust 1.100 floor
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
+        with:
+          toolchain: '1.100'
+          components: clippy, llvm-tools
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: '1.27.x'
+          cache: false
+
+      - name: Build Rust static library
+        run: cargo build --locked --release
+
+      - name: Generate Go archive hash
+        run: go generate ./internal/ffi
+
+      - name: Clippy on the floor
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Rust and Go tests on the floor
+        run: |
+          cargo test --locked --workspace
+          go test -timeout 10m ./...
+
+  # The stable Allocator trait (Rust 1.100, the floor) is always compiled in, so
+  # the unit job already runs the Rust suites and the Go suite against it. This
+  # lane adds what only it runs: the allocator suite in a debug build and the Go
+  # interop stress under the race detector, on Linux and macOS.
+  allocator-api:
+    name: Allocator API (Rust 1.100, ${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust (1.100)
+        uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
+        with:
+          toolchain: 1.100.0
+          # llvm-tools: exports_match reads the fat-LTO archive with llvm-nm;
+          # Apple's nm cannot read newer-LLVM bitcode.
+          components: clippy, llvm-tools
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: '1.27.x'
+          cache: false
+
+      - name: Clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Build Rust static library
+        run: cargo build --locked --release
+
+      - name: Generate Go archive hash
+        run: go generate ./internal/ffi
+
+      - name: Rust tests (BufferAlloc, Counting as Allocator, zero-copy adoption)
+        run: cargo test --locked --workspace --release
+
+      # The optimiser hides a slow test engine in --release; the nightly ASan job
+      # runs this suite unoptimised against the 5 s ticket wait (issue #3).
+      - name: Allocator suite in a debug build
+        run: cargo test --locked -p gusset --test rust_allocator_api
+
+      - name: Go suite against the allocator-backed library
+        run: go test -timeout 15m ./...
+
+      - name: Go interop stress under the race detector
+        if: success() || failure()
+        run: go test -race -run 'TestInterop' -count=3 -timeout 15m ./tests/pitfalls/
+
+  # Every step is one `tools/ci/lint.sh <step>`, the same pipeline `make lint`
+  # runs, with the tool versions pinned in tools/ci/versions.env. Each step is
+  # `if: success() || failure()` so one broken tool never skips the others:
+  # staticcheck dying on a new Go export-data version used to leave govulncheck,
+  # the forbidden-pattern audit and cargo-deny `skipped`, which reads the same
+  # as a check nobody wrote. They now report success or failure, always. (Not
+  # `always()`: a cancelled run should stop, not keep going.)
+  lint:
+    name: Lint & Boundary Audits
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
+        with:
+          toolchain: stable
+          components: clippy, rustfmt, llvm-tools
+
+      # Floats on the 1.27 line so govulncheck scans the newest standard
+      # library; staticcheck's version is pinned in tools/ci/versions.env.
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: '1.27.x'
+          cache: false
+
+      - name: Install the pinned lint tools
+        run: tools/ci/lint.sh install
+
+      - name: Gofmt
+        if: success() || failure()
+        run: tools/ci/lint.sh gofmt
+
+      - name: Go Vet
+        if: success() || failure()
+        run: tools/ci/lint.sh go-vet
+
+      - name: Gussetvet Analyzer (R5)
+        if: success() || failure()
+        run: tools/ci/lint.sh gussetvet
+
+      - name: Staticcheck
+        if: success() || failure()
+        run: tools/ci/lint.sh staticcheck
+
+      - name: Govulncheck
+        if: success() || failure()
+        run: tools/ci/lint.sh govulncheck
+
+      # R13 and the GODEBUG ban; see the step's own comment in tools/ci/lint.sh
+      # for why R4 is gussetvet's job and not this one's.
+      - name: Forbidden pattern audit
+        if: success() || failure()
+        run: tools/ci/lint.sh forbidden-patterns
+
+      # Cargo.toml's version against CHANGELOG's newest release heading,
+      # SECURITY.md's supported row, install.sh's default ref and the tag in
+      # docs/adoption.md.
+      - name: Version parity
+        if: success() || failure()
+        run: tools/ci/lint.sh version-parity
+
+      # --all-targets matters: without it clippy skips test targets entirely, and
+      # the R3 disallowed-method rules went unenforced in exactly the code most
+      # likely to reach for unwrap.
+      - name: Cargo Clippy
+        if: success() || failure()
+        run: tools/ci/lint.sh cargo-clippy
+
+      - name: Cargo fmt
+        if: success() || failure()
+        run: tools/ci/lint.sh cargo-fmt
+
+      # Licenses and advisories, for the root workspace and for fuzz/, which is
+      # its own workspace and was outside the check.
+      - name: Cargo Deny
+        if: success() || failure()
+        run: tools/ci/lint.sh cargo-deny
+
+  cgocheck2:
+    name: cgocheck2 (R6, R16)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
+        with:
+          toolchain: stable
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: '1.27.x'
+          cache: false
+      - name: Build Rust release
+        run: cargo build --locked --release
+      - name: Stage the archive cgo links
+        run: go generate ./internal/ffi
+      # R6 and R16 name this job as their enforcer. It was absent, so both rules
+      # shipped with no gate at all: nothing checked that Rust never retains Go
+      # memory past a call.
+      - name: Go tests under cgocheck2
+        run: GOEXPERIMENT=cgocheck2 go test -timeout 15m ./...
+
+  memlimit:
+    name: Memory Limit Bridge
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
+        with:
+          toolchain: stable
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: '1.27.x'
+          cache: false
+      - name: Build Rust release
+        run: cargo build --locked --release
+      - name: Stage the archive cgo links
+        run: go generate ./internal/ffi
+      - name: Allocator stats and AdviseMemoryLimit under a Go heap cap
+        run: |
+          GOMEMLIMIT=256MiB go test -v -count=1 \
+            -run 'TestPitfall_AllocatorStatsAndLimit|TestMemLimit' \
+            -timeout 10m ./tests/pitfalls/
+
+  soak:
+    name: Thread-Cap Soak (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
+        with:
+          toolchain: stable
+          # llvm-tools: the staging step removes the archive's LTO sections with
+          # its llvm-objcopy, and darwin has no other objcopy.
+          components: llvm-tools
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: '1.27.x'
+          cache: false
+
+      - name: Build Rust release
+        run: cargo build --locked --release
+
+      - name: Stage the archive cgo links
+        run: go generate ./internal/ffi
+
+      # Every Soak test, not one by name: the thread-cap soak, the goroutine-
+      # leak profile gate (which must run, never skip, on 1.27) and the
+      # single-handle bookkeeping soak in the root package.
+      - name: Run Soak Tests
+        env:
+          GUSSET_REQUIRE_LEAK_PROFILE: '1'
+        run: go test -v -count=1 -run Soak -timeout 20m . ./tests/pitfalls/
+
+  race:
+    name: Race & Aggressive GC
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
+        with:
+          toolchain: stable
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: '1.27.x'
+          cache: false
+
+      - name: Build Rust release
+        run: cargo build --locked --release
+
+      - name: Stage the archive cgo links
+        run: go generate ./internal/ffi
+
+      # The root package is included: the chaos hammer and the waiter-handoff
+      # and drain-exit tests live there, and race plus GOGC=1 is what found the
+      # use-after-free and double-Wait park they guard (183b007).
+      - name: Go Race Detector
+        run: go test -race -v -timeout 20m . ./tests/e2e/... ./tests/pitfalls/... ./tests/panic_zoo/... ./internal/...
+
+      # GOGC=1 marks far more aggressively, which is what shakes out a Buffer or
+      # Handle being collected while Rust still holds the memory.
+      - name: Aggressive GC Test
+        if: success() || failure()
+        run: GOGC=1 go test -v -count=5 -timeout 20m . ./tests/e2e/... ./tests/panic_zoo/... ./tests/pitfalls/... ./internal/...
+
+  # R14's enforcer (docs/rfc-r14.md). A toolchain bump that changes what a naive
+  # second staticlib does, or makes the COMDAT rename unnecessary, or breaks a
+  # sealed engine beside libgusset.a, fails here instead of in an adopter.
+  r14:
+    name: R14 sealed staticlibs (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # Installed first so stable below stays the default; run.sh builds engine B
+      # with `cargo +1.97` for the toolchain-skew scenario. Engine B is a
+      # standalone staticlib that does not depend on gusset, so it is not bound
+      # by the 1.100 floor: an older compiler is the adopter-skew case (an
+      # adopter whose other Rust archive is built by a toolchain older than
+      # Gusset's), and it is the only way to have two different compilers once
+      # the floor is the current stable.
+      - name: Set up Rust 1.97 (older-compiler skew scenario)
+        uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
+        with:
+          toolchain: '1.97'
+
+      - name: Set up Rust
+        uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
+        with:
+          toolchain: stable
+          # llvm-tools: the gussetseal tests below include -strip-lto, which
+          # needs an objcopy; darwin has none but this component's.
+          components: llvm-tools
+
+      # asan-rust builds libgusset.a and both engines with -Zsanitizer=address.
+      # run.sh reads the same RUST_NIGHTLY pin; `toolchain install` leaves the
+      # default alone. Go's -asan is linux-gnu only, so macOS reports n/a.
+      - name: Install the pinned nightly (asan-rust scenario)
+        if: runner.os == 'Linux'
+        run: rustup toolchain install "$RUST_NIGHTLY" --profile minimal
+
+      # x86_64-apple-darwin is in the supported set; the macOS runner is arm64,
+      # so that leg runs under Rosetta. A missing Rosetta fails here rather
+      # than skipping the architecture.
+      - name: Add x86_64-apple-darwin (Rosetta leg)
+        if: runner.os == 'macOS'
+        run: |
+          arch -x86_64 /usr/bin/true || { echo "::error::Rosetta is not available"; exit 1; }
+          rustup target add x86_64-apple-darwin
+          rustup target add --toolchain 1.97 x86_64-apple-darwin
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: '1.27.x'
+          cache: false
+
+      # Platform-specific tests live in _linux/_darwin files, so no test skips on
+      # a runner that has cc and ar; a skip means a check did not run, which is
+      # not a pass. pipefail because an unset `shell:` is `bash -e` alone, and
+      # tee would hide a failure.
+      - name: gussetseal tests
+        run: |
+          set -o pipefail
+          go test -count=1 -v ./tools/gussetseal | tee seal.txt
+          if grep -q -- '--- SKIP' seal.txt; then
+            echo "::error::a gussetseal test skipped"; exit 1
+          fi
+
+      # The host is its own module, so the lint job's `go vet ./...` never sees it.
+      - name: Vet the harness host
+        run: cd bench/r14/host && go vet .
+
+      - name: R14 harness
+        run: |
+          set -o pipefail
+          bench/r14/run.sh | tee r14.txt
+          if grep -q '^SKIPPED' r14.txt; then
+            echo "::error::an R14 scenario skipped"; exit 1
+          fi
+
+      - name: R14 harness, x86_64-apple-darwin under Rosetta
+        if: runner.os == 'macOS'
+        env:
+          R14_TARGET: x86_64-apple-darwin
+          GOARCH: amd64
+        run: |
+          set -o pipefail
+          bench/r14/run.sh | tee r14-x86.txt
+          if grep -q '^SKIPPED' r14-x86.txt; then
+            echo "::error::an R14 scenario skipped"; exit 1
+          fi
+
+      # run.sh prints the tail of a failed run's stderr, and keeps the whole file
+      # here: a runner is gone when the job ends. Both harness steps write under
+      # bench/r14/target/, and the artifact name carries the leg so the matrix
+      # does not collide.
+      - name: Keep the R14 harness stderr
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: r14-stderr-${{ matrix.os }}
+          path: bench/r14/target/**/*.stderr
+          if-no-files-found: ignore
+
+  # x86_64-unknown-linux-musl is in the supported set. Same container and
+  # toolchain setup as the musl job below.
+  #
+  # The image is pinned by the digest of the multi-arch index that
+  # golang:1.27-alpine resolved to on 2026-10-24 (Go 1.27.3 on Alpine 3.24.3,
+  # built 2026-10-21; its linux/amd64 manifest is sha256:bff16a94...). A tag
+  # can be moved under a required check; a digest cannot. The cost is that this
+  # job no longer floats with the Go 1.27.x patch the other jobs get from
+  # setup-go: it tests Go 1.27.3 until the digest is bumped. Bump both musl jobs
+  # together (tests/ci fails if they differ):
+  #   curl -fsSI -H "Authorization: Bearer $TOKEN" \
+  #     -H 'Accept: application/vnd.oci.image.index.v1+json' \
+  #     https://registry-1.docker.io/v2/library/golang/manifests/1.27-alpine
+  # or `crane digest golang:1.27-alpine`; take docker-content-digest.
+  #
+  # apk packages are not version-pinned. Alpine's index keeps only the newest
+  # build of each package, so `build-base=0.5-r4` stops resolving the day Alpine
+  # rebuilds it and fails a required check for no change of ours; build-base is
+  # also a meta-package whose dependencies (gcc, make, ...) would still float.
+  # What is fixed instead: the repository list and signing keys come from the
+  # pinned image, and apk verifies every package against them. The step prints
+  # the installed set so a run's toolchain is on record.
+  r14-musl:
+    name: R14 sealed staticlibs (musl)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    container: golang:1.27-alpine@sha256:b8c9b82affbbb82a020bbcf998dad2ba9516944ac7e883524642a481a9505e9c # golang:1.27-alpine, Go 1.27.3, Alpine 3.24.3, 2026-10-24
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # rustup-init is the pinned download from tools/ci/versions.env, checked
+      # against its published sha256, not Alpine's `rustup` package.
+      - name: Install toolchain
+        run: |
+          . tools/ci/versions.env
+          apk add --no-cache build-base musl-dev binutils
+          apk info -v | sort
+          wget -q -O /tmp/rustup-init "https://static.rust-lang.org/rustup/archive/$RUSTUP_VERSION/x86_64-unknown-linux-musl/rustup-init"
+          echo "$RUSTUP_INIT_SHA256_X86_64_MUSL  /tmp/rustup-init" | sha256sum -c -
+          chmod +x /tmp/rustup-init
+          /tmp/rustup-init -y --default-toolchain stable --profile minimal
+          for attempt in 1 2 3; do
+            if "$HOME/.cargo/bin/rustup" toolchain install 1.97 --profile minimal; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              exit 1
+            fi
+            sleep 5
+          done
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: gussetseal tests
+        run: |
+          set -o pipefail
+          go test -count=1 -v ./tools/gussetseal | tee seal.txt
+          if grep -q -- '--- SKIP' seal.txt; then
+            echo "::error::a gussetseal test skipped"; exit 1
+          fi
+
+      - name: R14 harness
+        run: |
+          set -o pipefail
+          bench/r14/run.sh | tee r14.txt
+          if grep -q '^SKIPPED' r14.txt; then
+            echo "::error::an R14 scenario skipped"; exit 1
+          fi
+
+      # run.sh prints the tail of a failed run's stderr, and keeps the whole file
+      # here: a runner is gone when the job ends. A container job's workspace is
+      # the checkout, so the path is the same as in the r14 job.
+      - name: Keep the R14 harness stderr
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: r14-musl-stderr
+          path: bench/r14/target/**/*.stderr
+          if-no-files-found: ignore
+
+  musl:
+    name: musl (I5, R8)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    container: golang:1.27-alpine@sha256:b8c9b82affbbb82a020bbcf998dad2ba9516944ac7e883524642a481a9505e9c # golang:1.27-alpine, Go 1.27.3, Alpine 3.24.3, 2026-10-24
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # R8's only real enforcer. musl's default thread stack is 128 KiB against
+      # 8 MiB on glibc and darwin, so a deep-recursion test anywhere else passes
+      # whether or not Gusset set the stack size — it proves the platform, not the
+      # runtime. This job is the one place the difference is in play.
+      # Alpine's packaged rust is 1.96.1, below rust-version = "1.100", so
+      # cargo refused to build (exit 101) on every run. rustup installs the
+      # develop channel instead of lowering the floor. The image digest and the
+      # pinned, checksummed rustup-init are explained at the r14-musl job.
+      - name: Install toolchain
+        run: |
+          . tools/ci/versions.env
+          apk add --no-cache build-base musl-dev
+          apk info -v | sort
+          wget -q -O /tmp/rustup-init "https://static.rust-lang.org/rustup/archive/$RUSTUP_VERSION/x86_64-unknown-linux-musl/rustup-init"
+          echo "$RUSTUP_INIT_SHA256_X86_64_MUSL  /tmp/rustup-init" | sha256sum -c -
+          chmod +x /tmp/rustup-init
+          /tmp/rustup-init -y --default-toolchain stable --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+      - name: Build Rust release
+        run: cargo build --locked --release
+
+      # build-base brings binutils, whose objcopy removes the archive's LTO
+      # sections. The image's Go is older than 1.27.4 today; this keeps the job
+      # working the day the pinned image moves.
+      - name: Stage the archive cgo links
+        run: go generate ./internal/ffi
+
+      - name: Deep recursion and worker stack sizing
+        run: |
+          go test -v -timeout 20m \
+            -run 'TestPitfall_DeepRecursionOnWorkerStack|TestPitfall_ThreadCapBoundedSoak' \
+            ./tests/pitfalls/
+
+      # Reads the stack size back off the worker that ran the job. On musl this
+      # fails loudly if the explicit 8 MiB request were ever dropped, instead of
+      # waiting for a deep engine to overflow 128 KiB in production.
+      - name: Worker stack is explicitly sized
+        run: cargo test --locked -p gusset --lib worker_stack_is_explicitly_sized_not_inherited -- --nocapture
+
+  cross:
+    name: Cross-compile (supported platform set)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
+        with:
+          toolchain: stable
+          targets: >-
+            x86_64-unknown-linux-gnu,
+            aarch64-unknown-linux-gnu,
+            x86_64-unknown-linux-musl,
+            x86_64-apple-darwin,
+            aarch64-apple-darwin
+
+      # The matrix used to name a cross job covering windows/amd64-gnu that did
+      # not exist. Gusset is unix-only by construction — POSIX pipe, sigaltstack,
+      # pthread stack accounting — so the honest gate is to compile the platforms
+      # that are actually supported and to assert the build *fails* on the ones
+      # that are not. See docs/platforms.md.
+      - name: Compile every supported target
+        run: make cross
+
+      - name: Windows must fail with a named error, not a symbol cascade
+        run: |
+          rustup target add x86_64-pc-windows-msvc
+          if cargo check --locked -p gusset --target x86_64-pc-windows-msvc 2>err.txt; then
+            echo "::error::a Windows build succeeded; docs/platforms.md says it cannot"
+            exit 1
+          fi
+          if ! grep -q "gusset supports Linux and macOS only" err.txt; then
+            echo "::error::Windows build failed, but not with the declared platform error"
+            cat err.txt
+            exit 1
+          fi
+          echo "Windows correctly refused with the declared error"
+
+      # FreeBSD, OpenBSD and illumos are unix, so cfg(not(unix)) did not fire
+      # and pool::sys failed with E0425 on pthread_getattr_np. A green step
+      # that did not see the named refusal is that hole again.
+      - name: FreeBSD must fail with a named error, not a symbol cascade
+        run: |
+          rustup target add x86_64-unknown-freebsd
+          if cargo check --locked -p gusset --target x86_64-unknown-freebsd 2>err.txt; then
+            echo "::error::a FreeBSD build succeeded; docs/platforms.md says it cannot"
+            exit 1
+          fi
+          if ! grep -q "gusset supports Linux and macOS only" err.txt; then
+            echo "::error::FreeBSD build failed, but not with the declared platform error"
+            cat err.txt
+            exit 1
+          fi
+          if grep -q "pthread_getattr_np" err.txt || grep -q "E0425" err.txt; then
+            echo "::error::FreeBSD build failed inside pool::sys instead of the named error"
+            cat err.txt
+            exit 1
+          fi
+          echo "FreeBSD correctly refused with the declared error"
+
+      - name: illumos must fail with a named error, not a symbol cascade
+        run: |
+          rustup target add x86_64-unknown-illumos
+          if cargo check --locked -p gusset --target x86_64-unknown-illumos 2>err.txt; then
+            echo "::error::an illumos build succeeded; docs/platforms.md says it cannot"
+            exit 1
+          fi
+          if ! grep -q "gusset supports Linux and macOS only" err.txt; then
+            echo "::error::illumos build failed, but not with the declared platform error"
+            cat err.txt
+            exit 1
+          fi
+          if grep -q "pthread_getattr_np" err.txt || grep -q "E0425" err.txt; then
+            echo "::error::illumos build failed inside pool::sys instead of the named error"
+            cat err.txt
+            exit 1
+          fi
+          echo "illumos correctly refused with the declared error"
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: '1.27.x'
+          cache: false
+
+      - name: Non-cgo and Windows Go builds must fail with a named error
+        run: |
+          if CGO_ENABLED=0 go build ./... >err.txt 2>&1; then
+            echo "::error::a CGO_ENABLED=0 build succeeded; docs/platforms.md says it cannot"
+            exit 1
+          fi
+          if ! grep -q "gusset requires cgo on a unix target" err.txt || ! grep -q "docs/platforms.md" err.txt; then
+            echo "::error::CGO_ENABLED=0 build failed, but not with the declared cgo error"
+            cat err.txt
+            exit 1
+          fi
+          if GOOS=windows go build ./... >err.txt 2>&1; then
+            echo "::error::a Windows Go build succeeded; docs/platforms.md says it cannot"
+            exit 1
+          fi
+          if ! grep -q "gusset requires cgo on a unix target" err.txt || ! grep -q "docs/platforms.md" err.txt; then
+            echo "::error::Windows Go build failed, but not with the declared cgo error"
+            cat err.txt
+            exit 1
+          fi
+          echo "Go correctly refused non-cgo and Windows builds"
+
+  bench:
+    name: Benchmarks (R15)
+    runs-on: ubuntu-latest
+    # The slowest green run took 17 min with ./bench alone. Gating the root and
+    # isolate packages adds about 10 min: 20 more runs of the 15-row
+    # CompletionTransport table and the two Call benchmarks at 1 s per row,
+    # twenty of the two isolate round trips, and four more test-binary builds.
+    # That would be past half of 45, so the limit is 60 and the expected
+    # runtime (about 27 min) stays under half of it.
+    #
+    # The interleaved loop now runs each row for 500 ms (-test.benchtime in
+    # bench_side), which takes a run from about 25 to about 13 min. Measured
+    # 2026-11-15 with an A/A comparison (identical code on both sides) on
+    # ubuntu-latest, two runs per setting: mean worst-case dispersion per row
+    # 5.1% and 3.7% at 1s against 5.0% and 6.0% at 500ms, largest A/A delta
+    # 2.5% against 3.2%, gate green in all four. The gate still needs both
+    # >10% and non-overlapping intervals. Keep 10 rounds: -min-samples is 10.
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
+        with:
+          toolchain: stable
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: '1.27.x'
+          cache: false
+
+      - name: Install benchstat
+        run: |
+          . tools/ci/versions.env
+          go install "golang.org/x/perf/cmd/benchstat@$BENCHSTAT_VERSION"
+
+      # R15 named this job and it did not exist: `make docs` printed
+      # "Documentation up to date" and regenerated nothing, while the README's
+      # figures disagreed with benchstat over the very file they cited.
+      - name: README numbers are generated, not hand-written
+        run: make docs-check
+
+      # Old and new are built once and then run alternately, ten rounds each,
+      # so runner drift (thermal, noisy neighbours, cache state) lands on both
+      # sides instead of on whichever ran second. The base is the PR's base or,
+      # on a push, the commit the push replaced. It used to be
+      # origin/${base_ref || main}, which on a push to main is the pushed
+      # commit itself: the job measured identical code twice in a row and
+      # failed on "+137%" of noise.
+      #
+      # A manual run on a branch, or the first push of a new branch, has no
+      # such commit. The branch's merge-base with main stands in for it; only
+      # when that is the revision under test (a manual run on main itself) is
+      # there truly nothing to compare. That case used to exit 0 and skip every
+      # later step, so five workflow_dispatch runs went green having compared
+      # nothing. It now writes NOT COMPARED to the job summary, still runs the
+      # allocation gate, and then fails the job (last step): a check that could
+      # not run must not read as one that passed. A person who really wants a
+      # no-base manual run green sets the allow_no_base dispatch input; the
+      # error annotation stays either way.
+      - name: Build this revision and its base
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          ALLOW_NO_BASE: ${{ inputs.allow_no_base }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$BASE_SHA" || "$BASE_SHA" =~ ^0+$ ]] || ! git cat-file -e "$BASE_SHA^{commit}"; then
+            BASE_SHA=$(git merge-base HEAD origin/main || true)
+            if [[ -n "$BASE_SHA" && "$BASE_SHA" == "$(git rev-parse HEAD)" ]]; then
+              BASE_SHA=
+            fi
+          fi
+          if [[ -z "$BASE_SHA" ]]; then
+            echo "::error title=Benchmark regression gate did not run::NOT COMPARED: no base revision (no PR base, no prior push commit, and HEAD is main's tip). Only the allocation gate ran."
+            {
+              echo "### Benchmarks: NOT COMPARED"
+              echo "No base revision was available, so no regression comparison was made. Only the allocation gate ran."
+            } >> "$GITHUB_STEP_SUMMARY"
+            echo "BENCH_BASE=" >> "$GITHUB_ENV"
+            if [[ "${ALLOW_NO_BASE:-}" != "true" ]]; then
+              echo "BENCH_NOT_COMPARED=1" >> "$GITHUB_ENV"
+            fi
+            exit 0
+          fi
+          echo "BENCH_BASE=$BASE_SHA" >> "$GITHUB_ENV"
+          cargo build --locked --release
+          go generate ./internal/ffi
+          go test -c -o "$RUNNER_TEMP/new.test" ./bench
+          go test -c -o "$RUNNER_TEMP/new-root.test" .
+          go test -c -o "$RUNNER_TEMP/new-isolate.test" ./internal/isolate
+          git worktree add --detach "$RUNNER_TEMP/base" "$BASE_SHA"
+          # The base may predate the staging step (the first run after it landed,
+          # and any base cut before it), when its ffi.go still links from cargo's
+          # output directories and the go command walks all of them. This
+          # revision's tool strips every archive in the base's target/ in place,
+          # then the base's own `go generate` runs: it stages on a base that has
+          # the step and only hashes on one that does not. On a base with the
+          # step the strip is a no-op on archives already staged.
+          here=$PWD
+          (cd "$RUNNER_TEMP/base" && cargo build --locked --release \
+            && (cd "$here" && go run ./tools/gussetseal -strip-lto -tree "$RUNNER_TEMP/base/target") \
+            && go generate ./internal/ffi \
+            && go test -c -o "$RUNNER_TEMP/old.test" ./bench \
+            && go test -c -o "$RUNNER_TEMP/old-root.test" . \
+            && go test -c -o "$RUNNER_TEMP/old-isolate.test" ./internal/isolate)
+
+      # Three packages are gated, not one. Every benchmark in ./bench runs
+      # (`-test.bench .`); the root package contributes the completion
+      # transport and the bare and traced Call, which had no gate, so a 30%
+      # slowdown of the ring or the registry lookup left CI green; and the
+      # isolate package contributes its two round-trip benchmarks. The names
+      # below and tests/ci/benchmark_lists_test.go (gatedBenchmarks) are
+      # checked against each other: a benchmark added to either place without
+      # the other fails `go test ./tests/ci`.
+      #
+      # BenchmarkSupervisorRestart, BenchmarkHandleChurn and the two Rust
+      # benches are manual-only. A restart is dominated by the kernel starting
+      # a process, and a handle open/close by starting and joining worker
+      # threads; both swing far past 10% between runs on a shared runner, so
+      # gating them would fail on noise. Package bench runs whole, so
+      # BenchmarkHandleChurn is excluded with -test.skip on every whole-package
+      # run below (tests/ci/benchmark_lists_test.go checks each one). The
+      # Rust pair (cargo bench -p gusset --bench dispatch and alloc_counters)
+      # compares its own arms inside one process and has no base-versus-head
+      # mode; `make bench-dispatch` and `make bench-alloc-counters` record it
+      # through bench/record.sh. The reasons are kept beside the lists in the
+      # test.
+      - name: Benchmark both, interleaved
+        if: env.BENCH_BASE != ''
+        env:
+          ROOT_BENCH: '^(BenchmarkCompletionTransport|BenchmarkCallNoopBare|BenchmarkCallNoopTraced)$'
+          ISOLATE_BENCH: '^(BenchmarkProcCallEcho|BenchmarkSupervisorCallEcho)$'
+        run: |
+          set -euo pipefail
+          # bench_side TAG DIR OUT: one run of each gated binary, appended to
+          # OUT. Each binary runs from its own package directory.
+          bench_side() {
+            local tag=$1 dir=$2 out=$3
+            local common=(-test.run '^$' -test.benchtime=500ms -test.count=1 -test.benchmem)
+            {
+              (cd "$dir/bench" && "$RUNNER_TEMP/$tag.test" "${common[@]}" -test.bench . -test.skip '^(BenchmarkHandleChurn)$')
+              (cd "$dir" && "$RUNNER_TEMP/$tag-root.test" "${common[@]}" -test.bench "$ROOT_BENCH")
+              (cd "$dir/internal/isolate" && "$RUNNER_TEMP/$tag-isolate.test" "${common[@]}" -test.bench "$ISOLATE_BENCH")
+            } >> "$out"
+          }
+          : > old.txt
+          : > new.txt
+          for _ in $(seq 10); do
+            bench_side old "$RUNNER_TEMP/base" old.txt
+            bench_side new "$PWD" new.txt
+          done
+
+      # benchstat exits non-zero only on error, so the threshold is applied by
+      # tools/ci/benchgate: a sec/op row fails the job when it is more than 10%
+      # slower AND its confidence interval does not overlap the base's. A raw
+      # percentage grep failed run 37855657375 on GussetBufferLarge +14.55%
+      # with +-9% and +-7% dispersion, on a commit that only touched tools/.
+      - name: Compare and enforce the 10% threshold
+        if: env.BENCH_BASE != ''
+        run: |
+          set -euo pipefail
+          benchstat old.txt new.txt | tee delta.txt
+          benchstat -format csv old.txt new.txt > delta.csv
+          go run ./tools/ci/benchgate regress -threshold 10 -min-samples 10 delta.csv
+
+      - name: Benchmark this revision
+        if: env.BENCH_BASE == ''
+        run: |
+          set -euo pipefail
+          cargo build --locked --release
+          go generate ./internal/ffi
+          go test -run '^$' -bench . -skip '^(BenchmarkHandleChurn)$' -benchtime=1s -benchmem -count=10 ./bench/... > new.txt
+          go test -run '^$' -bench '^(BenchmarkCallNoopBare|BenchmarkCallNoopTraced)$' -benchtime=1s -benchmem -count=10 . >> new.txt
+
+      # R5's noescape claim is only worth something if the allocation count it
+      # enables is actually held. This used to run `benchstat | grep
+      # ChannelHop`, which matched the benchmark's name and never read a
+      # number. The bounds live in the Makefile (ALLOC_BOUNDS) so `make
+      # ci-local` enforces the same ones: ChannelHop (pure Go control) at 0, the
+      # cgo call path at its measured 1. A benchmark absent from new.txt fails.
+      # It reads new.txt only, so a failed regression comparison must not skip
+      # it: on 320c56c it never ran because the compare step failed. If new.txt
+      # was never written, the gate fails ("a gate that did not run is not a
+      # pass"), which is the right result.
+      - name: Allocation gate (ChannelHop 0, cgo path bounded)
+        if: success() || failure()
+        run: make alloc-gate ALLOC_FILE=new.txt
+
+      # After the allocation gate so both results are reported; fails the job
+      # when the regression comparison could not be made.
+      - name: Fail when nothing was compared
+        if: (success() || failure()) && env.BENCH_NOT_COMPARED == '1'
+        run: |
+          echo "::error title=Benchmark regression gate did not run::NOT COMPARED, failing the job; set allow_no_base on a manual run to accept this."
+          exit 1
+
+  fuzz:
+    name: Fuzz the FFI boundary
+    runs-on: ubuntu-latest
+    # 13 targets; a per-push smoke. The nightly go-fuzz job runs each longer.
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # v1
+        with:
+          toolchain: stable
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: '1.27.x'
+          cache: false
+      - name: Build Rust release
+        run: cargo build --locked --release
+
+      # The matrix named `cargo fuzz run header` and a Go `FuzzStatus`, and neither
+      # existed. These use Go's native fuzzing: no dependency to add, and it points
+      # straight at the boundary where untrusted bytes actually enter.
+      - name: Fuzz
+        run: make fuzz FUZZTIME=45s
+
+      # A crasher is written to testdata/, which would otherwise be lost with the
+      # runner.
+      - name: Upload any crashers
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-crashers
+          path: |
+            tests/pitfalls/testdata/
+            testdata/fuzz/
+          if-no-files-found: ignore

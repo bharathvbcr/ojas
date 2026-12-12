@@ -1,0 +1,21 @@
+{
+  "round": 8,
+  "lane": "control",
+  "argv": [
+    "$HOME/Code/bindbench/bins/after"
+  ],
+  "started_at_utc": "2026-11-30T19:15:35Z",
+  "finished_at_utc": "2026-11-30T19:15:35Z",
+  "load_at_start": {
+    "loadavg_1m": 14.57666015625,
+    "loadavg_5m": 16.81201171875,
+    "loadavg_15m": 18.0029296875,
+    "cpu_count_normalizer": 18,
+    "normalized_loadavg_1m": 0.809814453125,
+    "normalized_loadavg_5m": 0.9340006510416666,
+    "normalized_loadavg_15m": 1.0001627604166667
+  },
+  "exit_code": 0,
+  "signal": null,
+  "error": null
+}

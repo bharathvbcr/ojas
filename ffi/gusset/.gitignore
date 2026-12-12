@@ -1,0 +1,130 @@
+target/
+*.a
+*.test
+bench/results/*.tmp
+
+# macOS
+.DS_Store
+._*
+.AppleDouble
+.Spotlight-V100
+.Trashes
+
+# Local agent/account state (also excluded per-machine; listed here so clones agree)
+.claude-account
+.claude/settings.local.json
+.claude/scheduled_tasks.lock
+.claude/scheduled_tasks.json
+.claude/worktrees/
+.claude/routines/
+.claude/checkpoints/
+.claude/mailbox/
+.claude/agent-registry.json
+.claude/agent-memory-local/
+.claude/first-run
+.claude/assistant-daemon-state.json
+.claude/todos/
+.claude/projects/
+.claude/statsig/
+.cursor/hooks/state/
+.cursor/worktrees/
+.cursor/chats/
+.cursor/logs/
+.agents/teamwork/
+.agents/scratch/
+.agents/state/
+.agents/cache/
+.agents/logs/
+.gemini/
+
+# Editors and IDEs
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# Go test and profiling output
+*.out
+*.prof
+*.pprof
+*.exe
+cover.html
+coverage.txt
+*.cov
+
+# Rust coverage and profiler output
+*.profraw
+*.profdata
+cargo-timing*.html
+perf.data*
+
+# Native build artifacts
+*.o
+*.so
+*.dylib
+*.dll
+*.rlib
+*.rmeta
+
+# Environment and secrets
+.env
+.env.*
+!.env.example
+
+# Logs and merge leftovers
+*.log
+*.orig
+*.rej
+
+# DevCouncil (ignore state, caches, databases; track config.yaml)
+.devcouncil/*
+!.devcouncil/
+!.devcouncil/config.yaml
+
+# GitPulse (agent worktrees, task briefs, and task state)
+.gitpulse/
+/tasks/
+*.task.md
+.tasks/
+
+# Session reports (build, wave, audit, branch, release)
+/AUDIT_REPORT*.md
+/BRANCH_REPORT*.md
+/BUILD_REPORT*.md
+/WAVE_REPORT*.md
+/RELEASE_REPORT*.md
+/*_REPORT*.md
+/wave-*.md
+/TEST_INFRA.md
+/TEST_READY.md
+
+# Working plans, scratchpads, and notes
+*_Implementation_Plan.md
+**/*.plan.md
+TODO.md
+NOTES.md
+/scratch/
+
+# bench/record.sh holds this while a recording runs and removes it on exit. The
+# stage and claim directories are the private directory a lock is built in and a
+# claim a takeover of a dead recorder's lock holds; both are removed on every exit it can
+# handle, and these patterns cover the one it cannot (SIGKILL).
+bench/results/.record.lock/
+bench/results/.record.lock.stage.*/
+bench/results/.record.lock.claim/
+
+# bench/record_test.sh's scratch directories; it removes them on every exit.
+bench/.probe/
+
+# bench/r14/run.sh stamps the linked archives' hash here before every link.
+bench/r14/host/zz_archives.go
+
+# go generate ./internal/ffi stamps the local archive hash here, through a
+# dot-named temporary file; the tracked stub internal/ffi/archive_hash.go explains.
+internal/ffi/zz_archive_hash.go
+internal/ffi/.zz_archive_hash.go.*
+
+# Social-media launch copy and images are local-only: untracked 2026-11-28;
+# history up to abc8ec8 still has them.
+/docs/img/linkedin/

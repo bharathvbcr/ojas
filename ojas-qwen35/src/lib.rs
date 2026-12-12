@@ -24,6 +24,7 @@
 //!
 //! Off macOS the crate is empty: tessl builds only there.
 
+#![cfg_attr(not(target_os = "macos"), allow(rustdoc::broken_intra_doc_links))]
 #![cfg(target_os = "macos")]
 
 pub mod config;

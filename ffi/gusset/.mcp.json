@@ -1,0 +1,20 @@
+{
+  "mcpServers": {
+    "devcouncil": {
+      "args": [
+        "mcp"
+      ],
+      "command": "/Users/bharath/.local/bin/devcouncil",
+      "env": {
+        "DEVCOUNCIL_PROJECT_ROOT": "/Users/bharath/Code/devtools/gusset"
+      }
+    },
+    "devmap": {
+      "args": [
+        "mcp"
+      ],
+      "command": "devmap",
+      "type": "stdio"
+    }
+  }
+}

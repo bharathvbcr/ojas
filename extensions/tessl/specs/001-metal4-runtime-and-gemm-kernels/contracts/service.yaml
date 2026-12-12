@@ -1,0 +1,62 @@
+# tessl runtime and GEMM public API contract (crate `tessl` 0.2.0).
+# This is not an OpenAPI document: tessl exposes a Rust library (and a C ABI, see spec 002), not a service.
+# It records the call contract that callers and tests rely on.
+# Source of truth is the code: src/gemm.rs, src/nn.rs, src/runtime.rs, src/shared_buf.rs.
+contract: tessl-runtime-gemm-api
+version: 0.2.0
+language: rust
+minimum_rust_version: "1.100"      # Cargo.toml rust-version
+platform: apple-silicon macOS 26+, Xcode 26 Metal Toolchain, Metal 4 device required; no CPU fallback
+
+runtime:
+  - name: GpuRuntime::new
+    signature: "fn new() -> Result<Arc<GpuRuntime>, String>"
+    contract: opens one device and one Metal 4 queue; fails when no Metal 4 device exists; the metallib is embedded, no file needed on disk
+  - name: GpuRuntime::new_inference
+    signature: "fn new_inference() -> Result<Arc<GpuRuntime>, String>"
+    contract: inference decode runtime without CounterHeap timestamps
+  - name: GpuRuntime::alloc_tensor_f32
+    signature: "fn alloc_tensor_f32(self: &Arc<Self>, shape: &[usize]) -> Result<Tensor, String>"
+    contract: pooled Cold allocation; alloc_tensor_f32_hot allocates a Hot (resident) one
+  - name: GpuRuntime::synchronize
+    signature: "fn synchronize(&self) -> Result<(), String>"
+    contract: waits for submitted GPU work; the first two consecutive wait timeouts do not poison the runtime, the third does
+  - name: GpuRuntime::has_tensorops
+    signature: "fn has_tensorops(&self) -> bool"
+    contract: gates TensorOps kernels
+  thread_model: GpuRuntime is !Send and !Sync; host access fails instead of blocking when the runtime is busy or re-entered
+
+gemm:
+  entry_points:
+    - "gemm(a: &Tensor, b: &Tensor, c: &Tensor, backend: GemmBackend) -> Result<(), String>"
+    - "gemm_bf16(a: &Tensor, b: &Tensor, c: &Tensor) -> Result<(), String>"
+    - "gemm_nt_f32(a_mk: &Tensor, b_nk: &Tensor, c: &Tensor, backend: GemmBackend) -> Result<(), String>"
+    - "gemm_nt_bf16, gemm_epilogue, the *_accum, *_epi*, *_batched and int8/int4 variants"
+  preconditions_checked_before_any_encoding:     # validate_gemm
+    - every operand is a non-empty rank-2 tensor
+    - element count of every operand is at most i32::MAX
+    - every operand view starts on a 16-byte boundary (GEMM_VIEW_ALIGN)
+    - A, B and C belong to the same GpuRuntime
+    - C is f32; A and B are f32 unless the selected path allows bf16
+    - inner dimensions agree and C has shape [m, n]
+    - C does not overlap A or B
+  postcondition: C = A @ B (layouts NN, TN, NT); the call returns after encoding, the caller calls synchronize() before reading back
+  backends:
+    TensorOps: MPP matmul2d kernel, requires has_tensorops
+    Simdgroup: portable simdgroup kernel
+
+nn:
+  contract: typed entry points over model-agnostic kernels (RMSNorm, gated MLP activations, flash attention, softcap, quantized GEMV and embedding lookups); each validates extents, bounds and dtypes before encoding and dispatches nothing on refusal
+  scalars: plain entries bind scalars through the runtime constant arena; unsafe *_with_scalars entries are for callers that need stable GPU addresses across encodes
+
+shared_buf:
+  contract: >-
+    SharedBuf implements ojas_core::MappedBuffer over pooled StorageModeShared storage.
+    Host read and write go through HostRead and HostWrite leases that wait on GPU completion
+    stamps; to_gpu_buffer() adopts the pooled buffer zero-copy.
+
+verification_gates:
+  - tests/audit_gemm_tiles.rs        # Rust TileGeom against Metal SM/SN constants, device-free
+  - scripts/hosted_tests.sh          # exact-count device-free manifest under a sandbox hiding the device
+  - scripts/check_kernel_ir.sh       # fast-math IR scan of compiled kernels
+  - scripts/ci_local.sh              # full local gate; skips are named on the last line

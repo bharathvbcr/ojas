@@ -147,6 +147,7 @@
 <p class="ref-nav-cat">Crates</p>
 <ul>
 <li><a href="readme.html">Project README</a></li>
+<li><a href="crate-extensions-tessl.html">extensions-tessl</a></li>
 <li><a href="crate-ojas-autograd.html">ojas-autograd</a></li>
 <li><a href="crate-ojas-capi.html">ojas-capi</a></li>
 <li><a href="crate-ojas-cluster.html">ojas-cluster</a></li>
@@ -196,57 +197,24 @@
 </li>
 </ul>
 <h2 id="2-checkout-layout">2. Checkout layout <a class="anchor" href="#2-checkout-layout" aria-label="Link to this section">#</a></h2>
-<p>ojas path-depends on sibling repositories, and tessl path-depends back on ojas. The directories must keep these relative positions and names (<code>README.md:449-458</code>; CI reproduces the shape, <code>.github/workflows/test.yml:3-14</code>):</p>
-<div class="code"><span class="code-lang">text</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>$BASE/research/ojas        required   github.com/bharathvbcr/ojas
-$BASE/research/tessl       required   github.com/bharathvbcr/tessl    (every build, on every OS)
-$BASE/devtools/gusset      required   github.com/bharathvbcr/gusset   (every build, on every OS)
-$BASE/research/sparsl      optional   github.com/bharathvbcr/sparsl   (no ojas manifest depends on it)</code></pre></div>
-<p>Why each one is needed:</p>
+<p><code>ojas</code>, <code>extensions/tessl</code>, and <code>ffi/gusset</code> live in one unified repository and Cargo workspace (<code>Cargo.toml</code>). No external sibling checkouts are required to build or test the public stack:</p>
+<div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>git clone https://github.com/bharathvbcr/ojas.git
+cd ojas
+cargo clippy --workspace --all-targets -- -D warnings</code></pre></div>
 <ul>
-<li><strong>tessl.</strong> <code>ojas-metal</code>, <code>ojas-qwen35</code> and <code>ojas-cluster</code> declare <code>path = &#34;../../tessl&#34;</code> (<code>ojas-metal/Cargo.toml:22</code>, <code>ojas-qwen35/Cargo.toml:21</code>, <code>ojas-cluster/Cargo.toml:21</code>). Cargo reads that manifest on every OS to resolve the workspace, even where tessl does not compile. tessl depends back on <code>../ojas/ojas-core</code> and <code>../ojas/ojas-io</code> (<code>scripts/check_siblings.sh:60-61</code>).
+<li><strong><code>extensions/tessl</code>:</strong> Apple Silicon Metal 4 extension, registered in the root workspace and target-gated via <code>cfg(target_os = &#34;macos&#34;)</code> so Linux builds compile stubs cleanly without Xcode.
 </li>
-<li><strong>gusset.</strong> <code>ojas-capi</code> and <code>ojas-gusset-engine</code> depend on <code>../../../devtools/gusset/crates/gusset</code> (<code>ojas-gusset-engine/Cargo.toml:17</code>). The Go module uses a <code>replace</code> to <code>../../../devtools/gusset</code> (<code>go/go.mod:7</code>), and <code>go/gusset.pc</code> points its <code>includedir</code> at the same checkout.
+<li><strong><code>ffi/gusset</code>:</strong> In-process Rust/Go FFI runtime contract, registered in the root workspace (<code>ffi/gusset/crates/gusset</code>) and referenced by <code>go/go.mod</code> (<code>replace =&gt; ../ffi/gusset</code>) and <code>go/gusset.pc</code> / <code>go/linux/gusset.pc</code>.
 </li>
-<li><strong>sparsl.</strong> Optional. The preflight script&#39;s list of path dependencies that leave the tree names tessl and gusset only (<code>scripts/check_siblings.sh:4-8</code>), and the README says no manifest depends on sparsl (<code>README.md:458</code>). Spell it &#34;sparsl&#34;.
+<li><strong><code>sparsl</code> (optional, external):</strong> <code>github.com/bharathvbcr/sparsl</code>. No ojas manifest depends on it.
+</li>
+<li><strong>Git worktrees:</strong> Because every Cargo and Go path dependency stays inside the repository root, <code>git worktree add</code> works natively for all workspace members including <code>tessl</code>, <code>ojas-metal</code>, and <code>ojas-qwen35</code>.
 </li>
 </ul>
-<h3 id="clone-and-check">Clone and check <a class="anchor" href="#clone-and-check" aria-label="Link to this section">#</a></h3>
-<div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>BASE=$HOME/Code   # any directory
-mkdir -p &#34;$BASE/research&#34; &#34;$BASE/devtools&#34;
-git clone https://github.com/bharathvbcr/ojas.git   &#34;$BASE/research/ojas&#34;
-git clone https://github.com/bharathvbcr/tessl.git  &#34;$BASE/research/tessl&#34;
-git clone https://github.com/bharathvbcr/gusset.git &#34;$BASE/devtools/gusset&#34;
-git clone https://github.com/bharathvbcr/sparsl.git &#34;$BASE/research/sparsl&#34;   # optional
-
-cd &#34;$BASE/research/ojas&#34;
-./scripts/check_siblings.sh        # must end with &#34;==&gt; siblings ok&#34;</code></pre></div>
-<p>Source: <code>README.md:473-481</code> (the script exists, <code>scripts/check_siblings.sh:31</code>). What the script does, in order:</p>
-<ol>
-<li>Refuses a linked git worktree, detected as a <code>.git</code> that is a file (<code>scripts/check_siblings.sh:53-80</code>).
-</li>
-<li>Resolves every <code>path = &#34;...&#34;</code> dependency in every tracked <code>Cargo.toml</code> that leaves its member directory, and lists all that are missing instead of stopping at the first (<code>:89-134</code>). It fails if it parsed none that leave the repository, because then its parser has gone blind (<code>:173-180</code>).
-</li>
-<li>Reports each sibling&#39;s branch, HEAD, uncommitted-path count and commits not on <code>origin/main</code>. This is a report, not a failure (<code>:192-200</code>).
-</li>
-<li>Checks that cargo resolves the workspace with <code>--locked --offline</code> and says so when layout passed but resolution failed (<code>:219-225</code>).
-</li>
-</ol>
-<h3 id="why-ojas-cannot-build-from-a-git-worktree">Why ojas cannot build from a git worktree <a class="anchor" href="#why-ojas-cannot-build-from-a-git-worktree" aria-label="Link to this section">#</a></h3>
-<p>The script&#39;s own refusal text gives the reason (<code>scripts/check_siblings.sh:56-74</code>):</p>
-<ul>
-<li><code>ojas-metal/Cargo.toml</code> reaches tessl at <code>../../tessl</code>. From <code>.claude/worktrees/&lt;lane&gt;/</code> that path resolves to nothing, and cargo reports a missing tessl manifest on every toolchain.
-</li>
-<li>Moved to a depth where it does resolve, tessl pulls the primary checkout&#39;s <code>ojas-core</code> while the worktree&#39;s own <code>ojas-core</code> is a workspace member, and cargo refuses two packages of one name: <code>package collision in the lockfile: packages ojas-core v0.1.0 (&lt;worktree&gt;/ojas-core) and ojas-core v0.1.0 (&lt;primary&gt;/ojas-core)</code>.
-</li>
-<li>Symlinking does not help; &#34;cargo canonicalises paths first&#34; (<code>:74</code>).
-</li>
-</ul>
-<p>Build and test from the primary checkout, one writer at a time. A docs-only lane may live in a worktree if it never runs cargo or this gate (<code>:76-78</code>). tessl has a mirror script at <code>../tessl/scripts/check_siblings.sh</code> (the file exists).</p>
 <h2 id="3-first-build-and-first-test">3. First build and first test <a class="anchor" href="#3-first-build-and-first-test" aria-label="Link to this section">#</a></h2>
 <p><code>AGENTS.md</code> &#34;Commands&#34; (<code>AGENTS.md:113-174</code>) is the source for this section. <code>npm test</code>-style guesses are not used.</p>
 <h3 id="set-up-gate">Set-up gate <a class="anchor" href="#set-up-gate" aria-label="Link to this section">#</a></h3>
-<div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>./scripts/check_siblings.sh
-cargo clippy --workspace --all-targets -- -D warnings</code></pre></div>
+<div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>cargo clippy --workspace --all-targets -- -D warnings</code></pre></div>
 <p>This is where the README&#39;s agent set-up prompt stops (<code>README.md:482</code>, <code>:489</code>). Clippy is the first real build of the workspace.</p>
 <h3 id="inner-loop-scriptsdev-fast-checksh">Inner loop: <code>scripts/dev_fast_check.sh</code> <a class="anchor" href="#inner-loop-scriptsdev-fast-checksh" aria-label="Link to this section">#</a></h3>
 <div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>./scripts/dev_fast_check.sh                  # defaults to ojas-core
@@ -269,7 +237,7 @@ cargo clippy --workspace --all-targets -- -D warnings</code></pre></div>
 <h3 id="scriptsci-localsh-the-local-approximation-of-ci"><code>scripts/ci_local.sh</code>: the local approximation of CI <a class="anchor" href="#scriptsci-localsh-the-local-approximation-of-ci" aria-label="Link to this section">#</a></h3>
 <p><code>./scripts/ci_local.sh</code> is &#34;a local approximation of [CI], not a copy&#34; (<code>AGENTS.md:115-116</code>). Before you start it:</p>
 <ul>
-<li>On macOS it takes the <code>mac_heavy</code> lock and <strong>fails closed (exit 1)</strong> when no wrapper exists. It looks at <code>OJAS_MAC_HEAVY</code>, then <code>../Lappi-decision/tools/mac_heavy.sh</code>, then <code>$HOME/Code/research/Lappi-decision/tools/mac_heavy.sh</code> (<code>scripts/ci_local.sh:32-35</code>, <code>:113-128</code>). <code>OJAS_MAC_HEAVY</code> must be an absolute path to an executable file, or the script exits 64 (<code>:117-123</code>). <code>Lappi-decision</code> is not in the sibling set of section 2, so a plain clone on a Mac will stop here (inferred; not run).
+<li>On macOS, if <code>OJAS_MAC_HEAVY</code> is set to an absolute path to an executable wrapper, <code>ci_local.sh</code> runs under that machine lock. When <code>OJAS_MAC_HEAVY</code> is unset, it runs the gates directly without requiring an external <code>Lappi-decision</code> checkout. Set <code>OJAS_HEAVY_LOCK=off</code> to explicitly bypass a configured <code>OJAS_MAC_HEAVY</code> wrapper.
 </li>
 <li><code>MAC_HEAVY_MAX_LOAD</code> defaults to 12 and the lock&#39;s wait is 4 h, after which it exits 76 (<code>:36-37</code>).
 </li>
@@ -489,8 +457,6 @@ fmt.Printf(&#34;step %d loss %.4f\n&#34;, res.Step, res.Loss)</code></pre></div>
     <nav class="ref-toc" aria-label="On this page"><p>On this page</p><ol>
 <li><a href="#1-prerequisites">1. Prerequisites</a></li>
 <li><a href="#2-checkout-layout">2. Checkout layout</a></li>
-<li class="sub"><a href="#clone-and-check">Clone and check</a></li>
-<li class="sub"><a href="#why-ojas-cannot-build-from-a-git-worktree">Why ojas cannot build from a git worktree</a></li>
 <li><a href="#3-first-build-and-first-test">3. First build and first test</a></li>
 <li class="sub"><a href="#set-up-gate">Set-up gate</a></li>
 <li class="sub"><a href="#inner-loop-scriptsdev-fast-checksh">Inner loop: scripts/dev_fast_check.sh</a></li>

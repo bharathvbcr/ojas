@@ -1,0 +1,41 @@
+[advisories]
+version = 2
+# Schema v2 has no "warn" level for unmaintained crates. "all" makes any
+# unmaintained crate in the graph an error, transitive ones included: this
+# crate is linked into every host, so a dependency's dependency ships in
+# them too. The graph is six crates and passes; if one ever goes
+# unmaintained, the answer is an explicit, reasoned `ignore` entry, not a
+# narrower scope that stops looking.
+unmaintained = "all"
+# cargo-deny's default for a yanked crate is "warn", which exits 0: a locked
+# version its author pulled for a defect would pass the job. Deny it; the
+# answer to a yanked pin is to move the pin or add a reasoned `ignore` entry.
+yanked = "deny"
+
+[licenses]
+# v2 denies unlicensed crates by default (the old `unlicensed = "deny"`).
+version = 2
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Unicode-DFS-2016",
+]
+
+# libfuzzer-sys bundles LLVM's libFuzzer and is licensed
+# "(MIT OR Apache-2.0) AND NCSA". NCSA is permissive and OSI approved; the
+# exception is scoped to that one crate, which only the fuzz/ workspace links
+# and which never reaches libgusset.a, so the allow list above stays as it was.
+[[licenses.exceptions]]
+crate = "libfuzzer-sys"
+allow = ["NCSA"]
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# gusset-example (publish = false) depends on gusset by path with no version.
+# Path wildcards stay denied for any crate that could be published.
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

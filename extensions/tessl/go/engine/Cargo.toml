@@ -1,0 +1,31 @@
+[package]
+name = "tessl-go-engine"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.100"
+license = "MIT OR Apache-2.0"
+description = "Umbrella staticlib for the Go binding: Gusset plus tessl's EmbeddingGemma 2 C ABI. One archive per Go binary (R14)."
+publish = false
+
+# Not a member of any workspace of tessl's and not a package tessl depends on:
+# it is the one place gusset and tessl are linked together.
+[workspace]
+
+[lib]
+# cgo links `-lgusset`, so the archive must be libgusset.a whatever the package
+# is called (gusset docs/adoption.md step 1).
+name = "gusset"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+gusset_core = { package = "gusset", path = "../../../../ffi/gusset/crates/gusset" }
+tessl = { path = "../.." }
+
+[profile.release]
+codegen-units = 1
+# R2: catch_unwind cannot catch an abort; gusset's build.rs refuses `abort`.
+panic = "unwind"
+lto = "thin"
+
+[profile.dev]
+panic = "unwind"

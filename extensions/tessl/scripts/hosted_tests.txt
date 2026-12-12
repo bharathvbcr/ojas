@@ -1,0 +1,164 @@
+# Device-free cargo tests the hosted macOS job runs (scripts/hosted_tests.sh).
+# Derived by running the whole suite with the Metal device hidden (sandbox-exec denying
+# iokit-open) and keeping what passed; tests/hosted_selection.rs re-checks every `exact`
+# name from source. Kinds: bin NAME COUNT | bins COUNT | lib FILTER COUNT | exact lib|BIN NAME... |
+# ignored BIN NAME | outside BIN NAME. COUNT is the exact number of tests that must run; a
+# drop or an addition fails, and tests/hosted_completeness.rs (run by `outside`) finds the
+# tests this list does not select.
+
+# The sandbox must really hide the device before anything is trusted to run under it.
+ignored hosted_selection hosted_selection_has_no_device
+
+# Whole integration binaries: every test in them is device-free.
+bin audit_gemm_tiles 18
+bin bench_clip_2048_result 11
+bin bench_env_validation 2
+bin bench_paired_cli 35
+bin bench_attn_cli 1
+bin build_artifact_contract 2
+bin capi_contract 81
+bin ce_collapse_host 7
+bin check_kernel_ir_planted 6
+# Runs scripts/check_release_ready.sh in fixture git repos with a fake cargo and rustc.
+bin check_release_ready_script 55
+# Runs scripts/check_siblings.sh against fixture trees. Device-free, but slower
+# than its neighbours (~2 min): one case runs the real script over the real
+# checkout, which resolves two lockfiles with `cargo metadata`.
+bin check_siblings_script 7
+# Runs scripts/unittest_fixture_skips.sh on text and reads scripts/ci_local.sh as source.
+bin ci_local_python_stage 19
+bin config_json_parsers 33
+bin dialect_lint_script 12
+bin docs_name_real_tools 7
+bin embedgemma2_audio_fixtures 2
+bin embedgemma2_pre 5
+bin embedgemma2_tok_tiny 13
+bin embedgemma2_tok_batch 8
+bin gdn_fixtures 12
+bin fixture_manifests 15
+bin gdn_gates 22
+bin gdn_state 10
+bin go_link_frameworks 2
+bin host_access_ban 6
+bin hosted_selection 25
+bin hosted_tests_script 9
+bin i8_tile_walk_pin 12
+bin kernel_fast_math 15
+bin media_decode 21
+bin media_jpeg 13
+bin media_leaks 1
+bin adv_readers_attack 4
+bin media_open_regular 5
+bin media_resample 17
+bin media_yuv_exact 5
+bin media_resample_cr 10
+bin media_yuv_formats 5
+bin metallib_clean_time_script 18
+bin npy_hardening 4
+bin parser_mutation 13
+bin plot_results 59
+bin plot_results_go_overhead 7
+bin plot_results_resample 5
+bin reader_bounds 12
+bin qwen35_config 14
+bin qwen35_mlx_q4_layout 15
+bin qwen35_mlx_q4_adversarial 15
+bin relaxed_predicate 1
+bin results_report 24
+bin release_check 14
+bin safetensors 12
+bin timesfm3_host 7
+bin timesfm3_forecast_host 10
+bin shader_index_arithmetic 38
+# Runs go/engine/strip_bitcode.sh on archives built with clang -fembed-bitcode (needs Xcode's clang, ld, otool, libtool).
+bin strip_bitcode_script 9
+bin icb_flag_env 4
+bin bench_gemm_sweep_metallib 5
+bin ci_workflow_gates 6
+bin bench_gemm_sweep_cli 5
+bin gemm_parity 43
+bin kernel_coverage 64
+bin attn_tune 26
+bin scratch_guard 5
+bin bench_flash_attn_cli 6
+bin whisper_frontend 15
+
+# Device-free tests inside mixed files (the rest of each file needs a device).
+exact checkpoint_view a_directory_without_index_or_model_file_is_a_named_error a_fifo_or_directory_shard_is_refused_without_blocking a_huge_index_is_refused_quickly a_symlinked_shard_outside_the_directory_loads a_weight_map_file_that_is_missing_is_refused_at_open awkward_but_bare_shard_names_load_literally directory_with_both_an_index_and_a_model_file_follows_the_index duplicate_and_inconsistent_names_are_refused_at_open hostile_index_shapes_are_named_errors many_distinct_shards_that_exhaust_fds_fail_named_and_release one_file_under_two_spellings_is_refused_not_double_counted shard_names_that_are_not_bare_file_names_are_refused
+exact attention decode_chunk_constant_matches_the_shader every_attention_shader_binds_and_applies_the_fixed_kv_capacity every_rows_kernel_the_host_can_ask_for_exists every_single_query_dispatch_takes_the_kv_split exact_comparison_rejects_one_sided_nan_and_length_mismatch the_head_block_width_always_divides_the_head_count
+exact attn_prefill_bf16_tiles entry_names_spell_the_instantiated_geometry the_oracle_reproduces_a_two_key_row_by_hand
+exact attn_train reference_backward_is_the_derivative
+exact bench_qwen35_layers_cli a_later_bad_weights_flag_wins_over_nothing_and_a_later_bad_iters_still_refuses bad_flags_are_refused_before_any_gpu_work bad_weights_dirs_are_refused_before_any_gpu_work bad_weights_with_a_paired_lane_is_refused_before_any_gpu_work broken_and_directory_symlinked_safetensors_are_not_counted config_json_that_is_a_directory_is_refused_before_any_gpu_work directory_named_safetensors_and_unloadable_checkpoints_are_refused_before_any_gpu_work huge_iters_is_refused_before_any_gpu_work non_utf8_config_and_iters_forms_are_refused_before_any_gpu_work token_count_cap_boundary_and_odd_forms_are_refused_before_any_gpu_work token_counts_above_u32_are_refused_before_any_gpu_work unicode_and_spaced_weights_paths_are_refused_cleanly valid_config_with_corrupt_safetensors_is_refused_before_any_gpu_work attn_tiles_refuses_every_other_lane_and_the_model_options attn_tiles_refuses_iters_it_would_not_honour paired_attn_bf16_refuses_every_other_lane_and_iters
+exact bert_kernels the_config_parser_reads_both_families_and_refuses_what_it_cannot_run the_erfc_reference_matches_known_values
+exact capi_embedgemma2 a_null_model_handle_is_refused_by_every_entry freeing_a_null_handle_is_a_no_op loading_on_a_null_runtime_is_refused_and_leaves_out_null
+exact capi_embedgemma2_multimodal a_null_handle_is_refused_by_the_multimodal_entries loading_multimodal_on_a_null_runtime_is_refused_and_leaves_out_null
+exact capi_embedgemma2_media a_null_handle_is_refused_by_every_media_entry
+exact capi_embedgemma2_raw a_null_handle_is_refused_by_every_front_end_entry
+exact embedgemma2_segments mixed_sequence_is_the_tokenizers_ids_of_the_processors_whole_string mixed_sequence_ids_written_out a_video_alone_is_the_video_sequences mixed_sequence_refusals_are_named image_soft_tokens_are_what_preprocessing_makes audio_soft_tokens_are_the_towers_mask video_soft_tokens_are_what_preprocessing_makes
+exact embedgemma2_kernels attention_reference_matches_transformers config_reads_the_checkpoint config_refuses_what_the_forward_does_not_implement ple_reference_matches_transformers pool_reference_matches_transformers qkv_norm_rope_reference_matches_transformers rope_inv_freq_matches_the_models_tables
+exact encode_batch_characterize text_reader_answers_the_cached_real_configs the_three_readers_answer_as_recorded
+exact embedgemma2_audio_tiny the_bounds_bite
+exact embedgemma2_mm_tiny config_keeps_the_ids_and_the_builders_lay_out_the_processor_ids
+exact embedgemma2_video_tiny a_config_with_timestamps_on_is_read timestamped_video_sequence_is_the_tokenizers_ids_of_the_processors_text timestamped_video_sequences_are_refused_by_name video_sequence_is_the_processors_layout
+exact embedgemma2_vision_kernels plan_pooling_matches_the_dense_reference
+exact embedgemma2_vision_tiny config_reads_the_checkpoint config_refuses_what_the_forward_does_not_implement
+exact f16 f16_and_bf16_are_not_interchangeable host_conversion_round_trips_and_matches_known_bit_patterns host_round_trip_is_exact_for_representable_values
+exact fault_injection_script every_manifest_row_has_a_one_hunk_kernel_patch_and_real_tests the_driver_refuses_a_stale_patch_and_never_counts_a_run_that_did_not_run the_self_test_patch_is_stale_by_construction
+exact gdn_train the_reference_backward_is_the_derivative_of_its_forward the_reference_forward_is_the_transformers_recurrence
+exact gemm_batched stride_constructors_saturate_impossible_products_for_later_rejection
+exact gemm_flag_paths no_source_reads_a_retired_gemm_flag
+exact gemm_i8 pipeline_names_select_gemv_small_tile_and_wide_tile
+exact kv_safety kv_shader_and_host_capacity_abis_are_locked
+exact nn_runtime_ownership raw_buffer_runtime_check_is_canonical_and_precedes_capacity
+exact promoted_kernels promoted_list_matches_the_kernel_sources the_entry_point_parser_reads_declarations the_promoted_list_has_no_duplicates
+exact qkv_rope no_rms_eps_validator_admits_zero
+exact qwen35_bwd conv_reference_backward_is_the_derivative gate_reference_backward_is_the_derivative gated_rms_norm_reference_backward_is_the_derivative qk_norm_rope_reference_backward_is_the_derivative rms_norm_reference_backward_is_the_derivative
+exact qwen35_kernels gdn_reference_matches_transformers pack_linear_weights_rejects_overflowing_widths_and_skips_empty_rows rope_reference_matches_transformers
+exact qwen35_model mamba_ssm_dtype_other_than_float32_is_refused_at_the_config nonzero_attention_dropout_is_refused_at_the_config the_real_2b_config_shape_still_loads q4_checkpoint_gate_fails_closed_when_the_checkpoint_is_missing logit_dev_identical_rows_are_exact logit_dev_one_flipped_argmax_is_one_miss_with_positive_kl logit_dev_nan_and_inf_never_pass_a_bound logit_dev_within_rel_is_false_for_nan_and_inf_operands logit_dev_nan_in_the_last_element_is_not_skipped_by_max logit_dev_zero_reference_scale_only_matches_exactly logit_dev_shape_mismatch_panics logit_dev_vocab_not_dividing_len_panics ear_matches_a_hand_computed_two_row_case ear_of_identical_logits_is_one_and_nonfinite_never_clears ear_k_beyond_the_vocab_panics logit_dev_empty_panics
+exact stress_trim_concurrency stress_concurrent_budget_charges_under_high_contention
+exact tune_rigs_refuse_missing_variants every_rig_that_flags_drift_exits_3
+exact empirical_challenge_m2 challenge_adamw_scalar_bit_identity_across_boundary_parameters challenge_adamw_scalars_memory_layout_alignment_with_metal_header challenge_safetensors_parser_bounds_and_adversarial_rejection challenge_npy_parser_bounds_and_framing_rejection
+
+# Unit tests of the src/bin targets (bench drivers, probes, and bench common::tests):
+# every one of them is device-free. One cargo invocation, counted as a total.
+bins 533
+
+# Library tests.
+lib ab_flags::tests:: 15
+lib embedgemma2::tests:: 14
+lib embedgemma2_vision::tests:: 8
+lib embedgemma2_audio::tests:: 9
+lib embedgemma2_pre::tests:: 24
+lib embedgemma2_tok::tests:: 7
+lib emeans::tests:: 6
+lib gemm::coop_tile_select:: 4
+lib gemm::small_m_select:: 4
+lib par_batch::tests:: 6
+lib media:: 19
+lib bounded_file::tests:: 15
+lib runtime::metallib_read_tests:: 6
+lib parser_mutation:: 18
+lib pool_ledger::tests:: 11
+lib qwen35::tests:: 6
+lib qwen35_bwd::layout_tests:: 2
+# Only this one of dequant_affine's tests is device-free (the goldens' corners and host-model tallies); the rest use the GPU.
+exact dequant_affine every_golden_holds_its_corners_and_the_host_models_match_the_tallies
+exact lib encode_batch::tests::batch_shape_refusals_in_order
+exact lib gdn_train::tests::the_chunked_workspace_bytes_follow_the_key_heads
+lib runtime::alloc_failure_tests:: 3
+lib runtime::drop_wait_tests:: 1
+lib runtime::timestamp_decode_tests:: 3
+# Only these source-order pins of runtime::pool_ledger_tests:: are device-free; the rest open a device.
+exact lib runtime::pool_ledger_tests::commit_m4_clears_cb_open_only_after_event_value_covers_the_submit runtime::pool_ledger_tests::commit_m4_has_no_failure_point_between_ending_the_buffer_and_clearing_cb_open runtime::pool_ledger_tests::commit_m4_has_no_failure_point_between_the_submit_and_the_in_flight_record runtime::pool_ledger_tests::ensure_m4_cb_open_has_no_rust_failure_point_between_begin_and_install
+lib conv::extent_tests:: 2
+lib shared::tests:: 4
+# Only this one of shared_buf::tests:: 14 is device-free; the rest open a device,
+# so this is named rather than taken as a module.
+exact lib shared_buf::tests::the_core_and_its_errors_are_send_and_sync
+lib sq_norm::tests:: 2
+lib dispatch_stamps::counter_tests:: 8
+exact lib cb_replay::tests::api_gap_survey_names_mtl4_and_icb cb_replay::tests::ledger_recycles_an_in_flight_slot_instead_of_wedging cb_replay::tests::mark_live_step_advances_ping_pong cb_replay::tests::not_wired_message_names_every_surveyed_gap cb_replay::tests::note_layer_live_replay_is_not_counted_as_a_tape_replay cb_replay::tests::on_gpu_complete_does_not_discard_an_open_recording cb_replay::tests::ping_pong_record_ready_dry_replay cb_replay::tests::try_replay_not_wired_by_default cb_replay::tests::try_replay_ready_not_wired_after_live decode_icb::tests::a_nested_nop_guard_restores_its_parent decode_icb::tests::binder_encode_nop_does_not_cross_thread_boundaries decode_icb::tests::decode_icb_flag_default_off gemm::tests::bf16_parallel_split_k_width_follows_the_threadgroup_count gemm::tests::few_tile_long_k_tn_takes_parallel_partitions gemm::tests::long_k_nn_with_a_large_b_takes_k_partitions gemm::tests::parity_metric_rejects_nonfinite_and_length_mismatch icb_smoke::tests::icb_smoke_flag_default_off nn::tests::static_attention_entry_names_match_the_kernel_naming_scheme runtime::lifetime_event_tests::a_lifetime_event_above_what_was_submitted_is_a_violation runtime::tests::feedback_wait_returns_at_once_when_the_callback_already_ran runtime::tests::feedback_wait_sees_a_failure_reported_from_another_thread runtime::tests::feedback_wait_wakes_on_the_callback_not_on_a_poll_tick runtime::tests::feedback_wait_without_a_callback_gives_up_at_the_limit tensor::contract_tests::bf16_preserves_special_values_and_ties tensor::contract_tests::gpu_matching_bf16_cast_canonicalises_nan_and_flushes_subnormals
+
+# Runs after the sandboxed entries, without the sandbox (it launches sandboxed children
+# itself): every test that passes with the device hidden must be selected above.
+outside hosted_completeness every_device_free_test_is_on_the_hosted_manifest

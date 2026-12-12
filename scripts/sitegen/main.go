@@ -1724,9 +1724,6 @@ func parseCapabilities(b []byte, name string) (*capabilitiesData, error) {
 	if c.Attention.MetalCausalMaxHeadDim <= 0 || c.Attention.MetalGeneralMaxHeadDim <= 0 || c.Attention.WgpuMaxHeadDim <= 0 {
 		return nil, fmt.Errorf("%s: attention max head dims must be positive", name)
 	}
-	if len(c.Siblings) == 0 {
-		return nil, fmt.Errorf("%s: siblings must list required workspace path dependencies", name)
-	}
 	for _, s := range c.Siblings {
 		if s.Name == "" || s.CheckoutPath == "" || s.Repo == "" {
 			return nil, fmt.Errorf("%s: sibling entry has empty name, checkout_path, or repo", name)
