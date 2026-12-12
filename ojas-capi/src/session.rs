@@ -380,6 +380,81 @@ pub fn session_count() -> usize {
     lock().sessions.len()
 }
 
+/// Point-in-time host heap and GPU device memory telemetry for this worker
+/// process, suitable for streaming over a supervised `gusset/ipc` control
+/// channel. Never opens a new GPU device and never blocks on a busy session
+/// lock (`try_lock` only), so a wedged GPU op cannot stall telemetry.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MemoryTelemetry {
+    pub host_heap_live_bytes: u64,
+    pub host_heap_peak_bytes: u64,
+    pub metal_allocated_bytes: u64,
+    pub metal_peak_allocated_bytes: u64,
+    pub metal_recommended_working_set_bytes: u64,
+    pub metal_pool_cache_bytes: u64,
+    pub wgpu_reserved_bytes: u64,
+    pub wgpu_pool_cache_bytes: u64,
+    pub wgpu_drops_parked: u64,
+    pub wgpu_drops_timed_out: u64,
+    pub active_sessions: u32,
+}
+
+/// Collect live host heap (`gusset::Counting`), `MetalMemory`, `WgpuMemory`,
+/// and `ojas_wgpu::DropStats` from this process without opening a new GPU
+/// context or waiting on any session mutex.
+pub fn memory_telemetry() -> MemoryTelemetry {
+    let alloc = gusset::get_alloc_stats();
+    let drops = ojas_wgpu::drop_stats();
+    let mut out = MemoryTelemetry {
+        host_heap_live_bytes: alloc.live_bytes as u64,
+        host_heap_peak_bytes: alloc.peak_bytes as u64,
+        wgpu_drops_parked: drops.parked as u64,
+        wgpu_drops_timed_out: drops.timed_out,
+        ..MemoryTelemetry::default()
+    };
+
+    let sessions: Vec<Session> = {
+        let table = lock();
+        out.active_sessions = u32::try_from(table.sessions.len()).unwrap_or(u32::MAX);
+        table.sessions.values().cloned().collect()
+    };
+
+    for session in sessions {
+        let Ok(guard) = session.state.try_lock() else {
+            continue;
+        };
+        match &guard.engine {
+            crate::model::Engine::Cpu(_) | crate::model::Engine::External(_) => {}
+            #[cfg(target_os = "macos")]
+            crate::model::Engine::Metal(model) => {
+                if let Ok(m) = model.backend.inner().memory() {
+                    // Metal's allocated/peak/working-set are process-wide on
+                    // MTLDevice, so take max rather than summing across sessions.
+                    out.metal_allocated_bytes = out.metal_allocated_bytes.max(m.allocated);
+                    out.metal_peak_allocated_bytes =
+                        out.metal_peak_allocated_bytes.max(m.peak_allocated);
+                    out.metal_recommended_working_set_bytes = out
+                        .metal_recommended_working_set_bytes
+                        .max(m.recommended_working_set);
+                    out.metal_pool_cache_bytes = out.metal_pool_cache_bytes.saturating_add(
+                        m.pool_cache_cap.saturating_add(m.mem_cap.saturating_mul(2)),
+                    );
+                }
+            }
+            crate::model::Engine::Wgpu(model) => {
+                let m = model.backend.inner().context().memory();
+                if let Some(reserved) = m.reserved_bytes {
+                    out.wgpu_reserved_bytes = out.wgpu_reserved_bytes.saturating_add(reserved);
+                }
+                out.wgpu_pool_cache_bytes =
+                    out.wgpu_pool_cache_bytes.saturating_add(m.pool_cache_cap);
+            }
+        }
+    }
+
+    out
+}
+
 pub fn clear_sessions() {
     lock().sessions.clear();
 }
