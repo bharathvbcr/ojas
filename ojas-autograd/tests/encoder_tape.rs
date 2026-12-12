@@ -15,7 +15,7 @@
 use ojas_test_support::vals::vals_unit as vals;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use ojas_autograd::{central_diff, gradients_match, Tape, Var};
+use ojas_autograd::{central_diff, gradients_match, Grad, Tape, Var};
 use ojas_core::{
     erf_f64, forward_backend_methods, AffineGrad, Backend, BackendCore, BackendFloat, BackendInt,
     BackendModule, Budget, Numerics, OjasError, Tensor,
@@ -150,10 +150,13 @@ fn the_tape_chains_the_encoder_backwards() {
     let v = leaves(&mut tape, &k);
     let z = net(&mut tape, &v);
     assert_eq!(tape.value(z).unwrap().shape(), &[2, TOKENS, OUT]);
-    tape.backward(z).unwrap();
+    let ones = ones_like(&be, tape.value(z).unwrap());
+    tape.backward_with_grad(z, ones).unwrap();
     for ((var, want), name) in v.iter().zip(&want).zip(NAMES) {
         let got = tape
             .grad(*var)
+            .unwrap()
+            .present()
             .unwrap_or_else(|| panic!("{name} takes a gradient"));
         assert_eq!(got.shape(), want.shape(), "{name}");
         assert_eq!(bits(got), bits(want), "{name}");
@@ -168,9 +171,14 @@ fn a_checkpointed_encoder_segment_gives_the_same_bits() {
     let mut tape = Tape::new(be.clone());
     let v = leaves(&mut tape, &k);
     let out = tape.checkpoint(|t| Ok(vec![net(t, &v)])).unwrap();
-    tape.backward(out[0]).unwrap();
+    let ones = ones_like(&be, tape.value(out[0]).unwrap());
+    tape.backward_with_grad(out[0], ones).unwrap();
     for ((var, want), name) in v.iter().zip(&want).zip(NAMES) {
-        assert_eq!(bits(tape.grad(*var).unwrap()), bits(want), "{name}");
+        assert_eq!(
+            bits(tape.grad(*var).unwrap().present().unwrap()),
+            bits(want),
+            "{name}"
+        );
     }
 }
 
@@ -184,11 +192,16 @@ fn a_frozen_weight_takes_no_gradient_and_the_rest_do() {
     let mut v = leaves(&mut tape, &k);
     v[1] = frozen;
     let z = net(&mut tape, &v);
-    tape.backward(z).unwrap();
-    assert!(tape.grad(frozen).is_none());
+    let ones = ones_like(&be, tape.value(z).unwrap());
+    tape.backward_with_grad(z, ones).unwrap();
+    assert!(matches!(tape.grad(frozen).unwrap(), Grad::Frozen));
     for (i, name) in NAMES.iter().enumerate() {
         if i != 1 {
-            assert_eq!(bits(tape.grad(v[i]).unwrap()), bits(&want[i]), "{name}");
+            assert_eq!(
+                bits(tape.grad(v[i]).unwrap().present().unwrap()),
+                bits(&want[i]),
+                "{name}"
+            );
         }
     }
 }
@@ -275,7 +288,8 @@ fn counted(frozen: &[usize]) -> (Tape<Counting>, [Var; 8], [Tensor; 8]) {
         v[i] = tape.frozen_leaf(k.all()[i].clone()).unwrap();
     }
     let z = net(&mut tape, &v);
-    tape.backward(z).unwrap();
+    let ones = ones_like(&be, tape.value(z).unwrap());
+    tape.backward_with_grad(z, ones).unwrap();
     (tape, v, want)
 }
 
@@ -288,10 +302,14 @@ fn a_frozen_weight_forms_no_weight_gradient() {
     let be = tape.backend();
     assert_eq!(be.full.load(Ordering::SeqCst), 0, "dW was formed");
     assert_eq!(be.input_only.load(Ordering::SeqCst), 1);
-    assert!(tape.grad(v[1]).is_none());
+    assert!(matches!(tape.grad(v[1]).unwrap(), Grad::Frozen));
     for (i, name) in NAMES.iter().enumerate() {
         if i != 1 {
-            assert_eq!(bits(tape.grad(v[i]).unwrap()), bits(&want[i]), "{name}");
+            assert_eq!(
+                bits(tape.grad(v[i]).unwrap().present().unwrap()),
+                bits(&want[i]),
+                "{name}"
+            );
         }
     }
     // A trainable weight takes the full backward, once.
@@ -304,7 +322,10 @@ fn a_frozen_weight_forms_no_weight_gradient() {
         ),
         (1, 0)
     );
-    assert_eq!(bits(tape.grad(v[1]).unwrap()), bits(&want[1]));
+    assert_eq!(
+        bits(tape.grad(v[1]).unwrap().present().unwrap()),
+        bits(&want[1])
+    );
 }
 
 #[test]
@@ -318,10 +339,13 @@ fn a_frozen_weight_and_bias_form_neither_gradient() {
         ),
         (0, 1)
     );
-    assert!(tape.grad(v[1]).is_none() && tape.grad(v[2]).is_none());
+    assert!(
+        matches!(tape.grad(v[1]).unwrap(), Grad::Frozen)
+            && matches!(tape.grad(v[2]).unwrap(), Grad::Frozen)
+    );
     for i in [0, 3, 4, 5, 6, 7] {
         assert_eq!(
-            bits(tape.grad(v[i]).unwrap()),
+            bits(tape.grad(v[i]).unwrap().present().unwrap()),
             bits(&want[i]),
             "{}",
             NAMES[i]
@@ -343,10 +367,16 @@ fn a_frozen_weight_past_the_broadcast_rank_still_gives_the_bias_gradient() {
     let (vx, vb) = (tape.leaf(x).unwrap(), tape.leaf(b).unwrap());
     let vw = tape.frozen_leaf(w).unwrap();
     let y = tape.linear_bias(vx, vw, vb).unwrap();
-    tape.backward(y).unwrap();
-    assert!(tape.grad(vw).is_none());
-    assert_eq!(bits(tape.grad(vx).unwrap()), bits(&full.input));
-    assert_eq!(bits(tape.grad(vb).unwrap()), bits(&full.bias));
+    tape.backward_with_grad(y, g).unwrap();
+    assert!(matches!(tape.grad(vw).unwrap(), Grad::Frozen));
+    assert_eq!(
+        bits(tape.grad(vx).unwrap().present().unwrap()),
+        bits(&full.input)
+    );
+    assert_eq!(
+        bits(tape.grad(vb).unwrap().present().unwrap()),
+        bits(&full.bias)
+    );
 }
 
 /// The channel branch of a neck: LayerNorm2d -> GELU -> plus a `[C, 1, 1]`
@@ -379,16 +409,25 @@ fn the_tape_chains_the_channel_layer_norm_backward() {
     let mut tape = Tape::new(be.clone());
     let v = [&x, &g, &b, &q].map(|t| tape.leaf(t.clone()).unwrap());
     let z = neck(&mut tape, &v);
-    tape.backward(z).unwrap();
+    let ones = ones_like(&be, tape.value(z).unwrap());
+    tape.backward_with_grad(z, ones).unwrap();
     for (var, want) in v.iter().zip(&want) {
-        assert_eq!(bits(tape.grad(*var).unwrap()), bits(want));
+        assert_eq!(
+            bits(tape.grad(*var).unwrap().present().unwrap()),
+            bits(want)
+        );
     }
     let mut tape = Tape::new(be.clone());
     let v = [&x, &g, &b, &q].map(|t| tape.leaf(t.clone()).unwrap());
     let out = tape.checkpoint(|t| Ok(vec![neck(t, &v)])).unwrap();
-    tape.backward(out[0]).unwrap();
+    let ones = ones_like(&be, tape.value(out[0]).unwrap());
+    tape.backward_with_grad(out[0], ones).unwrap();
     for (var, want) in v.iter().zip(&want) {
-        assert_eq!(bits(tape.grad(*var).unwrap()), bits(want), "checkpointed");
+        assert_eq!(
+            bits(tape.grad(*var).unwrap().present().unwrap()),
+            bits(want),
+            "checkpointed"
+        );
     }
 }
 
@@ -410,10 +449,10 @@ fn a_node_used_through_two_broadcast_shapes_sums_its_gradients() {
     let a = tape.broadcast_mul(vx, vp).unwrap();
     let c = tape.broadcast_mul(vx, vq).unwrap();
     let z = tape.broadcast_add(a, c).unwrap();
-    tape.backward(z).unwrap();
-    assert_eq!(bits(tape.grad(vx).unwrap()), bits(&gx));
-    assert_eq!(bits(tape.grad(vp).unwrap()), bits(&gp));
-    assert_eq!(bits(tape.grad(vq).unwrap()), bits(&gq));
+    tape.backward_with_grad(z, ones).unwrap();
+    assert_eq!(bits(tape.grad(vx).unwrap().present().unwrap()), bits(&gx));
+    assert_eq!(bits(tape.grad(vp).unwrap().present().unwrap()), bits(&gp));
+    assert_eq!(bits(tape.grad(vq).unwrap().present().unwrap()), bits(&gq));
 }
 
 #[test]
@@ -424,12 +463,12 @@ fn a_scale_passes_its_gradient_through_times_the_scale() {
     let vx = tape.leaf(x.clone()).unwrap();
     let y = tape.scale(vx, 0.37).unwrap();
     let z = tape.scale(y, -2.5).unwrap();
-    tape.backward(z).unwrap();
     let ones = ones_like(&be, &x);
+    tape.backward_with_grad(z, ones.clone()).unwrap();
     let want = be
         .scale_forward(&be.scale_forward(&ones, -2.5).unwrap(), 0.37)
         .unwrap();
-    assert_eq!(bits(tape.grad(vx).unwrap()), bits(&want));
+    assert_eq!(bits(tape.grad(vx).unwrap().present().unwrap()), bits(&want));
 }
 
 // ---- gradcheck against an f64 forward ----
@@ -488,7 +527,8 @@ fn the_tapes_encoder_gradients_match_central_differences() {
     let mut tape = Tape::new(be.clone());
     let v = leaves(&mut tape, &k);
     let z = net(&mut tape, &v);
-    tape.backward(z).unwrap();
+    let ones = ones_like(&be, tape.value(z).unwrap());
+    tape.backward_with_grad(z, ones).unwrap();
     let flat: Vec<f64> = k
         .all()
         .iter()
@@ -498,7 +538,13 @@ fn the_tapes_encoder_gradients_match_central_differences() {
     let numeric = central_diff(&flat, 1e-6, |p| Ok(block_f64(p))).unwrap();
     let mut at = 0;
     for (var, name) in v.iter().zip(NAMES) {
-        let got = tape.grad(*var).unwrap().to_f32_vec().unwrap();
+        let got = tape
+            .grad(*var)
+            .unwrap()
+            .present()
+            .unwrap()
+            .to_f32_vec()
+            .unwrap();
         gradients_match(&got, &numeric[at..at + got.len()], 2e-4, 2e-3)
             .unwrap_or_else(|e| panic!("{name}: {e}"));
         at += got.len();
@@ -514,7 +560,7 @@ fn a_record_the_backend_refuses_pushes_nothing() {
     let a = tape.leaf(tensor(&be, 41, &[2, 3])).unwrap();
     let b = tape.leaf(tensor(&be, 42, &[4])).unwrap();
     let w = tape.leaf(tensor(&be, 43, &[7])).unwrap();
-    let before = |tape: &Tape<CpuBackend>| tape.value(Var(3)).is_err();
+    let before = |tape: &Tape<CpuBackend>| tape.len() == 3;
     assert!(before(&tape));
     let shape = |r: Result<Var, OjasError>, op: &str| match r {
         Err(OjasError::Shape { op: named, .. }) => assert_eq!(named, op),
@@ -538,7 +584,8 @@ fn a_record_the_backend_refuses_pushes_nothing() {
     }
     assert!(before(&tape), "a refused record pushed a node");
     // A variable that is not on this tape.
-    let ghost = Var(99);
+    let mut other = Tape::new(be.clone());
+    let ghost = other.leaf(tensor(&be, 99, &[2, 3])).unwrap();
     for r in [
         tape.gelu_erf(ghost),
         tape.softmax(ghost),

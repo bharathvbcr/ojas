@@ -26,7 +26,12 @@ fn cpu() -> CpuBackend {
 }
 
 fn grad_bits(tape: &Tape<CpuBackend>, var: Var) -> Option<Vec<u32>> {
-    tape.grad(var).map(|g| bits(&host(g)))
+    tape.grad(var).unwrap().present().map(|g| bits(&host(g)))
+}
+
+fn ones_for(tape: &Tape<CpuBackend>, var: Var) -> ojas_core::Tensor {
+    let v = tape.value(var).unwrap();
+    t(&vec![1.0; v.num_elements().unwrap()], v.shape())
 }
 
 type Grads = (
@@ -55,7 +60,8 @@ fn linear_run(frozen_x: bool, frozen_w: bool) -> Grads {
     let other = tape.leaf(t(&pattern(3 * 5, 3, 1.0), &[3, 5])).unwrap();
     let y = tape.linear(x, w).unwrap();
     let z = tape.linear(y, other).unwrap();
-    tape.backward(z).unwrap();
+    let ones = ones_for(&tape, z);
+    tape.backward_with_grad(z, ones).unwrap();
     (
         grad_bits(&tape, x),
         grad_bits(&tape, w),
@@ -104,7 +110,8 @@ fn bias_run(x_shape: &[usize], frozen: [bool; 3]) -> Grads {
     // operands are frozen.
     let other = tape.leaf(t(&pattern(3 * 5, 4, 1.0), &[3, 5])).unwrap();
     let z = tape.linear(y, other).unwrap();
-    tape.backward(z).unwrap();
+    let ones = ones_for(&tape, z);
+    tape.backward_with_grad(z, ones).unwrap();
     (
         grad_bits(&tape, x),
         grad_bits(&tape, w),
@@ -189,7 +196,8 @@ fn bn_run(frozen: [bool; 3]) -> BnGrads {
         .frozen_leaf(t(&pattern(3 * 2 * 4, 9, 1.0), &[3, 2, 2, 2]))
         .unwrap();
     let loss = tape.mul(y, c).unwrap();
-    tape.backward(loss).unwrap();
+    let ones = ones_for(&tape, loss);
+    tape.backward_with_grad(loss, ones).unwrap();
     (
         grad_bits(&tape, x),
         grad_bits(&tape, w),
@@ -268,8 +276,9 @@ fn reference_run(checkpointed: bool) -> (Vec<u32>, Vec<f32>, Vec<f32>) {
     };
     assert_eq!(tape.value(s).unwrap().shape(), [5].as_slice());
     let value = host(tape.value(s).unwrap());
-    tape.backward(s).unwrap();
-    let grad = host(tape.grad(x).unwrap());
+    let ones = ones_for(&tape, s);
+    tape.backward_with_grad(s, ones).unwrap();
+    let grad = host(tape.grad(x).unwrap().present().unwrap());
     (bits(&grad), value, grad)
 }
 
@@ -322,7 +331,7 @@ fn a_refused_op_leaves_the_tape_as_it_was() {
     ));
     // Nothing was recorded for either: the next variable is the next index.
     let y = tape.tanh(x).unwrap();
-    assert_eq!(y.0, x.0 + 1);
+    assert_eq!(y.index(), x.index() + 1);
     let one = tape.leaf(t(&[1.0, 2.0], &[1, 2, 1, 1])).unwrap();
     let c = tape.leaf(t(&[1.0; 2], &[2])).unwrap();
     let refused = tape.batch_norm2d(
@@ -343,9 +352,14 @@ fn a_refused_op_leaves_the_tape_as_it_was() {
         })
     ));
     let z = tape.tanh(y).unwrap();
-    assert_eq!(z.0, one.0 + 2, "the refused batch_norm2d recorded nothing");
-    tape.backward(z).unwrap();
-    assert!(tape.grad(x).is_some());
+    assert_eq!(
+        z.index(),
+        one.index() + 2,
+        "the refused batch_norm2d recorded nothing"
+    );
+    let ones = ones_for(&tape, z);
+    tape.backward_with_grad(z, ones).unwrap();
+    assert!(matches!(tape.grad(x), Ok(ojas_autograd::Grad::Present(_))));
 }
 
 #[test]
@@ -355,14 +369,22 @@ fn a_stale_variable_after_clear_is_a_typed_error_and_the_tape_computes_the_same_
         let x = tape.leaf(t(&pattern(12, 1, 1.0), &[3, 4])).unwrap();
         let h = tape.tanh(x).unwrap();
         let m = tape.reduce_mean(h, 0).unwrap();
-        tape.backward(m).unwrap();
-        (x, h, m, bits(&host(tape.grad(x).unwrap())))
+        let ones = ones_for(tape, m);
+        tape.backward_with_grad(m, ones).unwrap();
+        (
+            x,
+            h,
+            m,
+            bits(&host(tape.grad(x).unwrap().present().unwrap())),
+        )
     };
     let (x, h, m, first) = run(&mut tape);
     tape.clear();
-    for stale in [x, h, m, Var(1000)] {
+    let mut other = Tape::new(cpu());
+    let foreign = other.leaf(t(&[1.0], &[1])).unwrap();
+    for stale in [x, h, m, foreign] {
         assert!(tape.value(stale).is_err(), "{stale:?}");
-        assert!(tape.grad(stale).is_none(), "{stale:?}");
+        assert!(tape.grad(stale).is_err(), "{stale:?}");
     }
     let named = |got: Result<Var, OjasError>, op: &str| match got {
         Err(OjasError::OutOfRange { op: named, .. }) => assert_eq!(named, op),

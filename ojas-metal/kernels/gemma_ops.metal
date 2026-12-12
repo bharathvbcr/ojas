@@ -220,9 +220,39 @@ kernel void ojas_l2_normalize_fwd(
         const float v = gemma_bf16(x[at + c]);
         sum_sq = gemma_bf16(sum_sq + gemma_bf16(v * v));
     }
-    const float inv = precise::divide(1.0f, max(precise::sqrt(sum_sq), eps));
+    if (isfinite(sum_sq)) {
+        const float inv = precise::divide(1.0f, max(precise::sqrt(sum_sq), eps));
+        for (uint c = 0u; c < dim; ++c) {
+            out[at + c] = x[at + c] * inv;
+        }
+        return;
+    }
+    float m = 0.0f;
     for (uint c = 0u; c < dim; ++c) {
-        out[at + c] = x[at + c] * inv;
+        m = max(m, fabs(x[at + c]));
+    }
+    if (!isfinite(m) || !(m > 0.0f)) {
+        device uint *ob = (device uint *)out;
+        for (uint c = 0u; c < dim; ++c) {
+            ob[at + c] = 0x7fc00000u;
+        }
+        return;
+    }
+    float sum_sq_u = 0.0f;
+    for (uint c = 0u; c < dim; ++c) {
+        const float u = gemma_bf16(precise::divide(x[at + c], m));
+        sum_sq_u = gemma_bf16(sum_sq_u + gemma_bf16(u * u));
+    }
+    if (!isfinite(sum_sq_u)) {
+        device uint *ob = (device uint *)out;
+        for (uint c = 0u; c < dim; ++c) {
+            ob[at + c] = 0x7fc00000u;
+        }
+        return;
+    }
+    const float inv_u = precise::divide(1.0f, max(precise::sqrt(sum_sq_u), precise::divide(eps, m)));
+    for (uint c = 0u; c < dim; ++c) {
+        out[at + c] = precise::divide(x[at + c], m) * inv_u;
     }
 }
 
@@ -251,8 +281,68 @@ kernel void ojas_l2_normalize_bwd(
             sum_sq += v * v;
         }
     }
-    const float norm = precise::sqrt(sum_sq);
-    if (!(norm > eps)) {
+    if (isfinite(sum_sq)) {
+        const float norm = precise::sqrt(sum_sq);
+        if (!(norm > eps)) {
+            for (uint c = 0u; c < dim; ++c) {
+                const float d = g[at + c] / eps;
+                out[at + c] = d;
+                if (!isfinite(d)) gemma_flag(st, GEMMA_ST_OUT);
+            }
+            return;
+        }
+        float dot = 0.0f;
+        if (bf16_acc != 0u) {
+            for (uint c = 0u; c < dim; ++c) {
+                const float y = gemma_bf16(x[at + c] / norm);
+                const float gv = gemma_bf16(g[at + c]);
+                dot = gemma_bf16(dot + gemma_bf16(y * gv));
+            }
+        } else {
+            for (uint c = 0u; c < dim; ++c) dot += (x[at + c] / norm) * g[at + c];
+        }
+        for (uint c = 0u; c < dim; ++c) {
+            const float d = (g[at + c] - (x[at + c] / norm) * dot) / norm;
+            out[at + c] = d;
+            if (!isfinite(d)) gemma_flag(st, GEMMA_ST_OUT);
+        }
+        return;
+    }
+    float m = 0.0f;
+    for (uint c = 0u; c < dim; ++c) {
+        m = max(m, fabs(x[at + c]));
+    }
+    if (!isfinite(m) || !(m > 0.0f)) {
+        gemma_flag(st, GEMMA_ST_OUT);
+        device uint *ob = (device uint *)out;
+        for (uint c = 0u; c < dim; ++c) {
+            ob[at + c] = 0x7fc00000u;
+        }
+        return;
+    }
+    float sum_sq_u = 0.0f;
+    if (bf16_acc != 0u) {
+        for (uint c = 0u; c < dim; ++c) {
+            const float u = gemma_bf16(precise::divide(x[at + c], m));
+            sum_sq_u = gemma_bf16(sum_sq_u + gemma_bf16(u * u));
+        }
+    } else {
+        for (uint c = 0u; c < dim; ++c) {
+            const float u = precise::divide(x[at + c], m);
+            sum_sq_u += u * u;
+        }
+    }
+    if (!isfinite(sum_sq_u)) {
+        gemma_flag(st, GEMMA_ST_OUT);
+        device uint *ob = (device uint *)out;
+        for (uint c = 0u; c < dim; ++c) {
+            ob[at + c] = 0x7fc00000u;
+        }
+        return;
+    }
+    const float norm_u = precise::sqrt(sum_sq_u);
+    const float eps_u = precise::divide(eps, m);
+    if (!(norm_u > eps_u)) {
         for (uint c = 0u; c < dim; ++c) {
             const float d = g[at + c] / eps;
             out[at + c] = d;
@@ -263,15 +353,19 @@ kernel void ojas_l2_normalize_bwd(
     float dot = 0.0f;
     if (bf16_acc != 0u) {
         for (uint c = 0u; c < dim; ++c) {
-            const float y = gemma_bf16(x[at + c] / norm);
+            const float y = gemma_bf16(precise::divide(precise::divide(x[at + c], m), norm_u));
             const float gv = gemma_bf16(g[at + c]);
             dot = gemma_bf16(dot + gemma_bf16(y * gv));
         }
     } else {
-        for (uint c = 0u; c < dim; ++c) dot += (x[at + c] / norm) * g[at + c];
+        for (uint c = 0u; c < dim; ++c) {
+            const float y = precise::divide(precise::divide(x[at + c], m), norm_u);
+            dot += y * g[at + c];
+        }
     }
     for (uint c = 0u; c < dim; ++c) {
-        const float d = (g[at + c] - (x[at + c] / norm) * dot) / norm;
+        const float y = precise::divide(precise::divide(x[at + c], m), norm_u);
+        const float d = precise::divide(precise::divide(g[at + c] - y * dot, norm_u), m);
         out[at + c] = d;
         if (!isfinite(d)) gemma_flag(st, GEMMA_ST_OUT);
     }

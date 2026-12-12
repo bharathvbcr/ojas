@@ -236,6 +236,46 @@ fn an_empty_slot_is_unfilled_after_the_stored_entries_are_read() {
     }
 }
 
+#[test]
+fn sq_norm_scanned_matches_sq_norm_bit_for_bit_and_orders_unfilled_before_nonfinite() {
+    let backend = cpu();
+    // 1. Finite multi-entry bank (with zero markers): sq_norm_scanned == sq_norm bit for bit.
+    let grads = &cases()[0];
+    let mut bank = bank_of(&backend, grads);
+    let direct = bank.sq_norm(&backend).unwrap();
+    let scanned = bank.sq_norm_scanned(&backend).unwrap();
+    assert_eq!(scanned.to_bits(), direct.to_bits());
+
+    // 2. NonFinite on a filled entry before an empty slot: Unfilled is reported by scan()
+    //    (because scan() reports Unfilled on empty slots before sq_norm_scanned checks non_finite).
+    let entries = (0..3)
+        .map(|i| BankEntry {
+            name: format!("e{i}"),
+            shape: vec![2],
+        })
+        .collect();
+    let mut bank = AdapterBank::new(entries).unwrap();
+    let nan_t = Tensor::from_f32(&[1.0, f32::NAN], &[2], backend.budget()).unwrap();
+    let ok_t = Tensor::from_f32(&[1.0, 2.0], &[2], backend.budget()).unwrap();
+    bank.accumulate(&backend, 0, BankMode::Overwrite, nan_t)
+        .unwrap();
+    // Entry 1 left empty; entry 2 filled.
+    bank.accumulate(&backend, 2, BankMode::Overwrite, ok_t.clone())
+        .unwrap();
+    assert!(matches!(
+        bank.sq_norm_scanned(&backend),
+        Err(BankError::Unfilled { entry: 1, .. })
+    ));
+
+    // Once entry 1 is filled, sq_norm_scanned reports NonFinite on entry 0.
+    bank.accumulate(&backend, 1, BankMode::Overwrite, ok_t)
+        .unwrap();
+    assert!(matches!(
+        bank.sq_norm_scanned(&backend),
+        Err(BankError::NonFinite { entry: 0, .. })
+    ));
+}
+
 #[cfg(target_os = "macos")]
 mod on_metal {
     use super::*;

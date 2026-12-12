@@ -8,7 +8,7 @@
 mod common;
 
 use common::{bits, data};
-use ojas_autograd::Tape;
+use ojas_autograd::{Grad, Tape};
 use ojas_core::{BackendCore, BackendModule, Budget, Numerics, OjasError, Tensor};
 use ojas_cpu::CpuBackend;
 use ojas_test_support::refusal::expect_refusal;
@@ -18,6 +18,11 @@ const BIG: u64 = 1 << 28;
 fn t(budget: &Budget, seed: u32, shape: &[usize]) -> Tensor {
     let n = shape.iter().product();
     Tensor::from_f32(&data(seed, n), shape, budget).unwrap()
+}
+
+fn ones_like(budget: &Budget, shape: &[usize]) -> Tensor {
+    let n: usize = shape.iter().product();
+    Tensor::from_f32(&vec![1.0; n], shape, budget).unwrap()
 }
 
 /// Highest live bytes above the starting level while `f` runs, and the live
@@ -158,12 +163,13 @@ fn run(frozen_w1: bool, frozen_w2: bool) -> (Vec<Option<Vec<u32>>>, u64) {
     let h = tape.linear(x, w1).unwrap();
     let y = tape.linear(h, w2).unwrap();
     let rows = y;
+    let seed = ones_like(&Budget::new(BIG), tape.value(rows).unwrap().shape());
     let before = budget.live_bytes().unwrap();
-    tape.backward(rows).unwrap();
+    tape.backward_with_grad(rows, seed).unwrap();
     let grown = budget.live_bytes().unwrap() - before;
     let grads = [x, w1, w2]
         .iter()
-        .map(|&v| tape.grad(v).map(bits))
+        .map(|&v| tape.grad(v).unwrap().present().map(bits))
         .collect();
     (grads, grown)
 }
@@ -192,9 +198,10 @@ fn take_grad_of_a_frozen_leaf_is_none() {
     let x = tape.leaf(t(&budget, 1, &[2, 4])).unwrap();
     let w = tape.frozen_leaf(t(&budget, 2, &[3, 4])).unwrap();
     let y = tape.linear(x, w).unwrap();
-    tape.backward(y).unwrap();
-    assert!(tape.take_grad(w).is_none());
-    assert!(tape.take_grad(x).is_some());
+    let seed = ones_like(&budget, tape.value(y).unwrap().shape());
+    tape.backward_with_grad(y, seed).unwrap();
+    assert!(matches!(tape.take_grad(w).unwrap(), Grad::Frozen));
+    assert!(tape.take_grad(x).unwrap().present().is_some());
 }
 
 #[test]
@@ -206,9 +213,13 @@ fn a_frozen_leaf_used_twice_and_through_views_takes_no_gradient() {
     let view = tape.reshape(w, &[4, 4]).unwrap();
     let a = tape.linear(x, w).unwrap();
     let b = tape.linear(a, view).unwrap();
-    tape.backward(b).unwrap();
-    assert!(tape.grad(w).is_none() && tape.grad(view).is_none());
-    assert!(tape.grad(x).is_some());
+    let seed = ones_like(&budget, tape.value(b).unwrap().shape());
+    tape.backward_with_grad(b, seed).unwrap();
+    assert!(
+        matches!(tape.grad(w).unwrap(), Grad::Frozen)
+            && matches!(tape.grad(view).unwrap(), Grad::Frozen)
+    );
+    assert!(tape.grad(x).unwrap().present().is_some());
 
     // The same tensor recorded as a trainable leaf is a separate leaf.
     let mut tape = Tape::new(CpuBackend::new(budget.clone()));
@@ -217,9 +228,10 @@ fn a_frozen_leaf_used_twice_and_through_views_takes_no_gradient() {
     let live = tape.leaf(t(&budget, 2, &[4, 4])).unwrap();
     let a = tape.linear(x, frozen).unwrap();
     let b = tape.linear(a, live).unwrap();
-    tape.backward(b).unwrap();
-    assert!(tape.grad(frozen).is_none());
-    assert!(tape.grad(live).is_some());
+    let seed = ones_like(&budget, tape.value(b).unwrap().shape());
+    tape.backward_with_grad(b, seed).unwrap();
+    assert!(matches!(tape.grad(frozen).unwrap(), Grad::Frozen));
+    assert!(tape.grad(live).unwrap().present().is_some());
 }
 
 #[test]
@@ -229,9 +241,14 @@ fn a_graph_of_only_frozen_leaves_backwards_without_allocating() {
     let x = tape.frozen_leaf(t(&budget, 1, &[2, 4])).unwrap();
     let w = tape.frozen_leaf(t(&budget, 2, &[3, 4])).unwrap();
     let y = tape.linear(x, w).unwrap();
-    let ((), peak, kept) = measure(&budget, || tape.backward(y).unwrap());
+    let seed = ones_like(&Budget::new(BIG), tape.value(y).unwrap().shape());
+    let ((), peak, kept) = measure(&budget, || tape.backward_with_grad(y, seed).unwrap());
     assert_eq!((peak, kept), (0, 0));
-    assert!(tape.grad(x).is_none() && tape.grad(w).is_none() && tape.grad(y).is_none());
+    assert!(
+        matches!(tape.grad(x).unwrap(), Grad::Frozen)
+            && matches!(tape.grad(w).unwrap(), Grad::Frozen)
+            && matches!(tape.grad(y).unwrap(), Grad::NotComputed)
+    );
 }
 
 #[test]
@@ -252,8 +269,9 @@ fn a_frozen_embedding_table_costs_no_table_sized_gradient() {
         let ids = Tensor::from_u32(&[3, 7, 7], &[3], &budget).unwrap();
         let e = tape.embedding(table, ids).unwrap();
         let y = tape.linear(e, w).unwrap();
-        let ((), peak, _) = measure(&budget, || tape.backward(y).unwrap());
-        assert_eq!(tape.grad(table).is_some(), !frozen);
+        let seed = ones_like(&Budget::new(BIG), tape.value(y).unwrap().shape());
+        let ((), peak, _) = measure(&budget, || tape.backward_with_grad(y, seed).unwrap());
+        assert_eq!(tape.grad(table).unwrap().present().is_some(), !frozen);
         peak
     };
     assert!(peak_of(false) >= table_bytes);
@@ -293,16 +311,18 @@ fn a_checkpointed_segment_over_a_frozen_weight_matches_the_direct_walk() {
         let x = tape.leaf(t(&budget, 1, &[2, 4])).unwrap();
         let w = tape.frozen_leaf(t(&budget, 2, &[4, 4])).unwrap();
         let y = tape.linear(x, w).unwrap();
-        tape.backward(y).unwrap();
-        bits(tape.grad(x).unwrap())
+        let seed = ones_like(&budget, tape.value(y).unwrap().shape());
+        tape.backward_with_grad(y, seed).unwrap();
+        bits(tape.grad(x).unwrap().present().unwrap())
     };
     let mut tape = Tape::new(CpuBackend::new(budget.clone()));
     let x = tape.leaf(t(&budget, 1, &[2, 4])).unwrap();
     let w = tape.frozen_leaf(t(&budget, 2, &[4, 4])).unwrap();
     let y = tape.checkpoint(|tp| Ok(vec![tp.linear(x, w)?])).unwrap()[0];
-    tape.backward(y).unwrap();
-    assert_eq!(bits(tape.grad(x).unwrap()), direct);
-    assert!(tape.grad(w).is_none());
+    let seed = ones_like(&budget, tape.value(y).unwrap().shape());
+    tape.backward_with_grad(y, seed).unwrap();
+    assert_eq!(bits(tape.grad(x).unwrap().present().unwrap()), direct);
+    assert!(matches!(tape.grad(w).unwrap(), Grad::Frozen));
 }
 
 // ---- a frozen input and `linear_backward_weight` ---------------------------
@@ -324,10 +344,11 @@ fn linear_run(
     };
     let w = tape.leaf(t(&budget, 2, &[nout, kin])).unwrap();
     let y = tape.linear(x, w).unwrap();
-    let ((), peak, kept) = measure(&budget, || tape.backward(y).unwrap());
+    let seed = ones_like(&Budget::new(BIG), tape.value(y).unwrap().shape());
+    let ((), peak, kept) = measure(&budget, || tape.backward_with_grad(y, seed).unwrap());
     (
-        bits(tape.grad(w).unwrap()),
-        tape.grad(x).is_some(),
+        bits(tape.grad(w).unwrap().present().unwrap()),
+        tape.grad(x).unwrap().present().is_some(),
         peak,
         kept,
     )
@@ -368,8 +389,12 @@ fn a_frozen_input_chain_gives_every_weight_the_full_paths_gradient() {
         let h = tape.linear(x, w1).unwrap();
         let a = tape.silu(h).unwrap();
         let y = tape.linear(a, w2).unwrap();
-        tape.backward(y).unwrap();
-        (bits(tape.grad(w1).unwrap()), bits(tape.grad(w2).unwrap()))
+        let seed = ones_like(&budget, tape.value(y).unwrap().shape());
+        tape.backward_with_grad(y, seed).unwrap();
+        (
+            bits(tape.grad(w1).unwrap().present().unwrap()),
+            bits(tape.grad(w2).unwrap().present().unwrap()),
+        )
     };
     assert_eq!(run_chain(true), run_chain(false));
 }
@@ -385,9 +410,13 @@ fn a_linear_with_both_operands_frozen_inside_a_trainable_graph_gives_neither_a_g
     let other = tape.leaf(t(&budget, 3, &[3, 3])).unwrap();
     let y = tape.linear(x, w).unwrap();
     let z = tape.linear(y, other).unwrap();
-    tape.backward(z).unwrap();
-    assert!(tape.grad(x).is_none() && tape.grad(w).is_none());
-    assert!(tape.grad(other).is_some());
+    let seed = ones_like(&budget, tape.value(z).unwrap().shape());
+    tape.backward_with_grad(z, seed).unwrap();
+    assert!(
+        matches!(tape.grad(x).unwrap(), Grad::Frozen)
+            && matches!(tape.grad(w).unwrap(), Grad::Frozen)
+    );
+    assert!(tape.grad(other).unwrap().present().is_some());
 }
 
 #[test]
@@ -404,8 +433,12 @@ fn a_frozen_input_through_a_view_takes_the_dw_only_backward() {
         let flat = tape.reshape(x, &[6, 8]).unwrap();
         let w = tape.leaf(t(&budget, 2, &[5, 8])).unwrap();
         let y = tape.linear(flat, w).unwrap();
-        tape.backward(y).unwrap();
-        (bits(tape.grad(w).unwrap()), tape.grad(x).is_some())
+        let seed = ones_like(&budget, tape.value(y).unwrap().shape());
+        tape.backward_with_grad(y, seed).unwrap();
+        (
+            bits(tape.grad(w).unwrap().present().unwrap()),
+            tape.grad(x).unwrap().present().is_some(),
+        )
     };
     let (live_w, live_x) = reference(false);
     let (frozen_w, frozen_x) = reference(true);
@@ -427,11 +460,12 @@ fn a_frozen_input_of_linear_bias_gives_the_weight_and_bias_the_full_paths_gradie
         let w = tape.leaf(t(&budget, 2, &[24, 16])).unwrap();
         let b = tape.leaf(t(&budget, 3, &[24])).unwrap();
         let y = tape.linear_bias(x, w, b).unwrap();
-        tape.backward(y).unwrap();
+        let seed = ones_like(&budget, tape.value(y).unwrap().shape());
+        tape.backward_with_grad(y, seed).unwrap();
         (
-            bits(tape.grad(w).unwrap()),
-            bits(tape.grad(b).unwrap()),
-            tape.grad(x).is_some(),
+            bits(tape.grad(w).unwrap().present().unwrap()),
+            bits(tape.grad(b).unwrap().present().unwrap()),
+            tape.grad(x).unwrap().present().is_some(),
         )
     };
     let (live_w, live_b, live_x) = run_bias(false);

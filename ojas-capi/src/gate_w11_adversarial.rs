@@ -90,10 +90,22 @@ fn the_call_table_covers_every_op() {
     // trainer, which still ends with `sync` and `download`; so `refused`
     // rises by one. 115 since `upload_from` (`ojas_core::upload_from`):
     // polled, as `upload` is. It makes a tensor and never finishes the
-    // trainer, so `refused` rises by one.
+    // trainer, so `refused` rises by one. 116 since `linear_accumulate`: a
+    // compute op named nowhere in this file, so it is polled and `refused`
+    // rises by one. 118 with `scan_f32_grads` and `adamw_step_scaled`
+    // (polled, refused before any write). 141 since `linear_q_forward`,
+    // `linear_q_backward_input`, `adamw_step_batch` (polled once before
+    // any entry moves, so a cancel refuses the whole batch) and the 20 core
+    // elementwise math and regression loss ops (`sub`, `div`, `pow`,
+    // `sqrt`, `exp`, `log`, `dropout`, `mse_loss`, `l1_loss`,
+    // `huber_loss`, forward and backward; #55 and #67 both add these twenty,
+    // one set of trait methods): compute ops named nowhere in this file, so
+    // they are polled and `refused` rises by 25 in all. 142 since
+    // `scan_grads_device` (polled read-only gradient scan, refused before any
+    // work).
     assert_eq!(
         ops.len(),
-        115,
+        142,
         "op count changed: pin the new op's admission"
     );
 }
@@ -197,8 +209,11 @@ fn a_tripped_gate_refuses_polling_ops_without_repolling_and_keeps_commit_ops_ope
     // 105 since the seven vision ops (109 ops less the same four); 109 since
     // the four CNN ops (113 ops less the same four); 110 since `lend_host`
     // (114 ops less the same four), polled and not in NEVER_POLL; 111 since
-    // `upload_from` (115 ops less the same four), polled as `upload` is.
-    assert_eq!(refused, 111);
+    // `upload_from` (115 ops less the same four), polled as `upload` is;
+    // 112 since `linear_accumulate` (116 ops less the same four); 137 since
+    // the 25 ops above (141 ops less the same four), none in NEVER_POLL; 138
+    // since `scan_grads_device` (142 ops less the same four).
+    assert_eq!(refused, 138);
     assert_eq!(
         polls.load(Ordering::SeqCst),
         1,
@@ -212,6 +227,7 @@ fn a_tripped_gate_refuses_polling_ops_without_repolling_and_keeps_commit_ops_ope
             .unwrap(),
         None
     );
+    assert_eq!(g.autocast_mode().unwrap(), AutocastMode::Off);
     assert_eq!(polls.load(Ordering::SeqCst), 1, "an accessor polled");
     assert_eq!(armed.tripped().as_deref(), Some(CANCEL));
     drop(armed);

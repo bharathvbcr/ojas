@@ -174,7 +174,7 @@ pub fn adamw_all_or_nothing<B: Backend + ?Sized>(
     budget: &Budget,
 ) -> Result<(), OptimError> {
     check_all(backend, entries, step, budget, 1.0, None)?;
-    apply_all(backend, entries, step)
+    apply_all(backend, entries, step, 1.0)
 }
 
 /// Pass 1 alone: refuse the batch, or accept it, writing nothing.
@@ -218,18 +218,84 @@ pub fn check_all<B: Backend + ?Sized>(
     Ok(())
 }
 
-/// Pass 2 alone: step every entry through [`ojas_core::BackendFloat::adamw_step_batch`],
-/// then synchronise. Call it only on a batch [`check_all`] accepted.
+/// Pass 1 metadata-only check: validates shapes, `F32` dtypes, AdamW configs,
+/// step counter, and unique ownership of every parameter and moment **without**
+/// calling [`ojas_core::BackendCore::sync`] or downloading gradients to the
+/// host.
+///
+/// Used by opt-in device-side optimizer and step-boundary finiteness modes
+/// where gradient norm, clip scaling, and finiteness checking execute on the
+/// device without a host round-trip.
+pub fn check_all_metadata(entries: &mut [AdamWEntry<'_>], step: u64) -> Result<(), OptimError> {
+    for (i, e) in entries.iter_mut().enumerate() {
+        let name: &str = e.name;
+        let refused = |source: OjasError| OptimError::Refused {
+            entry: i,
+            name: name.to_string(),
+            source,
+        };
+        adamw_step_dims(&*e.param, e.grad, &*e.moment1, &*e.moment2).map_err(refused)?;
+        for t in [&*e.param, e.grad, &*e.moment1, &*e.moment2] {
+            if t.dtype() != DType::F32 {
+                return Err(refused(OjasError::Dtype {
+                    op: "check_all_metadata",
+                    expected: DType::F32,
+                    got: t.dtype(),
+                }));
+            }
+        }
+        check_adamw(e.config, step).map_err(refused)?;
+        for t in [&mut *e.param, &mut *e.moment1, &mut *e.moment2] {
+            if t.device().is_some() {
+                t.device_buffer_mut().map_err(refused)?;
+            } else {
+                let n = t.num_elements().map_err(refused)?;
+                t.ensure_writable_f32(n).map_err(refused)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Pass 2 alone: step every entry in order with `grad_scale`, then synchronise.
+/// Call it only on a batch [`check_all`] accepted.
 pub fn apply_all<B: Backend + ?Sized>(
     backend: &B,
     entries: &mut [AdamWEntry<'_>],
     step: u64,
+    grad_scale: f32,
 ) -> Result<(), OptimError> {
-    apply_all_scaled(backend, entries, step, 1.0)
+    apply_all_no_sync(backend, entries, step, grad_scale)?;
+    backend.sync().map_err(OptimError::SyncAfterApply)
+}
+
+/// Queue [`ojas_core::BackendFloat::adamw_step_scaled`] for every entry in
+/// order with `grad_scale`, without calling [`ojas_core::BackendCore::sync`]. Intended for callers that
+/// perform a single step-boundary finiteness check and sync after queuing the
+/// full optimizer pass.
+pub fn apply_all_no_sync<B: Backend + ?Sized>(
+    backend: &B,
+    entries: &mut [AdamWEntry<'_>],
+    step: u64,
+    grad_scale: f32,
+) -> Result<(), OptimError> {
+    for (i, e) in entries.iter_mut().enumerate() {
+        backend
+            .adamw_step_scaled(
+                e.param, e.grad, e.moment1, e.moment2, step, e.config, grad_scale,
+            )
+            .map_err(|source| OptimError::Applied {
+                entry: i,
+                name: e.name.to_string(),
+                applied: i,
+                source,
+            })?;
+    }
+    Ok(())
 }
 
 /// Pass 2 alone with a fused `grad_scale`: step every entry through
-/// [`ojas_core::BackendFloat::adamw_step_batch`] (multiplying each gradient by
+/// [`ojas_core::BackendModule::adamw_step_batch`] (multiplying each gradient by
 /// `grad_scale` on read without mutating it), then synchronise. Call it only on
 /// a batch [`check_all`] accepted at the same `grad_scale`.
 pub fn apply_all_scaled<B: Backend + ?Sized>(

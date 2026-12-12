@@ -42,8 +42,16 @@ fn a_batch_row_with_no_keys_has_zero_output_and_zero_gradients_on_the_tape() {
     assert!(out[q_batch..].iter().any(|&x| x != 0.0), "live row output");
 
     let z = t.mul(y, w).unwrap();
-    t.backward(z).unwrap();
-    let grad = |var| t.grad(var).expect("gradient").to_f32_vec().unwrap();
+    let ones = f(&vec![1.0; b * h * tq * d], &[b, h, tq, d]);
+    t.backward_with_grad(z, ones).unwrap();
+    let grad = |var| {
+        t.grad(var)
+            .unwrap()
+            .present()
+            .expect("gradient")
+            .to_f32_vec()
+            .unwrap()
+    };
     let (gq, gk, gv, gb) = (grad(q), grad(k), grad(v), grad(bias));
     let kv_batch = hkv * tk * d;
     let bias_batch = h * tq * tk;

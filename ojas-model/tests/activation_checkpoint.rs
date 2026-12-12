@@ -82,8 +82,8 @@ fn step(
     let grads = bound
         .into_flat()
         .into_iter()
-        .map(|v| tape.grad(v).map(bits))
-        .collect();
+        .map(|v| Ok(tape.grad(v)?.present().map(bits)))
+        .collect::<Result<Vec<_>, OjasError>>()?;
     Ok(Step {
         loss,
         grads,

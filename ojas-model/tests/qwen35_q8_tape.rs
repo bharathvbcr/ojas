@@ -12,7 +12,7 @@ mod common;
 mod qwen35_common;
 mod qwen35_q8_common;
 
-use ojas_autograd::{Tape, Var};
+use ojas_autograd::Tape;
 use ojas_core::{Autocast, DType, Tensor};
 use ojas_data::CounterRng;
 use ojas_model::qwen35::{
@@ -320,15 +320,12 @@ fn the_o1_control_dequantises_at_bind_and_never_again() {
 /// tiny fixture's wrapped shapes collide with no other value (checked by the control below), a
 /// fixture where they did would turn the control red.
 fn dense_weight_values(tape: &Tape, shapes: &[[usize; 2]]) -> usize {
-    let mut found = 0;
-    let mut i = 0;
-    while let Ok(v) = tape.value(Var(i)) {
-        if matches!(v.dtype(), DType::Bf16 | DType::F32) && shapes.iter().any(|s| v.shape() == s) {
-            found += 1;
-        }
-        i += 1;
-    }
-    found
+    tape.values()
+        .iter()
+        .filter(|v| {
+            matches!(v.dtype(), DType::Bf16 | DType::F32) && shapes.iter().any(|s| v.shape() == s)
+        })
+        .count()
 }
 
 fn part_shapes(base: &Qwen35Params<Tensor, FrozenWeight<Tensor>>) -> Vec<[usize; 2]> {
@@ -473,4 +470,39 @@ fn the_packed_base_holds_about_half_the_bytes_of_the_bf16_one() {
     }
     assert!(packed * 100 < dense * 54, "{packed} bytes against {dense}");
     assert!(packed * 100 > dense * 53, "{packed} bytes against {dense}");
+}
+
+/// Over the full (b') schedule (`STEPS` AdamW steps from the fq8 fixture's init, B starting
+/// at zero, the same batch every step) the resident q8 base gives the fq8 twin's losses and final
+/// adapters bit for bit. The resident run dequantised twice per wrapped part on every step and the
+/// twin never did, so the packed path ran; every B ended non-zero, so the later steps had a
+/// non-zero dA.
+#[test]
+fn the_full_adamw_schedule_over_the_q8_base_equals_the_fq8_twin_bitwise() {
+    let backend = cpu();
+    let packed = trajectory_over(
+        FQ8,
+        backend.clone(),
+        &load_q8(&backend),
+        &FQ8.config(),
+        adamw(),
+    );
+    let twin = trajectory_over(
+        FQ8,
+        cpu(),
+        &fq8_host().frozen_view(),
+        &FQ8.config(),
+        adamw(),
+    );
+    assert_eq!(packed.losses.len(), STEPS);
+    assert_eq!(bits(&packed.losses), bits(&twin.losses), "losses");
+    assert_eq!(packed.finals.len(), twin.finals.len());
+    for (p, t) in packed.finals.iter().zip(&twin.finals) {
+        assert_eq!(p.0, t.0);
+        assert_eq!(bits(&p.1), bits(&t.1), "{}: final A", p.0);
+        assert_eq!(bits(&p.2), bits(&t.2), "{}: final B", p.0);
+        assert!(p.2.iter().any(|x| *x != 0.0), "{}: B never moved", p.0);
+    }
+    assert_eq!(twin.dequants, 0, "a dense base dequantises nothing");
+    assert_eq!(packed.dequants, (STEPS * 2 * WRAPPED_PARTS) as u64);
 }

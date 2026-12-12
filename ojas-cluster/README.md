@@ -11,6 +11,8 @@
 
 ```mermaid
 flowchart TD
+    accTitle: ojas-cluster e-means and Lloyd k-means API, policy, and CPU or Metal dispatch
+    accDescr: Routes fit, assign, streaming session, and Lloyd baseline calls through host-neutral recipe, SplitMix64 RNG, and Budget guards into either CPU Fast, DeterministicFma, or Exact CSR paths or the macOS Metal TensorOps and GPU radix-sort pipeline.
     subgraph API["Public Surface (src/lib.rs, src/session.rs, src/lloyd.rs)"]
         Fit["emeans_fit / EmeansEngine::fit"]
         Assign["emeans_assign / EmeansEngine::assign"]

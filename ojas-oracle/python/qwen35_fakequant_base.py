@@ -1,10 +1,17 @@
-"""Fake-quant q8 base for ojas's quantised-LoRA fixture (ojas-model/tests/fixtures/qwen35_tiny_fq8).
+"""Fake-quant q8 (or q4) base for ojas's quantised-LoRA fixture (ojas-model/tests/fixtures/qwen35_tiny_fq8).
 
     python3 -I ojas-oracle/python/qwen35_fakequant_base.py
     python3 -I ojas-oracle/python/qwen35_fakequant_base.py \
         --src DIR --out DIR
     python3 -I ojas-oracle/python/qwen35_fakequant_base.py \
         --packed-out [DIR]     # also write the packed q8 base (see below)
+    python3 -I ojas-oracle/python/qwen35_fakequant_base.py \
+        --bits 4 --packed-out  # the q4 pair: qwen35_tiny_fq4 and qwen35_tiny_q4
+
+`--bits` is 8 (the default) or 4. Every `8` below is that width: with `--bits 4` the default
+directories are `qwen35_tiny_fq4` and `qwen35_tiny_q4`, the packed codes are U32 `[out, in*4/32]`
+and the config's quantization block says `"bits": 4`. The default writes the q8 fixtures byte for
+byte as before.
 
 The Lappi decision model trains a LoRA over a q8 base. This writes the tiny
 Qwen3.5 base (`qwen35_tiny`, bf16) with exactly the ten LoRA-wrapped linear
@@ -62,11 +69,17 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 FIXTURES = os.path.join(HERE, "..", "..", "ojas-model", "tests", "fixtures")
 SRC = os.path.join(FIXTURES, "qwen35_tiny")
-OUT = os.path.join(FIXTURES, "qwen35_tiny_fq8")
-PACKED_OUT = os.path.join(FIXTURES, "qwen35_tiny_q8")
-GROUP_SIZE, BITS = 64, 8
-CALL = "mx.dequantize(*mx.quantize(w, group_size=64, bits=8), group_size=64, bits=8)"
-PACKED_CALL = "wq, scales, biases = mx.quantize(w, group_size=64, bits=8, stream=mx.gpu)"
+GROUP_SIZE = 64
+# The code width; main() sets it from --bits (8 or 4) before anything is quantised.
+BITS = 8
+
+
+def call_text(bits):
+    return f"mx.dequantize(*mx.quantize(w, group_size=64, bits={bits}), group_size=64, bits={bits})"
+
+
+def packed_call_text(bits):
+    return f"wq, scales, biases = mx.quantize(w, group_size=64, bits={bits}, stream=mx.gpu)"
 
 # ojas-model's LORA_KINDS suffixes (qwen35/params.rs), the wrapped linears.
 TARGET_SUFFIXES = (
@@ -136,7 +149,7 @@ def fakequant(shape, raw, name="tensor"):
 
     Refuses (SystemExit, never a NaN in the manifest) a non-finite weight, a
     non-finite result, and any group whose result is further from W than the
-    affine q8 step allows: that is how a group whose scale collapsed to zero
+    affine step allows: that is how a group whose scale collapsed to zero
     (a constant group dequantised to 0 instead of to its value) shows up.
     """
     w = to_mx_bf16(shape, raw)
@@ -157,13 +170,13 @@ def fakequant(shape, raw, name="tensor"):
     worst = np.abs(dg - g).max(axis=1)
     if (worst > allowed).any():
         bad = int(np.argmax(worst - allowed))
-        raise SystemExit(f"{name}: group {bad} is off by {worst[bad]:.3e}, more than the q8 step allows ({allowed[bad]:.3e})")
+        raise SystemExit(f"{name}: group {bad} is off by {worst[bad]:.3e}, more than the q{BITS} step allows ({allowed[bad]:.3e})")
     packed = (np.array(wq).astype("<u4").tobytes(), from_mx_bf16(scales), from_mx_bf16(biases))
     return from_mx_bf16(deq), float(np.abs(d32 - w32).max()), packed
 
 
 def write_packed(args, tensors, packed_out, quantised_names, quantised, files):
-    """The packed q8 base: mlx_lm's quantised-linear tensors from the same mx.quantize call."""
+    """The packed base: mlx_lm's quantised-linear tensors from the same mx.quantize call."""
     out_dir = args.packed_out
     if os.path.realpath(out_dir) in (os.path.realpath(args.src), os.path.realpath(args.out)):
         raise SystemExit("--packed-out is the same directory as --src or --out")
@@ -193,14 +206,14 @@ def write_packed(args, tensors, packed_out, quantised_names, quantised, files):
     manifest = {
         "mlx_version": mx.__version__,
         "stream": "mx.gpu (passed explicitly)",
-        "call": PACKED_CALL,
+        "call": packed_call_text(BITS),
         "mode": "affine",
         "group_size": GROUP_SIZE,
         "bits": BITS,
         "layout": "mlx_lm quantised linear: <prefix>.weight U32 [out, in*bits/32], <prefix>.scales and "
                   "<prefix>.biases BF16 [out, in/group_size]; config.json carries mlx_lm's quantization block",
         "source_dir": "qwen35_tiny",
-        "fakequant_dir": "qwen35_tiny_fq8 (mx.dequantize of the same call)",
+        "fakequant_dir": f"qwen35_tiny_fq{BITS} (mx.dequantize of the same call)",
         "quantised": [{"name": q["name"], "shape": q["shape"], "in_features": q["in_features"]} for q in quantised],
         "copied_byte_identical": sorted(set(tensors) - quantised_names),
         "input_sha256": {f: sha256(os.path.join(args.src, f)) for f in files},
@@ -209,16 +222,23 @@ def write_packed(args, tensors, packed_out, quantised_names, quantised, files):
     with open(os.path.join(out_dir, "manifest.json"), "w") as f:
         json.dump(manifest, f, indent=2)
         f.write("\n")
-    print(f"packed q8 base -> {out_dir}")
+    print(f"packed q{BITS} base -> {out_dir}")
 
 
 def main():
+    global BITS
     ap = argparse.ArgumentParser()
+    ap.add_argument("--bits", type=int, choices=(8, 4), default=8, help="code width (default 8)")
     ap.add_argument("--src", default=SRC, help="the bf16 tiny base dir")
-    ap.add_argument("--out", default=OUT, help="the fake-quant base dir to write")
-    ap.add_argument("--packed-out", nargs="?", const=PACKED_OUT, default=None,
-                    help="also write the packed q8 base to DIR (default %(const)s)")
+    ap.add_argument("--out", default=None, help="the fake-quant base dir to write (default qwen35_tiny_fq<bits>)")
+    ap.add_argument("--packed-out", nargs="?", const="", default=None,
+                    help="also write the packed base to DIR (default qwen35_tiny_q<bits>)")
     args = ap.parse_args()
+    BITS = args.bits
+    if args.out is None:
+        args.out = os.path.join(FIXTURES, f"qwen35_tiny_fq{BITS}")
+    if args.packed_out == "":
+        args.packed_out = os.path.join(FIXTURES, f"qwen35_tiny_q{BITS}")
     if os.path.realpath(args.src) == os.path.realpath(args.out):
         raise SystemExit("--src and --out are the same directory: the source would be overwritten")
     for f in ("config.json", "model.safetensors", "reference.safetensors"):
@@ -277,7 +297,7 @@ def main():
     files = ("config.json", "model.safetensors", "reference.safetensors")
     manifest = {
         "mlx_version": mx.__version__,
-        "call": CALL,
+        "call": call_text(BITS),
         "mode": "affine",
         "group_size": GROUP_SIZE,
         "bits": BITS,
