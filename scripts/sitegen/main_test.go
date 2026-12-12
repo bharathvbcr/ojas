@@ -745,3 +745,29 @@ func TestRunRejectsUnlabeledMermaidBlocks(t *testing.T) {
 		t.Fatalf("labeled mermaid block failed run(true): %v", err)
 	}
 }
+
+func TestTopBarHasUnifiedMobileDrawerWithAllLinks(t *testing.T) {
+	bar := topBar()
+	for _, want := range []string{
+		`id="menuBtn"`,
+		`aria-expanded="false"`,
+		`aria-controls="mobileNav"`,
+		`aria-label="Open menu"`,
+		`id="mobileNav"`,
+		`grid-cols-2`,
+	} {
+		if !strings.Contains(bar, want) {
+			t.Errorf("topBar() missing %q", want)
+		}
+	}
+	idx := strings.Index(bar, `id="mobileNav"`)
+	if idx == -1 {
+		t.Fatal("topBar() missing #mobileNav")
+	}
+	drawer := bar[idx:]
+	for _, link := range []string{">Labs</a>", ">Benchmarks</a>", ">Guide</a>", ">Reference</a>", ">GitHub</a>"} {
+		if !strings.Contains(drawer, link) {
+			t.Errorf("#mobileNav missing link %q", link)
+		}
+	}
+}
