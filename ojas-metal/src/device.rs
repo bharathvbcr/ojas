@@ -3265,17 +3265,11 @@ impl Worker {
             let c = self.tt(&y, &[rows, nout])?;
             let bias_t = self.aligned_vec(&bv, nout)?;
             tessl::gemm::gemm_nt_bf16_bias(&a, &b, &c, &bias_t, false).map_err(metal_err)?;
-        } else if lane == Lane::ExactF32 && self.rt.has_tensorops() {
-            let a = self.mat(&xv, rows, kin)?;
-            let b = self.mat(&wv, nout, kin)?;
-            let c = self.tt(&y, &[rows, nout])?;
-            let bias_t = self.aligned_vec(&bv, nout)?;
-            tessl::gemm::gemm_nt_f32_bias(&a, &b, &c, &bias_t).map_err(metal_err)?;
         } else {
-            // FixedOrder or non-TensorOps f32: run the GEMM, then add bias in
-            // place (`ojas_bias_rows`), which checks each sum so no output scan
-            // and no second buffer are needed. Bit for bit `linear_forward`
-            // followed by `broadcast_add_forward`.
+            // f32: the exact-f32 GEMM, then the bias added in place by a pass
+            // that checks each sum (`ojas_bias_rows`), so no output scan and
+            // no second buffer. Bit for bit `linear_forward` followed by
+            // `broadcast_add_forward`.
             self.gemm_nt(lane, &xv, &wv, &y, rows, kin, nout)?;
             let (r, c) = (u32_of(rows)?, u32_of(nout)?);
             self.k2("ojas_bias_rows", nout, rows, |b| {

@@ -4864,12 +4864,11 @@ impl BackendModule for MetalBackend {
 
     /// Fused `x @ W^T + bias` for a `[out]` bias: on
     /// `matmul2d_tensorops_nt_bf16_f32_bias` when running on TensorOps under
-    /// Bf16 lane, on `matmul2d_tensorops_nt_f32_exact_bias` when running on
-    /// TensorOps under the exact-f32 lane, on `ojas_gemm_bf16_accum` when
-    /// running with bf16 accumulation, and on the GEMM plus an in-place bias
-    /// pass (`ojas_bias_rows`, bit for bit the composed ops) on non-TensorOps
-    /// devices or under `Numerics::Exact`. Any other bias shape runs
-    /// `linear_forward` then `broadcast_add_forward`.
+    /// Bf16 lane, on `ojas_gemm_bf16_accum` when running with bf16
+    /// accumulation, and on the exact-f32 GEMM plus an in-place bias pass
+    /// (`ojas_bias_rows`, bit for bit the composed ops) under the f32 lane.
+    /// Any other bias shape runs `linear_forward` then
+    /// `broadcast_add_forward`.
     fn linear_bias_forward(
         &self,
         input: &Tensor,
