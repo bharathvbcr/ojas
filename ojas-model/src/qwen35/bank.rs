@@ -626,40 +626,101 @@ impl AdapterBank {
 
     /// The squared L2 norm of every gradient in the bank: each value is
     /// widened to f64, squared and added to one f64 accumulator, entries in
-    /// order and elements in row-major order. Slots are downloaded first. The
-    /// first empty slot is [`BankError::Unfilled`]; the first NaN or infinity
-    /// is [`BankError::NonFinite`] naming its entry.
+    /// order and elements in row-major order. Slots are read via
+    /// [`ojas_core::lend_at`] (in place on CPU and Metal; checked download
+    /// elsewhere). The first empty slot is [`BankError::Unfilled`]; the first
+    /// NaN or infinity is [`BankError::NonFinite`] naming its entry.
     pub fn sq_norm<B: Backend + ?Sized>(&self, backend: &B) -> Result<f64, BankError> {
-        let mut acc = 0.0f64;
-        for (entry, (e, slot)) in self.entries.iter().zip(&self.slots).enumerate() {
-            let values = match slot {
-                Slot::Empty => {
-                    return Err(BankError::Unfilled {
-                        entry,
-                        name: e.name.clone(),
-                    })
-                }
-                Slot::Zero => continue,
-                Slot::Filled(t) => {
-                    backend
-                        .download(t)
-                        .and_then(|h| h.to_f32_vec())
-                        .map_err(|source| BankError::Core {
-                            entry,
-                            name: e.name.clone(),
-                            source,
-                        })?
-                }
-            };
-            let one = scan_values(&values, Some(acc));
-            if one.non_finite {
-                return Err(BankError::NonFinite {
-                    entry,
-                    name: e.name.clone(),
-                });
+        let empty = self.slots.iter().position(|s| matches!(s, Slot::Empty));
+        let prefix = &self.slots[..empty.unwrap_or(self.slots.len())];
+        let mut stored: Vec<&Tensor> = Vec::new();
+        let mut stored_entries: Vec<usize> = Vec::new();
+        for (entry, slot) in prefix.iter().enumerate() {
+            if let Slot::Filled(t) = slot {
+                stored.push(t);
+                stored_entries.push(entry);
             }
-            acc = one.running_sq.unwrap_or(acc);
         }
-        Ok(acc)
+        let fold = SqNormFold {
+            acc: 0.0,
+            non_finite_at: None,
+        };
+        let (fold, _) = ojas_core::lend_at(backend, &stored, fold).map_err(|(at, source)| {
+            let entry = stored_entries
+                .get(at)
+                .or_else(|| stored_entries.first())
+                .copied()
+                .unwrap_or(0);
+            BankError::Core {
+                entry,
+                name: self.entries[entry].name.clone(),
+                source,
+            }
+        })?;
+        if let Some(at) = fold.non_finite_at {
+            let entry = stored_entries[at];
+            return Err(BankError::NonFinite {
+                entry,
+                name: self.entries[entry].name.clone(),
+            });
+        }
+        if let Some(entry) = empty {
+            return Err(BankError::Unfilled {
+                entry,
+                name: self.entries[entry].name.clone(),
+            });
+        }
+        Ok(fold.acc)
+    }
+}
+
+struct SqNormFold {
+    acc: f64,
+    non_finite_at: Option<usize>,
+}
+
+impl ojas_core::HostFold for SqNormFold {
+    fn fold(&mut self, index: usize, window: ojas_core::HostSlice<'_>) -> Result<(), OjasError> {
+        if self.non_finite_at.is_some() {
+            return Ok(());
+        }
+        match window {
+            ojas_core::HostSlice::F32(values) => {
+                let one = scan_values(values, Some(self.acc));
+                if one.non_finite {
+                    self.non_finite_at = Some(index);
+                } else {
+                    self.acc = one.running_sq.unwrap_or(self.acc);
+                }
+                Ok(())
+            }
+            ojas_core::HostSlice::Bf16(bits) => {
+                for &b in bits {
+                    let v = f64::from(ojas_core::bf16_to_f32(b));
+                    if !v.is_finite() {
+                        self.non_finite_at = Some(index);
+                        return Ok(());
+                    }
+                    self.acc += v * v;
+                }
+                Ok(())
+            }
+            ojas_core::HostSlice::F16(bits) => {
+                for &b in bits {
+                    let v = f64::from(ojas_io::f16_to_f32(b));
+                    if !v.is_finite() {
+                        self.non_finite_at = Some(index);
+                        return Ok(());
+                    }
+                    self.acc += v * v;
+                }
+                Ok(())
+            }
+            other => Err(OjasError::Dtype {
+                op: "AdapterBank::sq_norm",
+                expected: DType::F32,
+                got: other.dtype(),
+            }),
+        }
     }
 }

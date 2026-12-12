@@ -24,6 +24,44 @@ use crate::spec::ModelSpec;
 /// `[B, T, H, D]` to `[B, H, T, D]`; it is its own inverse.
 const SWAP_TIME_HEADS: [usize; 4] = [0, 2, 1, 3];
 
+/// RoPE `cos` or `sin` table written straight into a backend's storage via
+/// [`ojas_core::upload_from`], bit-identical to [`Rope::rows`].
+struct RopeSource {
+    start: usize,
+    len: usize,
+    dim: usize,
+    rope_base: f64,
+    is_sin: bool,
+}
+
+impl ojas_core::HostSource for RopeSource {
+    fn write(&mut self, sink: &mut ojas_core::HostSink<'_>) -> Result<(), OjasError> {
+        let ojas_core::HostSink::F32(s) = sink else {
+            return Err(OjasError::Dtype {
+                op: "Rope::rows_on",
+                expected: DType::F32,
+                got: sink.dtype(),
+            });
+        };
+        let half = self.dim / 2;
+        for row in 0..self.len {
+            let pos = (self.start + row) as f64;
+            for _ in 0..2 {
+                s.extend((0..half).map(|i| {
+                    let inv = self.rope_base.powf(-((2 * i) as f64) / self.dim as f64);
+                    let (sv, cv) = (pos * inv).sin_cos();
+                    if self.is_sin {
+                        sv as f32
+                    } else {
+                        cv as f32
+                    }
+                }));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// RoPE `cos` and `sin` rows, each `[len, head_dim]`, for absolute positions
 /// `start..start + len`.
 #[derive(Clone, Debug)]
@@ -94,12 +132,74 @@ impl Rope {
         })
     }
 
+    /// Positions `0..seq_len`, written straight into `backend`'s storage via
+    /// [`ojas_core::upload_from`] with no host staging tensors.
+    pub fn new_on<B: Backend + ?Sized>(
+        spec: &ModelSpec,
+        seq_len: usize,
+        backend: &B,
+    ) -> Result<Self, OjasError> {
+        Self::rows_on(spec, 0, seq_len, backend)
+    }
+
+    /// Positions `start..start + len`, written straight into `backend`'s
+    /// storage via [`ojas_core::upload_from`], bit-identical to [`Self::rows`].
+    pub fn rows_on<B: Backend + ?Sized>(
+        spec: &ModelSpec,
+        start: usize,
+        len: usize,
+        backend: &B,
+    ) -> Result<Self, OjasError> {
+        spec.validate()?;
+        let dim = spec.head_dim;
+        len.checked_mul(dim).ok_or_else(|| OjasError::OutOfRange {
+            op: "Rope::rows_on",
+            detail: "table size overflows".to_string(),
+        })?;
+        start
+            .checked_add(len)
+            .ok_or_else(|| OjasError::OutOfRange {
+                op: "Rope::rows_on",
+                detail: "last position overflows".to_string(),
+            })?;
+        let (cos, _) = ojas_core::upload_from(
+            backend,
+            &[len, dim],
+            DType::F32,
+            RopeSource {
+                start,
+                len,
+                dim,
+                rope_base: spec.rope_base,
+                is_sin: false,
+            },
+        )?;
+        let (sin, _) = ojas_core::upload_from(
+            backend,
+            &[len, dim],
+            DType::F32,
+            RopeSource {
+                start,
+                len,
+                dim,
+                rope_base: spec.rope_base,
+                is_sin: true,
+            },
+        )?;
+        Ok(Self {
+            cos,
+            sin,
+            start,
+            len,
+        })
+    }
+
     /// The same table resident on `backend`, uploaded once so every later
     /// op shares it.
     pub fn upload<B: Backend + ?Sized>(&self, backend: &B) -> Result<Self, OjasError> {
         Ok(Self {
-            cos: backend.upload(&self.cos)?,
-            sin: backend.upload(&self.sin)?,
+            cos: crate::upload_host_tensor(backend, &self.cos)?,
+            sin: crate::upload_host_tensor(backend, &self.sin)?,
             start: self.start,
             len: self.len,
         })
@@ -444,4 +544,48 @@ pub fn forward_loss<G: Graph>(
     let h = hidden(g, spec, params, ids, rope, activations)?;
     let h = g.reshape(&h, &[rows, spec.n_embd])?;
     g.lin_ce(&h, params.head(), &targets, ignore, chunk)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ojas_cpu::CpuBackend;
+
+    #[test]
+    fn rope_new_on_matches_rope_new_bit_for_bit() {
+        let spec = ModelSpec::tiny();
+        let backend = CpuBackend::new(Budget::new(1 << 24));
+        let host = Rope::rows(&spec, 3, 17, backend.budget()).unwrap();
+        let direct = Rope::rows_on(&spec, 3, 17, &backend).unwrap();
+        assert_eq!(
+            direct
+                .cos
+                .f32_slice()
+                .unwrap()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            host.cos
+                .f32_slice()
+                .unwrap()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            direct
+                .sin
+                .f32_slice()
+                .unwrap()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>(),
+            host.sin
+                .f32_slice()
+                .unwrap()
+                .iter()
+                .map(|v| v.to_bits())
+                .collect::<Vec<_>>()
+        );
+    }
 }
