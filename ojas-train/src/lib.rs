@@ -13,6 +13,21 @@
 //!
 //! This crate depends on `ojas-core` and `ojas-io` only. It does not depend on
 //! `ojas-qwen35` or tessl, and it builds on every platform.
+//!
+//! # Example
+//!
+//! ```
+//! use ojas_train::lappi::schedule::LrSchedule;
+//!
+//! let schedule = LrSchedule::new(1e-3, 100, 10, 1e-4)?;
+//! let lr_start = schedule.lr_at(0)?;
+//! let lr_peak = schedule.lr_at(10)?;
+//! let lr_end = schedule.lr_at(99)?;
+//! assert!(lr_start < lr_peak);
+//! assert!((lr_peak - 1e-3).abs() < 1e-12);
+//! assert!(lr_end >= 1e-4 && lr_end < lr_peak);
+//! # Ok::<(), Box<dyn std::error::Error>>(())
+//! ```
 
 #![forbid(unsafe_code)]
 
