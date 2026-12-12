@@ -395,6 +395,7 @@ struct ReadySlot<B> {
 struct ReorderState<B> {
     next_expected_seq: u64,
     next_collate_seq: u64,
+    waiting_seq: Option<u64>,
     ready: BTreeMap<u64, ReadySlot<B>>,
     shutdown: bool,
 }
@@ -484,6 +485,7 @@ impl<B: Send + 'static> AsyncRandomDriver<B> {
                 ReorderState {
                     next_expected_seq: 0,
                     next_collate_seq: 0,
+                    waiting_seq: None,
                     ready: BTreeMap::new(),
                     shutdown: false,
                 },
@@ -595,13 +597,17 @@ impl<B: Send> LoaderDriver<B> for AsyncRandomDriver<B> {
             loop {
                 let expected = guard.0.next_expected_seq;
                 if let Some(slot) = guard.0.ready.remove(&expected) {
+                    guard.0.waiting_seq = None;
                     guard.0.next_expected_seq += 1;
                     self.core.task_cv.notify_all();
                     break slot;
                 }
                 if guard.0.shutdown {
+                    guard.0.waiting_seq = None;
                     return Err(DataError::new("DataLoader: loader has been shut down"));
                 }
+                guard.0.waiting_seq = Some(expected);
+                self.core.task_cv.notify_all();
                 guard = self
                     .core
                     .ready_cv
@@ -661,6 +667,13 @@ where
     }
 
     loop {
+        let consumer_waiting_on_me = {
+            let guard = lock_unpoison(&core.state);
+            if guard.0.shutdown {
+                return Err(DataError::new("DataLoader: shut down"));
+            }
+            guard.0.waiting_seq == Some(seq_no)
+        };
         let res = catch_unwind(AssertUnwindSafe(|| collator.collate(items, budget)));
         match res {
             Ok(Ok(batch)) => return Ok(batch),
@@ -669,10 +682,20 @@ where
                 if guard.0.shutdown {
                     return Err(DataError::new("DataLoader: shut down"));
                 }
-                if seq_no == guard.0.next_expected_seq {
-                    // Consumer is waiting directly for this batch and `ready` is
-                    // guaranteed empty because `next_collate_seq == seq_no`.
+                if consumer_waiting_on_me {
+                    // The consumer was already blocked inside `next_batch()`
+                    // waiting for `seq_no` before this `collate` attempt began,
+                    // and `ready` is guaranteed empty because
+                    // `next_collate_seq == seq_no == next_expected_seq`.
+                    // Fail immediately instead of deadlocking.
                     return Err(err);
+                }
+                if guard.0.waiting_seq == Some(seq_no) {
+                    // The consumer started waiting for `seq_no` while our
+                    // previous `collate` attempt was running against stale
+                    // budget usage from earlier batches. Retry immediately.
+                    drop(guard);
+                    continue;
                 }
                 let (guard, _) = core
                     .task_cv
@@ -816,6 +839,7 @@ impl<Item: Send + 'static, B: Send + 'static> AsyncIterableDriver<Item, B> {
                 ReorderState {
                     next_expected_seq: 0,
                     next_collate_seq: 0,
+                    waiting_seq: None,
                     ready: BTreeMap::new(),
                     shutdown: false,
                 },
@@ -973,13 +997,17 @@ impl<Item: Send, B: Send> LoaderDriver<B> for AsyncIterableDriver<Item, B> {
             loop {
                 let expected = guard.0.next_expected_seq;
                 if let Some(slot) = guard.0.ready.remove(&expected) {
+                    guard.0.waiting_seq = None;
                     guard.0.next_expected_seq += 1;
                     self.core.task_cv.notify_all();
                     break slot;
                 }
                 if guard.0.shutdown {
+                    guard.0.waiting_seq = None;
                     return Err(DataError::new("DataLoader: loader has been shut down"));
                 }
+                guard.0.waiting_seq = Some(expected);
+                self.core.task_cv.notify_all();
                 guard = self
                     .core
                     .ready_cv

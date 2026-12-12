@@ -355,6 +355,50 @@ fn bounded_prefetch_respects_budget_and_releases_on_drop() {
 }
 
 #[test]
+fn single_batch_budget_backpressures_without_spurious_capacity_error() {
+    let parent_budget = Budget::new(64 * 1024 * 1024);
+    let n = 32usize;
+    let feat = 256usize; // 4112 bytes per batch of 4.
+    let x = Tensor::from_f32(&vec![1.0f32; n * feat], &[n, feat], &parent_budget).unwrap();
+    let y = Tensor::from_u32(&vec![0u32; n], &[n], &parent_budget).unwrap();
+    let ds = Arc::new(TensorDataset::new(x, y).unwrap());
+
+    let loader_parent = Budget::new(64 * 1024 * 1024);
+    let max_prefetch_bytes = 5000u64; // Fits 1 batch (4112), never 2 (8224).
+    let cfg = DataLoaderConfig::new(4)
+        .with_workers(3)
+        .with_prefetch_batches(4)
+        .with_max_prefetch_bytes(max_prefetch_bytes)
+        .with_shuffle(true)
+        .with_seed(99);
+
+    {
+        let mut loader = DataLoader::new(
+            Arc::clone(&ds),
+            Arc::new(TensorBatchCollate),
+            loader_parent.clone(),
+            cfg,
+        )
+        .unwrap();
+
+        for _ in 0..12 {
+            let batch = loader.next_batch().unwrap();
+            // Hold the live batch briefly so workers hit budget backpressure before drop.
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            assert!(
+                loader.budget().peak_bytes() <= max_prefetch_bytes,
+                "prefetch peak {} exceeded cap {}",
+                loader.budget().peak_bytes(),
+                max_prefetch_bytes
+            );
+            drop(batch);
+        }
+    }
+
+    assert_eq!(loader_parent.live_bytes().unwrap(), 0);
+}
+
+#[test]
 fn budget_too_small_for_single_batch_returns_error_without_deadlock() {
     let build_budget = Budget::new(1024 * 1024);
     let x = Tensor::from_f32(&vec![1.0f32; 8 * 64], &[8, 64], &build_budget).unwrap();
