@@ -179,7 +179,7 @@ function showToast(msg) {
       const filtered = q === '' ? searchCatalog : searchCatalog.filter((item) =>
         item.title.toLowerCase().includes(q) || item.category.toLowerCase().includes(q) || item.tags.includes(q));
       if (!filtered.length) {
-        cmdResults.innerHTML = `<div class="p-6 text-center text-slate-500 text-xs">No match for <span class="text-brand-400 font-mono">"${esc(query)}"</span></div>`;
+        cmdResults.innerHTML = `<div class="p-6 text-center text-muted text-xs">No match for <span class="text-brand-400 font-mono">"${esc(query)}"</span></div>`;
         return;
       }
       cmdResults.innerHTML = filtered.map((item) => `

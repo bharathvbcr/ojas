@@ -228,7 +228,24 @@
     s.referrerPolicy = 'no-referrer';
     s.onload = function () {
       if (!window.mermaid) return;
-      window.mermaid.initialize({ startOnLoad: false, theme: 'dark', securityLevel: 'strict', fontFamily: 'Plus Jakarta Sans, system-ui, sans-serif' });
+      var rootStyle = getComputedStyle(document.documentElement);
+      var edgeBg = rootStyle.getPropertyValue('--ojas-diagram-edge-bg').trim() || '#1e1e26';
+      var edgeText = rootStyle.getPropertyValue('--ojas-diagram-edge-text').trim() || '#f1f5f9';
+      window.mermaid.initialize({
+        startOnLoad: false,
+        theme: 'dark',
+        securityLevel: 'strict',
+        fontFamily: 'Plus Jakarta Sans, system-ui, sans-serif',
+        themeVariables: {
+          edgeLabelBackground: edgeBg,
+          textColor: edgeText,
+          primaryTextColor: edgeText,
+          secondaryTextColor: edgeText,
+          tertiaryTextColor: edgeText,
+          classText: edgeText
+        },
+        themeCSS: '.edgeLabel .labelBkg, .edgeLabel span.edgeLabel, .edgeLabel p { background-color: ' + edgeBg + '; color: ' + edgeText + '; } .edgeLabel rect { fill: ' + edgeBg + '; opacity: 1; }'
+      });
       window.mermaid.run({ nodes: Array.prototype.slice.call(diagrams) }).then(function () {
         document.querySelectorAll('figure.diagram').forEach(function (f) {
           f.classList.add('drawn');
