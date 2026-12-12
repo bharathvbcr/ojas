@@ -216,9 +216,19 @@ impl BackendCore for Resident {
             }),
         }
     }
+    fn cast_bf16(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
+        let host = self.host_of("cast_bf16", tensor)?;
+        self.dev(self.cpu.cast_bf16(&host)?)
+    }
 }
 
 impl BackendFloat for Resident {
+    fn scale_forward(&self, x: &Tensor, scale: f32) -> Result<Tensor, OjasError> {
+        let y = self
+            .cpu
+            .scale_forward(&self.host_of("scale_forward", x)?, scale)?;
+        self.dev(y)
+    }
     fn silu_forward(&self, x: &Tensor) -> Result<Tensor, OjasError> {
         let y = self.cpu.silu_forward(&self.host_of("silu_forward", x)?)?;
         self.dev(y)

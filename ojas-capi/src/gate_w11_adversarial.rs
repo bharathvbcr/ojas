@@ -215,6 +215,7 @@ fn a_tripped_gate_refuses_polling_ops_without_repolling_and_keeps_commit_ops_ope
             .unwrap(),
         None
     );
+    assert_eq!(g.autocast_mode().unwrap(), AutocastMode::Off);
     assert_eq!(polls.load(Ordering::SeqCst), 1, "an accessor polled");
     assert_eq!(armed.tripped().as_deref(), Some(CANCEL));
     drop(armed);

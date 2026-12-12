@@ -827,6 +827,7 @@ pub fn broadcast_scalar<B: BackendModule + ?Sized>(
         });
     }
     let rows = n / cols;
+    let _guard = backend.autocast_region(AutocastMode::Off)?;
     let ones = |len: usize| {
         let host = Tensor::from_f32(&vec![1.0; len], &[len, 1], backend.budget())?;
         place_host(backend, host)
@@ -1213,6 +1214,15 @@ pub trait BackendCore {
                 ),
             }),
         }
+    }
+
+    /// The active autocast mode on the current thread.
+    ///
+    /// Returns [`AutocastMode::Off`] on backends without an autocast region
+    /// stack. [`crate::Autocast`] returns the innermost active region mode on
+    /// this thread, or [`OjasError::Poisoned`] if the wrapper is poisoned.
+    fn autocast_mode(&self) -> Result<AutocastMode, OjasError> {
+        Ok(AutocastMode::Off)
     }
 }
 /// Activations, elementwise ops, reductions, and gradient utilities.
@@ -3455,6 +3465,7 @@ macro_rules! with_backend_methods {
             op fn to_bf16(&self, tensor: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn to_f32(&self, tensor: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn autocast_region(&self, mode: $crate::AutocastMode) -> Result<$crate::AutocastGuard, $crate::OjasError>;
+            pure fn autocast_mode(&self) -> Result<$crate::AutocastMode, $crate::OjasError>;
         }
     };
 }
@@ -3509,6 +3520,7 @@ macro_rules! emit_in_group {
     (core, sync, $($then:tt)*) => { $($then)* };
     (core, bf16_operands, $($then:tt)*) => { $($then)* };
     (core, autocast_region, $($then:tt)*) => { $($then)* };
+    (core, autocast_mode, $($then:tt)*) => { $($then)* };
     (core, to_bf16, $($then:tt)*) => { $($then)* };
     (core, to_f32, $($then:tt)*) => { $($then)* };
     (core, cast_bf16, $($then:tt)*) => { $($then)* };
@@ -4543,6 +4555,9 @@ pub(crate) mod tests {
         ) -> Result<Option<u64>, OjasError> {
             Err(mark("optimizer_scratch_bytes"))
         }
+        fn autocast_mode(&self) -> Result<AutocastMode, OjasError> {
+            Err(mark("autocast_mode"))
+        }
         with_backend_methods!(marker_methods, { core });
     }
 
@@ -4762,6 +4777,7 @@ pub(crate) mod tests {
             op(backend.to_bf16(&t)),
             op(backend.to_f32(&t)),
             op(backend.autocast_region(AutocastMode::Off).map(drop)),
+            op(backend.autocast_mode().map(drop)),
         ];
         let expected = [
             "upload",
@@ -4906,6 +4922,7 @@ pub(crate) mod tests {
             "to_bf16",
             "to_f32",
             "autocast_region",
+            "autocast_mode",
         ];
         // The harness calls every method in the generated list: a method
         // added to the trait and the list but not called here fails.
@@ -4959,6 +4976,7 @@ pub(crate) mod tests {
                     "sync",
                     "bf16_operands",
                     "autocast_region",
+                    "autocast_mode",
                     "to_bf16",
                     "to_f32",
                     "cast_bf16",
@@ -5739,6 +5757,7 @@ pub(crate) mod tests {
         ));
         assert_eq!(tight.live_bytes().unwrap(), 8);
 
+        assert_eq!(backend.autocast_mode().unwrap(), AutocastMode::Off);
         let guard = backend.autocast_region(AutocastMode::Off).unwrap();
         drop(guard);
         assert!(matches!(

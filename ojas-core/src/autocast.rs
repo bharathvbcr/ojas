@@ -615,6 +615,14 @@ impl<B: Backend> Autocast<B> {
         Ok(Operand::Rounded(self.round_new(tensor)?))
     }
 
+    fn prep_bf16<'a>(&self, tensor: &'a Tensor) -> Result<Operand<'a>, OjasError> {
+        self.pass()?;
+        if tensor.dtype() == DType::Bf16 || tensor.compute_tag() == COMPUTE_BF16 {
+            return Ok(Operand::Same(tensor));
+        }
+        Ok(Operand::Rounded(self.round_new(tensor)?))
+    }
+
     fn round_new(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
         let rounded = self.inner.cast_bf16(tensor)?;
         rounded.set_compute_tag(COMPUTE_BF16);
@@ -623,6 +631,14 @@ impl<B: Backend> Autocast<B> {
 
     fn emit(&self, tensor: Tensor) -> Result<Tensor, OjasError> {
         if !self.region()? || tensor.compute_tag() == COMPUTE_BF16 {
+            return Ok(tensor);
+        }
+        self.round_new(&tensor)
+    }
+
+    fn emit_bf16(&self, tensor: Tensor) -> Result<Tensor, OjasError> {
+        self.pass()?;
+        if tensor.compute_tag() == COMPUTE_BF16 {
             return Ok(tensor);
         }
         self.round_new(&tensor)
@@ -758,6 +774,14 @@ impl<B: Backend> BackendCore for Autocast<B> {
         Ok(AutocastGuard {
             pop: Some(Box::new(move || pop(&shared, thread, id))),
         })
+    }
+
+    fn autocast_mode(&self) -> Result<AutocastMode, OjasError> {
+        if self.region()? {
+            Ok(AutocastMode::Bf16)
+        } else {
+            Ok(AutocastMode::Off)
+        }
     }
 
     fn upload(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
@@ -1595,7 +1619,18 @@ impl<B: Backend> BackendModule for Autocast<B> {
         window: Option<usize>,
     ) -> Result<(Tensor, Tensor, Tensor), OjasError> {
         if output.compute_tag() == COMPUTE_BF16 {
-            return self.causal_sdpa_backward_recompute(q, k, v, grad_output, window);
+            let q = self.prep_bf16(q)?;
+            let k = self.prep_bf16(k)?;
+            let v = self.prep_bf16(v)?;
+            let grad_output = self.prep_bf16(grad_output)?;
+            let (gq, gk, gv) =
+                self.inner
+                    .causal_sdpa_backward_recompute(&q, &k, &v, &grad_output, window)?;
+            return Ok((
+                self.emit_bf16(gq)?,
+                self.emit_bf16(gk)?,
+                self.emit_bf16(gv)?,
+            ));
         }
         let q = self.prep(q)?;
         let k = self.prep(k)?;
@@ -1685,6 +1720,36 @@ impl<B: Backend> BackendModule for Autocast<B> {
         opts: AttentionOpts<'_>,
         bias_grad: bool,
     ) -> Result<AttentionGrad, OjasError> {
+        if output.compute_tag() == COMPUTE_BF16 {
+            let q = self.prep_bf16(q)?;
+            let k = self.prep_bf16(k)?;
+            let v = self.prep_bf16(v)?;
+            let grad_output = self.prep_bf16(grad_output)?;
+            let bias = opts.bias.map(|b| self.prep_bf16(b)).transpose()?;
+            let opts = AttentionOpts {
+                bias: bias.as_deref(),
+                ..opts
+            };
+            // The same operands the forward saw, so the recomputed lse has
+            // the saved lse's bits.
+            let (output, lse) = self.inner.attention_forward_saving(&q, &k, &v, opts)?;
+            let grads = self.inner.attention_backward(
+                &q,
+                &k,
+                &v,
+                &output,
+                &lse,
+                &grad_output,
+                opts,
+                bias_grad,
+            )?;
+            return Ok(AttentionGrad {
+                q: self.emit_bf16(grads.q)?,
+                k: self.emit_bf16(grads.k)?,
+                v: self.emit_bf16(grads.v)?,
+                bias: grads.bias.map(|g| self.emit_bf16(g)).transpose()?,
+            });
+        }
         let q = self.prep(q)?;
         let k = self.prep(k)?;
         let v = self.prep(v)?;
@@ -1694,24 +1759,16 @@ impl<B: Backend> BackendModule for Autocast<B> {
             bias: bias.as_deref(),
             ..opts
         };
-        let grads = if output.compute_tag() == COMPUTE_BF16 {
-            // The same operands the forward saw, so the recomputed lse has
-            // the saved lse's bits.
-            let (output, lse) = self.inner.attention_forward_saving(&q, &k, &v, opts)?;
-            self.inner.attention_backward(
-                &q,
-                &k,
-                &v,
-                &output,
-                &lse,
-                &grad_output,
-                opts,
-                bias_grad,
-            )?
-        } else {
-            self.inner
-                .attention_backward(&q, &k, &v, output, lse, &grad_output, opts, bias_grad)?
-        };
+        let grads = self.inner.attention_backward(
+            &q,
+            &k,
+            &v,
+            output,
+            lse,
+            &grad_output,
+            opts,
+            bias_grad,
+        )?;
         Ok(AttentionGrad {
             q: self.emit(grads.q)?,
             k: self.emit(grads.k)?,
@@ -3599,6 +3656,41 @@ mod tests {
     }
 
     #[test]
+    fn autocast_mode_tracks_region_stack_out_of_order_drops_and_poison() {
+        let (a, _) = wrap(1 << 12);
+        assert_eq!(a.autocast_mode().unwrap(), AutocastMode::Off);
+        let outer = a.autocast_region(AutocastMode::Bf16).unwrap();
+        assert_eq!(a.autocast_mode().unwrap(), AutocastMode::Bf16);
+        let inner = a.autocast_region(AutocastMode::Off).unwrap();
+        assert_eq!(a.autocast_mode().unwrap(), AutocastMode::Off);
+        let seen = thread::scope(|scope| {
+            let a = &a;
+            scope
+                .spawn(move || a.autocast_mode().unwrap())
+                .join()
+                .unwrap()
+        });
+        assert_eq!(seen, AutocastMode::Off);
+        drop(inner);
+        assert_eq!(a.autocast_mode().unwrap(), AutocastMode::Bf16);
+        drop(outer);
+        assert_eq!(a.autocast_mode().unwrap(), AutocastMode::Off);
+
+        // Dropping guards out of order removes only the dropped frame (the
+        // wrapper is not poisoned), so the mode follows the frames left.
+        let first = a.autocast_region(AutocastMode::Bf16).unwrap();
+        let second = a.autocast_region(AutocastMode::Off).unwrap();
+        drop(first);
+        assert_eq!(a.autocast_mode().unwrap(), AutocastMode::Off);
+        drop(second);
+        assert_eq!(a.autocast_mode().unwrap(), AutocastMode::Off);
+
+        // A poisoned wrapper fails closed.
+        a.shared.depth.fetch_or(POISON_BIT, Ordering::Release);
+        assert!(matches!(a.autocast_mode(), Err(OjasError::Poisoned)));
+    }
+
+    #[test]
     fn guard_is_not_send_and_autocast_clone_shares_region_state() {
         trait AmbiguousIfSend<A> {
             fn some_item() {}
@@ -3926,10 +4018,10 @@ mod tests {
         assert_eq!(autocast.inner.casts.load(Ordering::Relaxed), 1);
     }
 
-    /// Outside a region every method but `autocast_region` (whose region
-    /// stack this wrapper owns) reaches the inner backend, so a new trait
-    /// method that `Autocast` forgets to forward runs the trait default
-    /// here and fails this test.
+    /// Outside a region every method but `autocast_region` and `autocast_mode`
+    /// (whose region stack this wrapper owns) reaches the inner backend, so a
+    /// new trait method that `Autocast` forgets to forward runs the trait
+    /// default here and fails this test.
     #[test]
     fn every_method_but_the_region_reaches_the_inner_backend() {
         use crate::backend::tests::{every_call_reaches_except, Marker};
@@ -3937,7 +4029,8 @@ mod tests {
             budget: Budget::new(1 << 10),
         };
         let wrapped = Autocast::new(&inner);
-        let checked = every_call_reaches_except(&wrapped, &inner, &["autocast_region"]);
+        let checked =
+            every_call_reaches_except(&wrapped, &inner, &["autocast_region", "autocast_mode"]);
         assert_eq!(checked, crate::BACKEND_METHODS.len());
     }
 

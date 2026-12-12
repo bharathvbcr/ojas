@@ -4,7 +4,10 @@
 //! hold less, and every refusal must leave the tape as it was.
 
 use ojas_autograd::{Tape, Var};
-use ojas_core::{Backend, Budget, CeChunk, Numerics, OjasError, Tensor};
+use ojas_core::{
+    Autocast, AutocastMode, Backend, BackendCore, BackendFloat, BackendModule, Budget, CeChunk,
+    Numerics, OjasError, Tensor,
+};
 use ojas_cpu::CpuBackend;
 use ojas_test_support::vals::vals_range as vals;
 
@@ -464,4 +467,93 @@ fn a_failed_backward_replay_leaves_no_nodes_no_bytes_and_no_gradients() {
         got, want,
         "the exact-cap backward differs from the roomy one"
     );
+}
+
+#[test]
+fn checkpointed_bf16_forward_with_off_backward_matches_direct_bit_for_bit() {
+    let run = |checkpoint: bool, backward_bf16: bool| -> Vec<Vec<u32>> {
+        let mut t = Tape::new(Autocast::new(cpu(Numerics::Exact)));
+        let m = Model::new(&mut t);
+        let root = {
+            let _region = t.backend().autocast_region(AutocastMode::Bf16).unwrap();
+            m.forward(&mut t, checkpoint)
+        };
+        assert_eq!(t.backend().autocast_mode().unwrap(), AutocastMode::Off);
+        if backward_bf16 {
+            let _region = t.backend().autocast_region(AutocastMode::Bf16).unwrap();
+            t.backward(root).unwrap();
+            assert_eq!(t.backend().autocast_mode().unwrap(), AutocastMode::Bf16);
+        } else {
+            t.backward(root).unwrap();
+            assert_eq!(t.backend().autocast_mode().unwrap(), AutocastMode::Off);
+        }
+        m.leaves()
+            .into_iter()
+            .map(|v| bits(t.grad(v).unwrap()))
+            .collect()
+    };
+
+    let direct_off = run(false, false);
+    let ckpt_off = run(true, false);
+    assert_eq!(
+        ckpt_off, direct_off,
+        "checkpointed bf16 forward + Off backward must match uncheckpointed bit-for-bit"
+    );
+
+    let direct_bf16 = run(false, true);
+    let ckpt_bf16 = run(true, true);
+    assert_eq!(
+        ckpt_bf16, direct_bf16,
+        "checkpointed bf16 forward + Bf16 backward must match uncheckpointed bit-for-bit"
+    );
+}
+
+#[test]
+fn rec_add_aligns_tags_with_residual_add_backward_and_keeps_sharing() {
+    let budget = Budget::new(1 << 22);
+    let make = |seed: u64| {
+        Tensor::from_f32(&vals(seed, ROWS * DIM, -1.0, 1.0), &[ROWS, DIM], &budget).unwrap()
+    };
+    let x_t = make(101);
+    let w_t = Tensor::from_f32(&vals(102, DIM * DIM, -0.5, 0.5), &[DIM, DIM], &budget).unwrap();
+    let w2_t = Tensor::from_f32(&vals(103, DIM * DIM, -0.5, 0.5), &[DIM, DIM], &budget).unwrap();
+
+    // Mixed addends: `x` is untagged f32 leaf, `h = linear(x, w)` is bf16-tagged,
+    // `y = add(x, h)`, `out = linear(y, w2)` -> grad into `add` is bf16-tagged inside
+    // Bf16 backward, while `x` is untagged f32. Both branches of `add` must receive
+    // COMPUTE_F32 gradients matching `Autocast::residual_add_backward`.
+    let mut t = Tape::new(Autocast::new(cpu(Numerics::Exact)));
+    let _region = t.backend().autocast_region(AutocastMode::Bf16).unwrap();
+    let x = t.leaf(x_t.clone()).unwrap();
+    let w = t.leaf(w_t.clone()).unwrap();
+    let w2 = t.leaf(w2_t.clone()).unwrap();
+    let h = t.linear(x, w).unwrap();
+    let y = t.add(x, h).unwrap();
+    let out = t.linear(y, w2).unwrap();
+    t.backward(out).unwrap();
+
+    // Manual reference using Autocast::residual_add_backward directly.
+    let ac = Autocast::new(cpu(Numerics::Exact));
+    let _r = ac.autocast_region(AutocastMode::Bf16).unwrap();
+    let h_ref = ac.linear_forward(&x_t, &w_t).unwrap();
+    let y_ref = ac.residual_add_forward(&x_t, &h_ref).unwrap();
+    let seed = Tensor::from_f32(&vec![1.0; ROWS * DIM], &[ROWS, DIM], ac.budget()).unwrap();
+    let (gy_ref, _) = ac.linear_backward(&y_ref, &w2_t, &seed).unwrap();
+    assert!(gy_ref.bf16_exact(), "upstream linear grad is bf16-tagged");
+    let (mut gx_ref, gh_ref) = ac.residual_add_backward(&x_t, &h_ref, &gy_ref).unwrap();
+    assert!(
+        !gx_ref.bf16_exact(),
+        "mixed addend residual_add_backward clears bf16 tag"
+    );
+    assert!(!gh_ref.bf16_exact());
+    let (gx_lin, _) = ac.linear_backward(&x_t, &w_t, &gh_ref).unwrap();
+    ac.accumulate_grad(&mut gx_ref, &gx_lin).unwrap();
+
+    let gx_tape = t.grad(x).unwrap();
+    assert_eq!(
+        bits(gx_tape),
+        bits(&gx_ref),
+        "leaf x grad must match residual_add_backward"
+    );
+    assert_eq!(gx_tape.bf16_exact(), gx_ref.bf16_exact());
 }
