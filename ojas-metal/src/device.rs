@@ -3733,19 +3733,20 @@ impl Worker {
             )));
         }
         // The flash kernel runs the same call split-K or scalar would, but only
-        // where the TensorOps body covers it: head dim 32, non-causal, no
-        // window, bias or key lengths, and planes the matrix-unit views address.
+        // where the TensorOps body covers it: a head dim in
+        // `FLASH_CROSS_HEAD_DIMS` (the dispatcher's own list), non-causal, no
+        // window or key lengths, and planes the matrix-unit views address.
         if g.flash {
             if tiled
                 || g.causal
                 || g.window != 0
                 || extra.scalar_only()
-                || !matches!(g.d, 32 | 64 | 128 | 256)
+                || !crate::backend::FLASH_CROSS_HEAD_DIMS.contains(&g.d)
                 || g.has_lens
                 || g.kv_len == 0
             {
                 return Err(metal_err(format!(
-                    "{op}: the flash kernel runs non-causal head dims 32, 64, 128, 256 with no window or key lengths, not causal {} window {} d {} bias {} lens {} splits {}",
+                    "{op}: the flash kernel runs non-causal head dims 16, 32, 64, 128, 256 with no window or key lengths, not causal {} window {} d {} bias {} lens {} splits {}",
                     g.causal,
                     g.window,
                     g.d,

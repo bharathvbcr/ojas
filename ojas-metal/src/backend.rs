@@ -774,7 +774,7 @@ impl MetalBackend {
 
     /// The fewest threadgroups (32 query rows of a plane each) a non-causal,
     /// unwindowed call with no key lengths and no bias, at a head dim in
-    /// `FLASH_CROSS_HEAD_DIMS` (32, 64, 128, 256), must launch for the
+    /// `FLASH_CROSS_HEAD_DIMS` (16, 32, 64, 128, 256), must launch for the
     /// dispatcher to run it on the flash kernel (`FLASH_MIN_GROUPS`; with a
     /// bias the floor is `FLASH_MIN_GROUPS_WITH_BIAS`); fewer stays on split-K or the scalar kernel.
     /// The routing test pins both sides of it. Not a stable API.
@@ -2582,7 +2582,7 @@ enum AttnKernel {
 /// these head dims, with or without an additive bias (a biased call is routed
 /// from [`FLASH_MIN_GROUPS_WITH_BIAS`] threadgroups), and split-K keeps
 /// everything else it ran (key lengths and a short Q).
-const FLASH_CROSS_HEAD_DIMS: [u32; 5] = [16, 32, 64, 128, 256];
+pub(crate) const FLASH_CROSS_HEAD_DIMS: [u32; 5] = [16, 32, 64, 128, 256];
 
 /// Query rows of one flash threadgroup (`ATT_BQ` in the Metal source).
 const FLASH_ROWS_PER_GROUP: u32 = 32;
