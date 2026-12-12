@@ -9,7 +9,10 @@
 //!    the bank (the first sequence of the step overwrites, the rest add), with the batch-mean
 //!    scale its [`Objective`] chose; a loss outside the model (Lappi's span head) reads hidden
 //!    states and hands its gradient back through the callback, and accumulates its own
-//!    parameters' gradients on the host ([`HostParams`]).
+//!    parameters' gradients on the host ([`HostParams`]). A provider that runs several
+//!    sequences of one width in one pass ([`StepProvider::batch_rows`], under a `RowBatch` its
+//!    caller selected) gets them grouped by width instead (`row_passes`); by default every
+//!    sequence is its own pass, in plan order.
 //! 2. The micro-batch's loss is the objective's; a **non-finite loss stops the run here**,
 //!    before the clip, before AdamW, so no moment ever sees it (`AccumulationGroup.add`, rule 3).
 //! 3. When the group is full: the group's loss is the plain mean of its micro-batches' (rule 4;
@@ -686,6 +689,11 @@ pub struct ResumeState {
     pub consumed_n: u64,
     /// Optional SHA-256 of the `TokenBin` shard recorded for `O(1)` cursor-based resume.
     pub shard_sha256: Option<String>,
+    /// The context the checkpoint's provider directory was written under: its own step, seed,
+    /// epoch and consumed digest, as `trainer.json` records them. [`ResumeState::advance_to_epoch`]
+    /// moves the position (epoch, index, digest) and never this, so a resume hands the provider
+    /// the context its files record, not the next epoch's.
+    pub provider_context: CheckpointContext,
     pub host_entries: Vec<ParamSpec>,
     pub host_values: Vec<Vec<f32>>,
     /// Each host entry's moments and its own AdamW step count.
@@ -724,6 +732,134 @@ pub enum TableRule<'a> {
 /// `<module>.lora_B.weight`).
 fn is_lora_adapter_leaf(name: &str) -> bool {
     name.ends_with(".lora_A.weight") || name.ends_with(".lora_B.weight")
+}
+
+/// One planned sequence as the provider's job, at the micro-batch's row scale.
+fn sequence_job(seq: &SequenceWork, row_scale: f32) -> SequenceJob<'_> {
+    SequenceJob {
+        tokens: &seq.tokens,
+        rows: RowTargets {
+            positions: &seq.positions,
+            targets: &seq.targets,
+            scale: row_scale,
+        },
+        hidden_at: &seq.hidden_at,
+    }
+}
+
+/// Keep the objective's own error in `slot` and hand the provider a contract error naming it.
+fn keep_objective_error(slot: &mut Option<TrainError>, e: TrainError) -> StepError {
+    let msg = e.to_string();
+    *slot = Some(e);
+    StepError::Contract(format!("the objective's hidden-state loss failed: {msg}"))
+}
+
+/// The passes a micro-batch's sequences run in, as indices into `sequences`
+/// ([`StepProvider::batch_rows`], contract item 8 of [`super::step`]).
+///
+/// When the provider answers 1 for every width (its default, and what a provider answers under
+/// `RowBatch::Off`), each sequence is its own pass in plan order: the per-row loop, call for
+/// call. Otherwise the sequences are grouped by width, the widths in the order they first appear
+/// and each width's sequences in plan order, and cut into passes of the provider's count for that
+/// width (the last pass of a width may be shorter). The bank then sums the passes' gradients in
+/// that order. An empty sequence is not asked about: its own pass refuses it, as the per-row loop
+/// does.
+fn row_passes<P: StepProvider + ?Sized>(
+    provider: &mut P,
+    sequences: &[SequenceWork],
+) -> Result<Vec<Vec<usize>>, TrainError> {
+    let mut widths: Vec<(usize, Vec<usize>)> = Vec::new();
+    for (i, s) in sequences.iter().enumerate() {
+        let w = s.tokens.len();
+        match widths.iter_mut().find(|(x, _)| *x == w) {
+            Some((_, v)) => v.push(i),
+            None => widths.push((w, vec![i])),
+        }
+    }
+    let mut counts = Vec::with_capacity(widths.len());
+    for (w, idx) in &widths {
+        let r = if *w == 0 {
+            1
+        } else {
+            provider.batch_rows(*w, idx.len())?
+        };
+        if r == 0 || r > idx.len() {
+            return Err(TrainError::Refused(format!(
+                "the provider answered {r} sequences per pass for {} sequences of {w} tokens; a \
+                 pass holds 1 up to that count",
+                idx.len()
+            )));
+        }
+        counts.push(r);
+    }
+    if counts.iter().all(|&r| r == 1) {
+        return Ok((0..sequences.len()).map(|i| vec![i]).collect());
+    }
+    Ok(widths
+        .iter()
+        .zip(&counts)
+        .flat_map(|((_, idx), &r)| idx.chunks(r).map(<[usize]>::to_vec))
+        .collect())
+}
+
+/// One plan sequence's outside-loss gradient: `(sequence, positions, hidden) -> gradient`.
+type RowGrad<'a> = dyn FnMut(usize, &[u32], &[f32]) -> Result<Vec<f32>, StepError> + 'a;
+
+/// The outside loss of a pass of several sequences: `flat` holds positions `row * tokens +
+/// position` (rows ascending, [`StepProvider::accumulate_batch`]) and `hidden` their
+/// `[flat.len(), width]` states. Each row's run is handed to `grad` as the plan's sequence
+/// `pass[row]` with its own positions, in row order, and the gradients are joined in the same
+/// order. A position out of the pass, a row out of order or a block of the wrong size is refused.
+fn split_outside(
+    flat: &[u32],
+    hidden: &[f32],
+    tokens: usize,
+    width: usize,
+    pass: &[usize],
+    grad: &mut RowGrad<'_>,
+) -> Result<Vec<f32>, StepError> {
+    let contract = |m: String| StepError::Contract(m);
+    if tokens == 0 || flat.len().checked_mul(width) != Some(hidden.len()) {
+        return Err(contract(format!(
+            "{} hidden values for {} positions of width {width}",
+            hidden.len(),
+            flat.len()
+        )));
+    }
+    let mut out = Vec::with_capacity(hidden.len());
+    let mut last_row: Option<usize> = None;
+    let mut k = 0;
+    while k < flat.len() {
+        let row = flat[k] as usize / tokens;
+        if row >= pass.len() || last_row.is_some_and(|r| row <= r) {
+            return Err(contract(format!(
+                "flat position {} is row {row} of a pass of {} after row {last_row:?}; rows come \
+                 ascending, each once",
+                flat[k],
+                pass.len()
+            )));
+        }
+        last_row = Some(row);
+        let end = k + flat[k..]
+            .iter()
+            .take_while(|&&f| f as usize / tokens == row)
+            .count();
+        let local: Vec<u32> = flat[k..end]
+            .iter()
+            .map(|&f| f - (row * tokens) as u32)
+            .collect();
+        let g = grad(pass[row], &local, &hidden[k * width..end * width])?;
+        if g.len() != (end - k) * width {
+            return Err(contract(format!(
+                "the outside loss returned {} values for {} positions of width {width}",
+                g.len(),
+                end - k
+            )));
+        }
+        out.extend(g);
+        k = end;
+    }
+    Ok(out)
 }
 
 /// Run the loop. `batches` yields this epoch's batches in order; a resume skips (and hashes)
@@ -1026,15 +1162,8 @@ where
                 "the checkpoint's host parameters describe a different head".into(),
             ));
         }
-        provider.load_state_with(
-            &r.dir.join("provider"),
-            &CheckpointContext {
-                optimizer_step: r.optimizer_step,
-                seed: r.seed,
-                epoch: r.epoch,
-                consumed_digest: r.consumed_digest.clone(),
-            },
-        )?;
+        r.check_provider_context()?;
+        provider.load_state_with(&r.dir.join("provider"), &r.provider_context)?;
         if provider.step_count() != r.optimizer_step {
             return Err(TrainError::Refused(format!(
                 "the provider's restored step count is {} but the checkpoint is at step {}",
@@ -1225,43 +1354,69 @@ where
             h.zero_grads();
         }
         let width = provider.hidden_size();
-        let mut row_sums = Vec::with_capacity(plan.sequences.len());
-        for (i, seq) in plan.sequences.iter().enumerate() {
+        let passes = row_passes(provider, &plan.sequences)?;
+        let mut row_sums = vec![0.0f64; plan.sequences.len()];
+        for pass in &passes {
             let mode = if first_in_group {
                 BankMode::Overwrite
             } else {
                 BankMode::Add
             };
             first_in_group = false;
-            let job = SequenceJob {
-                tokens: &seq.tokens,
-                rows: RowTargets {
-                    positions: &seq.positions,
-                    targets: &seq.targets,
-                    scale: plan.row_scale,
-                },
-                hidden_at: &seq.hidden_at,
-            };
             // The objective's own error is kept and preferred over the provider's report of it.
             let mut objective_error: Option<TrainError> = None;
-            let result = if seq.hidden_at.is_empty() {
-                provider.accumulate(&job, mode, None)
+            if let &[i] = pass.as_slice() {
+                let seq = &plan.sequences[i];
+                let job = sequence_job(seq, plan.row_scale);
+                let result = if seq.hidden_at.is_empty() {
+                    provider.accumulate(&job, mode, None)
+                } else {
+                    let obj = &mut *objective;
+                    let err = &mut objective_error;
+                    let mut ext = |pos: &[u32], hidden: &[f32]| -> Result<Vec<f32>, StepError> {
+                        obj.hidden_grad(i, pos, hidden, width)
+                            .map_err(|e| keep_objective_error(err, e))
+                    };
+                    provider.accumulate(&job, mode, Some(&mut ext))
+                };
+                match (result, objective_error) {
+                    (Ok(sum), None) => row_sums[i] = sum,
+                    (_, Some(e)) => return Err(e),
+                    (Err(e), None) => return Err(e.into()),
+                }
+                continue;
+            }
+            let jobs: Vec<SequenceJob<'_>> = pass
+                .iter()
+                .map(|&i| sequence_job(&plan.sequences[i], plan.row_scale))
+                .collect();
+            let tokens = plan.sequences[pass[0]].tokens.len();
+            let result = if pass.iter().all(|&i| plan.sequences[i].hidden_at.is_empty()) {
+                provider.accumulate_batch(&jobs, mode, None)
             } else {
                 let obj = &mut *objective;
                 let err = &mut objective_error;
-                let mut ext = |pos: &[u32], hidden: &[f32]| -> Result<Vec<f32>, StepError> {
-                    obj.hidden_grad(i, pos, hidden, width).map_err(|e| {
-                        let msg = e.to_string();
-                        *err = Some(e);
-                        StepError::Contract(format!(
-                            "the objective's hidden-state loss failed: {msg}"
-                        ))
+                let mut ext = |flat: &[u32], hidden: &[f32]| -> Result<Vec<f32>, StepError> {
+                    split_outside(flat, hidden, tokens, width, pass, &mut |i, pos, h| {
+                        obj.hidden_grad(i, pos, h, width)
+                            .map_err(|e| keep_objective_error(err, e))
                     })
                 };
-                provider.accumulate(&job, mode, Some(&mut ext))
+                provider.accumulate_batch(&jobs, mode, Some(&mut ext))
             };
             match (result, objective_error) {
-                (Ok(sum), None) => row_sums.push(sum),
+                (Ok(sums), None) if sums.len() == pass.len() => {
+                    for (&i, sum) in pass.iter().zip(sums) {
+                        row_sums[i] = sum;
+                    }
+                }
+                (Ok(sums), None) => {
+                    return Err(TrainError::Refused(format!(
+                        "the provider returned {} row sums for a pass of {} sequences",
+                        sums.len(),
+                        pass.len()
+                    )));
+                }
                 (_, Some(e)) => return Err(e),
                 (Err(e), None) => return Err(e.into()),
             }
@@ -1511,7 +1666,9 @@ pub struct EpochSource<I> {
 /// last. Epoch `e`'s data is `source(e)`, drawn by the caller from (seed, `e`); between epochs the
 /// epoch-end checkpoint is read back and moved on with [`ResumeState::advance_to_epoch`], so the
 /// step count, the moments, the loss log and the consumed digest continue and the schedule (whose
-/// `total_steps` covers all epochs) is one cosine over the run, never restarted. A resume
+/// `total_steps` covers all epochs) is one cosine over the run, never restarted. The provider
+/// loads that checkpoint under the context it was written in
+/// ([`ResumeState::provider_context`]: the finished epoch and its digest), not the next epoch's. A resume
 /// checkpoint from the middle of epoch `k` continues into epoch `k` and on to the end; one cut at
 /// the very end of an epoch moves straight on to the next.
 ///
@@ -1802,7 +1959,7 @@ fn write_checkpoint<P: StepProvider, O: Objective>(
     fs::create_dir(&staging).map_err(|e| io(&staging, e))?;
     let provider_dir = staging.join("provider");
     fs::create_dir(&provider_dir).map_err(|e| io(&provider_dir, e))?;
-    let written = provider.save_state_with(
+    let written = provider.save_state_with_digests(
         &provider_dir,
         &CheckpointContext {
             optimizer_step: body.optimizer_step,
@@ -1813,7 +1970,7 @@ fn write_checkpoint<P: StepProvider, O: Objective>(
     )?;
     let mut provider_files = Vec::new();
     let mut provider_keys = BTreeSet::new();
-    for path in &written {
+    for (path, precomputed) in &written {
         let rel = path.strip_prefix(&provider_dir).map_err(|_| {
             TrainError::Refused(format!(
                 "{} was written outside the provider directory",
@@ -1826,7 +1983,20 @@ fn write_checkpoint<P: StepProvider, O: Objective>(
                 "the provider listed {key:?} twice"
             )));
         }
-        let digest = file_digest(path, MAX_PROVIDER_FILE_BYTES, "provider file cap")?;
+        let digest = match precomputed {
+            Some(d) => {
+                if d.len() != 64 || !d.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+                    return Err(TrainError::Refused(format!(
+                        "the provider returned a malformed sha256 digest for {key:?}"
+                    )));
+                }
+                // Still check that the path is a regular file (nofollow) within the cap,
+                // without re-reading its payload from disk.
+                let _ = open_capped(path, MAX_PROVIDER_FILE_BYTES, "provider file cap")?;
+                d.clone()
+            }
+            None => file_digest(path, MAX_PROVIDER_FILE_BYTES, "provider file cap")?,
+        };
         provider_files.push((key, Value::from(digest)));
     }
     // A checkpoint whose provider directory holds more or less than it lists could not be
@@ -1995,8 +2165,9 @@ fn read_decay(sched: &Value, path: &Path) -> Result<Decay, TrainError> {
 impl ResumeState {
     /// Move a checkpoint taken at the end of epoch `self.epoch` to the start of `epoch`, the
     /// next one: position 0, the consumed digest chained onto the finished epoch's. Everything
-    /// else (step count, loss log, host moments, the provider directory) is carried as it is, so
-    /// the schedule and the optimizer continue where the last epoch stopped.
+    /// else (step count, loss log, host moments, the provider directory and the context it was
+    /// written under, [`ResumeState::provider_context`]) is carried as it is, so the schedule and
+    /// the optimizer continue where the last epoch stopped.
     ///
     /// `epoch_batches` is how many batches epoch `self.epoch` has, from the caller's plan; the
     /// loop cannot know it (a truncated source also ends with `DataExhausted`). It is refused
@@ -2041,10 +2212,52 @@ impl ResumeState {
             )));
         }
         self.consumed_digest = link.prefix().hexdigest();
+        self.consumed_n = link.n;
         self.epoch_link = Some(link);
         self.epoch = epoch;
         self.next_index = 0;
         Ok(self)
+    }
+
+    /// Refuse a resume whose provider context is not one this position can stand on. Two shapes
+    /// are accepted: the checkpoint's own (the same epoch and consumed digest), and, after
+    /// [`ResumeState::advance_to_epoch`], the epoch-end checkpoint's of the epoch just before,
+    /// at position 0 of this one, with this epoch's digest chained onto it. Anything else (a
+    /// position moved by hand, a context of another step or seed) is refused before the provider
+    /// is touched; the provider then checks its own record against the context.
+    fn check_provider_context(&self) -> Result<(), TrainError> {
+        let c = &self.provider_context;
+        if c.optimizer_step != self.optimizer_step || c.seed != self.seed {
+            return Err(TrainError::Refused(format!(
+                "the checkpoint's provider files were written at step {} under seed {}, but the \
+                 resume is at step {} under seed {}",
+                c.optimizer_step, c.seed, self.optimizer_step, self.seed
+            )));
+        }
+        if c.epoch == self.epoch {
+            if c.consumed_digest == self.consumed_digest {
+                return Ok(());
+            }
+            return Err(TrainError::Refused(format!(
+                "the checkpoint's provider files were written in epoch {} under another consumed \
+                 digest than the resume position's",
+                c.epoch
+            )));
+        }
+        let advanced = c.epoch.checked_add(1) == Some(self.epoch)
+            && self.next_index == 0
+            && self.epoch_link.as_ref().is_some_and(|l| {
+                l.digest == c.consumed_digest && l.prefix().hexdigest() == self.consumed_digest
+            });
+        if advanced {
+            return Ok(());
+        }
+        Err(TrainError::Refused(format!(
+            "the resume is at epoch {} index {} but the checkpoint's provider files were written \
+             in epoch {}; a checkpoint crosses into the next epoch only from that epoch's end, \
+             through ResumeState::advance_to_epoch",
+            self.epoch, self.next_index, c.epoch
+        )))
     }
 
     /// Read `ckpt_dir` (one `ckpt-<step>` directory), checking every recorded digest.
@@ -2274,23 +2487,33 @@ impl ResumeState {
                 Some(digest)
             }
         };
+        let optimizer_step = as_u64(&v, "optimizer_step", p)?;
+        let seed = as_u64(&v, "seed", p)?;
+        let consumed_digest = field(&v, "consumed_digest", p)?
+            .as_str()
+            .map_err(|_| TrainError::Refused("consumed_digest".into()))?
+            .to_string();
         let state = Self {
             dir: ckpt_dir.to_path_buf(),
             epoch,
             epochs,
             epoch_link,
             next_index: as_u64(&v, "next_index", p)?,
-            optimizer_step: as_u64(&v, "optimizer_step", p)?,
-            seed: as_u64(&v, "seed", p)?,
+            optimizer_step,
+            seed,
             schedule,
             grad_accum,
             loss_log,
             steps,
             channel_log,
-            consumed_digest: field(&v, "consumed_digest", p)?
-                .as_str()
-                .map_err(|_| TrainError::Refused("consumed_digest".into()))?
-                .to_string(),
+            // The provider files were written by this same checkpoint, under its own position.
+            provider_context: CheckpointContext {
+                optimizer_step,
+                seed,
+                epoch,
+                consumed_digest: consumed_digest.clone(),
+            },
+            consumed_digest,
             consumed_n: as_u64(&v, "consumed_n", p)?,
             shard_sha256,
             host_entries,

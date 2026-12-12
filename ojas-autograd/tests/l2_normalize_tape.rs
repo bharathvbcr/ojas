@@ -90,10 +90,13 @@ fn the_tape_chains_the_l2_normalize_backward() {
     let v = leaves(&mut tape, &k);
     let z = net(&mut tape, &v);
     assert_eq!(tape.value(z).unwrap().shape(), &[ROWS, DIM]);
-    tape.backward(z).unwrap();
+    let ones = Tensor::from_f32(&[1.0; ROWS * DIM], &[ROWS, DIM], be.budget()).unwrap();
+    tape.backward_with_grad(z, ones).unwrap();
     for ((var, want), name) in v.iter().zip(&want).zip(NAMES) {
         let got = tape
             .grad(*var)
+            .unwrap()
+            .present()
             .unwrap_or_else(|| panic!("{name} takes a gradient"));
         assert_eq!(got.shape(), want.shape(), "{name}");
         assert_eq!(bits(got), bits(want), "{name}");
@@ -108,9 +111,14 @@ fn a_checkpointed_l2_normalize_segment_gives_the_same_bits() {
     let mut tape = Tape::new(be.clone());
     let v = leaves(&mut tape, &k);
     let out = tape.checkpoint(|t| Ok(vec![net(t, &v)])).unwrap();
-    tape.backward(out[0]).unwrap();
+    let ones = Tensor::from_f32(&[1.0; ROWS * DIM], &[ROWS, DIM], be.budget()).unwrap();
+    tape.backward_with_grad(out[0], ones).unwrap();
     for ((var, want), name) in v.iter().zip(&want).zip(NAMES) {
-        assert_eq!(bits(tape.grad(*var).unwrap()), bits(want), "{name}");
+        assert_eq!(
+            bits(tape.grad(*var).unwrap().present().unwrap()),
+            bits(want),
+            "{name}"
+        );
     }
 }
 
@@ -136,7 +144,8 @@ fn the_tapes_l2_normalize_gradients_match_central_differences() {
     let mut tape = Tape::new(be.clone());
     let v = leaves(&mut tape, &k);
     let z = net(&mut tape, &v);
-    tape.backward(z).unwrap();
+    let ones = Tensor::from_f32(&[1.0; ROWS * DIM], &[ROWS, DIM], be.budget()).unwrap();
+    tape.backward_with_grad(z, ones).unwrap();
     let flat: Vec<f64> = k
         .iter()
         .flat_map(|t| t.to_f32_vec().unwrap())
@@ -145,7 +154,13 @@ fn the_tapes_l2_normalize_gradients_match_central_differences() {
     let numeric = central_diff(&flat, 1e-5, |p| Ok(net_f64(p))).unwrap();
     let mut at = 0;
     for (var, name) in v.iter().zip(NAMES) {
-        let got = tape.grad(*var).unwrap().to_f32_vec().unwrap();
+        let got = tape
+            .grad(*var)
+            .unwrap()
+            .present()
+            .unwrap()
+            .to_f32_vec()
+            .unwrap();
         gradients_match(&got, &numeric[at..at + got.len()], 2e-5, 2e-3)
             .unwrap_or_else(|e| panic!("{name}: {e}"));
         at += got.len();
@@ -163,8 +178,15 @@ fn the_rows_below_eps_take_the_gradient_divided_by_eps() {
     let mut tape = Tape::new(be.clone());
     let v = leaves(&mut tape, &k);
     let z = net(&mut tape, &v);
-    tape.backward(z).unwrap();
-    let gx = tape.grad(v[0]).unwrap().to_f32_vec().unwrap();
+    let ones = Tensor::from_f32(&[1.0; ROWS * DIM], &[ROWS, DIM], be.budget()).unwrap();
+    tape.backward_with_grad(z, ones).unwrap();
+    let gx = tape
+        .grad(v[0])
+        .unwrap()
+        .present()
+        .unwrap()
+        .to_f32_vec()
+        .unwrap();
     // The gradient reaching the normalize is `r` itself (the weighting's
     // other factor), so the clamped rows are `r / eps`.
     let r = k[1].to_f32_vec().unwrap();
@@ -222,14 +244,15 @@ fn a_variable_off_the_tape_is_refused_and_pushes_nothing() {
     let a = tape
         .leaf(Tensor::from_f32(&X, &[ROWS, DIM], be.budget()).unwrap())
         .unwrap();
-    match tape.l2_normalize(Var(99), EPS) {
+    let mut other = Tape::new(be.clone());
+    let ghost = other
+        .leaf(Tensor::from_f32(&X, &[ROWS, DIM], be.budget()).unwrap())
+        .unwrap();
+    match tape.l2_normalize(ghost, EPS) {
         Err(OjasError::OutOfRange { op, .. }) => assert_eq!(op, "Tape::l2_normalize"),
         other => panic!("expected OutOfRange, got {other:?}"),
     }
-    assert!(
-        tape.value(Var(1)).is_err(),
-        "a refused record pushed a node"
-    );
+    assert_eq!(tape.len(), 1, "a refused record pushed a node");
     // The next record still lands where it should.
-    assert_eq!(tape.l2_normalize(a, EPS).unwrap(), Var(1));
+    assert_eq!(tape.l2_normalize(a, EPS).unwrap().index(), 1);
 }

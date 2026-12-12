@@ -70,6 +70,17 @@ use crate::{
 /// The group size every [`AffineSpec`] carries: the size mlx's goldens cover.
 pub const AFFINE_GROUP_SIZE: usize = 64;
 
+/// The identity of what [`quantize_affine`] and [`dequantize_affine_bf16`] write: a quantised
+/// base or twin records it beside the bytes it made. It changes whenever the codes, scales,
+/// biases or dequantised values written for any input change; ojas-model's
+/// `qwen35_quant_base` test pins it together with the digest of the tiny base's q8 and q4
+/// outputs, so a change to the outputs without a new id fails there.
+pub const AFFINE_QUANTISER_ID: &str = "ojas-core.quantize_affine.mlx-gpu.v1";
+
+/// The mlx version whose `mx.quantize` / `mx.dequantize` (`stream=mx.gpu`) outputs the
+/// quantiser reproduces byte for byte: the oracle of the goldens.
+pub const AFFINE_ORACLE_MLX_VERSION: &str = "0.31.2";
+
 /// `bf16::MAX` as f32 (`0x7F7F0000`): the initial `w_min` of the quantiser.
 const BF16_MAX: f32 = 3.389_531_4e38;
 /// The smallest scale the quantiser writes before the `edge / q0` refinement (mlx `eps`).

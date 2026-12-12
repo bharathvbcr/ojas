@@ -9,7 +9,7 @@
 
 #![allow(clippy::identity_op, clippy::useless_vec, clippy::needless_range_loop)]
 
-use ojas_autograd::{Tape, Var};
+use ojas_autograd::Tape;
 use ojas_core::{Budget, Conv2dParams, Numerics, OjasError, Tensor};
 use ojas_cpu::CpuBackend;
 
@@ -84,20 +84,32 @@ fn tier5_autograd_01_vision_and_gemma_pipeline_chaining() {
     tape.backward(out_var).expect("backward");
 
     // Verify all leaf gradients exist, are finite, and have non-zero elements
-    let gx = tape.grad(x_var).expect("gx exists");
+    let gx = tape.grad(x_var).unwrap().present().expect("gx exists");
     assert_eq!(gx.shape(), &[1, 2, 8, 8]);
     assert!(host(gx).iter().any(|&v| v != 0.0));
     assert!(host(gx).iter().all(|v| v.is_finite()));
 
-    let gw_conv = tape.grad(w_conv_var).expect("gw_conv exists");
+    let gw_conv = tape
+        .grad(w_conv_var)
+        .unwrap()
+        .present()
+        .expect("gw_conv exists");
     assert_eq!(gw_conv.shape(), &[4, 2, 3, 3]);
     assert!(host(gw_conv).iter().all(|v| v.is_finite()));
 
-    let gb_conv = tape.grad(b_conv_var).expect("gb_conv exists");
+    let gb_conv = tape
+        .grad(b_conv_var)
+        .unwrap()
+        .present()
+        .expect("gb_conv exists");
     assert_eq!(gb_conv.shape(), &[4]);
     assert!(host(gb_conv).iter().all(|v| v.is_finite()));
 
-    let gw_lin = tape.grad(w_lin_var).expect("gw_lin exists");
+    let gw_lin = tape
+        .grad(w_lin_var)
+        .unwrap()
+        .present()
+        .expect("gw_lin exists");
     assert_eq!(gw_lin.shape(), &[1, 64]);
     assert!(host(gw_lin).iter().all(|v| v.is_finite()));
 }
@@ -123,10 +135,11 @@ fn tier5_autograd_02_fan_out_fan_in_residual_gradient_unsharing() {
     // Recombine via Add: both branches flow into add
     let add_var = tape.add(down_var, relu_var).expect("add");
 
-    tape.backward_seeded(add_var, 1.0).expect("backward");
+    let ones = upload(&be, &vec![1.0f32; 32], &[1, 2, 4, 4]);
+    tape.backward_with_grad(add_var, ones).expect("backward");
 
     // Leaf x must have accumulated gradients from BOTH branches without allocation corruption
-    let gx = tape.grad(x_var).expect("gx exists");
+    let gx = tape.grad(x_var).unwrap().present().expect("gx exists");
     assert_eq!(gx.shape(), &[1, 2, 4, 4]);
     let vals = host(gx);
     assert!(vals.iter().all(|v| v.is_finite()));
@@ -156,14 +169,21 @@ fn tier5_autograd_03_frozen_leaf_gradient_isolation() {
     let lin_var = tape.linear_bias(x_var, w_var, b_var).expect("linear_bias");
     let gelu_var = tape.gelu_tanh(lin_var).expect("gelu_tanh");
 
-    tape.backward_seeded(gelu_var, 1.0).expect("backward");
+    let ones = upload(&be, &[1.0f32; 2], &[1, 2]);
+    tape.backward_with_grad(gelu_var, ones).expect("backward");
 
     // Trainable leaves x and b must have gradients
-    assert!(tape.grad(x_var).is_some());
-    assert!(tape.grad(b_var).is_some());
+    assert!(matches!(
+        tape.grad(x_var),
+        Ok(ojas_autograd::Grad::Present(_))
+    ));
+    assert!(matches!(
+        tape.grad(b_var),
+        Ok(ojas_autograd::Grad::Present(_))
+    ));
     // Frozen leaf w must NOT have gradient
     assert!(
-        tape.grad(w_var).is_none(),
+        matches!(tape.grad(w_var), Ok(ojas_autograd::Grad::Frozen)),
         "frozen leaf must have no gradient"
     );
 }
@@ -186,8 +206,11 @@ fn tier5_autograd_04_checkpointed_vision_segment_equivalence() {
             Ok(vec![relu])
         })
         .expect("checkpoint");
-    tape1.backward_seeded(outs1[0], 1.0).expect("backward1");
-    let gx1 = host_bits(tape1.grad(x1).expect("gx1"));
+    let ones1 = upload(&be, &[1.0f32; 16], &[1, 1, 4, 4]);
+    tape1
+        .backward_with_grad(outs1[0], ones1)
+        .expect("backward1");
+    let gx1 = host_bits(tape1.grad(x1).unwrap().present().expect("gx1"));
 
     // Run 2: Uncheckpointed tape
     let mut tape2 = Tape::new(be.clone());
@@ -196,8 +219,9 @@ fn tier5_autograd_04_checkpointed_vision_segment_equivalence() {
     let pool2 = tape2.max_pool2d(x2, [2, 2], [2, 2]).expect("pool2");
     let gelu2 = tape2.gelu_tanh(pool2).expect("gelu2");
     let relu2 = tape2.relu(gelu2).expect("relu2");
-    tape2.backward_seeded(relu2, 1.0).expect("backward2");
-    let gx2 = host_bits(tape2.grad(x2).expect("gx2"));
+    let ones2 = upload(&be, &[1.0f32; 16], &[1, 1, 4, 4]);
+    tape2.backward_with_grad(relu2, ones2).expect("backward2");
+    let gx2 = host_bits(tape2.grad(x2).unwrap().present().expect("gx2"));
 
     // Both must match bit for bit!
     assert_eq!(
@@ -228,8 +252,10 @@ fn tier5_autograd_05_tape_error_and_nonfinite_seed_boundaries() {
     ));
 
     // 2. Variable not on tape
+    let mut other = Tape::new(be.clone());
+    let foreign = other.leaf(upload(&be, &[1.0], &[1])).expect("foreign");
     assert!(matches!(
-        tape.backward(Var(9999)),
+        tape.backward(foreign),
         Err(OjasError::OutOfRange { .. })
     ));
 

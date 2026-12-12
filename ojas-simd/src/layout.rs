@@ -92,7 +92,7 @@ impl Problem {
 }
 
 /// How one operand is addressed by row-major CBLAS.
-#[cfg(all(feature = "accelerate", target_os = "macos"))]
+#[cfg(any(all(feature = "accelerate", target_os = "macos"), feature = "cblas"))]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct BlasOperand {
     /// `CblasTrans`: the operand is stored as its transpose, row-major.
@@ -101,7 +101,7 @@ pub(crate) struct BlasOperand {
 }
 
 /// A validated `cblas_sgemm` call in row-major order.
-#[cfg(all(feature = "accelerate", target_os = "macos"))]
+#[cfg(any(all(feature = "accelerate", target_os = "macos"), feature = "cblas"))]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct BlasCall {
     pub m: i32,
@@ -113,7 +113,7 @@ pub(crate) struct BlasCall {
     pub beta: f32,
 }
 
-#[cfg(all(feature = "accelerate", target_os = "macos"))]
+#[cfg(any(all(feature = "accelerate", target_os = "macos"), feature = "cblas"))]
 fn to_int(v: usize) -> Result<i32, SimdError> {
     i32::try_from(v).map_err(|_| SimdError::DimensionTooLarge { value: v })
 }
@@ -121,7 +121,7 @@ fn to_int(v: usize) -> Result<i32, SimdError> {
 /// Row-major CBLAS addressing for a `rows × cols` operand with strides
 /// `(rs, cs)`. A stride along an axis of length 1 is never multiplied by a
 /// nonzero index, so it is replaced by whichever value makes a layout legal.
-#[cfg(all(feature = "accelerate", target_os = "macos"))]
+#[cfg(any(all(feature = "accelerate", target_os = "macos"), feature = "cblas"))]
 fn blas_operand(
     rows: usize,
     cols: usize,
@@ -150,7 +150,7 @@ fn blas_operand(
     }
 }
 
-#[cfg(all(feature = "accelerate", target_os = "macos"))]
+#[cfg(any(all(feature = "accelerate", target_os = "macos"), feature = "cblas"))]
 impl BlasCall {
     pub fn from_problem(p: &Problem) -> Result<BlasCall, SimdError> {
         let ldc = if p.m <= 1 { p.n.max(1) } else { p.c_rs };
