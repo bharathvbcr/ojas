@@ -30,14 +30,14 @@ mod qwen35_common;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use ojas_core::{
     forward_backend_methods, BackendCore, BackendFloat, BackendId, BackendInt, BackendModule,
     DType, Numerics, Tensor,
 };
 use ojas_cpu::CpuBackend;
-use ojas_io::sha256::open_sha256_hex;
+use ojas_io::sha256::{open_sha256_hex, HashedFile};
 use ojas_io::SafeTensors;
 use ojas_model::lora::LoraConfig;
 use ojas_model::preflight::{Calibration, Point};
@@ -90,6 +90,7 @@ fn base_identity() -> BaseIdentity {
     BaseIdentity {
         file_name: BASE_FILE.to_string(),
         sha256: sha,
+        shards: Vec::new(),
         quantizer: None,
     }
 }
@@ -99,6 +100,7 @@ fn open_config(widest: usize) -> OpenConfig {
         spec: spec(),
         prefix: PREFIX.to_string(),
         base_path: dir().join(BASE_FILE),
+        base_file: None,
         base_id: base_identity(),
         linears: DType::F32,
         table: DType::F32,
@@ -1847,4 +1849,275 @@ fn the_rng_state_is_the_seed_then_the_epoch_little_endian_and_round_trips() {
     ] {
         assert!(resumed.load_state_with(&tmp.0, &wrong).is_err(), "{what}");
     }
+}
+
+/// A copy of the fixture base in its own directory under its pinned name, and
+/// that copy opened and hashed once.
+fn hashed_copy(tmp: &Tmp) -> (PathBuf, Arc<HashedFile>) {
+    let path = tmp.0.join(BASE_FILE);
+    std::fs::copy(dir().join(BASE_FILE), &path).unwrap();
+    let hashed = Arc::new(HashedFile::open(&path).unwrap());
+    assert_eq!(hashed.sha256(), base_identity().sha256);
+    (path, hashed)
+}
+
+fn open_hashed(base_path: PathBuf, base_file: Option<Arc<HashedFile>>) -> Result<P, StepError> {
+    let mut cfg = open_config(16);
+    cfg.base_path = base_path;
+    cfg.base_file = base_file;
+    TapeStepProvider::open_lora(cpu(), DeviceHooks::default(), cfg, lora_init(true))
+}
+
+/// A base handed over already hashed trains to the same bits as one opened
+/// and hashed by the provider, and one handle serves two opens.
+#[test]
+fn a_hashed_base_trains_to_the_bits_of_a_base_opened_by_path() {
+    let tmp = Tmp::new();
+    let (path, hashed) = hashed_copy(&tmp);
+    let mut by_path = open(16, true);
+    let mut by_handle = open_hashed(path.clone(), Some(hashed.clone())).unwrap();
+    let mut again = open_hashed(path, Some(hashed)).unwrap();
+    let want = run_steps(&mut by_path, 0, 2);
+    assert_eq!(run_steps(&mut by_handle, 0, 2), want);
+    assert_eq!(run_steps(&mut again, 0, 2), want);
+    let j = job(10, 3, 1.0, true);
+    for p in [&mut by_path, &mut by_handle] {
+        let mut ext = outside;
+        p.accumulate(&j.view(), BankMode::Overwrite, Some(&mut ext))
+            .unwrap();
+    }
+    assert_eq!(
+        bits_all(&grads_of(&mut by_handle)),
+        bits_all(&grads_of(&mut by_path))
+    );
+}
+
+/// The provider parses the handle it was given, not whatever the path names
+/// later: with other bytes renamed over the path, the handle still opens (its
+/// digest is the pinned one and its bytes are the hashed ones), while an open
+/// by path hashes the new bytes and is refused.
+#[test]
+fn a_hashed_base_is_read_from_its_handle_not_from_its_path() {
+    let tmp = Tmp::new();
+    let (path, hashed) = hashed_copy(&tmp);
+    let other = tmp.0.join("other");
+    std::fs::write(&other, b"not the base").unwrap();
+    std::fs::rename(&other, &path).unwrap();
+
+    let refused = expect_err(open_hashed(path.clone(), None));
+    assert!(refused.to_string().contains("sha256"), "{refused}");
+
+    let mut by_handle = open_hashed(path, Some(hashed)).unwrap();
+    let mut by_path = open(16, true);
+    assert_eq!(
+        run_steps(&mut by_handle, 0, 1),
+        run_steps(&mut by_path, 0, 1)
+    );
+}
+
+/// A handle opened from another path than `base_path` and a handle whose
+/// digest is not the pin are each refused before the provider opens.
+#[test]
+fn a_hashed_base_of_another_path_or_another_pin_is_refused() {
+    let tmp = Tmp::new();
+    let (path, hashed) = hashed_copy(&tmp);
+
+    let elsewhere = expect_err(open_hashed(dir().join(BASE_FILE), Some(hashed.clone())));
+    assert!(elsewhere.to_string().contains("base_file"), "{elsewhere}");
+
+    let mut wrong_pin = open_config(16);
+    wrong_pin.base_path = path;
+    wrong_pin.base_file = Some(hashed);
+    wrong_pin.base_id.sha256 = "0".repeat(64);
+    let refused = expect_err(TapeStepProvider::open_lora(
+        cpu(),
+        DeviceHooks::default(),
+        wrong_pin,
+        lora_init(true),
+    ));
+    assert!(refused.to_string().contains("sha256"), "{refused}");
+}
+
+/// The window between the hash and the parse: the base is rewritten in place,
+/// same length, its modification time put back, after it was hashed and before
+/// the provider opens. The bytes the provider places are the hashed ones, so it
+/// trains to the bits of an untouched base; a handle that was released is
+/// refused, not read.
+#[cfg(unix)]
+#[test]
+fn a_same_length_rewrite_between_hash_and_open_cannot_change_what_is_placed() {
+    let tmp = Tmp::new();
+    let (path, hashed) = hashed_copy(&tmp);
+    let before = std::fs::metadata(&path).unwrap().modified().unwrap();
+    {
+        let f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        let len = f.metadata().unwrap().len();
+        // Zero a span in the middle of the tensor data: same length, other bytes.
+        std::os::unix::fs::FileExt::write_all_at(&f, &[0u8; 4096], len / 2).unwrap();
+        f.set_modified(before).unwrap();
+    }
+    assert_ne!(
+        HashedFile::open(&path).unwrap().sha256(),
+        hashed.sha256(),
+        "the file on disk was changed"
+    );
+    let mut by_handle = open_hashed(path.clone(), Some(hashed.clone())).unwrap();
+    let mut by_path = open(16, true);
+    assert_eq!(
+        run_steps(&mut by_handle, 0, 1),
+        run_steps(&mut by_path, 0, 1)
+    );
+
+    hashed.release();
+    let released = expect_err(open_hashed(path, Some(hashed)));
+    assert!(released.to_string().contains("released"), "{released}");
+}
+
+#[test]
+fn save_state_with_digests_uses_batched_lend_and_returns_exact_sha256() {
+    use ojas_io::sha256::file_sha256_hex;
+
+    let tmp = Tmp::new();
+    let mut p = open(16, true);
+    let ctx = CheckpointContext {
+        optimizer_step: 0,
+        seed: 7,
+        epoch: 0,
+        consumed_digest: "ef".repeat(32),
+    };
+    let (lends_before, _) = p.backend().budget().host_lends();
+    let written = p.save_state_with_digests(&tmp.0, &ctx).unwrap();
+    let (lends_after, _) = p.backend().budget().host_lends();
+    assert!(
+        lends_after > lends_before,
+        "expected host_entries to use batched ojas_core::lend, got {lends_before} -> {lends_after}"
+    );
+    assert_eq!(written.len(), 2);
+    assert_eq!(written[0].0, tmp.0.join("adapters.safetensors"));
+    assert_eq!(written[1].0, tmp.0.join("moments.safetensors"));
+    for (path, digest) in &written {
+        let digest = digest
+            .as_deref()
+            .expect("TapeStepProvider must supply precomputed sha256 digests");
+        assert_eq!(digest, file_sha256_hex(path).unwrap());
+    }
+}
+
+#[test]
+fn graph_capture_refuses_dynamic_shapes_and_missing_hook_without_silent_fallback() {
+    use ojas_model::qwen35::{GraphCaptureConfig, StepExecutionPolicy};
+    use std::sync::{Arc, Mutex};
+
+    let mut p = open(16, true);
+    assert_eq!(p.execution_policy(), StepExecutionPolicy::Eager);
+    p.set_execution_policy(StepExecutionPolicy::GraphCapture(
+        GraphCaptureConfig::default(),
+    ));
+
+    let tokens_8: Vec<u32> = (0..8).collect();
+    let pos_7: Vec<u32> = (0..7).collect();
+    let tgt_7: Vec<u32> = (1..8).collect();
+    let job_8 = SequenceJob {
+        tokens: &tokens_8,
+        rows: RowTargets {
+            positions: &pos_7,
+            targets: &tgt_7,
+            scale: 1.0,
+        },
+        hidden_at: &[],
+    };
+
+    // Missing graph hook must refuse with Unsupported (no silent eager fallback).
+    let err = p.accumulate(&job_8, BankMode::Overwrite, None).unwrap_err();
+    assert!(
+        err.to_string().contains("unsupported") || err.to_string().contains("GraphCapture"),
+        "expected Unsupported refusal when graph hook is missing, got: {err}"
+    );
+
+    // Install a graph hook that delegates to the eager body and counts invocations.
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let calls_cl = Arc::clone(&calls);
+    p.set_graph_step_hook(Some(Box::new(move |_b, shape, _mode, _job, run_body| {
+        calls_cl.lock().unwrap().push(shape);
+        run_body()
+    })));
+
+    // First fixed-shape micro-batch succeeds.
+    let loss1 = p.accumulate(&job_8, BankMode::Overwrite, None).unwrap();
+    assert!(loss1.is_finite());
+
+    // Second micro-batch with the exact same shape succeeds.
+    let loss2 = p.accumulate(&job_8, BankMode::Add, None).unwrap();
+    assert!(loss2.is_finite());
+    assert_eq!(calls.lock().unwrap().len(), 2);
+
+    // Variable-shape micro-batch (different sequence length) must be refused loudly!
+    let tokens_6: Vec<u32> = (0..6).collect();
+    let pos_5: Vec<u32> = (0..5).collect();
+    let tgt_5: Vec<u32> = (1..6).collect();
+    let job_6 = SequenceJob {
+        tokens: &tokens_6,
+        rows: RowTargets {
+            positions: &pos_5,
+            targets: &tgt_5,
+            scale: 1.0,
+        },
+        hidden_at: &[],
+    };
+    let err = p.accumulate(&job_6, BankMode::Add, None).unwrap_err();
+    assert!(
+        err.to_string().contains("dynamic sequence length")
+            || err.to_string().contains("no silent fallback"),
+        "expected loud Unsupported refusal on dynamic shape, got: {err}"
+    );
+
+    // Explicit invalidation allows re-capturing for a new fixed shape.
+    p.invalidate_graphs();
+    let loss3 = p.accumulate(&job_6, BankMode::Overwrite, None).unwrap();
+    assert!(loss3.is_finite());
+}
+
+#[test]
+fn step_boundary_nonfinite_fault_injection_halts_before_committing_step() {
+    let mut p = open(16, true);
+    let tokens: Vec<u32> = (0..8).collect();
+    let pos: Vec<u32> = (0..7).collect();
+    let tgt: Vec<u32> = (1..8).collect();
+    let job = SequenceJob {
+        tokens: &tokens,
+        rows: RowTargets {
+            positions: &pos,
+            targets: &tgt,
+            scale: 1.0,
+        },
+        hidden_at: &[],
+    };
+    p.accumulate(&job, BankMode::Overwrite, None).unwrap();
+
+    // Inject a step-boundary NonFinite fault via the step_boundary_check_hook.
+    p.set_step_boundary_check_hook(Some(Box::new(|_b, _leaves, _moments| {
+        Err(ojas_core::OjasError::NonFinite {
+            op: "step_boundary (FinitenessPolicy::StepBoundary; rerun with FinitenessPolicy::PerOp for op-level fault attribution)",
+        })
+    })));
+
+    let n_entries = p.parameters().iter().filter(|s| s.trainable).count();
+    let lr_scale = vec![1.0; n_entries];
+    let wd = vec![0.0; n_entries];
+    let hyper = AdamWHyper {
+        lr: 1e-3,
+        beta1: 0.9,
+        beta2: 0.95,
+        eps: 1e-8,
+        grad_scale: 1.0,
+    };
+
+    assert_eq!(p.step_count(), 0);
+    let err = p.adamw_step(&hyper, 1, &lr_scale, &wd).unwrap_err();
+    assert!(
+        err.to_string().contains("StepBoundary") && err.to_string().contains("PerOp"),
+        "expected step-boundary NonFinite error message, got: {err}"
+    );
+    // Step counter must NOT have been incremented!
+    assert_eq!(p.step_count(), 0);
 }

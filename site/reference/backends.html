@@ -32,9 +32,10 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Fira+Code:wght@400;500;600&family=Plus+Jakarta+Sans:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
   <script src="https://cdn.tailwindcss.com"></script>
-  <script>tailwind.config={darkMode:'class',theme:{extend:{colors:{brand:{50:'#fff1f2',100:'#ffe4e6',200:'#fecdd3',300:'#fda4af',400:'#fb7185',500:'#f43f5e',600:'#e11d48',700:'#be123c',800:'#9f1239',900:'#881337',950:'#4c0519',crimson:'#ff2d55',ruby:'#d90429',flame:'#ff4b2b',glow:'#ff3366'}},fontFamily:{sans:['"Plus Jakarta Sans"','system-ui','-apple-system','sans-serif'],mono:['"Fira Code"','ui-monospace','monospace']},boxShadow:{'glow-red':'0 0 35px -5px rgba(255,45,85,0.35)','glow-subtle':'0 0 20px -5px rgba(255,45,85,0.15)'}}}}</script>
+  <script>tailwind.config={darkMode:'class',theme:{extend:{colors:{brand:{50:'#fff1f2',100:'#ffe4e6',200:'#fecdd3',300:'#fda4af',400:'#fb7185',500:'#f43f5e',600:'#e11d48',700:'#be123c',800:'#9f1239',900:'#881337',950:'#4c0519',crimson:'#ff2d55',ruby:'#d90429',flame:'#ff4b2b',glow:'#ff3366'},muted:'var(--ojas-text-muted)',accent:{fill:'var(--ojas-accent-fill)',hover:'var(--ojas-accent-fill-hover)',ink:'var(--ojas-accent-ink)'}},fontFamily:{sans:['"Plus Jakarta Sans"','system-ui','-apple-system','sans-serif'],mono:['"Fira Code"','ui-monospace','monospace']},boxShadow:{'glow-red':'0 0 35px -5px rgba(255,45,85,0.35)','glow-subtle':'0 0 20px -5px rgba(255,45,85,0.15)'}}}}</script>
   <link rel="stylesheet" href="../assets/ojas.css">
   <link rel="stylesheet" href="../assets/reference.css">
+  <noscript><style>@media (max-width: 639px) { #mobileNav { display: block !important; } #menuBtn { display: none !important; } }</style></noscript>
   <script type="application/ld+json">
   {
     "@context": "https://schema.org",
@@ -59,19 +60,32 @@
 <body class="font-sans antialiased bg-[#08080a] text-slate-100 min-h-screen relative bg-grid">
   <a class="skip-link" href="#main">Skip to content</a>
   <header class="sticky top-0 z-50 glass-nav">
-    <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-3">
+    <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 min-h-16 py-2 sm:py-0 flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
       <a href="../" class="flex items-center gap-3 shrink-0">
         <img src="../assets/ojas-tile-512.png" alt="ojas" class="w-9 h-9" width="36" height="36">
         <span class="text-xl font-extrabold tracking-wider font-mono text-gradient-red">ojas</span>
       </a>
-      <nav class="flex items-center gap-1 text-sm" aria-label="Site">
-        <a href="../#labs" class="hidden sm:inline px-2.5 py-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/5 transition">Labs</a>
-        <a href="../#benchmarks" class="hidden sm:inline px-2.5 py-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/5 transition">Benchmarks</a>
+      <nav class="hidden sm:flex flex-wrap items-center gap-1 text-sm min-w-0" aria-label="Site">
+        <a href="../#labs" class="px-2.5 py-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/5 transition">Labs</a>
+        <a href="../#benchmarks" class="px-2.5 py-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/5 transition">Benchmarks</a>
         <a href="../#guide" class="px-2.5 py-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/5 transition">Guide</a>
         <a href="./" class="px-2.5 py-1.5 rounded-lg text-white bg-white/10 transition" aria-current="page">Reference</a>
         <a href="https://github.com/bharathvbcr/ojas" rel="noopener" class="px-2.5 py-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/5 transition">GitHub</a>
       </nav>
+      <button type="button" id="menuBtn" class="ojas-control sm:hidden p-2 rounded-lg bg-white/5 hover:bg-white/10 text-slate-300 hover:text-white transition" aria-expanded="false" aria-controls="mobileNav" aria-label="Open menu">
+        <svg id="menuIconOpen" class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"></path></svg>
+        <svg id="menuIconClose" class="w-5 h-5 hidden" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path></svg>
+      </button>
     </div>
+    <nav id="mobileNav" class="sm:hidden hidden border-t border-white/10" aria-label="Site">
+      <div class="max-w-7xl mx-auto px-4 py-3 grid grid-cols-2 gap-1">
+        <a href="../#labs" class="px-3 py-2.5 rounded-lg text-sm text-slate-300 hover:text-white hover:bg-white/5">Labs</a>
+        <a href="../#benchmarks" class="px-3 py-2.5 rounded-lg text-sm text-slate-300 hover:text-white hover:bg-white/5">Benchmarks</a>
+        <a href="../#guide" class="px-3 py-2.5 rounded-lg text-sm text-slate-300 hover:text-white hover:bg-white/5">Guide</a>
+        <a href="./" class="px-3 py-2.5 rounded-lg text-sm text-white bg-white/10" aria-current="page">Reference</a>
+        <a href="https://github.com/bharathvbcr/ojas" rel="noopener" class="px-3 py-2.5 rounded-lg text-sm text-slate-300 hover:text-white hover:bg-white/5">GitHub</a>
+      </div>
+    </nav>
   </header>
   <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 grid lg:grid-cols-[16rem_minmax(0,1fr)] xl:grid-cols-[16rem_minmax(0,1fr)_13rem] gap-8">
     <aside class="ref-side"><details class="lg:open-always" open>
@@ -80,7 +94,7 @@
 <a href="./" class="ref-nav-home">All reference pages</a>
 <p class="ref-nav-cat">Handbook</p>
 <ul>
-<li><a href="handbook-readme.html">ojas guide</a></li>
+<li><a href="handbook.html">ojas guide</a></li>
 <li><a href="handbook-for-ai-agents.html">Field guide for AI coding agents</a></li>
 <li><a href="handbook-getting-started.html">Getting started with ojas</a></li>
 <li><a href="handbook-limitations-and-known-issues.html">Limitations and known issues</a></li>
@@ -164,7 +178,9 @@
 <h2 id="who-selects-the-device">Who Selects the Device <a class="anchor" href="#who-selects-the-device" aria-label="Link to this section">#</a></h2>
 <p>There is no device router in Rust. <code>ojas-device</code> defines the <code>Device</code> kinds (<code>Cpu</code>, <code>Metal</code>, <code>Cuda</code>, <code>Hip</code>, <code>Vulkan</code>), <code>require_kind</code> (returns <code>DeviceMismatch</code> when two kinds differ), <code>probe()</code> (host CPU only; GPU probes live in the crates that link those runtimes), what those crates share (<code>poll_until</code>, the one bounded device wait, and <code>free_bytes_fit</code>, the free-memory check), and memory planning (<code>ResourcePlan</code>, <code>ResourcePolicy</code>). It does not open a GPU and does not choose a backend.</p>
 <p>A caller chooses a backend by constructing it in Rust (<code>CpuBackend</code>, <code>MetalBackend</code>, <code>WgpuBackend</code>), or through the Go <code>LoadModel(ctx, path, LoadOptions{Device: ...})</code> or <code>NewModel</code> call, which <code>ojas-capi</code> turns into a session on one backend at load time:</p>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" aria-labelledby="diagram-1-title"><pre class="mermaid">flowchart TD
+    accTitle: Explicit device selection and failure paths in LoadModel
+    accDescr: Branches on opts.Device in Go LoadModel to open single-thread, parallel, or auto CPU sessions, or to probe Metal or wgpu hardware and either start a device-resident session or return an explicit error with no silent CPU fallback.
     LoadOn[&#34;Go LoadModel(ctx, path, LoadOptions)&#34;] --&gt; Kind{&#34;opts.Device&#34;}
 
     Kind --&gt;|DeviceCPU| CPU[&#34;CpuBackend (1 thread)&#34;]
@@ -176,7 +192,7 @@
     Metal --&gt;|Yes| MetalB[&#34;MetalBackend session\nTrainStep / GenerateIDs on device&#34;]
     Metal --&gt;|No| MetalErr[&#34;Load returns explicit device error\n(NO silent CPU session)&#34;]
     Wgpu --&gt;|Yes| WgpuB[&#34;WgpuBackend session\nTrainStep / GenerateIDs on device&#34;]
-    Wgpu --&gt;|No| WgpuErr[&#34;Load returns explicit wgpu error\n(NO silent CPU session)&#34;]</pre></figure>
+    Wgpu --&gt;|No| WgpuErr[&#34;Load returns explicit wgpu error\n(NO silent CPU session)&#34;]</pre><figcaption id="diagram-1-title">Explicit device selection and failure paths in LoadModel</figcaption></figure>
 <aside class="alert alert-important"><p class="alert-title">Important</p><p><strong>Zero Silent Fallback Policy:</strong> HIP has no Go device selector and does not implement <code>Backend</code>. The C API refuses device code 5 (CUDA) at load. If Metal or wgpu cannot open their respective hardware contexts, <code>LoadModel</code> or <code>NewModel</code> returns an immediate error—<strong>it will never silently substitute a CPU session</strong>.</p>
 <p><strong>CPU Auto Thread Selection:</strong> <code>DeviceCPUAuto</code> automatically queries <code>ResourcePlan::thread_ceiling</code> (usable host CPUs capped by cgroup CPU quota) to configure the CPU thread pool. If the host CPU count is unreadable, load is refused rather than guessed.</p>
 </aside>
@@ -184,7 +200,9 @@
 <p>Device tensors: <code>Tensor::from_device</code> wraps a backend buffer, <code>to_host</code> copies it back and is counted per budget tree by <code>Budget::device_readbacks</code>, and <code>device_buffer_mut</code> requires sole ownership. The default <code>Backend::upload</code> returns <code>Unsupported</code> for a host tensor on a non-CPU backend, so a backend that has not implemented upload does not silently compute on the host.</p>
 <hr>
 <h2 id="memory-residency--zero-copy-lifecycle">Memory Residency &amp; Zero-Copy Lifecycle <a class="anchor" href="#memory-residency--zero-copy-lifecycle" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">flowchart LR
+<figure class="diagram" aria-labelledby="diagram-2-title"><pre class="mermaid">flowchart LR
+    accTitle: Host and GPU memory residency and readback audit lifecycle
+    accDescr: Shows explicit tensor movement from Host RAM to GPU memory via Backend upload and counted transfers back to Host RAM via Tensor to_host, which triggers the Budget device_readbacks audit counter.
     subgraph HostRAM[&#34;Host RAM&#34;]
         HostTen[&#34;Host Tensor (typed Vec: f32, u32 or u16)&#34;]
         Audit[&#34;Budget::device_readbacks Audit Counter&#34;]
@@ -196,7 +214,7 @@
 
     HostTen --&gt;|&#34;Backend::upload() [Explicit]&#34;| DeviceTen
     DeviceTen --&gt;|&#34;Tensor::to_host() [Counted Transfer]&#34;| HostTen
-    DeviceTen -.-&gt;|Triggered on download| Audit</pre></figure>
+    DeviceTen -.-&gt;|Triggered on download| Audit</pre><figcaption id="diagram-2-title">Host and GPU memory residency and readback audit lifecycle</figcaption></figure>
 <aside class="alert alert-caution"><p class="alert-title">Caution</p><p>Host tensor accessors (<code>to_f32_vec</code>, <code>f32_slice</code>) refuse device-resident tensors immediately rather than reading them back implicitly across the bus. This prevents unmetered PCIe/memory bus bottlenecks from corrupting latency profiles.</p>
 </aside>
 <hr>
@@ -206,20 +224,22 @@
 <tbody>
 <tr><td><code>CpuBackend</code> (<code>ojas-cpu</code>)</td><td>Yes</td><td><code>Fast</code> default; <code>Exact</code> opt-in</td><td>634 passed, 19 ignored</td><td>Exact: packed GEMM, persistent thread pool, bit-identical to golden digests across thread counts. Fast on macOS: $\ge 2^{13}$ multiply-adds (<code>FAST_WHOLE_CALL_MACS</code>) dispatch to Accelerate <code>cblas_sgemm</code>; smaller stay on <code>tile_fast</code>. Off macOS cutoff $2^{21}$. Fast fused cross-entropy exponentials. Hardened layout, pointwise parallelization across scoped worker threads, in-place AdamW, embedding lookup, general attention (bidirectional/cross-attention with score bias and key-length masks), spatial ops forward/backward (conv2d, conv_transpose2d, max_pool2d, bilinear interpolate, interleaved RoPE; window padding/crop), encoder ops forward/backward (two-pass f64 LayerNorm, channel LayerNorm, exact f64 group_norm forward, erf GELU with <code>gelu_erf_backward_exact</code>, linear bias, broadcast add/mul, softmax), and target-excluded cross-entropy on collapsed rows</td></tr>
 <tr><td><code>ojas-simd</code></td><td>No (kernels for <code>ojas-cpu</code>)</td><td>—</td><td>61 passed</td><td>NEON single-thread throughput has no committed measurement. Accelerate alone does 512×768×768 in 0.41 ms, about 1.47 TFLOP/s (<code>bench-cpu-vs-torch.md:164</code>), and 2048³ in 9.7 ms, about 1.77 TFLOP/s (<code>bench-cpu-vs-torch.md:451</code>, recorded under load); <code>baseline.md:100-103</code> records 772–1112 GFLOP/s best f32 through NumPy on Accelerate. ARM64 NEON embedding gather, nanolab head pair splitting, token bands, Apple Accelerate vDSP/vForce vectorization, vector sign/abs/neg, and IEEE 754 edge float handling</td></tr>
-<tr><td><code>MetalBackend</code> (<code>ojas-metal</code>)</td><td>Yes, device-resident: 118 of the 120 <code>Backend</code> methods; <code>group_norm_backward</code> and <code>autocast_region</code> are trait defaults (<code>group_norm_backward</code> refuses) (<code>docs/op-coverage.md</code>, per-method table; includes <code>lend_host</code> and <code>upload_from</code>, re-checked on 2026-11-30)</td><td><code>Fast</code> default (<code>f32</code>; opt-in <code>bf16</code> accumulation via <code>with_bf16_accumulation</code>). <code>Exact</code> opt-in (<code>with_numerics</code>) sends linear products and the grouped conv2d GEMM through tessl <code>gemm_fixed_order_*</code>; bf16 accumulation does not redirect that path. Metal&#39;s fixed-order GEMMs flush every subnormal value to zero (operands, products, partial sums and results), so bit-identity with CPU Exact holds only when no operand, product, partial sum or result is subnormal; this is a property of the Apple GPU path (hardware or driver), not a build setting (tessl card ft-02eec315)</td><td>855 passed, 24 ignored</td><td>Tiled causal attention and general attention (routed to <code>tessl encoder_attn</code> for plain self-attention $T_q = T_k$ at D=32/64 when <code>bf16_accumulation</code> is off, native decoupled $T_q \times T_k$ TensorOps flash cross-attention <code>ojas_attn_fwd_d32</code> and <code>ojas_attn_fwd_d64</code> without $O(m^2)$ pad-q zero-padding, tile-register additive logit bias <code>boxRPB</code> via buffers <code>13..18</code>, split-K tiled attention for short queries or D=16, scalar fallback; cross-attention floor <code>flash_min_groups()</code>), head dim above 256 refused (<code>METAL_MAX_GENERAL_HEAD_DIM</code>) except in the causal forward, which refuses above 512 (<code>METAL_MAX_HEAD_DIM</code>), and in a non-causal <code>attention_forward</code> routed to tessl <code>encoder_attn</code>, which runs 512 on that kernel&#39;s own limit. Opt-in step-by-step IEEE-754 RNE <code>bf16</code> accumulation (<code>with_bf16_accumulation(true)</code> / <code>set_bf16_accumulation(true)</code>) across GEMM (<code>ojas_gemm_bf16_accum</code>), spatial and hybrid convolutions, the attention forwards (attention backward refuses under this mode with <code>OjasError::Unsupported</code>), per-head gate, all norm forwards/backwards, softmax/CE/LCE, <code>seq_mean</code>, <code>l2_normalize</code>, <code>max_pool2d_backward</code>, <code>interpolate_bilinear</code>, <code>embedding_backward</code>, broadcast/bias/residual/GDN-decay reductions, <code>accumulate_grad</code>, and <code>muon_ns5_step</code>. Spatial ops: conv2d (im2col+GEMM at arbitrary stride/pad, 1x1 stride 1 pad 0 NN GEMM skipping im2col, bf16 lane selection on bf16-exact operands, direct depthwise kernel <code>ojas_dwconv</code>, and GPU backward), conv_transpose2d forward/backward, max_pool2d forward/backward, bilinear interpolate (<code>ojas_bilinear</code>), interleaved RoPE (<code>ojas_rope</code> mode 2). Planned permute (<code>ojas_permute_runs</code>, <code>ojas_permute_tile</code>). Encoder/vision forward and backward ops: group_norm (3-pass GPU kernel with large-mean residual correction), LayerNorm, channel LayerNorm, GELU, ReLU (<code>ojas_relu_fwd</code>), softmax, linear_bias, broadcast add/mul, concat, slice, and fill. Target-excluded cross-entropy on collapsed rows (<code>ojas_ce_fused</code>, <code>ojas_lce_*</code>). In-kernel <code>ST_IN</code>/<code>ST_OUT</code> finiteness folding across RMSNorm, LayerNorm, RoPE, Per-Head Gate, and FlashAttention forward/backward, plus the standalone scalar grid-stride scan <code>ojas_check_finite</code> (one thread per 4 elements; there is no <code>float4</code> variant). Zero-copy UMA adoption via <code>SharedBuf::to_gpu_buffer()</code> on <code>Backend::upload</code>. Public <code>set_mem_cap</code>/<code>mem_cap</code> API. Faults surface at the next <code>sync</code> (<a href="metal-deferred-faults.html"><code>metal-deferred-faults.md</code></a>). Attention forward/backward, device-resident training step. Readbacks counted per budget tree</td></tr>
-<tr><td><code>WgpuBackend</code> (<code>ojas-wgpu</code>)</td><td>Yes, device-resident</td><td><code>Fast</code>, 1e-4 relative tolerance</td><td>351 passed, 7 ignored</td><td>Muon NS5 in f32, checked against CPU. Register-promoted tiled GEMM (<code>acc0..acc15</code> <code>vec4&lt;f32&gt;</code> registers with unbranched full-tile fast paths) and tiled FlashAttention-2 (<code>acc0..</code>, <code>dk0..</code>, <code>dv0..</code>, <code>q_reg0..</code> registers with <code>(d4, c)</code> loop inversion), head dim above 256 refused. Gradient accumulation (<code>accumulate_grad</code>), KV cache writes, tiled linear cross-entropy (<code>linear_ce</code>), and deferred fault reporting at next <code>sync</code></td></tr>
+<tr><td><code>MetalBackend</code> (<code>ojas-metal</code>)</td><td>Yes, device-resident: 120 of the 149 <code>Backend</code> methods; <code>adamw_step_scaled</code>, <code>autocast_mode</code>, <code>autocast_region</code>, <code>div_backward</code>, <code>div_forward</code>, <code>dropout_backward</code>, <code>dropout_forward</code>, <code>exp_backward</code>, <code>exp_forward</code>, <code>group_norm_backward</code>, <code>huber_loss_backward</code>, <code>huber_loss_forward</code>, <code>l1_loss_backward</code>, <code>l1_loss_forward</code>, <code>linear_accumulate</code>, <code>linear_q_backward_input</code>, <code>linear_q_forward</code>, <code>log_backward</code>, <code>log_forward</code>, <code>mse_loss_backward</code>, <code>mse_loss_forward</code>, <code>native_bf16_compute</code>, <code>pow_backward</code>, <code>pow_forward</code>, <code>scan_f32_grads</code>, <code>sqrt_backward</code>, <code>sqrt_forward</code>, <code>sub_backward</code>, and <code>sub_forward</code> are trait defaults (<code>div_backward</code>, <code>div_forward</code>, <code>dropout_backward</code>, <code>dropout_forward</code>, <code>exp_backward</code>, <code>exp_forward</code>, <code>group_norm_backward</code>, <code>huber_loss_backward</code>, <code>huber_loss_forward</code>, <code>l1_loss_backward</code>, <code>l1_loss_forward</code>, <code>log_backward</code>, <code>log_forward</code>, <code>mse_loss_backward</code>, <code>mse_loss_forward</code>, <code>pow_backward</code>, <code>pow_forward</code>, <code>sqrt_backward</code>, <code>sqrt_forward</code>, <code>sub_backward</code>, and <code>sub_forward</code> refuses; the default <code>linear_accumulate</code> composes <code>linear_forward</code> and <code>residual_add_forward</code>) (<code>docs/op-coverage.md</code>, per-method table; verified from <code>docs/data/capabilities.json</code>)</td><td><code>Fast</code> default (<code>f32</code>; opt-in <code>bf16</code> accumulation via <code>with_bf16_accumulation</code>). <code>Exact</code> opt-in (<code>with_numerics</code>) sends linear products and the grouped conv2d GEMM through tessl <code>gemm_fixed_order_*</code>; bf16 accumulation does not redirect that path. Metal&#39;s fixed-order GEMMs flush every subnormal value to zero (operands, products, partial sums and results), so bit-identity with CPU Exact holds only when no operand, product, partial sum or result is subnormal; this is a property of the Apple GPU path (hardware or driver), not a build setting (tessl card ft-02eec315)</td><td>855 passed, 24 ignored</td><td>Tiled causal attention and general attention (routed to <code>tessl encoder_attn</code> for plain self-attention $T_q = T_k$ at D=32/64 when <code>bf16_accumulation</code> is off, native decoupled $T_q \times T_k$ TensorOps flash cross-attention <code>ojas_attn_fwd_d32</code> and <code>ojas_attn_fwd_d64</code> without $O(m^2)$ pad-q zero-padding, tile-register additive logit bias <code>boxRPB</code> via buffers <code>13..18</code>, split-K tiled attention for short queries or D=16, scalar fallback; cross-attention floor <code>flash_min_groups()</code>), head dim above 256 refused (<code>METAL_MAX_GENERAL_HEAD_DIM</code>) except in the causal forward, which refuses above 512 (<code>METAL_MAX_HEAD_DIM</code>), and in a non-causal <code>attention_forward</code> routed to tessl <code>encoder_attn</code>, which runs 512 on that kernel&#39;s own limit. Opt-in step-by-step IEEE-754 RNE <code>bf16</code> accumulation (<code>with_bf16_accumulation(true)</code> / <code>set_bf16_accumulation(true)</code>) across GEMM (<code>ojas_gemm_bf16_accum</code>), spatial and hybrid convolutions, the attention forwards (attention backward refuses under this mode with <code>OjasError::Unsupported</code>), per-head gate, all norm forwards/backwards, softmax/CE/LCE, <code>seq_mean</code>, <code>l2_normalize</code>, <code>max_pool2d_backward</code>, <code>interpolate_bilinear</code>, <code>embedding_backward</code>, broadcast/bias/residual/GDN-decay reductions, <code>accumulate_grad</code>, and <code>muon_ns5_step</code>. Spatial ops: conv2d (im2col+GEMM at arbitrary stride/pad, 1x1 stride 1 pad 0 NN GEMM skipping im2col, bf16 lane selection on bf16-exact operands, direct depthwise kernel <code>ojas_dwconv</code>, and GPU backward), conv_transpose2d forward/backward, max_pool2d forward/backward, bilinear interpolate (<code>ojas_bilinear</code>), interleaved RoPE (<code>ojas_rope</code> mode 2). Planned permute (<code>ojas_permute_runs</code>, <code>ojas_permute_tile</code>). Encoder/vision forward and backward ops: group_norm (3-pass GPU kernel with large-mean residual correction), LayerNorm, channel LayerNorm, GELU, ReLU (<code>ojas_relu_fwd</code>), softmax, linear_bias, broadcast add/mul, concat, slice, and fill. Target-excluded cross-entropy on collapsed rows (<code>ojas_ce_fused</code>, <code>ojas_lce_*</code>). In-kernel <code>ST_IN</code>/<code>ST_OUT</code> finiteness folding across RMSNorm, LayerNorm, RoPE, Per-Head Gate, and FlashAttention forward/backward, plus the standalone scalar grid-stride scan <code>ojas_check_finite</code> (one thread per 4 elements; there is no <code>float4</code> variant). Zero-copy UMA adoption via <code>SharedBuf::to_gpu_buffer()</code> on <code>Backend::upload</code>. Public <code>set_mem_cap</code>/<code>mem_cap</code> API. Faults surface at the next <code>sync</code> (<a href="metal-deferred-faults.html"><code>metal-deferred-faults.md</code></a>). Attention forward/backward, device-resident training step. Readbacks counted per budget tree</td></tr>
+<tr><td><code>WgpuBackend</code> (<code>ojas-wgpu</code>)</td><td>Yes, device-resident (114 of 149 <code>Backend</code> methods)</td><td><code>Fast</code>, 1e-4 relative tolerance</td><td>351 passed, 7 ignored</td><td>Muon NS5 in f32, checked against CPU. Register-promoted tiled GEMM (<code>acc0..acc15</code> <code>vec4&lt;f32&gt;</code> registers with unbranched full-tile fast paths) and tiled FlashAttention-2 (<code>acc0..</code>, <code>dk0..</code>, <code>dv0..</code>, <code>q_reg0..</code> registers with <code>(d4, c)</code> loop inversion), head dim above 256 refused. Gradient accumulation (<code>accumulate_grad</code>), KV cache writes, tiled linear cross-entropy (<code>linear_ce</code>), and deferred fault reporting at next <code>sync</code></td></tr>
 <tr><td><code>ojas-kernels</code></td><td>No (shared geometry and sources)</td><td>—</td><td>18 passed</td><td>Launch geometry (<code>gemm_grid</code>, <code>attention_tiles</code>, <code>ATTENTION_MAX_HEAD_DIM</code>), WGSL modules in <code>src/wgsl/</code> with template-expanded register accumulators for attention and GEMM, NaN-safe parity harness</td></tr>
 <tr><td><code>ojas-cuda</code></td><td>Not in this repository: the CUDA backend is a separate extension (<code>ojas-cuda</code>, its own repository) that implements <code>Backend</code> against these crates</td><td>—</td><td>—</td><td>Nothing in this workspace depends on it, and this repository&#39;s CI does not build it</td></tr>
 <tr><td><code>ojas-hip</code></td><td>No (full backend planned)</td><td>—</td><td>13 passed (feature off)</td><td>Copy probe behind <code>--features hip</code>; no kernel. Device ordinal is explicit (<code>open_ordinal</code>)</td></tr>
 </tbody></table></div>
-<aside class="alert alert-warning"><p class="alert-title">Warning</p><p><code>WgpuBackend</code> enforces $d_{\text{head}} \le 256$ for attention operations (<code>ATTENTION_MAX_HEAD_DIM</code>). <code>MetalBackend</code>&#39;s causal attention forward runs to 512 (<code>METAL_MAX_HEAD_DIM</code>) while the Metal backward, cached attention and general forward kernels stop at 256 (<code>METAL_MAX_GENERAL_HEAD_DIM</code>); a non-causal <code>attention_forward</code> routed to tessl&#39;s <code>encoder_attn</code> also runs 512. A larger head dimension raises <code>OjasError::UnsupportedHeadDim</code> loud and early. Causal SDPA accepts grouped-query head counts on CPU, Metal and wgpu.</p>
+<aside class="alert alert-warning"><p class="alert-title">Warning</p><p><code>WgpuBackend</code> enforces $d_{\text{head}} \le$ 256 for attention operations (<code>ATTENTION_MAX_HEAD_DIM</code>). <code>MetalBackend</code>&#39;s causal attention forward runs to 512 (<code>METAL_MAX_HEAD_DIM</code>) while the Metal backward, cached attention and general forward kernels stop at 256 (<code>METAL_MAX_GENERAL_HEAD_DIM</code>); a non-causal <code>attention_forward</code> routed to tessl&#39;s <code>encoder_attn</code> also runs 512. A larger head dimension raises <code>OjasError::UnsupportedHeadDim</code> loud and early. Training and eval both support grouped-query attention (n_head a multiple of n_kv_head); nanolab&#39;s default is multi-head.</p>
 </aside>
 <blockquote><p>Attention and a non-finite <code>V</code> row: it is a fault on every backend, because the query at that position always attends to its own key. On Metal the tiled attention kernel zeroes <code>P</code> (not <code>V</code>) outside the window and multiplies the whole 64-key tile, so a non-finite <code>V</code> row in a visited tile reaches <code>O</code> as <code>0 * NaN</code> for every row that visits the tile, and the output check reports the op&#39;s <code>NonFinite</code> at the next <code>sync</code>; the backward checks every operand up front. wgpu skips out-of-window keys, so only the rows that see the key are non-finite; the CPU refuses the call before it runs (<code>attention_masked_nonfinite.rs</code> in each backend&#39;s tests).</p>
 </blockquote>
 <hr>
 <h2 id="modular-extensions-architecture">Modular Extensions Architecture <a class="anchor" href="#modular-extensions-architecture" aria-label="Link to this section">#</a></h2>
 <p>In addition to in-tree backends, ojas coordinates execution with dedicated, out-of-tree modular extensions that provide specialized hardware runtimes and mathematical substrates:</p>
-<figure class="diagram"><pre class="mermaid">flowchart TD
+<figure class="diagram" aria-labelledby="diagram-3-title"><pre class="mermaid">flowchart TD
+    accTitle: ojas modular extensions architecture for Metal and sparse computing
+    accDescr: Connects the universal ojas training framework to the tessl Metal 4 runtime through the ojas-metal adapter for zero-copy UMA and kernels, and optionally to the sparsl extension for deterministic sparse computing.
     Ojas[&#34;ojas (Universal Training Framework)&#34;]
     
     subgraph MetalExtension[&#34;Apple Silicon Extension&#34;]
@@ -233,7 +253,7 @@
     
     Ojas --&gt; OMetal
     OMetal --&gt;|Zero-Copy UMA &amp; Kernels| Tessl
-    Ojas -.-&gt;|Planned: Sparse Tensors &amp; Masks| Sparsl</pre></figure>
+    Ojas -.-&gt;|Planned: Sparse Tensors &amp; Masks| Sparsl</pre><figcaption id="diagram-3-title">ojas modular extensions architecture for Metal and sparse computing</figcaption></figure>
 <h3 id="1-tessl-dedicated-apple-silicon--metal-4-extension">1. <code>tessl</code>: Dedicated Apple Silicon / Metal 4 Extension <a class="anchor" href="#1-tessl-dedicated-apple-silicon--metal-4-extension" aria-label="Link to this section">#</a></h3>
 <ul>
 <li><strong>Role:</strong> High-performance GPU tensor runtime for Apple Silicon and Mac inference engine.
@@ -243,9 +263,9 @@
 <li><strong>Why Separate:</strong> Isolates Xcode 26 toolchain and Metal AOT shader compilation (<code>-std=metal4.0</code>) from the universal cross-platform Rust training engine.
 </li>
 </ul>
-<h3 id="2-sparsl-planned-sparse-computing-extension">2. <code>sparsl</code>: Planned Sparse Computing Extension <a class="anchor" href="#2-sparsl-planned-sparse-computing-extension" aria-label="Link to this section">#</a></h3>
+<h3 id="2-sparsl-dedicated-sparse-computing-extension">2. <code>sparsl</code>: Dedicated Sparse Computing Extension <a class="anchor" href="#2-sparsl-dedicated-sparse-computing-extension" aria-label="Link to this section">#</a></h3>
 <ul>
-<li><strong>Status:</strong> <strong>Planned — not wired in <code>ojas</code> code or Cargo manifests.</strong> No <code>.rs</code> or <code>.go</code> file in <code>ojas</code> imports <code>sparsl</code>, and no <code>ojas</code> manifest depends on it; <code>sparsl</code> is developed in its own standalone checkout.
+<li><strong>Workspace Status:</strong> optional; not wired into any ojas workspace manifest.
 </li>
 <li><strong>Role:</strong> Deterministic sparse and scan compute kernels (CSR/CSC, SpMV, prefix scans over affine maps, event-driven simulation).
 </li>
@@ -257,7 +277,9 @@
 <p>See <a href="modular-extensions.html"><code>modular-extensions.md</code></a> for full contracts and design details.</p>
 <hr>
 <h2 id="package-adoption-decisions">Package Adoption Decisions <a class="anchor" href="#package-adoption-decisions" aria-label="Link to this section">#</a></h2>
-<figure class="diagram"><pre class="mermaid">flowchart LR
+<figure class="diagram" aria-labelledby="diagram-4-title"><pre class="mermaid">flowchart LR
+    accTitle: Adopted and rejected external framework decisions
+    accDescr: Contrasts adopted dependencies wgpu, pollster, hip-runtime-sys, and tessl against rejected alternatives Burn, Candle, CubeCL, and Go GPU modules.
     subgraph Adopted[&#34;Adopted Frameworks&#34;]
         WGPU[&#34;wgpu (30.0.1)\nPortable compute launcher&#34;]
         Pollster[&#34;pollster (1.0.1)\nBlocks async adapter acquisition&#34;]
@@ -270,7 +292,7 @@
         Candle[&#34;Candle (Avoid heavy generic dependency)&#34;]
         Cubecl[&#34;CubeCL (Indirect compiler dependency)&#34;]
         Gorgonia[&#34;Go GPU modules (Keep Gusset C-ABI boundary)&#34;]
-    end</pre></figure>
+    end</pre><figcaption id="diagram-4-title">Adopted and rejected external framework decisions</figcaption></figure>
 <h3 id="adopted">Adopted <a class="anchor" href="#adopted" aria-label="Link to this section">#</a></h3>
 <div class="table-wrap"><table>
 <thead><tr><th>Package</th><th>Version</th><th>License</th><th>Role</th><th style="text-align:center">Decision</th><th>Rationale</th></tr></thead>
@@ -315,7 +337,7 @@
 <li><a href="#backend-status-2026-10-05-apple-m5-pro">Backend Status (2026-10-05, Apple M5 Pro)</a></li>
 <li><a href="#modular-extensions-architecture">Modular Extensions Architecture</a></li>
 <li class="sub"><a href="#1-tessl-dedicated-apple-silicon--metal-4-extension">1. tessl: Dedicated Apple Silicon / Metal 4 Extension</a></li>
-<li class="sub"><a href="#2-sparsl-planned-sparse-computing-extension">2. sparsl: Planned Sparse Computing Extension</a></li>
+<li class="sub"><a href="#2-sparsl-dedicated-sparse-computing-extension">2. sparsl: Dedicated Sparse Computing Extension</a></li>
 <li><a href="#package-adoption-decisions">Package Adoption Decisions</a></li>
 <li class="sub"><a href="#adopted">Adopted</a></li>
 <li class="sub"><a href="#rejected">Rejected</a></li>
@@ -323,7 +345,7 @@
 <li><a href="#hip-verification-status">HIP Verification Status</a></li>
 </ol></nav>
   </div>
-  <footer class="border-t border-white/10 bg-black py-8 mt-16 text-slate-500 text-xs">
+  <footer class="border-t border-white/10 bg-black py-8 mt-16 text-muted text-xs">
     <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex flex-col sm:flex-row items-center justify-between gap-3">
       <span class="font-mono">ojas · dual licensed MIT OR Apache-2.0</span>
       <span>Pages are rendered from the repository's markdown; <a class="underline hover:text-white" href="https://github.com/bharathvbcr/ojas/tree/main/docs" rel="noopener">the markdown is the source</a>.</span>

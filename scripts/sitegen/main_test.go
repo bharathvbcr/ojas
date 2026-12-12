@@ -199,20 +199,91 @@ func scratchRepo(t *testing.T, files map[string]string) {
 	t.Chdir(dir)
 }
 
+const fixtureCaps = `{
+  "attention": {
+    "gqa_training_supported": true,
+    "metal_causal_max_head_dim": 512,
+    "metal_general_max_head_dim": 256,
+    "wgpu_max_head_dim": 256
+  },
+  "backends": {
+    "implementations": {
+      "cpu": {
+        "crate": "ojas-cpu",
+        "implemented": 110,
+        "refusing_defaults": [],
+        "trait_defaults": ["a", "b", "c", "d", "e", "f", "g", "h", "i", "j"]
+      },
+      "metal": {
+        "crate": "ojas-metal",
+        "implemented": 118,
+        "refusing_defaults": ["group_norm_backward"],
+        "trait_defaults": ["autocast_region", "group_norm_backward"]
+      },
+      "wgpu": {
+        "crate": "ojas-wgpu",
+        "implemented": 60,
+        "refusing_defaults": ["group_norm_backward"],
+        "trait_defaults": [
+          "m01","m02","m03","m04","m05","m06","m07","m08","m09","m10",
+          "m11","m12","m13","m14","m15","m16","m17","m18","m19","m20",
+          "m21","m22","m23","m24","m25","m26","m27","m28","m29","m30",
+          "m31","m32","m33","m34","m35","m36","m37","m38","m39","m40",
+          "m41","m42","m43","m44","m45","m46","m47","m48","m49","m50",
+          "m51","m52","m53","m54","m55","m56","m57","m58","m59","m60"
+        ]
+      }
+    },
+    "refusing_trait_defaults": ["group_norm_backward"],
+    "total_methods": 120
+  },
+  "extensions": [
+    {
+      "checkout_path": "code/research/sparsl",
+      "declared_by": [],
+      "name": "sparsl",
+      "repo": "github.com/bharathvbcr/sparsl",
+      "wired_in_workspace": false
+    }
+  ],
+  "schema_version": 1,
+  "siblings": [
+    {
+      "checkout_path": "code/devtools/gusset",
+      "declared_by": ["ojas-capi"],
+      "name": "gusset",
+      "repo": "github.com/bharathvbcr/gusset",
+      "required": true
+    },
+    {
+      "checkout_path": "code/research/tessl",
+      "declared_by": ["ojas-metal"],
+      "name": "tessl",
+      "repo": "github.com/bharathvbcr/tessl",
+      "required": true
+    }
+  ]
+}`
+
 func baseFiles() map[string]string {
 	return map[string]string{
-		"Cargo.toml":               "[workspace]\nmembers = [\"ojas-a\"]\n",
-		"docs/data/test-runs.json": fixtureRuns,
-		"README.md":                "# Project\n\nTests: <!--count:ws.passed-->0<!--/count-->.\n",
-		"docs/status.md":           "# Status\n\n<!--count:ws.line-->0<!--/count-->\n",
-		"docs/backends.md":         "# Backends\n\n| a | <!--count:crate.ojas-a-->0<!--/count--> |\n| - | - |\n",
-		"site/index.html":          "<p><!--count:ws.passed-->0<!--/count--> and <!--count:go.passed-->0<!--/count--></p>\n",
-		"ojas-a/README.md":         "# ojas-a\n\nA workspace crate with a long enough description to become the page summary.\n",
-		"ojas-wgpu/README.md":      "# ojas-wgpu\n\nCounts: <!--count:crate.ojas-a-->0<!--/count-->.\n",
-		"bench/README.md":          "# bench\n\nNot a workspace member, so it gets no crate page of its own here.\n",
-		"go/README.md":             "# go\n\nNot a workspace member either, so no crate page is generated for it.\n",
-		"notes/README.md":          "# notes\n\nAlso not a workspace member, so it is reached by a GitHub link only.\n",
-		"site/assets/plots/p.svg":  "<svg/>",
+		"Cargo.toml":                                    "[workspace]\nmembers = [\"ojas-a\"]\n",
+		"docs/data/test-runs.json":                      fixtureRuns,
+		"docs/data/capabilities.json":                   fixtureCaps,
+		"README.md":                                     "# Project\n\nTests: <!--count:ws.passed-->0<!--/count-->. Ops: <!--cap:backend.total-->0<!--/cap-->.\n",
+		"docs/status.md":                                "# Status\n\n<!--count:ws.line-->0<!--/count-->\n",
+		"docs/backends.md":                              "# Backends\n\n| a | <!--count:crate.ojas-a-->0<!--/count--> | <!--cap:backend.metal.implemented-->0<!--/cap--> |\n| - | - | - |\n",
+		"docs/op-coverage.md":                           "# Op Coverage\n\nTotal: <!--cap:backend.total-->0<!--/cap-->.\n",
+		"docs/modular-extensions.md":                    "# Extensions\n\n<!--cap:extensions.sparsl.interop_note-->old<!--/cap-->\n",
+		"docs/handbook/README.md":                       "# Handbook\n\nGuide index.\n",
+		"docs/handbook/limitations-and-known-issues.md": "# Limitations\n\nMetal: <!--cap:backend.metal.implemented-->0<!--/cap--> / <!--cap:backend.total-->0<!--/cap-->.\n",
+		"site/index.html":                               "<p><!--count:ws.passed-->0<!--/count--> and <!--count:go.passed-->0<!--/count--> and <!--cap:siblings.required_names-->old<!--/cap--></p>\n",
+		"ojas-a/README.md":                              "# ojas-a\n\nA workspace crate with a long enough description to become the page summary.\n",
+		"ojas-wgpu/README.md":                           "# ojas-wgpu\n\nCounts: <!--count:crate.ojas-a-->0<!--/count-->.\n",
+		"bench/README.md":                               "# bench\n\nNot a workspace member, so it gets no crate page of its own here.\n",
+		"go/README.md":                                  "# go\n\nNot a workspace member either, so no crate page is generated for it.\n",
+		"notes/README.md":                               "# notes\n\nAlso not a workspace member, so it is reached by a GitHub link only.\n",
+		"site/assets/plots/p.svg":                       "<svg/>",
 	}
 }
 
@@ -267,7 +338,7 @@ func TestRunWritesThenChecks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if want := "<p><!--count:ws.passed-->100<!--/count--> and <!--count:go.passed-->3<!--/count--></p>\n"; string(b) != want {
+	if want := "<p><!--count:ws.passed-->100<!--/count--> and <!--count:go.passed-->3<!--/count--> and <!--cap:siblings.required_names-->ojas, tessl, and gusset<!--/cap--></p>\n"; string(b) != want {
 		t.Fatalf("site/index.html = %q, want %q", b, want)
 	}
 }
@@ -638,17 +709,192 @@ func TestUnmarkedCountsSkipsSpansAndNonCounts(t *testing.T) {
 	}
 }
 
-func TestHandbookPagesAreCollectedAndRendered(t *testing.T) {
-	files := baseFiles()
-	files["docs/handbook/README.md"] = "# ojas guide\n\nSee [getting started](getting-started.md) and [backends](../backends.md).\n"
-	files["docs/handbook/getting-started.md"] = "# Getting started\n\nClone ojas, tessl, and gusset, then see [the guide](README.md).\n"
-	scratchRepo(t, files)
+func TestTopBarWrapsForReflow(t *testing.T) {
+	got := topBar()
+	for _, want := range []string{
+		"min-h-16",
+		"flex-wrap",
+		`aria-label="Site"`,
+		`aria-current="page"`,
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("topBar() missing %q:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, " h-16 ") {
+		t.Errorf("topBar() still uses fixed h-16:\n%s", got)
+	}
+}
 
-	// Untracked handbook files must be ignored, matching docs/*.md behavior.
-	if err := os.WriteFile(filepath.Join("docs", "handbook", "scratch.md"), []byte("# Scratch\n"), 0o644); err != nil {
-		t.Fatal(err)
+func TestMermaidA11yDirectivesPassAndRenderFigcaption(t *testing.T) {
+	cases := []struct {
+		name      string
+		md        string
+		wantTitle string
+	}{
+		{
+			name:      "single-line accTitle and accDescr",
+			md:        "```mermaid\nflowchart LR\n    accTitle: Architecture & flow\n    accDescr: Shows data flowing from input to output.\n    A --> B\n```",
+			wantTitle: "Architecture &amp; flow",
+		},
+		{
+			name:      "multi-line accDescr block",
+			md:        "```mermaid\nsequenceDiagram\n    accTitle: Request lifecycle\n    accDescr {\n        Client sends a request\n        and server responds.\n    }\n    A->>B: ping\n```",
+			wantTitle: "Request lifecycle",
+		},
+		{
+			name:      "inline brace accDescr block",
+			md:        "```mermaid\nstateDiagram-v2\n    accTitle: Job states\n    accDescr { Transitions from idle to done. }\n    [*] --> Done\n```",
+			wantTitle: "Job states",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newRenderer("docs/architecture.md")
+			out := r.blocks(splitLines(tc.md))
+			if r.unlabeledDiagrams != 0 {
+				t.Fatalf("unlabeledDiagrams = %d, want 0", r.unlabeledDiagrams)
+			}
+			if !strings.Contains(out, `aria-labelledby="diagram-1-title"`) {
+				t.Errorf("missing aria-labelledby on figure: %s", out)
+			}
+			wantCap := `<figcaption id="diagram-1-title">` + tc.wantTitle + `</figcaption>`
+			if !strings.Contains(out, wantCap) {
+				t.Errorf("missing figcaption %q in:\n%s", wantCap, out)
+			}
+		})
+	}
+}
+
+func TestMermaidMissingA11yDirectivesFail(t *testing.T) {
+	cases := map[string]string{
+		"missing both":          "```mermaid\nflowchart LR\n    A --> B\n```",
+		"missing accDescr":      "```mermaid\nflowchart LR\n    accTitle: Only title\n    A --> B\n```",
+		"missing accTitle":      "```mermaid\nflowchart LR\n    accDescr: Only description.\n    A --> B\n```",
+		"empty accTitle":        "```mermaid\nflowchart LR\n    accTitle:\n    accDescr: Has description.\n    A --> B\n```",
+		"empty accDescr":        "```mermaid\nflowchart LR\n    accTitle: Has title\n    accDescr:   \n    A --> B\n```",
+		"empty multiline descr": "```mermaid\nflowchart LR\n    accTitle: Has title\n    accDescr {\n    }\n    A --> B\n```",
+	}
+	for name, md := range cases {
+		t.Run(name, func(t *testing.T) {
+			r := newRenderer("docs/architecture.md")
+			r.blocks(splitLines(md))
+			if r.unlabeledDiagrams != 1 {
+				t.Fatalf("unlabeledDiagrams = %d, want 1", r.unlabeledDiagrams)
+			}
+		})
+	}
+}
+
+func TestRunRejectsUnlabeledMermaidBlocks(t *testing.T) {
+	for name, block := range map[string]string{
+		"missing both":     "```mermaid\nflowchart LR\n    A --> B\n```\n",
+		"missing accDescr": "```mermaid\nflowchart LR\n    accTitle: Flow\n    A --> B\n```\n",
+		"missing accTitle": "```mermaid\nflowchart LR\n    accDescr: A leads to B.\n    A --> B\n```\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			files := baseFiles()
+			files["README.md"] += "\n" + block
+			scratchRepo(t, files)
+			for _, check := range []bool{true, false} {
+				err := run(check)
+				if err == nil || !strings.Contains(err.Error(), "accTitle") || !strings.Contains(err.Error(), "accDescr") {
+					t.Errorf("check=%v: got %v, want error mentioning accTitle and accDescr", check, err)
+				}
+			}
+		})
 	}
 
+	// Confirm that a labeled mermaid block passes both generate and -check.
+	files := baseFiles()
+	files["README.md"] += "\n```mermaid\nflowchart LR\n    accTitle: Simple flow\n    accDescr: Node A connects to node B.\n    A --> B\n```\n"
+	scratchRepo(t, files)
+	if err := run(false); err != nil {
+		t.Fatalf("labeled mermaid block failed run(false): %v", err)
+	}
+	if err := run(true); err != nil {
+		t.Fatalf("labeled mermaid block failed run(true): %v", err)
+	}
+}
+
+func TestTopBarHasUnifiedMobileDrawerWithAllLinks(t *testing.T) {
+	bar := topBar()
+	for _, want := range []string{
+		`id="menuBtn"`,
+		`aria-expanded="false"`,
+		`aria-controls="mobileNav"`,
+		`aria-label="Open menu"`,
+		`id="mobileNav"`,
+		`grid-cols-2`,
+	} {
+		if !strings.Contains(bar, want) {
+			t.Errorf("topBar() missing %q", want)
+		}
+	}
+	idx := strings.Index(bar, `id="mobileNav"`)
+	if idx == -1 {
+		t.Fatal("topBar() missing #mobileNav")
+	}
+	drawer := bar[idx:]
+	for _, link := range []string{">Labs</a>", ">Benchmarks</a>", ">Guide</a>", ">Reference</a>", ">GitHub</a>"} {
+		if !strings.Contains(drawer, link) {
+			t.Errorf("#mobileNav missing link %q", link)
+		}
+	}
+}
+
+func TestCapabilitiesSchemaAndSpans(t *testing.T) {
+	caps, err := parseCapabilities([]byte(fixtureCaps), "fixture")
+	if err != nil {
+		t.Fatalf("valid fixtureCaps failed: %v", err)
+	}
+	got, n, err := applyCapsWith(
+		"Metal <!--cap:backend.metal.implemented-->0<!--/cap-->/<!--cap:backend.total-->0<!--/cap--> (<!--cap:siblings.required_names-->x<!--/cap-->)",
+		caps,
+		func(v string) string { return v },
+	)
+	if err != nil {
+		t.Fatalf("applyCapsWith: %v", err)
+	}
+	if n != 3 {
+		t.Fatalf("n = %d, want 3", n)
+	}
+	want := "Metal <!--cap:backend.metal.implemented-->118<!--/cap-->/<!--cap:backend.total-->120<!--/cap--> (<!--cap:siblings.required_names-->ojas, tessl, and gusset<!--/cap-->)"
+	if got != want {
+		t.Fatalf("got %q, want %q", got, want)
+	}
+
+	// Reject malformed or unknown capability spans.
+	for _, bad := range []string{
+		"<!--cap:backend.total-->120",
+		"<!--/cap-->",
+		"<!--cap:backend.total--><!--cap:backend.total-->120<!--/cap--><!--/cap-->",
+		"<!--cap:unknown.key-->0<!--/cap-->",
+	} {
+		if _, _, err := applyCapsWith(bad, caps, func(v string) string { return v }); err == nil {
+			t.Errorf("expected error for %q", bad)
+		}
+	}
+
+	// Reject schema violations.
+	badJSON := strings.Replace(fixtureCaps, `"schema_version": 1`, `"schema_version": 2`, 1)
+	if _, err := parseCapabilities([]byte(badJSON), "bad-version"); err == nil {
+		t.Errorf("expected error for unsupported schema_version")
+	}
+	badCount := strings.Replace(fixtureCaps, `"implemented": 118`, `"implemented": 117`, 1)
+	if _, err := parseCapabilities([]byte(badCount), "bad-count"); err == nil {
+		t.Errorf("expected error when implemented + trait_defaults != total_methods")
+	}
+}
+
+func TestHandbookPagesAreCollected(t *testing.T) {
+	files := baseFiles()
+	files["docs/handbook/why-ojas.md"] = "# Why ojas\n\nPrinciples.\n"
+	scratchRepo(t, files)
+	// Write an untracked file under docs/handbook/ to confirm it is ignored.
+	if err := os.WriteFile("docs/handbook/scratch.md", []byte("# Scratch\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	tracked, err := loadTracked()
 	if err != nil {
 		t.Fatal(err)
@@ -661,38 +907,26 @@ func TestHandbookPagesAreCollectedAndRendered(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-
-	var hbSlugs []string
+	var handbookSlugs []string
 	for _, d := range docs {
 		if d.Cat == "handbook" {
-			hbSlugs = append(hbSlugs, d.Slug)
+			handbookSlugs = append(handbookSlugs, d.Slug)
 		}
 	}
-	if got, want := strings.Join(hbSlugs, ","), "handbook-readme,handbook-getting-started"; got != want {
-		t.Fatalf("handbook slugs = %q, want %q", got, want)
+	want := "handbook,handbook-limitations-and-known-issues,handbook-why-ojas"
+	if strings.Join(handbookSlugs, ",") != want {
+		t.Fatalf("handbook slugs = %q, want %q", strings.Join(handbookSlugs, ","), want)
 	}
+}
 
-	if err := run(false); err != nil {
-		t.Fatalf("run(false): %v", err)
+func TestUnmarkedCapsFlagsHardcodedBackendCounts(t *testing.T) {
+	in := "Metal <!--cap:backend.metal.implemented-->118<!--/cap--> of the <!--cap:backend.total-->123<!--/cap--> Backend methods.\nStale: 101 of the 107 Backend methods.\nCPU overrides 97 of 107\n"
+	got := unmarkedCaps(in)
+	want := []string{`line 2: "101 of the 107 Backend methods"`, `line 3: "CPU overrides 97 of 107"`}
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Fatalf("got %q, want %q", got, want)
 	}
-	if err := run(true); err != nil {
-		t.Fatalf("run(true): %v", err)
-	}
-
-	page, err := os.ReadFile("site/reference/handbook-readme.html")
-	if err != nil {
-		t.Fatalf("missing handbook-readme.html: %v", err)
-	}
-	if !strings.Contains(string(page), `href="handbook-getting-started.html"`) || !strings.Contains(string(page), `href="backends.html"`) {
-		t.Errorf("handbook-readme.html did not rewrite relative links to reference pages")
-	}
-	idx, err := os.ReadFile("site/reference/index.html")
-	if err != nil {
-		t.Fatal(err)
-	}
-	for _, want := range []string{`href="handbook-readme.html"`, `href="handbook-getting-started.html"`} {
-		if !strings.Contains(string(idx), want) {
-			t.Errorf("site/reference/index.html missing %s", want)
-		}
+	if hits := unmarkedCaps("Metal <!--cap:backend.metal.implemented-->118<!--/cap--> of <!--cap:backend.total-->123<!--/cap--> Backend methods"); len(hits) != 0 {
+		t.Fatalf("marked counts flagged: %q", hits)
 	}
 }

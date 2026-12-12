@@ -32,9 +32,10 @@
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Fira+Code:wght@400;500;600&family=Plus+Jakarta+Sans:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
   <script src="https://cdn.tailwindcss.com"></script>
-  <script>tailwind.config={darkMode:'class',theme:{extend:{colors:{brand:{50:'#fff1f2',100:'#ffe4e6',200:'#fecdd3',300:'#fda4af',400:'#fb7185',500:'#f43f5e',600:'#e11d48',700:'#be123c',800:'#9f1239',900:'#881337',950:'#4c0519',crimson:'#ff2d55',ruby:'#d90429',flame:'#ff4b2b',glow:'#ff3366'}},fontFamily:{sans:['"Plus Jakarta Sans"','system-ui','-apple-system','sans-serif'],mono:['"Fira Code"','ui-monospace','monospace']},boxShadow:{'glow-red':'0 0 35px -5px rgba(255,45,85,0.35)','glow-subtle':'0 0 20px -5px rgba(255,45,85,0.15)'}}}}</script>
+  <script>tailwind.config={darkMode:'class',theme:{extend:{colors:{brand:{50:'#fff1f2',100:'#ffe4e6',200:'#fecdd3',300:'#fda4af',400:'#fb7185',500:'#f43f5e',600:'#e11d48',700:'#be123c',800:'#9f1239',900:'#881337',950:'#4c0519',crimson:'#ff2d55',ruby:'#d90429',flame:'#ff4b2b',glow:'#ff3366'},muted:'var(--ojas-text-muted)',accent:{fill:'var(--ojas-accent-fill)',hover:'var(--ojas-accent-fill-hover)',ink:'var(--ojas-accent-ink)'}},fontFamily:{sans:['"Plus Jakarta Sans"','system-ui','-apple-system','sans-serif'],mono:['"Fira Code"','ui-monospace','monospace']},boxShadow:{'glow-red':'0 0 35px -5px rgba(255,45,85,0.35)','glow-subtle':'0 0 20px -5px rgba(255,45,85,0.15)'}}}}</script>
   <link rel="stylesheet" href="../assets/ojas.css">
   <link rel="stylesheet" href="../assets/reference.css">
+  <noscript><style>@media (max-width: 639px) { #mobileNav { display: block !important; } #menuBtn { display: none !important; } }</style></noscript>
   <script type="application/ld+json">
   {
     "@context": "https://schema.org",
@@ -59,19 +60,32 @@
 <body class="font-sans antialiased bg-[#08080a] text-slate-100 min-h-screen relative bg-grid">
   <a class="skip-link" href="#main">Skip to content</a>
   <header class="sticky top-0 z-50 glass-nav">
-    <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-3">
+    <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 min-h-16 py-2 sm:py-0 flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
       <a href="../" class="flex items-center gap-3 shrink-0">
         <img src="../assets/ojas-tile-512.png" alt="ojas" class="w-9 h-9" width="36" height="36">
         <span class="text-xl font-extrabold tracking-wider font-mono text-gradient-red">ojas</span>
       </a>
-      <nav class="flex items-center gap-1 text-sm" aria-label="Site">
-        <a href="../#labs" class="hidden sm:inline px-2.5 py-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/5 transition">Labs</a>
-        <a href="../#benchmarks" class="hidden sm:inline px-2.5 py-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/5 transition">Benchmarks</a>
+      <nav class="hidden sm:flex flex-wrap items-center gap-1 text-sm min-w-0" aria-label="Site">
+        <a href="../#labs" class="px-2.5 py-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/5 transition">Labs</a>
+        <a href="../#benchmarks" class="px-2.5 py-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/5 transition">Benchmarks</a>
         <a href="../#guide" class="px-2.5 py-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/5 transition">Guide</a>
         <a href="./" class="px-2.5 py-1.5 rounded-lg text-white bg-white/10 transition" aria-current="page">Reference</a>
         <a href="https://github.com/bharathvbcr/ojas" rel="noopener" class="px-2.5 py-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/5 transition">GitHub</a>
       </nav>
+      <button type="button" id="menuBtn" class="ojas-control sm:hidden p-2 rounded-lg bg-white/5 hover:bg-white/10 text-slate-300 hover:text-white transition" aria-expanded="false" aria-controls="mobileNav" aria-label="Open menu">
+        <svg id="menuIconOpen" class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16"></path></svg>
+        <svg id="menuIconClose" class="w-5 h-5 hidden" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path></svg>
+      </button>
     </div>
+    <nav id="mobileNav" class="sm:hidden hidden border-t border-white/10" aria-label="Site">
+      <div class="max-w-7xl mx-auto px-4 py-3 grid grid-cols-2 gap-1">
+        <a href="../#labs" class="px-3 py-2.5 rounded-lg text-sm text-slate-300 hover:text-white hover:bg-white/5">Labs</a>
+        <a href="../#benchmarks" class="px-3 py-2.5 rounded-lg text-sm text-slate-300 hover:text-white hover:bg-white/5">Benchmarks</a>
+        <a href="../#guide" class="px-3 py-2.5 rounded-lg text-sm text-slate-300 hover:text-white hover:bg-white/5">Guide</a>
+        <a href="./" class="px-3 py-2.5 rounded-lg text-sm text-white bg-white/10" aria-current="page">Reference</a>
+        <a href="https://github.com/bharathvbcr/ojas" rel="noopener" class="px-3 py-2.5 rounded-lg text-sm text-slate-300 hover:text-white hover:bg-white/5">GitHub</a>
+      </div>
+    </nav>
   </header>
   <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 grid lg:grid-cols-[16rem_minmax(0,1fr)] xl:grid-cols-[16rem_minmax(0,1fr)_13rem] gap-8">
     <aside class="ref-side"><details class="lg:open-always" open>
@@ -80,7 +94,7 @@
 <a href="./" class="ref-nav-home">All reference pages</a>
 <p class="ref-nav-cat">Handbook</p>
 <ul>
-<li><a href="handbook-readme.html">ojas guide</a></li>
+<li><a href="handbook.html">ojas guide</a></li>
 <li><a href="handbook-for-ai-agents.html">Field guide for AI coding agents</a></li>
 <li><a href="handbook-getting-started.html">Getting started with ojas</a></li>
 <li><a href="handbook-limitations-and-known-issues.html">Limitations and known issues</a></li>
@@ -159,7 +173,7 @@
       <article class="prose-ojas">
 <h1 id="using-ojas-a-feature-guide">Using ojas: a feature guide <a class="anchor" href="#using-ojas-a-feature-guide" aria-label="Link to this section">#</a></h1>
 <p>_Read at ojas d405669 plus the uncommitted working tree, 2026-11-22. Claims carry file:line evidence; where code and this page disagree, the code wins._</p>
-<p>This page tours the subsystems of the ojas workspace one by one: what each is for, where its entry points are, a snippet lifted from a real test, and the traps. It follows the main path of each crate and links to the crate README for depth. Sibling pages: <a href="handbook-readme.html">index</a>, <a href="handbook-why-ojas.html">why ojas</a>, <a href="handbook-getting-started.html">getting started</a>, <a href="handbook-specifications.html">specifications</a>, <a href="handbook-limitations-and-known-issues.html">limitations and known issues</a>, <a href="handbook-for-ai-agents.html">notes for AI agents</a>. Conventions. Paths are relative to the ojas repo root. Line numbers were read at the stamp above and will drift; the symbol name is the stable handle. Snippets are trimmed from the cited test, never written fresh. &#34;(inferred)&#34; marks a claim I derived but did not see stated or run; &#34;(unverified)&#34; marks one I could not check. I did not build or run anything for this page, so every behavioural claim is from reading code or a dated report, not from a run.</p>
+<p>This page tours the subsystems of the ojas workspace one by one: what each is for, where its entry points are, a snippet lifted from a real test, and the traps. It follows the main path of each crate and links to the crate README for depth. Sibling pages: <a href="handbook.html">index</a>, <a href="handbook-why-ojas.html">why ojas</a>, <a href="handbook-getting-started.html">getting started</a>, <a href="handbook-specifications.html">specifications</a>, <a href="handbook-limitations-and-known-issues.html">limitations and known issues</a>, <a href="handbook-for-ai-agents.html">notes for AI agents</a>. Conventions. Paths are relative to the ojas repo root. Line numbers were read at the stamp above and will drift; the symbol name is the stable handle. Snippets are trimmed from the cited test, never written fresh. &#34;(inferred)&#34; marks a claim I derived but did not see stated or run; &#34;(unverified)&#34; marks one I could not check. I did not build or run anything for this page, so every behavioural claim is from reading code or a dated report, not from a run.</p>
 <h2 id="map-of-the-workspace">Map of the workspace <a class="anchor" href="#map-of-the-workspace" aria-label="Link to this section">#</a></h2>
 <p>The workspace members are listed in <code>Cargo.toml:3-24</code> (20 crates). The ones this page covers:</p>
 <div class="table-wrap"><table>
@@ -189,8 +203,13 @@
 <tr><td><code>CpuBackend</code>, <code>CpuBackend::with_threads</code>, <code>with_numerics</code></td><td><code>ojas-cpu/src/backend.rs:109</code>, <code>:126</code>, <code>:135</code></td></tr>
 <tr><td><code>MetalBackend::new</code> (macOS with the <code>metal</code> feature only)</td><td><code>ojas-metal/src/backend.rs:283</code>, gate at <code>ojas-metal/src/lib.rs:45-46</code></td></tr>
 </tbody></table></div>
-<p>Minimal use, from the autocast test (<code>ojas-cpu/tests/autocast_linear.rs:44-45</code>; <code>f32s</code> is that test file&#39;s helper over <code>Tensor::from_f32</code>, defined at line 12):</p>
-<div class="code"><span class="code-lang">rust</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>let exact = CpuBackend::new(Budget::new(1 &lt;&lt; 20)).with_numerics(Numerics::Exact);
+<p>Minimal use (<code>ojas-cpu/examples/hello_tensor.rs</code>):</p>
+<div class="code"><span class="code-lang">rust</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>use ojas_core::{BackendModule, Budget, Numerics, Tensor};
+use ojas_cpu::CpuBackend;
+
+let exact = CpuBackend::new(Budget::new(1 &lt;&lt; 20)).with_numerics(Numerics::Exact);
+let x = Tensor::from_f32(&amp;[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], &amp;[2, 3], exact.budget()).unwrap();
+let w = Tensor::from_f32(&amp;[1.0, 0.0, 0.0, 0.0, 1.0, 0.0], &amp;[2, 3], exact.budget()).unwrap();
 let raw = exact.linear_forward(&amp;x, &amp;w).unwrap();</code></pre></div>
 <p><strong>Gotchas.</strong></p>
 <ul>
@@ -213,10 +232,22 @@ let raw = exact.linear_forward(&amp;x, &amp;w).unwrap();</code></pre></div>
 <tr><td><code>Numerics::Fast</code></td><td>May fuse, use SIMD or a vendor BLAS, reorder inside a reduction; bits still independent of thread count; compared to Exact at a stated tolerance.</td><td><code>ojas-core/src/backend.rs:27-45</code></td></tr>
 </tbody></table></div>
 <p><code>GemmProvider::select(numerics, backend)</code> (<code>ojas-core/src/backend.rs:56</code>, <code>:83</code>) maps the pair to an implementation: Exact picks the CPU reference or tessl&#39;s fixed-order Metal GEMM; Fast picks Accelerate on macOS CPU, tessl TensorOps on Metal, a portable tile elsewhere. Accelerate, MPS and MLX never serve Exact. <code>BackendCore::numerics</code> (<code>ojas-core/src/backend.rs:948</code>) reports a backend&#39;s tier: the trait default is Exact (and so is <code>Numerics::default()</code>, <code>ojas-core/src/backend.rs:40-45</code>), but the concrete backends start at Fast: <code>CpuBackend::new</code> and <code>with_threads</code> (<code>ojas-cpu/src/backend.rs:116-131</code>) and <code>MetalBackend</code> (<code>ojas-metal/src/backend.rs:301</code>). Opt in to the reference tier with <code>.with_numerics(Numerics::Exact)</code> (<code>ojas-cpu/src/backend.rs:135</code>).</p>
-<p><strong>bf16 autocast.</strong> <code>Autocast&lt;B&gt;</code> (<code>ojas-core/src/autocast.rs:464</code>, <code>new</code> at <code>:470</code>) wraps any <code>Backend</code>. <code>autocast_region(AutocastMode::Bf16)</code> (<code>ojas-core/src/backend.rs:1179</code>) returns an <code>AutocastGuard</code> (<code>ojas-core/src/autocast.rs:436</code>); while it is alive, matmul-class ops on that thread round untagged f32 operands and activation outputs to bf16 values held in f32 storage. Real bf16 storage comes from <code>DType::Bf16</code> tensors you hold yourself (<code>to_bf16</code> <code>ojas-core/src/backend.rs:1124</code>, <code>cast_bf16</code> <code>:1064</code>, <code>bf16_operands</code> <code>:1111</code>). The helpers <code>bf16_to_f32</code> / <code>f32_to_bf16</code> / <code>round_f32_to_bf16</code> are at <code>ojas-core/src/autocast.rs:66</code>, <code>:89</code>, <code>:99</code>.</p>
-<p>From the test that pins the rounded-product contract (<code>ojas-cpu/tests/autocast_linear.rs:46-56</code>, trimmed):</p>
-<div class="code"><span class="code-lang">rust</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>let wrapped =
+<p><strong>bf16 autocast.</strong> <code>Autocast&lt;B&gt;</code> (<code>ojas-core/src/autocast.rs</code>) wraps any <code>Backend</code> (including the private, optional <code>ojas-cuda</code> sibling&#39;s <code>CudaBackend</code>; <code>ojas</code> itself never depends on <code>ojas-cuda</code>). <code>Autocast&lt;B&gt;</code> implements <code>Clone</code> whenever <code>B: Clone</code>, sharing the same per-thread region stack via <code>Arc</code>. <code>AutocastMode</code> supports <code>Off</code> and <code>Bf16</code> only (there is no <code>F16</code> mode). <code>autocast_region(AutocastMode::Bf16)</code> (<code>ojas-core/src/backend.rs</code>) returns an <code>AutocastGuard</code> (<code>ojas-core/src/autocast.rs</code>); while it is alive, matmul-class ops on that thread round untagged f32 operands and activation outputs:</p>
+<ul>
+<li>On backends where <code>BackendCore::native_bf16_compute()</code> is <code>true</code>, ops that accept <code>Bf16</code> operands allocate 2-byte <code>DType::Bf16</code> copies via <code>to_bf16</code> (cutting saved activation memory in half).
+</li>
+<li>On backends where <code>native_bf16_compute()</code> is <code>false</code> (CPU and wgpu), copies stay 4-byte rounded <code>F32</code> tensors via <code>cast_bf16</code> so those backends avoid double 2-byte plus 4-byte widening scratch.
+</li>
+</ul>
+<p>Real bf16 storage can also be held explicitly with <code>DType::Bf16</code> tensors (<code>to_bf16</code>, <code>cast_bf16</code>, <code>bf16_operands</code>, <code>native_bf16_compute</code> in <code>ojas-core/src/backend.rs</code>). The helpers <code>bf16_to_f32</code> / <code>f32_to_bf16</code> / <code>round_f32_to_bf16</code> are in <code>ojas-core/src/autocast.rs</code>.</p>
+<p>From the test that pins the rounded-product contract (<code>ojas-cpu/tests/autocast_linear.rs:46-56</code>):</p>
+<div class="code"><span class="code-lang">rust</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>use ojas_core::{Autocast, AutocastMode, BackendCore, BackendModule, Budget, Numerics, Tensor};
+use ojas_cpu::CpuBackend;
+
+let wrapped =
     Autocast::new(CpuBackend::new(Budget::new(1 &lt;&lt; 20)).with_numerics(Numerics::Exact));
+let x = Tensor::from_f32(&amp;[1.0, 2.0, 3.0], &amp;[1, 3], wrapped.budget()).unwrap();
+let w = Tensor::from_f32(&amp;[0.5, -1.0, 2.0], &amp;[1, 3], wrapped.budget()).unwrap();
 let region = wrapped.autocast_region(AutocastMode::Bf16).unwrap();
 let y = wrapped.linear_forward(&amp;x, &amp;w).unwrap();
 drop(region);</code></pre></div>
@@ -225,7 +256,7 @@ drop(region);</code></pre></div>
 <ul>
 <li><code>autocast_region(Bf16)</code> on a bare backend is <code>OjasError::Unsupported</code>: only <code>Autocast</code> owns the region stack (<code>ojas-core/src/backend.rs:1174-1190</code>). Wrap first.
 </li>
-<li>The guard is not <code>Send</code>, and a region is a per-thread stack on one <code>Autocast</code> value, not a process global (<code>ojas-core/src/autocast.rs:3-4</code>, <code>:434</code>). Bind the guard (<code>#[must_use]</code>).
+<li>The guard is not <code>Send</code>, and a region is a per-thread stack shared across an <code>Autocast</code> value and its clones, not a process global (<code>ojas-core/src/autocast.rs</code>). Bind the guard (<code>#[must_use]</code>); dropping guards out of order removes only the dropped guard&#39;s own frame without poisoning the wrapper.
 </li>
 <li>Norms, embeddings, the loss, the optimizer and the gated delta rule stay f32 inside a region (<code>ojas-core/src/autocast.rs:11-13</code>). A bf16 region does not make a model &#34;a bf16 model&#34;.
 </li>
@@ -244,14 +275,27 @@ drop(region);</code></pre></div>
 <tr><td><code>backward</code>, <code>backward_seeded</code></td><td><code>ojas-autograd/src/tape.rs:1836</code>, <code>:1858</code></td></tr>
 <tr><td><code>TinyTrain</code> (a one-layer train loop used by tests)</td><td><code>ojas-autograd/src/tiny.rs</code> (exported from <code>lib.rs</code>)</td></tr>
 </tbody></table></div>
-<p>From the frozen-leaf test (<code>ojas-autograd/tests/frozen.rs:146-162</code>, trimmed):</p>
-<div class="code"><span class="code-lang">rust</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>let mut tape = Tape::new(CpuBackend::new(budget.clone()));
-let x = tape.leaf(t(&amp;budget, 1, &amp;[6, 16])).unwrap();
-// w1 and w2 come from tape.leaf(value), or tape.frozen_leaf(value) when frozen (:150-155)
+<p>Self-contained two-layer tape forward/backward (see <code>ojas-autograd/tests/frozen.rs:146-162</code> for the frozen-leaf comparison):</p>
+<div class="code"><span class="code-lang">rust</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>use ojas_autograd::Tape;
+use ojas_core::{Budget, Tensor};
+use ojas_cpu::CpuBackend;
+
+let budget = Budget::new(1 &lt;&lt; 20);
+let mut tape = Tape::new(CpuBackend::new(budget.clone()));
+let x = tape.leaf(Tensor::from_f32(&amp;[1.0, 2.0, 3.0], &amp;[1, 3], &amp;budget).unwrap()).unwrap();
+let w1 = tape.leaf(Tensor::from_f32(&amp;[0.5, -1.0, 2.0, 1.0, 0.5, -0.5], &amp;[2, 3], &amp;budget).unwrap()).unwrap();
+// Use tape.frozen_leaf(...) instead of tape.leaf(...) to skip computing a weight&#39;s gradient.
+let w2 = tape.leaf(Tensor::from_f32(&amp;[1.0, -1.0], &amp;[1, 2], &amp;budget).unwrap()).unwrap();
 let h = tape.linear(x, w1).unwrap();
 let y = tape.linear(h, w2).unwrap();
-tape.backward(y).unwrap();                    // the test passes `rows`, which is `y`
-let grads = [x, w1, w2].iter().map(|&amp;v| tape.grad(v).map(bits)).collect();   // Option per leaf</code></pre></div>
+tape.backward(y).unwrap();
+let grads: Vec&lt;Option&lt;Vec&lt;u32&gt;&gt;&gt; = [x, w1, w2]
+    .iter()
+    .map(|&amp;v| {
+        tape.grad(v)
+            .map(|g| g.to_f32_vec().unwrap().into_iter().map(f32::to_bits).collect())
+    })
+    .collect();</code></pre></div>
 <p><strong>Gotchas.</strong></p>
 <ul>
 <li><code>grad</code> returns <code>Option</code>: a frozen leaf&#39;s gradient is absent, not zero (<code>ojas-autograd/tests/frozen.rs:1-6</code>). The dX-only backward is bit-equal to the full path and allocates no weight gradient (same file, <code>dx_only_equals_the_full_path_bit_for_bit_and_allocates_no_dw</code>).
@@ -280,13 +324,29 @@ let grads = [x, w1, w2].iter().map(|&amp;v| tape.grad(v).map(bits)).collect();  
 <tr><td>Muon NS5 constants, AdamW constants</td><td><code>ojas-core/src/backend.rs:161-173</code></td></tr>
 <tr><td><code>CosineSchedule</code>, <code>LrSchedule</code> (enum), <code>HybridOptimizer</code>, <code>OptimGroup</code></td><td><code>ojas-cpu/src/schedule.rs:34</code>, <code>:205</code>; the last two are imported in <code>ojas-model/tests/trainer.rs:15-17</code></td></tr>
 </tbody></table></div>
-<p>From the G9 test, which trains 20 steps, saves, drops the trainer, resumes on a fresh backend and compares bit for bit (<code>ojas-model/tests/checkpoint.rs:178-222</code>, trimmed; config helper at <code>ojas-model/tests/checkpoint.rs:33-40</code>, described below):</p>
-<div class="code"><span class="code-lang">rust</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>let mut first = Trainer::new(exact(1 &lt;&lt; 30), ModelSpec::tiny(), &amp;host_params(5), reopen(&amp;tmp), config()).unwrap();
-let mut got: Vec&lt;_&gt; = (0..20).map(|_| report(first.step().unwrap())).collect();
-first.save(&amp;dir.ckpt()).unwrap();
+<p>Save, drop, and resume bit for bit (see <code>ojas-model/tests/checkpoint.rs:178-222</code>):</p>
+<div class="code"><span class="code-lang">rust</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>use std::path::Path;
+use ojas_core::{Budget, Numerics};
+use ojas_cpu::{CosineSchedule, CpuBackend, LrSchedule};
+use ojas_data::TokenBin;
+use ojas_model::{init_params, ModelSpec, TrainConfig, Trainer};
+
+let spec = ModelSpec::tiny();
+let params = init_params(&amp;spec, 5, &amp;Budget::new(1 &lt;&lt; 30)).unwrap();
+let schedule = LrSchedule::Cosine(CosineSchedule::new(2, 40).unwrap());
+let cfg = TrainConfig::nanolab(2, 32, 2, 1337, schedule);
+let bin_path = Path::new(&#34;tokens.bin&#34;);
+let ckpt_dir = Path::new(&#34;ckpt&#34;);
+
+let backend = CpuBackend::new(Budget::new(1 &lt;&lt; 30)).with_numerics(Numerics::Exact);
+let mut first = Trainer::new(backend, spec, &amp;params, TokenBin::open_headerless(bin_path).unwrap(), cfg.clone()).unwrap();
+let losses: Vec&lt;f32&gt; = (0..20).map(|_| first.step().unwrap().loss).collect();
+first.save(ckpt_dir).unwrap();
 drop(first);
-let mut resumed = Trainer::resume_from(exact(1 &lt;&lt; 30), &amp;dir.ckpt(), reopen(&amp;tmp), config()).unwrap();</code></pre></div>
-<p><code>config()</code> there is <code>TrainConfig::nanolab(BATCH, SEQ, ACCUM, 1337, schedule)</code> with a cosine <code>LrSchedule</code>, plus <code>tokenizer_hash</code> and <code>git_sha</code> set (<code>ojas-model/tests/checkpoint.rs:33-40</code>). <code>bin</code> is an ojas-data <code>TokenBin</code> (section 7); the tests build one with their own helper <code>token_bin</code>.</p>
+
+let resume_backend = CpuBackend::new(Budget::new(1 &lt;&lt; 30)).with_numerics(Numerics::Exact);
+let mut resumed = Trainer::resume_from(resume_backend, ckpt_dir, TokenBin::open_headerless(bin_path).unwrap(), cfg).unwrap();</code></pre></div>
+<p><code>TokenBin::open_headerless</code> opens a headerless <code>u16</code> token file (see <code>ojas-model/examples/first_training_step.rs</code> for synthetic generation).</p>
 <p><strong>Gotchas.</strong></p>
 <ul>
 <li><strong>Name collisions.</strong> <code>ojas_model::TrainConfig</code> (<code>ojas-model/src/trainer.rs:111</code>) is the nanolab trainer&#39;s config. <code>ojas_train::lappi::trainer::TrainConfig</code> (<code>ojas-train/src/lappi/trainer.rs:553</code>) is a different struct used by the Qwen3.5 loop (section 5). Likewise <code>ojas_cpu::LrSchedule</code> (an enum, <code>ojas-cpu/src/schedule.rs:205</code>) is not <code>ojas_train::lappi::schedule::LrSchedule</code> (a struct, <code>ojas-train/src/lappi/schedule.rs:154</code>). <code>Trainer&lt;B&gt;</code> is a struct; <code>train(...)</code> is the free function of the other trainer.
@@ -325,17 +385,59 @@ let mut resumed = Trainer::resume_from(exact(1 &lt;&lt; 30), &amp;dir.ckpt(), re
 <tr><td>Adapter checkpoint: <code>write_adapter_checkpoint</code>, <code>read_adapter_checkpoint</code></td><td><code>ojas-model/src/qwen35/adapters.rs:809</code>, <code>:1059</code></td></tr>
 <tr><td><code>ADAPTERS_FILE</code>, <code>MOMENTS_FILE</code>, <code>ADAPTER_LAYOUT_VERSION</code></td><td><code>ojas-model/src/qwen35/adapters.rs:73</code>, <code>:75</code>, <code>:71</code></td></tr>
 </tbody></table></div>
-<p><strong>CPU path.</strong> Open a LoRA provider and hand it to <code>train</code>. From <code>ojas-model/tests/lm_trainer_resume.rs</code> (a CPU run on the widened tiny fixture, bitwise-resumable; the file header at <code>:1-6</code> states the gate), trimmed:</p>
-<div class="code"><span class="code-lang">rust</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>TapeStepProvider::open_lora(          // :61
-    cpu(), DeviceHooks::default(),
-    OpenConfig { spec: spec(), prefix, base_path, base_id: BaseIdentity { file_name, sha256, quantizer: None },
-                 linears: DType::F32, table: DType::F32, widest: T, chunk: DEFAULT_CE_CHUNK,
-                 activations: ActivationCheckpoint::Off },
-    LoraInit { config: config(), targets: targets(), adapters: fixture_sites(&amp;lora_file(), true) },
-).unwrap()
-// :122-134
-train(p, &amp;mut NextToken::new(ACCUM).unwrap(), batches(n_batches), &amp;config_for(dir),
-      &amp;MonotonicClock::new(), resume, &amp;mut Hooks::default())</code></pre></div>
+<p><strong>CPU path.</strong> Open a LoRA provider and hand it to <code>train</code> (see <code>ojas-model/tests/lm_trainer_resume.rs</code> for the full fixture setup):</p>
+<div class="code"><span class="code-lang">rust</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>use std::path::PathBuf;
+use ojas_core::{Budget, DType, Numerics};
+use ojas_cpu::CpuBackend;
+use ojas_model::lora::LoraConfig;
+use ojas_model::qwen35::adapters::BaseIdentity;
+use ojas_model::qwen35::{
+    lora_targets, DeviceHooks, LoraInit, OpenConfig, Qwen35Spec, TapeStepProvider, LORA_KINDS,
+};
+use ojas_model::{ActivationCheckpoint, DEFAULT_CE_CHUNK};
+use ojas_train::lappi::lm::{NextToken, WindowBatch};
+use ojas_train::lappi::run_control::MonotonicClock;
+use ojas_train::lappi::trainer::{train, Hooks, ResumeState, TrainConfig};
+
+fn run_lora(
+    spec: Qwen35Spec,
+    base_path: PathBuf,
+    base_id: BaseIdentity,
+    adapters: ojas_model::qwen35::Qwen35Lora&lt;ojas_model::lora::LoraSite&lt;ojas_core::Tensor&gt;&gt;,
+    batches: Vec&lt;WindowBatch&gt;,
+    train_cfg: &amp;TrainConfig,
+) {
+    let backend = CpuBackend::new(Budget::new(1 &lt;&lt; 30)).with_numerics(Numerics::Exact);
+    let lora_cfg = LoraConfig::new(4, 8.0, 0.0).unwrap();
+    let targets = lora_targets(&amp;spec, LORA_KINDS);
+    let mut provider = TapeStepProvider::open_lora(
+        backend,
+        DeviceHooks::default(),
+        OpenConfig {
+            spec,
+            prefix: &#34;model.&#34;.to_string(),
+            base_path,
+            base_id,
+            linears: DType::F32,
+            table: DType::F32,
+            widest: 16,
+            chunk: DEFAULT_CE_CHUNK,
+            activations: ActivationCheckpoint::Off,
+        },
+        LoraInit { config: lora_cfg, targets, adapters },
+    )
+    .unwrap();
+    let _ = train(
+        &amp;mut provider,
+        &amp;mut NextToken::new(1).unwrap(),
+        batches,
+        train_cfg,
+        &amp;MonotonicClock::new(),
+        ResumeState::Fresh,
+        &amp;mut Hooks::default(),
+    )
+    .unwrap();
+}</code></pre></div>
 <p><strong>Metal path.</strong> Same provider, with two hooks that make the backend honour a frozen base and a child budget. The Metal hooks, from <code>ojas-qwen35/tests/gpu_tape_provider.rs:287-292</code>:</p>
 <div class="code"><span class="code-lang">rust</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>DeviceHooks {
     freeze: Some(Box::new(|m: &amp;MetalBackend, t: &amp;Tensor| m.freeze_checked(t))),
@@ -369,11 +471,26 @@ train(p, &amp;mut NextToken::new(ACCUM).unwrap(), batches(n_batches), &amp;confi
 <tr><td><code>DeviceDecoder::greedy_decode</code>, <code>generate</code></td><td><code>ojas-infer/src/device.rs:343</code>, <code>:370</code></td></tr>
 <tr><td><code>SamplingConfig</code>, <code>GenerateConfig</code>, <code>sample_token</code></td><td><code>ojas-infer/src/sample.rs:37</code>, <code>:79</code>, <code>:89</code></td></tr>
 </tbody></table></div>
-<p>From the sampling test (<code>ojas-infer/tests/sampling.rs:307-323</code>, trimmed):</p>
-<div class="code"><span class="code-lang">rust</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>let mut cache = KvCache::for_model(&amp;m, c.max_seq, &amp;budget).unwrap();
-let out = m.generate(&amp;prompt, &amp;mut cache, &amp;gen_cfg(hot.clone(), 77, 20, &amp;[])).unwrap();
-// same seed -&gt; same ids; temperature 0 equals greedy_decode:
-assert_eq!(greedy, m.greedy_decode(&amp;prompt, &amp;mut cache, 12).unwrap());</code></pre></div>
+<p>Self-contained decoding and sampling (see <code>ojas-infer/tests/sampling.rs:307-323</code>):</p>
+<div class="code"><span class="code-lang">rust</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>use ojas_core::Budget;
+use ojas_infer::{CpuGpt, GenerateConfig, KvCache, SamplingConfig};
+use ojas_model::{init_params, ModelSpec};
+
+let budget = Budget::new(1 &lt;&lt; 28);
+let spec = ModelSpec::tiny();
+let params = init_params(&amp;spec, 7, &amp;budget).unwrap();
+let model = CpuGpt::new(spec.clone(), params, budget.clone()).unwrap();
+let mut cache = KvCache::for_model(&amp;model, spec.max_seq, &amp;budget).unwrap();
+let prompt = [1u32, 2, 3, 4];
+let cfg = GenerateConfig {
+    sampling: SamplingConfig::greedy(),
+    seed: 77,
+    max_new_tokens: 8,
+    stop_tokens: Vec::new(),
+};
+let greedy = model.generate(&amp;prompt, &amp;mut cache, &amp;cfg).unwrap();
+cache.reset();
+assert_eq!(greedy, model.greedy_decode(&amp;prompt, &amp;mut cache, 8).unwrap());</code></pre></div>
 <p><strong>Gotchas.</strong></p>
 <ul>
 <li>Temperature 0 is greedy; top-k is strict (ranked by logit descending then index ascending), so <code>top_k = 1</code> equals greedy; top-p exists (nanolab has none). <code>SamplingConfig::validate</code> refuses negative or non-finite temperature, <code>top_k == 0</code> and <code>top_p</code> outside (0, 1] (<code>ojas-infer/src/sample.rs:50-72</code>).
@@ -398,9 +515,11 @@ assert_eq!(greedy, m.greedy_decode(&amp;prompt, &amp;mut cache, 12).unwrap());</
 <tr><td><code>encode</code> (one scalar per piece), <code>encode_ordinary</code> (GPT-2 regex split), <code>decode</code>, <code>decode_ordinary</code></td><td><code>ojas-data/src/bpe.rs:236</code>, <code>:367</code>, <code>:331</code>, <code>:436</code></td></tr>
 <tr><td><code>check_gpt2_pre_tokenizer</code></td><td><code>ojas-data/src/bpe.rs:655</code></td></tr>
 </tbody></table></div>
-<p>From the sampler test (<code>ojas-data/tests/sampler.rs:66-76</code>, trimmed): 103 tokens with T = 8 give 12 windows, each visited once per epoch.</p>
-<div class="code"><span class="code-lang">rust</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>let mut s = BatchSampler::new(&amp;tokens, cfg(t, 5, 7)).unwrap();   // seq_len t, batch 5, seed 7
-assert_eq!(s.windows_per_epoch(), 12);
+<p>From the sampler test (<code>ojas-data/tests/sampler.rs:66-76</code>): 103 tokens with T = 8 give 12 windows, each visited once per epoch.</p>
+<div class="code"><span class="code-lang">rust</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>use ojas_data::{BatchSampler, SamplerConfig, TokenBin};
+
+let tokens = TokenBin::open_headerless(&#34;tokens.bin&#34;).unwrap();
+let mut s = BatchSampler::new(&amp;tokens, SamplerConfig { seq_len: 8, batch: 5, seed: 7 }).unwrap();
 let before = s.cursor();                                          // DataCursor { shard: epoch, token_index: ordinal }
 let b = s.next_batch().unwrap();                                  // b.x, b.y: [batch, seq_len] u32</code></pre></div>
 <p><strong>Gotchas.</strong></p>
@@ -428,9 +547,12 @@ let b = s.next_batch().unwrap();                                  // b.x, b.y: [
 <tr><td><code>CHECKPOINT_MAGIC</code> (<code>OJAS0001</code>), <code>CHECKPOINT_VERSION</code></td><td><code>ojas-core/src/checkpoint.rs:11</code>, <code>:13</code></td></tr>
 <tr><td><code>open_nofollow</code></td><td><code>ojas-io/src/open.rs:245</code></td></tr>
 </tbody></table></div>
-<p>From the bf16/f16 test (<code>ojas-io/tests/half_float.rs:179-207</code>, <code>:208</code>, trimmed):</p>
-<div class="code"><span class="code-lang">rust</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>let file = encode_safetensors(
-    &amp;[TensorOut { name: &#34;b&#34;, dtype: StDtype::BF16, shape: &amp;[2, 2], data: &amp;bf }, /* &#34;h&#34; F16, &#34;f&#34; F32 */],
+<p>From <code>ojas-io/tests/half_float.rs</code> and the crate-root doctest:</p>
+<div class="code"><span class="code-lang">rust</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>use ojas_io::{encode_safetensors, SafeTensors, StDtype, TensorOut};
+
+let bf = [0u8; 8]; // 4 bf16 values (2 bytes each)
+let file = encode_safetensors(
+    &amp;[TensorOut { name: &#34;b&#34;, dtype: StDtype::BF16, shape: &amp;[2, 2], data: &amp;bf }],
     &amp;[],   // no metadata
 ).unwrap();
 let st = SafeTensors::parse(&amp;file).unwrap();</code></pre></div>
@@ -461,11 +583,14 @@ let st = SafeTensors::parse(&amp;file).unwrap();</code></pre></div>
 <tr><td><code>GenerateIDs</code>, <code>GenerateGreedy</code>, <code>Generate</code></td><td><code>:649</code>, <code>:670</code>, <code>:683</code></td></tr>
 <tr><td><code>SystemProfile</code></td><td><code>go/profile.go:157</code></td></tr>
 </tbody></table></div>
-<p>From the Go tests (<code>go/api_test.go:114-116</code>, <code>:139-141</code> (the <code>load</code> helper), <code>:315-326</code>, trimmed):</p>
-<div class="code"><span class="code-lang">go</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>cfg := NanolabTrainConfig(&#34;tokens.bin&#34;, 2, testSeq, 2, 7, Schedule{Kind: ScheduleCosine, Warmup: 2, Total: 40})
-id, err := LoadModel(ctx, &#34;model.safetensors&#34;, LoadOptions{})
-err = OpenTrainer(ctx, id, cfg)
-got, err := TrainStep(ctx, id)   // StepResult{Loss, GradNorm, MatrixLR, AdamLR, Step, Tokens}</code></pre></div>
+<p>From <code>go/example_test.go</code> (<code>ExampleTrainStep</code>):</p>
+<div class="code"><span class="code-lang">go</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>cfg := ojas.NanolabTrainConfig(&#34;tokens.bin&#34;, 2, 8, 2, 7, ojas.Schedule{Kind: ojas.ScheduleCosine, Warmup: 2, Total: 40})
+defer func() { _ = ojas.Close(ctx) }()
+id, err := ojas.LoadModel(ctx, &#34;init.safetensors&#34;, ojas.LoadOptions{Device: ojas.DeviceCPU})
+if err != nil { log.Fatal(err) }
+defer func() { _ = ojas.Free(ctx, id) }()
+if err := ojas.OpenTrainer(ctx, id, cfg); err != nil { log.Fatal(err) }
+got, err := ojas.TrainStep(ctx, id)   // StepResult{Loss, GradNorm, MatrixLR, AdamLR, Step, Tokens}</code></pre></div>
 <p><strong>Gotchas.</strong></p>
 <ul>
 <li>Every path is relative to the directory given to <code>SetModelRoot</code>; <code>..</code>, absolute paths and a symlinked final component are refused (ojas-capi README &#34;Security invariants&#34;).
@@ -493,7 +618,13 @@ got, err := TrainStep(ctx, id)   // StepResult{Loss, GradNorm, MatrixLR, AdamLR,
 <tr><td><code>fit_cpu</code>, <code>CpuPool</code></td><td><code>ojas-cluster/src/cpu.rs:2638</code>, <code>:616</code></td></tr>
 </tbody></table></div>
 <p>From <code>ojas-cluster/tests/cpu_and_lloyd.rs:400-403</code>:</p>
-<div class="code"><span class="code-lang">rust</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>let pool_pinned = CpuPool::new(Some(2)).expect(&#34;pool_pinned&#34;);
+<div class="code"><span class="code-lang">rust</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>use ojas_cluster::{fit_cpu, CpuMath, CpuPool, EmeansConfig};
+use ojas_core::{Budget, Tensor};
+
+let budget = Budget::new(1 &lt;&lt; 20);
+let x_f32 = Tensor::from_f32(&amp;[0.0, 0.0, 0.1, 0.1, 5.0, 5.0, 5.1, 5.1], &amp;[4, 2], &amp;budget).unwrap();
+let cfg = EmeansConfig::new(2);
+let pool_pinned = CpuPool::new(Some(2)).expect(&#34;pool_pinned&#34;);
 let fit = fit_cpu(&amp;pool_pinned, &amp;x_f32, None, &amp;cfg, CpuMath::Fast, &amp;budget).expect(&#34;fast pinned&#34;);</code></pre></div>
 <p><strong>Gotchas.</strong></p>
 <ul>
@@ -537,7 +668,9 @@ let fit = fit_cpu(&amp;pool_pinned, &amp;x_f32, None, &amp;cfg, CpuMath::Fast, &
 <tr><td><code>SimdError</code></td><td><code>ojas-simd/src/lib.rs:109</code></td></tr>
 </tbody></table></div>
 <p>From <code>ojas-simd/tests/gemm.rs:57-65</code> (C = 10 + 3 x 4 accumulates; without accumulate it overwrites):</p>
-<div class="code"><span class="code-lang">rust</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>let mut c = [10.0f32];
+<div class="code"><span class="code-lang">rust</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>use ojas_simd::sgemm_tile;
+
+let mut c = [10.0f32];
 sgemm_tile(1, 1, 1, &amp;[3.0], 1, 1, &amp;[4.0], 1, 1, &amp;mut c, 1, true).unwrap();   // c == [22.0]
 sgemm_tile(1, 1, 1, &amp;[3.0], 1, 1, &amp;[4.0], 1, 1, &amp;mut c, 1, false).unwrap();  // c == [12.0]</code></pre></div>
 <p>The bits of an output element depend only on that element&#39;s inputs and <code>k</code>, so splitting M and N across threads does not change results provided every tile passes the full <code>k</code> (<code>ojas-simd/src/lib.rs:345-348</code>). The scratch buffer is per thread and sized to the largest call that thread made (<code>ojas-simd/src/lib.rs:350-355</code>).</p>
@@ -550,7 +683,16 @@ sgemm_tile(1, 1, 1, &amp;[3.0], 1, 1, &amp;[4.0], 1, 1, &amp;mut c, 1, false).un
 <tr><td><code>ResourcePolicy</code>, <code>ResourcePlan::derive</code></td><td><code>ojas-device/src/plan.rs:17</code>, <code>:65</code>, test usage at <code>:432-436</code></td></tr>
 <tr><td><code>available_disk_bytes</code>, <code>measure_bandwidth</code></td><td>re-exported at <code>ojas-device/src/lib.rs:27-32</code></td></tr>
 </tbody></table></div>
-<div class="code"><span class="code-lang">rust</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>let plan = ResourcePlan::derive(&amp;ResourcePolicy::new(10), &amp;profile, &amp;[] as &amp;[Gpu]);   // plan.rs:435</code></pre></div>
+<div class="code"><span class="code-lang">rust</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>use ojas_device::{probe_system, Device, MemoryProbe, MemoryReport, ResourcePlan, ResourcePolicy};
+
+struct NoGpu;
+impl MemoryProbe for NoGpu {
+    fn kind(&amp;self) -&gt; Device { Device::Cpu }
+    fn memory_bytes(&amp;self) -&gt; MemoryReport { MemoryReport::Unknown }
+}
+
+let profile = probe_system();
+let plan = ResourcePlan::derive(&amp;ResourcePolicy::new(1 &lt;&lt; 30), &amp;profile, &amp;[] as &amp;[NoGpu]);</code></pre></div>
 <p><strong>Gotchas.</strong></p>
 <ul>
 <li>A probe returns <code>Known(n)</code> or <code>Unknown</code>; nothing is filled from a table (ojas-device README). Treat <code>Unknown</code> as unknown, not zero.
@@ -597,7 +739,7 @@ sgemm_tile(1, 1, 1, &amp;[3.0], 1, 1, &amp;[4.0], 1, 1, &amp;mut c, 1, false).un
 <li><a href="#where-to-go-next">Where to go next</a></li>
 </ol></nav>
   </div>
-  <footer class="border-t border-white/10 bg-black py-8 mt-16 text-slate-500 text-xs">
+  <footer class="border-t border-white/10 bg-black py-8 mt-16 text-muted text-xs">
     <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 flex flex-col sm:flex-row items-center justify-between gap-3">
       <span class="font-mono">ojas · dual licensed MIT OR Apache-2.0</span>
       <span>Pages are rendered from the repository's markdown; <a class="underline hover:text-white" href="https://github.com/bharathvbcr/ojas/tree/main/docs" rel="noopener">the markdown is the source</a>.</span>

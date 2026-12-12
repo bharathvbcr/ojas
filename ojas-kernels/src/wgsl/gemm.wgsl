@@ -17,9 +17,11 @@
 // point picks which axis consecutive lanes walk when filling the tiles, so the
 // global loads stay coalesced for each layout.
 
-@group(0) @binding(2) var<storage, read> ga: array<f32>;
-@group(0) @binding(3) var<storage, read> gb: array<f32>;
+@group(0) @binding(2) var<storage, read> ga: array<{{A_TY}}>;
+@group(0) @binding(3) var<storage, read> gb: array<{{B_TY}}>;
 @group(0) @binding(4) var<storage, read_write> gc: array<f32>;
+
+{{LD_HELPERS}}
 
 var<workgroup> tile_a: array<vec4<f32>, 256>;
 var<workgroup> tile_b: array<vec4<f32>, 256>;
@@ -64,11 +66,11 @@ fn gemm_tile(a_k_fast: bool, b_k_fast: bool, wg: vec3<u32>, lid: vec3<u32>) {
             let gr = row0 + qa * 4u;
             let base = pw(7u) + gr * a_rs + gka * a_cs;
             if (gr + 3u < m_len) {
-                av = vec4<f32>(ga[base], ga[base + a_rs], ga[base + a_rs * 2u], ga[base + a_rs * 3u]);
+                av = vec4<f32>(ld_a(base), ld_a(base + a_rs), ld_a(base + a_rs * 2u), ld_a(base + a_rs * 3u));
             } else {
-                if (gr < m_len) { av.x = ga[base]; }
-                if (gr + 1u < m_len) { av.y = ga[base + a_rs]; }
-                if (gr + 2u < m_len) { av.z = ga[base + a_rs * 2u]; }
+                if (gr < m_len) { av.x = ld_a(base); }
+                if (gr + 1u < m_len) { av.y = ld_a(base + a_rs); }
+                if (gr + 2u < m_len) { av.z = ld_a(base + a_rs * 2u); }
             }
         }
         tile_a[ka * 16u + qa] = av;
@@ -78,11 +80,11 @@ fn gemm_tile(a_k_fast: bool, b_k_fast: bool, wg: vec3<u32>, lid: vec3<u32>) {
             let gcol = col0 + qb * 4u;
             let base = pw(8u) + gkb * b_rs + gcol * b_cs;
             if (gcol + 3u < n_len) {
-                bv = vec4<f32>(gb[base], gb[base + b_cs], gb[base + b_cs * 2u], gb[base + b_cs * 3u]);
+                bv = vec4<f32>(ld_b(base), ld_b(base + b_cs), ld_b(base + b_cs * 2u), ld_b(base + b_cs * 3u));
             } else {
-                if (gcol < n_len) { bv.x = gb[base]; }
-                if (gcol + 1u < n_len) { bv.y = gb[base + b_cs]; }
-                if (gcol + 2u < n_len) { bv.z = gb[base + b_cs * 2u]; }
+                if (gcol < n_len) { bv.x = ld_b(base); }
+                if (gcol + 1u < n_len) { bv.y = ld_b(base + b_cs); }
+                if (gcol + 2u < n_len) { bv.z = ld_b(base + b_cs * 2u); }
             }
         }
         tile_b[kb * 16u + qb] = bv;
@@ -150,19 +152,19 @@ fn store_row(row: u32, col: u32, m_len: u32, n_len: u32, v: vec4<f32>) {
 
 // x @ W^T: A is k-contiguous, B(k, n) = W[n, k] is k-contiguous.
 @compute @workgroup_size(16, 16, 1)
-fn gemm_nt(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+fn gemm_nt{{SFX}}(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     gemm_tile(true, true, wg, lid);
 }
 
 // gy @ W: A is k-contiguous, B is n-contiguous.
 @compute @workgroup_size(16, 16, 1)
-fn gemm_nn(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+fn gemm_nn{{SFX}}(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     gemm_tile(true, false, wg, lid);
 }
 
 // gy^T @ x: A(m, k) = gy[k, m] is m-contiguous, B is n-contiguous.
 @compute @workgroup_size(16, 16, 1)
-fn gemm_tn(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+fn gemm_tn{{SFX}}(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     gemm_tile(false, false, wg, lid);
 }
 
@@ -185,12 +187,12 @@ fn big_load_a(m_len: u32, k_len: u32, a_rs: u32, a_cs: u32, row0: u32, q: u32, k
     let gr = row0 + q * 4u;
     let base = pw(7u) + gr * a_rs + k * a_cs;
     if (gr + 3u < m_len) {
-        return vec4<f32>(ga[base], ga[base + a_rs], ga[base + a_rs * 2u], ga[base + a_rs * 3u]);
+        return vec4<f32>(ld_a(base), ld_a(base + a_rs), ld_a(base + a_rs * 2u), ld_a(base + a_rs * 3u));
     }
     var v = vec4<f32>(0.0);
-    if (gr < m_len) { v.x = ga[base]; }
-    if (gr + 1u < m_len) { v.y = ga[base + a_rs]; }
-    if (gr + 2u < m_len) { v.z = ga[base + a_rs * 2u]; }
+    if (gr < m_len) { v.x = ld_a(base); }
+    if (gr + 1u < m_len) { v.y = ld_a(base + a_rs); }
+    if (gr + 2u < m_len) { v.z = ld_a(base + a_rs * 2u); }
     return v;
 }
 
@@ -201,12 +203,12 @@ fn big_load_b(n_len: u32, k_len: u32, b_rs: u32, b_cs: u32, col0: u32, q: u32, k
     let gc = col0 + q * 4u;
     let base = pw(8u) + k * b_rs + gc * b_cs;
     if (gc + 3u < n_len) {
-        return vec4<f32>(gb[base], gb[base + b_cs], gb[base + b_cs * 2u], gb[base + b_cs * 3u]);
+        return vec4<f32>(ld_b(base), ld_b(base + b_cs), ld_b(base + b_cs * 2u), ld_b(base + b_cs * 3u));
     }
     var v = vec4<f32>(0.0);
-    if (gc < n_len) { v.x = gb[base]; }
-    if (gc + 1u < n_len) { v.y = gb[base + b_cs]; }
-    if (gc + 2u < n_len) { v.z = gb[base + b_cs * 2u]; }
+    if (gc < n_len) { v.x = ld_b(base); }
+    if (gc + 1u < n_len) { v.y = ld_b(base + b_cs); }
+    if (gc + 2u < n_len) { v.z = ld_b(base + b_cs * 2u); }
     return v;
 }
 
@@ -318,16 +320,16 @@ fn gemm_big(a_k_fast: bool, b_k_fast: bool, wg: vec3<u32>, lid: vec3<u32>) {
 }
 
 @compute @workgroup_size(16, 16, 1)
-fn gemm_nt_big(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+fn gemm_nt_big{{SFX}}(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     gemm_big(true, true, wg, lid);
 }
 
 @compute @workgroup_size(16, 16, 1)
-fn gemm_nn_big(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+fn gemm_nn_big{{SFX}}(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     gemm_big(true, false, wg, lid);
 }
 
 @compute @workgroup_size(16, 16, 1)
-fn gemm_tn_big(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+fn gemm_tn_big{{SFX}}(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     gemm_big(false, false, wg, lid);
 }
