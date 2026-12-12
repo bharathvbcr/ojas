@@ -32,6 +32,10 @@ fn bits(t: &Tensor) -> (DType, Vec<usize>, Vec<u32>) {
         HostSlice::F32(v) => v.iter().map(|x| x.to_bits()).collect(),
         HostSlice::U32(v) => v.to_vec(),
         HostSlice::Bf16(v) | HostSlice::F16(v) => v.iter().map(|&h| u32::from(h)).collect(),
+        HostSlice::I32(v) => v.iter().map(|&x| x as u32).collect(),
+        HostSlice::U8(v) => v.iter().map(|&x| u32::from(x)).collect(),
+        HostSlice::Bool(v) => v.iter().map(|&x| u32::from(x)).collect(),
+        HostSlice::F64(_) | HostSlice::I64(_) => panic!("64-bit dtype in 32-bit bits() helper"),
     };
     (t.dtype(), t.shape().to_vec(), bits)
 }

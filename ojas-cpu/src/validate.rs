@@ -154,6 +154,7 @@ pub(crate) fn scan_matmul_operand(
     check_layout(op, t, matmul_dtype(t))?;
     let finite = match t.dtype() {
         DType::Bf16 => bf16_window_finite(exec, t.bf16_slice()?)?,
+        DType::F16 => f16_window_finite(exec, t.f16_slice()?)?,
         _ => t.all_finite_cached(|w| window_finite(exec, w))?,
     };
     if finite {
@@ -163,55 +164,73 @@ pub(crate) fn scan_matmul_operand(
     }
 }
 
-/// Values per block of the bf16 finite scan and of the widening pass.
+/// Values per block of the bf16/f16 finite scan and of the widening pass.
 const WIDEN_BLOCK: usize = 1 << 17;
 
-/// The operands of a matmul-class op ([`ojas_core::BackendCore::bf16_operands`]),
-/// each `F32` or `Bf16`.
+/// The operands of a matmul-class op, each `F32`, `Bf16`, or `F16`.
 ///
-/// With no `Bf16` operand this is [`f32_operands`]. Otherwise every
-/// operand's layout is checked in argument order, then each one's NaN and
-/// infinity scan in argument order (a `Bf16` operand's on its bits, before
-/// anything is charged), then each `Bf16` operand is widened into scratch
-/// charged to `budget`. Widening is exact, so the kernel sees the values a
-/// bf16-rounded `F32` operand would hold and gives the same bits.
+/// With all-`F32` contiguous operands this is [`f32_operands`] (zero copy).
+/// Otherwise every operand's layout is checked in argument order (materializing
+/// non-contiguous host views charged to `budget`), then each one's NaN and
+/// infinity scan in argument order, then each `Bf16` or `F16` operand is
+/// widened into scratch charged to `budget`.
 pub(crate) fn matmul_operands<'t, const N: usize>(
     op: &'static str,
     exec: Exec<'_>,
     budget: &Budget,
     ts: [&'t Tensor; N],
 ) -> Result<[Wide<'t>; N], OjasError> {
-    if ts.iter().all(|t| t.dtype() != DType::Bf16) {
+    let all_f32_contig = ts
+        .iter()
+        .all(|t| t.dtype() == DType::F32 && t.is_contiguous().unwrap_or(false));
+    if all_f32_contig {
         return Ok(f32_operands(op, exec, ts)?.map(Wide::Read));
     }
+    let mut materialized: Vec<Option<Tensor>> = Vec::with_capacity(N);
     for t in ts {
-        check_layout(op, t, matmul_dtype(t))?;
+        if t.device().is_some() {
+            check_layout(op, t, matmul_dtype(t))?;
+        }
+        if !t.is_contiguous()? {
+            materialized.push(Some(t.contiguous(budget)?));
+        } else {
+            check_layout(op, t, matmul_dtype(t))?;
+            materialized.push(None);
+        }
     }
-    for t in ts {
-        let finite = match t.dtype() {
-            DType::Bf16 => bf16_window_finite(exec, t.bf16_slice()?)?,
-            _ => t.all_finite_cached(|w| window_finite(exec, w))?,
+    for (i, t) in ts.iter().enumerate() {
+        let cur = materialized[i].as_ref().unwrap_or(t);
+        let finite = match cur.dtype() {
+            DType::Bf16 => bf16_window_finite(exec, cur.bf16_slice()?)?,
+            DType::F16 => f16_window_finite(exec, cur.f16_slice()?)?,
+            _ => cur.all_finite_cached(|w| window_finite(exec, w))?,
         };
         if !finite {
             return Err(nonfinite(op));
         }
     }
     let mut out = Vec::with_capacity(N);
-    for t in ts {
-        out.push(match t.dtype() {
-            DType::Bf16 => Wide::Widened(widen_bf16(exec, budget, t.bf16_slice()?)?),
-            _ => Wide::Read(t.f32_slice()?),
+    for (i, t) in ts.iter().enumerate() {
+        let cur = materialized[i].as_ref().unwrap_or(t);
+        out.push(match cur.dtype() {
+            DType::Bf16 => Wide::Widened(widen_bf16(exec, budget, cur.bf16_slice()?)?),
+            DType::F16 => Wide::Widened(widen_f16(exec, budget, cur.f16_slice()?)?),
+            _ => match materialized[i].as_ref() {
+                Some(m) => Wide::Owned(m.f32_slice()?.to_vec()),
+                None => Wide::Read(t.f32_slice()?),
+            },
         });
     }
     out.try_into()
         .map_err(|_| shape(op, "input count changed while checking"))
 }
 
-/// `Bf16` for a bf16 tensor, else `F32`, the dtype a matmul operand is
-/// checked against.
+/// `Bf16` for a bf16 tensor, `F16` for an f16 tensor, else `F32`, the dtype a
+/// matmul operand is checked against.
 fn matmul_dtype(t: &Tensor) -> DType {
     match t.dtype() {
         DType::Bf16 => DType::Bf16,
+        DType::F16 => DType::F16,
         _ => DType::F32,
     }
 }
@@ -225,6 +244,30 @@ fn bf16_window_finite(exec: Exec<'_>, bits: &[u16]) -> Result<bool, OjasError> {
         Ok(blocks[i].iter().all(|b| b & EXPONENT != EXPONENT))
     })?;
     Ok(finite.into_iter().all(|ok| ok))
+}
+
+/// No f16 NaN or infinity (all five exponent bits set) in `bits`, in
+/// [`WIDEN_BLOCK`] blocks on scoped threads.
+fn f16_window_finite(exec: Exec<'_>, bits: &[u16]) -> Result<bool, OjasError> {
+    const EXPONENT: u16 = 0x7c00;
+    let blocks: Vec<&[u16]> = bits.chunks(WIDEN_BLOCK).collect();
+    let finite = scoped::map(exec, blocks.len(), |i| {
+        Ok(blocks[i].iter().all(|b| b & EXPONENT != EXPONENT))
+    })?;
+    Ok(finite.into_iter().all(|ok| ok))
+}
+
+/// `bits` widened from f16 to `f32` in new scratch charged to `budget`.
+fn widen_f16(exec: Exec<'_>, budget: &Budget, bits: &[u16]) -> Result<Scratch<f32>, OjasError> {
+    let mut wide = Scratch::<f32>::try_alloc(bits.len(), budget)?;
+    scoped::fill(exec, wide.as_mut_slice(), WIDEN_BLOCK, |i, chunk| {
+        let from = &bits[i * WIDEN_BLOCK..i * WIDEN_BLOCK + chunk.len()];
+        for (dst, &b) in chunk.iter_mut().zip(from) {
+            *dst = ojas_core::f16_to_f32(b);
+        }
+        Ok(())
+    })?;
+    Ok(wide)
 }
 
 /// `bits` widened to `f32` in new scratch charged to `budget`.

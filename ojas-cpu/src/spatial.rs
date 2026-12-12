@@ -12,7 +12,7 @@
 //! validators before these run.
 
 use ojas_core::{
-    BilinearDims, Budget, Conv2dDims, Conv2dParams, ConvGrad, ConvTranspose2dDims,
+    BilinearDims, Budget, Conv2dDims, Conv2dParams, Conv3dDims, ConvGrad, ConvTranspose2dDims,
     InterleavedRopeDims, MaxPool2dDims, OjasError, Scratch, Tensor,
 };
 
@@ -966,5 +966,287 @@ pub(crate) fn rope_interleaved(
             }
         }
         Ok(())
+    })
+}
+
+/// [`ojas_core::BackendModule::conv3d_forward`]: direct `f64`-accumulated 3D
+/// convolution (`NCDHW`) parallelized across `(batch, out_channel)` rows so
+/// no reduction is split across threads.
+pub(crate) fn conv3d_forward(
+    op: &'static str,
+    budget: &Budget,
+    exec: Exec<'_>,
+    d: &Conv3dDims,
+    input: &[f32],
+    weight: &[f32],
+    bias: Option<&[f32]>,
+) -> Result<Tensor, OjasError> {
+    let Conv3dDims {
+        batch,
+        in_channels,
+        depth,
+        height,
+        width,
+        out_channels,
+        kernel: [kd, kh, kw],
+        params,
+        out_depth,
+        out_height,
+        out_width,
+    } = *d;
+    let in_per_group = d.in_per_group();
+    let out_per_group = d.out_per_group();
+    let in_vol = depth * height * width;
+    let out_vol = out_depth * out_height * out_width;
+    let w_vol = in_per_group * kd * kh * kw;
+    let [sd, sh, sw] = params.stride;
+    let [pd, ph, pw] = params.padding;
+    let [dd, dh, dw] = params.dilation;
+
+    fill_rows(
+        op,
+        budget,
+        exec,
+        &d.out_shape(),
+        batch * out_channels,
+        out_vol,
+        |range, out| {
+            for (local, row) in range.enumerate() {
+                let n = row / out_channels;
+                let oc = row % out_channels;
+                let g = oc / out_per_group;
+                let ic_base = g * in_per_group;
+                let w_oc = &weight[oc * w_vol..(oc + 1) * w_vol];
+                let x_n = &input[n * in_channels * in_vol..(n + 1) * in_channels * in_vol];
+                let dst = &mut out[local * out_vol..(local + 1) * out_vol];
+                let b_val = bias.map_or(0.0f64, |b| f64::from(b[oc]));
+                for od in 0..out_depth {
+                    for oh in 0..out_height {
+                        for ow in 0..out_width {
+                            let mut acc = b_val;
+                            for ic_l in 0..in_per_group {
+                                let x_c =
+                                    &x_n[(ic_base + ic_l) * in_vol..(ic_base + ic_l + 1) * in_vol];
+                                let w_c = &w_oc[ic_l * kd * kh * kw..(ic_l + 1) * kd * kh * kw];
+                                for fd in 0..kd {
+                                    let Some(id) = tap(od, fd, sd, dd, pd, depth) else {
+                                        continue;
+                                    };
+                                    for fh in 0..kh {
+                                        let Some(ih) = tap(oh, fh, sh, dh, ph, height) else {
+                                            continue;
+                                        };
+                                        for fw in 0..kw {
+                                            let Some(iw) = tap(ow, fw, sw, dw, pw, width) else {
+                                                continue;
+                                            };
+                                            let xv = x_c[(id * height + ih) * width + iw];
+                                            let wv = w_c[(fd * kh + fh) * kw + fw];
+                                            acc += f64::from(xv) * f64::from(wv);
+                                        }
+                                    }
+                                }
+                            }
+                            dst[(od * out_height + oh) * out_width + ow] = acc as f32;
+                        }
+                    }
+                }
+            }
+            Ok(())
+        },
+    )
+}
+
+/// [`ojas_core::BackendModule::conv3d_backward`]: `grad_input`, `grad_weight`,
+/// and optional `grad_bias`, each accumulated in `f64` with fixed ascending
+/// reduction order.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn conv3d_backward(
+    op: &'static str,
+    budget: &Budget,
+    exec: Exec<'_>,
+    d: &Conv3dDims,
+    input: &[f32],
+    weight: &[f32],
+    has_bias: bool,
+    dy: &[f32],
+) -> Result<ConvGrad, OjasError> {
+    let Conv3dDims {
+        batch,
+        in_channels,
+        depth,
+        height,
+        width,
+        out_channels,
+        kernel: [kd, kh, kw],
+        params,
+        out_depth,
+        out_height,
+        out_width,
+    } = *d;
+    let in_per_group = d.in_per_group();
+    let out_per_group = d.out_per_group();
+    let in_vol = depth * height * width;
+    let out_vol = out_depth * out_height * out_width;
+    let w_vol = in_per_group * kd * kh * kw;
+    let [sd, sh, sw] = params.stride;
+    let [pd, ph, pw] = params.padding;
+    let [dd, dh, dw] = params.dilation;
+
+    let rev_tap = |coord: usize,
+                   k: usize,
+                   stride: usize,
+                   dil: usize,
+                   pad: usize,
+                   out_lim: usize|
+     -> Option<usize> {
+        let num = (coord + pad).checked_sub(k * dil)?;
+        if num % stride != 0 {
+            return None;
+        }
+        let o = num / stride;
+        (o < out_lim).then_some(o)
+    };
+
+    let grad_input = fill_rows(
+        op,
+        budget,
+        exec,
+        &[batch, in_channels, depth, height, width],
+        batch * in_channels,
+        in_vol,
+        |range, out| {
+            for (local, row) in range.enumerate() {
+                let n = row / in_channels;
+                let ic = row % in_channels;
+                let g = ic / in_per_group;
+                let ic_l = ic % in_per_group;
+                let oc_base = g * out_per_group;
+                let dy_n = &dy[n * out_channels * out_vol..(n + 1) * out_channels * out_vol];
+                let dst = &mut out[local * in_vol..(local + 1) * in_vol];
+                for id in 0..depth {
+                    for ih in 0..height {
+                        for iw in 0..width {
+                            let mut acc = 0.0f64;
+                            for oc_l in 0..out_per_group {
+                                let oc = oc_base + oc_l;
+                                let dy_c = &dy_n[oc * out_vol..(oc + 1) * out_vol];
+                                let w_c = &weight[oc * w_vol + ic_l * kd * kh * kw
+                                    ..oc * w_vol + (ic_l + 1) * kd * kh * kw];
+                                for fd in 0..kd {
+                                    let Some(od) = rev_tap(id, fd, sd, dd, pd, out_depth) else {
+                                        continue;
+                                    };
+                                    for fh in 0..kh {
+                                        let Some(oh) = rev_tap(ih, fh, sh, dh, ph, out_height)
+                                        else {
+                                            continue;
+                                        };
+                                        for fw in 0..kw {
+                                            let Some(ow) = rev_tap(iw, fw, sw, dw, pw, out_width)
+                                            else {
+                                                continue;
+                                            };
+                                            let gv = dy_c[(od * out_height + oh) * out_width + ow];
+                                            let wv = w_c[(fd * kh + fh) * kw + fw];
+                                            acc += f64::from(gv) * f64::from(wv);
+                                        }
+                                    }
+                                }
+                            }
+                            dst[(id * height + ih) * width + iw] = acc as f32;
+                        }
+                    }
+                }
+            }
+            Ok(())
+        },
+    )?;
+
+    let grad_weight = fill_rows(
+        op,
+        budget,
+        exec,
+        &[out_channels, in_per_group, kd, kh, kw],
+        out_channels,
+        w_vol,
+        |range, out| {
+            for (local, oc) in range.enumerate() {
+                let g = oc / out_per_group;
+                let ic_base = g * in_per_group;
+                let dst = &mut out[local * w_vol..(local + 1) * w_vol];
+                for ic_l in 0..in_per_group {
+                    let ic = ic_base + ic_l;
+                    for fd in 0..kd {
+                        for fh in 0..kh {
+                            for fw in 0..kw {
+                                let mut acc = 0.0f64;
+                                for n in 0..batch {
+                                    let x_c = &input[(n * in_channels + ic) * in_vol
+                                        ..(n * in_channels + ic + 1) * in_vol];
+                                    let dy_c = &dy[(n * out_channels + oc) * out_vol
+                                        ..(n * out_channels + oc + 1) * out_vol];
+                                    for od in 0..out_depth {
+                                        let Some(id) = tap(od, fd, sd, dd, pd, depth) else {
+                                            continue;
+                                        };
+                                        for oh in 0..out_height {
+                                            let Some(ih) = tap(oh, fh, sh, dh, ph, height) else {
+                                                continue;
+                                            };
+                                            for ow in 0..out_width {
+                                                let Some(iw) = tap(ow, fw, sw, dw, pw, width)
+                                                else {
+                                                    continue;
+                                                };
+                                                let gv =
+                                                    dy_c[(od * out_height + oh) * out_width + ow];
+                                                let xv = x_c[(id * height + ih) * width + iw];
+                                                acc += f64::from(gv) * f64::from(xv);
+                                            }
+                                        }
+                                    }
+                                }
+                                dst[((ic_l * kd + fd) * kh + fh) * kw + fw] = acc as f32;
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(())
+        },
+    )?;
+
+    let grad_bias = if has_bias {
+        Some(fill_rows(
+            op,
+            budget,
+            exec,
+            &[out_channels],
+            out_channels,
+            1,
+            |range, out| {
+                for (local, oc) in range.enumerate() {
+                    let mut acc = 0.0f64;
+                    for n in 0..batch {
+                        let dy_c = &dy[(n * out_channels + oc) * out_vol
+                            ..(n * out_channels + oc + 1) * out_vol];
+                        for &v in dy_c {
+                            acc += f64::from(v);
+                        }
+                    }
+                    out[local] = acc as f32;
+                }
+                Ok(())
+            },
+        )?)
+    } else {
+        None
+    };
+
+    Ok(ConvGrad {
+        input: grad_input,
+        weight: grad_weight,
+        bias: grad_bias,
     })
 }

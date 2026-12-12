@@ -648,6 +648,23 @@ impl BackendFloat for CpuBackend {
     fn mul_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "mul_forward";
         mul_forward_dims(a, b)?;
+        let a_mat;
+        let a = if a.device().is_none() && !a.is_contiguous()? {
+            a_mat = a.contiguous(&self.budget)?;
+            &a_mat
+        } else {
+            a
+        };
+        let b_mat;
+        let b = if b.device().is_none() && !b.is_contiguous()? {
+            b_mat = b.contiguous(&self.budget)?;
+            &b_mat
+        } else {
+            b
+        };
+        if a.shape() != b.shape() {
+            return self.broadcast_mul_forward(a, b);
+        }
         let [av, bv] = f32_operands(OP, self.exec(), [a, b])?;
         mul_forward(OP, &self.budget, self.exec(), av, bv, a.shape())
     }
@@ -660,6 +677,30 @@ impl BackendFloat for CpuBackend {
     ) -> Result<(Tensor, Tensor), OjasError> {
         const OP: &str = "mul_backward";
         mul_backward_dims(a, b, grad_output)?;
+        let a_mat;
+        let a = if a.device().is_none() && !a.is_contiguous()? {
+            a_mat = a.contiguous(&self.budget)?;
+            &a_mat
+        } else {
+            a
+        };
+        let b_mat;
+        let b = if b.device().is_none() && !b.is_contiguous()? {
+            b_mat = b.contiguous(&self.budget)?;
+            &b_mat
+        } else {
+            b
+        };
+        let gy_mat;
+        let grad_output = if grad_output.device().is_none() && !grad_output.is_contiguous()? {
+            gy_mat = grad_output.contiguous(&self.budget)?;
+            &gy_mat
+        } else {
+            grad_output
+        };
+        if a.shape() != b.shape() {
+            return self.broadcast_mul_backward(a, b, grad_output);
+        }
         let [av, bv, gy] = f32_operands(OP, self.exec(), [a, b, grad_output])?;
         mul_backward(
             OP,
@@ -676,6 +717,23 @@ impl BackendFloat for CpuBackend {
     fn residual_add_forward(&self, x: &Tensor, y: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "residual_add_forward";
         residual_add_forward_dims(x, y)?;
+        let x_mat;
+        let x = if x.device().is_none() && !x.is_contiguous()? {
+            x_mat = x.contiguous(&self.budget)?;
+            &x_mat
+        } else {
+            x
+        };
+        let y_mat;
+        let y = if y.device().is_none() && !y.is_contiguous()? {
+            y_mat = y.contiguous(&self.budget)?;
+            &y_mat
+        } else {
+            y
+        };
+        if x.shape() != y.shape() {
+            return self.broadcast_add_forward(x, y);
+        }
         let [xv, yv] = f32_operands(OP, self.exec(), [x, y])?;
         add_forward(OP, &self.budget, self.exec(), xv, yv, x.shape())
     }
@@ -689,6 +747,30 @@ impl BackendFloat for CpuBackend {
         // Checked in place and copied byte for byte into two charged
         // tensors (pointwise.rs `add_backward`); nothing is decoded.
         residual_add_backward_dims(x, y, grad_output)?;
+        let x_mat;
+        let x = if x.device().is_none() && !x.is_contiguous()? {
+            x_mat = x.contiguous(&self.budget)?;
+            &x_mat
+        } else {
+            x
+        };
+        let y_mat;
+        let y = if y.device().is_none() && !y.is_contiguous()? {
+            y_mat = y.contiguous(&self.budget)?;
+            &y_mat
+        } else {
+            y
+        };
+        let gy_mat;
+        let grad_output = if grad_output.device().is_none() && !grad_output.is_contiguous()? {
+            gy_mat = grad_output.contiguous(&self.budget)?;
+            &gy_mat
+        } else {
+            grad_output
+        };
+        if x.shape() != y.shape() {
+            return self.broadcast_add_backward(x, y, grad_output);
+        }
         add_backward("residual_add_backward", &self.budget, x, y, grad_output)
     }
 
@@ -1134,6 +1216,42 @@ impl BackendFloat for CpuBackend {
             dims,
             eps,
             x.shape(),
+        )
+    }
+
+    fn matmul_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "matmul_forward";
+        let dims = ojas_core::matmul_forward_dims(a, b)?;
+        let [av, bv] = matmul_operands(OP, self.exec(), &self.budget, [a, b])?;
+        crate::linalg::matmul_forward(
+            OP,
+            &self.budget,
+            self.exec(),
+            av.values(),
+            bv.values(),
+            &dims,
+        )
+    }
+
+    fn matmul_backward(
+        &self,
+        a: &Tensor,
+        b: &Tensor,
+        grad_output: &Tensor,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        const OP: &str = "matmul_backward";
+        let dims = ojas_core::matmul_backward_dims(a, b, grad_output)?;
+        let [av, bv, dyv] = matmul_operands(OP, self.exec(), &self.budget, [a, b, grad_output])?;
+        crate::linalg::matmul_backward(
+            OP,
+            &self.budget,
+            self.exec(),
+            av.values(),
+            bv.values(),
+            dyv.values(),
+            a.shape(),
+            b.shape(),
+            &dims,
         )
     }
 }
@@ -2436,6 +2554,89 @@ impl BackendModule for CpuBackend {
             p,
             t,
             delta,
+        )
+    }
+
+    fn conv3d_forward(
+        &self,
+        input: &Tensor,
+        weight: &Tensor,
+        bias: Option<&Tensor>,
+        params: ojas_core::Conv3dParams,
+    ) -> Result<Tensor, OjasError> {
+        const OP: &str = "conv3d_forward";
+        let dims = ojas_core::conv3d_forward_dims(input, weight, bias, params)?;
+        let x_c = input.host_window_or_contiguous(&self.budget)?;
+        let w_c = weight.host_window_or_contiguous(&self.budget)?;
+        let b_c = bias
+            .map(|b| b.host_window_or_contiguous(&self.budget))
+            .transpose()?;
+        let (x, w, b) =
+            crate::spatial::operands_with_bias(OP, self.exec(), &x_c, &w_c, b_c.as_ref())?;
+        crate::spatial::conv3d_forward(OP, &self.budget, self.exec(), &dims, x, w, b)
+    }
+
+    fn conv3d_backward(
+        &self,
+        input: &Tensor,
+        weight: &Tensor,
+        has_bias: bool,
+        grad_output: &Tensor,
+        params: ojas_core::Conv3dParams,
+    ) -> Result<ConvGrad, OjasError> {
+        const OP: &str = "conv3d_backward";
+        let dims = ojas_core::conv3d_backward_dims(input, weight, grad_output, params)?;
+        let x_c = input.host_window_or_contiguous(&self.budget)?;
+        let w_c = weight.host_window_or_contiguous(&self.budget)?;
+        let dy_c = grad_output.host_window_or_contiguous(&self.budget)?;
+        let [x, w, dy] = f32_operands(OP, self.exec(), [&x_c, &w_c, &dy_c])?;
+        crate::spatial::conv3d_backward(OP, &self.budget, self.exec(), &dims, x, w, has_bias, dy)
+    }
+
+    fn bce_loss_forward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "bce_loss_forward";
+        ojas_core::bce_loss_forward_dims(pred, target)?;
+        let p_c = pred.host_window_or_contiguous(&self.budget)?;
+        let t_c = target.host_window_or_contiguous(&self.budget)?;
+        let [p, t] = f32_operands(OP, self.exec(), [&p_c, &t_c])?;
+        crate::math_ops::bce_loss_forward(OP, &self.budget, p, t)
+    }
+
+    fn bce_loss_backward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "bce_loss_backward";
+        ojas_core::bce_loss_backward_dims(pred, target)?;
+        let p_c = pred.host_window_or_contiguous(&self.budget)?;
+        let t_c = target.host_window_or_contiguous(&self.budget)?;
+        let [p, t] = f32_operands(OP, self.exec(), [&p_c, &t_c])?;
+        crate::math_ops::bce_loss_backward(OP, &self.budget, self.exec(), pred.shape(), p, t)
+    }
+
+    fn kl_div_loss_forward(&self, log_pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "kl_div_loss_forward";
+        ojas_core::kl_div_loss_forward_dims(log_pred, target)?;
+        let lp_c = log_pred.host_window_or_contiguous(&self.budget)?;
+        let t_c = target.host_window_or_contiguous(&self.budget)?;
+        let [lp, t] = f32_operands(OP, self.exec(), [&lp_c, &t_c])?;
+        crate::math_ops::kl_div_loss_forward(OP, &self.budget, lp, t)
+    }
+
+    fn kl_div_loss_backward(
+        &self,
+        log_pred: &Tensor,
+        target: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        const OP: &str = "kl_div_loss_backward";
+        ojas_core::kl_div_loss_backward_dims(log_pred, target)?;
+        let lp_c = log_pred.host_window_or_contiguous(&self.budget)?;
+        let t_c = target.host_window_or_contiguous(&self.budget)?;
+        let [lp, t] = f32_operands(OP, self.exec(), [&lp_c, &t_c])?;
+        crate::math_ops::kl_div_loss_backward(
+            OP,
+            &self.budget,
+            self.exec(),
+            log_pred.shape(),
+            lp,
+            t,
         )
     }
 }

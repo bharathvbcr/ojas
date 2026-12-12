@@ -105,6 +105,70 @@ pub fn round_f32_to_bf16(value: f32) -> f32 {
     bf16_to_f32(f32_to_bf16(value))
 }
 
+/// Exact IEEE-754 binary16 decode, including subnormals, signed zeros,
+/// infinities, and NaN payloads.
+pub fn f16_to_f32(bits: u16) -> f32 {
+    let sign = u32::from(bits & 0x8000) << 16;
+    let exp = u32::from((bits >> 10) & 0x1F);
+    let man = u32::from(bits & 0x03FF);
+    match (exp, man) {
+        (0, 0) => f32::from_bits(sign),
+        // man * 2^-24 is exact in f32: man < 2^10 and the result is normal.
+        (0, _) => f32::from_bits(sign | (man as f32 * f32::from_bits(0x3380_0000)).to_bits()),
+        (31, 0) => f32::from_bits(sign | 0x7F80_0000),
+        (31, _) => f32::from_bits(sign | 0x7F80_0000 | (man << 13)),
+        _ => f32::from_bits(sign | ((exp + 112) << 23) | (man << 13)),
+    }
+}
+
+/// Round to nearest even into IEEE-754 binary16; `|value| >= 65520` becomes
+/// infinity, values at or below `2^-25` in magnitude become a signed zero.
+pub fn f32_to_f16(value: f32) -> u16 {
+    let bits = value.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let abs = bits & 0x7FFF_FFFF;
+    if abs > 0x7F80_0000 {
+        return sign | 0x7C00 | 0x0200 | ((abs >> 13) & 0x03FF) as u16;
+    }
+    let e = (abs >> 23) as i32 - 127 + 15;
+    if e >= 31 {
+        return sign | 0x7C00;
+    }
+    if e <= 0 {
+        if e < -10 {
+            return sign;
+        }
+        let m = (abs & 0x007F_FFFF) | 0x0080_0000;
+        let shift = (14 - e) as u32;
+        let r = round_shift_f16(m, shift);
+        return sign | r as u16;
+    }
+    let h = ((e as u32) << 10) | ((abs >> 13) & 0x03FF);
+    let rem = abs & 0x1FFF;
+    let h = if rem > 0x1000 || (rem == 0x1000 && h & 1 == 1) {
+        h + 1
+    } else {
+        h
+    };
+    sign | h as u16
+}
+
+fn round_shift_f16(m: u32, shift: u32) -> u32 {
+    let r = m >> shift;
+    let rem = m & ((1u32 << shift) - 1);
+    let half = 1u32 << (shift - 1);
+    if rem > half || (rem == half && r & 1 == 1) {
+        r + 1
+    } else {
+        r
+    }
+}
+
+/// Round `value` to f16 and widen it back to f32.
+pub fn round_f32_to_f16(value: f32) -> f32 {
+    f16_to_f32(f32_to_f16(value))
+}
+
 /// How [`Autocast`] treats one op inside a [`AutocastMode::Bf16`] region.
 /// Operand indices count the op's tensor parameters in `Backend` method
 /// order, with an `AttentionOpts` bias after the last one. Outside a region
@@ -393,6 +457,38 @@ pub const SAM_AUTOCAST_POLICY: &[(&str, AutocastClass)] = &[
     ("l1_loss_backward", AutocastClass::Reduction),
     ("huber_loss_forward", AutocastClass::Reduction),
     ("huber_loss_backward", AutocastClass::Reduction),
+    (
+        "matmul_forward",
+        AutocastClass::Matmul {
+            f32_operands: &[],
+            f32_outputs: &[],
+        },
+    ),
+    (
+        "matmul_backward",
+        AutocastClass::Matmul {
+            f32_operands: &[],
+            f32_outputs: &[],
+        },
+    ),
+    (
+        "conv3d_forward",
+        AutocastClass::Matmul {
+            f32_operands: &[2],
+            f32_outputs: &[],
+        },
+    ),
+    (
+        "conv3d_backward",
+        AutocastClass::Matmul {
+            f32_operands: &[],
+            f32_outputs: &[1, 2],
+        },
+    ),
+    ("bce_loss_forward", AutocastClass::Reduction),
+    ("bce_loss_backward", AutocastClass::Reduction),
+    ("kl_div_loss_forward", AutocastClass::Reduction),
+    ("kl_div_loss_backward", AutocastClass::Reduction),
 ];
 
 struct Frame {
@@ -1452,6 +1548,26 @@ impl<B: Backend> BackendFloat for Autocast<B> {
             mask.compute_tag() == COMPUTE_BF16 && grad_output.compute_tag() == COMPUTE_BF16;
         let out = self.inner.dropout_backward(mask, grad_output)?;
         self.promote(on, tagged, out)
+    }
+
+    fn matmul_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
+        let a = self.prep_bf16(a)?;
+        let b = self.prep_bf16(b)?;
+        let out = self.inner.matmul_forward(&a, &b)?;
+        self.emit_bf16(out)
+    }
+
+    fn matmul_backward(
+        &self,
+        a: &Tensor,
+        b: &Tensor,
+        grad_output: &Tensor,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        let a = self.prep_bf16(a)?;
+        let b = self.prep_bf16(b)?;
+        let grad_output = self.prep_bf16(grad_output)?;
+        let (ga, gb) = self.inner.matmul_backward(&a, &b, &grad_output)?;
+        Ok((self.emit_bf16(ga)?, self.emit_bf16(gb)?))
     }
 }
 
@@ -2702,6 +2818,68 @@ impl<B: Backend> BackendModule for Autocast<B> {
     ) -> Result<Tensor, OjasError> {
         self.pass()?;
         let out = self.inner.huber_loss_backward(pred, target, delta)?;
+        Ok(self.keep_f32(out))
+    }
+
+    fn conv3d_forward(
+        &self,
+        input: &Tensor,
+        weight: &Tensor,
+        bias: Option<&Tensor>,
+        params: crate::Conv3dParams,
+    ) -> Result<Tensor, OjasError> {
+        let input = self.prep_bf16(input)?;
+        let weight = self.prep_bf16(weight)?;
+        let out = self.inner.conv3d_forward(&input, &weight, bias, params)?;
+        self.emit_bf16(out)
+    }
+
+    fn conv3d_backward(
+        &self,
+        input: &Tensor,
+        weight: &Tensor,
+        has_bias: bool,
+        grad_output: &Tensor,
+        params: crate::Conv3dParams,
+    ) -> Result<ConvGrad, OjasError> {
+        let input = self.prep_bf16(input)?;
+        let weight = self.prep_bf16(weight)?;
+        let grad_output = self.prep_bf16(grad_output)?;
+        let grad = self
+            .inner
+            .conv3d_backward(&input, &weight, has_bias, &grad_output, params)?;
+        Ok(ConvGrad {
+            input: self.emit_bf16(grad.input)?,
+            weight: self.keep_f32(grad.weight),
+            bias: grad.bias.map(|b| self.keep_f32(b)),
+        })
+    }
+
+    fn bce_loss_forward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
+        self.pass()?;
+        let out = self.inner.bce_loss_forward(pred, target)?;
+        Ok(self.keep_f32(out))
+    }
+
+    fn bce_loss_backward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
+        self.pass()?;
+        let out = self.inner.bce_loss_backward(pred, target)?;
+        Ok(self.keep_f32(out))
+    }
+
+    fn kl_div_loss_forward(&self, log_pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
+        self.pass()?;
+        let out = self.inner.kl_div_loss_forward(log_pred, target)?;
+        Ok(self.keep_f32(out))
+    }
+
+    fn kl_div_loss_backward(
+        &self,
+        log_pred: &Tensor,
+        target: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        self.pass()?;
+        let out = self.inner.kl_div_loss_backward(log_pred, target)?;
         Ok(self.keep_f32(out))
     }
 }

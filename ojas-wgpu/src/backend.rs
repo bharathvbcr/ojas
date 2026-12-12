@@ -2867,12 +2867,13 @@ impl BackendCore for WgpuBackend {
                 found: Some(dev.backend()),
             });
         }
-        if !tensor.is_contiguous()? {
-            return Err(OjasError::Shape {
-                op: OP,
-                detail: "non-contiguous view is not supported".to_string(),
-            });
-        }
+        let materialized;
+        let tensor = if !tensor.is_contiguous()? {
+            materialized = tensor.contiguous(&self.budget)?;
+            &materialized
+        } else {
+            tensor
+        };
         if tensor.num_elements()? == 0 || tensor.shape().contains(&0) {
             return Err(OjasError::Shape {
                 op: OP,
@@ -3092,6 +3093,9 @@ impl BackendFloat for WgpuBackend {
     fn mul_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
         let op = MUL_F;
         mul_forward_dims(a, b)?;
+        if a.shape() != b.shape() {
+            return self.broadcast_mul_forward(a, b);
+        }
         let av = self.placed(op, a)?;
         let bv = self.placed(op, b)?;
         let mut out = self.pointwise(op, &MUL_FWD, &[&av, &bv], 1, &[])?;
@@ -3106,6 +3110,9 @@ impl BackendFloat for WgpuBackend {
     ) -> Result<(Tensor, Tensor), OjasError> {
         let op = MUL_B;
         mul_backward_dims(a, b, grad_output)?;
+        if a.shape() != b.shape() {
+            return self.broadcast_mul_backward(a, b, grad_output);
+        }
         let av = self.placed(op, a)?;
         let bv = self.placed(op, b)?;
         let gy = self.placed(op, grad_output)?;
@@ -3118,6 +3125,9 @@ impl BackendFloat for WgpuBackend {
     fn residual_add_forward(&self, x: &Tensor, y: &Tensor) -> Result<Tensor, OjasError> {
         let op = ADD_F;
         residual_add_forward_dims(x, y)?;
+        if x.shape() != y.shape() {
+            return self.broadcast_add_forward(x, y);
+        }
         let xv = self.placed(op, x)?;
         let yv = self.placed(op, y)?;
         let mut out = self.pointwise(op, &ADD_FWD, &[&xv, &yv], 1, &[])?;
@@ -3135,6 +3145,9 @@ impl BackendFloat for WgpuBackend {
     ) -> Result<(Tensor, Tensor), OjasError> {
         let op = ADD_B;
         residual_add_backward_dims(x, y, grad_output)?;
+        if x.shape() != y.shape() {
+            return self.broadcast_add_backward(x, y, grad_output);
+        }
         let xv = self.placed(op, x)?;
         let yv = self.placed(op, y)?;
         let gy = self.placed(op, grad_output)?;

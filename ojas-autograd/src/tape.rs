@@ -10,13 +10,56 @@
 //! checkpointing).
 
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use ojas_core::{
     checked_product, inverse_permutation, permute_output_shape, AffineGrad, AttentionOpts,
-    AutocastMode, Backend, BackendId, CeChunk, CeGrads, Conv2dParams, ConvGrad,
+    AutocastMode, Backend, BackendId, CeChunk, CeGrads, Conv2dParams, Conv3dParams, ConvGrad,
     ConvTranspose2dParams, GdnInputs, OjasError, PlacedAffine, RunningStats, Tensor,
 };
 use ojas_cpu::CpuBackend;
+
+/// User-defined differentiable operation with a first-order VJP hook recorded
+/// on a [`Tape`].
+pub trait CustomOp<B: Backend>: Send + Sync {
+    /// Compute the forward output tensor and any tensors saved for backward.
+    fn forward(&self, backend: &B, inputs: &[&Tensor]) -> Result<(Tensor, Vec<Tensor>), OjasError>;
+
+    /// Compute one optional input gradient per forward input given the saved
+    /// tensors from [`Self::forward`] and the upstream gradient `grad_output`.
+    fn backward(
+        &self,
+        backend: &B,
+        saved: &[Tensor],
+        grad_output: &Tensor,
+    ) -> Result<Vec<Option<Tensor>>, OjasError>;
+}
+
+/// Closure-backed [`CustomOp`] created via [`Tape::custom_fn`].
+pub struct FnCustomOp<F, G> {
+    fwd: F,
+    bwd: G,
+}
+
+impl<B, F, G> CustomOp<B> for FnCustomOp<F, G>
+where
+    B: Backend,
+    F: Fn(&B, &[&Tensor]) -> Result<(Tensor, Vec<Tensor>), OjasError> + Send + Sync,
+    G: Fn(&B, &[Tensor], &Tensor) -> Result<Vec<Option<Tensor>>, OjasError> + Send + Sync,
+{
+    fn forward(&self, backend: &B, inputs: &[&Tensor]) -> Result<(Tensor, Vec<Tensor>), OjasError> {
+        (self.fwd)(backend, inputs)
+    }
+
+    fn backward(
+        &self,
+        backend: &B,
+        saved: &[Tensor],
+        grad_output: &Tensor,
+    ) -> Result<Vec<Option<Tensor>>, OjasError> {
+        (self.bwd)(backend, saved, grad_output)
+    }
+}
 
 static NEXT_TAPE_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -377,6 +420,29 @@ enum Rec {
         pred: usize,
         target: usize,
         delta: f32,
+    },
+    Matmul {
+        a: usize,
+        b: usize,
+    },
+    Conv3d {
+        x: usize,
+        w: usize,
+        b: Option<usize>,
+        params: Conv3dParams,
+    },
+    BceLoss {
+        pred: usize,
+        target: usize,
+    },
+    KlDivLoss {
+        log_pred: usize,
+        target: usize,
+    },
+    Custom {
+        inputs: Vec<usize>,
+        saved: Vec<Tensor>,
+        op_idx: usize,
     },
     /// GroupNorm of `x` `[N, C, H, W]` into `groups` channel groups, with
     /// weight `w` and bias `b` `[C]`.
@@ -804,6 +870,30 @@ impl Rec {
                 target: m(target),
                 delta,
             },
+            Rec::Matmul { a, b } => Rec::Matmul { a: m(a), b: m(b) },
+            Rec::Conv3d { x, w, b, params } => Rec::Conv3d {
+                x: m(x),
+                w: m(w),
+                b: b.map(m),
+                params,
+            },
+            Rec::BceLoss { pred, target } => Rec::BceLoss {
+                pred: m(pred),
+                target: m(target),
+            },
+            Rec::KlDivLoss { log_pred, target } => Rec::KlDivLoss {
+                log_pred: m(log_pred),
+                target: m(target),
+            },
+            Rec::Custom {
+                inputs,
+                saved,
+                op_idx,
+            } => Rec::Custom {
+                inputs: inputs.into_iter().map(m).collect(),
+                saved,
+                op_idx,
+            },
         }
     }
 
@@ -816,6 +906,7 @@ impl Rec {
             Rec::Gdn { checkpoints, .. } => *checkpoints = None,
             Rec::LinearCe { grads, .. } => *grads = None,
             Rec::Dropout { mask, .. } => *mask = None,
+            Rec::Custom { saved, .. } => saved.clear(),
             Rec::BatchNorm2d { saved, updated, .. } => {
                 *saved = None;
                 *updated = None;
@@ -868,6 +959,8 @@ pub struct Tape<B: Backend = CpuBackend> {
     /// Set after a successful backward pass until [`Tape::clear_grads`] or
     /// [`Tape::clear`] is called.
     backward_ran: bool,
+    /// User-registered custom operations referenced by [`Rec::Custom`].
+    custom_ops: Vec<Arc<dyn CustomOp<B>>>,
 }
 
 impl<B: Backend> Tape<B> {
@@ -886,6 +979,7 @@ impl<B: Backend> Tape<B> {
             floor: 0,
             dequants: 0,
             backward_ran: false,
+            custom_ops: Vec::new(),
         }
     }
 
@@ -930,12 +1024,14 @@ impl<B: Backend> Tape<B> {
         self.ops.clear();
         self.segments.clear();
         self.consumed.clear();
+        self.custom_ops.clear();
         self.values.shrink_to_fit();
         self.grads.shrink_to_fit();
         self.taken.shrink_to_fit();
         self.ops.shrink_to_fit();
         self.segments.shrink_to_fit();
         self.consumed.shrink_to_fit();
+        self.custom_ops.shrink_to_fit();
         self.backward_ran = false;
         self.generation = self.generation.wrapping_add(1);
     }
@@ -1704,6 +1800,83 @@ impl<B: Backend> Tape<B> {
         })
     }
 
+    /// General matrix multiply `[..., m, k] @ [..., k, n] -> [..., m, n]` with
+    /// broadcastable batch axes ([`ojas_core::BackendFloat::matmul_forward`]).
+    pub fn matmul(&mut self, a: Var, b: Var) -> Result<Var, OjasError> {
+        let a = self.index(a, "Tape::matmul")?;
+        let b = self.index(b, "Tape::matmul")?;
+        self.record(Rec::Matmul { a, b })
+    }
+
+    /// 3D convolution (`NCDHW`) ([`ojas_core::BackendModule::conv3d_forward`]).
+    pub fn conv3d(
+        &mut self,
+        x: Var,
+        w: Var,
+        b: Option<Var>,
+        params: Conv3dParams,
+    ) -> Result<Var, OjasError> {
+        const OP: &str = "Tape::conv3d";
+        let x = self.index(x, OP)?;
+        let w = self.index(w, OP)?;
+        let b = b.map(|v| self.index(v, OP)).transpose()?;
+        self.record(Rec::Conv3d { x, w, b, params })
+    }
+
+    /// Scalar `[1]` binary cross-entropy loss ([`ojas_core::BackendModule::bce_loss_forward`]).
+    pub fn bce_loss(&mut self, pred: Var, target: Var) -> Result<Var, OjasError> {
+        let pred = self.index(pred, "Tape::bce_loss")?;
+        let target = self.index(target, "Tape::bce_loss")?;
+        self.record(Rec::BceLoss { pred, target })
+    }
+
+    /// Scalar `[1]` KL divergence loss ([`ojas_core::BackendModule::kl_div_loss_forward`]).
+    pub fn kl_div_loss(&mut self, log_pred: Var, target: Var) -> Result<Var, OjasError> {
+        let log_pred = self.index(log_pred, "Tape::kl_div_loss")?;
+        let target = self.index(target, "Tape::kl_div_loss")?;
+        self.record(Rec::KlDivLoss { log_pred, target })
+    }
+
+    /// Record a user-defined differentiable operation with a custom first-order
+    /// VJP hook ([`CustomOp`]).
+    pub fn custom_op(
+        &mut self,
+        inputs: &[Var],
+        op: impl CustomOp<B> + 'static,
+    ) -> Result<Var, OjasError> {
+        const OP: &str = "Tape::custom_op";
+        let input_indices = inputs
+            .iter()
+            .map(|&v| self.index(v, OP))
+            .collect::<Result<Vec<_>, _>>()?;
+        let op_idx = self.custom_ops.len();
+        self.custom_ops.push(Arc::new(op));
+        match self.record(Rec::Custom {
+            inputs: input_indices,
+            saved: Vec::new(),
+            op_idx,
+        }) {
+            Ok(var) => Ok(var),
+            Err(err) => {
+                self.custom_ops.pop();
+                Err(err)
+            }
+        }
+    }
+
+    /// Record a closure-backed custom differentiable operation with a first-order
+    /// VJP hook.
+    pub fn custom_fn<F, G>(&mut self, inputs: &[Var], fwd: F, bwd: G) -> Result<Var, OjasError>
+    where
+        F: Fn(&B, &[&Tensor]) -> Result<(Tensor, Vec<Tensor>), OjasError> + Send + Sync + 'static,
+        G: Fn(&B, &[Tensor], &Tensor) -> Result<Vec<Option<Tensor>>, OjasError>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.custom_op(inputs, FnCustomOp { fwd, bwd })
+    }
+
     /// The masked mean over time ([`ojas_core::BackendFloat::seq_mean_forward`]): `x`
     /// `[B, T, D]` and `U32` `key_lens` `[B]`, giving `[B, D]`. The lengths
     /// are a constant, placed on the backend like [`Tape::rope`]'s tables,
@@ -1813,16 +1986,34 @@ impl<B: Backend> Tape<B> {
         self.record(Rec::Softmax { x, out: 0 })
     }
 
+    /// Alias for [`Tape::reduce_sum`].
+    pub fn sum(&mut self, x: Var, axis: usize) -> Result<Var, OjasError> {
+        self.reduce_sum(x, axis)
+    }
+
+    /// Alias for [`Tape::reduce_mean`].
+    pub fn mean(&mut self, x: Var, axis: usize) -> Result<Var, OjasError> {
+        self.reduce_mean(x, axis)
+    }
+
     pub fn mul(&mut self, a: Var, b: Var) -> Result<Var, OjasError> {
         let a = self.index(a, "Tape::mul")?;
         let b = self.index(b, "Tape::mul")?;
-        self.record(Rec::Mul { a, b })
+        if self.values[a].shape() != self.values[b].shape() {
+            self.record(Rec::BroadcastMul { a, b })
+        } else {
+            self.record(Rec::Mul { a, b })
+        }
     }
 
     pub fn add(&mut self, x: Var, y: Var) -> Result<Var, OjasError> {
         let x = self.index(x, "Tape::add")?;
         let y = self.index(y, "Tape::add")?;
-        self.record(Rec::Add { x, y })
+        if self.values[x].shape() != self.values[y].shape() {
+            self.record(Rec::BroadcastAdd { a: x, b: y })
+        } else {
+            self.record(Rec::Add { x, y })
+        }
     }
 
     /// View `x` as `shape`. The element count must match. Rank may change.
@@ -2385,6 +2576,27 @@ impl<B: Backend> Tape<B> {
                 target,
                 delta,
             } => (be.huber_loss_forward(&v[pred], &v[target], delta)?, rec),
+            Rec::Matmul { a, b } => (be.matmul_forward(&v[a], &v[b])?, rec),
+            Rec::Conv3d { x, w, b, params } => (
+                be.conv3d_forward(&v[x], &v[w], b.map(|i| &v[i]), params)?,
+                rec,
+            ),
+            Rec::BceLoss { pred, target } => (be.bce_loss_forward(&v[pred], &v[target])?, rec),
+            Rec::KlDivLoss { log_pred, target } => {
+                (be.kl_div_loss_forward(&v[log_pred], &v[target])?, rec)
+            }
+            Rec::Custom { inputs, op_idx, .. } => {
+                let in_refs: Vec<&Tensor> = inputs.iter().map(|&i| &v[i]).collect();
+                let (y, saved) = self.custom_ops[op_idx].forward(be, &in_refs)?;
+                (
+                    y,
+                    Rec::Custom {
+                        inputs,
+                        saved,
+                        op_idx,
+                    },
+                )
+            }
             Rec::ReduceSum { x, axis, .. } => {
                 let y = be.reduce_sum(&v[x], axis)?;
                 let in_shape = v[x].shape().to_vec();
@@ -3246,6 +3458,73 @@ impl<B: Backend> Tape<B> {
                     self.acc(target, g_target)?;
                 }
                 self.acc(pred, scaled)
+            }
+            Rec::Matmul { a, b } => {
+                let (ga, gb) =
+                    self.backend
+                        .matmul_backward(&self.values[a], &self.values[b], grad)?;
+                self.acc(a, ga)?;
+                self.acc(b, gb)
+            }
+            Rec::Conv3d { x, w, b, params } => {
+                let ConvGrad {
+                    input: gx,
+                    weight: gw,
+                    bias: gb,
+                } = self.backend.conv3d_backward(
+                    &self.values[x],
+                    &self.values[w],
+                    b.is_some(),
+                    grad,
+                    params,
+                )?;
+                self.acc(x, gx)?;
+                self.acc(w, gw)?;
+                if let (Some(bi), Some(gb)) = (b, gb) {
+                    self.acc(bi, gb)?;
+                }
+                Ok(())
+            }
+            Rec::BceLoss { pred, target } => {
+                require_scalar(grad)?;
+                let raw = self
+                    .backend
+                    .bce_loss_backward(&self.values[pred], &self.values[target])?;
+                let scaled = self.scale_loss_grad(raw, grad, seed)?;
+                self.acc(pred, scaled)
+            }
+            Rec::KlDivLoss { log_pred, target } => {
+                require_scalar(grad)?;
+                let raw = self
+                    .backend
+                    .kl_div_loss_backward(&self.values[log_pred], &self.values[target])?;
+                let scaled = self.scale_loss_grad(raw, grad, seed)?;
+                self.acc(log_pred, scaled)
+            }
+            Rec::Custom {
+                ref inputs,
+                ref saved,
+                op_idx,
+            } => {
+                let op = Arc::clone(&self.custom_ops[op_idx]);
+                let in_grads = op.backward(&self.backend, saved, grad)?;
+                if in_grads.len() != inputs.len() {
+                    return Err(OjasError::Shape {
+                        op: "CustomOp::backward",
+                        detail: format!(
+                            "returned {} gradients for {} inputs",
+                            in_grads.len(),
+                            inputs.len()
+                        ),
+                    });
+                }
+                let inputs_copy = inputs.clone();
+                for (idx, g) in inputs_copy.into_iter().zip(in_grads) {
+                    if let Some(g) = g {
+                        self.acc(idx, g)?;
+                    }
+                }
+                Ok(())
             }
             Rec::ReduceSum {
                 x,

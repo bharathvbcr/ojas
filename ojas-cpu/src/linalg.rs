@@ -7,11 +7,11 @@
 //! index 0 upward in `f32` without `mul_add`, and the bits do not depend on
 //! the thread count.
 
-use ojas_core::{Budget, LinearDims, OjasError};
+use ojas_core::{Budget, LinearDims, MatmulDims, OjasError, Scratch, Tensor};
 
-use crate::gemm::{fma, gemm_out, scratch, single_task, whole_call, Mat, TASK_MACS};
+use crate::gemm::{fma, gemm_acc, gemm_out, scratch, single_task, whole_call, Mat, TASK_MACS};
 use crate::pool::{scoped, Exec};
-use crate::validate::{product, room_for, shape};
+use crate::validate::{product, room_for, scanned_f32, shape};
 
 /// Side of one transpose tile. The tile is loaded as contiguous source rows
 /// and stored as contiguous output rows. Writing `out[col * rows + row]` in
@@ -272,6 +272,102 @@ fn overflow(op: &'static str) -> OjasError {
         op,
         detail: "linear scratch length overflows".to_string(),
     }
+}
+
+fn batch_offsets(
+    flat: usize,
+    batch_shape: &[usize],
+    a_strides: &[usize],
+    b_strides: &[usize],
+) -> (usize, usize) {
+    let mut rem = flat;
+    let mut a_idx = 0usize;
+    let mut b_idx = 0usize;
+    for axis in (0..batch_shape.len()).rev() {
+        let dim = batch_shape[axis];
+        let coord = rem % dim;
+        rem /= dim;
+        a_idx += coord * a_strides[axis];
+        b_idx += coord * b_strides[axis];
+    }
+    (a_idx, b_idx)
+}
+
+/// [`ojas_core::BackendFloat::matmul_forward`]: general matrix multiply
+/// `[..., m, k] @ [..., k, n] -> [..., m, n]` with broadcastable batch axes.
+pub(crate) fn matmul_forward(
+    op: &'static str,
+    budget: &Budget,
+    exec: Exec<'_>,
+    a: &[f32],
+    b: &[f32],
+    dims: &MatmulDims,
+) -> Result<Tensor, OjasError> {
+    let (m, k, n) = (dims.m, dims.k, dims.n);
+    let batch_count = dims.batch_shape.iter().copied().product::<usize>();
+    let a_mat_len = m * k;
+    let b_mat_len = k * n;
+    let c_mat_len = m * n;
+    let out_len = product(op, &[batch_count, c_mat_len])?;
+    let mut out = Scratch::<f32>::try_alloc(out_len, budget)?;
+    let _scratch = room_for(op, budget, scratch(op, exec, m, k, n)?)?;
+    for bi in 0..batch_count {
+        let (a_bi, b_bi) = batch_offsets(
+            bi,
+            &dims.batch_shape,
+            &dims.a_batch_strides,
+            &dims.b_batch_strides,
+        );
+        let a_mat = Mat::row_major(&a[a_bi * a_mat_len..(a_bi + 1) * a_mat_len], m, k);
+        let b_mat = Mat::row_major(&b[b_bi * b_mat_len..(b_bi + 1) * b_mat_len], k, n);
+        let c_dst = &mut out.as_mut_slice()[bi * c_mat_len..(bi + 1) * c_mat_len];
+        gemm_out(op, exec, &a_mat, &b_mat, c_dst)?;
+    }
+    scanned_f32(op, exec, out, &dims.out_shape)
+}
+
+/// [`ojas_core::BackendFloat::matmul_backward`]: gradients `(grad_a, grad_b)`
+/// reducing across any broadcast batch axes in ascending batch order.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn matmul_backward(
+    op: &'static str,
+    budget: &Budget,
+    exec: Exec<'_>,
+    a: &[f32],
+    b: &[f32],
+    dy: &[f32],
+    a_shape: &[usize],
+    b_shape: &[usize],
+    dims: &MatmulDims,
+) -> Result<(Tensor, Tensor), OjasError> {
+    let (m, k, n) = (dims.m, dims.k, dims.n);
+    let batch_count = dims.batch_shape.iter().copied().product::<usize>();
+    let a_mat_len = m * k;
+    let b_mat_len = k * n;
+    let c_mat_len = m * n;
+    let mut grad_a = Scratch::<f32>::try_alloc(a.len(), budget)?;
+    let mut grad_b = Scratch::<f32>::try_alloc(b.len(), budget)?;
+    let s_a = scratch(op, exec, m, n, k)?;
+    let s_b = scratch(op, exec, k, m, n)?;
+    let _scratch = room_for(op, budget, s_a.max(s_b))?;
+    for bi in 0..batch_count {
+        let (a_bi, b_bi) = batch_offsets(
+            bi,
+            &dims.batch_shape,
+            &dims.a_batch_strides,
+            &dims.b_batch_strides,
+        );
+        let dy_mat = Mat::row_major(&dy[bi * c_mat_len..(bi + 1) * c_mat_len], m, n);
+        let a_mat = Mat::row_major(&a[a_bi * a_mat_len..(a_bi + 1) * a_mat_len], m, k);
+        let b_mat = Mat::row_major(&b[b_bi * b_mat_len..(b_bi + 1) * b_mat_len], k, n);
+        let ga_dst = &mut grad_a.as_mut_slice()[a_bi * a_mat_len..(a_bi + 1) * a_mat_len];
+        gemm_acc(op, exec, &dy_mat, &b_mat.t(), ga_dst)?;
+        let gb_dst = &mut grad_b.as_mut_slice()[b_bi * b_mat_len..(b_bi + 1) * b_mat_len];
+        gemm_acc(op, exec, &a_mat.t(), &dy_mat, gb_dst)?;
+    }
+    let ga = scanned_f32(op, exec, grad_a, a_shape)?;
+    let gb = scanned_f32(op, exec, grad_b, b_shape)?;
+    Ok((ga, gb))
 }
 
 #[cfg(test)]

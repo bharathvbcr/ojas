@@ -2974,9 +2974,13 @@ impl BackendCore for MetalBackend {
                 });
             }
         }
-        if !tensor.is_contiguous()? {
-            return Err(shape(OP, "view is not contiguous"));
-        }
+        let materialized;
+        let tensor = if !tensor.is_contiguous()? {
+            materialized = tensor.contiguous(&self.budget)?;
+            &materialized
+        } else {
+            tensor
+        };
         let len = tensor
             .num_elements()?
             .checked_mul(tensor.dtype().size())
@@ -3323,6 +3327,9 @@ impl BackendFloat for MetalBackend {
     fn mul_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "mul_forward";
         mul_forward_dims(a, b)?;
+        if a.shape() != b.shape() {
+            return self.broadcast_mul_forward(a, b);
+        }
         let (aa, ba) = (self.f32(OP, a)?, self.f32(OP, b)?);
         self.one(OP, a.shape(), 0, Cmd::Mul { a: aa, b: ba })
     }
@@ -3335,6 +3342,9 @@ impl BackendFloat for MetalBackend {
     ) -> Result<(Tensor, Tensor), OjasError> {
         const OP: &str = "mul_backward";
         mul_backward_dims(a, b, grad_output)?;
+        if a.shape() != b.shape() {
+            return self.broadcast_mul_backward(a, b, grad_output);
+        }
         let (aa, ba) = (self.f32(OP, a)?, self.f32(OP, b)?);
         let gy = self.f32(OP, grad_output)?;
         self.two(OP, a.shape(), b.shape(), Cmd::MulBwd { a: aa, b: ba, gy })
@@ -3343,6 +3353,9 @@ impl BackendFloat for MetalBackend {
     fn residual_add_forward(&self, x: &Tensor, y: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "residual_add_forward";
         residual_add_forward_dims(x, y)?;
+        if x.shape() != y.shape() {
+            return self.broadcast_add_forward(x, y);
+        }
         let (xa, ya) = (self.f32(OP, x)?, self.f32(OP, y)?);
         self.one(OP, x.shape(), 0, Cmd::Add { x: xa, y: ya })
     }
@@ -3355,6 +3368,9 @@ impl BackendFloat for MetalBackend {
     ) -> Result<(Tensor, Tensor), OjasError> {
         const OP: &str = "residual_add_backward";
         residual_add_backward_dims(x, y, grad_output)?;
+        if x.shape() != y.shape() {
+            return self.broadcast_add_backward(x, y, grad_output);
+        }
         let (xa, ya) = (self.f32(OP, x)?, self.f32(OP, y)?);
         let gy = self.f32(OP, grad_output)?;
         self.two(OP, x.shape(), y.shape(), Cmd::AddBwd { x: xa, y: ya, gy })
