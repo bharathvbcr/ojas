@@ -333,7 +333,7 @@ fn dequants_last_step_is_what_a_counting_backend_saw() {
     let probe = Probe::new(cpu());
     let mut twin = open_twin(&probe, Arm::Q8, ActivationCheckpoint::Off);
     run(&mut twin, 1);
-    assert_eq!(probe.count(DEQUANT), 0, "a dense base dequantised");
+    assert_eq!(dequant_dispatches(&probe), 0, "a dense base dequantised");
     for (arm, activations) in [
         (Arm::Q8, ActivationCheckpoint::Off),
         (Arm::Q4, ActivationCheckpoint::Blocks),
@@ -341,21 +341,25 @@ fn dequants_last_step_is_what_a_counting_backend_saw() {
         let probe = Probe::new(cpu());
         let mut p = open_resident(&probe, arm, activations);
         assert_eq!(p.dequants_last_step(), 0, "no step yet");
-        assert_eq!(probe.count(DEQUANT), 0, "the open dequantises nothing");
+        assert_eq!(
+            dequant_dispatches(&probe),
+            0,
+            "the open dequantises nothing"
+        );
         // One sequence at a time, so a disagreement says which call dispatched what.
         let n = p.parameters().iter().filter(|s| s.trainable).count();
         let (lr_scale, wd) = (vec![1.0; n], vec![0.01; n]);
         for s in 0..2 {
-            let before = probe.count(DEQUANT);
+            let before = dequant_dispatches(&probe);
             let a = job(8 + s, s, 1.0, false);
             p.accumulate(&a.view(), BankMode::Overwrite, None).unwrap();
-            let after_a = probe.count(DEQUANT);
+            let after_a = dequant_dispatches(&probe);
             let b = job(12, s + 50, 0.5, false);
             p.accumulate(&b.view(), BankMode::Add, None).unwrap();
-            let after_b = probe.count(DEQUANT);
+            let after_b = dequant_dispatches(&probe);
             let next = p.step_count() + 1;
             p.adamw_step(&hyper(), next, &lr_scale, &wd).unwrap();
-            let after_step = probe.count(DEQUANT);
+            let after_step = dequant_dispatches(&probe);
             eprintln!(
                 "{arm:?} {activations:?} step {s}: sequence a {}, sequence b {}, the update {}, provider {}",
                 after_a - before,

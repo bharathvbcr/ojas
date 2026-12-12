@@ -371,6 +371,13 @@ pub fn rewrite(
 /// The op name every backend reports for a dequantisation.
 pub const DEQUANT: &str = "dequant_affine_bf16";
 
+/// The dequantisations a counting backend saw: `dequant_affine_bf16` itself and the fused
+/// `linear_q_forward` / `linear_q_backward_input` the tape dispatches for a packed weight
+/// (whose defaults dequantise inside the inner backend, out of the probe's sight).
+pub fn dequant_dispatches<B: Backend>(p: &Probe<B>) -> usize {
+    p.count(DEQUANT) + p.count("linear_q_forward") + p.count("linear_q_backward_input")
+}
+
 /// The dequantisations counted after the bind, after the forward and after the backward.
 pub struct Counted {
     pub after_bind: usize,
@@ -398,9 +405,7 @@ pub fn counted_step<B: Backend>(
         base
     };
     let mut tape = Tape::new(&probe);
-    let count_dequant = |p: &Probe<B>| {
-        p.count(DEQUANT) + p.count("linear_q_forward") + p.count("linear_q_backward_input")
-    };
+    let count_dequant = dequant_dispatches::<B>;
     let params = bind_frozen_base(&mut tape, used).unwrap();
     let after_bind = count_dequant(&probe);
     let bound = sites

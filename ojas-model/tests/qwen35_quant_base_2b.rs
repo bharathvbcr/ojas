@@ -62,7 +62,7 @@ use ojas_model::{ActivationCheckpoint, Eval, Graph};
 use ojas_test_support::{skip, SplitMix64};
 
 use common::Probe;
-use qwen35_q8_common::{wrapped_fields, DEQUANT};
+use qwen35_q8_common::{dequant_dispatches, wrapped_fields};
 
 /// The tower's prefix in the pinned 2B snapshot.
 const PREFIX_2B: &str = "model.language_model.";
@@ -305,7 +305,7 @@ fn forward<B: Backend>(
         .upload(probe)
         .unwrap();
     let ids = Tensor::from_u32(ids, &[1, ids.len()], &host_budget()).unwrap();
-    let before = probe.count(DEQUANT);
+    let before = dequant_dispatches(probe);
     let start = Instant::now();
     let h = forward_hidden_lora_base(
         eval,
@@ -321,7 +321,7 @@ fn forward<B: Backend>(
     Out {
         hidden,
         forward_s: start.elapsed().as_secs_f64(),
-        dequants: probe.count(DEQUANT) - before,
+        dequants: dequant_dispatches(probe) - before,
     }
 }
 
@@ -335,7 +335,7 @@ fn readout<B: Backend>(
     mut each: impl FnMut(usize, &[f32]),
 ) -> usize {
     let probe = *eval.backend();
-    let before = probe.count(DEQUANT);
+    let before = dequant_dispatches(probe);
     let rows = hidden.len() / spec.hidden;
     for first in (0..rows).step_by(LOGIT_ROWS) {
         let n = LOGIT_ROWS.min(rows - first);
@@ -346,7 +346,7 @@ fn readout<B: Backend>(
         assert_eq!(logits.shape(), &[n, spec.vocab]);
         each(first, &to_host(probe, &logits));
     }
-    probe.count(DEQUANT) - before
+    dequant_dispatches(probe) - before
 }
 
 fn check_values(what: &str, v: &[f32]) {
@@ -579,7 +579,7 @@ fn resident_arm<B: Backend + Clone>(
     let probe = Probe::new(backend.clone());
     let mut eval = Eval::new(&probe);
     let bound = bind_frozen_base(&mut eval, &packed).unwrap();
-    assert_eq!(probe.count(DEQUANT), 0, "the bind dequantised");
+    assert_eq!(dequant_dispatches(&probe), 0, "the bind dequantised");
     let mut failed = Vec::new();
     for (i, seq) in seqs.iter().enumerate() {
         let out = forward(&mut eval, spec, &bound, &seq.ids);
