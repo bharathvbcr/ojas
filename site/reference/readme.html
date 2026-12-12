@@ -650,7 +650,7 @@ License:         MIT OR Apache-2.0</code></pre></div>
 <thead><tr><th>Path</th><th>Repository</th><th>Needed for</th></tr></thead>
 <tbody>
 <tr><td><code>$BASE/research/ojas</code></td><td><a href="https://github.com/bharathvbcr/ojas" rel="noopener">bharathvbcr/ojas</a></td><td>this workspace</td></tr>
-<tr><td><code>$BASE/research/tessl</code></td><td><a href="https://github.com/bharathvbcr/tessl" rel="noopener">bharathvbcr/tessl</a></td><td>every build, on every OS. <code>ojas-metal</code>, <code>ojas-qwen35</code> and <code>ojas-cluster</code> declare <code>path = &#34;../../tessl&#34;</code>, and cargo reads that manifest to resolve the workspace even where tessl itself does not compile (it builds only on macOS). tessl in turn depends on <code>../ojas/ojas-core</code> and <code>../ojas/ojas-io</code>.</td></tr>
+<tr><td><code>$BASE/research/tessl</code></td><td><a href="https://github.com/bharathvbcr/tessl" rel="noopener">bharathvbcr/tessl</a></td><td>every build, on every OS. <code>ojas-metal</code>, <code>ojas-qwen35</code> and <code>ojas-cluster</code> declare <code>path = &#34;../../tessl&#34;</code>, and cargo reads that manifest to resolve the workspace even where tessl itself does not compile (it builds only on macOS). tessl in turn names <code>ojas-core</code> and <code>ojas-io</code> as versioned crates.io dependencies (older tessl: paths <code>../ojas/ojas-core</code> and <code>../ojas/ojas-io</code>); the root <code>Cargo.toml</code> <code>[patch.crates-io]</code> points both at this workspace, since neither is published.</td></tr>
 <tr><td><code>$BASE/devtools/gusset</code></td><td><a href="https://github.com/bharathvbcr/gusset" rel="noopener">bharathvbcr/gusset</a></td><td>every build, on every OS. <code>ojas-capi</code> and <code>ojas-gusset-engine</code> depend on <code>../../../devtools/gusset/crates/gusset</code>; <code>go/go.mod</code> (<code>replace</code>) and <code>go/gusset.pc</code> point at the same checkout.</td></tr>
 <tr><td><code>$BASE/research/sparsl</code></td><td><a href="https://github.com/bharathvbcr/sparsl" rel="noopener">bharathvbcr/sparsl</a></td><td>optional. No ojas manifest depends on it; clone it only to work on the sparse extension.</td></tr>
 </tbody></table></div>
@@ -704,7 +704,7 @@ Do not guess a path, version or command: read it from the files named below.
    Clone only what is missing. If a repository already exists, do not re-clone, reset,
    pull or switch its branch: report its branch, HEAD and whether it has uncommitted work.
    tessl and gusset are needed even on Linux because cargo reads every path dependency&#39;s
-   manifest before it builds anything, and tessl depends back on ../ojas/ojas-core.
+   manifest before it builds anything, and tessl depends back on ojas-core and ojas-io (resolved through the root Cargo.toml [patch.crates-io]).
 
 2. Toolchains. Check and report each version:
    - rustc/cargo stable, at least rust-version in ojas/Cargo.toml; clippy and rustfmt.
