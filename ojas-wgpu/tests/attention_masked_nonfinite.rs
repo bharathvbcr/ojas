@@ -202,3 +202,52 @@ fn a_window_of_one_still_reads_the_poisoned_row_through_its_own_query() {
     let _ = g.causal_sdpa_forward(&q, &k, &v, Some(1)).unwrap();
     assert_eq!(nonfinite_op(g.sync()), "causal_sdpa_forward");
 }
+
+/// Finite attention scores equal to or below the former `-3.0e38` sentinel
+/// must neither be masked out nor trigger a false `NonFinite` fault.
+#[test]
+fn causal_sdpa_handles_finite_scores_at_and_below_former_sentinel() {
+    let g = &fresh();
+    let c = cpu();
+    g.sync().unwrap();
+
+    // D = 1 gives scale = 1.0, so q = 1.0 and k = score yields exact scores
+    // without intermediate overflow; T = 40 spans multiple key blocks.
+    let t = 40usize;
+    let q_host = Tensor::from_f32(&vec![1.0f32; t], &[1, 1, t, 1], host_budget()).unwrap();
+    let v_vals: Vec<f32> = (1..=t).map(|i| i as f32).collect();
+    let v_host = Tensor::from_f32(&v_vals, &[1, 1, t, 1], host_budget()).unwrap();
+    let q = up_on(g, &q_host);
+    let v = up_on(g, &v_host);
+
+    for score in [-3.0e38f32, -3.4e38f32] {
+        let k_host = Tensor::from_f32(&vec![score; t], &[1, 1, t, 1], host_budget()).unwrap();
+        let k = up_on(g, &k_host);
+
+        for window in [None, Some(8)] {
+            let (want_y, want_lse) = c
+                .causal_sdpa_forward(&q_host, &k_host, &v_host, window)
+                .unwrap();
+            let (y, lse) = g.causal_sdpa_forward(&q, &k, &v, window).unwrap();
+            g.sync()
+                .unwrap_or_else(|e| panic!("score={score:e} window={window:?}: {e:?}"));
+
+            let got_y = host_of(g, &y);
+            let got_lse = host_of(g, &lse);
+            assert!(
+                got_y.iter().chain(&got_lse).all(|x| x.is_finite()),
+                "score={score:e} window={window:?}: non-finite output"
+            );
+            close_vec(
+                &format!("sdpa y score={score:e} window={window:?}"),
+                &got_y,
+                &want_y.to_f32_vec().unwrap(),
+            );
+            close_vec(
+                &format!("sdpa lse score={score:e} window={window:?}"),
+                &got_lse,
+                &want_lse.to_f32_vec().unwrap(),
+            );
+        }
+    }
+}

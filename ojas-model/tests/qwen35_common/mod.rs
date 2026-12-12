@@ -153,7 +153,13 @@ pub fn run_with<B: Backend>(
         .to_f32_vec()
         .unwrap()[0];
     let grads = vars
-        .try_map(&mut |v| tape.grad(*v).cloned().ok_or("no gradient"))
+        .try_map(&mut |v| {
+            tape.grad(*v)
+                .map_err(|_| "invalid var")?
+                .present()
+                .cloned()
+                .ok_or("no gradient")
+        })
         .unwrap();
     Run { loss, grads }
 }

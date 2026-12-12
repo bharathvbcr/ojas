@@ -286,6 +286,8 @@ pub(crate) fn placement(f: &Fields<'_>) -> Result<Placement, String> {
         DEVICE_CUDA => {
             if crate::plugin::has_cuda_provider() {
                 DeviceKind::Cuda
+            } else if crate::external::has_external_provider(DEVICE_CUDA) {
+                DeviceKind::External(DEVICE_CUDA)
             } else {
                 return Err(CUDA_REFUSED.to_string());
             }

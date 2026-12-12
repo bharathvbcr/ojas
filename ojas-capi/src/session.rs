@@ -174,6 +174,9 @@ pub enum DeviceKind {
     Wgpu,
     /// A dynamically loaded CUDA backend plugin, opened at load.
     Cuda,
+    /// An externally registered backend for a reserved device code (such as
+    /// `DEVICE_CUDA`).
+    External(u32),
 }
 
 #[derive(Clone)]

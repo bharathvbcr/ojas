@@ -121,6 +121,7 @@ fn fixture(cfg: GptConfig, seed: u64, budget: &Budget) -> Fixture {
     let weights = GptWeights {
         tok_emb: t(&emb, &[cfg.vocab, d], budget),
         norm_f: t(&ln_f, &[d], budget),
+        lm_head: None,
         blocks: blocks
             .iter()
             .map(|b| BlockWeights {
