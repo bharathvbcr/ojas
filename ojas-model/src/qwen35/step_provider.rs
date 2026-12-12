@@ -151,9 +151,9 @@ use crate::block::ActivationCheckpoint;
 use crate::lora::{LoraConfig, LoraSite};
 use crate::preflight::{self, Calibration, PreflightError};
 use crate::qwen35::adapters::{
-    lora_a_name, lora_b_name, read_adapter_checkpoint, write_adapter_checkpoint, AdapterCheckpoint,
-    AdapterEntry, AdapterError, BaseIdentity, DataState, Expected, ExpectedEntry, ADAPTERS_FILE,
-    MOMENTS_FILE,
+    lora_a_name, lora_b_name, read_adapter_checkpoint, write_adapter_checkpoint_with_digests,
+    AdapterCheckpoint, AdapterEntry, AdapterError, BaseIdentity, DataState, Expected,
+    ExpectedEntry,
 };
 use crate::qwen35::bank::{AdapterBank, BankEntry, BankError};
 use crate::qwen35::optim::{apply_all, check_all, AdamWEntry, GradKnown, OptimError};
@@ -569,6 +569,25 @@ impl ojas_core::HostFold for FirstEach {
                     detail: "the loss tensor is empty".into(),
                 })?;
                 self.0.push(first);
+                Ok(())
+            }
+            other => Err(OjasError::Dtype {
+                op: "TapeStepProvider",
+                expected: ojas_core::DType::F32,
+                got: other.dtype(),
+            }),
+        }
+    }
+}
+
+/// Collects every lent `F32` window into its own `Vec<f32>`, in argument order.
+struct CollectF32(Vec<Vec<f32>>);
+
+impl ojas_core::HostFold for CollectF32 {
+    fn fold(&mut self, _: usize, window: ojas_core::HostSlice<'_>) -> Result<(), OjasError> {
+        match window {
+            ojas_core::HostSlice::F32(v) => {
+                self.0.push(v.to_vec());
                 Ok(())
             }
             other => Err(OjasError::Dtype {
@@ -1594,15 +1613,42 @@ impl<B: Backend> TapeStepProvider<B> {
                 "only the LoRA provider has adapter entries".into(),
             ));
         }
+        let leaf_count: usize = self.entries.iter().map(|e| e.leaves.len()).sum();
+        let mut refs: Vec<&Tensor> = Vec::with_capacity(leaf_count * 3);
+        for e in &self.entries {
+            for i in e.leaves.clone() {
+                refs.push(&self.leaves[i]);
+                refs.push(&self.moments[i].0);
+                refs.push(&self.moments[i].1);
+            }
+        }
+        let (collected, _) = ojas_core::lend(
+            &self.backend,
+            &refs,
+            CollectF32(Vec::with_capacity(refs.len())),
+        )
+        .map_err(core_err)?;
+        let mut iter = collected.0.into_iter();
         self.entries
             .iter()
             .zip(self.trainable_specs())
             .map(|(e, spec)| {
-                let (mut values, mut m1, mut m2) = (Vec::new(), Vec::new(), Vec::new());
-                for i in e.leaves.clone() {
-                    values.push(self.host(&self.leaves[i])?);
-                    m1.push(self.host(&self.moments[i].0)?);
-                    m2.push(self.host(&self.moments[i].1)?);
+                let n = e.leaves.len();
+                let (mut values, mut m1, mut m2) = (
+                    Vec::with_capacity(n),
+                    Vec::with_capacity(n),
+                    Vec::with_capacity(n),
+                );
+                for _ in 0..n {
+                    values.push(iter.next().ok_or_else(|| {
+                        contract("lend returned fewer leaf values than requested")
+                    })?);
+                    m1.push(iter.next().ok_or_else(|| {
+                        contract("lend returned fewer first moments than requested")
+                    })?);
+                    m2.push(iter.next().ok_or_else(|| {
+                        contract("lend returned fewer second moments than requested")
+                    })?);
                 }
                 Ok(AdapterEntry {
                     name: spec.name.clone(),
@@ -2106,6 +2152,18 @@ impl<B: Backend> StepProvider for TapeStepProvider<B> {
         dir: &Path,
         context: &CheckpointContext,
     ) -> Result<Vec<PathBuf>, StepError> {
+        Ok(self
+            .save_state_with_digests(dir, context)?
+            .into_iter()
+            .map(|(path, _)| path)
+            .collect())
+    }
+
+    fn save_state_with_digests(
+        &mut self,
+        dir: &Path,
+        context: &CheckpointContext,
+    ) -> Result<Vec<(PathBuf, Option<String>)>, StepError> {
         let Trainable::Lora { config, .. } = &self.trainable else {
             return Err(StepError::Unsupported(
                 "the adapter checkpoint holds LoRA entries; the full provider has none".into(),
@@ -2127,8 +2185,11 @@ impl<B: Backend> StepProvider for TapeStepProvider<B> {
             base: self.base_id.clone(),
             entries: self.host_entries()?,
         };
-        write_adapter_checkpoint(dir, &ckpt).map_err(adapter_err)?;
-        Ok(vec![dir.join(ADAPTERS_FILE), dir.join(MOMENTS_FILE)])
+        let files = write_adapter_checkpoint_with_digests(dir, &ckpt).map_err(adapter_err)?;
+        Ok(files
+            .into_iter()
+            .map(|(path, digest)| (path, Some(digest)))
+            .collect())
     }
 
     fn load_state_with(

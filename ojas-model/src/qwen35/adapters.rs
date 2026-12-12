@@ -53,11 +53,11 @@
 use std::cell::RefCell;
 use std::fmt;
 use std::fs::OpenOptions;
-use std::io::BufWriter;
-use std::path::Path;
+use std::io::{BufWriter, Write};
+use std::path::{Path, PathBuf};
 
 use ojas_core::{Budget, OjasError, Tensor};
-use ojas_io::sha256::HashedFile;
+use ojas_io::sha256::{to_hex, HashedFile, Sha256};
 use ojas_io::{
     recover_replaced_dir, replace_dir_with_if, AffineLoadError, IoError, SafeTensors,
     SafeTensorsWriter, StDtype, TensorSpec,
@@ -118,6 +118,40 @@ const MAX_FIELD_BYTES: usize = 4096;
 const MAX_RNG_BYTES: usize = 4096;
 /// Values written per `write` call.
 const WRITE_PIECE: usize = 16 * 1024;
+/// `BufWriter` capacity for writing adapter and moment safetensors files (256 KiB).
+const WRITE_BUF_BYTES: usize = 256 * 1024;
+
+/// A `Write` wrapper that feeds every written byte into a streaming SHA-256
+/// hasher while forwarding writes to the inner writer.
+struct HashingWriter<W> {
+    inner: W,
+    hasher: Sha256,
+}
+
+impl<W> HashingWriter<W> {
+    fn new(inner: W) -> Self {
+        Self {
+            inner,
+            hasher: Sha256::new(),
+        }
+    }
+
+    fn finish_hex(self) -> String {
+        to_hex(&self.hasher.finalize())
+    }
+}
+
+impl<W: Write> Write for HashingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.hasher.update(&buf[..n]);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
 
 /// The host entries layout 1 may hold, by their names in Lappi's own
 /// checkpoint (read from Lappi: `qd-export/src/layout.rs` `D17_PREFIX` +
@@ -794,7 +828,7 @@ fn write_file(
     path: &Path,
     mut tensors: Vec<Staged<'_>>,
     metadata: &mut Vec<(String, String)>,
-) -> Result<String, IoError> {
+) -> Result<(String, String), IoError> {
     tensors.sort_by(|a, b| a.name.cmp(&b.name));
     let hash = format!(
         "{:016x}",
@@ -822,7 +856,8 @@ fn write_file(
         .create_new(true)
         .open(path)
         .map_err(|e| IoError::new(format!("{what}: {e}")))?;
-    let mut writer = SafeTensorsWriter::new(BufWriter::new(file), &specs, &meta)
+    let buffered = BufWriter::with_capacity(WRITE_BUF_BYTES, HashingWriter::new(file));
+    let mut writer = SafeTensorsWriter::new(buffered, &specs, &meta)
         .map_err(|e| IoError::new(format!("{what}: {}", e.detail())))?;
     let mut le = Vec::with_capacity(WRITE_PIECE * 4);
     for t in &tensors {
@@ -836,10 +871,13 @@ fn write_file(
                 .map_err(|e| IoError::new(format!("{what}: {}", e.detail())))?;
         }
     }
-    writer
+    let buffered = writer
         .finish()
         .map_err(|e| IoError::new(format!("{what}: {}", e.detail())))?;
-    Ok(hash)
+    let hashing = buffered
+        .into_inner()
+        .map_err(|e| IoError::new(format!("{what}: {}", e.error())))?;
+    Ok((hash, hashing.finish_hex()))
 }
 
 /// Write `ckpt` to the directory `dir`, replacing an earlier adapter
@@ -847,6 +885,15 @@ fn write_file(
 /// the module docs happens before the directory is touched except a
 /// filesystem failure, which leaves the old directory in place.
 pub fn write_adapter_checkpoint(dir: &Path, ckpt: &AdapterCheckpoint) -> Result<(), AdapterError> {
+    write_adapter_checkpoint_with_digests(dir, ckpt).map(drop)
+}
+
+/// [`write_adapter_checkpoint`], also returning `(path, sha256_hex)` for each
+/// written safetensors file computed during the single write pass.
+pub fn write_adapter_checkpoint_with_digests(
+    dir: &Path,
+    ckpt: &AdapterCheckpoint,
+) -> Result<Vec<(PathBuf, String)>, AdapterError> {
     if ckpt.lora.dropout() != 0.0 {
         return Err(AdapterError::Dropout(ckpt.lora.dropout()));
     }
@@ -940,6 +987,7 @@ pub fn write_adapter_checkpoint(dir: &Path, ckpt: &AdapterCheckpoint) -> Result<
     }
 
     let refused: RefCell<Option<String>> = RefCell::new(None);
+    let digests: RefCell<Option<(String, String)>> = RefCell::new(None);
     let swapped = replace_dir_with_if(
         dir,
         |existing| {
@@ -949,13 +997,30 @@ pub fn write_adapter_checkpoint(dir: &Path, ckpt: &AdapterCheckpoint) -> Result<
             })
         },
         |stage| {
-            let pair = write_file(&stage.join(ADAPTERS_FILE), adapters, &mut adapter_meta)?;
+            let (pair, adapters_sha) =
+                write_file(&stage.join(ADAPTERS_FILE), adapters, &mut adapter_meta)?;
             moment_meta.push((KEY_PAIR.to_string(), pair));
-            write_file(&stage.join(MOMENTS_FILE), moments, &mut moment_meta).map(drop)
+            let (_, moments_sha) =
+                write_file(&stage.join(MOMENTS_FILE), moments, &mut moment_meta)?;
+            *digests.borrow_mut() = Some((adapters_sha, moments_sha));
+            Ok(())
         },
     );
     match (swapped, refused.into_inner()) {
-        (Ok(()), _) => Ok(()),
+        (Ok(()), _) => {
+            let (adapters_sha, moments_sha) =
+                digests
+                    .into_inner()
+                    .ok_or_else(|| AdapterError::Unreadable {
+                        file: dir.display().to_string(),
+                        detail: "adapter checkpoint completed without computing digests"
+                            .to_string(),
+                    })?;
+            Ok(vec![
+                (dir.join(ADAPTERS_FILE), adapters_sha),
+                (dir.join(MOMENTS_FILE), moments_sha),
+            ])
+        }
         (Err(_), Some(detail)) => Err(AdapterError::TargetRefused(detail)),
         (Err(e), None) => Err(AdapterError::Unreadable {
             file: dir.display().to_string(),
