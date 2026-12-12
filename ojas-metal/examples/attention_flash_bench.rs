@@ -257,7 +257,8 @@ mod bench {
 
     fn snapshot(m: &MetalBackend) -> Ran {
         Ran {
-            flash: m.kernel_dispatches("ojas_attn_fwd_d32"),
+            flash: m.kernel_dispatches("ojas_attn_fwd_d32")
+                + m.kernel_dispatches("ojas_attn_fwd_d16"),
             scalar: m.kernel_dispatches("ojas_attn_gen_fwd"),
             part: 0,
             combine: m.kernel_dispatches("ojas_attn_splitk_combine"),

@@ -107,16 +107,22 @@ fn bf16_accumulation_toggle_and_budget_inheritance() {
     assert!(!m.bf16_accumulation(), "default is f32 accumulation");
     let mb = m.with_bf16_accumulation(true);
     assert!(mb.bf16_accumulation());
-    assert!(m.bf16_accumulation());
+    assert!(
+        !m.bf16_accumulation(),
+        "with_bf16_accumulation must not mutate sibling handles"
+    );
     let sub = mb.with_budget(Budget::new(64 * 1024 * 1024));
     assert!(sub.bf16_accumulation());
+    m.set_bf16_accumulation(true);
+    assert!(m.bf16_accumulation());
     m.set_bf16_accumulation(false);
     assert!(!m.bf16_accumulation());
 }
 
 #[test]
 fn linear_forward_and_backward_accumulate_in_bf16() {
-    let m = metal().with_bf16_accumulation(false);
+    let m = metal();
+    m.set_bf16_accumulation(false);
     let k = 32usize;
     let row = absorbing_row(k);
     let ones = vec![1.0f32; k];
@@ -136,8 +142,16 @@ fn linear_forward_and_backward_accumulate_in_bf16() {
     assert_eq!(yb_bf16.to_bits(), 1.0f32.to_bits());
 
     // Multi-row, multi-col bit-exactness against host bf16 GEMM on random data,
-    // with F32 operands, Bf16 operands, Autocast(Bf16), and unaligned views.
-    for &(rows, kin, nout) in &[(3usize, 17usize, 5usize), (19, 64, 37)] {
+    // with F32 operands, Bf16 operands, Autocast(Bf16), and unaligned views,
+    // covering 1x1x1, tile-aligned (16x16), and non-tile-aligned multi-tile shapes.
+    for &(rows, kin, nout) in &[
+        (1usize, 1usize, 1usize),
+        (3, 17, 5),
+        (16, 16, 16),
+        (17, 33, 19),
+        (19, 64, 37),
+        (33, 50, 35),
+    ] {
         let xd = values(rows * kin, 101, 1.0);
         let wd = values(nout * kin, 102, 1.0);
         let bd = values(nout, 103, 0.5);
@@ -156,13 +170,23 @@ fn linear_forward_and_backward_accumulate_in_bf16() {
             .collect();
         let want_gx = host_gemm_nn_bf16(&gd, &wd, rows, nout, kin);
         let want_gw = host_gemm_tn_bf16(&gd, &xd, nout, rows, kin);
+        // The bias gradient is ojas_bcast_grad_part's plan: the rows cut into
+        // splits of at most 32 terms (TERMS_PER_SPLIT in encoder_bwd.rs), each
+        // summed in bf16 in row order, then ojas_bcast_grad_fin adding the
+        // splits' sums in bf16 in split order. Up to 32 rows that is one split.
+        let splits = rows.div_ceil(32).max(1);
+        let chunk = rows.div_ceil(splits);
         let mut want_gb = vec![0.0f32; nout];
         for col in 0..nout {
-            let mut acc = 0.0f32;
-            for row in 0..rows {
-                acc = bf16_add(acc, gd[row * nout + col]);
+            let mut total = 0.0f32;
+            for (i, start) in (0..rows).step_by(chunk).enumerate() {
+                let mut acc = 0.0f32;
+                for row in start..(start + chunk).min(rows) {
+                    acc = bf16_add(acc, gd[row * nout + col]);
+                }
+                total = if i == 0 { acc } else { bf16_add(total, acc) };
             }
-            want_gb[col] = acc;
+            want_gb[col] = total;
         }
 
         let got_y = ok("y", m.linear_forward(&xt, &wt));
@@ -231,7 +255,8 @@ fn linear_forward_and_backward_accumulate_in_bf16() {
 
 #[test]
 fn conv2d_im2col_pointwise_depthwise_and_transpose_accumulate_in_bf16() {
-    let m = metal().with_bf16_accumulation(false);
+    let m = metal();
+    m.set_bf16_accumulation(false);
     let c = 32usize;
     let row = absorbing_row(c);
     let ones = vec![1.0f32; c];
@@ -352,7 +377,8 @@ fn conv2d_im2col_pointwise_depthwise_and_transpose_accumulate_in_bf16() {
 
 #[test]
 fn causal_sdpa_and_general_attention_accumulate_in_bf16() {
-    let m = metal().with_bf16_accumulation(false);
+    let m = metal();
+    m.set_bf16_accumulation(false);
     for &d in &[16usize, 32, 64, 128, 256] {
         // Construct q = absorbing_row(d), k = [1, 1, ...], so q . k differs between
         // bf16 accumulation (1.0) and f32 accumulation (> 1.03).
@@ -508,7 +534,8 @@ fn causal_sdpa_and_general_attention_accumulate_in_bf16() {
 
 #[test]
 fn cached_attention_and_per_head_gate_accumulate_in_bf16() {
-    let m = metal().with_bf16_accumulation(false);
+    let m = metal();
+    m.set_bf16_accumulation(false);
 
     // Cached attention: single split (kv_len=8) and multi-split (kv_len=128).
     for &kv_len in &[8usize, 128usize] {
@@ -592,7 +619,10 @@ fn cached_attention_and_per_head_gate_accumulate_in_bf16() {
 
 #[test]
 fn reductions_embedding_accumulate_grad_linear_ce_and_muon_accumulate_in_bf16() {
-    let m = metal().with_bf16_accumulation(true);
+    // The link flag, not a handle override: the f32 comparisons below turn it
+    // off with set_bf16_accumulation(false), which an override would outrank.
+    let m = metal();
+    m.set_bf16_accumulation(true);
 
     // 1. embedding_backward: 32 identical token ids summing absorbing_row(32).
     let k = 32usize;
@@ -943,7 +973,8 @@ fn seq_mean_and_l2_normalize_accumulate_in_bf16() {
 /// The backward refuses (ft-4e2e0193) instead of returning those gradients.
 #[test]
 fn attention_backward_is_refused_under_bf16_accumulation() {
-    let m = metal().with_bf16_accumulation(false);
+    let m = metal();
+    m.set_bf16_accumulation(false);
     let (b, h, kvh, t, d) = (1usize, 2usize, 1usize, 4usize, 32usize);
     let q = up(&m, &rand(&[b, h, t, d], 601, 1.0));
     let k = up(&m, &rand(&[b, kvh, t, d], 602, 1.0));
@@ -1039,7 +1070,8 @@ fn attention_backward_is_refused_under_bf16_accumulation() {
 /// (the trait default ran a full forward on the device first).
 #[test]
 fn attention_backward_recompute_refuses_before_any_dispatch() {
-    let m = metal().with_bf16_accumulation(false);
+    let m = metal();
+    m.set_bf16_accumulation(false);
     let (b, h, kvh, t, d) = (1usize, 2usize, 1usize, 4usize, 32usize);
     let q = up(&m, &rand(&[b, h, t, d], 701, 1.0));
     let k = up(&m, &rand(&[b, kvh, t, d], 702, 1.0));
@@ -1108,10 +1140,37 @@ fn softmax_and_cross_entropy_online_reductions_accumulate_in_bf16() {
     assert_eq!(down(&smb_bf16)[0].to_bits(), 0.0f32.to_bits());
     assert!(down(&smb_f32)[0] < -0.10);
 
-    // 3. cross_entropy_mean_forward & cross_entropy_mean_backward: online softmax denom in bf16.
-    // Target is class 0 (logit 0.0), classes 1..64 have logit -6.25.
-    // In bf16 accumulation, denom = 1.0 -> log(denom) = 0.0 -> loss = 0.0, dlogits[0] = 0.0.
-    // In f32 accumulation, denom ~ 1.121 -> loss = log(1.121) > 0.11, dlogits[0] = p[0] - 1 < -0.10.
+    // 3. cross_entropy_mean_forward & cross_entropy_mean_backward:
+    // Class 0 has logit 0.0, classes 1..64 have logit -6.25.
+    // 3a. Non-collapsed row (target = 1, not the maximum): online softmax denom accumulates
+    // in bf16 -> denom = 1.0 -> loss = 0.0 + log(1.0) - (-6.25) = 6.25, dlogits[0] = 1.0.
+    // In f32 accumulation, denom ~ 1.1216 -> loss > 6.35, dlogits[0] = p[0] < 0.90.
+    let target_non_max = up(&m, &host_u32(&[1], &[1]));
+    m.set_bf16_accumulation(false);
+    let ce_nm_f32 = ok(
+        "ce non-max f32",
+        m.cross_entropy_mean_forward(&logits, &target_non_max, None),
+    );
+    let ceb_nm_f32 = ok(
+        "ce_bwd non-max f32",
+        m.cross_entropy_mean_backward(&logits, &target_non_max, None),
+    );
+    m.set_bf16_accumulation(true);
+    let ce_nm_bf16 = ok(
+        "ce non-max bf16",
+        m.cross_entropy_mean_forward(&logits, &target_non_max, None),
+    );
+    let ceb_nm_bf16 = ok(
+        "ce_bwd non-max bf16",
+        m.cross_entropy_mean_backward(&logits, &target_non_max, None),
+    );
+    assert_eq!(down(&ce_nm_bf16)[0].to_bits(), 6.25f32.to_bits());
+    assert!(down(&ce_nm_f32)[0] > 6.35);
+    assert_eq!(down(&ceb_nm_bf16)[0].to_bits(), 1.0f32.to_bits());
+    assert!(down(&ceb_nm_f32)[0] < 0.90);
+
+    // 3b. Collapsed row (target = 0, logit 0.0, margin 6.25): bf16 denom rounds to 1.0,
+    // triggering target-excluded Softmax Collapse recovery instead of silent 0.0 loss/grad.
     let targets = up(&m, &host_u32(&[0], &[1]));
     m.set_bf16_accumulation(false);
     let ce_f32 = ok(
@@ -1131,16 +1190,43 @@ fn softmax_and_cross_entropy_online_reductions_accumulate_in_bf16() {
         "ce_bwd bf16",
         m.cross_entropy_mean_backward(&logits, &targets, None),
     );
-    assert_eq!(down(&ce_bf16)[0].to_bits(), 0.0f32.to_bits());
-    assert!(down(&ce_f32)[0] > 0.10);
-    assert_eq!(down(&ceb_bf16)[0].to_bits(), 0.0f32.to_bits());
-    assert!(down(&ceb_f32)[0] < -0.10);
+    let ce_f32_v = down(&ce_f32)[0];
+    let ce_bf16_v = down(&ce_bf16)[0];
+    let ceb_f32_v = down(&ceb_f32);
+    let ceb_bf16_v = down(&ceb_bf16);
+    assert!(ce_f32_v > 0.10);
+    assert!(ce_bf16_v > 0.10);
+    assert!((ce_bf16_v - ce_f32_v).abs() <= 0.01 * ce_f32_v);
+    assert!(ceb_f32_v[0] < -0.10);
+    assert!(ceb_bf16_v[0] < -0.10);
+    assert!((ceb_bf16_v[0] - ceb_f32_v[0]).abs() <= 1e-5);
+    let ceb_bf16_sum: f64 = ceb_bf16_v.iter().map(|&v| f64::from(v)).sum();
+    assert!(ceb_bf16_sum.abs() <= 1e-5);
 
     // 4. linear_cross_entropy_mean: logits formed via bf16 GEMM + online stats in bf16.
     // Hidden h = [1.0] (bt=1, d=1), weight w has row 0 = [0.0] and rows 1..64 = [-6.25].
     let h_lce = up(&m, &host(&[1.0], &[1, 1]));
     let w_lce = up(&m, &host(&logits_v, &[cols, 1]));
     let chunk = CeChunk { rows: 1, cols };
+    // 4a. Non-collapsed target = 1: bf16 denominator rounding gives exact loss 6.25.
+    m.set_bf16_accumulation(false);
+    let lce_nm_f32 = ok(
+        "lce non-max f32",
+        m.linear_cross_entropy_mean(&h_lce, &w_lce, &target_non_max, None, chunk, CeGrads::BOTH),
+    );
+    m.set_bf16_accumulation(true);
+    let lce_nm_bf16 = ok(
+        "lce non-max bf16",
+        m.linear_cross_entropy_mean(&h_lce, &w_lce, &target_non_max, None, chunk, CeGrads::BOTH),
+    );
+    assert_eq!(down(&lce_nm_bf16.loss)[0].to_bits(), 6.25f32.to_bits());
+    assert!(down(&lce_nm_f32.loss)[0] > 6.35);
+    assert_ne!(
+        bits(lce_nm_bf16.grad_weight.as_ref().unwrap()),
+        bits(lce_nm_f32.grad_weight.as_ref().unwrap())
+    );
+
+    // 4b. Collapsed target = 0 (margin 6.25): recovers non-zero loss and negative target grad.
     m.set_bf16_accumulation(false);
     let lce_f32 = ok(
         "lce f32",
@@ -1151,12 +1237,15 @@ fn softmax_and_cross_entropy_online_reductions_accumulate_in_bf16() {
         "lce bf16",
         m.linear_cross_entropy_mean(&h_lce, &w_lce, &targets, None, chunk, CeGrads::BOTH),
     );
-    assert_eq!(down(&lce_bf16.loss)[0].to_bits(), 0.0f32.to_bits());
-    assert!(down(&lce_f32.loss)[0] > 0.10);
-    assert_ne!(
-        bits(lce_bf16.grad_weight.as_ref().unwrap()),
-        bits(lce_f32.grad_weight.as_ref().unwrap())
-    );
+    let lce_f32_loss = down(&lce_f32.loss)[0];
+    let lce_bf16_loss = down(&lce_bf16.loss)[0];
+    assert!(lce_f32_loss > 0.10);
+    assert!(lce_bf16_loss > 0.10);
+    assert!((lce_bf16_loss - lce_f32_loss).abs() <= 0.01 * lce_f32_loss);
+    let lce_bf16_gw = down(lce_bf16.grad_weight.as_ref().unwrap());
+    let lce_f32_gw = down(lce_f32.grad_weight.as_ref().unwrap());
+    assert!(lce_bf16_gw[0] < -0.10);
+    assert!((lce_bf16_gw[0] - lce_f32_gw[0]).abs() <= 0.01 * lce_f32_gw[0].abs());
 
     m.set_bf16_accumulation(false);
 }
@@ -1395,8 +1484,38 @@ fn edge_cases_multi_chunk_and_non_finite_under_bf16_accumulation() {
     logits_v[0] = 0.0;
     let h_lce = up(&m, &host(&[1.0], &[1, 1]));
     let w_lce = up(&m, &host(&logits_v, &[64, 1]));
+    let target_non_max = up(&m, &host_u32(&[1], &[1]));
     let targets = up(&m, &host_u32(&[0], &[1]));
     let tiled_chunk = CeChunk { rows: 1, cols: 16 };
+    // Non-collapsed target = 1 verifies bf16 denominator rounding across column tiles.
+    m.set_bf16_accumulation(false);
+    let lce_nm_f32 = ok(
+        "lce tiled non-max f32",
+        m.linear_cross_entropy_mean(
+            &h_lce,
+            &w_lce,
+            &target_non_max,
+            None,
+            tiled_chunk,
+            CeGrads::BOTH,
+        ),
+    );
+    m.set_bf16_accumulation(true);
+    let lce_nm_bf16 = ok(
+        "lce tiled non-max bf16",
+        m.linear_cross_entropy_mean(
+            &h_lce,
+            &w_lce,
+            &target_non_max,
+            None,
+            tiled_chunk,
+            CeGrads::BOTH,
+        ),
+    );
+    assert_eq!(down(&lce_nm_bf16.loss)[0].to_bits(), 6.25f32.to_bits());
+    assert!(down(&lce_nm_f32.loss)[0] > 6.35);
+
+    // Collapsed target = 0 (margin 6.25) recovers loss and target gradient across tiles.
     m.set_bf16_accumulation(false);
     let lce_f32 = ok(
         "lce tiled f32",
@@ -1407,8 +1526,15 @@ fn edge_cases_multi_chunk_and_non_finite_under_bf16_accumulation() {
         "lce tiled bf16",
         m.linear_cross_entropy_mean(&h_lce, &w_lce, &targets, None, tiled_chunk, CeGrads::BOTH),
     );
-    assert_eq!(down(&lce_bf16.loss)[0].to_bits(), 0.0f32.to_bits());
-    assert!(down(&lce_f32.loss)[0] > 0.10);
+    let lce_f32_loss = down(&lce_f32.loss)[0];
+    let lce_bf16_loss = down(&lce_bf16.loss)[0];
+    assert!(lce_f32_loss > 0.10);
+    assert!(lce_bf16_loss > 0.10);
+    assert!((lce_bf16_loss - lce_f32_loss).abs() <= 0.01 * lce_f32_loss);
+    let lce_bf16_gw = down(lce_bf16.grad_weight.as_ref().unwrap());
+    let lce_f32_gw = down(lce_f32.grad_weight.as_ref().unwrap());
+    assert!(lce_bf16_gw[0] < -0.10);
+    assert!((lce_bf16_gw[0] - lce_f32_gw[0]).abs() <= 0.01 * lce_f32_gw[0].abs());
 
     // 3. Multi-chunk causal_conv1d_silu_backward (rows = 300 > CONV1D_BWD_ROWS = 256,
     // channels = 64, width = 4 -> scratch is 2 * 256 = 512 floats = 2048 bytes).

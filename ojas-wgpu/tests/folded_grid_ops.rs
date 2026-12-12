@@ -23,10 +23,11 @@
 //! since that audit (ft-2c183b71), have not been through the removal run;
 //! the static audit and the capped cases here hold their guards.
 //!
-//! Kernels with no capped run:
-//! - `col_finish`: one lane per column, `ceil(cols / 256)` groups, the same
-//!   count as the x extent of the column-sum grid before it; that grid
-//!   refuses more than the cap per axis, so `col_finish` never folds.
+//! Kernels with no capped run here:
+//! - `col_partial`, `col_finish`: covered under `capped(2..=4)` by the unit
+//!   tests in `ojas-wgpu/src/backend.rs` (`col_sum` now folds its grid over
+//!   `ceil(cols / 256) * chunks` groups, so both stages fold on capped
+//!   devices).
 //! - `check_finite`: dispatched by the fault scans; no op here observably
 //!   depends on it.
 

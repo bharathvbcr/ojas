@@ -33,7 +33,7 @@ fn grad_hash<B: Backend>(
 ) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325u64;
     for v in vars.values() {
-        let g = tape.grad(*v).expect("a gradient");
+        let g = tape.grad(*v).unwrap().present().expect("a gradient");
         let host = g.to_host(&budget()).unwrap().to_f32_vec().unwrap();
         for x in host {
             for byte in x.to_bits().to_le_bytes() {

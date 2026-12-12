@@ -120,13 +120,13 @@ use ojas_core::{
     scale_forward_dims, sigmoid_backward_dims, sigmoid_forward_dims, silu_backward_dims,
     silu_forward_dims, slice_dims, softmax_forward_dims, topk_rows_dims,
     value_residual_blend_backward_dims, value_residual_blend_forward_dims, AdamWConfig,
-    AdamWScalars, AttentionDims, AttentionOpts, BackendCore, BackendFloat, BackendId, BackendInt,
-    BackendModule, BroadcastDims, Budget, BudgetTrimHandler, CeChunk, CeGrads, Conv1dDims,
-    Conv2dDims, Conv2dParams, ConvGrad, ConvTranspose2dDims, ConvTranspose2dParams, DType,
-    DeviceBuffer, GateDims, GatedRmsGrad, GdnDecayGrad, GdnDims, GdnForward, GdnGrad, GdnInputs,
-    InterleavedRopeDims, LinearCe, MuonNs5Config, Ns5Precision, Numerics, OjasError, OptimizerKind,
-    PartialRopeDims, PerHeadGateGrad, Reservation, RmsDims, RopeDims, RopeLayout, SdpaDims, Tensor,
-    ValueResidualGrad, MAX_PERMUTE_RANK,
+    AdamWScalars, AttentionDims, AttentionOpts, BackendCapabilities, BackendCore, BackendFloat,
+    BackendId, BackendInt, BackendModule, BroadcastDims, Budget, BudgetTrimHandler, CeChunk,
+    CeGrads, Conv1dDims, Conv2dDims, Conv2dParams, ConvGrad, ConvTranspose2dDims,
+    ConvTranspose2dParams, DType, DeviceBuffer, GateDims, GatedRmsGrad, GdnDecayGrad, GdnDims,
+    GdnForward, GdnGrad, GdnInputs, InterleavedRopeDims, LinearCe, MuonNs5Config, Ns5Precision,
+    Numerics, OjasError, OptimizerKind, PartialRopeDims, PerHeadGateGrad, Reservation, RmsDims,
+    RopeDims, RopeLayout, SdpaDims, Tensor, ValueResidualGrad, MAX_PERMUTE_RANK,
 };
 
 use crate::layout::{CONV1D_BWD_ROWS, CONV1D_WIDTHS, GATED_RMS_BWD_MAX_DIM, GATED_RMS_BWD_ROWS};
@@ -221,6 +221,7 @@ pub struct MetalBackend {
     link: Arc<Link>,
     budget: Budget,
     numerics: Numerics,
+    bf16_accum_override: Option<bool>,
 }
 
 impl fmt::Debug for MetalBackend {
@@ -277,7 +278,180 @@ impl BudgetTrimHandler for MetalTrimHandler {
     }
 }
 
+/// Every trait `op` method supported by [`MetalBackend`]: all ops except
+/// `group_norm_backward` and the elementwise math and regression loss ops
+/// (`sub`, `div`, `pow`, `sqrt`, `exp`, `log`, `dropout`, `mse_loss`,
+/// `l1_loss`, `huber_loss`, forward and backward), which keep the refusing
+/// trait default. `linear_q_forward` and `linear_q_backward_input` are the
+/// working trait defaults over `dequant_affine_bf16`.
+pub const METAL_SUPPORTED_OPS: &[&str] = &[
+    "upload",
+    "download",
+    "lend_host",
+    "scan_f32_grads",
+    "upload_from",
+    "permute",
+    "embedding_forward",
+    "embedding_backward",
+    "linear_forward",
+    "linear_backward",
+    "linear_backward_input",
+    "linear_backward_weight",
+    "rms_norm_forward",
+    "rms_norm_backward",
+    "rope_half_split_forward",
+    "rope_half_split_backward",
+    "rms_qk_norm_forward",
+    "rms_qk_norm_backward",
+    "rms_qkv_norm_forward",
+    "causal_sdpa_forward",
+    "causal_sdpa_backward",
+    "causal_sdpa_backward_recompute",
+    "attention_forward",
+    "attention_forward_saving",
+    "attention_backward",
+    "per_head_sigmoid_gate_forward",
+    "per_head_sigmoid_gate_backward",
+    "per_head_sigmoid_gate_forward_saving",
+    "per_head_sigmoid_gate_backward_saved",
+    "value_residual_blend_forward",
+    "value_residual_blend_backward",
+    "chunked_gdn_forward",
+    "chunked_gdn_backward",
+    "causal_conv1d_silu_forward",
+    "causal_conv1d_silu_backward",
+    "gated_rms_norm_forward",
+    "gated_rms_norm_backward",
+    "rope_partial_forward",
+    "rope_partial_backward",
+    "sigmoid_forward",
+    "sigmoid_backward",
+    "gdn_log_decay_forward",
+    "gdn_log_decay_backward",
+    "conv2d_forward",
+    "conv_transpose2d_forward",
+    "max_pool2d_forward",
+    "conv2d_backward",
+    "conv_transpose2d_backward",
+    "max_pool2d_backward",
+    "avg_pool2d_forward",
+    "avg_pool2d_backward",
+    "batch_norm_forward",
+    "batch_norm_backward",
+    "interpolate_bilinear_forward",
+    "interpolate_bilinear_backward",
+    "rope_interleaved_forward",
+    "rope_interleaved_backward",
+    "silu_forward",
+    "silu_backward",
+    "mul_forward",
+    "mul_backward",
+    "residual_add_forward",
+    "residual_add_backward",
+    "layer_norm_forward",
+    "layer_norm_backward",
+    "channel_layer_norm_forward",
+    "channel_layer_norm_backward",
+    "group_norm_forward",
+    "gelu_erf_forward",
+    "gelu_erf_backward",
+    "gelu_tanh_forward",
+    "gelu_tanh_backward",
+    "relu_forward",
+    "relu_backward",
+    "tanh_forward",
+    "tanh_backward",
+    "reduce_sum",
+    "reduce_sum_backward",
+    "reduce_mean",
+    "reduce_mean_backward",
+    "concat",
+    "slice",
+    "slice_backward",
+    "fill",
+    "linear_bias_forward",
+    "linear_bias_backward",
+    "broadcast_add_forward",
+    "broadcast_add_backward",
+    "broadcast_mul_forward",
+    "broadcast_mul_backward",
+    "scale_forward",
+    "softmax_forward",
+    "softmax_backward",
+    "seq_mean_forward",
+    "seq_mean_backward",
+    "l2_normalize_forward",
+    "l2_normalize_backward",
+    "cross_entropy_mean_forward",
+    "cross_entropy_mean_backward",
+    "clip_grad_norm",
+    "adamw_step",
+    "adamw_step_batch",
+    "muon_ns5_step",
+    "sync",
+    "accumulate_grad",
+    "linear_accumulate",
+    "scale_grad",
+    "adamw_step_scaled",
+    "linear_cross_entropy_mean",
+    "cached_attention_forward",
+    "kv_cache_write",
+    "dequant_affine_bf16",
+    "linear_q_forward",
+    "linear_q_backward_input",
+    "argmax_rows",
+    "topk_rows",
+    "cast_bf16",
+    "to_bf16",
+    "to_f32",
+    "autocast_region",
+];
+
+/// Ops on [`MetalBackend`] that dispatch fixed-order GEMMs under
+/// [`Numerics::Exact`] when [`Conv2dTensorOps::Off`] is active.
+pub const METAL_EXACT_OPS: &[&str] = &[
+    "linear_forward",
+    "linear_backward",
+    "linear_backward_input",
+    "linear_backward_weight",
+    "linear_bias_forward",
+    "conv2d_forward",
+];
+
+/// Ops on [`MetalBackend`] that dispatch fixed-order GEMMs under
+/// [`Numerics::Exact`] when `conv2d_forward` TensorOps routing is enabled.
+const METAL_EXACT_OPS_TENSOROPS_CONV: &[&str] = &[
+    "linear_forward",
+    "linear_backward",
+    "linear_backward_input",
+    "linear_backward_weight",
+    "linear_bias_forward",
+];
+
 impl MetalBackend {
+    /// Capability descriptor for a [`MetalBackend`] configured with `numerics`
+    /// and `conv2d_tensorops`.
+    ///
+    /// Under [`Numerics::Exact`], only `linear_*` and non-TensorOps
+    /// `conv2d_forward` run fixed-order kernels; every other op runs its fast
+    /// kernel. Under [`Numerics::Fast`], `exact_ops` is empty.
+    pub const fn capabilities_for(
+        numerics: Numerics,
+        conv2d_tensorops: Conv2dTensorOps,
+    ) -> BackendCapabilities {
+        let exact_ops = match (numerics, conv2d_tensorops) {
+            (Numerics::Exact, Conv2dTensorOps::Off) => METAL_EXACT_OPS,
+            (Numerics::Exact, Conv2dTensorOps::F32 | Conv2dTensorOps::F16) => {
+                METAL_EXACT_OPS_TENSOROPS_CONV
+            }
+            (Numerics::Fast, _) => &[],
+        };
+        BackendCapabilities {
+            supported_ops: METAL_SUPPORTED_OPS,
+            exact_ops,
+        }
+    }
+
     /// Open the default Metal device on its own thread. Off macOS, or without
     /// the `metal` feature, this is [`OjasError::Unsupported`].
     pub fn new(budget: Budget) -> Result<Self, OjasError> {
@@ -299,6 +473,7 @@ impl MetalBackend {
             link,
             budget,
             numerics: Numerics::Fast,
+            bf16_accum_override: None,
         })
     }
 
@@ -342,14 +517,17 @@ impl MetalBackend {
         self
     }
 
-    /// Configure this backend's device to run matmul, linear, convolution,
+    /// Return a cloned handle configured to run matmul, linear, convolution,
     /// attention forward, per-head gate and gradient/bias reductions with true
     /// bf16 accumulation (`enabled == true`) or f32 accumulation
-    /// (`enabled == false`), and return a cloned handle. Attention backward is
-    /// not among them: it refuses under this mode with `OjasError::Unsupported`.
+    /// (`enabled == false`), without mutating sibling handles or the shared
+    /// device link. Under [`Numerics::Exact`], [`Self::bf16_accumulation`]
+    /// always returns `false`. Attention backward is not among them: it refuses
+    /// under this mode with `OjasError::Unsupported`.
     pub fn with_bf16_accumulation(&self, enabled: bool) -> Self {
-        self.link.set_bf16_accumulation(enabled);
-        self.clone()
+        let mut handle = self.clone();
+        handle.bf16_accum_override = Some(enabled);
+        handle
     }
 
     /// Enable or disable true bf16 accumulation on this backend's device link.
@@ -358,8 +536,16 @@ impl MetalBackend {
     }
 
     /// Whether this backend runs with true bf16 accumulation.
+    ///
+    /// Always `false` under [`Numerics::Exact`]; otherwise uses this handle's
+    /// [`Self::with_bf16_accumulation`] override if set, falling back to the
+    /// shared device link setting.
     pub fn bf16_accumulation(&self) -> bool {
-        self.link.bf16_accumulation()
+        if self.numerics == Numerics::Exact {
+            return false;
+        }
+        self.bf16_accum_override
+            .unwrap_or_else(|| self.link.bf16_accumulation())
     }
 
     /// Select the input precision for Metal TensorOps attention kernels
@@ -376,7 +562,11 @@ impl MetalBackend {
     }
 
     /// Current input precision for Metal TensorOps attention kernels.
+    /// Always [`AttentionPrecision::F32`] under [`Numerics::Exact`].
     pub fn attention_precision(&self) -> AttentionPrecision {
+        if self.numerics == Numerics::Exact {
+            return AttentionPrecision::F32;
+        }
         self.link.attention_precision()
     }
 
@@ -641,7 +831,7 @@ impl MetalBackend {
 
     /// The fewest threadgroups (32 query rows of a plane each) a non-causal,
     /// unwindowed call with no key lengths and no bias, at a head dim in
-    /// `FLASH_CROSS_HEAD_DIMS` (32, 64, 128, 256), must launch for the
+    /// `FLASH_CROSS_HEAD_DIMS` (16, 32, 64, 128, 256), must launch for the
     /// dispatcher to run it on the flash kernel (`FLASH_MIN_GROUPS`; with a
     /// bias the floor is `FLASH_MIN_GROUPS_WITH_BIAS`); fewer stays on split-K or the scalar kernel.
     /// The routing test pins both sides of it. Not a stable API.
@@ -701,8 +891,14 @@ impl MetalBackend {
         let dims = conv2d_forward_dims(input, weight, bias, params)?;
         refuse_unsupported_conv2d(OP, &dims)?;
         let geom = conv_geom(OP, &dims)?;
+        let lane = self.lane_of(input, weight);
         // One read of the mode: the route and its charge must agree.
-        let mode = self.conv2d_tensorops();
+        // Fixed-order exact convolutions never take the TensorOps route.
+        let mode = if lane == Lane::FixedOrder {
+            Conv2dTensorOps::Off
+        } else {
+            self.conv2d_tensorops()
+        };
         let tops_elems = if dims.params.groups > 1 {
             None
         } else {
@@ -730,7 +926,6 @@ impl MetalBackend {
             };
             conv2d_fits(OP, &dims, route)?;
         }
-        let lane = self.lane_of(input, weight);
         let (input, weight) = (self.widened(input)?, self.widened(weight)?);
         let bias = bias.map(|b| self.widened(b)).transpose()?;
         let (x, w) = (self.f32(OP, &input)?, self.f32(OP, &weight)?);
@@ -1053,6 +1248,7 @@ impl MetalBackend {
             link: Arc::clone(&self.link),
             budget,
             numerics: self.numerics,
+            bf16_accum_override: self.bf16_accum_override,
         }
     }
 
@@ -2200,8 +2396,9 @@ enum AttnKernel {
 const FLASH_ROWS_PER_GROUP: u32 = 32;
 
 /// The fewest threadgroups a call must launch before single-pass TensorOps
-/// skips split-K partitioning.
-const FLASH_MIN_GROUPS: u64 = XATTN_TARGET_GROUPS;
+/// skips split-K partitioning. Calibrated to 56 from the short-Q sweep in
+/// `bench/results/2026-10-27-attention-mpp/a-at3g/attempt-{3,4}.txt`.
+const FLASH_MIN_GROUPS: u64 = 56;
 
 /// Threadgroups the unified TensorOps forward launches for `g`: 32 query rows
 /// of each of the `bh` planes per group.
@@ -2427,6 +2624,10 @@ impl BackendCore for MetalBackend {
 
     fn numerics(&self) -> Numerics {
         self.numerics
+    }
+
+    fn capabilities(&self) -> BackendCapabilities {
+        Self::capabilities_for(self.numerics, self.conv2d_tensorops())
     }
 
     /// Wait for every op recorded on this backend (by any clone, on any
@@ -4394,11 +4595,12 @@ impl BackendModule for MetalBackend {
 
     /// Fused `x @ W^T + bias` for a `[out]` bias: on
     /// `matmul2d_tensorops_nt_bf16_f32_bias` when running on TensorOps under
-    /// Bf16 lane, on `ojas_gemm_bf16_accum` when running with bf16
-    /// accumulation, and on the exact-f32 GEMM plus an in-place bias pass
-    /// (`ojas_bias_rows`, bit for bit the composed ops) under the f32 lane.
-    /// Any other bias shape runs `linear_forward` then
-    /// `broadcast_add_forward`.
+    /// Bf16 lane, on `matmul2d_tensorops_nt_f32_exact_bias` when running on
+    /// TensorOps under the exact-f32 lane, on `ojas_gemm_bf16_accum` when
+    /// running with bf16 accumulation, and on the GEMM plus an in-place bias
+    /// pass (`ojas_bias_rows`, bit for bit the composed ops) on non-TensorOps
+    /// devices or under `Numerics::Exact`. Any other bias shape runs
+    /// `linear_forward` then `broadcast_add_forward`.
     fn linear_bias_forward(
         &self,
         input: &Tensor,
@@ -4731,6 +4933,15 @@ impl BackendModule for MetalBackend {
             Reply::Done => Ok(()),
             other => Err(metal_err(format!("{OP}: device returned {other:?}"))),
         }
+    }
+
+    fn adamw_step_batch(
+        &self,
+        entries: &mut [ojas_core::AdamWBatchEntry<'_>],
+        step: u64,
+        grad_scale: f32,
+    ) -> Result<(), OjasError> {
+        ojas_core::adamw_step_batch_via_scale_grad(self, entries, step, grad_scale)
     }
 
     fn muon_ns5_step(
@@ -5202,8 +5413,8 @@ mod tests {
         assert_eq!(
             named,
             [
-                ("backend.rs".to_string(), 1),
-                ("device.rs".to_string(), 8),
+                ("backend.rs".to_string(), 2),
+                ("device.rs".to_string(), 9),
                 ("link.rs".to_string(), 2),
             ],
             "FixedOrder is named in new places: is it a new route? update the docs"

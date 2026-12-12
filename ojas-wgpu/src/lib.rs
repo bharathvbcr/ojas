@@ -11,13 +11,18 @@
 //! Every path here opens its device through [`WgpuContext`], so the adapter
 //! policy and the error capture are one implementation.
 
-#![forbid(unsafe_code)]
+// Narrow unsafe exemption (docs/pytorch-parity-plan.md): only the single
+// `wgpu::ExperimentalFeatures::enabled()` call in `context.rs` (behind the
+// opt-in `coop-matrix` feature) is permitted to opt out of this lint.
+#![deny(unsafe_code)]
 
 mod backend;
 mod context;
 mod memory;
 
-pub use backend::{WgpuBackend, WGPU_TOPK_MAX_K};
+pub use backend::{
+    GdnWgpuKernel, WgpuBackend, GDN_WGPU_PRODUCTION, WGPU_SUPPORTED_OPS, WGPU_TOPK_MAX_K,
+};
 pub use context::{
     drop_stats, CacheStats, DropStats, WgpuBuffer, WgpuContext, ALLOW_CPU_ADAPTER_ENV,
     BIND_CACHE_CAP, DROP_WAIT, FLUSH_AT, MAX_ELEMENTS, MAX_PARKED_DROPS, PARAM_SLOTS,

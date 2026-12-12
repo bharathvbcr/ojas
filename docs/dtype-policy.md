@@ -8,6 +8,8 @@ This document formalizes numeric types, precision transitions, and epsilon const
 
 ```mermaid
 flowchart TD
+    accTitle: Numeric precision domains and data flow across ojas
+    accDescr: Maps f32 default storage and compute, optional bf16 autocast, Muon NS5, and Metal accumulation modes, u32 token IDs and shape metadata, and f64 offline verification oracles and AdamW step scalars.
     subgraph F32Domain["f32 Single Precision (Default Engine Storage & Compute)"]
         Params["Model Parameters (Weights & Biases)"]
         Acts["Layer Activations & Hidden States"]
@@ -82,6 +84,8 @@ ojas defines three distinct epsilon constants for numerical stability. They repr
 
 ```mermaid
 flowchart LR
+    accTitle: Distinct epsilon constants across ojas operators
+    accDescr: Separates RMS_NORM_EPS at 1e-6, ADAMW_EPS at 1e-8 outside the square root, and CLIP_GRAD_NORM_EPS at 1e-6 to emphasize that each constant has a distinct physical role and is never interchangeable.
     E1["RMS_NORM_EPS = 1e-6\n(Denominator Variance Regularizer)"]
     E2["ADAMW_EPS = 1e-8\n(Second Moment Floor, Outside Sqrt)"]
     E3["CLIP_GRAD_NORM_EPS = 1e-6\n(Gradient Norm Denominator Offset)"]

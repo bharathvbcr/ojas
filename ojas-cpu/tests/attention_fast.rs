@@ -1,4 +1,4 @@
-//! Causal SDPA under `Numerics::Fast`, where more than 256 positions take the
+//! Causal SDPA under `Numerics::Fast`, where more than 64 positions take the
 //! blocked GEMM kernel (`ojas-cpu/src/attn/flash.rs`): parity with `Exact`
 //! and with an f64 reference, thread-count invariance, refusal of NaN and
 //! infinity before any budget charge, and a budget that is taken before the
@@ -202,10 +202,12 @@ const PER_SCORE: f64 = 2e-7;
 const TOL_EXACT_F64: f64 = 4e-6;
 /// Where summation rather than score rounding dominates (scores within
 /// [`NO_WORSE_MAX_SCORE`]), Fast may be less accurate than Exact by at most
-/// this much (relative to the f64 magnitude); measured at most 8e-8. With
-/// peaked scores both sit at the rounding floor (Fast 5.7e-6, Exact 4.2e-6
-/// at `[2, 3, 300, 128]`, scores up to 30) and only the bound above holds.
-const NO_WORSE: f64 = 2e-7;
+/// this much (relative to the f64 magnitude); chunked Exact accumulation
+/// reduces Exact's own drift to ~5.0e-7 while Fast blocked GEMM sits at
+/// ~1.0e-6 at `[1, 1, 256, 128]` (still well within `TOL_F64 = 2e-6`). With
+/// peaked scores both sit at the rounding floor (Fast 5.7e-6, Exact 4.2e-6 at
+/// `[2, 3, 300, 128]`, scores up to 30) and only the bound above holds.
+const NO_WORSE: f64 = 7e-7;
 const NO_WORSE_MAX_SCORE: f64 = 4.0;
 /// Bound for Fast against Exact, relative to the largest Exact magnitude:
 /// the bound `numerics.rs` states for attention, over the lengths it covers
@@ -221,7 +223,7 @@ fn fast_matches_exact_and_f64_across_the_kernel_cutoff() {
     let exact = backend(18, Numerics::Exact);
     let mut cases: Vec<Fixture> = Vec::new();
     let mut seed = 0xa77e_0000u64;
-    for &time in &[1usize, 17, 255, 256, 257, 1024] {
+    for &time in &[1usize, 17, 64, 65, 255, 256, 257, 1024] {
         for &dim in &[64usize, 128] {
             for &heads in &[1usize, 12] {
                 seed += 1;
