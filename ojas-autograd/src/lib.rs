@@ -30,16 +30,20 @@
 #![forbid(unsafe_code)]
 
 mod optim;
+mod rnn;
 mod tape;
 mod tiny;
 
 pub use optim::{AdamW, GradInput};
-pub use tape::{Grad, Tape, Var};
+pub use rnn::{GruCell, LstmCell, RnnCell};
+pub use tape::{CustomOp, FnCustomOp, Grad, Tape, Var};
 pub use tiny::{reduce_micrograds, TinyTrain, TokenBatch};
 
 /// Curated user-facing types and gradcheck helpers for `ojas-autograd`.
 pub mod prelude {
-    pub use crate::{central_diff, gradients_match, Tape, Var};
+    pub use crate::{
+        central_diff, gradients_match, CustomOp, FnCustomOp, GruCell, LstmCell, RnnCell, Tape, Var,
+    };
 }
 
 use ojas_core::OjasError;

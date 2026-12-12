@@ -2747,6 +2747,12 @@ impl Worker {
                     };
                     catch_unwind(AssertUnwindSafe(|| fold.fold(index, window)))
                 }
+                D::F64 | D::I32 | D::I64 | D::U8 | D::Bool => {
+                    return Err(OjasError::Unsupported {
+                        op: "MetalBackend::lend_host",
+                        detail: format!("lend_host does not support {dtype:?}"),
+                    });
+                }
             };
             match folded {
                 Ok(Ok(())) => {}

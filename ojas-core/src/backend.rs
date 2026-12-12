@@ -1984,6 +1984,25 @@ pub trait BackendFloat: BackendModule {
         let _ = (mask, grad_output);
         Err(unsupported_op(self.id(), "dropout_backward"))
     }
+
+    /// General matrix multiplication `[..., M, K] @ [..., K, N] -> [..., M, N]`
+    /// with broadcastable leading batch axes. [`crate::matmul_forward_dims`] validates.
+    fn matmul_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
+        let _ = (a, b);
+        Err(unsupported_op(self.id(), "matmul_forward"))
+    }
+
+    /// Gradient of [`Self::matmul_forward`] w.r.t. `(a, b)`.
+    /// [`crate::matmul_backward_dims`] validates.
+    fn matmul_backward(
+        &self,
+        a: &Tensor,
+        b: &Tensor,
+        grad_output: &Tensor,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        let _ = (a, b, grad_output);
+        Err(unsupported_op(self.id(), "matmul_backward"))
+    }
 }
 /// Row reductions that return integer ids.
 pub trait BackendInt: BackendCore {
@@ -3345,6 +3364,65 @@ pub trait BackendModule: BackendCore {
         let _ = (pred, target, delta);
         Err(unsupported_op(self.id(), "huber_loss_backward"))
     }
+
+    /// 3D convolution over `NCDHW` `input`, `weight` `[C_out, C_in/groups, kD, kH, kW]`,
+    /// and optional `bias` `[C_out]`. [`crate::conv3d_forward_dims`] validates.
+    fn conv3d_forward(
+        &self,
+        input: &Tensor,
+        weight: &Tensor,
+        bias: Option<&Tensor>,
+        params: crate::Conv3dParams,
+    ) -> Result<Tensor, OjasError> {
+        let _ = (input, weight, bias, params);
+        Err(unsupported_op(self.id(), "conv3d_forward"))
+    }
+
+    /// Gradient of [`Self::conv3d_forward`] w.r.t. input, weight, and optional bias.
+    /// [`crate::conv3d_backward_dims`] validates.
+    fn conv3d_backward(
+        &self,
+        input: &Tensor,
+        weight: &Tensor,
+        has_bias: bool,
+        grad_output: &Tensor,
+        params: crate::Conv3dParams,
+    ) -> Result<ConvGrad, OjasError> {
+        let _ = (input, weight, has_bias, grad_output, params);
+        Err(unsupported_op(self.id(), "conv3d_backward"))
+    }
+
+    /// Scalar `[1]` binary cross-entropy loss
+    /// `-mean(target * ln(pred) + (1 - target) * ln(1 - pred))`.
+    /// [`crate::bce_loss_forward_dims`] validates.
+    fn bce_loss_forward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
+        let _ = (pred, target);
+        Err(unsupported_op(self.id(), "bce_loss_forward"))
+    }
+
+    /// Gradient of BCE loss w.r.t. `pred`. [`crate::bce_loss_backward_dims`] validates.
+    fn bce_loss_backward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
+        let _ = (pred, target);
+        Err(unsupported_op(self.id(), "bce_loss_backward"))
+    }
+
+    /// Scalar `[1]` KL divergence loss `mean(target * (ln(target) - log_pred))`.
+    /// [`crate::kl_div_loss_forward_dims`] validates.
+    fn kl_div_loss_forward(&self, log_pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
+        let _ = (log_pred, target);
+        Err(unsupported_op(self.id(), "kl_div_loss_forward"))
+    }
+
+    /// Gradient of KL divergence loss w.r.t. `log_pred`: `-target / N`.
+    /// [`crate::kl_div_loss_backward_dims`] validates.
+    fn kl_div_loss_backward(
+        &self,
+        log_pred: &Tensor,
+        target: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        let _ = (log_pred, target);
+        Err(unsupported_op(self.id(), "kl_div_loss_backward"))
+    }
 }
 
 /// Nanolab-default training ops.
@@ -3537,12 +3615,20 @@ macro_rules! with_backend_methods {
             op fn log_backward(&self, input: &$crate::Tensor, grad_output: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn dropout_forward(&self, input: &$crate::Tensor, p: f32, seed: u64, stream: u64) -> Result<($crate::Tensor, $crate::Tensor), $crate::OjasError>;
             op fn dropout_backward(&self, mask: &$crate::Tensor, grad_output: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn matmul_forward(&self, a: &$crate::Tensor, b: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn matmul_backward(&self, a: &$crate::Tensor, b: &$crate::Tensor, grad_output: &$crate::Tensor) -> Result<($crate::Tensor, $crate::Tensor), $crate::OjasError>;
             op fn mse_loss_forward(&self, pred: &$crate::Tensor, target: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn mse_loss_backward(&self, pred: &$crate::Tensor, target: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn l1_loss_forward(&self, pred: &$crate::Tensor, target: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn l1_loss_backward(&self, pred: &$crate::Tensor, target: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn huber_loss_forward(&self, pred: &$crate::Tensor, target: &$crate::Tensor, delta: f32) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn huber_loss_backward(&self, pred: &$crate::Tensor, target: &$crate::Tensor, delta: f32) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn conv3d_forward(&self, input: &$crate::Tensor, weight: &$crate::Tensor, bias: Option<&$crate::Tensor>, params: $crate::Conv3dParams) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn conv3d_backward(&self, input: &$crate::Tensor, weight: &$crate::Tensor, has_bias: bool, grad_output: &$crate::Tensor, params: $crate::Conv3dParams) -> Result<$crate::ConvGrad, $crate::OjasError>;
+            op fn bce_loss_forward(&self, pred: &$crate::Tensor, target: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn bce_loss_backward(&self, pred: &$crate::Tensor, target: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn kl_div_loss_forward(&self, log_pred: &$crate::Tensor, target: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn kl_div_loss_backward(&self, log_pred: &$crate::Tensor, target: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn linear_cross_entropy_mean(&self, input: &$crate::Tensor, weight: &$crate::Tensor, targets: &$crate::Tensor, ignore_index: Option<u32>, chunk: $crate::CeChunk, grads: $crate::CeGrads) -> Result<$crate::LinearCe, $crate::OjasError>;
             op fn cached_attention_forward(&self, q: &$crate::Tensor, k_cache: &$crate::Tensor, v_cache: &$crate::Tensor, kv_len: usize, window: Option<usize>) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn kv_cache_write(&self, cache: &mut $crate::Tensor, src: &$crate::Tensor, at: usize) -> Result<(), $crate::OjasError>;
@@ -3715,6 +3801,8 @@ macro_rules! emit_in_group {
     (float, log_backward, $($then:tt)*) => { $($then)* };
     (float, dropout_forward, $($then:tt)*) => { $($then)* };
     (float, dropout_backward, $($then:tt)*) => { $($then)* };
+    (float, matmul_forward, $($then:tt)*) => { $($then)* };
+    (float, matmul_backward, $($then:tt)*) => { $($then)* };
     (int, argmax_rows, $($then:tt)*) => { $($then)* };
     (int, topk_rows, $($then:tt)*) => { $($then)* };
     (module, embedding_forward, $($then:tt)*) => { $($then)* };
@@ -3791,6 +3879,12 @@ macro_rules! emit_in_group {
     (module, l1_loss_backward, $($then:tt)*) => { $($then)* };
     (module, huber_loss_forward, $($then:tt)*) => { $($then)* };
     (module, huber_loss_backward, $($then:tt)*) => { $($then)* };
+    (module, conv3d_forward, $($then:tt)*) => { $($then)* };
+    (module, conv3d_backward, $($then:tt)*) => { $($then)* };
+    (module, bce_loss_forward, $($then:tt)*) => { $($then)* };
+    (module, bce_loss_backward, $($then:tt)*) => { $($then)* };
+    (module, kl_div_loss_forward, $($then:tt)*) => { $($then)* };
+    (module, kl_div_loss_backward, $($then:tt)*) => { $($then)* };
     // A method of another group emits nothing. One arm per known group, so
     // a misspelled target group falls through to the `compile_error!` below
     // instead of silently emitting nothing for every method.
@@ -4904,12 +4998,20 @@ pub(crate) mod tests {
             op(backend.log_backward(&t, &t)),
             op(backend.dropout_forward(&t, 0.1, 1, 2)),
             op(backend.dropout_backward(&t, &t)),
+            op(backend.matmul_forward(&t, &t)),
+            op(backend.matmul_backward(&t, &t, &t)),
             op(backend.mse_loss_forward(&t, &t)),
             op(backend.mse_loss_backward(&t, &t)),
             op(backend.l1_loss_forward(&t, &t)),
             op(backend.l1_loss_backward(&t, &t)),
             op(backend.huber_loss_forward(&t, &t, 1.0)),
             op(backend.huber_loss_backward(&t, &t, 1.0)),
+            op(backend.conv3d_forward(&t, &t, None, crate::Conv3dParams::new())),
+            op(backend.conv3d_backward(&t, &t, false, &t, crate::Conv3dParams::new())),
+            op(backend.bce_loss_forward(&t, &t)),
+            op(backend.bce_loss_backward(&t, &t)),
+            op(backend.kl_div_loss_forward(&t, &t)),
+            op(backend.kl_div_loss_backward(&t, &t)),
             op(backend.linear_cross_entropy_mean(&t, &t, &t, None, chunk, CeGrads::BOTH)),
             op(backend.cached_attention_forward(&t, &t, &t, 1, None)),
             op(backend.kv_cache_write(&mut m, &t, 0)),
@@ -5049,12 +5151,20 @@ pub(crate) mod tests {
             "log_backward",
             "dropout_forward",
             "dropout_backward",
+            "matmul_forward",
+            "matmul_backward",
             "mse_loss_forward",
             "mse_loss_backward",
             "l1_loss_forward",
             "l1_loss_backward",
             "huber_loss_forward",
             "huber_loss_backward",
+            "conv3d_forward",
+            "conv3d_backward",
+            "bce_loss_forward",
+            "bce_loss_backward",
+            "kl_div_loss_forward",
+            "kl_div_loss_backward",
             "linear_cross_entropy_mean",
             "cached_attention_forward",
             "kv_cache_write",
@@ -5206,6 +5316,8 @@ pub(crate) mod tests {
                     "log_backward",
                     "dropout_forward",
                     "dropout_backward",
+                    "matmul_forward",
+                    "matmul_backward",
                 ],
             ),
             ("BackendInt", &["argmax_rows", "topk_rows"]),
@@ -5286,6 +5398,12 @@ pub(crate) mod tests {
                     "l1_loss_backward",
                     "huber_loss_forward",
                     "huber_loss_backward",
+                    "conv3d_forward",
+                    "conv3d_backward",
+                    "bce_loss_forward",
+                    "bce_loss_backward",
+                    "kl_div_loss_forward",
+                    "kl_div_loss_backward",
                 ],
             ),
         ];
@@ -5744,6 +5862,39 @@ pub(crate) mod tests {
         refused(
             backend.huber_loss_backward(&x, &x, 1.0).map(drop),
             "huber_loss_backward",
+        );
+        refused(backend.matmul_forward(&x, &x).map(drop), "matmul_forward");
+        refused(
+            backend.matmul_backward(&x, &x, &x).map(drop),
+            "matmul_backward",
+        );
+        refused(
+            backend
+                .conv3d_forward(&x, &x, None, crate::Conv3dParams::new())
+                .map(drop),
+            "conv3d_forward",
+        );
+        refused(
+            backend
+                .conv3d_backward(&x, &x, false, &x, crate::Conv3dParams::new())
+                .map(drop),
+            "conv3d_backward",
+        );
+        refused(
+            backend.bce_loss_forward(&x, &x).map(drop),
+            "bce_loss_forward",
+        );
+        refused(
+            backend.bce_loss_backward(&x, &x).map(drop),
+            "bce_loss_backward",
+        );
+        refused(
+            backend.kl_div_loss_forward(&x, &x).map(drop),
+            "kl_div_loss_forward",
+        );
+        refused(
+            backend.kl_div_loss_backward(&x, &x).map(drop),
+            "kl_div_loss_backward",
         );
     }
 

@@ -341,6 +341,18 @@ pub fn call<B: Backend + ?Sized>(b: &B, name: &str) -> Option<Result<(), OjasErr
         "l1_loss_backward" => b.l1_loss_backward(&t, &t).map(|_| ()),
         "huber_loss_forward" => b.huber_loss_forward(&t, &t, 1.0).map(|_| ()),
         "huber_loss_backward" => b.huber_loss_backward(&t, &t, 1.0).map(|_| ()),
+        "matmul_forward" => b.matmul_forward(&t, &t).map(|_| ()),
+        "matmul_backward" => b.matmul_backward(&t, &t, &t).map(|_| ()),
+        "conv3d_forward" => b
+            .conv3d_forward(&t, &t, None, ojas_core::Conv3dParams::new())
+            .map(|_| ()),
+        "conv3d_backward" => b
+            .conv3d_backward(&t, &t, false, &t, ojas_core::Conv3dParams::new())
+            .map(|_| ()),
+        "bce_loss_forward" => b.bce_loss_forward(&t, &t).map(|_| ()),
+        "bce_loss_backward" => b.bce_loss_backward(&t, &t).map(|_| ()),
+        "kl_div_loss_forward" => b.kl_div_loss_forward(&t, &t).map(|_| ()),
+        "kl_div_loss_backward" => b.kl_div_loss_backward(&t, &t).map(|_| ()),
         "linear_cross_entropy_mean" => b
             .linear_cross_entropy_mean(
                 &t,

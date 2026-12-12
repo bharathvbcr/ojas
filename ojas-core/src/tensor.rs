@@ -253,6 +253,11 @@ enum HostData {
     U32(Vec<u32>),
     /// `Bf16` and `F16` bits; the tensor's dtype says which.
     Half(Vec<u16>),
+    F64(Vec<f64>),
+    I32(Vec<i32>),
+    I64(Vec<i64>),
+    U8(Vec<u8>),
+    Bool(Vec<bool>),
 }
 
 impl HostData {
@@ -261,6 +266,11 @@ impl HostData {
             HostData::F32(v) => v.len() * 4,
             HostData::U32(v) => v.len() * 4,
             HostData::Half(v) => v.len() * 2,
+            HostData::F64(v) => v.len() * 8,
+            HostData::I32(v) => v.len() * 4,
+            HostData::I64(v) => v.len() * 8,
+            HostData::U8(v) => v.len(),
+            HostData::Bool(v) => v.len(),
         }
     }
 
@@ -270,6 +280,11 @@ impl HostData {
             DType::F32 => HostData::F32(try_zeroed_vec(n)?),
             DType::U32 => HostData::U32(try_zeroed_vec(n)?),
             DType::Bf16 | DType::F16 => HostData::Half(try_zeroed_vec(n)?),
+            DType::F64 => HostData::F64(try_zeroed_vec(n)?),
+            DType::I32 => HostData::I32(try_zeroed_vec(n)?),
+            DType::I64 => HostData::I64(try_zeroed_vec(n)?),
+            DType::U8 => HostData::U8(try_zeroed_vec(n)?),
+            DType::Bool => HostData::Bool(try_zeroed_vec(n)?),
         })
     }
 
@@ -281,6 +296,11 @@ impl HostData {
             DType::F32 => HostData::F32(try_empty_vec(n)?),
             DType::U32 => HostData::U32(try_empty_vec(n)?),
             DType::Bf16 | DType::F16 => HostData::Half(try_empty_vec(n)?),
+            DType::F64 => HostData::F64(try_empty_vec(n)?),
+            DType::I32 => HostData::I32(try_empty_vec(n)?),
+            DType::I64 => HostData::I64(try_empty_vec(n)?),
+            DType::U8 => HostData::U8(try_empty_vec(n)?),
+            DType::Bool => HostData::Bool(try_empty_vec(n)?),
         })
     }
 
@@ -301,6 +321,24 @@ impl HostData {
                 let (halves, _) = bytes.as_chunks::<2>();
                 v.extend(halves.iter().map(|h| endian.u16(*h)));
             }
+            HostData::F64(v) => {
+                let (words, _) = bytes.as_chunks::<8>();
+                v.extend(words.iter().map(|w| f64::from_bits(endian.u64(*w))));
+            }
+            HostData::I32(v) => {
+                let (words, _) = bytes.as_chunks::<4>();
+                v.extend(words.iter().map(|w| endian.u32(*w) as i32));
+            }
+            HostData::I64(v) => {
+                let (words, _) = bytes.as_chunks::<8>();
+                v.extend(words.iter().map(|w| endian.u64(*w) as i64));
+            }
+            HostData::U8(v) => {
+                v.extend_from_slice(bytes);
+            }
+            HostData::Bool(v) => {
+                v.extend(bytes.iter().map(|&b| b != 0));
+            }
         }
     }
 }
@@ -312,6 +350,13 @@ enum Endian {
 }
 
 impl Endian {
+    fn u64(self, b: [u8; 8]) -> u64 {
+        match self {
+            Endian::Native => u64::from_ne_bytes(b),
+            Endian::Little => u64::from_le_bytes(b),
+        }
+    }
+
     fn u32(self, b: [u8; 4]) -> u32 {
         match self {
             Endian::Native => u32::from_ne_bytes(b),
@@ -505,6 +550,11 @@ impl Tensor {
                 };
                 v.fill(bits);
             }
+            HostData::F64(v) => v.fill(1.0),
+            HostData::I32(v) => v.fill(1),
+            HostData::I64(v) => v.fill(1),
+            HostData::U8(v) => v.fill(1),
+            HostData::Bool(v) => v.fill(true),
         }
         Ok(tensor)
     }
@@ -696,10 +746,287 @@ impl Tensor {
         Ok(tensor)
     }
 
+    /// Contiguous `F16` tensor from raw IEEE-754 binary16 bits.
+    pub fn from_f16_bits(
+        bits: &[u16],
+        shape: &[usize],
+        budget: &Budget,
+    ) -> Result<Self, OjasError> {
+        const OP: &str = "Tensor::from_f16_bits";
+        let n = crate::checked_product(OP, shape)?;
+        if bits.len() != n {
+            return Err(OjasError::Shape {
+                op: OP,
+                detail: format!("data len {} != shape product {n}", bits.len()),
+            });
+        }
+        let mut tensor = Self::zeros(shape, DType::F16, budget)?;
+        tensor.f16_slice_mut()?.copy_from_slice(bits);
+        Ok(tensor)
+    }
+
+    /// Contiguous `F64` host tensor from `data`.
+    pub fn from_f64(data: &[f64], shape: &[usize], budget: &Budget) -> Result<Self, OjasError> {
+        const OP: &str = "Tensor::from_f64";
+        let n = crate::checked_product(OP, shape)?;
+        if data.len() != n {
+            return Err(OjasError::Shape {
+                op: OP,
+                detail: format!("data len {} != shape product {n}", data.len()),
+            });
+        }
+        let mut tensor = Self::zeros(shape, DType::F64, budget)?;
+        match tensor.host_data_mut(OP)? {
+            HostData::F64(v) => v.copy_from_slice(data),
+            _ => return Err(storage_mismatch(OP, DType::F64)),
+        }
+        Ok(tensor)
+    }
+
+    /// Contiguous `I32` host tensor from `data`.
+    pub fn from_i32(data: &[i32], shape: &[usize], budget: &Budget) -> Result<Self, OjasError> {
+        const OP: &str = "Tensor::from_i32";
+        let n = crate::checked_product(OP, shape)?;
+        if data.len() != n {
+            return Err(OjasError::Shape {
+                op: OP,
+                detail: format!("data len {} != shape product {n}", data.len()),
+            });
+        }
+        let mut tensor = Self::zeros(shape, DType::I32, budget)?;
+        match tensor.host_data_mut(OP)? {
+            HostData::I32(v) => v.copy_from_slice(data),
+            _ => return Err(storage_mismatch(OP, DType::I32)),
+        }
+        Ok(tensor)
+    }
+
+    /// Contiguous `I64` host tensor from `data`.
+    pub fn from_i64(data: &[i64], shape: &[usize], budget: &Budget) -> Result<Self, OjasError> {
+        const OP: &str = "Tensor::from_i64";
+        let n = crate::checked_product(OP, shape)?;
+        if data.len() != n {
+            return Err(OjasError::Shape {
+                op: OP,
+                detail: format!("data len {} != shape product {n}", data.len()),
+            });
+        }
+        let mut tensor = Self::zeros(shape, DType::I64, budget)?;
+        match tensor.host_data_mut(OP)? {
+            HostData::I64(v) => v.copy_from_slice(data),
+            _ => return Err(storage_mismatch(OP, DType::I64)),
+        }
+        Ok(tensor)
+    }
+
+    /// Contiguous `U8` host tensor from `data`.
+    pub fn from_u8(data: &[u8], shape: &[usize], budget: &Budget) -> Result<Self, OjasError> {
+        const OP: &str = "Tensor::from_u8";
+        let n = crate::checked_product(OP, shape)?;
+        if data.len() != n {
+            return Err(OjasError::Shape {
+                op: OP,
+                detail: format!("data len {} != shape product {n}", data.len()),
+            });
+        }
+        let mut tensor = Self::zeros(shape, DType::U8, budget)?;
+        match tensor.host_data_mut(OP)? {
+            HostData::U8(v) => v.copy_from_slice(data),
+            _ => return Err(storage_mismatch(OP, DType::U8)),
+        }
+        Ok(tensor)
+    }
+
+    /// Contiguous `Bool` host tensor from `data`.
+    pub fn from_bool(data: &[bool], shape: &[usize], budget: &Budget) -> Result<Self, OjasError> {
+        const OP: &str = "Tensor::from_bool";
+        let n = crate::checked_product(OP, shape)?;
+        if data.len() != n {
+            return Err(OjasError::Shape {
+                op: OP,
+                detail: format!("data len {} != shape product {n}", data.len()),
+            });
+        }
+        let mut tensor = Self::zeros(shape, DType::Bool, budget)?;
+        match tensor.host_data_mut(OP)? {
+            HostData::Bool(v) => v.copy_from_slice(data),
+            _ => return Err(storage_mismatch(OP, DType::Bool)),
+        }
+        Ok(tensor)
+    }
+
     /// The contiguous `F32` window, borrowed. Refusals, in order: dtype,
     /// placement, layout, window bounds.
     pub fn f32_slice(&self) -> Result<&[f32], OjasError> {
         self.f32_window("Tensor::f32_slice")
+    }
+
+    /// The contiguous `F16` window as raw bits, borrowed.
+    pub fn f16_slice(&self) -> Result<&[u16], OjasError> {
+        const OP: &str = "Tensor::f16_slice";
+        self.expect_dtype(OP, DType::F16)?;
+        let w = self.host_window(OP)?;
+        match self.host_data(OP)? {
+            HostData::Half(v) => Ok(&v[w.start..w.start + w.len]),
+            _ => Err(storage_mismatch(OP, self.dtype)),
+        }
+    }
+
+    /// The contiguous `F16` window as raw bits, mutable.
+    pub fn f16_slice_mut(&mut self) -> Result<&mut [u16], OjasError> {
+        const OP: &str = "Tensor::f16_slice_mut";
+        self.expect_dtype(OP, DType::F16)?;
+        let w = self.host_window(OP)?;
+        let dtype = self.dtype;
+        match self.host_data_mut(OP)? {
+            HostData::Half(v) => Ok(&mut v[w.start..w.start + w.len]),
+            _ => Err(storage_mismatch(OP, dtype)),
+        }
+    }
+
+    /// The contiguous `F64` window, borrowed.
+    pub fn f64_slice(&self) -> Result<&[f64], OjasError> {
+        const OP: &str = "Tensor::f64_slice";
+        self.expect_dtype(OP, DType::F64)?;
+        let w = self.host_window(OP)?;
+        match self.host_data(OP)? {
+            HostData::F64(v) => Ok(&v[w.start..w.start + w.len]),
+            _ => Err(storage_mismatch(OP, self.dtype)),
+        }
+    }
+
+    /// The contiguous `I32` window, borrowed.
+    pub fn i32_slice(&self) -> Result<&[i32], OjasError> {
+        const OP: &str = "Tensor::i32_slice";
+        self.expect_dtype(OP, DType::I32)?;
+        let w = self.host_window(OP)?;
+        match self.host_data(OP)? {
+            HostData::I32(v) => Ok(&v[w.start..w.start + w.len]),
+            _ => Err(storage_mismatch(OP, self.dtype)),
+        }
+    }
+
+    /// The contiguous `I64` window, borrowed.
+    pub fn i64_slice(&self) -> Result<&[i64], OjasError> {
+        const OP: &str = "Tensor::i64_slice";
+        self.expect_dtype(OP, DType::I64)?;
+        let w = self.host_window(OP)?;
+        match self.host_data(OP)? {
+            HostData::I64(v) => Ok(&v[w.start..w.start + w.len]),
+            _ => Err(storage_mismatch(OP, self.dtype)),
+        }
+    }
+
+    /// The contiguous `U8` window, borrowed.
+    pub fn u8_slice(&self) -> Result<&[u8], OjasError> {
+        const OP: &str = "Tensor::u8_slice";
+        self.expect_dtype(OP, DType::U8)?;
+        let w = self.host_window(OP)?;
+        match self.host_data(OP)? {
+            HostData::U8(v) => Ok(&v[w.start..w.start + w.len]),
+            _ => Err(storage_mismatch(OP, self.dtype)),
+        }
+    }
+
+    /// The contiguous `Bool` window, borrowed.
+    pub fn bool_slice(&self) -> Result<&[bool], OjasError> {
+        const OP: &str = "Tensor::bool_slice";
+        self.expect_dtype(OP, DType::Bool)?;
+        let w = self.host_window(OP)?;
+        match self.host_data(OP)? {
+            HostData::Bool(v) => Ok(&v[w.start..w.start + w.len]),
+            _ => Err(storage_mismatch(OP, self.dtype)),
+        }
+    }
+
+    /// Materialize a contiguous copy of this host tensor charged to `budget`.
+    ///
+    /// If `self` is already contiguous, returns a cheap clone without
+    /// allocating or charging `budget`. If `self` is a strided host view
+    /// (such as a transpose, slice, or broadcast), reserves the packed byte
+    /// size from `budget` before allocating and copies elements in row-major
+    /// order. Refuses device-placed tensors with [`OjasError::Placement`].
+    pub fn contiguous(&self, budget: &Budget) -> Result<Self, OjasError> {
+        const OP: &str = "Tensor::contiguous";
+        if let Some(backend) = self.device() {
+            return Err(OjasError::Placement {
+                op: OP,
+                expected: None,
+                found: Some(backend),
+            });
+        }
+        if self.is_contiguous()? {
+            return Ok(self.clone());
+        }
+        let n = crate::checked_product(OP, &self.shape)?;
+        let size = self.dtype.size();
+        if !self.byte_offset.is_multiple_of(size) {
+            return Err(OjasError::OutOfRange {
+                op: OP,
+                detail: format!("byte offset {} is not aligned to {size}", self.byte_offset),
+            });
+        }
+        let base_elem = self.byte_offset / size;
+        let shape = &self.shape;
+        let strides = &self.strides;
+        let mut out = Self::zeros(shape, self.dtype, budget)?;
+        let rank = shape.len();
+        let mut coords = vec![0usize; rank];
+
+        macro_rules! pack_strided {
+            ($src:expr, $dst:expr) => {{
+                let src = $src;
+                let dst = $dst;
+                for slot in dst.iter_mut().take(n) {
+                    let mut idx = base_elem;
+                    for d in 0..rank {
+                        let delta = coords[d].checked_mul(strides[d]).ok_or_else(|| {
+                            OjasError::OutOfRange {
+                                op: OP,
+                                detail: "strided index overflow".to_string(),
+                            }
+                        })?;
+                        idx = idx
+                            .checked_add(delta)
+                            .ok_or_else(|| OjasError::OutOfRange {
+                                op: OP,
+                                detail: "strided index overflow".to_string(),
+                            })?;
+                    }
+                    *slot = *src.get(idx).ok_or_else(|| OjasError::OutOfRange {
+                        op: OP,
+                        detail: format!("strided index {idx} out of bounds for len {}", src.len()),
+                    })?;
+                    for d in (0..rank).rev() {
+                        coords[d] += 1;
+                        if coords[d] < shape[d] {
+                            break;
+                        }
+                        coords[d] = 0;
+                    }
+                }
+            }};
+        }
+
+        match (self.host_data(OP)?, out.host_data_mut(OP)?) {
+            (HostData::F32(src), HostData::F32(dst)) => pack_strided!(src, dst),
+            (HostData::U32(src), HostData::U32(dst)) => pack_strided!(src, dst),
+            (HostData::Half(src), HostData::Half(dst)) => pack_strided!(src, dst),
+            (HostData::F64(src), HostData::F64(dst)) => pack_strided!(src, dst),
+            (HostData::I32(src), HostData::I32(dst)) => pack_strided!(src, dst),
+            (HostData::I64(src), HostData::I64(dst)) => pack_strided!(src, dst),
+            (HostData::U8(src), HostData::U8(dst)) => pack_strided!(src, dst),
+            (HostData::Bool(src), HostData::Bool(dst)) => pack_strided!(src, dst),
+            _ => return Err(storage_mismatch(OP, self.dtype)),
+        }
+        Ok(out)
+    }
+
+    /// Return a contiguous host tensor backed by `budget` (zero-copy clone if
+    /// already contiguous), usable whenever a host accessor needs a packed
+    /// window without failing on strided views.
+    pub fn host_window_or_contiguous(&self, budget: &Budget) -> Result<Self, OjasError> {
+        self.contiguous(budget)
     }
 
     /// The contiguous `Bf16` window as raw bits, borrowed. Refusals as for
@@ -822,6 +1149,11 @@ impl Tensor {
             (HostData::U32(v), DType::U32) => HostSlice::U32(&v[range]),
             (HostData::Half(v), DType::Bf16) => HostSlice::Bf16(&v[range]),
             (HostData::Half(v), DType::F16) => HostSlice::F16(&v[range]),
+            (HostData::F64(v), DType::F64) => HostSlice::F64(&v[range]),
+            (HostData::I32(v), DType::I32) => HostSlice::I32(&v[range]),
+            (HostData::I64(v), DType::I64) => HostSlice::I64(&v[range]),
+            (HostData::U8(v), DType::U8) => HostSlice::U8(&v[range]),
+            (HostData::Bool(v), DType::Bool) => HostSlice::Bool(&v[range]),
             _ => return Err(storage_mismatch(OP, self.dtype)),
         })
     }
@@ -859,6 +1191,32 @@ impl Tensor {
                 let (slots, _) = dst.as_chunks_mut::<2>();
                 for (slot, x) in slots.iter_mut().zip(&v[w.start..w.start + w.len]) {
                     *slot = x.to_ne_bytes();
+                }
+            }
+            HostData::F64(v) => {
+                let (slots, _) = dst.as_chunks_mut::<8>();
+                for (slot, x) in slots.iter_mut().zip(&v[w.start..w.start + w.len]) {
+                    *slot = x.to_ne_bytes();
+                }
+            }
+            HostData::I32(v) => {
+                let (slots, _) = dst.as_chunks_mut::<4>();
+                for (slot, x) in slots.iter_mut().zip(&v[w.start..w.start + w.len]) {
+                    *slot = x.to_ne_bytes();
+                }
+            }
+            HostData::I64(v) => {
+                let (slots, _) = dst.as_chunks_mut::<8>();
+                for (slot, x) in slots.iter_mut().zip(&v[w.start..w.start + w.len]) {
+                    *slot = x.to_ne_bytes();
+                }
+            }
+            HostData::U8(v) => {
+                dst.copy_from_slice(&v[w.start..w.start + w.len]);
+            }
+            HostData::Bool(v) => {
+                for (slot, &x) in dst.iter_mut().zip(&v[w.start..w.start + w.len]) {
+                    *slot = u8::from(x);
                 }
             }
         }
@@ -934,6 +1292,11 @@ impl Tensor {
             HostData::F32(v) => walk(&v[range], per, &mut buf, f32::to_ne_bytes, &mut sink),
             HostData::U32(v) => walk(&v[range], per, &mut buf, u32::to_ne_bytes, &mut sink),
             HostData::Half(v) => walk(&v[range], per, &mut buf, u16::to_ne_bytes, &mut sink),
+            HostData::F64(v) => walk(&v[range], per, &mut buf, f64::to_ne_bytes, &mut sink),
+            HostData::I32(v) => walk(&v[range], per, &mut buf, i32::to_ne_bytes, &mut sink),
+            HostData::I64(v) => walk(&v[range], per, &mut buf, i64::to_ne_bytes, &mut sink),
+            HostData::U8(v) => walk(&v[range], per, &mut buf, |x| [x], &mut sink),
+            HostData::Bool(v) => walk(&v[range], per, &mut buf, |x| [u8::from(x)], &mut sink),
         }
     }
 

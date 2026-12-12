@@ -474,3 +474,86 @@ pub(crate) fn huber_loss_backward(
         (g * inv_n) as f32
     })
 }
+
+pub(crate) fn bce_loss_forward(
+    op: &'static str,
+    budget: &Budget,
+    pred: &[f32],
+    target: &[f32],
+) -> Result<Tensor, OjasError> {
+    let mut sum = 0.0f64;
+    for (&p, &t) in pred.iter().zip(target) {
+        if p <= 0.0 || p >= 1.0 {
+            return Err(nonfinite(op));
+        }
+        let pd = f64::from(p);
+        let td = f64::from(t);
+        sum += -(td * pd.ln() + (1.0 - td) * (1.0 - pd).ln());
+    }
+    let mean = (sum / pred.len() as f64) as f32;
+    if !mean.is_finite() {
+        return Err(nonfinite(op));
+    }
+    Tensor::from_f32(&[mean], &[1], budget)
+}
+
+pub(crate) fn bce_loss_backward(
+    op: &'static str,
+    budget: &Budget,
+    exec: Exec<'_>,
+    shape: &[usize],
+    pred: &[f32],
+    target: &[f32],
+) -> Result<Tensor, OjasError> {
+    let inv_n = 1.0f64 / pred.len() as f64;
+    binary_map(op, budget, exec, shape, pred, target, |p, t| {
+        if p <= 0.0 || p >= 1.0 {
+            f32::NAN
+        } else {
+            let pd = f64::from(p);
+            let td = f64::from(t);
+            (((pd - td) / (pd * (1.0 - pd))) * inv_n) as f32
+        }
+    })
+}
+
+pub(crate) fn kl_div_loss_forward(
+    op: &'static str,
+    budget: &Budget,
+    log_pred: &[f32],
+    target: &[f32],
+) -> Result<Tensor, OjasError> {
+    let mut sum = 0.0f64;
+    for (&lp, &t) in log_pred.iter().zip(target) {
+        if t < 0.0 {
+            return Err(nonfinite(op));
+        }
+        if t > 0.0 {
+            let td = f64::from(t);
+            sum += td * (td.ln() - f64::from(lp));
+        }
+    }
+    let mean = (sum / log_pred.len() as f64) as f32;
+    if !mean.is_finite() {
+        return Err(nonfinite(op));
+    }
+    Tensor::from_f32(&[mean], &[1], budget)
+}
+
+pub(crate) fn kl_div_loss_backward(
+    op: &'static str,
+    budget: &Budget,
+    exec: Exec<'_>,
+    shape: &[usize],
+    log_pred: &[f32],
+    target: &[f32],
+) -> Result<Tensor, OjasError> {
+    let inv_n = 1.0f64 / log_pred.len() as f64;
+    binary_map(op, budget, exec, shape, log_pred, target, |_lp, t| {
+        if t < 0.0 {
+            f32::NAN
+        } else {
+            (-f64::from(t) * inv_n) as f32
+        }
+    })
+}
