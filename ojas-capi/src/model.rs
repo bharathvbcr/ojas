@@ -172,6 +172,7 @@ pub enum Opened {
         backend: Arc<dyn Backend + Send + Sync>,
         provider: Arc<dyn ExternalDeviceProvider>,
     },
+    CudaPlugin(crate::plugin::PluginBackend),
 }
 
 /// The memory probe of a GPU session's device, for [`ResourcePlan::derive`].
@@ -228,6 +229,9 @@ pub fn device_probe(opened: &Opened) -> Result<Option<DeviceProbe>, String> {
         Opened::External { backend, provider } => Ok(provider
             .memory_probe(backend.as_ref())
             .map(DeviceProbe::External)),
+        Opened::CudaPlugin(b) => {
+            Ok(crate::plugin::probe_cuda_plugin_memory(b).map(DeviceProbe::External))
+        }
     }
 }
 
@@ -310,6 +314,9 @@ fn rebudget(opened: Opened, budget: Budget) -> Opened {
             let backend = provider.rebudget(backend, budget);
             Opened::External { backend, provider }
         }
+        Opened::CudaPlugin(b) => {
+            Opened::CudaPlugin(crate::plugin::rebudget_cuda_plugin(&b, budget))
+        }
     }
 }
 
@@ -347,10 +354,15 @@ fn open_on(
         }
         DeviceKind::External(code) => {
             check()?;
-            let provider = crate::external::external_provider(code)
-                .ok_or_else(|| crate::load::CUDA_REFUSED.to_string())?;
-            let backend = crate::owner::open_external(Arc::clone(&provider), budget, check)?;
-            Ok(Opened::External { backend, provider })
+            if let Some(provider) = crate::external::external_provider(code) {
+                let backend = crate::owner::open_external(Arc::clone(&provider), budget, check)?;
+                Ok(Opened::External { backend, provider })
+            } else if code == crate::load::DEVICE_CUDA && crate::plugin::has_cuda_plugin() {
+                let backend = crate::owner::open_cuda_plugin(budget, check)?;
+                Ok(Opened::CudaPlugin(backend))
+            } else {
+                Err(crate::load::CUDA_REFUSED.to_string())
+            }
         }
     }
 }
@@ -396,6 +408,13 @@ pub fn state_on(
             settle_build(&sync, built)
         }
         Opened::External { backend, .. } => {
+            let backend = Gated::new(backend, Arc::clone(&slot));
+            let sync = backend.clone();
+            let built = build.build(backend).map(Engine::External);
+            settle_build(&sync, built)
+        }
+        Opened::CudaPlugin(b) => {
+            let backend: Arc<dyn Backend + Send + Sync> = Arc::new(b);
             let backend = Gated::new(backend, Arc::clone(&slot));
             let sync = backend.clone();
             let built = build.build(backend).map(Engine::External);

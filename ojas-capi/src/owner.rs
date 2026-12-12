@@ -71,6 +71,22 @@ pub fn open_external(
     )
 }
 
+/// Open a [`crate::plugin::PluginBackend`] from the active dynamic CUDA plugin
+/// charging `budget`, polling `check` as [`open_metal`] does.
+pub(crate) fn open_cuda_plugin(
+    budget: Budget,
+    check: impl FnMut() -> Result<(), String>,
+) -> Result<crate::plugin::PluginBackend, String> {
+    open_on_thread(
+        "cuda-plugin",
+        move || {
+            crate::plugin::open_cuda_plugin_backend(budget)
+                .map_err(|err| crate::device_error("cuda", &err))
+        },
+        check,
+    )
+}
+
 fn open_on_thread<T: Send + 'static>(
     device: &'static str,
     open: impl FnOnce() -> Result<T, String> + Send + 'static,
