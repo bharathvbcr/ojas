@@ -629,6 +629,128 @@ fn a_tokenizer_round_trips_text_and_refuses_what_it_cannot_read() {
     assert!(special.len() > 1 && !special.contains(&258), "{special:?}");
 }
 
+#[test]
+fn tokenizer_json_loads_qwen35_pipeline_and_supports_special_tokens() {
+    let (_g, dir) = fresh();
+    let map = ojas_data::bytes_to_unicode();
+    let mut vocab = String::from("{");
+    for (b, ch) in map.iter().enumerate() {
+        if b > 0 {
+            vocab.push(',');
+        }
+        match ch {
+            '"' => vocab.push_str(r#""\"""#),
+            '\\' => vocab.push_str(r#""\\""#),
+            _ => vocab.push_str(&format!("\"{ch}\"")),
+        }
+        vocab.push_str(&format!(":{b}"));
+    }
+    let e_acute: String = "é".as_bytes().iter().map(|&b| map[b as usize]).collect();
+    vocab.push_str(&format!(r#","he":256,"ll":257,"{e_acute}":258}}"#));
+    let qwen_regex = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+"
+        .replace('\\', "\\\\");
+    let tok_json = format!(
+        r#"{{
+            "version": "1.0",
+            "normalizer": {{"type": "NFC"}},
+            "pre_tokenizer": {{
+                "type": "Sequence",
+                "pretokenizers": [
+                    {{"type": "Split", "pattern": {{"Regex": "{qwen_regex}"}}, "behavior": "Isolated", "invert": false}},
+                    {{"type": "ByteLevel", "add_prefix_space": false, "trim_offsets": false, "use_regex": false}}
+                ]
+            }},
+            "added_tokens": [
+                {{"id": 1000, "content": "<|im_start|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}},
+                {{"id": 1001, "content": "<|im_end|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}}
+            ],
+            "model": {{
+                "type": "BPE",
+                "vocab": {vocab},
+                "merges": [
+                    ["h", "e"],
+                    ["l", "l"],
+                    ["{}", "{}"]
+                ]
+            }}
+        }}"#,
+        map[0xC3], map[0xA9]
+    );
+    std::fs::write(dir.join("qwen.json"), &tok_json).unwrap();
+    std::fs::write(
+        dir.join("unigram.json"),
+        r#"{"pre_tokenizer":{"type":"ByteLevel","add_prefix_space":false,"use_regex":true},"model":{"type":"Unigram","vocab":[]}}"#,
+    )
+    .unwrap();
+
+    let id = load_path("model.safetensors").unwrap().id;
+    let tok_payload = |path: &str| {
+        let mut p = id.to_le_bytes().to_vec();
+        p.extend_from_slice(&Writer::default().str(tag::TOKENIZER_JSON, path).finish());
+        p
+    };
+
+    // Unsupported model.type is refused with a clear diagnostic.
+    let err = call(crate::OP_TOKENIZER, &tok_payload("unigram.json")).unwrap_err();
+    assert!(err.contains("Unigram"), "{err}");
+
+    // Mixing tokenizer_json with vocab_json is refused.
+    let mut mixed = id.to_le_bytes().to_vec();
+    mixed.extend_from_slice(
+        &Writer::default()
+            .str(tag::TOKENIZER_JSON, "qwen.json")
+            .str(tag::VOCAB_JSON, "vocab.json")
+            .finish(),
+    );
+    let err = call(crate::OP_TOKENIZER, &mixed).unwrap_err();
+    assert!(err.contains("cannot be combined"), "{err}");
+
+    // Load Qwen3.5 tokenizer.json.
+    call(crate::OP_TOKENIZER, &tok_payload("qwen.json")).unwrap();
+
+    // Non-NFC input normalizes to precomposed é -> id 258.
+    let nfd = tokenize(id, crate::tokenize::TOKENIZE_ENCODE, "e\u{0301}".as_bytes()).unwrap();
+    assert_eq!(crate::tests::ids_of(&nfd), vec![258]);
+
+    // Special-token-aware encode & decode vs skip-special decode.
+    let prompt = "<|im_start|>hello<|im_end|>";
+    let ids_bytes = tokenize(
+        id,
+        crate::tokenize::TOKENIZE_ENCODE_SPECIAL,
+        prompt.as_bytes(),
+    )
+    .unwrap();
+    let ids = crate::tests::ids_of(&ids_bytes);
+    assert_eq!(ids, vec![1000, 256, 257, u32::from(b'o'), 1001]);
+
+    let decoded = tokenize(id, crate::tokenize::TOKENIZE_DECODE, &ids_bytes).unwrap();
+    assert_eq!(decoded, prompt.as_bytes());
+
+    let skipped = tokenize(
+        id,
+        crate::tokenize::TOKENIZE_DECODE_SKIP_SPECIAL,
+        &ids_bytes,
+    )
+    .unwrap();
+    assert_eq!(skipped, b"hello");
+
+    let im_start = tokenize(id, crate::tokenize::TOKENIZE_PIECE_ID, b"<|im_start|>").unwrap();
+    assert_eq!(im_start, 1000u32.to_le_bytes());
+
+    // Lossy skip-special decode with cut UTF-8 byte before <|im_end|>.
+    let cut: Vec<u8> = [1000u32, 256, 257, u32::from(b'o'), 0xC3, 1001]
+        .iter()
+        .flat_map(|i| i.to_le_bytes())
+        .collect();
+    let lossy_skip = tokenize(
+        id,
+        crate::tokenize::TOKENIZE_DECODE_SKIP_SPECIAL_LOSSY,
+        &cut,
+    )
+    .unwrap();
+    assert_eq!(lossy_skip, "hello\u{FFFD}".as_bytes());
+}
+
 /// Seeded sampling repeats; a stop token ends the output after it; every
 /// sampling field is validated.
 #[test]

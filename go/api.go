@@ -566,11 +566,33 @@ func LoadTokenizer(ctx context.Context, id uint64, vocabJSON, mergesTXT string) 
 	return err
 }
 
-// Tokenize encodes text with id's tokenizer (GPT-2 ordinary encoding:
-// special tokens are plain text).
+// LoadTokenizerJSON gives id a BPE tokenizer loaded from a Hugging Face
+// tokenizer.json under the model root (at most 32 MiB), supporting GPT-2,
+// Qwen2/3/3.5, Llama-3 (cl100k), and o200k pre-tokenizers, optional NFC
+// normalization, and added_tokens. Unsupported normalizers, pre-tokenizers,
+// regex patterns, or model types are refused with a diagnostic error.
+func LoadTokenizerJSON(ctx context.Context, id uint64, tokenizerJSON string) error {
+	r := new(record).str(tagTokenizerJSON, tokenizerJSON)
+	_, err := callEngine(ctx, opTokenizer, r.bytes(binary.LittleEndian.AppendUint64(nil, id)))
+	return err
+}
+
+// Tokenize encodes text with id's tokenizer using ordinary encoding
+// (special tokens are encoded as plain text).
 func Tokenize(ctx context.Context, id uint64, text string) ([]uint32, error) {
+	return tokenize(ctx, id, tokenizeText, text)
+}
+
+// TokenizeWithSpecial encodes text with id's tokenizer, matching added_tokens
+// from tokenizer.json directly as their token ids before normalization and
+// pre-tokenization.
+func TokenizeWithSpecial(ctx context.Context, id uint64, text string) ([]uint32, error) {
+	return tokenize(ctx, id, tokenizeTextSpecial, text)
+}
+
+func tokenize(ctx context.Context, id uint64, mode uint32, text string) ([]uint32, error) {
 	payload := binary.LittleEndian.AppendUint64(nil, id)
-	payload = binary.LittleEndian.AppendUint32(payload, tokenizeText)
+	payload = binary.LittleEndian.AppendUint32(payload, mode)
 	out, err := callEngine(ctx, opTokenize, append(payload, text...))
 	if err != nil {
 		return nil, err
@@ -589,6 +611,18 @@ func Detokenize(ctx context.Context, id uint64, ids []uint32) (string, error) {
 // MaxNewTokens) still decode.
 func DetokenizeLossy(ctx context.Context, id uint64, ids []uint32) (string, error) {
 	return detokenize(ctx, id, tokenizeLossy, ids)
+}
+
+// DetokenizeSkipSpecial decodes ids with id's tokenizer, omitting tokens
+// marked special in tokenizer.json's added_tokens.
+func DetokenizeSkipSpecial(ctx context.Context, id uint64, ids []uint32) (string, error) {
+	return detokenize(ctx, id, tokenizeIDsSkipSpecial, ids)
+}
+
+// DetokenizeSkipSpecialLossy is DetokenizeSkipSpecial with each invalid UTF-8
+// sequence replaced by U+FFFD.
+func DetokenizeSkipSpecialLossy(ctx context.Context, id uint64, ids []uint32) (string, error) {
+	return detokenize(ctx, id, tokenizeLossySkipSpecial, ids)
 }
 
 func detokenize(ctx context.Context, id uint64, mode uint32, ids []uint32) (string, error) {
