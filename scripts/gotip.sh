@@ -44,7 +44,7 @@ esac
 run() {
   echo "==> gotip $version"
   cd "$ROOT" || return 1
-  cargo build --offline -p ojas-gusset-engine || return $?
+  cargo run -p xtask -- stage-gusset || return $?
   cd "$ROOT/go" || return 1
   # -a: the go/README.md calls rebuilding every package strictly required.
   PKG_CONFIG_PATH="$pc_dir" gotip test -a -tags gusset_pkgconfig -count=1 -timeout 20m ./... || return $?

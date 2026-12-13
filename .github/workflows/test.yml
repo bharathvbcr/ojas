@@ -1,26 +1,23 @@
 name: test
 
-# ojas builds against two sibling repositories through path dependencies:
-#   ojas-capi -> ../../devtools/gusset (relative to this checkout's parent)
+# ojas builds against one sibling repository through path dependencies:
 #   ojas-metal -> tessl (macOS-only dependency; cargo still reads its manifest
 #                 on every platform to build the lock graph)
-# Both are public: github.com/bharathvbcr/gusset and github.com/bharathvbcr/tessl.
-# The checkout layout below reproduces the relative paths:
+# tessl is public: github.com/bharathvbcr/tessl.
+# gusset (github.com/bharathvbcr/gusset) is pinned by Git tag (v0.0.3) in
+# Cargo.toml and go/go.mod and needs no sibling checkout.
+# The checkout layout below reproduces the relative path for tessl:
 #   $GITHUB_WORKSPACE/code/research/ojas
 #   $GITHUB_WORKSPACE/code/research/tessl
-#   $GITHUB_WORKSPACE/code/devtools/gusset
 #
-# GUSSET_REF and TESSL_REF pick the sibling commits. They default to main; a
-# run only reproduces a local tree whose sibling changes have been pushed.
+# TESSL_REF picks the sibling commit. It defaults to main; a run only
+# reproduces a local tree whose sibling changes have been pushed.
 
 on:
   push:
   pull_request:
   workflow_dispatch:
     inputs:
-      gusset_ref:
-        description: gusset ref
-        default: main
       tessl_ref:
         description: tessl ref
         default: main
@@ -36,7 +33,6 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  GUSSET_REF: ${{ inputs.gusset_ref || 'main' }}
   TESSL_REF: ${{ inputs.tessl_ref || 'main' }}
   OJAS: code/research/ojas
   GO_VERSION: "1.27.x"
@@ -50,11 +46,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           path: code/research/ojas
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          repository: bharathvbcr/gusset
-          ref: ${{ env.GUSSET_REF }}
-          path: code/devtools/gusset
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: bharathvbcr/tessl
@@ -161,11 +152,6 @@ jobs:
           path: code/research/ojas
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          repository: bharathvbcr/gusset
-          ref: ${{ env.GUSSET_REF }}
-          path: code/devtools/gusset
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
           repository: bharathvbcr/tessl
           ref: ${{ env.TESSL_REF }}
           path: code/research/tessl
@@ -220,19 +206,16 @@ jobs:
         include:
           - os: ubuntu-24.04
             pc: linux
+            release_pc: linux/release
           - os: macos-latest
             pc: .
+            release_pc: release
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           path: code/research/ojas
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          repository: bharathvbcr/gusset
-          ref: ${{ env.GUSSET_REF }}
-          path: code/devtools/gusset
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: bharathvbcr/tessl
@@ -245,7 +228,7 @@ jobs:
           sudo xcode-select -s "$xcode/Contents/Developer"
       - name: Rust toolchain
         run: |
-          rustup toolchain install stable --profile minimal
+          rustup toolchain install stable --profile minimal --component llvm-tools
           rustup default stable
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
@@ -262,14 +245,20 @@ jobs:
         if: runner.os == 'Linux'
         working-directory: ${{ env.OJAS }}
         run: go run scripts/benchreport/main.go plots -check
-      - name: Build libgusset.a (debug, the profile go/*.pc link)
+      - name: Build and stage stripped libgusset.a (debug)
         working-directory: ${{ env.OJAS }}
-        run: cargo build -p ojas-gusset-engine
-      - name: go test
+        run: cargo run -p xtask -- stage-gusset
+      - name: go test (debug, staged)
         working-directory: ${{ env.OJAS }}/go
         # -a: Go's build cache does not track libgusset.a, so without it a
         # rebuilt archive can be skipped in favour of a stale link.
         run: PKG_CONFIG_PATH="$PWD/${{ matrix.pc }}" go test -a -tags gusset_pkgconfig -count=1 -timeout 20m ./...
+      - name: Build and stage stripped libgusset.a (release)
+        working-directory: ${{ env.OJAS }}
+        run: cargo run -p xtask -- stage-gusset --release
+      - name: go test (release, staged link smoke)
+        working-directory: ${{ env.OJAS }}/go
+        run: PKG_CONFIG_PATH="$PWD/${{ matrix.release_pc }}" go test -a -tags gusset_pkgconfig -count=1 -run 'TestPkgconfig|TestSystemProfile' ./...
 
   gpu-compile:
     name: HIP compile-only
@@ -279,11 +268,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           path: code/research/ojas
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          repository: bharathvbcr/gusset
-          ref: ${{ env.GUSSET_REF }}
-          path: code/devtools/gusset
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: bharathvbcr/tessl
@@ -314,11 +298,6 @@ jobs:
           path: code/research/ojas
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          repository: bharathvbcr/gusset
-          ref: ${{ env.GUSSET_REF }}
-          path: code/devtools/gusset
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
           repository: bharathvbcr/tessl
           ref: ${{ env.TESSL_REF }}
           path: code/research/tessl
@@ -336,7 +315,7 @@ jobs:
 
   deny:
     name: cargo-deny (licenses, advisories, bans, sources)
-    # deny.toml is the policy. The path dependencies (gusset, tessl) are
+    # deny.toml is the policy. The sibling path dependency (tessl) is
     # checked out beside ojas so cargo metadata can resolve the graph.
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -344,11 +323,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           path: code/research/ojas
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          repository: bharathvbcr/gusset
-          ref: ${{ env.GUSSET_REF }}
-          path: code/devtools/gusset
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: bharathvbcr/tessl

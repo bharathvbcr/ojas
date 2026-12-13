@@ -14,7 +14,7 @@ name = "gusset"
 crate-type = ["staticlib"]
 
 [dependencies]
-gusset = { package = "gusset", path = "../../../devtools/gusset/crates/gusset" }
+gusset = { package = "gusset", git = "https://github.com/bharathvbcr/gusset.git", tag = "v0.0.3" }
 ojas-capi = { path = "../ojas-capi" }
 
 [dev-dependencies]

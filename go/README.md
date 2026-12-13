@@ -168,13 +168,32 @@ flowchart TD
 
 ## Compiling & Testing
 
-```bash
-# 1. Build the umbrella Rust static library archive
-cargo build -p ojas-gusset-engine
+`github.com/bharathvbcr/gusset` is pinned at `v0.0.3` in both `go/go.mod` and the Rust crates — no sibling `devtools/gusset` checkout is needed.
 
-# 2. Run the Go tests with pkg-config linking against target/debug/libgusset.a.
+**Prerequisite (GO-2026-6853):** Go 1.26.11 and 1.27.4+ reject any Rust `staticlib` in a local `-L` directory that carries LLVM bitcode sections. Staging strips those sections with `gussetseal -strip-lto`, which requires one of:
+- `llvm-objcopy` on `PATH`,
+- the rustup `llvm-tools` component (`rustup component add llvm-tools`, recommended on macOS), or
+- GNU `objcopy` from binutils on Linux.
+
+```bash
+# 1. Build ojas-gusset-engine and stage a stripped libgusset.a into
+#    target/gusset-stage/debug/ (pass --release for target/gusset-stage/release/)
+cargo run -p xtask -- stage-gusset
+
+# 2. Run the Go tests against the staged pkg-config manifest.
 #    -a is required: Go's build cache does not track libgusset.a!
+#    macOS debug:   PKG_CONFIG_PATH="$PWD"
+#    macOS release: PKG_CONFIG_PATH="$PWD/release"
+#    Linux debug:   PKG_CONFIG_PATH="$PWD/linux"
+#    Linux release: PKG_CONFIG_PATH="$PWD/linux/release"
 cd go && PKG_CONFIG_PATH="$PWD" go test -a -tags gusset_pkgconfig -v -count=1 ./...
+```
+
+For an optimized Linux release build:
+
+```bash
+cargo run -p xtask -- stage-gusset --release
+cd go && PKG_CONFIG_PATH="$PWD/linux/release" go test -a -tags gusset_pkgconfig -v -count=1 ./...
 ```
 
 The tests load `../ojas-capi/tests/fixtures/nano.safetensors`, a checked-in 40 KB nanolab model (2 layers, d 16, vocab 64).
@@ -182,4 +201,7 @@ The tests load `../ojas-capi/tests/fixtures/nano.safetensors`, a checked-in 40 K
 > [!CAUTION]
 > The `-a` flag is **strictly required** for `go test`. Go's build cache does not monitor changes to external static archives (`libgusset.a`), so omitting `-a` may cause tests to link against stale object code.
 >
-> On Linux, run with `PKG_CONFIG_PATH="$PWD/linux"` to link standard glibc libraries (`-lgcc_s -lutil -lrt -lpthread -lm -ldl -lc`) instead of Apple macOS frameworks.
+> On Linux, use `PKG_CONFIG_PATH="$PWD/linux"` (debug) or `PKG_CONFIG_PATH="$PWD/linux/release"` (release) to link standard glibc libraries (`-lgcc_s -lutil -lrt -lpthread -lm -ldl -lc`) instead of Apple macOS frameworks.
+
+> [!TIP]
+> **Co-developing `ojas` and a local `gusset` checkout:** Use untracked `go.work` (`go work init ./go /path/to/gusset`) and a Cargo `[patch."https://github.com/bharathvbcr/gusset.git"]` entry in `.cargo/config.toml` (local-only) rather than editing `go/go.mod` or `Cargo.toml`.

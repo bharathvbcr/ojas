@@ -46,12 +46,14 @@
 // profile call, and the commit phase of TrainStep above. Tokenize,
 // Detokenize, DetokenizeLossy and TokenID check once before they run.
 //
-// Link the umbrella archive before `go test`. The gusset module's default
-// linker path is its own checkout, which does not contain ojas_engine_init,
-// so the test uses pkg-config. -a is required because Go's build cache does
-// not track libgusset.a. On Linux use PKG_CONFIG_PATH="$PWD/linux".
+// Link the stripped umbrella archive before `go test`. The gusset module's
+// default linker path is its own checkout, which does not contain
+// ojas_engine_init, so the test uses pkg-config against the staged archive.
+// -a is required because Go's build cache does not track libgusset.a. On
+// Linux use PKG_CONFIG_PATH="$PWD/linux" (debug) or "$PWD/linux/release"
+// (release).
 //
-//	cargo build -p ojas-gusset-engine
+//	cargo run -p xtask -- stage-gusset
 //	cd go && PKG_CONFIG_PATH="$PWD" go test -a -tags gusset_pkgconfig -count=1 -timeout 10m
 package ojas
 

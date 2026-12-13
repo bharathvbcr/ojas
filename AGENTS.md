@@ -34,7 +34,7 @@ See `docs/modular-extensions.md` and `docs/architecture.md` for full rationale a
 
 Sibling checkouts (paths relative to this repository's root):
 - `../tessl` (github.com/bharathvbcr/tessl): Apple Silicon Metal 4 extension. Required on every OS: `ojas-metal`, `ojas-qwen35` and `ojas-cluster` declare `path = "../../tessl"`, and cargo reads its manifest to resolve the workspace even off macOS. tessl depends back on `../ojas/ojas-core` and `../ojas/ojas-io`.
-- `../../devtools/gusset` (github.com/bharathvbcr/gusset): in-process FFI bridge. Required on every OS: `ojas-capi` and `ojas-gusset-engine` depend on its `crates/gusset`, and `go/go.mod` and `go/gusset.pc` point at it.
+- `gusset` (github.com/bharathvbcr/gusset): in-process FFI bridge, pinned at tag `v0.0.3` in `ojas-capi/Cargo.toml`, `ojas-gusset-engine/Cargo.toml`, and `go/go.mod`. No sibling checkout is required; for local co-development, opt in via untracked `go.work` and Cargo `[patch]`.
 - `../sparsl` (github.com/bharathvbcr/sparsl): Sparse computing extension. Optional: no ojas manifest depends on it.
 - `../ojas-cuda` (private repository): an optional CUDA extension that builds on this workspace from outside. ojas never depends on it: no manifest, test, script or doc here may require it, and CUDA code, kernels and reports stay there.
 `.github/workflows/test.yml` reproduces that layout, and `./scripts/check_siblings.sh`

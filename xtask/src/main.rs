@@ -2,6 +2,7 @@
 
 mod capabilities;
 mod json;
+mod stage_gusset;
 
 use std::env;
 use std::fs;
@@ -21,6 +22,12 @@ fn main() -> ExitCode {
 }
 
 fn run(args: Vec<String>) -> Result<(), String> {
+    if let Some(first) = args.first() {
+        if first == "stage-gusset" {
+            return stage_gusset::run(&args[1..]);
+        }
+    }
+
     let mut check = false;
     let mut output: Option<PathBuf> = None;
     let mut repo_root: Option<PathBuf> = None;
@@ -53,7 +60,7 @@ fn run(args: Vec<String>) -> Result<(), String> {
             }
             "-h" | "--help" => {
                 println!(
-                    "Usage: cargo run -p xtask -- [doc-parity] [--check] [--output <path>] [--repo-root <path>]"
+                    "Usage:\n  cargo run -p xtask -- [doc-parity] [--check] [--output <path>] [--repo-root <path>]\n  cargo run -p xtask -- stage-gusset [--release | --profile <debug|release>] [--repo-root <path>]"
                 );
                 return Ok(());
             }

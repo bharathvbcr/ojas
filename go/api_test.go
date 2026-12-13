@@ -987,35 +987,56 @@ func TestCancelledContextIsAContextError(t *testing.T) {
 }
 
 func TestPkgconfigNamesAppleFrameworks(t *testing.T) {
-	for _, path := range []string{"gusset.pc", "release/gusset.pc"} {
-		body, err := os.ReadFile(path)
+	allPCs := []struct {
+		path    string
+		libdir  string
+		isLinux bool
+	}{
+		{"gusset.pc", "target/gusset-stage/debug", false},
+		{"release/gusset.pc", "target/gusset-stage/release", false},
+		{"linux/gusset.pc", "target/gusset-stage/debug", true},
+		{"linux/release/gusset.pc", "target/gusset-stage/release", true},
+	}
+	macFragments := []string{
+		"-framework Metal", "-framework Foundation", "-framework QuartzCore",
+		"-framework CoreFoundation", "-framework CoreGraphics", "-framework Accelerate",
+		"-framework AudioToolbox", "-framework AVFoundation", "-framework CoreMedia",
+		"-framework CoreVideo", "-framework ImageIO", "-framework VideoToolbox", "-lobjc",
+	}
+	linuxFragments := []string{
+		"-lgusset", "-lgcc_s", "-lutil", "-lrt", "-lpthread", "-lm", "-ldl", "-lc",
+	}
+	for _, tc := range allPCs {
+		body, err := os.ReadFile(tc.path)
 		if err != nil {
 			t.Fatal(err)
 		}
 		text := string(body)
-		for _, fragment := range []string{"-framework Metal", "-framework Foundation", "-framework QuartzCore", "-framework CoreFoundation", "-framework CoreGraphics", "-framework Accelerate", "-framework AudioToolbox", "-framework AVFoundation", "-framework CoreMedia", "-framework CoreVideo", "-framework ImageIO", "-framework VideoToolbox", "-lobjc"} {
-			if !strings.Contains(text, fragment) {
-				t.Fatalf("%s missing %s", path, fragment)
+		if !strings.Contains(text, "Version: 0.0.3") {
+			t.Fatalf("%s must declare Version: 0.0.3:\n%s", tc.path, text)
+		}
+		if strings.Contains(text, "devtools/gusset") || strings.Contains(text, "includedir") {
+			t.Fatalf("%s must not hardcode sibling devtools/gusset or includedir:\n%s", tc.path, text)
+		}
+		if !strings.Contains(text, tc.libdir) {
+			t.Fatalf("%s must point libdir at %s:\n%s", tc.path, tc.libdir, text)
+		}
+		if tc.isLinux {
+			if strings.Contains(text, "-framework") {
+				t.Fatalf("%s must not link Apple frameworks:\n%s", tc.path, text)
+			}
+			for _, fragment := range linuxFragments {
+				if !strings.Contains(text, fragment) {
+					t.Fatalf("%s missing %s:\n%s", tc.path, fragment, text)
+				}
+			}
+		} else {
+			for _, fragment := range macFragments {
+				if !strings.Contains(text, fragment) {
+					t.Fatalf("%s missing %s", tc.path, fragment)
+				}
 			}
 		}
-	}
-	debug, err := os.ReadFile("gusset.pc")
-	if err != nil {
-		t.Fatal(err)
-	}
-	release, err := os.ReadFile("release/gusset.pc")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(debug), "target/debug") || !strings.Contains(string(release), "target/release") {
-		t.Fatal("pc files do not name distinct profiles")
-	}
-	linux, err := os.ReadFile("linux/gusset.pc")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(string(linux), "-framework") || !strings.Contains(string(linux), "target/debug") || !strings.Contains(string(linux), "-lgusset") {
-		t.Fatalf("linux/gusset.pc must link target/debug libgusset without Apple frameworks:\n%s", linux)
 	}
 }
 

@@ -463,22 +463,20 @@ The dropped scaffold crates `ojas-nn`, `ojas-optim` and `ojas-engine` are gone; 
 
 ### Checkout layout
 
-ojas path-depends on two sibling repositories, and one of them path-depends back on ojas, so the directories must sit at these relative positions and keep these names. `$BASE` is any directory you choose; CI uses the same shape under `$GITHUB_WORKSPACE/code` (`.github/workflows/test.yml:3-14`).
+ojas path-depends on one sibling repository (`tessl`), and `tessl` depends back on ojas, so those directories sit side by side. `gusset` (`github.com/bharathvbcr/gusset`) is pinned at tag `v0.0.3` in `ojas-capi/Cargo.toml`, `ojas-gusset-engine/Cargo.toml`, and `go/go.mod`, so no sibling `devtools/gusset` checkout is needed. `$BASE` is any directory you choose; CI uses the same shape under `$GITHUB_WORKSPACE/code` (`.github/workflows/test.yml:3-14`).
 
 | Path | Repository | Needed for |
 | :--- | :--- | :--- |
 | `$BASE/research/ojas` | [bharathvbcr/ojas](https://github.com/bharathvbcr/ojas) | this workspace |
 | `$BASE/research/tessl` | [bharathvbcr/tessl](https://github.com/bharathvbcr/tessl) | every build, on every OS. `ojas-metal`, `ojas-qwen35` and `ojas-cluster` declare `path = "../../tessl"`, and cargo reads that manifest to resolve the workspace even where tessl itself does not compile (it builds only on macOS). tessl in turn names `ojas-core` and `ojas-io` as versioned crates.io dependencies (older tessl: paths `../ojas/ojas-core` and `../ojas/ojas-io`); the root `Cargo.toml` `[patch.crates-io]` points both at this workspace, since neither is published. |
-| `$BASE/devtools/gusset` | [bharathvbcr/gusset](https://github.com/bharathvbcr/gusset) | every build, on every OS. `ojas-capi` and `ojas-gusset-engine` depend on `../../../devtools/gusset/crates/gusset`; `go/go.mod` (`replace`) and `go/gusset.pc` point at the same checkout. |
 | `$BASE/research/sparsl` | [bharathvbcr/sparsl](https://github.com/bharathvbcr/sparsl) | optional. No ojas manifest depends on it; clone it only to work on the sparse extension. |
 
-All three required repositories are public. The checkout directory must be named `ojas`, with `tessl` beside it and `gusset` at `../../devtools/gusset` from it, because tessl depends back on `../ojas`:
+Both required repositories are public. The checkout directory must be named `ojas`, with `tessl` beside it, because tessl depends back on `../ojas`:
 
 ```bash
-mkdir -p "$BASE/research" "$BASE/devtools"
+mkdir -p "$BASE/research"
 git clone https://github.com/bharathvbcr/ojas.git   "$BASE/research/ojas"
 git clone https://github.com/bharathvbcr/tessl.git  "$BASE/research/tessl"
-git clone https://github.com/bharathvbcr/gusset.git "$BASE/devtools/gusset"
 ```
 
 `./scripts/check_siblings.sh` checks this layout, resolves every path dependency, reports each sibling's branch and dirty state, and runs `cargo metadata --locked --offline`. Run it from the primary checkout: ojas cannot be built from a git worktree, because the ojas and tessl paths form a cycle (the script prints the details). tessl carries the mirror check at `tessl/scripts/check_siblings.sh`.
@@ -487,6 +485,7 @@ git clone https://github.com/bharathvbcr/gusset.git "$BASE/devtools/gusset"
 
 - **Rust:** stable, at least the workspace `rust-version` in `Cargo.toml` (1.100), with `clippy` and `rustfmt`.
 - **Go:** at least the `go` line in `go/go.mod` (1.27); CI uses the latest 1.27.x (`test.yml`, `GO_VERSION`).
+- **Bitcode stripping (`objcopy`) for Go embedding (GO-2026-6853):** Go 1.26.11 and 1.27.4+ reject unstripped Rust staticlibs in local `-L` directories. `cargo run -p xtask -- stage-gusset` strips LLVM bitcode via `gussetseal -strip-lto`, which requires `llvm-objcopy`, the rustup `llvm-tools` component (`rustup component add llvm-tools`, recommended on macOS), or GNU `objcopy` from binutils on Linux.
 - **macOS, for Metal and tessl:** macOS 26+ on Apple silicon, Xcode 26 with the Metal Toolchain component (`xcodebuild -downloadComponent MetalToolchain`), so that `xcrun -f metal` resolves. `ojas-metal` compiles its kernels with `-std=metal4.0`.
 - **Linux, for wgpu without a GPU:** `mesa-vulkan-drivers` and `libvulkan1` (lavapipe), and `OJAS_WGPU_ALLOW_CPU_ADAPTER=1` on the test command. Without it the wgpu tests fail closed instead of running on a CPU adapter.
 - **Optional:** `cargo-deny` for `cargo deny check`.
@@ -495,10 +494,9 @@ git clone https://github.com/bharathvbcr/gusset.git "$BASE/devtools/gusset"
 
 ```bash
 BASE=~/Code   # any directory
-mkdir -p "$BASE/research" "$BASE/devtools"
+mkdir -p "$BASE/research"
 git clone https://github.com/bharathvbcr/ojas.git   "$BASE/research/ojas"
 git clone https://github.com/bharathvbcr/tessl.git  "$BASE/research/tessl"
-git clone https://github.com/bharathvbcr/gusset.git "$BASE/devtools/gusset"
 git clone https://github.com/bharathvbcr/sparsl.git "$BASE/research/sparsl"   # optional
 
 cd "$BASE/research/ojas"
@@ -521,15 +519,14 @@ Do not guess a path, version or command: read it from the files named below.
    (`git rev-parse --show-toplevel` is a directory named ojas whose Cargo.toml lists
    ojas-core), BASE is two levels above that root. Otherwise BASE is the current
    directory. Tell me the BASE you resolved and wait for my yes before cloning.
-   These relative positions are fixed by the Cargo manifests, ojas/go/go.mod and
-   ojas/go/gusset.pc, so keep the names exactly:
+   These relative positions are fixed by the Cargo manifests, so keep the names exactly
+   (gusset is fetched by Git tag v0.0.3 and needs no sibling checkout):
      BASE/research/ojas     https://github.com/bharathvbcr/ojas.git    required
      BASE/research/tessl    https://github.com/bharathvbcr/tessl.git   required on every OS
-     BASE/devtools/gusset   https://github.com/bharathvbcr/gusset.git  required on every OS
      BASE/research/sparsl   https://github.com/bharathvbcr/sparsl.git  optional (no ojas build uses it)
    Clone only what is missing. If a repository already exists, do not re-clone, reset,
    pull or switch its branch: report its branch, HEAD and whether it has uncommitted work.
-   tessl and gusset are needed even on Linux because cargo reads every path dependency's
+   tessl is needed even on Linux because cargo reads every path dependency's
    manifest before it builds anything, and tessl depends back on ojas-core and ojas-io (resolved through the root Cargo.toml [patch.crates-io]).
 
 2. Toolchains. Check and report each version:
@@ -597,15 +594,21 @@ cargo test --workspace --release -- --test-threads=1
 ### In-Process Go Client Tests
 
 ```bash
-# 1. Build the umbrella Rust static library archive
-cargo build -p ojas-gusset-engine
+# 1. Build ojas-gusset-engine and stage a bitcode-stripped libgusset.a into
+#    target/gusset-stage/debug/ (pass --release for target/gusset-stage/release/).
+#    Requires llvm-objcopy, `rustup component add llvm-tools`, or GNU objcopy on Linux.
+cargo run -p xtask -- stage-gusset
 
-# 2. Run the Go tests with pkg-config linking against target/debug/libgusset.a
+# 2. Run the Go tests against the staged pkg-config manifest:
+#    macOS debug:   PKG_CONFIG_PATH="$PWD"
+#    macOS release: PKG_CONFIG_PATH="$PWD/release"
+#    Linux debug:   PKG_CONFIG_PATH="$PWD/linux"
+#    Linux release: PKG_CONFIG_PATH="$PWD/linux/release"
 cd go && PKG_CONFIG_PATH="$PWD" go test -a -tags gusset_pkgconfig -count=1 -timeout 15m ./...
 ```
 
 > [!CAUTION]
-> The `-a` flag is **mandatory** when testing Go bindings because Go's build cache does not monitor changes to `libgusset.a`. `go/gusset.pc` links Apple frameworks; on Linux systems use `PKG_CONFIG_PATH="$PWD/linux"`.
+> The `-a` flag is **mandatory** when testing Go bindings because Go's build cache does not monitor changes to `libgusset.a`. `go/gusset.pc` and `go/release/gusset.pc` link Apple frameworks; on Linux use `PKG_CONFIG_PATH="$PWD/linux"` (debug) or `PKG_CONFIG_PATH="$PWD/linux/release"` (release).
 
 ---
 

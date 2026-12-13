@@ -178,16 +178,16 @@
 <figure class="diagram" aria-labelledby="diagram-1-title"><pre class="mermaid">flowchart TD
     accTitle: ojas-gusset-engine static library build and Go CGO linking pipeline
     accDescr: Follows Rust crates compiling into the libgusset.a staticlib archive, wiring platform linker flags through macOS or Linux pkg-config files, and linking into Go tests via CGO.
-    subgraph CargoStack[&#34;Rust Compilation Stack&#34;]
+    subgraph CargoStack[&#34;Rust Compilation &amp; Staging&#34;]
         Crates[&#34;ojas-capi and the crates it links: ojas-core, ojas-cpu, ojas-data, ojas-device, ojas-infer, ojas-io, ojas-model, ojas-wgpu, ojas-metal (macOS)&#34;]
         Engine[&#34;ojas-gusset-engine (crate-type = [&#39;staticlib&#39;])&#34;]
-        Build[&#34;cargo build -p ojas-gusset-engine [--release]&#34;]
-        Archive[&#34;target/[debug|release]/libgusset.a&#34;]
+        Stage[&#34;cargo run -p xtask -- stage-gusset [--release]\n(builds libgusset.a + gussetseal -strip-lto)&#34;]
+        Archive[&#34;target/gusset-stage/[debug|release]/libgusset.a&#34;]
     end
 
     subgraph LinkConfig[&#34;pkg-config Wiring&#34;]
-        PCMac[&#34;go/gusset.pc (macOS: -lobjc and frameworks incl. Metal, Accelerate, Foundation)&#34;]
-        PCLinux[&#34;go/linux/gusset.pc (Linux system libs: -lgcc_s -lutil -lrt -lpthread -lm -ldl -lc)&#34;]
+        PCMac[&#34;go/gusset.pc &amp; go/release/gusset.pc\n(macOS: -lobjc and Apple frameworks)&#34;]
+        PCLinux[&#34;go/linux/gusset.pc &amp; go/linux/release/gusset.pc\n(Linux: -lgcc_s -lutil -lrt -lpthread -lm -ldl -lc)&#34;]
     end
 
     subgraph GoBuild[&#34;Go CGO Integration&#34;]
@@ -195,30 +195,42 @@
     end
 
     Crates --&gt; Engine
-    Engine --&gt; Build
-    Build --&gt; Archive
+    Engine --&gt; Stage
+    Stage --&gt; Archive
     Archive --&gt; PCMac
     Archive --&gt; PCLinux
     PCMac --&gt; GoTest
     PCLinux --&gt; GoTest</pre><figcaption id="diagram-1-title">ojas-gusset-engine static library build and Go CGO linking pipeline</figcaption></figure>
 <hr>
 <h2 id="pkg-config-specification-gogussetpc">Pkg-Config Specification (<code>go/gusset.pc</code>) <a class="anchor" href="#pkg-config-specification-gogussetpc" aria-label="Link to this section">#</a></h2>
+<p>All four manifests pin <code>Version: 0.0.3</code>, omit sibling <code>includedir</code> paths (Go discovers <code>gusset.h</code> via <code>#cgo CFLAGS: -I${SRCDIR}</code> inside the <code>gusset</code> module), and point <code>libdir</code> at the clean staged directory containing only the stripped <code>libgusset.a</code>:</p>
 <div class="code"><span class="code-lang">ini</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>prefix=${pcfiledir}/..
-libdir=${prefix}/target/debug
-includedir=${pcfiledir}/../../../devtools/gusset/internal/ffi
+libdir=${prefix}/target/gusset-stage/debug
 
 Name: gusset
-Description: ojas umbrella staticlib (libgusset.a)
-Version: 0.0.2
-Libs: -L${libdir} -lgusset -lpthread -lm -ldl -lobjc -framework Metal -framework Foundation -framework QuartzCore -framework CoreFoundation -framework CoreGraphics -framework Accelerate -framework AudioToolbox -framework AVFoundation -framework CoreMedia -framework CoreVideo -framework ImageIO -framework VideoToolbox
-Cflags: -I${includedir}</code></pre></div>
+Description: ojas umbrella staticlib (libgusset.a), macOS, debug profile
+Version: 0.0.3
+Libs: -L${libdir} -lgusset -lpthread -lm -ldl -lobjc -framework Metal -framework Foundation -framework QuartzCore -framework CoreFoundation -framework CoreGraphics -framework Accelerate -framework AudioToolbox -framework AVFoundation -framework CoreMedia -framework CoreVideo -framework ImageIO -framework VideoToolbox</code></pre></div>
+<p>Manifest paths relative to <code>go/</code>:</p>
+<ul>
+<li><code>go/</code> — macOS debug (<code>target/gusset-stage/debug</code>)
+</li>
+<li><code>go/release/</code> — macOS release (<code>target/gusset-stage/release</code>)
+</li>
+<li><code>go/linux/</code> — Linux debug (<code>target/gusset-stage/debug</code>, glibc flags)
+</li>
+<li><code>go/linux/release/</code> — Linux release (<code>target/gusset-stage/release</code>, glibc flags)
+</li>
+</ul>
 <hr>
 <h2 id="compilation-invariants--reminders">Compilation Invariants &amp; Reminders <a class="anchor" href="#compilation-invariants--reminders" aria-label="Link to this section">#</a></h2>
+<aside class="alert alert-important"><p class="alert-title">Important</p><p><strong>LLVM Bitcode Stripping (GO-2026-6853):</strong> Go 1.26.11 and 1.27.4+ reject unstripped Rust staticlibs in local <code>-L</code> directories. <code>cargo run -p xtask -- stage-gusset [--release]</code> strips LLVM bitcode sections via <code>gussetseal -strip-lto</code> into <code>target/gusset-stage/&lt;profile&gt;/libgusset.a</code>. Stripping requires <code>llvm-objcopy</code>, the rustup <code>llvm-tools</code> component (<code>rustup component add llvm-tools</code>), or GNU <code>objcopy</code> on Linux. If stripping fails, any prior staged archive is removed so stale links cannot succeed.</p>
+</aside>
 <aside class="alert alert-caution"><p class="alert-title">Caution</p><p><strong>Go Build Cache Invalidation:</strong> Go&#39;s build caching mechanism does not monitor changes to externally built C/Rust archives like <code>libgusset.a</code>. When rebuilding <code>ojas-gusset-engine</code>, <strong>always run <code>go test</code> with the <code>-a</code> flag</strong> (force recompile) to avoid linking against stale object files:</p>
-<div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>cargo build -p ojas-gusset-engine
+<div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>cargo run -p xtask -- stage-gusset
 cd go &amp;&amp; PKG_CONFIG_PATH=&#34;$PWD&#34; go test -a -tags gusset_pkgconfig -v -count=1 ./...</code></pre></div>
 </aside>
-<aside class="alert alert-note"><p class="alert-title">Note</p><p>On Linux machines, point <code>PKG_CONFIG_PATH</code> to <code>go/linux</code> so that macOS-specific frameworks (<code>-framework Accelerate</code>, <code>-framework Metal</code>) are omitted in favor of standard Linux runtime libraries.</p>
+<aside class="alert alert-note"><p class="alert-title">Note</p><p>On Linux machines, point <code>PKG_CONFIG_PATH</code> to <code>go/linux</code> (debug) or <code>go/linux/release</code> (release) so that macOS-specific frameworks (<code>-framework Accelerate</code>, <code>-framework Metal</code>) are omitted in favor of standard Linux glibc libraries (<code>-lgcc_s -lutil -lrt -lpthread -lm -ldl -lc</code>).</p>
 </aside>
       </article>
       <p class="ref-source">Rendered from <a href="https://github.com/bharathvbcr/ojas/blob/main/ojas-gusset-engine/README.md" rel="noopener"><code>ojas-gusset-engine/README.md</code></a>. If this page and the repository disagree, the repository wins.</p>

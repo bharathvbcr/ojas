@@ -2,12 +2,12 @@
 # Preflight for the sibling checkouts this workspace path-depends on.
 #
 # ojas does not stand alone. Members declare path dependencies that leave the
-# repository: `ojas-metal`, `ojas-qwen35` and `ojas-cluster` on `../../tessl`,
-# and `ojas-gusset-engine` and `ojas-capi` on
-# `../../../devtools/gusset/crates/gusset`. Cargo resolves every one of them
-# before it builds, lints or tests anything, so a missing or misplaced sibling
-# fails ahead of the first gate with an error about a manifest rather than
-# about layout. This script says what is actually wrong, first, in one place.
+# repository: `ojas-metal`, `ojas-qwen35` and `ojas-cluster` on `../../tessl`
+# (gusset is fetched by Git tag from github.com/bharathvbcr/gusset). Cargo
+# resolves every one of them before it builds, lints or tests anything, so a
+# missing or misplaced sibling fails ahead of the first gate with an error
+# about a manifest rather than about layout. This script says what is actually
+# wrong, first, in one place.
 #
 # It exists because of three failures on 2026-11-01, each of which cost real
 # time and none of which announced its own cause:
@@ -172,11 +172,10 @@ EOF_MANIFESTS
 # backstop for any future parser change, not a patch for one syntax.
 if [ "$external" -eq 0 ]; then
   fail "parsed $checked path dependencies but NONE of them leaves this
-       repository. ojas path-depends on tessl (../../tessl) and gusset
-       (../../../devtools/gusset/crates/gusset), so zero is impossible and the
-       parser has stopped matching them — note it requires double-quoted TOML.
-       This check is now blind to exactly what it exists to check. Fix the
-       parser; do not ignore this."
+       repository. ojas path-depends on tessl (../../tessl), so zero is
+       impossible and the parser has stopped matching them — note it requires
+       double-quoted TOML. This check is now blind to exactly what it exists
+       to check. Fix the parser; do not ignore this."
 fi
 [ "$missing" -eq 0 ] || fail "$missing of $checked path dependencies do not resolve (see above)"
 echo "$checked path dependencies resolve, $external of them leaving this repository"
