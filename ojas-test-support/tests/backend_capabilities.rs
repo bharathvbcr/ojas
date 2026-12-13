@@ -173,9 +173,15 @@ fn invoke_op<B: Backend + ?Sized>(
             .map(|_| ()),
         "chunked_gdn_forward" => b.chunked_gdn_forward(gdn).map(|_| ()),
         "chunked_gdn_backward" => b.chunked_gdn_backward(gdn, dev_t, dev_t, None).map(|_| ()),
+        "gdn_step_forward" => b
+            .gdn_step_forward(dev_t, dev_t, dev_t, dev_t, dev_t, &mut dev_t.clone())
+            .map(|_| ()),
         "causal_conv1d_silu_forward" => b.causal_conv1d_silu_forward(dev_t, dev_t).map(|_| ()),
         "causal_conv1d_silu_backward" => b
             .causal_conv1d_silu_backward(dev_t, dev_t, dev_t)
+            .map(|_| ()),
+        "causal_conv1d_silu_stateful_forward" => b
+            .causal_conv1d_silu_stateful_forward(dev_t, dev_t, &mut dev_t.clone())
             .map(|_| ()),
         "gated_rms_norm_forward" => b
             .gated_rms_norm_forward(dev_t, dev_t, dev_t, 1e-6)

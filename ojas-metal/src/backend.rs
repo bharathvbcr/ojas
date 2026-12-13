@@ -100,34 +100,35 @@ use ojas_core::{
     accumulate_grad_dims, adamw_step_dims, argmax_rows_dims, attention_forward_dims,
     attention_forward_saving_dims, attention_scale, broadcast_add_forward_dims,
     broadcast_mul_forward_dims, cached_attention_dims, causal_conv1d_silu_backward_dims,
-    causal_conv1d_silu_forward_dims, causal_sdpa_backward_dims, causal_sdpa_forward_dims,
-    causal_sdpa_grad_shape, channel_layer_norm_forward_dims, chunked_gdn_backward_dims,
-    chunked_gdn_forward_dims, clip_grad_norm_dims, clip_scale, concat_dims, conv2d_forward_dims,
+    causal_conv1d_silu_forward_dims, causal_conv1d_silu_stateful_forward_dims,
+    causal_sdpa_backward_dims, causal_sdpa_forward_dims, causal_sdpa_grad_shape,
+    channel_layer_norm_forward_dims, chunked_gdn_backward_dims, chunked_gdn_forward_dims,
+    clip_grad_norm_dims, clip_scale, concat_dims, conv2d_forward_dims,
     conv_transpose2d_forward_dims, cross_entropy_mean_backward_dims,
     cross_entropy_mean_forward_dims, embedding_backward_dims, embedding_forward_dims, fill_dims,
     gated_rms_norm_backward_dims, gated_rms_norm_forward_dims, gdn_log_decay_backward_dims,
-    gdn_log_decay_forward_dims, gelu_erf_forward_dims, group_norm_forward_dims,
-    interpolate_bilinear_forward_dims, kv_cache_write_dims, layer_norm_forward_dims,
-    linear_backward_dims, linear_backward_weight_dims, linear_bias_forward_dims, linear_ce_dims,
-    linear_forward_dims, mul_backward_dims, mul_forward_dims, muon_ns5_step_dims,
-    per_head_sigmoid_gate_backward_dims, per_head_sigmoid_gate_forward_dims, permute_dims,
-    refuse_unsupported_metal_gdn, refuse_unsupported_metal_general_head_dim,
-    refuse_unsupported_metal_head_dim, relu_forward_dims, residual_add_backward_dims,
-    residual_add_forward_dims, rms_norm_backward_dims, rms_norm_forward_dims,
-    rms_qk_norm_backward_dims, rms_qk_norm_forward_dims, rms_qkv_norm_forward_dims,
-    rope_half_split_backward_dims, rope_half_split_forward_dims, rope_interleaved_backward_dims,
-    rope_interleaved_forward_dims, rope_partial_backward_dims, rope_partial_forward_dims,
-    scale_forward_dims, sigmoid_backward_dims, sigmoid_forward_dims, silu_backward_dims,
-    silu_forward_dims, slice_dims, softmax_forward_dims, topk_rows_dims,
-    value_residual_blend_backward_dims, value_residual_blend_forward_dims, AdamWConfig,
-    AdamWScalars, AttentionDims, AttentionOpts, BackendCapabilities, BackendCore, BackendFloat,
-    BackendId, BackendInt, BackendModule, BroadcastDims, Budget, BudgetTrimHandler, CeChunk,
-    CeGrads, Conv1dDims, Conv2dDims, Conv2dParams, ConvGrad, ConvTranspose2dDims,
-    ConvTranspose2dParams, DType, DeviceBuffer, GateDims, GatedRmsGrad, GdnDecayGrad, GdnDims,
-    GdnForward, GdnGrad, GdnInputs, InterleavedRopeDims, LinearCe, MuonNs5Config, Ns5Precision,
-    Numerics, OjasError, OptimizerKind, PartialRopeDims, PerHeadGateGrad, Reservation, RmsDims,
-    RopeDims, RopeLayout, SdpaDims, Tensor, ValueResidualGrad, MAX_PERMUTE_RANK,
-    METAL_MAX_GENERAL_HEAD_DIM,
+    gdn_log_decay_forward_dims, gdn_step_forward_dims, gelu_erf_forward_dims,
+    group_norm_forward_dims, interpolate_bilinear_forward_dims, kv_cache_write_dims,
+    layer_norm_forward_dims, linear_backward_dims, linear_backward_weight_dims,
+    linear_bias_forward_dims, linear_ce_dims, linear_forward_dims, mul_backward_dims,
+    mul_forward_dims, muon_ns5_step_dims, per_head_sigmoid_gate_backward_dims,
+    per_head_sigmoid_gate_forward_dims, permute_dims, refuse_unsupported_metal_gdn,
+    refuse_unsupported_metal_general_head_dim, refuse_unsupported_metal_head_dim,
+    relu_forward_dims, residual_add_backward_dims, residual_add_forward_dims,
+    rms_norm_backward_dims, rms_norm_forward_dims, rms_qk_norm_backward_dims,
+    rms_qk_norm_forward_dims, rms_qkv_norm_forward_dims, rope_half_split_backward_dims,
+    rope_half_split_forward_dims, rope_interleaved_backward_dims, rope_interleaved_forward_dims,
+    rope_partial_backward_dims, rope_partial_forward_dims, scale_forward_dims,
+    sigmoid_backward_dims, sigmoid_forward_dims, silu_backward_dims, silu_forward_dims, slice_dims,
+    softmax_forward_dims, topk_rows_dims, value_residual_blend_backward_dims,
+    value_residual_blend_forward_dims, AdamWConfig, AdamWScalars, AttentionDims, AttentionOpts,
+    BackendCapabilities, BackendCore, BackendFloat, BackendId, BackendInt, BackendModule,
+    BroadcastDims, Budget, BudgetTrimHandler, CeChunk, CeGrads, Conv1dDims, Conv2dDims,
+    Conv2dParams, ConvGrad, ConvTranspose2dDims, ConvTranspose2dParams, DType, DeviceBuffer,
+    GateDims, GatedRmsGrad, GdnDecayGrad, GdnDims, GdnForward, GdnGrad, GdnInputs,
+    InterleavedRopeDims, LinearCe, MuonNs5Config, Ns5Precision, Numerics, OjasError, OptimizerKind,
+    PartialRopeDims, PerHeadGateGrad, Reservation, RmsDims, RopeDims, RopeLayout, SdpaDims, Tensor,
+    ValueResidualGrad, MAX_PERMUTE_RANK, METAL_MAX_GENERAL_HEAD_DIM,
 };
 
 use crate::layout::{CONV1D_BWD_ROWS, CONV1D_WIDTHS, GATED_RMS_BWD_MAX_DIM, GATED_RMS_BWD_ROWS};
@@ -319,8 +320,10 @@ pub const METAL_SUPPORTED_OPS: &[&str] = &[
     "value_residual_blend_backward",
     "chunked_gdn_forward",
     "chunked_gdn_backward",
+    "gdn_step_forward",
     "causal_conv1d_silu_forward",
     "causal_conv1d_silu_backward",
+    "causal_conv1d_silu_stateful_forward",
     "gated_rms_norm_forward",
     "gated_rms_norm_backward",
     "rope_partial_forward",
@@ -4352,6 +4355,45 @@ impl BackendModule for MetalBackend {
         }
     }
 
+    fn gdn_step_forward(
+        &self,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        g: &Tensor,
+        beta: &Tensor,
+        state: &mut Tensor,
+    ) -> Result<Tensor, OjasError> {
+        const OP: &str = "gdn_step_forward";
+        let dims = gdn_step_forward_dims(q, k, v, g, beta, state)?;
+        let (qa, ka, va) = (self.f32(OP, q)?, self.f32(OP, k)?, self.f32(OP, v)?);
+        let (ga, ba) = (self.f32(OP, g)?, self.f32(OP, beta)?);
+        let sa = self.f32(OP, state)?;
+        self.unique(OP, state)?;
+        let key_dim = u32_dim(OP, dims.key_dim)?;
+        let scale = ojas_core::sdpa_scale(key_dim)?;
+        let copies = copied_elems(OP, ReadAs::Whole, &[qa, ka, va, ga, ba])?;
+        self.one(
+            OP,
+            v.shape(),
+            copies,
+            Cmd::GdnStep {
+                q: qa,
+                k: ka,
+                v: va,
+                g: ga,
+                beta: ba,
+                state: sa,
+                batch: u32_dim(OP, dims.batch)?,
+                seq: u32_dim(OP, dims.seq)?,
+                heads: u32_dim(OP, dims.heads)?,
+                key_dim,
+                val_dim: u32_dim(OP, dims.value_dim)?,
+                scale,
+            },
+        )
+    }
+
     fn causal_conv1d_silu_forward(
         &self,
         input: &Tensor,
@@ -4363,6 +4405,32 @@ impl BackendModule for MetalBackend {
         let geom = conv1d_geom(OP, &dims)?;
         let copies = copied_elems(OP, ReadAs::Whole, &[x, w])?;
         self.one(OP, input.shape(), copies, Cmd::Conv1d { x, w, geom })
+    }
+
+    fn causal_conv1d_silu_stateful_forward(
+        &self,
+        input: &Tensor,
+        weight: &Tensor,
+        state: &mut Tensor,
+    ) -> Result<Tensor, OjasError> {
+        const OP: &str = "causal_conv1d_silu_stateful_forward";
+        let dims = causal_conv1d_silu_stateful_forward_dims(input, weight, state)?;
+        let (x, w) = (self.f32(OP, input)?, self.f32(OP, weight)?);
+        let st = self.f32(OP, state)?;
+        self.unique(OP, state)?;
+        let geom = conv1d_geom(OP, &dims)?;
+        let copies = copied_elems(OP, ReadAs::Whole, &[x, w])?;
+        self.one(
+            OP,
+            input.shape(),
+            copies,
+            Cmd::Conv1dStateful {
+                x,
+                w,
+                state: st,
+                geom,
+            },
+        )
     }
 
     fn causal_conv1d_silu_backward(

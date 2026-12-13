@@ -69,6 +69,72 @@ pub(crate) fn conv1d_silu_forward(
     })
 }
 
+/// [`ojas_core::BackendModule::causal_conv1d_silu_stateful_forward`]: reads
+/// `state` (`[B, K - 1, C]`), computes `[B, T, C]` output, and updates `state`
+/// in place once the output is validated finite.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn conv1d_silu_stateful_forward(
+    op: &'static str,
+    budget: &Budget,
+    exec: Exec<'_>,
+    d: Conv1dDims,
+    x: &[f32],
+    w: &[f32],
+    state: &mut Tensor,
+    out_shape: &[usize],
+) -> Result<Tensor, OjasError> {
+    let state_len = state.num_elements()?;
+    state.ensure_writable_f32(state_len)?;
+    let km1 = d.width - 1;
+    let rows = d.batch * d.time;
+    let y = {
+        let s = state.f32_slice()?;
+        fill_rows(
+            op,
+            budget,
+            exec,
+            out_shape,
+            rows,
+            d.channels,
+            |range, out| {
+                for (local, row) in range.enumerate() {
+                    let (b, t) = (row / d.time, row % d.time);
+                    for c in 0..d.channels {
+                        let mut acc = 0.0f32;
+                        for j in 0..d.width {
+                            let ext_t = t + j;
+                            let xv = if ext_t < km1 {
+                                s[(b * km1 + ext_t) * d.channels + c]
+                            } else {
+                                x[(b * d.time + (ext_t - km1)) * d.channels + c]
+                            };
+                            acc += w[c * d.width + j] * xv;
+                        }
+                        out[local * d.channels + c] = silu_and_slope(acc).0;
+                    }
+                }
+                Ok(())
+            },
+        )?
+    };
+    let st = state.f32_slice_mut()?;
+    let st_stride = km1 * d.channels;
+    let x_stride = d.time * d.channels;
+    for b in 0..d.batch {
+        let st_b = &mut st[b * st_stride..(b + 1) * st_stride];
+        let x_b = &x[b * x_stride..(b + 1) * x_stride];
+        if d.time >= km1 {
+            let start = (d.time - km1) * d.channels;
+            st_b.copy_from_slice(&x_b[start..]);
+        } else {
+            let keep = (km1 - d.time) * d.channels;
+            st_b.copy_within(d.time * d.channels.., 0);
+            st_b[keep..].copy_from_slice(x_b);
+        }
+    }
+    Ok(y)
+}
+
 /// [`ojas_core::BackendModule::causal_conv1d_silu_backward`]: `(grad_input,
 /// grad_weight)`. `da = gy * silu'(a)` is formed once; then
 /// `gx[b, s, c] = sum_j w[c, j] * da[b, s + (K - 1) - j, c]` and

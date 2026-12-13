@@ -49,8 +49,10 @@ const VALUE_RESIDUAL_FORWARD: &str = "value_residual_blend_forward";
 const VALUE_RESIDUAL_BACKWARD: &str = "value_residual_blend_backward";
 const GDN_FORWARD: &str = "chunked_gdn_forward";
 const GDN_BACKWARD: &str = "chunked_gdn_backward";
+const GDN_STEP_FORWARD: &str = "gdn_step_forward";
 const CONV1D_FORWARD: &str = "causal_conv1d_silu_forward";
 const CONV1D_BACKWARD: &str = "causal_conv1d_silu_backward";
+const CONV1D_STATEFUL_FORWARD: &str = "causal_conv1d_silu_stateful_forward";
 const GATED_RMS_FORWARD: &str = "gated_rms_norm_forward";
 const GATED_RMS_BACKWARD: &str = "gated_rms_norm_backward";
 const ROPE_PARTIAL_FORWARD: &str = "rope_partial_forward";
@@ -1254,6 +1256,31 @@ pub fn chunked_gdn_backward_dims(
     Ok(dims)
 }
 
+/// [`crate::BackendModule::gdn_step_forward`]: every operand `F32`, in the order
+/// `q, k, v, g, beta, state`. Then `q` rank 4 `[B, T, H, Dk]`, `k` shaped like
+/// `q`, `v` `[B, T, H, Dv]`, `g` and `beta` `[B, T, H]`, and `state`
+/// `[B, H, Dk, Dv]`.
+pub fn gdn_step_forward_dims(
+    q: &Tensor,
+    k: &Tensor,
+    v: &Tensor,
+    g: &Tensor,
+    beta: &Tensor,
+    state: &Tensor,
+) -> Result<GdnDims, OjasError> {
+    const OP: &str = GDN_STEP_FORWARD;
+    let inputs = GdnInputs {
+        q,
+        k,
+        v,
+        g,
+        beta,
+        initial_state: Some(state),
+    };
+    f32_operands(OP, &gdn_operands(&inputs))?;
+    gdn_layout(OP, &inputs)
+}
+
 /// One element of any rank: every axis is 1 (zero axes were refused).
 fn is_scalar(t: &Tensor) -> bool {
     t.shape().iter().all(|&d| d == 1)
@@ -1320,6 +1347,37 @@ pub fn causal_conv1d_silu_backward_dims(
     f32_operands(OP, &[input, weight, grad_output])?;
     same(OP, input.shape(), grad_output.shape())?;
     conv1d_layout(OP, input, weight)
+}
+
+/// [`crate::BackendModule::causal_conv1d_silu_stateful_forward`]: `input`
+/// `[batch, time, channels]`, `weight` `[channels, width]` (`width >= 2`),
+/// and `state` `[batch, width - 1, channels]`, all `F32`.
+pub fn causal_conv1d_silu_stateful_forward_dims(
+    input: &Tensor,
+    weight: &Tensor,
+    state: &Tensor,
+) -> Result<Conv1dDims, OjasError> {
+    const OP: &str = CONV1D_STATEFUL_FORWARD;
+    f32_operands(OP, &[input, weight, state])?;
+    let dims = conv1d_layout(OP, input, weight)?;
+    if dims.width < 2 {
+        return Err(refuse(
+            OP,
+            format!("conv1d stateful width {} < 2", dims.width),
+        ));
+    }
+    let want = [dims.batch, dims.width - 1, dims.channels];
+    if state.shape() != want {
+        return Err(refuse(
+            OP,
+            format!(
+                "conv1d state {:?} != [batch, width - 1, channels] {:?}",
+                state.shape(),
+                want
+            ),
+        ));
+    }
+    Ok(dims)
 }
 
 /// [`crate::BackendModule::gated_rms_norm_forward`]: `input` and `gate` of one
@@ -6653,5 +6711,79 @@ mod tests {
             "muon_ns5_step",
             "[2, 3, 4]",
         );
+    }
+
+    #[test]
+    fn stateful_conv1d_and_gdn_step_shape_validators() {
+        // causal_conv1d_silu_stateful_forward_dims
+        let x = f(&[2, 5, 8]);
+        let w = f(&[8, 4]);
+        let st = f(&[2, 3, 8]);
+        let d = causal_conv1d_silu_stateful_forward_dims(&x, &w, &st).unwrap();
+        assert_eq!(d.batch, 2);
+        assert_eq!(d.time, 5);
+        assert_eq!(d.channels, 8);
+        assert_eq!(d.width, 4);
+
+        // width < 2 is refused (K - 1 would be 0)
+        shape_err(
+            causal_conv1d_silu_stateful_forward_dims(&x, &f(&[8, 1]), &f(&[2, 1, 8])),
+            "causal_conv1d_silu_stateful_forward",
+            "< 2",
+        );
+        // mismatched state shape
+        shape_err(
+            causal_conv1d_silu_stateful_forward_dims(&x, &w, &f(&[2, 4, 8])),
+            "causal_conv1d_silu_stateful_forward",
+            "state",
+        );
+        shape_err(
+            causal_conv1d_silu_stateful_forward_dims(&x, &w, &f(&[2, 8, 3])),
+            "causal_conv1d_silu_stateful_forward",
+            "state",
+        );
+        // wrong dtype on state
+        assert!(matches!(
+            causal_conv1d_silu_stateful_forward_dims(&x, &w, &u(&[2, 3, 8])),
+            Err(OjasError::Dtype {
+                op: "causal_conv1d_silu_stateful_forward",
+                ..
+            })
+        ));
+
+        // gdn_step_forward_dims
+        let q = f(&[2, 3, 4, 16]);
+        let k = f(&[2, 3, 4, 16]);
+        let v = f(&[2, 3, 4, 12]);
+        let g = f(&[2, 3, 4]);
+        let beta = f(&[2, 3, 4]);
+        let state = f(&[2, 4, 16, 12]);
+        let gd = gdn_step_forward_dims(&q, &k, &v, &g, &beta, &state).unwrap();
+        assert_eq!(gd.batch, 2);
+        assert_eq!(gd.seq, 3);
+        assert_eq!(gd.heads, 4);
+        assert_eq!(gd.key_dim, 16);
+        assert_eq!(gd.value_dim, 12);
+
+        // mismatched state shape
+        shape_err(
+            gdn_step_forward_dims(&q, &k, &v, &g, &beta, &f(&[2, 4, 16, 16])),
+            "gdn_step_forward",
+            "initial state",
+        );
+        // mismatched k shape
+        shape_err(
+            gdn_step_forward_dims(&q, &f(&[2, 3, 4, 8]), &v, &g, &beta, &state),
+            "gdn_step_forward",
+            "gdn k",
+        );
+        // wrong dtype on state
+        assert!(matches!(
+            gdn_step_forward_dims(&q, &k, &v, &g, &beta, &u(&[2, 4, 16, 12])),
+            Err(OjasError::Dtype {
+                op: "gdn_step_forward",
+                ..
+            })
+        ));
     }
 }

@@ -603,3 +603,77 @@ fn a_non_finite_gate_operand_is_a_deferred_fault_naming_the_op() {
         "gdn_log_decay_forward",
     );
 }
+
+#[test]
+fn stateful_conv1d_matches_cpu_across_prefill_and_decode() {
+    let (m, c) = (metal(), cpu());
+    for (i, &(b, t, ch, k)) in [(1, 9, 5, 4), (2, 7, 16, 4), (1, 6, 8, 2)]
+        .iter()
+        .enumerate()
+    {
+        let seed = 800 + 10 * i as u64;
+        let x = rand(&[b, t, ch], seed, 2.0);
+        let w = rand(&[ch, k], seed + 1, 1.0);
+        let x_vals = down(&x);
+        let wm = up(&m, &w);
+        let mut st_m = up(&m, &host(&vec![0.0; b * (k - 1) * ch], &[b, k - 1, ch]));
+        let mut st_c = host(&vec![0.0; b * (k - 1) * ch], &[b, k - 1, ch]);
+
+        let splits = [3usize, 1, 1, t - 5];
+        let mut offset = 0usize;
+        for &len in &splits {
+            let mut chunk = vec![0.0f32; b * len * ch];
+            for bi in 0..b {
+                for ti in 0..len {
+                    let s = (bi * t + offset + ti) * ch;
+                    let d = (bi * len + ti) * ch;
+                    chunk[d..d + ch].copy_from_slice(&x_vals[s..s + ch]);
+                }
+            }
+            let ct = host(&chunk, &[b, len, ch]);
+            let cm = up(&m, &ct);
+            let yc = ok(
+                "cpu",
+                c.causal_conv1d_silu_stateful_forward(&ct, &w, &mut st_c),
+            );
+            let ym = ok(
+                "metal",
+                m.causal_conv1d_silu_stateful_forward(&cm, &wm, &mut st_m),
+            );
+            ok("sync", m.sync());
+            rel_close(
+                &format!("conv stateful [{b},{t},{ch}] k={k} len={len}"),
+                &ym,
+                &yc,
+            );
+            offset += len;
+        }
+        rel_close(
+            &format!("conv stateful state [{b},{t},{ch}] k={k}"),
+            &st_m,
+            &st_c,
+        );
+    }
+}
+
+#[test]
+fn stateful_conv1d_refuses_bad_shape_and_shared_state() {
+    let m = metal();
+    let x = up(&m, &rand(&[1, 3, 4], 850, 1.0));
+    let w = up(&m, &rand(&[4, 4], 851, 1.0));
+    let mut bad_st = up(&m, &rand(&[1, 4, 4], 852, 1.0));
+    assert!(matches!(
+        m.causal_conv1d_silu_stateful_forward(&x, &w, &mut bad_st),
+        Err(OjasError::Shape {
+            op: "causal_conv1d_silu_stateful_forward",
+            ..
+        })
+    ));
+    let mut st = up(&m, &rand(&[1, 3, 4], 853, 1.0));
+    let alias = st.clone();
+    assert!(m
+        .causal_conv1d_silu_stateful_forward(&x, &w, &mut st)
+        .is_err());
+    drop(alias);
+    assert!(m.sync().is_ok());
+}

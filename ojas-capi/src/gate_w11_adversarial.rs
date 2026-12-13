@@ -101,9 +101,12 @@ fn the_call_table_covers_every_op() {
     // `huber_loss`, forward and backward; #55 and #67 both add these twenty,
     // one set of trait methods): compute ops named nowhere in this file, so
     // they are polled and `refused` rises by 25 in all.
+    // 143 since `gdn_step_forward` and `causal_conv1d_silu_stateful_forward`:
+    // compute ops named nowhere in this file, so they are polled and `refused`
+    // rises by 2.
     assert_eq!(
         ops.len(),
-        141,
+        143,
         "op count changed: pin the new op's admission"
     );
 }
@@ -210,7 +213,7 @@ fn a_tripped_gate_refuses_polling_ops_without_repolling_and_keeps_commit_ops_ope
     // `upload_from` (115 ops less the same four), polled as `upload` is;
     // 112 since `linear_accumulate` (116 ops less the same four); 137 since
     // the 25 ops above (141 ops less the same four), none in NEVER_POLL.
-    assert_eq!(refused, 137);
+    assert_eq!(refused, 139);
     assert_eq!(
         polls.load(Ordering::SeqCst),
         1,

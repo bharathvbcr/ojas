@@ -397,6 +397,35 @@ impl<B: Backend> Eval<B> {
     ) -> Result<(), OjasError> {
         self.backend.kv_cache_write(cache, src, at)
     }
+
+    /// [`ojas_core::BackendModule::causal_conv1d_silu_stateful_forward`]:
+    /// stateful depthwise causal conv + SiLU reading and updating `state`
+    /// (`[B, K - 1, C]`) in place.
+    pub fn conv1d_silu_stateful(
+        &self,
+        x: &Tensor,
+        w: &Tensor,
+        state: &mut Tensor,
+    ) -> Result<Tensor, OjasError> {
+        self.backend
+            .causal_conv1d_silu_stateful_forward(x, w, state)
+    }
+
+    /// [`ojas_core::BackendModule::gdn_step_forward`]: decode-only gated delta
+    /// rule step updating `state` (`[B, H, Dk, Dv]`) in place without
+    /// allocating training checkpoints.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gdn_step(
+        &self,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        g: &Tensor,
+        beta: &Tensor,
+        state: &mut Tensor,
+    ) -> Result<Tensor, OjasError> {
+        self.backend.gdn_step_forward(q, k, v, g, beta, state)
+    }
 }
 
 impl<B: Backend> Graph for Eval<B> {

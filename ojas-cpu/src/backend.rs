@@ -14,9 +14,10 @@ use ojas_core::{
     tanh_backward_dims, tanh_forward_dims, AffineGrad, LinearDims,
 };
 use ojas_core::{
-    causal_conv1d_silu_backward_dims, causal_conv1d_silu_forward_dims, clip_scale,
-    gated_rms_norm_backward_dims, gated_rms_norm_forward_dims, gdn_log_decay_backward_dims,
-    gdn_log_decay_forward_dims, rope_partial_backward_dims, rope_partial_forward_dims,
+    causal_conv1d_silu_backward_dims, causal_conv1d_silu_forward_dims,
+    causal_conv1d_silu_stateful_forward_dims, clip_scale, gated_rms_norm_backward_dims,
+    gated_rms_norm_forward_dims, gdn_log_decay_backward_dims, gdn_log_decay_forward_dims,
+    gdn_step_forward_dims, rope_partial_backward_dims, rope_partial_forward_dims,
     sigmoid_backward_dims, sigmoid_forward_dims, AdamWConfig, BackendCapabilities, BackendCore,
     BackendFloat, BackendId, BackendInt, BackendModule, Budget, DType, GatedRmsGrad, GdnDecayGrad,
     GdnForward, GdnGrad, GdnInputs, MuonNs5Config, Numerics, OjasError, OptimizerKind,
@@ -1660,6 +1661,37 @@ impl BackendModule for CpuBackend {
         }
     }
 
+    fn gdn_step_forward(
+        &self,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        g: &Tensor,
+        beta: &Tensor,
+        state: &mut Tensor,
+    ) -> Result<Tensor, OjasError> {
+        const OP: &str = "gdn_step_forward";
+        let dims = gdn_step_forward_dims(q, k, v, g, beta, state)?;
+        let exec = self.exec();
+        let [qv, kv, vv, gv, bv] = f32_operands(OP, exec, [q, k, v, g, beta])?;
+        let _ = f32_operands(OP, exec, [&*state])?;
+        let state_len = state.num_elements()?;
+        state.ensure_writable_f32(state_len)?;
+        let st = state.f32_slice_mut()?;
+        let x = gdn::Operands {
+            q: qv,
+            k: kv,
+            v: vv,
+            g: gv,
+            beta: bv,
+            s0: None,
+        };
+        let [output] = fill_outs(OP, &self.budget, exec, [v.shape()], |[out]| {
+            gdn::step_forward(OP, &self.budget, exec, dims, x, st, out)
+        })?;
+        Ok(output)
+    }
+
     fn causal_conv1d_silu_forward(
         &self,
         input: &Tensor,
@@ -1684,6 +1716,29 @@ impl BackendModule for CpuBackend {
         let [x, w, gy] = f32_operands(OP, exec, [input, weight, grad_output])?;
         let shapes = [input.shape(), weight.shape()];
         conv1d_silu_backward(OP, &self.budget, exec, dims, x, w, gy, shapes)
+    }
+
+    fn causal_conv1d_silu_stateful_forward(
+        &self,
+        input: &Tensor,
+        weight: &Tensor,
+        state: &mut Tensor,
+    ) -> Result<Tensor, OjasError> {
+        const OP: &str = "causal_conv1d_silu_stateful_forward";
+        let dims = causal_conv1d_silu_stateful_forward_dims(input, weight, state)?;
+        let exec = self.exec();
+        let [x, w] = f32_operands(OP, exec, [input, weight])?;
+        let _ = f32_operands(OP, exec, [&*state])?;
+        crate::hybrid::conv1d_silu_stateful_forward(
+            OP,
+            &self.budget,
+            exec,
+            dims,
+            x,
+            w,
+            state,
+            input.shape(),
+        )
     }
 
     fn gated_rms_norm_forward(

@@ -819,3 +819,92 @@ fn gdn_matches_an_f64_port_of_the_recurrence() {
         assert_normwise(&format!("f64 {name}"), &dl(g, got), w, BOUND);
     }
 }
+
+#[test]
+fn gdn_step_matches_chunked_and_cpu_across_prefill_and_decode() {
+    let (g, c) = (gpu(), cpu());
+    for (i, &(b, t, h, dk, dv)) in [(1, 7, 2, 16, 12), (2, 6, 2, 32, 16), (1, 8, 1, 64, 16)]
+        .iter()
+        .enumerate()
+    {
+        let x = problem(b, t, h, dk, dv, 1400 + 10 * i as u64);
+        let want = c.chunked_gdn_forward(x.inputs(true)).unwrap();
+        let qv = vals(&x.q);
+        let kv = vals(&x.k);
+        let vv = vals(&x.v);
+        let gv = vals(&x.g);
+        let bv = vals(&x.beta);
+        let mut st_g = up(&x.s0);
+
+        let splits = [3usize, 1, 1, t - 5];
+        let mut out_g = vec![0.0f32; b * t * h * dv];
+        let mut offset = 0usize;
+        for &len in &splits {
+            let slice_4d = |src: &[f32], d: usize| {
+                let mut buf = vec![0.0f32; b * len * h * d];
+                for bi in 0..b {
+                    for ti in 0..len {
+                        let s = (bi * t + offset + ti) * h * d;
+                        let dst = (bi * len + ti) * h * d;
+                        buf[dst..dst + h * d].copy_from_slice(&src[s..s + h * d]);
+                    }
+                }
+                up(&ht(&buf, &[b, len, h, d]))
+            };
+            let slice_3d = |src: &[f32]| {
+                let mut buf = vec![0.0f32; b * len * h];
+                for bi in 0..b {
+                    for ti in 0..len {
+                        let s = (bi * t + offset + ti) * h;
+                        let dst = (bi * len + ti) * h;
+                        buf[dst..dst + h].copy_from_slice(&src[s..s + h]);
+                    }
+                }
+                up(&ht(&buf, &[b, len, h]))
+            };
+            let y = g
+                .gdn_step_forward(
+                    &slice_4d(&qv, dk),
+                    &slice_4d(&kv, dk),
+                    &slice_4d(&vv, dv),
+                    &slice_3d(&gv),
+                    &slice_3d(&bv),
+                    &mut st_g,
+                )
+                .unwrap();
+            let yv = dl(g, &y);
+            for bi in 0..b {
+                for ti in 0..len {
+                    let s = (bi * len + ti) * h * dv;
+                    let dst = (bi * t + offset + ti) * h * dv;
+                    out_g[dst..dst + h * dv].copy_from_slice(&yv[s..s + h * dv]);
+                }
+            }
+            offset += len;
+        }
+        let label = format!("gdn_step B{b} T{t} H{h} Dk{dk} Dv{dv}");
+        tight(&format!("{label} o"), &out_g, &want.output);
+        tight(&format!("{label} fin"), &dl(g, &st_g), &want.final_state);
+    }
+}
+
+#[test]
+fn gdn_step_refuses_bad_shapes_and_shared_state() {
+    let g = gpu();
+    let x = problem(1, 2, 2, 16, 12, 1490).map(up);
+    let mut bad_st = up(&rnd(&[1, 2, 16, 16], 1499, 0.5));
+    assert!(matches!(
+        g.gdn_step_forward(&x.q, &x.k, &x.v, &x.g, &x.beta, &mut bad_st),
+        Err(OjasError::Shape {
+            op: "gdn_step_forward",
+            ..
+        })
+    ));
+    let mut st = x.s0.clone();
+    let alias = st.clone();
+    assert!(g
+        .gdn_step_forward(&x.q, &x.k, &x.v, &x.g, &x.beta, &mut st)
+        .is_err());
+    drop(alias);
+    g.sync().unwrap();
+}

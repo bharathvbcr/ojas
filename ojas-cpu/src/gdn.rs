@@ -370,6 +370,90 @@ fn forward_sequential(
     Ok(())
 }
 
+/// Decode-only gated delta rule forward: updates `state` (`[B, H, Dk, Dv]`) in
+/// place and writes `out` (`[B, T, H, Dv]`) without allocating `checkpoints`.
+pub(crate) fn step_forward(
+    op: &'static str,
+    budget: &Budget,
+    exec: Exec<'_>,
+    d: GdnDims,
+    x: Operands<'_>,
+    state: &mut [f32],
+    out: &mut [f32],
+) -> Result<(), OjasError> {
+    let g = Geom::new(op, &d)?;
+    let rows = d.rows();
+    let work = g.work(3);
+    let qk = product(op, &[rows, 2, g.dk])?;
+    let direct_out = g.h == 1 || g.t == 1;
+    let head_major = if direct_out {
+        0
+    } else {
+        product(op, &[rows, g.dv])?
+    };
+    let scratch = qk
+        .checked_add(head_major)
+        .ok_or_else(|| OjasError::OutOfRange {
+            op,
+            detail: "gdn step scratch length overflows".to_string(),
+        })?;
+    let per_task = product(op, &[g.inflight(exec, work), 2 * g.dv])?;
+    let charged = scratch
+        .checked_add(per_task)
+        .ok_or_else(|| OjasError::OutOfRange {
+            op,
+            detail: "gdn step scratch length overflows".to_string(),
+        })?;
+    let _hold = room_for(op, budget, charged)?;
+    let mut qh = l2norm_apply(x.q, g.dk, None);
+    for qv in qh.iter_mut() {
+        *qv *= g.scale;
+    }
+    let kh = l2norm_apply(x.k, g.dk, None);
+    let cancel = exec.pool.cancel_hook();
+    let head = |head: usize, oh: &mut [f32], st: &mut [f32]| {
+        cancel()?;
+        let (mut u, mut delta) = (vec![0.0f32; g.dv], vec![0.0f32; g.dv]);
+        for ti in 0..g.t {
+            let row = g.row(head, ti);
+            step(
+                st,
+                &kh[row * g.dk..(row + 1) * g.dk],
+                &x.v[row * g.dv..(row + 1) * g.dv],
+                exp_exact(x.g[row]),
+                x.beta[row],
+                &mut u,
+                &mut delta,
+            );
+            read_columns(
+                st,
+                &qh[row * g.dk..(row + 1) * g.dk],
+                &mut oh[ti * g.dv..(ti + 1) * g.dv],
+            );
+        }
+        Ok(())
+    };
+    if direct_out {
+        let parts: Vec<_> = out
+            .chunks_mut(g.t * g.dv)
+            .zip(state.chunks_mut(g.per))
+            .collect();
+        fill_parts(exec, work, parts, |i, (oh, st)| head(i, oh, st))?;
+    } else {
+        let mut heads_out = vec![0.0f32; rows * g.dv];
+        let parts: Vec<_> = heads_out
+            .chunks_mut(g.t * g.dv)
+            .zip(state.chunks_mut(g.per))
+            .collect();
+        fill_parts(exec, work, parts, |i, (oh, st)| head(i, oh, st))?;
+        to_token_major(&g, &heads_out, out, g.dv);
+    }
+    if state.iter().any(|v| !v.is_finite()) {
+        return Err(crate::validate::nonfinite(op));
+    }
+    Ok(())
+}
+
 /// One head's slices of the head-major gradient scratch.
 struct HeadGrads<'a> {
     dq: &'a mut [f32],

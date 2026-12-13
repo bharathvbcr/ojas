@@ -1189,3 +1189,92 @@ fn rope_partial_matches_f64_both_ways() {
         }
     }
 }
+
+#[test]
+fn stateful_conv1d_matches_uncached_and_cpu_across_prefill_and_decode() {
+    let (g, c) = (gpu(), cpu());
+    for (i, &(b, t, ch, k)) in [(1, 9, 5, 4), (2, 7, 16, 4), (1, 6, 8, 2)]
+        .iter()
+        .enumerate()
+    {
+        let seed = 700 + 10 * i as u64;
+        let x = rnd(&[b, t, ch], seed, 2.0);
+        let w = rnd(&[ch, k], seed + 1, 1.0);
+        let x_vals = vals(&x);
+        let want_uncached = c.causal_conv1d_silu_forward(&x, &w).unwrap();
+        let wd = up(&w);
+        let mut st_g = up(&ht(&vec![0.0; b * (k - 1) * ch], &[b, k - 1, ch]));
+        let mut st_c = ht(&vec![0.0; b * (k - 1) * ch], &[b, k - 1, ch]);
+
+        let splits = [3usize, 1, 1, t - 5];
+        let mut out_g = vec![0.0f32; b * t * ch];
+        let mut offset = 0usize;
+        for &len in &splits {
+            let mut chunk = vec![0.0f32; b * len * ch];
+            for bi in 0..b {
+                for ti in 0..len {
+                    let s = (bi * t + offset + ti) * ch;
+                    let d = (bi * len + ti) * ch;
+                    chunk[d..d + ch].copy_from_slice(&x_vals[s..s + ch]);
+                }
+            }
+            let ct = ht(&chunk, &[b, len, ch]);
+            let cd = up(&ct);
+            let yc = c
+                .causal_conv1d_silu_stateful_forward(&ct, &w, &mut st_c)
+                .unwrap();
+            let yg = g
+                .causal_conv1d_silu_stateful_forward(&cd, &wd, &mut st_g)
+                .unwrap();
+            let yg_vals = down(&yg);
+            tight(
+                &format!("stateful conv [{b},{t},{ch}] k={k} len={len}"),
+                &yg_vals,
+                &yc,
+                BOUND,
+            );
+            for bi in 0..b {
+                for ti in 0..len {
+                    let s = (bi * len + ti) * ch;
+                    let d = (bi * t + offset + ti) * ch;
+                    out_g[d..d + ch].copy_from_slice(&yg_vals[s..s + ch]);
+                }
+            }
+            offset += len;
+        }
+        tight(
+            &format!("stateful conv full [{b},{t},{ch}] k={k}"),
+            &out_g,
+            &want_uncached,
+            BOUND,
+        );
+        tight(
+            &format!("stateful conv state [{b},{t},{ch}] k={k}"),
+            &down(&st_g),
+            &st_c,
+            BOUND,
+        );
+    }
+}
+
+#[test]
+fn stateful_conv1d_refuses_bad_shapes_and_shared_state() {
+    let g = gpu();
+    let x = up(&rnd(&[1, 3, 4], 750, 1.0));
+    let w = up(&rnd(&[4, 4], 751, 1.0));
+    let mut bad_st = up(&rnd(&[1, 4, 4], 752, 1.0));
+    assert!(matches!(
+        g.causal_conv1d_silu_stateful_forward(&x, &w, &mut bad_st),
+        Err(OjasError::Shape {
+            op: "causal_conv1d_silu_stateful_forward",
+            ..
+        })
+    ));
+    let mut st = up(&rnd(&[1, 3, 4], 753, 1.0));
+    let alias = st.clone();
+    assert!(g
+        .causal_conv1d_silu_stateful_forward(&x, &w, &mut st)
+        .is_err());
+    drop(alias);
+    g.sync().unwrap();
+}

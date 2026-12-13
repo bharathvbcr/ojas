@@ -68,6 +68,65 @@ fn conv1d_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg
     put0(i, silu_of(conv_pre(i)));
 }
 
+// Stateful causal conv1d + SiLU. Words: 0 elements (B*T*C), 1 time, 2 channels,
+// 3 width. x0 = input [B, T, C], x1 = weight [C, K], x2 = state [B, K - 1, C].
+// y0 = silu(conv) [B, T, C].
+@compute @workgroup_size(256, 1, 1)
+fn conv1d_stateful_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = lane_index(wg, nwg, lid);
+    if (i >= pw(0u)) { return; }
+    let time = pw(1u);
+    let channels = pw(2u);
+    let width = pw(3u);
+    let km1 = width - 1u;
+    let row = i / channels;
+    let c = i % channels;
+    let t = row % time;
+    let b = row / time;
+    let first = b * time;
+    let s_base = b * km1;
+    var acc = 0.0;
+    for (var j = 0u; j < width; j = j + 1u) {
+        let w = x1[c * width + j];
+        report(w);
+        let ext_t = t + j;
+        var v = 0.0;
+        if (ext_t < km1) {
+            v = x2[(s_base + ext_t) * channels + c];
+        } else {
+            v = x0[(first + (ext_t - km1)) * channels + c];
+        }
+        report(v);
+        acc = acc + w * v;
+    }
+    put0(i, silu_of(acc));
+}
+
+// In-place conv1d state update. Words: 0 lanes (B*C), 1 time, 2 channels,
+// 3 width. x0 = input [B, T, C], y0 = state [B, K - 1, C] updated in place.
+// One lane per (b, c) shifts slots in ascending order so no unread slot is
+// overwritten.
+@compute @workgroup_size(256, 1, 1)
+fn conv1d_state_update(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = lane_index(wg, nwg, lid);
+    if (i >= pw(0u)) { return; }
+    let time = pw(1u);
+    let channels = pw(2u);
+    let width = pw(3u);
+    let km1 = width - 1u;
+    let b = i / channels;
+    let c = i % channels;
+    let s_base = b * km1;
+    let x_base = b * time;
+    for (var s = 0u; s < km1; s = s + 1u) {
+        if (s + time < km1) {
+            y0[(s_base + s) * channels + c] = y0[(s_base + s + time) * channels + c];
+        } else {
+            y0[(s_base + s) * channels + c] = x0[(x_base + s + time - km1) * channels + c];
+        }
+    }
+}
+
 // x0 = x, x1 = weight, x2 = grad_output. y0 = da = gy * silu'(pre).
 @compute @workgroup_size(256, 1, 1)
 fn conv1d_dpre(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {

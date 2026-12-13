@@ -4361,3 +4361,135 @@ kernel void ojas_conv1d_silu_bwd_dw(
     dw_part[(ulong)part * (ulong)dk + (ulong)col] = acc;
 }
 
+kernel void ojas_conv1d_silu_stateful_fwd(
+    device const float *x [[buffer(0)]],
+    device const float *w [[buffer(1)]],
+    device const float *state [[buffer(2)]],
+    device float *y [[buffer(3)]],
+    constant uint &B [[buffer(4)]],
+    constant uint &S [[buffer(5)]],
+    constant uint &D [[buffer(6)]],
+    constant uint &K [[buffer(7)]],
+    constant uint &bf16_accum [[buffer(8)]],
+    uint gid [[thread_position_in_grid]])
+{
+    const uint total = B * S * D;
+    if (gid >= total) return;
+    const uint d = gid % D;
+    const uint t = (gid / D) % S;
+    const uint b = gid / (D * S);
+    const uint km1 = K - 1u;
+    device const float *w_row = w + (ulong)d * K;
+    float sum = 0.0f;
+    for (uint k = 0u; k < K; ++k) {
+        const uint ext_t = t + k;
+        const float xv = (ext_t < km1)
+            ? state[((ulong)b * (ulong)km1 + (ulong)ext_t) * (ulong)D + (ulong)d]
+            : x[((ulong)b * (ulong)S + (ulong)(ext_t - km1)) * (ulong)D + (ulong)d];
+        if (bf16_accum != 0u) {
+            const float prod = ojas_bf16(ojas_bf16(xv) * ojas_bf16(w_row[k]));
+            sum = ojas_bf16(sum + prod);
+        } else {
+            sum += xv * w_row[k];
+        }
+    }
+    const float sig = precise::divide(1.0f, 1.0f + precise::exp(-sum));
+    y[gid] = sum * sig;
+}
+
+kernel void ojas_conv1d_state_update(
+    device const float *x [[buffer(0)]],
+    device float *state [[buffer(1)]],
+    constant uint &B [[buffer(2)]],
+    constant uint &S [[buffer(3)]],
+    constant uint &D [[buffer(4)]],
+    constant uint &K [[buffer(5)]],
+    uint gid [[thread_position_in_grid]])
+{
+    const uint total = B * D;
+    if (gid >= total) return;
+    const uint d = gid % D;
+    const uint b = gid / D;
+    const uint km1 = K - 1u;
+    const ulong s_base = (ulong)b * (ulong)km1;
+    const ulong x_base = (ulong)b * (ulong)S;
+    for (uint s = 0u; s < km1; ++s) {
+        if (s + S < km1) {
+            state[(s_base + (ulong)s) * (ulong)D + (ulong)d] =
+                state[(s_base + (ulong)(s + S)) * (ulong)D + (ulong)d];
+        } else {
+            state[(s_base + (ulong)s) * (ulong)D + (ulong)d] =
+                x[(x_base + (ulong)(s + S - km1)) * (ulong)D + (ulong)d];
+        }
+    }
+}
+
+static inline float ojas_gdn_l2_scale(device const float *row, uint dk) {
+    float peak = 0.0f;
+    for (uint i = 0u; i < dk; ++i) {
+        peak = max(peak, fabs(row[i]));
+    }
+    if (peak < 1.0e-18f) {
+        return precise::divide(1.0f, precise::sqrt(1.0e-6f));
+    }
+    const int e = min((int)((as_type<uint>(peak) >> 23u) & 0xffu) - 127, 126);
+    const float f = as_type<float>((uint)(127 - e) << 23u);
+    float acc = 0.0f;
+    for (uint i = 0u; i < dk; ++i) {
+        const float xs = row[i] * f;
+        acc += xs * xs;
+    }
+    const float sq = precise::sqrt(acc + (1.0e-6f * f) * f);
+    return precise::divide(f, sq);
+}
+
+kernel void ojas_gdn_step_fwd(
+    device const float *q [[buffer(0)]],
+    device const float *k [[buffer(1)]],
+    device const float *v [[buffer(2)]],
+    device const float *g [[buffer(3)]],
+    device const float *beta [[buffer(4)]],
+    device float *state [[buffer(5)]],
+    device float *out [[buffer(6)]],
+    constant uint &B [[buffer(7)]],
+    constant uint &T [[buffer(8)]],
+    constant uint &H [[buffer(9)]],
+    constant uint &Dk [[buffer(10)]],
+    constant uint &Dv [[buffer(11)]],
+    constant float &scale [[buffer(12)]],
+    uint gid [[thread_position_in_grid]])
+{
+    const uint total = B * H * Dv;
+    if (gid >= total) return;
+    const uint bh = gid / Dv;
+    const uint j = gid % Dv;
+    const uint b = bh / H;
+    const uint h = bh % H;
+    const ulong st_base = (ulong)bh * (ulong)Dk * (ulong)Dv;
+    for (uint ti = 0u; ti < T; ++ti) {
+        const ulong row = ((ulong)b * (ulong)T + (ulong)ti) * (ulong)H + (ulong)h;
+        device const float *q_row = q + row * (ulong)Dk;
+        device const float *k_row = k + row * (ulong)Dk;
+        const float rq = ojas_gdn_l2_scale(q_row, Dk) * scale;
+        const float rk = ojas_gdn_l2_scale(k_row, Dk);
+        const float a = precise::exp(g[row]);
+        float acc = 0.0f;
+        for (uint ik = 0u; ik < Dk; ++ik) {
+            const ulong at = st_base + (ulong)ik * (ulong)Dv + (ulong)j;
+            const float s = state[at] * a;
+            state[at] = s;
+            acc += s * (k_row[ik] * rk);
+        }
+        const float u = v[row * (ulong)Dv + (ulong)j] - acc;
+        const float delta = beta[row] * u;
+        float o = 0.0f;
+        for (uint ik = 0u; ik < Dk; ++ik) {
+            const ulong at = st_base + (ulong)ik * (ulong)Dv + (ulong)j;
+            const float s = state[at] + (k_row[ik] * rk) * delta;
+            state[at] = s;
+            o += s * (q_row[ik] * rq);
+        }
+        out[row * (ulong)Dv + (ulong)j] = o;
+    }
+}
+

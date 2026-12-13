@@ -1421,6 +1421,22 @@ pub(crate) enum Cmd {
         d_o: Arg,
         d_fin: Option<Arg>,
     },
+    /// Decode-only gated delta rule step updating `state` in place without
+    /// allocating checkpoints.
+    GdnStep {
+        q: Arg,
+        k: Arg,
+        v: Arg,
+        g: Arg,
+        beta: Arg,
+        state: Arg,
+        batch: u32,
+        seq: u32,
+        heads: u32,
+        key_dim: u32,
+        val_dim: u32,
+        scale: f32,
+    },
     /// Depthwise causal conv + SiLU over `[batch, seq, channels]` from a
     /// zero state, `w` `[channels, width]`.
     Conv1d {
@@ -1436,6 +1452,14 @@ pub(crate) enum Cmd {
         gy: Arg,
         geom: Conv1dGeom,
         part: usize,
+    },
+    /// Stateful depthwise causal conv + SiLU reading and updating `state`
+    /// (`[batch, width - 1, channels]`) in place.
+    Conv1dStateful {
+        x: Arg,
+        w: Arg,
+        state: Arg,
+        geom: Conv1dGeom,
     },
     /// Gated RMSNorm over rows of `dim`, `w` `[dim]`.
     GatedRms {

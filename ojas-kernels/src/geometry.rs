@@ -233,6 +233,14 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
         GridKind::Folded("lane i >= word 0 (elements)"),
     ),
     (
+        "conv1d_stateful_fwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "conv1d_state_update",
+        GridKind::Folded("lane i >= word 0 (batch * channels)"),
+    ),
+    (
         "conv1d_dpre",
         GridKind::Folded("lane i >= word 0 (elements)"),
     ),
@@ -268,6 +276,10 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
     ),
     (
         "gdn_fwd_step",
+        GridKind::Folded("lane i >= word 0 (B * H * Dv)"),
+    ),
+    (
+        "gdn_step_fwd",
         GridKind::Folded("lane i >= word 0 (B * H * Dv)"),
     ),
     (

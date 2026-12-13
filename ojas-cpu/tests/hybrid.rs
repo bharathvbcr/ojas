@@ -808,3 +808,225 @@ fn sigmoid_and_decay_refusals() {
     assert_nonfinite(ample.gdn_log_decay_forward(&f(30.0, &[2, 3]), &f(100.0, &[3]), &h));
     assert_eq!(ample.budget().live_bytes().unwrap(), 0);
 }
+
+// ---- stateful causal conv1d + SiLU & GDN step ------------------------------
+
+#[test]
+fn stateful_conv1d_matches_uncached_across_chunk_splits_and_threads() {
+    for (b, tt, c, k, splits) in [
+        (1, 9, 5, 4, vec![4usize, 1, 1, 3]),
+        (2, 7, 6, 4, vec![2, 1, 1, 1, 2]),
+        (1, 6, 4, 2, vec![1, 2, 1, 2]),
+        (2, 10, 8, 5, vec![3, 1, 2, 4]),
+    ] {
+        let x = rounded(&vals(41, b * tt * c, -2.0, 2.0));
+        let w = rounded(&vals(42, c * k, -1.0, 1.0));
+        for numerics in [Numerics::Exact, Numerics::Fast] {
+            let be1 = cpu(1, numerics);
+            let be4 = cpu(4, numerics);
+            let xt = t(&be1, &x, &[b, tt, c]);
+            let wt = t(&be1, &w, &[c, k]);
+            let uncached = host(&be1.causal_conv1d_silu_forward(&xt, &wt).unwrap());
+
+            let run = |be: &CpuBackend| {
+                let wt = t(be, &w, &[c, k]);
+                let mut state =
+                    Tensor::from_f32(&vec![0.0; b * (k - 1) * c], &[b, k - 1, c], be.budget())
+                        .unwrap();
+                let mut out = vec![0.0f32; b * tt * c];
+                let mut offset = 0usize;
+                for &len in &splits {
+                    let mut chunk = vec![0.0f64; b * len * c];
+                    for bi in 0..b {
+                        for ti in 0..len {
+                            let src = (bi * tt + offset + ti) * c;
+                            let dst = (bi * len + ti) * c;
+                            chunk[dst..dst + c].copy_from_slice(&x[src..src + c]);
+                        }
+                    }
+                    let ct = t(be, &chunk, &[b, len, c]);
+                    let y = host(
+                        &be.causal_conv1d_silu_stateful_forward(&ct, &wt, &mut state)
+                            .unwrap(),
+                    );
+                    for bi in 0..b {
+                        for ti in 0..len {
+                            let src = (bi * len + ti) * c;
+                            let dst = (bi * tt + offset + ti) * c;
+                            out[dst..dst + c].copy_from_slice(&y[src..src + c]);
+                        }
+                    }
+                    offset += len;
+                }
+                (out, host(&state))
+            };
+            let (out1, st1) = run(&be1);
+            let (out4, st4) = run(&be4);
+            assert_eq!(
+                bits(&out1),
+                bits(&uncached),
+                "b={b} t={tt} c={c} k={k} {numerics:?}"
+            );
+            assert_eq!(bits(&out1), bits(&out4), "thread invariance output");
+            assert_eq!(bits(&st1), bits(&st4), "thread invariance state");
+        }
+    }
+}
+
+#[test]
+fn stateful_conv1d_refusals_leave_state_untouched() {
+    let be = cpu(1, Numerics::Exact);
+    let x = t(&be, &vals(50, 2 * 3 * 4, -1.0, 1.0), &[2, 3, 4]);
+    let w = t(&be, &vals(51, 4 * 4, -1.0, 1.0), &[4, 4]);
+    let mut state = t(&be, &vals(52, 2 * 3 * 4, -1.0, 1.0), &[2, 3, 4]);
+    let before = bits(&host(&state));
+
+    // Shared state handle is refused.
+    let alias = state.clone();
+    assert!(be
+        .causal_conv1d_silu_stateful_forward(&x, &w, &mut state)
+        .is_err());
+    drop(alias);
+    assert_eq!(bits(&host(&state)), before);
+
+    // Non-finite input is refused and leaves state untouched.
+    let mut bad = vals(50, 2 * 3 * 4, -1.0, 1.0);
+    bad[5] = f64::NAN;
+    let bad_t = t(&be, &bad, &[2, 3, 4]);
+    assert_nonfinite(be.causal_conv1d_silu_stateful_forward(&bad_t, &w, &mut state));
+    assert_eq!(bits(&host(&state)), before);
+
+    // Non-finite output (overflow in dot product) leaves state untouched.
+    let huge = Tensor::from_f32(&[1e38f32; 2 * 3 * 4], &[2, 3, 4], be.budget()).unwrap();
+    let w_huge = Tensor::from_f32(&[10.0f32; 4 * 4], &[4, 4], be.budget()).unwrap();
+    assert_nonfinite(be.causal_conv1d_silu_stateful_forward(&huge, &w_huge, &mut state));
+    assert_eq!(bits(&host(&state)), before);
+}
+
+#[test]
+fn gdn_step_matches_chunked_gdn_forward_across_prefill_and_decode_steps() {
+    use ojas_core::GdnInputs;
+
+    for (b, tt, h, dk, dv, splits) in [
+        (1, 7, 2, 16, 12, vec![4usize, 1, 1, 1]),
+        (2, 6, 3, 8, 16, vec![2, 2, 1, 1]),
+        (1, 5, 1, 32, 32, vec![1, 1, 1, 1, 1]),
+    ] {
+        let q = rounded(&vals(60, b * tt * h * dk, -1.0, 1.0));
+        let k = rounded(&vals(61, b * tt * h * dk, -1.0, 1.0));
+        let v = rounded(&vals(62, b * tt * h * dv, -1.0, 1.0));
+        let g = rounded(&vals(63, b * tt * h, -1.0, -0.05));
+        let beta = rounded(&vals(64, b * tt * h, 0.1, 0.9));
+        let s0 = rounded(&vals(65, b * h * dk * dv, -0.5, 0.5));
+
+        for numerics in [Numerics::Exact, Numerics::Fast] {
+            let be1 = cpu(1, numerics);
+            let be4 = cpu(4, numerics);
+            let qt = t(&be1, &q, &[b, tt, h, dk]);
+            let kt = t(&be1, &k, &[b, tt, h, dk]);
+            let vt = t(&be1, &v, &[b, tt, h, dv]);
+            let gt = t(&be1, &g, &[b, tt, h]);
+            let bt = t(&be1, &beta, &[b, tt, h]);
+            let s0t = t(&be1, &s0, &[b, h, dk, dv]);
+            let ref_fwd = be1
+                .chunked_gdn_forward(GdnInputs {
+                    q: &qt,
+                    k: &kt,
+                    v: &vt,
+                    g: &gt,
+                    beta: &bt,
+                    initial_state: Some(&s0t),
+                })
+                .unwrap();
+
+            let run = |be: &CpuBackend| {
+                let mut state = t(be, &s0, &[b, h, dk, dv]);
+                let mut out = vec![0.0f32; b * tt * h * dv];
+                let mut offset = 0usize;
+                for &len in &splits {
+                    let slice_4d = |src: &[f64], d: usize| {
+                        let mut buf = vec![0.0f64; b * len * h * d];
+                        for bi in 0..b {
+                            for ti in 0..len {
+                                let s = (bi * tt + offset + ti) * h * d;
+                                let dst = (bi * len + ti) * h * d;
+                                buf[dst..dst + h * d].copy_from_slice(&src[s..s + h * d]);
+                            }
+                        }
+                        t(be, &buf, &[b, len, h, d])
+                    };
+                    let slice_3d = |src: &[f64]| {
+                        let mut buf = vec![0.0f64; b * len * h];
+                        for bi in 0..b {
+                            for ti in 0..len {
+                                let s = (bi * tt + offset + ti) * h;
+                                let dst = (bi * len + ti) * h;
+                                buf[dst..dst + h].copy_from_slice(&src[s..s + h]);
+                            }
+                        }
+                        t(be, &buf, &[b, len, h])
+                    };
+                    let y = host(
+                        &be.gdn_step_forward(
+                            &slice_4d(&q, dk),
+                            &slice_4d(&k, dk),
+                            &slice_4d(&v, dv),
+                            &slice_3d(&g),
+                            &slice_3d(&beta),
+                            &mut state,
+                        )
+                        .unwrap(),
+                    );
+                    for bi in 0..b {
+                        for ti in 0..len {
+                            let s = (bi * len + ti) * h * dv;
+                            let dst = (bi * tt + offset + ti) * h * dv;
+                            out[dst..dst + h * dv].copy_from_slice(&y[s..s + h * dv]);
+                        }
+                    }
+                    offset += len;
+                }
+                (out, host(&state))
+            };
+            let (out1, st1) = run(&be1);
+            let (out4, st4) = run(&be4);
+            assert_eq!(
+                bits(&out1),
+                bits(&host(&ref_fwd.output)),
+                "output {numerics:?}"
+            );
+            assert_eq!(
+                bits(&st1),
+                bits(&host(&ref_fwd.final_state)),
+                "state {numerics:?}"
+            );
+            assert_eq!(bits(&out1), bits(&out4), "thread invariance output");
+            assert_eq!(bits(&st1), bits(&st4), "thread invariance state");
+        }
+    }
+}
+
+#[test]
+fn gdn_step_refusals_leave_state_untouched() {
+    let be = cpu(1, Numerics::Exact);
+    let q = t(&be, &vals(70, 2 * 4 * 8, -1.0, 1.0), &[1, 2, 4, 8]);
+    let k = t(&be, &vals(71, 2 * 4 * 8, -1.0, 1.0), &[1, 2, 4, 8]);
+    let v = t(&be, &vals(72, 2 * 4 * 6, -1.0, 1.0), &[1, 2, 4, 6]);
+    let g = t(&be, &vals(73, 2 * 4, -1.0, -0.05), &[1, 2, 4]);
+    let beta = t(&be, &vals(74, 2 * 4, 0.1, 0.9), &[1, 2, 4]);
+    let mut state = t(&be, &vals(75, 4 * 8 * 6, -0.5, 0.5), &[1, 4, 8, 6]);
+    let before = bits(&host(&state));
+
+    let alias = state.clone();
+    assert!(be
+        .gdn_step_forward(&q, &k, &v, &g, &beta, &mut state)
+        .is_err());
+    drop(alias);
+    assert_eq!(bits(&host(&state)), before);
+
+    let mut bad_g = vals(73, 2 * 4, -1.0, -0.05);
+    bad_g[3] = f64::NAN;
+    let bad_gt = t(&be, &bad_g, &[1, 2, 4]);
+    assert_nonfinite(be.gdn_step_forward(&q, &k, &v, &bad_gt, &beta, &mut state));
+    assert_eq!(bits(&host(&state)), before);
+}

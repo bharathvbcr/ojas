@@ -21,10 +21,12 @@
 //!
 //! The MLP is SwiGLU `down(silu(gate(h)) * up(h))`.
 
-use ojas_core::{mrope_text_tables, Backend, Budget, CeChunk, MropeSection, OjasError, Tensor};
+use ojas_core::{
+    mrope_text_tables, Backend, Budget, CeChunk, DType, MropeSection, OjasError, Tensor,
+};
 
 use crate::block::ActivationCheckpoint;
-use crate::graph::Graph;
+use crate::graph::{Eval, Graph};
 use crate::lora::{
     dropout_mask, lora_down, lora_up, scale_constant, scaled_b, Entropy, LoraConfig, LoraSite,
 };
@@ -90,6 +92,186 @@ struct LayerNorms<V> {
     post: V,
     /// `(q_norm, k_norm)` of an attention layer.
     qk: Option<(V, V)>,
+}
+
+/// Precomputed `1 + w` RMSNorm weights for every Qwen3.5 layer and the final
+/// norm, computed once at decoder initialization.
+pub struct Qwen35Norms {
+    layers: Vec<LayerNorms<Tensor>>,
+    final_norm: Tensor,
+}
+
+impl Qwen35Norms {
+    /// Precompute `1 + w` for every `Qwen3_5RMSNorm` weight on `eval`.
+    pub fn new<B: Backend>(
+        eval: &mut Eval<B>,
+        params: &Qwen35Params<Tensor>,
+        tables: &Qwen35Tables,
+    ) -> Result<Self, OjasError> {
+        let one_d = eval.frozen(&tables.ones_hidden)?;
+        let one_h = eval.frozen(&tables.ones_head)?;
+        let mut layers = Vec::with_capacity(params.layers.len());
+        for l in &params.layers {
+            let qk = match &l.mixer {
+                MixerParams::Attention(m) => {
+                    Some((eval.add(&m.q_norm, &one_h)?, eval.add(&m.k_norm, &one_h)?))
+                }
+                MixerParams::GatedDeltaNet(_) => None,
+            };
+            layers.push(LayerNorms {
+                input: eval.add(&l.input_norm, &one_d)?,
+                post: eval.add(&l.post_norm, &one_d)?,
+                qk,
+            });
+        }
+        let final_norm = eval.add(&params.norm, &one_d)?;
+        Ok(Self { layers, final_norm })
+    }
+}
+
+/// Per-layer device-resident decode state for a Qwen3.5 hybrid tower.
+enum LayerCache {
+    GatedDeltaNet {
+        conv_q: Tensor,
+        conv_k: Tensor,
+        conv_v: Tensor,
+        gdn_state: Tensor,
+    },
+    Attention {
+        k_cache: Tensor,
+        v_cache: Tensor,
+    },
+}
+
+/// Device-resident hybrid cache for incremental Qwen3.5 decoding (batch = 1).
+///
+/// Holds `[1, K - 1, C]` causal convolution buffers and `[1, H, Dk, Dv]`
+/// recurrent states for `GatedDeltaNet` layers, and `[1, max_seq, Hkv, D]`
+/// key/value caches for `Attention` layers.
+pub struct Qwen35Cache {
+    layers: Vec<LayerCache>,
+    len: usize,
+    max_seq: usize,
+    dirty: bool,
+}
+
+impl Qwen35Cache {
+    /// Allocate a zero-initialized hybrid cache for `spec` and `max_seq`
+    /// positions directly on `backend`.
+    pub fn new<B: Backend>(
+        backend: &B,
+        spec: &Qwen35Spec,
+        max_seq: usize,
+    ) -> Result<Self, OjasError> {
+        spec.validate()?;
+        if max_seq == 0 {
+            return Err(shape(
+                "qwen35::Qwen35Cache::new",
+                "max_seq must be >= 1".into(),
+            ));
+        }
+        if spec.conv_width < 2 {
+            return Err(shape(
+                "qwen35::Qwen35Cache::new",
+                format!("conv_width {} < 2", spec.conv_width),
+            ));
+        }
+        let km1 = spec.conv_width - 1;
+        let qk_ch = spec.gdn_heads * spec.gdn_key_dim;
+        let v_ch = spec.gdn_heads * spec.gdn_value_dim;
+        let mut layers = Vec::with_capacity(spec.layers.len());
+        for mixer in &spec.layers {
+            let layer = match mixer {
+                crate::qwen35::spec::Qwen35Mixer::GatedDeltaNet => LayerCache::GatedDeltaNet {
+                    conv_q: backend.fill(&[1, km1, qk_ch], DType::F32, 0.0)?,
+                    conv_k: backend.fill(&[1, km1, qk_ch], DType::F32, 0.0)?,
+                    conv_v: backend.fill(&[1, km1, v_ch], DType::F32, 0.0)?,
+                    gdn_state: backend.fill(
+                        &[1, spec.gdn_heads, spec.gdn_key_dim, spec.gdn_value_dim],
+                        DType::F32,
+                        0.0,
+                    )?,
+                },
+                crate::qwen35::spec::Qwen35Mixer::Attention => LayerCache::Attention {
+                    k_cache: backend.fill(
+                        &[1, max_seq, spec.kv_heads, spec.head_dim],
+                        DType::F32,
+                        0.0,
+                    )?,
+                    v_cache: backend.fill(
+                        &[1, max_seq, spec.kv_heads, spec.head_dim],
+                        DType::F32,
+                        0.0,
+                    )?,
+                },
+            };
+            layers.push(layer);
+        }
+        Ok(Self {
+            layers,
+            len: 0,
+            max_seq,
+            dirty: false,
+        })
+    }
+
+    /// Number of positions currently committed in the cache.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// True when no positions are committed.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Maximum sequence capacity of the cache.
+    pub fn max_seq(&self) -> usize {
+        self.max_seq
+    }
+
+    /// Remaining free positions.
+    pub fn remaining(&self) -> usize {
+        self.max_seq.saturating_sub(self.len)
+    }
+
+    /// Reset the cache to position 0. GDN and convolution states are zeroed on
+    /// the device before the next forward runs.
+    pub fn reset(&mut self) {
+        self.len = 0;
+        self.dirty = true;
+    }
+
+    /// Commit `n` newly forwarded positions after the caller has synced.
+    pub fn advance(&mut self, n: usize) {
+        self.len += n;
+    }
+
+    fn ensure_clean<B: Backend>(&mut self, backend: &B) -> Result<(), OjasError> {
+        if !self.dirty {
+            return Ok(());
+        }
+        for layer in &mut self.layers {
+            if let LayerCache::GatedDeltaNet {
+                conv_q,
+                conv_k,
+                conv_v,
+                gdn_state,
+            } = layer
+            {
+                let cq_shape = conv_q.shape().to_vec();
+                let ck_shape = conv_k.shape().to_vec();
+                let cv_shape = conv_v.shape().to_vec();
+                let gs_shape = gdn_state.shape().to_vec();
+                *conv_q = backend.fill(&cq_shape, DType::F32, 0.0)?;
+                *conv_k = backend.fill(&ck_shape, DType::F32, 0.0)?;
+                *conv_v = backend.fill(&cv_shape, DType::F32, 0.0)?;
+                *gdn_state = backend.fill(&gs_shape, DType::F32, 0.0)?;
+            }
+        }
+        self.dirty = false;
+        Ok(())
+    }
 }
 
 /// `params` brought into `g` (on a tape, each is a leaf whose gradient
@@ -895,4 +1077,156 @@ fn attention<G: Graph>(
     let y = base_linear(g, &a, &m.wo)?;
     let o_down = site_down(g, os, om, &a)?;
     add_lora(g, lc, os, o_down.as_ref(), 0, y)
+}
+
+/// Incremental cached forward through the Qwen3.5 hybrid tower (`[1, T]` ->
+/// `[1, T, hidden]`) using native stateful conv1d, checkpoint-free GDN step,
+/// `kv_cache_write`, `cached_attention_forward`, and precomputed `1 + w`
+/// RMSNorm weights.
+///
+/// Updates device cache tensors for positions `cache.len()..cache.len() + T`,
+/// but leaves `cache.len()` unchanged; the caller must call
+/// `cache.advance(T)` after `eval.backend().sync()` succeeds.
+pub fn forward_hidden_cached<B: Backend>(
+    eval: &mut Eval<B>,
+    spec: &Qwen35Spec,
+    params: &Qwen35Params<Tensor>,
+    norms: &Qwen35Norms,
+    ids: &Tensor,
+    tables: &Qwen35Tables,
+    cache: &mut Qwen35Cache,
+) -> Result<Tensor, OjasError> {
+    const OP: &str = "qwen35::forward_hidden_cached";
+    let &[batch, seq] = ids.shape() else {
+        return Err(shape(
+            OP,
+            format!("ids rank {} != 2 [1, seq]", ids.shape().len()),
+        ));
+    };
+    if batch != 1 {
+        return Err(shape(
+            OP,
+            format!("cached decode requires batch 1, got {batch}"),
+        ));
+    }
+    if seq == 0 {
+        return Err(shape(OP, "seq must be >= 1".into()));
+    }
+    let at = cache.len();
+    let end = at
+        .checked_add(seq)
+        .ok_or_else(|| shape(OP, "position overflow".into()))?;
+    if end > cache.max_seq() {
+        return Err(OjasError::CapacityExceeded {
+            requested: end as u64,
+            cap: cache.max_seq() as u64,
+            live: at as u64,
+        });
+    }
+    if end > tables.len() {
+        return Err(shape(
+            OP,
+            format!("{end} positions for tables of {}", tables.len()),
+        ));
+    }
+    if params.layers.len() != spec.layers.len()
+        || norms.layers.len() != spec.layers.len()
+        || cache.layers.len() != spec.layers.len()
+    {
+        return Err(shape(
+            OP,
+            "params, norms, cache, and spec layer counts do not match".into(),
+        ));
+    }
+
+    cache.ensure_clean(eval.backend())?;
+
+    let r = spec.rotary_dim;
+    let byte_off = at * r * tables.cos.dtype().size();
+    let cos = tables.cos.narrow(byte_off, &[seq, r], &[r, 1])?;
+    let sin = tables.sin.narrow(byte_off, &[seq, r], &[r, 1])?;
+
+    let mut x = eval.embedding(&params.embed, ids)?;
+    for ((l, n), lc) in params
+        .layers
+        .iter()
+        .zip(&norms.layers)
+        .zip(&mut cache.layers)
+    {
+        let h = eval.rms_norm(&x, &n.input, spec.eps)?;
+        let mixed = match (&l.mixer, &n.qk, lc) {
+            (
+                MixerParams::GatedDeltaNet(m),
+                None,
+                LayerCache::GatedDeltaNet {
+                    conv_q,
+                    conv_k,
+                    conv_v,
+                    gdn_state,
+                },
+            ) => {
+                let heads = spec.gdn_heads;
+                let (dk, dv) = (spec.gdn_key_dim, spec.gdn_value_dim);
+                let q = eval.linear(&h, &m.wq)?;
+                let q = eval.conv1d_silu_stateful(&q, &m.conv_q, conv_q)?;
+                let q = eval.reshape(&q, &[1, seq, heads, dk])?;
+                let k = eval.linear(&h, &m.wk)?;
+                let k = eval.conv1d_silu_stateful(&k, &m.conv_k, conv_k)?;
+                let k = eval.reshape(&k, &[1, seq, heads, dk])?;
+                let v = eval.linear(&h, &m.wv)?;
+                let v = eval.conv1d_silu_stateful(&v, &m.conv_v, conv_v)?;
+                let v = eval.reshape(&v, &[1, seq, heads, dv])?;
+                let z = eval.linear(&h, &m.wz)?;
+                let z = eval.reshape(&z, &[1, seq, heads, dv])?;
+                let beta = eval.linear(&h, &m.wb)?;
+                let beta = eval.sigmoid(&beta)?;
+                let a = eval.linear(&h, &m.wa)?;
+                let decay = eval.gdn_log_decay(&a, &m.a_log, &m.dt_bias)?;
+                let o = eval.gdn_step(&q, &k, &v, &decay, &beta, gdn_state)?;
+                let o = eval.gated_rms_norm(&o, &z, &m.norm, spec.eps)?;
+                let o = eval.reshape(&o, &[1, seq, heads * dv])?;
+                eval.linear(&o, &m.out)?
+            }
+            (
+                MixerParams::Attention(m),
+                Some((qn, kn)),
+                LayerCache::Attention { k_cache, v_cache },
+            ) => {
+                let hd = spec.head_dim;
+                let q = eval.linear(&h, &m.wq)?;
+                let q = eval.reshape(&q, &[1, seq, spec.q_heads, hd])?;
+                let q = eval.rms_norm(&q, qn, spec.eps)?;
+                let q = eval.rope_partial(&q, &cos, &sin)?;
+                let k = eval.linear(&h, &m.wk)?;
+                let k = eval.reshape(&k, &[1, seq, spec.kv_heads, hd])?;
+                let k = eval.rms_norm(&k, kn, spec.eps)?;
+                let k = eval.rope_partial(&k, &cos, &sin)?;
+                let v = eval.linear(&h, &m.wv)?;
+                let v = eval.reshape(&v, &[1, seq, spec.kv_heads, hd])?;
+                eval.kv_cache_write(k_cache, &k, at)?;
+                eval.kv_cache_write(v_cache, &v, at)?;
+                let a = eval.cached_attn(&q, k_cache, v_cache, end, None)?;
+                let a = eval.reshape(&a, &[1, seq, spec.q_heads * hd])?;
+                let gate = eval.linear(&h, &m.wgate)?;
+                let gate = eval.sigmoid(&gate)?;
+                let a = eval.mul(&a, &gate)?;
+                eval.linear(&a, &m.wo)?
+            }
+            _ => {
+                return Err(shape(
+                    OP,
+                    "a layer's norms or cache do not match its mixer".into(),
+                ));
+            }
+        };
+        x = eval.add(&x, &mixed)?;
+        let h = eval.rms_norm(&x, &n.post, spec.eps)?;
+        let gate = eval.linear(&h, &l.gate)?;
+        let gate = eval.silu(&gate)?;
+        let up = eval.linear(&h, &l.up)?;
+        let act = eval.mul(&gate, &up)?;
+        let down = eval.linear(&act, &l.down)?;
+        x = eval.add(&x, &down)?;
+    }
+    eval.rms_norm(&x, &norms.final_norm, spec.eps)
 }

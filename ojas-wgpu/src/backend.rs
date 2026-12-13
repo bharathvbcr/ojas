@@ -116,8 +116,8 @@ use ojas_core::{
     MUON_NS5_A, MUON_NS5_B, MUON_NS5_C, MUON_NS_EPS,
 };
 use ojas_core::{
-    chunked_gdn_backward_dims, chunked_gdn_forward_dims, GdnDims, GdnForward, GdnGrad, GdnInputs,
-    GDN_CHECKPOINT_TOKENS,
+    causal_conv1d_silu_stateful_forward_dims, chunked_gdn_backward_dims, chunked_gdn_forward_dims,
+    gdn_step_forward_dims, GdnDims, GdnForward, GdnGrad, GdnInputs, GDN_CHECKPOINT_TOKENS,
 };
 use ojas_device::DeviceError;
 #[cfg(feature = "coop-matrix")]
@@ -140,7 +140,7 @@ pub const WGPU_TOPK_MAX_K: usize = 1024;
 /// One fault bit per op, by index. The fault words hold a 128-bit mask
 /// ([`FAULT_OPS`]); `OP_NAMES` may grow to that many, and the build refuses
 /// more.
-const OP_NAMES: [&str; 102] = [
+const OP_NAMES: [&str; 104] = [
     "embedding_forward",
     "embedding_backward",
     "linear_forward",
@@ -243,6 +243,8 @@ const OP_NAMES: [&str; 102] = [
     "interpolate_bilinear_backward",
     "rope_interleaved_forward",
     "rope_interleaved_backward",
+    "gdn_step_forward",
+    "causal_conv1d_silu_stateful_forward",
 ];
 
 const _: () = assert!(
@@ -365,6 +367,8 @@ const BILINEAR_F: Op = Op(98);
 const BILINEAR_B: Op = Op(99);
 const ROPE_INT_F: Op = Op(100);
 const ROPE_INT_B: Op = Op(101);
+const GDN_STEP_F: Op = Op(102);
+const CONV_STATEFUL_F: Op = Op(103);
 
 const fn k(module: WgslModule, entry: &'static str, slots: &'static [Slot]) -> Kernel {
     Kernel {
@@ -416,6 +420,8 @@ const DECAY_BWD: Kernel = k(
     &[R(2), R(3), R(4), R(5), W(6), W(7)],
 );
 const CONV1D_FWD: Kernel = k(Hybrid, "conv1d_fwd", &[R(2), R(3), W(6)]);
+const CONV1D_STATEFUL_FWD: Kernel = k(Hybrid, "conv1d_stateful_fwd", &[R(2), R(3), R(4), W(6)]);
+const CONV1D_STATE_UPDATE: Kernel = k(Hybrid, "conv1d_state_update", &[R(2), W(6)]);
 const CONV1D_DPRE: Kernel = k(Hybrid, "conv1d_dpre", &[R(2), R(3), R(4), W(6)]);
 const CONV1D_DX: Kernel = k(Hybrid, "conv1d_dx", &[R(2), R(3), W(6)]);
 const CONV1D_DW: Kernel = k(Hybrid, "conv1d_dw", &[R(2), R(3), W(6)]);
@@ -431,6 +437,7 @@ const ROPE_PARTIAL: Kernel = k(Hybrid, "rope_partial", &[R(2), R(3), R(4), W(6)]
 const GDN_PREP: Kernel = k(Gdn, "gdn_prep", &[R(2), R(3), R(4), R(5), R(6), W(7), W(8)]);
 const GDN_INIT: Kernel = k(Gdn, "gdn_init_state", &[R(2), W(7)]);
 const GDN_FWD_STEP: Kernel = k(Gdn, "gdn_fwd_step", &[R(2), W(7), W(8), W(9)]);
+const GDN_STEP_FWD: Kernel = k(Gdn, "gdn_step_fwd", &[R(2), W(7), W(8)]);
 const GDN_BWD_STATES: Kernel = k(Gdn, "gdn_bwd_states", &[R(2), R(3), W(7)]);
 const GDN_BWD_CHUNK: Kernel = k(Gdn, "gdn_bwd_chunk", &[R(2), R(3), R(4), W(7), W(8)]);
 const GDN_L2_BWD: Kernel = k(Gdn, "gdn_l2_bwd", &[R(2), R(3), R(4), W(7), W(8)]);
@@ -2644,8 +2651,10 @@ pub const WGPU_SUPPORTED_OPS: &[&str] = &[
     "value_residual_blend_backward",
     "chunked_gdn_forward",
     "chunked_gdn_backward",
+    "gdn_step_forward",
     "causal_conv1d_silu_forward",
     "causal_conv1d_silu_backward",
+    "causal_conv1d_silu_stateful_forward",
     "gated_rms_norm_forward",
     "gated_rms_norm_backward",
     "rope_partial_forward",
@@ -3783,6 +3792,67 @@ impl BackendModule for WgpuBackend {
         )
     }
 
+    fn gdn_step_forward(
+        &self,
+        q: &Tensor,
+        k: &Tensor,
+        v: &Tensor,
+        g: &Tensor,
+        beta: &Tensor,
+        state: &mut Tensor,
+    ) -> Result<Tensor, OjasError> {
+        let op = GDN_STEP_F;
+        let d = gdn_step_forward_dims(q, k, v, g, beta, state)?;
+        let qv = self.placed(op, q)?;
+        let kv = self.placed(op, k)?;
+        let vv = self.placed(op, v)?;
+        let gv = self.placed(op, g)?;
+        let bv = self.placed(op, beta)?;
+        self.placed(op, state)?;
+        self.gdn_caps(op, &d)?;
+        let bh = product(op, &[d.batch, d.heads])?;
+        let rows = d.rows();
+        let tok_elems = product(op, &[rows, 2 * d.key_dim + d.value_dim + 2])?;
+        self.fits(op, tok_elems)?;
+        self.fits(op, product(op, &[rows, 4])?)?;
+        let (rows_grid, lane_grid) = (
+            self.groups(rows)?,
+            self.lanes(product(op, &[bh, d.value_dim])?)?,
+        );
+        let scale = sdpa_scale(u(op, d.key_dim)?)?;
+        let sb = exclusive(op, state)?;
+        let (out, outb) = self.out(op, v.shape())?;
+        let mut job = self.job(op);
+        let qb = bind(op, &mut job, &qv)?;
+        let kb = bind(op, &mut job, &kv)?;
+        let vb = bind(op, &mut job, &vv)?;
+        let gb = bind(op, &mut job, &gv)?;
+        let betab = bind(op, &mut job, &bv)?;
+        let tok = job.scratch((tok_elems as u64) * 4)?;
+        let rs = job.scratch((rows as u64) * 16)?;
+        job.dispatch(
+            &GDN_PREP,
+            &[u(op, rows)?, u(op, d.key_dim)?, u(op, d.value_dim)?],
+            &[&qb, &kb, &vb, &gb, &betab, &tok, &rs],
+            rows_grid,
+        )?;
+        job.dispatch(
+            &GDN_STEP_FWD,
+            &[
+                u(op, bh * d.value_dim)?,
+                u(op, d.key_dim)?,
+                u(op, d.value_dim)?,
+                u(op, d.heads)?,
+                u(op, d.seq)?,
+                scale.to_bits(),
+            ],
+            &[&tok, &sb, &outb],
+            lane_grid,
+        )?;
+        job.commit()?;
+        Ok(out)
+    }
+
     fn causal_conv1d_silu_forward(
         &self,
         input: &Tensor,
@@ -3795,6 +3865,55 @@ impl BackendModule for WgpuBackend {
         let extra = [u(op, d.time)?, u(op, d.channels)?, u(op, d.width)?];
         let mut out = self.pointwise(op, &CONV1D_FWD, &[&xv, &wv], 1, &extra)?;
         out.pop().ok_or_else(|| shape(op, "no output"))
+    }
+
+    fn causal_conv1d_silu_stateful_forward(
+        &self,
+        input: &Tensor,
+        weight: &Tensor,
+        state: &mut Tensor,
+    ) -> Result<Tensor, OjasError> {
+        let op = CONV_STATEFUL_F;
+        let d = causal_conv1d_silu_stateful_forward_dims(input, weight, state)?;
+        let xv = self.placed(op, input)?;
+        let wv = self.placed(op, weight)?;
+        self.placed(op, state)?;
+        let n = product(op, &[d.batch, d.time, d.channels])?;
+        let state_elems = product(op, &[d.batch, d.width - 1, d.channels])?;
+        let bc = product(op, &[d.batch, d.channels])?;
+        self.fits(op, n)?;
+        self.fits(op, state_elems)?;
+        let (grid_n, grid_bc) = (self.lanes(n)?, self.lanes(bc)?);
+        let sb = exclusive(op, state)?;
+        let (out, outb) = self.out(op, input.shape())?;
+        let mut job = self.job(op);
+        let xb = bind(op, &mut job, &xv)?;
+        let wb = bind(op, &mut job, &wv)?;
+        self.check_finite(op, &mut job, &sb, state_elems)?;
+        job.dispatch(
+            &CONV1D_STATEFUL_FWD,
+            &[
+                u(op, n)?,
+                u(op, d.time)?,
+                u(op, d.channels)?,
+                u(op, d.width)?,
+            ],
+            &[&xb, &wb, &sb, &outb],
+            grid_n,
+        )?;
+        job.dispatch(
+            &CONV1D_STATE_UPDATE,
+            &[
+                u(op, bc)?,
+                u(op, d.time)?,
+                u(op, d.channels)?,
+                u(op, d.width)?,
+            ],
+            &[&xb, &sb],
+            grid_bc,
+        )?;
+        job.commit()?;
+        Ok(out)
     }
 
     /// `da = gy * silu'(pre)` into scratch, then `gx` and `gw` from it. `gw`

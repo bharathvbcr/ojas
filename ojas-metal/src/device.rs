@@ -373,6 +373,9 @@ const KERNELS: &[&str] = &[
     "ojas_conv1d_silu_fwd",
     "ojas_conv1d_silu_bwd_dx",
     "ojas_conv1d_silu_bwd_dw",
+    "ojas_conv1d_silu_stateful_fwd",
+    "ojas_conv1d_state_update",
+    "ojas_gdn_step_fwd",
 ];
 
 /// tessl's dims for a dense GDN call (one key head per value head).
@@ -2252,6 +2255,25 @@ impl Worker {
                 d_o,
                 d_fin,
             } => self.gdn_bwd(x, ckpt, d_o, d_fin),
+            Cmd::GdnStep {
+                q,
+                k,
+                v,
+                g,
+                beta,
+                state,
+                batch,
+                seq,
+                heads,
+                key_dim,
+                val_dim,
+                scale,
+            } => self.gdn_step(
+                [q, k, v, g, beta],
+                state,
+                [batch, seq, heads, key_dim, val_dim],
+                scale,
+            ),
             Cmd::Conv1d { x, w, geom } => self.conv1d(x, w, geom),
             Cmd::Conv1dBwd {
                 x,
@@ -2260,6 +2282,7 @@ impl Worker {
                 geom,
                 part,
             } => self.conv1d_bwd([x, w, gy], geom, part),
+            Cmd::Conv1dStateful { x, w, state, geom } => self.conv1d_stateful(x, w, state, geom),
             Cmd::GatedRms {
                 x,
                 z,
@@ -5190,6 +5213,76 @@ impl Worker {
         }
         self.check(&st, &y, ST_OUT)?;
         Ok(self.keep(vec![y]))
+    }
+
+    fn conv1d_stateful(&mut self, x: Arg, w: Arg, state: Arg, g: Conv1dGeom) -> Res<Reply> {
+        const OP: &str = "causal_conv1d_silu_stateful_forward";
+        self.writable(OP, state)?;
+        let [xv, wv] = self.wholes([x, w])?;
+        let sv = self.view(state)?;
+        let y = self.fresh(xv.n)?;
+        let st = self.status(OP)?;
+        for v in [&xv, &wv, &sv] {
+            self.check(&st, v, ST_IN)?;
+        }
+        let bf16_flag = u32::from(self.bf16_accum());
+        self.k1("ojas_conv1d_silu_stateful_fwd", xv.n, |b| {
+            bind(b, &xv, 0);
+            bind(b, &wv, 1);
+            bind(b, &sv, 2);
+            bind(b, &y, 3);
+            set_u32(b, g.batch, 4);
+            set_u32(b, g.seq, 5);
+            set_u32(b, g.channels, 6);
+            set_u32(b, g.width, 7);
+            set_u32(b, bf16_flag, 8);
+        })?;
+        self.k1(
+            "ojas_conv1d_state_update",
+            g.batch as usize * g.channels as usize,
+            |b| {
+                bind(b, &xv, 0);
+                bind(b, &sv, 1);
+                set_u32(b, g.batch, 2);
+                set_u32(b, g.seq, 3);
+                set_u32(b, g.channels, 4);
+                set_u32(b, g.width, 5);
+            },
+        )?;
+        self.check(&st, &y, ST_OUT)?;
+        Ok(self.keep(vec![y]))
+    }
+
+    fn gdn_step(&mut self, args: [Arg; 5], state: Arg, dims: [u32; 5], scale: f32) -> Res<Reply> {
+        const OP: &str = "gdn_step_forward";
+        self.writable(OP, state)?;
+        let [qv, kv, vv, gv, bv] = self.wholes(args)?;
+        let sv = self.view(state)?;
+        let out = self.fresh(vv.n)?;
+        let st = self.status(OP)?;
+        for v in [&qv, &kv, &vv, &gv, &bv, &sv] {
+            self.check(&st, v, ST_IN)?;
+        }
+        let [batch, seq, heads, key_dim, val_dim] = dims;
+        let lanes = batch as usize * heads as usize * val_dim as usize;
+        self.k1("ojas_gdn_step_fwd", lanes, |b| {
+            bind(b, &qv, 0);
+            bind(b, &kv, 1);
+            bind(b, &vv, 2);
+            bind(b, &gv, 3);
+            bind(b, &bv, 4);
+            bind(b, &sv, 5);
+            bind(b, &out, 6);
+            set_u32(b, batch, 7);
+            set_u32(b, seq, 8);
+            set_u32(b, heads, 9);
+            set_u32(b, key_dim, 10);
+            set_u32(b, val_dim, 11);
+            set_f32(b, scale, 12);
+        })?;
+        self.check(&st, &out, ST_OUT)?;
+        self.check(&st, &sv, ST_OUT)?;
+        Ok(self.keep(vec![out]))
     }
 
     fn conv1d_bwd(&mut self, args: [Arg; 3], g: Conv1dGeom, part: usize) -> Res<Reply> {

@@ -33,7 +33,7 @@ use crate::sample::{leading_candidates, ranked_candidates, GenerateConfig};
 /// vector the caller reserved for it, so the fold allocates nothing on the
 /// thread it runs on. A window longer than the reservation is refused rather
 /// than grown.
-struct CopyOut(Vec<f32>);
+pub(crate) struct CopyOut(pub(crate) Vec<f32>);
 
 impl ojas_core::HostFold for CopyOut {
     fn fold(&mut self, _: usize, window: ojas_core::HostSlice<'_>) -> Result<(), OjasError> {
@@ -57,9 +57,9 @@ impl ojas_core::HostFold for CopyOut {
 
 /// [`DeviceDecoder::forward_top`]'s fold for `k` > 1: the lent row ranked
 /// by [`ranked_candidates`] where it lies, with its refusals.
-struct Ranked {
-    k: usize,
-    ranked: Vec<(u32, f32)>,
+pub(crate) struct Ranked {
+    pub(crate) k: usize,
+    pub(crate) ranked: Vec<(u32, f32)>,
 }
 
 impl ojas_core::HostFold for Ranked {
@@ -121,13 +121,13 @@ impl HostTraffic {
         Ok(u64::try_from(n).unwrap_or(u64::MAX))
     }
 
-    fn upload(&mut self, t: &Tensor) -> Result<(), OjasError> {
+    pub(crate) fn upload(&mut self, t: &Tensor) -> Result<(), OjasError> {
         self.uploads = self.uploads.saturating_add(1);
         self.upload_bytes = self.upload_bytes.saturating_add(Self::bytes(t)?);
         Ok(())
     }
 
-    fn readback(&mut self, t: &Tensor) -> Result<(), OjasError> {
+    pub(crate) fn readback(&mut self, t: &Tensor) -> Result<(), OjasError> {
         self.readbacks = self.readbacks.saturating_add(1);
         self.readback_bytes = self.readback_bytes.saturating_add(Self::bytes(t)?);
         Ok(())
