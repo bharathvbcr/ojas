@@ -23,7 +23,7 @@ mod common;
 use common::*;
 use ojas_core::{BackendCore, BackendModule, GdnForward, GdnGrad, GdnInputs, OjasError, Tensor};
 use ojas_test_support::close::assert_normwise;
-use ojas_wgpu::{GdnWgpuKernel, WgpuBackend};
+use ojas_wgpu::{GdnWgpuKernel, WgpuBackend, GDN_WGPU_PRODUCTION};
 
 const BOUND: f64 = 2.0e-4;
 
@@ -522,7 +522,7 @@ fn key_or_value_dims_past_the_kernels_are_refused_and_record_nothing() {
 /// The sequential backward's state replay holds B * H * 64 * Dk * Dv f32:
 /// 33 heads of 128 x 128 is 138 MB, past the 128 MiB binding of a default-limit
 /// device. The refusal is CapacityExceeded, before anything is allocated or
-/// recorded. (The default Chunked WY backward eliminates the 138 MB replay
+/// recorded. (The opt-in Chunked WY backward eliminates the 138 MB replay
 /// buffer and fits comfortably.)
 #[test]
 fn a_replay_buffer_past_the_binding_size_is_refused_up_front() {
@@ -533,8 +533,7 @@ fn a_replay_buffer_past_the_binding_size_is_refused_up_front() {
     let ck = put(&g, &rnd(&[b, h, 1, dk, dv], 1201, 1.0));
     let d_o = put(&g, &rnd(&[b, t, h, dv], 1202, 1.0));
     let live = g.budget().live_bytes().unwrap();
-    let r =
-        g.chunked_gdn_backward_with(GdnWgpuKernel::Sequential, x.inputs(false), &ck, &d_o, None);
+    let r = g.chunked_gdn_backward(x.inputs(false), &ck, &d_o, None);
     assert!(
         matches!(r, Err(OjasError::CapacityExceeded { .. })),
         "{r:?}"
@@ -604,7 +603,7 @@ fn chunked_wy_cross_composes_checkpoints_with_sequential_and_respects_budget() {
     let tight = WgpuBackend::with_context(ctx, ojas_core::Budget::new(128 * 1024));
     let tx = x.map(|t| put(&tight, t));
     let live = tight.budget().live_bytes().unwrap();
-    let r = tight.chunked_gdn_forward(tx.inputs(true));
+    let r = tight.chunked_gdn_forward_with(GdnWgpuKernel::Chunked, tx.inputs(true));
     assert!(
         matches!(r, Err(OjasError::CapacityExceeded { .. })),
         "expected CapacityExceeded under tight budget, got {r:?}"
@@ -818,4 +817,163 @@ fn gdn_matches_an_f64_port_of_the_recurrence() {
     ] {
         assert_normwise(&format!("f64 {name}"), &dl(g, got), w, BOUND);
     }
+}
+
+/// Production wgpu routing defaults to `GdnWgpuKernel::Sequential` and matches
+/// CPU sequential reference on positive gates (`g = +1.5`) and extreme negative
+/// reset gates (`g[0] = -1e8`, `-1e17`, `g[0] = g[1] = -2e38`) without NaN or
+/// decay-cancellation divergence.
+#[test]
+fn production_routing_defaults_to_sequential_and_handles_edge_case_gates() {
+    assert_eq!(GDN_WGPU_PRODUCTION, GdnWgpuKernel::Sequential);
+    let (g, c) = (gpu(), cpu());
+
+    // 1. Positive gate g = +1.5 on a short sequence with non-zero initial state.
+    {
+        let (b, t, h, dk, dv) = (1, 16, 2, 16, 16);
+        let mut x = problem(b, t, h, dk, dv, 1500);
+        x.g = ht(&vec![1.5f32; b * t * h], &[b, t, h]);
+        let d_o = rnd(&[b, t, h, dv], 1501, 1.0);
+        let d_fin = rnd(&[b, h, dk, dv], 1502, 1.0);
+        let dx = x.map(up);
+        let want = run(&c, &x, true, &d_o, Some(&d_fin));
+        let got = run(g, &dx, true, &up(&d_o), Some(&up(&d_fin)));
+        g.sync().unwrap();
+        compare("pos_g_short", g, (&got.0, &got.1), (&want.0, &want.1));
+    }
+
+    // 2. Positive gate g = +1.5 across a full 64-token chunk where chunked WY's
+    // prefix sum exp(96) overflows to NaN, while sequential forward stays
+    // finite (s0 = 0, v non-zero only on the last 8 tokens).
+    {
+        let (b, t, h, dk, dv) = (1, 64, 1, 16, 16);
+        let mut x = problem(b, t, h, dk, dv, 1510);
+        x.g = ht(&vec![1.5f32; b * t * h], &[b, t, h]);
+        let mut v_vals = vals(&x.v);
+        for elem in &mut v_vals[..(t - 8) * h * dv] {
+            *elem = 0.0;
+        }
+        x.v = ht(&v_vals, &[b, t, h, dv]);
+        let dx = x.map(up);
+        let want_f = c.chunked_gdn_forward(x.inputs(false)).unwrap();
+        let got_f = g.chunked_gdn_forward(dx.inputs(false)).unwrap();
+        g.sync().unwrap();
+        tight("pos_g_chunk64 o", &dl(g, &got_f.output), &want_f.output);
+        tight(
+            "pos_g_chunk64 fin",
+            &dl(g, &got_f.final_state),
+            &want_f.final_state,
+        );
+    }
+
+    // 3. Extreme negative reset gates: -1e8, -1e17, and pair -2e38.
+    for (i, (name, prefix)) in [
+        ("reset_neg_1e8", &[-1e8f32][..]),
+        ("reset_neg_1e17", &[-1e17f32][..]),
+        ("reset_neg_2e38_pair", &[-2e38f32, -2e38f32][..]),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let (b, t, h, dk, dv) = (1, 16, 2, 16, 16);
+        let mut x = problem(b, t, h, dk, dv, 1520 + 10 * i as u64);
+        let mut g_vals = vec![-0.5f32; b * t * h];
+        for (ti, &val) in prefix.iter().enumerate() {
+            for hi in 0..h {
+                g_vals[ti * h + hi] = val;
+            }
+        }
+        x.g = ht(&g_vals, &[b, t, h]);
+        let d_o = rnd(&[b, t, h, dv], 1521 + 10 * i as u64, 1.0);
+        let d_fin = rnd(&[b, h, dk, dv], 1522 + 10 * i as u64, 1.0);
+        let dx = x.map(up);
+        let want = run(&c, &x, true, &d_o, Some(&d_fin));
+        let got = run(g, &dx, true, &up(&d_o), Some(&up(&d_fin)));
+        g.sync().unwrap();
+        compare(name, g, (&got.0, &got.1), (&want.0, &want.1));
+    }
+}
+
+/// Long-sequence production parity (`T > 256`, `Dk = Dv = 64`) between wgpu,
+/// CPU `Numerics::Fast`, and CPU `Numerics::Exact` with mixed normal gates,
+/// extreme negative resets, and a positive gate token.
+#[test]
+fn production_long_sequence_matches_cpu_fast_and_exact() {
+    let g = gpu();
+    let c_exact = cpu();
+    let c_fast = ojas_cpu::CpuBackend::with_threads(host_budget().clone(), 2)
+        .unwrap()
+        .with_numerics(ojas_core::Numerics::Fast);
+    let (b, t, h, dk, dv) = (1, 260, 1, 64, 64);
+    let mut x = problem(b, t, h, dk, dv, 1600);
+    let mut g_vals = vals(&x.g);
+    g_vals[0] = -1e17;
+    g_vals[64] = -2e38;
+    g_vals[65] = -2e38;
+    g_vals[130] = -1e8;
+    g_vals[200] = 1.5;
+    x.g = ht(&g_vals, &[b, t, h]);
+    let d_o = rnd(&[b, t, h, dv], 1601, 1.0);
+    let d_fin = rnd(&[b, h, dk, dv], 1602, 1.0);
+
+    let want_exact = run(&c_exact, &x, true, &d_o, Some(&d_fin));
+    let want_fast = run(&c_fast, &x, true, &d_o, Some(&d_fin));
+    assert_eq!(
+        vals(&want_fast.0.output)
+            .iter()
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>(),
+        vals(&want_exact.0.output)
+            .iter()
+            .map(|v| v.to_bits())
+            .collect::<Vec<_>>(),
+        "CPU Fast and Exact must match bit-for-bit under sequential production routing"
+    );
+
+    let dx = x.map(up);
+    let got = run(g, &dx, true, &up(&d_o), Some(&up(&d_fin)));
+    g.sync().unwrap();
+    compare(
+        "long_seq_mixed_gates",
+        g,
+        (&got.0, &got.1),
+        (&want_exact.0, &want_exact.1),
+    );
+}
+
+/// Memory budget checks for `GdnWgpuKernel::Sequential` backward on standard
+/// training shapes: `ws_elems = B * H * min(T, 64) * Dk * Dv` fits comfortably
+/// under the 128 MiB default storage binding limit, and a tight budget below
+/// `ws_elems * 4` refuses cleanly with `CapacityExceeded` without allocating.
+#[test]
+fn sequential_backward_memory_budget_on_standard_training_shapes() {
+    let g = fresh();
+    g.sync().unwrap();
+    let c = cpu();
+    // Standard training shape: B=1, T=128, H=4, Dk=64, Dv=64 -> ws = 4 MiB.
+    let (b, t, h, dk, dv) = (1, 128, 4, 64, 64);
+    let x = problem(b, t, h, dk, dv, 1700);
+    let d_o = rnd(&[b, t, h, dv], 1701, 1.0);
+    let dx = x.map(|t| put(&g, t));
+    let want = run(&c, &x, false, &d_o, None);
+    let got = run(&g, &dx, false, &put(&g, &d_o), None);
+    g.sync().unwrap();
+    compare("std_train_shape", &g, (&got.0, &got.1), (&want.0, &want.1));
+
+    // Tight budget (2 MiB, below the 4 MiB ws_elems scratch for H=4, Dk=Dv=64)
+    // refuses sequential backward up-front without allocating or recording.
+    let ctx = ojas_wgpu::WgpuContext::open().expect("wgpu adapter");
+    let tight = WgpuBackend::with_context(ctx, ojas_core::Budget::new(2 * 1024 * 1024));
+    let tx = x.map(|t| put(&tight, t));
+    let tf = tight.chunked_gdn_forward(tx.inputs(false)).unwrap();
+    let td_o = put(&tight, &d_o);
+    tight.sync().unwrap();
+    let live = tight.budget().live_bytes().unwrap();
+    let r = tight.chunked_gdn_backward(tx.inputs(false), &tf.checkpoints, &td_o, None);
+    assert!(
+        matches!(r, Err(OjasError::CapacityExceeded { .. })),
+        "expected CapacityExceeded when budget < ws_elems * 4, got {r:?}"
+    );
+    assert_eq!(tight.budget().live_bytes().unwrap(), live);
+    assert!(tight.sync().is_ok());
 }

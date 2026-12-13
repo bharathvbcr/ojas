@@ -56,24 +56,33 @@ const CKPT: usize = GDN_CHECKPOINT_TOKENS;
 
 /// Kernel implementation for GDN training forward and backward.
 ///
-/// [`Self::Sequential`] is retained as the token-sequential parity oracle;
-/// [`Self::Chunked`] decomposes each 64-token chunk into WY matrix products
-/// dispatched through [`crate::gemm`].
+/// [`Self::Sequential`] is the token-sequential parity oracle and production
+/// default; [`Self::Chunked`] decomposes each 64-token chunk into WY matrix
+/// products dispatched through [`crate::gemm`] via explicit opt-in
+/// ([`forward_with`] / [`backward_with`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum GdnKernel {
     Sequential,
+    /// Retained for explicit opt-in parity tests and future numerical work.
+    #[allow(dead_code)]
     Chunked,
 }
 
-/// Production GDN kernel route for `ojas-cpu` when chunked WY is selected.
-pub(crate) const GDN_PRODUCTION: GdnKernel = GdnKernel::Chunked;
+/// Production GDN kernel route for `ojas-cpu`.
+///
+/// Routed to [`GdnKernel::Sequential`] so arbitrary finite log-decay gates
+/// (including positive `g` and extreme negative reset values) avoid prefix-sum
+/// overflow, reset cancellation, and `f32` WY conditioning errors. This trades
+/// away chunked WY GEMM acceleration on long sequences (`T > 256`,
+/// `Dk, Dv >= 64`) under [`Numerics::Fast`] until a numerically conditioned WY
+/// kernel passes parity bars.
+pub(crate) const GDN_PRODUCTION: GdnKernel = GdnKernel::Sequential;
 
-/// Under [`Numerics::Fast`], sequences longer than this with head dimensions at
-/// least [`CHUNKED_MIN_DIM`] use the 64-token chunked WY GEMM kernel;
-/// [`Numerics::Exact`], shorter sequences (`T <= CHUNKED_MIN_TIME`), and
-/// smaller head dimensions (where the `64x64` WY matrices outweigh `Dk * Dv`)
-/// use [`GdnKernel::Sequential`], matching `attn.rs`'s `FLASH_MIN_TIME = 256`
-/// contract.
+/// Shape thresholds above which [`select_kernel`] dispatches to
+/// [`GDN_PRODUCTION`] under [`Numerics::Fast`] (matching `attn.rs`'s
+/// `FLASH_MIN_TIME = 256` contract); [`Numerics::Exact`], shorter sequences
+/// (`T <= CHUNKED_MIN_TIME`), and smaller head dimensions always use
+/// [`GdnKernel::Sequential`].
 const CHUNKED_MIN_TIME: usize = 256;
 const CHUNKED_MIN_DIM: usize = 64;
 
@@ -1548,6 +1557,200 @@ mod tests {
                 b.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
                 "Exact bits differed between 1 and 4 threads on output {idx}"
             );
+        }
+    }
+
+    #[test]
+    fn production_routes_to_sequential_including_long_fast_shapes() {
+        assert_eq!(GDN_PRODUCTION, GdnKernel::Sequential);
+        let pool = Arc::new(Pool::new(1).unwrap());
+        let d = GdnDims {
+            batch: 1,
+            seq: CHUNKED_MIN_TIME + 4,
+            heads: 2,
+            key_dim: CHUNKED_MIN_DIM,
+            value_dim: CHUNKED_MIN_DIM,
+            checkpoints: (CHUNKED_MIN_TIME + 4).div_ceil(CKPT),
+        };
+        for numerics in [Numerics::Fast, Numerics::Exact] {
+            let exec = Exec {
+                pool: &pool,
+                numerics,
+            };
+            assert_eq!(select_kernel(exec, d), GdnKernel::Sequential);
+        }
+    }
+
+    #[test]
+    fn production_fast_matches_exact_on_edge_case_gates_and_long_sequences() {
+        use crate::CpuBackend;
+        use ojas_core::{BackendModule, GdnInputs, Tensor};
+
+        let make_backend = |numerics| {
+            CpuBackend::with_threads(Budget::new(1 << 28), 2)
+                .unwrap()
+                .with_numerics(numerics)
+        };
+        let fast = make_backend(Numerics::Fast);
+        let exact = make_backend(Numerics::Exact);
+
+        let check_case = |label: &str,
+                          t: usize,
+                          dk: usize,
+                          dv: usize,
+                          g_vals: Vec<f32>,
+                          zero_early_v: bool,
+                          with_s0: bool| {
+            let b = 1usize;
+            let h = 1usize;
+            let rows = b * t * h;
+            let q = lcg_vec(rows * dk, 101, -1.0, 1.0);
+            let k = lcg_vec(rows * dk, 102, -1.0, 1.0);
+            let mut v = lcg_vec(rows * dv, 103, -1.0, 1.0);
+            if zero_early_v {
+                let keep = 8.min(t);
+                for elem in &mut v[..(t - keep) * dv] {
+                    *elem = 0.0;
+                }
+            }
+            let beta = lcg_vec(rows, 105, 0.1, 0.9);
+            let s0 = if with_s0 {
+                lcg_vec(b * h * dk * dv, 106, -0.5, 0.5)
+            } else {
+                vec![0.0; b * h * dk * dv]
+            };
+            let d_o = lcg_vec(rows * dv, 107, -1.0, 1.0);
+
+            let run_on = |be: &CpuBackend| {
+                let qt = Tensor::from_f32(&q, &[b, t, h, dk], be.budget()).unwrap();
+                let kt = Tensor::from_f32(&k, &[b, t, h, dk], be.budget()).unwrap();
+                let vt = Tensor::from_f32(&v, &[b, t, h, dv], be.budget()).unwrap();
+                let gt = Tensor::from_f32(&g_vals, &[b, t, h], be.budget()).unwrap();
+                let bt = Tensor::from_f32(&beta, &[b, t, h], be.budget()).unwrap();
+                let s0t = Tensor::from_f32(&s0, &[b, h, dk, dv], be.budget()).unwrap();
+                let dot = Tensor::from_f32(&d_o, &[b, t, h, dv], be.budget()).unwrap();
+                let inp = GdnInputs {
+                    q: &qt,
+                    k: &kt,
+                    v: &vt,
+                    g: &gt,
+                    beta: &bt,
+                    initial_state: with_s0.then_some(&s0t),
+                };
+                let fwd = be.chunked_gdn_forward(inp).unwrap();
+                let bwd = be
+                    .chunked_gdn_backward(inp, &fwd.checkpoints, &dot, None)
+                    .unwrap();
+                let mut out = vec![
+                    fwd.output.to_f32_vec().unwrap(),
+                    fwd.final_state.to_f32_vec().unwrap(),
+                    fwd.checkpoints.to_f32_vec().unwrap(),
+                    bwd.q.to_f32_vec().unwrap(),
+                    bwd.k.to_f32_vec().unwrap(),
+                    bwd.v.to_f32_vec().unwrap(),
+                    bwd.g.to_f32_vec().unwrap(),
+                    bwd.beta.to_f32_vec().unwrap(),
+                ];
+                if let Some(ds0) = bwd.initial_state {
+                    out.push(ds0.to_f32_vec().unwrap());
+                }
+                out
+            };
+
+            let got = run_on(&fast);
+            let want = run_on(&exact);
+            for (idx, (a, b)) in got.iter().zip(want.iter()).enumerate() {
+                assert!(
+                    a.iter().all(|v| v.is_finite()),
+                    "{label}: non-finite output in tensor {idx}"
+                );
+                assert_eq!(
+                    a.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    b.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                    "{label}: Fast diverged from Exact sequential on tensor {idx}"
+                );
+            }
+        };
+
+        // Positive gate g = +1.5 on a short sequence with non-zero initial state:
+        // exp(16 * 1.5) = exp(24) is finite in both forward and backward.
+        check_case("pos_g_short", 16, 16, 16, vec![1.5; 16], false, true);
+
+        // Positive gate g = +1.5 bursts on a long sequence (T > 256, Dk = Dv = 64)
+        // alternating with negative decay so both forward and backward stay
+        // mathematically finite.
+        {
+            let mut g_vals = vec![-0.5f32; 260];
+            for val in &mut g_vals[0..16] {
+                *val = 1.5;
+            }
+            for val in &mut g_vals[128..144] {
+                *val = 1.5;
+            }
+            check_case("pos_g_long_bursts", 260, 64, 64, g_vals, false, true);
+        }
+
+        // Full-chunk g = +1.5 on T = 260 (Dk = Dv = 64) where chunked WY's
+        // prefix sum overflows exp(96) -> NaN, while sequential forward stays
+        // finite when state is zero until the last 8 tokens.
+        {
+            let (b, t, h, dk, dv) = (1, 260, 1, 64, 64);
+            let rows = b * t * h;
+            let q = lcg_vec(rows * dk, 201, -1.0, 1.0);
+            let k = lcg_vec(rows * dk, 202, -1.0, 1.0);
+            let mut v = vec![0.0f32; rows * dv];
+            let tail = lcg_vec(8 * dv, 203, -1.0, 1.0);
+            v[(t - 8) * dv..].copy_from_slice(&tail);
+            let g_vals = vec![1.5f32; rows];
+            let beta = lcg_vec(rows, 205, 0.1, 0.9);
+            let run_fwd = |be: &CpuBackend| {
+                let qt = Tensor::from_f32(&q, &[b, t, h, dk], be.budget()).unwrap();
+                let kt = Tensor::from_f32(&k, &[b, t, h, dk], be.budget()).unwrap();
+                let vt = Tensor::from_f32(&v, &[b, t, h, dv], be.budget()).unwrap();
+                let gt = Tensor::from_f32(&g_vals, &[b, t, h], be.budget()).unwrap();
+                let bt = Tensor::from_f32(&beta, &[b, t, h], be.budget()).unwrap();
+                let fwd = be
+                    .chunked_gdn_forward(GdnInputs {
+                        q: &qt,
+                        k: &kt,
+                        v: &vt,
+                        g: &gt,
+                        beta: &bt,
+                        initial_state: None,
+                    })
+                    .unwrap();
+                (
+                    fwd.output.to_f32_vec().unwrap(),
+                    fwd.final_state.to_f32_vec().unwrap(),
+                )
+            };
+            let (fo, ff) = run_fwd(&fast);
+            let (eo, ef) = run_fwd(&exact);
+            assert!(fo.iter().all(|v| v.is_finite()));
+            assert!(ff.iter().all(|v| v.is_finite()));
+            assert_eq!(
+                fo.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                eo.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            );
+            assert_eq!(
+                ff.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                ef.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            );
+        }
+
+        // Extreme negative resets on long sequences (T > 256, Dk = Dv = 64):
+        // -1e8, -1e17, and pair -2e38 where chunked WY suffers decay
+        // cancellation or (-inf) - (-inf) = NaN.
+        for (name, prefix) in [
+            ("reset_neg_1e8", &[-1e8f32][..]),
+            ("reset_neg_1e17", &[-1e17f32][..]),
+            ("reset_neg_2e38_pair", &[-2e38f32, -2e38f32][..]),
+        ] {
+            let mut g_vals = vec![-0.5f32; 260];
+            for (i, &val) in prefix.iter().enumerate() {
+                g_vals[i] = val;
+            }
+            check_case(name, 260, 64, 64, g_vals, false, true);
         }
     }
 }

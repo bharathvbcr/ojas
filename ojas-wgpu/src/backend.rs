@@ -471,8 +471,10 @@ const GDN_WY_BWD_DS: Kernel = k(Gdn, "gdn_wy_bwd_ds", &[R(2), R(3), R(4), R(5), 
 
 /// Kernel implementation for GDN training on [`WgpuBackend`].
 ///
-/// [`Self::Sequential`] is retained as the token-sequential parity oracle;
-/// [`Self::Chunked`] dispatches 64-token workgroup-tiled WY matrix products.
+/// [`Self::Sequential`] is the token-sequential parity oracle and production
+/// default; [`Self::Chunked`] dispatches 64-token workgroup-tiled WY matrix
+/// products via explicit opt-in (`chunked_gdn_forward_with` /
+/// `chunked_gdn_backward_with`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GdnWgpuKernel {
     Sequential,
@@ -480,7 +482,15 @@ pub enum GdnWgpuKernel {
 }
 
 /// Production GDN kernel route for `ojas-wgpu`.
-pub const GDN_WGPU_PRODUCTION: GdnWgpuKernel = GdnWgpuKernel::Chunked;
+///
+/// Routed to [`GdnWgpuKernel::Sequential`] so arbitrary finite log-decay gates
+/// (including positive `g` and extreme negative reset values) avoid prefix-sum
+/// overflow, reset cancellation, and `f32` WY conditioning errors. This trades
+/// away chunked WY GEMM acceleration on long sequences and materializes
+/// per-chunk intermediate states in backward (`B * H * min(T, 64) * Dk * Dv`
+/// f32s, checked up-front by [`WgpuBackend::fits`]) until a numerically
+/// conditioned WY kernel passes parity bars.
+pub const GDN_WGPU_PRODUCTION: GdnWgpuKernel = GdnWgpuKernel::Sequential;
 const MUL_FWD: Kernel = k(Pointwise, "mul_fwd", &[R(2), R(3), W(6)]);
 const MUL_BWD: Kernel = k(Pointwise, "mul_bwd", &[R(2), R(3), R(4), W(6), W(7)]);
 const ADD_FWD: Kernel = k(Pointwise, "add_fwd", &[R(2), R(3), W(6)]);

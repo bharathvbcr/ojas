@@ -598,11 +598,11 @@ fn gdn_backward_charges_its_six_gradients_and_the_documented_scratch_only() {
 }
 
 /// Above `CHUNKED_MIN_TIME` (256) with `Dk, Dv >= CHUNKED_MIN_DIM` (64) under
-/// `Numerics::Fast`, `chunked_gdn_forward` and `_backward` route to the
-/// 64-token chunked WY kernel and charge its documented workspace
-/// (`T = 257, B = 1, H = 1, Dk = Dv = 64, NC = 5`).
+/// `Numerics::Fast`, production `chunked_gdn_forward` and `_backward` route to
+/// the sequential kernel (`GDN_PRODUCTION = GdnKernel::Sequential`) and charge
+/// its documented workspace (`T = 257, B = 1, H = 1, Dk = Dv = 64, NC = 5`).
 #[test]
-fn gdn_chunked_wy_charges_its_documented_scratch_only() {
+fn gdn_long_sequence_fast_charges_its_documented_scratch_only() {
     let inputs = Budget::new(16 << 20);
     let (t, dk, dv) = (257usize, 64usize, 64usize);
     let nc = t.div_ceil(GDN_CHECKPOINT_TOKENS);
@@ -620,18 +620,9 @@ fn gdn_chunked_wy_charges_its_documented_scratch_only() {
         beta: &beta,
         initial_state: Some(&s0),
     };
-    let max_len = GDN_CHECKPOINT_TOKENS;
-    // Fast GEMM packing scratch for (m=64, k=64, n=64): the larger of the
-    // whole-operand packing at ojas-cpu's 6x16 tile,
-    // ceil(64/6)*6*64 + ceil(64/16)*16*64 = 4224 + 4096 = 8320, and the one
-    // worker's thread-local buffer at the detected SIMD backend's tile
-    // (8320 at AVX2's 6x16, 8704 at NEON's 8x12 or AVX-512's 12x32).
-    let gemm_scratch: u64 =
-        (66 * 64 + 64 * 64).max(ojas_simd::sgemm_tile_scratch(64, 64, 64) as u64);
     let fwd_outputs = ((t * dv) + (dk * dv) + (nc * dk * dv)) as u64 * F32;
     let fwd_shared = (t * 2 * dk) as u64;
-    let fwd_task = (dk * dv + 2 * max_len * dk + 5 * max_len * dv + 4 * max_len * max_len) as u64
-        + gemm_scratch;
+    let fwd_task = (dk * dv + 2 * dv) as u64;
     exact_peak(
         "chunked_gdn_forward",
         fwd_outputs + (fwd_shared + fwd_task) * F32,
@@ -643,9 +634,8 @@ fn gdn_chunked_wy_charges_its_documented_scratch_only() {
         .unwrap();
     let gy = f32t(&inputs, t * dv, &[1, t, 1, dv]);
     let bwd_outputs = (2 * t * dk + t * dv + 2 * t + dk * dv) as u64 * F32;
-    let bwd_shared = (t * (4 * dk + dv + 6)) as u64;
-    let bwd_task = (dk * dv + 5 * max_len * dk + 9 * max_len * dv + 10 * max_len * max_len) as u64
-        + gemm_scratch;
+    let bwd_shared = (t * (4 * dk + dv + 4)) as u64;
+    let bwd_task = ((GDN_CHECKPOINT_TOKENS + 4) * dk * dv + 4 * dv + 3 * dk) as u64;
     exact_peak(
         "chunked_gdn_backward",
         bwd_outputs + (bwd_shared + bwd_task) * F32,
