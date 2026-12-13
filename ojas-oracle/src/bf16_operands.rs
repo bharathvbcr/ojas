@@ -985,8 +985,8 @@ fn other_ops_refuse<B: Backend + ?Sized>(
     let wf = up_f32(&w, &[8]).map_err(ojas(CHECK))?;
     let rope = [1usize, 4, 2, 8];
     let rb = up_bf16(&values(64, 13, 1.0), &rope).map_err(ojas(CHECK))?;
-    let cos = up_f32(&values(16, 14, 1.0), &[4, 4]).map_err(ojas(CHECK))?;
-    let sin = up_f32(&values(16, 15, 1.0), &[4, 4]).map_err(ojas(CHECK))?;
+    let cos = up_f32(&values(32, 14, 1.0), &[4, 8]).map_err(ojas(CHECK))?;
+    let sin = up_f32(&values(32, 15, 1.0), &[4, 8]).map_err(ojas(CHECK))?;
     let lambda = up_f32(&[0.5], &[]).map_err(ojas(CHECK))?;
     let mut calls: Vec<Refusal<'_>> = vec![
         (
