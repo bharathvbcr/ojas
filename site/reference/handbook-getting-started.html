@@ -325,21 +325,18 @@ assert_eq!(y.to_f32_vec().unwrap(), vec![1.0, 2.0, 4.0, 5.0]);</code></pre></div
 <p>To run the same op elsewhere, construct another backend (section 4) with a <code>Budget</code> and call the same trait method. <code>ojas-model/tests/device.rs:75-87</code> shows the open-or-skip pattern for wgpu and Metal. What each backend implements is tabulated, with a read-at provenance, in <a href="op-coverage.html">../op-coverage.md</a>.</p>
 <h2 id="6-first-training-step-rust">6. First training step (Rust) <a class="anchor" href="#6-first-training-step-rust" aria-label="Link to this section">#</a></h2>
 <p>The entry point is <code>ojas_model::Trainer</code> (re-exported in <code>ojas::prelude</code>). <code>Trainer::new(backend, spec, &amp;params, bin, cfg)</code> builds it and <code>step()</code> returns a <code>StepReport</code> with a <code>loss</code> (<code>ojas-model/src/trainer.rs:496</code> for <code>new</code>, <code>:744</code> for <code>step</code>; <code>ojas-model/tests/oracle_parity.rs:470</code> reads <code>.loss</code>). The tiny spec is <code>ModelSpec::tiny()</code> and its parameters come from <code>init_params(&amp;spec, seed, &amp;budget)</code>.</p>
-<p>Through <code>ojas::prelude::*</code>, disambiguated aliases (<code>NanolabLrSchedule</code>, <code>NanolabTrainConfig</code>) avoid collisions with <code>ojas-train</code>&#39;s Lappi trainer and schedule types without manual <code>as</code> renames. <code>token_bin</code> is a test helper (<code>ojas-model/tests/common/mod.rs:1216</code>) that writes a deterministic headerless token file and opens it:</p>
+<p>Through <code>ojas::prelude::*</code>, semantic types (<code>MultiplierLrSchedule</code>, <code>GptTrainConfig</code>) are ready to use alongside <code>ojas::train::step_loop</code>&#39;s <code>StepLoopConfig</code> and <code>AbsoluteLrSchedule</code> without collisions or manual <code>as</code> renames. <code>token_bin</code> is a test helper (<code>ojas-model/tests/common/mod.rs:1216</code>) that writes a deterministic headerless token file and opens it:</p>
 <div class="code"><span class="code-lang">rust</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>use ojas::prelude::*;
 
-let schedule = NanolabLrSchedule::Cosine(CosineSchedule::new(2, 40).unwrap());
-let cfg = NanolabTrainConfig::nanolab(2, 32, 2, 1337, schedule);   // batch, seq, accum, data seed, schedule
+let schedule = MultiplierLrSchedule::Cosine(CosineSchedule::new(2, 40).unwrap());
+let cfg = GptTrainConfig::nanolab(2, 32, 2, 1337, schedule);   // batch, seq, accum, data seed, schedule
 let params = init_params(&amp;ModelSpec::tiny(), 7, &amp;Budget::new(1 &lt;&lt; 30)).unwrap();
 let backend = CpuBackend::new(Budget::new(1 &lt;&lt; 30)).with_numerics(Numerics::Exact);
 let (_tmp, bin) = token_bin(20_000, 256);                   // test helper
 let mut t = Trainer::new(backend, ModelSpec::tiny(), &amp;params, bin, cfg).unwrap();
 let report = t.step().unwrap();                             // one step; report.loss</code></pre></div>
-<p>Without the test helper, a self-contained starter loop from <code>ojas-model/examples/first_training_step.rs</code> (generates a temporary synthetic headerless <code>u16</code> token file and cleans it up):</p>
-<div class="code"><span class="code-lang">rust</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>use ojas_core::{Budget, Numerics};
-use ojas_cpu::{CosineSchedule, CpuBackend, LrSchedule};
-use ojas_data::TokenBin;
-use ojas_model::{init_params, ModelSpec, TrainConfig, Trainer};
+<p>Without the test helper, a self-contained starter loop using only <code>ojas::prelude::*</code> (mirroring <code>ojas-model/examples/first_training_step.rs</code>, which generates a temporary synthetic headerless <code>u16</code> token file and cleans it up):</p>
+<div class="code"><span class="code-lang">rust</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>use ojas::prelude::*;
 
 let spec = ModelSpec::tiny();
 let params = init_params(&amp;spec, 7, &amp;Budget::new(1 &lt;&lt; 30)).unwrap();
@@ -356,8 +353,8 @@ let path = std::env::temp_dir().join(format!(&#34;ojas-starter-{}.bin&#34;, std:
 std::fs::write(&amp;path, &amp;bytes).unwrap();
 let bin = TokenBin::open_headerless(&amp;path).unwrap();
 
-let schedule = LrSchedule::Cosine(CosineSchedule::new(2, 40).unwrap());
-let cfg = TrainConfig::nanolab(2, 32, 2, 1337, schedule);   // batch, seq, accum, data seed, schedule
+let schedule = MultiplierLrSchedule::Cosine(CosineSchedule::new(2, 40).unwrap());
+let cfg = GptTrainConfig::nanolab(2, 32, 2, 1337, schedule);   // batch, seq, accum, data seed, schedule
 let mut trainer = Trainer::new(backend, spec, &amp;params, bin, cfg).unwrap();
 let report = trainer.step().unwrap();                       // one step; report.loss
 let _ = std::fs::remove_file(&amp;path);

@@ -1,6 +1,6 @@
 //! Nanolab cosine and warmup-stable-decay schedules, as a multiplier on each
-//! group's initial learning rate. [`LrSchedule`] selects one; [`WsdSchedule`]
-//! documents its own formula.
+//! group's initial learning rate. [`MultiplierLrSchedule`] selects one;
+//! [`WsdSchedule`] documents its own formula.
 //!
 //! `schedules.py` `CosineSchedule` returns an absolute LR. `apply_lr` then
 //! divides by the reference peak and multiplies each group's `initial_lr`, so
@@ -199,15 +199,15 @@ impl WsdSchedule {
     }
 }
 
-/// The learning-rate schedules a trainer can run: nanolab's `cosine` and
+/// The multiplier learning-rate schedules a GPT trainer can run: `cosine` and
 /// `wsd`.
 #[derive(Clone, Copy, Debug)]
-pub enum LrSchedule {
+pub enum MultiplierLrSchedule {
     Cosine(CosineSchedule),
     Wsd(WsdSchedule),
 }
 
-impl LrSchedule {
+impl MultiplierLrSchedule {
     pub fn warmup_steps(self) -> u64 {
         match self {
             Self::Cosine(s) => s.warmup_steps(),

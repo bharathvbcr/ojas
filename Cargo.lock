@@ -548,7 +548,9 @@ dependencies = [
  "ojas-core",
  "ojas-cpu",
  "ojas-data",
+ "ojas-device",
  "ojas-hip",
+ "ojas-infer",
  "ojas-io",
  "ojas-metal",
  "ojas-model",
@@ -609,6 +611,7 @@ dependencies = [
  "ojas-core",
  "ojas-simd",
  "ojas-test-support",
+ "ojas-train",
 ]
 
 [[package]]

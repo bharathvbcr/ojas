@@ -7,7 +7,7 @@
 //! field to its name.
 
 use ojas_core::OjasError;
-use ojas_cpu::{optim_group, OptimGroup};
+use ojas_train::{optim_group, OptimGroup};
 
 use crate::spec::ModelSpec;
 
@@ -32,7 +32,7 @@ pub struct ParamInfo {
     pub name: String,
     pub shape: Vec<usize>,
     pub init: Init,
-    /// `ojas_cpu::optim_group(ndim, embedding)`: the one owner of that policy.
+    /// `ojas_train::optim_group(ndim, embedding)`: the one owner of that policy.
     pub group: OptimGroup,
     /// False only for layer 0's `vr_lambda`: layer 0 has no earlier values
     /// to blend, so the parameter never receives a gradient and the

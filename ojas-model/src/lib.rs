@@ -21,9 +21,10 @@
 //!
 //! ```
 //! use ojas_core::{Budget, Numerics};
-//! use ojas_cpu::{CosineSchedule, CpuBackend, LrSchedule};
+//! use ojas_cpu::CpuBackend;
 //! use ojas_data::TokenBin;
 //! use ojas_model::{init_params, ModelSpec, TrainConfig, Trainer};
+//! use ojas_train::schedule::{CosineSchedule, MultiplierLrSchedule};
 //!
 //! let spec = ModelSpec::tiny();
 //! let params = init_params(&spec, 7, &Budget::new(1 << 30))?;
@@ -37,7 +38,7 @@
 //! std::fs::write(&path, &bytes)?;
 //! let bin = TokenBin::open_headerless(&path)?;
 //!
-//! let schedule = LrSchedule::Cosine(CosineSchedule::new(2, 40)?);
+//! let schedule = MultiplierLrSchedule::Cosine(CosineSchedule::new(2, 40)?);
 //! let cfg = TrainConfig::nanolab(1, 8, 1, 1337, schedule);
 //! let mut trainer = Trainer::new(backend, spec, &params, bin, cfg)?;
 //! let report = trainer.step()?;

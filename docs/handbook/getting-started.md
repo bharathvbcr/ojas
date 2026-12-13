@@ -182,13 +182,13 @@ To run the same op elsewhere, construct another backend (section 4) with a `Budg
 
 The entry point is `ojas_model::Trainer` (re-exported in `ojas::prelude`). `Trainer::new(backend, spec, &params, bin, cfg)` builds it and `step()` returns a `StepReport` with a `loss` (`ojas-model/src/trainer.rs:496` for `new`, `:744` for `step`; `ojas-model/tests/oracle_parity.rs:470` reads `.loss`). The tiny spec is `ModelSpec::tiny()` and its parameters come from `init_params(&spec, seed, &budget)`.
 
-Through `ojas::prelude::*`, disambiguated aliases (`NanolabLrSchedule`, `NanolabTrainConfig`) avoid collisions with `ojas-train`'s Lappi trainer and schedule types without manual `as` renames. `token_bin` is a test helper (`ojas-model/tests/common/mod.rs:1216`) that writes a deterministic headerless token file and opens it:
+Through `ojas::prelude::*`, semantic types (`MultiplierLrSchedule`, `GptTrainConfig`) are ready to use alongside `ojas::train::step_loop`'s `StepLoopConfig` and `AbsoluteLrSchedule` without collisions or manual `as` renames. `token_bin` is a test helper (`ojas-model/tests/common/mod.rs:1216`) that writes a deterministic headerless token file and opens it:
 
 ```rust
 use ojas::prelude::*;
 
-let schedule = NanolabLrSchedule::Cosine(CosineSchedule::new(2, 40).unwrap());
-let cfg = NanolabTrainConfig::nanolab(2, 32, 2, 1337, schedule);   // batch, seq, accum, data seed, schedule
+let schedule = MultiplierLrSchedule::Cosine(CosineSchedule::new(2, 40).unwrap());
+let cfg = GptTrainConfig::nanolab(2, 32, 2, 1337, schedule);   // batch, seq, accum, data seed, schedule
 let params = init_params(&ModelSpec::tiny(), 7, &Budget::new(1 << 30)).unwrap();
 let backend = CpuBackend::new(Budget::new(1 << 30)).with_numerics(Numerics::Exact);
 let (_tmp, bin) = token_bin(20_000, 256);                   // test helper
@@ -196,13 +196,10 @@ let mut t = Trainer::new(backend, ModelSpec::tiny(), &params, bin, cfg).unwrap()
 let report = t.step().unwrap();                             // one step; report.loss
 ```
 
-Without the test helper, a self-contained starter loop from `ojas-model/examples/first_training_step.rs` (generates a temporary synthetic headerless `u16` token file and cleans it up):
+Without the test helper, a self-contained starter loop using only `ojas::prelude::*` (mirroring `ojas-model/examples/first_training_step.rs`, which generates a temporary synthetic headerless `u16` token file and cleans it up):
 
 ```rust
-use ojas_core::{Budget, Numerics};
-use ojas_cpu::{CosineSchedule, CpuBackend, LrSchedule};
-use ojas_data::TokenBin;
-use ojas_model::{init_params, ModelSpec, TrainConfig, Trainer};
+use ojas::prelude::*;
 
 let spec = ModelSpec::tiny();
 let params = init_params(&spec, 7, &Budget::new(1 << 30)).unwrap();
@@ -219,8 +216,8 @@ let path = std::env::temp_dir().join(format!("ojas-starter-{}.bin", std::process
 std::fs::write(&path, &bytes).unwrap();
 let bin = TokenBin::open_headerless(&path).unwrap();
 
-let schedule = LrSchedule::Cosine(CosineSchedule::new(2, 40).unwrap());
-let cfg = TrainConfig::nanolab(2, 32, 2, 1337, schedule);   // batch, seq, accum, data seed, schedule
+let schedule = MultiplierLrSchedule::Cosine(CosineSchedule::new(2, 40).unwrap());
+let cfg = GptTrainConfig::nanolab(2, 32, 2, 1337, schedule);   // batch, seq, accum, data seed, schedule
 let mut trainer = Trainer::new(backend, spec, &params, bin, cfg).unwrap();
 let report = trainer.step().unwrap();                       // one step; report.loss
 let _ = std::fs::remove_file(&path);

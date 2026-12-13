@@ -322,19 +322,16 @@ let grads: Vec&lt;Option&lt;Vec&lt;u32&gt;&gt;&gt; = [x, w1, w2]
 <tr><td><code>MODEL_FILE</code>, <code>OPTIM_FILE</code>, <code>STATE_FILE</code></td><td><code>ojas-model/src/checkpoint.rs:52</code>, <code>:54</code>, <code>:56</code></td></tr>
 <tr><td><code>load_model</code>, <code>load_spec</code></td><td><code>ojas-model/src/load.rs:57</code>, <code>:48</code></td></tr>
 <tr><td>Muon NS5 constants, AdamW constants</td><td><code>ojas-core/src/backend.rs:161-173</code></td></tr>
-<tr><td><code>CosineSchedule</code>, <code>LrSchedule</code> (enum), <code>HybridOptimizer</code>, <code>OptimGroup</code></td><td><code>ojas-cpu/src/schedule.rs:34</code>, <code>:205</code>; the last two are imported in <code>ojas-model/tests/trainer.rs:15-17</code></td></tr>
+<tr><td><code>CosineSchedule</code>, <code>WsdSchedule</code>, <code>MultiplierLrSchedule</code>, <code>OptimGroup</code>, <code>optim_group</code></td><td><code>ojas::schedule</code> (<code>ojas-train/src/multiplier_schedule.rs</code>, <code>ojas-train/src/optim_group.rs</code>); <code>HybridOptimizer</code> lives in <code>ojas::cpu</code></td></tr>
 </tbody></table></div>
 <p>Save, drop, and resume bit for bit (see <code>ojas-model/tests/checkpoint.rs:178-222</code>):</p>
 <div class="code"><span class="code-lang">rust</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>use std::path::Path;
-use ojas_core::{Budget, Numerics};
-use ojas_cpu::{CosineSchedule, CpuBackend, LrSchedule};
-use ojas_data::TokenBin;
-use ojas_model::{init_params, ModelSpec, TrainConfig, Trainer};
+use ojas::prelude::*;
 
 let spec = ModelSpec::tiny();
 let params = init_params(&amp;spec, 5, &amp;Budget::new(1 &lt;&lt; 30)).unwrap();
-let schedule = LrSchedule::Cosine(CosineSchedule::new(2, 40).unwrap());
-let cfg = TrainConfig::nanolab(2, 32, 2, 1337, schedule);
+let schedule = MultiplierLrSchedule::Cosine(CosineSchedule::new(2, 40).unwrap());
+let cfg = GptTrainConfig::nanolab(2, 32, 2, 1337, schedule);
 let bin_path = Path::new(&#34;tokens.bin&#34;);
 let ckpt_dir = Path::new(&#34;ckpt&#34;);
 
@@ -349,8 +346,6 @@ let mut resumed = Trainer::resume_from(resume_backend, ckpt_dir, TokenBin::open_
 <p><code>TokenBin::open_headerless</code> opens a headerless <code>u16</code> token file (see <code>ojas-model/examples/first_training_step.rs</code> for synthetic generation).</p>
 <p><strong>Gotchas.</strong></p>
 <ul>
-<li><strong>Name collisions.</strong> <code>ojas_model::TrainConfig</code> (<code>ojas-model/src/trainer.rs:111</code>) is the nanolab trainer&#39;s config. <code>ojas_train::lappi::trainer::TrainConfig</code> (<code>ojas-train/src/lappi/trainer.rs:553</code>) is a different struct used by the Qwen3.5 loop (section 5). Likewise <code>ojas_cpu::LrSchedule</code> (an enum, <code>ojas-cpu/src/schedule.rs:205</code>) is not <code>ojas_train::lappi::schedule::LrSchedule</code> (a struct, <code>ojas-train/src/lappi/schedule.rs:154</code>). <code>Trainer&lt;B&gt;</code> is a struct; <code>train(...)</code> is the free function of the other trainer.
-</li>
 <li><code>save</code> and <code>resume_from</code> are in <code>checkpoint.rs</code>, not <code>trainer.rs</code>. A checkpoint is three files: weights, optimizer moments and a v1 state file (<code>ojas-model/src/checkpoint.rs:1-8</code>).
 </li>
 <li>Resume is strict: the saved config text (<code>TrainConfig::to_json</code>) must equal the caller&#39;s, <code>data_seed</code> must agree, and a different <code>tokenizer_hash</code> is refused; <code>git_sha</code> may differ (<code>ojas-model/src/checkpoint.rs:690-725</code>). Every check runs before the first tensor is read.
@@ -379,33 +374,31 @@ let mut resumed = Trainer::resume_from(resume_backend, ckpt_dir, TokenBin::open_
 <tr><td><code>load_hf_pinned</code> (base pinned by sha256, onto the host), <code>place_hf_pinned</code> (the same pin, placed straight onto a backend: what <code>open_lora</code> and <code>open_full</code> use), <code>lora_targets</code></td><td><code>ojas-model/src/qwen35/params.rs:1195</code>, <code>:1217</code>, <code>:1794</code></td></tr>
 <tr><td><code>LoraConfig::new</code> (rank, alpha, dropout)</td><td><code>ojas-model/src/lora.rs:101</code> (struct), <code>:111</code> (constructor)</td></tr>
 <tr><td><code>ActivationCheckpoint</code> (Off, Blocks)</td><td><code>ojas-model/src/block.rs:324</code></td></tr>
-<tr><td>The loop: <code>train</code>, <code>train_with_after_step</code>, <code>train_epochs</code></td><td><code>ojas-train/src/lappi/trainer.rs:694</code>, <code>:760</code>, <code>:1408</code></td></tr>
-<tr><td><code>CheckpointPolicy</code>, <code>ResumeState</code>, <code>Hooks</code>, <code>TableRule</code></td><td><code>ojas-train/src/lappi/trainer.rs:546</code>, <code>:635</code>, <code>:659</code>, <code>:676</code></td></tr>
-<tr><td><code>NextToken</code>, <code>WindowBatch</code> (window objective)</td><td>re-exported at <code>ojas-model/src/qwen35/lm_objective.rs:8</code> from <code>ojas_train::lappi::lm</code></td></tr>
+<tr><td>The loop: <code>train</code>, <code>train_with_after_step</code>, <code>train_epochs</code>, <code>StepLoopConfig</code></td><td><code>ojas::train::step_loop</code> (<code>ojas-train/src/lib.rs</code>)</td></tr>
+<tr><td><code>CheckpointPolicy</code>, <code>ResumeState</code>, <code>Hooks</code>, <code>TableRule</code></td><td><code>ojas::train::step_loop</code></td></tr>
+<tr><td><code>AbsoluteLrSchedule</code>, <code>Decay</code>, <code>ScheduleError</code></td><td><code>ojas::schedule</code> / <code>ojas::train::schedule</code></td></tr>
+<tr><td><code>NextToken</code>, <code>WindowBatch</code> (window objective)</td><td><code>ojas::train::lm</code> (re-exported at <code>ojas-model/src/qwen35/lm_objective.rs:8</code>)</td></tr>
 <tr><td>Adapter checkpoint: <code>write_adapter_checkpoint</code>, <code>read_adapter_checkpoint</code></td><td><code>ojas-model/src/qwen35/adapters.rs:809</code>, <code>:1059</code></td></tr>
 <tr><td><code>ADAPTERS_FILE</code>, <code>MOMENTS_FILE</code>, <code>ADAPTER_LAYOUT_VERSION</code></td><td><code>ojas-model/src/qwen35/adapters.rs:73</code>, <code>:75</code>, <code>:71</code></td></tr>
 </tbody></table></div>
 <p><strong>CPU path.</strong> Open a LoRA provider and hand it to <code>train</code> (see <code>ojas-model/tests/lm_trainer_resume.rs</code> for the full fixture setup):</p>
 <div class="code"><span class="code-lang">rust</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>use std::path::PathBuf;
-use ojas_core::{Budget, DType, Numerics};
-use ojas_cpu::CpuBackend;
-use ojas_model::lora::LoraConfig;
-use ojas_model::qwen35::adapters::BaseIdentity;
-use ojas_model::qwen35::{
-    lora_targets, DeviceHooks, LoraInit, OpenConfig, Qwen35Spec, TapeStepProvider, LORA_KINDS,
+use ojas::model::lora::{LoraConfig, LoraSite};
+use ojas::model::qwen35::adapters::BaseIdentity;
+use ojas::model::qwen35::{
+    lora_targets, DeviceHooks, LoraInit, OpenConfig, Qwen35Lora, Qwen35Spec, TapeStepProvider,
+    LORA_KINDS,
 };
-use ojas_model::{ActivationCheckpoint, DEFAULT_CE_CHUNK};
-use ojas_train::lappi::lm::{NextToken, WindowBatch};
-use ojas_train::lappi::run_control::MonotonicClock;
-use ojas_train::lappi::trainer::{train, Hooks, ResumeState, TrainConfig};
+use ojas::model::DEFAULT_CE_CHUNK;
+use ojas::prelude::*;
 
 fn run_lora(
     spec: Qwen35Spec,
     base_path: PathBuf,
     base_id: BaseIdentity,
-    adapters: ojas_model::qwen35::Qwen35Lora&lt;ojas_model::lora::LoraSite&lt;ojas_core::Tensor&gt;&gt;,
+    adapters: Qwen35Lora&lt;LoraSite&lt;Tensor&gt;&gt;,
     batches: Vec&lt;WindowBatch&gt;,
-    train_cfg: &amp;TrainConfig,
+    train_cfg: &amp;StepLoopConfig,
 ) {
     let backend = CpuBackend::new(Budget::new(1 &lt;&lt; 30)).with_numerics(Numerics::Exact);
     let lora_cfg = LoraConfig::new(4, 8.0, 0.0).unwrap();
@@ -430,10 +423,10 @@ fn run_lora(
     let _ = train(
         &amp;mut provider,
         &amp;mut NextToken::new(1).unwrap(),
-        batches,
+        batches.into_iter().map(Ok::&lt;_, TrainError&gt;),
         train_cfg,
         &amp;MonotonicClock::new(),
-        ResumeState::Fresh,
+        None,
         &amp;mut Hooks::default(),
     )
     .unwrap();
@@ -471,15 +464,14 @@ fn run_lora(
 <tr><td><code>DeviceDecoder::greedy_decode</code>, <code>generate</code></td><td><code>ojas-infer/src/device.rs:343</code>, <code>:370</code></td></tr>
 <tr><td><code>SamplingConfig</code>, <code>GenerateConfig</code>, <code>sample_token</code></td><td><code>ojas-infer/src/sample.rs:37</code>, <code>:79</code>, <code>:89</code></td></tr>
 </tbody></table></div>
-<p>Self-contained decoding and sampling (see <code>ojas-infer/tests/sampling.rs:307-323</code>):</p>
-<div class="code"><span class="code-lang">rust</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>use ojas_core::Budget;
-use ojas_infer::{CpuGpt, GenerateConfig, KvCache, SamplingConfig};
-use ojas_model::{init_params, ModelSpec};
+<p>Self-contained decoding and sampling through <code>ojas::prelude::*</code> (see <code>ojas/tests/facade.rs</code> and <code>ojas-infer/tests/sampling.rs:307-323</code>):</p>
+<div class="code"><span class="code-lang">rust</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>use ojas::prelude::*;
 
 let budget = Budget::new(1 &lt;&lt; 28);
 let spec = ModelSpec::tiny();
-let params = init_params(&amp;spec, 7, &amp;budget).unwrap();
-let model = CpuGpt::new(spec.clone(), params, budget.clone()).unwrap();
+let flat = init_params(&amp;spec, 7, &amp;budget).unwrap();
+let weights = ModelParams::from_flat(&amp;spec, flat).unwrap();
+let model = CpuGpt::new(&amp;spec, &amp;weights).unwrap();
 let mut cache = KvCache::for_model(&amp;model, spec.max_seq, &amp;budget).unwrap();
 let prompt = [1u32, 2, 3, 4];
 let cfg = GenerateConfig {
@@ -674,16 +666,16 @@ let mut c = [10.0f32];
 sgemm_tile(1, 1, 1, &amp;[3.0], 1, 1, &amp;[4.0], 1, 1, &amp;mut c, 1, true).unwrap();   // c == [22.0]
 sgemm_tile(1, 1, 1, &amp;[3.0], 1, 1, &amp;[4.0], 1, 1, &amp;mut c, 1, false).unwrap();  // c == [12.0]</code></pre></div>
 <p>The bits of an output element depend only on that element&#39;s inputs and <code>k</code>, so splitting M and N across threads does not change results provided every tile passes the full <code>k</code> (<code>ojas-simd/src/lib.rs:345-348</code>). The scratch buffer is per thread and sized to the largest call that thread made (<code>ojas-simd/src/lib.rs:350-355</code>).</p>
-<p><strong>ojas-device</strong> enumerates devices, probes the host, and plans memory (<a href="crate-ojas-device.html">README</a>).</p>
+<p><strong>ojas-device</strong> enumerates devices, probes the host, and plans memory (<a href="crate-ojas-device.html">README</a>); re-exported through <code>ojas::device</code> and <code>ojas::prelude</code>.</p>
 <div class="table-wrap"><table>
 <thead><tr><th>What</th><th>Where</th></tr></thead>
 <tbody>
-<tr><td><code>Device</code>, <code>DeviceInfo</code>, <code>DeviceError</code>, <code>probe</code></td><td><code>ojas-device/src/lib.rs:46</code>, <code>:56</code>, <code>:64</code>, <code>:140</code></td></tr>
-<tr><td><code>probe_system</code>, <code>SystemProfile</code>, <code>probe_pressure</code></td><td><code>ojas-device/src/system.rs:58</code>, <code>:36</code>, <code>:197</code></td></tr>
-<tr><td><code>ResourcePolicy</code>, <code>ResourcePlan::derive</code></td><td><code>ojas-device/src/plan.rs:17</code>, <code>:65</code>, test usage at <code>:432-436</code></td></tr>
-<tr><td><code>available_disk_bytes</code>, <code>measure_bandwidth</code></td><td>re-exported at <code>ojas-device/src/lib.rs:27-32</code></td></tr>
+<tr><td><code>Device</code>, <code>DeviceInfo</code>, <code>DeviceError</code>, <code>probe</code></td><td><code>ojas::device</code> (<code>ojas-device/src/lib.rs:46</code>, <code>:56</code>, <code>:64</code>, <code>:140</code>)</td></tr>
+<tr><td><code>probe_system</code>, <code>SystemProfile</code>, <code>probe_pressure</code></td><td><code>ojas::device</code> (<code>ojas-device/src/system.rs:58</code>, <code>:36</code>, <code>:197</code>)</td></tr>
+<tr><td><code>ResourcePolicy</code>, <code>ResourcePlan::derive</code></td><td><code>ojas::device</code> (<code>ojas-device/src/plan.rs:17</code>, <code>:65</code>, test usage at <code>:432-436</code>)</td></tr>
+<tr><td><code>available_disk_bytes</code>, <code>measure_bandwidth</code></td><td><code>ojas::device</code> (re-exported at <code>ojas-device/src/lib.rs:27-32</code>)</td></tr>
 </tbody></table></div>
-<div class="code"><span class="code-lang">rust</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>use ojas_device::{probe_system, Device, MemoryProbe, MemoryReport, ResourcePlan, ResourcePolicy};
+<div class="code"><span class="code-lang">rust</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>use ojas::prelude::*;
 
 struct NoGpu;
 impl MemoryProbe for NoGpu {

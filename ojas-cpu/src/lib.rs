@@ -101,7 +101,6 @@ mod optim;
 mod pointwise;
 mod pool;
 pub mod quant_sparse;
-mod schedule;
 mod spatial;
 mod train;
 mod validate;
@@ -109,23 +108,25 @@ mod vision_ops;
 
 pub use backend::CpuBackend;
 pub use gemm::FAST_WHOLE_CALL_MACS;
+#[deprecated(note = "moved to `ojas_train::schedule`")]
+pub use ojas_train::schedule::{
+    scaled_lr, CosineSchedule, MultiplierLrSchedule as LrSchedule, WsdSchedule, COSINE_FLOOR_FRAC,
+    WSD_DECAY_FRAC,
+};
+#[deprecated(note = "moved to `ojas_train`")]
+pub use ojas_train::{
+    optim_group, OptimGroup, ADAM_HYBRID_WEIGHT_DECAY, MUON_MOMENTUM, MUON_WEIGHT_DECAY,
+};
 pub use quant_sparse::{
     causal_sdpa_backward_gauge_projected, check_i8_accumulator_bound,
     cross_entropy_mean_backward_exact_margin, QuantizedWeightI8, Sparse24Weight,
     I8_ACCUMULATOR_MAX_K,
 };
-pub use schedule::{
-    scaled_lr, CosineSchedule, LrSchedule, WsdSchedule, COSINE_FLOOR_FRAC, WSD_DECAY_FRAC,
-};
-pub use train::{
-    clip_grads, mean_micrograds, optim_group, GradAccumulator, HybridOptimizer, HybridParam,
-    OptimGroup, ADAM_HYBRID_WEIGHT_DECAY, MUON_MOMENTUM, MUON_WEIGHT_DECAY,
-};
+pub use train::{clip_grads, mean_micrograds, GradAccumulator, HybridOptimizer, HybridParam};
 
 /// Curated user-facing backend, schedule, and optimizer types for `ojas-cpu`.
 pub mod prelude {
-    pub use crate::{
-        CosineSchedule, CpuBackend, GradAccumulator, HybridOptimizer, HybridParam, LrSchedule,
-        OptimGroup, WsdSchedule,
-    };
+    #[allow(deprecated)]
+    pub use crate::{CosineSchedule, LrSchedule, OptimGroup, WsdSchedule};
+    pub use crate::{CpuBackend, GradAccumulator, HybridOptimizer, HybridParam};
 }

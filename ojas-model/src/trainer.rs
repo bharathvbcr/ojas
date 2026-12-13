@@ -16,7 +16,7 @@
 //!    step whose targets are all ignored is [`OjasError::NonFinite`].
 //! 3. Clear the tape, so the in-place optimizer owns each parameter alone.
 //! 4. `clip_grad_norm(grads, grad_clip)`.
-//! 5. Muon NS5 or AdamW per parameter, with `ojas_cpu::optim_group`'s
+//! 5. Muon NS5 or AdamW per parameter, with `ojas_train::optim_group`'s
 //!    constants, exactly as `ojas_cpu::HybridOptimizer::step` forms them.
 //! 6. `backend.sync()`, then the one readback of the step: the weighted loss.
 //! 7. Commit: the step counter and the data cursor advance together.
@@ -54,11 +54,12 @@ use ojas_core::{
     next_step, AdamWConfig, AutocastGuard, AutocastMode, Backend, BackendId, CeChunk, DType,
     DataCursor, MuonNs5Config, Ns5Precision, OjasError, OptimizerKind, Tensor,
 };
-use ojas_cpu::{
-    scaled_lr, LrSchedule, OptimGroup, ADAM_HYBRID_WEIGHT_DECAY, MUON_MOMENTUM, MUON_WEIGHT_DECAY,
-};
 use ojas_data::{Batch, BatchSampler, DataError, SamplerConfig, TokenBin};
 use ojas_io::quote;
+use ojas_train::{
+    scaled_lr, MultiplierLrSchedule as LrSchedule, OptimGroup, ADAM_HYBRID_WEIGHT_DECAY,
+    MUON_MOMENTUM, MUON_WEIGHT_DECAY,
+};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
@@ -1291,7 +1292,8 @@ fn fresh<B: Backend + ?Sized>(backend: &B, host: &Tensor) -> Result<Tensor, Ojas
 mod tests {
     use super::*;
     use ojas_core::{Budget, Numerics};
-    use ojas_cpu::{CosineSchedule, CpuBackend};
+    use ojas_cpu::CpuBackend;
+    use ojas_train::CosineSchedule;
 
     /// Equal counts keep the pre-ft-9c13f472 seed bit for bit: the uniform
     /// weight is `1.0 / k as f32`, and the general `n / N` formula agrees

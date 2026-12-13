@@ -161,21 +161,18 @@ let grads: Vec<Option<Vec<u32>>> = [x, w1, w2]
 | `MODEL_FILE`, `OPTIM_FILE`, `STATE_FILE` | `ojas-model/src/checkpoint.rs:52`, `:54`, `:56` |
 | `load_model`, `load_spec` | `ojas-model/src/load.rs:57`, `:48` |
 | Muon NS5 constants, AdamW constants | `ojas-core/src/backend.rs:161-173` |
-| `CosineSchedule`, `LrSchedule` (enum), `HybridOptimizer`, `OptimGroup` | `ojas-cpu/src/schedule.rs:34`, `:205`; the last two are imported in `ojas-model/tests/trainer.rs:15-17` |
+| `CosineSchedule`, `WsdSchedule`, `MultiplierLrSchedule`, `OptimGroup`, `optim_group` | `ojas::schedule` (`ojas-train/src/multiplier_schedule.rs`, `ojas-train/src/optim_group.rs`); `HybridOptimizer` lives in `ojas::cpu` |
 
 Save, drop, and resume bit for bit (see `ojas-model/tests/checkpoint.rs:178-222`):
 
 ```rust
 use std::path::Path;
-use ojas_core::{Budget, Numerics};
-use ojas_cpu::{CosineSchedule, CpuBackend, LrSchedule};
-use ojas_data::TokenBin;
-use ojas_model::{init_params, ModelSpec, TrainConfig, Trainer};
+use ojas::prelude::*;
 
 let spec = ModelSpec::tiny();
 let params = init_params(&spec, 5, &Budget::new(1 << 30)).unwrap();
-let schedule = LrSchedule::Cosine(CosineSchedule::new(2, 40).unwrap());
-let cfg = TrainConfig::nanolab(2, 32, 2, 1337, schedule);
+let schedule = MultiplierLrSchedule::Cosine(CosineSchedule::new(2, 40).unwrap());
+let cfg = GptTrainConfig::nanolab(2, 32, 2, 1337, schedule);
 let bin_path = Path::new("tokens.bin");
 let ckpt_dir = Path::new("ckpt");
 
@@ -193,7 +190,6 @@ let mut resumed = Trainer::resume_from(resume_backend, ckpt_dir, TokenBin::open_
 
 **Gotchas.**
 
-- **Name collisions.** `ojas_model::TrainConfig` (`ojas-model/src/trainer.rs:111`) is the nanolab trainer's config. `ojas_train::lappi::trainer::TrainConfig` (`ojas-train/src/lappi/trainer.rs:553`) is a different struct used by the Qwen3.5 loop (section 5). Likewise `ojas_cpu::LrSchedule` (an enum, `ojas-cpu/src/schedule.rs:205`) is not `ojas_train::lappi::schedule::LrSchedule` (a struct, `ojas-train/src/lappi/schedule.rs:154`). `Trainer<B>` is a struct; `train(...)` is the free function of the other trainer.
 - `save` and `resume_from` are in `checkpoint.rs`, not `trainer.rs`. A checkpoint is three files: weights, optimizer moments and a v1 state file (`ojas-model/src/checkpoint.rs:1-8`).
 - Resume is strict: the saved config text (`TrainConfig::to_json`) must equal the caller's, `data_seed` must agree, and a different `tokenizer_hash` is refused; `git_sha` may differ (`ojas-model/src/checkpoint.rs:690-725`). Every check runs before the first tensor is read.
 - `Poisoned`: an optimizer or sync error leaves parameters partly updated; further steps and saves are refused until a resume (`ojas-model/src/trainer.rs:103-105` and the refusal at `:830`; module docs `:26-27`).
@@ -216,9 +212,10 @@ let mut resumed = Trainer::resume_from(resume_backend, ckpt_dir, TokenBin::open_
 | `load_hf_pinned` (base pinned by sha256, onto the host), `place_hf_pinned` (the same pin, placed straight onto a backend: what `open_lora` and `open_full` use), `lora_targets` | `ojas-model/src/qwen35/params.rs:1195`, `:1217`, `:1794` |
 | `LoraConfig::new` (rank, alpha, dropout) | `ojas-model/src/lora.rs:101` (struct), `:111` (constructor) |
 | `ActivationCheckpoint` (Off, Blocks) | `ojas-model/src/block.rs:324` |
-| The loop: `train`, `train_with_after_step`, `train_epochs` | `ojas-train/src/lappi/trainer.rs:694`, `:760`, `:1408` |
-| `CheckpointPolicy`, `ResumeState`, `Hooks`, `TableRule` | `ojas-train/src/lappi/trainer.rs:546`, `:635`, `:659`, `:676` |
-| `NextToken`, `WindowBatch` (window objective) | re-exported at `ojas-model/src/qwen35/lm_objective.rs:8` from `ojas_train::lappi::lm` |
+| The loop: `train`, `train_with_after_step`, `train_epochs`, `StepLoopConfig` | `ojas::train::step_loop` (`ojas-train/src/lib.rs`) |
+| `CheckpointPolicy`, `ResumeState`, `Hooks`, `TableRule` | `ojas::train::step_loop` |
+| `AbsoluteLrSchedule`, `Decay`, `ScheduleError` | `ojas::schedule` / `ojas::train::schedule` |
+| `NextToken`, `WindowBatch` (window objective) | `ojas::train::lm` (re-exported at `ojas-model/src/qwen35/lm_objective.rs:8`) |
 | Adapter checkpoint: `write_adapter_checkpoint`, `read_adapter_checkpoint` | `ojas-model/src/qwen35/adapters.rs:809`, `:1059` |
 | `ADAPTERS_FILE`, `MOMENTS_FILE`, `ADAPTER_LAYOUT_VERSION` | `ojas-model/src/qwen35/adapters.rs:73`, `:75`, `:71` |
 
@@ -226,25 +223,22 @@ let mut resumed = Trainer::resume_from(resume_backend, ckpt_dir, TokenBin::open_
 
 ```rust
 use std::path::PathBuf;
-use ojas_core::{Budget, DType, Numerics};
-use ojas_cpu::CpuBackend;
-use ojas_model::lora::LoraConfig;
-use ojas_model::qwen35::adapters::BaseIdentity;
-use ojas_model::qwen35::{
-    lora_targets, DeviceHooks, LoraInit, OpenConfig, Qwen35Spec, TapeStepProvider, LORA_KINDS,
+use ojas::model::lora::{LoraConfig, LoraSite};
+use ojas::model::qwen35::adapters::BaseIdentity;
+use ojas::model::qwen35::{
+    lora_targets, DeviceHooks, LoraInit, OpenConfig, Qwen35Lora, Qwen35Spec, TapeStepProvider,
+    LORA_KINDS,
 };
-use ojas_model::{ActivationCheckpoint, DEFAULT_CE_CHUNK};
-use ojas_train::lappi::lm::{NextToken, WindowBatch};
-use ojas_train::lappi::run_control::MonotonicClock;
-use ojas_train::lappi::trainer::{train, Hooks, ResumeState, TrainConfig};
+use ojas::model::DEFAULT_CE_CHUNK;
+use ojas::prelude::*;
 
 fn run_lora(
     spec: Qwen35Spec,
     base_path: PathBuf,
     base_id: BaseIdentity,
-    adapters: ojas_model::qwen35::Qwen35Lora<ojas_model::lora::LoraSite<ojas_core::Tensor>>,
+    adapters: Qwen35Lora<LoraSite<Tensor>>,
     batches: Vec<WindowBatch>,
-    train_cfg: &TrainConfig,
+    train_cfg: &StepLoopConfig,
 ) {
     let backend = CpuBackend::new(Budget::new(1 << 30)).with_numerics(Numerics::Exact);
     let lora_cfg = LoraConfig::new(4, 8.0, 0.0).unwrap();
@@ -269,10 +263,10 @@ fn run_lora(
     let _ = train(
         &mut provider,
         &mut NextToken::new(1).unwrap(),
-        batches,
+        batches.into_iter().map(Ok::<_, TrainError>),
         train_cfg,
         &MonotonicClock::new(),
-        ResumeState::Fresh,
+        None,
         &mut Hooks::default(),
     )
     .unwrap();
@@ -315,17 +309,16 @@ Depth: [ojas-model README](../../ojas-model/README.md) (its test index), [ojas-q
 | `DeviceDecoder::greedy_decode`, `generate` | `ojas-infer/src/device.rs:343`, `:370` |
 | `SamplingConfig`, `GenerateConfig`, `sample_token` | `ojas-infer/src/sample.rs:37`, `:79`, `:89` |
 
-Self-contained decoding and sampling (see `ojas-infer/tests/sampling.rs:307-323`):
+Self-contained decoding and sampling through `ojas::prelude::*` (see `ojas/tests/facade.rs` and `ojas-infer/tests/sampling.rs:307-323`):
 
 ```rust
-use ojas_core::Budget;
-use ojas_infer::{CpuGpt, GenerateConfig, KvCache, SamplingConfig};
-use ojas_model::{init_params, ModelSpec};
+use ojas::prelude::*;
 
 let budget = Budget::new(1 << 28);
 let spec = ModelSpec::tiny();
-let params = init_params(&spec, 7, &budget).unwrap();
-let model = CpuGpt::new(spec.clone(), params, budget.clone()).unwrap();
+let flat = init_params(&spec, 7, &budget).unwrap();
+let weights = ModelParams::from_flat(&spec, flat).unwrap();
+let model = CpuGpt::new(&spec, &weights).unwrap();
 let mut cache = KvCache::for_model(&model, spec.max_seq, &budget).unwrap();
 let prompt = [1u32, 2, 3, 4];
 let cfg = GenerateConfig {
@@ -525,17 +518,17 @@ sgemm_tile(1, 1, 1, &[3.0], 1, 1, &[4.0], 1, 1, &mut c, 1, false).unwrap();  // 
 
 The bits of an output element depend only on that element's inputs and `k`, so splitting M and N across threads does not change results provided every tile passes the full `k` (`ojas-simd/src/lib.rs:345-348`). The scratch buffer is per thread and sized to the largest call that thread made (`ojas-simd/src/lib.rs:350-355`).
 
-**ojas-device** enumerates devices, probes the host, and plans memory ([README](../../ojas-device/README.md)).
+**ojas-device** enumerates devices, probes the host, and plans memory ([README](../../ojas-device/README.md)); re-exported through `ojas::device` and `ojas::prelude`.
 
 | What | Where |
 | :--- | :--- |
-| `Device`, `DeviceInfo`, `DeviceError`, `probe` | `ojas-device/src/lib.rs:46`, `:56`, `:64`, `:140` |
-| `probe_system`, `SystemProfile`, `probe_pressure` | `ojas-device/src/system.rs:58`, `:36`, `:197` |
-| `ResourcePolicy`, `ResourcePlan::derive` | `ojas-device/src/plan.rs:17`, `:65`, test usage at `:432-436` |
-| `available_disk_bytes`, `measure_bandwidth` | re-exported at `ojas-device/src/lib.rs:27-32` |
+| `Device`, `DeviceInfo`, `DeviceError`, `probe` | `ojas::device` (`ojas-device/src/lib.rs:46`, `:56`, `:64`, `:140`) |
+| `probe_system`, `SystemProfile`, `probe_pressure` | `ojas::device` (`ojas-device/src/system.rs:58`, `:36`, `:197`) |
+| `ResourcePolicy`, `ResourcePlan::derive` | `ojas::device` (`ojas-device/src/plan.rs:17`, `:65`, test usage at `:432-436`) |
+| `available_disk_bytes`, `measure_bandwidth` | `ojas::device` (re-exported at `ojas-device/src/lib.rs:27-32`) |
 
 ```rust
-use ojas_device::{probe_system, Device, MemoryProbe, MemoryReport, ResourcePlan, ResourcePolicy};
+use ojas::prelude::*;
 
 struct NoGpu;
 impl MemoryProbe for NoGpu {
