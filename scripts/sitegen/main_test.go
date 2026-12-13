@@ -930,3 +930,65 @@ func TestUnmarkedCapsFlagsHardcodedBackendCounts(t *testing.T) {
 		t.Fatalf("marked counts flagged: %q", hits)
 	}
 }
+
+func TestReferenceCSSCopyButtonTargetSize(t *testing.T) {
+	cssPath := "site/assets/reference.css"
+	raw, err := os.ReadFile(cssPath)
+	if err != nil {
+		raw, err = os.ReadFile(filepath.Join("..", "..", cssPath))
+	}
+	if err != nil {
+		t.Fatalf("read %s: %v", cssPath, err)
+	}
+	css := string(raw)
+
+	findRule := func(selector string) string {
+		t.Helper()
+		prefix := selector + " {"
+		for _, line := range strings.Split(css, "\n") {
+			trimmed := strings.TrimSpace(line)
+			if strings.HasPrefix(trimmed, prefix) {
+				return trimmed
+			}
+		}
+		t.Fatalf("missing CSS rule for %q in %s", selector, cssPath)
+		return ""
+	}
+
+	codeRule := findRule(".prose-ojas .code")
+	for _, want := range []string{"display: grid", "grid-template-columns: minmax(0, 1fr) auto"} {
+		if !strings.Contains(codeRule, want) {
+			t.Errorf(".prose-ojas .code missing %q: %s", want, codeRule)
+		}
+	}
+
+	copyRule := findRule(".prose-ojas .copy")
+	for _, want := range []string{"min-width: 24px", "min-height: 24px", "grid-column: 2", "grid-row: 1"} {
+		if !strings.Contains(copyRule, want) {
+			t.Errorf(".prose-ojas .copy missing %q: %s", want, copyRule)
+		}
+	}
+	if strings.Contains(copyRule, "position: absolute") {
+		t.Errorf(".prose-ojas .copy must not use position: absolute (overlaps <pre>): %s", copyRule)
+	}
+
+	langRule := findRule(".prose-ojas .code-lang")
+	for _, want := range []string{"grid-column: 1", "grid-row: 1"} {
+		if !strings.Contains(langRule, want) {
+			t.Errorf(".prose-ojas .code-lang missing %q: %s", want, langRule)
+		}
+	}
+	if strings.Contains(langRule, "position: absolute") {
+		t.Errorf(".prose-ojas .code-lang must not use position: absolute: %s", langRule)
+	}
+	if strings.Contains(css, ".prose-ojas .code-lang ~ pre") {
+		t.Errorf("obsolete .prose-ojas .code-lang ~ pre padding workaround still present")
+	}
+
+	preRule := findRule(".prose-ojas .code pre")
+	for _, want := range []string{"grid-column: 1 / -1", "grid-row: 2", "min-width: 0", "border-radius: 0 0 .75rem .75rem"} {
+		if !strings.Contains(preRule, want) {
+			t.Errorf(".prose-ojas .code pre missing %q: %s", want, preRule)
+		}
+	}
+}
