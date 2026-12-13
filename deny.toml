@@ -11,7 +11,9 @@ all-features = true
 # RustSec advisories against any crate in the graph fail the check. A
 # yanked version fails too: Cargo.lock should never pin one.
 yanked = "deny"
-ignore = []
+ignore = [
+    { id = "RUSTSEC-2024-0436", reason = "paste 1.0.15 is a compile-time proc-macro transitive dependency of tokenizers 0.22.2 (archived/unmaintained, no security vulnerability)" },
+]
 
 [licenses]
 # ojas ships as MIT OR Apache-2.0, so every dependency must be usable under
