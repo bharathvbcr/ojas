@@ -8,23 +8,14 @@ use ojas_nn::{
 };
 use ojas_wgpu::WgpuBackend;
 
-fn wgpu_backend(bytes: u64) -> Option<WgpuBackend> {
+fn wgpu_backend(bytes: u64) -> WgpuBackend {
     let budget = Budget::new(bytes);
-    match WgpuBackend::open(budget) {
-        Ok(b) => Some(b),
-        Err(e) if std::env::var_os("OJAS_ALLOW_NO_GPU").is_some() => {
-            eprintln!("skipping wgpu e2e test (OJAS_ALLOW_NO_GPU): {e}");
-            None
-        }
-        Err(e) => panic!("WgpuBackend::open failed: {e}"),
-    }
+    WgpuBackend::open(budget).expect("WgpuBackend::open failed; a missing GPU fails the test")
 }
 
 #[test]
 fn regression_mlp_converges_on_wgpu() {
-    let Some(backend) = wgpu_backend(64 * 1024 * 1024) else {
-        return;
-    };
+    let backend = wgpu_backend(64 * 1024 * 1024);
     let budget = backend.budget().clone();
     const BATCH: usize = 32;
     const IN_DIM: usize = 6;
@@ -102,9 +93,7 @@ fn regression_mlp_converges_on_wgpu() {
 
 #[test]
 fn image_classifier_converges_on_wgpu() {
-    let Some(backend) = wgpu_backend(128 * 1024 * 1024) else {
-        return;
-    };
+    let backend = wgpu_backend(128 * 1024 * 1024);
     let b = backend.budget().clone();
     const NUM_CLASSES: usize = 300;
     const BATCH: usize = 8;

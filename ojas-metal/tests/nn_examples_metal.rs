@@ -10,11 +10,12 @@ mod common;
 
 use common::*;
 use ojas_core::{
-    AdamWConfig, BackendCore, BackendFloat, BackendModule, Budget, CpuBackend, OjasError, Tensor,
+    AdamWConfig, BackendCore, BackendFloat, BackendModule, Budget, Conv2dParams, Tensor,
 };
 use ojas_metal::MetalBackend;
 use ojas_nn::{
-    Conv2d, Dropout, Eval, HuberLoss, L1Loss, Linear, MaxPool2d, Module, MseLoss, Trainer,
+    AdamW, BatchNorm2d, Conv2d, Dropout, Eval, Flatten, Gelu, GroupNorm, LayerNorm, Linear,
+    LrSchedule, ParamStore, Relu, RmsNorm, Sequential, Silu, Trainer, TrainerConfig,
 };
 
 #[test]
@@ -196,155 +197,168 @@ fn math_dropout_and_regression_loss_ops_match_cpu() {
     ok("sync", m.sync());
 }
 
-struct RegressionMlp {
-    fc1: Linear,
-    drop: Dropout,
-    fc2: Linear,
-}
-
-impl Module for RegressionMlp {
-    type Input<'a> = &'a Tensor;
-    type Output = ojas_core::Var;
-
-    fn forward<B: ojas_core::Backend>(
-        &self,
-        ctx: &mut ojas_nn::Context<B>,
-        x: &Tensor,
-    ) -> Result<ojas_core::Var, OjasError> {
-        let h = self.fc1.forward(ctx, x)?;
-        let h = h.relu(ctx)?;
-        let h = self.drop.forward(ctx, h)?;
-        self.fc2.forward(ctx, h)
-    }
-
-    fn parameters(&self) -> Vec<ojas_nn::Param> {
-        let mut p = self.fc1.parameters();
-        p.extend(self.fc2.parameters());
-        p
-    }
-}
-
 #[test]
 fn regression_mlp_converges_on_metal() {
     let budget = Budget::new(256 << 20);
     let backend = MetalBackend::new(budget.clone()).expect("open MetalBackend");
-    let model = RegressionMlp {
-        fc1: Linear::new(4, 16, 1, &backend).expect("fc1"),
-        drop: Dropout::new(0.1, 7, 0).expect("drop"),
-        fc2: Linear::new(16, 1, 2, &backend).expect("fc2"),
-    };
-    let mut cfg = AdamWConfig::default();
-    cfg.lr = 0.05;
-    let mut trainer = Trainer::new(backend, model, cfg).expect("trainer");
+    const BATCH: usize = 32;
+    const IN_DIM: usize = 6;
+    const OUT_DIM: usize = 2;
 
-    let x_host = Tensor::from_f32(
-        &[
-            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
-        ],
-        &[4, 4],
+    let mut store = ParamStore::new();
+    let model = Sequential::<MetalBackend>::new()
+        .push(Linear::new("fc1", IN_DIM, 32, true, 10, &budget, &mut store).unwrap())
+        .push(LayerNorm::new("ln1", 32, 1e-5, &budget, &mut store).unwrap())
+        .push(Gelu)
+        .push(Dropout::new(0.1, 77, 0).unwrap())
+        .push(Linear::new("fc2", 32, 16, true, 11, &budget, &mut store).unwrap())
+        .push(RmsNorm::new("rms2", 16, 1e-5, &budget, &mut store).unwrap())
+        .push(Silu)
+        .push(Linear::new("out", 16, OUT_DIM, true, 12, &budget, &mut store).unwrap());
+    store.to_device(&backend).unwrap();
+
+    let x_host = Tensor::randn_seeded(&[BATCH, IN_DIM], 123, 0, &budget).unwrap();
+    let x_vals = x_host.to_f32_vec().unwrap();
+    let mut y_vals = Vec::with_capacity(BATCH * OUT_DIM);
+    for row in x_vals.as_chunks::<IN_DIM>().0 {
+        y_vals.push(0.5 * row[0] - 0.3 * row[1] + 0.2 * row[2] * row[2]);
+        y_vals.push(-0.4 * row[3] + 0.6 * row[4] - 0.1 * row[5]);
+    }
+    let y_host = Tensor::from_f32(&y_vals, &[BATCH, OUT_DIM], &budget).unwrap();
+    let x = backend.upload(&x_host).unwrap();
+    let y = backend.upload(&y_host).unwrap();
+
+    let opt = AdamW::new(
+        &backend,
+        store.trainable(),
+        AdamWConfig::nanolab(5e-2, 1e-4),
+        &budget,
     )
-    .expect("x");
-    let y_host = Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0], &[4, 1]).expect("y");
-    let x = trainer.backend().upload(&x_host).expect("up x");
-    let y = trainer.backend().upload(&y_host).expect("up y");
+    .unwrap();
+    let cfg = TrainerConfig {
+        grad_accum_steps: 1,
+        max_grad_norm: Some(5.0),
+        lr_schedule: LrSchedule::LinearWarmupCosine {
+            base_lr: 5e-2,
+            min_lr: 5e-3,
+            warmup_steps: 5,
+            total_steps: 50,
+        },
+    };
+    let mut trainer = Trainer::new(backend, opt, cfg).unwrap();
 
-    let mut first = 0.0f32;
-    let mut last = 0.0f32;
-    for step in 0..25 {
-        let rep = trainer
-            .step(&x, |ctx, pred| MseLoss::new().forward(ctx, (pred, &y)))
-            .expect("step");
+    let (mut first_loss, mut last_loss) = (0.0f32, 0.0f32);
+    for step in 0..50 {
+        let report = trainer
+            .step(&[(&x, &y)], |tape, (bx, by)| {
+                let x_var = tape.frozen_leaf((*bx).clone())?;
+                let y_var = tape.frozen_leaf((*by).clone())?;
+                let pred = model.forward_tape(tape, x_var)?;
+                tape.mse_loss(pred, y_var)
+            })
+            .unwrap();
         if step == 0 {
-            first = rep.loss;
+            first_loss = report.loss;
         }
-        last = rep.loss;
+        last_loss = report.loss;
     }
     assert!(
-        last < first,
-        "MSE loss did not decrease: first={first} last={last}"
+        last_loss < first_loss * 0.35,
+        "expected MSE loss to drop significantly on MetalBackend: start={first_loss:.4}, end={last_loss:.4}"
     );
+
     // Also exercise L1Loss and HuberLoss forward/backward through autograd.
     let _ = trainer
-        .step(&x, |ctx, pred| L1Loss::new().forward(ctx, (pred, &y)))
-        .expect("l1 step");
-    let _ = trainer
-        .step(&x, |ctx, pred| {
-            HuberLoss::new(0.5).expect("huber").forward(ctx, (pred, &y))
+        .step(&[(&x, &y)], |tape, (bx, by)| {
+            let x_var = tape.frozen_leaf((*bx).clone())?;
+            let y_var = tape.frozen_leaf((*by).clone())?;
+            let pred = model.forward_tape(tape, x_var)?;
+            tape.l1_loss(pred, y_var)
         })
-        .expect("huber step");
+        .unwrap();
+    let _ = trainer
+        .step(&[(&x, &y)], |tape, (bx, by)| {
+            let x_var = tape.frozen_leaf((*bx).clone())?;
+            let y_var = tape.frozen_leaf((*by).clone())?;
+            let pred = model.forward_tape(tape, x_var)?;
+            tape.huber_loss(pred, y_var, 0.5)
+        })
+        .unwrap();
 
     let eval_backend = MetalBackend::new(budget).expect("eval MetalBackend");
-    let eval = Eval::new(eval_backend);
-    let _ = eval;
-}
-
-struct ImageClassifier {
-    conv: Conv2d,
-    pool: MaxPool2d,
-    fc: Linear,
-}
-
-impl Module for ImageClassifier {
-    type Input<'a> = &'a Tensor;
-    type Output = ojas_core::Var;
-
-    fn forward<B: ojas_core::Backend>(
-        &self,
-        ctx: &mut ojas_nn::Context<B>,
-        x: &Tensor,
-    ) -> Result<ojas_core::Var, OjasError> {
-        let h = self.conv.forward(ctx, x)?;
-        let h = h.relu(ctx)?;
-        let h = self.pool.forward(ctx, h)?;
-        let h = h.reshape(&[2, 4 * 2 * 2])?;
-        self.fc.forward(ctx, h)
-    }
-
-    fn parameters(&self) -> Vec<ojas_nn::Param> {
-        let mut p = self.conv.parameters();
-        p.extend(self.fc.parameters());
-        p
-    }
+    let mut eval = Eval::new(eval_backend);
+    let preds = model.forward_eval(&mut eval, x).unwrap();
+    assert_eq!(preds.shape(), &[BATCH, OUT_DIM]);
 }
 
 #[test]
 fn image_classifier_converges_on_metal() {
-    let budget = Budget::new(256 << 20);
-    let backend = MetalBackend::new(budget).expect("open MetalBackend");
-    let model = ImageClassifier {
-        conv: Conv2d::new(1, 4, (3, 3), (1, 1), (1, 1), 11, &backend).expect("conv"),
-        pool: MaxPool2d::new((2, 2), (2, 2), (0, 0)),
-        fc: Linear::new(4 * 2 * 2, 2, 13, &backend).expect("fc"),
+    let b = Budget::new(256 << 20);
+    let backend = MetalBackend::new(b.clone()).expect("open MetalBackend");
+    const NUM_CLASSES: usize = 300;
+    const BATCH: usize = 8;
+
+    let mut s = ParamStore::new();
+    let cp = Conv2dParams {
+        stride: [2, 2],
+        padding: [1, 1],
+        dilation: [1, 1],
+        groups: 1,
     };
-    let mut cfg = AdamWConfig::default();
-    cfg.lr = 0.05;
-    let mut trainer = Trainer::new(backend, model, cfg).expect("trainer");
+    let c1 = Conv2d::new("conv1", 3, 8, [3, 3], cp, true, 1, &b, &mut s).unwrap();
+    let bn1 = BatchNorm2d::new("bn1", 8, 0.1, 1e-5, &b, &mut s).unwrap();
+    let c2 = Conv2d::new("conv2", 8, 16, [3, 3], cp, true, 2, &b, &mut s).unwrap();
+    let gn2 = GroupNorm::new("gn2", 4, 16, 1e-5, &b, &mut s).unwrap();
+    let fc1 = Linear::new("fc1", 16 * 2 * 2, 64, true, 3, &b, &mut s).unwrap();
+    let head = Linear::new("head", 64, NUM_CLASSES, true, 4, &b, &mut s).unwrap();
+    let model = Sequential::<MetalBackend>::new()
+        .push(c1)
+        .push(bn1)
+        .push(Relu)
+        .push(c2)
+        .push(gn2)
+        .push(Relu)
+        .push(Flatten { start_dim: 1 })
+        .push(fc1)
+        .push(Relu)
+        .push(head);
+    s.to_device(&backend).unwrap();
 
-    let mut imgs = vec![0.0f32; 2 * 1 * 4 * 4];
-    for v in &mut imgs[..16] {
-        *v = 1.0;
-    }
-    for v in &mut imgs[16..] {
-        *v = -1.0;
-    }
-    let x_host = Tensor::from_f32(&imgs, &[2, 1, 4, 4]).expect("imgs");
-    let t_host = Tensor::from_u32(&[0, 1], &[2]).expect("targets");
-    let x = trainer.backend().upload(&x_host).expect("up x");
-    let t = trainer.backend().upload(&t_host).expect("up t");
+    let images_host = Tensor::randn_seeded(&[BATCH, 3, 8, 8], 42, 0, &b).unwrap();
+    let targets_host =
+        Tensor::from_u32(&[0, 37, 99, 145, 201, 256, 277, 299], &[BATCH], &b).unwrap();
+    let images = backend.upload(&images_host).unwrap();
+    let targets = backend.upload(&targets_host).unwrap();
 
-    let mut first = 0.0f32;
-    let mut last = 0.0f32;
+    let opt = AdamW::new(&backend, s.trainable(), AdamWConfig::nanolab(5e-2, 0.0), &b).unwrap();
+    let cfg = TrainerConfig {
+        grad_accum_steps: 1,
+        max_grad_norm: Some(5.0),
+        lr_schedule: LrSchedule::Constant(5e-2),
+    };
+    let mut trainer = Trainer::new(backend, opt, cfg).unwrap();
+
+    let (mut first_loss, mut last_loss) = (0.0f32, 0.0f32);
     for step in 0..20 {
-        let rep = trainer
-            .step(&x, |ctx, logits| logits.cross_entropy(ctx, &t, None))
-            .expect("step");
+        let report = trainer
+            .step(&[(&images, &targets)], |tape, (x, y)| {
+                let x_var = tape.frozen_leaf((*x).clone())?;
+                let logits = model.forward_tape(tape, x_var)?;
+                tape.cross_entropy(logits, (*y).clone(), None)
+            })
+            .unwrap();
         if step == 0 {
-            first = rep.loss;
+            first_loss = report.loss;
         }
-        last = rep.loss;
+        last_loss = report.loss;
     }
+
+    let eval_backend = MetalBackend::new(b).expect("eval MetalBackend");
+    let mut eval = Eval::new(eval_backend);
+    let logits = model.forward_eval(&mut eval, images).unwrap();
+    assert_eq!(logits.shape(), &[BATCH, NUM_CLASSES]);
     assert!(
-        last < first,
-        "CE loss did not decrease: first={first} last={last}"
+        last_loss < first_loss * 0.5,
+        "expected CE loss to drop significantly on MetalBackend: start={first_loss:.4}, end={last_loss:.4}"
     );
 }
