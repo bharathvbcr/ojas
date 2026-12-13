@@ -3,7 +3,9 @@
 <text x="16" y="24" font-size="15" font-weight="bold" fill="#111">2026-10-01-r3: ojas-metal vs torch-mps</text>
 <text x="16" y="44" fill="#555">ojas median / torch median, median of 2 per-round ratios</text>
 <text x="16" y="62" fill="#555">Lower is faster. Grey band = within 10%. Hollow bar = run marked noisy. Whisker = per-round min..max.</text>
-<rect x="501.8" y="72" width="15.6" height="966" fill="#eee"/>
+<rect x="501.8" y="72" width="15.6" height="966" fill="#f2f4f7"/>
+<line x1="501.8" x2="501.8" y1="72" y2="1038" stroke="#687078" stroke-width="1" stroke-dasharray="4,3"/>
+<line x1="517.4" x2="517.4" y1="72" y2="1038" stroke="#687078" stroke-width="1" stroke-dasharray="4,3"/>
 <line x1="320.6" x2="320.6" y1="72" y2="1038" stroke="#ddd" stroke-width="1"/>
 <text x="320.6" y="1054" text-anchor="middle" fill="#444">0.1x</text>
 <line x1="377.5" x2="377.5" y1="72" y2="1038" stroke="#ddd" stroke-width="1"/>
@@ -107,14 +109,14 @@
 <circle cx="490.6" cy="307.5" r="3.2" fill="#fff" stroke="#222" stroke-width="1.2"/>
 <text x="485.6" y="312" text-anchor="end" fill="#333">0.79</text>
 <text x="292" y="332" text-anchor="end" fill="#222">block_fwd_bwd</text>
-<rect x="509.6" y="321" width="1.0" height="13" fill="#9aa0a6"/>
+<rect x="509.6" y="321" width="1.0" height="13" fill="#687078"/>
 <line x1="509.6" x2="509.6" y1="327.5" y2="327.5" stroke="#222" stroke-width="1"/>
 <line x1="509.6" x2="509.6" y1="324.5" y2="330.5" stroke="#222" stroke-width="1"/>
 <line x1="509.6" x2="509.6" y1="324.5" y2="330.5" stroke="#222" stroke-width="1"/>
 <circle cx="509.6" cy="327.5" r="3.2" fill="#fff" stroke="#222" stroke-width="1.2"/>
 <text x="514.6" y="332" text-anchor="start" fill="#333">1.00</text>
 <text x="292" y="352" text-anchor="end" fill="#222">sdpa_b2h8t1024d128_bwd</text>
-<rect x="509.6" y="341" width="2.5" height="13" fill="#9aa0a6"/>
+<rect x="509.6" y="341" width="2.5" height="13" fill="#687078"/>
 <line x1="512.1" x2="512.1" y1="347.5" y2="347.5" stroke="#222" stroke-width="1"/>
 <line x1="512.1" x2="512.1" y1="344.5" y2="350.5" stroke="#222" stroke-width="1"/>
 <line x1="512.1" x2="512.1" y1="344.5" y2="350.5" stroke="#222" stroke-width="1"/>

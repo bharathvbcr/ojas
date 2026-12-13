@@ -3,7 +3,9 @@
 <text x="16" y="24" font-size="15" font-weight="bold" fill="#111">2026-10-02-kernels/ab-fold: new / old</text>
 <text x="16" y="44" fill="#555">min-of-rounds ratio, circle = median-of-round-minimums ratio, 8 rounds</text>
 <text x="16" y="62" fill="#555">Lower is faster. Grey band = within 10%. Hollow bar = run marked noisy. Whisker = per-round min..max.</text>
-<rect x="733.1" y="72" width="75.0" height="266" fill="#eee"/>
+<rect x="733.1" y="72" width="75.0" height="266" fill="#f2f4f7"/>
+<line x1="733.1" x2="733.1" y1="72" y2="338" stroke="#687078" stroke-width="1" stroke-dasharray="4,3"/>
+<line x1="808.2" x2="808.2" y1="72" y2="338" stroke="#687078" stroke-width="1" stroke-dasharray="4,3"/>
 <line x1="497.8" x2="497.8" y1="72" y2="338" stroke="#ddd" stroke-width="1"/>
 <text x="497.8" y="354" text-anchor="middle" fill="#444">0.5x</text>
 <line x1="770.7" x2="770.7" y1="72" y2="338" stroke="#222" stroke-width="1.5"/>
@@ -41,23 +43,23 @@
 <circle cx="657.4" cy="227.5" r="3.2" fill="#fff" stroke="#222" stroke-width="1.2"/>
 <text x="645.7" y="232" text-anchor="end" fill="#333">0.74</text>
 <text x="292" y="252" text-anchor="end" fill="#222">floor_silu_1</text>
-<rect x="733.1" y="241" width="37.5" height="13" fill="#9aa0a6"/>
+<rect x="733.1" y="241" width="37.5" height="13" fill="#687078"/>
 <circle cx="752.2" cy="247.5" r="3.2" fill="#fff" stroke="#222" stroke-width="1.2"/>
 <text x="728.1" y="252" text-anchor="end" fill="#333">0.91</text>
 <text x="292" y="272" text-anchor="end" fill="#222">gate_bwd</text>
-<rect x="761.3" y="261" width="9.4" height="13" fill="#9aa0a6"/>
+<rect x="761.3" y="261" width="9.4" height="13" fill="#687078"/>
 <circle cx="758.4" cy="267.5" r="3.2" fill="#fff" stroke="#222" stroke-width="1.2"/>
 <text x="756.3" y="272" text-anchor="end" fill="#333">0.98</text>
 <text x="292" y="292" text-anchor="end" fill="#222">gate_fwd</text>
-<rect x="763.0" y="281" width="7.7" height="13" fill="#9aa0a6"/>
+<rect x="763.0" y="281" width="7.7" height="13" fill="#687078"/>
 <circle cx="750.2" cy="287.5" r="3.2" fill="#fff" stroke="#222" stroke-width="1.2"/>
 <text x="758.0" y="292" text-anchor="end" fill="#333">0.98</text>
 <text x="292" y="312" text-anchor="end" fill="#222">permute_bthd_bhtd</text>
-<rect x="764.7" y="301" width="5.9" height="13" fill="#9aa0a6"/>
+<rect x="764.7" y="301" width="5.9" height="13" fill="#687078"/>
 <circle cx="788.2" cy="307.5" r="3.2" fill="#fff" stroke="#222" stroke-width="1.2"/>
 <text x="759.7" y="312" text-anchor="end" fill="#333">0.99</text>
 <text x="292" y="332" text-anchor="end" fill="#222">rms_norm_fwd</text>
-<rect x="770.7" y="321" width="1.5" height="13" fill="#9aa0a6"/>
+<rect x="770.7" y="321" width="1.5" height="13" fill="#687078"/>
 <circle cx="766.5" cy="327.5" r="3.2" fill="#fff" stroke="#222" stroke-width="1.2"/>
 <text x="777.2" y="332" text-anchor="start" fill="#333">1.00</text>
 </svg>

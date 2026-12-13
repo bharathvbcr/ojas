@@ -3,7 +3,9 @@
 <text x="16" y="24" font-size="15" font-weight="bold" fill="#111">2026-10-02-r5: ojas-wgpu vs torch-mps</text>
 <text x="16" y="44" fill="#555">ojas median / torch median, median of 5 per-round ratios</text>
 <text x="16" y="62" fill="#555">Lower is faster. Grey band = within 10%. Hollow bar = run marked noisy. Whisker = per-round min..max.</text>
-<rect x="552.6" y="72" width="14.7" height="966" fill="#eee"/>
+<rect x="552.6" y="72" width="14.7" height="966" fill="#f2f4f7"/>
+<line x1="552.6" x2="552.6" y1="72" y2="1038" stroke="#687078" stroke-width="1" stroke-dasharray="4,3"/>
+<line x1="567.3" x2="567.3" y1="72" y2="1038" stroke="#687078" stroke-width="1" stroke-dasharray="4,3"/>
 <line x1="382.6" x2="382.6" y1="72" y2="1038" stroke="#ddd" stroke-width="1"/>
 <text x="382.6" y="1054" text-anchor="middle" fill="#444">0.1x</text>
 <line x1="559.9" x2="559.9" y1="72" y2="1038" stroke="#222" stroke-width="1.5"/>
@@ -74,28 +76,28 @@
 <circle cx="544.0" cy="247.5" r="3.2" fill="#fff" stroke="#222" stroke-width="1.2"/>
 <text x="517.8" y="252" text-anchor="end" fill="#333">0.81</text>
 <text x="292" y="272" text-anchor="end" fill="#222">mul_bwd</text>
-<rect x="557.6" y="261" width="2.3" height="13" fill="#fff" stroke="#9aa0a6" stroke-width="1.4"/>
+<rect x="557.6" y="261" width="2.3" height="13" fill="#fff" stroke="#687078" stroke-width="1.4"/>
 <line x1="538.5" x2="563.9" y1="267.5" y2="267.5" stroke="#222" stroke-width="1"/>
 <line x1="538.5" x2="538.5" y1="264.5" y2="270.5" stroke="#222" stroke-width="1"/>
 <line x1="563.9" x2="563.9" y1="264.5" y2="270.5" stroke="#222" stroke-width="1"/>
 <circle cx="557.6" cy="267.5" r="3.2" fill="#fff" stroke="#222" stroke-width="1.2"/>
 <text x="533.5" y="272" text-anchor="end" fill="#333">0.97</text>
 <text x="292" y="292" text-anchor="end" fill="#222">silu_bwd</text>
-<rect x="559.9" y="281" width="3.9" height="13" fill="#fff" stroke="#9aa0a6" stroke-width="1.4"/>
+<rect x="559.9" y="281" width="3.9" height="13" fill="#fff" stroke="#687078" stroke-width="1.4"/>
 <line x1="559.9" x2="569.8" y1="287.5" y2="287.5" stroke="#222" stroke-width="1"/>
 <line x1="559.9" x2="559.9" y1="284.5" y2="290.5" stroke="#222" stroke-width="1"/>
 <line x1="569.8" x2="569.8" y1="284.5" y2="290.5" stroke="#222" stroke-width="1"/>
 <circle cx="563.9" cy="287.5" r="3.2" fill="#fff" stroke="#222" stroke-width="1.2"/>
 <text x="574.8" y="292" text-anchor="start" fill="#333">1.05</text>
 <text x="292" y="312" text-anchor="end" fill="#222">residual_add_fwd</text>
-<rect x="559.9" y="301" width="5.6" height="13" fill="#fff" stroke="#9aa0a6" stroke-width="1.4"/>
+<rect x="559.9" y="301" width="5.6" height="13" fill="#fff" stroke="#687078" stroke-width="1.4"/>
 <line x1="559.9" x2="581.0" y1="307.5" y2="307.5" stroke="#222" stroke-width="1"/>
 <line x1="559.9" x2="559.9" y1="304.5" y2="310.5" stroke="#222" stroke-width="1"/>
 <line x1="581.0" x2="581.0" y1="304.5" y2="310.5" stroke="#222" stroke-width="1"/>
 <circle cx="565.5" cy="307.5" r="3.2" fill="#fff" stroke="#222" stroke-width="1.2"/>
 <text x="586.0" y="312" text-anchor="start" fill="#333">1.08</text>
 <text x="292" y="332" text-anchor="end" fill="#222">mul_fwd</text>
-<rect x="559.9" y="321" width="7.3" height="13" fill="#fff" stroke="#9aa0a6" stroke-width="1.4"/>
+<rect x="559.9" y="321" width="7.3" height="13" fill="#fff" stroke="#687078" stroke-width="1.4"/>
 <line x1="404.6" x2="581.0" y1="327.5" y2="327.5" stroke="#222" stroke-width="1"/>
 <line x1="404.6" x2="404.6" y1="324.5" y2="330.5" stroke="#222" stroke-width="1"/>
 <line x1="581.0" x2="581.0" y1="324.5" y2="330.5" stroke="#222" stroke-width="1"/>

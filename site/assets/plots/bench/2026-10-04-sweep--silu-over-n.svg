@@ -23,16 +23,16 @@
 <circle cx="548.3" cy="171.7" r="2.6" fill="#3d6fb6"/>
 <circle cx="570.0" cy="123.8" r="2.6" fill="#3d6fb6"/>
 <rect x="582" y="80" width="10" height="10" fill="#3d6fb6"/><text x="597" y="89" fill="#333">ojas-metal</text>
-<path d="M70.0,218.3 L330.9,194.6 L417.8,198.4 L461.3,208.6 L504.8,187.0 L526.5,185.8 L548.3,158.4 L570.0,107.0" fill="none" stroke="#e08e2b" stroke-width="2"/>
-<circle cx="70.0" cy="218.3" r="2.6" fill="#e08e2b"/>
-<circle cx="330.9" cy="194.6" r="2.6" fill="#e08e2b"/>
-<circle cx="417.8" cy="198.4" r="2.6" fill="#e08e2b"/>
-<circle cx="461.3" cy="208.6" r="2.6" fill="#e08e2b"/>
-<circle cx="504.8" cy="187.0" r="2.6" fill="#e08e2b"/>
-<circle cx="526.5" cy="185.8" r="2.6" fill="#e08e2b"/>
-<circle cx="548.3" cy="158.4" r="2.6" fill="#e08e2b"/>
-<circle cx="570.0" cy="107.0" r="2.6" fill="#e08e2b"/>
-<rect x="582" y="98" width="10" height="10" fill="#e08e2b"/><text x="597" y="107" fill="#333">ojas-wgpu</text>
+<path d="M70.0,218.3 L330.9,194.6 L417.8,198.4 L461.3,208.6 L504.8,187.0 L526.5,185.8 L548.3,158.4 L570.0,107.0" fill="none" stroke="#b8640b" stroke-width="2"/>
+<circle cx="70.0" cy="218.3" r="2.6" fill="#b8640b"/>
+<circle cx="330.9" cy="194.6" r="2.6" fill="#b8640b"/>
+<circle cx="417.8" cy="198.4" r="2.6" fill="#b8640b"/>
+<circle cx="461.3" cy="208.6" r="2.6" fill="#b8640b"/>
+<circle cx="504.8" cy="187.0" r="2.6" fill="#b8640b"/>
+<circle cx="526.5" cy="185.8" r="2.6" fill="#b8640b"/>
+<circle cx="548.3" cy="158.4" r="2.6" fill="#b8640b"/>
+<circle cx="570.0" cy="107.0" r="2.6" fill="#b8640b"/>
+<rect x="582" y="98" width="10" height="10" fill="#b8640b"/><text x="597" y="107" fill="#333">ojas-wgpu</text>
 <path d="M70.0,264.9 L330.9,278.1 L417.8,293.0 L461.3,284.9 L504.8,273.3 L526.5,252.2 L548.3,198.4 L570.0,140.3" fill="none" stroke="#2a9d8f" stroke-width="2"/>
 <circle cx="70.0" cy="264.9" r="2.6" fill="#2a9d8f"/>
 <circle cx="330.9" cy="278.1" r="2.6" fill="#2a9d8f"/>

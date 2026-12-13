@@ -3,7 +3,9 @@
 <text x="16" y="24" font-size="15" font-weight="bold" fill="#111">2026-10-02-gate/paired-gate: ojas-metal vs torch-mps</text>
 <text x="16" y="44" fill="#555">ojas median / torch median, median of 5 per-round ratios</text>
 <text x="16" y="62" fill="#555">Lower is faster. Grey band = within 10%. Hollow bar = run marked noisy. Whisker = per-round min..max.</text>
-<rect x="495.2" y="72" width="62.3" height="46" fill="#eee"/>
+<rect x="495.2" y="72" width="62.3" height="46" fill="#f2f4f7"/>
+<line x1="495.2" x2="495.2" y1="72" y2="118" stroke="#687078" stroke-width="1" stroke-dasharray="4,3"/>
+<line x1="557.5" x2="557.5" y1="72" y2="118" stroke="#687078" stroke-width="1" stroke-dasharray="4,3"/>
 <line x1="300.0" x2="300.0" y1="72" y2="118" stroke="#ddd" stroke-width="1"/>
 <text x="300.0" y="134" text-anchor="middle" fill="#444">0.5x</text>
 <line x1="526.4" x2="526.4" y1="72" y2="118" stroke="#222" stroke-width="1.5"/>
@@ -11,7 +13,7 @@
 <line x1="752.7" x2="752.7" y1="72" y2="118" stroke="#ddd" stroke-width="1"/>
 <text x="752.7" y="134" text-anchor="middle" fill="#444">2x</text>
 <text x="292" y="92" text-anchor="end" fill="#222">gate_bwd</text>
-<rect x="526.4" y="81" width="13.3" height="13" fill="#fff" stroke="#9aa0a6" stroke-width="1.4"/>
+<rect x="526.4" y="81" width="13.3" height="13" fill="#fff" stroke="#687078" stroke-width="1.4"/>
 <line x1="529.6" x2="579.4" y1="87.5" y2="87.5" stroke="#222" stroke-width="1"/>
 <line x1="529.6" x2="529.6" y1="84.5" y2="90.5" stroke="#222" stroke-width="1"/>
 <line x1="579.4" x2="579.4" y1="84.5" y2="90.5" stroke="#222" stroke-width="1"/>

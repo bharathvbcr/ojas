@@ -3,7 +3,9 @@
 <text x="16" y="24" font-size="15" font-weight="bold" fill="#111">2026-10-01-r3: ojas-wgpu vs torch-mps</text>
 <text x="16" y="44" fill="#555">ojas median / torch median, median of 2 per-round ratios</text>
 <text x="16" y="62" fill="#555">Lower is faster. Grey band = within 10%. Hollow bar = run marked noisy. Whisker = per-round min..max.</text>
-<rect x="516.9" y="72" width="16.0" height="966" fill="#eee"/>
+<rect x="516.9" y="72" width="16.0" height="966" fill="#f2f4f7"/>
+<line x1="516.9" x2="516.9" y1="72" y2="1038" stroke="#687078" stroke-width="1" stroke-dasharray="4,3"/>
+<line x1="532.8" x2="532.8" y1="72" y2="1038" stroke="#687078" stroke-width="1" stroke-dasharray="4,3"/>
 <line x1="332.1" x2="332.1" y1="72" y2="1038" stroke="#ddd" stroke-width="1"/>
 <text x="332.1" y="1054" text-anchor="middle" fill="#444">0.1x</text>
 <line x1="390.1" x2="390.1" y1="72" y2="1038" stroke="#ddd" stroke-width="1"/>
@@ -86,7 +88,7 @@
 <circle cx="513.1" cy="247.5" r="3.2" fill="#fff" stroke="#222" stroke-width="1.2"/>
 <text x="508.1" y="252" text-anchor="end" fill="#333">0.87</text>
 <text x="292" y="272" text-anchor="end" fill="#222">accumulate_grad_50304x768</text>
-<rect x="524.8" y="261" width="3.4" height="13" fill="#9aa0a6"/>
+<rect x="524.8" y="261" width="3.4" height="13" fill="#687078"/>
 <line x1="528.3" x2="528.3" y1="267.5" y2="267.5" stroke="#222" stroke-width="1"/>
 <line x1="528.3" x2="528.3" y1="264.5" y2="270.5" stroke="#222" stroke-width="1"/>
 <line x1="528.3" x2="528.3" y1="264.5" y2="270.5" stroke="#222" stroke-width="1"/>

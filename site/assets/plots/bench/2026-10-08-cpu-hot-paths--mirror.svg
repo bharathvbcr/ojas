@@ -3,7 +3,7 @@
 <text x="16" y="24" font-size="15" font-weight="bold" fill="#111">2026-10-08-cpu-hot-paths: ssyrk lower-from-upper mirror</text>
 <text x="16" y="44" fill="#555">min over probe runs</text>
 <circle cx="22" cy="60" r="5" fill="#3d6fb6"/><text x="33" y="64" fill="#333">column walk</text>
-<circle cx="134.4" cy="60" r="5" fill="#e08e2b"/><text x="145.4" y="64" fill="#333">8 tiles</text>
+<circle cx="134.4" cy="60" r="5" fill="#b8640b"/><text x="145.4" y="64" fill="#333">8 tiles</text>
 <circle cx="221.20000000000002" cy="60" r="5" fill="#2a9d8f"/><text x="232.20000000000002" y="64" fill="#333">16 tiles</text>
 <circle cx="314.40000000000003" cy="60" r="5" fill="#d1495b"/><text x="325.40000000000003" y="64" fill="#333">32 tiles</text>
 <circle cx="407.6" cy="60" r="5" fill="#7b5ea7"/><text x="418.6" y="64" fill="#333">64 tiles</text>
@@ -26,8 +26,8 @@
 <line x1="300" x2="407.3" y1="89.0" y2="89.0" stroke="#3d6fb6" stroke-opacity="0.35"/>
 <circle cx="407.3" cy="89.0" r="4.2" fill="#3d6fb6"/>
 <text x="415.3" y="93" fill="#333" font-size="10">0.18</text>
-<line x1="300" x2="349.3" y1="100.0" y2="100.0" stroke="#e08e2b" stroke-opacity="0.35"/>
-<circle cx="349.3" cy="100.0" r="4.2" fill="#e08e2b"/>
+<line x1="300" x2="349.3" y1="100.0" y2="100.0" stroke="#b8640b" stroke-opacity="0.35"/>
+<circle cx="349.3" cy="100.0" r="4.2" fill="#b8640b"/>
 <text x="357.3" y="104" fill="#333" font-size="10">0.102</text>
 <line x1="300" x2="350.2" y1="111.0" y2="111.0" stroke="#2a9d8f" stroke-opacity="0.35"/>
 <circle cx="350.2" cy="111.0" r="4.2" fill="#2a9d8f"/>
@@ -42,8 +42,8 @@
 <line x1="300" x2="709.3" y1="153.0" y2="153.0" stroke="#3d6fb6" stroke-opacity="0.35"/>
 <circle cx="709.3" cy="153.0" r="4.2" fill="#3d6fb6"/>
 <text x="717.3" y="157" fill="#333" font-size="10">3.45</text>
-<line x1="300" x2="656.8" y1="164.0" y2="164.0" stroke="#e08e2b" stroke-opacity="0.35"/>
-<circle cx="656.8" cy="164.0" r="4.2" fill="#e08e2b"/>
+<line x1="300" x2="656.8" y1="164.0" y2="164.0" stroke="#b8640b" stroke-opacity="0.35"/>
+<circle cx="656.8" cy="164.0" r="4.2" fill="#b8640b"/>
 <text x="664.8" y="168" fill="#333" font-size="10">2.07</text>
 <line x1="300" x2="650.7" y1="175.0" y2="175.0" stroke="#2a9d8f" stroke-opacity="0.35"/>
 <circle cx="650.7" cy="175.0" r="4.2" fill="#2a9d8f"/>

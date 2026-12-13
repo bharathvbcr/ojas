@@ -3,7 +3,9 @@
 <text x="16" y="24" font-size="15" font-weight="bold" fill="#111">2026-10-04-sweep: ojas-wgpu vs torch-mps</text>
 <text x="16" y="44" fill="#555">ojas median / torch median, median of 5 per-round ratios</text>
 <text x="16" y="62" fill="#555">Lower is faster. Grey band = within 10%. Hollow bar = run marked noisy. Whisker = per-round min..max.</text>
-<rect x="467.0" y="72" width="47.1" height="346" fill="#eee"/>
+<rect x="467.0" y="72" width="47.1" height="346" fill="#f2f4f7"/>
+<line x1="467.0" x2="467.0" y1="72" y2="418" stroke="#687078" stroke-width="1" stroke-dasharray="4,3"/>
+<line x1="514.1" x2="514.1" y1="72" y2="418" stroke="#687078" stroke-width="1" stroke-dasharray="4,3"/>
 <line x1="319.4" x2="319.4" y1="72" y2="418" stroke="#ddd" stroke-width="1"/>
 <text x="319.4" y="434" text-anchor="middle" fill="#444">0.5x</text>
 <line x1="490.6" x2="490.6" y1="72" y2="418" stroke="#222" stroke-width="1.5"/>

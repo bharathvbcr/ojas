@@ -3,7 +3,9 @@
 <text x="16" y="24" font-size="15" font-weight="bold" fill="#111">2026-10-08-cpu-hot-paths: Muon no-transpose view gate</text>
 <text x="16" y="44" fill="#555">min over 3 rounds, divided by the shipped gate (nanolab); above 1 is slower than shipped</text>
 <text x="16" y="62" fill="#555">Lower is faster. Grey band = within 10%. Hollow bar = run marked noisy. Whisker = per-round min..max.</text>
-<rect x="497.6" y="72" width="50.0" height="186" fill="#eee"/>
+<rect x="497.6" y="72" width="50.0" height="186" fill="#f2f4f7"/>
+<line x1="497.6" x2="497.6" y1="72" y2="258" stroke="#687078" stroke-width="1" stroke-dasharray="4,3"/>
+<line x1="547.6" x2="547.6" y1="72" y2="258" stroke="#687078" stroke-width="1" stroke-dasharray="4,3"/>
 <line x1="340.9" x2="340.9" y1="72" y2="258" stroke="#ddd" stroke-width="1"/>
 <text x="340.9" y="274" text-anchor="middle" fill="#444">0.5x</text>
 <line x1="522.6" x2="522.6" y1="72" y2="258" stroke="#222" stroke-width="1.5"/>
@@ -14,7 +16,7 @@
 <rect x="456.7" y="81" width="65.9" height="13" fill="#2a9d8f"/>
 <text x="451.7" y="92" text-anchor="end" fill="#333">0.78</text>
 <text x="292" y="112" text-anchor="end" fill="#222">muon_3072x768: gate off</text>
-<rect x="502.5" y="101" width="20.1" height="13" fill="#9aa0a6"/>
+<rect x="502.5" y="101" width="20.1" height="13" fill="#687078"/>
 <text x="497.5" y="112" text-anchor="end" fill="#333">0.93</text>
 <text x="292" y="132" text-anchor="end" fill="#222">muon_6144x2048: gate off</text>
 <rect x="522.6" y="121" width="50.8" height="13" fill="#d1495b"/>

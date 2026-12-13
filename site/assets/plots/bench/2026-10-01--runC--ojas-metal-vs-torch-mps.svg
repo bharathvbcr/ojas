@@ -3,7 +3,9 @@
 <text x="16" y="24" font-size="15" font-weight="bold" fill="#111">2026-10-01/runC: ojas-metal vs torch-mps</text>
 <text x="16" y="44" fill="#555">ojas median / torch median, median of 5 per-round ratios</text>
 <text x="16" y="62" fill="#555">Lower is faster. Grey band = within 10%. Hollow bar = run marked noisy. Whisker = per-round min..max.</text>
-<rect x="495.9" y="72" width="13.7" height="886" fill="#eee"/>
+<rect x="495.9" y="72" width="13.7" height="886" fill="#f2f4f7"/>
+<line x1="495.9" x2="495.9" y1="72" y2="958" stroke="#687078" stroke-width="1" stroke-dasharray="4,3"/>
+<line x1="509.6" x2="509.6" y1="72" y2="958" stroke="#687078" stroke-width="1" stroke-dasharray="4,3"/>
 <line x1="337.3" x2="337.3" y1="72" y2="958" stroke="#ddd" stroke-width="1"/>
 <text x="337.3" y="974" text-anchor="middle" fill="#444">0.1x</text>
 <line x1="502.7" x2="502.7" y1="72" y2="958" stroke="#222" stroke-width="1.5"/>
@@ -48,7 +50,7 @@
 <circle cx="478.6" cy="167.5" r="3.2" fill="#fff" stroke="#222" stroke-width="1.2"/>
 <text x="465.3" y="172" text-anchor="end" fill="#333">0.71</text>
 <text x="292" y="192" text-anchor="end" fill="#222">cross_entropy_fwd</text>
-<rect x="502.7" y="181" width="2.9" height="13" fill="#fff" stroke="#9aa0a6" stroke-width="1.4"/>
+<rect x="502.7" y="181" width="2.9" height="13" fill="#fff" stroke="#687078" stroke-width="1.4"/>
 <line x1="475.1" x2="511.9" y1="187.5" y2="187.5" stroke="#222" stroke-width="1"/>
 <line x1="475.1" x2="475.1" y1="184.5" y2="190.5" stroke="#222" stroke-width="1"/>
 <line x1="511.9" x2="511.9" y1="184.5" y2="190.5" stroke="#222" stroke-width="1"/>

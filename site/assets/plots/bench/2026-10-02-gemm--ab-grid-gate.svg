@@ -3,7 +3,9 @@
 <text x="16" y="24" font-size="15" font-weight="bold" fill="#111">2026-10-02-gemm/ab-grid-gate: new / old</text>
 <text x="16" y="44" fill="#555">min over 4 interleaved rounds per side; whisker = per-round new/old range, circle = median</text>
 <text x="16" y="62" fill="#555">Lower is faster. Grey band = within 10%. Hollow bar = run marked noisy. Whisker = per-round min..max.</text>
-<rect x="721.0" y="72" width="50.1" height="526" fill="#eee"/>
+<rect x="721.0" y="72" width="50.1" height="526" fill="#f2f4f7"/>
+<line x1="721.0" x2="721.0" y1="72" y2="598" stroke="#687078" stroke-width="1" stroke-dasharray="4,3"/>
+<line x1="771.1" x2="771.1" y1="72" y2="598" stroke="#687078" stroke-width="1" stroke-dasharray="4,3"/>
 <line x1="322.9" x2="322.9" y1="72" y2="598" stroke="#ddd" stroke-width="1"/>
 <text x="322.9" y="614" text-anchor="middle" fill="#444">0.2x</text>
 <line x1="563.8" x2="563.8" y1="72" y2="598" stroke="#ddd" stroke-width="1"/>
@@ -60,126 +62,126 @@
 <circle cx="714.1" cy="207.5" r="3.2" fill="#fff" stroke="#222" stroke-width="1.2"/>
 <text x="684.1" y="212" text-anchor="end" fill="#333">0.87</text>
 <text x="292" y="232" text-anchor="end" fill="#222">nn vocab chunk 16384</text>
-<rect x="732.6" y="221" width="13.4" height="13" fill="#9aa0a6"/>
+<rect x="732.6" y="221" width="13.4" height="13" fill="#687078"/>
 <line x1="732.6" x2="767.0" y1="227.5" y2="227.5" stroke="#222" stroke-width="1"/>
 <line x1="732.6" x2="732.6" y1="224.5" y2="230.5" stroke="#222" stroke-width="1"/>
 <line x1="767.0" x2="767.0" y1="224.5" y2="230.5" stroke="#222" stroke-width="1"/>
 <circle cx="747.2" cy="227.5" r="3.2" fill="#fff" stroke="#222" stroke-width="1.2"/>
 <text x="727.6" y="232" text-anchor="end" fill="#333">0.95</text>
 <text x="292" y="252" text-anchor="end" fill="#222">nt lm head, 32 rows</text>
-<rect x="739.2" y="241" width="6.9" height="13" fill="#9aa0a6"/>
+<rect x="739.2" y="241" width="6.9" height="13" fill="#687078"/>
 <line x1="728.8" x2="761.5" y1="247.5" y2="247.5" stroke="#222" stroke-width="1"/>
 <line x1="728.8" x2="728.8" y1="244.5" y2="250.5" stroke="#222" stroke-width="1"/>
 <line x1="761.5" x2="761.5" y1="244.5" y2="250.5" stroke="#222" stroke-width="1"/>
 <circle cx="738.0" cy="247.5" r="3.2" fill="#fff" stroke="#222" stroke-width="1.2"/>
 <text x="723.8" y="252" text-anchor="end" fill="#333">0.97</text>
 <text x="292" y="272" text-anchor="end" fill="#222">nt lm head in 4096-column chunks (13 GEMMs)</text>
-<rect x="739.2" y="261" width="6.8" height="13" fill="#9aa0a6"/>
+<rect x="739.2" y="261" width="6.8" height="13" fill="#687078"/>
 <line x1="734.4" x2="749.2" y1="267.5" y2="267.5" stroke="#222" stroke-width="1"/>
 <line x1="734.4" x2="734.4" y1="264.5" y2="270.5" stroke="#222" stroke-width="1"/>
 <line x1="749.2" x2="749.2" y1="264.5" y2="270.5" stroke="#222" stroke-width="1"/>
 <circle cx="743.3" cy="267.5" r="3.2" fill="#fff" stroke="#222" stroke-width="1.2"/>
 <text x="729.4" y="272" text-anchor="end" fill="#333">0.97</text>
 <text x="292" y="292" text-anchor="end" fill="#222">tn mlp down</text>
-<rect x="743.9" y="281" width="2.1" height="13" fill="#9aa0a6"/>
+<rect x="743.9" y="281" width="2.1" height="13" fill="#687078"/>
 <line x1="738.2" x2="800.4" y1="287.5" y2="287.5" stroke="#222" stroke-width="1"/>
 <line x1="738.2" x2="738.2" y1="284.5" y2="290.5" stroke="#222" stroke-width="1"/>
 <line x1="800.4" x2="800.4" y1="284.5" y2="290.5" stroke="#222" stroke-width="1"/>
 <circle cx="747.5" cy="287.5" r="3.2" fill="#fff" stroke="#222" stroke-width="1.2"/>
 <text x="733.2" y="292" text-anchor="end" fill="#333">0.99</text>
 <text x="292" y="312" text-anchor="end" fill="#222">nn qkv / up width</text>
-<rect x="744.2" y="301" width="1.9" height="13" fill="#9aa0a6"/>
+<rect x="744.2" y="301" width="1.9" height="13" fill="#687078"/>
 <line x1="738.5" x2="764.6" y1="307.5" y2="307.5" stroke="#222" stroke-width="1"/>
 <line x1="738.5" x2="738.5" y1="304.5" y2="310.5" stroke="#222" stroke-width="1"/>
 <line x1="764.6" x2="764.6" y1="304.5" y2="310.5" stroke="#222" stroke-width="1"/>
 <circle cx="743.8" cy="307.5" r="3.2" fill="#fff" stroke="#222" stroke-width="1.2"/>
 <text x="733.5" y="312" text-anchor="end" fill="#333">0.99</text>
 <text x="292" y="332" text-anchor="end" fill="#222">nt mlp up</text>
-<rect x="744.4" y="321" width="1.7" height="13" fill="#9aa0a6"/>
+<rect x="744.4" y="321" width="1.7" height="13" fill="#687078"/>
 <line x1="735.4" x2="753.6" y1="327.5" y2="327.5" stroke="#222" stroke-width="1"/>
 <line x1="735.4" x2="735.4" y1="324.5" y2="330.5" stroke="#222" stroke-width="1"/>
 <line x1="753.6" x2="753.6" y1="324.5" y2="330.5" stroke="#222" stroke-width="1"/>
 <circle cx="739.6" cy="327.5" r="3.2" fill="#fff" stroke="#222" stroke-width="1.2"/>
 <text x="730.4" y="332" text-anchor="end" fill="#333">0.99</text>
 <text x="292" y="352" text-anchor="end" fill="#222">nn mlp down</text>
-<rect x="744.8" y="341" width="1.2" height="13" fill="#9aa0a6"/>
+<rect x="744.8" y="341" width="1.2" height="13" fill="#687078"/>
 <line x1="744.1" x2="744.9" y1="347.5" y2="347.5" stroke="#222" stroke-width="1"/>
 <line x1="744.1" x2="744.1" y1="344.5" y2="350.5" stroke="#222" stroke-width="1"/>
 <line x1="744.9" x2="744.9" y1="344.5" y2="350.5" stroke="#222" stroke-width="1"/>
 <circle cx="744.5" cy="347.5" r="3.2" fill="#fff" stroke="#222" stroke-width="1.2"/>
 <text x="739.1" y="352" text-anchor="end" fill="#333">1.00</text>
 <text x="292" y="372" text-anchor="end" fill="#222">nn mlp up</text>
-<rect x="745.0" y="361" width="1.0" height="13" fill="#9aa0a6"/>
+<rect x="745.0" y="361" width="1.0" height="13" fill="#687078"/>
 <line x1="736.2" x2="745.9" y1="367.5" y2="367.5" stroke="#222" stroke-width="1"/>
 <line x1="736.2" x2="736.2" y1="364.5" y2="370.5" stroke="#222" stroke-width="1"/>
 <line x1="745.9" x2="745.9" y1="364.5" y2="370.5" stroke="#222" stroke-width="1"/>
 <circle cx="742.6" cy="367.5" r="3.2" fill="#fff" stroke="#222" stroke-width="1.2"/>
 <text x="731.2" y="372" text-anchor="end" fill="#333">1.00</text>
 <text x="292" y="392" text-anchor="end" fill="#222">tn mlp up</text>
-<rect x="746.0" y="381" width="1.0" height="13" fill="#9aa0a6"/>
+<rect x="746.0" y="381" width="1.0" height="13" fill="#687078"/>
 <line x1="740.9" x2="750.6" y1="387.5" y2="387.5" stroke="#222" stroke-width="1"/>
 <line x1="740.9" x2="740.9" y1="384.5" y2="390.5" stroke="#222" stroke-width="1"/>
 <line x1="750.6" x2="750.6" y1="384.5" y2="390.5" stroke="#222" stroke-width="1"/>
 <circle cx="748.9" cy="387.5" r="3.2" fill="#fff" stroke="#222" stroke-width="1.2"/>
 <text x="755.6" y="392" text-anchor="start" fill="#333">1.00</text>
 <text x="292" y="412" text-anchor="end" fill="#222">nt qkv / up width</text>
-<rect x="746.0" y="401" width="1.0" height="13" fill="#9aa0a6"/>
+<rect x="746.0" y="401" width="1.0" height="13" fill="#687078"/>
 <line x1="737.8" x2="753.3" y1="407.5" y2="407.5" stroke="#222" stroke-width="1"/>
 <line x1="737.8" x2="737.8" y1="404.5" y2="410.5" stroke="#222" stroke-width="1"/>
 <line x1="753.3" x2="753.3" y1="404.5" y2="410.5" stroke="#222" stroke-width="1"/>
 <circle cx="747.2" cy="407.5" r="3.2" fill="#fff" stroke="#222" stroke-width="1.2"/>
 <text x="758.3" y="412" text-anchor="start" fill="#333">1.00</text>
 <text x="292" y="432" text-anchor="end" fill="#222">tn vocab chunk 16384</text>
-<rect x="746.0" y="421" width="1.0" height="13" fill="#9aa0a6"/>
+<rect x="746.0" y="421" width="1.0" height="13" fill="#687078"/>
 <line x1="742.8" x2="754.4" y1="427.5" y2="427.5" stroke="#222" stroke-width="1"/>
 <line x1="742.8" x2="742.8" y1="424.5" y2="430.5" stroke="#222" stroke-width="1"/>
 <line x1="754.4" x2="754.4" y1="424.5" y2="430.5" stroke="#222" stroke-width="1"/>
 <circle cx="747.0" cy="427.5" r="3.2" fill="#fff" stroke="#222" stroke-width="1.2"/>
 <text x="759.4" y="432" text-anchor="start" fill="#333">1.00</text>
 <text x="292" y="452" text-anchor="end" fill="#222">nt mlp down</text>
-<rect x="746.0" y="441" width="1.6" height="13" fill="#9aa0a6"/>
+<rect x="746.0" y="441" width="1.6" height="13" fill="#687078"/>
 <line x1="740.7" x2="758.4" y1="447.5" y2="447.5" stroke="#222" stroke-width="1"/>
 <line x1="740.7" x2="740.7" y1="444.5" y2="450.5" stroke="#222" stroke-width="1"/>
 <line x1="758.4" x2="758.4" y1="444.5" y2="450.5" stroke="#222" stroke-width="1"/>
 <circle cx="751.6" cy="447.5" r="3.2" fill="#fff" stroke="#222" stroke-width="1.2"/>
 <text x="763.4" y="452" text-anchor="start" fill="#333">1.01</text>
 <text x="292" y="472" text-anchor="end" fill="#222">nt lm head in 1024-column chunks (50 GEMMs)</text>
-<rect x="746.0" y="461" width="1.8" height="13" fill="#9aa0a6"/>
+<rect x="746.0" y="461" width="1.8" height="13" fill="#687078"/>
 <line x1="743.0" x2="753.9" y1="467.5" y2="467.5" stroke="#222" stroke-width="1"/>
 <line x1="743.0" x2="743.0" y1="464.5" y2="470.5" stroke="#222" stroke-width="1"/>
 <line x1="753.9" x2="753.9" y1="464.5" y2="470.5" stroke="#222" stroke-width="1"/>
 <circle cx="744.0" cy="467.5" r="3.2" fill="#fff" stroke="#222" stroke-width="1.2"/>
 <text x="758.9" y="472" text-anchor="start" fill="#333">1.01</text>
 <text x="292" y="492" text-anchor="end" fill="#222">nt lm head in 2048-column chunks (25 GEMMs)</text>
-<rect x="746.0" y="481" width="3.8" height="13" fill="#9aa0a6"/>
+<rect x="746.0" y="481" width="3.8" height="13" fill="#687078"/>
 <line x1="743.7" x2="756.9" y1="487.5" y2="487.5" stroke="#222" stroke-width="1"/>
 <line x1="743.7" x2="743.7" y1="484.5" y2="490.5" stroke="#222" stroke-width="1"/>
 <line x1="756.9" x2="756.9" y1="484.5" y2="490.5" stroke="#222" stroke-width="1"/>
 <circle cx="747.3" cy="487.5" r="3.2" fill="#fff" stroke="#222" stroke-width="1.2"/>
 <text x="761.9" y="492" text-anchor="start" fill="#333">1.01</text>
 <text x="292" y="512" text-anchor="end" fill="#222">tn qkv / up width</text>
-<rect x="746.0" y="501" width="9.2" height="13" fill="#9aa0a6"/>
+<rect x="746.0" y="501" width="9.2" height="13" fill="#687078"/>
 <line x1="742.7" x2="761.1" y1="507.5" y2="507.5" stroke="#222" stroke-width="1"/>
 <line x1="742.7" x2="742.7" y1="504.5" y2="510.5" stroke="#222" stroke-width="1"/>
 <line x1="761.1" x2="761.1" y1="504.5" y2="510.5" stroke="#222" stroke-width="1"/>
 <circle cx="747.4" cy="507.5" r="3.2" fill="#fff" stroke="#222" stroke-width="1.2"/>
 <text x="766.1" y="512" text-anchor="start" fill="#333">1.04</text>
 <text x="292" y="532" text-anchor="end" fill="#222">nt vocab chunk 8192</text>
-<rect x="746.0" y="521" width="11.7" height="13" fill="#9aa0a6"/>
+<rect x="746.0" y="521" width="11.7" height="13" fill="#687078"/>
 <line x1="657.5" x2="758.9" y1="527.5" y2="527.5" stroke="#222" stroke-width="1"/>
 <line x1="657.5" x2="657.5" y1="524.5" y2="530.5" stroke="#222" stroke-width="1"/>
 <line x1="758.9" x2="758.9" y1="524.5" y2="530.5" stroke="#222" stroke-width="1"/>
 <circle cx="699.8" cy="527.5" r="3.2" fill="#fff" stroke="#222" stroke-width="1.2"/>
 <text x="763.9" y="532" text-anchor="start" fill="#333">1.05</text>
 <text x="292" y="552" text-anchor="end" fill="#222">tn lm head</text>
-<rect x="746.0" y="541" width="19.8" height="13" fill="#9aa0a6"/>
+<rect x="746.0" y="541" width="19.8" height="13" fill="#687078"/>
 <line x1="761.8" x2="772.9" y1="547.5" y2="547.5" stroke="#222" stroke-width="1"/>
 <line x1="761.8" x2="761.8" y1="544.5" y2="550.5" stroke="#222" stroke-width="1"/>
 <line x1="772.9" x2="772.9" y1="544.5" y2="550.5" stroke="#222" stroke-width="1"/>
 <circle cx="769.3" cy="547.5" r="3.2" fill="#fff" stroke="#222" stroke-width="1.2"/>
 <text x="777.9" y="552" text-anchor="start" fill="#333">1.08</text>
 <text x="292" y="572" text-anchor="end" fill="#222">tn vocab chunk 8192</text>
-<rect x="746.0" y="561" width="21.1" height="13" fill="#9aa0a6"/>
+<rect x="746.0" y="561" width="21.1" height="13" fill="#687078"/>
 <line x1="735.6" x2="773.0" y1="567.5" y2="567.5" stroke="#222" stroke-width="1"/>
 <line x1="735.6" x2="735.6" y1="564.5" y2="570.5" stroke="#222" stroke-width="1"/>
 <line x1="773.0" x2="773.0" y1="564.5" y2="570.5" stroke="#222" stroke-width="1"/>

@@ -3,7 +3,9 @@
 <text x="16" y="24" font-size="15" font-weight="bold" fill="#111">2026-10-02-kernels/ab-check: new / old</text>
 <text x="16" y="44" fill="#555">min-of-rounds ratio, circle = median-of-round-minimums ratio, 8 rounds</text>
 <text x="16" y="62" fill="#555">Lower is faster. Grey band = within 10%. Hollow bar = run marked noisy. Whisker = per-round min..max.</text>
-<rect x="701.2" y="72" width="92.1" height="346" fill="#eee"/>
+<rect x="701.2" y="72" width="92.1" height="346" fill="#f2f4f7"/>
+<line x1="701.2" x2="701.2" y1="72" y2="418" stroke="#687078" stroke-width="1" stroke-dasharray="4,3"/>
+<line x1="793.3" x2="793.3" y1="72" y2="418" stroke="#687078" stroke-width="1" stroke-dasharray="4,3"/>
 <line x1="412.3" x2="412.3" y1="72" y2="418" stroke="#ddd" stroke-width="1"/>
 <text x="412.3" y="434" text-anchor="middle" fill="#444">0.5x</text>
 <line x1="747.2" x2="747.2" y1="72" y2="418" stroke="#222" stroke-width="1.5"/>
@@ -65,15 +67,15 @@
 <circle cx="677.7" cy="347.5" r="3.2" fill="#fff" stroke="#222" stroke-width="1.2"/>
 <text x="674.0" y="352" text-anchor="end" fill="#333">0.87</text>
 <text x="292" y="372" text-anchor="end" fill="#222">gate_bwd</text>
-<rect x="726.1" y="361" width="21.1" height="13" fill="#9aa0a6"/>
+<rect x="726.1" y="361" width="21.1" height="13" fill="#687078"/>
 <circle cx="709.8" cy="367.5" r="3.2" fill="#fff" stroke="#222" stroke-width="1.2"/>
 <text x="721.1" y="372" text-anchor="end" fill="#333">0.96</text>
 <text x="292" y="392" text-anchor="end" fill="#222">accumulate_grad_50304x768</text>
-<rect x="733.0" y="381" width="14.2" height="13" fill="#9aa0a6"/>
+<rect x="733.0" y="381" width="14.2" height="13" fill="#687078"/>
 <circle cx="749.0" cy="387.5" r="3.2" fill="#fff" stroke="#222" stroke-width="1.2"/>
 <text x="728.0" y="392" text-anchor="end" fill="#333">0.97</text>
 <text x="292" y="412" text-anchor="end" fill="#222">floor_silu_1</text>
-<rect x="747.2" y="401" width="5.0" height="13" fill="#9aa0a6"/>
+<rect x="747.2" y="401" width="5.0" height="13" fill="#687078"/>
 <circle cx="592.0" cy="407.5" r="3.2" fill="#fff" stroke="#222" stroke-width="1.2"/>
 <text x="757.2" y="412" text-anchor="start" fill="#333">1.01</text>
 </svg>

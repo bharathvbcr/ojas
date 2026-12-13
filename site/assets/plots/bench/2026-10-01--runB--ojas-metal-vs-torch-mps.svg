@@ -3,7 +3,9 @@
 <text x="16" y="24" font-size="15" font-weight="bold" fill="#111">2026-10-01/runB: ojas-metal vs torch-mps</text>
 <text x="16" y="44" fill="#555">ojas median / torch median, median of 5 per-round ratios</text>
 <text x="16" y="62" fill="#555">Lower is faster. Grey band = within 10%. Hollow bar = run marked noisy. Whisker = per-round min..max.</text>
-<rect x="494.5" y="72" width="13.5" height="886" fill="#eee"/>
+<rect x="494.5" y="72" width="13.5" height="886" fill="#f2f4f7"/>
+<line x1="494.5" x2="494.5" y1="72" y2="958" stroke="#687078" stroke-width="1" stroke-dasharray="4,3"/>
+<line x1="508.1" x2="508.1" y1="72" y2="958" stroke="#687078" stroke-width="1" stroke-dasharray="4,3"/>
 <line x1="337.8" x2="337.8" y1="72" y2="958" stroke="#ddd" stroke-width="1"/>
 <text x="337.8" y="974" text-anchor="middle" fill="#444">0.1x</text>
 <line x1="501.3" x2="501.3" y1="72" y2="958" stroke="#222" stroke-width="1.5"/>
@@ -34,35 +36,35 @@
 <circle cx="472.5" cy="127.5" r="3.2" fill="#fff" stroke="#222" stroke-width="1.2"/>
 <text x="461.2" y="132" text-anchor="end" fill="#333">0.67</text>
 <text x="292" y="152" text-anchor="end" fill="#222">cross_entropy_fwd</text>
-<rect x="499.2" y="141" width="2.1" height="13" fill="#fff" stroke="#9aa0a6" stroke-width="1.4"/>
+<rect x="499.2" y="141" width="2.1" height="13" fill="#fff" stroke="#687078" stroke-width="1.4"/>
 <line x1="454.6" x2="504.9" y1="147.5" y2="147.5" stroke="#222" stroke-width="1"/>
 <line x1="454.6" x2="454.6" y1="144.5" y2="150.5" stroke="#222" stroke-width="1"/>
 <line x1="504.9" x2="504.9" y1="144.5" y2="150.5" stroke="#222" stroke-width="1"/>
 <circle cx="499.2" cy="147.5" r="3.2" fill="#fff" stroke="#222" stroke-width="1.2"/>
 <text x="449.6" y="152" text-anchor="end" fill="#333">0.97</text>
 <text x="292" y="172" text-anchor="end" fill="#222">rope_bwd</text>
-<rect x="500.6" y="161" width="1.0" height="13" fill="#fff" stroke="#9aa0a6" stroke-width="1.4"/>
+<rect x="500.6" y="161" width="1.0" height="13" fill="#fff" stroke="#687078" stroke-width="1.4"/>
 <line x1="459.9" x2="502.0" y1="167.5" y2="167.5" stroke="#222" stroke-width="1"/>
 <line x1="459.9" x2="459.9" y1="164.5" y2="170.5" stroke="#222" stroke-width="1"/>
 <line x1="502.0" x2="502.0" y1="164.5" y2="170.5" stroke="#222" stroke-width="1"/>
 <circle cx="500.6" cy="167.5" r="3.2" fill="#fff" stroke="#222" stroke-width="1.2"/>
 <text x="454.9" y="172" text-anchor="end" fill="#333">0.99</text>
 <text x="292" y="192" text-anchor="end" fill="#222">rms_norm_bwd</text>
-<rect x="501.3" y="181" width="2.2" height="13" fill="#fff" stroke="#9aa0a6" stroke-width="1.4"/>
+<rect x="501.3" y="181" width="2.2" height="13" fill="#fff" stroke="#687078" stroke-width="1.4"/>
 <line x1="483.2" x2="523.6" y1="187.5" y2="187.5" stroke="#222" stroke-width="1"/>
 <line x1="483.2" x2="483.2" y1="184.5" y2="190.5" stroke="#222" stroke-width="1"/>
 <line x1="523.6" x2="523.6" y1="184.5" y2="190.5" stroke="#222" stroke-width="1"/>
 <circle cx="503.5" cy="187.5" r="3.2" fill="#fff" stroke="#222" stroke-width="1.2"/>
 <text x="528.6" y="192" text-anchor="start" fill="#333">1.03</text>
 <text x="292" y="212" text-anchor="end" fill="#222">muon_768x2048</text>
-<rect x="501.3" y="201" width="4.4" height="13" fill="#fff" stroke="#9aa0a6" stroke-width="1.4"/>
+<rect x="501.3" y="201" width="4.4" height="13" fill="#fff" stroke="#687078" stroke-width="1.4"/>
 <line x1="490.1" x2="518.9" y1="207.5" y2="207.5" stroke="#222" stroke-width="1"/>
 <line x1="490.1" x2="490.1" y1="204.5" y2="210.5" stroke="#222" stroke-width="1"/>
 <line x1="518.9" x2="518.9" y1="204.5" y2="210.5" stroke="#222" stroke-width="1"/>
 <circle cx="505.7" cy="207.5" r="3.2" fill="#fff" stroke="#222" stroke-width="1.2"/>
 <text x="523.9" y="212" text-anchor="start" fill="#333">1.06</text>
 <text x="292" y="232" text-anchor="end" fill="#222">sdpa_b2h8t1024d128_bwd</text>
-<rect x="501.3" y="221" width="5.9" height="13" fill="#fff" stroke="#9aa0a6" stroke-width="1.4"/>
+<rect x="501.3" y="221" width="5.9" height="13" fill="#fff" stroke="#687078" stroke-width="1.4"/>
 <line x1="493.9" x2="512.8" y1="227.5" y2="227.5" stroke="#222" stroke-width="1"/>
 <line x1="493.9" x2="493.9" y1="224.5" y2="230.5" stroke="#222" stroke-width="1"/>
 <line x1="512.8" x2="512.8" y1="224.5" y2="230.5" stroke="#222" stroke-width="1"/>

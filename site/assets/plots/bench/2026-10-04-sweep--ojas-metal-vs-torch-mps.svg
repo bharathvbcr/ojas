@@ -3,7 +3,9 @@
 <text x="16" y="24" font-size="15" font-weight="bold" fill="#111">2026-10-04-sweep: ojas-metal vs torch-mps</text>
 <text x="16" y="44" fill="#555">ojas median / torch median, median of 5 per-round ratios</text>
 <text x="16" y="62" fill="#555">Lower is faster. Grey band = within 10%. Hollow bar = run marked noisy. Whisker = per-round min..max.</text>
-<rect x="543.8" y="72" width="45.0" height="346" fill="#eee"/>
+<rect x="543.8" y="72" width="45.0" height="346" fill="#f2f4f7"/>
+<line x1="543.8" x2="543.8" y1="72" y2="418" stroke="#687078" stroke-width="1" stroke-dasharray="4,3"/>
+<line x1="588.8" x2="588.8" y1="72" y2="418" stroke="#687078" stroke-width="1" stroke-dasharray="4,3"/>
 <line x1="402.7" x2="402.7" y1="72" y2="418" stroke="#ddd" stroke-width="1"/>
 <text x="402.7" y="434" text-anchor="middle" fill="#444">0.5x</text>
 <line x1="566.3" x2="566.3" y1="72" y2="418" stroke="#222" stroke-width="1.5"/>
@@ -11,28 +13,28 @@
 <line x1="729.8" x2="729.8" y1="72" y2="418" stroke="#ddd" stroke-width="1"/>
 <text x="729.8" y="434" text-anchor="middle" fill="#444">2x</text>
 <text x="292" y="92" text-anchor="end" fill="#222">sweep_decode_x2</text>
-<rect x="566.3" y="81" width="14.6" height="13" fill="#fff" stroke="#9aa0a6" stroke-width="1.4"/>
+<rect x="566.3" y="81" width="14.6" height="13" fill="#fff" stroke="#687078" stroke-width="1.4"/>
 <line x1="568.6" x2="698.9" y1="87.5" y2="87.5" stroke="#222" stroke-width="1"/>
 <line x1="568.6" x2="568.6" y1="84.5" y2="90.5" stroke="#222" stroke-width="1"/>
 <line x1="698.9" x2="698.9" y1="84.5" y2="90.5" stroke="#222" stroke-width="1"/>
 <circle cx="580.9" cy="87.5" r="3.2" fill="#fff" stroke="#222" stroke-width="1.2"/>
 <text x="703.9" y="92" text-anchor="start" fill="#333">1.06</text>
 <text x="292" y="112" text-anchor="end" fill="#222">sweep_decode_b4</text>
-<rect x="566.3" y="101" width="17.1" height="13" fill="#fff" stroke="#9aa0a6" stroke-width="1.4"/>
+<rect x="566.3" y="101" width="17.1" height="13" fill="#fff" stroke="#687078" stroke-width="1.4"/>
 <line x1="571.0" x2="653.8" y1="107.5" y2="107.5" stroke="#222" stroke-width="1"/>
 <line x1="571.0" x2="571.0" y1="104.5" y2="110.5" stroke="#222" stroke-width="1"/>
 <line x1="653.8" x2="653.8" y1="104.5" y2="110.5" stroke="#222" stroke-width="1"/>
 <circle cx="583.4" cy="107.5" r="3.2" fill="#fff" stroke="#222" stroke-width="1.2"/>
 <text x="658.8" y="112" text-anchor="start" fill="#333">1.08</text>
 <text x="292" y="132" text-anchor="end" fill="#222">sweep_decode_b16</text>
-<rect x="566.3" y="121" width="17.1" height="13" fill="#fff" stroke="#9aa0a6" stroke-width="1.4"/>
+<rect x="566.3" y="121" width="17.1" height="13" fill="#fff" stroke="#687078" stroke-width="1.4"/>
 <line x1="545.9" x2="610.2" y1="127.5" y2="127.5" stroke="#222" stroke-width="1"/>
 <line x1="545.9" x2="545.9" y1="124.5" y2="130.5" stroke="#222" stroke-width="1"/>
 <line x1="610.2" x2="610.2" y1="124.5" y2="130.5" stroke="#222" stroke-width="1"/>
 <circle cx="583.4" cy="127.5" r="3.2" fill="#fff" stroke="#222" stroke-width="1.2"/>
 <text x="615.2" y="132" text-anchor="start" fill="#333">1.08</text>
 <text x="292" y="152" text-anchor="end" fill="#222">sweep_decode_b8</text>
-<rect x="566.3" y="141" width="19.7" height="13" fill="#fff" stroke="#9aa0a6" stroke-width="1.4"/>
+<rect x="566.3" y="141" width="19.7" height="13" fill="#fff" stroke="#687078" stroke-width="1.4"/>
 <line x1="550.3" x2="637.3" y1="147.5" y2="147.5" stroke="#222" stroke-width="1"/>
 <line x1="550.3" x2="550.3" y1="144.5" y2="150.5" stroke="#222" stroke-width="1"/>
 <line x1="637.3" x2="637.3" y1="144.5" y2="150.5" stroke="#222" stroke-width="1"/>

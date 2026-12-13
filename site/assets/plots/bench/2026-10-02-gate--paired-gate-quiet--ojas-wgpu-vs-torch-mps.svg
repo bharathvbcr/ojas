@@ -3,7 +3,9 @@
 <text x="16" y="24" font-size="15" font-weight="bold" fill="#111">2026-10-02-gate/paired-gate-quiet: ojas-wgpu vs torch-mps</text>
 <text x="16" y="44" fill="#555">ojas median / torch median, median of 5 per-round ratios</text>
 <text x="16" y="62" fill="#555">Lower is faster. Grey band = within 10%. Hollow bar = run marked noisy. Whisker = per-round min..max.</text>
-<rect x="473.7" y="72" width="64.6" height="46" fill="#eee"/>
+<rect x="473.7" y="72" width="64.6" height="46" fill="#f2f4f7"/>
+<line x1="473.7" x2="473.7" y1="72" y2="118" stroke="#687078" stroke-width="1" stroke-dasharray="4,3"/>
+<line x1="538.4" x2="538.4" y1="72" y2="118" stroke="#687078" stroke-width="1" stroke-dasharray="4,3"/>
 <line x1="506.0" x2="506.0" y1="72" y2="118" stroke="#222" stroke-width="1.5"/>
 <text x="506.0" y="134" text-anchor="middle" fill="#444">1x</text>
 <line x1="741.0" x2="741.0" y1="72" y2="118" stroke="#ddd" stroke-width="1"/>

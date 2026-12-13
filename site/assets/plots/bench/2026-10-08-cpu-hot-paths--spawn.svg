@@ -15,9 +15,9 @@
 <circle cx="320.0" cy="271.3" r="2.6" fill="#3d6fb6"/>
 <circle cx="570.0" cy="238.9" r="2.6" fill="#3d6fb6"/>
 <rect x="582" y="80" width="10" height="10" fill="#3d6fb6"/><text x="597" y="89" fill="#333">min µs</text>
-<path d="M70.0,291.1 L320.0,202.3 L570.0,132.1" fill="none" stroke="#e08e2b" stroke-width="2"/>
-<circle cx="70.0" cy="291.1" r="2.6" fill="#e08e2b"/>
-<circle cx="320.0" cy="202.3" r="2.6" fill="#e08e2b"/>
-<circle cx="570.0" cy="132.1" r="2.6" fill="#e08e2b"/>
-<rect x="582" y="98" width="10" height="10" fill="#e08e2b"/><text x="597" y="107" fill="#333">median µs</text>
+<path d="M70.0,291.1 L320.0,202.3 L570.0,132.1" fill="none" stroke="#b8640b" stroke-width="2"/>
+<circle cx="70.0" cy="291.1" r="2.6" fill="#b8640b"/>
+<circle cx="320.0" cy="202.3" r="2.6" fill="#b8640b"/>
+<circle cx="570.0" cy="132.1" r="2.6" fill="#b8640b"/>
+<rect x="582" y="98" width="10" height="10" fill="#b8640b"/><text x="597" y="107" fill="#333">median µs</text>
 </svg>

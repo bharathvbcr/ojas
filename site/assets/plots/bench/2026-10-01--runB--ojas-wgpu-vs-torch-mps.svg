@@ -3,7 +3,9 @@
 <text x="16" y="24" font-size="15" font-weight="bold" fill="#111">2026-10-01/runB: ojas-wgpu vs torch-mps</text>
 <text x="16" y="44" fill="#555">ojas median / torch median, median of 5 per-round ratios</text>
 <text x="16" y="62" fill="#555">Lower is faster. Grey band = within 10%. Hollow bar = run marked noisy. Whisker = per-round min..max.</text>
-<rect x="513.3" y="72" width="15.0" height="886" fill="#eee"/>
+<rect x="513.3" y="72" width="15.0" height="886" fill="#f2f4f7"/>
+<line x1="513.3" x2="513.3" y1="72" y2="958" stroke="#687078" stroke-width="1" stroke-dasharray="4,3"/>
+<line x1="528.3" x2="528.3" y1="72" y2="958" stroke="#687078" stroke-width="1" stroke-dasharray="4,3"/>
 <line x1="339.6" x2="339.6" y1="72" y2="958" stroke="#ddd" stroke-width="1"/>
 <text x="339.6" y="974" text-anchor="middle" fill="#444">0.1x</text>
 <line x1="520.8" x2="520.8" y1="72" y2="958" stroke="#222" stroke-width="1.5"/>
@@ -60,21 +62,21 @@
 <circle cx="506.4" cy="207.5" r="3.2" fill="#fff" stroke="#222" stroke-width="1.2"/>
 <text x="464.9" y="212" text-anchor="end" fill="#333">0.83</text>
 <text x="292" y="232" text-anchor="end" fill="#222">rms_qk_norm_bwd</text>
-<rect x="514.7" y="221" width="6.1" height="13" fill="#fff" stroke="#9aa0a6" stroke-width="1.4"/>
+<rect x="514.7" y="221" width="6.1" height="13" fill="#fff" stroke="#687078" stroke-width="1.4"/>
 <line x1="501.3" x2="552.3" y1="227.5" y2="227.5" stroke="#222" stroke-width="1"/>
 <line x1="501.3" x2="501.3" y1="224.5" y2="230.5" stroke="#222" stroke-width="1"/>
 <line x1="552.3" x2="552.3" y1="224.5" y2="230.5" stroke="#222" stroke-width="1"/>
 <circle cx="514.7" cy="227.5" r="3.2" fill="#fff" stroke="#222" stroke-width="1.2"/>
 <text x="496.3" y="232" text-anchor="end" fill="#333">0.93</text>
 <text x="292" y="252" text-anchor="end" fill="#222">mul_bwd</text>
-<rect x="520.8" y="241" width="4.0" height="13" fill="#fff" stroke="#9aa0a6" stroke-width="1.4"/>
+<rect x="520.8" y="241" width="4.0" height="13" fill="#fff" stroke="#687078" stroke-width="1.4"/>
 <line x1="404.9" x2="541.3" y1="247.5" y2="247.5" stroke="#222" stroke-width="1"/>
 <line x1="404.9" x2="404.9" y1="244.5" y2="250.5" stroke="#222" stroke-width="1"/>
 <line x1="541.3" x2="541.3" y1="244.5" y2="250.5" stroke="#222" stroke-width="1"/>
 <circle cx="524.8" cy="247.5" r="3.2" fill="#fff" stroke="#222" stroke-width="1.2"/>
 <text x="546.3" y="252" text-anchor="start" fill="#333">1.05</text>
 <text x="292" y="272" text-anchor="end" fill="#222">permute_bthd_bhtd</text>
-<rect x="520.8" y="261" width="6.6" height="13" fill="#fff" stroke="#9aa0a6" stroke-width="1.4"/>
+<rect x="520.8" y="261" width="6.6" height="13" fill="#fff" stroke="#687078" stroke-width="1.4"/>
 <line x1="507.1" x2="541.3" y1="267.5" y2="267.5" stroke="#222" stroke-width="1"/>
 <line x1="507.1" x2="507.1" y1="264.5" y2="270.5" stroke="#222" stroke-width="1"/>
 <line x1="541.3" x2="541.3" y1="264.5" y2="270.5" stroke="#222" stroke-width="1"/>

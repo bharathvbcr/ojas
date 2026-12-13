@@ -18,12 +18,12 @@
 <circle cx="445.0" cy="271.4" r="2.6" fill="#3d6fb6"/>
 <circle cx="570.0" cy="286.4" r="2.6" fill="#3d6fb6"/>
 <rect x="582" y="80" width="10" height="10" fill="#3d6fb6"/><text x="597" y="89" fill="#333">ojas-metal batched</text>
-<path d="M195.0,178.1 L320.0,201.8 L445.0,218.1 L570.0,235.0" fill="none" stroke="#e08e2b" stroke-width="2"/>
-<circle cx="195.0" cy="178.1" r="2.6" fill="#e08e2b"/>
-<circle cx="320.0" cy="201.8" r="2.6" fill="#e08e2b"/>
-<circle cx="445.0" cy="218.1" r="2.6" fill="#e08e2b"/>
-<circle cx="570.0" cy="235.0" r="2.6" fill="#e08e2b"/>
-<rect x="582" y="98" width="10" height="10" fill="#e08e2b"/><text x="597" y="107" fill="#333">ojas-metal split</text>
+<path d="M195.0,178.1 L320.0,201.8 L445.0,218.1 L570.0,235.0" fill="none" stroke="#b8640b" stroke-width="2"/>
+<circle cx="195.0" cy="178.1" r="2.6" fill="#b8640b"/>
+<circle cx="320.0" cy="201.8" r="2.6" fill="#b8640b"/>
+<circle cx="445.0" cy="218.1" r="2.6" fill="#b8640b"/>
+<circle cx="570.0" cy="235.0" r="2.6" fill="#b8640b"/>
+<rect x="582" y="98" width="10" height="10" fill="#b8640b"/><text x="597" y="107" fill="#333">ojas-metal split</text>
 <path d="M70.0,103.0 L195.0,154.3 L320.0,207.3 L445.0,227.9 L570.0,263.0" fill="none" stroke="#2a9d8f" stroke-width="2"/>
 <circle cx="70.0" cy="103.0" r="2.6" fill="#2a9d8f"/>
 <circle cx="195.0" cy="154.3" r="2.6" fill="#2a9d8f"/>
