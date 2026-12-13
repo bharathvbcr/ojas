@@ -22,6 +22,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 )
 
 const (
@@ -33,6 +34,8 @@ const (
 
 	// ExpectedGussetABIVersion must match gusset's AbiLayout.version (R12).
 	ExpectedGussetABIVersion uint32 = 2
+
+	defaultHTTPTimeout = 5 * time.Minute
 )
 
 // Target identifies a supported prebuilt native archive platform.
@@ -92,8 +95,24 @@ func (m ABIMetadata) Validate(t Target) error {
 	if !m.BitcodeStripped {
 		return errors.New("ojas/artifact: archive is not bitcode-stripped (required for Go 1.27 cgo flag checks)")
 	}
-	if m.Target != "" && m.Target != t.String() {
+	if m.Target != t.String() {
 		return fmt.Errorf("ojas/artifact: archive target %q does not match requested target %q", m.Target, t.String())
+	}
+	return nil
+}
+
+// ValidateVersion checks that version is a safe single-segment release identifier
+// without path separators or traversal components.
+func ValidateVersion(version string) error {
+	if version == "" || version == "." || version == ".." || strings.HasPrefix(version, ".") || strings.Contains(version, "..") {
+		return fmt.Errorf("ojas/artifact: invalid version %q", version)
+	}
+	for i := 0; i < len(version); i++ {
+		c := version[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == '_' || c == '+' {
+			continue
+		}
+		return fmt.Errorf("ojas/artifact: invalid version %q", version)
 	}
 	return nil
 }
@@ -192,6 +211,9 @@ func Fetch(ctx context.Context, opts FetchOptions) (*FetchResult, error) {
 	if opts.Version == "" {
 		opts.Version = DefaultVersion
 	}
+	if err := ValidateVersion(opts.Version); err != nil {
+		return nil, err
+	}
 	if opts.BaseURL == "" {
 		if env := os.Getenv("OJAS_ARTIFACT_BASE_URL"); env != "" {
 			opts.BaseURL = env
@@ -207,7 +229,7 @@ func Fetch(ctx context.Context, opts FetchOptions) (*FetchResult, error) {
 		opts.CacheDir = dir
 	}
 	if opts.HTTPClient == nil {
-		opts.HTTPClient = http.DefaultClient
+		opts.HTTPClient = &http.Client{Timeout: defaultHTTPTimeout}
 	}
 
 	target, err := ResolveTarget(opts.GOOS, opts.GOARCH)

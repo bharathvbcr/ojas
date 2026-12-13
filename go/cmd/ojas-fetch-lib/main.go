@@ -14,9 +14,12 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/bharathvbcr/ojas/go/internal/artifact"
 )
+
+const fetchTimeout = 5 * time.Minute
 
 func main() {
 	var (
@@ -39,6 +42,17 @@ func main() {
 	}
 	flag.Parse()
 
+	args := flag.Args()
+	var wrappedCmd *exec.Cmd
+	if len(args) > 0 {
+		var err error
+		wrappedCmd, err = newWrappedCommand(args)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "ojas-fetch-lib: %v\n", err)
+			os.Exit(1)
+		}
+	}
+
 	var pcDir string
 	if *buildLocal {
 		var err error
@@ -48,7 +62,9 @@ func main() {
 			os.Exit(1)
 		}
 	} else {
-		res, err := artifact.Fetch(context.Background(), artifact.FetchOptions{
+		ctx, cancel := context.WithTimeout(context.Background(), fetchTimeout)
+		defer cancel()
+		res, err := artifact.Fetch(ctx, artifact.FetchOptions{
 			Version:  *version,
 			BaseURL:  *baseURL,
 			CacheDir: *cacheDir,
@@ -63,14 +79,12 @@ func main() {
 		pcDir = res.Dir
 	}
 
-	args := flag.Args()
-	if len(args) > 0 {
-		cmd := exec.Command(args[0], args[1:]...)
-		cmd.Stdin = os.Stdin
-		cmd.Stdout = os.Stdout
-		cmd.Stderr = os.Stderr
-		cmd.Env = prependPkgConfigPath(os.Environ(), pcDir)
-		if err := cmd.Run(); err != nil {
+	if wrappedCmd != nil {
+		wrappedCmd.Stdin = os.Stdin
+		wrappedCmd.Stdout = os.Stdout
+		wrappedCmd.Stderr = os.Stderr
+		wrappedCmd.Env = prependPkgConfigPath(os.Environ(), pcDir)
+		if err := wrappedCmd.Run(); err != nil {
 			if exitErr, ok := err.(*exec.ExitError); ok {
 				os.Exit(exitErr.ExitCode())
 			}
@@ -108,7 +122,7 @@ func buildLocalArchive(release bool) (string, error) {
 
 	built := filepath.Join(repoRoot, "target", profile, "libgusset.a")
 	staged := filepath.Join(repoRoot, "target", "gusset-stage", profile, "libgusset.a")
-	stripCmd := exec.Command(filepath.Join(repoRoot, "scripts", "strip_bitcode.sh"), built, staged)
+	stripCmd := exec.Command("./scripts/strip_bitcode.sh", built, staged)
 	stripCmd.Dir = repoRoot
 	stripCmd.Stdout = os.Stderr
 	stripCmd.Stderr = os.Stderr
@@ -144,6 +158,20 @@ func findRepoRoot() (string, error) {
 			return "", fmt.Errorf("could not locate ojas repository root (ojas-gusset-engine/Cargo.toml) from working directory")
 		}
 		dir = parent
+	}
+}
+
+func newWrappedCommand(args []string) (*exec.Cmd, error) {
+	if len(args) == 0 {
+		return nil, fmt.Errorf("no command specified")
+	}
+	switch args[0] {
+	case "go":
+		return exec.Command("go", args[1:]...), nil
+	case "pkg-config":
+		return exec.Command("pkg-config", args[1:]...), nil
+	default:
+		return nil, fmt.Errorf("unsupported command %q (allowed: go, pkg-config; use -print-pkg-config-path to wrap other commands)", args[0])
 	}
 }
 

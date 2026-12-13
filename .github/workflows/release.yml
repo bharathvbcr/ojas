@@ -116,11 +116,16 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "$GITHUB_REF_TYPE" == "tag" && "$GITHUB_REF_NAME" == v* ]]; then
-            echo "version=$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
+            VERSION="$GITHUB_REF_NAME"
           else
             ver="$(sed -n 's/^version = "\(.*\)"/\1/p' ojas-core/Cargo.toml | head -1)"
-            echo "version=v${ver}" >> "$GITHUB_OUTPUT"
+            VERSION="v${ver}"
           fi
+          if [[ ! "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+            echo "error: invalid release version '$VERSION'" >&2
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
       - name: Build release libgusset.a and strip LLVM bitcode
         shell: bash
         run: |
@@ -130,10 +135,11 @@ jobs:
           ./scripts/strip_bitcode.sh target/release/libgusset.a target/gusset-stage/release/libgusset.a
       - name: Package libgusset tarball, abi.json, and SHA256SUMS
         shell: bash
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+          TARGET: ${{ matrix.goos }}-${{ matrix.goarch }}
         run: |
           set -euo pipefail
-          VERSION="${{ steps.ver.outputs.version }}"
-          TARGET="${{ matrix.goos }}-${{ matrix.goarch }}"
           PKG_DIR="$RUNNER_TEMP/pkg-$TARGET"
           DIST_DIR="dist/$VERSION"
           mkdir -p "$PKG_DIR/include" "$DIST_DIR"
@@ -157,10 +163,11 @@ jobs:
       - name: Verify prebuilt archive via ojas-fetch-lib + go test (no Cargo)
         working-directory: go
         shell: bash
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+          TARGET: ${{ matrix.goos }}-${{ matrix.goarch }}
         run: |
           set -euo pipefail
-          VERSION="${{ steps.ver.outputs.version }}"
-          TARGET="${{ matrix.goos }}-${{ matrix.goarch }}"
           DIST_ROOT="$(cd ../dist && pwd)"
           cp "$DIST_ROOT/$VERSION/SHA256SUMS.${TARGET}" "$DIST_ROOT/$VERSION/SHA256SUMS"
           go run ./cmd/ojas-fetch-lib \
@@ -192,7 +199,16 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          TAG="$GITHUB_REF_NAME"
+          if [[ "$GITHUB_REF_TYPE" == "tag" && "$GITHUB_REF_NAME" == v* ]]; then
+            TAG="$GITHUB_REF_NAME"
+          else
+            ver="$(sed -n 's/^version = "\(.*\)"/\1/p' ojas-core/Cargo.toml | head -1)"
+            TAG="v${ver}"
+          fi
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
+            echo "error: invalid release tag '$TAG'" >&2
+            exit 1
+          fi
           DIR="dist-all/$TAG"
           cat "$DIR"/SHA256SUMS.* > "$DIR/SHA256SUMS"
           rm -f "$DIR"/SHA256SUMS.*

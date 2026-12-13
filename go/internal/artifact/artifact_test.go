@@ -159,15 +159,22 @@ func TestFetchHappyPathAndCache(t *testing.T) {
 
 	// Second call should hit the local cache without any HTTP requests.
 	prevHits := hits
-	if _, err := Fetch(context.Background(), FetchOptions{
+	cachedRes, err := Fetch(context.Background(), FetchOptions{
 		Version:    "v0.1.0",
 		BaseURL:    srv.URL,
 		CacheDir:   cacheDir,
 		GOOS:       "linux",
 		GOARCH:     "amd64",
 		HTTPClient: srv.Client(),
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatalf("cached Fetch failed: %v", err)
+	}
+	if cachedRes == nil {
+		t.Fatal("cached Fetch returned nil result")
+	}
+	if cachedRes.Dir != res.Dir || cachedRes.ArchivePath != res.ArchivePath || cachedRes.PCFilePath != res.PCFilePath || cachedRes.IncludeDir != res.IncludeDir {
+		t.Fatalf("cached Fetch paths mismatch: got %+v, want %+v", cachedRes, res)
 	}
 	if hits != prevHits {
 		t.Fatalf("expected cache hit with 0 new HTTP requests, got %d", hits-prevHits)
@@ -227,6 +234,16 @@ func TestFetchRejectsChecksumAndABIViolations(t *testing.T) {
 			wantErr: "bitcode-stripped",
 		},
 		{
+			name: "missing target metadata refused",
+			abi: ABIMetadata{
+				GussetABIVersion: ExpectedGussetABIVersion,
+				PanicMode:        "unwind",
+				BitcodeStripped:  true,
+				Target:           "",
+			},
+			wantErr: "archive target",
+		},
+		{
 			name: "tar path traversal refused",
 			abi: ABIMetadata{
 				GussetABIVersion: ExpectedGussetABIVersion,
@@ -283,5 +300,26 @@ func TestFetchRejectsChecksumAndABIViolations(t *testing.T) {
 				t.Fatalf("error = %q, want substring %q", err.Error(), tc.wantErr)
 			}
 		})
+	}
+}
+
+func TestValidateVersionRejectsTraversal(t *testing.T) {
+	for _, bad := range []string{"../escape", "v0.1.0/../../x", "..", ".", "v0.1.0\\bad", "v0.1.0;rm"} {
+		if err := ValidateVersion(bad); err == nil {
+			t.Errorf("ValidateVersion(%q) succeeded, want error", bad)
+		}
+		if _, err := Fetch(context.Background(), FetchOptions{
+			Version:  bad,
+			CacheDir: t.TempDir(),
+			GOOS:     "linux",
+			GOARCH:   "amd64",
+		}); err == nil {
+			t.Errorf("Fetch with version %q succeeded, want error", bad)
+		}
+	}
+	for _, good := range []string{"v0.1.0", "v1.2.3-rc.1", "v0.1.0+build.1"} {
+		if err := ValidateVersion(good); err != nil {
+			t.Errorf("ValidateVersion(%q) failed: %v", good, err)
+		}
 	}
 }
