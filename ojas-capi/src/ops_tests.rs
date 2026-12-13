@@ -1394,3 +1394,218 @@ fn poisoned_message_rewrites_the_kind_once_and_keeps_the_cause() {
         assert_eq!(f(f(msg.to_string())), want, "idempotent: {msg:?}");
     }
 }
+
+fn decoder_open(id: u64, w: Writer) -> Result<u32, String> {
+    let mut p = id.to_le_bytes().to_vec();
+    p.extend_from_slice(&w.finish());
+    let out = call(crate::OP_DECODER_OPEN, &p)?;
+    assert_eq!(out.len(), 4);
+    Ok(u32::from_le_bytes(out.try_into().unwrap()))
+}
+
+fn decoder_step(id: u64, w: Writer) -> Result<(u32, bool, u32), String> {
+    let mut p = id.to_le_bytes().to_vec();
+    p.extend_from_slice(&crate::DECODER_STEP_SAMPLE.to_le_bytes());
+    p.extend_from_slice(&w.finish());
+    let out = call(crate::OP_DECODER_STEP, &p)?;
+    assert_eq!(out.len(), 9);
+    let tok = u32::from_le_bytes(out[0..4].try_into().unwrap());
+    let stop = out[4] != 0;
+    let len = u32::from_le_bytes(out[5..9].try_into().unwrap());
+    Ok((tok, stop, len))
+}
+
+fn decoder_prefill(id: u64, tokens: &[u32]) -> Result<u32, String> {
+    let mut p = id.to_le_bytes().to_vec();
+    p.extend_from_slice(&crate::DECODER_STEP_PREFILL.to_le_bytes());
+    p.extend_from_slice(&Writer::default().u32s(tag::PROMPT, tokens).finish());
+    let out = call(crate::OP_DECODER_STEP, &p)?;
+    assert_eq!(out.len(), 4);
+    Ok(u32::from_le_bytes(out.try_into().unwrap()))
+}
+
+fn decoder_len(id: u64) -> Result<u32, String> {
+    let out = call(crate::OP_DECODER_LEN, &id.to_le_bytes())?;
+    assert_eq!(out.len(), 4);
+    Ok(u32::from_le_bytes(out.try_into().unwrap()))
+}
+
+fn decoder_truncate(id: u64, len: u32) -> Result<(), String> {
+    let mut p = id.to_le_bytes().to_vec();
+    p.extend_from_slice(&len.to_le_bytes());
+    let out = call(crate::OP_DECODER_TRUNCATE, &p)?;
+    assert!(out.is_empty());
+    Ok(())
+}
+
+fn decoder_reset(id: u64) -> Result<(), String> {
+    let out = call(crate::OP_DECODER_RESET, &id.to_le_bytes())?;
+    assert!(out.is_empty());
+    Ok(())
+}
+
+fn decoder_close(id: u64) -> Result<(), String> {
+    let out = call(crate::OP_DECODER_CLOSE, &id.to_le_bytes())?;
+    assert!(out.is_empty());
+    Ok(())
+}
+
+#[test]
+fn stateful_decoder_matches_sample_and_supports_truncate_reset_and_close() {
+    let (_g, _dir) = fresh();
+    let s = load_exact("model.safetensors").unwrap();
+    let prompt = [3u32, 1, 4, 1, 5];
+
+    // Reference sequence from OP_SAMPLE.
+    let want = sample(s.id, &prompt, 0.85, 8, 42).unwrap();
+    assert_eq!(want.len(), 8);
+
+    // Open persistent decoder with explicit capacity and sampling config.
+    let cap = decoder_open(
+        s.id,
+        Writer::default()
+            .u32(tag::CAPACITY, 24)
+            .f32(tag::TEMPERATURE, 0.85)
+            .u64(tag::SEED, 42),
+    )
+    .unwrap();
+    assert_eq!(cap, 24);
+    assert_eq!(decoder_len(s.id).unwrap(), 0);
+
+    // Opening a second decoder on the same model is refused.
+    let err = decoder_open(s.id, Writer::default()).unwrap_err();
+    assert!(err.contains("already has an open decoder"), "{err}");
+
+    // Step through 8 tokens one at a time and verify exact parity with OP_SAMPLE.
+    let mut got = Vec::with_capacity(8);
+    let (tok0, stop0, len0) =
+        decoder_step(s.id, Writer::default().u32s(tag::PROMPT, &prompt)).unwrap();
+    assert!(!stop0);
+    assert_eq!(len0, prompt.len() as u32);
+    assert_eq!(decoder_len(s.id).unwrap(), prompt.len() as u32);
+    got.push(tok0);
+    for i in 1..8u32 {
+        let (tok, stop, len) = decoder_step(s.id, Writer::default()).unwrap();
+        assert!(!stop);
+        assert_eq!(len, prompt.len() as u32 + i);
+        got.push(tok);
+    }
+    assert_eq!(got, want);
+
+    // Truncate back to prompt length and replay with a stop token at want[3].
+    decoder_truncate(s.id, prompt.len() as u32).unwrap();
+    assert_eq!(decoder_len(s.id).unwrap(), prompt.len() as u32);
+    // Continuing with no tokens right after truncate is refused.
+    let err = decoder_step(s.id, Writer::default()).unwrap_err();
+    assert!(err.contains("no previous token"), "{err}");
+
+    // Reset clears KV cache to 0 while keeping buffers; stop token is flagged.
+    decoder_reset(s.id).unwrap();
+    assert_eq!(decoder_len(s.id).unwrap(), 0);
+    let stop_tok = want[3];
+    let (t0, s0, _) = decoder_step(
+        s.id,
+        Writer::default()
+            .u32s(tag::PROMPT, &prompt)
+            .f32(tag::TEMPERATURE, 0.85)
+            .u64(tag::SEED, 42)
+            .u32s(tag::STOP, &[stop_tok]),
+    )
+    .unwrap();
+    let mut stopped = vec![t0];
+    let mut hit_stop = s0;
+    while !hit_stop && stopped.len() < 8 {
+        let (t, st, _) = decoder_step(s.id, Writer::default()).unwrap();
+        stopped.push(t);
+        hit_stop = st;
+    }
+    assert!(hit_stop);
+    assert_eq!(*stopped.last().unwrap(), stop_tok);
+    assert_eq!(stopped, want[..stopped.len()]);
+
+    // Prefill advances len without sampling; failed steps leave len unchanged.
+    decoder_reset(s.id).unwrap();
+    assert_eq!(decoder_prefill(s.id, &[1, 2, 3]).unwrap(), 3);
+    let err = decoder_step(s.id, Writer::default().u32s(tag::PROMPT, &[999])).unwrap_err();
+    assert!(err.contains("vocab"), "{err}");
+    assert_eq!(decoder_len(s.id).unwrap(), 3);
+    let too_many = vec![1u32; 22];
+    let err = decoder_step(s.id, Writer::default().u32s(tag::PROMPT, &too_many)).unwrap_err();
+    assert!(err.starts_with("ojas:E_CAPACITY:"), "{err}");
+    assert_eq!(decoder_len(s.id).unwrap(), 3);
+
+    // Close releases the decoder; subsequent calls fail until reopened.
+    decoder_close(s.id).unwrap();
+    assert!(decoder_len(s.id).is_err());
+    assert!(decoder_close(s.id).is_err());
+}
+
+#[test]
+fn train_step_invalidates_open_decoder_and_free_releases_budget() {
+    let (_g, dir) = fresh();
+    write_bin(&dir, "tokens.bin");
+    let s = load_exact("model.safetensors").unwrap();
+    train_open(s.id, "tokens.bin").unwrap();
+
+    let (_, live_before_open) = session::memory_ceiling().unwrap();
+    decoder_open(s.id, Writer::default().u32(tag::CAPACITY, 32)).unwrap();
+    let (_, live_with_decoder) = session::memory_ceiling().unwrap();
+    assert!(
+        live_with_decoder > live_before_open,
+        "opening decoder must charge KV cache and RoPE to session budget"
+    );
+
+    // Closing releases the decoder's charge back to the budget.
+    decoder_close(s.id).unwrap();
+    let (_, live_after_close) = session::memory_ceiling().unwrap();
+    assert_eq!(live_after_close, live_before_open);
+
+    // Reopen, then run TrainStep: decoder is invalidated and its memory released.
+    decoder_open(s.id, Writer::default().u32(tag::CAPACITY, 32)).unwrap();
+    let _ = decoder_step(s.id, Writer::default().u32s(tag::PROMPT, &[1, 2])).unwrap();
+    let _ = step(s.id).unwrap();
+
+    let err = decoder_step(s.id, Writer::default()).unwrap_err();
+    assert!(err.contains("invalidated"), "{err}");
+    let err = decoder_len(s.id).unwrap_err();
+    assert!(err.contains("invalidated"), "{err}");
+
+    // Close on an invalidated decoder succeeds cleanly, and a new decoder can open.
+    decoder_close(s.id).unwrap();
+    decoder_open(s.id, Writer::default().u32(tag::CAPACITY, 16)).unwrap();
+    let _ = decoder_step(s.id, Writer::default().u32s(tag::PROMPT, &[1, 2])).unwrap();
+
+    // Free drops both model and open decoder, returning live bytes to 0 once
+    // the local Session clone is also dropped.
+    let id = s.id;
+    drop(s);
+    session::try_free(id).unwrap();
+    let (_, live_after_free) = session::memory_ceiling().unwrap();
+    assert_eq!(live_after_free, 0);
+    assert!(decoder_len(id).is_err());
+}
+
+#[test]
+fn decoder_open_is_refused_under_critical_pressure_and_busy_lock_returns_ebusy() {
+    use crate::engine::admit;
+    use ojas_device::MemoryPressure;
+
+    let err = admit(crate::OP_DECODER_OPEN, MemoryPressure::Critical).unwrap_err();
+    assert!(err.starts_with("ojas:E_PRESSURE: "), "{err}");
+    for op in [
+        crate::OP_DECODER_CLOSE,
+        crate::OP_DECODER_LEN,
+        crate::OP_DECODER_TRUNCATE,
+        crate::OP_DECODER_RESET,
+    ] {
+        admit(op, MemoryPressure::Critical).unwrap();
+    }
+
+    let (_g, _dir) = fresh();
+    let s = load_exact("model.safetensors").unwrap();
+    let (release, handle) = s.hold();
+    let err = decoder_open(s.id, Writer::default()).unwrap_err();
+    assert!(err.starts_with("ojas:E_BUSY:"), "{err}");
+    release.send(()).unwrap();
+    handle.join().unwrap();
+}

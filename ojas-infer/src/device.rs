@@ -27,7 +27,9 @@ use ojas_model::{bind, load_model_from_path, Eval, ModelParams, ModelSpec, Rope}
 use crate::cache::{append, run_pieces, Kv, Ring};
 use crate::decode::{self, check_token, Forward};
 use crate::gpt::check_params;
-use crate::sample::{leading_candidates, ranked_candidates, GenerateConfig};
+use crate::sample::{
+    leading_candidates, ranked_candidates, GenerateConfig, SamplingConfig, SplitMix64,
+};
 
 /// [`DeviceDecoder::forward`]'s fold: the lent logits row copied into a
 /// vector the caller reserved for it, so the fold allocates nothing on the
@@ -136,6 +138,7 @@ impl HostTraffic {
 
 const OP: &str = "DeviceDecoder::forward";
 const DECODE_OP: &str = "DeviceDecoder::decode";
+const STEP_OP: &str = "DeviceDecoder::step";
 
 impl<B: Backend> DeviceDecoder<B> {
     /// Check `params` against `spec` (as [`crate::CpuGpt::new`] does),
@@ -455,6 +458,31 @@ impl<B: Backend> DeviceDecoder<B> {
         cfg: &GenerateConfig,
     ) -> Result<Vec<u32>, OjasError> {
         decode::generate(self, DECODE_OP, prompt, cfg)
+    }
+
+    /// Forward `tokens` from position [`Self::len`] and sample one next token
+    /// with `cfg` and `rng`, using the same `Pick::next` path (device leader
+    /// selection and pending device token reuse) as [`Self::generate`].
+    ///
+    /// Vocabulary bounds, `cfg`, and remaining cache capacity are validated
+    /// before any forward so a failed call leaves [`Self::len`] and `rng`
+    /// unchanged. The returned token is not yet in the cache; pass `&[token]`
+    /// on the next call to advance one decode step.
+    pub fn sample_step(
+        &mut self,
+        tokens: &[u32],
+        cfg: &SamplingConfig,
+        rng: &mut SplitMix64,
+    ) -> Result<u32, OjasError> {
+        decode::sample_step(self, STEP_OP, tokens, cfg, rng)
+    }
+
+    /// Forward `tokens` from position [`Self::len`] and return the greedy
+    /// argmax token via [`Self::forward_greedy`], keeping the pending device
+    /// token for the next call. Vocabulary bounds and remaining cache capacity
+    /// are validated before any forward.
+    pub fn greedy_step(&mut self, tokens: &[u32]) -> Result<u32, OjasError> {
+        decode::step(self, STEP_OP, tokens, decode::Pick::Greedy)
     }
 }
 

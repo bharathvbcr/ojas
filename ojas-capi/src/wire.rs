@@ -261,6 +261,7 @@ pub mod tag {
     pub const MAX_NEW: u32 = 53;
     pub const STOP: u32 = 54;
     pub const PROMPT: u32 = 55;
+    pub const CAPACITY: u32 = 56;
 }
 
 const TAG_NAMES: &[(u32, &str)] = &[
@@ -304,6 +305,7 @@ const TAG_NAMES: &[(u32, &str)] = &[
     (tag::MAX_NEW, "max_new_tokens"),
     (tag::STOP, "stop"),
     (tag::PROMPT, "prompt"),
+    (tag::CAPACITY, "capacity"),
 ];
 
 /// The `(tag, name, kind)` of `tag`, for an opcode's allow-list.
