@@ -50,13 +50,14 @@ struct Args {
 fn args() -> R<Args> {
     let a: Vec<String> = std::env::args().skip(1).collect();
     let usage =
-        "usage: bf16_memory_rows <cpu|wgpu|metal> <f32|bf16> <batch> [seq] [steps] [off|on]";
+        "usage: bf16_memory_rows <cpu|wgpu|metal> <f32|bf16|f16> <batch> [seq] [steps] [off|on]";
     if a.len() < 3 || a.len() > 6 {
         return Err(fail(usage));
     }
     let mode = match a[1].as_str() {
         "f32" => AutocastMode::Off,
         "bf16" => AutocastMode::Bf16,
+        "f16" => AutocastMode::F16,
         other => return Err(fail(format!("precision {other}; {usage}"))),
     };
     let num = |i: usize, default: usize| -> R<usize> {
@@ -126,6 +127,7 @@ fn row<B: Backend>(backend: B, a: &Args) -> R<String> {
     let precision = match a.mode {
         AutocastMode::Off => "f32",
         AutocastMode::Bf16 => "bf16",
+        AutocastMode::F16 => "f16",
     };
     let fmt = |v: &[f64]| {
         v.iter()

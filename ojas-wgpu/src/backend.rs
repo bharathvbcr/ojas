@@ -696,6 +696,13 @@ struct Operand {
 
 /// What a kernel binds for `a`: its elements in place, or a compacted copy.
 fn bind(op: Op, job: &mut Job<'_>, a: &In<'_>) -> Result<View, OjasError> {
+    if matches!(a.t.dtype(), DType::Bf16 | DType::F16) {
+        return Err(OjasError::Dtype {
+            op: op.name(),
+            expected: DType::F32,
+            got: a.t.dtype(),
+        });
+    }
     let off = a.t.byte_offset();
     if !off.is_multiple_of(4) {
         return Err(shape(

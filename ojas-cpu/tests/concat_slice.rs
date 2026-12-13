@@ -328,14 +328,24 @@ fn concat_refuses_what_does_not_fit_with_the_neighbours_variants() {
     assert_shape(cpu.concat(&[&t(&[], &[2, 0, 4]), &a], 1));
     let ids = Tensor::from_u32(&[1; 24], &[2, 3, 4], &Budget::new(1 << 12)).unwrap();
     let half = Tensor::zeros(&[2, 3, 4], DType::Bf16, &Budget::new(1 << 12)).unwrap();
-    for odd in [&ids, &half] {
-        for refs in [[&a, odd], [odd, &a]] {
-            match cpu.concat(&refs, 1) {
-                Err(OjasError::Dtype { op, expected, got }) => {
-                    assert_eq!((op, expected, got), ("concat", DType::F32, odd.dtype()))
-                }
-                other => panic!("expected Dtype, got {other:?}"),
+    for refs in [[&a, &ids], [&ids, &a]] {
+        match cpu.concat(&refs, 1) {
+            Err(OjasError::Dtype { op, expected, got }) => {
+                assert_eq!((op, expected, got), ("concat", DType::F32, DType::U32))
             }
+            other => panic!("expected Dtype, got {other:?}"),
+        }
+    }
+    for (refs, want_expected, want_got) in [
+        ([&a, &half], DType::F32, DType::Bf16),
+        ([&half, &a], DType::Bf16, DType::F32),
+        ([&half, &half], DType::F32, DType::Bf16),
+    ] {
+        match cpu.concat(&refs, 1) {
+            Err(OjasError::Dtype { op, expected, got }) => {
+                assert_eq!((op, expected, got), ("concat", want_expected, want_got))
+            }
+            other => panic!("expected Dtype, got {other:?}"),
         }
     }
     // A view is not read in storage order.

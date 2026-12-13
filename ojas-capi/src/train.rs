@@ -398,8 +398,9 @@ mod tests {
         assert_eq!(autocast_mode(None).unwrap(), AutocastMode::Off);
         assert_eq!(autocast_mode(Some(0)).unwrap(), AutocastMode::Off);
         assert_eq!(autocast_mode(Some(1)).unwrap(), AutocastMode::Bf16);
-        let err = autocast_mode(Some(2)).unwrap_err();
-        assert!(err.contains("unknown autocast 2"), "{err}");
+        assert_eq!(autocast_mode(Some(2)).unwrap(), AutocastMode::F16);
+        let err = autocast_mode(Some(3)).unwrap_err();
+        assert!(err.contains("unknown autocast 3"), "{err}");
         assert!(autocast_mode(Some(u32::MAX)).is_err());
     }
 }
