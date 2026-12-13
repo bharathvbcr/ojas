@@ -35,6 +35,7 @@ mod hal;
 mod lend;
 mod limits;
 mod quant;
+mod rng;
 mod rope;
 mod shapes;
 mod source;
@@ -95,6 +96,7 @@ pub use quant::{
     AffineGeometry, AffineQuantized, AffineSpec, PlacedAffine, AFFINE_GROUP_SIZE,
     AFFINE_ORACLE_MLX_VERSION, AFFINE_QUANTISER_ID,
 };
+pub use rng::SplitMix64;
 pub use rope::{mrope_tables, mrope_text_tables, MropeSection};
 pub use shapes::{
     accumulate_grad_dims, adamw_step_batch_dims, adamw_step_dims, argmax_rows_dims,
