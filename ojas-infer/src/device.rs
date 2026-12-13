@@ -19,6 +19,7 @@
 //! `new`. The only per-call upload is the token ids, and none when the call
 //! forwards the one id the previous call picked on the device.
 
+use std::ops::ControlFlow;
 use std::path::Path;
 
 use ojas_core::{Backend, DType, OjasError, Tensor};
@@ -427,7 +428,7 @@ impl<B: Backend> DeviceDecoder<B> {
         prompt: &[u32],
         new_tokens: usize,
     ) -> Result<Vec<u32>, OjasError> {
-        decode::decode(
+        decode::decode_vec(
             self,
             DECODE_OP,
             prompt,
@@ -455,6 +456,19 @@ impl<B: Backend> DeviceDecoder<B> {
         cfg: &GenerateConfig,
     ) -> Result<Vec<u32>, OjasError> {
         decode::generate(self, DECODE_OP, prompt, cfg)
+    }
+
+    /// Streaming version of [`Self::generate`]: invokes `on_token` as each
+    /// token is sampled without buffering all output ids first. Returning
+    /// [`ControlFlow::Break`] or an error from `on_token` stops decoding
+    /// cleanly before forwarding the emitted token.
+    pub fn generate_stream(
+        &mut self,
+        prompt: &[u32],
+        cfg: &GenerateConfig,
+        on_token: impl FnMut(u32) -> Result<ControlFlow<()>, OjasError>,
+    ) -> Result<(), OjasError> {
+        decode::generate_stream(self, DECODE_OP, prompt, cfg, on_token)
     }
 }
 

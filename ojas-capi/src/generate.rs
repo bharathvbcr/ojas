@@ -11,6 +11,9 @@
 //! seed, a token budget and stop tokens. Each forward reads back one
 //! `[vocab]` logit row.
 
+use std::ops::ControlFlow;
+
+use gusset::JobContext;
 use ojas_core::{Backend, OjasError};
 use ojas_infer::{argmax_token, DeviceDecoder, GenerateConfig, SamplingConfig};
 use ojas_model::ModelParams;
@@ -21,6 +24,10 @@ use crate::session;
 use crate::wire::{field, required, tag, Fields, Kind, Reader};
 
 pub const GEN_LOGITS: u32 = 1;
+
+pub const DECODER_RESET: u32 = 0;
+pub const DECODER_TRUNCATE: u32 = 1;
+pub const DECODER_LEN: u32 = 2;
 
 /// Argmax of `logits`.
 pub fn argmax(logits: &[f32]) -> Result<u32, String> {
@@ -42,11 +49,7 @@ pub fn generate_argmax(logits: &[f32], probe: bool) -> Result<u32, String> {
     argmax(logits)
 }
 
-/// SAMPLE: `id: u64`, then `{temperature, top_k?, top_p?, seed,
-/// max_new_tokens, stop?, prompt}`. Returns the new ids (a stop token, when
-/// emitted, is the last).
-pub fn sample_request(bytes: &[u8], mut check: Check) -> Result<Vec<u32>, String> {
-    check()?;
+fn parse_sample(bytes: &[u8]) -> Result<(u64, GenerateConfig, Vec<u32>), String> {
     let mut r = Reader::new(bytes);
     let id = r.u64()?;
     let f = Fields::read(
@@ -75,6 +78,15 @@ pub fn sample_request(bytes: &[u8], mut check: Check) -> Result<Vec<u32>, String
         stop_tokens: f.u32s(tag::STOP).unwrap_or_default(),
     };
     let prompt = required(f.u32s(tag::PROMPT), tag::PROMPT)?;
+    Ok((id, cfg, prompt))
+}
+
+/// SAMPLE: `id: u64`, then `{temperature, top_k?, top_p?, seed,
+/// max_new_tokens, stop?, prompt}`. Returns the new ids (a stop token, when
+/// emitted, is the last).
+pub fn sample_request(bytes: &[u8], mut check: Check) -> Result<Vec<u32>, String> {
+    check()?;
+    let (id, cfg, prompt) = parse_sample(bytes)?;
     let session = session::require(id)?;
     let mut guard = session.lock_state()?;
     let state = &mut *guard;
@@ -107,6 +119,129 @@ fn sample_on<B: Backend + Clone>(
     let params = ModelParams::from_flat(&m.spec, m.params()?)?;
     let mut decoder = DeviceDecoder::new(m.backend.clone(), &m.spec, &params, capacity)?;
     decoder.generate(prompt, cfg)
+}
+
+/// SAMPLE_STREAM: same payload as SAMPLE, reusing the session's persistent
+/// [`DeviceDecoder`] so multi-turn calls keep KV-cache state. Emits each
+/// sampled `u32` token (little-endian) via [`JobContext::emit`] as it is
+/// produced, stopping cleanly on cancellation.
+pub fn sample_stream_request(
+    ctx: &JobContext,
+    bytes: &[u8],
+    mut check: Check,
+) -> Result<(), String> {
+    check()?;
+    let (id, cfg, prompt) = parse_sample(bytes)?;
+    let session = session::require(id)?;
+    let mut guard = session.lock_state()?;
+    let state = &mut *guard;
+    let armed = state.slot.arm(check);
+    on_model!(&mut state.engine, m => {
+        let res = sample_stream_on(ctx, m, &prompt, &cfg, &armed);
+        m.finished("sample_stream", res)
+    })
+}
+
+fn sample_stream_on<B: Backend + Clone>(
+    ctx: &JobContext,
+    m: &mut Model<B>,
+    prompt: &[u32],
+    cfg: &GenerateConfig,
+    armed: &crate::gate::Armed,
+) -> Result<(), String> {
+    cfg.sampling
+        .validate()
+        .map_err(|e| armed.report("sample_stream", &e))?;
+    if prompt.is_empty() {
+        return Err(armed.report(
+            "sample_stream",
+            &OjasError::Shape {
+                op: "sample_stream",
+                detail: "prompt is empty".into(),
+            },
+        ));
+    }
+    let decoder = match &mut m.decoder {
+        Some(decoder) => decoder,
+        None => {
+            let params = m
+                .params()
+                .and_then(|flat| ModelParams::from_flat(&m.spec, flat))
+                .map_err(|e| armed.report("sample_stream", &e))?;
+            let decoder = DeviceDecoder::new(m.backend.clone(), &m.spec, &params, m.spec.max_seq)
+                .map_err(|e| armed.report("sample_stream", &e))?;
+            m.decoder.insert(decoder)
+        }
+    };
+    let mut emit_cancel: Option<gusset::CancelReason> = None;
+    let res = decoder.generate_stream(prompt, cfg, |token| {
+        if let Err(reason) = ctx.emit(&token.to_le_bytes()) {
+            emit_cancel = Some(reason);
+            return Ok(ControlFlow::Break(()));
+        }
+        Ok(ControlFlow::Continue(()))
+    });
+    if let Some(reason) = emit_cancel {
+        return Err(format!("cancelled: {reason:?}"));
+    }
+    res.map_err(|e| armed.report("sample_stream", &e))
+}
+
+/// DECODER_CTRL: `id: u64, mode: u32`, plus `len: u64` when `mode == DECODER_TRUNCATE`.
+/// Manages the session's persistent [`DeviceDecoder`] KV cache.
+pub fn decoder_ctrl_request(bytes: &[u8], mut check: Check) -> Result<Vec<u8>, String> {
+    check()?;
+    let mut r = Reader::new(bytes);
+    let id = r.u64()?;
+    let mode = r.u32()?;
+    let truncate_len = match mode {
+        DECODER_RESET | DECODER_LEN => None,
+        DECODER_TRUNCATE => {
+            let raw = r.u64()?;
+            let len = usize::try_from(raw)
+                .map_err(|_| "decoder_ctrl: truncate len exceeds usize".to_string())?;
+            Some(len)
+        }
+        other => return Err(format!("decoder_ctrl: unknown mode {other}")),
+    };
+    r.finish()?;
+    let session = session::require(id)?;
+    let mut guard = session.lock_state()?;
+    let state = &mut *guard;
+    let armed = state.slot.arm(check);
+    on_model!(&mut state.engine, m => {
+        let out = match mode {
+            DECODER_RESET => {
+                if let Some(decoder) = m.decoder.as_mut() {
+                    decoder.reset();
+                }
+                Ok(Vec::new())
+            }
+            DECODER_TRUNCATE => {
+                let len = truncate_len.unwrap_or(0);
+                match m.decoder.as_mut() {
+                    Some(decoder) => decoder
+                        .truncate(len)
+                        .map(|()| Vec::new())
+                        .map_err(|e| armed.report("decoder_ctrl", &e)),
+                    None if len == 0 => Ok(Vec::new()),
+                    None => Err(armed.report(
+                        "decoder_ctrl",
+                        &OjasError::OutOfRange {
+                            op: "decoder_ctrl",
+                            detail: format!("truncate {len} past empty decoder"),
+                        },
+                    )),
+                }
+            }
+            DECODER_LEN => {
+                let len = m.decoder.as_ref().map_or(0usize, DeviceDecoder::len) as u64;
+                Ok(len.to_le_bytes().to_vec())
+            }
+            _ => unreachable!("validated above"),
+        };
+        m.finished("decoder_ctrl", out)
+    })
 }
 
 #[cfg(test)]

@@ -639,12 +639,11 @@ type SampleOptions struct {
 	Stop []uint32
 }
 
-// GenerateIDs continues prompt with id's current weights (its trainer's,
-// once one is open) on its device and returns the new ids. The prompt and
-// every new id but the last must fit the model's context (MaxSeq);
-// otherwise it is ErrCapacity before anything runs. Each forward reads back
-// one logit row.
-func GenerateIDs(ctx context.Context, id uint64, prompt []uint32, opts SampleOptions) ([]uint32, error) {
+// ErrStop may be returned from a GenerateStream callback to stop generation
+// early without treating the stop as an error; GenerateStream returns nil.
+var ErrStop = errors.New("ojas: stream stopped")
+
+func encodeSample(id uint64, prompt []uint32, opts SampleOptions) []byte {
 	r := new(record).f32(tagTemperature, opts.Temperature)
 	if opts.TopK != 0 {
 		r.u32(tagTopK, opts.TopK)
@@ -657,11 +656,81 @@ func GenerateIDs(ctx context.Context, id uint64, prompt []uint32, opts SampleOpt
 		r.u32s(tagStop, opts.Stop)
 	}
 	r.u32s(tagPrompt, prompt)
-	out, err := callEngine(ctx, opSample, r.bytes(binary.LittleEndian.AppendUint64(nil, id)))
+	return r.bytes(binary.LittleEndian.AppendUint64(nil, id))
+}
+
+// GenerateIDs continues prompt with id's current weights (its trainer's,
+// once one is open) on its device and returns the new ids. The prompt and
+// every new id but the last must fit the model's context (MaxSeq);
+// otherwise it is ErrCapacity before anything runs. Each forward reads back
+// one logit row.
+func GenerateIDs(ctx context.Context, id uint64, prompt []uint32, opts SampleOptions) ([]uint32, error) {
+	out, err := callEngine(ctx, opSample, encodeSample(id, prompt, opts))
 	if err != nil {
 		return nil, err
 	}
 	return decodeIDs(out)
+}
+
+// GenerateStream continues prompt on id's persistent device decoder, invoking
+// onToken as each token is sampled before generation completes. Multi-turn
+// calls reuse the decoder's KV-cache state until ResetDecoder or
+// TruncateDecoder is called (or training updates the model weights).
+//
+// Returning ErrStop from onToken cancels generation cleanly and causes
+// GenerateStream to return nil. Any other non-nil error cancels generation
+// and is returned. Cancelling ctx also stops decoding cleanly on the next
+// step. Calling another model op on the same id from inside onToken returns
+// ErrBusy rather than deadlocking.
+func GenerateStream(ctx context.Context, id uint64, prompt []uint32, opts SampleOptions, onToken func(uint32) error) error {
+	if onToken == nil {
+		return errors.New("ojas: nil onToken callback")
+	}
+	err := callEngineStream(ctx, opSampleStream, encodeSample(id, prompt, opts), func(chunk []byte) error {
+		if len(chunk) != 4 {
+			return fmt.Errorf("ojas: stream chunk length %d, want 4", len(chunk))
+		}
+		return onToken(binary.LittleEndian.Uint32(chunk))
+	})
+	if errors.Is(err, ErrStop) {
+		return nil
+	}
+	return err
+}
+
+// ResetDecoder forgets all cached KV positions in id's persistent streaming
+// decoder so the next GenerateStream starts at position 0.
+func ResetDecoder(ctx context.Context, id uint64) error {
+	payload := binary.LittleEndian.AppendUint64(nil, id)
+	payload = binary.LittleEndian.AppendUint32(payload, decoderReset)
+	_, err := callEngine(ctx, opDecoderCtrl, payload)
+	return err
+}
+
+// TruncateDecoder rolls id's persistent streaming decoder back to length
+// positions (0..length), discarding any positions past length.
+func TruncateDecoder(ctx context.Context, id uint64, length uint64) error {
+	payload := binary.LittleEndian.AppendUint64(nil, id)
+	payload = binary.LittleEndian.AppendUint32(payload, decoderTruncate)
+	payload = binary.LittleEndian.AppendUint64(payload, length)
+	_, err := callEngine(ctx, opDecoderCtrl, payload)
+	return err
+}
+
+// DecoderLen returns the number of KV-cache positions currently filled in
+// id's persistent streaming decoder (0 if no streaming turn has run or after
+// ResetDecoder).
+func DecoderLen(ctx context.Context, id uint64) (uint64, error) {
+	payload := binary.LittleEndian.AppendUint64(nil, id)
+	payload = binary.LittleEndian.AppendUint32(payload, decoderLen)
+	out, err := callEngine(ctx, opDecoderCtrl, payload)
+	if err != nil {
+		return 0, err
+	}
+	if len(out) != 8 {
+		return 0, errors.New("decoder len: short result")
+	}
+	return binary.LittleEndian.Uint64(out), nil
 }
 
 // GenerateGreedy is GenerateIDs with temperature 0 and one new token.

@@ -57,7 +57,12 @@ const (
 	opInspect       uint32 = 14
 	opSetCeiling    uint32 = 15
 	opSystemProfile uint32 = 16
+	opSampleStream  uint32 = 17
+	opDecoderCtrl   uint32 = 18
 	genLogits       uint32 = 1
+	decoderReset    uint32 = 0
+	decoderTruncate uint32 = 1
+	decoderLen      uint32 = 2
 	stepSampled     uint32 = 0
 	stepTokens      uint32 = 1
 	tokenizeText    uint32 = 1
@@ -228,6 +233,11 @@ var (
 	// captured total; it does not read a new machine size.
 	memoryGovernorTotal atomic.Int64
 	memoryGovernorLast  atomic.Int64
+
+	// streamingIDs tracks model ids currently inside an active GenerateStream
+	// call. Any model op on the same id returns ErrBusy before waiting on the
+	// gusset pool semaphore, preventing re-entrant deadlocks even at pool size 1.
+	streamingIDs sync.Map
 
 	errHandleClosed = errors.New("ojas: handle is closed")
 	errCloseJoining = errors.New("ojas: close is still joining the worker pool")
@@ -459,9 +469,24 @@ func setRoot(dir string) error {
 	return annotateEngineError(errors.New(lastCError()))
 }
 
+func isModelOp(opcode uint32) bool {
+	switch opcode {
+	case opGenerate, opFree, opTrainOpen, opTrainStep, opSave, opTokenizer, opTokenize, opSample, opSampleStream, opDecoderCtrl:
+		return true
+	default:
+		return false
+	}
+}
+
 func callEngine(ctx context.Context, opcode uint32, payload []byte) ([]byte, error) {
 	if ctx == nil {
 		return nil, errors.New("ojas: nil context")
+	}
+	if isModelOp(opcode) && len(payload) >= 8 {
+		id := binary.LittleEndian.Uint64(payload[:8])
+		if _, busy := streamingIDs.Load(id); busy {
+			return nil, fmt.Errorf("%w: model %d is busy streaming", ErrBusy, id)
+		}
 	}
 	if err := calls.enter(); err != nil {
 		return nil, err
@@ -487,6 +512,57 @@ func callEngine(ctx context.Context, opcode uint32, payload []byte) ([]byte, err
 		engineReset()
 	}
 	return out, annotateEngineError(err)
+}
+
+func callEngineStream(ctx context.Context, opcode uint32, payload []byte, onChunk func([]byte) error) error {
+	if ctx == nil {
+		return errors.New("ojas: nil context")
+	}
+	if isModelOp(opcode) && len(payload) >= 8 {
+		id := binary.LittleEndian.Uint64(payload[:8])
+		if _, loaded := streamingIDs.LoadOrStore(id, struct{}{}); loaded {
+			return fmt.Errorf("%w: model %d is busy streaming", ErrBusy, id)
+		}
+		defer streamingIDs.Delete(id)
+	}
+	if err := calls.enter(); err != nil {
+		return err
+	}
+	defer calls.leave()
+	refreshMemoryGovernor()
+	if poisoned.Load() {
+		return gusset.ErrPoisoned
+	}
+	h, err := ensureHandle()
+	if err != nil {
+		return err
+	}
+	ctx = gusset.ContextWithOpcode(ctx, opcode)
+	if len(payload) <= inlineLimit {
+		_, err = h.CallStream(ctx, payload, onChunk)
+	} else {
+		err = callStreamBuffer(h, ctx, payload, onChunk)
+	}
+	if errors.Is(err, gusset.ErrPanic) || errors.Is(err, gusset.ErrPoisoned) {
+		poisoned.Store(true)
+		engineReset()
+	}
+	return annotateEngineError(err)
+}
+
+func callStreamBuffer(h *gusset.Handle, ctx context.Context, payload []byte, onChunk func([]byte) error) error {
+	buf, err := h.NewBuffer(len(payload))
+	if err != nil {
+		return err
+	}
+	defer buf.Free()
+	dst := buf.Bytes()
+	if len(dst) < len(payload) {
+		return errors.New("ojas: buffer view is short")
+	}
+	copy(dst, payload)
+	_, err = h.CallStreamBuffer(ctx, buf, onChunk)
+	return err
 }
 
 func callBuffer(h *gusset.Handle, ctx context.Context, payload []byte) ([]byte, error) {

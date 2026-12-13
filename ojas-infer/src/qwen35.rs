@@ -148,7 +148,7 @@ impl<B: Backend> Qwen35Decoder<B> {
             decoder: self,
             prefix: Vec::new(),
         };
-        decode::decode(
+        decode::decode_vec(
             &mut step,
             "Qwen35Decoder::greedy_decode",
             prompt,

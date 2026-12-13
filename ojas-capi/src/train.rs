@@ -184,6 +184,7 @@ fn open_on<B: Backend + Clone>(m: &mut Model<B>, setup: Setup) -> Result<(), Oja
         setup.cfg,
     )?;
     m.weights = Weights::Training(Box::new(trainer));
+    m.invalidate_decoder();
     Ok(())
 }
 
@@ -274,7 +275,11 @@ fn trainer_mut<B: Backend>(m: &mut Model<B>) -> Result<&mut Trainer<Autocast<B>>
     }
 }
 
-fn step_on<B: Backend>(m: &mut Model<B>, batches: Option<&[Batch]>) -> Result<StepOut, OjasError> {
+fn step_on<B: Backend + Clone>(
+    m: &mut Model<B>,
+    batches: Option<&[Batch]>,
+) -> Result<StepOut, OjasError> {
+    m.invalidate_decoder();
     let trainer = trainer_mut(m)?;
     let report = match batches {
         None => trainer.step()?,
@@ -354,6 +359,7 @@ impl Build for FromCheckpoint {
             backend,
             spec: *trainer.spec(),
             weights: Weights::Training(Box::new(trainer)),
+            decoder: None,
         })
     }
 }

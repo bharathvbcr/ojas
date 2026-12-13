@@ -18,6 +18,8 @@
 //! | 14 INSPECT | relative path | `tensors: u32` |
 //! | 15 SET_MEMORY_CEILING | `bytes: u64` | empty |
 //! | 16 SYSTEM_PROFILE | empty, `budget: u64`, or `budget: u64, flags: u32` | [`crate::profile`] record |
+//! | 17 SAMPLE_STREAM | `id: u64, {temperature, top_k?, top_p?, seed, max_new_tokens, stop?, prompt}` | streamed `token: u32` chunks, empty final |
+//! | 18 DECODER_CTRL | `id: u64, mode: u32` (`0` reset, `1` truncate + `len: u64`, `2` len) | empty or `len: u64` |
 //!
 //! A new session's `budget` is the bytes its budget allows: the caller's
 //! `budget` (or the default), or less when the device plan cut it to the
@@ -71,8 +73,12 @@ pub const OP_SET_MEMORY_CEILING: u32 = 15;
 /// Read the host profile and the plan for a caller budget
 /// (`crate::profile::profile_request`). Reads only.
 pub const OP_SYSTEM_PROFILE: u32 = 16;
+/// Streaming continuation reusing the session's persistent [`ojas_infer::DeviceDecoder`].
+pub const OP_SAMPLE_STREAM: u32 = 17;
+/// Manage the session's persistent [`ojas_infer::DeviceDecoder`] (reset, truncate, len).
+pub const OP_DECODER_CTRL: u32 = 18;
 
-const OPCODES: [u32; 15] = [
+const OPCODES: [u32; 17] = [
     OP_LOAD,
     OP_GENERATE,
     OP_FREE,
@@ -88,6 +94,8 @@ const OPCODES: [u32; 15] = [
     OP_INSPECT,
     OP_SET_MEMORY_CEILING,
     OP_SYSTEM_PROFILE,
+    OP_SAMPLE_STREAM,
+    OP_DECODER_CTRL,
 ];
 
 pub fn install_engine() -> Result<(), String> {
@@ -136,7 +144,7 @@ pub(crate) fn session_result(session: session::Session) -> Vec<u8> {
 /// Calls that allocate model-sized memory. Under critical memory pressure
 /// they are refused before any work; FREE, SAVE and the queries still run,
 /// so a host can always release memory and checkpoint.
-const ALLOCATING_OPS: [u32; 7] = [
+const ALLOCATING_OPS: [u32; 8] = [
     OP_LOAD,
     OP_NEW,
     OP_TRAIN_OPEN,
@@ -144,6 +152,7 @@ const ALLOCATING_OPS: [u32; 7] = [
     OP_RESUME,
     OP_SAMPLE,
     OP_GENERATE,
+    OP_SAMPLE_STREAM,
 ];
 
 /// Refuse `opcode` when it allocates and the kernel reports critical
@@ -190,6 +199,8 @@ fn dispatch_bytes(ctx: &JobContext, input: &[u8]) -> Result<Vec<u8>, String> {
         }
         OP_SET_MEMORY_CEILING => op_set_memory_ceiling(input),
         OP_SYSTEM_PROFILE => crate::profile::profile_request(input, check),
+        OP_SAMPLE_STREAM => generate::sample_stream_request(ctx, input, check).map(|()| Vec::new()),
+        OP_DECODER_CTRL => generate::decoder_ctrl_request(input, check),
         other => Err(format!("unknown opcode {other}")),
     }
 }

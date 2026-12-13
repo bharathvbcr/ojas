@@ -460,7 +460,7 @@ impl CpuGpt {
     ) -> Result<Vec<u32>, OjasError> {
         self.check_cache(cache)?;
         let mut step = HostStep { model: self, cache };
-        decode::decode(
+        decode::decode_vec(
             &mut step,
             DECODE_OP,
             prompt,
@@ -489,6 +489,21 @@ impl CpuGpt {
         self.check_cache(cache)?;
         let mut step = HostStep { model: self, cache };
         decode::generate(&mut step, DECODE_OP, prompt, cfg)
+    }
+
+    /// Streaming version of [`Self::generate`]: invokes `on_token` as each
+    /// token is sampled, stopping early if `on_token` returns
+    /// [`std::ops::ControlFlow::Break`] or an error.
+    pub fn generate_stream(
+        &self,
+        prompt: &[u32],
+        cache: &mut KvCache,
+        cfg: &GenerateConfig,
+        on_token: impl FnMut(u32) -> Result<std::ops::ControlFlow<()>, OjasError>,
+    ) -> Result<(), OjasError> {
+        self.check_cache(cache)?;
+        let mut step = HostStep { model: self, cache };
+        decode::generate_stream(&mut step, DECODE_OP, prompt, cfg, on_token)
     }
 }
 

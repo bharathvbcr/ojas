@@ -13,6 +13,7 @@ use ojas_device::{
     Device, MemoryArchitecture, MemoryProbe, MemoryReport, ResourcePlan, ResourcePolicy,
     SystemProfile,
 };
+use ojas_infer::DeviceDecoder;
 use ojas_model::{ModelSpec, TrainState, Trainer};
 
 use crate::external::{ExternalDeviceProvider, ExternalMemory};
@@ -32,6 +33,9 @@ pub struct Model<B: Backend> {
     pub backend: B,
     pub spec: ModelSpec,
     pub weights: Weights<B>,
+    /// Persistent device-resident decoder reused across streaming turns until
+    /// explicitly reset, truncated, or invalidated by weight updates.
+    pub decoder: Option<DeviceDecoder<B>>,
 }
 
 impl<B: Backend + Clone> Model<B> {
@@ -45,7 +49,14 @@ impl<B: Backend + Clone> Model<B> {
             backend,
             spec,
             weights: Weights::Resident(resident),
+            decoder: None,
         })
+    }
+
+    /// Drop any cached streaming decoder so the next streaming call rebuilds
+    /// against updated weights (e.g. after opening a trainer or stepping).
+    pub fn invalidate_decoder(&mut self) {
+        self.decoder = None;
     }
 
     /// The end of every C-ABI call on this model, in one place.
