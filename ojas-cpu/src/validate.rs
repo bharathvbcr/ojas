@@ -207,6 +207,41 @@ pub(crate) fn matmul_operands<'t, const N: usize>(
         .map_err(|_| shape(op, "input count changed while checking"))
 }
 
+/// [`matmul_operands`] for a dynamic-length slice of operands (for example `concat`).
+pub(crate) fn matmul_operands_slice<'t>(
+    op: &'static str,
+    exec: Exec<'_>,
+    budget: &Budget,
+    ts: &[&'t Tensor],
+) -> Result<Vec<Wide<'t>>, OjasError> {
+    if ts.iter().all(|t| t.dtype() != DType::Bf16) {
+        return Ok(check_f32s(op, exec, ts)?
+            .into_iter()
+            .map(Wide::Read)
+            .collect());
+    }
+    for t in ts {
+        check_layout(op, t, matmul_dtype(t))?;
+    }
+    for t in ts {
+        let finite = match t.dtype() {
+            DType::Bf16 => bf16_window_finite(exec, t.bf16_slice()?)?,
+            _ => t.all_finite_cached(|w| window_finite(exec, w))?,
+        };
+        if !finite {
+            return Err(nonfinite(op));
+        }
+    }
+    let mut out = Vec::with_capacity(ts.len());
+    for t in ts {
+        out.push(match t.dtype() {
+            DType::Bf16 => Wide::Widened(widen_bf16(exec, budget, t.bf16_slice()?)?),
+            _ => Wide::Read(t.f32_slice()?),
+        });
+    }
+    Ok(out)
+}
+
 /// `Bf16` for a bf16 tensor, else `F32`, the dtype a matmul operand is
 /// checked against.
 fn matmul_dtype(t: &Tensor) -> DType {

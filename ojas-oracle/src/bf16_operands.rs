@@ -55,6 +55,11 @@ pub struct Bf16Report {
     /// table call was refused with [`OjasError::Dtype`] and counted in
     /// `refusals`.
     pub table_lane: bool,
+    /// Whether the backend took the non-matmul BF16 lane (`rms_norm`, `rope`,
+    /// `silu`, `mul`, `residual_add`, `concat`, `slice`, `softmax`, `permute`).
+    /// Without it, those ops refused `Bf16` with [`OjasError::Dtype`] and were
+    /// counted in `refusals`.
+    pub non_matmul_lane: bool,
     /// Whether the windowed causal-SDPA case ran. Without a sliding-window
     /// lane, the all-`F32` windowed call and every `Bf16` mix of it (forward
     /// and backward, packed and offset) were refused with
@@ -643,9 +648,320 @@ fn table_cases<B: Backend + ?Sized>(
     Ok(())
 }
 
-/// Every op outside the matmul class and the table lane refuses a `Bf16`
-/// operand with [`OjasError::Dtype`], before it reads anything; so do the
-/// table ops' other operands.
+/// The non-matmul BF16-operand lane (`rms_norm`, `rope`, `silu`, `mul`,
+/// `residual_add`, `concat`, `slice`, `softmax`, `permute`). On a backend with
+/// the lane, every mix of `F32` and `Bf16` operands must match the all-`F32`
+/// call bit for bit (packed and at an odd element offset) and every `Bf16` NaN
+/// or infinity must be refused with [`OjasError::NonFinite`]. On a backend
+/// without it, every op in the lane must refuse `Bf16` with [`OjasError::Dtype`].
+fn non_matmul_cases<B: Backend + ?Sized>(
+    b: &B,
+    seed: u64,
+    report: &mut Bf16Report,
+) -> Result<(), ParityFailure> {
+    const CHECK: &str = "bf16 non-matmul lane";
+    let x_shape = [4usize, 8];
+    let x = values(4 * 8, seed, 1.0);
+    let y = values(4 * 8, seed + 1, 1.0);
+    let g = values(4 * 8, seed + 2, 1.0);
+    let w = values(8, seed + 3, 1.0);
+    let probe = operands(b, &[Slot::matmul(x.clone(), &x_shape)], 1, Layout::Packed)
+        .map_err(ojas(CHECK))?;
+    match b.silu_forward(&probe[0]) {
+        Err(OjasError::Dtype { .. }) => {
+            // No non-matmul BF16 lane; `other_ops_refuse` checks every refusal.
+            return Ok(());
+        }
+        Err(e) => return Err(fail(CHECK, format!("silu_forward probe: {e}"))),
+        Ok(_) => report.non_matmul_lane = true,
+    }
+
+    // 1. rms_norm forward & backward
+    let rms_fwd = [
+        Slot::matmul(x.clone(), &x_shape),
+        Slot::matmul(w.clone(), &[8]),
+    ];
+    let call_rms_fwd: Call<'_, B> = &|b, t| Ok(vec![b.rms_norm_forward(&t[0], &t[1], 1e-5)?]);
+    report.mixed_calls += every_mix(b, "rms_norm_forward", &rms_fwd, call_rms_fwd)?;
+    for slot in 0..2 {
+        refuses_non_finite(
+            b,
+            "rms_norm_forward",
+            &rms_fwd,
+            slot,
+            f32::NAN,
+            call_rms_fwd,
+        )?;
+        report.non_finite += 1;
+    }
+
+    let rms_bwd = [
+        Slot::matmul(x.clone(), &x_shape),
+        Slot::matmul(w, &[8]),
+        Slot::matmul(g.clone(), &x_shape),
+    ];
+    let call_rms_bwd: Call<'_, B> =
+        &|b, t| Ok(two(b.rms_norm_backward(&t[0], &t[1], &t[2], 1e-5)?));
+    report.mixed_calls += every_mix(b, "rms_norm_backward", &rms_bwd, call_rms_bwd)?;
+    for slot in 0..3 {
+        refuses_non_finite(
+            b,
+            "rms_norm_backward",
+            &rms_bwd,
+            slot,
+            f32::INFINITY,
+            call_rms_bwd,
+        )?;
+        report.non_finite += 1;
+    }
+
+    // 2. rope half-split & partial (forward & backward)
+    let rope_shape = [1usize, 4, 2, 8];
+    let rx = values(64, seed + 4, 1.0);
+    let rg = values(64, seed + 5, 1.0);
+    let cos_full = values(32, seed + 6, 1.0);
+    let sin_full = values(32, seed + 7, 1.0);
+    let cos_part = values(16, seed + 8, 1.0);
+    let sin_part = values(16, seed + 9, 1.0);
+
+    let rope_hs_fwd = [
+        Slot::matmul(rx.clone(), &rope_shape),
+        Slot::matmul(cos_full.clone(), &[4, 8]),
+        Slot::matmul(sin_full.clone(), &[4, 8]),
+    ];
+    let call_rope_hs_fwd: Call<'_, B> =
+        &|b, t| Ok(vec![b.rope_half_split_forward(&t[0], &t[1], &t[2])?]);
+    report.mixed_calls += every_mix(b, "rope_half_split_forward", &rope_hs_fwd, call_rope_hs_fwd)?;
+    for slot in 0..3 {
+        refuses_non_finite(
+            b,
+            "rope_half_split_forward",
+            &rope_hs_fwd,
+            slot,
+            f32::NAN,
+            call_rope_hs_fwd,
+        )?;
+        report.non_finite += 1;
+    }
+
+    let rope_hs_bwd = [
+        Slot::matmul(rg.clone(), &rope_shape),
+        Slot::matmul(cos_full, &[4, 8]),
+        Slot::matmul(sin_full, &[4, 8]),
+    ];
+    let call_rope_hs_bwd: Call<'_, B> =
+        &|b, t| Ok(vec![b.rope_half_split_backward(&t[0], &t[1], &t[2])?]);
+    report.mixed_calls += every_mix(
+        b,
+        "rope_half_split_backward",
+        &rope_hs_bwd,
+        call_rope_hs_bwd,
+    )?;
+    for slot in 0..3 {
+        refuses_non_finite(
+            b,
+            "rope_half_split_backward",
+            &rope_hs_bwd,
+            slot,
+            f32::INFINITY,
+            call_rope_hs_bwd,
+        )?;
+        report.non_finite += 1;
+    }
+
+    let rope_p_fwd = [
+        Slot::matmul(rx, &rope_shape),
+        Slot::matmul(cos_part.clone(), &[4, 4]),
+        Slot::matmul(sin_part.clone(), &[4, 4]),
+    ];
+    let call_rope_p_fwd: Call<'_, B> =
+        &|b, t| Ok(vec![b.rope_partial_forward(&t[0], &t[1], &t[2])?]);
+    report.mixed_calls += every_mix(b, "rope_partial_forward", &rope_p_fwd, call_rope_p_fwd)?;
+    for slot in 0..3 {
+        refuses_non_finite(
+            b,
+            "rope_partial_forward",
+            &rope_p_fwd,
+            slot,
+            f32::NAN,
+            call_rope_p_fwd,
+        )?;
+        report.non_finite += 1;
+    }
+
+    let rope_p_bwd = [
+        Slot::matmul(rg, &rope_shape),
+        Slot::matmul(cos_part, &[4, 4]),
+        Slot::matmul(sin_part, &[4, 4]),
+    ];
+    let call_rope_p_bwd: Call<'_, B> =
+        &|b, t| Ok(vec![b.rope_partial_backward(&t[0], &t[1], &t[2])?]);
+    report.mixed_calls += every_mix(b, "rope_partial_backward", &rope_p_bwd, call_rope_p_bwd)?;
+    for slot in 0..3 {
+        refuses_non_finite(
+            b,
+            "rope_partial_backward",
+            &rope_p_bwd,
+            slot,
+            f32::INFINITY,
+            call_rope_p_bwd,
+        )?;
+        report.non_finite += 1;
+    }
+
+    // 3. silu forward & backward
+    let silu_fwd = [Slot::matmul(x.clone(), &x_shape)];
+    let call_silu_fwd: Call<'_, B> = &|b, t| Ok(vec![b.silu_forward(&t[0])?]);
+    report.mixed_calls += every_mix(b, "silu_forward", &silu_fwd, call_silu_fwd)?;
+    refuses_non_finite(b, "silu_forward", &silu_fwd, 0, f32::NAN, call_silu_fwd)?;
+    report.non_finite += 1;
+
+    let silu_bwd = [
+        Slot::matmul(x.clone(), &x_shape),
+        Slot::matmul(g.clone(), &x_shape),
+    ];
+    let call_silu_bwd: Call<'_, B> = &|b, t| Ok(vec![b.silu_backward(&t[0], &t[1])?]);
+    report.mixed_calls += every_mix(b, "silu_backward", &silu_bwd, call_silu_bwd)?;
+    for slot in 0..2 {
+        refuses_non_finite(
+            b,
+            "silu_backward",
+            &silu_bwd,
+            slot,
+            f32::INFINITY,
+            call_silu_bwd,
+        )?;
+        report.non_finite += 1;
+    }
+
+    // 4. mul forward & backward
+    let mul_fwd = [
+        Slot::matmul(x.clone(), &x_shape),
+        Slot::matmul(y.clone(), &x_shape),
+    ];
+    let call_mul_fwd: Call<'_, B> = &|b, t| Ok(vec![b.mul_forward(&t[0], &t[1])?]);
+    report.mixed_calls += every_mix(b, "mul_forward", &mul_fwd, call_mul_fwd)?;
+    for slot in 0..2 {
+        refuses_non_finite(b, "mul_forward", &mul_fwd, slot, f32::NAN, call_mul_fwd)?;
+        report.non_finite += 1;
+    }
+
+    let mul_bwd = [
+        Slot::matmul(x.clone(), &x_shape),
+        Slot::matmul(y.clone(), &x_shape),
+        Slot::matmul(g.clone(), &x_shape),
+    ];
+    let call_mul_bwd: Call<'_, B> = &|b, t| Ok(two(b.mul_backward(&t[0], &t[1], &t[2])?));
+    report.mixed_calls += every_mix(b, "mul_backward", &mul_bwd, call_mul_bwd)?;
+    for slot in 0..3 {
+        refuses_non_finite(
+            b,
+            "mul_backward",
+            &mul_bwd,
+            slot,
+            f32::INFINITY,
+            call_mul_bwd,
+        )?;
+        report.non_finite += 1;
+    }
+
+    // 5. residual_add forward & backward
+    let add_fwd = [
+        Slot::matmul(x.clone(), &x_shape),
+        Slot::matmul(y.clone(), &x_shape),
+    ];
+    let call_add_fwd: Call<'_, B> = &|b, t| Ok(vec![b.residual_add_forward(&t[0], &t[1])?]);
+    report.mixed_calls += every_mix(b, "residual_add_forward", &add_fwd, call_add_fwd)?;
+    for slot in 0..2 {
+        refuses_non_finite(
+            b,
+            "residual_add_forward",
+            &add_fwd,
+            slot,
+            f32::NAN,
+            call_add_fwd,
+        )?;
+        report.non_finite += 1;
+    }
+
+    let add_bwd = [
+        Slot::matmul(x.clone(), &x_shape),
+        Slot::matmul(y.clone(), &x_shape),
+        Slot::matmul(g.clone(), &x_shape),
+    ];
+    let call_add_bwd: Call<'_, B> = &|b, t| Ok(two(b.residual_add_backward(&t[0], &t[1], &t[2])?));
+    report.mixed_calls += every_mix(b, "residual_add_backward", &add_bwd, call_add_bwd)?;
+    for slot in 0..3 {
+        refuses_non_finite(
+            b,
+            "residual_add_backward",
+            &add_bwd,
+            slot,
+            f32::INFINITY,
+            call_add_bwd,
+        )?;
+        report.non_finite += 1;
+    }
+
+    // 6. concat
+    let concat_slots = [Slot::matmul(x.clone(), &x_shape), Slot::matmul(y, &x_shape)];
+    let call_concat: Call<'_, B> = &|b, t| Ok(vec![b.concat(&[&t[0], &t[1]], 1)?]);
+    report.mixed_calls += every_mix(b, "concat", &concat_slots, call_concat)?;
+    for slot in 0..2 {
+        refuses_non_finite(b, "concat", &concat_slots, slot, f32::NAN, call_concat)?;
+        report.non_finite += 1;
+    }
+
+    // 7. slice & slice_backward
+    let slice_fwd = [Slot::matmul(x.clone(), &x_shape)];
+    let call_slice_fwd: Call<'_, B> = &|b, t| Ok(vec![b.slice(&t[0], 1, 2, 4)?]);
+    report.mixed_calls += every_mix(b, "slice", &slice_fwd, call_slice_fwd)?;
+    refuses_non_finite(b, "slice", &slice_fwd, 0, f32::INFINITY, call_slice_fwd)?;
+    report.non_finite += 1;
+
+    let slice_bwd = [Slot::matmul(values(4 * 4, seed + 10, 1.0), &[4, 4])];
+    let call_slice_bwd: Call<'_, B> = &|b, t| Ok(vec![b.slice_backward(&t[0], &x_shape, 1, 2)?]);
+    report.mixed_calls += every_mix(b, "slice_backward", &slice_bwd, call_slice_bwd)?;
+    refuses_non_finite(b, "slice_backward", &slice_bwd, 0, f32::NAN, call_slice_bwd)?;
+    report.non_finite += 1;
+
+    // 8. softmax forward & backward
+    let sm_fwd = [Slot::matmul(x.clone(), &x_shape)];
+    let call_sm_fwd: Call<'_, B> = &|b, t| Ok(vec![b.softmax_forward(&t[0])?]);
+    report.mixed_calls += every_mix(b, "softmax_forward", &sm_fwd, call_sm_fwd)?;
+    refuses_non_finite(b, "softmax_forward", &sm_fwd, 0, f32::INFINITY, call_sm_fwd)?;
+    report.non_finite += 1;
+
+    let sm_ref = operands(b, &sm_fwd, 0, Layout::Packed).map_err(ojas(CHECK))?;
+    let sm_y = b.softmax_forward(&sm_ref[0]).map_err(ojas(CHECK))?;
+    let sm_y_vals: Vec<f32> = b
+        .download(&sm_y)
+        .and_then(|t| t.to_f32_vec())
+        .map_err(ojas(CHECK))?
+        .into_iter()
+        .map(round_f32_to_bf16)
+        .collect();
+    let sm_bwd = [Slot::matmul(sm_y_vals, &x_shape), Slot::matmul(g, &x_shape)];
+    let call_sm_bwd: Call<'_, B> = &|b, t| Ok(vec![b.softmax_backward(&t[0], &t[1])?]);
+    report.mixed_calls += every_mix(b, "softmax_backward", &sm_bwd, call_sm_bwd)?;
+    for slot in 0..2 {
+        refuses_non_finite(b, "softmax_backward", &sm_bwd, slot, f32::NAN, call_sm_bwd)?;
+        report.non_finite += 1;
+    }
+
+    // 9. permute
+    let perm = [Slot::matmul(x, &x_shape)];
+    let call_perm: Call<'_, B> = &|b, t| Ok(vec![b.permute(&t[0], &[1, 0])?]);
+    report.mixed_calls += every_mix(b, "permute", &perm, call_perm)?;
+    refuses_non_finite(b, "permute", &perm, 0, f32::INFINITY, call_perm)?;
+    report.non_finite += 1;
+
+    Ok(())
+}
+
+/// Every op outside the matmul class, the table lane, and (when enabled) the
+/// non-matmul lane refuses a `Bf16` operand with [`OjasError::Dtype`], before
+/// it reads anything; so do the table ops' other operands.
 fn other_ops_refuse<B: Backend + ?Sized>(
     b: &B,
     report: &mut Bf16Report,
@@ -672,7 +988,7 @@ fn other_ops_refuse<B: Backend + ?Sized>(
     let cos = up_f32(&values(16, 14, 1.0), &[4, 4]).map_err(ojas(CHECK))?;
     let sin = up_f32(&values(16, 15, 1.0), &[4, 4]).map_err(ojas(CHECK))?;
     let lambda = up_f32(&[0.5], &[]).map_err(ojas(CHECK))?;
-    let calls: Vec<Refusal<'_>> = vec![
+    let mut calls: Vec<Refusal<'_>> = vec![
         (
             "embedding_backward grad_output",
             Box::new(|| b.embedding_backward(&table, &ids, &xb).map(|_| ())),
@@ -692,35 +1008,6 @@ fn other_ops_refuse<B: Backend + ?Sized>(
             }),
         ),
         (
-            "rms_norm_forward input",
-            Box::new(|| b.rms_norm_forward(&xb, &wf, 1e-6).map(|_| ())),
-        ),
-        (
-            "rms_norm_forward weight",
-            Box::new(|| b.rms_norm_forward(&xf, &wb, 1e-6).map(|_| ())),
-        ),
-        (
-            "rope_half_split_forward x",
-            Box::new(|| b.rope_half_split_forward(&rb, &cos, &sin).map(|_| ())),
-        ),
-        ("silu_forward", Box::new(|| b.silu_forward(&xb).map(|_| ()))),
-        (
-            "silu_backward",
-            Box::new(|| b.silu_backward(&xf, &xb).map(|_| ())),
-        ),
-        (
-            "mul_forward",
-            Box::new(|| b.mul_forward(&xf, &xb).map(|_| ())),
-        ),
-        (
-            "residual_add_forward",
-            Box::new(|| b.residual_add_forward(&xb, &xf).map(|_| ())),
-        ),
-        (
-            "residual_add_backward",
-            Box::new(|| b.residual_add_backward(&xf, &xf, &xb).map(|_| ())),
-        ),
-        (
             "value_residual_blend_forward",
             Box::new(|| {
                 b.value_residual_blend_forward(&xb, &xf, &lambda)
@@ -731,9 +1018,43 @@ fn other_ops_refuse<B: Backend + ?Sized>(
             "cross_entropy_mean_forward logits",
             Box::new(|| b.cross_entropy_mean_forward(&xb, &ids, None).map(|_| ())),
         ),
-        ("permute", Box::new(|| b.permute(&xb, &[1, 0]).map(|_| ()))),
         ("cast_bf16", Box::new(|| b.cast_bf16(&xb).map(|_| ()))),
     ];
+    if !report.non_matmul_lane {
+        let extra: Vec<Refusal<'_>> = vec![
+            (
+                "rms_norm_forward input",
+                Box::new(|| b.rms_norm_forward(&xb, &wf, 1e-6).map(|_| ())),
+            ),
+            (
+                "rms_norm_forward weight",
+                Box::new(|| b.rms_norm_forward(&xf, &wb, 1e-6).map(|_| ())),
+            ),
+            (
+                "rope_half_split_forward x",
+                Box::new(|| b.rope_half_split_forward(&rb, &cos, &sin).map(|_| ())),
+            ),
+            ("silu_forward", Box::new(|| b.silu_forward(&xb).map(|_| ()))),
+            (
+                "silu_backward",
+                Box::new(|| b.silu_backward(&xf, &xb).map(|_| ())),
+            ),
+            (
+                "mul_forward",
+                Box::new(|| b.mul_forward(&xf, &xb).map(|_| ())),
+            ),
+            (
+                "residual_add_forward",
+                Box::new(|| b.residual_add_forward(&xb, &xf).map(|_| ())),
+            ),
+            (
+                "residual_add_backward",
+                Box::new(|| b.residual_add_backward(&xf, &xf, &xb).map(|_| ())),
+            ),
+            ("permute", Box::new(|| b.permute(&xb, &[1, 0]).map(|_| ()))),
+        ];
+        calls.extend(extra);
+    }
     for (name, call) in calls {
         match call() {
             Err(OjasError::Dtype { .. }) => report.refusals += 1,
@@ -845,6 +1166,7 @@ pub fn bf16_operand_contract<B: Backend + ?Sized>(b: &B) -> Result<Bf16Report, P
     sdpa_cases(b, 1, 2, 1, 7, 64, None, 300, &mut report)?;
     sdpa_cases(b, 2, 2, 2, 9, 64, Some(3), 400, &mut report)?;
     table_cases(b, 11, 8, 5, 500, &mut report)?;
+    non_matmul_cases(b, 600, &mut report)?;
     other_ops_refuse(b, &mut report)?;
     b.sync().map_err(ojas("bf16 operands"))?;
     Ok(report)

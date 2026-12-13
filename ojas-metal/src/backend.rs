@@ -3134,7 +3134,8 @@ impl BackendFloat for MetalBackend {
     /// with a zero-length axis is [`OjasError::Shape`], as for every Metal
     /// op: a Metal tensor is never empty.
     fn permute(&self, input: &Tensor, dims: &[usize]) -> Result<Tensor, OjasError> {
-        let (out, cmd) = self.permute_cmd(input, dims, false)?;
+        let input = self.widened(input)?;
+        let (out, cmd) = self.permute_cmd(&input, dims, false)?;
         self.one("permute", &out, 0, cmd)
     }
 
@@ -3144,7 +3145,11 @@ impl BackendFloat for MetalBackend {
     fn concat(&self, inputs: &[&Tensor], axis: usize) -> Result<Tensor, OjasError> {
         const OP: &str = "concat";
         let dims = concat_dims(inputs, axis)?;
-        let xs = inputs
+        let widened = inputs
+            .iter()
+            .map(|t| self.widened(t))
+            .collect::<Res<Vec<Tensor>>>()?;
+        let xs = widened
             .iter()
             .map(|t| self.f32(OP, t))
             .collect::<Res<Vec<Arg>>>()?;
@@ -3174,7 +3179,8 @@ impl BackendFloat for MetalBackend {
     ) -> Result<Tensor, OjasError> {
         const OP: &str = "slice";
         let dims = slice_dims(input, axis, start, len)?;
-        let x = self.f32(OP, input)?;
+        let input = self.widened(input)?;
+        let x = self.f32(OP, &input)?;
         u32_dim(OP, product(OP, &dims.out_shape)?)?;
         let cmd = Cmd::Slice {
             x,
@@ -3253,7 +3259,8 @@ impl BackendFloat for MetalBackend {
         axis: usize,
         start: usize,
     ) -> Result<Tensor, OjasError> {
-        self.vision_slice_backward(grad_output, in_shape, axis, start)
+        let grad_output = self.widened(grad_output)?;
+        self.vision_slice_backward(&grad_output, in_shape, axis, start)
     }
 
     fn tanh_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
@@ -3308,22 +3315,25 @@ impl BackendFloat for MetalBackend {
     fn silu_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "silu_forward";
         silu_forward_dims(input)?;
-        let x = self.f32(OP, input)?;
+        let input = self.widened(input)?;
+        let x = self.f32(OP, &input)?;
         self.one(OP, input.shape(), 0, Cmd::Silu { x })
     }
 
     fn silu_backward(&self, input: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "silu_backward";
         silu_backward_dims(input, grad_output)?;
-        let x = self.f32(OP, input)?;
-        let gy = self.f32(OP, grad_output)?;
+        let (input, grad_output) = (self.widened(input)?, self.widened(grad_output)?);
+        let x = self.f32(OP, &input)?;
+        let gy = self.f32(OP, &grad_output)?;
         self.one(OP, input.shape(), 0, Cmd::SiluBwd { x, gy })
     }
 
     fn mul_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "mul_forward";
         mul_forward_dims(a, b)?;
-        let (aa, ba) = (self.f32(OP, a)?, self.f32(OP, b)?);
+        let (a, b) = (self.widened(a)?, self.widened(b)?);
+        let (aa, ba) = (self.f32(OP, &a)?, self.f32(OP, &b)?);
         self.one(OP, a.shape(), 0, Cmd::Mul { a: aa, b: ba })
     }
 
@@ -3335,15 +3345,21 @@ impl BackendFloat for MetalBackend {
     ) -> Result<(Tensor, Tensor), OjasError> {
         const OP: &str = "mul_backward";
         mul_backward_dims(a, b, grad_output)?;
-        let (aa, ba) = (self.f32(OP, a)?, self.f32(OP, b)?);
-        let gy = self.f32(OP, grad_output)?;
+        let (a, b, grad_output) = (
+            self.widened(a)?,
+            self.widened(b)?,
+            self.widened(grad_output)?,
+        );
+        let (aa, ba) = (self.f32(OP, &a)?, self.f32(OP, &b)?);
+        let gy = self.f32(OP, &grad_output)?;
         self.two(OP, a.shape(), b.shape(), Cmd::MulBwd { a: aa, b: ba, gy })
     }
 
     fn residual_add_forward(&self, x: &Tensor, y: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "residual_add_forward";
         residual_add_forward_dims(x, y)?;
-        let (xa, ya) = (self.f32(OP, x)?, self.f32(OP, y)?);
+        let (x, y) = (self.widened(x)?, self.widened(y)?);
+        let (xa, ya) = (self.f32(OP, &x)?, self.f32(OP, &y)?);
         self.one(OP, x.shape(), 0, Cmd::Add { x: xa, y: ya })
     }
 
@@ -3355,8 +3371,13 @@ impl BackendFloat for MetalBackend {
     ) -> Result<(Tensor, Tensor), OjasError> {
         const OP: &str = "residual_add_backward";
         residual_add_backward_dims(x, y, grad_output)?;
-        let (xa, ya) = (self.f32(OP, x)?, self.f32(OP, y)?);
-        let gy = self.f32(OP, grad_output)?;
+        let (x, y, grad_output) = (
+            self.widened(x)?,
+            self.widened(y)?,
+            self.widened(grad_output)?,
+        );
+        let (xa, ya) = (self.f32(OP, &x)?, self.f32(OP, &y)?);
+        let gy = self.f32(OP, &grad_output)?;
         self.two(OP, x.shape(), y.shape(), Cmd::AddBwd { x: xa, y: ya, gy })
     }
 
@@ -3434,14 +3455,16 @@ impl BackendFloat for MetalBackend {
     fn softmax_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "softmax_forward";
         let dims = softmax_forward_dims(input)?;
-        let x = self.f32(OP, input)?;
+        let input = self.widened(input)?;
+        let x = self.f32(OP, &input)?;
         let (rows, dim) = gated_rms_geom(OP, &dims)?;
         self.one(OP, input.shape(), 0, Cmd::Softmax { x, rows, dim })
     }
 
     /// From the forward's output `y`, a double-single dot per row.
     fn softmax_backward(&self, output: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
-        self.enc_softmax_backward(output, grad_output)
+        let (output, grad_output) = (self.widened(output)?, self.widened(grad_output)?);
+        self.enc_softmax_backward(&output, &grad_output)
     }
 
     /// The masked mean over time on tessl's `segment_mean_rows`, the row
@@ -3891,7 +3914,8 @@ impl BackendModule for MetalBackend {
     ) -> Result<Tensor, OjasError> {
         const OP: &str = "rms_norm_forward";
         let dims = rms_norm_forward_dims(input, weight, eps)?;
-        let side = self.rms_side(OP, dims, input, weight, None)?;
+        let (input, weight) = (self.widened(input)?, self.widened(weight)?);
+        let side = self.rms_side(OP, dims, &input, &weight, None)?;
         self.one(
             OP,
             input.shape(),
@@ -3912,7 +3936,12 @@ impl BackendModule for MetalBackend {
     ) -> Result<(Tensor, Tensor), OjasError> {
         const OP: &str = "rms_norm_backward";
         let dims = rms_norm_backward_dims(input, weight, grad_output, eps)?;
-        let side = self.rms_side(OP, dims, input, weight, Some(grad_output))?;
+        let (input, weight, grad_output) = (
+            self.widened(input)?,
+            self.widened(weight)?,
+            self.widened(grad_output)?,
+        );
+        let side = self.rms_side(OP, dims, &input, &weight, Some(&grad_output))?;
         let mut v = self
             .outputs(
                 OP,
@@ -3938,7 +3967,8 @@ impl BackendModule for MetalBackend {
     ) -> Result<Tensor, OjasError> {
         const OP: &str = "rope_half_split_forward";
         let dims = rope_half_split_forward_dims(x, cos, sin)?;
-        rope(self, OP, &dims, x, cos, sin, false)
+        let (x, cos, sin) = (self.widened(x)?, self.widened(cos)?, self.widened(sin)?);
+        rope(self, OP, &dims, &x, &cos, &sin, false)
     }
 
     fn rope_half_split_backward(
@@ -3949,7 +3979,12 @@ impl BackendModule for MetalBackend {
     ) -> Result<Tensor, OjasError> {
         const OP: &str = "rope_half_split_backward";
         let dims = rope_half_split_backward_dims(grad_output, cos, sin)?;
-        rope(self, OP, &dims, grad_output, cos, sin, true)
+        let (grad_output, cos, sin) = (
+            self.widened(grad_output)?,
+            self.widened(cos)?,
+            self.widened(sin)?,
+        );
+        rope(self, OP, &dims, &grad_output, &cos, &sin, true)
     }
 
     fn rms_qk_norm_forward(
@@ -4479,7 +4514,8 @@ impl BackendModule for MetalBackend {
     ) -> Result<Tensor, OjasError> {
         const OP: &str = "rope_partial_forward";
         let dims = rope_partial_forward_dims(x, cos, sin)?;
-        rope_partial(self, OP, &dims, [x, cos, sin], false)
+        let (x, cos, sin) = (self.widened(x)?, self.widened(cos)?, self.widened(sin)?);
+        rope_partial(self, OP, &dims, [&x, &cos, &sin], false)
     }
 
     fn rope_partial_backward(
@@ -4490,7 +4526,12 @@ impl BackendModule for MetalBackend {
     ) -> Result<Tensor, OjasError> {
         const OP: &str = "rope_partial_backward";
         let dims = rope_partial_backward_dims(grad_output, cos, sin)?;
-        rope_partial(self, OP, &dims, [grad_output, cos, sin], true)
+        let (grad_output, cos, sin) = (
+            self.widened(grad_output)?,
+            self.widened(cos)?,
+            self.widened(sin)?,
+        );
+        rope_partial(self, OP, &dims, [&grad_output, &cos, &sin], true)
     }
 
     fn rope_interleaved_forward(

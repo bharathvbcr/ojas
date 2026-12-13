@@ -2627,11 +2627,11 @@ impl<B: Backend> BackendModule for Autocast<B> {
         biases: &Tensor,
         spec: crate::AffineSpec,
     ) -> Result<Tensor, OjasError> {
-        let input = self.prep(input)?;
+        let input = self.prep_bf16(input)?;
         let out = self
             .inner
             .linear_q_forward(&input, packed, scales, biases, spec)?;
-        self.emit(out)
+        self.emit_bf16(out)
     }
 
     /// Quantised linear backward-input: `input` and `grad_output` round in a bf16 region as for
@@ -2646,8 +2646,8 @@ impl<B: Backend> BackendModule for Autocast<B> {
         spec: crate::AffineSpec,
         grad_output: &Tensor,
     ) -> Result<Tensor, OjasError> {
-        let input = self.prep(input)?;
-        let grad_output = self.prep(grad_output)?;
+        let input = self.prep_bf16(input)?;
+        let grad_output = self.prep_bf16(grad_output)?;
         let grad_input = self.inner.linear_q_backward_input(
             &input,
             packed,
@@ -2656,7 +2656,7 @@ impl<B: Backend> BackendModule for Autocast<B> {
             spec,
             &grad_output,
         )?;
-        self.emit(grad_input)
+        self.emit_bf16(grad_input)
     }
 
     fn mse_loss_forward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
@@ -3563,6 +3563,37 @@ mod tests {
             dirty(self.budget(), q.shape())
         }
 
+        fn linear_q_forward(
+            &self,
+            input: &Tensor,
+            _packed: &Tensor,
+            _scales: &Tensor,
+            _biases: &Tensor,
+            _spec: crate::AffineSpec,
+        ) -> Result<Tensor, OjasError> {
+            const OP: &str = "linear_q_forward";
+            note(&self.seen_input, input);
+            finite(OP, input)?;
+            dirty(self.budget(), input.shape())
+        }
+
+        fn linear_q_backward_input(
+            &self,
+            input: &Tensor,
+            _packed: &Tensor,
+            _scales: &Tensor,
+            _biases: &Tensor,
+            _spec: crate::AffineSpec,
+            grad_output: &Tensor,
+        ) -> Result<Tensor, OjasError> {
+            const OP: &str = "linear_q_backward_input";
+            note(&self.seen_input, input);
+            note(&self.seen_weight, grad_output);
+            finite(OP, input)?;
+            finite(OP, grad_output)?;
+            dirty(self.budget(), input.shape())
+        }
+
         fn kv_cache_write(
             &self,
             cache: &mut Tensor,
@@ -4126,6 +4157,36 @@ mod tests {
             bf16_ac.inner.to_bf16_calls.load(Ordering::Relaxed) - before,
             3
         );
+    }
+
+    #[test]
+    fn native_bf16_compute_linear_q_uses_prep_and_emit_bf16() {
+        let budget = Budget::new(1 << 20);
+        let ac = Autocast::new(Rec::new(budget.clone()).with_native_bf16_compute());
+        let x = Tensor::from_f32(&vec![f32::from_bits(DIRTY); 64], &[4, 16], &budget).unwrap();
+        let packed = Tensor::from_u32(&[0u32; 16], &[16, 1], &budget).unwrap();
+        let scales = Tensor::from_bf16_bits(&[0x3f80u16; 16], &[16, 1], &budget).unwrap();
+        let biases = Tensor::from_bf16_bits(&[0u16; 16], &[16, 1], &budget).unwrap();
+        let spec = crate::AffineSpec::new(4, 64).unwrap();
+
+        let _g = ac.autocast_region(AutocastMode::Bf16).unwrap();
+        let y = ac
+            .linear_q_forward(&x, &packed, &scales, &biases, spec)
+            .unwrap();
+        assert_eq!(y.dtype(), DType::Bf16);
+        assert_eq!(y.compute_tag(), COMPUTE_BF16);
+        assert_eq!(ac.inner.casts.load(Ordering::Relaxed), 0);
+        assert_eq!(ac.inner.to_bf16_calls.load(Ordering::Relaxed), 2);
+
+        let before = ac.inner.to_bf16_calls.load(Ordering::Relaxed);
+        let gx = ac
+            .linear_q_backward_input(&x, &packed, &scales, &biases, spec, &y)
+            .unwrap();
+        assert_eq!(gx.dtype(), DType::Bf16);
+        assert_eq!(gx.compute_tag(), COMPUTE_BF16);
+        assert_eq!(ac.inner.casts.load(Ordering::Relaxed), 0);
+        // x and gx were cast; y was already DType::Bf16.
+        assert_eq!(ac.inner.to_bf16_calls.load(Ordering::Relaxed) - before, 2);
     }
 
     #[test]

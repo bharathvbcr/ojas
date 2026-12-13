@@ -7,7 +7,7 @@ use ojas_core::{BackendId, Numerics};
 
 use crate::pool::{scoped, Exec};
 
-use crate::validate::{all_finite, check_f32s, f32_checked, nonfinite, product, shape};
+use crate::validate::{matmul_operands, matmul_operands_slice, product, shape};
 
 /// Output floats below this stay on the calling thread.
 ///
@@ -88,13 +88,8 @@ pub(crate) fn permute(
 ) -> Result<Tensor, OjasError> {
     let in_shape = input.shape();
     let out_shape = permute_dims(input, dims)?;
-    if !input.is_contiguous()? {
-        return Err(shape(op, "non-contiguous view is not supported"));
-    }
-    let src = input.f32_slice()?;
-    if !input.all_finite_cached(|w| Ok(all_finite(w)))? {
-        return Err(nonfinite(op));
-    }
+    let [src] = matmul_operands(op, exec, budget, [input])?;
+    let src = src.values();
     let gather = Gather::plan(in_shape, dims, &out_shape);
     if gather.is_whole() {
         let out = Scratch::try_from_slice(src, budget)?;
@@ -124,7 +119,7 @@ pub(crate) fn concat(
     inputs: &[&Tensor],
     dims: ConcatDims,
 ) -> Result<Tensor, OjasError> {
-    let srcs = check_f32s(op, exec, inputs)?;
+    let srcs = matmul_operands_slice(op, exec, budget, inputs)?;
     let ConcatDims {
         outer,
         inner,
@@ -135,7 +130,7 @@ pub(crate) fn concat(
         return Err(shape(op, "concat input count does not match its dims"));
     }
     for (src, &len) in srcs.iter().zip(&axis_lens) {
-        if src.len() != product(op, &[outer, len, inner])? {
+        if src.values().len() != product(op, &[outer, len, inner])? {
             return Err(shape(op, "concat data length does not match shape"));
         }
     }
@@ -146,7 +141,7 @@ pub(crate) fn concat(
     for o in 0..outer {
         for (src, &len) in srcs.iter().zip(&axis_lens) {
             let run = len * inner;
-            dst[at..at + run].copy_from_slice(&src[o * run..(o + 1) * run]);
+            dst[at..at + run].copy_from_slice(&src.values()[o * run..(o + 1) * run]);
             at += run;
         }
     }
@@ -165,7 +160,8 @@ pub(crate) fn slice(
     input: &Tensor,
     dims: SliceDims,
 ) -> Result<Tensor, OjasError> {
-    let src = f32_checked(op, exec, input)?;
+    let [src] = matmul_operands(op, exec, budget, [input])?;
+    let src = src.values();
     let SliceDims {
         outer,
         inner,
@@ -196,7 +192,8 @@ pub(crate) fn slice_backward(
     grad_output: &Tensor,
     dims: SliceDims,
 ) -> Result<Tensor, OjasError> {
-    let src = f32_checked(op, exec, grad_output)?;
+    let [src] = matmul_operands(op, exec, budget, [grad_output])?;
+    let src = src.values();
     let SliceDims {
         outer,
         inner,

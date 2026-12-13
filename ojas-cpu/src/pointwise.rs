@@ -50,8 +50,8 @@ use crate::gemm::{fma, gemm, gemm_out, scratch as gemm_scratch, Mat};
 use crate::pool::scoped;
 use crate::pool::{Exec, ROW_MIN_ELEMS};
 use crate::validate::{
-    all_finite, check_f32, f32_values, fill_rows, nonfinite, nonfinite_first, payload_bytes,
-    product, room_for, shape, trusted_finite_f32, u32_values,
+    all_finite, f32_values, fill_rows, matmul_operands, nonfinite, nonfinite_first, payload_bytes,
+    product, room_for, scan_matmul_operand, shape, trusted_finite_f32, u32_values,
 };
 
 pub(crate) fn sigmoid(x: f32) -> f32 {
@@ -1152,14 +1152,15 @@ fn finish_extend(
 pub(crate) fn add_backward(
     op: &'static str,
     budget: &Budget,
+    exec: Exec<'_>,
     x: &Tensor,
     y: &Tensor,
     grad_y: &Tensor,
 ) -> Result<(Tensor, Tensor), OjasError> {
-    for t in [x, y, grad_y] {
-        check_f32(op, t)?;
-    }
-    let src = grad_y.f32_slice()?;
+    scan_matmul_operand(op, exec, x)?;
+    scan_matmul_operand(op, exec, y)?;
+    let [grad_w] = matmul_operands(op, exec, budget, [grad_y])?;
+    let src = grad_w.values();
     let (grad_x, grad_y_out) = Scratch::<f32>::try_extend_pair(src.len(), budget, |a, b| {
         copy_tile_into_both(src, a, b);
     })?;

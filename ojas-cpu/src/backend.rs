@@ -287,8 +287,17 @@ impl CpuBackend {
     ) -> Result<Tensor, OjasError> {
         const OP: &str = "rms_norm_forward";
         let exec = self.exec();
-        let [x, w] = f32_operands(OP, exec, [input, weight])?;
-        rms_forward(OP, &self.budget, exec, x, w, dims, eps, input.shape())
+        let [x, w] = matmul_operands(OP, exec, &self.budget, [input, weight])?;
+        rms_forward(
+            OP,
+            &self.budget,
+            exec,
+            x.values(),
+            w.values(),
+            dims,
+            eps,
+            input.shape(),
+        )
     }
 
     /// RMSNorm backward after its validator (see [`Self::rms_norm_fwd`]).
@@ -302,7 +311,8 @@ impl CpuBackend {
     ) -> Result<(Tensor, Tensor), OjasError> {
         const OP: &str = "rms_norm_backward";
         let exec = self.exec();
-        let ins = f32_operands(OP, exec, [input, weight, grad_output])?;
+        let [x, w, g] = matmul_operands(OP, exec, &self.budget, [input, weight, grad_output])?;
+        let ins = [x.values(), w.values(), g.values()];
         let shapes = [input.shape(), weight.shape()];
         let [grad_x, grad_w] = fill_outs(OP, &self.budget, self.exec(), shapes, |grads| {
             rms_backward(OP, &self.budget, exec, ins, dims, eps, grads)
@@ -633,23 +643,37 @@ impl BackendFloat for CpuBackend {
         const OP: &str = "silu_forward";
         silu_forward_dims(input)?;
         let exec = self.exec();
-        let [x] = f32_operands(OP, exec, [input])?;
-        silu_forward(OP, &self.budget, exec, x, input.shape())
+        let [x] = matmul_operands(OP, exec, &self.budget, [input])?;
+        silu_forward(OP, &self.budget, exec, x.values(), input.shape())
     }
 
     fn silu_backward(&self, input: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "silu_backward";
         silu_backward_dims(input, grad_output)?;
         let exec = self.exec();
-        let [x, gy] = f32_operands(OP, exec, [input, grad_output])?;
-        silu_backward(OP, &self.budget, exec, x, gy, input.shape())
+        let [x, gy] = matmul_operands(OP, exec, &self.budget, [input, grad_output])?;
+        silu_backward(
+            OP,
+            &self.budget,
+            exec,
+            x.values(),
+            gy.values(),
+            input.shape(),
+        )
     }
 
     fn mul_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "mul_forward";
         mul_forward_dims(a, b)?;
-        let [av, bv] = f32_operands(OP, self.exec(), [a, b])?;
-        mul_forward(OP, &self.budget, self.exec(), av, bv, a.shape())
+        let [av, bv] = matmul_operands(OP, self.exec(), &self.budget, [a, b])?;
+        mul_forward(
+            OP,
+            &self.budget,
+            self.exec(),
+            av.values(),
+            bv.values(),
+            a.shape(),
+        )
     }
 
     fn mul_backward(
@@ -660,14 +684,14 @@ impl BackendFloat for CpuBackend {
     ) -> Result<(Tensor, Tensor), OjasError> {
         const OP: &str = "mul_backward";
         mul_backward_dims(a, b, grad_output)?;
-        let [av, bv, gy] = f32_operands(OP, self.exec(), [a, b, grad_output])?;
+        let [av, bv, gy] = matmul_operands(OP, self.exec(), &self.budget, [a, b, grad_output])?;
         mul_backward(
             OP,
             &self.budget,
             self.exec(),
-            av,
-            bv,
-            gy,
+            av.values(),
+            bv.values(),
+            gy.values(),
             a.shape(),
             b.shape(),
         )
@@ -676,8 +700,15 @@ impl BackendFloat for CpuBackend {
     fn residual_add_forward(&self, x: &Tensor, y: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "residual_add_forward";
         residual_add_forward_dims(x, y)?;
-        let [xv, yv] = f32_operands(OP, self.exec(), [x, y])?;
-        add_forward(OP, &self.budget, self.exec(), xv, yv, x.shape())
+        let [xv, yv] = matmul_operands(OP, self.exec(), &self.budget, [x, y])?;
+        add_forward(
+            OP,
+            &self.budget,
+            self.exec(),
+            xv.values(),
+            yv.values(),
+            x.shape(),
+        )
     }
 
     fn residual_add_backward(
@@ -689,7 +720,14 @@ impl BackendFloat for CpuBackend {
         // Checked in place and copied byte for byte into two charged
         // tensors (pointwise.rs `add_backward`); nothing is decoded.
         residual_add_backward_dims(x, y, grad_output)?;
-        add_backward("residual_add_backward", &self.budget, x, y, grad_output)
+        add_backward(
+            "residual_add_backward",
+            &self.budget,
+            self.exec(),
+            x,
+            y,
+            grad_output,
+        )
     }
 
     fn gelu_erf_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
@@ -863,15 +901,30 @@ impl BackendFloat for CpuBackend {
     fn softmax_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "softmax_forward";
         let dims = softmax_forward_dims(input)?;
-        let [x] = f32_operands(OP, self.exec(), [input])?;
-        softmax_forward(OP, &self.budget, self.exec(), x, dims, input.shape())
+        let [x] = matmul_operands(OP, self.exec(), &self.budget, [input])?;
+        softmax_forward(
+            OP,
+            &self.budget,
+            self.exec(),
+            x.values(),
+            dims,
+            input.shape(),
+        )
     }
 
     fn softmax_backward(&self, output: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "softmax_backward";
         let dims = softmax_backward_dims(output, grad_output)?;
-        let [y, gy] = f32_operands(OP, self.exec(), [output, grad_output])?;
-        softmax_backward(OP, &self.budget, self.exec(), y, gy, dims, output.shape())
+        let [y, gy] = matmul_operands(OP, self.exec(), &self.budget, [output, grad_output])?;
+        softmax_backward(
+            OP,
+            &self.budget,
+            self.exec(),
+            y.values(),
+            gy.values(),
+            dims,
+            output.shape(),
+        )
     }
 
     fn clip_grad_norm(&self, grads: &mut [Tensor], max_norm: f32) -> Result<f32, OjasError> {
@@ -1267,8 +1320,17 @@ impl BackendModule for CpuBackend {
         const OP: &str = "rope_half_split_forward";
         let dims = rope_half_split_forward_dims(x, cos, sin)?;
         let exec = self.exec();
-        let [xv, cv, sv] = f32_operands(OP, exec, [x, cos, sin])?;
-        rope_forward(OP, &self.budget, exec, xv, cv, sv, dims, x.shape())
+        let [xv, cv, sv] = matmul_operands(OP, exec, &self.budget, [x, cos, sin])?;
+        rope_forward(
+            OP,
+            &self.budget,
+            exec,
+            xv.values(),
+            cv.values(),
+            sv.values(),
+            dims,
+            x.shape(),
+        )
     }
 
     fn rope_half_split_backward(
@@ -1280,14 +1342,14 @@ impl BackendModule for CpuBackend {
         const OP: &str = "rope_half_split_backward";
         let dims = rope_half_split_backward_dims(grad_output, cos, sin)?;
         let exec = self.exec();
-        let [gy, cv, sv] = f32_operands(OP, exec, [grad_output, cos, sin])?;
+        let [gy, cv, sv] = matmul_operands(OP, exec, &self.budget, [grad_output, cos, sin])?;
         rope_backward(
             OP,
             &self.budget,
             exec,
-            gy,
-            cv,
-            sv,
+            gy.values(),
+            cv.values(),
+            sv.values(),
             dims,
             grad_output.shape(),
         )
@@ -1731,7 +1793,8 @@ impl BackendModule for CpuBackend {
         const OP: &str = "rope_partial_forward";
         let dims = rope_partial_forward_dims(x, cos, sin)?;
         let exec = self.exec();
-        let ins = f32_operands(OP, exec, [x, cos, sin])?;
+        let [xv, cv, sv] = matmul_operands(OP, exec, &self.budget, [x, cos, sin])?;
+        let ins = [xv.values(), cv.values(), sv.values()];
         rope_partial(OP, &self.budget, exec, dims, ins, Turn::Forward, x.shape())
     }
 
@@ -1744,7 +1807,8 @@ impl BackendModule for CpuBackend {
         const OP: &str = "rope_partial_backward";
         let dims = rope_partial_backward_dims(grad_output, cos, sin)?;
         let exec = self.exec();
-        let ins = f32_operands(OP, exec, [grad_output, cos, sin])?;
+        let [gv, cv, sv] = matmul_operands(OP, exec, &self.budget, [grad_output, cos, sin])?;
+        let ins = [gv.values(), cv.values(), sv.values()];
         let shape = grad_output.shape();
         rope_partial(OP, &self.budget, exec, dims, ins, Turn::Backward, shape)
     }
