@@ -14,7 +14,9 @@
 //! calls it before it reserves budget or dispatches. A malformed call is
 //! refused with the same variant, op name and detail on every backend.
 
-use crate::shapes::{f32_operand, f32_operands, f32_product, rank4, refuse, same, too_large};
+use crate::shapes::{
+    f32_operand, f32_operands, f32_product, pointwise_operand, rank4, refuse, same, too_large,
+};
 use crate::{Backend, Budget, DType, OjasError, Tensor};
 
 const CONV2D: &str = "conv2d_forward";
@@ -586,7 +588,8 @@ fn rope_interleaved_layout(
     cos: &Tensor,
     sin: &Tensor,
 ) -> Result<InterleavedRopeDims, OjasError> {
-    f32_operands(op, &[x, cos, sin])?;
+    pointwise_operand(op, x)?;
+    f32_operands(op, &[cos, sin])?;
     let [batch, time, heads, dim] = rank4(op, "x", x)?;
     if dim % 2 != 0 {
         return Err(refuse(op, format!("head dim {dim} must be even")));

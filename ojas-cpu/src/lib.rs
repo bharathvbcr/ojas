@@ -84,6 +84,7 @@
 mod accum;
 mod attn;
 mod backend;
+mod bf16_ops;
 mod cnn_ops;
 mod encoder_ops;
 mod exp;
