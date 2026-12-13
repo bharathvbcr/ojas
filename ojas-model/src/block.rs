@@ -348,7 +348,7 @@ pub fn forward_hidden<G: Graph>(
 
 /// [`forward_hidden`], each block a checkpointed segment under
 /// [`ActivationCheckpoint::Blocks`].
-fn hidden<G: Graph>(
+pub(crate) fn hidden<G: Graph>(
     g: &mut G,
     spec: &ModelSpec,
     params: &ModelParams<G::V>,

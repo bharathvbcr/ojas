@@ -13,7 +13,7 @@ use ojas_device::{
     Device, MemoryArchitecture, MemoryProbe, MemoryReport, ResourcePlan, ResourcePolicy,
     SystemProfile,
 };
-use ojas_model::{ModelSpec, TrainState, Trainer};
+use ojas_model::{GptStepProvider, GptTrainerExt, ModelSpec, TrainState, Trainer};
 
 use crate::external::{ExternalDeviceProvider, ExternalMemory};
 use crate::gate::{CancelSlot, Check, Gated};
@@ -25,7 +25,7 @@ pub enum Weights<B: Backend> {
     Resident(Vec<Tensor>),
     /// The trainer's backend is an autocast wrapper. The session engine stays
     /// the unwrapped backend, so inference does not enter a region.
-    Training(Box<Trainer<Autocast<B>>>),
+    Training(Box<Trainer<GptStepProvider<Autocast<B>>>>),
 }
 
 pub struct Model<B: Backend> {
@@ -51,7 +51,7 @@ impl<B: Backend + Clone> Model<B> {
     /// The end of every C-ABI call on this model, in one place.
     ///
     /// First the closing sync ([`crate::settled`]), skipped while the trainer
-    /// holds a timed-out step ([`Trainer::pending_settle`]): its own next-call
+    /// holds a timed-out step ([`GptTrainerExt::pending_settle`]): its own next-call
     /// settle must see what the device still owes, and a raw sync here could
     /// consume a one-shot deferred fault the marker is waiting to poison on, or
     /// add a second wait toward the three-in-a-row device loss.
@@ -69,7 +69,7 @@ impl<B: Backend + Clone> Model<B> {
         context: &str,
         result: Result<T, String>,
     ) -> Result<T, String> {
-        let closed = if self.trainer().is_some_and(Trainer::pending_settle) {
+        let closed = if self.trainer().is_some_and(GptTrainerExt::pending_settle) {
             result
         } else {
             crate::settled(context, &self.backend, result)
@@ -86,7 +86,7 @@ impl<B: Backend + Clone> Model<B> {
         }
     }
 
-    pub fn trainer(&self) -> Option<&Trainer<Autocast<B>>> {
+    pub fn trainer(&self) -> Option<&Trainer<GptStepProvider<Autocast<B>>>> {
         match &self.weights {
             Weights::Training(t) => Some(t),
             Weights::Resident(_) => None,
@@ -104,7 +104,10 @@ impl<B: Backend + Clone> Model<B> {
                 if t.state() == TrainState::Poisoned {
                     return Err(OjasError::Poisoned);
                 }
-                Ok(t.params().map(|(_, value)| value.clone()).collect())
+                Ok(t.provider()
+                    .params()
+                    .map(|(_, value)| value.clone())
+                    .collect())
             }
         }
     }

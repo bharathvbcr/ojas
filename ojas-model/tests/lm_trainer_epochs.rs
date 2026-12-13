@@ -24,13 +24,13 @@ use ojas_model::qwen35::adapters::BaseIdentity;
 use ojas_model::qwen35::lm_objective::{NextToken, WindowBatch};
 use ojas_model::qwen35::{DeviceHooks, LoraInit, OpenConfig, TapeStepProvider};
 use ojas_model::{ActivationCheckpoint, DEFAULT_CE_CHUNK};
-use ojas_train::lappi::recipe::OptimizerRecipe;
-use ojas_train::lappi::run_control::{MonotonicClock, WallClockCap};
-use ojas_train::lappi::schedule::LrSchedule;
-use ojas_train::lappi::step::StepProvider;
-use ojas_train::lappi::trainer::{
-    train, train_epochs, CheckpointPolicy, EpochSource, Hooks, ResumeState, TrainConfig,
-    TrainError, TrainResult,
+use ojas_train::recipe::OptimizerRecipe;
+use ojas_train::run_control::{MonotonicClock, WallClockCap};
+use ojas_train::schedule::LrSchedule;
+use ojas_train::step::StepProvider;
+use ojas_train::trainer::{
+    CheckpointPolicy, EpochSource, Hooks, NonFinitePolicy, ResumeState, TrainConfig, TrainError,
+    TrainResult, Trainer,
 };
 use qwen35_common::lora::*;
 use qwen35_common::*;
@@ -100,11 +100,7 @@ fn config_for(dir: &Path, epochs: u64, seed: u64) -> TrainConfig {
         schedule: LrSchedule::new(5e-3, EPOCH_LEN * epochs, 2, 5e-4).unwrap(),
         cap: WallClockCap::new(3600.0).unwrap(),
         grad_accum: 1,
-        optimizer: OptimizerRecipe {
-            lr: 5e-3,
-            beta2: 0.999,
-            lower_layers: None,
-        },
+        optimizer: OptimizerRecipe::adamw(5e-3),
         max_grad_norm: 1.0,
         epoch: 0,
         epochs,
@@ -114,6 +110,9 @@ fn config_for(dir: &Path, epochs: u64, seed: u64) -> TrainConfig {
             every: 1,
         }),
         eta: None,
+        on_nonfinite: NonFinitePolicy::Abort,
+        tokenizer_hash: [0; 32],
+        git_sha: [0; 20],
     }
 }
 
@@ -139,8 +138,7 @@ fn run_epochs(
     kill: Option<(u64, u64)>,
     resume: Option<ResumeState>,
 ) -> Result<TrainResult, TrainError> {
-    train_epochs(
-        p,
+    Trainer::new(p, cfg.clone()).train_epochs(
         &mut NextToken::new(1).unwrap(),
         |epoch| {
             let batches: Vec<Result<WindowBatch, TrainError>> = epoch_batches(epoch)
@@ -158,7 +156,6 @@ fn run_epochs(
                 count: EPOCH_LEN,
             })
         },
-        cfg,
         &MonotonicClock::new(),
         resume,
         &mut Hooks::default(),
@@ -300,16 +297,15 @@ fn a_resume_from_an_epoch_end_checkpoint_equals_the_uninterrupted_run() {
 
     let cfg = config_for(&b.0, 3, SEED);
     let mut first = open();
-    let head = train(
-        &mut first,
-        &mut NextToken::new(1).unwrap(),
-        epoch_batches(0),
-        &cfg,
-        &MonotonicClock::new(),
-        None,
-        &mut Hooks::default(),
-    )
-    .unwrap_or_else(|e| panic!("train: {e}"));
+    let head = Trainer::new(&mut first, cfg.clone())
+        .train(
+            &mut NextToken::new(1).unwrap(),
+            epoch_batches(0),
+            &MonotonicClock::new(),
+            None,
+            &mut Hooks::default(),
+        )
+        .unwrap_or_else(|e| panic!("train: {e}"));
     let state = ResumeState::read(head.final_checkpoint.as_ref().unwrap()).unwrap();
     assert_eq!((state.epoch, state.next_index), (0, EPOCH_LEN));
     drop(first);

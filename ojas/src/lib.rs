@@ -1,8 +1,7 @@
 //! Curated umbrella facade for the `ojas` training framework.
 //!
 //! Import [`prelude`] (`use ojas::prelude::*;`) to bring all backend traits, tensors, budgets, CPU
-//! execution, autograd, model training, data loading, IO, and disambiguated
-//! config/schedule aliases into scope in a single line:
+//! execution, autograd, unified model training, data loading, and IO into scope in a single line:
 //!
 //! ```rust
 //! use ojas::prelude::*;
@@ -20,18 +19,6 @@
 //! lightweight callers do not pull in GPU dependencies by default.
 
 #![forbid(unsafe_code)]
-
-/// Nanolab trainer configuration (`ojas_model::TrainConfig`).
-pub type NanolabTrainConfig = ojas_model::TrainConfig;
-
-/// Lappi trainer configuration (`ojas_train::lappi::trainer::TrainConfig`).
-pub type LappiTrainConfig = ojas_train::lappi::trainer::TrainConfig;
-
-/// Nanolab learning-rate schedule (`ojas_cpu::LrSchedule`).
-pub type NanolabLrSchedule = ojas_cpu::LrSchedule;
-
-/// Lappi learning-rate schedule (`ojas_train::lappi::schedule::LrSchedule`).
-pub type LappiLrSchedule = ojas_train::lappi::schedule::LrSchedule;
 
 /// Safetensors archive reader (`ojas_io::SafeTensors`).
 pub type SafeTensors<'a> = ojas_io::SafeTensors<'a>;
@@ -60,11 +47,10 @@ pub mod autograd {
     };
 }
 
-/// Curated CPU reference backend, learning-rate schedules, and hybrid optimizer helpers.
+/// Curated CPU reference backend and hybrid optimizer helpers.
 pub mod cpu {
     pub use ojas_cpu::{
-        clip_grads, mean_micrograds, optim_group, scaled_lr, CosineSchedule, CpuBackend,
-        GradAccumulator, HybridOptimizer, HybridParam, LrSchedule, OptimGroup, WsdSchedule,
+        clip_grads, mean_micrograds, CpuBackend, GradAccumulator, HybridOptimizer, HybridParam,
     };
 }
 
@@ -76,6 +62,12 @@ pub mod data {
         ImageSet, Normalization, SamplerConfig, SamplerRngState, TokenBin, TokenWidth,
     };
 }
+
+/// Device probing and backend selection helpers (`ojas-device`).
+pub use ojas_device as device;
+
+/// Text generation and KV-cache inference (`ojas-infer`).
+pub use ojas_infer as infer;
 
 /// Curated safetensors, checkpoint v1, JSON, NPY, and SHA-256 IO APIs.
 pub mod io {
@@ -89,21 +81,20 @@ pub mod io {
     };
 }
 
-/// Curated nanolab GPT, Qwen3.5, LoRA, graph, and trainer APIs.
+/// Curated nanolab GPT, Qwen3.5, LoRA, graph, and GPT step-provider APIs.
 pub mod model {
     pub use ojas_model::{
         bind, block, block_with, causal_attention, forward_hidden, forward_logits, forward_loss,
-        image_mlp, init_params, load_model, load_params, load_spec, lora, param_bytes, param_count,
-        param_table, preflight, qwen35, ActivationCheckpoint, BlockOut, BlockParams, Eval, Graph,
-        Init, ModelParams, ModelSpec, MomentsRef, NonFinitePolicy, ParamInfo, Rope, SaveError,
-        SavePoll, StepReport, TrainConfig, TrainState, Trainer,
+        gpt_train_config, gpt_trainer, image_mlp, init_params, load_model, load_params, load_spec,
+        lora, param_bytes, param_count, param_table, preflight, qwen35, resume_gpt_trainer,
+        ActivationCheckpoint, BlockOut, BlockParams, Eval, GptProviderConfig, GptStepProvider,
+        GptTrainerExt, Graph, Init, ModelParams, ModelSpec, MomentsRef, NonFinitePolicy, ParamInfo,
+        Rope, SaveError, SavePoll, StepReport, TrainConfig, TrainState, Trainer,
     };
 }
 
-/// Curated Lappi training loop, schedules, recipes, and SHA-256 helpers.
-pub mod train {
-    pub use ojas_train::{lappi, prelude, sha256};
-}
+/// Unified training engine, learning-rate schedules, optimizer recipes, and SHA-256 helpers.
+pub use ojas_train as train;
 
 /// Optional portable GPU backend (`wgpu` feature).
 #[cfg(feature = "wgpu")]
@@ -119,29 +110,27 @@ pub use ojas_hip as hip;
 
 /// Unified prelude for researchers and application code.
 ///
-/// Brings all backend traits, tensors, budgets, CPU backend, autograd, model
-/// training, data loading, IO, and disambiguated config/schedule aliases into
-/// scope without name collisions.
+/// Brings all backend traits, tensors, budgets, CPU backend, autograd, unified
+/// model training, data loading, and IO into scope without name collisions.
 pub mod prelude {
-    pub use crate::{
-        LappiLrSchedule, LappiTrainConfig, NanolabLrSchedule, NanolabTrainConfig, SafeTensors,
-        StepAdamWHyper,
-    };
+    pub use crate::{SafeTensors, StepAdamWHyper};
     pub use ojas_autograd::prelude::*;
     pub use ojas_core::prelude::*;
-    pub use ojas_cpu::{
-        CosineSchedule, CpuBackend, GradAccumulator, HybridOptimizer, HybridParam, OptimGroup,
-        WsdSchedule,
-    };
+    pub use ojas_cpu::{CpuBackend, GradAccumulator, HybridOptimizer, HybridParam};
     pub use ojas_data::{Batch, BatchSampler, Bpe, CounterRng, DataError, SamplerConfig, TokenBin};
     pub use ojas_io::{
         read_checkpoint, write_checkpoint, CheckpointView, IoError, SafeTensorsWriter,
     };
     pub use ojas_model::{
-        init_params, load_model, load_params, load_spec, ActivationCheckpoint, Eval, Graph,
-        ModelParams, ModelSpec, NonFinitePolicy, StepReport, TrainState, Trainer,
+        gpt_train_config, gpt_trainer, init_params, load_model, load_params, load_spec,
+        resume_gpt_trainer, ActivationCheckpoint, Eval, GptProviderConfig, GptStepProvider,
+        GptTrainerExt, Graph, ModelParams, ModelSpec, StepReport,
     };
-    pub use ojas_train::lappi::recipe::OptimizerRecipe;
-    pub use ojas_train::lappi::step::{ParamSpec, StepError, StepProvider};
-    pub use ojas_train::lappi::trainer::{Progress, StepRecord, TrainError, TrainResult};
+    pub use ojas_train::recipe::{OptimGroup, OptimizerRecipe};
+    pub use ojas_train::schedule::{Decay, LrSchedule};
+    pub use ojas_train::step::{ParamSpec, StepError, StepProvider};
+    pub use ojas_train::trainer::{
+        NonFinitePolicy, Progress, StepRecord, TrainConfig, TrainError, TrainResult, TrainState,
+        Trainer,
+    };
 }

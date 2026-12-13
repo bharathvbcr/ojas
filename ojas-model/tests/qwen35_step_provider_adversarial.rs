@@ -23,7 +23,7 @@ use ojas_io::sha256::open_sha256_hex;
 use ojas_model::qwen35::adapters::BaseIdentity;
 use ojas_model::qwen35::{DeviceHooks, LoraInit, OpenConfig, TapeStepProvider};
 use ojas_model::{ActivationCheckpoint, DEFAULT_CE_CHUNK};
-use ojas_train::lappi::step::{
+use ojas_train::step::{
     AdamWHyper, BankMode, CheckpointContext, RowTargets, SequenceJob, StepError, StepProvider,
 };
 use qwen35_common::lora::*;

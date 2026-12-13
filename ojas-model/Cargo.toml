@@ -14,18 +14,18 @@ path = "src/bin/ojas_quant_base.rs"
 
 [dependencies]
 ojas-core = { path = "../ojas-core" }
-ojas-cpu = { path = "../ojas-cpu" }
 ojas-autograd = { path = "../ojas-autograd" }
 ojas-io = { path = "../ojas-io" }
 ojas-data = { path = "../ojas-data" }
 # Free disk space before a checkpoint save (`statfs`/`statvfs`).
 ojas-device = { path = "../ojas-device" }
-# The `StepProvider` the Qwen3.5 Tape tower implements (`qwen35::step_provider`).
+# Unified `StepProvider`, `Trainer`, `LrSchedule`, and `OptimGroup`.
 ojas-train = { path = "../ojas-train" }
 # SplitMix64, the seeded one-pass order of the fine-tune data plan (`qwen35::lm_plan`); depends on ojas-core only.
 ojas-kernels = { path = "../ojas-kernels" }
 
 [dev-dependencies]
+ojas-cpu = { path = "../ojas-cpu" }
 ojas-oracle = { path = "../ojas-oracle" }
 ojas-test-support = { path = "../ojas-test-support" }
 ojas-wgpu = { path = "../ojas-wgpu" }

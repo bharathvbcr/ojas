@@ -14,9 +14,13 @@ use std::sync::{Mutex, MutexGuard};
 
 use common::{bits, token_bin, TempDir};
 use ojas_core::{Backend, Budget, Numerics};
-use ojas_cpu::{CosineSchedule, CpuBackend, LrSchedule};
-use ojas_model::{init_params, ModelSpec, MomentsRef, TrainConfig, Trainer};
+use ojas_cpu::CpuBackend;
+use ojas_model::{
+    gpt_train_config, gpt_trainer, init_params, resume_gpt_trainer, GptProviderConfig,
+    GptStepProvider, GptTrainerExt, ModelSpec, MomentsRef, TrainConfig, Trainer,
+};
 use ojas_test_support::skip::{open_or_skip, Gpu};
+use ojas_train::schedule::LrSchedule;
 
 const STEPS: usize = 5;
 const TOL: f32 = 1e-4;
@@ -27,9 +31,12 @@ fn serial() -> MutexGuard<'static, ()> {
     SERIAL.lock().unwrap_or_else(|p| p.into_inner())
 }
 
-fn config() -> TrainConfig {
-    let schedule = LrSchedule::Cosine(CosineSchedule::new(2, 40).unwrap());
-    TrainConfig::nanolab(2, 32, 2, 1337, schedule)
+fn config() -> (GptProviderConfig, TrainConfig) {
+    let schedule = LrSchedule::cosine(2, 40).unwrap();
+    (
+        GptProviderConfig::new(2, 32),
+        gpt_train_config(2, 1337, schedule),
+    )
 }
 
 /// Per-step `(loss, readbacks)` of the tiny spec on `backend`.
@@ -37,11 +44,12 @@ fn run<B: Backend>(backend: B) -> Vec<(f32, u64)> {
     let spec = ModelSpec::tiny();
     let params = init_params(&spec, 5, &Budget::new(1 << 30)).unwrap();
     let (_tmp, bin) = token_bin(20_000, 256);
-    let mut t = Trainer::new(backend, spec, &params, bin, config()).unwrap();
+    let (p_cfg, t_cfg) = config();
+    let mut t = gpt_trainer(backend, spec, &params, bin, p_cfg, t_cfg).unwrap();
     (0..STEPS)
         .map(|_| {
             let before = t.backend().budget().device_readbacks().0;
-            let r = t.step().unwrap();
+            let r = t.step_sampled().unwrap();
             let after = t.backend().budget().device_readbacks().0;
             (r.loss, after - before)
         })
@@ -87,10 +95,10 @@ fn metal_tiny_five_steps_match_cpu() {
 
 /// Every parameter's and moment's values, read back through the trainer's
 /// backend.
-fn state<B: Backend>(t: &Trainer<B>) -> Vec<Vec<u32>> {
+fn state<B: Backend>(t: &Trainer<GptStepProvider<B>>) -> Vec<Vec<u32>> {
     let b = t.backend();
     let mut out = Vec::new();
-    for (info, value) in t.params() {
+    for (info, value) in t.provider().params() {
         out.push(bits(b, value));
         match t.moments(&info.name).unwrap() {
             MomentsRef::Muon { momentum } => out.push(bits(b, momentum)),
@@ -110,16 +118,23 @@ fn g9<B: Backend>(name: &str, open: impl Fn() -> B) {
     let params = init_params(&spec, 5, &Budget::new(1 << 30)).unwrap();
     let (tmp, bin) = token_bin(20_000, 256);
     let reopen = || tmp.reopen();
-    let mut straight = Trainer::new(open(), spec, &params, bin, config()).unwrap();
-    let want: Vec<f32> = (0..40).map(|_| straight.step().unwrap().loss).collect();
+    let (p_cfg, t_cfg) = config();
+    let mut straight = gpt_trainer(open(), spec, &params, bin, p_cfg, t_cfg).unwrap();
+    let want: Vec<f32> = (0..40)
+        .map(|_| straight.step_sampled().unwrap().loss)
+        .collect();
 
     let dir = TempDir::new();
-    let mut first = Trainer::new(open(), spec, &params, reopen(), config()).unwrap();
-    let mut got: Vec<f32> = (0..20).map(|_| first.step().unwrap().loss).collect();
+    let (p_cfg, t_cfg) = config();
+    let mut first = gpt_trainer(open(), spec, &params, reopen(), p_cfg, t_cfg).unwrap();
+    let mut got: Vec<f32> = (0..20)
+        .map(|_| first.step_sampled().unwrap().loss)
+        .collect();
     first.save(&dir.ckpt()).unwrap();
     drop(first);
-    let mut resumed = Trainer::resume_from(open(), &dir.ckpt(), reopen(), config()).unwrap();
-    got.extend((0..20).map(|_| resumed.step().unwrap().loss));
+    let (p_cfg, t_cfg) = config();
+    let mut resumed = resume_gpt_trainer(open(), &dir.ckpt(), reopen(), p_cfg, t_cfg).unwrap();
+    got.extend((0..20).map(|_| resumed.step_sampled().unwrap().loss));
 
     let loss_d = ojas_test_support::close::max_abs_err(&format!("{name} G9 loss"), &got, &want);
     let loss_bitwise = got

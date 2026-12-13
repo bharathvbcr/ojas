@@ -30,6 +30,37 @@ pub const MAX_GRAD_NORM: f64 = 1.0;
 /// `torch.nn.utils.clip_grad_norm_`'s guard in `max_norm / (total_norm + 1e-6)`.
 pub const CLIP_EPS: f64 = 1e-6;
 
+/// Muon decoupled weight decay. Nanolab `weight_decay` default, 2-D only.
+pub const MUON_WEIGHT_DECAY: f64 = 0.1;
+
+/// AdamW weight decay on embeddings and vectors in the Muon hybrid.
+pub const ADAM_HYBRID_WEIGHT_DECAY: f64 = 0.0;
+
+/// Nanolab `muon_momentum` default used by this hybrid step.
+pub const MUON_MOMENTUM: f64 = 0.99;
+
+/// Which optimizer owns a parameter in the Muon+AdamW hybrid split.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OptimGroup {
+    /// Hidden matrix. Muon NS5, weight decay [`MUON_WEIGHT_DECAY`].
+    MuonMatrix,
+    /// Token embedding or tied head. AdamW, weight decay 0.
+    AdamEmbedding,
+    /// Bias, norm scale, or any other vector. AdamW, weight decay 0.
+    AdamVector,
+}
+
+/// `embedding` wins over rank: an embedding matrix does not go to Muon.
+pub fn optim_group(ndim: usize, embedding: bool) -> OptimGroup {
+    if embedding {
+        OptimGroup::AdamEmbedding
+    } else if ndim >= 2 {
+        OptimGroup::MuonMatrix
+    } else {
+        OptimGroup::AdamVector
+    }
+}
+
 /// The layer-wise learning-rate split (`--lower-layers-n`, `--lower-layers-lr-scale`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LowerLayers {
@@ -37,17 +68,54 @@ pub struct LowerLayers {
     pub lr_scale: f64,
 }
 
-/// The optimizer half of an FT recipe.
+/// The optimizer half of a training recipe.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OptimizerRecipe {
     pub lr: f64,
     pub beta2: f64,
     pub lower_layers: Option<LowerLayers>,
+    /// Optional Muon matrix peak learning rate for Muon+AdamW hybrid training.
+    /// `None` selects pure AdamW at `lr`; `Some(matrix_lr)` selects hybrid Muon+AdamW
+    /// with `matrix_lr` on 2-D hidden matrices and `lr` on embeddings and vectors.
+    pub matrix_lr: Option<f64>,
 }
 
 impl OptimizerRecipe {
+    /// Standard AdamW recipe at `lr` with default `beta2 = 0.999` and no layer split.
+    pub fn adamw(lr: f64) -> Self {
+        Self {
+            lr,
+            beta2: DEFAULT_BETA2,
+            lower_layers: None,
+            matrix_lr: None,
+        }
+    }
+
+    /// Hybrid Muon+AdamW recipe: `matrix_lr` for hidden matrices, `adam_lr` for embeddings and
+    /// vectors, nanolab AdamW `beta2 = 0.95`.
+    pub fn hybrid(matrix_lr: f64, adam_lr: f64) -> Self {
+        Self {
+            lr: adam_lr,
+            beta2: 0.95,
+            lower_layers: None,
+            matrix_lr: Some(matrix_lr),
+        }
+    }
+
     pub fn validate(&self) -> Result<(), StepError> {
-        if !(self.lr.is_finite() && self.lr > 0.0) {
+        if let Some(mlr) = self.matrix_lr {
+            if !(mlr.is_finite() && mlr >= 0.0) {
+                return Err(StepError::Contract(format!(
+                    "matrix_lr must be non-negative and finite, got {mlr}"
+                )));
+            }
+            if !(self.lr.is_finite() && self.lr >= 0.0) {
+                return Err(StepError::Contract(format!(
+                    "lr must be non-negative and finite, got {}",
+                    self.lr
+                )));
+            }
+        } else if !(self.lr.is_finite() && self.lr > 0.0) {
             return Err(StepError::Contract(format!(
                 "lr must be positive and finite, got {}",
                 self.lr

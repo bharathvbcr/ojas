@@ -16,6 +16,7 @@ ojas-device = { path = "../ojas-device" }
 ojas-infer = { path = "../ojas-infer" }
 ojas-io = { path = "../ojas-io" }
 ojas-model = { path = "../ojas-model" }
+ojas-train = { path = "../ojas-train" }
 ojas-wgpu = { path = "../ojas-wgpu" }
 
 [dev-dependencies]

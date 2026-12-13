@@ -29,9 +29,12 @@ use std::time::{Duration, Instant};
 use super::*;
 use crate::link::Reply;
 use ojas_core::{AdamWConfig, BackendFloat, MuonNs5Config};
-use ojas_cpu::{CosineSchedule, LrSchedule};
 use ojas_data::TokenBin;
-use ojas_model::{init_params, ModelSpec, MomentsRef, TrainConfig, TrainState, Trainer};
+use ojas_model::{
+    gpt_train_config, gpt_trainer, init_params, GptProviderConfig, GptStepProvider, GptTrainerExt,
+    ModelSpec, MomentsRef, TrainState, Trainer,
+};
+use ojas_train::schedule::LrSchedule;
 
 /// GPU time a calibrated chain takes at the least: 150 times the 1 ms floor.
 const MIN_CHAIN_MS: u128 = 150;
@@ -432,7 +435,7 @@ fn an_in_place_op_whose_wait_times_out_is_ok_and_lands_exactly_once() {
 // ------------------------------------------------ a Trainer over a held timeout
 
 /// Parameters and moments of `t`, bit for bit, read back through its backend.
-fn trainer_bits(t: &Trainer<MetalBackend>) -> Vec<Vec<u32>> {
+fn trainer_bits(t: &Trainer<GptStepProvider<MetalBackend>>) -> Vec<Vec<u32>> {
     let b = t.backend();
     let read = |x: &Tensor| -> Vec<u32> {
         b.download(x)
@@ -444,7 +447,7 @@ fn trainer_bits(t: &Trainer<MetalBackend>) -> Vec<Vec<u32>> {
             .collect()
     };
     let mut out = Vec::new();
-    for (info, value) in t.params() {
+    for (info, value) in t.provider().params() {
         out.push(read(value));
         match t.moments(&info.name).expect("moments") {
             MomentsRef::Muon { momentum } => out.push(read(momentum)),
@@ -456,21 +459,22 @@ fn trainer_bits(t: &Trainer<MetalBackend>) -> Vec<Vec<u32>> {
 }
 
 /// A tiny trainer on a fresh Metal backend over the token file `bin`.
-fn tiny_trainer(bin: &std::path::Path) -> Trainer<MetalBackend> {
+fn tiny_trainer(bin: &std::path::Path) -> Trainer<GptStepProvider<MetalBackend>> {
     let spec = ModelSpec::tiny();
     let params = init_params(&spec, 5, &host()).expect("init");
-    let schedule = LrSchedule::Cosine(CosineSchedule::new(2, 40).expect("schedule"));
-    let cfg = TrainConfig::nanolab(2, 32, 1, 1337, schedule);
+    let schedule = LrSchedule::cosine(2, 40).expect("schedule");
+    let train_cfg = gpt_train_config(1, 1337, schedule);
+    let provider_cfg = GptProviderConfig::new(2, 32);
     let backend = MetalBackend::new(Budget::new(1 << 30)).expect("Metal device");
     let bin = TokenBin::open_headerless(bin).expect("token bin");
-    Trainer::new(backend, spec, &params, bin, cfg).expect("trainer")
+    gpt_trainer(backend, spec, &params, bin, provider_cfg, train_cfg).expect("trainer")
 }
 
 /// `n` clean steps on a fresh backend.
 fn clean_run(bin: &std::path::Path, n: usize) -> Vec<Vec<u32>> {
     let mut t = tiny_trainer(bin);
     for _ in 0..n {
-        t.step().expect("clean step");
+        t.step_sampled().expect("clean step");
     }
     trainer_bits(&t)
 }
@@ -513,13 +517,13 @@ fn a_held_step_timeout_on_metal_commits_the_step_and_the_trainer_stays_usable() 
         ),
         Reply::Done
     ));
-    let err = t.step().unwrap_err();
+    let err = t.step_sampled().unwrap_err();
     assert!(matches!(err, OjasError::WaitTimeout { .. }), "{err:?}");
     assert_eq!(t.state(), TrainState::Ready);
     assert!(t.pending_settle());
     assert_eq!(t.step_count(), 1, "the timed-out step did not commit");
 
-    let report = t.step().expect("the next step settles and runs");
+    let report = t.step_sampled().expect("the next step settles and runs");
     assert_eq!(report.step, 2);
     assert!(!t.pending_settle());
     let ckpt = dir.join("ckpt");

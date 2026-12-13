@@ -20,15 +20,13 @@ use ojas_autograd::Tape;
 use ojas_core::{
     Autocast, AutocastMode, Backend, Budget, Ns5Precision, Numerics, OjasError, Tensor,
 };
-use ojas_cpu::{
-    CosineSchedule, CpuBackend, LrSchedule, WsdSchedule, COSINE_FLOOR_FRAC, MUON_MOMENTUM,
-    MUON_WEIGHT_DECAY,
-};
+use ojas_cpu::CpuBackend;
 use ojas_data::TokenBin;
 use ojas_io::SafeTensors;
 use ojas_model::{
-    bind, forward_logits, forward_loss, load_model, param_table, ActivationCheckpoint::Off, Eval,
-    Init, ModelSpec, Rope, StepReport, TrainConfig, Trainer, DEFAULT_CE_CHUNK,
+    bind, forward_logits, forward_loss, gpt_train_config, gpt_trainer, load_model, param_table,
+    ActivationCheckpoint::Off, Eval, GptProviderConfig, GptTrainerExt, Init, ModelSpec, Rope,
+    StepReport, TrainConfig, DEFAULT_CE_CHUNK,
 };
 use ojas_oracle::golden::{
     tiny_init, tiny_trace, GradsAt, HostTensor, Ns5, TensorSet, TokenBatch, TrainSetup, TINY_DIR,
@@ -37,6 +35,8 @@ use ojas_oracle::parity::{self, Gates, ParityModel};
 use ojas_oracle::spec::{expected_params, tiny_spec, Group};
 use ojas_oracle::variants::{variant, Variant};
 use ojas_test_support::skip::{open_or_skip, Gpu};
+use ojas_train::recipe::{OptimizerRecipe, MUON_MOMENTUM, MUON_WEIGHT_DECAY};
+use ojas_train::schedule::{LrSchedule, COSINE_FLOOR_FRAC};
 
 /// Device tests share one GPU and one lock, so they run one at a time.
 static SERIAL: Mutex<()> = Mutex::new(());
@@ -117,7 +117,7 @@ fn ids(batch: &TokenBatch, budget: &Budget) -> Result<(Tensor, Tensor), OjasErro
 
 /// A trainer config from the fixture's nanolab `Config`, refusing any
 /// constant this crate's optimizer does not use.
-fn train_config(setup: &TrainSetup) -> Result<TrainConfig, OjasError> {
+fn train_config(setup: &TrainSetup) -> Result<(GptProviderConfig, TrainConfig), OjasError> {
     let same = |what: &str, got: f64, want: f64| {
         if got == want {
             Ok(())
@@ -136,31 +136,26 @@ fn train_config(setup: &TrainSetup) -> Result<TrainConfig, OjasError> {
     same("lr_floor_frac", setup.lr_floor_frac, COSINE_FLOOR_FRAC)?;
     let (warmup, total) = (setup.warmup_steps as u64, setup.total_steps as u64);
     let schedule = match setup.schedule.as_str() {
-        "cosine" => LrSchedule::Cosine(CosineSchedule::new(warmup, total)?),
-        "wsd" => LrSchedule::Wsd(WsdSchedule::new(warmup, total, setup.wsd_decay_frac)?),
+        "cosine" => LrSchedule::cosine(warmup, total)?,
+        "wsd" => LrSchedule::wsd(warmup, total, setup.wsd_decay_frac)?,
         other => return Err(refuse(format!("schedule {other}"))),
     };
-    let mut cfg = TrainConfig::nanolab(
-        setup.batch,
-        setup.seq_len,
-        setup.accum,
-        setup.seed,
-        schedule,
-    );
-    cfg.matrix_lr = setup.matrix_lr;
-    cfg.adam_lr = setup.lr;
-    cfg.muon_ns5 = match setup.ns5 {
+    let mut provider_cfg = GptProviderConfig::new(setup.batch, setup.seq_len);
+    provider_cfg.muon_ns5 = match setup.ns5 {
         Ns5::F32 => Ns5Precision::F32,
         Ns5::Bf16 => Ns5Precision::Bf16,
     };
-    cfg.grad_clip = setup.grad_clip as f32;
-    if f64::from(cfg.grad_clip) != setup.grad_clip {
+    let mut cfg = gpt_train_config(setup.accum, setup.seed, schedule);
+    cfg.optimizer = OptimizerRecipe::hybrid(setup.matrix_lr, setup.lr);
+    let grad_clip = setup.grad_clip as f32;
+    if f64::from(grad_clip) != setup.grad_clip {
         return Err(refuse(format!(
             "grad_clip {} is not an f32",
             setup.grad_clip
         )));
     }
-    Ok(cfg)
+    cfg.max_grad_norm = f64::from(grad_clip);
+    Ok((provider_cfg, cfg))
 }
 
 /// The oracle's spec as this crate's, field for field. Destructured, so a
@@ -329,18 +324,18 @@ impl<B: Backend> ParityModel for Device<B> {
         steps: usize,
     ) -> Result<(Vec<f64>, TensorSet), OjasError> {
         let spec = self.spec;
-        let cfg = train_config(setup)?;
+        let (provider_cfg, cfg) = train_config(setup)?;
         let host = params_of(&spec, params, &Budget::new(1 << 30))?;
         let bin = TokenBin::open_headerless(&setup.token_bin)
             .map_err(|e| refuse(format!("token bin: {e}")))?;
-        let mut t = Trainer::new((self.open)()?, spec, &host, bin, cfg)?;
+        let mut t = gpt_trainer((self.open)()?, spec, &host, bin, provider_cfg, cfg)?;
         self.reports.clear();
         for _ in 0..steps {
-            self.reports.push(t.step()?);
+            self.reports.push(t.step_sampled()?);
         }
         let losses = self.reports.iter().map(|r| f64::from(r.loss)).collect();
         let mut out = Vec::new();
-        for (info, value) in t.params() {
+        for (info, value) in t.provider().params() {
             out.push(HostTensor {
                 name: info.name.clone(),
                 shape: info.shape.clone(),
@@ -452,13 +447,13 @@ fn autocast_losses(mode: AutocastMode) -> Vec<f64> {
     let init = tiny_init().unwrap();
     let fx = tiny_trace(Ns5::F32).unwrap();
     let spec = ModelSpec::tiny();
-    let mut cfg = train_config(&fx.train).unwrap();
-    cfg.autocast = mode;
+    let (mut provider_cfg, cfg) = train_config(&fx.train).unwrap();
+    provider_cfg.autocast = mode;
     let host = params_of(&spec, &init.params, &Budget::new(1 << 30)).unwrap();
     let bin = TokenBin::open_headerless(&fx.train.token_bin).unwrap();
-    let mut t = Trainer::new(Autocast::new(exact()), spec, &host, bin, cfg).unwrap();
+    let mut t = gpt_trainer(Autocast::new(exact()), spec, &host, bin, provider_cfg, cfg).unwrap();
     (0..fx.steps)
-        .map(|_| f64::from(t.step().unwrap().loss))
+        .map(|_| f64::from(t.step_sampled().unwrap().loss))
         .collect()
 }
 
@@ -782,7 +777,7 @@ fn the_names_table_matches_the_oracles_restatement_of_the_design() {
             _ => false,
         };
         assert!(init_same, "{}: {:?} vs {:?}", row.name, ours.init, row.init);
-        let muon = ours.group == ojas_cpu::OptimGroup::MuonMatrix;
+        let muon = ours.group == ojas_train::recipe::OptimGroup::MuonMatrix;
         assert_eq!(muon, row.group == Group::Muon, "{}", row.name);
     }
 }

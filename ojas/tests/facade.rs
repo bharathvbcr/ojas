@@ -43,26 +43,25 @@ fn handbook_hello_tensor_compiles_and_runs_with_facade_prelude() {
 fn handbook_first_training_step_compiles_and_runs_with_facade_prelude() {
     use ojas::prelude::*;
 
-    let schedule = NanolabLrSchedule::Cosine(CosineSchedule::new(2, 40).unwrap());
-    let cfg = NanolabTrainConfig::nanolab(2, 32, 2, 1337, schedule);
+    let schedule = LrSchedule::cosine(2, 40).unwrap();
+    let pcfg = GptProviderConfig::new(2, 32);
+    let cfg = gpt_train_config(2, 1337, schedule);
     let params = init_params(&ModelSpec::tiny(), 7, &Budget::new(1 << 30)).unwrap();
     let backend = CpuBackend::new(Budget::new(1 << 30)).with_numerics(Numerics::Exact);
     let (path, bin) = write_temp_tokens(20_000, 256);
-    let mut t = Trainer::new(backend, ModelSpec::tiny(), &params, bin, cfg).unwrap();
-    let report = t.step().unwrap();
+    let mut t = gpt_trainer(backend, ModelSpec::tiny(), &params, bin, pcfg, cfg).unwrap();
+    let report = t.step_sampled().unwrap();
     let _ = std::fs::remove_file(path);
     assert!(report.loss.is_finite());
 }
 
 #[test]
-fn disambiguated_aliases_coexist_without_renames() {
+fn unified_training_types_coexist_without_renames() {
     use ojas::prelude::*;
 
-    let _nanolab_sched: NanolabLrSchedule =
-        NanolabLrSchedule::Cosine(CosineSchedule::new(1, 10).unwrap());
-    let _lappi_sched: Option<LappiLrSchedule> = None;
-    let _nanolab_cfg: Option<NanolabTrainConfig> = None;
-    let _lappi_cfg: Option<LappiTrainConfig> = None;
+    let _cos_sched: LrSchedule = LrSchedule::cosine(1, 10).unwrap();
+    let _abs_sched: LrSchedule = LrSchedule::new(1e-3, 10, 1, 1e-4).unwrap();
+    let _cfg: Option<TrainConfig> = None;
     let _st: Option<SafeTensors<'static>> = None;
 
     let adamw_cfg = AdamWConfig::nanolab(1e-3, 0.1);
@@ -111,7 +110,6 @@ fn all_per_crate_preludes_compile_and_work() {
         use ojas_cpu::prelude::*;
 
         let _cpu = CpuBackend::new(ojas_core::Budget::new(1 << 16));
-        let _sched = LrSchedule::Cosine(CosineSchedule::new(1, 10).unwrap());
     }
 
     {
@@ -136,6 +134,7 @@ fn all_per_crate_preludes_compile_and_work() {
         let spec = ModelSpec::tiny();
         let _ = init_params(&spec, 1, &ojas_core::Budget::new(1 << 24)).unwrap();
         let _: Option<TrainConfig> = None;
+        let _: Option<GptProviderConfig> = None;
     }
 
     {
@@ -157,5 +156,8 @@ fn facade_submodules_are_accessible() {
     let _ = ojas::io::parse_json("123").unwrap();
     let _ = ojas::data::CounterRng::new(7);
     let _ = ojas::train::sha256::sha256(b"facade");
+    let _ = ojas::train::schedule::LrSchedule::cosine(1, 10).unwrap();
+    let _: Option<ojas::device::DeviceInfo> = None;
+    let _: Option<ojas::infer::GenerateConfig> = None;
     ojas::autograd::gradients_match(&[1.0], &[1.0], 1e-6, 1e-6).unwrap();
 }

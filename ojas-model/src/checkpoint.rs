@@ -35,18 +35,19 @@ use std::io::BufWriter;
 use std::path::Path;
 
 use ojas_core::{Backend, CheckpointV1, DType, OjasError, OptimizerCheckpoint, Tensor};
-use ojas_cpu::OptimGroup;
 use ojas_data::{SamplerRngState, TokenBin};
 use ojas_io::{
     checkpoint_file_len, quote, read_checkpoint_from, recover_replaced_dir, replace_dir_with_if,
     safetensors_file_len, write_checkpoint, IoError, SafeTensors, SafeTensorsWriter, StDtype,
     TensorSpec,
 };
+use ojas_train::recipe::OptimGroup;
+use ojas_train::trainer::{TrainConfig, Trainer};
 
 use crate::json::flat_object;
 use crate::names::{param_table, ParamInfo};
 use crate::spec::{ModelSpec, SPEC_METADATA_KEY};
-use crate::trainer::{Moments, Slot, TrainConfig, Trainer};
+use crate::trainer::{GptProviderConfig, GptStepProvider, Moments, Slot};
 
 /// Weights file of a checkpoint directory.
 pub const MODEL_FILE: &str = "model.safetensors";
@@ -89,7 +90,7 @@ fn save_error(detail: String) -> OjasError {
     }
 }
 
-/// Why [`Trainer::save_polled`] wrote nothing.
+/// Why [`crate::GptTrainerExt::save_polled`] wrote nothing.
 #[derive(Debug)]
 pub enum SaveError {
     /// The target exists and is neither empty nor an earlier checkpoint
@@ -98,12 +99,12 @@ pub enum SaveError {
     /// The caller's poll returned this message between two tensors, or just
     /// before the swap. The old directory is intact and no stage is left.
     Cancelled(String),
-    /// Any other refusal or failure, as [`Trainer::save`] reports it.
+    /// Any other refusal or failure, as [`crate::GptTrainerExt::save`] reports it.
     Failed(OjasError),
 }
 
 impl SaveError {
-    /// The error as [`Trainer::save`] returns it.
+    /// The error as [`crate::GptTrainerExt::save`] returns it.
     pub fn into_ojas(self) -> OjasError {
         match self {
             SaveError::TargetRefused(detail) | SaveError::Cancelled(detail) => save_error(detail),
@@ -129,7 +130,7 @@ impl fmt::Display for SaveError {
 
 impl std::error::Error for SaveError {}
 
-/// The poll [`Trainer::save_polled`] makes between tensors: `Err` carries
+/// The poll [`crate::GptTrainerExt::save_polled`] makes between tensors: `Err` carries
 /// the caller's cancel message.
 pub type SavePoll<'a> = &'a mut dyn FnMut() -> Result<(), String>;
 
@@ -150,7 +151,7 @@ const FINDER_FILE: &str = ".DS_Store";
 /// directory holding only `.DS_Store` counts as empty. At most five entries
 /// are read.
 ///
-/// [`Trainer::save`] runs this under the replace lock, so no writer that
+/// [`crate::GptTrainerExt::save`] runs this under the replace lock, so no writer that
 /// takes that lock can change the directory between this check and the swap.
 pub fn check_save_target(dir: &Path) -> Result<(), String> {
     check_target_dir(dir, &[MODEL_FILE, OPTIM_FILE, STATE_FILE], STATE_FILE)
@@ -243,13 +244,18 @@ impl MomentNames {
 }
 
 /// The state file's `config`: the run id, the spec and the train config.
-fn state_config(run: &str, spec_json: &str, cfg: &TrainConfig) -> String {
+fn state_config(
+    run: &str,
+    spec_json: &str,
+    provider_cfg: &GptProviderConfig,
+    train_cfg: &TrainConfig,
+) -> String {
     format!(
         "{{\"format\":{},\"run\":{},\"spec\":{},\"train\":{}}}",
         quote(STATE_FORMAT),
         quote(run),
         quote(spec_json),
-        quote(&cfg.to_json())
+        quote(&provider_cfg.to_json(train_cfg))
     )
 }
 
@@ -509,49 +515,52 @@ fn write_tensors<B: Backend + ?Sized>(
     Ok(())
 }
 
-impl<B: Backend> Trainer<B> {
+/// Resume a unified [`Trainer<GptStepProvider<B>>`] from the Checkpoint v1
+/// directory `dir` written by [`crate::GptTrainerExt::save`].
+pub fn resume_gpt_trainer<B: Backend>(
+    backend: B,
+    dir: &Path,
+    bin: TokenBin,
+    provider_cfg: GptProviderConfig,
+    train_cfg: TrainConfig,
+) -> Result<Trainer<GptStepProvider<B>>, OjasError> {
+    let provider = GptStepProvider::resume_from(backend, dir, bin, provider_cfg, &train_cfg)?;
+    Ok(Trainer::new(provider, train_cfg))
+}
+
+impl<B: Backend> GptStepProvider<B> {
     /// Write the checkpoint directory `dir`, replacing an earlier one whole
-    /// (see the module docs). An existing `dir` is replaced only when it is
-    /// empty or holds `state.ojck` and nothing but the three checkpoint
-    /// files ([`check_save_target`]); any other directory is refused. A
-    /// [`crate::TrainState::Poisoned`] trainer is refused with
-    /// [`OjasError::Poisoned`]: its parameters are partly updated. A held
-    /// step timeout ([`Trainer::pending_settle`]) is settled first: a save
-    /// that cannot settle returns that error and writes nothing. On any
-    /// error `dir` is left as it was.
-    ///
-    /// Before anything is written, the free space on the filesystem that
-    /// stages `dir` ([`ojas_device::available_disk_bytes`] of its parent)
-    /// must cover the three files' exact lengths plus one mebibyte each (for
-    /// block rounding); the old directory stays until the swap,
-    /// so all of it is new space. Less, or a probe that fails, is refused
-    /// with nothing created.
-    pub fn save(&self, dir: &Path) -> Result<(), OjasError> {
-        self.save_with_free_space(dir, ojas_device::available_disk_bytes)
+    /// (see the module docs).
+    pub fn save(&self, dir: &Path, cfg: &TrainConfig) -> Result<(), OjasError> {
+        self.save_with_free_space(dir, cfg, ojas_device::available_disk_bytes)
     }
 
     /// [`Self::save`] that calls `poll` before each tensor is downloaded and
-    /// once more before the swap. A poll that fails stops the save with
-    /// [`SaveError::Cancelled`]: the old `dir` is intact and the stage is
-    /// removed. The longest stretch between polls is one tensor's download
-    /// and write.
-    pub fn save_polled(&self, dir: &Path, poll: SavePoll<'_>) -> Result<(), SaveError> {
-        self.save_inner(dir, ojas_device::available_disk_bytes, poll)
+    /// once more before the swap.
+    pub fn save_polled(
+        &self,
+        dir: &Path,
+        cfg: &TrainConfig,
+        poll: SavePoll<'_>,
+    ) -> Result<(), SaveError> {
+        self.save_inner(dir, cfg, ojas_device::available_disk_bytes, poll)
     }
 
     /// [`Self::save`] with the free-space probe passed in.
     fn save_with_free_space(
         &self,
         dir: &Path,
+        cfg: &TrainConfig,
         free: impl FnOnce(&Path) -> std::io::Result<u64>,
     ) -> Result<(), OjasError> {
-        self.save_inner(dir, free, &mut || Ok(()))
+        self.save_inner(dir, cfg, free, &mut || Ok(()))
             .map_err(SaveError::into_ojas)
     }
 
     fn save_inner(
         &self,
         dir: &Path,
+        cfg: &TrainConfig,
         free: impl FnOnce(&Path) -> std::io::Result<u64>,
         poll: SavePoll<'_>,
     ) -> Result<(), SaveError> {
@@ -586,17 +595,13 @@ impl<B: Backend> Trainer<B> {
             optim.extend(names.into_iter().zip(tensors));
         }
         let state = CheckpointV1 {
-            config: state_config(&self.run, &spec_json, &self.cfg).into_bytes(),
-            tokenizer_hash: self.cfg.tokenizer_hash,
-            git_sha: self.cfg.git_sha,
+            config: state_config(&self.run, &spec_json, &self.provider_cfg, cfg).into_bytes(),
+            tokenizer_hash: cfg.tokenizer_hash,
+            git_sha: cfg.git_sha,
             weights: Vec::new(),
             optimizer: OptimizerCheckpoint::default(),
             step: self.step,
-            rng_state: SamplerRngState {
-                seed: self.cfg.data_seed,
-            }
-            .encode()
-            .to_vec(),
+            rng_state: SamplerRngState { seed: cfg.seed }.encode().to_vec(),
             data_cursor: self.cursor,
         };
         let model_meta = [
@@ -683,40 +688,32 @@ impl<B: Backend> Trainer<B> {
         }
     }
 
-    /// A trainer restored from the checkpoint directory `dir` written by
+    /// A provider restored from the checkpoint directory `dir` written by
     /// [`Self::save`], continuing the same run on `backend` over `bin`.
-    ///
-    /// `cfg` must equal the saved train config field for field
-    /// ([`TrainConfig::to_json`]), and its `tokenizer_hash` the saved one;
-    /// `git_sha` may differ. The spec comes from the directory. Every check
-    /// in the module docs runs before the first tensor is read, and the
-    /// trainer is built only once all tensors are in place; on a refusal
-    /// nothing of the directory stays allocated.
     pub fn resume_from(
         backend: B,
         dir: &Path,
         bin: TokenBin,
-        cfg: TrainConfig,
+        provider_cfg: GptProviderConfig,
+        train_cfg: &TrainConfig,
     ) -> Result<Self, OjasError> {
         recover_replaced_dir(dir).map_err(|e| refuse(e.detail().to_string()))?;
         let (state, rng) = read_state(&dir.join(STATE_FILE))?;
         let saved = SavedConfig::parse(&state.config)?;
-        let train = cfg.to_json();
+        let train = provider_cfg.to_json(train_cfg);
         if saved.train != train {
             return Err(refuse(format!(
                 "the saved train config {} differs from the caller's {train}",
                 saved.train
             )));
         }
-        // The train config carries `data_seed` too; the state's own copy is
-        // what the sampler stream was keyed by, so it must agree as well.
-        if rng.seed != cfg.data_seed {
+        if rng.seed != train_cfg.seed {
             return Err(refuse(format!(
                 "rng_state seed {} differs from the caller's data_seed {}",
-                rng.seed, cfg.data_seed
+                rng.seed, train_cfg.seed
             )));
         }
-        if state.tokenizer_hash != cfg.tokenizer_hash {
+        if state.tokenizer_hash != train_cfg.tokenizer_hash {
             return Err(refuse(
                 "the saved tokenizer hash differs from the caller's".to_string(),
             ));
@@ -739,7 +736,7 @@ impl<B: Backend> Trainer<B> {
             &optim,
             &[(STEP_METADATA_KEY, &step), (RUN_METADATA_KEY, &saved.run)],
         )?;
-        let sampler = Self::check_setup(&spec, &cfg, &bin, state.data_cursor)?;
+        let sampler = Self::check_setup(&spec, &provider_cfg, train_cfg, &bin, state.data_cursor)?;
         let table = param_table(&spec)?;
         let moment_names: Vec<MomentNames> = table.iter().map(MomentNames::of).collect();
         let weights: Vec<(&str, &[usize])> = table
@@ -755,25 +752,16 @@ impl<B: Backend> Trainer<B> {
         check_layout(OPTIM_FILE, &optim, &moments)?;
 
         let budget = backend.budget().clone();
-        // Every tensor below is charged as it is read; refuse before the
-        // first read when the whole state cannot fit.
-        budget.check_room(crate::trainer::state_bytes(&table, &spec, cfg.seq_len)?)?;
-        // One host tensor per parameter: the file is read in bounded chunks
-        // and decoded straight into its typed storage (dtype and shape were
-        // checked above, so the byte lengths agree), then it is uploaded and
-        // dropped. On the CPU the upload of a host tensor shares it, and once
-        // `host` is dropped the trainer's copy is the only owner.
+        budget.check_room(crate::trainer::state_bytes(
+            &table,
+            &spec,
+            provider_cfg.seq_len,
+        )?)?;
         let read = |file: &SafeTensors<'_>, what: &str, name: &str, shape: &[usize]| {
             let host = Tensor::from_le_reader(shape, DType::F32, &budget, |offset, chunk| {
                 file.read_into(name, offset, chunk)
                     .map_err(|e| refuse(format!("{what}: {}", e.detail())))
             })?;
-            // A resumed run must not start from a value its own steps
-            // refuse (ft-9c13f472 D9): scan each weight and moment on the
-            // host, before the upload and before any trainer exists.
-            // `OjasError::NonFinite` carries only the op, so the error cannot
-            // name the tensor. The loader in `load.rs` does not scan,
-            // because its tests load such files on purpose.
             if host.f32_slice()?.iter().any(|v| !v.is_finite()) {
                 return Err(OjasError::NonFinite {
                     op: "Trainer::resume_from",
@@ -794,14 +782,14 @@ impl<B: Backend> Trainer<B> {
                     v: read(&optim, OPTIM_FILE, &v, &info.shape)?,
                 },
             };
-            slots.push(Slot::new(info, value, moments, &cfg));
+            slots.push(Slot::new(info, value, moments));
         }
         Self::assemble(
             backend,
             spec,
-            cfg,
-            bin,
-            sampler,
+            provider_cfg,
+            Some(bin),
+            Some(sampler),
             slots,
             state.step,
             state.data_cursor,
@@ -813,22 +801,21 @@ impl<B: Backend> Trainer<B> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ojas_cpu::{CosineSchedule, LrSchedule, WsdSchedule};
+    use crate::trainer::{gpt_train_config, gpt_trainer, GptTrainerExt};
+    use ojas_train::recipe::OptimizerRecipe;
+    use ojas_train::schedule::LrSchedule;
 
-    fn cfg() -> TrainConfig {
-        TrainConfig::nanolab(
-            4,
-            16,
-            2,
-            7,
-            LrSchedule::Wsd(WsdSchedule::new(2, 40, 0.2).unwrap()),
+    fn cfgs() -> (GptProviderConfig, TrainConfig) {
+        (
+            GptProviderConfig::new(4, 16),
+            gpt_train_config(2, 7, LrSchedule::wsd(2, 40, 0.2).unwrap()),
         )
     }
 
     #[test]
     fn the_train_config_is_flat_json_that_tells_every_field_apart() {
-        let base = cfg();
-        let root = ojas_io::parse_json(&base.to_json()).unwrap();
+        let (base_p, base_t) = cfgs();
+        let root = ojas_io::parse_json(&base_p.to_json(&base_t)).unwrap();
         let fields = root.as_object().unwrap();
         let keys: Vec<&str> = fields.iter().map(|(k, _)| k.as_str()).collect();
         assert_eq!(
@@ -852,126 +839,182 @@ mod tests {
                 "warmup_steps"
             ]
         );
-        let cosine = LrSchedule::Cosine(CosineSchedule::new(2, 40).unwrap());
-        let variants = [
-            TrainConfig { accum: 3, ..base },
-            TrainConfig {
-                adam_lr: 6.000000000000001e-4,
-                ..base
-            },
-            TrainConfig { batch: 5, ..base },
-            TrainConfig {
-                chunk: ojas_core::CeChunk {
-                    rows: 1024,
-                    cols: 8191,
+        let cosine = LrSchedule::cosine(2, 40).unwrap();
+        let variants: Vec<(GptProviderConfig, TrainConfig)> = vec![
+            (
+                base_p,
+                TrainConfig {
+                    grad_accum: 3,
+                    ..base_t.clone()
                 },
-                ..base
-            },
-            TrainConfig {
-                chunk: ojas_core::CeChunk {
-                    rows: 1023,
-                    cols: 8192,
+            ),
+            (
+                base_p,
+                TrainConfig {
+                    optimizer: OptimizerRecipe::hybrid(
+                        crate::NANOLAB_MATRIX_LR,
+                        6.000000000000001e-4,
+                    ),
+                    ..base_t.clone()
                 },
-                ..base
-            },
-            TrainConfig {
-                data_seed: 8,
-                ..base
-            },
-            TrainConfig {
-                schedule: LrSchedule::Wsd(WsdSchedule::new(2, 40, 0.25).unwrap()),
-                ..base
-            },
-            TrainConfig {
-                grad_clip: 0.1,
-                ..base
-            },
-            TrainConfig {
-                ignore_index: Some(0),
-                ..base
-            },
-            TrainConfig {
-                ignore_index: Some(1),
-                ..base
-            },
-            TrainConfig {
-                matrix_lr: 0.02,
-                ..base
-            },
-            TrainConfig {
-                on_nonfinite: crate::NonFinitePolicy::SkipBatch,
-                ..base
-            },
-            TrainConfig {
-                schedule: cosine,
-                ..base
-            },
-            TrainConfig { seq_len: 8, ..base },
-            TrainConfig {
-                schedule: LrSchedule::Wsd(WsdSchedule::new(2, 41, 0.2).unwrap()),
-                ..base
-            },
-            TrainConfig {
-                schedule: LrSchedule::Wsd(WsdSchedule::new(3, 40, 0.2).unwrap()),
-                ..base
-            },
-            TrainConfig {
-                autocast: ojas_core::AutocastMode::Bf16,
-                ..base
-            },
+            ),
+            (GptProviderConfig { batch: 5, ..base_p }, base_t.clone()),
+            (
+                GptProviderConfig {
+                    chunk: ojas_core::CeChunk {
+                        rows: 1024,
+                        cols: 8191,
+                    },
+                    ..base_p
+                },
+                base_t.clone(),
+            ),
+            (
+                GptProviderConfig {
+                    chunk: ojas_core::CeChunk {
+                        rows: 1023,
+                        cols: 8192,
+                    },
+                    ..base_p
+                },
+                base_t.clone(),
+            ),
+            (
+                base_p,
+                TrainConfig {
+                    seed: 8,
+                    ..base_t.clone()
+                },
+            ),
+            (
+                base_p,
+                TrainConfig {
+                    schedule: LrSchedule::wsd(2, 40, 0.25).unwrap(),
+                    ..base_t.clone()
+                },
+            ),
+            (
+                base_p,
+                TrainConfig {
+                    max_grad_norm: f64::from(0.1f32),
+                    ..base_t.clone()
+                },
+            ),
+            (
+                GptProviderConfig {
+                    ignore_index: Some(0),
+                    ..base_p
+                },
+                base_t.clone(),
+            ),
+            (
+                GptProviderConfig {
+                    ignore_index: Some(1),
+                    ..base_p
+                },
+                base_t.clone(),
+            ),
+            (
+                base_p,
+                TrainConfig {
+                    optimizer: OptimizerRecipe::hybrid(0.02, crate::NANOLAB_ADAM_LR),
+                    ..base_t.clone()
+                },
+            ),
+            (
+                base_p,
+                TrainConfig {
+                    on_nonfinite: crate::NonFinitePolicy::SkipBatch,
+                    ..base_t.clone()
+                },
+            ),
+            (
+                base_p,
+                TrainConfig {
+                    schedule: cosine,
+                    ..base_t.clone()
+                },
+            ),
+            (
+                GptProviderConfig {
+                    seq_len: 8,
+                    ..base_p
+                },
+                base_t.clone(),
+            ),
+            (
+                base_p,
+                TrainConfig {
+                    schedule: LrSchedule::wsd(2, 41, 0.2).unwrap(),
+                    ..base_t.clone()
+                },
+            ),
+            (
+                base_p,
+                TrainConfig {
+                    schedule: LrSchedule::wsd(3, 40, 0.2).unwrap(),
+                    ..base_t.clone()
+                },
+            ),
+            (
+                GptProviderConfig {
+                    autocast: ojas_core::AutocastMode::Bf16,
+                    ..base_p
+                },
+                base_t.clone(),
+            ),
         ];
-        let bf16 = TrainConfig {
+        let bf16 = GptProviderConfig {
             autocast: ojas_core::AutocastMode::Bf16,
-            ..base
+            ..base_p
         };
         assert!(
-            bf16.to_json()
+            bf16.to_json(&base_t)
                 .contains("\"adam_lr\":0.0006,\"autocast\":\"bf16\",\"batch\":4,"),
             "{}",
-            bf16.to_json()
+            bf16.to_json(&base_t)
         );
-        let mut texts = vec![base.to_json()];
-        for v in variants {
-            let text = v.to_json();
+        let mut texts = vec![base_p.to_json(&base_t)];
+        for (vp, vt) in variants {
+            let text = vp.to_json(&vt);
             ojas_io::parse_json(&text).unwrap();
             assert!(!texts.contains(&text), "{text}");
             texts.push(text);
         }
-        // Not part of the text: they have their own state-file fields.
         let other = TrainConfig {
             tokenizer_hash: [1; 32],
             git_sha: [2; 20],
-            ..base
+            ..base_t.clone()
         };
-        assert_eq!(other.to_json(), base.to_json());
-        // `f32` printed as itself, not widened.
-        assert!(TrainConfig {
-            grad_clip: 0.1,
-            ..base
-        }
-        .to_json()
-        .contains("\"grad_clip\":0.1,"));
+        assert_eq!(base_p.to_json(&other), base_p.to_json(&base_t));
+        assert!(base_p
+            .to_json(&TrainConfig {
+                max_grad_norm: f64::from(0.1f32),
+                ..base_t
+            })
+            .contains("\"grad_clip\":0.1,"));
     }
 
     #[test]
     fn the_state_config_round_trips_and_refuses_anything_else() {
+        let (p, t) = cfgs();
         let spec = ModelSpec::tiny().to_json().unwrap();
-        let text = state_config("0123456789abcdef", &spec, &cfg());
+        let text = state_config("0123456789abcdef", &spec, &p, &t);
         let saved = SavedConfig::parse(text.as_bytes()).unwrap();
         assert_eq!(
             saved,
             SavedConfig {
                 run: "0123456789abcdef".to_string(),
                 spec: spec.clone(),
-                train: cfg().to_json(),
+                train: p.to_json(&t),
             }
         );
         let q = |s: &str| quote(s);
         let bad = [
-            state_config("0123456789ABCDEF", &spec, &cfg()),
-            state_config("0123456789abcde", &spec, &cfg()),
-            state_config("0123456789abcdef0", &spec, &cfg()),
-            state_config("0123456789abcdeg", &spec, &cfg()),
+            state_config("0123456789ABCDEF", &spec, &p, &t),
+            state_config("0123456789abcde", &spec, &p, &t),
+            state_config("0123456789abcdef0", &spec, &p, &t),
+            state_config("0123456789abcdeg", &spec, &p, &t),
             text.replace(STATE_FORMAT, "ojas-train-v2"),
             format!(
                 "{{\"format\":{},\"run\":{},\"spec\":{}}}",
@@ -1038,11 +1081,14 @@ mod tests {
         let budget = ojas_core::Budget::new(1 << 30);
         let params = crate::init_params(&ModelSpec::tiny(), 5, &budget).unwrap();
         let backend = ojas_cpu::CpuBackend::new(budget);
-        let t = Trainer::new(backend, ModelSpec::tiny(), &params, bin, cfg()).unwrap();
+        let (p, tc) = cfgs();
+        let t = gpt_trainer(backend, ModelSpec::tiny(), &params, bin, p, tc.clone()).unwrap();
 
         // The exact lengths, from a save with room to spare.
         let ckpt = root.0.join("ckpt");
-        t.save_with_free_space(&ckpt, |_| Ok(u64::MAX)).unwrap();
+        t.provider()
+            .save_with_free_space(&ckpt, &tc, |_| Ok(u64::MAX))
+            .unwrap();
         let written: u64 = [MODEL_FILE, OPTIM_FILE, STATE_FILE]
             .iter()
             .map(|f| std::fs::metadata(ckpt.join(f)).unwrap().len())
@@ -1054,7 +1100,8 @@ mod tests {
         // is whole. The probe is asked about the directory that stages it.
         let mut asked = None;
         let err = t
-            .save_with_free_space(&ckpt, |p| {
+            .provider()
+            .save_with_free_space(&ckpt, &tc, |p| {
                 asked = Some(p.to_path_buf());
                 Ok(need - 1)
             })
@@ -1069,24 +1116,30 @@ mod tests {
 
         // A probe that cannot answer refuses too; it never passes.
         let err = t
-            .save_with_free_space(&ckpt, |_| Err(std::io::Error::other("probe down")))
+            .provider()
+            .save_with_free_space(&ckpt, &tc, |_| Err(std::io::Error::other("probe down")))
             .unwrap_err();
         assert!(err.to_string().contains("probe down"), "{err}");
         assert!(listing(&root.0) == before, "a refused save wrote");
 
         // A first save under a new name leaves no directory behind.
         let fresh = root.0.join("fresh");
-        assert!(t.save_with_free_space(&fresh, |_| Ok(need - 1)).is_err());
+        assert!(t
+            .provider()
+            .save_with_free_space(&fresh, &tc, |_| Ok(need - 1))
+            .is_err());
         assert!(!fresh.exists());
         assert!(listing(&root.0) == before, "a refused save wrote");
 
         // Exactly enough is enough, and the real probe passes a small save.
-        t.save_with_free_space(&ckpt, |_| Ok(need)).unwrap();
+        t.provider()
+            .save_with_free_space(&ckpt, &tc, |_| Ok(need))
+            .unwrap();
         t.save(&root.0.join("real")).unwrap();
         assert!(root.0.join("real").join(STATE_FILE).is_file());
     }
 
-    fn tiny_trainer(root: &Path) -> Trainer<ojas_cpu::CpuBackend> {
+    fn tiny_trainer(root: &Path) -> Trainer<GptStepProvider<ojas_cpu::CpuBackend>> {
         let tokens = root.join("tokens.bin");
         let bytes: Vec<u8> = (0..20_000u32)
             .flat_map(|i| ((i % 256) as u16).to_le_bytes())
@@ -1096,7 +1149,8 @@ mod tests {
         let budget = ojas_core::Budget::new(1 << 30);
         let params = crate::init_params(&ModelSpec::tiny(), 5, &budget).unwrap();
         let backend = ojas_cpu::CpuBackend::new(budget);
-        Trainer::new(backend, ModelSpec::tiny(), &params, bin, cfg()).unwrap()
+        let (p, tc) = cfgs();
+        gpt_trainer(backend, ModelSpec::tiny(), &params, bin, p, tc).unwrap()
     }
 
     fn scratch_root(tag: &str) -> Root {

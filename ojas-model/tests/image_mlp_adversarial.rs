@@ -17,11 +17,11 @@ use ojas_model::image_mlp::{
     ClassificationObjective, EpochBatches, ImageBatch, ImageItem, ImageMlpProvider, ImageMlpSpec,
     STATE_FILE,
 };
-use ojas_train::lappi::run_control::ConsumedPrefix;
-use ojas_train::lappi::step::{
+use ojas_train::run_control::ConsumedPrefix;
+use ojas_train::step::{
     AdamWHyper, BankMode, CheckpointContext, RowTargets, SequenceJob, StepError, StepProvider,
 };
-use ojas_train::lappi::trainer::{ConsumedBatch, Objective, TrainError};
+use ojas_train::trainer::{ConsumedBatch, Objective, TrainError};
 
 const N: usize = 96;
 const PIXELS: usize = 28 * 28;

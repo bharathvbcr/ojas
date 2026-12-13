@@ -44,7 +44,7 @@ use ojas_model::preflight::{Calibration, Point};
 use ojas_model::qwen35::adapters::{lora_a_name, lora_b_name, BaseIdentity};
 use ojas_model::qwen35::{hf_tensors, DeviceHooks, LoraInit, OpenConfig, TapeStepProvider};
 use ojas_model::{ActivationCheckpoint, DEFAULT_CE_CHUNK};
-use ojas_train::lappi::step::{
+use ojas_train::step::{
     AdamWHyper, BankMode, CheckpointContext, RowTargets, SequenceJob, StepError, StepProvider,
 };
 use qwen35_common::lora::*;

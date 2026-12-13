@@ -29,7 +29,7 @@ use ojas_model::qwen35::{
     load_hf, place_hf, DeviceHooks, LoraInit, OpenConfig, Qwen35Params, TapeStepProvider,
 };
 use ojas_model::{ActivationCheckpoint, DEFAULT_CE_CHUNK};
-use ojas_train::lappi::step::StepProvider;
+use ojas_train::step::StepProvider;
 use qwen35_common::lora::*;
 use qwen35_common::*;
 

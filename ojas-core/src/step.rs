@@ -2,8 +2,8 @@
 //!
 //! **One definition, below every extension.** Backend crates (`ojas-metal`, out-of-tree extensions, ...) and
 //! the trainer (`ojas-train`) both reach this contract through `ojas-core`, so a provider crate
-//! need not depend on the trainer to implement it. `ojas_train::lappi::step` re-exports these
-//! items under their old paths.
+//! need not depend on the trainer to implement it. `ojas_train::step` re-exports these
+//! items.
 //!
 //! **Model-generic on purpose.** Nothing here names a Lappi type: no batch, no shard, no span
 //! head, no ledger. It speaks only of token sequences, parameter-table entries, a gradient bank,
@@ -74,7 +74,7 @@ use std::path::{Path, PathBuf};
 /// An entry is trainable or frozen. A frozen entry (a quantized or bf16 base weight a LoRA
 /// adapter rides on) is listed so the table is complete, but it has no gradient, no moments and
 /// no AdamW step: every per-entry vector, [`StepProvider::grad_sq_norm`],
-/// [`StepProvider::read_parameters`] and `ojas_train::lappi::trainer::parameters_digest` cover
+/// [`StepProvider::read_parameters`] and `ojas_train::trainer::parameters_digest` cover
 /// the trainable subsequence only, in [`StepProvider::parameters`] order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParamSpec {
@@ -490,7 +490,7 @@ pub trait StepProvider {
     /// Every provider entry is stepped, with this one model-wide count. That is torch's
     /// per-parameter AdamW only while every entry has a gradient on every step. A transformer
     /// tower does: each entry is on the forward path of every sequence. The span head does not,
-    /// so it is a host entry (`ojas_train::lappi::adamw::adamw_entry_step`). A provider whose
+    /// so it is a host entry (`ojas_train::adamw::adamw_entry_step`). A provider whose
     /// model can leave an entry without a gradient breaks this contract.
     fn adamw_step(
         &mut self,
@@ -553,6 +553,123 @@ pub trait StepProvider {
         _context: &CheckpointContext,
     ) -> Result<(), StepError> {
         self.load_state(dir)
+    }
+
+    /// Whether the provider has entered a poisoned state after a mid-update or deferred device
+    /// failure. Providers that do not track internal poisoning keep the default `false`.
+    fn is_poisoned(&self) -> bool {
+        false
+    }
+
+    /// The first error message that poisoned this provider, if [`StepProvider::is_poisoned`].
+    fn poison_reason(&self) -> Option<&str> {
+        None
+    }
+}
+
+impl<P: StepProvider + ?Sized> StepProvider for &mut P {
+    fn parameters(&self) -> &[ParamSpec] {
+        (**self).parameters()
+    }
+
+    fn hidden_size(&self) -> usize {
+        (**self).hidden_size()
+    }
+
+    fn vocab_size(&self) -> usize {
+        (**self).vocab_size()
+    }
+
+    fn accumulate(
+        &mut self,
+        job: &SequenceJob<'_>,
+        mode: BankMode,
+        external: Option<&mut HiddenGrad<'_>>,
+    ) -> Result<f64, StepError> {
+        (**self).accumulate(job, mode, external)
+    }
+
+    fn batch_rows(&mut self, width: usize, want: usize) -> Result<usize, StepError> {
+        (**self).batch_rows(width, want)
+    }
+
+    fn accumulate_batch(
+        &mut self,
+        jobs: &[SequenceJob<'_>],
+        mode: BankMode,
+        external: Option<&mut HiddenGrad<'_>>,
+    ) -> Result<Vec<f64>, StepError> {
+        (**self).accumulate_batch(jobs, mode, external)
+    }
+
+    fn grad_sq_norm(&mut self) -> Result<f64, StepError> {
+        (**self).grad_sq_norm()
+    }
+
+    fn supports_lr_scale(&self) -> bool {
+        (**self).supports_lr_scale()
+    }
+
+    fn adamw_step(
+        &mut self,
+        hyper: &AdamWHyper,
+        step: u64,
+        lr_scale: &[f64],
+        weight_decay: &[f64],
+    ) -> Result<(), StepError> {
+        (**self).adamw_step(hyper, step, lr_scale, weight_decay)
+    }
+
+    fn step_count(&self) -> u64 {
+        (**self).step_count()
+    }
+
+    fn read_parameters(&mut self) -> Result<Vec<Vec<f32>>, StepError> {
+        (**self).read_parameters()
+    }
+
+    fn describe(&self) -> String {
+        (**self).describe()
+    }
+
+    fn save_state(&mut self, dir: &Path) -> Result<Vec<PathBuf>, StepError> {
+        (**self).save_state(dir)
+    }
+
+    fn load_state(&mut self, dir: &Path) -> Result<(), StepError> {
+        (**self).load_state(dir)
+    }
+
+    fn save_state_with(
+        &mut self,
+        dir: &Path,
+        context: &CheckpointContext,
+    ) -> Result<Vec<PathBuf>, StepError> {
+        (**self).save_state_with(dir, context)
+    }
+
+    fn save_state_with_digests(
+        &mut self,
+        dir: &Path,
+        context: &CheckpointContext,
+    ) -> Result<Vec<(PathBuf, Option<String>)>, StepError> {
+        (**self).save_state_with_digests(dir, context)
+    }
+
+    fn load_state_with(
+        &mut self,
+        dir: &Path,
+        context: &CheckpointContext,
+    ) -> Result<(), StepError> {
+        (**self).load_state_with(dir, context)
+    }
+
+    fn is_poisoned(&self) -> bool {
+        (**self).is_poisoned()
+    }
+
+    fn poison_reason(&self) -> Option<&str> {
+        (**self).poison_reason()
     }
 }
 

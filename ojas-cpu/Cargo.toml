@@ -14,6 +14,7 @@ cblas = ["ojas-core/cblas", "ojas-simd/cblas"]
 
 [dependencies]
 ojas-core = { path = "../ojas-core" }
+ojas-train = { path = "../ojas-train" }
 
 [dev-dependencies]
 ojas-test-support = { path = "../ojas-test-support" }

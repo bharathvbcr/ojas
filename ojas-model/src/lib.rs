@@ -14,16 +14,21 @@
 //! - [`qwen35`]: the Qwen3.5 hybrid text tower (gated delta net and gated
 //!   attention layers) over the same [`Graph`], loaded from a Hugging Face
 //!   checkpoint.
-//! - [`Trainer`]: the §3 step on any `Backend`; [`Trainer::save`] and
-//!   [`Trainer::resume_from`] for the §4 checkpoint directory.
+//! - [`GptStepProvider`]: the §3 step on any `Backend`, implementing
+//!   [`ojas_core::step::StepProvider`] for the unified
+//!   [`ojas_train::trainer::Trainer`]; [`GptTrainerExt::save`] and
+//!   [`resume_gpt_trainer`] for the §4 checkpoint directory.
 //!
 //! # Example
 //!
 //! ```
 //! use ojas_core::{Budget, Numerics};
-//! use ojas_cpu::{CosineSchedule, CpuBackend, LrSchedule};
+//! use ojas_cpu::CpuBackend;
 //! use ojas_data::TokenBin;
-//! use ojas_model::{init_params, ModelSpec, TrainConfig, Trainer};
+//! use ojas_model::{
+//!     gpt_train_config, gpt_trainer, init_params, GptProviderConfig, GptTrainerExt, ModelSpec,
+//! };
+//! use ojas_train::schedule::LrSchedule;
 //!
 //! let spec = ModelSpec::tiny();
 //! let params = init_params(&spec, 7, &Budget::new(1 << 30))?;
@@ -37,10 +42,11 @@
 //! std::fs::write(&path, &bytes)?;
 //! let bin = TokenBin::open_headerless(&path)?;
 //!
-//! let schedule = LrSchedule::Cosine(CosineSchedule::new(2, 40)?);
-//! let cfg = TrainConfig::nanolab(1, 8, 1, 1337, schedule);
-//! let mut trainer = Trainer::new(backend, spec, &params, bin, cfg)?;
-//! let report = trainer.step()?;
+//! let schedule = LrSchedule::cosine(2, 40)?;
+//! let train_cfg = gpt_train_config(1, 1337, schedule);
+//! let provider_cfg = GptProviderConfig::new(1, 8);
+//! let mut trainer = gpt_trainer(backend, spec, &params, bin, provider_cfg, train_cfg)?;
+//! let report = trainer.step_sampled()?;
 //! let _ = std::fs::remove_file(&path);
 //! assert!(report.loss.is_finite());
 //! # Ok::<(), Box<dyn std::error::Error>>(())
@@ -67,8 +73,8 @@ pub use block::{
     ActivationCheckpoint, BlockOut, Rope,
 };
 pub use checkpoint::{
-    check_save_target, SaveError, SavePoll, MODEL_FILE, OPTIM_FILE, RUN_METADATA_KEY, STATE_FILE,
-    STATE_FORMAT, STEP_METADATA_KEY,
+    check_save_target, resume_gpt_trainer, SaveError, SavePoll, MODEL_FILE, OPTIM_FILE,
+    RUN_METADATA_KEY, STATE_FILE, STATE_FORMAT, STEP_METADATA_KEY,
 };
 pub use graph::{Eval, Graph};
 pub use init::{fnv1a, init_params, init_values};
@@ -79,18 +85,21 @@ pub use names::{
     param_bytes, param_count, param_table, BlockParams, Init, ModelParams, ParamInfo, BLOCK_PARAMS,
     INIT_STD,
 };
+pub use ojas_train::trainer::{NonFinitePolicy, TrainConfig, TrainState, Trainer};
 pub use spec::{
     swiglu_hidden, ModelSpec, MAX_LAYERS, SPEC_ARCH, SPEC_FORMAT, SPEC_FORMAT_V2, SPEC_METADATA_KEY,
 };
 pub use trainer::{
-    MomentsRef, NonFinitePolicy, StepReport, TrainConfig, TrainState, Trainer, DEFAULT_CE_CHUNK,
-    NANOLAB_ADAM_LR, NANOLAB_GRAD_CLIP, NANOLAB_MATRIX_LR,
+    gpt_train_config, gpt_trainer, GptProviderConfig, GptStepProvider, GptTrainerExt, MomentsRef,
+    StepReport, DEFAULT_CE_CHUNK, NANOLAB_ADAM_LR, NANOLAB_GRAD_CLIP, NANOLAB_MATRIX_LR,
 };
 
 /// Curated user-facing model, graph, and trainer types for `ojas-model`.
 pub mod prelude {
     pub use crate::{
-        init_params, load_model, load_params, load_spec, ActivationCheckpoint, Eval, Graph,
-        ModelParams, ModelSpec, NonFinitePolicy, StepReport, TrainConfig, TrainState, Trainer,
+        gpt_train_config, gpt_trainer, init_params, load_model, load_params, load_spec,
+        resume_gpt_trainer, ActivationCheckpoint, Eval, GptProviderConfig, GptStepProvider,
+        GptTrainerExt, Graph, ModelParams, ModelSpec, NonFinitePolicy, StepReport, TrainConfig,
+        TrainState, Trainer,
     };
 }

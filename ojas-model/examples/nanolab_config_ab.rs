@@ -55,6 +55,8 @@ use ojas_cpu::prelude::*;
 use ojas_data::prelude::*;
 use ojas_model::prelude::*;
 use ojas_model::{param_table, DEFAULT_CE_CHUNK};
+use ojas_train::recipe::OptimGroup;
+use ojas_train::schedule::LrSchedule;
 
 type R<T> = Result<T, OjasError>;
 
@@ -197,22 +199,23 @@ fn secs(v: &[f64]) -> String {
 
 fn step_row<B: Backend>(backend: B, a: &StepArgs) -> R<String> {
     let spec = ModelSpec::nanolab_124m();
-    let schedule = LrSchedule::Cosine(CosineSchedule::new(1, 1000)?);
-    let mut cfg = TrainConfig::nanolab(a.batch, a.seq, 1, 1337, schedule);
-    cfg.autocast = AutocastMode::Off;
-    cfg.muon_ns5 = a.ns5;
-    cfg.chunk = CeChunk {
+    let schedule = LrSchedule::cosine(1, 1000)?;
+    let train_cfg = gpt_train_config(1, 1337, schedule);
+    let mut provider_cfg = GptProviderConfig::new(a.batch, a.seq);
+    provider_cfg.autocast = AutocastMode::Off;
+    provider_cfg.muon_ns5 = a.ns5;
+    provider_cfg.chunk = CeChunk {
         rows: DEFAULT_CE_CHUNK.rows,
         cols: a.ce_cols,
     };
-    cfg.activations = a.activations;
+    provider_cfg.activations = a.activations;
     let host = init_params(&spec, 1337, &Budget::new(4 << 30))?;
     let tokens = (a.batch * (a.seq + 1) * (a.steps + 2)).max(1 << 20);
     let bin = token_bin(tokens, spec.vocab as u32);
     let backend = Autocast::new(backend);
     let budget = backend.budget().clone();
     let limit = budget.cap_bytes();
-    let mut t = Trainer::new(backend, spec, &host, bin, cfg)?;
+    let mut t = gpt_trainer(backend, spec, &host, bin, provider_cfg, train_cfg)?;
     drop(host);
     let resident = budget.live_bytes()?;
     let load_before = loadavg();
@@ -221,7 +224,7 @@ fn step_row<B: Backend>(backend: B, a: &StepArgs) -> R<String> {
     let mut peaks = Vec::with_capacity(a.steps);
     for _ in 0..a.steps {
         let start = Instant::now();
-        let r = t.step()?;
+        let r = t.step_sampled()?;
         t.backend().sync()?;
         times.push(start.elapsed().as_secs_f64());
         peaks.push(budget.peak_bytes());
@@ -261,7 +264,7 @@ const NO_SCALE_CLIP: f32 = 1e30;
 struct ClipArm<B: Backend> {
     name: &'static str,
     grad_clip: f32,
-    trainer: Trainer<Autocast<B>>,
+    trainer: Trainer<GptStepProvider<Autocast<B>>>,
     seconds: Vec<f64>,
     losses: Vec<String>,
     norms: Vec<String>,
@@ -286,11 +289,19 @@ fn clip_row<B: Backend + Clone>(backend: B, a: &ClipArgs) -> R<String> {
     .into_iter()
     .zip(bins)
     {
-        let schedule = LrSchedule::Cosine(CosineSchedule::new(1, 1000)?);
-        let mut cfg = TrainConfig::nanolab(a.batch, a.seq, 1, 1337, schedule);
-        cfg.autocast = AutocastMode::Off;
-        cfg.grad_clip = grad_clip;
-        let trainer = Trainer::new(Autocast::new(backend.clone()), spec, &host, bin, cfg)?;
+        let schedule = LrSchedule::cosine(1, 1000)?;
+        let mut train_cfg = gpt_train_config(1, 1337, schedule);
+        train_cfg.max_grad_norm = f64::from(grad_clip);
+        let mut provider_cfg = GptProviderConfig::new(a.batch, a.seq);
+        provider_cfg.autocast = AutocastMode::Off;
+        let trainer = gpt_trainer(
+            Autocast::new(backend.clone()),
+            spec,
+            &host,
+            bin,
+            provider_cfg,
+            train_cfg,
+        )?;
         arms.push(ClipArm {
             name,
             grad_clip,
@@ -309,7 +320,7 @@ fn clip_row<B: Backend + Clone>(backend: B, a: &ClipArgs) -> R<String> {
         for i in 0..n {
             let arm = &mut arms[(i + round) % n];
             let start = Instant::now();
-            let r = arm.trainer.step()?;
+            let r = arm.trainer.step_sampled()?;
             arm.trainer.backend().sync()?;
             arm.seconds.push(start.elapsed().as_secs_f64());
             arm.losses.push(format!("{:?}", r.loss));

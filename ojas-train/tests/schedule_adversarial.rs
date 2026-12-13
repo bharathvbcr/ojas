@@ -10,14 +10,14 @@
 use std::path::{Path, PathBuf};
 
 use ojas_io::json::{JsonValue, parse_json};
-use ojas_train::lappi::mock::ToyProvider;
-use ojas_train::lappi::pyjson::{CANONICAL, dumps};
-use ojas_train::lappi::recipe::OptimizerRecipe;
-use ojas_train::lappi::run_control::{ConsumedPrefix, MonotonicClock, WallClockCap};
-use ojas_train::lappi::schedule::{Decay, LrSchedule, MAX_LOSS_POINTS, ScheduleError};
-use ojas_train::lappi::trainer::{
+use ojas_train::mock::ToyProvider;
+use ojas_train::pyjson::{CANONICAL, dumps};
+use ojas_train::recipe::OptimizerRecipe;
+use ojas_train::run_control::{ConsumedPrefix, MonotonicClock, WallClockCap};
+use ojas_train::schedule::{Decay, LrSchedule, MAX_LOSS_POINTS, ScheduleError};
+use ojas_train::trainer::{
     BatchCounts, CheckpointPolicy, ConsumedBatch, Hooks, HostParams, MicroBatchPlan, MicroLoss,
-    Objective, ResumeState, SequenceWork, TrainConfig, TrainError, train,
+    NonFinitePolicy, Objective, ResumeState, SequenceWork, TrainConfig, TrainError, Trainer,
 };
 
 // ---------------------------------------------------------------- helpers
@@ -776,6 +776,7 @@ fn cfg(schedule: LrSchedule, dir: PathBuf) -> TrainConfig {
             lr: schedule.peak_lr(),
             beta2: 0.999,
             lower_layers: None,
+            matrix_lr: None,
         },
         max_grad_norm: 1.0,
         epoch: 0,
@@ -783,22 +784,24 @@ fn cfg(schedule: LrSchedule, dir: PathBuf) -> TrainConfig {
         seed: 7,
         checkpoint: Some(CheckpointPolicy { dir, every: 2 }),
         eta: None,
+        on_nonfinite: NonFinitePolicy::Abort,
+        tokenizer_hash: [0u8; 32],
+        git_sha: [0u8; 20],
     }
 }
 
 /// Run 2 of the schedule's 4 steps and return the checkpoint directory.
 fn checkpoint_of(schedule: LrSchedule, dir: PathBuf) -> PathBuf {
-    let mut provider = ToyProvider::new(8, 4, 2, 42).unwrap();
-    let result = train(
-        &mut provider,
-        &mut NextToken,
-        (0..2).map(|n| Ok::<_, TrainError>(Batch(n))),
-        &cfg(schedule, dir),
-        &MonotonicClock::new(),
-        None,
-        &mut Hooks::default(),
-    )
-    .unwrap_or_else(|e| panic!("train: {e}"));
+    let mut trainer = Trainer::new(ToyProvider::new(8, 4, 2, 42).unwrap(), cfg(schedule, dir));
+    let result = trainer
+        .train(
+            &mut NextToken,
+            (0..2).map(|n| Ok::<_, TrainError>(Batch(n))),
+            &MonotonicClock::new(),
+            None,
+            &mut Hooks::default(),
+        )
+        .unwrap_or_else(|e| panic!("train: {e}"));
     result.final_checkpoint.expect("a checkpoint")
 }
 
@@ -956,17 +959,16 @@ fn resume_accepts_the_extremes() {
 /// Resume `ckpt` under `configured`; the batches after the checkpoint's position.
 fn resume_under(ckpt: &Path, configured: LrSchedule, out: PathBuf) -> Result<(), TrainError> {
     let state = ResumeState::read(ckpt)?;
-    let mut provider = ToyProvider::new(8, 4, 2, 42).unwrap();
-    train(
-        &mut provider,
-        &mut NextToken,
-        (0..4).map(|n| Ok::<_, TrainError>(Batch(n))),
-        &cfg(configured, out),
-        &MonotonicClock::new(),
-        Some(state),
-        &mut Hooks::default(),
-    )
-    .map(|_| ())
+    let mut trainer = Trainer::new(ToyProvider::new(8, 4, 2, 42).unwrap(), cfg(configured, out));
+    trainer
+        .train(
+            &mut NextToken,
+            (0..4).map(|n| Ok::<_, TrainError>(Batch(n))),
+            &MonotonicClock::new(),
+            Some(state),
+            &mut Hooks::default(),
+        )
+        .map(|_| ())
 }
 
 /// Expected: the resumed schedule is compared with the configured one by derived PartialEq
@@ -1091,7 +1093,7 @@ fn from_json_still_reports_the_missing_member_of_an_object() {
 fn from_json_refuses_explicit_cosine_with_the_unknown_kind_message() {
     assert_eq!(
         from_json_message(r#"{"decay": {"kind":"cosine"}}"#),
-        r#"decay kind "cosine" is not constant, linear or step"#,
+        r#"decay kind "cosine" is not constant, linear, step or wsd"#,
         "explicit cosine: wrong message"
     );
 }

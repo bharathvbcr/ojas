@@ -11,23 +11,29 @@ use std::path::{Path, PathBuf};
 
 use common::{token_bin, TempBin, TempDir};
 use ojas_core::{Budget, Numerics, Tensor};
-use ojas_cpu::{CosineSchedule, CpuBackend, LrSchedule};
+use ojas_cpu::CpuBackend;
 use ojas_model::{
-    check_save_target, init_params, ModelSpec, SaveError, TrainConfig, Trainer, MODEL_FILE,
+    check_save_target, gpt_train_config, gpt_trainer, init_params, GptProviderConfig,
+    GptStepProvider, GptTrainerExt, ModelSpec, SaveError, TrainConfig, Trainer, MODEL_FILE,
     OPTIM_FILE, STATE_FILE,
 };
+use ojas_train::schedule::LrSchedule;
 
-fn config() -> TrainConfig {
-    let schedule = LrSchedule::Cosine(CosineSchedule::new(2, 40).unwrap());
-    TrainConfig::nanolab(2, 32, 2, 1337, schedule)
+fn config() -> (GptProviderConfig, TrainConfig) {
+    let schedule = LrSchedule::cosine(2, 40).unwrap();
+    (
+        GptProviderConfig::new(2, 32),
+        gpt_train_config(2, 1337, schedule),
+    )
 }
 
-fn trainer(budget: &Budget) -> (TempBin, Trainer<CpuBackend>) {
+fn trainer(budget: &Budget) -> (TempBin, Trainer<GptStepProvider<CpuBackend>>) {
     let params: Vec<Tensor> = init_params(&ModelSpec::tiny(), 5, &Budget::new(1 << 30)).unwrap();
     let (tmp, bin) = token_bin(20_000, 256);
     let backend = CpuBackend::new(budget.clone()).with_numerics(Numerics::Exact);
-    let mut t = Trainer::new(backend, ModelSpec::tiny(), &params, bin, config()).unwrap();
-    t.step().unwrap();
+    let (p_cfg, t_cfg) = config();
+    let mut t = gpt_trainer(backend, ModelSpec::tiny(), &params, bin, p_cfg, t_cfg).unwrap();
+    t.step_sampled().unwrap();
     (tmp, t)
 }
 

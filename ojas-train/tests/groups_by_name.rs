@@ -9,11 +9,11 @@
 //! Scope: AdamW only. No recipe in this crate names SGD, so there is nothing to assign a
 //! parameter to; a future SGD group would be one more name-keyed row in the same table.
 
-use ojas_train::lappi::mock::ToyProvider;
-use ojas_train::lappi::recipe::{
+use ojas_train::mock::ToyProvider;
+use ojas_train::recipe::{
     self, BETA1, EPS, EntryHyper, LowerLayers, OptimizerRecipe, WEIGHT_DECAY,
 };
-use ojas_train::lappi::step::{AdamWHyper, ParamSpec, StepProvider, check_per_entry};
+use ojas_train::step::{AdamWHyper, ParamSpec, StepProvider, check_per_entry};
 
 const LR: f64 = 1e-2;
 const BETA2: f64 = 0.999;
@@ -23,6 +23,7 @@ fn recipe_with(lower: Option<LowerLayers>) -> OptimizerRecipe {
         lr: LR,
         beta2: BETA2,
         lower_layers: lower,
+        matrix_lr: None,
     }
 }
 

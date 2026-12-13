@@ -48,12 +48,12 @@ use ojas_autograd::Tape;
 use ojas_core::{AdamWConfig, Backend, CeChunk, DType, OjasError, Tensor};
 use ojas_data::{Augment, ImageBatchSampler, ImageSamplerConfig, ImageSet, Normalization};
 use ojas_io::{encode_f32_as, write_safetensors, IoError, SafeTensors, StDtype, TensorOut};
-use ojas_train::lappi::run_control::ConsumedPrefix;
-use ojas_train::lappi::step::{
+use ojas_train::run_control::ConsumedPrefix;
+use ojas_train::step::{
     check_per_entry, AdamWHyper, BankMode, CheckpointContext, HiddenGrad, ParamSpec, SequenceJob,
     StepError, StepProvider,
 };
-use ojas_train::lappi::trainer::{
+use ojas_train::trainer::{
     BatchCounts, ConsumedBatch, HostParams, MicroBatchPlan, MicroLoss, Objective, SequenceWork,
     TrainError,
 };

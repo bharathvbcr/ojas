@@ -180,29 +180,31 @@ To run the same op elsewhere, construct another backend (section 4) with a `Budg
 
 ## 6. First training step (Rust)
 
-The entry point is `ojas_model::Trainer` (re-exported in `ojas::prelude`). `Trainer::new(backend, spec, &params, bin, cfg)` builds it and `step()` returns a `StepReport` with a `loss` (`ojas-model/src/trainer.rs:496` for `new`, `:744` for `step`; `ojas-model/tests/oracle_parity.rs:470` reads `.loss`). The tiny spec is `ModelSpec::tiny()` and its parameters come from `init_params(&spec, seed, &budget)`.
+The unified training engine is `ojas_train::trainer::Trainer<P>` (re-exported in `ojas::prelude` and `ojas_model`), paired with a model's `StepProvider` implementation. For nanolab GPT, `ojas_model::gpt_trainer(backend, spec, &params, bin, provider_cfg, train_cfg)` builds a `Trainer<GptStepProvider<B>>` and `step_sampled()` (from `GptTrainerExt`) returns a `StepReport` with a `loss`. The tiny spec is `ModelSpec::tiny()` and its parameters come from `init_params(&spec, seed, &budget)`.
 
-Through `ojas::prelude::*`, disambiguated aliases (`NanolabLrSchedule`, `NanolabTrainConfig`) avoid collisions with `ojas-train`'s Lappi trainer and schedule types without manual `as` renames. `token_bin` is a test helper (`ojas-model/tests/common/mod.rs:1216`) that writes a deterministic headerless token file and opens it:
+Through `ojas::prelude::*`, there is one `Trainer`, one `TrainConfig`, and one `LrSchedule` across all models — no disambiguated aliases or `as` renames are needed. `token_bin` is a test helper (`ojas-model/tests/common/mod.rs`) that writes a deterministic headerless token file and opens it:
 
 ```rust
 use ojas::prelude::*;
 
-let schedule = NanolabLrSchedule::Cosine(CosineSchedule::new(2, 40).unwrap());
-let cfg = NanolabTrainConfig::nanolab(2, 32, 2, 1337, schedule);   // batch, seq, accum, data seed, schedule
+let schedule = LrSchedule::cosine(2, 40).unwrap();
+let provider_cfg = GptProviderConfig::new(2, 32);           // batch, seq
+let cfg = gpt_train_config(2, 1337, schedule);              // accum, data seed, schedule
 let params = init_params(&ModelSpec::tiny(), 7, &Budget::new(1 << 30)).unwrap();
 let backend = CpuBackend::new(Budget::new(1 << 30)).with_numerics(Numerics::Exact);
 let (_tmp, bin) = token_bin(20_000, 256);                   // test helper
-let mut t = Trainer::new(backend, ModelSpec::tiny(), &params, bin, cfg).unwrap();
-let report = t.step().unwrap();                             // one step; report.loss
+let mut t = gpt_trainer(backend, ModelSpec::tiny(), &params, bin, provider_cfg, cfg).unwrap();
+let report = t.step_sampled().unwrap();                     // one step; report.loss
 ```
 
 Without the test helper, a self-contained starter loop from `ojas-model/examples/first_training_step.rs` (generates a temporary synthetic headerless `u16` token file and cleans it up):
 
 ```rust
 use ojas_core::{Budget, Numerics};
-use ojas_cpu::{CosineSchedule, CpuBackend, LrSchedule};
+use ojas_cpu::CpuBackend;
 use ojas_data::TokenBin;
-use ojas_model::{init_params, ModelSpec, TrainConfig, Trainer};
+use ojas_model::{gpt_train_config, gpt_trainer, init_params, GptProviderConfig, GptTrainerExt, ModelSpec};
+use ojas_train::schedule::LrSchedule;
 
 let spec = ModelSpec::tiny();
 let params = init_params(&spec, 7, &Budget::new(1 << 30)).unwrap();
@@ -219,20 +221,21 @@ let path = std::env::temp_dir().join(format!("ojas-starter-{}.bin", std::process
 std::fs::write(&path, &bytes).unwrap();
 let bin = TokenBin::open_headerless(&path).unwrap();
 
-let schedule = LrSchedule::Cosine(CosineSchedule::new(2, 40).unwrap());
-let cfg = TrainConfig::nanolab(2, 32, 2, 1337, schedule);   // batch, seq, accum, data seed, schedule
-let mut trainer = Trainer::new(backend, spec, &params, bin, cfg).unwrap();
-let report = trainer.step().unwrap();                       // one step; report.loss
+let schedule = LrSchedule::cosine(2, 40).unwrap();
+let provider_cfg = GptProviderConfig::new(2, 32);
+let cfg = gpt_train_config(2, 1337, schedule);
+let mut trainer = gpt_trainer(backend, spec, &params, bin, provider_cfg, cfg).unwrap();
+let report = trainer.step_sampled().unwrap();               // one step; report.loss
 let _ = std::fs::remove_file(&path);
 assert!(report.loss.is_finite());
 ```
 
-- In `checkpoint.rs` the config also sets `tokenizer_hash` and `git_sha` by struct update (`checkpoint.rs:33-39`) because that test writes checkpoints. `ojas-model/src/trainer.rs:1341-1357` builds the same trainer from `TrainConfig::nanolab(2, 32, 1, 1337, schedule)` without them. `nanolab` is at `ojas-model/src/trainer.rs:157`.
-- For your own data, `TokenBin::open_headerless(path)` reads a headerless `u16` file (`ojas-model/src/trainer.rs:1352`).
-- `Numerics::Exact` is the reproducible contract: bits do not depend on thread count, tiling or machine; `Numerics::Fast` is the CPU default (`ojas-cpu/src/backend.rs:97-107`, doc block of `CpuBackend`).
+- In `checkpoint.rs` the config also sets `tokenizer_hash` and `git_sha` by struct update because that test writes checkpoints. `gpt_train_config(accum, seed, schedule)` configures nanolab's default Muon (`0.025`) + AdamW (`6e-4`) hybrid recipe and `max_grad_norm = 1.0`.
+- For your own data, `TokenBin::open_headerless(path)` reads a headerless `u16` file.
+- `Numerics::Exact` is the reproducible contract: bits do not depend on thread count, tiling or machine; `Numerics::Fast` is the CPU default (`ojas-cpu/src/backend.rs`, doc block of `CpuBackend`).
 - Verified by `cargo test -p ojas --test facade` and `cargo test -p ojas-model --release --test checkpoint -- --test-threads=1`.
 - Run it directly with `cargo run --release -p ojas-model --example first_training_step` (or run the checkpoint suite with `cargo test -p ojas-model --release --test checkpoint -- --test-threads=1`).
-- Save, drop and resume bit for bit is the subject of `ojas-model/tests/checkpoint.rs:1-4` and [../checkpoint-v1.md](../checkpoint-v1.md).
+- Save, drop and resume bit for bit is the subject of `ojas-model/tests/checkpoint.rs` and [../checkpoint-v1.md](../checkpoint-v1.md).
 
 What trains on which backend is in the README's "Model coverage by backend" table (`README.md:59-66`, read at bfc24e5 per the README, tests not re-run there). CNN and ViT are listed there as not yet running.
 

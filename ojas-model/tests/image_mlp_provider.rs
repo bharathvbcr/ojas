@@ -23,15 +23,15 @@ use ojas_io::{encode_f32_as, write_safetensors, SafeTensors, StDtype, TensorOut}
 use ojas_model::image_mlp::{
     ClassificationObjective, EpochBatches, ImageBatch, ImageMlpProvider, ImageMlpSpec, STATE_FILE,
 };
-use ojas_train::lappi::recipe::OptimizerRecipe;
-use ojas_train::lappi::run_control::{ConsumedPrefix, MonotonicClock, WallClockCap};
-use ojas_train::lappi::schedule::LrSchedule;
-use ojas_train::lappi::step::{
+use ojas_train::recipe::OptimizerRecipe;
+use ojas_train::run_control::{ConsumedPrefix, MonotonicClock, WallClockCap};
+use ojas_train::schedule::LrSchedule;
+use ojas_train::step::{
     AdamWHyper, BankMode, CheckpointContext, RowTargets, SequenceJob, StepError, StepProvider,
 };
-use ojas_train::lappi::trainer::{
-    train, train_epochs, CheckpointPolicy, ConsumedBatch, EpochSource, Hooks, Objective,
-    ResumeState, TrainConfig, TrainError, TrainResult,
+use ojas_train::trainer::{
+    CheckpointPolicy, ConsumedBatch, EpochSource, Hooks, NonFinitePolicy, Objective, ResumeState,
+    TrainConfig, TrainError, TrainResult, Trainer,
 };
 
 const N: usize = 96;
@@ -136,17 +136,16 @@ fn config(total_steps: u64, checkpoint: Option<CheckpointPolicy>) -> TrainConfig
         schedule: LrSchedule::new(LR, total_steps, 1, LR / 10.0).unwrap(),
         cap: WallClockCap::new(3600.0).unwrap(),
         grad_accum: 1,
-        optimizer: OptimizerRecipe {
-            lr: LR,
-            beta2: 0.999,
-            lower_layers: None,
-        },
+        optimizer: OptimizerRecipe::adamw(LR),
         max_grad_norm: 1.0,
         epoch: 0,
         epochs: 1,
         seed: SEED,
         checkpoint,
         eta: None,
+        on_nonfinite: NonFinitePolicy::Abort,
+        tokenizer_hash: [0; 32],
+        git_sha: [0; 20],
     }
 }
 
@@ -159,18 +158,17 @@ fn run<B: Backend>(
     checkpoint: Option<CheckpointPolicy>,
     resume: Option<ResumeState>,
 ) -> TrainResult {
-    train(
-        provider,
-        &mut ClassificationObjective::new(),
-        EpochBatches::new(set, sampler_config(), 0)
-            .unwrap()
-            .take(batches),
-        &config(total_steps, checkpoint),
-        &MonotonicClock::new(),
-        resume,
-        &mut Hooks::default(),
-    )
-    .unwrap()
+    Trainer::new(provider, config(total_steps, checkpoint))
+        .train(
+            &mut ClassificationObjective::new(),
+            EpochBatches::new(set, sampler_config(), 0)
+                .unwrap()
+                .take(batches),
+            &MonotonicClock::new(),
+            resume,
+            &mut Hooks::default(),
+        )
+        .unwrap()
 }
 
 fn losses(r: &TrainResult) -> Vec<f64> {
@@ -271,21 +269,20 @@ fn two_epochs_checkpointing_every_step_cross_the_boundary() {
     );
     cfg.epochs = 2;
     let mut p = ImageMlpProvider::open(cpu(), spec()).unwrap();
-    let r = train_epochs(
-        &mut p,
-        &mut ClassificationObjective::new(),
-        |epoch| {
-            Ok(EpochSource {
-                batches: EpochBatches::new(&set, sampler_config(), epoch)?,
-                count,
-            })
-        },
-        &cfg,
-        &MonotonicClock::new(),
-        None,
-        &mut Hooks::default(),
-    )
-    .unwrap_or_else(|e| panic!("train_epochs: {e}"));
+    let r = Trainer::new(&mut p, cfg)
+        .train_epochs(
+            &mut ClassificationObjective::new(),
+            |epoch| {
+                Ok(EpochSource {
+                    batches: EpochBatches::new(&set, sampler_config(), epoch)?,
+                    count,
+                })
+            },
+            &MonotonicClock::new(),
+            None,
+            &mut Hooks::default(),
+        )
+        .unwrap_or_else(|e| panic!("train_epochs: {e}"));
     assert_eq!(r.optimizer_steps, 2 * count);
     assert_eq!(p.step_count(), 2 * count);
 }

@@ -12,7 +12,7 @@
 //! [`BankMode::Overwrite`] is the first sequence of a step: its gradient
 //! replaces whatever the slot held. [`BankMode::Add`] is every later one.
 //! This is the pair Lappi's loop feeds (`qd-train/src/trainer.rs`); the enum
-//! is [`ojas_train::lappi::step::BankMode`], the loop's own.
+//! is [`ojas_train::step::BankMode`], the loop's own.
 //!
 //! # Sum order
 //!
@@ -72,7 +72,7 @@ use std::fmt;
 
 use ojas_core::{Backend, DType, OjasError, Tensor};
 
-pub use ojas_train::lappi::step::BankMode;
+pub use ojas_train::step::BankMode;
 
 /// One entry the bank holds a gradient for.
 #[derive(Debug, Clone, PartialEq, Eq)]

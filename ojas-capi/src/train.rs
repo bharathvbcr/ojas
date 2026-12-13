@@ -15,9 +15,13 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use ojas_core::{Autocast, AutocastMode, Backend, OjasError, Tensor};
-use ojas_cpu::{scaled_lr, CosineSchedule, LrSchedule, WsdSchedule};
 use ojas_data::{Batch, BinLayout, TokenBin, TokenWidth};
-use ojas_model::{ModelSpec, NonFinitePolicy, SaveError, TrainConfig, Trainer};
+use ojas_model::{
+    gpt_train_config, gpt_trainer, resume_gpt_trainer, GptProviderConfig, GptStepProvider,
+    GptTrainerExt, ModelSpec, NonFinitePolicy, SaveError, TrainConfig, Trainer,
+};
+use ojas_train::recipe::OptimizerRecipe;
+use ojas_train::schedule::{scaled_lr, LrSchedule};
 
 use crate::gate::Check;
 use crate::load::{self, Verified, PLACEMENT_FIELDS};
@@ -62,6 +66,7 @@ const TRAIN_FIELDS: [(u32, &str, Kind); 16] = [
 /// A token bin and the config to train on it.
 struct Setup {
     bin: TokenBin,
+    provider_cfg: GptProviderConfig,
     cfg: TrainConfig,
 }
 
@@ -82,24 +87,25 @@ fn setup(f: &Fields<'_>) -> Result<Setup, String> {
                     "train: decay_frac is a WSD field; the cosine schedule refuses it".into(),
                 );
             }
-            LrSchedule::Cosine(CosineSchedule::new(warmup, total).map_err(show)?)
+            LrSchedule::cosine(warmup, total).map_err(|e| show(e.into()))?
         }
         SCHEDULE_WSD => {
             let decay = required(f.f64(tag::DECAY_FRAC), tag::DECAY_FRAC)?;
-            LrSchedule::Wsd(WsdSchedule::new(warmup, total, decay).map_err(show)?)
+            LrSchedule::wsd(warmup, total, decay).map_err(|e| show(e.into()))?
         }
         other => return Err(format!("train: unknown schedule {other}")),
     };
-    let mut cfg = TrainConfig::nanolab(
-        usize_of(f, tag::BATCH)?,
-        usize_of(f, tag::SEQ)?,
+    let mut provider_cfg = GptProviderConfig::new(usize_of(f, tag::BATCH)?, usize_of(f, tag::SEQ)?);
+    provider_cfg.autocast = autocast_mode(f.u32(tag::AUTOCAST))?;
+    let mut cfg = gpt_train_config(
         usize_of(f, tag::ACCUM)?,
         required(f.u64(tag::DATA_SEED), tag::DATA_SEED)?,
         schedule,
     );
-    cfg.matrix_lr = required(f.f64(tag::MATRIX_LR), tag::MATRIX_LR)?;
-    cfg.adam_lr = required(f.f64(tag::ADAM_LR), tag::ADAM_LR)?;
-    cfg.grad_clip = required(f.f32(tag::GRAD_CLIP), tag::GRAD_CLIP)?;
+    let matrix_lr = required(f.f64(tag::MATRIX_LR), tag::MATRIX_LR)?;
+    let adam_lr = required(f.f64(tag::ADAM_LR), tag::ADAM_LR)?;
+    cfg.optimizer = OptimizerRecipe::hybrid(matrix_lr, adam_lr);
+    cfg.max_grad_norm = f64::from(required(f.f32(tag::GRAD_CLIP), tag::GRAD_CLIP)?);
     cfg.on_nonfinite = match required(f.u32(tag::ON_NONFINITE), tag::ON_NONFINITE)? {
         0 => NonFinitePolicy::Abort,
         1 => NonFinitePolicy::SkipBatch,
@@ -108,12 +114,15 @@ fn setup(f: &Fields<'_>) -> Result<Setup, String> {
     if let Some(hash) = f.bytes32(tag::TOKENIZER_HASH) {
         cfg.tokenizer_hash = hash;
     }
-    cfg.autocast = autocast_mode(f.u32(tag::AUTOCAST))?;
-    cfg.validate().map_err(show)?;
+    provider_cfg.validate(&cfg).map_err(show)?;
     let raw = required(f.str(tag::TOKEN_BIN), tag::TOKEN_BIN)?;
     let format = required(f.u32(tag::BIN_FORMAT), tag::BIN_FORMAT)?;
     let bin = open_bin(raw, format)?;
-    Ok(Setup { bin, cfg })
+    Ok(Setup {
+        bin,
+        provider_cfg,
+        cfg,
+    })
 }
 
 /// Absent or 0 is off. 1 is bf16. Anything else fails closed.
@@ -176,11 +185,12 @@ fn open_on<B: Backend + Clone>(m: &mut Model<B>, setup: Setup) -> Result<(), Oja
             None => Ok(t.clone()),
         })
         .collect::<Result<Vec<Tensor>, OjasError>>()?;
-    let trainer = Trainer::new(
+    let trainer = gpt_trainer(
         Autocast::new(m.backend.clone()),
         m.spec,
         &host,
         setup.bin,
+        setup.provider_cfg,
         setup.cfg,
     )?;
     m.weights = Weights::Training(Box::new(trainer));
@@ -264,7 +274,9 @@ fn read_batches(r: &mut Reader<'_>) -> Result<Vec<Batch>, String> {
     Ok(batches)
 }
 
-fn trainer_mut<B: Backend>(m: &mut Model<B>) -> Result<&mut Trainer<Autocast<B>>, OjasError> {
+fn trainer_mut<B: Backend>(
+    m: &mut Model<B>,
+) -> Result<&mut Trainer<GptStepProvider<Autocast<B>>>, OjasError> {
     match &mut m.weights {
         Weights::Training(t) => Ok(t),
         Weights::Resident(_) => Err(OjasError::Unsupported {
@@ -277,15 +289,17 @@ fn trainer_mut<B: Backend>(m: &mut Model<B>) -> Result<&mut Trainer<Autocast<B>>
 fn step_on<B: Backend>(m: &mut Model<B>, batches: Option<&[Batch]>) -> Result<StepOut, OjasError> {
     let trainer = trainer_mut(m)?;
     let report = match batches {
-        None => trainer.step()?,
+        None => trainer.step_sampled()?,
         Some(batches) => trainer.step_tokens(batches)?,
     };
     let cfg = trainer.config();
+    let matrix_lr = cfg.optimizer.matrix_lr.unwrap_or(cfg.optimizer.lr);
+    let adam_lr = cfg.optimizer.lr;
     Ok(StepOut {
         loss: report.loss,
         grad_norm: report.grad_norm,
-        matrix_lr: scaled_lr(cfg.matrix_lr, report.lr_multiplier)?,
-        adam_lr: scaled_lr(cfg.adam_lr, report.lr_multiplier)?,
+        matrix_lr: scaled_lr(matrix_lr, report.lr_multiplier)?,
+        adam_lr: scaled_lr(adam_lr, report.lr_multiplier)?,
         step: report.step,
         tokens: report.tokens,
     })
@@ -344,10 +358,11 @@ impl Build for FromCheckpoint {
     }
 
     fn build<B: Backend + Clone>(self, backend: B) -> Result<Model<B>, OjasError> {
-        let trainer = Trainer::resume_from(
+        let trainer = resume_gpt_trainer(
             Autocast::new(backend.clone()),
             &self.dir,
             self.setup.bin,
+            self.setup.provider_cfg,
             self.setup.cfg,
         )?;
         Ok(Model {

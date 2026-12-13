@@ -23,16 +23,16 @@ use std::time::Duration;
 
 use ojas_io::json::JsonValue;
 use ojas_io::sha256::sha256_hex;
-use ojas_train::lappi::mock::ToyProvider;
-use ojas_train::lappi::pyjson::{CANONICAL, dumps};
-use ojas_train::lappi::recipe::OptimizerRecipe;
-use ojas_train::lappi::run_control::{ConsumedPrefix, MonotonicClock, WallClockCap};
-use ojas_train::lappi::schedule::LrSchedule;
-use ojas_train::lappi::step::ParamSpec;
-use ojas_train::lappi::trainer::{
+use ojas_train::mock::ToyProvider;
+use ojas_train::pyjson::{CANONICAL, dumps};
+use ojas_train::recipe::OptimizerRecipe;
+use ojas_train::run_control::{ConsumedPrefix, MonotonicClock, WallClockCap};
+use ojas_train::schedule::LrSchedule;
+use ojas_train::step::ParamSpec;
+use ojas_train::trainer::{
     BatchCounts, CheckpointPolicy, ConsumedBatch, EpochLink, EpochSource, Hooks, HostParams,
-    MAX_TRAINER_JSON_BYTES, MicroBatchPlan, MicroLoss, Objective, ResumeState, SequenceWork,
-    TrainConfig, TrainError, train, train_epochs,
+    MAX_TRAINER_JSON_BYTES, MicroBatchPlan, MicroLoss, NonFinitePolicy, Objective, ResumeState,
+    SequenceWork, TrainConfig, TrainError, Trainer,
 };
 
 // ---------------------------------------------------------------- the run that writes a checkpoint
@@ -161,6 +161,7 @@ fn cfg(dir: PathBuf) -> TrainConfig {
             lr: schedule.peak_lr(),
             beta2: 0.999,
             lower_layers: None,
+            matrix_lr: None,
         },
         max_grad_norm: 1.0,
         epoch: 0,
@@ -168,24 +169,25 @@ fn cfg(dir: PathBuf) -> TrainConfig {
         seed: 7,
         checkpoint: Some(CheckpointPolicy { dir, every: 2 }),
         eta: None,
+        on_nonfinite: NonFinitePolicy::Abort,
+        tokenizer_hash: [0u8; 32],
+        git_sha: [0u8; 20],
     }
 }
 
 /// Two of the schedule's four steps, one checkpoint at step 2; returns that directory.
 fn checkpoint_of(host: Vec<Vec<f32>>, dir: PathBuf) -> PathBuf {
-    let mut provider = ToyProvider::new(8, 4, 2, 42).unwrap();
-    train(
-        &mut provider,
-        &mut Obj::new(host),
-        (0..2).map(|n| Ok::<_, TrainError>(Batch(n))),
-        &cfg(dir),
-        &MonotonicClock::new(),
-        None,
-        &mut Hooks::default(),
-    )
-    .unwrap_or_else(|e| panic!("train: {e}"))
-    .final_checkpoint
-    .expect("a checkpoint")
+    Trainer::new(ToyProvider::new(8, 4, 2, 42).unwrap(), cfg(dir))
+        .train(
+            &mut Obj::new(host),
+            (0..2).map(|n| Ok::<_, TrainError>(Batch(n))),
+            &MonotonicClock::new(),
+            None,
+            &mut Hooks::default(),
+        )
+        .unwrap_or_else(|e| panic!("train: {e}"))
+        .final_checkpoint
+        .expect("a checkpoint")
 }
 
 fn plain_checkpoint(tag: &str) -> (PathBuf, PathBuf) {
@@ -598,17 +600,15 @@ fn names(dir: &Path) -> Vec<String> {
 
 fn resume(ckpt: &Path, dir: PathBuf) -> Result<PathBuf, TrainError> {
     let state = ResumeState::read(ckpt)?;
-    let mut provider = ToyProvider::new(8, 4, 2, 42).unwrap();
-    train(
-        &mut provider,
-        &mut Obj::new(Vec::new()),
-        (0..4).map(|n| Ok::<_, TrainError>(Batch(n))),
-        &cfg(dir),
-        &MonotonicClock::new(),
-        Some(state),
-        &mut Hooks::default(),
-    )
-    .map(|r| r.final_checkpoint.expect("a checkpoint"))
+    Trainer::new(ToyProvider::new(8, 4, 2, 42).unwrap(), cfg(dir))
+        .train(
+            &mut Obj::new(Vec::new()),
+            (0..4).map(|n| Ok::<_, TrainError>(Batch(n))),
+            &MonotonicClock::new(),
+            Some(state),
+            &mut Hooks::default(),
+        )
+        .map(|r| r.final_checkpoint.expect("a checkpoint"))
 }
 
 /// Bug: `last_checkpoint` starts as `None` in every call, so the first checkpoint a resumed run
@@ -662,9 +662,11 @@ fn run_epochs(
     epochs: u64,
     resume: Option<ResumeState>,
 ) -> Result<PathBuf, TrainError> {
-    let mut provider = ToyProvider::new(8, 4, 2, 42).unwrap();
-    train_epochs(
-        &mut provider,
+    Trainer::new(
+        ToyProvider::new(8, 4, 2, 42).unwrap(),
+        epochs_cfg(dir, epochs),
+    )
+    .train_epochs(
         &mut Obj::new(Vec::new()),
         |_epoch| {
             Ok(EpochSource {
@@ -672,7 +674,6 @@ fn run_epochs(
                 count: 2,
             })
         },
-        &epochs_cfg(dir, epochs),
         &MonotonicClock::new(),
         resume,
         &mut Hooks::default(),
@@ -707,12 +708,13 @@ fn a_run_of_three_epochs_finishes_and_leaves_one_resume_point() {
 fn a_resume_cut_at_an_epoch_end_finishes_and_leaves_one_resume_point() {
     let root = scratch("epochcut");
     let dir = root.join("run");
-    let mut provider = ToyProvider::new(8, 4, 2, 42).unwrap();
-    let cut = train(
-        &mut provider,
+    let cut = Trainer::new(
+        ToyProvider::new(8, 4, 2, 42).unwrap(),
+        epochs_cfg(dir.clone(), 2),
+    )
+    .train(
         &mut Obj::new(Vec::new()),
         (0..2).map(|n| Ok::<_, TrainError>(Batch(n))),
-        &epochs_cfg(dir.clone(), 2),
         &MonotonicClock::new(),
         None,
         &mut Hooks::default(),
@@ -736,24 +738,22 @@ fn a_resume_cut_at_an_epoch_end_finishes_and_leaves_one_resume_point() {
 
 /// A checkpoint of epoch 0 after `n` of its two batches, in a run of three epochs.
 fn epoch_zero_checkpoint(dir: PathBuf, n: u64) -> ResumeState {
-    let mut provider = ToyProvider::new(8, 4, 2, 42).unwrap();
     let mut c = epochs_cfg(dir, 3);
     c.checkpoint = Some(CheckpointPolicy {
         dir: c.checkpoint.unwrap().dir,
         every: 1,
     });
-    let ckpt = train(
-        &mut provider,
-        &mut Obj::new(Vec::new()),
-        (0..n).map(|i| Ok::<_, TrainError>(Batch(i))),
-        &c,
-        &MonotonicClock::new(),
-        None,
-        &mut Hooks::default(),
-    )
-    .unwrap_or_else(|e| panic!("train: {e}"))
-    .final_checkpoint
-    .expect("a checkpoint");
+    let ckpt = Trainer::new(ToyProvider::new(8, 4, 2, 42).unwrap(), c)
+        .train(
+            &mut Obj::new(Vec::new()),
+            (0..n).map(|i| Ok::<_, TrainError>(Batch(i))),
+            &MonotonicClock::new(),
+            None,
+            &mut Hooks::default(),
+        )
+        .unwrap_or_else(|e| panic!("train: {e}"))
+        .final_checkpoint
+        .expect("a checkpoint");
     ResumeState::read(&ckpt).unwrap()
 }
 
@@ -795,7 +795,7 @@ struct DigestProvider {
     malformed: bool,
 }
 
-impl ojas_train::lappi::step::StepProvider for DigestProvider {
+impl ojas_train::step::StepProvider for DigestProvider {
     fn parameters(&self) -> &[ParamSpec] {
         self.inner.parameters()
     }
@@ -807,13 +807,13 @@ impl ojas_train::lappi::step::StepProvider for DigestProvider {
     }
     fn accumulate(
         &mut self,
-        job: &ojas_train::lappi::step::SequenceJob<'_>,
-        mode: ojas_train::lappi::step::BankMode,
-        external: Option<&mut ojas_train::lappi::step::HiddenGrad<'_>>,
-    ) -> Result<f64, ojas_train::lappi::step::StepError> {
+        job: &ojas_train::step::SequenceJob<'_>,
+        mode: ojas_train::step::BankMode,
+        external: Option<&mut ojas_train::step::HiddenGrad<'_>>,
+    ) -> Result<f64, ojas_train::step::StepError> {
         self.inner.accumulate(job, mode, external)
     }
-    fn grad_sq_norm(&mut self) -> Result<f64, ojas_train::lappi::step::StepError> {
+    fn grad_sq_norm(&mut self) -> Result<f64, ojas_train::step::StepError> {
         self.inner.grad_sq_norm()
     }
     fn supports_lr_scale(&self) -> bool {
@@ -821,36 +821,33 @@ impl ojas_train::lappi::step::StepProvider for DigestProvider {
     }
     fn adamw_step(
         &mut self,
-        hyper: &ojas_train::lappi::step::AdamWHyper,
+        hyper: &ojas_train::step::AdamWHyper,
         step: u64,
         lr_scale: &[f64],
         weight_decay: &[f64],
-    ) -> Result<(), ojas_train::lappi::step::StepError> {
+    ) -> Result<(), ojas_train::step::StepError> {
         self.inner.adamw_step(hyper, step, lr_scale, weight_decay)
     }
     fn step_count(&self) -> u64 {
         self.inner.step_count()
     }
-    fn read_parameters(&mut self) -> Result<Vec<Vec<f32>>, ojas_train::lappi::step::StepError> {
+    fn read_parameters(&mut self) -> Result<Vec<Vec<f32>>, ojas_train::step::StepError> {
         self.inner.read_parameters()
     }
     fn describe(&self) -> String {
         self.inner.describe()
     }
-    fn save_state(
-        &mut self,
-        dir: &Path,
-    ) -> Result<Vec<PathBuf>, ojas_train::lappi::step::StepError> {
+    fn save_state(&mut self, dir: &Path) -> Result<Vec<PathBuf>, ojas_train::step::StepError> {
         self.inner.save_state(dir)
     }
-    fn load_state(&mut self, dir: &Path) -> Result<(), ojas_train::lappi::step::StepError> {
+    fn load_state(&mut self, dir: &Path) -> Result<(), ojas_train::step::StepError> {
         self.inner.load_state(dir)
     }
     fn save_state_with_digests(
         &mut self,
         dir: &Path,
-        context: &ojas_train::lappi::step::CheckpointContext,
-    ) -> Result<Vec<(PathBuf, Option<String>)>, ojas_train::lappi::step::StepError> {
+        context: &ojas_train::step::CheckpointContext,
+    ) -> Result<Vec<(PathBuf, Option<String>)>, ojas_train::step::StepError> {
         let files = self.inner.save_state_with(dir, context)?;
         Ok(files
             .into_iter()
@@ -870,40 +867,38 @@ impl ojas_train::lappi::step::StepProvider for DigestProvider {
 fn write_checkpoint_uses_precomputed_provider_digests_and_refuses_malformed() {
     let root = scratch("precomputed_digests");
     let ok_dir = root.join("ok");
-    let mut good = DigestProvider {
+    let good = DigestProvider {
         inner: ToyProvider::new(8, 4, 2, 42).unwrap(),
         malformed: false,
     };
-    let ckpt = train(
-        &mut good,
-        &mut Obj::new(Vec::new()),
-        (0..2).map(|n| Ok::<_, TrainError>(Batch(n))),
-        &epochs_cfg(ok_dir, 2),
-        &MonotonicClock::new(),
-        None,
-        &mut Hooks::default(),
-    )
-    .unwrap()
-    .final_checkpoint
-    .expect("a checkpoint");
+    let ckpt = Trainer::new(good, epochs_cfg(ok_dir, 2))
+        .train(
+            &mut Obj::new(Vec::new()),
+            (0..2).map(|n| Ok::<_, TrainError>(Batch(n))),
+            &MonotonicClock::new(),
+            None,
+            &mut Hooks::default(),
+        )
+        .unwrap()
+        .final_checkpoint
+        .expect("a checkpoint");
     // ResumeState::read re-hashes every provider file on disk and verifies it matches trainer.json.
     ResumeState::read(&ckpt).unwrap();
 
     let bad_dir = root.join("bad");
-    let mut bad = DigestProvider {
+    let bad = DigestProvider {
         inner: ToyProvider::new(8, 4, 2, 42).unwrap(),
         malformed: true,
     };
-    let err = train(
-        &mut bad,
-        &mut Obj::new(Vec::new()),
-        (0..2).map(|n| Ok::<_, TrainError>(Batch(n))),
-        &epochs_cfg(bad_dir, 2),
-        &MonotonicClock::new(),
-        None,
-        &mut Hooks::default(),
-    )
-    .unwrap_err();
+    let err = Trainer::new(bad, epochs_cfg(bad_dir, 2))
+        .train(
+            &mut Obj::new(Vec::new()),
+            (0..2).map(|n| Ok::<_, TrainError>(Batch(n))),
+            &MonotonicClock::new(),
+            None,
+            &mut Hooks::default(),
+        )
+        .unwrap_err();
     assert!(
         matches!(err, TrainError::Refused(ref msg) if msg.contains("malformed sha256")),
         "expected refusal for malformed precomputed digest, got {err:?}",

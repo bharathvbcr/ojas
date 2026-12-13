@@ -32,7 +32,7 @@
 //!   [`adapters`] writes and reads the adapter checkpoint
 //!   (`docs/adapter-checkpoint.md`).
 //! - [`step_provider::TapeStepProvider`] puts them together as an
-//!   `ojas_train::lappi::step::StepProvider`: one tape per sequence, the
+//!   `ojas_train::step::StepProvider`: one tape per sequence, the
 //!   bank, AdamW over the trainable entries and the adapter checkpoint;
 //!   [`TapeStepProvider::open_lora_resident`] is the same provider over a resident packed base,
 //!   and [`BaseReport`] says how a provider's base is held.

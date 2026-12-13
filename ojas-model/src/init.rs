@@ -137,7 +137,7 @@ mod tests {
                 name: "w".into(),
                 shape: vec![4],
                 init: Init::Normal { std },
-                group: ojas_cpu::OptimGroup::AdamVector,
+                group: ojas_train::recipe::OptimGroup::AdamVector,
                 trains: true,
             };
             assert!(init_values(&info, 1).is_err(), "std {std} accepted");

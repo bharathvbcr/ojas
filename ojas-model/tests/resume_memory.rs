@@ -9,9 +9,13 @@ mod common;
 
 use common::{token_bin, TempDir};
 use ojas_core::{Budget, Numerics};
-use ojas_cpu::{CosineSchedule, CpuBackend, LrSchedule};
-use ojas_model::{init_params, ModelSpec, TrainConfig, Trainer};
+use ojas_cpu::CpuBackend;
+use ojas_model::{
+    gpt_train_config, gpt_trainer, init_params, resume_gpt_trainer, GptProviderConfig,
+    GptTrainerExt, ModelSpec, TrainConfig,
+};
 use ojas_test_support::PeakAlloc;
+use ojas_train::schedule::LrSchedule;
 
 #[global_allocator]
 static ALLOC: PeakAlloc = PeakAlloc::new();
@@ -20,9 +24,12 @@ fn exact() -> CpuBackend {
     CpuBackend::new(Budget::new(1 << 30)).with_numerics(Numerics::Exact)
 }
 
-fn config() -> TrainConfig {
-    let schedule = LrSchedule::Cosine(CosineSchedule::new(2, 40).unwrap());
-    TrainConfig::nanolab(2, 32, 2, 1337, schedule)
+fn config() -> (GptProviderConfig, TrainConfig) {
+    let schedule = LrSchedule::cosine(2, 40).unwrap();
+    (
+        GptProviderConfig::new(2, 32),
+        gpt_train_config(2, 1337, schedule),
+    )
 }
 
 #[test]
@@ -39,8 +46,9 @@ fn resume_peaks_below_one_extra_embedding() {
     let dir = TempDir::new();
     let (tmp, bin) = token_bin(20_000, 256);
     let params = init_params(&spec, 5, &Budget::new(1 << 30)).unwrap();
-    let mut t = Trainer::new(exact(), spec, &params, bin, config()).unwrap();
-    t.step().unwrap();
+    let (p_cfg, t_cfg) = config();
+    let mut t = gpt_trainer(exact(), spec, &params, bin, p_cfg, t_cfg).unwrap();
+    t.step_sampled().unwrap();
     t.save(&dir.ckpt()).unwrap();
     drop(t);
     drop(params);
@@ -49,10 +57,10 @@ fn resume_peaks_below_one_extra_embedding() {
     let embedding = spec.vocab * spec.n_embd * 4;
     let backend = exact();
     let bin = tmp.reopen();
-    let cfg = config();
+    let (p_cfg, t_cfg) = config();
     let base = ALLOC.live();
     ALLOC.reset_peak();
-    let resumed = Trainer::resume_from(backend, &dir.ckpt(), bin, cfg).unwrap();
+    let resumed = resume_gpt_trainer(backend, &dir.ckpt(), bin, p_cfg, t_cfg).unwrap();
     let peak = ALLOC.peak() - base;
     let kept = ALLOC.live() - base;
     let transient = peak - kept;

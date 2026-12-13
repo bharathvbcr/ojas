@@ -21,45 +21,15 @@ use std::sync::Arc;
 use ojas_core::{
     checked_product, clip_scale, next_step, AdamWConfig, MuonNs5Config, Numerics, OjasError,
 };
+use ojas_train::recipe::{OptimGroup, ADAM_HYBRID_WEIGHT_DECAY, MUON_MOMENTUM, MUON_WEIGHT_DECAY};
+use ojas_train::schedule::scaled_lr;
 
 use crate::optim::{adamw, muon_ns5, total_norm};
 use crate::pool::{Exec, Pool};
-use crate::schedule::scaled_lr;
 use crate::validate::{all_finite, nonfinite};
-
-/// Muon decoupled weight decay. Nanolab `weight_decay` default, 2-D only.
-pub const MUON_WEIGHT_DECAY: f64 = 0.1;
-
-/// AdamW weight decay on embeddings and vectors in the Muon hybrid.
-pub const ADAM_HYBRID_WEIGHT_DECAY: f64 = 0.0;
-
-/// Nanolab `muon_momentum` default used by this hybrid step.
-pub const MUON_MOMENTUM: f64 = 0.99;
 
 /// Largest accumulation count that is an exact `f32`.
 const ACCUM_COUNT_MAX: u64 = 1 << 24;
-
-/// Which optimizer owns a parameter.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OptimGroup {
-    /// Hidden matrix. Muon NS5, weight decay [`MUON_WEIGHT_DECAY`].
-    MuonMatrix,
-    /// Token embedding or tied head. AdamW, weight decay 0.
-    AdamEmbedding,
-    /// Bias, norm scale, or any other vector. AdamW, weight decay 0.
-    AdamVector,
-}
-
-/// `embedding` wins over rank: an embedding matrix does not go to Muon.
-pub fn optim_group(ndim: usize, embedding: bool) -> OptimGroup {
-    if embedding {
-        OptimGroup::AdamEmbedding
-    } else if ndim >= 2 {
-        OptimGroup::MuonMatrix
-    } else {
-        OptimGroup::AdamVector
-    }
-}
 
 /// Running sum of micro-batch gradients.
 #[derive(Clone, Debug)]

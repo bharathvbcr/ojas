@@ -7,14 +7,14 @@
 use std::path::PathBuf;
 
 use ojas_io::json::parse_json;
-use ojas_train::lappi::mock::ToyProvider;
-use ojas_train::lappi::pyjson::{CANONICAL, dumps};
-use ojas_train::lappi::recipe::OptimizerRecipe;
-use ojas_train::lappi::run_control::{ConsumedPrefix, MonotonicClock, WallClockCap};
-use ojas_train::lappi::schedule::{Decay, LrSchedule, MAX_LOSS_POINTS, ScheduleError};
-use ojas_train::lappi::trainer::{
+use ojas_train::mock::ToyProvider;
+use ojas_train::pyjson::{CANONICAL, dumps};
+use ojas_train::recipe::OptimizerRecipe;
+use ojas_train::run_control::{ConsumedPrefix, MonotonicClock, WallClockCap};
+use ojas_train::schedule::{Decay, LrSchedule, MAX_LOSS_POINTS, ScheduleError};
+use ojas_train::trainer::{
     BatchCounts, CheckpointPolicy, ConsumedBatch, Hooks, HostParams, MicroBatchPlan, MicroLoss,
-    Objective, ResumeState, SequenceWork, TrainConfig, TrainError, train,
+    NonFinitePolicy, Objective, ResumeState, SequenceWork, TrainConfig, TrainError, Trainer,
 };
 
 const STEP_4_HALF: Decay = Decay::Step {
@@ -347,6 +347,7 @@ fn a_checkpoint_records_and_reads_back_each_decay() {
                 lr: 1e-2,
                 beta2: 0.999,
                 lower_layers: None,
+                matrix_lr: None,
             },
             max_grad_norm: 1.0,
             epoch: 0,
@@ -357,18 +358,20 @@ fn a_checkpoint_records_and_reads_back_each_decay() {
                 every: 2,
             }),
             eta: None,
+            on_nonfinite: NonFinitePolicy::Abort,
+            tokenizer_hash: [0u8; 32],
+            git_sha: [0u8; 20],
         };
-        let mut provider = ToyProvider::new(8, 4, 2, 42).unwrap();
-        let result = train(
-            &mut provider,
-            &mut NextToken,
-            (0..2).map(|n| Ok::<_, TrainError>(Batch(n))),
-            &cfg,
-            &MonotonicClock::new(),
-            None,
-            &mut Hooks::default(),
-        )
-        .expect("train");
+        let mut trainer = Trainer::new(ToyProvider::new(8, 4, 2, 42).unwrap(), cfg);
+        let result = trainer
+            .train(
+                &mut NextToken,
+                (0..2).map(|n| Ok::<_, TrainError>(Batch(n))),
+                &MonotonicClock::new(),
+                None,
+                &mut Hooks::default(),
+            )
+            .expect("train");
         let state = ResumeState::read(&result.final_checkpoint.expect("checkpoint")).unwrap();
         assert_eq!(state.schedule, schedule, "{d:?}");
         assert_eq!(state.schedule.decay(), d);

@@ -1,7 +1,7 @@
 //! One-layer train loop: bit-identical reruns, and micro-batch reduction.
 
 use ojas_autograd::{TinyTrain, TokenBatch};
-use ojas_cpu::OptimGroup;
+use ojas_train::recipe::OptimGroup;
 
 fn batch(ids: &[u32], targets: &[u32], rows: usize) -> TokenBatch {
     TokenBatch::try_new(ids.to_vec(), targets.to_vec(), rows, 4).unwrap()

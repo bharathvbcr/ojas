@@ -1,15 +1,7 @@
-//! Training loop, schedules and recipes over ojas.
+//! Unified training engine, learning-rate schedules, and optimizer recipes over ojas.
 //!
-//! **Here now:** [`sha256`], re-exported from `ojas_io::sha256` (its home, so
-//! the checkpoint loader can hash a base file): a hand-rolled FIPS 180-4
-//! SHA-256, streaming and one-shot, for artifact and checkpoint digests. ojas
-//! has no `sha2` dependency, so this is the one implementation in the
-//! workspace.
-//!
-//! **Moved in (phase A):** Lappi's `qd-train` modules `step`, `trainer`,
-//! `schedule`, `recipe`, `adamw`, `mock`, `run_control` and `pyjson`, imported
-//! with their history under [`lappi`]. JSON goes through `ojas_io::json` and
-//! digests through `ojas_io::sha256`.
+//! All training workloads — from GPT pre-training (`GptStepProvider`) to Qwen3.5 LoRA
+//! fine-tuning — run through [`trainer::Trainer`], parameterized by any [`step::StepProvider`].
 //!
 //! This crate depends on `ojas-core` and `ojas-io` only. It does not depend on
 //! `ojas-qwen35` or tessl, and it builds on every platform.
@@ -17,7 +9,7 @@
 //! # Example
 //!
 //! ```
-//! use ojas_train::lappi::schedule::LrSchedule;
+//! use ojas_train::schedule::LrSchedule;
 //!
 //! let schedule = LrSchedule::new(1e-3, 100, 10, 1e-4)?;
 //! let lr_start = schedule.lr_at(0)?;
@@ -31,20 +23,30 @@
 
 #![forbid(unsafe_code)]
 
-pub mod lappi;
+pub mod adamw;
+pub mod lm;
+pub mod mock;
+pub mod pyjson;
+pub mod recipe;
+pub mod run_control;
+pub mod schedule;
+pub mod step;
+pub mod trainer;
 
 pub use ojas_io::sha256;
 
 /// Curated user-facing training loop, schedule, recipe, and step-provider types for `ojas-train`.
 pub mod prelude {
-    pub use crate::lappi::recipe::{EntryHyper, OptimizerRecipe};
-    pub use crate::lappi::schedule::{Decay, LrSchedule, ScheduleError};
-    pub use crate::lappi::step::{
+    pub use crate::recipe::{EntryHyper, OptimGroup, OptimizerRecipe, optim_group};
+    pub use crate::run_control::{Clock, MonotonicClock, WallClockCap};
+    pub use crate::schedule::{Decay, LrSchedule, ScheduleError, scaled_lr};
+    pub use crate::sha256;
+    pub use crate::step::{
         AdamWHyper, BankMode, ParamSpec, SequenceJob, StepError, StepProvider, StorageDtype,
     };
-    pub use crate::lappi::trainer::{
-        CheckpointPolicy, EtaRule, Hooks, Objective, Progress, ResumeState, StepRecord,
-        Termination, TrainConfig, TrainError, TrainResult, train,
+    pub use crate::trainer::{
+        CheckpointPolicy, EpochSource, EtaRule, Hooks, NonFinitePolicy, Objective, Progress,
+        ResumeState, StepRecord, TableRule, Termination, TrainConfig, TrainError, TrainResult,
+        TrainState, Trainer,
     };
-    pub use crate::sha256;
 }

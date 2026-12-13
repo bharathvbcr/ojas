@@ -20,10 +20,12 @@ use std::time::{Duration, Instant};
 
 use common::token_bin;
 use ojas_core::{BackendCore, Budget};
-use ojas_cpu::{CosineSchedule, LrSchedule};
 use ojas_metal::{MetalBackend, WaitCounts};
-use ojas_model::{init_params, ModelSpec, TrainConfig, Trainer};
+use ojas_model::{
+    gpt_train_config, gpt_trainer, init_params, GptProviderConfig, GptTrainerExt, ModelSpec,
+};
 use ojas_test_support::skip::{open_or_skip, Gpu};
+use ojas_train::schedule::LrSchedule;
 
 const STEPS: usize = 3;
 
@@ -78,15 +80,16 @@ fn measure(run: &Run, inline: bool) -> Option<Vec<Step>> {
     let spec = run.spec;
     let params = init_params(&spec, 5, &Budget::new(run.budget)).unwrap();
     let (_tmp, bin) = token_bin(run.tokens, spec.vocab as u32);
-    let schedule = LrSchedule::Cosine(CosineSchedule::new(2, 40).unwrap());
-    let config = TrainConfig::nanolab(run.batch, run.seq, run.accum, 1337, schedule);
-    let mut t = Trainer::new(backend, spec, &params, bin, config).unwrap();
-    t.step().unwrap();
+    let schedule = LrSchedule::cosine(2, 40).unwrap();
+    let train_cfg = gpt_train_config(run.accum, 1337, schedule);
+    let provider_cfg = GptProviderConfig::new(run.batch, run.seq);
+    let mut t = gpt_trainer(backend, spec, &params, bin, provider_cfg, train_cfg).unwrap();
+    t.step_sampled().unwrap();
     let per_step = (0..STEPS)
         .map(|_| {
             let before = t.backend().wait_counts();
             let start = Instant::now();
-            t.step().unwrap();
+            t.step_sampled().unwrap();
             Step {
                 time: start.elapsed(),
                 waits: t.backend().wait_counts().since(&before),

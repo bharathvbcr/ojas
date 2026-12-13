@@ -21,9 +21,7 @@ use ojas_model::qwen35::{
     lora_targets, BaseStorageKind, DeviceHooks, LoraInit, OpenConfig, TapeStepProvider, LORA_KINDS,
 };
 use ojas_model::{ActivationCheckpoint, DEFAULT_CE_CHUNK};
-use ojas_train::lappi::step::{
-    AdamWHyper, BankMode, RowTargets, SequenceJob, StepError, StepProvider,
-};
+use ojas_train::step::{AdamWHyper, BankMode, RowTargets, SequenceJob, StepError, StepProvider};
 use qwen35_common::lora::*;
 use qwen35_common::*;
 use qwen35_q8_common::*;

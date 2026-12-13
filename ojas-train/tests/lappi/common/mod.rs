@@ -9,7 +9,7 @@ pub mod pins;
 use std::path::PathBuf;
 
 use ojas_io::json::{JsonValue, parse_json};
-use ojas_train::lappi::pyjson::float_fromhex;
+use ojas_train::pyjson::float_fromhex;
 
 /// `ojas-train`.
 pub fn crate_dir() -> PathBuf {

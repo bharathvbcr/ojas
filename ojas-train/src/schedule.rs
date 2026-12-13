@@ -18,12 +18,22 @@
 
 use std::fmt;
 
+use ojas_core::OjasError;
 use ojas_io::json::JsonValue as Value;
 
 use super::pyjson::{PyJsonError, float, obj};
 
 /// `run_control.MAX_LOSS_POINTS`: one loss point per optimizer step bounds the schedule too.
 pub const MAX_LOSS_POINTS: u64 = 5_000_000;
+
+/// Floor as a fraction of the peak. Nanolab `lr_floor_frac` default.
+pub const COSINE_FLOOR_FRAC: f64 = 0.1;
+
+/// Nanolab `wsd_decay_frac` default: the last fifth of the run decays.
+pub const WSD_DECAY_FRAC: f64 = 0.2;
+
+/// Largest integer that is exact in `f64`. `step + 1` must stay inside it.
+const F64_INT_MAX: u64 = 1 << 53;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ScheduleError {
@@ -46,11 +56,43 @@ impl fmt::Display for ScheduleError {
 
 impl std::error::Error for ScheduleError {}
 
+impl From<ScheduleError> for OjasError {
+    fn from(err: ScheduleError) -> Self {
+        OjasError::OutOfRange {
+            op: "lr_schedule",
+            detail: err.to_string(),
+        }
+    }
+}
+
+fn exact_step(step: u64) -> Result<(), ScheduleError> {
+    if step > F64_INT_MAX {
+        Err(ScheduleError::Invalid(format!(
+            "step {step} is not an exact f64 integer"
+        )))
+    } else {
+        Ok(())
+    }
+}
+
+/// `initial_lr * multiplier`. Both factors and the product must be finite.
+pub fn scaled_lr(initial_lr: f64, multiplier: f64) -> Result<f64, OjasError> {
+    const OP: &str = "lr_schedule";
+    if !(initial_lr.is_finite() && multiplier.is_finite()) {
+        return Err(OjasError::NonFinite { op: OP });
+    }
+    let lr = initial_lr * multiplier;
+    if !lr.is_finite() {
+        return Err(OjasError::NonFinite { op: OP });
+    }
+    Ok(lr)
+}
+
 /// How the rate falls from the peak to `min_lr` once the warmup ends. The warmup is the same
 /// linear ramp for every kind.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Decay {
-    /// Lappi's schedule: `0.5 * (1 + cos(pi * x))`. What [`LrSchedule::new`] builds.
+    /// Cosine decay: `0.5 * (1 + cos(pi * x))`. What [`LrSchedule::new`] and [`LrSchedule::cosine`] build.
     Cosine,
     /// The peak, held to the last step.
     Constant,
@@ -60,18 +102,21 @@ pub enum Decay {
     /// `gamma` every `every` steps. Evaluated with `f64::powi`, not with a Python `**` oracle;
     /// the two may differ in the last bit.
     Step { every: u64, gamma: f64 },
+    /// Warmup-stable-decay (`WSD`): holds peak `1.0` until `total - trunc(decay_frac * total)`,
+    /// then decays linearly down to the floor over the remaining steps.
+    Wsd { decay_frac: f64 },
 }
 
 impl Decay {
     /// The decay a schedule object records: the inverse of [`LrSchedule::to_json`]'s `"decay"`
     /// member. Absent is cosine (what Python's four-key form means); an unknown kind, a
-    /// missing or ill-typed field, a member the kind does not have, or a step decay that
+    /// missing or ill-typed field, a member the kind does not have, or a decay that
     /// [`Decay::validate`] refuses is an error. A `"decay"` that is not an object (a string, a
     /// number, an array, `null`) reports "decay is not an object", not a missing member.
     ///
     /// The explicit `{"kind": "cosine"}` is refused as an unknown kind, on purpose: cosine is
     /// the absence of the member (`Decay::to_json` never writes it), and accepting a second
-    /// spelling would widen a format shared with Lappi.
+    /// spelling would widen a format shared with external checkpoint readers.
     pub fn from_json(schedule: &Value) -> Result<Self, ScheduleError> {
         let bad = |m: String| ScheduleError::Invalid(m);
         let d = match schedule.field_opt("decay") {
@@ -103,9 +148,17 @@ impl Decay {
                 },
                 &["kind", "every", "gamma"],
             ),
+            "wsd" => (
+                Self::Wsd {
+                    decay_frac: member("decay_frac")?
+                        .as_f64()
+                        .map_err(|_| bad("decay decay_frac is not a number".into()))?,
+                },
+                &["kind", "decay_frac"],
+            ),
             other => {
                 return Err(bad(format!(
-                    "decay kind {other:?} is not constant, linear or step"
+                    "decay kind {other:?} is not constant, linear, step or wsd"
                 )));
             }
         };
@@ -117,19 +170,30 @@ impl Decay {
 
     /// The one owner of the decay's own rule, called by [`LrSchedule::with_decay`] and by
     /// [`Decay::from_json`]: a step decay needs `every > 0` and a `gamma` that is finite and
-    /// in `(0, 1]` (so `-0.0`, and a literal that underflows to `0.0`, are refused).
+    /// in `(0, 1]` (so `-0.0`, and a literal that underflows to `0.0`, are refused); a WSD decay
+    /// needs `decay_frac` finite and in `[0, 1]`.
     pub fn validate(&self) -> Result<(), ScheduleError> {
-        if let Self::Step { every, gamma } = *self {
-            if every == 0 {
-                return Err(ScheduleError::Invalid(
-                    "step decay: every must be positive, got 0".into(),
-                ));
+        match *self {
+            Self::Step { every, gamma } => {
+                if every == 0 {
+                    return Err(ScheduleError::Invalid(
+                        "step decay: every must be positive, got 0".into(),
+                    ));
+                }
+                if !(gamma.is_finite() && gamma > 0.0 && gamma <= 1.0) {
+                    return Err(ScheduleError::Invalid(format!(
+                        "step decay: gamma must be finite and in (0, 1], got {gamma}"
+                    )));
+                }
             }
-            if !(gamma.is_finite() && gamma > 0.0 && gamma <= 1.0) {
-                return Err(ScheduleError::Invalid(format!(
-                    "step decay: gamma must be finite and in (0, 1], got {gamma}"
-                )));
+            Self::Wsd { decay_frac } => {
+                if !(decay_frac.is_finite() && (0.0..=1.0).contains(&decay_frac)) {
+                    return Err(ScheduleError::Invalid(format!(
+                        "wsd decay: decay fraction {decay_frac} is outside [0, 1]"
+                    )));
+                }
             }
+            Self::Cosine | Self::Constant | Self::Linear => {}
         }
         Ok(())
     }
@@ -144,6 +208,10 @@ impl Decay {
                 ("kind", Value::from("step")),
                 ("every", Value::from(every)),
                 ("gamma", float(gamma)?),
+            ])?),
+            Self::Wsd { decay_frac } => Some(obj([
+                ("kind", Value::from("wsd")),
+                ("decay_frac", float(decay_frac)?),
             ])?),
         })
     }
@@ -224,6 +292,48 @@ impl LrSchedule {
         })
     }
 
+    /// Multiplier-mode cosine schedule (`peak_lr = 1.0`, floor [`COSINE_FLOOR_FRAC`]), matching
+    /// nanolab's `CosineSchedule`: `total_steps` must be non-zero and both step counts exact `f64`
+    /// integers. `warmup_steps == 0` means no warmup.
+    pub fn cosine(warmup_steps: u64, total_steps: u64) -> Result<Self, ScheduleError> {
+        if total_steps == 0 {
+            return Err(ScheduleError::Invalid("total steps 0".into()));
+        }
+        exact_step(warmup_steps)?;
+        exact_step(total_steps)?;
+        Ok(Self {
+            peak_lr: 1.0,
+            total_steps,
+            warmup_steps,
+            min_lr: COSINE_FLOOR_FRAC,
+            decay: Decay::Cosine,
+        })
+    }
+
+    /// Multiplier-mode warmup-stable-decay schedule (`peak_lr = 1.0`, floor [`COSINE_FLOOR_FRAC`]),
+    /// matching nanolab's `WSDSchedule`: `total_steps` must be non-zero, `decay_frac` in `[0, 1]`,
+    /// and both step counts exact `f64` integers.
+    pub fn wsd(
+        warmup_steps: u64,
+        total_steps: u64,
+        decay_frac: f64,
+    ) -> Result<Self, ScheduleError> {
+        if total_steps == 0 {
+            return Err(ScheduleError::Invalid("total steps 0".into()));
+        }
+        let decay = Decay::Wsd { decay_frac };
+        decay.validate()?;
+        exact_step(warmup_steps)?;
+        exact_step(total_steps)?;
+        Ok(Self {
+            peak_lr: 1.0,
+            total_steps,
+            warmup_steps,
+            min_lr: COSINE_FLOOR_FRAC,
+            decay,
+        })
+    }
+
     /// `tools/real_ft_run._control`'s schedule: peak `lr`, warmup `max(1, steps // 20)`, floor
     /// `lr / 10`. The `max(1, ...)` matters below 20 steps: rung (b)'s 20-step run warms up for
     /// one step, not zero.
@@ -284,13 +394,75 @@ impl LrSchedule {
                 })?;
                 gamma.powi(k)
             }
+            Decay::Wsd { decay_frac } => {
+                let decay_steps = (decay_frac * self.total_steps as f64) as u64;
+                let decay_start = self.total_steps - decay_steps;
+                if step < decay_start {
+                    1.0
+                } else {
+                    1.0 - (step - decay_start) as f64 / decay_steps.max(1) as f64
+                }
+            }
         };
         Ok(self.min_lr + (self.peak_lr - self.min_lr) * decay)
     }
 
+    /// Dimensionless multiplier applied to each optimizer group's initial learning rate at `step`
+    /// (0-based), matching nanolab's exact f64 operation order.
+    pub fn multiplier(&self, step: u64) -> Result<f64, ScheduleError> {
+        if step.checked_add(1).is_none() {
+            return Err(ScheduleError::Invalid("step counter is u64::MAX".into()));
+        }
+        exact_step(step)?;
+        exact_step(step + 1)?;
+        let floor = self.min_lr / self.peak_lr;
+        match self.decay {
+            Decay::Cosine => {
+                let step_f = step as f64;
+                let warmup = self.warmup_steps as f64;
+                if step < self.warmup_steps {
+                    return Ok((step_f + 1.0) / warmup);
+                }
+                let span = (self.total_steps as f64) - warmup;
+                let denom = if span < 1.0 { 1.0 } else { span };
+                let t = ((step_f - warmup) / denom).clamp(0.0, 1.0);
+                let multiplier =
+                    floor + (1.0 - floor) * 0.5 * (1.0 + (std::f64::consts::PI * t).cos());
+                if !multiplier.is_finite() {
+                    return Err(ScheduleError::Invalid("non-finite multiplier".into()));
+                }
+                Ok(multiplier)
+            }
+            Decay::Wsd { decay_frac } => {
+                if step > self.total_steps {
+                    return Err(ScheduleError::PastEnd {
+                        step,
+                        total: self.total_steps,
+                    });
+                }
+                if step < self.warmup_steps {
+                    return Ok((step as f64 + 1.0) / self.warmup_steps as f64);
+                }
+                let decay_steps = (decay_frac * self.total_steps as f64) as u64;
+                let decay_start = self.total_steps - decay_steps;
+                if step < decay_start {
+                    return Ok(1.0);
+                }
+                let frac = (step - decay_start) as f64 / decay_steps.max(1) as f64;
+                let multiplier = floor + (1.0 - floor) * (1.0 - frac);
+                if !multiplier.is_finite() {
+                    return Err(ScheduleError::Invalid("non-finite multiplier".into()));
+                }
+                Ok(multiplier)
+            }
+            Decay::Constant | Decay::Linear | Decay::Step { .. } => {
+                Ok(self.lr_at(step)? / self.peak_lr)
+            }
+        }
+    }
+
     /// `LRSchedule.to_json`, as the checkpoint and the manifest record it. A cosine schedule
-    /// writes exactly Python's four keys; any other decay adds a `"decay"` object (Python's
-    /// reader never sees one, because Lappi's runs are cosine).
+    /// writes exactly Python's four keys; any other decay adds a `"decay"` object.
     pub fn to_json(&self) -> Result<Value, PyJsonError> {
         let mut pairs = vec![
             ("peak_lr", float(self.peak_lr)?),

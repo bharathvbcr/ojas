@@ -479,17 +479,17 @@ fn step_tokens_match_an_eval_forward_and_a_bad_shape_does_not_free() {
     assert!(got.grad_norm.is_finite() && got.grad_norm > 0.0, "{got:?}");
     assert_eq!(got.step, 1);
     assert_eq!(got.tokens, 2 * u64::from(SEQ));
-    let mult = ojas_cpu::CosineSchedule::new(2, 40)
+    let mult = ojas_train::schedule::LrSchedule::cosine(2, 40)
         .unwrap()
         .multiplier(0)
         .unwrap();
     assert_eq!(
         got.matrix_lr,
-        ojas_cpu::scaled_lr(ojas_model::NANOLAB_MATRIX_LR, mult).unwrap()
+        ojas_train::schedule::scaled_lr(ojas_model::NANOLAB_MATRIX_LR, mult).unwrap()
     );
     assert_eq!(
         got.adam_lr,
-        ojas_cpu::scaled_lr(ojas_model::NANOLAB_ADAM_LR, mult).unwrap()
+        ojas_train::schedule::scaled_lr(ojas_model::NANOLAB_ADAM_LR, mult).unwrap()
     );
 
     let y2: Vec<u32> = y.iter().map(|t| (t + 3) % 64).collect();

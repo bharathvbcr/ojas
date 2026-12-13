@@ -1,68 +1,53 @@
-//! Device-resident training step (`docs/framework-design.md` §3).
+//! GPT [`StepProvider`] and device-resident training step (`docs/framework-design.md` §3).
 //!
-//! [`Trainer`] owns the parameters (uniquely), their optimizer moments, the
-//! step counter, the schedule, the token bin with its sampler cursor, and a
-//! [`TrainState`]. One [`Trainer::step`]:
-//! 1. `mult = schedule.multiplier(step)` at the pre-increment step.
-//! 2. Weight each micro-batch by its share of the step's valid targets,
-//!    `w_i = n_i / N` (`n_i` counts the targets that are not
-//!    `ignore_index`), which is `1/K` when every count is equal. For each
-//!    micro-batch with `w_i > 0`: clear the tape, bind every parameter as a
-//!    leaf, forward through every block and the fused head,
-//!    `backward_seeded(loss, w_i)`, then `take_grad` and
-//!    [`ojas_core::BackendFloat::accumulate_grad`] into trainer-owned buffers. Losses are
-//!    weighted and summed on the device. A micro-batch whose targets are all
-//!    ignored has `w_i = 0` and is not run (its ids are still checked); a
-//!    step whose targets are all ignored is [`OjasError::NonFinite`].
-//! 3. Clear the tape, so the in-place optimizer owns each parameter alone.
-//! 4. `clip_grad_norm(grads, grad_clip)`.
-//! 5. Muon NS5 or AdamW per parameter, with `ojas_cpu::optim_group`'s
-//!    constants, exactly as `ojas_cpu::HybridOptimizer::step` forms them.
-//! 6. `backend.sync()`, then the one readback of the step: the weighted loss.
-//! 7. Commit: the step counter and the data cursor advance together.
+//! [`GptStepProvider`] owns the nanolab GPT parameters (uniquely), their
+//! Muon+AdamW hybrid optimizer moments, the step counter, RoPE tables,
+//! optional token bin with its sampler cursor, and a [`TrainState`]. It
+//! implements [`ojas_core::step::StepProvider`] so the unified
+//! [`ojas_train::trainer::Trainer`] drives GPT training through both:
 //!
-//! An error in steps 1-4 leaves parameters, moments, step and cursor as
-//! they were. An error in steps 5-6 marks the trainer
-//! [`TrainState::Poisoned`]; every later step is refused with
-//! [`OjasError::Poisoned`] (resume from a checkpoint instead).
-//! One error in step 6 is not that: an [`OjasError::WaitTimeout`] from the
-//! closing `backend.sync()` after every update applied. The device is slow,
-//! not faulted, so the step is committed (counter, cursor, skip count and
-//! peak advance), the trainer stays `Ready` with [`Trainer::pending_settle`]
-//! set, and the call returns the `WaitTimeout`: the loss was never read, so
-//! there is no [`StepReport`]. The next step, step_tokens or save first
-//! syncs again: `Ok` clears the marker, a `WaitTimeout` is returned with
-//! nothing changed (a save writes nothing), and any other error poisons.
-//! A `WaitTimeout` from the optimizer itself still poisons.
-//! An [`OjasError::Poisoned`] from the autocast wrapper during the forward
-//! or backward is a step 2 error: [`TrainState`] stays `Ready` because the
-//! wrapper itself stays poisoned, and the next step fails the same way
-//! until a new trainer is built.
+//! - The generic [`StepProvider`] loop (`Trainer::train`, `Trainer::train_epochs`),
+//!   supporting wall-clock caps, multi-epoch runs, [`NonFinitePolicy`], and
+//!   unified checkpointing;
+//! - The nanolab sampled / token-batch stepping API ([`GptTrainerExt::step_sampled`],
+//!   [`GptTrainerExt::step_tokens`]) and Checkpoint v1 directory save/resume
+//!   ([`GptTrainerExt::save`], [`resume_gpt_trainer`]).
 //!
-//! The data cursor is the sampler's ([`ojas_data::BatchSampler::cursor`]):
-//! `shard` is the epoch and `token_index` the ordinal of the next window
-//! within it, not a token offset.
-//!
-//! Checkpoints are `crate::checkpoint`'s ([`Trainer::save`],
-//! [`Trainer::resume_from`]). A trainer carries a run id: a hash of the
-//! spec, the train config and the initial weights, fixed by
-//! [`Trainer::new`] and kept across resumes, so files of two runs are
-//! never mixed.
+//! An error in steps 1-4 (schedule, forward/backward, grad clipping) leaves
+//! parameters, moments, step and cursor unchanged. An error in steps 5-6
+//! (optimizer apply or closing sync) marks the provider [`TrainState::Poisoned`];
+//! every later step is refused with [`OjasError::Poisoned`]. One error in step 6
+//! is not that: an [`OjasError::WaitTimeout`] from the closing `backend.sync()`
+//! after every update applied leaves the provider `Ready` with
+//! [`GptStepProvider::pending_settle`] set, commits the step, and returns
+//! `WaitTimeout`.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 
 use ojas_autograd::Tape;
+use ojas_core::step::{
+    check_per_entry, AdamWHyper, BankMode, HiddenGrad, ParamSpec, SequenceJob, StepError,
+    StepProvider, StorageDtype,
+};
 use ojas_core::{
     next_step, AdamWConfig, AutocastGuard, AutocastMode, Backend, BackendId, CeChunk, DType,
     DataCursor, MuonNs5Config, Ns5Precision, OjasError, OptimizerKind, Tensor,
 };
-use ojas_cpu::{
-    scaled_lr, LrSchedule, OptimGroup, ADAM_HYBRID_WEIGHT_DECAY, MUON_MOMENTUM, MUON_WEIGHT_DECAY,
-};
 use ojas_data::{Batch, BatchSampler, DataError, SamplerConfig, TokenBin};
-use ojas_io::quote;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::OnceLock;
+use ojas_io::{encode_f32_as, quote, write_safetensors, SafeTensors, StDtype, TensorOut};
+use ojas_train::recipe::{
+    OptimGroup, OptimizerRecipe, ADAM_HYBRID_WEIGHT_DECAY, MUON_MOMENTUM, MUON_WEIGHT_DECAY,
+};
+use ojas_train::schedule::{scaled_lr, Decay, LrSchedule};
+use ojas_train::trainer::{
+    NonFinitePolicy, TrainConfig, TrainState, Trainer, MAX_CONSECUTIVE_SKIPS,
+};
 
-use crate::block::{bind, forward_loss, ActivationCheckpoint, Rope};
+use crate::block::{bind, forward_loss, hidden, ActivationCheckpoint, Rope};
+use crate::checkpoint::{SaveError, SavePoll};
 use crate::init::{fnv1a, fnv1a_extend};
 use crate::names::{param_table, ParamInfo};
 use crate::spec::ModelSpec;
@@ -85,58 +70,18 @@ pub const DEFAULT_CE_CHUNK: CeChunk = CeChunk {
 /// subnormal one).
 const MAX_ACCUM: usize = 1 << 24;
 
-/// Consecutive [`OjasError::NonFinite`] steps [`Trainer::step`] skips under
-/// [`NonFinitePolicy::SkipBatch`] before it stops skipping and returns an
-/// [`OjasError::OutOfRange`] naming the run of failures (ft-9c13f472 D9).
-/// The count lives in memory; a resumed trainer starts it at 0.
-pub(crate) const MAX_CONSECUTIVE_SKIPS: u32 = 8;
-
-/// What a non-finite loss or gradient does to the data cursor (§3 step 4).
+/// GPT-specific provider settings that pair with the unified
+/// [`ojas_train::trainer::TrainConfig`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum NonFinitePolicy {
-    /// Keep the cursor: the next step retries the same batches.
-    Abort,
-    /// Advance the cursor past the batches, still returning the error.
-    SkipBatch,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TrainState {
-    Ready,
-    /// An optimizer or sync error left parameters partly updated.
-    Poisoned,
-}
-
-/// Training hyperparameters (the capi `TrainConfig`).
-#[derive(Clone, Copy, Debug)]
-pub struct TrainConfig {
-    /// `B`, rows per micro-batch.
+pub struct GptProviderConfig {
+    /// `B`, rows per micro-batch (used by sampled stepping and Checkpoint v1 metadata).
     pub batch: usize,
-    /// `T`, tokens per row.
+    /// `T`, tokens per row (initial RoPE table length; used by sampled stepping and Checkpoint v1).
     pub seq_len: usize,
-    /// `K`, micro-batches per step.
-    pub accum: usize,
-    /// Sampler seed (the Feistel key).
-    pub data_seed: u64,
-    pub schedule: LrSchedule,
-    /// Muon peak LR for hidden matrices.
-    pub matrix_lr: f64,
-    /// AdamW peak LR for the embedding and every vector.
-    pub adam_lr: f64,
-    /// Global-norm clip: finite and positive. 0 is refused by
-    /// [`Self::validate`], since torch's and [`ojas_core::clip_scale`]'s 0
-    /// zeroes every gradient; there is no "off" value.
-    pub grad_clip: f32,
-    pub on_nonfinite: NonFinitePolicy,
     /// Target id that does not count toward the loss (nanolab's `-1`).
     pub ignore_index: Option<u32>,
+    /// Fused cross-entropy tile dimensions.
     pub chunk: CeChunk,
-    /// Hash of the tokenizer that made the token bin. Saved with every
-    /// checkpoint; a resume under a different one is refused.
-    pub tokenizer_hash: [u8; 32],
-    /// Raw SHA-1 of the source that runs the trainer. Saved with every
-    /// checkpoint and not compared on resume.
-    pub git_sha: [u8; 20],
     /// Matmul-class bf16 region for the forward and backward. Off omits the
     /// key from [`Self::to_json`], so a run id hashed from that text stays
     /// the same as a config written before the field existed.
@@ -152,125 +97,30 @@ pub struct TrainConfig {
     pub activations: ActivationCheckpoint,
 }
 
-impl TrainConfig {
-    /// nanolab's optimizer defaults: Muon 0.025, AdamW 6e-4, clip 1.0,
-    /// abort on a non-finite value, no ignored target, the default CE tile.
-    pub fn nanolab(
-        batch: usize,
-        seq_len: usize,
-        accum: usize,
-        data_seed: u64,
-        schedule: LrSchedule,
-    ) -> Self {
+impl GptProviderConfig {
+    /// Default GPT provider settings for `(batch, seq_len)`: no ignored target,
+    /// default fused-CE tile, f32 forward/backward, f32 Muon NS5, activation
+    /// checkpointing off.
+    pub fn new(batch: usize, seq_len: usize) -> Self {
         Self {
             batch,
             seq_len,
-            accum,
-            data_seed,
-            schedule,
-            matrix_lr: NANOLAB_MATRIX_LR,
-            adam_lr: NANOLAB_ADAM_LR,
-            grad_clip: NANOLAB_GRAD_CLIP,
-            on_nonfinite: NonFinitePolicy::Abort,
             ignore_index: None,
             chunk: DEFAULT_CE_CHUNK,
-            tokenizer_hash: [0; 32],
-            git_sha: [0; 20],
             autocast: AutocastMode::Off,
             muon_ns5: Ns5Precision::F32,
             activations: ActivationCheckpoint::Off,
         }
     }
 
-    /// Every field that shapes the run, as one flat JSON object with
-    /// sorted keys. Floats print in Rust's shortest round-trip form, so two
-    /// configs give the same text exactly when these fields are equal.
-    /// `tokenizer_hash` and `git_sha` are not included; the checkpoint
-    /// holds them in their own fields.
-    pub fn to_json(&self) -> String {
-        let (schedule, decay_frac) = match self.schedule {
-            LrSchedule::Cosine(_) => ("cosine", 0.0),
-            LrSchedule::Wsd(s) => ("wsd", s.decay_frac()),
-        };
-        let on_nonfinite = match self.on_nonfinite {
-            NonFinitePolicy::Abort => "abort",
-            NonFinitePolicy::SkipBatch => "skip_batch",
-        };
-        // Absent when Off, so the sorted-key text of an Off config is the
-        // text it had before this field existed.
-        let autocast = match self.autocast {
-            AutocastMode::Off => "",
-            AutocastMode::Bf16 => "\"autocast\":\"bf16\",",
-        };
-        // Absent when F32, for the same reason.
-        let muon_ns5 = match self.muon_ns5 {
-            Ns5Precision::F32 => "",
-            Ns5Precision::Bf16 => "\"muon_ns5\":\"bf16\",",
-        };
-        format!(
-            "{{\"accum\":{},\"adam_lr\":{:?},{autocast}\"batch\":{},\"chunk_cols\":{},\
-             \"chunk_rows\":{},\"data_seed\":{},\"decay_frac\":{:?},\"grad_clip\":{:?},\
-             \"ignore\":{},\"ignore_index\":{},\"matrix_lr\":{:?},{muon_ns5}\"on_nonfinite\":{},\
-             \"schedule\":{},\"seq_len\":{},\"total_steps\":{},\"warmup_steps\":{}}}",
-            self.accum,
-            self.adam_lr,
-            self.batch,
-            self.chunk.cols,
-            self.chunk.rows,
-            self.data_seed,
-            decay_frac,
-            self.grad_clip,
-            self.ignore_index.is_some(),
-            self.ignore_index.unwrap_or(0),
-            self.matrix_lr,
-            quote(on_nonfinite),
-            quote(schedule),
-            self.seq_len,
-            self.schedule.total_steps(),
-            self.schedule.warmup_steps(),
-        )
-    }
-
-    pub fn validate(&self) -> Result<(), OjasError> {
-        const OP: &str = "TrainConfig::validate";
+    /// Validate the provider-only fields (without a [`TrainConfig`]).
+    pub fn validate_provider(&self) -> Result<(), OjasError> {
+        const OP: &str = "GptProviderConfig::validate";
         let range = |detail: String| OjasError::OutOfRange { op: OP, detail };
-        if self.batch == 0 || self.seq_len == 0 || self.accum == 0 {
+        if self.batch == 0 || self.seq_len == 0 {
             return Err(range(format!(
-                "batch {}, seq_len {} and accum {} must be non-zero",
-                self.batch, self.seq_len, self.accum
-            )));
-        }
-        if self.accum > MAX_ACCUM {
-            return Err(range(format!("accum {} exceeds {MAX_ACCUM}", self.accum)));
-        }
-        for (name, lr) in [("matrix_lr", self.matrix_lr), ("adam_lr", self.adam_lr)] {
-            if !(lr.is_finite() && lr >= 0.0) {
-                return Err(range(format!("{name} {lr} is not finite and non-negative")));
-            }
-        }
-        // 0 is refused, not read as "no clipping": torch's
-        // `clip_grad_norm_(max_norm=0)`, which nanolab calls unconditionally
-        // (`train.py:347`), multiplies every gradient by 0, and so does
-        // `clip_scale`, so a 0 run would never learn.
-        //
-        // `+inf` is refused too, though `ojas_core::clip_scale` accepts it
-        // as torch does (measure only, coefficient 1; ft-9c13f472 D3b):
-        // [`Self::to_json`] prints floats with `{:?}`, which writes `inf`,
-        // not a JSON number, and the config is saved in every checkpoint.
-        // `f32::MAX` clips nothing either, and round-trips.
-        if self.grad_clip == f32::INFINITY {
-            return Err(range(
-                "grad_clip inf is refused: torch's clip_grad_norm_(max_norm=inf) measures the \
-                 norm without clipping, but this config is serialized to JSON, which cannot \
-                 carry inf; use f32::MAX to clip nothing"
-                    .to_string(),
-            ));
-        }
-        if !(self.grad_clip.is_finite() && self.grad_clip > 0.0) {
-            return Err(range(format!(
-                "grad_clip {} is not finite and positive (torch's clip_grad_norm_ with \
-                 max_norm 0 zeroes every gradient)",
-                self.grad_clip
+                "batch {} and seq_len {} must be non-zero",
+                self.batch, self.seq_len
             )));
         }
         if self.chunk.rows == 0 || self.chunk.cols == 0 {
@@ -279,23 +129,126 @@ impl TrainConfig {
         Ok(())
     }
 
-    fn initial_lr(&self, group: OptimGroup) -> f64 {
-        match group {
-            OptimGroup::MuonMatrix => self.matrix_lr,
-            OptimGroup::AdamEmbedding | OptimGroup::AdamVector => self.adam_lr,
+    /// Validate the combined `(GptProviderConfig, TrainConfig)` pair for
+    /// nanolab sampled stepping and Checkpoint v1.
+    pub fn validate(&self, train: &TrainConfig) -> Result<(), OjasError> {
+        const OP: &str = "GptProviderConfig::validate";
+        let range = |detail: String| OjasError::OutOfRange { op: OP, detail };
+        self.validate_provider()?;
+        let accum = train.grad_accum as usize;
+        if accum == 0 {
+            return Err(range(format!(
+                "batch {}, seq_len {} and accum {} must be non-zero",
+                self.batch, self.seq_len, accum
+            )));
         }
+        if accum > MAX_ACCUM {
+            return Err(range(format!("accum {accum} exceeds {MAX_ACCUM}")));
+        }
+        let matrix_lr = matrix_lr_of(train);
+        let adam_lr = train.optimizer.lr;
+        for (name, lr) in [("matrix_lr", matrix_lr), ("adam_lr", adam_lr)] {
+            if !(lr.is_finite() && lr >= 0.0) {
+                return Err(range(format!("{name} {lr} is not finite and non-negative")));
+            }
+        }
+        let grad_clip = train.max_grad_norm as f32;
+        if train.max_grad_norm == f64::INFINITY || grad_clip == f32::INFINITY {
+            return Err(range(
+                "grad_clip inf is refused: torch's clip_grad_norm_(max_norm=inf) measures the \
+                 norm without clipping, but this config is serialized to JSON, which cannot \
+                 carry inf; use f32::MAX to clip nothing"
+                    .to_string(),
+            ));
+        }
+        if !(train.max_grad_norm.is_finite() && grad_clip.is_finite() && grad_clip > 0.0) {
+            return Err(range(format!(
+                "grad_clip {} is not finite and positive (torch's clip_grad_norm_ with \
+                 max_norm 0 zeroes every gradient)",
+                train.max_grad_norm
+            )));
+        }
+        Ok(())
+    }
+
+    /// Every field that shapes the run, as one flat JSON object with
+    /// sorted keys — byte-for-byte identical to the Checkpoint v1 format.
+    /// `tokenizer_hash` and `git_sha` are not included; the checkpoint
+    /// holds them in their own fields.
+    pub fn to_json(&self, train: &TrainConfig) -> String {
+        let (schedule, decay_frac) = match train.schedule.decay() {
+            Decay::Cosine => ("cosine", 0.0f64),
+            Decay::Wsd { decay_frac } => ("wsd", decay_frac),
+            Decay::Constant => ("constant", 0.0),
+            Decay::Linear => ("linear", 0.0),
+            Decay::Step { .. } => ("step", 0.0),
+        };
+        let on_nonfinite = match train.on_nonfinite {
+            NonFinitePolicy::Abort => "abort",
+            NonFinitePolicy::SkipBatch => "skip_batch",
+        };
+        let autocast = match self.autocast {
+            AutocastMode::Off => "",
+            AutocastMode::Bf16 => "\"autocast\":\"bf16\",",
+        };
+        let muon_ns5 = match self.muon_ns5 {
+            Ns5Precision::F32 => "",
+            Ns5Precision::Bf16 => "\"muon_ns5\":\"bf16\",",
+        };
+        let matrix_lr = matrix_lr_of(train);
+        let adam_lr = train.optimizer.lr;
+        let grad_clip = train.max_grad_norm as f32;
+        format!(
+            "{{\"accum\":{},\"adam_lr\":{:?},{autocast}\"batch\":{},\"chunk_cols\":{},\
+             \"chunk_rows\":{},\"data_seed\":{},\"decay_frac\":{:?},\"grad_clip\":{:?},\
+             \"ignore\":{},\"ignore_index\":{},\"matrix_lr\":{:?},{muon_ns5}\"on_nonfinite\":{},\
+             \"schedule\":{},\"seq_len\":{},\"total_steps\":{},\"warmup_steps\":{}}}",
+            train.grad_accum,
+            adam_lr,
+            self.batch,
+            self.chunk.cols,
+            self.chunk.rows,
+            train.seed,
+            decay_frac,
+            grad_clip,
+            self.ignore_index.is_some(),
+            self.ignore_index.unwrap_or(0),
+            matrix_lr,
+            quote(on_nonfinite),
+            quote(schedule),
+            self.seq_len,
+            train.schedule.total_steps(),
+            train.schedule.warmup_steps(),
+        )
     }
 }
 
-/// What one step did.
+/// Build a unified [`TrainConfig`] with nanolab's optimizer defaults:
+/// Muon `0.025`, AdamW `6e-4`, clip `1.0`, abort on non-finite.
+pub fn gpt_train_config(accum: usize, data_seed: u64, schedule: LrSchedule) -> TrainConfig {
+    let mut cfg = TrainConfig::gpt(accum as u32, data_seed, schedule);
+    cfg.optimizer = OptimizerRecipe::hybrid(NANOLAB_MATRIX_LR, NANOLAB_ADAM_LR);
+    cfg.max_grad_norm = f64::from(NANOLAB_GRAD_CLIP);
+    cfg
+}
+
+fn matrix_lr_of(train: &TrainConfig) -> f64 {
+    train.optimizer.matrix_lr.unwrap_or(train.optimizer.lr)
+}
+
+fn initial_lr(group: OptimGroup, train: &TrainConfig) -> f64 {
+    match group {
+        OptimGroup::MuonMatrix => matrix_lr_of(train),
+        OptimGroup::AdamEmbedding | OptimGroup::AdamVector => train.optimizer.lr,
+    }
+}
+
+/// What one sampled or token-batch step did.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct StepReport {
     /// Token-weighted mean of the micro-batch losses: each is weighted by
     /// its share of the step's valid targets, which is the plain mean of
-    /// the K losses when every micro-batch has the same count. nanolab
-    /// divides each micro-batch loss by `grad_accum` (`train.py:342`), so
-    /// the two differ only when `ignore_index` leaves unequal counts
-    /// (ft-9c13f472 D2).
+    /// the K losses when every micro-batch has the same count.
     pub loss: f32,
     /// Global gradient norm before clipping.
     pub grad_norm: f32,
@@ -332,44 +285,6 @@ pub(crate) struct Slot {
     pub(crate) info: ParamInfo,
     pub(crate) value: Tensor,
     pub(crate) moments: Moments,
-    pub(crate) initial_lr: f64,
-}
-
-/// The nanolab trainer on any [`Backend`].
-pub struct Trainer<B: Backend> {
-    pub(crate) spec: ModelSpec,
-    pub(crate) cfg: TrainConfig,
-    pub(crate) tape: Tape<B>,
-    pub(crate) slots: Vec<Slot>,
-    pub(crate) rope: Rope,
-    pub(crate) step: u64,
-    pub(crate) bin: TokenBin,
-    pub(crate) sampler: SamplerConfig,
-    pub(crate) cursor: DataCursor,
-    /// Set once an optimizer, sync or settle error left the parameters
-    /// partly updated; read through [`Trainer::state`]. Atomic so a `&self`
-    /// path ([`Trainer::save`]) can poison.
-    pub(crate) poisoned: AtomicBool,
-    /// The first error that poisoned this trainer; read through
-    /// [`Trainer::poison_cause`].
-    pub(crate) poison_cause: OnceLock<String>,
-    /// A step whose optimizer updates all applied, but whose closing
-    /// `sync` timed out ([`OjasError::WaitTimeout`]): the device may still
-    /// be finishing it. The next step, save or parameter read settles it
-    /// first; see [`Trainer::step`].
-    pub(crate) pending_settle: AtomicBool,
-    /// 16 lowercase hex digits; see the module docs.
-    pub(crate) run: String,
-    /// The most scratch any one optimizer call of this trainer charges
-    /// ([`ojas_core::BackendCore::optimizer_scratch_bytes`]); 0 where the backend does not
-    /// say.
-    pub(crate) optimizer_scratch: u64,
-    /// The budget a completed step took above its starting live bytes, and
-    /// the micro-batch shape that took it.
-    pub(crate) step_peak: Option<StepPeak>,
-    /// Steps in a row that [`Trainer::step`] skipped for a non-finite value;
-    /// see [`MAX_CONSECUTIVE_SKIPS`]. Cleared by a committed step.
-    pub(crate) consecutive_skips: u32,
 }
 
 /// What one completed step charged at its peak, above the live bytes it
@@ -381,7 +296,51 @@ pub(crate) struct StepPeak {
     pub(crate) bytes: u64,
 }
 
-/// Bytes a trainer allocates for its own state beyond the caller's
+/// The nanolab GPT [`StepProvider`] on any [`Backend`].
+///
+/// Wraps the model parameters, Muon+AdamW hybrid moments, RoPE tables,
+/// gradient bank, and optional [`TokenBin`] sampler so a single
+/// [`ojas_train::trainer::Trainer<GptStepProvider<B>>`] drives both the
+/// generic `StepProvider` loop and nanolab sampled stepping / Checkpoint v1.
+pub struct GptStepProvider<B: Backend> {
+    pub(crate) spec: ModelSpec,
+    pub(crate) provider_cfg: GptProviderConfig,
+    pub(crate) tape: Tape<B>,
+    pub(crate) slots: Vec<Slot>,
+    pub(crate) param_specs: Vec<ParamSpec>,
+    pub(crate) rope: Rope,
+    pub(crate) step: u64,
+    pub(crate) bin: Option<TokenBin>,
+    pub(crate) sampler: Option<SamplerConfig>,
+    pub(crate) cursor: DataCursor,
+    /// Gradient bank for [`StepProvider::accumulate`] / [`StepProvider::adamw_step`],
+    /// one slot per trainable parameter in [`param_table`] order.
+    grad_bank: Vec<Option<Tensor>>,
+    /// Set once an optimizer, sync or settle error left the parameters
+    /// partly updated; read through [`Self::state`]. Atomic so a `&self`
+    /// path ([`Self::save`], [`Self::settle`]) can poison.
+    pub(crate) poisoned: AtomicBool,
+    /// The first error that poisoned this provider; read through
+    /// [`Self::poison_cause`].
+    pub(crate) poison_cause: OnceLock<String>,
+    /// A step whose optimizer updates all applied, but whose closing
+    /// `sync` timed out ([`OjasError::WaitTimeout`]): the device may still
+    /// be finishing it.
+    pub(crate) pending_settle: AtomicBool,
+    /// 16 lowercase hex digits; fixed at construction and preserved across resumes.
+    pub(crate) run: String,
+    /// The most scratch any one optimizer call of this provider charges
+    /// ([`ojas_core::BackendCore::optimizer_scratch_bytes`]); 0 where unreported.
+    pub(crate) optimizer_scratch: u64,
+    /// The budget a completed step took above its starting live bytes, and
+    /// the micro-batch shape that took it.
+    pub(crate) step_peak: Option<StepPeak>,
+    /// Steps in a row that [`Self::step_sampled`] skipped for a non-finite value;
+    /// see [`MAX_CONSECUTIVE_SKIPS`]. Cleared by a committed step.
+    pub(crate) consecutive_skips: u32,
+}
+
+/// Bytes a provider allocates for its own state beyond the caller's
 /// tensors: a copy of every parameter, its moments (Muon one, AdamW two,
 /// frozen none) and the RoPE tables for `seq_len`. Checked arithmetic; no
 /// allocation.
@@ -391,7 +350,7 @@ pub(crate) fn state_bytes(
     seq_len: usize,
 ) -> Result<u64, OjasError> {
     let overflow = || OjasError::OutOfRange {
-        op: "Trainer::state_bytes",
+        op: "GptStepProvider::state_bytes",
         detail: "trainer state size overflows u64".to_string(),
     };
     let mut total = 0u64;
@@ -407,7 +366,6 @@ pub(crate) fn state_bytes(
             .and_then(|b| total.checked_add(b))
             .ok_or_else(overflow)?;
     }
-    // cos and sin, `[seq_len, head_dim]` f32 each.
     let rope = (seq_len as u64)
         .checked_mul(spec.head_dim as u64)
         .and_then(|n| n.checked_mul(8))
@@ -416,10 +374,7 @@ pub(crate) fn state_bytes(
 }
 
 /// The largest scratch one optimizer call on any trainable parameter of
-/// `table` charges on `backend`. A Muon matrix is sized as `[rows, cols]`,
-/// an AdamW tensor of `n` values as `[1, n]`. A backend that does not
-/// report a figure counts 0 for that call: the check before the optimizer
-/// then cannot cover it.
+/// `table` charges on `backend`.
 pub(crate) fn optimizer_scratch<'a, B: Backend + ?Sized>(
     backend: &B,
     table: impl IntoIterator<Item = &'a ParamInfo>,
@@ -430,7 +385,7 @@ pub(crate) fn optimizer_scratch<'a, B: Backend + ?Sized>(
             (OptimGroup::MuonMatrix, &[rows, cols]) => (OptimizerKind::MuonNs5, rows, cols),
             (OptimGroup::MuonMatrix, other) => {
                 return Err(OjasError::Shape {
-                    op: "Trainer::optimizer_scratch",
+                    op: "GptStepProvider::optimizer_scratch",
                     detail: format!("{}: Muon needs a matrix, got {other:?}", info.name),
                 })
             }
@@ -457,14 +412,15 @@ fn data_error(err: DataError) -> OjasError {
 /// Domain tag of the run-id hash.
 const RUN_TAG: &[u8] = b"ojas-run-v1\0";
 
-/// The run id of a trainer built by [`Trainer::new`] from `params`.
+/// The run id of a provider built from `params` and `(provider_cfg, train_cfg)`.
 fn compute_run_id(
     spec: &ModelSpec,
-    cfg: &TrainConfig,
+    provider_cfg: &GptProviderConfig,
+    train_cfg: &TrainConfig,
     params: &[Tensor],
 ) -> Result<String, OjasError> {
     let mut hash = fnv1a(RUN_TAG);
-    for text in [spec.to_json()?, cfg.to_json()] {
+    for text in [spec.to_json()?, provider_cfg.to_json(train_cfg)] {
         hash = fnv1a_extend(hash, text.as_bytes());
         hash = fnv1a_extend(hash, &[0]);
     }
@@ -476,138 +432,183 @@ fn compute_run_id(
     Ok(format!("{hash:016x}"))
 }
 
+fn compute_provider_run_id(spec: &ModelSpec, params: &[Tensor]) -> Result<String, OjasError> {
+    let mut hash = fnv1a(RUN_TAG);
+    let text = spec.to_json()?;
+    hash = fnv1a_extend(hash, text.as_bytes());
+    hash = fnv1a_extend(hash, &[0]);
+    for p in params {
+        for x in p.f32_slice()? {
+            hash = fnv1a_extend(hash, &x.to_ne_bytes());
+        }
+    }
+    Ok(format!("{hash:016x}"))
+}
+
+fn build_param_specs(slots: &[Slot]) -> Vec<ParamSpec> {
+    slots
+        .iter()
+        .map(|s| {
+            if s.info.trains {
+                ParamSpec::new(s.info.name.clone(), &s.info.shape)
+            } else {
+                ParamSpec::frozen(s.info.name.clone(), &s.info.shape, StorageDtype::F32)
+            }
+        })
+        .collect()
+}
+
+fn core_to_step_err(err: OjasError) -> StepError {
+    match err {
+        OjasError::NonFinite { op } => StepError::Backend(format!("non-finite in {op}")),
+        other => StepError::Backend(other.to_string()),
+    }
+}
+
 impl Slot {
-    /// A slot of `info` holding `value` and `moments`, at `cfg`'s peak LR.
-    pub(crate) fn new(info: ParamInfo, value: Tensor, moments: Moments, cfg: &TrainConfig) -> Self {
-        let initial_lr = cfg.initial_lr(info.group);
+    pub(crate) fn new(info: ParamInfo, value: Tensor, moments: Moments) -> Self {
         Self {
             info,
             value,
             moments,
-            initial_lr,
         }
     }
 }
 
-impl<B: Backend> Trainer<B> {
-    /// A trainer at step 0 and cursor `(0, 0)`.
+impl<B: Backend> GptStepProvider<B> {
+    /// Construct a [`GptStepProvider`] at step 0 without attaching a [`TokenBin`].
     ///
-    /// `params` are host `F32` tensors in [`param_table`] order (from
-    /// [`crate::init_params`] or [`crate::load_params`]). Each is copied
-    /// into a new allocation on `backend`, so the trainer owns every
-    /// parameter and moment alone and the caller's tensors are never
-    /// written. Moments start at zero. The run id is fixed here.
+    /// Use this constructor when driving the model through
+    /// [`ojas_train::trainer::Trainer::new`] + [`Trainer::train`] (for example
+    /// with [`ojas_train::lm::NextToken`]).
     pub fn new(
         backend: B,
         spec: ModelSpec,
         params: &[Tensor],
-        bin: TokenBin,
-        cfg: TrainConfig,
+        provider_cfg: GptProviderConfig,
     ) -> Result<Self, OjasError> {
-        const OP: &str = "Trainer::new";
-        let cursor = DataCursor::default();
-        let sampler = Self::check_setup(&spec, &cfg, &bin, cursor)?;
-        let table = param_table(&spec)?;
-        if params.len() != table.len() {
+        const OP: &str = "GptStepProvider::new";
+        spec.validate_for_training()?;
+        provider_cfg.validate_provider()?;
+        if provider_cfg.seq_len > spec.max_seq {
             return Err(OjasError::Shape {
                 op: OP,
-                detail: format!("{} tensors for {} parameters", params.len(), table.len()),
+                detail: format!(
+                    "seq_len {} exceeds max_seq {}",
+                    provider_cfg.seq_len, spec.max_seq
+                ),
             });
         }
-        for (info, host) in table.iter().zip(params) {
-            if host.dtype() != DType::F32 || host.shape() != info.shape.as_slice() {
-                return Err(OjasError::Shape {
-                    op: OP,
-                    detail: format!(
-                        "{}: {:?} {:?}, expected F32 {:?}",
-                        info.name,
-                        host.dtype(),
-                        host.shape(),
-                        info.shape
-                    ),
-                });
-            }
-        }
-        let run = compute_run_id(&spec, &cfg, params)?;
-        // Everything below charges the budget; refuse before the first
-        // allocation when the whole state cannot fit.
-        backend
-            .budget()
-            .check_room(state_bytes(&table, &spec, cfg.seq_len)?)?;
-        let mut slots = Vec::with_capacity(table.len());
-        for (info, host) in table.into_iter().zip(params) {
-            let value = fresh(&backend, host)?;
-            let zeros = || {
-                fresh(
-                    &backend,
-                    &Tensor::zeros(&info.shape, DType::F32, backend.budget())?,
-                )
-            };
-            let moments = match (info.trains, info.group) {
-                (false, _) => Moments::Frozen,
-                (true, OptimGroup::MuonMatrix) => Moments::Muon { momentum: zeros()? },
-                (true, OptimGroup::AdamEmbedding | OptimGroup::AdamVector) => Moments::AdamW {
-                    m: zeros()?,
-                    v: zeros()?,
-                },
-            };
-            slots.push(Slot::new(info, value, moments, &cfg));
-        }
-        Self::assemble(backend, spec, cfg, bin, sampler, slots, 0, cursor, run)
+        let table = param_table(&spec)?;
+        check_host_params(OP, &table, params)?;
+        let run = compute_provider_run_id(&spec, params)?;
+        let slots = upload_initial_slots(&backend, &spec, &table, params, provider_cfg.seq_len)?;
+        Self::assemble(
+            backend,
+            spec,
+            provider_cfg,
+            None,
+            None,
+            slots,
+            0,
+            DataCursor::default(),
+            run,
+        )
     }
 
-    /// Every refusal of a trainer setup that needs no parameter: the spec,
+    /// Construct a [`GptStepProvider`] at step 0 and cursor `(0, 0)` backed by `bin`,
+    /// validating both `provider_cfg` and `train_cfg` and fixing the Checkpoint v1 `run_id`.
+    pub fn with_bin(
+        backend: B,
+        spec: ModelSpec,
+        params: &[Tensor],
+        bin: TokenBin,
+        provider_cfg: GptProviderConfig,
+        train_cfg: &TrainConfig,
+    ) -> Result<Self, OjasError> {
+        const OP: &str = "GptStepProvider::with_bin";
+        let cursor = DataCursor::default();
+        let sampler = Self::check_setup(&spec, &provider_cfg, train_cfg, &bin, cursor)?;
+        let table = param_table(&spec)?;
+        check_host_params(OP, &table, params)?;
+        let run = compute_run_id(&spec, &provider_cfg, train_cfg, params)?;
+        let slots = upload_initial_slots(&backend, &spec, &table, params, provider_cfg.seq_len)?;
+        Self::assemble(
+            backend,
+            spec,
+            provider_cfg,
+            Some(bin),
+            Some(sampler),
+            slots,
+            0,
+            cursor,
+            run,
+        )
+    }
+
+    /// Every refusal of a sampled-trainer setup that needs no parameter: the spec,
     /// the config, `seq_len` against `max_seq`, and `cursor` against the
     /// sampler over `bin`. Returns the sampler config.
     pub(crate) fn check_setup(
         spec: &ModelSpec,
-        cfg: &TrainConfig,
+        provider_cfg: &GptProviderConfig,
+        train_cfg: &TrainConfig,
         bin: &TokenBin,
         cursor: DataCursor,
     ) -> Result<SamplerConfig, OjasError> {
         spec.validate_for_training()?;
-        cfg.validate()?;
-        if cfg.seq_len > spec.max_seq {
+        provider_cfg.validate(train_cfg)?;
+        if provider_cfg.seq_len > spec.max_seq {
             return Err(OjasError::Shape {
                 op: "Trainer::new",
-                detail: format!("seq_len {} exceeds max_seq {}", cfg.seq_len, spec.max_seq),
+                detail: format!(
+                    "seq_len {} exceeds max_seq {}",
+                    provider_cfg.seq_len, spec.max_seq
+                ),
             });
         }
         let sampler = SamplerConfig {
-            seq_len: cfg.seq_len,
-            batch: cfg.batch,
-            seed: cfg.data_seed,
+            seq_len: provider_cfg.seq_len,
+            batch: provider_cfg.batch,
+            seed: train_cfg.seed,
         };
         BatchSampler::resume(bin, sampler.clone(), cursor).map_err(data_error)?;
         Ok(sampler)
     }
 
     /// The one constructor: `slots` follow [`param_table`] and are owned by
-    /// the trainer alone. Every check is the caller's, done before.
+    /// the provider alone. Every check is the caller's, done before.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn assemble(
         backend: B,
         spec: ModelSpec,
-        cfg: TrainConfig,
-        bin: TokenBin,
-        sampler: SamplerConfig,
+        provider_cfg: GptProviderConfig,
+        bin: Option<TokenBin>,
+        sampler: Option<SamplerConfig>,
         slots: Vec<Slot>,
         step: u64,
         cursor: DataCursor,
         run: String,
     ) -> Result<Self, OjasError> {
-        let rope = Rope::new(&spec, cfg.seq_len, backend.budget())?.upload(&backend)?;
+        let rope = Rope::new(&spec, provider_cfg.seq_len, backend.budget())?.upload(&backend)?;
         let optimizer_scratch = optimizer_scratch(&backend, slots.iter().map(|s| &s.info))?;
+        let param_specs = build_param_specs(&slots);
+        let trainable_count = slots
+            .iter()
+            .filter(|s| !matches!(s.moments, Moments::Frozen))
+            .count();
         Ok(Self {
             spec,
-            cfg,
+            provider_cfg,
             tape: Tape::new(backend),
             slots,
+            param_specs,
             rope,
             step,
             bin,
             sampler,
             cursor,
+            grad_bank: vec![None; trainable_count],
             poisoned: AtomicBool::new(false),
             poison_cause: OnceLock::new(),
             pending_settle: AtomicBool::new(false),
@@ -626,8 +627,8 @@ impl<B: Backend> Trainer<B> {
         &self.spec
     }
 
-    pub fn config(&self) -> &TrainConfig {
-        &self.cfg
+    pub fn provider_config(&self) -> &GptProviderConfig {
+        &self.provider_cfg
     }
 
     /// Completed optimizer steps.
@@ -641,7 +642,7 @@ impl<B: Backend> Trainer<B> {
         self.cursor
     }
 
-    /// The run id (16 lowercase hex digits), fixed by [`Self::new`] and
+    /// The run id (16 lowercase hex digits), fixed at construction and
     /// kept by [`Self::resume_from`].
     pub fn run_id(&self) -> &str {
         &self.run
@@ -655,7 +656,7 @@ impl<B: Backend> Trainer<B> {
         }
     }
 
-    /// The first error that poisoned this trainer, if [`Self::state`] is
+    /// The first error that poisoned this provider, if [`Self::state`] is
     /// [`TrainState::Poisoned`].
     pub fn poison_cause(&self) -> Option<&str> {
         self.poison_cause.get().map(String::as_str)
@@ -667,17 +668,13 @@ impl<B: Backend> Trainer<B> {
     }
 
     /// Whether a step's closing `sync` timed out and has not been settled
-    /// yet (see [`Self::step`]). The trainer is still [`TrainState::Ready`].
+    /// yet. The provider is still [`TrainState::Ready`].
     pub fn pending_settle(&self) -> bool {
         self.pending_settle.load(Ordering::Acquire)
     }
 
-    /// Settle a held timeout before the trainer is used again: while
+    /// Settle a held timeout before the provider is used again: while
     /// [`Self::pending_settle`] is set, `backend.sync()` must succeed.
-    /// `Ok` clears the marker. A [`OjasError::WaitTimeout`] is returned with
-    /// nothing changed (still Ready, marker kept). Any other error poisons:
-    /// a fault the held step deferred has surfaced over parameters that the
-    /// step already updated. Never re-runs the optimizer.
     pub fn settle(&self) -> Result<(), OjasError> {
         if !self.pending_settle() {
             return Ok(());
@@ -703,23 +700,17 @@ impl<B: Backend> Trainer<B> {
         self.settle()
     }
 
-    /// Every parameter with its table row, in [`param_table`] order. The
-    /// tensors live on the backend. This does not settle a held timeout
-    /// ([`Self::pending_settle`]): a caller that needs the faults the device
-    /// still owes reported calls [`Self::settle`] first, as `Model::params` in
-    /// `ojas-capi` does.
+    /// Every parameter with its table row, in [`param_table`] order.
     pub fn params(&self) -> impl Iterator<Item = (&ParamInfo, &Tensor)> {
         self.slots.iter().map(|s| (&s.info, &s.value))
     }
 
-    /// The parameter called `name`. Does not settle a held timeout; see
-    /// [`Self::params`].
+    /// The parameter called `name`.
     pub fn param(&self, name: &str) -> Option<&Tensor> {
         self.slot(name).map(|s| &s.value)
     }
 
-    /// The optimizer state of the parameter called `name`. Does not settle a
-    /// held timeout; see [`Self::params`].
+    /// The optimizer state of the parameter called `name`.
     pub fn moments(&self, name: &str) -> Option<MomentsRef<'_>> {
         self.slot(name).map(|s| match &s.moments {
             Moments::Muon { momentum } => MomentsRef::Muon { momentum },
@@ -732,62 +723,46 @@ impl<B: Backend> Trainer<B> {
         self.slots.iter().find(|s| s.info.name == name)
     }
 
-    /// One step on the next K sampled micro-batches.
-    ///
-    /// On success the cursor moves past them. On an error before the
-    /// optimizer the cursor stays, unless the error is
-    /// [`OjasError::NonFinite`] and the policy is
-    /// [`NonFinitePolicy::SkipBatch`], which advances it and still returns
-    /// the error. Parameters, moments and the step counter do not change.
-    /// After 8 such skips in a row (`MAX_CONSECUTIVE_SKIPS`), the next
-    /// non-finite step returns [`OjasError::OutOfRange`] instead and keeps
-    /// the cursor; any committed step, including one through
-    /// [`Self::step_tokens`], clears the count. Only this method counts
-    /// skips: [`Self::step_tokens`] has no cursor to skip.
-    ///
-    /// A step whose updates all applied but whose closing sync returned
-    /// [`OjasError::WaitTimeout`] is committed (step counter and cursor
-    /// advance) and returns that error without a [`StepReport`]; see the
-    /// module docs and [`Self::pending_settle`]. Before anything else, a held
-    /// timeout is settled: this returns its `WaitTimeout` again, with
-    /// nothing changed, until the device has caught up.
-    ///
-    /// Memory is checked before the work and again before the first update
-    /// (a `CapacityExceeded` from either leaves the trainer Ready), so
-    /// capacity never poisons. To measure each step, this resets
-    /// `backend().budget()`'s [`ojas_core::Budget::peak_bytes`] at its
-    /// start; a caller watching that peak reads it per step, not per run.
-    pub fn step(&mut self) -> Result<StepReport, OjasError> {
+    /// One step on the next K sampled micro-batches from the attached [`TokenBin`].
+    pub fn step_sampled(&mut self, cfg: &TrainConfig) -> Result<StepReport, OjasError> {
         self.ready_settled()?;
+        let (bin, sampler_cfg) = match (&self.bin, &self.sampler) {
+            (Some(bin), Some(sampler)) => (bin, sampler.clone()),
+            _ => {
+                return Err(OjasError::OutOfRange {
+                    op: "Trainer::step",
+                    detail:
+                        "no TokenBin attached to GptStepProvider; use GptStepProvider::with_bin"
+                            .to_string(),
+                });
+            }
+        };
         let before = self.step;
-        let mut sampler = BatchSampler::resume(&self.bin, self.sampler.clone(), self.cursor)
-            .map_err(data_error)?;
-        let mut batches = Vec::with_capacity(self.cfg.accum);
-        for _ in 0..self.cfg.accum {
+        let mut sampler =
+            BatchSampler::resume(bin, sampler_cfg, self.cursor).map_err(data_error)?;
+        let accum = cfg.grad_accum as usize;
+        let mut batches = Vec::with_capacity(accum);
+        for _ in 0..accum {
             batches.push(sampler.next_batch().map_err(data_error)?);
         }
         let after = sampler.cursor();
-        match self.run(&batches) {
+        match self.run(&batches, cfg) {
             Ok(report) => {
                 self.cursor = after;
                 Ok(report)
             }
-            // A step the optimizer fully applied whose closing sync timed
-            // out is committed: the cursor moves with the step counter.
             Err(err) if self.step != before => {
                 self.cursor = after;
                 Err(err)
             }
             Err(err) => {
                 let skippable = self.state() == TrainState::Ready
-                    && self.cfg.on_nonfinite == NonFinitePolicy::SkipBatch
+                    && cfg.on_nonfinite == NonFinitePolicy::SkipBatch
                     && matches!(err, OjasError::NonFinite { .. });
                 if !skippable {
                     return Err(err);
                 }
                 if self.consecutive_skips >= MAX_CONSECUTIVE_SKIPS {
-                    // Skipping forever would hide a run that no longer
-                    // trains: stop, keep the cursor, and say why.
                     return Err(OjasError::OutOfRange {
                         op: "Trainer::step",
                         detail: format!(
@@ -805,19 +780,16 @@ impl<B: Backend> Trainer<B> {
     }
 
     /// One step on caller-supplied micro-batches (K = `batches.len()`).
-    /// The sampler cursor does not move. Each batch must have `seq_len`
-    /// columns; its row count may differ from the configured batch. Memory
-    /// checks and the budget peak reset are as in [`Self::step`].
-    pub fn step_tokens(&mut self, batches: &[Batch]) -> Result<StepReport, OjasError> {
+    /// The sampler cursor does not move.
+    pub fn step_tokens(
+        &mut self,
+        batches: &[Batch],
+        cfg: &TrainConfig,
+    ) -> Result<StepReport, OjasError> {
         self.ready_settled()?;
-        self.run(batches)
+        self.run(batches, cfg)
     }
 
-    /// The room a step of `k` micro-batches of at most `rows` rows needs
-    /// before it starts: the optimizer's scratch, or the measured peak of an
-    /// earlier step no larger in either dimension, whichever is more. A
-    /// larger step allocates at least what the smaller one did, so a step
-    /// refused here would have been refused part-way.
     pub(crate) fn preflight_bytes(&self, rows: usize, k: usize) -> u64 {
         let measured = match self.step_peak {
             Some(p) if rows >= p.rows && k >= p.k => p.bytes,
@@ -826,9 +798,6 @@ impl<B: Backend> Trainer<B> {
         measured.max(self.optimizer_scratch)
     }
 
-    /// Keep the peak of the largest step shape seen: a step that is at
-    /// least as large in both dimensions replaces the record (the larger
-    /// bytes win at an equal shape); an incomparable one leaves it.
     fn record_peak(&mut self, rows: usize, k: usize, bytes: u64) {
         let replace = match self.step_peak {
             None => true,
@@ -847,12 +816,10 @@ impl<B: Backend> Trainer<B> {
         }
     }
 
-    fn run(&mut self, batches: &[Batch]) -> Result<StepReport, OjasError> {
+    fn run(&mut self, batches: &[Batch], cfg: &TrainConfig) -> Result<StepReport, OjasError> {
         const OP: &str = "Trainer::step";
         self.ready()?;
-        // Step 1, and every refusal that does not depend on the data,
-        // before any work.
-        let mult = self.cfg.schedule.multiplier(self.step)?;
+        let mult = cfg.schedule.multiplier(self.step)?;
         let next = next_step(self.step)?;
         let k = batches.len();
         if k == 0 || k > MAX_ACCUM {
@@ -864,7 +831,7 @@ impl<B: Backend> Trainer<B> {
         let mut tokens = 0u64;
         for b in batches {
             let n = b.batch.checked_mul(b.seq_len);
-            if b.seq_len != self.cfg.seq_len
+            if b.seq_len != self.provider_cfg.seq_len
                 || b.batch == 0
                 || n != Some(b.x.len())
                 || n != Some(b.y.len())
@@ -877,61 +844,42 @@ impl<B: Backend> Trainer<B> {
                         b.seq_len,
                         b.x.len(),
                         b.y.len(),
-                        self.cfg.seq_len
+                        self.provider_cfg.seq_len
                     ),
                 });
             }
             tokens = tokens.saturating_add(b.x.len() as u64);
         }
         let rows = batches.iter().map(|b| b.batch).max().unwrap_or(0);
-        // The weights need only the host targets: a step with no valid
-        // target is `NonFinite` before any work, as the all-ignored batch
-        // always was.
         let counts = batches
             .iter()
-            .map(|b| valid_targets(&b.y, self.cfg.ignore_index))
+            .map(|b| valid_targets(&b.y, self.provider_cfg.ignore_index))
             .collect::<Vec<u64>>();
-        // A step with no valid target is refused below as `NonFinite`, which
-        // `SkipBatch` skips. Check the ids first, so a corrupt batch among
-        // them is the `OutOfRange` the embedding would have raised, never a
-        // skippable all-ignored step.
         if counts.iter().all(|&n| n == 0) {
             for b in batches {
                 check_ids(&b.x, self.spec.vocab)?;
             }
         }
         let weights = MicroWeights::new(&counts)?;
-        let configs = self.optimizer_configs(mult)?;
+        let configs = self.optimizer_configs(mult, cfg)?;
         let budget = self.tape.backend().budget().clone();
-        // Before any work: room for the optimizer's scratch, and for the
-        // whole step once a step of at least this shape has been measured.
-        // The refusal leaves everything unchanged and wastes no compute.
         budget.check_room(self.preflight_bytes(rows, k))?;
         let live_before = budget.live_bytes()?;
         budget.reset_peak();
-        // Steps 2-4: nothing the trainer owns changes.
         let result = self.gradients(batches, &weights);
-        // Step 3: the tape holds a clone of every parameter until cleared.
         self.tape.clear();
         let (mut grads, loss_sum) = result?;
         let grad_norm = self
             .tape
             .backend()
-            .clip_grad_norm(&mut grads, self.cfg.grad_clip)?;
-        // The last refusal that leaves the parameters whole: the optimizer
-        // charges its scratch inside the update, after which a refusal
-        // poisons. Checked with the gradients alive, as they are then.
+            .clip_grad_norm(&mut grads, cfg.max_grad_norm as f32)?;
         budget.check_room(self.optimizer_scratch)?;
-        // Steps 5-6: an error here leaves parameters partly updated.
         if let Err(err) = self.apply(&grads, &configs) {
             self.poison(&err);
             return Err(err);
         }
-        // Step 6: the one wait for the device.
         match self.tape.backend().sync() {
             Ok(()) => {}
-            // Every update applied; only the wait for the device ran out of
-            // its budget. The step is committed, its loss unread.
             Err(err @ OjasError::WaitTimeout { .. }) => {
                 self.pending_settle.store(true, Ordering::Release);
                 drop(grads);
@@ -955,7 +903,6 @@ impl<B: Backend> Trainer<B> {
                 return Err(err);
             }
         };
-        // Step 7.
         drop(grads);
         self.commit(
             next,
@@ -972,21 +919,23 @@ impl<B: Backend> Trainer<B> {
         })
     }
 
-    /// Per trainable slot, the Muon or AdamW config of this step, formed as
-    /// `HybridOptimizer::step` forms it.
-    fn optimizer_configs(&self, mult: f64) -> Result<Vec<StepConfig>, OjasError> {
+    fn optimizer_configs(
+        &self,
+        mult: f64,
+        cfg: &TrainConfig,
+    ) -> Result<Vec<StepConfig>, OjasError> {
         self.slots
             .iter()
             .filter(|s| !matches!(s.moments, Moments::Frozen))
             .map(|s| {
-                let lr = scaled_lr(s.initial_lr, mult)?;
+                let lr = scaled_lr(initial_lr(s.info.group, cfg), mult)?;
                 Ok(match s.moments {
                     Moments::Muon { .. } => StepConfig::Muon(MuonNs5Config {
                         lr,
                         momentum: MUON_MOMENTUM,
                         weight_decay: MUON_WEIGHT_DECAY,
                         nesterov: true,
-                        ns5: self.cfg.muon_ns5,
+                        ns5: self.provider_cfg.muon_ns5,
                     }),
                     _ => StepConfig::AdamW(AdamWConfig::nanolab(lr, ADAM_HYBRID_WEIGHT_DECAY)),
                 })
@@ -994,7 +943,6 @@ impl<B: Backend> Trainer<B> {
             .collect()
     }
 
-    /// Bf16 enters a region. Off does not call [`ojas_core::BackendCore::autocast_region`].
     fn enter_autocast(backend: &B, mode: AutocastMode) -> Result<Option<AutocastGuard>, OjasError> {
         match mode {
             AutocastMode::Off => Ok(None),
@@ -1002,12 +950,6 @@ impl<B: Backend> Trainer<B> {
         }
     }
 
-    /// Steps 2: the summed gradient of every trainable slot, in slot order,
-    /// and the device-side sum of the micro-batch losses. Micro-batch `i`
-    /// seeds its backward with `weights.weights[i]`; a zero weight skips the
-    /// batch after its ids are checked. The losses are summed unscaled when
-    /// `weights.uniform` ([`MicroWeights::report`] divides), and each scaled
-    /// by its weight on the device otherwise.
     fn gradients(
         &mut self,
         batches: &[Batch],
@@ -1026,7 +968,7 @@ impl<B: Backend> Trainer<B> {
         }
         let Self {
             spec,
-            cfg,
+            provider_cfg,
             tape,
             slots,
             rope,
@@ -1041,9 +983,6 @@ impl<B: Backend> Trainer<B> {
         let values: Vec<Tensor> = slots.iter().map(|s| s.value.clone()).collect();
         for (batch, &weight) in batches.iter().zip(&weights.weights) {
             if weight == 0.0 {
-                // No valid target: the batch contributes nothing and is not
-                // run, but the forward would have refused a bad id, so the
-                // ids are checked here. Every target is `ignore_index`.
                 check_ids(&batch.x, spec.vocab)?;
                 continue;
             }
@@ -1051,11 +990,8 @@ impl<B: Backend> Trainer<B> {
             let budget = tape.backend().budget().clone();
             let ids = Tensor::from_u32(&batch.x, &[batch.batch, batch.seq_len], &budget)?;
             let targets = Tensor::from_u32(&batch.y, &[batch.x.len()], &budget)?;
-            // The region covers the forward, the backward and take_grad.
-            // It is dropped before accumulate_grad and before the loss-sum
-            // residual add, both of which stay in f32. Off does not enter.
             let (loss_value, taken) = {
-                let _region = Self::enter_autocast(tape.backend(), cfg.autocast)?;
+                let _region = Self::enter_autocast(tape.backend(), provider_cfg.autocast)?;
                 let params = bind(tape, spec, &values)?;
                 let loss = forward_loss(
                     tape,
@@ -1064,9 +1000,9 @@ impl<B: Backend> Trainer<B> {
                     &ids,
                     &targets,
                     rope,
-                    cfg.ignore_index,
-                    cfg.chunk,
-                    cfg.activations,
+                    provider_cfg.ignore_index,
+                    provider_cfg.chunk,
+                    provider_cfg.activations,
                 )?;
                 let loss_value = tape.value(loss)?.clone();
                 tape.backward_seeded(loss, weight)?;
@@ -1124,7 +1060,6 @@ impl<B: Backend> Trainer<B> {
         Ok((grads, loss_sum))
     }
 
-    /// Step 5. `grads` and `configs` follow the trainable slots in order.
     fn apply(&mut self, grads: &[Tensor], configs: &[StepConfig]) -> Result<(), OjasError> {
         let backend = self.tape.backend();
         let step = self.step;
@@ -1151,17 +1086,12 @@ impl<B: Backend> Trainer<B> {
         Ok(())
     }
 
-    /// Step 7: the step counter advances, a run of skips ends, and the
-    /// peak of this step shape is recorded. (The data cursor of a sampled
-    /// step moves in [`Self::step`], on the same condition.)
     fn commit(&mut self, next: u64, rows: usize, k: usize, peak: u64) {
         self.step = next;
-        // Any committed step, from `step` or `step_tokens`, ends a run of skips.
         self.consecutive_skips = 0;
         self.record_peak(rows, k, peak);
     }
 
-    /// Step 6, after the sync: read the loss sum back once.
     fn read_loss(&self, loss_sum: &Tensor) -> Result<f32, OjasError> {
         let backend = self.tape.backend();
         let host = backend.download(loss_sum)?;
@@ -1177,15 +1107,670 @@ impl<B: Backend> Trainer<B> {
             }),
         }
     }
+
+    fn rope_for(&self, t: usize) -> Result<Rope, OjasError> {
+        if t <= self.rope.len() {
+            self.rope.slice(0, t)
+        } else {
+            let backend = self.tape.backend();
+            Rope::new(&self.spec, t, backend.budget())?.upload(backend)
+        }
+    }
+
+    fn zero_grad_bank(&mut self) -> Result<(), OjasError> {
+        let backend = self.tape.backend();
+        let budget = backend.budget().clone();
+        let mut idx = 0usize;
+        for slot in &self.slots {
+            if matches!(slot.moments, Moments::Frozen) {
+                continue;
+            }
+            let z = fresh(
+                backend,
+                &Tensor::zeros(&slot.info.shape, DType::F32, &budget)?,
+            )?;
+            self.grad_bank[idx] = Some(z);
+            idx += 1;
+        }
+        Ok(())
+    }
 }
 
-/// Targets that count toward the loss: every one that is not `ignore`.
-/// An out-of-vocabulary target counts; the forward refuses it.
+impl<B: Backend> StepProvider for GptStepProvider<B> {
+    fn parameters(&self) -> &[ParamSpec] {
+        &self.param_specs
+    }
+
+    fn hidden_size(&self) -> usize {
+        self.spec.n_embd
+    }
+
+    fn vocab_size(&self) -> usize {
+        self.spec.vocab
+    }
+
+    fn accumulate(
+        &mut self,
+        job: &SequenceJob<'_>,
+        mode: BankMode,
+        external: Option<&mut HiddenGrad<'_>>,
+    ) -> Result<f64, StepError> {
+        self.ready_settled().map_err(core_to_step_err)?;
+        job.validate(self.spec.vocab)?;
+        let t = job.tokens.len();
+        if t > self.spec.max_seq {
+            return Err(StepError::Contract(format!(
+                "sequence length {t} exceeds max_seq {}",
+                self.spec.max_seq
+            )));
+        }
+        let d = self.spec.n_embd;
+        let rope = self.rope_for(t).map_err(core_to_step_err)?;
+        let values: Vec<Tensor> = self.slots.iter().map(|s| s.value.clone()).collect();
+        self.tape.clear();
+        let budget = self.tape.backend().budget().clone();
+        let ids = Tensor::from_u32(job.tokens, &[1, t], &budget).map_err(core_to_step_err)?;
+
+        let (ce_sum, taken_opt) = {
+            let _region = Self::enter_autocast(self.tape.backend(), self.provider_cfg.autocast)
+                .map_err(core_to_step_err)?;
+            let params = bind(&mut self.tape, &self.spec, &values).map_err(core_to_step_err)?;
+            let head = *params.head();
+            let h = hidden(
+                &mut self.tape,
+                &self.spec,
+                &params,
+                &ids,
+                &rope,
+                self.provider_cfg.activations,
+            )
+            .map_err(core_to_step_err)?;
+            let table = self.tape.reshape(h, &[t, d]).map_err(core_to_step_err)?;
+
+            let n_rows = job.rows.positions.len();
+            let mut ce_node = None;
+            let mut ce_sum = 0.0f64;
+            if n_rows > 0 {
+                let pos_t = Tensor::from_u32(job.rows.positions, &[n_rows], &budget)
+                    .map_err(core_to_step_err)?;
+                let x = self
+                    .tape
+                    .embedding(table, pos_t)
+                    .map_err(core_to_step_err)?;
+                let tgt_t = Tensor::from_u32(job.rows.targets, &[n_rows], &budget)
+                    .map_err(core_to_step_err)?;
+                let loss_tensor = if job.rows.scale > 0.0 {
+                    let loss = self
+                        .tape
+                        .linear_cross_entropy(x, head, tgt_t, None, self.provider_cfg.chunk)
+                        .map_err(core_to_step_err)?;
+                    let lv = self.tape.value(loss).map_err(core_to_step_err)?.clone();
+                    ce_node = Some((loss, job.rows.scale * n_rows as f32));
+                    lv
+                } else {
+                    self.tape
+                        .linear_cross_entropy_value(x, head, &tgt_t, None, self.provider_cfg.chunk)
+                        .map_err(core_to_step_err)?
+                };
+                self.tape.backend().sync().map_err(core_to_step_err)?;
+                let host = self
+                    .tape
+                    .backend()
+                    .download(&loss_tensor)
+                    .map_err(core_to_step_err)?;
+                let vals = host.to_f32_vec().map_err(core_to_step_err)?;
+                let mean = vals
+                    .first()
+                    .copied()
+                    .ok_or_else(|| StepError::Backend("empty loss tensor".into()))?;
+                ce_sum = f64::from(mean) * (n_rows as f64);
+            }
+
+            let ext_node = if job.hidden_at.is_empty() {
+                None
+            } else {
+                let callback = external.ok_or_else(|| {
+                    StepError::Contract(
+                        "hidden positions were requested without a gradient callback".into(),
+                    )
+                })?;
+                let m = job.hidden_at.len();
+                let h_pos =
+                    Tensor::from_u32(job.hidden_at, &[m], &budget).map_err(core_to_step_err)?;
+                let hv = self
+                    .tape
+                    .embedding(table, h_pos)
+                    .map_err(core_to_step_err)?;
+                self.tape.backend().sync().map_err(core_to_step_err)?;
+                let hv_val = self.tape.value(hv).map_err(core_to_step_err)?.clone();
+                let host = self
+                    .tape
+                    .backend()
+                    .download(&hv_val)
+                    .map_err(core_to_step_err)?
+                    .to_f32_vec()
+                    .map_err(core_to_step_err)?;
+                let dh = callback(job.hidden_at, &host)?;
+                if dh.len() != m * d {
+                    return Err(StepError::Contract(format!(
+                        "the outside loss returned {} values for {m} positions of width {d}",
+                        dh.len()
+                    )));
+                }
+                if let Some(i) = dh.iter().position(|x| !x.is_finite()) {
+                    return Err(StepError::Contract(format!(
+                        "the outside loss's gradient is {} at element {i}",
+                        dh[i]
+                    )));
+                }
+                let dh_t = Tensor::from_f32(&dh, &[1, m * d], &budget).map_err(core_to_step_err)?;
+                let w = self.tape.frozen_leaf(dh_t).map_err(core_to_step_err)?;
+                let x = self
+                    .tape
+                    .reshape(hv, &[1, m * d])
+                    .map_err(core_to_step_err)?;
+                Some(self.tape.linear(x, w).map_err(core_to_step_err)?)
+            };
+
+            let did_backward = match (ce_node, ext_node) {
+                (None, None) => false,
+                (Some((c, seed)), None) => {
+                    self.tape
+                        .backward_seeded(c, seed)
+                        .map_err(core_to_step_err)?;
+                    true
+                }
+                (None, Some(e)) => {
+                    self.tape.backward(e).map_err(core_to_step_err)?;
+                    true
+                }
+                (Some((c, seed)), Some(e)) => {
+                    let k = self
+                        .tape
+                        .frozen_leaf(
+                            Tensor::from_f32(&[seed], &[1, 1], &budget)
+                                .map_err(core_to_step_err)?,
+                        )
+                        .map_err(core_to_step_err)?;
+                    let c = self.tape.reshape(c, &[1, 1]).map_err(core_to_step_err)?;
+                    let scaled = self.tape.mul(k, c).map_err(core_to_step_err)?;
+                    let root = self.tape.add(scaled, e).map_err(core_to_step_err)?;
+                    self.tape.backward(root).map_err(core_to_step_err)?;
+                    true
+                }
+            };
+
+            let taken_opt = if did_backward {
+                let mut taken = Vec::with_capacity(self.grad_bank.len());
+                for (slot, var) in self.slots.iter().zip(params.into_flat()) {
+                    if matches!(slot.moments, Moments::Frozen) {
+                        continue;
+                    }
+                    let grad = match self.tape.take_grad(var).map_err(core_to_step_err)? {
+                        ojas_autograd::Grad::Present(g) => g,
+                        _ => fresh(
+                            self.tape.backend(),
+                            &Tensor::zeros(&slot.info.shape, DType::F32, &budget)
+                                .map_err(core_to_step_err)?,
+                        )
+                        .map_err(core_to_step_err)?,
+                    };
+                    taken.push(grad);
+                }
+                Some(taken)
+            } else {
+                None
+            };
+            (ce_sum, taken_opt)
+        };
+
+        self.tape.clear();
+        drop(values);
+
+        match (mode, taken_opt) {
+            (BankMode::Overwrite, Some(taken)) => {
+                for (slot, g) in self.grad_bank.iter_mut().zip(taken) {
+                    *slot = Some(g);
+                }
+            }
+            (BankMode::Add, Some(taken)) => {
+                let backend = self.tape.backend();
+                for (slot, g) in self.grad_bank.iter_mut().zip(taken) {
+                    match slot {
+                        Some(sum) => backend.accumulate_grad(sum, &g).map_err(core_to_step_err)?,
+                        None => *slot = Some(g),
+                    }
+                }
+            }
+            (BankMode::Overwrite, None) => {
+                self.zero_grad_bank().map_err(core_to_step_err)?;
+            }
+            (BankMode::Add, None) => {}
+        }
+
+        Ok(ce_sum)
+    }
+
+    fn grad_sq_norm(&mut self) -> Result<f64, StepError> {
+        self.ready_settled().map_err(core_to_step_err)?;
+        let backend = self.tape.backend();
+        backend.sync().map_err(core_to_step_err)?;
+        let mut sum_sq = 0.0f64;
+        for (i, slot) in self.grad_bank.iter().enumerate() {
+            let Some(g) = slot else {
+                return Err(StepError::Contract(format!(
+                    "grad_sq_norm called before accumulate filled slot {i}"
+                )));
+            };
+            let host = backend.download(g).map_err(core_to_step_err)?;
+            for &v in host.f32_slice().map_err(core_to_step_err)? {
+                if !v.is_finite() {
+                    return Ok(f64::NAN);
+                }
+                let vf = f64::from(v);
+                sum_sq += vf * vf;
+            }
+        }
+        Ok(sum_sq)
+    }
+
+    fn supports_lr_scale(&self) -> bool {
+        true
+    }
+
+    fn adamw_step(
+        &mut self,
+        hyper: &AdamWHyper,
+        step: u64,
+        lr_scale: &[f64],
+        weight_decay: &[f64],
+    ) -> Result<(), StepError> {
+        self.ready_settled().map_err(core_to_step_err)?;
+        let expected_step = self
+            .step
+            .checked_add(1)
+            .ok_or_else(|| StepError::Contract("step counter overflowed u64".into()))?;
+        if step != expected_step {
+            return Err(StepError::Contract(format!(
+                "step {step} disagrees with provider step {}",
+                self.step
+            )));
+        }
+        let n_trainable = self.grad_bank.len();
+        check_per_entry(n_trainable, lr_scale, weight_decay)?;
+        if !(hyper.grad_scale.is_finite() && hyper.grad_scale > 0.0) {
+            return Err(StepError::Contract(format!(
+                "grad_scale must be finite and positive, got {}",
+                hyper.grad_scale
+            )));
+        }
+        if self.grad_bank.iter().any(Option::is_none) {
+            return Err(StepError::Contract(
+                "adamw_step called with an unfilled gradient bank".into(),
+            ));
+        }
+
+        let mut configs = Vec::with_capacity(n_trainable);
+        let mut idx = 0usize;
+        for slot in &self.slots {
+            if matches!(slot.moments, Moments::Frozen) {
+                continue;
+            }
+            let lr = scaled_lr(lr_scale[idx], hyper.lr).map_err(core_to_step_err)?;
+            let wd = weight_decay[idx];
+            configs.push(match slot.moments {
+                Moments::Muon { .. } => StepConfig::Muon(MuonNs5Config {
+                    lr,
+                    momentum: MUON_MOMENTUM,
+                    weight_decay: wd,
+                    nesterov: true,
+                    ns5: self.provider_cfg.muon_ns5,
+                }),
+                Moments::AdamW { .. } => StepConfig::AdamW(AdamWConfig {
+                    lr,
+                    beta1: hyper.beta1,
+                    beta2: hyper.beta2,
+                    eps: hyper.eps,
+                    weight_decay: wd,
+                }),
+                Moments::Frozen => unreachable!(),
+            });
+            idx += 1;
+        }
+
+        let mut grads: Vec<Tensor> = self
+            .grad_bank
+            .iter_mut()
+            .map(|g| g.take().expect("checked non-empty"))
+            .collect();
+        if hyper.grad_scale != 1.0 {
+            let scale = hyper.grad_scale as f32;
+            let backend = self.tape.backend();
+            for g in &mut grads {
+                backend.scale_grad(g, scale).map_err(core_to_step_err)?;
+            }
+        }
+        if let Err(err) = self.apply(&grads, &configs) {
+            self.poison(&err);
+            return Err(core_to_step_err(err));
+        }
+        match self.tape.backend().sync() {
+            Ok(()) => {
+                self.step = step;
+                self.consecutive_skips = 0;
+                Ok(())
+            }
+            Err(err @ OjasError::WaitTimeout { .. }) => {
+                self.pending_settle.store(true, Ordering::Release);
+                self.step = step;
+                self.consecutive_skips = 0;
+                Err(core_to_step_err(err))
+            }
+            Err(err) => {
+                self.poison(&err);
+                Err(core_to_step_err(err))
+            }
+        }
+    }
+
+    fn step_count(&self) -> u64 {
+        self.step
+    }
+
+    fn read_parameters(&mut self) -> Result<Vec<Vec<f32>>, StepError> {
+        self.ready_settled().map_err(core_to_step_err)?;
+        let backend = self.tape.backend();
+        backend.sync().map_err(core_to_step_err)?;
+        let mut out = Vec::with_capacity(self.grad_bank.len());
+        for slot in &self.slots {
+            if matches!(slot.moments, Moments::Frozen) {
+                continue;
+            }
+            let host = backend.download(&slot.value).map_err(core_to_step_err)?;
+            out.push(host.to_f32_vec().map_err(core_to_step_err)?);
+        }
+        Ok(out)
+    }
+
+    fn describe(&self) -> String {
+        format!(
+            "gpt(layers={}, d={}, vocab={})",
+            self.spec.n_layer, self.spec.n_embd, self.spec.vocab
+        )
+    }
+
+    fn save_state(&mut self, dir: &Path) -> Result<Vec<PathBuf>, StepError> {
+        self.ready_settled().map_err(core_to_step_err)?;
+        let backend = self.tape.backend();
+        backend.sync().map_err(core_to_step_err)?;
+        let mut encoded: Vec<(String, Vec<u64>, Vec<u8>)> = Vec::new();
+        let enc = |t: &Tensor| -> Result<Vec<u8>, StepError> {
+            let host = backend.download(t).map_err(core_to_step_err)?;
+            encode_f32_as(StDtype::F32, host.f32_slice().map_err(core_to_step_err)?)
+                .map_err(|e| StepError::Backend(format!("encode: {}", e.detail())))
+        };
+        for slot in &self.slots {
+            let shape: Vec<u64> = slot.info.shape.iter().map(|&d| d as u64).collect();
+            encoded.push((
+                format!("param.{}", slot.info.name),
+                shape.clone(),
+                enc(&slot.value)?,
+            ));
+            match &slot.moments {
+                Moments::Frozen => {}
+                Moments::Muon { momentum } => {
+                    encoded.push((
+                        format!("muon.{}", slot.info.name),
+                        shape.clone(),
+                        enc(momentum)?,
+                    ));
+                }
+                Moments::AdamW { m, v } => {
+                    encoded.push((format!("adam_m.{}", slot.info.name), shape.clone(), enc(m)?));
+                    encoded.push((format!("adam_v.{}", slot.info.name), shape.clone(), enc(v)?));
+                }
+            }
+        }
+        let step_str = self.step.to_string();
+        let tensors: Vec<TensorOut<'_>> = encoded
+            .iter()
+            .map(|(name, shape, data)| TensorOut {
+                name,
+                dtype: StDtype::F32,
+                shape,
+                data,
+            })
+            .collect();
+        let path = dir.join("gpt_state.safetensors");
+        let meta = [("ojas.step", step_str.as_str())];
+        write_safetensors(&path, &tensors, &meta)
+            .map_err(|e| StepError::Backend(format!("save_state: {}", e.detail())))?;
+        Ok(vec![path])
+    }
+
+    fn load_state(&mut self, dir: &Path) -> Result<(), StepError> {
+        self.ready_settled().map_err(core_to_step_err)?;
+        let path = dir.join("gpt_state.safetensors");
+        let file = fs::File::open(&path)
+            .map_err(|e| StepError::Backend(format!("load_state {}: {e}", path.display())))?;
+        let st = SafeTensors::from_file(file)
+            .map_err(|e| StepError::Backend(format!("load_state: {}", e.detail())))?;
+        let step: u64 = st
+            .metadata()
+            .get("ojas.step")
+            .ok_or_else(|| StepError::Contract("gpt_state.safetensors missing ojas.step".into()))?
+            .parse()
+            .map_err(|e| StepError::Contract(format!("invalid ojas.step: {e}")))?;
+        let backend = self.tape.backend();
+        let budget = backend.budget().clone();
+        let read_t = |name: &str, shape: &[usize]| -> Result<Tensor, StepError> {
+            let host = Tensor::from_le_reader(shape, DType::F32, &budget, |offset, chunk| {
+                st.read_into(name, offset, chunk)
+                    .map_err(|e| OjasError::OutOfRange {
+                        op: "GptStepProvider::load_state",
+                        detail: e.detail().to_string(),
+                    })
+            })
+            .map_err(core_to_step_err)?;
+            backend.upload(&host).map_err(core_to_step_err)
+        };
+        let mut new_slots = Vec::with_capacity(self.slots.len());
+        for slot in &self.slots {
+            let value = read_t(&format!("param.{}", slot.info.name), &slot.info.shape)?;
+            let moments = match &slot.moments {
+                Moments::Frozen => Moments::Frozen,
+                Moments::Muon { .. } => Moments::Muon {
+                    momentum: read_t(&format!("muon.{}", slot.info.name), &slot.info.shape)?,
+                },
+                Moments::AdamW { .. } => Moments::AdamW {
+                    m: read_t(&format!("adam_m.{}", slot.info.name), &slot.info.shape)?,
+                    v: read_t(&format!("adam_v.{}", slot.info.name), &slot.info.shape)?,
+                },
+            };
+            new_slots.push(Slot::new(slot.info.clone(), value, moments));
+        }
+        self.slots = new_slots;
+        self.step = step;
+        for g in &mut self.grad_bank {
+            *g = None;
+        }
+        Ok(())
+    }
+
+    fn is_poisoned(&self) -> bool {
+        self.poisoned.load(Ordering::Acquire)
+    }
+
+    fn poison_reason(&self) -> Option<&str> {
+        self.poison_cause.get().map(String::as_str)
+    }
+}
+
+/// Construct a unified [`Trainer<GptStepProvider<B>>`] for nanolab GPT training
+/// backed by `bin` (supports both `Trainer::train` and [`GptTrainerExt`] methods).
+pub fn gpt_trainer<B: Backend>(
+    backend: B,
+    spec: ModelSpec,
+    params: &[Tensor],
+    bin: TokenBin,
+    provider_cfg: GptProviderConfig,
+    train_cfg: TrainConfig,
+) -> Result<Trainer<GptStepProvider<B>>, OjasError> {
+    let provider = GptStepProvider::with_bin(backend, spec, params, bin, provider_cfg, &train_cfg)?;
+    Ok(Trainer::new(provider, train_cfg))
+}
+
+/// Extension methods on [`Trainer<GptStepProvider<B>>`] for nanolab sampled
+/// stepping, token-batch stepping, and Checkpoint v1 directory save/resume.
+pub trait GptTrainerExt<B: Backend> {
+    /// One step on the next `grad_accum` sampled micro-batches from the attached `TokenBin`.
+    fn step_sampled(&mut self) -> Result<StepReport, OjasError>;
+    /// One step on caller-supplied micro-batches without advancing the sampler cursor.
+    fn step_tokens(&mut self, batches: &[Batch]) -> Result<StepReport, OjasError>;
+    /// Save a Checkpoint v1 directory (`model.safetensors`, `optim.safetensors`, `state.ojck`).
+    fn save(&self, dir: &Path) -> Result<(), OjasError>;
+    /// [`Self::save`] that polls `poll` between tensors and before the swap.
+    fn save_polled(&self, dir: &Path, poll: SavePoll<'_>) -> Result<(), SaveError>;
+    /// Settle a held [`OjasError::WaitTimeout`] from a previous step's closing sync.
+    fn settle(&self) -> Result<(), OjasError>;
+    /// Whether a previous step's closing sync timed out and has not been settled yet.
+    fn pending_settle(&self) -> bool;
+    /// Current sampler cursor `(epoch, window_ordinal)`.
+    fn cursor(&self) -> DataCursor;
+    /// 16 lowercase hex digit run id.
+    fn run_id(&self) -> &str;
+    /// Underlying backend.
+    fn backend(&self) -> &B;
+    /// Model specification.
+    fn spec(&self) -> &ModelSpec;
+    /// GPT-specific provider config.
+    fn provider_config(&self) -> &GptProviderConfig;
+    /// Borrow parameter `name`.
+    fn param(&self, name: &str) -> Option<&Tensor>;
+    /// Borrow optimizer moments for `name`.
+    fn moments(&self, name: &str) -> Option<MomentsRef<'_>>;
+}
+
+impl<B: Backend> GptTrainerExt<B> for Trainer<GptStepProvider<B>> {
+    fn step_sampled(&mut self) -> Result<StepReport, OjasError> {
+        let cfg = self.config().clone();
+        self.provider_mut().step_sampled(&cfg)
+    }
+
+    fn step_tokens(&mut self, batches: &[Batch]) -> Result<StepReport, OjasError> {
+        let cfg = self.config().clone();
+        self.provider_mut().step_tokens(batches, &cfg)
+    }
+
+    fn save(&self, dir: &Path) -> Result<(), OjasError> {
+        self.provider().save(dir, self.config())
+    }
+
+    fn save_polled(&self, dir: &Path, poll: SavePoll<'_>) -> Result<(), SaveError> {
+        self.provider().save_polled(dir, self.config(), poll)
+    }
+
+    fn settle(&self) -> Result<(), OjasError> {
+        self.provider().settle()
+    }
+
+    fn pending_settle(&self) -> bool {
+        self.provider().pending_settle()
+    }
+
+    fn cursor(&self) -> DataCursor {
+        self.provider().cursor()
+    }
+
+    fn run_id(&self) -> &str {
+        self.provider().run_id()
+    }
+
+    fn backend(&self) -> &B {
+        self.provider().backend()
+    }
+
+    fn spec(&self) -> &ModelSpec {
+        self.provider().spec()
+    }
+
+    fn provider_config(&self) -> &GptProviderConfig {
+        self.provider().provider_config()
+    }
+
+    fn param(&self, name: &str) -> Option<&Tensor> {
+        self.provider().param(name)
+    }
+
+    fn moments(&self, name: &str) -> Option<MomentsRef<'_>> {
+        self.provider().moments(name)
+    }
+}
+
+fn check_host_params(
+    op: &'static str,
+    table: &[ParamInfo],
+    params: &[Tensor],
+) -> Result<(), OjasError> {
+    if params.len() != table.len() {
+        return Err(OjasError::Shape {
+            op,
+            detail: format!("{} tensors for {} parameters", params.len(), table.len()),
+        });
+    }
+    for (info, host) in table.iter().zip(params) {
+        if host.dtype() != DType::F32 || host.shape() != info.shape.as_slice() {
+            return Err(OjasError::Shape {
+                op,
+                detail: format!(
+                    "{}: {:?} {:?}, expected F32 {:?}",
+                    info.name,
+                    host.dtype(),
+                    host.shape(),
+                    info.shape
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+fn upload_initial_slots<B: Backend>(
+    backend: &B,
+    spec: &ModelSpec,
+    table: &[ParamInfo],
+    params: &[Tensor],
+    seq_len: usize,
+) -> Result<Vec<Slot>, OjasError> {
+    backend
+        .budget()
+        .check_room(state_bytes(table, spec, seq_len)?)?;
+    let mut slots = Vec::with_capacity(table.len());
+    for (info, host) in table.iter().zip(params) {
+        let value = fresh(backend, host)?;
+        let zeros = || {
+            fresh(
+                backend,
+                &Tensor::zeros(&info.shape, DType::F32, backend.budget())?,
+            )
+        };
+        let moments = match (info.trains, info.group) {
+            (false, _) => Moments::Frozen,
+            (true, OptimGroup::MuonMatrix) => Moments::Muon { momentum: zeros()? },
+            (true, OptimGroup::AdamEmbedding | OptimGroup::AdamVector) => Moments::AdamW {
+                m: zeros()?,
+                v: zeros()?,
+            },
+        };
+        slots.push(Slot::new(info.clone(), value, moments));
+    }
+    Ok(slots)
+}
+
 fn valid_targets(targets: &[u32], ignore: Option<u32>) -> u64 {
     targets.iter().filter(|&&t| ignore != Some(t)).count() as u64
 }
 
-/// Refuse a token id outside the vocabulary, as the embedding does.
 fn check_ids(ids: &[u32], vocab: usize) -> Result<(), OjasError> {
     for (n, &id) in ids.iter().enumerate() {
         if u64::from(id) >= vocab as u64 {
@@ -1198,20 +1783,6 @@ fn check_ids(ids: &[u32], vocab: usize) -> Result<(), OjasError> {
     Ok(())
 }
 
-/// How a step weights its micro-batches (ft-9c13f472 D2, D4).
-///
-/// Micro-batch `i` has `n_i` valid targets, `N = sum n_i`, and weight
-/// `n_i / N`: its share of the step's tokens, so one step over uneven
-/// micro-batches equals one batch of all their rows (HF's
-/// `num_items_in_batch`). nanolab divides every micro-batch by `grad_accum`
-/// (`train.py:342`) and so weights by batch; the two agree when every count
-/// is equal, which is the only case the oracle fixtures reach.
-///
-/// When every non-empty micro-batch has the same count, the weight is
-/// `1.0 / run as f32` (`run` = non-empty micro-batches), the seed the
-/// trainer used for every step before, and `uniform` is set so the losses
-/// are summed unscaled and divided by `run` on the host, as before: equal
-/// counts keep their bits. A micro-batch with `n_i = 0` has weight 0.
 #[derive(Clone, Debug, PartialEq)]
 struct MicroWeights {
     weights: Vec<f32>,
@@ -1220,8 +1791,6 @@ struct MicroWeights {
 }
 
 impl MicroWeights {
-    /// `counts[i]` is micro-batch `i`'s valid targets. `N = 0` is
-    /// [`OjasError::NonFinite`]: the mean has no denominator.
     fn new(counts: &[u64]) -> Result<Self, OjasError> {
         const OP: &str = "Trainer::step";
         let mut total = 0u64;
@@ -1251,7 +1820,6 @@ impl MicroWeights {
         })
     }
 
-    /// The step's loss from the device's loss sum.
     fn report(&self, loss_sum: f32) -> f32 {
         if self.uniform {
             loss_sum / self.run as f32
@@ -1267,9 +1835,6 @@ enum StepConfig {
     AdamW(AdamWConfig),
 }
 
-/// A new allocation on `backend` holding `host`'s values, owned by the
-/// caller alone. A host tensor is required: on the CPU, `ojas_core::BackendCore::upload`
-/// of a host tensor shares it, so the values are copied instead.
 fn fresh<B: Backend + ?Sized>(backend: &B, host: &Tensor) -> Result<Tensor, OjasError> {
     if host.device().is_some() {
         return Err(OjasError::Placement {
@@ -1279,8 +1844,6 @@ fn fresh<B: Backend + ?Sized>(backend: &B, host: &Tensor) -> Result<Tensor, Ojas
         });
     }
     if backend.id() == BackendId::Cpu {
-        // Straight from the host window into the charged copy: one
-        // allocation, and that one fallible.
         Tensor::from_f32(host.f32_slice()?, host.shape(), backend.budget())
     } else {
         backend.upload(host)
@@ -1291,12 +1854,10 @@ fn fresh<B: Backend + ?Sized>(backend: &B, host: &Tensor) -> Result<Tensor, Ojas
 mod tests {
     use super::*;
     use ojas_core::{Budget, Numerics};
-    use ojas_cpu::{CosineSchedule, CpuBackend};
+    use ojas_cpu::CpuBackend;
+    use ojas_train::lm::{NextToken, WindowBatch};
+    use ojas_train::run_control::MonotonicClock;
 
-    /// Equal counts keep the pre-ft-9c13f472 seed bit for bit: the uniform
-    /// weight is `1.0 / k as f32`, and the general `n / N` formula agrees
-    /// with it for every `k` up to [`MAX_ACCUM`] (so a count that is equal
-    /// by accident cannot move bits between the two forms).
     #[test]
     fn equal_counts_keep_the_one_over_k_seed() {
         for k in [1usize, 2, 3, 5, 6, 7, 10, 100, 1000, 4096] {
@@ -1352,11 +1913,6 @@ mod tests {
         assert_eq!(valid_targets(&[7, 1, 7, 2], None), 4);
     }
 
-    /// A trainable slot that the backward pass leaves without a gradient
-    /// fails the step closed, before any optimizer call: nothing it holds
-    /// is skipped silently. Layer 0's `vr_lambda` is the one parameter the
-    /// model never differentiates (`ParamInfo::trains`), so it is marked
-    /// trainable here to make one.
     #[test]
     fn a_trainable_slot_without_a_gradient_fails_the_step_and_changes_nothing() {
         let spec = ModelSpec::tiny();
@@ -1372,19 +1928,26 @@ mod tests {
         std::fs::write(&path, &tokens).unwrap();
         let bin = TokenBin::open_headerless(&path).unwrap();
         std::fs::remove_file(&path).unwrap();
-        let schedule = LrSchedule::Cosine(CosineSchedule::new(2, 40).unwrap());
-        let cfg = TrainConfig::nanolab(2, 32, 1, 1337, schedule);
+        let schedule = LrSchedule::cosine(2, 40).unwrap();
+        let train_cfg = gpt_train_config(1, 1337, schedule);
+        let provider_cfg = GptProviderConfig::new(2, 32);
         let backend = CpuBackend::new(Budget::new(1 << 30)).with_numerics(Numerics::Exact);
-        let mut t = Trainer::new(backend, spec, &params, bin, cfg).unwrap();
-        let unused = t.slots.iter().position(|s| !s.info.trains).unwrap();
+        let mut t = gpt_trainer(backend, spec, &params, bin, provider_cfg, train_cfg).unwrap();
+        let unused = t
+            .provider()
+            .slots
+            .iter()
+            .position(|s| !s.info.trains)
+            .unwrap();
         let zeros = || Tensor::zeros(&[1], DType::F32, t.backend().budget()).unwrap();
         let moments = Moments::AdamW {
             m: zeros(),
             v: zeros(),
         };
-        let name = t.slots[unused].info.name.clone();
-        t.slots[unused].moments = moments;
+        let name = t.provider().slots[unused].info.name.clone();
+        t.provider_mut().slots[unused].moments = moments;
         let before: Vec<Vec<f32>> = t
+            .provider()
             .slots
             .iter()
             .map(|s| s.value.to_f32_vec().unwrap())
@@ -1404,7 +1967,7 @@ mod tests {
             "{err:?}"
         );
         assert_eq!(t.step_count(), 0);
-        for (slot, want) in t.slots.iter().zip(&before) {
+        for (slot, want) in t.provider().slots.iter().zip(&before) {
             assert_eq!(
                 &slot.value.to_f32_vec().unwrap(),
                 want,
@@ -1412,5 +1975,37 @@ mod tests {
                 slot.info.name
             );
         }
+    }
+
+    #[test]
+    fn gpt_step_provider_trains_through_unified_trainer_loop() {
+        let spec = ModelSpec::tiny();
+        let budget = Budget::new(1 << 30);
+        let params = crate::init_params(&spec, 7, &budget).unwrap();
+        let backend = CpuBackend::new(Budget::new(1 << 30)).with_numerics(Numerics::Exact);
+        let provider =
+            GptStepProvider::new(backend, spec, &params, GptProviderConfig::new(1, 16)).unwrap();
+        let schedule = LrSchedule::cosine(1, 10).unwrap();
+        let cfg = gpt_train_config(1, 42, schedule);
+        let mut trainer = Trainer::new(provider, cfg);
+        let mk_batch = |index: u64, mul: u32, add: u32| {
+            let seq: Vec<u32> = (0..17u32)
+                .map(|i| (i * mul + add) % spec.vocab as u32)
+                .collect();
+            Ok(WindowBatch {
+                index,
+                tokens: seq[..16].to_vec(),
+                targets: seq[1..17].to_vec(),
+            })
+        };
+        let windows = vec![mk_batch(0, 5, 3), mk_batch(1, 7, 1)];
+        let mut obj = NextToken::new(1).unwrap();
+        let mut hooks = ojas_train::trainer::Hooks::default();
+        let out = trainer
+            .train(&mut obj, windows, &MonotonicClock::new(), None, &mut hooks)
+            .unwrap();
+        assert_eq!(out.optimizer_steps, 2);
+        assert_eq!(trainer.step_count(), 2);
+        assert!(out.loss_log.points().iter().all(|p| p.loss.is_finite()));
     }
 }

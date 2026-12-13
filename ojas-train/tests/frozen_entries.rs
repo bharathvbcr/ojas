@@ -7,18 +7,18 @@
 
 use std::path::PathBuf;
 
-use ojas_train::lappi::lm::{NextToken, WindowBatch};
-use ojas_train::lappi::mock::ToyProvider;
-use ojas_train::lappi::recipe::{self, BETA1, EPS, OptimizerRecipe, WEIGHT_DECAY};
-use ojas_train::lappi::run_control::{MonotonicClock, WallClockCap};
-use ojas_train::lappi::schedule::LrSchedule;
-use ojas_train::lappi::step::{
+use ojas_train::lm::{NextToken, WindowBatch};
+use ojas_train::mock::ToyProvider;
+use ojas_train::recipe::{self, BETA1, EPS, OptimizerRecipe, WEIGHT_DECAY};
+use ojas_train::run_control::{MonotonicClock, WallClockCap};
+use ojas_train::schedule::LrSchedule;
+use ojas_train::step::{
     AdamWHyper, BankMode, CheckpointContext, ParamSpec, RowTargets, SequenceJob, StepError,
     StepProvider, StorageDtype,
 };
-use ojas_train::lappi::trainer::{
-    CheckpointPolicy, EpochSource, Hooks, ResumeState, TrainConfig, TrainError, TrainResult,
-    parameters_digest, train, train_epochs,
+use ojas_train::trainer::{
+    CheckpointPolicy, EpochSource, Hooks, NonFinitePolicy, ResumeState, TrainConfig, TrainError,
+    TrainResult, Trainer, parameters_digest,
 };
 
 const VOCAB: usize = 8;
@@ -58,6 +58,7 @@ fn config(steps: u64, checkpoint: Option<CheckpointPolicy>) -> TrainConfig {
             lr: LR,
             beta2: BETA2,
             lower_layers: None,
+            matrix_lr: None,
         },
         max_grad_norm: 1.0,
         epoch: 0,
@@ -65,6 +66,9 @@ fn config(steps: u64, checkpoint: Option<CheckpointPolicy>) -> TrainConfig {
         seed: SEED,
         checkpoint,
         eta: None,
+        on_nonfinite: NonFinitePolicy::Abort,
+        tokenizer_hash: [0u8; 32],
+        git_sha: [0u8; 20],
     }
 }
 
@@ -75,16 +79,15 @@ fn run<P: StepProvider>(
     checkpoint: Option<CheckpointPolicy>,
     resume: Option<ResumeState>,
 ) -> TrainResult {
-    train(
-        provider,
-        &mut NextToken::new(1).expect("objective"),
-        batches(n_batches).into_iter().map(Ok::<_, TrainError>),
-        &config(steps, checkpoint),
-        &MonotonicClock::new(),
-        resume,
-        &mut Hooks::default(),
-    )
-    .expect("train")
+    Trainer::new(provider, config(steps, checkpoint))
+        .train(
+            &mut NextToken::new(1).expect("objective"),
+            batches(n_batches).into_iter().map(Ok::<_, TrainError>),
+            &MonotonicClock::new(),
+            resume,
+            &mut Hooks::default(),
+        )
+        .expect("train")
 }
 
 fn job(tokens: &[u32], scale: f32) -> (Vec<u32>, Vec<u32>, f32) {
@@ -287,7 +290,7 @@ impl StepProvider for Recording {
         &mut self,
         job: &SequenceJob<'_>,
         mode: BankMode,
-        external: Option<&mut ojas_train::lappi::step::HiddenGrad<'_>>,
+        external: Option<&mut ojas_train::step::HiddenGrad<'_>>,
     ) -> Result<f64, StepError> {
         self.inner.accumulate(job, mode, external)
     }
@@ -393,30 +396,29 @@ fn across_epochs_every_loaded_context_is_one_the_checkpoint_was_saved_under() {
         }),
     );
     cfg.epochs = 3;
-    let r = train_epochs(
-        &mut p,
-        &mut NextToken::new(1).expect("objective"),
-        |epoch| {
-            Ok(EpochSource {
-                batches: batches(2 + epoch)
-                    .into_iter()
-                    .skip(epoch as usize)
-                    .enumerate()
-                    .map(|(i, b)| {
-                        Ok::<_, TrainError>(WindowBatch {
-                            index: i as u64,
-                            ..b
-                        })
-                    }),
-                count: 2,
-            })
-        },
-        &cfg,
-        &MonotonicClock::new(),
-        None,
-        &mut Hooks::default(),
-    )
-    .unwrap_or_else(|e| panic!("train_epochs: {e}"));
+    let r = Trainer::new(&mut p, cfg)
+        .train_epochs(
+            &mut NextToken::new(1).expect("objective"),
+            |epoch| {
+                Ok(EpochSource {
+                    batches: batches(2 + epoch)
+                        .into_iter()
+                        .skip(epoch as usize)
+                        .enumerate()
+                        .map(|(i, b)| {
+                            Ok::<_, TrainError>(WindowBatch {
+                                index: i as u64,
+                                ..b
+                            })
+                        }),
+                    count: 2,
+                })
+            },
+            &MonotonicClock::new(),
+            None,
+            &mut Hooks::default(),
+        )
+        .unwrap_or_else(|e| panic!("train_epochs: {e}"));
     assert_eq!(r.optimizer_steps, 6);
     // Two boundaries, each crossed by reading the epoch-end checkpoint back into the provider.
     assert_eq!(p.loaded.len(), 2, "{:?}", p.loaded);

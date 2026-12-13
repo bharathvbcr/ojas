@@ -8,17 +8,17 @@ use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-use ojas_train::lappi::lm::WindowBatch;
-use ojas_train::lappi::mock::ToyProvider;
-use ojas_train::lappi::recipe::OptimizerRecipe;
-use ojas_train::lappi::run_control::{MonotonicClock, WallClockCap};
-use ojas_train::lappi::schedule::LrSchedule;
-use ojas_train::lappi::step::{
+use ojas_train::lm::WindowBatch;
+use ojas_train::mock::ToyProvider;
+use ojas_train::recipe::OptimizerRecipe;
+use ojas_train::run_control::{MonotonicClock, WallClockCap};
+use ojas_train::schedule::LrSchedule;
+use ojas_train::step::{
     AdamWHyper, BankMode, HiddenGrad, ParamSpec, SequenceJob, StepError, StepProvider,
 };
-use ojas_train::lappi::trainer::{
-    BatchCounts, Hooks, HostParams, MicroBatchPlan, MicroLoss, Objective, SequenceWork,
-    TrainConfig, TrainError, TrainResult, train,
+use ojas_train::trainer::{
+    BatchCounts, Hooks, HostParams, MicroBatchPlan, MicroLoss, NonFinitePolicy, Objective,
+    SequenceWork, TrainConfig, TrainError, TrainResult, Trainer,
 };
 
 const STEPS: u64 = 3;
@@ -221,6 +221,7 @@ fn config() -> TrainConfig {
             lr: 1e-2,
             beta2: 0.999,
             lower_layers: None,
+            matrix_lr: None,
         },
         max_grad_norm: 1.0,
         epoch: 0,
@@ -228,6 +229,9 @@ fn config() -> TrainConfig {
         seed: 3,
         checkpoint: None,
         eta: None,
+        on_nonfinite: NonFinitePolicy::Abort,
+        tokenizer_hash: [0u8; 32],
+        git_sha: [0u8; 20],
     }
 }
 
@@ -245,24 +249,23 @@ type Calls = Vec<(Vec<usize>, bool)>;
 fn run(mode: Mode) -> (Result<TrainResult, TrainError>, Calls, Seen, Vec<Vec<f32>>) {
     let seen = Rc::new(RefCell::new(Seen::default()));
     let calls = Rc::new(RefCell::new(Vec::new()));
-    let mut p = Passes {
+    let p = Passes {
         inner: toy(),
         mode,
         calls: Rc::clone(&calls),
     };
-    let result = train(
-        &mut p,
+    let mut trainer = Trainer::new(p, config());
+    let result = trainer.train(
         &mut Split {
             seen: Rc::clone(&seen),
         },
         batches(),
-        &config(),
         &MonotonicClock::new(),
         None,
         &mut Hooks::default(),
     );
-    let params = p.inner.values().to_vec();
-    drop(p);
+    let params = trainer.provider().inner.values().to_vec();
+    drop(trainer);
     let calls = Rc::try_unwrap(calls).expect("one owner").into_inner();
     let seen = Rc::try_unwrap(seen).expect("one owner").into_inner();
     (result, calls, seen, params)
@@ -288,24 +291,23 @@ fn a_provider_answering_one_row_is_driven_row_by_row_in_plan_order() {
 
     // The bare toy, through the loop, is the same run bit for bit: the wrapper and the default
     // `batch_rows` change nothing.
-    let mut bare = toy();
+    let mut bare = Trainer::new(toy(), config());
     let seen_bare = Rc::new(RefCell::new(Seen::default()));
-    let direct = train(
-        &mut bare,
-        &mut Split {
-            seen: Rc::clone(&seen_bare),
-        },
-        batches(),
-        &config(),
-        &MonotonicClock::new(),
-        None,
-        &mut Hooks::default(),
-    )
-    .expect("train");
+    let direct = bare
+        .train(
+            &mut Split {
+                seen: Rc::clone(&seen_bare),
+            },
+            batches(),
+            &MonotonicClock::new(),
+            None,
+            &mut Hooks::default(),
+        )
+        .expect("train");
     let losses =
         |r: &TrainResult| -> Vec<u64> { r.steps.iter().map(|s| s.loss.to_bits()).collect() };
     assert_eq!(losses(&plain), losses(&direct));
-    assert_eq!(bits(&params), bits(bare.values()));
+    assert_eq!(bits(&params), bits(bare.provider().values()));
 }
 
 #[test]

@@ -29,6 +29,7 @@ ojas-data = { path = "../ojas-data" }
 ojas-model = { path = "../ojas-model" }
 ojas-oracle = { path = "../ojas-oracle" }
 ojas-test-support = { path = "../ojas-test-support" }
+ojas-train = { path = "../ojas-train" }
 
 [[example]]
 name = "metal_bench"

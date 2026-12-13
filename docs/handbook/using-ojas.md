@@ -90,7 +90,7 @@ let y = wrapped.linear_forward(&x, &w).unwrap();
 drop(region);
 ```
 
-The trainer applies the same switch from config: `TrainConfig::autocast` (`ojas-model/src/trainer.rs:142`) enters a region only for `AutocastMode::Bf16` (`ojas-model/src/trainer.rs:981-985`), and `muon_ns5: Ns5Precision` chooses the precision of Muon's Newton-Schulz iterate (`ojas-model/src/trainer.rs:146`, enum at `ojas-core/src/backend.rs:569`).
+The GPT provider applies the same switch from config: `GptProviderConfig::autocast` (`ojas-model/src/trainer.rs`) enters a region only for `AutocastMode::Bf16`, and `GptProviderConfig::muon_ns5: Ns5Precision` chooses the precision of Muon's Newton-Schulz iterate (`ojas-core/src/backend.rs`).
 
 **Gotchas.**
 
@@ -145,84 +145,102 @@ let grads: Vec<Option<Vec<u32>>> = [x, w1, w2]
 - On a device backend the forward and backward are meant to do zero intermediate readbacks; the loss download is the audited exception (`ojas-autograd/tests/device_tape.rs:26-37` asserts `device_readbacks` is unchanged across forward and backward on a resident test double).
 - A tape holds every recorded value until dropped or cleared; for deep models use activation checkpointing (section 5, `ActivationCheckpoint`) instead of a bigger budget.
 
-## 4. The nanolab GPT and its Trainer
+## 4. The nanolab GPT and the unified Trainer
 
-**For.** Training nanolab's default GPT from scratch with Muon on hidden matrices and AdamW on the embedding and vectors, with atomic checkpoints and bit-for-bit resume. [ojas-model README](../../ojas-model/README.md).
+**For.** Training nanolab's default GPT from scratch with Muon on hidden matrices and AdamW on the embedding and vectors, with atomic checkpoints and bit-for-bit resume, on the single unified `StepProvider`-driven `Trainer<P>` in `ojas-train`. [ojas-model README](../../ojas-model/README.md).
 
 | What | Where |
 | :--- | :--- |
-| `ModelSpec`, `nanolab_124m`, `tiny` | `ojas-model/src/spec.rs:45`, `:76`, `:96` |
-| `init_params` (order-independent, seeded per parameter name) | `ojas-model/src/init.rs:114` |
-| `Graph` trait, `Eval<B>` (eager forward) | `ojas-model/src/graph.rs:20`, `:292` |
-| `Trainer<B>`, `Trainer::new`, `step`, `step_tokens` | `ojas-model/src/trainer.rs:338`, `:496`, `:744`, `:795` |
-| `TrainConfig`, `TrainConfig::nanolab`, `validate` | `ojas-model/src/trainer.rs:111`, `:157`, `:233` |
-| `NonFinitePolicy` (Abort, SkipBatch), `TrainState` (Ready, Poisoned) | `ojas-model/src/trainer.rs:95`, `:103` |
-| `Trainer::save`, `save_polled`, `resume_from` | `ojas-model/src/checkpoint.rs:529`, `:538`, `:695` |
-| `MODEL_FILE`, `OPTIM_FILE`, `STATE_FILE` | `ojas-model/src/checkpoint.rs:52`, `:54`, `:56` |
-| `load_model`, `load_spec` | `ojas-model/src/load.rs:57`, `:48` |
-| Muon NS5 constants, AdamW constants | `ojas-core/src/backend.rs:161-173` |
-| `CosineSchedule`, `LrSchedule` (enum), `HybridOptimizer`, `OptimGroup` | `ojas-cpu/src/schedule.rs:34`, `:205`; the last two are imported in `ojas-model/tests/trainer.rs:15-17` |
+| `ModelSpec`, `nanolab_124m`, `tiny` | `ojas-model/src/spec.rs` |
+| `init_params` (order-independent, seeded per parameter name) | `ojas-model/src/init.rs` |
+| `Graph` trait, `Eval<B>` (eager forward) | `ojas-model/src/graph.rs` |
+| `Trainer<P>`, `TrainConfig`, `NonFinitePolicy`, `TrainState` | `ojas-train/src/trainer.rs` (re-exported by `ojas-model` and `ojas::prelude`) |
+| `GptStepProvider<B>`, `GptProviderConfig`, `gpt_train_config`, `gpt_trainer`, `GptTrainerExt` (`step_sampled`, `step_tokens`, `save`, `save_polled`) | `ojas-model/src/trainer.rs` |
+| `resume_gpt_trainer`, `MODEL_FILE`, `OPTIM_FILE`, `STATE_FILE` | `ojas-model/src/checkpoint.rs` |
+| `load_model`, `load_spec` | `ojas-model/src/load.rs` |
+| Muon NS5 constants, AdamW constants | `ojas-core/src/backend.rs` |
+| `LrSchedule`, `Decay`, `OptimizerRecipe`, `OptimGroup` | `ojas-train/src/schedule.rs`, `ojas-train/src/recipe.rs` |
 
-Save, drop, and resume bit for bit (see `ojas-model/tests/checkpoint.rs:178-222`):
+Save, drop, and resume bit for bit (see `ojas-model/tests/checkpoint.rs`):
 
 ```rust
 use std::path::Path;
 use ojas_core::{Budget, Numerics};
-use ojas_cpu::{CosineSchedule, CpuBackend, LrSchedule};
+use ojas_cpu::CpuBackend;
 use ojas_data::TokenBin;
-use ojas_model::{init_params, ModelSpec, TrainConfig, Trainer};
+use ojas_model::{
+    gpt_train_config, gpt_trainer, init_params, resume_gpt_trainer, GptProviderConfig,
+    GptTrainerExt, ModelSpec,
+};
+use ojas_train::schedule::LrSchedule;
 
 let spec = ModelSpec::tiny();
 let params = init_params(&spec, 5, &Budget::new(1 << 30)).unwrap();
-let schedule = LrSchedule::Cosine(CosineSchedule::new(2, 40).unwrap());
-let cfg = TrainConfig::nanolab(2, 32, 2, 1337, schedule);
+let schedule = LrSchedule::cosine(2, 40).unwrap();
+let provider_cfg = GptProviderConfig::new(2, 32);
+let cfg = gpt_train_config(2, 1337, schedule);
 let bin_path = Path::new("tokens.bin");
 let ckpt_dir = Path::new("ckpt");
 
 let backend = CpuBackend::new(Budget::new(1 << 30)).with_numerics(Numerics::Exact);
-let mut first = Trainer::new(backend, spec, &params, TokenBin::open_headerless(bin_path).unwrap(), cfg.clone()).unwrap();
-let losses: Vec<f32> = (0..20).map(|_| first.step().unwrap().loss).collect();
+let mut first = gpt_trainer(
+    backend,
+    spec,
+    &params,
+    TokenBin::open_headerless(bin_path).unwrap(),
+    provider_cfg,
+    cfg.clone(),
+)
+.unwrap();
+let losses: Vec<f32> = (0..20).map(|_| first.step_sampled().unwrap().loss).collect();
 first.save(ckpt_dir).unwrap();
 drop(first);
 
 let resume_backend = CpuBackend::new(Budget::new(1 << 30)).with_numerics(Numerics::Exact);
-let mut resumed = Trainer::resume_from(resume_backend, ckpt_dir, TokenBin::open_headerless(bin_path).unwrap(), cfg).unwrap();
+let mut resumed = resume_gpt_trainer(
+    resume_backend,
+    ckpt_dir,
+    TokenBin::open_headerless(bin_path).unwrap(),
+    provider_cfg,
+    cfg,
+)
+.unwrap();
 ```
 
 `TokenBin::open_headerless` opens a headerless `u16` token file (see `ojas-model/examples/first_training_step.rs` for synthetic generation).
 
 **Gotchas.**
 
-- **Name collisions.** `ojas_model::TrainConfig` (`ojas-model/src/trainer.rs:111`) is the nanolab trainer's config. `ojas_train::lappi::trainer::TrainConfig` (`ojas-train/src/lappi/trainer.rs:553`) is a different struct used by the Qwen3.5 loop (section 5). Likewise `ojas_cpu::LrSchedule` (an enum, `ojas-cpu/src/schedule.rs:205`) is not `ojas_train::lappi::schedule::LrSchedule` (a struct, `ojas-train/src/lappi/schedule.rs:154`). `Trainer<B>` is a struct; `train(...)` is the free function of the other trainer.
-- `save` and `resume_from` are in `checkpoint.rs`, not `trainer.rs`. A checkpoint is three files: weights, optimizer moments and a v1 state file (`ojas-model/src/checkpoint.rs:1-8`).
-- Resume is strict: the saved config text (`TrainConfig::to_json`) must equal the caller's, `data_seed` must agree, and a different `tokenizer_hash` is refused; `git_sha` may differ (`ojas-model/src/checkpoint.rs:690-725`). Every check runs before the first tensor is read.
-- `Poisoned`: an optimizer or sync error leaves parameters partly updated; further steps and saves are refused until a resume (`ojas-model/src/trainer.rs:103-105` and the refusal at `:830`; module docs `:26-27`).
-- `NonFinitePolicy::Abort` keeps the data cursor so the next step retries the same batches; `SkipBatch` advances it. The consecutive-skip counter lives in memory and restarts at 0 on resume (`ojas-model/src/trainer.rs:88-101`).
-- `grad_clip` must be finite and positive; 0 is refused because torch's clip with 0 zeroes every gradient (`ojas-model/src/trainer.rs:125-128`).
-- Save replaces an existing target only if it is empty or an earlier checkpoint (test `save_replaces_only_empty_or_checkpoint_directories`, `ojas-model/src/checkpoint.rs:1190`).
+- **One trainer, one config, one schedule.** Both nanolab GPT (`GptStepProvider<B>`) and Qwen3.5 / LoRA (`TapeStepProvider<B>`) run on `ojas_train::trainer::Trainer<P>`, configured with `ojas_train::trainer::TrainConfig` and `ojas_train::schedule::LrSchedule`. Model-specific settings (such as GPT batch/sequence/autocast/NS5 precision) live in `GptProviderConfig`.
+- `save` and `resume_gpt_trainer` are in `ojas-model/src/checkpoint.rs`. A checkpoint is three files: weights, optimizer moments and a v1 state file (`ojas-model/src/checkpoint.rs`).
+- Resume is strict: the saved config text (`GptProviderConfig::to_json(&train_cfg)`) must equal the caller's, `seed` must agree, and a different `tokenizer_hash` is refused; `git_sha` may differ. Every check runs before the first tensor is read.
+- `Poisoned`: an optimizer or sync error leaves parameters partly updated; further steps and saves are refused until a resume.
+- `NonFinitePolicy::Abort` keeps the data cursor so the next step retries the same batches; `SkipBatch` advances it. The consecutive-skip counter lives in memory and restarts at 0 on resume.
+- `max_grad_norm` must be finite and positive; 0 is refused because torch's clip with 0 zeroes every gradient.
+- Save replaces an existing target only if it is empty or an earlier checkpoint.
 - The sampler is not nanolab's (with-replacement) batcher, so a loss curve will not match nanolab step for step; see section 7.
 
 ## 5. Qwen3.5 training: TapeStepProvider and LoRA
 
-**For.** LoRA (and full) fine-tuning of the Qwen3.5 hybrid tower (gated delta net plus gated attention) on the CPU and Metal, through one provider over the Tape. There is no second training path: `ojas-qwen35` keeps only the config reader, tensor names, optimizer groups and state format, and says so (`ojas-qwen35/README.md:1-6`).
+**For.** LoRA (and full) fine-tuning of the Qwen3.5 hybrid tower (gated delta net plus gated attention) on the CPU and Metal, through one provider over the Tape and the same unified `Trainer<P>` engine as section 4. There is no second training path: `ojas-qwen35` keeps only the config reader, tensor names, optimizer groups and state format, and says so (`ojas-qwen35/README.md:1-6`).
 
 | What | Where |
 | :--- | :--- |
-| `StepProvider` contract (one definition, below every backend) | `ojas-core/src/step.rs:292`; contract text `ojas-core/src/step.rs:1-50` |
-| `TapeStepProvider<B>` | `ojas-model/src/qwen35/step_provider.rs:627` |
-| `open_lora`, `open_full` | `ojas-model/src/qwen35/step_provider.rs:677`, `:820` |
-| `OpenConfig`, `LoraInit`, `DeviceHooks` | `ojas-model/src/qwen35/step_provider.rs:177`, `:197`, `:158` |
-| `Qwen35TextConfig::tape_spec` (spec from a Hugging Face `config.json`) | `ojas-qwen35/src/config.rs:844` |
-| `load_hf_pinned` (base pinned by sha256, onto the host), `place_hf_pinned` (the same pin, placed straight onto a backend: what `open_lora` and `open_full` use), `lora_targets` | `ojas-model/src/qwen35/params.rs:1195`, `:1217`, `:1794` |
-| `LoraConfig::new` (rank, alpha, dropout) | `ojas-model/src/lora.rs:101` (struct), `:111` (constructor) |
-| `ActivationCheckpoint` (Off, Blocks) | `ojas-model/src/block.rs:324` |
-| The loop: `train`, `train_with_after_step`, `train_epochs` | `ojas-train/src/lappi/trainer.rs:694`, `:760`, `:1408` |
-| `CheckpointPolicy`, `ResumeState`, `Hooks`, `TableRule` | `ojas-train/src/lappi/trainer.rs:546`, `:635`, `:659`, `:676` |
-| `NextToken`, `WindowBatch` (window objective) | re-exported at `ojas-model/src/qwen35/lm_objective.rs:8` from `ojas_train::lappi::lm` |
-| Adapter checkpoint: `write_adapter_checkpoint`, `read_adapter_checkpoint` | `ojas-model/src/qwen35/adapters.rs:809`, `:1059` |
-| `ADAPTERS_FILE`, `MOMENTS_FILE`, `ADAPTER_LAYOUT_VERSION` | `ojas-model/src/qwen35/adapters.rs:73`, `:75`, `:71` |
+| `StepProvider` contract (one definition, below every backend) | `ojas-core/src/step.rs` |
+| `TapeStepProvider<B>` | `ojas-model/src/qwen35/step_provider.rs` |
+| `open_lora`, `open_full` | `ojas-model/src/qwen35/step_provider.rs` |
+| `OpenConfig`, `LoraInit`, `DeviceHooks` | `ojas-model/src/qwen35/step_provider.rs` |
+| `Qwen35TextConfig::tape_spec` (spec from a Hugging Face `config.json`) | `ojas-qwen35/src/config.rs` |
+| `load_hf_pinned` (base pinned by sha256, onto the host), `place_hf_pinned` (the same pin, placed straight onto a backend: what `open_lora` and `open_full` use), `lora_targets` | `ojas-model/src/qwen35/params.rs` |
+| `LoraConfig::new` (rank, alpha, dropout) | `ojas-model/src/lora.rs` |
+| `ActivationCheckpoint` (Off, Blocks) | `ojas-model/src/block.rs` |
+| The unified loop: `Trainer::new`, `Trainer::train`, `Trainer::train_with_after_step`, `Trainer::train_epochs` | `ojas-train/src/trainer.rs` |
+| `CheckpointPolicy`, `ResumeState`, `Hooks`, `TableRule` | `ojas-train/src/trainer.rs` |
+| `NextToken`, `WindowBatch` (window objective) | `ojas-train/src/lm.rs` (re-exported at `ojas-model/src/qwen35/lm_objective.rs`) |
+| Adapter checkpoint: `write_adapter_checkpoint`, `read_adapter_checkpoint` | `ojas-model/src/qwen35/adapters.rs` |
+| `ADAPTERS_FILE`, `MOMENTS_FILE`, `ADAPTER_LAYOUT_VERSION` | `ojas-model/src/qwen35/adapters.rs` |
 
-**CPU path.** Open a LoRA provider and hand it to `train` (see `ojas-model/tests/lm_trainer_resume.rs` for the full fixture setup):
+**CPU path.** Open a LoRA provider and hand it to `Trainer::new` (see `ojas-model/tests/lm_trainer_resume.rs` for the full fixture setup):
 
 ```rust
 use std::path::PathBuf;
@@ -234,9 +252,9 @@ use ojas_model::qwen35::{
     lora_targets, DeviceHooks, LoraInit, OpenConfig, Qwen35Spec, TapeStepProvider, LORA_KINDS,
 };
 use ojas_model::{ActivationCheckpoint, DEFAULT_CE_CHUNK};
-use ojas_train::lappi::lm::{NextToken, WindowBatch};
-use ojas_train::lappi::run_control::MonotonicClock;
-use ojas_train::lappi::trainer::{train, Hooks, ResumeState, TrainConfig};
+use ojas_train::lm::{NextToken, WindowBatch};
+use ojas_train::run_control::MonotonicClock;
+use ojas_train::trainer::{Hooks, ResumeState, TrainConfig, Trainer};
 
 fn run_lora(
     spec: Qwen35Spec,
@@ -244,7 +262,7 @@ fn run_lora(
     base_id: BaseIdentity,
     adapters: ojas_model::qwen35::Qwen35Lora<ojas_model::lora::LoraSite<ojas_core::Tensor>>,
     batches: Vec<WindowBatch>,
-    train_cfg: &TrainConfig,
+    train_cfg: TrainConfig,
 ) {
     let backend = CpuBackend::new(Budget::new(1 << 30)).with_numerics(Numerics::Exact);
     let lora_cfg = LoraConfig::new(4, 8.0, 0.0).unwrap();
@@ -266,16 +284,16 @@ fn run_lora(
         LoraInit { config: lora_cfg, targets, adapters },
     )
     .unwrap();
-    let _ = train(
-        &mut provider,
-        &mut NextToken::new(1).unwrap(),
-        batches,
-        train_cfg,
-        &MonotonicClock::new(),
-        ResumeState::Fresh,
-        &mut Hooks::default(),
-    )
-    .unwrap();
+    let mut trainer = Trainer::new(&mut provider, train_cfg);
+    let _ = trainer
+        .train(
+            &mut NextToken::new(1).unwrap(),
+            batches,
+            &MonotonicClock::new(),
+            ResumeState::Fresh,
+            &mut Hooks::default(),
+        )
+        .unwrap();
 }
 ```
 
@@ -304,7 +322,7 @@ Depth: [ojas-model README](../../ojas-model/README.md) (its test index), [ojas-q
 
 ## 6. Inference
 
-**For.** KV-cached decoding of the nanolab attention block on the CPU or on any `Backend`, with greedy and seeded temperature / top-k / top-p sampling. The model is defined once, in ojas-model; `GptConfig` is `ModelSpec` and `GptWeights` is `ModelParams<Tensor>` ([ojas-infer README](../../ojas-infer/README.md)).
+**For.** KV-cached decoding of the nanolab attention block on the CPU or on any `Backend`, with greedy and seeded temperature / top-k / top-p sampling (also exposed as `ojas::infer` through the umbrella facade). The model is defined once, in ojas-model; `GptConfig` is `ModelSpec` and `GptWeights` is `ModelParams<Tensor>` ([ojas-infer README](../../ojas-infer/README.md)).
 
 | What | Where |
 | :--- | :--- |
@@ -525,7 +543,7 @@ sgemm_tile(1, 1, 1, &[3.0], 1, 1, &[4.0], 1, 1, &mut c, 1, false).unwrap();  // 
 
 The bits of an output element depend only on that element's inputs and `k`, so splitting M and N across threads does not change results provided every tile passes the full `k` (`ojas-simd/src/lib.rs:345-348`). The scratch buffer is per thread and sized to the largest call that thread made (`ojas-simd/src/lib.rs:350-355`).
 
-**ojas-device** enumerates devices, probes the host, and plans memory ([README](../../ojas-device/README.md)).
+**ojas-device** enumerates devices, probes the host, and plans memory (also exposed as `ojas::device` through the umbrella facade; [README](../../ojas-device/README.md)).
 
 | What | Where |
 | :--- | :--- |

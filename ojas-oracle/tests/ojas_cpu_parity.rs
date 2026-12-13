@@ -3,13 +3,14 @@
 //! existing dev-dependency.)
 
 use ojas_core::{BackendModule, Budget, MuonNs5Config, Ns5Precision, Numerics, Tensor};
-use ojas_cpu::{
-    optim_group, CosineSchedule, CpuBackend, OptimGroup, WsdSchedule, ADAM_HYBRID_WEIGHT_DECAY,
-    COSINE_FLOOR_FRAC, MUON_MOMENTUM, MUON_WEIGHT_DECAY, WSD_DECAY_FRAC,
-};
+use ojas_cpu::CpuBackend;
 use ojas_oracle::golden::{lr_schedules, muon_step_bf16, tiny_trace, MuonStepCase, Ns5};
 use ojas_oracle::parity::LR_MULT_REL_TOL;
 use ojas_oracle::spec::{expected_params, tiny_spec, Group};
+use ojas_train::recipe::{
+    optim_group, OptimGroup, ADAM_HYBRID_WEIGHT_DECAY, MUON_MOMENTUM, MUON_WEIGHT_DECAY,
+};
+use ojas_train::schedule::{LrSchedule, COSINE_FLOOR_FRAC, WSD_DECAY_FRAC};
 
 fn assert_close(got: f64, want: f64, what: &str) {
     let rel = (got - want).abs() / want.abs();
@@ -26,10 +27,10 @@ fn ojas_cpu_schedules_match_nanolab_multipliers() {
         let (w, t) = (case.warmup_steps as u64, case.total_steps as u64);
         for (step, &want) in case.multipliers.iter().enumerate() {
             let got = match case.schedule.as_str() {
-                "cosine" => CosineSchedule::new(w, t).unwrap().multiplier(step as u64),
+                "cosine" => LrSchedule::cosine(w, t).unwrap().multiplier(step as u64),
                 "wsd" => {
                     assert_eq!(case.wsd_decay_frac, WSD_DECAY_FRAC);
-                    WsdSchedule::new(w, t, case.wsd_decay_frac)
+                    LrSchedule::wsd(w, t, case.wsd_decay_frac)
                         .unwrap()
                         .multiplier(step as u64)
                 }
@@ -46,7 +47,7 @@ fn ojas_cpu_cosine_matches_the_trace_schedule() {
     let tr = tiny_trace(Ns5::F32).unwrap();
     let s = &tr.train;
     assert_eq!(s.schedule, "cosine");
-    let sched = CosineSchedule::new(s.warmup_steps as u64, s.total_steps as u64).unwrap();
+    let sched = LrSchedule::cosine(s.warmup_steps as u64, s.total_steps as u64).unwrap();
     for (step, &want) in tr.lr_mult.iter().enumerate() {
         assert_close(
             sched.multiplier(step as u64).unwrap(),
