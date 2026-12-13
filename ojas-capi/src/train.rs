@@ -121,6 +121,7 @@ fn autocast_mode(value: Option<u32>) -> Result<AutocastMode, String> {
     match value {
         None | Some(0) => Ok(AutocastMode::Off),
         Some(1) => Ok(AutocastMode::Bf16),
+        Some(2) => Ok(AutocastMode::F16),
         Some(other) => Err(format!("train: unknown autocast {other}")),
     }
 }

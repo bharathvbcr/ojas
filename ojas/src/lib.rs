@@ -45,11 +45,12 @@ pub type StepAdamWHyper = ojas_core::step::AdamWHyper;
 pub mod core {
     pub use ojas_core::{
         step, AdamWConfig, AffineBits, AffineQuantized, AffineSpec, AttentionBias, AttentionOpts,
-        Autocast, AutocastGuard, AutocastMode, Backend, BackendCore, BackendFloat, BackendId,
-        BackendInt, BackendModule, Budget, BudgetTrimHandler, CeChunk, CheckpointPrefix,
-        CheckpointV1, DType, DataCursor, DeviceBuffer, HostElement, MuonNs5Config, NamedBlob,
-        Ns5Precision, Numerics, OjasError, OptimizerCheckpoint, OptimizerKind, PlacedAffine,
-        Reservation, RopeLayout, Scratch, Tensor,
+        Autocast, AutocastGuard, AutocastMode, AutocastPolicy, Backend, BackendCore, BackendFloat,
+        BackendId, BackendInt, BackendModule, Budget, BudgetTrimHandler, CeChunk, CheckpointPrefix,
+        CheckpointV1, DType, DataCursor, DeviceBuffer, DynamicLossScaler, HostElement,
+        LossScalerConfig, MuonNs5Config, NamedBlob, Ns5Precision, Numerics, OjasError,
+        OptimizerCheckpoint, OptimizerKind, PlacedAffine, PrecisionOverride, Reservation,
+        RopeLayout, Scratch, Tensor,
     };
 }
 

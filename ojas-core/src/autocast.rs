@@ -45,7 +45,7 @@ use crate::budget::Budget;
 use crate::dtype::DType;
 use crate::error::OjasError;
 use crate::spatial::{Conv2dParams, ConvGrad, ConvTranspose2dParams};
-use crate::tensor::{Tensor, COMPUTE_BF16, COMPUTE_F32};
+use crate::tensor::{Tensor, COMPUTE_BF16, COMPUTE_F16, COMPUTE_F32};
 use std::collections::HashMap;
 use std::ops::Deref;
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
@@ -66,6 +66,240 @@ pub enum AutocastMode {
     Off,
     /// Round operands and activation outputs of matmul-class ops to bf16.
     Bf16,
+    /// Round operands and activation outputs of matmul-class ops to f16.
+    F16,
+}
+
+/// Per-op precision override inside an [`Autocast`] region.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PrecisionOverride {
+    /// Follow the default autocast class for the op.
+    #[default]
+    Default,
+    /// Force the op's output to stay in `F32` even when inputs are low-precision tagged.
+    ForceF32,
+    /// Allow low-precision output promotion when inputs are low-precision tagged.
+    AllowLowPrecision,
+}
+
+/// Per-op precision policy for [`Autocast`].
+///
+/// Setting `f32_residual_stream = true` keeps `residual_add_*`, `mul_*`, `silu_*`,
+/// and `sigmoid_*` outputs in `F32` inside an autocast region so training avoids
+/// rounding the residual stream to 2-byte precision.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct AutocastPolicy {
+    /// When `true`, `residual_add`, `mul`, `silu`, and `sigmoid` keep `F32` outputs
+    /// inside an autocast region unless explicitly overridden in `op_overrides`.
+    pub f32_residual_stream: bool,
+    /// Optional per-op precision overrides keyed by `Backend` method name.
+    pub op_overrides: HashMap<&'static str, PrecisionOverride>,
+}
+
+impl AutocastPolicy {
+    /// Policy that keeps the residual stream (`residual_add`, `mul`, `silu`, `sigmoid`)
+    /// in `F32` during low-precision autocast training.
+    pub fn f32_residual_stream() -> Self {
+        Self {
+            f32_residual_stream: true,
+            op_overrides: HashMap::new(),
+        }
+    }
+
+    /// Set a per-op precision override.
+    pub fn with_override(mut self, op: &'static str, mode: PrecisionOverride) -> Self {
+        self.op_overrides.insert(op, mode);
+        self
+    }
+
+    /// Resolve whether `op` is forced to `F32` under this policy.
+    pub fn forces_f32(&self, op: &'static str) -> bool {
+        match self.op_overrides.get(op).copied().unwrap_or_default() {
+            PrecisionOverride::ForceF32 => true,
+            PrecisionOverride::AllowLowPrecision => false,
+            PrecisionOverride::Default => {
+                self.f32_residual_stream
+                    && matches!(
+                        op,
+                        "residual_add_forward"
+                            | "residual_add_backward"
+                            | "mul_forward"
+                            | "mul_backward"
+                            | "silu_forward"
+                            | "silu_backward"
+                            | "sigmoid_forward"
+                            | "sigmoid_backward"
+                    )
+            }
+        }
+    }
+}
+
+/// Configuration for [`DynamicLossScaler`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LossScalerConfig {
+    /// Initial loss scale (default `65536.0`).
+    pub init_scale: f32,
+    /// Multiplicative growth factor after `growth_interval` finite steps (default `2.0`).
+    pub growth_factor: f32,
+    /// Multiplicative backoff factor on non-finite gradients (default `0.5`).
+    pub backoff_factor: f32,
+    /// Consecutive finite steps before growing the scale (default `2000`).
+    pub growth_interval: usize,
+    /// Lower bound on the dynamic loss scale (default `1.0`).
+    pub min_scale: f32,
+    /// Upper bound on the dynamic loss scale (default `16_777_216.0` = 2^24).
+    pub max_scale: f32,
+}
+
+impl Default for LossScalerConfig {
+    fn default() -> Self {
+        Self {
+            init_scale: 65536.0,
+            growth_factor: 2.0,
+            backoff_factor: 0.5,
+            growth_interval: 2000,
+            min_scale: 1.0,
+            max_scale: 16_777_216.0,
+        }
+    }
+}
+
+/// Dynamic loss scaler for FP16 mixed-precision training.
+///
+/// Multiplies the forward loss by `scale` before backward to prevent FP16 gradient
+/// underflow, unscales gradients by `1 / scale` before the optimizer step, skips the
+/// step and backs off `scale` when any gradient is non-finite, and grows `scale`
+/// after `growth_interval` consecutive finite steps.
+#[derive(Clone, Debug)]
+pub struct DynamicLossScaler {
+    config: LossScalerConfig,
+    scale: f32,
+    growth_tracker: usize,
+    enabled: bool,
+}
+
+impl DynamicLossScaler {
+    /// Create a new enabled dynamic loss scaler with `config`.
+    pub fn new(config: LossScalerConfig) -> Self {
+        let scale = config.init_scale.clamp(config.min_scale, config.max_scale);
+        Self {
+            config,
+            scale,
+            growth_tracker: 0,
+            enabled: true,
+        }
+    }
+
+    /// Create a disabled (pass-through, scale = 1.0) scaler.
+    pub fn disabled() -> Self {
+        Self {
+            config: LossScalerConfig::default(),
+            scale: 1.0,
+            growth_tracker: 0,
+            enabled: false,
+        }
+    }
+
+    /// Create a scaler enabled for [`AutocastMode::F16`] and disabled otherwise.
+    pub fn for_mode(mode: AutocastMode, config: LossScalerConfig) -> Self {
+        match mode {
+            AutocastMode::F16 => Self::new(config),
+            AutocastMode::Off | AutocastMode::Bf16 => Self::disabled(),
+        }
+    }
+
+    /// Whether dynamic loss scaling is active.
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// Current loss scale factor (`1.0` when disabled).
+    pub fn scale(&self) -> f32 {
+        if self.enabled {
+            self.scale
+        } else {
+            1.0
+        }
+    }
+
+    /// Inverse of [`Self::scale`] (`1.0 / scale`).
+    pub fn inv_scale(&self) -> f32 {
+        if self.enabled {
+            1.0 / self.scale
+        } else {
+            1.0
+        }
+    }
+
+    /// Number of consecutive finite steps since the last scale change.
+    pub fn growth_tracker(&self) -> usize {
+        self.growth_tracker
+    }
+
+    /// Scale a scalar or tensor loss before backward.
+    pub fn scale_loss<B: Backend>(&self, backend: &B, loss: &Tensor) -> Result<Tensor, OjasError> {
+        if !self.enabled || self.scale == 1.0 {
+            return Ok(loss.clone());
+        }
+        backend.scale_forward(loss, self.scale)
+    }
+
+    /// Unscale `grads` in place by `inv_scale()`.
+    ///
+    /// Returns `Ok(true)` if all gradients are finite and unscaled, or `Ok(false)` if
+    /// any gradient overflowed (`OjasError::NonFinite`), in which case the caller should
+    /// skip the optimizer step and pass `found_non_finite = true` to [`Self::update`].
+    pub fn unscale_grads<B: Backend>(
+        &self,
+        backend: &B,
+        grads: &mut [Tensor],
+    ) -> Result<bool, OjasError> {
+        if !self.enabled {
+            return Ok(true);
+        }
+        let inv = self.inv_scale();
+        for g in grads.iter_mut() {
+            if g.dtype() != DType::F32 {
+                *g = backend.to_f32(g)?;
+            }
+            match backend.scale_grad(g, inv) {
+                Ok(()) => {}
+                Err(OjasError::NonFinite { .. }) => return Ok(false),
+                Err(e) => return Err(e),
+            }
+        }
+        match backend.sync() {
+            Ok(()) => Ok(true),
+            Err(OjasError::NonFinite { .. }) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Update the scale after a step based on whether non-finite gradients were seen.
+    pub fn update(&mut self, found_non_finite: bool) {
+        if !self.enabled {
+            return;
+        }
+        if found_non_finite {
+            self.scale = (self.scale * self.config.backoff_factor)
+                .clamp(self.config.min_scale, self.config.max_scale);
+            self.growth_tracker = 0;
+        } else {
+            self.growth_tracker += 1;
+            if self.growth_tracker >= self.config.growth_interval {
+                self.scale = (self.scale * self.config.growth_factor)
+                    .clamp(self.config.min_scale, self.config.max_scale);
+                self.growth_tracker = 0;
+            }
+        }
+    }
+}
+
+impl Default for DynamicLossScaler {
+    fn default() -> Self {
+        Self::new(LossScalerConfig::default())
+    }
 }
 
 /// `bits << 16`. Every bf16 value is an f32.
@@ -103,6 +337,71 @@ pub fn f32_to_bf16(value: f32) -> u16 {
 /// Round `value` to bf16 and widen it back to f32. The low 16 bits are zero.
 pub fn round_f32_to_bf16(value: f32) -> f32 {
     bf16_to_f32(f32_to_bf16(value))
+}
+
+/// Exact IEEE-754 half-precision (`f16`) to `f32` conversion, including
+/// subnormals, signed zeros, infinities and NaN payloads.
+pub fn f16_to_f32(bits: u16) -> f32 {
+    let sign = u32::from(bits & 0x8000) << 16;
+    let exp = u32::from((bits >> 10) & 0x1F);
+    let man = u32::from(bits & 0x03FF);
+    match (exp, man) {
+        (0, 0) => f32::from_bits(sign),
+        // man * 2^-24 is exact in f32: man < 2^10 and the result is normal.
+        (0, _) => f32::from_bits(sign | (man as f32 * f32::from_bits(0x3380_0000)).to_bits()),
+        (31, 0) => f32::from_bits(sign | 0x7F80_0000),
+        (31, _) => f32::from_bits(sign | 0x7F80_0000 | (man << 13)),
+        _ => f32::from_bits(sign | ((exp + 112) << 23) | (man << 13)),
+    }
+}
+
+/// Round `f32` to IEEE-754 `f16` (round-to-nearest-even); `|value| >= 65520`
+/// becomes infinity, values at or below `2^-25` in magnitude become signed zero.
+/// NaN preserves sign and top 10 payload bits and sets the quiet bit `0x0200`.
+pub fn f32_to_f16(value: f32) -> u16 {
+    let bits = value.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let abs = bits & 0x7FFF_FFFF;
+    if abs > 0x7F80_0000 {
+        return sign | 0x7C00 | 0x0200 | ((abs >> 13) & 0x03FF) as u16;
+    }
+    let e = (abs >> 23) as i32 - 127 + 15;
+    if e >= 31 {
+        return sign | 0x7C00;
+    }
+    if e <= 0 {
+        if e < -10 {
+            return sign;
+        }
+        let m = (abs & 0x007F_FFFF) | 0x0080_0000;
+        let shift = (14 - e) as u32;
+        let r = round_shift_f16(m, shift);
+        return sign | r as u16;
+    }
+    let h = ((e as u32) << 10) | ((abs >> 13) & 0x03FF);
+    let rem = abs & 0x1FFF;
+    let h = if rem > 0x1000 || (rem == 0x1000 && h & 1 == 1) {
+        h + 1
+    } else {
+        h
+    };
+    sign | h as u16
+}
+
+fn round_shift_f16(m: u32, shift: u32) -> u32 {
+    let r = m >> shift;
+    let rem = m & ((1u32 << shift) - 1);
+    let half = 1u32 << (shift - 1);
+    if rem > half || (rem == half && r & 1 == 1) {
+        r + 1
+    } else {
+        r
+    }
+}
+
+/// Round `value` to f16 and widen it back to f32.
+pub fn round_f32_to_f16(value: f32) -> f32 {
+    f16_to_f32(f32_to_f16(value))
 }
 
 /// How [`Autocast`] treats one op inside a [`AutocastMode::Bf16`] region.
@@ -545,10 +844,11 @@ impl Drop for AutocastGuard {
 }
 
 /// Policy wrapper. Delegates every op to `inner`. Implements `Clone` when
-/// `B: Clone`; clones share the per-thread region stack.
+/// `B: Clone`; clones share the per-thread region stack and precision policy.
 pub struct Autocast<B: Backend> {
     inner: B,
     shared: Arc<Shared>,
+    policy: Arc<AutocastPolicy>,
 }
 
 impl<B: Backend + Clone> Clone for Autocast<B> {
@@ -556,12 +856,18 @@ impl<B: Backend + Clone> Clone for Autocast<B> {
         Self {
             inner: self.inner.clone(),
             shared: Arc::clone(&self.shared),
+            policy: Arc::clone(&self.policy),
         }
     }
 }
 
 impl<B: Backend> Autocast<B> {
     pub fn new(inner: B) -> Self {
+        Self::with_policy(inner, AutocastPolicy::default())
+    }
+
+    /// Create an [`Autocast`] wrapper with an explicit per-op precision policy.
+    pub fn with_policy(inner: B, policy: AutocastPolicy) -> Self {
         Self {
             inner,
             shared: Arc::new(Shared {
@@ -572,23 +878,29 @@ impl<B: Backend> Autocast<B> {
                     threads: HashMap::new(),
                 }),
             }),
+            policy: Arc::new(policy),
         }
     }
 
-    /// Innermost region on this thread is [`AutocastMode::Bf16`].
+    /// Inspect the active [`AutocastPolicy`].
+    pub fn policy(&self) -> &AutocastPolicy {
+        &self.policy
+    }
+
+    /// Innermost region on this thread is [`AutocastMode::Bf16`] or [`AutocastMode::F16`].
     ///
     /// Poison fails closed even when the depth word's low bits are zero.
     pub fn autocast_enabled(&self) -> Result<bool, OjasError> {
         self.region()
     }
 
-    fn region(&self) -> Result<bool, OjasError> {
+    fn current_mode(&self) -> Result<AutocastMode, OjasError> {
         let depth = self.shared.depth.load(Ordering::Acquire);
         if depth & POISON_BIT != 0 {
             return Err(OjasError::Poisoned);
         }
         if depth & !POISON_BIT == 0 {
-            return Ok(false);
+            return Ok(AutocastMode::Off);
         }
         let thread = thread::current().id();
         with_state(&self.shared, |state| {
@@ -599,31 +911,46 @@ impl<B: Backend> Autocast<B> {
                 .threads
                 .get(&thread)
                 .and_then(|stack| stack.last())
-                .is_some_and(|frame| frame.mode == AutocastMode::Bf16))
+                .map_or(AutocastMode::Off, |frame| frame.mode))
         })
     }
 
-    /// An operand of a matmul-class op that requires `F32` storage: an
-    /// already-rounded `F32` tensor (or `Bf16` tensor) as it is, otherwise a
-    /// rounded 4-byte `F32` copy (`cast_bf16`).
-    fn prep<'a>(&self, tensor: &'a Tensor) -> Result<Operand<'a>, OjasError> {
-        if !self.region()? || tensor.dtype() == DType::Bf16 || tensor.compute_tag() == COMPUTE_BF16
-        {
-            return Ok(Operand::Same(tensor));
-        }
-        Ok(Operand::Rounded(self.round_new(tensor)?))
+    fn region(&self) -> Result<bool, OjasError> {
+        Ok(self.current_mode()? != AutocastMode::Off)
     }
 
-    /// An operand of a matmul-class op that accepts `DType::Bf16` storage:
+    /// An operand of a matmul-class op that requires `F32` storage: an
+    /// already-rounded `F32` tensor (or low-precision tensor) as it is, otherwise a
+    /// rounded 4-byte `F32` copy (`cast_bf16` or `cast_f16`).
+    fn prep<'a>(&self, tensor: &'a Tensor) -> Result<Operand<'a>, OjasError> {
+        match self.current_mode()? {
+            AutocastMode::Off => Ok(Operand::Same(tensor)),
+            AutocastMode::Bf16 => {
+                if tensor.dtype() == DType::Bf16 || tensor.compute_tag() == COMPUTE_BF16 {
+                    return Ok(Operand::Same(tensor));
+                }
+                Ok(Operand::Rounded(self.round_new(tensor)?))
+            }
+            AutocastMode::F16 => {
+                if tensor.dtype() == DType::F16 || tensor.compute_tag() == COMPUTE_F16 {
+                    return Ok(Operand::Same(tensor));
+                }
+                Ok(Operand::Rounded(self.round_new_f16_in_f32(tensor)?))
+            }
+        }
+    }
+
+    /// An operand of a matmul-class op that accepts 2-byte storage:
     /// inside a region, [`Self::prep_rounded`]; outside one, as it is.
     fn prep_bf16<'a>(&self, tensor: &'a Tensor) -> Result<Operand<'a>, OjasError> {
-        if !self.region()? {
-            return Ok(Operand::Same(tensor));
+        match self.current_mode()? {
+            AutocastMode::Off => Ok(Operand::Same(tensor)),
+            AutocastMode::Bf16 => self.prep_rounded(tensor),
+            AutocastMode::F16 => self.prep_rounded_f16(tensor),
         }
-        self.prep_rounded(tensor)
     }
 
-    /// A rounded operand whether or not a region is open (the bf16-tagged
+    /// A rounded BF16 operand whether or not a region is open (the bf16-tagged
     /// backward recompute runs outside one): when `inner.native_bf16_compute()`
     /// is `true`, a 2-byte `DType::Bf16` copy via `to_bf16`; otherwise a
     /// rounded 4-byte `F32` copy via `cast_bf16`, so CPU and wgpu avoid
@@ -639,6 +966,17 @@ impl<B: Backend> Autocast<B> {
         Ok(Operand::Rounded(self.round_new(tensor)?))
     }
 
+    fn prep_rounded_f16<'a>(&self, tensor: &'a Tensor) -> Result<Operand<'a>, OjasError> {
+        self.pass()?;
+        if tensor.dtype() == DType::F16 || tensor.compute_tag() == COMPUTE_F16 {
+            return Ok(Operand::Same(tensor));
+        }
+        if self.inner.native_f16_compute() {
+            return Ok(Operand::Rounded(self.round_new_f16(tensor)?));
+        }
+        Ok(Operand::Rounded(self.round_new_f16_in_f32(tensor)?))
+    }
+
     fn round_new(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
         let rounded = self.inner.cast_bf16(tensor)?;
         rounded.set_compute_tag(COMPUTE_BF16);
@@ -651,19 +989,42 @@ impl<B: Backend> Autocast<B> {
         Ok(rounded)
     }
 
+    fn round_new_f16_in_f32(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
+        let rounded = self.inner.cast_f16(tensor)?;
+        rounded.set_compute_tag(COMPUTE_F16);
+        Ok(rounded)
+    }
+
+    fn round_new_f16(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
+        let rounded = self.inner.to_f16(tensor)?;
+        rounded.set_compute_tag(COMPUTE_F16);
+        Ok(rounded)
+    }
+
     fn emit(&self, tensor: Tensor) -> Result<Tensor, OjasError> {
-        if !self.region()? || tensor.dtype() == DType::Bf16 || tensor.compute_tag() == COMPUTE_BF16
-        {
-            return Ok(tensor);
+        match self.current_mode()? {
+            AutocastMode::Off => Ok(tensor),
+            AutocastMode::Bf16 => {
+                if tensor.dtype() == DType::Bf16 || tensor.compute_tag() == COMPUTE_BF16 {
+                    return Ok(tensor);
+                }
+                self.round_new(&tensor)
+            }
+            AutocastMode::F16 => {
+                if tensor.dtype() == DType::F16 || tensor.compute_tag() == COMPUTE_F16 {
+                    return Ok(tensor);
+                }
+                self.round_new_f16_in_f32(&tensor)
+            }
         }
-        self.round_new(&tensor)
     }
 
     fn emit_bf16(&self, tensor: Tensor) -> Result<Tensor, OjasError> {
-        if !self.region()? {
-            return Ok(tensor);
+        match self.current_mode()? {
+            AutocastMode::Off => Ok(tensor),
+            AutocastMode::Bf16 => self.emit_rounded(tensor),
+            AutocastMode::F16 => self.emit_rounded_f16(tensor),
         }
-        self.emit_rounded(tensor)
     }
 
     /// [`Self::prep_rounded`] for an output.
@@ -678,12 +1039,41 @@ impl<B: Backend> Autocast<B> {
         self.round_new(&tensor)
     }
 
+    fn emit_rounded_f16(&self, tensor: Tensor) -> Result<Tensor, OjasError> {
+        self.pass()?;
+        if tensor.dtype() == DType::F16 || tensor.compute_tag() == COMPUTE_F16 {
+            return Ok(tensor);
+        }
+        if self.inner.native_f16_compute() {
+            return self.round_new_f16(&tensor);
+        }
+        self.round_new_f16_in_f32(&tensor)
+    }
+
     fn promote(&self, on: bool, tagged: bool, tensor: Tensor) -> Result<Tensor, OjasError> {
         if on && tagged {
             self.emit(tensor)
         } else {
             Ok(tensor)
         }
+    }
+
+    fn promote_op(
+        &self,
+        op: &'static str,
+        on: bool,
+        tagged: bool,
+        tensor: Tensor,
+    ) -> Result<Tensor, OjasError> {
+        if self.policy.forces_f32(op) {
+            return Ok(self.keep_f32(tensor));
+        }
+        self.promote(on, tagged, tensor)
+    }
+
+    fn is_low_prec_tagged(tensor: &Tensor) -> bool {
+        matches!(tensor.dtype(), DType::Bf16 | DType::F16)
+            || matches!(tensor.compute_tag(), COMPUTE_BF16 | COMPUTE_F16)
     }
 
     fn pass(&self) -> Result<(), OjasError> {
@@ -754,6 +1144,14 @@ impl<B: Backend> BackendCore for Autocast<B> {
         self.round_new(tensor)
     }
 
+    fn cast_f16(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
+        self.pass()?;
+        if tensor.dtype() == DType::F32 && tensor.compute_tag() == COMPUTE_F16 {
+            return Ok(tensor.clone());
+        }
+        self.round_new_f16_in_f32(tensor)
+    }
+
     fn bf16_operands(&self) -> bool {
         self.inner.bf16_operands()
     }
@@ -762,18 +1160,29 @@ impl<B: Backend> BackendCore for Autocast<B> {
         self.inner.native_bf16_compute()
     }
 
+    fn native_f16_compute(&self) -> bool {
+        self.inner.native_f16_compute()
+    }
+
     fn to_bf16(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
         self.pass()?;
         self.inner.to_bf16(tensor)
     }
 
-    /// The widened values are bf16-exact, so the result is tagged rounded and
-    /// a later cast clones it.
+    fn to_f16(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
+        self.pass()?;
+        self.inner.to_f16(tensor)
+    }
+
+    /// The widened values are bf16-exact or f16-exact, so the result is tagged
+    /// rounded and a later cast clones it.
     fn to_f32(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
         self.pass()?;
         let out = self.inner.to_f32(tensor)?;
-        if tensor.dtype() == DType::Bf16 {
-            out.set_compute_tag(COMPUTE_BF16);
+        match tensor.dtype() {
+            DType::Bf16 => out.set_compute_tag(COMPUTE_BF16),
+            DType::F16 => out.set_compute_tag(COMPUTE_F16),
+            _ => {}
         }
         Ok(out)
     }
@@ -819,11 +1228,7 @@ impl<B: Backend> BackendCore for Autocast<B> {
     }
 
     fn autocast_mode(&self) -> Result<AutocastMode, OjasError> {
-        if self.region()? {
-            Ok(AutocastMode::Bf16)
-        } else {
-            Ok(AutocastMode::Off)
-        }
+        self.current_mode()
     }
 
     fn upload(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
@@ -913,24 +1318,23 @@ impl<B: Backend> BackendFloat for Autocast<B> {
 
     fn silu_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
         let on = self.region()?;
-        let tagged = input.compute_tag() == COMPUTE_BF16;
+        let tagged = Self::is_low_prec_tagged(input);
         let out = self.inner.silu_forward(input)?;
-        self.promote(on, tagged, out)
+        self.promote_op("silu_forward", on, tagged, out)
     }
 
     fn silu_backward(&self, input: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
         let on = self.region()?;
-        let tagged =
-            input.compute_tag() == COMPUTE_BF16 && grad_output.compute_tag() == COMPUTE_BF16;
+        let tagged = Self::is_low_prec_tagged(input) && Self::is_low_prec_tagged(grad_output);
         let out = self.inner.silu_backward(input, grad_output)?;
-        self.promote(on, tagged, out)
+        self.promote_op("silu_backward", on, tagged, out)
     }
 
     fn mul_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
         let on = self.region()?;
-        let tagged = a.compute_tag() == COMPUTE_BF16 && b.compute_tag() == COMPUTE_BF16;
+        let tagged = Self::is_low_prec_tagged(a) && Self::is_low_prec_tagged(b);
         let out = self.inner.mul_forward(a, b)?;
-        self.promote(on, tagged, out)
+        self.promote_op("mul_forward", on, tagged, out)
     }
 
     fn mul_backward(
@@ -940,18 +1344,21 @@ impl<B: Backend> BackendFloat for Autocast<B> {
         grad_output: &Tensor,
     ) -> Result<(Tensor, Tensor), OjasError> {
         let on = self.region()?;
-        let tagged = a.compute_tag() == COMPUTE_BF16
-            && b.compute_tag() == COMPUTE_BF16
-            && grad_output.compute_tag() == COMPUTE_BF16;
+        let tagged = Self::is_low_prec_tagged(a)
+            && Self::is_low_prec_tagged(b)
+            && Self::is_low_prec_tagged(grad_output);
         let (ga, gb) = self.inner.mul_backward(a, b, grad_output)?;
-        Ok((self.promote(on, tagged, ga)?, self.promote(on, tagged, gb)?))
+        Ok((
+            self.promote_op("mul_backward", on, tagged, ga)?,
+            self.promote_op("mul_backward", on, tagged, gb)?,
+        ))
     }
 
     fn residual_add_forward(&self, x: &Tensor, y: &Tensor) -> Result<Tensor, OjasError> {
         let on = self.region()?;
-        let tagged = x.compute_tag() == COMPUTE_BF16 && y.compute_tag() == COMPUTE_BF16;
+        let tagged = Self::is_low_prec_tagged(x) && Self::is_low_prec_tagged(y);
         let out = self.inner.residual_add_forward(x, y)?;
-        self.promote(on, tagged, out)
+        self.promote_op("residual_add_forward", on, tagged, out)
     }
 
     /// Pointwise, like SiLU: an output computed from a bf16-tagged input
@@ -4785,5 +5192,106 @@ mod tests {
         assert_eq!(bits_of(&down), DIRTY);
         assert_eq!(down.compute_tag(), COMPUTE_BF16);
         assert_eq!(autocast.inner.casts.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn f16_conversions_round_trip_and_handle_specials() {
+        // Exact values
+        for &v in &[0.0f32, -0.0, 1.0, -1.0, 2.5, -0.5, 65504.0, -65504.0] {
+            let bits = f32_to_f16(v);
+            assert_eq!(f16_to_f32(bits).to_bits(), v.to_bits());
+            assert_eq!(round_f32_to_f16(v).to_bits(), v.to_bits());
+        }
+        // Overflow clamps to infinity
+        assert!(f16_to_f32(f32_to_f16(100_000.0)).is_infinite());
+        assert!(f16_to_f32(f32_to_f16(100_000.0)).is_sign_positive());
+        assert!(f16_to_f32(f32_to_f16(-100_000.0)).is_sign_negative());
+        // NaN stays NaN
+        assert!(f16_to_f32(f32_to_f16(f32::NAN)).is_nan());
+        // Round-to-nearest-even at halfway between 1.0 (0x3c00) and 1.0 + 2^-10 (0x3c01)
+        let half_ulp = 1.0f32 + 2.0f32.powi(-11);
+        assert_eq!(f32_to_f16(half_ulp), 0x3c00);
+        let three_half_ulp = 1.0f32 + 3.0 * 2.0f32.powi(-11);
+        assert_eq!(f32_to_f16(three_half_ulp), 0x3c02);
+    }
+
+    #[test]
+    fn f16_region_uses_f16_rounding_and_tags_compute_f16() {
+        let (autocast, budget) = wrap(1 << 12);
+        let _guard = autocast.autocast_region(AutocastMode::F16).unwrap();
+        assert_eq!(autocast.autocast_mode().unwrap(), AutocastMode::F16);
+        let x = host(&budget, DIRTY);
+        let w = host(&budget, ONE);
+        let y = autocast.linear_forward(&x, &w).unwrap();
+        assert_eq!(y.compute_tag(), COMPUTE_F16);
+    }
+
+    #[test]
+    fn autocast_policy_f32_residual_stream_keeps_residual_ops_f32() {
+        let budget = Budget::new(1 << 16);
+        let autocast = Autocast::with_policy(
+            Rec::new(budget.clone()),
+            AutocastPolicy::f32_residual_stream(),
+        );
+        let _guard = autocast.autocast_region(AutocastMode::Bf16).unwrap();
+        let a = host(&budget, DIRTY);
+        let b = host(&budget, ONE);
+        tag(&a);
+        tag(&b);
+        // Under f32_residual_stream, residual_add_forward, mul_forward, silu_forward
+        // force F32 output (COMPUTE_F32 tag).
+        let added = autocast.residual_add_forward(&a, &b).unwrap();
+        assert_eq!(added.compute_tag(), COMPUTE_F32);
+        let prod = autocast.mul_forward(&a, &b).unwrap();
+        assert_eq!(prod.compute_tag(), COMPUTE_F32);
+        let act = autocast.silu_forward(&a).unwrap();
+        assert_eq!(act.compute_tag(), COMPUTE_F32);
+
+        // Custom per-op override: force residual_add_forward to F32, leave mul_forward at default.
+        let custom = AutocastPolicy::default()
+            .with_override("residual_add_forward", PrecisionOverride::ForceF32);
+        assert!(custom.forces_f32("residual_add_forward"));
+        assert!(!custom.forces_f32("mul_forward"));
+    }
+
+    #[test]
+    fn dynamic_loss_scaler_grows_backs_off_and_unscales() {
+        let budget = Budget::new(1 << 16);
+        let rec = Rec::new(budget.clone());
+        let cfg = LossScalerConfig {
+            init_scale: 1024.0,
+            growth_factor: 2.0,
+            backoff_factor: 0.5,
+            growth_interval: 2,
+            min_scale: 1.0,
+            max_scale: 4096.0,
+        };
+        let mut scaler = DynamicLossScaler::new(cfg);
+        assert_eq!(scaler.scale(), 1024.0);
+        assert_eq!(scaler.inv_scale(), 1.0 / 1024.0);
+
+        // Disabled scaler is a no-op with scale 1.0.
+        let disabled = DynamicLossScaler::for_mode(AutocastMode::Bf16, LossScalerConfig::default());
+        assert!(!disabled.is_enabled());
+        assert_eq!(disabled.scale(), 1.0);
+        assert!(
+            DynamicLossScaler::for_mode(AutocastMode::F16, LossScalerConfig::default())
+                .is_enabled()
+        );
+
+        // Two clean steps (found_non_finite = false) trigger growth.
+        scaler.update(false);
+        assert_eq!(scaler.scale(), 1024.0);
+        scaler.update(false);
+        assert_eq!(scaler.scale(), 2048.0);
+
+        // Overflow (found_non_finite = true) backs off and resets growth counter.
+        scaler.update(true);
+        assert_eq!(scaler.scale(), 1024.0);
+
+        // unscale_grads returns true for finite grads.
+        let mut grads = vec![Tensor::from_f32(&[2048.0], &[1, 1], &budget).unwrap()];
+        let finite = scaler.unscale_grads(&rec, &mut grads).unwrap();
+        assert!(finite);
     }
 }

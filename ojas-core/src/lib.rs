@@ -49,7 +49,9 @@ pub mod step;
 mod tensor;
 
 pub use autocast::{
-    bf16_to_f32, f32_to_bf16, round_f32_to_bf16, Autocast, AutocastGuard, AutocastMode,
+    bf16_to_f32, f16_to_f32, f32_to_bf16, f32_to_f16, round_f32_to_bf16, round_f32_to_f16,
+    Autocast, AutocastGuard, AutocastMode, AutocastPolicy, DynamicLossScaler, LossScalerConfig,
+    PrecisionOverride,
 };
 #[doc(hidden)]
 pub use autocast::{AutocastClass, SAM_AUTOCAST_POLICY};
