@@ -450,6 +450,10 @@ fn gelu_tanh_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) 
     let g = x1[i];
     report(v);
     report(g);
+    if (abs(v) >= 12.0) {
+        put0(i, select(0.0, g, v > 0.0));
+        return;
+    }
     let v2 = v * v;
     let u = SQRT_2_OVER_PI * (v + GELU_K * v * v2);
     let t = tanh_safe(u);

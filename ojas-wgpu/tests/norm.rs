@@ -94,8 +94,8 @@ fn a_non_finite_row_in_a_shared_workgroup_is_reported() {
             other => panic!("{rows}x{dim} row {bad}: {other:?}"),
         }
     }
-    // A row whose sum of squares overflows: rstd is 0 and every output is a
-    // finite 0, so only the denominator check can report it.
+    // A row with +inf: rstd would be 0 and every output would be 0 if not
+    // caught, so the non-finite guard must report it.
     for (rows, dim, bad) in [
         (8usize, 64usize, 6usize),
         (9, 16, 3),
@@ -104,7 +104,7 @@ fn a_non_finite_row_in_a_shared_workgroup_is_reported() {
     ] {
         let mut x = data(9, rows * dim);
         for v in &mut x[bad * dim..(bad + 1) * dim] {
-            *v = 3.0e30;
+            *v = f32::INFINITY;
         }
         let x = g
             .upload(&Tensor::from_f32(&x, &[rows, dim], host_budget()).unwrap())
@@ -113,7 +113,7 @@ fn a_non_finite_row_in_a_shared_workgroup_is_reported() {
         g.rms_norm_forward(&x, &w, RMS_NORM_EPS).unwrap();
         match g.sync() {
             Err(OjasError::NonFinite { op }) => assert_eq!(op, "rms_norm_forward"),
-            other => panic!("overflow {rows}x{dim} row {bad}: {other:?}"),
+            other => panic!("inf {rows}x{dim} row {bad}: {other:?}"),
         }
     }
 }

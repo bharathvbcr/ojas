@@ -35,22 +35,63 @@ fn seg_of(wg: vec3<u32>, nwg: vec3<u32>, lane: u32) -> Seg {
     return Seg(row, lane & (width - 1u), row < pw(0u));
 }
 
+// 2^h as a normal f32 for h in [-126, 126], by its exponent bits.
+fn pow2(h: i32) -> f32 { return bitcast<f32>(u32(127 + h) << 23u); }
+
+// Unbiased exponent of a positive f32, clamped to [-126, 126] so both 2^e and
+// 2^-e are normal f32 values (never subnormal, never flushed to zero).
+fn scale_exp(m: f32) -> i32 {
+    let e = i32((bitcast<u32>(m) >> 23u) & 0xffu) - 127;
+    return clamp(e, -126, 126);
+}
+
+// Compute 1 / sqrt((s^2 * sum_sq) / count + eps) without overflowing s^2 or
+// underflowing d^2 when s is very large or very small. `s` is 2^scale_exp(m)
+// (or 0.0 when m == 0) and `sum_sq` is sum((d / s)^2). Returns 0.0 when both
+// s == 0 and eps == 0 so the caller's !(rstd > 0.0) guard raises a fault.
+fn scaled_rstd(s: f32, sum_sq: f32, count: f32, eps: f32) -> f32 {
+    let se = sqrt(eps);
+    if (s >= se) {
+        if (s == 0.0) {
+            return 0.0;
+        }
+        let inv_s = 1.0 / s;
+        return inv_s / sqrt(sum_sq / count + (eps * inv_s) * inv_s);
+    }
+    let t = s / se;
+    return 1.0 / (se * sqrt((t * t) * (sum_sq / count) + 1.0));
+}
+
 fn row_rstd(lane: u32, s: Seg, dim: u32) -> f32 {
     let width = pw(3u);
-    var acc = 0.0;
+    var peak = 0.0;
     if (s.live) {
         let base = s.row * dim;
         for (var c = s.at; c < dim; c = c + width) {
             let v = x0[base + c];
-            acc = acc + v * v;
+            report(v);
+            peak = max(peak, abs(v));
+        }
+    }
+    let m = seg_max(lane, width, peak);
+    var sc = 0.0;
+    var acc = 0.0;
+    if (s.live && m > 0.0) {
+        let e = scale_exp(m);
+        sc = pow2(e);
+        let inv_sc = pow2(-e);
+        let base = s.row * dim;
+        for (var c = s.at; c < dim; c = c + width) {
+            let r = x0[base + c] * inv_sc;
+            acc = acc + r * r;
         }
     }
     let sum_sq = seg_sum(lane, width, acc);
-    let denom = sum_sq / f32(dim) + pf(2u);
-    if (s.live && s.at == 0u && (nonfinite(denom) || !(denom > 0.0))) {
+    let rstd = scaled_rstd(sc, sum_sq, f32(dim), pf(2u));
+    if (s.live && s.at == 0u && (nonfinite(m) || nonfinite(rstd) || !(rstd > 0.0))) {
         raise();
     }
-    return 1.0 / sqrt(denom);
+    return rstd;
 }
 
 // x0 = x, x1 = weight. y0 = y.
@@ -117,18 +158,31 @@ fn layer_norm_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups)
         }
     }
     let mean = seg_sum(lid.x, width, sum) / f32(dim);
-    var sq = 0.0;
+    var peak = 0.0;
     if (s.live) {
         for (var c = s.at; c < dim; c = c + width) {
             let d = x0[base + c] - mean;
-            sq = sq + d * d;
+            report(d);
+            peak = max(peak, abs(d));
         }
     }
-    let denom = seg_sum(lid.x, width, sq) / f32(dim) + pf(2u);
-    if (s.live && s.at == 0u && (nonfinite(denom) || !(denom > 0.0))) {
+    let m = seg_max(lid.x, width, peak);
+    var sc = 0.0;
+    var sq = 0.0;
+    if (s.live && m > 0.0) {
+        let e = scale_exp(m);
+        sc = pow2(e);
+        let inv_sc = pow2(-e);
+        for (var c = s.at; c < dim; c = c + width) {
+            let r = (x0[base + c] - mean) * inv_sc;
+            sq = sq + r * r;
+        }
+    }
+    let sum_sq = seg_sum(lid.x, width, sq);
+    let rstd = scaled_rstd(sc, sum_sq, f32(dim), pf(2u));
+    if (s.live && s.at == 0u && (nonfinite(m) || nonfinite(rstd) || !(rstd > 0.0))) {
         raise();
     }
-    let rstd = 1.0 / sqrt(denom);
     if (!s.live) { return; }
     for (var c = s.at; c < dim; c = c + width) {
         let v = (x0[base + c] - mean) * rstd * x1[c] + x2[c];
@@ -153,18 +207,31 @@ fn layer_norm_bwd_rows(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgr
         }
     }
     let mean = seg_sum(lid.x, width, sum) / f32(dim);
-    var sq = 0.0;
+    var peak = 0.0;
     if (s.live) {
         for (var c = s.at; c < dim; c = c + width) {
             let d = x0[base + c] - mean;
-            sq = sq + d * d;
+            report(d);
+            peak = max(peak, abs(d));
         }
     }
-    let denom = seg_sum(lid.x, width, sq) / f32(dim) + pf(2u);
-    if (s.live && s.at == 0u && (nonfinite(denom) || !(denom > 0.0))) {
+    let m = seg_max(lid.x, width, peak);
+    var sc = 0.0;
+    var sq = 0.0;
+    if (s.live && m > 0.0) {
+        let e = scale_exp(m);
+        sc = pow2(e);
+        let inv_sc = pow2(-e);
+        for (var c = s.at; c < dim; c = c + width) {
+            let r = (x0[base + c] - mean) * inv_sc;
+            sq = sq + r * r;
+        }
+    }
+    let sum_sq = seg_sum(lid.x, width, sq);
+    let rstd = scaled_rstd(sc, sum_sq, f32(dim), pf(2u));
+    if (s.live && s.at == 0u && (nonfinite(m) || nonfinite(rstd) || !(rstd > 0.0))) {
         raise();
     }
-    let rstd = 1.0 / sqrt(denom);
     var sum_dxhat = 0.0;
     var sum_dxhat_xhat = 0.0;
     if (s.live) {
@@ -258,21 +325,39 @@ fn l2_norm_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw
     let eps = pf(2u);
     let s = seg_of(wg, nwg, lid.x);
     let base = s.row * dim;
-    var acc = 0.0;
+    var peak = 0.0;
     if (s.live) {
         for (var c = s.at; c < dim; c = c + width) {
             let v = x0[base + c];
-            acc = acc + v * v;
+            report(v);
+            peak = max(peak, abs(v));
+        }
+    }
+    let m = seg_max(lid.x, width, peak);
+    var acc = 0.0;
+    if (s.live && m > 0.0) {
+        for (var c = s.at; c < dim; c = c + width) {
+            let r = x0[base + c] / m;
+            acc = acc + r * r;
         }
     }
     let sum_sq = seg_sum(lid.x, width, acc);
-    let denom = max(sqrt(sum_sq), eps);
-    if (s.live && s.at == 0u && (nonfinite(denom) || !(denom > 0.0))) {
+    let sqrt_s = sqrt(sum_sq);
+    var clamped = true;
+    if (m > 0.0) {
+        clamped = m <= eps / sqrt_s;
+    }
+    if (s.live && s.at == 0u && (nonfinite(m) || (clamped && (nonfinite(eps) || !(eps > 0.0))))) {
         raise();
     }
     if (!s.live) { return; }
     for (var c = s.at; c < dim; c = c + width) {
-        let v = x0[base + c] / denom;
+        var v: f32;
+        if (clamped) {
+            v = x0[base + c] / eps;
+        } else {
+            v = (x0[base + c] / m) / sqrt_s;
+        }
         report(v);
         y0[base + c] = v;
     }
@@ -287,19 +372,36 @@ fn l2_norm_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw
     let eps = pf(2u);
     let s = seg_of(wg, nwg, lid.x);
     let base = s.row * dim;
-    var acc = 0.0;
+    var peak = 0.0;
     if (s.live) {
         for (var c = s.at; c < dim; c = c + width) {
             let v = x0[base + c];
-            acc = acc + v * v;
+            report(v);
+            peak = max(peak, abs(v));
         }
     }
-    let norm = sqrt(seg_sum(lid.x, width, acc));
-    let clamped = norm <= eps;
+    let m = seg_max(lid.x, width, peak);
+    var acc = 0.0;
+    if (s.live && m > 0.0) {
+        for (var c = s.at; c < dim; c = c + width) {
+            let r = x0[base + c] / m;
+            acc = acc + r * r;
+        }
+    }
+    let sum_sq = seg_sum(lid.x, width, acc);
+    let sqrt_s = sqrt(sum_sq);
+    var clamped = true;
+    if (m > 0.0) {
+        clamped = m <= eps / sqrt_s;
+    }
+    if (s.live && s.at == 0u && (nonfinite(m) || (clamped && (nonfinite(eps) || !(eps > 0.0))))) {
+        raise();
+    }
     var dot_acc = 0.0;
     if (s.live && !clamped) {
         for (var c = s.at; c < dim; c = c + width) {
-            dot_acc = dot_acc + (x0[base + c] / norm) * x1[base + c];
+            let y = (x0[base + c] / m) / sqrt_s;
+            dot_acc = dot_acc + y * x1[base + c];
         }
     }
     let dot = seg_sum(lid.x, width, dot_acc);
@@ -309,7 +411,8 @@ fn l2_norm_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw
         if (clamped) {
             v = x1[base + c] / eps;
         } else {
-            v = (x1[base + c] - (x0[base + c] / norm) * dot) / norm;
+            let y = (x0[base + c] / m) / sqrt_s;
+            v = ((x1[base + c] - y * dot) / m) / sqrt_s;
         }
         report(v);
         y0[base + c] = v;
@@ -371,7 +474,8 @@ fn bn_mean_finish(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups)
 }
 
 // Words: 0 batch, 1 channels, 2 spatial, 3 chunks.
-// x0 = x, x1 = saved_mean [C]. y0 = partials [C, chunks].
+// x0 = x, x1 = saved_mean [C].
+// y0 = scaled var partials [C, chunks], y1 = max-abs partials [C, chunks].
 @compute @workgroup_size(256, 1, 1)
 fn bn_var_partial(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let n = pw(0u);
@@ -386,21 +490,37 @@ fn bn_var_partial(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocatio
     let lo = chunk * per;
     let hi = min(lo + per, count);
     let mean = x1[c];
-    var acc = 0.0;
+    var peak = 0.0;
     for (var idx = lo + lid.x; idx < hi; idx = idx + 256u) {
         let img = idx / sp;
         let s = idx - img * sp;
         let d = x0[(img * ch + c) * sp + s] - mean;
-        acc = acc + d * d;
+        report(d);
+        peak = max(peak, abs(d));
+    }
+    let m = tree_max(lid.x, peak);
+    var sc = 0.0;
+    var acc = 0.0;
+    if (m > 0.0) {
+        let e = scale_exp(m);
+        sc = pow2(e);
+        let inv_sc = pow2(-e);
+        for (var idx = lo + lid.x; idx < hi; idx = idx + 256u) {
+            let img = idx / sp;
+            let s = idx - img * sp;
+            let r = (x0[(img * ch + c) * sp + s] - mean) * inv_sc;
+            acc = acc + r * r;
+        }
     }
     let sum = tree_sum(lid.x, acc);
     if (lid.x == 0u) {
         y0[c * chunks + chunk] = sum;
+        y1[c * chunks + chunk] = sc;
     }
 }
 
 // Words: 0 channels, 1 chunks, 2 count (N*S), 3 momentum bits, 4 eps bits.
-// x0 = var_partials [C, chunks], x1 = running_var [C].
+// x0 = var_partials [C, chunks], x1 = running_var [C], x2 = max_partials [C, chunks].
 // y0 = saved_invstd [C], y1 = new_running_var [C].
 @compute @workgroup_size(256, 1, 1)
 fn bn_stats_finish(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
@@ -408,22 +528,27 @@ fn bn_stats_finish(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups
     if (c >= pw(0u)) { return; }
     let chunks = pw(1u);
     let base = c * chunks;
-    var acc = 0.0;
+    var peak = 0.0;
     for (var k = lid.x; k < chunks; k = k + 256u) {
-        acc = acc + x0[base + k];
+        peak = max(peak, x2[base + k]);
+    }
+    let big = tree_max(lid.x, peak);
+    var acc = 0.0;
+    if (big > 0.0) {
+        for (var k = lid.x; k < chunks; k = k + 256u) {
+            let r = x2[base + k] / big;
+            acc = acc + x0[base + k] * (r * r);
+        }
     }
     let sum_sq = tree_sum(lid.x, acc);
     if (lid.x == 0u) {
         let nf = f32(pw(2u));
-        let var_b = sum_sq / nf;
-        let denom = var_b + pf(4u);
-        if (nonfinite(denom) || !(denom > 0.0)) {
+        let invstd = scaled_rstd(big, sum_sq, nf, pf(4u));
+        if (nonfinite(big) || nonfinite(invstd) || !(invstd > 0.0)) {
             raise();
         }
-        let invstd = 1.0 / sqrt(denom);
         let mom = pf(3u);
-        let var_u = sum_sq / (nf - 1.0);
-        let new_rv = (1.0 - mom) * x1[c] + mom * var_u;
+        let new_rv = (1.0 - mom) * x1[c] + (mom * big) * (big * (sum_sq / (nf - 1.0)));
         report(invstd);
         report(new_rv);
         y0[c] = invstd;
@@ -599,7 +724,8 @@ fn gn_mean_finish(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups)
     }
 }
 
-// Words: 0 ng, 1 group_size, 2 chunks. x0 = x, x1 = mean [ng]. y0 = part [ng, chunks].
+// Words: 0 ng, 1 group_size, 2 chunks. x0 = x, x1 = mean [ng].
+// y0 = scaled var partials [ng, chunks], y1 = max-abs partials [ng, chunks].
 @compute @workgroup_size(256, 1, 1)
 fn gn_var_partial(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let ng = pw(0u);
@@ -613,35 +739,57 @@ fn gn_var_partial(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocatio
     let hi = min(lo + per, gs);
     let base = row * gs;
     let mean = x1[row];
-    var acc = 0.0;
+    var peak = 0.0;
     for (var j = lo + lid.x; j < hi; j = j + 256u) {
         let d = x0[base + j] - mean;
-        acc = acc + d * d;
+        report(d);
+        peak = max(peak, abs(d));
+    }
+    let m = tree_max(lid.x, peak);
+    var sc = 0.0;
+    var acc = 0.0;
+    if (m > 0.0) {
+        let e = scale_exp(m);
+        sc = pow2(e);
+        let inv_sc = pow2(-e);
+        for (var j = lo + lid.x; j < hi; j = j + 256u) {
+            let r = (x0[base + j] - mean) * inv_sc;
+            acc = acc + r * r;
+        }
     }
     let sum = tree_sum(lid.x, acc);
     if (lid.x == 0u) {
         y0[row * chunks + chunk] = sum;
+        y1[row * chunks + chunk] = sc;
     }
 }
 
-// Words: 0 ng, 1 chunks, 2 group_size, 3 eps bits. x0 = part [ng, chunks]. y0 = rstd [ng].
+// Words: 0 ng, 1 chunks, 2 group_size, 3 eps bits.
+// x0 = var_partials [ng, chunks], x1 = max_partials [ng, chunks]. y0 = rstd [ng].
 @compute @workgroup_size(256, 1, 1)
 fn gn_rstd_finish(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
     let row = flat_group(wg, nwg);
     if (row >= pw(0u)) { return; }
     let chunks = pw(1u);
     let base = row * chunks;
-    var acc = 0.0;
+    var peak = 0.0;
     for (var k = lid.x; k < chunks; k = k + 256u) {
-        acc = acc + x0[base + k];
+        peak = max(peak, x1[base + k]);
+    }
+    let big = tree_max(lid.x, peak);
+    var acc = 0.0;
+    if (big > 0.0) {
+        for (var k = lid.x; k < chunks; k = k + 256u) {
+            let r = x1[base + k] / big;
+            acc = acc + x0[base + k] * (r * r);
+        }
     }
     let sum_sq = tree_sum(lid.x, acc);
     if (lid.x == 0u) {
-        let denom = sum_sq / f32(pw(2u)) + pf(3u);
-        if (nonfinite(denom) || !(denom > 0.0)) {
+        let r = scaled_rstd(big, sum_sq, f32(pw(2u)), pf(3u));
+        if (nonfinite(big) || nonfinite(r) || !(r > 0.0)) {
             raise();
         }
-        let r = 1.0 / sqrt(denom);
         report(r);
         y0[row] = r;
     }
@@ -831,18 +979,31 @@ fn cln_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: v
         }
     }
     let mean = seg_sum(lid.x, width, sum) / f32(ch);
-    var sq = 0.0;
+    var peak = 0.0;
     if (s.live) {
         for (var c = s.at; c < ch; c = c + width) {
             let d = x0[img_base + c * sp] - mean;
-            sq = sq + d * d;
+            report(d);
+            peak = max(peak, abs(d));
         }
     }
-    let denom = seg_sum(lid.x, width, sq) / f32(ch) + pf(2u);
-    if (s.live && s.at == 0u && (nonfinite(denom) || !(denom > 0.0))) {
+    let m = seg_max(lid.x, width, peak);
+    var sc = 0.0;
+    var sq = 0.0;
+    if (s.live && m > 0.0) {
+        let e = scale_exp(m);
+        sc = pow2(e);
+        let inv_sc = pow2(-e);
+        for (var c = s.at; c < ch; c = c + width) {
+            let r = (x0[img_base + c * sp] - mean) * inv_sc;
+            sq = sq + r * r;
+        }
+    }
+    let sum_sq = seg_sum(lid.x, width, sq);
+    let rstd = scaled_rstd(sc, sum_sq, f32(ch), pf(2u));
+    if (s.live && s.at == 0u && (nonfinite(m) || nonfinite(rstd) || !(rstd > 0.0))) {
         raise();
     }
-    let rstd = 1.0 / sqrt(denom);
     if (!s.live) { return; }
     for (var c = s.at; c < ch; c = c + width) {
         let off = img_base + c * sp;
@@ -872,18 +1033,31 @@ fn cln_bwd_pos(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw
         }
     }
     let mean = seg_sum(lid.x, width, sum) / f32(ch);
-    var sq = 0.0;
+    var peak = 0.0;
     if (s.live) {
         for (var c = s.at; c < ch; c = c + width) {
             let d = x0[img_base + c * sp] - mean;
-            sq = sq + d * d;
+            report(d);
+            peak = max(peak, abs(d));
         }
     }
-    let denom = seg_sum(lid.x, width, sq) / f32(ch) + pf(2u);
-    if (s.live && s.at == 0u && (nonfinite(denom) || !(denom > 0.0))) {
+    let m = seg_max(lid.x, width, peak);
+    var sc = 0.0;
+    var sq = 0.0;
+    if (s.live && m > 0.0) {
+        let e = scale_exp(m);
+        sc = pow2(e);
+        let inv_sc = pow2(-e);
+        for (var c = s.at; c < ch; c = c + width) {
+            let r = (x0[img_base + c * sp] - mean) * inv_sc;
+            sq = sq + r * r;
+        }
+    }
+    let sum_sq = seg_sum(lid.x, width, sq);
+    let rstd = scaled_rstd(sc, sum_sq, f32(ch), pf(2u));
+    if (s.live && s.at == 0u && (nonfinite(m) || nonfinite(rstd) || !(rstd > 0.0))) {
         raise();
     }
-    let rstd = 1.0 / sqrt(denom);
     var sum_dxhat = 0.0;
     var sum_dxhat_xhat = 0.0;
     if (s.live) {

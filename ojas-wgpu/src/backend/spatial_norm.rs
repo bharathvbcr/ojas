@@ -18,11 +18,15 @@ const BN_MEAN_FINISH: Kernel = k(
     "bn_mean_finish",
     &[R(2), R(3), W(5), W(6)],
 );
-const BN_VAR_PARTIAL: Kernel = k(WgslModule::Norm, "bn_var_partial", &[R(2), R(3), W(5)]);
+const BN_VAR_PARTIAL: Kernel = k(
+    WgslModule::Norm,
+    "bn_var_partial",
+    &[R(2), R(3), W(5), W(6)],
+);
 const BN_STATS_FINISH: Kernel = k(
     WgslModule::Norm,
     "bn_stats_finish",
-    &[R(2), R(3), W(5), W(6)],
+    &[R(2), R(3), R(4), W(5), W(6)],
 );
 const BN_EVAL_STATS: Kernel = k(WgslModule::Norm, "bn_eval_stats", &[R(2), R(3), W(5), W(6)]);
 const BN_APPLY: Kernel = k(
@@ -48,8 +52,12 @@ const BN_BWD_DX: Kernel = k(
 
 const GN_SUM_PARTIAL: Kernel = k(WgslModule::Norm, "gn_sum_partial", &[R(2), W(5)]);
 const GN_MEAN_FINISH: Kernel = k(WgslModule::Norm, "gn_mean_finish", &[R(2), W(5)]);
-const GN_VAR_PARTIAL: Kernel = k(WgslModule::Norm, "gn_var_partial", &[R(2), R(3), W(5)]);
-const GN_RSTD_FINISH: Kernel = k(WgslModule::Norm, "gn_rstd_finish", &[R(2), W(5)]);
+const GN_VAR_PARTIAL: Kernel = k(
+    WgslModule::Norm,
+    "gn_var_partial",
+    &[R(2), R(3), W(5), W(6)],
+);
+const GN_RSTD_FINISH: Kernel = k(WgslModule::Norm, "gn_rstd_finish", &[R(2), R(3), W(5)]);
 const GN_APPLY: Kernel = k(
     WgslModule::Norm,
     "gn_apply",
@@ -172,6 +180,7 @@ impl WgpuBackend {
         let running_out = if let Some((new_rm, nrm_b, new_rv, nrv_b)) = running {
             let part_elems = product(op, &[channels, chunks])?;
             let part = job.scratch((part_elems as u64) * 4)?;
+            let part_max = job.scratch((part_elems as u64) * 4)?;
             let pgrid = part_grid.expect("training grid");
             job.dispatch(
                 &BN_SUM_PARTIAL,
@@ -204,7 +213,7 @@ impl WgpuBackend {
                     u(op, spatial)?,
                     u(op, chunks)?,
                 ],
-                &[&xb, &sm_b, &part],
+                &[&xb, &sm_b, &part, &part_max],
                 pgrid,
             )?;
             job.dispatch(
@@ -216,7 +225,7 @@ impl WgpuBackend {
                     momentum.to_bits(),
                     eps.to_bits(),
                 ],
-                &[&part, &rvb, &si_b, &nrv_b],
+                &[&part, &rvb, &part_max, &si_b, &nrv_b],
                 ch_grid,
             )?;
             Some(RunningStats {
@@ -365,6 +374,7 @@ impl WgpuBackend {
         let wb = bind(op, &mut job, &wv)?;
         let bb = bind(op, &mut job, &bv)?;
         let part = job.scratch((part_elems as u64) * 4)?;
+        let part_max = job.scratch((part_elems as u64) * 4)?;
         let mean_b = job.scratch((ng as u64) * 4)?;
         let rstd_b = job.scratch((ng as u64) * 4)?;
         job.dispatch(
@@ -382,13 +392,13 @@ impl WgpuBackend {
         job.dispatch(
             &GN_VAR_PARTIAL,
             &[u(op, ng)?, u(op, gs)?, u(op, chunks)?],
-            &[&xb, &mean_b, &part],
+            &[&xb, &mean_b, &part, &part_max],
             pgrid,
         )?;
         job.dispatch(
             &GN_RSTD_FINISH,
             &[u(op, ng)?, u(op, chunks)?, u(op, gs)?, eps.to_bits()],
-            &[&part, &rstd_b],
+            &[&part, &part_max, &rstd_b],
             ng_grid,
         )?;
         job.dispatch(
@@ -473,13 +483,13 @@ impl WgpuBackend {
         job.dispatch(
             &GN_VAR_PARTIAL,
             &[u(op, ng)?, u(op, gs)?, u(op, g_chunks)?],
-            &[&xb, &mean_b, &g_part0],
+            &[&xb, &mean_b, &g_part0, &g_part1],
             g_pgrid,
         )?;
         job.dispatch(
             &GN_RSTD_FINISH,
             &[u(op, ng)?, u(op, g_chunks)?, u(op, gs)?, eps.to_bits()],
-            &[&g_part0, &rstd_b],
+            &[&g_part0, &g_part1, &rstd_b],
             ng_grid,
         )?;
 
