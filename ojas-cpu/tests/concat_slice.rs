@@ -323,11 +323,11 @@ fn concat_refuses_what_does_not_fit_with_the_neighbours_variants() {
     assert_shape(cpu.concat(&[&t(&[0.5], &[]), &t(&[0.5], &[])], 0));
     assert_shape(cpu.concat(&[&a, &b], 0));
     assert_shape(cpu.concat(&[&a, &b], 2));
-    // An empty extent anywhere, and a dtype that is not F32, in any position.
+    // An empty extent anywhere, and a dtype that is neither F32 nor Bf16, in any position.
     assert_shape(cpu.concat(&[&a, &t(&[], &[2, 0, 4])], 1));
     assert_shape(cpu.concat(&[&t(&[], &[2, 0, 4]), &a], 1));
     let ids = Tensor::from_u32(&[1; 24], &[2, 3, 4], &Budget::new(1 << 12)).unwrap();
-    let half = Tensor::zeros(&[2, 3, 4], DType::Bf16, &Budget::new(1 << 12)).unwrap();
+    let half = Tensor::zeros(&[2, 3, 4], DType::F16, &Budget::new(1 << 12)).unwrap();
     for odd in [&ids, &half] {
         for refs in [[&a, odd], [odd, &a]] {
             match cpu.concat(&refs, 1) {
@@ -337,6 +337,12 @@ fn concat_refuses_what_does_not_fit_with_the_neighbours_variants() {
                 other => panic!("expected Dtype, got {other:?}"),
             }
         }
+    }
+    let bf16 = Tensor::zeros(&[2, 3, 4], DType::Bf16, &Budget::new(1 << 12)).unwrap();
+    for refs in [[&a, &bf16], [&bf16, &a]] {
+        let out = cpu.concat(&refs, 1).unwrap();
+        assert_eq!(out.dtype(), DType::F32);
+        assert_eq!(out.shape(), &[2, 6, 4]);
     }
     // A view is not read in storage order.
     let base = t(&[0.5; 24], &[2, 4, 3]);

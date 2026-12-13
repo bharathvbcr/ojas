@@ -695,7 +695,17 @@ struct Operand {
 }
 
 /// What a kernel binds for `a`: its elements in place, or a compacted copy.
+/// Only 4-byte-element tensors (`F32` or `U32`) may be bound here; a `Bf16`
+/// operand reaching an F32-only kernel is refused with [`OjasError::Dtype`]
+/// before its 2-byte elements could be bound as 4-byte words.
 fn bind(op: Op, job: &mut Job<'_>, a: &In<'_>) -> Result<View, OjasError> {
+    if a.t.dtype() == DType::Bf16 {
+        return Err(OjasError::Dtype {
+            op: op.name(),
+            expected: DType::F32,
+            got: DType::Bf16,
+        });
+    }
     let off = a.t.byte_offset();
     if !off.is_multiple_of(4) {
         return Err(shape(
