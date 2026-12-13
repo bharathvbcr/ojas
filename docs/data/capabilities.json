@@ -9,7 +9,7 @@
     "implementations": {
       "cpu": {
         "crate": "ojas-cpu",
-        "implemented": 133,
+        "implemented": 135,
         "refusing_defaults": [],
         "trait_defaults": [
           "argmax_rows",
@@ -19,8 +19,6 @@
           "causal_sdpa_backward_recompute",
           "download",
           "linear_accumulate",
-          "linear_q_backward_input",
-          "linear_q_forward",
           "native_bf16_compute",
           "scan_f32_grads",
           "sync",
@@ -32,7 +30,7 @@
       },
       "metal": {
         "crate": "ojas-metal",
-        "implemented": 120,
+        "implemented": 122,
         "refusing_defaults": [
           "div_backward",
           "div_forward",
@@ -72,8 +70,6 @@
           "l1_loss_backward",
           "l1_loss_forward",
           "linear_accumulate",
-          "linear_q_backward_input",
-          "linear_q_forward",
           "log_backward",
           "log_forward",
           "mse_loss_backward",

@@ -283,8 +283,8 @@ impl BudgetTrimHandler for MetalTrimHandler {
 /// `group_norm_backward` and the elementwise math and regression loss ops
 /// (`sub`, `div`, `pow`, `sqrt`, `exp`, `log`, `dropout`, `mse_loss`,
 /// `l1_loss`, `huber_loss`, forward and backward), which keep the refusing
-/// trait default. `linear_q_forward` and `linear_q_backward_input` are the
-/// working trait defaults over `dequant_affine_bf16`.
+/// trait default. `linear_q_forward` and `linear_q_backward_input` run
+/// through fused Metal compute shaders without materialising full BF16 weights.
 pub const METAL_SUPPORTED_OPS: &[&str] = &[
     "upload",
     "download",
@@ -5165,6 +5165,121 @@ impl BackendModule for MetalBackend {
             ids: None,
         });
         Tensor::from_device_reserved(buf, &[dims.rows, dims.cols], DType::Bf16, reservation)
+    }
+
+    fn linear_q_forward(
+        &self,
+        input: &Tensor,
+        packed: &Tensor,
+        scales: &Tensor,
+        biases: &Tensor,
+        spec: ojas_core::AffineSpec,
+    ) -> Result<Tensor, OjasError> {
+        const OP: &str = "linear_q_forward";
+        let dims = ojas_core::linear_q_forward_dims(input, packed, scales, biases, spec)?;
+        let operands = [
+            ("packed", self.arg(OP, packed, DType::U32)?),
+            ("scales", self.arg(OP, scales, DType::Bf16)?),
+            ("biases", self.arg(OP, biases, DType::Bf16)?),
+        ];
+        for (name, a) in operands {
+            if a.off != 0 {
+                return Err(OjasError::Unsupported {
+                    op: OP,
+                    detail: format!(
+                        "{OP} binds quantised operands at offset 0; {name} window at byte {}",
+                        a.off
+                    ),
+                });
+            }
+        }
+        let [(_, packed), (_, scales), (_, biases)] = operands;
+        let input = self.widened(input)?;
+        let x = self.f32(OP, &input)?;
+        let rows = u32_dim(OP, dims.linear.rows)?;
+        let kin = u32_dim(OP, dims.linear.in_features)?;
+        let nout = u32_dim(OP, dims.linear.out_features)?;
+        u32_dim(OP, product(OP, &dims.linear.out_shape)?)?;
+        let exact = self.numerics == Numerics::Exact;
+        self.one(
+            OP,
+            &dims.linear.out_shape,
+            0,
+            Cmd::LinearQForward {
+                x,
+                packed,
+                scales,
+                biases,
+                bits: spec.bits(),
+                rows,
+                kin,
+                nout,
+                exact,
+            },
+        )
+    }
+
+    fn linear_q_backward_input(
+        &self,
+        input: &Tensor,
+        packed: &Tensor,
+        scales: &Tensor,
+        biases: &Tensor,
+        spec: ojas_core::AffineSpec,
+        grad_output: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        const OP: &str = "linear_q_backward_input";
+        let dims = ojas_core::linear_q_backward_input_dims(
+            input,
+            packed,
+            scales,
+            biases,
+            spec,
+            grad_output,
+        )?;
+        let operands = [
+            ("packed", self.arg(OP, packed, DType::U32)?),
+            ("scales", self.arg(OP, scales, DType::Bf16)?),
+            ("biases", self.arg(OP, biases, DType::Bf16)?),
+        ];
+        for (name, a) in operands {
+            if a.off != 0 {
+                return Err(OjasError::Unsupported {
+                    op: OP,
+                    detail: format!(
+                        "{OP} binds quantised operands at offset 0; {name} window at byte {}",
+                        a.off
+                    ),
+                });
+            }
+        }
+        let [(_, packed), (_, scales), (_, biases)] = operands;
+        let input = self.widened(input)?;
+        let grad_output = self.widened(grad_output)?;
+        let x = self.f32(OP, &input)?;
+        let gy = self.f32(OP, &grad_output)?;
+        let rows = u32_dim(OP, dims.linear.rows)?;
+        let kin = u32_dim(OP, dims.linear.in_features)?;
+        let nout = u32_dim(OP, dims.linear.out_features)?;
+        u32_dim(OP, product(OP, input.shape())?)?;
+        let exact = self.numerics == Numerics::Exact;
+        self.one(
+            OP,
+            input.shape(),
+            0,
+            Cmd::LinearQBackwardInput {
+                x,
+                packed,
+                scales,
+                biases,
+                gy,
+                bits: spec.bits(),
+                rows,
+                kin,
+                nout,
+                exact,
+            },
+        )
     }
 
     fn adamw_step(

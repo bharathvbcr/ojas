@@ -373,6 +373,11 @@ const KERNELS: &[&str] = &[
     "ojas_conv1d_silu_fwd",
     "ojas_conv1d_silu_bwd_dx",
     "ojas_conv1d_silu_bwd_dw",
+    "ojas_linear_q_fwd_exact",
+    "ojas_linear_q_fwd_gemv",
+    "ojas_linear_q_fwd_tiled",
+    "ojas_linear_q_bwd_exact",
+    "ojas_linear_q_bwd_tiled",
 ];
 
 /// tessl's dims for a dense GDN call (one key head per value head).
@@ -2290,6 +2295,36 @@ impl Worker {
                 rows,
                 cols,
             } => self.dequant_affine([packed, scales, biases], bits, [rows, cols]),
+            Cmd::LinearQForward {
+                x,
+                packed,
+                scales,
+                biases,
+                bits,
+                rows,
+                kin,
+                nout,
+                exact,
+            } => self.linear_q_forward(x, [packed, scales, biases], bits, [rows, kin, nout], exact),
+            Cmd::LinearQBackwardInput {
+                x,
+                packed,
+                scales,
+                biases,
+                gy,
+                bits,
+                rows,
+                kin,
+                nout,
+                exact,
+            } => self.linear_q_backward_input(
+                x,
+                [packed, scales, biases],
+                gy,
+                bits,
+                [rows, kin, nout],
+                exact,
+            ),
             Cmd::Silu { x } => self.silu(x, None),
             Cmd::SiluBwd { x, gy } => self.silu(x, Some(gy)),
             Cmd::Sigmoid { x } => self.sigmoid(x, None),
@@ -5577,6 +5612,151 @@ impl Worker {
             id,
             bytes: out_bytes,
         }]))
+    }
+
+    fn linear_q_quant_bufs(
+        &self,
+        op: &'static str,
+        [packed, scales, biases]: [Arg; 3],
+        bits: ojas_core::AffineBits,
+        nout: usize,
+        kin: usize,
+    ) -> Res<[GpuBuffer; 3]> {
+        let per_word = bits.codes_per_word();
+        let groups = kin / ojas_core::AFFINE_GROUP_SIZE;
+        let words = kin / per_word;
+        let expected = [
+            ("packed", packed, nout.checked_mul(words), 4usize),
+            ("scales", scales, nout.checked_mul(groups), 2usize),
+            ("biases", biases, nout.checked_mul(groups), 2usize),
+        ];
+        let mut out = Vec::with_capacity(3);
+        for (name, a, elems, elem_bytes) in expected {
+            if a.off != 0 {
+                return Err(OjasError::Unsupported {
+                    op,
+                    detail: format!(
+                        "{op} binds quantised operands at offset 0; {name} window at byte {}",
+                        a.off
+                    ),
+                });
+            }
+            let want = elems.ok_or_else(|| metal_err(format!("{op}: {name} size overflows")))?;
+            let buf = self
+                .bufs
+                .get(&a.id)
+                .ok_or_else(|| metal_err(format!("unknown device buffer {}", a.id)))?;
+            if want
+                .checked_mul(elem_bytes)
+                .is_none_or(|bytes| bytes > buf.nbytes())
+            {
+                return Err(metal_err(format!(
+                    "{op}: device buffer {} of {} bytes is shorter than its {want} elements",
+                    a.id,
+                    buf.nbytes()
+                )));
+            }
+            out.push(buf.clone());
+        }
+        Ok([out.remove(0), out.remove(0), out.remove(0)])
+    }
+
+    fn linear_q_forward(
+        &mut self,
+        x: Arg,
+        quant: [Arg; 3],
+        bits: ojas_core::AffineBits,
+        [rows, kin, nout]: [u32; 3],
+        exact: bool,
+    ) -> Res<Reply> {
+        const OP: &str = "linear_q_forward";
+        let (rows_n, kin_n, nout_n) = (rows as usize, kin as usize, nout as usize);
+        let xv = self.view(x)?;
+        let [packed_b, scales_b, biases_b] =
+            self.linear_q_quant_bufs(OP, quant, bits, nout_n, kin_n)?;
+        let y_elems = rows_n
+            .checked_mul(nout_n)
+            .ok_or_else(|| metal_err(format!("{OP}: output size overflows")))?;
+        let y = self.fresh(y_elems)?;
+        let st = self.status(OP)?;
+        self.check(&st, &xv, ST_IN)?;
+        let bit_width = bits.bits();
+        let bind_args = |b: &mut Binder<'_>| {
+            bind(b, &xv, 0);
+            set_gpu_buf_offset(b, &packed_b, 0, 1);
+            set_gpu_buf_offset(b, &scales_b, 0, 2);
+            set_gpu_buf_offset(b, &biases_b, 0, 3);
+            bind(b, &y, 4);
+            set_u32(b, rows, 5);
+            set_u32(b, kin, 6);
+            set_u32(b, nout, 7);
+            set_u32(b, bit_width, 8);
+            bind_st(b, &st, 9);
+        };
+        if exact {
+            self.k2("ojas_linear_q_fwd_exact", nout_n, rows_n, bind_args)?;
+        } else if rows_n <= 4 {
+            self.ktg("ojas_linear_q_fwd_gemv", nout_n, rows_n, 32, bind_args)?;
+        } else {
+            self.ktg(
+                "ojas_linear_q_fwd_tiled",
+                nout_n.div_ceil(32),
+                rows_n.div_ceil(32),
+                256,
+                bind_args,
+            )?;
+        }
+        Ok(self.keep(vec![y]))
+    }
+
+    fn linear_q_backward_input(
+        &mut self,
+        x: Arg,
+        quant: [Arg; 3],
+        gy: Arg,
+        bits: ojas_core::AffineBits,
+        [rows, kin, nout]: [u32; 3],
+        exact: bool,
+    ) -> Res<Reply> {
+        const OP: &str = "linear_q_backward_input";
+        let (rows_n, kin_n, nout_n) = (rows as usize, kin as usize, nout as usize);
+        let xv = self.view(x)?;
+        let gv = self.view(gy)?;
+        let [packed_b, scales_b, biases_b] =
+            self.linear_q_quant_bufs(OP, quant, bits, nout_n, kin_n)?;
+        let dx_elems = rows_n
+            .checked_mul(kin_n)
+            .ok_or_else(|| metal_err(format!("{OP}: output size overflows")))?;
+        let dx = self.fresh(dx_elems)?;
+        let st = self.status(OP)?;
+        self.check(&st, &xv, ST_IN)?;
+        self.check(&st, &gv, ST_IN)?;
+        let bit_width = bits.bits();
+        let bind_args = |b: &mut Binder<'_>| {
+            bind(b, &gv, 0);
+            set_gpu_buf_offset(b, &packed_b, 0, 1);
+            set_gpu_buf_offset(b, &scales_b, 0, 2);
+            set_gpu_buf_offset(b, &biases_b, 0, 3);
+            bind(b, &dx, 4);
+            set_u32(b, rows, 5);
+            set_u32(b, kin, 6);
+            set_u32(b, nout, 7);
+            set_u32(b, bit_width, 8);
+            bind_st(b, &st, 9);
+        };
+        if exact {
+            self.k2("ojas_linear_q_bwd_exact", kin_n, rows_n, bind_args)?;
+        } else {
+            let groups = kin_n / ojas_core::AFFINE_GROUP_SIZE;
+            self.ktg(
+                "ojas_linear_q_bwd_tiled",
+                groups,
+                rows_n.div_ceil(32),
+                256,
+                bind_args,
+            )?;
+        }
+        Ok(self.keep(vec![dx]))
     }
 
     fn silu(&mut self, x: Arg, gy: Option<Arg>) -> Res<Reply> {
