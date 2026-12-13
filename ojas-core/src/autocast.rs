@@ -604,15 +604,16 @@ impl<B: Backend> Autocast<B> {
     }
 
     fn is_bf16_tagged(tensor: &Tensor) -> bool {
-        tensor.dtype() == DType::Bf16 || tensor.compute_tag() == COMPUTE_BF16
+        tensor.compute_tag() == COMPUTE_BF16
     }
 
-    /// Widen a `DType::Bf16` operand to `DType::F32` (tagged `COMPUTE_BF16`)
-    /// via `self.inner.to_f32`; leave `DType::F32` (and any other dtype, so
-    /// the inner validator reports its own op name) untouched as a zero-copy
-    /// reference.
+    /// Widen an autocast-emitted `DType::Bf16` operand (tagged `COMPUTE_BF16`)
+    /// to `DType::F32` (tagged `COMPUTE_BF16`) via `self.inner.to_f32`; leave
+    /// `DType::F32`, caller-owned untagged `DType::Bf16` tensors, and any
+    /// other dtype untouched as a zero-copy reference so the inner validator
+    /// keeps its own dtype contract and op name.
     fn ensure_f32<'a>(&self, tensor: &'a Tensor) -> Result<Operand<'a>, OjasError> {
-        if tensor.dtype() == DType::Bf16 {
+        if tensor.dtype() == DType::Bf16 && tensor.compute_tag() == COMPUTE_BF16 {
             let widened = self.inner.to_f32(tensor)?;
             widened.set_compute_tag(COMPUTE_BF16);
             return Ok(Operand::Rounded(widened));
@@ -691,7 +692,11 @@ impl<B: Backend> Autocast<B> {
     /// [`Self::prep_rounded`] for an output.
     fn emit_rounded(&self, tensor: Tensor) -> Result<Tensor, OjasError> {
         self.pass()?;
-        if tensor.dtype() == DType::Bf16 || tensor.compute_tag() == COMPUTE_BF16 {
+        if tensor.dtype() == DType::Bf16 {
+            tensor.set_compute_tag(COMPUTE_BF16);
+            return Ok(tensor);
+        }
+        if tensor.compute_tag() == COMPUTE_BF16 {
             return Ok(tensor);
         }
         if self.inner.native_bf16_compute() {
@@ -1352,7 +1357,7 @@ impl<B: Backend> BackendFloat for Autocast<B> {
             *acc = self.residual_add_forward(&acc_f32, &grad)?;
             return Ok(());
         }
-        if acc.dtype() == DType::Bf16 {
+        if acc.dtype() == DType::Bf16 && acc.compute_tag() == COMPUTE_BF16 {
             let widened = self.inner.to_f32(acc)?;
             widened.set_compute_tag(COMPUTE_BF16);
             *acc = widened;
@@ -1373,7 +1378,7 @@ impl<B: Backend> BackendFloat for Autocast<B> {
         weight: &Tensor,
     ) -> Result<(), OjasError> {
         if !self.region()? {
-            if acc.dtype() == DType::Bf16 {
+            if acc.dtype() == DType::Bf16 && acc.compute_tag() == COMPUTE_BF16 {
                 let widened = self.inner.to_f32(acc)?;
                 widened.set_compute_tag(COMPUTE_BF16);
                 *acc = widened;
@@ -5327,5 +5332,68 @@ mod tests {
         assert_parity("rope_half_split_forward", &f_roped, &b_roped);
         assert_parity("permute", &f_permed, &b_permed);
         assert_parity("accumulate_grad", &f_grad_acc, &b_grad_acc);
+    }
+
+    #[test]
+    fn untagged_bf16_is_not_widened_or_recomputed_outside_region() {
+        let budget = Budget::new(1 << 20);
+        let ac = Autocast::new(Rec::new(budget.clone()).with_native_bf16_compute());
+
+        let x = Tensor::from_f32(
+            &[1.25, -0.75, 0.5, 2.0, -1.5, 0.25, 0.75, -0.5],
+            &[2, 4],
+            &budget,
+        )
+        .unwrap();
+        let w = Tensor::from_f32(&[1.0, 0.5, 1.5, 0.75], &[4], &budget).unwrap();
+        let untagged_bf16 = ac.to_bf16(&x).unwrap();
+        assert_eq!(untagged_bf16.dtype(), DType::Bf16);
+        assert_eq!(untagged_bf16.compute_tag(), COMPUTE_F32);
+
+        // Outside a region, an untagged caller-owned Bf16 tensor must NOT be
+        // widened at F32-only boundaries so the inner dtype contract is kept.
+        let err = ac.rms_norm_forward(&untagged_bf16, &w, 1e-5).unwrap_err();
+        assert!(matches!(err, OjasError::Dtype { .. }), "got {err:?}");
+        assert_eq!(ac.inner.to_f32_calls.load(Ordering::Relaxed), 0);
+
+        // Outside a region, an untagged Bf16 `output` in causal_sdpa_backward
+        // must pass through directly (no recompute, no bf16 emit rounding).
+        let q = Tensor::from_f32(&[0.5; 16], &[1, 2, 2, 4], &budget).unwrap();
+        let k = q.clone();
+        let v = q.clone();
+        let lse = Tensor::from_f32(&[0.25; 4], &[1, 2, 2], &budget).unwrap();
+        let untagged_out = ac.to_bf16(&q).unwrap();
+        let (gq, _, _) = ac
+            .causal_sdpa_backward(&q, &k, &v, &untagged_out, &lse, &q, None)
+            .unwrap();
+        assert_eq!(gq.dtype(), DType::F32);
+        assert_eq!(gq.compute_tag(), COMPUTE_F32);
+
+        // By contrast, an autocast-emitted Bf16 `output` (tagged COMPUTE_BF16)
+        // from a forward region MUST trigger recompute + emit_rounded even when
+        // backward runs after the region closes, and MUST widen at F32 boundaries.
+        let (tagged_out, saved_lse) = {
+            let _guard = ac.autocast_region(AutocastMode::Bf16).unwrap();
+            ac.causal_sdpa_forward(&q, &k, &v, None).unwrap()
+        };
+        assert_eq!(tagged_out.dtype(), DType::Bf16);
+        assert_eq!(tagged_out.compute_tag(), COMPUTE_BF16);
+
+        let (gq_recomp, _, _) = ac
+            .causal_sdpa_backward(&q, &k, &v, &tagged_out, &saved_lse, &q, None)
+            .unwrap();
+        assert_eq!(gq_recomp.dtype(), DType::Bf16);
+        assert_eq!(gq_recomp.compute_tag(), COMPUTE_BF16);
+
+        let lin_out = {
+            let _guard = ac.autocast_region(AutocastMode::Bf16).unwrap();
+            let lin_w = Tensor::from_f32(&[0.5; 16], &[4, 4], &budget).unwrap();
+            ac.linear_forward(&x, &lin_w).unwrap()
+        };
+        assert_eq!(lin_out.dtype(), DType::Bf16);
+        assert_eq!(lin_out.compute_tag(), COMPUTE_BF16);
+        let normed = ac.rms_norm_forward(&lin_out, &w, 1e-5).unwrap();
+        assert_eq!(normed.dtype(), DType::F32);
+        assert!(ac.inner.to_f32_calls.load(Ordering::Relaxed) > 0);
     }
 }
