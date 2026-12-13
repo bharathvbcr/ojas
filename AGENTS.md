@@ -32,14 +32,12 @@ and tessl and sparsl are its canonical modular extensions:
 - `sparsl`: dedicated Sparse Computing extension (deterministic SpMV, CSR/CSC matrix representations, affine prefix scans, event-driven simulation, and sparse recompute masks).
 See `docs/modular-extensions.md` and `docs/architecture.md` for full rationale and contracts.
 
-Sibling checkouts (paths relative to this repository's root):
-- `../tessl` (github.com/bharathvbcr/tessl): Apple Silicon Metal 4 extension. Required on every OS: `ojas-metal`, `ojas-qwen35` and `ojas-cluster` declare `path = "../../tessl"`, and cargo reads its manifest to resolve the workspace even off macOS. tessl depends back on `../ojas/ojas-core` and `../ojas/ojas-io`.
-- `../../devtools/gusset` (github.com/bharathvbcr/gusset): in-process FFI bridge. Required on every OS: `ojas-capi` and `ojas-gusset-engine` depend on its `crates/gusset`, and `go/go.mod` and `go/gusset.pc` point at it.
-- `../sparsl` (github.com/bharathvbcr/sparsl): Sparse computing extension. Optional: no ojas manifest depends on it.
-- `../ojas-cuda` (private repository): an optional CUDA extension that builds on this workspace from outside. ojas never depends on it: no manifest, test, script or doc here may require it, and CUDA code, kernels and reports stay there.
-`.github/workflows/test.yml` reproduces that layout, and `./scripts/check_siblings.sh`
-checks it (run it from the primary checkout; ojas cannot build from a git worktree).
-The README's "Quick start" has the toolchains and a copy-paste agent set-up prompt.
+External dependencies:
+- `tessl` (github.com/bharathvbcr/tessl): Apple Silicon Metal 4 extension. Pinned by Git revision in `[workspace.dependencies]` (`Cargo.toml`) and scoped to `[target.'cfg(target_os = "macos")'.dependencies]` in `ojas-metal`, `ojas-qwen35`, and `ojas-cluster`. `[patch.crates-io]` maps `ojas-core` and `ojas-io` to the active checkout or linked git worktree.
+- `gusset` (github.com/bharathvbcr/gusset): in-process FFI bridge. Pinned by Git revision in `[workspace.dependencies]` (`Cargo.toml`) for `ojas-capi` and `ojas-gusset-engine`, synchronized with the Go module version in `go/go.mod`.
+- `sparsl` (github.com/bharathvbcr/sparsl): Sparse computing extension. Optional: no ojas manifest depends on it.
+- `ojas-cuda` (private repository): an optional CUDA extension that builds on this workspace from outside. ojas never depends on it: no manifest, test, script or doc here may require it, and CUDA code, kernels and reports stay there.
+No sibling checkouts are required on any OS, and linked git worktrees are supported. `./scripts/check_siblings.sh` validates tracked path dependencies and locked Cargo resolution. For local co-development across repositories, use an untracked `.cargo/config.toml` patch override or `go.work` rather than editing tracked manifests.
 
 ## Invariants a change must keep
 

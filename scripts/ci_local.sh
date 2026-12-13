@@ -323,8 +323,7 @@ if ! command -v go >/dev/null 2>&1; then
 fi
 go version
 case "$(uname -s)" in
-  Darwin) PC_DIR="$ROOT/go" ;;
-  Linux) PC_DIR="$ROOT/go/linux" ;;
+  Darwin|Linux) ;;
   *)
     echo "ERROR: ci_local.sh supports Darwin and Linux, not $(uname -s)" >&2
     exit 1
@@ -335,11 +334,7 @@ go run scripts/sitegen/main.go -check
 echo "==> bench charts (site/assets/plots/bench and docs/bench-plots.md must match bench/results)"
 go test -count=1 scripts/benchreport/main.go scripts/benchreport/main_test.go
 go run scripts/benchreport/main.go plots -check
-cargo build -p ojas-gusset-engine
-(
-  cd "$ROOT/go"
-  PKG_CONFIG_PATH="$PC_DIR" go test -a -tags gusset_pkgconfig -count=1 -timeout 20m ./...
-)
+make -C "$ROOT/go" test
 
 echo "==> gotip (optional)"
 optional_step gotip ./scripts/gotip.sh

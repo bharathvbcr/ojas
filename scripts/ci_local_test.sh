@@ -43,7 +43,11 @@ case "$*" in "doc "*) echo "rustdocflags[$*]=${RUSTDOCFLAGS:-}" >>"$STUB_LOG" ;;
 if [ -n "${STUB_CARGO_FAIL:-}" ]; then case "$*" in *"$STUB_CARGO_FAIL"*) exit 101 ;; esac; fi'
 stub cargo-deny 'exit 0'
 stub devcouncil 'echo "devcouncil $*" >>"$STUB_LOG"'
-stub go 'echo "go $* PKG_CONFIG_PATH=${PKG_CONFIG_PATH:-}" >>"$STUB_LOG"; echo "go version stub"'
+stub go 'echo "go $*" >>"$STUB_LOG"; echo "go version stub"'
+stub make 'echo "make $*" >>"$STUB_LOG"
+case "$*" in
+  *"GO=gotip"*) exit "${STUB_GOTIP_TEST_RC:-0}" ;;
+esac'
 stub rustup '[ "${STUB_RUSTUP_FAIL:-0}" = 1 ] && exit 1
 printf "%b" "${STUB_TOOLCHAINS-stable-aarch64-apple-darwin (default)\nnightly-2026-10-05-aarch64-apple-darwin\n1.97-aarch64-apple-darwin\n}"'
 stub gotip 'case "$1" in
@@ -102,7 +106,7 @@ run() {
   out="$(cat "$tmp/run.out")"
   if [[ "$rc" -eq 124 ]]; then out="$out"$'\n'"TIMED OUT after ${CASE_TIMEOUT}s"; fi
 }
-BASE=(uname cargo cargo-deny go rustup devcouncil)
+BASE=(uname cargo cargo-deny go make rustup devcouncil)
 HEAVY="OJAS_MAC_HEAVY=$STUBS/mac_heavy.sh"
 check() { # DESCRIPTION CONDITION-EXIT-CODE
   if [[ "$2" -ne 0 ]]; then
@@ -203,7 +207,7 @@ run "$HEAVY" "STUB_TOOLCHAINS=stable-aarch64-apple-darwin (default)\nnightly-aar
 log_has "cargo test --workspace --release" && log_lacks "+nightly"; check "8 dated nightly absent: later gates ran, no nightly cargo" $?
 
 # 9. rustup missing: both rustup gates are not run, with the reason.
-run "$HEAVY" -- uname cargo cargo-deny go gotip devcouncil
+run "$HEAVY" -- uname cargo cargo-deny go make gotip devcouncil
 [[ "$rc" -eq 3 ]] && has "rustup not found" && [[ "$(last)" == *nightly* ]] && [[ "$(last)" == *msrv* ]]; check "9 rustup missing: rc 3, nightly and msrv not run, reason 'rustup not found' (got $rc)" $?
 
 # 10. A failing probe is a failure, not a skip.
@@ -214,9 +218,9 @@ run "$HEAVY" STUB_RUSTUP_FAIL=1 -- "${BASE[@]}" gotip
 run "$HEAVY" STUB_CARGO_FAIL=clippy -- "${BASE[@]}" gotip
 [[ "$rc" -eq 101 ]] && lacks "ci:local" && log_lacks "cargo deny" && log_lacks "cargo test"; check "11 clippy fails: rc 101, no verdict, no later gate (got $rc)" $?
 
-# 12. gotip present: -a on its test.
+# 12. gotip present: runs make -C go GO=gotip test.
 run "$HEAVY" -- "${BASE[@]}" gotip
-log_has "gotip test -a "; check "12 gotip test runs with -a" $?
+log_has "GO=gotip test"; check "12 gotip test runs via make -C go GO=gotip test" $?
 
 # 13. gotip failing is a failure; its rc 3 must not read as not-run.
 run "$HEAVY" STUB_GOTIP_TEST_RC=2 -- "${BASE[@]}" gotip
@@ -226,11 +230,11 @@ run "$HEAVY" STUB_GOTIP_TEST_RC=3 -- "${BASE[@]}" gotip
 run "$HEAVY" STUB_GOTIP_VERSION_FAIL=1 -- "${BASE[@]}" gotip
 [[ "$rc" -eq 3 ]] && has "not downloaded"; check "13c gotip installed but not downloaded: not run, with its message (got $rc)" $?
 
-# 14. Linux: no wrapper, linux .pc, hip checked, no Accelerate.
+# 14. Linux: no wrapper, make -C go test, hip checked, no Accelerate.
 run STUB_UNAME=Linux -- "${BASE[@]}" gotip
 [[ "$rc" -eq 0 ]] && [[ "$(last)" == "ci:local OK" ]]; check "14 Linux: rc 0, ci:local OK (got $rc)" $?
 has "mac_heavy not used" && [[ "$(cnt mac_heavy)" -eq 0 ]]; check "14 Linux: wrapper not used" $?
-grep -q 'PKG_CONFIG_PATH=.*/go/linux$' "$LOG"; check "14 Linux: PKG_CONFIG_PATH ends /go/linux" $?
+log_has "make -C $ROOT/go test"; check "14 Linux: runs make -C go test" $?
 log_has "cargo check -p ojas-hip --all-targets"; check "14 Linux: ojas-hip check ran" $?
 log_lacks "accelerate" && has "accelerate: not applicable" && ! has "INCOMPLETE"; check "14 Linux: accelerate not run, printed not applicable, not a skip" $?
 log_line "cargo doc -p ojas-simd --no-deps" && log_line "rustdocflags[doc -p ojas-simd --no-deps]=-D warnings" && log_lacks "doc -p ojas-simd --no-deps --features"
@@ -238,7 +242,7 @@ check "14 Linux: plain ojas-simd doc ran with -D warnings, no accelerate doc" $?
 log_lacks "script run_paired_test.sh"; check "14 Linux: run_paired_test (Darwin-only) not run" $?
 log_has "script check_skips.sh count linux " && log_lacks "count darwin-gpu"; check "14 Linux: counts the linux profile, not darwin-gpu" $?
 run "$HEAVY" -- "${BASE[@]}" gotip
-grep -q 'PKG_CONFIG_PATH=.*/go$' "$LOG" && ! grep -q 'PKG_CONFIG_PATH=.*/go/linux' "$LOG"; check "14b Darwin: PKG_CONFIG_PATH is go/, not go/linux" $?
+log_has "make -C $ROOT/go test"; check "14b Darwin: runs make -C go test" $?
 run STUB_UNAME=FreeBSD -- "${BASE[@]}" gotip
 [[ "$rc" -eq 1 ]] && has "FreeBSD"; check "14c unsupported OS: rc 1 naming it (got $rc)" $?
 
@@ -275,9 +279,9 @@ run "$HEAVY" -- "${BASE[@]}"
 ls "$tmp/tmpdir"/ojas-ci-local-ran.* >/dev/null 2>&1 && check "19 no sentinel file is left behind" 1 || check "19 no sentinel file is left behind" 0
 ls "$tmp/tmpdir"/ojas-ci-local-test.* >/dev/null 2>&1 && check "19 no test log is left behind" 1 || check "19 no test log is left behind" 0
 
-# 20. Go gate details a mutation run found unpinned.
+# 20. Go gate details: invokes make -C go test without PKG_CONFIG_PATH or -tags gusset_pkgconfig.
 run "$HEAVY" -- "${BASE[@]}" gotip
-log_has "go test -a -tags gusset_pkgconfig -count=1 -timeout 20m ./..."; check "20 ci_local's own go test: -a and -timeout 20m" $?
+log_has "make -C $ROOT/go test" && log_lacks "gusset_pkgconfig"; check "20 ci_local's own go test: make -C go test without pkgconfig" $?
 
 # 21. The watchdog itself: a gate that hangs fails its case (rc 124), the suite does not hang.
 saved_timeout="$CASE_TIMEOUT"

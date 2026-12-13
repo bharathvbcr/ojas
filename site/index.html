@@ -1146,11 +1146,9 @@
 
             <ol class="space-y-5 mb-8">
               <li class="glass-card rounded-2xl p-5">
-                <p class="text-white font-semibold text-sm mb-1">1. Get a checkout of <!--cap:siblings.required_names-->ojas, tessl, and gusset<!--/cap--></p>
+                <p class="text-white font-semibold text-sm mb-1">1. Get a checkout of <!--cap:siblings.required_names-->ojas<!--/cap--></p>
                 <p class="text-xs text-slate-400 mb-3">The Rust workspace sets <span class="font-mono">publish = false</span>; there is no crates.io crate named ojas. Cargo reads every path dependency's manifest on every OS (including <span class="font-mono">tessl</span>, even off macOS), and <span class="font-mono">go/go.mod</span> points <span class="font-mono">gusset</span> at <span class="font-mono">../../../devtools/gusset</span>, so keep this sibling layout:</p>
-                <pre class="term rounded-xl bg-black/70 border border-white/10 p-3 text-slate-200"><!--cap:siblings.quickstart_layout-->code/research/ojas      # this repository
-code/research/tessl     # github.com/bharathvbcr/tessl (required on every OS)
-code/devtools/gusset    # github.com/bharathvbcr/gusset (required on every OS)<!--/cap--></pre>
+                <pre class="term rounded-xl bg-black/70 border border-white/10 p-3 text-slate-200"><!--cap:siblings.quickstart_layout-->code/research/ojas      # this repository<!--/cap--></pre>
               </li>
               <li class="glass-card rounded-2xl p-5">
                 <p class="text-white font-semibold text-sm mb-1">2. Run the Rust suite</p>

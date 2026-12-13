@@ -258,27 +258,5 @@
     }
   ],
   "schema_version": 1,
-  "siblings": [
-    {
-      "checkout_path": "code/devtools/gusset",
-      "declared_by": [
-        "ojas-capi",
-        "ojas-gusset-engine"
-      ],
-      "name": "gusset",
-      "repo": "github.com/bharathvbcr/gusset",
-      "required": true
-    },
-    {
-      "checkout_path": "code/research/tessl",
-      "declared_by": [
-        "ojas-cluster",
-        "ojas-metal",
-        "ojas-qwen35"
-      ],
-      "name": "tessl",
-      "repo": "github.com/bharathvbcr/tessl",
-      "required": true
-    }
-  ]
+  "siblings": []
 }

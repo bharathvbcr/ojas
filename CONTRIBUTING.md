@@ -4,16 +4,14 @@ Thanks for helping. This file covers the checkout layout, how to build and test,
 
 ## Checkout layout
 
-ojas does not build on its own. tessl and gusset must sit at fixed relative paths, and tessl depends back on ojas, so the directory names matter. All three repositories are public:
+ojas builds standalone from a single clone or a linked `git worktree` on Linux and macOS (`tessl` and `gusset` are pinned in `Cargo.toml` and `go/go.mod`):
 
 ```bash
-mkdir -p "$BASE/research" "$BASE/devtools"
-git clone https://github.com/bharathvbcr/ojas.git   "$BASE/research/ojas"
-git clone https://github.com/bharathvbcr/tessl.git  "$BASE/research/tessl"
-git clone https://github.com/bharathvbcr/gusset.git "$BASE/devtools/gusset"
+git clone https://github.com/bharathvbcr/ojas.git
+cd ojas
 ```
 
-`$BASE` is any directory. Run `./scripts/check_siblings.sh` from the ojas checkout to confirm the layout. Build from the primary checkout: a git worktree of ojas cannot resolve the tessl cycle. The README's [Quick start](README.md#quick-start) lists the toolchains (stable Rust at the `rust-version` in `Cargo.toml`, Go, and on macOS Xcode with the Metal toolchain).
+Run `./scripts/check_siblings.sh` (after `cargo fetch --locked` on a fresh machine) to confirm the workspace resolves cleanly. For local co-development across `ojas`, `tessl`, and `gusset`, see the optional `.cargo/config.toml` and `go.work` overrides in the README's [Quick start](README.md#quick-start), which also lists the toolchains (stable Rust at the `rust-version` in `Cargo.toml`, Go, and on macOS Xcode with the Metal toolchain).
 
 ## Build and test
 
@@ -22,9 +20,10 @@ cargo build --workspace
 ./scripts/fmt_check.sh                 # rustfmt over the ojas members only; --fix to apply
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --release --no-fail-fast -- --test-threads=1
+make -C go test                        # builds/stages libgusset.a and runs Go tests
 ```
 
-Do not run `cargo fmt --all`: it also formats tessl and gusset. The Go API is tested from `go/` (see `go/README.md` for the `gusset_pkgconfig` build tag and `PKG_CONFIG_PATH`).
+The Go API is tested via `make -C go test` (see `go/README.md`).
 
 `./scripts/ci_local.sh` runs the same gates as CI on your machine. On macOS it takes the maintainer's machine lock and refuses to run without it; on any other Mac set `OJAS_HEAVY_LOCK=off`, and the run says on its first and last lines that the lock was bypassed.
 

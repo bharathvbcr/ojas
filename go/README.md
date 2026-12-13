@@ -169,17 +169,14 @@ flowchart TD
 ## Compiling & Testing
 
 ```bash
-# 1. Build the umbrella Rust static library archive
-cargo build -p ojas-gusset-engine
-
-# 2. Run the Go tests with pkg-config linking against target/debug/libgusset.a.
-#    -a is required: Go's build cache does not track libgusset.a!
-cd go && PKG_CONFIG_PATH="$PWD" go test -a -tags gusset_pkgconfig -v -count=1 ./...
+# Build ojas-gusset-engine, stage libgusset.a (stripping LLVM bitcode for Go 1.27.4+),
+# and run the Go test suite with archive-hash CGO_CFLAGS cache busting:
+make -C go test
 ```
 
 The tests load `../ojas-capi/tests/fixtures/nano.safetensors`, a checked-in 40 KB nanolab model (2 layers, d 16, vocab 64).
 
-> [!CAUTION]
-> The `-a` flag is **strictly required** for `go test`. Go's build cache does not monitor changes to external static archives (`libgusset.a`), so omitting `-a` may cause tests to link against stale object code.
->
-> On Linux, run with `PKG_CONFIG_PATH="$PWD/linux"` to link standard glibc libraries (`-lgcc_s -lutil -lrt -lpthread -lm -ldl -lc`) instead of Apple macOS frameworks.
+- **Self-contained linking:** `go/ffi.go` declares `#cgo LDFLAGS` for both Linux and macOS, linking against `../target/gusset-stage/libgusset.a`. No `PKG_CONFIG_PATH`, `-tags gusset_pkgconfig`, or sibling `gusset` checkout is required.
+- **Automatic cache busting:** Go's build cache keys a cgo package on the text of its flags rather than the bytes of `libgusset.a`. `go/Makefile` passes the staged archive's SHA-256 prefix in `CGO_CFLAGS` (`-DOJAS_ENGINE_SHA=...`), so rebuilding `ojas-gusset-engine` invalidates Go's cache automatically without `-a`. (If you run a bare `go test ./...` directly after rebuilding the archive, pass `-count=1 -a`.)
+- **Synchronized gusset pin:** `go/go.mod` requires `github.com/bharathvbcr/gusset v0.0.3`, matching the pinned commit in the root `Cargo.toml` (`[workspace.dependencies]`). Gusset verifies ABI agreement between the Go module and `libgusset.a` at startup; move both pins together.
+- **Local co-development:** To test unreleased local `gusset` changes without modifying `go/go.mod`, add an untracked `go.work` (`go work init ./go /path/to/gusset`) alongside a local Cargo `[patch."https://github.com/bharathvbcr/gusset"]` override.

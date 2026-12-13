@@ -31,17 +31,24 @@ edition = "2021"
 license = "MIT OR Apache-2.0"
 # MSRV is 1.100 (owner override, 2026-11-12). It was 1.97, gusset's floor; gusset
 # itself and tessl moved to 1.100 in the same change, and tessl's own floor must not
-# sit below this one because it path-depends on ojas-core and ojas-io. wgpu 30.0.1
+# sit below this one because it depends on ojas-core and ojas-io. wgpu 30.0.1
 # declares rust-version = "1.87.0", which this floor also covers. Do not lower this
 # field below gusset's rust-version.
 rust-version = "1.100"
 publish = false
 
-# tessl main names ojas-core and ojas-io as versioned crates.io dependencies
-# (ojas-metal path-depends on ../../tessl, and cargo reads that manifest on every
-# platform). Neither crate is published, and inside this workspace the one true
-# copy is the path crate, so point both at it. An older tessl that path-depends
-# on them simply leaves this patch unused.
+[workspace.dependencies]
+# Pinned Git revisions so a single clone or linked git worktree resolves without
+# sibling checkouts. For local co-development, override in an untracked
+# .cargo/config.toml via [patch."https://github.com/bharathvbcr/<repo>"].
+tessl = { git = "https://github.com/bharathvbcr/tessl", rev = "61b7229f1d1bbc6cebbe1541c83ef55c31ff50fe" }
+# Keep synchronized with the gusset version in go/go.mod (v0.0.3): gusset checks
+# ABI agreement between the Go module and libgusset.a at startup.
+gusset = { git = "https://github.com/bharathvbcr/gusset", rev = "ffae8aa4577cdc3a8b21e0e4d67e282001c19dfd" }
+
+# tessl names ojas-core and ojas-io as versioned crates.io dependencies.
+# Neither crate is published, and inside this workspace (or a linked worktree)
+# the one true copy is the local path crate, so point both at it.
 [patch.crates-io]
 ojas-core = { path = "ojas-core" }
 ojas-io = { path = "ojas-io" }

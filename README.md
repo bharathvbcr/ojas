@@ -30,7 +30,7 @@ ojas serves as the central framework within a **modular compute ecosystem**:
 ojas pairs a compile-time safe Rust engine with an in-process Go API via `gusset`, zero-copy tensor views, reverse-mode automatic differentiation, and strict memory budgeting.
 
 > [!TIP]
-> **Setting up a checkout?** ojas does not build alone: tessl and gusset must sit beside it at fixed relative paths, on every OS. [Quick start](#quick-start) has the layout, the toolchains and a copy-paste [agent set-up prompt](#agent-set-up-prompt).
+> **Setting up a checkout?** Clone `ojas` into any directory (or open a linked `git worktree`) and run `cargo test` or `make -C go test` directly — `tessl` and `gusset` are pinned as Git/Go dependencies with no sibling checkouts required. [Quick start](#quick-start) has the toolchains, standalone build commands, and optional local co-development overrides.
 
 ### Key Architectural Guarantees
 - **Bit-Identical Reproducibility:** Single-threaded-order, index-increasing accumulation under `Numerics::Exact` guarantees bit-identical results across thread counts, worker scheduling, and machines.
@@ -463,25 +463,32 @@ The dropped scaffold crates `ojas-nn`, `ojas-optim` and `ojas-engine` are gone; 
 
 ### Checkout layout
 
-ojas path-depends on two sibling repositories, and one of them path-depends back on ojas, so the directories must sit at these relative positions and keep these names. `$BASE` is any directory you choose; CI uses the same shape under `$GITHUB_WORKSPACE/code` (`.github/workflows/test.yml:3-14`).
-
-| Path | Repository | Needed for |
-| :--- | :--- | :--- |
-| `$BASE/research/ojas` | [bharathvbcr/ojas](https://github.com/bharathvbcr/ojas) | this workspace |
-| `$BASE/research/tessl` | [bharathvbcr/tessl](https://github.com/bharathvbcr/tessl) | every build, on every OS. `ojas-metal`, `ojas-qwen35` and `ojas-cluster` declare `path = "../../tessl"`, and cargo reads that manifest to resolve the workspace even where tessl itself does not compile (it builds only on macOS). tessl in turn names `ojas-core` and `ojas-io` as versioned crates.io dependencies (older tessl: paths `../ojas/ojas-core` and `../ojas/ojas-io`); the root `Cargo.toml` `[patch.crates-io]` points both at this workspace, since neither is published. |
-| `$BASE/devtools/gusset` | [bharathvbcr/gusset](https://github.com/bharathvbcr/gusset) | every build, on every OS. `ojas-capi` and `ojas-gusset-engine` depend on `../../../devtools/gusset/crates/gusset`; `go/go.mod` (`replace`) and `go/gusset.pc` point at the same checkout. |
-| `$BASE/research/sparsl` | [bharathvbcr/sparsl](https://github.com/bharathvbcr/sparsl) | optional. No ojas manifest depends on it; clone it only to work on the sparse extension. |
-
-All three required repositories are public. The checkout directory must be named `ojas`, with `tessl` beside it and `gusset` at `../../devtools/gusset` from it, because tessl depends back on `../ojas`:
+ojas builds standalone from a single repository clone or a linked `git worktree` on both Linux and macOS. `Cargo.toml` pins `tessl` and `gusset` by Git commit revision in `[workspace.dependencies]` (with `[patch.crates-io]` pointing `ojas-core` and `ojas-io` at the active checkout), and `go/go.mod` requires the matching `github.com/bharathvbcr/gusset` module version with no `replace` directive:
 
 ```bash
-mkdir -p "$BASE/research" "$BASE/devtools"
-git clone https://github.com/bharathvbcr/ojas.git   "$BASE/research/ojas"
-git clone https://github.com/bharathvbcr/tessl.git  "$BASE/research/tessl"
-git clone https://github.com/bharathvbcr/gusset.git "$BASE/devtools/gusset"
+git clone https://github.com/bharathvbcr/ojas.git
+cd ojas
+cargo check --workspace
 ```
 
-`./scripts/check_siblings.sh` checks this layout, resolves every path dependency, reports each sibling's branch and dirty state, and runs `cargo metadata --locked --offline`. Run it from the primary checkout: ojas cannot be built from a git worktree, because the ojas and tessl paths form a cycle (the script prints the details). tessl carries the mirror check at `tessl/scripts/check_siblings.sh`.
+`./scripts/check_siblings.sh` verifies all tracked path dependencies resolve and runs `cargo metadata --locked --offline` (in either a primary checkout or a linked `git worktree`).
+
+#### Optional local co-development overrides
+
+When editing `ojas`, `tessl`, and `gusset` together locally before pushing commits, point Cargo and Go at your local checkouts without modifying tracked manifests:
+
+- **Cargo:** create an untracked `.cargo/config.toml` in a parent directory (or pass `--config`) overriding the pinned Git sources:
+  ```toml
+  [patch."https://github.com/bharathvbcr/tessl"]
+  tessl = { path = "/path/to/tessl" }
+
+  [patch."https://github.com/bharathvbcr/gusset"]
+  gusset = { path = "/path/to/gusset/crates/gusset" }
+  ```
+- **Go:** create an untracked `go.work` (already in `.gitignore`):
+  ```bash
+  go work init ./go /path/to/gusset
+  ```
 
 ### Toolchains
 
@@ -494,14 +501,9 @@ git clone https://github.com/bharathvbcr/gusset.git "$BASE/devtools/gusset"
 ### Set up by hand
 
 ```bash
-BASE=~/Code   # any directory
-mkdir -p "$BASE/research" "$BASE/devtools"
-git clone https://github.com/bharathvbcr/ojas.git   "$BASE/research/ojas"
-git clone https://github.com/bharathvbcr/tessl.git  "$BASE/research/tessl"
-git clone https://github.com/bharathvbcr/gusset.git "$BASE/devtools/gusset"
-git clone https://github.com/bharathvbcr/sparsl.git "$BASE/research/sparsl"   # optional
-
-cd "$BASE/research/ojas"
+git clone https://github.com/bharathvbcr/ojas.git
+cd ojas
+cargo fetch --locked
 ./scripts/check_siblings.sh        # must end with "==> siblings ok"
 cargo clippy --workspace --all-targets -- -D warnings
 ```
@@ -510,27 +512,19 @@ Then run the tests in [Verification & Test Commands](#verification--test-command
 
 ### Agent set-up prompt
 
-Paste this into a coding agent (Claude Code, Codex, Cursor and the like), started either inside an existing ojas checkout or in an empty directory that should become `$BASE`. It stops after the layout check and clippy; the full test suites (CI gives them 60 to 90 minutes) run only when you ask.
+Paste this into a coding agent (Claude Code, Codex, Cursor and the like), started either inside an existing ojas checkout or in an empty directory. It stops after the workspace check and clippy; the full test suites (CI gives them 60 to 90 minutes) run only when you ask.
 
 ```text
-Set up the ojas workspace and the sibling repositories it builds against. Run every
-command yourself, and report what passed and what failed with the actual output.
-Do not guess a path, version or command: read it from the files named below.
+Set up the ojas workspace. Run every command yourself, and report what passed and
+what failed with the actual output. Do not guess a path, version or command: read
+it from the files named below.
 
-1. Layout. Find BASE first. If the current directory is inside an ojas checkout
-   (`git rev-parse --show-toplevel` is a directory named ojas whose Cargo.toml lists
-   ojas-core), BASE is two levels above that root. Otherwise BASE is the current
-   directory. Tell me the BASE you resolved and wait for my yes before cloning.
-   These relative positions are fixed by the Cargo manifests, ojas/go/go.mod and
-   ojas/go/gusset.pc, so keep the names exactly:
-     BASE/research/ojas     https://github.com/bharathvbcr/ojas.git    required
-     BASE/research/tessl    https://github.com/bharathvbcr/tessl.git   required on every OS
-     BASE/devtools/gusset   https://github.com/bharathvbcr/gusset.git  required on every OS
-     BASE/research/sparsl   https://github.com/bharathvbcr/sparsl.git  optional (no ojas build uses it)
-   Clone only what is missing. If a repository already exists, do not re-clone, reset,
-   pull or switch its branch: report its branch, HEAD and whether it has uncommitted work.
-   tessl and gusset are needed even on Linux because cargo reads every path dependency's
-   manifest before it builds anything, and tessl depends back on ojas-core and ojas-io (resolved through the root Cargo.toml [patch.crates-io]).
+1. Checkout. If the current directory is not already inside an ojas checkout
+   (`git rev-parse --show-toplevel` whose Cargo.toml lists ojas-core), clone
+   https://github.com/bharathvbcr/ojas.git. No sibling checkouts of tessl or
+   gusset are required: Cargo.toml pins both by Git revision and go/go.mod
+   requires the matching gusset Go module version. Linked git worktrees are
+   supported.
 
 2. Toolchains. Check and report each version:
    - rustc/cargo stable, at least rust-version in ojas/Cargo.toml; clippy and rustfmt.
@@ -540,16 +534,15 @@ Do not guess a path, version or command: read it from the files named below.
    - Linux only: mesa-vulkan-drivers and libvulkan1 for the wgpu tests.
    Install nothing system-wide without asking me first.
 
-3. Layout check, from BASE/research/ojas (the primary checkout, never a git worktree):
+3. Workspace check, from the ojas root (primary checkout or linked worktree):
+     cargo fetch --locked
      ./scripts/check_siblings.sh
-   It must end with "==> siblings ok". If it fails, fix the layout it names; do not
-   edit Cargo.toml paths to make it pass. If you will change tessl, also run
-   BASE/research/tessl/scripts/check_siblings.sh.
+   It must end with "==> siblings ok".
 
 4. Read before changing anything: ojas/AGENTS.md (invariants, commands, MSRV, docs and
-   site rules), plus AGENTS.md in tessl, gusset or sparsl for any repository you touch.
+   site rules).
 
-5. Build, from BASE/research/ojas. This is the last set-up step:
+5. Build, from the ojas root. This is the last set-up step:
      cargo clippy --workspace --all-targets -- -D warnings
    Run the test suites below only when I ask (each takes tens of minutes):
      macOS with a Metal 4 GPU:
@@ -558,15 +551,12 @@ Do not guess a path, version or command: read it from the files named below.
        OJAS_ALLOW_NO_GPU=1 cargo test --workspace --release --exclude ojas-metal --no-fail-fast -- --test-threads=1
      Linux without a GPU (what the Linux CI job runs):
        OJAS_WGPU_ALLOW_CPU_ADAPTER=1 cargo test --workspace --release --no-fail-fast -- --test-threads=1
-   Go bindings (the -a flag is required: Go's cache does not track libgusset.a):
-     cargo build -p ojas-gusset-engine
-     cd go && PKG_CONFIG_PATH="$PWD" go test -a -tags gusset_pkgconfig -count=1 -timeout 15m ./...
-     (on Linux use PKG_CONFIG_PATH="$PWD/linux")
+   Go bindings (builds and stages libgusset.a and busts Go's cache via archive hash):
+     make -C go test
    Every SKIP line is a test that did not run; count and report them separately.
 
 6. Rules for any change you make afterwards:
-   - Format with ./scripts/fmt_check.sh (--fix to apply), never `cargo fmt --all`,
-     which reformats tessl and gusset too.
+   - Format with ./scripts/fmt_check.sh (--fix to apply).
    - After editing docs/*.md or any README, run `go run scripts/sitegen/main.go`, then
      `go run scripts/sitegen/main.go -check`. Never hand-edit site/.
    - Test counts in README.md and docs/status.md come from docs/data/test-runs.json.
@@ -574,7 +564,7 @@ Do not guess a path, version or command: read it from the files named below.
      budgets refuse and never clamp, shapes are validated in ojas-core first.
    - Ask before adding a dependency.
 
-7. Report: each repository's path, branch, HEAD and dirty state; tool versions; the
+7. Report: repository path, branch, HEAD and dirty state; tool versions; the
    check_siblings.sh result; and for each build or test command you ran its pass, fail,
    ignored and SKIP counts, with any failure output verbatim. Name anything you skipped
    and why.
@@ -584,7 +574,7 @@ Do not guess a path, version or command: read it from the files named below.
 
 ## Verification & Test Commands
 
-The per-crate command below is how the counts above were produced (see `docs/data/test-runs.json`). CI gates on `cargo clippy --workspace --all-targets -- -D warnings` and `./scripts/fmt_check.sh` (use it, not `cargo fmt --all`, which also formats the tessl and gusset path dependencies). Every command needs the sibling checkouts from [Quick start](#quick-start) on every OS. The real Metal tests need macOS with a Metal 4 GPU; `ojas-qwen35` is empty off macOS.
+The per-crate command below is how the counts above were produced (see `docs/data/test-runs.json`). CI gates on `cargo clippy --workspace --all-targets -- -D warnings` and `./scripts/fmt_check.sh`. Every command runs from a single standalone clone of `ojas` on Linux or macOS. The real Metal tests need macOS with a Metal 4 GPU; `ojas-qwen35` is empty off macOS.
 
 ```bash
 # Run one crate's suite in release mode (how docs/status.md counts are taken)
@@ -597,15 +587,12 @@ cargo test --workspace --release -- --test-threads=1
 ### In-Process Go Client Tests
 
 ```bash
-# 1. Build the umbrella Rust static library archive
-cargo build -p ojas-gusset-engine
-
-# 2. Run the Go tests with pkg-config linking against target/debug/libgusset.a
-cd go && PKG_CONFIG_PATH="$PWD" go test -a -tags gusset_pkgconfig -count=1 -timeout 15m ./...
+# Builds ojas-gusset-engine, stages libgusset.a, and runs go test with archive-hash cache busting
+make -C go test
 ```
 
-> [!CAUTION]
-> The `-a` flag is **mandatory** when testing Go bindings because Go's build cache does not monitor changes to `libgusset.a`. `go/gusset.pc` links Apple frameworks; on Linux systems use `PKG_CONFIG_PATH="$PWD/linux"`.
+> [!NOTE]
+> `go/ffi.go` carries self-contained `#cgo LDFLAGS` for both Linux and macOS, and `go/Makefile` hashes the staged `libgusset.a` into `CGO_CFLAGS`. No `PKG_CONFIG_PATH`, `-tags gusset_pkgconfig`, or manual `-a` flag is needed.
 
 ---
 

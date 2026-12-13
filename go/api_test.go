@@ -986,36 +986,33 @@ func TestCancelledContextIsAContextError(t *testing.T) {
 	}
 }
 
-func TestPkgconfigNamesAppleFrameworks(t *testing.T) {
-	for _, path := range []string{"gusset.pc", "release/gusset.pc"} {
-		body, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatal(err)
+func TestCgoDirectivesNamePlatformLibs(t *testing.T) {
+	body, err := os.ReadFile("ffi.go")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var commonLine, darwinLine, linuxLine string
+	for _, line := range strings.Split(string(body), "\n") {
+		trimmed := strings.TrimSpace(line)
+		switch {
+		case strings.HasPrefix(trimmed, "#cgo LDFLAGS:"):
+			commonLine = trimmed
+		case strings.HasPrefix(trimmed, "#cgo darwin LDFLAGS:"):
+			darwinLine = trimmed
+		case strings.HasPrefix(trimmed, "#cgo linux LDFLAGS:"):
+			linuxLine = trimmed
 		}
-		text := string(body)
-		for _, fragment := range []string{"-framework Metal", "-framework Foundation", "-framework QuartzCore", "-framework CoreFoundation", "-framework CoreGraphics", "-framework Accelerate", "-framework AudioToolbox", "-framework AVFoundation", "-framework CoreMedia", "-framework CoreVideo", "-framework ImageIO", "-framework VideoToolbox", "-lobjc"} {
-			if !strings.Contains(text, fragment) {
-				t.Fatalf("%s missing %s", path, fragment)
-			}
+	}
+	if !strings.Contains(commonLine, "-L${SRCDIR}/../target/gusset-stage") || !strings.Contains(commonLine, "-lgusset") {
+		t.Fatalf("ffi.go #cgo LDFLAGS must link staged libgusset: %q", commonLine)
+	}
+	for _, fragment := range []string{"-framework Metal", "-framework Foundation", "-framework QuartzCore", "-framework CoreFoundation", "-framework CoreGraphics", "-framework Accelerate", "-framework AudioToolbox", "-framework AVFoundation", "-framework CoreMedia", "-framework CoreVideo", "-framework ImageIO", "-framework VideoToolbox", "-lobjc"} {
+		if !strings.Contains(darwinLine, fragment) {
+			t.Fatalf("ffi.go #cgo darwin LDFLAGS missing %s: %q", fragment, darwinLine)
 		}
 	}
-	debug, err := os.ReadFile("gusset.pc")
-	if err != nil {
-		t.Fatal(err)
-	}
-	release, err := os.ReadFile("release/gusset.pc")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(debug), "target/debug") || !strings.Contains(string(release), "target/release") {
-		t.Fatal("pc files do not name distinct profiles")
-	}
-	linux, err := os.ReadFile("linux/gusset.pc")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if strings.Contains(string(linux), "-framework") || !strings.Contains(string(linux), "target/debug") || !strings.Contains(string(linux), "-lgusset") {
-		t.Fatalf("linux/gusset.pc must link target/debug libgusset without Apple frameworks:\n%s", linux)
+	if linuxLine == "" || strings.Contains(linuxLine, "-framework") || !strings.Contains(linuxLine, "-lpthread") {
+		t.Fatalf("ffi.go #cgo linux LDFLAGS must link Linux system libs without Apple frameworks: %q", linuxLine)
 	}
 }
 

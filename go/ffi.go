@@ -1,6 +1,16 @@
 package ojas
 
 /*
+// Link the umbrella Rust staticlib (ojas-gusset-engine -> libgusset.a), staged
+// by `make -C go engine` into ../target/gusset-stage with LLVM bitcode sections
+// stripped so Go 1.27.4+'s cgo flag check accepts the -L directory.
+//
+// Go's build cache keys a cgo package on the text of its flags, not on the
+// bytes of the archive they name. go/Makefile hashes the staged archive into
+// CGO_CFLAGS so rebuilding libgusset.a automatically invalidates the cache.
+#cgo LDFLAGS: -L${SRCDIR}/../target/gusset-stage -lgusset
+#cgo darwin LDFLAGS: -lpthread -lm -ldl -lobjc -framework Metal -framework Foundation -framework QuartzCore -framework CoreFoundation -framework CoreGraphics -framework Accelerate -framework AudioToolbox -framework AVFoundation -framework CoreMedia -framework CoreVideo -framework ImageIO -framework VideoToolbox
+#cgo linux LDFLAGS: -lgcc_s -lutil -lrt -lpthread -lm -ldl -lc
 #cgo noescape ojas_engine_init
 #cgo nocallback ojas_engine_init
 #cgo noescape ojas_engine_reset

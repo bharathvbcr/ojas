@@ -4,7 +4,7 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>ojas-gusset-engine · ojas reference</title>
-  <meta name="description" content="ojas-gusset-engine compiles the umbrella staticlib archive (libgusset.a) consumed by the Go client package (github.com/bharathvbcr/ojas/go) via CGO and pkg-config.">
+  <meta name="description" content="ojas-gusset-engine compiles the umbrella staticlib archive (libgusset.a) consumed by the Go client package (github.com/bharathvbcr/ojas/go) via self-contained CGO linker flags.">
   <meta name="keywords" content="ojas, ojas-gusset-engine, rust deep learning, machine learning, pytorch alternative, neural network, autograd, tensors, metal, wgpu">
   <meta name="author" content="Bharath Chandra Vaddaram">
   <meta name="robots" content="index, follow">
@@ -14,7 +14,7 @@
   <meta property="og:site_name" content="ojas">
   <meta property="og:url" content="https://ojas.vbcr.dev/reference/crate-ojas-gusset-engine.html">
   <meta property="og:title" content="ojas-gusset-engine · ojas reference">
-  <meta property="og:description" content="ojas-gusset-engine compiles the umbrella staticlib archive (libgusset.a) consumed by the Go client package (github.com/bharathvbcr/ojas/go) via CGO and pkg-config.">
+  <meta property="og:description" content="ojas-gusset-engine compiles the umbrella staticlib archive (libgusset.a) consumed by the Go client package (github.com/bharathvbcr/ojas/go) via self-contained CGO linker flags.">
   <meta property="og:image" content="https://ojas.vbcr.dev/assets/ojas-og.png">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
@@ -22,7 +22,7 @@
   <meta property="og:locale" content="en_US">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="ojas-gusset-engine · ojas reference">
-  <meta name="twitter:description" content="ojas-gusset-engine compiles the umbrella staticlib archive (libgusset.a) consumed by the Go client package (github.com/bharathvbcr/ojas/go) via CGO and pkg-config.">
+  <meta name="twitter:description" content="ojas-gusset-engine compiles the umbrella staticlib archive (libgusset.a) consumed by the Go client package (github.com/bharathvbcr/ojas/go) via self-contained CGO linker flags.">
   <meta name="twitter:image" content="https://ojas.vbcr.dev/assets/ojas-og.png">
   <meta name="twitter:image:alt" content="ojas-gusset-engine · ojas reference">
   <link rel="icon" href="../assets/favicon-32.png" type="image/png" sizes="32x32">
@@ -41,7 +41,7 @@
     "@context": "https://schema.org",
     "@type": "TechArticle",
     "headline": "ojas-gusset-engine · ojas reference",
-    "description": "ojas-gusset-engine compiles the umbrella staticlib archive (libgusset.a) consumed by the Go client package (github.com/bharathvbcr/ojas/go) via CGO and pkg-config.",
+    "description": "ojas-gusset-engine compiles the umbrella staticlib archive (libgusset.a) consumed by the Go client package (github.com/bharathvbcr/ojas/go) via self-contained CGO linker flags.",
     "url": "https://ojas.vbcr.dev/reference/crate-ojas-gusset-engine.html",
     "image": "https://ojas.vbcr.dev/assets/ojas-og.png",
     "author": {
@@ -172,53 +172,38 @@
       <p class="ref-crumb"><a href="./">Reference</a> / Crates</p>
       <article class="prose-ojas">
 <h1 id="ojas-gusset-engine">ojas-gusset-engine <a class="anchor" href="#ojas-gusset-engine" aria-label="Link to this section">#</a></h1>
-<p><code>ojas-gusset-engine</code> compiles the umbrella <code>staticlib</code> archive (<code>libgusset.a</code>) consumed by the Go client package (<code>github.com/bharathvbcr/ojas/go</code>) via CGO and <code>pkg-config</code>.</p>
+<p><code>ojas-gusset-engine</code> compiles the umbrella <code>staticlib</code> archive (<code>libgusset.a</code>) consumed by the Go client package (<code>github.com/bharathvbcr/ojas/go</code>) via self-contained CGO linker flags.</p>
 <hr>
 <h2 id="build--linking-pipeline">Build &amp; Linking Pipeline <a class="anchor" href="#build--linking-pipeline" aria-label="Link to this section">#</a></h2>
 <figure class="diagram" aria-labelledby="diagram-1-title"><pre class="mermaid">flowchart TD
     accTitle: ojas-gusset-engine static library build and Go CGO linking pipeline
-    accDescr: Follows Rust crates compiling into the libgusset.a staticlib archive, wiring platform linker flags through macOS or Linux pkg-config files, and linking into Go tests via CGO.
+    accDescr: Follows Rust crates compiling into the libgusset.a staticlib archive, staging it with LLVM bitcode stripped, and linking into Go tests via self-contained CGO LDFLAGS.
     subgraph CargoStack[&#34;Rust Compilation Stack&#34;]
         Crates[&#34;ojas-capi and the crates it links: ojas-core, ojas-cpu, ojas-data, ojas-device, ojas-infer, ojas-io, ojas-model, ojas-wgpu, ojas-metal (macOS)&#34;]
         Engine[&#34;ojas-gusset-engine (crate-type = [&#39;staticlib&#39;])&#34;]
-        Build[&#34;cargo build -p ojas-gusset-engine [--release]&#34;]
-        Archive[&#34;target/[debug|release]/libgusset.a&#34;]
+        Build[&#34;make -C go engine (cargo build --locked -p ojas-gusset-engine)&#34;]
+        Archive[&#34;target/gusset-stage/libgusset.a (LLVM bitcode stripped)&#34;]
     end
 
-    subgraph LinkConfig[&#34;pkg-config Wiring&#34;]
-        PCMac[&#34;go/gusset.pc (macOS: -lobjc and frameworks incl. Metal, Accelerate, Foundation)&#34;]
-        PCLinux[&#34;go/linux/gusset.pc (Linux system libs: -lgcc_s -lutil -lrt -lpthread -lm -ldl -lc)&#34;]
+    subgraph LinkConfig[&#34;Self-Contained CGO Directives (go/ffi.go)&#34;]
+        CgoMac[&#34;#cgo darwin LDFLAGS: -lobjc and Apple frameworks&#34;]
+        CgoLinux[&#34;#cgo linux LDFLAGS: -lgcc_s -lutil -lrt -lpthread -lm -ldl -lc&#34;]
     end
 
     subgraph GoBuild[&#34;Go CGO Integration&#34;]
-        GoTest[&#34;go test -a -tags gusset_pkgconfig ./...&#34;]
+        GoTest[&#34;make -C go test (CGO_CFLAGS=-DOJAS_ENGINE_SHA=...)&#34;]
     end
 
     Crates --&gt; Engine
     Engine --&gt; Build
     Build --&gt; Archive
-    Archive --&gt; PCMac
-    Archive --&gt; PCLinux
-    PCMac --&gt; GoTest
-    PCLinux --&gt; GoTest</pre><figcaption id="diagram-1-title">ojas-gusset-engine static library build and Go CGO linking pipeline</figcaption></figure>
-<hr>
-<h2 id="pkg-config-specification-gogussetpc">Pkg-Config Specification (<code>go/gusset.pc</code>) <a class="anchor" href="#pkg-config-specification-gogussetpc" aria-label="Link to this section">#</a></h2>
-<div class="code"><span class="code-lang">ini</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>prefix=${pcfiledir}/..
-libdir=${prefix}/target/debug
-includedir=${pcfiledir}/../../../devtools/gusset/internal/ffi
-
-Name: gusset
-Description: ojas umbrella staticlib (libgusset.a)
-Version: 0.0.2
-Libs: -L${libdir} -lgusset -lpthread -lm -ldl -lobjc -framework Metal -framework Foundation -framework QuartzCore -framework CoreFoundation -framework CoreGraphics -framework Accelerate -framework AudioToolbox -framework AVFoundation -framework CoreMedia -framework CoreVideo -framework ImageIO -framework VideoToolbox
-Cflags: -I${includedir}</code></pre></div>
+    Archive --&gt; CgoMac
+    Archive --&gt; CgoLinux
+    CgoMac --&gt; GoTest
+    CgoLinux --&gt; GoTest</pre><figcaption id="diagram-1-title">ojas-gusset-engine static library build and Go CGO linking pipeline</figcaption></figure>
 <hr>
 <h2 id="compilation-invariants--reminders">Compilation Invariants &amp; Reminders <a class="anchor" href="#compilation-invariants--reminders" aria-label="Link to this section">#</a></h2>
-<aside class="alert alert-caution"><p class="alert-title">Caution</p><p><strong>Go Build Cache Invalidation:</strong> Go&#39;s build caching mechanism does not monitor changes to externally built C/Rust archives like <code>libgusset.a</code>. When rebuilding <code>ojas-gusset-engine</code>, <strong>always run <code>go test</code> with the <code>-a</code> flag</strong> (force recompile) to avoid linking against stale object files:</p>
-<div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>cargo build -p ojas-gusset-engine
-cd go &amp;&amp; PKG_CONFIG_PATH=&#34;$PWD&#34; go test -a -tags gusset_pkgconfig -v -count=1 ./...</code></pre></div>
-</aside>
-<aside class="alert alert-note"><p class="alert-title">Note</p><p>On Linux machines, point <code>PKG_CONFIG_PATH</code> to <code>go/linux</code> so that macOS-specific frameworks (<code>-framework Accelerate</code>, <code>-framework Metal</code>) are omitted in favor of standard Linux runtime libraries.</p>
+<aside class="alert alert-note"><p class="alert-title">Note</p><p><strong>Go Build Cache Invalidation &amp; LTO Stripping:</strong> <code>make -C go test</code> builds <code>ojas-gusset-engine</code>, strips embedded LLVM bitcode sections via <code>go/stage_archive.sh</code> into <code>target/gusset-stage/libgusset.a</code> (required by Go 1.27.4+&#39;s cgo LTO check), and passes the archive&#39;s SHA-256 prefix in <code>CGO_CFLAGS</code> so Go automatically relinks when <code>libgusset.a</code> changes without <code>-a</code>, <code>PKG_CONFIG_PATH</code>, or <code>-tags gusset_pkgconfig</code>.</p>
 </aside>
       </article>
       <p class="ref-source">Rendered from <a href="https://github.com/bharathvbcr/ojas/blob/main/ojas-gusset-engine/README.md" rel="noopener"><code>ojas-gusset-engine/README.md</code></a>. If this page and the repository disagree, the repository wins.</p>
@@ -229,7 +214,6 @@ cd go &amp;&amp; PKG_CONFIG_PATH=&#34;$PWD&#34; go test -a -tags gusset_pkgconfi
     </main>
     <nav class="ref-toc" aria-label="On this page"><p>On this page</p><ol>
 <li><a href="#build--linking-pipeline">Build &amp; Linking Pipeline</a></li>
-<li><a href="#pkg-config-specification-gogussetpc">Pkg-Config Specification (go/gusset.pc)</a></li>
 <li><a href="#compilation-invariants--reminders">Compilation Invariants &amp; Reminders</a></li>
 </ol></nav>
   </div>

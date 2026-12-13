@@ -30,10 +30,8 @@ if ! version="$(gotip version 2>&1)"; then
   not_run "gotip is installed but 'gotip version' failed (run 'gotip download'): $version"
 fi
 
-# go/ holds the Darwin .pc; go/linux holds the Linux one (test.yml does the same).
 case "$(uname -s)" in
-  Darwin) pc_dir="$ROOT/go" ;;
-  Linux) pc_dir="$ROOT/go/linux" ;;
+  Darwin|Linux) ;;
   *)
     echo "ERROR: gotip.sh supports Darwin and Linux, not $(uname -s)" >&2
     exit 1
@@ -45,9 +43,7 @@ run() {
   echo "==> gotip $version"
   cd "$ROOT" || return 1
   cargo build --offline -p ojas-gusset-engine || return $?
-  cd "$ROOT/go" || return 1
-  # -a: the go/README.md calls rebuilding every package strictly required.
-  PKG_CONFIG_PATH="$pc_dir" gotip test -a -tags gusset_pkgconfig -count=1 -timeout 20m ./... || return $?
+  make -C "$ROOT/go" GO=gotip test || return $?
 }
 
 rc=0
