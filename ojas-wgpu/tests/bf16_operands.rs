@@ -35,8 +35,9 @@ fn wgpu_keeps_the_bf16_operand_contract() {
     eprintln!("wgpu: {r:?}");
     assert_eq!(r.mixed_calls, 2 * (2 * 10 + 2 * 38));
     assert!(!r.table_lane);
+    assert!(!r.pointwise_lane);
     assert!(r.sdpa_window);
-    // The CPU's 2 + 14, plus the three Bf16 tables.
+    // The 2 + 11 always-refused calls, the 3 pointwise/RoPE/movement ops, plus the 3 Bf16 tables.
     assert_eq!(r.refusals, 2 + 14 + 3);
     assert_eq!(r.non_finite, 2 * 5 + 2 * 8);
 }

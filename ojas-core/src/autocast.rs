@@ -610,7 +610,10 @@ impl<B: Backend> Autocast<B> {
     fn prep<'a>(&self, tensor: &'a Tensor) -> Result<Operand<'a>, OjasError> {
         let on = self.region()?;
         if tensor.dtype() == DType::Bf16 {
-            return Ok(Operand::Rounded(self.to_f32(tensor)?));
+            if on || tensor.compute_tag() == COMPUTE_BF16 {
+                return Ok(Operand::Rounded(self.to_f32(tensor)?));
+            }
+            return Ok(Operand::Same(tensor));
         }
         if !on || tensor.compute_tag() == COMPUTE_BF16 {
             return Ok(Operand::Same(tensor));
@@ -619,10 +622,14 @@ impl<B: Backend> Autocast<B> {
     }
 
     /// Widen a `DType::Bf16` tensor to `DType::F32` via `to_f32` before an
-    /// F32-only op (norms, reductions, losses, or mixed-dtype fallback).
-    /// Zero-cost pass-through when `tensor` is already `F32` (or non-`Bf16`).
+    /// F32-only op (norms, reductions, losses, or mixed-dtype fallback) when
+    /// inside an autocast region or when the tensor carries `COMPUTE_BF16`
+    /// from an earlier autocast region (e.g. saved for backward). Outside a
+    /// region, raw user `Bf16` tensors pass through unchanged so `Autocast`
+    /// preserves the inner backend's dtype contract.
     fn widen_if_bf16<'a>(&self, tensor: &'a Tensor) -> Result<Operand<'a>, OjasError> {
-        if tensor.dtype() == DType::Bf16 {
+        let on = self.region()?;
+        if tensor.dtype() == DType::Bf16 && (on || tensor.compute_tag() == COMPUTE_BF16) {
             Ok(Operand::Rounded(self.to_f32(tensor)?))
         } else {
             Ok(Operand::Same(tensor))
@@ -1060,8 +1067,15 @@ impl<B: Backend> BackendFloat for Autocast<B> {
         } else {
             inputs.to_vec()
         };
+        let on = self.region()?;
         let out = self.inner.concat(&refs, axis)?;
-        let all_bf16 = inputs.iter().all(|t| Self::is_bf16_tagged(t));
+        let all_bf16 = inputs.iter().all(|t| {
+            if on {
+                Self::is_bf16_tagged(t)
+            } else {
+                t.compute_tag() == COMPUTE_BF16
+            }
+        });
         out.set_compute_tag(if all_bf16 { COMPUTE_BF16 } else { COMPUTE_F32 });
         Ok(out)
     }
