@@ -562,8 +562,8 @@ version = "0.1.0"
 dependencies = [
  "ojas-core",
  "ojas-cpu",
- "ojas-kernels",
  "ojas-metal",
+ "ojas-rng",
  "ojas-test-support",
  "ojas-wgpu",
 ]
@@ -590,6 +590,7 @@ name = "ojas-cluster"
 version = "0.1.0"
 dependencies = [
  "ojas-core",
+ "ojas-rng",
  "ojas-simd",
  "ojas-test-support",
  "tessl",
@@ -599,6 +600,7 @@ dependencies = [
 name = "ojas-core"
 version = "0.1.0"
 dependencies = [
+ "ojas-rng",
  "ojas-test-support",
 ]
 
@@ -617,7 +619,7 @@ version = "0.1.0"
 dependencies = [
  "ojas-core",
  "ojas-io",
- "ojas-kernels",
+ "ojas-rng",
  "ojas-test-support",
 ]
 
@@ -653,9 +655,9 @@ dependencies = [
  "ojas-core",
  "ojas-cpu",
  "ojas-io",
- "ojas-kernels",
  "ojas-metal",
  "ojas-model",
+ "ojas-rng",
  "ojas-test-support",
  "ojas-wgpu",
 ]
@@ -674,6 +676,7 @@ name = "ojas-kernels"
 version = "0.1.0"
 dependencies = [
  "ojas-core",
+ "ojas-rng",
 ]
 
 [[package]]
@@ -700,9 +703,9 @@ dependencies = [
  "ojas-data",
  "ojas-device",
  "ojas-io",
- "ojas-kernels",
  "ojas-metal",
  "ojas-oracle",
+ "ojas-rng",
  "ojas-test-support",
  "ojas-train",
  "ojas-wgpu",
@@ -745,6 +748,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "ojas-rng"
+version = "0.1.0"
+
+[[package]]
 name = "ojas-simd"
 version = "0.1.0"
 dependencies = [
@@ -767,6 +774,7 @@ version = "0.1.0"
 dependencies = [
  "ojas-core",
  "ojas-io",
+ "ojas-rng",
 ]
 
 [[package]]

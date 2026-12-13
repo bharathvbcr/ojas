@@ -1,6 +1,6 @@
 //! Shared kernels for every GPU backend.
 //!
-//! This crate depends only on `ojas-core`. It does not name wgpu, Metal, CUDA,
+//! This crate depends only on `ojas-core` and `ojas-rng`. It does not name wgpu, Metal, CUDA,
 //! or HIP types. A future out-of-process backend can use the same geometry,
 //! source text, and parity harness.
 

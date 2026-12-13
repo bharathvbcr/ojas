@@ -15,6 +15,7 @@ metal = ["dep:tessl"]
 
 [dependencies]
 ojas-core = { path = "../ojas-core" }
+ojas-rng = { path = "../ojas-rng" }
 
 [dev-dependencies]
 ojas-test-support = { path = "../ojas-test-support" }

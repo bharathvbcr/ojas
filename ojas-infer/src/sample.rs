@@ -26,10 +26,10 @@
 
 use ojas_core::{exp_exact, rank_logits, OjasError};
 
-/// The sampler's generator: ojas's one SplitMix64 (`ojas_kernels`), the same
+/// The sampler's generator: ojas's one SplitMix64 (`ojas_rng`), the same
 /// stream as `ojas_data::CounterRng`. `next_f64` is uniform in `[0, 1)`
 /// from the top 53 bits.
-pub use ojas_kernels::SplitMix64;
+pub use ojas_rng::SplitMix64;
 
 /// `temperature == 0` is greedy. `top_k`, when set, is at least 1.
 /// `top_p`, when set, is in `(0, 1]`.

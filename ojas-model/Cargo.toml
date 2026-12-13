@@ -22,8 +22,8 @@ ojas-data = { path = "../ojas-data" }
 ojas-device = { path = "../ojas-device" }
 # The `StepProvider` the Qwen3.5 Tape tower implements (`qwen35::step_provider`).
 ojas-train = { path = "../ojas-train" }
-# SplitMix64, the seeded one-pass order of the fine-tune data plan (`qwen35::lm_plan`); depends on ojas-core only.
-ojas-kernels = { path = "../ojas-kernels" }
+# SplitMix64, the seeded one-pass order of the fine-tune data plan (`qwen35::lm_plan`).
+ojas-rng = { path = "../ojas-rng" }
 
 [dev-dependencies]
 ojas-oracle = { path = "../ojas-oracle" }

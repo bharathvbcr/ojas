@@ -201,27 +201,16 @@ pub fn stream_key(name: &str) -> u64 {
     })
 }
 
-/// Pure SplitMix64 mixing function (Steele, Lea, Flood 2014).
-#[inline]
-fn splitmix64_mix(mut z: u64) -> u64 {
-    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    z ^ (z >> 31)
-}
-
 /// Derive a base state from an explicit `(seed, stream)` pair.
 #[inline]
 pub fn mix_seed_stream(seed: u64, stream: u64) -> u64 {
-    let s0 = splitmix64_mix(seed.wrapping_add(0x9e37_79b9_7f4a_7c15));
-    let s1 = splitmix64_mix(stream.wrapping_add(0xbf58_476d_1ce4_e5b9));
-    s0 ^ s1.rotate_left(31)
+    ojas_rng::mix_seed_stream(seed, stream)
 }
 
 /// Counter-based SplitMix64 output at element `counter` for a `base` key.
 #[inline]
 pub fn splitmix64_counter(base: u64, counter: u64) -> u64 {
-    let state = base.wrapping_add(counter.wrapping_add(1).wrapping_mul(0x9e37_79b9_7f4a_7c15));
-    splitmix64_mix(state)
+    ojas_rng::splitmix64_counter(base, counter)
 }
 
 /// No NaN or infinity in `data`, scanned serially in blocks of 1024 values.

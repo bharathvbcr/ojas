@@ -16,7 +16,7 @@ use ojas_cpu::{
     clip_grads, mean_micrograds, optim_group, CosineSchedule, CpuBackend, GradAccumulator,
     HybridOptimizer, HybridParam, OptimGroup,
 };
-use ojas_kernels::SplitMix64;
+use ojas_rng::SplitMix64;
 
 use crate::tape::{Tape, Var};
 

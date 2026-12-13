@@ -9,3 +9,4 @@ description = "Shared launch geometry, kernel sources, and a backend parity harn
 
 [dependencies]
 ojas-core = { path = "../ojas-core" }
+ojas-rng = { path = "../ojas-rng" }

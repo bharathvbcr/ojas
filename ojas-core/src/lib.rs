@@ -2,7 +2,7 @@
 //!
 //! `Tensor`, [`OjasError`], [`Backend`], the dtype policy constants, and
 //! the checkpoint v1 types live here. Numeric kernels do not. This crate
-//! depends only on the standard library.
+//! depends only on the standard library and `ojas-rng`.
 //!
 //! [`Backend`]: backend::Backend
 //!

@@ -5,9 +5,9 @@
 //! `CounterRng` hashes a domain string with SHA-256. That `sha2` dependency is
 //! not in this workspace, so this stream is **not** that one.
 
-/// Seeded counter: ojas's one SplitMix64 (`ojas_kernels`). `state` is the
+/// Seeded counter: ojas's one SplitMix64 (`ojas_rng`). `state` is the
 /// whole stream.
-pub use ojas_kernels::SplitMix64 as CounterRng;
+pub use ojas_rng::SplitMix64 as CounterRng;
 
 /// The stream addressed by `(seed, epoch, index)`: each coordinate is
 /// absorbed through one SplitMix64 step, so a stream depends on its three
@@ -67,6 +67,7 @@ mod tests {
     fn instances_do_not_share_counter_state() {
         let mut a = CounterRng::new(42);
         let b = CounterRng::new(42);
+        #[allow(clippy::clone_on_copy)]
         let mut cloned = b.clone();
         let mut replay = CounterRng::new(42);
         for _ in 0..1000 {

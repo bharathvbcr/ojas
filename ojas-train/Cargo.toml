@@ -13,6 +13,7 @@ description = "Training loop, schedules and recipes over ojas. Shell: SHA-256 fo
 [dependencies]
 ojas-core = { path = "../ojas-core" }
 ojas-io = { path = "../ojas-io" }
+ojas-rng = { path = "../ojas-rng" }
 
 # The moved Lappi oracle tests live in tests/lappi/ (subdirectories are not
 # auto-discovered); each declares `mod common;`, which resolves beside it.

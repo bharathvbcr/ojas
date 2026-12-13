@@ -17,53 +17,7 @@ fn out_of_range(detail: impl Into<String>) -> OjasError {
     }
 }
 
-/// Deterministic 64-bit `SplitMix64` pseudo-random generator.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SplitMix64 {
-    state: u64,
-}
-
-impl SplitMix64 {
-    /// Seed a new `SplitMix64` stream.
-    #[inline]
-    pub fn new(seed: u64) -> Self {
-        Self { state: seed }
-    }
-
-    /// Stateless single-word `SplitMix64` avalanche mixer matching Metal `splitmix64_mix`.
-    #[inline]
-    pub fn mix(mut z: u64) -> u64 {
-        z = z.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
-    }
-
-    /// Advance state and return the next 64-bit word.
-    #[inline]
-    pub fn next_u64(&mut self) -> u64 {
-        let z = self.state;
-        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        Self::mix(z)
-    }
-
-    /// Unbiased uniform integer in `0..bound` via Lemire's 128-bit rejection method
-    /// (returns `0` when `bound <= 1`).
-    #[inline]
-    pub fn next_bounded_u64(&mut self, bound: u64) -> u64 {
-        if bound <= 1 {
-            return 0;
-        }
-        let threshold = bound.wrapping_neg() % bound;
-        loop {
-            let r = self.next_u64();
-            let prod = u128::from(r) * u128::from(bound);
-            if (prod as u64) >= threshold {
-                return (prod >> 64) as u64;
-            }
-        }
-    }
-}
+pub use ojas_rng::SplitMix64;
 
 /// Deterministically sample `target_n` unique row indices from `0..global_n` in ascending order,
 /// charging temporary and returned index storage to `budget`.
@@ -115,7 +69,7 @@ pub fn epoch_permutation(
         dst.extend(0..(n as u32));
     })?;
     let s0 = SplitMix64::mix(seed ^ EPOCH_SEED_TAG);
-    let epoch_seed = SplitMix64::mix(s0 ^ (epoch as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    let epoch_seed = SplitMix64::mix(s0 ^ (epoch as u64).wrapping_mul(ojas_rng::WEYL_INCREMENT));
     let mut rng = SplitMix64::new(epoch_seed);
 
     let slice = perm.as_mut_slice();
@@ -132,8 +86,8 @@ pub fn epoch_permutation(
 #[inline]
 pub fn gumbel_key(usage: f32, seed: u64, step: u64, cluster_id: u32) -> f32 {
     let s0 = SplitMix64::mix(seed ^ 0xd1b5_4a32_d192_ed03);
-    let s1 = SplitMix64::mix(s0 ^ step.wrapping_mul(0x9e37_79b9_7f4a_7c15));
-    let h = SplitMix64::mix(s1 ^ u64::from(cluster_id).wrapping_mul(0xbf58_476d_1ce4_e5b9));
+    let s1 = SplitMix64::mix(s0 ^ step.wrapping_mul(ojas_rng::WEYL_INCREMENT));
+    let h = SplitMix64::mix(s1 ^ u64::from(cluster_id).wrapping_mul(ojas_rng::STAFFORD_MIX_1));
     let odd24 = (((h >> 41) as u32) << 1) | 1;
     let u = (odd24 as f32) * f32::from_bits(0x3380_0000);
     usage.ln() - (-u.ln()).ln()
