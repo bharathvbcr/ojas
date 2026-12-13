@@ -447,9 +447,8 @@ impl WgpuBackend {
         let mut job = self.job(op);
         let xb = bind(op, &mut job, &xv)?;
         let wb = bind(op, &mut job, &wv)?;
-        let bb = bind(op, &mut job, &bv)?;
         let dy = bind(op, &mut job, &gv)?;
-        self.check_finite(op, &mut job, &bb, channels)?;
+        self.check_finite_in(op, &mut job, &bv)?;
 
         let g_part0 = job.scratch((g_part_elems as u64) * 4)?;
         let g_part1 = job.scratch((g_part_elems as u64) * 4)?;
@@ -619,9 +618,8 @@ impl WgpuBackend {
         let mut job = self.job(op);
         let xb = bind(op, &mut job, &xv)?;
         let wb = bind(op, &mut job, &wv)?;
-        let bb = bind(op, &mut job, &bv)?;
         let dy = bind(op, &mut job, &gv)?;
-        self.check_finite(op, &mut job, &bb, channels)?;
+        self.check_finite_in(op, &mut job, &bv)?;
         let mean_b = job.scratch((rows as u64) * 4)?;
         let rstd_b = job.scratch((rows as u64) * 4)?;
         job.dispatch(

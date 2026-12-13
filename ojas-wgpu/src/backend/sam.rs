@@ -420,10 +420,8 @@ impl WgpuBackend {
         let dy = bind(op, &mut job, &gv)?;
         // The operands' values are not read, but a non-finite one is refused
         // as the CPU's operand scan refuses it.
-        let ab = bind(op, &mut job, &av)?;
-        self.check_finite(op, &mut job, &ab, av.elems)?;
-        let bb = bind(op, &mut job, &bv)?;
-        self.check_finite(op, &mut job, &bb, bv.elems)?;
+        self.check_finite_in(op, &mut job, &av)?;
+        self.check_finite_in(op, &mut job, &bv)?;
         self.bcast_reduce_grad(
             op,
             &mut job,
@@ -568,9 +566,8 @@ impl WgpuBackend {
         let mut job = self.job(op);
         let xb = self.operand(op, &mut job, &xv)?;
         let wb = self.operand(op, &mut job, &wv)?;
-        let bb = self.operand(op, &mut job, &bv)?;
         let dy = self.operand(op, &mut job, &gv)?;
-        self.check_finite(op, &mut job, &bb, n)?;
+        self.check_finite_in(op, &mut job, &bv)?;
         self.gemm(
             op,
             &mut job,
@@ -648,6 +645,7 @@ impl WgpuBackend {
         let (y, yb) = self.out(op, &d.out_shape)?;
         let mut job = self.job(op);
         let xb = bind(op, &mut job, &xv)?;
+        self.check_finite_bound(op, &mut job, &xv, &xb)?;
         job.dispatch(
             &SLICE_FWD,
             &[
@@ -830,6 +828,7 @@ impl WgpuBackend {
         let (y, yb) = self.out(op, &[d.batch, d.dim])?;
         let mut job = self.job(op);
         let xb = bind(op, &mut job, &xv)?;
+        self.check_finite_bound(op, &mut job, &xv, &xb)?;
         let lb = bind(op, &mut job, &lv)?;
         job.dispatch(
             &SEQ_MEAN_FWD,
@@ -937,9 +936,8 @@ impl WgpuBackend {
         let mut job = self.job(op);
         let xb = bind(op, &mut job, &xv)?;
         let wb = bind(op, &mut job, &wv)?;
-        let bb = bind(op, &mut job, &bv)?;
         let dy = bind(op, &mut job, &gv)?;
-        self.check_finite(op, &mut job, &bb, dim)?;
+        self.check_finite_in(op, &mut job, &bv)?;
         let stats_buf = job.scratch((stats_len as u64) * 4)?;
         job.dispatch(
             &LAYER_NORM_BWD_ROWS,

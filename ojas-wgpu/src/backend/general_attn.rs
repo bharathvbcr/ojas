@@ -3,7 +3,7 @@
 
 use ojas_core::{
     attention_backward_dims, attention_forward_dims, attention_forward_saving_dims,
-    attention_scale, AttentionDims, AttentionGrad, AttentionOpts, OjasError, Tensor,
+    attention_scale, AttentionDims, AttentionGrad, AttentionOpts, DType, OjasError, Tensor,
 };
 use ojas_kernels::{WgslModule, ATTENTION_MAX_HEAD_DIM};
 
@@ -130,9 +130,22 @@ impl WgpuBackend {
         let qb = self.operand(op, &mut job, &qv)?;
         let kb = self.operand(op, &mut job, &kv)?;
         let vb = self.operand(op, &mut job, &vv)?;
+        if qv.t.dtype() != DType::Bf16 {
+            self.check_finite_bound(op, &mut job, &qv, &qb)?;
+        }
+        if kv.t.dtype() != DType::Bf16 {
+            self.check_finite_bound(op, &mut job, &kv, &kb)?;
+        }
+        if vv.t.dtype() != DType::Bf16 {
+            self.check_finite_bound(op, &mut job, &vv, &vb)?;
+        }
         let dummy_r = job.scratch(4)?;
         let bb = match &bias_v {
-            Some(bv) => Some(bind(op, &mut job, bv)?),
+            Some(bv) => {
+                let bb = bind(op, &mut job, bv)?;
+                self.check_finite_bound(op, &mut job, bv, &bb)?;
+                Some(bb)
+            }
             None => None,
         };
         let klb = match &kl_v {
@@ -244,9 +257,27 @@ impl WgpuBackend {
         let ob = bind(op, &mut job, &ov)?;
         let lseb = bind(op, &mut job, &lsev)?;
         let dob = self.operand(op, &mut job, &dov)?;
+        if qv.t.dtype() != DType::Bf16 {
+            self.check_finite_bound(op, &mut job, &qv, &qb)?;
+        }
+        if kv.t.dtype() != DType::Bf16 {
+            self.check_finite_bound(op, &mut job, &kv, &kb)?;
+        }
+        if vv.t.dtype() != DType::Bf16 {
+            self.check_finite_bound(op, &mut job, &vv, &vb)?;
+        }
+        self.check_finite_bound(op, &mut job, &ov, &ob)?;
+        self.check_finite_bound(op, &mut job, &lsev, &lseb)?;
+        if dov.t.dtype() != DType::Bf16 {
+            self.check_finite_bound(op, &mut job, &dov, &dob)?;
+        }
         let dummy_r = job.scratch(4)?;
         let bb = match &bias_v {
-            Some(bv) => Some(bind(op, &mut job, bv)?),
+            Some(bv) => {
+                let bb = bind(op, &mut job, bv)?;
+                self.check_finite_bound(op, &mut job, bv, &bb)?;
+                Some(bb)
+            }
             None => None,
         };
         let klb = match &kl_v {

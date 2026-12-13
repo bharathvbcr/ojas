@@ -210,6 +210,11 @@ impl WgpuBackend {
                 Some(b) => Some(bind(op, &mut job, b)?),
                 None => None,
             };
+            self.check_finite_bound(op, &mut job, &xv, &xb)?;
+            self.check_finite_bound(op, &mut job, &wv, &wb)?;
+            if let (Some(b), Some(bb)) = (&bv, &bb) {
+                self.check_finite_bound(op, &mut job, b, bb)?;
+            }
             let b_ref: &dyn Binding = match &bb {
                 Some(b) => b,
                 None => &wb,
@@ -248,6 +253,7 @@ impl WgpuBackend {
         let (y, yb) = self.out(op, &out_shape)?;
         let mut job = self.job(op);
         let xb = bind(op, &mut job, &xv)?;
+        self.check_finite_bound(op, &mut job, &xv, &xb)?;
         let wb = bind(op, &mut job, &wv)?;
         let bb = match &bv {
             Some(b) => Some(bind(op, &mut job, b)?),
@@ -332,9 +338,11 @@ impl WgpuBackend {
             let xb = bind(op, &mut job, &xv)?;
             let wb = bind(op, &mut job, &wv)?;
             let dy = bind(op, &mut job, &gv)?;
+            self.check_finite_bound(op, &mut job, &xv, &xb)?;
+            self.check_finite_bound(op, &mut job, &wv, &wb)?;
+            self.check_finite_bound(op, &mut job, &gv, &dy)?;
             if let Some(b) = &bv {
-                let bb = bind(op, &mut job, b)?;
-                self.check_finite(op, &mut job, &bb, d.out_channels)?;
+                self.check_finite_in(op, &mut job, b)?;
             }
             let words = [
                 u(op, d.batch)?,
@@ -393,9 +401,9 @@ impl WgpuBackend {
         let xb = bind(op, &mut job, &xv)?;
         let wb = bind(op, &mut job, &wv)?;
         let dy = bind(op, &mut job, &gv)?;
+        self.check_finite_bound(op, &mut job, &xv, &xb)?;
         if let Some(b) = &bv {
-            let bb = bind(op, &mut job, b)?;
-            self.check_finite(op, &mut job, &bb, d.out_channels)?;
+            self.check_finite_in(op, &mut job, b)?;
         }
         let dy_npc = job.scratch((gv.elems as u64) * 4)?;
         job.dispatch(
@@ -585,9 +593,9 @@ impl WgpuBackend {
         let xb = bind(op, &mut job, &xv)?;
         let wb = bind(op, &mut job, &wv)?;
         let dy = bind(op, &mut job, &gv)?;
+        self.check_finite_bound(op, &mut job, &gv, &dy)?;
         if let Some(b) = &bv {
-            let bb = bind(op, &mut job, b)?;
-            self.check_finite(op, &mut job, &bb, d.out_channels)?;
+            self.check_finite_in(op, &mut job, b)?;
         }
         // dy_col [N*H*W, Cout*Kh*Kw] = im2col(dy [N, Cout, Oh, Ow])
         let dy_col = job.scratch((col_elems as u64) * 4)?;
@@ -690,6 +698,7 @@ impl WgpuBackend {
         let (y, yb) = self.out(op, &out_shape)?;
         let mut job = self.job(op);
         let xb = bind(op, &mut job, &xv)?;
+        self.check_finite_bound(op, &mut job, &xv, &xb)?;
         job.dispatch(&MAX_POOL2D_FWD, &words, &[&xb, &yb], grid)?;
         job.commit()?;
         Ok(y)
@@ -712,6 +721,8 @@ impl WgpuBackend {
         let mut job = self.job(op);
         let xb = bind(op, &mut job, &xv)?;
         let dy = bind(op, &mut job, &gv)?;
+        self.check_finite_bound(op, &mut job, &xv, &xb)?;
+        self.check_finite_bound(op, &mut job, &gv, &dy)?;
         job.dispatch(&MAX_POOL2D_BWD, &words, &[&xb, &dy, &gxb], grid)?;
         job.commit()?;
         Ok(gx)
@@ -733,6 +744,7 @@ impl WgpuBackend {
         let (y, yb) = self.out(op, &out_shape)?;
         let mut job = self.job(op);
         let xb = bind(op, &mut job, &xv)?;
+        self.check_finite_bound(op, &mut job, &xv, &xb)?;
         job.dispatch(&AVG_POOL2D_FWD, &words, &[&xb, &yb], grid)?;
         job.commit()?;
         Ok(y)
@@ -775,6 +787,7 @@ impl WgpuBackend {
         let (y, yb) = self.out(op, &out_shape)?;
         let mut job = self.job(op);
         let xb = bind(op, &mut job, &xv)?;
+        self.check_finite_bound(op, &mut job, &xv, &xb)?;
         job.dispatch(
             &BILINEAR_FWD,
             &[
@@ -818,7 +831,9 @@ impl WgpuBackend {
         let grid = self.lanes(xv.elems)?;
         let (gx, gxb) = self.out(op, xv.shape())?;
         let mut job = self.job(op);
+        self.check_finite_in(op, &mut job, &xv)?;
         let dy = bind(op, &mut job, &gv)?;
+        self.check_finite_bound(op, &mut job, &gv, &dy)?;
         let csr_b = job.upload_u32(&csr)?;
         let wts_b = job.upload_u32(&wts_bits)?;
         job.dispatch(

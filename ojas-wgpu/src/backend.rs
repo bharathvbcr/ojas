@@ -783,6 +783,7 @@ fn exclusive(op: Op, t: &mut Tensor) -> Result<wgpu::Buffer, OjasError> {
             expected: Some(BackendId::Wgpu),
             found: Some(dev.backend()),
         })?;
+    buf.clear_known_finite();
     Ok(buf.raw()?.clone())
 }
 
@@ -1158,7 +1159,7 @@ impl WgpuBackend {
         match &sv {
             Some(sv) => {
                 let sb = bind(op, &mut job, sv)?;
-                self.check_finite(op, &mut job, &bb, heads)?;
+                self.check_finite_bound(op, &mut job, &bv, &bb)?;
                 job.dispatch(&GATE_BWD_SAVED, &words, &[&sb, &ab, &gb, &gab, &gz], grid)?;
             }
             None => {
@@ -1652,6 +1653,36 @@ impl WgpuBackend {
         job.dispatch(&CHECK_FINITE, &[u(op, n)?], &[buf], self.lanes(n)?)
     }
 
+    /// Like [`Self::check_finite`] for an already-bound input tensor `a`:
+    /// skips the GPU scan when `a`'s buffer was verified finite on upload and
+    /// has not been mutated in place.
+    fn check_finite_bound(
+        &self,
+        op: Op,
+        job: &mut Job<'_>,
+        a: &In<'_>,
+        buf: &dyn Binding,
+    ) -> Result<(), OjasError> {
+        if a.buf.is_known_finite() {
+            return Ok(());
+        }
+        self.check_finite(op, job, buf, a.elems)
+    }
+
+    /// Raise `op`'s fault bit if any element of `a` is not finite, skipping
+    /// both binding and GPU dispatch when `a`'s buffer is known finite.
+    fn check_finite_in(&self, op: Op, job: &mut Job<'_>, a: &In<'_>) -> Result<(), OjasError> {
+        if a.buf.is_known_finite() {
+            return Ok(());
+        }
+        if a.t.dtype() == DType::Bf16 {
+            let _ = self.operand(op, job, a)?;
+            return Ok(());
+        }
+        let view = bind(op, job, a)?;
+        self.check_finite(op, job, &view, a.elems)
+    }
+
     /// One elementwise kernel over `ins`, writing `outs` tensors shaped like
     /// `ins[0]`. Word 0 is the element count; `extra` follows.
     fn pointwise(
@@ -2021,8 +2052,7 @@ impl WgpuBackend {
         // The initial state is not read, but a non-finite one is refused as
         // the CPU's operand scan refuses it.
         if let Some(s) = &sv {
-            let sb = bind(op, &mut job, s)?;
-            self.check_finite(op, &mut job, &sb, state)?;
+            self.check_finite_in(op, &mut job, s)?;
         }
         let tok = job.scratch((tok_elems as u64) * 4)?;
         let dtok = job.scratch((tok_elems as u64) * 4)?;
@@ -3521,7 +3551,7 @@ impl BackendModule for WgpuBackend {
         let mut job = self.job(op);
         let tb = bind(op, &mut job, &tv)?;
         let ib = bind(op, &mut job, &iv)?;
-        self.check_finite(op, &mut job, &tb, tv.elems)?;
+        self.check_finite_bound(op, &mut job, &tv, &tb)?;
         job.dispatch(
             &EMBED_FWD,
             &[u(op, n)?, u(op, dim)?],
@@ -3565,8 +3595,7 @@ impl BackendModule for WgpuBackend {
         let (y, yb) = self.out(op, &[vocab, dim])?;
         let mut job = self.job(op);
         let gb = bind(op, &mut job, &gv)?;
-        let tb = bind(op, &mut job, &tv)?;
-        self.check_finite(op, &mut job, &tb, tv.elems)?;
+        self.check_finite_in(op, &mut job, &tv)?;
         let perm = job.upload_u32(&order)?;
         let seg = job.upload_u32(&starts)?;
         let ub = job.upload_u32(&uniq)?;
@@ -4444,7 +4473,7 @@ impl BackendModule for WgpuBackend {
         let sb = bind(op, &mut job, &sv)?;
         let status = job.scratch(HOLD_SLOT_BYTES)?;
         job.local_fault(&status);
-        self.check_finite(op, &mut job, &sb, n)?;
+        self.check_finite_bound(op, &mut job, &sv, &sb)?;
         job.global_fault();
         job.dispatch(&KV_WRITE, &words, &[&sb, &cb, &status], grid)?;
         job.commit()

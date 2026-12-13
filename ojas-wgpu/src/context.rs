@@ -57,10 +57,10 @@ use std::collections::{BTreeMap, HashMap};
 use std::num::NonZeroU64;
 #[cfg(test)]
 use std::sync::atomic::AtomicU32;
-use std::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 
-use ojas_core::{BackendId, Budget, DeviceBuffer, OjasError, Reservation};
+use ojas_core::{BackendId, Budget, DType, DeviceBuffer, OjasError, Reservation};
 use ojas_device::{Device, DeviceError};
 use ojas_kernels::{wgsl_module, WgslModule};
 
@@ -1587,6 +1587,7 @@ impl WgpuContext {
             ctx: Arc::clone(&self.inner),
             shadow: None,
             below: None,
+            known_finite: AtomicBool::new(false),
         })
     }
 
@@ -1600,11 +1601,28 @@ impl WgpuContext {
         tensor: &ojas_core::Tensor,
         shadow: Option<Arc<[u32]>>,
     ) -> Result<WgpuBuffer, OjasError> {
-        let len = (tensor.num_elements()? * tensor.dtype().size()) as u64;
+        let dtype = tensor.dtype();
+        let len = (tensor.num_elements()? * dtype.size()) as u64;
         let bytes = len.div_ceil(4) * 4;
+        let mut all_finite = matches!(dtype, DType::F32 | DType::Bf16);
         let buf = self.mapped_with(bytes, storage_usage(), |view| {
             let mut at = 0usize;
             tensor.for_each_ne_piece(UPLOAD_PIECE_BYTES, |piece| {
+                if all_finite {
+                    all_finite = match dtype {
+                        DType::F32 => piece
+                            .as_chunks::<4>()
+                            .0
+                            .iter()
+                            .all(|&c| f32::from_ne_bytes(c).is_finite()),
+                        DType::Bf16 => piece
+                            .as_chunks::<2>()
+                            .0
+                            .iter()
+                            .all(|&c| (u16::from_ne_bytes(c) & 0x7f80) != 0x7f80),
+                        _ => false,
+                    };
+                }
                 view.slice(at..at + piece.len()).copy_from_slice(piece);
                 at += piece.len();
                 Ok(())
@@ -1621,6 +1639,7 @@ impl WgpuContext {
             ctx: Arc::clone(&self.inner),
             shadow,
             below: None,
+            known_finite: AtomicBool::new(all_finite),
         })
     }
 
@@ -2723,6 +2742,7 @@ pub struct WgpuBuffer {
     ctx: Arc<Inner>,
     shadow: Option<Arc<[u32]>>,
     below: Option<u32>,
+    known_finite: AtomicBool,
 }
 
 impl WgpuBuffer {
@@ -2758,6 +2778,18 @@ impl WgpuBuffer {
         self.below = Some(bound);
         self
     }
+
+    /// True if every float value in this buffer was verified finite on upload
+    /// and the buffer has not been mutated in place since.
+    pub(crate) fn is_known_finite(&self) -> bool {
+        self.known_finite.load(Ordering::Acquire)
+    }
+
+    /// Mark this buffer as no longer guaranteed finite (e.g. before an
+    /// in-place mutation or when returning it to the pool).
+    pub(crate) fn clear_known_finite(&self) {
+        self.known_finite.store(false, Ordering::Release);
+    }
 }
 
 impl std::fmt::Debug for WgpuBuffer {
@@ -2765,12 +2797,14 @@ impl std::fmt::Debug for WgpuBuffer {
         f.debug_struct("WgpuBuffer")
             .field("bytes", &self.bytes)
             .field("shadow", &self.shadow.as_ref().map(|s| s.len()))
+            .field("known_finite", &self.is_known_finite())
             .finish()
     }
 }
 
 impl Drop for WgpuBuffer {
     fn drop(&mut self) {
+        self.clear_known_finite();
         if let Some(buf) = self.buf.take() {
             self.ctx
                 .counters
