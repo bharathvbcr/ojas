@@ -263,8 +263,8 @@ pub(crate) const PLACEMENT_FIELDS: [(u32, &str, Kind); 4] = [
 /// 4 CPU auto ([`auto_threads`]); default CPU. 5 CUDA is refused
 /// ([`DEVICE_CUDA`]). `threads` is read only for CPU parallel. `budget` (bytes,
 /// non-zero) defaults to [`DEFAULT_BUDGET_BYTES`]; one above the process
-/// ceiling is refused when the device opens. `numerics` 1 Exact or
-/// 2 Fast is CPU only; absent keeps the backend's default.
+/// ceiling is refused when the device opens. `numerics` 1 Exact is CPU only;
+/// 2 Fast and absent (default Fast) are accepted on CPU, Metal, and wgpu.
 pub(crate) fn placement(f: &Fields<'_>) -> Result<Placement, String> {
     let device = match f.u32(tag::DEVICE).unwrap_or(DEVICE_CPU) {
         DEVICE_CPU => DeviceKind::Cpu { threads: 1 },
@@ -314,8 +314,13 @@ pub(crate) fn placement(f: &Fields<'_>) -> Result<Placement, String> {
         Some(2) => Some(Numerics::Fast),
         Some(other) => return Err(format!("load: unknown numerics {other}")),
     };
-    if numerics.is_some() && !matches!(device, DeviceKind::Cpu { .. }) {
-        return Err("load: numerics is fixed by the Metal and wgpu backends".to_string());
+    if numerics == Some(Numerics::Exact) && !matches!(device, DeviceKind::Cpu { .. }) {
+        return Err(
+            "load: Numerics::Exact is supported only on CPU devices; use a CPU device \
+             (DeviceCPU, DeviceCPUParallel, or DeviceCPUAuto) for Exact numerics, or \
+             Numerics::Fast / default on GPU backends"
+                .to_string(),
+        );
     }
     Ok(Placement {
         device,

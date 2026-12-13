@@ -39,7 +39,8 @@ mod memory;
 mod permute;
 
 pub use backend::{
-    MetalBackend, MetalBuffer, METAL_EXACT_OPS, METAL_SUPPORTED_OPS, METAL_TOPK_MAX_K,
+    MetalBackend, MetalBuffer, MetalNumerics, METAL_EXACT_OPS, METAL_STRICT_EXACT_SUPPORTED_OPS,
+    METAL_SUPPORTED_OPS, METAL_TOPK_MAX_K,
 };
 pub use link::{Conv2dTensorOps, UploadCounts, WaitCounts};
 pub use memory::MetalMemory;

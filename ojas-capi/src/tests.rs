@@ -1290,8 +1290,8 @@ fn device_fields_select_cpu_parallel_and_bound_its_thread_count() {
     }
     for (numerics, device, want) in [
         (3u32, load::DEVICE_CPU, "unknown numerics"),
-        (1, load::DEVICE_METAL, "fixed by"),
-        (2, load::DEVICE_WGPU, "fixed by"),
+        (1, load::DEVICE_METAL, "CPU"),
+        (1, load::DEVICE_WGPU, "CPU"),
     ] {
         let p = placement(Writer::default(), device, 1)
             .u32(tag::NUMERICS, numerics)
@@ -1299,6 +1299,21 @@ fn device_fields_select_cpu_parallel_and_bound_its_thread_count() {
             .finish();
         let err = load::load_request(&p, never()).unwrap_err();
         assert!(err.contains(want), "{numerics} {device}: {err}");
+    }
+    // NumericsFast (2) is accepted on Metal and wgpu because GPU backends run Fast.
+    for (device, want_device) in [
+        (load::DEVICE_METAL, crate::DeviceKind::Metal),
+        (load::DEVICE_WGPU, crate::DeviceKind::Wgpu),
+    ] {
+        let p = placement(Writer::default(), device, 1)
+            .u32(tag::NUMERICS, 2)
+            .finish();
+        let mut r = crate::wire::Reader::new(&p);
+        let fields = crate::wire::Fields::read(&mut r, &load::PLACEMENT_FIELDS).expect("fields");
+        r.finish().expect("finish");
+        let parsed = load::placement(&fields).expect("NumericsFast should be accepted on GPU");
+        assert_eq!(parsed.device, want_device);
+        assert_eq!(parsed.numerics, Some(ojas_core::Numerics::Fast));
     }
     let err = load::load_request(
         &Writer::default()

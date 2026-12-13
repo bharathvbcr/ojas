@@ -67,8 +67,8 @@ pub enum BackendId {
 /// than bitwise.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Numerics {
-    #[default]
     Exact,
+    #[default]
     Fast,
 }
 
@@ -1036,13 +1036,14 @@ pub trait BackendCore {
 
     /// Arithmetic contract this backend reports.
     ///
-    /// Defaults fail-closed to [`Numerics::Fast`] so a backend cannot falsely
-    /// advertise [`Numerics::Exact`] by omitting this override. A backend that
-    /// implements [`Numerics::Exact`] must override this explicitly. A backend
-    /// may honor `Exact` for a subset of ops (for example, `MetalBackend`'s
-    /// `Exact` covers its `linear_*` GEMMs and non-TensorOps `conv2d_forward`
-    /// only); inspect [`BackendCore::capabilities`] for per-op `Exact`
-    /// coverage.
+    /// Defaults fail-closed to [`Numerics::Fast`] (matching
+    /// [`Numerics::default`]) so a backend cannot falsely advertise
+    /// [`Numerics::Exact`] by omitting this override. A backend that
+    /// implements strict [`Numerics::Exact`] overrides this explicitly and
+    /// refuses any non-exact op with [`OjasError::Unsupported`] rather than
+    /// silently running fast kernels; partial fixed-order modes must report
+    /// [`Numerics::Fast`]. Inspect [`BackendCore::capabilities`] for the
+    /// supported and exact-mode op sets.
     fn numerics(&self) -> Numerics {
         Numerics::Fast
     }
