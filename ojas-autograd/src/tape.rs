@@ -3373,10 +3373,15 @@ impl<B: Backend> Tape<B> {
                 // When `grad` is bf16-tagged outside a bf16 region or with an
                 // untagged addend, delegate to `residual_add_backward` so the
                 // resulting gradients carry `COMPUTE_F32` consistently.
-                let keep_shared = !grad.bf16_exact()
+                let keep_shared = (!grad.bf16_exact() && !grad.f16_exact())
                     || (self.backend.autocast_mode()? == AutocastMode::Bf16
+                        && grad.bf16_exact()
                         && self.values[x].bf16_exact()
-                        && self.values[y].bf16_exact());
+                        && self.values[y].bf16_exact())
+                    || (self.backend.autocast_mode()? == AutocastMode::F16
+                        && grad.f16_exact()
+                        && self.values[x].f16_exact()
+                        && self.values[y].f16_exact());
                 if keep_shared {
                     self.acc(x, grad.clone())?;
                     self.acc(y, grad.clone())

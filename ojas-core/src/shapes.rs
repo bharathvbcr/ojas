@@ -465,6 +465,7 @@ pub(crate) fn f32_operand(op: &'static str, tensor: &Tensor) -> Result<usize, Oj
 fn matmul_operand(op: &'static str, tensor: &Tensor) -> Result<usize, OjasError> {
     let dtype = match tensor.dtype() {
         DType::Bf16 => DType::Bf16,
+        DType::F16 => DType::F16,
         _ => DType::F32,
     };
     operand(op, tensor, dtype)
@@ -3643,12 +3644,9 @@ mod tests {
             DType::U32,
             DType::Bf16,
         );
-        dtype_err(
-            embedding_forward_dims(&of(DType::F16, &[10, 4]), &u(&[3])),
-            op,
-            DType::F32,
-            DType::F16,
-        );
+        let f16_dims = embedding_forward_dims(&of(DType::F16, &[10, 4]), &u(&[3])).unwrap();
+        assert_eq!(f16_dims.vocab, 10);
+        assert_eq!(f16_dims.dim, 4);
         for bad in [&[10][..], &[], &[2, 5, 4]] {
             shape_err(
                 embedding_forward_dims(&f(bad), &u(&[3])),
@@ -3778,12 +3776,9 @@ mod tests {
         );
         // The weight rank is checked before the input rank.
         shape_err(linear_forward_dims(&f(&[]), &f(&[4])), op, "weight rank");
-        dtype_err(
-            linear_forward_dims(&f(&[2, 4]), &of(DType::F16, &[5, 4])),
-            op,
-            DType::F32,
-            DType::F16,
-        );
+        let f16_lin = linear_forward_dims(&f(&[2, 4]), &of(DType::F16, &[5, 4])).unwrap();
+        assert_eq!(f16_lin.rows, 2);
+        assert_eq!(f16_lin.out_features, 5);
         shape_err(
             linear_forward_dims(&f(&[2, 4]), &f(&[0, 4])),
             op,
