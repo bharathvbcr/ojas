@@ -756,7 +756,14 @@ func Free(ctx context.Context, id uint64) error {
 // open a second pool: if the join is still running, later calls wait for
 // it or refuse. If gusset reports that workers are still running after
 // its join budget (30s), Close returns that error and this process will
-// not open another pool on top of those workers. Close drops every model.
+// not open another pool on top of those workers. Close drains in-flight
+// calls and drops every model.
+//
+// Close is also the recovery path after a Rust panic (gusset.ErrPanic)
+// poisons the gusset handle (gusset.ErrPoisoned, distinct from model-level
+// ojas.ErrPoisoned): it drains active sibling calls, resets the Rust
+// session table, clears the poisoned state, and closes the pool so the
+// next engine call opens a fresh handle.
 func Close(ctx context.Context) error {
 	if ctx == nil {
 		return errors.New("ojas: nil context")
@@ -794,11 +801,6 @@ func decodeIDs(out []byte) ([]uint32, error) {
 		ids[i] = binary.LittleEndian.Uint32(out[4*i:])
 	}
 	return ids, nil
-}
-
-func poisonHandle(ctx context.Context) error {
-	_, err := callEngine(ctx, opPanic, nil)
-	return err
 }
 
 func fitUint32(n int) error {
