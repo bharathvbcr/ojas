@@ -1652,6 +1652,23 @@ impl WgpuBackend {
         job.dispatch(&CHECK_FINITE, &[u(op, n)?], &[buf], self.lanes(n)?)
     }
 
+    /// Raise `op`'s fault bit if any of the first `a.elems` values of `buf` is
+    /// not finite, when `a` is `F32`. `Bf16` operands are already scanned by
+    /// `WIDEN_BF16` inside [`Self::operand`], so skipping them avoids a
+    /// redundant scan.
+    fn check_finite_f32(
+        &self,
+        op: Op,
+        job: &mut Job<'_>,
+        a: &In<'_>,
+        buf: &dyn Binding,
+    ) -> Result<(), OjasError> {
+        if a.t.dtype() == DType::F32 {
+            self.check_finite(op, job, buf, a.elems)?;
+        }
+        Ok(())
+    }
+
     /// One elementwise kernel over `ins`, writing `outs` tensors shaped like
     /// `ins[0]`. Word 0 is the element count; `extra` follows.
     fn pointwise(
