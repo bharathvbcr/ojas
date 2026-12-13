@@ -64,8 +64,10 @@ printf '%s\n' "$members" > "$L/members.txt"
 for c in $members; do
   step "crate-$c" cargo test -p "$c" --release --no-fail-fast -- --test-threads=1
 done
-step gusset-engine cargo build -p ojas-gusset-engine
-step go env -C "$O/go" PKG_CONFIG_PATH="$O/go" go test -a -tags gusset_pkgconfig -count=1 -timeout 20m -v ./...
+GO_PREFIX="$(mktemp -d "${TMPDIR:-/tmp}/ojas-rerecord-prefix.XXXXXX")"
+step gusset-engine make -C "$O" install PREFIX="$GO_PREFIX" PROFILE=debug
+step go env -C "$O/go" PKG_CONFIG_PATH="$GO_PREFIX/lib/pkgconfig" go test -a -tags gusset_pkgconfig -count=1 -timeout 20m -v ./...
+rm -rf "$GO_PREFIX"
 
 for f in "$L"/workspace.log "$L"/crate-*.log; do
   echo "== skips in $(basename "$f")" >> "$L/steps.txt"

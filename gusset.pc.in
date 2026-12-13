@@ -1,0 +1,6 @@
+libdir=@LIBDIR@
+
+Name: gusset
+Description: ojas umbrella staticlib (libgusset.a), @OS@ (@PROFILE@ profile)
+Version: @VERSION@
+Libs: -L${libdir} -lgusset @LIBS@

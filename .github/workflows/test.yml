@@ -217,11 +217,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-24.04
-            pc: linux
-          - os: macos-latest
-            pc: .
+        os: [ubuntu-24.04, macos-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
@@ -245,7 +241,7 @@ jobs:
           sudo xcode-select -s "$xcode/Contents/Developer"
       - name: Rust toolchain
         run: |
-          rustup toolchain install stable --profile minimal
+          rustup toolchain install stable --profile minimal --component llvm-tools
           rustup default stable
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
@@ -262,14 +258,14 @@ jobs:
         if: runner.os == 'Linux'
         working-directory: ${{ env.OJAS }}
         run: go run scripts/benchreport/main.go plots -check
-      - name: Build libgusset.a (debug, the profile go/*.pc link)
+      - name: Build and install stripped libgusset.a and gusset.pc
         working-directory: ${{ env.OJAS }}
-        run: cargo build -p ojas-gusset-engine
+        run: make install PREFIX="$RUNNER_TEMP/ojas-prefix" PROFILE=debug
       - name: go test
         working-directory: ${{ env.OJAS }}/go
         # -a: Go's build cache does not track libgusset.a, so without it a
         # rebuilt archive can be skipped in favour of a stale link.
-        run: PKG_CONFIG_PATH="$PWD/${{ matrix.pc }}" go test -a -tags gusset_pkgconfig -count=1 -timeout 20m ./...
+        run: PKG_CONFIG_PATH="$RUNNER_TEMP/ojas-prefix/lib/pkgconfig" go test -a -tags gusset_pkgconfig -count=1 -timeout 20m ./...
 
   gpu-compile:
     name: HIP compile-only

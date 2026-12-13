@@ -185,40 +185,61 @@
         Archive[&#34;target/[debug|release]/libgusset.a&#34;]
     end
 
-    subgraph LinkConfig[&#34;pkg-config Wiring&#34;]
-        PCMac[&#34;go/gusset.pc (macOS: -lobjc and frameworks incl. Metal, Accelerate, Foundation)&#34;]
-        PCLinux[&#34;go/linux/gusset.pc (Linux system libs: -lgcc_s -lutil -lrt -lpthread -lm -ldl -lc)&#34;]
+    subgraph LinkConfig[&#34;Install &amp; pkg-config Packaging (make install)&#34;]
+        Strip[&#34;gussetseal -strip-lto (strips LLVM bitcode for GO-2026-6853)&#34;]
+        PrefixLib[&#34;$(PREFIX)/lib/libgusset.a&#34;]
+        PCGen[&#34;$(PREFIX)/lib/pkgconfig/gusset.pc (Version: 0.0.3, OS-specific Libs)&#34;]
     end
 
     subgraph GoBuild[&#34;Go CGO Integration&#34;]
-        GoTest[&#34;go test -a -tags gusset_pkgconfig ./...&#34;]
+        GoTest[&#34;PKG_CONFIG_PATH=$PREFIX/lib/pkgconfig go test -a -tags gusset_pkgconfig ./...&#34;]
     end
 
     Crates --&gt; Engine
     Engine --&gt; Build
     Build --&gt; Archive
-    Archive --&gt; PCMac
-    Archive --&gt; PCLinux
-    PCMac --&gt; GoTest
-    PCLinux --&gt; GoTest</pre><figcaption id="diagram-1-title">ojas-gusset-engine static library build and Go CGO linking pipeline</figcaption></figure>
+    Archive --&gt; Strip
+    Strip --&gt; PrefixLib
+    PrefixLib --&gt; PCGen
+    PCGen --&gt; GoTest</pre><figcaption id="diagram-1-title">ojas-gusset-engine static library build and Go CGO linking pipeline</figcaption></figure>
 <hr>
-<h2 id="pkg-config-specification-gogussetpc">Pkg-Config Specification (<code>go/gusset.pc</code>) <a class="anchor" href="#pkg-config-specification-gogussetpc" aria-label="Link to this section">#</a></h2>
-<div class="code"><span class="code-lang">ini</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>prefix=${pcfiledir}/..
-libdir=${prefix}/target/debug
-includedir=${pcfiledir}/../../../devtools/gusset/internal/ffi
+<h2 id="prefix-install--pkg-config-specification">Prefix Install &amp; Pkg-Config Specification <a class="anchor" href="#prefix-install--pkg-config-specification" aria-label="Link to this section">#</a></h2>
+<p>Building <code>ojas-gusset-engine</code> from source requires the sibling checkout layout (<code>../tessl</code> and <code>../../devtools/gusset</code>; see the repository <a href="readme.html#quick-start">Quick start</a>) and an <code>objcopy</code> (<code>rustup component add llvm-tools</code>, <code>llvm-objcopy</code>, or Linux binutils <code>objcopy</code>) so <code>gussetseal -strip-lto</code> can remove LLVM bitcode sections required by Go 1.26.11 and 1.27.4+ (GO-2026-6853).</p>
+<div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code># Build, strip LLVM bitcode, and install into an out-of-tree prefix
+make install PREFIX=/opt/ojas PROFILE=release
+
+# Staged install for container packaging (DESTDIR is never written into gusset.pc)
+make install PREFIX=/usr/local DESTDIR=/tmp/stage PROFILE=release
+
+# Remove installed artifacts
+make uninstall PREFIX=/opt/ojas</code></pre></div>
+<p><code>make install</code> generates <code>$(PREFIX)/lib/pkgconfig/gusset.pc</code> from <a href="https://github.com/bharathvbcr/ojas/blob/main/gusset.pc.in" rel="noopener"><code>gusset.pc.in</code></a> with <code>Version: 0.0.3</code>, an absolute <code>libdir</code>, and OS-specific linker flags (no sibling checkout paths, no <code>DESTDIR</code>):</p>
+<ul>
+<li><strong>macOS (<code>Darwin</code>):</strong>
+<div class="code"><span class="code-lang">ini</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>libdir=/opt/ojas/lib
 
 Name: gusset
-Description: ojas umbrella staticlib (libgusset.a)
-Version: 0.0.2
-Libs: -L${libdir} -lgusset -lpthread -lm -ldl -lobjc -framework Metal -framework Foundation -framework QuartzCore -framework CoreFoundation -framework CoreGraphics -framework Accelerate -framework AudioToolbox -framework AVFoundation -framework CoreMedia -framework CoreVideo -framework ImageIO -framework VideoToolbox
-Cflags: -I${includedir}</code></pre></div>
+Description: ojas umbrella staticlib (libgusset.a), macOS (release profile)
+Version: 0.0.3
+Libs: -L${libdir} -lgusset -lpthread -lm -ldl -lobjc -framework Metal -framework Foundation -framework QuartzCore -framework CoreFoundation -framework CoreGraphics -framework Accelerate -framework AudioToolbox -framework AVFoundation -framework CoreMedia -framework CoreVideo -framework ImageIO -framework VideoToolbox</code></pre></div>
+</li>
+<li><strong>Linux (<code>Linux</code>):</strong>
+<div class="code"><span class="code-lang">ini</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>libdir=/opt/ojas/lib
+
+Name: gusset
+Description: ojas umbrella staticlib (libgusset.a), Linux (release profile)
+Version: 0.0.3
+Libs: -L${libdir} -lgusset -lgcc_s -lutil -lrt -lpthread -lm -ldl -lc</code></pre></div>
+</li>
+</ul>
+<p><code>PREFIX</code> (as well as <code>LIBDIR</code> and <code>PKGCONFIGDIR</code>) must not contain whitespace because <code>pkg-config</code> splits <code>Libs</code> on whitespace.</p>
 <hr>
 <h2 id="compilation-invariants--reminders">Compilation Invariants &amp; Reminders <a class="anchor" href="#compilation-invariants--reminders" aria-label="Link to this section">#</a></h2>
-<aside class="alert alert-caution"><p class="alert-title">Caution</p><p><strong>Go Build Cache Invalidation:</strong> Go&#39;s build caching mechanism does not monitor changes to externally built C/Rust archives like <code>libgusset.a</code>. When rebuilding <code>ojas-gusset-engine</code>, <strong>always run <code>go test</code> with the <code>-a</code> flag</strong> (force recompile) to avoid linking against stale object files:</p>
-<div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>cargo build -p ojas-gusset-engine
-cd go &amp;&amp; PKG_CONFIG_PATH=&#34;$PWD&#34; go test -a -tags gusset_pkgconfig -v -count=1 ./...</code></pre></div>
+<aside class="alert alert-caution"><p class="alert-title">Caution</p><p><strong>Go Build Cache Invalidation:</strong> Go&#39;s build cache does not monitor changes to externally built static archives (<code>libgusset.a</code>) or <code>pkg-config</code> prefixes. After reinstalling <code>ojas-gusset-engine</code>, switching branches, or toggling <code>PROFILE=debug|release</code>, <strong>always pass <code>-a</code></strong> on the next <code>go build</code> or <code>go test</code>:</p>
+<div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>make install PREFIX=/opt/ojas PROFILE=debug
+cd go &amp;&amp; PKG_CONFIG_PATH=/opt/ojas/lib/pkgconfig go test -a -tags gusset_pkgconfig -v -count=1 ./...</code></pre></div>
 </aside>
-<aside class="alert alert-note"><p class="alert-title">Note</p><p>On Linux machines, point <code>PKG_CONFIG_PATH</code> to <code>go/linux</code> so that macOS-specific frameworks (<code>-framework Accelerate</code>, <code>-framework Metal</code>) are omitted in favor of standard Linux runtime libraries.</p>
+<aside class="alert alert-note"><p class="alert-title">Note</p><p><strong><code>CGO_LDFLAGS</code> fallback:</strong> External Go builds that do not use <code>pkg-config</code> can omit <code>-tags gusset_pkgconfig</code> and pass <code>CGO_LDFLAGS=&#34;-L/opt/ojas/lib -lgusset &lt;os-libs&gt;&#34;</code> directly (using the Linux or macOS flags listed above).</p>
 </aside>
       </article>
       <p class="ref-source">Rendered from <a href="https://github.com/bharathvbcr/ojas/blob/main/ojas-gusset-engine/README.md" rel="noopener"><code>ojas-gusset-engine/README.md</code></a>. If this page and the repository disagree, the repository wins.</p>
@@ -229,7 +250,7 @@ cd go &amp;&amp; PKG_CONFIG_PATH=&#34;$PWD&#34; go test -a -tags gusset_pkgconfi
     </main>
     <nav class="ref-toc" aria-label="On this page"><p>On this page</p><ol>
 <li><a href="#build--linking-pipeline">Build &amp; Linking Pipeline</a></li>
-<li><a href="#pkg-config-specification-gogussetpc">Pkg-Config Specification (go/gusset.pc)</a></li>
+<li><a href="#prefix-install--pkg-config-specification">Prefix Install &amp; Pkg-Config Specification</a></li>
 <li><a href="#compilation-invariants--reminders">Compilation Invariants &amp; Reminders</a></li>
 </ol></nav>
   </div>

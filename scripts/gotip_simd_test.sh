@@ -23,6 +23,7 @@ for s in gotip.sh simd_bench.sh; do cp "$SRC/$s" "$ROOT/scripts/$s"; done
 stub() { printf '#!/usr/bin/env bash\n%s\n' "$2" >"$STUBS/$1"; chmod +x "$STUBS/$1"; }
 stub uname 'echo "${STUB_UNAME:-Darwin}"'
 stub cargo 'echo "cargo $*" >>"$STUB_LOG"; exit "${STUB_CARGO_RC:-0}"'
+stub make 'echo "make $*" >>"$STUB_LOG"; exit "${STUB_MAKE_RC:-0}"'
 stub rustup '[ "${STUB_RUSTUP_FAIL:-0}" = 1 ] && exit 1
 if [ -n "${STUB_BIG_LIST:-}" ]; then
   echo "nightly-2026-10-05-aarch64-apple-darwin"; i=0; while [ $i -lt 30000 ]; do echo "filler-$i-aarch64-apple-darwin"; i=$((i + 1)); done; exit 0
@@ -66,22 +67,22 @@ run gotip.sh -- uname cargo
 [[ "$rc" -eq 3 ]]; check "gotip.sh without gotip exits 3, never 0 (got $rc)" $?
 has "NOT RUN: gotip is not on PATH" && reason_has "gotip is not on PATH"; check "gotip.sh without gotip: names it on stderr and in the reason file" $?
 
-run gotip.sh -- uname cargo gotip
+run gotip.sh -- uname cargo make gotip
 [[ "$rc" -eq 0 ]] && log_has "gotip test -a -tags gusset_pkgconfig -count=1 -timeout 20m ./..."; check "gotip.sh present: runs gotip test with -a (got $rc)" $?
-log_has "cargo build --offline -p ojas-gusset-engine"; check "gotip.sh present: builds the staticlib first" $?
-grep -q 'PKG_CONFIG_PATH=.*/go$' "$LOG"; check "gotip.sh on Darwin: PKG_CONFIG_PATH is go/" $?
-run gotip.sh STUB_UNAME=Linux -- uname cargo gotip
-grep -q 'PKG_CONFIG_PATH=.*/go/linux$' "$LOG"; check "gotip.sh on Linux: PKG_CONFIG_PATH is go/linux" $?
-run gotip.sh STUB_UNAME=Plan9 -- uname cargo gotip
+log_has "install PREFIX=" && log_has "PROFILE=debug CARGO_FLAGS=--offline"; check "gotip.sh present: installs the staticlib into a temp prefix first" $?
+grep -q 'PKG_CONFIG_PATH=.*/lib/pkgconfig$' "$LOG"; check "gotip.sh on Darwin: PKG_CONFIG_PATH ends /lib/pkgconfig" $?
+run gotip.sh STUB_UNAME=Linux -- uname cargo make gotip
+grep -q 'PKG_CONFIG_PATH=.*/lib/pkgconfig$' "$LOG"; check "gotip.sh on Linux: PKG_CONFIG_PATH ends /lib/pkgconfig" $?
+run gotip.sh STUB_UNAME=Plan9 -- uname cargo make gotip
 [[ "$rc" -eq 1 ]] && has "Plan9"; check "gotip.sh on an unsupported OS: exits 1 naming it (got $rc)" $?
-run gotip.sh STUB_GOTIP_VERSION_FAIL=1 -- uname cargo gotip
+run gotip.sh STUB_GOTIP_VERSION_FAIL=1 -- uname cargo make gotip
 [[ "$rc" -eq 3 ]] && has "not downloaded"; check "gotip.sh installed but not downloaded: exits 3 with its message (got $rc)" $?
-run gotip.sh STUB_GOTIP_TEST_RC=3 -- uname cargo gotip
+run gotip.sh STUB_GOTIP_TEST_RC=3 -- uname cargo make gotip
 [[ "$rc" -eq 1 ]]; check "gotip.sh: a gotip test rc of 3 is remapped to 1 (got $rc)" $?
-run gotip.sh STUB_GOTIP_TEST_RC=2 -- uname cargo gotip
+run gotip.sh STUB_GOTIP_TEST_RC=2 -- uname cargo make gotip
 [[ "$rc" -eq 2 ]]; check "gotip.sh: another failing rc passes through (got $rc)" $?
-run gotip.sh STUB_CARGO_RC=3 -- uname cargo gotip
-[[ "$rc" -eq 1 ]]; check "gotip.sh: a cargo build rc of 3 is remapped to 1 (got $rc)" $?
+run gotip.sh STUB_MAKE_RC=3 -- uname cargo make gotip
+[[ "$rc" -eq 1 ]]; check "gotip.sh: a make install rc of 3 is remapped to 1 (got $rc)" $?
 
 # simd_bench.sh
 DATED="stable-aarch64-apple-darwin (default)\nnightly-2026-10-05-aarch64-apple-darwin\n"

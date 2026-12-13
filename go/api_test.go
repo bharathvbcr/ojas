@@ -987,35 +987,59 @@ func TestCancelledContextIsAContextError(t *testing.T) {
 }
 
 func TestPkgconfigNamesAppleFrameworks(t *testing.T) {
-	for _, path := range []string{"gusset.pc", "release/gusset.pc"} {
-		body, err := os.ReadFile(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		text := string(body)
-		for _, fragment := range []string{"-framework Metal", "-framework Foundation", "-framework QuartzCore", "-framework CoreFoundation", "-framework CoreGraphics", "-framework Accelerate", "-framework AudioToolbox", "-framework AVFoundation", "-framework CoreMedia", "-framework CoreVideo", "-framework ImageIO", "-framework VideoToolbox", "-lobjc"} {
-			if !strings.Contains(text, fragment) {
-				t.Fatalf("%s missing %s", path, fragment)
-			}
+	// Checked-in repo-relative .pc files are retired in favour of `make install`.
+	for _, retired := range []string{"gusset.pc", "linux/gusset.pc", "release/gusset.pc"} {
+		if _, err := os.Stat(retired); !os.IsNotExist(err) {
+			t.Fatalf("retired pkg-config file %s must not exist", retired)
 		}
 	}
-	debug, err := os.ReadFile("gusset.pc")
+
+	tmplBytes, err := os.ReadFile("../gusset.pc.in")
 	if err != nil {
 		t.Fatal(err)
 	}
-	release, err := os.ReadFile("release/gusset.pc")
+	tmpl := string(tmplBytes)
+	for _, want := range []string{"libdir=@LIBDIR@", "Version: @VERSION@", "Libs: -L${libdir} -lgusset @LIBS@"} {
+		if !strings.Contains(tmpl, want) {
+			t.Fatalf("gusset.pc.in missing %q", want)
+		}
+	}
+	if strings.Contains(tmpl, "devtools/gusset") {
+		t.Fatalf("gusset.pc.in must not reference sibling devtools/gusset:\n%s", tmpl)
+	}
+
+	mkBytes, err := os.ReadFile("../Makefile")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(debug), "target/debug") || !strings.Contains(string(release), "target/release") {
-		t.Fatal("pc files do not name distinct profiles")
+	mk := string(mkBytes)
+	var darwinLine, linuxLine string
+	for _, line := range strings.Split(mk, "\n") {
+		if strings.HasPrefix(line, "DARWIN_LIBS") {
+			darwinLine = line
+		}
+		if strings.HasPrefix(line, "LINUX_LIBS") {
+			linuxLine = line
+		}
 	}
-	linux, err := os.ReadFile("linux/gusset.pc")
-	if err != nil {
-		t.Fatal(err)
+	if darwinLine == "" || linuxLine == "" {
+		t.Fatalf("Makefile must define DARWIN_LIBS and LINUX_LIBS")
 	}
-	if strings.Contains(string(linux), "-framework") || !strings.Contains(string(linux), "target/debug") || !strings.Contains(string(linux), "-lgusset") {
-		t.Fatalf("linux/gusset.pc must link target/debug libgusset without Apple frameworks:\n%s", linux)
+	for _, fragment := range []string{"-framework Metal", "-framework Foundation", "-framework QuartzCore", "-framework CoreFoundation", "-framework CoreGraphics", "-framework Accelerate", "-framework AudioToolbox", "-framework AVFoundation", "-framework CoreMedia", "-framework CoreVideo", "-framework ImageIO", "-framework VideoToolbox", "-lobjc"} {
+		if !strings.Contains(darwinLine, fragment) {
+			t.Fatalf("Makefile DARWIN_LIBS missing %s", fragment)
+		}
+	}
+	if strings.Contains(linuxLine, "-framework") {
+		t.Fatalf("Makefile LINUX_LIBS must not link Apple frameworks: %s", linuxLine)
+	}
+	for _, fragment := range []string{"-lgcc_s", "-lutil", "-lrt", "-lpthread", "-lm", "-ldl", "-lc"} {
+		if !strings.Contains(linuxLine, fragment) {
+			t.Fatalf("Makefile LINUX_LIBS missing %s", fragment)
+		}
+	}
+	if !strings.Contains(mk, "gussetseal -strip-lto") {
+		t.Fatalf("Makefile install must strip LLVM bitcode via gussetseal -strip-lto")
 	}
 }
 

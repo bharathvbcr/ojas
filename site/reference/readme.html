@@ -651,7 +651,7 @@ License:         MIT OR Apache-2.0</code></pre></div>
 <tbody>
 <tr><td><code>$BASE/research/ojas</code></td><td><a href="https://github.com/bharathvbcr/ojas" rel="noopener">bharathvbcr/ojas</a></td><td>this workspace</td></tr>
 <tr><td><code>$BASE/research/tessl</code></td><td><a href="https://github.com/bharathvbcr/tessl" rel="noopener">bharathvbcr/tessl</a></td><td>every build, on every OS. <code>ojas-metal</code>, <code>ojas-qwen35</code> and <code>ojas-cluster</code> declare <code>path = &#34;../../tessl&#34;</code>, and cargo reads that manifest to resolve the workspace even where tessl itself does not compile (it builds only on macOS). tessl in turn names <code>ojas-core</code> and <code>ojas-io</code> as versioned crates.io dependencies (older tessl: paths <code>../ojas/ojas-core</code> and <code>../ojas/ojas-io</code>); the root <code>Cargo.toml</code> <code>[patch.crates-io]</code> points both at this workspace, since neither is published.</td></tr>
-<tr><td><code>$BASE/devtools/gusset</code></td><td><a href="https://github.com/bharathvbcr/gusset" rel="noopener">bharathvbcr/gusset</a></td><td>every build, on every OS. <code>ojas-capi</code> and <code>ojas-gusset-engine</code> depend on <code>../../../devtools/gusset/crates/gusset</code>; <code>go/go.mod</code> (<code>replace</code>) and <code>go/gusset.pc</code> point at the same checkout.</td></tr>
+<tr><td><code>$BASE/devtools/gusset</code></td><td><a href="https://github.com/bharathvbcr/gusset" rel="noopener">bharathvbcr/gusset</a></td><td>every build, on every OS. <code>ojas-capi</code> and <code>ojas-gusset-engine</code> depend on <code>../../../devtools/gusset/crates/gusset</code>.</td></tr>
 <tr><td><code>$BASE/research/sparsl</code></td><td><a href="https://github.com/bharathvbcr/sparsl" rel="noopener">bharathvbcr/sparsl</a></td><td>optional. No ojas manifest depends on it; clone it only to work on the sparse extension.</td></tr>
 </tbody></table></div>
 <p>All three required repositories are public. The checkout directory must be named <code>ojas</code>, with <code>tessl</code> beside it and <code>gusset</code> at <code>../../devtools/gusset</code> from it, because tessl depends back on <code>../ojas</code>:</p>
@@ -695,8 +695,7 @@ Do not guess a path, version or command: read it from the files named below.
    (`git rev-parse --show-toplevel` is a directory named ojas whose Cargo.toml lists
    ojas-core), BASE is two levels above that root. Otherwise BASE is the current
    directory. Tell me the BASE you resolved and wait for my yes before cloning.
-   These relative positions are fixed by the Cargo manifests, ojas/go/go.mod and
-   ojas/go/gusset.pc, so keep the names exactly:
+   These relative positions are fixed by the Cargo manifests, so keep the names exactly:
      BASE/research/ojas     https://github.com/bharathvbcr/ojas.git    required
      BASE/research/tessl    https://github.com/bharathvbcr/tessl.git   required on every OS
      BASE/devtools/gusset   https://github.com/bharathvbcr/gusset.git  required on every OS
@@ -733,9 +732,8 @@ Do not guess a path, version or command: read it from the files named below.
      Linux without a GPU (what the Linux CI job runs):
        OJAS_WGPU_ALLOW_CPU_ADAPTER=1 cargo test --workspace --release --no-fail-fast -- --test-threads=1
    Go bindings (the -a flag is required: Go&#39;s cache does not track libgusset.a):
-     cargo build -p ojas-gusset-engine
-     cd go &amp;&amp; PKG_CONFIG_PATH=&#34;$PWD&#34; go test -a -tags gusset_pkgconfig -count=1 -timeout 15m ./...
-     (on Linux use PKG_CONFIG_PATH=&#34;$PWD/linux&#34;)
+     make install PREFIX=&#34;$HOME/.local&#34; PROFILE=debug
+     cd go &amp;&amp; PKG_CONFIG_PATH=&#34;$HOME/.local/lib/pkgconfig&#34; go test -a -tags gusset_pkgconfig -count=1 -timeout 15m ./...
    Every SKIP line is a test that did not run; count and report them separately.
 
 6. Rules for any change you make afterwards:
@@ -761,12 +759,12 @@ cargo test -p ojas-model --release --no-fail-fast -- --test-threads=1
 # Run the complete workspace test suite in release mode
 cargo test --workspace --release -- --test-threads=1</code></pre></div>
 <h3 id="in-process-go-client-tests">In-Process Go Client Tests <a class="anchor" href="#in-process-go-client-tests" aria-label="Link to this section">#</a></h3>
-<div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code># 1. Build the umbrella Rust static library archive
-cargo build -p ojas-gusset-engine
+<div class="code"><span class="code-lang">bash</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code># 1. Build, strip LLVM bitcode (GO-2026-6853), and install libgusset.a + gusset.pc
+make install PREFIX=&#34;$HOME/.local&#34; PROFILE=debug
 
-# 2. Run the Go tests with pkg-config linking against target/debug/libgusset.a
-cd go &amp;&amp; PKG_CONFIG_PATH=&#34;$PWD&#34; go test -a -tags gusset_pkgconfig -count=1 -timeout 15m ./...</code></pre></div>
-<aside class="alert alert-caution"><p class="alert-title">Caution</p><p>The <code>-a</code> flag is <strong>mandatory</strong> when testing Go bindings because Go&#39;s build cache does not monitor changes to <code>libgusset.a</code>. <code>go/gusset.pc</code> links Apple frameworks; on Linux systems use <code>PKG_CONFIG_PATH=&#34;$PWD/linux&#34;</code>.</p>
+# 2. Run the Go tests with pkg-config linking against the installed prefix
+cd go &amp;&amp; PKG_CONFIG_PATH=&#34;$HOME/.local/lib/pkgconfig&#34; go test -a -tags gusset_pkgconfig -count=1 -timeout 15m ./...</code></pre></div>
+<aside class="alert alert-caution"><p class="alert-title">Caution</p><p>The <code>-a</code> flag is <strong>mandatory</strong> when testing Go bindings after reinstalling <code>libgusset.a</code> or switching profiles because Go&#39;s build cache does not monitor changes to external static archives. <code>make install</code> generates OS-appropriate <code>gusset.pc</code> flags automatically on macOS and Linux.</p>
 </aside>
 <hr>
 <h2 id="documentation--web-directory">Documentation &amp; Web Directory <a class="anchor" href="#documentation--web-directory" aria-label="Link to this section">#</a></h2>

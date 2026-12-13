@@ -43,6 +43,7 @@ case "$*" in "doc "*) echo "rustdocflags[$*]=${RUSTDOCFLAGS:-}" >>"$STUB_LOG" ;;
 if [ -n "${STUB_CARGO_FAIL:-}" ]; then case "$*" in *"$STUB_CARGO_FAIL"*) exit 101 ;; esac; fi'
 stub cargo-deny 'exit 0'
 stub devcouncil 'echo "devcouncil $*" >>"$STUB_LOG"'
+stub make 'echo "make $*" >>"$STUB_LOG"; exit "${STUB_MAKE_RC:-0}"'
 stub go 'echo "go $* PKG_CONFIG_PATH=${PKG_CONFIG_PATH:-}" >>"$STUB_LOG"; echo "go version stub"'
 stub rustup '[ "${STUB_RUSTUP_FAIL:-0}" = 1 ] && exit 1
 printf "%b" "${STUB_TOOLCHAINS-stable-aarch64-apple-darwin (default)\nnightly-2026-10-05-aarch64-apple-darwin\n1.97-aarch64-apple-darwin\n}"'
@@ -102,7 +103,7 @@ run() {
   out="$(cat "$tmp/run.out")"
   if [[ "$rc" -eq 124 ]]; then out="$out"$'\n'"TIMED OUT after ${CASE_TIMEOUT}s"; fi
 }
-BASE=(uname cargo cargo-deny go rustup devcouncil)
+BASE=(uname cargo cargo-deny make go rustup devcouncil)
 HEAVY="OJAS_MAC_HEAVY=$STUBS/mac_heavy.sh"
 check() { # DESCRIPTION CONDITION-EXIT-CODE
   if [[ "$2" -ne 0 ]]; then
@@ -203,7 +204,7 @@ run "$HEAVY" "STUB_TOOLCHAINS=stable-aarch64-apple-darwin (default)\nnightly-aar
 log_has "cargo test --workspace --release" && log_lacks "+nightly"; check "8 dated nightly absent: later gates ran, no nightly cargo" $?
 
 # 9. rustup missing: both rustup gates are not run, with the reason.
-run "$HEAVY" -- uname cargo cargo-deny go gotip devcouncil
+run "$HEAVY" -- uname cargo cargo-deny make go gotip devcouncil
 [[ "$rc" -eq 3 ]] && has "rustup not found" && [[ "$(last)" == *nightly* ]] && [[ "$(last)" == *msrv* ]]; check "9 rustup missing: rc 3, nightly and msrv not run, reason 'rustup not found' (got $rc)" $?
 
 # 10. A failing probe is a failure, not a skip.
@@ -230,7 +231,7 @@ run "$HEAVY" STUB_GOTIP_VERSION_FAIL=1 -- "${BASE[@]}" gotip
 run STUB_UNAME=Linux -- "${BASE[@]}" gotip
 [[ "$rc" -eq 0 ]] && [[ "$(last)" == "ci:local OK" ]]; check "14 Linux: rc 0, ci:local OK (got $rc)" $?
 has "mac_heavy not used" && [[ "$(cnt mac_heavy)" -eq 0 ]]; check "14 Linux: wrapper not used" $?
-grep -q 'PKG_CONFIG_PATH=.*/go/linux$' "$LOG"; check "14 Linux: PKG_CONFIG_PATH ends /go/linux" $?
+grep -q 'PKG_CONFIG_PATH=.*/lib/pkgconfig$' "$LOG" && log_has "install PREFIX="; check "14 Linux: make install into temp prefix and PKG_CONFIG_PATH ends /lib/pkgconfig" $?
 log_has "cargo check -p ojas-hip --all-targets"; check "14 Linux: ojas-hip check ran" $?
 log_lacks "accelerate" && has "accelerate: not applicable" && ! has "INCOMPLETE"; check "14 Linux: accelerate not run, printed not applicable, not a skip" $?
 log_line "cargo doc -p ojas-simd --no-deps" && log_line "rustdocflags[doc -p ojas-simd --no-deps]=-D warnings" && log_lacks "doc -p ojas-simd --no-deps --features"
@@ -238,7 +239,7 @@ check "14 Linux: plain ojas-simd doc ran with -D warnings, no accelerate doc" $?
 log_lacks "script run_paired_test.sh"; check "14 Linux: run_paired_test (Darwin-only) not run" $?
 log_has "script check_skips.sh count linux " && log_lacks "count darwin-gpu"; check "14 Linux: counts the linux profile, not darwin-gpu" $?
 run "$HEAVY" -- "${BASE[@]}" gotip
-grep -q 'PKG_CONFIG_PATH=.*/go$' "$LOG" && ! grep -q 'PKG_CONFIG_PATH=.*/go/linux' "$LOG"; check "14b Darwin: PKG_CONFIG_PATH is go/, not go/linux" $?
+grep -q 'PKG_CONFIG_PATH=.*/lib/pkgconfig$' "$LOG" && log_has "install PREFIX="; check "14b Darwin: make install into temp prefix and PKG_CONFIG_PATH ends /lib/pkgconfig" $?
 run STUB_UNAME=FreeBSD -- "${BASE[@]}" gotip
 [[ "$rc" -eq 1 ]] && has "FreeBSD"; check "14c unsupported OS: rc 1 naming it (got $rc)" $?
 

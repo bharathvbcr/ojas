@@ -469,7 +469,7 @@ ojas path-depends on two sibling repositories, and one of them path-depends back
 | :--- | :--- | :--- |
 | `$BASE/research/ojas` | [bharathvbcr/ojas](https://github.com/bharathvbcr/ojas) | this workspace |
 | `$BASE/research/tessl` | [bharathvbcr/tessl](https://github.com/bharathvbcr/tessl) | every build, on every OS. `ojas-metal`, `ojas-qwen35` and `ojas-cluster` declare `path = "../../tessl"`, and cargo reads that manifest to resolve the workspace even where tessl itself does not compile (it builds only on macOS). tessl in turn names `ojas-core` and `ojas-io` as versioned crates.io dependencies (older tessl: paths `../ojas/ojas-core` and `../ojas/ojas-io`); the root `Cargo.toml` `[patch.crates-io]` points both at this workspace, since neither is published. |
-| `$BASE/devtools/gusset` | [bharathvbcr/gusset](https://github.com/bharathvbcr/gusset) | every build, on every OS. `ojas-capi` and `ojas-gusset-engine` depend on `../../../devtools/gusset/crates/gusset`; `go/go.mod` (`replace`) and `go/gusset.pc` point at the same checkout. |
+| `$BASE/devtools/gusset` | [bharathvbcr/gusset](https://github.com/bharathvbcr/gusset) | every build, on every OS. `ojas-capi` and `ojas-gusset-engine` depend on `../../../devtools/gusset/crates/gusset`. |
 | `$BASE/research/sparsl` | [bharathvbcr/sparsl](https://github.com/bharathvbcr/sparsl) | optional. No ojas manifest depends on it; clone it only to work on the sparse extension. |
 
 All three required repositories are public. The checkout directory must be named `ojas`, with `tessl` beside it and `gusset` at `../../devtools/gusset` from it, because tessl depends back on `../ojas`:
@@ -521,8 +521,7 @@ Do not guess a path, version or command: read it from the files named below.
    (`git rev-parse --show-toplevel` is a directory named ojas whose Cargo.toml lists
    ojas-core), BASE is two levels above that root. Otherwise BASE is the current
    directory. Tell me the BASE you resolved and wait for my yes before cloning.
-   These relative positions are fixed by the Cargo manifests, ojas/go/go.mod and
-   ojas/go/gusset.pc, so keep the names exactly:
+   These relative positions are fixed by the Cargo manifests, so keep the names exactly:
      BASE/research/ojas     https://github.com/bharathvbcr/ojas.git    required
      BASE/research/tessl    https://github.com/bharathvbcr/tessl.git   required on every OS
      BASE/devtools/gusset   https://github.com/bharathvbcr/gusset.git  required on every OS
@@ -559,9 +558,8 @@ Do not guess a path, version or command: read it from the files named below.
      Linux without a GPU (what the Linux CI job runs):
        OJAS_WGPU_ALLOW_CPU_ADAPTER=1 cargo test --workspace --release --no-fail-fast -- --test-threads=1
    Go bindings (the -a flag is required: Go's cache does not track libgusset.a):
-     cargo build -p ojas-gusset-engine
-     cd go && PKG_CONFIG_PATH="$PWD" go test -a -tags gusset_pkgconfig -count=1 -timeout 15m ./...
-     (on Linux use PKG_CONFIG_PATH="$PWD/linux")
+     make install PREFIX="$HOME/.local" PROFILE=debug
+     cd go && PKG_CONFIG_PATH="$HOME/.local/lib/pkgconfig" go test -a -tags gusset_pkgconfig -count=1 -timeout 15m ./...
    Every SKIP line is a test that did not run; count and report them separately.
 
 6. Rules for any change you make afterwards:
@@ -597,15 +595,15 @@ cargo test --workspace --release -- --test-threads=1
 ### In-Process Go Client Tests
 
 ```bash
-# 1. Build the umbrella Rust static library archive
-cargo build -p ojas-gusset-engine
+# 1. Build, strip LLVM bitcode (GO-2026-6853), and install libgusset.a + gusset.pc
+make install PREFIX="$HOME/.local" PROFILE=debug
 
-# 2. Run the Go tests with pkg-config linking against target/debug/libgusset.a
-cd go && PKG_CONFIG_PATH="$PWD" go test -a -tags gusset_pkgconfig -count=1 -timeout 15m ./...
+# 2. Run the Go tests with pkg-config linking against the installed prefix
+cd go && PKG_CONFIG_PATH="$HOME/.local/lib/pkgconfig" go test -a -tags gusset_pkgconfig -count=1 -timeout 15m ./...
 ```
 
 > [!CAUTION]
-> The `-a` flag is **mandatory** when testing Go bindings because Go's build cache does not monitor changes to `libgusset.a`. `go/gusset.pc` links Apple frameworks; on Linux systems use `PKG_CONFIG_PATH="$PWD/linux"`.
+> The `-a` flag is **mandatory** when testing Go bindings after reinstalling `libgusset.a` or switching profiles because Go's build cache does not monitor changes to external static archives. `make install` generates OS-appropriate `gusset.pc` flags automatically on macOS and Linux.
 
 ---
 

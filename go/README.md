@@ -168,18 +168,40 @@ flowchart TD
 
 ## Compiling & Testing
 
-```bash
-# 1. Build the umbrella Rust static library archive
-cargo build -p ojas-gusset-engine
+### Option A — Prefix installation (`pkg-config`, recommended)
 
-# 2. Run the Go tests with pkg-config linking against target/debug/libgusset.a.
+Building `libgusset.a` from an `ojas` checkout requires the sibling checkout layout (`../tessl` and `../../devtools/gusset`; see the repository [Quick start](../README.md#quick-start)). Once installed into an out-of-tree `PREFIX`, external Go modules outside the `ojas` repository can import `github.com/bharathvbcr/ojas/go` with no sibling checkout or `replace` directive.
+
+```bash
+# 1. Build, strip LLVM bitcode (GO-2026-6853), and install libgusset.a + gusset.pc
+#    PROFILE defaults to release; pass PROFILE=debug for faster dev builds.
+#    Requires an objcopy (`llvm-tools` rustup component, `llvm-objcopy`, or Linux `objcopy`).
+make install PREFIX=/opt/ojas PROFILE=debug
+
+# 2. Run the Go tests against the installed prefix.
 #    -a is required: Go's build cache does not track libgusset.a!
-cd go && PKG_CONFIG_PATH="$PWD" go test -a -tags gusset_pkgconfig -v -count=1 ./...
+cd go && PKG_CONFIG_PATH=/opt/ojas/lib/pkgconfig go test -a -tags gusset_pkgconfig -v -count=1 ./...
+```
+
+`make install` runs `gussetseal -strip-lto` to remove LLVM bitcode sections from `libgusset.a` (required by Go 1.26.11 and 1.27.4+ under GO-2026-6853) and generates `$(PREFIX)/lib/pkgconfig/gusset.pc` (`Version: 0.0.3`) with OS-appropriate linker flags: Apple frameworks on macOS and standard glibc libraries (`-lgcc_s -lutil -lrt -lpthread -lm -ldl -lc`) on Linux.
+
+* **Custom prefix & staged packaging:** `PREFIX` defaults to `/usr/local` (when writable) or `$HOME/.local` and must not contain whitespace. Pass `DESTDIR=/path/to/stage` when packaging into a container rootfs; `DESTDIR` controls where files are written and is never embedded in `gusset.pc`.
+* **Uninstall:** `make uninstall PREFIX=/opt/ojas` removes the installed `libgusset.a` and `gusset.pc`.
+* **External Go applications:** Import `github.com/bharathvbcr/ojas/go` and build with `PKG_CONFIG_PATH="$PREFIX/lib/pkgconfig" go build -tags gusset_pkgconfig ./...`.
+
+### Option B — Direct `CGO_LDFLAGS` fallback
+
+If you prefer not to use `pkg-config`, link directly against the stripped archive (or an out-of-tree Cargo output directory):
+
+```bash
+# Linux
+CGO_LDFLAGS="-L/opt/ojas/lib -lgusset -lgcc_s -lutil -lrt -lpthread -lm -ldl -lc" go test -a -count=1 ./...
+
+# macOS
+CGO_LDFLAGS="-L/opt/ojas/lib -lgusset -lpthread -lm -ldl -lobjc -framework Metal -framework Foundation -framework QuartzCore -framework CoreFoundation -framework CoreGraphics -framework Accelerate -framework AudioToolbox -framework AVFoundation -framework CoreMedia -framework CoreVideo -framework ImageIO -framework VideoToolbox" go test -a -count=1 ./...
 ```
 
 The tests load `../ojas-capi/tests/fixtures/nano.safetensors`, a checked-in 40 KB nanolab model (2 layers, d 16, vocab 64).
 
 > [!CAUTION]
-> The `-a` flag is **strictly required** for `go test`. Go's build cache does not monitor changes to external static archives (`libgusset.a`), so omitting `-a` may cause tests to link against stale object code.
->
-> On Linux, run with `PKG_CONFIG_PATH="$PWD/linux"` to link standard glibc libraries (`-lgcc_s -lutil -lrt -lpthread -lm -ldl -lc`) instead of Apple macOS frameworks.
+> The `-a` flag is **strictly required** for the first `go build` or `go test` after reinstalling `libgusset.a`, switching branches, or changing `PROFILE` (`debug` vs `release`). Go's build cache does not hash external static archives or `pkg-config` outputs, so omitting `-a` can link against stale object code.
