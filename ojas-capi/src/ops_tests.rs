@@ -803,7 +803,7 @@ fn stress_cuda_and_every_unknown_device_are_refused_on_every_entry_point() {
             .map(|s| s.id)
             .expect_err("a session was created");
             if device == load::DEVICE_CUDA {
-                assert_eq!(err, load::CUDA_REFUSED, "{op}");
+                assert_eq!(err, crate::cuda_refused(), "{op}");
             } else {
                 assert_eq!(err, format!("load: unknown device {device}"), "{op}");
             }

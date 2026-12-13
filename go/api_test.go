@@ -867,14 +867,21 @@ func deviceLeg(t *testing.T, dir string, device uint32) {
 }
 
 // DeviceWgpu trains and samples like a CPU model. With no wgpu adapter the
-// load is a "wgpu:" error and leaves no session behind.
+// load fails with a *RefusalError matching ErrDeviceUnavailable and leaves no
+// session behind.
 func TestWgpuSessionMatchesCPU(t *testing.T) {
 	dir := harness(t)
 	ctx := context.Background()
 	probe, err := LoadModel(ctx, "model.safetensors", LoadOptions{Device: DeviceWgpu})
 	if err != nil {
-		if !strings.HasPrefix(engineMessage(err), "wgpu:") {
+		var refusal *RefusalError
+		if !errors.Is(err, ErrDeviceUnavailable) || !errors.As(err, &refusal) ||
+			refusal.Device != RefusalDeviceWgpu || refusal.Reason != RefusalReasonNoDevice ||
+			!strings.HasPrefix(refusal.Detail, "wgpu:") {
 			t.Fatalf("wgpu load: %v", err)
+		}
+		if strings.Contains(err.Error(), "ojas:REFUSAL[") {
+			t.Fatalf("wire header leaked into Error(): %v", err)
 		}
 		t.Logf("no wgpu adapter; checking the load failed closed: %v", err)
 		ids := make([]uint64, 0, 64)
@@ -906,8 +913,9 @@ func skipWithoutMetal4(t *testing.T) {
 	ctx := context.Background()
 	probe, err := LoadModel(ctx, "model.safetensors", LoadOptions{Device: DeviceMetal})
 	if err != nil {
-		msg := engineMessage(err)
-		if strings.HasPrefix(msg, "metal:") && strings.Contains(msg, "requires Metal 4") {
+		var refusal *RefusalError
+		if errors.Is(err, ErrDeviceUnavailable) && errors.As(err, &refusal) &&
+			refusal.Device == RefusalDeviceMetal && strings.Contains(refusal.Detail, "requires Metal 4") {
 			t.Skipf("no Metal 4 device: %v", err)
 		}
 		t.Fatalf("metal load: %v", err)
@@ -918,13 +926,21 @@ func skipWithoutMetal4(t *testing.T) {
 }
 
 // On macOS DeviceMetal trains and samples like a CPU model. Off macOS the
-// load is a "metal:" error.
+// load fails with a *RefusalError matching ErrDeviceUnavailable.
 func TestMetalSessionMatchesCPU(t *testing.T) {
 	dir := harness(t)
 	if runtime.GOOS != "darwin" {
 		id, err := LoadModel(context.Background(), "model.safetensors", LoadOptions{Device: DeviceMetal})
-		if err == nil || !strings.HasPrefix(engineMessage(err), "metal:") {
+		var refusal *RefusalError
+		if err == nil || !errors.Is(err, ErrDeviceUnavailable) || !errors.As(err, &refusal) ||
+			refusal.Class != RefusalClassDeviceUnavailable ||
+			refusal.Device != RefusalDeviceMetal ||
+			refusal.Reason != RefusalReasonNotCompiled ||
+			!strings.HasPrefix(refusal.Detail, "metal:") {
 			t.Fatalf("Metal off macOS: id=%d err=%v", id, err)
+		}
+		if strings.Contains(err.Error(), "ojas:REFUSAL[") {
+			t.Fatalf("wire header leaked into Error(): %v", err)
 		}
 		return
 	}

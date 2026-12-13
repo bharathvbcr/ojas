@@ -76,9 +76,10 @@ func SetModelRoot(ctx context.Context, dir string) error {
 // DeviceCPU and DeviceCPUParallel compute on the CPU. DeviceCPUParallel
 // splits large linears across Threads (1..=MaxCPUThreads). DeviceMetal
 // opens the Metal device at load and keeps the model there; DeviceWgpu does
-// the same with a wgpu device. With no such device the load fails with the
-// device's error ("metal:" or "wgpu:"), never a CPU session. Generate with
-// caller logits takes the argmax on the host.
+// the same with a wgpu device. With no such device the load fails with a
+// *RefusalError matching ErrDeviceUnavailable (never a CPU session), with
+// Device and Reason populated. Generate with caller logits takes the argmax
+// on the host.
 //
 // DeviceCPUAuto is DeviceCPUParallel with Threads chosen by the engine from
 // this machine: the usable CPUs, cut to a cgroup CPU quota, at most
@@ -173,7 +174,99 @@ var (
 	// neither empty nor an earlier checkpoint. Every file in it is as it
 	// was; save to an absent path or an empty directory instead.
 	ErrTarget = errors.New("ojas: save target is not a checkpoint directory")
+	// ErrDeviceUnavailable matches a *RefusalError whose Class is
+	// RefusalClassDeviceUnavailable: the requested backend is not compiled
+	// into this build, no usable device answered, or the device generation
+	// is unsupported. Use errors.As(err, &refusal) to inspect Device and
+	// Reason.
+	ErrDeviceUnavailable = errors.New("ojas: device unavailable")
+	// ErrUnsupported matches a *RefusalError whose Class is
+	// RefusalClassUnsupported: the requested operation, head dimension, or
+	// numerics mode is refused by the engine or backend. Use
+	// errors.As(err, &refusal) to inspect Reason (and Device when set).
+	ErrUnsupported = errors.New("ojas: unsupported")
 )
+
+// Structured refusal metadata values carried by RefusalError.
+const (
+	RefusalClassDeviceUnavailable = "device_unavailable"
+	RefusalClassUnsupported       = "unsupported"
+
+	RefusalDeviceMetal = "metal"
+	RefusalDeviceWgpu  = "wgpu"
+	RefusalDeviceCUDA  = "cuda"
+	RefusalDeviceCPU   = "cpu"
+
+	RefusalReasonNotCompiled         = "not_compiled"
+	RefusalReasonNoDevice            = "no_device"
+	RefusalReasonUnsupportedDevice   = "unsupported_device"
+	RefusalReasonUnsupportedOp       = "unsupported_op"
+	RefusalReasonUnsupportedHeadDim  = "unsupported_head_dim"
+	RefusalReasonUnsupportedNumerics = "unsupported_numerics"
+)
+
+// RefusalError is a structured engine refusal carrying machine-readable
+// refusal class, target device, and reason metadata parsed from ojas-capi's
+// in-band refusal header.
+//
+// Callers can match broad refusal classes with errors.Is(err, ErrDeviceUnavailable)
+// or errors.Is(err, ErrUnsupported), or inspect Device and Reason with
+// errors.As(err, &refusal). Error() returns the clean human-readable Detail
+// with the internal wire header stripped, while Unwrap() preserves the
+// original underlying error chain (including *gusset.Error).
+type RefusalError struct {
+	// Class is RefusalClassDeviceUnavailable or RefusalClassUnsupported.
+	Class string
+	// Device is the target device tag when applicable (RefusalDeviceMetal,
+	// RefusalDeviceWgpu, RefusalDeviceCUDA, or RefusalDeviceCPU), or empty
+	// when the refusal is not device-specific.
+	Device string
+	// Reason is the machine-readable refusal reason code (RefusalReason*).
+	Reason string
+	// Detail is the engine's diagnostic message with the internal wire header
+	// stripped.
+	Detail string
+	// Err is the underlying error from gusset or the C ABI.
+	Err error
+}
+
+// Error returns the clean diagnostic message without the internal wire header.
+func (e *RefusalError) Error() string {
+	if e == nil {
+		return ""
+	}
+	if e.Detail != "" {
+		return e.Detail
+	}
+	if e.Err != nil {
+		return e.Err.Error()
+	}
+	return "ojas: refusal"
+}
+
+// Unwrap returns the underlying error so errors.As / errors.Is can still
+// inspect the original gusset.Error chain.
+func (e *RefusalError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+// Is matches ErrDeviceUnavailable or ErrUnsupported according to Class.
+func (e *RefusalError) Is(target error) bool {
+	if e == nil {
+		return false
+	}
+	switch target {
+	case ErrDeviceUnavailable:
+		return e.Class == RefusalClassDeviceUnavailable
+	case ErrUnsupported:
+		return e.Class == RefusalClassUnsupported
+	default:
+		return false
+	}
+}
 
 // Numerics selects a CPU session's arithmetic contract.
 type Numerics uint32
