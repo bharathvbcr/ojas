@@ -262,9 +262,14 @@ jobs:
         if: runner.os == 'Linux'
         working-directory: ${{ env.OJAS }}
         run: go run scripts/benchreport/main.go plots -check
-      - name: Build libgusset.a (debug, the profile go/*.pc link)
+      - name: Build default libgusset.a and verify OP_PANIC is absent
         working-directory: ${{ env.OJAS }}
-        run: cargo build -p ojas-gusset-engine
+        run: |
+          cargo build -p ojas-gusset-engine
+          (cd go && PKG_CONFIG_PATH="$PWD/${{ matrix.pc }}" go test -a -tags 'gusset_pkgconfig ojas_default_archive' -count=1 -run '^TestDefaultArchiveRejectsOpPanic$' .)
+      - name: Build libgusset.a with test-panic-op (debug, the profile go/*.pc link)
+        working-directory: ${{ env.OJAS }}
+        run: cargo build -p ojas-gusset-engine --features test-panic-op
       - name: go test
         working-directory: ${{ env.OJAS }}/go
         # -a: Go's build cache does not track libgusset.a, so without it a

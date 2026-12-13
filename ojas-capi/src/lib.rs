@@ -29,10 +29,12 @@ mod tokenize;
 mod train;
 mod wire;
 
+#[cfg(feature = "test-panic-op")]
+pub use engine::OP_PANIC;
 pub use engine::{
-    dispatch, install_engine, OP_FREE, OP_GENERATE, OP_INSPECT, OP_LOAD, OP_NEW, OP_PANIC,
-    OP_RESUME, OP_SAMPLE, OP_SAVE, OP_SET_MEMORY_CEILING, OP_STEP_RETIRED, OP_SYSTEM_PROFILE,
-    OP_TOKENIZE, OP_TOKENIZER, OP_TRAIN_OPEN, OP_TRAIN_STEP,
+    dispatch, install_engine, OP_FREE, OP_GENERATE, OP_INSPECT, OP_LOAD, OP_NEW, OP_RESUME,
+    OP_SAMPLE, OP_SAVE, OP_SET_MEMORY_CEILING, OP_STEP_RETIRED, OP_SYSTEM_PROFILE, OP_TOKENIZE,
+    OP_TOKENIZER, OP_TRAIN_OPEN, OP_TRAIN_STEP,
 };
 pub use external::{
     register_external_device_provider, unregister_external_device_provider, ExternalDeviceProvider,

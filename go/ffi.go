@@ -203,15 +203,18 @@ func (r *record) bytes(prefix []byte) []byte {
 }
 
 var (
-	handleMu sync.Mutex
-	handle   *gusset.Handle
-	poisoned atomic.Bool
-	poolSize atomic.Uint32
+	handleMu        sync.Mutex
+	handle          *gusset.Handle
+	poisoned        atomic.Bool
+	poisonResetDone atomic.Bool
+	poolSize        atomic.Uint32
 	// bufferBudget is applied on the next Open. Negative values are refused
 	// by SetBufferBudget. Zero is unlimited.
 	bufferBudget atomic.Int64
 	closeMu      sync.Mutex
 	calls        callGate
+	// onEngineReset is an optional test hook invoked after each engineReset.
+	onEngineReset atomic.Pointer[func()]
 
 	// closeJoining is set for the whole gusset Close, including after Close's
 	// context returns early. ensureHandle refuses a new pool while it is set.
@@ -242,10 +245,11 @@ type closeFailure struct {
 // The mutex covers that count only. It is not held across the gusset call,
 // so two sessions still overlap.
 type callGate struct {
-	mu     sync.Mutex
-	closed bool
-	n      int
-	idle   sync.Cond
+	mu             sync.Mutex
+	closed         bool
+	poisonDraining bool
+	n              int
+	idle           sync.Cond
 }
 
 func (g *callGate) enter() error {
@@ -310,6 +314,68 @@ func (g *callGate) reopen() {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	g.closed = false
+}
+
+// schedulePoisonDrain launches at most one background goroutine to wait for
+// in-flight calls to leave the gate and then drop Rust sessions via
+// runEngineReset without racing closeHandle.
+func (g *callGate) schedulePoisonDrain() {
+	g.mu.Lock()
+	if g.poisonDraining || poisonResetDone.Load() {
+		g.mu.Unlock()
+		return
+	}
+	g.poisonDraining = true
+	g.mu.Unlock()
+	go drainPoisonedSessions()
+}
+
+// drainPoisonedSessions waits until all in-flight calls exit callGate while
+// the handle is poisoned, then acquires closeMu and resets Rust sessions
+// exactly once. Lock order is strictly closeMu -> calls.mu (never holding
+// calls.mu across closeMu.Lock) so it cannot deadlock with closeHandle.
+func drainPoisonedSessions() {
+	for {
+		calls.mu.Lock()
+		for calls.n > 0 && poisoned.Load() {
+			calls.idle.Wait()
+		}
+		if !poisoned.Load() || poisonResetDone.Load() {
+			calls.poisonDraining = false
+			calls.mu.Unlock()
+			return
+		}
+		calls.mu.Unlock()
+
+		closeMu.Lock()
+		if !poisoned.Load() || poisonResetDone.Load() {
+			calls.mu.Lock()
+			if !poisoned.Load() || poisonResetDone.Load() {
+				calls.poisonDraining = false
+				calls.mu.Unlock()
+				closeMu.Unlock()
+				return
+			}
+			calls.mu.Unlock()
+			closeMu.Unlock()
+			continue
+		}
+		calls.mu.Lock()
+		if calls.n > 0 {
+			calls.mu.Unlock()
+			closeMu.Unlock()
+			continue
+		}
+		calls.mu.Unlock()
+
+		runEngineReset()
+		poisonResetDone.Store(true)
+		calls.mu.Lock()
+		calls.poisonDraining = false
+		calls.mu.Unlock()
+		closeMu.Unlock()
+		return
+	}
 }
 
 func init() {
@@ -422,6 +488,13 @@ func engineReset() {
 	C.ojas_engine_reset()
 }
 
+func runEngineReset() {
+	engineReset()
+	if fn := onEngineReset.Load(); fn != nil {
+		(*fn)()
+	}
+}
+
 func setHeapCeiling(bytes uint64) uint64 {
 	return uint64(C.ojas_set_heap_ceiling(C.uint64_t(bytes)))
 }
@@ -469,7 +542,7 @@ func callEngine(ctx context.Context, opcode uint32, payload []byte) ([]byte, err
 	defer calls.leave()
 	refreshMemoryGovernor()
 	if poisoned.Load() {
-		return nil, gusset.ErrPoisoned
+		return nil, ErrHandlePoisoned
 	}
 	h, err := ensureHandle()
 	if err != nil {
@@ -484,7 +557,10 @@ func callEngine(ctx context.Context, opcode uint32, payload []byte) ([]byte, err
 	}
 	if errors.Is(err, gusset.ErrPanic) || errors.Is(err, gusset.ErrPoisoned) {
 		poisoned.Store(true)
-		engineReset()
+		calls.schedulePoisonDrain()
+		if errors.Is(err, gusset.ErrPoisoned) {
+			return nil, ErrHandlePoisoned
+		}
 	}
 	return out, annotateEngineError(err)
 }
@@ -559,10 +635,14 @@ func closeHandle(ctx context.Context) error {
 		return err
 	}
 	// Drop every Rust session while no call is inside, so a raced Free is
-	// not required to release the 64-session cap.
-	engineReset()
+	// not required to release the 64-session cap. Skip if the post-panic
+	// background drain already ran engineReset for this poisoned handle.
+	if !poisonResetDone.Load() {
+		runEngineReset()
+	}
 	handleMu.Lock()
 	poisoned.Store(false)
+	poisonResetDone.Store(false)
 	h := handle
 	handle = nil
 	handleMu.Unlock()

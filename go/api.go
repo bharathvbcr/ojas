@@ -51,7 +51,7 @@
 // so the test uses pkg-config. -a is required because Go's build cache does
 // not track libgusset.a. On Linux use PKG_CONFIG_PATH="$PWD/linux".
 //
-//	cargo build -p ojas-gusset-engine
+//	cargo build -p ojas-gusset-engine --features test-panic-op
 //	cd go && PKG_CONFIG_PATH="$PWD" go test -a -tags gusset_pkgconfig -count=1 -timeout 10m
 package ojas
 
@@ -61,6 +61,8 @@ import (
 	"errors"
 	"fmt"
 	"math"
+
+	"github.com/bharathvbcr/gusset"
 )
 
 // SetModelRoot is the directory every relative path is resolved under.
@@ -159,9 +161,20 @@ var (
 	ErrBusy      = errors.New("ojas: busy")
 	ErrNonFinite = errors.New("ojas: non-finite")
 	// ErrPoisoned is the model's state, not the gusset handle's
-	// (gusset.ErrPoisoned). Every later TrainStep, SaveCheckpoint and
-	// GenerateIDs on the id refuses with it; Resume from a checkpoint.
+	// (ErrHandlePoisoned / gusset.ErrPoisoned). Every later TrainStep,
+	// SaveCheckpoint and GenerateIDs on the id refuses with it; Resume from
+	// a checkpoint.
 	ErrPoisoned = errors.New("ojas: model poisoned")
+	// ErrHandlePoisoned is the gusset handle's state after a Rust worker
+	// panic (gusset.ErrPanic), as distinct from model-level ErrPoisoned.
+	// It wraps gusset.ErrPoisoned so errors.Is matches both
+	// ErrHandlePoisoned and gusset.ErrPoisoned. Call Recover(ctx) or
+	// Close(ctx) to drain in-flight calls, reset sessions, and clear the
+	// poisoned handle so later calls can open a fresh one.
+	ErrHandlePoisoned error = &wrappedError{
+		msg:  "ojas: handle is poisoned after a worker panic; call ojas.Recover(ctx) or ojas.Close(ctx) to reset",
+		base: gusset.ErrPoisoned,
+	}
 	// ErrPressure refuses LoadModel, NewModel, OpenTrainer, TrainStep,
 	// TrainStepTokens, Resume, GenerateIDs, GenerateGreedy and Generate
 	// while the kernel reports critical memory pressure (macOS's pressure
@@ -174,6 +187,14 @@ var (
 	// was; save to an absent path or an empty directory instead.
 	ErrTarget = errors.New("ojas: save target is not a checkpoint directory")
 )
+
+type wrappedError struct {
+	msg  string
+	base error
+}
+
+func (e *wrappedError) Error() string { return e.msg }
+func (e *wrappedError) Unwrap() error { return e.base }
 
 // Numerics selects a CPU session's arithmetic contract.
 type Numerics uint32
@@ -756,8 +777,24 @@ func Free(ctx context.Context, id uint64) error {
 // open a second pool: if the join is still running, later calls wait for
 // it or refuse. If gusset reports that workers are still running after
 // its join budget (30s), Close returns that error and this process will
-// not open another pool on top of those workers. Close drops every model.
+// not open another pool on top of those workers. Close drops every model
+// and clears a poisoned gusset handle (after gusset.ErrPanic or
+// ErrHandlePoisoned / gusset.ErrPoisoned) so later calls can open a fresh
+// pool; see also Recover.
 func Close(ctx context.Context) error {
+	if ctx == nil {
+		return errors.New("ojas: nil context")
+	}
+	return closeHandle(ctx)
+}
+
+// Recover resets a poisoned gusset handle after a Rust worker panic
+// (gusset.ErrPanic, ErrHandlePoisoned, or gusset.ErrPoisoned). It drains
+// in-flight calls, ensures all Rust sessions are dropped, clears the
+// poisoned state, and joins the poisoned worker pool so subsequent calls
+// can open a fresh handle. Recover is a semantic wrapper around Close and
+// obeys the same context cancellation and worker-join semantics.
+func Recover(ctx context.Context) error {
 	if ctx == nil {
 		return errors.New("ojas: nil context")
 	}

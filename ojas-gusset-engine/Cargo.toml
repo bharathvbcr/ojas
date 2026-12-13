@@ -13,6 +13,10 @@ description = "Umbrella staticlib. cgo links this archive as libgusset."
 name = "gusset"
 crate-type = ["staticlib"]
 
+[features]
+default = []
+test-panic-op = ["ojas-capi/test-panic-op"]
+
 [dependencies]
 gusset = { package = "gusset", path = "../../../devtools/gusset/crates/gusset" }
 ojas-capi = { path = "../ojas-capi" }

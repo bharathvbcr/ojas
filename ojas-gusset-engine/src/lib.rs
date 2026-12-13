@@ -355,10 +355,11 @@ mod tests {
     }
 
     /// Every opcode `ojas_engine_init` installs.
-    const OPCODES: [u32; 15] = [
+    const OPCODES: &[u32] = &[
         ojas_capi::OP_LOAD,
         ojas_capi::OP_GENERATE,
         ojas_capi::OP_FREE,
+        #[cfg(feature = "test-panic-op")]
         ojas_capi::OP_PANIC,
         ojas_capi::OP_NEW,
         ojas_capi::OP_TRAIN_OPEN,
@@ -398,7 +399,7 @@ mod tests {
         });
         assert_eq!(codes, [0; 8], "racing first calls");
         assert_eq!(ojas_capi::last_error(), "");
-        for op in OPCODES {
+        for &op in OPCODES {
             assert!(is_registered(op), "opcode {op} is not installed");
         }
 
@@ -414,7 +415,7 @@ mod tests {
             is_registered(OTHER_COMPONENT),
             "a second init cleared another component's handler"
         );
-        for op in OPCODES {
+        for &op in OPCODES {
             assert!(is_registered(op), "opcode {op} was lost by a second init");
         }
     }

@@ -136,6 +136,8 @@ func main() {
 | `ErrPoisoned` | `ojas:E_POISONED:` | the trainer was left partly updated (any cause except a lost device, which reports `ErrDeviceLost`); the cause is in the message; Resume |
 | `ErrPressure` | `ojas:E_PRESSURE:` | critical memory pressure refused a call that would allocate, before it started; nothing changed, Save and Free still run; back off and retry |
 | `ErrTarget` | `ojas:E_TARGET:` | SaveCheckpoint named an existing directory that is neither empty nor an earlier checkpoint; every file in it is unchanged |
+| `gusset.ErrPanic` | (gusset) | a Rust worker panicked and was caught; the gusset handle is now poisoned, active sibling calls finish before sessions are dropped in the background, and callers must call `ojas.Recover(ctx)` (or `ojas.Close(ctx)`) to reset the handle |
+| `ErrHandlePoisoned` | (gusset, wraps `gusset.ErrPoisoned`) | the gusset handle is poisoned from an earlier worker panic (distinct from model-level `ErrPoisoned`); matches both `ErrHandlePoisoned` and `gusset.ErrPoisoned`; call `ojas.Recover(ctx)` or `ojas.Close(ctx)` to drain, join, and allow a fresh handle |
 | `context.Canceled` | (gusset) | the call's context ended; a cancelled step commits nothing |
 
 A kind counts only at the start of the engine's message, so a path that spells one never selects it.
@@ -169,8 +171,8 @@ flowchart TD
 ## Compiling & Testing
 
 ```bash
-# 1. Build the umbrella Rust static library archive
-cargo build -p ojas-gusset-engine
+# 1. Build the umbrella Rust static library archive (enable test-panic-op for panic-recovery tests)
+cargo build -p ojas-gusset-engine --features test-panic-op
 
 # 2. Run the Go tests with pkg-config linking against target/debug/libgusset.a.
 #    -a is required: Go's build cache does not track libgusset.a!

@@ -338,6 +338,11 @@ go run scripts/benchreport/main.go plots -check
 cargo build -p ojas-gusset-engine
 (
   cd "$ROOT/go"
+  PKG_CONFIG_PATH="$PC_DIR" go test -a -tags 'gusset_pkgconfig ojas_default_archive' -count=1 -run '^TestDefaultArchiveRejectsOpPanic$' .
+)
+cargo build -p ojas-gusset-engine --features test-panic-op
+(
+  cd "$ROOT/go"
   PKG_CONFIG_PATH="$PC_DIR" go test -a -tags gusset_pkgconfig -count=1 -timeout 20m ./...
 )
 

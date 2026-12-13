@@ -6,7 +6,7 @@
 //! | 2 | retired (the payload-only Step); not registered | |
 //! | 3 GENERATE | `id: u64, mode: u32 = 1, n: u32, logits: [f32; n]` | `token: u32` |
 //! | 4 FREE | `id: u64` | empty |
-//! | 5 PANIC | anything | (panics) |
+//! | 5 PANIC | anything | (panics; only registered under feature `test-panic-op`) |
 //! | 6 NEW | spec fields, `seed`, placement fields | `id: u64, tensors: u32, budget: u64` |
 //! | 7 TRAIN_OPEN | `id: u64`, train fields | empty |
 //! | 8 TRAIN_STEP | `id: u64, mode: u32`, caller tokens for mode 1 | [`crate::train::StepOut`], 40 bytes |
@@ -49,11 +49,9 @@ pub const OP_GENERATE: u32 = 3;
 pub const OP_FREE: u32 = 4;
 /// Panics so the Go tests can observe a poisoned handle. Not a model op.
 ///
-/// This opcode stays in the default engine. `TestPoisonDropsSession` reaches
-/// it through the staticlib (`cargo build -p ojas-gusset-engine`), which is
-/// not built with `cfg(test)`. A `panic-hook` feature that is off by default
-/// would leave opcode 5 unregistered there, and `poisonHandle` could not
-/// poison the handle. Gating it would break that test, so it stays.
+/// Gated behind the opt-in `test-panic-op` feature so production archives
+/// never register an unconditional panic opcode.
+#[cfg(feature = "test-panic-op")]
 pub const OP_PANIC: u32 = 5;
 pub const OP_NEW: u32 = 6;
 pub const OP_TRAIN_OPEN: u32 = 7;
@@ -72,10 +70,11 @@ pub const OP_SET_MEMORY_CEILING: u32 = 15;
 /// (`crate::profile::profile_request`). Reads only.
 pub const OP_SYSTEM_PROFILE: u32 = 16;
 
-const OPCODES: [u32; 15] = [
+const OPCODES: &[u32] = &[
     OP_LOAD,
     OP_GENERATE,
     OP_FREE,
+    #[cfg(feature = "test-panic-op")]
     OP_PANIC,
     OP_NEW,
     OP_TRAIN_OPEN,
@@ -99,7 +98,7 @@ pub fn install_engine() -> Result<(), String> {
         return Ok(());
     }
     gusset::clear_engine_handlers();
-    for op in OPCODES {
+    for &op in OPCODES {
         gusset::register_engine(op, dispatch)?;
     }
     *installed = true;
@@ -174,6 +173,7 @@ fn dispatch_bytes(ctx: &JobContext, input: &[u8]) -> Result<Vec<u8>, String> {
         OP_LOAD => load::load_request(input, check).map(session_result),
         OP_GENERATE => op_generate(input),
         OP_FREE => op_free(input),
+        #[cfg(feature = "test-panic-op")]
         OP_PANIC => panic!("ojas: induced panic"),
         OP_NEW => load::new_request(input, check).map(session_result),
         OP_TRAIN_OPEN => train::open_request(input, check).map(|()| Vec::new()),
@@ -268,4 +268,17 @@ pub(crate) fn context_with(opcode: u32, flag: Arc<AtomicBool>) -> JobContext {
         ..CallHeader::default()
     };
     JobContext::new(header, flag)
+}
+
+#[cfg(all(test, not(feature = "test-panic-op")))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_build_rejects_op_panic() {
+        assert!(!OPCODES.contains(&5));
+        let ctx = context_for(5, false);
+        let err = dispatch(&ctx, &[]).unwrap_err();
+        assert_eq!(err, "unknown opcode 5");
+    }
 }

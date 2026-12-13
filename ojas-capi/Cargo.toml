@@ -7,6 +7,13 @@ rust-version.workspace = true
 publish.workspace = true
 description = "In-process training and inference opcodes for the Go API."
 
+[features]
+default = []
+# Registers opcode 5 (OP_PANIC) so Go panic-recovery tests can trigger a
+# worker panic through ojas-capi dispatch. Off by default so production
+# archives never expose an unconditional panic opcode.
+test-panic-op = []
+
 [dependencies]
 gusset = { package = "gusset", path = "../../../devtools/gusset/crates/gusset" }
 ojas-core = { path = "../ojas-core" }
