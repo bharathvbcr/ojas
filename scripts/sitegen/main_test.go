@@ -930,3 +930,169 @@ func TestUnmarkedCapsFlagsHardcodedBackendCounts(t *testing.T) {
 		t.Fatalf("marked counts flagged: %q", hits)
 	}
 }
+
+func TestTopBarA11yAndFooterScriptOrder(t *testing.T) {
+	bar := topBar()
+	if !strings.Contains(bar, `<img src="../assets/ojas-tile-512.png" alt=""`) {
+		t.Errorf("topBar() brand logo must use decorative alt=\"\":\n%s", bar)
+	}
+	if !strings.Contains(bar, `id="mobileNav" class="sm:hidden hidden border-t border-white/10" aria-label="Mobile site"`) {
+		t.Errorf("topBar() #mobileNav must use aria-label=\"Mobile site\":\n%s", bar)
+	}
+	if violations := checkHTMLA11y("topBar", bar); len(violations) > 0 {
+		t.Errorf("topBar() failed static a11y check: %v", violations)
+	}
+
+	sharedIdx := strings.Index(footer, `<script src="../assets/overflow-a11y.js"></script>`)
+	refIdx := strings.Index(footer, `<script src="../assets/reference.js"></script>`)
+	if sharedIdx == -1 || refIdx == -1 || sharedIdx >= refIdx {
+		t.Errorf("footer must load overflow-a11y.js before reference.js:\n%s", footer)
+	}
+}
+
+func TestTableEmptyHeaderCellsEmitTD(t *testing.T) {
+	r := newRenderer("docs/page.md")
+	out := r.table([]string{
+		"| | Name |   | Right |",
+		"|---|---|---|---:|",
+		"| 1 | alpha | x | 42 |",
+	})
+	wantHead := `<thead><tr><td></td><th>Name</th><td></td><th style="text-align:right">Right</th></tr></thead>`
+	if !strings.Contains(out, wantHead) {
+		t.Errorf("unexpected table header:\n got  %s\n want substring %s", out, wantHead)
+	}
+	if violations := checkHTMLA11y("table", out); len(violations) > 0 {
+		t.Errorf("rendered table failed static a11y check: %v", violations)
+	}
+}
+
+func TestCheckHTMLA11yRejectsViolations(t *testing.T) {
+	cases := []struct {
+		name    string
+		html    string
+		wantSub string
+	}{
+		{
+			name:    "empty th cell",
+			html:    "<table><thead><tr><th></th><th>Col</th></tr></thead></table>",
+			wantSub: "empty <th>",
+		},
+		{
+			name:    "whitespace-only th cell",
+			html:    "<table><thead><tr><th> \n\t </th><th>Col</th></tr></thead></table>",
+			wantSub: "empty <th>",
+		},
+		{
+			name:    "skipped heading h1 to h3",
+			html:    "<h1>Title</h1><h3>Sub</h3>",
+			wantSub: "skipped heading level <h3",
+		},
+		{
+			name:    "skipped heading h2 to h4",
+			html:    "<h1>Title</h1><h2>Sec</h2><h4>Deep</h4>",
+			wantSub: "skipped heading level <h4",
+		},
+		{
+			name:    "duplicate nav aria-label",
+			html:    `<nav aria-label="Site"></nav><nav aria-label="site"></nav>`,
+			wantSub: "duplicate <nav> aria-label",
+		},
+		{
+			name:    "duplicate unlabeled nav",
+			html:    `<nav></nav><nav></nav>`,
+			wantSub: "duplicate unlabeled <nav>",
+		},
+		{
+			name:    "redundant brand alt inside link",
+			html:    `<a href="../"><img src="logo.png" alt="ojas"><span>ojas</span></a>`,
+			wantSub: "redundant <img alt=",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			violations := checkHTMLA11y("test.html", tc.html)
+			if len(violations) == 0 {
+				t.Fatalf("expected violation containing %q, got none", tc.wantSub)
+			}
+			joined := strings.Join(violations, "; ")
+			if !strings.Contains(joined, tc.wantSub) {
+				t.Fatalf("got violations %q, want substring %q", joined, tc.wantSub)
+			}
+		})
+	}
+}
+
+func TestCheckHTMLA11yAcceptsValidMarkup(t *testing.T) {
+	valid := `<!doctype html>
+<html>
+<head><style>/* <th></th> */</style><script>const x = "<h3></h3>";</script></head>
+<body>
+  <header>
+    <a href="../"><img src="../assets/ojas-tile-512.png" alt=""><span>ojas</span></a>
+    <nav aria-label="Site"><a href="./">Ref</a></nav>
+    <nav aria-label="Mobile site"><a href="./">Ref</a></nav>
+  </header>
+  <main>
+    <h1>Page</h1>
+    <p><a href="https://example.com"><img src="badge.svg" alt="Build passing"></a></p>
+    <h2>Section</h2>
+    <h3>Subsection</h3>
+    <table><thead><tr><td></td><th><code>op</code></th></tr></thead></table>
+    <pre><code>&lt;th&gt;&lt;/th&gt; <h3>ignored inside pre</h3></code></pre>
+  </main>
+</body>
+</html>`
+	if violations := checkHTMLA11y("valid.html", valid); len(violations) > 0 {
+		t.Fatalf("valid markup reported violations: %v", violations)
+	}
+}
+
+func TestRunRejectsHTMLA11yRegressions(t *testing.T) {
+	cases := []struct {
+		name    string
+		mutate  func(files map[string]string)
+		wantSub string
+	}{
+		{
+			name: "skipped heading in markdown",
+			mutate: func(files map[string]string) {
+				files["README.md"] += "\n### Skipped Level\n\nBody.\n"
+			},
+			wantSub: "skipped heading level",
+		},
+		{
+			name: "empty th in index.html",
+			mutate: func(files map[string]string) {
+				files["site/index.html"] += "\n<table><thead><tr><th></th></tr></thead></table>\n"
+			},
+			wantSub: "empty <th>",
+		},
+		{
+			name: "duplicate nav label in index.html",
+			mutate: func(files map[string]string) {
+				files["site/index.html"] += "\n<nav aria-label=\"Site\"></nav><nav aria-label=\"Site\"></nav>\n"
+			},
+			wantSub: "duplicate <nav>",
+		},
+		{
+			name: "redundant logo alt in index.html",
+			mutate: func(files map[string]string) {
+				files["site/index.html"] += "\n<a href=\"/\"><img src=\"logo.png\" alt=\"ojas\"><span>ojas</span></a>\n"
+			},
+			wantSub: "redundant <img alt=",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			files := baseFiles()
+			tc.mutate(files)
+			scratchRepo(t, files)
+			for _, check := range []bool{true, false} {
+				err := run(check)
+				if err == nil || !strings.Contains(err.Error(), tc.wantSub) {
+					t.Errorf("check=%v: got %v, want error containing %q", check, err, tc.wantSub)
+				}
+			}
+		})
+	}
+}
