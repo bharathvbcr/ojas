@@ -2118,7 +2118,7 @@ pub trait BackendModule: BackendCore {
     /// both return the same verdict.
     ///
     /// The default runs `linear_backward` and drops the weight gradient,
-    /// so every backend answers it correctly; CPU and Metal override it
+    /// so every backend answers it correctly; CPU, Metal, and wgpu override it
     /// with a body that never allocates, charges or computes that
     /// gradient.
     fn linear_backward_input(
@@ -2141,9 +2141,9 @@ pub trait BackendModule: BackendCore {
     /// The default validates with [`crate::linear_backward_weight_dims`]
     /// (refusing under `linear_backward_weight`), then runs
     /// `linear_backward` and drops the input gradient, so
-    /// every backend answers it correctly, wgpu included (a frozen
+    /// every backend answers it correctly (a frozen
     /// leaf can feed a linear on any backend, `ojas-model/src/image_mlp.rs`);
-    /// CPU and Metal override it with a body that never allocates, charges
+    /// CPU, Metal, and wgpu override it with a body that never allocates, charges
     /// or computes that gradient.
     fn linear_backward_weight(
         &self,
