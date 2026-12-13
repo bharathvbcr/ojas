@@ -377,6 +377,8 @@
 <tr><td><code>ojas:E_POISONED:</code></td><td><code>ErrPoisoned</code></td><td>trainer left partly updated; resume from a checkpoint</td></tr>
 <tr><td><code>ojas:E_PRESSURE:</code></td><td><code>ErrPressure</code></td><td>kernel reports critical memory pressure; refused before starting, retry later (<code>ojas-capi/src/engine.rs:153-170</code>)</td></tr>
 <tr><td><code>ojas:E_TARGET:</code></td><td><code>ErrTarget</code></td><td>SAVE named a directory that is neither empty nor an earlier checkpoint; left untouched</td></tr>
+<tr><td><code>ojas:E_DEVICE_UNAVAILABLE:</code></td><td><code>ErrDeviceUnavailable</code></td><td>requested GPU device or runtime is unavailable; fails closed without CPU fallback</td></tr>
+<tr><td><code>ojas:E_UNSUPPORTED:</code></td><td><code>ErrUnsupported</code></td><td>unsupported operation, GPU numerics, Metal head dimension, or trainer state</td></tr>
 <tr><td>(gusset)</td><td><code>context.Canceled</code></td><td>the call&#39;s context ended</td></tr>
 </tbody></table></div>
 <p><strong>Device rules.</strong> Metal or wgpu that cannot open is the load&#39;s error; no CPU session stands in. Device 5 (CUDA) is refused at decode (<code>DEVICE_CUDA</code>, <code>ojas-capi/src/load.rs:51,294</code>; pinned at <code>ojas-capi/src/tests.rs:1273</code>). <code>numerics</code> is CPU-only (section 3).</p>

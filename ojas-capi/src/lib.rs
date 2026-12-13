@@ -82,6 +82,13 @@ pub(crate) enum ErrorKind {
     /// SAVE named an existing directory that is neither empty nor an earlier
     /// checkpoint (`ojas_model::check_save_target`). It was left as it was.
     Target,
+    /// The requested GPU device or runtime is unavailable on this host or build
+    /// (missing adapter, no Metal 4 runtime, off-macOS Metal, or unprovided CUDA).
+    DeviceUnavailable,
+    /// The requested operation, configuration, or trainer state is unsupported
+    /// (unsupported GPU numerics, unsupported Metal head dimension, or invalid
+    /// trainer state).
+    Unsupported,
 }
 
 impl ErrorKind {
@@ -95,6 +102,8 @@ impl ErrorKind {
             ErrorKind::Poisoned => "ojas:E_POISONED: ",
             ErrorKind::Pressure => "ojas:E_PRESSURE: ",
             ErrorKind::Target => "ojas:E_TARGET: ",
+            ErrorKind::DeviceUnavailable => "ojas:E_DEVICE_UNAVAILABLE: ",
+            ErrorKind::Unsupported => "ojas:E_UNSUPPORTED: ",
         }
     }
 }
@@ -124,14 +133,15 @@ pub(crate) fn kind_of(err: &ojas_core::OjasError) -> Option<ErrorKind> {
         OjasError::Poisoned => Some(ErrorKind::Poisoned),
         OjasError::DeviceLost { .. } => Some(ErrorKind::DeviceLost),
         OjasError::WaitTimeout { .. } => Some(ErrorKind::Timeout),
+        OjasError::Unsupported { .. } | OjasError::UnsupportedHeadDim { .. } => {
+            Some(ErrorKind::Unsupported)
+        }
         // Every other current variant has no kind, named so that a new
         // variant is a decision here rather than a silent `None`.
         OjasError::Shape { .. }
         | OjasError::Dtype { .. }
         | OjasError::OutOfRange { .. }
-        | OjasError::UnsupportedHeadDim { .. }
         | OjasError::Backend { .. }
-        | OjasError::Unsupported { .. }
         | OjasError::Placement { .. } => None,
         // `OjasError` is `#[non_exhaustive]`: a variant this build does not
         // know has no kind, so it reaches the caller as a plain error string,
@@ -185,14 +195,44 @@ pub(crate) fn ojas_error(context: &str, err: &ojas_core::OjasError) -> String {
     }
 }
 
-/// As [`ojas_error`] for a device open: only
-/// [`ojas_device::DeviceError::Capacity`] has a kind.
+/// As [`ojas_error`] for a device open: `Capacity`, `NoDevice`, `NotCompiled`,
+/// and `Unsupported` carry typed kinds; runtime faults (`Init`, `Compile`,
+/// `Launch`) and `DeviceMismatch` stay unprefixed.
 pub(crate) fn device_error(context: &str, err: &ojas_device::DeviceError) -> String {
+    use ojas_device::DeviceError;
     match err {
-        ojas_device::DeviceError::Capacity { .. } => {
-            kinded(ErrorKind::Capacity, format!("{context}: {err}"))
+        DeviceError::Capacity { .. } => kinded(ErrorKind::Capacity, format!("{context}: {err}")),
+        DeviceError::NoDevice { .. } | DeviceError::NotCompiled { .. } => {
+            kinded(ErrorKind::DeviceUnavailable, format!("{context}: {err}"))
         }
-        _ => format!("{context}: {err}"),
+        DeviceError::Unsupported { .. } => {
+            kinded(ErrorKind::Unsupported, format!("{context}: {err}"))
+        }
+        DeviceError::Init { .. }
+        | DeviceError::Compile { .. }
+        | DeviceError::Launch { .. }
+        | DeviceError::DeviceMismatch { .. } => format!("{context}: {err}"),
+    }
+}
+
+/// Format a Metal device open error on macOS: typed [`OjasError`] kinds pass
+/// through [`kind_of`], and a Metal backend open failure (missing Metal device
+/// or missing Metal 4 runtime) carries [`ErrorKind::DeviceUnavailable`].
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn metal_open_error(err: &ojas_core::OjasError) -> String {
+    match kind_of(err) {
+        Some(kind) => kinded(kind, format!("metal: {err}")),
+        None if matches!(
+            err,
+            ojas_core::OjasError::Backend {
+                id: ojas_core::BackendId::Metal,
+                ..
+            }
+        ) =>
+        {
+            kinded(ErrorKind::DeviceUnavailable, format!("metal: {err}"))
+        }
+        None => format!("metal: {err}"),
     }
 }
 

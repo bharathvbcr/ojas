@@ -867,14 +867,14 @@ func deviceLeg(t *testing.T, dir string, device uint32) {
 }
 
 // DeviceWgpu trains and samples like a CPU model. With no wgpu adapter the
-// load is a "wgpu:" error and leaves no session behind.
+// load fails closed with ErrDeviceUnavailable and leaves no session behind.
 func TestWgpuSessionMatchesCPU(t *testing.T) {
 	dir := harness(t)
 	ctx := context.Background()
 	probe, err := LoadModel(ctx, "model.safetensors", LoadOptions{Device: DeviceWgpu})
 	if err != nil {
-		if !strings.HasPrefix(engineMessage(err), "wgpu:") {
-			t.Fatalf("wgpu load: %v", err)
+		if !errors.Is(err, ErrDeviceUnavailable) {
+			t.Fatalf("wgpu load: want ErrDeviceUnavailable, got %v", err)
 		}
 		t.Logf("no wgpu adapter; checking the load failed closed: %v", err)
 		ids := make([]uint64, 0, 64)
@@ -900,14 +900,13 @@ func TestWgpuSessionMatchesCPU(t *testing.T) {
 
 // skipWithoutMetal4 loads and frees a Metal model. A Mac whose GPU has no
 // Metal 4 command queue, such as a GitHub-hosted runner's paravirtual GPU,
-// skips the test. Any other load error fails it.
+// returns ErrDeviceUnavailable and skips the test. Any other load error fails it.
 func skipWithoutMetal4(t *testing.T) {
 	t.Helper()
 	ctx := context.Background()
 	probe, err := LoadModel(ctx, "model.safetensors", LoadOptions{Device: DeviceMetal})
 	if err != nil {
-		msg := engineMessage(err)
-		if strings.HasPrefix(msg, "metal:") && strings.Contains(msg, "requires Metal 4") {
+		if errors.Is(err, ErrDeviceUnavailable) {
 			t.Skipf("no Metal 4 device: %v", err)
 		}
 		t.Fatalf("metal load: %v", err)
@@ -918,18 +917,77 @@ func skipWithoutMetal4(t *testing.T) {
 }
 
 // On macOS DeviceMetal trains and samples like a CPU model. Off macOS the
-// load is a "metal:" error.
+// load fails closed with ErrDeviceUnavailable.
 func TestMetalSessionMatchesCPU(t *testing.T) {
 	dir := harness(t)
 	if runtime.GOOS != "darwin" {
 		id, err := LoadModel(context.Background(), "model.safetensors", LoadOptions{Device: DeviceMetal})
-		if err == nil || !strings.HasPrefix(engineMessage(err), "metal:") {
-			t.Fatalf("Metal off macOS: id=%d err=%v", id, err)
+		if err == nil || !errors.Is(err, ErrDeviceUnavailable) {
+			t.Fatalf("Metal off macOS: want ErrDeviceUnavailable, got id=%d err=%v", id, err)
 		}
 		return
 	}
 	skipWithoutMetal4(t)
 	deviceLeg(t, dir, DeviceMetal)
+}
+
+func TestRefusalSentinelsForUnsupportedAndUnavailable(t *testing.T) {
+	harness(t)
+	ctx := context.Background()
+
+	// DeviceProfile off macOS returns ErrDeviceUnavailable for Metal.
+	if runtime.GOOS != "darwin" {
+		if _, err := DeviceProfile(ctx, 1<<30, DeviceMetal); !errors.Is(err, ErrDeviceUnavailable) {
+			t.Fatalf("DeviceProfile Metal off macOS: want ErrDeviceUnavailable, got %v", err)
+		}
+	}
+
+	// Non-default GPU numerics returns ErrUnsupported.
+	for _, dev := range []uint32{DeviceMetal, DeviceWgpu} {
+		if id, err := LoadModel(ctx, "model.safetensors", LoadOptions{Device: dev, Numerics: NumericsExact}); !errors.Is(err, ErrUnsupported) {
+			if err == nil {
+				_ = Free(ctx, id)
+			}
+			t.Fatalf("device %d with NumericsExact: want ErrUnsupported, got %v", dev, err)
+		}
+	}
+
+	// Unsupported Metal head dimension is caught in preflight as ErrUnsupported.
+	badHeadSpec := nanoSpec()
+	badHeadSpec.NEmbd = 320
+	badHeadSpec.NHead = 1
+	badHeadSpec.NKVHead = 1
+	badHeadSpec.HeadDim = 320
+	if id, err := NewModel(ctx, badHeadSpec, 1, LoadOptions{Device: DeviceMetal}); !errors.Is(err, ErrUnsupported) {
+		if err == nil {
+			_ = Free(ctx, id)
+		}
+		t.Fatalf("NewModel Metal head_dim=320: want ErrUnsupported, got %v", err)
+	}
+
+	// Invalid trainer state (step without trainer, duplicate OpenTrainer) returns ErrUnsupported.
+	id, err := load("model.safetensors")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = Free(ctx, id) }()
+	if _, err := TrainStep(ctx, id); !errors.Is(err, ErrUnsupported) {
+		t.Fatalf("TrainStep without trainer: want ErrUnsupported, got %v", err)
+	}
+	if err := OpenTrainer(ctx, id, testConfig()); err != nil {
+		t.Fatal(err)
+	}
+	if err := OpenTrainer(ctx, id, testConfig()); !errors.Is(err, ErrUnsupported) {
+		t.Fatalf("duplicate OpenTrainer: want ErrUnsupported, got %v", err)
+	}
+
+	// Missing files and unknown model IDs stay outside the new refusal sentinels.
+	if _, err := load("missing-model.safetensors"); err == nil || errors.Is(err, ErrDeviceUnavailable) || errors.Is(err, ErrUnsupported) {
+		t.Fatalf("missing file should not match refusal sentinels: %v", err)
+	}
+	if _, err := TrainStep(ctx, 999999); err == nil || errors.Is(err, ErrDeviceUnavailable) || errors.Is(err, ErrUnsupported) {
+		t.Fatalf("unknown model ID should not match refusal sentinels: %v", err)
+	}
 }
 
 func TestCPUParallelThreadCountIsBounded(t *testing.T) {

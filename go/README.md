@@ -136,6 +136,8 @@ func main() {
 | `ErrPoisoned` | `ojas:E_POISONED:` | the trainer was left partly updated (any cause except a lost device, which reports `ErrDeviceLost`); the cause is in the message; Resume |
 | `ErrPressure` | `ojas:E_PRESSURE:` | critical memory pressure refused a call that would allocate, before it started; nothing changed, Save and Free still run; back off and retry |
 | `ErrTarget` | `ojas:E_TARGET:` | SaveCheckpoint named an existing directory that is neither empty nor an earlier checkpoint; every file in it is unchanged |
+| `ErrDeviceUnavailable` | `ojas:E_DEVICE_UNAVAILABLE:` | the requested GPU device or runtime is unavailable (no Metal 4 GPU, Metal off macOS, no wgpu adapter, or unprovided CUDA); fails closed without CPU fallback |
+| `ErrUnsupported` | `ojas:E_UNSUPPORTED:` | unsupported operation, configuration, or trainer state (non-default GPU numerics, unsupported Metal head dimension, duplicate trainer, or stepping without a trainer) |
 | `context.Canceled` | (gusset) | the call's context ended; a cancelled step commits nothing |
 
 A kind counts only at the start of the engine's message, so a path that spells one never selects it.

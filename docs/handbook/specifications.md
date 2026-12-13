@@ -253,6 +253,8 @@ A trainer checkpoint directory is written to a staging sibling and swapped in wh
 | `ojas:E_POISONED:` | `ErrPoisoned` | trainer left partly updated; resume from a checkpoint |
 | `ojas:E_PRESSURE:` | `ErrPressure` | kernel reports critical memory pressure; refused before starting, retry later (`ojas-capi/src/engine.rs:153-170`) |
 | `ojas:E_TARGET:` | `ErrTarget` | SAVE named a directory that is neither empty nor an earlier checkpoint; left untouched |
+| `ojas:E_DEVICE_UNAVAILABLE:` | `ErrDeviceUnavailable` | requested GPU device or runtime is unavailable; fails closed without CPU fallback |
+| `ojas:E_UNSUPPORTED:` | `ErrUnsupported` | unsupported operation, GPU numerics, Metal head dimension, or trainer state |
 | (gusset) | `context.Canceled` | the call's context ended |
 
 **Device rules.** Metal or wgpu that cannot open is the load's error; no CPU session stands in. Device 5 (CUDA) is refused at decode (`DEVICE_CUDA`, `ojas-capi/src/load.rs:51,294`; pinned at `ojas-capi/src/tests.rs:1273`). `numerics` is CPU-only (section 3).

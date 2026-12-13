@@ -29,7 +29,7 @@ func TestInBandKindsTable(t *testing.T) {
 	want := []string{
 		"ojas:E_CAPACITY:", "ojas:E_DEVICE_LOST:", "ojas:E_TIMEOUT:", "ojas:E_BUSY:",
 		"ojas:E_NONFINITE:", "ojas:E_POISONED:", "ojas:E_PRESSURE:",
-		"ojas:E_TARGET:",
+		"ojas:E_TARGET:", "ojas:E_DEVICE_UNAVAILABLE:", "ojas:E_UNSUPPORTED:",
 	}
 	if len(inBandKinds) != len(want) {
 		t.Fatalf("%d kinds, want %d", len(inBandKinds), len(want))
@@ -66,6 +66,8 @@ func TestInBandErrorPrefixes(t *testing.T) {
 		{errors.New("ojas:E_POISONED: train_step: poisoned"), "ojas:E_POISONED: train_step: poisoned", ErrPoisoned},
 		// Critical pressure is its own kind: transient, never ErrCapacity.
 		{&gusset.Error{Code: 1, Msg: "ojas:E_PRESSURE: memory pressure: opcode 8 refused"}, "ojas:E_PRESSURE: memory pressure: opcode 8 refused", ErrPressure},
+		{&gusset.Error{Code: 1, Msg: "ojas:E_DEVICE_UNAVAILABLE: wgpu: no Vulkan device"}, "ojas:E_DEVICE_UNAVAILABLE: wgpu: no Vulkan device", ErrDeviceUnavailable},
+		{&gusset.Error{Code: 1, Msg: "ojas:E_UNSUPPORTED: load: numerics is fixed by the Metal and wgpu backends"}, "ojas:E_UNSUPPORTED: load: numerics is fixed by the Metal and wgpu backends", ErrUnsupported},
 		// F10: a kind that does not lead the engine's message, such as one
 		// inside an echoed user path, selects nothing. This case expected
 		// ErrBusy while the match was a substring search.

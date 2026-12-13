@@ -1271,7 +1271,10 @@ fn device_fields_select_cpu_parallel_and_bound_its_thread_count() {
     assert!(err.contains("unknown device"), "{err}");
     // CUDA is a known device, refused by name: this build does not link it.
     let err = load_device(load::DEVICE_CUDA, 1, "model.safetensors").unwrap_err();
-    assert_eq!(err, load::CUDA_REFUSED);
+    assert_eq!(
+        err,
+        crate::kinded(crate::ErrorKind::DeviceUnavailable, load::CUDA_REFUSED)
+    );
     assert!(
         err.contains("does not link the separate CUDA extension"),
         "{err}"
@@ -1714,7 +1717,7 @@ fn a_user_path_never_selects_an_error_kind() {
 #[test]
 fn every_error_kind_has_a_distinct_prefix_that_go_decodes() {
     use crate::ErrorKind;
-    const ALL: [ErrorKind; 8] = [
+    const ALL: [ErrorKind; 10] = [
         ErrorKind::Capacity,
         ErrorKind::DeviceLost,
         ErrorKind::Timeout,
@@ -1723,6 +1726,8 @@ fn every_error_kind_has_a_distinct_prefix_that_go_decodes() {
         ErrorKind::Poisoned,
         ErrorKind::Pressure,
         ErrorKind::Target,
+        ErrorKind::DeviceUnavailable,
+        ErrorKind::Unsupported,
     ];
     for (i, kind) in ALL.into_iter().enumerate() {
         let at = match kind {
@@ -1734,6 +1739,8 @@ fn every_error_kind_has_a_distinct_prefix_that_go_decodes() {
             ErrorKind::Poisoned => 5,
             ErrorKind::Pressure => 6,
             ErrorKind::Target => 7,
+            ErrorKind::DeviceUnavailable => 8,
+            ErrorKind::Unsupported => 9,
         };
         assert_eq!(at, i, "{kind:?} is out of place");
     }
@@ -1802,6 +1809,20 @@ fn error_kinds_follow_the_ojas_error_variant() {
         (
             OjasError::wait_timeout(BackendId::Cuda, 1, ""),
             Some(ErrorKind::Timeout),
+        ),
+        (
+            OjasError::Unsupported {
+                op: "train_open",
+                detail: "this model already has a trainer".into(),
+            },
+            Some(ErrorKind::Unsupported),
+        ),
+        (
+            OjasError::UnsupportedHeadDim {
+                head_dim: 320,
+                limit: 256,
+            },
+            Some(ErrorKind::Unsupported),
         ),
         // Pre-fix, these two were DeviceLost by substring. A Backend error
         // has no kind, whatever its text says.
@@ -1899,9 +1920,9 @@ pub(crate) fn load_wgpu_or_skip(path: &str) -> Option<session::Session> {
                 ojas_wgpu::WgpuContext::open().is_err(),
                 "a wgpu adapter opens but the load failed: {err}"
             );
-            assert!(err.starts_with("wgpu:"), "{err}");
+            assert!(err.starts_with("ojas:E_DEVICE_UNAVAILABLE: wgpu:"), "{err}");
             let err = call(OP_LOAD, &load_payload(load::DEVICE_WGPU, 1, path)).unwrap_err();
-            assert!(err.starts_with("wgpu:"), "{err}");
+            assert!(err.starts_with("ojas:E_DEVICE_UNAVAILABLE: wgpu:"), "{err}");
             assert_eq!(session::session_count(), 0);
             Err(err)
         }
@@ -2261,13 +2282,16 @@ fn an_early_return_never_leaks_a_deferred_fault_into_the_next_call() {
 fn metal_without_macos_is_an_error_not_a_cpu_session() {
     let (_g, _dir) = fresh();
     let err = load_device(load::DEVICE_METAL, 1, "model.safetensors").unwrap_err();
-    assert!(err.starts_with("metal:"), "{err}");
+    assert!(
+        err.starts_with("ojas:E_DEVICE_UNAVAILABLE: metal:"),
+        "{err}"
+    );
     assert_eq!(session::session_count(), 0);
 }
 
 /// Load a Metal session. When the device does not open, the load must be
-/// the open's "metal:" error and leave no session, so no CPU session stands
-/// in for Metal; then `open_or_skip` decides: a counted skip under
+/// the open's `DeviceUnavailable` error and leave no session, so no CPU session
+/// stands in for Metal; then `open_or_skip` decides: a counted skip under
 /// `OJAS_ALLOW_NO_GPU=1`, a failure otherwise. CI sets it on the hosted macOS
 /// runner, whose GPU has no Metal 4 command queue.
 #[cfg(target_os = "macos")]
@@ -2278,7 +2302,10 @@ fn load_metal_or_skip(path: &str) -> Option<session::Session> {
             Ok(metal)
         }
         Err(err) => {
-            assert!(err.starts_with("metal:"), "{err}");
+            assert!(
+                err.starts_with("ojas:E_DEVICE_UNAVAILABLE: metal:"),
+                "{err}"
+            );
             assert_eq!(session::session_count(), 0);
             Err(err)
         }
@@ -2450,11 +2477,13 @@ fn system_profile_routes_through_dispatch_and_reads_only() {
     );
 }
 
-/// A device open's typed error reaches C and Go by kind: `Capacity` (from
-/// any device, a budget below a device's workspace included) is `E_CAPACITY`;
-/// the other kinds, `Unsupported` and `Init` among them, carry none.
+/// A device open's typed error reaches C and Go by kind: `Capacity` is
+/// `E_CAPACITY`, `NoDevice` and `NotCompiled` are `E_DEVICE_UNAVAILABLE`,
+/// `Unsupported` is `E_UNSUPPORTED`, and runtime faults (`Init`, `Compile`,
+/// `Launch`) and `DeviceMismatch` carry no kind.
 #[test]
 fn device_open_errors_are_kinded_by_variant() {
+    use ojas_core::{BackendId, OjasError};
     use ojas_device::{Device, DeviceError};
     let err = crate::device_error(
         "cuda",
@@ -2464,24 +2493,77 @@ fn device_open_errors_are_kinded_by_variant() {
         },
     );
     assert!(err.starts_with("ojas:E_CAPACITY: cuda: "), "{err}");
-    for other in [
+    for unavailable in [
         DeviceError::NoDevice {
             kind: Device::Cuda,
             detail: "no device".to_string(),
         },
-        DeviceError::Unsupported {
-            kind: Device::Cuda,
-            detail: "device generation not supported".to_string(),
-        },
+        DeviceError::NotCompiled { kind: Device::Cuda },
+    ] {
+        let err = crate::device_error("cuda", &unavailable);
+        assert_eq!(
+            err,
+            format!("ojas:E_DEVICE_UNAVAILABLE: cuda: {unavailable}")
+        );
+    }
+    let unsupported = DeviceError::Unsupported {
+        kind: Device::Cuda,
+        detail: "device generation not supported".to_string(),
+    };
+    assert_eq!(
+        crate::device_error("cuda", &unsupported),
+        format!("ojas:E_UNSUPPORTED: cuda: {unsupported}")
+    );
+    for other in [
         DeviceError::Init {
             kind: Device::Cuda,
             detail: "library handle".to_string(),
+        },
+        DeviceError::Compile {
+            kind: Device::Cuda,
+            detail: "nvrtc failed".to_string(),
+        },
+        DeviceError::Launch {
+            kind: Device::Cuda,
+            detail: "kernel launch failed".to_string(),
+        },
+        DeviceError::DeviceMismatch {
+            expected: Device::Cuda,
+            actual: Device::Cpu,
         },
     ] {
         let err = crate::device_error("cuda", &other);
         assert!(!err.starts_with("ojas:E_"), "{err}");
         assert_eq!(err, format!("cuda: {other}"));
     }
+
+    // Metal open failures on macOS map Backend(Metal) (such as missing Metal 4)
+    // to DeviceUnavailable while preserving typed OjasError kinds.
+    let metal_unavail = crate::metal_open_error(&OjasError::Backend {
+        id: BackendId::Metal,
+        detail: "metal-runtime requires Metal 4".to_string(),
+    });
+    assert!(
+        metal_unavail.starts_with("ojas:E_DEVICE_UNAVAILABLE: metal: "),
+        "{metal_unavail}"
+    );
+    let metal_cap = crate::metal_open_error(&OjasError::CapacityExceeded {
+        requested: 2,
+        cap: 1,
+        live: 0,
+    });
+    assert!(
+        metal_cap.starts_with("ojas:E_CAPACITY: metal: "),
+        "{metal_cap}"
+    );
+    let metal_unsup = crate::metal_open_error(&OjasError::Unsupported {
+        op: "MetalBackend::new",
+        detail: "disabled".to_string(),
+    });
+    assert!(
+        metal_unsup.starts_with("ojas:E_UNSUPPORTED: metal: "),
+        "{metal_unsup}"
+    );
 }
 
 /// Registering an `ExternalDeviceProvider` for `DEVICE_CUDA` lets C/Go
@@ -2518,7 +2600,7 @@ fn external_provider_handles_device_cuda_and_reverts_when_unregistered() {
     // Without a provider, DEVICE_CUDA is refused.
     assert_eq!(
         load_device(load::DEVICE_CUDA, 1, "model.safetensors").unwrap_err(),
-        load::CUDA_REFUSED
+        crate::kinded(crate::ErrorKind::DeviceUnavailable, load::CUDA_REFUSED)
     );
 
     crate::register_external_device_provider(load::DEVICE_CUDA, Arc::new(CpuExternalProvider))
@@ -2543,7 +2625,36 @@ fn external_provider_handles_device_cuda_and_reverts_when_unregistered() {
     drop(_unregister);
     assert_eq!(
         load_device(load::DEVICE_CUDA, 1, "model.safetensors").unwrap_err(),
-        load::CUDA_REFUSED
+        crate::kinded(crate::ErrorKind::DeviceUnavailable, load::CUDA_REFUSED)
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn gpu_numerics_and_trainer_state_refusals_emit_unsupported_kind() {
+    let (_g, dir) = fresh();
+    write_bin(&dir, "tokens.bin");
+    // Non-default GPU numerics is E_UNSUPPORTED.
+    let payload = Writer::default()
+        .str(tag::PATH, "model.safetensors")
+        .u32(tag::DEVICE, load::DEVICE_WGPU)
+        .u32(tag::NUMERICS, 1)
+        .finish();
+    let err = load::load_request(&payload, never()).unwrap_err();
+    assert!(
+        err.starts_with("ojas:E_UNSUPPORTED: load: numerics"),
+        "{err}"
+    );
+
+    // Stepping a model without a trainer and opening a second trainer are both E_UNSUPPORTED.
+    let s = load_device(load::DEVICE_CPU, 1, "model.safetensors").unwrap();
+    let step_err = call(crate::OP_TRAIN_STEP, &sampled_payload(s.id)).unwrap_err();
+    assert!(step_err.starts_with("ojas:E_UNSUPPORTED: "), "{step_err}");
+    train_open(s.id, "tokens.bin").unwrap();
+    let reopen_err = train_open(s.id, "tokens.bin").unwrap_err();
+    assert!(
+        reopen_err.starts_with("ojas:E_UNSUPPORTED: "),
+        "{reopen_err}"
+    );
+    session::try_free(s.id).unwrap();
 }

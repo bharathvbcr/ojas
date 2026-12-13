@@ -105,7 +105,7 @@ func TestTrainSaveResumeGenerateRoundTripWgpu(t *testing.T) {
 	harness(t)
 	probe, err := LoadModel(context.Background(), "model.safetensors", LoadOptions{Device: DeviceWgpu})
 	if err != nil {
-		if !strings.HasPrefix(engineMessage(err), "wgpu:") {
+		if !errors.Is(err, ErrDeviceUnavailable) {
 			t.Fatal(err)
 		}
 		t.Skipf("no wgpu adapter: %v", err)
@@ -133,9 +133,8 @@ func TestDeviceCUDAIsRefusedUntilItsProviderLands(t *testing.T) {
 			_ = Free(ctx, id)
 			t.Fatalf("%s on CUDA succeeded", name)
 		}
-		msg := engineMessage(err)
-		if !strings.HasPrefix(msg, "load: device 5 (CUDA) is refused") || !strings.Contains(msg, "does not link the separate CUDA extension") {
-			t.Fatalf("%s on CUDA: %v", name, err)
+		if !errors.Is(err, ErrDeviceUnavailable) || !strings.Contains(err.Error(), "CUDA") {
+			t.Fatalf("%s on CUDA: want ErrDeviceUnavailable naming CUDA, got %v", name, err)
 		}
 	}
 }
@@ -303,6 +302,8 @@ func TestAUserPathNeverSelectsAnErrorKind(t *testing.T) {
 		"ojas:E_POISONED: x.safetensors",
 		"ojas:E_PRESSURE: x.safetensors",
 		"ojas:E_TARGET: x.safetensors",
+		"ojas:E_DEVICE_UNAVAILABLE: x.safetensors",
+		"ojas:E_UNSUPPORTED: x.safetensors",
 	} {
 		_, err := load(name)
 		if err == nil || !strings.Contains(err.Error(), "missing file") || !strings.Contains(err.Error(), name) {
@@ -329,6 +330,8 @@ func TestInBandKindsMustLeadTheEngineMessage(t *testing.T) {
 		{"ojas:E_POISONED: train_step: poisoned", ErrPoisoned},
 		{"ojas:E_PRESSURE: memory pressure: opcode 1 refused", ErrPressure},
 		{"ojas:E_TARGET: save: x: not a checkpoint directory", ErrTarget},
+		{"ojas:E_DEVICE_UNAVAILABLE: metal: Metal requires macOS", ErrDeviceUnavailable},
+		{"ojas:E_UNSUPPORTED: train_open: this model already has a trainer", ErrUnsupported},
 		{"load: ojas:E_PRESSURE: inside", nil},
 		{"missing file: /root/ojas:E_BUSY: x", nil},
 		{"load: ojas:E_CAPACITY: inside", nil},

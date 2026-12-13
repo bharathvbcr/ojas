@@ -3,6 +3,7 @@ package ojas
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"runtime"
 	"strings"
 	"testing"
@@ -275,7 +276,7 @@ func TestDeviceProfileShowsTheWgpuProbe(t *testing.T) {
 	harness(t)
 	w, err := DeviceProfile(context.Background(), 1<<30, DeviceWgpu)
 	if err != nil {
-		if !strings.HasPrefix(engineMessage(err), "wgpu:") {
+		if !errors.Is(err, ErrDeviceUnavailable) {
 			t.Fatal(err)
 		}
 		t.Skipf("no wgpu adapter: %v", err)

@@ -287,7 +287,10 @@ pub(crate) fn placement(f: &Fields<'_>) -> Result<Placement, String> {
             if crate::external::has_external_provider(DEVICE_CUDA) {
                 DeviceKind::External(DEVICE_CUDA)
             } else {
-                return Err(CUDA_REFUSED.to_string());
+                return Err(crate::kinded(
+                    crate::ErrorKind::DeviceUnavailable,
+                    CUDA_REFUSED,
+                ));
             }
         }
         DEVICE_CPU_AUTO => {
@@ -315,7 +318,10 @@ pub(crate) fn placement(f: &Fields<'_>) -> Result<Placement, String> {
         Some(other) => return Err(format!("load: unknown numerics {other}")),
     };
     if numerics.is_some() && !matches!(device, DeviceKind::Cpu { .. }) {
-        return Err("load: numerics is fixed by the Metal and wgpu backends".to_string());
+        return Err(crate::kinded(
+            crate::ErrorKind::Unsupported,
+            "load: numerics is fixed by the Metal and wgpu backends",
+        ));
     }
     Ok(Placement {
         device,

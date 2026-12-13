@@ -23,9 +23,7 @@ pub fn open_metal(
 ) -> Result<ojas_metal::MetalBackend, String> {
     open_on_thread(
         "metal",
-        move || {
-            ojas_metal::MetalBackend::new(budget).map_err(|err| crate::ojas_error("metal", &err))
-        },
+        move || ojas_metal::MetalBackend::new(budget).map_err(|err| crate::metal_open_error(&err)),
         check,
     )
 }
@@ -34,7 +32,10 @@ pub fn open_metal(
 #[cfg(not(target_os = "macos"))]
 pub fn open_metal(mut check: impl FnMut() -> Result<(), String>) -> Result<(), String> {
     check()?;
-    Err("metal: Metal requires macOS".to_string())
+    Err(crate::kinded(
+        crate::ErrorKind::DeviceUnavailable,
+        "metal: Metal requires macOS",
+    ))
 }
 
 /// Open a [`ojas_wgpu::WgpuBackend`] charging `budget`, polling `check` as

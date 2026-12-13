@@ -76,9 +76,9 @@ func SetModelRoot(ctx context.Context, dir string) error {
 // DeviceCPU and DeviceCPUParallel compute on the CPU. DeviceCPUParallel
 // splits large linears across Threads (1..=MaxCPUThreads). DeviceMetal
 // opens the Metal device at load and keeps the model there; DeviceWgpu does
-// the same with a wgpu device. With no such device the load fails with the
-// device's error ("metal:" or "wgpu:"), never a CPU session. Generate with
-// caller logits takes the argmax on the host.
+// the same with a wgpu device. With no such device the load fails closed with
+// ErrDeviceUnavailable, never a CPU session. Generate with caller logits
+// takes the argmax on the host.
 //
 // DeviceCPUAuto is DeviceCPUParallel with Threads chosen by the engine from
 // this machine: the usable CPUs, cut to a cgroup CPU quota, at most
@@ -94,8 +94,9 @@ func SetModelRoot(ctx context.Context, dir string) error {
 // call.
 //
 // DeviceCUDA is reserved and refused: LoadModel, NewModel and Resume return
-// an error naming CUDA and create nothing. The CUDA backend is the separate
-// ojas-cuda extension, which this engine does not link.
+// ErrDeviceUnavailable (naming CUDA in the message) and create nothing. The
+// CUDA backend is the separate ojas-cuda extension, which this engine does
+// not link.
 const (
 	DeviceCPU         uint32 = deviceCPU
 	DeviceCPUParallel uint32 = deviceCPUParallel
@@ -128,8 +129,14 @@ const MaxCPUThreads uint32 = 256
 //	ojas:E_PRESSURE:    the machine reports critical memory pressure, so a
 //	                    call that would allocate was refused before it
 //	                    started; transient, see ErrPressure
-//	ojas:E_TARGET:      SaveCheckpoint named an existing directory that is
-//	                    neither empty nor an earlier checkpoint; see ErrTarget
+//	ojas:E_TARGET:             SaveCheckpoint named an existing directory that
+//	                           is neither empty nor an earlier checkpoint; see
+//	                           ErrTarget
+//	ojas:E_DEVICE_UNAVAILABLE: the requested GPU device or runtime is
+//	                           unavailable on this host or build; see
+//	                           ErrDeviceUnavailable
+//	ojas:E_UNSUPPORTED:        the requested operation, configuration or
+//	                           trainer state is unsupported; see ErrUnsupported
 var (
 	ErrCapacity = errors.New("ojas: capacity")
 	// ErrDeviceLost is a lost device. It may leave the model poisoned (a loss
@@ -173,6 +180,17 @@ var (
 	// neither empty nor an earlier checkpoint. Every file in it is as it
 	// was; save to an absent path or an empty directory instead.
 	ErrTarget = errors.New("ojas: save target is not a checkpoint directory")
+	// ErrDeviceUnavailable refuses LoadModel, NewModel, Resume and
+	// DeviceProfile when the requested GPU device or runtime is unavailable
+	// (no Metal 4 GPU, Metal off macOS, no wgpu adapter, or DeviceCUDA
+	// without a linked CUDA provider). The call fails closed and never falls
+	// back to the CPU.
+	ErrDeviceUnavailable = errors.New("ojas: device unavailable")
+	// ErrUnsupported refuses an unsupported operation, backend configuration
+	// or trainer state (such as non-default Numerics on Metal or wgpu, an
+	// unsupported Metal head dimension, opening a second trainer on one id,
+	// or stepping a model with no open trainer).
+	ErrUnsupported = errors.New("ojas: unsupported")
 )
 
 // Numerics selects a CPU session's arithmetic contract.

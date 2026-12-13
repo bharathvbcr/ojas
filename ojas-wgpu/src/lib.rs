@@ -93,9 +93,17 @@ fn vendor_name(vendor: u32, adapter_name: &str) -> String {
     }
 }
 
+fn hal_device(backends: wgpu::Backends) -> Device {
+    if backends == wgpu::Backends::METAL {
+        Device::Metal
+    } else {
+        Device::Vulkan
+    }
+}
+
 fn gpu_error(detail: impl std::fmt::Display) -> DeviceError {
     DeviceError::NoDevice {
-        kind: Device::Vulkan,
+        kind: hal_device(hal_backends()),
         detail: detail.to_string(),
     }
 }
@@ -613,6 +621,34 @@ mod tests {
             .expect("missing adapter must fail, not skip");
         assert!(bias.dispatched);
         assert!(bias.values.iter().all(|value| value.is_nan()));
+    }
+
+    #[test]
+    fn gpu_error_reports_active_hal_device() {
+        assert_eq!(hal_device(wgpu::Backends::METAL), Device::Metal);
+        assert_eq!(hal_device(wgpu::Backends::VULKAN), Device::Vulkan);
+        let metal_err = DeviceError::NoDevice {
+            kind: hal_device(wgpu::Backends::METAL),
+            detail: "no adapter".to_string(),
+        };
+        assert_eq!(metal_err.to_string(), "no Metal device: no adapter");
+        let vulkan_err = DeviceError::NoDevice {
+            kind: hal_device(wgpu::Backends::VULKAN),
+            detail: "no adapter".to_string(),
+        };
+        assert_eq!(vulkan_err.to_string(), "no Vulkan device: no adapter");
+        let expected_kind = if cfg!(target_os = "macos") || cfg!(target_os = "ios") {
+            Device::Metal
+        } else {
+            Device::Vulkan
+        };
+        assert_eq!(
+            gpu_error("request_adapter: none"),
+            DeviceError::NoDevice {
+                kind: expected_kind,
+                detail: "request_adapter: none".to_string(),
+            }
+        );
     }
 
     #[test]

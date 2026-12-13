@@ -101,6 +101,8 @@ var inBandKinds = []struct {
 	{"ojas:E_POISONED:", ErrPoisoned},
 	{"ojas:E_PRESSURE:", ErrPressure},
 	{"ojas:E_TARGET:", ErrTarget},
+	{"ojas:E_DEVICE_UNAVAILABLE:", ErrDeviceUnavailable},
+	{"ojas:E_UNSUPPORTED:", ErrUnsupported},
 }
 
 // Option-record tags (ojas-capi/src/wire.rs, mod tag). One numbering for
