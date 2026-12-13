@@ -1,7 +1,5 @@
-//! Every op in `SAM_AUTOCAST_POLICY` (52 ops) is implemented on `WgpuBackend`
-//! and matches `CpuBackend` (`Numerics::Exact`) within `TOL`, except the
-//! elementwise math and regression-loss ops in
-//! `REFUSED_ON_WGPU_UNTIL_IMPLEMENTED`, which must still refuse.
+//! Every op in `SAM_AUTOCAST_POLICY` is implemented on `WgpuBackend`
+//! and matches `CpuBackend` (`Numerics::Exact`) within `TOL`.
 //!
 //! `rms_qkv_norm_forward` and `dequant_affine_bf16` remain outside the SAM set
 //! and stay pinned as the trait's refusing default on `WgpuBackend`.
@@ -10,35 +8,13 @@ mod common;
 
 use common::*;
 use ojas_core::{
-    AttentionOpts, BackendFloat, BackendModule, Conv2dParams, ConvTranspose2dParams, DType,
-    OjasError, Tensor, SAM_AUTOCAST_POLICY,
+    AttentionOpts, BackendCore, BackendFloat, BackendModule, Conv2dParams, ConvTranspose2dParams,
+    DType, OjasError, Tensor, SAM_AUTOCAST_POLICY,
 };
 
-/// `SAM_AUTOCAST_POLICY` entries `WgpuBackend` does not implement yet: the
-/// trait default refuses them. The parity test pins the refusal of each, and
-/// a wgpu implementation moves the name from here into the parity checks.
-const REFUSED_ON_WGPU_UNTIL_IMPLEMENTED: &[&str] = &[
-    "sub_forward",
-    "sub_backward",
-    "div_forward",
-    "div_backward",
-    "pow_forward",
-    "pow_backward",
-    "sqrt_forward",
-    "sqrt_backward",
-    "exp_forward",
-    "exp_backward",
-    "log_forward",
-    "log_backward",
-    "dropout_forward",
-    "dropout_backward",
-    "mse_loss_forward",
-    "mse_loss_backward",
-    "l1_loss_forward",
-    "l1_loss_backward",
-    "huber_loss_forward",
-    "huber_loss_backward",
-];
+/// `SAM_AUTOCAST_POLICY` entries `WgpuBackend` does not implement yet.
+/// All 20 math, dropout, and regression loss ops are now implemented natively.
+const REFUSED_ON_WGPU_UNTIL_IMPLEMENTED: &[&str] = &[];
 
 fn dev(seed: u64, shape: &[usize]) -> Tensor {
     up(&host(seed, shape))
@@ -540,44 +516,159 @@ fn every_sam_op_matches_cpu_on_wgpu() {
         record("fill");
     }
 
-    // The policy entries wgpu does not implement yet refuse under their own
-    // name (no silent fallback); each must still refuse, so the list cannot
-    // outlive an implementation.
+    // Elementwise math, deterministic dropout, and regression losses:
+    // all 20 ops now run natively on WgpuBackend and match CpuBackend.
     {
-        let hp = host(36, &[2, 8]);
-        let p = up(&hp);
-        let unit = |op: &'static str, got: Result<(), OjasError>| {
-            refusal(op, got);
-        };
-        unit("sub_forward", g.sub_forward(&x, &p).map(drop));
-        unit("sub_backward", g.sub_backward(&x, &p, &x).map(drop));
-        unit("div_forward", g.div_forward(&x, &p).map(drop));
-        unit("div_backward", g.div_backward(&x, &p, &x).map(drop));
-        unit("pow_forward", g.pow_forward(&x, 2.0).map(drop));
-        unit("pow_backward", g.pow_backward(&x, &p, 2.0).map(drop));
-        unit("sqrt_forward", g.sqrt_forward(&x).map(drop));
-        unit("sqrt_backward", g.sqrt_backward(&x, &p).map(drop));
-        unit("exp_forward", g.exp_forward(&x).map(drop));
-        unit("exp_backward", g.exp_backward(&x, &p).map(drop));
-        unit("log_forward", g.log_forward(&x).map(drop));
-        unit("log_backward", g.log_backward(&x, &p).map(drop));
-        unit(
-            "dropout_forward",
-            g.dropout_forward(&x, 0.5, 7, 11).map(drop),
+        let ha = host(36, &[2, 8]);
+        let hb_pos = Tensor::from_f32(
+            &[
+                1.2, 0.8, 2.5, 1.5, 0.7, 3.1, 1.1, 2.2, 0.9, 1.7, 2.8, 0.6, 1.9, 2.4, 0.5, 1.3,
+            ],
+            &[2, 8],
+            &ojas_core::Budget::new(1 << 20),
+        )
+        .unwrap();
+        let hg = host(38, &[2, 8]);
+        let (da, db_pos, dg) = (up(&ha), up(&hb_pos), up(&hg));
+
+        close(
+            "sub_forward",
+            &g.sub_forward(&da, &db_pos).unwrap(),
+            &c.sub_forward(&ha, &hb_pos).unwrap(),
         );
-        unit("dropout_backward", g.dropout_backward(&x, &p).map(drop));
-        unit("mse_loss_forward", g.mse_loss_forward(&x, &p).map(drop));
-        unit("mse_loss_backward", g.mse_loss_backward(&x, &p).map(drop));
-        unit("l1_loss_forward", g.l1_loss_forward(&x, &p).map(drop));
-        unit("l1_loss_backward", g.l1_loss_backward(&x, &p).map(drop));
-        unit(
+        record("sub_forward");
+        let (cga, cgb) = c.sub_backward(&ha, &hb_pos, &hg).unwrap();
+        let (gga, ggb) = g.sub_backward(&da, &db_pos, &dg).unwrap();
+        close("sub_backward.a", &gga, &cga);
+        close("sub_backward.b", &ggb, &cgb);
+        record("sub_backward");
+
+        close(
+            "div_forward",
+            &g.div_forward(&da, &db_pos).unwrap(),
+            &c.div_forward(&ha, &hb_pos).unwrap(),
+        );
+        record("div_forward");
+        let (cga, cgb) = c.div_backward(&ha, &hb_pos, &hg).unwrap();
+        let (gga, ggb) = g.div_backward(&da, &db_pos, &dg).unwrap();
+        close("div_backward.a", &gga, &cga);
+        close("div_backward.b", &ggb, &cgb);
+        record("div_backward");
+
+        close(
+            "pow_forward",
+            &g.pow_forward(&db_pos, 2.5).unwrap(),
+            &c.pow_forward(&hb_pos, 2.5).unwrap(),
+        );
+        record("pow_forward");
+        close(
+            "pow_backward",
+            &g.pow_backward(&db_pos, &dg, 2.5).unwrap(),
+            &c.pow_backward(&hb_pos, &hg, 2.5).unwrap(),
+        );
+        record("pow_backward");
+
+        let c_sq = c.sqrt_forward(&hb_pos).unwrap();
+        let g_sq = g.sqrt_forward(&db_pos).unwrap();
+        close("sqrt_forward", &g_sq, &c_sq);
+        record("sqrt_forward");
+        close(
+            "sqrt_backward",
+            &g.sqrt_backward(&g_sq, &dg).unwrap(),
+            &c.sqrt_backward(&c_sq, &hg).unwrap(),
+        );
+        record("sqrt_backward");
+
+        let c_ex = c.exp_forward(&ha).unwrap();
+        let g_ex = g.exp_forward(&da).unwrap();
+        close("exp_forward", &g_ex, &c_ex);
+        record("exp_forward");
+        close(
+            "exp_backward",
+            &g.exp_backward(&g_ex, &dg).unwrap(),
+            &c.exp_backward(&c_ex, &hg).unwrap(),
+        );
+        record("exp_backward");
+
+        close(
+            "log_forward",
+            &g.log_forward(&db_pos).unwrap(),
+            &c.log_forward(&hb_pos).unwrap(),
+        );
+        record("log_forward");
+        close(
+            "log_backward",
+            &g.log_backward(&db_pos, &dg).unwrap(),
+            &c.log_backward(&hb_pos, &hg).unwrap(),
+        );
+        record("log_backward");
+
+        let (c_dy, c_dm) = c.dropout_forward(&ha, 0.35, 7, 11).unwrap();
+        let (g_dy, g_dm) = g.dropout_forward(&da, 0.35, 7, 11).unwrap();
+        close("dropout_forward.out", &g_dy, &c_dy);
+        let c_mask_bits: Vec<u32> = c_dm
+            .to_f32_vec()
+            .unwrap()
+            .iter()
+            .map(|v| v.to_bits())
+            .collect();
+        let g_mask_host = g.download(&g_dm).unwrap();
+        let g_mask_bits: Vec<u32> = g_mask_host
+            .to_f32_vec()
+            .unwrap()
+            .iter()
+            .map(|v| v.to_bits())
+            .collect();
+        assert_eq!(
+            g_mask_bits, c_mask_bits,
+            "dropout_forward mask must be bit-identical to CpuBackend"
+        );
+        record("dropout_forward");
+        close(
+            "dropout_backward",
+            &g.dropout_backward(&g_dm, &dg).unwrap(),
+            &c.dropout_backward(&c_dm, &hg).unwrap(),
+        );
+        record("dropout_backward");
+
+        close(
+            "mse_loss_forward",
+            &g.mse_loss_forward(&da, &db_pos).unwrap(),
+            &c.mse_loss_forward(&ha, &hb_pos).unwrap(),
+        );
+        record("mse_loss_forward");
+        close(
+            "mse_loss_backward",
+            &g.mse_loss_backward(&da, &db_pos).unwrap(),
+            &c.mse_loss_backward(&ha, &hb_pos).unwrap(),
+        );
+        record("mse_loss_backward");
+
+        close(
+            "l1_loss_forward",
+            &g.l1_loss_forward(&da, &db_pos).unwrap(),
+            &c.l1_loss_forward(&ha, &hb_pos).unwrap(),
+        );
+        record("l1_loss_forward");
+        close(
+            "l1_loss_backward",
+            &g.l1_loss_backward(&da, &db_pos).unwrap(),
+            &c.l1_loss_backward(&ha, &hb_pos).unwrap(),
+        );
+        record("l1_loss_backward");
+
+        close(
             "huber_loss_forward",
-            g.huber_loss_forward(&x, &p, 1.0).map(drop),
+            &g.huber_loss_forward(&da, &db_pos, 1.0).unwrap(),
+            &c.huber_loss_forward(&ha, &hb_pos, 1.0).unwrap(),
         );
-        unit(
+        record("huber_loss_forward");
+        close(
             "huber_loss_backward",
-            g.huber_loss_backward(&x, &p, 1.0).map(drop),
+            &g.huber_loss_backward(&da, &db_pos, 1.0).unwrap(),
+            &c.huber_loss_backward(&ha, &hb_pos, 1.0).unwrap(),
         );
+        record("huber_loss_backward");
     }
 
     let mut want: Vec<&str> = SAM_AUTOCAST_POLICY
