@@ -140,7 +140,7 @@ pub const WGPU_TOPK_MAX_K: usize = 1024;
 /// One fault bit per op, by index. The fault words hold a 128-bit mask
 /// ([`FAULT_OPS`]); `OP_NAMES` may grow to that many, and the build refuses
 /// more.
-const OP_NAMES: [&str; 102] = [
+const OP_NAMES: [&str; 122] = [
     "embedding_forward",
     "embedding_backward",
     "linear_forward",
@@ -243,6 +243,26 @@ const OP_NAMES: [&str; 102] = [
     "interpolate_bilinear_backward",
     "rope_interleaved_forward",
     "rope_interleaved_backward",
+    "sub_forward",
+    "sub_backward",
+    "div_forward",
+    "div_backward",
+    "pow_forward",
+    "pow_backward",
+    "sqrt_forward",
+    "sqrt_backward",
+    "exp_forward",
+    "exp_backward",
+    "log_forward",
+    "log_backward",
+    "dropout_forward",
+    "dropout_backward",
+    "mse_loss_forward",
+    "mse_loss_backward",
+    "l1_loss_forward",
+    "l1_loss_backward",
+    "huber_loss_forward",
+    "huber_loss_backward",
 ];
 
 const _: () = assert!(
@@ -365,6 +385,26 @@ const BILINEAR_F: Op = Op(98);
 const BILINEAR_B: Op = Op(99);
 const ROPE_INT_F: Op = Op(100);
 const ROPE_INT_B: Op = Op(101);
+const SUB_F: Op = Op(102);
+const SUB_B: Op = Op(103);
+const DIV_F: Op = Op(104);
+const DIV_B: Op = Op(105);
+const POW_F: Op = Op(106);
+const POW_B: Op = Op(107);
+const SQRT_F: Op = Op(108);
+const SQRT_B: Op = Op(109);
+const EXP_F: Op = Op(110);
+const EXP_B: Op = Op(111);
+const LOG_F: Op = Op(112);
+const LOG_B: Op = Op(113);
+const DROPOUT_F: Op = Op(114);
+const DROPOUT_B: Op = Op(115);
+const MSE_F: Op = Op(116);
+const MSE_B: Op = Op(117);
+const L1_F: Op = Op(118);
+const L1_B: Op = Op(119);
+const HUBER_F: Op = Op(120);
+const HUBER_B: Op = Op(121);
 
 const fn k(module: WgslModule, entry: &'static str, slots: &'static [Slot]) -> Kernel {
     Kernel {
@@ -2603,13 +2643,11 @@ fn optimizer_scratch(kind: OptimizerKind, rows: usize, cols: usize) -> Result<u6
     }
 }
 
-/// Trait `op` methods supported by [`WgpuBackend`]: every op except `rms_qkv_norm_forward`,
-/// `dequant_affine_bf16` and the elementwise math and regression loss ops (`sub`, `div`, `pow`,
-/// `sqrt`, `exp`, `log`, `dropout`, `mse_loss`, `l1_loss`, `huber_loss`, forward and backward),
-/// which keep the refusing trait default, and `linear_q_forward` / `linear_q_backward_input`,
-/// whose trait defaults reach the refused `dequant_affine_bf16`. Includes the working trait defaults
-/// (`lend_host`, `scan_f32_grads`, `upload_from`, `linear_backward_input`,
-/// `linear_backward_weight`, `causal_sdpa_backward_recompute`,
+/// Trait `op` methods supported by [`WgpuBackend`]: every op except `rms_qkv_norm_forward`
+/// and `dequant_affine_bf16` (which keep the refusing trait default), and `linear_q_forward` /
+/// `linear_q_backward_input` (whose trait defaults reach the refused `dequant_affine_bf16`).
+/// Includes the working trait defaults (`lend_host`, `scan_f32_grads`, `upload_from`,
+/// `linear_backward_input`, `linear_backward_weight`, `causal_sdpa_backward_recompute`,
 /// `linear_accumulate`, `adamw_step_scaled`, `autocast_region`).
 pub const WGPU_SUPPORTED_OPS: &[&str] = &[
     "upload",
@@ -2729,6 +2767,26 @@ pub const WGPU_SUPPORTED_OPS: &[&str] = &[
     "to_bf16",
     "to_f32",
     "autocast_region",
+    "sub_forward",
+    "sub_backward",
+    "div_forward",
+    "div_backward",
+    "pow_forward",
+    "pow_backward",
+    "sqrt_forward",
+    "sqrt_backward",
+    "exp_forward",
+    "exp_backward",
+    "log_forward",
+    "log_backward",
+    "dropout_forward",
+    "dropout_backward",
+    "mse_loss_forward",
+    "mse_loss_backward",
+    "l1_loss_forward",
+    "l1_loss_backward",
+    "huber_loss_forward",
+    "huber_loss_backward",
 ];
 
 impl WgpuBackend {
@@ -3413,6 +3471,83 @@ impl BackendFloat for WgpuBackend {
         eps: f32,
     ) -> Result<Tensor, OjasError> {
         self.l2_normalize_backward_impl(x, grad_output, eps)
+    }
+
+    fn sub_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
+        self.sub_forward_impl(a, b)
+    }
+
+    fn sub_backward(
+        &self,
+        a: &Tensor,
+        b: &Tensor,
+        grad_output: &Tensor,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        self.sub_backward_impl(a, b, grad_output)
+    }
+
+    fn div_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
+        self.div_forward_impl(a, b)
+    }
+
+    fn div_backward(
+        &self,
+        a: &Tensor,
+        b: &Tensor,
+        grad_output: &Tensor,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        self.div_backward_impl(a, b, grad_output)
+    }
+
+    fn pow_forward(&self, input: &Tensor, exponent: f32) -> Result<Tensor, OjasError> {
+        self.pow_forward_impl(input, exponent)
+    }
+
+    fn pow_backward(
+        &self,
+        input: &Tensor,
+        grad_output: &Tensor,
+        exponent: f32,
+    ) -> Result<Tensor, OjasError> {
+        self.pow_backward_impl(input, grad_output, exponent)
+    }
+
+    fn sqrt_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        self.sqrt_forward_impl(input)
+    }
+
+    fn sqrt_backward(&self, output: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
+        self.sqrt_backward_impl(output, grad_output)
+    }
+
+    fn exp_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        self.exp_forward_impl(input)
+    }
+
+    fn exp_backward(&self, output: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
+        self.exp_backward_impl(output, grad_output)
+    }
+
+    fn log_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        self.log_forward_impl(input)
+    }
+
+    fn log_backward(&self, input: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
+        self.log_backward_impl(input, grad_output)
+    }
+
+    fn dropout_forward(
+        &self,
+        input: &Tensor,
+        p: f32,
+        seed: u64,
+        stream: u64,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        self.dropout_forward_impl(input, p, seed, stream)
+    }
+
+    fn dropout_backward(&self, mask: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
+        self.dropout_backward_impl(mask, grad_output)
     }
 }
 
@@ -4988,6 +5123,40 @@ impl BackendModule for WgpuBackend {
     ) -> Result<Tensor, OjasError> {
         self.rope_interleaved_backward_impl(grad_output, cos, sin)
     }
+
+    fn mse_loss_forward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
+        self.mse_loss_forward_impl(pred, target)
+    }
+
+    fn mse_loss_backward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
+        self.mse_loss_backward_impl(pred, target)
+    }
+
+    fn l1_loss_forward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
+        self.l1_loss_forward_impl(pred, target)
+    }
+
+    fn l1_loss_backward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
+        self.l1_loss_backward_impl(pred, target)
+    }
+
+    fn huber_loss_forward(
+        &self,
+        pred: &Tensor,
+        target: &Tensor,
+        delta: f32,
+    ) -> Result<Tensor, OjasError> {
+        self.huber_loss_forward_impl(pred, target, delta)
+    }
+
+    fn huber_loss_backward(
+        &self,
+        pred: &Tensor,
+        target: &Tensor,
+        delta: f32,
+    ) -> Result<Tensor, OjasError> {
+        self.huber_loss_backward_impl(pred, target, delta)
+    }
 }
 
 #[cfg(test)]
@@ -6024,6 +6193,7 @@ fn select_gemm_path(
 }
 
 mod general_attn;
+mod math;
 mod sam;
 mod spatial;
 mod spatial_norm;

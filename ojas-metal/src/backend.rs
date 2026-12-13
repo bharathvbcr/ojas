@@ -104,13 +104,17 @@ use ojas_core::{
     causal_sdpa_grad_shape, channel_layer_norm_forward_dims, chunked_gdn_backward_dims,
     chunked_gdn_forward_dims, clip_grad_norm_dims, clip_scale, concat_dims, conv2d_forward_dims,
     conv_transpose2d_forward_dims, cross_entropy_mean_backward_dims,
-    cross_entropy_mean_forward_dims, embedding_backward_dims, embedding_forward_dims, fill_dims,
-    gated_rms_norm_backward_dims, gated_rms_norm_forward_dims, gdn_log_decay_backward_dims,
-    gdn_log_decay_forward_dims, gelu_erf_forward_dims, group_norm_forward_dims,
-    interpolate_bilinear_forward_dims, kv_cache_write_dims, layer_norm_forward_dims,
-    linear_backward_dims, linear_backward_weight_dims, linear_bias_forward_dims, linear_ce_dims,
-    linear_forward_dims, mul_backward_dims, mul_forward_dims, muon_ns5_step_dims,
-    per_head_sigmoid_gate_backward_dims, per_head_sigmoid_gate_forward_dims, permute_dims,
+    cross_entropy_mean_forward_dims, div_backward_dims, div_forward_dims, dropout_backward_dims,
+    dropout_forward_dims, embedding_backward_dims, embedding_forward_dims, exp_backward_dims,
+    exp_forward_dims, fill_dims, gated_rms_norm_backward_dims, gated_rms_norm_forward_dims,
+    gdn_log_decay_backward_dims, gdn_log_decay_forward_dims, gelu_erf_forward_dims,
+    group_norm_backward_dims, group_norm_forward_dims, huber_loss_backward_dims,
+    huber_loss_forward_dims, interpolate_bilinear_forward_dims, kv_cache_write_dims,
+    l1_loss_backward_dims, l1_loss_forward_dims, layer_norm_forward_dims, linear_backward_dims,
+    linear_backward_weight_dims, linear_bias_forward_dims, linear_ce_dims, linear_forward_dims,
+    log_backward_dims, log_forward_dims, mse_loss_backward_dims, mse_loss_forward_dims,
+    mul_backward_dims, mul_forward_dims, muon_ns5_step_dims, per_head_sigmoid_gate_backward_dims,
+    per_head_sigmoid_gate_forward_dims, permute_dims, pow_backward_dims, pow_forward_dims,
     refuse_unsupported_metal_gdn, refuse_unsupported_metal_general_head_dim,
     refuse_unsupported_metal_head_dim, relu_forward_dims, residual_add_backward_dims,
     residual_add_forward_dims, rms_norm_backward_dims, rms_norm_forward_dims,
@@ -118,16 +122,16 @@ use ojas_core::{
     rope_half_split_backward_dims, rope_half_split_forward_dims, rope_interleaved_backward_dims,
     rope_interleaved_forward_dims, rope_partial_backward_dims, rope_partial_forward_dims,
     scale_forward_dims, sigmoid_backward_dims, sigmoid_forward_dims, silu_backward_dims,
-    silu_forward_dims, slice_dims, softmax_forward_dims, topk_rows_dims,
-    value_residual_blend_backward_dims, value_residual_blend_forward_dims, AdamWConfig,
-    AdamWScalars, AttentionDims, AttentionOpts, BackendCapabilities, BackendCore, BackendFloat,
-    BackendId, BackendInt, BackendModule, BroadcastDims, Budget, BudgetTrimHandler, CeChunk,
-    CeGrads, Conv1dDims, Conv2dDims, Conv2dParams, ConvGrad, ConvTranspose2dDims,
-    ConvTranspose2dParams, DType, DeviceBuffer, GateDims, GatedRmsGrad, GdnDecayGrad, GdnDims,
-    GdnForward, GdnGrad, GdnInputs, InterleavedRopeDims, LinearCe, MuonNs5Config, Ns5Precision,
-    Numerics, OjasError, OptimizerKind, PartialRopeDims, PerHeadGateGrad, Reservation, RmsDims,
-    RopeDims, RopeLayout, SdpaDims, Tensor, ValueResidualGrad, MAX_PERMUTE_RANK,
-    METAL_MAX_GENERAL_HEAD_DIM,
+    silu_forward_dims, slice_dims, softmax_forward_dims, sqrt_backward_dims, sqrt_forward_dims,
+    sub_backward_dims, sub_forward_dims, topk_rows_dims, value_residual_blend_backward_dims,
+    value_residual_blend_forward_dims, AdamWConfig, AdamWScalars, AffineGrad, AttentionDims,
+    AttentionOpts, BackendCapabilities, BackendCore, BackendFloat, BackendId, BackendInt,
+    BackendModule, BroadcastDims, Budget, BudgetTrimHandler, CeChunk, CeGrads, Conv1dDims,
+    Conv2dDims, Conv2dParams, ConvGrad, ConvTranspose2dDims, ConvTranspose2dParams, DType,
+    DeviceBuffer, GateDims, GatedRmsGrad, GdnDecayGrad, GdnDims, GdnForward, GdnGrad, GdnInputs,
+    InterleavedRopeDims, LinearCe, MuonNs5Config, Ns5Precision, Numerics, OjasError, OptimizerKind,
+    PartialRopeDims, PerHeadGateGrad, Reservation, RmsDims, RopeDims, RopeLayout, SdpaDims, Tensor,
+    ValueResidualGrad, MAX_PERMUTE_RANK, METAL_MAX_GENERAL_HEAD_DIM,
 };
 
 use crate::layout::{CONV1D_BWD_ROWS, CONV1D_WIDTHS, GATED_RMS_BWD_MAX_DIM, GATED_RMS_BWD_ROWS};
@@ -279,12 +283,10 @@ impl BudgetTrimHandler for MetalTrimHandler {
     }
 }
 
-/// Every trait `op` method supported by [`MetalBackend`]: all ops except
-/// `group_norm_backward` and the elementwise math and regression loss ops
-/// (`sub`, `div`, `pow`, `sqrt`, `exp`, `log`, `dropout`, `mse_loss`,
-/// `l1_loss`, `huber_loss`, forward and backward), which keep the refusing
-/// trait default. `linear_q_forward` and `linear_q_backward_input` are the
-/// working trait defaults over `dequant_affine_bf16`.
+/// Every trait `op` method supported by [`MetalBackend`]: complete parity
+/// across `BackendCore`, `BackendFloat`, `BackendInt`, and `BackendModule`.
+/// `linear_q_forward` and `linear_q_backward_input` are the working trait
+/// defaults over `dequant_affine_bf16`.
 pub const METAL_SUPPORTED_OPS: &[&str] = &[
     "upload",
     "download",
@@ -354,6 +356,27 @@ pub const METAL_SUPPORTED_OPS: &[&str] = &[
     "channel_layer_norm_forward",
     "channel_layer_norm_backward",
     "group_norm_forward",
+    "group_norm_backward",
+    "sub_forward",
+    "sub_backward",
+    "div_forward",
+    "div_backward",
+    "pow_forward",
+    "pow_backward",
+    "sqrt_forward",
+    "sqrt_backward",
+    "exp_forward",
+    "exp_backward",
+    "log_forward",
+    "log_backward",
+    "dropout_forward",
+    "dropout_backward",
+    "mse_loss_forward",
+    "mse_loss_backward",
+    "l1_loss_forward",
+    "l1_loss_backward",
+    "huber_loss_forward",
+    "huber_loss_backward",
     "gelu_erf_forward",
     "gelu_erf_backward",
     "gelu_tanh_forward",
@@ -3580,6 +3603,301 @@ impl BackendFloat for MetalBackend {
         *grad = self.mul_forward(grad, &full)?;
         Ok(())
     }
+
+    fn sub_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "sub_forward";
+        sub_forward_dims(a, b)?;
+        let (aa, ba) = (self.f32(OP, a)?, self.f32(OP, b)?);
+        self.one(
+            OP,
+            a.shape(),
+            0,
+            Cmd::GenPointwise {
+                op: OP,
+                kernel: "ojas_gen_sub_fwd",
+                inputs: vec![aa, ba],
+                n_outputs: 1,
+                scalars: vec![],
+            },
+        )
+    }
+
+    fn sub_backward(
+        &self,
+        a: &Tensor,
+        b: &Tensor,
+        grad_output: &Tensor,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        const OP: &str = "sub_backward";
+        sub_backward_dims(a, b, grad_output)?;
+        let (aa, ba, gy) = (
+            self.f32(OP, a)?,
+            self.f32(OP, b)?,
+            self.f32(OP, grad_output)?,
+        );
+        self.two(
+            OP,
+            a.shape(),
+            b.shape(),
+            Cmd::GenPointwise {
+                op: OP,
+                kernel: "ojas_gen_sub_bwd",
+                inputs: vec![aa, ba, gy],
+                n_outputs: 2,
+                scalars: vec![],
+            },
+        )
+    }
+
+    fn div_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "div_forward";
+        div_forward_dims(a, b)?;
+        let (aa, ba) = (self.f32(OP, a)?, self.f32(OP, b)?);
+        self.one(
+            OP,
+            a.shape(),
+            0,
+            Cmd::GenPointwise {
+                op: OP,
+                kernel: "ojas_gen_div_fwd",
+                inputs: vec![aa, ba],
+                n_outputs: 1,
+                scalars: vec![],
+            },
+        )
+    }
+
+    fn div_backward(
+        &self,
+        a: &Tensor,
+        b: &Tensor,
+        grad_output: &Tensor,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        const OP: &str = "div_backward";
+        div_backward_dims(a, b, grad_output)?;
+        let (aa, ba, gy) = (
+            self.f32(OP, a)?,
+            self.f32(OP, b)?,
+            self.f32(OP, grad_output)?,
+        );
+        self.two(
+            OP,
+            a.shape(),
+            b.shape(),
+            Cmd::GenPointwise {
+                op: OP,
+                kernel: "ojas_gen_div_bwd",
+                inputs: vec![aa, ba, gy],
+                n_outputs: 2,
+                scalars: vec![],
+            },
+        )
+    }
+
+    fn pow_forward(&self, input: &Tensor, exponent: f32) -> Result<Tensor, OjasError> {
+        const OP: &str = "pow_forward";
+        pow_forward_dims(input, exponent)?;
+        let x = self.f32(OP, input)?;
+        self.one(
+            OP,
+            input.shape(),
+            0,
+            Cmd::GenPointwise {
+                op: OP,
+                kernel: "ojas_gen_pow_fwd",
+                inputs: vec![x],
+                n_outputs: 1,
+                scalars: vec![exponent.to_bits()],
+            },
+        )
+    }
+
+    fn pow_backward(
+        &self,
+        input: &Tensor,
+        grad_output: &Tensor,
+        exponent: f32,
+    ) -> Result<Tensor, OjasError> {
+        const OP: &str = "pow_backward";
+        pow_backward_dims(input, grad_output, exponent)?;
+        let (x, gy) = (self.f32(OP, input)?, self.f32(OP, grad_output)?);
+        self.one(
+            OP,
+            input.shape(),
+            0,
+            Cmd::GenPointwise {
+                op: OP,
+                kernel: "ojas_gen_pow_bwd",
+                inputs: vec![x, gy],
+                n_outputs: 1,
+                scalars: vec![exponent.to_bits()],
+            },
+        )
+    }
+
+    fn sqrt_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "sqrt_forward";
+        sqrt_forward_dims(input)?;
+        let x = self.f32(OP, input)?;
+        self.one(
+            OP,
+            input.shape(),
+            0,
+            Cmd::GenPointwise {
+                op: OP,
+                kernel: "ojas_gen_sqrt_fwd",
+                inputs: vec![x],
+                n_outputs: 1,
+                scalars: vec![],
+            },
+        )
+    }
+
+    fn sqrt_backward(&self, output: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "sqrt_backward";
+        sqrt_backward_dims(output, grad_output)?;
+        let (y, gy) = (self.f32(OP, output)?, self.f32(OP, grad_output)?);
+        self.one(
+            OP,
+            output.shape(),
+            0,
+            Cmd::GenPointwise {
+                op: OP,
+                kernel: "ojas_gen_sqrt_bwd",
+                inputs: vec![y, gy],
+                n_outputs: 1,
+                scalars: vec![],
+            },
+        )
+    }
+
+    fn exp_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "exp_forward";
+        exp_forward_dims(input)?;
+        let x = self.f32(OP, input)?;
+        self.one(
+            OP,
+            input.shape(),
+            0,
+            Cmd::GenPointwise {
+                op: OP,
+                kernel: "ojas_gen_exp_fwd",
+                inputs: vec![x],
+                n_outputs: 1,
+                scalars: vec![],
+            },
+        )
+    }
+
+    fn exp_backward(&self, output: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "exp_backward";
+        exp_backward_dims(output, grad_output)?;
+        let (y, gy) = (self.f32(OP, output)?, self.f32(OP, grad_output)?);
+        self.one(
+            OP,
+            output.shape(),
+            0,
+            Cmd::GenPointwise {
+                op: OP,
+                kernel: "ojas_gen_exp_bwd",
+                inputs: vec![y, gy],
+                n_outputs: 1,
+                scalars: vec![],
+            },
+        )
+    }
+
+    fn log_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "log_forward";
+        log_forward_dims(input)?;
+        let x = self.f32(OP, input)?;
+        self.one(
+            OP,
+            input.shape(),
+            0,
+            Cmd::GenPointwise {
+                op: OP,
+                kernel: "ojas_gen_log_fwd",
+                inputs: vec![x],
+                n_outputs: 1,
+                scalars: vec![],
+            },
+        )
+    }
+
+    fn log_backward(&self, input: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "log_backward";
+        log_backward_dims(input, grad_output)?;
+        let (x, gy) = (self.f32(OP, input)?, self.f32(OP, grad_output)?);
+        self.one(
+            OP,
+            input.shape(),
+            0,
+            Cmd::GenPointwise {
+                op: OP,
+                kernel: "ojas_gen_log_bwd",
+                inputs: vec![x, gy],
+                n_outputs: 1,
+                scalars: vec![],
+            },
+        )
+    }
+
+    fn dropout_forward(
+        &self,
+        input: &Tensor,
+        p: f32,
+        seed: u64,
+        stream: u64,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        const OP: &str = "dropout_forward";
+        dropout_forward_dims(input, p)?;
+        let scale = if p == 0.0 {
+            1.0f32
+        } else {
+            (1.0f64 / (1.0f64 - f64::from(p))) as f32
+        };
+        if !scale.is_finite() {
+            return Err(OjasError::NonFinite { op: OP });
+        }
+        let base = seed ^ stream.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let x = self.f32(OP, input)?;
+        self.two(
+            OP,
+            input.shape(),
+            input.shape(),
+            Cmd::GenPointwise {
+                op: OP,
+                kernel: "ojas_gen_dropout_fwd",
+                inputs: vec![x],
+                n_outputs: 2,
+                scalars: vec![
+                    p.to_bits(),
+                    scale.to_bits(),
+                    base as u32,
+                    (base >> 32) as u32,
+                ],
+            },
+        )
+    }
+
+    fn dropout_backward(&self, mask: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "dropout_backward";
+        dropout_backward_dims(mask, grad_output)?;
+        let (m, gy) = (self.f32(OP, mask)?, self.f32(OP, grad_output)?);
+        self.one(
+            OP,
+            mask.shape(),
+            0,
+            Cmd::GenPointwise {
+                op: OP,
+                kernel: "ojas_gen_dropout_bwd",
+                inputs: vec![m, gy],
+                n_outputs: 1,
+                scalars: vec![],
+            },
+        )
+    }
 }
 
 impl BackendInt for MetalBackend {
@@ -4674,6 +4992,198 @@ impl BackendModule for MetalBackend {
             input.shape(),
             scratch,
             Cmd::GroupNorm { x, w, b, geom, eps },
+        )
+    }
+
+    fn group_norm_backward(
+        &self,
+        input: &Tensor,
+        weight: &Tensor,
+        bias: &Tensor,
+        grad_output: &Tensor,
+        groups: usize,
+        eps: f32,
+    ) -> Result<AffineGrad, OjasError> {
+        const OP: &str = "group_norm_backward";
+        let dims = group_norm_backward_dims(input, weight, bias, grad_output, groups, eps)?;
+        let (x, w, b, gy) = (
+            self.f32(OP, input)?,
+            self.f32(OP, weight)?,
+            self.f32(OP, bias)?,
+            self.f32(OP, grad_output)?,
+        );
+        let rows = product(OP, &[dims.batch, dims.groups])?;
+        let per_group = dims.channels / dims.groups;
+        let width = product(OP, &[per_group, dims.spatial])?;
+        u32_dim(OP, product(OP, &[rows, width])?)?;
+        u32_dim(
+            OP,
+            width
+                .checked_add(GROUP_NORM_THREADS)
+                .ok_or_else(|| overflow(OP))?,
+        )?;
+        let (chunks, chunk_len) = group_norm_chunks(rows, width);
+        let geom = GroupNormGeom {
+            rows: u32_dim(OP, rows)?,
+            width: u32_dim(OP, width)?,
+            chunks: u32_dim(OP, chunks)?,
+            chunk_len: u32_dim(OP, chunk_len)?,
+            spatial: u32_dim(OP, dims.spatial)?,
+            per_group: u32_dim(OP, per_group)?,
+            groups: u32_dim(OP, dims.groups)?,
+        };
+        let batch = u32_dim(OP, dims.batch)?;
+        let scratch = product(OP, &[5, rows, chunks])?;
+        let shapes = [input.shape(), weight.shape(), bias.shape()];
+        let mut out = self
+            .outputs(
+                OP,
+                &shapes,
+                scratch,
+                Cmd::GroupNormBwd {
+                    x,
+                    w,
+                    b,
+                    gy,
+                    geom,
+                    batch,
+                    eps,
+                },
+            )?
+            .into_iter();
+        match (out.next(), out.next(), out.next()) {
+            (Some(input), Some(weight), Some(bias)) => Ok(AffineGrad {
+                input,
+                weight,
+                bias,
+            }),
+            _ => Err(metal_err(format!(
+                "{OP}: device returned wrong output count"
+            ))),
+        }
+    }
+
+    fn mse_loss_forward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "mse_loss_forward";
+        mse_loss_forward_dims(pred, target)?;
+        let (p, t) = (self.f32(OP, pred)?, self.f32(OP, target)?);
+        let chunks = pred.num_elements()?.div_ceil(4096);
+        self.one(
+            OP,
+            &[1],
+            chunks,
+            Cmd::GenLossReduce {
+                op: OP,
+                partial_kernel: "ojas_gen_mse_loss_fwd_partial",
+                pred: p,
+                target: t,
+                extra: None,
+            },
+        )
+    }
+
+    fn mse_loss_backward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "mse_loss_backward";
+        mse_loss_backward_dims(pred, target)?;
+        let (p, t) = (self.f32(OP, pred)?, self.f32(OP, target)?);
+        let scale = (2.0f64 / pred.num_elements()? as f64) as f32;
+        self.one(
+            OP,
+            pred.shape(),
+            0,
+            Cmd::GenPointwise {
+                op: OP,
+                kernel: "ojas_gen_mse_loss_bwd",
+                inputs: vec![p, t],
+                n_outputs: 1,
+                scalars: vec![scale.to_bits()],
+            },
+        )
+    }
+
+    fn l1_loss_forward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "l1_loss_forward";
+        l1_loss_forward_dims(pred, target)?;
+        let (p, t) = (self.f32(OP, pred)?, self.f32(OP, target)?);
+        let chunks = pred.num_elements()?.div_ceil(4096);
+        self.one(
+            OP,
+            &[1],
+            chunks,
+            Cmd::GenLossReduce {
+                op: OP,
+                partial_kernel: "ojas_gen_l1_loss_fwd_partial",
+                pred: p,
+                target: t,
+                extra: None,
+            },
+        )
+    }
+
+    fn l1_loss_backward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "l1_loss_backward";
+        l1_loss_backward_dims(pred, target)?;
+        let (p, t) = (self.f32(OP, pred)?, self.f32(OP, target)?);
+        let inv_n = (1.0f64 / pred.num_elements()? as f64) as f32;
+        self.one(
+            OP,
+            pred.shape(),
+            0,
+            Cmd::GenPointwise {
+                op: OP,
+                kernel: "ojas_gen_l1_loss_bwd",
+                inputs: vec![p, t],
+                n_outputs: 1,
+                scalars: vec![inv_n.to_bits()],
+            },
+        )
+    }
+
+    fn huber_loss_forward(
+        &self,
+        pred: &Tensor,
+        target: &Tensor,
+        delta: f32,
+    ) -> Result<Tensor, OjasError> {
+        const OP: &str = "huber_loss_forward";
+        huber_loss_forward_dims(pred, target, delta)?;
+        let (p, t) = (self.f32(OP, pred)?, self.f32(OP, target)?);
+        let chunks = pred.num_elements()?.div_ceil(4096);
+        self.one(
+            OP,
+            &[1],
+            chunks,
+            Cmd::GenLossReduce {
+                op: OP,
+                partial_kernel: "ojas_gen_huber_loss_fwd_partial",
+                pred: p,
+                target: t,
+                extra: Some(delta),
+            },
+        )
+    }
+
+    fn huber_loss_backward(
+        &self,
+        pred: &Tensor,
+        target: &Tensor,
+        delta: f32,
+    ) -> Result<Tensor, OjasError> {
+        const OP: &str = "huber_loss_backward";
+        huber_loss_backward_dims(pred, target, delta)?;
+        let (p, t) = (self.f32(OP, pred)?, self.f32(OP, target)?);
+        let inv_n = (1.0f64 / pred.num_elements()? as f64) as f32;
+        self.one(
+            OP,
+            pred.shape(),
+            0,
+            Cmd::GenPointwise {
+                op: OP,
+                kernel: "ojas_gen_huber_loss_bwd",
+                inputs: vec![p, t],
+                n_outputs: 1,
+                scalars: vec![delta.to_bits(), inv_n.to_bits()],
+            },
         )
     }
 

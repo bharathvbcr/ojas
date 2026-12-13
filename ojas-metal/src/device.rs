@@ -341,6 +341,30 @@ const KERNELS: &[&str] = &[
     "ojas_gn_sum",
     "ojas_gn_sq",
     "ojas_gn_apply",
+    "ojas_gn_bwd_group",
+    "ojas_gn_bwd_dx",
+    "ojas_gn_bwd_chan",
+    "ojas_gen_sub_fwd",
+    "ojas_gen_sub_bwd",
+    "ojas_gen_div_fwd",
+    "ojas_gen_div_bwd",
+    "ojas_gen_pow_fwd",
+    "ojas_gen_pow_bwd",
+    "ojas_gen_sqrt_fwd",
+    "ojas_gen_sqrt_bwd",
+    "ojas_gen_exp_fwd",
+    "ojas_gen_exp_bwd",
+    "ojas_gen_log_fwd",
+    "ojas_gen_log_bwd",
+    "ojas_gen_dropout_fwd",
+    "ojas_gen_dropout_bwd",
+    "ojas_gen_mse_loss_fwd_partial",
+    "ojas_gen_mse_loss_bwd",
+    "ojas_gen_l1_loss_fwd_partial",
+    "ojas_gen_l1_loss_bwd",
+    "ojas_gen_huber_loss_fwd_partial",
+    "ojas_gen_huber_loss_bwd",
+    "ojas_gen_reduce_mean_finish",
     "ojas_dwconv",
     "ojas_pad_q",
     "ojas_convt_nchw",
@@ -2199,6 +2223,29 @@ impl Worker {
             } => self.slice([x], [outer, inner, axis_len, start, len]),
             Cmd::Fill { bytes, word } => self.fill(bytes, word),
             Cmd::GroupNorm { x, w, b, geom, eps } => self.group_norm([x, w, b], geom, eps),
+            Cmd::GroupNormBwd {
+                x,
+                w,
+                b,
+                gy,
+                geom,
+                batch,
+                eps,
+            } => self.group_norm_bwd([x, w, b, gy], geom, batch, eps),
+            Cmd::GenPointwise {
+                op,
+                kernel,
+                inputs,
+                n_outputs,
+                scalars,
+            } => self.gen_pointwise(op, kernel, &inputs, n_outputs, &scalars),
+            Cmd::GenLossReduce {
+                op,
+                partial_kernel,
+                pred,
+                target,
+                extra,
+            } => self.gen_loss_reduce(op, partial_kernel, pred, target, extra),
             Cmd::SdpaBwd { args, geom } => self.sdpa_bwd(args, geom),
             Cmd::AttnBwd {
                 op,
@@ -4332,6 +4379,254 @@ impl Worker {
         // `ojas_gn_apply` flags a non-finite output and a non-finite mean or
         // variance itself: no scan of `y` follows.
         Ok(self.keep(vec![y]))
+    }
+
+    /// `group_norm_backward`: recomputes `(mean, rstd)` via `ojas_gn_sum` and
+    /// `ojas_gn_sq`, then runs `ojas_gn_bwd_group`, `ojas_gn_bwd_dx`, and
+    /// `ojas_gn_bwd_chan`.
+    fn group_norm_bwd(
+        &mut self,
+        args: [Arg; 4],
+        g: GroupNormGeom,
+        batch: u32,
+        eps: f32,
+    ) -> Res<Reply> {
+        const OP: &str = "group_norm_backward";
+        let [x, w, b, gy] = args;
+        let (xv, wv, bv, gyv) = (self.view(x)?, self.view(w)?, self.view(b)?, self.view(gy)?);
+        let channels = g.groups as usize * g.per_group as usize;
+        let n = (g.rows as usize)
+            .checked_mul(g.width as usize)
+            .ok_or_else(|| metal_err(format!("{OP}: extent overflows")))?;
+        if g.chunks == 0
+            || g.chunk_len == 0
+            || u64::from(g.chunks) * u64::from(g.chunk_len) < u64::from(g.width)
+            || g.spatial == 0
+            || u64::from(g.per_group) * u64::from(g.spatial) != u64::from(g.width)
+            || g.groups == 0
+            || batch == 0
+            || xv.n != n
+            || gyv.n != n
+            || wv.n != channels
+            || bv.n != channels
+        {
+            return Err(metal_err(format!(
+                "{OP}: buffers do not hold {} rows of {} over {channels} channels",
+                g.rows, g.width
+            )));
+        }
+        let parts = (g.rows as usize)
+            .checked_mul(g.chunks as usize)
+            .ok_or_else(|| metal_err(format!("{OP}: partials overflow")))?;
+        let dx = self.fresh(n)?;
+        let dw = self.fresh(channels)?;
+        let db = self.fresh(channels)?;
+        let (sums, devs, squares, part_g, part_gx) = (
+            self.fresh(parts)?,
+            self.fresh(parts)?,
+            self.fresh(parts)?,
+            self.fresh(parts)?,
+            self.fresh(parts)?,
+        );
+        let st = self.status(OP)?;
+        self.check(&st, &xv, ST_IN)?;
+        self.check_operand(&st, w, &wv, ST_IN)?;
+        self.check_operand(&st, b, &bv, ST_IN)?;
+        self.check(&st, &gyv, ST_IN)?;
+        let (width, chunks, chunk_len) = (g.width, g.chunks, g.chunk_len);
+        let bf16 = u32::from(self.bf16_accum());
+        self.ktg(
+            "ojas_gn_sum",
+            chunks as usize,
+            g.rows as usize,
+            GN_THREADS,
+            |bd| {
+                bind(bd, &xv, 0);
+                bind(bd, &sums, 1);
+                set_u32(bd, width, 2);
+                set_u32(bd, chunks, 3);
+                set_u32(bd, chunk_len, 4);
+                set_u32(bd, bf16, 5);
+            },
+        )?;
+        self.ktg(
+            "ojas_gn_sq",
+            chunks as usize,
+            g.rows as usize,
+            GN_THREADS,
+            |bd| {
+                bind(bd, &xv, 0);
+                bind(bd, &sums, 1);
+                bind(bd, &devs, 2);
+                bind(bd, &squares, 3);
+                set_u32(bd, width, 4);
+                set_u32(bd, chunks, 5);
+                set_u32(bd, chunk_len, 6);
+                set_u32(bd, bf16, 7);
+            },
+        )?;
+        self.ktg(
+            "ojas_gn_bwd_group",
+            chunks as usize,
+            g.rows as usize,
+            GN_THREADS,
+            |bd| {
+                bind(bd, &xv, 0);
+                bind(bd, &wv, 1);
+                bind(bd, &gyv, 2);
+                bind(bd, &sums, 3);
+                bind(bd, &devs, 4);
+                bind(bd, &squares, 5);
+                bind(bd, &part_g, 6);
+                bind(bd, &part_gx, 7);
+                bind_st(bd, &st, 8);
+                set_u32(bd, width, 9);
+                set_u32(bd, chunks, 10);
+                set_u32(bd, chunk_len, 11);
+                set_u32(bd, g.spatial, 12);
+                set_u32(bd, g.per_group, 13);
+                set_u32(bd, g.groups, 14);
+                set_f32(bd, eps, 15);
+                set_u32(bd, bf16, 16);
+            },
+        )?;
+        self.ktg(
+            "ojas_gn_bwd_dx",
+            chunks as usize,
+            g.rows as usize,
+            GN_THREADS,
+            |bd| {
+                bind(bd, &xv, 0);
+                bind(bd, &wv, 1);
+                bind(bd, &gyv, 2);
+                bind(bd, &sums, 3);
+                bind(bd, &devs, 4);
+                bind(bd, &squares, 5);
+                bind(bd, &part_g, 6);
+                bind(bd, &part_gx, 7);
+                bind(bd, &dx, 8);
+                bind_st(bd, &st, 9);
+                set_u32(bd, width, 10);
+                set_u32(bd, chunks, 11);
+                set_u32(bd, chunk_len, 12);
+                set_u32(bd, g.spatial, 13);
+                set_u32(bd, g.per_group, 14);
+                set_u32(bd, g.groups, 15);
+                set_f32(bd, eps, 16);
+                set_u32(bd, bf16, 17);
+            },
+        )?;
+        self.ktg("ojas_gn_bwd_chan", channels, 1, GN_THREADS, |bd| {
+            bind(bd, &xv, 0);
+            bind(bd, &gyv, 1);
+            bind(bd, &sums, 2);
+            bind(bd, &devs, 3);
+            bind(bd, &squares, 4);
+            bind(bd, &dw, 5);
+            bind(bd, &db, 6);
+            bind_st(bd, &st, 7);
+            set_u32(bd, batch, 8);
+            set_u32(bd, width, 9);
+            set_u32(bd, chunks, 10);
+            set_u32(bd, g.spatial, 11);
+            set_u32(bd, g.per_group, 12);
+            set_u32(bd, g.groups, 13);
+            set_f32(bd, eps, 14);
+            set_u32(bd, bf16, 15);
+        })?;
+        Ok(self.keep(vec![dx, dw, db]))
+    }
+
+    /// Dispatch a generated elementwise kernel from `kernels/generated_math.metal`.
+    fn gen_pointwise(
+        &mut self,
+        op: &'static str,
+        kernel: &'static str,
+        inputs: &[Arg],
+        n_outputs: usize,
+        scalars: &[u32],
+    ) -> Res<Reply> {
+        if inputs.is_empty() || n_outputs == 0 {
+            return Err(metal_err(format!("{op}: empty inputs or outputs")));
+        }
+        let mut views = Vec::with_capacity(inputs.len());
+        for &a in inputs {
+            views.push(self.view(a)?);
+        }
+        let n = views[0].n;
+        if views.iter().any(|v| v.n != n) {
+            return Err(metal_err(format!("{op}: mismatched element counts")));
+        }
+        let n_u32 = u32::try_from(n).map_err(|_| metal_err(format!("{op}: extent exceeds u32")))?;
+        let mut outs = Vec::with_capacity(n_outputs);
+        for _ in 0..n_outputs {
+            outs.push(self.fresh(n)?);
+        }
+        let st = self.status(op)?;
+        self.k1(kernel, n, |bd| {
+            let mut idx = 0usize;
+            for v in &views {
+                bind(bd, v, idx);
+                idx += 1;
+            }
+            for o in &outs {
+                bind(bd, o, idx);
+                idx += 1;
+            }
+            bind_st(bd, &st, idx);
+            idx += 1;
+            set_u32(bd, n_u32, idx);
+            idx += 1;
+            for &word in scalars {
+                set_u32(bd, word, idx);
+                idx += 1;
+            }
+        })?;
+        Ok(self.keep(outs))
+    }
+
+    /// Dispatch a generated two-stage deterministic scalar reduction from
+    /// `kernels/generated_math.metal`.
+    fn gen_loss_reduce(
+        &mut self,
+        op: &'static str,
+        partial_kernel: &'static str,
+        pred: Arg,
+        target: Arg,
+        extra: Option<f32>,
+    ) -> Res<Reply> {
+        const GEN_CHUNK: usize = 4096;
+        const GEN_THREADS: usize = 256;
+        let (pv, tv) = (self.view(pred)?, self.view(target)?);
+        if pv.n != tv.n || pv.n == 0 {
+            return Err(metal_err(format!("{op}: invalid tensor length")));
+        }
+        let n = pv.n;
+        let n_u32 = u32::try_from(n).map_err(|_| metal_err(format!("{op}: extent exceeds u32")))?;
+        let chunks = n.div_ceil(GEN_CHUNK);
+        let chunks_u32 =
+            u32::try_from(chunks).map_err(|_| metal_err(format!("{op}: chunks exceed u32")))?;
+        let part = self.fresh(chunks)?;
+        let out = self.fresh(1)?;
+        let st = self.status(op)?;
+        self.ktg(partial_kernel, chunks, 1, GEN_THREADS, |bd| {
+            bind(bd, &pv, 0);
+            bind(bd, &tv, 1);
+            bind(bd, &part, 2);
+            bind_st(bd, &st, 3);
+            set_u32(bd, n_u32, 4);
+            if let Some(d) = extra {
+                set_f32(bd, d, 5);
+            }
+        })?;
+        self.ktg("ojas_gen_reduce_mean_finish", 1, 1, GEN_THREADS, |bd| {
+            bind(bd, &part, 0);
+            bind(bd, &out, 1);
+            bind_st(bd, &st, 2);
+            set_u32(bd, chunks_u32, 3);
+            set_f32(bd, n as f32, 4);
+        })?;
+        Ok(self.keep(vec![out]))
     }
 
     /// `concat`: one `ojas_concat_part` per input, each writing its rows

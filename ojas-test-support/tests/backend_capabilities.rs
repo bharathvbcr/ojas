@@ -489,30 +489,8 @@ fn cpu_capabilities_conform_in_fast_and_exact() {
 }
 
 /// Every trait `op` method [`MetalBackend`] leaves at a refusing trait
-/// default, in trait order.
-const METAL_REFUSED_OPS: &[&str] = &[
-    "group_norm_backward",
-    "sub_forward",
-    "sub_backward",
-    "div_forward",
-    "div_backward",
-    "pow_forward",
-    "pow_backward",
-    "sqrt_forward",
-    "sqrt_backward",
-    "exp_forward",
-    "exp_backward",
-    "log_forward",
-    "log_backward",
-    "dropout_forward",
-    "dropout_backward",
-    "mse_loss_forward",
-    "mse_loss_backward",
-    "l1_loss_forward",
-    "l1_loss_backward",
-    "huber_loss_forward",
-    "huber_loss_backward",
-];
+/// default, in trait order (empty: `MetalBackend` supports every backend op).
+const METAL_REFUSED_OPS: &[&str] = &[];
 
 #[test]
 fn metal_capabilities_reflect_partial_exact_contract() {
@@ -561,9 +539,10 @@ fn metal_capabilities_reflect_partial_exact_contract() {
 
     // Preflight helper check.
     let required = ["linear_forward", "rms_norm_forward", "group_norm_backward"];
+    assert!(exact_im2col.unsupported_ops(&required).is_empty());
     assert_eq!(
-        exact_im2col.unsupported_ops(&required),
-        vec!["group_norm_backward"]
+        exact_im2col.unsupported_ops(&["linear_forward", "hypothetical_op"]),
+        vec!["hypothetical_op"]
     );
     assert_eq!(
         exact_im2col.non_exact_ops(&required),
