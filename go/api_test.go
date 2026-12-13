@@ -959,8 +959,27 @@ func TestCPUParallelThreadCountIsBounded(t *testing.T) {
 	if err := Free(context.Background(), auto); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := LoadModel(context.Background(), "model.safetensors", LoadOptions{Device: DeviceMetal, Numerics: NumericsExact}); err == nil || !strings.Contains(err.Error(), "fixed by") {
-		t.Fatalf("numerics on Metal: %v", err)
+	for _, device := range []uint32{DeviceMetal, DeviceWgpu} {
+		_, err := LoadModel(context.Background(), "model.safetensors", LoadOptions{Device: device, Numerics: NumericsExact})
+		if err == nil || !strings.Contains(err.Error(), "NumericsExact") || !strings.Contains(err.Error(), "CPU") || !strings.Contains(err.Error(), "NumericsFast") {
+			t.Fatalf("NumericsExact on device %d: %v", device, err)
+		}
+	}
+	// NumericsFast is accepted on Metal and wgpu (succeeds when the GPU is
+	// available, or reaches the backend open error rather than a numerics refusal).
+	if id, err := LoadModel(context.Background(), "model.safetensors", LoadOptions{Device: DeviceMetal, Numerics: NumericsFast}); err == nil {
+		if err := Free(context.Background(), id); err != nil {
+			t.Fatal(err)
+		}
+	} else if !strings.HasPrefix(engineMessage(err), "metal:") {
+		t.Fatalf("NumericsFast on Metal: %v", err)
+	}
+	if id, err := LoadModel(context.Background(), "model.safetensors", LoadOptions{Device: DeviceWgpu, Numerics: NumericsFast}); err == nil {
+		if err := Free(context.Background(), id); err != nil {
+			t.Fatal(err)
+		}
+	} else if !strings.HasPrefix(engineMessage(err), "wgpu:") {
+		t.Fatalf("NumericsFast on wgpu: %v", err)
 	}
 }
 

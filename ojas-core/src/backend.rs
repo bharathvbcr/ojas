@@ -67,8 +67,8 @@ pub enum BackendId {
 /// than bitwise.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum Numerics {
-    #[default]
     Exact,
+    #[default]
     Fast,
 }
 
@@ -4435,6 +4435,7 @@ pub(crate) mod tests {
         assert_eq!(budget.live_bytes().unwrap(), live, "host on Cpu is a clone");
         assert_eq!(same.to_f32_vec().unwrap(), [1.0, 2.0]);
         assert_eq!(cpu.numerics(), Numerics::Fast);
+        assert_eq!(Numerics::default(), Numerics::Fast);
         assert_eq!(cpu.capabilities(), BackendCapabilities::empty());
     }
 

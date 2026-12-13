@@ -151,6 +151,9 @@ impl BackendCore for Resident {
     fn numerics(&self) -> Numerics {
         Numerics::Exact
     }
+    fn capabilities(&self) -> ojas_core::BackendCapabilities {
+        self.cpu.capabilities()
+    }
     fn upload(&self, t: &Tensor) -> Result<Tensor, OjasError> {
         match t.device() {
             None => self.d(t.clone()),

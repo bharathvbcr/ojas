@@ -43,10 +43,11 @@ use ojas_io::{
     TensorSpec,
 };
 
+use crate::graph::check_exact_capabilities;
 use crate::json::flat_object;
 use crate::names::{param_table, ParamInfo};
 use crate::spec::{ModelSpec, SPEC_METADATA_KEY};
-use crate::trainer::{Moments, Slot, TrainConfig, Trainer};
+use crate::trainer::{Moments, Slot, TrainConfig, Trainer, TRAINER_REQUIRED_OPS};
 
 /// Weights file of a checkpoint directory.
 pub const MODEL_FILE: &str = "model.safetensors";
@@ -740,6 +741,7 @@ impl<B: Backend> Trainer<B> {
             &[(STEP_METADATA_KEY, &step), (RUN_METADATA_KEY, &saved.run)],
         )?;
         let sampler = Self::check_setup(&spec, &cfg, &bin, state.data_cursor)?;
+        check_exact_capabilities(&backend, "Trainer::resume_from", TRAINER_REQUIRED_OPS)?;
         let table = param_table(&spec)?;
         let moment_names: Vec<MomentNames> = table.iter().map(MomentNames::of).collect();
         let weights: Vec<(&str, &[usize])> = table

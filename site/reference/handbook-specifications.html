@@ -264,13 +264,13 @@
 </tbody></table></div>
 <p>Traps:</p>
 <ul>
-<li>The trait default is <code>Exact</code> (<code>ojas-core/src/backend.rs:939-950</code>) but <code>CpuBackend::new</code> and <code>with_threads</code> start at <code>Fast</code> (<code>ojas-cpu/src/backend.rs:116-131</code>); opt in with <code>with_numerics(Numerics::Exact)</code> (<code>ojas-cpu/src/backend.rs:135</code>). Golden tests, gradient checks and bit-identity checks select Exact explicitly.
+<li><code>Numerics::default()</code>, <code>BackendCore::numerics()</code> (<code>ojas-core/src/backend.rs:1046-1048</code>), and all concrete backends (<code>CpuBackend::new</code>, <code>CpuBackend::with_threads</code>, <code>MetalBackend::new</code>, <code>WgpuBackend</code>) default to <code>Numerics::Fast</code>; opt in to <code>Numerics::Exact</code> with <code>with_numerics(Numerics::Exact)</code> (<code>ojas-cpu/src/backend.rs:159</code>). Golden tests, gradient checks and bit-identity checks select Exact explicitly.
 </li>
 <li><code>GemmProvider::select</code> never returns MPS, MLX or Accelerate for Exact (<code>ojas-core/src/backend.rs:78-96</code>); Exact on Metal is <code>TesslFixedOrder</code>, on the other backends <code>CpuReference</code>.
 </li>
 <li>Muon&#39;s Nesterov blend and parameter update are one <code>mul_add</code> per value under both tiers, to match torch&#39;s fused <code>add(.., alpha=..)</code> (<code>ojas-cpu/src/lib.rs:30-32</code>).
 </li>
-<li>Across the C ABI, numerics is selectable only for CPU sessions (<code>ojas-capi/src/load.rs:313-321</code>; <code>go/api.go:180-190,213</code>); Metal and wgpu refuse a choice.
+<li>Across the C ABI, <code>NumericsDefault</code> and <code>NumericsFast</code> are valid on CPU, Metal, and wgpu (<code>ojas-capi/src/load.rs:311-323</code>; <code>go/api.go:178-216</code>); <code>NumericsExact</code> is CPU only.
 </li>
 <li>No claim here covers training across machines, GPU backends other than the Metal GEMM set, or a checkpoint resumed on a different backend. Reproduction at the loop level is a data-cursor and RNG property (section 7), not a numerics one.
 </li>

@@ -175,16 +175,18 @@ var (
 	ErrTarget = errors.New("ojas: save target is not a checkpoint directory")
 )
 
-// Numerics selects a CPU session's arithmetic contract.
+// Numerics selects a session's arithmetic contract.
 type Numerics uint32
 
 const (
-	// NumericsDefault keeps the backend's default.
+	// NumericsDefault keeps the backend's default (NumericsFast on CPU,
+	// Metal, and wgpu).
 	NumericsDefault Numerics = 0
 	// NumericsExact is ascending-index f32 without fused multiply-add;
 	// results are bitwise reproducible. CPU only.
 	NumericsExact Numerics = 1
-	// NumericsFast lets the CPU reorder reductions. CPU only.
+	// NumericsFast lets the backend fuse multiply-adds and reorder
+	// reductions. Valid on CPU, Metal, and wgpu.
 	NumericsFast Numerics = 2
 )
 
@@ -208,7 +210,9 @@ type LoadOptions struct {
 	// no room at all is ErrCapacity. LoadModelInfo, NewModelInfo and
 	// ResumeInfo return the budget the model got.
 	BudgetBytes uint64
-	// Numerics is CPU only; Metal and wgpu refuse anything but the default.
+	// Numerics selects the session's arithmetic contract. NumericsDefault
+	// and NumericsFast are valid on CPU, Metal, and wgpu; NumericsExact is
+	// CPU only.
 	Numerics Numerics
 }
 

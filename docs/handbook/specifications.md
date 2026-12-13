@@ -107,10 +107,10 @@ Cross-backend rule: a malformed call returns the same variant, op name and detai
 
 Traps:
 
-- The trait default is `Exact` (`ojas-core/src/backend.rs:939-950`) but `CpuBackend::new` and `with_threads` start at `Fast` (`ojas-cpu/src/backend.rs:116-131`); opt in with `with_numerics(Numerics::Exact)` (`ojas-cpu/src/backend.rs:135`). Golden tests, gradient checks and bit-identity checks select Exact explicitly.
+- `Numerics::default()`, `BackendCore::numerics()` (`ojas-core/src/backend.rs:1046-1048`), and all concrete backends (`CpuBackend::new`, `CpuBackend::with_threads`, `MetalBackend::new`, `WgpuBackend`) default to `Numerics::Fast`; opt in to `Numerics::Exact` with `with_numerics(Numerics::Exact)` (`ojas-cpu/src/backend.rs:159`). Golden tests, gradient checks and bit-identity checks select Exact explicitly.
 - `GemmProvider::select` never returns MPS, MLX or Accelerate for Exact (`ojas-core/src/backend.rs:78-96`); Exact on Metal is `TesslFixedOrder`, on the other backends `CpuReference`.
 - Muon's Nesterov blend and parameter update are one `mul_add` per value under both tiers, to match torch's fused `add(.., alpha=..)` (`ojas-cpu/src/lib.rs:30-32`).
-- Across the C ABI, numerics is selectable only for CPU sessions (`ojas-capi/src/load.rs:313-321`; `go/api.go:180-190,213`); Metal and wgpu refuse a choice.
+- Across the C ABI, `NumericsDefault` and `NumericsFast` are valid on CPU, Metal, and wgpu (`ojas-capi/src/load.rs:311-323`; `go/api.go:178-216`); `NumericsExact` is CPU only.
 - No claim here covers training across machines, GPU backends other than the Metal GEMM set, or a checkpoint resumed on a different backend. Reproduction at the loop level is a data-cursor and RNG property (section 7), not a numerics one.
 
 **Canonical doc:** doc comments at `ojas-cpu/src/lib.rs:1-62` (the Fast-versus-Exact tolerance table) and `ojas-metal/src/backend.rs:305-339`; [dtype-policy.md](../dtype-policy.md); [metal-deferred-faults.md](../metal-deferred-faults.md).

@@ -7,9 +7,56 @@
 //! op, so under `Numerics::Exact` their forward values are equal bit for bit.
 
 use ojas_autograd::{Tape, Var};
-use ojas_core::{Backend, BackendId, CeChunk, CeGrads, GdnInputs, OjasError, PlacedAffine, Tensor};
+use ojas_core::{
+    Backend, BackendId, CeChunk, CeGrads, GdnInputs, Numerics, OjasError, PlacedAffine, Tensor,
+};
 
 use crate::spec::ModelSpec;
+
+/// Required `BACKEND_OP_METHODS` ops for eager model evaluation (`Eval`).
+pub(crate) const EVAL_REQUIRED_OPS: &[&str] = &[
+    "embedding_forward",
+    "rms_norm_forward",
+    "linear_forward",
+    "rope_half_split_forward",
+    "value_residual_blend_forward",
+    "permute",
+    "causal_sdpa_forward",
+    "per_head_sigmoid_gate_forward",
+    "residual_add_forward",
+    "silu_forward",
+    "mul_forward",
+    "linear_cross_entropy_mean",
+];
+
+/// Preflight capability check for `Numerics::Exact` execution.
+///
+/// Zero-allocation on the `Numerics::Fast` hot path: skips `capabilities()` and
+/// `non_exact_ops()` whenever `backend.numerics() != Numerics::Exact`.
+pub(crate) fn check_exact_capabilities<B: Backend + ?Sized>(
+    backend: &B,
+    op: &'static str,
+    required: &[&str],
+) -> Result<(), OjasError> {
+    if backend.numerics() != Numerics::Exact {
+        return Ok(());
+    }
+    let missing = backend.capabilities().non_exact_ops(required);
+    if missing.is_empty() {
+        return Ok(());
+    }
+    Err(OjasError::Unsupported {
+        op,
+        detail: format!(
+            "backend {:?} is configured with Numerics::Exact but does not implement Exact for \
+             required model ops: {}; use CpuBackend::with_numerics(Numerics::Exact) for full \
+             Exact execution or Numerics::Fast on {:?}",
+            backend.id(),
+            missing.join(", "),
+            backend.id(),
+        ),
+    })
+}
 
 /// The ops the nanolab block, the Qwen3.5 hybrid layers and their heads
 /// need.
@@ -407,7 +454,8 @@ impl<B: Backend> Graph for Eval<B> {
     }
 
     fn check_spec(&self, spec: &ModelSpec) -> Result<(), OjasError> {
-        spec.validate()
+        spec.validate()?;
+        check_exact_capabilities(&self.backend, "Eval::check_spec", EVAL_REQUIRED_OPS)
     }
 
     fn param(&mut self, value: &Tensor) -> Result<Tensor, OjasError> {

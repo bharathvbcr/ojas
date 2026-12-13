@@ -1290,8 +1290,8 @@ fn device_fields_select_cpu_parallel_and_bound_its_thread_count() {
     }
     for (numerics, device, want) in [
         (3u32, load::DEVICE_CPU, "unknown numerics"),
-        (1, load::DEVICE_METAL, "fixed by"),
-        (2, load::DEVICE_WGPU, "fixed by"),
+        (1, load::DEVICE_METAL, "NumericsExact"),
+        (1, load::DEVICE_WGPU, "NumericsExact"),
     ] {
         let p = placement(Writer::default(), device, 1)
             .u32(tag::NUMERICS, numerics)
@@ -1299,6 +1299,25 @@ fn device_fields_select_cpu_parallel_and_bound_its_thread_count() {
             .finish();
         let err = load::load_request(&p, never()).unwrap_err();
         assert!(err.contains(want), "{numerics} {device}: {err}");
+        if numerics == 1 {
+            assert!(
+                err.contains("CPU") && err.contains("NumericsFast"),
+                "{numerics} {device}: {err}"
+            );
+        }
+    }
+    // NumericsFast (tag 2) is accepted by placement() on Metal and wgpu;
+    // requesting a missing file reaches file open rather than refusing numerics.
+    for device in [load::DEVICE_METAL, load::DEVICE_WGPU] {
+        let p = placement(Writer::default(), device, 1)
+            .u32(tag::NUMERICS, 2)
+            .str(tag::PATH, "absent.safetensors")
+            .finish();
+        let err = load::load_request(&p, never()).unwrap_err();
+        assert!(
+            !err.contains("NumericsExact") && !err.contains("numerics"),
+            "NumericsFast on device {device} should pass placement: {err}"
+        );
     }
     let err = load::load_request(
         &Writer::default()

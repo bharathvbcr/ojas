@@ -314,8 +314,12 @@ pub(crate) fn placement(f: &Fields<'_>) -> Result<Placement, String> {
         Some(2) => Some(Numerics::Fast),
         Some(other) => return Err(format!("load: unknown numerics {other}")),
     };
-    if numerics.is_some() && !matches!(device, DeviceKind::Cpu { .. }) {
-        return Err("load: numerics is fixed by the Metal and wgpu backends".to_string());
+    if numerics == Some(Numerics::Exact) && !matches!(device, DeviceKind::Cpu { .. }) {
+        return Err(
+            "load: NumericsExact is only supported on CPU devices; use a CPU device for \
+             NumericsExact, or pass NumericsDefault or NumericsFast on Metal and wgpu"
+                .to_string(),
+        );
     }
     Ok(Placement {
         device,

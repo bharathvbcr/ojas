@@ -63,9 +63,40 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
 
 use crate::block::{bind, forward_loss, ActivationCheckpoint, Rope};
+use crate::graph::check_exact_capabilities;
 use crate::init::{fnv1a, fnv1a_extend};
 use crate::names::{param_table, ParamInfo};
 use crate::spec::ModelSpec;
+
+/// Required `BACKEND_OP_METHODS` ops for `Trainer` forward, backward, and optimizer steps.
+pub(crate) const TRAINER_REQUIRED_OPS: &[&str] = &[
+    "embedding_forward",
+    "embedding_backward",
+    "rms_norm_forward",
+    "rms_norm_backward",
+    "linear_forward",
+    "linear_backward",
+    "rope_half_split_forward",
+    "rope_half_split_backward",
+    "value_residual_blend_forward",
+    "value_residual_blend_backward",
+    "permute",
+    "causal_sdpa_forward",
+    "causal_sdpa_backward",
+    "per_head_sigmoid_gate_forward",
+    "per_head_sigmoid_gate_backward",
+    "residual_add_forward",
+    "silu_forward",
+    "silu_backward",
+    "mul_forward",
+    "mul_backward",
+    "linear_cross_entropy_mean",
+    "accumulate_grad",
+    "scale_grad",
+    "clip_grad_norm",
+    "muon_ns5_step",
+    "adamw_step",
+];
 
 /// nanolab `matrix_lr`: the Muon peak learning rate.
 pub const NANOLAB_MATRIX_LR: f64 = 0.025;
@@ -507,6 +538,7 @@ impl<B: Backend> Trainer<B> {
         const OP: &str = "Trainer::new";
         let cursor = DataCursor::default();
         let sampler = Self::check_setup(&spec, &cfg, &bin, cursor)?;
+        check_exact_capabilities(&backend, OP, TRAINER_REQUIRED_OPS)?;
         let table = param_table(&spec)?;
         if params.len() != table.len() {
             return Err(OjasError::Shape {
@@ -1412,5 +1444,172 @@ mod tests {
                 slot.info.name
             );
         }
+    }
+
+    use ojas_core::forward_backend_methods;
+
+    struct PartialExactBackend {
+        inner: CpuBackend,
+        numerics: Numerics,
+    }
+
+    const PARTIAL_EXACT_OPS: &[&str] = &[
+        "linear_forward",
+        "linear_backward",
+        "linear_backward_input",
+        "linear_backward_weight",
+        "linear_bias_forward",
+        "conv2d_forward",
+    ];
+
+    impl ojas_core::BackendCore for PartialExactBackend {
+        fn id(&self) -> ojas_core::BackendId {
+            ojas_core::BackendId::Metal
+        }
+        fn budget(&self) -> &Budget {
+            self.inner.budget()
+        }
+        fn numerics(&self) -> Numerics {
+            self.numerics
+        }
+        fn capabilities(&self) -> ojas_core::BackendCapabilities {
+            ojas_core::BackendCapabilities {
+                supported_ops: ojas_core::BACKEND_OP_METHODS,
+                exact_ops: match self.numerics {
+                    Numerics::Exact => PARTIAL_EXACT_OPS,
+                    Numerics::Fast => &[],
+                },
+            }
+        }
+        fn upload(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
+            self.inner.upload(tensor)
+        }
+    }
+
+    macro_rules! all_methods {
+        ($name:ident, { $($item:tt)* }) => {
+            $($item)*
+        };
+    }
+
+    impl ojas_core::BackendFloat for PartialExactBackend {
+        ojas_core::with_backend_methods!(
+            forward_backend_methods,
+            { self, self.inner, none, all_methods, float }
+        );
+    }
+
+    impl ojas_core::BackendInt for PartialExactBackend {
+        ojas_core::with_backend_methods!(
+            forward_backend_methods,
+            { self, self.inner, none, all_methods, int }
+        );
+    }
+
+    impl ojas_core::BackendModule for PartialExactBackend {
+        ojas_core::with_backend_methods!(
+            forward_backend_methods,
+            { self, self.inner, none, all_methods, module }
+        );
+    }
+
+    #[test]
+    fn required_exact_ops_are_valid_backend_op_methods() {
+        for &op in crate::graph::EVAL_REQUIRED_OPS
+            .iter()
+            .chain(TRAINER_REQUIRED_OPS.iter())
+        {
+            assert!(
+                ojas_core::BACKEND_OP_METHODS.contains(&op),
+                "{op} is not in BACKEND_OP_METHODS"
+            );
+        }
+    }
+
+    #[test]
+    fn eval_and_trainer_preflight_reject_partial_exact_backend_before_allocating() {
+        use crate::graph::{Eval, Graph};
+
+        let spec = ModelSpec::tiny();
+        let host_budget = Budget::new(1 << 30);
+        let params = crate::init_params(&spec, 5, &host_budget).unwrap();
+        let path = std::env::temp_dir().join(format!(
+            "ojas-model-exact-preflight-{}.bin",
+            std::process::id()
+        ));
+        let tokens: Vec<u8> = (0..20_000u32)
+            .flat_map(|i| (((i * 5 + 3) % 256) as u16).to_le_bytes())
+            .collect();
+        std::fs::write(&path, &tokens).unwrap();
+        let open_bin = || TokenBin::open_headerless(&path).unwrap();
+        let schedule = LrSchedule::Cosine(CosineSchedule::new(2, 40).unwrap());
+        let cfg = TrainConfig::nanolab(2, 32, 1, 1337, schedule);
+
+        // Partial-Exact backend is rejected by Eval::check_spec with OjasError::Unsupported
+        // naming missing ops (and excluding exact linear_forward) and advising CpuBackend.
+        let eval_budget = Budget::new(1 << 30);
+        let partial_eval = Eval::new(PartialExactBackend {
+            inner: CpuBackend::new(eval_budget.clone()),
+            numerics: Numerics::Exact,
+        });
+        let err = partial_eval.check_spec(&spec).unwrap_err();
+        match err {
+            OjasError::Unsupported { op, detail } => {
+                assert_eq!(op, "Eval::check_spec");
+                assert!(detail.contains("embedding_forward"), "{detail}");
+                assert!(detail.contains("causal_sdpa_forward"), "{detail}");
+                assert!(!detail.contains("linear_forward"), "{detail}");
+                assert!(detail.contains("CpuBackend"), "{detail}");
+            }
+            other => panic!("expected Unsupported, got {other:?}"),
+        }
+        assert_eq!(eval_budget.live_bytes().unwrap(), 0);
+
+        // Partial-Exact backend is rejected by Trainer::new before allocating training state.
+        let train_budget = Budget::new(1 << 30);
+        let partial_backend = PartialExactBackend {
+            inner: CpuBackend::new(train_budget.clone()),
+            numerics: Numerics::Exact,
+        };
+        let err = match Trainer::new(partial_backend, spec, &params, open_bin(), cfg) {
+            Ok(_) => panic!("expected partial-Exact Trainer::new to fail"),
+            Err(err) => err,
+        };
+        match err {
+            OjasError::Unsupported { op, detail } => {
+                assert_eq!(op, "Trainer::new");
+                assert!(detail.contains("embedding_forward"), "{detail}");
+                assert!(detail.contains("adamw_step"), "{detail}");
+                assert!(!detail.contains("linear_forward"), "{detail}");
+                assert!(!detail.contains("linear_backward"), "{detail}");
+                assert!(detail.contains("CpuBackend"), "{detail}");
+            }
+            other => panic!("expected Unsupported, got {other:?}"),
+        }
+        assert_eq!(
+            train_budget.live_bytes().unwrap(),
+            0,
+            "Trainer::new must not allocate training state before rejecting partial-Exact"
+        );
+
+        // Numerics::Fast on the same backend skips exact preflight and succeeds.
+        let fast_eval = Eval::new(PartialExactBackend {
+            inner: CpuBackend::new(Budget::new(1 << 30)),
+            numerics: Numerics::Fast,
+        });
+        fast_eval.check_spec(&spec).unwrap();
+        let fast_backend = PartialExactBackend {
+            inner: CpuBackend::new(Budget::new(1 << 30)),
+            numerics: Numerics::Fast,
+        };
+        assert!(Trainer::new(fast_backend, spec, &params, open_bin(), cfg).is_ok());
+
+        // CpuBackend::with_numerics(Numerics::Exact) succeeds on both Eval and Trainer.
+        let cpu_eval =
+            Eval::new(CpuBackend::new(Budget::new(1 << 30)).with_numerics(Numerics::Exact));
+        cpu_eval.check_spec(&spec).unwrap();
+        let cpu_backend = CpuBackend::new(Budget::new(1 << 30)).with_numerics(Numerics::Exact);
+        assert!(Trainer::new(cpu_backend, spec, &params, open_bin(), cfg).is_ok());
+        std::fs::remove_file(&path).unwrap();
     }
 }
