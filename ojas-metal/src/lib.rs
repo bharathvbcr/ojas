@@ -4,8 +4,8 @@
 //! below on device-resident tensors at any shape the kernels index, with head dimension
 //! at most `METAL_MAX_GENERAL_HEAD_DIM` (256); the causal attention forward
 //! runs to `METAL_MAX_HEAD_DIM` (512), as does a non-causal `attention_forward`
-//! that routes to tessl's `encoder_attn`. The trait defaults apply to
-//! `group_norm_backward` (refuses) and `autocast_region` (a default on every backend);
+//! that routes to tessl's `encoder_attn`. The trait default applies only to
+//! `autocast_region` (a default on every backend);
 //! `causal_sdpa_backward_recompute` is an override that checks the gradient shape, the
 //! forward's validation, the bf16 refusal and the backward's head-dim limit before its forward
 //! (`docs/op-coverage.md`, per-method table). By default every op accumulates in `f32`; callers can

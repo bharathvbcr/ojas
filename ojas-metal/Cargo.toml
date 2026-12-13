@@ -27,6 +27,7 @@ ojas-data = { path = "../ojas-data" }
 # The trainer-level held-timeout test (`backend/wait_timeout_tests.rs`). ojas-model
 # reaches ojas-metal only as a dev-dependency, so this is not a normal-dependency cycle.
 ojas-model = { path = "../ojas-model" }
+ojas-nn = { path = "../ojas-nn" }
 ojas-oracle = { path = "../ojas-oracle" }
 ojas-test-support = { path = "../ojas-test-support" }
 

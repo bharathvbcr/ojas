@@ -499,3 +499,363 @@ fn bcast_binary(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) n
         put0(i, va * vb);
     }
 }
+
+// --- Elementwise math, dropout, and regression loss backwards ---
+
+@compute @workgroup_size(256, 1, 1)
+fn sub_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = lane_index(wg, nwg, lid);
+    if (i >= pw(0u)) { return; }
+    let a = x0[i];
+    let b = x1[i];
+    report(a);
+    report(b);
+    put0(i, a - b);
+}
+
+// x0 = a, x1 = b, x2 = grad_output. y0 = grad_a = g, y1 = grad_b = -g.
+@compute @workgroup_size(256, 1, 1)
+fn sub_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = lane_index(wg, nwg, lid);
+    if (i >= pw(0u)) { return; }
+    report(x0[i]);
+    report(x1[i]);
+    let g = x2[i];
+    report(g);
+    y0[i] = g;
+    y1[i] = -g;
+}
+
+@compute @workgroup_size(256, 1, 1)
+fn div_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = lane_index(wg, nwg, lid);
+    if (i >= pw(0u)) { return; }
+    let a = x0[i];
+    let b = x1[i];
+    report(a);
+    report(b);
+    if (b == 0.0) {
+        raise();
+        y0[i] = 0.0;
+        return;
+    }
+    put0(i, a / b);
+}
+
+// x0 = a, x1 = b, x2 = grad_output. y0 = g / b, y1 = -g * a / (b * b).
+@compute @workgroup_size(256, 1, 1)
+fn div_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = lane_index(wg, nwg, lid);
+    if (i >= pw(0u)) { return; }
+    let a = x0[i];
+    let b = x1[i];
+    let g = x2[i];
+    report(a);
+    report(b);
+    report(g);
+    if (b == 0.0) {
+        raise();
+        y0[i] = 0.0;
+        y1[i] = 0.0;
+        return;
+    }
+    let ga = g / b;
+    let gb = (-g * a) / (b * b);
+    put0(i, ga);
+    put1(i, gb);
+}
+
+fn pow_scalar(x: f32, p: f32) -> f32 {
+    if (nonfinite(x) || nonfinite(p)) {
+        raise();
+        return 0.0;
+    }
+    if (p == 0.0) {
+        return 1.0;
+    }
+    if (p == 1.0) {
+        return x;
+    }
+    if (p == 2.0) {
+        return x * x;
+    }
+    if (x == 0.0) {
+        if (p > 0.0) {
+            return 0.0;
+        }
+        raise();
+        return 0.0;
+    }
+    if (x < 0.0) {
+        let t = trunc(p);
+        if (p != t) {
+            raise();
+            return 0.0;
+        }
+        var sign = 1.0;
+        if (abs(p) < 16777216.0) {
+            let k = i32(t);
+            if ((k & 1) != 0) {
+                sign = -1.0;
+            }
+        }
+        return sign * exp(p * log(-x));
+    }
+    return exp(p * log(x));
+}
+
+// Words: 0 elems, 1 exponent bits (f32).
+@compute @workgroup_size(256, 1, 1)
+fn pow_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = lane_index(wg, nwg, lid);
+    if (i >= pw(0u)) { return; }
+    let x = x0[i];
+    report(x);
+    let p = pf(1u);
+    put0(i, pow_scalar(x, p));
+}
+
+// Words: 0 elems, 1 exponent bits (f32). x0 = input, x1 = grad_output.
+@compute @workgroup_size(256, 1, 1)
+fn pow_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = lane_index(wg, nwg, lid);
+    if (i >= pw(0u)) { return; }
+    let x = x0[i];
+    let g = x1[i];
+    report(x);
+    report(g);
+    let p = pf(1u);
+    if (p == 0.0) {
+        y0[i] = 0.0;
+        return;
+    }
+    if (p == 1.0) {
+        put0(i, g);
+        return;
+    }
+    if (p == 2.0) {
+        put0(i, 2.0 * x * g);
+        return;
+    }
+    let base = pow_scalar(x, p - 1.0);
+    put0(i, g * p * base);
+}
+
+@compute @workgroup_size(256, 1, 1)
+fn sqrt_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = lane_index(wg, nwg, lid);
+    if (i >= pw(0u)) { return; }
+    let x = x0[i];
+    report(x);
+    if (x < 0.0) {
+        raise();
+        y0[i] = 0.0;
+        return;
+    }
+    put0(i, sqrt(x));
+}
+
+// x0 = output (= sqrt(input)), x1 = grad_output.
+@compute @workgroup_size(256, 1, 1)
+fn sqrt_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = lane_index(wg, nwg, lid);
+    if (i >= pw(0u)) { return; }
+    let y = x0[i];
+    let g = x1[i];
+    report(y);
+    report(g);
+    if (y <= 0.0) {
+        raise();
+        y0[i] = 0.0;
+        return;
+    }
+    put0(i, g / (2.0 * y));
+}
+
+@compute @workgroup_size(256, 1, 1)
+fn exp_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = lane_index(wg, nwg, lid);
+    if (i >= pw(0u)) { return; }
+    let x = x0[i];
+    report(x);
+    if (x > 88.722839) {
+        raise();
+        y0[i] = 0.0;
+        return;
+    }
+    put0(i, exp(x));
+}
+
+// x0 = output (= exp(input)), x1 = grad_output.
+@compute @workgroup_size(256, 1, 1)
+fn exp_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = lane_index(wg, nwg, lid);
+    if (i >= pw(0u)) { return; }
+    let y = x0[i];
+    let g = x1[i];
+    report(y);
+    report(g);
+    put0(i, g * y);
+}
+
+@compute @workgroup_size(256, 1, 1)
+fn log_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = lane_index(wg, nwg, lid);
+    if (i >= pw(0u)) { return; }
+    let x = x0[i];
+    report(x);
+    if (x <= 0.0) {
+        raise();
+        y0[i] = 0.0;
+        return;
+    }
+    put0(i, log(x));
+}
+
+// x0 = input, x1 = grad_output.
+@compute @workgroup_size(256, 1, 1)
+fn log_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = lane_index(wg, nwg, lid);
+    if (i >= pw(0u)) { return; }
+    let x = x0[i];
+    let g = x1[i];
+    report(x);
+    report(g);
+    if (x <= 0.0) {
+        raise();
+        y0[i] = 0.0;
+        return;
+    }
+    put0(i, g / x);
+}
+
+// 64-bit unsigned arithmetic in (lo, hi) pairs for bit-exact SplitMix64 dropout.
+fn u64_add(a: vec2<u32>, b: vec2<u32>) -> vec2<u32> {
+    let lo = a.x + b.x;
+    let carry = select(0u, 1u, lo < a.x);
+    return vec2<u32>(lo, a.y + b.y + carry);
+}
+
+fn u32_mul_hi(a: u32, b: u32) -> u32 {
+    let a0 = a & 0xffffu;
+    let a1 = a >> 16u;
+    let b0 = b & 0xffffu;
+    let b1 = b >> 16u;
+    let p00 = a0 * b0;
+    let p01 = a0 * b1;
+    let p10 = a1 * b0;
+    let p11 = a1 * b1;
+    let mid = (p00 >> 16u) + (p01 & 0xffffu) + (p10 & 0xffffu);
+    return p11 + (p01 >> 16u) + (p10 >> 16u) + (mid >> 16u);
+}
+
+fn u64_mul(a: vec2<u32>, b: vec2<u32>) -> vec2<u32> {
+    let lo = a.x * b.x;
+    let hi = u32_mul_hi(a.x, b.x) + a.x * b.y + a.y * b.x;
+    return vec2<u32>(lo, hi);
+}
+
+fn u64_shr(a: vec2<u32>, s: u32) -> vec2<u32> {
+    return vec2<u32>((a.x >> s) | (a.y << (32u - s)), a.y >> s);
+}
+
+fn splitmix64_word(base: vec2<u32>, counter: u32) -> vec2<u32> {
+    let c1 = u64_add(vec2<u32>(counter, 0u), vec2<u32>(1u, 0u));
+    let gamma = vec2<u32>(0x7f4a7c15u, 0x9e3779b9u);
+    var z = u64_add(base, u64_mul(c1, gamma));
+    z = u64_mul(z ^ u64_shr(z, 30u), vec2<u32>(0x1ce4e5b9u, 0xbf58476du));
+    z = u64_mul(z ^ u64_shr(z, 27u), vec2<u32>(0x133111ebu, 0x94d049bbu));
+    return z ^ u64_shr(z, 31u);
+}
+
+// Words: 0 elems, 1 p bits (f32), 2 scale bits (f32), 3 base_lo, 4 base_hi.
+// x0 = input. y0 = output, y1 = mask.
+@compute @workgroup_size(256, 1, 1)
+fn dropout_fwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = lane_index(wg, nwg, lid);
+    if (i >= pw(0u)) { return; }
+    let x = x0[i];
+    report(x);
+    let p = pf(1u);
+    if (p == 0.0) {
+        y0[i] = x;
+        y1[i] = 1.0;
+        return;
+    }
+    let scale = pf(2u);
+    let word = splitmix64_word(vec2<u32>(pw(3u), pw(4u)), i);
+    let u = f32(word.y >> 8u) * (1.0 / 16777216.0);
+    if (u >= p) {
+        put0(i, x * scale);
+        y1[i] = scale;
+    } else {
+        y0[i] = 0.0;
+        y1[i] = 0.0;
+    }
+}
+
+// x0 = mask, x1 = grad_output. y0 = mask == 0 ? 0 : g * mask.
+@compute @workgroup_size(256, 1, 1)
+fn dropout_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = lane_index(wg, nwg, lid);
+    if (i >= pw(0u)) { return; }
+    let m = x0[i];
+    let g = x1[i];
+    report(m);
+    report(g);
+    if (m == 0.0) {
+        y0[i] = 0.0;
+    } else {
+        put0(i, g * m);
+    }
+}
+
+// Words: 0 elems, 1 scale bits (f32 = 2.0 / N). x0 = pred, x1 = target.
+@compute @workgroup_size(256, 1, 1)
+fn mse_loss_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = lane_index(wg, nwg, lid);
+    if (i >= pw(0u)) { return; }
+    let p = x0[i];
+    let t = x1[i];
+    report(p);
+    report(t);
+    put0(i, pf(1u) * (p - t));
+}
+
+// Words: 0 elems, 1 inv_n bits (f32 = 1.0 / N). x0 = pred, x1 = target.
+@compute @workgroup_size(256, 1, 1)
+fn l1_loss_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = lane_index(wg, nwg, lid);
+    if (i >= pw(0u)) { return; }
+    let p = x0[i];
+    let t = x1[i];
+    report(p);
+    report(t);
+    let d = p - t;
+    let inv_n = pf(1u);
+    var g = 0.0;
+    if (d > 0.0) {
+        g = inv_n;
+    } else if (d < 0.0) {
+        g = -inv_n;
+    }
+    put0(i, g);
+}
+
+// Words: 0 elems, 1 inv_n bits (f32 = 1.0 / N), 2 delta bits (f32). x0 = pred, x1 = target.
+@compute @workgroup_size(256, 1, 1)
+fn huber_loss_bwd(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let i = lane_index(wg, nwg, lid);
+    if (i >= pw(0u)) { return; }
+    let p = x0[i];
+    let t = x1[i];
+    report(p);
+    report(t);
+    let d = p - t;
+    let delta = pf(2u);
+    var g = d;
+    if (abs(d) > delta) {
+        g = select(-delta, delta, d > 0.0);
+    }
+    put0(i, g * pf(1u));
+}

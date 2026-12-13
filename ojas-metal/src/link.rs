@@ -1528,6 +1528,87 @@ pub(crate) enum Cmd {
         y: Arg,
         gy: Arg,
     },
+    Sub {
+        a: Arg,
+        b: Arg,
+    },
+    SubBwd {
+        a: Arg,
+        b: Arg,
+        gy: Arg,
+    },
+    Div {
+        a: Arg,
+        b: Arg,
+    },
+    DivBwd {
+        a: Arg,
+        b: Arg,
+        gy: Arg,
+    },
+    Pow {
+        x: Arg,
+        exponent: f32,
+    },
+    PowBwd {
+        x: Arg,
+        gy: Arg,
+        exponent: f32,
+    },
+    Sqrt {
+        x: Arg,
+    },
+    SqrtBwd {
+        y: Arg,
+        gy: Arg,
+    },
+    Exp {
+        x: Arg,
+    },
+    ExpBwd {
+        y: Arg,
+        gy: Arg,
+    },
+    Log {
+        x: Arg,
+    },
+    LogBwd {
+        x: Arg,
+        gy: Arg,
+    },
+    Dropout {
+        x: Arg,
+        p: f32,
+        scale: f32,
+        base: u64,
+    },
+    DropoutBwd {
+        mask: Arg,
+        gy: Arg,
+    },
+    RegLoss {
+        op: &'static str,
+        pred: Arg,
+        target: Arg,
+        mode: u32,
+        delta: f32,
+    },
+    RegLossBwd {
+        op: &'static str,
+        pred: Arg,
+        target: Arg,
+        mode: u32,
+        scale: f32,
+        delta: f32,
+    },
+    GroupNormBwd {
+        x: Arg,
+        w: Arg,
+        b: Arg,
+        gy: Arg,
+        geom: GroupNormGeom,
+        eps: f32,
+    },
     Ce {
         logits: Arg,
         targets: Arg,

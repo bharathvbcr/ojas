@@ -97,6 +97,9 @@ jobs:
         # to fire, and word splitting that skipped a manifest path containing a
         # space).
         run: ./scripts/check_siblings_test.sh
+      - name: Core ojas-nn GPU op tier coverage
+        working-directory: ${{ env.OJAS }}
+        run: python3 scripts/check_gpu_op_tier.py
       - name: fmt (ojas packages only, not the tessl/gusset path deps)
         working-directory: ${{ env.OJAS }}
         run: ./scripts/fmt_check.sh

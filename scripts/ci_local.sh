@@ -287,6 +287,9 @@ echo "==> no bare #[ignore]"
 echo "==> OJAS_ALLOW_NO_GPU is read only by ojas-test-support's skip.rs"
 ./scripts/check_skips.sh guard
 
+echo "==> Core ojas-nn GPU op tier coverage"
+python3 scripts/check_gpu_op_tier.py
+
 echo "==> specs (check-specs; local only, CI runners do not have the devcouncil binary)"
 # Fails loudly when the binary is missing. Runs from $ROOT (cd above); no --project-root.
 devcouncil spec validate --all --strict

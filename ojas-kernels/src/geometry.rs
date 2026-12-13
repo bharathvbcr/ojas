@@ -227,6 +227,38 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
         "bcast_binary",
         GridKind::Folded("lane i >= word 0 (elements)"),
     ),
+    ("sub_fwd", GridKind::Folded("lane i >= word 0 (elements)")),
+    ("sub_bwd", GridKind::Folded("lane i >= word 0 (elements)")),
+    ("div_fwd", GridKind::Folded("lane i >= word 0 (elements)")),
+    ("div_bwd", GridKind::Folded("lane i >= word 0 (elements)")),
+    ("pow_fwd", GridKind::Folded("lane i >= word 0 (elements)")),
+    ("pow_bwd", GridKind::Folded("lane i >= word 0 (elements)")),
+    ("sqrt_fwd", GridKind::Folded("lane i >= word 0 (elements)")),
+    ("sqrt_bwd", GridKind::Folded("lane i >= word 0 (elements)")),
+    ("exp_fwd", GridKind::Folded("lane i >= word 0 (elements)")),
+    ("exp_bwd", GridKind::Folded("lane i >= word 0 (elements)")),
+    ("log_fwd", GridKind::Folded("lane i >= word 0 (elements)")),
+    ("log_bwd", GridKind::Folded("lane i >= word 0 (elements)")),
+    (
+        "dropout_fwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "dropout_bwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "mse_loss_bwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "l1_loss_bwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
+    (
+        "huber_loss_bwd",
+        GridKind::Folded("lane i >= word 0 (elements)"),
+    ),
     // hybrid.wgsl: one lane per element, or one workgroup per row.
     (
         "conv1d_fwd",
@@ -373,6 +405,14 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
     (
         "lce_grad",
         GridKind::Folded("lane i >= word 0 (tile elements)"),
+    ),
+    (
+        "reg_loss_partial",
+        GridKind::Folded("workgroup chunk >= word 1 (chunks)"),
+    ),
+    (
+        "reg_loss_finish",
+        GridKind::Single("one workgroup reduces all partial sums"),
     ),
     // layout.wgsl.
     ("permute", GridKind::Folded("lane i >= word 0 (elements)")),

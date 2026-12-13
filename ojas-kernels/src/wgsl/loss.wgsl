@@ -6,6 +6,7 @@
 @group(0) @binding(4) var<storage, read> u1: array<u32>;
 @group(0) @binding(5) var<storage, read> u2: array<u32>;
 @group(0) @binding(6) var<storage, read_write> y0: array<f32>;
+@group(0) @binding(7) var<storage, read> x1: array<f32>;
 
 // One lane per output element. Words: 0 tokens*dim, 1 dim.
 // x0 = table, u0 = ids.
@@ -308,4 +309,69 @@ fn lce_grad(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: 
     }
     report(grad);
     y0[i] = grad;
+}
+
+// Regression loss partial reduction (MSE / L1 / Huber).
+// One workgroup (256 lanes) per chunk.
+// Words: 0 n (total elements), 1 chunks, 2 mode (0 = MSE, 1 = L1, 2 = Huber), 3 delta bits (f32).
+// x0 = pred, x1 = target, y0 = partial sums [chunks].
+@compute @workgroup_size(256, 1, 1)
+fn reg_loss_partial(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nwg: vec3<u32>, @builtin(local_invocation_id) lid: vec3<u32>) {
+    let chunk = flat_group(wg, nwg);
+    let chunks = pw(1u);
+    if (chunk >= chunks) { return; }
+    let n = pw(0u);
+    let mode = pw(2u);
+    let delta = pf(3u);
+    let lane = lid.x;
+    let per = chunks_of(n, chunks);
+    let start = chunk * per;
+    let end = min(start + per, n);
+    var acc = 0.0;
+    for (var i = start + lane; i < end; i = i + 256u) {
+        let p = x0[i];
+        let t = x1[i];
+        report(p);
+        report(t);
+        let d = p - t;
+        var term = 0.0;
+        if (mode == 0u) {
+            term = d * d;
+        } else if (mode == 1u) {
+            term = abs(d);
+        } else {
+            let a = abs(d);
+            if (a <= delta) {
+                term = 0.5 * a * a;
+            } else {
+                term = delta * (a - 0.5 * delta);
+            }
+        }
+        report(term);
+        acc = acc + term;
+    }
+    let s = tree_sum(lane, acc);
+    if (lane == 0u) {
+        report(s);
+        y0[chunk] = s;
+    }
+}
+
+// Single workgroup finishes the scalar [1] regression loss mean.
+// Words: 0 chunks, 1 n (f32 bits = N as f32).
+// x0 = partial sums [chunks], y0 = scalar [1].
+@compute @workgroup_size(256, 1, 1)
+fn reg_loss_finish(@builtin(local_invocation_id) lid: vec3<u32>) {
+    let chunks = pw(0u);
+    let lane = lid.x;
+    var acc = 0.0;
+    for (var i = lane; i < chunks; i = i + 256u) {
+        acc = acc + x0[i];
+    }
+    let s = tree_sum(lane, acc);
+    if (lane == 0u) {
+        let mean = s / pf(1u);
+        report(mean);
+        y0[0] = mean;
+    }
 }

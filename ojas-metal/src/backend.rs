@@ -104,39 +104,44 @@ use ojas_core::{
     causal_sdpa_grad_shape, channel_layer_norm_forward_dims, chunked_gdn_backward_dims,
     chunked_gdn_forward_dims, clip_grad_norm_dims, clip_scale, concat_dims, conv2d_forward_dims,
     conv_transpose2d_forward_dims, cross_entropy_mean_backward_dims,
-    cross_entropy_mean_forward_dims, embedding_backward_dims, embedding_forward_dims, fill_dims,
-    gated_rms_norm_backward_dims, gated_rms_norm_forward_dims, gdn_log_decay_backward_dims,
-    gdn_log_decay_forward_dims, gelu_erf_forward_dims, group_norm_forward_dims,
-    interpolate_bilinear_forward_dims, kv_cache_write_dims, layer_norm_forward_dims,
-    linear_backward_dims, linear_backward_weight_dims, linear_bias_forward_dims, linear_ce_dims,
-    linear_forward_dims, mul_backward_dims, mul_forward_dims, muon_ns5_step_dims,
+    cross_entropy_mean_forward_dims, div_backward_dims, div_forward_dims, dropout_backward_dims,
+    dropout_forward_dims, embedding_backward_dims, embedding_forward_dims, exp_backward_dims,
+    exp_forward_dims, fill_dims, gated_rms_norm_backward_dims, gated_rms_norm_forward_dims,
+    gdn_log_decay_backward_dims, gdn_log_decay_forward_dims, gelu_erf_forward_dims,
+    group_norm_backward_dims, group_norm_forward_dims, huber_loss_backward_dims,
+    huber_loss_forward_dims, interpolate_bilinear_forward_dims, kv_cache_write_dims,
+    l1_loss_backward_dims, l1_loss_forward_dims, layer_norm_forward_dims, linear_backward_dims,
+    linear_backward_weight_dims, linear_bias_forward_dims, linear_ce_dims, linear_forward_dims,
+    log_backward_dims, log_forward_dims, mix_seed_stream, mse_loss_backward_dims,
+    mse_loss_forward_dims, mul_backward_dims, mul_forward_dims, muon_ns5_step_dims,
     per_head_sigmoid_gate_backward_dims, per_head_sigmoid_gate_forward_dims, permute_dims,
-    refuse_unsupported_metal_gdn, refuse_unsupported_metal_general_head_dim,
-    refuse_unsupported_metal_head_dim, relu_forward_dims, residual_add_backward_dims,
-    residual_add_forward_dims, rms_norm_backward_dims, rms_norm_forward_dims,
-    rms_qk_norm_backward_dims, rms_qk_norm_forward_dims, rms_qkv_norm_forward_dims,
-    rope_half_split_backward_dims, rope_half_split_forward_dims, rope_interleaved_backward_dims,
-    rope_interleaved_forward_dims, rope_partial_backward_dims, rope_partial_forward_dims,
-    scale_forward_dims, sigmoid_backward_dims, sigmoid_forward_dims, silu_backward_dims,
-    silu_forward_dims, slice_dims, softmax_forward_dims, topk_rows_dims,
-    value_residual_blend_backward_dims, value_residual_blend_forward_dims, AdamWConfig,
-    AdamWScalars, AttentionDims, AttentionOpts, BackendCapabilities, BackendCore, BackendFloat,
-    BackendId, BackendInt, BackendModule, BroadcastDims, Budget, BudgetTrimHandler, CeChunk,
-    CeGrads, Conv1dDims, Conv2dDims, Conv2dParams, ConvGrad, ConvTranspose2dDims,
-    ConvTranspose2dParams, DType, DeviceBuffer, GateDims, GatedRmsGrad, GdnDecayGrad, GdnDims,
-    GdnForward, GdnGrad, GdnInputs, InterleavedRopeDims, LinearCe, MuonNs5Config, Ns5Precision,
-    Numerics, OjasError, OptimizerKind, PartialRopeDims, PerHeadGateGrad, Reservation, RmsDims,
-    RopeDims, RopeLayout, SdpaDims, Tensor, ValueResidualGrad, MAX_PERMUTE_RANK,
-    METAL_MAX_GENERAL_HEAD_DIM,
+    pow_backward_dims, pow_forward_dims, refuse_unsupported_metal_gdn,
+    refuse_unsupported_metal_general_head_dim, refuse_unsupported_metal_head_dim,
+    relu_forward_dims, residual_add_backward_dims, residual_add_forward_dims,
+    rms_norm_backward_dims, rms_norm_forward_dims, rms_qk_norm_backward_dims,
+    rms_qk_norm_forward_dims, rms_qkv_norm_forward_dims, rope_half_split_backward_dims,
+    rope_half_split_forward_dims, rope_interleaved_backward_dims, rope_interleaved_forward_dims,
+    rope_partial_backward_dims, rope_partial_forward_dims, scale_forward_dims,
+    sigmoid_backward_dims, sigmoid_forward_dims, silu_backward_dims, silu_forward_dims, slice_dims,
+    softmax_forward_dims, sqrt_backward_dims, sqrt_forward_dims, sub_backward_dims,
+    sub_forward_dims, topk_rows_dims, value_residual_blend_backward_dims,
+    value_residual_blend_forward_dims, AdamWConfig, AdamWScalars, AttentionDims, AttentionOpts,
+    BackendCapabilities, BackendCore, BackendFloat, BackendId, BackendInt, BackendModule,
+    BroadcastDims, Budget, BudgetTrimHandler, CeChunk, CeGrads, Conv1dDims, Conv2dDims,
+    Conv2dParams, ConvGrad, ConvTranspose2dDims, ConvTranspose2dParams, DType, DeviceBuffer,
+    GateDims, GatedRmsGrad, GdnDecayGrad, GdnDims, GdnForward, GdnGrad, GdnInputs,
+    InterleavedRopeDims, LinearCe, MuonNs5Config, Ns5Precision, Numerics, OjasError, OptimizerKind,
+    PartialRopeDims, PerHeadGateGrad, Reservation, RmsDims, RopeDims, RopeLayout, SdpaDims, Tensor,
+    ValueResidualGrad, MAX_PERMUTE_RANK, METAL_MAX_GENERAL_HEAD_DIM,
 };
 
 use crate::layout::{CONV1D_BWD_ROWS, CONV1D_WIDTHS, GATED_RMS_BWD_MAX_DIM, GATED_RMS_BWD_ROWS};
 use crate::link::Conv2dTensorOps;
 use crate::link::{
     cached_attn_origin, cached_attn_part, check_mem_cap, check_overlap_dispatches, copied_at,
-    metal_err, norm_chunks, rms_w_chunks, Arg, AttnExtra, AttnGeom, BilinearGeom, Cmd, Conv1dGeom,
-    ConvGeom, EmbedRows, EncAttnGeom, GdnArgs, GroupNormGeom, Lane, LceGeom, Link, ReadAs, Reply,
-    Res, RmsSide, RopeMode, SdpaGeom, UploadCounts, WaitCounts, Waits, SQ_OUT_WORDS,
+    metal_err, norm_chunks, reduce_groups, rms_w_chunks, Arg, AttnExtra, AttnGeom, BilinearGeom,
+    Cmd, Conv1dGeom, ConvGeom, EmbedRows, EncAttnGeom, GdnArgs, GroupNormGeom, Lane, LceGeom, Link,
+    ReadAs, Reply, Res, RmsSide, RopeMode, SdpaGeom, UploadCounts, WaitCounts, Waits, SQ_OUT_WORDS,
 };
 use crate::permute;
 
@@ -279,12 +284,10 @@ impl BudgetTrimHandler for MetalTrimHandler {
     }
 }
 
-/// Every trait `op` method supported by [`MetalBackend`]: all ops except
-/// `group_norm_backward` and the elementwise math and regression loss ops
-/// (`sub`, `div`, `pow`, `sqrt`, `exp`, `log`, `dropout`, `mse_loss`,
-/// `l1_loss`, `huber_loss`, forward and backward), which keep the refusing
-/// trait default. `linear_q_forward` and `linear_q_backward_input` are the
-/// working trait defaults over `dequant_affine_bf16`.
+/// Every trait `op` method supported by [`MetalBackend`]: every `ojas_core::Backend`
+/// method is implemented natively on Metal (`linear_q_forward` and
+/// `linear_q_backward_input` are the working trait defaults over
+/// `dequant_affine_bf16`, and `autocast_region` is the default on every backend).
 pub const METAL_SUPPORTED_OPS: &[&str] = &[
     "upload",
     "download",
@@ -347,6 +350,20 @@ pub const METAL_SUPPORTED_OPS: &[&str] = &[
     "silu_backward",
     "mul_forward",
     "mul_backward",
+    "sub_forward",
+    "sub_backward",
+    "div_forward",
+    "div_backward",
+    "pow_forward",
+    "pow_backward",
+    "sqrt_forward",
+    "sqrt_backward",
+    "exp_forward",
+    "exp_backward",
+    "log_forward",
+    "log_backward",
+    "dropout_forward",
+    "dropout_backward",
     "residual_add_forward",
     "residual_add_backward",
     "layer_norm_forward",
@@ -354,6 +371,7 @@ pub const METAL_SUPPORTED_OPS: &[&str] = &[
     "channel_layer_norm_forward",
     "channel_layer_norm_backward",
     "group_norm_forward",
+    "group_norm_backward",
     "gelu_erf_forward",
     "gelu_erf_backward",
     "gelu_tanh_forward",
@@ -385,6 +403,12 @@ pub const METAL_SUPPORTED_OPS: &[&str] = &[
     "l2_normalize_backward",
     "cross_entropy_mean_forward",
     "cross_entropy_mean_backward",
+    "mse_loss_forward",
+    "mse_loss_backward",
+    "l1_loss_forward",
+    "l1_loss_backward",
+    "huber_loss_forward",
+    "huber_loss_backward",
     "clip_grad_norm",
     "adamw_step",
     "adamw_step_batch",
@@ -3340,6 +3364,139 @@ impl BackendFloat for MetalBackend {
         self.two(OP, a.shape(), b.shape(), Cmd::MulBwd { a: aa, b: ba, gy })
     }
 
+    fn sub_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "sub_forward";
+        sub_forward_dims(a, b)?;
+        let (aa, ba) = (self.f32(OP, a)?, self.f32(OP, b)?);
+        self.one(OP, a.shape(), 0, Cmd::Sub { a: aa, b: ba })
+    }
+
+    fn sub_backward(
+        &self,
+        a: &Tensor,
+        b: &Tensor,
+        grad_output: &Tensor,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        const OP: &str = "sub_backward";
+        sub_backward_dims(a, b, grad_output)?;
+        let (aa, ba) = (self.f32(OP, a)?, self.f32(OP, b)?);
+        let gy = self.f32(OP, grad_output)?;
+        self.two(OP, a.shape(), b.shape(), Cmd::SubBwd { a: aa, b: ba, gy })
+    }
+
+    fn div_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "div_forward";
+        div_forward_dims(a, b)?;
+        let (aa, ba) = (self.f32(OP, a)?, self.f32(OP, b)?);
+        self.one(OP, a.shape(), 0, Cmd::Div { a: aa, b: ba })
+    }
+
+    fn div_backward(
+        &self,
+        a: &Tensor,
+        b: &Tensor,
+        grad_output: &Tensor,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        const OP: &str = "div_backward";
+        div_backward_dims(a, b, grad_output)?;
+        let (aa, ba) = (self.f32(OP, a)?, self.f32(OP, b)?);
+        let gy = self.f32(OP, grad_output)?;
+        self.two(OP, a.shape(), b.shape(), Cmd::DivBwd { a: aa, b: ba, gy })
+    }
+
+    fn pow_forward(&self, input: &Tensor, exponent: f32) -> Result<Tensor, OjasError> {
+        const OP: &str = "pow_forward";
+        pow_forward_dims(input, exponent)?;
+        let x = self.f32(OP, input)?;
+        self.one(OP, input.shape(), 0, Cmd::Pow { x, exponent })
+    }
+
+    fn pow_backward(
+        &self,
+        input: &Tensor,
+        grad_output: &Tensor,
+        exponent: f32,
+    ) -> Result<Tensor, OjasError> {
+        const OP: &str = "pow_backward";
+        pow_backward_dims(input, grad_output, exponent)?;
+        let x = self.f32(OP, input)?;
+        let gy = self.f32(OP, grad_output)?;
+        self.one(OP, input.shape(), 0, Cmd::PowBwd { x, gy, exponent })
+    }
+
+    fn sqrt_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "sqrt_forward";
+        sqrt_forward_dims(input)?;
+        let x = self.f32(OP, input)?;
+        self.one(OP, input.shape(), 0, Cmd::Sqrt { x })
+    }
+
+    fn sqrt_backward(&self, output: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "sqrt_backward";
+        sqrt_backward_dims(output, grad_output)?;
+        let y = self.f32(OP, output)?;
+        let gy = self.f32(OP, grad_output)?;
+        self.one(OP, output.shape(), 0, Cmd::SqrtBwd { y, gy })
+    }
+
+    fn exp_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "exp_forward";
+        exp_forward_dims(input)?;
+        let x = self.f32(OP, input)?;
+        self.one(OP, input.shape(), 0, Cmd::Exp { x })
+    }
+
+    fn exp_backward(&self, output: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "exp_backward";
+        exp_backward_dims(output, grad_output)?;
+        let y = self.f32(OP, output)?;
+        let gy = self.f32(OP, grad_output)?;
+        self.one(OP, output.shape(), 0, Cmd::ExpBwd { y, gy })
+    }
+
+    fn log_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "log_forward";
+        log_forward_dims(input)?;
+        let x = self.f32(OP, input)?;
+        self.one(OP, input.shape(), 0, Cmd::Log { x })
+    }
+
+    fn log_backward(&self, input: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "log_backward";
+        log_backward_dims(input, grad_output)?;
+        let x = self.f32(OP, input)?;
+        let gy = self.f32(OP, grad_output)?;
+        self.one(OP, input.shape(), 0, Cmd::LogBwd { x, gy })
+    }
+
+    fn dropout_forward(
+        &self,
+        input: &Tensor,
+        p: f32,
+        seed: u64,
+        stream: u64,
+    ) -> Result<(Tensor, Tensor), OjasError> {
+        const OP: &str = "dropout_forward";
+        dropout_forward_dims(input, p)?;
+        let x = self.f32(OP, input)?;
+        let scale = 1.0f32 / (1.0f32 - p);
+        let base = mix_seed_stream(seed, stream);
+        self.two(
+            OP,
+            input.shape(),
+            input.shape(),
+            Cmd::Dropout { x, p, scale, base },
+        )
+    }
+
+    fn dropout_backward(&self, mask: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "dropout_backward";
+        dropout_backward_dims(mask, grad_output)?;
+        let m = self.f32(OP, mask)?;
+        let gy = self.f32(OP, grad_output)?;
+        self.one(OP, mask.shape(), 0, Cmd::DropoutBwd { mask: m, gy })
+    }
+
     fn residual_add_forward(&self, x: &Tensor, y: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "residual_add_forward";
         residual_add_forward_dims(x, y)?;
@@ -4677,6 +4834,69 @@ impl BackendModule for MetalBackend {
         )
     }
 
+    fn group_norm_backward(
+        &self,
+        input: &Tensor,
+        weight: &Tensor,
+        bias: &Tensor,
+        grad_output: &Tensor,
+        groups: usize,
+        eps: f32,
+    ) -> Result<ojas_core::AffineGrad, OjasError> {
+        const OP: &str = "group_norm_backward";
+        let dims = group_norm_backward_dims(input, weight, bias, grad_output, groups, eps)?;
+        let (x, w, b, gy) = (
+            self.f32(OP, input)?,
+            self.f32(OP, weight)?,
+            self.f32(OP, bias)?,
+            self.f32(OP, grad_output)?,
+        );
+        let rows = product(OP, &[dims.batch, dims.groups])?;
+        let per_group = dims.channels / dims.groups;
+        let width = product(OP, &[per_group, dims.spatial])?;
+        u32_dim(OP, product(OP, &[rows, width])?)?;
+        u32_dim(
+            OP,
+            width
+                .checked_add(GROUP_NORM_THREADS)
+                .ok_or_else(|| overflow(OP))?,
+        )?;
+        let (chunks, chunk_len) = group_norm_chunks(rows, width);
+        let geom = GroupNormGeom {
+            rows: u32_dim(OP, rows)?,
+            width: u32_dim(OP, width)?,
+            chunks: u32_dim(OP, chunks)?,
+            chunk_len: u32_dim(OP, chunk_len)?,
+            spatial: u32_dim(OP, dims.spatial)?,
+            per_group: u32_dim(OP, per_group)?,
+            groups: u32_dim(OP, dims.groups)?,
+        };
+        let scratch = product(OP, &[5, rows, chunks])?;
+        let mut out = self
+            .outputs(
+                OP,
+                &[input.shape(), weight.shape(), bias.shape()],
+                scratch,
+                Cmd::GroupNormBwd {
+                    x,
+                    w,
+                    b,
+                    gy,
+                    geom,
+                    eps,
+                },
+            )?
+            .into_iter();
+        match (out.next(), out.next(), out.next()) {
+            (Some(input), Some(weight), Some(bias)) => Ok(ojas_core::AffineGrad {
+                input,
+                weight,
+                bias,
+            }),
+            _ => Err(metal_err(format!("{OP}: missing outputs"))),
+        }
+    }
+
     fn gdn_log_decay_forward(
         &self,
         a: &Tensor,
@@ -4941,6 +5161,130 @@ impl BackendModule for MetalBackend {
     ) -> Result<Tensor, OjasError> {
         const OP: &str = "cross_entropy_mean_backward";
         ce(self, OP, logits, targets, ignore_index, true)
+    }
+
+    fn mse_loss_forward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "mse_loss_forward";
+        let n = mse_loss_forward_dims(pred, target)?;
+        let (p, t) = (self.f32(OP, pred)?, self.f32(OP, target)?);
+        let scratch = reduce_groups(n);
+        self.one(
+            OP,
+            &[1],
+            scratch,
+            Cmd::RegLoss {
+                op: OP,
+                pred: p,
+                target: t,
+                mode: 0,
+                delta: 0.0,
+            },
+        )
+    }
+
+    fn mse_loss_backward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "mse_loss_backward";
+        let n = mse_loss_backward_dims(pred, target)?;
+        let (p, t) = (self.f32(OP, pred)?, self.f32(OP, target)?);
+        self.one(
+            OP,
+            pred.shape(),
+            0,
+            Cmd::RegLossBwd {
+                op: OP,
+                pred: p,
+                target: t,
+                mode: 0,
+                scale: 2.0f32 / (n as f32),
+                delta: 0.0,
+            },
+        )
+    }
+
+    fn l1_loss_forward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "l1_loss_forward";
+        let n = l1_loss_forward_dims(pred, target)?;
+        let (p, t) = (self.f32(OP, pred)?, self.f32(OP, target)?);
+        let scratch = reduce_groups(n);
+        self.one(
+            OP,
+            &[1],
+            scratch,
+            Cmd::RegLoss {
+                op: OP,
+                pred: p,
+                target: t,
+                mode: 1,
+                delta: 0.0,
+            },
+        )
+    }
+
+    fn l1_loss_backward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "l1_loss_backward";
+        let n = l1_loss_backward_dims(pred, target)?;
+        let (p, t) = (self.f32(OP, pred)?, self.f32(OP, target)?);
+        self.one(
+            OP,
+            pred.shape(),
+            0,
+            Cmd::RegLossBwd {
+                op: OP,
+                pred: p,
+                target: t,
+                mode: 1,
+                scale: 1.0f32 / (n as f32),
+                delta: 0.0,
+            },
+        )
+    }
+
+    fn huber_loss_forward(
+        &self,
+        pred: &Tensor,
+        target: &Tensor,
+        delta: f32,
+    ) -> Result<Tensor, OjasError> {
+        const OP: &str = "huber_loss_forward";
+        let n = huber_loss_forward_dims(pred, target, delta)?;
+        let (p, t) = (self.f32(OP, pred)?, self.f32(OP, target)?);
+        let scratch = reduce_groups(n);
+        self.one(
+            OP,
+            &[1],
+            scratch,
+            Cmd::RegLoss {
+                op: OP,
+                pred: p,
+                target: t,
+                mode: 2,
+                delta,
+            },
+        )
+    }
+
+    fn huber_loss_backward(
+        &self,
+        pred: &Tensor,
+        target: &Tensor,
+        delta: f32,
+    ) -> Result<Tensor, OjasError> {
+        const OP: &str = "huber_loss_backward";
+        let n = huber_loss_backward_dims(pred, target, delta)?;
+        let (p, t) = (self.f32(OP, pred)?, self.f32(OP, target)?);
+        self.one(
+            OP,
+            pred.shape(),
+            0,
+            Cmd::RegLossBwd {
+                op: OP,
+                pred: p,
+                target: t,
+                mode: 2,
+                scale: 1.0f32 / (n as f32),
+                delta,
+            },
+        )
     }
 
     /// One command: tessl GEMMs make each `[rows, cols]` logits tile, and
