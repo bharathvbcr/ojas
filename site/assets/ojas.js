@@ -290,11 +290,7 @@ function showToast(msg) {
     });
 
     window.addEventListener('keydown', (e) => {
-      const typing = ['INPUT', 'TEXTAREA'].includes(document.activeElement.tagName);
       if ((e.metaKey || e.ctrlKey) && e.key === 'k') {
-        e.preventDefault();
-        openCmdModal();
-      } else if (e.key === '/' && !typing) {
         e.preventDefault();
         openCmdModal();
       } else if (e.key === 'Escape') {
