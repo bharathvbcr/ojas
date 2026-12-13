@@ -7,11 +7,16 @@ rust-version.workspace = true
 publish.workspace = true
 description = "Token loader and tokenizer. Lanes B and C."
 
+[features]
+default = []
+hf-tokenizers = ["dep:tokenizers"]
+
 [dependencies]
 ojas-core = { path = "../ojas-core" }
 ojas-kernels = { path = "../ojas-kernels" }
 # `tokenizer.json` is read for its pre-tokenizer (`check_gpt2_pre_tokenizer`).
 ojas-io = { path = "../ojas-io" }
+tokenizers = { version = "0.22.2", default-features = false, features = ["fancy-regex"], optional = true }
 
 [dev-dependencies]
 ojas-test-support = { path = "../ojas-test-support" }

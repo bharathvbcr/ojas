@@ -1394,3 +1394,166 @@ fn poisoned_message_rewrites_the_kind_once_and_keeps_the_cause() {
         assert_eq!(f(f(msg.to_string())), want, "idempotent: {msg:?}");
     }
 }
+
+fn qwen35_tokenizer_json_fixture(with_post_processor: bool) -> String {
+    let mut vocab = Vec::with_capacity(264);
+    for (byte, ch) in ojas_data::bytes_to_unicode().iter().enumerate() {
+        let piece = match ch {
+            '"' => "\\\"".to_string(),
+            '\\' => "\\\\".to_string(),
+            other => other.to_string(),
+        };
+        vocab.push(format!("\"{piece}\":{byte}"));
+    }
+    vocab.push("\"he\":256".to_string());
+    vocab.push("\"ll\":257".to_string());
+    vocab.push("\"llo\":258".to_string());
+    vocab.push("\"hello\":259".to_string());
+    let post = if with_post_processor {
+        r#"{"type":"TemplateProcessing","single":[{"SpecialToken":{"id":"<|im_start|>","type_id":0}},{"Sequence":{"id":"A","type_id":0}},{"SpecialToken":{"id":"<|im_end|>","type_id":0}}],"pair":[{"Sequence":{"id":"A","type_id":0}},{"Sequence":{"id":"B","type_id":1}}],"special_tokens":{"<|im_start|>":{"id":"<|im_start|>","ids":[261],"tokens":["<|im_start|>"]},"<|im_end|>":{"id":"<|im_end|>","ids":[262],"tokens":["<|im_end|>"]}}}"#
+    } else {
+        "null"
+    };
+    format!(
+        r#"{{"version":"1.0","truncation":null,"padding":null,"added_tokens":[
+            {{"id":260,"content":"<|endoftext|>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}},
+            {{"id":261,"content":"<|im_start|>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}},
+            {{"id":262,"content":"<|im_end|>","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}}
+        ],"normalizer":{{"type":"NFC"}},"pre_tokenizer":{{"type":"Sequence","pretokenizers":[
+            {{"type":"Split","pattern":{{"Regex":"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{{L}}\\p{{N}}]?\\p{{L}}+|\\p{{N}}| ?[^\\s\\p{{L}}\\p{{N}}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"}},"behavior":"Isolated","invert":false}},
+            {{"type":"ByteLevel","add_prefix_space":false,"trim_offsets":false,"use_regex":false}}
+        ]}},"post_processor":{post},"decoder":{{"type":"ByteLevel","add_prefix_space":true,"trim_offsets":true,"use_regex":true}},"model":{{"type":"BPE","vocab":{{{}}},"merges":[["h","e"],["l","l"],["ll","o"],["he","llo"]]}}}}"#,
+        vocab.join(",")
+    )
+}
+
+#[cfg(feature = "hf-tokenizers")]
+fn tokenizer_json_payload(id: u64, path: &str) -> Vec<u8> {
+    open_payload(id, Writer::default().str(tag::TOKENIZER_JSON, path))
+}
+
+#[test]
+fn legacy_tokenizer_load_refuses_non_gpt2_sibling_tokenizer_json() {
+    let (_g, dir) = fresh();
+    write_tokenizer(&dir);
+    std::fs::write(
+        dir.join("tokenizer.json"),
+        qwen35_tokenizer_json_fixture(false),
+    )
+    .unwrap();
+    let id = load_path("model.safetensors").unwrap().id;
+
+    let err = call(
+        crate::OP_TOKENIZER,
+        &tokenizer_payload(id, "vocab.json", "merges.txt"),
+    )
+    .unwrap_err();
+    assert!(err.contains("Sequence of [Split, ByteLevel]"), "{err}");
+    assert!(err.contains("LoadTokenizerJSON"), "{err}");
+
+    // Mixing tokenizer_json with vocab_json is refused clearly.
+    let mixed = open_payload(
+        id,
+        Writer::default()
+            .str(tag::TOKENIZER_JSON, "tokenizer.json")
+            .str(tag::VOCAB_JSON, "vocab.json"),
+    );
+    let err = call(crate::OP_TOKENIZER, &mixed).unwrap_err();
+    assert!(err.contains("not both"), "{err}");
+
+    // Replacing sibling with a valid GPT-2 tokenizer.json allows legacy load.
+    let gpt2_tok = r#"{"version":"1.0","normalizer":null,"pre_tokenizer":{"type":"ByteLevel","add_prefix_space":false,"use_regex":true},"model":{"type":"BPE","vocab":{"a":0},"merges":[]}}"#;
+    std::fs::write(dir.join("tokenizer.json"), gpt2_tok).unwrap();
+    call(
+        crate::OP_TOKENIZER,
+        &tokenizer_payload(id, "vocab.json", "merges.txt"),
+    )
+    .unwrap();
+
+    // Special-token encode/decode modes on legacy GPT-2 BPE fail clearly.
+    let err = tokenize(id, crate::tokenize::TOKENIZE_ENCODE_SPECIAL, b"hello").unwrap_err();
+    assert!(err.contains("tokenizer.json"), "{err}");
+    let err = tokenize(
+        id,
+        crate::tokenize::TOKENIZE_DECODE_SKIP_SPECIAL,
+        &256u32.to_le_bytes(),
+    )
+    .unwrap_err();
+    assert!(err.contains("tokenizer.json"), "{err}");
+}
+
+#[cfg(feature = "hf-tokenizers")]
+#[test]
+fn tokenizer_json_loads_qwen35_and_supports_special_token_modes() {
+    let (_g, dir) = fresh();
+    std::fs::write(
+        dir.join("tokenizer.json"),
+        qwen35_tokenizer_json_fixture(true),
+    )
+    .unwrap();
+    let id = load_path("model.safetensors").unwrap().id;
+
+    call(
+        crate::OP_TOKENIZER,
+        &tokenizer_json_payload(id, "tokenizer.json"),
+    )
+    .unwrap();
+
+    // Piece lookup for special tokens.
+    let im_start = u32::from_le_bytes(
+        tokenize(id, crate::tokenize::TOKENIZE_PIECE_ID, b"<|im_start|>")
+            .unwrap()
+            .try_into()
+            .unwrap(),
+    );
+    assert_eq!(im_start, 261);
+    let im_end = u32::from_le_bytes(
+        tokenize(id, crate::tokenize::TOKENIZE_PIECE_ID, b"<|im_end|>")
+            .unwrap()
+            .try_into()
+            .unwrap(),
+    );
+    assert_eq!(im_end, 262);
+
+    // Ordinary HF encode (add_special_tokens=false): inline special tokens recognized, NFC applied.
+    let prompt = "<|im_start|>hello cafe\u{0301} 42<|im_end|>";
+    let raw_ids = tokenize(id, crate::tokenize::TOKENIZE_ENCODE, prompt.as_bytes()).unwrap();
+    let ids = crate::tests::ids_of(&raw_ids);
+    assert_eq!(ids[0], 261);
+    assert_eq!(ids[1], 259); // "hello"
+    assert_eq!(*ids.last().unwrap(), 262);
+
+    // Decode preserving special tokens vs skipping special tokens.
+    let decoded = tokenize(id, crate::tokenize::TOKENIZE_DECODE, &raw_ids).unwrap();
+    assert_eq!(
+        String::from_utf8(decoded).unwrap(),
+        "<|im_start|>hello caf\u{00e9} 42<|im_end|>"
+    );
+    let skipped = tokenize(id, crate::tokenize::TOKENIZE_DECODE_SKIP_SPECIAL, &raw_ids).unwrap();
+    assert_eq!(String::from_utf8(skipped).unwrap(), "hello caf\u{00e9} 42");
+
+    // Encode with add_special_tokens=true wraps via TemplateProcessing post-processor.
+    let raw_wrapped = tokenize(id, crate::tokenize::TOKENIZE_ENCODE_SPECIAL, b"hello").unwrap();
+    let wrapped = crate::tests::ids_of(&raw_wrapped);
+    assert_eq!(wrapped, vec![261, 259, 262]);
+
+    // Cut UTF-8 byte sequence: strict fails, lossy emits U+FFFD, skip-special-lossy omits specials.
+    let cut: Vec<u8> = [261u32, 259, 0xC3, 262]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let err = tokenize(id, crate::tokenize::TOKENIZE_DECODE, &cut).unwrap_err();
+    assert!(err.contains("utf-8"), "{err}");
+    let lossy = tokenize(id, crate::tokenize::TOKENIZE_DECODE_LOSSY, &cut).unwrap();
+    assert_eq!(
+        String::from_utf8(lossy).unwrap(),
+        "<|im_start|>hello\u{FFFD}<|im_end|>"
+    );
+    let lossy_skip = tokenize(
+        id,
+        crate::tokenize::TOKENIZE_DECODE_SKIP_SPECIAL_LOSSY,
+        &cut,
+    )
+    .unwrap();
+    assert_eq!(String::from_utf8(lossy_skip).unwrap(), "hello\u{FFFD}");
+}

@@ -144,9 +144,78 @@ impl Engine {
     }
 }
 
+/// A session's loaded tokenizer: either the native zero-dependency GPT-2 BPE
+/// or a Hugging Face `tokenizer.json` pipeline.
+pub enum SessionTokenizer {
+    Gpt2(Box<Bpe>),
+    #[cfg(feature = "hf-tokenizers")]
+    Hf(Box<ojas_data::HfTokenizer>),
+}
+
+impl SessionTokenizer {
+    pub fn encode(&self, text: &str, add_special_tokens: bool) -> Result<Vec<u32>, String> {
+        let show = |e: ojas_data::DataError| format!("tokenize: {}", e.detail());
+        match self {
+            SessionTokenizer::Gpt2(bpe) => {
+                if add_special_tokens {
+                    return Err(
+                        "tokenize: special-token encoding requires a tokenizer loaded from \
+                         tokenizer.json (use LoadTokenizerJSON)"
+                            .to_string(),
+                    );
+                }
+                bpe.encode_ordinary(text).map_err(show)
+            }
+            #[cfg(feature = "hf-tokenizers")]
+            SessionTokenizer::Hf(tok) => tok.encode(text, add_special_tokens).map_err(show),
+        }
+    }
+
+    pub fn decode(
+        &self,
+        ids: &[u32],
+        lossy: bool,
+        skip_special_tokens: bool,
+    ) -> Result<String, String> {
+        let show = |e: ojas_data::DataError| format!("tokenize: {}", e.detail());
+        match self {
+            SessionTokenizer::Gpt2(bpe) => {
+                if skip_special_tokens {
+                    return Err(
+                        "tokenize: skip-special-tokens decoding requires a tokenizer loaded from \
+                         tokenizer.json (use LoadTokenizerJSON)"
+                            .to_string(),
+                    );
+                }
+                if lossy {
+                    bpe.decode_ordinary_lossy(ids).map_err(show)
+                } else {
+                    bpe.decode_ordinary(ids).map_err(show)
+                }
+            }
+            #[cfg(feature = "hf-tokenizers")]
+            SessionTokenizer::Hf(tok) => {
+                if lossy {
+                    tok.decode_lossy(ids, skip_special_tokens).map_err(show)
+                } else {
+                    tok.decode(ids, skip_special_tokens).map_err(show)
+                }
+            }
+        }
+    }
+
+    pub fn piece_id(&self, piece: &str) -> Option<u32> {
+        match self {
+            SessionTokenizer::Gpt2(bpe) => bpe.piece_id(piece),
+            #[cfg(feature = "hf-tokenizers")]
+            SessionTokenizer::Hf(tok) => tok.piece_id(piece),
+        }
+    }
+}
+
 pub struct ModelState {
     pub engine: Engine,
-    pub tokenizer: Option<Bpe>,
+    pub tokenizer: Option<SessionTokenizer>,
     pub slot: Arc<CancelSlot>,
     /// Declared last so it drops after the engine has released its charge:
     /// the process ceiling stays fixed until then.

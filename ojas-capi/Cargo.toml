@@ -7,6 +7,10 @@ rust-version.workspace = true
 publish.workspace = true
 description = "In-process training and inference opcodes for the Go API."
 
+[features]
+default = ["hf-tokenizers"]
+hf-tokenizers = ["ojas-data/hf-tokenizers"]
+
 [dependencies]
 gusset = { package = "gusset", path = "../../../devtools/gusset/crates/gusset" }
 ojas-core = { path = "../ojas-core" }

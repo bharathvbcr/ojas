@@ -42,16 +42,23 @@
 mod bpe;
 mod error;
 mod gpt2_class;
+#[cfg(feature = "hf-tokenizers")]
+mod hf_tokenizer;
 mod image;
 mod rng;
 mod sampler;
 mod tokens;
 
 pub use bpe::{
-    bytes_to_unicode, check_gpt2_pre_tokenizer, fixture_bpe, gpt2_split, load_hf_gpt2,
-    load_hf_gpt2_dir, Bpe, BpeBuilder, ENDOFTEXT, TIKTOKEN_GPT2_BYTE_IDENTITY,
+    bytes_to_unicode, check_gpt2_pre_tokenizer, check_gpt2_pre_tokenizer_file, fixture_bpe,
+    gpt2_split, load_hf_gpt2, load_hf_gpt2_dir, Bpe, BpeBuilder, ENDOFTEXT, HF_TEXT_CAP,
+    TIKTOKEN_GPT2_BYTE_IDENTITY,
 };
 pub use error::DataError;
+#[cfg(feature = "hf-tokenizers")]
+pub use hf_tokenizer::{
+    load_hf_tokenizer_json, load_hf_tokenizer_json_bytes, load_hf_tokenizer_json_file, HfTokenizer,
+};
 pub use image::{
     augment_draw, Augment, AugmentDraw, ImageBatchSampler, ImageError, ImageSamplerConfig,
     ImageSet, Normalization, CIFAR10_CHANNELS, CIFAR10_RECORD_BYTES, CIFAR10_SIDE, MAX_CHANNELS,

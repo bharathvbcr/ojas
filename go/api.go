@@ -560,17 +560,63 @@ func ResumeInfo(ctx context.Context, dir string, opts LoadOptions, cfg TrainConf
 
 // LoadTokenizer gives id a GPT-2 byte-level BPE from a Hugging Face
 // vocab.json and merges.txt under the model root (each at most 32 MiB).
+// If a sibling tokenizer.json exists beside vocab.json and is not GPT-2,
+// LoadTokenizer refuses it and directs the caller to LoadTokenizerJSON.
 func LoadTokenizer(ctx context.Context, id uint64, vocabJSON, mergesTXT string) error {
 	r := new(record).str(tagVocabJSON, vocabJSON).str(tagMergesTXT, mergesTXT)
 	_, err := callEngine(ctx, opTokenizer, r.bytes(binary.LittleEndian.AppendUint64(nil, id)))
 	return err
 }
 
-// Tokenize encodes text with id's tokenizer (GPT-2 ordinary encoding:
-// special tokens are plain text).
+// LoadTokenizerJSON gives id a Hugging Face tokenizer loaded from a
+// tokenizer.json file under the model root (at most 32 MiB). Supports modern
+// normalizers (such as NFC), pre-tokenizers (such as Qwen3.5 Sequence([Split,
+// ByteLevel])), BPE merges, and added/special tokens.
+func LoadTokenizerJSON(ctx context.Context, id uint64, tokenizerJSON string) error {
+	if len(tokenizerJSON) > inlineLimit {
+		return errors.New("path exceeds 4096 bytes")
+	}
+	r := new(record).str(tagTokenizerJSON, tokenizerJSON)
+	_, err := callEngine(ctx, opTokenizer, r.bytes(binary.LittleEndian.AppendUint64(nil, id)))
+	return err
+}
+
+// TokenizeOptions controls TokenizeWithOptions.
+type TokenizeOptions struct {
+	// AddSpecialTokens enables the tokenizer's post-processor special tokens
+	// (such as BOS/EOS) when encoding with a tokenizer.json backend.
+	AddSpecialTokens bool
+}
+
+// DetokenizeOptions controls DetokenizeWithOptions.
+type DetokenizeOptions struct {
+	// SkipSpecialTokens omits special tokens from the decoded string.
+	SkipSpecialTokens bool
+	// Lossy replaces invalid UTF-8 sequences with U+FFFD instead of failing.
+	Lossy bool
+}
+
+// Tokenize encodes text with id's tokenizer. For legacy GPT-2 tokenizers loaded
+// via LoadTokenizer, this runs GPT-2 ordinary encoding (special tokens are
+// plain text). For Hugging Face tokenizers loaded via LoadTokenizerJSON, this
+// runs the tokenizer.json pipeline with inline special tokens recognized and
+// add_special_tokens=false.
 func Tokenize(ctx context.Context, id uint64, text string) ([]uint32, error) {
+	return tokenize(ctx, id, tokenizeText, text)
+}
+
+// TokenizeWithOptions encodes text with id's tokenizer using opts.
+func TokenizeWithOptions(ctx context.Context, id uint64, text string, opts TokenizeOptions) ([]uint32, error) {
+	mode := tokenizeText
+	if opts.AddSpecialTokens {
+		mode = tokenizeTextSpecial
+	}
+	return tokenize(ctx, id, mode, text)
+}
+
+func tokenize(ctx context.Context, id uint64, mode uint32, text string) ([]uint32, error) {
 	payload := binary.LittleEndian.AppendUint64(nil, id)
-	payload = binary.LittleEndian.AppendUint32(payload, tokenizeText)
+	payload = binary.LittleEndian.AppendUint32(payload, mode)
 	out, err := callEngine(ctx, opTokenize, append(payload, text...))
 	if err != nil {
 		return nil, err
@@ -589,6 +635,20 @@ func Detokenize(ctx context.Context, id uint64, ids []uint32) (string, error) {
 // MaxNewTokens) still decode.
 func DetokenizeLossy(ctx context.Context, id uint64, ids []uint32) (string, error) {
 	return detokenize(ctx, id, tokenizeLossy, ids)
+}
+
+// DetokenizeWithOptions decodes ids with id's tokenizer using opts.
+func DetokenizeWithOptions(ctx context.Context, id uint64, ids []uint32, opts DetokenizeOptions) (string, error) {
+	mode := tokenizeIDs
+	switch {
+	case opts.SkipSpecialTokens && opts.Lossy:
+		mode = tokenizeLossySkipSpecial
+	case opts.SkipSpecialTokens:
+		mode = tokenizeIDsSkipSpecial
+	case opts.Lossy:
+		mode = tokenizeLossy
+	}
+	return detokenize(ctx, id, mode, ids)
 }
 
 func detokenize(ctx context.Context, id uint64, mode uint32, ids []uint32) (string, error) {

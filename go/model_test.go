@@ -476,3 +476,192 @@ func TestTokenizerRoundTrip(t *testing.T) {
 		}
 	}
 }
+
+func writeQwen35TokenizerJSON(t *testing.T, path string) {
+	t.Helper()
+	var vocab strings.Builder
+	for i, r := range gpt2ByteRunes() {
+		piece := string(r)
+		switch r {
+		case '"':
+			piece = `\"`
+		case '\\':
+			piece = `\\`
+		}
+		if i > 0 {
+			vocab.WriteByte(',')
+		}
+		vocab.WriteString(`"` + piece + `":` + fmt.Sprint(i))
+	}
+	vocab.WriteString(`,"he":256,"ll":257,"llo":258,"hello":259`)
+	body := fmt.Sprintf(`{
+  "version": "1.0",
+  "truncation": null,
+  "padding": null,
+  "added_tokens": [
+    {"id": 260, "content": "<|endoftext|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+    {"id": 261, "content": "<|im_start|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true},
+    {"id": 262, "content": "<|im_end|>", "single_word": false, "lstrip": false, "rstrip": false, "normalized": false, "special": true}
+  ],
+  "normalizer": {"type": "NFC"},
+  "pre_tokenizer": {
+    "type": "Sequence",
+    "pretokenizers": [
+      {
+        "type": "Split",
+        "pattern": {"Regex": "(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\\r\\n\\p{L}\\p{N}]?\\p{L}+|\\p{N}| ?[^\\s\\p{L}\\p{N}]+[\\r\\n]*|\\s*[\\r\\n]+|\\s+(?!\\S)|\\s+"},
+        "behavior": "Isolated",
+        "invert": false
+      },
+      {
+        "type": "ByteLevel",
+        "add_prefix_space": false,
+        "trim_offsets": false,
+        "use_regex": false
+      }
+    ]
+  },
+  "post_processor": {
+    "type": "TemplateProcessing",
+    "single": [
+      {"SpecialToken": {"id": "<|im_start|>", "type_id": 0}},
+      {"Sequence": {"id": "A", "type_id": 0}},
+      {"SpecialToken": {"id": "<|im_end|>", "type_id": 0}}
+    ],
+    "pair": [
+      {"Sequence": {"id": "A", "type_id": 0}},
+      {"Sequence": {"id": "B", "type_id": 1}}
+    ],
+    "special_tokens": {
+      "<|im_start|>": {"id": "<|im_start|>", "ids": [261], "tokens": ["<|im_start|>"]},
+      "<|im_end|>": {"id": "<|im_end|>", "ids": [262], "tokens": ["<|im_end|>"]}
+    }
+  },
+  "decoder": {
+    "type": "ByteLevel",
+    "add_prefix_space": true,
+    "trim_offsets": true,
+    "use_regex": true
+  },
+  "model": {
+    "type": "BPE",
+    "vocab": {%s},
+    "merges": [["h", "e"], ["l", "l"], ["ll", "o"], ["he", "llo"]]
+  }
+}`, vocab.String())
+	if err := os.WriteFile(path, []byte(body), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestTokenizerJSONQwen35(t *testing.T) {
+	dir := harness(t)
+	qwenDir := filepath.Join(dir, "qwen35")
+	if err := os.MkdirAll(qwenDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeQwen35TokenizerJSON(t, filepath.Join(qwenDir, "tokenizer.json"))
+	if err := os.WriteFile(filepath.Join(qwenDir, "vocab.json"), []byte(`{"a":0}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(qwenDir, "merges.txt"), []byte("#version: 0.2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx := context.Background()
+	id, err := load("model.safetensors")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Legacy LoadTokenizer refuses a directory with a non-GPT-2 sibling tokenizer.json.
+	if err := LoadTokenizer(ctx, id, "qwen35/vocab.json", "qwen35/merges.txt"); err == nil || !strings.Contains(err.Error(), "LoadTokenizerJSON") {
+		t.Fatalf("expected actionable error for non-GPT-2 sibling tokenizer.json, got: %v", err)
+	}
+
+	if err := LoadTokenizerJSON(ctx, id, "qwen35/missing.json"); err == nil || !strings.Contains(err.Error(), "missing file") {
+		t.Fatalf("missing tokenizer.json: %v", err)
+	}
+	if err := LoadTokenizerJSON(ctx, id, "qwen35/tokenizer.json"); err != nil {
+		t.Fatal(err)
+	}
+
+	imStart, err := TokenID(ctx, id, "<|im_start|>")
+	if err != nil || imStart != 261 {
+		t.Fatalf("TokenID(<|im_start|>) = %d, %v", imStart, err)
+	}
+	imEnd, err := TokenID(ctx, id, "<|im_end|>")
+	if err != nil || imEnd != 262 {
+		t.Fatalf("TokenID(<|im_end|>) = %d, %v", imEnd, err)
+	}
+	eot, err := TokenID(ctx, id, EndOfText)
+	if err != nil || eot != 260 {
+		t.Fatalf("TokenID(EndOfText) = %d, %v", eot, err)
+	}
+
+	prompt := "<|im_start|>hello 42<|im_end|><|endoftext|>"
+	ids, err := Tokenize(ctx, id, prompt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []uint32{261, 259, ' ', '4', '2', 262, 260}
+	if len(ids) != len(want) {
+		t.Fatalf("ids = %v, want %v", ids, want)
+	}
+	for i := range want {
+		if ids[i] != want[i] {
+			t.Fatalf("ids = %v, want %v", ids, want)
+		}
+	}
+
+	decoded, err := Detokenize(ctx, id, ids)
+	if err != nil || decoded != prompt {
+		t.Fatalf("Detokenize = %q, %v", decoded, err)
+	}
+	skipped, err := DetokenizeWithOptions(ctx, id, ids, DetokenizeOptions{SkipSpecialTokens: true})
+	if err != nil || skipped != "hello 42" {
+		t.Fatalf("DetokenizeWithOptions(SkipSpecialTokens) = %q, %v", skipped, err)
+	}
+
+	// NFC normalization: decomposed "cafe\u0301" matches composed "caf\u00e9".
+	nfcIDs, err := Tokenize(ctx, id, "caf\u00e9")
+	if err != nil {
+		t.Fatal(err)
+	}
+	nfdIDs, err := Tokenize(ctx, id, "cafe\u0301")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(nfcIDs) != len(nfdIDs) {
+		t.Fatalf("NFC mismatch: %v vs %v", nfcIDs, nfdIDs)
+	}
+	for i := range nfcIDs {
+		if nfcIDs[i] != nfdIDs[i] {
+			t.Fatalf("NFC mismatch: %v vs %v", nfcIDs, nfdIDs)
+		}
+	}
+
+	// Special-token post-processor encoding.
+	wrapped, err := TokenizeWithOptions(ctx, id, "hello", TokenizeOptions{AddSpecialTokens: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantWrapped := []uint32{261, 259, 262}
+	if len(wrapped) != len(wantWrapped) || wrapped[0] != 261 || wrapped[1] != 259 || wrapped[2] != 262 {
+		t.Fatalf("TokenizeWithOptions(AddSpecialTokens) = %v, want %v", wrapped, wantWrapped)
+	}
+
+	// Cut UTF-8 byte sequence: strict fails, lossy replaces with U+FFFD.
+	cut := []uint32{261, 259, 0xC3, 262}
+	if _, err := Detokenize(ctx, id, cut); err == nil || !strings.Contains(err.Error(), "utf-8") {
+		t.Fatalf("Detokenize(cut) = %v, want utf-8 error", err)
+	}
+	lossy, err := DetokenizeLossy(ctx, id, cut)
+	if err != nil || lossy != "<|im_start|>hello\uFFFD<|im_end|>" {
+		t.Fatalf("DetokenizeLossy(cut) = %q, %v", lossy, err)
+	}
+	lossySkip, err := DetokenizeWithOptions(ctx, id, cut, DetokenizeOptions{SkipSpecialTokens: true, Lossy: true})
+	if err != nil || lossySkip != "hello\uFFFD" {
+		t.Fatalf("DetokenizeWithOptions(SkipSpecialTokens+Lossy) = %q, %v", lossySkip, err)
+	}
+}

@@ -653,7 +653,7 @@ const TOKENIZER_JSON_LIMITS: JsonLimits = JsonLimits {
 /// post-processor and the decoder do not change what `encode_ordinary`
 /// returns.
 pub fn check_gpt2_pre_tokenizer(tokenizer_json: &Path) -> Result<(), DataError> {
-    let shown = tokenizer_json.display();
+    let shown = tokenizer_json.display().to_string();
     let fail = |why: &str| DataError::new(format!("{shown}: {why}"));
     // Only a regular file (after following a symlink) is opened: opening a FIFO
     // with no writer blocks forever. `read_capped` itself does not check, as it
@@ -663,7 +663,19 @@ pub fn check_gpt2_pre_tokenizer(tokenizer_json: &Path) -> Result<(), DataError> 
         return Err(fail("tokenizer.json is not a regular file"));
     }
     let text = read_capped(tokenizer_json)?;
-    let root = parse_json_with(&text, &TOKENIZER_JSON_LIMITS)
+    check_gpt2_pre_tokenizer_str(&text, &shown)
+}
+
+/// Like [`check_gpt2_pre_tokenizer`], reading an already-opened `file` (for
+/// example one opened with `O_NOFOLLOW` by `ojas-capi`) under [`HF_TEXT_CAP`].
+pub fn check_gpt2_pre_tokenizer_file(file: std::fs::File, shown: &str) -> Result<(), DataError> {
+    let text = read_capped_file(file, shown)?;
+    check_gpt2_pre_tokenizer_str(&text, shown)
+}
+
+fn check_gpt2_pre_tokenizer_str(text: &str, shown: &str) -> Result<(), DataError> {
+    let fail = |why: &str| DataError::new(format!("{shown}: {why}"));
+    let root = parse_json_with(text, &TOKENIZER_JSON_LIMITS)
         .map_err(|e| fail(&format!("not a tokenizer.json: {}", e.detail())))?;
     let key = |name: &str| {
         root.field_opt(name)
@@ -673,7 +685,8 @@ pub fn check_gpt2_pre_tokenizer(tokenizer_json: &Path) -> Result<(), DataError> 
     if let Some(found) = gpt2_pre_tokenizer_mismatch(pre) {
         return Err(fail(&format!(
             "pre_tokenizer is {found}, not GPT-2's ByteLevel(add_prefix_space=false, \
-             use_regex=true); this loader's GPT-2 split and byte alphabet would give wrong ids"
+             use_regex=true); this loader's GPT-2 split and byte alphabet would give wrong ids \
+             (use load_hf_tokenizer_json or LoadTokenizerJSON to load tokenizer.json instead)"
         )));
     }
     match key("normalizer")? {
@@ -684,7 +697,8 @@ pub fn check_gpt2_pre_tokenizer(tokenizer_json: &Path) -> Result<(), DataError> 
                 _ => "an untyped value",
             };
             return Err(fail(&format!(
-                "normalizer is {kind}, not null: GPT-2 has none, and this loader applies none"
+                "normalizer is {kind}, not null: GPT-2 has none, and this loader applies none \
+                 (use load_hf_tokenizer_json or LoadTokenizerJSON to load tokenizer.json instead)"
             )));
         }
     }
@@ -697,7 +711,8 @@ pub fn check_gpt2_pre_tokenizer(tokenizer_json: &Path) -> Result<(), DataError> 
     };
     if model_kind != "BPE" {
         return Err(fail(&format!(
-            "model is {model_kind}, not BPE: this loader reads a BPE vocabulary and merges"
+            "model is {model_kind}, not BPE: this loader reads a BPE vocabulary and merges \
+             (use load_hf_tokenizer_json or LoadTokenizerJSON to load tokenizer.json instead)"
         )));
     }
     Ok(())
@@ -757,28 +772,30 @@ fn gpt2_pre_tokenizer_mismatch(pre: &JsonValue) -> Option<String> {
 }
 
 fn read_capped(path: &Path) -> Result<String, DataError> {
+    let shown = path.display().to_string();
+    let file = std::fs::File::open(path).map_err(|e| DataError::new(format!("{shown}: {e}")))?;
+    read_capped_file(file, &shown)
+}
+
+fn read_capped_file(file: std::fs::File, shown: &str) -> Result<String, DataError> {
     use std::io::Read;
-    let file = std::fs::File::open(path)
-        .map_err(|e| DataError::new(format!("{}: {e}", path.display())))?;
     let len = file
         .metadata()
-        .map_err(|e| DataError::new(format!("{}: {e}", path.display())))?
+        .map_err(|e| DataError::new(format!("{shown}: {e}")))?
         .len();
     if len > HF_TEXT_CAP {
         return Err(DataError::new(format!(
-            "{}: {len} bytes exceeds {HF_TEXT_CAP} byte cap",
-            path.display()
+            "{shown}: {len} bytes exceeds {HF_TEXT_CAP} byte cap"
         )));
     }
     let mut limited = file.take(HF_TEXT_CAP.saturating_add(1));
     let mut text = String::new();
     limited
         .read_to_string(&mut text)
-        .map_err(|e| DataError::new(format!("{}: {e}", path.display())))?;
+        .map_err(|e| DataError::new(format!("{shown}: {e}")))?;
     if text.len() as u64 > HF_TEXT_CAP {
         return Err(DataError::new(format!(
-            "{}: exceeds {HF_TEXT_CAP} byte cap",
-            path.display()
+            "{shown}: exceeds {HF_TEXT_CAP} byte cap"
         )));
     }
     Ok(text)
@@ -793,7 +810,7 @@ fn exceeds_encode_cap(len: usize, cap: u64) -> bool {
     }
 }
 
-fn refuse_decode_len(len: usize) -> Result<(), DataError> {
+pub(crate) fn refuse_decode_len(len: usize) -> Result<(), DataError> {
     if exceeds_encode_cap(len, HF_TEXT_CAP) {
         return Err(DataError::new(format!(
             "decode output of {len} bytes exceeds {HF_TEXT_CAP} byte cap"
@@ -802,7 +819,7 @@ fn refuse_decode_len(len: usize) -> Result<(), DataError> {
     Ok(())
 }
 
-fn refuse_encode_len(text: &str) -> Result<(), DataError> {
+pub(crate) fn refuse_encode_len(text: &str) -> Result<(), DataError> {
     if exceeds_encode_cap(text.len(), HF_TEXT_CAP) {
         return Err(DataError::new(format!(
             "encode input of {} bytes exceeds {HF_TEXT_CAP} byte cap",
