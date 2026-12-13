@@ -1906,11 +1906,7 @@ pub(crate) fn scale_heads_append(attn: &[f32], gates: &[f32], head_dim: usize, d
 /// Two `write_chunk` calls may run at once only on different chunks.
 #[cfg(all(feature = "accelerate", target_os = "macos"))]
 pub struct NegAbsExp {
-    data: Vec<f32>,
-    ptr: *mut f32,
-    n: usize,
-    chunks: Vec<(usize, usize)>,
-    state: Vec<std::sync::atomic::AtomicU8>,
+    inner: ReservedF32,
 }
 
 #[cfg(all(feature = "accelerate", target_os = "macos"))]
@@ -1924,38 +1920,8 @@ impl NegAbsExp {
     /// [`SimdError::ReserveFailed`] when the allocation cannot be reserved;
     /// nothing is stored.
     pub fn try_new(n: usize, chunks: &[(usize, usize)]) -> Result<Self, SimdError> {
-        let mut at = 0usize;
-        for &(start, len) in chunks {
-            if start != at {
-                return Err(SimdError::OutputLength {
-                    output: at,
-                    expected: n,
-                });
-            }
-            at = at
-                .checked_add(len)
-                .ok_or(SimdError::LengthTooLarge { len })?;
-        }
-        if at != n {
-            return Err(SimdError::OutputLength {
-                output: at,
-                expected: n,
-            });
-        }
-        let mut data = Vec::new();
-        if data.try_reserve_exact(n).is_err() {
-            return Err(SimdError::ReserveFailed { len: n });
-        }
-        let ptr = data.as_mut_ptr();
-        let state = (0..chunks.len())
-            .map(|_| std::sync::atomic::AtomicU8::new(0))
-            .collect();
         Ok(Self {
-            data,
-            ptr,
-            n,
-            chunks: chunks.to_vec(),
-            state,
+            inner: ReservedF32::try_new(n, chunks)?,
         })
     }
 
@@ -1974,27 +1940,17 @@ impl NegAbsExp {
         F: FnOnce(&mut [f32]) -> bool,
     {
         use std::sync::atomic::Ordering;
-        let Some(&(start, len)) = self.chunks.get(index) else {
-            return Err(SimdError::OutputLength {
-                output: index,
-                expected: self.chunks.len(),
-            });
-        };
+        let len = self.inner.chunk_len(index)?;
         if src.len() != len {
             return Err(SimdError::OutputLength {
                 output: src.len(),
                 expected: len,
             });
         }
-        if chunk_overlaps(src.as_ptr(), src.len(), self.ptr, self.n) {
+        if chunk_overlaps(src.as_ptr(), src.len(), self.inner.ptr, self.inner.n) {
             return Err(SimdError::OverlappingOutput);
         }
-        if self.state[index]
-            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
-        {
-            return Err(SimdError::OverlappingOutput);
-        }
+        let (start, len) = self.inner.claim(index)?;
         if len > 0 {
             // SAFETY: this chunk was claimed, so no other call writes it.
             // `start..start+len` lies inside the `n`-element allocation.
@@ -2002,7 +1958,7 @@ impl NegAbsExp {
             // reads those stores and writes `exp` over every lane. `finish`
             // runs only after that. The pointer is not kept.
             let finite = unsafe {
-                let p = self.ptr.add(start);
+                let p = self.inner.ptr.add(start);
                 for (i, &v) in src.iter().enumerate() {
                     p.add(i).write(-v.abs());
                 }
@@ -2015,13 +1971,13 @@ impl NegAbsExp {
                 }
                 finish(std::slice::from_raw_parts_mut(p, len))
             };
-            self.state[index].store(2, Ordering::Release);
+            self.inner.state[index].store(2, Ordering::Release);
             Ok(finite)
         } else {
-            // SAFETY: length 0. The slice is not dereferenced. `self.ptr` is
-            // the allocation's base, which is non-null and aligned.
-            let finite = unsafe { finish(std::slice::from_raw_parts_mut(self.ptr, 0)) };
-            self.state[index].store(2, Ordering::Release);
+            // SAFETY: length 0. The slice is not dereferenced. `self.inner.ptr`
+            // is the allocation's base, which is non-null and aligned.
+            let finite = unsafe { finish(std::slice::from_raw_parts_mut(self.inner.ptr, 0)) };
+            self.inner.state[index].store(2, Ordering::Release);
             Ok(finite)
         }
     }
@@ -2029,36 +1985,10 @@ impl NegAbsExp {
     /// The filled vector, or [`SimdError::Incomplete`] if a chunk was not stored.
     ///
     /// On `Err` the allocation is dropped with length 0.
-    pub fn into_vec(mut self) -> Result<Vec<f32>, SimdError> {
-        use std::sync::atomic::Ordering;
-        let done = self
-            .state
-            .iter()
-            .filter(|s| s.load(Ordering::Acquire) == 2)
-            .count();
-        if done != self.state.len() {
-            return Err(SimdError::Incomplete {
-                done,
-                expected: self.state.len(),
-            });
-        }
-        // SAFETY: every chunk stored `exp` into each of its lanes before
-        // `finish` ran, and the chunks cover `0..n` without gaps. `finish`
-        // only wrote initialized `f32`s. `capacity >= n`. `f32` has no drop.
-        unsafe { self.data.set_len(self.n) };
-        Ok(std::mem::take(&mut self.data))
+    pub fn into_vec(self) -> Result<Vec<f32>, SimdError> {
+        self.inner.into_vec()
     }
 }
-
-// SAFETY: `ptr` addresses `data`'s heap allocation. `data.len()` stays 0
-// until `into_vec`, so `Drop` does not read those lanes. `write_chunk`
-// claims its chunk before storing, and the chunks do not overlap, so
-// concurrent calls do not alias. The `Vec` header is not mutated until
-// `into_vec` takes `self`.
-#[cfg(all(feature = "accelerate", target_os = "macos"))]
-unsafe impl Send for NegAbsExp {}
-#[cfg(all(feature = "accelerate", target_os = "macos"))]
-unsafe impl Sync for NegAbsExp {}
 
 #[cfg(all(feature = "accelerate", target_os = "macos"))]
 fn chunk_overlaps(a: *const f32, a_len: usize, b: *mut f32, b_len: usize) -> bool {
@@ -2331,11 +2261,11 @@ impl ReservedF32 {
                 expected: self.state.len(),
             });
         }
-        // SAFETY: every chunk is marked 2, and `write_chunk` and
-        // `write_chunk_map` and `write_chunk_pair_map` mark a chunk only after their own loop stored
-        // an `f32` into each of its lanes. The chunks cover `0..n` without
-        // gaps. `capacity >= n`. `f32` has
-        // no drop. `set_len` is the `assume_init` of those lanes.
+        // SAFETY: every chunk is marked 2, and every writer (`write_chunk`,
+        // `write_chunk_map`, `write_chunk_pair_map`, and `NegAbsExp::write_chunk`
+        // on macOS) marks a chunk only after storing an `f32` into each of its
+        // lanes. The chunks cover `0..n` without gaps. `capacity >= n`. `f32`
+        // has no drop. `set_len` is the `assume_init` of those lanes.
         unsafe { self.data.set_len(self.n) };
         Ok(std::mem::take(&mut self.data))
     }
