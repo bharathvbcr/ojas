@@ -14,4 +14,5 @@ ojas-io = { path = "../ojas-io" }
 
 [dev-dependencies]
 ojas-cpu = { path = "../ojas-cpu" }
+ojas-test-support = { path = "../ojas-test-support" }
 ojas-wgpu = { path = "../ojas-wgpu" }

@@ -716,6 +716,7 @@ dependencies = [
  "ojas-core",
  "ojas-cpu",
  "ojas-io",
+ "ojas-test-support",
  "ojas-wgpu",
 ]
 

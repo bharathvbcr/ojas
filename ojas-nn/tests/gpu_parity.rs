@@ -9,15 +9,17 @@ use ojas_nn::{
     AdamW, Dropout, Eval, Gelu, GroupNorm, LayerNorm, Linear, LrSchedule, Module, ParamStore,
     RmsNorm, Sequential, Silu, Trainer, TrainerConfig,
 };
+use ojas_test_support::skip::{open_or_skip, Gpu};
 use ojas_wgpu::WgpuBackend;
 
 fn try_wgpu(bytes: u64) -> Option<(Budget, Arc<WgpuBackend>)> {
     let budget = Budget::new(bytes);
-    match WgpuBackend::open(budget.clone()) {
-        Ok(b) => Some((budget, Arc::new(b))),
-        Err(_) if std::env::var("OJAS_ALLOW_NO_GPU").ok().as_deref() == Some("1") => None,
-        Err(e) => panic!("WgpuBackend::open failed: {e}"),
-    }
+    let backend = open_or_skip(
+        Gpu::Wgpu,
+        "WgpuBackend::open",
+        WgpuBackend::open(budget.clone()),
+    )?;
+    Some((budget, Arc::new(backend)))
 }
 
 fn grad_tensor(g: Grad<&Tensor>) -> &Tensor {
