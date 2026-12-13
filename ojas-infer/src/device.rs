@@ -121,13 +121,13 @@ impl HostTraffic {
         Ok(u64::try_from(n).unwrap_or(u64::MAX))
     }
 
-    fn upload(&mut self, t: &Tensor) -> Result<(), OjasError> {
+    pub(crate) fn upload(&mut self, t: &Tensor) -> Result<(), OjasError> {
         self.uploads = self.uploads.saturating_add(1);
         self.upload_bytes = self.upload_bytes.saturating_add(Self::bytes(t)?);
         Ok(())
     }
 
-    fn readback(&mut self, t: &Tensor) -> Result<(), OjasError> {
+    pub(crate) fn readback(&mut self, t: &Tensor) -> Result<(), OjasError> {
         self.readbacks = self.readbacks.saturating_add(1);
         self.readback_bytes = self.readback_bytes.saturating_add(Self::bytes(t)?);
         Ok(())
