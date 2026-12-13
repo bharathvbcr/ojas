@@ -1007,15 +1007,24 @@ func TestPkgconfigNamesAppleFrameworks(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(string(debug), "target/debug") || !strings.Contains(string(release), "target/release") {
-		t.Fatal("pc files do not name distinct profiles")
+	if !strings.Contains(string(debug), "target/gusset-stage/debug") || !strings.Contains(string(release), "target/gusset-stage/release") {
+		t.Fatal("pc files do not name distinct bitcode-stripped profiles")
 	}
 	linux, err := os.ReadFile("linux/gusset.pc")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(string(linux), "-framework") || !strings.Contains(string(linux), "target/debug") || !strings.Contains(string(linux), "-lgusset") {
-		t.Fatalf("linux/gusset.pc must link target/debug libgusset without Apple frameworks:\n%s", linux)
+	if strings.Contains(string(linux), "-framework") || !strings.Contains(string(linux), "target/gusset-stage/debug") || !strings.Contains(string(linux), "-lgusset") {
+		t.Fatalf("linux/gusset.pc must link target/gusset-stage/debug libgusset without Apple frameworks:\n%s", linux)
+	}
+	for _, path := range []string{"gusset.pc", "release/gusset.pc", "linux/gusset.pc", "linux/release/gusset.pc"} {
+		body, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(body), "devtools/gusset") {
+			t.Fatalf("%s still references sibling devtools/gusset:\n%s", path, body)
+		}
 	}
 }
 

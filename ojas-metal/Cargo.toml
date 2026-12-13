@@ -18,8 +18,9 @@ ojas-core = { path = "../ojas-core" }
 ojas-device = { path = "../ojas-device" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
-# Sibling checkout: ojas and tessl sit side by side.
-tessl = { path = "../../tessl", optional = true }
+# Pinned remote dependency (macOS-only, optional); switches to a crates.io
+# version once tessl releases on top of published ojas-core and ojas-io.
+tessl = { git = "https://github.com/bharathvbcr/tessl", rev = "61b7229f1d1bbc6cebbe1541c83ef55c31ff50fe", optional = true }
 
 [dev-dependencies]
 ojas-cpu = { path = "../ojas-cpu" }

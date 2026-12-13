@@ -1,0 +1,9 @@
+prefix=${pcfiledir}/../../..
+libdir=${prefix}/target/gusset-stage/release
+includedir=${pcfiledir}/../../include
+
+Name: gusset
+Description: ojas umbrella staticlib (libgusset.a), Linux, release profile
+Version: 0.0.3
+Libs: -L${libdir} -lgusset -lgcc_s -lutil -lrt -lpthread -lm -ldl -lc
+Cflags: -I${includedir}

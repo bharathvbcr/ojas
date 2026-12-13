@@ -1,6 +1,7 @@
 package ojas
 
 /*
+#cgo CFLAGS: -I${SRCDIR}/include
 #cgo noescape ojas_engine_init
 #cgo nocallback ojas_engine_init
 #cgo noescape ojas_engine_reset
@@ -11,13 +12,7 @@ package ojas
 #cgo nocallback ojas_take_last_error
 #cgo noescape ojas_set_heap_ceiling
 #cgo nocallback ojas_set_heap_ceiling
-#include <stddef.h>
-#include <stdint.h>
-int ojas_engine_init(void);
-void ojas_engine_reset(void);
-int ojas_set_model_root(const unsigned char *ptr, size_t len);
-size_t ojas_take_last_error(unsigned char *dst, size_t cap);
-uint64_t ojas_set_heap_ceiling(uint64_t bytes);
+#include "ojas_engine.h"
 */
 import "C"
 

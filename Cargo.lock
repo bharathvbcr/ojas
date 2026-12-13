@@ -238,6 +238,7 @@ dependencies = [
 [[package]]
 name = "gusset"
 version = "0.0.3"
+source = "git+https://github.com/bharathvbcr/gusset?rev=4bf426aeaa18a3f70908b87f7385835be553bd9a#4bf426aeaa18a3f70908b87f7385835be553bd9a"
 dependencies = [
  "libc",
  "static_assertions",
@@ -1041,6 +1042,7 @@ dependencies = [
 [[package]]
 name = "tessl"
 version = "0.2.0"
+source = "git+https://github.com/bharathvbcr/tessl?rev=61b7229f1d1bbc6cebbe1541c83ef55c31ff50fe#61b7229f1d1bbc6cebbe1541c83ef55c31ff50fe"
 dependencies = [
  "block2",
  "dispatch2",
