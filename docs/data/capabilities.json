@@ -32,7 +32,7 @@
       },
       "metal": {
         "crate": "ojas-metal",
-        "implemented": 120,
+        "implemented": 125,
         "refusing_defaults": [
           "div_backward",
           "div_forward",
@@ -57,7 +57,6 @@
           "sub_forward"
         ],
         "trait_defaults": [
-          "adamw_step_scaled",
           "autocast_mode",
           "autocast_region",
           "div_backward",
@@ -72,16 +71,12 @@
           "l1_loss_backward",
           "l1_loss_forward",
           "linear_accumulate",
-          "linear_q_backward_input",
-          "linear_q_forward",
           "log_backward",
           "log_forward",
           "mse_loss_backward",
           "mse_loss_forward",
-          "native_bf16_compute",
           "pow_backward",
           "pow_forward",
-          "scan_f32_grads",
           "sqrt_backward",
           "sqrt_forward",
           "sub_backward",
@@ -90,9 +85,8 @@
       },
       "wgpu": {
         "crate": "ojas-wgpu",
-        "implemented": 114,
+        "implemented": 119,
         "refusing_defaults": [
-          "dequant_affine_bf16",
           "div_backward",
           "div_forward",
           "dropout_backward",
@@ -116,11 +110,9 @@
           "sub_forward"
         ],
         "trait_defaults": [
-          "adamw_step_scaled",
           "autocast_mode",
           "autocast_region",
           "causal_sdpa_backward_recompute",
-          "dequant_affine_bf16",
           "div_backward",
           "div_forward",
           "dropout_backward",
@@ -135,8 +127,6 @@
           "linear_accumulate",
           "linear_backward_input",
           "linear_backward_weight",
-          "linear_q_backward_input",
-          "linear_q_forward",
           "log_backward",
           "log_forward",
           "mse_loss_backward",
@@ -145,7 +135,6 @@
           "pow_backward",
           "pow_forward",
           "rms_qkv_norm_forward",
-          "scan_f32_grads",
           "sqrt_backward",
           "sqrt_forward",
           "sub_backward",

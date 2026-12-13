@@ -695,3 +695,340 @@ fn seeded_host_constructors_deterministic_and_stream_independent() {
         Err(OjasError::CapacityExceeded { .. })
     ));
 }
+
+#[test]
+fn optimizers_use_scan_f32_grads_without_download() {
+    use ojas_core::GradScanSummary;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingBackend {
+        inner: CpuBackend,
+        downloads: AtomicUsize,
+        scans: AtomicUsize,
+        scan_norm_false: AtomicUsize,
+    }
+
+    impl CountingBackend {
+        fn new(budget: Budget) -> Self {
+            Self {
+                inner: CpuBackend::new(budget),
+                downloads: AtomicUsize::new(0),
+                scans: AtomicUsize::new(0),
+                scan_norm_false: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl BackendCore for CountingBackend {
+        fn id(&self) -> BackendId {
+            self.inner.id()
+        }
+        fn budget(&self) -> &Budget {
+            self.inner.budget()
+        }
+        fn download(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
+            self.downloads.fetch_add(1, Ordering::Relaxed);
+            self.inner.download(tensor)
+        }
+        fn scan_f32_grads(
+            &self,
+            tensors: &[&Tensor],
+            norm: bool,
+        ) -> Result<Vec<GradScanSummary>, OjasError> {
+            self.scans.fetch_add(1, Ordering::Relaxed);
+            if !norm {
+                self.scan_norm_false.fetch_add(1, Ordering::Relaxed);
+            }
+            self.inner.scan_f32_grads(tensors, norm)
+        }
+    }
+
+    impl BackendFloat for CountingBackend {
+        fn silu_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
+            self.inner.silu_forward(input)
+        }
+        fn silu_backward(&self, input: &Tensor, grad_output: &Tensor) -> Result<Tensor, OjasError> {
+            self.inner.silu_backward(input, grad_output)
+        }
+        fn mul_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
+            self.inner.mul_forward(a, b)
+        }
+        fn mul_backward(
+            &self,
+            a: &Tensor,
+            b: &Tensor,
+            grad_output: &Tensor,
+        ) -> Result<(Tensor, Tensor), OjasError> {
+            self.inner.mul_backward(a, b, grad_output)
+        }
+        fn residual_add_forward(&self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
+            self.inner.residual_add_forward(a, b)
+        }
+        fn residual_add_backward(
+            &self,
+            a: &Tensor,
+            b: &Tensor,
+            grad_output: &Tensor,
+        ) -> Result<(Tensor, Tensor), OjasError> {
+            self.inner.residual_add_backward(a, b, grad_output)
+        }
+        fn scale_forward(&self, input: &Tensor, scale: f32) -> Result<Tensor, OjasError> {
+            self.inner.scale_forward(input, scale)
+        }
+        fn clip_grad_norm(&self, grads: &mut [Tensor], max_norm: f32) -> Result<f32, OjasError> {
+            self.inner.clip_grad_norm(grads, max_norm)
+        }
+        fn accumulate_grad(&self, acc: &mut Tensor, grad: &Tensor) -> Result<(), OjasError> {
+            self.inner.accumulate_grad(acc, grad)
+        }
+    }
+
+    impl ojas_core::BackendInt for CountingBackend {}
+
+    impl BackendModule for CountingBackend {
+        fn embedding_forward(
+            &self,
+            table: &Tensor,
+            token_ids: &Tensor,
+        ) -> Result<Tensor, OjasError> {
+            self.inner.embedding_forward(table, token_ids)
+        }
+        fn embedding_backward(
+            &self,
+            table: &Tensor,
+            token_ids: &Tensor,
+            grad_output: &Tensor,
+        ) -> Result<Tensor, OjasError> {
+            self.inner.embedding_backward(table, token_ids, grad_output)
+        }
+        fn linear_forward(&self, input: &Tensor, weight: &Tensor) -> Result<Tensor, OjasError> {
+            self.inner.linear_forward(input, weight)
+        }
+        fn linear_backward(
+            &self,
+            input: &Tensor,
+            weight: &Tensor,
+            grad_output: &Tensor,
+        ) -> Result<(Tensor, Tensor), OjasError> {
+            self.inner.linear_backward(input, weight, grad_output)
+        }
+        fn rms_norm_forward(
+            &self,
+            input: &Tensor,
+            weight: &Tensor,
+            eps: f32,
+        ) -> Result<Tensor, OjasError> {
+            self.inner.rms_norm_forward(input, weight, eps)
+        }
+        fn rms_norm_backward(
+            &self,
+            input: &Tensor,
+            weight: &Tensor,
+            grad_output: &Tensor,
+            eps: f32,
+        ) -> Result<(Tensor, Tensor), OjasError> {
+            self.inner
+                .rms_norm_backward(input, weight, grad_output, eps)
+        }
+        fn rope_half_split_forward(
+            &self,
+            input: &Tensor,
+            cos: &Tensor,
+            sin: &Tensor,
+        ) -> Result<Tensor, OjasError> {
+            self.inner.rope_half_split_forward(input, cos, sin)
+        }
+        fn rope_half_split_backward(
+            &self,
+            grad_output: &Tensor,
+            cos: &Tensor,
+            sin: &Tensor,
+        ) -> Result<Tensor, OjasError> {
+            self.inner.rope_half_split_backward(grad_output, cos, sin)
+        }
+        fn rms_qk_norm_forward(
+            &self,
+            q: &Tensor,
+            k: &Tensor,
+            q_weight: &Tensor,
+            k_weight: &Tensor,
+            eps: f32,
+        ) -> Result<(Tensor, Tensor), OjasError> {
+            self.inner
+                .rms_qk_norm_forward(q, k, q_weight, k_weight, eps)
+        }
+        fn rms_qk_norm_backward(
+            &self,
+            q: &Tensor,
+            k: &Tensor,
+            q_weight: &Tensor,
+            k_weight: &Tensor,
+            grad_q: &Tensor,
+            grad_k: &Tensor,
+            eps: f32,
+        ) -> Result<(Tensor, Tensor, Tensor, Tensor), OjasError> {
+            self.inner
+                .rms_qk_norm_backward(q, k, q_weight, k_weight, grad_q, grad_k, eps)
+        }
+        fn causal_sdpa_forward(
+            &self,
+            q: &Tensor,
+            k: &Tensor,
+            v: &Tensor,
+            window: Option<usize>,
+        ) -> Result<(Tensor, Tensor), OjasError> {
+            self.inner.causal_sdpa_forward(q, k, v, window)
+        }
+        fn causal_sdpa_backward(
+            &self,
+            q: &Tensor,
+            k: &Tensor,
+            v: &Tensor,
+            output: &Tensor,
+            lse: &Tensor,
+            grad_output: &Tensor,
+            window: Option<usize>,
+        ) -> Result<(Tensor, Tensor, Tensor), OjasError> {
+            self.inner
+                .causal_sdpa_backward(q, k, v, output, lse, grad_output, window)
+        }
+        fn per_head_sigmoid_gate_forward(
+            &self,
+            value: &Tensor,
+            gate: &Tensor,
+            proj: &Tensor,
+            bias: &Tensor,
+        ) -> Result<Tensor, OjasError> {
+            self.inner
+                .per_head_sigmoid_gate_forward(value, gate, proj, bias)
+        }
+        fn per_head_sigmoid_gate_backward(
+            &self,
+            value: &Tensor,
+            gate: &Tensor,
+            proj: &Tensor,
+            bias: &Tensor,
+            grad_output: &Tensor,
+        ) -> Result<PerHeadGateGrad, OjasError> {
+            self.inner
+                .per_head_sigmoid_gate_backward(value, gate, proj, bias, grad_output)
+        }
+        fn value_residual_blend_forward(
+            &self,
+            v: &Tensor,
+            v0: &Tensor,
+            gate: &Tensor,
+        ) -> Result<Tensor, OjasError> {
+            self.inner.value_residual_blend_forward(v, v0, gate)
+        }
+        fn value_residual_blend_backward(
+            &self,
+            v: &Tensor,
+            v0: &Tensor,
+            gate: &Tensor,
+            grad_output: &Tensor,
+        ) -> Result<ValueResidualGrad, OjasError> {
+            self.inner
+                .value_residual_blend_backward(v, v0, gate, grad_output)
+        }
+        fn cross_entropy_mean_forward(
+            &self,
+            logits: &Tensor,
+            targets: &Tensor,
+            ignore_index: Option<u32>,
+        ) -> Result<Tensor, OjasError> {
+            self.inner
+                .cross_entropy_mean_forward(logits, targets, ignore_index)
+        }
+        fn cross_entropy_mean_backward(
+            &self,
+            logits: &Tensor,
+            targets: &Tensor,
+            ignore_index: Option<u32>,
+        ) -> Result<Tensor, OjasError> {
+            self.inner
+                .cross_entropy_mean_backward(logits, targets, ignore_index)
+        }
+        fn adamw_step(
+            &self,
+            param: &mut Tensor,
+            grad: &Tensor,
+            moment1: &mut Tensor,
+            moment2: &mut Tensor,
+            step: u64,
+            config: AdamWConfig,
+        ) -> Result<(), OjasError> {
+            self.inner
+                .adamw_step(param, grad, moment1, moment2, step, config)
+        }
+        fn muon_ns5_step(
+            &self,
+            param: &mut Tensor,
+            grad: &Tensor,
+            momentum: &mut Tensor,
+            config: MuonNs5Config,
+        ) -> Result<(), OjasError> {
+            self.inner.muon_ns5_step(param, grad, momentum, config)
+        }
+    }
+
+    let budget = Budget::new(16 * 1024 * 1024);
+    let backend = CountingBackend::new(budget.clone());
+
+    let p_adam = ojas_nn::Parameter::new(
+        "w_adam",
+        Tensor::ones(&[4, 4], DType::F32, &budget).unwrap(),
+    );
+    let p_sgd =
+        ojas_nn::Parameter::new("w_sgd", Tensor::ones(&[4, 4], DType::F32, &budget).unwrap());
+    let p_muon = ojas_nn::Parameter::new(
+        "w_muon",
+        Tensor::ones(&[4, 4], DType::F32, &budget).unwrap(),
+    );
+
+    let mut adamw = AdamW::new(
+        &backend,
+        vec![p_adam],
+        AdamWConfig::nanolab(1e-3, 0.01),
+        &budget,
+    )
+    .unwrap();
+    let mut sgd = Sgd::new(&backend, vec![p_sgd], SgdConfig::new(1e-2), &budget).unwrap();
+    let mut muon = Muon::new(
+        &backend,
+        vec![p_muon],
+        MuonNs5Config::nanolab_default(),
+        &budget,
+    )
+    .unwrap();
+
+    let g_ok = Tensor::from_f32(&[0.25; 16], &[4, 4], &budget).unwrap();
+    adamw
+        .step_with_grads(&backend, &[Some(g_ok.clone())])
+        .unwrap();
+    sgd.step_with_grads(&backend, &[Some(g_ok.clone())])
+        .unwrap();
+    muon.step_with_grads(&backend, &[Some(g_ok)]).unwrap();
+
+    assert_eq!(backend.downloads.load(Ordering::Relaxed), 0);
+    assert_eq!(backend.scans.load(Ordering::Relaxed), 3);
+    assert_eq!(backend.scan_norm_false.load(Ordering::Relaxed), 3);
+
+    // Non-finite and over-limit gradients are refused via scan_f32_grads with zero downloads.
+    let g_huge = Tensor::from_f32(&[1.0e20; 16], &[4, 4], &budget).unwrap();
+    assert!(matches!(
+        adamw.step_with_grads(&backend, &[Some(g_huge)]),
+        Err(OjasError::NonFinite { op: "AdamW::step" })
+    ));
+    let g_nan = Tensor::from_f32(&[f32::NAN; 16], &[4, 4], &budget).unwrap();
+    assert!(matches!(
+        sgd.step_with_grads(&backend, &[Some(g_nan.clone())]),
+        Err(OjasError::NonFinite { op: "Sgd::step" })
+    ));
+    assert!(matches!(
+        muon.step_with_grads(&backend, &[Some(g_nan)]),
+        Err(OjasError::NonFinite { op: "Muon::step" })
+    ));
+    assert_eq!(backend.downloads.load(Ordering::Relaxed), 0);
+    assert_eq!(backend.scans.load(Ordering::Relaxed), 6);
+}

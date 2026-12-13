@@ -4361,3 +4361,568 @@ kernel void ojas_conv1d_silu_bwd_dw(
     dw_part[(ulong)part * (ulong)dk + (ulong)col] = acc;
 }
 
+// ------------------------------------------------------ scan_f32_grads ---
+//
+// Two-stage per-tensor reduction returning 4 u32 words per tensor:
+//   [0] max_abs_bits (uint, bit-exact max of |x| over finite elements)
+//   [1] non_finite   (uint, 0 or 1)
+//   [2] sq_scaled    (float bits of sum((x * 2^-exp)^2))
+//   [3] exp_biased   (uint, exp + 128 where exp is clamped to [-120, 120])
+//
+// Scaling by the chunk's power-of-2 max exponent prevents f32 overflow on
+// large gradients (e.g. 1e25) and underflow on tiny gradients without needing
+// f64 in MSL.
+
+#define SCAN_CHUNK_ELEMS 4096u
+
+kernel void ojas_scan_f32_partial(
+    device const float *x [[buffer(0)]],
+    device uint *partials [[buffer(1)]],
+    constant uint &n [[buffer(2)]],
+    constant uint &part_base [[buffer(3)]],
+    constant uint &want_norm [[buffer(4)]],
+    uint2 tgpig [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    threadgroup uint s_max[256];
+    threadgroup uint s_nf[256];
+    threadgroup float s_sq[256];
+
+    const uint chunk = tgpig.x;
+    const uint base = chunk * SCAN_CHUNK_ELEMS;
+
+    uint local_max = 0u;
+    uint local_nf = 0u;
+    for (uint j = tid; j < SCAN_CHUNK_ELEMS; j += 256u) {
+        const uint idx = base + j;
+        if (idx < n) {
+            const uint bits = as_type<uint>(x[idx]) & 0x7fffffffu;
+            if ((bits & 0x7f800000u) == 0x7f800000u) {
+                local_nf = 1u;
+            } else if (bits > local_max) {
+                local_max = bits;
+            }
+        }
+    }
+    s_max[tid] = local_max;
+    s_nf[tid] = local_nf;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            s_max[tid] = max(s_max[tid], s_max[tid + s]);
+            s_nf[tid] |= s_nf[tid + s];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const uint tg_max = s_max[0];
+    const uint tg_nf = s_nf[0];
+    int scale_exp = 0;
+    float local_sq = 0.0f;
+
+    if (want_norm != 0u && tg_nf == 0u && tg_max != 0u) {
+        scale_exp = clamp((int)(tg_max >> 23u) - 127, -120, 120);
+        const float inv_scale = as_type<float>((uint)(127 - scale_exp) << 23u);
+        for (uint j = tid; j < SCAN_CHUNK_ELEMS; j += 256u) {
+            const uint idx = base + j;
+            if (idx < n) {
+                const float v = x[idx] * inv_scale;
+                local_sq += v * v;
+            }
+        }
+    }
+    s_sq[tid] = local_sq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            s_sq[tid] += s_sq[tid + s];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (tid == 0u) {
+        const ulong out_at = (ulong)(part_base + chunk) * 4ul;
+        partials[out_at + 0ul] = tg_max;
+        partials[out_at + 1ul] = tg_nf;
+        partials[out_at + 2ul] = as_type<uint>(s_sq[0]);
+        partials[out_at + 3ul] = (uint)(scale_exp + 128);
+    }
+}
+
+kernel void ojas_scan_f32_finish(
+    device const uint *partials [[buffer(0)]],
+    device uint *out [[buffer(1)]],
+    constant uint &part_base [[buffer(2)]],
+    constant uint &num_parts [[buffer(3)]],
+    constant uint &out_slot [[buffer(4)]],
+    constant uint &want_norm [[buffer(5)]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    threadgroup uint s_max[256];
+    threadgroup uint s_nf[256];
+    threadgroup float s_sq[256];
+
+    uint local_max = 0u;
+    uint local_nf = 0u;
+    for (uint i = tid; i < num_parts; i += 256u) {
+        const ulong at = (ulong)(part_base + i) * 4ul;
+        local_max = max(local_max, partials[at + 0ul]);
+        local_nf |= partials[at + 1ul];
+    }
+    s_max[tid] = local_max;
+    s_nf[tid] = local_nf;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            s_max[tid] = max(s_max[tid], s_max[tid + s]);
+            s_nf[tid] |= s_nf[tid + s];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const uint tg_max = s_max[0];
+    const uint tg_nf = s_nf[0];
+    int out_exp = 0;
+    float local_sq = 0.0f;
+
+    if (want_norm != 0u && tg_nf == 0u && tg_max != 0u) {
+        out_exp = clamp((int)(tg_max >> 23u) - 127, -120, 120);
+        for (uint i = tid; i < num_parts; i += 256u) {
+            const ulong at = (ulong)(part_base + i) * 4ul;
+            const float p_sq = as_type<float>(partials[at + 2ul]);
+            if (p_sq > 0.0f) {
+                const int p_exp = (int)partials[at + 3ul] - 128;
+                const int shift = 2 * (p_exp - out_exp);
+                local_sq += ldexp(p_sq, shift);
+            }
+        }
+    }
+    s_sq[tid] = local_sq;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) {
+            s_sq[tid] += s_sq[tid + s];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (tid == 0u) {
+        const ulong at = (ulong)out_slot * 4ul;
+        out[at + 0ul] = tg_max;
+        out[at + 1ul] = tg_nf;
+        out[at + 2ul] = as_type<uint>(s_sq[0]);
+        out[at + 3ul] = (uint)(out_exp + 128);
+    }
+}
+
+// -------------------------------------------------- fused linear_q ops ---
+//
+// Fused tile-dequantizing matmuls for `linear_q_forward` and
+// `linear_q_backward_input` (group size 64, 4-bit or 8-bit MLX affine).
+// Dequantizes packed U32 codes + Bf16 scales/biases into threadgroup shared
+// memory tiles (32x32) with zero full-weight allocation.
+
+inline float ojas_flush_subnormal_f32(float x)
+{
+    const uint bits = as_type<uint>(x);
+    if ((bits & 0x7f800000u) == 0u) {
+        return as_type<float>(bits & 0x80000000u);
+    }
+    return x;
+}
+
+inline float ojas_dequant_affine_elem(
+    device const uint *packed,
+    device const ushort *scales,
+    device const ushort *biases,
+    uint row,
+    uint col,
+    uint bits,
+    uint words_per_row,
+    uint groups_per_row,
+    thread bool &bad_in,
+    thread bool &bad_out)
+{
+    const ulong gidx = (ulong)row * (ulong)groups_per_row + (ulong)(col >> 6u);
+    const ushort s_bits = scales[gidx];
+    const ushort b_bits = biases[gidx];
+    if ((s_bits & 0x7f80u) == 0x7f80u || (b_bits & 0x7f80u) == 0x7f80u) {
+        bad_in = true;
+        return 0.0f;
+    }
+    const float s = ojas_flush_subnormal_f32(as_type<float>((uint)s_bits << 16u));
+    const float b = ojas_flush_subnormal_f32(as_type<float>((uint)b_bits << 16u));
+    uint code = 0u;
+    if (bits == 4u) {
+        const uint w = packed[(ulong)row * (ulong)words_per_row + (ulong)(col >> 3u)];
+        code = (w >> ((col & 7u) * 4u)) & 0xfu;
+    } else {
+        const uint w = packed[(ulong)row * (ulong)words_per_row + (ulong)(col >> 2u)];
+        code = (w >> ((col & 3u) * 8u)) & 0xffu;
+    }
+    const float val = ojas_flush_subnormal_f32(fma(s, (float)code, b));
+    if (!isfinite(val)) {
+        bad_out = true;
+        return 0.0f;
+    }
+    return ojas_bf16(val);
+}
+
+inline float ojas_load_x_maybe_bf16(device const uint *raw, ulong idx, uint is_bf16, uint bf16_first)
+{
+    if (is_bf16 != 0u) {
+        device const ushort *h = (device const ushort *)raw;
+        return as_type<float>((uint)h[bf16_first + idx] << 16u);
+    }
+    return ((device const float *)raw)[idx];
+}
+
+// Y[M, N] = X[M, K] @ dequant(W[N, K])^T
+// 256 threads per threadgroup (16x16), 32x32 output tile (2x2 per thread).
+kernel void ojas_linear_q_fwd(
+    device const uint *x_raw [[buffer(0)]],
+    device const uint *packed [[buffer(1)]],
+    device const ushort *scales [[buffer(2)]],
+    device const ushort *biases [[buffer(3)]],
+    device float *y [[buffer(4)]],
+    device atomic_uint *st [[buffer(5)]],
+    constant uint &M [[buffer(6)]],
+    constant uint &N [[buffer(7)]],
+    constant uint &K [[buffer(8)]],
+    constant uint &bits [[buffer(9)]],
+    constant uint &words_per_row [[buffer(10)]],
+    constant uint &groups_per_row [[buffer(11)]],
+    constant uint &x_bf16 [[buffer(12)]],
+    constant uint &x_first [[buffer(13)]],
+    uint2 tgpig [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    threadgroup float As[32][32];
+    threadgroup float Bs[32][32];
+
+    const uint lx = tid & 15u;
+    const uint ly = tid >> 4u;
+    const uint m0 = tgpig.y * 32u;
+    const uint n0 = tgpig.x * 32u;
+
+    float acc00 = 0.0f, acc01 = 0.0f, acc10 = 0.0f, acc11 = 0.0f;
+    bool bad_in = false;
+    bool bad_out = false;
+
+    for (uint k0 = 0u; k0 < K; k0 += 32u) {
+        // Load 32x32 tiles of X and dequantized W into threadgroup memory.
+        for (uint sub = 0u; sub < 4u; ++sub) {
+            const uint r = ly + (sub & 1u) * 16u;
+            const uint c = lx + (sub >> 1u) * 16u;
+            const uint gm = m0 + r;
+            const uint gk = k0 + c;
+            float xv = 0.0f;
+            if (gm < M && gk < K) {
+                xv = ojas_load_x_maybe_bf16(x_raw, (ulong)gm * (ulong)K + (ulong)gk, x_bf16, x_first);
+                if (!isfinite(xv)) {
+                    bad_in = true;
+                    xv = 0.0f;
+                }
+            }
+            As[r][c] = xv;
+
+            const uint gn = n0 + r;
+            float wv = 0.0f;
+            if (gn < N && gk < K) {
+                wv = ojas_dequant_affine_elem(
+                    packed, scales, biases, gn, gk, bits,
+                    words_per_row, groups_per_row, bad_in, bad_out);
+            }
+            Bs[r][c] = wv;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint kk = 0u; kk < 32u; ++kk) {
+            const float a0 = As[ly][kk];
+            const float a1 = As[ly + 16u][kk];
+            const float b0 = Bs[lx][kk];
+            const float b1 = Bs[lx + 16u][kk];
+            acc00 += a0 * b0;
+            acc01 += a0 * b1;
+            acc10 += a1 * b0;
+            acc11 += a1 * b1;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const uint r0 = m0 + ly;
+    const uint r1 = r0 + 16u;
+    const uint c0 = n0 + lx;
+    const uint c1 = c0 + 16u;
+
+    if (r0 < M && c0 < N) {
+        if (!isfinite(acc00)) bad_out = true;
+        y[(ulong)r0 * (ulong)N + (ulong)c0] = acc00;
+    }
+    if (r0 < M && c1 < N) {
+        if (!isfinite(acc01)) bad_out = true;
+        y[(ulong)r0 * (ulong)N + (ulong)c1] = acc01;
+    }
+    if (r1 < M && c0 < N) {
+        if (!isfinite(acc10)) bad_out = true;
+        y[(ulong)r1 * (ulong)N + (ulong)c0] = acc10;
+    }
+    if (r1 < M && c1 < N) {
+        if (!isfinite(acc11)) bad_out = true;
+        y[(ulong)r1 * (ulong)N + (ulong)c1] = acc11;
+    }
+
+    if (bad_in) {
+        atomic_store_explicit(&st[ST_IN], 1u, memory_order_relaxed);
+    }
+    if (bad_out) {
+        atomic_store_explicit(&st[ST_OUT], 1u, memory_order_relaxed);
+    }
+}
+
+// dX[M, K] = dY[M, N] @ dequant(W[N, K])
+// 256 threads per threadgroup (16x16), 32x32 output tile (2x2 per thread).
+kernel void ojas_linear_q_bwd_in(
+    device const uint *dy_raw [[buffer(0)]],
+    device const uint *packed [[buffer(1)]],
+    device const ushort *scales [[buffer(2)]],
+    device const ushort *biases [[buffer(3)]],
+    device float *dx [[buffer(4)]],
+    device atomic_uint *st [[buffer(5)]],
+    constant uint &M [[buffer(6)]],
+    constant uint &N [[buffer(7)]],
+    constant uint &K [[buffer(8)]],
+    constant uint &bits [[buffer(9)]],
+    constant uint &words_per_row [[buffer(10)]],
+    constant uint &groups_per_row [[buffer(11)]],
+    constant uint &dy_bf16 [[buffer(12)]],
+    constant uint &dy_first [[buffer(13)]],
+    uint2 tgpig [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    threadgroup float As[32][32];
+    threadgroup float Bs[32][32];
+
+    const uint lx = tid & 15u;
+    const uint ly = tid >> 4u;
+    const uint m0 = tgpig.y * 32u;
+    const uint k0 = tgpig.x * 32u;
+
+    float acc00 = 0.0f, acc01 = 0.0f, acc10 = 0.0f, acc11 = 0.0f;
+    bool bad_in = false;
+    bool bad_out = false;
+
+    for (uint n0 = 0u; n0 < N; n0 += 32u) {
+        for (uint sub = 0u; sub < 4u; ++sub) {
+            const uint r = ly + (sub & 1u) * 16u;
+            const uint c = lx + (sub >> 1u) * 16u;
+            const uint gm = m0 + r;
+            const uint gn_a = n0 + c;
+            float dyv = 0.0f;
+            if (gm < M && gn_a < N) {
+                dyv = ojas_load_x_maybe_bf16(dy_raw, (ulong)gm * (ulong)N + (ulong)gn_a, dy_bf16, dy_first);
+                if (!isfinite(dyv)) {
+                    bad_in = true;
+                    dyv = 0.0f;
+                }
+            }
+            As[r][c] = dyv;
+
+            const uint gn_b = n0 + r;
+            const uint gk = k0 + c;
+            float wv = 0.0f;
+            if (gn_b < N && gk < K) {
+                wv = ojas_dequant_affine_elem(
+                    packed, scales, biases, gn_b, gk, bits,
+                    words_per_row, groups_per_row, bad_in, bad_out);
+            }
+            Bs[r][c] = wv;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint nn = 0u; nn < 32u; ++nn) {
+            const float a0 = As[ly][nn];
+            const float a1 = As[ly + 16u][nn];
+            const float b0 = Bs[nn][lx];
+            const float b1 = Bs[nn][lx + 16u];
+            acc00 += a0 * b0;
+            acc01 += a0 * b1;
+            acc10 += a1 * b0;
+            acc11 += a1 * b1;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const uint r0 = m0 + ly;
+    const uint r1 = r0 + 16u;
+    const uint c0 = k0 + lx;
+    const uint c1 = c0 + 16u;
+
+    if (r0 < M && c0 < K) {
+        if (!isfinite(acc00)) bad_out = true;
+        dx[(ulong)r0 * (ulong)K + (ulong)c0] = acc00;
+    }
+    if (r0 < M && c1 < K) {
+        if (!isfinite(acc01)) bad_out = true;
+        dx[(ulong)r0 * (ulong)K + (ulong)c1] = acc01;
+    }
+    if (r1 < M && c0 < K) {
+        if (!isfinite(acc10)) bad_out = true;
+        dx[(ulong)r1 * (ulong)K + (ulong)c0] = acc10;
+    }
+    if (r1 < M && c1 < K) {
+        if (!isfinite(acc11)) bad_out = true;
+        dx[(ulong)r1 * (ulong)K + (ulong)c1] = acc11;
+    }
+
+    if (bad_in) {
+        atomic_store_explicit(&st[ST_IN], 1u, memory_order_relaxed);
+    }
+    if (bad_out) {
+        atomic_store_explicit(&st[ST_OUT], 1u, memory_order_relaxed);
+    }
+}
+
+// ----------------------------------------- native bf16-input causal SDPA ---
+//
+// Reads Q, K, V directly from 2-byte Bf16 buffers (widening in registers to
+// f32) with f32 accumulation and online softmax, avoiding any F32 widening
+// scratch allocation when `native_bf16_compute()` is true.
+
+kernel void ojas_attn_fwd_bf16_in(
+    device const ushort *Q [[buffer(0)]],
+    device const ushort *K [[buffer(1)]],
+    device const ushort *V [[buffer(2)]],
+    device float *O [[buffer(3)]],
+    device float *LSE [[buffer(4)]],
+    device atomic_uint *st [[buffer(5)]],
+    constant uint &T [[buffer(6)]],
+    constant uint &D [[buffer(7)]],
+    constant uint &rep [[buffer(8)]],
+    constant uint &W [[buffer(9)]],
+    constant float &scale [[buffer(10)]],
+    constant uint &q_first [[buffer(11)]],
+    constant uint &k_first [[buffer(12)]],
+    constant uint &v_first [[buffer(13)]],
+    uint2 tgpig [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]])
+{
+    threadgroup float S[ATT_BQ * ATT_FWD_BK];
+    threadgroup float m_row[ATT_BQ];
+    threadgroup float l_row[ATT_BQ];
+    threadgroup float a_row[ATT_BQ];
+
+    const uint q0 = tgpig.x * (uint)ATT_BQ;
+    if (q0 >= T) { return; }
+    const uint nq = min((uint)ATT_BQ, T - q0);
+    const uint bh = tgpig.y;
+    const ulong base = (ulong)bh * T * D;
+    const ulong kv_base = (ulong)(bh / rep) * T * D;
+    const uint t_end = q0 + nq;
+
+    const uint r = tid / (uint)ATT_TPR;
+    const uint c0 = (tid % (uint)ATT_TPR) * (uint)ATT_FWD_CPR;
+    const bool row_live = r < nq;
+    const uint qi = q0 + r;
+    bool bad = false;
+
+    if (tid < (uint)ATT_BQ) {
+        m_row[tid] = -INFINITY;
+        l_row[tid] = 0.0f;
+    }
+    for (uint e = tid; e < nq * D; e += (uint)ATT_THREADS) {
+        const uint rr = e / D;
+        const uint d = e % D;
+        O[base + (ulong)(q0 + rr) * D + d] = 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint kb = attn_first_key(q0, W, ATT_FWD_BK); kb < t_end; kb += (uint)ATT_FWD_BK) {
+        for (uint idx = tid; idx < (uint)(ATT_BQ * ATT_FWD_BK); idx += (uint)ATT_THREADS) {
+            const uint rr = idx / (uint)ATT_FWD_BK;
+            const uint cc = idx % (uint)ATT_FWD_BK;
+            const uint qq = q0 + rr;
+            const uint kk = kb + cc;
+            float acc = 0.0f;
+            if (qq < T && kk < T) {
+                const ulong q_off = (ulong)q_first + base + (ulong)qq * D;
+                const ulong k_off = (ulong)k_first + kv_base + (ulong)kk * D;
+                for (uint d = 0u; d < D; ++d) {
+                    const float qv = as_type<float>((uint)Q[q_off + d] << 16u);
+                    const float kv = as_type<float>((uint)K[k_off + d] << 16u);
+                    acc += qv * kv;
+                }
+            }
+            S[idx] = acc;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float s[ATT_FWD_CPR];
+        float mx = -INFINITY;
+        for (uint c = 0u; c < (uint)ATT_FWD_CPR; ++c) {
+            const uint kj = kb + c0 + c;
+            const bool live = row_live && attn_live(qi, kj, W);
+            const float v = S[r * ATT_FWD_BK + c0 + c] * scale;
+            const bool ok = live && isfinite(v);
+            bad = bad || (live && !ok);
+            s[c] = ok ? v : -INFINITY;
+            mx = max(mx, s[c]);
+        }
+        mx = max(mx, simd_shuffle_xor(mx, 1));
+        mx = max(mx, simd_shuffle_xor(mx, 2));
+        const float m_old = m_row[r];
+        const float m_new = max(m_old, mx);
+        const float alpha = (m_old == -INFINITY) ? 0.0f : precise::exp(m_old - m_new);
+        float ls = 0.0f;
+        for (uint c = 0u; c < (uint)ATT_FWD_CPR; ++c) {
+            const float p = (s[c] == -INFINITY) ? 0.0f : precise::exp(s[c] - m_new);
+            S[r * ATT_FWD_BK + c0 + c] = p;
+            ls += p;
+        }
+        ls += simd_shuffle_xor(ls, 1);
+        ls += simd_shuffle_xor(ls, 2);
+        if ((tid % (uint)ATT_TPR) == 0u && row_live) {
+            m_row[r] = m_new;
+            l_row[r] = l_row[r] * alpha + ls;
+            a_row[r] = alpha;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint e = tid; e < nq * D; e += (uint)ATT_THREADS) {
+            const uint rr = e / D;
+            const uint d = e % D;
+            float acc = O[base + (ulong)(q0 + rr) * D + d] * a_row[rr];
+            const uint kend = min((uint)ATT_FWD_BK, T - kb);
+            for (uint c = 0u; c < kend; ++c) {
+                const float p = S[rr * ATT_FWD_BK + c];
+                const float vv = as_type<float>((uint)V[(ulong)v_first + kv_base + (ulong)(kb + c) * D + d] << 16u);
+                acc += p * vv;
+            }
+            O[base + (ulong)(q0 + rr) * D + d] = acc;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    for (uint e = tid; e < nq * D; e += (uint)ATT_THREADS) {
+        const uint rr = e / D;
+        const uint d = e % D;
+        const float inv_l = precise::divide(1.0f, l_row[rr]);
+        const float ov = O[base + (ulong)(q0 + rr) * D + d] * inv_l;
+        if (!isfinite(ov)) { bad = true; }
+        O[base + (ulong)(q0 + rr) * D + d] = ov;
+    }
+    if (tid < nq) {
+        const float lv = m_row[tid] + precise::log(l_row[tid]);
+        if (!isfinite(lv)) { bad = true; }
+        LSE[(ulong)bh * T + (ulong)(q0 + tid)] = lv;
+    }
+    if (bad) {
+        atomic_store_explicit(&st[ST_OUT], 1u, memory_order_relaxed);
+    }
+}
+
+

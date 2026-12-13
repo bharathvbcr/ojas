@@ -445,6 +445,19 @@ pub(crate) fn cached_attn_part(rows: usize, span: usize, d: usize) -> Option<usi
     }
 }
 
+/// Elements per workgroup chunk in `ojas_scan_f32_partial`.
+pub(crate) const SCAN_CHUNK_ELEMS: usize = 4096;
+
+/// One entry in a batched transactional AdamW step ([`Cmd::AdamWBatch`]).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct AdamWBatchItem {
+    pub p: Arg,
+    pub g: Arg,
+    pub m: Arg,
+    pub v: Arg,
+    pub scalars: [f32; 8],
+}
+
 /// A buffer the device thread allocated for an op output.
 #[derive(Debug)]
 pub(crate) struct NewBuf {
@@ -1784,6 +1797,79 @@ pub(crate) enum Cmd {
         rows: u32,
         cols: u32,
     },
+    /// On-device gradient bank scan (`scan_f32_grads`): reduces each F32 tensor
+    /// on the GPU and returns only compact per-tensor summaries.
+    ScanF32Grads {
+        grads: Vec<Arg>,
+        norm: bool,
+    },
+    /// Batched transactional AdamW step with fused `grad_scale` (also used by
+    /// `adamw_step_scaled` with a single item so the op name is preserved).
+    AdamWBatch {
+        op: &'static str,
+        items: Vec<AdamWBatchItem>,
+    },
+    /// Fused tile-dequantizing `linear_q_forward`: zero full-weight allocation.
+    LinearQFwd {
+        x: Arg,
+        x_bf16: bool,
+        packed: Arg,
+        scales: Arg,
+        biases: Arg,
+        bits: ojas_core::AffineBits,
+        rows: u32,
+        nout: u32,
+        kin: u32,
+    },
+    /// Fused tile-dequantizing `linear_q_backward_input`: zero full-weight allocation.
+    LinearQBwdIn {
+        x: Arg,
+        x_bf16: bool,
+        dy: Arg,
+        dy_bf16: bool,
+        packed: Arg,
+        scales: Arg,
+        biases: Arg,
+        bits: ojas_core::AffineBits,
+        rows: u32,
+        nout: u32,
+        kin: u32,
+    },
+    /// Native bf16-operand `linear_forward` / `linear_bias_forward` on
+    /// tessl's `GemmOperands::Bf16` lane without F32 widening scratch.
+    LinearBf16 {
+        x: Arg,
+        x_bf16: bool,
+        w: Arg,
+        w_bf16: bool,
+        bias: Option<Arg>,
+        rows: usize,
+        kin: usize,
+        nout: usize,
+    },
+    /// Native bf16-operand `linear_backward*` on tessl's `GemmOperands::Bf16`
+    /// lane without F32 widening scratch.
+    LinearBwdBf16 {
+        op: &'static str,
+        x: Arg,
+        x_bf16: bool,
+        w: Option<(Arg, bool)>,
+        gy: Arg,
+        gy_bf16: bool,
+        rows: usize,
+        kin: usize,
+        nout: usize,
+        want_gx: bool,
+        want_gw: bool,
+    },
+    /// Native bf16-input causal SDPA forward (`ojas_attn_fwd_bf16_in`) without
+    /// F32 widening scratch.
+    SdpaBf16 {
+        q: Arg,
+        k: Arg,
+        v: Arg,
+        geom: SdpaGeom,
+    },
 }
 
 #[derive(Debug)]
@@ -1793,6 +1879,7 @@ pub(crate) enum Reply {
     Lent(LendOutcome),
     Sourced(SourceOutcome),
     Norm(f32),
+    ScanSummaries(Vec<ojas_core::GradScanSummary>),
     Memory(crate::MetalMemory),
     Done,
     Trimmed(u64),

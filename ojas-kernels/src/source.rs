@@ -48,6 +48,7 @@ const HYBRID: &str = include_str!("wgsl/hybrid.wgsl");
 const GDN: &str = include_str!("wgsl/gdn.wgsl");
 const GENERAL_ATTENTION: &str = include_str!("wgsl/general_attention.wgsl");
 const SPATIAL: &str = include_str!("wgsl/spatial.wgsl");
+const QUANT: &str = include_str!("wgsl/quant.wgsl");
 
 /// Most gradients one multi-tensor norm or scale dispatch binds.
 pub const CLIP_MAX_SLOTS: u32 = 16;
@@ -124,6 +125,8 @@ pub enum WgslModule {
     GeneralAttention,
     /// Spatial (2D vision + interleaved RoPE) kernels, gather-only backwards.
     Spatial,
+    /// MLX affine BF16 dequantisation and fused tile-dequantising linear ops.
+    Quant,
 }
 
 /// The multi-tensor clip template with `k` gradient bindings of each kind.
@@ -498,6 +501,7 @@ pub fn wgsl_module(module: WgslModule) -> Result<String, OjasError> {
             src.push_str(TREE);
             src.push_str(SPATIAL);
         }
+        WgslModule::Quant => src.push_str(QUANT),
     }
     Ok(src)
 }

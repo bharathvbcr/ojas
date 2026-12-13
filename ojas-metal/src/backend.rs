@@ -134,9 +134,10 @@ use crate::layout::{CONV1D_BWD_ROWS, CONV1D_WIDTHS, GATED_RMS_BWD_MAX_DIM, GATED
 use crate::link::Conv2dTensorOps;
 use crate::link::{
     cached_attn_origin, cached_attn_part, check_mem_cap, check_overlap_dispatches, copied_at,
-    metal_err, norm_chunks, rms_w_chunks, Arg, AttnExtra, AttnGeom, BilinearGeom, Cmd, Conv1dGeom,
-    ConvGeom, EmbedRows, EncAttnGeom, GdnArgs, GroupNormGeom, Lane, LceGeom, Link, ReadAs, Reply,
-    Res, RmsSide, RopeMode, SdpaGeom, UploadCounts, WaitCounts, Waits, SQ_OUT_WORDS,
+    metal_err, norm_chunks, rms_w_chunks, AdamWBatchItem, Arg, AttnExtra, AttnGeom, BilinearGeom,
+    Cmd, Conv1dGeom, ConvGeom, EmbedRows, EncAttnGeom, GdnArgs, GroupNormGeom, Lane, LceGeom, Link,
+    ReadAs, Reply, Res, RmsSide, RopeMode, SdpaGeom, UploadCounts, WaitCounts, Waits,
+    SCAN_CHUNK_ELEMS, SQ_OUT_WORDS,
 };
 use crate::permute;
 
@@ -3058,6 +3059,44 @@ impl BackendCore for MetalBackend {
         true
     }
 
+    fn native_bf16_compute(&self) -> bool {
+        self.numerics != Numerics::Exact && !self.bf16_accumulation() && self.has_tensorops()
+    }
+
+    fn scan_f32_grads(
+        &self,
+        tensors: &[&Tensor],
+        norm: bool,
+    ) -> Result<Vec<ojas_core::GradScanSummary>, OjasError> {
+        const OP: &str = "scan_f32_grads";
+        if tensors.is_empty() {
+            self.sync()?;
+            return Ok(Vec::new());
+        }
+        let mut grads = Vec::with_capacity(tensors.len());
+        let mut total_chunks: usize = 0;
+        for t in tensors {
+            let a = self.f32(OP, t)?;
+            if a.n > 0 {
+                let chunks = a.n.div_ceil(SCAN_CHUNK_ELEMS);
+                total_chunks = total_chunks
+                    .checked_add(chunks)
+                    .ok_or_else(|| overflow(OP))?;
+            }
+            grads.push(a);
+        }
+        let part_words = total_chunks
+            .max(1)
+            .checked_mul(4)
+            .ok_or_else(|| overflow(OP))?;
+        let out_words = grads.len().checked_mul(4).ok_or_else(|| overflow(OP))?;
+        let _scratch = self.reserve(OP, plus(OP, part_words, out_words)?)?;
+        match self.link.call(Cmd::ScanF32Grads { grads, norm })? {
+            Reply::ScanSummaries(s) => Ok(s),
+            other => Err(metal_err(format!("{OP}: device returned {other:?}"))),
+        }
+    }
+
     /// Rounded on the device. A host tensor is [`OjasError::Placement`], as
     /// for every Metal op; nothing is downloaded.
     fn to_bf16(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
@@ -3580,6 +3619,47 @@ impl BackendFloat for MetalBackend {
         *grad = self.mul_forward(grad, &full)?;
         Ok(())
     }
+
+    fn adamw_step_scaled(
+        &self,
+        param: &mut Tensor,
+        grad: &Tensor,
+        moment1: &mut Tensor,
+        moment2: &mut Tensor,
+        step: u64,
+        config: AdamWConfig,
+        grad_scale: f32,
+    ) -> Result<(), OjasError> {
+        const OP: &str = "adamw_step_scaled";
+        adamw_step_dims(param, grad, moment1, moment2)?;
+        if !grad_scale.is_finite() {
+            return Err(OjasError::NonFinite { op: OP });
+        }
+        let (p, g, m, v) = (
+            self.f32(OP, param)?,
+            self.f32(OP, grad)?,
+            self.f32(OP, moment1)?,
+            self.f32(OP, moment2)?,
+        );
+        let w = AdamWScalars::new(config, step)?.f32_words(OP)?;
+        let scalars = [w[0], w[1], w[2], w[3], w[4], w[5], w[6], grad_scale];
+        self.unique(OP, param)?;
+        self.unique(OP, moment1)?;
+        self.unique(OP, moment2)?;
+        match self.link.call(Cmd::AdamWBatch {
+            op: OP,
+            items: vec![AdamWBatchItem {
+                p,
+                g,
+                m,
+                v,
+                scalars,
+            }],
+        })? {
+            Reply::Done => Ok(()),
+            other => Err(metal_err(format!("{OP}: device returned {other:?}"))),
+        }
+    }
 }
 
 impl BackendInt for MetalBackend {
@@ -3740,10 +3820,41 @@ impl BackendModule for MetalBackend {
         let dims = linear_forward_dims(input, weight)?;
         gemm_operands_fit(OP, dims.rows, dims.in_features, dims.out_features)?;
         let lane = self.lane_of(input, weight);
+        u32_dim(OP, product(OP, &dims.out_shape)?)?;
+        let x_bf16 = input.dtype() == DType::Bf16;
+        let w_bf16 = weight.dtype() == DType::Bf16;
+        if lane == Lane::Bf16 && (x_bf16 || w_bf16) {
+            let x = self.arg(OP, input, input.dtype())?;
+            let w = self.arg(OP, weight, weight.dtype())?;
+            let scratch = plus(
+                OP,
+                copied_elems(OP, ReadAs::Matrix, &[x, w])?,
+                lane_copies(
+                    OP,
+                    lane,
+                    if x_bf16 { 0 } else { x.n },
+                    if w_bf16 { 0 } else { w.n },
+                )?,
+            )?;
+            return self.one(
+                OP,
+                &dims.out_shape,
+                scratch,
+                Cmd::LinearBf16 {
+                    x,
+                    x_bf16,
+                    w,
+                    w_bf16,
+                    bias: None,
+                    rows: dims.rows,
+                    kin: dims.in_features,
+                    nout: dims.out_features,
+                },
+            );
+        }
         let (input, weight) = (self.widened(input)?, self.widened(weight)?);
         let x = self.f32(OP, &input)?;
         let w = self.f32(OP, &weight)?;
-        u32_dim(OP, product(OP, &dims.out_shape)?)?;
         let scratch = plus(
             OP,
             copied_elems(OP, ReadAs::Matrix, &[x, w])?,
@@ -3775,6 +3886,57 @@ impl BackendModule for MetalBackend {
         gemm_operands_fit(OP, dims.rows, dims.in_features, dims.out_features)?;
         let gx_lane = self.lane_of(grad_output, weight);
         let gw_lane = self.lane_of(grad_output, input);
+        let x_bf16 = input.dtype() == DType::Bf16;
+        let w_bf16 = weight.dtype() == DType::Bf16;
+        let gy_bf16 = grad_output.dtype() == DType::Bf16;
+        if gx_lane == Lane::Bf16 && gw_lane == Lane::Bf16 && (x_bf16 || w_bf16 || gy_bf16) {
+            let x = self.arg(OP, input, input.dtype())?;
+            let w = self.arg(OP, weight, weight.dtype())?;
+            let gy = self.arg(OP, grad_output, grad_output.dtype())?;
+            let copies = plus(
+                OP,
+                copied_elems(OP, ReadAs::Matrix, &[x, w, gy])?,
+                plus(
+                    OP,
+                    lane_copies(
+                        OP,
+                        gx_lane,
+                        if gy_bf16 { 0 } else { gy.n },
+                        if w_bf16 { 0 } else { w.n },
+                    )?,
+                    lane_copies(
+                        OP,
+                        gw_lane,
+                        if gy_bf16 { 0 } else { gy.n },
+                        if x_bf16 { 0 } else { x.n },
+                    )?,
+                )?,
+            )?;
+            let mut out = self
+                .outputs(
+                    OP,
+                    &[input.shape(), weight.shape()],
+                    copies,
+                    Cmd::LinearBwdBf16 {
+                        op: OP,
+                        x,
+                        x_bf16,
+                        w: Some((w, w_bf16)),
+                        gy,
+                        gy_bf16,
+                        rows: dims.rows,
+                        kin: dims.in_features,
+                        nout: dims.out_features,
+                        want_gx: true,
+                        want_gw: true,
+                    },
+                )?
+                .into_iter();
+            return match (out.next(), out.next()) {
+                (Some(gx), Some(gw)) => Ok((gx, gw)),
+                _ => Err(metal_err(format!("{OP}: missing outputs"))),
+            };
+        }
         let input = self.widened(input)?;
         let weight = self.widened(weight)?;
         let grad_output = self.widened(grad_output)?;
@@ -3821,6 +3983,42 @@ impl BackendModule for MetalBackend {
         let dims = linear_backward_dims(input, weight, grad_output)?;
         gemm_operands_fit(OP, dims.rows, dims.in_features, dims.out_features)?;
         let lane = self.lane_of(grad_output, weight);
+        let x_bf16 = input.dtype() == DType::Bf16;
+        let w_bf16 = weight.dtype() == DType::Bf16;
+        let gy_bf16 = grad_output.dtype() == DType::Bf16;
+        if lane == Lane::Bf16 && (x_bf16 || w_bf16 || gy_bf16) {
+            let x = self.arg(OP, input, input.dtype())?;
+            let w = self.arg(OP, weight, weight.dtype())?;
+            let gy = self.arg(OP, grad_output, grad_output.dtype())?;
+            let scratch = plus(
+                OP,
+                copied_elems(OP, ReadAs::Matrix, &[x, w, gy])?,
+                lane_copies(
+                    OP,
+                    lane,
+                    if gy_bf16 { 0 } else { gy.n },
+                    if w_bf16 { 0 } else { w.n },
+                )?,
+            )?;
+            return self.one(
+                OP,
+                input.shape(),
+                scratch,
+                Cmd::LinearBwdBf16 {
+                    op: OP,
+                    x,
+                    x_bf16,
+                    w: Some((w, w_bf16)),
+                    gy,
+                    gy_bf16,
+                    rows: dims.rows,
+                    kin: dims.in_features,
+                    nout: dims.out_features,
+                    want_gx: true,
+                    want_gw: false,
+                },
+            );
+        }
         let input = self.widened(input)?;
         let weight = self.widened(weight)?;
         let grad_output = self.widened(grad_output)?;
@@ -3858,6 +4056,40 @@ impl BackendModule for MetalBackend {
         let dims = linear_backward_weight_dims(input, weight, grad_output)?;
         gemm_operands_fit(OP, dims.rows, dims.in_features, dims.out_features)?;
         let lane = self.lane_of(grad_output, input);
+        let x_bf16 = input.dtype() == DType::Bf16;
+        let gy_bf16 = grad_output.dtype() == DType::Bf16;
+        if lane == Lane::Bf16 && (x_bf16 || gy_bf16) {
+            let x = self.arg(OP, input, input.dtype())?;
+            let gy = self.arg(OP, grad_output, grad_output.dtype())?;
+            let scratch = plus(
+                OP,
+                copied_elems(OP, ReadAs::Matrix, &[x, gy])?,
+                lane_copies(
+                    OP,
+                    lane,
+                    if gy_bf16 { 0 } else { gy.n },
+                    if x_bf16 { 0 } else { x.n },
+                )?,
+            )?;
+            return self.one(
+                OP,
+                weight.shape(),
+                scratch,
+                Cmd::LinearBwdBf16 {
+                    op: OP,
+                    x,
+                    x_bf16,
+                    w: None,
+                    gy,
+                    gy_bf16,
+                    rows: dims.rows,
+                    kin: dims.in_features,
+                    nout: dims.out_features,
+                    want_gx: false,
+                    want_gw: true,
+                },
+            );
+        }
         // `weight` is not bound: only its shape and dtype were checked above.
         let input = self.widened(input)?;
         let grad_output = self.widened(grad_output)?;
@@ -4040,6 +4272,34 @@ impl BackendModule for MetalBackend {
     ) -> Result<(Tensor, Tensor), OjasError> {
         const OP: &str = "causal_sdpa_forward";
         let dims = causal_sdpa_forward_dims(q, k, v, window)?;
+        if self.native_bf16_compute()
+            && q.dtype() == DType::Bf16
+            && k.dtype() == DType::Bf16
+            && v.dtype() == DType::Bf16
+        {
+            let qa = self.arg(OP, q, DType::Bf16)?;
+            let ka = self.arg(OP, k, DType::Bf16)?;
+            let va = self.arg(OP, v, DType::Bf16)?;
+            let geom = sdpa_launch(OP, &dims, window, false)?;
+            let mut out = self
+                .outputs_with(
+                    OP,
+                    &[q.shape(), lse_shape(q.shape())],
+                    0,
+                    Cmd::SdpaBf16 {
+                        q: qa,
+                        k: ka,
+                        v: va,
+                        geom,
+                    },
+                    false,
+                )?
+                .into_iter();
+            return match (out.next(), out.next()) {
+                (Some(y), Some(lse)) => Ok((y, lse)),
+                _ => Err(metal_err(format!("{OP}: missing outputs"))),
+            };
+        }
         let (q, k, v) = (self.widened(q)?, self.widened(k)?, self.widened(v)?);
         self.sdpa_forward(OP, &dims, window, [&q, &k, &v], self.bf16_accumulation())
     }
@@ -4882,11 +5142,43 @@ impl BackendModule for MetalBackend {
         let lane = self.lane_of(input, weight);
         if (lane != Lane::Bf16 || self.link.has_tensorops()) && bias.shape() == [dims.out_features]
         {
+            u32_dim(OP, product(OP, &dims.out_shape)?)?;
+            let x_bf16 = input.dtype() == DType::Bf16;
+            let w_bf16 = weight.dtype() == DType::Bf16;
+            if lane == Lane::Bf16 && (x_bf16 || w_bf16) {
+                let x = self.arg(OP, input, input.dtype())?;
+                let w = self.arg(OP, weight, weight.dtype())?;
+                let b = self.f32(OP, bias)?;
+                let scratch = plus(
+                    OP,
+                    copied_elems(OP, ReadAs::Matrix, &[x, w, b])?,
+                    lane_copies(
+                        OP,
+                        lane,
+                        if x_bf16 { 0 } else { x.n },
+                        if w_bf16 { 0 } else { w.n },
+                    )?,
+                )?;
+                return self.one(
+                    OP,
+                    &dims.out_shape,
+                    scratch,
+                    Cmd::LinearBf16 {
+                        x,
+                        x_bf16,
+                        w,
+                        w_bf16,
+                        bias: Some(b),
+                        rows: dims.rows,
+                        kin: dims.in_features,
+                        nout: dims.out_features,
+                    },
+                );
+            }
             let (input, weight) = (self.widened(input)?, self.widened(weight)?);
             let x = self.f32(OP, &input)?;
             let w = self.f32(OP, &weight)?;
             let b = self.f32(OP, bias)?;
-            u32_dim(OP, product(OP, &dims.out_shape)?)?;
             let scratch = plus(
                 OP,
                 copied_elems(OP, ReadAs::Matrix, &[x, w, b])?,
@@ -5167,6 +5459,114 @@ impl BackendModule for MetalBackend {
         Tensor::from_device_reserved(buf, &[dims.rows, dims.cols], DType::Bf16, reservation)
     }
 
+    fn linear_q_forward(
+        &self,
+        input: &Tensor,
+        packed: &Tensor,
+        scales: &Tensor,
+        biases: &Tensor,
+        spec: ojas_core::AffineSpec,
+    ) -> Result<Tensor, OjasError> {
+        const OP: &str = "linear_q_forward";
+        let dims = ojas_core::linear_q_forward_dims(input, packed, scales, biases, spec)?;
+        let x_bf16 = input.dtype() == DType::Bf16;
+        let x = self.arg(OP, input, input.dtype())?;
+        let p = self.arg(OP, packed, DType::U32)?;
+        let s = self.arg(OP, scales, DType::Bf16)?;
+        let b = self.arg(OP, biases, DType::Bf16)?;
+        for (name, a) in [("packed", p), ("scales", s), ("biases", b)] {
+            if a.off != 0 {
+                return Err(OjasError::Unsupported {
+                    op: OP,
+                    detail: format!(
+                        "{OP} binds quantized weight operands at offset 0; {name} window at byte {}",
+                        a.off
+                    ),
+                });
+            }
+        }
+        let rows = u32_dim(OP, dims.linear.rows)?;
+        let nout = u32_dim(OP, dims.linear.out_features)?;
+        let kin = u32_dim(OP, dims.linear.in_features)?;
+        u32_dim(OP, product(OP, &dims.linear.out_shape)?)?;
+        self.one(
+            OP,
+            &dims.linear.out_shape,
+            0,
+            Cmd::LinearQFwd {
+                x,
+                x_bf16,
+                packed: p,
+                scales: s,
+                biases: b,
+                bits: spec.bits(),
+                rows,
+                nout,
+                kin,
+            },
+        )
+    }
+
+    fn linear_q_backward_input(
+        &self,
+        input: &Tensor,
+        packed: &Tensor,
+        scales: &Tensor,
+        biases: &Tensor,
+        spec: ojas_core::AffineSpec,
+        grad_output: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        const OP: &str = "linear_q_backward_input";
+        let dims = ojas_core::linear_q_backward_input_dims(
+            input,
+            packed,
+            scales,
+            biases,
+            spec,
+            grad_output,
+        )?;
+        let x_bf16 = input.dtype() == DType::Bf16;
+        let dy_bf16 = grad_output.dtype() == DType::Bf16;
+        let x = self.arg(OP, input, input.dtype())?;
+        let dy = self.arg(OP, grad_output, grad_output.dtype())?;
+        let p = self.arg(OP, packed, DType::U32)?;
+        let s = self.arg(OP, scales, DType::Bf16)?;
+        let b = self.arg(OP, biases, DType::Bf16)?;
+        for (name, a) in [("packed", p), ("scales", s), ("biases", b)] {
+            if a.off != 0 {
+                return Err(OjasError::Unsupported {
+                    op: OP,
+                    detail: format!(
+                        "{OP} binds quantized weight operands at offset 0; {name} window at byte {}",
+                        a.off
+                    ),
+                });
+            }
+        }
+        let rows = u32_dim(OP, dims.linear.rows)?;
+        let nout = u32_dim(OP, dims.linear.out_features)?;
+        let kin = u32_dim(OP, dims.linear.in_features)?;
+        u32_dim(OP, product(OP, input.shape())?)?;
+        self.one(
+            OP,
+            input.shape(),
+            0,
+            Cmd::LinearQBwdIn {
+                x,
+                x_bf16,
+                dy,
+                dy_bf16,
+                packed: p,
+                scales: s,
+                biases: b,
+                bits: spec.bits(),
+                rows,
+                nout,
+                kin,
+            },
+        )
+    }
+
     fn adamw_step(
         &self,
         param: &mut Tensor,
@@ -5210,7 +5610,39 @@ impl BackendModule for MetalBackend {
         step: u64,
         grad_scale: f32,
     ) -> Result<(), OjasError> {
-        ojas_core::adamw_step_batch_via_scale_grad(self, entries, step, grad_scale)
+        const OP: &str = "adamw_step_batch";
+        if !grad_scale.is_finite() {
+            return Err(OjasError::NonFinite { op: OP });
+        }
+        let mut items = Vec::with_capacity(entries.len());
+        for entry in entries.iter_mut() {
+            adamw_step_dims(entry.param, entry.grad, entry.moment1, entry.moment2)?;
+            let (p, g, m, v) = (
+                self.f32(OP, entry.param)?,
+                self.f32(OP, entry.grad)?,
+                self.f32(OP, entry.moment1)?,
+                self.f32(OP, entry.moment2)?,
+            );
+            let w = AdamWScalars::new(entry.config, step)?.f32_words(OP)?;
+            let scalars = [w[0], w[1], w[2], w[3], w[4], w[5], w[6], grad_scale];
+            self.unique(OP, entry.param)?;
+            self.unique(OP, entry.moment1)?;
+            self.unique(OP, entry.moment2)?;
+            items.push(AdamWBatchItem {
+                p,
+                g,
+                m,
+                v,
+                scalars,
+            });
+        }
+        if items.is_empty() {
+            return Ok(());
+        }
+        match self.link.call(Cmd::AdamWBatch { op: OP, items })? {
+            Reply::Done => Ok(()),
+            other => Err(metal_err(format!("{OP}: device returned {other:?}"))),
+        }
     }
 
     fn muon_ns5_step(

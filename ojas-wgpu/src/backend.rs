@@ -140,7 +140,7 @@ pub const WGPU_TOPK_MAX_K: usize = 1024;
 /// One fault bit per op, by index. The fault words hold a 128-bit mask
 /// ([`FAULT_OPS`]); `OP_NAMES` may grow to that many, and the build refuses
 /// more.
-const OP_NAMES: [&str; 102] = [
+const OP_NAMES: [&str; 108] = [
     "embedding_forward",
     "embedding_backward",
     "linear_forward",
@@ -243,6 +243,12 @@ const OP_NAMES: [&str; 102] = [
     "interpolate_bilinear_backward",
     "rope_interleaved_forward",
     "rope_interleaved_backward",
+    "scan_f32_grads",
+    "adamw_step_scaled",
+    "adamw_step_batch",
+    "dequant_affine_bf16",
+    "linear_q_forward",
+    "linear_q_backward_input",
 ];
 
 const _: () = assert!(
@@ -365,6 +371,12 @@ const BILINEAR_F: Op = Op(98);
 const BILINEAR_B: Op = Op(99);
 const ROPE_INT_F: Op = Op(100);
 const ROPE_INT_B: Op = Op(101);
+const SCAN_GRADS: Op = Op(102);
+const ADAM_SCALED: Op = Op(103);
+const ADAM_BATCH: Op = Op(104);
+const DEQUANT_AFFINE: Op = Op(105);
+const LINEAR_Q_F: Op = Op(106);
+const LINEAR_Q_B: Op = Op(107);
 
 const fn k(module: WgslModule, entry: &'static str, slots: &'static [Slot]) -> Kernel {
     Kernel {
@@ -376,8 +388,13 @@ const fn k(module: WgslModule, entry: &'static str, slots: &'static [Slot]) -> K
 
 use Slot::{R, W};
 use WgslModule::{
-    CachedAttention, Gdn, Gemm, GemmBf16, Hybrid, Layout, Loss, Norm, Optim, Pointwise, Reduce,
+    CachedAttention, Gdn, Gemm, GemmBf16, Hybrid, Layout, Loss, Norm, Optim, Pointwise, Quant,
+    Reduce,
 };
+
+const DEQUANT_AFFINE_K: Kernel = k(Quant, "dequant_affine_bf16", &[R(2), R(3), R(4), W(6)]);
+const LINEAR_Q_FWD_K: Kernel = k(Quant, "linear_q_fwd", &[R(2), R(3), R(4), R(5), W(7)]);
+const LINEAR_Q_BWD_IN_K: Kernel = k(Quant, "linear_q_bwd_in", &[R(2), R(3), R(4), R(5), W(7)]);
 
 const PERMUTE_K: Kernel = k(Layout, "permute", &[R(2), R(3), W(4)]);
 const KV_WRITE: Kernel = k(Layout, "kv_write", &[R(2), W(4), R(5)]);
@@ -559,6 +576,26 @@ const _: () = assert!(
     CLIP_NORM_BASE == 10 && CLIP_SCALE_BASE == 26,
     "the clip slot lists above spell out the template's binding numbers"
 );
+const CLIP_SCAN_SLOTS: [Slot; 2 + CLIP_MAX_SLOTS as usize] = [
+    W(5),
+    R(3),
+    R(10),
+    R(11),
+    R(12),
+    R(13),
+    R(14),
+    R(15),
+    R(16),
+    R(17),
+    R(18),
+    R(19),
+    R(20),
+    R(21),
+    R(22),
+    R(23),
+    R(24),
+    R(25),
+];
 const ADAM_CHECK: Kernel = k(Optim, "adam_check", &[R(2), W(5), W(6), W(7), W(8)]);
 const ADAM_APPLY: Kernel = k(Optim, "adam_apply", &[R(2), W(5), W(6), W(7), R(9)]);
 const MUON_MOMENTUM: Kernel = k(Optim, "muon_momentum", &[R(2), R(3), W(5), W(6)]);
@@ -2728,6 +2765,9 @@ pub const WGPU_SUPPORTED_OPS: &[&str] = &[
     "cast_bf16",
     "to_bf16",
     "to_f32",
+    "dequant_affine_bf16",
+    "linear_q_forward",
+    "linear_q_backward_input",
     "autocast_region",
 ];
 
@@ -3035,6 +3075,172 @@ impl BackendCore for WgpuBackend {
     ) -> Result<Option<u64>, OjasError> {
         optimizer_scratch(kind, rows, cols).map(Some)
     }
+
+    fn scan_f32_grads(
+        &self,
+        tensors: &[&Tensor],
+        norm: bool,
+    ) -> Result<Vec<ojas_core::GradScanSummary>, OjasError> {
+        const SLICE_OP: &str = "Tensor::f32_slice";
+        for t in tensors {
+            if t.dtype() != DType::F32 {
+                return Err(OjasError::Dtype {
+                    op: SLICE_OP,
+                    expected: DType::F32,
+                    got: t.dtype(),
+                });
+            }
+            if !t.is_contiguous()? {
+                return Err(OjasError::Shape {
+                    op: SLICE_OP,
+                    detail: "view is not contiguous".to_string(),
+                });
+            }
+        }
+        if tensors.is_empty() {
+            return Ok(Vec::new());
+        }
+        let op = SCAN_GRADS;
+        let mut sizes = Vec::with_capacity(tensors.len());
+        let mut non_empty_indices = Vec::with_capacity(tensors.len());
+        let mut non_empty_sizes = Vec::with_capacity(tensors.len());
+        for (idx, t) in tensors.iter().enumerate() {
+            let v = self.placed(op, t)?;
+            sizes.push(v.elems);
+            if v.elems > 0 {
+                non_empty_indices.push(idx);
+                non_empty_sizes.push(v.elems);
+            }
+        }
+        if non_empty_indices.is_empty() {
+            self.sync()?;
+            return Ok(tensors
+                .iter()
+                .map(|_| ojas_core::GradScanSummary {
+                    sq_norm: norm.then_some(0.0),
+                    running_sq: norm.then_some(0.0),
+                    max_abs: 0.0,
+                    non_finite: false,
+                })
+                .collect());
+        }
+        let k = self.clip_slots()?;
+        let module = WgslModule::Clip(k as u32);
+        let (tbl, total_chunks) = self.clip_table(op, &non_empty_sizes)?;
+        self.groups(total_chunks)?;
+        let part_words = total_chunks
+            .checked_mul(4)
+            .ok_or_else(|| overflow(op, "scan partials overflow"))?;
+        self.fits(op, part_words)?;
+        let num_ne = non_empty_indices.len();
+        let out_words = num_ne
+            .checked_mul(4)
+            .ok_or_else(|| overflow(op, "scan output overflow"))?;
+        let (_held, summary_buf) = self.out(op, &[out_words])?;
+        {
+            let mut job = self.job(op);
+            let mut bound = Vec::with_capacity(num_ne);
+            for &idx in &non_empty_indices {
+                let gv = self.placed(op, tensors[idx])?;
+                bound.push(bind(op, &mut job, &gv)?);
+            }
+            let partial = job.scratch((part_words as u64) * 4)?;
+            let table = job.upload_u32(&tbl)?;
+            let partial_kernel = Kernel {
+                module,
+                entry: "scan_partial",
+                slots: &CLIP_SCAN_SLOTS[..2 + k],
+            };
+            let want_norm = u32::from(norm);
+            for (g, group) in bound.chunks(k).enumerate() {
+                let t0 = g * k;
+                let first = tbl[2 * t0 + 1] as usize;
+                let end = match tbl.get(2 * (t0 + group.len()) + 1) {
+                    Some(&next) => next as usize,
+                    None => total_chunks,
+                };
+                let mut bufs: Vec<&dyn Binding> = vec![&partial as &dyn Binding, &table];
+                for slot in 0..k {
+                    bufs.push(group.get(slot).unwrap_or(&group[0]));
+                }
+                job.dispatch(
+                    &partial_kernel,
+                    &[
+                        u(op, t0)?,
+                        u(op, group.len())?,
+                        u(op, first)?,
+                        u(op, end)?,
+                        want_norm,
+                    ],
+                    &bufs,
+                    self.groups(end - first)?,
+                )?;
+            }
+            job.dispatch(
+                &Kernel {
+                    module,
+                    entry: "scan_finish",
+                    slots: &[R(3), W(5), W(6)],
+                },
+                &[u(op, num_ne)?, u(op, total_chunks)?, want_norm],
+                &[&table, &partial, &summary_buf],
+                self.groups(num_ne)?,
+            )?;
+            job.commit()?;
+        }
+        let (bytes, bits, first) =
+            self.ctx
+                .read_observing(&summary_buf, 0, (out_words as u64) * 4)?;
+        self.fault_error((bits, first))?;
+        let word = |i: usize| -> Result<u32, OjasError> {
+            let b = bytes
+                .get(i * 4..i * 4 + 4)
+                .ok_or_else(|| shape(op, "short scan summary read"))?;
+            let mut raw = [0u8; 4];
+            raw.copy_from_slice(b);
+            Ok(u32::from_le_bytes(raw))
+        };
+        let mut summaries = Vec::with_capacity(tensors.len());
+        let mut running = 0.0f64;
+        let mut ne_pos = 0usize;
+        for &n in &sizes {
+            if n == 0 {
+                summaries.push(ojas_core::GradScanSummary {
+                    sq_norm: norm.then_some(0.0),
+                    running_sq: norm.then_some(running),
+                    max_abs: 0.0,
+                    non_finite: false,
+                });
+                continue;
+            }
+            let max_bits = word(ne_pos * 4)?;
+            let flags = word(ne_pos * 4 + 1)?;
+            let big = f32::from_bits(word(ne_pos * 4 + 2)?);
+            let total = f32::from_bits(word(ne_pos * 4 + 3)?);
+            ne_pos += 1;
+            let (sq_norm, running_sq) = if norm {
+                let sq = if (flags & 2) != 0 {
+                    f64::NAN
+                } else if (flags & 1) != 0 {
+                    f64::INFINITY
+                } else {
+                    let b = f64::from(big);
+                    b * b * f64::from(total)
+                };
+                running += sq;
+                (Some(sq), Some(running))
+            } else {
+                (None, None)
+            };
+            summaries.push(ojas_core::GradScanSummary {
+                sq_norm,
+                running_sq,
+                max_abs: f32::from_bits(max_bits),
+                non_finite: max_bits >= 0x7f80_0000,
+            });
+        }
+        Ok(summaries)
+    }
 }
 
 impl BackendFloat for WgpuBackend {
@@ -3259,6 +3465,54 @@ impl BackendFloat for WgpuBackend {
             }
             Err(other) => Err(other),
         }
+    }
+
+    fn adamw_step_scaled(
+        &self,
+        param: &mut Tensor,
+        grad: &Tensor,
+        moment1: &mut Tensor,
+        moment2: &mut Tensor,
+        step: u64,
+        config: AdamWConfig,
+        grad_scale: f32,
+    ) -> Result<(), OjasError> {
+        let op = ADAM_SCALED;
+        if !grad_scale.is_finite() {
+            return Err(OjasError::NonFinite { op: op.name() });
+        }
+        let n = adamw_step_dims(param, grad, moment1, moment2)?;
+        self.placed(op, param)?;
+        let gv = self.placed(op, grad)?;
+        self.placed(op, moment1)?;
+        self.placed(op, moment2)?;
+        let s = AdamWScalars::new(config, step)?;
+        let grid = self.lanes(n)?;
+        let flags = u32::from(s.decays) | (u32::from(s.lerp_low_f32()) << 1);
+        let words = [
+            u(op, n)?,
+            (s.step_size as f32).to_bits(),
+            (s.bc2_sqrt as f32).to_bits(),
+            (s.eps as f32).to_bits(),
+            s.lerp_high_f32().to_bits(),
+            s.lerp_weight_f32().to_bits(),
+            (s.beta2 as f32).to_bits(),
+            (s.one_minus_b2 as f32).to_bits(),
+            (s.decay as f32).to_bits(),
+            flags,
+            grad_scale.to_bits(),
+        ];
+        let pb = exclusive(op, param)?;
+        let mb = exclusive(op, moment1)?;
+        let vb = exclusive(op, moment2)?;
+        self.refuse_if_pending()?;
+        let mut job = self.job(op);
+        let gb = bind(op, &mut job, &gv)?;
+        let status = job.scratch(16)?;
+        job.clear(&status);
+        job.dispatch(&ADAM_CHECK, &words, &[&gb, &pb, &mb, &vb, &status], grid)?;
+        job.dispatch(&ADAM_APPLY, &words, &[&gb, &pb, &mb, &vb, &status], grid)?;
+        job.commit()
     }
 
     fn relu_forward(&self, input: &Tensor) -> Result<Tensor, OjasError> {
@@ -4222,6 +4476,7 @@ impl BackendModule for WgpuBackend {
             (s.one_minus_b2 as f32).to_bits(),
             (s.decay as f32).to_bits(),
             flags,
+            1.0f32.to_bits(),
         ];
         let pb = exclusive(op, param)?;
         let mb = exclusive(op, moment1)?;
@@ -4243,7 +4498,77 @@ impl BackendModule for WgpuBackend {
         step: u64,
         grad_scale: f32,
     ) -> Result<(), OjasError> {
-        ojas_core::adamw_step_batch_via_scale_grad(self, entries, step, grad_scale)
+        let op = ADAM_BATCH;
+        let lens = ojas_core::adamw_step_batch_dims(entries, grad_scale)?;
+        if entries.is_empty() {
+            return Ok(());
+        }
+        struct Prepared {
+            words: [u32; 11],
+            grid: (u32, u32, u32),
+            pb: wgpu::Buffer,
+            mb: wgpu::Buffer,
+            vb: wgpu::Buffer,
+        }
+        let mut prep = Vec::with_capacity(entries.len());
+        for (e, &n) in entries.iter_mut().zip(&lens) {
+            self.placed(op, e.param)?;
+            self.placed(op, e.grad)?;
+            self.placed(op, e.moment1)?;
+            self.placed(op, e.moment2)?;
+            let s = AdamWScalars::new(e.config, step)?;
+            let grid = self.lanes(n)?;
+            let flags = u32::from(s.decays) | (u32::from(s.lerp_low_f32()) << 1);
+            let words = [
+                u(op, n)?,
+                (s.step_size as f32).to_bits(),
+                (s.bc2_sqrt as f32).to_bits(),
+                (s.eps as f32).to_bits(),
+                s.lerp_high_f32().to_bits(),
+                s.lerp_weight_f32().to_bits(),
+                (s.beta2 as f32).to_bits(),
+                (s.one_minus_b2 as f32).to_bits(),
+                (s.decay as f32).to_bits(),
+                flags,
+                grad_scale.to_bits(),
+            ];
+            let pb = exclusive(op, e.param)?;
+            let mb = exclusive(op, e.moment1)?;
+            let vb = exclusive(op, e.moment2)?;
+            prep.push(Prepared {
+                words,
+                grid,
+                pb,
+                mb,
+                vb,
+            });
+        }
+        self.refuse_if_pending()?;
+        let mut job = self.job(op);
+        let mut gbs = Vec::with_capacity(entries.len());
+        for e in entries.iter() {
+            let gv = self.placed(op, e.grad)?;
+            gbs.push(bind(op, &mut job, &gv)?);
+        }
+        let status = job.scratch(16)?;
+        job.clear(&status);
+        for (p, gb) in prep.iter().zip(&gbs) {
+            job.dispatch(
+                &ADAM_CHECK,
+                &p.words,
+                &[gb, &p.pb, &p.mb, &p.vb, &status],
+                p.grid,
+            )?;
+        }
+        for (p, gb) in prep.iter().zip(&gbs) {
+            job.dispatch(
+                &ADAM_APPLY,
+                &p.words,
+                &[gb, &p.pb, &p.mb, &p.vb, &status],
+                p.grid,
+            )?;
+        }
+        job.commit()
     }
 
     /// Newton-Schulz with the CPU reference's semantics: Nesterov
@@ -4730,6 +5055,155 @@ impl BackendModule for WgpuBackend {
         grad_output: &Tensor,
     ) -> Result<AffineGrad, OjasError> {
         self.linear_bias_backward_impl(input, weight, bias, grad_output)
+    }
+
+    fn dequant_affine_bf16(
+        &self,
+        packed: &Tensor,
+        scales: &Tensor,
+        biases: &Tensor,
+        spec: ojas_core::AffineSpec,
+    ) -> Result<Tensor, OjasError> {
+        let op = DEQUANT_AFFINE;
+        let d = ojas_core::dequant_affine_bf16_dims(packed, scales, biases, spec)?;
+        let pv = self.placed(op, packed)?;
+        let sv = self.placed(op, scales)?;
+        let bv = self.placed(op, biases)?;
+        let total = d
+            .rows
+            .checked_mul(d.cols)
+            .ok_or_else(|| overflow(op, "dequant elements overflow"))?;
+        let out_words = total.div_ceil(2);
+        let bytes = (out_words as u64) * 4;
+        self.ctx.check_bytes(bytes, &self.budget)?;
+        let charge = self.budget.try_reserve(bytes)?;
+        let wb = self
+            .ctx
+            .tensor_buffer(bytes)
+            .map_err(|e| self.refused(e, bytes))?;
+        let raw = wb.raw()?.clone();
+        let out =
+            Tensor::from_device_reserved(Arc::new(wb), &[d.rows, d.cols], DType::Bf16, charge)?;
+        let mut job = self.job(op);
+        let pb = bind(op, &mut job, &pv)?;
+        let (sb, sfirst) = bf16_words(op, &mut job, &sv)?;
+        let (bb, bfirst) = bf16_words(op, &mut job, &bv)?;
+        job.dispatch(
+            &DEQUANT_AFFINE_K,
+            &[
+                u(op, total)?,
+                spec.bits().bits(),
+                u(op, spec.group_size())?,
+                0,
+                sfirst,
+                bfirst,
+            ],
+            &[&pb, &sb, &bb, &raw],
+            self.lanes(out_words)?,
+        )?;
+        job.commit()?;
+        Ok(out)
+    }
+
+    fn linear_q_forward(
+        &self,
+        input: &Tensor,
+        packed: &Tensor,
+        scales: &Tensor,
+        biases: &Tensor,
+        spec: ojas_core::AffineSpec,
+    ) -> Result<Tensor, OjasError> {
+        let op = LINEAR_Q_F;
+        let d = ojas_core::linear_q_forward_dims(input, packed, scales, biases, spec)?;
+        let xv = self.placed(op, input)?;
+        let pv = self.placed(op, packed)?;
+        let sv = self.placed(op, scales)?;
+        let bv = self.placed(op, biases)?;
+        let (y, yb) = self.out(op, &d.linear.out_shape)?;
+        let mut job = self.job(op);
+        let xop = self.operand_raw(op, &mut job, &xv)?;
+        let pb = bind(op, &mut job, &pv)?;
+        let (sb, sfirst) = bf16_words(op, &mut job, &sv)?;
+        let (bb, bfirst) = bf16_words(op, &mut job, &bv)?;
+        let m = d.linear.rows;
+        let n = d.linear.out_features;
+        let k = d.linear.in_features;
+        let grid = (u(op, n.div_ceil(64))?, u(op, m.div_ceil(64))?, 1);
+        job.dispatch(
+            &LINEAR_Q_FWD_K,
+            &[
+                u(op, m)?,
+                u(op, n)?,
+                u(op, k)?,
+                spec.bits().bits(),
+                u(op, spec.group_size())?,
+                0,
+                sfirst,
+                bfirst,
+                0,
+                u32::from(xop.bf16),
+                xop.first,
+            ],
+            &[&pb, &sb, &bb, &xop.view, &yb],
+            grid,
+        )?;
+        job.commit()?;
+        Ok(y)
+    }
+
+    fn linear_q_backward_input(
+        &self,
+        input: &Tensor,
+        packed: &Tensor,
+        scales: &Tensor,
+        biases: &Tensor,
+        spec: ojas_core::AffineSpec,
+        grad_output: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        let op = LINEAR_Q_B;
+        let d = ojas_core::linear_q_backward_input_dims(
+            input,
+            packed,
+            scales,
+            biases,
+            spec,
+            grad_output,
+        )?;
+        let xv = self.placed(op, input)?;
+        let pv = self.placed(op, packed)?;
+        let sv = self.placed(op, scales)?;
+        let bv = self.placed(op, biases)?;
+        let gyv = self.placed(op, grad_output)?;
+        let (dx, dxb) = self.out(op, xv.shape())?;
+        let mut job = self.job(op);
+        let gyop = self.operand_raw(op, &mut job, &gyv)?;
+        let pb = bind(op, &mut job, &pv)?;
+        let (sb, sfirst) = bf16_words(op, &mut job, &sv)?;
+        let (bb, bfirst) = bf16_words(op, &mut job, &bv)?;
+        let m = d.linear.rows;
+        let k = d.linear.in_features;
+        let n = d.linear.out_features;
+        let grid = (u(op, k.div_ceil(64))?, u(op, m.div_ceil(64))?, 1);
+        job.dispatch(
+            &LINEAR_Q_BWD_IN_K,
+            &[
+                u(op, m)?,
+                u(op, k)?,
+                u(op, n)?,
+                spec.bits().bits(),
+                u(op, spec.group_size())?,
+                0,
+                sfirst,
+                bfirst,
+                0,
+                u32::from(gyop.bf16),
+                gyop.first,
+            ],
+            &[&pb, &sb, &bb, &gyop.view, &dxb],
+            grid,
+        )?;
+        job.commit()?;
+        Ok(dx)
     }
 
     fn layer_norm_forward(

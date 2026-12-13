@@ -43,10 +43,11 @@ use crate::link::Conv2dTensorOps;
 use crate::link::DequantFail;
 use crate::link::{
     cached_attn_origin, cached_attn_part, cached_attn_splits, copied_at, device_lost, metal_err,
-    norm_chunks, reduce_groups, rms_w_chunks, Arg, AttnExtra, AttnGeom, BilinearGeom, Cmd,
-    Conv1dGeom, ConvGeom, DeviceInfo, EmbedRows, EncAttnGeom, FoldBox, GdnArgs, GroupNormGeom,
-    Lane, LceGeom, LendArg, LendOutcome, Msg, NewBuf, ReadAs, Reply, Res, RmsSide, RopeMode,
-    RunBox, SdpaGeom, SourceBox, SourceOutcome, UploadRoute, Wait, Waits, SQ_OUT_WORDS,
+    norm_chunks, reduce_groups, rms_w_chunks, AdamWBatchItem, Arg, AttnExtra, AttnGeom,
+    BilinearGeom, Cmd, Conv1dGeom, ConvGeom, DeviceInfo, EmbedRows, EncAttnGeom, FoldBox, GdnArgs,
+    GroupNormGeom, Lane, LceGeom, LendArg, LendOutcome, Msg, NewBuf, ReadAs, Reply, Res, RmsSide,
+    RopeMode, RunBox, SdpaGeom, SourceBox, SourceOutcome, UploadRoute, Wait, Waits,
+    SCAN_CHUNK_ELEMS, SQ_OUT_WORDS,
 };
 use crate::permute::{self, Plan};
 
@@ -2450,6 +2451,72 @@ impl Worker {
                 dim,
                 eps,
             } => self.l2_normalize_bwd(x, grad, rows, dim, eps),
+            Cmd::ScanF32Grads { grads, norm } => self.scan_f32_grads(&grads, norm),
+            Cmd::AdamWBatch { op, items } => self.adamw_batch(op, &items),
+            Cmd::LinearQFwd {
+                x,
+                x_bf16,
+                packed,
+                scales,
+                biases,
+                bits,
+                rows,
+                nout,
+                kin,
+            } => self.linear_q_fwd(x, x_bf16, [packed, scales, biases], bits, [rows, nout, kin]),
+            Cmd::LinearQBwdIn {
+                x,
+                x_bf16,
+                dy,
+                dy_bf16,
+                packed,
+                scales,
+                biases,
+                bits,
+                rows,
+                nout,
+                kin,
+            } => self.linear_q_bwd_in(
+                (x, x_bf16),
+                (dy, dy_bf16),
+                [packed, scales, biases],
+                bits,
+                [rows, nout, kin],
+            ),
+            Cmd::LinearBf16 {
+                x,
+                x_bf16,
+                w,
+                w_bf16,
+                bias,
+                rows,
+                kin,
+                nout,
+            } => self.linear_bf16((x, x_bf16), (w, w_bf16), bias, rows, kin, nout),
+            Cmd::LinearBwdBf16 {
+                op,
+                x,
+                x_bf16,
+                w,
+                gy,
+                gy_bf16,
+                rows,
+                kin,
+                nout,
+                want_gx,
+                want_gw,
+            } => self.linear_bwd_bf16(
+                op,
+                (x, x_bf16),
+                w,
+                (gy, gy_bf16),
+                rows,
+                kin,
+                nout,
+                want_gx,
+                want_gw,
+            ),
+            Cmd::SdpaBf16 { q, k, v, geom } => self.sdpa_bf16(q, k, v, geom),
         }
     }
 
@@ -6453,6 +6520,437 @@ impl Worker {
             })?;
         }
         Ok(Reply::Done)
+    }
+
+    /// Batched transactional AdamW step with fused `grad_scale`: runs all
+    /// `ojas_adamw_check` dispatches into one shared status slot, then all
+    /// `ojas_adamw_apply` dispatches in the same command buffer.
+    fn adamw_batch(&mut self, op: &'static str, items: &[AdamWBatchItem]) -> Res<Reply> {
+        for item in items {
+            for written in [item.p, item.m, item.v] {
+                self.writable(op, written)?;
+            }
+        }
+        let mut prepared = Vec::with_capacity(items.len());
+        for item in items {
+            let (pv, gv, mv, vv) = (
+                self.view(item.p)?,
+                self.view(item.g)?,
+                self.view(item.m)?,
+                self.view(item.v)?,
+            );
+            let n = pv.n;
+            let n_u = u32_of(n)?;
+            let bytes: Vec<u8> = item.scalars.iter().flat_map(|x| x.to_ne_bytes()).collect();
+            prepared.push((pv, gv, mv, vv, n, n_u, bytes));
+        }
+        let st = self.status(op)?;
+        for name in ["ojas_adamw_check", "ojas_adamw_apply"] {
+            for (pv, gv, mv, vv, n, n_u, bytes) in &prepared {
+                if *n == 0 {
+                    continue;
+                }
+                self.k1(name, *n, |b| {
+                    bind(b, pv, 0);
+                    bind(b, gv, 1);
+                    bind(b, mv, 2);
+                    bind(b, vv, 3);
+                    bind_st(b, &st, 4);
+                    set_u32(b, *n_u, 5);
+                    b.bind_bytes(bytes, 6);
+                })?;
+            }
+        }
+        Ok(Reply::Done)
+    }
+
+    /// On-device gradient bank scan (`scan_f32_grads`): reduces each F32 tensor
+    /// to 4 u32 words on the GPU and copies back only the compact summaries.
+    fn scan_f32_grads(&mut self, grads: &[Arg], norm: bool) -> Res<Reply> {
+        let views = grads
+            .iter()
+            .map(|a| self.view(*a))
+            .collect::<Res<Vec<_>>>()?;
+        let mut total_chunks: usize = 0;
+        for v in &views {
+            if v.n > 0 {
+                total_chunks = total_chunks
+                    .checked_add(v.n.div_ceil(SCAN_CHUNK_ELEMS))
+                    .ok_or_else(|| metal_err("scan_f32_grads: chunk count overflows"))?;
+            }
+        }
+        let part = self.fresh(total_chunks.max(1) * 4)?;
+        let out = self.fresh(views.len().max(1) * 4)?;
+        let want_norm = u32::from(norm);
+        let mut part_base: usize = 0;
+        for (slot, v) in views.iter().enumerate() {
+            if v.n == 0 {
+                continue;
+            }
+            let chunks = v.n.div_ceil(SCAN_CHUNK_ELEMS);
+            let n_u = u32_of(v.n)?;
+            let pb_u = u32_of(part_base)?;
+            let chunks_u = u32_of(chunks)?;
+            let slot_u = u32_of(slot)?;
+            self.ktg("ojas_scan_f32_partial", chunks, 1, 256, |b| {
+                bind(b, v, 0);
+                bind(b, &part, 1);
+                set_u32(b, n_u, 2);
+                set_u32(b, pb_u, 3);
+                set_u32(b, want_norm, 4);
+            })?;
+            self.ktg("ojas_scan_f32_finish", 1, 1, 256, |b| {
+                bind(b, &part, 0);
+                bind(b, &out, 1);
+                set_u32(b, pb_u, 2);
+                set_u32(b, chunks_u, 3);
+                set_u32(b, slot_u, 4);
+                set_u32(b, want_norm, 5);
+            })?;
+            part_base += chunks;
+        }
+        self.settle(Scan::All, Wait::ClipNorm)?;
+        self.report()?;
+        let map = out.buf.try_contents_u32().map_err(metal_err)?;
+        let base = out.off / 4;
+        let mut summaries = Vec::with_capacity(views.len());
+        for (slot, v) in views.iter().enumerate() {
+            if v.n == 0 {
+                summaries.push(ojas_core::GradScanSummary {
+                    non_finite: false,
+                    max_abs: 0.0,
+                    sq_norm: norm.then_some(0.0),
+                });
+                continue;
+            }
+            let at = base + slot * 4;
+            let max_bits = map[at];
+            let non_finite = map[at + 1] != 0;
+            let sq_scaled = f32::from_bits(map[at + 2]);
+            let exp = (map[at + 3] as i32) - 128;
+            let max_abs = if non_finite {
+                0.0
+            } else {
+                f32::from_bits(max_bits)
+            };
+            let sq_norm = if norm {
+                if non_finite {
+                    Some(f64::NAN)
+                } else if max_bits == 0 {
+                    Some(0.0)
+                } else {
+                    Some((sq_scaled as f64) * 2.0f64.powi(2 * exp))
+                }
+            } else {
+                None
+            };
+            summaries.push(ojas_core::GradScanSummary {
+                non_finite,
+                max_abs,
+                sq_norm,
+            });
+        }
+        Ok(Reply::ScanSummaries(summaries))
+    }
+
+    /// Resolve quantized weight buffers `(packed, scales, biases)` at offset 0.
+    fn quant_weight_bufs(
+        &self,
+        op: &'static str,
+        [packed, scales, biases]: [Arg; 3],
+        bits: ojas_core::AffineBits,
+        rows_n: usize,
+        cols_n: usize,
+    ) -> Res<([GpuBuffer; 3], u32, u32)> {
+        let ojas_core::AffineGeometry {
+            groups: groups_per_row,
+            words: words_per_row,
+        } = ojas_core::AffineSpec::new(bits.bits(), ojas_core::AFFINE_GROUP_SIZE)?
+            .geometry(op, rows_n, cols_n)?;
+        let sizes = [
+            (packed, 4usize, rows_n.checked_mul(words_per_row)),
+            (scales, 2usize, rows_n.checked_mul(groups_per_row)),
+            (biases, 2usize, rows_n.checked_mul(groups_per_row)),
+        ];
+        let mut out = Vec::with_capacity(3);
+        for (a, elem, want) in sizes {
+            let want = want.ok_or_else(|| metal_err(format!("{op}: size overflows")))?;
+            if a.off != 0 || a.n != want {
+                return Err(metal_err(format!(
+                    "{op}: operand window ({} elements at byte {}) is not the whole \
+                     {want}-element matrix part at offset 0",
+                    a.n, a.off
+                )));
+            }
+            let buf = self
+                .bufs
+                .get(&a.id)
+                .ok_or_else(|| metal_err(format!("unknown device buffer {}", a.id)))?;
+            if want
+                .checked_mul(elem)
+                .is_none_or(|bytes| bytes > buf.nbytes())
+            {
+                return Err(metal_err(format!(
+                    "{op}: device buffer {} of {} bytes is shorter than its {want} elements",
+                    a.id,
+                    buf.nbytes()
+                )));
+            }
+            out.push(buf.clone());
+        }
+        let [pb, sb, bb]: [GpuBuffer; 3] = out
+            .try_into()
+            .map_err(|_| metal_err(format!("{op}: missing quantized buffers")))?;
+        Ok((
+            [pb, sb, bb],
+            u32_of(words_per_row)?,
+            u32_of(groups_per_row)?,
+        ))
+    }
+
+    fn linear_q_fwd(
+        &mut self,
+        x: Arg,
+        x_bf16: bool,
+        q_args: [Arg; 3],
+        bits: ojas_core::AffineBits,
+        [rows, nout, kin]: [u32; 3],
+    ) -> Res<Reply> {
+        const OP: &str = "linear_q_forward";
+        let ([pb, sb, bb], wpr, gpr) =
+            self.quant_weight_bufs(OP, q_args, bits, nout as usize, kin as usize)?;
+        let (x_buf, x_off, x_first) = if x_bf16 {
+            let h = self.half_view(x)?;
+            (h.buf, h.base, u32_of(h.first)?)
+        } else {
+            let v = self.view(x)?;
+            (v.buf, v.off, 0u32)
+        };
+        let y = self.fresh(rows as usize * nout as usize)?;
+        let st = self.status(OP)?;
+        if rows > 0 && nout > 0 && kin > 0 {
+            let gx = (nout as usize).div_ceil(32);
+            let gy = (rows as usize).div_ceil(32);
+            let bits_u = u32::from(bits.bits());
+            let x_bf16_u = u32::from(x_bf16);
+            self.ktg("ojas_linear_q_fwd", gx, gy, 256, |b| {
+                set_gpu_buf_offset(b, &x_buf, x_off, 0);
+                set_gpu_buf_offset(b, &pb, 0, 1);
+                set_gpu_buf_offset(b, &sb, 0, 2);
+                set_gpu_buf_offset(b, &bb, 0, 3);
+                bind(b, &y, 4);
+                bind_st(b, &st, 5);
+                set_u32(b, rows, 6);
+                set_u32(b, nout, 7);
+                set_u32(b, kin, 8);
+                set_u32(b, bits_u, 9);
+                set_u32(b, wpr, 10);
+                set_u32(b, gpr, 11);
+                set_u32(b, x_bf16_u, 12);
+                set_u32(b, x_first, 13);
+            })?;
+        }
+        Ok(self.keep(vec![y]))
+    }
+
+    fn linear_q_bwd_in(
+        &mut self,
+        (x, x_bf16): (Arg, bool),
+        (dy, dy_bf16): (Arg, bool),
+        q_args: [Arg; 3],
+        bits: ojas_core::AffineBits,
+        [rows, nout, kin]: [u32; 3],
+    ) -> Res<Reply> {
+        const OP: &str = "linear_q_backward_input";
+        let ([pb, sb, bb], wpr, gpr) =
+            self.quant_weight_bufs(OP, q_args, bits, nout as usize, kin as usize)?;
+        let (dy_buf, dy_off, dy_first) = if dy_bf16 {
+            let h = self.half_view(dy)?;
+            (h.buf, h.base, u32_of(h.first)?)
+        } else {
+            let v = self.view(dy)?;
+            (v.buf, v.off, 0u32)
+        };
+        let dx = self.fresh(rows as usize * kin as usize)?;
+        let st = self.status(OP)?;
+        // Check `x` finiteness as linear_backward_input does.
+        if x_bf16 {
+            let xh = self.half_view(x)?;
+            self.check_half(&st, &xh, ST_IN)?;
+        } else {
+            let xv = self.view(x)?;
+            self.check(&st, &xv, ST_IN)?;
+        }
+        if rows > 0 && nout > 0 && kin > 0 {
+            let gx = (kin as usize).div_ceil(32);
+            let gy = (rows as usize).div_ceil(32);
+            let bits_u = u32::from(bits.bits());
+            let dy_bf16_u = u32::from(dy_bf16);
+            self.ktg("ojas_linear_q_bwd_in", gx, gy, 256, |b| {
+                set_gpu_buf_offset(b, &dy_buf, dy_off, 0);
+                set_gpu_buf_offset(b, &pb, 0, 1);
+                set_gpu_buf_offset(b, &sb, 0, 2);
+                set_gpu_buf_offset(b, &bb, 0, 3);
+                bind(b, &dx, 4);
+                bind_st(b, &st, 5);
+                set_u32(b, rows, 6);
+                set_u32(b, nout, 7);
+                set_u32(b, kin, 8);
+                set_u32(b, bits_u, 9);
+                set_u32(b, wpr, 10);
+                set_u32(b, gpr, 11);
+                set_u32(b, dy_bf16_u, 12);
+                set_u32(b, dy_first, 13);
+            })?;
+        }
+        Ok(self.keep(vec![dx]))
+    }
+
+    /// Build a tessl matrix tensor for an `F32` or native `BF16` operand and
+    /// check its finiteness on the device without widening `BF16` to `F32`.
+    fn mat_maybe_bf16(
+        &self,
+        st: &St,
+        a: Arg,
+        is_bf16: bool,
+        r: usize,
+        c: usize,
+        honor_clean: bool,
+    ) -> Res<TT> {
+        if is_bf16 {
+            let h = self.half_view(a)?;
+            if !(honor_clean && self.clean.contains_key(&a.id)) {
+                self.check_half(st, &h, ST_IN)?;
+            }
+            let byte_off = h.base + h.first * 2;
+            let src = TT::from_buffer(&self.rt, h.buf.clone(), &[r, c], DType::BF16, byte_off)
+                .map_err(metal_err)?;
+            if !copied_at(byte_off, ReadAs::Matrix) {
+                return Ok(src);
+            }
+            let bytes = (h.n * 2).next_multiple_of(4).max(4);
+            let dst_buf = self.alloc(bytes)?;
+            let dst =
+                TT::from_buffer(&self.rt, dst_buf, &[r, c], DType::BF16, 0).map_err(metal_err)?;
+            gpu_copy(&src, &dst).map_err(metal_err)?;
+            return Ok(dst);
+        }
+        let v = self.view(a)?;
+        if honor_clean {
+            self.check_operand(st, a, &v, ST_IN)?;
+        } else {
+            self.check(st, &v, ST_IN)?;
+        }
+        self.mat(&v, r, c)
+    }
+
+    fn linear_bf16(
+        &mut self,
+        (x, x_bf16): (Arg, bool),
+        (w, w_bf16): (Arg, bool),
+        bias: Option<Arg>,
+        rows: usize,
+        kin: usize,
+        nout: usize,
+    ) -> Res<Reply> {
+        let op = if bias.is_some() {
+            "linear_bias_forward"
+        } else {
+            "linear_forward"
+        };
+        let y = self.fresh(rows * nout)?;
+        let st = self.status(op)?;
+        let a = self.mat_maybe_bf16(&st, x, x_bf16, rows, kin, false)?;
+        let b = self.mat_maybe_bf16(&st, w, w_bf16, nout, kin, true)?;
+        let c = self.tt(&y, &[rows, nout])?;
+        if let Some(bias) = bias {
+            let bv = self.view(bias)?;
+            self.check_operand(&st, bias, &bv, ST_IN)?;
+            let bias_t = self.aligned_vec(&bv, nout)?;
+            tessl::gemm::gemm_nt_bf16_bias(&a, &b, &c, &bias_t, false).map_err(metal_err)?;
+        } else {
+            GemmOperands::Bf16.nt(&a, &b, &c).map_err(metal_err)?;
+        }
+        self.check(&st, &y, ST_OUT)?;
+        Ok(self.keep(vec![y]))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn linear_bwd_bf16(
+        &mut self,
+        op: &'static str,
+        (x, x_bf16): (Arg, bool),
+        w: Option<(Arg, bool)>,
+        (gy, gy_bf16): (Arg, bool),
+        rows: usize,
+        kin: usize,
+        nout: usize,
+        want_gx: bool,
+        want_gw: bool,
+    ) -> Res<Reply> {
+        let st = self.status(op)?;
+        let x_t = self.mat_maybe_bf16(&st, x, x_bf16, rows, kin, false)?;
+        let g_t = self.mat_maybe_bf16(&st, gy, gy_bf16, rows, nout, false)?;
+        let mut outs = Vec::with_capacity(usize::from(want_gx) + usize::from(want_gw));
+        if want_gx {
+            let (wa, w_bf16) =
+                w.ok_or_else(|| metal_err(format!("{op}: missing weight operand for grad_x")))?;
+            let w_t = self.mat_maybe_bf16(&st, wa, w_bf16, nout, kin, true)?;
+            let gx = self.fresh(rows * kin)?;
+            GemmOperands::Bf16
+                .nn(&g_t, &w_t, &self.tt(&gx, &[rows, kin])?)
+                .map_err(metal_err)?;
+            self.check(&st, &gx, ST_OUT)?;
+            outs.push(gx);
+        }
+        if want_gw {
+            let gw = self.fresh(nout * kin)?;
+            GemmOperands::Bf16
+                .tn(&g_t, &x_t, &self.tt(&gw, &[nout, kin])?)
+                .map_err(metal_err)?;
+            self.check(&st, &gw, ST_OUT)?;
+            outs.push(gw);
+        }
+        Ok(self.keep(outs))
+    }
+
+    fn sdpa_bf16(&mut self, q: Arg, k: Arg, v: Arg, g: SdpaGeom) -> Res<Reply> {
+        const OP: &str = "causal_sdpa_forward";
+        let scale = sdpa_scale(g.d)?;
+        attn_plane_fits(OP, g.t, g.d)?;
+        let (qh, kh, vh) = (self.half_view(q)?, self.half_view(k)?, self.half_view(v)?);
+        let o = self.fresh(qh.n)?;
+        let lse = self.fresh(g.bh as usize * g.t as usize)?;
+        let st = self.status(OP)?;
+        if qh.n > 0 {
+            let groups = (g.t as usize).div_ceil(ATTN_ROWS);
+            let qf = u32_of(qh.first)?;
+            let kf = u32_of(kh.first)?;
+            let vf = u32_of(vh.first)?;
+            self.ktg(
+                "ojas_attn_fwd_bf16_in",
+                groups,
+                g.bh as usize,
+                ATTN_THREADS,
+                |b| {
+                    set_gpu_buf_offset(b, &qh.buf, qh.base, 0);
+                    set_gpu_buf_offset(b, &kh.buf, kh.base, 1);
+                    set_gpu_buf_offset(b, &vh.buf, vh.base, 2);
+                    bind(b, &o, 3);
+                    bind(b, &lse, 4);
+                    bind_st(b, &st, 5);
+                    set_u32(b, g.t, 6);
+                    set_u32(b, g.d, 7);
+                    set_u32(b, g.rep, 8);
+                    set_u32(b, g.window, 9);
+                    set_f32(b, scale, 10);
+                    set_u32(b, qf, 11);
+                    set_u32(b, kf, 12);
+                    set_u32(b, vf, 13);
+                },
+            )?;
+        }
+        Ok(self.keep(vec![o, lse]))
     }
 
     /// Momentum, Nesterov, five Newton-Schulz iterations with tessl GEMMs,

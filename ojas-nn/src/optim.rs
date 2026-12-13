@@ -57,18 +57,19 @@ fn check_grads_finite<B: Backend>(
     grads: &[Option<Tensor>],
     max_abs: Option<f32>,
 ) -> Result<(), OjasError> {
-    backend.sync()?;
-    for g in grads.iter().flatten() {
-        let host = backend.download(g)?;
-        let vals = host.to_f32_vec()?;
-        for &v in &vals {
-            if !v.is_finite() {
+    let present: Vec<&Tensor> = grads.iter().flatten().collect();
+    if present.is_empty() {
+        backend.sync()?;
+        return Ok(());
+    }
+    let summaries = backend.scan_f32_grads(&present, false)?;
+    for summary in summaries {
+        if summary.non_finite {
+            return Err(OjasError::NonFinite { op });
+        }
+        if let Some(limit) = max_abs {
+            if summary.max_abs > limit {
                 return Err(OjasError::NonFinite { op });
-            }
-            if let Some(limit) = max_abs {
-                if v.abs() > limit {
-                    return Err(OjasError::NonFinite { op });
-                }
             }
         }
     }

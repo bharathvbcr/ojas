@@ -688,6 +688,31 @@ pub const KERNEL_GRIDS: &[(&str, GridKind)] = &[
         GridKind::Folded("chunk c >= word 4 (the dispatch's chunk end)"),
     ),
     ("norm_finish", GridKind::Single("one workgroup, (1, 1, 1)")),
+    (
+        "scan_partial",
+        GridKind::Folded("chunk c >= word 3 (the dispatch's chunk end)"),
+    ),
+    (
+        "scan_finish",
+        GridKind::Folded("tensor t >= word 0 (num_tensors)"),
+    ),
+    // quant.wgsl.
+    (
+        "dequant_affine_bf16",
+        GridKind::Folded("lane 2 * word_i >= word 0 (elements)"),
+    ),
+    (
+        "linear_q_fwd",
+        GridKind::Exact(
+            "grid (ceil(N / 64), ceil(M / 64)), each axis checked; row/col guarded on store",
+        ),
+    ),
+    (
+        "linear_q_bwd_in",
+        GridKind::Exact(
+            "grid (ceil(K / 64), ceil(M / 64)), each axis checked; row/col guarded on store",
+        ),
+    ),
     // attention.wgsl, cached_attention.wgsl.
     (
         "attn_bwd_dr",
@@ -1227,6 +1252,7 @@ mod tests {
             WgslModule::Gdn,
             WgslModule::GeneralAttention,
             WgslModule::Spatial,
+            WgslModule::Quant,
         ]
         .into_iter()
         .map(|m| (format!("{m:?}"), wgsl_module(m).unwrap()))

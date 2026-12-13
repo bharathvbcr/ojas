@@ -21,7 +21,39 @@ const PER: u32 = 16u; // CHUNK / 256
 @group(0) @binding(2) var<storage, read_write> part: array<vec2<f32>>;
 @group(0) @binding(3) var<storage, read> tbl: array<u32>;
 @group(0) @binding(4) var<storage, read_write> status: array<atomic<u32>>;
+@group(0) @binding(5) var<storage, read_write> scan_part: array<u32>;
+@group(0) @binding(6) var<storage, read_write> scan_out: array<u32>;
 {{DECLS}}
+
+var<workgroup> red_u: array<u32, 256>;
+
+fn tree_max_u32(lane: u32, value: u32) -> u32 {
+    red_u[lane] = value;
+    workgroupBarrier();
+    for (var s = 128u; s > 0u; s = s >> 1u) {
+        if (lane < s) {
+            red_u[lane] = max(red_u[lane], red_u[lane + s]);
+        }
+        workgroupBarrier();
+    }
+    let peak = red_u[0];
+    workgroupBarrier();
+    return peak;
+}
+
+fn tree_or_u32(lane: u32, value: u32) -> u32 {
+    red_u[lane] = value;
+    workgroupBarrier();
+    for (var s = 128u; s > 0u; s = s >> 1u) {
+        if (lane < s) {
+            red_u[lane] = red_u[lane] | red_u[lane + s];
+        }
+        workgroupBarrier();
+    }
+    let mask = red_u[0];
+    workgroupBarrier();
+    return mask;
+}
 
 fn load(s: u32, i: u32) -> f32 {
     switch s {
@@ -141,5 +173,120 @@ fn scale_multi(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw
         if (i < n) {
             scale_at(s, i, k);
         }
+    }
+}
+
+// Per-chunk gradient scan: records bit-exact max(|x|) bits, non-finite flags
+// (bit 0 = Inf, bit 1 = NaN), max finite |x|, and scaled sum of squares
+// (when pw(4u) != 0u) into scan_part[4 * c .. 4 * c + 4].
+@compute @workgroup_size(256, 1, 1)
+fn scan_partial(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let c = pw(2u) + flat_group(wg, nwg);
+    if (c >= pw(3u)) { return; }
+    let s = slot_of(c);
+    let t = pw(0u) + s;
+    let n = tbl[2u * t];
+    let lo = (c - tbl[2u * t + 1u]) * CHUNK;
+    let want_norm = pw(4u) != 0u;
+    var v: array<f32, 16>;
+    var max_b = 0u;
+    var flags = 0u;
+    var peak = 0.0;
+    for (var j = 0u; j < PER; j = j + 1u) {
+        let i = lo + j * 256u + lid.x;
+        var a = 0.0;
+        if (i < n) {
+            a = load(s, i);
+            let ab = bitcast<u32>(a) & 0x7fffffffu;
+            max_b = max(max_b, ab);
+            if (ab == 0x7f800000u) {
+                flags = flags | 1u;
+                a = 0.0;
+            } else if (ab > 0x7f800000u) {
+                flags = flags | 2u;
+                a = 0.0;
+            } else {
+                peak = max(peak, abs(a));
+            }
+        }
+        v[j] = a;
+    }
+    let max_b_all = tree_max_u32(lid.x, max_b);
+    let flags_all = tree_or_u32(lid.x, flags);
+    var m = 0.0;
+    var total = 0.0;
+    if (want_norm) {
+        m = tree_max(lid.x, peak);
+        var acc = 0.0;
+        if (m > 0.0) {
+            for (var j = 0u; j < PER; j = j + 1u) {
+                let r = v[j] / m;
+                acc = acc + r * r;
+            }
+        }
+        total = tree_sum(lid.x, acc);
+    }
+    if (lid.x == 0u) {
+        scan_part[4u * c + 0u] = max_b_all;
+        scan_part[4u * c + 1u] = flags_all;
+        scan_part[4u * c + 2u] = bitcast<u32>(m);
+        scan_part[4u * c + 3u] = bitcast<u32>(total);
+    }
+}
+
+// Per-tensor finish: one workgroup per tensor t reduces its chunks in
+// scan_part[c0..c1) into scan_out[4 * t .. 4 * t + 4].
+// Words: 0 num_tensors, 1 total_chunks, 2 want_norm.
+@compute @workgroup_size(256, 1, 1)
+fn scan_finish(
+    @builtin(workgroup_id) wg: vec3<u32>,
+    @builtin(num_workgroups) nwg: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let t = flat_group(wg, nwg);
+    let num_t = pw(0u);
+    if (t >= num_t) { return; }
+    let c0 = tbl[2u * t + 1u];
+    var c1 = pw(1u);
+    if (t + 1u < num_t) {
+        c1 = tbl[2u * (t + 1u) + 1u];
+    }
+    let want_norm = pw(2u) != 0u;
+    var max_b = 0u;
+    var flags = 0u;
+    var peak = 0.0;
+    for (var c = c0 + lid.x; c < c1; c = c + 256u) {
+        max_b = max(max_b, scan_part[4u * c + 0u]);
+        flags = flags | scan_part[4u * c + 1u];
+        if (want_norm) {
+            peak = max(peak, bitcast<f32>(scan_part[4u * c + 2u]));
+        }
+    }
+    let max_b_all = tree_max_u32(lid.x, max_b);
+    let flags_all = tree_or_u32(lid.x, flags);
+    var big = 0.0;
+    var total = 0.0;
+    if (want_norm) {
+        big = tree_max(lid.x, peak);
+        var acc = 0.0;
+        if (big > 0.0) {
+            for (var c = c0 + lid.x; c < c1; c = c + 256u) {
+                let cm = bitcast<f32>(scan_part[4u * c + 2u]);
+                let cs = bitcast<f32>(scan_part[4u * c + 3u]);
+                let r = cm / big;
+                acc = acc + cs * (r * r);
+            }
+        }
+        total = tree_sum(lid.x, acc);
+    }
+    if (lid.x == 0u) {
+        scan_out[4u * t + 0u] = max_b_all;
+        scan_out[4u * t + 1u] = flags_all;
+        scan_out[4u * t + 2u] = bitcast<u32>(big);
+        scan_out[4u * t + 3u] = bitcast<u32>(total);
     }
 }
