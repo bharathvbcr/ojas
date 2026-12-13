@@ -7,9 +7,12 @@
 //! index 0 upward in `f32` without `mul_add`, and the bits do not depend on
 //! the thread count.
 
-use ojas_core::{Budget, LinearDims, OjasError};
+use ojas_core::{AffineSpec, Budget, LinearDims, OjasError};
 
-use crate::gemm::{fma, gemm_out, scratch, single_task, whole_call, Mat, TASK_MACS};
+use crate::gemm::{
+    fma, gemm_out, gemm_q_out, gemm_q_scratch, scratch, single_task, whole_call, AffineWeight, Mat,
+    TASK_MACS,
+};
 use crate::pool::{scoped, Exec};
 use crate::validate::{product, room_for, shape};
 
@@ -272,6 +275,67 @@ fn overflow(op: &'static str) -> OjasError {
         op,
         detail: "linear scratch length overflows".to_string(),
     }
+}
+
+/// Fused quantised linear forward: `y = x @ dequant(packed, scales, biases)^T`
+/// without materialising a full `[out, in]` weight buffer.
+pub(crate) fn linear_q_forward(
+    op: &'static str,
+    budget: &Budget,
+    exec: Exec<'_>,
+    x: &[f32],
+    (packed, scales, biases, spec): (&[u32], &[u16], &[u16], AffineSpec),
+    dims: &LinearDims,
+    y: &mut [f32],
+) -> Result<(), OjasError> {
+    let (rows, kin, nout) = (dims.rows, dims.in_features, dims.out_features);
+    if x.len() != product(op, &[rows, kin])? || y.len() != product(op, &[rows, nout])? {
+        return Err(shape(op, "linear_q data length does not match shape"));
+    }
+    let _scratch = room_for(op, budget, gemm_q_scratch(op, exec, rows, kin, nout)?)?;
+    let x_mat = Mat::row_major(x, rows, kin);
+    let w = AffineWeight {
+        packed,
+        scales,
+        biases,
+        spec,
+        rows: nout,
+        cols: kin,
+        transposed: true,
+    };
+    gemm_q_out(op, exec, &x_mat, &w, y)
+}
+
+/// Fused quantised linear backward-input: `grad_x = grad_y @ dequant(packed, scales, biases)`
+/// without materialising a full `[out, in]` weight buffer.
+pub(crate) fn linear_q_backward_input(
+    op: &'static str,
+    budget: &Budget,
+    exec: Exec<'_>,
+    grad_y: &[f32],
+    (packed, scales, biases, spec): (&[u32], &[u16], &[u16], AffineSpec),
+    dims: &LinearDims,
+    grad_x: &mut [f32],
+) -> Result<(), OjasError> {
+    let (rows, kin, nout) = (dims.rows, dims.in_features, dims.out_features);
+    if grad_y.len() != product(op, &[rows, nout])? || grad_x.len() != product(op, &[rows, kin])? {
+        return Err(shape(
+            op,
+            "linear_q backward data length does not match shape",
+        ));
+    }
+    let _scratch = room_for(op, budget, gemm_q_scratch(op, exec, rows, nout, kin)?)?;
+    let g_mat = Mat::row_major(grad_y, rows, nout);
+    let w = AffineWeight {
+        packed,
+        scales,
+        biases,
+        spec,
+        rows: nout,
+        cols: kin,
+        transposed: false,
+    };
+    gemm_q_out(op, exec, &g_mat, &w, grad_x)
 }
 
 #[cfg(test)]

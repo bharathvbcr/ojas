@@ -18,7 +18,7 @@ use std::path::Path;
 use common::{metal, GIB};
 use ojas_core::{
     dequant_affine_bf16_dims, f32_to_bf16, quantize_affine, AffineSpec, BackendCore, BackendFloat,
-    BackendModule, Budget, DType, OjasError, Tensor,
+    BackendModule, Budget, DType, Numerics, OjasError, Tensor,
 };
 use ojas_cpu::CpuBackend;
 use ojas_metal::{MetalBackend, WaitCounts};
@@ -386,7 +386,7 @@ fn ring_waits(m: &MetalBackend, before: &WaitCounts) -> u64 {
 }
 
 #[test]
-fn sixty_five_pending_dequants_force_a_settle_and_all_complete() {
+fn over_sixty_four_pending_dequants_use_slab_with_zero_fault_ring_waits() {
     let m = metal();
     let c = cpu();
     let p = good(AffineSpec::q8());
@@ -395,22 +395,24 @@ fn sixty_five_pending_dequants_force_a_settle_and_all_complete() {
     m.sync().unwrap();
     let before = m.wait_counts();
     let mut outs = Vec::new();
-    for _ in 0..RING {
+    for _ in 0..(RING * 2 + 5) {
         outs.push(dev.run(&m).unwrap());
     }
-    assert_eq!(ring_waits(&m, &before), 0, "{RING} dequants fit the ring");
-    outs.push(dev.run(&m).unwrap());
-    assert_eq!(ring_waits(&m, &before), 1, "the 65th forces one settle");
+    assert_eq!(
+        ring_waits(&m, &before),
+        0,
+        "slab-backed dequant never fires Wait::FaultRing"
+    );
     m.sync().unwrap();
     for (i, o) in outs.iter().enumerate() {
         expect_same(&format!("dequant {i}"), &bits_of(o), &want);
     }
 }
 
-/// The dequant that forces the settle takes its word only after the settle, so its own fault is
-/// not drained and lost with the others.
+/// The 65th pending dequant uses the status slab without a fault-ring settle and still reports its
+/// own fault cleanly at sync.
 #[test]
-fn the_dequant_that_forces_the_settle_can_itself_fault() {
+fn the_sixty_fifth_pending_dequant_reports_its_own_fault_without_a_ring_wait() {
     let m = metal();
     let (bad, ok) = (
         overflowing(AffineSpec::q8()).up(&m),
@@ -420,7 +422,11 @@ fn the_dequant_that_forces_the_settle_can_itself_fault() {
     let before = m.wait_counts();
     let mut outs: Vec<Tensor> = (0..RING).map(|_| ok.run(&m).unwrap()).collect();
     outs.push(bad.run(&m).unwrap());
-    assert_eq!(ring_waits(&m, &before), 1, "the 65th forced the settle");
+    assert_eq!(
+        ring_waits(&m, &before),
+        0,
+        "slab-backed dequant never fires Wait::FaultRing"
+    );
     assert_fault(&m, "the 65th of 65", OP);
 }
 
@@ -756,4 +762,203 @@ fn batch_norm_over_a_dequantised_gamma_skips_its_scan_and_a_faulted_one_is_resca
         "the withdrawn mark makes the next use scan the gamma"
     );
     assert_fault(&m, "the rescanned gamma", "batch_norm_forward");
+}
+
+// --- fused linear_q_forward / linear_q_backward_input --------------------------------------------
+
+#[test]
+fn linear_q_forward_and_backward_input_match_cpu_for_q4_q8_f32_bf16() {
+    let m = metal();
+    let c = cpu();
+    let h = host();
+    for &(rows, kin, nout) in &[(1usize, 64usize, 1usize), (17, 128, 37), (33, 256, 64)] {
+        for spec in [AffineSpec::q4(), AffineSpec::q8()] {
+            let parts = quantized_parts(spec, nout, kin, 700 + (rows + kin + nout) as u64);
+            let dev = parts.up(&m);
+            for bf16 in [false, true] {
+                let x_f32 = common::rand(&[rows, kin], 11, 0.5);
+                let gy_f32 = common::rand(&[rows, nout], 29, 0.5);
+                let x_host = if bf16 {
+                    let bits: Vec<u16> = x_f32
+                        .as_slice()
+                        .unwrap()
+                        .iter()
+                        .map(|&v| f32_to_bf16(v))
+                        .collect();
+                    Tensor::from_bf16_bits(&bits, &[rows, kin], &h).unwrap()
+                } else {
+                    x_f32
+                };
+                let gy_host = if bf16 {
+                    let bits: Vec<u16> = gy_f32
+                        .as_slice()
+                        .unwrap()
+                        .iter()
+                        .map(|&v| f32_to_bf16(v))
+                        .collect();
+                    Tensor::from_bf16_bits(&bits, &[rows, nout], &h).unwrap()
+                } else {
+                    gy_f32
+                };
+
+                let want_y = c
+                    .linear_q_forward(&x_host, &parts.packed, &parts.scales, &parts.biases, spec)
+                    .unwrap();
+                let want_dx = c
+                    .linear_q_backward_input(
+                        &x_host,
+                        &parts.packed,
+                        &parts.scales,
+                        &parts.biases,
+                        spec,
+                        &gy_host,
+                    )
+                    .unwrap();
+
+                let x_dev = m.upload(&x_host).unwrap();
+                let gy_dev = m.upload(&gy_host).unwrap();
+                let got_y = m
+                    .linear_q_forward(&x_dev, &dev.packed, &dev.scales, &dev.biases, spec)
+                    .unwrap();
+                let got_dx = m
+                    .linear_q_backward_input(
+                        &x_dev,
+                        &dev.packed,
+                        &dev.scales,
+                        &dev.biases,
+                        spec,
+                        &gy_dev,
+                    )
+                    .unwrap();
+                m.sync().unwrap();
+
+                let tag = format!("[{rows}, {kin}] -> {nout} {:?} bf16={bf16}", spec.bits());
+                for (name, got, want) in [
+                    ("fwd", common::down(&got_y), want_y.as_slice().unwrap()),
+                    ("bwd_in", common::down(&got_dx), want_dx.as_slice().unwrap()),
+                ] {
+                    assert_eq!(got.len(), want.len(), "{tag} {name}: len");
+                    for (i, (&g, &w)) in got.iter().zip(want).enumerate() {
+                        let tol = 1e-4 + 1e-4 * w.abs();
+                        assert!(
+                            (g - w).abs() <= tol,
+                            "{tag} {name} [{i}]: got {g}, want {w}, diff {}",
+                            (g - w).abs()
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn linear_q_exact_mode_uses_fixed_order_path_and_matches_cpu() {
+    let m = metal().with_numerics(Numerics::Exact);
+    let c = CpuBackend::new(Budget::new(8 * GIB)).with_numerics(Numerics::Exact);
+    let parts = quantized_parts(AffineSpec::q4(), 32, 128, 901);
+    let dev = parts.up(&m);
+    let x_host = common::rand(&[5, 128], 13, 0.5);
+    let gy_host = common::rand(&[5, 32], 17, 0.5);
+    let want_y = c
+        .linear_q_forward(
+            &x_host,
+            &parts.packed,
+            &parts.scales,
+            &parts.biases,
+            parts.spec,
+        )
+        .unwrap();
+    let want_dx = c
+        .linear_q_backward_input(
+            &x_host,
+            &parts.packed,
+            &parts.scales,
+            &parts.biases,
+            parts.spec,
+            &gy_host,
+        )
+        .unwrap();
+    let x_dev = m.upload(&x_host).unwrap();
+    let gy_dev = m.upload(&gy_host).unwrap();
+    let got_y = m
+        .linear_q_forward(&x_dev, &dev.packed, &dev.scales, &dev.biases, parts.spec)
+        .unwrap();
+    let got_dx = m
+        .linear_q_backward_input(
+            &x_dev,
+            &dev.packed,
+            &dev.scales,
+            &dev.biases,
+            parts.spec,
+            &gy_dev,
+        )
+        .unwrap();
+    m.sync().unwrap();
+    let got_y_vec = common::down(&got_y);
+    let want_y_slice = want_y.as_slice().unwrap();
+    assert_eq!(got_y_vec.len(), want_y_slice.len());
+    for (got, want) in got_y_vec.iter().zip(want_y_slice) {
+        assert!((got - want).abs() <= 1e-5, "exact fwd: {got} vs {want}");
+    }
+    let got_dx_vec = common::down(&got_dx);
+    let want_dx_slice = want_dx.as_slice().unwrap();
+    assert_eq!(got_dx_vec.len(), want_dx_slice.len());
+    for (got, want) in got_dx_vec.iter().zip(want_dx_slice) {
+        assert!((got - want).abs() <= 1e-5, "exact bwd: {got} vs {want}");
+    }
+}
+
+#[test]
+fn linear_q_faults_on_nonfinite_weight_input_and_grad() {
+    let m = metal();
+    let ok = good(AffineSpec::q8()).up(&m);
+    let bad = overflowing(AffineSpec::q8()).up(&m);
+    let x_ok = common::up(&m, &common::host(&vec![1.0; 2 * 64], &[2, 64]));
+    let gy_ok = common::up(&m, &common::host(&vec![1.0; 2], &[2, 1]));
+    let mut x_bad_vec = vec![1.0f32; 2 * 64];
+    x_bad_vec[7] = f32::NAN;
+    let x_bad = common::up(&m, &common::host(&x_bad_vec, &[2, 64]));
+    let gy_bad = common::up(&m, &common::host(&[1.0, f32::INFINITY], &[2, 1]));
+
+    m.linear_q_forward(&x_ok, &bad.packed, &bad.scales, &bad.biases, bad.spec)
+        .unwrap();
+    assert_fault(&m, "fwd overflowing weight", "linear_q_forward");
+
+    m.linear_q_forward(&x_bad, &ok.packed, &ok.scales, &ok.biases, ok.spec)
+        .unwrap();
+    assert_fault(&m, "fwd NaN input", "linear_q_forward");
+
+    m.linear_q_backward_input(&x_bad, &ok.packed, &ok.scales, &ok.biases, ok.spec, &gy_ok)
+        .unwrap();
+    assert_fault(&m, "bwd_in NaN input", "linear_q_backward_input");
+
+    m.linear_q_backward_input(&x_ok, &ok.packed, &ok.scales, &ok.biases, ok.spec, &gy_bad)
+        .unwrap();
+    assert_fault(&m, "bwd_in Inf grad", "linear_q_backward_input");
+}
+
+/// Fused `linear_q_forward` and `linear_q_backward_input` succeed under a budget far smaller
+/// than a materialised `[nout, kin]` bf16/f32 weight buffer.
+#[test]
+fn linear_q_runs_without_materialising_dense_weight_buffer() {
+    let pool = metal();
+    let (rows, kin, nout) = (4usize, 1024usize, 1024usize);
+    let dev = quantized_parts(AffineSpec::q4(), nout, kin, 1337).up(&pool);
+    let x = common::up(&pool, &common::rand(&[rows, kin], 1, 0.5));
+    let gy = common::up(&pool, &common::rand(&[rows, nout], 2, 0.5));
+    // Dense `[1024, 1024]` bf16 weight alone would require 2 MiB (4 MiB in f32);
+    // give the op only 64 KiB (enough for the `[4, 1024]` f32 output = 16 KiB).
+    let tight = pool.with_budget(Budget::new(64 * 1024));
+    let y = tight
+        .linear_q_forward(&x, &dev.packed, &dev.scales, &dev.biases, dev.spec)
+        .expect("fused linear_q_forward must not materialise [nout, kin]");
+    assert_eq!(y.shape(), [rows, nout]);
+    drop(y);
+    let dx = tight
+        .linear_q_backward_input(&x, &dev.packed, &dev.scales, &dev.biases, dev.spec, &gy)
+        .expect("fused linear_q_backward_input must not materialise [nout, kin]");
+    assert_eq!(dx.shape(), [rows, kin]);
+    drop(dx);
+    tight.sync().unwrap();
 }

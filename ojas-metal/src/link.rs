@@ -27,14 +27,10 @@ pub(crate) type Res<T> = Result<T, OjasError>;
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DequantFail {
-    /// The waited commit that frees ring words, with every word in use.
-    RingSettle,
-    /// The status entry, after a ring word was taken.
+    /// Taking the status slot in the slab.
     Status,
-    /// After the status entry holds the word, where tessl's refusal would come.
+    /// After the status entry is pushed, where tessl's refusal would come.
     Dispatch,
-    /// The zeroing of the first word a scan drains.
-    Unzero,
 }
 
 /// Why the device thread made a waited commit: the trigger that called it.
@@ -55,8 +51,10 @@ pub(crate) enum Wait {
     WorkingSet,
     /// Every status slot was taken.
     SlabFull,
-    /// Every fault word of the dequant ring was held by a pending dequant
-    /// (`DEQUANT_FAULT_WORDS`, `device.rs`).
+    /// Retired: `dequant_affine_bf16` now writes its fault word directly into
+    /// the 4096-slot status slab (`dequant_affine_bf16_at_offset`), so this
+    /// wait trigger is never fired and [`WaitCounts::fault_ring`] stays 0.
+    #[allow(dead_code)]
     FaultRing,
     /// An allocation failed, and dropped buffers only recycle after a wait.
     Recycle,
@@ -1774,8 +1772,8 @@ pub(crate) enum Cmd {
     /// `Bf16` buffer of `rows * cols` elements. `bits` is the **ojas**
     /// width, because this file also builds without tessl; the device
     /// thread maps it (`affine.rs`). The kernel's non-finite flag goes to
-    /// one word of the fault ring, which the next scan turns into
-    /// `NonFinite { op: "dequant_affine_bf16" }`.
+    /// the op's slot in the status slab (`ST_OUT`), which the next scan
+    /// turns into `NonFinite { op: "dequant_affine_bf16" }`.
     DequantAffine {
         packed: Arg,
         scales: Arg,
@@ -1783,6 +1781,41 @@ pub(crate) enum Cmd {
         bits: ojas_core::AffineBits,
         rows: u32,
         cols: u32,
+    },
+    /// Fused `linear_q_forward`: `Y[rows, nout] = X[rows, kin] @ W[nout, kin]^T`
+    /// where `W` is an MLX-affine group-64 quantised weight (`packed`,
+    /// `scales`, `biases` at offset 0). `x_bf16` selects the `Bf16` or `F32`
+    /// activation kernel. Any non-finite activation, scale, bias, dequantised
+    /// weight or output raises the op's slot in the status slab (`ST_OUT`).
+    LinearQForward {
+        x: Arg,
+        x_bf16: bool,
+        packed: Arg,
+        scales: Arg,
+        biases: Arg,
+        bits: ojas_core::AffineBits,
+        rows: u32,
+        kin: u32,
+        nout: u32,
+    },
+    /// Fused `linear_q_backward_input`: `dX[rows, kin] = dY[rows, nout] @ W[nout, kin]`
+    /// where `W` is an MLX-affine group-64 quantised weight (`packed`,
+    /// `scales`, `biases` at offset 0). `x` is scanned for finiteness into
+    /// `ST_IN` (matching `linear_backward_input`), and the fused kernel writes
+    /// any non-finite gradient, scale, bias, dequantised weight or output fault
+    /// into `ST_OUT` of the same status slab slot.
+    LinearQBwdInput {
+        x: Arg,
+        x_bf16: bool,
+        gy: Arg,
+        gy_bf16: bool,
+        packed: Arg,
+        scales: Arg,
+        biases: Arg,
+        bits: ojas_core::AffineBits,
+        rows: u32,
+        kin: u32,
+        nout: u32,
     },
 }
 

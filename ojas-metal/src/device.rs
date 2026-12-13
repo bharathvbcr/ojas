@@ -113,15 +113,6 @@ const NORM_SLOTS: usize = 24;
 
 /// Status slots in the slab. A full slab forces a waited commit.
 const SLAB_SLOTS: usize = 4096;
-/// Fault words in the dequant ring: one 4-byte internal buffer each, because tessl binds its fault
-/// operand at offset 0 and so cannot be handed a slot of the slab. A pending dequant holds its
-/// word until a scan reads it, so the 65th dequant between two waited commits forces one
-/// ([`Wait::FaultRing`]). The ring is 64 against `SLAB_SLOTS` 4096: a step that dequantises more
-/// than 64 matrices between syncs pays one extra waited commit per 64. A caller that runs a whole
-/// step on the dequant (the W3 loader) must count those waits (`WaitCounts::fault_ring`) over the
-/// 2B step. The ring retires when tessl takes an offset-taking fault binding, which would let a
-/// slab slot be passed.
-const DEQUANT_FAULT_WORDS: usize = 64;
 /// Dispatches between unwaited commits.
 const OVERLAP_DISPATCHES: usize = 256;
 /// Largest upload carried inline (in tessl's constant arena) while work is
@@ -569,17 +560,14 @@ struct Entry {
     /// composition's first op, which would have returned `Ok`).
     sealed: bool,
     /// The buffer whose [`Book::clean`] mark this entry earned: a `Worker::freeze` scan's, or
-    /// `dequant_affine`'s output, finite once its ring word is read. A fault in the entry
+    /// `dequant_affine`'s output, finite once its status slab slot is read. A fault in the entry
     /// withdraws the mark (and, for a derived one, its direct copies').
     clean_of: Option<u64>,
-    /// The dequant ring word (`Worker::fault_words`) this entry's kernel raises, held until a scan
-    /// of the entry reads and zeroes it, or until the command that took it fails.
-    fault_word: Option<usize>,
 }
 
 /// A buffer known finite and never written: a frozen parameter after
 /// [`Worker::freeze`], or an exact widening of one; or the output of
-/// `dequant_affine`, finite once its ring word is read. Ops skip their finite
+/// `dequant_affine`, finite once its status slab slot is read. Ops skip their finite
 /// scan of an operand window inside `windows`, and every in-place op refuses
 /// a frozen buffer (and withdraws a derived one's mark), so the mark cannot go
 /// stale.
@@ -597,12 +585,6 @@ struct Book {
     /// Slots taken since the slab was last cleared.
     used: usize,
     pending: Vec<Entry>,
-    /// Ring words no pending entry holds, all zero. A word leaves this list when a dequant takes it
-    /// and returns to it only after its entry is scanned (read, then zeroed) or dropped before its
-    /// kernel was encoded.
-    free_words: Vec<usize>,
-    /// Drained ring words that could not be zeroed yet: held out of `free_words` and retried.
-    quarantine: Vec<usize>,
     /// The command being run.
     cmd: u64,
     /// The first fault found and not yet reported.
@@ -719,8 +701,6 @@ struct Worker {
     /// Waited commits, shared with every handle (`MetalBackend::waits`).
     waits: Arc<Waits>,
     slab: GpuBuffer,
-    /// The dequant ring, `DEQUANT_FAULT_WORDS` one-word buffers.
-    fault_words: Vec<GpuBuffer>,
     /// One word per `ojas_scale_multi` slot, at offset `4 * slot`, bound in
     /// the slots a short last group leaves unused. The kernel never touches
     /// them; binding these, not a repeat of a gradient, keeps every
@@ -786,12 +766,6 @@ impl Worker {
             .alloc_internal_buffer(SLAB_SLOTS * ST_BYTES)
             .map_err(metal_err)?;
         slab.try_contents_u32().map_err(metal_err)?.fill(0);
-        let mut fault_words = Vec::with_capacity(DEQUANT_FAULT_WORDS);
-        for _ in 0..DEQUANT_FAULT_WORDS {
-            let word = rt.alloc_internal_buffer(4).map_err(metal_err)?;
-            word.try_contents_u32().map_err(metal_err)?.fill(0);
-            fault_words.push(word);
-        }
         let spare = rt
             .alloc_internal_buffer(NORM_SLOTS * 4)
             .map_err(metal_err)?;
@@ -799,8 +773,6 @@ impl Worker {
         let book = Book {
             used: 0,
             pending: Vec::new(),
-            free_words: (0..DEQUANT_FAULT_WORDS).rev().collect(),
-            quarantine: Vec::new(),
             cmd: 0,
             fault: None,
             dirty: false,
@@ -835,7 +807,6 @@ impl Worker {
             poisoned: false,
             waits,
             slab,
-            fault_words,
             spare,
             book: RefCell::new(book),
             #[cfg(test)]
@@ -1047,17 +1018,7 @@ impl Worker {
         self.note_dispatches();
         if out.is_err() {
             let mut book = self.book.borrow_mut();
-            let mut dropped = Vec::new();
-            book.pending.retain(|e| {
-                let keep = e.cmd != id || e.sealed;
-                if !keep {
-                    dropped.extend(e.fault_word);
-                }
-                keep
-            });
-            // A dequant that failed never encoded its kernel (tessl validates before it encodes,
-            // and the dispatch is the last step), so its word is still zero and free again.
-            book.free_words.extend(dropped);
+            book.pending.retain(|e| e.cmd != id || e.sealed);
             return out;
         }
         if let Err(err) = self.after_command() {
@@ -1225,34 +1186,10 @@ impl Worker {
 
     fn scan(&self, scan: Scan) -> Res<()> {
         let mut book = self.book.borrow_mut();
-        self.retry_quarantine(&mut book);
         if book.used == 0 {
             return Ok(());
         }
         let current = book.cmd;
-        #[cfg(test)]
-        let inject_unzero = book
-            .fail_dequant
-            .take_if(|at| *at == DequantFail::Unzero)
-            .is_some();
-        #[cfg(not(test))]
-        let inject_unzero = false;
-        // Ring words of the entries this scan drains. A mapping is an exclusive host lease on the
-        // runtime, so each word is mapped alone, and before the slab is: a mapping that fails
-        // here leaves the pending list and every word as they were. With no dequant among the
-        // drained entries nothing in the ring is touched.
-        let drained_words: Vec<usize> = book
-            .pending
-            .iter()
-            .filter(|e| scan == Scan::All || e.cmd != current)
-            .filter_map(|e| e.fault_word)
-            .collect();
-        let mut raised = HashSet::new();
-        for &w in &drained_words {
-            if self.fault_words[w].try_contents_u32().map_err(metal_err)?[0] != 0 {
-                raised.insert(w);
-            }
-        }
         let mut words = self.slab.try_contents_u32().map_err(metal_err)?;
         let mut kept = Vec::new();
         let mut fault = book.fault;
@@ -1263,10 +1200,7 @@ impl Worker {
                 continue;
             }
             let w = &words[e.slot * ST_WORDS..(e.slot + 1) * ST_WORDS];
-            if w[ST_IN as usize] != 0
-                || w[ST_OUT as usize] != 0
-                || e.fault_word.is_some_and(|w| raised.contains(&w))
-            {
+            if w[ST_IN as usize] != 0 || w[ST_OUT as usize] != 0 {
                 withdrawn.extend(e.clean_of);
                 if fault.is_none() {
                     fault = Some(e.op);
@@ -1292,40 +1226,7 @@ impl Worker {
                 !withdrawn.contains(id) && !c.from.is_some_and(|from| withdrawn.contains(&from))
             });
         }
-        // The drained words are zeroed, then free for the next dequant. A word that cannot be
-        // zeroed (a stale flag would be a false fault) goes to `quarantine`, and every scan and
-        // `take_fault_word` retries it, so it is never lost and no error is returned after the
-        // bookkeeping above has landed.
-        for (i, w) in drained_words.into_iter().enumerate() {
-            if self.zero_word(w, inject_unzero && i == 0).is_ok() {
-                book.free_words.push(w);
-            } else {
-                book.quarantine.push(w);
-            }
-        }
         Ok(())
-    }
-
-    /// Zero ring word `w`. `inject` fails it, for `DequantFail::Unzero`.
-    fn zero_word(&self, w: usize, inject: bool) -> Res<()> {
-        if inject {
-            return Err(metal_err("injected dequant failure at Unzero"));
-        }
-        let mut word = self.fault_words[w].try_contents_u32().map_err(metal_err)?;
-        word[0] = 0;
-        Ok(())
-    }
-
-    /// Retry the zeroing of every quarantined word; the ones that now zero return to the ring.
-    fn retry_quarantine(&self, book: &mut Book) {
-        let words = std::mem::take(&mut book.quarantine);
-        for w in words {
-            if self.zero_word(w, false).is_ok() {
-                book.free_words.push(w);
-            } else {
-                book.quarantine.push(w);
-            }
-        }
     }
 
     /// Hand the pending fault to the caller, once.
@@ -1637,19 +1538,6 @@ impl Worker {
     /// forces a waited commit first; at this point every slot already taken
     /// belongs to fully encoded work.
     fn status(&self, op: &'static str) -> Res<St> {
-        self.status_entry(op, None)
-    }
-
-    /// [`Self::status`] for an entry that also holds ring word `fault_word`: the scan that drains
-    /// the entry reads and frees the word. The word is held by the caller across this call, which
-    /// may settle, and so is in neither the free list nor a pending entry while it does.
-    fn status_entry(&self, op: &'static str, fault_word: Option<usize>) -> Res<St> {
-        #[cfg(test)]
-        {
-            if fault_word.is_some() {
-                self.injected_dequant_failure(DequantFail::Status)?;
-            }
-        }
         if self.book.borrow().used == SLAB_SLOTS {
             self.note_dispatches();
             self.settle(Scan::All, Wait::SlabFull)?;
@@ -1667,7 +1555,6 @@ impl Worker {
             cmd,
             sealed: false,
             clean_of: None,
-            fault_word,
         });
         Ok(St {
             buf: self.slab.clone(),
@@ -2290,6 +2177,38 @@ impl Worker {
                 rows,
                 cols,
             } => self.dequant_affine([packed, scales, biases], bits, [rows, cols]),
+            Cmd::LinearQForward {
+                x,
+                x_bf16,
+                packed,
+                scales,
+                biases,
+                bits,
+                rows,
+                kin,
+                nout,
+            } => self.linear_q_fwd(x, x_bf16, [packed, scales, biases], bits, [rows, kin, nout]),
+            Cmd::LinearQBwdInput {
+                x,
+                x_bf16,
+                gy,
+                gy_bf16,
+                packed,
+                scales,
+                biases,
+                bits,
+                rows,
+                kin,
+                nout,
+            } => self.linear_q_bwd_input(
+                x,
+                x_bf16,
+                gy,
+                gy_bf16,
+                [packed, scales, biases],
+                bits,
+                [rows, kin, nout],
+            ),
             Cmd::Silu { x } => self.silu(x, None),
             Cmd::SiluBwd { x, gy } => self.silu(x, Some(gy)),
             Cmd::Sigmoid { x } => self.sigmoid(x, None),
@@ -5440,41 +5359,15 @@ impl Worker {
         Ok(())
     }
 
-    /// A free ring word, for a dequant about to take its status slot. With none free, the pending
-    /// dequants are settled first (`Scan::All` reads and frees every word whose entry it drains,
-    /// the current command's included, which has taken no entry yet), counted as
-    /// [`Wait::FaultRing`]. A failed settle leaves the ring as it was.
-    fn take_fault_word(&self) -> Res<usize> {
-        if self.book.borrow().free_words.is_empty() {
-            #[cfg(test)]
-            {
-                self.injected_dequant_failure(DequantFail::RingSettle)?;
-            }
-            self.note_dispatches();
-            self.settle(Scan::All, Wait::FaultRing)?;
-        }
-        self.book
-            .borrow_mut()
-            .free_words
-            .pop()
-            .ok_or_else(|| metal_err("the dequant fault ring is still full after a waited commit"))
-    }
-
-    /// `dequant_affine_bf16`: tessl's kernel over whole buffers at offset 0, into a new bf16
-    /// buffer, its kernel's non-finite flag going to a ring word instead of a status slot.
-    ///
-    /// Order, which matters: the output is allocated (its retries settle only before the current
-    /// command), then a ring word is taken (a full ring settles `Scan::All`, so no entry of this
-    /// command may exist yet or its word would be scanned before its kernel was encoded), then the
-    /// status entry that holds the word, then the one dispatch. A refusal after the word is taken
-    /// returns it: here, or by `command` for an entry already pushed.
-    fn dequant_affine(
-        &mut self,
+    /// Validate and resolve the three buffers of an MLX-affine quantised weight
+    /// (`packed`, `scales`, `biases` at offset 0) for `[rows, cols]`.
+    fn affine_weight_bufs(
+        &self,
+        op: &'static str,
         [packed, scales, biases]: [Arg; 3],
         bits: ojas_core::AffineBits,
         [rows, cols]: [u32; 2],
-    ) -> Res<Reply> {
-        const OP: &str = "dequant_affine_bf16";
+    ) -> Res<(tessl::nn::AffineBits, [GpuBuffer; 3])> {
         let tessl_bits = crate::affine::checked_tessl_bits(bits).map_err(metal_err)?;
         let (rows_n, cols_n) = (rows as usize, cols as usize);
         // The size arithmetic has one owner: the host's `AffineSpec::geometry`.
@@ -5482,7 +5375,7 @@ impl Worker {
             groups: groups_per_row,
             words: words_per_row,
         } = ojas_core::AffineSpec::new(bits.bits(), ojas_core::AFFINE_GROUP_SIZE)?
-            .geometry(OP, rows_n, cols_n)?;
+            .geometry(op, rows_n, cols_n)?;
         let sizes = [
             (packed, 4, rows_n.checked_mul(words_per_row)),
             (scales, 2, rows_n.checked_mul(groups_per_row)),
@@ -5490,10 +5383,10 @@ impl Worker {
         ];
         let mut bufs = Vec::with_capacity(3);
         for (a, elem, want) in sizes {
-            let want = want.ok_or_else(|| metal_err(format!("{OP}: size overflows")))?;
+            let want = want.ok_or_else(|| metal_err(format!("{op}: size overflows")))?;
             if a.off != 0 || a.n != want {
                 return Err(metal_err(format!(
-                    "{OP}: operand window ({} elements at byte {}) is not the whole \
+                    "{op}: operand window ({} elements at byte {}) is not the whole \
                      {want}-element matrix part at offset 0",
                     a.n, a.off
                 )));
@@ -5507,33 +5400,74 @@ impl Worker {
                 .is_none_or(|bytes| bytes > buf.nbytes())
             {
                 return Err(metal_err(format!(
-                    "{OP}: device buffer {} of {} bytes is shorter than its {want} elements",
+                    "{op}: device buffer {} of {} bytes is shorter than its {want} elements",
                     a.id,
                     buf.nbytes()
                 )));
             }
             bufs.push(buf.clone());
         }
-        let elems = rows_n
-            .checked_mul(cols_n)
+        let [p_buf, s_buf, b_buf]: [GpuBuffer; 3] = bufs
+            .try_into()
+            .map_err(|_| metal_err(format!("{op}: missing affine weight buffers")))?;
+        Ok((tessl_bits, [p_buf, s_buf, b_buf]))
+    }
+
+    /// Resolve a `F32` or `Bf16` activation/gradient operand for fused
+    /// `linear_q_*` dispatch. Odd-element-offset `Bf16` windows (`off % 4 != 0`)
+    /// are widened into a 4-byte-aligned `F32` scratch buffer; all 4-byte-aligned
+    /// windows bind directly with zero copy.
+    fn linear_q_operand(
+        &self,
+        a: Arg,
+        bf16: bool,
+    ) -> Res<(GpuBuffer, usize, tessl::dequant::LinearQInputDType)> {
+        if bf16 {
+            let h = self.half_view(a)?;
+            if a.off.is_multiple_of(4) {
+                Ok((h.buf, a.off, tessl::dequant::LinearQInputDType::Bf16))
+            } else {
+                let tmp = self.fresh(h.n)?;
+                self.widen_into(&h, 0, &tmp)?;
+                Ok((tmp.buf, 0, tessl::dequant::LinearQInputDType::F32))
+            }
+        } else {
+            let v = self.view(a)?;
+            Ok((v.buf, v.off, tessl::dequant::LinearQInputDType::F32))
+        }
+    }
+
+    /// `dequant_affine_bf16`: tessl's kernel over whole buffers at offset 0, into a new bf16
+    /// buffer, its kernel's non-finite flag going to `ST_OUT` of the op's status slab slot.
+    fn dequant_affine(
+        &mut self,
+        [packed, scales, biases]: [Arg; 3],
+        bits: ojas_core::AffineBits,
+        [rows, cols]: [u32; 2],
+    ) -> Res<Reply> {
+        const OP: &str = "dequant_affine_bf16";
+        let (tessl_bits, bufs) =
+            self.affine_weight_bufs(OP, [packed, scales, biases], bits, [rows, cols])?;
+        let elems = (rows as usize)
+            .checked_mul(cols as usize)
             .ok_or_else(|| metal_err(format!("{OP}: size overflows")))?;
         let out_bytes = elems
             .checked_mul(2)
             .ok_or_else(|| metal_err(format!("{OP}: size overflows")))?;
         let out = self.alloc(out_bytes.next_multiple_of(4))?;
-        let word = self.take_fault_word()?;
-        if let Err(e) = self.status_entry(OP, Some(word)) {
-            self.book.borrow_mut().free_words.push(word);
-            return Err(e);
+        #[cfg(test)]
+        {
+            self.injected_dequant_failure(DequantFail::Status)?;
         }
-        // The kernel flags a non-finite output in the ring word this entry holds, so the output
-        // is known finite once that word is read, and a later use need not scan it again: the
-        // mark is the one `freeze` earns from its scan, withdrawn by the same `scan` when the
-        // word is raised (`clean_of`). The link is made here, on the entry just pushed, so the
-        // dispatch below stays the last step that can fail; the mark itself is inserted only after
-        // it. It is derived (`from`), not frozen: a write to the output withdraws it in
-        // `writable` instead of being refused, and a direct widened copy inherits it
-        // (`widen_bf16`) and loses it with this one. Until the scan reads the word, a use of the
+        let st = self.status(OP)?;
+        // The kernel flags a non-finite output in `ST_OUT` of this entry's status slab slot, so
+        // the output is known finite once that slot is scanned, and a later use need not scan it
+        // again: the mark is the one `freeze` earns from its scan, withdrawn by the same `scan`
+        // when the slot is raised (`clean_of`). The link is made here, on the entry just pushed,
+        // so the dispatch below stays the last step that can fail; the mark itself is inserted
+        // only after it. It is derived (`from`), not frozen: a write to the output withdraws it
+        // in `writable` instead of being refused, and a direct widened copy inherits it
+        // (`widen_bf16`) and loses it with this one. Until the scan reads the slot, a use of the
         // output runs unscanned, and a fault is still reported at the next sync under this op:
         // the entry precedes every entry a use records, so no later op's name can win.
         let id = self.next_id;
@@ -5542,13 +5476,13 @@ impl Worker {
             .borrow_mut()
             .pending
             .last_mut()
-            .expect("status_entry just pushed this dequant's entry")
+            .expect("status just pushed this dequant's entry")
             .clean_of = Some(id);
         #[cfg(test)]
         {
             self.injected_dequant_failure(DequantFail::Dispatch)?;
         }
-        tessl::dequant::dequant_affine_bf16(
+        tessl::dequant::dequant_affine_bf16_at_offset(
             &self.rt,
             tessl_bits,
             tessl::dequant::DequantAffineBank {
@@ -5557,7 +5491,8 @@ impl Worker {
                 biases: &bufs[2],
             },
             &out,
-            &self.fault_words[word],
+            &self.slab,
+            st.off + (ST_OUT as usize) * 4,
             tessl::nn::QuantShape {
                 rows,
                 cols,
@@ -5577,6 +5512,107 @@ impl Worker {
             id,
             bytes: out_bytes,
         }]))
+    }
+
+    /// Fused `linear_q_forward`: `Y[rows, nout] = X[rows, kin] @ W[nout, kin]^T`
+    /// without materialising `[nout, kin]` dense weights.
+    fn linear_q_fwd(
+        &mut self,
+        x: Arg,
+        x_bf16: bool,
+        [packed, scales, biases]: [Arg; 3],
+        bits: ojas_core::AffineBits,
+        [rows, kin, nout]: [u32; 3],
+    ) -> Res<Reply> {
+        const OP: &str = "linear_q_forward";
+        let (tessl_bits, bufs) =
+            self.affine_weight_bufs(OP, [packed, scales, biases], bits, [nout, kin])?;
+        let (x_buf, x_off, x_dtype) = self.linear_q_operand(x, x_bf16)?;
+        let out_elems = (rows as usize)
+            .checked_mul(nout as usize)
+            .ok_or_else(|| metal_err(format!("{OP}: size overflows")))?;
+        let y = self.fresh(out_elems)?;
+        let st = self.status(OP)?;
+        tessl::dequant::linear_q_forward_affine_at_offset(
+            &self.rt,
+            tessl_bits,
+            x_dtype,
+            &x_buf,
+            x_off,
+            tessl::dequant::DequantAffineBank {
+                packed: &bufs[0],
+                scales: &bufs[1],
+                biases: &bufs[2],
+            },
+            &y.buf,
+            &self.slab,
+            st.off + (ST_OUT as usize) * 4,
+            rows,
+            tessl::nn::QuantShape {
+                rows: nout,
+                cols: kin,
+                group_size: ojas_core::AFFINE_GROUP_SIZE as u32,
+            },
+        )
+        .map_err(metal_err)?;
+        Ok(self.keep(vec![y]))
+    }
+
+    /// Fused `linear_q_backward_input`: `dX[rows, kin] = dY[rows, nout] @ W[nout, kin]`
+    /// without materialising `[nout, kin]` dense weights. Validates `x` (`input`)
+    /// finiteness into `ST_IN`, matching `linear_backward_input`.
+    #[allow(clippy::too_many_arguments)]
+    fn linear_q_bwd_input(
+        &mut self,
+        x: Arg,
+        x_bf16: bool,
+        gy: Arg,
+        gy_bf16: bool,
+        [packed, scales, biases]: [Arg; 3],
+        bits: ojas_core::AffineBits,
+        [rows, kin, nout]: [u32; 3],
+    ) -> Res<Reply> {
+        const OP: &str = "linear_q_backward_input";
+        let (tessl_bits, bufs) =
+            self.affine_weight_bufs(OP, [packed, scales, biases], bits, [nout, kin])?;
+        let (gy_buf, gy_off, gy_dtype) = self.linear_q_operand(gy, gy_bf16)?;
+        let out_elems = (rows as usize)
+            .checked_mul(kin as usize)
+            .ok_or_else(|| metal_err(format!("{OP}: size overflows")))?;
+        let gx = self.fresh(out_elems)?;
+        let st = self.status(OP)?;
+        // `x` is not an operand of the product; scan it as `linear_bwd_input` does so a
+        // poisoned activation is refused here too.
+        if x_bf16 {
+            let xh = self.half_view(x)?;
+            self.check_half_operand(&st, x, &xh, ST_IN)?;
+        } else {
+            let xv = self.view(x)?;
+            self.check_operand(&st, x, &xv, ST_IN)?;
+        }
+        tessl::dequant::linear_q_backward_input_affine_at_offset(
+            &self.rt,
+            tessl_bits,
+            gy_dtype,
+            &gy_buf,
+            gy_off,
+            tessl::dequant::DequantAffineBank {
+                packed: &bufs[0],
+                scales: &bufs[1],
+                biases: &bufs[2],
+            },
+            &gx.buf,
+            &self.slab,
+            st.off + (ST_OUT as usize) * 4,
+            rows,
+            tessl::nn::QuantShape {
+                rows: nout,
+                cols: kin,
+                group_size: ojas_core::AFFINE_GROUP_SIZE as u32,
+            },
+        )
+        .map_err(metal_err)?;
+        Ok(self.keep(vec![gx]))
     }
 
     fn silu(&mut self, x: Arg, gy: Option<Arg>) -> Res<Reply> {
