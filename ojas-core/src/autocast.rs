@@ -603,14 +603,31 @@ impl<B: Backend> Autocast<B> {
         })
     }
 
-    /// Widen a `DType::Bf16` tensor to `DType::F32` via `self.inner.to_f32`
+    /// Whether `tensor` should be widened from `DType::Bf16` to `DType::F32`
     /// before passing it to an inner op that requires `F32` storage.
     ///
-    /// Non-`Bf16` tensors pass through without allocation or copy (zero cost
-    /// when `native_bf16_compute()` is `false`). `to_f32` performs exact
+    /// Widening only applies when `self.inner.native_bf16_compute()` is `true`
+    /// and either the tensor carries the `COMPUTE_BF16` tag (emitted by
+    /// `Autocast` in a forward or backward region) or an autocast region is
+    /// active on this thread. When `native_bf16_compute()` is `false`, or when
+    /// an untagged `Bf16` tensor is passed outside a region, it passes through
+    /// untouched so the strict `bf16_operand_contract` (refusing `Bf16` outside
+    /// the matmul class) is preserved.
+    fn should_widen_bf16(&self, tensor: &Tensor) -> Result<bool, OjasError> {
+        Ok(tensor.dtype() == DType::Bf16
+            && self.inner.native_bf16_compute()
+            && (tensor.compute_tag() == COMPUTE_BF16 || self.region()?))
+    }
+
+    /// Widen a `DType::Bf16` tensor to `DType::F32` via `self.inner.to_f32`
+    /// before passing it to an inner op that requires `F32` storage when
+    /// [`Self::should_widen_bf16`] holds.
+    ///
+    /// Other tensors pass through without allocation or copy (zero cost when
+    /// `native_bf16_compute()` is `false`). `to_f32` performs exact
     /// `bits << 16` widening without changing values.
     fn widen_f32<'a>(&self, tensor: &'a Tensor) -> Result<Operand<'a>, OjasError> {
-        if tensor.dtype() == DType::Bf16 {
+        if self.should_widen_bf16(tensor)? {
             let widened = self.inner.to_f32(tensor)?;
             widened.set_compute_tag(COMPUTE_BF16);
             Ok(Operand::Rounded(widened))
@@ -1013,7 +1030,9 @@ impl<B: Backend> BackendFloat for Autocast<B> {
     fn concat(&self, inputs: &[&Tensor], axis: usize) -> Result<Tensor, OjasError> {
         self.pass()?;
         let all_bf16 = inputs.iter().all(|t| t.compute_tag() == COMPUTE_BF16);
-        let out = if inputs.iter().any(|t| t.dtype() == DType::Bf16) {
+        let out = if self.inner.native_bf16_compute()
+            && inputs.iter().any(|t| t.dtype() == DType::Bf16)
+        {
             let widened: Vec<Operand<'_>> = inputs
                 .iter()
                 .map(|t| self.widen_f32(t))
@@ -1356,7 +1375,7 @@ impl<B: Backend> BackendFloat for Autocast<B> {
             return Ok(());
         }
         let grad = self.widen_f32(grad)?;
-        if acc.dtype() == DType::Bf16 {
+        if self.should_widen_bf16(acc)? {
             let mut acc_f32 = self.inner.to_f32(acc)?;
             self.inner.accumulate_grad(&mut acc_f32, &grad)?;
             self.wrote(&acc_f32);
@@ -1379,7 +1398,7 @@ impl<B: Backend> BackendFloat for Autocast<B> {
         weight: &Tensor,
     ) -> Result<(), OjasError> {
         if !self.region()? {
-            if acc.dtype() == DType::Bf16 {
+            if self.should_widen_bf16(acc)? {
                 let mut acc_f32 = self.inner.to_f32(acc)?;
                 self.inner.linear_accumulate(&mut acc_f32, input, weight)?;
                 self.wrote(&acc_f32);
@@ -1399,7 +1418,7 @@ impl<B: Backend> BackendFloat for Autocast<B> {
 
     fn scale_grad(&self, grad: &mut Tensor, scale: f32) -> Result<(), OjasError> {
         self.pass()?;
-        if grad.dtype() == DType::Bf16 {
+        if self.should_widen_bf16(grad)? {
             let mut grad_f32 = self.inner.to_f32(grad)?;
             self.inner.scale_grad(&mut grad_f32, scale)?;
             self.wrote(&grad_f32);
@@ -5582,5 +5601,63 @@ mod tests {
         assert_eq!(gx.dtype(), DType::Bf16);
         assert_eq!(gx.compute_tag(), COMPUTE_BF16);
         assert_eq!(ac.inner.inner.casts.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn non_matmul_ops_still_refuse_untagged_bf16_outside_native_region() {
+        // When native_bf16_compute() is false, untagged Bf16 inputs to
+        // non-matmul ops are never widened (outside or inside a region).
+        let f32_budget = Budget::new(1 << 20);
+        let ac_f32 = Autocast::new(NativeChainBackend {
+            inner: Rec::new(f32_budget.clone()),
+        });
+        let xb = Tensor::from_bf16_bits(&[f32_to_bf16(1.0); 16], &[4, 4], &f32_budget).unwrap();
+        let w = Tensor::from_f32(&[1.0; 4], &[4], &f32_budget).unwrap();
+        assert!(matches!(
+            ac_f32.rms_norm_forward(&xb, &w, 1e-5),
+            Err(OjasError::Dtype { .. })
+        ));
+        assert!(matches!(
+            ac_f32.silu_forward(&xb),
+            Err(OjasError::Dtype { .. })
+        ));
+        {
+            let _g = ac_f32.autocast_region(AutocastMode::Bf16).unwrap();
+            assert!(matches!(
+                ac_f32.rms_norm_forward(&xb, &w, 1e-5),
+                Err(OjasError::Dtype { .. })
+            ));
+        }
+
+        // When native_bf16_compute() is true, an untagged Bf16 tensor passed
+        // outside any region is still refused, while a COMPUTE_BF16-tagged Bf16
+        // tensor emitted by Autocast inside a region is widened outside it
+        // (matching backward/tape execution).
+        let bf16_budget = Budget::new(1 << 20);
+        let ac_bf16 = Autocast::new(NativeChainBackend {
+            inner: Rec::new(bf16_budget.clone()).with_native_bf16_compute(),
+        });
+        let untagged =
+            Tensor::from_bf16_bits(&[f32_to_bf16(1.0); 16], &[4, 4], &bf16_budget).unwrap();
+        let w_bf16 = Tensor::from_f32(&[1.0; 4], &[4], &bf16_budget).unwrap();
+        assert!(matches!(
+            ac_bf16.rms_norm_forward(&untagged, &w_bf16, 1e-5),
+            Err(OjasError::Dtype { .. })
+        ));
+        assert!(matches!(
+            ac_bf16.silu_forward(&untagged),
+            Err(OjasError::Dtype { .. })
+        ));
+
+        let xf = Tensor::from_f32(&[1.0; 16], &[4, 4], &bf16_budget).unwrap();
+        let wf = Tensor::from_f32(&[0.5; 16], &[4, 4], &bf16_budget).unwrap();
+        let emitted = {
+            let _g = ac_bf16.autocast_region(AutocastMode::Bf16).unwrap();
+            ac_bf16.linear_forward(&xf, &wf).unwrap()
+        };
+        assert_eq!(emitted.dtype(), DType::Bf16);
+        assert_eq!(emitted.compute_tag(), COMPUTE_BF16);
+        let y = ac_bf16.silu_forward(&emitted).unwrap();
+        assert_eq!(y.dtype(), DType::F32);
     }
 }
