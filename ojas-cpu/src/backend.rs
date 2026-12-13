@@ -2379,6 +2379,79 @@ impl BackendModule for CpuBackend {
         ojas_core::dequantize_affine_bf16_tensors(packed, scales, biases, spec, &self.budget)
     }
 
+    fn linear_q_forward(
+        &self,
+        input: &Tensor,
+        packed: &Tensor,
+        scales: &Tensor,
+        biases: &Tensor,
+        spec: ojas_core::AffineSpec,
+    ) -> Result<Tensor, OjasError> {
+        const OP: &str = "linear_q_forward";
+        let dims = ojas_core::linear_q_forward_dims(input, packed, scales, biases, spec)?;
+        let exec = self.exec();
+        let wide = matmul_operands(OP, exec, &self.budget, [input])?;
+        let [x] = wide.each_ref().map(Wide::values);
+        let (packed_s, scales_s, biases_s) = (
+            packed.u32_slice()?,
+            scales.bf16_slice()?,
+            biases.bf16_slice()?,
+        );
+        fill_out(OP, &self.budget, exec, &dims.linear.out_shape, |y| {
+            crate::linalg::linear_q_forward(
+                OP,
+                &self.budget,
+                exec,
+                x,
+                (packed_s, scales_s, biases_s, spec),
+                &dims.linear,
+                y,
+            )
+        })
+    }
+
+    fn linear_q_backward_input(
+        &self,
+        input: &Tensor,
+        packed: &Tensor,
+        scales: &Tensor,
+        biases: &Tensor,
+        spec: ojas_core::AffineSpec,
+        grad_output: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        const OP: &str = "linear_q_backward_input";
+        let dims = ojas_core::linear_q_backward_input_dims(
+            input,
+            packed,
+            scales,
+            biases,
+            spec,
+            grad_output,
+        )?;
+        let exec = self.exec();
+        // `input` is not read by the product, but it is scanned as `linear_backward_input`
+        // scans it, so a poisoned activation is refused here too.
+        scan_matmul_operand(OP, exec, input)?;
+        let wide = matmul_operands(OP, exec, &self.budget, [grad_output])?;
+        let [gy] = wide.each_ref().map(Wide::values);
+        let (packed_s, scales_s, biases_s) = (
+            packed.u32_slice()?,
+            scales.bf16_slice()?,
+            biases.bf16_slice()?,
+        );
+        fill_out(OP, &self.budget, exec, input.shape(), |grad_x| {
+            crate::linalg::linear_q_backward_input(
+                OP,
+                &self.budget,
+                exec,
+                gy,
+                (packed_s, scales_s, biases_s, spec),
+                &dims.linear,
+                grad_x,
+            )
+        })
+    }
+
     fn mse_loss_forward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
         const OP: &str = "mse_loss_forward";
         ojas_core::mse_loss_forward_dims(pred, target)?;

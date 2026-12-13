@@ -109,25 +109,25 @@ use ojas_core::{
     gdn_log_decay_forward_dims, gelu_erf_forward_dims, group_norm_forward_dims,
     interpolate_bilinear_forward_dims, kv_cache_write_dims, layer_norm_forward_dims,
     linear_backward_dims, linear_backward_weight_dims, linear_bias_forward_dims, linear_ce_dims,
-    linear_forward_dims, mul_backward_dims, mul_forward_dims, muon_ns5_step_dims,
-    per_head_sigmoid_gate_backward_dims, per_head_sigmoid_gate_forward_dims, permute_dims,
-    refuse_unsupported_metal_gdn, refuse_unsupported_metal_general_head_dim,
-    refuse_unsupported_metal_head_dim, relu_forward_dims, residual_add_backward_dims,
-    residual_add_forward_dims, rms_norm_backward_dims, rms_norm_forward_dims,
-    rms_qk_norm_backward_dims, rms_qk_norm_forward_dims, rms_qkv_norm_forward_dims,
-    rope_half_split_backward_dims, rope_half_split_forward_dims, rope_interleaved_backward_dims,
-    rope_interleaved_forward_dims, rope_partial_backward_dims, rope_partial_forward_dims,
-    scale_forward_dims, sigmoid_backward_dims, sigmoid_forward_dims, silu_backward_dims,
-    silu_forward_dims, slice_dims, softmax_forward_dims, topk_rows_dims,
-    value_residual_blend_backward_dims, value_residual_blend_forward_dims, AdamWConfig,
-    AdamWScalars, AttentionDims, AttentionOpts, BackendCapabilities, BackendCore, BackendFloat,
-    BackendId, BackendInt, BackendModule, BroadcastDims, Budget, BudgetTrimHandler, CeChunk,
-    CeGrads, Conv1dDims, Conv2dDims, Conv2dParams, ConvGrad, ConvTranspose2dDims,
-    ConvTranspose2dParams, DType, DeviceBuffer, GateDims, GatedRmsGrad, GdnDecayGrad, GdnDims,
-    GdnForward, GdnGrad, GdnInputs, InterleavedRopeDims, LinearCe, MuonNs5Config, Ns5Precision,
-    Numerics, OjasError, OptimizerKind, PartialRopeDims, PerHeadGateGrad, Reservation, RmsDims,
-    RopeDims, RopeLayout, SdpaDims, Tensor, ValueResidualGrad, MAX_PERMUTE_RANK,
-    METAL_MAX_GENERAL_HEAD_DIM,
+    linear_forward_dims, linear_q_backward_input_dims, linear_q_forward_dims, mul_backward_dims,
+    mul_forward_dims, muon_ns5_step_dims, per_head_sigmoid_gate_backward_dims,
+    per_head_sigmoid_gate_forward_dims, permute_dims, refuse_unsupported_metal_gdn,
+    refuse_unsupported_metal_general_head_dim, refuse_unsupported_metal_head_dim,
+    relu_forward_dims, residual_add_backward_dims, residual_add_forward_dims,
+    rms_norm_backward_dims, rms_norm_forward_dims, rms_qk_norm_backward_dims,
+    rms_qk_norm_forward_dims, rms_qkv_norm_forward_dims, rope_half_split_backward_dims,
+    rope_half_split_forward_dims, rope_interleaved_backward_dims, rope_interleaved_forward_dims,
+    rope_partial_backward_dims, rope_partial_forward_dims, scale_forward_dims,
+    sigmoid_backward_dims, sigmoid_forward_dims, silu_backward_dims, silu_forward_dims, slice_dims,
+    softmax_forward_dims, topk_rows_dims, value_residual_blend_backward_dims,
+    value_residual_blend_forward_dims, AdamWConfig, AdamWScalars, AttentionDims, AttentionOpts,
+    BackendCapabilities, BackendCore, BackendFloat, BackendId, BackendInt, BackendModule,
+    BroadcastDims, Budget, BudgetTrimHandler, CeChunk, CeGrads, Conv1dDims, Conv2dDims,
+    Conv2dParams, ConvGrad, ConvTranspose2dDims, ConvTranspose2dParams, DType, DeviceBuffer,
+    GateDims, GatedRmsGrad, GdnDecayGrad, GdnDims, GdnForward, GdnGrad, GdnInputs,
+    InterleavedRopeDims, LinearCe, MuonNs5Config, Ns5Precision, Numerics, OjasError, OptimizerKind,
+    PartialRopeDims, PerHeadGateGrad, Reservation, RmsDims, RopeDims, RopeLayout, SdpaDims, Tensor,
+    ValueResidualGrad, MAX_PERMUTE_RANK, METAL_MAX_GENERAL_HEAD_DIM,
 };
 
 use crate::layout::{CONV1D_BWD_ROWS, CONV1D_WIDTHS, GATED_RMS_BWD_MAX_DIM, GATED_RMS_BWD_ROWS};
@@ -283,8 +283,10 @@ impl BudgetTrimHandler for MetalTrimHandler {
 /// `group_norm_backward` and the elementwise math and regression loss ops
 /// (`sub`, `div`, `pow`, `sqrt`, `exp`, `log`, `dropout`, `mse_loss`,
 /// `l1_loss`, `huber_loss`, forward and backward), which keep the refusing
-/// trait default. `linear_q_forward` and `linear_q_backward_input` are the
-/// working trait defaults over `dequant_affine_bf16`.
+/// trait default. `linear_q_forward` and `linear_q_backward_input` dispatch
+/// fused MLX-affine kernels under [`Numerics::Fast`] without materialising
+/// `[out, in]` weights, and fall back to slab-backed `dequant_affine_bf16`
+/// plus fixed-order GEMM under [`Numerics::Exact`].
 pub const METAL_SUPPORTED_OPS: &[&str] = &[
     "upload",
     "download",
@@ -5165,6 +5167,136 @@ impl BackendModule for MetalBackend {
             ids: None,
         });
         Tensor::from_device_reserved(buf, &[dims.rows, dims.cols], DType::Bf16, reservation)
+    }
+
+    fn linear_q_forward(
+        &self,
+        input: &Tensor,
+        packed: &Tensor,
+        scales: &Tensor,
+        biases: &Tensor,
+        spec: ojas_core::AffineSpec,
+    ) -> Result<Tensor, OjasError> {
+        const OP: &str = "linear_q_forward";
+        let dims = linear_q_forward_dims(input, packed, scales, biases, spec)?.linear;
+        if self.numerics == Numerics::Exact {
+            let weight = self.dequant_affine_bf16(packed, scales, biases, spec)?;
+            return self.linear_forward(input, &weight);
+        }
+        gemm_operands_fit(OP, dims.rows, dims.in_features, dims.out_features)?;
+        u32_dim(OP, product(OP, &dims.out_shape)?)?;
+        let rows = u32_dim(OP, dims.rows)?;
+        let kin = u32_dim(OP, dims.in_features)?;
+        let nout = u32_dim(OP, dims.out_features)?;
+        let x_bf16 = input.dtype() == DType::Bf16;
+        let x = self.arg(OP, input, input.dtype())?;
+        let operands = [
+            ("packed", self.arg(OP, packed, DType::U32)?),
+            ("scales", self.arg(OP, scales, DType::Bf16)?),
+            ("biases", self.arg(OP, biases, DType::Bf16)?),
+        ];
+        for (name, a) in operands {
+            if a.off != 0 {
+                return Err(OjasError::Unsupported {
+                    op: OP,
+                    detail: format!(
+                        "tessl binds quantised weight operands at offset 0; {name} window at byte {}",
+                        a.off
+                    ),
+                });
+            }
+        }
+        let [(_, packed), (_, scales), (_, biases)] = operands;
+        // Odd-element-offset Bf16 activation windows are widened into a 4-byte-aligned F32
+        // scratch buffer on the device; all 4-byte-aligned F32/Bf16 inputs run with zero scratch.
+        let scratch = if x_bf16 && !x.off.is_multiple_of(4) {
+            x.n
+        } else {
+            0
+        };
+        self.one(
+            OP,
+            &dims.out_shape,
+            scratch,
+            Cmd::LinearQForward {
+                x,
+                x_bf16,
+                packed,
+                scales,
+                biases,
+                bits: spec.bits(),
+                rows,
+                kin,
+                nout,
+            },
+        )
+    }
+
+    fn linear_q_backward_input(
+        &self,
+        input: &Tensor,
+        packed: &Tensor,
+        scales: &Tensor,
+        biases: &Tensor,
+        spec: ojas_core::AffineSpec,
+        grad_output: &Tensor,
+    ) -> Result<Tensor, OjasError> {
+        const OP: &str = "linear_q_backward_input";
+        let dims =
+            linear_q_backward_input_dims(input, packed, scales, biases, spec, grad_output)?.linear;
+        if self.numerics == Numerics::Exact {
+            let weight = self.dequant_affine_bf16(packed, scales, biases, spec)?;
+            return self.linear_backward_input(input, &weight, grad_output);
+        }
+        gemm_operands_fit(OP, dims.rows, dims.in_features, dims.out_features)?;
+        u32_dim(OP, product(OP, input.shape())?)?;
+        let rows = u32_dim(OP, dims.rows)?;
+        let kin = u32_dim(OP, dims.in_features)?;
+        let nout = u32_dim(OP, dims.out_features)?;
+        let x_bf16 = input.dtype() == DType::Bf16;
+        let x = self.arg(OP, input, input.dtype())?;
+        let gy_bf16 = grad_output.dtype() == DType::Bf16;
+        let gy = self.arg(OP, grad_output, grad_output.dtype())?;
+        let operands = [
+            ("packed", self.arg(OP, packed, DType::U32)?),
+            ("scales", self.arg(OP, scales, DType::Bf16)?),
+            ("biases", self.arg(OP, biases, DType::Bf16)?),
+        ];
+        for (name, a) in operands {
+            if a.off != 0 {
+                return Err(OjasError::Unsupported {
+                    op: OP,
+                    detail: format!(
+                        "tessl binds quantised weight operands at offset 0; {name} window at byte {}",
+                        a.off
+                    ),
+                });
+            }
+        }
+        let [(_, packed), (_, scales), (_, biases)] = operands;
+        let scratch = if gy_bf16 && !gy.off.is_multiple_of(4) {
+            gy.n
+        } else {
+            0
+        };
+        self.one(
+            OP,
+            input.shape(),
+            scratch,
+            Cmd::LinearQBwdInput {
+                x,
+                x_bf16,
+                gy,
+                gy_bf16,
+                packed,
+                scales,
+                biases,
+                bits: spec.bits(),
+                rows,
+                kin,
+                nout,
+            },
+        )
     }
 
     fn adamw_step(

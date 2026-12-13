@@ -1356,6 +1356,406 @@ pub(crate) fn fma(a: f32, b: f32, c: f32) -> f32 {
     a * b + c
 }
 
+/// Read-only view of an MLX-affine quantised weight `[rows, cols]` (group size 64),
+/// unpacked directly into `NR`-wide `f32` micro-panels inside the tiled GEMM core
+/// without materialising a full `[rows, cols]` dense matrix.
+#[derive(Clone, Copy)]
+pub(crate) struct AffineWeight<'a> {
+    pub packed: &'a [u32],
+    pub scales: &'a [u16],
+    pub biases: &'a [u16],
+    pub spec: ojas_core::AffineSpec,
+    /// Output features (rows of the logical `[rows, cols]` weight).
+    pub rows: usize,
+    /// Input features (columns of the logical `[rows, cols]` weight, multiple of 64).
+    pub cols: usize,
+    /// `true` for `W^T` (`[cols, rows]`, forward `X @ W^T`);
+    /// `false` for `W` (`[rows, cols]`, backward-input `dY @ W`).
+    pub transposed: bool,
+}
+
+impl AffineWeight<'_> {
+    #[inline]
+    fn b_rows(&self) -> usize {
+        if self.transposed {
+            self.cols
+        } else {
+            self.rows
+        }
+    }
+
+    #[inline]
+    fn b_cols(&self) -> usize {
+        if self.transposed {
+            self.rows
+        } else {
+            self.cols
+        }
+    }
+}
+
+/// Apple-GPU subnormal flush, matching `ojas_core::quant::dequantize_affine_bf16`.
+#[inline(always)]
+fn flush_subnormal(x: f32) -> f32 {
+    if x.is_subnormal() {
+        0.0f32.copysign(x)
+    } else {
+        x
+    }
+}
+
+/// Exact MLX-affine dequantisation of one code to `f32` via one BF16 rounding:
+/// `bf16_to_f32(f32_to_bf16(flush(fma(scale, code, bias))))`.
+/// Refuses non-finite results (from non-finite scales/biases or BF16 overflow).
+#[inline(always)]
+fn dequant_code(op: &'static str, scale: f32, bias: f32, code: u32) -> Result<f32, OjasError> {
+    let r = flush_subnormal(scale.mul_add(code as f32, bias));
+    if !r.is_finite() {
+        return Err(OjasError::NonFinite { op });
+    }
+    let bits = ojas_core::f32_to_bf16(r);
+    if bits & 0x7F80 == 0x7F80 {
+        return Err(OjasError::NonFinite { op });
+    }
+    Ok(ojas_core::bf16_to_f32(bits))
+}
+
+/// Stream a finiteness check over an affine weight without allocating a dense matrix.
+/// Used when `m == 0` so non-finite weights are still refused identically to dense paths.
+fn scan_affine_finite(op: &'static str, q: &AffineWeight<'_>) -> Result<(), OjasError> {
+    let per_word = q.spec.bits().codes_per_word();
+    let lane_bits = q.spec.bits().bits();
+    let mask = q.spec.bits().max_code();
+    let wpg = q.spec.words_per_group();
+    for (g, words) in q.packed.chunks_exact(wpg).enumerate() {
+        let scale = flush_subnormal(ojas_core::bf16_to_f32(q.scales[g]));
+        let bias = flush_subnormal(ojas_core::bf16_to_f32(q.biases[g]));
+        for &word in words {
+            for i in 0..per_word {
+                let code = (word >> (lane_bits * i as u32)) & mask;
+                let _ = dequant_code(op, scale, bias, code)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Floats [`gemm_q_out`] allocates besides its `m * n` output: packed `A`,
+/// one `bl.kc x NR` micro-panel buffer per participating thread, and per-tile
+/// output windows when [`plan`] cuts more than one tile. Never allocates `[out, in]`.
+pub(crate) fn gemm_q_scratch(
+    op: &'static str,
+    exec: Exec<'_>,
+    m: usize,
+    k: usize,
+    n: usize,
+) -> Result<usize, OjasError> {
+    if m == 0 || n == 0 || k == 0 {
+        return Ok(0);
+    }
+    let overflow = || OjasError::OutOfRange {
+        op,
+        detail: "quantised gemm scratch length overflows".to_string(),
+    };
+    let a = product(op, &[m.div_ceil(MR), MR, k])?;
+    let bl = blocking(exec.numerics);
+    let tiles = plan(exec, m, n, k);
+    let threads = exec.pool.threads().clamp(1, tiles.count());
+    let b_panels = product(op, &[threads, bl.kc, NR])?;
+    let windows = if tiles.count() > 1 {
+        product(op, &[m, n])?
+    } else {
+        0
+    };
+    a.checked_add(b_panels)
+        .and_then(|s| s.checked_add(windows))
+        .ok_or_else(overflow)
+}
+
+/// `c = A · B_q`, where `B_q` is an MLX-affine quantised matrix unpacked on the
+/// fly into `NR`-wide `f32` micro-panels.
+///
+/// Feeds the exact same `tile_exact` / `tile_fast` micro-kernels in ascending `k`
+/// order, so under `Numerics::Exact` every output bit matches
+/// `dequantize_affine_bf16_tensors` + `gemm_out` and is invariant across thread counts.
+pub(crate) fn gemm_q_out(
+    op: &'static str,
+    exec: Exec<'_>,
+    a: &Mat,
+    q: &AffineWeight<'_>,
+    c: &mut [f32],
+) -> Result<(), OjasError> {
+    let (m, k, n) = (a.rows, a.cols, q.b_cols());
+    if q.b_rows() != k {
+        return Err(shape(
+            op,
+            format!(
+                "quantised gemm inner dims {}x{} · {}x{} differ",
+                m,
+                k,
+                q.b_rows(),
+                n
+            ),
+        ));
+    }
+    a.check(op)?;
+    let len = product(op, &[m, n])?;
+    if c.len() != len {
+        return Err(shape(
+            op,
+            format!("quantised gemm output length {} != {len}", c.len()),
+        ));
+    }
+    if c.is_empty() {
+        return scan_affine_finite(op, q);
+    }
+    let bl = blocking(exec.numerics);
+    let pa = pack::<MR>(exec, a.data, m, a.rs, k, a.cs)?;
+    let tiles = plan(exec, m, n, k);
+    let cancel = exec.pool.cancel_hook();
+    if tiles.count() == 1 {
+        return guarded(|| {
+            let mut b_panel = vec![[0.0f32; NR]; bl.kc.min(k)];
+            macro_tile_q(
+                op,
+                &pa,
+                q,
+                0..m,
+                0..n,
+                k,
+                bl,
+                &mut b_panel,
+                c,
+                cancel.as_ref(),
+            )
+        });
+    }
+    let parts = scoped::map(exec, tiles.count(), |t| {
+        let (rows, cols) = tiles.tile(t);
+        let mut w = vec![0.0f32; rows.len() * cols.len()];
+        let mut b_panel = vec![[0.0f32; NR]; bl.kc.min(k)];
+        macro_tile_q(
+            op,
+            &pa,
+            q,
+            rows,
+            cols,
+            k,
+            bl,
+            &mut b_panel,
+            &mut w,
+            cancel.as_ref(),
+        )?;
+        Ok(w)
+    })?;
+    assemble(tiles, &parts, c);
+    Ok(())
+}
+
+/// Tiled GEMM over one output tile `rows x cols`, unpacking each `(pc, jr)` micro-panel
+/// of `q` once into `b_panel` and reusing it across all `MR`-row strips of `rows`.
+#[allow(clippy::too_many_arguments)]
+fn macro_tile_q(
+    op: &'static str,
+    pa: &Packed<MR>,
+    q: &AffineWeight<'_>,
+    rows: Range<usize>,
+    cols: Range<usize>,
+    k: usize,
+    bl: Blocking,
+    b_panel: &mut [[f32; NR]],
+    c: &mut [f32],
+    cancel: &dyn Fn() -> Result<(), OjasError>,
+) -> Result<(), OjasError> {
+    let ldc = cols.len();
+    let mut jc = cols.start;
+    while jc < cols.end {
+        let jc_end = (jc + bl.nc).min(cols.end);
+        let mut pc = 0;
+        while pc < k {
+            let kc = bl.kc.min(k - pc);
+            let mut jr = jc;
+            while jr < jc_end {
+                let nr = NR.min(jc_end - jr);
+                unpack_b_panel(op, q, pc, kc, jr, nr, &mut b_panel[..kc])?;
+                let mut ic = rows.start;
+                while ic < rows.end {
+                    if pc == 0 && jr == cols.start {
+                        cancel()?;
+                    }
+                    let ic_end = (ic + bl.mc).min(rows.end);
+                    let mut ir = ic;
+                    while ir < ic_end {
+                        let mr = MR.min(ic_end - ir);
+                        let a_panel = pa.panel(ir / MR, pc, kc);
+                        let offset = (ir - rows.start) * ldc + (jr - cols.start);
+                        let fresh = pc == 0;
+                        (bl.kernel)(
+                            mr,
+                            nr,
+                            kc,
+                            a_panel,
+                            &b_panel[..kc],
+                            &mut c[offset..],
+                            ldc,
+                            fresh,
+                        );
+                        ir += MR;
+                    }
+                    ic = ic_end;
+                }
+                jr += NR;
+            }
+            pc += kc;
+        }
+        jc = jc_end;
+    }
+    Ok(())
+}
+
+/// Unpack the `(pc..pc+kc) x (jr..jr+nr)` block of `q` into `b_panel[..kc]`,
+/// zeroing padding lanes `nr..NR`.
+#[allow(clippy::needless_range_loop)]
+fn unpack_b_panel(
+    op: &'static str,
+    q: &AffineWeight<'_>,
+    pc: usize,
+    kc: usize,
+    jr: usize,
+    nr: usize,
+    b_panel: &mut [[f32; NR]],
+) -> Result<(), OjasError> {
+    const GS: usize = ojas_core::AFFINE_GROUP_SIZE;
+    let groups_per_row = q.cols / GS;
+    let wpg = q.spec.words_per_group();
+    let words_per_row = groups_per_row * wpg;
+
+    if q.transposed {
+        // B = W^T: pc..pc+kc indexes columns of W (multiple of GS=64), jr..jr+nr indexes rows of W.
+        if nr < NR {
+            for slot in b_panel.iter_mut() {
+                slot[nr..NR].fill(0.0);
+            }
+        }
+        let g_start = pc / GS;
+        let g_count = kc / GS;
+        match q.spec.bits() {
+            ojas_core::AffineBits::Q4 => {
+                for l in 0..nr {
+                    let w_row = jr + l;
+                    let s_base = w_row * groups_per_row + g_start;
+                    let p_base = w_row * words_per_row + g_start * 8;
+                    for g in 0..g_count {
+                        let scale = flush_subnormal(ojas_core::bf16_to_f32(q.scales[s_base + g]));
+                        let bias = flush_subnormal(ojas_core::bf16_to_f32(q.biases[s_base + g]));
+                        let k_base = g * GS;
+                        for w_idx in 0..8 {
+                            let word = q.packed[p_base + g * 8 + w_idx];
+                            let p0 = k_base + w_idx * 8;
+                            for lane in 0..8 {
+                                let code = (word >> (4 * lane as u32)) & 0xF;
+                                b_panel[p0 + lane][l] = dequant_code(op, scale, bias, code)?;
+                            }
+                        }
+                    }
+                }
+            }
+            ojas_core::AffineBits::Q8 => {
+                for l in 0..nr {
+                    let w_row = jr + l;
+                    let s_base = w_row * groups_per_row + g_start;
+                    let p_base = w_row * words_per_row + g_start * 16;
+                    for g in 0..g_count {
+                        let scale = flush_subnormal(ojas_core::bf16_to_f32(q.scales[s_base + g]));
+                        let bias = flush_subnormal(ojas_core::bf16_to_f32(q.biases[s_base + g]));
+                        let k_base = g * GS;
+                        for w_idx in 0..16 {
+                            let word = q.packed[p_base + g * 16 + w_idx];
+                            let p0 = k_base + w_idx * 4;
+                            for lane in 0..4 {
+                                let code = (word >> (8 * lane as u32)) & 0xFF;
+                                b_panel[p0 + lane][l] = dequant_code(op, scale, bias, code)?;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else {
+        // B = W: pc..pc+kc indexes rows of W, jr..jr+nr indexes columns of W.
+        // Because jr is a multiple of NR=16 and GS=64, all nr <= 16 lanes share one group g = jr / 64.
+        let g = jr / GS;
+        match q.spec.bits() {
+            ojas_core::AffineBits::Q4 => {
+                let word_col = jr / 8;
+                for (p, slot) in b_panel.iter_mut().enumerate() {
+                    let w_row = pc + p;
+                    let scale = flush_subnormal(ojas_core::bf16_to_f32(
+                        q.scales[w_row * groups_per_row + g],
+                    ));
+                    let bias = flush_subnormal(ojas_core::bf16_to_f32(
+                        q.biases[w_row * groups_per_row + g],
+                    ));
+                    let p_base = w_row * words_per_row + word_col;
+                    if nr == NR {
+                        let w0 = q.packed[p_base];
+                        let w1 = q.packed[p_base + 1];
+                        for lane in 0..8 {
+                            slot[lane] =
+                                dequant_code(op, scale, bias, (w0 >> (4 * lane as u32)) & 0xF)?;
+                        }
+                        for lane in 0..8 {
+                            slot[8 + lane] =
+                                dequant_code(op, scale, bias, (w1 >> (4 * lane as u32)) & 0xF)?;
+                        }
+                    } else {
+                        for l in 0..nr {
+                            let word = q.packed[p_base + l / 8];
+                            let code = (word >> (4 * (l % 8) as u32)) & 0xF;
+                            slot[l] = dequant_code(op, scale, bias, code)?;
+                        }
+                        slot[nr..NR].fill(0.0);
+                    }
+                }
+            }
+            ojas_core::AffineBits::Q8 => {
+                let word_col = jr / 4;
+                for (p, slot) in b_panel.iter_mut().enumerate() {
+                    let w_row = pc + p;
+                    let scale = flush_subnormal(ojas_core::bf16_to_f32(
+                        q.scales[w_row * groups_per_row + g],
+                    ));
+                    let bias = flush_subnormal(ojas_core::bf16_to_f32(
+                        q.biases[w_row * groups_per_row + g],
+                    ));
+                    let p_base = w_row * words_per_row + word_col;
+                    if nr == NR {
+                        for w_idx in 0..4 {
+                            let word = q.packed[p_base + w_idx];
+                            for lane in 0..4 {
+                                slot[w_idx * 4 + lane] = dequant_code(
+                                    op,
+                                    scale,
+                                    bias,
+                                    (word >> (8 * lane as u32)) & 0xFF,
+                                )?;
+                            }
+                        }
+                    } else {
+                        for l in 0..nr {
+                            let word = q.packed[p_base + l / 4];
+                            let code = (word >> (8 * (l % 4) as u32)) & 0xFF;
+                            slot[l] = dequant_code(op, scale, bias, code)?;
+                        }
+                        slot[nr..NR].fill(0.0);
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
