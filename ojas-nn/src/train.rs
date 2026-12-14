@@ -54,16 +54,26 @@ const MAX_STATE_BYTES: u64 = 1 << 20;
 /// Learning-rate schedule evaluated at each optimizer step (0-indexed).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum LrSchedule {
+    /// `Constant` variant (constant).
     Constant(f32),
+    /// `LinearWarmupCosine` variant (linear warmup cosine).
     LinearWarmupCosine {
+        /// Base lr (`base_lr`).
         base_lr: f32,
+        /// Min lr (`min_lr`).
         min_lr: f32,
+        /// Warmup steps (`warmup_steps`).
         warmup_steps: u64,
+        /// Total steps (`total_steps`).
         total_steps: u64,
     },
+    /// `StepDecay` variant (step decay).
     StepDecay {
+        /// Base lr (`base_lr`).
         base_lr: f32,
+        /// Gamma (`gamma`).
         gamma: f32,
+        /// Step size (`step_size`).
         step_size: u64,
     },
 }
@@ -119,6 +129,7 @@ pub struct TrainerConfig {
 }
 
 impl TrainerConfig {
+    /// Creates a new instance.
     pub fn new(lr: f32) -> Self {
         Self {
             grad_accum_steps: 1,
@@ -127,6 +138,7 @@ impl TrainerConfig {
         }
     }
 
+    /// Executes or returns validate.
     pub fn validate(&self) -> Result<(), OjasError> {
         const OP: &str = "TrainerConfig::validate";
         if self.grad_accum_steps == 0 {
@@ -174,6 +186,7 @@ pub struct Trainer<B: Backend, O: Optimizer<B>> {
 }
 
 impl<B: Backend, O: Optimizer<B>> Trainer<B, O> {
+    /// Creates a new instance.
     pub fn new(backend: B, optimizer: O, config: TrainerConfig) -> Result<Self, OjasError> {
         config.validate()?;
         Ok(Self {
@@ -198,26 +211,32 @@ impl<B: Backend, O: Optimizer<B>> Trainer<B, O> {
         Ok(self)
     }
 
+    /// Returns the configured [`AutocastMode`] for training steps.
     pub fn autocast_mode(&self) -> AutocastMode {
         self.autocast
     }
 
+    /// Returns the active [`GradScaler`], if dynamic loss scaling is enabled.
     pub fn grad_scaler(&self) -> Option<&GradScaler> {
         self.grad_scaler.as_ref()
     }
 
+    /// Returns whether the most recent optimizer step was skipped due to non-finite gradients.
     pub fn last_step_skipped(&self) -> bool {
         self.last_step_skipped
     }
 
+    /// Executes or returns backend.
     pub fn backend(&self) -> &B {
         self.tape.backend()
     }
 
+    /// Executes or returns optimizer.
     pub fn optimizer(&self) -> &O {
         &self.optimizer
     }
 
+    /// Executes or returns optimizer mut.
     pub fn optimizer_mut(&mut self) -> &mut O {
         &mut self.optimizer
     }

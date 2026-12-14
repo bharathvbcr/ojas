@@ -23,11 +23,14 @@ use crate::error::{Qwen35Error, Result};
 /// for a linear layer).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TensorSpec {
+    /// Name below the tower prefix.
     pub name: String,
+    /// Shape as transformers stores it.
     pub shape: Vec<usize>,
 }
 
 impl TensorSpec {
+    /// Element count (product of `shape`).
     pub fn numel(&self) -> usize {
         self.shape.iter().product()
     }
@@ -241,11 +244,14 @@ pub fn check_weights_file(cfg: &Qwen35TextConfig, path: &Path) -> Result<HeaderR
 /// GPU.
 #[derive(Clone, Debug)]
 pub struct Snapshot {
+    /// The snapshot's `config.json`.
     pub config_path: std::path::PathBuf,
     /// What `ojas_io::CheckpointView::open` takes: a single `.safetensors`
     /// file, or a snapshot's `model.safetensors.index.json`.
     pub weights_path: std::path::PathBuf,
+    /// The validated text-tower config.
     pub config: Qwen35TextConfig,
+    /// The checkpoint headers matched against the tower.
     pub header: HeaderReport,
 }
 

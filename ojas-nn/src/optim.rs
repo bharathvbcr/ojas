@@ -547,13 +547,18 @@ impl<B: Backend> Optimizer<B> for AdamW<B> {
 /// Configuration for [`Sgd`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SgdConfig {
+    /// Lr (`lr`).
     pub lr: f32,
+    /// Momentum (`momentum`).
     pub momentum: f32,
+    /// Weight decay (`weight_decay`).
     pub weight_decay: f32,
+    /// Nesterov (`nesterov`).
     pub nesterov: bool,
 }
 
 impl SgdConfig {
+    /// Creates a new instance.
     pub fn new(lr: f32) -> Self {
         Self {
             lr,
@@ -595,6 +600,7 @@ pub struct Sgd<B: Backend> {
 }
 
 impl<B: Backend> Sgd<B> {
+    /// Creates a new instance.
     pub fn new(
         backend: &B,
         params: Vec<Parameter>,
@@ -829,6 +835,7 @@ pub struct Muon<B: Backend> {
 }
 
 impl<B: Backend> Muon<B> {
+    /// Creates a new instance.
     pub fn new(
         backend: &B,
         params: Vec<Parameter>,
@@ -1030,6 +1037,7 @@ impl<B: Backend> Adam<B> {
         })
     }
 
+    /// Returns the optimizer hyperparameters.
     pub fn config(&self) -> AdamConfig {
         self.config
     }
@@ -1192,6 +1200,7 @@ impl<B: Backend> RMSprop<B> {
         })
     }
 
+    /// Returns the optimizer hyperparameters.
     pub fn config(&self) -> RMSpropConfig {
         self.config
     }
@@ -1382,6 +1391,7 @@ impl<B: Backend> Adagrad<B> {
         })
     }
 
+    /// Returns the optimizer hyperparameters.
     pub fn config(&self) -> AdagradConfig {
         self.config
     }
@@ -1511,6 +1521,7 @@ impl Default for GradScalerConfig {
 }
 
 impl GradScalerConfig {
+    /// Validates that scale bounds and growth/backoff factors are finite and within range.
     pub fn validate(&self) -> Result<(), OjasError> {
         const OP: &str = "GradScalerConfig::validate";
         if !self.init_scale.is_finite()
@@ -1572,6 +1583,7 @@ pub struct GradScaler {
 }
 
 impl GradScaler {
+    /// Creates a new `GradScaler` after validating `config`.
     pub fn new(config: GradScalerConfig) -> Result<Self, OjasError> {
         config.validate()?;
         let scale = config.init_scale.clamp(config.min_scale, config.max_scale);
@@ -1583,14 +1595,17 @@ impl GradScaler {
         })
     }
 
+    /// Returns the current loss scale factor.
     pub fn scale(&self) -> f32 {
         self.scale
     }
 
+    /// Returns the number of consecutive finite steps since the last scale adjustment.
     pub fn growth_tracker(&self) -> u64 {
         self.growth_tracker
     }
 
+    /// Returns the total number of optimizer steps skipped due to non-finite gradients.
     pub fn skipped_steps(&self) -> u64 {
         self.skipped_steps
     }

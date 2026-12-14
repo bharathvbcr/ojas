@@ -105,6 +105,7 @@ impl Default for Fp8DelayedScalingConfig {
 }
 
 impl Fp8DelayedScalingConfig {
+    /// Validates that history length, margin, and scale bounds are finite and within range.
     pub fn validate(&self) -> Result<(), OjasError> {
         const OP: &str = "Fp8DelayedScalingConfig::validate";
         if self.history_len == 0 || self.history_len > MAX_FP8_HISTORY_LEN {
@@ -766,6 +767,7 @@ impl<B: Backend + Clone> Clone for Autocast<B> {
 }
 
 impl<B: Backend> Autocast<B> {
+    /// Creates a new instance.
     pub fn new(inner: B) -> Self {
         Self {
             inner,

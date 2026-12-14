@@ -155,6 +155,7 @@
 <li><a href="crate-ojas-cpu.html">ojas-cpu</a></li>
 <li><a href="crate-ojas-data.html">ojas-data</a></li>
 <li><a href="crate-ojas-device.html">ojas-device</a></li>
+<li><a href="crate-ojas-dist.html">ojas-dist</a></li>
 <li><a href="crate-ojas-gusset-engine.html">ojas-gusset-engine</a></li>
 <li><a href="crate-ojas-hip.html">ojas-hip</a></li>
 <li><a href="crate-ojas-infer.html">ojas-infer</a></li>
@@ -178,7 +179,7 @@
 <p>_Read at ojas d405669 plus the uncommitted working tree, 2026-11-22. Claims carry file:line evidence; where code and this page disagree, the code wins._</p>
 <p>This page tours the subsystems of the ojas workspace one by one: what each is for, where its entry points are, a snippet lifted from a real test, and the traps. It follows the main path of each crate and links to the crate README for depth. Sibling pages: <a href="handbook.html">index</a>, <a href="handbook-why-ojas.html">why ojas</a>, <a href="handbook-getting-started.html">getting started</a>, <a href="handbook-specifications.html">specifications</a>, <a href="handbook-limitations-and-known-issues.html">limitations and known issues</a>, <a href="handbook-for-ai-agents.html">notes for AI agents</a>. Conventions. Paths are relative to the ojas repo root. Line numbers were read at the stamp above and will drift; the symbol name is the stable handle. Snippets are trimmed from the cited test, never written fresh. &#34;(inferred)&#34; marks a claim I derived but did not see stated or run; &#34;(unverified)&#34; marks one I could not check. I did not build or run anything for this page, so every behavioural claim is from reading code or a dated report, not from a run.</p>
 <h2 id="map-of-the-workspace">Map of the workspace <a class="anchor" href="#map-of-the-workspace" aria-label="Link to this section">#</a></h2>
-<p>The workspace members are listed in <code>Cargo.toml:3-27</code> (23 crates). The ones this page covers:</p>
+<p>The workspace members are listed in <code>Cargo.toml:3-28</code> (24 crates). The ones this page covers:</p>
 <div class="table-wrap"><table>
 <thead><tr><th>Layer</th><th>Crates</th></tr></thead>
 <tbody>
@@ -436,7 +437,7 @@ use ojas::model::qwen35::{
 use ojas::model::{ActivationCheckpoint, DEFAULT_CE_CHUNK};
 use ojas::train::step_loop::lm::{NextToken, WindowBatch};
 use ojas::train::step_loop::run_control::MonotonicClock;
-use ojas::train::step_loop::trainer::{train, Hooks, ResumeState};
+use ojas::train::step_loop::trainer::{train, Hooks};
 use ojas::StepLoopTrainConfig;
 
 fn run_lora(
@@ -457,6 +458,7 @@ fn run_lora(
             spec,
             prefix: &#34;model.&#34;.to_string(),
             base_path,
+            base_file: None,
             base_id,
             linears: DType::F32,
             table: DType::F32,
@@ -470,10 +472,10 @@ fn run_lora(
     let _ = train(
         &amp;mut provider,
         &amp;mut NextToken::new(1).unwrap(),
-        batches,
+        batches.into_iter().map(Ok),
         train_cfg,
         &amp;MonotonicClock::new(),
-        ResumeState::Fresh,
+        None,
         &amp;mut Hooks::default(),
     )
     .unwrap();

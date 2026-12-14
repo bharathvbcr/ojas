@@ -98,6 +98,7 @@ pub fn read_checkpoint_from(file: File) -> Result<CheckpointV1, IoError> {
     decode_reader(&mut reader, file_len)
 }
 
+/// Executes or returns encode checkpoint.
 pub fn encode_checkpoint(ckpt: &CheckpointV1) -> Result<Vec<u8>, IoError> {
     let n = prepare(ckpt)?;
     let n_us = usize::try_from(n).map_err(|_| IoError::new("checkpoint length exceeds usize"))?;
@@ -114,6 +115,7 @@ pub fn encode_checkpoint(ckpt: &CheckpointV1) -> Result<Vec<u8>, IoError> {
     Ok(out)
 }
 
+/// Executes or returns decode checkpoint.
 pub fn decode_checkpoint(bytes: &[u8]) -> Result<CheckpointV1, IoError> {
     let len =
         u64::try_from(bytes.len()).map_err(|_| IoError::new("checkpoint length exceeds u64"))?;

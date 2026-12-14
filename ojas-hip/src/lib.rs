@@ -14,6 +14,7 @@
 //! `tasks/gp-hip-backend.md`.
 
 #![cfg_attr(not(feature = "hip"), forbid(unsafe_code))]
+#![deny(missing_docs)]
 
 use ojas_device::{require_kind, Device, DeviceError};
 
