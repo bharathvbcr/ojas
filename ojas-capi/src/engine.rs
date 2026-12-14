@@ -103,6 +103,7 @@ pub fn install_engine() -> Result<(), String> {
         gusset::register_engine(op, dispatch)?;
     }
     *installed = true;
+    crate::plugin_loader::try_load_default_cuda_plugin().map_err(|e| e.to_string())?;
     Ok(())
 }
 

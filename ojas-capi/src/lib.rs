@@ -10,7 +10,7 @@
 //! loss, a sample one logit row per forward. GENERATE with caller logits
 //! calls [`ojas_infer::argmax_token`] on the host for every device.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 mod engine;
 mod external;
@@ -23,6 +23,7 @@ mod generate;
 mod load;
 mod model;
 mod owner;
+mod plugin_loader;
 mod profile;
 mod session;
 mod tokenize;
@@ -41,6 +42,12 @@ pub use external::{
 pub use generate::{argmax, generate_argmax, GEN_LOGITS};
 pub use load::{
     inspect, resolve_dir_under_root, resolve_under_root, CUDA_REFUSED, DEVICE_CUDA, INLINE_PATH_MAX,
+};
+pub use plugin_loader::{
+    external_plugin_symbol_checksum, load_cuda_plugin_from_path, try_load_default_cuda_plugin,
+    validate_descriptor, CreateProviderFn, ExternalPluginDescriptor, FreeErrorFn, PluginLoadError,
+    CUDA_PROVIDER_LIB_NAME, CUDA_PROVIDER_PATH_ENV, OJAS_EXTERNAL_PLUGIN_ABI_VERSION,
+    OJAS_EXTERNAL_PLUGIN_ENTRY_SYMBOL,
 };
 pub use session::{
     clear_last_error, clear_sessions, last_error, memory_ceiling, reset_sessions, session_count,

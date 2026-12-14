@@ -93,9 +93,21 @@ func SetModelRoot(ctx context.Context, dir string) error {
 // call synchronizes before it returns, so it never comes from an earlier
 // call.
 //
-// DeviceCUDA is reserved and refused: LoadModel, NewModel and Resume return
-// an error naming CUDA and create nothing. The CUDA backend is the separate
-// ojas-cuda extension, which this engine does not link.
+// DeviceCUDA opens the CUDA backend when the external provider plugin
+// (`libojas_cuda_provider.so`, or `libojas_cuda_provider.dylib` on macOS,
+// optionally overridden via OJAS_CUDA_PROVIDER_PATH) is discovered and passes
+// ABI version and symbol checksum verification during engine initialization.
+//
+// Fail-closed behavior:
+//   - When no provider plugin is installed (for example on CPU-only nodes),
+//     engine initialization succeeds and LoadModel, NewModel and Resume return
+//     CUDA_REFUSED without falling back to CPU.
+//   - When a plugin is present with an incompatible ABI version or checksum,
+//     engine initialization fails closed and DeviceCUDA remains unregistered
+//     (returning CUDA_REFUSED).
+//   - When a verified plugin is loaded on a host lacking a compatible CUDA
+//     driver or GPU, DeviceCUDA fails closed with a typed device error and
+//     never falls back to CPU.
 const (
 	DeviceCPU         uint32 = deviceCPU
 	DeviceCPUParallel uint32 = deviceCPUParallel
