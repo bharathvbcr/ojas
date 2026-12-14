@@ -35,8 +35,9 @@
 //! Muon `momentum`) are [`OjasError::OutOfRange`], matching the Metal path.
 
 use ojas_core::{
-    require_ns5, round_f32_to_bf16, AdamWConfig, AdamWScalars, MuonNs5Config, Ns5Precision,
-    Numerics, OjasError, Tensor, MUON_NS5_A, MUON_NS5_B, MUON_NS5_C, MUON_NS_EPS,
+    check_adagrad, check_adam, check_rmsprop, require_ns5, round_f32_to_bf16, AdagradConfig,
+    AdamConfig, AdamWConfig, AdamWScalars, MuonNs5Config, Ns5Precision, Numerics, OjasError,
+    RMSpropConfig, Tensor, MUON_NS5_A, MUON_NS5_B, MUON_NS5_C, MUON_NS_EPS,
 };
 
 use std::sync::Mutex;
@@ -1080,6 +1081,574 @@ fn scratch_overflow(op: &'static str) -> OjasError {
         op,
         detail: "optimizer scratch length overflows".to_string(),
     }
+}
+
+/// Coupled-L2 Adam step in place, all or nothing.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn adam_in_place(
+    op: &'static str,
+    exec: Exec<'_>,
+    param: &mut Tensor,
+    grad: &Tensor,
+    moment1: &mut Tensor,
+    moment2: &mut Tensor,
+    step_before: u64,
+    config: AdamConfig,
+    grad_scale: f32,
+) -> Result<(), OjasError> {
+    let (_step_after, bc1, bc2) = check_adam(config, step_before)?;
+    let len = param.num_elements()?;
+    param.ensure_writable_f32(len)?;
+    moment1.ensure_writable_f32(len)?;
+    moment2.ensure_writable_f32(len)?;
+
+    let bc2_sqrt = bc2.sqrt();
+    let step_size = config.lr / bc1;
+    let beta1 = config.beta1;
+    let one_minus_b1 = 1.0 - beta1;
+    let beta2 = config.beta2;
+    let one_minus_b2 = 1.0 - beta2;
+    let eps = config.eps;
+    let wd = config.weight_decay;
+    let has_wd = wd != 0.0;
+
+    let step_exact = |p: f32, g: f32, m: f32, v: f32| -> (f32, f32, f32, bool) {
+        let g0 = if grad_scale == 1.0 { g } else { g * grad_scale };
+        let pf = f64::from(p);
+        let mut gf = f64::from(g0);
+        if has_wd {
+            gf += wd * pf;
+        }
+        let nm = beta1 * f64::from(m) + one_minus_b1 * gf;
+        let nv = beta2 * f64::from(v) + one_minus_b2 * gf * gf;
+        let denom = nv.sqrt() / bc2_sqrt + eps;
+        let delta = (-step_size) * nm / denom;
+        let np = if delta == 0.0 { p } else { (pf + delta) as f32 };
+        let (m32, v32) = (nm as f32, nv as f32);
+        let ok = gf.is_finite()
+            & nm.is_finite()
+            & nv.is_finite()
+            & denom.is_finite()
+            & delta.is_finite()
+            & f32_finite(np)
+            & f32_finite(m32)
+            & f32_finite(v32);
+        (np, m32, v32, ok)
+    };
+
+    let (b1_32, omb1_32, b2_32, omb2_32, ss_32, bc2s_32, eps_32, wd_32) = (
+        beta1 as f32,
+        one_minus_b1 as f32,
+        beta2 as f32,
+        one_minus_b2 as f32,
+        step_size as f32,
+        bc2_sqrt as f32,
+        eps as f32,
+        wd as f32,
+    );
+    let step_fast = |p: f32, g: f32, m: f32, v: f32| -> (f32, f32, f32, bool) {
+        let mut gf = if grad_scale == 1.0 { g } else { g * grad_scale };
+        if has_wd {
+            gf += wd_32 * p;
+        }
+        let nm = b1_32 * m + omb1_32 * gf;
+        let nv = b2_32 * v + omb2_32 * gf * gf;
+        let denom = nv.sqrt() / bc2s_32 + eps_32;
+        let delta = (-ss_32) * nm / denom;
+        let np = if delta == 0.0 { p } else { p + delta };
+        let ok = f32_finite(gf)
+            & f32_finite(nm)
+            & f32_finite(nv)
+            & f32_finite(denom)
+            & f32_finite(delta)
+            & f32_finite(np);
+        (np, nm, nv, ok)
+    };
+
+    let g = f32_values(op, grad)?;
+    {
+        let (p, m, v) = (
+            f32_values(op, param)?,
+            f32_values(op, moment1)?,
+            f32_values(op, moment2)?,
+        );
+        let finite = scoped::map(exec, p.len().div_ceil(ELEM_BLOCK), |b| {
+            let n = ELEM_BLOCK.min(p.len() - b * ELEM_BLOCK);
+            let (p, g, m, v) = (
+                elem_block(op, p, b, n)?,
+                elem_block(op, g, b, n)?,
+                elem_block(op, m, b, n)?,
+                elem_block(op, v, b, n)?,
+            );
+            let mut ok = true;
+            match exec.numerics {
+                Numerics::Exact => {
+                    for i in 0..n {
+                        ok &= step_exact(p[i], g[i], m[i], v[i]).3;
+                    }
+                }
+                Numerics::Fast => {
+                    for i in 0..n {
+                        ok &= step_fast(p[i], g[i], m[i], v[i]).3;
+                    }
+                }
+            }
+            Ok(ok)
+        })?;
+        if !finite.into_iter().all(|ok| ok) {
+            return Err(nonfinite(op));
+        }
+    }
+
+    let (p, m, v) = (
+        param.f32_slice_mut()?,
+        moment1.f32_slice_mut()?,
+        moment2.f32_slice_mut()?,
+    );
+    let blocks: Vec<AdamBlock<'_>> = p
+        .chunks_mut(ELEM_BLOCK)
+        .zip(m.chunks_mut(ELEM_BLOCK))
+        .zip(v.chunks_mut(ELEM_BLOCK))
+        .map(|((p, m), v)| Mutex::new(Some((p, m, v))))
+        .collect();
+    scoped::map(exec, blocks.len(), |b| {
+        let (p, m, v) = blocks[b]
+            .lock()
+            .map_err(|_| shape(op, "adam block lock poisoned"))?
+            .take()
+            .ok_or_else(|| shape(op, "adam block claimed twice"))?;
+        let g = elem_block(op, g, b, p.len())?;
+        match exec.numerics {
+            Numerics::Exact => {
+                for i in 0..p.len() {
+                    let (np, nm, nv, _) = step_exact(p[i], g[i], m[i], v[i]);
+                    p[i] = np;
+                    m[i] = nm;
+                    v[i] = nv;
+                }
+            }
+            Numerics::Fast => {
+                for i in 0..p.len() {
+                    let (np, nm, nv, _) = step_fast(p[i], g[i], m[i], v[i]);
+                    p[i] = np;
+                    m[i] = nm;
+                    v[i] = nv;
+                }
+            }
+        }
+        Ok(())
+    })?;
+    Ok(())
+}
+
+/// RMSprop step in place, all or nothing.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn rmsprop_in_place(
+    op: &'static str,
+    exec: Exec<'_>,
+    param: &mut Tensor,
+    grad: &Tensor,
+    square_avg: &mut Tensor,
+    mut momentum_buf: Option<&mut Tensor>,
+    mut grad_avg: Option<&mut Tensor>,
+    config: RMSpropConfig,
+    grad_scale: f32,
+) -> Result<(), OjasError> {
+    check_rmsprop(config)?;
+    if config.momentum > 0.0 && momentum_buf.is_none() {
+        return Err(shape(
+            op,
+            "rmsprop momentum > 0 requires a momentum_buf tensor",
+        ));
+    }
+    if config.centered && grad_avg.is_none() {
+        return Err(shape(
+            op,
+            "rmsprop centered=true requires a grad_avg tensor",
+        ));
+    }
+    let len = param.num_elements()?;
+    param.ensure_writable_f32(len)?;
+    square_avg.ensure_writable_f32(len)?;
+    if let Some(buf) = momentum_buf.as_deref_mut() {
+        buf.ensure_writable_f32(len)?;
+    }
+    if let Some(ga) = grad_avg.as_deref_mut() {
+        ga.ensure_writable_f32(len)?;
+    }
+
+    let lr = config.lr;
+    let alpha = config.alpha;
+    let one_minus_alpha = 1.0 - alpha;
+    let eps = config.eps;
+    let wd = config.weight_decay;
+    let has_wd = wd != 0.0;
+    let mom = config.momentum;
+    let has_mom = mom > 0.0;
+    let centered = config.centered;
+
+    let step_exact = |p: f32, g: f32, sq: f32, buf: f32, ga: f32| -> (f32, f32, f32, f32, bool) {
+        let g0 = if grad_scale == 1.0 { g } else { g * grad_scale };
+        let pf = f64::from(p);
+        let mut gf = f64::from(g0);
+        if has_wd {
+            gf += wd * pf;
+        }
+        let nsq = alpha * f64::from(sq) + one_minus_alpha * gf * gf;
+        let (nga, avg) = if centered {
+            let nga = alpha * f64::from(ga) + one_minus_alpha * gf;
+            let var = (nsq - nga * nga).max(0.0);
+            (nga, var.sqrt() + eps)
+        } else {
+            (f64::from(ga), nsq.sqrt() + eps)
+        };
+        let (nbuf, delta) = if has_mom {
+            let nbuf = mom * f64::from(buf) + gf / avg;
+            (nbuf, -lr * nbuf)
+        } else {
+            (f64::from(buf), -lr * (gf / avg))
+        };
+        let np = if delta == 0.0 { p } else { (pf + delta) as f32 };
+        let (sq32, buf32, ga32) = (nsq as f32, nbuf as f32, nga as f32);
+        let ok = gf.is_finite()
+            & nsq.is_finite()
+            & nga.is_finite()
+            & avg.is_finite()
+            & nbuf.is_finite()
+            & delta.is_finite()
+            & f32_finite(np)
+            & f32_finite(sq32)
+            & f32_finite(buf32)
+            & f32_finite(ga32);
+        (np, sq32, buf32, ga32, ok)
+    };
+
+    let (lr32, a32, oma32, eps32, wd32, mom32) = (
+        lr as f32,
+        alpha as f32,
+        one_minus_alpha as f32,
+        eps as f32,
+        wd as f32,
+        mom as f32,
+    );
+    let step_fast = |p: f32, g: f32, sq: f32, buf: f32, ga: f32| -> (f32, f32, f32, f32, bool) {
+        let mut gf = if grad_scale == 1.0 { g } else { g * grad_scale };
+        if has_wd {
+            gf += wd32 * p;
+        }
+        let nsq = a32 * sq + oma32 * gf * gf;
+        let (nga, avg) = if centered {
+            let nga = a32 * ga + oma32 * gf;
+            let var = (nsq - nga * nga).max(0.0);
+            (nga, var.sqrt() + eps32)
+        } else {
+            (ga, nsq.sqrt() + eps32)
+        };
+        let (nbuf, delta) = if has_mom {
+            let nbuf = mom32 * buf + gf / avg;
+            (nbuf, -lr32 * nbuf)
+        } else {
+            (buf, -lr32 * (gf / avg))
+        };
+        let np = if delta == 0.0 { p } else { p + delta };
+        let ok = f32_finite(gf)
+            & f32_finite(nsq)
+            & f32_finite(nga)
+            & f32_finite(avg)
+            & f32_finite(nbuf)
+            & f32_finite(delta)
+            & f32_finite(np);
+        (np, nsq, nbuf, nga, ok)
+    };
+
+    let g = f32_values(op, grad)?;
+    {
+        let p = f32_values(op, param)?;
+        let sq = f32_values(op, square_avg)?;
+        let mb = momentum_buf
+            .as_deref()
+            .map(|t| f32_values(op, t))
+            .transpose()?;
+        let ga = grad_avg.as_deref().map(|t| f32_values(op, t)).transpose()?;
+        let finite = scoped::map(exec, p.len().div_ceil(ELEM_BLOCK), |b| {
+            let n = ELEM_BLOCK.min(p.len() - b * ELEM_BLOCK);
+            let p_b = elem_block(op, p, b, n)?;
+            let g_b = elem_block(op, g, b, n)?;
+            let sq_b = elem_block(op, sq, b, n)?;
+            let mb_b = mb.map(|s| elem_block(op, s, b, n)).transpose()?;
+            let ga_b = ga.map(|s| elem_block(op, s, b, n)).transpose()?;
+            let mut ok = true;
+            match exec.numerics {
+                Numerics::Exact => {
+                    for i in 0..n {
+                        let bv = mb_b.map_or(0.0, |s| s[i]);
+                        let gv = ga_b.map_or(0.0, |s| s[i]);
+                        ok &= step_exact(p_b[i], g_b[i], sq_b[i], bv, gv).4;
+                    }
+                }
+                Numerics::Fast => {
+                    for i in 0..n {
+                        let bv = mb_b.map_or(0.0, |s| s[i]);
+                        let gv = ga_b.map_or(0.0, |s| s[i]);
+                        ok &= step_fast(p_b[i], g_b[i], sq_b[i], bv, gv).4;
+                    }
+                }
+            }
+            Ok(ok)
+        })?;
+        if !finite.into_iter().all(|ok| ok) {
+            return Err(nonfinite(op));
+        }
+    }
+
+    let p = param.f32_slice_mut()?;
+    let sq = square_avg.f32_slice_mut()?;
+    let mb = momentum_buf.map(|t| t.f32_slice_mut()).transpose()?;
+    let ga = grad_avg.map(|t| t.f32_slice_mut()).transpose()?;
+
+    type RmsBlock<'a> = Mutex<
+        Option<(
+            &'a mut [f32],
+            &'a mut [f32],
+            Option<&'a mut [f32]>,
+            Option<&'a mut [f32]>,
+        )>,
+    >;
+    let mut mb_chunks: Vec<Option<&mut [f32]>> = match mb {
+        Some(s) => s.chunks_mut(ELEM_BLOCK).map(Some).collect(),
+        None => vec![],
+    };
+    let mut ga_chunks: Vec<Option<&mut [f32]>> = match ga {
+        Some(s) => s.chunks_mut(ELEM_BLOCK).map(Some).collect(),
+        None => vec![],
+    };
+    let mut blocks: Vec<RmsBlock<'_>> = Vec::with_capacity(p.len().div_ceil(ELEM_BLOCK));
+    for (idx, (pb, sqb)) in p
+        .chunks_mut(ELEM_BLOCK)
+        .zip(sq.chunks_mut(ELEM_BLOCK))
+        .enumerate()
+    {
+        let mbb = if idx < mb_chunks.len() {
+            mb_chunks[idx].take()
+        } else {
+            None
+        };
+        let gab = if idx < ga_chunks.len() {
+            ga_chunks[idx].take()
+        } else {
+            None
+        };
+        blocks.push(Mutex::new(Some((pb, sqb, mbb, gab))));
+    }
+    scoped::map(exec, blocks.len(), |b| {
+        let (pb, sqb, mut mbb, mut gab) = blocks[b]
+            .lock()
+            .map_err(|_| shape(op, "rmsprop block lock poisoned"))?
+            .take()
+            .ok_or_else(|| shape(op, "rmsprop block claimed twice"))?;
+        let gb = elem_block(op, g, b, pb.len())?;
+        match exec.numerics {
+            Numerics::Exact => {
+                for i in 0..pb.len() {
+                    let bv = mbb.as_deref().map_or(0.0, |s| s[i]);
+                    let gv = gab.as_deref().map_or(0.0, |s| s[i]);
+                    let (np, nsq, nbuf, nga, _) = step_exact(pb[i], gb[i], sqb[i], bv, gv);
+                    pb[i] = np;
+                    sqb[i] = nsq;
+                    if let Some(s) = mbb.as_deref_mut() {
+                        s[i] = nbuf;
+                    }
+                    if let Some(s) = gab.as_deref_mut() {
+                        s[i] = nga;
+                    }
+                }
+            }
+            Numerics::Fast => {
+                for i in 0..pb.len() {
+                    let bv = mbb.as_deref().map_or(0.0, |s| s[i]);
+                    let gv = gab.as_deref().map_or(0.0, |s| s[i]);
+                    let (np, nsq, nbuf, nga, _) = step_fast(pb[i], gb[i], sqb[i], bv, gv);
+                    pb[i] = np;
+                    sqb[i] = nsq;
+                    if let Some(s) = mbb.as_deref_mut() {
+                        s[i] = nbuf;
+                    }
+                    if let Some(s) = gab.as_deref_mut() {
+                        s[i] = nga;
+                    }
+                }
+            }
+        }
+        Ok(())
+    })?;
+    Ok(())
+}
+
+/// Adagrad step in place, all or nothing.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn adagrad_in_place(
+    op: &'static str,
+    exec: Exec<'_>,
+    param: &mut Tensor,
+    grad: &Tensor,
+    state_sum: &mut Tensor,
+    step_before: u64,
+    config: AdagradConfig,
+    grad_scale: f32,
+) -> Result<(), OjasError> {
+    let _step_after = check_adagrad(config, step_before)?;
+    let len = param.num_elements()?;
+    param.ensure_writable_f32(len)?;
+    state_sum.ensure_writable_f32(len)?;
+
+    let clr = config.lr / (1.0 + (step_before as f64) * config.lr_decay);
+    let eps = config.eps;
+    let wd = config.weight_decay;
+    let has_wd = wd != 0.0;
+
+    let step_exact = |p: f32, g: f32, s: f32| -> (f32, f32, bool) {
+        let g0 = if grad_scale == 1.0 { g } else { g * grad_scale };
+        let pf = f64::from(p);
+        let mut gf = f64::from(g0);
+        if has_wd {
+            gf += wd * pf;
+        }
+        let ns = f64::from(s) + gf * gf;
+        let denom = ns.sqrt() + eps;
+        let delta = (-clr) * gf / denom;
+        let np = if delta == 0.0 { p } else { (pf + delta) as f32 };
+        let s32 = ns as f32;
+        let ok = gf.is_finite()
+            & ns.is_finite()
+            & denom.is_finite()
+            & delta.is_finite()
+            & f32_finite(np)
+            & f32_finite(s32);
+        (np, s32, ok)
+    };
+
+    let (clr32, eps32, wd32) = (clr as f32, eps as f32, wd as f32);
+    let step_fast = |p: f32, g: f32, s: f32| -> (f32, f32, bool) {
+        let mut gf = if grad_scale == 1.0 { g } else { g * grad_scale };
+        if has_wd {
+            gf += wd32 * p;
+        }
+        let ns = s + gf * gf;
+        let denom = ns.sqrt() + eps32;
+        let delta = (-clr32) * gf / denom;
+        let np = if delta == 0.0 { p } else { p + delta };
+        let ok = f32_finite(gf)
+            & f32_finite(ns)
+            & f32_finite(denom)
+            & f32_finite(delta)
+            & f32_finite(np);
+        (np, ns, ok)
+    };
+
+    let g = f32_values(op, grad)?;
+    {
+        let (p, s) = (f32_values(op, param)?, f32_values(op, state_sum)?);
+        let finite = scoped::map(exec, p.len().div_ceil(ELEM_BLOCK), |b| {
+            let n = ELEM_BLOCK.min(p.len() - b * ELEM_BLOCK);
+            let (p, g, s) = (
+                elem_block(op, p, b, n)?,
+                elem_block(op, g, b, n)?,
+                elem_block(op, s, b, n)?,
+            );
+            let mut ok = true;
+            match exec.numerics {
+                Numerics::Exact => {
+                    for i in 0..n {
+                        ok &= step_exact(p[i], g[i], s[i]).2;
+                    }
+                }
+                Numerics::Fast => {
+                    for i in 0..n {
+                        ok &= step_fast(p[i], g[i], s[i]).2;
+                    }
+                }
+            }
+            Ok(ok)
+        })?;
+        if !finite.into_iter().all(|ok| ok) {
+            return Err(nonfinite(op));
+        }
+    }
+
+    let (p, s) = (param.f32_slice_mut()?, state_sum.f32_slice_mut()?);
+    type AdagradBlock<'a> = Mutex<Option<(&'a mut [f32], &'a mut [f32])>>;
+    let blocks: Vec<AdagradBlock<'_>> = p
+        .chunks_mut(ELEM_BLOCK)
+        .zip(s.chunks_mut(ELEM_BLOCK))
+        .map(|(p, s)| Mutex::new(Some((p, s))))
+        .collect();
+    scoped::map(exec, blocks.len(), |b| {
+        let (pb, sb) = blocks[b]
+            .lock()
+            .map_err(|_| shape(op, "adagrad block lock poisoned"))?
+            .take()
+            .ok_or_else(|| shape(op, "adagrad block claimed twice"))?;
+        let gb = elem_block(op, g, b, pb.len())?;
+        match exec.numerics {
+            Numerics::Exact => {
+                for i in 0..pb.len() {
+                    let (np, ns, _) = step_exact(pb[i], gb[i], sb[i]);
+                    pb[i] = np;
+                    sb[i] = ns;
+                }
+            }
+            Numerics::Fast => {
+                for i in 0..pb.len() {
+                    let (np, ns, _) = step_fast(pb[i], gb[i], sb[i]);
+                    pb[i] = np;
+                    sb[i] = ns;
+                }
+            }
+        }
+        Ok(())
+    })?;
+    Ok(())
+}
+
+/// Fused in-place gradient unscaling and finiteness check.
+///
+/// Multiplies every element of every gradient tensor by `inv_scale` in place
+/// and returns `Ok(true)` iff every unscaled value is finite (`Ok(false)` when
+/// any element is NaN or Inf).
+pub(crate) fn grad_scaler_unscale_check_in_place(
+    op: &'static str,
+    exec: Exec<'_>,
+    grads: &mut [Tensor],
+    inv_scale: f32,
+) -> Result<bool, OjasError> {
+    for grad in grads.iter_mut() {
+        let len = grad.num_elements()?;
+        grad.ensure_writable_f32(len)?;
+    }
+    let mut all_ok = true;
+    for grad in grads.iter_mut() {
+        let slice = grad.f32_slice_mut()?;
+        let blocks: Vec<Mutex<Option<&mut [f32]>>> = slice
+            .chunks_mut(ELEM_BLOCK)
+            .map(|c| Mutex::new(Some(c)))
+            .collect();
+        let results = scoped::map(exec, blocks.len(), |b| {
+            let chunk = blocks[b]
+                .lock()
+                .map_err(|_| shape(op, "grad_scaler block lock poisoned"))?
+                .take()
+                .ok_or_else(|| shape(op, "grad_scaler block claimed twice"))?;
+            let mut ok = true;
+            for v in chunk.iter_mut() {
+                let u = *v * inv_scale;
+                *v = u;
+                ok &= f32_finite(u);
+            }
+            Ok(ok)
+        })?;
+        all_ok &= results.into_iter().all(|ok| ok);
+    }
+    Ok(all_ok)
 }
 
 #[cfg(test)]

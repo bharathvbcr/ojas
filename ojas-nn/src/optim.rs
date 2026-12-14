@@ -11,8 +11,9 @@ use std::path::Path;
 
 use ojas_autograd::{Grad, Tape};
 use ojas_core::{
-    adamw_step_dims, check_adamw, muon_ns5_step_dims, AdamWConfig, Backend, Budget, DType,
-    MuonNs5Config, OjasError, Tensor,
+    adagrad_step_dims, adam_step_dims, adamw_step_dims, check_adagrad, check_adam, check_adamw,
+    check_rmsprop, muon_ns5_step_dims, rmsprop_step_dims, AdagradConfig, AdamConfig, AdamWConfig,
+    Backend, Budget, DType, MuonNs5Config, OjasError, RMSpropConfig, Tensor,
 };
 use ojas_io::{encode_f32_as, write_safetensors, SafeTensors, StDtype, TensorOut, TensorSource};
 
@@ -565,5 +566,527 @@ impl<B: Backend> Optimizer<B> for Muon<B> {
 
     fn step_count(&self) -> u64 {
         self.step
+    }
+}
+
+/// Stateful device-resident coupled-L2 Adam optimizer wrapping
+/// [`ojas_core::BackendModule::adam_step`].
+pub struct Adam<B: Backend> {
+    params: Vec<Parameter>,
+    moment1: Vec<Tensor>,
+    moment2: Vec<Tensor>,
+    config: AdamConfig,
+    step: u64,
+    _backend: std::marker::PhantomData<B>,
+}
+
+impl<B: Backend> Adam<B> {
+    /// Allocate device-resident `moment1` and `moment2` tensors for each
+    /// parameter against `budget`.
+    pub fn new(
+        backend: &B,
+        params: Vec<Parameter>,
+        config: AdamConfig,
+        budget: &Budget,
+    ) -> Result<Self, OjasError> {
+        check_adam(config, 0)?;
+        let mut moment1 = Vec::with_capacity(params.len());
+        let mut moment2 = Vec::with_capacity(params.len());
+        for p in &params {
+            let shape = p.shape();
+            let m1_host = Tensor::zeros(&shape, DType::F32, budget)?;
+            let m2_host = Tensor::zeros(&shape, DType::F32, budget)?;
+            moment1.push(backend.upload(&m1_host)?);
+            moment2.push(backend.upload(&m2_host)?);
+        }
+        Ok(Self {
+            params,
+            moment1,
+            moment2,
+            config,
+            step: 0,
+            _backend: std::marker::PhantomData,
+        })
+    }
+
+    pub fn config(&self) -> AdamConfig {
+        self.config
+    }
+}
+
+impl<B: Backend> Optimizer<B> for Adam<B> {
+    fn step(&mut self, tape: &mut Tape<B>) -> Result<(), OjasError> {
+        let grads = extract_grads_and_clear(tape, &self.params)?;
+        let backend = tape.backend();
+        self.step_with_grads(backend, &grads)
+    }
+
+    fn step_with_grads(&mut self, backend: &B, grads: &[Option<Tensor>]) -> Result<(), OjasError> {
+        const OP: &str = "Adam::step";
+        if grads.len() != self.params.len() {
+            return Err(OjasError::Shape {
+                op: OP,
+                detail: format!(
+                    "expected {} gradients, got {}",
+                    self.params.len(),
+                    grads.len()
+                ),
+            });
+        }
+        check_adam(self.config, self.step)?;
+        for (((p, g_opt), m1), m2) in self
+            .params
+            .iter()
+            .zip(grads)
+            .zip(&self.moment1)
+            .zip(&self.moment2)
+        {
+            if let Some(g) = g_opt {
+                p.with_tensor(|pt| adam_step_dims(pt, g, m1, m2))?;
+            }
+        }
+        let step_before = self.step;
+        for (((p, g_opt), m1), m2) in self
+            .params
+            .iter()
+            .zip(grads)
+            .zip(&mut self.moment1)
+            .zip(&mut self.moment2)
+        {
+            if let Some(g) = g_opt {
+                p.with_tensor_mut(|pt| backend.adam_step(pt, g, m1, m2, step_before, self.config))?;
+            }
+        }
+        backend.sync()?;
+        self.step = self
+            .step
+            .checked_add(1)
+            .ok_or_else(|| OjasError::OutOfRange {
+                op: OP,
+                detail: "step counter overflow".to_string(),
+            })?;
+        Ok(())
+    }
+
+    fn params(&self) -> &[Parameter] {
+        &self.params
+    }
+
+    fn set_lr(&mut self, lr: f32) {
+        self.config.lr = f64::from(lr);
+    }
+
+    fn lr(&self) -> f32 {
+        self.config.lr as f32
+    }
+
+    fn step_count(&self) -> u64 {
+        self.step
+    }
+}
+
+/// Stateful device-resident RMSprop optimizer wrapping
+/// [`ojas_core::BackendModule::rmsprop_step`].
+pub struct RMSprop<B: Backend> {
+    params: Vec<Parameter>,
+    square_avg: Vec<Tensor>,
+    momentum_buf: Option<Vec<Tensor>>,
+    grad_avg: Option<Vec<Tensor>>,
+    config: RMSpropConfig,
+    step: u64,
+    _backend: std::marker::PhantomData<B>,
+}
+
+impl<B: Backend> RMSprop<B> {
+    /// Allocate device-resident RMSprop state tensors against `budget`.
+    pub fn new(
+        backend: &B,
+        params: Vec<Parameter>,
+        config: RMSpropConfig,
+        budget: &Budget,
+    ) -> Result<Self, OjasError> {
+        check_rmsprop(config)?;
+        let mut square_avg = Vec::with_capacity(params.len());
+        let mut momentum_buf = (config.momentum > 0.0).then(|| Vec::with_capacity(params.len()));
+        let mut grad_avg = config.centered.then(|| Vec::with_capacity(params.len()));
+        for p in &params {
+            let shape = p.shape();
+            square_avg.push(backend.upload(&Tensor::zeros(&shape, DType::F32, budget)?)?);
+            if let Some(bufs) = momentum_buf.as_mut() {
+                bufs.push(backend.upload(&Tensor::zeros(&shape, DType::F32, budget)?)?);
+            }
+            if let Some(avgs) = grad_avg.as_mut() {
+                avgs.push(backend.upload(&Tensor::zeros(&shape, DType::F32, budget)?)?);
+            }
+        }
+        Ok(Self {
+            params,
+            square_avg,
+            momentum_buf,
+            grad_avg,
+            config,
+            step: 0,
+            _backend: std::marker::PhantomData,
+        })
+    }
+
+    pub fn config(&self) -> RMSpropConfig {
+        self.config
+    }
+}
+
+impl<B: Backend> Optimizer<B> for RMSprop<B> {
+    fn step(&mut self, tape: &mut Tape<B>) -> Result<(), OjasError> {
+        let grads = extract_grads_and_clear(tape, &self.params)?;
+        let backend = tape.backend();
+        self.step_with_grads(backend, &grads)
+    }
+
+    fn step_with_grads(&mut self, backend: &B, grads: &[Option<Tensor>]) -> Result<(), OjasError> {
+        const OP: &str = "RMSprop::step";
+        if grads.len() != self.params.len() {
+            return Err(OjasError::Shape {
+                op: OP,
+                detail: format!(
+                    "expected {} gradients, got {}",
+                    self.params.len(),
+                    grads.len()
+                ),
+            });
+        }
+        check_rmsprop(self.config)?;
+        for (i, ((p, g_opt), sq)) in self
+            .params
+            .iter()
+            .zip(grads)
+            .zip(&self.square_avg)
+            .enumerate()
+        {
+            if let Some(g) = g_opt {
+                let mb = self.momentum_buf.as_ref().map(|v| &v[i]);
+                let ga = self.grad_avg.as_ref().map(|v| &v[i]);
+                p.with_tensor(|pt| rmsprop_step_dims(pt, g, sq, mb, ga))?;
+            }
+        }
+        for (i, ((p, g_opt), sq)) in self
+            .params
+            .iter()
+            .zip(grads)
+            .zip(&mut self.square_avg)
+            .enumerate()
+        {
+            if let Some(g) = g_opt {
+                let mb = self.momentum_buf.as_mut().map(|v| &mut v[i]);
+                let ga = self.grad_avg.as_mut().map(|v| &mut v[i]);
+                p.with_tensor_mut(|pt| backend.rmsprop_step(pt, g, sq, mb, ga, self.config))?;
+            }
+        }
+        backend.sync()?;
+        self.step = self
+            .step
+            .checked_add(1)
+            .ok_or_else(|| OjasError::OutOfRange {
+                op: OP,
+                detail: "step counter overflow".to_string(),
+            })?;
+        Ok(())
+    }
+
+    fn params(&self) -> &[Parameter] {
+        &self.params
+    }
+
+    fn set_lr(&mut self, lr: f32) {
+        self.config.lr = f64::from(lr);
+    }
+
+    fn lr(&self) -> f32 {
+        self.config.lr as f32
+    }
+
+    fn step_count(&self) -> u64 {
+        self.step
+    }
+}
+
+/// Stateful device-resident Adagrad optimizer wrapping
+/// [`ojas_core::BackendModule::adagrad_step`].
+pub struct Adagrad<B: Backend> {
+    params: Vec<Parameter>,
+    state_sum: Vec<Tensor>,
+    config: AdagradConfig,
+    step: u64,
+    _backend: std::marker::PhantomData<B>,
+}
+
+impl<B: Backend> Adagrad<B> {
+    /// Allocate device-resident `state_sum` accumulators against `budget`.
+    pub fn new(
+        backend: &B,
+        params: Vec<Parameter>,
+        config: AdagradConfig,
+        budget: &Budget,
+    ) -> Result<Self, OjasError> {
+        check_adagrad(config, 0)?;
+        let mut state_sum = Vec::with_capacity(params.len());
+        for p in &params {
+            let shape = p.shape();
+            state_sum.push(backend.upload(&Tensor::zeros(&shape, DType::F32, budget)?)?);
+        }
+        Ok(Self {
+            params,
+            state_sum,
+            config,
+            step: 0,
+            _backend: std::marker::PhantomData,
+        })
+    }
+
+    pub fn config(&self) -> AdagradConfig {
+        self.config
+    }
+}
+
+impl<B: Backend> Optimizer<B> for Adagrad<B> {
+    fn step(&mut self, tape: &mut Tape<B>) -> Result<(), OjasError> {
+        let grads = extract_grads_and_clear(tape, &self.params)?;
+        let backend = tape.backend();
+        self.step_with_grads(backend, &grads)
+    }
+
+    fn step_with_grads(&mut self, backend: &B, grads: &[Option<Tensor>]) -> Result<(), OjasError> {
+        const OP: &str = "Adagrad::step";
+        if grads.len() != self.params.len() {
+            return Err(OjasError::Shape {
+                op: OP,
+                detail: format!(
+                    "expected {} gradients, got {}",
+                    self.params.len(),
+                    grads.len()
+                ),
+            });
+        }
+        check_adagrad(self.config, self.step)?;
+        for ((p, g_opt), s) in self.params.iter().zip(grads).zip(&self.state_sum) {
+            if let Some(g) = g_opt {
+                p.with_tensor(|pt| adagrad_step_dims(pt, g, s))?;
+            }
+        }
+        let step_before = self.step;
+        for ((p, g_opt), s) in self.params.iter().zip(grads).zip(&mut self.state_sum) {
+            if let Some(g) = g_opt {
+                p.with_tensor_mut(|pt| backend.adagrad_step(pt, g, s, step_before, self.config))?;
+            }
+        }
+        backend.sync()?;
+        self.step = self
+            .step
+            .checked_add(1)
+            .ok_or_else(|| OjasError::OutOfRange {
+                op: OP,
+                detail: "step counter overflow".to_string(),
+            })?;
+        Ok(())
+    }
+
+    fn params(&self) -> &[Parameter] {
+        &self.params
+    }
+
+    fn set_lr(&mut self, lr: f32) {
+        self.config.lr = f64::from(lr);
+    }
+
+    fn lr(&self) -> f32 {
+        self.config.lr as f32
+    }
+
+    fn step_count(&self) -> u64 {
+        self.step
+    }
+}
+
+/// Configuration for dynamic loss scaling in [`GradScaler`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GradScalerConfig {
+    /// Initial loss scale factor (must be finite and > 0).
+    pub init_scale: f32,
+    /// Factor by which the scale grows after `growth_interval` consecutive finite steps (> 1.0).
+    pub growth_factor: f32,
+    /// Factor by which the scale shrinks on overflow (in `(0.0, 1.0)`).
+    pub backoff_factor: f32,
+    /// Consecutive finite steps required before multiplying by `growth_factor` (>= 1).
+    pub growth_interval: u64,
+    /// Minimum loss scale floor (> 0.0).
+    pub min_scale: f32,
+    /// Maximum loss scale ceiling (>= `min_scale`).
+    pub max_scale: f32,
+}
+
+impl Default for GradScalerConfig {
+    fn default() -> Self {
+        Self {
+            init_scale: 65_536.0,
+            growth_factor: 2.0,
+            backoff_factor: 0.5,
+            growth_interval: 2_000,
+            min_scale: 1.0,
+            max_scale: 16_777_216.0,
+        }
+    }
+}
+
+impl GradScalerConfig {
+    pub fn validate(&self) -> Result<(), OjasError> {
+        const OP: &str = "GradScalerConfig::validate";
+        if !self.init_scale.is_finite()
+            || !self.growth_factor.is_finite()
+            || !self.backoff_factor.is_finite()
+            || !self.min_scale.is_finite()
+            || !self.max_scale.is_finite()
+        {
+            return Err(OjasError::NonFinite { op: OP });
+        }
+        if self.init_scale <= 0.0 {
+            return Err(OjasError::OutOfRange {
+                op: OP,
+                detail: format!("init_scale {} must be > 0", self.init_scale),
+            });
+        }
+        if self.growth_factor <= 1.0 {
+            return Err(OjasError::OutOfRange {
+                op: OP,
+                detail: format!("growth_factor {} must be > 1", self.growth_factor),
+            });
+        }
+        if !(self.backoff_factor > 0.0 && self.backoff_factor < 1.0) {
+            return Err(OjasError::OutOfRange {
+                op: OP,
+                detail: format!("backoff_factor {} must be in (0, 1)", self.backoff_factor),
+            });
+        }
+        if self.growth_interval == 0 {
+            return Err(OjasError::OutOfRange {
+                op: OP,
+                detail: "growth_interval must be >= 1".to_string(),
+            });
+        }
+        if self.min_scale <= 0.0 || self.max_scale < self.min_scale {
+            return Err(OjasError::OutOfRange {
+                op: OP,
+                detail: format!(
+                    "min_scale {} and max_scale {} must satisfy 0 < min_scale <= max_scale",
+                    self.min_scale, self.max_scale
+                ),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Dynamic loss scaler for F16/FP8 mixed-precision training.
+///
+/// Unscaling and inf/NaN detection dispatch directly to
+/// [`ojas_core::BackendModule::grad_scaler_unscale_check`] with zero host
+/// tensor readbacks.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GradScaler {
+    config: GradScalerConfig,
+    scale: f32,
+    growth_tracker: u64,
+    skipped_steps: u64,
+}
+
+impl GradScaler {
+    pub fn new(config: GradScalerConfig) -> Result<Self, OjasError> {
+        config.validate()?;
+        let scale = config.init_scale.clamp(config.min_scale, config.max_scale);
+        Ok(Self {
+            config,
+            scale,
+            growth_tracker: 0,
+            skipped_steps: 0,
+        })
+    }
+
+    pub fn scale(&self) -> f32 {
+        self.scale
+    }
+
+    pub fn growth_tracker(&self) -> u64 {
+        self.growth_tracker
+    }
+
+    pub fn skipped_steps(&self) -> u64 {
+        self.skipped_steps
+    }
+
+    /// Seed value for [`ojas_autograd::Tape::backward_seeded`].
+    pub fn scale_seed(&self, base_seed: f32) -> f32 {
+        base_seed * self.scale
+    }
+
+    /// Unscale all present gradients in place by `1.0 / self.scale` and return
+    /// `Ok(true)` iff every unscaled gradient element is finite.
+    pub fn unscale_and_check<B: Backend>(
+        &self,
+        backend: &B,
+        grads: &mut [Option<Tensor>],
+    ) -> Result<bool, OjasError> {
+        let mut present_indices = Vec::new();
+        let mut present_grads = Vec::new();
+        for (i, slot) in grads.iter_mut().enumerate() {
+            if let Some(g) = slot.take() {
+                present_indices.push(i);
+                present_grads.push(g);
+            }
+        }
+        let all_finite = if present_grads.is_empty() {
+            true
+        } else {
+            backend.grad_scaler_unscale_check(&mut present_grads, 1.0 / self.scale)?
+        };
+        for (i, g) in present_indices.into_iter().zip(present_grads) {
+            grads[i] = Some(g);
+        }
+        Ok(all_finite)
+    }
+
+    /// Update the dynamic loss scale after a step (`all_finite == false` backs
+    /// off the scale and resets the growth counter).
+    pub fn update(&mut self, all_finite: bool) {
+        if !all_finite {
+            self.scale = (self.scale * self.config.backoff_factor).max(self.config.min_scale);
+            self.growth_tracker = 0;
+            self.skipped_steps = self.skipped_steps.saturating_add(1);
+        } else {
+            self.growth_tracker = self.growth_tracker.saturating_add(1);
+            if self.growth_tracker >= self.config.growth_interval {
+                let next = self.scale * self.config.growth_factor;
+                self.scale = if next.is_finite() {
+                    next.min(self.config.max_scale)
+                } else {
+                    self.config.max_scale
+                };
+                self.growth_tracker = 0;
+            }
+        }
+    }
+
+    /// Unscale gradients, step `optimizer` iff all gradients are finite, and
+    /// update the loss scale. Returns `Ok(true)` if the optimizer stepped, or
+    /// `Ok(false)` if the step was skipped due to non-finite gradients.
+    pub fn step_optimizer<B: Backend, O: Optimizer<B>>(
+        &mut self,
+        backend: &B,
+        optimizer: &mut O,
+        grads: &mut [Option<Tensor>],
+    ) -> Result<bool, OjasError> {
+        let all_finite = self.unscale_and_check(backend, grads)?;
+        if all_finite {
+            optimizer.step_with_grads(backend, grads)?;
+        }
+        self.update(all_finite);
+        Ok(all_finite)
     }
 }

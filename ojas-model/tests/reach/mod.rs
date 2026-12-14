@@ -367,6 +367,69 @@ pub fn call<B: Backend + ?Sized>(b: &B, name: &str) -> Option<Result<(), OjasErr
         "cast_bf16" => b.cast_bf16(&t).map(|_| ()),
         "to_bf16" => b.to_bf16(&t).map(|_| ()),
         "to_f32" => b.to_f32(&t).map(|_| ()),
+        "cast_f16" => b.cast_f16(&t).map(|_| ()),
+        "to_f16" => b.to_f16(&t).map(|_| ()),
+        "cast_fp8_e4m3" => b.cast_fp8_e4m3(&t).map(|_| ()),
+        "cast_fp8_e5m2" => b.cast_fp8_e5m2(&t).map(|_| ()),
+        "to_fp8_e4m3" => b.to_fp8_e4m3(&t).map(|_| ()),
+        "to_fp8_e5m2" => b.to_fp8_e5m2(&t).map(|_| ()),
+        "adam_step" => b
+            .adam_step(
+                &mut m,
+                &t,
+                &mut m2,
+                &mut m3,
+                0,
+                ojas_core::AdamConfig::new(1e-3),
+            )
+            .map(|_| ()),
+        "adam_step_batch" => {
+            let mut entries = [ojas_core::AdamBatchEntry {
+                param: &mut m,
+                grad: &t,
+                moment1: &mut m2,
+                moment2: &mut m3,
+                config: ojas_core::AdamConfig::new(1e-3),
+            }];
+            b.adam_step_batch(&mut entries, 0, 1.0)
+        }
+        "rmsprop_step" => b
+            .rmsprop_step(
+                &mut m,
+                &t,
+                &mut m2,
+                None,
+                None,
+                ojas_core::RMSpropConfig::new(1e-3),
+            )
+            .map(|_| ()),
+        "rmsprop_step_batch" => {
+            let mut entries = [ojas_core::RMSpropBatchEntry {
+                param: &mut m,
+                grad: &t,
+                square_avg: &mut m2,
+                momentum_buf: None,
+                grad_avg: None,
+                config: ojas_core::RMSpropConfig::new(1e-3),
+            }];
+            b.rmsprop_step_batch(&mut entries, 1.0)
+        }
+        "adagrad_step" => b
+            .adagrad_step(&mut m, &t, &mut m2, 0, ojas_core::AdagradConfig::new(1e-2))
+            .map(|_| ()),
+        "adagrad_step_batch" => {
+            let mut entries = [ojas_core::AdagradBatchEntry {
+                param: &mut m,
+                grad: &t,
+                state_sum: &mut m2,
+                config: ojas_core::AdagradConfig::new(1e-2),
+            }];
+            b.adagrad_step_batch(&mut entries, 0, 1.0)
+        }
+        "grad_scaler_unscale_check" => {
+            let mut gs = [m];
+            b.grad_scaler_unscale_check(&mut gs, 1.0).map(|_| ())
+        }
         "autocast_region" => b.autocast_region(AutocastMode::Bf16).map(|_| ()),
         _ => return None,
     })

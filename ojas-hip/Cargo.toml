@@ -13,6 +13,7 @@ default = []
 hip = ["dep:hip-runtime-sys"]
 
 [dependencies]
+ojas-core = { path = "../ojas-core" }
 ojas-device = { path = "../ojas-device" }
 # crates.io hip-runtime-sys 0.1.2, published 2026-09-01.
 # docs.rs documents hipInit, hipGetDeviceCount, hipMalloc, hipMemcpy, hipFree.

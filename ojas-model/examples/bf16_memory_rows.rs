@@ -57,6 +57,8 @@ fn args() -> R<Args> {
     let mode = match a[1].as_str() {
         "f32" => AutocastMode::Off,
         "bf16" => AutocastMode::Bf16,
+        "f16" => AutocastMode::F16,
+        "fp8" => AutocastMode::Fp8,
         other => return Err(fail(format!("precision {other}; {usage}"))),
     };
     let num = |i: usize, default: usize| -> R<usize> {
@@ -126,6 +128,8 @@ fn row<B: Backend>(backend: B, a: &Args) -> R<String> {
     let precision = match a.mode {
         AutocastMode::Off => "f32",
         AutocastMode::Bf16 => "bf16",
+        AutocastMode::F16 => "f16",
+        AutocastMode::Fp8 => "fp8",
     };
     let fmt = |v: &[f64]| {
         v.iter()

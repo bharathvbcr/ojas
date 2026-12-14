@@ -600,11 +600,90 @@ impl BackendCore for CpuBackend {
         cols: usize,
     ) -> Result<Option<u64>, OjasError> {
         match kind {
-            OptimizerKind::AdamW => Ok(Some(0)),
+            OptimizerKind::AdamW
+            | OptimizerKind::Adam
+            | OptimizerKind::RMSprop
+            | OptimizerKind::Adagrad => Ok(Some(0)),
             OptimizerKind::MuonNs5 => self
                 .muon_headroom("optimizer_scratch_bytes", rows, cols)
                 .map(Some),
         }
+    }
+
+    fn cast_fp8_e4m3(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "cast_fp8_e4m3";
+        if tensor.dtype() != ojas_core::DType::F32 {
+            return Err(OjasError::Dtype {
+                op: OP,
+                expected: ojas_core::DType::F32,
+                got: tensor.dtype(),
+            });
+        }
+        let src = tensor.f32_slice()?;
+        let mut out = Tensor::zeros(tensor.shape(), ojas_core::DType::F32, self.budget())?;
+        for (dst, &s) in out.f32_slice_mut()?.iter_mut().zip(src) {
+            *dst = ojas_core::round_f32_to_fp8_e4m3(s);
+        }
+        Ok(out)
+    }
+
+    fn cast_fp8_e5m2(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "cast_fp8_e5m2";
+        if tensor.dtype() != ojas_core::DType::F32 {
+            return Err(OjasError::Dtype {
+                op: OP,
+                expected: ojas_core::DType::F32,
+                got: tensor.dtype(),
+            });
+        }
+        let src = tensor.f32_slice()?;
+        let mut out = Tensor::zeros(tensor.shape(), ojas_core::DType::F32, self.budget())?;
+        for (dst, &s) in out.f32_slice_mut()?.iter_mut().zip(src) {
+            *dst = ojas_core::round_f32_to_fp8_e5m2(s);
+        }
+        Ok(out)
+    }
+
+    fn to_fp8_e4m3(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "to_fp8_e4m3";
+        match tensor.dtype() {
+            ojas_core::DType::Fp8E4M3 => return Ok(tensor.clone()),
+            ojas_core::DType::F32 => {}
+            got => {
+                return Err(OjasError::Dtype {
+                    op: OP,
+                    expected: ojas_core::DType::F32,
+                    got,
+                })
+            }
+        }
+        let src = tensor.f32_slice()?;
+        let mut out = Tensor::zeros(tensor.shape(), ojas_core::DType::Fp8E4M3, self.budget())?;
+        for (dst, &s) in out.fp8_slice_mut()?.iter_mut().zip(src) {
+            *dst = ojas_core::f32_to_fp8_e4m3(s);
+        }
+        Ok(out)
+    }
+
+    fn to_fp8_e5m2(&self, tensor: &Tensor) -> Result<Tensor, OjasError> {
+        const OP: &str = "to_fp8_e5m2";
+        match tensor.dtype() {
+            ojas_core::DType::Fp8E5M2 => return Ok(tensor.clone()),
+            ojas_core::DType::F32 => {}
+            got => {
+                return Err(OjasError::Dtype {
+                    op: OP,
+                    expected: ojas_core::DType::F32,
+                    got,
+                })
+            }
+        }
+        let src = tensor.f32_slice()?;
+        let mut out = Tensor::zeros(tensor.shape(), ojas_core::DType::Fp8E5M2, self.budget())?;
+        for (dst, &s) in out.fp8_slice_mut()?.iter_mut().zip(src) {
+            *dst = ojas_core::f32_to_fp8_e5m2(s);
+        }
+        Ok(out)
     }
 }
 
@@ -2282,6 +2361,155 @@ impl BackendModule for CpuBackend {
         grad_scale: f32,
     ) -> Result<(), OjasError> {
         ojas_core::adamw_step_batch_via_scale_grad(self, entries, step, grad_scale)
+    }
+
+    fn adam_step(
+        &self,
+        param: &mut Tensor,
+        grad: &Tensor,
+        moment1: &mut Tensor,
+        moment2: &mut Tensor,
+        step: u64,
+        config: ojas_core::AdamConfig,
+    ) -> Result<(), OjasError> {
+        const OP: &str = "adam_step";
+        ojas_core::adam_step_dims(param, grad, moment1, moment2)?;
+        let exec = self.exec();
+        let inputs = [&*param, grad, &*moment1, &*moment2];
+        f32_layouts(OP, exec, &inputs)?;
+        crate::optim::adam_in_place(OP, exec, param, grad, moment1, moment2, step, config, 1.0)
+    }
+
+    fn adam_step_batch(
+        &self,
+        entries: &mut [ojas_core::AdamBatchEntry<'_>],
+        step: u64,
+        grad_scale: f32,
+    ) -> Result<(), OjasError> {
+        const OP: &str = "adam_step_batch";
+        ojas_core::adam_step_batch_dims(entries, grad_scale)?;
+        let exec = self.exec();
+        for e in entries.iter() {
+            f32_layouts(OP, exec, &[e.param, e.grad, e.moment1, e.moment2])?;
+            ojas_core::check_adam(e.config, step)?;
+        }
+        for e in entries.iter_mut() {
+            crate::optim::adam_in_place(
+                OP, exec, e.param, e.grad, e.moment1, e.moment2, step, e.config, grad_scale,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn rmsprop_step(
+        &self,
+        param: &mut Tensor,
+        grad: &Tensor,
+        square_avg: &mut Tensor,
+        momentum_buf: Option<&mut Tensor>,
+        grad_avg: Option<&mut Tensor>,
+        config: ojas_core::RMSpropConfig,
+    ) -> Result<(), OjasError> {
+        const OP: &str = "rmsprop_step";
+        ojas_core::rmsprop_step_dims(
+            param,
+            grad,
+            square_avg,
+            momentum_buf.as_deref(),
+            grad_avg.as_deref(),
+        )?;
+        let exec = self.exec();
+        crate::optim::rmsprop_in_place(
+            OP,
+            exec,
+            param,
+            grad,
+            square_avg,
+            momentum_buf,
+            grad_avg,
+            config,
+            1.0,
+        )
+    }
+
+    fn rmsprop_step_batch(
+        &self,
+        entries: &mut [ojas_core::RMSpropBatchEntry<'_>],
+        grad_scale: f32,
+    ) -> Result<(), OjasError> {
+        const OP: &str = "rmsprop_step_batch";
+        ojas_core::rmsprop_step_batch_dims(entries, grad_scale)?;
+        let exec = self.exec();
+        for e in entries.iter() {
+            ojas_core::check_rmsprop(e.config)?;
+        }
+        for e in entries.iter_mut() {
+            crate::optim::rmsprop_in_place(
+                OP,
+                exec,
+                e.param,
+                e.grad,
+                e.square_avg,
+                e.momentum_buf.as_deref_mut(),
+                e.grad_avg.as_deref_mut(),
+                e.config,
+                grad_scale,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn adagrad_step(
+        &self,
+        param: &mut Tensor,
+        grad: &Tensor,
+        state_sum: &mut Tensor,
+        step: u64,
+        config: ojas_core::AdagradConfig,
+    ) -> Result<(), OjasError> {
+        const OP: &str = "adagrad_step";
+        ojas_core::adagrad_step_dims(param, grad, state_sum)?;
+        let exec = self.exec();
+        f32_layouts(OP, exec, &[&*param, grad, &*state_sum])?;
+        crate::optim::adagrad_in_place(OP, exec, param, grad, state_sum, step, config, 1.0)
+    }
+
+    fn adagrad_step_batch(
+        &self,
+        entries: &mut [ojas_core::AdagradBatchEntry<'_>],
+        step: u64,
+        grad_scale: f32,
+    ) -> Result<(), OjasError> {
+        const OP: &str = "adagrad_step_batch";
+        ojas_core::adagrad_step_batch_dims(entries, grad_scale)?;
+        let exec = self.exec();
+        for e in entries.iter() {
+            f32_layouts(OP, exec, &[e.param, e.grad, e.state_sum])?;
+            ojas_core::check_adagrad(e.config, step)?;
+        }
+        for e in entries.iter_mut() {
+            crate::optim::adagrad_in_place(
+                OP,
+                exec,
+                e.param,
+                e.grad,
+                e.state_sum,
+                step,
+                e.config,
+                grad_scale,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn grad_scaler_unscale_check(
+        &self,
+        grads: &mut [Tensor],
+        inv_scale: f32,
+    ) -> Result<bool, OjasError> {
+        const OP: &str = "grad_scaler_unscale_check";
+        ojas_core::grad_scaler_unscale_check_dims(grads, inv_scale)?;
+        crate::optim::grad_scaler_unscale_check_in_place(OP, self.exec(), grads, inv_scale)
     }
 
     fn muon_ns5_step(

@@ -7,9 +7,9 @@ use std::f64::consts::PI;
 use std::path::Path;
 
 use ojas_autograd::{Tape, Var};
-use ojas_core::{Backend, OjasError, Tensor};
+use ojas_core::{AutocastMode, Backend, OjasError, Tensor};
 
-use crate::optim::{extract_grads_and_clear, Optimizer};
+use crate::optim::{extract_grads_and_clear, GradScaler, GradScalerConfig, Optimizer};
 use crate::param::ParamStore;
 
 /// Learning-rate schedule evaluated at each optimizer step (0-indexed).
@@ -129,6 +129,9 @@ pub struct Trainer<B: Backend, O: Optimizer<B>> {
     tape: Tape<B>,
     optimizer: O,
     config: TrainerConfig,
+    autocast: AutocastMode,
+    grad_scaler: Option<GradScaler>,
+    last_step_skipped: bool,
 }
 
 impl<B: Backend, O: Optimizer<B>> Trainer<B, O> {
@@ -138,7 +141,34 @@ impl<B: Backend, O: Optimizer<B>> Trainer<B, O> {
             tape: Tape::new(backend),
             optimizer,
             config,
+            autocast: AutocastMode::Off,
+            grad_scaler: None,
+            last_step_skipped: false,
         })
+    }
+
+    /// Enable an [`AutocastMode`] region around each forward/backward micro-batch.
+    pub fn with_autocast(mut self, mode: AutocastMode) -> Self {
+        self.autocast = mode;
+        self
+    }
+
+    /// Enable dynamic loss scaling via [`GradScaler`] around backward and optimizer updates.
+    pub fn with_grad_scaler(mut self, config: GradScalerConfig) -> Result<Self, OjasError> {
+        self.grad_scaler = Some(GradScaler::new(config)?);
+        Ok(self)
+    }
+
+    pub fn autocast_mode(&self) -> AutocastMode {
+        self.autocast
+    }
+
+    pub fn grad_scaler(&self) -> Option<&GradScaler> {
+        self.grad_scaler.as_ref()
+    }
+
+    pub fn last_step_skipped(&self) -> bool {
+        self.last_step_skipped
     }
 
     pub fn backend(&self) -> &B {
@@ -172,12 +202,21 @@ impl<B: Backend, O: Optimizer<B>> Trainer<B, O> {
                 ),
             });
         }
-        let seed = (1.0f64 / batches.len() as f64) as f32;
+        let base_seed = (1.0f64 / batches.len() as f64) as f32;
+        let seed = match &self.grad_scaler {
+            Some(scaler) => scaler.scale_seed(base_seed),
+            None => base_seed,
+        };
         let num_params = self.optimizer.params().len();
         let mut accum_grads: Vec<Option<Tensor>> = vec![None; num_params];
         let mut loss_sum = 0.0f64;
 
         for batch in batches {
+            let _ac_guard = if self.autocast != AutocastMode::Off {
+                Some(self.tape.backend().autocast_region(self.autocast)?)
+            } else {
+                None
+            };
             let loss_var = loss_fn(&mut self.tape, batch)?;
             let loss_host = self.tape.backend().download(self.tape.value(loss_var)?)?;
             let loss_vals = loss_host.to_f32_vec()?;
@@ -187,6 +226,7 @@ impl<B: Backend, O: Optimizer<B>> Trainer<B, O> {
             }
             loss_sum += f64::from(loss_vals[0]);
             self.tape.backward_seeded(loss_var, seed)?;
+            drop(_ac_guard);
             let micro_grads = extract_grads_and_clear(&mut self.tape, self.optimizer.params())?;
             for (slot, g_opt) in accum_grads.iter_mut().zip(micro_grads) {
                 if let Some(g) = g_opt {
@@ -197,6 +237,21 @@ impl<B: Backend, O: Optimizer<B>> Trainer<B, O> {
                 }
             }
         }
+
+        if let Some(scaler) = self.grad_scaler.as_mut() {
+            let all_finite = scaler.unscale_and_check(self.tape.backend(), &mut accum_grads)?;
+            if !all_finite {
+                scaler.update(false);
+                self.last_step_skipped = true;
+                return Ok(StepReport {
+                    step: self.optimizer.step_count(),
+                    loss: (loss_sum / batches.len() as f64) as f32,
+                    lr: self.optimizer.lr(),
+                    grad_norm: None,
+                });
+            }
+        }
+        self.last_step_skipped = false;
 
         let grad_norm = if let Some(max_norm) = self.config.max_grad_norm {
             let mut present_indices = Vec::new();
@@ -226,6 +281,9 @@ impl<B: Backend, O: Optimizer<B>> Trainer<B, O> {
         self.optimizer.set_lr(lr);
         self.optimizer
             .step_with_grads(self.tape.backend(), &accum_grads)?;
+        if let Some(scaler) = self.grad_scaler.as_mut() {
+            scaler.update(true);
+        }
 
         Ok(StepReport {
             step: self.optimizer.step_count(),

@@ -71,7 +71,10 @@ pub use checkpoint::{
     read_checkpoint_from, write_checkpoint, MAX_CHECKPOINT_BYTES,
 };
 pub use error::IoError;
-pub use half::{bf16_to_f32, f16_to_f32, f32_to_bf16, f32_to_f16, widen_in_place};
+pub use half::{
+    bf16_to_f32, f16_to_f32, f32_to_bf16, f32_to_f16, f32_to_fp8_e4m3, f32_to_fp8_e5m2,
+    fp8_e4m3_to_f32, fp8_e5m2_to_f32, widen_in_place,
+};
 pub use json::{parse_json, parse_json_with, JsonLimits, JsonNumber, JsonValue};
 pub use json_write::{quote, JsonObj};
 pub use open::{open_nofollow, open_regular_file, read_regular_text};

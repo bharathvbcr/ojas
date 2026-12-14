@@ -2797,6 +2797,153 @@ pub fn adamw_step_batch_dims(
     Ok(lens)
 }
 
+/// [`crate::BackendModule::adam_step`]: `param`, `grad`, `moment1` and `moment2`
+/// `F32`, each later one shaped like `param`. Returns the element count.
+pub fn adam_step_dims(
+    param: &Tensor,
+    grad: &Tensor,
+    moment1: &Tensor,
+    moment2: &Tensor,
+) -> Result<usize, OjasError> {
+    same_shape("adam_step", &[param, grad, moment1, moment2])
+}
+
+/// [`crate::BackendModule::adam_step_batch`]: `grad_scale` finite and `>= 0`,
+/// and every entry's tensors `F32` with identical non-empty shape.
+pub fn adam_step_batch_dims(
+    entries: &[crate::AdamBatchEntry<'_>],
+    grad_scale: f32,
+) -> Result<Vec<usize>, OjasError> {
+    const OP: &str = "adam_step_batch";
+    if !grad_scale.is_finite() {
+        return Err(OjasError::NonFinite { op: OP });
+    }
+    if grad_scale < 0.0 {
+        return Err(OjasError::OutOfRange {
+            op: OP,
+            detail: format!("grad_scale {grad_scale} is negative"),
+        });
+    }
+    let mut lens = Vec::with_capacity(entries.len());
+    for e in entries {
+        lens.push(same_shape(OP, &[e.param, e.grad, e.moment1, e.moment2])?);
+    }
+    Ok(lens)
+}
+
+/// [`crate::BackendModule::rmsprop_step`]: `param`, `grad`, `square_avg`, plus
+/// optional `momentum_buf` and `grad_avg` all `F32` with identical non-empty shape.
+pub fn rmsprop_step_dims(
+    param: &Tensor,
+    grad: &Tensor,
+    square_avg: &Tensor,
+    momentum_buf: Option<&Tensor>,
+    grad_avg: Option<&Tensor>,
+) -> Result<usize, OjasError> {
+    const OP: &str = "rmsprop_step";
+    let mut all = Vec::with_capacity(5);
+    all.push(param);
+    all.push(grad);
+    all.push(square_avg);
+    if let Some(m) = momentum_buf {
+        all.push(m);
+    }
+    if let Some(g) = grad_avg {
+        all.push(g);
+    }
+    same_shape(OP, &all)
+}
+
+/// [`crate::BackendModule::rmsprop_step_batch`]: `grad_scale` finite and `>= 0`,
+/// and every entry's tensors `F32` with identical non-empty shape.
+pub fn rmsprop_step_batch_dims(
+    entries: &[crate::RMSpropBatchEntry<'_>],
+    grad_scale: f32,
+) -> Result<Vec<usize>, OjasError> {
+    const OP: &str = "rmsprop_step_batch";
+    if !grad_scale.is_finite() {
+        return Err(OjasError::NonFinite { op: OP });
+    }
+    if grad_scale < 0.0 {
+        return Err(OjasError::OutOfRange {
+            op: OP,
+            detail: format!("grad_scale {grad_scale} is negative"),
+        });
+    }
+    let mut lens = Vec::with_capacity(entries.len());
+    for e in entries {
+        let mut all = Vec::with_capacity(5);
+        all.push(&*e.param);
+        all.push(e.grad);
+        all.push(&*e.square_avg);
+        if let Some(m) = e.momentum_buf.as_deref() {
+            all.push(m);
+        }
+        if let Some(g) = e.grad_avg.as_deref() {
+            all.push(g);
+        }
+        lens.push(same_shape(OP, &all)?);
+    }
+    Ok(lens)
+}
+
+/// [`crate::BackendModule::adagrad_step`]: `param`, `grad`, and `state_sum`
+/// `F32` with identical non-empty shape.
+pub fn adagrad_step_dims(
+    param: &Tensor,
+    grad: &Tensor,
+    state_sum: &Tensor,
+) -> Result<usize, OjasError> {
+    same_shape("adagrad_step", &[param, grad, state_sum])
+}
+
+/// [`crate::BackendModule::adagrad_step_batch`]: `grad_scale` finite and `>= 0`,
+/// and every entry's tensors `F32` with identical non-empty shape.
+pub fn adagrad_step_batch_dims(
+    entries: &[crate::AdagradBatchEntry<'_>],
+    grad_scale: f32,
+) -> Result<Vec<usize>, OjasError> {
+    const OP: &str = "adagrad_step_batch";
+    if !grad_scale.is_finite() {
+        return Err(OjasError::NonFinite { op: OP });
+    }
+    if grad_scale < 0.0 {
+        return Err(OjasError::OutOfRange {
+            op: OP,
+            detail: format!("grad_scale {grad_scale} is negative"),
+        });
+    }
+    let mut lens = Vec::with_capacity(entries.len());
+    for e in entries {
+        lens.push(same_shape(OP, &[e.param, e.grad, e.state_sum])?);
+    }
+    Ok(lens)
+}
+
+/// [`crate::BackendModule::grad_scaler_unscale_check`]: `inv_scale` finite and
+/// strictly positive, and every gradient tensor `F32` with non-empty shape.
+pub fn grad_scaler_unscale_check_dims(
+    grads: &[Tensor],
+    inv_scale: f32,
+) -> Result<Vec<usize>, OjasError> {
+    const OP: &str = "grad_scaler_unscale_check";
+    if !inv_scale.is_finite() {
+        return Err(OjasError::NonFinite { op: OP });
+    }
+    if inv_scale <= 0.0 {
+        return Err(OjasError::OutOfRange {
+            op: OP,
+            detail: format!("inv_scale {inv_scale} must be > 0"),
+        });
+    }
+    let mut lens = Vec::with_capacity(grads.len());
+    for g in grads {
+        f32_operands(OP, &[g])?;
+        lens.push(g.num_elements()?);
+    }
+    Ok(lens)
+}
+
 /// [`crate::BackendModule::muon_ns5_step`]: `param` a rank-2 `F32` matrix, `grad`
 /// and then `momentum` shaped like it. The config is the backend's.
 pub fn muon_ns5_step_dims(

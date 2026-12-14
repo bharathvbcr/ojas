@@ -8,7 +8,10 @@ use crate::error::IoError;
 use crate::open::open_regular_file;
 use crate::posread::ReadAt;
 use crate::replace::replace_with;
-use ojas_core::{read_prefix, CheckpointV1, DType, DataCursor, NamedBlob, OptimizerCheckpoint};
+use ojas_core::{
+    prefix_bytes_for_version, read_prefix_versioned, CheckpointV1, DType, DataCursor, NamedBlob,
+    OptimizerCheckpoint, CHECKPOINT_VERSION, CHECKPOINT_VERSION_V2,
+};
 use std::fs::File;
 use std::io::{BufReader, BufWriter, Read, Seek, Write};
 use std::path::Path;
@@ -180,8 +183,24 @@ fn record_len(b: &NamedBlob) -> Result<u64, IoError> {
     add(n, payload)
 }
 
+/// Select checkpoint v2 when any blob uses an FP8 dtype, otherwise v1.
+fn checkpoint_version_for(ckpt: &CheckpointV1) -> u32 {
+    let any_v2 = ckpt
+        .weights
+        .iter()
+        .chain(&ckpt.optimizer.muon_momentum)
+        .chain(&ckpt.optimizer.adamw_first_moment)
+        .chain(&ckpt.optimizer.adamw_second_moment)
+        .any(|b| b.dtype.requires_checkpoint_v2());
+    if any_v2 {
+        CHECKPOINT_VERSION_V2
+    } else {
+        CHECKPOINT_VERSION
+    }
+}
+
 fn write_to(out: &mut impl Write, ckpt: &CheckpointV1) -> Result<(), IoError> {
-    put(out, &ojas_core::prefix_bytes())?;
+    put(out, &prefix_bytes_for_version(checkpoint_version_for(ckpt)))?;
     write_lp(out, &ckpt.config)?;
     put(out, &ckpt.tokenizer_hash)?;
     put(out, &ckpt.git_sha)?;
@@ -205,9 +224,12 @@ fn decode_reader(reader: &mut impl Read, len: u64) -> Result<CheckpointV1, IoErr
     let mut c = In {
         r: reader,
         left: len,
+        version: CHECKPOINT_VERSION,
     };
     let prefix = c.take_array::<12>()?;
-    read_prefix(&prefix).map_err(|e| IoError::new(e.to_string()))?;
+    c.version = read_prefix_versioned(&prefix)
+        .map_err(|e| IoError::new(e.to_string()))?
+        .version;
     let config = c.take_lp()?;
     let tokenizer_hash = c.take_array::<32>()?;
     let git_sha = c.take_array::<20>()?;
@@ -331,6 +353,7 @@ const MIN_RECORD_BYTES: u64 = 8 + 4 + 4 + 8 + 8;
 struct In<'a, R: Read> {
     r: &'a mut R,
     left: u64,
+    version: u32,
 }
 
 impl<R: Read> In<'_, R> {
@@ -430,7 +453,8 @@ impl<R: Read> In<'_, R> {
         let name = std::str::from_utf8(&name_bytes)
             .map_err(|e| IoError::new(format!("tensor name is not UTF-8: {e}")))?
             .to_string();
-        let dtype = DType::from_tag(self.u32()?).map_err(|e| IoError::new(e.to_string()))?;
+        let dtype = DType::from_tag_for_version(self.u32()?, self.version)
+            .map_err(|e| IoError::new(e.to_string()))?;
         let rank = self.u32()?;
         let rank_us = usize::try_from(rank).map_err(|_| IoError::new("rank exceeds usize"))?;
         let shape_bytes = u64::from(rank)

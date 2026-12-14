@@ -51,6 +51,10 @@ pub enum HostSlice<'a> {
     Bf16(&'a [u16]),
     /// IEEE half bits.
     F16(&'a [u16]),
+    /// OCP FP8 E4M3FN bits.
+    Fp8E4M3(&'a [u8]),
+    /// OCP FP8 E5M2 bits.
+    Fp8E5M2(&'a [u8]),
 }
 
 impl HostSlice<'_> {
@@ -60,6 +64,8 @@ impl HostSlice<'_> {
             HostSlice::U32(_) => DType::U32,
             HostSlice::Bf16(_) => DType::Bf16,
             HostSlice::F16(_) => DType::F16,
+            HostSlice::Fp8E4M3(_) => DType::Fp8E4M3,
+            HostSlice::Fp8E5M2(_) => DType::Fp8E5M2,
         }
     }
 
@@ -69,6 +75,7 @@ impl HostSlice<'_> {
             HostSlice::F32(v) => v.len(),
             HostSlice::U32(v) => v.len(),
             HostSlice::Bf16(v) | HostSlice::F16(v) => v.len(),
+            HostSlice::Fp8E4M3(v) | HostSlice::Fp8E5M2(v) => v.len(),
         }
     }
 
@@ -540,6 +547,9 @@ mod tests {
                 HostSlice::F32(v) => self.total += v.iter().map(|&x| f64::from(x)).sum::<f64>(),
                 HostSlice::U32(v) => self.total += v.iter().map(|&x| f64::from(x)).sum::<f64>(),
                 HostSlice::Bf16(v) | HostSlice::F16(v) => self.halves.extend_from_slice(v),
+                HostSlice::Fp8E4M3(v) | HostSlice::Fp8E5M2(v) => {
+                    self.total += v.iter().map(|&x| f64::from(x)).sum::<f64>();
+                }
             }
             Ok(())
         }
@@ -683,6 +693,7 @@ mod tests {
                 HostSlice::F32(v) => v.as_ptr() as usize,
                 HostSlice::U32(v) => v.as_ptr() as usize,
                 HostSlice::Bf16(v) | HostSlice::F16(v) => v.as_ptr() as usize,
+                HostSlice::Fp8E4M3(v) | HostSlice::Fp8E5M2(v) => v.as_ptr() as usize,
             });
             Ok(())
         }
