@@ -2603,6 +2603,46 @@ impl<B: Backend> BackendModule for Autocast<B> {
         Ok(())
     }
 
+    fn paged_kv_write(
+        &self,
+        cache_pool: &mut Tensor,
+        src: &Tensor,
+        slot_mapping: &Tensor,
+        block_size: usize,
+        page_dtype: crate::KvPageDType,
+    ) -> Result<(), OjasError> {
+        self.pass()?;
+        self.inner
+            .paged_kv_write(cache_pool, src, slot_mapping, block_size, page_dtype)?;
+        self.wrote(cache_pool);
+        Ok(())
+    }
+
+    fn paged_attention_forward(
+        &self,
+        q: &Tensor,
+        k_pool: &Tensor,
+        v_pool: &Tensor,
+        block_tables: &Tensor,
+        seq_lens: &Tensor,
+        block_size: usize,
+        page_dtype: crate::KvPageDType,
+        window: Option<usize>,
+    ) -> Result<Tensor, OjasError> {
+        let q = self.prep(q)?;
+        let out = self.inner.paged_attention_forward(
+            &q,
+            k_pool,
+            v_pool,
+            block_tables,
+            seq_lens,
+            block_size,
+            page_dtype,
+            window,
+        )?;
+        self.emit(out)
+    }
+
     /// Integer codes and bf16 parameters; the output is bf16 by construction: passed through,
     /// nothing rounded.
     fn dequant_affine_bf16(
@@ -2631,6 +2671,25 @@ impl<B: Backend> BackendModule for Autocast<B> {
         let out = self
             .inner
             .linear_q_forward(&input, packed, scales, biases, spec)?;
+        self.emit(out)
+    }
+
+    /// Unified quantised linear forward: `input` rounds in a bf16 region as for
+    /// [`Self::linear_forward`]; packed codes and scales/biases pass through unchanged.
+    fn linear_quant_forward(
+        &self,
+        input: &Tensor,
+        packed: &Tensor,
+        scales: Option<&Tensor>,
+        biases: Option<&Tensor>,
+        scheme: crate::QuantScheme,
+        rows: usize,
+        cols: usize,
+    ) -> Result<Tensor, OjasError> {
+        let input = self.prep(input)?;
+        let out = self
+            .inner
+            .linear_quant_forward(&input, packed, scales, biases, scheme, rows, cols)?;
         self.emit(out)
     }
 

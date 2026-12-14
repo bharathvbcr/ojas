@@ -25,12 +25,17 @@ mod device;
 mod gpt;
 mod qwen35;
 mod sample;
+mod scheduler;
 
 pub use device::{DeviceDecoder, HostTraffic};
 pub use gpt::{argmax_token, BlockWeights, CpuGpt, GptConfig, GptWeights, KvCache};
 pub use ojas_model::{BlockParams, ModelParams, ModelSpec};
 pub use qwen35::Qwen35Decoder;
 pub use sample::{sample_token, GenerateConfig, SamplingConfig, SplitMix64};
+pub use scheduler::{
+    BatchScheduler, BatchSchedulerConfig, CancelReason, FinishReason, PoolStats, RequestId,
+    SequenceRequest, StepEvent,
+};
 
 #[doc(hidden)]
 pub use ojas_core::OjasError;

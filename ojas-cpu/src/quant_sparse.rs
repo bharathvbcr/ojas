@@ -487,6 +487,89 @@ impl Sparse24Weight {
     }
 }
 
+/// Fused quantized linear forward on CPU (`y = input @ dequant(weight)^T`) across any
+/// [`ojas_core::QuantScheme`] (`Affine`, `GgufQ4K`, `GgufQ6K`, `Int8PerChannel`).
+///
+/// Dequantizes one output row at a time into a `[cols]` tile buffer, never materializing a full
+/// `[rows, cols]` weight matrix. Deterministic (`Numerics::Exact`): inner dot products accumulate
+/// strictly in ascending column order `0..cols` in `f32`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn linear_quant_forward_cpu(
+    op: &'static str,
+    budget: &Budget,
+    input: &Tensor,
+    packed: &Tensor,
+    scales: Option<&Tensor>,
+    biases: Option<&Tensor>,
+    scheme: ojas_core::QuantScheme,
+    rows: usize,
+    cols: usize,
+) -> Result<Tensor, OjasError> {
+    let dims =
+        ojas_core::linear_quant_forward_dims(input, packed, scales, biases, scheme, rows, cols)?;
+    let in_rows = dims.linear.rows;
+    let out_shape = dims.linear.out_shape;
+
+    // Read input into f32 rows (checking finiteness before allocating output).
+    let in_f32: Vec<f32> = match input.dtype() {
+        DType::F32 => {
+            let s = input.f32_slice()?;
+            if !s.iter().all(|v| v.is_finite()) {
+                return Err(nonfinite_err(op));
+            }
+            s.to_vec()
+        }
+        DType::Bf16 => {
+            let s = input.bf16_slice()?;
+            let mut v = Vec::with_capacity(s.len());
+            for &b in s {
+                let f = ojas_core::bf16_to_f32(b);
+                if !f.is_finite() {
+                    return Err(nonfinite_err(op));
+                }
+                v.push(f);
+            }
+            v
+        }
+        got => {
+            return Err(OjasError::Dtype {
+                op,
+                expected: DType::F32,
+                got,
+            })
+        }
+    };
+    let packed_slice = packed.u32_slice()?;
+
+    let mut out = Tensor::zeros(&out_shape, DType::F32, budget)?;
+    let out_slice = out.f32_slice_mut()?;
+    let mut w_row = vec![0.0f32; cols];
+    for o in 0..rows {
+        ojas_core::dequantize_scheme_row_f32(
+            op,
+            scheme,
+            cols,
+            packed_slice,
+            scales,
+            biases,
+            o,
+            &mut w_row,
+        )?;
+        for m in 0..in_rows {
+            let x_row = &in_f32[m * cols..(m + 1) * cols];
+            let mut acc = 0.0f32;
+            for k in 0..cols {
+                acc += x_row[k] * w_row[k];
+            }
+            if !acc.is_finite() {
+                return Err(nonfinite_err(op));
+            }
+            out_slice[m * rows + o] = acc;
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

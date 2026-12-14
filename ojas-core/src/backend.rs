@@ -3223,6 +3223,56 @@ pub trait BackendModule: BackendCore {
         Err(unsupported_op(self.id(), "kv_cache_write"))
     }
 
+    /// Write `src` (`F32 [N, Hkv, D]`) into a paged KV `cache_pool`
+    /// (`[num_blocks, block_size, Hkv, page_dtype.last_dim(D)]`) at physical slots
+    /// `slot_mapping` (`U32 [N]`).
+    ///
+    /// Supports [`KvPageDType::F32`](crate::KvPageDType::F32),
+    /// [`KvPageDType::Bf16`](crate::KvPageDType::Bf16), and
+    /// [`KvPageDType::Q8`](crate::KvPageDType::Q8).
+    /// Validate with [`paged_kv_write_dims`](crate::paged_kv_write_dims).
+    fn paged_kv_write(
+        &self,
+        cache_pool: &mut Tensor,
+        src: &Tensor,
+        slot_mapping: &Tensor,
+        block_size: usize,
+        page_dtype: crate::KvPageDType,
+    ) -> Result<(), OjasError> {
+        let _ = (cache_pool, src, slot_mapping, block_size, page_dtype);
+        Err(unsupported_op(self.id(), "paged_kv_write"))
+    }
+
+    /// Paged causal attention of `q` (`F32 [B, Tq, H, D]`) against shared physical KV pools
+    /// `k_pool` and `v_pool` indexed by `block_tables` (`U32 [B, max_blocks_per_seq]`) and
+    /// per-sequence lengths `seq_lens` (`U32 [B]`).
+    ///
+    /// Validate with [`paged_attention_dims`](crate::paged_attention_dims).
+    #[allow(clippy::too_many_arguments)]
+    fn paged_attention_forward(
+        &self,
+        q: &Tensor,
+        k_pool: &Tensor,
+        v_pool: &Tensor,
+        block_tables: &Tensor,
+        seq_lens: &Tensor,
+        block_size: usize,
+        page_dtype: crate::KvPageDType,
+        window: Option<usize>,
+    ) -> Result<Tensor, OjasError> {
+        let _ = (
+            q,
+            k_pool,
+            v_pool,
+            block_tables,
+            seq_lens,
+            block_size,
+            page_dtype,
+            window,
+        );
+        Err(unsupported_op(self.id(), "paged_attention_forward"))
+    }
+
     /// Dequantise an MLX affine-quantised weight to a new bf16 `[rows, cols]` tensor.
     ///
     /// `packed` is `U32 [rows, groups * words_per_group]`, `scales` and `biases` are
@@ -3291,6 +3341,26 @@ pub trait BackendModule: BackendCore {
         crate::linear_q_backward_input_dims(input, packed, scales, biases, spec, grad_output)?;
         let w = self.dequant_affine_bf16(packed, scales, biases, spec)?;
         self.linear_backward_input(input, &w, grad_output)
+    }
+
+    /// Fused unified quantized linear forward: `y = input @ dequant(packed, scales, biases)^T`
+    /// across any [`QuantScheme`](crate::QuantScheme) (`Affine`, `GgufQ4K`, `GgufQ6K`,
+    /// `Int8PerChannel`) without materializing a full dense weight matrix.
+    ///
+    /// Validate with [`linear_quant_forward_dims`](crate::linear_quant_forward_dims).
+    #[allow(clippy::too_many_arguments)]
+    fn linear_quant_forward(
+        &self,
+        input: &Tensor,
+        packed: &Tensor,
+        scales: Option<&Tensor>,
+        biases: Option<&Tensor>,
+        scheme: crate::QuantScheme,
+        rows: usize,
+        cols: usize,
+    ) -> Result<Tensor, OjasError> {
+        let _ = (input, packed, scales, biases, scheme, rows, cols);
+        Err(unsupported_op(self.id(), "linear_quant_forward"))
     }
 
     /// Scalar `[1]` mean squared error `mean((pred - target)^2)`.
@@ -3546,9 +3616,12 @@ macro_rules! with_backend_methods {
             op fn linear_cross_entropy_mean(&self, input: &$crate::Tensor, weight: &$crate::Tensor, targets: &$crate::Tensor, ignore_index: Option<u32>, chunk: $crate::CeChunk, grads: $crate::CeGrads) -> Result<$crate::LinearCe, $crate::OjasError>;
             op fn cached_attention_forward(&self, q: &$crate::Tensor, k_cache: &$crate::Tensor, v_cache: &$crate::Tensor, kv_len: usize, window: Option<usize>) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn kv_cache_write(&self, cache: &mut $crate::Tensor, src: &$crate::Tensor, at: usize) -> Result<(), $crate::OjasError>;
+            op fn paged_kv_write(&self, cache_pool: &mut $crate::Tensor, src: &$crate::Tensor, slot_mapping: &$crate::Tensor, block_size: usize, page_dtype: $crate::KvPageDType) -> Result<(), $crate::OjasError>;
+            op fn paged_attention_forward(&self, q: &$crate::Tensor, k_pool: &$crate::Tensor, v_pool: &$crate::Tensor, block_tables: &$crate::Tensor, seq_lens: &$crate::Tensor, block_size: usize, page_dtype: $crate::KvPageDType, window: Option<usize>) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn dequant_affine_bf16(&self, packed: &$crate::Tensor, scales: &$crate::Tensor, biases: &$crate::Tensor, spec: $crate::AffineSpec) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn linear_q_forward(&self, input: &$crate::Tensor, packed: &$crate::Tensor, scales: &$crate::Tensor, biases: &$crate::Tensor, spec: $crate::AffineSpec) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn linear_q_backward_input(&self, input: &$crate::Tensor, packed: &$crate::Tensor, scales: &$crate::Tensor, biases: &$crate::Tensor, spec: $crate::AffineSpec, grad_output: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
+            op fn linear_quant_forward(&self, input: &$crate::Tensor, packed: &$crate::Tensor, scales: Option<&$crate::Tensor>, biases: Option<&$crate::Tensor>, scheme: $crate::QuantScheme, rows: usize, cols: usize) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn argmax_rows(&self, x: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
             op fn topk_rows(&self, x: &$crate::Tensor, k: usize) -> Result<($crate::Tensor, $crate::Tensor), $crate::OjasError>;
             op fn cast_bf16(&self, tensor: &$crate::Tensor) -> Result<$crate::Tensor, $crate::OjasError>;
@@ -3782,9 +3855,12 @@ macro_rules! emit_in_group {
     (module, linear_cross_entropy_mean, $($then:tt)*) => { $($then)* };
     (module, cached_attention_forward, $($then:tt)*) => { $($then)* };
     (module, kv_cache_write, $($then:tt)*) => { $($then)* };
+    (module, paged_kv_write, $($then:tt)*) => { $($then)* };
+    (module, paged_attention_forward, $($then:tt)*) => { $($then)* };
     (module, dequant_affine_bf16, $($then:tt)*) => { $($then)* };
     (module, linear_q_forward, $($then:tt)*) => { $($then)* };
     (module, linear_q_backward_input, $($then:tt)*) => { $($then)* };
+    (module, linear_quant_forward, $($then:tt)*) => { $($then)* };
     (module, mse_loss_forward, $($then:tt)*) => { $($then)* };
     (module, mse_loss_backward, $($then:tt)*) => { $($then)* };
     (module, l1_loss_forward, $($then:tt)*) => { $($then)* };
@@ -4913,9 +4989,29 @@ pub(crate) mod tests {
             op(backend.linear_cross_entropy_mean(&t, &t, &t, None, chunk, CeGrads::BOTH)),
             op(backend.cached_attention_forward(&t, &t, &t, 1, None)),
             op(backend.kv_cache_write(&mut m, &t, 0)),
+            op(backend.paged_kv_write(&mut m, &t, &t, 4, crate::KvPageDType::F32)),
+            op(backend.paged_attention_forward(
+                &t,
+                &t,
+                &t,
+                &t,
+                &t,
+                4,
+                crate::KvPageDType::F32,
+                None,
+            )),
             op(backend.dequant_affine_bf16(&t, &t, &t, crate::AffineSpec::q8())),
             op(backend.linear_q_forward(&t, &t, &t, &t, crate::AffineSpec::q8())),
             op(backend.linear_q_backward_input(&t, &t, &t, &t, crate::AffineSpec::q8(), &t)),
+            op(backend.linear_quant_forward(
+                &t,
+                &t,
+                None,
+                None,
+                crate::QuantScheme::GgufQ4K,
+                1,
+                256,
+            )),
             op(backend.argmax_rows(&t)),
             op(backend.topk_rows(&t, 1)),
             op(backend.cast_bf16(&t)),
@@ -5058,9 +5154,12 @@ pub(crate) mod tests {
             "linear_cross_entropy_mean",
             "cached_attention_forward",
             "kv_cache_write",
+            "paged_kv_write",
+            "paged_attention_forward",
             "dequant_affine_bf16",
             "linear_q_forward",
             "linear_q_backward_input",
+            "linear_quant_forward",
             "argmax_rows",
             "topk_rows",
             "cast_bf16",
@@ -5277,9 +5376,12 @@ pub(crate) mod tests {
                     "linear_cross_entropy_mean",
                     "cached_attention_forward",
                     "kv_cache_write",
+                    "paged_kv_write",
+                    "paged_attention_forward",
                     "dequant_affine_bf16",
                     "linear_q_forward",
                     "linear_q_backward_input",
+                    "linear_quant_forward",
                     "mse_loss_forward",
                     "mse_loss_backward",
                     "l1_loss_forward",
@@ -5479,6 +5581,28 @@ pub(crate) mod tests {
         );
         let mut cache = Tensor::from_f32(&[7.0; 8], &[1, 2, 1, 4], &budget).unwrap();
         refused(backend.kv_cache_write(&mut cache, &q, 0), "kv_cache_write");
+        let slot_map = Tensor::from_u32(&[0], &[1], &budget).unwrap();
+        refused(
+            backend.paged_kv_write(&mut cache, &q, &slot_map, 2, crate::KvPageDType::F32),
+            "paged_kv_write",
+        );
+        let bt = Tensor::from_u32(&[0], &[1, 1], &budget).unwrap();
+        let sl = Tensor::from_u32(&[1], &[1], &budget).unwrap();
+        refused(
+            backend
+                .paged_attention_forward(
+                    &q,
+                    &cache,
+                    &cache,
+                    &bt,
+                    &sl,
+                    2,
+                    crate::KvPageDType::F32,
+                    None,
+                )
+                .map(drop),
+            "paged_attention_forward",
+        );
         let codes = Tensor::from_u32(&[0; 16], &[1, 16], &budget).unwrap();
         let params = Tensor::from_bf16_bits(&[0x3f80], &[1, 1], &budget).unwrap();
         refused(
@@ -5486,6 +5610,12 @@ pub(crate) mod tests {
                 .dequant_affine_bf16(&codes, &params, &params, crate::AffineSpec::q8())
                 .map(drop),
             "dequant_affine_bf16",
+        );
+        refused(
+            backend
+                .linear_quant_forward(&q, &codes, None, None, crate::QuantScheme::GgufQ4K, 1, 256)
+                .map(drop),
+            "linear_quant_forward",
         );
         assert_eq!(
             cache.to_f32_vec().unwrap(),

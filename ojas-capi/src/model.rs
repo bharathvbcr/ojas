@@ -32,6 +32,14 @@ pub struct Model<B: Backend> {
     pub backend: B,
     pub spec: ModelSpec,
     pub weights: Weights<B>,
+    /// Persistent pooled `BatchScheduler` handle (reused across `SAMPLE` calls
+    /// so the `KvBlockPool` is reserved once upfront instead of reallocated per
+    /// request).
+    pub sample_pool: Option<ojas_infer::BatchScheduler<B>>,
+    /// Trainer `step_count()` when `sample_pool` was created (`None` for
+    /// resident inference-only weights). If a training step advances weights,
+    /// the pool is refreshed on the next `SAMPLE`.
+    pub sample_pool_step: Option<u64>,
 }
 
 impl<B: Backend + Clone> Model<B> {
@@ -45,6 +53,8 @@ impl<B: Backend + Clone> Model<B> {
             backend,
             spec,
             weights: Weights::Resident(resident),
+            sample_pool: None,
+            sample_pool_step: None,
         })
     }
 

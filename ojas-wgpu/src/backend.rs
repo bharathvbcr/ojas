@@ -140,7 +140,7 @@ pub const WGPU_TOPK_MAX_K: usize = 1024;
 /// One fault bit per op, by index. The fault words hold a 128-bit mask
 /// ([`FAULT_OPS`]); `OP_NAMES` may grow to that many, and the build refuses
 /// more.
-const OP_NAMES: [&str; 102] = [
+const OP_NAMES: [&str; 107] = [
     "embedding_forward",
     "embedding_backward",
     "linear_forward",
@@ -243,6 +243,11 @@ const OP_NAMES: [&str; 102] = [
     "interpolate_bilinear_backward",
     "rope_interleaved_forward",
     "rope_interleaved_backward",
+    "dequant_affine_bf16",
+    "linear_q_forward",
+    "linear_quant_forward",
+    "paged_kv_write",
+    "paged_attention_forward",
 ];
 
 const _: () = assert!(
@@ -365,6 +370,11 @@ const BILINEAR_F: Op = Op(98);
 const BILINEAR_B: Op = Op(99);
 const ROPE_INT_F: Op = Op(100);
 const ROPE_INT_B: Op = Op(101);
+const DEQUANT_AFFINE: Op = Op(102);
+const LINEAR_Q_F: Op = Op(103);
+const LINEAR_QUANT_F: Op = Op(104);
+const PAGED_KVW: Op = Op(105);
+const PAGED_ATTN: Op = Op(106);
 
 const fn k(module: WgslModule, entry: &'static str, slots: &'static [Slot]) -> Kernel {
     Kernel {
@@ -376,11 +386,22 @@ const fn k(module: WgslModule, entry: &'static str, slots: &'static [Slot]) -> K
 
 use Slot::{R, W};
 use WgslModule::{
-    CachedAttention, Gdn, Gemm, GemmBf16, Hybrid, Layout, Loss, Norm, Optim, Pointwise, Reduce,
+    CachedAttention, Gdn, Gemm, GemmBf16, Hybrid, Layout, Loss, Norm, Optim, PagedKv, Pointwise,
+    Quant, Reduce,
 };
 
 const PERMUTE_K: Kernel = k(Layout, "permute", &[R(2), R(3), W(4)]);
 const KV_WRITE: Kernel = k(Layout, "kv_write", &[R(2), W(4), R(5)]);
+const DEQUANT_AFFINE_K: Kernel = k(Quant, "dequant_affine_bf16", &[R(3), R(4), R(5), W(6)]);
+const LINEAR_QUANT_K: Kernel = k(Quant, "linear_quant_fwd", &[R(2), R(3), R(4), R(5), W(6)]);
+const PAGED_KV_WRITE_F32_K: Kernel = k(PagedKv, "paged_kv_write_f32", &[R(2), R(5), W(7)]);
+const PAGED_KV_WRITE_BF16_K: Kernel = k(PagedKv, "paged_kv_write_bf16", &[R(2), R(5), W(7)]);
+const PAGED_KV_WRITE_Q8_K: Kernel = k(PagedKv, "paged_kv_write_q8", &[R(2), R(5), W(7)]);
+const PAGED_ATTN_FWD_K: Kernel = k(
+    PagedKv,
+    "paged_attn_fwd",
+    &[R(2), R(3), R(4), R(5), R(6), W(8)],
+);
 const WIDEN_BF16: Kernel = k(Layout, "widen_bf16", &[R(2), W(4)]);
 const NARROW_BF16: Kernel = k(Layout, "narrow_bf16", &[R(2), W(4)]);
 const CATTN_SPLIT: Kernel = k(CachedAttention, "cattn_split", &[R(2), R(3), R(4), W(5)]);
@@ -704,6 +725,21 @@ fn bind(op: Op, job: &mut Job<'_>, a: &In<'_>) -> Result<View, OjasError> {
         ));
     }
     view_at(job, a.buf.raw()?, off as u64, a.elems)
+}
+
+fn bind_any(op: Op, job: &mut Job<'_>, a: &In<'_>) -> Result<View, OjasError> {
+    if a.t.dtype() == DType::Bf16 {
+        let (view, first) = bf16_words(op, job, a)?;
+        if first != 0 {
+            return Err(shape(
+                op,
+                "bf16 tensor byte_offset is not 4-byte aligned".to_string(),
+            ));
+        }
+        Ok(view)
+    } else {
+        bind(op, job, a)
+    }
 }
 
 /// The words holding `a`'s bf16 elements, and the half (0 low, 1 high) of the
@@ -2534,6 +2570,76 @@ impl WgpuBackend {
         let valid = valid_targets(op, ids, vocab, ignore)?;
         Ok((ignore.unwrap_or(0), valid))
     }
+
+    #[allow(clippy::too_many_arguments)]
+    fn linear_quant_wgpu(
+        &self,
+        op: Op,
+        input: &Tensor,
+        packed: &Tensor,
+        scales: Option<&Tensor>,
+        biases: Option<&Tensor>,
+        scheme: ojas_core::QuantScheme,
+        rows: usize,
+        cols: usize,
+    ) -> Result<Tensor, OjasError> {
+        let dims = ojas_core::linear_quant_forward_dims(
+            input, packed, scales, biases, scheme, rows, cols,
+        )?;
+        let iv = self.placed(op, input)?;
+        let pv = self.placed(op, packed)?;
+        let sv = match scales {
+            Some(s) => Some(self.placed(op, s)?),
+            None => None,
+        };
+        let bv = match biases {
+            Some(b) => Some(self.placed(op, b)?),
+            None => None,
+        };
+        let m = dims.linear.rows;
+        let total = product(op, &[m, dims.rows])?;
+        let (out, raw) = self.out(op, &dims.linear.out_shape)?;
+        let (scheme_tag, bits, gs) = match scheme {
+            ojas_core::QuantScheme::Affine(spec) => {
+                (0u32, spec.bits().bits(), u(op, spec.group_size())?)
+            }
+            ojas_core::QuantScheme::GgufQ4K => (1u32, 4u32, 32u32),
+            ojas_core::QuantScheme::GgufQ6K => (2u32, 6u32, 16u32),
+            ojas_core::QuantScheme::Int8PerChannel => (3u32, 8u32, 1u32),
+        };
+        let in_bf16 = u32::from(input.dtype() == DType::Bf16);
+        let words = [
+            u(op, m)?,
+            u(op, dims.rows)?,
+            u(op, dims.cols)?,
+            u(op, dims.words_per_row)?,
+            scheme_tag,
+            bits,
+            gs,
+            in_bf16,
+        ];
+        let mut job = self.job(op);
+        let ib = bind_any(op, &mut job, &iv)?;
+        let pb = bind(op, &mut job, &pv)?;
+        let sb = match sv.as_ref() {
+            Some(v) => Some(bind_any(op, &mut job, v)?),
+            None => None,
+        };
+        let bb = match bv.as_ref() {
+            Some(v) => Some(bind_any(op, &mut job, v)?),
+            None => None,
+        };
+        let sb_ref = sb.as_ref().unwrap_or(&pb);
+        let bb_ref = bb.as_ref().unwrap_or(&pb);
+        job.dispatch(
+            &LINEAR_QUANT_K,
+            &words,
+            &[&ib, &pb, sb_ref, bb_ref, &raw],
+            self.lanes(total)?,
+        )?;
+        job.commit()?;
+        Ok(out)
+    }
 }
 
 /// Every token id below `vocab`, on the upload's host copy.
@@ -2603,14 +2709,13 @@ fn optimizer_scratch(kind: OptimizerKind, rows: usize, cols: usize) -> Result<u6
     }
 }
 
-/// Trait `op` methods supported by [`WgpuBackend`]: every op except `rms_qkv_norm_forward`,
-/// `dequant_affine_bf16` and the elementwise math and regression loss ops (`sub`, `div`, `pow`,
-/// `sqrt`, `exp`, `log`, `dropout`, `mse_loss`, `l1_loss`, `huber_loss`, forward and backward),
-/// which keep the refusing trait default, and `linear_q_forward` / `linear_q_backward_input`,
-/// whose trait defaults reach the refused `dequant_affine_bf16`. Includes the working trait defaults
-/// (`lend_host`, `scan_f32_grads`, `upload_from`, `linear_backward_input`,
-/// `linear_backward_weight`, `causal_sdpa_backward_recompute`,
-/// `linear_accumulate`, `adamw_step_scaled`, `autocast_region`).
+/// Trait `op` methods supported by [`WgpuBackend`]: every op except `rms_qkv_norm_forward`
+/// and the elementwise math and regression loss ops (`sub`, `div`, `pow`, `sqrt`, `exp`, `log`,
+/// `dropout`, `mse_loss`, `l1_loss`, `huber_loss`, forward and backward), which keep the
+/// refusing trait default. Includes the working trait defaults (`lend_host`, `scan_f32_grads`,
+/// `upload_from`, `linear_backward_input`, `linear_backward_weight`,
+/// `causal_sdpa_backward_recompute`, `linear_accumulate`, `adamw_step_scaled`,
+/// `linear_q_backward_input`, `autocast_region`).
 pub const WGPU_SUPPORTED_OPS: &[&str] = &[
     "upload",
     "download",
@@ -2723,6 +2828,12 @@ pub const WGPU_SUPPORTED_OPS: &[&str] = &[
     "linear_cross_entropy_mean",
     "cached_attention_forward",
     "kv_cache_write",
+    "paged_kv_write",
+    "paged_attention_forward",
+    "dequant_affine_bf16",
+    "linear_q_forward",
+    "linear_q_backward_input",
+    "linear_quant_forward",
     "argmax_rows",
     "topk_rows",
     "cast_bf16",
@@ -4448,6 +4559,239 @@ impl BackendModule for WgpuBackend {
         job.global_fault();
         job.dispatch(&KV_WRITE, &words, &[&sb, &cb, &status], grid)?;
         job.commit()
+    }
+
+    fn paged_kv_write(
+        &self,
+        cache_pool: &mut Tensor,
+        src: &Tensor,
+        slot_mapping: &Tensor,
+        block_size: usize,
+        page_dtype: ojas_core::KvPageDType,
+    ) -> Result<(), OjasError> {
+        let op = PAGED_KVW;
+        let dims =
+            ojas_core::paged_kv_write_dims(cache_pool, src, slot_mapping, block_size, page_dtype)?;
+        self.placed(op, cache_pool)?;
+        let sv = self.placed(op, src)?;
+        let mv = self.placed(op, slot_mapping)?;
+        let total_slots = dims
+            .num_blocks
+            .checked_mul(dims.block_size)
+            .ok_or_else(|| OjasError::OutOfRange {
+                op: op.name(),
+                detail: "num_blocks * block_size overflows".to_string(),
+            })?;
+        let cb = exclusive(op, cache_pool)?;
+        let mut job = self.job(op);
+        let sb = bind(op, &mut job, &sv)?;
+        let mb = bind(op, &mut job, &mv)?;
+        match page_dtype {
+            ojas_core::KvPageDType::F32 => {
+                let tok_stride = product(op, &[dims.kv_heads, dims.head_dim])?;
+                let total = product(op, &[dims.num_tokens, tok_stride])?;
+                let words = [u(op, total)?, u(op, tok_stride)?, u(op, total_slots)?];
+                job.dispatch(
+                    &PAGED_KV_WRITE_F32_K,
+                    &words,
+                    &[&sb, &mb, &cb],
+                    self.lanes(total)?,
+                )?;
+            }
+            ojas_core::KvPageDType::Bf16 => {
+                let tok_elems = product(op, &[dims.kv_heads, dims.head_dim])?;
+                if !tok_elems.is_multiple_of(2) {
+                    return Err(OjasError::Unsupported {
+                        op: op.name(),
+                        detail: format!(
+                            "wgpu Bf16 paged_kv_write requires even kv_heads * head_dim, got {tok_elems}"
+                        ),
+                    });
+                }
+                let words_per_tok = tok_elems / 2;
+                let total_pairs = product(op, &[dims.num_tokens, words_per_tok])?;
+                let words = [
+                    u(op, total_pairs)?,
+                    u(op, words_per_tok)?,
+                    u(op, total_slots)?,
+                ];
+                job.dispatch(
+                    &PAGED_KV_WRITE_BF16_K,
+                    &words,
+                    &[&sb, &mb, &cb],
+                    self.lanes(total_pairs)?,
+                )?;
+            }
+            ojas_core::KvPageDType::Q8 => {
+                let total = product(op, &[dims.num_tokens, dims.kv_heads])?;
+                let last_dim = page_dtype.last_dim(dims.head_dim);
+                let words = [
+                    u(op, total)?,
+                    u(op, dims.kv_heads)?,
+                    u(op, dims.head_dim)?,
+                    u(op, last_dim)?,
+                    u(op, total_slots)?,
+                ];
+                job.dispatch(
+                    &PAGED_KV_WRITE_Q8_K,
+                    &words,
+                    &[&sb, &mb, &cb],
+                    self.lanes(total)?,
+                )?;
+            }
+        }
+        job.commit()
+    }
+
+    fn paged_attention_forward(
+        &self,
+        q: &Tensor,
+        k_pool: &Tensor,
+        v_pool: &Tensor,
+        block_tables: &Tensor,
+        seq_lens: &Tensor,
+        block_size: usize,
+        page_dtype: ojas_core::KvPageDType,
+        window: Option<usize>,
+    ) -> Result<Tensor, OjasError> {
+        let op = PAGED_ATTN;
+        let dims = ojas_core::paged_attention_dims(
+            q,
+            k_pool,
+            v_pool,
+            block_tables,
+            seq_lens,
+            block_size,
+            page_dtype,
+            window,
+        )?;
+        let qv = self.placed(op, q)?;
+        let kv = self.placed(op, k_pool)?;
+        let vv = self.placed(op, v_pool)?;
+        let btv = self.placed(op, block_tables)?;
+        let slv = self.placed(op, seq_lens)?;
+        let scale = ojas_core::sdpa_scale(u(op, dims.head_dim)?)?;
+        let total_rows = product(op, &[dims.batch, dims.tq, dims.heads])?;
+        let out_shape = [dims.batch, dims.tq, dims.heads, dims.head_dim];
+        let (out, ob) = self.out(op, &out_shape)?;
+        let dtype_tag = match page_dtype {
+            ojas_core::KvPageDType::F32 => 0u32,
+            ojas_core::KvPageDType::Bf16 => 1u32,
+            ojas_core::KvPageDType::Q8 => 2u32,
+        };
+        let words = [
+            u(op, total_rows)?,
+            u(op, dims.tq)?,
+            u(op, dims.heads)?,
+            u(op, dims.kv_heads)?,
+            u(op, dims.head_dim)?,
+            u(op, dims.block_size)?,
+            u(op, dims.max_blocks_per_seq)?,
+            u(op, dims.num_blocks)?,
+            dtype_tag,
+            u(op, window.unwrap_or(0))?,
+            scale.to_bits(),
+        ];
+        let mut job = self.job(op);
+        let qb = bind(op, &mut job, &qv)?;
+        let kb = bind_any(op, &mut job, &kv)?;
+        let vb = bind_any(op, &mut job, &vv)?;
+        let btb = bind(op, &mut job, &btv)?;
+        let slb = bind(op, &mut job, &slv)?;
+        job.dispatch(
+            &PAGED_ATTN_FWD_K,
+            &words,
+            &[&qb, &kb, &vb, &btb, &slb, &ob],
+            self.lanes(total_rows)?,
+        )?;
+        job.commit()?;
+        Ok(out)
+    }
+
+    fn dequant_affine_bf16(
+        &self,
+        packed: &Tensor,
+        scales: &Tensor,
+        biases: &Tensor,
+        spec: ojas_core::AffineSpec,
+    ) -> Result<Tensor, OjasError> {
+        let op = DEQUANT_AFFINE;
+        let dims = ojas_core::dequant_affine_bf16_dims(packed, scales, biases, spec)?;
+        let pv = self.placed(op, packed)?;
+        let sv = self.placed(op, scales)?;
+        let bv = self.placed(op, biases)?;
+        let total = product(op, &[dims.rows, dims.cols])?;
+        let pairs = total / 2;
+        let bytes = (pairs as u64) * 4;
+        self.ctx.check_bytes(bytes, &self.budget)?;
+        let charge = self.budget.try_reserve(bytes)?;
+        let wb = self
+            .ctx
+            .tensor_buffer(bytes)
+            .map_err(|e| self.refused(e, bytes))?;
+        let raw = wb.raw()?.clone();
+        let out = Tensor::from_device_reserved(
+            Arc::new(wb),
+            &[dims.rows, dims.cols],
+            DType::Bf16,
+            charge,
+        )?;
+        let words = [u(op, pairs)?, spec.bits().bits(), u(op, spec.group_size())?];
+        let mut job = self.job(op);
+        let pb = bind(op, &mut job, &pv)?;
+        let sb = bind_any(op, &mut job, &sv)?;
+        let bb = bind_any(op, &mut job, &bv)?;
+        job.dispatch(
+            &DEQUANT_AFFINE_K,
+            &words,
+            &[&pb, &sb, &bb, &raw],
+            self.lanes(pairs)?,
+        )?;
+        job.commit()?;
+        Ok(out)
+    }
+
+    fn linear_q_forward(
+        &self,
+        input: &Tensor,
+        packed: &Tensor,
+        scales: &Tensor,
+        biases: &Tensor,
+        spec: ojas_core::AffineSpec,
+    ) -> Result<Tensor, OjasError> {
+        let dims = ojas_core::linear_q_forward_dims(input, packed, scales, biases, spec)?;
+        self.linear_quant_wgpu(
+            LINEAR_Q_F,
+            input,
+            packed,
+            Some(scales),
+            Some(biases),
+            ojas_core::QuantScheme::Affine(spec),
+            dims.affine.rows,
+            dims.affine.cols,
+        )
+    }
+
+    fn linear_quant_forward(
+        &self,
+        input: &Tensor,
+        packed: &Tensor,
+        scales: Option<&Tensor>,
+        biases: Option<&Tensor>,
+        scheme: ojas_core::QuantScheme,
+        rows: usize,
+        cols: usize,
+    ) -> Result<Tensor, OjasError> {
+        self.linear_quant_wgpu(
+            LINEAR_QUANT_F,
+            input,
+            packed,
+            scales,
+            biases,
+            scheme,
+            rows,
+            cols,
+        )
     }
 
     /// Mean cross-entropy of `input @ weight^T` with at most `chunk.rows x

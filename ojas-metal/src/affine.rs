@@ -39,8 +39,8 @@ pub(crate) fn ojas_bits(bits: TesslBits) -> AffineBits {
 }
 
 /// [`tessl_bits`], after checking that the mapping still means what it says: the round trip is
-/// the identity, the two `bits()` agree, and tessl accepts ojas's group size.
-pub(crate) fn checked_tessl_bits(bits: AffineBits) -> Result<TesslBits, String> {
+/// the identity, the two `bits()` agree, and tessl accepts `group_size`.
+pub(crate) fn checked_tessl_bits(bits: AffineBits, group_size: u32) -> Result<TesslBits, String> {
     let mapped = tessl_bits(bits);
     if ojas_bits(mapped) != bits {
         return Err(format!(
@@ -55,9 +55,9 @@ pub(crate) fn checked_tessl_bits(bits: AffineBits) -> Result<TesslBits, String> 
             mapped.bits()
         ));
     }
-    if !DEQUANT_AFFINE_GROUP_SIZES.contains(&(AFFINE_GROUP_SIZE as u32)) {
+    if !DEQUANT_AFFINE_GROUP_SIZES.contains(&group_size) {
         return Err(format!(
-            "dequant_affine_bf16: tessl no longer accepts group size {AFFINE_GROUP_SIZE} \
+            "dequant_affine_bf16: tessl does not accept group size {group_size} \
              (it takes {DEQUANT_AFFINE_GROUP_SIZES:?})"
         ));
     }
@@ -74,7 +74,9 @@ mod tests {
             let t = tessl_bits(bits);
             assert_eq!(ojas_bits(t), bits);
             assert_eq!(t.bits(), bits.bits());
-            assert_eq!(checked_tessl_bits(bits).unwrap(), t);
+            for gs in ojas_core::AFFINE_GROUP_SIZES {
+                assert_eq!(checked_tessl_bits(bits, gs as u32).unwrap(), t);
+            }
         }
         for t in [TesslBits::Q4, TesslBits::Q8] {
             assert_eq!(tessl_bits(ojas_bits(t)), t);
@@ -84,7 +86,9 @@ mod tests {
 
     #[test]
     fn tessl_accepts_the_ojas_group_size() {
-        assert!(DEQUANT_AFFINE_GROUP_SIZES.contains(&(AFFINE_GROUP_SIZE as u32)));
+        for gs in ojas_core::AFFINE_GROUP_SIZES {
+            assert!(DEQUANT_AFFINE_GROUP_SIZES.contains(&(gs as u32)));
+        }
     }
 
     #[test]

@@ -2287,9 +2287,10 @@ impl Worker {
                 scales,
                 biases,
                 bits,
+                group_size,
                 rows,
                 cols,
-            } => self.dequant_affine([packed, scales, biases], bits, [rows, cols]),
+            } => self.dequant_affine([packed, scales, biases], bits, group_size, [rows, cols]),
             Cmd::Silu { x } => self.silu(x, None),
             Cmd::SiluBwd { x, gy } => self.silu(x, Some(gy)),
             Cmd::Sigmoid { x } => self.sigmoid(x, None),
@@ -5472,16 +5473,17 @@ impl Worker {
         &mut self,
         [packed, scales, biases]: [Arg; 3],
         bits: ojas_core::AffineBits,
+        group_size: u32,
         [rows, cols]: [u32; 2],
     ) -> Res<Reply> {
         const OP: &str = "dequant_affine_bf16";
-        let tessl_bits = crate::affine::checked_tessl_bits(bits).map_err(metal_err)?;
+        let tessl_bits = crate::affine::checked_tessl_bits(bits, group_size).map_err(metal_err)?;
         let (rows_n, cols_n) = (rows as usize, cols as usize);
         // The size arithmetic has one owner: the host's `AffineSpec::geometry`.
         let ojas_core::AffineGeometry {
             groups: groups_per_row,
             words: words_per_row,
-        } = ojas_core::AffineSpec::new(bits.bits(), ojas_core::AFFINE_GROUP_SIZE)?
+        } = ojas_core::AffineSpec::new(bits.bits(), group_size as usize)?
             .geometry(OP, rows_n, cols_n)?;
         let sizes = [
             (packed, 4, rows_n.checked_mul(words_per_row)),
@@ -5561,7 +5563,7 @@ impl Worker {
             tessl::nn::QuantShape {
                 rows,
                 cols,
-                group_size: ojas_core::AFFINE_GROUP_SIZE as u32,
+                group_size,
             },
         )
         .map_err(metal_err)?;

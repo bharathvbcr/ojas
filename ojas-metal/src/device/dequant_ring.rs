@@ -63,6 +63,7 @@ fn dequant(w: &mut Worker, t: &Triple) -> Res<Reply> {
         scales: t.scales,
         biases: t.biases,
         bits: AffineBits::Q8,
+        group_size: 64,
         rows: 1,
         cols: 64,
     })
@@ -596,6 +597,7 @@ fn freezing_a_finite_window_of_a_widened_faulted_dequant_marks_only_that_window(
         scales: t.scales,
         biases: t.biases,
         bits: AffineBits::Q8,
+        group_size: 64,
         rows: 2,
         cols: 64,
     }) {

@@ -2366,6 +2366,46 @@ impl BackendModule for CpuBackend {
         crate::kv::kv_cache_write("kv_cache_write", cache, src, at)
     }
 
+    fn paged_kv_write(
+        &self,
+        cache_pool: &mut Tensor,
+        src: &Tensor,
+        slot_mapping: &Tensor,
+        block_size: usize,
+        page_dtype: ojas_core::KvPageDType,
+    ) -> Result<(), OjasError> {
+        crate::kv::paged_kv_write(
+            "paged_kv_write",
+            cache_pool,
+            src,
+            slot_mapping,
+            block_size,
+            page_dtype,
+        )
+    }
+
+    fn paged_attention_forward(
+        &self,
+        q: &Tensor,
+        k_pool: &Tensor,
+        v_pool: &Tensor,
+        block_tables: &Tensor,
+        seq_lens: &Tensor,
+        block_size: usize,
+        page_dtype: ojas_core::KvPageDType,
+        window: Option<usize>,
+    ) -> Result<Tensor, OjasError> {
+        crate::kv::paged_attention_forward(
+            "paged_attention_forward",
+            &self.budget,
+            self.exec(),
+            [q, k_pool, v_pool, block_tables, seq_lens],
+            block_size,
+            page_dtype,
+            window,
+        )
+    }
+
     /// The arithmetic lives in `ojas_core::quant` (one owner, shared with the host oracle). The
     /// loop is elementwise with no reduction, so `Exact` and `Fast` and every thread count give
     /// the same bits.
@@ -2377,6 +2417,51 @@ impl BackendModule for CpuBackend {
         spec: ojas_core::AffineSpec,
     ) -> Result<Tensor, OjasError> {
         ojas_core::dequantize_affine_bf16_tensors(packed, scales, biases, spec, &self.budget)
+    }
+
+    fn linear_q_forward(
+        &self,
+        input: &Tensor,
+        packed: &Tensor,
+        scales: &Tensor,
+        biases: &Tensor,
+        spec: ojas_core::AffineSpec,
+    ) -> Result<Tensor, OjasError> {
+        let dims = ojas_core::linear_q_forward_dims(input, packed, scales, biases, spec)?;
+        crate::quant_sparse::linear_quant_forward_cpu(
+            "linear_q_forward",
+            &self.budget,
+            input,
+            packed,
+            Some(scales),
+            Some(biases),
+            ojas_core::QuantScheme::Affine(spec),
+            dims.affine.rows,
+            dims.affine.cols,
+        )
+    }
+
+    fn linear_quant_forward(
+        &self,
+        input: &Tensor,
+        packed: &Tensor,
+        scales: Option<&Tensor>,
+        biases: Option<&Tensor>,
+        scheme: ojas_core::QuantScheme,
+        rows: usize,
+        cols: usize,
+    ) -> Result<Tensor, OjasError> {
+        crate::quant_sparse::linear_quant_forward_cpu(
+            "linear_quant_forward",
+            &self.budget,
+            input,
+            packed,
+            scales,
+            biases,
+            scheme,
+            rows,
+            cols,
+        )
     }
 
     fn mse_loss_forward(&self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {

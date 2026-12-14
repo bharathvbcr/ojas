@@ -11,8 +11,8 @@ use std::sync::Mutex;
 use ojas_core::{
     with_backend_methods, AdamWConfig, AffineSpec, AttentionOpts, AutocastMode, Backend,
     BackendCore, BackendFloat, BackendId, BackendInt, BackendModule, Budget, CeChunk, CeGrads,
-    Conv2dParams, ConvTranspose2dParams, DType, GdnInputs, MuonNs5Config, Numerics, OjasError,
-    OptimizerKind, Tensor,
+    Conv2dParams, ConvTranspose2dParams, DType, GdnInputs, KvPageDType, MuonNs5Config, Numerics,
+    OjasError, OptimizerKind, QuantScheme, Tensor,
 };
 
 /// A fold that keeps nothing: the call table only asks where `lend_host` went.
@@ -353,11 +353,20 @@ pub fn call<B: Backend + ?Sized>(b: &B, name: &str) -> Option<Result<(), OjasErr
             .map(|_| ()),
         "cached_attention_forward" => b.cached_attention_forward(&t, &t, &t, 1, None).map(|_| ()),
         "kv_cache_write" => b.kv_cache_write(&mut m, &t, 1).map(|_| ()),
+        "paged_kv_write" => b
+            .paged_kv_write(&mut m, &t, &t, 1, KvPageDType::F32)
+            .map(|_| ()),
+        "paged_attention_forward" => b
+            .paged_attention_forward(&t, &t, &t, &t, &t, 1, KvPageDType::F32, None)
+            .map(|_| ()),
         "dequant_affine_bf16" => b
             .dequant_affine_bf16(&t, &t, &t, AffineSpec::q8())
             .map(|_| ()),
         "linear_q_forward" => b
             .linear_q_forward(&t, &t, &t, &t, AffineSpec::q8())
+            .map(|_| ()),
+        "linear_quant_forward" => b
+            .linear_quant_forward(&t, &t, Some(&t), None, QuantScheme::Int8PerChannel, 1, 1)
             .map(|_| ()),
         "linear_q_backward_input" => b
             .linear_q_backward_input(&t, &t, &t, &t, AffineSpec::q8(), &t)

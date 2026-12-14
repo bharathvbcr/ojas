@@ -34,6 +34,7 @@ mod gelu_tanh;
 mod hal;
 mod lend;
 mod limits;
+mod paged_kv;
 mod quant;
 mod rope;
 mod shapes;
@@ -90,10 +91,16 @@ pub use lend::{
 pub use limits::{
     checked_product, shape_product, CPU_THREAD_CEILING, GIBIBYTE, KIBIBYTE, MEBIBYTE,
 };
+pub use paged_kv::{
+    pack_q8_head, q8_words_per_head, unpack_q8_head, BlockTable, KvBlockPool, KvPageDType,
+};
 pub use quant::{
-    dequantize_affine_bf16, dequantize_affine_bf16_tensors, quantize_affine, AffineBits,
-    AffineGeometry, AffineQuantized, AffineSpec, PlacedAffine, AFFINE_GROUP_SIZE,
-    AFFINE_ORACLE_MLX_VERSION, AFFINE_QUANTISER_ID,
+    dequantize_affine_bf16, dequantize_affine_bf16_tensors, dequantize_q4_k_block,
+    dequantize_q6_k_block, dequantize_scheme_row_f32, f16_bits_to_f32, f32_to_f16_bits,
+    q4_k_scale_min, quantize_affine, quantize_q4_k_block, quantize_q6_k_block, AffineBits,
+    AffineGeometry, AffineQuantized, AffineSpec, PlacedAffine, PlacedQuantizedWeight, QuantScheme,
+    QuantizedWeight, AFFINE_GROUP_SIZE, AFFINE_GROUP_SIZES, AFFINE_ORACLE_MLX_VERSION,
+    AFFINE_QUANTISER_ID, Q4_K_BLOCK_BYTES, Q6_K_BLOCK_BYTES, QK_K,
 };
 pub use rope::{mrope_tables, mrope_text_tables, MropeSection};
 pub use shapes::{
@@ -116,8 +123,9 @@ pub use shapes::{
     layer_norm_backward_dims, layer_norm_forward_dims, linear_accumulate_dims,
     linear_backward_dims, linear_backward_weight_dims, linear_bias_backward_dims,
     linear_bias_forward_dims, linear_ce_dims, linear_forward_dims, linear_q_backward_input_dims,
-    linear_q_forward_dims, log_backward_dims, log_forward_dims, mse_loss_backward_dims,
-    mse_loss_forward_dims, mul_backward_dims, mul_forward_dims, muon_ns5_step_dims,
+    linear_q_forward_dims, linear_quant_forward_dims, log_backward_dims, log_forward_dims,
+    mse_loss_backward_dims, mse_loss_forward_dims, mul_backward_dims, mul_forward_dims,
+    muon_ns5_step_dims, paged_attention_dims, paged_kv_write_dims,
     per_head_sigmoid_gate_backward_dims, per_head_sigmoid_gate_forward_dims, permute_dims,
     permute_output_shape, pow_backward_dims, pow_forward_dims, reduce_mean_backward_dims,
     reduce_mean_dims, reduce_sum_backward_dims, reduce_sum_dims, relu_backward_dims,
@@ -132,9 +140,9 @@ pub use shapes::{
     tanh_forward_dims, topk_rows_dims, value_residual_blend_backward_dims,
     value_residual_blend_forward_dims, AffineDims, AttentionBias, AttentionDims, BroadcastDims,
     CeDims, ChannelNormDims, ConcatDims, Conv1dDims, EmbeddingDims, GateDims, GdnDecayDims,
-    GdnDims, GroupNormDims, KvDims, LinearCeDims, LinearDims, LinearQDims, MuonDims,
-    PartialRopeDims, ReduceDims, RmsDims, RopeDims, RopeLayout, SdpaDims, SeqMeanDims, SliceDims,
-    MAX_BROADCAST_RANK, MAX_PERMUTE_RANK,
+    GdnDims, GroupNormDims, KvDims, LinearCeDims, LinearDims, LinearQDims, LinearQuantDims,
+    MuonDims, PagedAttentionDims, PagedKvWriteDims, PartialRopeDims, ReduceDims, RmsDims, RopeDims,
+    RopeLayout, SdpaDims, SeqMeanDims, SliceDims, MAX_BROADCAST_RANK, MAX_PERMUTE_RANK,
 };
 pub use source::{
     fill_f32, fill_half, source_dims, upload_by_staging, upload_from, upload_from_in_place,

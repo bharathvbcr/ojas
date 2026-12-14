@@ -38,7 +38,10 @@ pub use external::{
     register_external_device_provider, unregister_external_device_provider, ExternalDeviceProvider,
     ExternalMemory,
 };
-pub use generate::{argmax, generate_argmax, GEN_LOGITS};
+pub use generate::{
+    argmax, check_batch_abi_version, generate_argmax, PooledBatchSession,
+    BATCH_SESSION_ABI_VERSION, DEFAULT_KV_BLOCK_SIZE, DEFAULT_MAX_CONCURRENT_REQUESTS, GEN_LOGITS,
+};
 pub use load::{
     inspect, resolve_dir_under_root, resolve_under_root, CUDA_REFUSED, DEVICE_CUDA, INLINE_PATH_MAX,
 };

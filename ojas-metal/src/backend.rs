@@ -5145,6 +5145,7 @@ impl BackendModule for MetalBackend {
         }
         let rows = u32_dim(OP, dims.rows)?;
         let cols = u32_dim(OP, dims.cols)?;
+        let group_size = u32_dim(OP, spec.group_size())?;
         let bytes = elems.checked_mul(2).ok_or_else(|| overflow(OP))?;
         let reservation = self.budget.try_reserve(bytes as u64)?;
         let nb = match self.link.call(Cmd::DequantAffine {
@@ -5152,6 +5153,7 @@ impl BackendModule for MetalBackend {
             scales,
             biases,
             bits: spec.bits(),
+            group_size,
             rows,
             cols,
         })? {
@@ -5165,6 +5167,39 @@ impl BackendModule for MetalBackend {
             ids: None,
         });
         Tensor::from_device_reserved(buf, &[dims.rows, dims.cols], DType::Bf16, reservation)
+    }
+
+    fn linear_quant_forward(
+        &self,
+        input: &Tensor,
+        packed: &Tensor,
+        scales: Option<&Tensor>,
+        biases: Option<&Tensor>,
+        scheme: ojas_core::QuantScheme,
+        rows: usize,
+        cols: usize,
+    ) -> Result<Tensor, OjasError> {
+        const OP: &str = "linear_quant_forward";
+        ojas_core::linear_quant_forward_dims(input, packed, scales, biases, scheme, rows, cols)?;
+        match scheme {
+            ojas_core::QuantScheme::Affine(spec) => {
+                let s = scales.ok_or_else(|| OjasError::Shape {
+                    op: OP,
+                    detail: "Affine scheme requires scales".to_string(),
+                })?;
+                let b = biases.ok_or_else(|| OjasError::Shape {
+                    op: OP,
+                    detail: "Affine scheme requires biases".to_string(),
+                })?;
+                self.linear_q_forward(input, packed, s, b, spec)
+            }
+            other => Err(OjasError::Unsupported {
+                op: OP,
+                detail: format!(
+                    "MetalBackend does not yet implement {other:?} kernels (fail-closed; no CPU fallback)"
+                ),
+            }),
+        }
     }
 
     fn adamw_step(

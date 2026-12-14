@@ -728,6 +728,18 @@ impl Tensor {
         }
     }
 
+    /// Mutable `U32` host slice over this tensor's contiguous window.
+    pub fn u32_slice_mut(&mut self) -> Result<&mut [u32], OjasError> {
+        const OP: &str = "Tensor::u32_slice_mut";
+        self.expect_dtype(OP, DType::U32)?;
+        let w = self.host_window(OP)?;
+        let dtype = self.dtype;
+        match self.host_data_mut(OP)? {
+            HostData::U32(v) => Ok(&mut v[w.start..w.start + w.len]),
+            _ => Err(storage_mismatch(OP, dtype)),
+        }
+    }
+
     /// Whether the contiguous `F32` window holds no NaN or infinity, with
     /// the answer for the whole allocation cached on its storage.
     ///
