@@ -137,6 +137,7 @@ impl CpuBackend {
         }
     }
 
+    /// Creates a new instance.
     pub fn new(budget: Budget) -> Self {
         Self {
             budget,
@@ -161,10 +162,12 @@ impl CpuBackend {
         self
     }
 
+    /// Executes or returns budget.
     pub fn budget(&self) -> &Budget {
         &self.budget
     }
 
+    /// Executes or returns threads.
     pub fn threads(&self) -> usize {
         self.pool.threads()
     }

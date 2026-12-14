@@ -101,7 +101,9 @@ pub enum NonFinitePolicy {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Enumeration `TrainState`.
 pub enum TrainState {
+    /// `Ready` variant (ready).
     Ready,
     /// An optimizer or sync error left parameters partly updated.
     Poisoned,
@@ -118,6 +120,7 @@ pub struct TrainConfig {
     pub accum: usize,
     /// Sampler seed (the Feistel key).
     pub data_seed: u64,
+    /// Schedule (`schedule`).
     pub schedule: LrSchedule,
     /// Muon peak LR for hidden matrices.
     pub matrix_lr: f64,
@@ -127,9 +130,11 @@ pub struct TrainConfig {
     /// [`Self::validate`], since torch's and [`ojas_core::clip_scale`]'s 0
     /// zeroes every gradient; there is no "off" value.
     pub grad_clip: f32,
+    /// On nonfinite (`on_nonfinite`).
     pub on_nonfinite: NonFinitePolicy,
     /// Target id that does not count toward the loss (nanolab's `-1`).
     pub ignore_index: Option<u32>,
+    /// Chunk (`chunk`).
     pub chunk: CeChunk,
     /// Hash of the tokenizer that made the token bin. Saved with every
     /// checkpoint; a resume under a different one is refused.
@@ -231,6 +236,7 @@ impl TrainConfig {
         )
     }
 
+    /// Executes or returns validate.
     pub fn validate(&self) -> Result<(), OjasError> {
         const OP: &str = "TrainConfig::validate";
         let range = |detail: String| OjasError::OutOfRange { op: OP, detail };
@@ -323,8 +329,19 @@ pub(crate) enum Moments {
 /// Borrowed view of a parameter's optimizer state.
 #[derive(Clone, Copy, Debug)]
 pub enum MomentsRef<'a> {
-    Muon { momentum: &'a Tensor },
-    AdamW { m: &'a Tensor, v: &'a Tensor },
+    /// Muon optimizer momentum buffer.
+    Muon {
+        /// Momentum tensor.
+        momentum: &'a Tensor,
+    },
+    /// AdamW first and second moment buffers.
+    AdamW {
+        /// First-moment (`exp_avg`) tensor.
+        m: &'a Tensor,
+        /// Second-moment (`exp_avg_sq`) tensor.
+        v: &'a Tensor,
+    },
+    /// Frozen parameter with no optimizer state.
     Frozen,
 }
 
@@ -618,14 +635,17 @@ impl<B: Backend> Trainer<B> {
         })
     }
 
+    /// Executes or returns backend.
     pub fn backend(&self) -> &B {
         self.tape.backend()
     }
 
+    /// Executes or returns spec.
     pub fn spec(&self) -> &ModelSpec {
         &self.spec
     }
 
+    /// Executes or returns config.
     pub fn config(&self) -> &TrainConfig {
         &self.cfg
     }
@@ -647,6 +667,7 @@ impl<B: Backend> Trainer<B> {
         &self.run
     }
 
+    /// Executes or returns state.
     pub fn state(&self) -> TrainState {
         if self.poisoned.load(Ordering::Acquire) {
             TrainState::Poisoned

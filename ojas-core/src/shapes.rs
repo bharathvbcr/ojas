@@ -160,7 +160,9 @@ const MUON: &str = "muon_ns5_step";
 /// Dimensions of an embedding lookup or its gradient.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EmbeddingDims {
+    /// Vocab (`vocab`).
     pub vocab: usize,
+    /// Dim (`dim`).
     pub dim: usize,
     /// Number of token ids (the product of the id tensor's shape).
     pub tokens: usize,
@@ -174,7 +176,9 @@ pub struct EmbeddingDims {
 pub struct LinearDims {
     /// Product of `x`'s leading axes.
     pub rows: usize,
+    /// In features (`in_features`).
     pub in_features: usize,
+    /// Out features (`out_features`).
     pub out_features: usize,
     /// Forward output shape `x.shape[..-1] ++ [out]`. In the backward it is
     /// the shape `grad_output` was checked against; the gradients are shaped
@@ -199,8 +203,11 @@ pub struct MatmulDims {
     pub a_batches: usize,
     /// Number of matrix slices in `b` (`product(batch_b)`).
     pub b_batches: usize,
+    /// Rows of each `a` matrix slice (`m`).
     pub m: usize,
+    /// Shared inner contraction dimension (`k`).
     pub k: usize,
+    /// Columns of each `b` matrix slice (`n`).
     pub n: usize,
     /// Forward output shape `[...batch_shape, m, n]`.
     pub out_shape: Vec<usize>,
@@ -211,6 +218,7 @@ pub struct MatmulDims {
 pub struct RmsDims {
     /// Product of the leading axes.
     pub rows: usize,
+    /// Dim (`dim`).
     pub dim: usize,
 }
 
@@ -219,7 +227,9 @@ pub struct RmsDims {
 /// `channels` values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ChannelNormDims {
+    /// Batch (`batch`).
     pub batch: usize,
+    /// Channels (`channels`).
     pub channels: usize,
     /// Product of the axes after the channel axis; 1 when there are none.
     pub spatial: usize,
@@ -230,8 +240,11 @@ pub struct ChannelNormDims {
 /// and every position, contiguous in memory, and is normalized as one set.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GroupNormDims {
+    /// Batch (`batch`).
     pub batch: usize,
+    /// Channels (`channels`).
     pub channels: usize,
+    /// Groups (`groups`).
     pub groups: usize,
     /// `height * width`.
     pub spatial: usize,
@@ -243,10 +256,13 @@ pub struct GroupNormDims {
 /// after `axis`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConcatDims {
+    /// Outer (`outer`).
     pub outer: usize,
+    /// Inner (`inner`).
     pub inner: usize,
     /// Extent of each input along the concatenated axis.
     pub axis_lens: Vec<usize>,
+    /// Out shape (`out_shape`).
     pub out_shape: Vec<usize>,
 }
 
@@ -255,11 +271,17 @@ pub struct ConcatDims {
 /// len` of the axis.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SliceDims {
+    /// Outer (`outer`).
     pub outer: usize,
+    /// Inner (`inner`).
     pub inner: usize,
+    /// Axis len (`axis_len`).
     pub axis_len: usize,
+    /// Start (`start`).
     pub start: usize,
+    /// Len (`len`).
     pub len: usize,
+    /// Out shape (`out_shape`).
     pub out_shape: Vec<usize>,
 }
 
@@ -268,8 +290,11 @@ pub struct SliceDims {
 /// extent 1 or no such axis), for contiguous row-major operands.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct BroadcastDims {
+    /// Out shape (`out_shape`).
     pub out_shape: Vec<usize>,
+    /// A strides (`a_strides`).
     pub a_strides: Vec<usize>,
+    /// B strides (`b_strides`).
     pub b_strides: Vec<usize>,
 }
 
@@ -279,7 +304,12 @@ pub enum RopeLayout {
     /// `cos` and `sin` have the rotated tensor's shape.
     Same,
     /// The rotated tensor is `[B, T, H, D]` and the tables are `[T, D]`.
-    TimeDim { time: usize, heads: usize },
+    TimeDim {
+        /// Time (`time`).
+        time: usize,
+        /// Heads (`heads`).
+        heads: usize,
+    },
 }
 
 /// Dimensions of a half-split RoPE.
@@ -289,6 +319,7 @@ pub struct RopeDims {
     pub rows: usize,
     /// Last axis, even.
     pub dim: usize,
+    /// Layout (`layout`).
     pub layout: RopeLayout,
 }
 
@@ -298,12 +329,15 @@ pub struct RopeDims {
 /// bytes, fits `usize`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SdpaDims {
+    /// Batch (`batch`).
     pub batch: usize,
     /// Query heads.
     pub heads: usize,
     /// Key and value heads. Query head `h` reads KV head `h / (heads / kv_heads)`.
     pub kv_heads: usize,
+    /// Seq (`seq`).
     pub seq: usize,
+    /// Head dim (`head_dim`).
     pub head_dim: usize,
 }
 
@@ -312,8 +346,11 @@ pub struct SdpaDims {
 /// (`B`, `H`, `Tq`). Its last axis is always `Tk`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AttentionBias {
+    /// Batch (`batch`).
     pub batch: usize,
+    /// Heads (`heads`).
     pub heads: usize,
+    /// Queries (`queries`).
     pub queries: usize,
 }
 
@@ -328,6 +365,7 @@ pub struct AttentionBias {
 /// these validators.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AttentionDims {
+    /// Batch (`batch`).
     pub batch: usize,
     /// Query heads.
     pub heads: usize,
@@ -337,7 +375,9 @@ pub struct AttentionDims {
     pub q_len: usize,
     /// Keys per head, `Tk`.
     pub kv_len: usize,
+    /// Head dim (`head_dim`).
     pub head_dim: usize,
+    /// Causal (`causal`).
     pub causal: bool,
     /// Always `None` without `causal`, and for a window of at least `Tk`.
     pub window: Option<usize>,
@@ -347,6 +387,7 @@ pub struct AttentionDims {
     /// `Tk - 1`. The `f32` score scale is not here (this type is `Eq`):
     /// backends read it with [`crate::attention_scale`].
     pub radius: Option<usize>,
+    /// Bias (`bias`).
     pub bias: Option<AttentionBias>,
     /// A `key_lens` tensor `[B]` was given.
     pub key_lens: bool,
@@ -358,10 +399,15 @@ pub struct AttentionDims {
 /// those tensors' `f32` byte counts fits `usize`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct GdnDims {
+    /// Batch (`batch`).
     pub batch: usize,
+    /// Seq (`seq`).
     pub seq: usize,
+    /// Heads (`heads`).
     pub heads: usize,
+    /// Key dim (`key_dim`).
     pub key_dim: usize,
+    /// Value dim (`value_dim`).
     pub value_dim: usize,
     /// `ceil(seq / GDN_CHECKPOINT_TOKENS)`.
     pub checkpoints: usize,
@@ -397,8 +443,11 @@ impl GdnDims {
 pub struct GateDims {
     /// Product of `input`'s leading axes.
     pub rows: usize,
+    /// D model (`d_model`).
     pub d_model: usize,
+    /// Heads (`heads`).
     pub heads: usize,
+    /// Head dim (`head_dim`).
     pub head_dim: usize,
 }
 
@@ -406,9 +455,13 @@ pub struct GateDims {
 /// weight `[channels, width]`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Conv1dDims {
+    /// Batch (`batch`).
     pub batch: usize,
+    /// Time (`time`).
     pub time: usize,
+    /// Channels (`channels`).
     pub channels: usize,
+    /// Width (`width`).
     pub width: usize,
 }
 
@@ -419,9 +472,13 @@ pub struct Conv1dDims {
 pub struct PartialRopeDims {
     /// `batch * time * heads`.
     pub rows: usize,
+    /// Time (`time`).
     pub time: usize,
+    /// Heads (`heads`).
     pub heads: usize,
+    /// Dim (`dim`).
     pub dim: usize,
+    /// Rotary (`rotary`).
     pub rotary: usize,
 }
 
@@ -431,6 +488,7 @@ pub struct PartialRopeDims {
 pub struct GdnDecayDims {
     /// Product of `a`'s leading axes.
     pub rows: usize,
+    /// Heads (`heads`).
     pub heads: usize,
 }
 
@@ -439,13 +497,16 @@ pub struct GdnDecayDims {
 pub struct CeDims {
     /// Product of the logits' leading axes; also the number of targets.
     pub rows: usize,
+    /// Vocab (`vocab`).
     pub vocab: usize,
 }
 
 /// Dimensions of a Muon matrix.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MuonDims {
+    /// Rows (`rows`).
     pub rows: usize,
+    /// Cols (`cols`).
     pub cols: usize,
 }
 
@@ -1876,8 +1937,11 @@ pub fn gelu_tanh_backward_dims(input: &Tensor, grad_output: &Tensor) -> Result<u
 /// dim]` and the output `[batch, dim]`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SeqMeanDims {
+    /// Batch (`batch`).
     pub batch: usize,
+    /// Seq (`seq`).
     pub seq: usize,
+    /// Dim (`dim`).
     pub dim: usize,
 }
 
@@ -2321,8 +2385,11 @@ pub fn matmul_backward_dims(
 /// `axis`, `inner` of those after) and the output as `[outer, inner]`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ReduceDims {
+    /// Outer (`outer`).
     pub outer: usize,
+    /// Axis len (`axis_len`).
     pub axis_len: usize,
+    /// Inner (`inner`).
     pub inner: usize,
     /// The input's shape with `axis` removed (empty for a rank-1 input).
     pub out_shape: Vec<usize>,
@@ -3160,8 +3227,11 @@ pub fn muon_ns5_step_dims(
 /// Validated dimensions of a [`crate::BackendModule::linear_cross_entropy_mean`] call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LinearCeDims {
+    /// Rows (`rows`).
     pub rows: usize,
+    /// Model dim (`model_dim`).
     pub model_dim: usize,
+    /// Vocab (`vocab`).
     pub vocab: usize,
 }
 
@@ -3212,12 +3282,17 @@ pub fn linear_ce_dims(
 /// Validated dimensions of a KV-cache attention or write.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KvDims {
+    /// Batch (`batch`).
     pub batch: usize,
     /// New positions: `Tq` for attention, `Tn` for a write.
     pub new: usize,
+    /// Capacity (`capacity`).
     pub capacity: usize,
+    /// Heads (`heads`).
     pub heads: usize,
+    /// Kv heads (`kv_heads`).
     pub kv_heads: usize,
+    /// Head dim (`head_dim`).
     pub head_dim: usize,
     /// Keys an attention query sees, counting its own; `None` is every
     /// earlier key, and so is a window that covers all `kv_len` positions
@@ -3645,6 +3720,7 @@ pub fn kv_cache_write_dims(cache: &Tensor, src: &Tensor, at: usize) -> Result<Kv
 /// Dimensions of a checked [`crate::BackendModule::dequant_affine_bf16`] call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AffineDims {
+    /// Rows (`rows`).
     pub rows: usize,
     /// Columns of the dequantised weight: `groups * group_size`.
     pub cols: usize,
@@ -3744,7 +3820,9 @@ fn dequant_affine_bf16_dims_op(
 /// [`crate::BackendModule::linear_q_backward_input`] call.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LinearQDims {
+    /// Linear (`linear`).
     pub linear: LinearDims,
+    /// Affine (`affine`).
     pub affine: AffineDims,
 }
 

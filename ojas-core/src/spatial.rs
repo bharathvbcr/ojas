@@ -41,10 +41,13 @@ const PIXEL_UNSHUFFLE: &str = "pixel_unshuffle";
 /// `groups == in_channels` is a depthwise convolution.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Conv2dParams {
+    /// Stride (`stride`).
     pub stride: [usize; 2],
     /// Zero padding on each side of each spatial axis.
     pub padding: [usize; 2],
+    /// Dilation (`dilation`).
     pub dilation: [usize; 2],
+    /// Groups (`groups`).
     pub groups: usize,
 }
 
@@ -69,14 +72,23 @@ impl Default for Conv2dParams {
 /// Validated dimensions of [`crate::BackendModule::conv2d_forward`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Conv2dDims {
+    /// Batch (`batch`).
     pub batch: usize,
+    /// In channels (`in_channels`).
     pub in_channels: usize,
+    /// Height (`height`).
     pub height: usize,
+    /// Width (`width`).
     pub width: usize,
+    /// Out channels (`out_channels`).
     pub out_channels: usize,
+    /// Kernel (`kernel`).
     pub kernel: [usize; 2],
+    /// Params (`params`).
     pub params: Conv2dParams,
+    /// Out height (`out_height`).
     pub out_height: usize,
+    /// Out width (`out_width`).
     pub out_width: usize,
 }
 
@@ -106,6 +118,7 @@ impl Conv2dDims {
 /// `[h, w]`. One group, dilation 1.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ConvTranspose2dParams {
+    /// Stride (`stride`).
     pub stride: [usize; 2],
     /// Rows and columns trimmed from each side of the full output.
     pub padding: [usize; 2],
@@ -134,14 +147,23 @@ impl Default for ConvTranspose2dParams {
 /// Validated dimensions of [`crate::BackendModule::conv_transpose2d_forward`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ConvTranspose2dDims {
+    /// Batch (`batch`).
     pub batch: usize,
+    /// In channels (`in_channels`).
     pub in_channels: usize,
+    /// Height (`height`).
     pub height: usize,
+    /// Width (`width`).
     pub width: usize,
+    /// Out channels (`out_channels`).
     pub out_channels: usize,
+    /// Kernel (`kernel`).
     pub kernel: [usize; 2],
+    /// Params (`params`).
     pub params: ConvTranspose2dParams,
+    /// Out height (`out_height`).
     pub out_height: usize,
+    /// Out width (`out_width`).
     pub out_width: usize,
 }
 
@@ -160,13 +182,21 @@ impl ConvTranspose2dDims {
 /// Validated dimensions of [`crate::BackendModule::max_pool2d_forward`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct MaxPool2dDims {
+    /// Batch (`batch`).
     pub batch: usize,
+    /// Channels (`channels`).
     pub channels: usize,
+    /// Height (`height`).
     pub height: usize,
+    /// Width (`width`).
     pub width: usize,
+    /// Kernel (`kernel`).
     pub kernel: [usize; 2],
+    /// Stride (`stride`).
     pub stride: [usize; 2],
+    /// Out height (`out_height`).
     pub out_height: usize,
+    /// Out width (`out_width`).
     pub out_width: usize,
 }
 
@@ -188,19 +218,28 @@ pub type AvgPool2dDims = MaxPool2dDims;
 /// `bias` is `Some` exactly when the forward had a bias.
 #[derive(Clone, Debug)]
 pub struct ConvGrad {
+    /// Input (`input`).
     pub input: Tensor,
+    /// Weight (`weight`).
     pub weight: Tensor,
+    /// Bias (`bias`).
     pub bias: Option<Tensor>,
 }
 
 /// Validated dimensions of [`crate::BackendModule::interpolate_bilinear_forward`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BilinearDims {
+    /// Batch (`batch`).
     pub batch: usize,
+    /// Channels (`channels`).
     pub channels: usize,
+    /// Height (`height`).
     pub height: usize,
+    /// Width (`width`).
     pub width: usize,
+    /// Out height (`out_height`).
     pub out_height: usize,
+    /// Out width (`out_width`).
     pub out_width: usize,
 }
 
@@ -217,8 +256,11 @@ impl BilinearDims {
 pub struct InterleavedRopeDims {
     /// `batch * time * heads`.
     pub rows: usize,
+    /// Time (`time`).
     pub time: usize,
+    /// Heads (`heads`).
     pub heads: usize,
+    /// Dim (`dim`).
     pub dim: usize,
 }
 

@@ -52,10 +52,12 @@ pub struct ToyProvider {
 pub struct SplitMix(ojas_core::SplitMix64);
 
 impl SplitMix {
+    /// Creates a new instance.
     pub fn new(seed: u64) -> Self {
         Self(ojas_core::SplitMix64::new(seed))
     }
 
+    /// Executes or returns next u64.
     pub fn next_u64(&mut self) -> u64 {
         self.0.next_u64()
     }
@@ -77,6 +79,7 @@ struct Forward {
 }
 
 impl ToyProvider {
+    /// Creates a new instance.
     pub fn new(vocab: usize, hidden: usize, layers: usize, seed: u64) -> Result<Self, StepError> {
         if vocab < 2 || hidden == 0 {
             return Err(StepError::Contract(format!(
@@ -178,10 +181,12 @@ impl ToyProvider {
         self
     }
 
+    /// Executes or returns values.
     pub fn values(&self) -> &[Vec<f32>] {
         &self.values
     }
 
+    /// Executes or returns values mut.
     pub fn values_mut(&mut self) -> &mut [Vec<f32>] {
         &mut self.values
     }
@@ -196,6 +201,7 @@ impl ToyProvider {
         &mut self.grads
     }
 
+    /// Executes or returns moments.
     pub fn moments(&self) -> &[Moments] {
         &self.moments
     }
