@@ -169,7 +169,7 @@
 </nav>
 </details></aside>
     <main id="main" class="min-w-0">
-      <p class="ref-crumb"><a href="./">Reference</a> / Status and plans</p>
+      <nav class="ref-crumb" aria-label="Breadcrumb"><a href="./">Reference</a> <span aria-hidden="true">/</span> Status and plans</nav>
       <article class="prose-ojas">
 <h1 id="unification-plan-ojas-as-the-training-framework-tessl-as-the-metal-extension">Unification Plan: ojas as the Training Framework, tessl as the Metal Extension <a class="anchor" href="#unification-plan-ojas-as-the-training-framework-tessl-as-the-metal-extension" aria-label="Link to this section">#</a></h1>
 <blockquote><p><strong>Historical record (dated 2026-11-16).</strong> Parts of this plan have since landed in code: <code>ojas-metal/src/gpu.rs</code> is gone, <code>ojas-qwen35</code> has no step (retired in <code>f678ba7</code>, 2026-10-31; <code>config</code>, names, groups and the state format stay), and Qwen3.5 trains through <code>ojas_model::qwen35::TapeStepProvider</code> on CPU and Metal. Whether each owner decision in section 10 was answered is not recorded here; <code>docs/status.md</code> and <code>docs/op-coverage.md</code> carry the current state.</p>

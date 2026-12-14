@@ -14,7 +14,8 @@
 .ref-nav a:hover { color: #fff; }
 .ref-nav a.current { color: #fda4af; border-left: 2px solid #f43f5e; margin-left: -1px; }
 .ref-crumb { font: 500 .7rem "Fira Code", monospace; text-transform: uppercase; letter-spacing: .1em; color: var(--ojas-text-muted); margin-bottom: 1rem; }
-.ref-crumb a:hover { color: #fff; }
+.ref-crumb a { text-decoration: underline; text-underline-offset: var(--ojas-inline-link-offset); }
+.ref-crumb a:hover { color: var(--ojas-inline-link-hover); }
 .ref-toc { display: none; font-size: .75rem; }
 @media (min-width: 1280px) { .ref-toc { display: block; position: sticky; top: 5rem; align-self: start; max-height: calc(100vh - 6rem); overflow-y: auto; } }
 .ref-toc p { font: 600 .65rem "Fira Code", monospace; letter-spacing: .1em; text-transform: uppercase; color: var(--ojas-text-muted); margin-bottom: .5rem; }

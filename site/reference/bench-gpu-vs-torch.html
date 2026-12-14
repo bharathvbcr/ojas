@@ -169,7 +169,7 @@
 </nav>
 </details></aside>
     <main id="main" class="min-w-0">
-      <p class="ref-crumb"><a href="./">Reference</a> / Benchmarks</p>
+      <nav class="ref-crumb" aria-label="Breadcrumb"><a href="./">Reference</a> <span aria-hidden="true">/</span> Benchmarks</nav>
       <article class="prose-ojas">
 <h1 id="gpu-backends-versus-pytorch-mps">GPU Backends versus PyTorch MPS <a class="anchor" href="#gpu-backends-versus-pytorch-mps" aria-label="Link to this section">#</a></h1>
 <blockquote><p><strong>Historical record (dated 2026-11-16).</strong> This page is a series of dated benchmark rounds; each row, kernel description and line citation is as of the round that wrote it, and the code and <code>bench/results/</code> supersede them. One known case: the wgpu QK-norm forward is described below as one 256-lane workgroup per row, but <code>ojas-kernels/src/wgsl/norm.wgsl:1-4</code> now packs <code>256 / width</code> rows into a workgroup (four 64-wide rows).</p>

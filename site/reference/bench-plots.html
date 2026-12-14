@@ -169,7 +169,7 @@
 </nav>
 </details></aside>
     <main id="main" class="min-w-0">
-      <p class="ref-crumb"><a href="./">Reference</a> / Benchmarks</p>
+      <nav class="ref-crumb" aria-label="Breadcrumb"><a href="./">Reference</a> <span aria-hidden="true">/</span> Benchmarks</nav>
       <article class="prose-ojas">
 <h1 id="benchmark-plots-every-result-folder">Benchmark Plots, Every Result Folder <a class="anchor" href="#benchmark-plots-every-result-folder" aria-label="Link to this section">#</a></h1>
 <p>Each chart is drawn from the text files kept under <code>bench/results/&lt;folder&gt;</code>, by <code>scripts/benchreport</code> (Go, standard library only). Regenerate with <code>go run scripts/benchreport/main.go plots</code> from the repository root. Ratio charts are times, so <strong>lower is faster</strong> and 1x is parity. Green bars are faster by more than 10%, red are slower by more than 10%, grey is inside the 10% band, which is the noise this machine showed. A hollow bar means the run itself flagged the row noisy. Whiskers are the per-round range and circles are medians where the source gives them.</p>

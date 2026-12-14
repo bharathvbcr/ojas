@@ -741,6 +741,75 @@ func TestTopBarWrapsForReflow(t *testing.T) {
 	}
 }
 
+func TestPageHTMLBreadcrumbLandmark(t *testing.T) {
+	d := &doc{
+		Slug:  "architecture",
+		Src:   "docs/architecture.md",
+		Cat:   "design",
+		Title: "Architecture",
+		Desc:  "How the engine is structured.",
+		Body:  "<h1>Architecture</h1>\n",
+	}
+	got := pageHTML(d, []*doc{d}, nil, nil)
+	want := `<nav class="ref-crumb" aria-label="Breadcrumb"><a href="./">Reference</a> <span aria-hidden="true">/</span> Design and contracts</nav>`
+	if !strings.Contains(got, want) {
+		t.Errorf("pageHTML() missing semantic breadcrumb %q", want)
+	}
+	if strings.Contains(got, `<p class="ref-crumb">`) {
+		t.Errorf("pageHTML() should not render breadcrumb as <p class=\"ref-crumb\">")
+	}
+
+	idx := indexHTML([]*doc{d})
+	if !strings.Contains(idx, `<p class="ref-crumb">Reference</p>`) {
+		t.Errorf("indexHTML() should keep plain <p class=\"ref-crumb\">Reference</p>")
+	}
+	if strings.Contains(idx, `aria-label="Breadcrumb"`) {
+		t.Errorf("indexHTML() should not emit an empty Breadcrumb landmark")
+	}
+}
+
+func TestInlineLinkUnderlineStyles(t *testing.T) {
+	t.Chdir("../..")
+
+	ojasCSS, err := os.ReadFile("site/assets/ojas.css")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		"--ojas-inline-link-offset: 2px;",
+		"--ojas-inline-link-hover: #ffffff;",
+		".ojas-inline-link {",
+		"text-decoration: underline;",
+		"text-underline-offset: var(--ojas-inline-link-offset);",
+	} {
+		if !strings.Contains(string(ojasCSS), want) {
+			t.Errorf("site/assets/ojas.css missing %q", want)
+		}
+	}
+
+	refCSS, err := os.ReadFile("site/assets/reference.css")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{
+		".ref-crumb a { text-decoration: underline; text-underline-offset: var(--ojas-inline-link-offset); }",
+		".ref-crumb a:hover { color: var(--ojas-inline-link-hover); }",
+	} {
+		if !strings.Contains(string(refCSS), want) {
+			t.Errorf("site/assets/reference.css missing %q", want)
+		}
+	}
+
+	indexHTMLBytes, err := os.ReadFile("site/index.html")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantFooterLink := `Designed by <a href="https://bharath.vbcr.dev/" class="ojas-inline-link hover:text-white transition">Bharath Chandra Vaddaram</a>`
+	if !strings.Contains(string(indexHTMLBytes), wantFooterLink) {
+		t.Errorf("site/index.html missing .ojas-inline-link on footer author link: want %q", wantFooterLink)
+	}
+}
+
 func TestMermaidA11yDirectivesPassAndRenderFigcaption(t *testing.T) {
 	cases := []struct {
 		name      string
