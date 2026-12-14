@@ -920,7 +920,7 @@ fn device_decoder_sample_step_matches_generate_and_reuses_pending_token() {
     let mut rng = SplitMix64::new(7);
     let first = small.sample_step(&[1, 2], &sampling, &mut rng).unwrap();
     assert_eq!(small.len(), 2);
-    let rng_snapshot = rng.clone();
+    let rng_snapshot = rng;
     assert!(matches!(
         small.sample_step(&[c.vocab as u32], &sampling, &mut rng),
         Err(OjasError::OutOfRange { .. })
