@@ -49,10 +49,13 @@
       transform: translateY(-120%);
       padding: 0.6rem 0.9rem;
       border-radius: 0.6rem;
-      background: #ff2d55;
-      color: #fff;
+      background-color: var(--ojas-accent-fill);
+      color: var(--ojas-accent-ink);
       font-size: 0.8rem;
       font-weight: 600;
+    }
+    .skip-link:hover {
+      background-color: var(--ojas-accent-fill-hover);
     }
     .skip-link:focus {
       transform: translateY(0.75rem);
