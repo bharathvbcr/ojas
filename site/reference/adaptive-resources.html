@@ -62,7 +62,7 @@
   <header class="sticky top-0 z-50 glass-nav">
     <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 min-h-16 py-2 sm:py-0 flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
       <a href="../" class="flex items-center gap-3 shrink-0">
-        <img src="../assets/ojas-tile-512.png" alt="ojas" class="w-9 h-9" width="36" height="36">
+        <img src="../assets/ojas-tile-512.png" alt="" class="w-9 h-9" width="36" height="36">
         <span class="text-xl font-extrabold tracking-wider font-mono text-gradient-red">ojas</span>
       </a>
       <nav class="hidden sm:flex flex-wrap items-center gap-1 text-sm min-w-0" aria-label="Site">
@@ -77,7 +77,7 @@
         <svg id="menuIconClose" class="w-5 h-5 hidden" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path></svg>
       </button>
     </div>
-    <nav id="mobileNav" class="sm:hidden hidden border-t border-white/10" aria-label="Site">
+    <nav id="mobileNav" class="sm:hidden hidden border-t border-white/10" aria-label="Mobile site">
       <div class="max-w-7xl mx-auto px-4 py-3 grid grid-cols-2 gap-1">
         <a href="../#labs" class="px-3 py-2.5 rounded-lg text-sm text-slate-300 hover:text-white hover:bg-white/5">Labs</a>
         <a href="../#benchmarks" class="px-3 py-2.5 rounded-lg text-sm text-slate-300 hover:text-white hover:bg-white/5">Benchmarks</a>
@@ -168,7 +168,7 @@
 </nav>
 </details></aside>
     <main id="main" class="min-w-0">
-      <p class="ref-crumb"><a href="./">Reference</a> / Design and contracts</p>
+      <nav class="ref-crumb" aria-label="Breadcrumb"><a href="./">Reference</a> <span aria-hidden="true">/</span> Design and contracts</nav>
       <article class="prose-ojas">
 <h1 id="adaptive-resources-audit">Adaptive resources audit <a class="anchor" href="#adaptive-resources-audit" aria-label="Link to this section">#</a></h1>
 <p>Recorded 2026-10-02 by the &#34;Ojas system adaptive resources and hardening&#34; session. Labels: <strong>verified</strong> (a run on this machine covers it, or a test asserts it and its suite exited 0), <strong>inferred</strong> (read from source, not run), <strong>unverified</strong> (no run covers it).</p>
@@ -256,7 +256,7 @@
 </ul>
 <h3 id="what-ojas-sees-on-this-machine">What ojas sees on this machine <a class="anchor" href="#what-ojas-sees-on-this-machine" aria-label="Link to this section">#</a></h3>
 <div class="table-wrap"><table>
-<thead><tr><th></th><th></th></tr></thead>
+<thead><tr><td></td><td></td></tr></thead>
 <tbody>
 <tr><td>RAM</td><td>64 GiB total, 43.3 GB available (free + inactive) at 10:55</td></tr>
 <tr><td>CPUs</td><td>18 logical = 18 physical = 18 usable</td></tr>
@@ -362,9 +362,9 @@
 </ul>
 <h2 id="size">Size <a class="anchor" href="#size" aria-label="Link to this section">#</a></h2>
 <p>Tracked diff of this lane: about +760 / −80 lines across <code>ojas-device</code> (host, plan, lib, manifest, README), <code>ojas-metal/src</code> (backend, device, link, lib; the <code>gpu.rs</code> hunks there are another session&#39;s), <code>ojas-capi</code> and <code>go/ffi.go</code>. 22 of <code>go/ffi.go</code>&#39;s 42 changed lines are gofmt realigning one constant block. New files: about 1,340 non-test Rust lines (<code>bandwidth</code>, <code>topology</code>, <code>tuning</code>, <code>system</code>, <code>sysctl</code>, capi <code>profile</code>, metal <code>memory</code>) and about 890 test lines, 141 Go plus 162 Go test lines, and a 57-line example. Most of the growth is the Linux <code>/sys</code> readers and their fixture tests. Nothing was deleted: the unwired probe was wired, not replaced.</p>
-<h1 id="round-2-fail-before-the-work-not-part-way">Round 2: fail before the work, not part-way <a class="anchor" href="#round-2-fail-before-the-work-not-part-way" aria-label="Link to this section">#</a></h1>
+<h2 id="round-2-fail-before-the-work-not-part-way">Round 2: fail before the work, not part-way <a class="anchor" href="#round-2-fail-before-the-work-not-part-way" aria-label="Link to this section">#</a></h2>
 <p>Recorded 2026-10-02 (evening) by the &#34;Ojas system adaptive hardening&#34; session, which took over this lane. The goal: a run that cannot fit is refused before compute is spent, never killed or poisoned part-way, and the plan acts on what it measures. Same labels as above.</p>
-<h2 id="audit-findings-1">Audit findings <a class="anchor" href="#audit-findings-1" aria-label="Link to this section">#</a></h2>
+<h3 id="audit-findings-1">Audit findings <a class="anchor" href="#audit-findings-1" aria-label="Link to this section">#</a></h3>
 <p>Four read-only audits ran: training/inference preflight, budget coverage across backends, the probe and plan, and thread adaptivity. The audit subagents had no DevMap tools, so their caller lists come from Grep over tracked source. DevMap itself then failed mid-session (see Gaps). Each finding below was checked against the code before acting.</p>
 <div class="table-wrap"><table>
 <thead><tr><th>ID</th><th>Finding</th><th>Evidence</th><th>Status</th></tr></thead>
@@ -387,7 +387,7 @@
 <tr><td>D8</td><td>Found by Gate C on Linux, and caused by this round&#39;s own C13: the ceiling rounded the quota up, but std&#39;s <code>available_parallelism</code> rounds it down. A 1.5-CPU container therefore gave ceiling 1 when std read the quota, and 2 when only the probe did. The doc and the unit test claimed 2.</td><td><code>plan.rs</code> <code>thread_ceiling</code></td><td>verified; fixed (C17)</td></tr>
 <tr><td>D9</td><td>Found by the ojas-78 gauge card (ft-bd5d290e). <code>partial_allocations_are_released_after_the_final_refusal</code> and <code>scratch_cap_is_not_clamped</code> compare tessl&#39;s <code>current_allocated_bytes</code> before and after. That is <code>MTLDevice.currentAllocatedSize</code> on the one system default device, so any sibling lib test&#39;s runtime moved the figure between the two reads: the first failed 2 of 10 <code>--test-threads=8</code> runs of the <code>ojas-metal</code> lib, and CI hid the rest with <code>--test-threads=1</code>. The same race sat in <code>dropped_partial_buffers_count_toward_a_wait_trigger</code> (a window delta against <code>retrying</code>&#39;s own) and <code>memory_probe_tracks_residency_and_plans_one_shared_budget</code> (a per-runtime peak against the process-wide figure). The code under test was never wrong.</td><td><code>ojas-metal/src/adversarial_oom.rs</code>, <code>gpu.rs</code> and <code>backend.rs</code> tests; with a sibling runtime opened inside the window, both comparison tests fail deterministically on the unmodified code</td><td>verified; fixed (C20)</td></tr>
 </tbody></table></div>
-<h2 id="changes-1">Changes <a class="anchor" href="#changes-1" aria-label="Link to this section">#</a></h2>
+<h3 id="changes-1">Changes <a class="anchor" href="#changes-1" aria-label="Link to this section">#</a></h3>
 <div class="table-wrap"><table>
 <thead><tr><th>ID</th><th>Change</th><th>Where</th></tr></thead>
 <tbody>
@@ -407,7 +407,7 @@
 <tr><td>C19</td><td>R7 adopted at the user&#39;s request. <code>MetalMemory</code> carries <code>has_unified_memory</code> from tessl&#39;s <code>DeviceMemoryInfo</code> (one lock read, not two), and <code>architecture()</code> reports <code>Unified</code> or <code>Discrete</code> from the device itself instead of <code>Unknown</code>. The plan therefore puts Metal inside the shared host budget on the device&#39;s own word, even where the host profile is <code>Unknown</code>. A unit test covers both flags against all three host answers; the live Metal test asserts this machine reports unified memory and that the plan shares the budget.</td><td><code>ojas-metal/src/memory.rs</code>, <code>device.rs</code>, <code>backend.rs</code> tests</td></tr>
 <tr><td>C20</td><td>One test-only lock for the device&#39;s figure, as C17 does for heap counters, but shared: <code>gauge::Lease</code> is held by every runtime a lib test opens (<code>Worker::open</code>, <code>Session::open</code>, and the <code>TinyState</code> and <code>GateBufs</code> that clone a session&#39;s runtime), and <code>gauge::Measuring</code> by every test that reads the figure. A measurement waits for every lease and admits none while it runs, and <code>gauge::live_bytes</code> takes it by reference, so a figure read cannot compile without it. A plain mutex would run every device test one at a time and deadlock a test that opens two runtimes, so leases share. A lease belongs to the test that asked for it, including one a backend takes on its device thread, and a queued measurement does not hold new leases out, so its wait is not charged to another test&#39;s watchdog. A running measurement does hold them out, for the length of its test body (seconds), and a queued one can win the wakeup ahead of a waiting lease. 10 of 10 parallel lib runs at <code>--test-threads=8</code> passed (101 tests each; the lib suite takes 12 to 24 s).</td><td><code>ojas-metal/src/gauge.rs</code>, <code>device.rs</code>, <code>gpu.rs</code>, <code>adversarial_oom.rs</code>, <code>backend.rs</code> tests</td></tr>
 </tbody></table></div>
-<h2 id="decisions-1">Decisions <a class="anchor" href="#decisions-1" aria-label="Link to this section">#</a></h2>
+<h3 id="decisions-1">Decisions <a class="anchor" href="#decisions-1" aria-label="Link to this section">#</a></h3>
 <ul>
 <li><strong>Nothing raises a budget, ceiling or thread count by default.</strong> The prior ruling stands: every change here refuses earlier or tightens, and the one adaptive sizing (<code>DEVICE_CPU_AUTO</code>) is a new value a caller must choose.
 </li>
@@ -422,7 +422,7 @@
 <li><strong>Preflight is a check at one moment, not a reservation.</strong> Sessions draw from one process ceiling and may together oversubscribe it, so another session can take the room between <code>check_room</code> and the work. Within one session there is no such race. A prepaid session mode (each session reserving its cap from the ceiling at LOAD) would close it, but that changes which loads succeed. The user adopted it as an opt-in mode (2026-10-08): a caller that chooses it trades refused loads for a session that can never be poisoned by another session&#39;s allocation; the default keeps the narrow race described above.
 </li>
 </ul>
-<h2 id="verification-1">Verification <a class="anchor" href="#verification-1" aria-label="Link to this section">#</a></h2>
+<h3 id="verification-1">Verification <a class="anchor" href="#verification-1" aria-label="Link to this section">#</a></h3>
 <p>All runs were on this machine under the Lappi lead&#39;s lock, at <code>-j 2</code> and <code>--test-threads=2</code>, with load 4–7.</p>
 <ul>
 <li><strong>Gate A</strong> (about 21:19–21:27 local): clippy <code>-D warnings</code>, all targets, on core, cpu, model, capi, metal and wgpu: clean. <code>ojas-core</code> lib 94 passed. <code>ojas-cpu --test budget_scratch</code> 2 passed (<code>reported_optimizer_scratch_is_the_measured_peak_and_the_exact_room</code>: reported equals the measured peak; one byte short is refused with both targets unchanged; exact room runs; across 1/4 threads, Exact/Fast and 7 shapes). <code>ojas-model</code> lib 15, checkpoint 20, forward 15 and trainer 14 passed (counts read from the log&#39;s <code>Running</code> lines; they match each file&#39;s <code>#[test]</code> count). <code>ojas-capi</code> lib 73 passed. Metal <code>reported_optimizer_scratch_is_the_measured_peak</code> and wgpu <code>reported_optimizer_scratch_bounds_the_measured_peak</code> (offset-0 gradient = reported − b, offset view = reported, tall and wide): passed. Two first runs failed on this lane&#39;s own bugs; both were fixed before the passing run. The wgpu closed form had missed the new-parameter plane and the norm partials, and the wgpu AdamW fixture had used a negative second moment.
@@ -448,7 +448,7 @@
 <li><strong>Gate F</strong> (about 22:36, hold &#34;ojasadapt5&#34;, after C19), built against tessl HEAD <code>cf65d9d</code> plus 30 uncommitted files (working-tree diff sha256 <code>be52cad41bacfb0b…</code>; <code>has_unified_memory</code> at <code>src/runtime.rs</code> 87 and 713). <code>memory.rs</code> was formatted through stdin; it was clean at HEAD. clippy <code>-D warnings</code>, all targets, on ojas-metal, both with tessl and as the <code>--no-default-features</code> stub: clean. The <code>memory</code> filter passed 4: <code>the_device_flag_decides_whether_metal_shares_the_host_budget</code>, and the live <code>memory_probe_tracks_residency_and_plans_one_shared_budget</code>, which asserts this M-series GPU reports unified memory and that the plan shares the budget. The full ojas-metal lib suite passed 56, and <code>--test training_step</code> passed 2. Not separately mutation-checked: before C19 the new unit test could not compile, because the field did not exist. Under the old <code>Unknown</code> answer, with a host profile of <code>Unknown</code>, its <code>shares == unified</code> assertion would fail. That is inferred, not run.
 </li>
 </ul>
-<h2 id="gaps">Gaps <a class="anchor" href="#gaps" aria-label="Link to this section">#</a></h2>
+<h3 id="gaps">Gaps <a class="anchor" href="#gaps" aria-label="Link to this section">#</a></h3>
 <ul>
 <li><strong>DevMap failed mid-session.</strong> At session start it was healthy (generation 3895, fresh). Later, <code>devmap_status</code> and <code>devmap_affected_tests</code> both returned &#34;database disk image is malformed&#34;. It was not repaired from this lane (the store is shared), and the remaining caller checks used <code>rg -uu</code>. The four audit subagents had no DevMap tools at all.
 </li>
@@ -471,9 +471,9 @@
 <li><strong>Only the <code>Unified</code> branch runs on a real device here.</strong> tessl is Apple-silicon-only, so <code>Discrete</code> is covered only by the unit test&#39;s constructed readings.
 </li>
 </ul>
-<h1 id="gpu-memory-accounting-2026-10-07">GPU memory accounting (2026-10-07) <a class="anchor" href="#gpu-memory-accounting-2026-10-07" aria-label="Link to this section">#</a></h1>
+<h2 id="gpu-memory-accounting-2026-10-07">GPU memory accounting (2026-10-07) <a class="anchor" href="#gpu-memory-accounting-2026-10-07" aria-label="Link to this section">#</a></h2>
 <p>Task <code>ft-748ed8b545133b8290a2c4714916a5cf</code>, worktree <code>wire-gpu-memory-probes-into-resourceplan-ce0a01d4</code>. A budget that never consulted the device could admit a plan the device cannot hold; this round wires the probes into the plan and makes the uncharged GPU memory bounded, reported or trimmable.</p>
-<h2 id="findings-re-read-before-the-change">Findings (re-read before the change) <a class="anchor" href="#findings-re-read-before-the-change" aria-label="Link to this section">#</a></h2>
+<h3 id="findings-re-read-before-the-change">Findings (re-read before the change) <a class="anchor" href="#findings-re-read-before-the-change" aria-label="Link to this section">#</a></h3>
 <div class="table-wrap"><table>
 <thead><tr><th>ID</th><th>Finding</th><th>Evidence</th></tr></thead>
 <tbody>
@@ -485,7 +485,7 @@
 <tr><td>G6</td><td>wgpu failed an allocation OOM at once while up to <code>POOL_CAP_BYTES</code> of idle buffers stayed pooled; <code>trim_pool</code> had no library caller.</td><td><code>context.rs</code> <code>alloc</code>, <code>mapped</code>, <code>read</code></td></tr>
 <tr><td>G7</td><td>A wgpu context drop that timed out held its queue, device and a thread with nothing counting or bounding them.</td><td><code>context.rs</code> <code>Inner::drop</code></td></tr>
 </tbody></table></div>
-<h2 id="changes-2">Changes <a class="anchor" href="#changes-2" aria-label="Link to this section">#</a></h2>
+<h3 id="changes-2">Changes <a class="anchor" href="#changes-2" aria-label="Link to this section">#</a></h3>
 <div class="table-wrap"><table>
 <thead><tr><th>ID</th><th>Change</th><th>Where</th></tr></thead>
 <tbody>
@@ -501,7 +501,7 @@
 <tr><td>H10</td><td>wgpu drops: a drop that returns before its thread finishes is counted as parked (one atomic state the drop and its thread race on; the drop counts itself in before it tries to park and backs out if the thread already finished, so the count never wraps below zero, a thread that finishes at the deadline never stays counted, and a parked one is uncounted once) and timed out; <code>WgpuContext::open</code> refuses (<code>DeviceError::Capacity</code>) at <code>MAX_PARKED_DROPS</code> (4). <code>drop_stats()</code>, and the profile&#39;s two fields.</td><td><code>ojas-wgpu/src/context.rs</code></td></tr>
 </tbody></table></div>
 <p>| H11 | The Go heap-ceiling abort (below, found pre-existing): <code>Tensor::to_f32_vec</code>/<code>to_u32_vec</code> copy through <code>try_reserve_exact</code>, so a heap refusal is <code>CapacityExceeded</code> (cap and live 0, as <code>to_ne_bytes</code> already reported), and <code>trainer::fresh</code> builds the CPU copy straight from the host window, one fallible allocation instead of two. | <code>ojas-core/src/tensor.rs</code>, <code>ojas-model/src/trainer.rs</code> |</p>
-<h2 id="decisions-fable-review-2026-10-08">Decisions (Fable review, 2026-10-08) <a class="anchor" href="#decisions-fable-review-2026-10-08" aria-label="Link to this section">#</a></h2>
+<h3 id="decisions-fable-review-2026-10-08">Decisions (Fable review, 2026-10-08) <a class="anchor" href="#decisions-fable-review-2026-10-08" aria-label="Link to this section">#</a></h3>
 <ul>
 <li><strong>The wgpu park race</strong> (Fable): the first H10 draft parked by compare-and-swap and then incremented, so a thread finishing between the two decremented first and the count wrapped. Fixed as H10 describes; <code>parking_and_reaping_race_without_wrapping_the_count</code> runs 5000 park/reap races with a watcher that fails on any count past 1.
 </li>
@@ -516,7 +516,7 @@
 <li><strong>The Go decoder</strong> refuses a device block cut part-way (<code>profileFields &lt; n &lt; allProfileFields</code>) and flag or probe values out of range, instead of reading zeros as measurements.
 </li>
 </ul>
-<h2 id="verification-macos-m5-pro-and-the-local-podman-vm-under-mac-heavysh--j-2">Verification (macOS M5 Pro and the local Podman VM, under <code>mac_heavy.sh</code>, <code>-j 2</code>) <a class="anchor" href="#verification-macos-m5-pro-and-the-local-podman-vm-under-mac-heavysh--j-2" aria-label="Link to this section">#</a></h2>
+<h3 id="verification-macos-m5-pro-and-the-local-podman-vm-under-mac-heavysh--j-2">Verification (macOS M5 Pro and the local Podman VM, under <code>mac_heavy.sh</code>, <code>-j 2</code>) <a class="anchor" href="#verification-macos-m5-pro-and-the-local-podman-vm-under-mac-heavysh--j-2" aria-label="Link to this section">#</a></h3>
 <ul>
 <li><strong>Failing first</strong> (window 1, <code>git archive HEAD</code> plus only the new test): <code>a_metal_budget_past_the_device_working_set_is_planned_down</code> failed: &#34;the session budget 52613349376 is past the device&#39;s working set 51539607552 (caller 52613349376)&#34;. ojas-device baseline: 74 passed.
 </li>
@@ -531,7 +531,7 @@
 <li><strong>Pre-existing, not this change:</strong> <code>TestHeapCeilingIsACleanError</code> aborts the Go test binary (&#34;memory allocation of 8388608 bytes failed&#34;, an infallible <code>Tensor::to_f32_vec</code> in <code>ojas_model::trainer::fresh</code>). It aborts identically on the unmodified tree (window 4, <code>ojas-wire-base</code>), and it kills every Go test after it in the binary.
 </li>
 </ul>
-<h2 id="gaps-1">Gaps <a class="anchor" href="#gaps-1" aria-label="Link to this section">#</a></h2>
+<h3 id="gaps-1">Gaps <a class="anchor" href="#gaps-1" aria-label="Link to this section">#</a></h3>
 <ul>
 <li>Pressure under real stall was not induced on Linux (only <code>Normal</code> was read live); the thresholds are covered by fixture tests. (Superseded 2026-10-10: <code>scripts/linux_device_check.sh</code> induces it, below.)
 </li>
@@ -544,9 +544,9 @@
 <li>The Qwen35Step pool cap is task ft-c57c98e0, not this one. (Dated note, 2026-11-16: <code>ojas-qwen35</code> no longer has <code>Qwen35Step</code>.)
 </li>
 </ul>
-<h1 id="honest-device-memory-2026-10-10">Honest device memory (2026-10-10) <a class="anchor" href="#honest-device-memory-2026-10-10" aria-label="Link to this section">#</a></h1>
+<h2 id="honest-device-memory-2026-10-10">Honest device memory (2026-10-10) <a class="anchor" href="#honest-device-memory-2026-10-10" aria-label="Link to this section">#</a></h2>
 <p>Task <code>ft-748ed8b545133b8290a2c4714916a5cf</code> (<code>tasks/gp-device-memory-probes.md</code>), worktree <code>honest-device-memory-uncharged-metal-hyb-44d9debd</code>: the criteria the 2026-10-07 round left open. Memory the device allocates for a call is charged to the call, or bounded and documented; a budget the plan cut is visible to the caller; and the Linux pressure path runs from a committed script instead of a one-off manual run.</p>
-<h2 id="findings-re-read-before-the-change-1">Findings (re-read before the change) <a class="anchor" href="#findings-re-read-before-the-change-1" aria-label="Link to this section">#</a></h2>
+<h3 id="findings-re-read-before-the-change-1">Findings (re-read before the change) <a class="anchor" href="#findings-re-read-before-the-change-1" aria-label="Link to this section">#</a></h3>
 <div class="table-wrap"><table>
 <thead><tr><th>ID</th><th>Finding</th><th>Evidence</th></tr></thead>
 <tbody>
@@ -557,7 +557,7 @@
 <tr><td>J5</td><td>LOAD, NEW and RESUME replied <code>id, tensors</code>; a budget the device plan cut (2026-10-07, H2) was invisible to the caller. <code>MetalBackend::with_budget</code> was documented as test-only and <code>#[doc(hidden)]</code>, yet <code>model::open</code> uses it on that production path.</td><td><code>engine.rs</code> op table; <code>backend.rs</code></td></tr>
 <tr><td>J6</td><td>Linux PSI and architecture were proven by a manual run that read <code>Normal</code> only; no committed runner, and no live <code>E_PRESSURE</code>.</td><td>2026-10-07 Gaps above</td></tr>
 </tbody></table></div>
-<h2 id="changes-3">Changes <a class="anchor" href="#changes-3" aria-label="Link to this section">#</a></h2>
+<h3 id="changes-3">Changes <a class="anchor" href="#changes-3" aria-label="Link to this section">#</a></h3>
 <div class="table-wrap"><table>
 <thead><tr><th>ID</th><th>Change</th><th>Where</th></tr></thead>
 <tbody>
@@ -572,7 +572,7 @@
 <tr><td>K9</td><td>The plan sets aside the Metal backend&#39;s uncharged <code>mem_cap</code> bytes (ft-8ce3348b). Dropped buffers wait for a waited commit (<code>freed_since_wait</code>, under one memory cap) and an op&#39;s temporaries wait for one too (<code>alloc_since_wait</code>, under another); neither is charged to the <code>Budget</code>, and the room had subtracted only residency and the pool cache. <code>MetalMemory</code> gains <code>mem_cap</code>, read by the device thread from <code>Book::mem_cap</code> when it answers <code>Cmd::Memory</code> (no command: it neither counts toward nor fires the commit triggers, and it is serialized with any <code>set_mem_cap</code> by the device channel, so the probe reports the cap in force, never the opening default), and its <code>pool_cache_bytes()</code> is <code>pool_cache_cap + 2 * mem_cap</code>, as K4 folded wgpu&#39;s staging cache into the same figure. <code>pool_cache_cap</code> itself stays the tessl pool cap. The Go decoder and the wire are unchanged: <code>DevicePoolCacheBytes</code> already carries <code>plan.device_pool_cache[0]</code>, so the field count stays 30 and only the value (now up to 3 GiB at a 4 GiB budget or more, was 1 GiB) and the doc comments in <code>go/</code> and <code>ojas-capi/src/profile.rs</code> change. The figure does not cover the one command that passes the cap: its temporaries are charged while it runs and uncharged once it drops them.</td><td><code>ojas-metal/src/{device,memory,backend}.rs</code>, <code>ojas-device/src/plan.rs</code>, <code>ojas-capi/src/profile.rs</code>, <code>go/{profile,api}.go</code></td></tr>
 <tr><td>K10</td><td><code>MetalBackend::set_mem_cap</code> and <code>mem_cap</code> leave <code>#[doc(hidden)]</code> as documented public methods (ft-580e6c40), with the two defects a documented API must not ship with fixed. (L-a) The getter was a full device command: it ran <code>recycle_freed</code> and <code>after_command</code> and bumped the command count, so reading the cap could itself start a <code>freed</code> or <code>mem_cap</code> wait. It is now <code>memory()?.mem_cap</code>, answered by <code>serve()</code> like any <code>Cmd::Memory</code>: no wait, no commit, no command count, and it answers on a poisoned backend. It queues behind work already submitted, as <code>memory()</code> does, and sees every set that has returned; no host mirror exists, so there is no second copy to go stale under two concurrent sets. (L-b) A refused set ran <code>recycle_freed</code> before it refused, and on a poisoned backend a refused zero answered <code>Poisoned</code>. The check (<code>link::check_mem_cap</code>: zero, or above the opening budget, is <code>OutOfRange</code>) now runs on the host in <code>set_mem_cap</code>, before any command, against the opening budget kept on <code>Link</code>; the device-side copy of the check and <code>Book::budget_cap</code> are gone, as are <code>Cmd::MemCap { set: Option }</code> and <code>Reply::Cap</code> (<code>Cmd::SetMemCap { bytes }</code> replies <code>Done</code>). A cap in range is still a device command, and a poisoned backend answers it <code>Poisoned</code>. The default cap (<code>min(1 GiB, budget / 4)</code>) is unchanged.</td><td><code>ojas-metal/src/{backend,device,link}.rs</code>, <code>ojas-metal/tests/mem_cap_setter.rs</code></td></tr>
 </tbody></table></div>
-<h2 id="decisions-2">Decisions <a class="anchor" href="#decisions-2" aria-label="Link to this section">#</a></h2>
+<h3 id="decisions-2">Decisions <a class="anchor" href="#decisions-2" aria-label="Link to this section">#</a></h3>
 <ul>
 <li><strong>Charge the copies, do not remove them.</strong> tessl&#39;s row-local kernels have no byte-offset argument and its GEMMs require 16-byte alignment; teaching tessl offsets is a kernel change in another repo. Charging the copy is exact and keeps the fast path (aligned operands copy nothing and charge nothing).
 </li>
@@ -611,7 +611,7 @@
 </ul>
 </li>
 </ul>
-<h2 id="verification-macos-m5-pro-and-the-local-podman-vm-under-mac-heavysh--j-2-1">Verification (macOS M5 Pro and the local Podman VM, under <code>mac_heavy.sh</code>, <code>-j 2</code>) <a class="anchor" href="#verification-macos-m5-pro-and-the-local-podman-vm-under-mac-heavysh--j-2-1" aria-label="Link to this section">#</a></h2>
+<h3 id="verification-macos-m5-pro-and-the-local-podman-vm-under-mac-heavysh--j-2-1">Verification (macOS M5 Pro and the local Podman VM, under <code>mac_heavy.sh</code>, <code>-j 2</code>) <a class="anchor" href="#verification-macos-m5-pro-and-the-local-podman-vm-under-mac-heavysh--j-2-1" aria-label="Link to this section">#</a></h3>
 <ul>
 <li><strong>Failing first</strong> (<code>git archive HEAD</code> plus only the new tests, its own target dir):
 <ul>
@@ -697,7 +697,7 @@
 </ul>
 </li>
 </ul>
-<h2 id="gaps-2">Gaps <a class="anchor" href="#gaps-2" aria-label="Link to this section">#</a></h2>
+<h3 id="gaps-2">Gaps <a class="anchor" href="#gaps-2" aria-label="Link to this section">#</a></h3>
 <ul>
 <li><strong>wgpu&#39;s out-of-memory error class</strong> is not changed here; <code>gp-oom-error-class</code> owns it for every GPU backend.
 </li>
@@ -753,21 +753,24 @@
 <li><a href="#unverified">Unverified</a></li>
 <li><a href="#limitations">Limitations</a></li>
 <li><a href="#size">Size</a></li>
-<li><a href="#audit-findings-1">Audit findings</a></li>
-<li><a href="#changes-1">Changes</a></li>
-<li><a href="#decisions-1">Decisions</a></li>
-<li><a href="#verification-1">Verification</a></li>
-<li><a href="#gaps">Gaps</a></li>
-<li><a href="#findings-re-read-before-the-change">Findings (re-read before the change)</a></li>
-<li><a href="#changes-2">Changes</a></li>
-<li><a href="#decisions-fable-review-2026-10-08">Decisions (Fable review, 2026-10-08)</a></li>
-<li><a href="#verification-macos-m5-pro-and-the-local-podman-vm-under-mac-heavysh--j-2">Verification (macOS M5 Pro and the local Podman VM, under mac_heavy.sh, -j 2)</a></li>
-<li><a href="#gaps-1">Gaps</a></li>
-<li><a href="#findings-re-read-before-the-change-1">Findings (re-read before the change)</a></li>
-<li><a href="#changes-3">Changes</a></li>
-<li><a href="#decisions-2">Decisions</a></li>
-<li><a href="#verification-macos-m5-pro-and-the-local-podman-vm-under-mac-heavysh--j-2-1">Verification (macOS M5 Pro and the local Podman VM, under mac_heavy.sh, -j 2)</a></li>
-<li><a href="#gaps-2">Gaps</a></li>
+<li><a href="#round-2-fail-before-the-work-not-part-way">Round 2: fail before the work, not part-way</a></li>
+<li class="sub"><a href="#audit-findings-1">Audit findings</a></li>
+<li class="sub"><a href="#changes-1">Changes</a></li>
+<li class="sub"><a href="#decisions-1">Decisions</a></li>
+<li class="sub"><a href="#verification-1">Verification</a></li>
+<li class="sub"><a href="#gaps">Gaps</a></li>
+<li><a href="#gpu-memory-accounting-2026-10-07">GPU memory accounting (2026-10-07)</a></li>
+<li class="sub"><a href="#findings-re-read-before-the-change">Findings (re-read before the change)</a></li>
+<li class="sub"><a href="#changes-2">Changes</a></li>
+<li class="sub"><a href="#decisions-fable-review-2026-10-08">Decisions (Fable review, 2026-10-08)</a></li>
+<li class="sub"><a href="#verification-macos-m5-pro-and-the-local-podman-vm-under-mac-heavysh--j-2">Verification (macOS M5 Pro and the local Podman VM, under mac_heavy.sh, -j 2)</a></li>
+<li class="sub"><a href="#gaps-1">Gaps</a></li>
+<li><a href="#honest-device-memory-2026-10-10">Honest device memory (2026-10-10)</a></li>
+<li class="sub"><a href="#findings-re-read-before-the-change-1">Findings (re-read before the change)</a></li>
+<li class="sub"><a href="#changes-3">Changes</a></li>
+<li class="sub"><a href="#decisions-2">Decisions</a></li>
+<li class="sub"><a href="#verification-macos-m5-pro-and-the-local-podman-vm-under-mac-heavysh--j-2-1">Verification (macOS M5 Pro and the local Podman VM, under mac_heavy.sh, -j 2)</a></li>
+<li class="sub"><a href="#gaps-2">Gaps</a></li>
 </ol></nav>
   </div>
   <footer class="border-t border-white/10 bg-black py-8 mt-16 text-muted text-xs">
@@ -776,6 +779,7 @@
       <span>Pages are rendered from the repository's markdown; <a class="underline hover:text-white" href="https://github.com/bharathvbcr/ojas/tree/main/docs" rel="noopener">the markdown is the source</a>.</span>
     </div>
   </footer>
+  <script src="../assets/overflow-a11y.js"></script>
   <script src="../assets/reference.js"></script>
 </body>
 </html>
