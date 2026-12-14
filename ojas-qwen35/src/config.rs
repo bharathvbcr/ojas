@@ -61,7 +61,9 @@ pub enum LayerKind {
 /// The MRoPE fields, as read. See the module docs for when they are accepted.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Mrope {
+    /// `mrope_section`: rotary dims per position axis (text, height, width).
     pub section: Vec<u32>,
+    /// `mrope_interleaved`, when the config sets it.
     pub interleaved: Option<bool>,
 }
 
@@ -69,22 +71,37 @@ pub struct Mrope {
 /// implement. Built only by [`Qwen35TextConfig::from_json`].
 #[derive(Clone, Debug)]
 pub struct Qwen35TextConfig {
+    /// Model width (`hidden_size`).
     pub hidden: u32,
+    /// MLP inner width (`intermediate_size`).
     pub intermediate: u32,
+    /// Vocabulary size.
     pub vocab: u32,
+    /// Mixer of each layer, in order.
     pub layers: Vec<LayerKind>,
+    /// Gated delta net key heads.
     pub gdn_key_heads: u32,
+    /// Gated delta net value heads.
     pub gdn_value_heads: u32,
+    /// Gated delta net per-head key width.
     pub gdn_key_dim: u32,
+    /// Gated delta net per-head value width.
     pub gdn_value_dim: u32,
+    /// Causal conv kernel width of the gated delta net.
     pub conv_kernel: u32,
+    /// Full-attention query heads.
     pub q_heads: u32,
+    /// Full-attention key/value heads.
     pub kv_heads: u32,
+    /// Full-attention per-head width.
     pub head_dim: u32,
     /// `head_dim * partial_rotary_factor`.
     pub rotary_dim: u32,
+    /// RoPE base frequency.
     pub rope_theta: f64,
+    /// RMSNorm epsilon.
     pub rms_norm_eps: f64,
+    /// MRoPE settings, when the config has them.
     pub mrope: Option<Mrope>,
     /// Longest sequence the config declares; longer ones are refused.
     pub max_position_embeddings: Option<u64>,

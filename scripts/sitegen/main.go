@@ -1890,6 +1890,8 @@ func (c *capabilitiesData) value(key string) (string, error) {
 		return fmt.Sprint(wgpu.Implemented), nil
 	case "backend.wgpu.defaults":
 		return fmt.Sprint(len(wgpu.TraitDefaults)), nil
+	case "backend.wgpu.defaults_code_list":
+		return formatCodeList(wgpu.TraitDefaults), nil
 	case "attention.metal_causal_max_head_dim":
 		return fmt.Sprint(c.Attention.MetalCausalMaxHeadDim), nil
 	case "attention.metal_general_max_head_dim":

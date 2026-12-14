@@ -51,11 +51,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           path: code/research/ojas
+          persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: bharathvbcr/gusset
           ref: ${{ env.GUSSET_REF }}
           path: code/devtools/gusset
+          persist-credentials: false
       - name: Patch unreleased gusset from sibling checkout
         run: |
           mkdir -p code/.cargo
@@ -68,6 +70,7 @@ jobs:
           repository: bharathvbcr/tessl
           ref: ${{ env.TESSL_REF }}
           path: code/research/tessl
+          persist-credentials: false
       - name: Rust toolchain
         run: |
           rustup toolchain install stable --profile minimal --component clippy,rustfmt
@@ -174,11 +177,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           path: code/research/ojas
+          persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: bharathvbcr/gusset
           ref: ${{ env.GUSSET_REF }}
           path: code/devtools/gusset
+          persist-credentials: false
       - name: Patch unreleased gusset from sibling checkout
         run: |
           mkdir -p code/.cargo
@@ -219,11 +224,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           path: code/research/ojas
+          persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: bharathvbcr/gusset
           ref: ${{ env.GUSSET_REF }}
           path: code/devtools/gusset
+          persist-credentials: false
       - name: Patch unreleased gusset from sibling checkout
         run: |
           mkdir -p code/.cargo
@@ -236,6 +243,7 @@ jobs:
           repository: bharathvbcr/tessl
           ref: ${{ env.TESSL_REF }}
           path: code/research/tessl
+          persist-credentials: false
       - name: Select the newest Xcode
         if: runner.os == 'macOS'
         run: |
@@ -252,6 +260,16 @@ jobs:
       - name: capabilities.json matches Cargo metadata and Rust source
         working-directory: ${{ env.OJAS }}
         run: cargo run -p xtask -- doc-parity --check
+      - name: rustdoc (deny warnings and missing_docs)
+        working-directory: ${{ env.OJAS }}
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc --workspace --no-deps
+      - name: doc snippets and ojas-nn doctests
+        working-directory: ${{ env.OJAS }}
+        run: |
+          cargo test -p ojas-nn --doc
+          cargo test -p ojas-model --test doc_snippets
       - name: site is generated from the markdown
         if: runner.os == 'Linux'
         working-directory: ${{ env.OJAS }}
@@ -277,11 +295,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           path: code/research/ojas
+          persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: bharathvbcr/gusset
           ref: ${{ env.GUSSET_REF }}
           path: code/devtools/gusset
+          persist-credentials: false
       - name: Patch unreleased gusset from sibling checkout
         run: |
           mkdir -p code/.cargo
@@ -294,6 +314,7 @@ jobs:
           repository: bharathvbcr/tessl
           ref: ${{ env.TESSL_REF }}
           path: code/research/tessl
+          persist-credentials: false
       - name: Rust toolchain
         run: |
           rustup toolchain install stable --profile minimal --component clippy
@@ -317,11 +338,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           path: code/research/ojas
+          persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: bharathvbcr/gusset
           ref: ${{ env.GUSSET_REF }}
           path: code/devtools/gusset
+          persist-credentials: false
       - name: Patch unreleased gusset from sibling checkout
         run: |
           mkdir -p code/.cargo
@@ -334,6 +357,7 @@ jobs:
           repository: bharathvbcr/tessl
           ref: ${{ env.TESSL_REF }}
           path: code/research/tessl
+          persist-credentials: false
       - name: Rust toolchain at the declared rust-version
         working-directory: ${{ env.OJAS }}
         run: |
@@ -356,11 +380,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           path: code/research/ojas
+          persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: bharathvbcr/gusset
           ref: ${{ env.GUSSET_REF }}
           path: code/devtools/gusset
+          persist-credentials: false
       - name: Patch unreleased gusset from sibling checkout
         run: |
           mkdir -p code/.cargo
@@ -373,6 +399,7 @@ jobs:
           repository: bharathvbcr/tessl
           ref: ${{ env.TESSL_REF }}
           path: code/research/tessl
+          persist-credentials: false
       - uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2.1.1
         with:
           manifest-path: code/research/ojas/Cargo.toml

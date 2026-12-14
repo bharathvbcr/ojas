@@ -22,6 +22,7 @@
 //! the NVIDIA CUDA backend (`ojas-cuda`) lives in its own repository.
 
 #![forbid(unsafe_code)]
+#![deny(missing_docs)]
 
 /// GPT trainer configuration (`ojas_model::TrainConfig`).
 pub type GptTrainConfig = ojas_model::TrainConfig;
