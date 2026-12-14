@@ -9,15 +9,11 @@ use std::time::Duration;
 
 use ojas_core::Budget;
 
-/// Refusal returned when `DEVICE_METAL` is requested without a registered
-/// Metal [`crate::external::ExternalDeviceProvider`].
+/// Refusal returned when `DEVICE_METAL` is requested on macOS without a
+/// registered Metal [`crate::external::ExternalDeviceProvider`].
 #[cfg(target_os = "macos")]
 pub(crate) const METAL_REFUSED: &str =
     "metal: no Metal device provider registered (register ojas-metal from tessl)";
-
-/// Refusal returned when `DEVICE_METAL` is requested off macOS.
-#[cfg(not(target_os = "macos"))]
-pub(crate) const METAL_REFUSED: &str = "metal: Metal requires macOS";
 
 /// Opened external Metal backend paired with its registered provider.
 pub type OpenedExternalBackend = (
@@ -26,20 +22,36 @@ pub type OpenedExternalBackend = (
 );
 
 /// Open a Metal backend through a registered [`crate::external::ExternalDeviceProvider`]
-/// for [`crate::load::DEVICE_METAL`], or fail closed when none is registered.
+/// for [`crate::load::DEVICE_METAL`], or fail closed with a structured refusal
+/// when none is registered.
 pub fn open_metal(
     budget: Budget,
     mut check: impl FnMut() -> Result<(), String>,
 ) -> Result<OpenedExternalBackend, String> {
     check()?;
-    let provider = crate::external::external_provider(crate::load::DEVICE_METAL)
-        .ok_or_else(|| METAL_REFUSED.to_string())?;
+    let provider =
+        crate::external::external_provider(crate::load::DEVICE_METAL).ok_or_else(|| {
+            #[cfg(target_os = "macos")]
+            {
+                crate::refusal(
+                    crate::Refusal::device_unavailable(
+                        crate::RefusalDevice::Metal,
+                        crate::RefusalReason::NoDevice,
+                    ),
+                    METAL_REFUSED,
+                )
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                crate::metal_requires_macos()
+            }
+        })?;
     let backend = open_external(std::sync::Arc::clone(&provider), budget, check)?;
     Ok((backend, provider))
 }
 
 /// Open a [`ojas_wgpu::WgpuBackend`] charging `budget`, polling `check` as
-/// [`open_metal`] does. No adapter is the error `wgpu: ...`.
+/// [`open_metal`] does. No adapter is a structured `wgpu` refusal.
 pub fn open_wgpu(
     budget: Budget,
     check: impl FnMut() -> Result<(), String>,
@@ -47,7 +59,9 @@ pub fn open_wgpu(
     open_on_thread(
         "wgpu",
         move || {
-            ojas_wgpu::WgpuBackend::open(budget).map_err(|err| crate::device_error("wgpu", &err))
+            ojas_wgpu::WgpuBackend::open(budget).map_err(|err| {
+                crate::device_error_on("wgpu", Some(crate::RefusalDevice::Wgpu), &err)
+            })
         },
         check,
     )

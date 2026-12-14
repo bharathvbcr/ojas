@@ -7,9 +7,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use ojas_io::{JsonObj, JsonValue};
 use syn::{Expr, ImplItem, Item, Lit, Stmt, TraitItem, Type};
 
-use crate::json::{self, Value};
+use crate::json;
 
 const BACKEND_TRAITS: &[&str] = &["BackendCore", "BackendFloat", "BackendInt", "BackendModule"];
 
@@ -60,135 +61,79 @@ pub struct Capabilities {
 }
 
 impl Capabilities {
-    pub fn to_json_value(&self) -> Value {
-        let mut root = BTreeMap::new();
-        root.insert(
-            "schema_version".to_string(),
-            Value::Int(i64::from(self.schema_version)),
-        );
-
-        let siblings_arr = self
+    pub fn to_json_value(&self) -> JsonValue {
+        let siblings_arr: Vec<JsonValue> = self
             .siblings
             .iter()
             .map(|s| {
-                let mut m = BTreeMap::new();
-                m.insert("name".to_string(), Value::String(s.name.clone()));
-                m.insert(
-                    "checkout_path".to_string(),
-                    Value::String(s.checkout_path.clone()),
-                );
-                m.insert("repo".to_string(), Value::String(s.repo.clone()));
-                m.insert("required".to_string(), Value::Bool(s.required));
-                m.insert(
-                    "declared_by".to_string(),
-                    Value::Array(
-                        s.declared_by
-                            .iter()
-                            .map(|c| Value::String(c.clone()))
-                            .collect(),
-                    ),
-                );
-                Value::Object(m)
+                JsonObj::new()
+                    .with("name", s.name.clone())
+                    .with("checkout_path", s.checkout_path.clone())
+                    .with("repo", s.repo.clone())
+                    .with("required", s.required)
+                    .with("declared_by", s.declared_by.clone())
+                    .into()
             })
             .collect();
-        root.insert("siblings".to_string(), Value::Array(siblings_arr));
 
-        let extensions_arr = self
+        let extensions_arr: Vec<JsonValue> = self
             .extensions
             .iter()
             .map(|e| {
-                let mut m = BTreeMap::new();
-                m.insert("name".to_string(), Value::String(e.name.clone()));
-                m.insert(
-                    "checkout_path".to_string(),
-                    Value::String(e.checkout_path.clone()),
-                );
-                m.insert("repo".to_string(), Value::String(e.repo.clone()));
-                m.insert(
-                    "wired_in_workspace".to_string(),
-                    Value::Bool(e.wired_in_workspace),
-                );
-                m.insert(
-                    "declared_by".to_string(),
-                    Value::Array(
-                        e.declared_by
-                            .iter()
-                            .map(|c| Value::String(c.clone()))
-                            .collect(),
-                    ),
-                );
-                Value::Object(m)
+                JsonObj::new()
+                    .with("name", e.name.clone())
+                    .with("checkout_path", e.checkout_path.clone())
+                    .with("repo", e.repo.clone())
+                    .with("wired_in_workspace", e.wired_in_workspace)
+                    .with("declared_by", e.declared_by.clone())
+                    .into()
             })
             .collect();
-        root.insert("extensions".to_string(), Value::Array(extensions_arr));
 
-        let mut backends_obj = BTreeMap::new();
-        backends_obj.insert(
-            "total_methods".to_string(),
-            Value::Int(self.total_backend_methods as i64),
-        );
-        backends_obj.insert(
-            "refusing_trait_defaults".to_string(),
-            Value::Array(
-                self.refusing_trait_defaults
-                    .iter()
-                    .map(|m| Value::String(m.clone()))
-                    .collect(),
-            ),
-        );
-
-        let mut by_name = BTreeMap::new();
+        let mut by_name = JsonObj::new();
         for b in &self.backends {
-            let mut bm = BTreeMap::new();
-            bm.insert("crate".to_string(), Value::String(b.crate_name.clone()));
-            bm.insert("implemented".to_string(), Value::Int(b.implemented as i64));
-            bm.insert(
-                "trait_defaults".to_string(),
-                Value::Array(
-                    b.trait_defaults
-                        .iter()
-                        .map(|m| Value::String(m.clone()))
-                        .collect(),
-                ),
-            );
-            bm.insert(
-                "refusing_defaults".to_string(),
-                Value::Array(
-                    b.refusing_defaults
-                        .iter()
-                        .map(|m| Value::String(m.clone()))
-                        .collect(),
-                ),
-            );
-            by_name.insert(b.name.clone(), Value::Object(bm));
+            let bm = JsonObj::new()
+                .with("crate", b.crate_name.clone())
+                .with("implemented", b.implemented)
+                .with("trait_defaults", b.trait_defaults.clone())
+                .with("refusing_defaults", b.refusing_defaults.clone());
+            by_name.push(&b.name, bm);
         }
-        backends_obj.insert("implementations".to_string(), Value::Object(by_name));
-        root.insert("backends".to_string(), Value::Object(backends_obj));
 
-        let mut attn = BTreeMap::new();
-        attn.insert(
-            "metal_causal_max_head_dim".to_string(),
-            Value::Int(i64::from(self.attention.metal_causal_max_head_dim)),
-        );
-        attn.insert(
-            "metal_general_max_head_dim".to_string(),
-            Value::Int(i64::from(self.attention.metal_general_max_head_dim)),
-        );
-        attn.insert(
-            "wgpu_max_head_dim".to_string(),
-            Value::Int(i64::from(self.attention.wgpu_max_head_dim)),
-        );
-        attn.insert(
-            "gqa_training_supported".to_string(),
-            Value::Bool(self.attention.gqa_training_supported),
-        );
-        root.insert("attention".to_string(), Value::Object(attn));
+        let backends_obj = JsonObj::new()
+            .with("total_methods", self.total_backend_methods)
+            .with(
+                "refusing_trait_defaults",
+                self.refusing_trait_defaults.clone(),
+            )
+            .with("implementations", by_name);
 
-        Value::Object(root)
+        let attn = JsonObj::new()
+            .with(
+                "metal_causal_max_head_dim",
+                self.attention.metal_causal_max_head_dim,
+            )
+            .with(
+                "metal_general_max_head_dim",
+                self.attention.metal_general_max_head_dim,
+            )
+            .with("wgpu_max_head_dim", self.attention.wgpu_max_head_dim)
+            .with(
+                "gqa_training_supported",
+                self.attention.gqa_training_supported,
+            );
+
+        JsonObj::new()
+            .with("schema_version", self.schema_version)
+            .with("siblings", siblings_arr)
+            .with("extensions", extensions_arr)
+            .with("backends", backends_obj)
+            .with("attention", attn)
+            .into()
     }
 
     pub fn to_pretty_json(&self) -> String {
-        self.to_json_value().to_pretty_json()
+        json::to_pretty_json(&self.to_json_value())
     }
 }
 
@@ -322,10 +267,10 @@ pub fn parse_workspace_metadata(
     metadata_json: &str,
     repo_root: &Path,
 ) -> Result<(Vec<SiblingDep>, Vec<ExtensionInfo>), String> {
-    let root = json::parse(metadata_json)?;
+    let root = ojas_io::parse_json(metadata_json).map_err(|e| e.to_string())?;
     let packages = root
         .get("packages")
-        .and_then(Value::as_array)
+        .and_then(|v| v.as_array().ok())
         .ok_or_else(|| "cargo metadata missing `packages` array".to_string())?;
 
     let mut external_deps: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
@@ -334,22 +279,22 @@ pub fn parse_workspace_metadata(
     for pkg in packages {
         let pkg_name = pkg
             .get("name")
-            .and_then(Value::as_str)
+            .and_then(|v| v.as_str().ok())
             .ok_or_else(|| "package missing `name`".to_string())?;
         let deps = pkg
             .get("dependencies")
-            .and_then(Value::as_array)
+            .and_then(|v| v.as_array().ok())
             .ok_or_else(|| format!("package `{pkg_name}` missing `dependencies`"))?;
 
         for dep in deps {
             let dep_name = dep
                 .get("name")
-                .and_then(Value::as_str)
+                .and_then(|v| v.as_str().ok())
                 .ok_or_else(|| format!("dependency in `{pkg_name}` missing `name`"))?;
             if dep_name == "sparsl" {
                 sparsl_declarers.insert(pkg_name.to_string());
             }
-            if let Some(dep_path_str) = dep.get("path").and_then(Value::as_str) {
+            if let Some(dep_path_str) = dep.get("path").and_then(|v| v.as_str().ok()) {
                 let dep_path = normalize_path(Path::new(dep_path_str));
                 let norm_root = normalize_path(repo_root);
                 if !dep_path.starts_with(&norm_root) {

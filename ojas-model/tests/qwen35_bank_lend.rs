@@ -174,6 +174,23 @@ fn on_cpu_the_scan_lends_in_place_and_reads_back_nothing() {
 }
 
 #[test]
+fn on_cpu_sq_norm_lends_in_place_and_reads_back_nothing() {
+    let backend = cpu();
+    let grads = &cases()[0];
+    let bank = bank_of(&backend, grads);
+    let budget = backend.budget().clone();
+    let (lends, readbacks) = (budget.host_lends(), budget.device_readbacks());
+    let norm = bank.sq_norm(&backend).unwrap();
+    assert!(norm.is_finite());
+    let stored = grads
+        .iter()
+        .filter(|g| matches!(g, Grad::Values(_)))
+        .count();
+    assert_eq!(budget.host_lends().0 - lends.0, stored as u64);
+    assert_eq!(budget.device_readbacks(), readbacks);
+}
+
+#[test]
 fn an_empty_slot_is_unfilled_after_the_stored_entries_are_read() {
     let backend = cpu();
     let entries = (0..4)

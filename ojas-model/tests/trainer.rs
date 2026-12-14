@@ -319,7 +319,7 @@ fn an_optimizer_or_sync_fault_poisons_and_later_steps_refuse() {
         ("muon_ns5_step", 1),
         ("adamw_step", 0),
         ("sync", 0),
-        ("download", 0),
+        ("lend_host", 0),
     ] {
         let (_tmp, mut t) = trainer(Probe::new(exact(1 << 30)), config(1));
         assert_eq!(t.poison_cause(), None, "{op}");

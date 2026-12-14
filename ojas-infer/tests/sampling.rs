@@ -706,7 +706,7 @@ fn partial_select_keeps_the_full_sort_order_at_qwen_vocab() {
         ] {
             for s in 0..6 {
                 let mut a = SplitMix64::new(s);
-                let mut b = a.clone();
+                let mut b = a;
                 assert_eq!(
                     sample_token(&row, &c, &mut a).unwrap(),
                     full_sort_oracle(&row, &c, &mut b),
@@ -850,4 +850,100 @@ fn argmax_rows_default_and_greedy_feedback_on_the_cpu() {
     let len = dec.len();
     dec.forward(&[*want.last().unwrap()]).unwrap();
     assert_eq!(dec.len(), len + 1);
+}
+
+#[test]
+fn device_decoder_sample_step_matches_generate_and_reuses_pending_token() {
+    let budget = Budget::new(1 << 24);
+    let (c, w) = weights(&budget);
+    let prompt = [3u32, 9, 14];
+    let n = 8usize;
+
+    for (label, sampling, seed, expect_zero_step_uploads) in [
+        ("greedy", cfg(0.0, None, None), 0u64, true),
+        ("top_k_1", cfg(0.7, Some(1), None), 11u64, true),
+        ("top_k_5", cfg(0.9, Some(5), None), 42u64, false),
+        ("top_p", cfg(0.8, None, Some(0.9)), 99u64, false),
+        ("full", cfg(1.0, None, None), 123u64, false),
+    ] {
+        let cpu1 = CpuBackend::new(Budget::new(1 << 26)).with_numerics(Numerics::Exact);
+        let mut batch = DeviceDecoder::new(cpu1, &c, &w, c.max_seq).unwrap();
+        let want = batch
+            .generate(&prompt, &gen_cfg(sampling.clone(), seed, n, &[]))
+            .unwrap();
+
+        let cpu2 = CpuBackend::new(Budget::new(1 << 26)).with_numerics(Numerics::Exact);
+        let mut stepped = DeviceDecoder::new(cpu2, &c, &w, c.max_seq).unwrap();
+        let mut rng = SplitMix64::new(seed);
+        let before = stepped.traffic();
+        let mut got = Vec::with_capacity(n);
+        let mut tok = stepped.sample_step(&prompt, &sampling, &mut rng).unwrap();
+        assert_eq!(stepped.len(), prompt.len());
+        got.push(tok);
+        for step_idx in 1..n {
+            tok = stepped.sample_step(&[tok], &sampling, &mut rng).unwrap();
+            assert_eq!(stepped.len(), prompt.len() + step_idx);
+            got.push(tok);
+        }
+        assert_eq!(got, want, "{label}: sample_step differed from generate");
+        let after = stepped.traffic();
+        if expect_zero_step_uploads {
+            assert_eq!(
+                after.uploads - before.uploads,
+                1,
+                "{label}: pending device token should avoid per-step uploads"
+            );
+        }
+    }
+
+    // greedy_step matches greedy_decode with one prompt upload and zero step uploads.
+    let cpu = CpuBackend::new(Budget::new(1 << 26)).with_numerics(Numerics::Exact);
+    let mut gdec = DeviceDecoder::new(cpu, &c, &w, c.max_seq).unwrap();
+    let cpu_ref = CpuBackend::new(Budget::new(1 << 26)).with_numerics(Numerics::Exact);
+    let mut gref = DeviceDecoder::new(cpu_ref, &c, &w, c.max_seq).unwrap();
+    let want_greedy = gref.greedy_decode(&prompt, n).unwrap();
+    let before = gdec.traffic();
+    let mut got_greedy = Vec::with_capacity(n);
+    let mut tok = gdec.greedy_step(&prompt).unwrap();
+    got_greedy.push(tok);
+    for _ in 1..n {
+        tok = gdec.greedy_step(&[tok]).unwrap();
+        got_greedy.push(tok);
+    }
+    assert_eq!(got_greedy, want_greedy);
+    assert_eq!(gdec.traffic().uploads - before.uploads, 1);
+
+    // Out-of-vocab and capacity refusals leave len() and rng untouched.
+    let cpu = CpuBackend::new(Budget::new(1 << 26)).with_numerics(Numerics::Exact);
+    let mut small = DeviceDecoder::new(cpu, &c, &w, 4).unwrap();
+    let sampling = cfg(0.9, Some(4), None);
+    let mut rng = SplitMix64::new(7);
+    let first = small.sample_step(&[1, 2], &sampling, &mut rng).unwrap();
+    assert_eq!(small.len(), 2);
+    let rng_snapshot = rng;
+    assert!(matches!(
+        small.sample_step(&[c.vocab as u32], &sampling, &mut rng),
+        Err(OjasError::OutOfRange { .. })
+    ));
+    assert_eq!(small.len(), 2);
+    assert!(matches!(
+        small.sample_step(&[1, 2, 3], &sampling, &mut rng),
+        Err(OjasError::CapacityExceeded { .. })
+    ));
+    assert_eq!(small.len(), 2);
+    assert!(matches!(
+        small.sample_step(&[], &sampling, &mut rng),
+        Err(OjasError::Shape { .. })
+    ));
+    assert_eq!(small.len(), 2);
+    let mut rng_check = rng_snapshot;
+    assert_eq!(rng.next_f64(), rng_check.next_f64());
+
+    // Truncate and reset allow clean continuation.
+    let _ = small.sample_step(&[first], &sampling, &mut rng).unwrap();
+    assert_eq!(small.len(), 3);
+    small.truncate(2).unwrap();
+    assert_eq!(small.len(), 2);
+    small.reset();
+    assert_eq!(small.len(), 0);
 }
