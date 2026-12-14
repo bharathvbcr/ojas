@@ -147,6 +147,7 @@
 <p class="ref-nav-cat">Crates</p>
 <ul>
 <li><a href="readme.html">Project README</a></li>
+<li><a href="crate-ojas.html">ojas</a></li>
 <li><a href="crate-ojas-autograd.html">ojas-autograd</a></li>
 <li><a href="crate-ojas-capi.html">ojas-capi</a></li>
 <li><a href="crate-ojas-cluster.html">ojas-cluster</a></li>
@@ -161,9 +162,11 @@
 <li><a href="crate-ojas-kernels.html">ojas-kernels</a></li>
 <li><a href="crate-ojas-metal.html">ojas-metal</a></li>
 <li><a href="crate-ojas-model.html">ojas-model</a></li>
+<li><a href="crate-ojas-nn.html">ojas-nn</a></li>
 <li><a href="crate-ojas-oracle.html">ojas-oracle</a></li>
 <li><a href="crate-ojas-qwen35.html">ojas-qwen35</a></li>
 <li><a href="crate-ojas-simd.html">ojas-simd</a></li>
+<li><a href="crate-ojas-train.html">ojas-train</a></li>
 <li><a href="crate-ojas-wgpu.html">ojas-wgpu</a></li>
 </ul>
 </nav>
@@ -444,6 +447,8 @@
 <tr><td><code>cross_entropy_mean_forward</code></td><td><code>BackendModule</code></td><td>Implemented</td><td>Partial: device-produced ids (<code>Ids::Below</code>) with an ignore index below their bound are <code>Unsupported</code> (<code>ojas-metal/src/backend.rs:1186-1193</code>, via <code>ce</code>, <code>:4724</code>)</td><td>Partial: a U32 tensor not created by <code>WgpuBackend::upload</code> is <code>Unsupported</code> (<code>ojas-wgpu/src/backend.rs:744</code>, via <code>ce_targets</code>, <code>:1791</code>)</td></tr>
 <tr><td><code>cross_entropy_mean_backward</code></td><td><code>BackendModule</code></td><td>Implemented</td><td>Partial: device-produced ids (<code>Ids::Below</code>) with an ignore index below their bound are <code>Unsupported</code> (<code>ojas-metal/src/backend.rs:1186-1193</code>, via <code>ce</code>, <code>:4724</code>)</td><td>Partial: a U32 tensor not created by <code>WgpuBackend::upload</code> is <code>Unsupported</code> (<code>ojas-wgpu/src/backend.rs:744</code>, via <code>ce_targets</code>, <code>:1791</code>)</td></tr>
 <tr><td><code>adamw_step</code></td><td><code>BackendModule</code></td><td>Implemented</td><td>Implemented</td><td>Implemented</td></tr>
+<tr><td><code>adamw_step_batch</code></td><td><code>BackendModule</code></td><td>Implemented</td><td>Implemented</td><td>Implemented</td></tr>
+<tr><td><code>capabilities</code></td><td><code>BackendCore</code></td><td>Implemented</td><td>Implemented</td><td>Implemented</td></tr>
 <tr><td><code>muon_ns5_step</code></td><td><code>BackendModule</code></td><td>Implemented</td><td>Implemented</td><td>Implemented</td></tr>
 <tr><td><code>linear_cross_entropy_mean</code></td><td><code>BackendModule</code></td><td>Implemented</td><td>Partial: device-produced ids (<code>Ids::Below</code>) with an ignore index below their bound are <code>Unsupported</code> (<code>ojas-metal/src/backend.rs:1186-1193</code>, via <code>:4764</code>)</td><td>Partial: a U32 tensor not created by <code>WgpuBackend::upload</code> is <code>Unsupported</code> (<code>ojas-wgpu/src/backend.rs:744</code>, via <code>:3647</code>)</td></tr>
 <tr><td><code>cached_attention_forward</code></td><td><code>BackendModule</code></td><td>Implemented</td><td>Implemented</td><td>Implemented</td></tr>

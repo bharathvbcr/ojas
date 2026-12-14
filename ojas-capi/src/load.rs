@@ -64,6 +64,7 @@ enum Want {
     NewOrDir,
 }
 
+/// Executes or returns resolve under root.
 pub fn resolve_under_root(root: &Path, raw: &str) -> Result<PathBuf, String> {
     resolve(root, raw, Want::File)
 }

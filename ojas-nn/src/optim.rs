@@ -26,7 +26,7 @@ pub const GRAD_ABS_LIMIT: f32 = 1.844_674_3e19;
 /// call [`Tape::clear`] so all tape clones of parameters are released.
 ///
 /// If a parameter was bound multiple times during the forward pass (e.g. tied
-/// weights), its gradients are summed via [`Backend::accumulate_grad`].
+/// weights), its gradients are summed via [`ojas_core::BackendFloat::accumulate_grad`].
 pub fn extract_grads_and_clear<B: Backend>(
     tape: &mut Tape<B>,
     params: &[Parameter],
@@ -310,13 +310,18 @@ impl<B: Backend> Optimizer<B> for AdamW<B> {
 /// Configuration for [`Sgd`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SgdConfig {
+    /// Lr (`lr`).
     pub lr: f32,
+    /// Momentum (`momentum`).
     pub momentum: f32,
+    /// Weight decay (`weight_decay`).
     pub weight_decay: f32,
+    /// Nesterov (`nesterov`).
     pub nesterov: bool,
 }
 
 impl SgdConfig {
+    /// Creates a new instance.
     pub fn new(lr: f32) -> Self {
         Self {
             lr,
@@ -358,6 +363,7 @@ pub struct Sgd<B: Backend> {
 }
 
 impl<B: Backend> Sgd<B> {
+    /// Creates a new instance.
     pub fn new(
         backend: &B,
         params: Vec<Parameter>,
@@ -475,6 +481,7 @@ pub struct Muon<B: Backend> {
 }
 
 impl<B: Backend> Muon<B> {
+    /// Creates a new instance.
     pub fn new(
         backend: &B,
         params: Vec<Parameter>,

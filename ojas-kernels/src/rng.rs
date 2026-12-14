@@ -11,6 +11,7 @@ pub struct SplitMix64 {
 }
 
 impl SplitMix64 {
+    /// Creates a new instance.
     pub const fn new(seed: u64) -> Self {
         Self { state: seed }
     }
@@ -25,6 +26,7 @@ impl SplitMix64 {
         self.state = state;
     }
 
+    /// Executes or returns next u64.
     pub fn next_u64(&mut self) -> u64 {
         self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
         let mut z = self.state;

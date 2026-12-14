@@ -16,6 +16,7 @@ pub const EVAL_WINDOWS: usize = 16;
 /// ids[s .. s + t + 1), the last id being only a target).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Schedule {
+    /// T (`t`).
     pub t: usize,
     /// Training windows available (one pass; no window is used twice).
     pub pool: usize,

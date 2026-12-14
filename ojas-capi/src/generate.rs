@@ -20,6 +20,7 @@ use crate::model::{on_model, Model};
 use crate::session;
 use crate::wire::{field, required, tag, Fields, Kind, Reader};
 
+/// Constant `GEN_LOGITS`.
 pub const GEN_LOGITS: u32 = 1;
 
 /// Argmax of `logits`.

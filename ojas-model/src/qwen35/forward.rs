@@ -43,9 +43,11 @@ const SWAP_TIME_HEADS: [usize; 4] = [0, 2, 1, 3];
 pub struct Qwen35Tables {
     /// `[len, rotary_dim]`.
     pub cos: Tensor,
+    /// Sin (`sin`).
     pub sin: Tensor,
     /// `[hidden]` and `[head_dim]` ones.
     pub ones_hidden: Tensor,
+    /// Ones head (`ones_head`).
     pub ones_head: Tensor,
 }
 
@@ -643,14 +645,17 @@ impl RightPadded {
         Self::new(lengths, seq)
     }
 
+    /// Executes or returns batch.
     pub fn batch(&self) -> usize {
         self.lengths.len()
     }
 
+    /// Executes or returns seq.
     pub fn seq(&self) -> usize {
         self.seq
     }
 
+    /// Executes or returns lengths.
     pub fn lengths(&self) -> &[usize] {
         &self.lengths
     }

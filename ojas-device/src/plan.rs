@@ -15,6 +15,7 @@ use ojas_core::CPU_THREAD_CEILING;
 /// What the caller will allow. The probe does not widen this.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResourcePolicy {
+    /// Caller budget bytes (`caller_budget_bytes`).
     pub caller_budget_bytes: u64,
     /// Defaults to `false` from [`ResourcePolicy::new`].
     pub allow_split: bool,
@@ -24,6 +25,7 @@ pub struct ResourcePolicy {
 }
 
 impl ResourcePolicy {
+    /// Creates a new instance.
     pub fn new(caller_budget_bytes: u64) -> Self {
         Self {
             caller_budget_bytes,
@@ -37,6 +39,7 @@ impl ResourcePolicy {
 ///
 /// A failed probe returns [`MemoryReport::Unknown`].
 pub trait MemoryProbe {
+    /// Executes or returns kind.
     fn kind(&self) -> Device;
     /// Memory the device may use: total device memory, or on unified
     /// memory the recommended working set.
@@ -79,7 +82,9 @@ pub struct ResourcePlan {
     /// Threads past which a memory-bound op stops getting faster. Unknown
     /// until [`ResourcePlan::with_bandwidth`] supplies a measurement.
     pub memory_bound_threads: MemoryReport,
+    /// Allow split (`allow_split`).
     pub allow_split: bool,
+    /// Devices (`devices`).
     pub devices: Vec<Device>,
     /// Parallel to [`ResourcePlan::devices`]. Missing probes stay unknown.
     pub device_memory: Vec<MemoryReport>,
@@ -105,11 +110,17 @@ pub struct ResourcePlan {
     /// [`ojas_core::Budget`] of `budget_bytes`, not one budget each: two
     /// budgets that each fit would add past the memory they share.
     pub shared_budget: bool,
+    /// Architecture (`architecture`).
     pub architecture: MemoryArchitecture,
+    /// Pressure (`pressure`).
     pub pressure: MemoryPressure,
+    /// Total bytes (`total_bytes`).
     pub total_bytes: MemoryReport,
+    /// Available bytes (`available_bytes`).
     pub available_bytes: MemoryReport,
+    /// Cgroup limit bytes (`cgroup_limit_bytes`).
     pub cgroup_limit_bytes: MemoryReport,
+    /// Cpu quota millis (`cpu_quota_millis`).
     pub cpu_quota_millis: MemoryReport,
     /// Cache sizes every core can rely on, for blocked kernels
     /// ([`crate::GemmBlocks::derive`]).

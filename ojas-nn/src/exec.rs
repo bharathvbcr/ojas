@@ -13,14 +13,17 @@ pub struct Eval<B: Backend> {
 }
 
 impl<B: Backend> Eval<B> {
+    /// Creates a new instance.
     pub fn new(backend: B) -> Self {
         Self { backend }
     }
 
+    /// Executes or returns backend.
     pub fn backend(&self) -> &B {
         &self.backend
     }
 
+    /// Executes or returns into backend.
     pub fn into_backend(self) -> B {
         self.backend
     }
@@ -39,7 +42,9 @@ impl<B: Backend> Eval<B> {
 /// Any [`crate::Module`] written against `Executor` runs identically in both
 /// modes; under `Numerics::Exact`, forward outputs are bit-identical.
 pub trait Executor {
+    /// Public item.
     type Value: Clone;
+    /// Public item.
     type Backend: Backend;
 
     /// `true` on [`Tape`] (training), `false` on [`Eval`] (inference).
@@ -61,14 +66,18 @@ pub trait Executor {
         input: Self::Value,
     ) -> Result<Self::Value, OjasError>;
 
+    /// Executes or returns linear.
     fn linear(&mut self, x: &Self::Value, weight: &Self::Value) -> Result<Self::Value, OjasError>;
+    /// Executes or returns linear bias.
     fn linear_bias(
         &mut self,
         x: &Self::Value,
         weight: &Self::Value,
         bias: &Self::Value,
     ) -> Result<Self::Value, OjasError>;
+    /// Executes or returns embedding.
     fn embedding(&mut self, table: &Self::Value, ids: &Tensor) -> Result<Self::Value, OjasError>;
+    /// Executes or returns layer norm.
     fn layer_norm(
         &mut self,
         x: &Self::Value,
@@ -76,12 +85,14 @@ pub trait Executor {
         bias: &Self::Value,
         eps: f32,
     ) -> Result<Self::Value, OjasError>;
+    /// Executes or returns rms norm.
     fn rms_norm(
         &mut self,
         x: &Self::Value,
         weight: &Self::Value,
         eps: f32,
     ) -> Result<Self::Value, OjasError>;
+    /// Executes or returns conv2d.
     fn conv2d(
         &mut self,
         x: &Self::Value,
@@ -90,6 +101,7 @@ pub trait Executor {
         params: Conv2dParams,
     ) -> Result<Self::Value, OjasError>;
     #[allow(clippy::too_many_arguments)]
+    /// Executes or returns batch norm2d.
     fn batch_norm2d(
         &mut self,
         x: &Self::Value,
@@ -100,6 +112,7 @@ pub trait Executor {
         momentum: f32,
         eps: f32,
     ) -> Result<Self::Value, OjasError>;
+    /// Executes or returns group norm.
     fn group_norm(
         &mut self,
         x: &Self::Value,
@@ -109,11 +122,17 @@ pub trait Executor {
         eps: f32,
     ) -> Result<Self::Value, OjasError>;
 
+    /// Executes or returns relu.
     fn relu(&mut self, x: &Self::Value) -> Result<Self::Value, OjasError>;
+    /// Executes or returns silu.
     fn silu(&mut self, x: &Self::Value) -> Result<Self::Value, OjasError>;
+    /// Executes or returns gelu.
     fn gelu(&mut self, x: &Self::Value) -> Result<Self::Value, OjasError>;
+    /// Executes or returns sigmoid.
     fn sigmoid(&mut self, x: &Self::Value) -> Result<Self::Value, OjasError>;
+    /// Executes or returns tanh.
     fn tanh(&mut self, x: &Self::Value) -> Result<Self::Value, OjasError>;
+    /// Executes or returns dropout.
     fn dropout(
         &mut self,
         x: &Self::Value,
@@ -122,15 +141,25 @@ pub trait Executor {
         stream: u64,
     ) -> Result<Self::Value, OjasError>;
 
+    /// Executes or returns add.
     fn add(&mut self, a: &Self::Value, b: &Self::Value) -> Result<Self::Value, OjasError>;
+    /// Executes or returns sub.
     fn sub(&mut self, a: &Self::Value, b: &Self::Value) -> Result<Self::Value, OjasError>;
+    /// Executes or returns mul.
     fn mul(&mut self, a: &Self::Value, b: &Self::Value) -> Result<Self::Value, OjasError>;
+    /// Executes or returns div.
     fn div(&mut self, a: &Self::Value, b: &Self::Value) -> Result<Self::Value, OjasError>;
+    /// Executes or returns pow.
     fn pow(&mut self, x: &Self::Value, exponent: f32) -> Result<Self::Value, OjasError>;
+    /// Executes or returns sqrt.
     fn sqrt(&mut self, x: &Self::Value) -> Result<Self::Value, OjasError>;
+    /// Executes or returns exp.
     fn exp(&mut self, x: &Self::Value) -> Result<Self::Value, OjasError>;
+    /// Executes or returns log.
     fn log(&mut self, x: &Self::Value) -> Result<Self::Value, OjasError>;
+    /// Executes or returns reshape.
     fn reshape(&mut self, x: &Self::Value, shape: &[usize]) -> Result<Self::Value, OjasError>;
+    /// Executes or returns shape of.
     fn shape_of(&self, x: &Self::Value) -> Result<Vec<usize>, OjasError>;
 }
 

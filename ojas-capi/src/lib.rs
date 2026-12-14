@@ -11,6 +11,7 @@
 //! calls [`ojas_infer::argmax_token`] on the host for every device.
 
 #![forbid(unsafe_code)]
+#![deny(missing_docs)]
 
 mod engine;
 mod external;
@@ -196,6 +197,7 @@ pub(crate) fn device_error(context: &str, err: &ojas_device::DeviceError) -> Str
     }
 }
 
+/// Constant `SESSION_CAP`.
 pub const SESSION_CAP: usize = session::SESSION_CAP;
 
 #[cfg(test)]

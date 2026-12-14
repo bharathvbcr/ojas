@@ -313,6 +313,8 @@ Three limits are not repeated per row, so a row that hits only these is still Im
 | `cross_entropy_mean_forward` | `BackendModule` | Implemented | Partial: device-produced ids (`Ids::Below`) with an ignore index below their bound are `Unsupported` (`ojas-metal/src/backend.rs:1186-1193`, via `ce`, `:4724`) | Partial: a U32 tensor not created by `WgpuBackend::upload` is `Unsupported` (`ojas-wgpu/src/backend.rs:744`, via `ce_targets`, `:1791`) |
 | `cross_entropy_mean_backward` | `BackendModule` | Implemented | Partial: device-produced ids (`Ids::Below`) with an ignore index below their bound are `Unsupported` (`ojas-metal/src/backend.rs:1186-1193`, via `ce`, `:4724`) | Partial: a U32 tensor not created by `WgpuBackend::upload` is `Unsupported` (`ojas-wgpu/src/backend.rs:744`, via `ce_targets`, `:1791`) |
 | `adamw_step` | `BackendModule` | Implemented | Implemented | Implemented |
+| `adamw_step_batch` | `BackendModule` | Implemented | Implemented | Implemented |
+| `capabilities` | `BackendCore` | Implemented | Implemented | Implemented |
 | `muon_ns5_step` | `BackendModule` | Implemented | Implemented | Implemented |
 | `linear_cross_entropy_mean` | `BackendModule` | Implemented | Partial: device-produced ids (`Ids::Below`) with an ignore index below their bound are `Unsupported` (`ojas-metal/src/backend.rs:1186-1193`, via `:4764`) | Partial: a U32 tensor not created by `WgpuBackend::upload` is `Unsupported` (`ojas-wgpu/src/backend.rs:744`, via `:3647`) |
 | `cached_attention_forward` | `BackendModule` | Implemented | Implemented | Implemented |

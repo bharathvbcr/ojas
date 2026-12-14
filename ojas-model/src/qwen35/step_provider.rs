@@ -199,14 +199,18 @@ impl Default for GraphCaptureConfig {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum StepExecutionPolicy {
     #[default]
+    /// `Eager` variant (eager).
     Eager,
+    /// `GraphCapture` variant (graph capture).
     GraphCapture(GraphCaptureConfig),
 }
 
 /// Fixed shape signature for a captured forward+backward micro-batch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct GraphStepShape {
+    /// Seq len (`seq_len`).
     pub seq_len: usize,
+    /// Supervised rows (`supervised_rows`).
     pub supervised_rows: usize,
 }
 
@@ -262,6 +266,7 @@ impl<B> Default for DeviceHooks<B> {
 /// policy.
 #[derive(Clone, Debug)]
 pub struct OpenConfig {
+    /// Spec (`spec`).
     pub spec: Qwen35Spec,
     /// The Hugging Face tensor prefix (`"model."`, or `"model.language_model."`).
     pub prefix: String,
@@ -282,7 +287,9 @@ pub struct OpenConfig {
     pub table: DType,
     /// The widest sequence in tokens: the tables are built for it.
     pub widest: usize,
+    /// Chunk (`chunk`).
     pub chunk: CeChunk,
+    /// Activations (`activations`).
     pub activations: ActivationCheckpoint,
 }
 
@@ -311,6 +318,7 @@ pub enum BaseStorageKind {
 /// What a provider's frozen base holds, for the run summary.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BaseReport {
+    /// Storage (`storage`).
     pub storage: BaseStorageKind,
     /// The code width of the packed weights; `None` for a dense base.
     pub bits: Option<u32>,
@@ -943,9 +951,13 @@ impl DryRows {
 /// above what was live when it began (a refused pass's peak is where it stopped).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RowFit {
+    /// Width (`width`).
     pub width: usize,
+    /// Rows (`rows`).
     pub rows: usize,
+    /// Fits (`fits`).
     pub fits: bool,
+    /// Peak bytes (`peak_bytes`).
     pub peak_bytes: u64,
     /// The child budget's cap: the pre-flight's cap less what was live.
     pub room_bytes: u64,
@@ -1381,6 +1393,7 @@ impl<B: Backend> TapeStepProvider<B> {
         })
     }
 
+    /// Executes or returns backend.
     pub fn backend(&self) -> &B {
         &self.backend
     }
@@ -1581,6 +1594,7 @@ impl<B: Backend> TapeStepProvider<B> {
         &self.bank
     }
 
+    /// Executes or returns bank mut.
     pub fn bank_mut(&mut self) -> &mut AdapterBank {
         &mut self.bank
     }

@@ -440,7 +440,8 @@ Per-crate counts are from the run of <!--count:crates.date-->2026-12-05<!--/coun
 | [`ojas-metal`](ojas-metal) | Apple Silicon Metal backend | `MetalBackend` (<!--cap:backend.metal.implemented-->120<!--/cap--> of <!--cap:backend.total-->149<!--/cap--> `Backend` methods; tiled attention, D ≤ <!--cap:attention.metal_causal_max_head_dim-->512<!--/cap--> causal forward and D ≤ <!--cap:attention.metal_general_max_head_dim-->256<!--/cap--> otherwise, grouped-query; opt-in `with_bf16_accumulation`; deferred faults; training step) | <!--count:crate.ojas-metal-->855 passed, 24 ignored<!--/count--> |
 | [`ojas-wgpu`](ojas-wgpu) | Portable WGSL backend | `WgpuBackend` (device-resident WGSL compute; Muon NS5; named first fault; linear CE) | <!--count:crate.ojas-wgpu-->351 passed, 7 ignored<!--/count--> |
 | [`ojas-kernels`](ojas-kernels) | Shared kernel geometry & sources | Launch geometry, kernel source, NaN-safe parity harness | <!--count:crate.ojas-kernels-->18 passed<!--/count--> |
-| [`ojas-autograd`](ojas-autograd) | Reverse-mode tape & gradcheck | `Tape`, `Var`, `backward_seeded`, `take_grad`, fused head, `central_diff` (f64 oracle) | <!--count:crate.ojas-autograd-->228 passed, 1 ignored<!--/count--> |
+| [`ojas-autograd`](ojas-autograd) | Reverse-mode tape & gradcheck | `Tape`, `Var`, `Grad`, `backward_seeded`, `take_grad`, fused head, `central_diff` (f64 oracle) | <!--count:crate.ojas-autograd-->228 passed, 1 ignored<!--/count--> |
+| [`ojas-nn`](ojas-nn) | Composable neural-network modules & stateful optimizers | `Module`, `Linear`, `Conv2d`, `RmsNorm`, `LayerNorm`, `GroupNorm`, `BatchNorm2d`, `Sequential`, `ParamStore`, `AdamW`, `Muon`, `Sgd`, `Trainer` | tested in workspace suite |
 | [`ojas-model`](ojas-model) | The nanolab GPT, written once | `ModelSpec`, `param_table`, `init_params`, `Graph`, `Eval`, `block`, `Trainer` (`save`, `resume_from`, preflight room checks, step peak tracking) | <!--count:crate.ojas-model-->595 passed, 8 ignored<!--/count--> |
 | [`ojas-io`](ojas-io) | Formats & serialization | Streaming safetensors (F32/BF16/F16/I64/U16), Checkpoint v1, `replace_dir_with` | <!--count:crate.ojas-io-->231 passed<!--/count--> |
 | [`ojas-data`](ojas-data) | Dataset ingestion & tokenization | Token bins (u16/u32), seeded resumable batch sampler, GPT-2 BPE, counter-based RNG | <!--count:crate.ojas-data-->92 passed, 4 ignored<!--/count--> |
@@ -454,8 +455,11 @@ Per-crate counts are from the run of <!--count:crates.date-->2026-12-05<!--/coun
 | [`ojas-device`](ojas-device) | Device kinds, system profile & resource planning | `Device`, `probe_system` (memory, CPU clusters, caches, unified memory, pressure), `measure_bandwidth` (bounded 2 shared buffers, row-split copy), `ResourcePolicy`, `ResourcePlan`, `GemmBlocks` | <!--count:crate.ojas-device-->86 passed<!--/count--> |
 | [`ojas-oracle`](ojas-oracle) | Mathematical fixtures | IEEE-754 f64 oracle data fixtures | <!--count:crate.ojas-oracle-->258 passed, 14 ignored<!--/count--> |
 | [`ojas-hip`](ojas-hip) | HIP probe | Copy probe behind feature `hip`; no kernel; not a `Backend` | <!--count:crate.ojas-hip-->13 passed (feature off)<!--/count--> |
+| [`ojas`](ojas) | Umbrella facade crate | Re-exports `ojas-core`, `ojas-cpu`, `ojas-autograd`, `ojas-nn`, `ojas-model`, `ojas-data`, `ojas-io`, and `ojas-infer` behind feature flags | tested in workspace suite |
+| [`ojas-test-support`](ojas-test-support) | Shared workspace test helpers | Common fixtures and test utilities | test support crate |
+| [`xtask`](xtask) | Workspace maintenance CLI | `doc-parity` (capabilities/counts/op-coverage/snippet gates) | CLI binary |
 
-The dropped scaffold crates `ojas-nn`, `ojas-optim` and `ojas-engine` are gone; the model layer lives in `ojas-model`.
+All 23 workspace members from `Cargo.toml` are listed above. The old scaffold crates `ojas-optim` and `ojas-engine` are gone; composable modules and optimizers live in `ojas-nn`, and full model architectures and trainers live in `ojas-model`.
 
 ---
 

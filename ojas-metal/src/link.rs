@@ -222,13 +222,18 @@ impl Waits {
 /// addition to its route.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct UploadCounts {
+    /// Inline (`inline`).
     pub inline: (u64, u64),
+    /// Mapped write (`mapped_write`).
     pub mapped_write: (u64, u64),
+    /// Fresh ids (`fresh_ids`).
     pub fresh_ids: (u64, u64),
+    /// Adopted (`adopted`).
     pub adopted: (u64, u64),
     /// Written once by a source (`ojas_core::upload_from`) into the new
     /// buffer: nothing copied from a host tensor.
     pub sourced: (u64, u64),
+    /// Id snapshots (`id_snapshots`).
     pub id_snapshots: (u64, u64),
 }
 
@@ -266,20 +271,32 @@ impl UploadCounts {
 /// wait and is not counted.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WaitCounts {
+    /// Upload (`upload`).
     pub upload: u64,
+    /// Read (`read`).
     pub read: u64,
+    /// Sync (`sync`).
     pub sync: u64,
+    /// Clip norm (`clip_norm`).
     pub clip_norm: u64,
+    /// Mem cap (`mem_cap`).
     pub mem_cap: u64,
+    /// Working set (`working_set`).
     pub working_set: u64,
+    /// Slab full (`slab_full`).
     pub slab_full: u64,
+    /// Fault ring (`fault_ring`).
     pub fault_ring: u64,
+    /// Recycle (`recycle`).
     pub recycle: u64,
+    /// Freed (`freed`).
     pub freed: u64,
+    /// Lend (`lend`).
     pub lend: u64,
 }
 
 impl WaitCounts {
+    /// Executes or returns total.
     pub fn total(&self) -> u64 {
         self.upload
             + self.read
@@ -695,8 +712,11 @@ pub(crate) struct AxisTable {
 /// a backend opens, unless `OJAS_METAL_CONV2D_TENSOROPS` is `f32` or `f16`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Conv2dTensorOps {
+    /// `Off` variant (off).
     Off,
+    /// `F32` variant (f32).
     F32,
+    /// `F16` variant (f16).
     F16,
 }
 

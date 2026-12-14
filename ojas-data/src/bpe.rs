@@ -41,6 +41,7 @@ pub const TIKTOKEN_GPT2_BYTE_IDENTITY: &str = "verified-20-strings";
 pub const ENDOFTEXT: &str = "<|endoftext|>";
 
 #[derive(Clone, Debug)]
+/// Struct `Bpe`.
 pub struct Bpe {
     tokens: Vec<String>,
     encoder: BTreeMap<String, u32>,
@@ -100,12 +101,14 @@ struct MergeScratch {
     heap: BinaryHeap<Reverse<(u32, u32)>>,
 }
 
+/// Struct `BpeBuilder`.
 pub struct BpeBuilder {
     tokens: BTreeMap<u32, String>,
     merges: Vec<(u32, u32, u32, u32)>,
 }
 
 impl BpeBuilder {
+    /// Creates a new instance.
     pub fn new() -> Self {
         Self {
             tokens: BTreeMap::new(),
@@ -113,6 +116,7 @@ impl BpeBuilder {
         }
     }
 
+    /// Executes or returns token.
     pub fn token(mut self, id: u32, piece: &str) -> Result<Self, DataError> {
         if piece.is_empty() {
             return Err(DataError::new("empty BPE piece"));
@@ -136,6 +140,7 @@ impl BpeBuilder {
         Ok(self)
     }
 
+    /// Executes or returns build.
     pub fn build(self) -> Result<Bpe, DataError> {
         if self.tokens.is_empty() {
             return Err(DataError::new("BPE vocabulary is empty"));
@@ -585,6 +590,7 @@ fn whitespace_token_end(text: &str, i: usize) -> Option<usize> {
 /// Files above this size are refused before the bytes are read into a `String`.
 pub const HF_TEXT_CAP: u64 = 32 * 1024 * 1024;
 
+/// Executes or returns load hf gpt2.
 pub fn load_hf_gpt2(vocab_json: &Path, merges_txt: &Path) -> Result<Bpe, DataError> {
     let vocab = read_capped(vocab_json)?;
     let merges = read_capped(merges_txt)?;
