@@ -38,6 +38,32 @@ const REFUSED_ON_WGPU_UNTIL_IMPLEMENTED: &[&str] = &[
     "l1_loss_backward",
     "huber_loss_forward",
     "huber_loss_backward",
+    "broadcast_sub_forward",
+    "broadcast_sub_backward",
+    "broadcast_div_forward",
+    "broadcast_div_backward",
+    "abs_forward",
+    "abs_backward",
+    "neg_forward",
+    "neg_backward",
+    "clamp_forward",
+    "clamp_backward",
+    "reduce_max",
+    "reduce_max_backward",
+    "reduce_min",
+    "reduce_min_backward",
+    "log_softmax_forward",
+    "log_softmax_backward",
+    "matmul_forward",
+    "matmul_backward",
+    "bce_loss_forward",
+    "bce_loss_backward",
+    "bce_with_logits_forward",
+    "bce_with_logits_backward",
+    "kl_div_forward",
+    "kl_div_backward",
+    "nll_loss_forward",
+    "nll_loss_backward",
 ];
 
 fn dev(seed: u64, shape: &[usize]) -> Tensor {
@@ -577,6 +603,68 @@ fn every_sam_op_matches_cpu_on_wgpu() {
         unit(
             "huber_loss_backward",
             g.huber_loss_backward(&x, &p, 1.0).map(drop),
+        );
+        unit(
+            "broadcast_sub_forward",
+            g.broadcast_sub_forward(&x, &p).map(drop),
+        );
+        unit(
+            "broadcast_sub_backward",
+            g.broadcast_sub_backward(&x, &p, &x).map(drop),
+        );
+        unit(
+            "broadcast_div_forward",
+            g.broadcast_div_forward(&x, &p).map(drop),
+        );
+        unit(
+            "broadcast_div_backward",
+            g.broadcast_div_backward(&x, &p, &x).map(drop),
+        );
+        unit("abs_forward", g.abs_forward(&x).map(drop));
+        unit("abs_backward", g.abs_backward(&x, &p).map(drop));
+        unit("neg_forward", g.neg_forward(&x).map(drop));
+        unit("neg_backward", g.neg_backward(&x).map(drop));
+        unit("clamp_forward", g.clamp_forward(&x, -1.0, 1.0).map(drop));
+        unit(
+            "clamp_backward",
+            g.clamp_backward(&x, &p, -1.0, 1.0).map(drop),
+        );
+        unit("reduce_max", g.reduce_max(&x, 1).map(drop));
+        unit(
+            "reduce_max_backward",
+            g.reduce_max_backward(&x, &p, 1).map(drop),
+        );
+        unit("reduce_min", g.reduce_min(&x, 1).map(drop));
+        unit(
+            "reduce_min_backward",
+            g.reduce_min_backward(&x, &p, 1).map(drop),
+        );
+        unit("log_softmax_forward", g.log_softmax_forward(&x).map(drop));
+        unit(
+            "log_softmax_backward",
+            g.log_softmax_backward(&x, &p).map(drop),
+        );
+        unit("matmul_forward", g.matmul_forward(&x, &p).map(drop));
+        unit("matmul_backward", g.matmul_backward(&x, &p, &x).map(drop));
+        unit("bce_loss_forward", g.bce_loss_forward(&x, &p).map(drop));
+        unit("bce_loss_backward", g.bce_loss_backward(&x, &p).map(drop));
+        unit(
+            "bce_with_logits_forward",
+            g.bce_with_logits_forward(&x, &p).map(drop),
+        );
+        unit(
+            "bce_with_logits_backward",
+            g.bce_with_logits_backward(&x, &p).map(drop),
+        );
+        unit("kl_div_forward", g.kl_div_forward(&x, &p).map(drop));
+        unit("kl_div_backward", g.kl_div_backward(&x, &p).map(drop));
+        unit(
+            "nll_loss_forward",
+            g.nll_loss_forward(&x, &p, None).map(drop),
+        );
+        unit(
+            "nll_loss_backward",
+            g.nll_loss_backward(&x, &p, None).map(drop),
         );
     }
 

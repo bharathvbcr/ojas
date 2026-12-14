@@ -378,6 +378,58 @@ enum Rec {
         target: usize,
         delta: f32,
     },
+    BroadcastSub {
+        a: usize,
+        b: usize,
+    },
+    BroadcastDiv {
+        a: usize,
+        b: usize,
+    },
+    Abs {
+        x: usize,
+    },
+    Neg {
+        x: usize,
+    },
+    Clamp {
+        x: usize,
+        min: f32,
+        max: f32,
+    },
+    ReduceMax {
+        x: usize,
+        axis: usize,
+    },
+    ReduceMin {
+        x: usize,
+        axis: usize,
+    },
+    LogSoftmax {
+        x: usize,
+        out: usize,
+    },
+    Matmul {
+        a: usize,
+        b: usize,
+    },
+    BceLoss {
+        pred: usize,
+        target: usize,
+    },
+    BceWithLogits {
+        logits: usize,
+        target: usize,
+    },
+    KlDiv {
+        log_probs: usize,
+        targets: usize,
+    },
+    NllLoss {
+        log_probs: usize,
+        targets: Tensor,
+        ignore_index: Option<u32>,
+    },
     /// GroupNorm of `x` `[N, C, H, W]` into `groups` channel groups, with
     /// weight `w` and bias `b` `[C]`.
     GroupNorm {
@@ -803,6 +855,39 @@ impl Rec {
                 pred: m(pred),
                 target: m(target),
                 delta,
+            },
+            Rec::BroadcastSub { a, b } => Rec::BroadcastSub { a: m(a), b: m(b) },
+            Rec::BroadcastDiv { a, b } => Rec::BroadcastDiv { a: m(a), b: m(b) },
+            Rec::Abs { x } => Rec::Abs { x: m(x) },
+            Rec::Neg { x } => Rec::Neg { x: m(x) },
+            Rec::Clamp { x, min, max } => Rec::Clamp { x: m(x), min, max },
+            Rec::ReduceMax { x, axis } => Rec::ReduceMax { x: m(x), axis },
+            Rec::ReduceMin { x, axis } => Rec::ReduceMin { x: m(x), axis },
+            Rec::LogSoftmax { x, out } => Rec::LogSoftmax {
+                x: m(x),
+                out: m(out),
+            },
+            Rec::Matmul { a, b } => Rec::Matmul { a: m(a), b: m(b) },
+            Rec::BceLoss { pred, target } => Rec::BceLoss {
+                pred: m(pred),
+                target: m(target),
+            },
+            Rec::BceWithLogits { logits, target } => Rec::BceWithLogits {
+                logits: m(logits),
+                target: m(target),
+            },
+            Rec::KlDiv { log_probs, targets } => Rec::KlDiv {
+                log_probs: m(log_probs),
+                targets: m(targets),
+            },
+            Rec::NllLoss {
+                log_probs,
+                targets,
+                ignore_index,
+            } => Rec::NllLoss {
+                log_probs: m(log_probs),
+                targets,
+                ignore_index,
             },
         }
     }
@@ -1704,6 +1789,100 @@ impl<B: Backend> Tape<B> {
         })
     }
 
+    /// Broadcasted `a - b` ([`ojas_core::BackendFloat::broadcast_sub_forward`]).
+    pub fn broadcast_sub(&mut self, a: Var, b: Var) -> Result<Var, OjasError> {
+        let a = self.index(a, "Tape::broadcast_sub")?;
+        let b = self.index(b, "Tape::broadcast_sub")?;
+        self.record(Rec::BroadcastSub { a, b })
+    }
+
+    /// Broadcasted `a / b` ([`ojas_core::BackendFloat::broadcast_div_forward`]).
+    pub fn broadcast_div(&mut self, a: Var, b: Var) -> Result<Var, OjasError> {
+        let a = self.index(a, "Tape::broadcast_div")?;
+        let b = self.index(b, "Tape::broadcast_div")?;
+        self.record(Rec::BroadcastDiv { a, b })
+    }
+
+    /// Elementwise `|x|` ([`ojas_core::BackendFloat::abs_forward`]).
+    pub fn abs(&mut self, x: Var) -> Result<Var, OjasError> {
+        let x = self.index(x, "Tape::abs")?;
+        self.record(Rec::Abs { x })
+    }
+
+    /// Elementwise `-x` ([`ojas_core::BackendFloat::neg_forward`]).
+    pub fn neg(&mut self, x: Var) -> Result<Var, OjasError> {
+        let x = self.index(x, "Tape::neg")?;
+        self.record(Rec::Neg { x })
+    }
+
+    /// Elementwise `clamp(x, min, max)` ([`ojas_core::BackendFloat::clamp_forward`]).
+    pub fn clamp(&mut self, x: Var, min: f32, max: f32) -> Result<Var, OjasError> {
+        let x = self.index(x, "Tape::clamp")?;
+        self.record(Rec::Clamp { x, min, max })
+    }
+
+    /// Maximum of `x` over `axis`, removing it ([`ojas_core::BackendFloat::reduce_max`]).
+    pub fn reduce_max(&mut self, x: Var, axis: usize) -> Result<Var, OjasError> {
+        let x = self.index(x, "Tape::reduce_max")?;
+        self.record(Rec::ReduceMax { x, axis })
+    }
+
+    /// Minimum of `x` over `axis`, removing it ([`ojas_core::BackendFloat::reduce_min`]).
+    pub fn reduce_min(&mut self, x: Var, axis: usize) -> Result<Var, OjasError> {
+        let x = self.index(x, "Tape::reduce_min")?;
+        self.record(Rec::ReduceMin { x, axis })
+    }
+
+    /// Log-softmax over the last axis ([`ojas_core::BackendFloat::log_softmax_forward`]).
+    pub fn log_softmax(&mut self, x: Var) -> Result<Var, OjasError> {
+        let x = self.index(x, "Tape::log_softmax")?;
+        self.record(Rec::LogSoftmax { x, out: 0 })
+    }
+
+    /// General and batched matrix multiplication `a @ b` ([`ojas_core::BackendModule::matmul_forward`]).
+    pub fn matmul(&mut self, a: Var, b: Var) -> Result<Var, OjasError> {
+        let a = self.index(a, "Tape::matmul")?;
+        let b = self.index(b, "Tape::matmul")?;
+        self.record(Rec::Matmul { a, b })
+    }
+
+    /// Scalar `[1]` binary cross-entropy loss ([`ojas_core::BackendModule::bce_loss_forward`]).
+    pub fn bce_loss(&mut self, pred: Var, target: Var) -> Result<Var, OjasError> {
+        let pred = self.index(pred, "Tape::bce_loss")?;
+        let target = self.index(target, "Tape::bce_loss")?;
+        self.record(Rec::BceLoss { pred, target })
+    }
+
+    /// Scalar `[1]` fused binary cross-entropy with logits ([`ojas_core::BackendModule::bce_with_logits_forward`]).
+    pub fn bce_with_logits(&mut self, logits: Var, target: Var) -> Result<Var, OjasError> {
+        let logits = self.index(logits, "Tape::bce_with_logits")?;
+        let target = self.index(target, "Tape::bce_with_logits")?;
+        self.record(Rec::BceWithLogits { logits, target })
+    }
+
+    /// Scalar `[1]` Kullback-Leibler divergence loss ([`ojas_core::BackendModule::kl_div_forward`]).
+    pub fn kl_div(&mut self, log_probs: Var, targets: Var) -> Result<Var, OjasError> {
+        let log_probs = self.index(log_probs, "Tape::kl_div")?;
+        let targets = self.index(targets, "Tape::kl_div")?;
+        self.record(Rec::KlDiv { log_probs, targets })
+    }
+
+    /// Scalar `[1]` negative log-likelihood loss ([`ojas_core::BackendModule::nll_loss_forward`]).
+    pub fn nll_loss(
+        &mut self,
+        log_probs: Var,
+        targets: Tensor,
+        ignore_index: Option<u32>,
+    ) -> Result<Var, OjasError> {
+        let log_probs = self.index(log_probs, "Tape::nll_loss")?;
+        let targets = self.place(targets)?;
+        self.record(Rec::NllLoss {
+            log_probs,
+            targets,
+            ignore_index,
+        })
+    }
+
     /// The masked mean over time ([`ojas_core::BackendFloat::seq_mean_forward`]): `x`
     /// `[B, T, D]` and `U32` `key_lens` `[B]`, giving `[B, D]`. The lengths
     /// are a constant, placed on the backend like [`Tape::rope`]'s tables,
@@ -2385,6 +2564,40 @@ impl<B: Backend> Tape<B> {
                 target,
                 delta,
             } => (be.huber_loss_forward(&v[pred], &v[target], delta)?, rec),
+            Rec::BroadcastSub { a, b } => (be.broadcast_sub_forward(&v[a], &v[b])?, rec),
+            Rec::BroadcastDiv { a, b } => (be.broadcast_div_forward(&v[a], &v[b])?, rec),
+            Rec::Abs { x } => (be.abs_forward(&v[x])?, rec),
+            Rec::Neg { x } => (be.neg_forward(&v[x])?, rec),
+            Rec::Clamp { x, min, max } => (be.clamp_forward(&v[x], min, max)?, rec),
+            Rec::ReduceMax { x, axis } => (be.reduce_max(&v[x], axis)?, rec),
+            Rec::ReduceMin { x, axis } => (be.reduce_min(&v[x], axis)?, rec),
+            Rec::LogSoftmax { x, .. } => {
+                let y = be.log_softmax_forward(&v[x])?;
+                (y, Rec::LogSoftmax { x, out: v.len() })
+            }
+            Rec::Matmul { a, b } => (be.matmul_forward(&v[a], &v[b])?, rec),
+            Rec::BceLoss { pred, target } => (be.bce_loss_forward(&v[pred], &v[target])?, rec),
+            Rec::BceWithLogits { logits, target } => {
+                (be.bce_with_logits_forward(&v[logits], &v[target])?, rec)
+            }
+            Rec::KlDiv { log_probs, targets } => {
+                (be.kl_div_forward(&v[log_probs], &v[targets])?, rec)
+            }
+            Rec::NllLoss {
+                log_probs,
+                targets,
+                ignore_index,
+            } => {
+                let y = be.nll_loss_forward(&v[log_probs], &targets, ignore_index)?;
+                (
+                    y,
+                    Rec::NllLoss {
+                        log_probs,
+                        targets,
+                        ignore_index,
+                    },
+                )
+            }
             Rec::ReduceSum { x, axis, .. } => {
                 let y = be.reduce_sum(&v[x], axis)?;
                 let in_shape = v[x].shape().to_vec();
@@ -3246,6 +3459,91 @@ impl<B: Backend> Tape<B> {
                     self.acc(target, g_target)?;
                 }
                 self.acc(pred, scaled)
+            }
+            Rec::BroadcastSub { a, b } => {
+                let (av, bv) = (self.values[a].clone(), self.values[b].clone());
+                let (ga, gb) = self.backend.broadcast_sub_backward(&av, &bv, grad)?;
+                self.acc(a, ga)?;
+                self.acc(b, gb)
+            }
+            Rec::BroadcastDiv { a, b } => {
+                let (av, bv) = (self.values[a].clone(), self.values[b].clone());
+                let (ga, gb) = self.backend.broadcast_div_backward(&av, &bv, grad)?;
+                self.acc(a, ga)?;
+                self.acc(b, gb)
+            }
+            Rec::Abs { x } => {
+                let xv = self.values[x].clone();
+                let gx = self.backend.abs_backward(&xv, grad)?;
+                self.acc(x, gx)
+            }
+            Rec::Neg { x } => {
+                let gx = self.backend.neg_backward(grad)?;
+                self.acc(x, gx)
+            }
+            Rec::Clamp { x, min, max } => {
+                let xv = self.values[x].clone();
+                let gx = self.backend.clamp_backward(&xv, grad, min, max)?;
+                self.acc(x, gx)
+            }
+            Rec::ReduceMax { x, axis } => {
+                let xv = self.values[x].clone();
+                let gx = self.backend.reduce_max_backward(&xv, grad, axis)?;
+                self.acc(x, gx)
+            }
+            Rec::ReduceMin { x, axis } => {
+                let xv = self.values[x].clone();
+                let gx = self.backend.reduce_min_backward(&xv, grad, axis)?;
+                self.acc(x, gx)
+            }
+            Rec::LogSoftmax { x, out } => {
+                let yv = self.values[out].clone();
+                let gx = self.backend.log_softmax_backward(&yv, grad)?;
+                self.acc(x, gx)
+            }
+            Rec::Matmul { a, b } => {
+                let (av, bv) = (self.values[a].clone(), self.values[b].clone());
+                let (ga, gb) = self.backend.matmul_backward(&av, &bv, grad)?;
+                self.acc(a, ga)?;
+                self.acc(b, gb)
+            }
+            Rec::BceLoss { pred, target } => {
+                require_scalar(grad)?;
+                let raw = self
+                    .backend
+                    .bce_loss_backward(&self.values[pred], &self.values[target])?;
+                let scaled = self.scale_loss_grad(raw, grad, seed)?;
+                self.acc(pred, scaled)
+            }
+            Rec::BceWithLogits { logits, target } => {
+                require_scalar(grad)?;
+                let raw = self
+                    .backend
+                    .bce_with_logits_backward(&self.values[logits], &self.values[target])?;
+                let scaled = self.scale_loss_grad(raw, grad, seed)?;
+                self.acc(logits, scaled)
+            }
+            Rec::KlDiv { log_probs, targets } => {
+                require_scalar(grad)?;
+                let raw = self
+                    .backend
+                    .kl_div_backward(&self.values[log_probs], &self.values[targets])?;
+                let scaled = self.scale_loss_grad(raw, grad, seed)?;
+                self.acc(log_probs, scaled)
+            }
+            Rec::NllLoss {
+                log_probs,
+                targets,
+                ignore_index,
+            } => {
+                require_scalar(grad)?;
+                let raw = self.backend.nll_loss_backward(
+                    &self.values[log_probs],
+                    &targets,
+                    ignore_index,
+                )?;
+                let scaled = self.scale_loss_grad(raw, grad, seed)?;
+                self.acc(log_probs, scaled)
             }
             Rec::ReduceSum {
                 x,

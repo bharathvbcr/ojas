@@ -662,6 +662,114 @@ fn unimplemented_backend_returns_unsupported_for_all_new_ops() {
             "op index {idx} did not return OjasError::Unsupported: {res:?}"
         );
     }
+
+    let targets = Tensor::from_u32(&[0, 1], &[2], &budget).unwrap();
+    let new_results: [Result<(), OjasError>; 26] = [
+        stub.broadcast_sub_forward(&a, &b).map(|_| ()),
+        stub.broadcast_sub_backward(&a, &b, &g).map(|_| ()),
+        stub.broadcast_div_forward(&a, &b).map(|_| ()),
+        stub.broadcast_div_backward(&a, &b, &g).map(|_| ()),
+        stub.abs_forward(&a).map(|_| ()),
+        stub.abs_backward(&a, &g).map(|_| ()),
+        stub.neg_forward(&a).map(|_| ()),
+        stub.neg_backward(&g).map(|_| ()),
+        stub.clamp_forward(&a, -1.0, 1.0).map(|_| ()),
+        stub.clamp_backward(&a, &g, -1.0, 1.0).map(|_| ()),
+        stub.reduce_max(&a, 1).map(|_| ()),
+        stub.reduce_max_backward(&a, &g, 1).map(|_| ()),
+        stub.reduce_min(&a, 1).map(|_| ()),
+        stub.reduce_min_backward(&a, &g, 1).map(|_| ()),
+        stub.log_softmax_forward(&a).map(|_| ()),
+        stub.log_softmax_backward(&a, &g).map(|_| ()),
+        stub.matmul_forward(&a, &b).map(|_| ()),
+        stub.matmul_backward(&a, &b, &g).map(|_| ()),
+        stub.bce_loss_forward(&a, &b).map(|_| ()),
+        stub.bce_loss_backward(&a, &b).map(|_| ()),
+        stub.bce_with_logits_forward(&a, &b).map(|_| ()),
+        stub.bce_with_logits_backward(&a, &b).map(|_| ()),
+        stub.kl_div_forward(&a, &b).map(|_| ()),
+        stub.kl_div_backward(&a, &b).map(|_| ()),
+        stub.nll_loss_forward(&a, &targets, None).map(|_| ()),
+        stub.nll_loss_backward(&a, &targets, None).map(|_| ()),
+    ];
+
+    for (idx, res) in new_results.into_iter().enumerate() {
+        assert!(
+            matches!(res, Err(OjasError::Unsupported { .. })),
+            "new op index {idx} did not return OjasError::Unsupported: {res:?}"
+        );
+    }
+}
+
+#[test]
+fn executor_tape_and_eval_match_bit_for_bit_on_new_ops() {
+    use ojas_core::Numerics;
+    use ojas_nn::Executor;
+
+    let budget = Budget::new(16 << 20);
+    let backend = CpuBackend::new(budget.clone()).with_numerics(Numerics::Exact);
+
+    let a = Tensor::from_f32(&[0.2, 0.7, -0.4, 0.8, 0.3, -0.6], &[2, 3], &budget).unwrap();
+    let b = Tensor::from_f32(&[1.2, 0.5, 2.0], &[3], &budget).unwrap();
+    let m2 = Tensor::from_f32(&[0.5, -0.3, 0.8, 0.2, -0.6, 0.4], &[3, 2], &budget).unwrap();
+    let prob_p = Tensor::from_f32(&[0.2, 0.7, 0.4, 0.8, 0.3, 0.6], &[2, 3], &budget).unwrap();
+    let prob_t = Tensor::from_f32(&[0.1, 0.9, 0.5, 0.8, 0.2, 0.6], &[2, 3], &budget).unwrap();
+    let targets = Tensor::from_u32(&[2, 0], &[2], &budget).unwrap();
+
+    fn run<E: Executor>(
+        ex: &mut E,
+        a: &Tensor,
+        b: &Tensor,
+        m2: &Tensor,
+        prob_p: &Tensor,
+        prob_t: &Tensor,
+        targets: &Tensor,
+    ) -> Vec<E::Value> {
+        let va = ex.constant(a.clone()).unwrap();
+        let vb = ex.constant(b.clone()).unwrap();
+        let vm2 = ex.constant(m2.clone()).unwrap();
+        let vp = ex.constant(prob_p.clone()).unwrap();
+        let vt = ex.constant(prob_t.clone()).unwrap();
+        let lsm = ex.log_softmax(&va).unwrap();
+        vec![
+            ex.broadcast_sub(&va, &vb).unwrap(),
+            ex.broadcast_div(&va, &vb).unwrap(),
+            ex.abs(&va).unwrap(),
+            ex.neg(&va).unwrap(),
+            ex.clamp(&va, -0.5, 0.5).unwrap(),
+            ex.reduce_max(&va, 1).unwrap(),
+            ex.reduce_min(&va, 1).unwrap(),
+            lsm.clone(),
+            ex.matmul(&va, &vm2).unwrap(),
+            ex.bce_loss(&vp, &vt).unwrap(),
+            ex.bce_with_logits(&va, &vt).unwrap(),
+            ex.kl_div(&lsm, &vt).unwrap(),
+            ex.nll_loss(&lsm, targets, None).unwrap(),
+        ]
+    }
+
+    let mut tape = Tape::new(backend.clone());
+    let tape_vars = run(&mut tape, &a, &b, &m2, &prob_p, &prob_t, &targets);
+    let mut eval = Eval::new(backend);
+    let eval_tensors = run(&mut eval, &a, &b, &m2, &prob_p, &prob_t, &targets);
+
+    for (idx, (tv, et)) in tape_vars.iter().zip(&eval_tensors).enumerate() {
+        let tb: Vec<u32> = tape
+            .value(*tv)
+            .unwrap()
+            .to_f32_vec()
+            .unwrap()
+            .into_iter()
+            .map(f32::to_bits)
+            .collect();
+        let eb: Vec<u32> = et
+            .to_f32_vec()
+            .unwrap()
+            .into_iter()
+            .map(f32::to_bits)
+            .collect();
+        assert_eq!(tb, eb, "Executor Tape vs Eval mismatch at op index {idx}");
+    }
 }
 
 #[test]

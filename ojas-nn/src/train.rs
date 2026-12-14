@@ -180,12 +180,14 @@ impl<B: Backend, O: Optimizer<B>> Trainer<B, O> {
         for batch in batches {
             let loss_var = loss_fn(&mut self.tape, batch)?;
             let loss_host = self.tape.backend().download(self.tape.value(loss_var)?)?;
-            let loss_vals = loss_host.to_f32_vec()?;
-            if loss_vals.len() != 1 || !loss_vals[0].is_finite() {
-                self.tape.clear();
-                return Err(OjasError::NonFinite { op: OP });
-            }
-            loss_sum += f64::from(loss_vals[0]);
+            let loss_val = match loss_host.item_f32() {
+                Ok(v) if v.is_finite() => v,
+                _ => {
+                    self.tape.clear();
+                    return Err(OjasError::NonFinite { op: OP });
+                }
+            };
+            loss_sum += f64::from(loss_val);
             self.tape.backward_seeded(loss_var, seed)?;
             let micro_grads = extract_grads_and_clear(&mut self.tape, self.optimizer.params())?;
             for (slot, g_opt) in accum_grads.iter_mut().zip(micro_grads) {

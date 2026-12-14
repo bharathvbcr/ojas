@@ -130,6 +130,38 @@ pub trait Executor {
     fn sqrt(&mut self, x: &Self::Value) -> Result<Self::Value, OjasError>;
     fn exp(&mut self, x: &Self::Value) -> Result<Self::Value, OjasError>;
     fn log(&mut self, x: &Self::Value) -> Result<Self::Value, OjasError>;
+    fn broadcast_sub(&mut self, a: &Self::Value, b: &Self::Value)
+        -> Result<Self::Value, OjasError>;
+    fn broadcast_div(&mut self, a: &Self::Value, b: &Self::Value)
+        -> Result<Self::Value, OjasError>;
+    fn abs(&mut self, x: &Self::Value) -> Result<Self::Value, OjasError>;
+    fn neg(&mut self, x: &Self::Value) -> Result<Self::Value, OjasError>;
+    fn clamp(&mut self, x: &Self::Value, min: f32, max: f32) -> Result<Self::Value, OjasError>;
+    fn reduce_max(&mut self, x: &Self::Value, axis: usize) -> Result<Self::Value, OjasError>;
+    fn reduce_min(&mut self, x: &Self::Value, axis: usize) -> Result<Self::Value, OjasError>;
+    fn log_softmax(&mut self, x: &Self::Value) -> Result<Self::Value, OjasError>;
+    fn matmul(&mut self, a: &Self::Value, b: &Self::Value) -> Result<Self::Value, OjasError>;
+    fn bce_loss(
+        &mut self,
+        pred: &Self::Value,
+        target: &Self::Value,
+    ) -> Result<Self::Value, OjasError>;
+    fn bce_with_logits(
+        &mut self,
+        logits: &Self::Value,
+        target: &Self::Value,
+    ) -> Result<Self::Value, OjasError>;
+    fn kl_div(
+        &mut self,
+        log_probs: &Self::Value,
+        targets: &Self::Value,
+    ) -> Result<Self::Value, OjasError>;
+    fn nll_loss(
+        &mut self,
+        log_probs: &Self::Value,
+        targets: &Tensor,
+        ignore_index: Option<u32>,
+    ) -> Result<Self::Value, OjasError>;
     fn reshape(&mut self, x: &Self::Value, shape: &[usize]) -> Result<Self::Value, OjasError>;
     fn shape_of(&self, x: &Self::Value) -> Result<Vec<usize>, OjasError>;
 }
@@ -287,6 +319,63 @@ impl<B: Backend> Executor for Tape<B> {
 
     fn log(&mut self, x: &Var) -> Result<Var, OjasError> {
         Tape::log(self, *x)
+    }
+
+    fn broadcast_sub(&mut self, a: &Var, b: &Var) -> Result<Var, OjasError> {
+        Tape::broadcast_sub(self, *a, *b)
+    }
+
+    fn broadcast_div(&mut self, a: &Var, b: &Var) -> Result<Var, OjasError> {
+        Tape::broadcast_div(self, *a, *b)
+    }
+
+    fn abs(&mut self, x: &Var) -> Result<Var, OjasError> {
+        Tape::abs(self, *x)
+    }
+
+    fn neg(&mut self, x: &Var) -> Result<Var, OjasError> {
+        Tape::neg(self, *x)
+    }
+
+    fn clamp(&mut self, x: &Var, min: f32, max: f32) -> Result<Var, OjasError> {
+        Tape::clamp(self, *x, min, max)
+    }
+
+    fn reduce_max(&mut self, x: &Var, axis: usize) -> Result<Var, OjasError> {
+        Tape::reduce_max(self, *x, axis)
+    }
+
+    fn reduce_min(&mut self, x: &Var, axis: usize) -> Result<Var, OjasError> {
+        Tape::reduce_min(self, *x, axis)
+    }
+
+    fn log_softmax(&mut self, x: &Var) -> Result<Var, OjasError> {
+        Tape::log_softmax(self, *x)
+    }
+
+    fn matmul(&mut self, a: &Var, b: &Var) -> Result<Var, OjasError> {
+        Tape::matmul(self, *a, *b)
+    }
+
+    fn bce_loss(&mut self, pred: &Var, target: &Var) -> Result<Var, OjasError> {
+        Tape::bce_loss(self, *pred, *target)
+    }
+
+    fn bce_with_logits(&mut self, logits: &Var, target: &Var) -> Result<Var, OjasError> {
+        Tape::bce_with_logits(self, *logits, *target)
+    }
+
+    fn kl_div(&mut self, log_probs: &Var, targets: &Var) -> Result<Var, OjasError> {
+        Tape::kl_div(self, *log_probs, *targets)
+    }
+
+    fn nll_loss(
+        &mut self,
+        log_probs: &Var,
+        targets: &Tensor,
+        ignore_index: Option<u32>,
+    ) -> Result<Var, OjasError> {
+        Tape::nll_loss(self, *log_probs, targets.clone(), ignore_index)
     }
 
     fn reshape(&mut self, x: &Var, shape: &[usize]) -> Result<Var, OjasError> {
@@ -459,6 +548,65 @@ impl<B: Backend> Executor for Eval<B> {
 
     fn log(&mut self, x: &Tensor) -> Result<Tensor, OjasError> {
         self.backend.log_forward(x)
+    }
+
+    fn broadcast_sub(&mut self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
+        self.backend.broadcast_sub_forward(a, b)
+    }
+
+    fn broadcast_div(&mut self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
+        self.backend.broadcast_div_forward(a, b)
+    }
+
+    fn abs(&mut self, x: &Tensor) -> Result<Tensor, OjasError> {
+        self.backend.abs_forward(x)
+    }
+
+    fn neg(&mut self, x: &Tensor) -> Result<Tensor, OjasError> {
+        self.backend.neg_forward(x)
+    }
+
+    fn clamp(&mut self, x: &Tensor, min: f32, max: f32) -> Result<Tensor, OjasError> {
+        self.backend.clamp_forward(x, min, max)
+    }
+
+    fn reduce_max(&mut self, x: &Tensor, axis: usize) -> Result<Tensor, OjasError> {
+        self.backend.reduce_max(x, axis)
+    }
+
+    fn reduce_min(&mut self, x: &Tensor, axis: usize) -> Result<Tensor, OjasError> {
+        self.backend.reduce_min(x, axis)
+    }
+
+    fn log_softmax(&mut self, x: &Tensor) -> Result<Tensor, OjasError> {
+        self.backend.log_softmax_forward(x)
+    }
+
+    fn matmul(&mut self, a: &Tensor, b: &Tensor) -> Result<Tensor, OjasError> {
+        self.backend.matmul_forward(a, b)
+    }
+
+    fn bce_loss(&mut self, pred: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
+        self.backend.bce_loss_forward(pred, target)
+    }
+
+    fn bce_with_logits(&mut self, logits: &Tensor, target: &Tensor) -> Result<Tensor, OjasError> {
+        self.backend.bce_with_logits_forward(logits, target)
+    }
+
+    fn kl_div(&mut self, log_probs: &Tensor, targets: &Tensor) -> Result<Tensor, OjasError> {
+        self.backend.kl_div_forward(log_probs, targets)
+    }
+
+    fn nll_loss(
+        &mut self,
+        log_probs: &Tensor,
+        targets: &Tensor,
+        ignore_index: Option<u32>,
+    ) -> Result<Tensor, OjasError> {
+        let targets = self.place(targets)?;
+        self.backend
+            .nll_loss_forward(log_probs, &targets, ignore_index)
     }
 
     fn reshape(&mut self, x: &Tensor, shape: &[usize]) -> Result<Tensor, OjasError> {
