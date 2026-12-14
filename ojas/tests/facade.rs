@@ -262,7 +262,27 @@ fn facade_submodules_are_accessible() {
     let _ = ojas::io::parse_json("123").unwrap();
     let _ = ojas::data::CounterRng::new(7);
     let _ = ojas::schedule::CosineSchedule::new(1, 10).unwrap();
+    let _ = ojas::data::DataLoaderConfig::new(4);
     let _ = ojas::train::sha256::sha256(b"facade");
     let _ = ojas::train::step_loop::schedule::Decay::Cosine;
     ojas::autograd::gradients_match(&[1.0], &[1.0], 1e-6, 1e-6).unwrap();
+}
+
+#[test]
+fn facade_prelude_dataloader_workflow() {
+    use ojas::prelude::*;
+
+    let budget = Budget::new(1 << 20);
+    let x = Tensor::from_f32(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], &[3, 2], &budget).unwrap();
+    let y = Tensor::from_u32(&[0, 1, 2], &[3], &budget).unwrap();
+    let ds = TensorDataset::from_pair(x, y).unwrap();
+    let mut loader = DataLoader::new(
+        &ds,
+        DataLoaderConfig::new(2).with_shuffle(true).with_seed(11),
+        budget,
+    )
+    .unwrap();
+    let (bx, by) = loader.next_batch().unwrap().unwrap();
+    assert_eq!(bx.shape(), &[2, 2]);
+    assert_eq!(by.shape(), &[2]);
 }

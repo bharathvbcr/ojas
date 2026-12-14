@@ -717,6 +717,7 @@ dependencies = [
  "ojas-autograd",
  "ojas-core",
  "ojas-cpu",
+ "ojas-data",
  "ojas-io",
 ]
 

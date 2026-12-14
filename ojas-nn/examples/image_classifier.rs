@@ -1,8 +1,9 @@
 //! Multi-layer CNN image classifier with >256 classes (300 classes) trained on
-//! `CpuBackend` using `ojas-nn` modules, `AdamW`, and `Trainer`.
+//! `CpuBackend` using `ojas-nn` modules, `DataLoader`, `AdamW`, and `Trainer`.
 
 use ojas_core::{AdamWConfig, Budget, Conv2dParams, Tensor};
 use ojas_cpu::CpuBackend;
+use ojas_data::{DataLoader, DataLoaderConfig, TensorDataset};
 use ojas_nn::{
     AdamW, BatchNorm2d, Conv2d, Eval, Flatten, GroupNorm, Linear, LrSchedule, ParamStore, Relu,
     Sequential, Trainer, TrainerConfig,
@@ -10,7 +11,9 @@ use ojas_nn::{
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     const NUM_CLASSES: usize = 300;
+    const NUM_SAMPLES: usize = 32;
     const BATCH: usize = 8;
+    const EPOCHS: usize = 10;
     let b = Budget::new(128 * 1024 * 1024);
     let backend = CpuBackend::new(b.clone());
     let mut s = ParamStore::new();
@@ -39,8 +42,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .push(Relu)
         .push(head);
 
-    let images = Tensor::randn_seeded(&[BATCH, 3, 8, 8], 42, 0, &b)?;
-    let targets = Tensor::from_u32(&[0, 37, 99, 145, 201, 256, 277, 299], &[BATCH], &b)?;
+    let images = Tensor::randn_seeded(&[NUM_SAMPLES, 3, 8, 8], 42, 0, &b)?;
+    let label_vals: Vec<u32> = (0..NUM_SAMPLES)
+        .map(|i| ((i * 9) % NUM_CLASSES) as u32)
+        .collect();
+    let targets = Tensor::from_u32(&label_vals, &[NUM_SAMPLES], &b)?;
+    let dataset = TensorDataset::from_pair(images.clone(), targets)?;
+    let mut loader = DataLoader::new(
+        &dataset,
+        DataLoaderConfig::new(BATCH)
+            .with_shuffle(true)
+            .with_seed(42),
+        b.clone(),
+    )?;
 
     let opt = AdamW::new(&backend, s.trainable(), AdamWConfig::nanolab(5e-2, 0.0), &b)?;
     let cfg = TrainerConfig {
@@ -50,23 +64,37 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let mut trainer = Trainer::new(backend, opt, cfg)?;
 
-    let (mut first_loss, mut last_loss) = (0.0f32, 0.0f32);
-    for step in 0..25 {
-        let report = trainer.step(&[(&images, &targets)], |tape, (x, y)| {
-            let x_var = tape.frozen_leaf((*x).clone())?;
-            let logits = model.forward_tape(tape, x_var)?;
-            tape.cross_entropy(logits, (*y).clone(), None)
-        })?;
-        if step == 0 {
-            first_loss = report.loss;
+    let (mut first_epoch_loss, mut last_epoch_loss) = (0.0f32, 0.0f32);
+    for epoch in 0..EPOCHS {
+        let mut loss_sum = 0.0f32;
+        let mut batches = 0usize;
+        for batch in &mut loader {
+            let (x, y) = batch?;
+            let report = trainer.step(&[(x, y)], |tape, (x, y)| {
+                let x_var = tape.frozen_leaf(x.clone())?;
+                let logits = model.forward_tape(tape, x_var)?;
+                tape.cross_entropy(logits, y.clone(), None)
+            })?;
+            loss_sum += report.loss;
+            batches += 1;
         }
-        last_loss = report.loss;
+        let mean_loss = loss_sum / batches as f32;
+        if epoch == 0 {
+            first_epoch_loss = mean_loss;
+        }
+        last_epoch_loss = mean_loss;
+        loader.next_epoch()?;
     }
 
     let mut eval = Eval::new(trainer.backend().clone());
     let logits = model.forward_eval(&mut eval, images)?;
-    assert_eq!(logits.shape(), &[BATCH, NUM_CLASSES]);
-    assert!(last_loss < first_loss * 0.5);
-    println!("image_classifier ({NUM_CLASSES} classes): loss {first_loss:.4} -> {last_loss:.4}");
+    assert_eq!(logits.shape(), &[NUM_SAMPLES, NUM_CLASSES]);
+    assert!(
+        last_epoch_loss < first_epoch_loss * 0.5,
+        "expected cross-entropy loss to drop significantly: start={first_epoch_loss:.4}, end={last_epoch_loss:.4}"
+    );
+    println!(
+        "image_classifier ({NUM_CLASSES} classes): loss {first_epoch_loss:.4} -> {last_epoch_loss:.4}"
+    );
     Ok(())
 }
