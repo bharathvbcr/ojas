@@ -66,7 +66,9 @@ impl ojas_core::HostSource for RopeSource {
 /// `start..start + len`.
 #[derive(Clone, Debug)]
 pub struct Rope {
+    /// Cos (`cos`).
     pub cos: Tensor,
+    /// Sin (`sin`).
     pub sin: Tensor,
     start: usize,
     len: usize,
@@ -238,14 +240,17 @@ impl Rope {
         })
     }
 
+    /// Executes or returns start.
     pub fn start(&self) -> usize {
         self.start
     }
 
+    /// Executes or returns len.
     pub fn len(&self) -> usize {
         self.len
     }
 
+    /// Executes or returns is empty.
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
@@ -254,7 +259,9 @@ impl Rope {
 /// A block's output: the new residual stream and this layer's raw `v`
 /// (before any blend), which layer 0 publishes as `v0`.
 pub struct BlockOut<V> {
+    /// X (`x`).
     pub x: V,
+    /// Raw v (`raw_v`).
     pub raw_v: V,
 }
 

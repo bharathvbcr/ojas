@@ -194,6 +194,7 @@ fn compress_blocks(state: &mut [u32; 8], blocks: &[[u8; BLOCK]], hardware: bool)
 }
 
 impl Sha256 {
+    /// Creates a new instance.
     pub fn new() -> Self {
         Self {
             state: INITIAL,

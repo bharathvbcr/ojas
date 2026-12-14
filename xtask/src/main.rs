@@ -98,8 +98,10 @@ fn run(args: Vec<String>) -> Result<(), String> {
                 out_path.display()
             ));
         }
+        check_workspace_member_count(&root)?;
+        check_op_coverage_md(&root)?;
         println!(
-            "xtask doc-parity: {} is up to date ({} backend methods)",
+            "xtask doc-parity: {} is up to date ({} backend methods), workspace crate count and op-coverage.md verified",
             out_path.display(),
             caps.total_backend_methods
         );
@@ -117,5 +119,89 @@ fn run(args: Vec<String>) -> Result<(), String> {
         out_path.display(),
         caps.total_backend_methods
     );
+    Ok(())
+}
+
+fn check_workspace_member_count(root: &std::path::Path) -> Result<(), String> {
+    let cargo_toml = fs::read_to_string(root.join("Cargo.toml"))
+        .map_err(|e| format!("failed to read Cargo.toml: {e}"))?;
+    let mut in_members = false;
+    let mut count = 0usize;
+    for line in cargo_toml.lines() {
+        let trimmed = line.trim();
+        if !in_members {
+            if trimmed.starts_with("members") && trimmed.contains('[') {
+                in_members = true;
+            }
+            continue;
+        }
+        if trimmed.starts_with(']') {
+            break;
+        }
+        if let Some(rest) = trimmed.strip_prefix('"') {
+            if rest.contains('"') {
+                count += 1;
+            }
+        }
+    }
+    if count == 0 {
+        return Err("could not parse [workspace] members from Cargo.toml".to_string());
+    }
+
+    let using_ojas = fs::read_to_string(root.join("docs/handbook/using-ojas.md"))
+        .map_err(|e| format!("failed to read docs/handbook/using-ojas.md: {e}"))?;
+    let expected_using = format!("({count} crates)");
+    if !using_ojas.contains(&expected_using) {
+        return Err(format!(
+            "docs/handbook/using-ojas.md does not state `{expected_using}` matching Cargo.toml ({count} members)"
+        ));
+    }
+
+    let readme = fs::read_to_string(root.join("README.md"))
+        .map_err(|e| format!("failed to read README.md: {e}"))?;
+    let expected_readme = format!("All {count} workspace members");
+    if !readme.contains(&expected_readme) {
+        return Err(format!(
+            "README.md does not state `{expected_readme}` matching Cargo.toml ({count} members)"
+        ));
+    }
+    Ok(())
+}
+
+fn check_op_coverage_md(root: &std::path::Path) -> Result<(), String> {
+    let backend_rs = fs::read_to_string(root.join("ojas-core/src/backend.rs"))
+        .map_err(|e| format!("failed to read ojas-core/src/backend.rs: {e}"))?;
+    let parsed = syn::parse_file(&backend_rs)
+        .map_err(|e| format!("failed to parse ojas-core/src/backend.rs: {e}"))?;
+    let traits = ["BackendCore", "BackendFloat", "BackendInt", "BackendModule"];
+    let mut methods = Vec::new();
+    for item in parsed.items {
+        if let syn::Item::Trait(t) = item {
+            let tname = t.ident.to_string();
+            if traits.contains(&tname.as_str()) {
+                for ti in t.items {
+                    if let syn::TraitItem::Fn(f) = ti {
+                        methods.push(f.sig.ident.to_string());
+                    }
+                }
+            }
+        }
+    }
+    if methods.is_empty() {
+        return Err("found 0 Backend trait methods in ojas-core/src/backend.rs".to_string());
+    }
+    let op_cov = fs::read_to_string(root.join("docs/op-coverage.md"))
+        .map_err(|e| format!("failed to read docs/op-coverage.md: {e}"))?;
+    let missing: Vec<String> = methods
+        .into_iter()
+        .filter(|m| !op_cov.contains(&format!("`{m}`")))
+        .collect();
+    if !missing.is_empty() {
+        return Err(format!(
+            "docs/op-coverage.md is missing {} Backend method(s): {}",
+            missing.len(),
+            missing.join(", ")
+        ));
+    }
     Ok(())
 }

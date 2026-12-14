@@ -11,6 +11,7 @@
 //! calls [`ojas_infer::argmax_token`] on the host for every device.
 
 #![forbid(unsafe_code)]
+#![deny(missing_docs)]
 
 mod engine;
 mod external;
@@ -59,11 +60,11 @@ pub use session::{
 ///
 /// Increment this constant whenever a change breaks binary or wire-level
 /// compatibility with existing C or Go callers:
-/// - Adding, removing, renumbering, or retiring an opcode in [`engine`] or
+/// - Adding, removing, renumbering, or retiring an opcode in `engine` or
 ///   changing its request/response payload layout.
 /// - Changing any option-record field tag or encoding in `wire`.
-/// - Changing any [`ErrorKind`] in-band prefix string (`ojas:E_*`).
-/// - Changing the `StepOut` or `SYSTEM_PROFILE` ([`profile::PROFILE_VERSION`])
+/// - Changing any `ErrorKind` in-band prefix string (`ojas:E_*`).
+/// - Changing the `StepOut` or `SYSTEM_PROFILE` (`profile::PROFILE_VERSION`)
 ///   response layout in a backwards-incompatible way.
 /// - Changing the signature or calling convention of any `extern "C"` symbol
 ///   exported by `ojas-gusset-engine`.
@@ -435,6 +436,7 @@ pub(crate) fn device_error_on(
     }
 }
 
+/// Constant `SESSION_CAP`.
 pub const SESSION_CAP: usize = session::SESSION_CAP;
 
 #[cfg(test)]

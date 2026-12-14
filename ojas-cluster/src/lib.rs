@@ -1,6 +1,7 @@
 //! Deterministic scaling-law `e-means` clustering (`canonical_v1`) over CPU SIMD and Metal 4.
 
 #![forbid(unsafe_code)]
+#![deny(missing_docs)]
 
 pub mod cpu;
 pub mod lloyd;
@@ -65,11 +66,16 @@ pub enum BatchLaw {
 pub enum ClusterDevice {
     /// Multi-core CPU execution (`threads: None` uses available parallelism up to ceiling).
     Cpu {
+        /// Threads (`threads`).
         threads: Option<usize>,
+        /// Math (`math`).
         math: CpuMath,
     },
     /// Apple Silicon Metal 4 GPU execution.
-    Metal { precision: MetalPrecision },
+    Metal {
+        /// Precision (`precision`).
+        precision: MetalPrecision,
+    },
 }
 
 impl Default for ClusterDevice {
@@ -84,10 +90,15 @@ impl Default for ClusterDevice {
 /// User-facing configuration for `e-means` clustering.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EmeansConfig {
+    /// K (`k`).
     pub k: usize,
+    /// Nepochs (`nepochs`).
     pub nepochs: f64,
+    /// Batch law (`batch_law`).
     pub batch_law: BatchLaw,
+    /// Batch size (`batch_size`).
     pub batch_size: Option<usize>,
+    /// Alpha0 (`alpha0`).
     pub alpha0: Option<f32>,
     /// Cosine clustering: centroids are unit-normalized and rows are scored by dot product.
     ///
@@ -96,12 +107,19 @@ pub struct EmeansConfig {
     /// distance only for unit rows, and a zero-norm row scores 0 against every centroid, so it
     /// is assigned to cluster 0 by the lowest-index tie-break.
     pub spherical: bool,
+    /// Seed (`seed`).
     pub seed: u64,
+    /// Max points per centroid (`max_points_per_centroid`).
     pub max_points_per_centroid: Option<usize>,
+    /// Assignment chunk size (`assignment_chunk_size`).
     pub assignment_chunk_size: usize,
+    /// Unused threshold (`unused_threshold`).
     pub unused_threshold: Option<f32>,
+    /// Split epsilon (`split_epsilon`).
     pub split_epsilon: f32,
+    /// Init usage (`init_usage`).
     pub init_usage: f32,
+    /// Capture assignments (`capture_assignments`).
     pub capture_assignments: bool,
 }
 
@@ -135,52 +153,85 @@ impl Default for EmeansConfig {
 /// Fully validated and resolved `canonical_v1` execution schedule for a dataset of `[global_n, d]`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedRecipe {
+    /// Global n (`global_n`).
     pub global_n: usize,
+    /// Effective n (`effective_n`).
     pub effective_n: usize,
+    /// K (`k`).
     pub k: usize,
+    /// D (`d`).
     pub d: usize,
+    /// Nepochs (`nepochs`).
     pub nepochs: f64,
+    /// Resolved batch law (`resolved_batch_law`).
     pub resolved_batch_law: BatchLaw,
+    /// Batch size (`batch_size`).
     pub batch_size: usize,
+    /// Alpha0 (`alpha0`).
     pub alpha0: f32,
+    /// Steps per pass (`steps_per_pass`).
     pub steps_per_pass: usize,
+    /// Epoch rows (`epoch_rows`).
     pub epoch_rows: Vec<usize>,
+    /// Epoch steps (`epoch_steps`).
     pub epoch_steps: Vec<usize>,
+    /// Total steps (`total_steps`).
     pub total_steps: usize,
+    /// Assignment chunk size (`assignment_chunk_size`).
     pub assignment_chunk_size: usize,
+    /// Unused threshold (`unused_threshold`).
     pub unused_threshold: f32,
+    /// Split epsilon (`split_epsilon`).
     pub split_epsilon: f32,
+    /// Init usage (`init_usage`).
     pub init_usage: f32,
+    /// Spherical (`spherical`).
     pub spherical: bool,
+    /// Seed (`seed`).
     pub seed: u64,
 }
 
 /// Progress snapshot returned after streaming rows into an active mini-batch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AccumulateStep {
+    /// Rows accepted (`rows_accepted`).
     pub rows_accepted: usize,
+    /// Remaining in batch (`remaining_in_batch`).
     pub remaining_in_batch: usize,
+    /// Remaining in epoch (`remaining_in_epoch`).
     pub remaining_in_epoch: usize,
+    /// Batch ready (`batch_ready`).
     pub batch_ready: bool,
 }
 
 /// Per-epoch diagnostic summary recorded at the end of each pass (or fractional pass).
 #[derive(Debug, Clone, PartialEq)]
 pub struct EpochStat {
+    /// Epoch (`epoch`).
     pub epoch: usize,
+    /// Rows seen (`rows_seen`).
     pub rows_seen: usize,
+    /// Batch updates (`batch_updates`).
     pub batch_updates: usize,
+    /// Mean objective (`mean_objective`).
     pub mean_objective: f64,
+    /// Revived clusters (`revived_clusters`).
     pub revived_clusters: usize,
 }
 
 /// Completed `e-means` clustering result.
 #[derive(Debug, Clone)]
 pub struct EmeansFit {
+    /// Centroids (`centroids`).
     pub centroids: ojas_core::Tensor,
+    /// Labels (`labels`).
     pub labels: Vec<u32>,
+    /// Cluster counts (`cluster_counts`).
     pub cluster_counts: Vec<u64>,
+    /// Usage (`usage`).
     pub usage: Vec<f32>,
+    /// Epoch stats (`epoch_stats`).
     pub epoch_stats: Vec<EpochStat>,
+    /// Recipe (`recipe`).
     pub recipe: ResolvedRecipe,
 }
