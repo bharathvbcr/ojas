@@ -2126,7 +2126,7 @@ func pageHTML(d *doc, docs []*doc, prev, next *doc) string {
 	b.WriteString(sidebar(docs, d.Slug))
 	b.WriteString("</details></aside>\n")
 	b.WriteString("    <main id=\"main\" class=\"min-w-0\">\n")
-	fmt.Fprintf(&b, "      <p class=\"ref-crumb\"><a href=\"./\">Reference</a> / %s</p>\n", html.EscapeString(catTitle(d.Cat)))
+	fmt.Fprintf(&b, "      <nav class=\"ref-crumb\" aria-label=\"Breadcrumb\"><a href=\"./\">Reference</a> <span aria-hidden=\"true\">/</span> %s</nav>\n", html.EscapeString(catTitle(d.Cat)))
 	b.WriteString("      <article class=\"prose-ojas\">\n")
 	b.WriteString(d.Body)
 	b.WriteString("      </article>\n")

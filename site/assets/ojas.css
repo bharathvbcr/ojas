@@ -10,6 +10,8 @@
       --control-border-hover: #94a3b8;
       --control-border-active: #f43f5e;
       --focus-ring: #fb7185;
+      --ojas-inline-link-offset: 2px;
+      --ojas-inline-link-hover: #ffffff;
     }
 
     html {
@@ -74,6 +76,15 @@
     [tabindex]:focus-visible {
       outline: 2px solid #ffe4e6;
       outline-offset: 2px;
+    }
+
+    /* WCAG 2.2 SC 1.4.1 Use of Color (G182): resting underline for inline links */
+    .ojas-inline-link {
+      text-decoration: underline;
+      text-underline-offset: var(--ojas-inline-link-offset);
+    }
+    .ojas-inline-link:hover {
+      color: var(--ojas-inline-link-hover);
     }
 
     .cmd-item {

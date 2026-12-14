@@ -169,7 +169,7 @@
 </nav>
 </details></aside>
     <main id="main" class="min-w-0">
-      <p class="ref-crumb"><a href="./">Reference</a> / Crates</p>
+      <nav class="ref-crumb" aria-label="Breadcrumb"><a href="./">Reference</a> <span aria-hidden="true">/</span> Crates</nav>
       <article class="prose-ojas">
 <h1 id="ojas-cluster">ojas-cluster <a class="anchor" href="#ojas-cluster" aria-label="Link to this section">#</a></h1>
 <p><code>ojas-cluster</code> implements <strong>scaling-law <code>e-means</code> clustering</strong> (<code>canonical_v1</code>, <a href="https://arxiv.org/abs/2611.09501" rel="noopener">arXiv:2611.09501</a>) and a reference full-pass <strong>Lloyd&#39;s $k$-means</strong> baseline (<code>lloyd_fit</code>) for <code>ojas</code>. It executes over multi-core CPU SIMD/BLAS (<a href="crate-ojas-simd.html"><code>ojas-simd</code></a>) and Apple Silicon Metal 4 (<code>64x64</code> cooperative <code>TensorOps</code> and <code>32x32</code> <code>simdgroup_float8x8</code> kernels via <a href="https://github.com/bharathvbcr/tessl" rel="noopener">tessl</a>) behind a single safe-Rust engine and streaming session API (<code>#![forbid(unsafe_code)]</code>).</p>

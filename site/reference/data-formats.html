@@ -169,7 +169,7 @@
 </nav>
 </details></aside>
     <main id="main" class="min-w-0">
-      <p class="ref-crumb"><a href="./">Reference</a> / Design and contracts</p>
+      <nav class="ref-crumb" aria-label="Breadcrumb"><a href="./">Reference</a> <span aria-hidden="true">/</span> Design and contracts</nav>
       <article class="prose-ojas">
 <h1 id="image-data-formats">Image data formats <a class="anchor" href="#image-data-formats" aria-label="Link to this section">#</a></h1>
 <p><code>ojas-data</code> reads two image datasets with std-only code. No decoder crate was added (decision E4); PNG and JPEG are not supported. Code: <code>ojas-data/src/image.rs</code>. Tests: <code>ojas-data/tests/image.rs</code> and <code>ojas-metal/tests/mnist_step.rs</code>.</p>
