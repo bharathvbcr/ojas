@@ -19,24 +19,51 @@ use std::path::Path;
 pub enum DatasetError {
     /// A dataset, tensor list, or batch is empty, or a tensor has rank 0 or
     /// zero samples along axis 0.
-    Empty { detail: String },
+    Empty {
+        /// Human-readable description of the empty input.
+        detail: String,
+    },
     /// Tensors in a [`TensorDataset`] do not share the same sample count along
     /// axis 0.
     LengthMismatch {
+        /// Expected sample count from the first tensor.
         expected: usize,
+        /// Actual sample count on the mismatched tensor.
         got: usize,
+        /// Index of the mismatched tensor in the list.
         tensor_index: usize,
     },
     /// A requested sample index is out of range (`index >= len`).
-    IndexOutOfBounds { index: usize, len: usize },
+    IndexOutOfBounds {
+        /// Requested sample index.
+        index: usize,
+        /// Total number of samples in the dataset.
+        len: usize,
+    },
     /// Tensors have incompatible shapes for collation or dataset construction.
-    ShapeMismatch { detail: String },
+    ShapeMismatch {
+        /// Human-readable description of the shape mismatch.
+        detail: String,
+    },
     /// Tensors or `.npy` arrays have an incompatible or unsupported dtype.
-    DtypeMismatch { detail: String },
+    DtypeMismatch {
+        /// Human-readable description of the dtype mismatch.
+        detail: String,
+    },
     /// Invalid loader configuration or resume cursor.
-    InvalidConfig { detail: String },
+    InvalidConfig {
+        /// Human-readable description of the invalid configuration.
+        detail: String,
+    },
     /// Allocation would exceed the caller's [`Budget`].
-    OverBudget { requested: u64, cap: u64, live: u64 },
+    OverBudget {
+        /// Bytes requested by the refused allocation.
+        requested: u64,
+        /// Budget cap in bytes.
+        cap: u64,
+        /// Bytes currently live against the budget.
+        live: u64,
+    },
     /// Underlying `ojas-core` tensor or budget error.
     Core(OjasError),
     /// File or `.npy` parsing I/O error.

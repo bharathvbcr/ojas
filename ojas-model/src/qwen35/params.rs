@@ -56,6 +56,7 @@ use crate::qwen35::spec::{Qwen35Mixer, Qwen35Spec};
 /// tape refuses it on any other. The type holds no gradient: a frozen weight takes none.
 #[derive(Clone, Debug)]
 pub enum FrozenWeight<V> {
+    /// `Dense` variant (dense).
     Dense(V),
     /// Boxed: a [`PlacedAffine`] is several hundred bytes of handles, a dense value is a handle.
     Quant(Box<PlacedAffine>),
@@ -67,11 +68,15 @@ pub enum FrozenWeight<V> {
 pub struct GdnParams<V, W = V> {
     /// The `q`, `k` and `v` row blocks of `in_proj_qkv`.
     pub wq: W,
+    /// Wk (`wk`).
     pub wk: W,
+    /// Wv (`wv`).
     pub wv: W,
     /// The matching channel blocks of `conv1d.weight`, each `[C, K]`.
     pub conv_q: V,
+    /// Conv k (`conv_k`).
     pub conv_k: V,
+    /// Conv v (`conv_v`).
     pub conv_v: V,
     /// `in_proj_z`, the gated norm's gate.
     pub wz: W,
@@ -79,10 +84,13 @@ pub struct GdnParams<V, W = V> {
     pub wa: V,
     /// `in_proj_b`, `beta`'s logit. Never wrapped: a quantised base keeps it dense.
     pub wb: V,
+    /// A log (`a_log`).
     pub a_log: V,
+    /// Dt bias (`dt_bias`).
     pub dt_bias: V,
     /// The gated norm's weight `[Dv]`, a plain scale.
     pub norm: V,
+    /// Out (`out`).
     pub out: W,
 }
 
@@ -93,29 +101,41 @@ pub struct AttnParams<V, W = V> {
     pub wq: W,
     /// The output gate rows of `q_proj`, `[H D, hidden]`.
     pub wgate: W,
+    /// Wk (`wk`).
     pub wk: W,
+    /// Wv (`wv`).
     pub wv: W,
     /// Per-head RMSNorm weights `[D]`, applied as `1 + w`.
     pub q_norm: V,
+    /// K norm (`k_norm`).
     pub k_norm: V,
+    /// Wo (`wo`).
     pub wo: W,
 }
 
 #[derive(Clone, Debug)]
+/// Enumeration `MixerParams`.
 pub enum MixerParams<V, W = V> {
+    /// `GatedDeltaNet` variant (gated delta net).
     GatedDeltaNet(GdnParams<V, W>),
+    /// `Attention` variant (attention).
     Attention(AttnParams<V, W>),
 }
 
 #[derive(Clone, Debug)]
+/// Struct `LayerParams`.
 pub struct LayerParams<V, W = V> {
     /// `input_layernorm`, applied as `1 + w`.
     pub input_norm: V,
+    /// Mixer (`mixer`).
     pub mixer: MixerParams<V, W>,
     /// `post_attention_layernorm`, applied as `1 + w`.
     pub post_norm: V,
+    /// Gate (`gate`).
     pub gate: W,
+    /// Up (`up`).
     pub up: W,
+    /// Down (`down`).
     pub down: W,
 }
 
@@ -125,8 +145,11 @@ pub struct LayerParams<V, W = V> {
 /// weights quantised and resident.
 #[derive(Clone, Debug)]
 pub struct Qwen35Params<V, W = V> {
+    /// Embed (`embed`).
     pub embed: V,
+    /// Layers (`layers`).
     pub layers: Vec<LayerParams<V, W>>,
+    /// Norm (`norm`).
     pub norm: V,
 }
 
@@ -286,16 +309,22 @@ impl<V> Qwen35Params<V, FrozenWeight<V>> {
 /// else (norms, convolutions, `A_log`, `dt_bias`) is `F32`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HfKind {
+    /// `Table` variant (table).
     Table,
+    /// `Linear` variant (linear).
     Linear,
+    /// `Plain` variant (plain).
     Plain,
 }
 
 /// One Hugging Face tensor of the tower: its name, stored shape and kind.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HfTensor {
+    /// Name (`name`).
     pub name: String,
+    /// Shape (`shape`).
     pub shape: Vec<usize>,
+    /// Kind (`kind`).
     pub kind: HfKind,
 }
 
@@ -1570,8 +1599,11 @@ impl<B: Backend + ?Sized> PackedReader<'_, '_, B> {
 /// One tensor under its Hugging Face name, on the host.
 #[derive(Clone, Debug)]
 pub struct HfValues {
+    /// Name (`name`).
     pub name: String,
+    /// Shape (`shape`).
     pub shape: Vec<usize>,
+    /// Values (`values`).
     pub values: Vec<f32>,
 }
 
@@ -1663,15 +1695,25 @@ pub fn fuse_grads(
 /// The ten linears the LoRA recipe adapts, per layer kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LoraKind {
+    /// `GdnQkv` variant (gdn qkv).
     GdnQkv,
+    /// `GdnZ` variant (gdn z).
     GdnZ,
+    /// `GdnOut` variant (gdn out).
     GdnOut,
+    /// `AttnQ` variant (attn q).
     AttnQ,
+    /// `AttnK` variant (attn k).
     AttnK,
+    /// `AttnV` variant (attn v).
     AttnV,
+    /// `AttnO` variant (attn o).
     AttnO,
+    /// `MlpGate` variant (mlp gate).
     MlpGate,
+    /// `MlpUp` variant (mlp up).
     MlpUp,
+    /// `MlpDown` variant (mlp down).
     MlpDown,
 }
 
@@ -1708,6 +1750,7 @@ impl LoraKind {
         }
     }
 
+    /// Executes or returns from suffix.
     pub fn from_suffix(suffix: &str) -> Option<Self> {
         LORA_KINDS.into_iter().find(|k| k.suffix() == suffix)
     }
@@ -1727,8 +1770,11 @@ impl LoraKind {
 pub struct LoraTarget {
     /// The Hugging Face tensor, `<prefix>layers.<i>.<suffix>.weight`.
     pub name: String,
+    /// Layer (`layer`).
     pub layer: usize,
+    /// Kind (`kind`).
     pub kind: LoraKind,
+    /// In features (`in_features`).
     pub in_features: usize,
     /// Output rows of each part the model holds: `[q, k, v]` of
     /// `in_proj_qkv`, `[query, gate]` of `q_proj`, else one.
@@ -1954,28 +2000,44 @@ pub fn lora_targets<S: TensorSource + ?Sized>(
 /// or of graph values, or one mask per site.
 #[derive(Clone, Debug)]
 pub struct Qwen35Lora<S> {
+    /// Layers (`layers`).
     pub layers: Vec<LayerLora<S>>,
 }
 
 #[derive(Clone, Debug)]
+/// Struct `LayerLora`.
 pub struct LayerLora<S> {
+    /// Mixer (`mixer`).
     pub mixer: MixerLora<S>,
+    /// Gate (`gate`).
     pub gate: Option<S>,
+    /// Up (`up`).
     pub up: Option<S>,
+    /// Down (`down`).
     pub down: Option<S>,
 }
 
 #[derive(Clone, Debug)]
+/// Enumeration `MixerLora`.
 pub enum MixerLora<S> {
+    /// `GatedDeltaNet` variant (gated delta net).
     GatedDeltaNet {
+        /// Qkv (`qkv`).
         qkv: Option<S>,
+        /// Z (`z`).
         z: Option<S>,
+        /// Out (`out`).
         out: Option<S>,
     },
+    /// `Attention` variant (attention).
     Attention {
+        /// Q (`q`).
         q: Option<S>,
+        /// K (`k`).
         k: Option<S>,
+        /// V (`v`).
         v: Option<S>,
+        /// O (`o`).
         o: Option<S>,
     },
 }

@@ -25,6 +25,7 @@ pub struct Budget {
 /// Implementations free at least `needed_bytes` of idle/reclaimable memory
 /// (e.g., from an internal freelist buffer cache). Returns the number of bytes actually freed.
 pub trait BudgetTrimHandler: Send + Sync + std::fmt::Debug {
+    /// Executes or returns trim memory.
     fn trim_memory(&self, needed_bytes: u64) -> u64;
 
     /// What this handler trims, as an opaque identity. [`Budget::add_trim_handler`]
@@ -82,6 +83,7 @@ pub struct Scratch<T> {
 }
 
 impl Budget {
+    /// Creates a new instance.
     pub fn new(cap_bytes: u64) -> Self {
         Self {
             inner: Arc::new(Inner {
@@ -257,10 +259,12 @@ impl Budget {
         }
     }
 
+    /// Executes or returns cap bytes.
     pub fn cap_bytes(&self) -> u64 {
         self.inner.cap_bytes
     }
 
+    /// Executes or returns live bytes.
     pub fn live_bytes(&self) -> Result<u64, OjasError> {
         Ok(self.inner.live_bytes.load(Ordering::Acquire))
     }
@@ -632,18 +636,22 @@ impl<T: Clone + Default> Scratch<T> {
         ))
     }
 
+    /// Executes or returns as slice.
     pub fn as_slice(&self) -> &[T] {
         &self.data
     }
 
+    /// Executes or returns as mut slice.
     pub fn as_mut_slice(&mut self) -> &mut [T] {
         &mut self.data
     }
 
+    /// Executes or returns len.
     pub fn len(&self) -> usize {
         self.data.len()
     }
 
+    /// Executes or returns is empty.
     pub fn is_empty(&self) -> bool {
         self.data.is_empty()
     }

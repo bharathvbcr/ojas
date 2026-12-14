@@ -20,6 +20,7 @@
 //! lightweight callers do not pull in GPU dependencies by default.
 
 #![forbid(unsafe_code)]
+#![deny(missing_docs)]
 
 /// GPT trainer configuration (`ojas_model::TrainConfig`).
 pub type GptTrainConfig = ojas_model::TrainConfig;

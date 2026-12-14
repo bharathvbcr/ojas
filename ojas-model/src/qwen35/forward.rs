@@ -96,9 +96,11 @@ impl ojas_core::HostSource for OnesF32 {
 pub struct Qwen35Tables {
     /// `[len, rotary_dim]`.
     pub cos: Tensor,
+    /// Sin (`sin`).
     pub sin: Tensor,
     /// `[hidden]` and `[head_dim]` ones.
     pub ones_hidden: Tensor,
+    /// Ones head (`ones_head`).
     pub ones_head: Tensor,
 }
 
@@ -188,10 +190,12 @@ impl Qwen35Tables {
         })
     }
 
+    /// Number of position rows in the RoPE tables.
     pub fn len(&self) -> usize {
         self.cos.shape()[0]
     }
 
+    /// Returns `true` if the RoPE tables have zero rows.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -228,7 +232,9 @@ impl Qwen35Tables {
 /// Every `1 + w` norm weight of a layer, formed on the graph.
 #[derive(Clone, Debug)]
 pub struct Qwen35LayerNorms<V> {
+    /// Input layer RMSNorm weight (`1 + w`).
     pub input: V,
+    /// Post-attention/mixer RMSNorm weight (`1 + w`).
     pub post: V,
     /// `(q_norm, k_norm)` of an attention layer.
     pub qk: Option<(V, V)>,
@@ -237,7 +243,9 @@ pub struct Qwen35LayerNorms<V> {
 /// Precomputed `1 + w` RMSNorm weights for every layer and the final norm.
 #[derive(Clone, Debug)]
 pub struct Qwen35Norms<V> {
+    /// Per-layer precomputed norm weights.
     pub layers: Vec<Qwen35LayerNorms<V>>,
+    /// Final model RMSNorm weight (`1 + w`).
     pub final_norm: V,
 }
 
@@ -270,14 +278,23 @@ pub fn precompute_norms<G: Graph>(
 /// Per-layer device-resident state for incremental Qwen3.5 decoding.
 pub enum Qwen35LayerCache {
     /// `[1, max_seq, kv_heads, head_dim]` K and V caches.
-    Attention { k: Tensor, v: Tensor },
+    Attention {
+        /// Key cache tensor.
+        k: Tensor,
+        /// Value cache tensor.
+        v: Tensor,
+    },
     /// Recurrent state `[1, gdn_heads, gdn_key_dim, gdn_value_dim]` and
     /// rolling pre-convolution input history `[1, conv_width - 1, C]` for
     /// `q`, `k`, and `v`.
     GatedDeltaNet {
+        /// Recurrent GDN state tensor.
         state: Option<Tensor>,
+        /// Rolling pre-convolution history for `q`.
         conv_q: Option<Tensor>,
+        /// Rolling pre-convolution history for `k`.
         conv_k: Option<Tensor>,
+        /// Rolling pre-convolution history for `v`.
         conv_v: Option<Tensor>,
     },
 }
@@ -1167,14 +1184,17 @@ impl RightPadded {
         Self::new(lengths, seq)
     }
 
+    /// Executes or returns batch.
     pub fn batch(&self) -> usize {
         self.lengths.len()
     }
 
+    /// Executes or returns seq.
     pub fn seq(&self) -> usize {
         self.seq
     }
 
+    /// Executes or returns lengths.
     pub fn lengths(&self) -> &[usize] {
         &self.lengths
     }

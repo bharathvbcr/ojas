@@ -75,6 +75,7 @@ pub struct PreflightRefusal {
     pub cap_bytes: u64,
     /// Bytes already live outside the estimate.
     pub live_bytes: u64,
+    /// Reason (`reason`).
     pub reason: RefusalReason,
     /// The bucket lies outside the calibrated token range.
     pub extrapolated: bool,
@@ -113,14 +114,26 @@ pub enum PreflightError {
     Refused(PreflightRefusal),
     /// The rows file or points are unusable: unreadable, malformed, a
     /// duplicate token count, a non-monotone peak, too few points.
-    Calibration { detail: String },
+    Calibration {
+        /// Detail (`detail`).
+        detail: String,
+    },
     /// No usable row for this snapshot. Never a pass.
-    NoRows { snapshot: String },
+    NoRows {
+        /// Snapshot (`snapshot`).
+        snapshot: String,
+    },
     /// Tokens, buckets or cap are not usable (zero or negative tokens, empty
     /// bucket list, tokens above every bucket).
-    InvalidInput { detail: String },
+    InvalidInput {
+        /// Detail (`detail`).
+        detail: String,
+    },
     /// A byte count did not fit `u64`.
-    Overflow { detail: String },
+    Overflow {
+        /// Detail (`detail`).
+        detail: String,
+    },
     /// The step closure failed with something other than a capacity refusal.
     Step(OjasError),
 }
@@ -149,7 +162,9 @@ impl std::error::Error for PreflightError {}
 /// One measured point: the device peak of a step at `tokens`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Point {
+    /// Tokens (`tokens`).
     pub tokens: u64,
+    /// Peak bytes (`peak_bytes`).
     pub peak_bytes: u64,
 }
 
@@ -332,6 +347,7 @@ impl Calibration {
         Self::from_rows_text(&text, snapshot)
     }
 
+    /// Executes or returns snapshot.
     pub fn snapshot(&self) -> &str {
         &self.snapshot
     }
@@ -367,10 +383,15 @@ impl Calibration {
 /// The analytic plan for a step that fits.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Plan {
+    /// Tokens (`tokens`).
     pub tokens: u64,
+    /// Bucket (`bucket`).
     pub bucket: u64,
+    /// Estimated bytes (`estimated_bytes`).
     pub estimated_bytes: u64,
+    /// Cap bytes (`cap_bytes`).
     pub cap_bytes: u64,
+    /// Live bytes (`live_bytes`).
     pub live_bytes: u64,
     /// The bucket lies outside the calibrated token range.
     pub extrapolated: bool,

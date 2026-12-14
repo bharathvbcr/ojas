@@ -66,19 +66,50 @@ use std::fmt;
 pub enum AllocError {
     /// The shared [`crate::Budget`] refused the charge: `requested` bytes on
     /// top of `live` would pass `cap`. A cache trim may cure it.
-    OverBudget { requested: u64, cap: u64, live: u64 },
+    OverBudget {
+        /// Requested (`requested`).
+        requested: u64,
+        /// Cap (`cap`).
+        cap: u64,
+        /// Live (`live`).
+        live: u64,
+    },
     /// The device refused a buffer that was inside the budget (the driver
     /// returned no buffer). `cap` is the device's recommended working set.
     /// Deferred releases that have not recycled yet may cure it, so a waited
     /// commit and one retry is the caller's choice.
-    Exhausted { requested: u64, cap: u64, live: u64 },
+    Exhausted {
+        /// Requested (`requested`).
+        requested: u64,
+        /// Cap (`cap`).
+        cap: u64,
+        /// Live (`live`).
+        live: u64,
+    },
     /// The request is past what the device can ever hold. `cap` is that
     /// limit. Permanent: no wait or trim cures it.
-    TooLarge { requested: u64, cap: u64, live: u64 },
+    TooLarge {
+        /// Requested (`requested`).
+        requested: u64,
+        /// Cap (`cap`).
+        cap: u64,
+        /// Live (`live`).
+        live: u64,
+    },
     /// Requested byte size or address violates hardware alignment constraints.
-    InvalidAlignment { requested: usize, alignment: usize },
+    InvalidAlignment {
+        /// Requested (`requested`).
+        requested: usize,
+        /// Alignment (`alignment`).
+        alignment: usize,
+    },
     /// The device can no longer allocate or run work.
-    DeviceLost { backend: BackendId, detail: String },
+    DeviceLost {
+        /// Backend (`backend`).
+        backend: BackendId,
+        /// Detail (`detail`).
+        detail: String,
+    },
 }
 
 impl AllocError {
@@ -199,11 +230,19 @@ pub enum FenceError {
     /// `value` is above [`Timeline::submitted`]: the work that would reach it
     /// has not been committed, so waiting would never return. The caller
     /// flushes pending work through the device thread and retries.
-    NotSubmitted { value: u64, submitted: u64 },
+    NotSubmitted {
+        /// Value (`value`).
+        value: u64,
+        /// Submitted (`submitted`).
+        submitted: u64,
+    },
     /// A conflicting lease is live (a write lease needs exclusivity), or a
     /// GPU bind was refused against a live host view. Refused, never
     /// blocked; the caller drops its lease or retries later.
-    Busy { detail: String },
+    Busy {
+        /// Detail (`detail`).
+        detail: String,
+    },
     /// The device was poisoned by a faulted command buffer, or by a run of
     /// timed-out waits the backend treats as loss. Permanent: every later
     /// fence call answers the same.
@@ -212,8 +251,11 @@ pub enum FenceError {
     /// `value` (it was at `completed`). The work is still queued and nothing
     /// is lost: the caller can wait again.
     TimedOut {
+        /// Value (`value`).
         value: u64,
+        /// Completed (`completed`).
         completed: u64,
+        /// Waited ms (`waited_ms`).
         waited_ms: u64,
     },
     /// The implementation does not provide this call (the default), or

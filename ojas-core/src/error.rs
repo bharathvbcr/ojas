@@ -150,20 +150,32 @@ impl CapacityDetail {
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum OjasError {
+    /// `Shape` variant (shape).
     Shape {
+        /// Op (`op`).
         op: &'static str,
+        /// Detail (`detail`).
         detail: String,
     },
+    /// `Dtype` variant (dtype).
     Dtype {
+        /// Op (`op`).
         op: &'static str,
+        /// Expected (`expected`).
         expected: DType,
+        /// Got (`got`).
         got: DType,
     },
+    /// `OutOfRange` variant (out of range).
     OutOfRange {
+        /// Op (`op`).
         op: &'static str,
+        /// Detail (`detail`).
         detail: String,
     },
+    /// `NonFinite` variant (non finite).
     NonFinite {
+        /// Op (`op`).
         op: &'static str,
     },
     /// Head dimension the selected backend's kernel cannot run.
@@ -171,7 +183,9 @@ pub enum OjasError {
     /// forward) and [`crate::METAL_MAX_GENERAL_HEAD_DIM`] (the backward, the
     /// general attention kernels, cached attention).
     UnsupportedHeadDim {
+        /// Head dim (`head_dim`).
         head_dim: u32,
+        /// Limit (`limit`).
         limit: u32,
     },
     /// The request would pass a configured byte cap, or the allocator refused it.
@@ -181,11 +195,15 @@ pub enum OjasError {
     /// with all three counts known. Backends with richer failure context attach a
     /// boxed [`CapacityDetail`] via [`OjasError::capacity_exceeded_with`].
     CapacityExceeded {
+        /// Requested (`requested`).
         requested: u64,
+        /// Cap (`cap`).
         cap: u64,
+        /// Live (`live`).
         live: u64,
         detail: Option<Box<CapacityDetail>>,
     },
+    /// `Poisoned` variant (poisoned).
     Poisoned,
     /// The backend's device can no longer run work: wgpu's device-lost
     /// callback fired, Metal's runtime was poisoned (a command buffer faulted
@@ -196,7 +214,9 @@ pub enum OjasError {
     /// backend where it detects the loss; loss is permanent, so every later
     /// call on that backend fails too. Open a new backend to continue.
     DeviceLost {
+        /// Backend (`backend`).
         backend: BackendId,
+        /// Detail (`detail`).
         detail: String,
     },
     /// A wait for the device to finish recorded work ran out of its budget
@@ -234,25 +254,36 @@ pub enum OjasError {
     /// own description. Shared by every backend that bounds a device wait
     /// (Metal today).
     WaitTimeout {
+        /// Backend (`backend`).
         backend: BackendId,
+        /// Waited ms (`waited_ms`).
         waited_ms: u64,
+        /// Detail (`detail`).
         detail: String,
     },
+    /// `Backend` variant (backend).
     Backend {
+        /// Id (`id`).
         id: BackendId,
+        /// Detail (`detail`).
         detail: String,
     },
     /// The named backend cannot run this op. There is no CPU fallback.
     Unsupported {
+        /// Op (`op`).
         op: &'static str,
+        /// Detail (`detail`).
         detail: String,
     },
     /// The tensor lives on a different device than the call needs.
     /// `found` is `None` for host memory. Nothing is copied implicitly;
     /// call [`crate::Tensor::to_host`] or [`crate::BackendCore::upload`].
     Placement {
+        /// Op (`op`).
         op: &'static str,
+        /// Expected (`expected`).
         expected: Option<BackendId>,
+        /// Found (`found`).
         found: Option<BackendId>,
     },
 }

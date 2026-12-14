@@ -199,6 +199,7 @@ impl KvCache {
         })
     }
 
+    /// Executes or returns len.
     pub fn len(&self) -> usize {
         self.kv.ring.len()
     }
@@ -213,6 +214,7 @@ impl KvCache {
         self.kv.ring.slots()
     }
 
+    /// Executes or returns is empty.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -343,18 +345,22 @@ impl CpuGpt {
         self.spec.kv_width()
     }
 
+    /// Executes or returns n embd.
     pub fn n_embd(&self) -> usize {
         self.spec.n_embd
     }
 
+    /// Executes or returns n layer.
     pub fn n_layer(&self) -> usize {
         self.spec.n_layer
     }
 
+    /// Executes or returns vocab.
     pub fn vocab(&self) -> usize {
         self.spec.vocab
     }
 
+    /// Executes or returns max seq.
     pub fn max_seq(&self) -> usize {
         self.spec.max_seq
     }

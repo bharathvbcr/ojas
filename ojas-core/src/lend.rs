@@ -45,7 +45,9 @@ use crate::{DType, OjasError, Tensor};
 /// own buffers (Metal's finite-scan marks, its snapshot of uploaded ids).
 #[derive(Clone, Copy, Debug)]
 pub enum HostSlice<'a> {
+    /// `F32` variant (f32).
     F32(&'a [f32]),
+    /// `U32` variant (u32).
     U32(&'a [u32]),
     /// bf16 bits (`f32` bits `>> 16`).
     Bf16(&'a [u16]),
@@ -54,6 +56,7 @@ pub enum HostSlice<'a> {
 }
 
 impl HostSlice<'_> {
+    /// Executes or returns dtype.
     pub fn dtype(&self) -> DType {
         match self {
             HostSlice::F32(_) => DType::F32,
@@ -72,6 +75,7 @@ impl HostSlice<'_> {
         }
     }
 
+    /// Executes or returns is empty.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
@@ -84,6 +88,7 @@ impl HostSlice<'_> {
 /// and send it back. An error ends the lend: no later tensor is folded, and
 /// the error is returned unchanged.
 pub trait HostFold: Any + Send {
+    /// Executes or returns fold.
     fn fold(&mut self, index: usize, window: HostSlice<'_>) -> Result<(), OjasError>;
 }
 
@@ -100,7 +105,9 @@ pub enum LendRoute {
 
 /// A finished lend: the fold, back from wherever it ran, and the route.
 pub struct Lent {
+    /// Fold (`fold`).
     pub fold: Box<dyn HostFold>,
+    /// Route (`route`).
     pub route: LendRoute,
 }
 

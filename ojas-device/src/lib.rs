@@ -8,6 +8,7 @@
 //! ([`free_bytes_fit`]), lives here once.
 
 #![deny(unsafe_code)]
+#![deny(missing_docs)]
 
 mod bandwidth;
 mod disk;
@@ -44,18 +45,26 @@ pub use tuning::{CacheBudget, GemmBlocks, GEMM_KC_MAX, GEMM_KC_STEP, GEMM_MC_MAX
 /// `Vulkan` here so it does not replace tessl.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Device {
+    /// `Cpu` variant (cpu).
     Cpu,
+    /// `Metal` variant (metal).
     Metal,
+    /// `Cuda` variant (cuda).
     Cuda,
+    /// `Hip` variant (hip).
     Hip,
+    /// `Vulkan` variant (vulkan).
     Vulkan,
 }
 
 /// A device a compiled-in probe actually saw.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DeviceInfo {
+    /// Name (`name`).
     pub name: String,
+    /// Vendor (`vendor`).
     pub vendor: String,
+    /// Backend (`backend`).
     pub backend: Device,
 }
 
@@ -63,23 +72,61 @@ pub struct DeviceInfo {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DeviceError {
     /// The runtime for `kind` was not compiled into this build.
-    NotCompiled { kind: Device },
+    NotCompiled {
+        /// Kind (`kind`).
+        kind: Device,
+    },
     /// The runtime is compiled, and no usable device answered.
-    NoDevice { kind: Device, detail: String },
+    NoDevice {
+        /// Kind (`kind`).
+        kind: Device,
+        /// Detail (`detail`).
+        detail: String,
+    },
     /// The caller asked for one kind and the call is bound to another.
-    DeviceMismatch { expected: Device, actual: Device },
+    DeviceMismatch {
+        /// Expected (`expected`).
+        expected: Device,
+        /// Actual (`actual`).
+        actual: Device,
+    },
     /// A size or a grid did not fit. The device itself was present.
-    Capacity { kind: Device, detail: String },
+    Capacity {
+        /// Kind (`kind`).
+        kind: Device,
+        /// Detail (`detail`).
+        detail: String,
+    },
     /// A kernel failed to compile. The device itself was present.
-    Compile { kind: Device, detail: String },
+    Compile {
+        /// Kind (`kind`).
+        kind: Device,
+        /// Detail (`detail`).
+        detail: String,
+    },
     /// A kernel failed to launch or finish. The device itself was present.
-    Launch { kind: Device, detail: String },
+    Launch {
+        /// Kind (`kind`).
+        kind: Device,
+        /// Detail (`detail`).
+        detail: String,
+    },
     /// A device answered and this build does not run on it, such as a
     /// device generation other than the one the kernels target.
-    Unsupported { kind: Device, detail: String },
+    Unsupported {
+        /// Kind (`kind`).
+        kind: Device,
+        /// Detail (`detail`).
+        detail: String,
+    },
     /// The device answered and the runtime around it failed to come up: a
     /// vendor library handle, a stream, or the first bounded wait.
-    Init { kind: Device, detail: String },
+    Init {
+        /// Kind (`kind`).
+        kind: Device,
+        /// Detail (`detail`).
+        detail: String,
+    },
 }
 
 impl fmt::Display for DeviceError {
