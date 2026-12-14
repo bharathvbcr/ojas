@@ -706,7 +706,7 @@ fn partial_select_keeps_the_full_sort_order_at_qwen_vocab() {
         ] {
             for s in 0..6 {
                 let mut a = SplitMix64::new(s);
-                let mut b = a.clone();
+                let mut b = a;
                 assert_eq!(
                     sample_token(&row, &c, &mut a).unwrap(),
                     full_sort_oracle(&row, &c, &mut b),
