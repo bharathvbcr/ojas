@@ -831,6 +831,38 @@ func TestContrastRatioAndAuditSVGContrast(t *testing.T) {
 	}
 }
 
+// Every graphical series, verdict, and parity band border color must meet
+// WCAG 2.2 SC 1.4.11 Non-text Contrast (>= 3.0:1) against both the white
+// canvas (#ffffff) and the parity band fill (#f2f4f7).
+func TestChartPaletteContrast(t *testing.T) {
+	type colorCheck struct {
+		name, hex string
+	}
+	var checks []colorCheck
+	for i, c := range palette {
+		checks = append(checks, colorCheck{fmt.Sprintf("palette[%d]", i), c})
+	}
+	checks = append(checks,
+		colorCheck{"verdictColor(faster)", verdictColor(0.5, band)},
+		colorCheck{"verdictColor(parity)", verdictColor(1.0, band)},
+		colorCheck{"verdictColor(slower)", verdictColor(2.0, band)},
+		colorCheck{"parityBandBorder", parityBandBorder},
+	)
+	backgrounds := []string{"#ffffff", parityBandFill}
+	const minContrast = 3.0
+	for _, chk := range checks {
+		for _, bg := range backgrounds {
+			ratio, ok := contrastRatio(chk.hex, bg)
+			if !ok {
+				t.Fatalf("%s (%s) vs %s: invalid hex color", chk.name, chk.hex, bg)
+			}
+			if ratio < minContrast {
+				t.Errorf("%s (%s) contrast against %s is %.2f:1, want >= %.1f:1", chk.name, chk.hex, bg, ratio, minContrast)
+			}
+		}
+	}
+}
+
 // Code below was printed by a throwaway Python script that ran bench/aggregate.py
 // and bench/plotlib.py (the oracle) before they were removed.
 

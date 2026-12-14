@@ -1190,6 +1190,7 @@ func runAggregate(args []string, stdout, stderr io.Writer) int {
 const (
 	green, grey, red, blue, orange = "#2a9d8f", "#687078", "#d1495b", "#3d6fb6", "#b8640b"
 	parityBandFill                 = "#f2f4f7"
+	parityBandBorder               = grey
 	font                           = `font-family="Helvetica,Arial,sans-serif" font-size="12"`
 )
 
@@ -1516,8 +1517,8 @@ func ratioChart(rows []ratioRow, title, subtitle string, band float64) (string, 
 	bx0, bx1 := ff(x(1/band), 1), ff(x(band), 1)
 	pct := int((band - 1) * 100)
 	s = append(s, fmt.Sprintf(`<rect x="%s" y="%d" width="%s" height="%d" fill="%s"/>`, bx0, top-6, ff(x(band)-x(1/band), 1), bot-top+6, parityBandFill))
-	s = append(s, fmt.Sprintf(`<line x1="%s" x2="%s" y1="%d" y2="%d" stroke="%s" stroke-width="1" stroke-dasharray="4,3"/>`, bx0, bx0, top-6, bot, grey))
-	s = append(s, fmt.Sprintf(`<line x1="%s" x2="%s" y1="%d" y2="%d" stroke="%s" stroke-width="1" stroke-dasharray="4,3"/>`, bx1, bx1, top-6, bot, grey))
+	s = append(s, fmt.Sprintf(`<line x1="%s" x2="%s" y1="%d" y2="%d" stroke="%s" stroke-width="1" stroke-dasharray="4,3"/>`, bx0, bx0, top-6, bot, parityBandBorder))
+	s = append(s, fmt.Sprintf(`<line x1="%s" x2="%s" y1="%d" y2="%d" stroke="%s" stroke-width="1" stroke-dasharray="4,3"/>`, bx1, bx1, top-6, bot, parityBandBorder))
 	s = append(s, fmt.Sprintf(`<text x="%s" y="%d" text-anchor="end" font-size="10" fill="#444">-%d%%</text>`, ff(x(1/band)-3, 1), top-9, pct))
 	s = append(s, fmt.Sprintf(`<text x="%s" y="%d" text-anchor="start" font-size="10" fill="#444">+%d%%</text>`, ff(x(band)+3, 1), top-9, pct))
 	for _, t := range ticks(lo, hi) {
