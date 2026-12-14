@@ -1471,7 +1471,7 @@ func TestNonTextContrastGuardrailRejectsLowOpacityBorders(t *testing.T) {
 		},
 		"copy button without semantic border": {
 			html:    `<a href="#ok" class="glass-card">OK</a>`,
-			ref:     strings.Replace(string(refCSS), "padding: .15rem .5rem; border: 1px solid var(--control-border);", "padding: .15rem .5rem;", 1),
+			ref:     strings.Replace(string(refCSS), "padding: .25rem .6rem; border: 1px solid var(--control-border);", "padding: .25rem .6rem;", 1),
 			wantSub: ".prose-ojas .copy",
 		},
 	}
