@@ -3,7 +3,7 @@
 _Read at ojas d405669 plus the uncommitted working tree, 2026-11-22. Claims carry file:line evidence; where code and this page disagree, the code wins._
 
 This page tours the subsystems of the ojas workspace one by one: what each is for, where its entry points are, a snippet lifted from a real test, and the traps. It follows the main path of each crate and links to the crate README for depth. Sibling pages: [index](README.md), [why ojas](why-ojas.md), [getting started](getting-started.md), [specifications](specifications.md), [limitations and known issues](limitations-and-known-issues.md), [notes for AI agents](for-ai-agents.md).
-Conventions. Paths are relative to the ojas repo root. Line numbers were read at the stamp above and will drift; the symbol name is the stable handle. Snippets are trimmed from the cited test, never written fresh. "(inferred)" marks a claim I derived but did not see stated or run; "(unverified)" marks one I could not check. I did not build or run anything for this page, so every behavioural claim is from reading code or a dated report, not from a run.
+Conventions. Paths are relative to the ojas repo root. Line numbers were read at the stamp above and will drift; the symbol name is the stable handle. Snippets are trimmed from the cited test, never written fresh. "(inferred)" marks a claim I derived but did not see stated or run; "(unverified)" marks one I could not check. Non-ignored Rust snippets on this page are compile-checked against the workspace by `cargo run -p xtask -- doc-snippets --check` in CI; prose behavioural claims come from reading code or a dated report.
 
 ## Map of the workspace
 
@@ -133,6 +133,8 @@ let grads: Vec<Option<Vec<u32>>> = [x, w1, w2]
     .iter()
     .map(|&v| {
         tape.grad(v)
+            .unwrap()
+            .present()
             .map(|g| g.to_f32_vec().unwrap().into_iter().map(f32::to_bits).collect())
     })
     .collect();
@@ -140,7 +142,7 @@ let grads: Vec<Option<Vec<u32>>> = [x, w1, w2]
 
 **Gotchas.**
 
-- `grad` returns `Option`: a frozen leaf's gradient is absent, not zero (`ojas-autograd/tests/frozen.rs:1-6`). The dX-only backward is bit-equal to the full path and allocates no weight gradient (same file, `dx_only_equals_the_full_path_bit_for_bit_and_allocates_no_dw`).
+- `grad` returns `Result<Grad<&Tensor>, OjasError>`, where `Grad` distinguishes `Present`, `Frozen`, `Taken`, and `NotComputed` (call `.present()` for an `Option<&Tensor>`): a frozen leaf's gradient is `Grad::Frozen`, not zero (`ojas-autograd/src/tape.rs:40-60`, `ojas-autograd/tests/frozen.rs:1-6`). The dX-only backward is bit-equal to the full path and allocates no weight gradient (same file, `dx_only_equals_the_full_path_bit_for_bit_and_allocates_no_dw`).
 - `backward_seeded` scales the root seed; the Qwen3.5 provider uses it to turn a mean cross-entropy into a scaled sum (`ojas-model/src/qwen35/step_provider.rs:1-40` module docs). A subnormal or otherwise unsafe seed is refused.
 - On a device backend the forward and backward are meant to do zero intermediate readbacks; the loss download is the audited exception (`ojas-autograd/tests/device_tape.rs:26-37` asserts `device_readbacks` is unchanged across forward and backward on a resident test double).
 - A tape holds every recorded value until dropped or cleared; for deep models use activation checkpointing (section 5, `ActivationCheckpoint`) instead of a bigger budget.
@@ -228,6 +230,7 @@ let mut resumed = Trainer::resume_from(resume_backend, ckpt_dir, TokenBin::open_
 use std::path::PathBuf;
 use ojas_core::{Budget, DType, Numerics};
 use ojas_cpu::CpuBackend;
+use ojas_io::SafeTensors;
 use ojas_model::lora::LoraConfig;
 use ojas_model::qwen35::adapters::BaseIdentity;
 use ojas_model::qwen35::{
@@ -236,7 +239,7 @@ use ojas_model::qwen35::{
 use ojas_model::{ActivationCheckpoint, DEFAULT_CE_CHUNK};
 use ojas_train::lappi::lm::{NextToken, WindowBatch};
 use ojas_train::lappi::run_control::MonotonicClock;
-use ojas_train::lappi::trainer::{train, Hooks, ResumeState, TrainConfig};
+use ojas_train::lappi::trainer::{train, Hooks, TrainConfig};
 
 fn run_lora(
     spec: Qwen35Spec,
@@ -248,7 +251,8 @@ fn run_lora(
 ) {
     let backend = CpuBackend::new(Budget::new(1 << 30)).with_numerics(Numerics::Exact);
     let lora_cfg = LoraConfig::new(4, 8.0, 0.0).unwrap();
-    let targets = lora_targets(&spec, LORA_KINDS);
+    let base_st = SafeTensors::open(&base_path).unwrap();
+    let targets = lora_targets(&spec, &base_st, "model.", &LORA_KINDS).unwrap();
     let mut provider = TapeStepProvider::open_lora(
         backend,
         DeviceHooks::default(),
@@ -256,6 +260,7 @@ fn run_lora(
             spec,
             prefix: "model.".to_string(),
             base_path,
+            base_file: None,
             base_id,
             linears: DType::F32,
             table: DType::F32,
@@ -269,10 +274,10 @@ fn run_lora(
     let _ = train(
         &mut provider,
         &mut NextToken::new(1).unwrap(),
-        batches,
+        batches.into_iter().map(Ok),
         train_cfg,
         &MonotonicClock::new(),
-        ResumeState::Fresh,
+        None,
         &mut Hooks::default(),
     )
     .unwrap();
@@ -281,7 +286,7 @@ fn run_lora(
 
 **Metal path.** Same provider, with two hooks that make the backend honour a frozen base and a child budget. The Metal hooks, from `ojas-qwen35/tests/gpu_tape_provider.rs:287-292`:
 
-```rust
+```rust,ignore
 DeviceHooks {
     freeze: Some(Box::new(|m: &MetalBackend, t: &Tensor| m.freeze_checked(t))),
     rebind: Some(Box::new(|m: &MetalBackend, b: Budget| m.with_budget(b))),
@@ -320,12 +325,13 @@ Self-contained decoding and sampling (see `ojas-infer/tests/sampling.rs:307-323`
 ```rust
 use ojas_core::Budget;
 use ojas_infer::{CpuGpt, GenerateConfig, KvCache, SamplingConfig};
-use ojas_model::{init_params, ModelSpec};
+use ojas_model::{init_params, ModelParams, ModelSpec};
 
 let budget = Budget::new(1 << 28);
 let spec = ModelSpec::tiny();
 let params = init_params(&spec, 7, &budget).unwrap();
-let model = CpuGpt::new(spec.clone(), params, budget.clone()).unwrap();
+let weights = ModelParams::from_flat(&spec, params).unwrap();
+let model = CpuGpt::new(&spec, &weights).unwrap();
 let mut cache = KvCache::for_model(&model, spec.max_seq, &budget).unwrap();
 let prompt = [1u32, 2, 3, 4];
 let cfg = GenerateConfig {
@@ -363,9 +369,10 @@ assert_eq!(greedy, model.greedy_decode(&prompt, &mut cache, 8).unwrap());
 From the sampler test (`ojas-data/tests/sampler.rs:66-76`): 103 tokens with T = 8 give 12 windows, each visited once per epoch.
 
 ```rust
+use std::path::Path;
 use ojas_data::{BatchSampler, SamplerConfig, TokenBin};
 
-let tokens = TokenBin::open_headerless("tokens.bin").unwrap();
+let tokens = TokenBin::open_headerless(Path::new("tokens.bin")).unwrap();
 let mut s = BatchSampler::new(&tokens, SamplerConfig { seq_len: 8, batch: 5, seed: 7 }).unwrap();
 let before = s.cursor();                                          // DataCursor { shard: epoch, token_index: ordinal }
 let b = s.next_batch().unwrap();                                  // b.x, b.y: [batch, seq_len] u32

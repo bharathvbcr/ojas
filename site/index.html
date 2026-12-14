@@ -1976,7 +1976,7 @@ func main() {
     fmt.Println(text)
 }`,
       rust: `use ojas_autograd::Tape;
-use ojas_core::{Budget, OjasError, Tensor};
+use ojas_core::{Budget, DType, OjasError, Tensor};
 use ojas_cpu::CpuBackend;
 
 fn main() -> Result<(), OjasError> {
@@ -1994,9 +1994,10 @@ fn main() -> Result<(), OjasError> {
     let w = tape.leaf(w)?;
     let y = tape.linear(x, w)?;
     let y = tape.silu(y)?;
-    tape.backward(y)?; // seeds y with ones
+    let seed = Tensor::ones(&[2, 32, 64], DType::F32, &budget)?;
+    tape.backward_with_grad(y, seed)?;
 
-    let dw = tape.grad(w).expect("w has a gradient");
+    let dw = tape.grad(w)?.present().expect("w has a gradient");
     println!("dW shape {:?}", dw.shape());
 
     // 16 KiB of input against a 1 KiB budget is refused, not clamped.
@@ -2013,7 +2014,7 @@ fn main() -> Result<(), OjasError> {
    catch_unwind on a gusset worker catches panics, not aborts. */`,
     };
     const codeOutputs = {
-      rust: 'dW shape [64, 64]\ncapacity exceeded: requested 16384 bytes, cap 1024, live 0',
+      rust: 'dW shape [64, 64]\ncapacity exceeded: requested 16384 bytes, cap 1024 bytes, live 0 bytes (hint: lower batch size or raise the budget cap)',
     };
     let activeLang = 'rust';
     function showSnippet(lang) {

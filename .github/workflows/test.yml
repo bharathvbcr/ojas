@@ -254,6 +254,10 @@ jobs:
       - name: capabilities.json matches Cargo metadata and Rust source
         working-directory: ${{ env.OJAS }}
         run: cargo run -p xtask -- doc-parity --check
+      - name: Rust doc snippets compile and hero output matches
+        if: runner.os == 'Linux'
+        working-directory: ${{ env.OJAS }}
+        run: cargo run -p xtask -- doc-snippets --check
       - name: site is generated from the markdown
         if: runner.os == 'Linux'
         working-directory: ${{ env.OJAS }}

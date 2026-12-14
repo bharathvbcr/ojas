@@ -173,7 +173,7 @@
       <article class="prose-ojas">
 <h1 id="using-ojas-a-feature-guide">Using ojas: a feature guide <a class="anchor" href="#using-ojas-a-feature-guide" aria-label="Link to this section">#</a></h1>
 <p>_Read at ojas d405669 plus the uncommitted working tree, 2026-11-22. Claims carry file:line evidence; where code and this page disagree, the code wins._</p>
-<p>This page tours the subsystems of the ojas workspace one by one: what each is for, where its entry points are, a snippet lifted from a real test, and the traps. It follows the main path of each crate and links to the crate README for depth. Sibling pages: <a href="handbook.html">index</a>, <a href="handbook-why-ojas.html">why ojas</a>, <a href="handbook-getting-started.html">getting started</a>, <a href="handbook-specifications.html">specifications</a>, <a href="handbook-limitations-and-known-issues.html">limitations and known issues</a>, <a href="handbook-for-ai-agents.html">notes for AI agents</a>. Conventions. Paths are relative to the ojas repo root. Line numbers were read at the stamp above and will drift; the symbol name is the stable handle. Snippets are trimmed from the cited test, never written fresh. &#34;(inferred)&#34; marks a claim I derived but did not see stated or run; &#34;(unverified)&#34; marks one I could not check. I did not build or run anything for this page, so every behavioural claim is from reading code or a dated report, not from a run.</p>
+<p>This page tours the subsystems of the ojas workspace one by one: what each is for, where its entry points are, a snippet lifted from a real test, and the traps. It follows the main path of each crate and links to the crate README for depth. Sibling pages: <a href="handbook.html">index</a>, <a href="handbook-why-ojas.html">why ojas</a>, <a href="handbook-getting-started.html">getting started</a>, <a href="handbook-specifications.html">specifications</a>, <a href="handbook-limitations-and-known-issues.html">limitations and known issues</a>, <a href="handbook-for-ai-agents.html">notes for AI agents</a>. Conventions. Paths are relative to the ojas repo root. Line numbers were read at the stamp above and will drift; the symbol name is the stable handle. Snippets are trimmed from the cited test, never written fresh. &#34;(inferred)&#34; marks a claim I derived but did not see stated or run; &#34;(unverified)&#34; marks one I could not check. Non-ignored Rust snippets on this page are compile-checked against the workspace by <code>cargo run -p xtask -- doc-snippets --check</code> in CI; prose behavioural claims come from reading code or a dated report.</p>
 <h2 id="map-of-the-workspace">Map of the workspace <a class="anchor" href="#map-of-the-workspace" aria-label="Link to this section">#</a></h2>
 <p>The workspace members are listed in <code>Cargo.toml:3-24</code> (20 crates). The ones this page covers:</p>
 <div class="table-wrap"><table>
@@ -293,12 +293,14 @@ let grads: Vec&lt;Option&lt;Vec&lt;u32&gt;&gt;&gt; = [x, w1, w2]
     .iter()
     .map(|&amp;v| {
         tape.grad(v)
+            .unwrap()
+            .present()
             .map(|g| g.to_f32_vec().unwrap().into_iter().map(f32::to_bits).collect())
     })
     .collect();</code></pre></div>
 <p><strong>Gotchas.</strong></p>
 <ul>
-<li><code>grad</code> returns <code>Option</code>: a frozen leaf&#39;s gradient is absent, not zero (<code>ojas-autograd/tests/frozen.rs:1-6</code>). The dX-only backward is bit-equal to the full path and allocates no weight gradient (same file, <code>dx_only_equals_the_full_path_bit_for_bit_and_allocates_no_dw</code>).
+<li><code>grad</code> returns <code>Result&lt;Grad&lt;&amp;Tensor&gt;, OjasError&gt;</code>, where <code>Grad</code> distinguishes <code>Present</code>, <code>Frozen</code>, <code>Taken</code>, and <code>NotComputed</code> (call <code>.present()</code> for an <code>Option&lt;&amp;Tensor&gt;</code>): a frozen leaf&#39;s gradient is <code>Grad::Frozen</code>, not zero (<code>ojas-autograd/src/tape.rs:40-60</code>, <code>ojas-autograd/tests/frozen.rs:1-6</code>). The dX-only backward is bit-equal to the full path and allocates no weight gradient (same file, <code>dx_only_equals_the_full_path_bit_for_bit_and_allocates_no_dw</code>).
 </li>
 <li><code>backward_seeded</code> scales the root seed; the Qwen3.5 provider uses it to turn a mean cross-entropy into a scaled sum (<code>ojas-model/src/qwen35/step_provider.rs:1-40</code> module docs). A subnormal or otherwise unsafe seed is refused.
 </li>
@@ -389,6 +391,7 @@ let mut resumed = Trainer::resume_from(resume_backend, ckpt_dir, TokenBin::open_
 <div class="code"><span class="code-lang">rust</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>use std::path::PathBuf;
 use ojas_core::{Budget, DType, Numerics};
 use ojas_cpu::CpuBackend;
+use ojas_io::SafeTensors;
 use ojas_model::lora::LoraConfig;
 use ojas_model::qwen35::adapters::BaseIdentity;
 use ojas_model::qwen35::{
@@ -397,7 +400,7 @@ use ojas_model::qwen35::{
 use ojas_model::{ActivationCheckpoint, DEFAULT_CE_CHUNK};
 use ojas_train::lappi::lm::{NextToken, WindowBatch};
 use ojas_train::lappi::run_control::MonotonicClock;
-use ojas_train::lappi::trainer::{train, Hooks, ResumeState, TrainConfig};
+use ojas_train::lappi::trainer::{train, Hooks, TrainConfig};
 
 fn run_lora(
     spec: Qwen35Spec,
@@ -409,7 +412,8 @@ fn run_lora(
 ) {
     let backend = CpuBackend::new(Budget::new(1 &lt;&lt; 30)).with_numerics(Numerics::Exact);
     let lora_cfg = LoraConfig::new(4, 8.0, 0.0).unwrap();
-    let targets = lora_targets(&amp;spec, LORA_KINDS);
+    let base_st = SafeTensors::open(&amp;base_path).unwrap();
+    let targets = lora_targets(&amp;spec, &amp;base_st, &#34;model.&#34;, &amp;LORA_KINDS).unwrap();
     let mut provider = TapeStepProvider::open_lora(
         backend,
         DeviceHooks::default(),
@@ -417,6 +421,7 @@ fn run_lora(
             spec,
             prefix: &#34;model.&#34;.to_string(),
             base_path,
+            base_file: None,
             base_id,
             linears: DType::F32,
             table: DType::F32,
@@ -430,10 +435,10 @@ fn run_lora(
     let _ = train(
         &amp;mut provider,
         &amp;mut NextToken::new(1).unwrap(),
-        batches,
+        batches.into_iter().map(Ok),
         train_cfg,
         &amp;MonotonicClock::new(),
-        ResumeState::Fresh,
+        None,
         &amp;mut Hooks::default(),
     )
     .unwrap();
@@ -474,12 +479,13 @@ fn run_lora(
 <p>Self-contained decoding and sampling (see <code>ojas-infer/tests/sampling.rs:307-323</code>):</p>
 <div class="code"><span class="code-lang">rust</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>use ojas_core::Budget;
 use ojas_infer::{CpuGpt, GenerateConfig, KvCache, SamplingConfig};
-use ojas_model::{init_params, ModelSpec};
+use ojas_model::{init_params, ModelParams, ModelSpec};
 
 let budget = Budget::new(1 &lt;&lt; 28);
 let spec = ModelSpec::tiny();
 let params = init_params(&amp;spec, 7, &amp;budget).unwrap();
-let model = CpuGpt::new(spec.clone(), params, budget.clone()).unwrap();
+let weights = ModelParams::from_flat(&amp;spec, params).unwrap();
+let model = CpuGpt::new(&amp;spec, &amp;weights).unwrap();
 let mut cache = KvCache::for_model(&amp;model, spec.max_seq, &amp;budget).unwrap();
 let prompt = [1u32, 2, 3, 4];
 let cfg = GenerateConfig {
@@ -516,9 +522,10 @@ assert_eq!(greedy, model.greedy_decode(&amp;prompt, &amp;mut cache, 8).unwrap())
 <tr><td><code>check_gpt2_pre_tokenizer</code></td><td><code>ojas-data/src/bpe.rs:655</code></td></tr>
 </tbody></table></div>
 <p>From the sampler test (<code>ojas-data/tests/sampler.rs:66-76</code>): 103 tokens with T = 8 give 12 windows, each visited once per epoch.</p>
-<div class="code"><span class="code-lang">rust</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>use ojas_data::{BatchSampler, SamplerConfig, TokenBin};
+<div class="code"><span class="code-lang">rust</span><button type="button" class="copy" aria-label="Copy code">Copy</button><pre><code>use std::path::Path;
+use ojas_data::{BatchSampler, SamplerConfig, TokenBin};
 
-let tokens = TokenBin::open_headerless(&#34;tokens.bin&#34;).unwrap();
+let tokens = TokenBin::open_headerless(Path::new(&#34;tokens.bin&#34;)).unwrap();
 let mut s = BatchSampler::new(&amp;tokens, SamplerConfig { seq_len: 8, batch: 5, seed: 7 }).unwrap();
 let before = s.cursor();                                          // DataCursor { shard: epoch, token_index: ordinal }
 let b = s.next_batch().unwrap();                                  // b.x, b.y: [batch, seq_len] u32</code></pre></div>

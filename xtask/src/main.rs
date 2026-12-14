@@ -2,6 +2,7 @@
 
 mod capabilities;
 mod json;
+mod snippets;
 
 use std::env;
 use std::fs;
@@ -9,6 +10,12 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 const DEFAULT_OUTPUT: &str = "docs/data/capabilities.json";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Subcommand {
+    DocParity,
+    DocSnippets,
+}
 
 fn main() -> ExitCode {
     match run(env::args().skip(1).collect()) {
@@ -21,6 +28,7 @@ fn main() -> ExitCode {
 }
 
 fn run(args: Vec<String>) -> Result<(), String> {
+    let mut subcommand = Subcommand::DocParity;
     let mut check = false;
     let mut output: Option<PathBuf> = None;
     let mut repo_root: Option<PathBuf> = None;
@@ -29,6 +37,11 @@ fn run(args: Vec<String>) -> Result<(), String> {
     while i < args.len() {
         match args[i].as_str() {
             "doc-parity" => {
+                subcommand = Subcommand::DocParity;
+                i += 1;
+            }
+            "doc-snippets" => {
+                subcommand = Subcommand::DocSnippets;
                 i += 1;
             }
             "--check" => {
@@ -53,7 +66,7 @@ fn run(args: Vec<String>) -> Result<(), String> {
             }
             "-h" | "--help" => {
                 println!(
-                    "Usage: cargo run -p xtask -- [doc-parity] [--check] [--output <path>] [--repo-root <path>]"
+                    "Usage:\n  cargo run -p xtask -- [doc-parity] [--check] [--output <path>] [--repo-root <path>]\n  cargo run -p xtask -- doc-snippets [--check] [--repo-root <path>]"
                 );
                 return Ok(());
             }
@@ -74,6 +87,13 @@ fn run(args: Vec<String>) -> Result<(), String> {
             "{} does not contain Cargo.toml; run from the ojas repository root or pass --repo-root",
             root.display()
         ));
+    }
+
+    if subcommand == Subcommand::DocSnippets {
+        if output.is_some() {
+            return Err("--output is only supported with `doc-parity`".to_string());
+        }
+        return snippets::check(&root);
     }
 
     let out_path = match output {
