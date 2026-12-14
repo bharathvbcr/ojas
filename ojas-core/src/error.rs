@@ -201,6 +201,7 @@ pub enum OjasError {
         cap: u64,
         /// Live (`live`).
         live: u64,
+        /// Optional structured capacity diagnostics (cause, op, device context, known-count flags).
         detail: Option<Box<CapacityDetail>>,
     },
     /// `Poisoned` variant (poisoned).
