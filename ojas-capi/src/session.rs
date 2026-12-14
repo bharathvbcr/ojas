@@ -166,7 +166,10 @@ pub fn memory_ceiling() -> Result<(u64, u64), String> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DeviceKind {
     /// [`ojas_cpu::CpuBackend`]; `threads > 1` uses `CpuBackend::with_threads`.
-    Cpu { threads: usize },
+    Cpu {
+        /// Threads (`threads`).
+        threads: usize,
+    },
     /// The session's own `MetalBackend`, opened at load.
     Metal,
     /// The session's own `WgpuBackend`, opened at load. Its non-finite fault
@@ -178,13 +181,16 @@ pub enum DeviceKind {
 }
 
 #[derive(Clone)]
+/// Struct `Session`.
 pub struct Session {
+    /// Id (`id`).
     pub id: u64,
     /// The file or checkpoint directory the model came from; `None` for a
     /// fresh init.
     pub path: Option<PathBuf>,
     /// Parameter tensors in the model.
     pub tensors: u32,
+    /// Device (`device`).
     pub device: DeviceKind,
     /// The bytes the session's budget allows: the caller's number, or less
     /// when the device plan cut it to what the device has room for
@@ -254,15 +260,18 @@ fn lock() -> MutexGuard<'static, Table> {
     }
 }
 
+/// Executes or returns set last error.
 pub fn set_last_error(msg: impl Into<String>) {
     let mut slot = LAST_ERROR.lock().unwrap_or_else(|e| e.into_inner());
     *slot = msg.into();
 }
 
+/// Executes or returns last error.
 pub fn last_error() -> String {
     LAST_ERROR.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+/// Executes or returns clear last error.
 pub fn clear_last_error() {
     let mut slot = LAST_ERROR.lock().unwrap_or_else(|e| e.into_inner());
     slot.clear();
@@ -287,6 +296,7 @@ pub fn take_last_error(dst: &mut [u8]) -> usize {
     full
 }
 
+/// Executes or returns set model root.
 pub fn set_model_root(path: &str) -> Result<(), String> {
     if path.is_empty() || path.contains('\0') {
         return Err("model root is empty or contains NUL".to_string());
@@ -376,6 +386,7 @@ pub fn try_free(id: u64) -> Result<(), String> {
     Ok(())
 }
 
+/// Executes or returns session count.
 pub fn session_count() -> usize {
     lock().sessions.len()
 }
@@ -386,16 +397,27 @@ pub fn session_count() -> usize {
 /// lock (`try_lock` only), so a wedged GPU op cannot stall telemetry.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MemoryTelemetry {
+    /// Current live Rust host heap bytes tracked by `gusset::Counting`.
     pub host_heap_live_bytes: u64,
+    /// Peak Rust host heap bytes observed since process start.
     pub host_heap_peak_bytes: u64,
+    /// Current Metal device allocated bytes (`MTLDevice::currentAllocatedSize`).
     pub metal_allocated_bytes: u64,
+    /// Peak Metal device allocated bytes observed across active sessions.
     pub metal_peak_allocated_bytes: u64,
+    /// Recommended maximum Metal working set size reported by `MTLDevice`.
     pub metal_recommended_working_set_bytes: u64,
+    /// Sum of Metal buffer pool cache capacities across active sessions.
     pub metal_pool_cache_bytes: u64,
+    /// Sum of reserved wgpu device bytes reported across active sessions.
     pub wgpu_reserved_bytes: u64,
+    /// Sum of wgpu buffer pool cache capacities across active sessions.
     pub wgpu_pool_cache_bytes: u64,
+    /// Number of currently parked wgpu queue-drop threads.
     pub wgpu_drops_parked: u64,
+    /// Cumulative count of wgpu queue-drop waits that timed out.
     pub wgpu_drops_timed_out: u64,
+    /// Number of currently open model sessions in this process.
     pub active_sessions: u32,
 }
 
@@ -455,10 +477,12 @@ pub fn memory_telemetry() -> MemoryTelemetry {
     out
 }
 
+/// Executes or returns clear sessions.
 pub fn clear_sessions() {
     lock().sessions.clear();
 }
 
+/// Executes or returns reset sessions.
 pub fn reset_sessions() {
     clear_sessions();
 }

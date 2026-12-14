@@ -2,6 +2,7 @@
 //!
 //! `ojas-capi` is an rlib. This crate is the only `staticlib`, and its
 //! archive is `libgusset.a` because cgo passes `-lgusset`.
+#![deny(missing_docs)]
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -106,21 +107,35 @@ pub extern "C" fn ojas_set_heap_ceiling(bytes: u64) -> u64 {
     HEAP_CEILING.swap(bytes, Ordering::Relaxed)
 }
 
+/// Maximum byte length accepted by [`ojas_set_model_root`].
+///
+/// Matches [`ojas_capi::INLINE_PATH_MAX`] (4096 bytes) and is bounded by
+/// `isize::MAX as usize` so `std::slice::from_raw_parts` is never called with
+/// an out-of-range length.
+pub const MAX_MODEL_ROOT_BYTES: usize = ojas_capi::INLINE_PATH_MAX;
+const _: () = assert!(MAX_MODEL_ROOT_BYTES <= isize::MAX as usize);
+
 /// # Safety
-/// `ptr` is readable for `len` bytes for the duration of this call, or
-/// `ptr` is null when `len` is 0. The bytes are copied before return.
+/// When `len` is non-zero and at most [`MAX_MODEL_ROOT_BYTES`], `ptr` is
+/// readable for `len` bytes for the duration of this call. `ptr` may be null
+/// when `len` is 0. The bytes are copied before return.
 #[no_mangle]
 pub unsafe extern "C" fn ojas_set_model_root(ptr: *const u8, len: usize) -> i32 {
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let bytes = if ptr.is_null() {
-            if len == 0 {
-                &[][..]
-            } else {
-                ojas_capi::set_last_error("model root pointer is null");
-                return -1;
-            }
+        let bytes = if len == 0 {
+            &[][..]
+        } else if ptr.is_null() {
+            ojas_capi::set_last_error("model root pointer is null");
+            return -1;
+        } else if len > MAX_MODEL_ROOT_BYTES {
+            ojas_capi::set_last_error(format!(
+                "model root length {len} exceeds maximum of {MAX_MODEL_ROOT_BYTES} bytes"
+            ));
+            return -1;
         } else {
-            // SAFETY: the caller keeps `ptr` valid for `len` bytes until return.
+            // SAFETY: `len` is non-zero and at most `MAX_MODEL_ROOT_BYTES`
+            // (`<= isize::MAX as usize`), `ptr` is non-null, and the caller
+            // keeps `ptr` valid for `len` bytes until return.
             unsafe { std::slice::from_raw_parts(ptr, len) }
         };
         let text = match std::str::from_utf8(bytes) {
@@ -194,6 +209,7 @@ pub extern "C" fn ojas_engine_reset() {
 }
 
 #[no_mangle]
+/// Executes or returns ojas last error len.
 pub extern "C" fn ojas_last_error_len() -> usize {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         ojas_capi::last_error().len()
@@ -273,17 +289,29 @@ pub unsafe extern "C" fn ojas_take_last_error(dst: *mut u8, cap: usize) -> usize
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct OjasMemoryTelemetry {
+    /// Current live Rust host heap bytes tracked by `gusset::Counting`.
     pub host_heap_live_bytes: u64,
+    /// Peak Rust host heap bytes observed since process start.
     pub host_heap_peak_bytes: u64,
+    /// Current Metal device allocated bytes (`MTLDevice::currentAllocatedSize`).
     pub metal_allocated_bytes: u64,
+    /// Peak Metal device allocated bytes observed across active sessions.
     pub metal_peak_allocated_bytes: u64,
+    /// Recommended maximum Metal working set size reported by `MTLDevice`.
     pub metal_recommended_working_set_bytes: u64,
+    /// Sum of Metal buffer pool cache capacities across active sessions.
     pub metal_pool_cache_bytes: u64,
+    /// Sum of reserved wgpu device bytes reported across active sessions.
     pub wgpu_reserved_bytes: u64,
+    /// Sum of wgpu buffer pool cache capacities across active sessions.
     pub wgpu_pool_cache_bytes: u64,
+    /// Number of currently parked wgpu queue-drop threads.
     pub wgpu_drops_parked: u64,
+    /// Cumulative count of wgpu queue-drop waits that timed out.
     pub wgpu_drops_timed_out: u64,
+    /// Number of currently open model sessions in this process.
     pub active_sessions: u32,
+    /// Reserved padding for 8-byte C struct alignment (always zero).
     pub _reserved: u32,
 }
 
@@ -471,5 +499,66 @@ mod tests {
         for op in OPCODES {
             assert!(is_registered(op), "opcode {op} was lost by a second init");
         }
+    }
+
+    #[test]
+    fn set_model_root_rejects_oversized_lengths_before_slice_creation() {
+        let _serial = serial();
+        let buf = *b"/";
+
+        for len in [
+            MAX_MODEL_ROOT_BYTES + 1,
+            (isize::MAX as usize) + 1,
+            usize::MAX,
+        ] {
+            ojas_capi::clear_last_error();
+            // SAFETY: `len > MAX_MODEL_ROOT_BYTES` is rejected before
+            // `std::slice::from_raw_parts` is called, so `buf` is never read
+            // past its 1-byte extent.
+            let rc = unsafe { ojas_set_model_root(buf.as_ptr(), len) };
+            assert_eq!(rc, -1, "len={len} must be rejected");
+            let err = ojas_capi::last_error();
+            assert!(!err.is_empty(), "len={len} must set a last error");
+            assert!(
+                err.contains(&MAX_MODEL_ROOT_BYTES.to_string()),
+                "len={len} error should mention the limit: {err}"
+            );
+        }
+
+        // Preserve empty/null handling.
+        ojas_capi::clear_last_error();
+        // SAFETY: null pointer with zero length is explicitly allowed.
+        assert_eq!(unsafe { ojas_set_model_root(std::ptr::null(), 0) }, -1);
+        assert_eq!(
+            ojas_capi::last_error(),
+            "model root is empty or contains NUL"
+        );
+
+        ojas_capi::clear_last_error();
+        // SAFETY: non-null pointer with zero length returns an empty slice.
+        assert_eq!(unsafe { ojas_set_model_root(buf.as_ptr(), 0) }, -1);
+        assert_eq!(
+            ojas_capi::last_error(),
+            "model root is empty or contains NUL"
+        );
+
+        ojas_capi::clear_last_error();
+        // SAFETY: null pointer with non-zero length is rejected before reading.
+        assert_eq!(unsafe { ojas_set_model_root(std::ptr::null(), 1) }, -1);
+        assert_eq!(ojas_capi::last_error(), "model root pointer is null");
+
+        // Valid directory path continues to succeed and clear last error.
+        let dir = std::env::temp_dir();
+        let dir_str = dir.to_str().expect("temp_dir is valid UTF-8");
+        assert!(dir_str.len() <= MAX_MODEL_ROOT_BYTES);
+        // SAFETY: `dir_str` is readable for `dir_str.len()` bytes.
+        let rc = unsafe { ojas_set_model_root(dir_str.as_ptr(), dir_str.len()) };
+        assert_eq!(
+            rc,
+            0,
+            "valid directory should succeed: {}",
+            ojas_capi::last_error()
+        );
+        assert_eq!(ojas_capi::last_error(), "");
     }
 }

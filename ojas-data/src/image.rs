@@ -24,7 +24,9 @@ pub const MNIST_IMAGES_MAGIC: u32 = 0x0000_0803;
 pub const MNIST_LABELS_MAGIC: u32 = 0x0000_0801;
 /// One CIFAR-10 record: a label byte, then 3 x 32 x 32 `u8` in CHW order.
 pub const CIFAR10_RECORD_BYTES: usize = 3073;
+/// Constant `CIFAR10_SIDE`.
 pub const CIFAR10_SIDE: usize = 32;
+/// Constant `CIFAR10_CHANNELS`.
 pub const CIFAR10_CHANNELS: usize = 3;
 /// Labels are `0..NUM_CLASSES` in both formats.
 pub const NUM_CLASSES: u8 = 10;
@@ -42,23 +44,57 @@ const SHUFFLE_STREAM: u64 = u64::MAX;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ImageError {
     /// The idx magic's two leading zero bytes or its dimension count is wrong.
-    BadMagic { expected: u32, got: u32 },
+    BadMagic {
+        /// Expected (`expected`).
+        expected: u32,
+        /// Got (`got`).
+        got: u32,
+    },
     /// The idx dtype byte is not `0x08` (`u8`).
-    BadDtype { got: u8 },
+    BadDtype {
+        /// Got (`got`).
+        got: u8,
+    },
     /// A header's dimensions multiply past `u64` or `usize`.
     DimensionOverflow,
     /// The header declares more bytes than the stream has.
-    Truncated { needed: u64, available: u64 },
+    Truncated {
+        /// Needed (`needed`).
+        needed: u64,
+        /// Available (`available`).
+        available: u64,
+    },
     /// The stream is longer than its header or record size accounts for.
-    TrailingBytes { extra: u64 },
+    TrailingBytes {
+        /// Extra (`extra`).
+        extra: u64,
+    },
     /// Image and label files declare different counts.
-    CountMismatch { images: u64, labels: u64 },
+    CountMismatch {
+        /// Images (`images`).
+        images: u64,
+        /// Labels (`labels`).
+        labels: u64,
+    },
     /// A label is `>= NUM_CLASSES`.
-    LabelOutOfRange { index: u64, label: u8 },
+    LabelOutOfRange {
+        /// Index (`index`).
+        index: u64,
+        /// Label (`label`).
+        label: u8,
+    },
     /// The payload does not fit the budget; nothing was read or allocated.
-    OverBudget { requested: u64, cap: u64 },
+    OverBudget {
+        /// Requested (`requested`).
+        requested: u64,
+        /// Cap (`cap`).
+        cap: u64,
+    },
     /// The allocator refused a buffer.
-    Allocation { bytes: u64 },
+    Allocation {
+        /// Bytes (`bytes`).
+        bytes: u64,
+    },
     /// A zero count or zero-sized image.
     Empty,
     /// The sampler configuration or cursor is unusable.
@@ -301,22 +337,27 @@ impl ImageSet {
         })
     }
 
+    /// Executes or returns len.
     pub fn len(&self) -> usize {
         self.len
     }
 
+    /// Executes or returns is empty.
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
 
+    /// Executes or returns channels.
     pub fn channels(&self) -> usize {
         self.channels
     }
 
+    /// Executes or returns height.
     pub fn height(&self) -> usize {
         self.height
     }
 
+    /// Executes or returns width.
     pub fn width(&self) -> usize {
         self.width
     }
@@ -433,6 +474,7 @@ impl Normalization {
         Ok(n)
     }
 
+    /// Executes or returns channels.
     pub fn channels(&self) -> usize {
         self.channels
     }
@@ -460,6 +502,7 @@ pub struct Augment {
 }
 
 impl Augment {
+    /// Constant `NONE`.
     pub const NONE: Self = Self {
         crop_pad: 0,
         flip: false,
@@ -479,19 +522,27 @@ impl Augment {
 /// padded image (`0..=2*pad`) and the flip.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AugmentDraw {
+    /// Dy (`dy`).
     pub dy: usize,
+    /// Dx (`dx`).
     pub dx: usize,
+    /// Flip (`flip`).
     pub flip: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+/// Struct `ImageSamplerConfig`.
 pub struct ImageSamplerConfig {
+    /// Batch (`batch`).
     pub batch: usize,
+    /// Seed (`seed`).
     pub seed: u64,
     /// `true` skips the last, short batch of an epoch; `false` returns it
     /// with its smaller count from [`ImageBatchSampler::next_batch`].
     pub drop_last: bool,
+    /// Normalization (`normalization`).
     pub normalization: Normalization,
+    /// Augment (`augment`).
     pub augment: Augment,
 }
 
@@ -528,6 +579,7 @@ pub struct ImageBatchSampler<'a> {
 }
 
 impl<'a> ImageBatchSampler<'a> {
+    /// Creates a new instance.
     pub fn new(set: &'a ImageSet, cfg: ImageSamplerConfig) -> Result<Self, ImageError> {
         Self::resume(set, cfg, DataCursor::default())
     }

@@ -11,27 +11,43 @@ use ojas_core::OjasError;
 
 use crate::{bad, field, parse_json_with, Json, JsonExt, GOLDEN_JSON};
 
+/// Constant `SPEC_FORMAT`.
 pub const SPEC_FORMAT: &str = "ojas-spec-v1";
 /// v1 plus `window`: sliding-window attention on every layer.
 pub const SPEC_FORMAT_V2: &str = "ojas-spec-v2";
+/// Constant `SPEC_ARCH`.
 pub const SPEC_ARCH: &str = "nanolab-gpt";
 
 /// One parsed spec. Field names follow ojas-infer's `GptConfig`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ModelSpec {
+    /// Vocab (`vocab`).
     pub vocab: usize,
+    /// N embd (`n_embd`).
     pub n_embd: usize,
+    /// N layer (`n_layer`).
     pub n_layer: usize,
+    /// N head (`n_head`).
     pub n_head: usize,
+    /// N kv head (`n_kv_head`).
     pub n_kv_head: usize,
+    /// Head dim (`head_dim`).
     pub head_dim: usize,
+    /// Hidden (`hidden`).
     pub hidden: usize,
+    /// Max seq (`max_seq`).
     pub max_seq: usize,
+    /// Rope base (`rope_base`).
     pub rope_base: f64,
+    /// Rms eps (`rms_eps`).
     pub rms_eps: f64,
+    /// Tie embeddings (`tie_embeddings`).
     pub tie_embeddings: bool,
+    /// Qk norm (`qk_norm`).
     pub qk_norm: bool,
+    /// Gated attention (`gated_attention`).
     pub gated_attention: bool,
+    /// Value residual (`value_residual`).
     pub value_residual: bool,
     /// Sliding-window attention on every layer (v2 only): query `t` sees keys
     /// `t - window < j <= t`. `None` is full causal attention.
@@ -159,7 +175,9 @@ pub fn parse_spec(text: &str) -> Result<ModelSpec, OjasError> {
 pub enum Init {
     /// N(0, std)
     Normal(f64),
+    /// `Zeros` variant (zeros).
     Zeros,
+    /// `Ones` variant (ones).
     Ones,
 }
 
@@ -167,15 +185,22 @@ pub enum Init {
 /// Muon, everything else to AdamW).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Group {
+    /// `Muon` variant (muon).
     Muon,
+    /// `AdamW` variant (adam w).
     AdamW,
 }
 
 #[derive(Clone, Debug, PartialEq)]
+/// Struct `ParamRow`.
 pub struct ParamRow {
+    /// Name (`name`).
     pub name: String,
+    /// Shape (`shape`).
     pub shape: Vec<usize>,
+    /// Init (`init`).
     pub init: Init,
+    /// Group (`group`).
     pub group: Group,
 }
 
