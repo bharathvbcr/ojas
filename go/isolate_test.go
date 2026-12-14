@@ -13,10 +13,18 @@ import (
 	"github.com/bharathvbcr/gusset/ipc"
 )
 
-const testIPCWorkerEnv = "OJAS_TEST_IPC_WORKER"
+const (
+	testIPCWorkerEnv     = "OJAS_TEST_IPC_WORKER"
+	testIPCDiagnosticEnv = "OJAS_TEST_IPC_DIAGNOSTIC"
+)
 
 func TestMain(m *testing.M) {
 	if os.Getenv(testIPCWorkerEnv) == "1" {
+		if os.Getenv(testIPCDiagnosticEnv) == "1" {
+			openHandleHook = func(opts ...gusset.Option) (*gusset.Handle, error) {
+				return gusset.Open(append(opts, gusset.WithDiagnosticEngine())...)
+			}
+		}
 		err := ServeWorker(WorkerOptions{
 			PoolSize:          1,
 			TelemetryInterval: 30 * time.Millisecond,
@@ -30,10 +38,11 @@ func TestMain(m *testing.M) {
 	os.Exit(m.Run())
 }
 
-func testWorkerFactory() ipc.Factory {
+func testWorkerFactory(extraEnv ...string) ipc.Factory {
 	return func() (*exec.Cmd, error) {
 		cmd := exec.Command(os.Args[0])
 		cmd.Env = append(os.Environ(), testIPCWorkerEnv+"=1")
+		cmd.Env = append(cmd.Env, extraEnv...)
 		return cmd, nil
 	}
 }
@@ -184,7 +193,7 @@ func TestIsolatedWorker_PanicAndRestartBudget(t *testing.T) {
 		CloseTimeout: time.Second,
 	}
 	if err := EnableIsolatedWorkers(ctx, IsolatedConfig{
-		Factory:   testWorkerFactory(),
+		Factory:   testWorkerFactory(testIPCDiagnosticEnv + "=1"),
 		Policy:    pol,
 		ModelRoot: dir,
 	}); err != nil {
@@ -194,7 +203,7 @@ func TestIsolatedWorker_PanicAndRestartBudget(t *testing.T) {
 
 	// Two panics exceed MaxRestarts=1 -> circuit breaker opens.
 	for i := 1; i <= 2; i++ {
-		_, err := callEngine(ctx, opPanic, nil)
+		err := poisonHandle(ctx)
 		if !errors.Is(err, gusset.ErrPanic) && !errors.Is(err, gusset.ErrPoisoned) {
 			t.Fatalf("panic %d err = %v, want ErrPanic/ErrPoisoned", i, err)
 		}

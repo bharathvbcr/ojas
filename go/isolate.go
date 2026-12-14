@@ -213,7 +213,8 @@ func RecycleWorker(cause string) error {
 
 func isModelScopedOp(opcode uint32) bool {
 	switch opcode {
-	case opGenerate, opFree, opTrainOpen, opTrainStep, opSave, opTokenizer, opTokenize, opSample:
+	case opGenerate, opFree, opTrainOpen, opTrainStep, opSave, opTokenizer, opTokenize, opSample,
+		opDecoderOpen, opDecoderStep, opDecoderLen, opDecoderTrunc, opDecoderReset, opDecoderClose:
 		return true
 	default:
 		return false

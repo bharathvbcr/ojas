@@ -76,7 +76,7 @@ func ServeWorker(opts WorkerOptions) error {
 		defer func() { _ = ctrlOut.Close() }()
 	}
 
-	h, err := gusset.Open(
+	h, err := openHandleHook(
 		gusset.WithPoolSize(opts.PoolSize),
 		gusset.WithBufferBudget(budget),
 	)
