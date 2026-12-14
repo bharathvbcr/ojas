@@ -1275,8 +1275,8 @@ pub(crate) enum Cmd {
         geom: GroupNormGeom,
         eps: f32,
     },
-    /// `group_norm_backward` in five passes (`ojas_gn_sum`, `ojas_gn_sq`,
-    /// `ojas_gn_bwd_group`, `ojas_gn_bwd_dx`, `ojas_gn_bwd_chan`).
+    /// `group_norm_backward` in multi-pass reduction (`ojas_gn_sum`,
+    /// `ojas_gn_sq`, `ojas_gn_bwd_stats`, `ojas_gn_bwd_dx`, `ojas_gn_bwd_param`).
     GroupNormBwd {
         x: Arg,
         w: Arg,

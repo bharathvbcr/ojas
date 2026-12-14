@@ -112,18 +112,19 @@ use ojas_core::{
     huber_loss_forward_dims, interpolate_bilinear_forward_dims, kv_cache_write_dims,
     l1_loss_backward_dims, l1_loss_forward_dims, layer_norm_forward_dims, linear_backward_dims,
     linear_backward_weight_dims, linear_bias_forward_dims, linear_ce_dims, linear_forward_dims,
-    log_backward_dims, log_forward_dims, mse_loss_backward_dims, mse_loss_forward_dims,
-    mul_backward_dims, mul_forward_dims, muon_ns5_step_dims, per_head_sigmoid_gate_backward_dims,
-    per_head_sigmoid_gate_forward_dims, permute_dims, pow_backward_dims, pow_forward_dims,
-    refuse_unsupported_metal_gdn, refuse_unsupported_metal_general_head_dim,
-    refuse_unsupported_metal_head_dim, relu_forward_dims, residual_add_backward_dims,
-    residual_add_forward_dims, rms_norm_backward_dims, rms_norm_forward_dims,
-    rms_qk_norm_backward_dims, rms_qk_norm_forward_dims, rms_qkv_norm_forward_dims,
-    rope_half_split_backward_dims, rope_half_split_forward_dims, rope_interleaved_backward_dims,
-    rope_interleaved_forward_dims, rope_partial_backward_dims, rope_partial_forward_dims,
-    scale_forward_dims, sigmoid_backward_dims, sigmoid_forward_dims, silu_backward_dims,
-    silu_forward_dims, slice_dims, softmax_forward_dims, sqrt_backward_dims, sqrt_forward_dims,
-    sub_backward_dims, sub_forward_dims, topk_rows_dims, value_residual_blend_backward_dims,
+    log_backward_dims, log_forward_dims, mix_seed_stream, mse_loss_backward_dims,
+    mse_loss_forward_dims, mul_backward_dims, mul_forward_dims, muon_ns5_step_dims,
+    per_head_sigmoid_gate_backward_dims, per_head_sigmoid_gate_forward_dims, permute_dims,
+    pow_backward_dims, pow_forward_dims, refuse_unsupported_metal_gdn,
+    refuse_unsupported_metal_general_head_dim, refuse_unsupported_metal_head_dim,
+    relu_forward_dims, residual_add_backward_dims, residual_add_forward_dims,
+    rms_norm_backward_dims, rms_norm_forward_dims, rms_qk_norm_backward_dims,
+    rms_qk_norm_forward_dims, rms_qkv_norm_forward_dims, rope_half_split_backward_dims,
+    rope_half_split_forward_dims, rope_interleaved_backward_dims, rope_interleaved_forward_dims,
+    rope_partial_backward_dims, rope_partial_forward_dims, scale_forward_dims,
+    sigmoid_backward_dims, sigmoid_forward_dims, silu_backward_dims, silu_forward_dims, slice_dims,
+    softmax_forward_dims, sqrt_backward_dims, sqrt_forward_dims, sub_backward_dims,
+    sub_forward_dims, topk_rows_dims, value_residual_blend_backward_dims,
     value_residual_blend_forward_dims, AdamWConfig, AdamWScalars, AffineGrad, AttentionDims,
     AttentionOpts, BackendCapabilities, BackendCore, BackendFloat, BackendId, BackendInt,
     BackendModule, BroadcastDims, Budget, BudgetTrimHandler, CeChunk, CeGrads, Conv1dDims,
@@ -283,8 +284,7 @@ impl BudgetTrimHandler for MetalTrimHandler {
     }
 }
 
-/// Every trait `op` method supported by [`MetalBackend`]: complete parity
-/// across `BackendCore`, `BackendFloat`, `BackendInt`, and `BackendModule`.
+/// Every trait `op` method supported by [`MetalBackend`].
 /// `linear_q_forward` and `linear_q_backward_input` are the working trait
 /// defaults over `dequant_affine_bf16`.
 pub const METAL_SUPPORTED_OPS: &[&str] = &[
@@ -357,26 +357,6 @@ pub const METAL_SUPPORTED_OPS: &[&str] = &[
     "channel_layer_norm_backward",
     "group_norm_forward",
     "group_norm_backward",
-    "sub_forward",
-    "sub_backward",
-    "div_forward",
-    "div_backward",
-    "pow_forward",
-    "pow_backward",
-    "sqrt_forward",
-    "sqrt_backward",
-    "exp_forward",
-    "exp_backward",
-    "log_forward",
-    "log_backward",
-    "dropout_forward",
-    "dropout_backward",
-    "mse_loss_forward",
-    "mse_loss_backward",
-    "l1_loss_forward",
-    "l1_loss_backward",
-    "huber_loss_forward",
-    "huber_loss_backward",
     "gelu_erf_forward",
     "gelu_erf_backward",
     "gelu_tanh_forward",
@@ -408,6 +388,26 @@ pub const METAL_SUPPORTED_OPS: &[&str] = &[
     "l2_normalize_backward",
     "cross_entropy_mean_forward",
     "cross_entropy_mean_backward",
+    "mse_loss_forward",
+    "mse_loss_backward",
+    "l1_loss_forward",
+    "l1_loss_backward",
+    "huber_loss_forward",
+    "huber_loss_backward",
+    "sub_forward",
+    "sub_backward",
+    "div_forward",
+    "div_backward",
+    "pow_forward",
+    "pow_backward",
+    "sqrt_forward",
+    "sqrt_backward",
+    "exp_forward",
+    "exp_backward",
+    "log_forward",
+    "log_backward",
+    "dropout_forward",
+    "dropout_backward",
     "clip_grad_norm",
     "adamw_step",
     "adamw_step_batch",
@@ -3860,7 +3860,7 @@ impl BackendFloat for MetalBackend {
         if !scale.is_finite() {
             return Err(OjasError::NonFinite { op: OP });
         }
-        let base = seed ^ stream.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let base = mix_seed_stream(seed, stream);
         let x = self.f32(OP, input)?;
         self.two(
             OP,
@@ -5033,12 +5033,12 @@ impl BackendModule for MetalBackend {
             groups: u32_dim(OP, dims.groups)?,
         };
         let batch = u32_dim(OP, dims.batch)?;
+        // Five partial arrays of `rows * chunks`: sum, dev, sq, gw, gwx.
         let scratch = product(OP, &[5, rows, chunks])?;
-        let shapes = [input.shape(), weight.shape(), bias.shape()];
         let mut out = self
             .outputs(
                 OP,
-                &shapes,
+                &[input.shape(), weight.shape(), bias.shape()],
                 scratch,
                 Cmd::GroupNormBwd {
                     x,
@@ -5057,9 +5057,7 @@ impl BackendModule for MetalBackend {
                 weight,
                 bias,
             }),
-            _ => Err(metal_err(format!(
-                "{OP}: device returned wrong output count"
-            ))),
+            _ => Err(metal_err(format!("{OP}: missing outputs"))),
         }
     }
 

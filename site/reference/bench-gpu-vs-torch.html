@@ -62,7 +62,7 @@
   <header class="sticky top-0 z-50 glass-nav">
     <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 min-h-16 py-2 sm:py-0 flex flex-wrap items-center justify-between gap-x-3 gap-y-2">
       <a href="../" class="flex items-center gap-3 shrink-0">
-        <img src="../assets/ojas-tile-512.png" alt="ojas" class="w-9 h-9" width="36" height="36">
+        <img src="../assets/ojas-tile-512.png" alt="" class="w-9 h-9" width="36" height="36">
         <span class="text-xl font-extrabold tracking-wider font-mono text-gradient-red">ojas</span>
       </a>
       <nav class="hidden sm:flex flex-wrap items-center gap-1 text-sm min-w-0" aria-label="Site">
@@ -77,7 +77,7 @@
         <svg id="menuIconClose" class="w-5 h-5 hidden" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path></svg>
       </button>
     </div>
-    <nav id="mobileNav" class="sm:hidden hidden border-t border-white/10" aria-label="Site">
+    <nav id="mobileNav" class="sm:hidden hidden border-t border-white/10" aria-label="Mobile site">
       <div class="max-w-7xl mx-auto px-4 py-3 grid grid-cols-2 gap-1">
         <a href="../#labs" class="px-3 py-2.5 rounded-lg text-sm text-slate-300 hover:text-white hover:bg-white/5">Labs</a>
         <a href="../#benchmarks" class="px-3 py-2.5 rounded-lg text-sm text-slate-300 hover:text-white hover:bg-white/5">Benchmarks</a>
@@ -147,6 +147,7 @@
 <p class="ref-nav-cat">Crates</p>
 <ul>
 <li><a href="readme.html">Project README</a></li>
+<li><a href="crate-ojas.html">ojas</a></li>
 <li><a href="crate-ojas-autograd.html">ojas-autograd</a></li>
 <li><a href="crate-ojas-capi.html">ojas-capi</a></li>
 <li><a href="crate-ojas-cluster.html">ojas-cluster</a></li>
@@ -158,18 +159,21 @@
 <li><a href="crate-ojas-hip.html">ojas-hip</a></li>
 <li><a href="crate-ojas-infer.html">ojas-infer</a></li>
 <li><a href="crate-ojas-io.html">ojas-io</a></li>
+<li><a href="crate-ojas-kernelgen.html">ojas-kernelgen</a></li>
 <li><a href="crate-ojas-kernels.html">ojas-kernels</a></li>
 <li><a href="crate-ojas-metal.html">ojas-metal</a></li>
 <li><a href="crate-ojas-model.html">ojas-model</a></li>
+<li><a href="crate-ojas-nn.html">ojas-nn</a></li>
 <li><a href="crate-ojas-oracle.html">ojas-oracle</a></li>
 <li><a href="crate-ojas-qwen35.html">ojas-qwen35</a></li>
 <li><a href="crate-ojas-simd.html">ojas-simd</a></li>
+<li><a href="crate-ojas-train.html">ojas-train</a></li>
 <li><a href="crate-ojas-wgpu.html">ojas-wgpu</a></li>
 </ul>
 </nav>
 </details></aside>
     <main id="main" class="min-w-0">
-      <p class="ref-crumb"><a href="./">Reference</a> / Benchmarks</p>
+      <nav class="ref-crumb" aria-label="Breadcrumb"><a href="./">Reference</a> <span aria-hidden="true">/</span> Benchmarks</nav>
       <article class="prose-ojas">
 <h1 id="gpu-backends-versus-pytorch-mps">GPU Backends versus PyTorch MPS <a class="anchor" href="#gpu-backends-versus-pytorch-mps" aria-label="Link to this section">#</a></h1>
 <blockquote><p><strong>Historical record (dated 2026-11-16).</strong> This page is a series of dated benchmark rounds; each row, kernel description and line citation is as of the round that wrote it, and the code and <code>bench/results/</code> supersede them. One known case: the wgpu QK-norm forward is described below as one 256-lane workgroup per row, but <code>ojas-kernels/src/wgsl/norm.wgsl:1-4</code> now packs <code>256 / width</code> rows into a workgroup (four 64-wide rows).</p>
@@ -476,7 +480,7 @@
 <p><strong>Fix: the bias sum runs one SIMD-group per head.</strong> The kernel gave each of the 12 heads one thread, which made 4096 dependent strided loads. Now each head&#39;s 32 lanes load a chunk of rows each (four chunks in flight), and the chunk is added lane by lane through <code>simd_shuffle</code>. The additions are the CPU reference&#39;s ascending-row order, so the result is bit-identical. Both dispatch site (<code>device.rs</code>; the tiny step in <code>gpu.rs</code>, a second one then, is retired) takes the grid from <code>gate_dbias_threads</code>.</p>
 <p><strong>A/B</strong>, old and new <code>metal_bench</code> binaries interleaved with alternating order, 4 rounds per side, min µs per round (<code>bench/results/2026-10-02-gate/ab-dbias/</code>):</p>
 <div class="table-wrap"><table>
-<thead><tr><th></th><th>Old</th><th>New</th><th style="text-align:right">Time ratio</th></tr></thead>
+<thead><tr><td></td><th>Old</th><th>New</th><th style="text-align:right">Time ratio</th></tr></thead>
 <tbody>
 <tr><td><code>ojas_per_head_gate_dbias</code></td><td>804.5–807.4</td><td>120.0–120.4</td><td style="text-align:right">0.15×</td></tr>
 <tr><td>whole backward, GPU span</td><td>1585.8–1632.4</td><td>938.1–941.7</td><td style="text-align:right">0.59×</td></tr>
@@ -496,7 +500,7 @@
 <p><strong>Fix: the gate backward kernels check their own operands.</strong> <code>ojas_per_head_gate_bwd</code> sets ST_IN for a non-finite <code>bias</code>, <code>attn</code> or <code>grad_output</code> and ST_OUT for a non-finite <code>pre</code> or <code>d_attn</code>. <code>ojas_per_head_gate_dbias</code> sets ST_OUT for a non-finite <code>d_bias</code>. Four standalone passes remain: <code>x</code> and <code>w</code> in, <code>gx</code> and <code>gw</code> out, which only tessl GEMMs touch. The forward is unchanged. The tiny step in <code>gpu.rs</code> (since retired), which dispatches the same kernels, now binds a status buffer and refuses a non-finite <code>pre</code>, <code>d_attn</code>, <code>d_bias</code>, <code>d_input</code> or <code>d_weight</code>. Before, it returned them.</p>
 <p>A/B, the bias-sum binary against this one, interleaved with alternating order, 4 rounds per side, min µs per round (<code>bench/results/2026-10-02-gate/ab-fold/</code>; one old round started with the GPU 49% busy, the rest at 0%):</p>
 <div class="table-wrap"><table>
-<thead><tr><th></th><th>Old</th><th>New</th><th style="text-align:right">Time ratio</th></tr></thead>
+<thead><tr><td></td><th>Old</th><th>New</th><th style="text-align:right">Time ratio</th></tr></thead>
 <tbody>
 <tr><td>standalone finite checks</td><td>230.5–241.6 (ten)</td><td>67.5–77.3 (four)</td><td style="text-align:right">0.31×</td></tr>
 <tr><td><code>ojas_per_head_gate_bwd</code> with the checks inside</td><td>131.3–143.8</td><td>138.3–150.6</td><td style="text-align:right">within noise</td></tr>
@@ -576,7 +580,7 @@
 </ul>
 <p>A/B of the whole gate backward, the fold binary against this one, interleaved with alternating order, 4 rounds per side, min µs per round (<code>bench/results/2026-10-02-gate/ab-tn/</code>). A non-Claude agent outside the lock raised the 1-min load from ~7 to ~19 during these runs, and one old round started with the GPU 55% busy:</p>
 <div class="table-wrap"><table>
-<thead><tr><th></th><th>Old</th><th>New</th><th style="text-align:right">Time ratio</th></tr></thead>
+<thead><tr><td></td><th>Old</th><th>New</th><th style="text-align:right">Time ratio</th></tr></thead>
 <tbody>
 <tr><td>TN <code>gw</code></td><td>227.4–234.1</td><td>43.1–46.0</td><td style="text-align:right">0.19×</td></tr>
 <tr><td>whole backward, GPU span</td><td>790.4–806.4</td><td>601.7–638.2</td><td style="text-align:right">0.78×</td></tr>
@@ -587,7 +591,7 @@
 <p><strong>Fix: the bias sum stages rows in threadgroup memory.</strong> The SIMD-group version made each link of its 4096-add chain a <code>simd_shuffle</code> and an add, about 29 ns per row. Now the SIMD-group&#39;s lanes load a 2048-row block of a head into threadgroup memory together, and lane 0 adds it in row order, reading eight values ahead. The additions are in the same order, so the sum is still bit-identical to the CPU reference. ojas compiles its kernels with <code>-fmetal-math-mode=safe -ffp-contract=off</code>, so the compiler may not reassociate them.</p>
 <p>A/B, the parallel-TN binary against this one, interleaved with alternating order, 4 rounds per side, min µs per round (<code>bench/results/2026-10-02-gate/ab-stage/</code>). The 1-min load was 4.2–6.3. The GPU read 33–55% busy at the start of every run, from the GitPulse app spawning git processes outside the lock:</p>
 <div class="table-wrap"><table>
-<thead><tr><th></th><th>Old</th><th>New</th><th style="text-align:right">Time ratio</th></tr></thead>
+<thead><tr><td></td><th>Old</th><th>New</th><th style="text-align:right">Time ratio</th></tr></thead>
 <tbody>
 <tr><td><code>ojas_per_head_gate_dbias</code></td><td>120.4–123.4</td><td>53.4–56.4</td><td style="text-align:right">0.45×</td></tr>
 <tr><td>whole backward, GPU span</td><td>619.9–621.4</td><td>548.6–561.2</td><td style="text-align:right">0.90×</td></tr>
@@ -1642,6 +1646,7 @@ go run scripts/benchreport/main.go aggregate \
       <span>Pages are rendered from the repository's markdown; <a class="underline hover:text-white" href="https://github.com/bharathvbcr/ojas/tree/main/docs" rel="noopener">the markdown is the source</a>.</span>
     </div>
   </footer>
+  <script src="../assets/overflow-a11y.js"></script>
   <script src="../assets/reference.js"></script>
 </body>
 </html>
