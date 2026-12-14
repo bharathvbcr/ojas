@@ -1052,6 +1052,7 @@ pub struct Tape<B: Backend = CpuBackend> {
 }
 
 impl<B: Backend> Tape<B> {
+    /// Creates a new instance.
     pub fn new(backend: B) -> Self {
         Self {
             backend,
@@ -1073,6 +1074,7 @@ impl<B: Backend> Tape<B> {
         }
     }
 
+    /// Executes or returns backend.
     pub fn backend(&self) -> &B {
         &self.backend
     }
@@ -1294,6 +1296,7 @@ impl<B: Backend> Tape<B> {
         Ok(&self.values[index])
     }
 
+    /// Executes or returns grad.
     pub fn grad(&self, var: Var) -> Result<Grad<&Tensor>, OjasError> {
         let idx = self.index(var, "Tape::grad")?;
         if self.is_frozen(idx) {
@@ -1361,12 +1364,14 @@ impl<B: Backend> Tape<B> {
         }
     }
 
+    /// Executes or returns embedding.
     pub fn embedding(&mut self, table: Var, ids: Tensor) -> Result<Var, OjasError> {
         let table = self.index(table, "Tape::embedding")?;
         let ids = self.place(ids)?;
         self.record(Rec::Embed { table, ids })
     }
 
+    /// Executes or returns linear.
     pub fn linear(&mut self, x: Var, w: Var) -> Result<Var, OjasError> {
         let x = self.index(x, "Tape::linear")?;
         let w = self.index(w, "Tape::linear")?;
@@ -1420,12 +1425,14 @@ impl<B: Backend> Tape<B> {
         self.record(Rec::LinearQ { x, q: q.clone() })
     }
 
+    /// Executes or returns rms norm.
     pub fn rms_norm(&mut self, x: Var, w: Var, eps: f32) -> Result<Var, OjasError> {
         let x = self.index(x, "Tape::rms_norm")?;
         let w = self.index(w, "Tape::rms_norm")?;
         self.record(Rec::Rms { x, w, eps })
     }
 
+    /// Executes or returns rms qk norm.
     pub fn rms_qk_norm(
         &mut self,
         q: Var,
@@ -1497,6 +1504,7 @@ impl<B: Backend> Tape<B> {
         Ok((qn, kn, vn))
     }
 
+    /// Executes or returns rope.
     pub fn rope(&mut self, x: Var, cos: Tensor, sin: Tensor) -> Result<Var, OjasError> {
         let x = self.index(x, "Tape::rope")?;
         let cos = self.place(cos)?;
@@ -1592,6 +1600,7 @@ impl<B: Backend> Tape<B> {
         })
     }
 
+    /// Executes or returns per head gate.
     pub fn per_head_gate(&mut self, x: Var, w: Var, b: Var, attn: Var) -> Result<Var, OjasError> {
         let x = self.index(x, "Tape::per_head_gate")?;
         let w = self.index(w, "Tape::per_head_gate")?;
@@ -1606,6 +1615,7 @@ impl<B: Backend> Tape<B> {
         })
     }
 
+    /// Executes or returns value residual.
     pub fn value_residual(&mut self, v: Var, v0: Var, lambda: Var) -> Result<Var, OjasError> {
         let v = self.index(v, "Tape::value_residual")?;
         let v0 = self.index(v0, "Tape::value_residual")?;
@@ -1691,6 +1701,7 @@ impl<B: Backend> Tape<B> {
         self.record(Rec::GdnDecay { a, a_log, dt_bias })
     }
 
+    /// Executes or returns silu.
     pub fn silu(&mut self, x: Var) -> Result<Var, OjasError> {
         let x = self.index(x, "Tape::silu")?;
         self.record(Rec::Silu { x })
@@ -2201,12 +2212,14 @@ impl<B: Backend> Tape<B> {
         Ok(self.push(out, Rec::Frozen))
     }
 
+    /// Executes or returns mul.
     pub fn mul(&mut self, a: Var, b: Var) -> Result<Var, OjasError> {
         let a = self.index(a, "Tape::mul")?;
         let b = self.index(b, "Tape::mul")?;
         self.record(Rec::Mul { a, b })
     }
 
+    /// Executes or returns add.
     pub fn add(&mut self, x: Var, y: Var) -> Result<Var, OjasError> {
         let x = self.index(x, "Tape::add")?;
         let y = self.index(y, "Tape::add")?;
@@ -2239,6 +2252,7 @@ impl<B: Backend> Tape<B> {
         self.record(Rec::Permute { src, inverse })
     }
 
+    /// Executes or returns cross entropy.
     pub fn cross_entropy(
         &mut self,
         logits: Var,

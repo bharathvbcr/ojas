@@ -47,22 +47,34 @@ use crate::gate::Check;
 use crate::generate::{self, GEN_LOGITS};
 use crate::{load, session, tokenize, train};
 
+/// Constant `OP_LOAD`.
 pub const OP_LOAD: u32 = 1;
 /// Retired with the payload-only Step that computed a loss of the caller's
 /// logits without a model. Not registered; the number is not reused.
 pub const OP_STEP_RETIRED: u32 = 2;
+/// Constant `OP_GENERATE`.
 pub const OP_GENERATE: u32 = 3;
+/// Constant `OP_FREE`.
 pub const OP_FREE: u32 = 4;
 // Opcode 5 (formerly test-only PANIC) is retired and not registered; tests
 // trigger panics through gusset's opt-in diagnostic engine instead.
+/// Constant `OP_NEW`.
 pub const OP_NEW: u32 = 6;
+/// Constant `OP_TRAIN_OPEN`.
 pub const OP_TRAIN_OPEN: u32 = 7;
+/// Constant `OP_TRAIN_STEP`.
 pub const OP_TRAIN_STEP: u32 = 8;
+/// Constant `OP_SAVE`.
 pub const OP_SAVE: u32 = 9;
+/// Constant `OP_RESUME`.
 pub const OP_RESUME: u32 = 10;
+/// Constant `OP_TOKENIZER`.
 pub const OP_TOKENIZER: u32 = 11;
+/// Constant `OP_TOKENIZE`.
 pub const OP_TOKENIZE: u32 = 12;
+/// Constant `OP_SAMPLE`.
 pub const OP_SAMPLE: u32 = 13;
+/// Constant `OP_INSPECT`.
 pub const OP_INSPECT: u32 = 14;
 /// Replace the process-wide memory ceiling every session budget draws from
 /// ([`session::set_memory_ceiling`]). Refused for 0 and while any model is
@@ -107,6 +119,7 @@ const OPCODES: [u32; 20] = [
     OP_DECODER_CLOSE,
 ];
 
+/// Executes or returns install engine.
 pub fn install_engine() -> Result<(), String> {
     static INSTALLED: Mutex<bool> = Mutex::new(false);
     let mut installed = INSTALLED

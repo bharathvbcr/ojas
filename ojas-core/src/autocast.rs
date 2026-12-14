@@ -687,6 +687,7 @@ impl<B: Backend + Clone> Clone for Autocast<B> {
 }
 
 impl<B: Backend> Autocast<B> {
+    /// Creates a new instance.
     pub fn new(inner: B) -> Self {
         Self {
             inner,

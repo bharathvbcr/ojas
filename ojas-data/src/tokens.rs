@@ -13,21 +13,29 @@ use std::fs::File;
 use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::Path;
 
+/// Constant `FINEWEB_MAGIC`.
 pub const FINEWEB_MAGIC: i32 = 20240520;
+/// Constant `FINEWEB_VERSION`.
 pub const FINEWEB_VERSION: i32 = 1;
+/// Constant `FINEWEB_U32_MAGIC`.
 pub const FINEWEB_U32_MAGIC: i32 = 20240801;
+/// Constant `FINEWEB_U32_VERSION`.
 pub const FINEWEB_U32_VERSION: i32 = 7;
+/// Constant `FINEWEB_HEADER_BYTES`.
 pub const FINEWEB_HEADER_BYTES: u64 = 256 * 4;
 
 /// Token stream word width.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum TokenWidth {
+    /// `U16` variant (u16).
     U16,
+    /// `U32` variant (u32).
     U32,
 }
 
 impl TokenWidth {
     #[inline]
+    /// Executes or returns bytes per token.
     pub const fn bytes_per_token(self) -> usize {
         match self {
             TokenWidth::U16 => 2,
@@ -43,6 +51,7 @@ enum TokenBacking {
 }
 
 #[derive(Debug)]
+/// Struct `TokenBin`.
 pub struct TokenBin {
     backing: TokenBacking,
     /// Byte offset of token 0.
@@ -244,18 +253,22 @@ impl TokenBin {
         })
     }
 
+    /// Executes or returns len.
     pub fn len(&self) -> u64 {
         self.len_tokens
     }
 
+    /// Executes or returns is empty.
     pub fn is_empty(&self) -> bool {
         self.len_tokens == 0
     }
 
+    /// Executes or returns token width.
     pub fn token_width(&self) -> TokenWidth {
         self.width
     }
 
+    /// Executes or returns bytes per token.
     pub fn bytes_per_token(&self) -> usize {
         self.width.bytes_per_token()
     }

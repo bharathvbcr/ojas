@@ -54,6 +54,7 @@ pub const TRACE_BF16_PARAM_NORMWISE_REL_TOL: f64 = 5e-2;
 pub const CURVE_EARLY_ABS_TOL: f64 = 2e-4;
 /// Steps `1..=CURVE_EARLY_STEPS` use the early tolerance.
 pub const CURVE_EARLY_STEPS: usize = 10;
+/// Constant `CURVE_LATE_ABS_TOL`.
 pub const CURVE_LATE_ABS_TOL: f64 = 2e-3;
 /// §10: the 40-step curve must end at least this far below ln V.
 pub const CURVE_MIN_DROP_NATS: f64 = 1.0;
@@ -144,7 +145,9 @@ impl Gates {
 /// A gate that did not hold.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ParityFailure {
+    /// Check (`check`).
     pub check: String,
+    /// Detail (`detail`).
     pub detail: String,
 }
 
@@ -302,6 +305,7 @@ pub trait ParityModel {
 pub struct ParityReport {
     /// Worst relative or absolute error, per the gate's definition.
     pub worst: f64,
+    /// Tolerance (`tolerance`).
     pub tolerance: f64,
 }
 
@@ -651,6 +655,7 @@ pub fn autocast_divergence_bound() -> Result<f64, ParityFailure> {
 pub struct AutocastReport {
     /// Worst `|bf16 - f32|` of the model's two runs, and its bound.
     pub worst: f64,
+    /// Bound (`bound`).
     pub bound: f64,
     /// torch's own worst gap on the trace.
     pub torch_worst: f64,
