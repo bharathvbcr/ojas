@@ -26,7 +26,7 @@ for s in ci_local.sh gotip.sh simd_bench.sh; do cp "$SRC/$s" "$ROOT/scripts/$s";
 for s in check_siblings.sh check_tracked_targets_test.sh check_tracked_targets_adversarial_test.sh \
   check_ignore_reasons_test.sh check_siblings_test.sh parity_check_test.sh gotip_simd_test.sh \
   ci_local_test.sh fmt_check.sh check_tracked_targets.sh check_ignore_reasons.sh \
-  check_skips_test.sh check_skips.sh; do
+  check_skips_test.sh check_skips.sh check_site_contrast.sh; do
   printf '#!/usr/bin/env bash\necho "script %s $*" >>"$STUB_LOG"\n[ "${STUB_RC3_SCRIPT:-}" = "%s" ] && exit 3\nexit 0\n' "$s" "$s" >"$ROOT/scripts/$s"
   chmod +x "$ROOT/scripts/$s"
 done

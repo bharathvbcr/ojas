@@ -32,7 +32,7 @@ ojas pairs a compile-time safe Rust engine with an in-process Go API via `gusset
 > [!TIP]
 > **Setting up a checkout?** Clone `ojas` into any directory (or open a linked `git worktree`) and run `cargo test` or `make -C go test` directly — `tessl` and `gusset` are pinned as Git/Go dependencies with no sibling checkouts required. [Quick start](#quick-start) has the toolchains, standalone build commands, and optional local co-development overrides.
 
-### Key Architectural Guarantees
+## Key Architectural Guarantees
 - **Bit-Identical Reproducibility:** Single-threaded-order, index-increasing accumulation under `Numerics::Exact` guarantees bit-identical results across thread counts, worker scheduling, and machines.
 - **Zero Silent Fallbacks:** Selecting a GPU backend (Apple Silicon Metal, wgpu) that cannot be initialized returns an explicit error immediately. It will **never silently downgrade to CPU execution**.
 - **Explicit Budget Governance:** All allocations request permits from a hierarchical `Budget`. Over-budget allocations immediately return `OjasError::CapacityExceeded` without dynamic memory clamping, hidden page swapping, or uncatchable OOMs.
