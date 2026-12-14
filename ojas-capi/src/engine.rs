@@ -18,6 +18,12 @@
 //! | 14 INSPECT | relative path | `tensors: u32` |
 //! | 15 SET_MEMORY_CEILING | `bytes: u64` | empty |
 //! | 16 SYSTEM_PROFILE | empty, `budget: u64`, or `budget: u64, flags: u32` | [`crate::profile`] record |
+//! | 17 DECODER_OPEN | `id: u64, {capacity?, temperature?, top_k?, top_p?, seed?, stop?}` | `capacity: u32` |
+//! | 18 DECODER_STEP | `id: u64, mode: u32, {prompt?, temperature?, top_k?, top_p?, seed?, stop?}` | `token: u32, is_stop: u8, kv_len: u32` (mode 0) or `kv_len: u32` (mode 1) |
+//! | 19 DECODER_LEN | `id: u64` | `kv_len: u32` |
+//! | 20 DECODER_TRUNCATE | `id: u64, len: u32` | empty |
+//! | 21 DECODER_RESET | `id: u64` | empty |
+//! | 22 DECODER_CLOSE | `id: u64` | empty |
 //!
 //! A new session's `budget` is the bytes its budget allows: the caller's
 //! `budget` (or the default), or less when the device plan cut it to the
@@ -71,8 +77,20 @@ pub const OP_SET_MEMORY_CEILING: u32 = 15;
 /// Read the host profile and the plan for a caller budget
 /// (`crate::profile::profile_request`). Reads only.
 pub const OP_SYSTEM_PROFILE: u32 = 16;
+/// Open a persistent [`ojas_infer::DeviceDecoder`] on a session.
+pub const OP_DECODER_OPEN: u32 = 17;
+/// Advance or prefill a session's open decoder by one step.
+pub const OP_DECODER_STEP: u32 = 18;
+/// Query the current KV-cache length of a session's open decoder.
+pub const OP_DECODER_LEN: u32 = 19;
+/// Truncate a session's open decoder KV cache to a shorter length.
+pub const OP_DECODER_TRUNCATE: u32 = 20;
+/// Reset a session's open decoder KV cache to length 0 while keeping buffers.
+pub const OP_DECODER_RESET: u32 = 21;
+/// Close a session's open decoder and release its KV-cache memory.
+pub const OP_DECODER_CLOSE: u32 = 22;
 
-const OPCODES: [u32; 15] = [
+const OPCODES: [u32; 21] = [
     OP_LOAD,
     OP_GENERATE,
     OP_FREE,
@@ -88,6 +106,12 @@ const OPCODES: [u32; 15] = [
     OP_INSPECT,
     OP_SET_MEMORY_CEILING,
     OP_SYSTEM_PROFILE,
+    OP_DECODER_OPEN,
+    OP_DECODER_STEP,
+    OP_DECODER_LEN,
+    OP_DECODER_TRUNCATE,
+    OP_DECODER_RESET,
+    OP_DECODER_CLOSE,
 ];
 
 pub fn install_engine() -> Result<(), String> {
@@ -136,7 +160,7 @@ pub(crate) fn session_result(session: session::Session) -> Vec<u8> {
 /// Calls that allocate model-sized memory. Under critical memory pressure
 /// they are refused before any work; FREE, SAVE and the queries still run,
 /// so a host can always release memory and checkpoint.
-const ALLOCATING_OPS: [u32; 7] = [
+const ALLOCATING_OPS: [u32; 8] = [
     OP_LOAD,
     OP_NEW,
     OP_TRAIN_OPEN,
@@ -144,6 +168,7 @@ const ALLOCATING_OPS: [u32; 7] = [
     OP_RESUME,
     OP_SAMPLE,
     OP_GENERATE,
+    OP_DECODER_OPEN,
 ];
 
 /// Refuse `opcode` when it allocates and the kernel reports critical
@@ -190,6 +215,18 @@ fn dispatch_bytes(ctx: &JobContext, input: &[u8]) -> Result<Vec<u8>, String> {
         }
         OP_SET_MEMORY_CEILING => op_set_memory_ceiling(input),
         OP_SYSTEM_PROFILE => crate::profile::profile_request(input, check),
+        OP_DECODER_OPEN => {
+            generate::decoder_open_request(input, check).map(|cap| cap.to_le_bytes().to_vec())
+        }
+        OP_DECODER_STEP => generate::decoder_step_request(input, check),
+        OP_DECODER_LEN => {
+            generate::decoder_len_request(input, check).map(|len| len.to_le_bytes().to_vec())
+        }
+        OP_DECODER_TRUNCATE => {
+            generate::decoder_truncate_request(input, check).map(|()| Vec::new())
+        }
+        OP_DECODER_RESET => generate::decoder_reset_request(input, check).map(|()| Vec::new()),
+        OP_DECODER_CLOSE => generate::decoder_close_request(input, check).map(|()| Vec::new()),
         other => Err(format!("unknown opcode {other}")),
     }
 }

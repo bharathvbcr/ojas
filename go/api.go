@@ -164,11 +164,12 @@ var (
 	// GenerateIDs on the id refuses with it; Resume from a checkpoint.
 	ErrPoisoned = errors.New("ojas: model poisoned")
 	// ErrPressure refuses LoadModel, NewModel, OpenTrainer, TrainStep,
-	// TrainStepTokens, Resume, GenerateIDs, GenerateGreedy and Generate
-	// while the kernel reports critical memory pressure (macOS's pressure
-	// level; on Linux, pressure stall information). Nothing changed: the
-	// model and trainer are as they were, and SaveCheckpoint and Free still
-	// run. Back off and retry the same call; it is not ErrCapacity.
+	// TrainStepTokens, Resume, GenerateIDs, GenerateGreedy, Generate, and
+	// OpenDecoder while the kernel reports critical memory pressure (macOS's
+	// pressure level; on Linux, pressure stall information). Nothing changed:
+	// the model and trainer are as they were, and SaveCheckpoint, Decoder.Close
+	// and Free still run. Back off and retry the same call; it is not
+	// ErrCapacity.
 	ErrPressure = errors.New("ojas: memory pressure")
 	// ErrTarget is SaveCheckpoint's refusal of an existing directory that is
 	// neither empty nor an earlier checkpoint. Every file in it is as it
@@ -801,6 +802,234 @@ func GenerateGreedy(ctx context.Context, id uint64, prompt []uint32) (uint32, er
 		return 0, errors.New("generate: short result")
 	}
 	return ids[0], nil
+}
+
+func putSample(r *record, opts SampleOptions) *record {
+	r.f32(tagTemperature, opts.Temperature)
+	if opts.TopK != 0 {
+		r.u32(tagTopK, opts.TopK)
+	}
+	if opts.TopP != 0 {
+		r.f32(tagTopP, opts.TopP)
+	}
+	r.u64(tagSeed, opts.Seed)
+	if len(opts.Stop) > 0 {
+		r.u32s(tagStop, opts.Stop)
+	}
+	return r
+}
+
+// DecoderOptions configures OpenDecoder. Capacity is the KV-cache length in
+// tokens; 0 uses the model's MaxSeq. Sample sets the initial sampling
+// configuration (Temperature 0 is greedy).
+type DecoderOptions struct {
+	Capacity uint32
+	Sample   SampleOptions
+}
+
+// Decoder is a stateful, persistent decoder handle bound to a loaded model id.
+// It retains its device-resident KV cache, RoPE table, sampling configuration,
+// RNG state, and stop tokens across calls so callers can stream tokens one
+// step at a time and reuse the KV cache across multi-turn conversations.
+//
+// Only one Decoder may be open on a model id at a time. Concurrent calls on
+// the same model id return ErrBusy (with a pool size > 1). A TrainStep on the
+// model invalidates an open Decoder; open a new one to decode with the updated
+// weights. Close (or Free on the model id) releases KV-cache and RoPE memory
+// back to the model's budget.
+type Decoder struct {
+	id       uint64
+	capacity uint32
+}
+
+// OpenDecoder allocates a persistent device-resident decoder on id, charged to
+// id's session budget. Refused with ErrPressure under critical memory pressure
+// or ErrCapacity if the KV cache and RoPE table do not fit the budget.
+func OpenDecoder(ctx context.Context, id uint64, opts DecoderOptions) (*Decoder, error) {
+	r := new(record)
+	if opts.Capacity != 0 {
+		r.u32(tagCapacity, opts.Capacity)
+	}
+	putSample(r, opts.Sample)
+	out, err := callEngine(ctx, opDecoderOpen, r.bytes(binary.LittleEndian.AppendUint64(nil, id)))
+	if err != nil {
+		return nil, err
+	}
+	if len(out) != 4 {
+		return nil, errors.New("decoder open: short result")
+	}
+	return &Decoder{
+		id:       id,
+		capacity: binary.LittleEndian.Uint32(out),
+	}, nil
+}
+
+// ModelID returns the model id this decoder is bound to.
+func (d *Decoder) ModelID() uint64 {
+	if d == nil {
+		return 0
+	}
+	return d.id
+}
+
+// Capacity returns the KV-cache capacity in tokens allocated for this decoder.
+func (d *Decoder) Capacity() uint32 {
+	if d == nil {
+		return 0
+	}
+	return d.capacity
+}
+
+// Step advances the decoder by one step and returns the emitted token id and
+// whether it matched one of the decoder's stop tokens.
+//
+// When tokens is non-empty, those tokens are forwarded from the current
+// KV-cache length before sampling. When tokens is empty, the token emitted by
+// the previous Step is forwarded (reusing the device-resident pending token
+// when greedy or top-k == 1). The returned token is not yet in the KV cache.
+func (d *Decoder) Step(ctx context.Context, tokens []uint32) (uint32, bool, error) {
+	if d == nil {
+		return 0, false, errors.New("ojas: nil decoder")
+	}
+	r := new(record)
+	if len(tokens) > 0 {
+		r.u32s(tagPrompt, tokens)
+	}
+	return d.stepRecord(ctx, r)
+}
+
+func (d *Decoder) stepRecord(ctx context.Context, r *record) (uint32, bool, error) {
+	prefix := binary.LittleEndian.AppendUint64(nil, d.id)
+	prefix = binary.LittleEndian.AppendUint32(prefix, decoderSample)
+	out, err := callEngine(ctx, opDecoderStep, r.bytes(prefix))
+	if err != nil {
+		return 0, false, err
+	}
+	if len(out) != 9 {
+		return 0, false, errors.New("decoder step: short result")
+	}
+	tok := binary.LittleEndian.Uint32(out[0:4])
+	stop := out[4] != 0
+	return tok, stop, nil
+}
+
+// Prefill forwards tokens into the KV cache without sampling a token, advancing
+// Len by len(tokens). Vocabulary bounds and remaining capacity are checked
+// before any forward so a refused call leaves Len unchanged.
+func (d *Decoder) Prefill(ctx context.Context, tokens []uint32) error {
+	if d == nil {
+		return errors.New("ojas: nil decoder")
+	}
+	r := new(record).u32s(tagPrompt, tokens)
+	return d.prefillRecord(ctx, r)
+}
+
+func (d *Decoder) prefillRecord(ctx context.Context, r *record) error {
+	prefix := binary.LittleEndian.AppendUint64(nil, d.id)
+	prefix = binary.LittleEndian.AppendUint32(prefix, decoderPrefill)
+	out, err := callEngine(ctx, opDecoderStep, r.bytes(prefix))
+	if err != nil {
+		return err
+	}
+	if len(out) != 4 {
+		return errors.New("decoder prefill: short result")
+	}
+	return nil
+}
+
+// Stream prefills prompt from the current KV-cache position and streams up to
+// opts.MaxNewTokens generated token ids one step at a time, invoking yield
+// immediately after each token is computed. Returning false from yield stops
+// generation early. A stop token in opts.Stop is delivered to yield and ends
+// the stream.
+//
+// Cancelling ctx between or during steps stops generation cleanly and returns
+// ctx's error without poisoning the model. When opts.MaxNewTokens is 0, prompt
+// is prefilled into the KV cache and yield is not called.
+func (d *Decoder) Stream(ctx context.Context, prompt []uint32, opts SampleOptions, yield func(uint32) bool) error {
+	if d == nil {
+		return errors.New("ojas: nil decoder")
+	}
+	if ctx == nil {
+		return errors.New("ojas: nil context")
+	}
+	if yield == nil {
+		return errors.New("ojas: nil yield callback")
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	r := putSample(new(record), opts).u32s(tagPrompt, prompt)
+	if opts.MaxNewTokens == 0 {
+		return d.prefillRecord(ctx, r)
+	}
+	tok, stop, err := d.stepRecord(ctx, r)
+	if err != nil {
+		return err
+	}
+	if !yield(tok) || stop || opts.MaxNewTokens == 1 {
+		return nil
+	}
+	for emitted := uint32(1); emitted < opts.MaxNewTokens; emitted++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		tok, stop, err = d.stepRecord(ctx, new(record))
+		if err != nil {
+			return err
+		}
+		if !yield(tok) || stop {
+			return nil
+		}
+	}
+	return nil
+}
+
+// Len returns the number of positions currently filled in the KV cache.
+func (d *Decoder) Len(ctx context.Context) (uint32, error) {
+	if d == nil {
+		return 0, errors.New("ojas: nil decoder")
+	}
+	out, err := callEngine(ctx, opDecoderLen, binary.LittleEndian.AppendUint64(nil, d.id))
+	if err != nil {
+		return 0, err
+	}
+	if len(out) != 4 {
+		return 0, errors.New("decoder len: short result")
+	}
+	return binary.LittleEndian.Uint32(out), nil
+}
+
+// Truncate keeps positions 0..length in the KV cache and forgets the rest.
+// Passing length > Len returns an error and leaves the cache unchanged.
+func (d *Decoder) Truncate(ctx context.Context, length uint32) error {
+	if d == nil {
+		return errors.New("ojas: nil decoder")
+	}
+	payload := binary.LittleEndian.AppendUint64(nil, d.id)
+	payload = binary.LittleEndian.AppendUint32(payload, length)
+	_, err := callEngine(ctx, opDecoderTrunc, payload)
+	return err
+}
+
+// Reset clears the KV cache back to length 0 while keeping its allocated
+// buffers on the device.
+func (d *Decoder) Reset(ctx context.Context) error {
+	if d == nil {
+		return errors.New("ojas: nil decoder")
+	}
+	_, err := callEngine(ctx, opDecoderReset, binary.LittleEndian.AppendUint64(nil, d.id))
+	return err
+}
+
+// Close drops the persistent decoder on the model and releases its KV-cache
+// and RoPE memory back to the model's budget.
+func (d *Decoder) Close(ctx context.Context) error {
+	if d == nil {
+		return errors.New("ojas: nil decoder")
+	}
+	_, err := callEngine(ctx, opDecoderClose, binary.LittleEndian.AppendUint64(nil, d.id))
+	return err
 }
 
 // Generate returns argmax of caller logits on the host. It needs a live id

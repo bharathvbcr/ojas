@@ -57,9 +57,17 @@ const (
 	opInspect                uint32 = 14
 	opSetCeiling             uint32 = 15
 	opSystemProfile          uint32 = 16
+	opDecoderOpen            uint32 = 17
+	opDecoderStep            uint32 = 18
+	opDecoderLen             uint32 = 19
+	opDecoderTrunc           uint32 = 20
+	opDecoderReset           uint32 = 21
+	opDecoderClose           uint32 = 22
 	genLogits                uint32 = 1
 	stepSampled              uint32 = 0
 	stepTokens               uint32 = 1
+	decoderSample            uint32 = 0
+	decoderPrefill           uint32 = 1
 	tokenizeText             uint32 = 1
 	tokenizeIDs              uint32 = 2
 	tokenizeLossy            uint32 = 3
@@ -155,6 +163,7 @@ const (
 	tagMaxNew      uint32 = 53
 	tagStop        uint32 = 54
 	tagPrompt      uint32 = 55
+	tagCapacity    uint32 = 56
 )
 
 // record writes one option record: count u32, then tag u32, len u32, value
