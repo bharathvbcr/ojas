@@ -8,12 +8,12 @@ use std::rc::Rc;
 use ojas_train::lappi::lm::{NextToken, WindowBatch};
 use ojas_train::lappi::mock::ToyProvider;
 use ojas_train::lappi::recipe::OptimizerRecipe;
-use ojas_train::lappi::run_control::{MonotonicClock, WallClockCap, cursor_digest};
+use ojas_train::lappi::run_control::{cursor_digest, MonotonicClock, WallClockCap};
 use ojas_train::lappi::schedule::LrSchedule;
 use ojas_train::lappi::step::{
     AdamWHyper, BankMode, HiddenGrad, ParamSpec, SequenceJob, StepError, StepProvider,
 };
-use ojas_train::lappi::trainer::{Hooks, Objective, ResumeState, TrainConfig, TrainError, train};
+use ojas_train::lappi::trainer::{train, Hooks, Objective, ResumeState, TrainConfig, TrainError};
 
 struct CountingBatches {
     cursor: u64,
