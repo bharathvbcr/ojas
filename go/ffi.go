@@ -42,28 +42,31 @@ import (
 // (SystemProfile). Opcode 2 was the
 // payload-only Step; it is retired and not reused.
 const (
-	opLoad          uint32 = 1
-	opGenerate      uint32 = 3
-	opFree          uint32 = 4
-	opPanic         uint32 = 5
-	opNew           uint32 = 6
-	opTrainOpen     uint32 = 7
-	opTrainStep     uint32 = 8
-	opSave          uint32 = 9
-	opResume        uint32 = 10
-	opTokenizer     uint32 = 11
-	opTokenize      uint32 = 12
-	opSample        uint32 = 13
-	opInspect       uint32 = 14
-	opSetCeiling    uint32 = 15
-	opSystemProfile uint32 = 16
-	genLogits       uint32 = 1
-	stepSampled     uint32 = 0
-	stepTokens      uint32 = 1
-	tokenizeText    uint32 = 1
-	tokenizeIDs     uint32 = 2
-	tokenizeLossy   uint32 = 3
-	tokenizePieceID uint32 = 4
+	opLoad                   uint32 = 1
+	opGenerate               uint32 = 3
+	opFree                   uint32 = 4
+	opPanic                  uint32 = 5
+	opNew                    uint32 = 6
+	opTrainOpen              uint32 = 7
+	opTrainStep              uint32 = 8
+	opSave                   uint32 = 9
+	opResume                 uint32 = 10
+	opTokenizer              uint32 = 11
+	opTokenize               uint32 = 12
+	opSample                 uint32 = 13
+	opInspect                uint32 = 14
+	opSetCeiling             uint32 = 15
+	opSystemProfile          uint32 = 16
+	genLogits                uint32 = 1
+	stepSampled              uint32 = 0
+	stepTokens               uint32 = 1
+	tokenizeText             uint32 = 1
+	tokenizeIDs              uint32 = 2
+	tokenizeLossy            uint32 = 3
+	tokenizePieceID          uint32 = 4
+	tokenizeTextSpecial      uint32 = 5
+	tokenizeIDsSkipSpecial   uint32 = 6
+	tokenizeLossySkipSpecial uint32 = 7
 
 	deviceCPU         uint32 = 0
 	deviceCPUParallel uint32 = 1
@@ -142,8 +145,9 @@ const (
 	// tagAutocast is optional. 0 is off and is not sent; 1 is bf16.
 	tagAutocast uint32 = 35
 
-	tagVocabJSON uint32 = 40
-	tagMergesTXT uint32 = 41
+	tagVocabJSON     uint32 = 40
+	tagMergesTXT     uint32 = 41
+	tagTokenizerJSON uint32 = 42
 
 	tagTemperature uint32 = 50
 	tagTopK        uint32 = 51

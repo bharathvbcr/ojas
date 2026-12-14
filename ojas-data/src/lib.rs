@@ -43,13 +43,15 @@ mod bpe;
 mod error;
 mod gpt2_class;
 mod image;
+mod nfc;
 mod rng;
 mod sampler;
 mod tokens;
 
 pub use bpe::{
     bytes_to_unicode, check_gpt2_pre_tokenizer, fixture_bpe, gpt2_split, load_hf_gpt2,
-    load_hf_gpt2_dir, Bpe, BpeBuilder, ENDOFTEXT, TIKTOKEN_GPT2_BYTE_IDENTITY,
+    load_hf_gpt2_dir, load_hf_tokenizer_json, Bpe, BpeBuilder, ENDOFTEXT, HF_TEXT_CAP,
+    TIKTOKEN_GPT2_BYTE_IDENTITY,
 };
 pub use error::DataError;
 pub use image::{
