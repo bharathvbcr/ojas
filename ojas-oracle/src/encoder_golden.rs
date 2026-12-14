@@ -27,17 +27,22 @@ pub const MIN_CASES: usize = 31;
 /// named tensors (`x`, `gy`, `dx`, `dx_64`, ...), each a shape and its values
 /// widened to `f64`.
 pub struct Golden {
+    /// Op (`op`).
     pub op: String,
+    /// Name (`name`).
     pub name: String,
+    /// Eps (`eps`).
     pub eps: f32,
     tensors: HashMap<String, (Vec<usize>, Vec<f64>)>,
 }
 
 impl Golden {
+    /// Executes or returns shape.
     pub fn shape(&self, key: &str) -> &[usize] {
         &self.tensors[key].0
     }
 
+    /// Executes or returns values.
     pub fn values(&self, key: &str) -> &[f64] {
         &self.tensors[key].1
     }
@@ -135,23 +140,31 @@ pub struct Tolerances {
 /// What one gradient measured: the normalized error against float32 torch and
 /// against float64 torch.
 pub struct Measured {
+    /// Case (`case`).
     pub case: String,
+    /// Tensor (`tensor`).
     pub tensor: &'static str,
+    /// Vs f32 (`vs_f32`).
     pub vs_f32: f64,
+    /// Vs f64 (`vs_f64`).
     pub vs_f64: f64,
 }
 
 /// A run's results.
 pub struct Report {
+    /// Cases (`cases`).
     pub cases: usize,
+    /// Measured (`measured`).
     pub measured: Vec<Measured>,
 }
 
 impl Report {
+    /// Executes or returns worst f32.
     pub fn worst_f32(&self) -> f64 {
         self.measured.iter().fold(0.0, |m, x| f64::max(m, x.vs_f32))
     }
 
+    /// Executes or returns worst f64.
     pub fn worst_f64(&self) -> f64 {
         self.measured.iter().fold(0.0, |m, x| f64::max(m, x.vs_f64))
     }

@@ -121,48 +121,83 @@ pub enum PluginLoadError {
     /// The path contains an interior NUL byte.
     InvalidPath(String),
     /// `dlopen` failed to open the shared library.
-    OpenFailed { path: String, detail: String },
+    OpenFailed {
+        /// Shared library path or name passed to `dlopen`.
+        path: String,
+        /// Dynamic linker error message.
+        detail: String,
+    },
     /// `dlsym` could not find [`OJAS_EXTERNAL_PLUGIN_ENTRY_SYMBOL`].
-    MissingSymbol { path: String, symbol: &'static str },
+    MissingSymbol {
+        /// Shared library path or name.
+        path: String,
+        /// Missing exported symbol name.
+        symbol: &'static str,
+    },
     /// Entry symbol returned a null [`ExternalPluginDescriptor`] pointer.
-    NullDescriptor { path: String },
+    NullDescriptor {
+        /// Shared library path or name.
+        path: String,
+    },
     /// Descriptor `abi_version` does not match [`OJAS_EXTERNAL_PLUGIN_ABI_VERSION`].
     AbiVersionMismatch {
+        /// Shared library path or name.
         path: String,
+        /// Expected ABI version.
         expected: u32,
+        /// ABI version reported by the plugin.
         found: u32,
     },
     /// Descriptor `struct_size` does not match `size_of::<ExternalPluginDescriptor>()`.
     StructSizeMismatch {
+        /// Shared library path or name.
         path: String,
+        /// Expected descriptor byte size.
         expected: usize,
+        /// Descriptor byte size reported by the plugin.
         found: usize,
     },
     /// Descriptor `device_code` does not match [`DEVICE_CUDA`].
     DeviceCodeMismatch {
+        /// Shared library path or name.
         path: String,
+        /// Expected device code.
         expected: u32,
+        /// Device code reported by the plugin.
         found: u32,
     },
     /// Descriptor `symbol_checksum` does not match [`external_plugin_symbol_checksum()`].
     ChecksumMismatch {
+        /// Shared library path or name.
         path: String,
+        /// Expected ABI/symbol checksum.
         expected: u64,
+        /// Checksum reported by the plugin.
         found: u64,
     },
     /// A required callback pointer in the descriptor is null.
     MissingCallback {
+        /// Shared library path or name.
         path: String,
+        /// Name of the null callback field.
         callback: &'static str,
     },
     /// The plugin's `create_provider` factory returned a non-zero code or null pointer.
     ProviderInitFailed {
+        /// Shared library path or name.
         path: String,
+        /// Non-zero status code returned by `create_provider`.
         code: i32,
+        /// Error diagnostic returned by the plugin.
         detail: String,
     },
     /// Registering the created provider in `ojas-capi` failed.
-    RegistrationFailed { path: String, detail: String },
+    RegistrationFailed {
+        /// Shared library path or name.
+        path: String,
+        /// Registration error diagnostic.
+        detail: String,
+    },
 }
 
 impl fmt::Display for PluginLoadError {

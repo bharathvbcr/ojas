@@ -157,30 +157,50 @@ let fit = session.finalize()?;
 
 ---
 
-## Apple M5 Pro Benchmark (`e-means` vs 25-Iter Lloyd)
+## Benchmarks (`e-means` vs Fixed & Matched-Tolerance Lloyd)
 
-Measured by [`examples/emeans_bench.rs`](examples/emeans_bench.rs) against `tessl @ 17471e7` (1 untimed warmup + 5 cyclic-interleaved paired rounds per shape on Apple M5 Pro, macOS 27.2, `rustc 1.99.1`, 18 CPU pool threads; full raw output and load disclosure in [`bench/results/2026-11-10-emeans`](../bench/results/2026-11-10-emeans/README.md)). All 9 contenders start from identical Forgy `init_centroids`, produce `0`-ULP identical centroid bits across all 6 runs (`unique_centroid_hashes = 1`), and are scored by exact `f64` Euclidean MSE $\frac{1}{n}\sum_i \min_j \|x_i - c_j\|_2^2$:
+[`examples/emeans_bench.rs`](examples/emeans_bench.rs) runs 1 untimed warmup + 5 cyclic-interleaved paired rounds per shape from identical Forgy `init_centroids`, enforces `0`-ULP repeat-run bit-identity (`unique_centroid_hashes = 1`), evaluates every contender with the same exact `f64` Euclidean MSE $\frac{1}{n}\sum_i \min_j \|x_i - c_j\|_2^2$, and enforces a **10% timing-spread noise gate**: any contender with `spread_pct = (max_ms / min_ms - 1) * 100 > 10.0%` is flagged `noisy - not quoted`. CPU-vs-CPU/GPU speedups (`cpu_sp_min`, `cpu_sp_med`, relative to 25-iter CPU `lloyd_fit`) are reported separately from same-hardware GPU-vs-GPU speedups (`gpu_sp_min`, `gpu_sp_med`, relative to `Lloyd 25-iter (Metal::F32)` or an optional `PyTorch::MPS` / `FAISS::GPU` baseline).
 
-| Shape | Contender | `min_ms` | `median_ms` | `MSE (f64)` | `MSE vs Lloyd` | `speedup_min` | `speedup_med` |
-| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `100k x 128, k=1024` | `Lloyd 25-iter (CpuMath::Fast)` | 4005.60 | 4327.02 | 0.228053 | +0.00% | 1.00x | 1.00x |
-| `100k x 128, k=1024` | `e-means T=2.0 (CpuMath::Fast)` | 376.94 | 387.35 | 0.170040 | -25.44% | 10.63x | 11.17x |
-| `100k x 128, k=1024` | `e-means T=2.6 (CpuMath::Fast)` | 500.20 | 520.05 | 0.160376 | -29.68% | 8.01x | 8.32x |
-| `100k x 128, k=1024` | `e-means T=2.0 (Metal::F32)` | 48.62 | 63.99 | 0.169943 | -25.48% | 82.39x | 67.62x |
-| `100k x 128, k=1024` | `e-means T=2.6 (Metal::F32)` | 47.98 | 65.84 | 0.162137 | -28.90% | 83.49x | 65.72x |
-| `100k x 128, k=1024` | `e-means T=2.0 (Metal::Bf16AssignF32Stats)` | 49.78 | 65.71 | 0.165726 | -27.33% | 80.46x | 65.85x |
-| `100k x 128, k=1024` | `e-means T=2.6 (Metal::Bf16AssignF32Stats)` | 47.30 | 58.95 | 0.160264 | -29.73% | 84.69x | 73.40x |
-| `100k x 128, k=1024` | `e-means T=2.0 (Metal::Bf16)` | 44.16 | 59.26 | 0.172521 | -24.35% | 90.72x | 73.01x |
-| `100k x 128, k=1024` | `e-means T=2.6 (Metal::Bf16)` | 46.30 | 57.74 | 0.163665 | -28.23% | 86.52x | 74.94x |
-| `65.5k x 512, k=1024` | `Lloyd 25-iter (CpuMath::Fast)` | 4052.29 | 4766.71 | 0.248275 | +0.00% | 1.00x | 1.00x |
-| `65.5k x 512, k=1024` | `e-means T=2.0 (CpuMath::Fast)` | 428.62 | 572.35 | 0.197876 | -20.30% | 9.45x | 8.33x |
-| `65.5k x 512, k=1024` | `e-means T=2.6 (CpuMath::Fast)` | 501.02 | 545.76 | 0.179865 | -27.55% | 8.09x | 8.73x |
-| `65.5k x 512, k=1024` | `e-means T=2.0 (Metal::F32)` | 87.66 | 108.06 | 0.192224 | -22.58% | 46.23x | 44.11x |
-| `65.5k x 512, k=1024` | `e-means T=2.6 (Metal::F32)` | 92.23 | 93.54 | 0.178966 | -27.92% | 43.94x | 50.96x |
-| `65.5k x 512, k=1024` | `e-means T=2.0 (Metal::Bf16AssignF32Stats)` | 101.69 | 118.72 | 0.199768 | -19.54% | 39.85x | 40.15x |
-| `65.5k x 512, k=1024` | `e-means T=2.6 (Metal::Bf16AssignF32Stats)` | 95.90 | 116.23 | 0.181201 | -27.02% | 42.26x | 41.01x |
-| `65.5k x 512, k=1024` | `e-means T=2.0 (Metal::Bf16)` | 88.49 | 95.96 | 0.193460 | -22.08% | 45.79x | 49.67x |
-| `65.5k x 512, k=1024` | `e-means T=2.6 (Metal::Bf16)` | 86.84 | 103.19 | 0.183158 | -26.23% | 46.67x | 46.19x |
+### Linux x86_64 CPU Run (4 threads, AVX2+FMA, load `3.06–3.89`)
+
+Captured in [`bench/results/2026-12-13-emeans-cpu-idle`](../bench/results/2026-12-13-emeans-cpu-idle/README.md) (`Intel Xeon @ 2.30GHz`, `rustc 1.100.1`, Metal 4 skipped off macOS). On Shape B, matched-tolerance `Lloyd tol=1e-4` converges in 14 passes (`1.79x` faster than unconditional 25-pass Lloyd at identical `0.248275` MSE), giving `e-means T=2.6` a `4.92x` `min_ms` (`4.91x` `median_ms`) CPU speedup over `Lloyd tol=1e-4` at `-27.55%` lower MSE:
+
+| Shape | Contender | `iters` | `min_ms` | `median_ms` | `spread_ms (%)` | `status` | `MSE (f64)` | `MSE vs Lloyd` | `cpu_sp_min` | `cpu_sp_med` | `gpu_sp_min` | `gpu_sp_med` |
+| :--- | :--- | ---: | ---: | ---: | ---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `100k x 128, k=1024` | `Lloyd 25-iter (CpuMath::Fast)` | 25 | 10121.06 | 10243.88 | 232.73 (2.3%) | `ok` | 0.228053 | +0.00% | 1.00x | 1.00x | n/a | n/a |
+| `100k x 128, k=1024` | `Lloyd tol=1e-4 (CpuMath::Fast)` | 25 | 10183.10 | 10195.66 | 94.89 (0.9%) | `ok` | 0.228053 | +0.00% | 0.99x | 1.00x | n/a | n/a |
+| `100k x 128, k=1024` | `e-means T=2.0 (CpuMath::Fast)` | 2 | 1013.51 | 1045.63 | 42.64 (4.2%) | `ok` | 0.170040 | -25.44% | 9.99x | 9.80x | n/a | n/a |
+| `100k x 128, k=1024` | `e-means T=2.6 (CpuMath::Fast)` | 3 | 1322.64 | 1336.35 | 71.47 (5.4%) | `ok` | 0.160376 | -29.68% | 7.65x | 7.67x | n/a | n/a |
+| `65.5k x 512, k=1024` | `Lloyd 25-iter (CpuMath::Fast)` | 25 | 22277.57 | 22317.90 | 718.72 (3.2%) | `ok` | 0.248275 | +0.00% | 1.00x | 1.00x | n/a | n/a |
+| `65.5k x 512, k=1024` | `Lloyd tol=1e-4 (CpuMath::Fast)` | 14 | 12439.42 | 12549.35 | 159.49 (1.3%) | `ok` | 0.248275 | +0.00% | 1.79x | 1.78x | n/a | n/a |
+| `65.5k x 512, k=1024` | `e-means T=2.0 (CpuMath::Fast)` | 2 | 2211.96 | 2217.75 | 410.57 (18.6%) | `noisy - not quoted` | 0.197876 | -20.30% | 10.07x | 10.06x | n/a | n/a |
+| `65.5k x 512, k=1024` | `e-means T=2.6 (CpuMath::Fast)` | 3 | 2529.99 | 2556.30 | 92.23 (3.6%) | `ok` | 0.179865 | -27.55% | 8.81x | 8.73x | n/a | n/a |
+
+### Apple M5 Pro Metal 4 Run (`2026-11-10-emeans` — noisy, not quoted)
+
+> [!WARNING]
+> The historical Apple M5 Pro capture ([`bench/results/2026-11-10-emeans`](../bench/results/2026-11-10-emeans/README.md), `tessl @ 17471e7`, macOS 27.2, `rustc 1.99.1`, 18 CPU threads) was recorded under heavy background host load (**1-minute load average `15.63` to `30.47`**), with **every contender exceeding the 10% spread noise floor (`24.2%–154.3%` on Shape A; `20.7%–99.3%` on Shape B)** and **no same-hardware GPU Lloyd baseline** (`lloyd_fit` ran 25 unconditional CPU passes with `tol = 0.0`). Those wall-clock speedups are therefore **not quoted as headline claims**; rerun `cargo run --release -p ojas-cluster --example emeans_bench` on an idle Apple Silicon host (`spread_pct <= 10.0%`) to populate the `Lloyd 25-iter (Metal::F32)`, `Lloyd tol=1e-4 (Metal::F32)`, and `gpu_sp_min` / `gpu_sp_med` columns.
+
+| Shape | Contender | `min_ms` | `median_ms` | `spread_ms (%)` | `status` | `MSE (f64)` | `MSE vs Lloyd` | `cpu_sp_min` | `cpu_sp_med` | `gpu_sp_min` | `gpu_sp_med` |
+| :--- | :--- | ---: | ---: | ---: | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `100k x 128, k=1024` | `Lloyd 25-iter (CpuMath::Fast)` | 4005.60 | 4327.02 | 971.29 (24.2%) | `noisy - not quoted` | 0.228053 | +0.00% | 1.00x | 1.00x | n/a | n/a |
+| `100k x 128, k=1024` | `e-means T=2.0 (CpuMath::Fast)` | 376.94 | 387.35 | 111.62 (29.6%) | `noisy - not quoted` | 0.170040 | -25.44% | n/q | n/q | n/a | n/a |
+| `100k x 128, k=1024` | `e-means T=2.6 (CpuMath::Fast)` | 500.20 | 520.05 | 379.73 (75.9%) | `noisy - not quoted` | 0.160376 | -29.68% | n/q | n/q | n/a | n/a |
+| `100k x 128, k=1024` | `e-means T=2.0 (Metal::F32)` | 48.62 | 63.99 | 75.02 (154.3%) | `noisy - not quoted` | 0.169943 | -25.48% | n/q | n/q | pending idle Mac | pending idle Mac |
+| `100k x 128, k=1024` | `e-means T=2.6 (Metal::F32)` | 47.98 | 65.84 | 23.93 (49.9%) | `noisy - not quoted` | 0.162137 | -28.90% | n/q | n/q | pending idle Mac | pending idle Mac |
+| `100k x 128, k=1024` | `e-means T=2.0 (Metal::Bf16AssignF32Stats)` | 49.78 | 65.71 | 24.52 (49.3%) | `noisy - not quoted` | 0.165726 | -27.33% | n/q | n/q | pending idle Mac | pending idle Mac |
+| `100k x 128, k=1024` | `e-means T=2.6 (Metal::Bf16AssignF32Stats)` | 47.30 | 58.95 | 43.68 (92.4%) | `noisy - not quoted` | 0.160264 | -29.73% | n/q | n/q | pending idle Mac | pending idle Mac |
+| `100k x 128, k=1024` | `e-means T=2.0 (Metal::Bf16)` | 44.16 | 59.26 | 22.47 (50.9%) | `noisy - not quoted` | 0.172521 | -24.35% | n/q | n/q | pending idle Mac | pending idle Mac |
+| `100k x 128, k=1024` | `e-means T=2.6 (Metal::Bf16)` | 46.30 | 57.74 | 38.38 (82.9%) | `noisy - not quoted` | 0.163665 | -28.23% | n/q | n/q | pending idle Mac | pending idle Mac |
+| `65.5k x 512, k=1024` | `Lloyd 25-iter (CpuMath::Fast)` | 4052.29 | 4766.71 | 1143.53 (28.2%) | `noisy - not quoted` | 0.248275 | +0.00% | 1.00x | 1.00x | n/a | n/a |
+| `65.5k x 512, k=1024` | `e-means T=2.0 (CpuMath::Fast)` | 428.62 | 572.35 | 321.57 (75.0%) | `noisy - not quoted` | 0.197876 | -20.30% | n/q | n/q | n/a | n/a |
+| `65.5k x 512, k=1024` | `e-means T=2.6 (CpuMath::Fast)` | 501.02 | 545.76 | 258.30 (51.6%) | `noisy - not quoted` | 0.179865 | -27.55% | n/q | n/q | n/a | n/a |
+| `65.5k x 512, k=1024` | `e-means T=2.0 (Metal::F32)` | 87.66 | 108.06 | 87.06 (99.3%) | `noisy - not quoted` | 0.192224 | -22.58% | n/q | n/q | pending idle Mac | pending idle Mac |
+| `65.5k x 512, k=1024` | `e-means T=2.6 (Metal::F32)` | 92.23 | 93.54 | 78.14 (84.7%) | `noisy - not quoted` | 0.178966 | -27.92% | n/q | n/q | pending idle Mac | pending idle Mac |
+| `65.5k x 512, k=1024` | `e-means T=2.0 (Metal::Bf16AssignF32Stats)` | 101.69 | 118.72 | 21.06 (20.7%) | `noisy - not quoted` | 0.199768 | -19.54% | n/q | n/q | pending idle Mac | pending idle Mac |
+| `65.5k x 512, k=1024` | `e-means T=2.6 (Metal::Bf16AssignF32Stats)` | 95.90 | 116.23 | 27.73 (28.9%) | `noisy - not quoted` | 0.181201 | -27.02% | n/q | n/q | pending idle Mac | pending idle Mac |
+| `65.5k x 512, k=1024` | `e-means T=2.0 (Metal::Bf16)` | 88.49 | 95.96 | 64.02 (72.3%) | `noisy - not quoted` | 0.193460 | -22.08% | n/q | n/q | pending idle Mac | pending idle Mac |
+| `65.5k x 512, k=1024` | `e-means T=2.6 (Metal::Bf16)` | 86.84 | 103.19 | 67.69 (78.0%) | `noisy - not quoted` | 0.183158 | -26.23% | n/q | n/q | pending idle Mac | pending idle Mac |
 
 ---
 
@@ -189,3 +209,4 @@ Measured by [`examples/emeans_bench.rs`](examples/emeans_bench.rs) against `tess
 - [`tests/recipe_and_rng.rs`](tests/recipe_and_rng.rs) (5 tests): `canonical_v1` batch-law resolution against upstream Python values, fractional epoch ordering and invalid-bound refusals (including `k >= UNASSIGNED_LABEL`), `SplitMix64` sampling/permutations and spherical prescaling, and collapsed-split 1-ULP separation across `-0.0`, subnormals, and finite extremes.
 - [`tests/cpu_and_lloyd.rs`](tests/cpu_and_lloyd.rs) (9 tests): `CpuMath::DeterministicFma` and `CpuMath::Exact` multi-thread bit-identity and thread-ceiling refusal, pinned-thread vs Accelerate panel parity, `f64` closing-pass accumulation without `f32` stall, spherical zero-row/unassigned edge cases, `e-means` `T = 2.6` vs 25-iter `lloyd_fit` convergence, and fail-closed non-finite/overflow/`u32`-bound/`Budget` refusals.
 - [`tests/metal_and_session.rs`](tests/metal_and_session.rs) (9 tests): `faiss/contrib/e_means` `canonical_v1` golden parity across CPU and all three Metal precision lanes, resident `fit` vs streaming `EmeansSession` bit-identity, `k = 1024` multi-epoch Gumbel revival repeat-run and streaming-vs-resident `0`-ULP bit-identity across all three Metal 4 precision lanes, near-`f32::MAX` Euclidean Metal-vs-CPU parity and `NonFinite` recovery, fresh-engine tight-`Budget` upload staging reclaim, cross-runtime `Mapped` (`SharedBuf`) zero-copy safety and `Budget` trim recovery without `GpuRuntime` poison, 200-iteration engine reuse and early-drop zero-leak checks, and dtype/state-machine/`UNASSIGNED_LABEL` refusals.
+- [`tests/emeans_bench_gate.rs`](tests/emeans_bench_gate.rs) (3 tests): 10% timing-spread noise gate (`spread_pct > 10.0` flagged `noisy - not quoted`) and separated CPU/GPU speedup formatting, bit-identical shared Forgy `init_centroids` and thread-count-invariant `f64` MSE evaluation across contenders, and matched-tolerance (`tol = 1e-4`) early stopping for both `lloyd_fit` and `engine_lloyd_fit`.

@@ -665,6 +665,105 @@ func TestLoadJSONLSkipsBlankLines(t *testing.T) {
 	}
 }
 
+func TestAggregateStrictPassesCleanRun(t *testing.T) {
+	dir := writeRun(t, map[string]string{
+		"round1/ojas-metal.jsonl": `{"runtime":"ojas-metal","row":"block_fwd_bwd","status":"ok","min_ms":10.0,"median_ms":10.2,"parity_max_abs":1e-5,"parity_rel":2e-6,"tol":1e-3}` + "\n",
+		"round1/torch-mps.jsonl":  `{"runtime":"torch-mps","row":"block_fwd_bwd","status":"ok","min_ms":12.0,"median_ms":12.4}` + "\n",
+		"round2/ojas-metal.jsonl": `{"runtime":"ojas-metal","row":"block_fwd_bwd","status":"ok","min_ms":10.1,"median_ms":10.5,"parity_max_abs":1e-5,"parity_rel":2e-6,"tol":1e-3}` + "\n",
+		"round2/torch-mps.jsonl":  `{"runtime":"torch-mps","row":"block_fwd_bwd","status":"ok","min_ms":12.2,"median_ms":12.8}` + "\n",
+	})
+	var out, errb bytes.Buffer
+	if code := runAggregate([]string{"-strict", dir}, &out, &errb); code != 0 {
+		t.Fatalf("strict clean run: exit %d, stderr %q\nstdout:\n%s", code, errb.String(), out.String())
+	}
+	if !strings.Contains(out.String(), "| block_fwd_bwd |") || strings.Contains(out.String(), "noisy - not quoted") {
+		t.Errorf("unexpected summary:\n%s", out.String())
+	}
+}
+
+func TestAggregateStrictFailsOnNoisySpread(t *testing.T) {
+	// ojas medians 10.0 and 11.5 -> 15% spread (> 10%).
+	dir := writeRun(t, map[string]string{
+		"round1/ojas-metal.jsonl": `{"runtime":"ojas-metal","row":"adamw_full","status":"ok","min_ms":9.8,"median_ms":10.0,"parity_max_abs":1e-6,"parity_rel":1e-6,"tol":1e-3}` + "\n",
+		"round1/torch-mps.jsonl":  `{"runtime":"torch-mps","row":"adamw_full","status":"ok","min_ms":15.0,"median_ms":15.2}` + "\n",
+		"round2/ojas-metal.jsonl": `{"runtime":"ojas-metal","row":"adamw_full","status":"ok","min_ms":11.0,"median_ms":11.5,"parity_max_abs":1e-6,"parity_rel":1e-6,"tol":1e-3}` + "\n",
+		"round2/torch-mps.jsonl":  `{"runtime":"torch-mps","row":"adamw_full","status":"ok","min_ms":15.1,"median_ms":15.3}` + "\n",
+	})
+	var out, errb bytes.Buffer
+	if code := runAggregate([]string{dir}, &out, &errb); code != 0 {
+		t.Fatalf("non-strict noisy run: exit %d, stderr %q; want 0", code, errb.String())
+	}
+	out.Reset()
+	errb.Reset()
+	code := runAggregate([]string{"-strict", dir}, &out, &errb)
+	if code != 1 || !strings.Contains(errb.String(), "exceeded 10% spread") || !strings.Contains(out.String(), "noisy - not quoted") {
+		t.Errorf("strict noisy run: exit %d, stderr %q\nstdout:\n%s", code, errb.String(), out.String())
+	}
+}
+
+func TestAggregateStrictFailsOnParityFailure(t *testing.T) {
+	// Case 1: explicit parity_fail status.
+	dirFail := writeRun(t, map[string]string{
+		"round1/ojas-metal.jsonl": `{"runtime":"ojas-metal","row":"sdpa_bwd_d64","status":"parity_fail","parity_max_abs":0.5,"parity_rel":0.05,"tol":1e-3}` + "\n",
+		"round1/torch-mps.jsonl":  `{"runtime":"torch-mps","row":"sdpa_bwd_d64","status":"ok","min_ms":5.0,"median_ms":5.1}` + "\n",
+	})
+	var out, errb bytes.Buffer
+	code := runAggregate([]string{"-strict", dirFail}, &out, &errb)
+	if code != 1 || !strings.Contains(errb.String(), "failed parity") {
+		t.Errorf("strict parity_fail: exit %d, stderr %q", code, errb.String())
+	}
+
+	// Case 2: status ok but parity_rel > tol.
+	dirTol := writeRun(t, map[string]string{
+		"round1/ojas-metal.jsonl": `{"runtime":"ojas-metal","row":"sdpa_bwd_d64","status":"ok","min_ms":3.0,"median_ms":3.1,"parity_max_abs":0.1,"parity_rel":2e-3,"tol":1e-3}` + "\n",
+		"round1/torch-mps.jsonl":  `{"runtime":"torch-mps","row":"sdpa_bwd_d64","status":"ok","min_ms":5.0,"median_ms":5.1}` + "\n",
+	})
+	out.Reset()
+	errb.Reset()
+	code = runAggregate([]string{"-strict", dirTol}, &out, &errb)
+	if code != 1 || !strings.Contains(errb.String(), "failed parity") {
+		t.Errorf("strict parity_rel > tol: exit %d, stderr %q", code, errb.String())
+	}
+}
+
+func TestAggregateStrictFailsOnMissingLaneJSONL(t *testing.T) {
+	// Case 1: combined file round1/a.jsonl lacks round1/ojas-metal.jsonl and round1/torch-mps.jsonl.
+	combined := writeRun(t, map[string]string{
+		"round1/a.jsonl": okRow + okTorc,
+	})
+	var out, errb bytes.Buffer
+	code := runAggregate([]string{"-strict", combined}, &out, &errb)
+	if code != 1 || !strings.Contains(errb.String(), "missing round*/<lane>.jsonl records") {
+		t.Errorf("strict missing per-lane jsonl: exit %d, stderr %q", code, errb.String())
+	}
+
+	// Case 2: empty round2/ directory alongside complete round1/.
+	emptyRound := writeRun(t, map[string]string{
+		"round1/ojas-metal.jsonl": okRow,
+		"round1/torch-mps.jsonl":  okTorc,
+	})
+	if err := os.MkdirAll(filepath.Join(emptyRound, "round2"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errb.Reset()
+	code = runAggregate([]string{"-strict", emptyRound}, &out, &errb)
+	if code != 1 || !strings.Contains(errb.String(), "round2/ojas-metal.jsonl") || !strings.Contains(errb.String(), "round2/torch-mps.jsonl") {
+		t.Errorf("strict empty round2 dir: exit %d, stderr %q", code, errb.String())
+	}
+
+	// Case 3: folder with only README/summary and no round*/<lane>.jsonl at all.
+	noLogs := writeRun(t, map[string]string{
+		"README.md": "summary table only, no raw jsonl\n",
+	})
+	out.Reset()
+	errb.Reset()
+	code = runAggregate([]string{"-strict", noLogs}, &out, &errb)
+	if code != 1 || !strings.Contains(errb.String(), "no records read from") {
+		t.Errorf("strict no round jsonl files: exit %d, stderr %q", code, errb.String())
+	}
+}
+
 // The committed charts and page are what the committed results produce.
 func TestCommittedPlotsAreCurrent(t *testing.T) {
 	root := filepath.Join("..", "..")

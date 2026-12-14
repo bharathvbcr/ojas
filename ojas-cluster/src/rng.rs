@@ -17,53 +17,7 @@ fn out_of_range(detail: impl Into<String>) -> OjasError {
     }
 }
 
-/// Deterministic 64-bit `SplitMix64` pseudo-random generator.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SplitMix64 {
-    state: u64,
-}
-
-impl SplitMix64 {
-    /// Seed a new `SplitMix64` stream.
-    #[inline]
-    pub fn new(seed: u64) -> Self {
-        Self { state: seed }
-    }
-
-    /// Stateless single-word `SplitMix64` avalanche mixer matching Metal `splitmix64_mix`.
-    #[inline]
-    pub fn mix(mut z: u64) -> u64 {
-        z = z.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-        z ^ (z >> 31)
-    }
-
-    /// Advance state and return the next 64-bit word.
-    #[inline]
-    pub fn next_u64(&mut self) -> u64 {
-        let z = self.state;
-        self.state = self.state.wrapping_add(0x9e37_79b9_7f4a_7c15);
-        Self::mix(z)
-    }
-
-    /// Unbiased uniform integer in `0..bound` via Lemire's 128-bit rejection method
-    /// (returns `0` when `bound <= 1`).
-    #[inline]
-    pub fn next_bounded_u64(&mut self, bound: u64) -> u64 {
-        if bound <= 1 {
-            return 0;
-        }
-        let threshold = bound.wrapping_neg() % bound;
-        loop {
-            let r = self.next_u64();
-            let prod = u128::from(r) * u128::from(bound);
-            if (prod as u64) >= threshold {
-                return (prod >> 64) as u64;
-            }
-        }
-    }
-}
+pub use ojas_core::SplitMix64;
 
 /// Deterministically sample `target_n` unique row indices from `0..global_n` in ascending order,
 /// charging temporary and returned index storage to `budget`.

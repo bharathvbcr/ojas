@@ -21,9 +21,9 @@ use std::fmt;
 use std::time::Instant;
 
 use ojas_io::json::JsonValue as Value;
-use ojas_io::sha256::{Sha256, sha256};
+use ojas_io::sha256::{sha256, Sha256};
 
-use super::pyjson::{CANONICAL_ASCII, PyJsonError, dumps, float_hex, obj};
+use super::pyjson::{dumps, float_hex, obj, PyJsonError, CANONICAL_ASCII};
 
 /// `run_control.MAX_CAP_S`: 40 h. A cap above the program's cap is not a cap.
 pub const MAX_CAP_S: f64 = 40.0 * 3600.0;
@@ -39,9 +39,17 @@ pub const QUICK_CAP_S: f64 = 1_800.0;
 pub const DEFAULT_CAP_S: f64 = QUICK_CAP_S;
 
 #[derive(Debug, Clone, PartialEq)]
+/// Enumeration `RunControlError`.
 pub enum RunControlError {
+    /// `Invalid` variant (invalid).
     Invalid(String),
-    ClockBackwards { now: f64, high_water: f64 },
+    /// Clock moved backwards relative to the high-water mark.
+    ClockBackwards {
+        /// Observed current timestamp in seconds.
+        now: f64,
+        /// Previous high-water timestamp in seconds.
+        high_water: f64,
+    },
 }
 
 impl fmt::Display for RunControlError {
@@ -67,6 +75,7 @@ pub struct WallClockCap {
 }
 
 impl WallClockCap {
+    /// Creates a new instance.
     pub fn new(cap_s: f64) -> Result<Self, RunControlError> {
         if !cap_s.is_finite() {
             return Err(RunControlError::Invalid(format!(
@@ -103,10 +112,12 @@ impl WallClockCap {
         }
     }
 
+    /// Executes or returns cap s.
     pub fn cap_s(&self) -> f64 {
         self.cap_s
     }
 
+    /// Executes or returns expired.
     pub fn expired(&self, elapsed_s: f64) -> bool {
         elapsed_s >= self.cap_s
     }
@@ -114,6 +125,7 @@ impl WallClockCap {
 
 /// A monotonic source of seconds. Injected so a test drives the cap in microseconds.
 pub trait Clock {
+    /// Executes or returns now s.
     fn now_s(&self) -> f64;
 }
 
@@ -123,6 +135,7 @@ pub struct MonotonicClock {
 }
 
 impl MonotonicClock {
+    /// Creates a new instance.
     pub fn new() -> Self {
         Self {
             origin: Instant::now(),
@@ -151,6 +164,7 @@ pub struct RunClock<'c> {
 }
 
 impl<'c> RunClock<'c> {
+    /// Executes or returns start.
     pub fn start(clock: &'c dyn Clock, cap: WallClockCap) -> Result<Self, RunControlError> {
         let t0 = clock.now_s();
         if !t0.is_finite() {
@@ -166,6 +180,7 @@ impl<'c> RunClock<'c> {
         })
     }
 
+    /// Executes or returns elapsed s.
     pub fn elapsed_s(&mut self) -> Result<f64, RunControlError> {
         let now = self.clock.now_s();
         if !now.is_finite() {
@@ -188,6 +203,7 @@ impl<'c> RunClock<'c> {
         Ok(self.cap.expired(e))
     }
 
+    /// Executes or returns cap.
     pub fn cap(&self) -> WallClockCap {
         self.cap
     }
@@ -196,9 +212,13 @@ impl<'c> RunClock<'c> {
 /// One optimizer step's loss, tagged with the batch it came from (`LossPoint`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LossPoint {
+    /// Optimizer step (`optimizer_step`).
     pub optimizer_step: u64,
+    /// Epoch (`epoch`).
     pub epoch: u64,
+    /// Batch index (`batch_index`).
     pub batch_index: u64,
+    /// Loss (`loss`).
     pub loss: f64,
 }
 
@@ -238,10 +258,12 @@ pub struct LossLog {
 }
 
 impl LossLog {
+    /// Creates a new instance.
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Executes or returns append.
     pub fn append(&mut self, point: LossPoint) -> Result<(), RunControlError> {
         point.validate()?;
         if self.points.len() as u64 >= super::schedule::MAX_LOSS_POINTS {
@@ -251,34 +273,39 @@ impl LossLog {
                     .into(),
             ));
         }
-        if let Some(last) = self.points.last()
-            && point.optimizer_step <= last.optimizer_step
-        {
-            return Err(RunControlError::Invalid(format!(
-                "optimizer step {} follows {}: the loss log is strictly increasing in step",
-                point.optimizer_step, last.optimizer_step
-            )));
+        if let Some(last) = self.points.last() {
+            if point.optimizer_step <= last.optimizer_step {
+                return Err(RunControlError::Invalid(format!(
+                    "optimizer step {} follows {}: the loss log is strictly increasing in step",
+                    point.optimizer_step, last.optimizer_step
+                )));
+            }
         }
         self.points.push(point);
         Ok(())
     }
 
+    /// Executes or returns points.
     pub fn points(&self) -> &[LossPoint] {
         &self.points
     }
 
+    /// Executes or returns len.
     pub fn len(&self) -> usize {
         self.points.len()
     }
 
+    /// Executes or returns is empty.
     pub fn is_empty(&self) -> bool {
         self.points.is_empty()
     }
 
+    /// Executes or returns last.
     pub fn last(&self) -> Option<&LossPoint> {
         self.points.last()
     }
 
+    /// Executes or returns to json.
     pub fn to_json(&self) -> Result<Value, PyJsonError> {
         Ok(Value::Array(
             self.points
