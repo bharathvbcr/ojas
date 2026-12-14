@@ -67,57 +67,93 @@ pub const PLUGIN_CAP_TRAINING: u64 = 1 << 1;
 /// `cached_attention_forward`, `argmax_rows`, `topk_rows`).
 pub const PLUGIN_CAP_CACHED_INFERENCE: u64 = 1 << 2;
 
-/// Exported C ABI symbol names that every conforming plugin must provide.
+/// Exported C ABI symbol name for querying plugin metadata.
 pub const SYM_PLUGIN_INFO: &str = "ojas_plugin_info";
+/// Exported C ABI symbol name for opening a plugin backend session.
 pub const SYM_PLUGIN_OPEN: &str = "ojas_plugin_open";
+/// Exported C ABI symbol name for updating a session's memory budget.
 pub const SYM_PLUGIN_REBUDGET: &str = "ojas_plugin_rebudget";
+/// Exported C ABI symbol name for closing a plugin backend session.
 pub const SYM_PLUGIN_CLOSE: &str = "ojas_plugin_close";
+/// Exported C ABI symbol name for probing device memory.
 pub const SYM_PLUGIN_MEMORY_PROBE: &str = "ojas_plugin_memory_probe";
+/// Exported C ABI symbol name for uploading a host tensor to the device.
 pub const SYM_PLUGIN_TENSOR_UPLOAD: &str = "ojas_plugin_tensor_upload";
+/// Exported C ABI symbol name for downloading a device tensor to the host.
 pub const SYM_PLUGIN_TENSOR_DOWNLOAD: &str = "ojas_plugin_tensor_download";
+/// Exported C ABI symbol name for freeing a device tensor handle.
 pub const SYM_PLUGIN_TENSOR_FREE: &str = "ojas_plugin_tensor_free";
+/// Exported C ABI symbol name for dispatching a backend operation.
 pub const SYM_PLUGIN_DISPATCH: &str = "ojas_plugin_dispatch";
 
-/// Status / error codes returned by every `ojas_plugin_*` C ABI function.
+/// Status code indicating success.
 pub const PLUGIN_OK: i32 = 0;
+/// Generic unclassified plugin error.
 pub const PLUGIN_ERR_GENERIC: i32 = -1;
+/// Plugin panicked across the FFI boundary.
 pub const PLUGIN_ERR_PANIC: i32 = -2;
+/// Invalid argument passed to a plugin entry point.
 pub const PLUGIN_ERR_BAD_ARG: i32 = -3;
+/// Caller-provided output buffer was too small.
 pub const PLUGIN_ERR_BUFFER_TOO_SMALL: i32 = -4;
 
+/// No compatible CUDA device is available.
 pub const PLUGIN_ERR_NO_DEVICE: i32 = -10;
+/// Plugin was built without CUDA runtime support.
 pub const PLUGIN_ERR_NOT_COMPILED: i32 = -11;
+/// Device or driver configuration is unsupported.
 pub const PLUGIN_ERR_DEVICE_UNSUPPORTED: i32 = -12;
+/// Device memory capacity was exceeded while opening or allocating.
 pub const PLUGIN_ERR_DEVICE_CAPACITY: i32 = -13;
 
+/// Session memory budget was exceeded (`OjasError::CapacityExceeded`).
 pub const PLUGIN_ERR_OJAS_CAPACITY: i32 = -20;
+/// Non-finite value detected during execution (`OjasError::NonFinite`).
 pub const PLUGIN_ERR_OJAS_NONFINITE: i32 = -21;
+/// Operation is unsupported by the plugin (`OjasError::Unsupported`).
 pub const PLUGIN_ERR_OJAS_UNSUPPORTED: i32 = -22;
+/// Tensor shape mismatch (`OjasError::Shape`).
 pub const PLUGIN_ERR_OJAS_SHAPE: i32 = -23;
+/// Tensor dtype mismatch (`OjasError::Dtype`).
 pub const PLUGIN_ERR_OJAS_DTYPE: i32 = -24;
+/// Index or parameter out of range (`OjasError::OutOfRange`).
 pub const PLUGIN_ERR_OJAS_OUT_OF_RANGE: i32 = -25;
+/// Device was lost during execution (`OjasError::DeviceLost`).
 pub const PLUGIN_ERR_OJAS_DEVICE_LOST: i32 = -26;
+/// Synchronization timed out (`OjasError::WaitTimeout`).
 pub const PLUGIN_ERR_OJAS_WAIT_TIMEOUT: i32 = -27;
+/// Backend session is poisoned (`OjasError::Poisoned`).
 pub const PLUGIN_ERR_OJAS_POISONED: i32 = -28;
+/// Backend-specific runtime error (`OjasError::Backend`).
 pub const PLUGIN_ERR_OJAS_BACKEND: i32 = -29;
+/// Tensor placement mismatch (`OjasError::Placement`).
 pub const PLUGIN_ERR_OJAS_PLACEMENT: i32 = -30;
+/// Attention head dimension is unsupported (`OjasError::Unsupported`).
 pub const PLUGIN_ERR_OJAS_UNSUPPORTED_HEAD_DIM: i32 = -31;
 
-/// `PluginMemory::known_mask` bits.
+/// `PluginMemory::known_mask` bit indicating `memory_bytes` is populated.
 pub const MEM_KNOWN_TOTAL: u32 = 1 << 0;
+/// `PluginMemory::known_mask` bit indicating `resident_bytes` is populated.
 pub const MEM_KNOWN_RESIDENT: u32 = 1 << 1;
+/// `PluginMemory::known_mask` bit indicating `pool_cache_bytes` is populated.
 pub const MEM_KNOWN_POOL_CACHE: u32 = 1 << 2;
 
-/// `PluginMemory::device_kind` values.
+/// `PluginMemory::device_kind` value for CPU.
 pub const PLUGIN_DEVICE_CPU: u32 = 0;
+/// `PluginMemory::device_kind` value for Metal.
 pub const PLUGIN_DEVICE_METAL: u32 = 1;
+/// `PluginMemory::device_kind` value for Vulkan.
 pub const PLUGIN_DEVICE_VULKAN: u32 = 2;
+/// `PluginMemory::device_kind` value for CUDA.
 pub const PLUGIN_DEVICE_CUDA: u32 = 3;
+/// `PluginMemory::device_kind` value for HIP.
 pub const PLUGIN_DEVICE_HIP: u32 = 4;
 
-/// `PluginMemory::architecture` values.
+/// `PluginMemory::architecture` value for discrete GPU memory.
 pub const PLUGIN_ARCH_DISCRETE: u32 = 0;
+/// `PluginMemory::architecture` value for unified host/device memory.
 pub const PLUGIN_ARCH_UNIFIED: u32 = 1;
+/// `PluginMemory::architecture` value for unknown memory architecture.
 pub const PLUGIN_ARCH_UNKNOWN: u32 = 2;
 
 /// Metadata returned by `ojas_plugin_info`. Fixed-size `#[repr(C)]` layout
@@ -125,15 +161,25 @@ pub const PLUGIN_ARCH_UNKNOWN: u32 = 2;
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PluginInfo {
+    /// Plugin C ABI version (must equal [`PLUGIN_ABI_VERSION`]).
     pub abi_version: u32,
+    /// `size_of::<PluginInfo>()` as compiled by the plugin.
     pub struct_size: u32,
+    /// `align_of::<PluginInfo>()` as compiled by the plugin.
     pub struct_align: u32,
+    /// Target `ojas-capi` device code (e.g. `DEVICE_CUDA = 5`).
     pub device_code: u32,
+    /// Bitmask of `PLUGIN_CAP_*` capabilities advertised by the plugin.
     pub capabilities: u64,
+    /// 32-byte contract digest (must equal [`PLUGIN_CONTRACT_HASH`]).
     pub contract_hash: [u8; 32],
+    /// UTF-8 plugin name buffer (valid up to `plugin_name_len`).
     pub plugin_name: [u8; 64],
+    /// Byte length of the UTF-8 plugin name in `plugin_name`.
     pub plugin_name_len: u32,
+    /// UTF-8 `OJAS_PIN` commit/version string buffer (valid up to `ojas_pin_len`).
     pub ojas_pin: [u8; 64],
+    /// Byte length of the UTF-8 pin string in `ojas_pin`.
     pub ojas_pin_len: u32,
 }
 
@@ -158,19 +204,30 @@ impl Default for PluginInfo {
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PluginMemory {
+    /// `size_of::<PluginMemory>()` as compiled by the plugin.
     pub struct_size: u32,
+    /// `align_of::<PluginMemory>()` as compiled by the plugin.
     pub struct_align: u32,
+    /// Device kind constant (`PLUGIN_DEVICE_*`).
     pub device_kind: u32,
+    /// Memory architecture constant (`PLUGIN_ARCH_*`).
     pub architecture: u32,
+    /// Bitmask of `MEM_KNOWN_*` indicating which byte fields are known.
     pub known_mask: u32,
+    /// Reserved padding; must be zero.
     pub reserved: u32,
+    /// Total device memory capacity in bytes.
     pub memory_bytes: u64,
+    /// Currently resident bytes on the device.
     pub resident_bytes: u64,
+    /// Bytes held in the plugin's allocator pool cache.
     pub pool_cache_bytes: u64,
+    /// Host-side live bytes tracked by the plugin.
     pub host_live_bytes: u64,
 }
 
 impl PluginMemory {
+    /// Validates layout and converts this C ABI snapshot into [`ExternalMemory`].
     pub fn to_external_memory(&self) -> Result<ExternalMemory, String> {
         if self.struct_size as usize != size_of::<PluginMemory>()
             || self.struct_align as usize != align_of::<PluginMemory>()
@@ -222,11 +279,17 @@ impl PluginMemory {
 /// Validated metadata extracted from [`PluginInfo`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ValidatedPluginInfo {
+    /// Verified ABI version.
     pub abi_version: u32,
+    /// Verified target device code.
     pub device_code: u32,
+    /// Advertised `PLUGIN_CAP_*` bitmask.
     pub capabilities: u64,
+    /// Verified 32-byte contract hash.
     pub contract_hash: [u8; 32],
+    /// Decoded UTF-8 plugin name.
     pub plugin_name: String,
+    /// Decoded UTF-8 `OJAS_PIN` identifier.
     pub ojas_pin: String,
 }
 
@@ -305,67 +368,120 @@ pub fn validate_plugin_info(
 // Backend opcodes for `ojas_plugin_dispatch`
 // ---------------------------------------------------------------------------
 
+/// Dispatch opcode for `BackendCore::sync`.
 pub const PLUGIN_OP_SYNC: u32 = 1;
+/// Dispatch opcode for `BackendCore::cast_bf16`.
 pub const PLUGIN_OP_CAST_BF16: u32 = 2;
+/// Dispatch opcode for `BackendCore::to_bf16`.
 pub const PLUGIN_OP_TO_BF16: u32 = 3;
+/// Dispatch opcode for `BackendCore::to_f32`.
 pub const PLUGIN_OP_TO_F32: u32 = 4;
 
+/// Dispatch opcode for `BackendFloat::permute`.
 pub const PLUGIN_OP_PERMUTE: u32 = 10;
+/// Dispatch opcode for `BackendFloat::sigmoid_forward`.
 pub const PLUGIN_OP_SIGMOID_FWD: u32 = 11;
+/// Dispatch opcode for `BackendFloat::sigmoid_backward`.
 pub const PLUGIN_OP_SIGMOID_BWD: u32 = 12;
+/// Dispatch opcode for `BackendFloat::silu_forward`.
 pub const PLUGIN_OP_SILU_FWD: u32 = 13;
+/// Dispatch opcode for `BackendFloat::silu_backward`.
 pub const PLUGIN_OP_SILU_BWD: u32 = 14;
+/// Dispatch opcode for `BackendFloat::mul_forward`.
 pub const PLUGIN_OP_MUL_FWD: u32 = 15;
+/// Dispatch opcode for `BackendFloat::mul_backward`.
 pub const PLUGIN_OP_MUL_BWD: u32 = 16;
+/// Dispatch opcode for `BackendFloat::residual_add_forward`.
 pub const PLUGIN_OP_RESIDUAL_ADD_FWD: u32 = 17;
+/// Dispatch opcode for `BackendFloat::residual_add_backward`.
 pub const PLUGIN_OP_RESIDUAL_ADD_BWD: u32 = 18;
+/// Dispatch opcode for `BackendFloat::concat`.
 pub const PLUGIN_OP_CONCAT: u32 = 19;
+/// Dispatch opcode for `BackendFloat::slice`.
 pub const PLUGIN_OP_SLICE: u32 = 20;
+/// Dispatch opcode for `BackendFloat::slice_backward`.
 pub const PLUGIN_OP_SLICE_BWD: u32 = 21;
+/// Dispatch opcode for `BackendFloat::fill`.
 pub const PLUGIN_OP_FILL: u32 = 22;
+/// Dispatch opcode for `BackendFloat::scale_forward`.
 pub const PLUGIN_OP_SCALE_FWD: u32 = 23;
+/// Dispatch opcode for `BackendFloat::clip_grad_norm`.
 pub const PLUGIN_OP_CLIP_GRAD_NORM: u32 = 24;
+/// Dispatch opcode for `BackendFloat::accumulate_grad`.
 pub const PLUGIN_OP_ACCUMULATE_GRAD: u32 = 25;
+/// Dispatch opcode for `BackendFloat::linear_accumulate`.
 pub const PLUGIN_OP_LINEAR_ACCUMULATE: u32 = 26;
+/// Dispatch opcode for `BackendFloat::scale_grad`.
 pub const PLUGIN_OP_SCALE_GRAD: u32 = 27;
 
+/// Dispatch opcode for `BackendInt::argmax_rows`.
 pub const PLUGIN_OP_ARGMAX_ROWS: u32 = 30;
+/// Dispatch opcode for `BackendInt::topk_rows`.
 pub const PLUGIN_OP_TOPK_ROWS: u32 = 31;
 
+/// Dispatch opcode for `BackendModule::embedding_forward`.
 pub const PLUGIN_OP_EMBEDDING_FWD: u32 = 40;
+/// Dispatch opcode for `BackendModule::embedding_backward`.
 pub const PLUGIN_OP_EMBEDDING_BWD: u32 = 41;
+/// Dispatch opcode for `BackendModule::linear_forward`.
 pub const PLUGIN_OP_LINEAR_FWD: u32 = 42;
+/// Dispatch opcode for `BackendModule::linear_backward`.
 pub const PLUGIN_OP_LINEAR_BWD: u32 = 43;
+/// Dispatch opcode for `BackendModule::linear_backward_input`.
 pub const PLUGIN_OP_LINEAR_BWD_INPUT: u32 = 44;
+/// Dispatch opcode for `BackendModule::rms_norm_forward`.
 pub const PLUGIN_OP_RMS_NORM_FWD: u32 = 45;
+/// Dispatch opcode for `BackendModule::rms_norm_backward`.
 pub const PLUGIN_OP_RMS_NORM_BWD: u32 = 46;
+/// Dispatch opcode for `BackendModule::rope_half_split_forward`.
 pub const PLUGIN_OP_ROPE_HALF_SPLIT_FWD: u32 = 47;
+/// Dispatch opcode for `BackendModule::rope_half_split_backward`.
 pub const PLUGIN_OP_ROPE_HALF_SPLIT_BWD: u32 = 48;
+/// Dispatch opcode for `BackendModule::rms_qk_norm_forward`.
 pub const PLUGIN_OP_RMS_QK_NORM_FWD: u32 = 49;
+/// Dispatch opcode for `BackendModule::rms_qk_norm_backward`.
 pub const PLUGIN_OP_RMS_QK_NORM_BWD: u32 = 50;
+/// Dispatch opcode for `BackendModule::causal_sdpa_forward`.
 pub const PLUGIN_OP_CAUSAL_SDPA_FWD: u32 = 51;
+/// Dispatch opcode for `BackendModule::causal_sdpa_backward`.
 pub const PLUGIN_OP_CAUSAL_SDPA_BWD: u32 = 52;
+/// Dispatch opcode for `BackendModule::per_head_sigmoid_gate_forward`.
 pub const PLUGIN_OP_PER_HEAD_SIGMOID_GATE_FWD: u32 = 56;
+/// Dispatch opcode for `BackendModule::per_head_sigmoid_gate_backward`.
 pub const PLUGIN_OP_PER_HEAD_SIGMOID_GATE_BWD: u32 = 57;
+/// Dispatch opcode for `BackendModule::value_residual_blend_forward`.
 pub const PLUGIN_OP_VALUE_RESIDUAL_BLEND_FWD: u32 = 58;
+/// Dispatch opcode for `BackendModule::value_residual_blend_backward`.
 pub const PLUGIN_OP_VALUE_RESIDUAL_BLEND_BWD: u32 = 59;
+/// Dispatch opcode for `BackendModule::cross_entropy_mean_forward`.
 pub const PLUGIN_OP_CROSS_ENTROPY_MEAN_FWD: u32 = 60;
+/// Dispatch opcode for `BackendModule::cross_entropy_mean_backward`.
 pub const PLUGIN_OP_CROSS_ENTROPY_MEAN_BWD: u32 = 61;
+/// Dispatch opcode for `BackendModule::adamw_step`.
 pub const PLUGIN_OP_ADAMW_STEP: u32 = 62;
+/// Dispatch opcode for `BackendModule::muon_ns5_step`.
 pub const PLUGIN_OP_MUON_NS5_STEP: u32 = 63;
+/// Dispatch opcode for `BackendModule::linear_cross_entropy_mean`.
 pub const PLUGIN_OP_LINEAR_CROSS_ENTROPY_MEAN: u32 = 64;
+/// Dispatch opcode for `BackendModule::cached_attention_forward`.
 pub const PLUGIN_OP_CACHED_ATTENTION_FWD: u32 = 65;
+/// Dispatch opcode for `BackendModule::kv_cache_write`.
 pub const PLUGIN_OP_KV_CACHE_WRITE: u32 = 66;
+/// Dispatch opcode for `BackendModule::dequant_affine_bf16`.
 pub const PLUGIN_OP_DEQUANT_AFFINE_BF16: u32 = 67;
 
-// Wire tags for tensor operands.
+/// Wire tag for an inline host tensor operand.
 pub const TENSOR_KIND_HOST: u8 = 1;
+/// Wire tag for a device-resident tensor handle operand.
 pub const TENSOR_KIND_DEVICE: u8 = 2;
 
-// Wire dtype tags.
+/// Wire dtype tag for `DType::F32`.
 pub const WIRE_DTYPE_F32: u32 = 0;
+/// Wire dtype tag for `DType::F16`.
 pub const WIRE_DTYPE_F16: u32 = 1;
+/// Wire dtype tag for `DType::BF16`.
 pub const WIRE_DTYPE_BF16: u32 = 2;
+/// Wire dtype tag for `DType::U32`.
 pub const WIRE_DTYPE_U32: u32 = 3;
 
 // ---------------------------------------------------------------------------
@@ -375,11 +491,14 @@ pub const WIRE_DTYPE_U32: u32 = 3;
 /// Structured error returned by a [`PluginLibrary`] call.
 #[derive(Clone, Debug)]
 pub struct PluginCallError {
+    /// Plugin status code (`PLUGIN_ERR_*`).
     pub code: i32,
+    /// Human-readable diagnostic message from the plugin.
     pub message: String,
 }
 
 impl PluginCallError {
+    /// Converts this plugin call error into a [`DeviceError`].
     pub fn into_device_error(self) -> DeviceError {
         match self.code {
             PLUGIN_ERR_NO_DEVICE => DeviceError::NoDevice {
@@ -406,6 +525,7 @@ impl PluginCallError {
         }
     }
 
+    /// Converts this plugin call error into an [`OjasError`] tagged with `op`.
     pub fn into_ojas_error(self, op: &'static str) -> OjasError {
         match self.code {
             PLUGIN_ERR_OJAS_CAPACITY => OjasError::CapacityExceeded {
@@ -468,11 +588,17 @@ impl PluginCallError {
 /// handle and invokes the 9 `extern "C"` symbols. Unit tests in `ojas-capi`
 /// can provide an in-process implementation without `unsafe`.
 pub trait PluginLibrary: Send + Sync {
+    /// Queries static ABI and metadata information from the plugin.
     fn info(&self) -> Result<PluginInfo, PluginCallError>;
+    /// Opens a new backend session with `budget_bytes` and returns its handle.
     fn open(&self, budget_bytes: u64) -> Result<u64, PluginCallError>;
+    /// Updates the memory budget of session `handle` and returns the effective budget.
     fn rebudget(&self, handle: u64, budget_bytes: u64) -> Result<u64, PluginCallError>;
+    /// Closes session `handle` and releases its backend resources.
     fn close(&self, handle: u64);
+    /// Probes current device memory metrics for session `handle`.
     fn memory_probe(&self, handle: u64) -> Result<PluginMemory, PluginCallError>;
+    /// Uploads raw tensor bytes of `dtype` and `shape` into session `handle`, returning a tensor ID.
     fn tensor_upload(
         &self,
         handle: u64,
@@ -480,6 +606,7 @@ pub trait PluginLibrary: Send + Sync {
         shape: &[usize],
         bytes: &[u8],
     ) -> Result<u64, PluginCallError>;
+    /// Downloads `len` bytes starting at `offset` from `tensor_id` in session `handle`.
     fn tensor_download(
         &self,
         handle: u64,
@@ -487,7 +614,9 @@ pub trait PluginLibrary: Send + Sync {
         offset: usize,
         len: usize,
     ) -> Result<Vec<u8>, PluginCallError>;
+    /// Frees `tensor_id` in session `handle`.
     fn tensor_free(&self, handle: u64, tensor_id: u64);
+    /// Dispatches opcode `op` with encoded request bytes `req` on session `handle`.
     fn dispatch(&self, handle: u64, op: u32, req: &[u8]) -> Result<Vec<u8>, PluginCallError>;
 }
 

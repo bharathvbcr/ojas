@@ -24,7 +24,21 @@ pub fn open_metal(
     open_on_thread(
         "metal",
         move || {
-            ojas_metal::MetalBackend::new(budget).map_err(|err| crate::ojas_error("metal", &err))
+            ojas_metal::MetalBackend::new(budget).map_err(|err| {
+                if crate::kind_of(&err).is_some()
+                    || crate::refusal_of_ojas(&err, Some(crate::RefusalDevice::Metal)).is_some()
+                {
+                    crate::ojas_error_on("metal", &err, Some(crate::RefusalDevice::Metal))
+                } else {
+                    crate::refusal(
+                        crate::Refusal::device_unavailable(
+                            crate::RefusalDevice::Metal,
+                            crate::RefusalReason::NoDevice,
+                        ),
+                        format!("metal: {err}"),
+                    )
+                }
+            })
         },
         check,
     )
@@ -34,11 +48,11 @@ pub fn open_metal(
 #[cfg(not(target_os = "macos"))]
 pub fn open_metal(mut check: impl FnMut() -> Result<(), String>) -> Result<(), String> {
     check()?;
-    Err("metal: Metal requires macOS".to_string())
+    Err(crate::metal_requires_macos())
 }
 
 /// Open a [`ojas_wgpu::WgpuBackend`] charging `budget`, polling `check` as
-/// [`open_metal`] does. No adapter is the error `wgpu: ...`.
+/// [`open_metal`] does. No adapter is a structured `wgpu` refusal.
 pub fn open_wgpu(
     budget: Budget,
     check: impl FnMut() -> Result<(), String>,
@@ -46,7 +60,9 @@ pub fn open_wgpu(
     open_on_thread(
         "wgpu",
         move || {
-            ojas_wgpu::WgpuBackend::open(budget).map_err(|err| crate::device_error("wgpu", &err))
+            ojas_wgpu::WgpuBackend::open(budget).map_err(|err| {
+                crate::device_error_on("wgpu", Some(crate::RefusalDevice::Wgpu), &err)
+            })
         },
         check,
     )

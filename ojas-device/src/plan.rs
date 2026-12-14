@@ -15,6 +15,7 @@ use ojas_core::CPU_THREAD_CEILING;
 /// What the caller will allow. The probe does not widen this.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResourcePolicy {
+    /// Caller budget bytes (`caller_budget_bytes`).
     pub caller_budget_bytes: u64,
     /// Defaults to `false` from [`ResourcePolicy::new`].
     pub allow_split: bool,
@@ -24,6 +25,7 @@ pub struct ResourcePolicy {
 }
 
 impl ResourcePolicy {
+    /// Creates a new instance.
     pub fn new(caller_budget_bytes: u64) -> Self {
         Self {
             caller_budget_bytes,
@@ -37,6 +39,7 @@ impl ResourcePolicy {
 ///
 /// A failed probe returns [`MemoryReport::Unknown`].
 pub trait MemoryProbe {
+    /// Executes or returns kind.
     fn kind(&self) -> Device;
     /// Memory the device may use: total device memory, or on unified
     /// memory the recommended working set.
@@ -51,6 +54,13 @@ pub trait MemoryProbe {
     /// staging cache; Metal's dropped buffers and temporaries that wait for
     /// a commit). The plan sets it aside from the device's room.
     fn pool_cache_bytes(&self) -> MemoryReport {
+        MemoryReport::Unknown
+    }
+    /// Free bytes the device driver currently reports on the device (for
+    /// example from `cuMemGetInfo`). When known, [`ResourcePlan::derive`]
+    /// clamps a known device room to at most this figure, so VRAM held by
+    /// other processes or uncharged slabs is never planned as available.
+    fn free_bytes(&self) -> MemoryReport {
         MemoryReport::Unknown
     }
     /// Whether the device's memory is the host's. `Unknown` defers to the
@@ -79,7 +89,9 @@ pub struct ResourcePlan {
     /// Threads past which a memory-bound op stops getting faster. Unknown
     /// until [`ResourcePlan::with_bandwidth`] supplies a measurement.
     pub memory_bound_threads: MemoryReport,
+    /// Allow split (`allow_split`).
     pub allow_split: bool,
+    /// Devices (`devices`).
     pub devices: Vec<Device>,
     /// Parallel to [`ResourcePlan::devices`]. Missing probes stay unknown.
     pub device_memory: Vec<MemoryReport>,
@@ -88,9 +100,10 @@ pub struct ResourcePlan {
     pub device_pool_cache: Vec<MemoryReport>,
     /// Parallel to `devices`: bytes the device can still take, its memory
     /// less what this process already holds there and less the pool cache
-    /// its runtime may keep (uncharged memory that can grow to that cap).
-    /// Residency already counts the buffers cached now, so a known pool cap
-    /// is set aside twice for those: the room errs small, never large. For
+    /// its runtime may keep (uncharged memory that can grow to that cap),
+    /// clamped to at most [`MemoryProbe::free_bytes`] when the probe reports
+    /// it. Residency already counts the buffers cached now, so a known pool
+    /// cap is set aside twice for those: the room errs small, never large. For
     /// a device that shares host memory a known room is also at most
     /// `budget_bytes`, so a device figure never invites spending RAM the
     /// host budget already counts. A device that reported no memory has an
@@ -105,11 +118,17 @@ pub struct ResourcePlan {
     /// [`ojas_core::Budget`] of `budget_bytes`, not one budget each: two
     /// budgets that each fit would add past the memory they share.
     pub shared_budget: bool,
+    /// Architecture (`architecture`).
     pub architecture: MemoryArchitecture,
+    /// Pressure (`pressure`).
     pub pressure: MemoryPressure,
+    /// Total bytes (`total_bytes`).
     pub total_bytes: MemoryReport,
+    /// Available bytes (`available_bytes`).
     pub available_bytes: MemoryReport,
+    /// Cgroup limit bytes (`cgroup_limit_bytes`).
     pub cgroup_limit_bytes: MemoryReport,
+    /// Cpu quota millis (`cpu_quota_millis`).
     pub cpu_quota_millis: MemoryReport,
     /// Cache sizes every core can rely on, for blocked kernels
     /// ([`crate::GemmBlocks::derive`]).
@@ -152,6 +171,7 @@ impl ResourcePlan {
             let memory = probe.map_or(MemoryReport::Unknown, |p| p.memory_bytes());
             let resident = probe.map_or(MemoryReport::Unknown, |p| p.resident_bytes());
             let pool = probe.map_or(MemoryReport::Unknown, |p| p.pool_cache_bytes());
+            let free = probe.map_or(MemoryReport::Unknown, |p| p.free_bytes());
             let shares = match device {
                 Device::Cpu => true,
                 _ => match probe.map_or(MemoryArchitecture::Unknown, |p| p.architecture()) {
@@ -168,10 +188,12 @@ impl ResourcePlan {
                         MemoryReport::Known(n) => n,
                         MemoryReport::Unknown => 0,
                     };
-                    MemoryReport::Known(
+                    let r = tighten(
                         m.saturating_sub(taken(resident))
                             .saturating_sub(taken(pool)),
-                    )
+                        free,
+                    );
+                    MemoryReport::Known(r)
                 }
                 MemoryReport::Unknown => MemoryReport::Unknown,
             };
@@ -949,5 +971,118 @@ mod tests {
         profile.cpu.cpu_quota_millis = MemoryReport::Known(2000);
         let plan = ResourcePlan::derive(&ResourcePolicy::new(1), &profile, &[] as &[Stub]);
         assert_eq!(plan.thread_ceiling, MemoryReport::Unknown);
+    }
+
+    struct FreeGpu {
+        kind: Device,
+        memory: MemoryReport,
+        resident: MemoryReport,
+        pool: MemoryReport,
+        free: MemoryReport,
+        arch: MemoryArchitecture,
+    }
+
+    impl MemoryProbe for FreeGpu {
+        fn kind(&self) -> Device {
+            self.kind
+        }
+        fn memory_bytes(&self) -> MemoryReport {
+            self.memory
+        }
+        fn resident_bytes(&self) -> MemoryReport {
+            self.resident
+        }
+        fn pool_cache_bytes(&self) -> MemoryReport {
+            self.pool
+        }
+        fn free_bytes(&self) -> MemoryReport {
+            self.free
+        }
+        fn architecture(&self) -> MemoryArchitecture {
+            self.arch
+        }
+    }
+
+    #[test]
+    fn known_free_bytes_clamps_device_room_and_unknown_leaves_it_unchanged() {
+        const GIB: u64 = 1 << 30;
+        let stub = Stub {
+            kind: Device::Metal,
+            memory: MemoryReport::Known(4 * GIB),
+        };
+        assert_eq!(stub.free_bytes(), MemoryReport::Unknown);
+
+        let mut host = HostMemory::all_unknown();
+        host.available_bytes = MemoryReport::Known(32 * GIB);
+        let profile = SystemProfile::from_memory(host);
+
+        let mut policy = ResourcePolicy::new(16 * GIB);
+        policy.devices = vec![Device::Cuda];
+
+        // Without free_bytes, room is total - resident - pool = 24 - 2 - 1 = 21 GiB.
+        let without_free = [FreeGpu {
+            kind: Device::Cuda,
+            memory: MemoryReport::Known(24 * GIB),
+            resident: MemoryReport::Known(2 * GIB),
+            pool: MemoryReport::Known(GIB),
+            free: MemoryReport::Unknown,
+            arch: MemoryArchitecture::Discrete,
+        }];
+        let plan = ResourcePlan::derive(&policy, &profile, &without_free);
+        assert_eq!(plan.device_room[0], MemoryReport::Known(21 * GIB));
+        assert_eq!(plan.device_budget(Device::Cuda), Some(16 * GIB));
+
+        // When driver free_bytes is larger than memory - resident - pool, it does not widen room.
+        let roomy_free = [FreeGpu {
+            free: MemoryReport::Known(23 * GIB),
+            ..without_free[0]
+        }];
+        let plan = ResourcePlan::derive(&policy, &profile, &roomy_free);
+        assert_eq!(plan.device_room[0], MemoryReport::Known(21 * GIB));
+        assert_eq!(plan.device_budget(Device::Cuda), Some(16 * GIB));
+
+        // When another process holds VRAM so driver free_bytes is tighter, room and budget clamp to it.
+        let contended = [FreeGpu {
+            free: MemoryReport::Known(5 * GIB),
+            ..without_free[0]
+        }];
+        let plan = ResourcePlan::derive(&policy, &profile, &contended);
+        assert_eq!(plan.device_room[0], MemoryReport::Known(5 * GIB));
+        assert_eq!(plan.device_budget(Device::Cuda), Some(5 * GIB));
+
+        // Zero free bytes clamps room to zero.
+        let full = [FreeGpu {
+            free: MemoryReport::Known(0),
+            ..without_free[0]
+        }];
+        let plan = ResourcePlan::derive(&policy, &profile, &full);
+        assert_eq!(plan.device_room[0], MemoryReport::Known(0));
+        assert_eq!(plan.device_budget(Device::Cuda), Some(0));
+
+        // Unknown total memory stays unknown even if free_bytes is known.
+        let unknown_mem = [FreeGpu {
+            memory: MemoryReport::Unknown,
+            free: MemoryReport::Known(5 * GIB),
+            ..without_free[0]
+        }];
+        let plan = ResourcePlan::derive(&policy, &profile, &unknown_mem);
+        assert_eq!(plan.device_room[0], MemoryReport::Unknown);
+        assert_eq!(plan.device_budget(Device::Cuda), Some(16 * GIB));
+
+        // Unified memory clamps to both free_bytes and host budget.
+        let unified_contended = [FreeGpu {
+            free: MemoryReport::Known(5 * GIB),
+            arch: MemoryArchitecture::Unified,
+            ..without_free[0]
+        }];
+        let plan = ResourcePlan::derive(&policy, &profile, &unified_contended);
+        assert_eq!(plan.device_room[0], MemoryReport::Known(5 * GIB));
+        assert_eq!(plan.device_budget(Device::Cuda), Some(5 * GIB));
+
+        let mut tight_host = profile.clone();
+        tight_host.memory.available_bytes = MemoryReport::Known(3 * GIB);
+        let plan = ResourcePlan::derive(&policy, &tight_host, &unified_contended);
+        assert_eq!(plan.device_room[0], MemoryReport::Known(3 * GIB));
+        assert_eq!(plan.device_budget(Device::Cuda), Some(3 * GIB));
     }
 }

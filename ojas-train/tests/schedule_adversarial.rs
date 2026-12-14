@@ -9,15 +9,15 @@
 
 use std::path::{Path, PathBuf};
 
-use ojas_io::json::{JsonValue, parse_json};
+use ojas_io::json::{parse_json, JsonValue};
 use ojas_train::lappi::mock::ToyProvider;
-use ojas_train::lappi::pyjson::{CANONICAL, dumps};
+use ojas_train::lappi::pyjson::{dumps, CANONICAL};
 use ojas_train::lappi::recipe::OptimizerRecipe;
 use ojas_train::lappi::run_control::{ConsumedPrefix, MonotonicClock, WallClockCap};
-use ojas_train::lappi::schedule::{Decay, LrSchedule, MAX_LOSS_POINTS, ScheduleError};
+use ojas_train::lappi::schedule::{Decay, LrSchedule, ScheduleError, MAX_LOSS_POINTS};
 use ojas_train::lappi::trainer::{
-    BatchCounts, CheckpointPolicy, ConsumedBatch, Hooks, HostParams, MicroBatchPlan, MicroLoss,
-    Objective, ResumeState, SequenceWork, TrainConfig, TrainError, train,
+    train, BatchCounts, CheckpointPolicy, ConsumedBatch, Hooks, HostParams, MicroBatchPlan,
+    MicroLoss, Objective, ResumeState, SequenceWork, TrainConfig, TrainError,
 };
 
 // ---------------------------------------------------------------- helpers

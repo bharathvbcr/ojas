@@ -14,15 +14,30 @@ pub enum Qwen35Error {
     Config(String),
     /// A capability this provider does not have today. `needs` names what
     /// would add it.
-    Unsupported { what: String, needs: String },
+    Unsupported {
+        /// The missing capability.
+        what: String,
+        /// What would add it.
+        needs: String,
+    },
     /// A caller argument, refused before anything runs.
-    Invalid { op: &'static str, detail: String },
+    Invalid {
+        /// The refusing operation.
+        op: &'static str,
+        /// Why the argument was refused.
+        detail: String,
+    },
     /// A file could not be read, written or validated.
     Io(String),
     /// ojas-core refused (AdamW scalars, clip coefficient, tensor shape).
     Ojas(OjasError),
     /// tessl refused or failed.
-    Tessl { op: &'static str, detail: String },
+    Tessl {
+        /// The tessl operation that refused or failed.
+        op: &'static str,
+        /// tessl's message.
+        detail: String,
+    },
     /// An earlier failure left device state partly written. Nothing runs on
     /// this provider again; open a new one.
     Poisoned(String),
@@ -58,6 +73,7 @@ impl From<IoError> for Qwen35Error {
     }
 }
 
+/// `std::result::Result` with [`Qwen35Error`].
 pub type Result<T> = std::result::Result<T, Qwen35Error>;
 
 /// `Invalid` with an owned detail.
